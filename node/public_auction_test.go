@@ -227,6 +227,7 @@ func TestPublicAuctionConflict(t *testing.T) {
 					observed = &otherSel
 				}
 				invalid := *r
+				invalid.Signature = bytes.Clone(invalid.Signature)
 				invalid.Signature[0] ^= 1
 				bad, err := protocol.MarshalSSZ(&invalid)
 				if err != nil {

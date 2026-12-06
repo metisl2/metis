@@ -37,7 +37,7 @@ type Member struct {
 }
 type NativeConfig struct {
 	Ledger                              Ledger
-	ValidatorKey                        protocol.NativePublicKey
+	ValidatorKey                        protocol.KeyRecord
 	Delay                               uint64
 	DA                                  protocol.DAParameters
 	ConsumedSequence                    uint64

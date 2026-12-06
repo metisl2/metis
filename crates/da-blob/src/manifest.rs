@@ -5,14 +5,14 @@ use alloy_sol_types::{SolValue, sol};
 use anyhow::{Result, anyhow, ensure};
 use metis_protocol::{
     BlockIDDomain, Hash, HeaderRoot, derive_block_id,
-    normal::{NATIVE_SIGNATURE_BYTES, ReplayInputs, ReplayRecord},
+    normal::{ReplayInputs, ReplayRecord, Signature},
 };
 use ssz::{Decode, Encode};
 use tree_hash::TreeHash;
 
 const DEVELOPMENT_CODEC_VERSION: u32 = 1;
-const MAX_RECORD_BYTES: u32 = 2 << 20;
-pub(crate) const MAX_BATCH_BYTES: usize = 16 << 20;
+/// Maximum encoded or expanded Raw Replay batch size in bytes.
+pub const MAX_BATCH_BYTES: usize = 16 << 20;
 const MAX_SEGMENT_BYTES: usize = 4 << 20;
 
 /// Identity of an official registration, including its actual ordered transaction hashes.
@@ -135,16 +135,8 @@ impl BatchManifest {
                     .map_err(|e| anyhow!("invalid replay inputs: {e:?}"))?;
                 ensure!(inputs.as_ssz_bytes() == bytes, "noncanonical replay inputs");
                 let count = replay.push_inputs(&inputs, bytes)?;
-                ensure!(
-                    auth.first() == Some(&count),
-                    "signature count differs from source obligations"
-                );
-                let (material, remaining) = auth[1..]
-                    .split_at_checked(usize::from(count) * NATIVE_SIGNATURE_BYTES)
-                    .ok_or_else(|| anyhow!("short raw signature payload"))?;
-                let (signatures, _) = material.as_chunks::<NATIVE_SIGNATURE_BYTES>();
-                visit(inputs.with_signatures(signatures)?)?;
-                auth = remaining;
+                let signatures = read_raw_signatures(&mut auth, count)?;
+                visit(inputs.with_signatures(&signatures)?)?;
                 records = rest;
             }
             segments = tail;
@@ -153,6 +145,34 @@ impl BatchManifest {
         replay.finish()?;
         Ok(openings)
     }
+}
+
+fn read_raw_signatures(auth: &mut &[u8], expected: u8) -> Result<Vec<Signature>> {
+    ensure!(
+        auth.first() == Some(&expected),
+        "signature count differs from source obligations"
+    );
+    *auth = &auth[1..];
+    let mut signatures = Vec::with_capacity(usize::from(expected));
+    for _ in 0..expected {
+        let (length, bytes) = auth
+            .split_at_checked(4)
+            .ok_or_else(|| anyhow!("short raw signature length"))?;
+        let length = u32::from_le_bytes(length.try_into()?) as usize;
+        ensure!(
+            (1..=metis_protocol::MAX_NATIVE_SIGNATURE_BYTES).contains(&length),
+            "invalid raw signature length"
+        );
+        let (signature, remaining) = bytes
+            .split_at_checked(length)
+            .ok_or_else(|| anyhow!("short raw signature payload"))?;
+        signatures.push(
+            Signature::new(signature.to_vec())
+                .map_err(|_| anyhow!("signature exceeds envelope"))?,
+        );
+        *auth = remaining;
+    }
+    Ok(signatures)
 }
 
 /// Per-record state shared by carrier recovery and consumers of canonical replay bytes.
@@ -203,11 +223,7 @@ impl<'a> ReplayAccumulator<'a> {
 
     /// Advance only after encoding, height, profile and parent checks have succeeded.
     pub fn push(&mut self, bytes: &[u8]) -> Result<B256> {
-        let len = u32::try_from(bytes.len())?;
-        ensure!(len <= MAX_RECORD_BYTES, "oversized record");
-        let r = ReplayRecord::from_ssz_bytes(bytes)
-            .map_err(|e| anyhow!("invalid record SSZ: {e:?}"))?;
-        ensure!(r.as_ssz_bytes() == bytes, "noncanonical record");
+        let r = ReplayRecord::decode_canonical(bytes)?;
         let inputs = r.replay_inputs();
         let raw = inputs.as_ssz_bytes();
         self.push_inputs(&inputs, &raw)?;
@@ -279,5 +295,36 @@ impl<'a> ReplayAccumulator<'a> {
             "batch replay commitment or terminal identity mismatch"
         );
         Ok(self.digest)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_raw_signature_wire() {
+        let v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../spec/testvectors/native-signatures.json"
+        ))
+        .unwrap();
+        let v = &v["rawSignatures"];
+        let bytes = |item: &serde_json::Value| {
+            alloy_primitives::hex::decode(item.as_str().unwrap()).unwrap()
+        };
+        let mut raw = bytes(&v["framed"]);
+        let mut wire = raw.as_slice();
+        let got = read_raw_signatures(&mut wire, 2).unwrap();
+        assert!(wire.is_empty());
+        for (value, expected) in got.iter().zip(v["values"].as_array().unwrap()) {
+            assert_eq!(&value[..], bytes(expected));
+        }
+        for i in 0..raw.len() {
+            assert!(read_raw_signatures(&mut &raw[..i], 2).is_err());
+        }
+        for bad in [0, metis_protocol::MAX_NATIVE_SIGNATURE_BYTES as u32 + 1] {
+            raw[1..5].copy_from_slice(&bad.to_le_bytes());
+            assert!(read_raw_signatures(&mut raw.as_slice(), 2).is_err());
+        }
     }
 }

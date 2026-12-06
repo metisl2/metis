@@ -56,7 +56,7 @@ func (s SigningSlot) ReadSignature(db ethdb.KeyValueStore) (*protocol.NativeSign
 	if err != nil || raw == nil {
 		return nil, err
 	}
-	if len(raw) != len(protocol.NativeSignature{}) {
+	if len(raw) == 0 || len(raw) > protocol.MaxNativeSignatureBytes {
 		return nil, errors.New("invalid stored signature length")
 	}
 	if err := db.SyncKeyValue(); err != nil {

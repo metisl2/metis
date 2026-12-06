@@ -46,11 +46,11 @@ fn zstd_and_plain_record_share_replay_commitment() -> anyhow::Result<()> {
     reader.push(raw)?;
     assert_eq!(reader.finish()?, m.replayCommitment);
     let blob = include_bytes!("../../../spec/testvectors/da/segment/blob.bin");
-    use metis_protocol::normal::{NATIVE_SIGNATURE_BYTES, ReplayRecord};
+    use metis_protocol::normal::ReplayRecord;
     use ssz::{Decode, Encode};
     let signed = ReplayRecord::from_ssz_bytes(raw).unwrap();
     let expanded_bytes =
-        4 + 1 + 32 + 1 + 4 * NATIVE_SIGNATURE_BYTES + 4 + signed.replay_inputs().ssz_bytes_len();
+        4 + 1 + 32 + 1 + 4 * (4 + 3309) + 4 + signed.replay_inputs().ssz_bytes_len();
     let actual = m.bind_replay(
         hash("Batch"),
         hash("Settlement"),
@@ -105,16 +105,20 @@ fn maximum_signed_record_matches_geth_openings() -> anyhow::Result<()> {
         let signed = metis_protocol::normal::ReplayRecord::from_ssz_bytes(&record).unwrap();
         let notice = signed.body.recovery.actual_recovery_notice();
         sidecar.push((4 + signed.other_bids.len() + usize::from(notice.is_some())) as u8);
-        sidecar.extend_from_slice(&signed.open_signature);
-        sidecar.extend_from_slice(&signed.bid_signature);
+        let mut append_signature = |raw: &[u8]| {
+            sidecar.extend_from_slice(&u32::try_from(raw.len()).unwrap().to_le_bytes());
+            sidecar.extend_from_slice(raw);
+        };
+        append_signature(&signed.open_signature);
+        append_signature(&signed.bid_signature);
         for b in signed.other_bids.iter() {
-            sidecar.extend_from_slice(&b.signature)
+            append_signature(&b.signature);
         }
-        sidecar.extend_from_slice(&signed.selection_signature);
+        append_signature(&signed.selection_signature);
         if let Some(n) = notice {
-            sidecar.extend_from_slice(n.original_height_validator_signature())
+            append_signature(n.original_height_validator_signature());
         }
-        sidecar.extend_from_slice(&signed.signature);
+        append_signature(&signed.signature);
         let record = signed.replay_inputs().as_ssz_bytes();
         let length = (record.len() + 4) as u64;
         stream.extend_from_slice(&0u16.to_le_bytes());
@@ -153,6 +157,11 @@ fn maximum_signed_record_matches_geth_openings() -> anyhow::Result<()> {
     };
     let expanded_bytes = 4 + sidecar.len() + raw_bytes;
     let stream = frame(&stream);
+    assert_eq!(
+        stream.len(),
+        manifest.encodedLength as usize,
+        "original byte stream"
+    );
     let blobs = pack(&stream);
     let id = hash(&vector["Batch"]);
     let settlement = hash(&vector["Settlement"]);
@@ -181,6 +190,11 @@ fn maximum_signed_record_matches_geth_openings() -> anyhow::Result<()> {
     joined.extend_from_slice(&(raw_bytes as u64).to_le_bytes());
     joined.extend_from_slice(&(raw_bytes as u64).to_le_bytes());
     joined.extend(merged_body);
+    assert_eq!(
+        frame(&joined).len(),
+        alternate.encodedLength as usize,
+        "reframed byte stream"
+    );
     assert_ne!(alternate.id(), id);
     assert_eq!(alternate.replayCommitment, manifest.replayCommitment);
     alternate.bind_replay(

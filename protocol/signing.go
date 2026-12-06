@@ -8,20 +8,32 @@ import (
 
 var ErrInvalidSignatureValues = errors.New("invalid signature values")
 
-type NativePublicKey [mldsa.MLDSA65PublicKeySize]byte
-type NativeSignature [mldsa.MLDSA65SignatureSize]byte
+const MaxNativeSignatureBytes = 65536
 
-// The signed message is the domain-separated 32-byte protocol digest. Pure
-// ML-DSA uses the empty FIPS 204 context for this source signature profile.
-func VerifyNativeDigest(digest, signature, key []byte) error {
-	pub, err := mldsa.NewPublicKey(mldsa.MLDSA65(), key)
-	if err != nil {
+type NativeSignature []byte
+
+// VerifyDigest checks the applicable historical policy before interpreting signature bytes.
+func (p SignaturePolicy) VerifyDigest(digest SignDigest, signature []byte, key KeyRecord) error {
+	if err := p.Validate(key); err != nil {
 		return err
 	}
-	if err = mldsa.Verify(pub, digest, signature, nil); err != nil {
-		return errors.Join(ErrInvalidSignatureValues, err)
+	switch key.Algorithm {
+	case MLDSA65Algorithm:
+		if len(signature) != mldsa.MLDSA65SignatureSize {
+			return errors.Join(ErrInvalidSignatureValues, errors.New("incorrect ML-DSA-65 signature length"))
+		}
+		pub, err := mldsa.NewPublicKey(mldsa.MLDSA65(), key.PublicKey)
+		if err != nil {
+			return errors.Join(ErrInvalidSignatureValues, err)
+		}
+		// Pure FIPS 204 over the exact protocol digest with empty context.
+		if err = mldsa.Verify(pub, digest[:], signature, nil); err != nil {
+			return errors.Join(ErrInvalidSignatureValues, err)
+		}
+		return nil
+	default:
+		return ErrUnsupportedSignatureAlgorithm
 	}
-	return nil
 }
 
 type SigningPurpose uint8
@@ -54,13 +66,16 @@ func SigningDigest[T any](p SigningPurpose, value *T) (SignDigest, error) {
 	return DeriveSignDigest(HeaderRoot(r), BlockSigningDomain(objectDomain(p.String()))), nil
 }
 
-func VerifySignature[T any](p SigningPurpose, value *T, sig NativeSignature, key []byte) error {
+func VerifySignature[T any](policy SignaturePolicy, p SigningPurpose, value *T, sig NativeSignature, key KeyRecord) error {
 	d, err := SigningDigest(p, value)
 	if err != nil {
 		return err
 	}
-	if err := VerifyNativeDigest(d[:], sig[:], key); err != nil {
-		return fmt.Errorf("%s: %w", p, ErrInvalidSignatureValues)
+	if err := policy.VerifyDigest(d, sig, key); err != nil {
+		if errors.Is(err, ErrInvalidSignatureValues) {
+			err = ErrInvalidSignatureValues
+		}
+		return fmt.Errorf("%s: %w", p, err)
 	}
 	return nil
 }

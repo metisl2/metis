@@ -27,41 +27,8 @@ import (
 
 // H11's unsigned candidate straddles the first blob boundary in a Raw batch.
 func TestTwoBlobOpening(t *testing.T) {
-	file, err := os.Open("../spec/testvectors/settlement-capacity/history.tar.gz")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = file.Close() }()
-	gz, err := gzip.NewReader(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = gz.Close() }()
-	entries := tar.NewReader(gz)
 	const first, last = 7, 11
-	records := make([][]byte, last-first+1)
-	for {
-		h, err := entries.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !strings.HasPrefix(h.Name, "history/") || !strings.HasSuffix(h.Name, ".ssz") {
-			continue
-		}
-		height, err := strconv.Atoi(strings.TrimSuffix(filepath.Base(h.Name), ".ssz"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if height >= first && height <= last {
-			records[height-first], err = io.ReadAll(entries)
-			if err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
+	records := capacityRecords(t, first, last)
 	profile, err := jsonfile.Read[struct{ BlockIDDomain common.Hash }]("../genesis/profile.json")
 	if err != nil {
 		t.Fatal(err)
@@ -147,4 +114,55 @@ func TestTwoBlobOpening(t *testing.T) {
 		}
 	}
 	t.Logf("encoded %d bytes, H%d crosses the boundary, precompile gas %d", manifest.EncodedLength, crossHeight, 2*params.BlobTxPointEvaluationPrecompileGas)
+}
+
+func capacityRecords(t *testing.T, first, last int) [][]byte {
+	t.Helper()
+	if work := os.Getenv("METIS_CAPACITY_RUN"); work != "" {
+		records := make([][]byte, 0, last-first+1)
+		for height := first; height <= last; height++ {
+			raw, err := os.ReadFile(filepath.Join(work, "history", strconv.Itoa(height)+".ssz"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			records = append(records, raw)
+		}
+		return records
+	}
+	file, err := os.Open("../spec/testvectors/settlement-capacity/history.tar.gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = file.Close() }()
+	gz, err := gzip.NewReader(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = gz.Close() }()
+	entries := tar.NewReader(gz)
+	records := make([][]byte, last-first+1)
+	for {
+		h, err := entries.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(h.Name, "history/") || !strings.HasSuffix(h.Name, ".ssz") {
+			continue
+		}
+		height, err := strconv.Atoi(strings.TrimSuffix(filepath.Base(h.Name), ".ssz"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if height >= first && height <= last {
+			records[height-first], err = io.ReadAll(entries)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	return records
 }

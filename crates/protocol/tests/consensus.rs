@@ -245,7 +245,7 @@ fn verify_bid_set<'a>(
             &build,
         ],
     );
-    let packet = |bid: &Bid, sig: &[u8; 3309], desc: ObjectDescriptor| {
+    let packet = |bid: &Bid, sig: &[u8], desc: ObjectDescriptor| {
         assert_eq!(bid.auction_id, auction);
         assert_eq!((desc.object_type, desc.codec_version), (1, 1));
         if !(1..=o.max_candidate_bytes).contains(&desc.original_length) {

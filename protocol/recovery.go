@@ -21,7 +21,7 @@ type RecoveryNotice struct {
 // The development schema bounds the encoding; signature authorization is separate.
 type SignedRecoveryNotice struct {
 	Notice                           RecoveryNotice
-	OriginalHeightValidatorSignature []byte `ssz-max:"3309"`
+	OriginalHeightValidatorSignature []byte `ssz-max:"65536"`
 }
 
 type RecoveryNoticeID Hash

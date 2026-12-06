@@ -481,7 +481,7 @@ func TestFrozenSourceAttempt(t *testing.T) {
 		t.Fatal(err)
 	}
 	restored, again, err := n.auction().SignOpen(t.Context(), &clock, s, protocol.FirstAttempt)
-	if err != nil || restored != open || again != sig {
+	if err != nil || restored != open || !bytes.Equal(again, sig) {
 		t.Fatal("same-fact witness failed to recover durable signed Open", err)
 	}
 	secondAnchor, err := l1source.Authenticate(img.SourceAuthority(), second.Evidence)

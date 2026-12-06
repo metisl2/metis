@@ -266,7 +266,7 @@ func TestLoadedAuctionReceipts(t *testing.T) {
 			}
 			for _, receipt := range receipts {
 				bid, bidAt := receipt.Bid, receipt.At
-				if bid.Bid != r.Bid || bid.Signature != r.BidSignature {
+				if bid.Bid != r.Bid || !bytes.Equal(bid.Signature, r.BidSignature) {
 					continue
 				}
 				at, input, err := storage.ReceivedDelivery(db, r.Open.Height, 0)

@@ -305,7 +305,7 @@ func (i *Image) BidState() (state.BidState, error) {
 	if common.Hash(tree.Root()) != i.Commitments.ConsensusStateRoot {
 		return state.BidState{}, errors.New("native genesis root mismatch")
 	}
-	s := state.BidState{Tree: *tree, Members: make(map[uint64]state.Member), DA: m.DA, Delay: m.Economics.WithdrawalDelaySeconds, ValidatorKey: protocol.NativePublicKey(m.Validator.Key), MinBond: m.MinBondGwei, MaxBid: m.MaxBidGwei, Validator: state.Address(m.Validator.Beneficiary), FixedReward: m.Economics.FixedRewardGwei, SlashGwei: m.Economics.SlashGwei, JailSeconds: m.Economics.JailSeconds}
+	s := state.BidState{Tree: *tree, Members: make(map[uint64]state.Member), DA: m.DA, Delay: m.Economics.WithdrawalDelaySeconds, ValidatorKey: m.Validator.keyRecord(), MinBond: m.MinBondGwei, MaxBid: m.MaxBidGwei, Validator: state.Address(m.Validator.Beneficiary), FixedReward: m.Economics.FixedRewardGwei, SlashGwei: m.Economics.SlashGwei, JailSeconds: m.Economics.JailSeconds}
 	s.Custody.RewardPoolGwei = m.RewardPoolGwei
 	pending := make(map[uint64]uint64)
 	if m.Migration != nil {

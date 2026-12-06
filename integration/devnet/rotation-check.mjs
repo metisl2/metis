@@ -70,6 +70,7 @@ try {
   const before = await role();
   assert.equal(before.owner.toLowerCase(), owner.address.toLowerCase());
   assert.equal(before.operator, manifest.Sequencers[0].Key);
+  assert.equal(before.operatorAlgorithm, manifest.Sequencers[0].Algorithm);
   assert.equal(await rpc("full", "metis_getSequencer", "0x0"), null);
   const custody = await rpc("full", "metis_getCustody");
   assert.deepEqual(custody.head, before.head);
@@ -91,7 +92,11 @@ try {
     execFileSync("go", ["run", "./cmd/metis-node", "native-key", action, ...keyArgs, ...args], {
       encoding: "utf8",
     }).trim();
-  const { PublicKey: operator, KeyID: keyID } = JSON.parse(nativeKey("generate"));
+  const {
+    Algorithm: algorithm,
+    PublicKey: operator,
+    KeyID: keyID,
+  } = JSON.parse(nativeKey("generate"));
   const nonce = Number(
     BigInt(await rpc("full", "eth_getTransactionCount", owner.address, "latest")),
   );
@@ -214,7 +219,13 @@ try {
   await stop(root, "sequencer-a");
   writeFileSync(
     configPath,
-    JSON.stringify({ ...config, KeyFile: keyFile, PublicKey: operator, Coinbase: next.address }),
+    JSON.stringify({
+      ...config,
+      KeyFile: keyFile,
+      Algorithm: algorithm,
+      PublicKey: operator,
+      Coinbase: next.address,
+    }),
     { mode: 0o600 },
   );
   await start(root, "sequencer-a");

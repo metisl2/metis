@@ -1,10 +1,32 @@
 package state
 
 import (
+	"errors"
+	"reflect"
 	"testing"
 
+	"github.com/metisl2/metis/internal/testsigner"
 	"github.com/metisl2/metis/protocol"
 )
+
+func TestKeyRevealPolicyClassification(t *testing.T) {
+	network := protocol.NetworkInstanceID{1}
+	state := BidState{Tree: *New(network)}
+	reveal := protocol.KeyReveal{Sequence: 1, Algorithm: 2, PublicKey: []byte{3}}
+	request := protocol.HubRequest{Schema: protocol.RequestSchema, Instance: network, Sequence: reveal.Sequence, Kind: protocol.AppointValidator, EnqueuedHeight: 1,
+		KeyID: protocol.ConsensusKeyID(network, reveal.Algorithm, reveal.PublicKey)}
+	ctx := RequestContext{Instance: network, Height: 1, Parent: &state, SignaturePolicy: protocol.SignaturePolicyFor(testsigner.Profile)}
+	if _, err := state.consumeRequest(ctx, request, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctx.AuthenticateKeyReveals([]protocol.KeyReveal{reveal}); !errors.Is(err, ErrInvalidKeyReveal) || !errors.Is(err, protocol.ErrUnsupportedSignatureAlgorithm) {
+		t.Fatalf("pending request for an unapproved algorithm: %v", err)
+	}
+	ctx.SignaturePolicy = protocol.SignaturePolicyFor([32]byte{})
+	if err := ctx.AuthenticateKeyReveals([]protocol.KeyReveal{reveal}); !errors.Is(err, protocol.ErrUnknownSignatureProfile) || errors.Is(err, ErrInvalidKeyReveal) {
+		t.Fatalf("unknown protocol profile: %v", err)
+	}
+}
 
 func TestDelayedTopUpUsesEnqueueHeight(t *testing.T) {
 	for _, tc := range []struct {
@@ -16,7 +38,7 @@ func TestDelayedTopUpUsesEnqueueHeight(t *testing.T) {
 		next := BidState{Tree: *New(protocol.NetworkInstanceID{}), Members: map[uint64]Member{3: m}}
 		next.Custody.BondGwei = m.ActiveGwei
 		r := protocol.HubRequest{Kind: protocol.TopUp, Entity: 3, GweiAmount: 2, EnqueuedHeight: tc.height}
-		ok, err := next.applyRequest(RequestContext{Parent: &parent, Height: 6}, r, &RequestRecord{}, false, protocol.NativePublicKey{})
+		ok, err := next.applyRequest(RequestContext{Parent: &parent, Height: 6}, r, &RequestRecord{}, false, protocol.KeyRecord{})
 		wantBalance := m.ActiveGwei
 		if tc.want {
 			wantBalance += r.GweiAmount
@@ -39,7 +61,7 @@ func TestDurationParameterBounds(t *testing.T) {
 		s := BidState{FixedReward: 2, JailSeconds: 3, Delay: 4}
 		prior := s.NativeConfig
 		got := s.parameters(3, [5]uint64{1, tc.jail, tc.delay})
-		if got != tc.want || !got && s.NativeConfig != prior || got && (s.FixedReward != 1 || s.JailSeconds != tc.jail || s.Delay != tc.delay) {
+		if got != tc.want || !got && !reflect.DeepEqual(s.NativeConfig, prior) || got && (s.FixedReward != 1 || s.JailSeconds != tc.jail || s.Delay != tc.delay) {
 			t.Errorf("duration update jail=%d delay=%d accepted=%t config=%+v", tc.jail, tc.delay, got, s.NativeConfig)
 		}
 	}
@@ -51,7 +73,7 @@ func TestRestoreSequencerDuringExit(t *testing.T) {
 		m := Member{SlashRestricted: true, Exiting: exiting, ActiveGwei: 10}
 		parent := BidState{Members: map[uint64]Member{1: m}}
 		next := BidState{Tree: *New(protocol.NetworkInstanceID{}), Members: map[uint64]Member{1: m}}
-		ok, err := next.applyRequest(RequestContext{Parent: &parent}, protocol.HubRequest{Kind: protocol.RestoreSequencer, Entity: 1}, &RequestRecord{}, false, protocol.NativePublicKey{})
+		ok, err := next.applyRequest(RequestContext{Parent: &parent}, protocol.HubRequest{Kind: protocol.RestoreSequencer, Entity: 1}, &RequestRecord{}, false, protocol.KeyRecord{})
 		got := next.Members[1]
 		if err != nil || ok == exiting || got.SlashRestricted != exiting || got.Exiting != exiting {
 			t.Fatalf("exiting=%t restored=%t discipline=%+v error=%v", exiting, ok, got.Discipline, err)

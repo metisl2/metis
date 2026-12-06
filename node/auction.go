@@ -1,7 +1,6 @@
 package node
 
 import (
-	"bytes"
 	"context"
 	"errors"
 
@@ -18,9 +17,9 @@ func (n *Node) open(start, attempt uint64) (protocol.Open, error) {
 }
 
 func (n *Node) Produce(ctx context.Context, clock consensus.Clock, validator, sequencer *rolesigner.Signer, input protocol.Input) ([]byte, error) {
-	key := sequencer.PublicKey()
+	key := sequencer.Key()
 	for index, member := range n.native.Members {
-		if bytes.Equal(member.Key[:], key) {
+		if member.Key.Equal(key) {
 			return n.ProduceAuction(ctx, clock, validator, []consensus.Offer{{Index: index, Signer: sequencer, Input: input}})
 		}
 	}
@@ -32,7 +31,7 @@ func (n *Node) ProduceAuction(ctx context.Context, clock consensus.Clock, valida
 	}
 	validator.Coordinator().Lock()
 	defer validator.Coordinator().Unlock()
-	if !bytes.Equal(validator.PublicKey(), n.native.ValidatorKey[:]) {
+	if !validator.Key().Equal(n.native.ValidatorKey) {
 		return nil, errors.New("wrong validator")
 	}
 	if err := n.checkSigningHistory(validator); err != nil {
@@ -154,5 +153,5 @@ func (n *Node) VerifyOpenEnvelope(o *protocol.SignedOpen) error {
 	if err := n.round().ValidateOpenEnvelope(o.Open); err != nil {
 		return err
 	}
-	return protocol.VerifySignature(protocol.OpenSigning, &o.Open, o.Signature, n.native.ValidatorKey[:])
+	return protocol.VerifySignature(n.round().SignaturePolicy(), protocol.OpenSigning, &o.Open, o.Signature, n.native.ValidatorKey)
 }

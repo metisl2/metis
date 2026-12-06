@@ -294,7 +294,7 @@ func TestIndependentHistory(t *testing.T) {
 			}{
 				{"unattributable reveal bytes", func(r *protocol.Record) { r.OriginalInput[0] ^= 1 }},
 				{"auction Open differs from frozen parent or development profile", func(r *protocol.Record) { r.Open.Parent.BlockID[0] ^= 1 }},
-				{protocol.ResultSigning.String() + ": invalid signature values", func(r *protocol.Record) { r.Signature[64] ^= 1 }},
+				{protocol.ResultSigning.String() + ": invalid signature values", func(r *protocol.Record) { r.Signature = bytes.Clone(r.Signature); r.Signature[64] ^= 1 }},
 				{"missing timely delivery judgment", func(r *protocol.Record) { r.OriginalInput = nil }},
 			} {
 				r, err := protocol.DecodeRecord(raw)
@@ -718,7 +718,7 @@ func TestInterruptedCommit(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if sig, err := s.SignResult(t.Context(), &r.Header, materials); err != nil || sig != r.Signature {
+				if sig, err := s.SignResult(t.Context(), &r.Header, materials); err != nil || !bytes.Equal(sig, r.Signature) {
 					t.Fatalf("retransmit original signature: %v", err)
 				}
 				conflict := r.Header

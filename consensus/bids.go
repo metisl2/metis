@@ -1,7 +1,6 @@
 package consensus
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -13,15 +12,26 @@ import (
 	rolesigner "github.com/metisl2/metis/signer"
 )
 
-func (n *Auction) collectBids(ctx context.Context, clock Clock, s *rolesigner.Signer, offers []Offer, r *protocol.Record, services map[protocol.SignedBid]*Offer) ([]protocol.SignedBid, error) {
+// Keep the exact signed packet identity for receipt deduplication.
+type bidReceiptKey struct {
+	bid        protocol.Bid
+	descriptor protocol.ObjectDescriptor
+	signature  string
+}
+
+func receiptKey(b protocol.SignedBid) bidReceiptKey {
+	return bidReceiptKey{b.Bid, b.Descriptor, string(b.Signature)}
+}
+
+func (n *Auction) collectBids(ctx context.Context, clock Clock, s *rolesigner.Signer, offers []Offer, r *protocol.Record, services map[bidReceiptKey]*Offer) ([]protocol.SignedBid, error) {
 	o := r.Open
 	entries, err := s.BidReceipts(o)
 	if err != nil {
 		return nil, err
 	}
-	seen := make(map[protocol.SignedBid]struct{}, len(entries))
+	seen := make(map[bidReceiptKey]struct{}, len(entries))
 	for _, entry := range entries {
-		seen[entry] = struct{}{}
+		seen[receiptKey(entry)] = struct{}{}
 	}
 	exhausted := make(map[uint64]bool)
 	for _, offer := range offers {
@@ -36,13 +46,13 @@ func (n *Auction) collectBids(ctx context.Context, clock Clock, s *rolesigner.Si
 		if !ok || at < o.OpenTime || at > o.BidDeadline {
 			continue
 		}
-		if _, known := services[entry]; !known {
-			services[entry] = &offer
+		if _, known := services[receiptKey(entry)]; !known {
+			services[receiptKey(entry)] = &offer
 		}
-		if _, duplicate := seen[entry]; duplicate {
+		if _, duplicate := seen[receiptKey(entry)]; duplicate {
 			continue
 		}
-		seen[entry] = struct{}{}
+		seen[receiptKey(entry)] = struct{}{}
 		if err := s.StoreBidReceipt(o.Height, o.Attempt, uint64(len(entries)), at, entry); err != nil {
 			return nil, err
 		}
@@ -78,7 +88,7 @@ func (n *Auction) proposal(ctx context.Context, clock Clock, offer Offer, r *pro
 		return entry, entry.Bid.SequencerIndex == offer.Index, err
 	}
 	member, ok := n.Native.Members[offer.Index]
-	if !ok || offer.Signer == nil || !bytes.Equal(offer.Signer.PublicKey(), member.Key[:]) {
+	if !ok || offer.Signer == nil || !offer.Signer.Key().Equal(member.Key) {
 		return protocol.SignedBid{}, false, errors.New("wrong sequencer signer")
 	}
 	eligible := member.JailUntil <= r.Open.OpenTime && n.Native.ValidateBid(offer.Index, offer.Input.BidGwei) == nil

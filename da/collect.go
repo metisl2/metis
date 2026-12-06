@@ -235,7 +235,10 @@ func (b *batchStream) admit(h uint64, raw []byte, domain protocol.BlockIDDomain)
 	if err != nil {
 		return nil, err
 	}
-	authSize := 1 + len(r.RawSignatures())*len(protocol.NativeSignature{})
+	authSize, err := rawSignaturesSize(r.RawSignatures())
+	if err != nil {
+		return nil, err
+	}
 	size := len(encoded) + 4
 	reserved := authFrameBytes + b.authBytes + authSize
 	if reserved+b.total+size > MaxBatchBytes {

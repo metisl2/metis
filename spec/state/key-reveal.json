@@ -58,13 +58,8 @@
     "payload": "SSZ(List[KeyReveal,16])",
     "omitWhenEmpty": true
   },
-  "algorithms": {
-    "1": {
-      "name": "ML-DSA-65",
-      "publicKeyBytes": 1952,
-      "proofOfPossessionBytes": 3309
-    }
-  },
+  "signatureRegistry": "../../protocol/signature-policy.json",
+  "algorithmEligibility": "source Protocol Profile at the height containing the reveal",
   "unknownAlgorithm": "reject activation",
   "wireOnlyExample": {
     "reveals": [

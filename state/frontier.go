@@ -13,8 +13,8 @@ import (
 // members, fits within this native-leaf budget.
 const MaxFrontierLeaves = 4096
 
-// The largest opened value in this source profile is the ML-DSA-65 KeyRecord.
-const MaxOpenedValueBytes = 2 + len(protocol.NativePublicKey{})
+// The largest opened value is a KeyRecord with its SSZ offset.
+const MaxOpenedValueBytes = 2 + 4 + protocol.MaxKeyPublicBytes
 
 // Frontier opens exactly the leaves read or replaced by a transition. Opaque
 // subtrees retain their authenticated digest and cannot be traversed.

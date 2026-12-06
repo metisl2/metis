@@ -12,9 +12,10 @@ import (
 )
 
 const (
-	RawReplay      uint8 = 1
-	ProvenReplay   uint8 = 2
-	authFrameBytes       = 4 + 1 + 32 // segment stream extent, mode and list commitment
+	RawReplay               uint8 = 1
+	ProvenReplay            uint8 = 2
+	rawSignatureLengthBytes       = 4
+	authFrameBytes                = 4 + 1 + 32 // segment stream extent, mode and list commitment
 )
 
 func (m BatchManifest) initialAuthCommitment() common.Hash {
@@ -57,12 +58,17 @@ func rawFrame(m BatchManifest, segments []byte, records [][]byte) ([]byte, error
 		if len(sigs) != expected {
 			return nil, errors.New("missing original signature")
 		}
-		if len(stream)+1+len(sigs)*len(protocol.NativeSignature{}) > MaxBatchBytes {
+		size, err := rawSignaturesSize(sigs)
+		if err != nil {
+			return nil, err
+		}
+		if len(stream)+size > MaxBatchBytes {
 			return nil, errors.New("raw authentication exceeds batch budget")
 		}
 		stream = append(stream, byte(len(sigs))) // #nosec G115 -- at most MaxSequencers + 4 original signatures.
-		for i := range sigs {
-			stream = append(stream, sigs[i][:]...)
+		for _, sig := range sigs {
+			stream = binary.LittleEndian.AppendUint32(stream, uint32(len(sig))) // #nosec G115 -- rawSignaturesSize bounds each signature.
+			stream = append(stream, sig...)
 		}
 	}
 	return stream, nil
@@ -115,19 +121,37 @@ func recoverRawFrame(m BatchManifest, stream []byte) ([][]byte, error) {
 	return records, nil
 }
 
+func rawSignaturesSize(sigs []protocol.NativeSignature) (int, error) {
+	size := 1
+	for _, sig := range sigs {
+		if len(sig) == 0 || len(sig) > protocol.MaxNativeSignatureBytes {
+			return 0, errors.New("invalid raw signature length")
+		}
+		size += rawSignatureLengthBytes + len(sig)
+	}
+	return size, nil
+}
+
 func consumeRawSignatures(auth []byte) ([]protocol.NativeSignature, []byte, error) {
 	if len(auth) == 0 {
 		return nil, nil, errors.New("missing signature sidecar")
 	}
 	count := int(auth[0])
 	auth = auth[1:]
-	if count > protocol.MaxSequencers+4 || count*len(protocol.NativeSignature{}) > len(auth) {
-		return nil, nil, errors.New("invalid signature sidecar length")
+	if count == 0 || count > protocol.MaxSequencers+4 {
+		return nil, nil, errors.New("invalid signature sidecar count")
 	}
 	sigs := make([]protocol.NativeSignature, count)
-	for j := range sigs {
-		copy(sigs[j][:], auth)
-		auth = auth[len(sigs[j]):]
+	for i := range sigs {
+		if len(auth) < rawSignatureLengthBytes {
+			return nil, nil, errors.New("short raw signature length")
+		}
+		length := binary.LittleEndian.Uint32(auth)
+		auth = auth[rawSignatureLengthBytes:]
+		if length == 0 || length > protocol.MaxNativeSignatureBytes || uint64(length) > uint64(len(auth)) {
+			return nil, nil, errors.New("invalid raw signature length")
+		}
+		sigs[i], auth = auth[:length], auth[length:]
 	}
 	return sigs, auth, nil
 }

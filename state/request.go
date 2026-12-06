@@ -1,7 +1,6 @@
 package state
 
 import (
-	"bytes"
 	"errors"
 	"math"
 
@@ -17,6 +16,7 @@ const (
 )
 
 type RequestContext struct {
+	SignaturePolicy               protocol.SignaturePolicy
 	Instance                      [32]byte
 	Hub                           common.Address
 	Height, ExecutionHeight, Time uint64
@@ -72,10 +72,13 @@ var errNotPending = errors.New("no pending key request at sequence")
 
 type resolvedKeyReveal struct {
 	request protocol.HubRequest
-	key     protocol.NativePublicKey
+	key     protocol.KeyRecord
 }
 
 func (c *RequestContext) AuthenticateKeyReveals(reveals []protocol.KeyReveal) error {
+	if !c.SignaturePolicy.Known() {
+		return protocol.ErrUnknownSignatureProfile
+	}
 	resolved := make([]resolvedKeyReveal, 0, len(reveals))
 	for i := range reveals {
 		v := &reveals[i]
@@ -92,7 +95,7 @@ func (c *RequestContext) AuthenticateKeyReveals(reveals []protocol.KeyReveal) er
 		if r.Instance != c.Instance || r.Sequence != v.Sequence || !r.KeyRequest() {
 			return errors.New("invalid authenticated pending request")
 		}
-		key, err := v.AuthenticatedKey(r, c.Hub)
+		key, err := v.AuthenticatedKey(r, c.Hub, c.SignaturePolicy)
 		if err != nil {
 			return errors.Join(ErrInvalidKeyReveal, err)
 		}
@@ -141,7 +144,7 @@ func (s *BidState) consumeRequest(c RequestContext, r protocol.HubRequest, trans
 	case r.KeyRequest():
 		err = s.stageKeyRequest(c, r, &rec, transferred)
 	default:
-		accepted, err = s.applyRequest(c, r, &rec, transferred, protocol.NativePublicKey{})
+		accepted, err = s.applyRequest(c, r, &rec, transferred, protocol.KeyRecord{})
 	}
 	if err != nil {
 		return false, err
@@ -191,7 +194,7 @@ func (r *RequestRecord) recordOutcome(c RequestContext, accepted bool) {
 	}
 }
 
-func (s *BidState) applyRequest(c RequestContext, r protocol.HubRequest, rec *RequestRecord, transferred bool, key protocol.NativePublicKey) (bool, error) {
+func (s *BidState) applyRequest(c RequestContext, r protocol.HubRequest, rec *RequestRecord, transferred bool, key protocol.KeyRecord) (bool, error) {
 	m, exists := s.Members[r.Entity]
 	parent, parentExists := c.Parent.Members[r.Entity]
 	owner := !transferred && parentExists && parent.Owner == Address(r.Applicant) && m.Owner == parent.Owner
@@ -210,7 +213,7 @@ func (s *BidState) applyRequest(c RequestContext, r protocol.HubRequest, rec *Re
 		m.Qualify(c.Parent.MinBond)
 		s.Custody.BondGwei += r.GweiAmount
 	case protocol.CreateSequencer:
-		if len(s.Members) >= protocol.MaxSequencers || s.keyInUse(key[:], 0) || r.Beneficiary == (common.Address{}) || r.GweiAmount == 0 || r.GweiAmount > math.MaxUint64-s.Custody.BondGwei {
+		if len(s.Members) >= protocol.MaxSequencers || s.keyInUse(key, 0) || r.Beneficiary == (common.Address{}) || r.GweiAmount == 0 || r.GweiAmount > math.MaxUint64-s.Custody.BondGwei {
 			return false, nil
 		}
 		r.Entity = uint64(len(s.Members) + 1)
@@ -233,11 +236,11 @@ func (s *BidState) applyRequest(c RequestContext, r protocol.HubRequest, rec *Re
 	return true, s.putMember(r.Entity, m)
 }
 
-func (s *BidState) appointValidator(beneficiary common.Address, key protocol.NativePublicKey) (bool, error) {
+func (s *BidState) appointValidator(beneficiary common.Address, key protocol.KeyRecord) (bool, error) {
 	if beneficiary == (common.Address{}) {
 		return false, nil
 	}
-	if s.ValidatorKey != key {
+	if !s.ValidatorKey.Equal(key) {
 		if _, err := s.commitKey(key); err != nil {
 			return false, err
 		}
@@ -247,7 +250,7 @@ func (s *BidState) appointValidator(beneficiary common.Address, key protocol.Nat
 	return true, nil
 }
 
-func applyRole(c RequestContext, r protocol.HubRequest, m *Member, parent Member, owner bool, s *BidState, key protocol.NativePublicKey) bool {
+func applyRole(c RequestContext, r protocol.HubRequest, m *Member, parent Member, owner bool, s *BidState, key protocol.KeyRecord) bool {
 	switch r.Kind {
 	case protocol.Exit:
 		if !owner || m.Exiting {
@@ -266,7 +269,7 @@ func applyRole(c RequestContext, r protocol.HubRequest, m *Member, parent Member
 		}
 		m.SlashRestricted = false
 	case protocol.SetSequencerKey:
-		if !owner || m.Exiting || s.keyInUse(key[:], r.Entity) {
+		if !owner || m.Exiting || s.keyInUse(key, r.Entity) {
 			return false
 		}
 		m.Key = key
@@ -303,9 +306,9 @@ func transferOwner(r protocol.HubRequest, m *Member, parent Member, owner bool) 
 	return true
 }
 
-func (s *BidState) keyInUse(key []byte, except uint64) bool {
+func (s *BidState) keyInUse(key protocol.KeyRecord, except uint64) bool {
 	for i, m := range s.Members {
-		if i != except && bytes.Equal(key, m.Key[:]) {
+		if i != except && key.Equal(m.Key) {
 			return true
 		}
 	}

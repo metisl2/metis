@@ -1,6 +1,7 @@
 //! Native Metis protocol types and height transitions.
 
-pub use metis_native_state::NativePublicKey;
+mod signature;
+pub use signature::{KeyRecord, MAX_NATIVE_SIGNATURE_BYTES, ML_DSA_65_ALGORITHM, SignaturePolicy};
 
 mod block;
 pub mod bridge;
@@ -79,24 +80,6 @@ pub mod l1;
 pub mod native;
 pub mod normal;
 pub mod payload;
-
-/// Pure FIPS 204 ML-DSA-65 over the source profile's domain-separated digest.
-pub fn verify_native_signature(key: &[u8], digest: &[u8; 32], signature: &[u8]) -> bool {
-    use ml_dsa::{KeyInit, MlDsa65, Signature, Verifier, VerifyingKey};
-    let Ok(key) = VerifyingKey::<MlDsa65>::new_from_slice(key) else {
-        return false;
-    };
-    let Ok(signature) = Signature::<MlDsa65>::try_from(signature) else {
-        return false;
-    };
-    key.verify(digest, &signature).is_ok()
-}
-
-pub const ML_DSA_65_ALGORITHM: u16 = 1;
-
-pub fn native_key_id(network: [u8; 32], key: &[u8]) -> [u8; 32] {
-    consensus_key_id(network, ML_DSA_65_ALGORITHM, key)
-}
 
 pub fn consensus_key_id(network: [u8; 32], algorithm: u16, key: &[u8]) -> [u8; 32] {
     keccak256(

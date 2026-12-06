@@ -34,7 +34,7 @@ struct Bond {
 }
 #[derive(Clone, RlpDecodable, TreeHash)]
 struct Identity {
-    key: crate::NativePublicKey,
+    key: crate::KeyRecord,
     owner: [u8; 20],
     beneficiary: [u8; 20],
     permission: bool,
@@ -81,7 +81,7 @@ struct Custody {
 #[derive(RlpDecodable)]
 struct Config {
     ledger: Ledger,
-    validator: crate::NativePublicKey,
+    validator: crate::KeyRecord,
     delay: u64,
     da: Fees,
     consumed: u64,
@@ -104,11 +104,8 @@ pub struct NativeParent<'a> {
 fn container(fields: &[Root]) -> Root {
     tree_hash::merkle_root(fields.as_flattened(), fields.len()).0
 }
-fn key_record_root(key: &crate::NativePublicKey) -> Root {
-    container(&[
-        crate::ML_DSA_65_ALGORITHM.tree_hash_root().0,
-        key.tree_hash_root().0,
-    ])
+fn key_record_root(key: &crate::KeyRecord) -> Root {
+    key.tree_hash_root().0
 }
 fn commit_outbox(
     frontier: &mut Frontier,
@@ -174,7 +171,7 @@ impl<'a> NativeParent<'a> {
         for (i, m) in self.members.iter().enumerate() {
             let k = (i as u64 + 1).to_le_bytes();
             let identity = &m.identity;
-            let id = crate::native_key_id(self.network.0.0, &identity.key);
+            let id = identity.key.id(self.network.0.0);
             put(namespace::KEY_RECORD, &id, key_record_root(&identity.key))?;
             put(
                 namespace::IDENTITY,
@@ -196,7 +193,7 @@ impl<'a> NativeParent<'a> {
             }
         }
         let c = &self.config;
-        let id = crate::native_key_id(self.network.0.0, &c.validator);
+        let id = c.validator.id(self.network.0.0);
         put(namespace::KEY_RECORD, &id, key_record_root(&c.validator))?;
         put(
             namespace::VALIDATOR,
@@ -236,7 +233,7 @@ impl<'a> NativeParent<'a> {
     pub fn root(&self) -> Result<Hash> {
         self.frontier.root().map_err(anyhow::Error::msg)
     }
-    pub fn validator(&self) -> &crate::NativePublicKey {
+    pub fn validator(&self) -> &crate::KeyRecord {
         &self.config.validator
     }
     pub fn penalty_gwei(&self) -> u64 {
@@ -253,7 +250,7 @@ impl<'a> NativeParent<'a> {
             f.maximum,
         )
     }
-    pub fn bidder(&self, b: &Bid, open: u64) -> Result<crate::NativePublicKey> {
+    pub fn bidder(&self, b: &Bid, open: u64) -> Result<&crate::KeyRecord> {
         let index = b.sequencer_index.checked_sub(1).context("zero bidder")?;
         let m = self
             .members
@@ -272,7 +269,7 @@ impl<'a> NativeParent<'a> {
                     .is_some_and(|budget| b.amount <= budget),
             "ineligible bid"
         );
-        Ok(m.identity.key)
+        Ok(&m.identity.key)
     }
     /// Apply the signed outcome using the prefix reproduced by the EVM and the authenticated source plan.
     pub fn apply(
@@ -290,7 +287,8 @@ impl<'a> NativeParent<'a> {
             use ssz::Decode;
             let input = crate::normal::Input::from_ssz_bytes(&r.original_input)
                 .map_err(|_| anyhow::anyhow!("invalid candidate input"))?;
-            let keys = self.resolve_key_reveals(&input.key_reveals, hub)?;
+            let policy = crate::SignaturePolicy::for_profile(r.header.protocol_profile)?;
+            let keys = self.resolve_key_reveals(&input.key_reveals, hub, &policy)?;
             if key_penalty {
                 ensure!(keys.is_none(), "key reveal penalty lacks an invalid reveal");
                 Vec::new()

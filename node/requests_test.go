@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -639,7 +640,7 @@ func TestDeferredHubUpgrades(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx := state.RequestContext{Instance: recovered.profile.Instance, Hub: hub, Height: nextOpen.Height, ExecutionHeight: e, Time: nextOpen.ExecutionTime, Parent: recovered.native}
+	ctx := state.RequestContext{SignaturePolicy: protocol.SignaturePolicyFor(testsigner.Profile), Instance: recovered.profile.Instance, Hub: hub, Height: nextOpen.Height, ExecutionHeight: e, Time: nextOpen.ExecutionTime, Parent: recovered.native}
 	if _, err := trial.EndNormal(ctx, 1, 1, prefix[:1]); err == nil || err.Error() != "hub request sequence mismatch" {
 		t.Fatalf("resubmitted original sequence 17 after recovery: %v", err)
 	}
@@ -874,7 +875,7 @@ func TestOperatorRotation(t *testing.T) {
 		f.tx(3, f.n.frozen.Escrow, 2000, "createSequencer", owner, owner, f.keyID(createKey)),
 		f.tx(3, f.n.frozen.Escrow, 2000, "createSequencer", owner, owner, f.keyID(createKey)),
 		f.tx(3, hub, 0, "configurePayout", uint64(3), beneficiary))
-	if f.n.native.ValidatorKey != protocol.NativePublicKey(oldValidator.PublicKey()) || f.n.native.Members[1].Key != protocol.NativePublicKey(oldOperator.PublicKey()) || len(f.n.native.Members) != 2 || f.el().GetBalance(f.n.frozen.Escrow).CmpUint64(4000*params.GWei) != 0 {
+	if !f.n.native.ValidatorKey.Equal(oldValidator.Key()) || !f.n.native.Members[1].Key.Equal(oldOperator.Key()) || len(f.n.native.Members) != 2 || f.el().GetBalance(f.n.frozen.Escrow).CmpUint64(4000*params.GWei) != 0 {
 		t.Fatal("key commitments changed roles or consumed escrow")
 	}
 	for i := uint64(1); i <= 6; i++ {
@@ -938,10 +939,10 @@ func TestOperatorRotation(t *testing.T) {
 		}
 	}
 	member := after.Members[3]
-	if len(after.Members) != 3 || member.Key != protocol.NativePublicKey(createKey) || member.Owner != state.Address(owner) || member.Beneficiary != state.Address(owner) || member.ActiveGwei != 2000 || member.Permission || member.CreationHeight != 2 || requestAt(t, after, 5).Entity != 0 || requestAt(t, after, 6).Entity != 3 || f.el().GetBalance(f.n.frozen.Escrow).CmpUint64(2000*params.GWei) != 0 {
+	if len(after.Members) != 3 || !member.Key.Equal(protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, PublicKey: createKey}) || member.Owner != state.Address(owner) || member.Beneficiary != state.Address(owner) || member.ActiveGwei != 2000 || member.Permission || member.CreationHeight != 2 || requestAt(t, after, 5).Entity != 0 || requestAt(t, after, 6).Entity != 3 || f.el().GetBalance(f.n.frozen.Escrow).CmpUint64(2000*params.GWei) != 0 {
 		t.Fatal("creation allocated the wrong identity, permission or deposit")
 	}
-	if after.ValidatorKey != protocol.NativePublicKey(key) || after.Validator != state.Address(beneficiary) || after.Members[1].Key != protocol.NativePublicKey(newOp) || !after.Members[1].Permission {
+	if !after.ValidatorKey.Equal(protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, PublicKey: key}) || after.Validator != state.Address(beneficiary) || !after.Members[1].Key.Equal(protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, PublicKey: newOp}) || !after.Members[1].Permission {
 		t.Fatal("wrong successor keys or permission")
 	}
 	client := f.rpcClient()
@@ -973,7 +974,7 @@ func TestOperatorRotation(t *testing.T) {
 	f.val, f.seq = next, operator
 	f.normal(f.tx(3, hub, 0, "configurePayout", uint64(3), beneficiary), f.tx(4, hub, 0, "authorizeSequencer", uint64(3), true),
 		f.tx(4, hub, 0, "appointValidator", owner, f.keyID(key)))
-	if requestAt(t, f.replica.native, 10).Status != state.Accepted || f.replica.native.Validator != state.Address(owner) || f.replica.native.ValidatorKey != protocol.NativePublicKey(key) {
+	if requestAt(t, f.replica.native, 10).Status != state.Accepted || f.replica.native.Validator != state.Address(owner) || !f.replica.native.ValidatorKey.Equal(protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, PublicKey: key}) {
 		t.Fatal("beneficiary change did not retain the current Validator key")
 	}
 	if f.replica.native.Members[3].Beneficiary != state.Address(beneficiary) || !f.replica.native.Members[3].Permission {
@@ -1049,7 +1050,7 @@ func TestConsecutiveKeyRotations(t *testing.T) {
 		f.tx(4, f.n.frozen.Hub, 0, "appointValidator", adminAddress, f.keyID(f.val.PublicKey())),
 		f.tx(4, f.n.frozen.Hub, 0, "appointValidator", newBeneficiary, f.keyID(reveals[1].PublicKey)))
 	after := f.replica.native
-	if after.ValidatorKey != protocol.NativePublicKey(reveals[1].PublicKey) || after.Members[1].Key != protocol.NativePublicKey(reveals[3].PublicKey) {
+	if !after.ValidatorKey.Equal(protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, PublicKey: reveals[1].PublicKey}) || !after.Members[1].Key.Equal(protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, PublicKey: reveals[3].PublicKey}) {
 		t.Fatal("last accepted reveal did not bind its role")
 	}
 	if requestAt(t, after, 5).Status != state.PendingKey || requestAt(t, after, 6).Status != state.Accepted || after.Validator != state.Address(newBeneficiary) {
@@ -1060,25 +1061,25 @@ func TestConsecutiveKeyRotations(t *testing.T) {
 	if _, err := f.n.AdmitKeyReveal(stale); err == nil || err.Error() != "no pending key request at sequence" {
 		t.Fatalf("terminal beneficiary-only update accepted a reveal: %v", err)
 	}
-	registered := make(map[protocol.KeyRecord]bool)
+	registered := make(map[protocol.Hash]bool)
 	for _, leaf := range after.Tree.LedgerLeaves() {
 		if leaf.Namespace == state.KeyRecordNamespace {
 			var key protocol.KeyRecord
 			if err := protocol.UnmarshalSSZ(&key, leaf.Data); err != nil {
 				t.Fatal(err)
 			}
-			registered[key] = true
+			registered[key.ID(protocol.NetworkInstanceID(f.n.profile.Instance))] = true
 		}
 	}
 	for _, v := range reveals {
-		if requestAt(t, after, v.Sequence).Status != state.Accepted || !registered[protocol.NativePublicKey(v.PublicKey).Record()] {
+		if requestAt(t, after, v.Sequence).Status != state.Accepted || !registered[f.keyID(v.PublicKey)] {
 			t.Fatalf("missing accepted key registration for sequence %d", v.Sequence)
 		}
 	}
 }
 
 func (f *requestHistory) keyID(pub []byte) protocol.Hash {
-	return protocol.NativePublicKey(pub).ID(protocol.NetworkInstanceID(f.n.profile.Instance))
+	return protocol.ConsensusKeyID(protocol.NetworkInstanceID(f.n.profile.Instance), protocol.MLDSA65Algorithm, pub)
 }
 func (f *requestHistory) reveal(seq uint64, key *ecdsa.PrivateKey) protocol.KeyReveal {
 	f.t.Helper()
@@ -1356,7 +1357,7 @@ func TestRequestAuthorityAndExit(t *testing.T) {
 	valid := f.reveal(2, newKey)
 	invalid := valid
 	invalid.Sequence = 1
-	if _, err := f.n.AdmitKeyReveal(invalid); err == nil || requestAt(t, f.n.native, 1).Status != state.PendingKey || f.n.native.Members[1].Permission || f.n.native.Members[1].Key == protocol.NativePublicKey(op) {
+	if _, err := f.n.AdmitKeyReveal(invalid); err == nil || requestAt(t, f.n.native, 1).Status != state.PendingKey || f.n.native.Members[1].Permission || f.n.native.Members[1].Key.Equal(protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, PublicKey: op}) {
 		t.Fatal("premature activation or invalid proof")
 	}
 	f.block(consensus.Offer{Index: 2, Signer: f.other, Input: protocol.Input{BidGwei: 1, KeyReveals: []protocol.KeyReveal{valid}, Transactions: [][]byte{
@@ -1366,7 +1367,7 @@ func TestRequestAuthorityAndExit(t *testing.T) {
 		f.tx(4, hub, 0, "restoreSequencer", uint64(1)),
 	}}})
 	m := f.n.native.Members[1]
-	if m.Key != protocol.NativePublicKey(op) || !m.Exiting || m.Exited || m.ActiveGwei != 0 || m.PendingGwei != 20999 || requestAt(t, f.n.native, 6).Status != state.Rejected || requestAt(t, f.n.native, 8).Status != state.Rejected {
+	if !m.Key.Equal(protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, PublicKey: op}) || !m.Exiting || m.Exited || m.ActiveGwei != 0 || m.PendingGwei != 20999 || requestAt(t, f.n.native, 6).Status != state.Rejected || requestAt(t, f.n.native, 8).Status != state.Rejected {
 		t.Fatal("exiting entity allowed replenishment or restoration")
 	}
 	for i, want := range []uint8{state.PendingKey, state.Accepted, state.Accepted, state.Accepted, state.Accepted, state.Rejected, state.Reserved, state.Rejected} {
@@ -1510,7 +1511,7 @@ func (f *requestHistory) outcome(kind protocol.CommitResult, index uint64, signe
 	parent := *f.replica.native
 	members := maps.Clone(parent.Members)
 	f.block(offer)
-	if !maps.Equal(members, parent.Members) {
+	if !reflect.DeepEqual(members, parent.Members) {
 		t.Fatal("qualification modified parent members")
 	}
 	r, err := protocol.DecodeRecord(f.steps[len(f.steps)-1].Record)
@@ -1833,7 +1834,7 @@ func TestInvalidKeyReveal(t *testing.T) {
 		f.replica.native.Custody.PendingPenaltyGwei != 0 || !f.el().GetBalance(treasury).Eq(settled) || !f.el().GetBalance(escrow).Eq(deposits) {
 		t.Fatal("next NORMAL failed to settle or resolve the pending request independently")
 	}
-	active := state.RequestContext{Parent: f.replica.native, Hub: f.n.frozen.Hub, Instance: f.n.profile.Instance}
+	active := state.RequestContext{SignaturePolicy: protocol.SignaturePolicyFor(testsigner.Profile), Parent: f.replica.native, Hub: f.n.frozen.Hub, Instance: f.n.profile.Instance}
 	if err := active.AuthenticateKeyReveals(good[:1]); !errors.Is(err, state.ErrInvalidKeyReveal) {
 		t.Fatalf("repeated terminal sequence: %v", err)
 	}
@@ -1890,7 +1891,7 @@ func TestRejectedKeyRevealReplay(t *testing.T) {
 	}
 	reveal := f.reveal(sequence, fixtureFor(f.seq).key)
 	roles := len(f.replica.native.Members)
-	if f.replica.native.Members[registeredSequencer].Key != protocol.NativePublicKey(reveal.PublicKey) {
+	if !f.replica.native.Members[registeredSequencer].Key.Equal(protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, PublicKey: reveal.PublicKey}) {
 		t.Fatal("creation did not reuse an active Sequencer key")
 	}
 	f.withReveals([]protocol.KeyReveal{reveal})
@@ -1944,7 +1945,7 @@ func TestRejectedKeyRevealReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	request := state.RequestContext{Parent: &opened, Hub: f.n.frozen.Hub, Instance: f.n.profile.Instance}
+	request := state.RequestContext{SignaturePolicy: protocol.SignaturePolicyFor(testsigner.Profile), Parent: &opened, Hub: f.n.frozen.Hub, Instance: f.n.profile.Instance}
 	if err := request.AuthenticateKeyReveals([]protocol.KeyReveal{reveal}); !errors.Is(err, sszutils.ErrUnexpectedEOF) {
 		t.Fatalf("withheld rejected status did not stop verification: %v", err)
 	}
@@ -2021,7 +2022,7 @@ func checkKeyRevealEvidence(t *testing.T, verifier *Node, r *protocol.Record, st
 	if err != nil {
 		t.Fatal(err)
 	}
-	context := state.RequestContext{Parent: &parent, Hub: verifier.frozen.Hub, Instance: verifier.profile.Instance}
+	context := state.RequestContext{SignaturePolicy: protocol.SignaturePolicyFor(testsigner.Profile), Parent: &parent, Hub: verifier.frozen.Hub, Instance: verifier.profile.Instance}
 	valid := good[0]
 	wrongAlgorithm := valid
 	wrongAlgorithm.Algorithm++
@@ -2100,6 +2101,7 @@ func checkKeyRevealEvidence(t *testing.T, verifier *Node, r *protocol.Record, st
 		leaf.Data = original
 	}
 	changed := *r
+	changed.BidSignature = bytes.Clone(changed.BidSignature)
 	changed.BidSignature[0] ^= 1
 	if _, _, _, err := verifier.round().Evaluate(t.Context(), &changed); !errors.Is(err, protocol.ErrInvalidSignatureValues) {
 		t.Fatalf("unauthenticated winner: %v", err)

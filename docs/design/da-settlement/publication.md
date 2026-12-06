@@ -140,7 +140,7 @@ For an invalid KeyReveal ruling, retain the complete candidate bytes bound by th
 
 Raw Replay publishes all original stage signatures in a bounded authentication envelope. The receiver and State Guest each verify every obligation using the historical public key. Proven Replay publishes the same unsigned inputs and a single batch Signature Proof. Its public values bind the signature program and the complete obligation list. The receiver verifies the exact proof from the blobs against the approved program and independently derived list. An unavailable or invalid proof permits a new Raw publication with complete originals.
 
-Frame the record-aligned segment stream and one authentication envelope before packing the whole stream into blobs. Validate each extent, per-height count, mode and the end of the envelope. ReplayCommitment covers the unsigned SSZ records. BatchID also commits to the authentication mode, AuthListCommitment and the ordered versioned hashes of the exact carrier bytes.
+Frame the record-aligned segment stream and one authentication envelope before packing the whole stream into blobs. In Raw Replay each height has a uint8 signature count followed by the ordered signatures. Each signature is prefixed by its little-endian uint32 byte length within 1–65,536. Charge the count, prefixes and exact signature bytes to the raw authentication budget and enforce the reconstructed signed Record limit. Validate each extent, per-height count, mode and the end of the envelope. ReplayCommitment covers the unsigned SSZ records. BatchID also commits to the authentication mode, AuthListCommitment and the ordered versioned hashes of the exact carrier bytes.
 
 ## 4. Segment, Compression, and Blob Packing
 

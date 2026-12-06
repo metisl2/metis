@@ -25,9 +25,9 @@ func collectDirect(ctx context.Context, clock Clock, s *rolesigner.Signer, offer
 	if err != nil {
 		return nil, err
 	}
-	seen := make(map[protocol.SignedBid]bool, len(entries))
+	seen := make(map[bidReceiptKey]bool, len(entries))
 	for _, e := range entries {
-		seen[e] = true
+		seen[receiptKey(e)] = true
 	}
 	intake := bidIntake{metrics: telemetry.From(ctx), clock: clock, s: s, o: o, seen: seen, entries: entries, tail: make(chan struct{})}
 	close(intake.tail)
@@ -68,10 +68,10 @@ func (n *Auction) BuildPoolBid(ctx context.Context, clock Clock, s *rolesigner.S
 		return zero, err
 	}
 	m, ok := n.Native.Members[index]
-	if !ok || !bytes.Equal(m.Key[:], s.PublicKey()) {
+	if !ok || !m.Key.Equal(s.Key()) {
 		return zero, errors.New("wrong sequencer key")
 	}
-	if err := protocol.VerifySignature(protocol.OpenSigning, &o, sig, n.Native.ValidatorKey[:]); err != nil {
+	if err := protocol.VerifySignature(n.SignaturePolicy(), protocol.OpenSigning, &o, sig, n.Native.ValidatorKey); err != nil {
 		return zero, err
 	}
 	r := protocol.Record{Open: o, OpenSignature: sig}
@@ -210,7 +210,7 @@ type bidIntake struct {
 	clock      Clock
 	s          *rolesigner.Signer
 	o          protocol.Open
-	seen       map[protocol.SignedBid]bool
+	seen       map[bidReceiptKey]bool
 	entries    []protocol.SignedBid
 	storageErr error
 }
@@ -234,7 +234,7 @@ func (in *bidIntake) receive(index uint64, read func() (protocol.SignedBid, erro
 	if e.Bid.SequencerIndex != index {
 		return errors.New("unexpected bidder")
 	}
-	if in.seen[e] {
+	if in.seen[receiptKey(e)] {
 		return nil
 	}
 	if at < in.o.OpenTime || at > in.o.BidDeadline {
@@ -255,7 +255,7 @@ func (in *bidIntake) receive(index uint64, read func() (protocol.SignedBid, erro
 		in.storageErr = err
 		return err
 	}
-	in.seen[e] = true
+	in.seen[receiptKey(e)] = true
 	in.entries = append(in.entries, e)
 	return nil
 }

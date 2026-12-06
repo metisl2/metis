@@ -425,7 +425,7 @@ func checkPoolBidRetry(t *testing.T, n *Node, clock consensus.Clock, validator, 
 	}
 	defer func() { _ = empty.Close() }()
 	repeated, err := n.BuildPoolBid(t.Context(), clock, sequencer, empty, o, sig, 1, consensus.PoolBidPrices{EmptyGwei: 1, FundedGwei: 2})
-	if err != nil || repeated != original {
+	if err != nil || !reflect.DeepEqual(repeated, original) {
 		t.Fatalf("changed signed bid after pool loss: %v", err)
 	}
 	// A second revision of the same Open supersedes the first on recovery.
@@ -441,7 +441,7 @@ func checkPoolBidRetry(t *testing.T, n *Node, clock consensus.Clock, validator, 
 		t.Fatalf("raised bid: %v", err)
 	}
 	recovered, err := n.BuildPoolBid(t.Context(), clock, sequencer, empty, o, sig, 1, prices)
-	if err != nil || recovered != raised {
+	if err != nil || !reflect.DeepEqual(recovered, raised) {
 		t.Fatalf("did not recover highest reserved revision: %v", err)
 	}
 

@@ -1,6 +1,7 @@
 package signer_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -22,8 +23,8 @@ type interruptedKey struct {
 
 var errLost = errors.New("signature response lost")
 
-func (k *interruptedKey) PublicKey() protocol.NativePublicKey { return k.key.PublicKey() }
-func (k *interruptedKey) Address() common.Address             { return k.key.Address() }
+func (k *interruptedKey) PublicKey() protocol.KeyRecord { return k.key.PublicKey() }
+func (k *interruptedKey) Address() common.Address       { return k.key.Address() }
 
 func (k *interruptedKey) SignDigest(ctx context.Context, d common.Hash) (protocol.NativeSignature, error) {
 	k.calls++
@@ -53,7 +54,7 @@ func TestInterruptedBid(t *testing.T) {
 		return s
 	}
 	s := open()
-	o := protocol.Open{Height: 1, Attempt: 1, BidDeadline: 10}
+	o := protocol.Open{ProtocolProfile: testsigner.Profile, Height: 1, Attempt: 1, BidDeadline: 10}
 	b := protocol.Bid{Amount: 2}
 	materials := []byte("original bid input")
 	if _, err := s.SignBid(t.Context(), &o, &b, materials, clock(9)); !errors.Is(err, errLost) {
@@ -88,11 +89,11 @@ func TestInterruptedBid(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := protocol.VerifySignature(protocol.BidSigning, &b, sig, testsigner.PublicKey(key)); err != nil {
+	if err := protocol.VerifySignature(protocol.SignaturePolicyFor(o.ProtocolProfile), protocol.BidSigning, &b, sig, testsigner.Key{Private: key}.PublicKey()); err != nil {
 		t.Fatal(err)
 	}
 	got, err := s.SignBid(t.Context(), &o, &b, []byte("different retransmission materials"), clock(11))
-	if err != nil || got != sig || backend.calls != 2 {
+	if err != nil || !bytes.Equal(got, sig) || backend.calls != 2 {
 		t.Fatalf("saved response differs or backend dispatched again: calls=%d err=%v", backend.calls, err)
 	}
 	_, firstMaterials, err := s.Intent(o.Height, protocol.BidSigning, o.Attempt, b.Amount)
@@ -138,12 +139,12 @@ func TestLateSelectionResponse(t *testing.T) {
 		}
 		return s
 	}
-	o := protocol.Open{Height: 1, Attempt: 1, SelectionDeadline: backend.now}
+	o := protocol.Open{ProtocolProfile: testsigner.Profile, Height: 1, Attempt: 1, SelectionDeadline: backend.now}
 	sel := protocol.Selection{SignedTime: backend.now}
 	for _, stage := range []string{"initial response", "restart"} {
 		s := open()
 		sig, err := s.SignSelection(t.Context(), &o, &sel, nil, backend)
-		if err == nil || err.Error() != protocol.SelectionSigning.String()+" signing deadline passed" || sig != (protocol.NativeSignature{}) {
+		if err == nil || err.Error() != protocol.SelectionSigning.String()+" signing deadline passed" || len(sig) != 0 {
 			t.Fatalf("%s: accepted late selection: %v", stage, err)
 		}
 		attempt, err := s.ActiveAttempt(o.Height, o.Attempt)
@@ -192,7 +193,7 @@ func TestL1ConflictGuardStopsInFlightAuction(t *testing.T) {
 		}
 		return nil
 	}
-	open := protocol.Open{Height: 1, Attempt: 1, SelectionDeadline: 10}
+	open := protocol.Open{ProtocolProfile: testsigner.Profile, Height: 1, Attempt: 1, SelectionDeadline: 10}
 	if _, err := s.SignOpen(t.Context(), &open, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +205,7 @@ func TestL1ConflictGuardStopsInFlightAuction(t *testing.T) {
 	if _, err := s.SignSelection(t.Context(), &open, &protocol.Selection{}, nil, clock(9)); !errors.Is(err, l1source.ErrFinalityConflict) {
 		t.Fatalf("selection after conflict: %v", err)
 	}
-	if _, err := s.SignResult(t.Context(), &protocol.ResultHeader{Height: open.Height}, nil); !errors.Is(err, l1source.ErrFinalityConflict) {
+	if _, err := s.SignResult(t.Context(), &protocol.ResultHeader{ProtocolProfile: testsigner.Profile, Height: open.Height}, nil); !errors.Is(err, l1source.ErrFinalityConflict) {
 		t.Fatalf("result after conflict: %v", err)
 	}
 	if backend.calls != 2 {
@@ -241,8 +242,8 @@ func TestL1ConflictSuppressesSignatureReturnedByBackend(t *testing.T) {
 		}
 		return nil
 	}
-	h := protocol.ResultHeader{Height: 1}
-	if sig, err := s.SignResult(t.Context(), &h, nil); sig != (protocol.NativeSignature{}) || !errors.Is(err, l1source.ErrFinalityConflict) {
+	h := protocol.ResultHeader{ProtocolProfile: testsigner.Profile, Height: 1}
+	if sig, err := s.SignResult(t.Context(), &h, nil); len(sig) != 0 || !errors.Is(err, l1source.ErrFinalityConflict) {
 		t.Fatalf("backend result escaped the safety halt: sig=%x err=%v", sig, err)
 	}
 	if body, _, err := s.Intent(h.Height, protocol.ResultSigning); body == nil || err != nil {

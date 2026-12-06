@@ -227,6 +227,26 @@ func TestSignedHistoryHalt(t *testing.T) {
 	if err = n.Import(t.Context(), a); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("header observation", func(t *testing.T) {
+		observer := installed(t, t.TempDir(), img)
+		defer func() { _ = observer.Close() }()
+		next, err := protocol.DecodeRecord(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		header := protocol.SignedHeader{Header: next.Header, Signature: next.Signature}
+		if err := observer.ObserveNextHeader(header); err != nil {
+			t.Fatal(err)
+		}
+		header.Header.ProtocolProfile[0] ^= 1
+		if err := observer.ObserveNextHeader(header); !errors.Is(err, protocol.ErrInvalidSignatureValues) {
+			t.Fatalf("unsigned profile change: %v", err)
+		}
+		header.Signature = auctionTestSignature(t, v2, protocol.ResultSigning, &header.Header)
+		if err := observer.ObserveNextHeader(header); !errors.Is(err, consensus.ErrSafetyHalt) || observer.Head() != next.Open.Parent {
+			t.Fatalf("authenticated profile conflict: %v", err)
+		}
+	})
 	// FIPS 204 permits a second signature on the identical signing message.
 	alternate, err := protocol.DecodeRecord(a)
 	if err != nil {
@@ -278,7 +298,7 @@ func TestSignedHistoryHalt(t *testing.T) {
 	}
 	// A profile change does not give the original validator a second result
 	// responsibility for the same height and network.
-	r.Header.ExecutionProfile[0] ^= 1
+	r.Header.ProtocolProfile[0] ^= 1
 	d, err := protocol.SigningDigest(protocol.ResultSigning, &r.Header)
 	if err != nil {
 		t.Fatal(err)

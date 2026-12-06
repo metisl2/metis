@@ -35,7 +35,7 @@ const (
 )
 
 type Identity struct {
-	Key                protocol.NativePublicKey
+	Key                protocol.KeyRecord
 	Owner, Beneficiary Address
 	Permission         bool
 	CreationHeight     uint64
@@ -178,14 +178,13 @@ func putValue[T any](tree *Tree, ns uint16, key []byte, value *T) error {
 }
 func indexKey(i uint64) []byte { return binary.LittleEndian.AppendUint64(nil, i) }
 
-func (s *BidState) commitKey(key protocol.NativePublicKey) (protocol.Hash, error) {
+func (s *BidState) commitKey(key protocol.KeyRecord) (protocol.Hash, error) {
 	id := key.ID(s.Tree.network)
-	record := key.Record()
-	root, err := nativeCodec.HashTreeRoot(&record)
+	root, err := nativeCodec.HashTreeRoot(&key)
 	if err != nil {
 		return id, err
 	}
-	data, err := nativeCodec.MarshalSSZ(&record)
+	data, err := nativeCodec.MarshalSSZ(&key)
 	if err != nil {
 		return id, err
 	}
@@ -225,7 +224,7 @@ func (s *BidState) qualifyMembers() error {
 	for index, m := range s.Members {
 		prior := m
 		m.Qualify(s.MinBond)
-		if m == prior {
+		if m.Bond == prior.Bond && m.Discipline == prior.Discipline {
 			continue
 		}
 		s.Members[index] = m

@@ -12,8 +12,7 @@ import (
 )
 
 const (
-	roleSignatureProfile = 1
-	maxRolePeerBytes     = 64
+	maxRolePeerBytes = 64
 )
 
 // Index zero denotes the single Validator. Sequencer indices start at one.
@@ -21,19 +20,20 @@ type RouteAuthority struct {
 	ConsensusGenesis, ExecutionGenesis common.Hash
 	Instance                           common.Hash
 	Head                               protocol.Head
-	Operators                          map[uint64]protocol.NativePublicKey
+	SignaturePolicy                    protocol.SignaturePolicy
+	Operators                          map[uint64]protocol.KeyRecord
 }
 
 // RouteAuthority derives live transport rights from the installed member state.
 func (n Round) RouteAuthority(halted bool) RouteAuthority {
-	a := RouteAuthority{ConsensusGenesis: n.Image.Commitments.GenesisBlockID, ExecutionGenesis: n.Image.Commitments.ExecutionBlockHash, Instance: n.Image.ConsensusProfile().Instance, Head: n.Head}
+	a := RouteAuthority{ConsensusGenesis: n.Image.Commitments.GenesisBlockID, ExecutionGenesis: n.Image.Commitments.ExecutionBlockHash, Instance: n.Image.ConsensusProfile().Instance, Head: n.Head, SignaturePolicy: n.SignaturePolicy()}
 	if halted {
 		return a
 	}
-	a.Operators = map[uint64]protocol.NativePublicKey{0: n.Native.ValidatorKey}
+	a.Operators = map[uint64]protocol.KeyRecord{0: n.Native.ValidatorKey.Clone()}
 	for index, m := range n.Native.Members {
 		if m.Permission && !m.Exiting && !m.Exited {
-			a.Operators[index] = m.Key
+			a.Operators[index] = m.Key.Clone()
 		}
 	}
 	return a
@@ -42,11 +42,11 @@ func (n Round) RouteAuthority(halted bool) RouteAuthority {
 // AllowsRegisteredRoute checks the current operator and lifetime of a previously verified route.
 func (a RouteAuthority) AllowsRegisteredRoute(r *protocol.RolePeerRecord, now uint64) bool {
 	key, ok := a.Operators[r.Index]
-	return ok && key == r.Operator && r.Issued <= now && now < r.Expires
+	return ok && key.ID(protocol.NetworkInstanceID(a.Instance)) == r.KeyID && a.SignaturePolicy.Allows(key.Algorithm) && r.Issued <= now && now < r.Expires
 }
 
 func (a RouteAuthority) check(r *protocol.RolePeerRecord, peer []byte, now uint64) error {
-	if !a.AllowsRegisteredRoute(r, now) || r.Instance != a.Instance || r.SignatureProfile != roleSignatureProfile || r.Role != protocol.RouteRole(r.Index) || len(peer) == 0 || len(peer) > maxRolePeerBytes || !bytes.Equal(r.Peer, peer) || r.Expires-r.Issued > protocol.RouteLifetimeSeconds {
+	if !a.AllowsRegisteredRoute(r, now) || r.Instance != a.Instance || r.Role != protocol.RouteRole(r.Index) || len(peer) == 0 || len(peer) > maxRolePeerBytes || !bytes.Equal(r.Peer, peer) || r.Expires-r.Issued > protocol.RouteLifetimeSeconds {
 		return errors.New("unauthorized role route")
 	}
 	return nil
@@ -67,7 +67,7 @@ func (a RouteAuthority) VerifyRoute(s protocol.SignedRoute, peer []byte, now uin
 	if err != nil {
 		return err
 	}
-	if err = protocol.VerifyNativeDigest(d[:], s.Signature[:], s.Record.Operator[:]); err != nil {
+	if err = a.SignaturePolicy.VerifyDigest(protocol.SignDigest(d), s.Signature, a.Operators[s.Record.Index]); err != nil {
 		return errors.New("invalid role routing signature")
 	}
 	return nil
@@ -76,8 +76,8 @@ func (a RouteAuthority) VerifyRoute(s protocol.SignedRoute, peer []byte, now uin
 var ErrRouteSignerUnauthorized = errors.New("route signer differs from authorized operator")
 
 func (a RouteAuthority) Sign(ctx context.Context, s *rolesigner.Signer, index uint64, peer []byte, now uint64) (protocol.SignedRoute, error) {
-	key := protocol.NativePublicKey(s.PublicKey())
-	if permitted, ok := a.Operators[index]; !ok || permitted != key {
+	key := s.Key()
+	if permitted, ok := a.Operators[index]; !ok || !permitted.Equal(key) || !a.SignaturePolicy.Allows(key.Algorithm) {
 		return protocol.SignedRoute{}, ErrRouteSignerUnauthorized
 	}
 	return SignPeerRecord(ctx, s, a.Instance, index, peer, now)
@@ -86,7 +86,7 @@ func (a RouteAuthority) Sign(ctx context.Context, s *rolesigner.Signer, index ui
 // SignPeerRecord binds a transport identity for presentation to a receiver.
 // Historical publication is authorized against the receiver's installed parent.
 func SignPeerRecord(ctx context.Context, s *rolesigner.Signer, instance common.Hash, index uint64, peer []byte, now uint64) (protocol.SignedRoute, error) {
-	r := protocol.RolePeerRecord{Instance: instance, Role: protocol.RouteRole(index), Index: index, Operator: protocol.NativePublicKey(s.PublicKey()), SignatureProfile: roleSignatureProfile, Peer: bytes.Clone(peer), Issued: now, Expires: now + protocol.RouteLifetimeSeconds}
+	r := protocol.RolePeerRecord{Instance: instance, Role: protocol.RouteRole(index), Index: index, KeyID: s.Key().ID(protocol.NetworkInstanceID(instance)), Peer: bytes.Clone(peer), Issued: now, Expires: now + protocol.RouteLifetimeSeconds}
 	if len(peer) == 0 || len(peer) > maxRolePeerBytes || r.Expires <= now {
 		return protocol.SignedRoute{}, errors.New("invalid peer record")
 	}

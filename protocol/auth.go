@@ -79,7 +79,7 @@ func (r *Record) RawSignatures() []NativeSignature {
 		signatures = append(signatures, b.Signature)
 	}
 	signatures = append(signatures, r.SelectionSignature)
-	if n := r.Body.Recovery.ActualRecoveryNotice; n != nil && len(n.OriginalHeightValidatorSignature) == len(NativeSignature{}) {
+	if n := r.Body.Recovery.ActualRecoveryNotice; n != nil {
 		signatures = append(signatures, NativeSignature(n.OriginalHeightValidatorSignature))
 	}
 	return append(signatures, r.Signature)
@@ -96,7 +96,7 @@ func (r *ReplayRecord) WithSignatures(sigs []NativeSignature) (*Record, error) {
 	}
 	out := &Record{Open: r.Open, OpenSignature: sigs[0], Bid: r.Bids[0].Bid, Descriptor: r.Bids[0].Descriptor, BidSignature: sigs[1], Selection: r.Selection, SelectionSignature: sigs[len(r.Bids)+1], OriginalInput: r.OriginalInput, Header: r.Header, Signature: sigs[len(sigs)-1]}
 	for i, bid := range r.Bids[1:] {
-		out.OtherBids = append(out.OtherBids, SignedBid{Bid: bid.Bid, Descriptor: bid.Descriptor, Signature: sigs[i+2]})
+		out.OtherBids = append(out.OtherBids, SignedBid{Bid: bid.Bid, Descriptor: bid.Descriptor, Signature: sigs[i+2]}) // #nosec G602 -- validated count includes a signature for every bid.
 	}
 	out.Body = ResultBody{OpenRoot: b.OpenRoot, BidSetRoot: b.BidSetRoot, SelectionRoot: b.SelectionRoot, Payload: b.Payload, ExecutionHash: b.ExecutionHash, DAGasPrice: b.DAGasPrice, Predicate: b.Predicate}
 	if b.DecisionRecoveryRound > 0 {
@@ -104,9 +104,17 @@ func (r *ReplayRecord) WithSignatures(sigs []NativeSignature) (*Record, error) {
 		if !ok || b.ActualRecoveryNotice.Variant != 1 || n.RecoveryRound != b.DecisionRecoveryRound {
 			return nil, ErrDecisionRecovery
 		}
-		out.Body.Recovery = DecisionRecovery{b.DecisionRecoveryRound, &SignedRecoveryNotice{n, sigs[len(sigs)-2][:]}}
+		out.Body.Recovery = DecisionRecovery{b.DecisionRecoveryRound, &SignedRecoveryNotice{n, sigs[len(sigs)-2]}}
 	} else if b.ActualRecoveryNotice.Variant != 0 {
 		return nil, ErrDecisionRecovery
 	}
+	size, err := SizeSSZ(out)
+	if err != nil {
+		return nil, err
+	}
+	if size > MaxRecordBytes {
+		return nil, errors.New("oversized reconstructed record")
+	}
+
 	return out, nil
 }

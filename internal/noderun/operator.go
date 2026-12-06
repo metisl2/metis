@@ -26,6 +26,7 @@ type OperatorConfig struct {
 	L1AnchorMaturity   string `json:",omitempty"`
 	L1HistoryRetention string `json:",omitempty"`
 	L1References       string `json:",omitempty"`
+	Algorithm          uint16
 	PublicKey          hexutil.Bytes
 	Coinbase           common.Address
 	KeyFile            string `json:",omitempty"`
@@ -67,8 +68,8 @@ func (s *service) openSigner(ctx context.Context, dir string, role Role, history
 	if err != nil {
 		return nil, err
 	}
-	if len(cfg.PublicKey) != len(protocol.NativePublicKey{}) || cfg.KeyFile == "" || cfg.PasswordFile == "" {
-		return nil, errors.New("operator requires an ML-DSA-65 public key, encrypted key file and password file")
+	if cfg.Algorithm == 0 || len(cfg.PublicKey) == 0 || cfg.KeyFile == "" || cfg.PasswordFile == "" {
+		return nil, errors.New("operator requires a native key algorithm, public key, encrypted key file and password file")
 	}
 	password, err := signing.ReadPasswordFile(resolve(cfg.PasswordFile))
 	if err != nil {
@@ -78,7 +79,7 @@ func (s *service) openSigner(ctx context.Context, dir string, role Role, history
 	if err != nil {
 		return nil, err
 	}
-	operator, err := rolesigner.Open(filepath.Join(dir, "signer"), s.localKey, protocol.NativePublicKey(cfg.PublicKey), source)
+	operator, err := rolesigner.Open(filepath.Join(dir, "signer"), s.localKey, protocol.KeyRecord{Algorithm: cfg.Algorithm, PublicKey: cfg.PublicKey}, source)
 	if err != nil {
 		return nil, err
 	}

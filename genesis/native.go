@@ -26,6 +26,7 @@ import (
 )
 
 type Role struct {
+	Algorithm         uint16
 	ProofOfPossession hexutil.Bytes
 	Key               hexutil.Bytes
 	Beneficiary       common.Address
@@ -37,10 +38,14 @@ type Member struct {
 }
 
 // initialMember supplies both the authenticated rows and the node's working state.
+func (r Role) keyRecord() protocol.KeyRecord {
+	return protocol.KeyRecord{Algorithm: r.Algorithm, PublicKey: bytes.Clone(r.Key)}
+}
+
 func (m Manifest) initialMember(index, pending uint64) state.Member {
 	input := m.Sequencers[index-1]
 	var member state.Member
-	member.Key = protocol.NativePublicKey(input.Key)
+	member.Key = input.keyRecord()
 	member.Owner, member.Beneficiary = state.Address(input.Owner), state.Address(input.Beneficiary)
 	member.Permission = true
 	member.ActiveGwei, member.PendingGwei = input.BondGwei, pending
@@ -135,15 +140,15 @@ func init() {
 func projection(a l1source.Anchor, authority l1source.Authority) origin {
 	return origin{a.Number, a.Time, a.Execution, a.State, authority.Genesis, development.AuthenticationVersion}
 }
-func (r Role) verify(instance common.Hash, index uint64, owner common.Address) error {
-	if len(r.Key) != len(protocol.NativePublicKey{}) {
-		return errors.New("invalid genesis ML-DSA-65 public key size")
-	}
-	digest := protocol.GenesisProofDigest(protocol.NetworkInstanceID(instance), index, owner, r.Beneficiary, protocol.NativePublicKey(r.Key))
-	return protocol.VerifyNativeDigest(digest[:], r.ProofOfPossession, r.Key)
+func (r Role) verify(instance common.Hash, index uint64, owner common.Address, policy protocol.SignaturePolicy) error {
+	key := r.keyRecord()
+	digest := protocol.GenesisProofDigest(protocol.NetworkInstanceID(instance), index, owner, r.Beneficiary, key)
+	return policy.VerifyDigest(protocol.SignDigest(digest), r.ProofOfPossession, key)
 }
 func (m Manifest) validateMembers() (*big.Int, error) {
-	if err := m.Validator.verify(m.Instance, 0, common.Address{}); err != nil {
+	id, _ := profileIDs(m.ExecutionProfileID, m.HubUpgrades, 0)
+	policy := protocol.SignaturePolicyFor(id)
+	if err := m.Validator.verify(m.Instance, 0, common.Address{}, policy); err != nil {
 		return nil, err
 	}
 	if m.Migration != nil {
@@ -154,17 +159,17 @@ func (m Manifest) validateMembers() (*big.Int, error) {
 		}
 	}
 	totalBond := new(big.Int)
-	keys := make(map[string]bool)
+	keys := make(map[protocol.Hash]bool)
 	eligible := false
 	for i, member := range m.Sequencers {
-		if err := member.verify(m.Instance, uint64(i+1), member.Owner); err != nil {
+		if err := member.verify(m.Instance, uint64(i+1), member.Owner, policy); err != nil {
 			return nil, err
 		}
 
-		if keys[string(member.Key)] || member.Beneficiary == (common.Address{}) || member.Owner == (common.Address{}) {
+		if keys[member.keyRecord().ID(protocol.NetworkInstanceID(m.Instance))] || member.Beneficiary == (common.Address{}) || member.Owner == (common.Address{}) {
 			return nil, errors.New("invalid sequencer identity")
 		}
-		keys[string(member.Key)] = true
+		keys[member.keyRecord().ID(protocol.NetworkInstanceID(m.Instance))] = true
 		eligible = eligible || member.BondGwei > m.MinBondGwei
 		totalBond.Add(totalBond, new(big.Int).SetUint64(member.BondGwei))
 	}
@@ -209,12 +214,11 @@ func native(m Manifest, a l1source.Anchor, authority l1source.Authority) ([]Reco
 		return nil, zero, err
 	}
 	network := protocol.NetworkInstanceID(m.Instance)
-	validatorKey := protocol.NativePublicKey(m.Validator.Key)
+	validatorKey := m.Validator.keyRecord()
 	validatorID := validatorKey.ID(network)
-	validatorRecord := validatorKey.Record()
 	entries := []nativeEntry{
 		{state.ValidatorNamespace, nil, &state.ValidatorRole{KeyID: validatorID, Beneficiary: state.Address(m.Validator.Beneficiary)}},
-		{state.KeyRecordNamespace, validatorID[:], &validatorRecord},
+		{state.KeyRecordNamespace, validatorID[:], &validatorKey},
 		{state.AuctionNamespace, nil, &auction{m.MinBondGwei, m.MaxBidGwei}},
 		{state.CustodyNamespace, nil, &custody{BondGwei: totalBond.Uint64(), RewardPoolGwei: m.RewardPoolGwei, UnpaidPrincipalGwei: unpaid}},
 		{state.QueueNamespace, nil, &queues{FIFOTail: uint64(len(due))}},
@@ -233,8 +237,7 @@ func native(m Manifest, a l1source.Anchor, authority l1source.Authority) ([]Reco
 		id := initial.Key.ID(network)
 		role := initial.Role(id)
 		if !registered[id] {
-			record := initial.Key.Record()
-			entries = append(entries, nativeEntry{state.KeyRecordNamespace, id[:], &record})
+			entries = append(entries, nativeEntry{state.KeyRecordNamespace, id[:], &initial.Key})
 			registered[id] = true
 		}
 		entries = append(entries, nativeEntry{state.IdentityNamespace, idx, &role},

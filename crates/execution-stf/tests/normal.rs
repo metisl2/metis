@@ -217,7 +217,7 @@ fn check_key_reveal_openings(
         (23, "pending request", pending_required),
     ] {
         let path = alloy_primitives::keccak256(
-            &[
+            [
                 &domain[..],
                 &instance,
                 &namespace.to_le_bytes(),
@@ -584,12 +584,17 @@ fn request_histories() -> Result<()> {
     Ok(())
 }
 
-/// Check the exact signed history used by the two real L1 acceptRange calls.
+/// Recover and replay the exact signed records from each accepted L1 range.
 #[test]
 #[ignore = "requires the maximum recovery settlement archive"]
 fn maximum_recovery_settlement() -> Result<()> {
     use alloy_sol_types::SolValue;
-    use metis_da_blob::settlement::SettlementPublicValues;
+    use metis_da_blob::{
+        manifest::{BatchManifest, MAX_BATCH_BYTES},
+        settlement::{OpeningPosition, SettlementPublicValues, opening_digest},
+    };
+    use metis_protocol::{BlockIDDomain, Hash};
+    use ssz::Encode;
     let dir = std::path::PathBuf::from(std::env::var("METIS_RECOVERY_SETTLEMENT")?);
     let json = |path: &str| -> Result<serde_json::Value> {
         Ok(serde_json::from_slice(&std::fs::read(dir.join(path))?)?)
@@ -599,6 +604,9 @@ fn maximum_recovery_settlement() -> Result<()> {
     let evidence = json("source/evidence.json")?;
     let initial = metis_protocol::l1::authenticate(&authority, &evidence)?;
     let manifest = json("source/manifest.json")?;
+    let profile: serde_json::Value =
+        serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
+    let domain: B256 = serde_json::from_value(profile["BlockIDDomain"].clone())?;
     let mut range = replay::RangeReplay::from_genesis(
         genesis_head(&history["Genesis"], initial.time)?,
         serde_json::from_value(manifest)?,
@@ -616,35 +624,77 @@ fn maximum_recovery_settlement() -> Result<()> {
         let accepted = json(&format!("{name}.accepted.json"))?;
         let bytes: Bytes = serde_json::from_value(accepted["publicValues"].clone())?;
         let public = SettlementPublicValues::abi_decode_validate(&bytes)?;
+        let batch: BatchManifest =
+            serde_json::from_value(json(&format!("{name}.batch.json"))?["Manifest"].clone())?;
         assert_eq!(
             range_anchor(&range).abi_encode(),
             public.parent.abi_encode()
         );
+        assert_eq!(
+            (batch.startHeight, batch.endHeight),
+            (range.head().h + 1, public.post.consensusHeight)
+        );
+        assert_eq!(batch.replayCommitment, public.replay);
         ensure!(
             public.post.consensusHeight > range.head().h
                 && public.post.consensusHeight <= if final_batch { 6 } else { 5 },
             "invalid recovery range"
         );
-        for h in range.head().h + 1..=public.post.consensusHeight {
-            let step = &history["Steps"][usize::try_from(h - 1)?];
-            let record: Bytes = serde_json::from_value(step["Record"].clone())?;
-            let signed =
-                ReplayRecord::from_ssz_bytes(&record).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-            let witness: Bytes = serde_json::from_value(step["Witness"].clone())?;
-            let (header, requests): (Bytes, Vec<Bytes>) = if signed.header.kind == 1 {
-                (
-                    serde_json::from_value(step["Header"].clone())?,
-                    serde_json::from_value::<Option<Vec<Bytes>>>(step["Requests"].clone())?
-                        .unwrap_or_default(),
-                )
-            } else {
-                (Bytes::new(), vec![])
-            };
-            if final_batch {
-                assert_eq!((h, signed.header.kind, record.len()), (6, 3, 1_119_049));
-            }
-            range.advance(&record, &witness, &header, &requests, &[], None)?;
-        }
+        let carriers = std::fs::read(dir.join(format!("{name}.blobs")))?;
+        let (blobs, tail) = carriers.as_chunks::<{ metis_da_blob::BLOB_BYTES }>();
+        ensure!(tail.is_empty(), "incomplete blob");
+        let openings = batch.bind_replay(
+            public.batch,
+            public.instance,
+            BlockIDDomain(Hash(domain.0)),
+            blobs,
+            MAX_BATCH_BYTES,
+            |signed| {
+                let h = signed.header.height;
+                let step = &history["Steps"][usize::try_from(h - 1)?];
+                let original: Bytes = serde_json::from_value(step["Record"].clone())?;
+                let record = signed.as_ssz_bytes();
+                assert_eq!(
+                    record.as_slice(),
+                    original.as_ref(),
+                    "signed record at H={h}"
+                );
+                let witness: Bytes = serde_json::from_value(step["Witness"].clone())?;
+                let (header, requests): (Bytes, Vec<Bytes>) = if signed.header.kind == 1 {
+                    (
+                        serde_json::from_value(step["Header"].clone())?,
+                        serde_json::from_value::<Option<Vec<Bytes>>>(step["Requests"].clone())?
+                            .unwrap_or_default(),
+                    )
+                } else {
+                    (Bytes::new(), vec![])
+                };
+                if final_batch {
+                    assert_eq!((h, signed.header.kind, record.len()), (6, 3, 1_119_185));
+                }
+                range.advance(&record, &witness, &header, &requests, &[], None)?;
+                Ok(())
+            },
+        )?;
+        let positions = batch
+            .blobVersionedHashes
+            .iter()
+            .zip(openings)
+            .enumerate()
+            .map(|(i, (hash, (z, y)))| -> Result<_> {
+                Ok(OpeningPosition {
+                    index: i.try_into()?,
+                    versionedHash: *hash,
+                    z,
+                    y,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(opening_digest(&positions), public.openings);
+        assert_eq!(
+            public.accepted_id(),
+            serde_json::from_value::<B256>(accepted["acceptedID"].clone())?
+        );
         assert_eq!(range_anchor(&range).abi_encode(), public.post.abi_encode());
     }
     Ok(())

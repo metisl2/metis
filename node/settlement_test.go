@@ -53,7 +53,7 @@ func TestSettlementReorgSigner(t *testing.T) {
 		}
 		slot := storage.NewSigningSlot(protocol.ResultSigning, h)
 		sig, err := slot.ReadSignature(signer)
-		if err != nil || sig == nil || *sig != record.Signature {
+		if err != nil || sig == nil || !bytes.Equal(*sig, record.Signature) {
 			t.Fatalf("result signature differs at %d: %v", h, err)
 		}
 		intent, _, err := slot.ReadIntent(signer)

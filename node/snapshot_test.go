@@ -16,6 +16,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/rpc"
 
+	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/l1source/checkpoint"
@@ -25,6 +26,42 @@ import (
 	"github.com/metisl2/metis/storage"
 	"github.com/metisl2/metis/txpool"
 )
+
+func TestNativeRoleKeyViews(t *testing.T) {
+	img := testgenesis.Approved(t)
+	installed, err := img.BidState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := &installedBase{Head: protocol.Head{H: 1}, Native: installed}
+	v := &History{installedBackend: &installedBackend{image: img}}
+	round := consensus.Round{Image: img, Native: &installed}
+	check := func(t *testing.T, keys map[uint64]protocol.KeyRecord) {
+		t.Helper()
+		for index, key := range map[uint64]protocol.KeyRecord{0: installed.ValidatorKey, 1: installed.Members[1].Key} {
+			original := key.Clone()
+			if !keys[index].Equal(original) {
+				t.Fatalf("role %d key differs from the installed state", index)
+			}
+			keys[index].PublicKey[0] ^= 1
+			if !key.Equal(original) {
+				t.Fatalf("modifying role %d key changed the installed state", index)
+			}
+		}
+	}
+	checkNative := func(head protocol.Head) {
+		t.Helper()
+		native, err := v.NativeAtHead(head)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(t, map[uint64]protocol.KeyRecord{0: native.ValidatorKey, 1: native.Members[1].Key})
+	}
+	checkNative(protocol.Head{})
+	v.base = base
+	checkNative(base.Head)
+	check(t, round.RouteAuthority(false).Operators)
+}
 
 // The gate supplies two independently installed nodes. recovered obtained the
 // official record bytes from Ethereum DA and replayed them from Genesis.

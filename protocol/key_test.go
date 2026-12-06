@@ -14,6 +14,8 @@ import (
 
 // The independent byte layout covers both levels of SSZ offsets. Different
 // component lengths identify accidental fixed-width framing or offset bases.
+var signatureTestProfile = common.HexToHash("0x8f3052043db1d1c75777c570449e88d7ec751c2a57aac003976857d612749613")
+
 func TestKeyRevealWire(t *testing.T) {
 	spec, err := os.ReadFile("../spec/state/key-reveal.json")
 	if err != nil {
@@ -62,7 +64,7 @@ func TestKeyRevealWire(t *testing.T) {
 			}
 			if tc.valid {
 				request := HubRequest{Sequence: 1, KeyID: ConsensusKeyID(NetworkInstanceID{}, decoded.Algorithm, decoded.PublicKey)}
-				if _, err := decoded.AuthenticatedKey(request, common.Address{}); err == nil || err.Error() != "unsupported key reveal algorithm" {
+				if _, err := decoded.AuthenticatedKey(request, common.Address{}, SignaturePolicyFor(signatureTestProfile)); !errors.Is(err, ErrUnsupportedSignatureAlgorithm) {
 					t.Fatalf("unknown algorithm: %v", err)
 				}
 			}
@@ -82,7 +84,83 @@ func TestKeyRevealWire(t *testing.T) {
 	malformed := rows[0]
 	malformed.Algorithm = MLDSA65Algorithm
 	request := HubRequest{Sequence: 1, KeyID: ConsensusKeyID(NetworkInstanceID{}, malformed.Algorithm, malformed.PublicKey)}
-	if _, err := malformed.AuthenticatedKey(request, common.Address{}); err == nil || errors.Is(err, ErrInvalidSignatureValues) {
+	if _, err := malformed.AuthenticatedKey(request, common.Address{}, SignaturePolicyFor(signatureTestProfile)); err == nil || errors.Is(err, ErrInvalidSignatureValues) {
 		t.Fatalf("ML-DSA encoding length: %v", err)
+	}
+}
+
+func TestNativeSignaturePolicyVector(t *testing.T) {
+	var vector struct {
+		KeyRecord struct {
+			Network, KeyID, Root common.Hash
+			Algorithm            uint16
+			PublicKey, SSZ       hexutil.Bytes
+		}
+		ProofOfPossession struct {
+			Profile, Digest  common.Hash
+			Algorithm        uint16
+			PublicKey, Proof hexutil.Bytes
+		}
+	}
+	raw, err := os.ReadFile("../spec/testvectors/native-signatures.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &vector); err != nil {
+		t.Fatal(err)
+	}
+	v := vector.KeyRecord
+	key := KeyRecord{v.Algorithm, v.PublicKey}
+	encoded, err := MarshalSSZ(&key)
+	if err != nil || !bytes.Equal(encoded, v.SSZ) {
+		t.Fatalf("key record wire: %x %v", encoded, err)
+	}
+	var decoded KeyRecord
+	if err := UnmarshalSSZ(&decoded, v.SSZ); err != nil || !decoded.Equal(key) {
+		t.Fatalf("key record decode: %+v %v", decoded, err)
+	}
+	root, err := HashTreeRoot(&decoded)
+	if err != nil || root != v.Root || common.Hash(decoded.ID(NetworkInstanceID(v.Network))) != v.KeyID {
+		t.Fatalf("key record commitments: root %s, error %v", root, err)
+	}
+	pop := vector.ProofOfPossession
+	policy := SignaturePolicyFor(pop.Profile)
+	key = KeyRecord{pop.Algorithm, pop.PublicKey}
+	digest := SignDigest(pop.Digest)
+	if err := policy.VerifyDigest(digest, pop.Proof, key); err != nil {
+		t.Fatal(err)
+	}
+	bad := bytes.Clone(pop.Proof)
+	bad[0] ^= 1
+	for _, tc := range []struct {
+		name   string
+		policy SignaturePolicy
+		key    KeyRecord
+		proof  []byte
+		want   error
+	}{
+		{"unknown profile", SignaturePolicyFor(common.Hash{}), key, pop.Proof, ErrUnknownSignatureProfile},
+		{"disabled algorithm", SignaturePolicy{algorithms: []uint16{}}, key, pop.Proof, ErrUnsupportedSignatureAlgorithm},
+		{"unknown algorithm", policy, KeyRecord{v.Algorithm, key.PublicKey}, pop.Proof, ErrUnsupportedSignatureAlgorithm},
+		{"wrong proof length", policy, key, pop.Proof[:len(pop.Proof)-1], ErrInvalidSignatureValues},
+		{"corrupt proof", policy, key, bad, ErrInvalidSignatureValues},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.policy.VerifyDigest(digest, tc.proof, tc.key); !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestReconstructedRecordLimit(t *testing.T) {
+	record := ReplayRecord{Bids: make([]ReplayBid, MaxSequencers), OriginalInput: make([]byte, 1<<20)}
+	signature := make(NativeSignature, MaxNativeSignatureBytes)
+	signatures := make([]NativeSignature, MaxSequencers+3)
+	for i := range signatures {
+		signatures[i] = signature
+	}
+	if _, err := record.WithSignatures(signatures); err == nil || err.Error() != "oversized reconstructed record" {
+		t.Fatalf("reconstructed record limit: %v", err)
 	}
 }

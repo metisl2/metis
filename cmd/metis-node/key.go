@@ -37,7 +37,7 @@ func (o *nativeKeyOptions) credentials() (protocol.NetworkInstanceID, string, er
 func nativeKeyCommand() *cobra.Command {
 	root := &cobra.Command{Use: "native-key", Short: "Prepare native consensus key registrations"}
 	var options nativeKeyOptions
-	root.PersistentFlags().StringVar(&options.file, "key-file", "", "encrypted ML-DSA key file")
+	root.PersistentFlags().StringVar(&options.file, "key-file", "", "encrypted native key file")
 	root.PersistentFlags().StringVar(&options.passwordFile, "password-file", "", "file containing the encryption password")
 	root.PersistentFlags().StringVar(&options.network, "instance", "", "32-byte network instance in hex")
 	root.AddCommand(options.generateCommand(), options.revealCommand(), options.genesisProofCommand())
@@ -45,10 +45,14 @@ func nativeKeyCommand() *cobra.Command {
 }
 
 func (o *nativeKeyOptions) generateCommand() *cobra.Command {
-	return &cobra.Command{Use: "generate", Short: "Create an encrypted key and print its public key and KeyID", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+	algorithm := protocol.MLDSA65Algorithm
+	generate := &cobra.Command{Use: "generate", Short: "Create an encrypted key and print its public key and KeyID", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		id, password, err := o.credentials()
 		if err != nil {
 			return err
+		}
+		if algorithm != protocol.MLDSA65Algorithm {
+			return protocol.ErrUnsupportedSignatureAlgorithm
 		}
 		key, err := mldsa.GenerateKey(mldsa.MLDSA65())
 		if err != nil {
@@ -57,12 +61,15 @@ func (o *nativeKeyOptions) generateCommand() *cobra.Command {
 		if err = signer.SaveKey(o.file, password, key, keystore.StandardScryptN); err != nil {
 			return err
 		}
-		pub := protocol.NativePublicKey(key.PublicKey().Bytes())
+		pub := protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, PublicKey: key.PublicKey().Bytes()}
 		return json.NewEncoder(cmd.OutOrStdout()).Encode(struct {
+			Algorithm uint16
 			PublicKey hexutil.Bytes
 			KeyID     common.Hash
-		}{pub[:], common.Hash(pub.ID(id))})
+		}{pub.Algorithm, pub.PublicKey, common.Hash(pub.ID(id))})
 	}}
+	generate.Flags().Uint16Var(&algorithm, "algorithm", algorithm, "native signature algorithm ID")
+	return generate
 }
 
 func (o *nativeKeyOptions) revealCommand() *cobra.Command {
@@ -86,7 +93,7 @@ func (o *nativeKeyOptions) revealCommand() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		raw, err := protocol.MarshalSSZ(&protocol.KeyReveal{Sequence: sequence, Algorithm: protocol.MLDSA65Algorithm, PublicKey: pub[:], Proof: proof[:]})
+		raw, err := protocol.MarshalSSZ(&protocol.KeyReveal{Sequence: sequence, Algorithm: pub.Algorithm, PublicKey: pub.PublicKey, Proof: proof[:]})
 		if err != nil {
 			return err
 		}

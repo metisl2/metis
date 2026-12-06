@@ -54,7 +54,7 @@ func PrepareManifest(network, template string, chainID uint64) error {
 		if !bytes.Equal(role.Key, key.PublicKey().Bytes()) {
 			return fmt.Errorf("devnet recipe needs fixture key for role %d", i)
 		}
-		digest := protocol.GenesisProofDigest(protocol.NetworkInstanceID(m.Instance), uint64(i), owner, role.Beneficiary, protocol.NativePublicKey(role.Key))
+		digest := protocol.GenesisProofDigest(protocol.NetworkInstanceID(m.Instance), uint64(i), owner, role.Beneficiary, protocol.KeyRecord{Algorithm: role.Algorithm, PublicKey: role.Key})
 		role.ProofOfPossession, err = key.SignDeterministic(digest[:], nil)
 		if err != nil {
 			return err

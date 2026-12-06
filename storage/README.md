@@ -68,7 +68,7 @@ In the tables, `+` denotes byte concatenation, double quotes enclose literal ASC
 
 ### Independent Signer Log / `signer`
 
-The signing-slot key starts with `u8(purpose) + BE64(H) + scope`. Each scope field is `BE64`, concatenated in table order. Within a slot, `0x00` stores the intent as `LE64(body byte count) + SSZ(body) + original recovery material`. `0x01` stores the 65-byte geth signature `R[32] + S[32] + V[1]`. Sync the intent before signing. On restart, use the same slot to restore the original input or retrieve the signature. [Signing Slot](signing.go) / [Signing Process](../signer/signer.go)
+The signing-slot key starts with `u8(purpose) + BE64(H) + scope`. Each scope field is `BE64`, concatenated in table order. Within a slot, `0x00` stores the intent as `requestID[32] + LE64(body byte count) + SSZ(body) + original recovery material`. The request ID commits the network-bound KeyID and signing digest. `0x01` stores the original algorithm-specific signature bytes up to the native signature limit. Sync the intent before signing. On restart, use the same slot to restore the original input or retrieve the signature. [Signing Slot](signing.go) / [Signing Process](../signer/signer.go)
 
 | Purpose Byte | scope | SSZ signing object | Recovery Material | Source Code |
 | --- | --- | --- | --- | --- |

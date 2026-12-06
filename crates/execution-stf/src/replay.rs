@@ -8,7 +8,7 @@ use alloy_eips::eip7685::Requests;
 use alloy_primitives::{B256, Bytes, keccak256};
 use alloy_rlp::{decode_exact, encode};
 use anyhow::{Context as _, Result, ensure};
-use metis_protocol::normal::WitnessSections;
+use metis_protocol::normal::{ReplayRecord, WitnessSections};
 
 /// Network inputs come from the authenticated genesis. Source inputs must come
 /// from the parent's authenticated History Facts and L1Origin cursor.
@@ -43,7 +43,7 @@ pub fn verify(
 
 struct SignedWitness<'a> {
     sections: WitnessSections<'a>,
-    record: metis_protocol::normal::ReplayRecord,
+    record: ReplayRecord,
     native: metis_protocol::native::NativeParent<'a>,
 }
 
@@ -54,14 +54,12 @@ impl<'a> SignedWitness<'a> {
         record: &[u8],
         witness: &'a [u8],
     ) -> Result<Self> {
-        use ssz::Decode;
+        let record = ReplayRecord::decode_canonical(record)?;
         let sections = WitnessSections::decode(witness)?;
         ensure!(
             sections.head == encode(parent),
             "Witness common head mismatch"
         );
-        let record = metis_protocol::normal::ReplayRecord::from_ssz_bytes(record)
-            .map_err(|e| anyhow::anyhow!("record SSZ: {e:?}"))?;
         let native = metis_protocol::native::NativeParent::open_sections(
             metis_protocol::NetworkInstanceID(metis_protocol::Hash(instance.0)),
             metis_protocol::Hash(parent.consensus_root),

@@ -5,17 +5,16 @@ import (
 )
 
 type RolePeerRecord struct {
-	Instance         common.Hash
-	Role             uint8
-	Index            uint64
-	Operator         NativePublicKey
-	SignatureProfile uint16
-	Peer             []byte `ssz-max:"64"`
-	Issued, Expires  uint64
+	Instance        common.Hash
+	Role            uint8
+	Index           uint64
+	KeyID           Hash
+	Peer            []byte `ssz-max:"64"`
+	Issued, Expires uint64
 }
 type SignedRoute struct {
 	Record    RolePeerRecord
-	Signature NativeSignature
+	Signature NativeSignature `ssz-max:"65536"`
 }
 
 // RecoveryRequest binds the old role to one signed Selection. Serving an installed

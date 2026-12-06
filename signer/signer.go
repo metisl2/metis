@@ -21,7 +21,7 @@ import (
 )
 
 type Backend interface {
-	PublicKey() protocol.NativePublicKey
+	PublicKey() protocol.KeyRecord
 	Address() common.Address
 	SignDigest(context.Context, common.Hash) (protocol.NativeSignature, error)
 }
@@ -38,23 +38,24 @@ type Signer struct {
 	mu             sync.Mutex
 	db             ethdb.KeyValueStore
 	backend        Backend
-	publicKey      protocol.NativePublicKey
+	publicKey      protocol.KeyRecord
 	OnSigningStage func(protocol.SigningPurpose, string)
 	// SigningGuard is installed before the signer begins serving requests.
 	SigningGuard func() error
 }
 
-func Open(dir string, backend Backend, key protocol.NativePublicKey, source FinalizedSource) (*Signer, error) {
+func Open(dir string, backend Backend, key protocol.KeyRecord, source FinalizedSource) (*Signer, error) {
 	if source == nil {
 		return nil, errors.New("independent finalized source required")
 	}
-	if backend == nil || backend.PublicKey() != key {
+	if backend == nil || !backend.PublicKey().Equal(key) {
 		return nil, errors.New("signing backend does not match operator public key")
 	}
 	db, err := storage.OpenSignerJournal(dir)
 	if err != nil {
 		return nil, err
 	}
+	key.PublicKey = bytes.Clone(key.PublicKey)
 	return &Signer{db: db, backend: backend, publicKey: key, source: source}, nil
 }
 func (s *Signer) Close() error { return s.db.Close() }
@@ -67,23 +68,23 @@ type deadline struct {
 }
 
 func (s *Signer) SignOpen(ctx context.Context, o *protocol.Open, plan []byte) (protocol.NativeSignature, error) {
-	sig, _, err := seal(ctx, s, o.Height, protocol.OpenSigning, o, plan, nil, o.Attempt)
+	sig, _, err := seal(ctx, s, o.Instance, o.ProtocolProfile, o.Height, protocol.OpenSigning, o, plan, nil, o.Attempt)
 	return sig, err
 }
 
 func (s *Signer) SignBid(ctx context.Context, o *protocol.Open, b *protocol.Bid, original []byte, clock Clock) (protocol.NativeSignature, error) {
-	sig, _, err := seal(ctx, s, o.Height, protocol.BidSigning, b, original, &deadline{clock, o.BidDeadline}, o.Attempt, b.Amount)
+	sig, _, err := seal(ctx, s, o.Instance, o.ProtocolProfile, o.Height, protocol.BidSigning, b, original, &deadline{clock, o.BidDeadline}, o.Attempt, b.Amount)
 	return sig, err
 }
 
 func (s *Signer) SignSelection(ctx context.Context, o *protocol.Open, selected *protocol.Selection, materials []byte, clock Clock) (protocol.NativeSignature, error) {
-	sig, _, err := seal(ctx, s, o.Height, protocol.SelectionSigning, selected, materials, &deadline{clock, o.SelectionDeadline})
+	sig, _, err := seal(ctx, s, o.Instance, o.ProtocolProfile, o.Height, protocol.SelectionSigning, selected, materials, &deadline{clock, o.SelectionDeadline})
 	return sig, err
 }
 
 func (s *Signer) SignResult(ctx context.Context, h *protocol.ResultHeader, materials []byte) (protocol.NativeSignature, error) {
 	ctx, end := telemetry.Start(ctx, "auction", "result_sign")
-	sig, fresh, err := seal(ctx, s, h.Height, protocol.ResultSigning, h, materials, nil)
+	sig, fresh, err := seal(ctx, s, h.Instance, h.ProtocolProfile, h.Height, protocol.ResultSigning, h, materials, nil)
 	if t := telemetry.From(ctx); fresh && t != nil {
 		t.Signed.WithLabelValues(telemetry.Kind(h.Kind)).Inc()
 	}
@@ -92,7 +93,7 @@ func (s *Signer) SignResult(ctx context.Context, h *protocol.ResultHeader, mater
 }
 
 func (s *Signer) SignNotice(ctx context.Context, n *protocol.RecoveryNotice) (protocol.NativeSignature, error) {
-	sig, fresh, err := seal(ctx, s, uint64(n.H), protocol.NoticeSigning, n, nil, nil, n.RecoveryRound)
+	sig, fresh, err := seal(ctx, s, common.Hash(n.NetworkInstanceID), common.Hash(n.SourceProtocolProfileID), uint64(n.H), protocol.NoticeSigning, n, nil, nil, n.RecoveryRound)
 	if t := telemetry.From(ctx); fresh && t != nil {
 		t.Recovery.WithLabelValues("notice_signed").Inc()
 		t.Recovery.WithLabelValues("round_started").Inc()
@@ -102,11 +103,15 @@ func (s *Signer) SignNotice(ctx context.Context, n *protocol.RecoveryNotice) (pr
 
 // Scope distinguishes open attempts, bid revisions and authorized recovery rounds.
 // Selection and all result kinds share their respective height-wide responsibilities.
-func seal[T protocol.Open | protocol.Bid | protocol.Selection | protocol.ResultHeader | protocol.RecoveryNotice](ctx context.Context, s *Signer, h uint64, p protocol.SigningPurpose, value *T, materials []byte, cutoff *deadline, scope ...uint64) (sig protocol.NativeSignature, newlySigned bool, err error) {
+func seal[T protocol.Open | protocol.Bid | protocol.Selection | protocol.ResultHeader | protocol.RecoveryNotice](ctx context.Context, s *Signer, instance, profile common.Hash, h uint64, p protocol.SigningPurpose, value *T, materials []byte, cutoff *deadline, scope ...uint64) (sig protocol.NativeSignature, newlySigned bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.checkSigningGuard(); err != nil {
 		return sig, false, err
+	}
+	policy := protocol.SignaturePolicyFor(profile)
+	if err := policy.Validate(s.publicKey); err != nil {
+		return nil, false, err
 	}
 	body, err := protocol.MarshalSSZ(value)
 	if err != nil {
@@ -117,7 +122,8 @@ func seal[T protocol.Open | protocol.Bid | protocol.Selection | protocol.ResultH
 		return sig, false, err
 	}
 	slot := storage.NewSigningSlot(p, h, scope...)
-	requestID := crypto.Keccak256Hash([]byte("METIS_LOCAL_SIGN_REQUEST"), s.publicKey[:], d[:])
+	keyID := s.publicKey.ID(protocol.NetworkInstanceID(instance))
+	requestID := crypto.Keccak256Hash([]byte("METIS_LOCAL_SIGN_REQUEST"), keyID[:], d[:])
 	fresh, err := slot.Reserve(s.db, requestID, body, materials)
 	if err != nil {
 		return sig, false, err
@@ -134,7 +140,7 @@ func seal[T protocol.Open | protocol.Bid | protocol.Selection | protocol.ResultH
 		return sig, false, err
 	}
 	if stored != nil {
-		return *stored, false, protocol.VerifySignature(p, value, *stored, s.PublicKey())
+		return *stored, false, policy.VerifyDigest(d, *stored, s.publicKey)
 	}
 	signed, err := s.signConsensusDigest(ctx, common.Hash(d), cutoff, h, p, fresh)
 	if err != nil {
@@ -143,7 +149,7 @@ func seal[T protocol.Open | protocol.Bid | protocol.Selection | protocol.ResultH
 	if s.OnSigningStage != nil {
 		s.OnSigningStage(p, "signed")
 	}
-	if err = protocol.VerifySignature(p, value, signed, s.publicKey[:]); err != nil {
+	if err = policy.VerifyDigest(d, signed, s.publicKey); err != nil {
 		return sig, false, err
 	}
 	if err = slot.StoreSignature(s.db, signed); err != nil {
@@ -218,7 +224,10 @@ func (s *Signer) Intent(h uint64, p protocol.SigningPurpose, scope ...uint64) ([
 
 func (s *Signer) Address() common.Address { return s.backend.Address() }
 
-func (s *Signer) PublicKey() []byte { return bytes.Clone(s.publicKey[:]) }
+func (s *Signer) PublicKey() []byte { return bytes.Clone(s.publicKey.PublicKey) }
+func (s *Signer) Key() protocol.KeyRecord {
+	return protocol.KeyRecord{Algorithm: s.publicKey.Algorithm, PublicKey: s.PublicKey()}
+}
 func (s *Signer) Confirm(ctx context.Context, a l1source.Anchor) error {
 	return s.source.Confirm(ctx, a)
 }

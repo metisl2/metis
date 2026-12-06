@@ -25,7 +25,8 @@ import (
 // are compressible so the carrier remains well below its encoded ceiling.
 func TestRawReplayExpandedBudget(t *testing.T) {
 	const heights = 16
-	template := protocol.Record{}
+	sig := make([]byte, 3309)
+	template := protocol.Record{OpenSignature: sig, BidSignature: sig, SelectionSignature: sig, Signature: sig}
 	inputs, err := template.ReplayInputs()
 	if err != nil {
 		t.Fatal(err)
@@ -36,7 +37,7 @@ func TestRawReplayExpandedBudget(t *testing.T) {
 	}
 	// Four-byte outer extent, mode and commitment, then for each height a
 	// signature count, four original signatures and the length-prefixed input.
-	padding := MaxBatchBytes - (4 + 1 + 32) - heights*(1+4*len(protocol.NativeSignature{})+4+base)
+	padding := MaxBatchBytes - (4 + 1 + 32) - heights*(1+4*(4+len(sig))+4+base)
 	for _, extra := range []int{0, 1} {
 		t.Run(fmt.Sprint(MaxBatchBytes+extra), func(t *testing.T) {
 			var batch batchStream
@@ -223,7 +224,7 @@ func TestMaximumRecoveryCarriers(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw := vector.Steps[len(vector.Steps)-1].Record
-	if len(raw) != 1119049 {
+	if len(raw) != 1119185 {
 		t.Fatalf("maximum record: %d", len(raw))
 	}
 	profile, err := jsonfile.Read[struct{ BlockIDDomain common.Hash }]("../genesis/profile.json")
@@ -283,5 +284,39 @@ func TestMaximumRecoveryCarriers(t *testing.T) {
 			t.Fatal("recovered maximum record", err)
 		}
 		t.Logf("codec=%d record=%d segment=%d published=%d openings=%d", c.codec, len(raw), len(sealed), m.EncodedLength, len(blobs))
+	}
+}
+
+func TestRawSignatureWireVector(t *testing.T) {
+	vector, err := jsonfile.Read[struct {
+		RawSignatures struct {
+			Values []hexutil.Bytes
+			Framed hexutil.Bytes
+		}
+	}]("../spec/testvectors/native-signatures.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := vector.RawSignatures
+	sigs, rest, err := consumeRawSignatures(v.Framed)
+	if err != nil || len(rest) != 0 || len(sigs) != len(v.Values) {
+		t.Fatalf("raw signatures: %v %x", err, rest)
+	}
+	for i := range sigs {
+		if !bytes.Equal(sigs[i], v.Values[i]) {
+			t.Fatalf("signature %d: %x", i, sigs[i])
+		}
+	}
+	for i := range len(v.Framed) {
+		if _, _, err = consumeRawSignatures(v.Framed[:i]); err == nil {
+			t.Fatalf("accepted a truncated frame at %d", i)
+		}
+	}
+	for _, length := range []uint32{0, protocol.MaxNativeSignatureBytes + 1} {
+		raw := bytes.Clone(v.Framed)
+		binary.LittleEndian.PutUint32(raw[1:5], length)
+		if _, _, err := consumeRawSignatures(raw); err == nil {
+			t.Fatalf("accepted invalid extent %d", length)
+		}
 	}
 }

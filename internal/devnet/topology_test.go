@@ -68,7 +68,7 @@ func TestInitPreservesRotatedOperator(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if backend.PublicKey() != protocol.NativePublicKey(cfg.PublicKey) {
+	if !backend.PublicKey().Equal(protocol.KeyRecord{Algorithm: cfg.Algorithm, PublicKey: cfg.PublicKey}) {
 		t.Fatal("rotated public key mismatch")
 	}
 }
@@ -160,7 +160,7 @@ func TestDevelopmentOperatorPasswordFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if key.PublicKey() != protocol.NativePublicKey(cfg.PublicKey) {
+	if !key.PublicKey().Equal(protocol.KeyRecord{Algorithm: cfg.Algorithm, PublicKey: cfg.PublicKey}) {
 		t.Fatal("public key mismatch")
 	}
 }

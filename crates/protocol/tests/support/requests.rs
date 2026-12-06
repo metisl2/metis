@@ -174,7 +174,9 @@ impl Model {
         let network = tree.network.clone();
         let key_id = |key: &[u8]| tagged(b"METIS_KEY_ID", &[&network, &1u16.to_le_bytes(), key]);
         for (id, key) in &self.activated {
-            tree.put(22, id, container(&[1u16.tree_hash_root().0, fixed(key)]));
+            let data_root = tree_hash::merkle_root(key, 8192 / 32).0;
+            let key_root = container(&[data_root, (key.len() as u64).tree_hash_root().0]);
+            tree.put(22, id, container(&[1u16.tree_hash_root().0, key_root]));
         }
         for (seq, request) in &self.pending {
             tree.put(23, &seq.to_le_bytes(), fixed(&request.abi_encode()));
@@ -477,7 +479,7 @@ impl Model {
                 let digest = tagged(b"METIS_OPERATOR_POP", &[&x.instance.0, hub, &seq, &id]);
                 assert_eq!(v.algorithm, 1);
                 assert_eq!(id, x.keyId.0);
-                assert!(metis_protocol::verify_native_signature(
+                assert!(super::signing::verify_native_signature(
                     &v.public_key,
                     &digest,
                     &v.proof
@@ -1067,7 +1069,9 @@ fn request_histories() {
                 Ok(&m.key)
             };
             if name == "TestOperatorRotation.json.gz" && (h == 3 || h == 4) {
-                let retired: [u8; 3309] = bytes(&data["RetiredBidSignature"]).try_into().unwrap();
+                let retired =
+                    metis_protocol::normal::Signature::new(bytes(&data["RetiredBidSignature"]))
+                        .unwrap();
                 let (bid, sig) = if h == 3 {
                     (&r.bid, &mut r.bid_signature)
                 } else {
@@ -1319,7 +1323,7 @@ fn request_histories() {
                         ],
                     );
                     assert_eq!(
-                        metis_protocol::verify_native_signature(
+                        super::signing::verify_native_signature(
                             &reveal.public_key,
                             &digest,
                             &reveal.proof
@@ -1401,9 +1405,9 @@ fn request_histories() {
             }
             if name == "TestMaximumRecoveryRecords.json.gz" && matches!(h, 3 | 4 | 6) {
                 let (kind, size, payload) = match h {
-                    3 => (1, 1007109, 936636),
-                    4 => (2, 70473, 0),
-                    _ => (3, 1119049, 1048576),
+                    3 => (1, 1007245, 936636),
+                    4 => (2, 70609, 0),
+                    _ => (3, 1119185, 1048576),
                 };
                 assert_eq!(
                     (

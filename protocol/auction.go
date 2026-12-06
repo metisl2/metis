@@ -58,26 +58,26 @@ type ResultHeader struct {
 // SignedHeader is the installed result announcement shared by range and gossip.
 type SignedHeader struct {
 	Header    ResultHeader
-	Signature NativeSignature
+	Signature NativeSignature `ssz-max:"65536"`
 }
 type Record struct {
 	Open               Open
-	OpenSignature      NativeSignature
+	OpenSignature      NativeSignature `ssz-max:"65536"`
 	Descriptor         ObjectDescriptor
 	Bid                Bid
-	BidSignature       NativeSignature
-	OtherBids          []SignedBid `ssz-max:"15"`
+	BidSignature       NativeSignature `ssz-max:"65536"`
+	OtherBids          []SignedBid     `ssz-max:"15"`
 	Selection          Selection
-	SelectionSignature NativeSignature
-	OriginalInput      []byte `ssz-max:"1048576"`
+	SelectionSignature NativeSignature `ssz-max:"65536"`
+	OriginalInput      []byte          `ssz-max:"1048576"`
 	Body               ResultBody
 	Header             ResultHeader
-	Signature          NativeSignature
+	Signature          NativeSignature `ssz-max:"65536"`
 }
 
 type SignedBid struct {
 	Bid        Bid
-	Signature  NativeSignature
+	Signature  NativeSignature `ssz-max:"65536"`
 	Descriptor ObjectDescriptor
 }
 type BidSet struct {
@@ -85,11 +85,11 @@ type BidSet struct {
 }
 type SignedOpen struct {
 	Open      Open
-	Signature NativeSignature
+	Signature NativeSignature `ssz-max:"65536"`
 }
 type SignedSelection struct {
 	Selection Selection
-	Signature NativeSignature
+	Signature NativeSignature `ssz-max:"65536"`
 }
 
 // DeliveryAuthorization is the winner's original signed selection and recovery notice.
@@ -123,11 +123,11 @@ func (r *Record) SignedSelection() SignedSelection {
 // The signed parent identifies the previous plan input in the installed state.
 type PublicAuction struct {
 	Open               Open
-	OpenSignature      NativeSignature
-	Plan               []byte      `ssz-max:"1024"`
-	Bids               []SignedBid `ssz-max:"16"`
+	OpenSignature      NativeSignature `ssz-max:"65536"`
+	Plan               []byte          `ssz-max:"1024"`
+	Bids               []SignedBid     `ssz-max:"16"`
 	Selection          Selection
-	SelectionSignature NativeSignature
+	SelectionSignature NativeSignature `ssz-max:"65536"`
 	Recovery           DecisionRecovery
 }
 

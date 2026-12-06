@@ -81,7 +81,7 @@ OutboxCheckpoint authentication utilizes historical Outbox identities and the cu
 
 ### 9.2 Prove the connection relationship
 
-The State Guest derives the ordered authentication list from the parent role bindings at each height. On the Raw route it checks every original signature. On the Proven route the Signature Guest performs the ML-DSA checks, and aggregation verifies the approved program and the exact proof recovered by the DA Guest. Both routes connect the same complete STF, source range, replay accumulator and Ethereum history facts. A proof attached to a different payload, program, list or range fails verification.
+The State Guest derives the ordered authentication list from the parent role bindings at each height. On the Raw route it checks every original signature. On the Proven route the Signature Guest checks the signatures under the historical source Profile and the algorithms committed by the ordered KeyIDs, and aggregation verifies the approved program and the exact proof recovered by the DA Guest. Both routes connect the same complete STF, source range, replay accumulator and Ethereum history facts. A proof attached to a different payload, program, list or range fails verification.
 
 | Logical Program | Results that must be calculated or verified |
 |---|---|

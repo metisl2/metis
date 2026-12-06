@@ -10,24 +10,31 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
+const fixtureSignatureBytes = 3309
+
 func maximumSelectionPacket() SelectionPacket {
+	signature := make(protocol.NativeSignature, fixtureSignatureBytes)
 	rec := protocol.Record{
+		OpenSignature: signature, BidSignature: signature, SelectionSignature: signature, Signature: signature,
 		OtherBids: make([]protocol.SignedBid, protocol.MaxSequencers-1),
 		Selection: protocol.Selection{SignedTime: 1},
 		Body: protocol.ResultBody{Recovery: protocol.DecisionRecovery{
 			DecisionRecoveryRound: 1,
 			ActualRecoveryNotice: &protocol.SignedRecoveryNotice{
 				Notice:                           protocol.RecoveryNotice{RecoveryRound: 1},
-				OriginalHeightValidatorSignature: make([]byte, len(protocol.NativeSignature{})),
+				OriginalHeightValidatorSignature: signature,
 			},
 		}},
+	}
+	for i := range rec.OtherBids {
+		rec.OtherBids[i].Signature = signature
 	}
 	return SelectionPacket{Record: rec, Plan: make([]byte, 1024)}
 }
 
 func TestMaximumAuctionFrames(t *testing.T) {
 	packet := maximumSelectionPacket()
-	route := protocol.SignedRoute{Record: protocol.RolePeerRecord{Peer: make([]byte, 64)}}
+	route := protocol.SignedRoute{Signature: make(protocol.NativeSignature, fixtureSignatureBytes), Record: protocol.RolePeerRecord{Peer: make([]byte, 64)}}
 	snapshot := packet.Record.PublicAuction(packet.Plan)
 	checkAuctionFrame(t, deliveryStream, requestFrame, &selectionRequest{Route: route, Packet: packet})
 	checkAuctionFrame(t, AuctionPublication, requestFrame, &AuctionEnvelope{Route: route, Auction: snapshot})

@@ -21,8 +21,8 @@ type LocalKey struct {
 	Coinbase common.Address
 }
 
-func (k LocalKey) PublicKey() protocol.NativePublicKey {
-	return protocol.NativePublicKey(k.Private.PublicKey().Bytes())
+func (k LocalKey) PublicKey() protocol.KeyRecord {
+	return protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, PublicKey: k.Private.PublicKey().Bytes()}
 }
 func (k LocalKey) Address() common.Address { return k.Coinbase }
 func (k LocalKey) SignDigest(ctx context.Context, d common.Hash) (protocol.NativeSignature, error) {
@@ -55,7 +55,7 @@ func SaveKey(path, password string, key *mldsa.PrivateKey, scryptN int) error {
 		return err
 	}
 	defer func() { _ = os.Remove(f.Name()) }()
-	err = json.NewEncoder(f).Encode(encrypted)
+	err = json.NewEncoder(f).Encode(encryptedKey{protocol.MLDSA65Algorithm, encrypted})
 	if err == nil {
 		err = f.Sync()
 	}
@@ -72,16 +72,24 @@ func SaveKey(path, password string, key *mldsa.PrivateKey, scryptN int) error {
 	return errors.Join(parent.Sync(), parent.Close())
 }
 
+type encryptedKey struct {
+	Algorithm uint16
+	Crypto    keystore.CryptoJSON
+}
+
 func LoadKey(path, password string, coinbase common.Address) (*LocalKey, error) {
 	raw, err := os.ReadFile(path) // #nosec G304 -- operator-selected encrypted key file.
 	if err != nil {
 		return nil, err
 	}
-	var encrypted keystore.CryptoJSON
+	var encrypted encryptedKey
 	if err = json.Unmarshal(raw, &encrypted); err != nil {
 		return nil, err
 	}
-	seed, err := keystore.DecryptDataV3(encrypted, password)
+	if encrypted.Algorithm != protocol.MLDSA65Algorithm {
+		return nil, protocol.ErrUnsupportedSignatureAlgorithm
+	}
+	seed, err := keystore.DecryptDataV3(encrypted.Crypto, password)
 	if err != nil {
 		return nil, err
 	}

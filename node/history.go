@@ -95,12 +95,17 @@ func (n *History) verifyRecordRepresentation(prior, r *protocol.Record) error {
 	if len(sigs) != len(statements) {
 		return errors.New("incomplete raw signatures")
 	}
+	profile, _ := n.image.ProfilesAt(prior.Header.Height)
+	policy := protocol.SignaturePolicyFor(profile)
 	for i, statement := range statements {
 		key := parent.ValidatorKey
 		if statement.Purpose == protocol.BidSigning {
 			key = parent.Members[statement.Entity].Key
 		}
-		if err := protocol.VerifyNativeDigest(statement.Digest[:], sigs[i][:], key[:]); err != nil {
+		if statement.Profile != profile || key.ID(protocol.NetworkInstanceID(statement.Instance)) != statement.KeyID {
+			return errors.New("authentication statement differs from historical role")
+		}
+		if err := policy.VerifyDigest(statement.Digest, sigs[i], key); err != nil {
 			return err
 		}
 	}
@@ -133,7 +138,8 @@ func (n *Node) headerConflict(prior, incoming protocol.SignedHeader) (bool, erro
 	if err != nil {
 		return false, err
 	}
-	return consensus.HeaderConflict(prior, incoming, native.ValidatorKey)
+	profile, _ := n.image.ProfilesAt(prior.Header.Height)
+	return consensus.HeaderConflict(prior, incoming, native.ValidatorKey, profile)
 }
 
 // CheckInstalledHeader persists authenticated evidence of a second signed result.
@@ -145,7 +151,7 @@ func (n *Node) CheckInstalledHeader(h protocol.SignedHeader) error {
 	if err != nil {
 		return err
 	}
-	if h == prior {
+	if h.Header == prior.Header && bytes.Equal(h.Signature, prior.Signature) {
 		return nil
 	}
 	conflict, err := n.headerConflict(prior, h)

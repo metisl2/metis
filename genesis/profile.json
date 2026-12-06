@@ -1,5 +1,5 @@
 {
-  "ProtocolProfileID": "0x039e0071bc50a1116657b4a01f4e5291238b45eca382283124491dded5cbf80c",
+  "ProtocolProfileID": "0x8f3052043db1d1c75777c570449e88d7ec751c2a57aac003976857d612749613",
   "ExecutionProfileID": "0x64ba71fe6d8b74ce9420ae0eab976e36f2821365c6fad23690dc182ca043728d",
   "ExecutionConfig": {
     "GenesisFork": "amsterdam"

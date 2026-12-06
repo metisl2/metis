@@ -49,6 +49,11 @@ type Round struct {
 	CollectWitness     bool
 }
 
+func (n Round) SignaturePolicy() protocol.SignaturePolicy {
+	profile, _ := n.Image.ProfilesAt(n.Head.H + 1)
+	return protocol.SignaturePolicyFor(profile)
+}
+
 func (n Round) DAPrice() uint64 {
 	return n.Native.DA.Price(n.Published.BaseFee, n.Published.BlobFee)
 }
@@ -69,7 +74,7 @@ type CandidateTransition struct {
 	Execution *execution.Candidate
 }
 
-func Open(head protocol.Head, validatorKey protocol.NativePublicKey, image *genesis.Image, parent *types.Header, publication common.Hash, start, attempt uint64) (protocol.Open, error) {
+func Open(head protocol.Head, validatorKey protocol.KeyRecord, image *genesis.Image, parent *types.Header, publication common.Hash, start, attempt uint64) (protocol.Open, error) {
 	if attempt == 0 || head.H == math.MaxUint64 || start < head.Time || start > math.MaxUint64-8 {
 		return protocol.Open{}, errors.New("invalid Open height or time")
 	}
@@ -81,6 +86,9 @@ func Open(head protocol.Head, validatorKey protocol.NativePublicKey, image *gene
 		return protocol.Open{}, errors.New("execution time outside prebuild window")
 	}
 	proto, exec := image.ProfilesAt(head.H + 1)
+	if err := protocol.SignaturePolicyFor(proto).Validate(validatorKey); err != nil {
+		return protocol.Open{}, err
+	}
 	contextID, err := protocol.HeightContext(head, proto, exec)
 	if err != nil {
 		return protocol.Open{}, err
@@ -112,7 +120,7 @@ func (n Round) Admit(r *protocol.Record) (common.Hash, error) {
 	if err != nil {
 		return common.Hash{}, err
 	}
-	if err = protocol.VerifySignature(protocol.OpenSigning, &r.Open, r.OpenSignature, n.Native.ValidatorKey[:]); err != nil {
+	if err = protocol.VerifySignature(n.SignaturePolicy(), protocol.OpenSigning, &r.Open, r.OpenSignature, n.Native.ValidatorKey); err != nil {
 		return common.Hash{}, err
 	}
 	return n.AdmitEntries(r)
@@ -160,7 +168,7 @@ func (n Round) ValidateEntry(o *protocol.Open, id common.Hash, entry protocol.Si
 	if b.SequencerKeyID != member.Key.ID(protocol.NetworkInstanceID(o.Instance)) {
 		return errors.New("bid KeyID differs from parent binding")
 	}
-	if err := protocol.VerifySignature(protocol.BidSigning, &b, entry.Signature, member.Key[:]); err != nil {
+	if err := protocol.VerifySignature(n.SignaturePolicy(), protocol.BidSigning, &b, entry.Signature, member.Key); err != nil {
 		return err
 	}
 	return nil
@@ -185,7 +193,7 @@ func (n Round) VerifySelection(r *protocol.Record, set common.Hash) error {
 	if selected != r.Selection {
 		return errors.New("selection differs from winner or deadline")
 	}
-	return protocol.VerifySignature(protocol.SelectionSigning, &selected, r.SelectionSignature, n.Native.ValidatorKey[:])
+	return protocol.VerifySignature(n.SignaturePolicy(), protocol.SelectionSigning, &selected, r.SelectionSignature, n.Native.ValidatorKey)
 }
 
 func (n Round) DecisionBody(r *protocol.Record) (protocol.ResultBody, error) {
@@ -259,7 +267,7 @@ func (n Round) CheckCandidate(ctx context.Context, r *protocol.Record) (*Candida
 	}
 	var input protocol.Input
 	if protocol.UnmarshalSSZ(&input, r.OriginalInput) != nil {
-		return nil, InvalidCandidateSSZ, nil
+		return nil, InvalidCandidateSSZ, nil //nolint:nilerr // The committed malformed bytes establish predicate 1.
 	}
 	raw, err := protocol.MarshalSSZ(&input)
 	if err != nil {
@@ -328,14 +336,14 @@ func (n Round) RevealWindow(r *protocol.Record) (uint64, uint64, error) {
 		return r.Selection.SignedTime, r.Selection.RevealDeadline, nil
 	}
 	s := d.ActualRecoveryNotice
-	if s == nil || len(s.OriginalHeightValidatorSignature) != len(protocol.NativeSignature{}) || s.Notice.NoticeTime < r.Selection.SignedTime {
+	if s == nil || len(s.OriginalHeightValidatorSignature) == 0 || s.Notice.NoticeTime < r.Selection.SignedTime {
 		return 0, 0, errors.New("invalid recovery authorization")
 	}
 	want, err := RecoveryNotice(r, d.DecisionRecoveryRound, s.Notice.NoticeTime)
 	if err != nil || want != s.Notice {
 		return 0, 0, errors.New("notice differs from selected context")
 	}
-	if err = protocol.VerifySignature(protocol.NoticeSigning, &want, protocol.NativeSignature(s.OriginalHeightValidatorSignature), n.Native.ValidatorKey[:]); err != nil {
+	if err = protocol.VerifySignature(n.SignaturePolicy(), protocol.NoticeSigning, &want, protocol.NativeSignature(s.OriginalHeightValidatorSignature), n.Native.ValidatorKey); err != nil {
 		return 0, 0, err
 	}
 	return want.WindowStart, want.RevealDeadline, nil

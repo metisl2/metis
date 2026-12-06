@@ -72,7 +72,7 @@ type Auction struct {
 
 func (n *Auction) SignBid(ctx context.Context, clock Clock, sequencer *rolesigner.Signer, r *protocol.Record, index uint64, input protocol.Input) error {
 	o := r.Open
-	if err := protocol.VerifySignature(protocol.OpenSigning, &o, r.OpenSignature, n.Native.ValidatorKey[:]); err != nil {
+	if err := protocol.VerifySignature(n.SignaturePolicy(), protocol.OpenSigning, &o, r.OpenSignature, n.Native.ValidatorKey); err != nil {
 		return err
 	}
 	stored, original, err := sequencer.Intent(o.Height, protocol.BidSigning, o.Attempt, input.BidGwei)
@@ -179,7 +179,7 @@ func (n *Auction) run(ctx context.Context, clock Clock, validator *rolesigner.Si
 }
 
 func (n *Auction) freezeAttempt(ctx context.Context, clock Clock, validator *rolesigner.Signer, offers []Offer, r *protocol.Record) (*Offer, error) {
-	services := make(map[protocol.SignedBid]*Offer)
+	services := make(map[bidReceiptKey]*Offer)
 	o := r.Open
 	attempt := o.Attempt
 	var entries []protocol.SignedBid
@@ -205,7 +205,7 @@ func (n *Auction) freezeAttempt(ctx context.Context, clock Clock, validator *rol
 	}
 	w := ordered[0]
 	r.Bid, r.BidSignature, r.Descriptor, r.OtherBids = w.Bid, w.Signature, w.Descriptor, ordered[1:]
-	return services[w], nil
+	return services[receiptKey(w)], nil
 }
 
 func (n *Auction) SignOpen(ctx context.Context, clock Clock, s *rolesigner.Signer, attempt uint64) (o protocol.Open, sig protocol.NativeSignature, err error) {
@@ -344,7 +344,7 @@ func (n *Auction) Produce(ctx context.Context, clock Clock, validator *rolesigne
 
 // RecoverResult revalidates and completes the exact result reserved in the signer's journal.
 func (n Round) RecoverResult(ctx context.Context, s *rolesigner.Signer) ([]byte, error) {
-	if !bytes.Equal(s.PublicKey(), n.Native.ValidatorKey[:]) {
+	if !s.Key().Equal(n.Native.ValidatorKey) {
 		return nil, errors.New("incorrect result signer")
 	}
 	sealed, materials, err := s.Intent(n.Head.H+1, protocol.ResultSigning)

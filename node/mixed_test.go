@@ -506,7 +506,7 @@ func checkFrozenAuction(t *testing.T, replica *Node, record *protocol.Record) {
 		{"duplicate winner", "duplicate or unordered bid", func(r *protocol.Record) { r.OtherBids = []protocol.SignedBid{winner} }},
 		{"wrong selected bid", "selection differs from winner or deadline", func(r *protocol.Record) { r.Selection.WinningBid[0] ^= 1 }},
 		{"incomplete descriptor", "invalid candidate descriptor", func(r *protocol.Record) { r.Descriptor.OriginalByteLength = 0 }},
-		{"wrong bid signer", protocol.BidSigning.String() + ": invalid signature values", func(r *protocol.Record) { r.BidSignature[64] ^= 1 }},
+		{"wrong bid signer", protocol.BidSigning.String() + ": invalid signature values", func(r *protocol.Record) { r.BidSignature = bytes.Clone(r.BidSignature); r.BidSignature[64] ^= 1 }},
 	} {
 		r := *record
 		tc.edit(&r)

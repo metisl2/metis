@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
@@ -156,7 +158,7 @@ func TestRewardPoolBoundaries(t *testing.T) {
 		}
 		other := s.Members[2]
 		_, credited, err := next.Tree.Get(state.RewardKey{Kind: state.SequencerRewardClaimable, Index: 2, Beneficiary: other.Beneficiary})
-		if err != nil || credited || next.Members[2] != other {
+		if err != nil || credited || !reflect.DeepEqual(next.Members[2], other) {
 			t.Fatal("reward or bid charged to the other sequencer", err)
 		}
 		if s.Custody.RewardPoolGwei != pool || s.Members[1].ActiveGwei != 21000 {
@@ -178,7 +180,7 @@ func signFixtureRole(t *testing.T, instance common.Hash, index uint64, owner com
 		}
 		key := testsigner.Key{Private: k}
 		pub := key.PublicKey()
-		if !bytes.Equal(pub[:], role.Key) {
+		if !bytes.Equal(pub.PublicKey, role.Key) {
 			continue
 		}
 		digest := protocol.GenesisProofDigest(protocol.NetworkInstanceID(instance), index, owner, role.Beneficiary, pub)
@@ -186,7 +188,7 @@ func signFixtureRole(t *testing.T, instance common.Hash, index uint64, owner com
 		if err != nil {
 			t.Fatal(err)
 		}
-		role.ProofOfPossession = pop[:]
+		role.ProofOfPossession = hexutil.Bytes(pop)
 		return
 	}
 	t.Fatal("missing fixture key")
@@ -200,7 +202,7 @@ func signFixtureNetwork(t *testing.T, m *Manifest) {
 	}
 }
 func TestRejectGenesisInputs(t *testing.T) {
-	badKey := make([]byte, len(protocol.NativePublicKey{})-1)
+	badKey := make([]byte, 1951)
 	for _, tc := range []struct {
 		name, want string
 		edit       func(*Manifest)
@@ -210,8 +212,8 @@ func TestRejectGenesisInputs(t *testing.T) {
 		{"jail duration outside profile", "genesis duration outside profile range", func(m *Manifest) { m.Economics.JailSeconds = state.MaxDurationSeconds + 1 }},
 		{"principal delay outside profile", "genesis duration outside profile range", func(m *Manifest) { m.Economics.WithdrawalDelaySeconds = state.MaxDurationSeconds + 1 }},
 		{"no positive bid", "no positive eligible bid", func(m *Manifest) { m.MaxBidGwei = 0 }},
-		{"invalid validator", "invalid genesis ML-DSA-65 public key size", func(m *Manifest) { m.Validator.Key = badKey }},
-		{"invalid second sequencer key", "invalid genesis ML-DSA-65 public key size", func(m *Manifest) { m.Sequencers[1].Key = badKey }},
+		{"invalid validator", "incorrect native public key length", func(m *Manifest) { m.Validator.Key = badKey }},
+		{"invalid second sequencer key", "incorrect native public key length", func(m *Manifest) { m.Sequencers[1].Key = badKey }},
 		{"duplicate sequencer key", "invalid sequencer identity", func(m *Manifest) {
 			m.Sequencers[1].Key = m.Sequencers[0].Key
 			signFixtureRole(t, m.Instance, 2, m.Sequencers[1].Owner, &m.Sequencers[1].Role)

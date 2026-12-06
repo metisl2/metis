@@ -7,7 +7,7 @@ use alloy_rlp::Header;
 type Root = [u8; 32];
 type Result<T> = std::result::Result<T, &'static str>;
 const MAX_LEAVES: usize = 4096;
-const MAX_OPENED_VALUE_BYTES: usize = 2 + size_of::<crate::NativePublicKey>();
+const MAX_OPENED_VALUE_BYTES: usize = 2 + 4 + crate::MAX_PUBLIC_KEY_BYTES;
 
 pub struct Frontier<'a> {
     leaves: Vec<Leaf>,

@@ -22,6 +22,9 @@ type QueuedKeyReveal struct {
 // AdmitKeyReveal queues the first valid proof for a request. The caller holds
 // the coordinator, as it does for inventory, lookup and candidate construction.
 func (n *Node) AdmitKeyReveal(v protocol.KeyReveal) (bool, error) {
+	if err := n.pruneKeyReveals(); err != nil {
+		return false, err
+	}
 	r, err := n.native.PendingKeyRequest(v.Sequence)
 	if err != nil {
 		return false, err
@@ -31,7 +34,7 @@ func (n *Node) AdmitKeyReveal(v protocol.KeyReveal) (bool, error) {
 		bytes.Equal(entry.Reveal.PublicKey, v.PublicKey) && bytes.Equal(entry.Reveal.Proof, v.Proof) {
 		return false, nil
 	}
-	if _, err = v.AuthenticatedKey(r, n.frozen.Hub); err != nil {
+	if _, err = v.AuthenticatedKey(r, n.frozen.Hub, n.round().SignaturePolicy()); err != nil {
 		return false, err
 	}
 	if exists && entry.KeyID == r.KeyID {
@@ -100,12 +103,16 @@ func (n *Node) pruneKeyReveals() error {
 	if n.runtime.keyRevealsPrunedAt == n.head.H {
 		return nil
 	}
-	for sequence := range n.runtime.keyReveals {
+	policy := n.round().SignaturePolicy()
+	if !policy.Known() {
+		return protocol.ErrUnknownSignatureProfile
+	}
+	for sequence, entry := range n.runtime.keyReveals {
 		record, ok := n.native.Request(sequence)
 		if err := n.native.Tree.Err(); err != nil {
 			return err
 		}
-		if !ok || record.Status != state.PendingKey {
+		if !ok || record.Status != state.PendingKey || !policy.Allows(entry.Reveal.Algorithm) {
 			delete(n.runtime.keyReveals, sequence)
 		}
 	}

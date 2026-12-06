@@ -22,11 +22,11 @@ func TestDirectDecodeOrder(t *testing.T) {
 	defer func() { _ = s.Close() }()
 	clock := testClock(5)
 	o := protocol.Open{Height: 1, Attempt: 1, OpenTime: 1, BidDeadline: 5}
-	intake := bidIntake{s: s, o: o, clock: &clock, seen: make(map[protocol.SignedBid]bool), tail: make(chan struct{})}
+	intake := bidIntake{s: s, o: o, clock: &clock, seen: make(map[bidReceiptKey]bool), tail: make(chan struct{})}
 	close(intake.tail)
 	first := protocol.SignedBid{Bid: protocol.Bid{Amount: 4, SequencerIndex: 1}}
 	second := first
-	second.Signature[0] = 1
+	second.Signature = protocol.NativeSignature{1}
 	firstReading, secondReading := make(chan struct{}), make(chan struct{})
 	results := make(chan error, 2)
 	go func() {
@@ -47,10 +47,10 @@ func TestDirectDecodeOrder(t *testing.T) {
 		t.Fatal("late bid entered closed intake")
 	}
 	entries, err := s.BidReceipts(o)
-	if err != nil || len(entries) != 2 || entries[0] != first || entries[1] != second {
+	if err != nil || len(entries) != 2 || receiptKey(entries[0]) != receiptKey(first) || receiptKey(entries[1]) != receiptKey(second) {
 		t.Fatalf("receipt sequence: %v %v", entries, err)
 	}
-	if winners := freezeBids(entries, func(protocol.SignedBid) bool { return true }); len(winners) != 1 || winners[0] != first {
+	if winners := freezeBids(entries, func(protocol.SignedBid) bool { return true }); len(winners) != 1 || receiptKey(winners[0]) != receiptKey(first) {
 		t.Fatal("later equal bid replaced first receipt")
 	}
 }
@@ -242,16 +242,16 @@ func TestBidReceiptOrder(t *testing.T) {
 			ordered := freezeBids(tc.entries, func(b protocol.SignedBid) bool {
 				// In the first case force the earlier conflicting quote to complete last.
 				if tc.name == "tie after revisions" {
-					switch b {
-					case raise:
+					switch receiptKey(b) {
+					case receiptKey(raise):
 						<-laterFinished
-					case samePrice:
+					case receiptKey(samePrice):
 						close(laterFinished)
 					}
 				}
-				return b != invalid
+				return receiptKey(b) != receiptKey(invalid)
 			})
-			if !slices.Equal(ordered, tc.want) {
+			if !slices.EqualFunc(ordered, tc.want, func(a, b protocol.SignedBid) bool { return receiptKey(a) == receiptKey(b) }) {
 				t.Fatalf("frozen bids %v, want %v", ordered, tc.want)
 			}
 		})

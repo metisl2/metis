@@ -44,7 +44,7 @@ go run ./cmd/metis-node genesis authenticate --network "$NETWORK"
 
 ### Initialize native signing roles
 
-Each Genesis operator generates an encrypted ML-DSA-65 key and a proof for the exact network instance, role index, owner and beneficiary. Set `Validator.Key` or the corresponding `Sequencers[].Key` to the generated `PublicKey`. Set that role's `ProofOfPossession` to the proof. The Validator uses index zero. Sequencer indices start at one and follow manifest order.
+Each Genesis operator generates an encrypted ML-DSA-65 key and a proof for the exact network instance, role index, owner and beneficiary. Copy the generated `Algorithm` and `PublicKey` into the role’s `Algorithm` and `Key` fields in the manifest. Set that role's `ProofOfPossession` to the proof. The Validator uses index zero. Sequencer indices start at one and follow manifest order.
 
 ```sh
 metis-node native-key generate --instance "$instance" --key-file operator.key --password-file "$password_file" > operator-public.json

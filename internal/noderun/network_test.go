@@ -1,6 +1,7 @@
 package noderun
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -188,7 +189,7 @@ func TestCrossNetworkHistory(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		d := protocol.GenesisProofDigest(protocol.NetworkInstanceID(manifest.Instance), uint64(i), owner, role.Beneficiary, protocol.NativePublicKey(role.Key))
+		d := protocol.GenesisProofDigest(protocol.NetworkInstanceID(manifest.Instance), uint64(i), owner, role.Beneficiary, protocol.KeyRecord{Algorithm: role.Algorithm, PublicKey: role.Key})
 		role.ProofOfPossession, err = testsigner.Sign(d[:], key)
 		if err != nil {
 			t.Fatal(err)
@@ -275,7 +276,7 @@ func TestOperatorRouteRenewal(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = s.signer.Close() })
-	auth := consensus.RouteAuthority{Operators: map[uint64]protocol.NativePublicKey{0: protocol.NativePublicKey(s.signer.PublicKey())}}
+	auth := consensus.RouteAuthority{SignaturePolicy: protocol.SignaturePolicyFor(testsigner.Profile), Operators: map[uint64]protocol.KeyRecord{0: s.signer.Key()}}
 	const issued = 100
 	first, err := s.operatorRoute(t.Context(), auth, protocol.SignedRoute{}, issued)
 	if err != nil {
@@ -284,7 +285,7 @@ func TestOperatorRouteRenewal(t *testing.T) {
 	offline, cancel := context.WithCancel(t.Context())
 	cancel()
 	got, err := s.operatorRoute(offline, auth, first, issued+1)
-	if err != nil || got.Signature != first.Signature {
+	if err != nil || !bytes.Equal(got.Signature, first.Signature) {
 		t.Fatalf("cached route required backend: %v", err)
 	}
 	renewAt := issued + protocol.RouteLifetimeSeconds/2

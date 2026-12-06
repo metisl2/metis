@@ -12,8 +12,8 @@ pub const INVALID_CANDIDATE_SSZ: u8 = 1;
 pub const INVALID_EXECUTION_HASH: u8 = 2;
 pub const INVALID_KEY_REVEAL: u8 = 3;
 
-pub const NATIVE_SIGNATURE_BYTES: usize = 3309;
-pub type Signature = [u8; NATIVE_SIGNATURE_BYTES];
+pub use crate::signature::Signature;
+pub const MAX_RECORD_BYTES: usize = 2 << 20;
 pub type OriginalBytes = VariableList<u8, U1048576>;
 
 #[derive(
@@ -275,29 +275,26 @@ impl ReplayInputs {
             .zip(&signatures[2..])
             .map(|(item, signature)| SignedBid {
                 bid: item.bid,
-                signature: *signature,
+                signature: signature.clone(),
                 descriptor: item.descriptor,
             })
             .collect::<Vec<_>>();
-        let notice = body.actual_recovery_notice.map(|notice| {
-            crate::SignedRecoveryNotice::new(
-                notice,
-                VariableList::new(signatures[count - 2].to_vec())
-                    .expect("native signature fits the recovery signature field"),
-            )
-        });
+        let notice = body
+            .actual_recovery_notice
+            .map(|notice| crate::SignedRecoveryNotice::new(notice, signatures[count - 2].clone()));
         let recovery = DecisionRecovery::new(body.decision_recovery_round, notice)
             .map_err(|err| anyhow!("invalid decision recovery: {err:?}"))?;
-        Ok(ReplayRecord {
+        use ssz::Encode as _;
+        let record = ReplayRecord {
             open: self.open,
-            open_signature: signatures[0],
+            open_signature: signatures[0].clone(),
             bid: winner.bid,
             descriptor: winner.descriptor,
-            bid_signature: signatures[1],
+            bid_signature: signatures[1].clone(),
             other_bids: VariableList::new(other_bids)
                 .map_err(|err| anyhow!("invalid bid set: {err:?}"))?,
             selection: self.selection,
-            selection_signature: signatures[num_bids + 1],
+            selection_signature: signatures[num_bids + 1].clone(),
             original_input: self.original_input,
             body: Body {
                 open_root: body.open_root,
@@ -310,8 +307,13 @@ impl ReplayInputs {
                 recovery,
             },
             header: self.header,
-            signature: signatures[count - 1],
-        })
+            signature: signatures[count - 1].clone(),
+        };
+        ensure!(
+            record.ssz_bytes_len() <= MAX_RECORD_BYTES,
+            "oversized reconstructed record"
+        );
+        Ok(record)
     }
 
     pub fn auth_roots(&self, domain: crate::BlockIDDomain) -> anyhow::Result<Vec<Root>> {
@@ -432,6 +434,18 @@ impl Bid {
     }
 }
 impl ReplayRecord {
+    /// Decode an original signed record under the common replay byte limit.
+    pub fn decode_canonical(raw: &[u8]) -> anyhow::Result<Self> {
+        use anyhow::{anyhow, ensure};
+        use ssz::{Decode as _, Encode as _};
+
+        ensure!(raw.len() <= MAX_RECORD_BYTES, "oversized record");
+        let record =
+            Self::from_ssz_bytes(raw).map_err(|err| anyhow!("invalid record SSZ: {err:?}"))?;
+        ensure!(record.as_ssz_bytes() == raw, "noncanonical record");
+        Ok(record)
+    }
+
     pub fn replay_inputs(&self) -> ReplayInputs {
         let bids = std::iter::once(ReplayBid {
             bid: self.bid.clone(),
@@ -475,14 +489,14 @@ impl ReplayRecord {
     /// Authenticate the validator-signed result and the original input it commits.
     /// The caller supplies the common parent, role key and profiles selected at this height.
     /// Auction eligibility and the state transition are verified separately.
-    pub fn authenticate_result(
+    pub fn authenticate_result<'a>(
         &self,
         parent: &Head,
         instance: Root,
         protocol: Root,
         execution: Root,
-        validator: &[u8],
-        bidder: impl Fn(&Bid) -> anyhow::Result<crate::NativePublicKey>,
+        validator: &crate::KeyRecord,
+        bidder: impl Fn(&Bid) -> anyhow::Result<&'a crate::KeyRecord>,
     ) -> anyhow::Result<()> {
         use crate::{BlockSigningDomain, Hash, HeaderRoot, derive_sign_digest};
         use anyhow::{Context, ensure};
@@ -516,8 +530,9 @@ impl ReplayRecord {
             "signed instance or profile mismatch"
         );
         let o = &self.open;
+        let signature_policy = crate::SignaturePolicy::for_profile(protocol)?;
         ensure!(
-            crate::native_key_id(instance, validator) == o.validator_key_id,
+            validator.id(instance) == o.validator_key_id,
             "validator KeyID differs from parent binding"
         );
         let context = crate::keccak256(
@@ -546,18 +561,21 @@ impl ReplayRecord {
             h.body_root == body.unsigned().root().0 && h.execution_hash == body.execution_hash,
             "signed body mismatch"
         );
-        let signed =
-            |tag: &[u8], object: Root, raw: &[u8], expected: &[u8]| -> anyhow::Result<()> {
-                let digest = derive_sign_digest(
-                    HeaderRoot(Hash(object)),
-                    BlockSigningDomain(Hash(crate::payload::domain(tag))),
-                );
-                ensure!(
-                    crate::verify_native_signature(expected, &digest.0.0, raw),
-                    "invalid native signature"
-                );
-                Ok(())
-            };
+        let signed = |tag: &[u8],
+                      object: Root,
+                      raw: &[u8],
+                      expected: &crate::KeyRecord|
+         -> anyhow::Result<()> {
+            let digest = derive_sign_digest(
+                HeaderRoot(Hash(object)),
+                BlockSigningDomain(Hash(crate::payload::domain(tag))),
+            );
+            ensure!(
+                signature_policy.verify(expected, &digest.0.0, raw),
+                "invalid native signature"
+            );
+            Ok(())
+        };
         signed(
             b"METIS_BLOCK_SIGN",
             h.tree_hash_root().0,
@@ -624,10 +642,10 @@ impl ReplayRecord {
             );
             let key = bidder(b)?;
             ensure!(
-                crate::native_key_id(instance, &key) == b.sequencer_key_id,
+                key.id(instance) == b.sequencer_key_id,
                 "bid KeyID differs from parent binding"
             );
-            signed(b"METIS_BID_SIGN", b.tree_hash_root().0, sig, &key)?;
+            signed(b"METIS_BID_SIGN", b.tree_hash_root().0, sig, key)?;
             Ok(b.id())
         };
         let winner = packet(&self.bid, &self.bid_signature, self.descriptor)?;
@@ -784,5 +802,57 @@ mod key_reveal_tests {
             bytes[14..18].copy_from_slice(&((18 + key_len) as u32).to_le_bytes());
             assert_eq!(KeyReveal::from_ssz_bytes(&bytes).is_ok(), valid);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ssz::Encode as _;
+
+    #[test]
+    fn reconstructed_record_limit() {
+        let mut signed =
+            ReplayRecord::decode_canonical(include_bytes!("../../../spec/testvectors/normal.ssz"))
+                .unwrap();
+        signed.original_input = VariableList::new(vec![0; 1 << 20]).unwrap();
+        let mut inputs = signed.replay_inputs();
+        inputs.bids = VariableList::new(
+            (0..16)
+                .map(|_| ReplayBid {
+                    bid: signed.bid.clone(),
+                    descriptor: signed.descriptor,
+                })
+                .collect(),
+        )
+        .unwrap();
+        let signature = Signature::new(vec![0; crate::MAX_NATIVE_SIGNATURE_BYTES]).unwrap();
+        let error = inputs
+            .with_signatures(&vec![signature.clone(); 19])
+            .unwrap_err();
+        assert_eq!(error.to_string(), "oversized reconstructed record");
+
+        signed.other_bids = VariableList::new(
+            (0..15)
+                .map(|_| SignedBid {
+                    bid: signed.bid.clone(),
+                    descriptor: signed.descriptor,
+                    signature: signature.clone(),
+                })
+                .collect(),
+        )
+        .unwrap();
+        signed.open_signature = signature.clone();
+        signed.bid_signature = signature.clone();
+        signed.selection_signature = signature.clone();
+        signed.signature = signature;
+        let raw = signed.as_ssz_bytes();
+        assert!(raw.len() > MAX_RECORD_BYTES);
+        assert_eq!(
+            ReplayRecord::decode_canonical(&raw)
+                .unwrap_err()
+                .to_string(),
+            "oversized record"
+        );
     }
 }

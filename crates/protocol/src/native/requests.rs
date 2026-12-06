@@ -16,12 +16,16 @@ impl KeyReveal {
         network: [u8; 32],
         r: &HubRequest,
         hub: [u8; 20],
-    ) -> Option<crate::NativePublicKey> {
+        policy: &crate::SignaturePolicy,
+    ) -> Option<crate::KeyRecord> {
         let key_id = crate::consensus_key_id(network, self.algorithm, &self.public_key);
-        if self.algorithm != crate::ML_DSA_65_ALGORITHM || r.keyID.0 != key_id {
+        if r.keyID.0 != key_id {
             return None;
         }
-        let key: crate::NativePublicKey = self.public_key[..].try_into().ok()?;
+        let key = crate::KeyRecord {
+            algorithm: self.algorithm,
+            public_key: self.public_key.clone(),
+        };
         let digest = crate::keccak256(
             &[
                 &crate::payload::domain(b"METIS_OPERATOR_POP")[..],
@@ -32,7 +36,7 @@ impl KeyReveal {
             ]
             .concat(),
         );
-        crate::verify_native_signature(&key, &digest.0, &self.proof).then_some(key)
+        policy.verify(&key, &digest.0, &self.proof).then_some(key)
     }
 }
 
@@ -42,7 +46,8 @@ impl NativeParent<'_> {
         &self,
         reveals: &[KeyReveal],
         hub: [u8; 20],
-    ) -> Result<Option<Vec<(HubRequest, crate::NativePublicKey)>>> {
+        policy: &crate::SignaturePolicy,
+    ) -> Result<Option<Vec<(HubRequest, crate::KeyRecord)>>> {
         let mut resolved = Vec::with_capacity(reveals.len());
         let mut previous = 0;
         for reveal in reveals {
@@ -66,7 +71,7 @@ impl NativeParent<'_> {
                     ),
                 "invalid authenticated pending request"
             );
-            let Some(key) = reveal.authenticated_key(self.network.0.0, &r, hub) else {
+            let Some(key) = reveal.authenticated_key(self.network.0.0, &r, hub, policy) else {
                 return Ok(None);
             };
             resolved.push((r, key));
@@ -80,7 +85,7 @@ impl NativeParent<'_> {
         record: &ReplayRecord,
         hub: [u8; 20],
         requests: &[HubRequest],
-        resolved: &[(HubRequest, crate::NativePublicKey)],
+        resolved: &[(HubRequest, crate::KeyRecord)],
     ) -> Result<Vec<(HubRequest, bool)>> {
         let height = record.header.height;
         let time = record.open.execution_time;
@@ -91,7 +96,7 @@ impl NativeParent<'_> {
         let mut outcomes = Vec::new();
         for (r, key) in resolved
             .iter()
-            .map(|(r, k)| (r, Some(*k)))
+            .map(|(r, k)| (r, Some(k.clone())))
             .chain(requests.iter().map(|r| (r, None)))
         {
             if key.is_none() {
@@ -144,8 +149,8 @@ impl NativeParent<'_> {
             });
             let key = key.or_else(|| {
                 (r.kind == kind::APPOINT_VALIDATOR
-                    && r.keyID.0 == crate::native_key_id(self.network.0.0, &self.config.validator))
-                .then_some(self.config.validator)
+                    && r.keyID.0 == self.config.validator.id(self.network.0.0))
+                .then(|| self.config.validator.clone())
             });
             if key.is_none()
                 && matches!(
@@ -242,9 +247,9 @@ impl NativeParent<'_> {
                 kind::SET_PARAMETERS => self.parameters(r.entity, r.values),
                 kind::APPOINT_VALIDATOR => {
                     if !r.recipient.is_zero()
-                        && let Some(key) = key
+                        && let Some(key) = key.as_ref()
                     {
-                        self.config.validator = key;
+                        self.config.validator = key.clone();
                         self.config.beneficiary = rec.recipient;
                         true
                     } else {
@@ -256,8 +261,8 @@ impl NativeParent<'_> {
                         && r.amount > 0
                         && !r.beneficiary.is_zero()
                         && self.config.custody.bond.checked_add(r.amount).is_some()
-                        && let Some(key) = key
-                        && !self.members.iter().any(|m| m.identity.key == key)
+                        && let Some(key) = key.as_ref()
+                        && !self.members.iter().any(|m| &m.identity.key == key)
                     {
                         let mut m = Member {
                             discipline: Discipline::default(),
@@ -267,7 +272,7 @@ impl NativeParent<'_> {
                                 qualified: false,
                             },
                             identity: Identity {
-                                key,
+                                key: key.clone(),
                                 owner: rec.applicant,
                                 beneficiary: r.beneficiary.into_array(),
                                 permission: false,
@@ -287,12 +292,12 @@ impl NativeParent<'_> {
                 _ => {
                     if let Some(k) = k.filter(|k| *k < self.members.len()) {
                         let new_key = if r.kind == kind::SET_SEQUENCER_KEY {
-                            key.filter(|key| {
+                            key.as_ref().filter(|key| {
                                 !self
                                     .members
                                     .iter()
                                     .enumerate()
-                                    .any(|(i, m)| i != k && m.identity.key == *key)
+                                    .any(|(i, m)| i != k && &m.identity.key == *key)
                             })
                         } else {
                             None
@@ -319,7 +324,7 @@ impl NativeParent<'_> {
                             kind::SET_SEQUENCER_KEY
                                 if owner && !m.discipline.exiting && new_key.is_some() =>
                             {
-                                m.identity.key = new_key.unwrap();
+                                m.identity.key = new_key.unwrap().clone();
                                 true
                             }
                             kind::NOMINATE_OWNER if owner && !m.discipline.exiting => {
@@ -364,12 +369,12 @@ impl NativeParent<'_> {
                 outcomes.push((r.clone(), accepted));
             }
             if accepted {
-                if let Some(key) = key {
+                if let Some(key) = key.as_ref() {
                     self.frontier
                         .write(
                             path(self.network, namespace::KEY_RECORD, &r.keyID.0),
                             namespace::KEY_RECORD,
-                            Some(key_record_root(&key)),
+                            Some(key_record_root(key)),
                         )
                         .map_err(anyhow::Error::msg)?;
                 }

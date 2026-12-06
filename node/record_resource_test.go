@@ -140,7 +140,8 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 		sigs := r.RawSignatures()
 		sidecar = append(sidecar, byte(len(sigs)))
 		for _, sig := range sigs {
-			sidecar = append(sidecar, sig[:]...)
+			sidecar = binary.LittleEndian.AppendUint32(sidecar, uint32(len(sig)))
+			sidecar = append(sidecar, sig...)
 		}
 		body = binary.LittleEndian.AppendUint32(body, uint32(len(record)))
 		body = append(body, record...)
@@ -197,18 +198,26 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 
 // The SSZ fixed section includes offsets and the round-zero recovery union.
 func TestRecordSizeEnvelope(t *testing.T) {
-	const base = 1235 + 4*len(protocol.NativeSignature{})
-	const signedBid = 144 + len(protocol.NativeSignature{}) + 44
-	const signedNotice = 6*32 + 5*8 + 2 + 4 + len(protocol.NativeSignature{})
+	const signatureBytes = 3309
+	const base = 1235 + 4*(4+signatureBytes)
+	const signedBid = 144 + 4 + signatureBytes + 44 + 4
+	const signedNotice = 6*32 + 5*8 + 2 + 4 + signatureBytes
 	for _, kind := range []protocol.CommitResult{protocol.Normal, protocol.NoReveal, protocol.InvalidPayload} {
 		for _, round := range []uint64{0, 1} {
 			r := protocol.Record{Header: protocol.ResultHeader{Kind: uint8(kind)}, OtherBids: make([]protocol.SignedBid, protocol.MaxSequencers-1)}
+			r.OpenSignature = make([]byte, signatureBytes)
+			r.BidSignature = make([]byte, signatureBytes)
+			r.SelectionSignature = make([]byte, signatureBytes)
+			r.Signature = make([]byte, signatureBytes)
+			for i := range r.OtherBids {
+				r.OtherBids[i].Signature = make([]byte, signatureBytes)
+			}
 			if kind != protocol.NoReveal {
 				r.OriginalInput = make([]byte, consensus.MaxCandidateBytes)
 			}
 			want := base + len(r.OtherBids)*signedBid + len(r.OriginalInput)
 			if round > 0 {
-				r.Body.Recovery = protocol.DecisionRecovery{DecisionRecoveryRound: round, ActualRecoveryNotice: &protocol.SignedRecoveryNotice{Notice: protocol.RecoveryNotice{RecoveryRound: round}, OriginalHeightValidatorSignature: make([]byte, len(protocol.NativeSignature{}))}}
+				r.Body.Recovery = protocol.DecisionRecovery{DecisionRecoveryRound: round, ActualRecoveryNotice: &protocol.SignedRecoveryNotice{Notice: protocol.RecoveryNotice{RecoveryRound: round}, OriginalHeightValidatorSignature: make([]byte, signatureBytes)}}
 				want += signedNotice
 			}
 			raw, err := protocol.MarshalSSZ(&r)
@@ -321,12 +330,12 @@ func TestMaximumRecoveryRecords(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := 1119049
+		want := 1119185
 		if kind == protocol.Normal {
-			want = 70473 + len(original)
+			want = 70609 + len(original)
 		}
 		if kind == protocol.NoReveal {
-			want = 70473
+			want = 70609
 		}
 		if len(raw) != want || r.Header.Kind != uint8(kind) || r.Body.Recovery.DecisionRecoveryRound != 1 || len(r.OtherBids) != 15 {
 			t.Fatalf("kind %d: len %d bids %d round %d", kind, len(raw), len(r.OtherBids), r.Body.Recovery.DecisionRecoveryRound)

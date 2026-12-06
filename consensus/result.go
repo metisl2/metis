@@ -16,7 +16,7 @@ func (round Round) Verify(ctx context.Context, r *protocol.Record, domain protoc
 	if r.Header.Kind == 0 {
 		return VerifiedResult{}, errors.New("unsigned draft result kind")
 	}
-	if err := protocol.VerifySignature(protocol.ResultSigning, &r.Header, r.Signature, round.Native.ValidatorKey[:]); err != nil {
+	if err := protocol.VerifySignature(round.SignaturePolicy(), protocol.ResultSigning, &r.Header, r.Signature, round.Native.ValidatorKey); err != nil {
 		return VerifiedResult{}, err
 	}
 	native, c, body, err := round.Evaluate(ctx, r)
@@ -67,7 +67,7 @@ func (n Round) BeginNormal(frozen *execution.NormalContext, h *types.Header, hei
 }
 
 func (n Round) keyRequestContext(reveals []protocol.KeyReveal) (state.RequestContext, error) {
-	request := state.RequestContext{Instance: n.Image.ConsensusProfile().Instance, Hub: n.Frozen.Hub, Parent: n.Native}
+	request := state.RequestContext{SignaturePolicy: n.SignaturePolicy(), Instance: n.Image.ConsensusProfile().Instance, Hub: n.Frozen.Hub, Parent: n.Native}
 	err := request.AuthenticateKeyReveals(reveals)
 	return request, err
 }

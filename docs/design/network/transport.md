@@ -45,7 +45,7 @@ Metis is a single active Validator, licensed Sequencer, independent EVM executor
 | --- | --- |
 | `NetworkInstanceID` | Identity of independent network instances determined prior to Genesis; not EVM ChainID |
 | `NodeKey` / `PeerID` | Independent persistent Ed25519 network private key / network identity derived from its public key |
-| `RolePeerRecord` / `RolePeerRouter` | OperatorKey: Signature record for the core network PeerID / Local relay routing auxiliary module; not part of CL |
+| `RolePeerRecord` / `RolePeerRouter` | OperatorKey: Signature record binding KeyID to the core network PeerID / Local relay routing auxiliary module; not part of CL |
 | `Hidden Core Node` | Only the Validator/Sequencer for P2P connectivity can be connected via a specified Relay Gateway; no direct public listening or direct connection between cores is required. |
 | `Relay Gateway` / `Relay ACL` | Independent public network boundary node / Bounded network permissions derived from authenticated CL roles and signature-based routing; neither is a consensus authority |
 | `Reservation` / `Circuit` | Relay v2 retains inbound relay resources and end-to-end secure libp2p connections established via Relay; neither indicates successful delivery nor consensus. |
@@ -271,8 +271,7 @@ RolePeerRecord {
     NetworkInstanceID
     RoleType
     SequencerIndex       // Only Sequencer; Validator has no entity ID
-    OperatorKey
-    SignatureProfileID
+    KeyID
     PeerID
     IssuedAt
     ExpireAt
@@ -282,7 +281,7 @@ SignedRolePeerRecord = (RolePeerRecord, OperatorSignature)
 
 Use an independent role route signature domain and a Keccak-256 outer signature digest (if applicable, the standard SSZ ObjectRoot still uses standard SHA-256 Merkleization); The actual signature primitive remains unchanged), verified by record type, network instance, signature algorithm/Key type, and authenticated role status; Do not use the public key provided by the network as the authority for permissions. Restrict the maximum validity period, number of records, and future time deviations. Records allow one role to correspond to multiple PeerID; only network communication is authorized, and multiple instances are not allowed to independently execute the unique signing responsibility of Validator. The validity of time is a local routing policy and does not form a protocol historical time predicate.
 
-The routing records are submitted by the core node to the restricted registration service of the specified Gateway. Authenticated cores can query valid records and corresponding Gateway Reservation/Circuit routes via `GetRolePeerRecords`. The records are refreshed regularly, and the Gateway accepts them only after a match is confirmed between the actual authenticated PeerID and the record, as well as after verifying the authentication CL permissions. The records do not include the core IP/Multiaddr; the routing address is constructed solely from the approved Gateway’s public address, Gateway PeerID, `p2p-circuit`, and target CorePeerID. The availability of the Reservation is a non-authoritative indication, and authentication with the target core is still required when establishing a Circuit. The public DHT/Identify/Peerstore does not contain core direct connection addresses or a directory of core roles. Static Peers refer to fixed Gateway entries, not addresses of other core nodes. The Record does not include block/DA/CL, does not establish a global routing sequence or a consistent revocation state machine. The leakage of Node Key is addressed through local blocking, revocation of relay services, and closing of affected connections, as well as through legal key/role rotation and record expiration handling. V1 does not provide an immediate global revocation guarantee.
+For live routes the installed parent determines the next-height Profile and KeyRecord. For decision recovery the authenticated historical parent and the Profile of the selection height determine the key and algorithm. The routing record signs the KeyID and receiver-verified PeerID. The routing records are submitted by the core node to the restricted registration service of the specified Gateway. Authenticated cores can query valid records and corresponding Gateway Reservation/Circuit routes via `GetRolePeerRecords`. The records are refreshed regularly, and the Gateway accepts them only after a match is confirmed between the actual authenticated PeerID and the record, as well as after verifying the authentication CL permissions. The records do not include the core IP/Multiaddr; the routing address is constructed solely from the approved Gateway’s public address, Gateway PeerID, `p2p-circuit`, and target CorePeerID. The availability of the Reservation is a non-authoritative indication, and authentication with the target core is still required when establishing a Circuit. The public DHT/Identify/Peerstore does not contain core direct connection addresses or a directory of core roles. Static Peers refer to fixed Gateway entries, not addresses of other core nodes. The Record does not include block/DA/CL, does not establish a global routing sequence or a consistent revocation state machine. The leakage of Node Key is addressed through local blocking, revocation of relay services, and closing of affected connections, as well as through legal key/role rotation and record expiration handling. V1 does not provide an immediate global revocation guarantee.
 
 ### 3.3 Typed Routing Signatures and SafeSigner
 

@@ -249,7 +249,7 @@ func (n *Auction) deliveryService(offers []Offer, r *protocol.Record) (*Offer, e
 	}
 	if winner.Signer != nil {
 		member := n.Native.Members[r.Bid.SequencerIndex]
-		if !bytes.Equal(winner.Signer.PublicKey(), member.Key[:]) {
+		if !winner.Signer.Key().Equal(member.Key) {
 			return nil, errors.New("wrong delivery signer")
 		}
 		if _, err := n.DecisionBody(r); err != nil {

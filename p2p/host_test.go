@@ -27,14 +27,14 @@ import (
 func TestDedicatedRelays(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	auth := consensus.RouteAuthority{Operators: make(map[uint64]protocol.NativePublicKey)}
+	auth := consensus.RouteAuthority{SignaturePolicy: protocol.SignaturePolicyFor(testsigner.Profile), Operators: make(map[uint64]protocol.KeyRecord)}
 	var signers []*rolesigner.Signer
 	for i := range 2 {
 		k, err := ethcrypto.GenerateKey()
 		if err != nil {
 			t.Fatal(err)
 		}
-		auth.Operators[uint64(i)] = protocol.NativePublicKey(testsigner.PublicKey(k))
+		auth.Operators[uint64(i)] = testsigner.Key{Private: k}.PublicKey()
 		s, err := testsigner.Open(t.TempDir(), k, l1source.Reference{})
 		if err != nil {
 			t.Fatal(err)
@@ -156,8 +156,12 @@ func TestDedicatedRelays(t *testing.T) {
 	if circuit.IsClosed() {
 		t.Fatal("failed witness request closed the active auction circuit")
 	}
-	reduced := consensus.RouteAuthority{Instance: auth.Instance, Operators: map[uint64]protocol.NativePublicKey{0: auth.Operators[0]}}
+	reduced := auth
+	reduced.Operators = map[uint64]protocol.KeyRecord{0: auth.Operators[0]}
 	gateways[1].Update(reduced)
+	if !gateways[1].AllowReserve(cores[0].ID(), nil) {
+		t.Fatal("validator lost access after sequencer revocation")
+	}
 	if gateways[1].AllowReserve(cores[1].ID(), nil) || gateways[1].AllowConnect(cores[0].ID(), nil, cores[1].ID()) {
 		t.Fatal("revoked peer retains access")
 	}

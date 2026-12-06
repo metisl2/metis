@@ -26,11 +26,11 @@ func (n Round) verifyPublicAuction(a *protocol.PublicAuction, parent []byte) err
 	if o != a.Open {
 		return errors.New("public Open differs from plan or parent context")
 	}
-	if err = protocol.VerifySignature(protocol.OpenSigning, &o, a.OpenSignature, n.Native.ValidatorKey[:]); err != nil {
+	if err = protocol.VerifySignature(n.SignaturePolicy(), protocol.OpenSigning, &o, a.OpenSignature, n.Native.ValidatorKey); err != nil {
 		return err
 	}
 	if len(a.Bids) == 0 {
-		if a.Selection != (protocol.Selection{}) || a.SelectionSignature != (protocol.NativeSignature{}) || a.Recovery.DecisionRecoveryRound != 0 || a.Recovery.ActualRecoveryNotice != nil {
+		if a.Selection != (protocol.Selection{}) || len(a.SelectionSignature) != 0 || a.Recovery.DecisionRecoveryRound != 0 || a.Recovery.ActualRecoveryNotice != nil {
 			return errors.New("selection without frozen bids")
 		}
 		return nil
@@ -114,7 +114,7 @@ func (n *Auction) CheckAuctionResult(r *protocol.Record, signer *rolesigner.Sign
 	if n.Halted {
 		return ErrSafetyHalt
 	}
-	return signer.CheckResultAuthorization(r, bytes.Equal(signer.PublicKey(), n.Native.ValidatorKey[:]), func(latest *protocol.DeliveryAuthorization) error {
+	return signer.CheckResultAuthorization(r, signer.Key().Equal(n.Native.ValidatorKey), func(latest *protocol.DeliveryAuthorization) error {
 		if latest.Selected.Selection == r.Selection && !conflictingNotices(latest.Recovery, r.Body.Recovery) &&
 			latest.Recovery.DecisionRecoveryRound <= r.Body.Recovery.DecisionRecoveryRound {
 			return nil

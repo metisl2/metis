@@ -11,8 +11,6 @@ import (
 	"path/filepath"
 	"slices"
 
-	rolesigner "github.com/metisl2/metis/signer"
-
 	"github.com/ethereum/go-ethereum/accounts/keystore"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -20,6 +18,8 @@ import (
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/noderun"
 	"github.com/metisl2/metis/internal/signing"
+	"github.com/metisl2/metis/protocol"
+	rolesigner "github.com/metisl2/metis/signer"
 )
 
 var (
@@ -88,7 +88,7 @@ func developmentOperator(dir string, index byte) error {
 	if err != nil {
 		return err
 	}
-	cfg := noderun.OperatorConfig{PublicKey: native.PublicKey().Bytes(), Coinbase: crypto.PubkeyToAddress(op.PublicKey), KeyFile: "operator.key", PasswordFile: "operator.password"}
+	cfg := noderun.OperatorConfig{Algorithm: protocol.MLDSA65Algorithm, PublicKey: native.PublicKey().Bytes(), Coinbase: crypto.PubkeyToAddress(op.PublicKey), KeyFile: "operator.key", PasswordFile: "operator.password"}
 	passwordPath := filepath.Join(dir, cfg.PasswordFile)
 	password, err := signing.ReadPasswordFile(passwordPath)
 	if errors.Is(err, os.ErrNotExist) {
