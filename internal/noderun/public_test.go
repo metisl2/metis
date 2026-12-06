@@ -54,17 +54,21 @@ func alternateValidatorSignature(t *testing.T, digest protocol.SignDigest) proto
 
 func TestPublicHistorySources(t *testing.T) {
 	t.Chdir("../..")
-	peersAtHeightOne := archivedServices(t, "consensus", "consensus", "consensus", "normal")
+	local := serviceAtGenesis(t, "spec/genesis", HistoryFull)
+	peersAtHeightOne := archivedServices(t, "consensus", "consensus", "normal")
 	source := peersAtHeightOne[0]
-	dir := unpackHistory(t, "consensus")
-	if err := source.bootstrap(t.Context(), dir, 2); err != nil {
-		t.Fatal(err)
-	}
 	id := source.host.ID()
 	source.host.Handle(p2p.HeadersByRange, source.headerExchange().ServeRange)
-	local := peersAtHeightOne[1]
-	before := local.node.Head()
 	if err := local.host.Connect(t.Context(), peer.AddrInfo{ID: id, Addrs: source.host.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	local.syncSources(t.Context(), []peer.ID{id})
+	before := local.node.Head()
+	if before != source.node.Head() || local.evidence.FirstSource != id.String() || local.evidence.FirstSourceThrough != 1 {
+		t.Fatal("Full did not install H1 from the first source")
+	}
+	dir := unpackHistory(t, "consensus")
+	if err := source.bootstrap(t.Context(), dir, 2); err != nil {
 		t.Fatal(err)
 	}
 	// Each failure uses the normal public range + object service.
@@ -161,7 +165,7 @@ func TestPublicHistorySources(t *testing.T) {
 	if local.progress.Reason != "peer lacks witness at required height" {
 		t.Fatalf("missing witness reason: %s", local.progress.Reason)
 	}
-	good := peersAtHeightOne[2]
+	good := peersAtHeightOne[1]
 	if err := good.bootstrap(t.Context(), dir, 2); err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +199,10 @@ func TestPublicHistorySources(t *testing.T) {
 	}
 	local.syncSources(t.Context(), []peer.ID{id, good.host.ID()})
 	checkStatus(syncingHistory, good.node.Head(), good.host.ID())
-	fork := peersAtHeightOne[3]
+	if local.evidence.FirstSource != id.String() || local.evidence.FirstSourceThrough != 1 {
+		t.Fatal("fallback at H2 changed the uninterrupted first-source prefix")
+	}
+	fork := peersAtHeightOne[2]
 	if err := fork.node.PruneWitnesses(1, 1); err != nil {
 		t.Fatal(err)
 	}

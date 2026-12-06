@@ -27,6 +27,7 @@ func TestArchiveReplayCapacity(t *testing.T) {
 		{"full-block", "full-block-interval/history.tar.gz", 4},
 		{"state-block", "state-block-interval/history.tar.gz", 4},
 		{"source", "source-history.tar.gz", 5},
+		{"distributed", "distributed-history.tar.gz", 8},
 		{"recovery", "requests/TestMaximumRecoveryRecords.json.gz", 6},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -74,8 +75,11 @@ func TestArchiveReplayCapacity(t *testing.T) {
 			if err := full.headerExchange().SyncPage(t.Context(), id); err != nil {
 				t.Fatal(err)
 			}
-			if full.node.Head() != archive.node.Head() || full.evidence.FirstSourceThrough != tc.heights {
-				t.Fatal("Full did not install every height from Archive")
+			if full.node.Head() != archive.node.Head() {
+				t.Fatal("Full and Archive installed different heads")
+			}
+			if full.evidence.FirstSource != id.String() || full.evidence.FirstSourceThrough != tc.heights {
+				t.Fatalf("first source = %s through H%d, want %s through H%d", full.evidence.FirstSource, full.evidence.FirstSourceThrough, id, tc.heights)
 			}
 			for h := uint64(1); h <= tc.heights; h++ {
 				want, err := archive.node.Records().InstalledHeadAt(h)

@@ -91,6 +91,11 @@ try {
   const verifiedFees = new Set();
   for (let h = 1; h <= height; h++) {
     const block = await get("full", "/archive/" + h);
+    assert.deepEqual(
+      block.Head,
+      (await get("archive", "/archive/" + h)).Head,
+      "Common Head at H" + h,
+    );
     const record = Buffer.from(block.Record, "base64");
     if (block.BAL) {
       const hex = (field) => "0x" + Buffer.from(block[field], "base64").toString("hex");
@@ -128,8 +133,6 @@ try {
   }, "Full verifies active Open and Selection before installation");
   assert.equal(active.LastActiveHeight, active.ObservedParent + 1);
   const replay = await get("full", "/public");
-  assert.equal(replay.FirstSource, (await get("archive", "/public")).ID);
-  assert(replay.FirstSourceThrough >= height);
   assert.equal((await get("full", "/archive/2")).Head.E, 1);
   await start(root, "relay-a");
   await waitFor(async () => (await get("relay-a", "/head")).H >= height, "restored gateway");
@@ -142,7 +145,8 @@ try {
     JSON.stringify({
       height,
       transactions: receipts.map((r) => r.transactionHash),
-      archiveReplay: true,
+      historyMatchesArchive: true,
+      firstSourceThrough: replay.FirstSourceThrough,
     }),
   );
 } catch (error) {
