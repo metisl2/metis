@@ -11,15 +11,14 @@ import (
 	"path/filepath"
 	"slices"
 
-	"github.com/ethereum/go-ethereum/accounts/keystore"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/noderun"
 	"github.com/metisl2/metis/internal/signing"
+	"github.com/metisl2/metis/internal/signing/keystore"
 	"github.com/metisl2/metis/protocol"
-	rolesigner "github.com/metisl2/metis/signer"
 )
 
 var (
@@ -96,13 +95,15 @@ func developmentOperator(dir string, index byte) error {
 		if _, err := rand.Read(secret[:]); err != nil {
 			return err
 		}
-		password = hex.EncodeToString(secret[:])
-		err = os.WriteFile(passwordPath, []byte(password), 0600)
+		password = hex.AppendEncode(nil, secret[:])
+		clear(secret[:])
+		err = os.WriteFile(passwordPath, password, 0600)
 	}
 	if err != nil {
 		return err
 	}
-	if err = rolesigner.SaveKey(filepath.Join(dir, cfg.KeyFile), password, native, keystore.LightScryptN); err != nil {
+	defer clear(password)
+	if err = keystore.Save(filepath.Join(dir, cfg.KeyFile), native, password, keystore.LightKDFParams()); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")

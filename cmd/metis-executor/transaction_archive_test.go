@@ -18,12 +18,13 @@ import (
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/accounts/abi"
-	"github.com/ethereum/go-ethereum/accounts/keystore"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
+
+	"github.com/metisl2/metis/internal/signing/keystore"
 
 	"github.com/metisl2/metis/executor/indexer"
 	"github.com/metisl2/metis/executor/scheduler"
@@ -169,13 +170,12 @@ func TestSignedBridgeArchive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	keys := t.TempDir()
-	ks := keystore.NewKeyStore(keys, keystore.LightScryptN, keystore.LightScryptP)
-	acct, err := ks.ImportECDSA(senderKey, "archive-test")
-	if err != nil {
+	keyFile := filepath.Join(t.TempDir(), "key.json")
+	sender := crypto.PubkeyToAddress(senderKey.PublicKey)
+	if err := keystore.Save(keyFile, senderKey, []byte("archive-test"), keystore.LightKDFParams()); err != nil {
 		t.Fatal(err)
 	}
-	if manifest.Operator != acct.Address {
+	if manifest.Operator != sender {
 		t.Fatal("archive operator changed")
 	}
 	passfile := filepath.Join(t.TempDir(), "password")
@@ -188,11 +188,11 @@ func TestSignedBridgeArchive(t *testing.T) {
 	}
 	cfg := scheduler.Configuration{MaxRetrySeconds: 60, ReserveDirectory: t.TempDir(), DailyBudgetWei: big.NewInt(2e18), MinBalanceWei: new(big.Int),
 		RPC: http.URL, Journal: t.TempDir(), DispatcherArtifact: filepath.Join(contracts, "L2BridgeDispatcher.sol", "L2BridgeDispatcher.json"),
-		Domain:     txmanager.Domain{GenesisHeight: genesisHead.E, Genesis: genesisHead.ExecutionHash, ChainID: img.Execution.Config.ChainID, Sender: acct.Address, FirstNonce: archived.Nonce()},
+		Domain:     txmanager.Domain{GenesisHeight: genesisHead.E, Genesis: genesisHead.ExecutionHash, ChainID: img.Execution.Config.ChainID, Sender: sender, FirstNonce: archived.Nonce()},
 		Source:     bridge.SourceDomain{SourceChainId: img.SourceAuthority().Chain.ChainID, SourceNetworkInstanceId: img.SourceAuthority().Genesis, TargetChainId: img.Execution.Config.ChainID, TargetNetworkInstanceId: manifest.Instance, OutboxInstanceId: manifest.GenericBridge.L1OutboxInstance, MessageVersion: 1, CommitmentVersion: 1, Direction: bridge.EthereumToMetis},
 		Dispatcher: addresses.SystemAddresses.L2BridgeDispatcher, FeeLedger: addresses.SystemAddresses.L2FeeLedger,
 		DispatcherCodeHash: crypto.Keccak256Hash(code), ProtocolProfile: open.ProtocolProfile,
-		KeystoreDirectory: keys, PasswordFile: passfile,
+		KeystoreFile: keyFile, PasswordFile: passfile,
 	}
 	artifact, err := jsonfile.Read[struct{ ABI json.RawMessage }](cfg.DispatcherArtifact)
 	if err != nil {
@@ -418,10 +418,11 @@ func TestSignedBridgeArchive(t *testing.T) {
 	if err = runTransactions(ctx, write("inactive.json", unauthorized), write("active.json", p), nil, false, false); err == nil || !strings.Contains(err.Error(), "not the active operator") {
 		t.Fatal("wrong rejection for an inactive working account", err)
 	}
-	if err = ks.Unlock(acct, "archive-test"); err != nil {
+	key, err := signing.OpenKeystore(keyFile, passfile, sender)
+	if err != nil {
 		t.Fatal(err)
 	}
-	verifyWithdrawn := withdrawDuringArchiveSignature(t, w, p, &archived, signer.Transaction{Key: signing.Keystore{Store: ks, Account: acct}})
+	verifyWithdrawn := withdrawDuringArchiveSignature(t, w, p, &archived, signer.Transaction{Key: key})
 	if pool.PooledTransaction(archived.Hash()) != nil {
 		t.Fatal("sent to pool after spending authority changed")
 	}
@@ -451,7 +452,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err = client.Client().CallContext(ctx, &estimate, "metis_estimateTransactionFees", acct.Address, hexutil.Bytes(wire)); err != nil {
+		if err = client.Client().CallContext(ctx, &estimate, "metis_estimateTransactionFees", sender, hexutil.Bytes(wire)); err != nil {
 			t.Fatal(err)
 		}
 		for _, bound := range []string{"bytes", "DA"} {
@@ -525,7 +526,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 						if err != nil || stop.Reason != "NoExecutableTarget" {
 							t.Fatalf("scan limit %d, calldata cap 1: missing local stop: %v", scanLimit, err)
 						}
-						_, pending, _, err := splitPool.PendingAccount(acct.Address)
+						_, pending, _, err := splitPool.PendingAccount(sender)
 						if err != nil || len(pending) != 0 {
 							t.Fatal("calldata cap admitted a transaction", pending, err)
 						}
@@ -585,7 +586,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 					t.Fatal("unexpected fees at pre-delivery head", earned, err)
 				}
 			}
-			_, ready, _, err := splitPool.PendingAccount(acct.Address)
+			_, ready, _, err := splitPool.PendingAccount(sender)
 			if err != nil || len(ready) != 1 {
 				t.Fatal("wrong number of submissions after splitting", bound, err)
 			}

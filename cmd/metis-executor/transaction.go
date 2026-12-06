@@ -363,11 +363,10 @@ func (k workingKey) SignTx(ctx context.Context, tx *types.Transaction, s types.S
 		}
 		return (signer.Transaction{Key: key}).SignTx(ctx, tx, s)
 	}
-	key, err := signing.OpenKeystore(k.cfg.KeystoreDirectory, k.cfg.PasswordFile, k.cfg.Domain.Sender)
+	key, err := signing.OpenKeystore(k.cfg.KeystoreFile, k.cfg.PasswordFile, k.cfg.Domain.Sender)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = key.Lock() }()
 	return (signer.Transaction{Key: key}).SignTx(ctx, tx, s)
 }
 
@@ -419,7 +418,7 @@ func (w *worker) run(ctx context.Context, report *uint64, replace, cancel bool) 
 	var authorize txmanager.Authorize
 	if report == nil {
 		authorize = w.spendingQuote
-		if cfg.KMSKeyARN != "" && (cfg.KeystoreDirectory != "" || cfg.PasswordFile != "") || cfg.KMSKeyARN == "" && (cfg.KeystoreDirectory == "" || cfg.PasswordFile == "") {
+		if cfg.KMSKeyARN != "" && (cfg.KeystoreFile != "" || cfg.PasswordFile != "") || cfg.KMSKeyARN == "" && (cfg.KeystoreFile == "" || cfg.PasswordFile == "") {
 			return errors.New("choose one complete working account backend")
 		}
 		backend = workingKey{cfg}

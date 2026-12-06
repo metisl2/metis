@@ -68,7 +68,7 @@ In the tables, `+` denotes byte concatenation, double quotes enclose literal ASC
 
 ### Independent Signer Log / `signer`
 
-The signing-slot key starts with `u8(purpose) + BE64(H) + scope`. Each scope field is `BE64`, concatenated in table order. Within a slot, `0x00` stores the intent as `requestID[32] + LE64(body byte count) + SSZ(body) + original recovery material`. The request ID commits the network-bound KeyID and signing digest. `0x01` stores the original algorithm-specific signature bytes up to the native signature limit. Sync the intent before signing. On restart, use the same slot to restore the original input or retrieve the signature. [Signing Slot](signing.go) / [Signing Process](../signer/signer.go)
+The signing-slot key starts with `u8(purpose) + BE64(H) + scope`. Each scope field is `BE64`, concatenated in table order. Within a slot, `0x00` stores the intent as `requestID[32] + LE64(body byte count) + SSZ(body) + original recovery material`. The request ID commits the network-bound KeyID and signing digest. `0x01` stores the original algorithm-specific signature bytes up to the native signature limit. For a newly reserved remote Selection, `0x02` is an empty value that proves it is unsigned when the global dispatch record is absent. Successful remote completion, local retry and atomic closure clear this evidence. Sync the intent before signing. On restart, use the same slot to restore the original input or retrieve the signature. [Signing Slot](signing.go) / [Signing Process](../signer/signer.go)
 
 | Purpose Byte | scope | SSZ signing object | Recovery Material | Source Code |
 | --- | --- | --- | --- | --- |
@@ -82,6 +82,7 @@ The table entry `deliveryKey` is expanded to `"received/" + BE64(H) + 0x03 + BE6
 
 | Key Bytes | Value Encoding and Use | Source Code |
 | --- | --- | --- |
+| `"pending-remote-signing"` | `LE64(slot key length) + slot key without suffix + requestID[32] + optional withheld signature`. Sync before remote dispatch. On success, the same batch writes the slot response and clears this key. A retained entry fences further signing and Attempt closure across operator restart. | [Signing Slot](signing.go) |
 | `"attempt/" + BE64(H)` | `BE64(activeAttempt)`. Persists the current auction round. Advancing through the signing workflow can delete a Selection intent confirmed to be unsigned in the same batch. | [Auction Log](auction.go) |
 | `"bids/" + BE64(H) + BE64(attempt) + BE64(sequence)` | `LE64(receipt time) + SSZ(protocol.SignedBid)`. Iterate by receipt sequence. | [Auction Log](auction.go) |
 | `"bid-work/" + BE64(H) + BE64(attempt) + BE64(memberIndex)` | `BE64(used)`. Restores the used proposal quota after signer restart. | [Auction Log](auction.go) |

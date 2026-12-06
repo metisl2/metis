@@ -31,7 +31,11 @@ func AdvanceAttempt(db ethdb.KeyValueStore, height, next uint64, discardUnsigned
 	b := db.NewBatch()
 	defer b.Close()
 	if discardUnsignedSelection {
-		if err := b.Delete(NewSigningSlot(protocol.SelectionSigning, height).intentKey()); err != nil {
+		selection := NewSigningSlot(protocol.SelectionSigning, height)
+		if err := b.Delete(selection.intentKey()); err != nil {
+			return err
+		}
+		if err := b.Delete(selection.unsignedKey()); err != nil {
 			return err
 		}
 	}

@@ -16,11 +16,12 @@ import (
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum"
-	"github.com/ethereum/go-ethereum/accounts/keystore"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
+
+	"github.com/metisl2/metis/internal/signing/keystore"
 
 	"github.com/metisl2/metis/executor/indexer"
 	"github.com/metisl2/metis/executor/scheduler"
@@ -93,14 +94,17 @@ func executorDelivery(t *testing.T, work, url string, n *metisnode.Node, img *ge
 	if !retired && sender != manifest.Operator {
 		t.Fatal("development work account changed")
 	}
-	ks := keystore.NewKeyStore(keys, keystore.LightScryptN, keystore.LightScryptP)
-	if !ks.HasAddress(sender) {
-		account, err := ks.ImportECDSA(key, "dev-bridge")
-		if err != nil || account.Address != sender {
-			t.Fatal("development work account", err)
-		}
+	if err := os.MkdirAll(keys, 0700); err != nil {
+		t.Fatal(err)
 	}
-	password := filepath.Join(keys, ".password")
+	keyFile, password := filepath.Join(keys, "executor-v1.json"), filepath.Join(keys, ".password")
+	if _, err := os.Stat(keyFile); errors.Is(err, os.ErrNotExist) {
+		if err := keystore.Save(keyFile, key, []byte("dev-bridge"), keystore.LightKDFParams()); err != nil {
+			t.Fatal(err)
+		}
+	} else if err != nil {
+		t.Fatal(err)
+	}
 	if err = os.WriteFile(password, []byte("dev-bridge"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +122,7 @@ func executorDelivery(t *testing.T, work, url string, n *metisnode.Node, img *ge
 		RPC: url, Journal: filepath.Join(work, prefix+"nonce"), DispatcherArtifact: "contracts/out/L2BridgeDispatcher.sol/L2BridgeDispatcher.json",
 		Domain: txmanager.Domain{GenesisHeight: manifest.ExecutionGenesisHeight, Genesis: img.Commitments.ExecutionBlockHash, ChainID: img.Execution.Config.ChainID, Sender: sender, FirstNonce: first},
 		Source: domain, Dispatcher: dispatcher, FeeLedger: addresses.SystemAddresses.L2FeeLedger, DispatcherCodeHash: crypto.Keccak256Hash(code), ProtocolProfile: profile,
-		KeystoreDirectory: keys, PasswordFile: password, Indexed: &scheduler.IndexConfig{Network: filepath.Join(work, "source"), Contracts: "contracts/out", EthereumRPC: reference.ExecutionURL, BeaconURL: reference.BeaconURL, Directory: indexDir, Queue: filepath.Join(work, "executor-schedule"), ScanLimit: 8, RetrySeconds: 1},
+		KeystoreFile: keyFile, PasswordFile: password, Indexed: &scheduler.IndexConfig{Network: filepath.Join(work, "source"), Contracts: "contracts/out", EthereumRPC: reference.ExecutionURL, BeaconURL: reference.BeaconURL, Directory: indexDir, Queue: filepath.Join(work, "executor-schedule"), ScanLimit: 8, RetrySeconds: 1},
 	}
 	permit := scheduler.Permission{CumulativeBudgetWei: big.NewInt(2e18), AcceptUnboundedDA: true, Indexed: true, Authorization: common.HexToHash("0x01"), Expires: time.Now().Add(time.Hour), MaxNetworkFeeWei: big.NewInt(1e18), FeeCapWei: big.NewInt(2000000000), TipCapWei: big.NewInt(1), GasLimit: 8000000}
 	save := func(file string, data []byte) {

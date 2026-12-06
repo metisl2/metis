@@ -9,9 +9,9 @@ import (
 
 	"github.com/cockroachdb/pebble/v2"
 
-	"github.com/ethereum/go-ethereum/accounts/keystore"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient/simulated"
 	"github.com/ethereum/go-ethereum/params"
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
@@ -58,19 +58,20 @@ func (s *observedSigner) SignTx(ctx context.Context, tx *types.Transaction, sign
 
 func TestJournalOnGeth(t *testing.T) {
 	ctx := t.Context()
-	ks := keystore.NewKeyStore(t.TempDir(), keystore.LightScryptN, keystore.LightScryptP)
-	account, err := ks.NewAccount("test")
+	fixture, err := crypto.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = ks.Unlock(account, "test"); err != nil {
+	key, err := signing.NewLocalKey(fixture)
+	if err != nil {
 		t.Fatal(err)
 	}
+	sender := crypto.PubkeyToAddress(fixture.PublicKey)
 	funds := big.NewInt(params.Ether)
 	to := common.HexToAddress("0x2000")
 	// The second call below targets a contract that always reverts.
 	reverter := common.HexToAddress("0x3000")
-	node := simulated.NewBackend(types.GenesisAlloc{account.Address: {Balance: funds}, reverter: {Code: common.FromHex("0x60006000fd")}})
+	node := simulated.NewBackend(types.GenesisAlloc{sender: {Balance: funds}, reverter: {Code: common.FromHex("0x60006000fd")}})
 	defer func() { _ = node.Close() }()
 	client := node.Client()
 	view := func() View {
@@ -85,10 +86,10 @@ func TestJournalOnGeth(t *testing.T) {
 		t.Fatal(err)
 	}
 	genesis := view()
-	d := Domain{Genesis: genesis.Block.Hash(), ChainID: chainID, Sender: account.Address, AllowReorg: true}
+	d := Domain{Genesis: genesis.Block.Hash(), ChainID: chainID, Sender: sender, AllowReorg: true}
 	dir := t.TempDir()
 	chain := &lostResponse{Chain: client.(Chain), lose: true}
-	worker := &observedSigner{backend: signer.Transaction{Key: signing.Keystore{Store: ks, Account: account}}}
+	worker := &observedSigner{backend: signer.Transaction{Key: key}}
 	revoked := false
 	policy := func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) {
 		if revoked {
@@ -176,7 +177,7 @@ func TestJournalOnGeth(t *testing.T) {
 		t.Fatal("nonce after inclusion", next, err)
 	}
 	r, err = m.Record(0)
-	balance, be := client.BalanceAt(ctx, account.Address, view().Block.Number)
+	balance, be := client.BalanceAt(ctx, sender, view().Block.Number)
 	want := new(big.Int).Sub(funds, big.NewInt(9))
 	want.Sub(want, r.Included.ExecutionFee)
 	if err != nil || be != nil || len(r.Versions) != 2 || r.Versions[1].Attempts != 0 || r.Included.Hash != hash || r.Included.Authorization != intent.Authorization || r.Included.Status != 1 || balance.Cmp(want) != 0 {
@@ -232,7 +233,7 @@ func TestJournalOnGeth(t *testing.T) {
 		t.Fatal("cancellation discarded original liability", err)
 	}
 	var cancelTx types.Transaction
-	if err = cancelTx.UnmarshalBinary(r.Versions[1].Raw); err != nil || *cancelTx.To() != account.Address || cancelTx.Value().Sign() != 0 || len(cancelTx.Data()) != 0 {
+	if err = cancelTx.UnmarshalBinary(r.Versions[1].Raw); err != nil || *cancelTx.To() != sender || cancelTx.Value().Sign() != 0 || len(cancelTx.Data()) != 0 {
 		t.Fatal("invalid cancellation spend", err)
 	}
 	// Reinstall the parent of the cancellation, then mine the original on
@@ -298,7 +299,7 @@ func TestJournalOnGeth(t *testing.T) {
 		t.Fatal("unresolved original or cancellation authority lost", err)
 	}
 	m.authorize = policy
-	external, err := ks.SignTx(account, tx(4, to), chainID)
+	external, err := types.SignTx(tx(4, to), types.LatestSignerForChainID(chainID), fixture)
 	if err != nil {
 		t.Fatal(err)
 	}

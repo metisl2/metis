@@ -127,7 +127,7 @@ If it is later necessary to resume the original service, obtain a valid authoriz
 
 | Backend | Implementation Baseline |
 |---|---|
-| Local Keystore | Geth supports Ethereum Keystore encryption; local secp256k1; protected for both production deployment and development; private key decryption is only allowed within necessary processes, with restrictions on file/process permissions, password secret, secure backups, and log leakage |
+| Local Keystore | Metis Keystore V1 file with a local secp256k1 key; protected for both production deployment and development; private key decryption is only allowed within necessary processes, with restrictions on file/process permissions, password secret, secure backups, and log leakage |
 | AWS KMS | Asymmetric `ECC_SECG_P256K1`, `SIGN_VERIFY`, fixed Key ARN; AWS SDK Go compatibility, private key not exported; `GetPublicKey` / `Sign` and other necessary permissions, IAM and Key Policy minimized |
 
 `TransactionSigner` must expose `Address()` along with the protected `SignTransaction(ctx, SigningRequest)`; no digest signing should be exposed via regular APIs. L1 and L2 each configure their own backends and identities. Requirements for KMS signing:
@@ -145,7 +145,7 @@ attach signature via historical geth signer.WithSignature equivalent
 verify exact sender, chainID, transaction fields, low-S and raw bytes/hash
 ```
 
-`DIGEST` Prohibit KMS re-hashing; algorithm tags must not change the Ethereum Keccak signature digest to SHA-256. Parse during startup. `GetPublicKey` Verify DER/SPKI, check secp256k1/KeyUsage/Key ARN, public key, and derived address; the Alias can be dynamically changed. Strict r/s range, no trailing DER, after low-S normalization, perform recovery of yParity (if recovery is required before normalization, corresponding adjustments must be made). If there is no valid Ethereum 0/1 recovery result, the signature is rejected. Limited retries are allowed under the same unbroadcast request; guessing v is not permitted. Sign according to historical Legacy/EIP-155/typed signer rules to avoid manual errors in chainID/v. KMS non-deterministic signing: restart to re-sign persisted or potentially broadcast original content; handle the timeout, throttling, permission revocation, and key status of the real Sign API separately. KMS does not understand transaction semantics. Implement allowlist, business/cost policies, and fencing via application signing entry/network isolation, and the caller cannot obtain any signature through IAM. Do not treat KMS itself as a Nonce coordinator. In case of KMS failure, Keystore/accounts are not automatically switched. Both backend types require real signing, recovery of sender, transaction inclusion, and security policy testing.
+`DIGEST` Prohibit KMS re-hashing; algorithm tags must not change the Ethereum Keccak signature digest to SHA-256. When opening the signer, use `GetPublicKey` to verify DER/SPKI, check secp256k1/KeyUsage/Key ARN, public key, and derived address; the Alias can be dynamically changed. Strict r/s range, no trailing DER, after low-S normalization, perform recovery of yParity (if recovery is required before normalization, corresponding adjustments must be made). If there is no valid Ethereum 0/1 recovery result, the signature is rejected. Limited retries are allowed under the same unbroadcast request; guessing v is not permitted. Sign according to historical Legacy/EIP-155/typed signer rules to avoid manual errors in chainID/v. KMS non-deterministic signing: restart to re-sign persisted or potentially broadcast original content; handle the timeout, throttling, permission revocation, and key status of the real Sign API separately. KMS does not understand transaction semantics. Implement allowlist, business/cost policies, and fencing via application signing entry/network isolation, and the caller cannot obtain any signature through IAM. Do not treat KMS itself as a Nonce coordinator. In case of KMS failure, Keystore/accounts are not automatically switched. Both backend types require real signing, recovery of sender, transaction inclusion, and security policy testing.
 
 ```yaml
 # logical config; secrets delivered out-of-band; no literal passwords in config/logs
@@ -154,7 +154,7 @@ signers:
   l2:
     type: keystore
     address: "0x..."
-    keystore_path: /keys/executor-l2.json
+    keystore_file: /keys/executor-l2.json
     password_file: /secrets/keystore-password
   l1:
     type: aws-kms

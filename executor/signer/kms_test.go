@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math/big"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -15,12 +16,13 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/kms"
 	kmstypes "github.com/aws/aws-sdk-go-v2/service/kms/types"
-	"github.com/ethereum/go-ethereum/accounts/keystore"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient/simulated"
 	"github.com/ethereum/go-ethereum/params"
+
+	"github.com/metisl2/metis/internal/signing/keystore"
 
 	"github.com/metisl2/metis/executor/txmanager"
 )
@@ -82,21 +84,27 @@ func included(t *testing.T, addr common.Address, worker txmanager.Backend) {
 }
 
 func TestLocalKeystore(t *testing.T) {
-	ks := keystore.NewKeyStore(t.TempDir(), keystore.LightScryptN, keystore.LightScryptP)
 	fixture, err := crypto.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := ks.ImportECDSA(fixture, "test")
+	dir := t.TempDir()
+	passwordFile, file := filepath.Join(dir, "password"), filepath.Join(dir, "key.json")
+	if err := os.WriteFile(passwordFile, []byte("test"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := keystore.Save(file, fixture, []byte("test"), keystore.LightKDFParams()); err != nil {
+		t.Fatal(err)
+	}
+	address := crypto.PubkeyToAddress(fixture.PublicKey)
+	if _, err := signing.OpenKeystore(file, passwordFile, common.Address{}); err == nil {
+		t.Fatal("accepted wrong sender")
+	}
+	key, err := signing.OpenKeystore(file, passwordFile, address)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = ks.Unlock(a, "test"); err != nil {
-		t.Fatal(err)
-	}
-	key := signing.Keystore{Store: ks, Account: a}
-	included(t, a.Address, Transaction{Key: key})
-
+	included(t, address, Transaction{Key: key})
 }
 
 func TestRustackKMS(t *testing.T) {
@@ -144,7 +152,7 @@ func TestRustackKMS(t *testing.T) {
 	if _, err = client.DisableKey(ctx, &kms.DisableKeyInput{KeyId: &arn}); err != nil {
 		t.Fatal(err)
 	}
-	_, err = k.SignDigest(ctx, common.Hash{})
+	_, err = k.SignDigest(ctx, signing.Secp256k1, common.Hash{})
 	var denied smithy.APIError
 	if !errors.As(err, &denied) || (denied.ErrorCode() != "DisabledException" && denied.ErrorCode() != "KMSInvalidStateException") {
 		t.Fatalf("expected disabled KMS key, got %v", err)

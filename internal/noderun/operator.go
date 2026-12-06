@@ -31,6 +31,7 @@ type OperatorConfig struct {
 	Coinbase           common.Address
 	KeyFile            string `json:",omitempty"`
 	PasswordFile       string `json:",omitempty"`
+	KMSKeyARN          string `json:",omitempty"`
 }
 
 func signerFinalizedSource(paths []string, img *genesis.Image) (l1source.ArchivedFacts, error) {
@@ -59,7 +60,7 @@ func (s *service) openSigner(ctx context.Context, dir string, role Role, history
 		return nil, err
 	}
 	resolve := func(path string) string {
-		if filepath.IsAbs(path) {
+		if path == "" || filepath.IsAbs(path) {
 			return path
 		}
 		return filepath.Join(dir, path)
@@ -68,18 +69,14 @@ func (s *service) openSigner(ctx context.Context, dir string, role Role, history
 	if err != nil {
 		return nil, err
 	}
-	if cfg.Algorithm == 0 || len(cfg.PublicKey) == 0 || cfg.KeyFile == "" || cfg.PasswordFile == "" {
-		return nil, errors.New("operator requires a native key algorithm, public key, encrypted key file and password file")
+	if cfg.Algorithm != protocol.MLDSA65Algorithm || len(cfg.PublicKey) == 0 {
+		return nil, errors.New("operator requires the native ML-DSA-65 algorithm and public key")
 	}
-	password, err := signing.ReadPasswordFile(resolve(cfg.PasswordFile))
+	s.roleKey, err = signing.OpenNativeKey(ctx, resolve(cfg.KeyFile), resolve(cfg.PasswordFile), cfg.KMSKeyARN)
 	if err != nil {
 		return nil, err
 	}
-	s.localKey, err = rolesigner.LoadKey(resolve(cfg.KeyFile), password, cfg.Coinbase)
-	if err != nil {
-		return nil, err
-	}
-	operator, err := rolesigner.Open(filepath.Join(dir, "signer"), s.localKey, protocol.KeyRecord{Algorithm: cfg.Algorithm, PublicKey: cfg.PublicKey}, source)
+	operator, err := rolesigner.Open(filepath.Join(dir, "signer"), s.roleKey, protocol.KeyRecord{Algorithm: cfg.Algorithm, PublicKey: cfg.PublicKey}, cfg.Coinbase, source)
 	if err != nil {
 		return nil, err
 	}

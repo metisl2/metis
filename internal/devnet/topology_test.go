@@ -13,10 +13,7 @@ import (
 
 	"crypto/mldsa"
 
-	"github.com/ethereum/go-ethereum/accounts/keystore"
-
-	"github.com/metisl2/metis/protocol"
-	"github.com/metisl2/metis/signer"
+	"github.com/metisl2/metis/internal/signing/keystore"
 
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
@@ -46,7 +43,7 @@ func TestInitPreservesRotatedOperator(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.KeyFile = "rotated.key"
-	if err := signer.SaveKey(filepath.Join(member, cfg.KeyFile), string(pw), key, keystore.LightScryptN); err != nil {
+	if err := keystore.Save(filepath.Join(member, cfg.KeyFile), key, pw, keystore.LightKDFParams()); err != nil {
 		t.Fatal(err)
 	}
 	cfg.PublicKey = key.PublicKey().Bytes()
@@ -64,11 +61,11 @@ func TestInitPreservesRotatedOperator(t *testing.T) {
 	if err != nil || !bytes.Equal(actual, raw) {
 		t.Fatal("rotated operator configuration changed", err)
 	}
-	backend, err := signer.LoadKey(filepath.Join(member, cfg.KeyFile), string(pw), cfg.Coinbase)
+	backend, err := signing.LoadLocalKey(filepath.Join(member, cfg.KeyFile), filepath.Join(member, cfg.PasswordFile))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !backend.PublicKey().Equal(protocol.KeyRecord{Algorithm: cfg.Algorithm, PublicKey: cfg.PublicKey}) {
+	if !bytes.Equal(backend.PublicKey(), cfg.PublicKey) {
 		t.Fatal("rotated public key mismatch")
 	}
 }
@@ -152,15 +149,11 @@ func TestDevelopmentOperatorPasswordFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	password, err := signing.ReadPasswordFile(filepath.Join(dir, cfg.PasswordFile))
+	key, err := signing.LoadLocalKey(filepath.Join(dir, cfg.KeyFile), filepath.Join(dir, cfg.PasswordFile))
 	if err != nil {
 		t.Fatal(err)
 	}
-	key, err := signer.LoadKey(filepath.Join(dir, cfg.KeyFile), password, cfg.Coinbase)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !key.PublicKey().Equal(protocol.KeyRecord{Algorithm: cfg.Algorithm, PublicKey: cfg.PublicKey}) {
+	if !bytes.Equal(key.PublicKey(), cfg.PublicKey) {
 		t.Fatal("public key mismatch")
 	}
 }

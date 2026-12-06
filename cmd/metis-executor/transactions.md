@@ -18,8 +18,17 @@ Use hexadecimal for hashes and addresses and JSON numbers for integers in `opera
 | DailyBudgetWei, MinBalanceWei | Maximum daily actual fees plus unresolved exposure, and the minimum wei balance to retain after reservations. Set both explicitly. |
 | ReserveDirectory, MaxRetrySeconds | Persistent target reserve incident directory and maximum transport retry interval in seconds. Set the cap at or above the retry interval. |
 | ProtocolProfile | Protocol ProfileID allowed by the current signing policy |
-| KeystoreDirectory, PasswordFile | Set for an encrypted geth Keystore. Read the password from a separate file |
+| KeystoreFile, PasswordFile | Metis Keystore V1 file containing the secp256k1 key for Domain.Sender, and a separate password file |
 | KMSKeyARN | Set the immutable key ARN for AWS KMS. The region comes from the ARN and the AWS SDK default credential chain provides credentials |
+
+Prepare a new worker key with the standalone generator, then use its reported `Address` as `Domain.Sender`. Apply the normal account authorization and funding procedure before use.
+
+```sh
+make metis-keystore-build
+build/metis-keystore generate --algorithm secp256k1 --key-file executor.json --password-file executor.password
+```
+
+Reuse an already provisioned V1 file for an existing sender. To keep a sender whose key is in a pre-V1 file, prepare a V1 file from its key material using the V1 library. Otherwise authorize and fund a newly generated sender. A KMS worker uses `KMSKeyARN` in place of the local key and password fields. [Metis Keystore V1](../../docs/design/keystore-v1.md)
 
 `permission.json` contains Authorization (a nonzero 32-byte ID for the current operating permission), Expires (RFC 3339 expiration time), GasLimit, FeeCapWei, TipCapWei, MaxNetworkFeeWei (the per-transaction operating reserve ceiling), CumulativeBudgetWei (the lifetime limit in wei for this authorization), and a Tasks array. MaxMessages and MaxCalldataBytes can further limit the number of messages and calldata bytes per transaction. Each element's Call is the `{to,data,value}` produced by `tools/bridge/prepare-execution.mjs`. For asset messages, also provide AssetServiceGas from the historical mapping. The worker account operator maintains the permission file. The service rereads it before signing and before proactive broadcasting. Removing a message or expiring the permission stops new spending for that item. Calls also require Operator, destination code, Envelope, and IMT proof checks at the pinned Common Head, plus fee and execution simulation against the parent state for the next NORMAL. Rerun after readiness conditions change.
 

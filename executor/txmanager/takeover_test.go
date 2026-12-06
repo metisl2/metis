@@ -11,21 +11,38 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/ethereum/go-ethereum/accounts/keystore"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/eth/ethconfig"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/ethclient/simulated"
 	"github.com/ethereum/go-ethereum/node"
 	"github.com/ethereum/go-ethereum/params"
 
+	"github.com/metisl2/metis/internal/signing/keystore"
+
 	"github.com/metisl2/metis/executor/signer"
 	"github.com/metisl2/metis/internal/signing"
 )
 
 const takeoverMode = "METIS_TEST_LOCAL_TAKEOVER"
+
+type fileSigner struct {
+	file, password string
+	sender         common.Address
+}
+
+func (s fileSigner) KeyID() string { return signing.KeystoreID(s.sender) }
+
+func (s fileSigner) SignTx(ctx context.Context, tx *types.Transaction, rules types.Signer) (*types.Transaction, error) {
+	key, err := signing.OpenKeystore(s.file, s.password, s.sender)
+	if err != nil {
+		return nil, err
+	}
+	return (signer.Transaction{Key: key}).SignTx(ctx, tx, rules)
+}
 
 type interruptedSigner struct {
 	Backend
@@ -58,12 +75,16 @@ func TestLocalKeystoreTakeover(t *testing.T) {
 func localTakeover(t *testing.T, boundary string) {
 	ctx := t.Context()
 	root := t.TempDir()
-	old := keystore.NewKeyStore(filepath.Join(root, "old"), keystore.LightScryptN, keystore.LightScryptP)
-	account, err := old.NewAccount("old")
+	fixture, err := crypto.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = old.Unlock(account, "old"); err != nil {
+	sender := crypto.PubkeyToAddress(fixture.PublicKey)
+	oldKey := fileSigner{filepath.Join(root, "old.json"), filepath.Join(root, "old.password"), sender}
+	if err := os.WriteFile(oldKey.password, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := keystore.Save(oldKey.file, fixture, []byte("old"), keystore.LightKDFParams()); err != nil {
 		t.Fatal(err)
 	}
 	// Keep the unix socket path short under long platform temporary paths.
@@ -73,7 +94,7 @@ func localTakeover(t *testing.T, boundary string) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
 	socket := filepath.Join(sockDir, "ipc")
-	backend := simulated.NewBackend(types.GenesisAlloc{account.Address: {Balance: big.NewInt(params.Ether)}}, func(n *node.Config, _ *ethconfig.Config) { n.IPCPath = socket })
+	backend := simulated.NewBackend(types.GenesisAlloc{sender: {Balance: big.NewInt(params.Ether)}}, func(n *node.Config, _ *ethconfig.Config) { n.IPCPath = socket })
 	t.Cleanup(func() { _ = backend.Close() })
 	genesis, err := backend.Client().HeaderByNumber(ctx, nil)
 	if err != nil {
@@ -83,9 +104,8 @@ func localTakeover(t *testing.T, boundary string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	domain := Domain{Genesis: genesis.Hash(), ChainID: id, Sender: account.Address, AllowReorg: true}
+	domain := Domain{Genesis: genesis.Hash(), ChainID: id, Sender: sender, AllowReorg: true}
 	chain := &lostResponse{Chain: backend.Client().(Chain), lose: true}
-	oldKey := signer.Transaction{Key: signing.Keystore{Store: old, Account: account}}
 	lost := &interruptedSigner{Backend: oldKey}
 	var signing Backend = oldKey
 	if boundary == "signature" {
@@ -113,31 +133,27 @@ func localTakeover(t *testing.T, boundary string) {
 	child := func(mode string) {
 		t.Helper()
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLocalKeystoreTakeover$")
-		cmd.Env = append(os.Environ(), takeoverMode+"="+mode, "METIS_TEST_TAKEOVER_DIR="+root, "METIS_TEST_TAKEOVER_IPC="+socket, "METIS_TEST_TAKEOVER_SENDER="+account.Address.Hex())
+		cmd.Env = append(os.Environ(), takeoverMode+"="+mode, "METIS_TEST_TAKEOVER_DIR="+root, "METIS_TEST_TAKEOVER_IPC="+socket, "METIS_TEST_TAKEOVER_SENDER="+sender.Hex())
 		if output, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("takeover %s: %s: %v", mode, output, err)
 		}
 	}
 	child("contend")
-	newKey, err := old.Export(account, "old", "new")
+	recovered, err := keystore.Load(oldKey.file, []byte("old"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	replacement := keystore.NewKeyStore(filepath.Join(root, "new"), keystore.LightScryptN, keystore.LightScryptP)
-	if _, err = replacement.Import(newKey, "new", "new"); err != nil {
+	if err := keystore.Save(filepath.Join(root, "new.json"), recovered, []byte("new"), keystore.LightKDFParams()); err != nil {
 		t.Fatal(err)
 	}
-	if err = old.Lock(account.Address); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "new.password"), []byte("new"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err = old.Delete(account, "old"); err != nil {
+	if err := os.Remove(oldKey.file); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = oldKey.SignTx(ctx, tx, types.LatestSignerForChainID(id)); !errors.Is(err, keystore.ErrLocked) {
-		t.Fatal("old unlocked signer still available", err)
-	}
-	if err = old.Unlock(account, "old"); !errors.Is(err, keystore.ErrNoMatch) {
-		t.Fatal("old process could recover its encrypted key", err)
+	if _, err = oldKey.SignTx(ctx, tx, types.LatestSignerForChainID(id)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("old process could still sign", err)
 	}
 	if err = m.Close(); err != nil {
 		t.Fatal(err)
@@ -191,15 +207,11 @@ func runTakeoverCoordinator(t *testing.T, mode string) {
 		}
 		return
 	}
-	ks := keystore.NewKeyStore(filepath.Join(root, "new"), keystore.LightScryptN, keystore.LightScryptP)
-	accounts := ks.Accounts()
-	if len(accounts) != 1 || accounts[0].Address != domain.Sender {
-		t.Fatal("wrong replacement key")
-	}
-	if err = ks.Unlock(accounts[0], "new"); err != nil {
+	replacement := fileSigner{filepath.Join(root, "new.json"), filepath.Join(root, "new.password"), domain.Sender}
+	if _, err := signing.OpenKeystore(replacement.file, replacement.password, replacement.sender); err != nil {
 		t.Fatal(err)
 	}
-	signing := &observedSigner{backend: signer.Transaction{Key: signing.Keystore{Store: ks, Account: accounts[0]}}}
+	signing := &observedSigner{backend: replacement}
 	m, err := Open(dir, domain, c, signing, takeoverPolicy)
 	if err != nil {
 		t.Fatal(err)

@@ -15,6 +15,7 @@ import (
 const (
 	intentSuffix    byte = 0
 	signatureSuffix byte = 1
+	unsignedSuffix  byte = 2
 )
 
 type SigningSlot struct{ key []byte }
@@ -30,8 +31,22 @@ func NewSigningSlot(p protocol.SigningPurpose, height uint64, scope ...uint64) S
 
 func (s SigningSlot) intentKey() []byte    { return append(bytes.Clone(s.key), intentSuffix) }
 func (s SigningSlot) signatureKey() []byte { return append(bytes.Clone(s.key), signatureSuffix) }
+func (s SigningSlot) unsignedKey() []byte  { return append(bytes.Clone(s.key), unsignedSuffix) }
 
-func (s SigningSlot) Reserve(db ethdb.KeyValueStore, requestID common.Hash, body, materials []byte) (bool, error) {
+// ConfirmedUnsigned records a Selection that has no possible signature unless
+// the journal also retains a pending remote dispatch.
+func (s SigningSlot) ConfirmedUnsigned(db ethdb.KeyValueReader) (bool, error) {
+	return db.Has(s.unsignedKey())
+}
+
+func (s SigningSlot) ForgetUnsigned(db ethdb.KeyValueStore) error {
+	if err := db.Delete(s.unsignedKey()); err != nil {
+		return err
+	}
+	return db.SyncKeyValue()
+}
+
+func (s SigningSlot) Reserve(db ethdb.KeyValueStore, requestID common.Hash, body, materials []byte, recordUnsigned bool) (bool, error) {
 	intent := binary.LittleEndian.AppendUint64(requestID.Bytes(), uint64(len(body)))
 	intent = append(intent, body...)
 
@@ -41,7 +56,22 @@ func (s SigningSlot) Reserve(db ethdb.KeyValueStore, requestID common.Hash, body
 		return false, err
 	}
 	if prior == nil {
-		return true, putSynced(db, key, append(intent, materials...))
+		value := append(intent, materials...)
+		if !recordUnsigned {
+			return true, putSynced(db, key, value)
+		}
+		b := db.NewBatch()
+		defer b.Close()
+		if err := b.Put(key, value); err != nil {
+			return false, err
+		}
+		if err := b.Put(s.unsignedKey(), []byte{}); err != nil {
+			return false, err
+		}
+		if err := b.Write(); err != nil {
+			return false, err
+		}
+		return true, db.SyncKeyValue()
 	}
 	// The fixed request ID, length and signing preimage identify the obligation.
 	// Keep the first recovery material, including its original signature sidecars.
@@ -106,4 +136,40 @@ func BidIntentQuotes(db ethdb.Iteratee, height, attempt uint64) iter.Seq2[uint64
 			yield(0, err)
 		}
 	}
+}
+
+// Only one remote signing request may be in flight in an operator journal.
+// Its record carries the slot key, request ID and any withheld response.
+var pendingSigningKey = []byte("pending-remote-signing")
+
+func PendingRemoteSigning(db ethdb.KeyValueReader) (bool, error) {
+	return db.Has(pendingSigningKey)
+}
+
+func (s SigningSlot) MarkRemoteSigning(db ethdb.KeyValueStore, requestID common.Hash, withheld protocol.NativeSignature) error {
+	record := append(binary.LittleEndian.AppendUint64(nil, uint64(len(s.key))), s.key...)
+	record = append(record, requestID[:]...)
+	return putSynced(db, pendingSigningKey, append(record, withheld...))
+}
+
+func (s SigningSlot) CompleteRemoteSigning(db ethdb.KeyValueStore, sig protocol.NativeSignature) error {
+	b := db.NewBatch()
+	defer b.Close()
+	if len(sig) != 0 {
+		if err := b.Put(s.signatureKey(), sig); err != nil {
+			return err
+		}
+		if s.key[0] == byte(protocol.SelectionSigning) {
+			if err := b.Delete(s.unsignedKey()); err != nil {
+				return err
+			}
+		}
+	}
+	if err := b.Delete(pendingSigningKey); err != nil {
+		return err
+	}
+	if err := b.Write(); err != nil {
+		return err
+	}
+	return db.SyncKeyValue()
 }

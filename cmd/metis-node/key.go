@@ -1,12 +1,11 @@
 package main
 
 import (
-	"crypto/mldsa"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 
-	"github.com/ethereum/go-ethereum/accounts/keystore"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/spf13/cobra"
@@ -17,19 +16,24 @@ import (
 )
 
 type nativeKeyOptions struct {
-	file, passwordFile, network string
+	file, passwordFile, keyARN, network string
 }
 
-func (o *nativeKeyOptions) credentials() (protocol.NetworkInstanceID, string, error) {
+func (o *nativeKeyOptions) instance() (protocol.NetworkInstanceID, error) {
 	var id common.Hash
 	if err := id.UnmarshalText([]byte(o.network)); err != nil {
-		return protocol.NetworkInstanceID{}, "", fmt.Errorf("network instance: %w", err)
+		return protocol.NetworkInstanceID{}, fmt.Errorf("network instance: %w", err)
 	}
-	password, err := signing.ReadPasswordFile(o.passwordFile)
-	if err == nil && password == "" {
-		return protocol.NetworkInstanceID{}, "", errors.New("empty key password")
+	return protocol.NetworkInstanceID(id), nil
+}
+
+func (o *nativeKeyOptions) open(ctx context.Context) (signing.Key, protocol.KeyRecord, error) {
+	key, err := signing.OpenNativeKey(ctx, o.file, o.passwordFile, o.keyARN)
+	if err != nil {
+		return nil, protocol.KeyRecord{}, err
 	}
-	return protocol.NetworkInstanceID(id), password, err
+	pub, err := signer.NativeKeyRecord(key)
+	return key, pub, err
 }
 
 // Key operations take the network instance explicitly so offline operators can
@@ -37,59 +41,49 @@ func (o *nativeKeyOptions) credentials() (protocol.NetworkInstanceID, string, er
 func nativeKeyCommand() *cobra.Command {
 	root := &cobra.Command{Use: "native-key", Short: "Prepare native consensus key registrations"}
 	var options nativeKeyOptions
-	root.PersistentFlags().StringVar(&options.file, "key-file", "", "encrypted native key file")
+	root.PersistentFlags().StringVar(&options.file, "key-file", "", "Metis Keystore V1 key file")
 	root.PersistentFlags().StringVar(&options.passwordFile, "password-file", "", "file containing the encryption password")
+	root.PersistentFlags().StringVar(&options.keyARN, "kms-key-arn", "", "immutable ML-DSA-65 AWS KMS key ARN")
 	root.PersistentFlags().StringVar(&options.network, "instance", "", "32-byte network instance in hex")
-	root.AddCommand(options.generateCommand(), options.revealCommand(), options.genesisProofCommand())
+	root.AddCommand(options.publicCommand(), options.revealCommand(), options.genesisProofCommand())
 	return root
 }
 
-func (o *nativeKeyOptions) generateCommand() *cobra.Command {
-	algorithm := protocol.MLDSA65Algorithm
-	generate := &cobra.Command{Use: "generate", Short: "Create an encrypted key and print its public key and KeyID", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
-		id, password, err := o.credentials()
+func (o *nativeKeyOptions) publicCommand() *cobra.Command {
+	return &cobra.Command{Use: "public", Short: "Print the native public key and network-scoped KeyID", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+		id, err := o.instance()
 		if err != nil {
 			return err
 		}
-		if algorithm != protocol.MLDSA65Algorithm {
-			return protocol.ErrUnsupportedSignatureAlgorithm
-		}
-		key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+		_, pub, err := o.open(cmd.Context())
 		if err != nil {
 			return err
 		}
-		if err = signer.SaveKey(o.file, password, key, keystore.StandardScryptN); err != nil {
-			return err
-		}
-		pub := protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, PublicKey: key.PublicKey().Bytes()}
 		return json.NewEncoder(cmd.OutOrStdout()).Encode(struct {
 			Algorithm uint16
 			PublicKey hexutil.Bytes
 			KeyID     common.Hash
 		}{pub.Algorithm, pub.PublicKey, common.Hash(pub.ID(id))})
 	}}
-	generate.Flags().Uint16Var(&algorithm, "algorithm", algorithm, "native signature algorithm ID")
-	return generate
 }
 
 func (o *nativeKeyOptions) revealCommand() *cobra.Command {
 	var hub string
 	var sequence uint64
 	reveal := &cobra.Command{Use: "reveal", Short: "Sign a pending request and print the hex-encoded SSZ KeyReveal", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
-		id, password, err := o.credentials()
+		id, err := o.instance()
 		if err != nil {
 			return err
 		}
 		if sequence == 0 || !common.IsHexAddress(hub) || common.HexToAddress(hub) == (common.Address{}) {
 			return errors.New("expected a nonzero request sequence and Hub address")
 		}
-		key, err := signer.LoadKey(o.file, password, common.Address{})
+		key, pub, err := o.open(cmd.Context())
 		if err != nil {
 			return err
 		}
-		pub := key.PublicKey()
 		request := protocol.HubRequest{Sequence: sequence, Instance: id, KeyID: pub.ID(id)}
-		proof, err := key.SignDigest(cmd.Context(), request.ProofDigest(common.HexToAddress(hub)))
+		proof, err := key.SignDigest(cmd.Context(), signing.MLDSA65, request.ProofDigest(common.HexToAddress(hub)))
 		if err != nil {
 			return err
 		}
@@ -109,7 +103,7 @@ func (o *nativeKeyOptions) genesisProofCommand() *cobra.Command {
 	var owner, beneficiary string
 	var index uint64
 	genesisProof := &cobra.Command{Use: "genesis-proof", Short: "Sign a Genesis role registration", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
-		instance, password, err := o.credentials()
+		instance, err := o.instance()
 		if err != nil {
 			return err
 		}
@@ -119,12 +113,12 @@ func (o *nativeKeyOptions) genesisProofCommand() *cobra.Command {
 		if index > protocol.MaxSequencers || (index == 0 && owner != "") || (index > 0 && (!common.IsHexAddress(owner) || common.HexToAddress(owner) == (common.Address{}))) {
 			return errors.New("genesis validator uses index zero and no owner; sequencers need a registered index and nonzero owner")
 		}
-		key, err := signer.LoadKey(o.file, password, common.Address{})
+		key, pub, err := o.open(cmd.Context())
 		if err != nil {
 			return err
 		}
-		digest := protocol.GenesisProofDigest(instance, index, common.HexToAddress(owner), common.HexToAddress(beneficiary), key.PublicKey())
-		pop, err := key.SignDigest(cmd.Context(), digest)
+		digest := protocol.GenesisProofDigest(instance, index, common.HexToAddress(owner), common.HexToAddress(beneficiary), pub)
+		pop, err := key.SignDigest(cmd.Context(), signing.MLDSA65, digest)
 		if err != nil {
 			return err
 		}

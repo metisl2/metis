@@ -162,8 +162,8 @@ func TestArchivedOriginEviction(t *testing.T) {
 	cfg.Domain.FirstNonce = nonce
 	cfg.Journal = filepath.Join(run, "journal")
 	cfg.Indexed = nil
-	cfg.KeystoreDirectory = filepath.Join(work, "executor-keystore")
-	cfg.PasswordFile = filepath.Join(cfg.KeystoreDirectory, ".password")
+	cfg.KeystoreFile = filepath.Join(work, "executor-keystore", "executor-v1.json")
+	cfg.PasswordFile = filepath.Join(work, "executor-keystore", ".password")
 	save := func(name string, x any) {
 		b, e := json.Marshal(x)
 		check(e)

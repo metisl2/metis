@@ -44,13 +44,17 @@ go run ./cmd/metis-node genesis authenticate --network "$NETWORK"
 
 ### Initialize native signing roles
 
-Each Genesis operator generates an encrypted ML-DSA-65 key and a proof for the exact network instance, role index, owner and beneficiary. Copy the generated `Algorithm` and `PublicKey` into the role’s `Algorithm` and `Key` fields in the manifest. Set that role's `ProofOfPossession` to the proof. The Validator uses index zero. Sequencer indices start at one and follow manifest order.
+Each Genesis operator prepares an ML-DSA-65 key and a proof for the exact network instance, role index, owner and beneficiary. Copy the generated `Algorithm` and `PublicKey` into the role’s `Algorithm` and `Key` fields in the manifest. Set that role's `ProofOfPossession` to the proof. The Validator uses index zero. Sequencer indices start at one and follow manifest order.
 
 ```sh
-metis-node native-key generate --instance "$instance" --key-file operator.key --password-file "$password_file" > operator-public.json
+make metis-keystore-build
+build/metis-keystore generate --algorithm ml-dsa-65 --key-file operator.key --password-file "$password_file"
+metis-node native-key public --instance "$instance" --key-file operator.key --password-file "$password_file" > operator-public.json
 metis-node native-key genesis-proof --instance "$instance" --key-file operator.key --password-file "$password_file" --beneficiary "$validator_beneficiary"
 metis-node native-key genesis-proof --instance "$instance" --key-file sequencer.key --password-file "$sequencer_password_file" --index 1 --owner "$owner" --beneficiary "$sequencer_beneficiary"
 ```
+
+The standalone generator defaults to Standard and accepts `--light` for the explicit lower-cost profile. Its KeyID identifies a V1 file's key. Read the network-scoped consensus KeyID with `native-key public`. For a separately provisioned AWS KMS key of type `ML_DSA_65`, supply `--kms-key-arn "$key_arn"` to `public`, `genesis-proof` and `reveal` in place of the file and password flags. The application needs `kms:GetPublicKey` for identity checks and `kms:Sign` for proofs. Reuse an existing V1 file directly. For a role with a pre-V1 key, prepare a V1 file for the same key using the V1 library, or follow the role rotation procedure to register a new key. Preserve the signing journal. [Metis Keystore V1](../design/keystore-v1.md)
 
 After Genesis, creation, appointment and rotation use the pending RequestHub sequence and its dedicated proof. [Role rotation procedure](devnet.md#validator-and-sequencer-signing-keys)
 

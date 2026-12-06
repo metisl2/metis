@@ -5,7 +5,7 @@ LINT := .local/bin/golangci-lint
 .PHONY: lint lint-go lint-rust lint-js lint-contracts
 .PHONY: test test-go test-rust test-js test-contracts test-bridge-browser
 .PHONY: check check-docker check-blob check-blob-go check-blob-rust check-blob-solidity check-replay
-.PHONY: metis-node-build devnet-fixture-build core-devnet-up core-devnet-down integration-check
+.PHONY: metis-keystore-build metis-node-build devnet-fixture-build core-devnet-up core-devnet-down integration-check
 .PHONY: recovery-check check-operator-rotation check-network-isolation test-go-recovery-race
 
 bootstrap: bootstrap-rust bootstrap-js bootstrap-go bootstrap-contracts
@@ -102,6 +102,9 @@ check-replay: contracts-build check-blob-go check-blob-rust
 	bash tools/replay/archive.sh funds
 	go test -count=1 ./rpc -run '^TestArchivedWitnessRPC$$'
 	bash tools/replay/queue.sh
+
+metis-keystore-build:
+	go build -o build/metis-keystore ./cmd/metis-keystore
 
 metis-node-build: contracts-build
 	go build -o build/metis-node ./cmd/metis-node

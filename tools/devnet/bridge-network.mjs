@@ -186,13 +186,22 @@ if (action === "init") {
   console.log("Funded " + to);
   if (reserve) save("faucet.json", { address: bank.address });
 } else if (action === "executor") {
-  const worker = privateKeyToAccount(toHex(9, { size: 32 }));
-  assert.equal(worker.address.toLowerCase(), m.Operator.toLowerCase());
+  const keyFile = "operator-keystore/executor-v1.json";
+  if (!existsSync(path("operator.password")))
+    writeFileSync(path("operator.password"), "bridge-development", { mode: 0o600 });
+  mkdirSync(path("operator-keystore"), { recursive: true, mode: 0o700 });
+  const worker = run("go", [
+    "run",
+    "./tools/devnet/bridge-keystore",
+    path(keyFile),
+    path("operator.password"),
+  ]).trim();
+  assert.equal(worker.toLowerCase(), m.Operator.toLowerCase());
   const tx = serializeTransaction(
     {
       chainId: m.ChainID,
-      nonce: await l2.getTransactionCount({ address: worker.address }),
-      to: worker.address,
+      nonce: await l2.getTransactionCount({ address: worker }),
+      to: worker,
       gas: 21000n,
       maxFeePerGas: parseGwei("2"),
       maxPriorityFeePerGas: 1n,
@@ -202,31 +211,12 @@ if (action === "init") {
   );
   const estimate = await l2.request({
     method: "metis_estimateTransactionFees",
-    params: [worker.address, tx],
+    params: [worker, tx],
   });
-  const keyFile = "operator-keystore/executor";
-  if (!existsSync(path(keyFile))) {
-    run("cast", [
-      "wallet",
-      "import",
-      "--keystore-dir",
-      path("operator-keystore"),
-      "--private-key",
-      toHex(9, { size: 32 }),
-      "--unsafe-password",
-      "bridge-development",
-      "executor",
-    ]);
-  }
-  if (!existsSync(path("operator.password")))
-    writeFileSync(path("operator.password"), "bridge-development", { mode: 0o600 });
-  // geth indexes the address field when opening a V3 keystore directory.
-  const key = load(keyFile);
-  if (!key.address) save(keyFile, { ...key, address: worker.address.slice(2).toLowerCase() });
   const config = "worker.json";
   const first = existsSync(path(config))
     ? load(config).Domain.FirstNonce
-    : await l2.getTransactionCount({ address: worker.address });
+    : await l2.getTransactionCount({ address: worker });
   save(config, {
     RPC: endpoint("sequencer-a"),
     Journal: path("worker-nonces"),
@@ -235,7 +225,7 @@ if (action === "init") {
       GenesisHeight: m.ExecutionGenesisHeight ?? 0,
       Genesis: genesis.ExecutionBlockHash,
       ChainID: m.ChainID,
-      Sender: worker.address,
+      Sender: worker,
       FirstNonce: first,
     },
     Source: {
@@ -252,7 +242,7 @@ if (action === "init") {
     DispatcherCodeHash: keccak256(await l2.getCode({ address: system.L2BridgeDispatcher })),
     FeeLedger: system.L2FeeLedger,
     ProtocolProfile: estimate.protocolProfileId,
-    KeystoreDirectory: path("operator-keystore"),
+    KeystoreFile: path(keyFile),
     PasswordFile: path("operator.password"),
     MinBalanceWei: 0,
     DailyBudgetWei: parseEther("1"),

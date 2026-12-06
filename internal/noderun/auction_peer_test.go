@@ -19,6 +19,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	dynssz "github.com/pk910/dynamic-ssz"
 
+	"github.com/metisl2/metis/internal/signing"
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
@@ -106,7 +107,7 @@ func TestAuctionPeer(t *testing.T) {
 		var domain protocol.BlockSigningDomain
 		copy(domain[:], "METIS_BID_SIGN")
 		digest := protocol.DeriveSignDigest(protocol.HeaderRoot(root), domain)
-		sig, err := s.localKey.SignDigest(ctx, common.Hash(digest))
+		sig, err := s.roleKey.SignDigest(ctx, signing.MLDSA65, common.Hash(digest))
 		if err != nil {
 			return protocol.SignedBid{}, err
 		}

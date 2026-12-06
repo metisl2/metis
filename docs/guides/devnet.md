@@ -33,14 +33,16 @@ To create a separate devnet, pass a new `--dir` at startup. To run it alongside 
 
 ## Validator and Sequencer Signing Keys
 
-Each core member sets `Algorithm` to `1` and reads its ML-DSA-65 public key from `PublicKey` in `operator.json`. Encode the 1,952-byte key as 0x-prefixed hex. Set `KeyFile` to the encrypted seed file and `PasswordFile` to its password file. Relative paths resolve against the member directory. Set `Coinbase` to the execution address used in new bids. The node checks the algorithm and decrypted public key against the configured values before opening the journal.
+Each core member sets `Algorithm` to `1` and reads its ML-DSA-65 public key from `PublicKey` in `operator.json`. Encode the 1,952-byte key as 0x-prefixed hex. For a local key, set `KeyFile` to the Metis Keystore V1 file and `PasswordFile` to its password file. Relative paths resolve against the member directory. Set `Coinbase` to the execution address used in new bids. For AWS KMS, use `KMSKeyARN` with an immutable `ML_DSA_65` key ARN in place of the two file fields. The node uses the AWS SDK credential chain and compares the backend public key with the configured value before opening the journal. An unresolved KMS signing response stops operator signing. Preserve the journal for recovery.
 
-Devnet initialization creates `operator.key` and `operator.password` for each fixture operator. The fixture keys are public development inputs. Existing member configurations are preserved on restart.
+Devnet initialization creates `operator.key` and `operator.password` for each fixture operator. The fixture keys are public development inputs. Existing member configurations are preserved on restart. Use a new devnet directory for V1 fixtures if the old directory contains pre-V1 key files.
 
-For a rotation, generate the encrypted successor key using the network instance from the approved manifest. Submit its KeyID through the role owner's EVM account. The example rotates an existing Sequencer. Set the shell variables to your network instance, contract address, role index, RPC endpoints, password file, and funded Foundry account.
+For a rotation, generate the encrypted successor key and read its consensus KeyID using the network instance from the approved manifest. Submit its consensus KeyID through the role owner's EVM account. The example rotates an existing Sequencer. Set the shell variables to your network instance, contract address, role index, RPC endpoints, password file, and funded Foundry account.
 
 ```sh
-metis-node native-key generate --instance "$instance" --key-file successor.key --password-file "$password_file" > successor.json
+make metis-keystore-build
+build/metis-keystore generate --algorithm ml-dsa-65 --key-file successor.key --password-file "$password_file"
+metis-node native-key public --instance "$instance" --key-file successor.key --password-file "$password_file" > successor.json
 cast send --rpc-url "$execution_rpc" --account "$owner_account" "$hub" 'setSequencerKey(uint64,bytes32)' "$index" "$(jq -r .KeyID successor.json)"
 ```
 
@@ -52,7 +54,7 @@ reveal=$(metis-node native-key reveal --instance "$instance" --key-file successo
 cast rpc --rpc-url "$reveal_rpc" metis_submitKeyPreimage "$reveal"
 ```
 
-A successful RPC response means the receiving node admitted the reveal locally. Connected nodes announce the reveal and fetch missing proofs, including through the configured Gateways. A request stays `PendingKey` until its reveal is included in a NORMAL result. Check the installed request and role at a subsequent height. Correct any rejected submission and resend it. Resubmit if every node holding the reveal loses its in-memory queue before inclusion. Once the installed state binds the successor, set the member's `Algorithm`, `PublicKey` and `KeyFile` to the new values, keep its signing journal, and restart the member. Funded creation and Validator appointment use the same reveal command after their respective EVM requests. [Two-stage key activation](../design/protocol/governance.md#two-stage-key-activation)
+A successful RPC response means the receiving node admitted the reveal locally. Connected nodes announce the reveal and fetch missing proofs, including through the configured Gateways. A request stays `PendingKey` until its reveal is included in a NORMAL result. Check the installed request and role at a subsequent height. Correct any rejected submission and resend it. Resubmit if every node holding the reveal loses its in-memory queue before inclusion. Once the installed state binds the successor, set the member's `Algorithm`, `PublicKey` and selected key source to the new values, keep its signing journal, and restart the member. Funded creation and Validator appointment use the same reveal command after their respective EVM requests. [Two-stage key activation](../design/protocol/governance.md#two-stage-key-activation)
 
 ## Public Devnet
 

@@ -14,6 +14,7 @@ import (
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/genesis"
 
+	"github.com/metisl2/metis/internal/signing"
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
@@ -78,7 +79,7 @@ type service struct {
 	node            *metisnode.Node
 	host            *p2p.Host
 	signer          *rolesigner.Signer
-	localKey        *rolesigner.LocalKey
+	roleKey         signing.Key
 	pool            *txpool.Pool
 	gateways        []peer.AddrInfo
 	history         *p2p.HistoryServer

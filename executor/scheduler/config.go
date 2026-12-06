@@ -11,16 +11,16 @@ import (
 )
 
 type Configuration struct {
-	MaxRetrySeconds                            uint32
-	ReserveDirectory                           string
-	DailyBudgetWei, MinBalanceWei              *big.Int
-	RPC, Journal, DispatcherArtifact           string
-	Domain                                     txmanager.Domain
-	Source                                     bridge.SourceDomain
-	Dispatcher, FeeLedger                      common.Address
-	DispatcherCodeHash, ProtocolProfile        common.Hash
-	KeystoreDirectory, PasswordFile, KMSKeyARN string
-	Indexed                                    *IndexConfig
+	MaxRetrySeconds                       uint32
+	ReserveDirectory                      string
+	DailyBudgetWei, MinBalanceWei         *big.Int
+	RPC, Journal, DispatcherArtifact      string
+	Domain                                txmanager.Domain
+	Source                                bridge.SourceDomain
+	Dispatcher, FeeLedger                 common.Address
+	DispatcherCodeHash, ProtocolProfile   common.Hash
+	KeystoreFile, PasswordFile, KMSKeyARN string
+	Indexed                               *IndexConfig
 }
 
 type Task struct {

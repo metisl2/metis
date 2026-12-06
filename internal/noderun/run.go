@@ -373,9 +373,7 @@ func (s *service) close() {
 	if s.signer != nil {
 		_ = s.signer.Close()
 	}
-	if s.localKey != nil {
-		s.localKey = nil
-	}
+	s.roleKey = nil
 }
 
 func openNodeImage(ctx context.Context, dir string, img *genesis.Image) (*metisnode.Node, error) {

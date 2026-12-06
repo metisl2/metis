@@ -10,6 +10,8 @@ Start with the behavior under audit. Each chapter identifies implementation entr
 | The node reports finalized. Which Ethereum history confirmed which AcceptedID? Does that record map to locally installed CL/EL history? | [Blob and Publication](da-settlement/publication.md) → [Settlement Contracts](contracts/settlement.md) → [Finality Derivation](da-settlement/finality.md) / [M5 Continuous Settlement and Record-Specific Finality](../plans/m5.md#continuous-settlement-and-record-specific-finality) |
 | A user consumes an M→E message on L1. Which historical root does the client use to construct the proof? How does the destination contract identify repeated consumption, and how much of the asset does it release? | [Indexing and Client Proofs](executor/indexing.md) → [Historical Roots and Destination Execution](contracts/messages.md) → [Assets and Solvency](contracts/assets.md) / [M6 Bidirectional Native-Asset Messages and Refunds](../plans/m6.md#native-asset-two-way-messages-and-refunds) |
 
+The [Metis Keystore V1 specification](keystore-v1.md) covers local consensus and transaction key files.
+
 ## Native Protocol
 
 [Specification Index V1.17.11](protocol/README.md)

@@ -88,6 +88,15 @@ try {
     "--instance",
     manifest.Instance,
   ];
+  execFileSync("go", [
+    "run",
+    "./cmd/metis-keystore",
+    "generate",
+    "--algorithm",
+    "ml-dsa-65",
+    "--light",
+    ...keyArgs.slice(0, 4),
+  ]);
   const nativeKey = (action, ...args) =>
     execFileSync("go", ["run", "./cmd/metis-node", "native-key", action, ...keyArgs, ...args], {
       encoding: "utf8",
@@ -96,7 +105,7 @@ try {
     Algorithm: algorithm,
     PublicKey: operator,
     KeyID: keyID,
-  } = JSON.parse(nativeKey("generate"));
+  } = JSON.parse(nativeKey("public"));
   const nonce = Number(
     BigInt(await rpc("full", "eth_getTransactionCount", owner.address, "latest")),
   );

@@ -1,0 +1,87 @@
+package main
+
+import (
+	"bytes"
+	"crypto/mldsa"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+
+	"github.com/metisl2/metis/internal/signing/keystore"
+	"github.com/metisl2/metis/internal/testsigner"
+	"github.com/metisl2/metis/protocol"
+)
+
+func TestNativeKeyCommands(t *testing.T) {
+	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	instance := common.Hash{1}
+	beneficiary := common.Address{2}
+	hub := common.Address{3}
+	pub := protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, PublicKey: key.PublicKey().Bytes()}
+	keyID := pub.ID(protocol.NetworkInstanceID(instance))
+	for _, backend := range []string{"file", "AWS KMS"} {
+		t.Run(backend, func(t *testing.T) {
+			var flags []string
+			if backend == "AWS KMS" {
+				testsigner.ServeKMS(t, key, nil)
+				flags = []string{"--kms-key-arn", testsigner.KMSKeyARN}
+			} else {
+				dir := t.TempDir()
+				file, password := filepath.Join(dir, "key.json"), filepath.Join(dir, "password")
+				if err := os.WriteFile(password, []byte("test"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := keystore.Save(file, key, []byte("test"), keystore.LightKDFParams()); err != nil {
+					t.Fatal(err)
+				}
+				flags = []string{"--key-file", file, "--password-file", password}
+			}
+			run := func(action string, extra ...string) []byte {
+				t.Helper()
+				cmd := nativeKeyCommand()
+				args := append([]string{action, "--instance", instance.Hex()}, flags...)
+				cmd.SetArgs(append(args, extra...))
+				var out bytes.Buffer
+				cmd.SetOut(&out)
+				if err := cmd.ExecuteContext(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				return out.Bytes()
+			}
+			var output struct {
+				Algorithm uint16
+				PublicKey hexutil.Bytes
+				KeyID     common.Hash
+			}
+			if err := json.Unmarshal(run("public"), &output); err != nil ||
+				output.Algorithm != pub.Algorithm || output.KeyID != common.Hash(keyID) || !bytes.Equal(output.PublicKey, pub.PublicKey) {
+				t.Fatal("wrong network-scoped identity", err)
+			}
+			proof, err := hexutil.Decode(strings.TrimSpace(string(run("genesis-proof", "--beneficiary", beneficiary.Hex()))))
+			digest := protocol.GenesisProofDigest(protocol.NetworkInstanceID(instance), 0, common.Address{}, beneficiary, pub)
+			if err != nil || mldsa.Verify(key.PublicKey(), digest[:], proof, nil) != nil {
+				t.Fatal("invalid Genesis proof", err)
+			}
+			data, err := hexutil.Decode(strings.TrimSpace(string(run("reveal", "--hub", hub.Hex(), "--sequence", "42"))))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var reveal protocol.KeyReveal
+			if err := protocol.UnmarshalSSZ(&reveal, data); err != nil {
+				t.Fatal(err)
+			}
+			request := protocol.HubRequest{Sequence: 42, Instance: instance, KeyID: keyID}
+			if got, err := reveal.AuthenticatedKey(request, hub, protocol.SignaturePolicyFor(testsigner.Profile)); err != nil || !got.Equal(pub) {
+				t.Fatal("invalid RequestHub opening", err)
+			}
+		})
+	}
+}
