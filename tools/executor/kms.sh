@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-id=$(docker run -d --rm -e SERVICES=kms -p 127.0.0.1::4566 ghcr.io/islishude/rustack:v0.0.1)
+id=$(docker run -d --rm -e SERVICES=kms -p 127.0.0.1::4566 ghcr.io/islishude/rustack:v0.0.2)
 trap 'docker stop "$id" >/dev/null' EXIT
 endpoint=http://$(docker port "$id" 4566/tcp)
 curl --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 --max-time 3 "$endpoint/_health/ready" >/dev/null
