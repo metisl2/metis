@@ -80,9 +80,10 @@ func (c *RequestContext) AuthenticateKeyReveals(reveals []protocol.KeyReveal) er
 		return protocol.ErrUnknownSignatureProfile
 	}
 	resolved := make([]resolvedKeyReveal, 0, len(reveals))
+	var previousSequence uint64
 	for i := range reveals {
 		v := &reveals[i]
-		if i > 0 && reveals[i-1].Sequence >= v.Sequence {
+		if i > 0 && previousSequence >= v.Sequence {
 			return errors.Join(ErrInvalidKeyReveal, errors.New("key reveals must be strictly ordered"))
 		}
 		r, err := c.Parent.PendingKeyRequest(v.Sequence)
@@ -100,6 +101,7 @@ func (c *RequestContext) AuthenticateKeyReveals(reveals []protocol.KeyReveal) er
 			return errors.Join(ErrInvalidKeyReveal, err)
 		}
 		resolved = append(resolved, resolvedKeyReveal{r, key})
+		previousSequence = v.Sequence
 	}
 	c.reveals = resolved
 	return nil
