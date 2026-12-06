@@ -21,6 +21,7 @@ import (
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
 	"github.com/gorilla/websocket"
 
+	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
 
 	metisrpc "github.com/metisl2/metis/rpc"
@@ -139,7 +140,7 @@ func (s *service) serveRPC(ctx context.Context, dir string, c RPCConfig) (func()
 	var events metisrpc.Subscriptions
 	var endpoints rpcEndpoints
 	apis := metisrpc.APIs(s.node.InstalledView, s.openRPCState, s.pool, wallClock{}, &events)
-	if !s.observer && s.index != 0 {
+	if s.observer || s.index != 0 {
 		apis = append(apis, gethrpc.API{Namespace: "metis", Service: keyRevealRPC{s}})
 	}
 	start, err := endpoints.prepare(ctx, dir, c, apis, s.metrics.ObserveHTTP)
@@ -171,12 +172,10 @@ func (a keyRevealRPC) SubmitKeyPreimage(raw hexutil.Bytes) (bool, error) {
 		return false, errors.New("invalid key reveal length")
 	}
 	var v protocol.KeyReveal
-	if err := protocol.UnmarshalSSZ(&v, raw); err != nil {
+	if err := p2p.Decode(raw, &v); err != nil {
 		return false, err
 	}
-	a.s.mu.Lock()
-	defer a.s.mu.Unlock()
-	err := a.s.node.AdmitKeyReveal(v)
+	err := a.s.admitKeyReveal(v)
 	return err == nil, err
 }
 

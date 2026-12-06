@@ -16,6 +16,7 @@ This specification applies to both fresh-genesis and legacy-migrate new networks
 
 - [5. Native Candidate Commitments, Preimages, and Large Objects](auction.md#5-native-candidate-commitment-preimage-and-large-objects)
 - [6. GossipSub and Real-time Message Propagation](auction.md#6-gossipsub-and-real-time-message-propagation)
+- [KeyReveal propagation](auction.md#keyreveal-propagation)
 - [7. Bidding Network Delivery and Signing Recovery](auction.md#7-bidding-network-delivery-and-signing-recovery)
 
 ## [Synchronization, Archive, and Trading Dissemination](sync.md)

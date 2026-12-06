@@ -67,6 +67,7 @@ const (
 	publicTxTopic      = "tx/1"
 	publicBlockTopic   = "block/1"
 	publicAuctionTopic = "auction/1"
+	publicMeshProtocol = "/meshsub/1.1.0"
 )
 
 // Only validator REJECTs contribute to P4. Sparse devnet traffic and
@@ -88,7 +89,7 @@ func publicPeerScore(prefix protocol.ID) pubsub.Option {
 
 func (h *Host) JoinPublic(ctx context.Context, seeds []peer.AddrInfo, tx, block, auction pubsub.ValidatorEx) (*PublicMesh, error) {
 	prefix := h.IDFor(method{name: "public"})
-	proto := prefix + "/meshsub/1.1.0"
+	proto := prefix + publicMeshProtocol
 	routing, err := dht.New(routingHost{h.Host, publicStore{h.Peerstore(), proto}}, dht.ProtocolPrefix(prefix), dht.Mode(dht.ModeServer), dht.DisableValues(), dht.DisableProviders(), dht.BootstrapPeers(seeds...))
 	if err != nil {
 		return nil, err

@@ -33,7 +33,7 @@ var deliveryStream = method{"selection", auctionSnapshotLimit, candidateLimit, f
 // The handler authenticates the entire selection before acknowledging readiness.
 // A candidate can become available at any point on the live authorization.
 func (h *Host) HandleDelivery(ctx context.Context, authorize func(context.Context, peer.ID, []byte) (<-chan []byte, error)) {
-	h.handleStream(ctx, deliveryStream, func(ctx context.Context, s network.Stream) error {
+	h.handleStream(ctx, deliveryStream, nil, func(ctx context.Context, s network.Stream) error {
 		r := bufio.NewReader(s)
 		raw, err := readScopedFrame(r, requestFrame, deliveryStream.requestLimit, false, s.Scope())
 		if err != nil {

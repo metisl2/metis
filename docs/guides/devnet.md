@@ -44,15 +44,15 @@ metis-node native-key generate --instance "$instance" --key-file successor.key -
 cast send --rpc-url "$execution_rpc" --account "$owner_account" "$hub" 'setSequencerKey(uint64,bytes32)' "$index" "$(jq -r .KeyID successor.json)"
 ```
 
-Read the queued sequence from the transaction receipt. Once a NORMAL height consumes it, check that the pending KeyID matches the generated value. Use the decimal sequence for the offline CLI and the hex quantity for JSON-RPC.
+Read the queued sequence from the transaction receipt. Once a NORMAL height consumes it, check that the pending KeyID matches the generated value. Set `reveal_rpc` to a Full, Archive or Sequencer endpoint. Use the decimal sequence for the offline CLI and the hex quantity for JSON-RPC.
 
 ```sh
-cast rpc --rpc-url "$sequencer_rpc" metis_getRequest "$(cast to-hex "$sequence")" | jq -e --arg id "$(jq -r .KeyID successor.json)" '.pendingKeyId == $id'
+cast rpc --rpc-url "$reveal_rpc" metis_getRequest "$(cast to-hex "$sequence")" | jq -e --arg id "$(jq -r .KeyID successor.json)" '.pendingKeyId == $id'
 reveal=$(metis-node native-key reveal --instance "$instance" --key-file successor.key --password-file "$password_file" --sequence "$sequence" --hub "$hub")
-cast rpc --rpc-url "$sequencer_rpc" metis_submitKeyPreimage "$reveal"
+cast rpc --rpc-url "$reveal_rpc" metis_submitKeyPreimage "$reveal"
 ```
 
-A successful RPC response means the Sequencer admitted the reveal locally. A request whose reveal is omitted stays `PendingKey`. Check the installed request and role after a subsequent NORMAL height. Correct any rejected submission and resend it, or submit the valid reveal to another Sequencer if necessary. Once the installed state binds the successor, set the member's `PublicKey` and `KeyFile` to the new values, keep its signing journal, and restart the member. Funded creation and Validator appointment use the same reveal command after their respective EVM requests. [Two-stage key activation](../design/protocol/governance.md#two-stage-key-activation)
+A successful RPC response means the receiving node admitted the reveal locally. Connected nodes announce the reveal and fetch missing proofs, including through the configured Gateways. A request stays `PendingKey` until its reveal is included in a NORMAL result. Check the installed request and role at a subsequent height. Correct any rejected submission and resend it. Resubmit if every node holding the reveal loses its in-memory queue before inclusion. Once the installed state binds the successor, set the member's `PublicKey` and `KeyFile` to the new values, keep its signing journal, and restart the member. Funded creation and Validator appointment use the same reveal command after their respective EVM requests. [Two-stage key activation](../design/protocol/governance.md#two-stage-key-activation)
 
 ## Public Devnet
 

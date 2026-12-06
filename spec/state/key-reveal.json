@@ -22,6 +22,32 @@
   "candidateField": "List[KeyReveal,16]",
   "maximumCandidateBytes": 1048576,
   "ordering": "strictly increasing sequence",
+  "p2p": {
+    "prefix": "/metis/<instance>/<consensusGenesis>/<executionGenesis>/dev/1/",
+    "codec": "NONE",
+    "reference": "Container[sequence:uint64,keyID:Bytes32,size:uint32]",
+    "size": "byte length of the standalone canonical SSZ KeyReveal",
+    "announce-key-reveals": {
+      "request": "List[reference,64]",
+      "response": "empty"
+    },
+    "get-key-reveal-inventory": {
+      "request": "after:uint64",
+      "response": "List[reference,64]",
+      "cursor": "exclusive sequence"
+    },
+    "get-key-reveals": {
+      "request": "List[reference,16]",
+      "minimumRequestItems": 1,
+      "response": "Container[reveals:List[KeyReveal,16]]",
+      "maximumResponseBytes": 131072,
+      "responseOrder": "requested order, unavailable entries omitted"
+    },
+    "wireOnlyExample": {
+      "metadataSSZ": "0x0807060504030201aabb0000000000000000000000000000000000000000000000000000000000009f140000",
+      "responseSSZ": "0x0400000004000000010000000000000001001200000014000000aabbcc"
+    }
+  },
   "validatorAppointment": {
     "compareKeyIDAt": "Hub consumption after candidate reveals",
     "matchingWorkingKeyID": "accept beneficiary update without reveal",

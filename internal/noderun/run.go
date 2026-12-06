@@ -137,6 +137,9 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 	}
 	s.handlers(ctx, gateway)
 	defer func() { cancel(); s.workers.Wait() }()
+	if cfg.Role != ValidatorRole {
+		s.startKeyReveals(ctx, s.mesh != nil)
+	}
 	closeListeners, err := s.serveNodeListeners(ctx, dir, cfg.Config)
 	if err != nil {
 		return err

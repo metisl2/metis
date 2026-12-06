@@ -75,11 +75,12 @@ type History struct {
 type installedView = History
 
 type nodeRuntime struct {
-	keyReveals  map[uint64]protocol.KeyReveal // protected by coordinator
-	coordinator sync.Mutex
-	published   atomic.Pointer[History]
-	logIndex    atomic.Pointer[filtermaps.FilterMaps]
-	logDisabled atomic.Bool
+	keyReveals         map[uint64]QueuedKeyReveal // protected by coordinator
+	keyRevealsPrunedAt uint64
+	coordinator        sync.Mutex
+	published          atomic.Pointer[History]
+	logIndex           atomic.Pointer[filtermaps.FilterMaps]
+	logDisabled        atomic.Bool
 }
 
 // Node's working state is driven serially by its in-process coordinator.

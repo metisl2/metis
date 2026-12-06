@@ -4,14 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
-	"github.com/metisl2/metis/state"
 	"github.com/metisl2/metis/storage"
 )
 
@@ -135,43 +133,10 @@ func (n *Node) auction() *consensus.Auction {
 
 func (n *Node) BuildPoolBid(ctx context.Context, clock consensus.Clock, s *rolesigner.Signer, p consensus.TransactionSource, o protocol.Open, sig protocol.NativeSignature, index uint64, prices consensus.PoolBidPrices) (protocol.SignedBid, error) {
 	a := n.auction()
-	sequences := make([]uint64, 0, len(n.runtime.keyReveals))
-	for sequence := range n.runtime.keyReveals {
-		rec, ok := n.native.Request(sequence)
-		if !ok || rec.Status != state.PendingKey {
-			delete(n.runtime.keyReveals, sequence)
-			continue
-		}
-		sequences = append(sequences, sequence)
-	}
-	slices.Sort(sequences)
-	for _, seq := range sequences[:min(len(sequences), protocol.MaxKeyRevealsPerCandidate)] {
-		a.KeyReveals = append(a.KeyReveals, n.runtime.keyReveals[seq])
+	for _, entry := range n.KeyRevealInventory(0, protocol.MaxKeyRevealsPerCandidate) {
+		a.KeyReveals = append(a.KeyReveals, entry.Reveal)
 	}
 	return a.BuildPoolBid(ctx, clock, s, p, o, sig, index, prices)
-}
-
-// AdmitKeyReveal queues authenticated material for a later execution candidate.
-// The caller holds the coordinator, including during bid construction.
-func (n *Node) AdmitKeyReveal(v protocol.KeyReveal) error {
-	r, err := n.native.PendingKeyRequest(v.Sequence)
-	if err != nil {
-		return err
-	}
-	if _, err = v.AuthenticatedKey(r, n.frozen.Hub); err != nil {
-		return err
-	}
-	if n.runtime.keyReveals == nil {
-		n.runtime.keyReveals = make(map[uint64]protocol.KeyReveal)
-	}
-	const maxQueuedKeyReveals = 1024
-	if _, exists := n.runtime.keyReveals[v.Sequence]; !exists && len(n.runtime.keyReveals) >= maxQueuedKeyReveals {
-		return errors.New("sequencer key reveal pool full")
-	}
-	v.PublicKey = bytes.Clone(v.PublicKey)
-	v.Proof = bytes.Clone(v.Proof)
-	n.runtime.keyReveals[v.Sequence] = v
-	return nil
 }
 
 func (n *Node) SelectedInput(s *rolesigner.Signer, r *protocol.Record, plan []byte, index uint64) ([]byte, error) {

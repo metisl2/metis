@@ -193,9 +193,9 @@ func (h *Host) Handle(m method, fn func(peer.ID, []byte) ([]byte, error)) {
 	h.handle(context.Background(), m, func(_ context.Context, id peer.ID, raw []byte) ([]byte, error) { return fn(id, raw) })
 }
 func (h *Host) handle(parent context.Context, m method, fn func(context.Context, peer.ID, []byte) ([]byte, error)) {
-	h.handleStream(parent, m, func(ctx context.Context, s network.Stream) error { return h.serve(ctx, s, m, fn) })
+	h.handleStream(parent, m, nil, func(ctx context.Context, s network.Stream) error { return h.serve(ctx, s, m, fn) })
 }
-func (h *Host) handleStream(parent context.Context, m method, fn func(context.Context, network.Stream) error) {
+func (h *Host) handleStream(parent context.Context, m method, allowPeer func(peer.ID) bool, fn func(context.Context, network.Stream) error) {
 	h.SetStreamHandler(h.IDFor(m), func(s network.Stream) {
 		ctx, finish := h.request(parent, m, "inbound")
 		result := "rejected"
@@ -210,7 +210,7 @@ func (h *Host) handleStream(parent context.Context, m method, fn func(context.Co
 		h.servicing.Add(1)
 		h.lock.Unlock()
 		defer h.servicing.Done()
-		if !h.allowsStream(s, m) {
+		if !h.allowsStream(s, m, allowPeer) {
 			_ = s.Reset()
 			return
 		}
@@ -436,7 +436,15 @@ func (h *Host) serve(ctx context.Context, s network.Stream, m method, fn func(co
 
 func routeTime() uint64 { return uint64(time.Now().Unix()) } // #nosec G115 -- development routing uses current Unix seconds
 
-func (h *Host) allowsStream(s network.Stream, m method) bool {
+func (h *Host) allowsStream(s network.Stream, m method, allowPeer func(peer.ID) bool) bool {
+	if allowPeer != nil && !allowPeer(s.Conn().RemotePeer()) {
+		return false
+	}
+	if keyRevealMethod(m) && h.gate != nil {
+		return slices.ContainsFunc(h.gate[s.Conn().RemotePeer()], func(addr ma.Multiaddr) bool {
+			return addr.Equal(s.Conn().RemoteMultiaddr())
+		})
+	}
 	if (m == Open || m == deliveryStream || m == l1Witness) && (h.gate == nil || !h.gate.circuit(s.Conn().RemoteMultiaddr())) {
 		return false
 	}

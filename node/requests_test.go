@@ -887,16 +887,19 @@ func TestOperatorRotation(t *testing.T) {
 		damaged := v
 		damaged.Proof = bytes.Clone(v.Proof)
 		damaged.Proof[0] ^= 1
-		if err := f.n.AdmitKeyReveal(damaged); err == nil {
+		if _, err := f.n.AdmitKeyReveal(damaged); err == nil {
 			t.Fatal("accepted damaged proof")
 		}
 		replay := v
 		replay.Sequence--
-		if err := f.n.AdmitKeyReveal(replay); err == nil {
+		if _, err := f.n.AdmitKeyReveal(replay); err == nil {
 			t.Fatal("accepted proof for different sequence")
 		}
-		if err := f.n.AdmitKeyReveal(v); err != nil {
-			t.Fatal(err)
+		if added, err := f.n.AdmitKeyReveal(v); err != nil || !added {
+			t.Fatalf("initial key reveal admission: added=%t, err=%v", added, err)
+		}
+		if added, err := f.n.AdmitKeyReveal(v); err != nil || added {
+			t.Fatalf("duplicate key reveal admission: added=%t, err=%v", added, err)
 		}
 	}
 	pool, err := txpool.New(f.n.InstalledView, f.seq.Address())
@@ -923,7 +926,7 @@ func TestOperatorRotation(t *testing.T) {
 		t.Fatal("DA failed to recover the signed block containing the exact reveal bytes", err)
 	}
 
-	if err := f.n.AdmitKeyReveal(reveals[0]); err == nil {
+	if _, err := f.n.AdmitKeyReveal(reveals[0]); err == nil {
 		t.Fatal("accepted terminal reveal")
 	}
 	after := f.replica.native
@@ -1054,7 +1057,7 @@ func TestConsecutiveKeyRotations(t *testing.T) {
 	}
 	stale := reveals[1]
 	stale.Sequence = 6
-	if err := f.n.AdmitKeyReveal(stale); err == nil || err.Error() != "no pending key request at sequence" {
+	if _, err := f.n.AdmitKeyReveal(stale); err == nil || err.Error() != "no pending key request at sequence" {
 		t.Fatalf("terminal beneficiary-only update accepted a reveal: %v", err)
 	}
 	registered := make(map[protocol.KeyRecord]bool)
@@ -1353,7 +1356,7 @@ func TestRequestAuthorityAndExit(t *testing.T) {
 	valid := f.reveal(2, newKey)
 	invalid := valid
 	invalid.Sequence = 1
-	if f.n.AdmitKeyReveal(invalid) == nil || requestAt(t, f.n.native, 1).Status != state.PendingKey || f.n.native.Members[1].Permission || f.n.native.Members[1].Key == protocol.NativePublicKey(op) {
+	if _, err := f.n.AdmitKeyReveal(invalid); err == nil || requestAt(t, f.n.native, 1).Status != state.PendingKey || f.n.native.Members[1].Permission || f.n.native.Members[1].Key == protocol.NativePublicKey(op) {
 		t.Fatal("premature activation or invalid proof")
 	}
 	f.block(consensus.Offer{Index: 2, Signer: f.other, Input: protocol.Input{BidGwei: 1, KeyReveals: []protocol.KeyReveal{valid}, Transactions: [][]byte{

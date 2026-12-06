@@ -1,5 +1,6 @@
 // Real public owner request, successor signing key and independently installed source projection.
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -124,16 +125,27 @@ try {
   }, "pending consensus KeyID");
   assert.equal((await role()).operator, before.operator);
   const reveal = nativeKey("reveal", "--hub", hub, "--sequence", String(BigInt(pending.Sequence)));
-  await Promise.all(
-    ["sequencer-a", "sequencer-b"].map(async (name) => {
-      await waitFor(async () => {
-        const request = await rpc(name, "metis_getRequest", pending.Sequence);
-        return request?.pendingKeyId === keyID;
-      }, name + " installs the key request");
-      assert.equal(await rpc(name, "metis_submitKeyPreimage", reveal), true);
-    }),
-  );
-  await waitFor(async () => (await role()).operator === operator, "rotated public operator");
+  assert.equal(await rpc("full", "metis_submitKeyPreimage", reveal), true);
+  const rotated = await waitFor(async () => {
+    const current = await role();
+    return current.operator === operator && current;
+  }, "rotated public operator");
+  let revealHeight = pending.Head.H + 1;
+  while (revealHeight < rotated.head.H) {
+    if ((await rpc("full", "metis_getSequencer", "0x1", toHex(revealHeight))).operator === operator)
+      break;
+    revealHeight++;
+  }
+  const accepted = await rpc("full", "metis_getRequest", pending.Sequence, toHex(revealHeight));
+  assert.equal(accepted.Status, "0x2");
+  const revealBlock = await rpc("full", "eth_getBlockByNumber", toHex(accepted.Head.E), false);
+  const signed = await rpc("full", "metis_getSignedRecord", toHex(revealHeight));
+  assert.ok(signed.includes(reveal.slice(2)), "installed candidate preserves the submitted reveal");
+  const sha256 = (bytes) => createHash("sha256").update(bytes).digest();
+  // EIP-7685 commits to one family here. 0x72 is followed by the SSZ list's
+  // single 4-byte offset and the exact operator-submitted preimage.
+  const family = Buffer.from("7204000000" + reveal.slice(2), "hex");
+  assert.equal(revealBlock.requestsHash, "0x" + sha256(sha256(family)).toString("hex"));
   const projection = await waitFor(
     async () => {
       const s = await api(root, "full", "/status");
@@ -250,6 +262,12 @@ try {
     assert.deepEqual(replica.Head, primary.Head);
   }
   const finalSource = await rpc("full", "metis_getPublishedAnchor", toHex(h.H), key);
+  assert.equal(await rpc("archive-b", "metis_getSignedRecord", toHex(revealHeight)), signed);
+  assert.ok(
+    (await rpc("archive-b", "metis_getSequencer", "0x1", toHex(revealHeight))).operator ===
+      operator,
+    "late Archive independently installs the successor key",
+  );
   assert.equal(finalSource.AnchorRoot, installed.AnchorRoot);
   assert.equal(
     await rpc("full", "eth_getTransactionCount", owner.address, "latest"),
@@ -259,6 +277,8 @@ try {
   console.log(
     JSON.stringify({
       rotation: hash,
+      revealHeight,
+      revealRequestsHash: revealBlock.requestsHash,
       confirmedTransfers: pendingTransfers.length,
       peakOutstanding,
       finalOutstanding: 0,
