@@ -95,10 +95,6 @@ fn signed_normal_vector() {
     );
     assert_eq!(record.bid.payload, record.body.payload);
     assert_eq!(record.body.execution_hash, record.header.execution_hash);
-    let container = |roots: &[tree_hash::Hash256]| {
-        let bytes: Vec<u8> = roots.iter().flat_map(|r| r.0).collect();
-        tree_hash::merkle_root(&bytes, roots.len())
-    };
     let mut context = b"METIS_HEIGHT_CONTEXT".to_vec();
     context.resize(32, 0);
     record.open.parent.ssz_append(&mut context);
@@ -108,27 +104,15 @@ fn signed_normal_vector() {
         record.open.height_context,
         metis_protocol::keccak256(&context).0
     );
-    let open = container(&[
-        record.open.tree_hash_root(),
-        record.open_signature.tree_hash_root(),
-    ]);
-    assert_eq!(record.body.open_root, open.0);
-    let winner = container(&[
-        record.bid.tree_hash_root(),
-        record.bid_signature.tree_hash_root(),
-        record.descriptor.tree_hash_root(),
-    ]);
-    assert_eq!(record.selection.winning_bid, winner.0);
+    assert_eq!(record.body.open_root, record.open.tree_hash_root().0);
+    let winner = record.bid.id();
+    assert_eq!(record.selection.winning_bid, winner);
     assert_eq!(
         record.body.bid_set_root,
         tree_hash::mix_in_length(&tree_hash::merkle_root(winner.as_slice(), 16), 1).0
     );
-    let selection = container(&[
-        record.selection.tree_hash_root(),
-        record.selection_signature.tree_hash_root(),
-    ]);
-    assert_eq!(record.body.selection_root, selection.0);
-    assert_eq!(record.body.tree_hash_root().0, record.header.body_root);
+    assert_eq!(record.body.selection_root, record.selection.id());
+    assert_eq!(record.body.unsigned().root().0, record.header.body_root);
     assert_eq!(record.selection.bid_set_root, record.body.bid_set_root);
     assert_eq!(record.header.execution_hash, record.bid.execution_hash);
     // Parent BlockID carried by the second signed Open in the accepted history.

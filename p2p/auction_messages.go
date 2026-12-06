@@ -11,6 +11,11 @@ type SelectionPacket struct {
 	Plan   []byte `ssz-max:"1024"`
 }
 
+type selectionRequest struct {
+	Route  protocol.SignedRoute
+	Packet SelectionPacket
+}
+
 type RoleRequest struct {
 	Route protocol.SignedRoute
 	Body  []byte `ssz-max:"65536"`

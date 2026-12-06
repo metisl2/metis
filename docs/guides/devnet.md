@@ -33,15 +33,26 @@ To create a separate devnet, pass a new `--dir` at startup. To run it alongside 
 
 ## Validator and Sequencer Signing Keys
 
-Each core member reads `PublicKey` from the `operator.json` in its directory. It is a 33-byte compressed public key with a `0x` prefix. Devnet initialization imports the corresponding Genesis development account into `keystore/`, creates `operator.password`, and records the paths in `KeystoreDirectory` and `PasswordFile`. Relative paths resolve against the member directory. Reinitialization preserves existing configuration, accounts, and passwords. The public Genesis fixture determines the devnet's initial private keys.
+Each core member reads its ML-DSA-65 public key from `PublicKey` in `operator.json`. Encode the 1,952-byte key as 0x-prefixed hex. Set `KeyFile` to the encrypted seed file and `PasswordFile` to its password file. Relative paths resolve against the member directory. Set `Coinbase` to the execution address used in new bids. The node checks the decrypted public key against the configured value before opening the journal.
 
-For AWS KMS, set only `PublicKey` and `KMSKeyARN` in `operator.json`. Select the secp256k1 signing key corresponding to the authorized OperatorKey. The runtime identity needs `kms:GetPublicKey` and `kms:Sign` for that key. The node reads the region from the ARN and obtains credentials through the AWS SDK default chain. Start a Sequencer with an existing named profile as shown below.
+Devnet initialization creates `operator.key` and `operator.password` for each fixture operator. The fixture keys are public development inputs. Existing member configurations are preserved on restart.
+
+For a rotation, generate the encrypted successor key using the network instance from the approved manifest. Submit its KeyID through the role owner's EVM account. The example rotates an existing Sequencer. Set the shell variables to your network instance, contract address, role index, RPC endpoints, password file, and funded Foundry account.
 
 ```sh
-AWS_PROFILE=sequencer node tools/devnet/network.mjs start sequencer-a
+metis-node native-key generate --instance "$instance" --key-file successor.key --password-file "$password_file" > successor.json
+cast send --rpc-url "$execution_rpc" --account "$owner_account" "$hub" 'setSequencerKey(uint64,bytes32)' "$index" "$(jq -r .KeyID successor.json)"
 ```
 
-To rotate a key, keep the member's `signer/` journal, write the authorized successor's public key and key location to the same configuration file, and restart the member.
+Read the queued sequence from the transaction receipt. Once a NORMAL height consumes it, check that the pending KeyID matches the generated value. Use the decimal sequence for the offline CLI and the hex quantity for JSON-RPC.
+
+```sh
+cast rpc --rpc-url "$sequencer_rpc" metis_getRequest "$(cast to-hex "$sequence")" | jq -e --arg id "$(jq -r .KeyID successor.json)" '.pendingKeyId == $id'
+reveal=$(metis-node native-key reveal --instance "$instance" --key-file successor.key --password-file "$password_file" --sequence "$sequence" --hub "$hub")
+cast rpc --rpc-url "$sequencer_rpc" metis_submitKeyPreimage "$reveal"
+```
+
+A successful RPC response means the Sequencer admitted the reveal locally. A request whose reveal is omitted stays `PendingKey`. Check the installed request and role after a subsequent NORMAL height. Correct any rejected submission and resend it, or submit the valid reveal to another Sequencer if necessary. Once the installed state binds the successor, set the member's `PublicKey` and `KeyFile` to the new values, keep its signing journal, and restart the member. Funded creation and Validator appointment use the same reveal command after their respective EVM requests. [Two-stage key activation](../design/protocol/governance.md#two-stage-key-activation)
 
 ## Public Devnet
 

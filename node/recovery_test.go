@@ -342,7 +342,7 @@ func TestBidDeadlineAndAttemptRestart(t *testing.T) {
 	var first protocol.Open
 	var oldBid protocol.SignedBid
 	afterSelection := true
-	delayed := consensus.Offer{Index: 1, Submit: func(ctx context.Context, o protocol.Open, sig [65]byte) (protocol.SignedBid, error) {
+	delayed := consensus.Offer{Index: 1, Submit: func(ctx context.Context, o protocol.Open, sig protocol.NativeSignature) (protocol.SignedBid, error) {
 		r := protocol.Record{Open: o, OpenSignature: sig}
 		if err := n.auction().SignBid(ctx, &clock, s, &r, 1, protocol.Input{BidGwei: 20}); err != nil {
 			t.Fatal(err)
@@ -371,7 +371,7 @@ func TestBidDeadlineAndAttemptRestart(t *testing.T) {
 	}
 	v = validatorSigner(t, dir, 1)
 	afterSelection = false
-	stale := consensus.Offer{Index: 1, Submit: func(_ context.Context, o protocol.Open, _ [65]byte) (protocol.SignedBid, error) {
+	stale := consensus.Offer{Index: 1, Submit: func(_ context.Context, o protocol.Open, _ protocol.NativeSignature) (protocol.SignedBid, error) {
 		id, err := o.AuctionID()
 		if err != nil {
 			t.Fatal(err)

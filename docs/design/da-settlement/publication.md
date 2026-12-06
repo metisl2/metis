@@ -1,8 +1,8 @@
 # Replay, Blob Binding, and Publication
 
-[DA, Proof and Settlement Specification V2.0.6](README.md) / [Design Audit Index](../README.md)
+[DA, Proof and Settlement Specification V2.0.13](README.md) / [Design Audit Index](../README.md)
 
-Trace the original Replay signature back to the Blob location and Publication to identify the data required for independent recovery.
+Trace the unsigned replay inputs and batch authentication envelope to the ordered blobs registered in an official publication.
 
 Implementation entry: [da/record.go](../../../da/record.go) / [da/segments.go](../../../da/segments.go) / [da/manifest.go](../../../da/manifest.go) / [crates/da-blob](../../../crates/da-blob) / [cmd/metis-da](../../../cmd/metis-da). Development evidence: [M0 Blob Binding Independent Review](../../plans/m0.md#blob-binding-independent-review) / [M5 Replay DA Release and Independent Recovery](../../plans/m5.md#replay-da-release-and-independent-recovery).
 
@@ -115,7 +115,7 @@ enum ResultReplayInput {
 }
 ```
 
-`consensus_inputs` restores the original Body, Open, HeightContext, final BidSet, Selection, selected Bid, actual signature, necessary public Plan, T_open/T_exec/T_cons, and other committed non-derivative fields. If a field can be precisely derived from the same record/authentication parent state, the unique restoration relationship explicitly defined in the source Schema is used, without redundant storage or any omissions. Each Record reconstructs the actually signed Header/Body/BlockID, verifies the true parent-child relationship and all signatures; independent self-reported fields cannot be trusted. The final BidSet contains only the final valid highest bid for each Sequencer, sorted in descending order of bid price and ascending order of Index; replaced bids and unselected candidates do not need to be published. The recovery round only publishes the finally used `decisionRecoveryRound` and `actualRecoveryNotice` (0 corresponds to absent); the entire failed round chain, ACK/WAL, is not published. Each actual result is encoded according to the source Profile and verified against the actual round and Notice.
+`consensus_inputs` restores the original Body, Open, HeightContext, final BidSet, Selection, selected Bid, signing preimages, necessary public Plan, T_open/T_exec/T_cons, and other committed non-derivative fields. If a field can be precisely derived from the same record/authentication parent state, the unique restoration relationship explicitly defined in the source Schema is used, without redundant storage or any omissions. Each Record reconstructs the actually signed Header/Body/BlockID, verifies the true parent-child relationship and all signatures; independent self-reported fields cannot be trusted. The final BidSet contains only the final valid highest bid for each Sequencer, sorted in descending order of bid price and ascending order of Index; replaced bids and unselected candidates do not need to be published. The recovery round only publishes the finally used `decisionRecoveryRound` and `actualRecoveryNotice` (0 corresponds to absent); the entire failed round chain, ACK/WAL, is not published. Each actual result is encoded according to the source Profile and verified against the actual round and Notice.
 
 | Branch | Required recoverable data | Forbidden |
 |---|---|---|
@@ -130,10 +130,24 @@ V1 does not introduce generic cross-Batch content for deduplication, recursive r
 ### 3.2 Input Constraints
 
 The SSZ offset, length, union, integers, types, signature fields, object identity, and order must be verified strictly according to the historical Profile. Non-specified containers, extra bytes, and duplicate ambiguous fields are rejected. There are definite hard limits for the Record length, nested lists, and INVALID_PAYLOAD evidence. If any required data is missing, UNAVAILABLE is returned; neither zero values are guessed nor unknown content is penalized as illegal. The state transitions in Main specification §2, §3, §4, §5, and §6 are the common semantic basis for both Rust and Go.
+### 3.3 Historical signature obligations
+
+Reconstruct each height's ordered AuthStatements from its canonical inputs and authenticated parent. Each statement binds the network and profile, height and parent anchor, applicable attempt and recovery round, role and entity, KeyID, object identity, signing purpose and digest. A final set of N bidders requires N + 3 stage signatures, plus the final RecoveryNotice when present. The batch AuthListCommitment binds the starting parent, range, per-height counts and every ordered statement.
+
+For a key installation, the canonical record preserves the entire winning candidate. Its ordered KeyReveal list has exactly the same SSZ representation in consensus and DA. Reconstruct EIP-7685 request family `0x72` from the list and check the execution header. Keep the KeyReveal PoPs inside the candidate in either replay mode. The stage-signature envelope authenticates the auction and result independently. [Wire specification](../../../spec/state/key-reveal.json)
+
+For an invalid KeyReveal ruling, retain the complete candidate bytes bound by the winning Bid. Replay uses the authenticated parent openings for the inspected request statuses and immutable pending requests to derive the fault. The Validator's signed ruling and the batch authentication envelope establish stage signatures. The replayed predicate establishes whether the ruling warrants a slash. [Invalid KeyReveal evidence](proof.md#83-invaliditypredicate-registry)
+
+Raw Replay publishes all original stage signatures in a bounded authentication envelope. The receiver and State Guest each verify every obligation using the historical public key. Proven Replay publishes the same unsigned inputs and a single batch Signature Proof. Its public values bind the signature program and the complete obligation list. The receiver verifies the exact proof from the blobs against the approved program and independently derived list. An unavailable or invalid proof permits a new Raw publication with complete originals.
+
+Frame the record-aligned segment stream and one authentication envelope before packing the whole stream into blobs. Validate each extent, per-height count, mode and the end of the envelope. ReplayCommitment covers the unsigned SSZ records. BatchID also commits to the authentication mode, AuthListCommitment and the ordered versioned hashes of the exact carrier bytes.
+
 ## 4. Segment, Compression, and Blob Packing
 
 ```text
-ReplayRecord[] → Record-aligned Segment[] → BatchStream → ordered Blob[]
+CanonicalReplayRecord[] → record-aligned segments
+BatchStream = LE32(segment stream length) || segment stream || authentication envelope
+BatchStream → ordered blobs
 ```
 
 A Segment is a complete continuous Record without crossing over other Segments; Segment/Record can span across Blob boundaries. There are no independent Frame layers or compression contexts that cross across Batches. A Segment is an independent compression and decoding unit, while a Blob is merely the physical carrying unit of BatchStream; their boundaries are independent.
@@ -154,6 +168,8 @@ Zstandard + NONE is a candidate implementation baseline (Go/Rust versions, windo
 
 The small-end fixed-length header of the development Segment includes the codec, number of Records, expansion length, and encoding length. The body contains a complete Record with a length prefix. The maximum expansion size for Segment is 4 MiB, while both the Batch encoding and expansion have a limit of 16 MiB. NONE and single-frame dictionaries can be used interchangeably, and the segmenting uses the encoding based on the shorter actual byte size. The recovery end checks boundary, tail padding, ordered KZG commitment, true parent tail, and ReplayCommitment within the batch. [Recovery Acceptance](../../plans/m5.md#replay-da-release-and-independent-recovery)
 
+Raw Replay charges both byte budgets for the four-byte segment stream extent and the entire authentication envelope. The envelope includes its mode, list commitment, per-height counts and all signatures. The encoded budget also charges every segment header and encoded body. The expanded budget adds the sum of the segments’ declared uncompressed lengths, including each four-byte record length. The receiver checks the remaining expanded budget before decompressing each segment.
+
 The normal construction of DA Tool employs Segment-local Streaming Compression: each newly accepted complete Record (including the specified length prefix) is written incrementally in H order to the same active Segment Encoder, with its compression context preserved while waiting for subsequent Records; existing inputs are not re-compressed, flushed, or the Encoder is reset due to polling, arrival of new Records, or reaching the Blob capacity limit. This compression stream is only terminated upon Segment sealing, and necessary intermediate flushes are considered local optimizations that must be factored into the compression ratio and resource costs; the length after flushing shall not be regarded as the exact length of the terminated compression stream. When using Zstd, each Segment contains only one complete Frame that conforms to the Profile; NONE simply appends to the standard Record stream. The Header of an active Segment can be temporarily stored or reserved for backfilling, and upon sealing, a standard Header is generated based on the actual `record_count`, `uncompressed_length`, `encoded_length`, and final `codec_id`, after which the complete Segment is appended to BatchStream. Unsealed outputs are merely local temporary data. If the Profile allows both Zstd and NONE, a valid Codec can be selected according to §7.1.1 at the time of Segment sealing; the Codec selection does not alter the standard Record stream, nor is it required that Decoders/Guests verify whether the compression is efficient or reproduce the Encoder’s selection process.
 
 The Decoder verifies the Header, encoded/uncompressed length, quantity, cumulative Batch limit, and overflow before allocating resources. It strictly consumes all compressed bytes and decompressed output; trailing data, additional frames, hidden Records, truncated data, or mismatched quantities are not accepted. It distinguishes between insufficient resources and deterministic boundary violations. The maximum Segment must contain at least one maximum valid Record; a low compression ratio does not prevent a valid block from having a settlement path.
@@ -169,6 +185,8 @@ struct BatchManifest {
     settlement_profile_id: Hash256,
     source_protocol_profile_id: Hash256,
     da_codec_version: u32,
+    replay_mode: ReplayMode,
+    auth_list_commitment: Hash256,
     start_height: u64,
     end_height: u64,
     parent_block_id: Hash256,

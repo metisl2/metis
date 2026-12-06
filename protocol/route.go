@@ -8,14 +8,14 @@ type RolePeerRecord struct {
 	Instance         common.Hash
 	Role             uint8
 	Index            uint64
-	Operator         [33]byte
+	Operator         NativePublicKey
 	SignatureProfile uint16
 	Peer             []byte `ssz-max:"64"`
 	Issued, Expires  uint64
 }
 type SignedRoute struct {
 	Record    RolePeerRecord
-	Signature [65]byte
+	Signature NativeSignature
 }
 
 // RecoveryRequest binds the old role to one signed Selection. Serving an installed

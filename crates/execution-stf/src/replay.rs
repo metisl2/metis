@@ -125,7 +125,7 @@ impl<'a> SignedWitness<'a> {
                 native.apply(&record, &[], hub, None, None)?.root.0 == signed_head.consensus_root,
                 "CL-only post root mismatch"
             );
-            if record.body.predicate != 2 {
+            if record.body.predicate != metis_protocol::normal::INVALID_EXECUTION_HASH {
                 ensure!(
                     raw_header.is_empty() && requests.is_empty(),
                     "unexpected candidate opening"
@@ -166,30 +166,40 @@ impl<'a> SignedWitness<'a> {
             "candidate header environment mismatch"
         );
         ensure!(
-            requests.len() <= 2
+            requests.len() <= 3
                 && h.requests_hash
                     == Some(Requests::from_requests(requests.iter().cloned()).requests_hash()),
             "request opening mismatch"
         );
-        let mut families = requests.iter();
         let mut items = vec![];
         let mut checkpoint = None;
-        if let Some(prefix) = families.next() {
-            let outbox = if prefix.first() == Some(&metis_protocol::hub::REQUEST_TYPE) {
-                items = metis_protocol::hub::decode_prefix(&prefix[1..], context.upgrades[1])?;
-                families.next()
-            } else {
-                Some(prefix)
-            };
-            if let Some(raw) = outbox {
-                ensure!(
-                    raw.first() == Some(&metis_protocol::bridge::OUTBOX_REQUEST_TYPE)
-                        && families.next().is_none(),
-                    "invalid request family"
-                );
-                let domain = context.outbox_domain.context("unexpected Outbox")?;
-                checkpoint = metis_protocol::bridge::checkpoint(domain, &raw[1..])?;
-                ensure!(checkpoint.is_some(), "absent Outbox request");
+        let mut prev = None;
+        for raw in requests {
+            let (&ty, data) = raw.split_first().context("empty request family")?;
+            ensure!(
+                prev.is_none_or(|p| ty > p) && !data.is_empty(),
+                "invalid request family order"
+            );
+            prev = Some(ty);
+            match ty {
+                metis_protocol::hub::REQUEST_TYPE => {
+                    items = metis_protocol::hub::decode_prefix(data, context.upgrades[1])?
+                }
+                metis_protocol::bridge::OUTBOX_REQUEST_TYPE => {
+                    checkpoint = metis_protocol::bridge::checkpoint(
+                        context.outbox_domain.context("unexpected Outbox")?,
+                        data,
+                    )?;
+                    ensure!(checkpoint.is_some(), "absent Outbox request");
+                }
+                metis_protocol::hub::KEY_REVEAL_TYPE => {
+                    use ssz::Encode;
+                    ensure!(
+                        data == input.key_reveals.as_ssz_bytes(),
+                        "key reveal request mismatch"
+                    );
+                }
+                _ => anyhow::bail!("unknown request family"),
             }
         }
         let penalty_gwei = native.penalty_gwei();
@@ -229,6 +239,7 @@ impl<'a> SignedWitness<'a> {
                 origin_storage_root: context.origin_storage_root,
                 withdrawals: &effects.withdrawals,
                 deposit_outcomes: &effects.deposit_outcomes,
+                key_reveal_bytes: &ssz::Encode::as_ssz_bytes(&input.key_reveals),
             },
             h,
             &txs,

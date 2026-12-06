@@ -22,13 +22,14 @@ type interruptedKey struct {
 
 var errLost = errors.New("signature response lost")
 
-func (k *interruptedKey) Address() common.Address { return k.key.Address() }
+func (k *interruptedKey) PublicKey() protocol.NativePublicKey { return k.key.PublicKey() }
+func (k *interruptedKey) Address() common.Address             { return k.key.Address() }
 
-func (k *interruptedKey) SignDigest(ctx context.Context, d common.Hash) ([65]byte, error) {
+func (k *interruptedKey) SignDigest(ctx context.Context, d common.Hash) (protocol.NativeSignature, error) {
 	k.calls++
 	sig, err := k.key.SignDigest(ctx, d)
 	if err == nil && k.calls == 1 {
-		return [65]byte{}, errLost
+		return protocol.NativeSignature{}, errLost
 	}
 	return sig, err
 }
@@ -45,7 +46,7 @@ func TestInterruptedBid(t *testing.T) {
 	backend := &interruptedKey{key: testsigner.Key{Private: key}}
 	dir := t.TempDir()
 	open := func() *signer.Signer {
-		s, err := signer.Open(dir, backend, &key.PublicKey, l1source.ArchivedFacts{})
+		s, err := signer.Open(dir, backend, (testsigner.Key{Private: key}).PublicKey(), l1source.ArchivedFacts{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -61,6 +62,21 @@ func TestInterruptedBid(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
+	replacement, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := &interruptedKey{key: testsigner.Key{Private: replacement}}
+	changed, err := signer.Open(dir, other, other.PublicKey(), l1source.ArchivedFacts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := changed.SignBid(t.Context(), &o, &b, materials, clock(9)); err == nil || err.Error() != "conflicting durable signing intent" || other.calls != 0 {
+		t.Fatalf("reserved request reissued under a different key: %v", err)
+	}
+	if err := changed.Close(); err != nil {
+		t.Fatal(err)
+	}
 	s = open()
 	defer func() { _ = s.Close() }()
 	conflict := b
@@ -72,13 +88,18 @@ func TestInterruptedBid(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := protocol.VerifySignature(protocol.BidSigning, &b, sig, crypto.CompressPubkey(&key.PublicKey)); err != nil {
+	if err := protocol.VerifySignature(protocol.BidSigning, &b, sig, testsigner.PublicKey(key)); err != nil {
 		t.Fatal(err)
 	}
-	got, err := s.SignBid(t.Context(), &o, &b, materials, clock(11))
+	got, err := s.SignBid(t.Context(), &o, &b, []byte("different retransmission materials"), clock(11))
 	if err != nil || got != sig || backend.calls != 2 {
 		t.Fatalf("saved response differs or backend dispatched again: calls=%d err=%v", backend.calls, err)
 	}
+	_, firstMaterials, err := s.Intent(o.Height, protocol.BidSigning, o.Attempt, b.Amount)
+	if err != nil || string(firstMaterials) != string(materials) {
+		t.Fatalf("retry replaced original recovery materials: %q %v", firstMaterials, err)
+	}
+
 }
 
 // The operator cannot infer when a remote signing request completed from a late response.
@@ -92,11 +113,11 @@ func (k *delayedKey) EndOfSecond(at uint64) time.Time {
 	return time.Unix(int64(at)+1, 0)
 }
 func (k *delayedKey) Now() uint64 { return k.now }
-func (k *delayedKey) SignDigest(ctx context.Context, d common.Hash) ([65]byte, error) {
+func (k *delayedKey) SignDigest(ctx context.Context, d common.Hash) (protocol.NativeSignature, error) {
 	k.calls++
 	deadline, ok := ctx.Deadline()
 	if !ok || !deadline.Equal(k.EndOfSecond(k.now)) {
-		return [65]byte{}, errors.New("missing transport deadline")
+		return protocol.NativeSignature{}, errors.New("missing transport deadline")
 	}
 	k.now++
 	return k.Key.SignDigest(ctx, d)
@@ -111,7 +132,7 @@ func TestLateSelectionResponse(t *testing.T) {
 	backend.Private = key
 	dir := t.TempDir()
 	open := func() *signer.Signer {
-		s, err := signer.Open(dir, backend, &key.PublicKey, l1source.ArchivedFacts{})
+		s, err := signer.Open(dir, backend, (testsigner.Key{Private: key}).PublicKey(), l1source.ArchivedFacts{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -122,7 +143,7 @@ func TestLateSelectionResponse(t *testing.T) {
 	for _, stage := range []string{"initial response", "restart"} {
 		s := open()
 		sig, err := s.SignSelection(t.Context(), &o, &sel, nil, backend)
-		if err == nil || err.Error() != protocol.SelectionSigning.String()+" signing deadline passed" || sig != ([65]byte{}) {
+		if err == nil || err.Error() != protocol.SelectionSigning.String()+" signing deadline passed" || sig != (protocol.NativeSignature{}) {
 			t.Fatalf("%s: accepted late selection: %v", stage, err)
 		}
 		attempt, err := s.ActiveAttempt(o.Height, o.Attempt)
@@ -144,7 +165,7 @@ func TestOpenOperatorMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s, err := signer.Open(t.TempDir(), testsigner.Key{Private: key}, &other.PublicKey, l1source.ArchivedFacts{}); err == nil {
+	if s, err := signer.Open(t.TempDir(), testsigner.Key{Private: key}, (testsigner.Key{Private: other}).PublicKey(), l1source.ArchivedFacts{}); err == nil {
 		_ = s.Close()
 		t.Fatal("opened mismatched operator")
 	} else if err.Error() != "signing backend does not match operator public key" {
@@ -158,7 +179,7 @@ func TestL1ConflictGuardStopsInFlightAuction(t *testing.T) {
 		t.Fatal(err)
 	}
 	backend := &interruptedKey{key: testsigner.Key{Private: key}, calls: 1}
-	s, err := signer.Open(t.TempDir(), backend, &key.PublicKey, l1source.ArchivedFacts{})
+	s, err := signer.Open(t.TempDir(), backend, (testsigner.Key{Private: key}).PublicKey(), l1source.ArchivedFacts{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +217,7 @@ type notifyingKey struct {
 	beforeResponse func()
 }
 
-func (k notifyingKey) SignDigest(ctx context.Context, digest common.Hash) ([65]byte, error) {
+func (k notifyingKey) SignDigest(ctx context.Context, digest common.Hash) (protocol.NativeSignature, error) {
 	sig, err := k.Key.SignDigest(ctx, digest)
 	k.beforeResponse()
 	return sig, err
@@ -209,7 +230,7 @@ func TestL1ConflictSuppressesSignatureReturnedByBackend(t *testing.T) {
 	}
 	halt := false
 	backend := notifyingKey{testsigner.Key{Private: key}, func() { halt = true }}
-	s, err := signer.Open(t.TempDir(), backend, &key.PublicKey, l1source.ArchivedFacts{})
+	s, err := signer.Open(t.TempDir(), backend, (testsigner.Key{Private: key}).PublicKey(), l1source.ArchivedFacts{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +242,7 @@ func TestL1ConflictSuppressesSignatureReturnedByBackend(t *testing.T) {
 		return nil
 	}
 	h := protocol.ResultHeader{Height: 1}
-	if sig, err := s.SignResult(t.Context(), &h, nil); sig != ([65]byte{}) || !errors.Is(err, l1source.ErrFinalityConflict) {
+	if sig, err := s.SignResult(t.Context(), &h, nil); sig != (protocol.NativeSignature{}) || !errors.Is(err, l1source.ErrFinalityConflict) {
 		t.Fatalf("backend result escaped the safety halt: sig=%x err=%v", sig, err)
 	}
 	if body, _, err := s.Intent(h.Height, protocol.ResultSigning); body == nil || err != nil {

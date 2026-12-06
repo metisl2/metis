@@ -53,14 +53,16 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 	if r.Header.Kind != uint8(protocol.InvalidPayload) || r.Body.Predicate != consensus.InvalidCandidateSSZ || len(r.OtherBids) != protocol.MaxSequencers-1 || !bytes.Equal(r.OriginalInput, evidence) {
 		t.Fatal("incorrect signed maximum evidence")
 	}
-	blobs, size, err := da.PackRecord(raw)
+	domain := protocol.BlockIDDomain(f.n.profile.BlockDomain)
+	single, blobs, err := da.BuildBatch([][]byte{raw}, common.HexToHash("0x04"), domain)
 	if err != nil {
 		t.Fatal(err)
 	}
-	recovered, err := da.UnpackRecord(blobs, size)
-	if err != nil || !bytes.Equal(recovered, raw) {
-		t.Fatal("NONE record recovery", err)
+	singleRecords, err := da.RecoverBatch(single, blobs, domain)
+	if err != nil || len(singleRecords) != 1 || !bytes.Equal(singleRecords[0], raw) {
+		t.Fatal("raw record recovery", err)
 	}
+	recovered := singleRecords[0]
 	altered := *r
 	altered.OriginalInput = bytes.Clone(evidence)
 	altered.OriginalInput[len(evidence)/2] ^= 1
@@ -75,7 +77,6 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 	if f.replica.head.E != before.E || f.replica.head.ExecutionRoot != before.ExecutionRoot || f.replica.native.Custody.PendingPenaltyGwei != f.n.native.SlashGwei {
 		t.Fatal("incorrect imported penalty or execution head")
 	}
-	domain := protocol.BlockIDDomain(f.n.profile.BlockDomain)
 	records := make([][]byte, f.replica.head.H)
 	for i := range records {
 		records[i], err = f.replica.Records().InstalledRecord(uint64(i + 1))
@@ -84,7 +85,7 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 		}
 	}
 	manifest, carriers, err := da.BuildBatch(records, common.HexToHash("0x04"), domain)
-	if err != nil || manifest.LastBlockID != f.replica.head.BlockID || len(carriers) != 9 {
+	if err != nil || manifest.LastBlockID != f.replica.head.BlockID || len(carriers) != 10 {
 		t.Fatal("batch does not bind installed history", err)
 	}
 	if _, _, err := da.BuildBatch([][]byte{records[0], records[2]}, manifest.SettlementProfileID, domain); err == nil {
@@ -117,12 +118,30 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 		openings = append(openings, [3]common.Hash{hash, common.Hash(z), common.Hash(y)})
 		gas += precompile.RequiredGas(input)
 	}
-	if len(carriers) != 9 || gas != 9*params.BlobTxPointEvaluationPrecompileGas {
+	if len(carriers) != 10 || gas != 10*params.BlobTxPointEvaluationPrecompileGas {
 		t.Fatalf("maximum evidence openings: %d blobs, %d gas", len(carriers), gas)
 	}
 	// Reframe the same history in one NONE segment for an independent carrier layout.
 	var body []byte
-	for _, record := range records {
+	sidecar := append([]byte{da.RawReplay}, manifest.AuthListCommitment[:]...)
+	for _, signed := range records {
+		r, err := protocol.DecodeRecord(signed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inputs, err := r.ReplayInputs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		record, err := protocol.MarshalSSZ(&inputs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sigs := r.RawSignatures()
+		sidecar = append(sidecar, byte(len(sigs)))
+		for _, sig := range sigs {
+			sidecar = append(sidecar, sig[:]...)
+		}
 		body = binary.LittleEndian.AppendUint32(body, uint32(len(record)))
 		body = append(body, record...)
 	}
@@ -130,12 +149,16 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 	joined = binary.LittleEndian.AppendUint32(joined, uint32(len(records)))
 	joined = binary.LittleEndian.AppendUint64(joined, uint64(len(body)))
 	joined = binary.LittleEndian.AppendUint64(joined, uint64(len(body)))
-	repacked, err := da.Pack(append(joined, body...))
+	stream := binary.LittleEndian.AppendUint32(nil, uint32(len(joined)+len(body)))
+	stream = append(stream, joined...)
+	stream = append(stream, body...)
+	stream = append(stream, sidecar...)
+	repacked, err := da.Pack(stream)
 	if err != nil {
 		t.Fatal(err)
 	}
 	alternate := manifest
-	alternate.EncodedLength = uint64(len(joined) + len(body))
+	alternate.EncodedLength = uint64(len(stream))
 	alternate.BlobVersionedHashes = nil
 	for i := range repacked {
 		c, err := kzg4844.BlobToCommitment(&repacked[i])
@@ -166,17 +189,17 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 		t.Fatalf("maximum record opening vector mismatch: %v", err)
 	}
 	blobs[0][3] ^= 1
-	if _, err := da.UnpackRecord(blobs, size); err == nil {
+	if _, err := da.RecoverBatch(single, blobs, domain); err == nil {
 		t.Fatal("accepted false record count")
 	}
-	t.Logf("record=%d segment=%d blobs=%d id=%s penaltyGwei=%d", len(raw), size, len(blobs), f.replica.head.BlockID, f.replica.native.Custody.PendingPenaltyGwei)
+	t.Logf("record=%d segment=%d blobs=%d id=%s penaltyGwei=%d", len(raw), single.EncodedLength, len(blobs), f.replica.head.BlockID, f.replica.native.Custody.PendingPenaltyGwei)
 }
 
 // The SSZ fixed section includes offsets and the round-zero recovery union.
 func TestRecordSizeEnvelope(t *testing.T) {
-	const base = 1431
-	const signedBid = 112 + 65 + 44
-	const signedNotice = 6*32 + 5*8 + 2 + 4 + 65
+	const base = 1235 + 4*len(protocol.NativeSignature{})
+	const signedBid = 144 + len(protocol.NativeSignature{}) + 44
+	const signedNotice = 6*32 + 5*8 + 2 + 4 + len(protocol.NativeSignature{})
 	for _, kind := range []protocol.CommitResult{protocol.Normal, protocol.NoReveal, protocol.InvalidPayload} {
 		for _, round := range []uint64{0, 1} {
 			r := protocol.Record{Header: protocol.ResultHeader{Kind: uint8(kind)}, OtherBids: make([]protocol.SignedBid, protocol.MaxSequencers-1)}
@@ -185,7 +208,7 @@ func TestRecordSizeEnvelope(t *testing.T) {
 			}
 			want := base + len(r.OtherBids)*signedBid + len(r.OriginalInput)
 			if round > 0 {
-				r.Body.Recovery = protocol.DecisionRecovery{DecisionRecoveryRound: round, ActualRecoveryNotice: &protocol.SignedRecoveryNotice{Notice: protocol.RecoveryNotice{RecoveryRound: round}, OriginalHeightValidatorSignature: make([]byte, 65)}}
+				r.Body.Recovery = protocol.DecisionRecovery{DecisionRecoveryRound: round, ActualRecoveryNotice: &protocol.SignedRecoveryNotice{Notice: protocol.RecoveryNotice{RecoveryRound: round}, OriginalHeightValidatorSignature: make([]byte, len(protocol.NativeSignature{}))}}
 				want += signedNotice
 			}
 			raw, err := protocol.MarshalSSZ(&r)
@@ -218,7 +241,7 @@ func fullResourceBidSet(t *testing.T, f *requestHistory) []consensus.Offer {
 		offers = append(offers, consensus.Offer{Index: uint64(i), Signer: signer, Input: protocol.Input{BidGwei: 1}})
 	}
 	f.normal(setup...)
-	f.normal(permissions...)
+	f.withReveals(f.creationReveals(1, protocol.MaxSequencers-2), permissions...)
 	return offers
 }
 
@@ -298,12 +321,12 @@ func TestMaximumRecoveryRecords(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := 1053625
+		want := 1119049
 		if kind == protocol.Normal {
-			want = 5049 + len(original)
+			want = 70473 + len(original)
 		}
 		if kind == protocol.NoReveal {
-			want = 5049
+			want = 70473
 		}
 		if len(raw) != want || r.Header.Kind != uint8(kind) || r.Body.Recovery.DecisionRecoveryRound != 1 || len(r.OtherBids) != 15 {
 			t.Fatalf("kind %d: len %d bids %d round %d", kind, len(raw), len(r.OtherBids), r.Body.Recovery.DecisionRecoveryRound)
@@ -330,8 +353,8 @@ func TestMaximumRecoveryRecords(t *testing.T) {
 		if err := rlp.DecodeBytes(encoded, &w); err != nil {
 			t.Fatal(err)
 		}
-		// Four member namespaces, five configuration leaves, custody and three cursors.
-		if kind != protocol.Normal && (len(w.Proof.Leaves) != 4*protocol.MaxSequencers+9 || w.EL != nil && len(w.EL.State) != 0) {
+		// Each member opens four role and economic leaves plus its KeyRecord. The validator also opens its KeyRecord.
+		if kind != protocol.Normal && (len(w.Proof.Leaves) != 5*protocol.MaxSequencers+10 || w.EL != nil && len(w.EL.State) != 0) {
 			t.Fatalf("unexpected discipline witness: %d leaves", len(w.Proof.Leaves))
 		}
 		t.Logf("kind=%d nativeLeaves=%d bitmapBytes=%d helperBytes=%d witnessRLP=%d", kind, len(w.Proof.Leaves), len(w.Proof.Bitmap), len(w.Proof.Helpers), len(encoded))
@@ -339,13 +362,13 @@ func TestMaximumRecoveryRecords(t *testing.T) {
 }
 
 func malformedResourceOffer(f *requestHistory, evidence []byte) consensus.Offer {
-	return consensus.Offer{Index: 1, Submit: func(ctx context.Context, o protocol.Open, _ [65]byte) (protocol.SignedBid, error) {
+	return consensus.Offer{Index: 1, Submit: func(ctx context.Context, o protocol.Open, _ protocol.NativeSignature) (protocol.SignedBid, error) {
 		id, err := o.AuctionID()
 		if err != nil {
 			return protocol.SignedBid{}, err
 		}
 		d := protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, evidence)
-		b := protocol.Bid{AuctionID: id, SequencerIndex: 1, Amount: 2, Payload: protocol.PayloadCommitment(protocol.Hash(id), d, nil)}
+		b := protocol.Bid{SequencerKeyID: f.n.native.Members[1].Key.ID(protocol.NetworkInstanceID(o.Instance)), AuctionID: id, SequencerIndex: 1, Amount: 2, Payload: protocol.PayloadCommitment(protocol.Hash(id), d, nil)}
 		sig, err := f.seq.SignBid(ctx, &o, &b, evidence, &f.clock)
 		return protocol.SignedBid{Bid: b, Signature: sig, Descriptor: d}, err
 	}, Deliver: func(context.Context, protocol.Selection, protocol.DecisionRecovery) (consensus.Delivery, error) {
@@ -364,17 +387,36 @@ func TestSettlementBlobCapacity(t *testing.T) {
 	f := newRequestNodes(t, testgenesis.Approved(t))
 	to := f.other.Address()
 	encoded := 0
-	// Lower the next base fee with empty installed blocks, within the actual Genesis funding.
+	// Lower the base fee with light blocks. Keep intermediate batch tails away
+	// from the collector's soft sealing threshold so the real publisher can
+	// exercise its 133-position hard limit in this single range.
 	const warmup = 20
+	var emptyRecordBytes int
 	for range warmup {
-		f.normal()
+		nextTail := (encoded + emptyRecordBytes) % da.BlobCapacity
+		if nextTail > 3*da.BlobCapacity/4 {
+			data := make([]byte, da.BlobCapacity/2)
+			rules := f.n.config.Rules(new(big.Int).SetUint64(f.n.head.E+1), true, f.n.head.Time+1)
+			gas, err := core.FloorDataGas(rules, to, &to, common.U2560, data, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.normal(f.resourceTx(f.nonce[3], gas, &to, data))
+			f.nonce[3]++
+		} else {
+			f.normal()
+			emptyRecordBytes = len(f.steps[len(f.steps)-1].Record) + 4
+		}
 		encoded += len(f.steps[len(f.steps)-1].Record) + 4
 	}
 	const fullRecords = 18
+	envelopeBytes := emptyRecordBytes
 	for i := 0; i <= fullRecords; i++ {
-		size := 7 * da.BlobCapacity
+		size := 7*da.BlobCapacity - envelopeBytes
 		if i == fullRecords {
-			size = da.MaxBatchBytes - encoded - 8192
+			// Aim halfway into the final partial blob, using the previous four-transaction record for framing.
+			target := ((da.MaxBatchBlobs-1)*da.BlobCapacity + da.MaxBatchBytes) / 2
+			size = target - encoded - envelopeBytes
 		}
 		if size <= 0 || size > consensus.MaxCandidateBytes {
 			t.Fatalf("invalid final payload length %d", size)
@@ -392,7 +434,7 @@ func TestSettlementBlobCapacity(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			signed, err := types.SignNewTx(fixtureFor(f.other).key, types.LatestSigner(f.n.config), &types.DynamicFeeTx{ChainID: f.n.config.ChainID, Nonce: uint64(i*txCount + j), Gas: gas, GasFeeCap: new(big.Int).Mul(f.n.CurrentHeader().BaseFee, big.NewInt(2)), GasTipCap: big.NewInt(1), To: &to, Data: data})
+			signed, err := types.SignNewTx(fixtureFor(f.other).key, types.LatestSigner(f.n.config), &types.DynamicFeeTx{ChainID: f.n.config.ChainID, Nonce: f.nonce[3] + uint64(i*txCount+j), Gas: gas, GasFeeCap: new(big.Int).Mul(f.n.CurrentHeader().BaseFee, big.NewInt(2)), GasTipCap: big.NewInt(1), To: &to, Data: data})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -404,11 +446,12 @@ func TestSettlementBlobCapacity(t *testing.T) {
 		}
 		f.normal(txs...)
 		raw := f.steps[len(f.steps)-1].Record
-		_, length, err := da.PackRecord(raw)
+		m, _, err := da.BuildBatch([][]byte{raw}, common.HexToHash("0x04"), protocol.BlockIDDomain(f.n.profile.BlockDomain))
 		if err != nil {
 			t.Fatal(err)
 		}
-		encoded += length
+		envelopeBytes = int(m.EncodedLength) - size
+		encoded += int(m.EncodedLength)
 	}
 	if encoded > da.MaxBatchBytes || (encoded+da.BlobCapacity-1)/da.BlobCapacity != da.MaxBatchBlobs {
 		t.Fatalf("encoded length %d", encoded)

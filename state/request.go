@@ -2,7 +2,6 @@ package state
 
 import (
 	"bytes"
-	"encoding/binary"
 	"errors"
 	"math"
 
@@ -22,11 +21,12 @@ type RequestContext struct {
 	Hub                           common.Address
 	Height, ExecutionHeight, Time uint64
 	Parent                        *BidState
+	reveals                       []resolvedKeyReveal
 }
 
 // EndNormal follows the EVM withdrawal and export phases. The bid and maturity
 // use the still-frozen parent parameters before any queued update is accepted.
-func (s *BidState) EndNormal(c RequestContext, index, amount uint64, requests []protocol.HubRequest) ([]bool, error) {
+func (s *BidState) EndNormal(c RequestContext, index, amount uint64, requests []protocol.HubRequest) ([]protocol.DepositResolution, error) {
 	if err := s.award(index, amount); err != nil {
 		return nil, err
 	}
@@ -35,34 +35,26 @@ func (s *BidState) EndNormal(c RequestContext, index, amount uint64, requests []
 	}
 	return s.consumeRequests(c, requests)
 }
-func (s *BidState) consumeRequests(c RequestContext, requests []protocol.HubRequest) ([]bool, error) {
+func (s *BidState) consumeRequests(c RequestContext, requests []protocol.HubRequest) ([]protocol.DepositResolution, error) {
 	var handedOver [protocol.MaxSequencers + 1]bool
-	outcomes := make([]bool, len(requests))
-	for i, r := range requests {
-		if s.ConsumedSequence == math.MaxUint64 || r.Sequence != s.ConsumedSequence+1 {
-			return nil, errors.New("hub request sequence mismatch")
-		}
-		if r.Instance != c.Instance || r.EnqueuedHeight == 0 || r.EnqueuedHeight > c.Height {
-			return nil, errors.New("hub request domain or enqueue height mismatch")
-		}
-		d := domain("METIS_HUB_REQUEST")
-		id := crypto.Keccak256Hash(d[:], r.Instance[:], c.Hub[:], indexKey(r.Sequence))
-		rec := RequestRecord{ID: id, Sequence: r.Sequence, Entity: r.Entity, Amount: r.GweiAmount, Kind: r.Kind, Applicant: Address(r.Applicant), Recipient: Address(r.Recipient)}
-		accepted, err := s.applyRequest(c, r, &rec, r.Entity <= protocol.MaxSequencers && handedOver[r.Entity])
+	outcomes, err := s.activatePendingKeys(c)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range requests {
+		transferred := r.Entity <= protocol.MaxSequencers && handedOver[r.Entity]
+		accepted, err := s.consumeRequest(c, r, transferred)
 		if err != nil {
 			return nil, err
 		}
-		rec.recordOutcome(c, accepted)
 		if accepted && r.Kind == protocol.AcceptOwner {
 			handedOver[r.Entity] = true
 		}
-		s.ConsumedSequence = r.Sequence
-		if err := storeItem(&s.Tree, RequestRecordNamespace, r.Sequence, &rec); err != nil {
-			return nil, err
+		if r.Kind == protocol.FundRewards || r.Kind == protocol.TopUp {
+			outcomes = append(outcomes, protocol.DepositResolution{Request: r, Accepted: accepted})
 		}
-		outcomes[i] = accepted
 	}
-	if len(requests) > 0 {
+	if len(requests)+len(c.reveals) > 0 {
 		if err := s.commitConfig(); err != nil {
 			return nil, err
 		}
@@ -71,6 +63,118 @@ func (s *BidState) consumeRequests(c RequestContext, requests []protocol.HubRequ
 		}
 	}
 	return outcomes, s.CommitLedger()
+}
+
+// ErrInvalidKeyReveal denotes an objective error in the committed candidate.
+// Failure to open or decode a required parent leaf is a separate replay error.
+var ErrInvalidKeyReveal = errors.New("invalid candidate key reveal")
+var errNotPending = errors.New("no pending key request at sequence")
+
+type resolvedKeyReveal struct {
+	request protocol.HubRequest
+	key     protocol.NativePublicKey
+}
+
+func (c *RequestContext) AuthenticateKeyReveals(reveals []protocol.KeyReveal) error {
+	resolved := make([]resolvedKeyReveal, 0, len(reveals))
+	for i := range reveals {
+		v := &reveals[i]
+		if i > 0 && reveals[i-1].Sequence >= v.Sequence {
+			return errors.Join(ErrInvalidKeyReveal, errors.New("key reveals must be strictly ordered"))
+		}
+		r, err := c.Parent.PendingKeyRequest(v.Sequence)
+		if errors.Is(err, errNotPending) {
+			return errors.Join(ErrInvalidKeyReveal, err)
+		}
+		if err != nil {
+			return err
+		}
+		if r.Instance != c.Instance || r.Sequence != v.Sequence || !r.KeyRequest() {
+			return errors.New("invalid authenticated pending request")
+		}
+		key, err := v.AuthenticatedKey(r, c.Hub)
+		if err != nil {
+			return errors.Join(ErrInvalidKeyReveal, err)
+		}
+		resolved = append(resolved, resolvedKeyReveal{r, key})
+	}
+	c.reveals = resolved
+	return nil
+}
+
+func (s *BidState) activatePendingKeys(c RequestContext) ([]protocol.DepositResolution, error) {
+	var outcomes []protocol.DepositResolution
+	for _, reveal := range c.reveals {
+		r := reveal.request
+		rec, _ := s.Request(r.Sequence)
+		accepted, err := s.applyRequest(c, r, &rec, false, reveal.key)
+		if err != nil {
+			return nil, err
+		}
+		rec.recordOutcome(c, accepted)
+		if err = storeItem(&s.Tree, RequestRecordNamespace, r.Sequence, &rec); err != nil {
+			return nil, err
+		}
+		s.Tree.removeTyped(PendingKeyNamespace, indexKey(r.Sequence))
+		if r.Kind == protocol.CreateSequencer {
+			outcomes = append(outcomes, protocol.DepositResolution{Request: r, Accepted: accepted})
+		}
+	}
+	return outcomes, nil
+}
+
+func (s *BidState) consumeRequest(c RequestContext, r protocol.HubRequest, transferred bool) (bool, error) {
+	if s.ConsumedSequence == math.MaxUint64 || r.Sequence != s.ConsumedSequence+1 {
+		return false, errors.New("hub request sequence mismatch")
+	}
+	if r.Instance != c.Instance || r.EnqueuedHeight == 0 || r.EnqueuedHeight > c.Height {
+		return false, errors.New("hub request domain or enqueue height mismatch")
+	}
+	d := domain("METIS_HUB_REQUEST")
+	id := crypto.Keccak256Hash(d[:], r.Instance[:], c.Hub[:], indexKey(r.Sequence))
+	rec := RequestRecord{ID: id, Sequence: r.Sequence, Entity: r.Entity, Amount: r.GweiAmount, Kind: r.Kind, Applicant: Address(r.Applicant), Recipient: Address(r.Recipient)}
+	accepted := false
+	var err error
+	switch {
+	case r.Kind == protocol.AppointValidator && r.KeyID == s.ValidatorKey.ID(protocol.NetworkInstanceID(c.Instance)):
+		accepted, err = s.applyRequest(c, r, &rec, transferred, s.ValidatorKey)
+	case r.KeyRequest():
+		err = s.stageKeyRequest(c, r, &rec, transferred)
+	default:
+		accepted, err = s.applyRequest(c, r, &rec, transferred, protocol.NativePublicKey{})
+	}
+	if err != nil {
+		return false, err
+	}
+	if rec.Status != PendingKey {
+		rec.recordOutcome(c, accepted)
+	}
+	s.ConsumedSequence = r.Sequence
+	if err := storeItem(&s.Tree, RequestRecordNamespace, r.Sequence, &rec); err != nil {
+		return false, err
+	}
+	return accepted, nil
+}
+
+func (s *BidState) stageKeyRequest(c RequestContext, r protocol.HubRequest, rec *RequestRecord, transferred bool) error {
+	if r.KeyID == ([32]byte{}) {
+		return errors.New("empty Hub key commitment")
+	}
+	if r.Kind == protocol.SetSequencerKey {
+		parent, exists := c.Parent.Members[r.Entity]
+		if !exists || transferred || parent.Owner != Address(r.Applicant) || s.Members[r.Entity].Exiting {
+			return nil
+		}
+	}
+	encoded, err := r.Encode()
+	if err != nil {
+		return err
+	}
+	if err = storeItem(&s.Tree, PendingKeyNamespace, r.Sequence, &encoded); err != nil {
+		return err
+	}
+	rec.Status = PendingKey
+	return nil
 }
 
 func (r *RequestRecord) recordOutcome(c RequestContext, accepted bool) {
@@ -87,7 +191,7 @@ func (r *RequestRecord) recordOutcome(c RequestContext, accepted bool) {
 	}
 }
 
-func (s *BidState) applyRequest(c RequestContext, r protocol.HubRequest, rec *RequestRecord, transferred bool) (bool, error) {
+func (s *BidState) applyRequest(c RequestContext, r protocol.HubRequest, rec *RequestRecord, transferred bool, key protocol.NativePublicKey) (bool, error) {
 	m, exists := s.Members[r.Entity]
 	parent, parentExists := c.Parent.Members[r.Entity]
 	owner := !transferred && parentExists && parent.Owner == Address(r.Applicant) && m.Owner == parent.Owner
@@ -106,12 +210,12 @@ func (s *BidState) applyRequest(c RequestContext, r protocol.HubRequest, rec *Re
 		m.Qualify(c.Parent.MinBond)
 		s.Custody.BondGwei += r.GweiAmount
 	case protocol.CreateSequencer:
-		if len(s.Members) >= protocol.MaxSequencers || !validOperator(c, r) || s.keyInUse(r.Operator, 0) || r.Beneficiary == (common.Address{}) || r.GweiAmount == 0 || r.GweiAmount > math.MaxUint64-s.Custody.BondGwei {
+		if len(s.Members) >= protocol.MaxSequencers || s.keyInUse(key[:], 0) || r.Beneficiary == (common.Address{}) || r.GweiAmount == 0 || r.GweiAmount > math.MaxUint64-s.Custody.BondGwei {
 			return false, nil
 		}
 		r.Entity = uint64(len(s.Members) + 1)
 		rec.Entity = r.Entity
-		m = Member{Key: [33]byte(r.Operator), Owner: Address(r.Applicant), Beneficiary: Address(r.Beneficiary), CreationHeight: c.Height, ActiveGwei: r.GweiAmount}
+		m = Member{Key: key, Owner: Address(r.Applicant), Beneficiary: Address(r.Beneficiary), CreationHeight: c.Height, ActiveGwei: r.GweiAmount}
 		m.Qualify(c.Parent.MinBond)
 		s.Custody.BondGwei += r.GweiAmount
 	case protocol.WithdrawPrincipal, protocol.ClaimBid, protocol.ClaimReward:
@@ -119,14 +223,9 @@ func (s *BidState) applyRequest(c RequestContext, r protocol.HubRequest, rec *Re
 	case protocol.SetParameters:
 		return s.parameters(r.Entity, r.Values), nil
 	case protocol.AppointValidator:
-		if !validOperator(c, r) || r.Recipient == (common.Address{}) {
-			return false, nil
-		}
-		s.ValidatorKey = [33]byte(r.Operator)
-		s.Validator = Address(r.Recipient)
-		return true, nil
+		return s.appointValidator(r.Recipient, key)
 	default:
-		if !exists || !applyRole(c, r, &m, parent, owner, s) {
+		if !exists || !applyRole(c, r, &m, parent, owner, s, key) {
 			return false, nil
 		}
 	}
@@ -134,7 +233,21 @@ func (s *BidState) applyRequest(c RequestContext, r protocol.HubRequest, rec *Re
 	return true, s.putMember(r.Entity, m)
 }
 
-func applyRole(c RequestContext, r protocol.HubRequest, m *Member, parent Member, owner bool, s *BidState) bool {
+func (s *BidState) appointValidator(beneficiary common.Address, key protocol.NativePublicKey) (bool, error) {
+	if beneficiary == (common.Address{}) {
+		return false, nil
+	}
+	if s.ValidatorKey != key {
+		if _, err := s.commitKey(key); err != nil {
+			return false, err
+		}
+		s.ValidatorKey = key
+	}
+	s.Validator = Address(beneficiary)
+	return true, nil
+}
+
+func applyRole(c RequestContext, r protocol.HubRequest, m *Member, parent Member, owner bool, s *BidState, key protocol.NativePublicKey) bool {
 	switch r.Kind {
 	case protocol.Exit:
 		if !owner || m.Exiting {
@@ -153,10 +266,10 @@ func applyRole(c RequestContext, r protocol.HubRequest, m *Member, parent Member
 		}
 		m.SlashRestricted = false
 	case protocol.SetSequencerKey:
-		if !owner || m.Exiting || !validOperator(c, r) || s.keyInUse(r.Operator, r.Entity) {
+		if !owner || m.Exiting || s.keyInUse(key[:], r.Entity) {
 			return false
 		}
-		m.Key = [33]byte(r.Operator)
+		m.Key = key
 	case protocol.ConfigurePayout:
 		if !owner || m.Exiting || r.Recipient == (common.Address{}) {
 			return false
@@ -199,19 +312,19 @@ func (s *BidState) keyInUse(key []byte, except uint64) bool {
 	return false
 }
 
-// OperatorProofDigest binds the new key and the exact authorized operation.
-// A depositor signs before the Hub assigns a sequence or height.
-func OperatorProofDigest(hub common.Address, r protocol.HubRequest) common.Hash {
-	d := domain("METIS_OPERATOR_POP")
-	return crypto.Keccak256Hash(d[:], r.Instance[:], hub[:], r.Schema[:], []byte{r.Kind}, binary.LittleEndian.AppendUint64(nil, r.Entity), r.Applicant[:], r.Recipient[:], r.Beneficiary[:], indexKey(r.GweiAmount), r.Operator)
-}
-func validOperator(c RequestContext, r protocol.HubRequest) bool {
-	if len(r.Operator) != 33 || len(r.ProofOfPossession) != 65 || r.ProofOfPossession[64] > 1 {
-		return false
+func (s *BidState) PendingKeyRequest(sequence uint64) (protocol.HubRequest, error) {
+	rec, ok := s.Request(sequence)
+	if err := s.Tree.Err(); err != nil {
+		return protocol.HubRequest{}, err
 	}
-	hash := OperatorProofDigest(c.Hub, r)
-	key, err := crypto.SigToPub(hash[:], r.ProofOfPossession)
-	return err == nil && crypto.VerifySignature(r.Operator, hash[:], r.ProofOfPossession[:64]) && bytes.Equal(crypto.CompressPubkey(key), r.Operator)
+	if !ok || rec.Status != PendingKey {
+		return protocol.HubRequest{}, errNotPending
+	}
+	encoded := readItem[[protocol.HubItemBytes]byte](&s.Tree, PendingKeyNamespace, sequence)
+	if err := s.Tree.Err(); err != nil {
+		return protocol.HubRequest{}, err
+	}
+	return protocol.DecodeStoredRequest(encoded)
 }
 
 func (s *BidState) parameters(family uint64, v [5]uint64) bool {

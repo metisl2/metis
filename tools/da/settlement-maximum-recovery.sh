@@ -9,11 +9,16 @@ for h in {1..6}; do
   jq -er --argjson h "$h" '.Steps[$h-1].Witness | ltrimstr("0x")' "$work/maximum.json" | xxd -r -p > "$work/history/$h.witness.rlp"
   jq -er --argjson h "$h" '.Steps[$h-1].Record | ltrimstr("0x")' "$work/maximum.json" | xxd -r -p > "$work/history/$h.ssz"
 done
-test "$(wc -c < "$work/history/6.ssz")" -eq 1053625
+test "$(wc -c < "$work/history/6.ssz")" -eq 1119049
 go run ./cmd/metis-replay --network "$work/source" --datadir "$work/producer" --history "$work/history" --count 6 > "$work/head.json"
 node tools/genesis/register-checkpoint.mjs "$work" settlement-gloas
-bash tools/da/prepare-range.sh "$work" parent 5
-node tools/da/accept-local.mjs "$work" parent gloas
+parent_height=0
+while (( parent_height < 5 )); do
+  name="parent-$parent_height"
+  bash tools/da/prepare-range.sh "$work" "$name" 5 --next
+  node tools/da/accept-local.mjs "$work" "$name" gloas
+  parent_height=$(jq -er --argjson start "$parent_height" '.height | select(. > $start and . <= 5)' "$work/$name.accepted.json")
+done
 bash tools/da/prepare-range.sh "$work" maximum 6 --none
 jq -e '.Manifest.startHeight==6 and .Manifest.endHeight==6 and (.Manifest.blobVersionedHashes|length)==9' "$work/maximum.batch.json" >/dev/null
 node tools/da/accept-local.mjs "$work" maximum gloas

@@ -30,7 +30,7 @@ type interruptDirect struct {
 
 func (d *interruptDirect) PrepareRecovery(context.Context) error { return nil }
 
-func (d *interruptDirect) Bid(ctx context.Context, o protocol.Open, sig [65]byte, receive func(func() (protocol.SignedBid, error)) error) error {
+func (d *interruptDirect) Bid(ctx context.Context, o protocol.Open, sig protocol.NativeSignature, receive func(func() (protocol.SignedBid, error)) error) error {
 	r := protocol.Record{Open: o, OpenSignature: sig}
 	if err := d.n.auction().SignBid(ctx, d.clock, d.s, &r, 1, protocol.Input{BidGwei: 1}); err != nil {
 		return err
@@ -209,7 +209,7 @@ func TestArchivedCircuitJudgment(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		selected, err := protocol.HashTreeRoot(&protocol.SignedSelection{Selection: r.Selection, Signature: r.SelectionSignature})
+		selected, err := r.Selection.SelectionID()
 		if err != nil {
 			t.Fatal(err)
 		}

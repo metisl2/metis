@@ -138,11 +138,7 @@ func rangeOpenings(a *da.Archive, p da.Prepared, instance common.Hash) ([]kzg484
 func rangeFacts(n *metisnode.Node, m da.BatchManifest, records [][]byte) ([]fact, error) {
 	var facts []fact
 	for i, b := range records {
-		raw, err := n.Records().InstalledRecord(m.StartHeight + uint64(i))
-		if err != nil {
-			return nil, err
-		}
-		decoded, err := protocol.DecodeRecord(raw)
+		decoded, err := n.VerifyInstalledRecord(m.StartHeight+uint64(i), b)
 		if err != nil {
 			return nil, err
 		}
@@ -162,9 +158,6 @@ func rangeFacts(n *metisnode.Node, m da.BatchManifest, records [][]byte) ([]fact
 			if !slices.Contains(facts, f) {
 				facts = append(facts, f)
 			}
-		}
-		if !bytes.Equal(raw, b) {
-			return nil, errors.New("prepared record differs from installed replay")
 		}
 	}
 

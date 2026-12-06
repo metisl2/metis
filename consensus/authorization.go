@@ -19,7 +19,7 @@ func (n Round) verifyPublicAuction(a *protocol.PublicAuction, parent []byte) err
 	if err != nil {
 		return err
 	}
-	o, err := Open(n.Head, n.Image, n.Chain.CurrentHeader(), publication, a.Open.OpenTime, a.Open.Attempt)
+	o, err := Open(n.Head, n.Native.ValidatorKey, n.Image, n.Chain.CurrentHeader(), publication, a.Open.OpenTime, a.Open.Attempt)
 	if err != nil {
 		return err
 	}
@@ -30,7 +30,7 @@ func (n Round) verifyPublicAuction(a *protocol.PublicAuction, parent []byte) err
 		return err
 	}
 	if len(a.Bids) == 0 {
-		if a.Selection != (protocol.Selection{}) || a.SelectionSignature != ([65]byte{}) || a.Recovery.DecisionRecoveryRound != 0 || a.Recovery.ActualRecoveryNotice != nil {
+		if a.Selection != (protocol.Selection{}) || a.SelectionSignature != (protocol.NativeSignature{}) || a.Recovery.DecisionRecoveryRound != 0 || a.Recovery.ActualRecoveryNotice != nil {
 			return errors.New("selection without frozen bids")
 		}
 		return nil

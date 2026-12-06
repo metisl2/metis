@@ -371,7 +371,7 @@ func (s *service) close() {
 		_ = s.signer.Close()
 	}
 	if s.localKey != nil {
-		_ = s.localKey.Lock()
+		s.localKey = nil
 	}
 }
 

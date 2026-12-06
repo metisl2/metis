@@ -15,10 +15,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	gethnode "github.com/ethereum/go-ethereum/node"
 	"github.com/ethereum/go-ethereum/p2p/netutil"
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
 	"github.com/gorilla/websocket"
+
+	"github.com/metisl2/metis/protocol"
 
 	metisrpc "github.com/metisl2/metis/rpc"
 )
@@ -136,6 +139,9 @@ func (s *service) serveRPC(ctx context.Context, dir string, c RPCConfig) (func()
 	var events metisrpc.Subscriptions
 	var endpoints rpcEndpoints
 	apis := metisrpc.APIs(s.node.InstalledView, s.openRPCState, s.pool, wallClock{}, &events)
+	if !s.observer && s.index != 0 {
+		apis = append(apis, gethrpc.API{Namespace: "metis", Service: keyRevealRPC{s}})
+	}
 	start, err := endpoints.prepare(ctx, dir, c, apis, s.metrics.ObserveHTTP)
 	if err != nil {
 		endpoints.stop()
@@ -155,6 +161,23 @@ func (s *service) serveRPC(ctx context.Context, dir string, c RPCConfig) (func()
 		endpoints.stop()
 		events.Wait()
 	}, nil
+}
+
+type keyRevealRPC struct{ s *service }
+
+// SubmitKeyPreimage receives the canonical SSZ KeyReveal from an operator.
+func (a keyRevealRPC) SubmitKeyPreimage(raw hexutil.Bytes) (bool, error) {
+	if len(raw) > protocol.MaxKeyRevealBytes {
+		return false, errors.New("invalid key reveal length")
+	}
+	var v protocol.KeyReveal
+	if err := protocol.UnmarshalSSZ(&v, raw); err != nil {
+		return false, err
+	}
+	a.s.mu.Lock()
+	defer a.s.mu.Unlock()
+	err := a.s.node.AdmitKeyReveal(v)
+	return err == nil, err
 }
 
 // Bind all configured RPC addresses before dispatching the first request.

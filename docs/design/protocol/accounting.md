@@ -1,6 +1,6 @@
 # Stake, Rewards, and Cross-Domain Funds
 
-[Native Protocol Specification V1.17.4](README.md) / [Design Audit Index](../README.md)
+[Native Protocol Specification V1.17.11](README.md) / [Design Audit Index](../README.md)
 
 Track the principal, rewards, and payment queues, and verify the actual fund changes and effective heights on both sides.
 

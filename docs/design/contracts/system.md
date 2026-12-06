@@ -255,12 +255,12 @@ The hard fork does not change the identity of the same Hub instance or the globa
 
 | Logical Entry | True Source and Authentication | Key Points for CL Acceptance |
 | --- | --- | --- |
-| `setValidator(config)` | Hub Owner, Full Configuration Group | Only valid non-zero Key/Beneficiary or PoP, next H takes effect |
+| `appointValidator(beneficiary, keyID)` | Hub Owner, Full Configuration Group | Queues a nonzero KeyID and beneficiary. A change of key requires two-stage activation. |
 | `setNativeParameters(group)` | Hub Owner, atomic parameter set | Sequential subsequent configuration joint constraints; the final valid value is applicable for H+1, not effective until reported by the user |
 | `setSequencerPermission(index, permission)` / `reinstateSequencer(index)` | Hub Owner | Real entities and disciplinary conditions; Jail/Slash that cannot be released cannot be removed, and exit from revival is not possible |
 | `createSequencer(...)` | DepositEscrow Real initial capital and applicant, through the verified registration portal | Only after success will the CL permanent SequencerIndex be allocated; initial Permission = false |
 | `topUpBond(index, ...)` | DepositEscrow: actual payment; Hub authenticates the genuine source and queues it H | The parent state entity exists and is labeled `creationHeight < enqueuedHeight <= H`; it is not EXITING/EXITED; there are no personal investment claims from third parties |
-| `setOperator(index, key, pop)` / `setRewardBeneficiary(index, recipient)` | Record the actual caller | Consumption H Freeze Owner, Temporary State Order, and Legal New Configuration |
+| `setSequencerKey(index, keyID)` / `configurePayout(index, recipient)` | Record the actual caller | Consumption H Freeze Owner, Temporary State Order, and Legal New Configuration |
 | `transferSequencerOwnership` / `cancelSequencerOwnershipTransfer` / `acceptSequencerOwnership` | Record the actual caller and the required nomination request number. | Parent state: Owner/pendingOwner and order restrictions; new nominations cannot be accepted by H, and old acceptances are rejected after cancellation/removal |
 | `exitSequencer` / `withdrawBond` | Record the actual caller, entity, amountGwei, and recipient. | Legal Owner/Balance/Exit Conditions; Time for Principal Reserve and Freezing; Jail/Revocation of Rights Does Not Automatically Cancel Principal Rights |
 | `claimSequencerReward` / `claimValidatorBid` | Record the true history: earningBeneficiary caller, amountGwei, recipient | I have no reserved claims in my history; they cannot be collected by the current Key, Owner, or Coinbase |
@@ -307,7 +307,7 @@ Stage 6 CL initially records `Custody += amountGwei` and increases the correspon
 
 The initial Hub request ABI for the development Profile uses fields as top-level parameters, while the final Schema employs a dynamic tuple. Historical decoding selects the Schema from authenticated queued Hs. Execution requests with non-empty exports are of type 0x70 and consist of the ABI `bytes[]` returned by actual dequeue; this type is omitted if there is no prefix. RequestID is derived by sequentially taking `METIS_HUB_REQUEST`, the network instance, the Hub address, and a little-endian uint64 global sequence number, right-padded to 32 bytes, and applying Keccak-256.
 
-The operator PoP uses a low-S, recoverable secp256k1 signature (where V is 0 or 1). The digest is sequentially bound to the 32-byte `METIS_OPERATOR_POP`, instance, Hub address, Schema, single-byte kind, little-end uint64 entity, actual applicant, recipient, beneficiary, little-end uint64 Gwei amount, and a 33-byte compressed public key. PoP signs before assigning the sequence number, and the source permissions and consumption authorization still need verification. [Native request implementation](../../../state/request.go)
+The Hub accepts a nonzero native consensus `KeyID` in `appointValidator(address,bytes32)`, `setSequencerKey(uint64,bytes32)` and the escrow's `createSequencer(address,address,bytes32)`. Each exported request has 16 static ABI words. At the first NORMAL, an authorized request advances the Hub frontier. An appointment retaining the current working Validator KeyID updates the beneficiary immediately. Requests for new bindings enter PendingKey. A creation deposit remains in escrow. The new public key and its proof travel off-chain to a Sequencer. A subsequent NORMAL includes them in the candidate and the execution header commits to their EIP-7685 family. [Two-stage key activation](../protocol/governance.md#two-stage-key-activation)
 
 ### 4.3 Native Withdrawal and Revenue Payment Boundaries
 

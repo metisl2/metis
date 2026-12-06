@@ -1,6 +1,6 @@
 # State Transition Proofs and Ethereum History
 
-[DA, Proof and Settlement Specification V2.0.6](README.md) / [Design Audit Index](../README.md)
+[DA, Proof and Settlement Specification V2.0.13](README.md) / [Design Audit Index](../README.md)
 
 Verify the authentication readings, status root, and public outputs of the external Prover for Witness.
 
@@ -48,6 +48,7 @@ Each penaltyable error must include a version-specific deterministic predicate I
 | Input commitment does not match | Authenticate the original bytes or descriptor of the actual attributable delivery, then verify the commitment relationship and mismatch. Arbitrary third-party forged bytes cannot justify a penalty |
 | Hard resource limit exceeded | Use only the bounded signed descriptor when it suffices to prove a deterministic resource-limit violation. Otherwise, supply the original authenticated evidence. A bounded proof path must exist. |
 | Illegal Transactions/System Conversion | Illegal predicates and necessary state Witness explicitly defined under the real historical Fork/main specification rules |
+| Invalid KeyReveal (source predicate 3) | Authenticate the auction, delivery window, winning Bid and its complete committed candidate bytes. Verify canonical SSZ and check the ordered reveals against the authenticated parent consumption cursor, request statuses and immutable pending requests. Verify the algorithm-specific key encoding, KeyID and request-bound PoP where the parent status is PendingKey. A terminal status proves the fault independently of the PoP. Missing or corrupt required openings fail replay. A claim over an empty or fully authenticated list fails before quote or execution checks. The parent execution header authenticates the inherited anchor, and the predicate requires no EL state or candidate execution witness. |
 | ExecutionBlockHash is inconsistent | Perform the correct and complete execution and calculation of the actual Header Hash, and compare it with the selected signature commitment. |
 | Invalid public Plan, missing Witness, IO, panic, OOM, timeout | Does not constitute objective illegality to Sequencer; reject/wait/safe stop |
 
@@ -79,6 +80,8 @@ struct StateProofOutput {
 OutboxCheckpoint authentication utilizes historical Outbox identities and the current root/count (with explicit "absent" not enabled; identities are derived from the source Profile and bound accordingly). Controlled Generic Profiles read a three-character checkpoint from L2Outbox at the ENDBlock of NORMAL mode and bind it with an execution request of type 0x71; when enabled, it retrieves the actual ABI triplet `(bytes32 sourceDomain, bytes32 root, uint64 globalCount)` from RequestsHash, with type 0x71 following type 0x70 of the Hub; when disabled, three zero-character values indicate absence. CL Root and the actual EVM Root are authenticated separately, without introducing a third state tree. The Genesis Anchor, with H=0 and E=G (either fresh or legacy), is initialized by the inspected Manifest; the first Range starts from H=1. Pure consensus results only advance H, CL Root, and BlockID, inheriting the entire execution anchor and Outbox; E is advanced only in NORMAL mode. State Guest computes the actual postAnchor and cannot substitute the Manifest’s tail ID or root provided by the Host for this calculation. Subtasks verify conditional state transitions relative to their publicly exposed parentAnchor; the authentication of parent anchors based on real history is completed through evidence of starting points/predecessors in §9.4, aggregation connections in §9.2, and final L1 parent anchor equivalence checks in §11.2—no self-consistent Witness/subproof can be considered an authoritative root on its own.
 
 ### 9.2 Prove the connection relationship
+
+The State Guest derives the ordered authentication list from the parent role bindings at each height. On the Raw route it checks every original signature. On the Proven route the Signature Guest performs the ML-DSA checks, and aggregation verifies the approved program and the exact proof recovered by the DA Guest. Both routes connect the same complete STF, source range, replay accumulator and Ethereum history facts. A proof attached to a different payload, program, list or range fails verification.
 
 | Logical Program | Results that must be calculated or verified |
 |---|---|

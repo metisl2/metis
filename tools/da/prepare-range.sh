@@ -18,7 +18,7 @@ if [[ $resume != true || ! -s "$work/$name.batch.json" ]]; then
   "$METIS_DA_BIN" prepare "${common[@]}" --route "$route" --through "$through" "$@" > "$work/$name.batch.tmp"
   mv "$work/$name.batch.tmp" "$work/$name.batch.json"
 fi
-id=$(jq -er .ID "$work/$name.batch.json")
+id=$(jq -ers 'if length == 1 then .[0].ID else error("range preparation requires exactly one sealed batch") end' "$work/$name.batch.json")
 if [[ $resume != true || ! -s "$work/$name.inputs.json" || ! -s "$work/$name.blobs" ]]; then
   "$METIS_DA_BIN" range-input "$id" "$(jq -er .instance "$route")" "${common[@]}" --blobs "$work/$name.blobs" > "$work/$name.inputs.tmp"
   mv "$work/$name.inputs.tmp" "$work/$name.inputs.json"

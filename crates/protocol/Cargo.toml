@@ -24,6 +24,7 @@ sha2 = "0.10.9"
 ssz_types = "0.14.1"
 tree_hash = "0.12.1"
 tree_hash_derive = "0.12.1"
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 flate2 = "1"

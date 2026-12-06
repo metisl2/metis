@@ -86,7 +86,8 @@ type NormalContext struct {
 	Hub, Escrow, Origin common.Address
 	Outbox              common.Address
 	protocol.OutboxSchedule
-	Consume           func([]protocol.HubRequest) ([]bool, error)
+	Consume           func([]protocol.HubRequest) ([]protocol.DepositResolution, error)
+	KeyReveals        []protocol.KeyReveal
 	OriginStorageRoot common.Hash
 	ParentProjection  []byte
 }
@@ -203,6 +204,13 @@ func (candidate *Candidate) executeBlockBody(evm *vm.EVM, txs types.Transactions
 	if err := candidate.exportOutbox(evm, frozen, post); err != nil {
 		return nil, nil, err
 	}
+	if len(frozen.KeyReveals) > 0 {
+		encoded, err := protocol.MarshalSSZ(&frozen.KeyReveals)
+		if err != nil {
+			return nil, nil, err
+		}
+		candidate.ExecutionRequests = append(candidate.ExecutionRequests, append([]byte{protocol.KeyRevealRequestType}, encoded...))
+	}
 	return withdrawals, expectedDelta, nil
 }
 
@@ -256,20 +264,15 @@ func (candidate *Candidate) endBlock(evm *vm.EVM, frozen NormalContext, post uin
 	if err != nil {
 		return err
 	}
-	if len(outcomes) != len(requests) {
-		return errors.New("missing Hub outcomes")
-	}
-	for i, r := range requests {
-		switch r.Kind {
-		case protocol.FundRewards, protocol.TopUp, protocol.CreateSequencer:
-			if err := candidate.resolveDeposit(evm, frozen.Escrow, r, outcomes[i], post, expectedDelta, call); err != nil {
-				return err
-			}
+	for _, resolution := range outcomes {
+		if err := candidate.resolveDeposit(evm, frozen.Escrow, resolution.Request, resolution.Accepted, post, expectedDelta, call); err != nil {
+			return err
 		}
 	}
 	if len(requests) > 0 {
 		candidate.ExecutionRequests = [][]byte{append([]byte{protocol.HubRequestType}, prefix...)}
 	}
+
 	return nil
 }
 

@@ -13,6 +13,8 @@ contract BatchManifestTest is Test {
             settlementProfileId: vm.parseJsonBytes32(json, ".Manifest.settlementProfileId"),
             sourceProtocolProfileId: vm.parseJsonBytes32(json, ".Manifest.sourceProtocolProfileId"),
             daCodecVersion: uint32(vm.parseJsonUint(json, ".Manifest.daCodecVersion")),
+            replayMode: uint8(vm.parseJsonUint(json, ".Manifest.replayMode")),
+            authListCommitment: vm.parseJsonBytes32(json, ".Manifest.authListCommitment"),
             startHeight: uint64(vm.parseJsonUint(json, ".Manifest.startHeight")),
             endHeight: uint64(vm.parseJsonUint(json, ".Manifest.endHeight")),
             parentBlockId: vm.parseJsonBytes32(json, ".Manifest.parentBlockId"),

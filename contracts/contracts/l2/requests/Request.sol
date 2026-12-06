@@ -26,7 +26,6 @@ enum RequestKind {
 struct Request {
     bytes32 schema;
     bytes32 instance;
-    bytes proofOfPossession;
     uint64 sequence;
     RequestKind kind;
     uint64 entity;
@@ -36,5 +35,5 @@ struct Request {
     uint64 enqueuedHeight;
     uint64[5] values;
     address beneficiary;
-    bytes operator;
+    bytes32 keyID;
 }

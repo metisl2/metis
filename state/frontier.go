@@ -11,10 +11,10 @@ import (
 // Sixteen pushes and sixteen pops visit at most 31 levels each. Even opening
 // both children on every descent, plus FIFO, requests, claims and all sixteen
 // members, fits within this native-leaf budget.
-const maxFrontierLeaves = 4096
+const MaxFrontierLeaves = 4096
 
-// The largest opened native preimage is a RequestRecord in fixed-width SSZ.
-const maxOpenedValueBytes = 32 + 8*8 + 2 + 2*20
+// The largest opened value in this source profile is the ML-DSA-65 KeyRecord.
+const MaxOpenedValueBytes = 2 + len(protocol.NativePublicKey{})
 
 // Frontier opens exactly the leaves read or replaced by a transition. Opaque
 // subtrees retain their authenticated digest and cannot be traversed.
@@ -80,12 +80,12 @@ func (t *Tree) frontier(paths accessSet) Frontier {
 
 func OpenFrontier(network protocol.NetworkInstanceID, root ConsensusStateRoot, f Frontier) (Tree, error) {
 	t := New(network)
-	if len(f.Leaves) > maxFrontierLeaves {
+	if len(f.Leaves) > MaxFrontierLeaves {
 		return *t, errors.New("native frontier exceeds leaf budget")
 	}
 	t.allowed = make(accessSet, len(f.Leaves))
 	for i, l := range f.Leaves {
-		if len(l.Data) > maxOpenedValueBytes {
+		if len(l.Data) > MaxOpenedValueBytes {
 			return *t, errors.New("native frontier exceeds preimage budget")
 		}
 		if i > 0 && bytes.Compare(f.Leaves[i-1].Path[:], l.Path[:]) >= 0 {
@@ -176,7 +176,7 @@ func (s BidState) SnapshotProof(next *BidState) (Frontier, error) {
 			s.Tree.access[p] = struct{}{}
 		}
 	}
-	if len(s.Tree.access) > maxFrontierLeaves {
+	if len(s.Tree.access) > MaxFrontierLeaves {
 		return Frontier{}, errors.New("native transition exceeds leaf budget")
 	}
 	return s.Tree.frontier(s.Tree.access), nil

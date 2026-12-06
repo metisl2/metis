@@ -1,6 +1,6 @@
 # Protocol Boundaries for DA and Settlement
 
-[Native Protocol Specification V1.17.4](README.md) / [Design Audit Index](../README.md)
+[Native Protocol Specification V1.17.11](README.md) / [Design Audit Index](../README.md)
 
 Verify the binding between the original height, execution height, and the accepted records.
 
@@ -8,7 +8,7 @@ Implementation entry: [da/record.go](../../../da/record.go) / [protocol/settleme
 
 ## 7. DA, Complete ZK, and Ethereum Settlement
 
-The detailed data protocol, Go DA Tool, Rust Stateless STF/Guest/Host, Solidity contract, historical authority, and special acceptance criteria for this module are defined by [DA and Proof Specification](../da-settlement/README.md) V2.0.6. This chapter specifies the system interface and the non-degradable security relationship. The technical direction has been established, while the actual prototype, machine Profile, and security audit remain under PendingEvidence. DA, proof, acceptance, and finalization are asynchronous relative to L2 production.
+The detailed data protocol, Go DA Tool, Rust Stateless STF/Guest/Host, Solidity contract, historical authority, and special acceptance criteria for this module are defined by [DA and Proof Specification](../da-settlement/README.md) V2.0.13. This chapter specifies the system interface and the non-degradable security relationship. The technical direction has been established, while the actual prototype, machine Profile, and security audit remain under PendingEvidence. DA, proof, acceptance, and finalization are asynchronous relative to L2 production.
 
 ### 7.1 Final settlement of continuous consensus chains
 
@@ -137,6 +137,6 @@ The historical source rules cannot be altered; Batch is divided at the source ST
 | Bridge Proof Verification | StateRoot has been applied, or specific Accepted-finalized and historical identity/member proof has been applied → Real-world business verification; The success of Proof does not replace payment. |
 | CostReport | Actual Expenses / Classification / Exchange Rate / Payment Unit → Calibration Report, no direct price adjustment or payment authority |
 
-All precise ABI, encoding, Profile, resources, and costs are based on the DA/ZK V2.0.6 empirical data; no mock data is used as a substitute. Missing information, unknown history, uncertain illegal activities, old parent anchors, unauthorized use, Reorg, and actual conflicts are strictly distinguished.
+All precise ABI, encoding, Profile, resources, and costs are based on the DA/ZK V2.0.13 empirical data; no mock data is used as a substitute. Missing information, unknown history, uncertain illegal activities, old parent anchors, unauthorized use, Reorg, and actual conflicts are strictly distinguished.
 
 ---

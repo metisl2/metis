@@ -27,7 +27,7 @@ func TestOutboxRequestOpening(t *testing.T) {
 		{"disabled", [][]byte{hub}, common.Hash{}, false, true},
 		{"outbox", [][]byte{raw}, domain, true, true},
 		{"with Hub", [][]byte{hub, raw}, domain, true, true},
-		{"unknown family", [][]byte{{0x72, 1}}, domain, false, false},
+		{"unknown family", [][]byte{{0x73, 1}}, domain, false, false},
 		{"wrong order", [][]byte{raw, hub}, domain, false, false},
 		{"duplicate", [][]byte{raw, raw}, domain, false, false},
 		{"empty family", [][]byte{{HubRequestType}, raw}, domain, false, false},

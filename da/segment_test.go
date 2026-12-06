@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -20,16 +21,105 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
+// Isolate the Raw codec budget from STF authentication. The input payloads
+// are compressible so the carrier remains well below its encoded ceiling.
+func TestRawReplayExpandedBudget(t *testing.T) {
+	const heights = 16
+	template := protocol.Record{}
+	inputs, err := template.ReplayInputs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := protocol.SizeSSZ(&inputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Four-byte outer extent, mode and commitment, then for each height a
+	// signature count, four original signatures and the length-prefixed input.
+	padding := MaxBatchBytes - (4 + 1 + 32) - heights*(1+4*len(protocol.NativeSignature{})+4+base)
+	for _, extra := range []int{0, 1} {
+		t.Run(fmt.Sprint(MaxBatchBytes+extra), func(t *testing.T) {
+			var batch batchStream
+			for i := range heights {
+				record := template
+				record.Header.Height, record.Open.Height = uint64(i+1), uint64(i+1)
+				record.Header.ParentID, record.Open.Parent.BlockID = batch.previous, batch.previous
+				size := padding / heights
+				if i == heights-1 {
+					size += padding%heights + extra
+				}
+				record.OriginalInput = make([]byte, size)
+				raw, err := protocol.MarshalSSZ(&record)
+				if err != nil {
+					t.Fatal(err)
+				}
+				value, err := batch.admit(record.Header.Height, raw, protocol.BlockIDDomain{})
+				admitted := value != nil
+				if err != nil || admitted != (i < heights-1 || extra == 0) {
+					t.Fatalf("collector admission at height %d: %t, %v", i+1, admitted, err)
+				}
+				// Encode the rejected record independently to exercise the receiver.
+				if !admitted {
+					inputs, err := record.ReplayInputs()
+					if err != nil {
+						t.Fatal(err)
+					}
+					value, err = protocol.MarshalSSZ(&inputs)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if batch.segment.count > 0 {
+						if err := batch.seal(); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				if _, err := batch.append(value, true); err != nil {
+					t.Fatal(err)
+				}
+				batch.records = append(batch.records, raw)
+			}
+			if batch.segment.count > 0 {
+				if err := batch.seal(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m := BatchManifest{ReplayMode: RawReplay}
+			frame, err := rawFrame(m, batch.stream, batch.records)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := recoverRawFrame(m, frame)
+			if extra == 0 {
+				if err != nil || len(got) != heights || !bytes.Equal(got[heights-1], batch.records[heights-1]) {
+					t.Fatalf("exact expanded budget: %v", err)
+				}
+			} else if err == nil || err.Error() != "batch expanded byte budget exceeded" {
+				t.Fatalf("one byte over expanded budget: %v", err)
+			}
+		})
+	}
+}
+
 // Rebuild the guest input and public values independently from the signed NORMAL vector.
 func TestSegmentOpening(t *testing.T) {
 	record, err := os.ReadFile("../spec/testvectors/normal.ssz")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := protocol.DecodeRecord(record); err != nil {
+	signed, err := protocol.DecodeRecord(record)
+	if err != nil {
 		t.Fatal(err)
 	}
-	raw := append(binary.LittleEndian.AppendUint32(nil, uint32(len(record))), record...)
+	replay, err := signed.ReplayInputs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := protocol.MarshalSSZ(&replay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := append(binary.LittleEndian.AppendUint32(nil, uint32(len(canonical))), canonical...)
 	encoder, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedBestCompression), zstd.WithEncoderConcurrency(1))
 	if err != nil {
 		t.Fatal(err)
@@ -43,6 +133,18 @@ func TestSegmentOpening(t *testing.T) {
 	segment = binary.LittleEndian.AppendUint64(segment, uint64(len(raw)))
 	segment = binary.LittleEndian.AppendUint64(segment, uint64(len(frame)))
 	segment = append(segment, frame...)
+	profile, err := jsonfile.Read[struct{ BlockIDDomain common.Hash }]("../genesis/profile.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, _, err := BuildBatch([][]byte{record}, common.HexToHash("0x04"), protocol.BlockIDDomain(profile.BlockIDDomain))
+	if err != nil {
+		t.Fatal(err)
+	}
+	segment, err = rawFrame(plain, segment, [][]byte{record})
+	if err != nil {
+		t.Fatal(err)
+	}
 	blobs, err := Pack(segment)
 	if err != nil {
 		t.Fatal(err)
@@ -58,14 +160,6 @@ func TestSegmentOpening(t *testing.T) {
 		t.Fatal(err)
 	}
 	public := bytes.Join([][]byte{p.Network[:], p.Settlement[:], p.Batch[:], binary.BigEndian.AppendUint32(nil, p.Index), h[:], binary.BigEndian.AppendUint32(nil, uint32(len(segment))), z[:], y[:], crypto.Keccak256(raw)}, nil)
-	profile, err := jsonfile.Read[struct{ BlockIDDomain common.Hash }]("../genesis/profile.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	plain, _, err := BuildBatch([][]byte{record}, common.HexToHash("0x04"), protocol.BlockIDDomain(profile.BlockIDDomain))
-	if err != nil {
-		t.Fatal(err)
-	}
 	compressed := plain
 	compressed.EncodedLength = uint64(len(segment))
 	compressed.BlobVersionedHashes = []common.Hash{h}
@@ -129,7 +223,7 @@ func TestMaximumRecoveryCarriers(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw := vector.Steps[len(vector.Steps)-1].Record
-	if len(raw) != 1053625 {
+	if len(raw) != 1119049 {
 		t.Fatalf("maximum record: %d", len(raw))
 	}
 	profile, err := jsonfile.Read[struct{ BlockIDDomain common.Hash }]("../genesis/profile.json")
@@ -146,15 +240,27 @@ func TestMaximumRecoveryCarriers(t *testing.T) {
 		codec    uint16
 		blobs    int
 	}{{false, codecNone, 9}, {true, codecZstd, 1}} {
+		signed, err := protocol.DecodeRecord(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		replay, err := signed.ReplayInputs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		encoded, err := protocol.MarshalSSZ(&replay)
+		if err != nil {
+			t.Fatal(err)
+		}
 		var encoder segmentEncoder
-		if err = encoder.append(raw, c.compress); err != nil {
+		if err = encoder.append(encoded, c.compress); err != nil {
 			t.Fatal(err)
 		}
 		sealed, err := encoder.seal(nil)
 		if err != nil || binary.LittleEndian.Uint16(sealed) != c.codec {
 			t.Fatal("codec selection", err)
 		}
-		m, blobs, err := packManifest(base, sealed)
+		m, blobs, err := packManifest(base, sealed, [][]byte{raw})
 		if err != nil || len(blobs) != c.blobs {
 			t.Fatal("blob count", len(blobs), err)
 		}
@@ -176,6 +282,6 @@ func TestMaximumRecoveryCarriers(t *testing.T) {
 		if err != nil || len(rows) != 1 || !bytes.Equal(rows[0], raw) {
 			t.Fatal("recovered maximum record", err)
 		}
-		t.Logf("codec=%d record=%d sealed=%d openings=%d", c.codec, len(raw), len(sealed), len(blobs))
+		t.Logf("codec=%d record=%d segment=%d published=%d openings=%d", c.codec, len(raw), len(sealed), m.EncodedLength, len(blobs))
 	}
 }

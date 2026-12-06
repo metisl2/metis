@@ -27,14 +27,14 @@ import (
 func TestDedicatedRelays(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	auth := consensus.RouteAuthority{Operators: make(map[uint64][33]byte)}
+	auth := consensus.RouteAuthority{Operators: make(map[uint64]protocol.NativePublicKey)}
 	var signers []*rolesigner.Signer
 	for i := range 2 {
 		k, err := ethcrypto.GenerateKey()
 		if err != nil {
 			t.Fatal(err)
 		}
-		auth.Operators[uint64(i)] = [33]byte(ethcrypto.CompressPubkey(&k.PublicKey))
+		auth.Operators[uint64(i)] = protocol.NativePublicKey(testsigner.PublicKey(k))
 		s, err := testsigner.Open(t.TempDir(), k, l1source.Reference{})
 		if err != nil {
 			t.Fatal(err)
@@ -97,7 +97,11 @@ func TestDedicatedRelays(t *testing.T) {
 		}
 	}
 	payload := bytes.Repeat([]byte{23}, 4096)
-	cores[1].HandleDelivery(ctx, func(context.Context, peer.ID, []byte) (<-chan []byte, error) {
+	packet := maximumSelectionPacket()
+	cores[1].ServeSelections(ctx, func(_ context.Context, _ peer.ID, _ protocol.SignedRoute, got *SelectionPacket) (<-chan []byte, error) {
+		if len(got.Record.OtherBids) != len(packet.Record.OtherBids) || got.Record.Body.Recovery.DecisionRecoveryRound != 1 || !bytes.Equal(got.Plan, packet.Plan) {
+			return nil, errors.New("incomplete selection packet")
+		}
 		ready := make(chan []byte, 1)
 		ready <- payload
 		return ready, nil
@@ -108,11 +112,15 @@ func TestDedicatedRelays(t *testing.T) {
 			t.Fatal(err)
 		}
 		var raw []byte
-		now := routeTime()
-		_, err = cores[0].Deliver(ctx, p, g.ID, nil, now+2, func(read func() ([]byte, error)) error {
-			var err error
-			raw, err = read()
-			return err
+		circuit := AuctionCircuit{Host: cores[0], Gateways: []peer.AddrInfo{g}, Target: 1, Route: routes[0]}
+		_, err = circuit.Reveal(ctx, consensus.DirectDelivery{
+			Record: &packet.Record, Plan: packet.Plan, Deadline: routeTime() + 2,
+			Receive: func(read func() ([]byte, error)) error {
+				var err error
+				raw, err = read()
+				return err
+			},
+			RecordExchange: func(*protocol.CircuitWindow, bool) error { return nil },
 		})
 		if err != nil || !bytes.Equal(raw, payload) {
 			t.Fatalf("delivery: %v", err)
@@ -148,7 +156,7 @@ func TestDedicatedRelays(t *testing.T) {
 	if circuit.IsClosed() {
 		t.Fatal("failed witness request closed the active auction circuit")
 	}
-	reduced := consensus.RouteAuthority{Instance: auth.Instance, Operators: map[uint64][33]byte{0: auth.Operators[0]}}
+	reduced := consensus.RouteAuthority{Instance: auth.Instance, Operators: map[uint64]protocol.NativePublicKey{0: auth.Operators[0]}}
 	gateways[1].Update(reduced)
 	if gateways[1].AllowReserve(cores[1].ID(), nil) || gateways[1].AllowConnect(cores[0].ID(), nil, cores[1].ID()) {
 		t.Fatal("revoked peer retains access")

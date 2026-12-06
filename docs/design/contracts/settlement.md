@@ -35,6 +35,8 @@ struct BatchManifest {
     bytes32 settlementProfileId;
     bytes32 sourceProtocolProfileId;
     uint32 daCodecVersion;
+    uint8 replayMode;
+    bytes32 authListCommitment;
     uint64 startHeight;
     uint64 endHeight;
     bytes32 parentBlockID;

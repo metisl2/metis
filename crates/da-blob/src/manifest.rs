@@ -3,13 +3,16 @@ use super::{BLOB_BYTES, CAPACITY, Position, decode_segment};
 use alloy_primitives::{B256, Keccak256, keccak256};
 use alloy_sol_types::{SolValue, sol};
 use anyhow::{Result, anyhow, ensure};
-use metis_protocol::{BlockIDDomain, Hash, HeaderRoot, derive_block_id, normal::ReplayRecord};
+use metis_protocol::{
+    BlockIDDomain, Hash, HeaderRoot, derive_block_id,
+    normal::{NATIVE_SIGNATURE_BYTES, ReplayInputs, ReplayRecord},
+};
 use ssz::{Decode, Encode};
 use tree_hash::TreeHash;
 
 const DEVELOPMENT_CODEC_VERSION: u32 = 1;
 const MAX_RECORD_BYTES: u32 = 2 << 20;
-const MAX_BATCH_BYTES: usize = 16 << 20;
+pub(crate) const MAX_BATCH_BYTES: usize = 16 << 20;
 const MAX_SEGMENT_BYTES: usize = 4 << 20;
 
 /// Identity of an official registration, including its actual ordered transaction hashes.
@@ -33,6 +36,8 @@ sol! {
         bytes32 settlementProfileId;
         bytes32 sourceProtocolProfileId;
         uint32 daCodecVersion;
+        uint8 replayMode;
+        bytes32 authListCommitment;
         uint64 startHeight;
         uint64 endHeight;
         bytes32 parentBlockId;
@@ -48,8 +53,9 @@ impl BatchManifest {
         keccak256((keccak256(b"METIS_BATCH_V1"), self.clone()).abi_encode_params())
     }
 
-    /// Authenticate the manifest against the caller's frozen BatchID. The returned (z,y)
-    /// in manifest order require Ethereum KZG opening verification against the listed hashes.
+    /// Check the frozen manifest and stream the signed records recovered from its Raw payload.
+    /// The caller authenticates stage signatures against each historical parent and verifies
+    /// the returned (z,y) against the Ethereum KZG commitments. Commit results after success.
     pub fn bind_replay(
         &self,
         expected_id: B256,
@@ -57,6 +63,7 @@ impl BatchManifest {
         block_domain: BlockIDDomain,
         blobs: &[[u8; BLOB_BYTES]],
         max_raw_bytes: usize,
+        mut visit: impl FnMut(ReplayRecord) -> Result<()>,
     ) -> Result<Vec<(B256, B256)>> {
         ensure!(
             self.id() == expected_id && self.daCodecVersion == DEVELOPMENT_CODEC_VERSION,
@@ -84,8 +91,26 @@ impl BatchManifest {
             openings.push((bound.point.into(), bound.claim.into()));
             stream.extend(bound.payload);
         }
-        let mut budget = max_raw_bytes.min(MAX_BATCH_BYTES);
-        let mut segments = stream.as_slice();
+        ensure!(
+            stream.len() >= 37 && self.replayMode == 1,
+            "invalid raw batch frame"
+        );
+        let segment_size = u32::from_le_bytes(stream[..4].try_into()?) as usize;
+        let (mut segments, auth) = stream[4..]
+            .split_at_checked(segment_size)
+            .ok_or_else(|| anyhow!("bad segment extent"))?;
+        ensure!(
+            auth.len() >= 33
+                && auth[0] == self.replayMode
+                && auth[1..33] == self.authListCommitment.0,
+            "authentication envelope mismatch"
+        );
+        let mut budget = max_raw_bytes
+            .min(MAX_BATCH_BYTES)
+            .checked_sub(stream.len() - segment_size)
+            .ok_or_else(|| anyhow!("batch raw byte budget exceeded"))?;
+        let mut auth = &auth[33..];
+
         while !segments.is_empty() {
             let header = segments
                 .get(..22)
@@ -106,11 +131,25 @@ impl BatchManifest {
             while !records.is_empty() {
                 let len = u32::from_le_bytes(records[..4].try_into()?);
                 let (bytes, rest) = records[4..].split_at(len as usize);
-                replay.push(bytes)?;
+                let inputs = ReplayInputs::from_ssz_bytes(bytes)
+                    .map_err(|e| anyhow!("invalid replay inputs: {e:?}"))?;
+                ensure!(inputs.as_ssz_bytes() == bytes, "noncanonical replay inputs");
+                let count = replay.push_inputs(&inputs, bytes)?;
+                ensure!(
+                    auth.first() == Some(&count),
+                    "signature count differs from source obligations"
+                );
+                let (material, remaining) = auth[1..]
+                    .split_at_checked(usize::from(count) * NATIVE_SIGNATURE_BYTES)
+                    .ok_or_else(|| anyhow!("short raw signature payload"))?;
+                let (signatures, _) = material.as_chunks::<NATIVE_SIGNATURE_BYTES>();
+                visit(inputs.with_signatures(signatures)?)?;
+                auth = remaining;
                 records = rest;
             }
             segments = tail;
         }
+        ensure!(auth.is_empty(), "trailing authentication data");
         replay.finish()?;
         Ok(openings)
     }
@@ -122,6 +161,7 @@ pub struct ReplayAccumulator<'a> {
     domain: BlockIDDomain,
     digest: B256,
     parent: B256,
+    auth: B256,
     count: u64,
     execution_profile: Option<[u8; 32]>,
     record_domain: B256,
@@ -141,7 +181,15 @@ impl<'a> ReplayAccumulator<'a> {
         initial.update(manifest.endHeight.to_be_bytes());
         initial.update(manifest.parentBlockId);
 
+        let mut auth = Keccak256::new();
+        auth.update(keccak256(b"METIS_AUTH_LIST"));
+        auth.update(manifest.networkInstanceId);
+        auth.update(manifest.sourceProtocolProfileId);
+        auth.update(manifest.startHeight.to_be_bytes());
+        auth.update(manifest.endHeight.to_be_bytes());
+        auth.update(manifest.parentBlockId);
         Ok(Self {
+            auth: auth.finalize(),
             manifest,
             domain,
             digest: initial.finalize(),
@@ -160,6 +208,13 @@ impl<'a> ReplayAccumulator<'a> {
         let r = ReplayRecord::from_ssz_bytes(bytes)
             .map_err(|e| anyhow!("invalid record SSZ: {e:?}"))?;
         ensure!(r.as_ssz_bytes() == bytes, "noncanonical record");
+        let inputs = r.replay_inputs();
+        let raw = inputs.as_ssz_bytes();
+        self.push_inputs(&inputs, &raw)?;
+        Ok(self.digest)
+    }
+
+    fn push_inputs(&mut self, r: &ReplayInputs, inputs: &[u8]) -> Result<u8> {
         let h = &r.header;
         let height = self
             .manifest
@@ -187,13 +242,22 @@ impl<'a> ReplayAccumulator<'a> {
         let mut record = Keccak256::new();
         record.update(self.record_domain);
         record.update(height.to_be_bytes());
-        record.update(len.to_be_bytes());
-        record.update(bytes);
+
+        record.update(u32::try_from(inputs.len())?.to_be_bytes());
+        record.update(inputs);
 
         let mut step = Keccak256::new();
         step.update(self.step_domain);
         step.update(self.digest);
         step.update(record.finalize());
+        let roots = r.auth_roots(self.domain)?;
+        let count = u8::try_from(roots.len())?;
+        let mut auth = Keccak256::new();
+        auth.update(self.auth);
+        auth.update(height.to_be_bytes());
+        auth.update([count]);
+        auth.update(roots.as_flattened());
+        self.auth = auth.finalize();
         self.digest = step.finalize();
         self.execution_profile = Some(h.execution_profile);
         self.parent = B256::from(
@@ -203,13 +267,14 @@ impl<'a> ReplayAccumulator<'a> {
         );
         self.count += 1;
 
-        Ok(self.digest)
+        Ok(count)
     }
 
     pub fn finish(self) -> Result<B256> {
         ensure!(
             self.count == self.manifest.endHeight - self.manifest.startHeight + 1
                 && self.parent == self.manifest.lastBlockId
+                && self.auth == self.manifest.authListCommitment
                 && self.digest == self.manifest.replayCommitment,
             "batch replay commitment or terminal identity mismatch"
         );

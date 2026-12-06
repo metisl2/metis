@@ -46,11 +46,11 @@ fn maximum_funded_prefix() -> Result<()> {
     let gwei = U256::from(1_000_000_000);
     for (raw, first) in [
         (
-            include_str!("../../../spec/testvectors/origin-queue-minbond/3.queue.json"),
+            include_str!("../../../spec/testvectors/origin-queue-minbond/4.queue.json"),
             31u64,
         ),
         (
-            include_str!("../../../spec/testvectors/origin-queue-minbond/5.queue.json"),
+            include_str!("../../../spec/testvectors/origin-queue-minbond/6.queue.json"),
             32u64,
         ),
     ] {

@@ -1,6 +1,6 @@
 # Architecture and Trust Boundaries
 
-[Native Protocol Specification V1.17.4](README.md) / [Design Audit Index](../README.md)
+[Native Protocol Specification V1.17.11](README.md) / [Design Audit Index](../README.md)
 
 Confirm instance identity, the authority of the status for CL and EL, and the authentication boundary for L1 facts entering this chain.
 
@@ -114,9 +114,9 @@ Five specifications collectively define the system: This document covers system 
 
 | Document | Current Document Version | Main definition and document dependencies |
 | --- | --- | --- |
-| [Native Protocol Specification](README.md) | V1.17.4 | Native consensus, execution, funding, roles, bridge, and overall access control; DA/ZK interface corresponds to V2.0.6, P2P documentation to V1.1.6, and Executor to V1.0.5 |
-| [DA and Proof Specification](../da-settlement/README.md) | V2.0.6 | Corresponds to main specification V1.17.4; the only valid DA/ZK-specific definition, independently maintaining Replay, proof, Ethereum historical authority, Settlement, synchronization, and DZ01–DZ13 |
-| [P2P Specification](../network/README.md) | V1.1.6 | Independent maintenance of network architecture, Wire, delivery, synchronization, resource security, and V82–V91; DA/ZK interfaces comply with §1.6.5, §8.2.2, §8.4, and DA/ZK V2.0.6 of this document |
+| [Native Protocol Specification](README.md) | V1.17.11 | Native consensus, execution, funding, roles, bridge, and overall access control; DA/ZK interface corresponds to V2.0.13, P2P documentation to V1.1.6, and Executor to V1.0.5 |
+| [DA and Proof Specification](../da-settlement/README.md) | V2.0.13 | Corresponds to main specification V1.17.11; the only valid DA/ZK-specific definition, independently maintaining Replay, proof, Ethereum historical authority, Settlement, synchronization, and DZ01–DZ13 |
+| [P2P Specification](../network/README.md) | V1.1.6 | Independent maintenance of network architecture, Wire, delivery, synchronization, resource security, and V82–V91; DA/ZK interfaces comply with §1.6.5, §8.2.2, §8.4, and DA/ZK V2.0.13 of this document |
 | [Executor specification](../executor/README.md) | V1.0.5 | Independent maintenance of E→M automatic execution, M→E on-demand execution, permanent Tile/RootRef/authentication materials, Go/TS SDK, TxManager/Signer, persistence and EX01–EX16; inherits §6, DA/ZK §12 and P2P §8.5/§10 |
 | [System Contract Specification](../contracts/README.md) | V1.1.2 | Independently maintain Solidity physical boundaries, typed interfaces, real funds permissions, historical proof layout, contract deployment, and hard forks, SC01–SC16 (only legacy, plus SC17); inherit this document and other specialized interfaces |
 
@@ -268,7 +268,7 @@ The module is delivered in the following eight dimensions: responsibilities, aut
 
 | Dimensions | Implement the contract |
 | --- | --- |
-| Responsibilities | Independent Go DA Tool, Rust Stateless full proof, real recoverable continuous H, L1 Accepted, and specific finality certification; the internal algorithm is defined by DA/ZK V2.0.6; frozen Batch delivery, independent acquisition, prover acceptance, and conditional parent anchor follow DA/ZK §7.3/§9.4. |
+| Responsibilities | Independent Go DA Tool, Rust Stateless full proof, real recoverable continuous H, L1 Accepted, and specific finality certification; the internal algorithm is defined by DA/ZK V2.0.13; frozen Batch delivery, independent acquisition, prover acceptance, and conditional parent anchor follow DA/ZK §7.3/§9.4. |
 | Authoritative Status | L1Settlement is immutable. Publication/Accepted; History Registry is an authenticated checkpoint; Independent Accepted Finality Verifier; No authoritative data in the local cache. |
 | API | §7.7 `PublishDA/ResolveDAInputs/RequestStateProof/AcceptRange/VerifyHistoricalL1Source`; `GetPreparedBatch/GetBlob/ResolvePreparedBatchInputs/AdmitBatch/AuthenticateParentAnchor/CheckSubmissionReadiness`. |
 | State Transition | §7: Complete single batch continuous parent-child StateAnchor; For the same L1Settlement, authorizedDAPublishers and authorizedProvers are checked separately. The real Blob KZG/Replay/complete aggregation Proof is bound and atomically accepted; finally, independent authentication is implemented. |

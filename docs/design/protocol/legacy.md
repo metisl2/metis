@@ -1,6 +1,6 @@
 # Legacy Chain State Migration
 
-[Native Protocol Specification V1.17.4](README.md) / [Design Audit Index](../README.md)
+[Native Protocol Specification V1.17.11](README.md) / [Design Audit Index](../README.md)
 
 Verify the new dual roots, retained identities, and the first block of the new chain against the offline status and asset list.
 

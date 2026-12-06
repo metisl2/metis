@@ -98,7 +98,7 @@ func TestSignedRecoveryNoticeSSZ(t *testing.T) {
 			input.check(t, codec.UnmarshalSSZ(new(protocol.SignedRecoveryNotice), decodeHex(t, input.SSZ)))
 		})
 	}
-	oversized := protocol.SignedRecoveryNotice{OriginalHeightValidatorSignature: make([]byte, 97)}
+	oversized := protocol.SignedRecoveryNotice{OriginalHeightValidatorSignature: make([]byte, len(protocol.NativeSignature{})+1)}
 	if _, err := codec.MarshalSSZ(&oversized); !errors.Is(err, sszutils.ErrListTooBig) {
 		t.Errorf("oversized signature encoding: %v", err)
 	}

@@ -95,7 +95,7 @@ func TestFreshStateRejection(t *testing.T) {
 	if err = image.Install(dest); err != nil {
 		t.Fatal(err)
 	}
-	foreign := freshNetwork(t, writeManifest(t, func(m *Manifest) { m.Instance = common.HexToHash("0x1234") }))
+	foreign := freshNetwork(t, writeManifest(t, func(m *Manifest) { m.Instance = common.HexToHash("0x1234"); signFixtureNetwork(t, m) }))
 	if _, err := Generate(foreign, "../contracts/out"); err != nil {
 		t.Fatal(err)
 	}
@@ -186,8 +186,8 @@ func TestZeroLiquidGenesis(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if image.Commitments.ExecutionStateRoot != common.HexToHash("0x7c31e545608353a81f0ff5a7567c4f4c359cec9077aa483bef752ea124874c4b") {
-		t.Fatal("zero-balance recipient differs from the approved allocation semantics")
+	if image.Commitments.ExecutionStateRoot != common.HexToHash("0xb1091b0d62f40d9065af0a281d792d60336d5dc9bfd5ff97a79ae00836cc13c2") {
+		t.Fatalf("zero-balance recipient differs from the approved allocation semantics: %s", image.Commitments.ExecutionStateRoot)
 	}
 }
 

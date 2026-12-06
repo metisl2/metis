@@ -6,7 +6,59 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+
+	"github.com/metisl2/metis/protocol"
 )
+
+func maximumSelectionPacket() SelectionPacket {
+	rec := protocol.Record{
+		OtherBids: make([]protocol.SignedBid, protocol.MaxSequencers-1),
+		Selection: protocol.Selection{SignedTime: 1},
+		Body: protocol.ResultBody{Recovery: protocol.DecisionRecovery{
+			DecisionRecoveryRound: 1,
+			ActualRecoveryNotice: &protocol.SignedRecoveryNotice{
+				Notice:                           protocol.RecoveryNotice{RecoveryRound: 1},
+				OriginalHeightValidatorSignature: make([]byte, len(protocol.NativeSignature{})),
+			},
+		}},
+	}
+	return SelectionPacket{Record: rec, Plan: make([]byte, 1024)}
+}
+
+func TestMaximumAuctionFrames(t *testing.T) {
+	packet := maximumSelectionPacket()
+	route := protocol.SignedRoute{Record: protocol.RolePeerRecord{Peer: make([]byte, 64)}}
+	snapshot := packet.Record.PublicAuction(packet.Plan)
+	checkAuctionFrame(t, deliveryStream, requestFrame, &selectionRequest{Route: route, Packet: packet})
+	checkAuctionFrame(t, AuctionPublication, requestFrame, &AuctionEnvelope{Route: route, Auction: snapshot})
+	checkAuctionFrame(t, AuctionObject, responseFrame, &snapshot)
+}
+
+func checkAuctionFrame[T selectionRequest | AuctionEnvelope | protocol.PublicAuction](t *testing.T, m method, kind byte, value *T) {
+	t.Helper()
+	t.Run(m.name, func(t *testing.T) {
+		limit := m.requestLimit
+		if kind == responseFrame {
+			limit = m.responseLimit
+		}
+		raw, err := protocol.MarshalSSZ(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wire bytes.Buffer
+		if err = writeFrame(&wire, kind, raw, limit, false); err != nil {
+			t.Fatal(err)
+		}
+		got, err := readFrame(bufio.NewReader(&wire), kind, limit, false)
+		if err != nil || !bytes.Equal(got, raw) {
+			t.Fatalf("auction payload of %d bytes: %v", len(raw), err)
+		}
+		if err = Decode(got, new(T)); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("%d SSZ bytes", len(raw))
+	})
+}
 
 func TestFrameBoundaries(t *testing.T) {
 	var out bytes.Buffer

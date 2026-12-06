@@ -1,6 +1,6 @@
 # Native Protocol Specification
 
-Version V1.17.4 (2026-11-28). Article numbers are sequential within this specification.
+Version V1.17.11 (2026-12-06). Article numbers are sequential within this specification.
 
 The definition of the joint transformation of consensus and execution, role permissions, funding, and cross-component agreements under the native protocol. Production activation is verified based on the applicable Activated Profile and the [independent release access control](verification.md#104-independent-publishing-access-control). [Design audit index](../README.md) / [specification version and responsibilities](../protocol/architecture.md#04-implementation-and-document-boundaries).
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"iter"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethdb"
 
 	"github.com/metisl2/metis/protocol"
@@ -30,40 +31,42 @@ func NewSigningSlot(p protocol.SigningPurpose, height uint64, scope ...uint64) S
 func (s SigningSlot) intentKey() []byte    { return append(bytes.Clone(s.key), intentSuffix) }
 func (s SigningSlot) signatureKey() []byte { return append(bytes.Clone(s.key), signatureSuffix) }
 
-func (s SigningSlot) Reserve(db ethdb.KeyValueStore, body, materials []byte) (bool, error) {
-	intent := binary.LittleEndian.AppendUint64(nil, uint64(len(body)))
+func (s SigningSlot) Reserve(db ethdb.KeyValueStore, requestID common.Hash, body, materials []byte) (bool, error) {
+	intent := binary.LittleEndian.AppendUint64(requestID.Bytes(), uint64(len(body)))
 	intent = append(intent, body...)
-	intent = append(intent, materials...)
+
 	key := s.intentKey()
 	prior, err := readOptional(db, key)
 	if err != nil {
 		return false, err
 	}
 	if prior == nil {
-		return true, putSynced(db, key, intent)
+		return true, putSynced(db, key, append(intent, materials...))
 	}
-	if !bytes.Equal(intent, prior) {
+	// The fixed request ID, length and signing preimage identify the obligation.
+	// Keep the first recovery material, including its original signature sidecars.
+	if !bytes.HasPrefix(prior, intent) {
 		return false, errors.New("conflicting durable signing intent")
 	}
 	return false, db.SyncKeyValue()
 }
 
-func (s SigningSlot) ReadSignature(db ethdb.KeyValueStore) (*[65]byte, error) {
+func (s SigningSlot) ReadSignature(db ethdb.KeyValueStore) (*protocol.NativeSignature, error) {
 	raw, err := readOptional(db, s.signatureKey())
 	if err != nil || raw == nil {
 		return nil, err
 	}
-	if len(raw) != 65 {
+	if len(raw) != len(protocol.NativeSignature{}) {
 		return nil, errors.New("invalid stored signature length")
 	}
 	if err := db.SyncKeyValue(); err != nil {
 		return nil, err
 	}
-	sig := [65]byte(raw)
+	sig := protocol.NativeSignature(raw)
 	return &sig, nil
 }
 
-func (s SigningSlot) StoreSignature(db ethdb.KeyValueStore, sig [65]byte) error {
+func (s SigningSlot) StoreSignature(db ethdb.KeyValueStore, sig protocol.NativeSignature) error {
 	return putSynced(db, s.signatureKey(), sig[:])
 }
 
@@ -72,9 +75,10 @@ func (s SigningSlot) ReadIntent(db ethdb.KeyValueReader) (body, materials []byte
 	if err != nil || raw == nil {
 		return nil, nil, err
 	}
-	if len(raw) < 8 {
+	if len(raw) < common.HashLength+8 {
 		return nil, nil, errors.New("truncated signing intent")
 	}
+	raw = raw[common.HashLength:]
 	size := binary.LittleEndian.Uint64(raw)
 	if size > uint64(len(raw))-8 {
 		return nil, nil, errors.New("truncated sealed object")

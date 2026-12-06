@@ -78,8 +78,8 @@ fn verify_records(manifest: &str, commitments: &str, records: &str) {
             18 => &[32, 8, 8, 8, 8, 8, 8, 8, 8, 1, 1, 20, 20],
             19 => &[8],
             20 => &[8, 8],
-            3 => &[33, 20],
-            4 => &[33, 20, 20, 1, 8],
+            3 => &[32, 20],
+            4 => &[32, 20, 20, 1, 8],
             5 => &[8, 8, 1],
             6 => &[8, 8],
             7 | 15 => &[8; 4],
@@ -89,6 +89,7 @@ fn verify_records(manifest: &str, commitments: &str, records: &str) {
             12 => &[20, 8],
             16 => &[8; 5],
             9 => &[],
+            22 => &[2, 1952],
             _ => panic!("unknown genesis namespace"),
         };
         let value_root = if ns == 9 {
@@ -136,6 +137,15 @@ fn verify_records(manifest: &str, commitments: &str, records: &str) {
         } else {
             assert!(namespaces.remove(&(ns, vec![])));
         }
+    }
+    for role in
+        std::iter::once(&manifest["Validator"]).chain(manifest["Sequencers"].as_array().unwrap())
+    {
+        let id = metis_protocol::native_key_id(
+            network.as_slice().try_into().unwrap(),
+            &bytes(&role["Key"]),
+        );
+        assert!(namespaces.remove(&(22, id.to_vec())));
     }
     if let Some(m) = manifest.get("Migration") {
         for claim in m["Claims"].as_array().unwrap() {

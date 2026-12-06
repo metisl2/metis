@@ -22,7 +22,7 @@ type AuctionCircuit struct {
 	Route    protocol.SignedRoute
 }
 
-func (d AuctionCircuit) Bid(ctx context.Context, o protocol.Open, sig [65]byte, receive func(func() (protocol.SignedBid, error)) error) error {
+func (d AuctionCircuit) Bid(ctx context.Context, o protocol.Open, sig protocol.NativeSignature, receive func(func() (protocol.SignedBid, error)) error) error {
 	ctx, cancel := context.WithDeadline(ctx, time.Unix(int64(o.BidDeadline+1), 0)) // #nosec G115 -- locally signed Open bounds the window
 	defer cancel()
 	body, err := protocol.MarshalSSZ(&protocol.SignedOpen{Open: o, Signature: sig})
@@ -75,11 +75,7 @@ func (d AuctionCircuit) PrepareRecovery(ctx context.Context) error {
 }
 
 func (d AuctionCircuit) Reveal(ctx context.Context, delivery consensus.DirectDelivery) (*protocol.CircuitWindow, error) {
-	body, err := protocol.MarshalSSZ(&SelectionPacket{Record: *delivery.Record, Plan: delivery.Plan})
-	if err != nil {
-		return nil, err
-	}
-	req, err := protocol.MarshalSSZ(&RoleRequest{Route: d.Route, Body: body})
+	req, err := protocol.MarshalSSZ(&selectionRequest{Route: d.Route, Packet: SelectionPacket{Record: *delivery.Record, Plan: delivery.Plan}})
 	if err != nil {
 		return nil, err
 	}
@@ -132,15 +128,11 @@ func (h *Host) ServeBids(ctx context.Context, bid func(context.Context, peer.ID,
 
 func (h *Host) ServeSelections(ctx context.Context, selected func(context.Context, peer.ID, protocol.SignedRoute, *SelectionPacket) (<-chan []byte, error)) {
 	h.HandleDelivery(ctx, func(ctx context.Context, id peer.ID, data []byte) (<-chan []byte, error) {
-		var req RoleRequest
+		var req selectionRequest
 		if err := Decode(data, &req); err != nil {
 			return nil, err
 		}
-		var packet SelectionPacket
-		if err := Decode(req.Body, &packet); err != nil {
-			return nil, err
-		}
-		return selected(ctx, id, req.Route, &packet)
+		return selected(ctx, id, req.Route, &req.Packet)
 	})
 }
 

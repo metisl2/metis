@@ -1,6 +1,6 @@
 # Auctions, Fault Attribution, and Signing Recovery
 
-[Native Protocol Specification V1.17.4](README.md) / [Design Audit Index](../README.md)
+[Native Protocol Specification V1.17.11](README.md) / [Design Audit Index](../README.md)
 
 Trace the unique decision at one height through parent-state eligibility, Selection, the delivery window, and the signing journal.
 
@@ -82,6 +82,17 @@ All three determined results must be based on legal public Open (including `L1Pu
 
 If a fragment is missing and the delivery is incomplete, NO_REVEAL is formed only in the case of a certified Selection, delivery ruling, historical authorization, or before Jail. Additionally, if there are independent objective excess/illegal proofs, INVALID_PAYLOAD may occur. It is not possible to re-encode the intentionally undecodable original text and then assign liability. The illegality that can be penalized must be a bounded InvalidityPredicate registered in the source Profile. If the signing descriptor itself is sufficient to certify a hard excess, only the evidence that can prove this predicate is retained; otherwise, the necessary original illegal bytes are retained. For each enabled predicate, there must be a maximum evidence path that can be published and fully proven. Local resource failures do not constitute a basis for punishment. Unbroadcasted signatures by the Validator, long pauses, and lost receipt records do not automatically impose punishment on the Sequencer. The original deadline remains unchanged; if the current delivery ruling cannot be reliably recovered and there is no result for signing, a new Selection window is explicitly authorized according to §2.9, without overwriting the old time. If the current authorization round has a reliable legal delivery, objective illegality, or NO_REVEAL is assignable, the ruling and actual Notice of the round continue. It is not possible to forgive due to restart or roll back to round=0; the materials from the previous round are reused only under the rules of the current round according to §2.9. A mere local L1 view disagreement or the Sequencer’s own restart does not revoke the signed valid Bid, nor does it automatically postpone or exempt the Reveal responsibility.
 
+#### Invalid KeyReveal
+
+To establish predicate 3, authenticate the public Open, bid set, winning Sequencer signature, Selection and applicable delivery window from the historical parent. Match the complete candidate bytes to the descriptor committed by the winning Bid. A candidate that fails canonical SSZ decoding takes predicate 1. For a canonical candidate, check its KeyReveal list against the parent before checking the quote or executing the candidate to verify its proposed execution hash.
+
+A sequence must increase strictly, lie in the authenticated consumed prefix starting at one, and identify a request whose parent status is PendingKey. For each such request, open its immutable preimage and verify the algorithm, canonical key and PoP encodings, KeyID and request-bound PoP. The first established violation proves predicate 3. Missing or corrupt parent openings, unverifiable signatures, candidate bytes that fail attribution, and local verification failures stop replay without a slash. An empty list satisfies the check and leaves the pending requests intact. A valid reveal may still receive a business rejection during NORMAL execution.
+
+Reject a predicate 3 claim over an empty or fully authenticated KeyReveal list before checking the candidate quote or attempting execution. The authenticated parent execution header anchors the Open's execution time. Checking the claim requires no EL trie nodes, EL code, or candidate execution output. For a repeated reveal of a terminal request, the authenticated parent status establishes the fault even if the original PoP was valid.
+
+Predicate 3 advances consensus height and charges the winning Sequencer the slash frozen by the parent, once per height. The transition inherits the parent execution height, hash and state root and preserves every pending request and deposit. All reveals in the rejected candidate remain unapplied. The next NORMAL settles the pending penalty under §3.5. [Wire and predicate registry](../../../spec/state/key-reveal.json)
+
+
 ### 2.4 Same Height: Slash, Jail, and anti-duplication
 
 INVALID_PAYLOAD: The same liability H is subject to a full penalty Gwei, which is only deducted once. MinBond must be sufficient to cover the maximum liability at the same height; the PendingTreasuryPenalty is reduced proportionally from the valid Bond, while Custody remains unchanged; if the threshold is not met, the system exits according to §4.2. For continuous limit orders, recovery only takes effect when a legitimate native management request for reentry to the next H is made, and it is not an irreversible exit. Subsequent first NORMAL steps result in a full Treasury settlement (§3.5); no additional penalties are applied, and no historical risk reserves are retained.
@@ -96,13 +107,17 @@ Header/Body Authentication network and Profile, type, H/S/E, parent BlockID/pare
 
 ```text
 HeaderRoot = SSZ.hash_tree_root(UnsignedNativeBlockHeader)  // standard SSZ
-BodyRoot   = SSZ.hash_tree_root(NativeBlockBody)             // standard SSZ
+BodyRoot   = SSZ.hash_tree_root(UnsignedNativeBlockBody)             // standard SSZ
 BlockID    = Keccak256(HeaderRoot || BlockIDDomain)
 SignDigest = Keccak256(HeaderRoot || BlockSigningDomain)
 SignedBlock = (UnsignedNativeBlockHeader, NativeBlockBody, ValidatorSignature)
 ```
 
-Header authentication BodyRoot; Body does not contain the signature of this block, while the outer SignedBlock/DA can carry it. An independent fixed 32-byte Domain binds network instances, object categories, purposes, and historical Protocol/Fork/Signature Profile; the domains of Open/Bid/Selection/RecoveryNotice and the acyclic commitments. ObjectRoot is always calculated according to the standard SSZ; the independent ObjectID (including Open/Bid/Selection/RecoveryNotice ID), SignDigest, and custom digests such as HeightContextRef, BuildContextHash, and FrozenRecoveryParametersID are used with Keccak-256 per §9.3.1, based on the respective specification fields, encoding, and domain derivation. The object root and identity digest are not mixed together. The BlockID, signature, and derived ID of the dependency of this block do not reference its own Header/Body or the root of the block state; historical authenticated identities, business IDs, and other explicitly defined state fields still follow their respective authentication standards. The historical phase signature does not include the current BlockID/SignDigest; RecoveryNotice does not contain its own ID/signature or future result ID. Illegal inner layers are stored with the legal outer layer’s bounded original byte commitment. The SSZ object encoding is separate from the SMT hash domain (§1.3.1). The exact bytes and signature algorithm are determined by the machine Profile.
+The validator signs the SSZ header, which commits to the unsigned result body. The body binds the Open root, the ordered BidSet, the selected bid, the Selection and the actual unsigned RecoveryNotice for the final round. The candidate descriptor commits to every byte of the candidate input. Transaction signatures, proof-of-possession messages and invalid bytes consumed by an attribution predicate remain part of the input.
+
+Each stage signs its own domain-separated digest with FIPS 204 ML-DSA-65. Real-time verifiers resolve the validator and each eligible sequencer from the authenticated parent state, including its immutable KeyRecord. They verify Open, every final Bid, Selection, any final RecoveryNotice, and Result. A missing original signature requires retrieval before installation. Repeated references to the winning bid share one verification obligation.
+
+BidID and SelectionID hash the domain and unsigned SSZ root. A different valid signature on the same preimage preserves every stage ID, BodyRoot, BlockID and successor state root. The signer's journal identifies conflicting preimages under the same responsibility and persists the original response before release. Historical proof generation and L1 publication run independently of live production.
 
 ### 2.6 Height Effective, Eligibility Frozen, and Resource Restrictions
 

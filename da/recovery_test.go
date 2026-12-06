@@ -61,6 +61,8 @@ func TestRecoverSharedSegment(t *testing.T) {
 		mutate func(*BatchManifest)
 	}{
 		{"parent", func(m *BatchManifest) { m.ParentBlockID[0] ^= 1 }},
+		{"mode", func(m *BatchManifest) { m.ReplayMode = ProvenReplay }},
+		{"ordered obligations", func(m *BatchManifest) { m.AuthListCommitment[0] ^= 1 }},
 		{"tail", func(m *BatchManifest) { m.LastBlockID[0] ^= 1 }},
 		{"range", func(m *BatchManifest) { m.EndHeight++ }},
 		{"carrier", func(m *BatchManifest) { m.BlobVersionedHashes = []common.Hash{{1}} }},
@@ -77,6 +79,24 @@ func TestRecoverSharedSegment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	sidecar := 4 + int(binary.LittleEndian.Uint32(stream))
+	for _, tc := range []struct {
+		name   string
+		mutate func([]byte) []byte
+	}{
+		{"wrong envelope mode", func(b []byte) []byte { b[sidecar] = ProvenReplay; return b }},
+		{"wrong list commitment", func(b []byte) []byte { b[sidecar+1] ^= 1; return b }},
+		{"missing obligation", func(b []byte) []byte { b[sidecar+1+common.HashLength]--; return b }},
+		{"truncated signature", func(b []byte) []byte { return b[:len(b)-1] }},
+		{"trailing envelope byte", func(b []byte) []byte { return append(b, 0) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := recoverRawFrame(v.Manifest, tc.mutate(bytes.Clone(stream))); err == nil {
+				t.Fatal("accepted invalid authentication envelope")
+			}
+		})
+	}
+	stream = stream[4 : 4+binary.LittleEndian.Uint32(stream)]
 	for _, tc := range []struct {
 		name   string
 		change func([]byte) []byte
@@ -90,7 +110,7 @@ func TestRecoverSharedSegment(t *testing.T) {
 		{"extra record", func(s []byte) []byte { binary.LittleEndian.PutUint32(s[2:], 2); return s }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := decodeSegments(tc.change(bytes.Clone(stream))); err == nil {
+			if _, err := decodeSegments(tc.change(bytes.Clone(stream)), MaxBatchBytes); err == nil {
 				t.Fatal("accepted bad framing")
 			}
 		})
@@ -601,7 +621,20 @@ func TestCompressedHistorySoftEstimate(t *testing.T) {
 		if len(v) == 0 {
 			t.Fatal(i)
 		}
-		_, e := b.append(v, true)
+		r, err := protocol.DecodeRecord(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inputs, err := r.ReplayInputs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		canonical, err := protocol.MarshalSSZ(&inputs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.records = append(b.records, canonical)
+		_, e := b.append(canonical, true)
 		if e != nil {
 			t.Fatal(e)
 		}

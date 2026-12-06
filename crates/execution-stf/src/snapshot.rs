@@ -35,6 +35,7 @@ fn finalized_snapshot_normal() -> anyhow::Result<()> {
         projection: None,
         origin_storage_root: None,
         withdrawals: &[],
+        key_reveal_bytes: &[],
         deposit_outcomes: &[],
         penalty_gwei: manifest["Economics"]["SlashGwei"].as_u64().unwrap(),
     };

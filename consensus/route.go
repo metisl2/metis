@@ -6,7 +6,6 @@ import (
 	"errors"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
@@ -22,7 +21,7 @@ type RouteAuthority struct {
 	ConsensusGenesis, ExecutionGenesis common.Hash
 	Instance                           common.Hash
 	Head                               protocol.Head
-	Operators                          map[uint64][33]byte
+	Operators                          map[uint64]protocol.NativePublicKey
 }
 
 // RouteAuthority derives live transport rights from the installed member state.
@@ -31,7 +30,7 @@ func (n Round) RouteAuthority(halted bool) RouteAuthority {
 	if halted {
 		return a
 	}
-	a.Operators = map[uint64][33]byte{0: n.Native.ValidatorKey}
+	a.Operators = map[uint64]protocol.NativePublicKey{0: n.Native.ValidatorKey}
 	for index, m := range n.Native.Members {
 		if m.Permission && !m.Exiting && !m.Exited {
 			a.Operators[index] = m.Key
@@ -68,8 +67,7 @@ func (a RouteAuthority) VerifyRoute(s protocol.SignedRoute, peer []byte, now uin
 	if err != nil {
 		return err
 	}
-	pub, err := crypto.SigToPub(d[:], s.Signature[:])
-	if err != nil || !bytes.Equal(crypto.CompressPubkey(pub), s.Record.Operator[:]) || !crypto.VerifySignature(s.Record.Operator[:], d[:], s.Signature[:64]) {
+	if err = protocol.VerifyNativeDigest(d[:], s.Signature[:], s.Record.Operator[:]); err != nil {
 		return errors.New("invalid role routing signature")
 	}
 	return nil
@@ -78,7 +76,7 @@ func (a RouteAuthority) VerifyRoute(s protocol.SignedRoute, peer []byte, now uin
 var ErrRouteSignerUnauthorized = errors.New("route signer differs from authorized operator")
 
 func (a RouteAuthority) Sign(ctx context.Context, s *rolesigner.Signer, index uint64, peer []byte, now uint64) (protocol.SignedRoute, error) {
-	key := [33]byte(s.PublicKey())
+	key := protocol.NativePublicKey(s.PublicKey())
 	if permitted, ok := a.Operators[index]; !ok || permitted != key {
 		return protocol.SignedRoute{}, ErrRouteSignerUnauthorized
 	}
@@ -88,7 +86,7 @@ func (a RouteAuthority) Sign(ctx context.Context, s *rolesigner.Signer, index ui
 // SignPeerRecord binds a transport identity for presentation to a receiver.
 // Historical publication is authorized against the receiver's installed parent.
 func SignPeerRecord(ctx context.Context, s *rolesigner.Signer, instance common.Hash, index uint64, peer []byte, now uint64) (protocol.SignedRoute, error) {
-	r := protocol.RolePeerRecord{Instance: instance, Role: protocol.RouteRole(index), Index: index, Operator: [33]byte(s.PublicKey()), SignatureProfile: roleSignatureProfile, Peer: bytes.Clone(peer), Issued: now, Expires: now + protocol.RouteLifetimeSeconds}
+	r := protocol.RolePeerRecord{Instance: instance, Role: protocol.RouteRole(index), Index: index, Operator: protocol.NativePublicKey(s.PublicKey()), SignatureProfile: roleSignatureProfile, Peer: bytes.Clone(peer), Issued: now, Expires: now + protocol.RouteLifetimeSeconds}
 	if len(peer) == 0 || len(peer) > maxRolePeerBytes || r.Expires <= now {
 		return protocol.SignedRoute{}, errors.New("invalid peer record")
 	}
@@ -96,31 +94,14 @@ func SignPeerRecord(ctx context.Context, s *rolesigner.Signer, instance common.H
 }
 
 // VerifyRecoveryRequest checks the historical parties to the installed decision.
-func VerifyRecoveryRequest(r *protocol.Record, req protocol.RecoveryRequest, peer []byte, now uint64) error {
-	selected, err := r.SignedSelection().SelectionID()
+func (a RouteAuthority) VerifyRecoveryRequest(r *protocol.Record, req protocol.RecoveryRequest, peer []byte, now uint64) error {
+	selected, err := r.Selection.SelectionID()
 	if err != nil || req.Selection != selected || req.Auction != r.Selection.AuctionID {
 		return errors.New("different historical responsibility")
 	}
 	index := req.Route.Record.Index
-	var historical protocol.SignDigest
-	var sig [65]byte
-	switch index {
-	case 0:
-		historical, err = protocol.SigningDigest(protocol.OpenSigning, &r.Open)
-		sig = r.OpenSignature
-	case r.Bid.SequencerIndex:
-		historical, err = protocol.SigningDigest(protocol.BidSigning, &r.Bid)
-		sig = r.BidSignature
-	default:
+	if index != 0 && index != r.Bid.SequencerIndex {
 		return errors.New("not a party to this selection")
 	}
-	if err != nil {
-		return err
-	}
-	key, err := crypto.SigToPub(historical[:], sig[:])
-	if err != nil {
-		return err
-	}
-	a := RouteAuthority{Instance: r.Open.Instance, Operators: map[uint64][33]byte{index: [33]byte(crypto.CompressPubkey(key))}}
 	return a.VerifyRoute(req.Route, peer, now)
 }

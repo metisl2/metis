@@ -81,6 +81,10 @@ func (s *BidState) RestoreLedger(rows []LedgerLeaf, finalized ConsensusStateRoot
 			}
 			changes = append(changes, change{path: row.Path, kind: Kind(row.Namespace), value: &v})
 			continue
+		case KeyRecordNamespace:
+			root, err = ledgerValueRoot[protocol.KeyRecord](row.Data)
+		case PendingKeyNamespace:
+			root, err = ledgerValueRoot[[protocol.HubItemBytes]byte](row.Data)
 		case RequestRecordNamespace:
 			root, err = ledgerValueRoot[RequestRecord](row.Data)
 		case HeapNodeNamespace:
@@ -110,11 +114,13 @@ func (s *BidState) RestoreLedger(rows []LedgerLeaf, finalized ConsensusStateRoot
 // checkSnapshotPayments verifies that each unpaid request has exactly one place
 // in the queue or maturity heap, with its funds still reserved for payment.
 func (s *BidState) checkSnapshotPayments(rows []LedgerLeaf) error {
-	var requests, queued, heaped uint64
+	var requests, queued, heaped, keyRequests uint64
 	for _, row := range rows {
 		switch row.Namespace {
 		case RequestRecordNamespace:
 			requests++
+		case PendingKeyNamespace:
+			keyRequests++
 		case PaymentItemNamespace:
 			queued++
 		case HeapNodeNamespace:
@@ -134,6 +140,12 @@ func (s *BidState) checkSnapshotPayments(rows []LedgerLeaf) error {
 			return errors.New("missing snapshot request")
 		}
 		switch r.Status {
+		case PendingKey:
+			pending, err := s.PendingKeyRequest(seq)
+			if err != nil || keyRequests == 0 || !pending.KeyRequest() || pending.Sequence != seq || pending.Kind != r.Kind || pending.KeyID == ([32]byte{}) {
+				return errors.New("invalid pending key snapshot")
+			}
+			keyRequests--
 		case Rejected, Accepted:
 		case Paid:
 			paid++
@@ -143,7 +155,7 @@ func (s *BidState) checkSnapshotPayments(rows []LedgerLeaf) error {
 			return errors.New("invalid snapshot request status")
 		}
 	}
-	if paid != meta.Head {
+	if keyRequests != 0 || paid != meta.Head {
 		return errors.New("snapshot payment totals mismatch")
 	}
 	if err := s.checkReservedBalances(pending, rows); err != nil {

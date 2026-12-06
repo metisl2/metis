@@ -22,6 +22,6 @@ func main() {
 
 func nodeCommand() *cobra.Command {
 	root := &cobra.Command{Use: "metis-node", Short: "Operate nodes and development networks and manage Genesis data"}
-	root.AddCommand(runCommand(), statusCommand(), pruneCommand(), snapshotCommand(), genesisCommand(), devnetCommand(), versionCommand())
+	root.AddCommand(nativeKeyCommand(), runCommand(), statusCommand(), pruneCommand(), snapshotCommand(), genesisCommand(), devnetCommand(), versionCommand())
 	return root
 }

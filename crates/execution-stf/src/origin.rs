@@ -145,8 +145,8 @@ mod tests {
     #[test]
     fn eviction_with_max_requests_and_minbond() -> Result<()> {
         for raw in [
-            include_str!("../../../spec/testvectors/origin-queue-minbond/3.origin.json"),
-            include_str!("../../../spec/testvectors/origin-queue-minbond/5.origin.json"),
+            include_str!("../../../spec/testvectors/origin-queue-minbond/4.origin.json"),
+            include_str!("../../../spec/testvectors/origin-queue-minbond/6.origin.json"),
         ] {
             let sample: OriginInterval = serde_json::from_str(raw)?;
             let p = sample.public;

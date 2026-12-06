@@ -48,7 +48,7 @@ func New(records Records, chain execution.Chain, history Backend, native *state.
 
 func (v *View) ExecutionChain() execution.Chain { return v.Chain }
 func (v *View) EstimateOpen(parent *types.Header, root common.Hash, now uint64) (protocol.Open, error) {
-	return consensus.Open(v.head, v.image, parent, root, max(now, v.head.Time), protocol.FirstAttempt)
+	return consensus.Open(v.head, v.native.ValidatorKey, v.image, parent, root, max(now, v.head.Time), protocol.FirstAttempt)
 }
 
 func (v *View) EstimateContext() execution.NormalContext {

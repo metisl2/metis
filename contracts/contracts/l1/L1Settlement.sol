@@ -224,8 +224,9 @@ contract L1Settlement is Ownable2StepUpgradeable {
             if (total == 0) {
                 if (
                     m.networkInstanceId != network || m.settlementProfileId != settlementProfile
-                        || !matchesSourceRange(m) || m.daCodecVersion != CODEC_VERSION || m.startHeight == 0
-                        || m.endHeight < m.startHeight || m.encodedLength == 0 || m.encodedLength > MAX_BATCH_BYTES
+                        || !matchesSourceRange(m) || m.daCodecVersion != CODEC_VERSION || m.replayMode != 1
+                        || m.authListCommitment == bytes32(0) || m.startHeight == 0 || m.endHeight < m.startHeight
+                        || m.encodedLength == 0 || m.encodedLength > MAX_BATCH_BYTES
                         || m.blobVersionedHashes.length != 1 + (uint256(m.encodedLength) - 1) / BLOB_CAPACITY
                 ) revert InvalidManifest();
                 for (uint256 i; i < m.blobVersionedHashes.length; ++i) {

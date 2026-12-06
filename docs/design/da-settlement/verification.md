@@ -1,6 +1,6 @@
 # Profiles, Interfaces, and Joint Acceptance
 
-[DA, Proof and Settlement Specification V2.0.6](README.md) / [Design Audit Index](../README.md)
+[DA, Proof and Settlement Specification V2.0.13](README.md) / [Design Audit Index](../README.md)
 
 Check resource limits, proof delivery, and production gates by DZ ID.
 
@@ -129,7 +129,7 @@ The following are the current machine specifications and validation tasks that m
 | B08 | Complete resource envelope: Maximum valid H and Batch, actual Gas for L1, continuous throughput, applicable streaming acceptance upper bound/NONE reservation, hard limits and soft capacity estimates/exact sealing policies, independent waiting and in-transit backlog policies, actual DA/Guest costs for Zstd/NONE, and incremental compression benchmarks; resources and stress measurements for download/decryption/throttling/in-transit tasks and proofing windows | DZ12/13 |
 ## Appendix C. Main Specification Interface Mapping
 
-The target system is defined by the Main Specification V1.17.4, this document V2.0.6, P2P V1.1.6, and Executor V1.0.5. For P2P's independent History Witness for acquisition/authentication adaptation, joint Replay Import, archive, and Snapshot, please refer to P2P §5.5, §8.4, and §9.
+The target system is defined by the Main Specification V1.17.11, this document V2.0.13, P2P V1.1.6, and Executor V1.0.5. For P2P's independent History Witness for acquisition/authentication adaptation, joint Replay Import, archive, and Snapshot, please refer to P2P §5.5, §8.4, and §9.
 
 | Main Specification Clause | Specifications corresponding to this article |
 |---|---|

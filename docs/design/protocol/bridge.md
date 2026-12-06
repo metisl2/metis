@@ -1,6 +1,6 @@
 # Cross-Chain Messages and Fund Consumption
 
-[Native Protocol Specification V1.17.4](README.md) / [Design Audit Index](../README.md)
+[Native Protocol Specification V1.17.11](README.md) / [Design Audit Index](../README.md)
 
 Mutually exclusive states for tracking source messages, authentication root, target consumption, and refunds.
 

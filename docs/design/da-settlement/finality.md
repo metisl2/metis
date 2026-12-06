@@ -1,6 +1,6 @@
 # Settlement, Finality, and Recovery
 
-[DA, Proof and Settlement Specification V2.0.6](README.md) / [Design Audit Index](../README.md)
+[DA, Proof and Settlement Specification V2.0.13](README.md) / [Design Audit Index](../README.md)
 
 Trace finality from specific Accepted records, node labels, and double-root recovery.
 

@@ -1,6 +1,6 @@
 # Roles, Genesis, and Upgrades
 
-[Native Protocol Specification V1.17.4](README.md) / [Design Audit Index](../README.md)
+[Native Protocol Specification V1.17.11](README.md) / [Design Audit Index](../README.md)
 
 Determine the authorizer, roles, and effective version based on the initial commitment or historical parent state.
 
@@ -34,9 +34,24 @@ For Pauser, it can only pause predefined normal deliveries or normal deliveries.
 
 #### 5.2.1 Native State and Permissions
 
-The only valid Validator type is `ValidatorConfig`, which includes OperatorKey and a non-zero RewardBeneficiary, and requires a necessary PoP for appointment/key modification checks. The Hub Owner specifies a fully valid configuration through atomic management requests (including future reward addresses); it is prohibited to leave it empty, without a Validator entity Owner, application/approval process, or integer entity ID. The old Key of H signs acceptance for H, and the new Key is signed after the complete parent history is verified in H+1. The Validator Bid uses the RewardBeneficiary frozen at the time of actual generation as the debt key, and only this address can receive its own historical rewards from the Hub (§4.6); new Validators or Hub Owners cannot collect them.
+The role leaf stores a KeyID. The KeyRecord at that ID binds the ML-DSA-65 algorithm and complete public key. Compute KeyID with the network instance, algorithm identifier, public key and the independent key-ID domain. Genesis authenticates each role binding with a proof of possession over its own registration context. A create, appointment or rotation checks both the authority over the requested change and a proof from the new key. The atomic successor contains both the key and the binding. At the height of a rotation, all auction signatures still use the parent binding.
 
-Sequencer is a permanent and monotonic identifier `SequencerIndex` (allocated from positive integers, with 0 reserved, unused, or reverted). The identity configuration includes a non-zero Owner, OperatorKey/required PoP, non-zero RewardBeneficiary, Permission, and the actual Genesis entity H creation process (set to 0); PendingOwner and the nomination request sequence number are recorded separately; ActiveBond, EverBondQualified, Jail, SlashRestriction, and ExitStatus are verified individually. Coinbase is a standard EVM payment address determined by the candidate, not a registered field, and P2P PeerID does not replace the signature identity.
+### Two-stage key activation
+
+For ML-DSA-65, the consensus KeyID is Keccak-256 of the ASCII domain `METIS_KEY_ID` right-padded to 32 bytes with zeros, the 32-byte network instance, the little-endian uint16 algorithm ID (1), and the 1,952-byte public key. Genesis, the EVM request and the native role binding use this same identifier.
+
+1. For a new binding, the applicant submits the KeyID to RequestHub, or to DepositEscrow for a funded creation. Consensus consumes the ordered Hub prefix at a NORMAL height and records the immutable request and KeyID under its sequence. An authorized request for that binding enters PendingKey (status 5). Its deposit stays Pending and its role retains the current key. Missing material has no timeout and does not block later Hub sequences.
+2. After admission, the operator reads the sequence and pending KeyID with `metis_getRequest`. It signs Keccak-256 of the 32-byte zero-padded ASCII domain `METIS_OPERATOR_POP`, network instance, 20-byte Hub address, little-endian uint64 sequence and KeyID. It sends `metis_submitKeyPreimage` to a Sequencer with one hex-encoded SSZ KeyReveal. The SSZ fields are sequence (uint64), algorithm (uint16), public key (ByteList[8192]) and PoP (ByteList[65536]). The fixed section occupies 18 bytes and ends with two little-endian uint32 offsets. Algorithm 1 requires exactly 1,952 public-key bytes and 3,309 signature bytes. Unknown algorithms are ineligible for activation. Future algorithms define canonical key and PoP encodings and their verification rules within these bounds. Delivery may be repeated to another Sequencer or after a restart.
+3. A later NORMAL candidate may include up to 16 reveals for requests pending in its parent, ordered by strictly increasing sequence. The Validator checks the KeyID and signature independently. Every reveal must authenticate before the candidate can install. Consensus processes reveals before the new Hub prefix, rechecks role eligibility and ownership, and consumes each pending record exactly once. A successful creation allocates its index and releases the deposit to native custody. A terminal business rejection of a funded request enables the recorded refund. The successor role signs from the following common height.
+
+The execution header commits to the same ordered reveals as EIP-7685 family `0x72`, containing a standalone SSZ list with one offset per variable-length reveal. An empty list omits the family. The complete candidate, including transactions and all reveals, is subject to the 1 MiB input budget. The winning input retained in DA provides the exact bytes for replay. Consensus-only results preserve pending requests and escrow.
+
+An omitted reveal leaves the request PendingKey and its deposit in escrow. The receiving Sequencer rejects an invalid off-chain submission at intake. A later NORMAL can still carry a valid reveal for the pending sequence. Once the request reaches a terminal status, including Accepted or Rejected, reusing its reveal in a winning candidate proves invalidity from the authenticated parent status. [Predicate 3 and its evidence](consensus.md#invalid-keyreveal)
+
+
+The Hub Owner appoints the sole Validator by specifying the successor KeyID and a nonzero reward beneficiary. When consensus consumes the Hub item, it compares the requested KeyID to the current working Validator binding after this candidate’s reveals. A matching KeyID changes only the beneficiary. The request becomes Accepted immediately and needs no further PoP. A different KeyID enters PendingKey even if its KeyRecord already exists. Each pending request still requires its own sequence-bound proof. The existing Validator signs the installing height. The successor signs at H+1 after verifying the parent. Only the historical reward beneficiary can claim its earnings.
+
+Each Sequencer has a permanent, increasing positive `SequencerIndex`. Its role binds the owner, KeyID, reward beneficiary, permission and creation height. Genesis members have creation height zero. Pending ownership, nomination sequence, bond, qualification, jail, slash restriction and exit status are separately authenticated. The candidate supplies its EVM coinbase. The P2P PeerID identifies the transport peer.
 
 ```text
 BondQualified = ActiveBondGwei >= frozenMinBondGwei

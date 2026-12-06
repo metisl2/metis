@@ -28,14 +28,14 @@ const (
 	challengeBytes         = 16
 )
 
-var deliveryStream = method{"selection", controlLimit, candidateLimit, false, true}
+var deliveryStream = method{"selection", auctionSnapshotLimit, candidateLimit, false, true}
 
 // The handler authenticates the entire selection before acknowledging readiness.
 // A candidate can become available at any point on the live authorization.
 func (h *Host) HandleDelivery(ctx context.Context, authorize func(context.Context, peer.ID, []byte) (<-chan []byte, error)) {
 	h.handleStream(ctx, deliveryStream, func(ctx context.Context, s network.Stream) error {
 		r := bufio.NewReader(s)
-		raw, err := readScopedFrame(r, requestFrame, controlLimit, false, s.Scope())
+		raw, err := readScopedFrame(r, requestFrame, deliveryStream.requestLimit, false, s.Scope())
 		if err != nil {
 			return err
 		}
@@ -148,7 +148,7 @@ func (h *Host) Deliver(ctx context.Context, to, via peer.ID, req []byte, deadlin
 	}
 	sent := time.Now()
 	evidence := protocol.CircuitWindow{Gateway: []byte(via), Winner: []byte(to), SentNanos: uint64(sent.UnixNano())}
-	if err = writeFrame(stream, requestFrame, req, controlLimit, false); err != nil {
+	if err = writeFrame(stream, requestFrame, req, deliveryStream.requestLimit, false); err != nil {
 		return nil, err
 	}
 	reader := bufio.NewReader(stream)

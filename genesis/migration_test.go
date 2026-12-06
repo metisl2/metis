@@ -87,6 +87,7 @@ func TestFinalizedMigration(t *testing.T) {
 	}
 	m.ExecutionGenesisHeight = 41
 	m.Instance = crypto.Keccak256Hash([]byte("M9 controlled network"))
+	signFixtureNetwork(t, &m)
 	route := BridgeProxy{Proxy: BridgeDeployment{common.HexToAddress("0x1234"), common.HexToHash("0x1111")}, Implementation: BridgeDeployment{common.HexToAddress("0x5678"), common.HexToHash("0x2222")}}
 	authority, err := jsonfile.Read[l1source.Authority](authorityPath)
 	if err != nil {

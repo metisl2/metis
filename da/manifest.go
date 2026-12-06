@@ -21,6 +21,8 @@ type BatchManifest struct {
 	SettlementProfileID     common.Hash   `abi:"settlementProfileId" json:"settlementProfileId"`
 	SourceProtocolProfileID common.Hash   `abi:"sourceProtocolProfileId" json:"sourceProtocolProfileId"`
 	DACodecVersion          uint32        `abi:"daCodecVersion" json:"daCodecVersion"`
+	ReplayMode              uint8         `abi:"replayMode" json:"replayMode"`
+	AuthListCommitment      common.Hash   `abi:"authListCommitment" json:"authListCommitment"`
 	StartHeight             uint64        `abi:"startHeight" json:"startHeight"`
 	EndHeight               uint64        `abi:"endHeight" json:"endHeight"`
 	ParentBlockID           common.Hash   `abi:"parentBlockId" json:"parentBlockId"`
@@ -40,7 +42,7 @@ var (
 	manifestArguments = func() abi.Arguments {
 		fields := []abi.ArgumentMarshaling{
 			{Name: "networkInstanceId", Type: "bytes32"}, {Name: "settlementProfileId", Type: "bytes32"}, {Name: "sourceProtocolProfileId", Type: "bytes32"},
-			{Name: "daCodecVersion", Type: "uint32"}, {Name: "startHeight", Type: "uint64"}, {Name: "endHeight", Type: "uint64"},
+			{Name: "daCodecVersion", Type: "uint32"}, {Name: "replayMode", Type: "uint8"}, {Name: "authListCommitment", Type: "bytes32"}, {Name: "startHeight", Type: "uint64"}, {Name: "endHeight", Type: "uint64"},
 			{Name: "parentBlockId", Type: "bytes32"}, {Name: "lastBlockId", Type: "bytes32"}, {Name: "replayCommitment", Type: "bytes32"},
 			{Name: "encodedLength", Type: "uint64"}, {Name: "blobVersionedHashes", Type: "bytes32[]"},
 		}
@@ -76,9 +78,21 @@ func BuildBatch(records [][]byte, settlement common.Hash, domain protocol.BlockI
 		if len(stream)+singleRecordPrefix+len(raw) > MaxBatchBytes {
 			return BatchManifest{}, nil, errors.New("batch exceeds encoded size limit")
 		}
-		stream = appendRecordSegment(stream, raw)
+		r, err := protocol.DecodeRecord(raw)
+		if err != nil {
+			return BatchManifest{}, nil, err
+		}
+		inputs, err := r.ReplayInputs()
+		if err != nil {
+			return BatchManifest{}, nil, err
+		}
+		encoded, err := protocol.MarshalSSZ(&inputs)
+		if err != nil {
+			return BatchManifest{}, nil, err
+		}
+		stream = appendRecordSegment(stream, encoded)
 	}
-	return packManifest(m, stream)
+	return packManifest(m, stream, records)
 }
 
 func replayManifest(records [][]byte, settlement common.Hash, domain protocol.BlockIDDomain) (BatchManifest, error) {
@@ -104,16 +118,22 @@ func replayManifest(records [][]byte, settlement common.Hash, domain protocol.Bl
 				DACodecVersion: DevelopmentCodecVersion, StartHeight: h.Height, EndHeight: h.Height + span,
 				ParentBlockID: h.ParentID, LastBlockID: h.ParentID,
 			}
+			m.ReplayMode = RawReplay
+			m.AuthListCommitment = m.initialAuthCommitment()
 			m.ReplayCommitment = crypto.Keccak256Hash(initDomain[:], h.Instance[:], binary.BigEndian.AppendUint64(nil, m.StartHeight), binary.BigEndian.AppendUint64(nil, m.EndHeight), h.ParentID[:])
 		}
-		if err := m.appendRecord(r, raw, m.StartHeight+uint64(i), executionProfile, domain); err != nil {
+		if err := m.appendRecord(r, m.StartHeight+uint64(i), executionProfile, domain); err != nil {
 			return BatchManifest{}, err
 		}
 	}
 	return m, nil
 }
 
-func packManifest(m BatchManifest, stream []byte) (BatchManifest, []kzg4844.Blob, error) {
+func packManifest(m BatchManifest, segments []byte, records [][]byte) (BatchManifest, []kzg4844.Blob, error) {
+	stream, err := rawFrame(m, segments, records)
+	if err != nil {
+		return BatchManifest{}, nil, err
+	}
 	blobs, err := Pack(stream)
 	if err != nil {
 		return BatchManifest{}, nil, err
@@ -130,7 +150,7 @@ func packManifest(m BatchManifest, stream []byte) (BatchManifest, []kzg4844.Blob
 }
 
 // appendRecord advances both commitments after validating the next canonical record.
-func (m *BatchManifest) appendRecord(r *protocol.Record, raw []byte, height uint64, executionProfile common.Hash, domain protocol.BlockIDDomain) error {
+func (m *BatchManifest) appendRecord(r *protocol.Record, height uint64, executionProfile common.Hash, domain protocol.BlockIDDomain) error {
 	h := r.Header
 	if h.Height != height || h.ParentID != m.LastBlockID || h.Instance != m.NetworkInstanceID || h.ProtocolProfile != m.SourceProtocolProfileID {
 		return errors.New("discontinuous batch history or profile")
@@ -142,6 +162,18 @@ func (m *BatchManifest) appendRecord(r *protocol.Record, raw []byte, height uint
 		return err
 	}
 	root, err := protocol.HashTreeRoot(&h)
+	if err != nil {
+		return err
+	}
+	inputs, err := r.ReplayInputs()
+	if err != nil {
+		return err
+	}
+	m.AuthListCommitment, err = appendAuthHeight(m.AuthListCommitment, &inputs, domain)
+	if err != nil {
+		return err
+	}
+	raw, err := protocol.MarshalSSZ(&inputs)
 	if err != nil {
 		return err
 	}
@@ -181,7 +213,7 @@ func RecoverBatch(m BatchManifest, blobs []kzg4844.Blob, domain protocol.BlockID
 	if err != nil {
 		return nil, err
 	}
-	records, err := decodeSegments(stream)
+	records, err := recoverRawFrame(m, stream)
 	if err != nil {
 		return nil, err
 	}
@@ -189,7 +221,7 @@ func RecoverBatch(m BatchManifest, blobs []kzg4844.Blob, domain protocol.BlockID
 	if err != nil {
 		return nil, err
 	}
-	if got.NetworkInstanceID != m.NetworkInstanceID || got.SourceProtocolProfileID != m.SourceProtocolProfileID || got.StartHeight != m.StartHeight || got.EndHeight != m.EndHeight || got.ParentBlockID != m.ParentBlockID || got.LastBlockID != m.LastBlockID || got.ReplayCommitment != m.ReplayCommitment {
+	if got.AuthListCommitment != m.AuthListCommitment || got.NetworkInstanceID != m.NetworkInstanceID || got.SourceProtocolProfileID != m.SourceProtocolProfileID || got.StartHeight != m.StartHeight || got.EndHeight != m.EndHeight || got.ParentBlockID != m.ParentBlockID || got.LastBlockID != m.LastBlockID || got.ReplayCommitment != m.ReplayCommitment {
 		return nil, errors.New("manifest differs from recovered history")
 	}
 	return records, nil

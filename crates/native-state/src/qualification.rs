@@ -189,11 +189,11 @@ mod tests {
     fn qualification_with_full_origin_and_queue() -> Result<()> {
         for (raw, writes) in [
             (
-                include_str!("../../../spec/testvectors/origin-queue-minbond/3.minbond.json"),
+                include_str!("../../../spec/testvectors/origin-queue-minbond/4.minbond.json"),
                 (14, 0),
             ),
             (
-                include_str!("../../../spec/testvectors/origin-queue-minbond/5.minbond.json"),
+                include_str!("../../../spec/testvectors/origin-queue-minbond/6.minbond.json"),
                 (0, 14),
             ),
         ] {
@@ -209,13 +209,13 @@ mod tests {
     fn all_permanent_members_are_authenticated() -> Result<()> {
         for (raw, public, counts) in [
             (
-                include_str!("../../../spec/testvectors/minbond-interval/4.json"),
-                include_str!("../../../spec/testvectors/minbond-interval/4.public.json"),
+                include_str!("../../../spec/testvectors/minbond-interval/5.json"),
+                include_str!("../../../spec/testvectors/minbond-interval/5.public.json"),
                 (14, 0),
             ),
             (
-                include_str!("../../../spec/testvectors/minbond-interval/6.json"),
-                include_str!("../../../spec/testvectors/minbond-interval/6.public.json"),
+                include_str!("../../../spec/testvectors/minbond-interval/7.json"),
+                include_str!("../../../spec/testvectors/minbond-interval/7.public.json"),
                 (0, 14),
             ),
         ] {

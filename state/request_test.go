@@ -16,7 +16,7 @@ func TestDelayedTopUpUsesEnqueueHeight(t *testing.T) {
 		next := BidState{Tree: *New(protocol.NetworkInstanceID{}), Members: map[uint64]Member{3: m}}
 		next.Custody.BondGwei = m.ActiveGwei
 		r := protocol.HubRequest{Kind: protocol.TopUp, Entity: 3, GweiAmount: 2, EnqueuedHeight: tc.height}
-		ok, err := next.applyRequest(RequestContext{Parent: &parent, Height: 6}, r, &RequestRecord{}, false)
+		ok, err := next.applyRequest(RequestContext{Parent: &parent, Height: 6}, r, &RequestRecord{}, false, protocol.NativePublicKey{})
 		wantBalance := m.ActiveGwei
 		if tc.want {
 			wantBalance += r.GweiAmount
@@ -51,7 +51,7 @@ func TestRestoreSequencerDuringExit(t *testing.T) {
 		m := Member{SlashRestricted: true, Exiting: exiting, ActiveGwei: 10}
 		parent := BidState{Members: map[uint64]Member{1: m}}
 		next := BidState{Tree: *New(protocol.NetworkInstanceID{}), Members: map[uint64]Member{1: m}}
-		ok, err := next.applyRequest(RequestContext{Parent: &parent}, protocol.HubRequest{Kind: protocol.RestoreSequencer, Entity: 1}, &RequestRecord{}, false)
+		ok, err := next.applyRequest(RequestContext{Parent: &parent}, protocol.HubRequest{Kind: protocol.RestoreSequencer, Entity: 1}, &RequestRecord{}, false, protocol.NativePublicKey{})
 		got := next.Members[1]
 		if err != nil || ok == exiting || got.SlashRestricted != exiting || got.Exiting != exiting {
 			t.Fatalf("exiting=%t restored=%t discipline=%+v error=%v", exiting, ok, got.Discipline, err)

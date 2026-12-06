@@ -1,6 +1,7 @@
 package devnet
 
 import (
+	"crypto/mldsa"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -9,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+
+	rolesigner "github.com/metisl2/metis/signer"
 
 	"github.com/ethereum/go-ethereum/accounts/keystore"
 	"github.com/ethereum/go-ethereum/common"
@@ -81,7 +84,11 @@ func developmentOperator(dir string, index byte) error {
 	if err != nil {
 		return err
 	}
-	cfg := noderun.OperatorConfig{PublicKey: crypto.CompressPubkey(&op.PublicKey), KeystoreDirectory: "keystore", PasswordFile: "operator.password"}
+	native, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), crypto.FromECDSA(op))
+	if err != nil {
+		return err
+	}
+	cfg := noderun.OperatorConfig{PublicKey: native.PublicKey().Bytes(), Coinbase: crypto.PubkeyToAddress(op.PublicKey), KeyFile: "operator.key", PasswordFile: "operator.password"}
 	passwordPath := filepath.Join(dir, cfg.PasswordFile)
 	password, err := signing.ReadPasswordFile(passwordPath)
 	if errors.Is(err, os.ErrNotExist) {
@@ -95,11 +102,8 @@ func developmentOperator(dir string, index byte) error {
 	if err != nil {
 		return err
 	}
-	ks := keystore.NewKeyStore(filepath.Join(dir, cfg.KeystoreDirectory), keystore.LightScryptN, keystore.LightScryptP)
-	if !ks.HasAddress(crypto.PubkeyToAddress(op.PublicKey)) {
-		if _, err := ks.ImportECDSA(op, password); err != nil {
-			return err
-		}
+	if err = rolesigner.SaveKey(filepath.Join(dir, cfg.KeyFile), password, native, keystore.LightScryptN); err != nil {
+		return err
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {

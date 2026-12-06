@@ -100,7 +100,7 @@ contract FundedRequestTest is Test {
         vm.expectRevert(bytes(""));
         hub.enqueueDeposit(RequestKind.TopUp, 1, address(this), address(this), 1);
         vm.expectRevert(bytes(""));
-        hub.enqueueCreation(address(this), address(this), 1, address(this), new bytes(33), new bytes(65));
+        hub.enqueueCreation(address(this), address(this), 1, address(this), keccak256("key commitment"));
         assertEq(hub.allocated(), 0);
     }
 
@@ -114,7 +114,7 @@ contract FundedRequestTest is Test {
                 if (k == 0) {
                     escrow.deposit{value: amount}(RequestKind.TopUp, 1, address(this));
                 } else {
-                    escrow.createSequencer{value: amount}(address(this), address(this), new bytes(33), new bytes(65));
+                    escrow.createSequencer{value: amount}(address(this), address(this), keccak256("key commitment"));
                 }
                 assertEq(hub.allocated(), before + (valid ? 1 : 0));
                 assertEq(address(escrow).balance, balance + (valid ? amount : 0));

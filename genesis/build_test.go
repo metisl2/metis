@@ -17,6 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/testsigner"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/state"
 )
@@ -167,12 +168,39 @@ func TestGenesisWithoutAuthorizedExecutor(t *testing.T) {
 	image(t, writeManifest(t, func(m *Manifest) { m.Operator = common.Address{} }))
 }
 
-func TestRejectGenesisInputs(t *testing.T) {
-	badKey := make([]byte, 33)
-	_, keyErr := crypto.DecompressPubkey(badKey)
-	if keyErr == nil {
-		t.Fatal("test key must be invalid")
+// Each role proof binds the network, index, owner and beneficiary.
+func signFixtureRole(t *testing.T, instance common.Hash, index uint64, owner common.Address, role *Role) {
+	t.Helper()
+	for seed := byte(1); seed <= 16; seed++ {
+		k, err := crypto.ToECDSA(common.LeftPadBytes([]byte{seed}, 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := testsigner.Key{Private: k}
+		pub := key.PublicKey()
+		if !bytes.Equal(pub[:], role.Key) {
+			continue
+		}
+		digest := protocol.GenesisProofDigest(protocol.NetworkInstanceID(instance), index, owner, role.Beneficiary, pub)
+		pop, err := key.SignDigest(t.Context(), digest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		role.ProofOfPossession = pop[:]
+		return
 	}
+	t.Fatal("missing fixture key")
+}
+func signFixtureNetwork(t *testing.T, m *Manifest) {
+	t.Helper()
+	signFixtureRole(t, m.Instance, 0, common.Address{}, &m.Validator)
+	for i := range m.Sequencers {
+		member := &m.Sequencers[i]
+		signFixtureRole(t, m.Instance, uint64(i+1), member.Owner, &member.Role)
+	}
+}
+func TestRejectGenesisInputs(t *testing.T) {
+	badKey := make([]byte, len(protocol.NativePublicKey{})-1)
 	for _, tc := range []struct {
 		name, want string
 		edit       func(*Manifest)
@@ -182,9 +210,12 @@ func TestRejectGenesisInputs(t *testing.T) {
 		{"jail duration outside profile", "genesis duration outside profile range", func(m *Manifest) { m.Economics.JailSeconds = state.MaxDurationSeconds + 1 }},
 		{"principal delay outside profile", "genesis duration outside profile range", func(m *Manifest) { m.Economics.WithdrawalDelaySeconds = state.MaxDurationSeconds + 1 }},
 		{"no positive bid", "no positive eligible bid", func(m *Manifest) { m.MaxBidGwei = 0 }},
-		{"invalid validator", keyErr.Error(), func(m *Manifest) { m.Validator.Key = badKey }},
-		{"invalid second sequencer key", keyErr.Error(), func(m *Manifest) { m.Sequencers[1].Key = badKey }},
-		{"duplicate sequencer key", "invalid sequencer identity", func(m *Manifest) { m.Sequencers[1].Key = m.Sequencers[0].Key }},
+		{"invalid validator", "invalid genesis ML-DSA-65 public key size", func(m *Manifest) { m.Validator.Key = badKey }},
+		{"invalid second sequencer key", "invalid genesis ML-DSA-65 public key size", func(m *Manifest) { m.Sequencers[1].Key = badKey }},
+		{"duplicate sequencer key", "invalid sequencer identity", func(m *Manifest) {
+			m.Sequencers[1].Key = m.Sequencers[0].Key
+			signFixtureRole(t, m.Instance, 2, m.Sequencers[1].Owner, &m.Sequencers[1].Role)
+		}},
 		{"missing executor owner", "missing genesis role", func(m *Manifest) { m.ExecutorOwner = common.Address{} }},
 		{"double counted bond", "native supply mismatch", func(m *Manifest) { m.SupplyGwei += m.Sequencers[0].BondGwei }},
 	} {

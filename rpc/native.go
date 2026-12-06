@@ -141,6 +141,7 @@ func heightOrLatest(node InstalledView, height *hexutil.Uint64) uint64 {
 }
 
 type Request struct {
+	PendingKeyID                                     *common.Hash `json:"pendingKeyId,omitempty"`
 	Head                                             protocol.Head
 	ID                                               common.Hash
 	Sequence, Entity, AmountGwei, MatureAt, EnqueueE hexutil.Uint64
@@ -160,7 +161,16 @@ func (a *nativeAPI) GetRequest(ctx context.Context, sequence hexutil.Uint64, hei
 	if !ok {
 		return nil, native.Tree.Err()
 	}
-	return &Request{Head: head, ID: r.ID, Sequence: sequence, Entity: hexutil.Uint64(r.Entity), AmountGwei: hexutil.Uint64(r.Amount), MatureAt: hexutil.Uint64(r.MatureAt), EnqueueE: hexutil.Uint64(r.EnqueueE),
+	var pendingID *common.Hash
+	if r.Status == state.PendingKey {
+		pending, err := native.PendingKeyRequest(uint64(sequence))
+		if err != nil {
+			return nil, err
+		}
+		id := common.Hash(pending.KeyID)
+		pendingID = &id
+	}
+	return &Request{PendingKeyID: pendingID, Head: head, ID: r.ID, Sequence: sequence, Entity: hexutil.Uint64(r.Entity), AmountGwei: hexutil.Uint64(r.Amount), MatureAt: hexutil.Uint64(r.MatureAt), EnqueueE: hexutil.Uint64(r.EnqueueE),
 		AcceptedHeight: hexutil.Uint64(r.AcceptedHeight), AcceptedTime: hexutil.Uint64(r.AcceptedTime), QueuePosition: hexutil.Uint64(r.QueuePosition), Kind: hexutil.Uint64(r.Kind), Status: hexutil.Uint64(r.Status), Applicant: common.Address(r.Applicant), Recipient: common.Address(r.Recipient)}, nil
 }
 

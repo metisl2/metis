@@ -1,15 +1,28 @@
 package protocol
 
 import (
-	"bytes"
+	"crypto/mldsa"
 	"errors"
 	"fmt"
-	"math/big"
-
-	"github.com/ethereum/go-ethereum/crypto"
 )
 
 var ErrInvalidSignatureValues = errors.New("invalid signature values")
+
+type NativePublicKey [mldsa.MLDSA65PublicKeySize]byte
+type NativeSignature [mldsa.MLDSA65SignatureSize]byte
+
+// The signed message is the domain-separated 32-byte protocol digest. Pure
+// ML-DSA uses the empty FIPS 204 context for this source signature profile.
+func VerifyNativeDigest(digest, signature, key []byte) error {
+	pub, err := mldsa.NewPublicKey(mldsa.MLDSA65(), key)
+	if err != nil {
+		return err
+	}
+	if err = mldsa.Verify(pub, digest, signature, nil); err != nil {
+		return errors.Join(ErrInvalidSignatureValues, err)
+	}
+	return nil
+}
 
 type SigningPurpose uint8
 
@@ -41,20 +54,13 @@ func SigningDigest[T any](p SigningPurpose, value *T) (SignDigest, error) {
 	return DeriveSignDigest(HeaderRoot(r), BlockSigningDomain(objectDomain(p.String()))), nil
 }
 
-func VerifySignature[T any](p SigningPurpose, value *T, sig [65]byte, key []byte) error {
+func VerifySignature[T any](p SigningPurpose, value *T, sig NativeSignature, key []byte) error {
 	d, err := SigningDigest(p, value)
 	if err != nil {
 		return err
 	}
-	if !crypto.ValidateSignatureValues(sig[64], new(big.Int).SetBytes(sig[:32]), new(big.Int).SetBytes(sig[32:64]), true) {
-		return ErrInvalidSignatureValues
-	}
-	pub, err := crypto.SigToPub(d[:], sig[:])
-	if err != nil {
-		return err
-	}
-	if !bytes.Equal(crypto.CompressPubkey(pub), key) {
-		return fmt.Errorf("wrong signer for %s", p.String())
+	if err := VerifyNativeDigest(d[:], sig[:], key); err != nil {
+		return fmt.Errorf("%s: %w", p, ErrInvalidSignatureValues)
 	}
 	return nil
 }

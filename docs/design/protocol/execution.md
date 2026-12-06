@@ -1,6 +1,6 @@
 # Execution, System Calls, and Fees
 
-[Native Protocol Specification V1.17.4](README.md) / [Design Audit Index](../README.md)
+[Native Protocol Specification V1.17.11](README.md) / [Design Audit Index](../README.md)
 
 Verify the pre-execution and replay according to the NORMAL dependency order. Note that the check fees are derived from the parent state, and the EndBlock request is consumed only once.
 
@@ -248,9 +248,9 @@ This is the unique business timing shared by Sequencer pre-execution, Validator/
 | 1. Freeze | Deriving from the parent state: native parameters, native identity and beneficiary addresses, parent L1Anchor, DAGasPrice, parent RewardPool, Bid, parent FIFO maximum payment prefix; frozen T_exec, candidate transaction/coinbase, original value of CandidateInput.prevRandao, public L1PublicationPlan | prevRandao is obtained from candidate inputs, not derived from parent states or the public Open; the new Anchor of the current L1PublicationPlan only follows CL; it is derived and applies a common height transformation in an isolated CL, with the parent state remaining unchanged |
 | 2. BeginBlock + Tx | Per §5.6.2, perform all due but unapplied EL hard fork conversions; complete operations before enabling standard blocks; the L1Origin comparison uses the parent Anchor projection, and the setter is called only once due to the change; the Treasury receives full settlement for the parent penalty; execute transactions and DA deductions according to the standard procedure, with each BaseFeePart settled into Treasury as per §3.3 | User has read-only access to the parent source; EL business roles/rates take effect in the actual call order; subsequent transactions can see previous BaseFee credits; E→M MPT/IMT applies only to genuine regular transactions; system resources are independent |
 | 3. Withdrawals | In the standard payment phase, Phase 1 parent FIFO prefix, actual EIP-4895, with corresponding CL claims/Custody | No payment is made for new team member items section. |
-| 4. EndBlock export | True Hub specification dequeue, independent Outbox checkpoint; merge applicable standard requests | Get real EIP-7685 data/commitment; does not consume transaction gas |
+| 4. EndBlock export | Export the Hub prefix, applicable Outbox checkpoint and the candidate’s ordered KeyReveal list | Get real EIP-7685 data/commitment; does not consume transaction gas |
 | 5. Economics + Maturity | This candidate quote simulates the Winning Bid deduction ratio and fixed rewards based on the parent pool; the parent Heap uses frozen T_exec as a common FIFO mechanism | Prior to the new claim in this section; recharges in this section do not provide Bid/Reward. |
-| 6. Consume | CL Consumption based on Hub global sequence number/REJECTED, records new benefits and native configuration for the next H; authentic Outbox checkpoint | Unauthorized native new identities; team authorization for management roles is separate from entity consumption authorization; new earnings and zero-wait principal are allocated in consumption order |
+| 6. Consume | Resolve authenticated reveals against parent pending requests, then consume the new Hub prefix in sequence and authenticate the Outbox checkpoint | Unauthorized native new identities; team authorization for management roles is separate from entity consumption authorization; new earnings and zero-wait principal are allocated in consumption order |
 | 7. SyncFunds | For accepted payments, verify the real Escrow SubBalance for each request; for rejected payments, record the unique refund rights; synchronize results according to the same numbering. | The credit is temporarily recorded during consumption, and the actual deduction does not result in duplicate credit; atomic conservation |
 | 8. Publish + FinalizeCandidate | Release verified L1Anchor UPDATE/INHERIT; verify common eligibility conversion, sequential subsequent native configuration, and actual funds; verify that EL L1Origin equals the parent Anchor projection; lock down CL/EL, Withdrawal/requests_hash/execution hash | L1Origin is only written under the BeginBlock condition; the new Anchor uses the earliest NORMAL application; all rollbacks are applied for candidates that have not been submitted. |
 
@@ -265,10 +265,10 @@ ApplyParentL1OriginIfChanged(workEL, ProjectL1Origin(ctx.parentL1Anchor))
 SettleAllParentPenalties(workCL, workEL)
 ExecuteStandardTransactionsWithDA(workEL, ctx.txs, ctx.daFeeContext) // per-tx BaseFee settlement: §3.3
 PayParentFIFOUsingEIP4895(workCL, workEL, ctx.frozenPayments)
-requests = ExecuteActualEndBlockExports(workEL, ctx.systemBudgets)
+requests = EncodeExecutionRequests(ExportHubAndOutbox(workEL, ctx.systemBudgets), candidateInput.keyReveals)
 SimulateCandidateBidAndFixedReward(workCL, ctx.candidateEconomics) // §3.1
 EnqueueMatureParentPrincipal(workCL, ctx.parentHeap, ctx.T_exec, ctx.maturityBudget)
-results = ConsumeHubPrefixAndCheckpoint(workCL, requests, ctx)
+results = ResolveParentKeyRevealsThenConsumeHubPrefix(workCL, requests, ctx)
 DebitAcceptedDepositsAndSyncResults(workCL, workEL, results, ctx)
 PublishOrInheritL1Anchor(workCL, ctx.verifiedPublicationPlan)
 VerifySuccessorNativeConfigAndFunds(workCL, ctx, results)
@@ -283,7 +283,7 @@ The `FinalizeCandidate` step only generates replayable `CandidateTransition` obj
 
 #### 3.12.4 Encoding, Header Commitments, and Cross-layer Delivery
 
-EIP-7685 Standard envelope/type sorting/empty data/requests_hash remain unchanged. The new type in Metis does not conflict with Ethereum standard values; the Ethereum Validator service is not enabled automatically, and end-to-end processing must be defined independently via the Profile. Unknown/ inactive types are rejected. The actual enabled standard output shares a unique commitment with Metis, but does not occupy a Hub sequence number or budget. The checkpoint remains non-empty output.
+Family `0x70` carries the exported Hub prefix, `0x71` the enabled Outbox checkpoint and `0x72` the SSZ list of KeyReveals from the winning candidate. Omit empty families and hash the remaining families in ascending type order according to EIP-7685. [KeyReveal encoding](../../../spec/state/key-reveal.json) The new type in Metis does not conflict with Ethereum standard values; the Ethereum Validator service is not enabled automatically, and end-to-end processing must be defined independently via the Profile. Unknown/ inactive types are rejected. The actual enabled standard output shares a unique commitment with Metis, but does not occupy a Hub sequence number or budget. The checkpoint remains non-empty output.
 
 ```text
 Actual execution result: Metis request_data

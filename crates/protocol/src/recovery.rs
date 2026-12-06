@@ -2,7 +2,7 @@ use ssz_derive::{Decode, Encode};
 use tree_hash_derive::TreeHash;
 
 /// Unsigned §2.9.2 container in the development SSZ schema.
-#[derive(Debug, Default, PartialEq, Eq, Encode, Decode, TreeHash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Encode, Decode, TreeHash)]
 #[cfg_attr(test, derive(serde::Deserialize), serde(rename_all = "PascalCase"))]
 pub struct RecoveryNotice {
     pub network_instance_id: [u8; 32],

@@ -53,17 +53,16 @@ contract L2DepositEscrow is ReentrancyGuardTransient, SystemAccess {
     /// @notice Escrow a positive whole number of Gwei as the initial bond and request creation of a sequencer.
     /// @param refund Nonzero address entitled to any refund.
     /// @param beneficiary Address designated to receive sequencer rewards.
-    /// @param operator Compressed 33-byte operator public key.
-    /// @param pop 65-byte proof of possession submitted for consensus verification.
+    /// @param keyID Network-scoped native consensus KeyID.
     /// @return sequence Hub sequence used to resolve this deposit or claim its refund.
-    function createSequencer(address refund, address beneficiary, bytes calldata operator, bytes calldata pop)
+    function createSequencer(address refund, address beneficiary, bytes32 keyID)
         external
         payable
         returns (uint64 sequence)
     {
         require(refund != address(0) && msg.value > 0 && msg.value % 1 gwei == 0);
         uint64 amount = SafeCast.toUint64(msg.value / 1 gwei);
-        sequence = HUB.enqueueCreation(msg.sender, refund, amount, beneficiary, operator, pop);
+        sequence = HUB.enqueueCreation(msg.sender, refund, amount, beneficiary, keyID);
         deposits[sequence] = Deposit(msg.sender, refund, amount, Status.Pending);
     }
 

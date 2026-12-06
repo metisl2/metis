@@ -27,17 +27,32 @@ const (
 	PaymentItemNamespace   uint16 = 19
 	HeapNodeNamespace      uint16 = 20
 	OutboxNamespace        uint16 = 21
+	KeyRecordNamespace     uint16 = 22
+	PendingKeyNamespace    uint16 = 23
 	MaxPendingPrincipal           = 1<<31 - 1 // Fixed bound for consensus heap indexes across architectures.
 	PaymentLimit                  = 16
 	MaturityLimit                 = 16
 )
 
 type Identity struct {
-	Key                [33]byte
+	Key                protocol.NativePublicKey
 	Owner, Beneficiary Address
 	Permission         bool
 	CreationHeight     uint64
 }
+
+// SequencerRole is the SMT value. The witness supplies the referenced public key.
+type SequencerRole struct {
+	KeyID              protocol.Hash
+	Owner, Beneficiary Address
+	Permission         bool
+	CreationHeight     uint64
+}
+
+func (m Identity) Role(id protocol.Hash) SequencerRole {
+	return SequencerRole{id, m.Owner, m.Beneficiary, m.Permission, m.CreationHeight}
+}
+
 type Nomination struct {
 	Nominee         Address
 	RequestSequence uint64
@@ -57,7 +72,7 @@ func (s *BidState) CommitOutbox(box protocol.OutboxCheckpoint) error {
 }
 
 type ValidatorRole struct {
-	Key         [33]byte
+	KeyID       protocol.Hash
 	Beneficiary Address
 }
 type RequestRecord struct {
@@ -73,6 +88,7 @@ const (
 	Accepted
 	Reserved
 	Paid
+	PendingKey
 )
 
 type PaymentMeta struct{ Head, Tail, NextIndex uint64 }
@@ -162,9 +178,29 @@ func putValue[T any](tree *Tree, ns uint16, key []byte, value *T) error {
 }
 func indexKey(i uint64) []byte { return binary.LittleEndian.AppendUint64(nil, i) }
 
+func (s *BidState) commitKey(key protocol.NativePublicKey) (protocol.Hash, error) {
+	id := key.ID(s.Tree.network)
+	record := key.Record()
+	root, err := nativeCodec.HashTreeRoot(&record)
+	if err != nil {
+		return id, err
+	}
+	data, err := nativeCodec.MarshalSSZ(&record)
+	if err != nil {
+		return id, err
+	}
+	_, err = s.Tree.PutLedgerValue(KeyRecordNamespace, id[:], root, data)
+	return id, err
+}
+
 func (s *BidState) putMember(index uint64, m Member) error {
 	k := indexKey(index)
-	if err := putValue(&s.Tree, IdentityNamespace, k, &m.Identity); err != nil {
+	id, err := s.commitKey(m.Key)
+	if err != nil {
+		return err
+	}
+	role := m.Role(id)
+	if err := putValue(&s.Tree, IdentityNamespace, k, &role); err != nil {
 		return err
 	}
 	if err := putValue(&s.Tree, NominationNamespace, k, &m.Nomination); err != nil {
@@ -209,7 +245,11 @@ func (s *BidState) qualifyMembers() error {
 }
 
 func (s *BidState) commitConfig() error {
-	role := ValidatorRole{s.ValidatorKey, s.Validator}
+	id, err := s.commitKey(s.ValidatorKey)
+	if err != nil {
+		return err
+	}
+	role := ValidatorRole{id, s.Validator}
 	if err := putValue(&s.Tree, ValidatorNamespace, nil, &role); err != nil {
 		return err
 	}

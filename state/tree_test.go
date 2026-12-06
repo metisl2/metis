@@ -356,7 +356,7 @@ func TestFrontierCanonicalBounds(t *testing.T) {
 		{"tail bit", "invalid native frontier", func(f *Frontier) { f.Bitmap[len(f.Bitmap)-1] |= 0x80 }},
 		{"unused helper", "invalid native frontier", func(f *Frontier) { f.Helpers = append(f.Helpers, make([]byte, 32)...) }},
 		{"leaf budget", "native frontier exceeds leaf budget", func(f *Frontier) { f.Leaves = make([]OpenedLeaf, 4097) }},
-		{"preimage budget", "native frontier exceeds preimage budget", func(f *Frontier) { f.Leaves[0].Data = make([]byte, maxOpenedValueBytes+1) }},
+		{"preimage budget", "native frontier exceeds preimage budget", func(f *Frontier) { f.Leaves[0].Data = make([]byte, MaxOpenedValueBytes+1) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := proof()

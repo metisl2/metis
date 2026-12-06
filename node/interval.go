@@ -22,6 +22,7 @@ func (n *Node) ReplayOriginTransition(ctx context.Context, b storage.ReplayBundl
 
 func (n *Node) ReplayQueueTransition(ctx context.Context, b storage.ReplayBundle) (*execution.QueueInterval, error) {
 	return replayInterval(ctx, n, b, func(i normalInterval) (*execution.QueueInterval, error) {
+		i.frozen.KeyReveals = i.input.KeyReveals
 		if _, err := n.round().BeginNormal(&i.frozen, i.header, *i.header.SlotNumber, i.winner, i.input.BidGwei); err != nil {
 			return nil, err
 		}

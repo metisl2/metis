@@ -3,6 +3,8 @@ package node
 import (
 	"bytes"
 	"context"
+	"crypto/mldsa"
+	"crypto/rand"
 	"errors"
 	"testing"
 
@@ -10,6 +12,7 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/testgenesis"
+	"github.com/metisl2/metis/internal/testsigner"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
@@ -39,14 +42,14 @@ func TestIndependentBidFailure(t *testing.T) {
 	parent := n.Head()
 	clock := testClock(parent.Time)
 	var invalidChecks int
-	invalidRaise := consensus.Offer{Index: 1, Submit: func(ctx context.Context, o protocol.Open, sig [65]byte) (protocol.SignedBid, error) {
+	invalidRaise := consensus.Offer{Index: 1, Submit: func(ctx context.Context, o protocol.Open, sig protocol.NativeSignature) (protocol.SignedBid, error) {
 		r := protocol.Record{Open: o, OpenSignature: sig}
 		if err := n.auction().SignBid(ctx, &clock, s1, &r, 1, protocol.Input{BidGwei: 60}); err != nil {
 			t.Fatal(err)
 		}
 		packet := protocol.SignedBid{Bid: r.Bid, Signature: r.BidSignature, Descriptor: r.Descriptor}
 		packet.Signature[64] ^= 1
-		if err := n.round().ValidateEntry(&o, r.Bid.AuctionID, packet); err == nil || err.Error() != "wrong signer for "+protocol.BidSigning.String() {
+		if err := n.round().ValidateEntry(&o, r.Bid.AuctionID, packet); err == nil || err.Error() != protocol.BidSigning.String()+": invalid signature values" {
 			t.Fatalf("invalid higher quote: %v", err)
 		}
 		invalidChecks++
@@ -224,12 +227,45 @@ func TestSignedHistoryHalt(t *testing.T) {
 	if err = n.Import(t.Context(), a); err != nil {
 		t.Fatal(err)
 	}
+	// FIPS 204 permits a second signature on the identical signing message.
+	alternate, err := protocol.DecodeRecord(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := protocol.SigningDigest(protocol.BidSigning, &alternate.Bid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), crypto.FromECDSA(fixtureFor(s).key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	signature, err := key.Sign(rand.Reader, digest[:], nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alternate.BidSignature = protocol.NativeSignature(signature)
+	alternateWire, err := protocol.MarshalSSZ(alternate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Import(t.Context(), alternateWire); err != nil {
+		t.Fatal("alternate valid signature", err)
+	}
+	alternate.BidSignature[0] ^= 1
+	alternateWire, err = protocol.MarshalSSZ(alternate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Import(t.Context(), alternateWire); !errors.Is(err, protocol.ErrInvalidSignatureValues) {
+		t.Fatal("invalid replacement signature", err)
+	}
 	forged := append([]byte(nil), b...)
 	r, err := protocol.DecodeRecord(forged)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.Signature = [65]byte{}
+	r.Signature = protocol.NativeSignature{}
 	forged, err = protocol.MarshalSSZ(r)
 	if err != nil {
 		t.Fatal(err)
@@ -247,11 +283,11 @@ func TestSignedHistoryHalt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sig, err := crypto.Sign(d[:], fixtureFor(v2).key)
+	sig, err := testsigner.Sign(d[:], fixtureFor(v2).key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.Signature = [65]byte(sig)
+	r.Signature = protocol.NativeSignature(sig)
 	b, err = protocol.MarshalSSZ(r)
 	if err != nil {
 		t.Fatal(err)

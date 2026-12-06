@@ -4,10 +4,11 @@ use alloy_eips::eip4895::Withdrawal;
 use ssz::{Decode, Encode};
 use ssz_derive::{Decode, Encode};
 
-const REQUEST: u16 = 18;
+pub(super) const REQUEST: u16 = 18;
 const PAYMENT: u16 = 19;
 const HEAP: u16 = 20;
 pub(super) const RESERVED: u8 = 3;
+pub(super) const PENDING_KEY: u8 = 5;
 #[derive(Clone, TreeHash, Encode, Decode)]
 pub(super) struct Record {
     pub id: Root,
@@ -30,7 +31,7 @@ struct Maturity {
     sequence: u64,
 }
 impl NativeParent<'_> {
-    fn item<T: Decode + TreeHash>(&self, ns: u16, index: u64) -> Result<T> {
+    pub(super) fn item<T: Decode + TreeHash>(&self, ns: u16, index: u64) -> Result<T> {
         self.frontier
             .read(path(self.network, ns, &index.to_le_bytes()), ns, |raw| {
                 let v = T::from_ssz_bytes(raw).map_err(|_| "invalid native ledger SSZ")?;
@@ -40,7 +41,7 @@ impl NativeParent<'_> {
             .map_err(anyhow::Error::msg)?
             .context("missing native ledger item")
     }
-    fn store<T: Encode + TreeHash>(&mut self, ns: u16, index: u64, v: &T) -> Result<()> {
+    pub(super) fn store<T: Encode + TreeHash>(&mut self, ns: u16, index: u64, v: &T) -> Result<()> {
         self.frontier
             .store(
                 path(self.network, ns, &index.to_le_bytes()),
@@ -50,7 +51,7 @@ impl NativeParent<'_> {
             )
             .map_err(anyhow::Error::msg)
     }
-    fn delete(&mut self, ns: u16, index: u64) -> Result<()> {
+    pub(super) fn delete(&mut self, ns: u16, index: u64) -> Result<()> {
         self.frontier
             .write(path(self.network, ns, &index.to_le_bytes()), ns, None)
             .map_err(anyhow::Error::msg)

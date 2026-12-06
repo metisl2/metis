@@ -2,6 +2,8 @@
 use alloy_sol_types::{SolValue, sol, sol_data};
 use anyhow::{Result, ensure};
 pub const REQUEST_TYPE: u8 = 0x70;
+pub const KEY_REVEAL_TYPE: u8 = 0x72;
+pub const ITEM_BYTES: usize = 16 * 32;
 pub mod kind {
     pub const TOP_UP: u8 = 0;
     pub const FUND_REWARDS: u8 = 1;
@@ -27,7 +29,6 @@ sol! {
    struct HubRequest {
        bytes32 schema;
        bytes32 instance;
-       bytes proofOfPossession;
        uint64 sequence;
        uint8 kind;
        uint64 entity;
@@ -37,14 +38,13 @@ sol! {
        uint64 enqueued;
        uint64[5] values;
        address beneficiary;
-       bytes operatorKey;
+       bytes32 keyID;
    }
 }
 pub fn decode_prefix(raw: &[u8], current_from: u64) -> Result<Vec<HubRequest>> {
     const MAX_ITEMS: usize = 16;
-    const MAX_ITEM_BYTES: usize = (17 + 1 + 4 + 3) * 32;
     ensure!(
-        raw.len() <= 64 + MAX_ITEMS * (64 + MAX_ITEM_BYTES),
+        raw.len() <= 64 + MAX_ITEMS * (64 + ITEM_BYTES),
         "Hub prefix exceeds byte budget"
     );
     let items =
@@ -56,10 +56,7 @@ pub fn decode_prefix(raw: &[u8], current_from: u64) -> Result<Vec<HubRequest>> {
     items
         .into_iter()
         .map(|item| {
-            ensure!(
-                (32..=MAX_ITEM_BYTES).contains(&item.len()),
-                "invalid Hub item length"
-            );
+            ensure!(item.len() == ITEM_BYTES, "invalid Hub item length");
             let initial = item.starts_with(b"METIS_REQUEST_INITIAL");
             let request = if initial {
                 HubRequest::abi_decode_params_validate(&item)?

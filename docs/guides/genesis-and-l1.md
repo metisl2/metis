@@ -42,6 +42,18 @@ node tools/genesis/capture.mjs "$NETWORK/authority.json" "$BEACON" "$EXECUTION" 
 go run ./cmd/metis-node genesis authenticate --network "$NETWORK"
 ```
 
+### Initialize native signing roles
+
+Each Genesis operator generates an encrypted ML-DSA-65 key and a proof for the exact network instance, role index, owner and beneficiary. Set `Validator.Key` or the corresponding `Sequencers[].Key` to the generated `PublicKey`. Set that role's `ProofOfPossession` to the proof. The Validator uses index zero. Sequencer indices start at one and follow manifest order.
+
+```sh
+metis-node native-key generate --instance "$instance" --key-file operator.key --password-file "$password_file" > operator-public.json
+metis-node native-key genesis-proof --instance "$instance" --key-file operator.key --password-file "$password_file" --beneficiary "$validator_beneficiary"
+metis-node native-key genesis-proof --instance "$instance" --key-file sequencer.key --password-file "$sequencer_password_file" --index 1 --owner "$owner" --beneficiary "$sequencer_beneficiary"
+```
+
+After Genesis, creation, appointment and rotation use the pending RequestHub sequence and its dedicated proof. [Role rotation procedure](devnet.md#validator-and-sequencer-signing-keys)
+
 ## Publish and install a legacy migration
 
 After offline finalize, place the frozen `source.l2state`, indexed `baseline.l2state`, sealed `target-state/`, and approved manifest, delta, L1 evidence and commitments in the candidate directory. The network producer runs the first command. Node operators run the remaining commands against the published directory.

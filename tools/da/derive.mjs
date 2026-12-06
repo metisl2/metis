@@ -90,7 +90,7 @@ assert.equal((await client.getBlock({ blockNumber: 0n })).hash, genesisHash);
 const abi = JSON.parse(readFileSync("contracts/out/L1Settlement.sol/L1Settlement.json")).abi;
 const event = (name) => abi.find((e) => e.type === "event" && e.name === name);
 const tuple = parseAbiParameters(
-  "(bytes32 networkInstanceId, bytes32 settlementProfileId, bytes32 sourceProtocolProfileId, uint32 daCodecVersion, uint64 startHeight, uint64 endHeight, bytes32 parentBlockId, bytes32 lastBlockId, bytes32 replayCommitment, uint64 encodedLength, bytes32[] blobVersionedHashes)",
+  "(bytes32 networkInstanceId, bytes32 settlementProfileId, bytes32 sourceProtocolProfileId, uint32 daCodecVersion, uint8 replayMode, bytes32 authListCommitment, uint64 startHeight, uint64 endHeight, bytes32 parentBlockId, bytes32 lastBlockId, bytes32 replayCommitment, uint64 encodedLength, bytes32[] blobVersionedHashes)",
 );
 const domain = (s) => keccak256(stringToHex(s));
 const stringify = (value) =>

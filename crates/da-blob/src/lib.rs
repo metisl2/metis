@@ -117,7 +117,18 @@ pub fn segment_public_values(context: &[u8], blob: &[u8; BLOB_BYTES]) -> Result<
     };
     let encoded_len = u32::from_be_bytes(context[132..].try_into()?) as usize;
     let bound = pos.bind(blob, context[100..132].try_into()?, encoded_len)?;
-    let records = decode_segment(&bound.payload, CAPACITY)?;
+    let n = u32::from_le_bytes(
+        bound
+            .payload
+            .get(..4)
+            .ok_or_else(|| anyhow::anyhow!("missing segment extent"))?
+            .try_into()?,
+    ) as usize;
+    let segment = bound
+        .payload
+        .get(4..4 + n)
+        .ok_or_else(|| anyhow::anyhow!("invalid segment extent"))?;
+    let records = decode_segment(segment, CAPACITY)?;
     let mut public = context.to_vec();
     public.extend_from_slice(&bound.point);
     public.extend_from_slice(&bound.claim);

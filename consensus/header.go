@@ -3,8 +3,6 @@ package consensus
 import (
 	"errors"
 
-	"github.com/ethereum/go-ethereum/crypto"
-
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -33,22 +31,14 @@ func (n Round) VerifyNextHeader(h protocol.SignedHeader) error {
 }
 
 // HeaderConflict authenticates a second, distinct header at the same height
-// against the signing key recovered from trusted installed or pending history.
-func HeaderConflict(prior, incoming protocol.SignedHeader) (bool, error) {
+// against the validator key authenticated by the historical parent state.
+func HeaderConflict(prior, incoming protocol.SignedHeader, key protocol.NativePublicKey) (bool, error) {
 	a, b := &prior.Header, &incoming.Header
-	if *a == *b || a.Height != b.Height || a.Instance != b.Instance {
-		return false, nil
+	if a.Height != b.Height || a.Instance != b.Instance {
+		return false, ErrInvalidSignedHeader
 	}
-	d, err := protocol.SigningDigest(protocol.ResultSigning, a)
-	if err != nil {
-		return false, err
-	}
-	key, err := crypto.SigToPub(d[:], prior.Signature[:])
-	if err != nil {
-		return false, err
-	}
-	if err := protocol.VerifySignature(protocol.ResultSigning, b, incoming.Signature, crypto.CompressPubkey(key)); err != nil {
+	if err := protocol.VerifySignature(protocol.ResultSigning, b, incoming.Signature, key[:]); err != nil {
 		return false, errors.Join(ErrInvalidSignedHeader, err)
 	}
-	return true, nil
+	return *a != *b, nil
 }

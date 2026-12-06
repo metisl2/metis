@@ -25,6 +25,7 @@ type batchStream struct {
 	stream                                 []byte
 	segment                                segmentEncoder
 	total                                  int
+	authBytes                              int
 	sealedRaw, sealedEncoded               int
 	previous, instance, profile, execution common.Hash
 }
@@ -85,7 +86,7 @@ func (a *Archive) collectActive(ctx context.Context, active collection, domain p
 	if err != nil {
 		return Prepared{}, err
 	}
-	m, blobs, err := packManifest(m, batch.stream)
+	m, blobs, err := packManifest(m, batch.stream, batch.records)
 	if err != nil {
 		return Prepared{}, err
 	}
@@ -205,45 +206,56 @@ func (active *collection) accept(a *Archive, h uint64, raw []byte, wait time.Dur
 	return nil
 }
 
-func (b *batchStream) admit(h uint64, raw []byte, domain protocol.BlockIDDomain) (bool, error) {
+func (b *batchStream) admit(h uint64, raw []byte, domain protocol.BlockIDDomain) ([]byte, error) {
 	r, err := protocol.DecodeRecord(raw)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	if r.Header.ParentID != b.previous || r.Header.Height != h {
-		return false, errors.New("source record does not extend installed history")
+		return nil, errors.New("source record does not extend installed history")
 	}
 	if err := validateReplayContext(r); err != nil {
-		return false, err
+		return nil, err
 	}
 	if len(b.records) == 0 {
 		b.instance = r.Header.Instance
 		b.profile, b.execution = r.Header.ProtocolProfile, r.Header.ExecutionProfile
 	}
 	if r.Header.Instance != b.instance {
-		return false, errors.New("source network changed during collection")
+		return nil, errors.New("source network changed during collection")
 	}
 	if r.Header.ProtocolProfile != b.profile || r.Header.ExecutionProfile != b.execution {
-		return false, nil
+		return nil, nil
 	}
-	size := len(raw) + 4
-	if b.total+size > MaxBatchBytes {
-		return false, nil
+	inputs, err := r.ReplayInputs()
+	if err != nil {
+		return nil, err
 	}
-	if b.segment.count > 0 && (b.segment.raw.Len()+size > MaxSegmentBytes || len(b.stream)+segmentHeaderSize+b.segment.raw.Len()+size > MaxBatchBytes) {
+	encoded, err := protocol.MarshalSSZ(&inputs)
+	if err != nil {
+		return nil, err
+	}
+	authSize := 1 + len(r.RawSignatures())*len(protocol.NativeSignature{})
+	size := len(encoded) + 4
+	reserved := authFrameBytes + b.authBytes + authSize
+	if reserved+b.total+size > MaxBatchBytes {
+		return nil, nil
+	}
+	if b.segment.count > 0 && (b.segment.raw.Len()+size > MaxSegmentBytes || reserved+len(b.stream)+segmentHeaderSize+b.segment.raw.Len()+size > MaxBatchBytes) {
 		if err := b.seal(); err != nil {
-			return false, err
+			return nil, err
 		}
 	}
-	if len(b.stream)+segmentHeaderSize+b.segment.raw.Len()+size > MaxBatchBytes {
-		return false, nil
+	if reserved+len(b.stream)+segmentHeaderSize+b.segment.raw.Len()+size > MaxBatchBytes {
+		return nil, nil
 	}
 	root, err := protocol.HashTreeRoot(&r.Header)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
+	b.authBytes += authSize
 	b.previous = common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root), domain))
-	return true, nil
+	return encoded, nil
 }
 
 func (b *batchStream) seal() error {
@@ -263,9 +275,12 @@ func (b *batchStream) append(raw []byte, compress bool) (bool, error) {
 		return false, err
 	}
 	b.total += size
-	b.records = append(b.records, raw)
 	const maxTailWaste = BlobCapacity / 8
-	nextBoundary := (len(b.stream)/BlobCapacity + 1) * BlobCapacity
+	carrierBytes := len(b.stream) + b.authBytes
+	if b.authBytes > 0 {
+		carrierBytes += authFrameBytes
+	}
+	nextBoundary := (carrierBytes/BlobCapacity + 1) * BlobCapacity
 	estimate := b.segment.raw.Len()
 	if compress {
 		// The single-threaded streaming encoder emits complete Zstd blocks.
@@ -291,13 +306,17 @@ func (b *batchStream) append(raw []byte, compress bool) (bool, error) {
 		}
 		estimate = min(estimate, emitted+int(int64(pending)*int64(ratioEncoded)/int64(ratioRaw))+overhead)
 	}
-	if len(b.stream)+segmentHeaderSize+estimate < nextBoundary-maxTailWaste {
+	if carrierBytes+segmentHeaderSize+estimate < nextBoundary-maxTailWaste {
 		return false, nil
 	}
 	if err := b.seal(); err != nil {
 		return false, err
 	}
-	tail := len(b.stream) % BlobCapacity
+	sealedBytes := len(b.stream) + b.authBytes
+	if b.authBytes > 0 {
+		sealedBytes += authFrameBytes
+	}
+	tail := sealedBytes % BlobCapacity
 	return tail == 0 || tail >= BlobCapacity-maxTailWaste, nil
 }
 
@@ -311,14 +330,15 @@ func (batch *batchStream) collect(ctx context.Context, a *Archive, active *colle
 		if err != nil {
 			return err
 		}
-		admitted, err := batch.admit(h, raw, domain)
+		encoded, err := batch.admit(h, raw, domain)
 		if err != nil {
 			return err
 		}
-		if !admitted {
+		if encoded == nil {
 			break
 		}
-		full, err := batch.append(raw, active.Compress)
+		full, err := batch.append(encoded, active.Compress)
+		batch.records = append(batch.records, raw)
 		if err != nil {
 			return err
 		}

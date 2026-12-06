@@ -21,7 +21,7 @@ type Clock interface {
 
 // Offer is one sequencer's candidate, in coordinator arrival order.
 // Submit supplies a signed packet from an independently operated sequencer.
-type Submit func(context.Context, protocol.Open, [65]byte) (protocol.SignedBid, error)
+type Submit func(context.Context, protocol.Open, protocol.NativeSignature) (protocol.SignedBid, error)
 
 // Delivery is the trusted local delivery service's observation. WindowClosed
 // attests continuous service from authorization through the deadline and that
@@ -45,7 +45,7 @@ type DirectDelivery struct {
 // completes the durable write before the transport acknowledges the object.
 type DirectOffer interface {
 	PrepareRecovery(context.Context) error
-	Bid(context.Context, protocol.Open, [65]byte, func(func() (protocol.SignedBid, error)) error) error
+	Bid(context.Context, protocol.Open, protocol.NativeSignature, func(func() (protocol.SignedBid, error)) error) error
 	Reveal(context.Context, DirectDelivery) (*protocol.CircuitWindow, error)
 }
 type Offer struct {
@@ -59,6 +59,7 @@ type Offer struct {
 
 // Auction binds a round to the node operations needed for active signing and delivery.
 type Auction struct {
+	KeyReveals []protocol.KeyReveal
 	Round
 	PrepareOpen         func(context.Context, Clock, *rolesigner.Signer, uint64) (protocol.Open, error)
 	PublicPlan          func(common.Hash) ([]byte, error)
@@ -104,7 +105,7 @@ func (n *Auction) SignBid(ctx context.Context, clock Clock, sequencer *rolesigne
 		return err
 	}
 	r.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, r.OriginalInput)
-	r.Bid = protocol.Bid{AuctionID: auctionID, SequencerIndex: index, Amount: input.BidGwei, Payload: protocol.PayloadCommitment(protocol.Hash(auctionID), r.Descriptor, nil), ExecutionHash: transition.Execution.Block.Hash()}
+	r.Bid = protocol.Bid{SequencerKeyID: n.Native.Members[index].Key.ID(protocol.NetworkInstanceID(o.Instance)), AuctionID: auctionID, SequencerIndex: index, Amount: input.BidGwei, Payload: protocol.PayloadCommitment(protocol.Hash(auctionID), r.Descriptor, nil), ExecutionHash: transition.Execution.Block.Hash()}
 	if stored == nil {
 		a, err := n.Planned(o.PublicationPlan)
 		if err != nil {
@@ -207,7 +208,7 @@ func (n *Auction) freezeAttempt(ctx context.Context, clock Clock, validator *rol
 	return services[w], nil
 }
 
-func (n *Auction) SignOpen(ctx context.Context, clock Clock, s *rolesigner.Signer, attempt uint64) (o protocol.Open, sig [65]byte, err error) {
+func (n *Auction) SignOpen(ctx context.Context, clock Clock, s *rolesigner.Signer, attempt uint64) (o protocol.Open, sig protocol.NativeSignature, err error) {
 	saved, _, err := s.Intent(n.Head.H+1, protocol.OpenSigning, attempt)
 	if err != nil {
 		return
@@ -255,7 +256,7 @@ func (n *Auction) SignOpen(ctx context.Context, clock Clock, s *rolesigner.Signe
 	return
 }
 
-func (n *Auction) signSelection(ctx context.Context, clock Clock, s *rolesigner.Signer, r *protocol.Record, set common.Hash) (sel protocol.Selection, sig [65]byte, err error) {
+func (n *Auction) signSelection(ctx context.Context, clock Clock, s *rolesigner.Signer, r *protocol.Record, set common.Hash) (sel protocol.Selection, sig protocol.NativeSignature, err error) {
 	saved, _, err := s.Intent(r.Open.Height, protocol.SelectionSigning)
 	if err != nil {
 		return

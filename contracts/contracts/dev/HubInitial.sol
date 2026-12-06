@@ -24,7 +24,6 @@ contract HubInitial is L2RequestHub {
         return abi.encode(
             r.schema,
             r.instance,
-            r.proofOfPossession,
             r.sequence,
             r.kind,
             r.entity,
@@ -34,7 +33,7 @@ contract HubInitial is L2RequestHub {
             r.enqueuedHeight,
             r.values,
             r.beneficiary,
-            r.operator
+            r.keyID
         );
     }
 

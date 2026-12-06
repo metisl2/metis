@@ -918,7 +918,8 @@ mod tests {
         let gas = U256::from(gas_used);
         let base = gas * U256::from(p.block.base_fee);
         let tip = gas * U256::from(1_000_000);
-        let da = U256::from(980);
+        // The approval transaction consumes 196 DA gas at the price frozen in the block.
+        let da = U256::from(196) * U256::from(p.block.da_price);
         assert_eq!(
             balances(&db)?,
             [

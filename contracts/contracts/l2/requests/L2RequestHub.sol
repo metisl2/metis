@@ -120,21 +120,14 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
     }
 
     /// @notice As Hub owner, propose a validator key and reward beneficiary.
-    /// @dev The Hub checks the 33-byte key and 65-byte proof lengths and forwards both for consensus verification.
     /// @param beneficiary Nonzero validator reward recipient.
-    /// @param operator Compressed validator operator public key.
-    /// @param pop Proof of possession submitted to consensus.
+    /// @param keyID Network-scoped native consensus KeyID.
     /// @return sequence Assigned Hub sequence.
-    function appointValidator(address beneficiary, bytes calldata operator, bytes calldata pop)
-        external
-        onlyOwner
-        returns (uint64 sequence)
-    {
+    function appointValidator(address beneficiary, bytes32 keyID) external onlyOwner returns (uint64 sequence) {
         require(beneficiary != address(0));
-        require(operator.length == 33 && pop.length == 65);
+        require(keyID != bytes32(0));
         Request memory r = prepare(RequestKind.AppointValidator, 0, msg.sender, beneficiary, 0);
-        r.operator = operator;
-        r.proofOfPossession = pop;
+        r.keyID = keyID;
         return enqueue(r);
     }
 
@@ -143,39 +136,28 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
     /// @param refund Address entitled to a refund if rejected.
     /// @param amount Initial bond in Gwei.
     /// @param beneficiary Nonzero sequencer reward recipient.
-    /// @param operator Compressed sequencer operator public key.
-    /// @param pop Proof of possession submitted to consensus.
+    /// @param keyID Network-scoped native consensus KeyID.
     /// @return sequence Assigned Hub sequence.
-    function enqueueCreation(
-        address payer,
-        address refund,
-        uint64 amount,
-        address beneficiary,
-        bytes calldata operator,
-        bytes calldata pop
-    ) external returns (uint64 sequence) {
-        require(msg.sender == L2_DEPOSIT_ESCROW && beneficiary != address(0));
-        require(operator.length == 33 && pop.length == 65);
-        Request memory r = prepare(RequestKind.CreateSequencer, 0, payer, refund, amount);
-        r.beneficiary = beneficiary;
-        r.operator = operator;
-        r.proofOfPossession = pop;
-        return enqueue(r);
-    }
-
-    /// @notice Request an operator key change for the sequencer, carrying the caller and proof to consensus.
-    /// @param entity Sequencer identifier.
-    /// @param operator New compressed operator public key.
-    /// @param pop Proof of possession for the new key.
-    /// @return sequence Assigned Hub sequence.
-    function setSequencerKey(uint64 entity, bytes calldata operator, bytes calldata pop)
+    function enqueueCreation(address payer, address refund, uint64 amount, address beneficiary, bytes32 keyID)
         external
         returns (uint64 sequence)
     {
-        require(operator.length == 33 && pop.length == 65);
+        require(msg.sender == L2_DEPOSIT_ESCROW && beneficiary != address(0));
+        require(keyID != bytes32(0));
+        Request memory r = prepare(RequestKind.CreateSequencer, 0, payer, refund, amount);
+        r.beneficiary = beneficiary;
+        r.keyID = keyID;
+        return enqueue(r);
+    }
+
+    /// @notice Request an operator key change for the sequencer, binding the caller and commitment.
+    /// @param entity Sequencer identifier.
+    /// @param keyID Network-scoped native consensus KeyID.
+    /// @return sequence Assigned Hub sequence.
+    function setSequencerKey(uint64 entity, bytes32 keyID) external returns (uint64 sequence) {
+        require(keyID != bytes32(0));
         Request memory r = prepare(RequestKind.SetSequencerKey, entity, msg.sender, address(0), 0);
-        r.operator = operator;
-        r.proofOfPossession = pop;
+        r.keyID = keyID;
         return enqueue(r);
     }
 

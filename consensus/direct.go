@@ -59,7 +59,7 @@ type PoolBidPrices struct {
 	EmptyGwei, FundedGwei uint64
 }
 
-func (n *Auction) BuildPoolBid(ctx context.Context, clock Clock, s *rolesigner.Signer, p TransactionSource, o protocol.Open, sig [65]byte, index uint64, prices PoolBidPrices) (protocol.SignedBid, error) {
+func (n *Auction) BuildPoolBid(ctx context.Context, clock Clock, s *rolesigner.Signer, p TransactionSource, o protocol.Open, sig protocol.NativeSignature, index uint64, prices PoolBidPrices) (protocol.SignedBid, error) {
 	var zero protocol.SignedBid
 	if n.Halted {
 		return zero, ErrSafetyHalt
@@ -99,7 +99,18 @@ func (n *Auction) poolBid(ctx context.Context, clock Clock, s *rolesigner.Signer
 func (n *Auction) buildFreshPoolBid(ctx context.Context, clock Clock, s *rolesigner.Signer, p TransactionSource, r *protocol.Record, index uint64, prices PoolBidPrices) (protocol.SignedBid, error) {
 	var zero protocol.SignedBid
 	o := r.Open
-	txs, err := n.Transactions(p, o, s.Address())
+	if err := n.ValidateOpen(o); err != nil {
+		return zero, err
+	}
+	h, err := execution.NormalHeader(n.Chain.Config(), n.Chain.CurrentHeader(), protocol.ConsensusHeight(n.Head.H), n.Head.BlockID, o.ExecutionTime, common.Hash{}, s.Address())
+	if err != nil {
+		return zero, err
+	}
+	reveals, revealBytes, err := fitKeyReveals(n.KeyReveals, o.MaxCandidateBytes)
+	if err != nil {
+		return zero, err
+	}
+	txs, err := p.Select(o.Parent, h, o.MaxCandidateBytes-revealBytes)
 	if err != nil {
 		return zero, err
 	}
@@ -108,7 +119,7 @@ func (n *Auction) buildFreshPoolBid(ctx context.Context, clock Clock, s *rolesig
 		if len(txs) > 0 {
 			amount = prices.FundedGwei
 		}
-		bid, err := n.poolBid(ctx, clock, s, r, index, protocol.Input{Coinbase: s.Address(), BidGwei: amount, Transactions: txs})
+		bid, err := n.poolBid(ctx, clock, s, r, index, protocol.Input{Coinbase: s.Address(), BidGwei: amount, Transactions: txs, KeyReveals: reveals})
 		if err == nil {
 			return bid, nil
 		}
@@ -127,6 +138,28 @@ func (n *Auction) buildFreshPoolBid(ctx context.Context, clock Clock, s *rolesig
 		}
 	}
 	return zero, errors.New("bid build deadline passed")
+}
+func fitKeyReveals(reveals []protocol.KeyReveal, maxBytes uint64) ([]protocol.KeyReveal, uint64, error) {
+	fixedBytes, err := protocol.SizeSSZ(&protocol.Input{})
+	if err != nil {
+		return nil, 0, err
+	}
+
+	var revealBytes uint64
+	for i := range reveals {
+		size, err := protocol.SizeSSZ(&reveals[i])
+		if err != nil {
+			return nil, 0, err
+		}
+		const listOffsetBytes = 4
+		next := revealBytes + uint64(size) + listOffsetBytes // #nosec G115 -- SizeSSZ succeeded.
+		if uint64(fixedBytes)+next > maxBytes {              // #nosec G115 -- SizeSSZ succeeded.
+			reveals = reveals[:i]
+			break
+		}
+		revealBytes = next
+	}
+	return reveals, revealBytes, nil
 }
 func envelopeSender(signer types.Signer, raw []byte) (common.Address, error) {
 	var tx types.Transaction

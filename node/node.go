@@ -75,6 +75,7 @@ type History struct {
 type installedView = History
 
 type nodeRuntime struct {
+	keyReveals  map[uint64]protocol.KeyReveal // protected by coordinator
 	coordinator sync.Mutex
 	published   atomic.Pointer[History]
 	logIndex    atomic.Pointer[filtermaps.FilterMaps]
@@ -352,13 +353,10 @@ func (n *Node) Import(ctx context.Context, data []byte) error {
 func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record, expected *protocol.Head) (retErr error) {
 	if r.Header.Height <= n.head.H {
 		saved, err := n.cl.Get(storage.RecordKey(r.Header.Height))
-		if err != nil {
+		if err != nil || bytes.Equal(data, saved) {
 			return err
 		}
-		if !bytes.Equal(data, saved) {
-			return n.checkConflict(saved, data, r)
-		}
-		return nil
+		return n.checkConflict(saved, data, r)
 	}
 	if n.observed != nil && r.Header != n.observed.Header {
 		return n.ObserveNextHeader(protocol.SignedHeader{Header: r.Header, Signature: r.Signature})
@@ -371,7 +369,14 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 		return err
 	}
 	if saved != nil && !bytes.Equal(saved, data) {
-		return n.checkConflict(saved, data, r)
+		if err := n.checkConflict(saved, data, r); err != nil {
+			return err
+		}
+		data = saved
+		r, err = protocol.DecodeRecord(saved)
+		if err != nil {
+			return err
+		}
 	}
 	next, err := n.verify(ctx, r)
 	if err != nil {

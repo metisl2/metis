@@ -7,12 +7,12 @@
       ]
     },
     "commitments": {
-      "ConsensusStateRoot": "0x602aee27863f9699a8215a061f5dceaf32e0664cac7f0831d106487d873042bd",
-      "ExecutionStateRoot": "0x632f98d889042a7d2ab3704a2920bd7467c45af5515d55aead6a4f25e0b14a95",
-      "GenesisBlockID": "0x29fb354b699e1811e945a168d220fb40c1e909f938192de5bc4103171f064862",
-      "ExecutionBlockHash": "0xbb1c649d180dfdde514a504715a09a3f89cfd15e4e477be88e15921938295c1c"
+      "ConsensusStateRoot": "0x36382144c481ed72074b907445e27f93e80f99bb98cca14e57e1401fed40d879",
+      "ExecutionStateRoot": "0xf16b43731b38b7118c5e05b6622a6d888272a263fc4e2d6d183752cf7f8816e6",
+      "GenesisBlockID": "0x6a1ac56668b41dd6815f2b80b303abb93e7ae6ae904e8e4319793ea061776ac5",
+      "ExecutionBlockHash": "0x989a2e9ac0ec10bfa65ccaf0effd3e47b23274fcf74e6a773a71da4dd9e9b52c"
     },
-    "dumpSHA256": "03d537d76f80a5639db87068e31cfb9e7e1e0a484f77b25538e4b6f36a3d4eff"
+    "dumpSHA256": "98bce88a4d3109750664cc78a87be0fab3bf1b4df76d8a0cbea7f2fd9fe97823"
   },
   "bridge": {
     "manifestOverrides": {
@@ -71,12 +71,12 @@
       }
     },
     "commitments": {
-      "ConsensusStateRoot": "0x602aee27863f9699a8215a061f5dceaf32e0664cac7f0831d106487d873042bd",
-      "ExecutionStateRoot": "0x62eb50cb153c256e2cfad528d57fff329aa4bda9f195cd4a08805932e172f571",
-      "GenesisBlockID": "0xed728332d1a5165b08226a812c5038d237dbd6e248289ce0bc1f3ce9a644ed86",
-      "ExecutionBlockHash": "0x26dab816e2c803012072c5b691e9651908c7e71ece5ccefaefda0134be3dc47e"
+      "ConsensusStateRoot": "0x36382144c481ed72074b907445e27f93e80f99bb98cca14e57e1401fed40d879",
+      "ExecutionStateRoot": "0x50c7ba7483cedfa262723609a959e62a680f48d669f7935d1a0e01074e598eda",
+      "GenesisBlockID": "0xbf56fd44273a89a89b71a030f432dc541d29e7efcc0b42c55c05cabe24070fa2",
+      "ExecutionBlockHash": "0xf620a0dade8f3aa6b369348ba6701c5523f810869a4346ce604cf11724ead0c6"
     },
-    "dumpSHA256": "638821a11d0760dca902de63ed054e0fd65e59589592552d0f245f06482e1fd2"
+    "dumpSHA256": "fedbcc646ae06e33601a77d373d3083e2b7c8455bebe7ebca50808a01440cea0"
   },
   "nonzero": {
     "manifestOverrides": {
@@ -136,11 +136,11 @@
       }
     },
     "commitments": {
-      "ConsensusStateRoot": "0x602aee27863f9699a8215a061f5dceaf32e0664cac7f0831d106487d873042bd",
-      "ExecutionStateRoot": "0x51feb4c0e383753df37d3219121fe77b7d230d244772e15ccfaf0a4bf886134c",
-      "GenesisBlockID": "0xc483e5f36717a31c5635114d841e5a2988836bfe641a1a0e7861a7003e492c0d",
-      "ExecutionBlockHash": "0x55355f6025506b16078094385afe35c2ce436abea4d355341bf9b935952708c0"
+      "ConsensusStateRoot": "0x36382144c481ed72074b907445e27f93e80f99bb98cca14e57e1401fed40d879",
+      "ExecutionStateRoot": "0x860123ad453154d405a106218ecb30f73f6a0ad08826ad9d6512fb04ce20b89a",
+      "GenesisBlockID": "0x0f8927fcb992dc0584c707d1c62b2f92d557e4630af13c8c68e974be870bf00c",
+      "ExecutionBlockHash": "0x8c05ea2f63615bff9162c827915df043fc88d888e81d6424ea10feeeedad11db"
     },
-    "dumpSHA256": "fbcbecf334488fcceb23bc887f5fc1bdffe720d0bab8432b8189b39238c89947"
+    "dumpSHA256": "1977a7822b7367c87c573230db2ec1683212dd5e9fcc86a89dd461e541df6d70"
   }
 }

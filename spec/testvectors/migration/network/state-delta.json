@@ -137,7 +137,7 @@
     "Target": {
       "Nonce": 1,
       "Balance": "0",
-      "CodeHash": "0xc51e77c9b892e121a4d7c32bb16c67a7de1eae141f4bb870adb60a1778ba2ad2",
+      "CodeHash": "0x7df3b158e4b3a7576978ee26e48a77c06c044cd3250773995bbfecb72d6dd6ec",
       "StorageRoot": "0x0b98e032d76c10ce746dbe9da9d5ea73d88a8a41e29918e6cecec83d974fbd02"
     },
     "ChangedKeys": [
@@ -182,7 +182,7 @@
     "Target": {
       "Nonce": 1,
       "Balance": "0",
-      "CodeHash": "0xeeb51c5c0067786614bcc278e87d29046ea777fa3547319dc9913dec9f7b16af",
+      "CodeHash": "0x00901b61f9092fbede7d0bac31519159bf768e58da9dff622697ead79b983756",
       "StorageRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"
     }
   },

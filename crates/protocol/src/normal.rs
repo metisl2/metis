@@ -3,16 +3,29 @@ use crate::{DecisionRecovery, payload::ObjectDescriptor};
 use ssz_derive::{Decode, Encode};
 use ssz_types::{
     VariableList,
-    typenum::{U15, U1024, U1048576},
+    typenum::{U15, U16, U1024, U1048576},
 };
 use tree_hash_derive::TreeHash;
 
 type Root = [u8; 32];
-pub type Signature = [u8; 65];
+pub const INVALID_CANDIDATE_SSZ: u8 = 1;
+pub const INVALID_EXECUTION_HASH: u8 = 2;
+pub const INVALID_KEY_REVEAL: u8 = 3;
+
+pub const NATIVE_SIGNATURE_BYTES: usize = 3309;
+pub type Signature = [u8; NATIVE_SIGNATURE_BYTES];
 pub type OriginalBytes = VariableList<u8, U1048576>;
 
 #[derive(
-    Debug, PartialEq, Eq, Decode, Encode, TreeHash, alloy_rlp::RlpEncodable, alloy_rlp::RlpDecodable,
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Decode,
+    Encode,
+    TreeHash,
+    alloy_rlp::RlpEncodable,
+    alloy_rlp::RlpDecodable,
 )]
 pub struct Head {
     pub h: u64,
@@ -56,8 +69,9 @@ impl<'a> WitnessSections<'a> {
         })
     }
 }
-#[derive(Debug, Decode, Encode, TreeHash)]
+#[derive(Clone, Debug, Decode, Encode, TreeHash)]
 pub struct Open {
+    pub validator_key_id: Root,
     pub instance: Root,
     pub protocol_profile: Root,
     pub execution_profile: Root,
@@ -74,22 +88,31 @@ pub struct Open {
     pub height_context: Root,
     pub max_candidate_bytes: u64,
 }
+#[derive(Clone, Debug, Decode, Encode, TreeHash)]
+pub struct KeyReveal {
+    pub sequence: u64,
+    pub algorithm: u16,
+    pub public_key: VariableList<u8, ssz_types::typenum::U8192>,
+    pub proof: VariableList<u8, ssz_types::typenum::U65536>,
+}
 #[derive(Debug, Decode, Encode, TreeHash)]
 pub struct Input {
     pub coinbase: [u8; 20],
     pub random: Root,
     pub bid_gwei: u64,
     pub transactions: VariableList<OriginalBytes, U1024>,
+    pub key_reveals: VariableList<KeyReveal, U16>,
 }
-#[derive(Debug, Decode, Encode, TreeHash)]
+#[derive(Clone, Debug, Decode, Encode, TreeHash)]
 pub struct Bid {
+    pub sequencer_key_id: Root,
     pub auction_id: Root,
     pub sequencer_index: u64,
     pub amount: u64,
     pub payload: Root,
     pub execution_hash: Root,
 }
-#[derive(Debug, Decode, Encode, TreeHash)]
+#[derive(Clone, Debug, Decode, Encode, TreeHash)]
 pub struct Selection {
     pub auction_id: Root,
     pub bid_set_root: Root,
@@ -108,7 +131,7 @@ pub struct Body {
     pub predicate: u8,
     pub recovery: DecisionRecovery,
 }
-#[derive(Debug, Decode, Encode, TreeHash)]
+#[derive(Clone, Debug, Decode, Encode, TreeHash)]
 pub struct Header {
     pub instance: Root,
     pub protocol_profile: Root,
@@ -147,7 +170,288 @@ pub struct ReplayRecord {
     pub signature: Signature,
 }
 
+#[derive(Debug, Decode, Encode)]
+pub struct UnsignedBody {
+    open_root: Root,
+    bid_set_root: Root,
+    selection_root: Root,
+    payload: Root,
+    execution_hash: Root,
+    da_gas_price: u64,
+    predicate: u8,
+    decision_recovery_round: u64,
+    actual_recovery_notice: Option<crate::RecoveryNotice>,
+}
+
+impl UnsignedBody {
+    pub fn root(&self) -> tree_hash::Hash256 {
+        use tree_hash::TreeHash;
+        let (value, selector) = self
+            .actual_recovery_notice
+            .as_ref()
+            .map_or((tree_hash::Hash256::ZERO, 0), |n| (n.tree_hash_root(), 1));
+        let notice =
+            tree_hash::mix_in_selector(&value, selector).expect("optional notice selector");
+        let fields = [
+            self.open_root,
+            self.bid_set_root,
+            self.selection_root,
+            self.payload,
+            self.execution_hash,
+            self.da_gas_price.tree_hash_root().0,
+            self.predicate.tree_hash_root().0,
+            self.decision_recovery_round.tree_hash_root().0,
+            notice.0,
+        ];
+        tree_hash::merkle_root(fields.as_flattened(), fields.len())
+    }
+}
+
+impl Body {
+    pub fn unsigned(&self) -> UnsignedBody {
+        UnsignedBody {
+            open_root: self.open_root,
+            bid_set_root: self.bid_set_root,
+            selection_root: self.selection_root,
+            payload: self.payload,
+            execution_hash: self.execution_hash,
+            da_gas_price: self.da_gas_price,
+            predicate: self.predicate,
+            decision_recovery_round: self.recovery.decision_recovery_round(),
+            actual_recovery_notice: self
+                .recovery
+                .actual_recovery_notice()
+                .map(|n| n.notice().clone()),
+        }
+    }
+}
+
+#[derive(Debug, Decode, Encode)]
+struct ReplayBid {
+    bid: Bid,
+    descriptor: ObjectDescriptor,
+}
+
+#[derive(Debug, Decode, Encode)]
+pub struct ReplayInputs {
+    pub open: Open,
+    bids: VariableList<ReplayBid, U16>,
+    selection: Selection,
+    original_input: OriginalBytes,
+    body: UnsignedBody,
+    pub header: Header,
+}
+
+#[derive(TreeHash)]
+struct AuthStatement {
+    instance: Root,
+    profile: Root,
+    height: u64,
+    parent_id: Root,
+    parent_root: Root,
+    attempt: u64,
+    recovery_round: u64,
+    purpose: u8,
+    entity: u64,
+    key_id: Root,
+    object_id: Root,
+    digest: Root,
+}
+
+impl ReplayInputs {
+    /// Attach the original signatures in obligation order for historical STF verification.
+    pub fn with_signatures(self, signatures: &[Signature]) -> anyhow::Result<ReplayRecord> {
+        use anyhow::{anyhow, ensure};
+        let num_bids = self.bids.len();
+        let body = self.body;
+        let count = num_bids + 3 + usize::from(body.actual_recovery_notice.is_some());
+        ensure!(
+            num_bids > 0 && signatures.len() == count,
+            "incomplete raw signatures"
+        );
+        let mut bids = Vec::from(self.bids).into_iter();
+        let winner = bids.next().ok_or_else(|| anyhow!("missing winning bid"))?;
+        let other_bids = bids
+            .zip(&signatures[2..])
+            .map(|(item, signature)| SignedBid {
+                bid: item.bid,
+                signature: *signature,
+                descriptor: item.descriptor,
+            })
+            .collect::<Vec<_>>();
+        let notice = body.actual_recovery_notice.map(|notice| {
+            crate::SignedRecoveryNotice::new(
+                notice,
+                VariableList::new(signatures[count - 2].to_vec())
+                    .expect("native signature fits the recovery signature field"),
+            )
+        });
+        let recovery = DecisionRecovery::new(body.decision_recovery_round, notice)
+            .map_err(|err| anyhow!("invalid decision recovery: {err:?}"))?;
+        Ok(ReplayRecord {
+            open: self.open,
+            open_signature: signatures[0],
+            bid: winner.bid,
+            descriptor: winner.descriptor,
+            bid_signature: signatures[1],
+            other_bids: VariableList::new(other_bids)
+                .map_err(|err| anyhow!("invalid bid set: {err:?}"))?,
+            selection: self.selection,
+            selection_signature: signatures[num_bids + 1],
+            original_input: self.original_input,
+            body: Body {
+                open_root: body.open_root,
+                bid_set_root: body.bid_set_root,
+                selection_root: body.selection_root,
+                payload: body.payload,
+                execution_hash: body.execution_hash,
+                da_gas_price: body.da_gas_price,
+                predicate: body.predicate,
+                recovery,
+            },
+            header: self.header,
+            signature: signatures[count - 1],
+        })
+    }
+
+    pub fn auth_roots(&self, domain: crate::BlockIDDomain) -> anyhow::Result<Vec<Root>> {
+        use crate::{BlockSigningDomain, Hash, HeaderRoot, derive_block_id, derive_sign_digest};
+        use tree_hash::TreeHash;
+        let o = &self.open;
+        anyhow::ensure!(!self.bids.is_empty(), "empty final bid set");
+        let mut roots = Vec::with_capacity(self.bids.len() + 4);
+        let mut add = |purpose, tag: &[u8], entity, key_id, object_id, root, round| {
+            let digest = derive_sign_digest(
+                HeaderRoot(Hash(root)),
+                BlockSigningDomain(Hash(crate::payload::domain(tag))),
+            )
+            .0
+            .0;
+            roots.push(
+                AuthStatement {
+                    instance: o.instance,
+                    profile: o.protocol_profile,
+                    height: o.height,
+                    parent_id: o.parent.block_id,
+                    parent_root: o.parent.consensus_root,
+                    attempt: o.attempt,
+                    recovery_round: round,
+                    purpose,
+                    entity,
+                    key_id,
+                    object_id,
+                    digest,
+                }
+                .tree_hash_root()
+                .0,
+            )
+        };
+        let key = o.validator_key_id;
+        let open = o.tree_hash_root().0;
+        add(
+            1,
+            b"METIS_OPEN_SIGN",
+            0,
+            key,
+            auction_id_for(b"METIS_OPEN_ID", open),
+            open,
+            0,
+        );
+        for bid in self.bids.iter().map(|b| &b.bid) {
+            add(
+                2,
+                b"METIS_BID_SIGN",
+                bid.sequencer_index,
+                bid.sequencer_key_id,
+                bid.id(),
+                bid.tree_hash_root().0,
+                0,
+            );
+        }
+        add(
+            3,
+            b"METIS_SELECTION_SIGN",
+            0,
+            key,
+            self.selection.id(),
+            self.selection.tree_hash_root().0,
+            0,
+        );
+        let round = self.body.decision_recovery_round;
+        match &self.body.actual_recovery_notice {
+            None => anyhow::ensure!(round == 0, "missing recovery notice"),
+            Some(n) => {
+                anyhow::ensure!(
+                    round > 0 && round == n.recovery_round,
+                    "invalid recovery round"
+                );
+                let id = n
+                    .id(crate::RecoveryNoticeIDDomain(Hash(crate::payload::domain(
+                        b"METIS_RECOVERY_NOTICE_ID",
+                    ))))
+                    .0
+                    .0;
+                add(
+                    5,
+                    b"METIS_RECOVERY_NOTICE_SIGN",
+                    0,
+                    key,
+                    id,
+                    n.tree_hash_root().0,
+                    round,
+                );
+            }
+        }
+        let header = self.header.tree_hash_root().0;
+        add(
+            4,
+            b"METIS_BLOCK_SIGN",
+            0,
+            key,
+            derive_block_id(HeaderRoot(Hash(header)), domain).0.0,
+            header,
+            round,
+        );
+        Ok(roots)
+    }
+}
+
+fn auction_id_for(domain: &[u8], root: Root) -> Root {
+    crate::keccak256(&[crate::payload::domain(domain), root].concat()).0
+}
+impl Selection {
+    pub fn id(&self) -> Root {
+        use tree_hash::TreeHash;
+        auction_id_for(b"METIS_SELECTION_ID", self.tree_hash_root().0)
+    }
+}
+impl Bid {
+    pub fn id(&self) -> Root {
+        use tree_hash::TreeHash;
+        auction_id_for(b"METIS_BID_ID", self.tree_hash_root().0)
+    }
+}
 impl ReplayRecord {
+    pub fn replay_inputs(&self) -> ReplayInputs {
+        let bids = std::iter::once(ReplayBid {
+            bid: self.bid.clone(),
+            descriptor: self.descriptor,
+        })
+        .chain(self.other_bids.iter().map(|e| ReplayBid {
+            bid: e.bid.clone(),
+            descriptor: e.descriptor,
+        }))
+        .collect::<Vec<_>>();
+        ReplayInputs {
+            open: self.open.clone(),
+            bids: VariableList::new(bids).expect("winner and at most 15 other bids"),
+            selection: self.selection.clone(),
+            original_input: self.original_input.clone(),
+            body: self.body.unsigned(),
+            header: self.header.clone(),
+        }
+    }
+
     pub fn head(&self) -> Head {
         use crate::{BlockIDDomain, Hash, HeaderRoot, derive_block_id};
         use tree_hash::TreeHash;
@@ -178,11 +482,11 @@ impl ReplayRecord {
         protocol: Root,
         execution: Root,
         validator: &[u8],
-        bidder: impl Fn(&Bid) -> anyhow::Result<[u8; 33]>,
+        bidder: impl Fn(&Bid) -> anyhow::Result<crate::NativePublicKey>,
     ) -> anyhow::Result<()> {
         use crate::{BlockSigningDomain, Hash, HeaderRoot, derive_sign_digest};
         use anyhow::{Context, ensure};
-        use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
+
         use tree_hash::TreeHash;
         let h = &self.header;
         let height = parent
@@ -212,6 +516,10 @@ impl ReplayRecord {
             "signed instance or profile mismatch"
         );
         let o = &self.open;
+        ensure!(
+            crate::native_key_id(instance, validator) == o.validator_key_id,
+            "validator KeyID differs from parent binding"
+        );
         let context = crate::keccak256(
             &[
                 &crate::payload::domain(b"METIS_HEIGHT_CONTEXT")[..],
@@ -233,20 +541,9 @@ impl ReplayRecord {
                 && o.max_candidate_bytes == 1 << 20,
             "invalid frozen Open context"
         );
-        if h.kind != 2 {
-            use ssz::{Decode, Encode};
-            let input = Input::from_ssz_bytes(&self.original_input)
-                .ok()
-                .filter(|input| input.as_ssz_bytes().as_slice() == &self.original_input[..]);
-            match (h.kind, self.body.predicate, input) {
-                (3, 1, None) => (),
-                (1, 0, Some(input)) | (3, 2, Some(input)) if input.bid_gwei == self.bid.amount => {}
-                _ => anyhow::bail!("candidate encoding or quote contradicts signed result"),
-            }
-        }
         let body = &self.body;
         ensure!(
-            h.body_root == body.tree_hash_root().0 && h.execution_hash == body.execution_hash,
+            h.body_root == body.unsigned().root().0 && h.execution_hash == body.execution_hash,
             "signed body mismatch"
         );
         let signed =
@@ -255,20 +552,9 @@ impl ReplayRecord {
                     HeaderRoot(Hash(object)),
                     BlockSigningDomain(Hash(crate::payload::domain(tag))),
                 );
-                let raw: &[u8; 65] = raw.try_into().context("invalid signature length")?;
-                let sig = Signature::from_slice(&raw[..64])?;
                 ensure!(
-                    raw[64] <= 1 && sig.normalize_s().is_none(),
-                    "noncanonical signature"
-                );
-                let key = VerifyingKey::recover_from_prehash(
-                    &digest.0.0,
-                    &sig,
-                    RecoveryId::try_from(raw[64])?,
-                )?;
-                ensure!(
-                    key.to_encoded_point(true).as_bytes() == expected,
-                    "wrong signer"
+                    crate::verify_native_signature(expected, &digest.0.0, raw),
+                    "invalid native signature"
                 );
                 Ok(())
             };
@@ -316,8 +602,6 @@ impl ReplayRecord {
                     == crate::payload::payload_commitment(auction, self.descriptor, &[]).0,
             "signed payload mismatch"
         );
-        let container =
-            |fields: &[Root]| tree_hash::merkle_root(fields.as_flattened(), fields.len()).0;
         let open_root = self.open.tree_hash_root().0;
         signed(
             b"METIS_OPEN_SIGN",
@@ -326,10 +610,10 @@ impl ReplayRecord {
             validator,
         )?;
         ensure!(
-            body.open_root == container(&[open_root, self.open_signature.tree_hash_root().0]),
+            body.open_root == open_root,
             "signed Open commitment mismatch"
         );
-        let packet = |b: &Bid, sig: &[u8; 65], d: ObjectDescriptor| -> anyhow::Result<Root> {
+        let packet = |b: &Bid, sig: &Signature, d: ObjectDescriptor| -> anyhow::Result<Root> {
             ensure!(
                 b.auction_id == auction.0
                     && d.object_type == 1
@@ -338,12 +622,13 @@ impl ReplayRecord {
                     && b.payload == crate::payload::payload_commitment(auction, d, &[]).0,
                 "invalid bid descriptor"
             );
-            signed(b"METIS_BID_SIGN", b.tree_hash_root().0, sig, &bidder(b)?)?;
-            Ok(container(&[
-                b.tree_hash_root().0,
-                sig.tree_hash_root().0,
-                d.tree_hash_root().0,
-            ]))
+            let key = bidder(b)?;
+            ensure!(
+                crate::native_key_id(instance, &key) == b.sequencer_key_id,
+                "bid KeyID differs from parent binding"
+            );
+            signed(b"METIS_BID_SIGN", b.tree_hash_root().0, sig, &key)?;
+            Ok(b.id())
         };
         let winner = packet(&self.bid, &self.bid_signature, self.descriptor)?;
         let mut packets = vec![winner];
@@ -372,7 +657,7 @@ impl ReplayRecord {
             &self.selection_signature,
             validator,
         )?;
-        let selection_id = container(&[selection, self.selection_signature.tree_hash_root().0]);
+        let selection_id = self.selection.id();
         ensure!(
             body.selection_root == selection_id
                 && self.selection.winning_bid == winner
@@ -434,12 +719,70 @@ impl ReplayRecord {
                 "invalid NO_REVEAL input"
             );
         } else {
+            use ssz::{Decode, Encode};
             ensure!(
                 !self.original_input.is_empty()
                     && self.descriptor == ObjectDescriptor::new(1, 1, &self.original_input),
                 "unattributable reveal bytes"
             );
+            let canonical = Input::from_ssz_bytes(&self.original_input)
+                .is_ok_and(|input| input.as_ssz_bytes().as_slice() == &self.original_input[..]);
+            ensure!(
+                matches!(
+                    (h.kind, body.predicate, canonical),
+                    (1, 0, true)
+                        | (3, INVALID_CANDIDATE_SSZ, false)
+                        | (3, INVALID_EXECUTION_HASH | INVALID_KEY_REVEAL, true)
+                ),
+                "candidate encoding contradicts signed result"
+            );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod key_reveal_tests {
+    use super::*;
+    use ssz::{Decode, Encode};
+
+    #[test]
+    fn variable_key_reveal_wire() {
+        let vector: serde_json::Value =
+            serde_json::from_str(include_str!("../../../spec/state/key-reveal.json")).unwrap();
+        let wire =
+            alloy_primitives::hex::decode(vector["wireOnlyExample"]["ssz"].as_str().unwrap())
+                .unwrap();
+        let id = &vector["keyIDExample"];
+        let hex = |field: &str| alloy_primitives::hex::decode(id[field].as_str().unwrap()).unwrap();
+        assert_eq!(
+            crate::consensus_key_id(
+                hex("network").try_into().unwrap(),
+                id["algorithm"].as_u64().unwrap().try_into().unwrap(),
+                &hex("key")
+            )
+            .as_slice(),
+            hex("id")
+        );
+        let list = VariableList::<KeyReveal, U16>::from_ssz_bytes(&wire).unwrap();
+        assert_eq!(list.as_ssz_bytes(), wire);
+        assert_eq!(&list[0].public_key[..], &[0xaa, 0xbb]);
+        assert_eq!(&list[1].proof[..], &[0xee, 0xff]);
+        for (key, proof) in [(17u32, 20u32), (19, 20), (18, 17), (18, 22)] {
+            let mut item = wire[8..29].to_vec();
+            item[10..14].copy_from_slice(&key.to_le_bytes());
+            item[14..18].copy_from_slice(&proof.to_le_bytes());
+            assert!(KeyReveal::from_ssz_bytes(&item).is_err());
+        }
+        for (key_len, proof_len, valid) in [
+            (8192usize, 65536usize, true),
+            (8193, 1, false),
+            (1, 65537, false),
+        ] {
+            let mut bytes = vec![0; 18 + key_len + proof_len];
+            bytes[10..14].copy_from_slice(&18u32.to_le_bytes());
+            bytes[14..18].copy_from_slice(&((18 + key_len) as u32).to_le_bytes());
+            assert_eq!(KeyReveal::from_ssz_bytes(&bytes).is_ok(), valid);
+        }
     }
 }

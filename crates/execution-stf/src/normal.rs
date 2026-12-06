@@ -41,7 +41,8 @@ pub struct Context<'a> {
     pub origin_storage_root: Option<B256>,
     pub withdrawals: &'a [Withdrawal],
     /// CL decisions for funded requests, ordered as in the returned Hub prefix.
-    pub deposit_outcomes: &'a [bool],
+    pub deposit_outcomes: &'a [(metis_protocol::hub::HubRequest, bool)],
+    pub key_reveal_bytes: &'a [u8],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +105,7 @@ pub(super) fn execute_block(
         origin_storage_root,
         withdrawals,
         deposit_outcomes,
+        key_reveal_bytes,
     } = context;
     ensure!(
         h.hash_slow() == execution_hash,
@@ -315,37 +317,33 @@ pub(super) fn execute_block(
         requests.push_request_with_type(metis_protocol::hub::REQUEST_TYPE, prefix.iter().copied());
     }
     let mut deposited = U256::ZERO;
-    let mut outcomes = deposit_outcomes.iter();
-    for request in items {
-        if metis_protocol::hub::kind::funded(request.kind) {
-            let accepted = *outcomes.next().context("missing deposit outcome")?;
-            let escrow = profile.addresses["L2DepositEscrow"];
-            let call = resolveCall {
-                sequence: request.sequence,
-                applicant: request.applicant,
-                recipient: request.recipient,
-                amount: request.amount,
-                accepted,
-            };
-            system_call(
-                spec_id,
-                &mut db,
-                block.clone(),
-                chain_id,
+    for (request, accepted) in deposit_outcomes {
+        let accepted = *accepted;
+        let escrow = profile.addresses["L2DepositEscrow"];
+        let call = resolveCall {
+            sequence: request.sequence,
+            applicant: request.applicant,
+            recipient: request.recipient,
+            amount: request.amount,
+            accepted,
+        };
+        system_call(
+            spec_id,
+            &mut db,
+            block.clone(),
+            chain_id,
+            escrow,
+            call.abi_encode().into(),
+        )?;
+        if accepted {
+            deposited += U256::from(request.amount) * U256::from(GWEI_TO_WEI);
+            db.adjust_balance(
                 escrow,
-                call.abi_encode().into(),
+                U256::from(request.amount) * U256::from(GWEI_TO_WEI),
+                false,
             )?;
-            if accepted {
-                deposited += U256::from(request.amount) * U256::from(GWEI_TO_WEI);
-                db.adjust_balance(
-                    escrow,
-                    U256::from(request.amount) * U256::from(GWEI_TO_WEI),
-                    false,
-                )?;
-            }
         }
     }
-    ensure!(outcomes.next().is_none(), "unused deposit outcome");
     let mut outbox = None;
     if let Some(domain) = outbox_domain {
         let (_, _, raw) = system_call(
@@ -363,6 +361,12 @@ pub(super) fn execute_block(
                 raw.iter().copied(),
             );
         }
+    }
+    if !key_reveal_bytes.is_empty() {
+        requests.push_request_with_type(
+            metis_protocol::hub::KEY_REVEAL_TYPE,
+            key_reveal_bytes.iter().copied(),
+        );
     }
     ensure!(
         h.requests_hash == Some(requests.requests_hash()),

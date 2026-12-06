@@ -47,7 +47,7 @@ func OutboxFromRequests(requests [][]byte, domain common.Hash) (OutboxCheckpoint
 			return result, errors.New("noncanonical execution request family")
 		}
 		switch req[0] {
-		case HubRequestType:
+		case HubRequestType, KeyRevealRequestType:
 			continue
 		case OutboxRequestType:
 			var err error

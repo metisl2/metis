@@ -12,7 +12,7 @@ Start with the behavior under audit. Each chapter identifies implementation entr
 
 ## Native Protocol
 
-[Specification Index V1.17.4](protocol/README.md)
+[Specification Index V1.17.11](protocol/README.md)
 
 | Chapter | Audit Scope |
 | --- | --- |
@@ -40,7 +40,7 @@ Start with the behavior under audit. Each chapter identifies implementation entr
 
 ## DA, Proof, and Settlement
 
-[Specification Index V2.0.6](da-settlement/README.md)
+[Specification Index V2.0.13](da-settlement/README.md)
 
 | Chapter | Audit Scope |
 | --- | --- |

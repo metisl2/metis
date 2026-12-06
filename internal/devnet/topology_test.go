@@ -11,8 +11,12 @@ import (
 	"strings"
 	"testing"
 
+	"crypto/mldsa"
+
 	"github.com/ethereum/go-ethereum/accounts/keystore"
-	"github.com/ethereum/go-ethereum/crypto"
+
+	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/signer"
 
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
@@ -33,7 +37,7 @@ func TestInitPreservesRotatedOperator(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key, err := crypto.GenerateKey()
+	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,11 +45,11 @@ func TestInitPreservesRotatedOperator(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ks := keystore.NewKeyStore(filepath.Join(member, cfg.KeystoreDirectory), keystore.LightScryptN, keystore.LightScryptP)
-	if _, err := ks.ImportECDSA(key, string(pw)); err != nil {
+	cfg.KeyFile = "rotated.key"
+	if err := signer.SaveKey(filepath.Join(member, cfg.KeyFile), string(pw), key, keystore.LightScryptN); err != nil {
 		t.Fatal(err)
 	}
-	cfg.PublicKey = crypto.CompressPubkey(&key.PublicKey)
+	cfg.PublicKey = key.PublicKey().Bytes()
 	raw, err := json.Marshal(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -60,12 +64,12 @@ func TestInitPreservesRotatedOperator(t *testing.T) {
 	if err != nil || !bytes.Equal(actual, raw) {
 		t.Fatal("rotated operator configuration changed", err)
 	}
-	backend, err := signing.OpenKeystore(filepath.Join(member, cfg.KeystoreDirectory), filepath.Join(member, cfg.PasswordFile), crypto.PubkeyToAddress(key.PublicKey))
+	backend, err := signer.LoadKey(filepath.Join(member, cfg.KeyFile), string(pw), cfg.Coinbase)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := backend.Lock(); err != nil {
-		t.Fatal(err)
+	if backend.PublicKey() != protocol.NativePublicKey(cfg.PublicKey) {
+		t.Fatal("rotated public key mismatch")
 	}
 }
 
@@ -148,16 +152,16 @@ func TestDevelopmentOperatorPasswordFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pub, err := crypto.DecompressPubkey(cfg.PublicKey)
+	password, err := signing.ReadPasswordFile(filepath.Join(dir, cfg.PasswordFile))
 	if err != nil {
 		t.Fatal(err)
 	}
-	key, err := signing.OpenKeystore(filepath.Join(dir, cfg.KeystoreDirectory), filepath.Join(dir, cfg.PasswordFile), crypto.PubkeyToAddress(*pub))
+	key, err := signer.LoadKey(filepath.Join(dir, cfg.KeyFile), password, cfg.Coinbase)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := key.Lock(); err != nil {
-		t.Fatal(err)
+	if key.PublicKey() != protocol.NativePublicKey(cfg.PublicKey) {
+		t.Fatal("public key mismatch")
 	}
 }
 

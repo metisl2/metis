@@ -59,13 +59,27 @@ type VerifiedResult struct {
 
 // Begin the native transition and connect its request consumer to the same EL candidate.
 func (n Round) BeginNormal(frozen *execution.NormalContext, h *types.Header, height, index, bid uint64) (*state.BidState, error) {
+	request, err := n.keyRequestContext(frozen.KeyReveals)
+	if err != nil {
+		return nil, err
+	}
+	return n.beginNormal(frozen, h, height, index, bid, request)
+}
+
+func (n Round) keyRequestContext(reveals []protocol.KeyReveal) (state.RequestContext, error) {
+	request := state.RequestContext{Instance: n.Image.ConsensusProfile().Instance, Hub: n.Frozen.Hub, Parent: n.Native}
+	err := request.AuthenticateKeyReveals(reveals)
+	return request, err
+}
+
+func (n Round) beginNormal(frozen *execution.NormalContext, h *types.Header, height, index, bid uint64, request state.RequestContext) (*state.BidState, error) {
+	request.Height, request.ExecutionHeight, request.Time = height, h.Number.Uint64(), h.Time
 	native, withdrawals, err := n.Native.BeginNormal(index, bid, h.Number.Uint64())
 	if err != nil {
 		return nil, err
 	}
 	frozen.Withdrawals = withdrawals
-	request := state.RequestContext{Instance: n.Image.ConsensusProfile().Instance, Hub: frozen.Hub, Height: height, ExecutionHeight: h.Number.Uint64(), Time: h.Time, Parent: n.Native}
-	frozen.Consume = func(requests []protocol.HubRequest) ([]bool, error) {
+	frozen.Consume = func(requests []protocol.HubRequest) ([]protocol.DepositResolution, error) {
 		return native.EndNormal(request, index, bid, requests)
 	}
 	return &native, nil
@@ -73,6 +87,14 @@ func (n Round) BeginNormal(frozen *execution.NormalContext, h *types.Header, hei
 
 // PreExecuteNormal builds an isolated successor against this round's authenticated parent.
 func (n Round) PreExecuteNormal(ctx context.Context, o *protocol.Open, index uint64, input *protocol.Input) (*CandidateTransition, error) {
+	request, err := n.keyRequestContext(input.KeyReveals)
+	if err != nil {
+		return nil, err
+	}
+	return n.preExecuteNormal(ctx, o, index, input, request)
+}
+
+func (n Round) preExecuteNormal(ctx context.Context, o *protocol.Open, index uint64, input *protocol.Input, request state.RequestContext) (*CandidateTransition, error) {
 	if err := n.ValidateOpen(*o); err != nil {
 		return nil, err
 	}
@@ -87,11 +109,16 @@ func (n Round) PreExecuteNormal(ctx context.Context, o *protocol.Open, index uin
 	if err != nil {
 		return nil, err
 	}
+	frozen := n.FrozenExecution()
+	frozen.KeyReveals = input.KeyReveals
+	native, err := n.beginNormal(&frozen, h, o.Height, index, input.BidGwei, request)
+	if err != nil {
+		return nil, err
+	}
 	db, err := n.OpenCandidateState(parent.Root)
 	if err != nil {
 		return nil, err
 	}
-	frozen := n.FrozenExecution()
 	txs := make(types.Transactions, len(input.Transactions))
 	for i, raw := range input.Transactions {
 		tx := new(types.Transaction)
@@ -99,10 +126,6 @@ func (n Round) PreExecuteNormal(ctx context.Context, o *protocol.Open, index uin
 			return nil, err
 		}
 		txs[i] = tx
-	}
-	native, err := n.BeginNormal(&frozen, h, o.Height, index, input.BidGwei)
-	if err != nil {
-		return nil, err
 	}
 	c, err := execution.ExecuteNormal(ctx, n.Chain, parent, db, h, txs, frozen, n.CollectWitness)
 	if err != nil {

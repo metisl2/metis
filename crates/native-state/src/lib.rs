@@ -21,9 +21,14 @@ impl TryFrom<&[u8]> for Hash {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct NetworkInstanceID(pub Hash);
 
+/// Canonical public key in the active ML-DSA-65 source profile.
+pub type NativePublicKey = [u8; 1952];
+
 pub const MAX_SEQUENCERS: usize = 16;
 
 pub mod namespace {
+    pub const KEY_RECORD: u16 = 22;
+    pub const PENDING_KEY: u16 = 23;
     pub const VALIDATOR_BID: u16 = 1;
     pub const SEQUENCER_REWARD: u16 = 2;
     pub const VALIDATOR: u16 = 3;

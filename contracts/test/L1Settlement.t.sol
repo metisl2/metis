@@ -86,7 +86,7 @@ contract L1SettlementTest is Test {
         SettlementPublicValues memory values;
         bytes memory callData =
             abi.encodeCall(L1Settlement.acceptRange, (manifest, lengths, openings, values, new bytes(32)));
-        assertEq(callData.length, 56836);
+        assertEq(callData.length, 56900);
     }
 
     function testFirstActiveSettlementWritesOnlyAcceptedRecordAndHead() public {
@@ -233,7 +233,7 @@ contract L1SettlementTest is Test {
     function testWrapperAuthorizationAndActualCarrierIdentity() public {
         bytes32[] memory expected = new bytes32[](1);
         expected[0] = bytes32(uint256(1) << 248);
-        BatchManifest memory m = BatchManifest(NETWORK, PROFILE, PROFILE, 1, 1, 1, 0, 0, 0, 42, expected);
+        BatchManifest memory m = BatchManifest(NETWORK, PROFILE, PROFILE, 1, 1, INSTANCE, 1, 1, 0, 0, 0, 42, expected);
         bytes32 id = batchId(m);
         bytes32[] memory actual = new bytes32[](1);
         actual[0] = bytes32(uint256(expected[0]) + 1);
@@ -256,7 +256,8 @@ contract L1SettlementTest is Test {
         bytes32[] memory hashes = new bytes32[](2);
         hashes[0] = bytes32(uint256(1) << 248);
         hashes[1] = bytes32(uint256(hashes[0]) + 1);
-        BatchManifest memory m = BatchManifest(NETWORK, PROFILE, PROFILE, 1, 1, 2, 0, 0, 0, TWO_BLOB_MIN_BYTES, hashes);
+        BatchManifest memory m =
+            BatchManifest(NETWORK, PROFILE, PROFILE, 1, 1, INSTANCE, 1, 2, 0, 0, 0, TWO_BLOB_MIN_BYTES, hashes);
         bytes32 id = batchId(m);
         bytes32[] memory part = new bytes32[](1);
         part[0] = hashes[1];
@@ -412,6 +413,8 @@ contract L1SettlementTest is Test {
             PROFILE,
             PROFILE,
             1,
+            1,
+            INSTANCE,
             parent.consensusHeight + 1,
             parent.consensusHeight + 1,
             parent.consensusBlockID,

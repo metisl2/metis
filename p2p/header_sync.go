@@ -91,7 +91,9 @@ func (s HeaderExchange) importHeader(ctx context.Context, id peer.ID, h protocol
 		return err
 	}
 	r, err := protocol.DecodeRecord(b.Record)
-	if err != nil || r.Header != h.Header || r.Signature != h.Signature {
+	// ObserveNext authenticates the announcement and Install independently verifies
+	// the bundle signatures. The two signatures may differ for the same header.
+	if err != nil || r.Header != h.Header {
 		return ErrInvalidBundle
 	}
 	return s.Install(ctx, id, h, b)

@@ -28,7 +28,7 @@ impl InvalidWire {
             DecodeError::UnionSelectorInvalid(_) => "unknown_selector",
             DecodeError::BytesInvalid(message)
                 if message.starts_with("VariableList of ")
-                    && message.ends_with(" exceeds maximum of 96") =>
+                    && message.ends_with(" exceeds maximum of 3309") =>
             {
                 "signature_limit"
             }

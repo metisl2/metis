@@ -1,7 +1,6 @@
 package p2p
 
 import (
-	"bytes"
 	"errors"
 	"maps"
 	"slices"
@@ -32,16 +31,24 @@ func (store *AuctionStore) PutVerified(ref AuctionRef, a *protocol.PublicAuction
 	} else if store.latest.Selection != (common.Hash{}) && ref.Selection != (common.Hash{}) && store.latest.Selection != ref.Selection {
 		return nil, errors.New("cached selection reference differs")
 	}
-	added, err := missingAuctionStages(ref, *a, prior)
-	if err != nil || len(added) == 0 {
-		return nil, err
-	}
 	var recoveryRoot common.Hash
 	if ref.Round > 0 {
-		recoveryRoot, err = a.Recovery.HashTreeRoot()
+		notice := a.Recovery.ActualRecoveryNotice
+		if notice == nil {
+			return nil, protocol.ErrDecisionRecovery
+		}
+		root, err := protocol.HashTreeRoot(&notice.Notice)
 		if err != nil {
 			return nil, err
 		}
+		recoveryRoot = root
+		if prior[ref] != nil && store.recoveryRoot != recoveryRoot {
+			return nil, errors.New("public recovery notice differs at the same round")
+		}
+	}
+	added, err := missingAuctionStages(ref, *a, prior)
+	if err != nil || len(added) == 0 {
+		return nil, err
 	}
 	if prior == nil {
 		store.objects = added
@@ -60,15 +67,14 @@ func (store *AuctionStore) PutVerified(ref AuctionRef, a *protocol.PublicAuction
 func missingAuctionStages(ref AuctionRef, object protocol.PublicAuction, prior map[AuctionRef][]byte) (map[AuctionRef][]byte, error) {
 	added := make(map[AuctionRef][]byte)
 	for {
+		// The node authenticated the entire snapshot before insertion. AuctionID and
+		// SelectionID commit to their objects; a known stage retains its first sidecar.
+		if prior[ref] != nil {
+			return added, nil
+		}
 		raw, err := protocol.MarshalSSZ(&object)
 		if err != nil {
 			return nil, err
-		}
-		if saved := prior[ref]; saved != nil {
-			if !bytes.Equal(saved, raw) {
-				return nil, errors.New("public object differs at the same reference")
-			}
-			return added, nil
 		}
 		added[ref] = raw
 		switch {

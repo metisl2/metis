@@ -1,0 +1,18 @@
+{
+  "networkInstanceId": "0x8343b3fe9d19a815552ab45d8a5cda2d59f868033c5b5ea11e83cdb925af5d84",
+  "settlementProfileId": "0x0000000000000000000000000000000000000000000000000000000000000004",
+  "sourceProtocolProfileId": "0x039e0071bc50a1116657b4a01f4e5291238b45eca382283124491dded5cbf80c",
+  "daCodecVersion": 1,
+  "replayMode": 1,
+  "authListCommitment": "0xcd37f6f4fee6825ae952cf3d1b5ef205bd07b4ebde1f11e8e0c29006c66c8be9",
+  "startHeight": 7,
+  "endHeight": 11,
+  "parentBlockId": "0x5deb4b1a55a57a799500b56a320c1359c9ee4c3a77242328b693a474b955bacc",
+  "lastBlockId": "0x8db082b3209e0a716c859db8c55e7c348c07927018f407f1db0e98ee93a9acff",
+  "replayCommitment": "0xaccf577ba1e204b2f71fe278e3be2aab72d1019079b1990b19c015c4d89f7e88",
+  "encodedLength": 200055,
+  "blobVersionedHashes": [
+    "0x013130c76273c57774269204793c8c376645c7fd4265c6759ebe657502ec7059",
+    "0x01fcf844940b749b8d5c5b787c115961b8d082ecff7b4b4eb1dad98511f3c898"
+  ]
+}

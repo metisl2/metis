@@ -182,12 +182,13 @@ fn verify_recovery(
         start = n.window_start;
         deadline = n.window_start + o.reveal_window;
         assert_eq!(n.reveal_deadline, deadline);
-        let signer = signing::recover_signer(
+        let valid = signing::verifies(
             b"METIS_RECOVERY_NOTICE_SIGN",
             n.tree_hash_root().0,
             s.original_height_validator_signature(),
+            validator,
         );
-        if signer.as_bytes() != validator {
+        if !valid {
             return Err("wrong signer for METIS_RECOVERY_NOTICE_SIGN");
         }
     }
@@ -225,10 +226,12 @@ fn verify_bid_set<'a>(
 ) -> Result<Root, &'static str> {
     let o = &r.open;
     let b = &r.bid;
-    if signing::recover_signer(b"METIS_OPEN_SIGN", o.tree_hash_root().0, &r.open_signature)
-        .as_bytes()
-        != validator
-    {
+    if !signing::verifies(
+        b"METIS_OPEN_SIGN",
+        o.tree_hash_root().0,
+        &r.open_signature,
+        validator,
+    ) {
         return Err("wrong Open signer");
     }
     let build = tagged(b"METIS_BUILD_CONTEXT", &[&o.as_ssz_bytes()]);
@@ -242,23 +245,22 @@ fn verify_bid_set<'a>(
             &build,
         ],
     );
-    let packet = |bid: &Bid, sig: &[u8; 65], desc: ObjectDescriptor| {
+    let packet = |bid: &Bid, sig: &[u8; 3309], desc: ObjectDescriptor| {
         assert_eq!(bid.auction_id, auction);
         assert_eq!((desc.object_type, desc.codec_version), (1, 1));
         if !(1..=o.max_candidate_bytes).contains(&desc.original_length) {
             return Err("invalid candidate descriptor length");
         }
         assert_eq!(bid.payload, payload_commitment(Hash(auction), desc, &[]).0);
-        if signing::recover_signer(b"METIS_BID_SIGN", bid.tree_hash_root().0, sig).as_bytes()
-            != eligible_key(bid)?
-        {
+        if !signing::verifies(
+            b"METIS_BID_SIGN",
+            bid.tree_hash_root().0,
+            sig,
+            eligible_key(bid)?,
+        ) {
             return Err("wrong Bid signer");
         }
-        Ok(container(&[
-            bid.tree_hash_root().0,
-            sig.tree_hash_root().0,
-            desc.tree_hash_root().0,
-        ]))
+        Ok(tagged(b"METIS_BID_ID", &[&bid.tree_hash_root().0]))
     };
     let winner = packet(b, &r.bid_signature, r.descriptor)?;
     let mut packets = vec![winner];
@@ -536,10 +538,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
         assert_eq!(o.parent.e, e);
         assert_eq!(o.parent.execution_hash, execution_hash);
         assert_eq!(o.parent.execution_root, execution_root);
-        assert_eq!(
-            body.open_root,
-            container(&[o.tree_hash_root().0, r.open_signature.tree_hash_root().0])
-        );
+        assert_eq!(body.open_root, o.tree_hash_root().0);
         let bidder_key = |bid: &Bid, open_time| -> Result<&[u8], &'static str> {
             let member = &members[usize::try_from(bid.sequencer_index).unwrap() - 1];
             assert!(bid.amount > 0 && bid.amount <= m["MaxBidGwei"].as_u64().unwrap());
@@ -594,10 +593,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
             &r.selection_signature,
             &validator,
         );
-        let selection = container(&[
-            r.selection.tree_hash_root().0,
-            r.selection_signature.tree_hash_root().0,
-        ]);
+        let selection = r.selection.id();
         assert_eq!(body.selection_root, selection);
         let deadline = verify_recovery(&r, selection, auction, &validator).unwrap();
         let member = &mut members[(b.sequencer_index - 1) as usize];
@@ -834,7 +830,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
         assert_eq!(hdr.execution_root, execution_root);
         assert_eq!(hdr.execution_hash, execution_hash);
         assert_eq!(body.execution_hash, execution_hash);
-        assert_eq!(body.tree_hash_root().0, hdr.body_root);
+        assert_eq!(body.unsigned().root().0, hdr.body_root);
         signature(
             b"METIS_BLOCK_SIGN",
             hdr.tree_hash_root().0,
@@ -925,10 +921,7 @@ fn recovery_absence_boundaries() {
     let manifest: Value =
         serde_json::from_str(include_str!("../../../spec/genesis/manifest.json")).unwrap();
     let validator = bytes(&manifest["Validator"]["Key"]);
-    let selection = container(&[
-        record.selection.tree_hash_root().0,
-        record.selection_signature.tree_hash_root().0,
-    ]);
+    let selection = record.selection.id();
     let auction = record.bid.auction_id;
     let notice = record
         .body
@@ -1109,10 +1102,7 @@ fn active_auction_history() {
             r.selection.auction_id.as_slice(),
             bytes(&reference["Auction"])
         );
-        let selection = container(&[
-            r.selection.tree_hash_root().0,
-            r.selection_signature.tree_hash_root().0,
-        ]);
+        let selection = r.selection.id();
         assert_eq!(selection.as_slice(), bytes(&reference["Selection"]));
         let round = reference["Round"].as_u64().unwrap();
         assert!(round > 0);

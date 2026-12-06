@@ -267,7 +267,7 @@ func (n *Auction) receiveDirect(ctx context.Context, clock Clock, s *rolesigner.
 	if err != nil {
 		return deliveryReceipt{}, err
 	}
-	selection, err := r.SignedSelection().SelectionID()
+	selection, err := r.Selection.SelectionID()
 	if err != nil {
 		return deliveryReceipt{}, err
 	}

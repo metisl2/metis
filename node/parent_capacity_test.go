@@ -16,6 +16,7 @@ import (
 	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/state"
 	"github.com/metisl2/metis/storage"
 )
 
@@ -130,9 +131,9 @@ func TestSameParentWitnessBound(t *testing.T) {
 
 	// Each non-empty opaque sibling contains a distinct occupied parent leaf.
 	// The union of genesis keys and all previously opened keys covers every write.
-	const normalPaths = 1725 // no-bridge NORMAL transition bound in M0.8
-	const maxLeafRLP = 208   // path, hash and at most 138 preimage bytes
-	const emptyLeafRLP = 69  // two 32-byte strings and empty data, list prefix included
+	const normalPaths = state.MaxFrontierLeaves
+	maxLeafRLP := rlp.ListSize(2*rlp.ListSize(32) + rlp.ListSize(uint64(state.MaxOpenedValueBytes)))
+	const emptyLeafRLP = 69 // two 32-byte strings and empty data, list prefix included
 	// The parent inventory pays for either an opened non-empty preimage
 	// or an opaque sibling. Maximize over their possible split.
 	occupied := uint64(len(paths))

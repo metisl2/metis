@@ -15,7 +15,7 @@ mod requests;
 pub struct Effects {
     pub root: Hash,
     pub withdrawals: Vec<alloy_eips::eip4895::Withdrawal>,
-    pub deposit_outcomes: Vec<bool>,
+    pub deposit_outcomes: Vec<(crate::hub::HubRequest, bool)>,
 }
 
 type Root = [u8; 32];
@@ -34,7 +34,7 @@ struct Bond {
 }
 #[derive(Clone, RlpDecodable, TreeHash)]
 struct Identity {
-    key: [u8; 33],
+    key: crate::NativePublicKey,
     owner: [u8; 20],
     beneficiary: [u8; 20],
     permission: bool,
@@ -81,7 +81,7 @@ struct Custody {
 #[derive(RlpDecodable)]
 struct Config {
     ledger: Ledger,
-    validator: [u8; 33],
+    validator: crate::NativePublicKey,
     delay: u64,
     da: Fees,
     consumed: u64,
@@ -103,6 +103,12 @@ pub struct NativeParent<'a> {
 
 fn container(fields: &[Root]) -> Root {
     tree_hash::merkle_root(fields.as_flattened(), fields.len()).0
+}
+fn key_record_root(key: &crate::NativePublicKey) -> Root {
+    container(&[
+        crate::ML_DSA_65_ALGORITHM.tree_hash_root().0,
+        key.tree_hash_root().0,
+    ])
 }
 fn commit_outbox(
     frontier: &mut Frontier,
@@ -167,8 +173,21 @@ impl<'a> NativeParent<'a> {
         };
         for (i, m) in self.members.iter().enumerate() {
             let k = (i as u64 + 1).to_le_bytes();
+            let identity = &m.identity;
+            let id = crate::native_key_id(self.network.0.0, &identity.key);
+            put(namespace::KEY_RECORD, &id, key_record_root(&identity.key))?;
+            put(
+                namespace::IDENTITY,
+                &k,
+                container(&[
+                    id,
+                    identity.owner.tree_hash_root().0,
+                    identity.beneficiary.tree_hash_root().0,
+                    identity.permission.tree_hash_root().0,
+                    identity.creation.tree_hash_root().0,
+                ]),
+            )?;
             for (ns, root) in [
-                (namespace::IDENTITY, m.identity.tree_hash_root()),
                 (namespace::BOND, m.bond.tree_hash_root()),
                 (namespace::DISCIPLINE, m.discipline.tree_hash_root()),
                 (namespace::NOMINATION, m.nomination.tree_hash_root()),
@@ -177,13 +196,12 @@ impl<'a> NativeParent<'a> {
             }
         }
         let c = &self.config;
+        let id = crate::native_key_id(self.network.0.0, &c.validator);
+        put(namespace::KEY_RECORD, &id, key_record_root(&c.validator))?;
         put(
             namespace::VALIDATOR,
             &[],
-            container(&[
-                c.validator.tree_hash_root().0,
-                c.beneficiary.tree_hash_root().0,
-            ]),
+            container(&[id, c.beneficiary.tree_hash_root().0]),
         )?;
         put(
             namespace::AUCTION,
@@ -218,7 +236,7 @@ impl<'a> NativeParent<'a> {
     pub fn root(&self) -> Result<Hash> {
         self.frontier.root().map_err(anyhow::Error::msg)
     }
-    pub fn validator(&self) -> &[u8; 33] {
+    pub fn validator(&self) -> &crate::NativePublicKey {
         &self.config.validator
     }
     pub fn penalty_gwei(&self) -> u64 {
@@ -235,7 +253,7 @@ impl<'a> NativeParent<'a> {
             f.maximum,
         )
     }
-    pub fn bidder(&self, b: &Bid, open: u64) -> Result<[u8; 33]> {
+    pub fn bidder(&self, b: &Bid, open: u64) -> Result<crate::NativePublicKey> {
         let index = b.sequencer_index.checked_sub(1).context("zero bidder")?;
         let m = self
             .members
@@ -266,6 +284,24 @@ impl<'a> NativeParent<'a> {
         outbox: Option<crate::bridge::Checkpoint>,
     ) -> Result<Effects> {
         self.bidder(&r.bid, r.open.open_time)?;
+        let key_penalty =
+            r.header.kind == 3 && r.body.predicate == crate::normal::INVALID_KEY_REVEAL;
+        let resolved = if r.header.kind == 1 || key_penalty {
+            use ssz::Decode;
+            let input = crate::normal::Input::from_ssz_bytes(&r.original_input)
+                .map_err(|_| anyhow::anyhow!("invalid candidate input"))?;
+            let keys = self.resolve_key_reveals(&input.key_reveals, hub)?;
+            if key_penalty {
+                ensure!(keys.is_none(), "key reveal penalty lacks an invalid reveal");
+                Vec::new()
+            } else {
+                let keys = keys.context("invalid candidate key reveal")?;
+                ensure!(input.bid_gwei == r.bid.amount, "candidate quote differs");
+                keys
+            }
+        } else {
+            Vec::new()
+        };
         let parents = self.members.clone();
         for m in &mut self.members {
             m.qualify(self.config.minimum);
@@ -320,7 +356,7 @@ impl<'a> NativeParent<'a> {
                 }
             }
             self.mature(r.open.execution_time, r.header.execution_height)?;
-            deposit_outcomes = self.consume(&parents, r, hub, requests)?;
+            deposit_outcomes = self.consume(&parents, r, hub, requests, &resolved)?;
             if let Some(checkpoint) = outbox {
                 commit_outbox(&mut self.frontier, self.network, checkpoint)?;
             }

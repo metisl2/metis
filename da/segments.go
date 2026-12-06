@@ -14,7 +14,8 @@ import (
 const (
 	codecNone = 0
 	codecZstd = 1
-	// Development bounds apply to both the encoded batch and total expanded record stream.
+	// Applies independently to the encoded batch and to the expanded record
+	// streams plus their Raw Replay authentication envelope and outer extent.
 	MaxBatchBytes   = 16 << 20
 	MaxBatchBlobs   = (MaxBatchBytes + BlobCapacity - 1) / BlobCapacity
 	MaxSegmentBytes = 4 << 20
@@ -91,9 +92,8 @@ func singleFrame(frame []byte) bool {
 	return false
 }
 
-func decodeSegments(stream []byte) ([][]byte, error) {
+func decodeSegments(stream []byte, remaining int) ([][]byte, error) {
 	var records [][]byte
-	var total uint64
 	for len(stream) > 0 {
 		if len(stream) < segmentHeaderSize {
 			return nil, errors.New("truncated segment header")
@@ -102,31 +102,42 @@ func decodeSegments(stream []byte) ([][]byte, error) {
 		codec, count := le.Uint16(stream), le.Uint32(stream[2:])
 		rawLen, encLen := le.Uint64(stream[6:]), le.Uint64(stream[14:])
 		stream = stream[segmentHeaderSize:]
-		if count == 0 || rawLen == 0 || rawLen > MaxSegmentBytes || rawLen > MaxBatchBytes-total || encLen == 0 || encLen > uint64(len(stream)) {
+		if count == 0 || rawLen == 0 || rawLen > MaxSegmentBytes || encLen == 0 || encLen > uint64(len(stream)) {
 			return nil, errors.New("segment exceeds extent or resource limit")
 		}
-		total += rawLen
+		if int(rawLen) > remaining {
+			return nil, errors.New("batch expanded byte budget exceeded")
+		}
+		remaining -= int(rawLen)
 		body := stream[:encLen]
 		stream = stream[encLen:]
 		body, err := decodeBody(codec, body, rawLen)
 		if err != nil {
 			return nil, err
 		}
-		for range count {
-			if len(body) < 4 {
-				return nil, errors.New("missing record length")
-			}
-			n := le.Uint32(body)
-			body = body[4:]
-			if n == 0 || n > protocol.MaxRecordBytes || uint64(n) > uint64(len(body)) {
-				return nil, errors.New("invalid record length")
-			}
-			records = append(records, body[:n:n])
-			body = body[n:]
+		records, err = appendSegmentRecords(records, body, count)
+		if err != nil {
+			return nil, err
 		}
-		if len(body) > 0 {
-			return nil, errors.New("trailing segment bytes")
+	}
+	return records, nil
+}
+
+func appendSegmentRecords(records [][]byte, body []byte, count uint32) ([][]byte, error) {
+	for range count {
+		if len(body) < 4 {
+			return nil, errors.New("missing record length")
 		}
+		n := binary.LittleEndian.Uint32(body)
+		body = body[4:]
+		if n == 0 || n > protocol.MaxRecordBytes || uint64(n) > uint64(len(body)) {
+			return nil, errors.New("invalid record length")
+		}
+		records = append(records, body[:n:n])
+		body = body[n:]
+	}
+	if len(body) > 0 {
+		return nil, errors.New("trailing segment bytes")
 	}
 	return records, nil
 }

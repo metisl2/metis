@@ -177,6 +177,23 @@ func TestCrossNetworkHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	manifest.Instance[0] ^= 1
+	for i := 0; i <= len(manifest.Sequencers); i++ {
+		role := &manifest.Validator
+		var owner common.Address
+		if i > 0 {
+			member := &manifest.Sequencers[i-1]
+			role, owner = &member.Role, member.Owner
+		}
+		key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{byte(i + 1)}, 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := protocol.GenesisProofDigest(protocol.NetworkInstanceID(manifest.Instance), uint64(i), owner, role.Beneficiary, protocol.NativePublicKey(role.Key))
+		role.ProofOfPossession, err = testsigner.Sign(d[:], key)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	raw, err := json.Marshal(manifest)
 	if err != nil {
 		t.Fatal(err)
@@ -258,7 +275,7 @@ func TestOperatorRouteRenewal(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = s.signer.Close() })
-	auth := consensus.RouteAuthority{Operators: map[uint64][33]byte{0: [33]byte(s.signer.PublicKey())}}
+	auth := consensus.RouteAuthority{Operators: map[uint64]protocol.NativePublicKey{0: protocol.NativePublicKey(s.signer.PublicKey())}}
 	const issued = 100
 	first, err := s.operatorRoute(t.Context(), auth, protocol.SignedRoute{}, issued)
 	if err != nil {

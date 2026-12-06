@@ -1,6 +1,6 @@
 # DA, Proof, and Settlement Specification
 
-Version V2.0.6 (2026-11-28). Article numbers are sequential within this specification.
+Version V2.0.13 (2026-12-06). Article numbers are sequential within this specification.
 
 This repository delivers Replay DA, shared Rust STF, historical authentication, and settlement interfaces. The production proof and verification backend are provided by an external Prover project. For interfaces, inputs, and expected outputs, refer to [External Prover Delivery](proof.md#external-prover-delivery). The development evidence and items pending release for DZ01–DZ13 are available in [M5](../../plans/m5.md) and [Release Plan](../../release.md). [Design Audit Index](../README.md) / [Specification Version and Responsibilities](../protocol/architecture.md#04-implementation-and-document-boundaries).
 

@@ -1,8 +1,9 @@
 package node
 
 import (
+	"bytes"
 	"errors"
-	"fmt"
+	"reflect"
 
 	"github.com/ethereum/go-ethereum/common"
 
@@ -32,16 +33,78 @@ func (n *Node) checkConflict(known, incoming []byte, r *protocol.Record) error {
 	if err != nil {
 		return err
 	}
-	installed := protocol.SignedHeader{Header: prior.Header, Signature: prior.Signature}
-	candidate := protocol.SignedHeader{Header: r.Header, Signature: r.Signature}
-	conflict, err := consensus.HeaderConflict(installed, candidate)
+	if prior.Header != r.Header {
+		installed := protocol.SignedHeader{Header: prior.Header, Signature: prior.Signature}
+		candidate := protocol.SignedHeader{Header: r.Header, Signature: r.Signature}
+		conflict, err := n.headerConflict(installed, candidate)
+		if err != nil {
+			return err
+		}
+		if conflict {
+			return n.haltOnConflict(incoming)
+		}
+	}
+	return n.verifyRecordRepresentation(prior, r)
+}
+
+// VerifyInstalledRecord opens a Raw record against the installed objects and
+// original role keys at height. This read-only check also accepts an equivalent
+// signature representation from an independent archive.
+func (v *History) VerifyInstalledRecord(height uint64, raw []byte) (*protocol.Record, error) {
+	known, err := v.Records().InstalledRecord(height)
+	if err != nil {
+		return nil, err
+	}
+	prior, err := protocol.DecodeRecord(known)
+	if err != nil || bytes.Equal(raw, known) {
+		return prior, err
+	}
+	r, err := protocol.DecodeRecord(raw)
+	if err != nil {
+		return nil, err
+	}
+	if err := v.verifyRecordRepresentation(prior, r); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+func (n *History) verifyRecordRepresentation(prior, r *protocol.Record) error {
+	a, err := prior.ReplayInputs()
 	if err != nil {
 		return err
 	}
-	if !conflict {
+	b, err := r.ReplayInputs()
+	if err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(a, b) {
 		return errors.New("record differs from installed or pending history")
 	}
-	return n.haltOnConflict(incoming)
+	// The canonical objects and responsibilities are identical. Independently
+	// authenticate each replacement representation against its historical role.
+	statements, err := b.AuthStatements(protocol.BlockIDDomain(n.profile.BlockDomain))
+	if err != nil {
+		return err
+	}
+	parent, err := n.NativeAtHead(prior.Open.Parent)
+	if err != nil {
+		return err
+	}
+	sigs := r.RawSignatures()
+	if len(sigs) != len(statements) {
+		return errors.New("incomplete raw signatures")
+	}
+	for i, statement := range statements {
+		key := parent.ValidatorKey
+		if statement.Purpose == protocol.BidSigning {
+			key = parent.Members[statement.Entity].Key
+		}
+		if err := protocol.VerifyNativeDigest(statement.Digest[:], sigs[i][:], key[:]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (n *Node) haltOnConflict(incoming []byte) error {
@@ -61,6 +124,18 @@ func (n *Node) markHalted() {
 	}
 }
 
+func (n *Node) headerConflict(prior, incoming protocol.SignedHeader) (bool, error) {
+	parent, err := n.Records().InstalledHeadAt(prior.Header.Height - 1)
+	if err != nil {
+		return false, err
+	}
+	native, err := n.NativeAtHead(parent)
+	if err != nil {
+		return false, err
+	}
+	return consensus.HeaderConflict(prior, incoming, native.ValidatorKey)
+}
+
 // CheckInstalledHeader persists authenticated evidence of a second signed result.
 func (n *Node) CheckInstalledHeader(h protocol.SignedHeader) error {
 	if n.halted {
@@ -73,12 +148,12 @@ func (n *Node) CheckInstalledHeader(h protocol.SignedHeader) error {
 	if h == prior {
 		return nil
 	}
-	conflict, err := consensus.HeaderConflict(prior, h)
+	conflict, err := n.headerConflict(prior, h)
 	if err != nil {
 		return err
 	}
 	if !conflict {
-		return fmt.Errorf("%w: header differs from installed signed result", consensus.ErrInvalidSignedHeader)
+		return nil
 	}
 	raw, err := protocol.MarshalSSZ(&h)
 	if err != nil {

@@ -15,6 +15,7 @@ type Head struct {
 }
 
 type Open struct {
+	ValidatorKeyID                                                                                 Hash
 	Instance, ProtocolProfile, ExecutionProfile                                                    common.Hash
 	Parent                                                                                         Head
 	Height, Attempt, OpenTime, ExecutionTime, BidDeadline, SelectionDeadline, RevealWindow, Pacing uint64
@@ -27,9 +28,11 @@ type Input struct {
 	Random   common.Hash
 	BidGwei  uint64
 	// Each element is an EIP-2718 signed transaction in canonical binary form.
-	Transactions [][]byte `ssz-max:"1024,1048576"`
+	Transactions [][]byte    `ssz-max:"1024,1048576"`
+	KeyReveals   []KeyReveal `ssz-max:"16"`
 }
 type Bid struct {
+	SequencerKeyID         Hash
 	AuctionID              common.Hash
 	SequencerIndex, Amount uint64
 	Payload                Hash
@@ -55,38 +58,38 @@ type ResultHeader struct {
 // SignedHeader is the installed result announcement shared by range and gossip.
 type SignedHeader struct {
 	Header    ResultHeader
-	Signature [65]byte
+	Signature NativeSignature
 }
 type Record struct {
 	Open               Open
-	OpenSignature      [65]byte
+	OpenSignature      NativeSignature
 	Descriptor         ObjectDescriptor
 	Bid                Bid
-	BidSignature       [65]byte
+	BidSignature       NativeSignature
 	OtherBids          []SignedBid `ssz-max:"15"`
 	Selection          Selection
-	SelectionSignature [65]byte
+	SelectionSignature NativeSignature
 	OriginalInput      []byte `ssz-max:"1048576"`
 	Body               ResultBody
 	Header             ResultHeader
-	Signature          [65]byte
+	Signature          NativeSignature
 }
 
 type SignedBid struct {
 	Bid        Bid
-	Signature  [65]byte
+	Signature  NativeSignature
 	Descriptor ObjectDescriptor
 }
 type BidSet struct {
-	Entries []SignedBid `ssz-max:"16"`
+	Entries []common.Hash `ssz-max:"16"`
 }
 type SignedOpen struct {
 	Open      Open
-	Signature [65]byte
+	Signature NativeSignature
 }
 type SignedSelection struct {
 	Selection Selection
-	Signature [65]byte
+	Signature NativeSignature
 }
 
 // DeliveryAuthorization is the winner's original signed selection and recovery notice.
@@ -95,8 +98,22 @@ type DeliveryAuthorization struct {
 	Recovery DecisionRecovery
 }
 
-// SelectionID commits to the selection and its original validator signature.
-func (s SignedSelection) SelectionID() (common.Hash, error) { return HashTreeRoot(&s) }
+func (s *Selection) SelectionID() (common.Hash, error) {
+	return auctionObjectID("METIS_SELECTION_ID", s)
+}
+
+func (b *Bid) BidID() (common.Hash, error) {
+	return auctionObjectID("METIS_BID_ID", b)
+}
+
+// Both objects include AuctionID, which binds the network, profile, parent and attempt.
+func auctionObjectID[T Bid | Selection](domain string, object *T) (common.Hash, error) {
+	root, err := HashTreeRoot(object)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	return domainID(domain, root[:]), nil
+}
 
 func (r *Record) SignedSelection() SignedSelection {
 	return SignedSelection{Selection: r.Selection, Signature: r.SelectionSignature}
@@ -106,11 +123,11 @@ func (r *Record) SignedSelection() SignedSelection {
 // The signed parent identifies the previous plan input in the installed state.
 type PublicAuction struct {
 	Open               Open
-	OpenSignature      [65]byte
+	OpenSignature      NativeSignature
 	Plan               []byte      `ssz-max:"1024"`
 	Bids               []SignedBid `ssz-max:"16"`
 	Selection          Selection
-	SelectionSignature [65]byte
+	SelectionSignature NativeSignature
 	Recovery           DecisionRecovery
 }
 
@@ -127,7 +144,7 @@ func (r *Record) PublicAuction(plan []byte) PublicAuction {
 func (a *PublicAuction) Identities() (auction, selection common.Hash, err error) {
 	auction, err = a.Open.AuctionID()
 	if err == nil && len(a.Bids) > 0 {
-		selection, err = (SignedSelection{a.Selection, a.SelectionSignature}).SelectionID()
+		selection, err = a.Selection.SelectionID()
 	}
 	return
 }

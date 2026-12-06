@@ -4,16 +4,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import {
-  concatHex,
-  encodeFunctionData,
-  keccak256,
-  padHex,
-  parseAbi,
-  stringToHex,
-  toHex,
-  zeroAddress,
-} from "viem";
+import { encodeFunctionData, keccak256, parseAbi, toHex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import {
   api,
@@ -32,12 +23,7 @@ const hub = json("genesis/profile.json").SystemAddresses.L2RequestHub;
 const owner = privateKeyToAccount(toHex(3, { size: 32 }));
 const newKey = toHex(9, { size: 32 });
 const next = privateKeyToAccount(newKey);
-const operator =
-  (Number(BigInt(next.publicKey) & 1n) ? "0x03" : "0x02") + next.publicKey.slice(4, 68);
-const abi = parseAbi([
-  "function setSequencerKey(uint64,bytes,bytes) returns(uint64)",
-  "function requestSchema() view returns(bytes32)",
-]);
+const abi = parseAbi(["function setSequencerKey(uint64,bytes32) returns(uint64)"]);
 const rpc = async (name, method, ...params) => {
   const r = await api(root, name, "/", { jsonrpc: "2.0", id: 1, method, params });
   if (r.error) throw Error(method + ": " + r.error.message);
@@ -88,39 +74,30 @@ try {
   assert.deepEqual(custody.head, before.head);
   const other = await rpc("full", "metis_getSequencer", "0x2");
   assert.equal(BigInt(custody.bondGwei), BigInt(before.activeGwei) + BigInt(other.activeGwei));
-  const schema = await rpc(
-    "full",
-    "eth_call",
-    { to: hub, data: encodeFunctionData({ abi, functionName: "requestSchema" }) },
-    "latest",
-  );
-  const digest = keccak256(
-    concatHex([
-      padHex(stringToHex("METIS_OPERATOR_POP"), { size: 32, dir: "right" }),
-      manifest.Instance,
-      hub,
-      schema,
-      "0x0c",
-      "0x0100000000000000",
-      owner.address,
-      zeroAddress,
-      zeroAddress,
-      "0x0000000000000000",
-      operator,
-    ]),
-  );
-  const sig = await next.sign({ hash: digest });
-  const pop = concatHex([
-    sig.slice(0, -2),
-    toHex(Number.parseInt(sig.slice(-2), 16) - 27, { size: 1 }),
-  ]);
+  const member = join(root, "sequencer-a");
+  const configPath = join(member, "operator.json");
+  const config = json(configPath);
+  const keyFile = "successor.json";
+  const keyArgs = [
+    "--key-file",
+    join(member, keyFile),
+    "--password-file",
+    join(member, config.PasswordFile),
+    "--instance",
+    manifest.Instance,
+  ];
+  const nativeKey = (action, ...args) =>
+    execFileSync("go", ["run", "./cmd/metis-node", "native-key", action, ...keyArgs, ...args], {
+      encoding: "utf8",
+    }).trim();
+  const { PublicKey: operator, KeyID: keyID } = JSON.parse(nativeKey("generate"));
   const nonce = Number(
     BigInt(await rpc("full", "eth_getTransactionCount", owner.address, "latest")),
   );
   const data = encodeFunctionData({
     abi,
     functionName: "setSequencerKey",
-    args: [1n, operator, pop],
+    args: [1n, keyID],
   });
   const tx = await owner.signTransaction({
     chainId: manifest.ChainID,
@@ -141,6 +118,21 @@ try {
   assert.equal(receipt.status, "0x1");
   assert.deepEqual(await rpc("full", "metis_getSequencer", "0x1", "0x1"), before);
   assert.deepEqual(await rpc("full", "metis_getCustody", "0x1"), custody);
+  const pending = await waitFor(async () => {
+    const r = await rpc("full", "metis_getRequest", "0x1");
+    return r?.pendingKeyId === keyID && r;
+  }, "pending consensus KeyID");
+  assert.equal((await role()).operator, before.operator);
+  const reveal = nativeKey("reveal", "--hub", hub, "--sequence", String(BigInt(pending.Sequence)));
+  await Promise.all(
+    ["sequencer-a", "sequencer-b"].map(async (name) => {
+      await waitFor(async () => {
+        const request = await rpc(name, "metis_getRequest", pending.Sequence);
+        return request?.pendingKeyId === keyID;
+      }, name + " installs the key request");
+      assert.equal(await rpc(name, "metis_submitKeyPreimage", reveal), true);
+    }),
+  );
   await waitFor(async () => (await role()).operator === operator, "rotated public operator");
   const projection = await waitFor(
     async () => {
@@ -208,31 +200,11 @@ try {
   await enqueueTransfers();
   await stop(root, "relay-a");
   await stop(root, "sequencer-a");
-  const member = join(root, "sequencer-a");
-  const configPath = join(member, "operator.json");
-  const config = json(configPath);
-  execFileSync(
-    "cast",
-    [
-      "wallet",
-      "import",
-      "successor",
-      "--keystore-dir",
-      join(member, config.KeystoreDirectory),
-      "--private-key",
-      newKey,
-    ],
-    {
-      env: {
-        ...process.env,
-        CAST_UNSAFE_PASSWORD: readFileSync(join(member, config.PasswordFile), "utf8").trimEnd(),
-      },
-    },
+  writeFileSync(
+    configPath,
+    JSON.stringify({ ...config, KeyFile: keyFile, PublicKey: operator, Coinbase: next.address }),
+    { mode: 0o600 },
   );
-  // geth indexes V3 keyfiles by their address. Cast emits only the encrypted key.
-  const keyfile = join(member, config.KeystoreDirectory, "successor");
-  writeFileSync(keyfile, JSON.stringify({ ...json(keyfile), address: next.address.slice(2) }));
-  writeFileSync(configPath, JSON.stringify({ ...config, PublicKey: operator }), { mode: 0o600 });
   await start(root, "sequencer-a");
   await enqueueTransfers();
   const boundary = await api(root, "full", "/head");

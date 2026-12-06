@@ -8,8 +8,10 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
-	"github.com/ethereum/go-ethereum/crypto"
+
+	"github.com/metisl2/metis/protocol"
 
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
@@ -25,8 +27,8 @@ type OperatorConfig struct {
 	L1HistoryRetention string `json:",omitempty"`
 	L1References       string `json:",omitempty"`
 	PublicKey          hexutil.Bytes
-	KMSKeyARN          string `json:",omitempty"`
-	KeystoreDirectory  string `json:",omitempty"`
+	Coinbase           common.Address
+	KeyFile            string `json:",omitempty"`
 	PasswordFile       string `json:",omitempty"`
 }
 
@@ -65,28 +67,18 @@ func (s *service) openSigner(ctx context.Context, dir string, role Role, history
 	if err != nil {
 		return nil, err
 	}
-	pub, err := crypto.DecompressPubkey(cfg.PublicKey)
+	if len(cfg.PublicKey) != len(protocol.NativePublicKey{}) || cfg.KeyFile == "" || cfg.PasswordFile == "" {
+		return nil, errors.New("operator requires an ML-DSA-65 public key, encrypted key file and password file")
+	}
+	password, err := signing.ReadPasswordFile(resolve(cfg.PasswordFile))
 	if err != nil {
 		return nil, err
 	}
-	address := crypto.PubkeyToAddress(*pub)
-	var backend signing.Backend
-	if cfg.KMSKeyARN != "" {
-		if cfg.KeystoreDirectory != "" || cfg.PasswordFile != "" {
-			return nil, errors.New("operator configuration selects both KMS and Keystore")
-		}
-		backend, err = signing.OpenKMS(ctx, cfg.KMSKeyARN, address)
-	} else {
-		if cfg.KeystoreDirectory == "" || cfg.PasswordFile == "" {
-			return nil, errors.New("operator Keystore requires directory and password file")
-		}
-		s.localKey, err = signing.OpenKeystore(resolve(cfg.KeystoreDirectory), resolve(cfg.PasswordFile), address)
-		backend = s.localKey
-	}
+	s.localKey, err = rolesigner.LoadKey(resolve(cfg.KeyFile), password, cfg.Coinbase)
 	if err != nil {
 		return nil, err
 	}
-	operator, err := rolesigner.Open(filepath.Join(dir, "signer"), backend, pub, source)
+	operator, err := rolesigner.Open(filepath.Join(dir, "signer"), s.localKey, protocol.NativePublicKey(cfg.PublicKey), source)
 	if err != nil {
 		return nil, err
 	}

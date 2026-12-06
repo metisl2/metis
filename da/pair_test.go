@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -20,12 +21,13 @@ import (
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/ethereum/go-ethereum/params"
 
+	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/protocol"
 )
 
-// The second uncompressed segment crosses a blob boundary inside a signed Record.
+// H11's unsigned candidate straddles the first blob boundary in a Raw batch.
 func TestTwoBlobOpening(t *testing.T) {
-	file, err := os.Open("../spec/testvectors/normal-history.tar.gz")
+	file, err := os.Open("../spec/testvectors/settlement-capacity/history.tar.gz")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,8 +38,8 @@ func TestTwoBlobOpening(t *testing.T) {
 	}
 	defer func() { _ = gz.Close() }()
 	entries := tar.NewReader(gz)
-	const recordsPerSegment = 50
-	records := make([][]byte, 2*recordsPerSegment)
+	const first, last = 7, 11
+	records := make([][]byte, last-first+1)
 	for {
 		h, err := entries.Next()
 		if errors.Is(err, io.EOF) {
@@ -46,50 +48,61 @@ func TestTwoBlobOpening(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.HasSuffix(h.Name, ".ssz") {
+		if !strings.HasPrefix(h.Name, "history/") || !strings.HasSuffix(h.Name, ".ssz") {
 			continue
 		}
-		height, err := strconv.Atoi(strings.TrimSuffix(h.Name, ".ssz"))
-		if err != nil || height < 1 || height > len(records) {
-			t.Fatalf("unexpected record %s", h.Name)
-		}
-		record, err := io.ReadAll(entries)
+		height, err := strconv.Atoi(strings.TrimSuffix(filepath.Base(h.Name), ".ssz"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		decoded, err := protocol.DecodeRecord(record)
-		if err != nil || decoded.Header.Height != uint64(height) {
-			t.Fatalf("invalid record %d: %v", height, err)
+		if height >= first && height <= last {
+			records[height-first], err = io.ReadAll(entries)
+			if err != nil {
+				t.Fatal(err)
+			}
 		}
-		records[height-1] = record
 	}
-	var stream, all []byte
+	profile, err := jsonfile.Read[struct{ BlockIDDomain common.Hash }]("../genesis/profile.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	domain := protocol.BlockIDDomain(profile.BlockIDDomain)
+	base, err := replayManifest(records, common.HexToHash("0x04"), domain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var segments, all []byte
 	crossHeight := 0
-	for start := 0; start < len(records); start += recordsPerSegment {
-		var raw []byte
-		for j, rec := range records[start : start+recordsPerSegment] {
-			if len(rec) == 0 {
-				t.Fatal("missing record")
-			}
-			offset := len(stream) + 22 + len(raw) + 4
-			if offset < BlobCapacity && offset+len(rec) > BlobCapacity {
-				crossHeight = start + j + 1
-			}
-			raw = binary.LittleEndian.AppendUint32(raw, uint32(len(rec)))
-			raw = append(raw, rec...)
+	for i, wire := range records {
+		r, err := protocol.DecodeRecord(wire)
+		if err != nil {
+			t.Fatal(err)
 		}
-		stream = binary.LittleEndian.AppendUint16(stream, 0)
-		stream = binary.LittleEndian.AppendUint32(stream, recordsPerSegment)
-		stream = binary.LittleEndian.AppendUint64(stream, uint64(len(raw)))
-		stream = binary.LittleEndian.AppendUint64(stream, uint64(len(raw)))
-		stream = append(stream, raw...)
-		all = append(all, raw...)
+		inputs, err := r.ReplayInputs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		unsigned, err := protocol.MarshalSSZ(&inputs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := 4 + len(segments) + segmentHeaderSize + 4
+		if start < BlobCapacity && start+len(unsigned) > BlobCapacity {
+			crossHeight = first + i
+		}
+		segments = appendRecordSegment(segments, unsigned)
+		all = binary.LittleEndian.AppendUint32(all, uint32(len(unsigned)))
+		all = append(all, unsigned...)
 	}
-	blobs, err := Pack(stream)
-	if err != nil || len(blobs) != 2 || crossHeight == 0 {
-		t.Fatalf("expected a split record: %d, %v", len(blobs), err)
+	manifest, blobs, err := packManifest(base, segments, records)
+	if err != nil || len(blobs) != 2 || crossHeight != last {
+		t.Fatalf("expected H11 to cross the blob boundary: %d, %d, %v", crossHeight, len(blobs), err)
 	}
-	pos := Position{Network: protocol.NetworkInstanceID(common.HexToHash("0x01")), Settlement: common.HexToHash("0x02"), Batch: common.HexToHash("0x03")}
+	id, err := manifest.ID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pos := Position{Network: protocol.NetworkInstanceID(manifest.NetworkInstanceID), Settlement: common.HexToHash("0x02"), Batch: id}
 	context := bytes.Join([][]byte{pos.Network[:], pos.Settlement[:], pos.Batch[:]}, nil)
 	var claims []byte
 	precompile := vm.PrecompiledContractsCancun[common.BytesToAddress([]byte{0x0a})]
@@ -114,10 +127,14 @@ func TestTwoBlobOpening(t *testing.T) {
 		claims = append(claims, z[:]...)
 		claims = append(claims, y[:]...)
 	}
-	context = binary.BigEndian.AppendUint32(context, uint32(len(stream)-BlobCapacity))
+	context = binary.BigEndian.AppendUint32(context, uint32(manifest.EncodedLength-BlobCapacity))
 	public := bytes.Join([][]byte{context, claims, crypto.Keccak256(all)}, nil)
+	spec, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
 	dir := os.Getenv("METIS_BLOB_PAIR_INPUT")
-	for name, value := range map[string][]byte{"blob.bin": bytes.Join([][]byte{blobs[0][:], blobs[1][:]}, nil), "public.bin": public} {
+	for name, value := range map[string][]byte{"manifest.json": append(spec, '\n'), "blob.bin": bytes.Join([][]byte{blobs[0][:], blobs[1][:]}, nil), "public.bin": public} {
 		if dir != "" {
 			if err := os.WriteFile(filepath.Join(dir, name), value, 0600); err != nil {
 				t.Fatal(err)
@@ -129,5 +146,5 @@ func TestTwoBlobOpening(t *testing.T) {
 			t.Fatalf("changed pair %s: %v", name, err)
 		}
 	}
-	t.Logf("encoded %d bytes, H%d crosses the boundary, precompile gas %d", len(stream), crossHeight, 2*params.BlobTxPointEvaluationPrecompileGas)
+	t.Logf("encoded %d bytes, H%d crosses the boundary, precompile gas %d", manifest.EncodedLength, crossHeight, 2*params.BlobTxPointEvaluationPrecompileGas)
 }

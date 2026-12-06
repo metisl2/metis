@@ -46,15 +46,15 @@ func qualificationParents(t testing.TB, visit func(uint64, *Node)) {
 	if err := json.NewDecoder(gzipReader).Decode(&vector); err != nil {
 		t.Fatal(err)
 	}
-	if len(vector.Steps) < 5 {
+	if len(vector.Steps) < 6 {
 		t.Fatal("signed history ends before MinBond increase")
 	}
-	for _, step := range vector.Steps[:5] {
+	for _, step := range vector.Steps[:6] {
 		if err := n.Import(t.Context(), step.Record); err != nil {
 			t.Fatal(err)
 		}
 		height := n.Head().H + 1
-		if height != 4 && height != 6 {
+		if height != 5 && height != 7 {
 			continue
 		}
 		visit(height, n)
@@ -70,7 +70,7 @@ func TestMinBondIntervals(t *testing.T) {
 			t.Fatal(err)
 		}
 		p := sample.Public
-		if p.MemberCount != 16 || p.BondWrites+p.DisciplineWrites != 14 || p.BondWrites != 0 && height != 4 || p.DisciplineWrites != 0 && height != 6 || common.Hash(p.PreRoot) != n.Head().ConsensusRoot {
+		if p.MemberCount != 16 || p.BondWrites+p.DisciplineWrites != 14 || p.BondWrites != 0 && height != 5 || p.DisciplineWrites != 0 && height != 7 || common.Hash(p.PreRoot) != n.Head().ConsensusRoot {
 			t.Fatal("wrong signed MinBond transition", p)
 		}
 		raw, err := json.Marshal(sample)

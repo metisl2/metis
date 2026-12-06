@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/metisl2/metis/internal/testsigner"
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/testgenesis"
@@ -14,17 +14,17 @@ import (
 	"github.com/metisl2/metis/storage"
 )
 
-func auctionTestSignature[T any](t *testing.T, signer *rolesigner.Signer, p protocol.SigningPurpose, value *T) [65]byte {
+func auctionTestSignature[T any](t *testing.T, signer *rolesigner.Signer, p protocol.SigningPurpose, value *T) protocol.NativeSignature {
 	t.Helper()
 	d, err := protocol.SigningDigest(p, value)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sig, err := crypto.Sign(d[:], fixtureFor(signer).key)
+	sig, err := testsigner.Sign(d[:], fixtureFor(signer).key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return [65]byte(sig)
+	return protocol.NativeSignature(sig)
 }
 
 func TestPublicAuctionConflict(t *testing.T) {

@@ -294,7 +294,7 @@ func TestIndependentHistory(t *testing.T) {
 			}{
 				{"unattributable reveal bytes", func(r *protocol.Record) { r.OriginalInput[0] ^= 1 }},
 				{"auction Open differs from frozen parent or development profile", func(r *protocol.Record) { r.Open.Parent.BlockID[0] ^= 1 }},
-				{"wrong signer for " + protocol.ResultSigning.String(), func(r *protocol.Record) { r.Signature[64] ^= 1 }},
+				{protocol.ResultSigning.String() + ": invalid signature values", func(r *protocol.Record) { r.Signature[64] ^= 1 }},
 				{"missing timely delivery judgment", func(r *protocol.Record) { r.OriginalInput = nil }},
 			} {
 				r, err := protocol.DecodeRecord(raw)

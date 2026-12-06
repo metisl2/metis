@@ -300,7 +300,7 @@ func TestMixedHistory(t *testing.T) {
 			s = s2
 		}
 		var raw []byte
-		return consensus.Offer{Index: index, Submit: func(_ context.Context, o protocol.Open, _ [65]byte) (protocol.SignedBid, error) {
+		return consensus.Offer{Index: index, Submit: func(_ context.Context, o protocol.Open, _ protocol.NativeSignature) (protocol.SignedBid, error) {
 			const quote = 15
 			if malformed {
 				raw = bytes.Repeat([]byte{0xff}, consensus.MaxCandidateBytes)
@@ -343,7 +343,7 @@ func TestMixedHistory(t *testing.T) {
 			if err != nil {
 				return protocol.SignedBid{}, err
 			}
-			b := protocol.Bid{AuctionID: id, SequencerIndex: index, Amount: quote, Payload: protocol.PayloadCommitment(protocol.Hash(id), d, nil), ExecutionHash: common.Hash{}}
+			b := protocol.Bid{SequencerKeyID: n.native.Members[index].Key.ID(protocol.NetworkInstanceID(o.Instance)), AuctionID: id, SequencerIndex: index, Amount: quote, Payload: protocol.PayloadCommitment(protocol.Hash(id), d, nil), ExecutionHash: common.Hash{}}
 			sig, err := s.SignBid(t.Context(), &o, &b, raw, &clock)
 			return protocol.SignedBid{Bid: b, Signature: sig, Descriptor: d}, err
 		}, Deliver: func(context.Context, protocol.Selection, protocol.DecisionRecovery) (consensus.Delivery, error) {
@@ -443,7 +443,7 @@ func checkRecoveredAbsence(t *testing.T, replica *Node, r *protocol.Record) {
 	bad = *notice
 	bad.OriginalHeightValidatorSignature = bytes.Clone(notice.OriginalHeightValidatorSignature)
 	bad.OriginalHeightValidatorSignature[64] ^= 1
-	if _, _, _, err := replica.round().Evaluate(t.Context(), &forged); err == nil || err.Error() != "wrong signer for "+protocol.NoticeSigning.String() {
+	if _, _, _, err := replica.round().Evaluate(t.Context(), &forged); err == nil || err.Error() != protocol.NoticeSigning.String()+": invalid signature values" {
 		t.Fatalf("wrong recovery signer: %v", err)
 	}
 }
@@ -506,7 +506,7 @@ func checkFrozenAuction(t *testing.T, replica *Node, record *protocol.Record) {
 		{"duplicate winner", "duplicate or unordered bid", func(r *protocol.Record) { r.OtherBids = []protocol.SignedBid{winner} }},
 		{"wrong selected bid", "selection differs from winner or deadline", func(r *protocol.Record) { r.Selection.WinningBid[0] ^= 1 }},
 		{"incomplete descriptor", "invalid candidate descriptor", func(r *protocol.Record) { r.Descriptor.OriginalByteLength = 0 }},
-		{"wrong bid signer", "wrong signer for " + protocol.BidSigning.String(), func(r *protocol.Record) { r.BidSignature[64] ^= 1 }},
+		{"wrong bid signer", protocol.BidSigning.String() + ": invalid signature values", func(r *protocol.Record) { r.BidSignature[64] ^= 1 }},
 	} {
 		r := *record
 		tc.edit(&r)

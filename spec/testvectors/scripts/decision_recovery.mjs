@@ -42,6 +42,6 @@ const invalid_wire = {
   none_with_payload: { ssz: original + "00", reason: "trailing" },
   some_without_payload: { ssz: positive.slice(0, 26), reason: "truncated" },
   bad_signed_offset: { ssz: positive.slice(0, 26) + signed.invalid.gap.ssz, reason: "offset" },
-  two_notices: { ssz: positive + positive.slice(26), reason: "signature_limit" },
+  two_notices: { ssz: positive + notices.at_limit.ssz, reason: "signature_limit" },
 };
 emit({ valid, invalid_pairs, invalid_wire });

@@ -305,7 +305,7 @@ func (i *Image) BidState() (state.BidState, error) {
 	if common.Hash(tree.Root()) != i.Commitments.ConsensusStateRoot {
 		return state.BidState{}, errors.New("native genesis root mismatch")
 	}
-	s := state.BidState{Tree: *tree, Members: make(map[uint64]state.Member), DA: m.DA, Delay: m.Economics.WithdrawalDelaySeconds, ValidatorKey: [33]byte(m.Validator.Key), MinBond: m.MinBondGwei, MaxBid: m.MaxBidGwei, Validator: state.Address(m.Validator.Beneficiary), FixedReward: m.Economics.FixedRewardGwei, SlashGwei: m.Economics.SlashGwei, JailSeconds: m.Economics.JailSeconds}
+	s := state.BidState{Tree: *tree, Members: make(map[uint64]state.Member), DA: m.DA, Delay: m.Economics.WithdrawalDelaySeconds, ValidatorKey: protocol.NativePublicKey(m.Validator.Key), MinBond: m.MinBondGwei, MaxBid: m.MaxBidGwei, Validator: state.Address(m.Validator.Beneficiary), FixedReward: m.Economics.FixedRewardGwei, SlashGwei: m.Economics.SlashGwei, JailSeconds: m.Economics.JailSeconds}
 	s.Custody.RewardPoolGwei = m.RewardPoolGwei
 	pending := make(map[uint64]uint64)
 	if m.Migration != nil {
@@ -341,7 +341,7 @@ func (i *Image) restoreNativeTree(tree *state.Tree) error {
 		if r.Namespace <= uint16(state.SequencerRewardClaimable) {
 			continue
 		}
-		if r.Namespace == state.RequestRecordNamespace || r.Namespace == state.PaymentItemNamespace || r.Namespace == state.HeapNodeNamespace {
+		if r.Namespace == state.KeyRecordNamespace || r.Namespace == state.RequestRecordNamespace || r.Namespace == state.PaymentItemNamespace || r.Namespace == state.HeapNodeNamespace {
 			if _, err := tree.PutLedgerValue(r.Namespace, r.Key, protocol.Hash(r.ValueRoot), r.Value); err != nil {
 				return err
 			}
