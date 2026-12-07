@@ -30,7 +30,7 @@ func addImportCommands(root *cobra.Command) {
 	dir := imp.Flags().String("datadir", "", "offline destination")
 	source := imp.Flags().String("network", "", "approved Genesis network directory")
 	history := imp.Flags().String("history", "", "independent directory of optional H.history.json evidence")
-	imp.RunE = func(cmd *cobra.Command, args []string) error {
+	imp.RunE = withReplaySignals(func(cmd *cobra.Command, args []string) error {
 		err := importBatch(cmd.Context(), *dir, *source, *history, args[0])
 		if mismatch, ok := errors.AsType[da.BlobMismatch](err); ok {
 			_, _ = fmt.Fprintln(os.Stdout, int(mismatch))
@@ -41,16 +41,16 @@ func addImportCommands(root *cobra.Command) {
 			os.Exit(2)
 		}
 		return err
-	}
+	})
 	mirror := &cobra.Command{Use: "fetch-blob VERSIONED_HASH URL...", Args: cobra.MinimumNArgs(2), Short: "Read the first matching original Blob from the supplied mirrors"}
-	mirror.RunE = func(cmd *cobra.Command, args []string) error {
+	mirror.RunE = withReplaySignals(func(cmd *cobra.Command, args []string) error {
 		err := fetchBlob(cmd.Context(), args, os.Stdout)
 		if errors.Is(err, errInvalidMirrorBlob) {
 			_, _ = fmt.Fprintln(os.Stderr, err)
 			os.Exit(2)
 		}
 		return err
-	}
+	})
 	root.AddCommand(imp, mirror)
 }
 

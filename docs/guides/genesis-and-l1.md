@@ -116,3 +116,14 @@ go run ./cmd/metis-replay l1-history --verify --source build/bridge-devnet/sourc
 An export contains its Authority, starting evidence and numbered intervals. If collection pauses on an authenticated sample inside a pruned interval, stop the affected signing process and supply an export spanning both that sample and its retained floor with `--repair-from`. The command verifies the overlap before clearing the pause or recording a conflict. If the direct interval to the current finalized point exceeds the wire budget, the offline `--offer` command accepts a bounded, verified interval from the parent in `--source/evidence.json`; the Validator applies its usual eligibility and independent confirmation rules.
 
 Test capture with `metis-replay l1-history` requires a positive `--count` and stops when the archive reaches that many intervals. `bash tools/l1/source-history.sh` seeds the capture tool with the supplied Genesis Anchor to produce two reproducible proof intervals. It publishes the capture directory once Go and Rust replay pass. Pass a nonexistent output path as the second argument to specify the destination. Run `make contracts-build && bash tools/replay/source.sh` offline to reverify the bundled signed history, source replacement and installation recovery. [M4 acceptance evidence](../plans/m4.md#embedded-l1-synchronization)
+
+### Recover history from a registered checkpoint
+
+Use `metis-replay l1-history checkpoint` with a checkpoint ID independently confirmed in the approved HistoryRegistry, its registration JSON, and the network's Beacon preset and Gloas epoch. Verify a historical execution header opening offline with:
+
+```sh
+metis-replay l1-history checkpoint verify --id "$CHECKPOINT_ID" \
+  --registration registration.json --preset "$PRESET" --gloas-epoch "$GLOAS_EPOCH" opening.json
+```
+
+Use `build` to generate the opening from archived Beacon state, block and execution header data. Use `verify-block` to authenticate the registered checkpoint block and its execution hash. For `verify-accepted ROUTE ACCEPTED_ID EVIDENCE`, supply the locally approved L1Settlement route and the independently selected AcceptedID. Pass `--accounts` when additional L1 and L2 account openings are required. [Checkpoint fixtures and expected outputs](../plans/m0.md#registered-checkpoints-historical-execution-header-recovery)

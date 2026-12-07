@@ -1,3 +1,4 @@
+import { checkpointRecoveryCommand } from "../go-command.mjs";
 import { bridgeSourceDomain, bridgeTreeSlot } from "@metisl2/sdk/bridge";
 import { implementationSlot } from "../da/accepted-layout.mjs";
 // Authenticate the initial native-asset backing before either endpoint prepares a mapping.
@@ -134,24 +135,24 @@ if (endpoint !== "--offline") {
   save(filename, { L1, L2, HubImplementation, HubCode });
 }
 const cut = parseProtocolJSON(
-  execFileSync("go", [
-    "run",
-    "./cmd/metis-checkpoint-recovery",
-    "verify-accepted",
-    "--id",
-    checkpoint,
-    "--registration",
-    path("accepted-finality", checkpoint + ".registration.json"),
-    "--preset",
-    authority.preset ?? "mainnet",
-    "--gloas-epoch",
-    String(authority.gloasEpoch),
-    "--accounts",
-    path(filename),
-    path("route.json"),
-    acceptedID,
-    ev,
-  ]),
+  execFileSync(
+    ...checkpointRecoveryCommand([
+      "verify-accepted",
+      "--id",
+      checkpoint,
+      "--registration",
+      path("accepted-finality", checkpoint + ".registration.json"),
+      "--preset",
+      authority.preset ?? "mainnet",
+      "--gloas-epoch",
+      String(authority.gloasEpoch),
+      "--accounts",
+      path(filename),
+      path("route.json"),
+      acceptedID,
+      ev,
+    ]),
+  ),
 );
 assert.equal(cut.L1Hash, l1Hash);
 assert.equal(cut.ExecutionHash, l2Hash);

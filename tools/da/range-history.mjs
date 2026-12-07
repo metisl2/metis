@@ -1,3 +1,4 @@
+import { checkpointRecoveryCommand } from "../go-command.mjs";
 import { historicalBoundary } from "../l1/preset.mjs";
 import { parseProtocolJSON, stringifyProtocolJSON } from "./protocol-json.mjs";
 import assert from "node:assert/strict";
@@ -55,10 +56,7 @@ export async function verifyRangeHistory(
   writeFileSync(regPath, stringifyProtocolJSON(checkpoint.registration));
   const run = (op, ...args) =>
     execFileSync(
-      "go",
-      [
-        "run",
-        "./cmd/metis-checkpoint-recovery",
+      ...checkpointRecoveryCommand([
         op,
         "--id",
         checkpoint.id,
@@ -69,7 +67,7 @@ export async function verifyRangeHistory(
         "--gloas-epoch",
         auth.gloasEpoch,
         ...args,
-      ],
+      ]),
       { encoding: "utf8" },
     );
   const bytes = async (path, file) => {

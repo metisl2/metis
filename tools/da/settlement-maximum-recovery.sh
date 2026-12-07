@@ -25,6 +25,7 @@ node tools/da/accept-local.mjs "$work" maximum gloas
 slot=$(jq -er '.slot|tonumber' "$work/maximum.accepted.json")
 node tools/genesis/register-checkpoint.mjs "$work" settlement-gloas "$((slot+4))"
 node tools/da/accepted-evidence.mjs "$work" gloas maximum
+METIS_ACCEPTED_ARCHIVE="$PWD/$work" go test -count=1 ./cmd/metis-replay -run '^TestReplayCheckpointAcceptedOutput$'
 bash tools/da/replay-finalized.sh "$work" maximum "$work/recovered" > "$work/recovered.json"
 jq -e --slurpfile head "$work/head.json" --slurpfile accepted "$work/maximum.accepted.json" '
   .CommonHead==$head[0] and .TargetAcceptedID==$accepted[0].acceptedID and .VerifiedThrough==6 and .Gap==null

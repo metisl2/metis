@@ -1,4 +1,5 @@
 // Reconstruct a fresh-domain accounting cut from finalized Ethereum and installed Metis history.
+import { checkpointRecoveryCommand } from "../go-command.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -295,24 +296,24 @@ assert.equal(
   "missing approved fresh-domain custody constructor",
 );
 const verified = parseProtocolJSON(
-  execFileSync("go", [
-    "run",
-    "./cmd/metis-checkpoint-recovery",
-    "verify-accepted",
-    "--id",
-    checkpoint,
-    "--registration",
-    reg,
-    "--preset",
-    authority.preset ?? "mainnet",
-    "--gloas-epoch",
-    String(authority.gloasEpoch),
-    "--accounts",
-    openings,
-    file("route.json"),
-    acceptedID,
-    evidence,
-  ]),
+  execFileSync(
+    ...checkpointRecoveryCommand([
+      "verify-accepted",
+      "--id",
+      checkpoint,
+      "--registration",
+      reg,
+      "--preset",
+      authority.preset ?? "mainnet",
+      "--gloas-epoch",
+      String(authority.gloasEpoch),
+      "--accounts",
+      openings,
+      file("route.json"),
+      acceptedID,
+      evidence,
+    ]),
+  ),
 );
 assert.equal(verified.ExecutionHash, l2Hash);
 assert.equal(verified.L1Hash, l1Hash);

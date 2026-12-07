@@ -1,6 +1,6 @@
 import { saveTask, waitForRegistration } from "../genesis/registration-task.mjs";
 import { setTimeout as delay } from "node:timers/promises";
-import { goCommand } from "../go-command.mjs";
+import { checkpointRecoveryCommand, goCommand } from "../go-command.mjs";
 import { beaconPreset, historicalBoundary } from "../l1/preset.mjs";
 // Archive and re-verify both historical records under the same registered checkpoint.
 import { parseProtocolJSON, stringifyProtocolJSON } from "./protocol-json.mjs";
@@ -72,10 +72,7 @@ if (!existsSync(path(state))) {
 }
 const cli = (cmd, ...args) =>
   execFileSync(
-    "go",
-    [
-      "run",
-      "./cmd/metis-checkpoint-recovery",
+    ...checkpointRecoveryCommand([
       cmd,
       "--id",
       id,
@@ -86,7 +83,7 @@ const cli = (cmd, ...args) =>
       "--gloas-epoch",
       auth.gloasEpoch,
       ...args,
-    ],
+    ]),
     { encoding: "utf8" },
   );
 // The Gloas bid authenticates the selected parent's execution hash.

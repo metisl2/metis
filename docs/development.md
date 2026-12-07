@@ -78,6 +78,8 @@ bash tools/docker/check.sh metis-node metis-node:local
 
 The Go binaries are built with CGO and Git metadata. The node reports the Go module version and full Git commit, with `+dirty` on builds from modified sources. The node image uses distroless Debian 13. All images run as UID 10001. Keep persistent data in a named volume mounted at `/data`, or grant that UID write access to the data bind mount. Provide the approved network directory, deployment configuration, and any required credentials at runtime. The images include the matching contract artifacts under `/opt/metis/contracts/out`.
 
+Submitter, Replay, and Executor images include `metis-replay` and set `METIS_REPLAY_BIN` for their bundled tools. These tools use the `l1-history checkpoint` subcommand for offline proof operations.
+
 Check builds each target for `linux/amd64` and tests it on the runner's Docker engine. The separate [Publish Docker images workflow](../.github/workflows/docker.yml) runs on Git tag pushes and manual dispatch. It tests the published digests on native `linux/amd64` and `linux/arm64` runners before assigning image tags. The two workflows use independent BuildKit cache scopes per image and architecture.
 
 Manual runs publish `main` as `:main` and other branches as `:branch-<name>`. Git tags, including tags selected for a manual run, publish the corresponding image tag. Stable versions such as `v1.2.3` also update `:latest`. Names that need escaping or begin with `_git-` use the `_git-` prefix and hexadecimal byte escapes. For example, `feature/docker` publishes as `:branch-_git-feature_2fdocker`. The tags `main`, `latest`, and the `branch-` prefix are reserved. The resulting tag must fit Docker's 128-character limit.

@@ -1,3 +1,4 @@
+import { checkpointRecoveryCommand } from "../go-command.mjs";
 import { verifyRangeHistory } from "../da/range-history.mjs";
 import { parseProtocolJSON } from "../da/protocol-json.mjs";
 import {
@@ -394,7 +395,7 @@ async function opening(checkpoint, target, name, period) {
     spec.GLOAS_FORK_EPOCH,
   ];
   const run = (command, ...flags) =>
-    execFileSync("go", ["run", "./cmd/metis-checkpoint-recovery", command, ...args, ...flags], {
+    execFileSync(...checkpointRecoveryCommand([command, ...args, ...flags]), {
       encoding: "utf8",
     });
   const proof = join(directory, name + "-opening.json");
@@ -562,10 +563,7 @@ async function consumeAccepted() {
     if (supply || (await reader.readContract({ ...check, blockNumber: finalized.number }))) {
       const verified = parseProtocolJSON(
         execFileSync(
-          "go",
-          [
-            "run",
-            "./cmd/metis-checkpoint-recovery",
+          ...checkpointRecoveryCommand([
             "verify-accepted",
             "--registration",
             registrationPath,
@@ -578,7 +576,7 @@ async function consumeAccepted() {
             join(work, "route.json"),
             demand.acceptedID,
             evidencePath,
-          ],
+          ]),
           { encoding: "utf8" },
         ),
       );

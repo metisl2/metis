@@ -139,7 +139,7 @@ if [[ $target != metis-node ]]; then
       import assert from "node:assert/strict";
       import { execFileSync, spawnSync } from "node:child_process";
       import { checkpointRecoveryCommand, goCommand } from "./tools/go-command.mjs";
-      assert.ok(process.env.METIS_CHECKPOINT_RECOVERY_BIN);
+      assert.ok(process.env.METIS_REPLAY_BIN);
       const [checkpoint, ...flags] = process.argv.slice(1);
       const opening = "/vector/historical-opening.json";
       process.stdout.write(execFileSync(...checkpointRecoveryCommand(["verify", "--id", checkpoint, ...flags, opening])));

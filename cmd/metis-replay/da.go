@@ -61,13 +61,13 @@ func publicationsCommand(collect bool) *cobra.Command {
 			return json.NewEncoder(cmd.OutOrStdout()).Encode(batches[len(batches)-1])
 		}
 	}
-	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
+	cmd.RunE = withReplaySignals(func(cmd *cobra.Command, _ []string) error {
 		image, err := genesis.BuildApproved(*network, "contracts/out")
 		if err != nil {
 			return err
 		}
 		return run(cmd, image)
-	}
+	})
 	return cmd
 }
 
@@ -87,7 +87,7 @@ func daCommand() *cobra.Command {
 	for _, name := range []string{"network", "route", "l1-evidence", "history", "archive-config", "datadir", "through", "accepted-id"} {
 		_ = cmd.MarkFlagRequired(name)
 	}
-	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
+	cmd.RunE = withReplaySignals(func(cmd *cobra.Command, _ []string) error {
 		image, err := genesis.BuildApproved(*network, "contracts/out")
 		if err != nil {
 			return err
@@ -101,7 +101,7 @@ func daCommand() *cobra.Command {
 			return err
 		}
 		return replayDA(cmd.Context(), cmd.OutOrStdout(), image, *dir, *history, *resume, batches, archives)
-	}
+	})
 	return cmd
 }
 

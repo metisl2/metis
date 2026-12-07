@@ -251,7 +251,7 @@ func historyCommand() *cobra.Command {
 	flags.StringVar(&o.offer, "offer", "", "add an exact historical candidate from source/evidence.json")
 	flags.DurationVar(&o.interval, "interval", 3*time.Second, "poll interval")
 
-	cmd.RunE = func(cmd *cobra.Command, _ []string) error { return runHistory(cmd.Context(), o) }
-	cmd.AddCommand(publicationsCommand(true), publicationsCommand(false))
+	cmd.RunE = withReplaySignals(func(cmd *cobra.Command, _ []string) error { return runHistory(cmd.Context(), o) })
+	cmd.AddCommand(publicationsCommand(true), publicationsCommand(false), checkpointCommand())
 	return cmd
 }

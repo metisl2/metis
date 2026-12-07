@@ -66,18 +66,31 @@ func filesCommand() *cobra.Command {
 	count := flags.Uint64("count", 100, "number of consecutive heights to verify")
 	expected := flags.String("expected-head", "", "independently selected final head")
 	source := flags.String("network", "", "approved Genesis network directory")
-	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
+	cmd.RunE = withReplaySignals(func(cmd *cobra.Command, _ []string) error {
 		return run(cmd.Context(), *history, *dir, *expected, *source, *count, *resume)
-	}
+	})
 	return cmd
 }
 
-func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+func replayCommand() *cobra.Command {
 	root := &cobra.Command{Use: "metis-replay", Short: "Verify and replay Metis history", RunE: cli.RequireSubcommand}
-	root.SetContext(ctx)
 	root.AddCommand(filesCommand(), historyCommand(), daCommand())
 	addImportCommands(root)
-	cli.Execute(root)
+	return root
+}
+
+// Only commands that use the context should intercept termination signals.
+func withReplaySignals(run func(*cobra.Command, []string) error) func(*cobra.Command, []string) error {
+	return func(cmd *cobra.Command, args []string) error {
+		parent := cmd.Context()
+		ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		defer cmd.SetContext(parent)
+		cmd.SetContext(ctx)
+		return run(cmd, args)
+	}
+}
+
+func main() {
+	cli.Execute(replayCommand())
 }
