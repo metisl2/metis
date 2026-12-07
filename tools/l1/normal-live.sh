@@ -10,5 +10,5 @@ cp build/l1/source/manifest.json build/l1/source/authority.json build/l1/source/
 for runtime in "build/l1/source"/0x*.bin; do
   if [[ -f "$runtime" ]]; then cp "$runtime" "$history/"; fi
 done
-go run ./cmd/metis-replay --network "$history" --history "$history" --datadir "$history/replay" --expected-head "$history/head.json"
+go run ./cmd/metis-replay files --network "$history" --history "$history" --datadir "$history/replay" --expected-head "$history/head.json"
 echo "HISTORY_DIR=$history"

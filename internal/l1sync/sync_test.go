@@ -1,8 +1,6 @@
 package l1sync
 
 import (
-	"bytes"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"math/big"
@@ -15,14 +13,12 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/crypto"
-	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/ethereum/go-ethereum/ethclient"
-	"github.com/holiman/uint256"
 
-	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
+	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -36,7 +32,7 @@ func TestSettlementPublicationPartition(t *testing.T) {
 		starts [][]publication
 		blocks []l1Point
 	}{
-		{"complete with retry", [][]publication{{part(1, 1), part(2, 2)}, nil, {part(1, 3)}}, []l1Point{{Hash: common.Hash{3}}, {Hash: common.Hash{2}}}},
+		{"complete with retry", [][]publication{{part(1, 1), part(2, 2)}, nil, {part(1, 3)}}, []l1Point{{Hash: common.Hash{2}}, {Hash: common.Hash{3}}}},
 		{"hole", [][]publication{{part(1, 1)}, nil, {part(1, 3)}}, nil},
 		{"overlap covers positions without a partition", [][]publication{{part(2, 1)}, {part(2, 2)}, nil}, nil},
 	} {
@@ -49,55 +45,6 @@ func TestSettlementPublicationPartition(t *testing.T) {
 				if got[i].l1Point != tc.blocks[i] {
 					t.Fatalf("coverage point %d: %v, want %v", i, got[i], tc.blocks[i])
 				}
-			}
-		})
-	}
-}
-
-func TestSettlementBlobMirrors(t *testing.T) {
-	t.Parallel()
-	id := common.Hash{2}
-	ok := new(kzg4844.Blob)
-	ok[31] = 3
-	commitment, err := kzg4844.BlobToCommitment(ok)
-	if err != nil {
-		t.Fatal(err)
-	}
-	hash := kzg4844.CalcBlobHashV1(sha256.New(), &commitment)
-	for _, tc := range []struct {
-		name   string
-		status int
-		body   []byte
-		second bool
-		reason string
-	}{
-		{"unavailable", http.StatusNotFound, nil, false, dataUnavailable},
-		{"short", http.StatusOK, ok[:16], false, validationFailed},
-		{"wrong commitment", http.StatusOK, bytes.Repeat([]byte{0}, len(ok)), false, validationFailed},
-		{"valid fallback", http.StatusOK, bytes.Repeat([]byte{0}, len(ok)), true, ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			serve := func(status int, raw []byte) *httptest.Server {
-				return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if r.URL.Path != "/batches/"+id.Hex()+"/blobs/0" {
-						http.NotFound(w, r)
-						return
-					}
-					w.WriteHeader(status)
-					_, _ = w.Write(raw)
-				}))
-			}
-			a := serve(tc.status, tc.body)
-			defer a.Close()
-			s := Sync{route: route{Archives: []string{a.URL}}}
-			if tc.second {
-				b := serve(http.StatusOK, ok[:])
-				defer b.Close()
-				s.route.Archives = append(s.route.Archives, b.URL)
-			}
-			got, reason := s.blob(t.Context(), id, 0, hash, nil)
-			if reason != tc.reason || tc.second && got != *ok {
-				t.Fatalf("got reason %q, matching bytes %v, want %q", reason, got == *ok, tc.reason)
 			}
 		})
 	}
@@ -219,25 +166,8 @@ func TestSettlementCommonSafeView(t *testing.T) {
 	if err != nil || got.Hash() != two.Hash() {
 		t.Fatalf("shared Safe must stop at the last common execution block: %v, %v", got, err)
 	}
-	confirmed := make(map[l1Point]bool)
-	sharedPublication := verifiedBatch{protocol.Head{}, daEvidence{Registration: l1Event{l1Point: point(one)}, Publications: []l1Event{{l1Point: point(two)}}}}
-	orphanedPublication := verifiedBatch{protocol.Head{}, daEvidence{Registration: l1Event{l1Point: point(one)}, Publications: []l1Event{{l1Point: point(leftTip)}}}}
-	for _, tc := range []struct {
-		name     string
-		batch    verifiedBatch
-		safe     uint64
-		retained bool
-	}{
-		{"shared prefix", sharedPublication, 2, true},
-		{"above reduced Safe", sharedPublication, 1, false},
-		{"orphaned coverage", orphanedPublication, 3, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			retained, err := coveredAt(t.Context(), tc.batch, tc.safe, confirmed, el0, el1)
-			if err != nil || retained != tc.retained {
-				t.Fatalf("publication coverage after L1 change: %t, %v", retained, err)
-			}
-		})
+	if confirmed, err := continuesView(t.Context(), point(leftTip), point(two), el0, el1); err != nil || confirmed {
+		t.Fatalf("orphaned Safe survived a view reduction: %v, %v", confirmed, err)
 	}
 	right.mu.Lock()
 	right.optimistic = true
@@ -266,28 +196,6 @@ func TestSettlementCommonSafeView(t *testing.T) {
 	}
 }
 
-func TestSettlementDARequiresIndependentCarrierIdentity(t *testing.T) {
-	t.Parallel()
-	base := &types.Header{Number: big.NewInt(0), Difficulty: new(big.Int)}
-	carrier := &types.Header{Number: big.NewInt(1), Difficulty: new(big.Int), ParentHash: base.Hash()}
-	fork := types.CopyHeader(carrier)
-	fork.Extra = []byte{3}
-	tip := &types.Header{Number: big.NewInt(2), Difficulty: new(big.Int), ParentHash: carrier.Hash()}
-	left := testL1Pair{chain: []*types.Header{base, carrier, tip}}
-	right := testL1Pair{chain: []*types.Header{base, fork, tip}}
-	_, el0 := left.endpoints(t)
-	_, el1 := right.endpoints(t)
-	// Equal returned Safe tips cannot substitute for agreement on a specific
-	// carrier when one reference returns internally inconsistent headers.
-	verified := verifiedBatch{
-		protocol.Head{H: 1},
-		daEvidence{Registration: l1Event{l1Point: point(base)}, Publications: []l1Event{{l1Point: point(carrier)}}},
-	}
-	if err := checkDALineage(t.Context(), []verifiedBatch{verified}, point(tip), el0, el1); !errors.Is(err, l1source.ErrReferencePending) {
-		t.Fatalf("sidecar coverage from an inconsistent reference: %v", err)
-	}
-}
-
 func TestSettlementAcceptedDropsOrphanWhenReplacementUnavailable(t *testing.T) {
 	t.Parallel()
 	base := &types.Header{Number: big.NewInt(0), Difficulty: new(big.Int)}
@@ -302,7 +210,7 @@ func TestSettlementAcceptedDropsOrphanWhenReplacementUnavailable(t *testing.T) {
 		p.onGenesis = nil
 	}
 	primary, el := p.endpoints(t)
-	n := openTestDAHistory(t)
+	n := openTestSettlementNode(t)
 	s := Sync{primary: primary, node: n,
 		authority: l1source.Authority{Genesis: base.Hash(), GloasEpoch: 2, Preset: l1source.Minimal}}
 	s.authority.BeaconGenesis.Time, s.authority.BeaconGenesis.Validators = 10, common.Hash{42}
@@ -323,40 +231,20 @@ func TestSettlementAcceptedDropsOrphanWhenReplacementUnavailable(t *testing.T) {
 	}
 }
 
-func TestSettlementDAUsesAvailablePublicationRetry(t *testing.T) {
-	t.Parallel()
-	id, instance := common.Hash{1}, common.Hash{2}
-	var r route
-	r.Address, r.Instance = common.Address{3}, instance
-	hashes := []common.Hash{{4}}
-	payload, err := publicationLogArgs.Pack(uint32(0), hashes)
+func openTestSettlementNode(t *testing.T) *node.Node {
+	t.Helper()
+	image, err := genesis.BuildApproved("../../spec/genesis", "../../contracts/out")
 	if err != nil {
 		t.Fatal(err)
 	}
-	input, err := publicationIDArgs.Pack(publicationDomain, instance, id, uint32(0), hashes)
+	dir := t.TempDir()
+	if err := image.Install(dir); err != nil {
+		t.Fatal(err)
+	}
+	n, err := node.OpenNode(dir, image)
 	if err != nil {
 		t.Fatal(err)
 	}
-	missing := types.Log{Address: r.Address, Data: payload, Topics: []common.Hash{daPublished, id, crypto.Keccak256Hash(input)}, BlockNumber: 2, BlockHash: common.Hash{9}}
-	tx := types.NewTx(&types.BlobTx{
-		ChainID: new(uint256.Int), GasTipCap: new(uint256.Int), GasFeeCap: new(uint256.Int), Value: new(uint256.Int),
-		BlobFeeCap: new(uint256.Int), BlobHashes: hashes, V: new(uint256.Int), R: new(uint256.Int), S: new(uint256.Int),
-	})
-	block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(1), Difficulty: new(big.Int)}).
-		WithBody(types.Body{Transactions: []*types.Transaction{tx}})
-	reg := types.Log{Address: r.Address, Topics: []common.Hash{batchRegistered, id}, BlockNumber: 1, BlockHash: block.Hash(), TxHash: tx.Hash()}
-	retry := missing
-	retry.BlockNumber, retry.BlockHash, retry.TxHash, retry.Index = 1, block.Hash(), tx.Hash(), 1
-	pair := testL1Pair{callResult: word(1)}
-	_, el := pair.endpoints(t)
-	// Pre-open the valid block. The missing retry still needs an L1 lookup,
-	// which simulates an execution archive without that older body.
-	logs := l1LogReader{el, map[common.Hash]executionBlock{
-		block.Hash(): {block, []*types.Receipt{{Status: types.ReceiptStatusSuccessful, Logs: []*types.Log{&reg, &retry}}}},
-	}}
-	b := batch{id: id, registration: reg, manifest: da.BatchManifest{BlobVersionedHashes: hashes}, publications: []types.Log{missing, retry}}
-	cover, err := b.coverage(t.Context(), &Sync{route: r}, logs, l1Point{Number: 3, Hash: word(3)})
-	if err != nil || len(cover.events) != 1 || cover.events[0] != eventPoint(retry) {
-		t.Fatalf("available publication must supply coverage despite an unavailable copy: %+v, %v", cover, err)
-	}
+	t.Cleanup(func() { _ = n.Close() })
+	return n
 }

@@ -28,7 +28,7 @@ var (
 )
 
 func (s *service) configureArchives() error {
-	if slices.Contains(s.archives, s.host.ID()) {
+	if s.observer && slices.Contains(s.archives, s.host.ID()) {
 		return errors.New("local identity configured as an archive source")
 	}
 	return nil

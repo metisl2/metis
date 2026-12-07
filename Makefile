@@ -75,7 +75,7 @@ check: build lint test check-blob check-replay
 
 check-docker:
 	bash tools/docker/release-tags-test.sh
-	set -e; for image in metis-node metis-da metis-executor; do \
+	set -e; for image in metis-node metis-submitter metis-replay metis-executor; do \
 		docker build --load --target "$$image" --tag "$$image:docker-check" .; \
 		bash tools/docker/check.sh "$$image" "$$image:docker-check"; \
 	done

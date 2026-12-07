@@ -540,7 +540,7 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 	wrong.ExecutionRoot[0] ^= 1
 	settlement := protocol.SettlementView{
 		Network: n.profile.Instance, Genesis: genesis.BlockID, Instance: common.Hash{1},
-		CanonicalView: common.Hash{2}, SafeView: common.Hash{3}, StrictDASafe: &first,
+		CanonicalView: common.Hash{2}, SafeView: common.Hash{3}, Safe: &first, SafeID: common.Hash{5},
 		Finalized: &first, FinalizedID: common.Hash{4},
 	}
 	writeSettlement := func() {
@@ -558,7 +558,7 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 		t.Fatalf("safe block while install paused: %+v (%v)", safe, err)
 	}
 	for _, safeAnchor := range []*protocol.Head{&first, &second} {
-		settlement.StrictDASafe = safeAnchor
+		settlement.Safe = safeAnchor
 		writeSettlement()
 		for _, query := range []struct {
 			tag  string

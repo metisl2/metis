@@ -20,6 +20,7 @@ import (
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
+	"github.com/metisl2/metis/protocol"
 )
 
 func main() {
@@ -76,6 +77,11 @@ func main() {
 	cli.Execute(cmd)
 }
 
+type checkpointAcceptedOutput struct {
+	protocol.Head
+	Outbox protocol.OutboxCheckpoint
+}
+
 func verifyAcceptedCommand(anchor func() (checkpoint.Anchor, error)) *cobra.Command {
 	var openings string
 	cmd := &cobra.Command{Use: "verify-accepted ROUTE ID EVIDENCE", Args: cobra.ExactArgs(3), RunE: func(c *cobra.Command, args []string) error {
@@ -95,10 +101,11 @@ func verifyAcceptedCommand(anchor func() (checkpoint.Anchor, error)) *cobra.Comm
 		if err != nil {
 			return err
 		}
-		head, err := a.VerifyAccepted(route, acceptedID, p)
+		accepted, err := a.VerifyAccepted(route, acceptedID, p)
 		if err != nil {
 			return err
 		}
+		head := checkpointAcceptedOutput{Head: accepted.Head, Outbox: accepted.Outbox}
 		if openings == "" {
 			return json.NewEncoder(c.OutOrStdout()).Encode(head)
 		}
@@ -108,7 +115,7 @@ func verifyAcceptedCommand(anchor func() (checkpoint.Anchor, error)) *cobra.Comm
 	return cmd
 }
 
-func writeAccountCut(out io.Writer, openings string, executionHeader []byte, head checkpoint.VerifiedAccepted) error {
+func writeAccountCut(out io.Writer, openings string, executionHeader []byte, head checkpointAcceptedOutput) error {
 	var header types.Header
 	if err := rlp.DecodeBytes(executionHeader, &header); err != nil {
 		return err
@@ -150,7 +157,7 @@ func writeAccountCut(out io.Writer, openings string, executionHeader []byte, hea
 		}
 	}
 	return json.NewEncoder(out).Encode(struct {
-		checkpoint.VerifiedAccepted
+		checkpointAcceptedOutput
 		L1Hash common.Hash
 		Escrow common.Address
 		L1, L2 map[common.Address]checkpoint.OpenedAccount

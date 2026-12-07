@@ -54,12 +54,12 @@ do {
   const safe = await node.getBlock({ blockTag: "safe" });
   if (safe.number >= receipt.blockNumber) {
     view = derive();
-    if (view.strictDASafe?.H === 5) break;
+    if (view.verifiedReplay?.H === 5) break;
   }
   await delay(2000);
 } while (Date.now() < deadline);
 assert.deepEqual(view?.heights, expected);
-assert.deepEqual(view.strictDASafe, expected.at(-1));
+assert.deepEqual(view.verifiedReplay, expected.at(-1));
 assert.deepEqual(view.unavailable, []);
 const wrongRoute = join(work, "wrong-profile.json");
 writeFileSync(wrongRoute, JSON.stringify({ ...route, settlementProfile: "0x" + "00".repeat(32) }));
@@ -74,10 +74,10 @@ assert.throws(
 );
 const genesisView = derive((await node.getBlock({ blockNumber: BigInt(route.fromBlock) })).hash);
 assert.deepEqual(genesisView.heights, []);
-assert.equal(genesisView.strictDASafe, null);
+assert.equal(genesisView.verifiedReplay, null);
 const reduced = derive(early.blockHash);
 assert.deepEqual(reduced.heights, expected.slice(0, 2));
-assert.deepEqual(reduced.strictDASafe, expected[1]);
+assert.deepEqual(reduced.verifiedReplay, expected[1]);
 const partial = JSON.parse(readFileSync(join(work, "tail.jsonl"), "utf8").trim().split("\n")[0]);
 assert.deepEqual(reduced.next, {
   height: 3,
@@ -99,8 +99,8 @@ assert.deepEqual(restored.heights, expected);
 const acceptance = JSON.stringify(
   {
     heights: expected.map((h) => [h.H, h.E]),
-    partial: reduced.strictDASafe.H,
-    restored: restored.strictDASafe,
+    partial: reduced.verifiedReplay.H,
+    restored: restored.verifiedReplay,
   },
   null,
   2,

@@ -9,7 +9,7 @@ RUN --mount=type=bind,target=/src \
     --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
     test -d .git \
     && go build -mod=readonly -trimpath -buildvcs=true -o /out/ \
-        ./cmd/metis-node ./cmd/metis-da ./cmd/metis-executor ./cmd/metis-checkpoint-recovery \
+        ./cmd/metis-node ./cmd/metis-submitter ./cmd/metis-replay ./cmd/metis-executor ./cmd/metis-checkpoint-recovery \
     && mkdir -p /runtime/data
 
 FROM ghcr.io/foundry-rs/foundry:v1.10.1 AS contracts
@@ -52,11 +52,17 @@ COPY --from=javascript /app/ ./
 ENV METIS_CHECKPOINT_RECOVERY_BIN=/usr/local/bin/metis-checkpoint-recovery
 USER metis
 
-FROM service AS metis-da
-COPY --from=go-build /out/metis-da /usr/local/bin/metis-da
+FROM service AS metis-submitter
+COPY --from=go-build /out/metis-submitter /usr/local/bin/metis-submitter
+COPY --from=go-build /out/metis-replay /usr/local/bin/metis-replay
 COPY tools/da/derive.mjs tools/da/publication-cover.mjs tools/da/
-ENV METIS_DA_BIN=/usr/local/bin/metis-da
-ENTRYPOINT ["/usr/local/bin/metis-da"]
+ENV METIS_REPLAY_BIN=/usr/local/bin/metis-replay
+ENTRYPOINT ["/usr/local/bin/metis-submitter"]
+CMD ["--help"]
+
+FROM service AS metis-replay
+COPY --from=go-build /out/metis-replay /usr/local/bin/metis-replay
+ENTRYPOINT ["/usr/local/bin/metis-replay"]
 CMD ["--help"]
 
 FROM service AS metis-executor

@@ -26,7 +26,7 @@ import (
 
 func TestCaptureRequiresPositiveCount(t *testing.T) {
 	archive := filepath.Join(t.TempDir(), "archive")
-	err := run(t.Context(), options{archive: archive, interval: time.Second})
+	err := runHistory(t.Context(), historyOptions{archive: archive, interval: time.Second})
 	if err == nil || err.Error() != "test capture requires a positive --count" {
 		t.Fatalf("unexpected capture result: %v", err)
 	}
@@ -54,13 +54,13 @@ func TestArchivedFinality(t *testing.T) {
 	exported := filepath.Join(t.TempDir(), "export")
 	first := filepath.Join(source, "1.history.json")
 	second := filepath.Join(source, "2.history.json")
-	if err := run(t.Context(), options{source: source, archive: archive, seed: true, imports: []string{first, second}, interval: time.Second}); err != nil {
+	if err := runHistory(t.Context(), historyOptions{source: source, archive: archive, seed: true, imports: []string{first, second}, interval: time.Second}); err != nil {
 		t.Fatal(err)
 	}
-	if err := run(t.Context(), options{source: source, archive: archive, verify: true, interval: time.Second}); err != nil {
+	if err := runHistory(t.Context(), historyOptions{source: source, archive: archive, verify: true, interval: time.Second}); err != nil {
 		t.Fatal(err)
 	}
-	if err := run(t.Context(), options{source: source, archive: archive, verify: true, count: 2, export: exported, interval: time.Second}); err != nil {
+	if err := runHistory(t.Context(), historyOptions{source: source, archive: archive, verify: true, count: 2, export: exported, interval: time.Second}); err != nil {
 		t.Fatal(err)
 	}
 	tip := genesis
@@ -84,7 +84,7 @@ func TestOfferBeforeCollection(t *testing.T) {
 	testarchive.Extract(t, "../../spec/testvectors/source-history.tar.gz", source, "authority.json", "evidence.json", "1.history.json")
 	archive := t.TempDir()
 	path := filepath.Join(source, "1.history.json")
-	if err := run(t.Context(), options{source: source, archive: archive, offer: path, interval: time.Second}); err != nil {
+	if err := runHistory(t.Context(), historyOptions{source: source, archive: archive, offer: path, interval: time.Second}); err != nil {
 		t.Fatal(err)
 	}
 	auth, err := jsonfile.Read[l1source.Authority](filepath.Join(source, "authority.json"))
@@ -216,8 +216,8 @@ func TestRetainedBeaconObservation(t *testing.T) {
 		t.Fatal(err)
 	}
 	write("references.json", references)
-	o := options{source: source, archive: archive, references: filepath.Join(source, "references.json"), count: 1, interval: time.Millisecond, seed: true}
-	if err := run(ctx, o); !errors.Is(err, context.Canceled) {
+	o := historyOptions{source: source, archive: archive, references: filepath.Join(source, "references.json"), count: 1, interval: time.Millisecond, seed: true}
+	if err := runHistory(ctx, o); !errors.Is(err, context.Canceled) {
 		t.Fatalf("first collector: %v", err)
 	}
 	db, err := pebble.New(archive, 16, 16, "", true)
@@ -228,11 +228,11 @@ func TestRetainedBeaconObservation(t *testing.T) {
 	if err = errors.Join(err, db.Close()); err != nil || count != 0 {
 		t.Fatalf("Beacon-only observation changed the durable UPDATE count to %d: %v", count, err)
 	}
-	if err := run(t.Context(), o); !errors.Is(err, l1source.ErrFinalityConflict) {
+	if err := runHistory(t.Context(), o); !errors.Is(err, l1source.ErrFinalityConflict) {
 		t.Fatalf("conflicting sibling after restart: %v", err)
 	}
 	o.verify, o.count, o.seed = true, 0, false
-	if err := run(t.Context(), o); !errors.Is(err, l1source.ErrFinalityConflict) {
+	if err := runHistory(t.Context(), o); !errors.Is(err, l1source.ErrFinalityConflict) {
 		t.Fatal("lost durable halt", err)
 	}
 }

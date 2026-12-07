@@ -10,6 +10,8 @@ import (
 	"github.com/ethereum/go-ethereum/ethclient"
 
 	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/l1source/checkpoint"
+	"github.com/metisl2/metis/protocol"
 )
 
 func (s *Sync) safeHead(ctx context.Context, left, right *ethclient.Client, finalized l1source.Anchor) (*types.Header, error) {
@@ -125,11 +127,133 @@ func continuesView(ctx context.Context, previous, replacement l1Point, refs ...*
 	return canonicalOn(ctx, previous, refs...)
 }
 
-func (s *Sync) invalidateDA() error {
-	if err := s.setDA(l1Point{}, nil, nil); err != nil {
+func zeroPoint(p l1Point) bool { return p.Hash == (common.Hash{}) }
+
+func (s *Sync) PollSafe(ctx context.Context) (err error) {
+	// A Safe view is revocable. Clear it if its current confirmation or the
+	// authenticated Accepted record cannot be reproduced.
+	defer func() {
+		if err != nil && !zeroPoint(s.safe) {
+			err = errors.Join(err, s.publishSafe(l1Point{}, protocol.Head{}, nil, common.Hash{}))
+		}
+	}()
+	finalized, err := s.finalizedAnchor()
+	if err != nil {
 		return err
 	}
-	return nil
+	left, err := openExecution(ctx, s.primary)
+	if err != nil {
+		return err
+	}
+	defer left.Close()
+	right, err := openExecution(ctx, s.independent)
+	if err != nil {
+		return err
+	}
+	defer right.Close()
+	header, err := s.safeHead(ctx, left, right, finalized)
+	if err != nil {
+		return err
+	}
+	at := point(header)
+	local := s.node.History().Head()
+	if at == s.safe && local == s.safeLocal {
+		return nil
+	}
+	if at.Number < s.route.FromBlock {
+		return s.publishSafe(at, local, nil, common.Hash{})
+	}
+
+	chosen, chosenID, err := s.safeAccepted(ctx, left, header)
+	if err != nil {
+		return err
+	}
+	end, err := s.safeHead(ctx, left, right, finalized)
+	if err != nil {
+		return err
+	}
+	confirmed, err := continuesView(ctx, at, point(end), left, right)
+	if err != nil {
+		return err
+	}
+	if !confirmed {
+		return l1source.ErrReferencePending
+	}
+	return s.publishSafe(at, local, chosen, chosenID)
 }
 
-func zeroPoint(p l1Point) bool { return p.Hash == (common.Hash{}) }
+func (s *Sync) safeAccepted(ctx context.Context, left *ethclient.Client, header *types.Header) (*checkpoint.VerifiedAccepted, common.Hash, error) {
+	at := point(header)
+	proxy, implementation, err := s.route.proofs(ctx, left, at.Hash, checkpoint.AcceptedProofSlots(0))
+	if err != nil {
+		return nil, common.Hash{}, err
+	}
+	height, err := checkpoint.VerifyLatestAcceptedAt(header.Root, s.route.AcceptedRoute, proxy, implementation)
+	if err != nil {
+		return nil, common.Hash{}, err
+	}
+	var chosen *checkpoint.VerifiedAccepted
+	var chosenID common.Hash
+	for height > 0 {
+		proof, impl, err := s.route.proofs(ctx, left, at.Hash, checkpoint.AcceptedProofSlots(height))
+		if err != nil {
+			return nil, common.Hash{}, err
+		}
+		record, id, err := checkpoint.VerifyAcceptedAt(header.Root, s.route.AcceptedRoute, height, proof, impl)
+		if err != nil {
+			return nil, common.Hash{}, err
+		}
+		match, err := s.matchesInstalledSafe(record)
+		if err != nil {
+			return nil, common.Hash{}, err
+		}
+		if match {
+			chosen, chosenID = &record, id
+			break
+		}
+		start, err := s.route.batchStart(ctx, left, at, record.BatchID, height)
+		if err != nil {
+			return nil, common.Hash{}, err
+		}
+		height = start - 1
+	}
+	return chosen, chosenID, nil
+}
+
+func (s *Sync) matchesInstalledSafe(record checkpoint.VerifiedAccepted) (bool, error) {
+	view, release := s.openHistory()
+	defer release()
+	if record.H > view.Head().H {
+		return false, nil
+	}
+	if base, ok := view.SnapshotHead(); ok && record.H < base.H {
+		if first := view.Records().FirstRecord(); first == 0 || record.H < first {
+			return false, nil
+		}
+	}
+	h, err := view.Records().InstalledHeadAt(record.H)
+	if err != nil {
+		return false, err
+	}
+	record.Time = h.Time
+	if record.Head != h {
+		return false, nil
+	}
+	outbox, err := view.InstalledOutbox(h)
+	return outbox == record.Outbox, err
+}
+
+func (s *Sync) publishSafe(at l1Point, local protocol.Head, record *checkpoint.VerifiedAccepted, id common.Hash) error {
+	var head *protocol.Head
+	var outbox *protocol.OutboxCheckpoint
+	if record != nil {
+		head, outbox = &record.Head, &record.Outbox
+	}
+	if err := s.publish(func(v *protocol.SettlementView) {
+		v.SafeView, v.Safe, v.SafeID, v.SafeOutbox = at.Hash, head, id, outbox
+	}); err != nil {
+		return err
+	}
+	s.safe, s.safeLocal = at, local
+	return nil
+}

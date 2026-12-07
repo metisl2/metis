@@ -1,5 +1,4 @@
-// metis-l1-history captures test history and manages a stopped node's
-// authenticated L1 archive.
+// L1 history commands manage authenticated source archives and capture test fixtures.
 package main
 
 import (
@@ -8,9 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/signal"
 	"path/filepath"
-	"syscall"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -18,13 +15,12 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/metisl2/metis/genesis"
-	"github.com/metisl2/metis/internal/cli"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/storage"
 )
 
-type options struct {
+type historyOptions struct {
 	source, archive, references, export string
 	repairFrom, offer                   string
 	imports                             []string
@@ -33,7 +29,7 @@ type options struct {
 	interval                            time.Duration
 }
 
-func run(ctx context.Context, o options) (err error) {
+func runHistory(ctx context.Context, o historyOptions) (err error) {
 	if o.archive == "" || o.interval <= 0 || o.count < 0 {
 		return errors.New("archive, nonnegative count and positive poll interval required")
 	}
@@ -74,7 +70,7 @@ func run(ctx context.Context, o options) (err error) {
 	return exportArchive(o, archive, auth)
 }
 
-func applyOffline(o options, archive *l1source.Archive, auth l1source.Authority) error {
+func applyOffline(o historyOptions, archive *l1source.Archive, auth l1source.Authority) error {
 	if o.seed {
 		_, ok, err := archive.Tip()
 		if err != nil {
@@ -130,7 +126,7 @@ func repairHistory(dir string, archive *l1source.Archive) error {
 	return archive.RepairCoverage(base, histories)
 }
 
-func offerHistory(o options, archive *l1source.Archive, auth l1source.Authority) error {
+func offerHistory(o historyOptions, archive *l1source.Archive, auth l1source.Authority) error {
 	evidence, err := jsonfile.Read[l1source.Evidence](filepath.Join(o.source, "evidence.json"))
 	if err != nil {
 		return err
@@ -150,7 +146,7 @@ func offerHistory(o options, archive *l1source.Archive, auth l1source.Authority)
 	return archive.OfferWitness(parent, raw, identify, time.Now())
 }
 
-func exportArchive(o options, archive *l1source.Archive, auth l1source.Authority) error {
+func exportArchive(o historyOptions, archive *l1source.Archive, auth l1source.Authority) error {
 	count := 0
 	var output string
 	var err error
@@ -211,7 +207,7 @@ func publishExport(output, target string, archive *l1source.Archive, auth l1sour
 	return os.Rename(output, target)
 }
 
-func collect(ctx context.Context, o options, archive *l1source.Archive) error {
+func collect(ctx context.Context, o historyOptions, archive *l1source.Archive) error {
 	primary, reference, err := l1source.ReadReferences(o.references)
 	if err != nil {
 		return err
@@ -239,10 +235,10 @@ func collect(ctx context.Context, o options, archive *l1source.Archive) error {
 	}
 }
 
-func main() {
-	cmd := &cobra.Command{Use: "metis-l1-history", Short: "Manage authenticated L1 history or capture test fixtures", Args: cobra.NoArgs}
+func historyCommand() *cobra.Command {
+	cmd := &cobra.Command{Use: "l1-history", Short: "Manage authenticated L1 history or capture test fixtures", Args: cobra.NoArgs}
 	flags := cmd.Flags()
-	var o options
+	var o historyOptions
 	flags.StringVar(&o.source, "source", "spec/genesis", "directory containing trusted Ethereum authority")
 	flags.StringVar(&o.references, "references", "build/l1/sources.json", "independent CL/EL pairs")
 	flags.StringVar(&o.archive, "archive", "", "Pebble directory (node must be stopped to open its CL store)")
@@ -255,9 +251,7 @@ func main() {
 	flags.StringVar(&o.offer, "offer", "", "add an exact historical candidate from source/evidence.json")
 	flags.DurationVar(&o.interval, "interval", 3*time.Second, "poll interval")
 
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
-	cmd.SetContext(ctx)
-	cmd.RunE = func(cmd *cobra.Command, _ []string) error { return run(cmd.Context(), o) }
-	cli.Execute(cmd)
+	cmd.RunE = func(cmd *cobra.Command, _ []string) error { return runHistory(cmd.Context(), o) }
+	cmd.AddCommand(publicationsCommand(true), publicationsCommand(false))
+	return cmd
 }

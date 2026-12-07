@@ -60,7 +60,7 @@ export async function checkRecoverySource(work, route, view, batch, expected) {
     };
     const missing = await recover([]);
     assert.deepEqual(missing.unavailable, [batch]);
-    assert.equal(missing.strictDASafe, null);
+    assert.equal(missing.verifiedReplay, null);
     assert.deepEqual(missing.next, {
       height: 1,
       reason: "validationFailed",

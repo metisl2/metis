@@ -221,7 +221,7 @@ func checkNonzeroRPC(t *testing.T, image *genesis.Image) {
 		}
 	}
 	var vaults metisrpc.FeeVaults
-	if err := client.CallContext(t.Context(), &vaults, "metis_getFeeVaults", "earliest"); err != nil || vaults.InstalledAt != n.Head() || vaults.CommonHead != n.Head() || vaults.StrictDASafe || vaults.Accepted || vaults.Finalized {
+	if err := client.CallContext(t.Context(), &vaults, "metis_getFeeVaults", "earliest"); err != nil || vaults.InstalledAt != n.Head() || vaults.CommonHead != n.Head() || vaults.Safe || vaults.Accepted || vaults.Finalized {
 		t.Fatalf("vault genesis commit: %+v, %v", vaults.InstalledAt, err)
 	}
 	var anchor *protocol.SourcePublication

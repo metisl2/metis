@@ -1,9 +1,8 @@
-// metis-da builds committed Replay DA and serves immutable Prepared artifacts.
+// metis-submitter builds committed Replay DA and serves immutable Prepared artifacts.
 package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,21 +12,16 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"strconv"
 	"syscall"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/spf13/cobra"
 
-	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/cli"
-	"github.com/metisl2/metis/internal/jsonfile"
-	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 )
@@ -106,7 +100,7 @@ func serve(ctx context.Context, a *da.Archive, addr string, output io.Writer) er
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	root := &cobra.Command{Use: "metis-da"}
+	root := &cobra.Command{Use: "metis-submitter"}
 	root.SetContext(ctx)
 	flags := root.PersistentFlags()
 	db := flags.String("archive", "", "Prepared archive directory")
@@ -134,30 +128,7 @@ func main() {
 		defer func() { _ = a.Close() }()
 		return serve(cmd.Context(), a, *addr, cmd.OutOrStdout())
 	}
-	imp := &cobra.Command{Use: "import DIRECTORY", Args: cobra.ExactArgs(1), Short: "Verify and install a retrieved manifest.json and ordered N.blob files"}
-	history := imp.Flags().String("history", "", "independent directory of optional H.history.json evidence")
-	imp.RunE = func(cmd *cobra.Command, args []string) error {
-		err := importBatch(cmd.Context(), *dir, *source, *history, args[0])
-		if mismatch, ok := errors.AsType[da.BlobMismatch](err); ok {
-			_, _ = fmt.Fprintln(os.Stdout, int(mismatch))
-			os.Exit(3)
-		}
-		if errors.Is(err, errCandidate) {
-			_, _ = fmt.Fprintln(os.Stderr, err)
-			os.Exit(2)
-		}
-		return err
-	}
-	mirror := &cobra.Command{Use: "fetch-blob VERSIONED_HASH URL...", Args: cobra.MinimumNArgs(2), Short: "Read the first matching original Blob from the supplied mirrors"}
-	mirror.RunE = func(cmd *cobra.Command, args []string) error {
-		err := fetchBlob(cmd.Context(), args, os.Stdout)
-		if errors.Is(err, errInvalidMirrorBlob) {
-			_, _ = fmt.Fprintln(os.Stderr, err)
-			os.Exit(2)
-		}
-		return err
-	}
-	root.AddCommand(rangeCommand(db, dir, source), prepare, server, imp, publishCommand(), publicationStatusCommand(), followCommand(db, source), mirror)
+	root.AddCommand(rangeCommand(db, dir, source), prepare, server, publishCommand(), publicationStatusCommand(), followCommand(db, source))
 	cli.Execute(root)
 }
 
@@ -213,96 +184,6 @@ func prepareInstalled(ctx context.Context, db, dir, source, settlement string, t
 	return nil
 }
 
-var errCandidate = errors.New("batch rejected or missing replay input")
-
-func importBatch(ctx context.Context, dir, source, history, path string) error {
-	if dir == "" {
-		return errors.New("datadir required")
-	}
-	img, err := genesis.BuildApproved(source, "contracts/out")
-	if err != nil {
-		return err
-	}
-	m, records, err := readBatch(path, protocol.BlockIDDomain(img.ConsensusProfile().BlockDomain))
-	if err != nil {
-		return errors.Join(errCandidate, err)
-	}
-	if _, err = os.Stat(filepath.Join(dir, "genesis")); errors.Is(err, os.ErrNotExist) {
-		if err = img.Install(dir); err != nil {
-			return err
-		}
-	}
-	n, err := metisnode.OpenNode(dir, img)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = n.Close() }()
-	return installRecords(ctx, n, history, m, records, os.Stdout)
-}
-
-func installRecords(ctx context.Context, n *metisnode.Node, history string, m da.BatchManifest, records [][]byte, verified io.Writer) error {
-	if base, ok := n.SnapshotHead(); ok && m.StartHeight <= base.H {
-		return fmt.Errorf("%w: batch requires replay at or before snapshot base H%d", errCandidate, base.H)
-	}
-	output := json.NewEncoder(verified)
-	for i, b := range records {
-		h := m.StartHeight + uint64(i)
-		var err error
-		if history != "" && h > n.Head().H {
-			err = stageHistory(n, history, h)
-		}
-		if err == nil {
-			err = n.Import(ctx, b)
-		}
-		if err != nil {
-			var ioErr *os.PathError
-			switch {
-			case n.Halted():
-				return consensus.ErrSafetyHalt
-			case errors.As(err, &ioErr), ctx.Err() != nil:
-				return err
-			default:
-				return fmt.Errorf("height %d: %w", h, errors.Join(errCandidate, err))
-			}
-		}
-		head, err := n.Records().InstalledHeadAt(h)
-		if err != nil {
-			return err
-		}
-		if err = output.Encode(head); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func readBatch(path string, domain protocol.BlockIDDomain) (da.BatchManifest, [][]byte, error) {
-	m, err := jsonfile.Read[da.BatchManifest](filepath.Join(path, "manifest.json"))
-	if err != nil {
-		return da.BatchManifest{}, nil, err
-	}
-	if len(m.BlobVersionedHashes) == 0 || len(m.BlobVersionedHashes) > da.MaxBatchBlobs {
-		return da.BatchManifest{}, nil, errors.New("invalid blob count")
-	}
-	blobs := make([]kzg4844.Blob, len(m.BlobVersionedHashes))
-	for i := range blobs {
-		path := filepath.Join(path, fmt.Sprintf("%d.blob", i))
-		b, err := os.ReadFile(path) // #nosec G304 -- caller-selected retrieval directory.
-		if err != nil {
-			return da.BatchManifest{}, nil, err
-		}
-		if len(b) != len(blobs[i]) {
-			return da.BatchManifest{}, nil, da.BlobMismatch(i)
-		}
-		copy(blobs[i][:], b)
-	}
-	records, err := da.RecoverBatch(m, blobs, domain)
-	if err != nil {
-		return da.BatchManifest{}, nil, err
-	}
-	return m, records, nil
-}
-
 func settlementRoute(ctx context.Context, route, source string, network common.Hash, a *da.Archive, installed func(uint64) (protocol.Head, error)) (common.Hash, protocol.Head, error) {
 	cmd := exec.CommandContext(ctx, "node", "tools/da/derive.mjs", route, source, "--anchor") // #nosec G204 -- fixed program and argv.
 	cmd.Stderr = os.Stderr
@@ -340,51 +221,4 @@ func settlementRoute(ctx context.Context, route, source string, network common.H
 		return common.Hash{}, head, errors.New("accepted anchor differs from installed source")
 	}
 	return facts.Profile, head, a.Bind(network, facts.Instance)
-}
-
-func stageHistory(n *metisnode.Node, dir string, h uint64) error {
-	src, err := jsonfile.Read[l1source.History](filepath.Join(dir, fmt.Sprintf("%d.history.json", h)))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	return n.StageHistory(&src)
-}
-
-var errInvalidMirrorBlob = errors.New("invalid mirror blob")
-
-func fetchBlob(ctx context.Context, args []string, dst io.Writer) error {
-	var expected common.Hash
-	if err := expected.UnmarshalText([]byte(args[0])); err != nil {
-		return err
-	}
-	var reasons []error
-	for _, url := range args[1:] {
-		var blob kzg4844.Blob
-		read, cancel := context.WithTimeout(ctx, 30*time.Second)
-		data, err := get(read, url, len(blob))
-		cancel()
-		if err != nil {
-			if errors.Is(err, errObjectTooLarge) {
-				err = errors.Join(errInvalidMirrorBlob, err)
-			}
-			reasons = append(reasons, err)
-			continue
-		}
-		if len(data) != len(blob) {
-			reasons = append(reasons, fmt.Errorf("%w: incorrect length", errInvalidMirrorBlob))
-			continue
-		}
-		copy(blob[:], data)
-		commitment, err := kzg4844.BlobToCommitment(&blob)
-		if err != nil || kzg4844.CalcBlobHashV1(sha256.New(), &commitment) != expected {
-			reasons = append(reasons, fmt.Errorf("%w: differs from manifest", errInvalidMirrorBlob))
-			continue
-		}
-		_, err = dst.Write(data)
-		return err
-	}
-	return errors.Join(reasons...)
 }

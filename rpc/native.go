@@ -45,7 +45,7 @@ func (a *nativeAPI) GetSettlementHeads() (SettlementHeads, error) {
 		heads.ExecutionTags.Finalized = &ExecutionTag{Number: hexutil.Uint64(h.E), Hash: h.ExecutionHash}
 	}
 	if h := v.ExecutionAnchor(false); h != nil {
-		source := "officialDA"
+		source := "safeSettlement"
 		if h == v.Finalized {
 			source = "finalizedSettlement"
 		}

@@ -4,7 +4,7 @@
 
 Trace the unsigned replay inputs and batch authentication envelope to the ordered blobs registered in an official publication.
 
-Implementation entry: [da/record.go](../../../da/record.go) / [da/segments.go](../../../da/segments.go) / [da/manifest.go](../../../da/manifest.go) / [crates/da-blob](../../../crates/da-blob) / [cmd/metis-da](../../../cmd/metis-da). Development evidence: [M0 Blob Binding Independent Review](../../plans/m0.md#blob-binding-independent-review) / [M5 Replay DA Release and Independent Recovery](../../plans/m5.md#replay-da-release-and-independent-recovery).
+Implementation entry: [da/record.go](../../../da/record.go) / [da/segments.go](../../../da/segments.go) / [da/manifest.go](../../../da/manifest.go) / [crates/da-blob](../../../crates/da-blob) / [cmd/metis-submitter](../../../cmd/metis-submitter). Development evidence: [M0 Blob Binding Independent Review](../../plans/m0.md#blob-binding-independent-review) / [M5 Replay DA Release and Independent Recovery](../../plans/m5.md#replay-da-release-and-independent-recovery).
 
 ## 1. Objectives, Terminology, and Trust Model
 

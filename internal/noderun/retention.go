@@ -102,6 +102,11 @@ func (s *service) maintainHistory(ctx context.Context) {
 		if more && err == nil {
 			s.signalHistory()
 		}
+		if s.retention.Mode == HistoryArchive {
+			taskCtx, end := telemetry.Start(ctx, "maintenance", "recovery_snapshot")
+			err := s.maintainRecoverySnapshots(taskCtx)
+			finishMaintenance(taskCtx, "recovery_snapshot", false, err, end)
+		}
 		if s.retention.Witness > 0 {
 			s.autoPruneWitnesses(ctx)
 		}

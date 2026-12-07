@@ -60,6 +60,7 @@ function replay(dir, source, count, ...args) {
     [
       "run",
       "./cmd/metis-replay",
+      "files",
       "--datadir",
       dir,
       "--history",

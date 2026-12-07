@@ -19,7 +19,7 @@ import (
 
 type FeeVaults struct {
 	InstalledAt, CommonHead               protocol.Head
-	StrictDASafe, Accepted, Finalized     bool
+	Safe, Accepted, Finalized             bool
 	Flows                                 *execution.VaultFlows
 	BlockHash                             common.Hash
 	Treasury, DAVault, DARegistry         common.Address
@@ -75,7 +75,8 @@ func (a *nativeAPI) GetFeeVaults(ctx context.Context, ref *gethrpc.BlockNumberOr
 	if result.InstalledAt.ExecutionHash != result.BlockHash || result.InstalledAt.ExecutionRoot != h.Root {
 		return nil, errors.New("vault block differs from installed execution anchor")
 	}
-	result.StrictDASafe = view.StrictDASafe != nil && height <= view.StrictDASafe.H
+	safe := view.ExecutionAnchor(false)
+	result.Safe = safe != nil && height <= safe.H
 	result.Finalized = view.Finalized != nil && height <= view.Finalized.H
 	// A remote Accepted tip beyond CommonHead has no locally matched identity yet.
 	result.Accepted = result.Finalized || (view.Accepted != nil && height <= view.Accepted.H && view.Accepted.H <= result.CommonHead.H)

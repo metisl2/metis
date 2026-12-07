@@ -51,7 +51,8 @@ try {
   await stop(root, "validator");
   execFileSync("go", [
     "run",
-    "./cmd/metis-l1-history",
+    "./cmd/metis-replay",
+    "l1-history",
     "--source",
     join(root, "source"),
     "--archive",

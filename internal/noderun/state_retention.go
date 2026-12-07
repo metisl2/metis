@@ -42,18 +42,9 @@ func (s *service) maintainState(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if settlement.StrictDASafe == nil {
-		return fmt.Errorf("%w: waiting for verified DA coverage", errMaintenanceWaiting)
-	}
-	progress, err := view.WitnessPruneProgress()
-	if err != nil {
-		return err
-	}
-	// Pick the latest installed concrete record satisfying both windows,
-	// the DA handoff and the minimum spacing between state rebuilds.
-	hLimit := min(head.H-s.retention.CLState, settlement.StrictDASafe.H, progress.Through)
+	hLimit := head.H - s.retention.CLState
 	eLimit := head.E - s.retention.State
-	return s.rotateFinalizedState(ctx, view, progress, settlement.FinalizedRecords, hLimit, eLimit)
+	return s.rotateFinalizedState(ctx, view, settlement.FinalizedRecords, hLimit, eLimit)
 }
 
 // Configured evidence can arrive after the node starts.
@@ -64,7 +55,7 @@ func evidenceReadError(err error) error {
 	return err
 }
 
-func (s *service) rotateFinalizedState(ctx context.Context, view *metisnode.History, progress metisnode.WitnessPruneProgress, records []protocol.FinalizedRange, hLimit, eLimit uint64) error {
+func (s *service) rotateFinalizedState(ctx context.Context, view *metisnode.History, records []protocol.FinalizedRange, hLimit, eLimit uint64) error {
 	base := view.StateAnchor()
 	minStep := max(uint64(1), s.retention.CLState/2)
 	candidates := slices.Clone(records)
@@ -102,19 +93,20 @@ func (s *service) rotateFinalizedState(ctx context.Context, view *metisnode.Hist
 			blocked = errors.Join(err, errors.New("checkpoint differs from installed finalized record"))
 			continue
 		}
-		if _, err := s.verifyArchives(ctx, progress, verified.H, verified.H); err != nil {
+		target := view.Head()
+		if err := s.verifyRotationArchives(ctx, view, trust, verified, target); err != nil {
 			return err
 		}
 		job, err := view.PrepareStateRotation(ctx, trust, reg, evidence)
 		if err != nil {
 			return err
 		}
-		return errors.Join(s.publishStateRotation(ctx, job), job.Close())
+		return errors.Join(s.publishStateRotation(ctx, job, target), job.Close())
 	}
 	if blocked != nil {
 		return blocked
 	}
-	return fmt.Errorf("%w: waiting for an eligible finalized checkpoint and dual-archive Witness coverage", errMaintenanceWaiting)
+	return fmt.Errorf("%w: waiting for an eligible finalized checkpoint and dual-archive recovery coverage", errMaintenanceWaiting)
 }
 
 // openRPCState pins both the view and the state stores it reads until release.
@@ -123,12 +115,16 @@ func (s *service) openRPCState() (metisrpc.InstalledView, func()) {
 	return s.node.InstalledView(), s.stateGeneration.RUnlock
 }
 
-func (s *service) publishStateRotation(ctx context.Context, job *metisnode.StateRotation) error {
+func (s *service) publishStateRotation(ctx context.Context, job *metisnode.StateRotation, target protocol.Head) error {
 	// Requests may acquire the coordinator. Drain them before acquiring it.
 	s.stateGeneration.Lock()
 	defer s.stateGeneration.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	current, err := s.node.History().Records().InstalledHeadAt(target.H)
+	if err != nil || current != target {
+		return errors.Join(err, errors.New("installed recovery target changed before state rotation"))
+	}
 	publish := func() (func() error, error) { return s.node.PublishStateRotation(ctx, job) }
 	if s.pool != nil {
 		return s.pool.SwitchState(publish)

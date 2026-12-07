@@ -2,7 +2,7 @@
 set -euo pipefail
 
 bash tools/replay/archive.sh source
-go test -count=1 ./cmd/metis-l1-history ./l1source
+go test -count=1 ./cmd/metis-replay ./l1source
 go test -count=1 ./node -run 'TestRotatedValidatorReference|TestIndependentBidFailure|TestFrozenSourceAttempt|TestSourceInstallRecovery|TestAuthenticatedFinalityHalt'
 cargo test --locked -p metis-protocol --lib l1::tests
 cargo test --locked -p metis-protocol --test l1

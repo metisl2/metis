@@ -19,7 +19,7 @@ settle(){
   # The standalone replay reader verifies exactly the fixed target, independently of live block production.
   if [[ ! -s "$work/$name.accepted.json" || ! -s "$work/$name.inputs.json" ]]; then
     net export "$h"
-    "$work/metis-replay" --resume --network "$work/source" --history "$work/history" --datadir "$work/producer" --count "$h"
+    "$work/metis-replay" files --resume --network "$work/source" --history "$work/history" --datadir "$work/producer" --count "$h"
     while (( agreed < h )); do
       part="$name-part-$agreed"
       if [[ ! -s "$work/$part.accepted.json" ]]; then

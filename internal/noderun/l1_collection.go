@@ -47,17 +47,13 @@ func (s *service) startL1Settlement(ctx context.Context, dir string) error {
 		}
 		return name
 	}
-	syncer, err := l1sync.Open(dir, path(s.retention.SettlementRoute), path(s.retention.FinalityEvidence), s.image, s.node, s.l1Archive, &s.stateGeneration, s.l1Primary, s.l1Independent, s.l1Retention)
+	syncer, err := l1sync.Open(dir, path(s.retention.SettlementRoute), path(s.retention.FinalityEvidence), s.image, s.node, s.l1Archive, &s.stateGeneration, s.l1Primary, s.l1Independent)
 	if err != nil {
 		return err
 	}
 	s.settlement = syncer
-	for _, job := range []struct {
-		name string
-		poll func(context.Context) error
-	}{{"settlement", syncer.PollSettlement}, {"official DA", syncer.PollDA}} {
-		s.workers.Go(func() { s.pollL1Settlement(ctx, job.name, job.poll) })
-	}
+	s.workers.Go(func() { s.pollL1Settlement(ctx, "settlement", syncer.PollSettlement) })
+	s.workers.Go(func() { s.pollL1Settlement(ctx, "safe settlement", syncer.PollSafe) })
 	return nil
 }
 

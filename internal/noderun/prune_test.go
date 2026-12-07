@@ -3,13 +3,13 @@ package noderun
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,6 +28,7 @@ import (
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
+	chainsnapshot "github.com/metisl2/metis/snapshot"
 	"github.com/metisl2/metis/storage"
 )
 
@@ -339,38 +340,114 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 		}
 		full.archives = append(full.archives, archive.host.ID())
 	}
-	labels, err := os.ReadFile(filepath.Join(work, "recovered", "settlement-heads.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
 	full.retention = historySettings{Witness: 1, CLState: 1, State: 1,
 		SettlementRoute: filepath.Join(work, "route.json"), FinalityEvidence: filepath.Join(work, "accepted-finality")}
 	head := full.node.Head()
 	if err := full.maintainState(t.Context()); err == nil || full.node.StateAnchor().H != 0 {
-		t.Fatal("state rotation proceeded without Strict DA Safe", err)
+		t.Fatal("state rotation proceeded without Accepted-finalized", err)
 	}
-	var initial protocol.SettlementView
-	if err := json.Unmarshal(labels, &initial); err != nil {
+	trust, err := jsonfile.Read[chainsnapshot.Trust](filepath.Join(run, "trust.json"))
+	if err != nil {
 		t.Fatal(err)
 	}
+	selected, err := full.node.Records().InstalledHeadAt(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outbox, err := full.node.InstalledOutbox(selected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial := protocol.SettlementView{Network: trust.Route.Network, Instance: trust.Route.Instance,
+		Genesis: full.node.Records().GenesisHead().BlockID, Finalized: &selected, FinalizedID: trust.AcceptedID,
+		FinalizedRecords: []protocol.FinalizedRange{{Head: selected, ID: trust.AcceptedID, RegisteredID: trust.RegisteredID, Outbox: &outbox}}}
 	if err := full.node.PublishSettlement(initial); err != nil {
 		t.Fatal(err)
 	}
 	if err := full.maintainState(t.Context()); err == nil || full.node.StateAnchor().H != 0 {
-		t.Fatal("state rotation proceeded without verified Witness coverage", err)
+		t.Fatal("state rotation proceeded without Archive snapshots", err)
+	}
+	for _, archive := range archives {
+		if err := archive.node.PublishSettlement(initial); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("LaterSnapshotWithMissingEarlierEvidence", func(t *testing.T) {
+		archive := archives[0]
+		tail, err := jsonfile.Read[struct {
+			AcceptedID common.Hash `json:"acceptedID"`
+		}](filepath.Join(work, "gloas.accepted.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tailOutbox, err := full.node.InstalledOutbox(head)
+		if err != nil {
+			t.Fatal(err)
+		}
+		view := initial
+		view.Finalized, view.FinalizedID = &head, tail.AcceptedID
+		view.FinalizedRecords = append(view.FinalizedRecords,
+			protocol.FinalizedRange{Head: head, ID: tail.AcceptedID, RegisteredID: trust.RegisteredID, Outbox: &tailOutbox})
+		if err := archive.node.PublishSettlement(view); err != nil {
+			t.Fatal(err)
+		}
+		archive.retention.SettlementRoute = full.retention.SettlementRoute
+		archive.retention.FinalityEvidence = t.TempDir()
+		for _, name := range []string{
+			trust.RegisteredID.Hex() + ".registration.json",
+			tail.AcceptedID.Hex() + "." + trust.RegisteredID.Hex() + ".evidence.json",
+		} {
+			raw, err := os.ReadFile(filepath.Join(full.retention.FinalityEvidence, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(archive.retention.FinalityEvidence, name), raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := archive.maintainRecoverySnapshots(t.Context()); !errors.Is(err, errMaintenanceWaiting) {
+			t.Fatalf("expected the missing H2 proof to remain pending: %v", err)
+		}
+		if _, err := os.Stat(archive.recoverySnapshotPath(tail.AcceptedID, trust.RegisteredID)); err != nil {
+			t.Fatalf("missing H2 proof blocked an independently verified H5 snapshot: %v", err)
+		}
+	})
+	for _, archive := range archives {
+		archive.retention.SettlementRoute = full.retention.SettlementRoute
+		archive.retention.FinalityEvidence = full.retention.FinalityEvidence
+		if err := archive.maintainRecoverySnapshots(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapPath := archives[1].recoverySnapshotPath(trust.AcceptedID, trust.RegisteredID)
+	original, err := os.ReadFile(snapPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(snapPath, []byte("corrupt snapshot"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := full.maintainState(t.Context()); err == nil || full.node.StateAnchor().H != 0 {
+		t.Fatal("state rotation accepted a corrupt remote snapshot", err)
+	}
+	if err := os.WriteFile(snapPath, original, 0600); err != nil {
+		t.Fatal(err)
 	}
 	full.autoPruneWitnesses(t.Context())
 	if full.historyStatus.WitnessWaiting != "" {
 		t.Fatal(full.historyStatus.WitnessWaiting)
 	}
-	boundary, err := archives[1].node.ExportBundle(2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	boundary.Witness = []byte("invalid witness")
-	archives[1].host.ServeHistory(func(uint64) (storage.ReplayBundle, error) { return boundary, nil })
-	if err := full.maintainState(t.Context()); err == nil || full.node.StateAnchor().H != 0 {
-		t.Fatal("state rotation accepted an invalid current checkpoint Witness", err)
+	archives[1].host.ServeHistory(func(height uint64) (storage.ReplayBundle, error) {
+		bundle, err := archives[1].node.ExportBundle(height)
+		if height == selected.H {
+			bundle.Witness = []byte{0xc0} // An empty RLP list in place of the Witness.
+		}
+		return bundle, err
+	})
+	if err := full.maintainState(t.Context()); err == nil ||
+		!strings.Contains(err.Error(), "replay height 2: rlp: too few elements") ||
+		full.node.StateAnchor().H != 0 {
+		t.Fatalf("expected Witness decoding at the unchanged rotation boundary: %v", err)
 	}
 	archives[1].host.Handle(p2p.History, archives[1].history.Manifest)
 	archives[1].host.Handle(p2p.WitnessPage, archives[1].history.WitnessPage)
@@ -420,6 +497,8 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 		t.Fatal(err)
 	}
 	readHead := func() error {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
 		var got types.Header
 		if err := client.CallContext(ctx, &got, "eth_getBlockByNumber", "latest", false); err != nil {
 			return err
@@ -455,7 +534,7 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 			}
 		}
 	}()
-	rotationErr := full.maintainState(ctx)
+	rotationErr := full.maintainState(t.Context())
 	close(finished)
 	if err := errors.Join(rotationErr, <-reader, readHead()); err != nil {
 		t.Fatal(err)
@@ -498,10 +577,9 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 	if _, _, err := full.node.InstalledView().NativeStateAt(1); err == nil {
 		t.Fatal("old CL state remains readable after rotation")
 	}
-	var index protocol.SettlementView
-	if err := json.Unmarshal(labels, &index); err != nil {
-		t.Fatal(err)
-	}
+
+	index := initial
+
 	found := false
 	for i, row := range index.FinalizedRecords {
 		if row.Head.H == anchor.H {
@@ -516,4 +594,20 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 	if err := full.node.PublishSettlement(index); !errors.Is(err, consensus.ErrSafetyHalt) || !full.node.Halted() {
 		t.Fatal("rotation lost historical Accepted identity", err)
 	}
+	if err := full.host.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := full.node.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, archive := range archives {
+		recovery := serviceAtGenesis(t, source, HistoryFull)
+		if err := recovery.host.Connect(t.Context(), peer.AddrInfo{ID: archive.host.ID(), Addrs: archive.host.Addrs()}); err != nil {
+			t.Fatal(err)
+		}
+		if err := recovery.recoverArchiveRange(t.Context(), archive.host.ID(), trust, true, head); err != nil {
+			t.Fatalf("single-Archive recovery after rotation failed: %v", err)
+		}
+	}
+
 }

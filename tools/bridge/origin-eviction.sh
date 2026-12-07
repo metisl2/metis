@@ -6,7 +6,7 @@ archive="$work/eviction-observations"
 out="$work/eviction"
 db="$work/eviction-observations-db"
 mkdir -p "$archive" "$out"
-l1_history=(go run ./cmd/metis-l1-history --source "$work/source" --seed-source-anchor)
+l1_history=(go run ./cmd/metis-replay l1-history --source "$work/source" --seed-source-anchor)
 if [[ ! -f "$out/collector-initialized" ]]; then
   sources=("$work"/observations/*.history.json)
   if [[ -f "${sources[0]}" ]]; then

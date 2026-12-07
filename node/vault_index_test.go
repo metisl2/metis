@@ -104,7 +104,7 @@ func TestTreasuryFlowCategories(t *testing.T) {
 	view := protocol.SettlementView{
 		Genesis: f.replica.image.Commitments.GenesisBlockID, Network: f.replica.profile.Instance,
 		Instance: common.Hash{1}, CanonicalView: common.Hash{2}, SafeView: common.Hash{3},
-		StrictDASafe: &previous, Accepted: &future, AcceptedID: common.Hash{4},
+		Safe: &previous, SafeID: common.Hash{5}, Accepted: &future, AcceptedID: common.Hash{4},
 	}
 	if err := f.replica.PublishSettlement(view); err != nil {
 		t.Fatal(err)
@@ -120,7 +120,7 @@ func TestTreasuryFlowCategories(t *testing.T) {
 		if err := client.Call(&v, "metis_getFeeVaults", tc.tag); err != nil {
 			t.Fatal(err)
 		}
-		if v.BlockHash != tc.hash || v.StrictDASafe != tc.safe || v.Finalized || v.Accepted {
+		if v.BlockHash != tc.hash || v.Safe != tc.safe || v.Finalized || v.Accepted {
 			t.Fatalf("vault coverage at %s: %+v", tc.tag, v)
 		}
 	}

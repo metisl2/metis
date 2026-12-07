@@ -38,24 +38,17 @@ type Sync struct {
 	node                 *node.Node
 	openHistory          func() (*node.History, func())
 	db                   *pebble.Database
-	domain               protocol.BlockIDDomain
-	daRetention          time.Duration
 
 	mu        sync.Mutex // serializes publication of the independent observations
 	view      protocol.SettlementView
 	finalized map[uint64]finalizedRecord // owned by PollSettlement after startup
 
-	scan      daScan // owned by PollDA
-	daView    l1Point
-	pendingDA struct {
-		batch   common.Hash
-		records [][]byte
-		seen    time.Time
-	}
+	safe      l1Point
+	safeLocal protocol.Head
 	canonical l1Point // owned by PollSettlement
 }
 
-func Open(dir, routeFile, evidence string, image *genesis.Image, n *node.Node, source *l1source.Archive, pin *sync.RWMutex, primary, independent l1source.Reference, retention time.Duration) (*Sync, error) {
+func Open(dir, routeFile, evidence string, image *genesis.Image, n *node.Node, source *l1source.Archive, pin *sync.RWMutex, primary, independent l1source.Reference) (*Sync, error) {
 	r, err := readRoute(routeFile, image)
 	if err != nil {
 		return nil, err
@@ -71,21 +64,17 @@ func Open(dir, routeFile, evidence string, image *genesis.Image, n *node.Node, s
 	if err != nil {
 		return nil, err
 	}
-	profile := image.ConsensusProfile()
 	openHistory := func() (*node.History, func()) {
 		pin.RLock()
 		return n.History(), pin.RUnlock
 	}
 	s := &Sync{
 		route: r, evidence: evidence, authority: image.SourceAuthority(), primary: primary, independent: independent,
-		source: source, node: n, openHistory: openHistory, db: db, domain: protocol.BlockIDDomain(profile.BlockDomain),
+		source: source, node: n, openHistory: openHistory, db: db,
 		view:      protocol.SettlementView{Network: r.Network, Instance: r.Instance, Genesis: image.Commitments.GenesisBlockID},
-		finalized: make(map[uint64]finalizedRecord), scan: daScan{db: db}, daRetention: retention,
+		finalized: make(map[uint64]finalizedRecord),
 	}
 	if err := s.restore(); err != nil {
-		return nil, errors.Join(err, db.Close())
-	}
-	if err := s.scan.restore(r); err != nil {
 		return nil, errors.Join(err, db.Close())
 	}
 	return s, nil

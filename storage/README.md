@@ -21,7 +21,7 @@ CL height H counts signed results. EL height E is the actual execution block hei
 1. Verify the signed Record, replay the transition, and write and sync the original Record as `pending` in CL. For NORMAL, commit geth state. Sync EL contract code before state paths reference it, then batch and sync the execution block, receipts, BAL, indexes, and head pointers in EL using geth formats. Consensus-only results verify and inherit the parent execution anchor and write only CL data, including the native snapshot in the shared state database.
 2. Sync the new native snapshot in the state database and the CL history archive. Check the installed execution head and state, then commit `common-head`, the `commit/` height entry, and source indexes committed with the head in one CL batch. Clear `pending` and the applicable next-header observation in that batch, then sync the CL database. Publish the complete in-memory CommonHead and native state handle together. This durability order establishes joint visibility across the databases.
 3. On restart, rebuild from Genesis or the state baseline to the durable CommonHead. If `pending` exists, finish installation idempotently from the original signed bytes. If PathDB has already advanced to the pending result root, use geth historical diffs to recover the published execution root before retrying. Startup fails if the execution head is ahead and the pending record cannot recover it.
-4. Each RPC request pins one published view. H bounds consensus history and E bounds canonical execution history. During installation, reads can still use the previous view. Successor blocks already persisted in EL become visible only after joint publication. L1 DA Safe, Accepted, and Finalized advance on their respective external evidence.
+4. Each RPC request pins one published view. H bounds consensus history and E bounds canonical execution history. During installation, reads can still use the previous view. Successor blocks already persisted in EL become visible only after joint publication. The settlement index reports observed Accepted records and projects authenticated Safe and Finalized Accepted records onto installed history.
 
 [Installation and Restart](../node/node.go) / [CL Batches and Synchronization](archive.go) / [Pinned RPC View](../docs/design/protocol/node.md#822-report-local-state-and-external-settlement-progress-separately) / [M2 / T12 Interruption Recovery and Common Visibility Evidence](../docs/plans/m2.md#acceptance-evidence)
 
@@ -111,12 +111,12 @@ Sync the Blobs and sealing intent first. A later batch publishes the batch metad
 
 ### DA Submission Log / `<journal>/<L1 Genesis hash>/<contract address>/<sender address>`
 
-All three directory components use geth `Hex()` text. Address directories preserve its checksum casing. The transaction and its first corresponding observation can be synced in one batch. Retries read the saved transaction and verify actual submission status. [Submission Command](../cmd/metis-da/publish.go)
+All three directory components use geth `Hex()` text. Address directories preserve its checksum casing. The transaction and its first corresponding observation can be synced in one batch. Retries read the saved transaction and verify actual submission status. [Submission Command](../cmd/metis-submitter/publish.go)
 
 | Key Bytes | Value Encoding and Use | Source Code |
 | --- | --- | --- |
-| `hex(batchID) + "/" + dec(blobIndex)` | geth `Transaction.MarshalBinary` bytes. Persists a signed L1 Blob transaction for recovery, resending, or replacement. | [Submission Command](../cmd/metis-da/publish.go) |
-| `"observation/" + hex(batchID) + "/" + dec(blobIndex)` | `JSON(publicationObservation)`, containing preparation time and broadcast and inclusion observations. The status command reads by Batch prefix. | [Publication Observation](../cmd/metis-da/publication_status.go) |
+| `hex(batchID) + "/" + dec(blobIndex)` | geth `Transaction.MarshalBinary` bytes. Persists a signed L1 Blob transaction for recovery, resending, or replacement. | [Submission Command](../cmd/metis-submitter/publish.go) |
+| `"observation/" + hex(batchID) + "/" + dec(blobIndex)` | `JSON(publicationObservation)`, containing preparation time and broadcast and inclusion observations. The status command reads by Batch prefix. | [Publication Observation](../cmd/metis-submitter/publication_status.go) |
 
 ### Executor Index Database / Directory Opened by `indexer.Open`
 

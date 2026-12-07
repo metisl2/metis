@@ -113,7 +113,8 @@ func word(n uint64) (w common.Hash) { binary.BigEndian.PutUint64(w[24:], n); ret
 
 type VerifiedAccepted struct {
 	protocol.Head
-	Outbox protocol.OutboxCheckpoint
+	BatchID common.Hash
+	Outbox  protocol.OutboxCheckpoint
 }
 
 func (a Anchor) VerifyAccepted(route AcceptedRoute, id common.Hash, p AcceptedEvidence) (VerifiedAccepted, error) {
@@ -122,34 +123,81 @@ func (a Anchor) VerifyAccepted(route AcceptedRoute, id common.Hash, p AcceptedEv
 	if err != nil {
 		return result, err
 	}
-	storage, err := verifyAccount(header.Root, route.Address, route.ProxyCodeHash, p.Proxy)
-	if err != nil {
-		return result, err
+	result, got, err := VerifyAcceptedAt(header.Root, route, p.Height, p.Proxy, p.Implementation)
+	if err == nil && got != id {
+		err = errors.New("accepted identity mismatch")
 	}
-	if _, err = verifyAccount(header.Root, route.Implementation, route.ImplementationCodeHash, p.Implementation); err != nil {
-		return result, err
+	return result, err
+}
+
+var latestAcceptedSlot = word(4)
+
+func AcceptedProofSlots(height uint64) []common.Hash {
+	slots := []common.Hash{ImplementationSlot, word(5), word(6), word(7)}
+	if height == 0 {
+		return append(slots, latestAcceptedSlot)
 	}
-	words, err := p.Proxy.verifyStorage(storage)
+	endpoint, table := word(height), word(13)
+	base := crypto.Keccak256Hash(endpoint[:], table[:]).Big()
+	for i := range 12 {
+		slots = append(slots, common.BigToHash(new(big.Int).Add(base, big.NewInt(int64(i)))))
+	}
+	return slots
+}
+
+func openSettlement(root common.Hash, route AcceptedRoute, proxy, implementation AccountOpening) (map[common.Hash]common.Hash, error) {
+	storage, err := verifyAccount(root, route.Address, route.ProxyCodeHash, proxy)
 	if err != nil {
-		return result, err
+		return nil, err
+	}
+	if _, err = verifyAccount(root, route.Implementation, route.ImplementationCodeHash, implementation); err != nil {
+		return nil, err
+	}
+	words, err := proxy.verifyStorage(storage)
+	if err != nil {
+		return nil, err
 	}
 	for slot, want := range map[common.Hash]common.Hash{ImplementationSlot: common.BytesToHash(route.Implementation[:]), word(5): route.Network, word(6): route.Instance, word(7): route.SettlementProfile} {
 		if got, ok := words[slot]; !ok || got != want {
-			return result, fmt.Errorf("settlement storage mismatch at %s", slot)
+			return nil, fmt.Errorf("settlement storage mismatch at %s", slot)
 		}
 	}
-	height, table := word(p.Height), word(13)
-	base := crypto.Keccak256Hash(height[:], table[:]).Big()
+	return words, nil
+}
+
+func VerifyLatestAcceptedAt(root common.Hash, route AcceptedRoute, proxy, implementation AccountOpening) (uint64, error) {
+	words, err := openSettlement(root, route, proxy, implementation)
+	if err != nil {
+		return 0, err
+	}
+	value, ok := words[latestAcceptedSlot]
+	if !ok || !value.Big().IsUint64() {
+		return 0, errors.New("missing or invalid latest Accepted height")
+	}
+	return value.Big().Uint64(), nil
+}
+
+func VerifyAcceptedAt(root common.Hash, route AcceptedRoute, height uint64, proxy, implementation AccountOpening) (VerifiedAccepted, common.Hash, error) {
+	var result VerifiedAccepted
+	var id common.Hash
+	if height == 0 {
+		return result, id, errors.New("missing Accepted height")
+	}
+	words, err := openSettlement(root, route, proxy, implementation)
+	if err != nil {
+		return result, id, err
+	}
 	var record [12]common.Hash
-	for i := range record {
-		slot := common.BigToHash(new(big.Int).Add(base, big.NewInt(int64(i))))
+	for i, slot := range AcceptedProofSlots(height)[4:] {
 		v, ok := words[slot]
 		if !ok {
-			return result, fmt.Errorf("missing accepted storage word %d", i)
+			return result, id, fmt.Errorf("missing accepted storage word %d", i)
 		}
 		record[i] = v
 	}
-	return VerifyAcceptedRecord(route, p.Height, id, record)
+	id = acceptedRecordID(route, record)
+	result, err = VerifyAcceptedRecord(route, height, id, record)
+	return result, id, err
 }
 
 // VerifyAcceptedRecord checks the common ABI word layout used by the state
@@ -165,15 +213,31 @@ func VerifyAcceptedRecord(route AcceptedRoute, h uint64, id common.Hash, record 
 		return result, err
 	}
 	result.Outbox = outbox
+	if acceptedRecordID(route, record) != id {
+		return result, errors.New("accepted identity mismatch")
+	}
+	result.BatchID = record[0]
+	result.Head = protocol.Head{H: h, E: e, BlockID: record[3], ConsensusRoot: record[4], ExecutionHash: record[6], ExecutionRoot: record[7]}
+	return result, nil
+}
+
+// CheckID authenticates the ABI event's decoded record against its AcceptedID.
+func (v VerifiedAccepted) CheckID(route AcceptedRoute, id common.Hash) error {
+	words := [12]common.Hash{v.BatchID, route.SettlementProfile, word(v.H), v.BlockID, v.ConsensusRoot,
+		word(v.E), v.ExecutionHash, v.ExecutionRoot, {}, v.Outbox.Identity, v.Outbox.Root, word(v.Outbox.Count)}
+	if v.Outbox.Present {
+		words[8] = word(1)
+	}
+	_, err := VerifyAcceptedRecord(route, v.H, id, words)
+	return err
+}
+
+func acceptedRecordID(route AcceptedRoute, record [12]common.Hash) common.Hash {
 	transcript := [][]byte{crypto.Keccak256([]byte("METIS_ACCEPTED_V1")), route.Network[:], route.Instance[:]}
 	for i := range record {
 		transcript = append(transcript, record[i][:])
 	}
-	if crypto.Keccak256Hash(transcript...) != id {
-		return result, errors.New("accepted identity mismatch")
-	}
-	result.Head = protocol.Head{H: h, E: e, BlockID: record[3], ConsensusRoot: record[4], ExecutionHash: record[6], ExecutionRoot: record[7]}
-	return result, nil
+	return crypto.Keccak256Hash(transcript...)
 }
 
 func (p AccountOpening) verifyStorage(storage common.Hash) (map[common.Hash]common.Hash, error) {

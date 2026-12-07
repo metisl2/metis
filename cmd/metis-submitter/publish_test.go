@@ -5,9 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
-	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -61,34 +59,6 @@ func TestReplacementCap(t *testing.T) {
 		if got := replacementCap(big.NewInt(tc.market), big.NewInt(5)); got.Int64() != tc.want {
 			t.Fatalf("market %d: got %s, want %d", tc.market, got, tc.want)
 		}
-	}
-}
-
-func TestFetchBlobFromMirrors(t *testing.T) {
-	root := "../../spec/testvectors/da/segment/"
-	v, err := jsonfile.Read[struct{ Manifest da.BatchManifest }](root + "manifest.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(root + "blob.bin")
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/good" {
-			_, _ = w.Write(raw)
-			return
-		}
-		_, _ = w.Write(make([]byte, len(raw)))
-	}))
-	defer server.Close()
-	args := []string{v.Manifest.BlobVersionedHashes[0].Hex(), server.URL + "/bad"}
-	var dst bytes.Buffer
-	if err := fetchBlob(t.Context(), args, &dst); !errors.Is(err, errInvalidMirrorBlob) || dst.Len() != 0 {
-		t.Fatalf("corrupt mirror diagnosis: %v", err)
-	}
-	if err := fetchBlob(t.Context(), append(args, server.URL+"/good"), &dst); err != nil || !bytes.Equal(dst.Bytes(), raw) {
-		t.Fatal("failed to recover authenticated Blob", err)
 	}
 }
 
@@ -363,7 +333,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if err = store.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if err = publish(t.Context(), id.Hex(), "", endpoint.URL, to.Hex(), keyFile, dir, 0); err != nil || backend.broadcasts != 1 {
+		if err = publish(t.Context(), id.Hex(), "", endpoint.URL, to.Hex(), keyFile, dir, 0, nil); err != nil || backend.broadcasts != 1 {
 			t.Fatal(err)
 		}
 		store, err = storage.OpenSignerJournal(journal)
@@ -410,7 +380,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	}
 	backend.logs = nil
 	clear(backend.receipts)
-	if err = publish(t.Context(), id.Hex(), "", endpoint.URL, to.Hex(), keyFile, observerDir, 0); err == nil || !strings.Contains(err.Error(), "requires a Prepared URL") {
+	if err = publish(t.Context(), id.Hex(), "", endpoint.URL, to.Hex(), keyFile, observerDir, 0, nil); err == nil || !strings.Contains(err.Error(), "requires a Prepared URL") {
 		t.Fatal("did not reopen the orphaned external publication", err)
 	}
 	var status bytes.Buffer

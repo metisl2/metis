@@ -46,7 +46,7 @@ func (n *History) projectSettlement(view protocol.SettlementView) (protocol.Sett
 	if view.Network != n.profile.Instance || view.Genesis != n.image.Commitments.GenesisBlockID || view.Instance == (common.Hash{}) {
 		return empty, errors.New("wrong settlement view identity")
 	}
-	if (view.Finalized != nil) != (view.FinalizedID != (common.Hash{})) || (view.Accepted != nil) != (view.AcceptedID != (common.Hash{})) {
+	if (view.Finalized != nil) != (view.FinalizedID != (common.Hash{})) || (view.Accepted != nil) != (view.AcceptedID != (common.Hash{})) || (view.Safe != nil) != (view.SafeID != (common.Hash{})) {
 		return empty, errors.New("missing accepted identity")
 	}
 	if err := n.checkSnapshotFinalized(view); err != nil {
@@ -58,7 +58,10 @@ func (n *History) projectSettlement(view protocol.SettlementView) (protocol.Sett
 	view.FinalizedRecords = slices.Clone(view.FinalizedRecords)
 	selectInstalled(&view, n.head.H)
 	n.includeSnapshotFinality(&view)
-	strict, err := n.projectSettlementHead(view.StrictDASafe)
+	if view.Safe != nil && n.outbox.OutboxDomainAt(view.Safe.E) != (common.Hash{}) && view.SafeOutbox == nil {
+		return empty, errors.New("missing Safe Outbox checkpoint")
+	}
+	safe, err := n.projectAccepted(view.Safe, view.SafeOutbox)
 	if err != nil {
 		return empty, err
 	}
@@ -69,7 +72,11 @@ func (n *History) projectSettlement(view protocol.SettlementView) (protocol.Sett
 	if view.Finalized != nil && finalized == nil {
 		return empty, n.haltOnSettlementConflict(view)
 	}
-	view.StrictDASafe, view.Finalized = strict, finalized
+	if safe == nil || !n.hasConsensusHeight(safe.H) {
+		safe = nil
+		view.SafeID = common.Hash{}
+	}
+	view.Safe, view.Finalized = safe, finalized
 	candidate, err := n.projectAccepted(view.Accepted, view.AcceptedOutbox)
 	if err != nil {
 		return empty, err
@@ -234,9 +241,6 @@ func (n *History) includeSnapshotFinality(view *protocol.SettlementView) {
 	if b == nil {
 		return
 	}
-	if n.historyBase != nil && view.StrictDASafe != nil && view.StrictDASafe.H < n.historyBase.Head.H {
-		view.StrictDASafe = nil
-	}
 	if view.Finalized == nil || view.Finalized.H < b.Head.H {
 		h := b.Head
 		view.Finalized = &h
@@ -252,15 +256,6 @@ func (n *History) includeSnapshotFinality(view *protocol.SettlementView) {
 func selectInstalled(view *protocol.SettlementView, height uint64) {
 	// Retain the L1 observation above the local head, and select only an
 	// authenticated ancestor that can be matched against an installed commit.
-	if view.StrictDASafe != nil && view.StrictDASafe.H > height {
-		view.StrictDASafe = nil
-		for i := range view.DAPrefix {
-			h := &view.DAPrefix[i]
-			if h.H <= height && (view.StrictDASafe == nil || h.H > view.StrictDASafe.H) {
-				view.StrictDASafe = h
-			}
-		}
-	}
 	if view.Finalized != nil && view.Finalized.H > height {
 		view.Finalized = nil
 		view.FinalizedID = common.Hash{}
@@ -274,7 +269,6 @@ func selectInstalled(view *protocol.SettlementView, height uint64) {
 		}
 	}
 	view.FinalizedRecords = slices.DeleteFunc(view.FinalizedRecords, func(r protocol.FinalizedRange) bool { return r.Head.H > height })
-	view.DAPrefix = nil
 }
 
 // InstalledOutbox authenticates the checkpoint request against its installed execution header.

@@ -7,8 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"net/url"
 
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -18,6 +18,7 @@ import (
 
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol"
 )
@@ -31,7 +32,6 @@ type routeIdentity struct {
 
 type route struct {
 	routeIdentity
-	Archives []string
 }
 
 func readRoute(path string, image *genesis.Image) (route, error) {
@@ -52,12 +52,6 @@ func readRoute(path string, image *genesis.Image) (route, error) {
 	}
 	if approved, ok := image.AcceptedRoute(); ok && approved != r.AcceptedRoute {
 		return r, errors.New("settlement route differs from Genesis contract approval")
-	}
-	for _, archive := range r.Archives {
-		u, err := url.Parse(archive)
-		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.RawQuery != "" || u.Fragment != "" {
-			return r, errors.New("invalid settlement Blob archive URL")
-		}
 	}
 	return r, nil
 }
@@ -166,4 +160,50 @@ func (r route) accepted(ctx context.Context, el *ethclient.Client, at common.Has
 	id := common.BytesToHash(raw[len(words)*common.HashLength:])
 	record, err = checkpoint.VerifyAcceptedRecord(r.AcceptedRoute, h.Uint64(), id, words)
 	return record, id, err
+}
+
+func (r route) proofs(ctx context.Context, el *ethclient.Client, at common.Hash, slots []common.Hash) (proxy, implementation checkpoint.AccountOpening, err error) {
+	block := rpc.BlockNumberOrHashWithHash(at, true)
+	err = request(ctx, func(ctx context.Context) error {
+		return el.Client().CallContext(ctx, &proxy, "eth_getProof", r.Address, slots, block)
+	})
+	if err != nil {
+		return proxy, implementation, err
+	}
+	err = request(ctx, func(ctx context.Context) error {
+		return el.Client().CallContext(ctx, &implementation, "eth_getProof", r.Implementation, []common.Hash{}, block)
+	})
+	return proxy, implementation, err
+}
+
+// The proved Accepted storage record authenticates BatchID, which in turn
+// authenticates the Manifest's start height. Logs only locate its preimage.
+func (r route) batchStart(ctx context.Context, el *ethclient.Client, at l1Point, id common.Hash, end uint64) (uint64, error) {
+	for last := at.Number; last >= r.FromBlock; {
+		first := last - min(l1LogWindow-1, last-r.FromBlock)
+		query := ethereum.FilterQuery{
+			FromBlock: new(big.Int).SetUint64(first), ToBlock: new(big.Int).SetUint64(last),
+			Addresses: []common.Address{r.Address}, Topics: [][]common.Hash{{batchRegistered}, {id}},
+		}
+		var logs []types.Log
+		err := request(ctx, func(ctx context.Context) error {
+			var err error
+			logs, err = el.FilterLogs(ctx, query)
+			return err
+		})
+		if err != nil {
+			return 0, err
+		}
+		for _, log := range logs {
+			if log.Removed || log.Address != r.Address || len(log.Topics) != 2 || log.Topics[1] != id {
+				continue
+			}
+			batch, err := parseRegistered(log, r)
+			if err == nil && batch.manifest.EndHeight == end {
+				return batch.manifest.StartHeight, nil
+			}
+		}
+		last = first - 1
+	}
+	return 0, fmt.Errorf("%w: manifest for Accepted batch %s", l1source.ErrReferencePending, id)
 }

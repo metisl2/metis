@@ -223,7 +223,13 @@ test("resume a settlement with accepted parts after interruption before finality
     writeFileSync(join(work, name + ".json"), JSON.stringify(value));
 
   // The replay and Ethereum submissions already succeeded. Reject any second acceptance attempt.
-  writeFileSync(join(work, "metis-replay"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  writeFileSync(
+    join(work, "metis-replay"),
+    '#!/bin/sh\ntest "$1" = files && test "$2" = --resume\n',
+    {
+      mode: 0o700,
+    },
+  );
   writeFileSync(
     join(work, "node"),
     `#!/bin/sh

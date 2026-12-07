@@ -91,7 +91,7 @@ func TestSettlementViewMatchesInstalledLineage(t *testing.T) {
 	future := protocol.Head{H: 5}
 	id := common.Hash{1}
 	localFinalized := protocol.FinalizedRange{ID: common.Hash{5}, Head: heads[1]}
-	view := protocol.SettlementView{Network: n.profile.Instance, Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{2}, SafeView: common.Hash{3}, CanonicalView: common.Hash{4}, StrictDASafe: &future, DAPrefix: heads, Accepted: &future, AcceptedID: id, Finalized: &future, FinalizedID: id, FinalizedRecords: []protocol.FinalizedRange{{ID: id, Head: future}, localFinalized}}
+	view := protocol.SettlementView{Network: n.profile.Instance, Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{2}, SafeView: common.Hash{3}, CanonicalView: common.Hash{4}, Safe: &heads[2], SafeID: common.Hash{6}, Accepted: &future, AcceptedID: id, Finalized: &future, FinalizedID: id, FinalizedRecords: []protocol.FinalizedRange{{ID: id, Head: future}, localFinalized}}
 	write := func() {
 		t.Helper()
 		if err := n.PublishSettlement(view); err != nil {
@@ -100,7 +100,7 @@ func TestSettlementViewMatchesInstalledLineage(t *testing.T) {
 	}
 	write()
 	got, err := n.SettlementView()
-	if err != nil || got.StrictDASafe == nil || got.StrictDASafe.H != 3 || got.Finalized == nil || *got.Finalized != localFinalized.Head || got.FinalizedID != localFinalized.ID || got.Accepted.H != 5 {
+	if err != nil || got.Safe == nil || got.Safe.H != 3 || got.Finalized == nil || *got.Finalized != localFinalized.Head || got.FinalizedID != localFinalized.ID || got.Accepted.H != 5 {
 		t.Fatalf("incorrect installed prefix %+v: %v", got, err)
 	}
 	for _, finalized := range []bool{false, true} {
@@ -109,7 +109,7 @@ func TestSettlementViewMatchesInstalledLineage(t *testing.T) {
 			t.Fatalf("bad inherited anchor %+v", h)
 		}
 	}
-	view.DAPrefix = nil
+	view.Safe, view.SafeID = &future, id
 	view.FinalizedRecords = nil
 	write()
 	if got, err := n.SettlementView(); err != nil || got.ExecutionAnchor(false) != nil {
@@ -117,10 +117,16 @@ func TestSettlementViewMatchesInstalledLineage(t *testing.T) {
 	}
 	wrong := heads[1]
 	wrong.ExecutionRoot[0] ^= 1
-	view.StrictDASafe = &wrong
+	view.Safe = &wrong
 	write()
-	if projected, err := n.SettlementView(); err != nil || projected.StrictDASafe != nil || n.Halted() {
-		t.Fatalf("unmatched DA must withhold coverage: %+v, %v", projected, err)
+	if projected, err := n.SettlementView(); err != nil || projected.Safe != nil || n.Halted() {
+		t.Fatalf("unmatched Safe must be withheld: %+v, %v", projected, err)
+	}
+	mismatching := protocol.OutboxCheckpoint{Present: true, Count: 1}
+	view.Safe, view.SafeOutbox = &heads[1], &mismatching
+	write()
+	if projected, err := n.SettlementView(); err != nil || projected.Safe != nil || n.Halted() {
+		t.Fatalf("unmatched Safe Outbox must be withheld: %+v, %v", projected, err)
 	}
 	view.Finalized = &wrong
 	if err = n.PublishSettlement(view); !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() {
@@ -146,7 +152,7 @@ func TestSnapshotHistoricalAcceptedIDConflict(t *testing.T) {
 	}
 	tip := n.Head()
 	fromSnapshot, err := n.SettlementView()
-	if err != nil || fromSnapshot.StrictDASafe != nil || fromSnapshot.Finalized == nil || *fromSnapshot.Finalized != base.Head {
+	if err != nil || fromSnapshot.Safe != nil || fromSnapshot.Finalized == nil || *fromSnapshot.Finalized != base.Head {
 		t.Fatalf("snapshot must only establish its own finalized anchor: %+v, %v", fromSnapshot, err)
 	}
 	other := common.Hash{4}

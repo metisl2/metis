@@ -2,32 +2,13 @@ package protocol
 
 import "github.com/ethereum/go-ethereum/common"
 
-// SettlementView is the atomic output of the node's local DA/history verifier.
-// The L1 observation may be ahead of local installation.
+// SettlementView is the atomic output of the node's settlement verifier.
 type SettlementView struct {
-	OfficialDARecovery                                  *DARecovery `json:"officialDARecovery"`
 	Network, Instance, Genesis, CanonicalView, SafeView common.Hash
-	StrictDASafe, Accepted, Finalized                   *Head
-	DAPrefix                                            []Head
+	Safe, Accepted, Finalized                           *Head
 	FinalizedRecords                                    []FinalizedRange
-	AcceptedID, FinalizedID                             common.Hash
-	AcceptedOutbox                                      *OutboxCheckpoint `json:"-"`
-}
-
-// DARecovery records the continuous prefix of fully verified official batches.
-type DARecovery struct {
-	SafeView common.Hash `json:"safeView"`
-	Height   uint64      `json:"height"`
-	Next     DABlocker   `json:"next"`
-}
-
-type DABlocker struct {
-	Height      uint64       `json:"height"`
-	Reason      string       `json:"reason,omitempty"`
-	BatchID     *common.Hash `json:"batchID,omitempty"`
-	StartHeight uint64       `json:"startHeight,omitempty"`
-	EndHeight   uint64       `json:"endHeight,omitempty"`
-	BlobIndex   *uint32      `json:"blobIndex,omitempty"`
+	SafeID, AcceptedID, FinalizedID                     common.Hash
+	SafeOutbox, AcceptedOutbox                          *OutboxCheckpoint `json:"-"`
 }
 
 type FinalizedRange struct {
@@ -39,8 +20,8 @@ type FinalizedRange struct {
 
 // ExecutionAnchor selects a locally installed ancestor from the verified view.
 func (v SettlementView) ExecutionAnchor(finalized bool) *Head {
-	if !finalized && v.StrictDASafe != nil && (v.Finalized == nil || v.StrictDASafe.H > v.Finalized.H) {
-		return v.StrictDASafe
+	if !finalized && v.Safe != nil && (v.Finalized == nil || v.Safe.H > v.Finalized.H) {
+		return v.Safe
 	}
 	return v.Finalized
 }

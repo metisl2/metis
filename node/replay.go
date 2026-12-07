@@ -67,7 +67,7 @@ func (n *Node) ReplayBundle(ctx context.Context, b storage.ReplayBundle, signer 
 	}
 	signed := protocol.SignedHeader{Header: r.Header, Signature: r.Signature}
 	if r.Header.Height <= n.head.H {
-		return signed, n.importRecord(ctx, b.Record, r, nil)
+		return signed, n.importRecord(ctx, b.Record, r, nil, nil)
 	}
 	if r.Header.Height != n.head.H+1 {
 		return signed, errors.New("nonconsecutive history")
@@ -86,7 +86,7 @@ func (n *Node) replayNext(ctx context.Context, b storage.ReplayBundle, r *protoc
 	if err != nil {
 		return err
 	}
-	return n.importRecord(ctx, b.Record, r, &expected)
+	return n.importRecord(ctx, b.Record, r, &expected, nil)
 }
 
 // ReplayDirectory resumes at the installed head and binds each file to its height.

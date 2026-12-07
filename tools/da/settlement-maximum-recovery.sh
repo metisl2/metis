@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 work=$1
-export METIS_DA_BIN="$PWD/$work/metis-da"
+export METIS_SUBMITTER_BIN="$PWD/$work/metis-submitter"
 export METIS_REQUEST_HISTORY_EXPORT="$PWD/$work/vectors" METIS_GENESIS_SOURCE_DIR="$PWD/$work/source"
 go test -count=1 ./node -run '^TestMaximumRecoveryRecords$'
 gzip -dc "$work/vectors/TestMaximumRecoveryRecords.json.gz" > "$work/maximum.json"
@@ -10,7 +10,7 @@ for h in {1..6}; do
   jq -er --argjson h "$h" '.Steps[$h-1].Record | ltrimstr("0x")' "$work/maximum.json" | xxd -r -p > "$work/history/$h.ssz"
 done
 test "$(wc -c < "$work/history/6.ssz")" -eq 1119185
-go run ./cmd/metis-replay --network "$work/source" --datadir "$work/producer" --history "$work/history" --count 6 > "$work/head.json"
+go run ./cmd/metis-replay files --network "$work/source" --datadir "$work/producer" --history "$work/history" --count 6 > "$work/head.json"
 node tools/genesis/register-checkpoint.mjs "$work" settlement-gloas
 parent_height=0
 while (( parent_height < 5 )); do
@@ -25,7 +25,8 @@ node tools/da/accept-local.mjs "$work" maximum gloas
 slot=$(jq -er '.slot|tonumber' "$work/maximum.accepted.json")
 node tools/genesis/register-checkpoint.mjs "$work" settlement-gloas "$((slot+4))"
 node tools/da/accepted-evidence.mjs "$work" gloas maximum
-node tools/da/derive.mjs "$work/route.json" "$work/source" "$work/recovered" --evidence "$work/accepted-finality" > "$work/recovered.json"
-jq -e --slurpfile head "$work/head.json" '.strictDASafe==$head[0] and .unavailable==[]' "$work/recovered.json" >/dev/null
-jq -e --slurpfile accepted "$work/maximum.accepted.json" '.FinalizedID==$accepted[0].acceptedID and .Finalized.H==6' "$work/recovered/settlement-heads.json" >/dev/null
+bash tools/da/replay-finalized.sh "$work" maximum "$work/recovered" > "$work/recovered.json"
+jq -e --slurpfile head "$work/head.json" --slurpfile accepted "$work/maximum.accepted.json" '
+  .CommonHead==$head[0] and .TargetAcceptedID==$accepted[0].acceptedID and .VerifiedThrough==6 and .Gap==null
+' "$work/recovered.json" >/dev/null
 METIS_RECOVERY_SETTLEMENT="$PWD/$work" cargo test --locked -p metis-execution-stf --test normal maximum_recovery_settlement -- --ignored

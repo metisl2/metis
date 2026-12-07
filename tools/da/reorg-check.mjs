@@ -12,6 +12,8 @@ const abi = JSON.parse(readFileSync("contracts/out/L1Settlement.sol/L1Settlement
 const args = [
   "publish",
   batch,
+  "--archive-config",
+  process.env.METIS_DA_ARCHIVE_CONFIG,
   "--el",
   execution,
   "--contract",
@@ -23,7 +25,7 @@ const args = [
 ];
 const publish = (source, key = args.at(-1)) =>
   execFileSync(
-    process.env.METIS_DA_BIN ?? "build/metis-da",
+    process.env.METIS_SUBMITTER_BIN ?? "build/metis-submitter",
     [...args.slice(0, -1), key, "--prepared", source],
     {
       encoding: "utf8",
@@ -71,7 +73,7 @@ assert.equal(
 assert.equal(await registered(), true);
 const firstBlock = await reader.getBlock({ blockNumber: 0n });
 const status = execFileSync(
-  process.env.METIS_DA_BIN ?? "build/metis-da",
+  process.env.METIS_SUBMITTER_BIN ?? "build/metis-submitter",
   [
     "publication-status",
     batch,

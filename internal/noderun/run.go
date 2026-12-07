@@ -103,7 +103,7 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 	defer func() { _ = n.Close() }()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	s := &service{metrics: metrics, node: n, mu: n.Coordinator(), index: cfg.OperatorIndex, observer: cfg.Role == ObserverRole, archives: archives, image: img, retention: retention, historyWake: make(chan struct{}, 1)}
+	s := &service{dataDir: dir, metrics: metrics, node: n, mu: n.Coordinator(), index: cfg.OperatorIndex, observer: cfg.Role == ObserverRole, archives: archives, image: img, retention: retention, historyWake: make(chan struct{}, 1)}
 	if err := s.openHost(cfg, dir); err != nil {
 		return err
 	}
@@ -111,10 +111,8 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 	if err := s.configureL1References(cfg, dir); err != nil {
 		return err
 	}
-	if cfg.Role == ObserverRole {
-		if err := s.configureArchives(); err != nil {
-			return err
-		}
+	if err := s.configureArchives(); err != nil {
+		return err
 	}
 	if err := s.openRole(ctx, cfg, dir, img); err != nil {
 		return err
@@ -123,19 +121,17 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 		s.pool.Telemetry = metrics
 	}
 	gateway := cfg.Role == GatewayRole
+	defer func() {
+		if s.mesh != nil {
+			_ = s.mesh.Routing.Close()
+		}
+	}()
+	defer func() { cancel(); s.workers.Wait() }()
 	if cfg.Public {
 		if err = s.startPublic(ctx, cfg.Config); err != nil {
 			return err
 		}
-		defer func() {
-			cancel()
-			s.workers.Wait()
-			if s.mesh != nil {
-				_ = s.mesh.Routing.Close()
-			}
-		}()
 	}
-	defer func() { cancel(); s.workers.Wait() }()
 	if err := s.startL1Collection(ctx); err != nil {
 		return err
 	}

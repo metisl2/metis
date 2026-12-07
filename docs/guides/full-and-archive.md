@@ -106,7 +106,7 @@ build/metis-node snapshot import checkpoint.json --config full.json \
 build/metis-node run --dir data/full
 ```
 
-The node accepts records starting at the height after the anchor. If installation is interrupted, restart with the same directory. You can import with either history mode. In archive mode the node retains history from the imported checkpoint onward. Query an Archive with the required coverage for earlier history. [M5.3.10 Acceptance Evidence](../plans/m5.md#dual-root-snapshot-and-post-anchor-replay)
+The node accepts records starting at the height after the anchor. If installation is interrupted, restart with the same directory. You can import with either history mode. In archive mode the node retains history from the imported checkpoint onward. Query an Archive with the required coverage for earlier history. [M5.3.10 Acceptance Evidence](../plans/m5.md#archive-replay-and-settlement-tags)
 
 ## History Retention
 
@@ -120,6 +120,10 @@ For configurations from the earlier CLI, remove `Role` and keep your existing `H
 
 On first startup, set `--history.witness`, `--history.cl-state`, `--history.state`, `--history.logs`, `--history.logs.disable`, and `--history.transactions` as needed. For an existing node, edit `History` in `network.json` and restart. Set the mode in `History.Mode`. The corresponding configuration fields are `Witness`, `CLState`, `State`, `Logs`, `DisableLogs`, and `Transactions`. A zero Witness window disables automatic pruning. Set both state windows to zero to retain all state. A zero log or transaction index window indexes all local history for that index.
 
-Before a Full node can reclaim old dual-root state, configure [node settlement synchronization](da-settlement.md#settlement-observation-and-strict-da-safe) with an approved route, two L1 references, and the directory containing raw registration and Accepted evidence. Pin two independent archives with `--archive`. Reclamation waits for a verified registered checkpoint, the node's Strict DA Safe coverage, and both archives' verified Witness coverage. Run `metis-node status --dir data/full` to see current coverage and the reason for waiting. [Retention and Reclamation Rules](../../node/state_rotation.go)
+Configure [node settlement synchronization](da-settlement.md#settlement-observation) on the Full node and both Archive nodes. Set the approved route, two independent L1 CL/EL reference pairs and `History.FinalityEvidence` pointing to the raw registration and Accepted evidence. On the Full node, pin both independent Archives with `--archive`. Run `metis-node status --dir data/full` to see current coverage and any blocker. [Retention and Reclamation Rules](../../node/state_rotation.go)
 
 After deploying to independent hosts, record the on-site results in [Cross-Host Recovery Acceptance](../release.md#cross-host-recovery).
+
+### Recovery before automatic state rotation
+
+Each Archive persists a snapshot of the verified registered checkpoint C under `recovery-snapshots/<AcceptedID>.<RegisteredID>.json`. Before reclaiming state, the Full node independently restores C from each Archive and replays to the same pinned Common Head T. It also verifies the retired interval from its preceding recovery baseline through C using each Archive separately. Missing or invalid required data blocks reclamation. The Archives retain these materials after handoff. Confirm actual fault-domain independence and recovery time during release acceptance.

@@ -5,7 +5,7 @@ run=$(mktemp -d "$work/bridge-snapshot.XXXXXX")
 go build -o "$run/metis-node" ./cmd/metis-node
 source tools/devnet/standalone.sh
 prepare_standalone_node "$run/metis-node" "$run/archive" "$work/source" archive >/dev/null
-replay=(go run ./cmd/metis-replay --network "$work/source" --history "$work/history")
+replay=(go run ./cmd/metis-replay files --network "$work/source" --history "$work/history")
 final=$(jq -er .H "$work/head.json")
 "${replay[@]}" --datadir "$run/archive" --resume --count "$final" --expected-head "$work/head.json" >/dev/null
 anchor=${2:-enabled}

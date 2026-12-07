@@ -16,8 +16,8 @@ if [[ -e "$destination" ]]; then
   fi
   destination=$destination.${work##*.}
 fi
-go build -o "$work/metis-l1-history" ./cmd/metis-l1-history
-l1_history=("$work/metis-l1-history" --source "$l1/source" --references "$l1/sources.json" --seed-source-anchor)
+go build -o "$work/metis-replay" ./cmd/metis-replay
+l1_history=("$work/metis-replay" l1-history --source "$l1/source" --references "$l1/sources.json" --seed-source-anchor)
 
 if [[ ${3:-} == gloas ]]; then
   # Sample from the first post-fork attestation; the collector verifies its proof.
@@ -79,7 +79,7 @@ go run ./cmd/metis-node genesis records --network "$out" > "$out/genesis_state.j
 METIS_SOURCE_HISTORY="$out/1.history.json" METIS_ALTERNATE_HISTORY="$out/1.alternate.history.json" \
   METIS_MIXED_HISTORY="$out" METIS_GENESIS_SOURCE_DIR="$out" METIS_L1_SOURCES="$l1/sources.json" \
   go test -count=1 ./node -run '^TestMixedHistory$'
-go run ./cmd/metis-replay --network "$out" --history "$out" --datadir "$work/replay" --count 5 --expected-head "$out/head.json"
+go run ./cmd/metis-replay files --network "$out" --history "$out" --datadir "$work/replay" --count 5 --expected-head "$out/head.json"
 METIS_REPLAY_HISTORY_DIR="$out" cargo test --locked -p metis-protocol --test consensus publication_history
 # Publish only after both replays pass. rename fails if a populated directory
 # appeared at the requested name while the capture was running.

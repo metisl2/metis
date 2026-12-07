@@ -67,6 +67,7 @@ try {
       [
         "run",
         "./cmd/metis-replay",
+        "files",
         "--network",
         bundle,
         "--history",

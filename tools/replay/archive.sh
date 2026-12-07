@@ -19,7 +19,7 @@ case "$archive" in
     ;;
   source|gloas)
     count=5
-    l1_history=(go run ./cmd/metis-l1-history --source "$work" --archive "$work/l1-history")
+    l1_history=(go run ./cmd/metis-replay l1-history --source "$work" --archive "$work/l1-history")
     "${l1_history[@]}" --seed-source-anchor --import "$work/1.history.json,$work/2.history.json"
     "${l1_history[@]}" --verify --count 2
     ;;
@@ -27,7 +27,7 @@ case "$archive" in
     count=$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).H' "$head")
     ;;
 esac
-go run ./cmd/metis-replay --network "$work" --history "$work" --datadir "$work/replay" --count "$count" --expected-head "$head"
+go run ./cmd/metis-replay files --network "$work" --history "$work" --datadir "$work/replay" --count "$count" --expected-head "$head"
 
 export METIS_REPLAY_HISTORY_DIR="$work"
 case "$archive" in

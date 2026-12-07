@@ -32,6 +32,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/internal/dastore"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/storage"
 )
@@ -76,9 +77,15 @@ func publishCommand() *cobra.Command {
 	target := f.String("contract", "", "approved L1Settlement address")
 	keyfile := f.String("key", "", "publisher private key file")
 	journal := f.String("journal", "", "publisher transaction journal")
+	archiveConfig := f.String("archive-config", "", "JSON array of required S3 DA archives")
+	_ = cmd.MarkFlagRequired("archive-config")
 	index := f.Uint32("index", 0, "Manifest blob offset")
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		return publish(cmd.Context(), args[0], *url, *endpoint, *target, *keyfile, *journal, *index)
+		archives, err := dastore.Open(cmd.Context(), *archiveConfig)
+		if err != nil {
+			return err
+		}
+		return publish(cmd.Context(), args[0], *url, *endpoint, *target, *keyfile, *journal, *index, archives)
 	}
 
 	return cmd
@@ -244,7 +251,7 @@ func signPublication(ctx context.Context, client *ethclient.Client, key *ecdsa.P
 	return types.SignNewTx(key, types.LatestSignerForChainID(chain), &types.BlobTx{ChainID: uint256.MustFromBig(chain), Nonce: nonce, GasTipCap: uint256.MustFromBig(tip), GasFeeCap: uint256.MustFromBig(cap), Gas: gas + params.TxGas, To: to, Value: new(uint256.Int), Data: data, BlobFeeCap: uint256.MustFromBig(fee), BlobHashes: hashes, Sidecar: sidecar})
 }
 
-func publish(parent context.Context, batchID, url, endpoint, target, keyfile, journal string, index uint32) error {
+func publish(parent context.Context, batchID, url, endpoint, target, keyfile, journal string, index uint32, archives dastore.Archives) error {
 	ctx, cancel := context.WithTimeout(parent, 5*time.Minute)
 	defer cancel()
 	var id common.Hash
@@ -307,8 +314,14 @@ func publish(parent context.Context, batchID, url, endpoint, target, keyfile, jo
 			return err
 		}
 	}
-	tx = next
-	return submit(ctx, client, tx, id, index, store, &observation)
+	return archiveAndSubmit(ctx, client, next, url, id, index, store, &observation, archives)
+}
+
+func archiveAndSubmit(ctx context.Context, client *ethclient.Client, tx *types.Transaction, prepared string, id common.Hash, index uint32, store ethdb.KeyValueStore, observation *publicationObservation, archives dastore.Archives) error {
+	if err := archivePublication(ctx, archives, tx, prepared, id, index); err != nil {
+		return err
+	}
+	return submit(ctx, client, tx, id, index, store, observation)
 }
 
 func submit(ctx context.Context, client *ethclient.Client, tx *types.Transaction, id common.Hash, index uint32, store ethdb.KeyValueStore, observation *publicationObservation) error {
@@ -637,4 +650,67 @@ func (p frozenPosition) publicationAtHead(ctx context.Context, client *ethclient
 		return common.Hash{}, nil, false, err
 	}
 	return pub, head.Number, values[0].(bool), nil
+}
+
+func archivePublication(ctx context.Context, archives dastore.Archives, tx *types.Transaction, prepared string, id common.Hash, index uint32) error {
+	m, sidecar, err := frozenPublication(tx, id, index)
+	if err != nil {
+		return err
+	}
+	blobs := make([]kzg4844.Blob, len(m.BlobVersionedHashes))
+	base := strings.TrimRight(prepared, "/") + "/batches/" + id.Hex()
+	for i, hash := range m.BlobVersionedHashes {
+		var sourceErr error
+		switch {
+		case i == int(index):
+			blobs[i], sourceErr = dastore.DecodeBlob(sidecar.Blobs[0][:], hash)
+			if sourceErr != nil {
+				return fmt.Errorf("signed Batch %s Blob %d: %w", id, i, sourceErr)
+			}
+		case prepared != "":
+			var data []byte
+			data, sourceErr = get(ctx, fmt.Sprintf("%s/blobs/%d", base, i), len(blobs[i]))
+			if sourceErr == nil {
+				blobs[i], sourceErr = dastore.DecodeBlob(data, hash)
+			}
+		default:
+			sourceErr = errNotAvailable
+		}
+		if sourceErr != nil {
+			blobs[i], err = archives.ReadBlob(ctx, m, id, i)
+			if err != nil {
+				return errors.Join(sourceErr, err)
+			}
+		}
+	}
+	return archives.Archive(ctx, m, id, blobs)
+}
+
+func frozenPublication(tx *types.Transaction, id common.Hash, index uint32) (da.BatchManifest, *types.BlobTxSidecar, error) {
+	var m da.BatchManifest
+	contract, err := registryABI()
+	if err != nil {
+		return m, nil, err
+	}
+	method := contract.Methods["publishDA"]
+	data := tx.Data()
+	if len(data) < len(method.ID) || !bytes.Equal(data[:len(method.ID)], method.ID) {
+		return m, nil, errors.New("signed transaction is not a DA publication")
+	}
+	args, err := method.Inputs.Unpack(data[len(method.ID):])
+	if err != nil {
+		return m, nil, err
+	}
+	m, err = da.DecodeManifest(args[3].([]byte))
+	if err != nil {
+		return m, nil, err
+	}
+	got, err := m.ID()
+	sidecar := tx.BlobTxSidecar()
+	if err != nil || got != id || args[0].([32]byte) != id || args[1].(uint32) != index || args[2].(uint32) != 1 ||
+		uint64(index) >= uint64(len(m.BlobVersionedHashes)) || sidecar == nil || len(sidecar.Blobs) != 1 ||
+		len(tx.BlobHashes()) != 1 || tx.BlobHashes()[0] != m.BlobVersionedHashes[index] {
+		return m, nil, errors.New("signed publication differs from frozen Batch")
+	}
+	return m, sidecar, nil
 }

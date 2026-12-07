@@ -125,7 +125,7 @@ Development `IProofVerifier.verify(publicValues, proof)` Verify fixed test pairs
 
 ### 9.4 Prover Batch Admission and Speculative Proving
 
-Admission as a local engineering process for Host, with the goal of preventing erroneous inputs from reaching the expensive Worker. It clarifies verifiable sources and dependencies, without altering any validity predicate of Guest/Settlement. The admission result is not equivalent to official Publication, complete proof, DA Safe, or Accepted. Any pre-check, caching, or external certification statement by a Host cannot replace the complete proof relationship of the final approval of the Guest.
+Admission as a local engineering process for Host, with the goal of preventing erroneous inputs from reaching the expensive Worker. It clarifies verifiable sources and dependencies, without altering any validity predicate of Guest/Settlement. The admission result is not equivalent to official Publication, complete proof or Accepted. Any pre-check, caching, or external certification statement by a Host cannot replace the complete proof relationship of the final approval of the Guest.
 
 #### 9.4.1 Task Acceptance and Verification Sequence
 

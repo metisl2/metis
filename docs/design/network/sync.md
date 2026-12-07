@@ -4,7 +4,7 @@
 
 Check continuous height import, historical material availability, and normal trade pool entry boundaries.
 
-Implementation entry: [p2p/header_sync.go](../../../p2p/header_sync.go) / [p2p/history.go](../../../p2p/history.go) / [p2p/transactions.go](../../../p2p/transactions.go) / [txpool](../../../txpool). Development evidence: [M4 Public Transactions and Independent Archive Replay](../../plans/m4.md#public-transactions-and-independent-archive-playback) / [M5 Execution Tags and Official DA Recovery Progress](../../plans/m5.md#execute-tag-and-official-da-recovery-progress).
+Implementation entry: [p2p/header_sync.go](../../../p2p/header_sync.go) / [p2p/history.go](../../../p2p/history.go) / [p2p/transactions.go](../../../p2p/transactions.go) / [txpool](../../../txpool). Development evidence: [M4 Public Transactions and Independent Archive Replay](../../plans/m4.md#public-transactions-and-independent-archive-playback) / [M5 Archive Replay and Settlement Tags](../../plans/m5.md#archive-replay-and-settlement-tags).
 
 ## 8. SignedHeader, PBTS and continuous H synchronization
 
@@ -91,7 +91,7 @@ flowchart TD
     I --> V["Source Profile / Parent Anchor / Signature / Complete CL/EL STF"]
     V --> C["CommitSignedResult: Co-durable installation"]
     C --> H["CommonHeadUpdated"]
-    D --> F["FinalityTracker: Independent External Evidence"]
+    S["L1Settlement: Authenticated Accepted Evidence"] --> F["FinalityTracker"]
     C --> F
 ```
 
@@ -114,25 +114,25 @@ ImportReplay(source, authenticatedParent, record, historyEvidence):
 
 The P2P real-time path is still recorded first according to §8.2–8.3 as the actual SignedHeader R; the historical import of DA does not create real-time receipt records or new signing/delivery responsibilities. Asynchronous download, decompression, and prefetching can run in parallel, while authentication historical roles and submissions are serialized in order H; when the parent anchor changes, a recheck is required, and replaying concurrent operations that lead to partial installation is prohibited. Historical records with the same BlockID and complete STF verification evidence can reuse independent verification results, but the source must be checked for the specification preimage and authentication commitments; a normal Status or the same H is not sufficient for reuse. When not installed, the parent state/necessary materials are recovered first; missing credentials, unknown versions, insufficient resources, and objective illegality are distinguished. Invalid DA candidates or incorrect Peer data are rejected; only when there is a conflict in the native unique signing domain via independent authentication or a conflict with the local authentication history of Accepted-finalized triggers the conflict SAFETY_HALT. Invalid INVALID_PAYLOAD/Jail/Slash are not forged for bad inputs without legal signing responsibilities. The independent signer/WAL security rules, normal role rotation, and the atomicity of common Commit are all preserved.
 
-#### 8.4.2 Complete Batch Safe and External Confirmation Index
+#### 8.4.2 Settlement Confirmation and RPC Tags
 
 The externally confirmed main definition is [DA/ZK §13](../da-settlement/finality.md#13-node-synchronization-safe-head-and-finalitytracker), in accordance with the main specification §1.4 and §8.2.2. The node local `CommonHead` only indicates joint installation; four types of progress are recorded independently:
 
 | Progress | Authentication Requirements and P2P Boundaries |
 | --- | --- |
 | Local / CommonHead | Verified and jointly installed real H/E; signed but not installed, not belonging to Head |
-| `L1_DA_SAFE` | Selected independent verified Ethereum Safe View asset has full official publication coverage; the actual Manifest/Blob can be recovered, and a complete Replay has been verified; only the continuous history will be advanced. |
-| `L1_ACCEPTED` | The specific Batch/StateAnchor accepted by the current specification L1Settlement; the corresponding local block is marked only after matching the local authentication history |
-| `L1_FINALIZED` | Specific Accepted: Obtains independently certified Ethereum Finality; does not rely on P2P announcements to replace L1 payment proof |
+| Safe | The highest Accepted record proved under the common Ethereum Safe state root and matched to installed CL/EL history |
+| `L1_ACCEPTED` | A specific L1Settlement Accepted record on the primary canonical execution view. A record ahead of local installation is also a synchronization target. |
+| `L1_FINALIZED` | The highest installed Accepted record with independently verified Ethereum finality and approved HistoryRegistry evidence |
 
-`FinalityTracker` Maintain the BatchID, actual Publication/Accepted, as well as the Ethereum block/tx/log/authentication identity. For specific H/BlockID/CL Root/ExecutionAnchor/Outbox matching relationships, the index can be reconstructed if it is not consensus-based. CommitID, state root, signing permissions, or payment authorization must not be changed. Internal DA Safe, Accepted, and Finalized are independently authenticated; there is no fixed order between DA Safe and Accepted.
+`FinalityTracker` binds the specific AcceptedID, H, BlockID, CL root, execution identity and Outbox to the relevant L1 evidence. It is a reconstructable index independent of CommitID, state transitions, signing permissions and payment authorization.
 
-**Standard EVM RPC Confirmation Mapping.** `finalized` refers to the latest actual execution anchor corresponding to the locally installed and authenticated Accepted-finalized local history. `safe` considers the locally installed internal strict DA-safe anchor and this `finalized` anchor as candidates; first, verify the specific H/BlockID, CL Root, ExecutionAnchor, and ancestral relationships in the local common history. After confirming that they belong to the same authentication history, select the newer actual execution anchor. If none are available and there is no actual conflict, use another legal candidate; if neither candidate is available, report that the confirmation has not been reached. Do not skip the verification of source, installation status, anchor, and ancestral relationships to directly take the maximum value for two Hs; unfinalized Accepted does not individually become a `safe` candidate. Pure consensus Hs inherit the latest actual E, and do not produce fake EVM blocks. This mapping does not change the internal strict DA Safe/Accepted/Finalized index, does not improve the full Batch Replay or Snapshot verification progress, and does not grant payment rights; actual conflicts are handled according to this section and §8.6 safe stop.
+**Standard EVM RPC confirmation.** `safe` and `finalized` use locally installed L1Settlement Accepted records authenticated in the common Ethereum Safe view and in Ethereum finalized history, respectively. Resolve the records to their actual execution heights. Use the authenticated finalized endpoint as the lower bound for `safe`. See [Settlement Finality](../da-settlement/finality.md#13-node-synchronization-safe-head-and-finalitytracker).
 
-- All necessary publications must enter the same verified Safe View. The Manifest must be fully exposed, all Blob locations must be covered, the original bytes/KZG/decoding/Replay Commitment must match, and a complete STF verification for the entire Batch must be successful before advancing to DA Safe. If there are partial releases, missing Blobs, only partial Batch or Peer claims are verified, or the process is not advanced. If a complete legal block has been independently verified and installed, this result can be reused; a separate Snapshot installation is not evidence of verification for each H STF. The Safe improvement of a Batch still requires a complete success, and legal partial regions should not be mistakenly treated as Partial Batch Safe.
-- Overlapping complete and valid Batches can reuse the same authentication prefix, be deduplicated based on the actual BlockID, and proceed from consecutive prefixes; partial Batch Settlement is not established. Errors in publishing can be rejected, while legitimate retransmissions or other publishing combinations can restore progress; the network index must not block subsequent candidates due to H being occupied by erroneous publications.
-- Accepted Super Local H is only used as an L1 observation and synchronization target; first, the missing real history is recovered. Most remote endpoints, indexes, Receipts, RPC, `safe` / `finalized` tags, or P2P Peers do not provide acknowledgments.
-- The unfinalized Ethereum reorg recalculates L1 coverage and external indexes such as Safe/Accepted, allowing corresponding derived confirmations to revert; it does not automatically rollback installed CL/ELs, signed commitments, signatures, or duplicate economic settlements. When true Accepted-finalized conflicts with locally verified history, it safely stops and preserves evidence; it does not automatically follow Ethereum DA’s Fork Choice.
+- Offline DA replay authenticates an Accepted-finalized publication prefix, proves the canonical transactions and receipts, and checks the Manifest, complete Blob coverage, original bytes, KZG and Replay commitment before jointly installing verified history. Its progress and first blocker are reported by Replay DA.
+- Replay may reuse the verification of an identical installed prefix with complete STF evidence. A checkpoint snapshot verifies its authenticated endpoint. Complete Batch replay verifies the full range.
+- P2P supplies signed history and authenticated preimages required for installation. An Accepted record ahead of local history can guide synchronization. RPC tags advance only to endpoints matching the installed history.
+- An Ethereum reorg can withdraw unfinalized Accepted and Safe observations. Rebuilding the settlement index preserves installed CL/EL history and signer commitments. A conflict between installed history and independently authenticated Accepted-finalized evidence triggers a safety halt.
 
 The formal Batch/State Task for DA Tool and Prover is based solely on the real common commit history. When retrieving data from independent nodes, DA/archive, or untrusted Witness Providers, it is necessary to independently verify the complete source history and task inputs. For formal publish/acceptRange, separate checks are performed for the L1 authorization Publisher/Prover, as well as the P2P PeerID/role ACL. The P2P network only provides bounded access and authentication inputs; it does not implement DA Guest, KZG on-chain verification, or Settlement state machines. The production access control is combined with T14/T15/T16/T17F/DZ01–DZ13.
 
@@ -174,7 +174,7 @@ After each valid co-install H (including NO_REVEAL and INVALID_PAYLOAD) atomic r
 | True conflict signature with H (independently authenticated per the original unique responsibility domain) | Signing: SAFETY_HALT – preserves the original evidence; a genuine signing conflict is only identified when both conflicting objects have completed legal execution |
 | Certified specific items have conflicts with the locally certified history | SAFETY_HALT, no coverage for history |
 
-The number of Peers, DHT routing results, maximum H/E, cumulative workload, and GossipSub propagation level are not factors in chain selection. Conflict evidence can be independently verified through restricted object services based on resource budget; no additional arbitration, evidence consensus, or automatic economic penalties are introduced. The unfinalized L1 reorg and FinalityTracker reconstruction do not affect CL/EL, CommitID, or signing responsibility; for complete Batch Safe/Accepted independent rollback rules, see §8.4.2 of this document.
+The number of Peers, DHT routing results, maximum H/E, cumulative workload, and GossipSub propagation level are not factors in chain selection. Conflict evidence can be independently verified through restricted object services based on resource budget; no additional arbitration, evidence consensus, or automatic economic penalties are introduced. The unfinalized L1 reorg and FinalityTracker reconstruction do not affect CL/EL, CommitID, or signing responsibility; for complete authenticated Batch recovery/Accepted independent rollback rules, see §8.4.2 of this document.
 ## 9. Historical Data, Archive, and Snapshot
 
 ### 9.1 Data Authority and Service Scope
@@ -198,7 +198,7 @@ Full Nodes can be pruned after verifying necessary historical accessibility; Arc
 
 ### 9.2 Snapshot and Fast Synchronization Boundaries
 
-V1 supports recovery from independent Genesis Replays, continuous H synchronization, and local Snapshots/Backups. According to DA/ZK §14.1, the trust anchor for verifiable Snapshot acceleration synchronization must be a specifically authenticated `Accepted-finalized StateAnchor`; it cannot be replaced by P2P declarations, unfinalized Accepted, DA Safe, ordinary Receipts, or self-reported Root. The source history Profile must match the identity of the actual network/Genesis/Settlement instance. The specific Wire fragments/encoding/capability negotiation and recovery performance of the Snapshot are frozen after validation in the Profile; no independent geth Snap Sync or unauthenticated state import is introduced.
+V1 supports recovery from independent Genesis Replays, continuous H synchronization, and local Snapshots/Backups. According to DA/ZK §14.1, the trust anchor for verifiable Snapshot acceleration synchronization must be a specifically authenticated `Accepted-finalized StateAnchor`; it cannot be replaced by P2P declarations, unfinalized Accepted, a Safe tag, ordinary Receipts, or self-reported Root. The source history Profile must match the identity of the actual network/Genesis/Settlement instance. The specific Wire fragments/encoding/capability negotiation and recovery performance of the Snapshot are frozen after validation in the Profile; no independent geth Snap Sync or unauthenticated state import is introduced.
 
 ```text
 Fetch and authenticate concrete Accepted-finalized StateAnchor
@@ -209,7 +209,7 @@ Fetch and authenticate concrete Accepted-finalized StateAnchor
     -> common Replay Import from H+1
 ```
 
-The import must independently recompute the two items CL SMT and EL MPT. It includes verification of reachability, actual H/E, BlockID/execution hash, economic/permissions/bridge/paid status, as well as the necessary historical Header from real anchor authentication (including BLOCKHASH window), parent L1Anchor, Outbox, and archive closure. Snapshot can only be installed jointly when there is no conflict with authenticated history and the pending signer/CommitID responsibilities have been safely resolved. It cannot cover the submitted state or re-execute payments. Unverified historical input cannot initiate subsequent execution or signing; simply installing checkpoints does not mean the previously verified complete Batch has been verified, and it does not enhance DA Safe. Before GC, the necessary history and preimage reachability must be verified, and FinalityTracker will be rebuilt independently.
+The import must independently recompute the two items CL SMT and EL MPT. It includes verification of reachability, actual H/E, BlockID/execution hash, economic/permissions/bridge/paid status, as well as the necessary historical Header from real anchor authentication (including BLOCKHASH window), parent L1Anchor, Outbox, and archive closure. Snapshot can only be installed jointly when there is no conflict with authenticated history and the pending signer/CommitID responsibilities have been safely resolved. It cannot cover the submitted state or re-execute payments. Unverified historical input cannot initiate subsequent execution or signing; independent DA replay proves complete Batch verification separately from snapshot installation. Before GC, the necessary history and preimage reachability must be verified, and FinalityTracker will be rebuilt independently.
 
 ### 9.3 Legacy Migration Isolation
 
@@ -284,3 +284,6 @@ Active `AnnounceTransactions` Sends a bounded TransactionHash list and necessary
 | Repetitive, outdated, and insufficient temporary resources | Idempotent Ignoring or Local Backoff |
 
 Local status/price/TxPool policy differences do not prove the maliciousness of other peers; a normal network rejection does not alter the legitimacy of the original EVM, actual costs, or genuine receipts.
+
+
+The Archive recovery snapshot stream uses the request sequence `AcceptedID[32] || RegisteredID[32] || byteOffset:uint64-le`. An offset is aligned to the existing 64 KiB history chunk size. The response contains one chunk and a shorter successful response terminates the file. The request uses the background stream budget. The receiver uses the local approved checkpoint identity and validates the final snapshot and both state roots before installation.

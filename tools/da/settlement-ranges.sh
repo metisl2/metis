@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 work=$1
-export METIS_DA_BIN="$PWD/$work/metis-da"
+export METIS_SUBMITTER_BIN="$PWD/$work/metis-submitter"
+export METIS_CHECK_ARCHIVE_GATE=1
 route="$work/route.json"
 for name in fulu gloas; do
   through=2; if [[ "$name" == gloas ]]; then through=5; fi
@@ -33,8 +34,8 @@ nonce=$(cast nonce "$registrar" --rpc-url "$el")
 node tools/genesis/register-checkpoint.mjs "$work" consume-accepted "$accepted"
 test "$(cast nonce "$registrar" --rpc-url "$el")" = "$nonce"
 node tools/da/accepted-evidence.mjs "$work"
-node tools/da/derive.mjs "$route" "$work/source" "$work/recovered" "$work/history" --evidence "$work/accepted-finality" > "$work/recovered.json"
-jq -e --slurpfile expected "$work/head.json" '.strictDASafe==$expected[0] and (.heights|length)==5' "$work/recovered.json" >/dev/null
+bash tools/da/replay-finalized.sh "$work" gloas "$work/recovered" > "$work/recovered.json"
+jq -e --slurpfile expected "$work/head.json" '.CommonHead==$expected[0] and .VerifiedThrough==5 and .Gap==null' "$work/recovered.json" >/dev/null
 METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_RECOVERED_SETTLEMENT="$PWD/$work" go test -count=1 ./rpc -run '^TestRecoveredSettlementRPC$'
 METIS_ACCEPTED_ARCHIVE="$PWD/$work" go test -count=1 ./l1source/checkpoint -run '^TestAcceptedEvidenceIdentity$'
 
@@ -47,4 +48,4 @@ sender=$(cast rpc eth_getTransactionByHash "$inclusion" --rpc-url "$el" | jq -er
 test "$(cast to-check-sum-address "$sender")" = "$payer"
 jq -e '.pending==[] and .alerts==[] and .nonce>=2' "$work/window/registration-status.json" >/dev/null
 
-METIS_SETTLEMENT_GAP="$PWD/$work" go test -count=1 ./internal/noderun -run '^TestFinalizedWithOfficialDAGap$'
+METIS_SETTLEMENT_GAP="$PWD/$work" go test -count=1 ./internal/noderun -run '^TestSettlementWithoutBlobAccess$'

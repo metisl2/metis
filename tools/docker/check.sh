@@ -77,7 +77,7 @@ case "$target" in
       echo "Verified Genesis identity and commitments on $attempt"
     done
     ;;
-  metis-da)
+  metis-submitter)
     volume=$(docker volume create)
     data=(--mount "type=volume,src=$volume,dst=/data")
     scratch=$(mktemp -d)
@@ -100,10 +100,20 @@ case "$target" in
     done
     docker run --rm --network none --entrypoint node "$image" --input-type=module -e '
       import assert from "node:assert/strict";
+      import { execFileSync } from "node:child_process";
       import { requestAcceptedFinalityEvidence } from "./tools/da/accepted.mjs";
+      import { goCommand } from "./tools/go-command.mjs";
       assert.equal(typeof requestAcceptedFinalityEvidence, "function");
+      assert.match(execFileSync(...goCommand(process.env.METIS_REPLAY_BIN, "./cmd/metis-replay", [
+        "import", "--help",
+      ]), { encoding: "utf8" }), /metis-replay import/);
       await assert.rejects(import("./tools/da/derive.mjs"), /usage: derive\.mjs/);
     '
+    ;;
+  metis-replay)
+    for command in da files l1-history import; do
+      docker run --rm --network none "$image" "$command" --help >/dev/null
+    done
     ;;
   metis-executor)
     docker run --rm --network none "$image" serve --help >/dev/null

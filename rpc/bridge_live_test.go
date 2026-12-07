@@ -254,19 +254,36 @@ func TestBridgeSnapshotContinuation(t *testing.T) {
 	if err = n.ReplayDirectory(t.Context(), filepath.Join(work, "history"), tip.H, nil); err != nil || n.Head() != tip {
 		t.Fatal("post-snapshot replay", err)
 	}
-	offline, err := jsonfile.Read[protocol.SettlementView](filepath.Join(work, "da-recovered", "settlement-heads.json"))
+	proof, err := jsonfile.Read[struct {
+		ID       common.Hash
+		Accepted struct {
+			protocol.Head
+			Outbox protocol.OutboxCheckpoint
+		}
+	}](filepath.Join(work, "bridge-replay-publication.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if offline.StrictDASafe == nil || *offline.StrictDASafe != tip {
-		t.Fatal("independent DA replay did not recover the common tip")
+	proved := proof.Accepted.Head
+	proved.Time = tip.Time
+	if proved != tip {
+		t.Fatal("independent DA replay differs from the installed tip")
 	}
-	offline.StrictDASafe, offline.DAPrefix, offline.OfficialDARecovery = nil, nil, nil
+	route, err := jsonfile.Read[struct{ Network, Instance common.Hash }](filepath.Join(work, "route.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	offline := protocol.SettlementView{
+		Network: route.Network, Instance: route.Instance, Genesis: n.Records().GenesisHead().BlockID,
+		Finalized: &tip, FinalizedID: proof.ID,
+		FinalizedRecords: []protocol.FinalizedRange{{Head: tip, ID: proof.ID, Outbox: &proof.Accepted.Outbox}},
+	}
+
 	if err := n.PublishSettlement(offline); err != nil {
 		t.Fatal(err)
 	}
 	view, err := n.SettlementView()
-	if err != nil || view.Finalized == nil || *view.Finalized != tip || view.StrictDASafe != nil {
+	if err != nil || view.Finalized == nil || *view.Finalized != tip || view.Safe != nil {
 		t.Fatal("post-snapshot settlement view", err)
 	}
 }

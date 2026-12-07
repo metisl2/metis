@@ -119,7 +119,7 @@ func serviceAtDataDir(t *testing.T, dir, sourceDir, mode string) *service {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = h.Close() })
-	return &service{observer: mode != "", retention: historySettings{Mode: mode}, node: n, mu: n.Coordinator(), host: h, image: img}
+	return &service{dataDir: dir, observer: mode != "", retention: historySettings{Mode: mode}, node: n, mu: n.Coordinator(), host: h, image: img}
 }
 
 func TestOpenCatchesUpThroughSecondGateway(t *testing.T) {

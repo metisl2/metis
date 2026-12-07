@@ -128,6 +128,7 @@ async function run(root, port) {
     [
       "run",
       "./cmd/metis-replay",
+      "files",
       "--history",
       archive,
       "--network",

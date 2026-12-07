@@ -19,7 +19,7 @@ if "$node" "${export_args[@]}" "$run/incomplete.json" 2>"$run/missing-history.tx
 fi
 rg -Fxq 'Error: replay snapshot history to H2: pebble: not found' "$run/missing-history.txt"
 [[ ! -e "$run/incomplete.json" ]]
-go run ./cmd/metis-replay --network "$work/source" --history "$work/history" --datadir "$run/archive" --resume --count 5 --expected-head "$work/head.json" > "$run/reference.json"
+go run ./cmd/metis-replay files --network "$work/source" --history "$work/history" --datadir "$run/archive" --resume --count 5 --expected-head "$work/head.json" > "$run/reference.json"
 "$node" "${export_args[@]}" "$run/snapshot.json"
 jq -n --arg dir "$run/full" --arg network "$work/source" \
   '{Dir:$dir,History:{Mode:"archive"},Network:$network,Listen:"/ip4/127.0.0.1/udp/0/quic-v1"}' > "$run/full.json"
@@ -39,7 +39,7 @@ wait "$pid"
 trap - EXIT
 jq -n --slurpfile route "$work/route.json" --arg registered "$checkpoint" --arg accepted "$accepted" '{Route:$route[0],RegisteredID:$registered,AcceptedID:$accepted}' > "$run/trust.json"
 export METIS_SNAPSHOT_RUN="$run" METIS_GENESIS_SOURCE_DIR="$work/source"
-go test -count=1 ./cmd/metis-da -run '^TestSnapshotBatchReplayCursor$'
+go test -count=1 ./cmd/metis-replay -run '^TestSnapshotBatchReplayCursor$'
 go test -race -count=1 -v ./node -run '^Test(FinalizedSnapshot|FinalizedStateRotation)$'
 go test -race -count=1 -v ./internal/noderun -run '^TestFinalizedAutomaticStateRotation$'
 go test -count=1 ./p2p -run '^TestSnapshotHeaderRange$'

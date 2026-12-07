@@ -5,13 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"strconv"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
 )
@@ -152,57 +149,3 @@ func (r Reference) justifiedRoot(ctx context.Context) (string, error) {
 	}
 	return checkpoints.Data.Justified.Root.Hex(), nil
 }
-
-// SettlementBlob opens one carrier position from a canonical Beacon block.
-// The caller verifies the returned bytes against the transaction's versioned hash.
-func (r Reference) SettlementBlob(ctx context.Context, authority Authority, header *types.Header, position int) (kzg4844.Blob, error) {
-	var blob kzg4844.Blob
-	if header.Time < authority.BeaconGenesis.Time || authority.SlotSeconds == 0 {
-		return blob, fmt.Errorf("%w: invalid carrier timestamp", ErrInvalidSettlementBlob)
-	}
-	slot := (header.Time - authority.BeaconGenesis.Time) / authority.SlotSeconds
-	var beaconHeader struct {
-		Optimistic *bool `json:"execution_optimistic"`
-		Data       struct {
-			Canonical bool
-			Root      common.Hash
-		}
-	}
-	if err := r.beacon(ctx, "/eth/v1/beacon/headers/"+strconv.FormatUint(slot, 10), &beaconHeader); err != nil {
-		return blob, err
-	}
-	if beaconHeader.Optimistic == nil || *beaconHeader.Optimistic || !beaconHeader.Data.Canonical || beaconHeader.Data.Root == (common.Hash{}) {
-		return blob, fmt.Errorf("%w: Beacon carrier is not canonical and fully executed", ErrInvalidSettlementBlob)
-	}
-	root := beaconHeader.Data.Root.Hex()
-	block, err := r.settlementBlock(ctx, root, authority)
-	if err != nil {
-		return blob, err
-	}
-	hash := block.Data.Message.Body.Payload.BlockHash
-	if strings.EqualFold(block.Version, "gloas") {
-		hash = block.Data.Message.Body.Bid.Message.BlockHash
-	}
-	if block.Data.Message.Slot != slot || hash != header.Hash() {
-		return blob, fmt.Errorf("%w: Beacon carrier differs from the L1 publication", ErrInvalidSettlementBlob)
-	}
-	var blobs struct{ Data []hexutil.Bytes }
-	if err := r.beacon(ctx, "/eth/v1/beacon/blobs/"+root+"?indices="+strconv.Itoa(position), &blobs); err != nil {
-		return blob, err
-	}
-	// Some full nodes ignore the optional indices query and return all blobs.
-	if len(blobs.Data) > 1 && position < len(blobs.Data) {
-		blobs.Data = blobs.Data[position : position+1]
-	}
-	if len(blobs.Data) != 1 {
-		return blob, errors.New("requested Beacon blob is unavailable")
-	}
-	if len(blobs.Data[0]) != len(blob) {
-		return blob, fmt.Errorf("%w: wrong Beacon blob length", ErrInvalidSettlementBlob)
-	}
-	copy(blob[:], blobs.Data[0])
-	return blob, nil
-}
-
-// ErrInvalidSettlementBlob distinguishes an invalid carrier from an unavailable one.
-var ErrInvalidSettlementBlob = errors.New("invalid settlement Blob carrier")

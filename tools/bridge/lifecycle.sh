@@ -27,7 +27,7 @@ project(){
     count=$((count+1))
     exported=$(mktemp -d "$work/.l1-project.XXXXXX")
     filename=$(printf '%06d.history.json' "$count")
-    go run ./cmd/metis-l1-history --source "$work/source" --archive "$work/observations-db" --seed-source-anchor \
+    go run ./cmd/metis-replay l1-history --source "$work/source" --archive "$work/observations-db" --seed-source-anchor \
       --references "$work/sources.json" --count "$count" --export "$exported/history" > "$exported/tip.json"
     step "" "$PWD/$exported/history/$filename"
     mv "$exported/history/$filename" "$work/observations/$filename"
@@ -111,20 +111,21 @@ step static-history-audit
 last=static-history
 count=2
 fi
-go run ./cmd/metis-replay --network "$work/source" --datadir "$work/independent" --history "$work/history" --count "$(jq -er .H "$work/head.json")" --expected-head "$work/head.json"
+go run ./cmd/metis-replay files --network "$work/source" --datadir "$work/independent" --history "$work/history" --count "$(jq -er .H "$work/head.json")" --expected-head "$work/head.json"
 if [[ $mode == bridge ]]; then
   go test -count=1 ./rpc -run '^TestArchived(FeeClaimWallet|BatchGasRollback|ProofDuringBudgetPause)$'
 else
   go test -count=1 ./rpc -run '^TestArchivedRefundWallet$'
 fi
 cargo test --locked -p metis-execution-stf --test normal bridge_ranges -- --ignored
-METIS_DA_BIN="$PWD/$work/metis-da" node tools/da/derive.mjs "$work/route.json" "$work/source" "$work/da-recovered" "$work/history" --evidence "$work/accepted-finality" > "$work/da-recovered.json"
-jq -e --slurpfile head "$work/head.json" '.strictDASafe==$head[0] and .unavailable==[]' "$work/da-recovered.json" >/dev/null
-jq -e --argjson count "$count" --slurpfile head "$work/head.json" --slurpfile accepted "$work/$last.accepted.json" --slurpfile inputs "$work/$last.inputs.json" '
-  (.Finalized | del(.Time)) == ($head[0] | del(.Time)) and .FinalizedID == $accepted[0].acceptedID and
-  any(.FinalizedRecords[]; .ID == $accepted[0].acceptedID and (.Head | del(.Time)) == ($head[0] | del(.Time)) and
-      .Outbox == $inputs[0].PostOutbox and .Outbox.present and .Outbox.count == $count)
-' "$work/da-recovered/settlement-heads.json" >/dev/null
+bash tools/da/replay-finalized.sh "$work" "$last" "$work/da-recovered" > "$work/da-recovered.json"
+cp "$work/$last.verified-publication.json" "$work/bridge-replay-publication.json"
+jq -e --slurpfile head "$work/head.json" --slurpfile accepted "$work/$last.accepted.json" '
+  .CommonHead==$head[0] and .TargetAcceptedID==$accepted[0].acceptedID and .Gap==null
+' "$work/da-recovered.json" >/dev/null
+jq -e --argjson count "$count" --slurpfile inputs "$work/$last.inputs.json" '
+  .Accepted.Outbox == $inputs[0].PostOutbox and .Accepted.Outbox.present and .Accepted.Outbox.count == $count
+' "$work/bridge-replay-publication.json" >/dev/null
 bash tools/bridge/snapshot.sh "$work" "$snapshot"
 if [[ $mode == asset ]]; then
   bash tools/bridge/snapshot.sh "$work" asset-return

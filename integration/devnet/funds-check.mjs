@@ -302,6 +302,7 @@ async function run() {
     [
       "run",
       "./cmd/metis-replay",
+      "files",
       "--network",
       archive,
       "--history",

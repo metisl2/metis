@@ -58,6 +58,13 @@ func (n *History) StateAnchor() protocol.Head {
 	return n.Records().GenesisHead()
 }
 
+func (n *History) StateCheckpointTrust() (chainsnapshot.Trust, bool) {
+	if n.base == nil {
+		return chainsnapshot.Trust{}, false
+	}
+	return n.base.Trust, true
+}
+
 func (n *History) VerifyStateCheckpoint(trust chainsnapshot.Trust, reg checkpoint.Registration, evidence checkpoint.AcceptedEvidence) (protocol.Head, error) {
 	anchor := chainsnapshot.Base{Registration: reg, Evidence: evidence}
 	accepted, err := anchor.Accepted(n.image, trust)
@@ -294,9 +301,7 @@ func (n *Node) verifyStateRotationCoverage(r *StateRotation) error {
 	if !covered {
 		return errors.New("waiting for the verified finalized checkpoint in the current settlement view")
 	}
-	if settlement.StrictDASafe == nil || settlement.StrictDASafe.H < anchor.H {
-		return errors.New("waiting for verified DA coverage at the state checkpoint")
-	}
+
 	return nil
 }
 

@@ -1,11 +1,11 @@
-// Rebuild the complete strict DA Safe prefix against an independently validated
+// Rebuild the complete fixture replay prefix against an independently validated
 // Fulu CL/EL pair. The only shared inputs with a publisher are the deployment
 // configuration and the approved Metis Genesis.
 import { parseProtocolJSON } from "./protocol-json.mjs";
 import { publicationCover } from "./publication-cover.mjs";
 import { checkpointRecoveryCommand } from "../go-command.mjs";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdtempSync,
@@ -44,6 +44,19 @@ const {
 });
 if (!datadir && !options.anchor)
   throw Error("usage: derive.mjs ROUTE GENESIS_SOURCE DATADIR [VERIFIABLE_HISTORY]");
+
+let replayBinary = process.env.METIS_REPLAY_BIN;
+function runReplay(args, options) {
+  // Execute the binary directly to preserve its validation exit statuses.
+  if (!replayBinary) {
+    const dir = mkdtempSync(join(tmpdir(), "metis-replay-"));
+    process.once("exit", () => rmSync(dir, { recursive: true, force: true }));
+    replayBinary = join(dir, "metis-replay");
+    execFileSync("go", ["build", "-o", replayBinary, "./cmd/metis-replay"]);
+  }
+  return spawnSync(replayBinary, args, options);
+}
+
 // EX_TEMPFAIL is consumed by the Go collector only for transport outages.
 if (options.anchor)
   process.on("uncaughtException", (error) => {
@@ -169,7 +182,7 @@ async function derive(view) {
   if (!options.anchor && view.number < BigInt(fromBlock)) {
     return stringify({
       safeView: view.hash,
-      strictDASafe: null,
+      verifiedReplay: null,
       heights: [],
       unavailable: [],
       next: { height: 1 },
@@ -341,11 +354,7 @@ async function derive(view) {
             (base) =>
               new URL("batches/" + id + "/blobs/" + i, base.endsWith("/") ? base : base + "/").href,
           );
-          const mirror = spawnSync(process.env.METIS_DA_BIN ?? "build/metis-da", [
-            "fetch-blob",
-            m.blobVersionedHashes[i],
-            ...urls,
-          ]);
+          const mirror = runReplay(["fetch-blob", m.blobVersionedHashes[i], ...urls]);
           if (mirror.error) throw mirror.error;
           if (mirror.status === 0) yield mirror.stdout;
           else {
@@ -378,10 +387,7 @@ async function derive(view) {
       if (history) args.push("--history", history);
       let result;
       while (complete) {
-        const imported = spawnSync(process.env.METIS_DA_BIN ?? "build/metis-da", args, {
-          encoding: "utf8",
-          maxBuffer: 32 << 20,
-        });
+        const imported = runReplay(args, { encoding: "utf8", maxBuffer: 32 << 20 });
         if (imported.error) throw imported.error;
         if (imported.status === 0) {
           result = imported.stdout;
@@ -423,7 +429,7 @@ async function derive(view) {
 
   return stringify({
     safeView: view.hash,
-    strictDASafe: head,
+    verifiedReplay: head,
     heights: [...heights.values()],
     next: {
       height: height + 1n,
@@ -532,10 +538,10 @@ async function publishHeads(view, derived) {
     Genesis: approvedGenesis.GenesisBlockID,
     CanonicalView: canonical.hash,
     SafeView: view.hash,
-    StrictDASafe: derived.strictDASafe,
-    officialDARecovery: {
+    VerifiedReplay: derived.verifiedReplay,
+    replayProgress: {
       safeView: derived.safeView,
-      height: derived.strictDASafe?.H ?? 0,
+      height: derived.verifiedReplay?.H ?? 0,
       next: derived.next,
     },
     DAPrefix: derived.heights,

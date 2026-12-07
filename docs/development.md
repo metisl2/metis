@@ -68,7 +68,7 @@ The [Recovery Regression workflow](../.github/workflows/recovery.yml) runs daily
 
 ## Docker Images
 
-Build and load a single target on the local Docker platform from a Git checkout with its own `.git` directory. The available targets are `metis-node`, `metis-da`, and `metis-executor`.
+Build and load a single target on the local Docker platform from a Git checkout with its own `.git` directory. The available targets are `metis-node`, `metis-submitter`, `metis-replay`, and `metis-executor`.
 
 ```sh
 docker build --load --target metis-node --tag metis-node:local .

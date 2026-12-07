@@ -52,6 +52,16 @@ services:
     <<: *beacon
     volumes: ["${METIS_L1_DATA:-../../build/l1}:/work", "bn1-chain:/beacon"]
     command: ["--datadir=/beacon", "--execution-endpoint=http://el1:8551", "--peer=${BOOTNODE:-}", "--sync-from=head"]
+  da-archive:
+    image: rustfs/rustfs:1.0.7
+    profiles: [da]
+    ports: ["127.0.0.1::9000"]
+    environment:
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ENABLE: "false"
+      RUSTFS_ACCESS_KEY: metis-da
+      RUSTFS_SECRET_KEY: metis-da-development
+    volumes: ["da-archive-data:/data"]
   validator:
     image: ${PRYSM_VALIDATOR_IMAGE:-gcr.io/offchainlabs/prysm/validator:v7.3.3}
     volumes: ["${METIS_L1_DATA:-../../build/l1}:/work", "validator-data:/validator-data"]
@@ -69,3 +79,4 @@ volumes:
   bn0-chain: {}
   bn1-chain: {}
   validator-data: {}
+  da-archive-data: {}

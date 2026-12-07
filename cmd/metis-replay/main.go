@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 
 	"github.com/spf13/cobra"
 
@@ -55,8 +57,8 @@ func run(ctx context.Context, history, dir, expectedHead, sourceDir string, coun
 	}
 	return json.NewEncoder(os.Stdout).Encode(n.Head())
 }
-func main() {
-	cmd := &cobra.Command{Use: "metis-replay", Short: "Replay signed history against approved Genesis commitments", Args: cobra.NoArgs}
+func filesCommand() *cobra.Command {
+	cmd := &cobra.Command{Use: "files", Short: "Replay signed history against approved Genesis commitments", Args: cobra.NoArgs}
 	flags := cmd.Flags()
 	resume := flags.Bool("resume", false, "continue installed verified history")
 	history := flags.String("history", "", "directory of numbered .ssz records and .witness.rlp files")
@@ -67,5 +69,15 @@ func main() {
 	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
 		return run(cmd.Context(), *history, *dir, *expected, *source, *count, *resume)
 	}
-	cli.Execute(cmd)
+	return cmd
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	root := &cobra.Command{Use: "metis-replay", Short: "Verify and replay Metis history", RunE: cli.RequireSubcommand}
+	root.SetContext(ctx)
+	root.AddCommand(filesCommand(), historyCommand(), daCommand())
+	addImportCommands(root)
+	cli.Execute(root)
 }

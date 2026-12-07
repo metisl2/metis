@@ -41,7 +41,7 @@ case "${1:-}" in
     if [[ -f "$work/routes-ready" ]]; then
       bash tools/devnet/bridge-beacon.sh capture "$work"
     fi
-    docker compose -p "$project" -f tools/l1/compose.yaml stop
+    docker compose -p "$project" -f tools/l1/compose.yaml --profile da stop
     exit ;;
   up) stop_workers site publish executor ;;
   *) echo 'usage: bridge.sh up|status|fund ADDRESS|down' >&2; exit 2 ;;

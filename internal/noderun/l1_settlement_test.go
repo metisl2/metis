@@ -1,12 +1,9 @@
 package noderun
 
 import (
-	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -14,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,7 +24,7 @@ import (
 	"github.com/metisl2/metis/txpool"
 )
 
-func liveSettlementRPC(t *testing.T, s *service, work, dir string, fromFixture bool) string {
+func liveSettlementRPC(t *testing.T, s *service, work, dir string) string {
 	t.Helper()
 	s.retention.SettlementRoute = filepath.Join(work, "route.json")
 	s.retention.FinalityEvidence = filepath.Join(work, "accepted-finality")
@@ -38,16 +34,11 @@ func liveSettlementRPC(t *testing.T, s *service, work, dir string, fromFixture b
 		s.workers.Wait()
 		s.close()
 	})
-	if fromFixture {
-		startDAAtFixtureAnchor(t, ctx, s, work, dir)
-	}
 	if err := s.startL1Collection(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if !fromFixture {
-		if err := s.startL1Settlement(ctx, dir); err != nil {
-			t.Fatal(err)
-		}
+	if err := s.startL1Settlement(ctx, dir); err != nil {
+		t.Fatal(err)
 	}
 	pool, err := txpool.New(s.node.InstalledView, common.Address{})
 	if err != nil {
@@ -64,42 +55,7 @@ func liveSettlementRPC(t *testing.T, s *service, work, dir string, fromFixture b
 	return http.URL
 }
 
-// The online gap test runs after both batches have been published. Use the
-// fixture's authenticated capture as the first locally verified L1 anchor
-// so the DA worker can observe those publications without deployment backfill.
-func startDAAtFixtureAnchor(t *testing.T, ctx context.Context, s *service, work, dir string) {
-	t.Helper()
-	evidence, err := jsonfile.Read[l1source.Evidence](filepath.Join(work, "source", "evidence.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.l1Archive = s.node.L1CollectionArchive()
-	s.l1Retention = l1source.DefaultRetention
-	if err := s.l1Archive.Seed(evidence, time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.startL1Settlement(ctx, dir); err != nil {
-		t.Fatal(err)
-	}
-	wait, cancel := context.WithTimeout(ctx, 90*time.Second)
-	defer cancel()
-	for {
-		view, err := s.node.History().SettlementView()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if view.OfficialDARecovery != nil {
-			return
-		}
-		select {
-		case <-wait.Done():
-			t.Fatal("DA did not start at the authenticated fixture anchor", wait.Err())
-		case <-time.After(500 * time.Millisecond):
-		}
-	}
-}
-
-func TestFinalizedWithOfficialDAGap(t *testing.T) {
+func TestSettlementWithoutBlobAccess(t *testing.T) {
 	work := os.Getenv("METIS_SETTLEMENT_GAP")
 	if work == "" {
 		t.Skip("requires live cross-fork settlement")
@@ -122,7 +78,7 @@ func TestFinalizedWithOfficialDAGap(t *testing.T) {
 		t.Fatal("Full did not install the five signed records through P2P")
 	}
 
-	first, err := jsonfile.Read[struct{ ID common.Hash }](filepath.Join(work, "fulu.batch.json"))
+	first, err := jsonfile.Read[struct{ AcceptedID common.Hash }](filepath.Join(work, "fulu.accepted.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,14 +86,6 @@ func TestFinalizedWithOfficialDAGap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	blob, err := os.ReadFile(filepath.Join(work, "fulu.blobs"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	needle := []byte("0x" + hex.EncodeToString(blob))
-	var blocked atomic.Bool
-	var withheld atomic.Uint64
-	blocked.Store(true)
 	a, b, err := l1source.ReadReferences(filepath.Join(work, "sources.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -147,121 +95,68 @@ func TestFinalizedWithOfficialDAGap(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		proxy := &httputil.ReverseProxy{Rewrite: func(req *httputil.ProxyRequest) {
-			req.SetURL(upstream)
-			// Let the upstream transport decode compression before ModifyResponse.
-			req.Out.Header.Del("Accept-Encoding")
-		}}
-		proxy.ModifyResponse = func(resp *http.Response) error {
-			if !blocked.Load() || resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Request.URL.Path, "/eth/v1/beacon/blobs/") {
-				return nil
+		proxy := httputil.NewSingleHostReverseProxy(upstream)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/eth/v1/beacon/blobs/") {
+				t.Error("settlement made a Beacon Blob request")
+				http.Error(w, "Blob unavailable", http.StatusServiceUnavailable)
+				return
 			}
-			body, err := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-			if err != nil {
-				return err
-			}
-			if bytes.Contains(bytes.ToLower(body), needle) {
-				withheld.Add(1)
-				resp.StatusCode, resp.Status = http.StatusServiceUnavailable, "503 Service Unavailable"
-				resp.Header.Del("Content-Length")
-				body = nil
-			}
-			resp.ContentLength = int64(len(body))
-			resp.Body = io.NopCloser(bytes.NewReader(body))
-			return nil
-		}
-		server := httptest.NewServer(proxy)
+			proxy.ServeHTTP(w, r)
+		}))
 		t.Cleanup(server.Close)
 		ref.BeaconURL = server.URL
 	}
 	full.l1Primary, full.l1Independent = b, a
-	client, err := gethrpc.DialHTTP(liveSettlementRPC(t, full, work, dir, true))
+	client, err := gethrpc.DialHTTP(liveSettlementRPC(t, full, work, dir))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	var evidence []metisrpc.SettlementHeads
-	for _, phase := range []string{"blocked", "restored"} {
-		blocked.Store(phase == "blocked")
-		ctx, cancel := context.WithTimeout(t.Context(), 240*time.Second)
-		for {
-			var heads metisrpc.SettlementHeads
-			err := client.CallContext(ctx, &heads, "metis_getSettlementHeads")
-			if err == nil && heads.Local == tip && heads.Finalized != nil && heads.Finalized.BlockID == tip.BlockID && heads.FinalizedID == accepted.AcceptedID {
-				p := heads.OfficialDARecovery
-				if p != nil && p.SafeView == heads.SafeView &&
-					((phase == "blocked" && withheld.Load() > 0 && heads.StrictDASafe == nil && p.Height == 0 &&
-						p.Next.Height == 1 && p.Next.BatchID != nil && *p.Next.BatchID == first.ID && p.Next.StartHeight == 1 && p.Next.EndHeight == 2 &&
-						p.Next.Reason == "dataUnavailable" && p.Next.BlobIndex != nil && *p.Next.BlobIndex == 0) ||
-						(phase == "restored" && heads.StrictDASafe != nil && *heads.StrictDASafe == tip && p.Height == tip.H && p.Next.Height == tip.H+1)) {
-					if heads.ExecutionTags.Safe.Source != "finalizedSettlement" {
-						t.Fatalf("wrong safe source: %+v", heads.ExecutionTags.Safe)
-					}
-					for _, tag := range []string{"safe", "finalized"} {
-						var block metisrpc.ExecutionTag
-						if err := client.CallContext(ctx, &block, "eth_getBlockByNumber", tag, false); err != nil || uint64(block.Number) != tip.E || block.Hash != tip.ExecutionHash {
-							t.Fatalf("%s resolved to %+v: %v", tag, block, err)
-						}
-					}
-					evidence = append(evidence, heads)
-					cancel()
-					break
-				}
-			}
-			select {
-			case <-ctx.Done():
-				cancel()
-				last, _ := json.Marshal(heads)
-				t.Fatalf("%s: settlement did not converge, withheld=%d, heads=%s: %v", phase, withheld.Load(), last, errors.Join(err, ctx.Err()))
-			case <-time.After(500 * time.Millisecond):
-			}
+	evidence := []metisrpc.SettlementHeads{awaitSettlement(t, client, func(v metisrpc.SettlementHeads) bool {
+		return v.Local == tip && v.SafeID == accepted.AcceptedID && v.FinalizedID == accepted.AcceptedID
+	})}
+	for _, tag := range []string{"safe", "finalized"} {
+		var block metisrpc.ExecutionTag
+		if err := client.CallContext(t.Context(), &block, "eth_getBlockByNumber", tag, false); err != nil || uint64(block.Number) != tip.E || block.Hash != tip.ExecutionHash {
+			t.Fatalf("%s resolved to %+v: %v", tag, block, err)
 		}
 	}
-	// A second Full starts after the Blob is available and has no L2 peers
-	// initially. L1 settlement must report the gap without importing history.
+	// An observer without matching L2 history cannot expose either execution tag.
 	lagDir := t.TempDir()
 	lagging := serviceAtDataDir(t, lagDir, source, HistoryFull)
 	lagging.l1Primary, lagging.l1Independent = b, a
-	lagRPC, err := gethrpc.DialHTTP(liveSettlementRPC(t, lagging, work, lagDir, true))
+	lagRPC, err := gethrpc.DialHTTP(liveSettlementRPC(t, lagging, work, lagDir))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer lagRPC.Close()
 	evidence = append(evidence, awaitSettlement(t, lagRPC, func(v metisrpc.SettlementHeads) bool {
-		p := v.OfficialDARecovery
-		return v.Local.H == 0 && v.Finalized == nil && v.StrictDASafe == nil && v.AcceptedID == accepted.AcceptedID &&
-			p != nil && p.Height == 0 && p.Next.Height == 1 && p.Next.BatchID != nil && *p.Next.BatchID == first.ID && p.Next.Reason == ""
+		return v.Local.H == 0 && v.Finalized == nil && v.Safe == nil && v.AcceptedID == accepted.AcceptedID
 	}))
 	if err := lagging.host.Connect(t.Context(), remote); err != nil {
 		t.Fatal(err)
 	}
+	for h := uint64(1); h <= 2; h++ {
+		bundle, err := lagging.host.FetchBundle(t.Context(), remote.ID, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lagging.mu.Lock()
+		err = lagging.install(t.Context(), bundle)
+		lagging.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	evidence = append(evidence, awaitSettlement(t, lagRPC, func(v metisrpc.SettlementHeads) bool {
+		return v.Local.H == 2 && v.Safe != nil && v.Safe.H == 2 && v.SafeID == first.AcceptedID && v.AcceptedID == accepted.AcceptedID
+	}))
 	if err := lagging.synchronize(t.Context(), remote, false); err != nil {
 		t.Fatal(err)
 	}
 	evidence = append(evidence, awaitSettlement(t, lagRPC, func(v metisrpc.SettlementHeads) bool {
-		return v.Local == tip && v.StrictDASafe != nil && *v.StrictDASafe == tip && v.FinalizedID == accepted.AcceptedID
-	}))
-	// A true cold start after settlement can see the concrete Finalized
-	// record, but recent L1 discovery cannot establish the skipped prefix.
-	coldDir := t.TempDir()
-	cold := serviceAtDataDir(t, coldDir, source, HistoryFull)
-	if err := cold.host.Connect(t.Context(), remote); err != nil {
-		t.Fatal(err)
-	}
-	if err := cold.synchronize(t.Context(), remote, false); err != nil {
-		t.Fatal(err)
-	}
-	cold.l1Primary, cold.l1Independent = b, a
-	coldRPC, err := gethrpc.DialHTTP(liveSettlementRPC(t, cold, work, coldDir, false))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer coldRPC.Close()
-	evidence = append(evidence, awaitSettlement(t, coldRPC, func(v metisrpc.SettlementHeads) bool {
-		p := v.OfficialDARecovery
-		return v.Local == tip && v.FinalizedID == accepted.AcceptedID && v.StrictDASafe == nil &&
-			p != nil && p.Height == 0 && p.Next.Height == 1 && p.Next.BatchID == nil
+		return v.Local == tip && v.Safe != nil && *v.Safe == tip && v.FinalizedID == accepted.AcceptedID
 	}))
 	raw, err := json.MarshalIndent(evidence, "", "  ")
 	if err != nil {
@@ -307,7 +202,7 @@ func TestLiveSettlementReorg(t *testing.T) {
 		t.Fatal(err)
 	}
 	full.l1Primary, full.l1Independent = a, b
-	endpoint := liveSettlementRPC(t, full, work, dir, false)
+	endpoint := liveSettlementRPC(t, full, work, dir)
 	if err := os.WriteFile(filepath.Join(work, "online.rpc"), []byte(endpoint), 0600); err != nil {
 		t.Fatal(err)
 	}
