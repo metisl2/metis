@@ -25,7 +25,6 @@ const OperatorConfigFile = "operator.json"
 type OperatorConfig struct {
 	L1AnchorMaturity   string `json:",omitempty"`
 	L1HistoryRetention string `json:",omitempty"`
-	L1References       string `json:",omitempty"`
 	Algorithm          uint16
 	PublicKey          hexutil.Bytes
 	Coinbase           common.Address
@@ -65,7 +64,7 @@ func (s *service) openSigner(ctx context.Context, dir string, role Role, history
 		}
 		return filepath.Join(dir, path)
 	}
-	source, err := s.configureL1Signer(cfg, role, resolve, history, img)
+	source, err := s.configureL1Signer(cfg, role, history, img)
 	if err != nil {
 		return nil, err
 	}
@@ -108,28 +107,15 @@ func (cfg OperatorConfig) l1Policy(role Role) (maturity, retention time.Duration
 	return maturity, retention, nil
 }
 
-func (s *service) configureL1Signer(cfg OperatorConfig, role Role, resolve func(string) string, history []string, img *genesis.Image) (rolesigner.FinalizedSource, error) {
+func (s *service) configureL1Signer(cfg OperatorConfig, role Role, history []string, img *genesis.Image) (rolesigner.FinalizedSource, error) {
 	maturity, retention, err := cfg.l1Policy(role)
 	if err != nil {
 		return nil, err
 	}
 	s.l1Retention = retention
 	s.l1Archive = s.node.OpenL1Archive(maturity)
-	s.l1Wake = make(chan struct{}, 1)
-	if cfg.L1References == "" {
+	if s.l1Independent.ExecutionURL == "" {
 		return signerFinalizedSource(history, img)
 	}
-	validator, sequencer, err := l1source.ReadReferences(resolve(cfg.L1References))
-	if err != nil {
-		return nil, err
-	}
-	primary, independent := validator, sequencer
-	if s.index == 0 {
-		primary, independent = sequencer, validator
-	}
-	s.collector = &l1source.Collector{
-		Archive: s.l1Archive, Primary: primary, Independent: independent,
-		Coverage: s.node.PublishedL1Coverage,
-	}
-	return independent, nil
+	return s.l1Independent, nil
 }

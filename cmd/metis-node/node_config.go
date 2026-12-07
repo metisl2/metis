@@ -47,6 +47,7 @@ func nodeConfigFlags(cmd *cobra.Command, dir *string) func() (string, *noderun.C
 		bindNodeFlag(flags, flags.IntVar, &cfg.RPC.HTTPBodyLimit, "rpc.http-body-limit", "maximum HTTP body size in bytes"),
 		bindNodeFlag(flags, flags.StringVar, &cfg.Network, "network", "approved Genesis network directory"),
 		bindNodeFlag(flags, flags.StringVar, &cfg.Artifacts, "artifacts", "compiled contract artifacts"),
+		bindNodeFlag(flags, flags.StringVar, &cfg.L1References, "l1-references", "two independent L1 Beacon/Execution pairs"),
 		bindNodeFlag(flags, flags.StringVar, &cfg.Listen, "listen", "QUIC listen multiaddress"),
 		bindNodeFlag(flags, flags.StringVar, &cfg.Announce, "announce", "external QUIC multiaddress (defaults to listener addresses)"),
 		bindNodeFlag(flags, flags.IntVar, &cfg.AdminPort, "admin-port", "loopback management port"),

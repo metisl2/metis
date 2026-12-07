@@ -96,8 +96,16 @@ async function submitRaw(raw) {
 if (action === "init") {
   prepare(resolve(work), Number(process.env.BRIDGE_BASE_PORT ?? 25100));
   for (const role of roles) {
-    const name = role + "/operator.json";
-    save(name, { ...load(name), L1References: "../sources.json" });
+    const name = role + "/network.json";
+    save(name, {
+      ...load(name),
+      L1References: resolve(path("sources.json")),
+      History: {
+        ...load(name).History,
+        SettlementRoute: resolve(path("route.json")),
+        FinalityEvidence: resolve(path("accepted-finality")),
+      },
+    });
   }
   // Persistent histories take longer to reopen than a fresh core-network fixture.
   const startMember = (name) => start(resolve(work), name, resolve(path("source")), 0, 300_000);

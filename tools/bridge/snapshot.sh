@@ -27,7 +27,6 @@ if "$run/metis-node" snapshot --dir "$run/full" import "${trust[@]}" "${full[@]}
 fi
 rg -q 'snapshot execution requests mismatch' "$run/rejection.txt"
 "$run/metis-node" snapshot --dir "$run/full" import "${trust[@]}" "${full[@]}" "$run/bridge.json"
-cp "$work/da-recovered/settlement-heads.json" "$run/full/"
 if [[ $anchor == enabled ]]; then
   METIS_BRIDGE_RUN="$PWD/$work" METIS_INDEX_ARCHIVE="$PWD/$run/archive" METIS_INDEX_SNAPSHOT="$PWD/$run/full" \
     go test -count=1 -v ./executor/indexer -run '^TestInstalledBridgeArchive$'

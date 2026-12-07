@@ -12,6 +12,34 @@ observe() {
   node tools/da/derive.mjs "$work/minority.json" "$work/source" "$work/observer" "$work/history" > "$work/$1.da.json" || return
   cp "$work/observer/settlement-heads.json" "$work/$1.labels.json"
 }
+start_online() {
+  rm -f "$work/online.stop" "$work/online.rpc"
+  METIS_ONLINE_REORG="$PWD/$work" go test -count=1 -v ./internal/noderun -run '^TestLiveSettlementReorg$' >>"$work/online.log" 2>&1 &
+  online_pid=$!
+}
+stop_online() {
+  touch "$work/online.stop"
+  wait "$online_pid"
+}
+wait_online() {
+  local step=$1 assertion=$2 deadline=$((SECONDS+180))
+  while ((SECONDS < deadline)) && kill -0 "$online_pid" 2>/dev/null; do
+    if [[ -s "$work/online.rpc" ]] &&
+      curl -fsS --max-time 5 -H 'Content-Type: application/json' \
+        --data '{"jsonrpc":"2.0","id":1,"method":"metis_getSettlementHeads","params":[]}' \
+        "$(cat "$work/online.rpc")" >"$work/$step.online.json" &&
+      jq -e --slurpfile tip "$work/head.json" ".result | .Local==\$tip[0] and ($assertion)" "$work/$step.online.json" >/dev/null; then
+      return
+    fi
+    sleep 1
+  done
+  cat "$work/online.log" >&2
+  test ! -s "$work/$step.online.json" || cat "$work/$step.online.json" >&2
+  return 1
+}
+start_online
+trap 'touch "$work/online.stop"; wait "$online_pid" || true' EXIT
+wait_online common '.SafeView!="0x0000000000000000000000000000000000000000000000000000000000000000" and .Accepted==null'
 # Start the partition once both branches can read the common deployment at Safe.
 go build -o "$METIS_DA_BIN" ./cmd/metis-da
 deadline=$((SECONDS+300))
@@ -53,6 +81,7 @@ height=$(cast rpc --rpc-url "$el0" eth_getBlockByHash "$orphan" false | jq -er .
 leftanchor > "$work/orphan-head.json"
 jq -e '.accepted.H=="2"' "$work/orphan-head.json" >/dev/null
 observe orphan
+wait_online orphan '.Accepted.H==2 and .StrictDASafe==null and .Finalized==null'
 jq -e '.Accepted.H==2 and .StrictDASafe==null and .Finalized==null' "$work/orphan.labels.json" >/dev/null
 "$METIS_DA_BIN" prepare --route "$work/minority.json" --archive "$work/archive" --network "$work/source" --datadir "$work/producer" --through 5 > "$work/orphan-tail.json"
 jq -e '.Manifest.startHeight==3 and .Manifest.endHeight==5' "$work/orphan-tail.json" >/dev/null
@@ -86,6 +115,7 @@ node tools/da/reconnect-fulu.mjs "$bn1" "$bn0" "$((commonSlot+1))"
 deadline=$((SECONDS+300))
 until leftanchor > "$work/reorg-head.json" && jq -e '.accepted.H=="0"' "$work/reorg-head.json" >/dev/null; do ((SECONDS < deadline)); sleep 1; done
 observe winning
+wait_online winning '.Accepted==null and .StrictDASafe==null and .Finalized==null'
 jq -e '.Accepted==null and .StrictDASafe==null and .Finalized==null' "$work/winning.labels.json" >/dev/null
 winner=$(cast rpc --rpc-url "$el0" eth_getBlockByNumber "$height" false | jq -er .hash)
 test "$winner" != "$orphan"
@@ -110,6 +140,14 @@ jq -e --slurpfile old "$work/orphan.accepted.json" '.acceptedID==$old[0].accepte
 slot=$(jq -er '.slot|tonumber' "$work/fulu.accepted.json")
 node tools/genesis/register-checkpoint.mjs "$work" settlement-fulu "$((slot+4))"
 node tools/da/accepted-evidence.mjs "$work" reorg
+wait_online settled '.Accepted.H==2 and .Finalized.H==2 and .AcceptedID==.FinalizedID and .StrictDASafe.H==2'
+stop_online
+mv "$work/accepted-finality" "$work/accepted-finality.offline"
+start_online
+wait_online restarted '.Finalized.H==2 and .StrictDASafe.H==2 and .AcceptedID==.FinalizedID'
+stop_online
+mv "$work/accepted-finality.offline" "$work/accepted-finality"
+trap - EXIT
 node tools/da/derive.mjs "$route" "$work/source" "$work/observer" "$work/history" --evidence "$work/accepted-finality" > "$work/final.da.json"
 jq -e '.Accepted.H==2 and .Finalized.H==2 and .AcceptedID==.FinalizedID and .StrictDASafe.H==2' "$work/observer/settlement-heads.json" >/dev/null
 METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_SETTLEMENT_REORG="$PWD/$work" go test -count=1 ./node -run '^TestSettlementReorgSigner$'
@@ -120,7 +158,7 @@ METIS_ACCEPTED_ARCHIVE="$PWD/$work" go test -count=1 ./l1source/checkpoint -run 
 mkdir -p "$work/incomplete"
 jq '{acceptedID,checkpoint}' "$work/accepted-finality/"*.result.json > "$work/incomplete/pending.result.json"
 for index in "$work/missing-index" "$work/observer"; do
-  node tools/da/derive.mjs "$route" "$work/source" "$work/observer" "$work/history" --index-dir "$index" --evidence "$work/incomplete" > "$work/missing.da.json"
+  node tools/da/derive.mjs "$route" "$work/source" "$index" "$work/history" --evidence "$work/incomplete" > "$work/missing.da.json"
   jq -e '.StrictDASafe.H==2 and .Accepted.H==2' "$index/settlement-heads.json" >/dev/null
 done
 jq -e '.Finalized==null' "$work/missing-index/settlement-heads.json" >/dev/null

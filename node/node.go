@@ -217,14 +217,14 @@ func openNode(ctx context.Context, dir string, image *genesis.Image, readOnlyExe
 	if err != nil {
 		return nil, errors.Join(err, el.Close(), cl.Close())
 	}
-	n, err := loadNodeState(ctx, image, cl, el, dir, stateDB, trieDB, stateDir)
+	n, err := loadNodeState(ctx, image, cl, el, stateDB, trieDB, stateDir)
 	if err == nil {
 		n.discardInactiveStateDirectories()
 	}
 	return n, err
 }
 
-func loadNodeState(ctx context.Context, image *genesis.Image, cl *pebble.Database, el ethdb.Database, dir string, stateDB ethdb.Database, trieDB *triedb.Database, stateDir string) (*Node, error) {
+func loadNodeState(ctx context.Context, image *genesis.Image, cl *pebble.Database, el ethdb.Database, stateDB ethdb.Database, trieDB *triedb.Database, stateDir string) (*Node, error) {
 	frozen := image.FrozenExecution()
 	backend := &installedBackend{
 		cl: cl, el: el, stateDB: stateDB, trie: trieDB, stateDir: stateDir, image: image, profile: image.ConsensusProfile(), config: image.Execution.Config, outbox: frozen.OutboxSchedule,
@@ -233,7 +233,7 @@ func loadNodeState(ctx context.Context, image *genesis.Image, cl *pebble.Databas
 		installedBackend: backend,
 		runtime:          new(nodeRuntime), frozen: frozen, verified: make(map[common.Hash]l1source.Anchor),
 	}
-	n.settlement = settlementBackend{dir, n.persistSettlementConflict}
+	n.settlement = settlementBackend{new(atomic.Pointer[protocol.SettlementView]), n.persistSettlementConflict}
 	n.source = sourceState{image.Anchor(), n.profile.AnchorRoot, n.profile.AnchorRoot}
 	native, err := image.BidState()
 	if err != nil {

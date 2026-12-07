@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/spf13/cobra"
 
@@ -70,9 +69,9 @@ func verifyRegisteredID(parent context.Context, out io.Writer, work string, id c
 		return err
 	}
 	defer el.Close()
-	var zero, one common.Hash
+	var one common.Hash
 	one[31] = 1
-	key := crypto.Keccak256Hash(id[:], zero[:])
+	key := checkpoint.RegistrationSlot(id)
 	for {
 		a, err := reader.FinalizedExecution(ctx, auth)
 		if err != nil && !errors.Is(err, l1source.ErrReferencePending) {

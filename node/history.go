@@ -193,3 +193,18 @@ func (n *Node) ObserveNextHeader(h protocol.SignedHeader) error {
 	n.observed = &h
 	return nil
 }
+
+// ObserveSettlementRecord checks a conflicting Raw DA record for objective
+// equivocation against an installed signature. It never installs L2 data.
+func (n *Node) ObserveSettlementRecord(height uint64, raw []byte) error {
+	n.Coordinator().Lock()
+	defer n.Coordinator().Unlock()
+	r, err := protocol.DecodeRecord(raw)
+	if err != nil {
+		return err
+	}
+	if r.Header.Height != height {
+		return errors.New("DA record height differs")
+	}
+	return n.CheckInstalledHeader(protocol.SignedHeader{Header: r.Header, Signature: r.Signature})
+}

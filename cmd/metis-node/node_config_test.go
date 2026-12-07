@@ -68,7 +68,7 @@ func TestRunConfig(t *testing.T) {
 	seed := func(id string) string { return "/ip4/127.0.0.1/udp/24700/quic-v1/p2p/" + id }
 	input := `{
 		"Dir": "file-node", "Network": "approved", "Listen": "/ip4/127.0.0.1/udp/0/quic-v1",
-		"Seeds": ["` + seed(first) + `"], "Archives": ["` + first + `"], "ReplayWitnessBytes": 8192,
+		"Seeds": ["` + seed(first) + `"], "Archives": ["` + first + `"], "ReplayWitnessBytes": 8192, "L1References": "file-pairs.json",
 		"History": {"Witness": 0, "Logs": 50, "DisableLogs": true}
 	}`
 	config := filepath.Join(configs, "node.json")
@@ -76,20 +76,20 @@ func TestRunConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		name, dir, mode, source string
-		flags, seeds, archives  []string
-		logs                    uint64
-		disableLogs             bool
+		name, dir, mode, source, pairs string
+		flags, seeds, archives         []string
+		logs                           uint64
+		disableLogs                    bool
 	}{
 		{
-			name: "JSON only", dir: "file-node", mode: "full", source: "approved",
+			name: "JSON only", dir: "file-node", mode: "full", source: "approved", pairs: "file-pairs.json",
 			seeds: []string{seed(first)}, archives: []string{first}, logs: 50, disableLogs: true,
 		},
 		{
-			name: "explicit flags override JSON", dir: "flag-node", mode: "archive", source: "override",
+			name: "explicit flags override JSON", dir: "flag-node", mode: "archive", source: "override", pairs: "cli-pairs.json",
 			flags: []string{
 				"--dir", "flag-node", "--history.mode", "archive", "--network", "override", "--history.logs=0",
-				"--history.logs.disable=false", "--seed", seed(third), "--seed", seed(second),
+				"--history.logs.disable=false", "--l1-references", "cli-pairs.json", "--seed", seed(third), "--seed", seed(second),
 				"--archive", third, "--archive", second,
 			},
 			seeds: []string{seed(third), seed(second)}, archives: []string{third, second},
@@ -117,6 +117,9 @@ func TestRunConfig(t *testing.T) {
 					t.Fatal(err)
 				}
 				return resolved
+			}
+			if cfg.L1References != abs(tc.pairs) {
+				t.Fatalf("L1 references %q, want %q", cfg.L1References, abs(tc.pairs))
 			}
 			if cfg.Dir != "" || cfg.History.Mode != tc.mode || cfg.Network != abs(tc.source) ||
 				cfg.Artifacts != abs("contracts/out") ||
@@ -189,6 +192,8 @@ func TestRunRejectsInvalidConfigBeforeCreatingDirectory(t *testing.T) {
 		{"null nested scalar", `{"History": {"DisableLogs": null}}`, "History.DisableLogs cannot be null"},
 		{"null seed entry", `{"Seeds": [null]}`, "Seeds[0] cannot be null"},
 		{"node validation", `{"History": {"Mode": "archive", "Witness": 1}}`, "requires full Witness and state retention"},
+		{"settlement without references", `{"History":{"SettlementRoute":"route.json"}}`, "settlement synchronization requires two L1 references"},
+		{"evidence without route", `{"History":{"FinalityEvidence":"evidence"}}`, "finality evidence requires a settlement route"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()

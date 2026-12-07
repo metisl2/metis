@@ -349,7 +349,11 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 	if err := full.maintainState(t.Context()); err == nil || full.node.StateAnchor().H != 0 {
 		t.Fatal("state rotation proceeded without Strict DA Safe", err)
 	}
-	if err := os.WriteFile(filepath.Join(fullDir, "settlement-heads.json"), labels, 0600); err != nil {
+	var initial protocol.SettlementView
+	if err := json.Unmarshal(labels, &initial); err != nil {
+		t.Fatal(err)
+	}
+	if err := full.node.PublishSettlement(initial); err != nil {
 		t.Fatal(err)
 	}
 	if err := full.maintainState(t.Context()); err == nil || full.node.StateAnchor().H != 0 {
@@ -509,14 +513,7 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 	if !found {
 		t.Fatal("fixture missing the selected Accepted record")
 	}
-	conflicting, err := json.Marshal(index)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(fullDir, "settlement-heads.json"), conflicting, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := full.node.SettlementView(); !errors.Is(err, consensus.ErrSafetyHalt) || !full.node.Halted() {
+	if err := full.node.PublishSettlement(index); !errors.Is(err, consensus.ErrSafetyHalt) || !full.node.Halted() {
 		t.Fatal("rotation lost historical Accepted identity", err)
 	}
 }

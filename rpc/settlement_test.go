@@ -1,7 +1,6 @@
 package rpc_test
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/rpc"
 
+	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testgenesis"
 	metisnode "github.com/metisl2/metis/node"
@@ -47,6 +47,13 @@ func TestRecoveredSettlementRPC(t *testing.T) {
 		if err != nil || got != want {
 			t.Fatalf("recovered joint commit at %d differs: %+v, %v", h, got, err)
 		}
+	}
+	labels, err := jsonfile.Read[protocol.SettlementView](filepath.Join(dir, "recovered", "settlement-heads.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.PublishSettlement(labels); err != nil {
+		t.Fatal(err)
 	}
 	p, err := txpool.New(n.InstalledView, common.Address{})
 	if err != nil {
@@ -155,11 +162,7 @@ func TestSettlementExecutionTags(t *testing.T) {
 			if tc.final != 0 {
 				v.FinalizedID = common.Hash{4}
 			}
-			raw, err := json.Marshal(v)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err = os.WriteFile(filepath.Join(dir, "settlement-heads.json"), raw, 0600); err != nil {
+			if err := node.PublishSettlement(v); err != nil {
 				t.Fatal(err)
 			}
 			var result metisrpc.SettlementHeads

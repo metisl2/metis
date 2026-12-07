@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
-	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -547,13 +545,8 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 	}
 	writeSettlement := func() {
 		t.Helper()
-		data, err := json.Marshal(settlement)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "settlement-heads.json"), data, 0600); err != nil {
-			t.Fatal(err)
-		}
+		candidate := settlement
+		n.settlement.current.Store(&candidate)
 	}
 	writeSettlement()
 	reached, release, installed = pauseImport(raw, "consensus")
@@ -590,7 +583,7 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 			}
 		}
 	}
-	settlement.StrictDASafe = &wrong
+	settlement.Finalized = &wrong
 	writeSettlement()
 	halt := async("eth_getBlockByNumber", "safe", false)
 	receiveRPCResult(t, ctx, conflict)

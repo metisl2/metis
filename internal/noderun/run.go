@@ -42,7 +42,7 @@ type MemberConfig struct {
 	Gateways      []string
 	OperatorIndex uint64
 
-	// FinalizedHistory supplies archived L1 history in order when operator.json
+	// FinalizedHistory supplies archived L1 history in order when network.json
 	// supplies no live L1 references.
 	FinalizedHistory []string
 	Replay           *ArchiveReplay
@@ -108,6 +108,9 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 		return err
 	}
 	defer s.close()
+	if err := s.configureL1References(cfg, dir); err != nil {
+		return err
+	}
 	if cfg.Role == ObserverRole {
 		if err := s.configureArchives(); err != nil {
 			return err
@@ -132,11 +135,14 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 			}
 		}()
 	}
+	defer func() { cancel(); s.workers.Wait() }()
 	if err := s.startL1Collection(ctx); err != nil {
 		return err
 	}
+	if err := s.startL1Settlement(ctx, dir); err != nil {
+		return err
+	}
 	s.handlers(ctx, gateway)
-	defer func() { cancel(); s.workers.Wait() }()
 	if cfg.Role != ValidatorRole {
 		s.startKeyReveals(ctx, s.mesh != nil)
 	}
@@ -363,6 +369,9 @@ func (s *service) offerAuction(a protocol.PublicAuction, route protocol.SignedRo
 }
 
 func (s *service) close() {
+	if s.settlement != nil {
+		_ = s.settlement.Close()
+	}
 	s.mu.Lock()
 	s.stopping = true
 	s.mu.Unlock()

@@ -1,10 +1,7 @@
 package node
 
 import (
-	"encoding/json"
 	"math/big"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -109,11 +106,7 @@ func TestTreasuryFlowCategories(t *testing.T) {
 		Instance: common.Hash{1}, CanonicalView: common.Hash{2}, SafeView: common.Hash{3},
 		StrictDASafe: &previous, Accepted: &future, AcceptedID: common.Hash{4},
 	}
-	raw, err := json.Marshal(view)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(f.replica.settlement.dir, "settlement-heads.json"), raw, 0600); err != nil {
+	if err := f.replica.PublishSettlement(view); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {

@@ -254,8 +254,19 @@ func TestBridgeSnapshotContinuation(t *testing.T) {
 	if err = n.ReplayDirectory(t.Context(), filepath.Join(work, "history"), tip.H, nil); err != nil || n.Head() != tip {
 		t.Fatal("post-snapshot replay", err)
 	}
+	offline, err := jsonfile.Read[protocol.SettlementView](filepath.Join(work, "da-recovered", "settlement-heads.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if offline.StrictDASafe == nil || *offline.StrictDASafe != tip {
+		t.Fatal("independent DA replay did not recover the common tip")
+	}
+	offline.StrictDASafe, offline.DAPrefix, offline.OfficialDARecovery = nil, nil, nil
+	if err := n.PublishSettlement(offline); err != nil {
+		t.Fatal(err)
+	}
 	view, err := n.SettlementView()
-	if err != nil || view.Finalized == nil || *view.Finalized != tip || view.StrictDASafe == nil || *view.StrictDASafe != tip {
+	if err != nil || view.Finalized == nil || *view.Finalized != tip || view.StrictDASafe != nil {
 		t.Fatal("post-snapshot settlement view", err)
 	}
 }

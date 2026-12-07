@@ -3,35 +3,47 @@ package node
 import (
 	"encoding/json"
 	"errors"
-	"os"
-	"path/filepath"
 	"slices"
+	"sync/atomic"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 
-	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/protocol"
 )
 
 type settlementBackend struct {
-	dir        string
+	current    *atomic.Pointer[protocol.SettlementView]
 	onConflict func([]byte) error
 }
 
+// PublishSettlement installs an immutable view from the local L1 verifier.
+func (n *Node) PublishSettlement(view protocol.SettlementView) error {
+	history := n.History()
+	if _, err := history.projectSettlement(view); err != nil {
+		return err
+	}
+	history.settlement.current.Store(&view)
+	return nil
+}
+
+// HaltSettlement persists two conflicting authenticated settlement facts.
+func (n *Node) HaltSettlement(evidence []byte) error {
+	return n.persistSettlementConflict(evidence)
+}
+
 func (n *History) SettlementView() (protocol.SettlementView, error) {
+	if n.settlement.current != nil {
+		if view := n.settlement.current.Load(); view != nil {
+			return n.projectSettlement(*view)
+		}
+	}
+	return n.snapshotView(), nil
+}
+
+func (n *History) projectSettlement(view protocol.SettlementView) (protocol.SettlementView, error) {
 	var empty protocol.SettlementView
-	if n.settlement.dir == "" {
-		return empty, nil
-	}
-	view, err := jsonfile.Read[protocol.SettlementView](filepath.Join(n.settlement.dir, "settlement-heads.json"))
-	if errors.Is(err, os.ErrNotExist) {
-		return n.snapshotView(), nil
-	}
-	if err != nil {
-		return empty, err
-	}
-	if view.Network != n.profile.Instance || view.Genesis != n.image.Commitments.GenesisBlockID || view.Instance == (common.Hash{}) || view.CanonicalView == (common.Hash{}) || view.SafeView == (common.Hash{}) {
+	if view.Network != n.profile.Instance || view.Genesis != n.image.Commitments.GenesisBlockID || view.Instance == (common.Hash{}) {
 		return empty, errors.New("wrong settlement view identity")
 	}
 	if (view.Finalized != nil) != (view.FinalizedID != (common.Hash{})) || (view.Accepted != nil) != (view.AcceptedID != (common.Hash{})) {
@@ -43,18 +55,59 @@ func (n *History) SettlementView() (protocol.SettlementView, error) {
 	if err := n.checkFinalizedRecords(view); err != nil {
 		return empty, err
 	}
+	view.FinalizedRecords = slices.Clone(view.FinalizedRecords)
 	selectInstalled(&view, n.head.H)
 	n.includeSnapshotFinality(&view)
-	observed := []*protocol.Head{view.StrictDASafe, view.Accepted, view.Finalized}
-	for _, h := range observed {
-		if h == nil || !n.hasConsensusHeight(h.H) {
-			continue
-		}
-		if err = n.matchSettlementHead(h, view); err != nil {
-			return empty, err
-		}
+	strict, err := n.projectSettlementHead(view.StrictDASafe)
+	if err != nil {
+		return empty, err
 	}
+	finalized, err := n.projectSettlementHead(view.Finalized)
+	if err != nil {
+		return empty, err
+	}
+	if view.Finalized != nil && finalized == nil {
+		return empty, n.haltOnSettlementConflict(view)
+	}
+	view.StrictDASafe, view.Finalized = strict, finalized
+	candidate, err := n.projectAccepted(view.Accepted, view.AcceptedOutbox)
+	if err != nil {
+		return empty, err
+	}
+	if candidate == nil {
+		view.AcceptedID = common.Hash{}
+	}
+	view.Accepted = candidate
 	return view, nil
+}
+
+func (n *History) projectSettlementHead(candidate *protocol.Head) (*protocol.Head, error) {
+	if candidate == nil || !n.hasConsensusHeight(candidate.H) {
+		return candidate, nil
+	}
+	installed, err := n.Records().InstalledHeadAt(candidate.H)
+	if err != nil {
+		return nil, err
+	}
+	if !sameSettlementHead(installed, *candidate) {
+		return nil, nil
+	}
+	return &installed, nil
+}
+
+func (n *History) projectAccepted(candidate *protocol.Head, expected *protocol.OutboxCheckpoint) (*protocol.Head, error) {
+	h, err := n.projectSettlementHead(candidate)
+	if err != nil || h == nil || expected == nil || !n.hasConsensusHeight(h.H) {
+		return h, err
+	}
+	outbox, err := n.InstalledOutbox(*h)
+	if err != nil {
+		return nil, err
+	}
+	if outbox != *expected {
+		return nil, nil
+	}
+	return h, nil
 }
 
 func (n *History) checkFinalizedRecords(view protocol.SettlementView) error {
@@ -138,11 +191,15 @@ func (n *History) matchSettlementHead(h *protocol.Head, view protocol.Settlement
 	if err != nil {
 		return err
 	}
-	if installed.BlockID != h.BlockID || installed.ConsensusRoot != h.ConsensusRoot || installed.E != h.E || installed.ExecutionHash != h.ExecutionHash || installed.ExecutionRoot != h.ExecutionRoot {
+	if !sameSettlementHead(installed, *h) {
 		return n.haltOnSettlementConflict(view)
 	}
-	h.Time = installed.Time
 	return nil
+}
+
+func sameSettlementHead(installed, candidate protocol.Head) bool {
+	candidate.Time = installed.Time
+	return installed == candidate
 }
 
 func (n *History) haltOnSettlementConflict(view protocol.SettlementView) error {
@@ -177,7 +234,7 @@ func (n *History) includeSnapshotFinality(view *protocol.SettlementView) {
 	if b == nil {
 		return
 	}
-	if view.StrictDASafe != nil && view.StrictDASafe.H < b.Head.H {
+	if n.historyBase != nil && view.StrictDASafe != nil && view.StrictDASafe.H < n.historyBase.Head.H {
 		view.StrictDASafe = nil
 	}
 	if view.Finalized == nil || view.Finalized.H < b.Head.H {
@@ -189,6 +246,7 @@ func (n *History) includeSnapshotFinality(view *protocol.SettlementView) {
 		h := b.Head
 		view.Accepted = &h
 		view.AcceptedID = b.Trust.AcceptedID
+		view.AcceptedOutbox = nil
 	}
 }
 func selectInstalled(view *protocol.SettlementView, height uint64) {

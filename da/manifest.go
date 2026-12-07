@@ -1,6 +1,7 @@
 package da
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -229,3 +230,17 @@ func RecoverBatch(m BatchManifest, blobs []kzg4844.Blob, domain protocol.BlockID
 
 // ABIEncode is the canonical Manifest byte string in the first publication event.
 func (m BatchManifest) ABIEncode() ([]byte, error) { return manifestArguments[1:].Pack(m) }
+
+// DecodeManifest opens the exact canonical BatchRegistered event preimage.
+func DecodeManifest(data []byte) (BatchManifest, error) {
+	values, err := manifestArguments[1:].Unpack(data)
+	if err != nil {
+		return BatchManifest{}, err
+	}
+	m := *abi.ConvertType(values[0], new(BatchManifest)).(*BatchManifest)
+	encoded, err := m.ABIEncode()
+	if err != nil || !bytes.Equal(encoded, data) {
+		return BatchManifest{}, errors.New("noncanonical ABI batch manifest")
+	}
+	return m, nil
+}

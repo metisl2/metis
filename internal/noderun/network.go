@@ -14,6 +14,7 @@ import (
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/genesis"
 
+	"github.com/metisl2/metis/internal/l1sync"
 	"github.com/metisl2/metis/internal/signing"
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/l1source"
@@ -47,6 +48,9 @@ func (wallClock) WaitUntil(ctx context.Context, at uint64) error {
 type service struct {
 	l1Archive       *l1source.Archive
 	collector       *l1source.Collector
+	settlement      *l1sync.Sync
+	l1Primary       l1source.Reference
+	l1Independent   l1source.Reference
 	l1Retention     time.Duration
 	l1Wake          chan struct{}
 	l1Offer         atomic.Pointer[offeredL1Witness]

@@ -348,6 +348,11 @@ func (n *Node) OpenL1Archive(maturity time.Duration) *l1source.Archive {
 	return n.l1Archive
 }
 
+// L1CollectionArchive opens the source namespace without attaching signing duties.
+func (n *Node) L1CollectionArchive() *l1source.Archive {
+	return l1source.NewArchive(n.cl, n.image.SourceAuthority())
+}
+
 func (n *Node) PublishedL1Anchor() (l1source.Anchor, common.Hash) {
 	return n.source.parent, n.source.parentRoot
 }

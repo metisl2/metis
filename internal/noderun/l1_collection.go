@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"path/filepath"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 
+	"github.com/metisl2/metis/internal/l1sync"
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
@@ -16,6 +18,71 @@ import (
 
 const l1PollInterval = 3 * time.Second
 
+func (s *service) configureL1References(cfg MemberConfig, dir string) error {
+	if cfg.L1References == "" {
+		return nil
+	}
+	path := cfg.L1References
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(dir, path)
+	}
+	validator, sequencer, err := l1source.ReadReferences(path)
+	if err != nil {
+		return err
+	}
+	s.l1Primary, s.l1Independent = validator, sequencer
+	if cfg.Role == ValidatorRole || cfg.Role == ObserverRole || cfg.Role == GatewayRole {
+		s.l1Primary, s.l1Independent = sequencer, validator
+	}
+	return nil
+}
+
+func (s *service) startL1Settlement(ctx context.Context, dir string) error {
+	if s.retention.SettlementRoute == "" || s.node.History().Halted() {
+		return nil
+	}
+	path := func(name string) string {
+		if name != "" && !filepath.IsAbs(name) {
+			return filepath.Join(dir, name)
+		}
+		return name
+	}
+	syncer, err := l1sync.Open(dir, path(s.retention.SettlementRoute), path(s.retention.FinalityEvidence), s.image, s.node, s.l1Archive, &s.stateGeneration, s.l1Primary, s.l1Independent, s.l1Retention)
+	if err != nil {
+		return err
+	}
+	s.settlement = syncer
+	for _, job := range []struct {
+		name string
+		poll func(context.Context) error
+	}{{"settlement", syncer.PollSettlement}, {"official DA", syncer.PollDA}} {
+		s.workers.Go(func() { s.pollL1Settlement(ctx, job.name, job.poll) })
+	}
+	return nil
+}
+
+func (s *service) pollL1Settlement(ctx context.Context, name string, poll func(context.Context) error) {
+	ticker := time.NewTicker(l1PollInterval)
+	defer ticker.Stop()
+	for ctx.Err() == nil && !s.node.History().Halted() {
+		err := poll(ctx)
+		if err != nil && !errors.Is(err, l1source.ErrReferencePending) && ctx.Err() == nil {
+			telemetry.Log(ctx, slog.LevelWarn, "L1 settlement synchronization failed", "operation", name, "error", err)
+		}
+		if s.node.History().Halted() {
+			s.mu.Lock()
+			s.host.Update(s.node.RouteAuthority())
+			s.mu.Unlock()
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
 type offeredL1Witness struct {
 	auction, parent, target common.Hash
 	deadline                uint64
@@ -23,10 +90,16 @@ type offeredL1Witness struct {
 
 func (s *service) startL1Collection(ctx context.Context) error {
 	if s.l1Archive == nil {
-		return nil
+		if s.l1Primary.ExecutionURL == "" {
+			return nil
+		}
+		s.l1Archive = s.node.L1CollectionArchive()
+		s.l1Retention = l1source.DefaultRetention
 	}
-	if err := s.l1Archive.ReconcilePins(s.node.Head().H, s.l1SigningIntent); err != nil {
-		return err
+	if s.signer != nil {
+		if err := s.l1Archive.ReconcilePins(s.node.Head().H, s.l1SigningIntent); err != nil {
+			return err
+		}
 	}
 	if proof, err := s.l1Archive.Conflict(); err != nil {
 		return err
@@ -35,7 +108,16 @@ func (s *service) startL1Collection(ctx context.Context) error {
 		s.host.Update(s.node.RouteAuthority())
 		return nil
 	}
-	s.workers.Go(func() { s.maintainL1Candidates(ctx) })
+	if s.l1Primary.ExecutionURL != "" {
+		s.collector = &l1source.Collector{
+			Archive: s.l1Archive, Primary: s.l1Primary, Independent: s.l1Independent,
+			Coverage: s.node.PublishedL1Coverage,
+		}
+	}
+	if s.signer != nil {
+		s.l1Wake = make(chan struct{}, 1)
+		s.workers.Go(func() { s.maintainL1Candidates(ctx) })
+	}
 	s.workers.Go(func() { s.maintainL1Retention(ctx) })
 	if s.collector != nil {
 		s.workers.Go(func() { s.pollL1(ctx) })

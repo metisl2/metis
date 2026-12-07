@@ -99,6 +99,7 @@ writeFileSync(
     successorOutboxDomain,
     outboxActivationE,
     registry,
+    registryCodeHash: c.HistoryRegistry.codeHash,
     registrar: registrar.address,
     registrationBudgetWei: String(registrationBudget),
     rangeVerifier,

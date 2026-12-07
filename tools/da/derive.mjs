@@ -31,7 +31,6 @@ import {
 } from "viem";
 
 import { parseArgs } from "node:util";
-import { setTimeout as delay } from "node:timers/promises";
 const {
   positionals: [routeFile, genesisDir, datadir, history],
   values: options,
@@ -39,10 +38,8 @@ const {
   allowPositionals: true,
   options: {
     at: { type: "string" },
-    watch: { type: "boolean" },
     anchor: { type: "boolean" },
     evidence: { type: "string" },
-    "index-dir": { type: "string" },
   },
 });
 if (!datadir && !options.anchor)
@@ -399,7 +396,7 @@ async function derive(view) {
           console.error(imported.stderr);
           break;
         } else {
-          throw new ReplayFailure(imported.stderr || "replay process failed");
+          throw new Error(imported.stderr || "replay process failed");
         }
       }
       if (result === undefined) {
@@ -458,9 +455,8 @@ async function publishHeads(view, derived) {
   }
   let finalized = null,
     finalizedID = "0x" + "00".repeat(32);
-  const dest = options["index-dir"] ?? datadir;
-  mkdirSync(dest, { recursive: true });
-  const index = join(dest, "settlement-heads.json");
+  mkdirSync(datadir, { recursive: true });
+  const index = join(datadir, "settlement-heads.json");
   const previous = existsSync(index)
     ? JSON.parse(readFileSync(index), (_, v, c) => (typeof v === "number" ? BigInt(c.source) : v))
     : null;
@@ -553,24 +549,12 @@ async function publishHeads(view, derived) {
   writeFileSync(temp, stringify(output));
   renameSync(temp, index);
 }
-class ReplayFailure extends Error {}
-let previous, derived;
-do {
-  try {
-    const view = options.anchor
-      ? await executionView(await cl("/eth/v2/beacon/blocks/head"))
-      : await safeView();
-    if (view.hash !== previous) {
-      const result = await derive(view);
-      console.log(result);
-      derived = JSON.parse(result, (_, v, c) => (typeof v === "number" ? BigInt(c.source) : v));
-      previous = derived.unavailable.length === 0 ? view.hash : undefined;
-    }
-    if (!options.at) await publishHeads(view, derived);
-  } catch (error) {
-    if (!options.watch || error instanceof ReplayFailure) throw error;
-    previous = undefined;
-    console.error(error.message);
-  }
-  if (options.watch) await delay(1000);
-} while (options.watch);
+const view = options.anchor
+  ? await executionView(await cl("/eth/v2/beacon/blocks/head"))
+  : await safeView();
+const result = await derive(view);
+console.log(result);
+if (!options.at) {
+  const data = JSON.parse(result, (_, v, c) => (typeof v === "number" ? BigInt(c.source) : v));
+  await publishHeads(view, data);
+}

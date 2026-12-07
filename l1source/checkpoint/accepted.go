@@ -149,13 +149,22 @@ func (a Anchor) VerifyAccepted(route AcceptedRoute, id common.Hash, p AcceptedEv
 		}
 		record[i] = v
 	}
-	if p.Height == 0 || record[2] != height || record[1] != route.SettlementProfile || !record[5].Big().IsUint64() {
+	return VerifyAcceptedRecord(route, p.Height, id, record)
+}
+
+// VerifyAcceptedRecord checks the common ABI word layout used by the state
+// opening and by readAcceptedRecord at an already authenticated execution view.
+func VerifyAcceptedRecord(route AcceptedRoute, h uint64, id common.Hash, record [12]common.Hash) (VerifiedAccepted, error) {
+	var result VerifiedAccepted
+	if h == 0 || record[0] == (common.Hash{}) || record[2] != word(h) || record[1] != route.SettlementProfile || !record[5].Big().IsUint64() {
 		return result, errors.New("invalid accepted record")
 	}
-	result.Outbox, err = acceptedOutbox(route.OutboxDomainAt(record[5].Big().Uint64()), record)
+	e := record[5].Big().Uint64()
+	outbox, err := acceptedOutbox(route.OutboxDomainAt(e), record)
 	if err != nil {
 		return result, err
 	}
+	result.Outbox = outbox
 	transcript := [][]byte{crypto.Keccak256([]byte("METIS_ACCEPTED_V1")), route.Network[:], route.Instance[:]}
 	for i := range record {
 		transcript = append(transcript, record[i][:])
@@ -163,7 +172,7 @@ func (a Anchor) VerifyAccepted(route AcceptedRoute, id common.Hash, p AcceptedEv
 	if crypto.Keccak256Hash(transcript...) != id {
 		return result, errors.New("accepted identity mismatch")
 	}
-	result.Head = protocol.Head{H: p.Height, E: record[5].Big().Uint64(), BlockID: record[3], ConsensusRoot: record[4], ExecutionHash: record[6], ExecutionRoot: record[7]}
+	result.Head = protocol.Head{H: h, E: e, BlockID: record[3], ConsensusRoot: record[4], ExecutionHash: record[6], ExecutionRoot: record[7]}
 	return result, nil
 }
 

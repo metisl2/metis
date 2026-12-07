@@ -11,9 +11,10 @@ type SettlementView struct {
 	DAPrefix                                            []Head
 	FinalizedRecords                                    []FinalizedRange
 	AcceptedID, FinalizedID                             common.Hash
+	AcceptedOutbox                                      *OutboxCheckpoint `json:"-"`
 }
 
-// DARecovery records the observer's continuous prefix before local anchor selection.
+// DARecovery records the continuous prefix of fully verified official batches.
 type DARecovery struct {
 	SafeView common.Hash `json:"safeView"`
 	Height   uint64      `json:"height"`

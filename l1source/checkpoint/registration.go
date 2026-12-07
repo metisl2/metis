@@ -18,6 +18,12 @@ type Registration struct {
 	BlockRoot, StateRoot       common.Hash
 }
 
+// RegistrationSlot returns HistoryRegistry's registered[id] storage key.
+func RegistrationSlot(id common.Hash) common.Hash {
+	var mappingSlot common.Hash
+	return crypto.Keccak256Hash(id[:], mappingSlot[:])
+}
+
 func (r Registration) Anchor(registeredID common.Hash, gloasEpoch uint64, preset l1source.Preset) (Anchor, error) {
 	if !preset.Valid() {
 		return Anchor{}, errors.New("unsupported Beacon preset")

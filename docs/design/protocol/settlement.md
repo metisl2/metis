@@ -90,7 +90,7 @@ Without an initial Anchor blocking core, if no new source is available, it can b
 
 #### 7.3.3 L1 Synchronizer and Business Consumption Boundary
 
-§1.6 Definition of Plan, §3.13 Parent Image, §3.9 Price. Currently, in EVM, only parent projections are present; if the source is delayed, INHERIT is legal. The delay strategy of the Sequencer’s independent local verification is not a ZK predicate, and the actual specification history must be verified. Specific business MPT/IMT is certified by Solidity.
+§1.6 Definition of Plan, §3.13 Parent Image, §3.9 Price. Currently, in EVM, only parent projections are present; if the source is delayed, INHERIT is legal. The delay strategy of the Sequencer’s independent local verification is not a ZK predicate, and the actual specification history must be verified. Specific business MPT/IMT is certified by Solidity. The node's L1 synchronizer also verifies the external settlement view as specified in DA/ZK §13. It shares authenticated Ethereum source observations with signing while scheduling settlement verification independently of Witness preparation.
 
 ### 7.4 Finality of Permissions, DA, and Accepted
 

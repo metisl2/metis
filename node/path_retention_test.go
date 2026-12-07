@@ -2,7 +2,6 @@ package node
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -169,13 +168,8 @@ func TestFinalizedStateRotation(t *testing.T) {
 		}
 		writeObserver := func() {
 			t.Helper()
-			data, err := json.Marshal(observer)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(dir, "settlement-heads.json"), data, 0600); err != nil {
-				t.Fatal(err)
-			}
+			candidate := observer
+			n.settlement.current.Store(&candidate)
 		}
 		if stage == "state-prepared" {
 			observer.StrictDASafe = nil
@@ -243,9 +237,6 @@ func TestFinalizedStateRotation(t *testing.T) {
 			}
 			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != wantExit {
 				t.Fatalf("rotation did not reach %s: %s: %v", stage, out, err)
-			}
-			if err := os.Remove(filepath.Join(dir, "settlement-heads.json")); err != nil {
-				t.Fatal(err)
 			}
 			n, err = OpenNode(dir, img)
 			if err != nil {

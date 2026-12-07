@@ -25,6 +25,7 @@ type Config struct {
 	Seeds, Archives    []string
 	AdminPort          int
 	Network, Artifacts string
+	L1References       string `json:",omitempty"`
 }
 
 // MemberFile is the saved configuration of a member managed by a network launcher.
@@ -99,7 +100,7 @@ func validateConfigNulls(data []byte, prefix string, nullable []string) error {
 }
 
 func (c *Config) resolvePaths() error {
-	for _, path := range []*string{&c.Network, &c.Artifacts, &c.History.FinalityEvidence, &c.History.SettlementRoute} {
+	for _, path := range []*string{&c.Network, &c.Artifacts, &c.L1References, &c.History.FinalityEvidence, &c.History.SettlementRoute} {
 		if *path == "" {
 			continue
 		}

@@ -67,8 +67,11 @@ func (c Config) retention() (historySettings, error) {
 	if (h.CLState == 0) != (h.State == 0) {
 		return h, errors.New("state pruning requires two positive CL/EL windows")
 	}
-	if (h.FinalityEvidence == "") != (h.SettlementRoute == "") {
-		return h, errors.New("state pruning requires both finality evidence and settlement route paths")
+	if h.SettlementRoute != "" && c.L1References == "" {
+		return h, errors.New("settlement synchronization requires two L1 references")
+	}
+	if h.FinalityEvidence != "" && h.SettlementRoute == "" {
+		return h, errors.New("finality evidence requires a settlement route")
 	}
 	return h, nil
 }
