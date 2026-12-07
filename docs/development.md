@@ -34,7 +34,7 @@ Run `pnpm install --frozen-lockfile` from the repository root to restore depende
 
 ## GitHub Actions
 
-The [Check workflow](../.github/workflows/check.yml) runs on pushes, pull requests, merge groups, and manual requests. Solidity, Go, Rust, JavaScript, Replay, Devnet, and each Docker image job report their own results. A new run for the same pull request cancels the previous run.
+The [Check workflow](../.github/workflows/check.yml) runs on pushes to `main`, tag pushes, pull requests, merge groups, and manual requests. Updates to a pull request from a feature branch trigger one run via `pull_request`. Feature branches without a pull request can use a manual run. Solidity, Go, Rust, JavaScript, Replay, Devnet, and each Docker image job report their own results. A new run for the same pull request cancels the previous run.
 
 Solidity compiles and tests the contracts and uploads `contracts/out` as `contracts-out`. The Go, JavaScript, Replay, and Devnet jobs download the artifact from that run. They use `make --assume-old=contracts-build` to reuse it. Rust starts independently.
 
