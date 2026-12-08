@@ -8,6 +8,6 @@
   "dependencies": {
     "@metisl2/sdk": "workspace:*",
     "tar": "^8.0.2",
-    "viem": "^2.58.8"
+    "viem": "^2.58.10"
   }
 }

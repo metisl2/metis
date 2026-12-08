@@ -3,6 +3,6 @@
   "private": true,
   "devDependencies": {
     "@noble/ciphers": "2.4.0",
-    "viem": "^2.58.8"
+    "viem": "^2.58.10"
   }
 }
