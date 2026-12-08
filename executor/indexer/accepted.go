@@ -7,6 +7,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/types"
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/genesis"
@@ -109,12 +110,9 @@ func (x *Index) applyAcceptedRange(ctx context.Context, image *genesis.Image, ar
 			return p.Snapshot, err
 		}
 		if i != 0 {
-			h.E, h.ExecutionRoot = p.Head.E, p.Head.ExecutionRoot
-			if b.Header != nil {
-				if b.Header.Number == nil || !b.Header.Number.IsUint64() || b.Header.Hash() != h.ExecutionHash {
-					return p.Snapshot, errors.New("invalid historical execution header")
-				}
-				h.E, h.ExecutionRoot = b.Header.Number.Uint64(), b.Header.Root
+			h, err = resolveHistoricalExecution(h, p.Head, b.Header)
+			if err != nil {
+				return p.Snapshot, err
 			}
 		}
 		if b.Head != h {
@@ -135,6 +133,20 @@ func (x *Index) applyAcceptedRange(ctx context.Context, image *genesis.Image, ar
 		}
 	}
 	return p.Snapshot, p.MatchAccepted(target)
+}
+
+// Intermediate ResultHeaders commit to the execution hash. Recover the rest
+// of the execution anchor from the matching header or inherit it from the parent.
+func resolveHistoricalExecution(head, parent protocol.Head, header *types.Header) (protocol.Head, error) {
+	if header == nil {
+		head.E, head.ExecutionRoot = parent.E, parent.ExecutionRoot
+		return head, nil
+	}
+	if header.Number == nil || !header.Number.IsUint64() || header.Hash() != head.ExecutionHash {
+		return protocol.Head{}, errors.New("invalid historical execution header")
+	}
+	head.E, head.ExecutionRoot = header.Number.Uint64(), header.Root
+	return head, nil
 }
 
 func checkAcceptedOutbox(domain common.Hash, parent protocol.OutboxCheckpoint, b *metisrpc.OutboxBlock, expected protocol.OutboxCheckpoint) error {

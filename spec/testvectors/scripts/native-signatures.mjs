@@ -18,10 +18,7 @@ for (let leaves = 256; leaves > 1; leaves /= 2) {
   keyRoot = pair(keyRoot, empty);
   empty = pair(empty, empty);
 }
-const parts = [
-  Buffer.from([0xa1]),
-  Buffer.from([0xb2, 0, 0xc3]),
-];
+const parts = [Buffer.from([0xa1]), Buffer.from([0xb2, 0, 0xc3])];
 const enrolled = genesis.Validator;
 const id = keyID(genesis.Instance, enrolled.Algorithm, raw(enrolled.Key));
 const digest = keccak(
