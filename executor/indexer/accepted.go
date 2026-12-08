@@ -31,13 +31,13 @@ func (s Snapshot) MatchAccepted(a checkpoint.VerifiedAccepted) error {
 func acceptedHeaders(ctx context.Context, archive *gethrpc.Client, image *genesis.Image, base protocol.Head, target checkpoint.VerifiedAccepted) ([]protocol.Head, error) {
 	var reverse []protocol.Head
 	blockDomain := protocol.BlockIDDomain(image.ConsensusProfile().BlockDomain)
-	id, root := target.BlockID, target.ConsensusRoot
+	id := target.BlockID
 	for n := target.H; n > base.H; n-- {
 		var hdr *protocol.ResultHeader
 		if err := archive.CallContext(ctx, &hdr, "metis_getOutboxHistoryHeader", hexutil.Uint64(n)); err != nil {
 			return nil, err
 		}
-		if hdr == nil || hdr.Height != n || hdr.ConsensusRoot != root {
+		if hdr == nil || hdr.Height != n || (n == target.H && hdr.ConsensusRoot != target.ConsensusRoot) {
 			return nil, errors.New("incomplete Accepted consensus ancestry")
 		}
 		r, err := protocol.HashTreeRoot(hdr)
@@ -47,15 +47,18 @@ func acceptedHeaders(ctx context.Context, archive *gethrpc.Client, image *genesi
 		if common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(r), blockDomain)) != id {
 			return nil, errors.New("wrong header in Accepted consensus ancestry")
 		}
-		h := protocol.Head{H: n, E: hdr.ExecutionHeight, BlockID: id, ConsensusRoot: root, ExecutionHash: hdr.ExecutionHash, ExecutionRoot: hdr.ExecutionRoot}
+		h := protocol.Head{H: n, BlockID: id, ConsensusRoot: hdr.ConsensusRoot, ExecutionHash: hdr.ExecutionHash}
+		if n == target.H {
+			h.E, h.ExecutionRoot = target.E, target.ExecutionRoot
+		}
 		if n == target.H && h != target.Head {
 			return nil, errors.New("archive header differs from Accepted postAnchor")
 		}
 		h.Time = hdr.Time
 		reverse = append(reverse, h)
-		id, root = hdr.ParentID, hdr.ParentRoot
+		id = hdr.ParentID
 	}
-	if id != base.BlockID || root != base.ConsensusRoot {
+	if id != base.BlockID {
 		return nil, errors.New("verified Accepted ancestry conflicts with installed history")
 	}
 	return reverse, nil
@@ -104,6 +107,15 @@ func (x *Index) applyAcceptedRange(ctx context.Context, image *genesis.Image, ar
 		b, err := readOutboxBlock(ctx, archive, hexutil.Uint64(h.H))
 		if err != nil {
 			return p.Snapshot, err
+		}
+		if i != 0 {
+			h.E, h.ExecutionRoot = p.Head.E, p.Head.ExecutionRoot
+			if b.Header != nil {
+				if b.Header.Number == nil || !b.Header.Number.IsUint64() || b.Header.Hash() != h.ExecutionHash {
+					return p.Snapshot, errors.New("invalid historical execution header")
+				}
+				h.E, h.ExecutionRoot = b.Header.Number.Uint64(), b.Header.Root
+			}
 		}
 		if b.Head != h {
 			return p.Snapshot, errors.New("archive block differs from authenticated ancestry")

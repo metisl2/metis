@@ -39,7 +39,11 @@ func (round Round) Verify(ctx context.Context, r *protocol.Record, domain protoc
 		return VerifiedResult{}, err
 	}
 	id := protocol.DeriveBlockID(protocol.HeaderRoot(headerRoot), domain)
-	return VerifiedResult{protocol.Head{H: h.Height, E: h.ExecutionHeight, Time: h.Time, BlockID: common.Hash(id), ConsensusRoot: h.ConsensusRoot, ExecutionHash: h.ExecutionHash, ExecutionRoot: h.ExecutionRoot}, native, c}, nil
+	e, root := round.Head.E, round.Head.ExecutionRoot
+	if protocol.CommitResult(h.Kind) == protocol.Normal {
+		e, root = c.Block.NumberU64(), c.Block.Root()
+	}
+	return VerifiedResult{protocol.Head{H: h.Height, E: e, Time: h.Time, BlockID: common.Hash(id), ConsensusRoot: h.ConsensusRoot, ExecutionHash: h.ExecutionHash, ExecutionRoot: root}, native, c}, nil
 }
 
 func SameBody(a, b protocol.ResultBody) bool {

@@ -18,7 +18,6 @@ import (
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/testarchive"
 	metisnode "github.com/metisl2/metis/node"
-	"github.com/metisl2/metis/protocol"
 	metisrpc "github.com/metisl2/metis/rpc"
 	"github.com/metisl2/metis/storage"
 	"github.com/metisl2/metis/txpool"
@@ -75,7 +74,7 @@ func TestArchivedWitnessRPC(t *testing.T) {
 		name          string
 		height, count uint64
 	}{
-		{"wallet-interval", 10, 1},
+		{"wallet-interval", 9, 1},
 		{"full-block-interval", 4, 4},
 		{"state-block-interval", 4, 2},
 	} {
@@ -191,11 +190,8 @@ func TestArchivedSystemIntervals(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				record, err := protocol.DecodeRecord(bundle.Record)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if len(interval.Calls) != 1 || interval.PostRoot != record.Header.ExecutionRoot {
+
+				if len(interval.Calls) != 1 || interval.PostRoot != n.Head().ExecutionRoot {
 					t.Fatalf("queue interval differs from signed reference: %s", interval.PostRoot)
 				}
 				return

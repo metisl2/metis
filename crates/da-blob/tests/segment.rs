@@ -50,7 +50,7 @@ fn zstd_and_plain_record_share_replay_commitment() -> anyhow::Result<()> {
     use ssz::{Decode, Encode};
     let signed = ReplayRecord::from_ssz_bytes(raw).unwrap();
     let expanded_bytes =
-        4 + 1 + 32 + 1 + 4 * (4 + 3309) + 4 + signed.replay_inputs().ssz_bytes_len();
+        4 + 1 + 32 + 1 + 2 * (4 + 3309) + 4 + signed.replay_inputs().ssz_bytes_len();
     let actual = m.bind_replay(
         hash("Batch"),
         hash("Settlement"),
@@ -74,6 +74,9 @@ fn zstd_and_plain_record_share_replay_commitment() -> anyhow::Result<()> {
         )
         .unwrap_err();
     assert_eq!(error.to_string(), "batch raw byte budget exceeded");
+    let mut tampered = signed;
+    tampered.selection.signed_time += 1;
+    assert!(tampered.replay_inputs().verify_body_commitments().is_err());
     Ok(())
 }
 
@@ -104,14 +107,12 @@ fn maximum_signed_record_matches_geth_openings() -> anyhow::Result<()> {
         let record = hex::decode(step["Record"].as_str().unwrap().strip_prefix("0x").unwrap())?;
         let signed = metis_protocol::normal::ReplayRecord::from_ssz_bytes(&record).unwrap();
         let notice = signed.body.recovery.actual_recovery_notice();
-        sidecar.push((4 + usize::from(notice.is_some())) as u8);
+        sidecar.push((2 + usize::from(notice.is_some())) as u8);
         let mut append_signature = |raw: &[u8]| {
             sidecar.extend_from_slice(&u32::try_from(raw.len()).unwrap().to_le_bytes());
             sidecar.extend_from_slice(raw);
         };
-        append_signature(&signed.open_signature);
         append_signature(&signed.winner.signature);
-        append_signature(&signed.selection_signature);
         if let Some(n) = notice {
             append_signature(n.original_height_validator_signature());
         }

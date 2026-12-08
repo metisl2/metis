@@ -40,7 +40,8 @@ fn finalized_snapshot_normal() -> anyhow::Result<()> {
         penalty_gwei: manifest["Economics"]["SlashGwei"].as_u64().unwrap(),
     };
     let public = execute(ctx, &fs::read(dir.join("4.header.rlp"))?, &[], &witness)?;
-    assert_eq!(public.post_root, B256::from(record.header.execution_root));
+    let el: alloy_consensus::Header = alloy_rlp::decode_exact(fs::read(dir.join("4.header.rlp"))?)?;
+    assert_eq!(public.post_root, el.state_root);
     assert_eq!(public.execution_gas, 0);
     Ok(())
 }

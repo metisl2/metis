@@ -174,23 +174,26 @@ func (n *Node) ObserveNextHeader(h protocol.SignedHeader) error {
 	if n.halted {
 		return consensus.ErrSafetyHalt
 	}
-	if err := n.round().VerifyNextHeader(h); err != nil {
+	if err := n.round().AuthenticateNextHeader(h); err != nil {
 		return err
 	}
-	if n.observed != nil && n.observed.Header == h.Header {
-		return nil
+	if n.observed == nil || n.observed.Header != h.Header {
+		raw, err := protocol.MarshalSSZ(&h)
+		if err != nil {
+			return err
+		}
+		if n.observed != nil {
+			return n.haltOnConflict(raw)
+		}
+		if err := storage.StoreObservedHeader(n.cl, raw); err != nil {
+			return err
+		}
+		n.observed = &h
 	}
-	raw, err := protocol.MarshalSSZ(&h)
-	if err != nil {
-		return err
+	// A signed result on a different parent is evidence even though it cannot be installed.
+	if h.Header.ParentID != n.head.BlockID {
+		return errors.Join(consensus.ErrInvalidSignedHeader, errors.New("header outside current parent"))
 	}
-	if n.observed != nil {
-		return n.haltOnConflict(raw)
-	}
-	if err := storage.StoreObservedHeader(n.cl, raw); err != nil {
-		return err
-	}
-	n.observed = &h
 	return nil
 }
 

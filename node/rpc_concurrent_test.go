@@ -215,14 +215,11 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		root, err := protocol.HashTreeRoot(&r.Header)
+		next, err := n.verify(ctx, r)
 		if err != nil {
 			t.Fatal(err)
 		}
-		h := r.Header
-		return raw, protocol.Head{H: h.Height, E: h.ExecutionHeight, Time: h.Time, ConsensusRoot: h.ConsensusRoot,
-			BlockID:       common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root), protocol.BlockIDDomain(n.profile.BlockDomain))),
-			ExecutionHash: h.ExecutionHash, ExecutionRoot: h.ExecutionRoot}
+		return raw, next.head
 	}
 
 	verify := func(root common.Hash, key []byte, path []hexutil.Bytes) []byte {
@@ -525,8 +522,8 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 	// A certified conflict in already installed history is detected while a
 	// CL-only import is paused. The halt serializes after that installation.
 	raw, err = n.ProduceAuction(ctx, &clock, validator, []consensus.Offer{{Index: 1, Signer: sequencer, Input: protocol.Input{BidGwei: 10},
-		Deliver: func(ctx context.Context, selection protocol.Selection, _ protocol.DecisionRecovery) (consensus.Delivery, error) {
-			return consensus.Delivery{WindowClosed: true}, clock.WaitUntil(ctx, selection.RevealDeadline)
+		Deliver: func(ctx context.Context, selection protocol.SignedSelection, _ protocol.DecisionRecovery) (consensus.Delivery, error) {
+			return consensus.Delivery{WindowClosed: true}, clock.WaitUntil(ctx, selection.Selection.RevealDeadline)
 		},
 	}})
 	if err != nil {

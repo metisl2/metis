@@ -12,7 +12,7 @@ import (
 	rolesigner "github.com/metisl2/metis/signer"
 )
 
-func (n *Auction) deliver(ctx context.Context, clock Clock, s *rolesigner.Signer, offers []Offer, r *protocol.Record) (judgment uint64, retErr error) {
+func (n *Auction) deliver(ctx context.Context, clock Clock, s *rolesigner.Signer, offers []Offer, r *protocol.AuctionRecord) (judgment uint64, retErr error) {
 	ctx, finish := telemetry.Start(ctx, "auction", "reveal")
 	defer func() { finish(telemetry.Result(retErr)) }()
 	round, err := resumeNotices(ctx, s, r)
@@ -25,7 +25,7 @@ func (n *Auction) deliver(ctx context.Context, clock Clock, s *rolesigner.Signer
 		}
 		n.Publish(r)
 	}
-	start, end, err := n.RevealWindow(r)
+	start, end, err := n.RevealWindow(&r.Record)
 	if err != nil {
 		return 0, err
 	}
@@ -49,7 +49,7 @@ func (n *Auction) deliver(ctx context.Context, clock Clock, s *rolesigner.Signer
 		if t := telemetry.From(ctx); t != nil {
 			t.RecoveryRound.WithLabelValues().Set(float64(round))
 		}
-		start, end, err = n.RevealWindow(r)
+		start, end, err = n.RevealWindow(&r.Record)
 		if err != nil {
 			return 0, err
 		}
@@ -58,7 +58,7 @@ func (n *Auction) deliver(ctx context.Context, clock Clock, s *rolesigner.Signer
 	return n.receiveDelivery(ctx, clock, s, offers, r, start, end, round)
 }
 
-func openRecovery(s *rolesigner.Signer, ctx context.Context, clock Clock, offers []Offer, r *protocol.Record, round, end uint64) error {
+func openRecovery(s *rolesigner.Signer, ctx context.Context, clock Clock, offers []Offer, r *protocol.AuctionRecord, round, end uint64) error {
 	if err := prepareRecovery(s, ctx, offers, r); err != nil {
 		return err
 	}
@@ -70,7 +70,7 @@ func openRecovery(s *rolesigner.Signer, ctx context.Context, clock Clock, offers
 		return errors.New("recovery round exhausted")
 	}
 
-	notice, err := RecoveryNotice(r, round, now)
+	notice, err := RecoveryNotice(&r.Record, round, now)
 	if err != nil {
 		return err
 	}
@@ -81,7 +81,7 @@ func openRecovery(s *rolesigner.Signer, ctx context.Context, clock Clock, offers
 	r.Body.Recovery = protocol.DecisionRecovery{DecisionRecoveryRound: round, ActualRecoveryNotice: &protocol.SignedRecoveryNotice{Notice: notice, OriginalHeightValidatorSignature: sig[:]}}
 	return nil
 }
-func prepareRecovery(s *rolesigner.Signer, ctx context.Context, offers []Offer, r *protocol.Record) error {
+func prepareRecovery(s *rolesigner.Signer, ctx context.Context, offers []Offer, r *protocol.AuctionRecord) error {
 	cached, err := s.HasPreparedDelivery(r.Open.Height)
 	if err != nil || cached {
 		return err
@@ -102,7 +102,7 @@ type deliveryReceipt struct {
 	prepared, fullService, durable bool
 }
 
-func (n *Auction) observeDelivery(ctx context.Context, clock Clock, s *rolesigner.Signer, offers []Offer, r *protocol.Record) (deliveryReceipt, error) {
+func (n *Auction) observeDelivery(ctx context.Context, clock Clock, s *rolesigner.Signer, offers []Offer, r *protocol.AuctionRecord) (deliveryReceipt, error) {
 	at, raw, err := s.PreparedDelivery(r.Open.Height)
 	if err != nil {
 		return deliveryReceipt{}, err
@@ -140,7 +140,7 @@ func (n *Auction) observeDelivery(ctx context.Context, clock Clock, s *rolesigne
 	return deliveryReceipt{raw: observation.OriginalInput, at: received, fullService: observation.WindowClosed && serviceStart == authorizationTime}, nil
 }
 
-func (o *Offer) selectedDelivery(ctx context.Context, r *protocol.Record) (Delivery, error) {
+func (o *Offer) selectedDelivery(ctx context.Context, r *protocol.AuctionRecord) (Delivery, error) {
 	if o.Deliver != nil {
 		recovery := r.Body.Recovery
 		if signed := recovery.ActualRecoveryNotice; signed != nil {
@@ -148,7 +148,7 @@ func (o *Offer) selectedDelivery(ctx context.Context, r *protocol.Record) (Deliv
 			copy.OriginalHeightValidatorSignature = bytes.Clone(signed.OriginalHeightValidatorSignature)
 			recovery.ActualRecoveryNotice = &copy
 		}
-		return o.Deliver(ctx, r.Selection, recovery)
+		return o.Deliver(ctx, protocol.SignedSelection{Selection: r.Selection, Signature: bytes.Clone(r.SelectionSignature)}, recovery)
 	}
 	if o.Signer == nil {
 		return Delivery{}, errors.New("missing winner delivery service")
@@ -160,7 +160,7 @@ func (o *Offer) selectedDelivery(ctx context.Context, r *protocol.Record) (Deliv
 	return Delivery{OriginalInput: raw}, err
 }
 
-func (n *Auction) receiveDelivery(ctx context.Context, clock Clock, s *rolesigner.Signer, offers []Offer, r *protocol.Record, start, end, round uint64) (uint64, error) {
+func (n *Auction) receiveDelivery(ctx context.Context, clock Clock, s *rolesigner.Signer, offers []Offer, r *protocol.AuctionRecord, start, end, round uint64) (uint64, error) {
 	receipt, err := n.observeDelivery(ctx, clock, s, offers, r)
 	if err != nil {
 		return 0, err
@@ -242,7 +242,7 @@ func selectedOffer(offers []Offer, bid *protocol.Bid) (*Offer, error) {
 	return winner, nil
 }
 
-func (n *Auction) deliveryService(offers []Offer, r *protocol.Record) (*Offer, error) {
+func (n *Auction) deliveryService(offers []Offer, r *protocol.AuctionRecord) (*Offer, error) {
 	winner, err := selectedOffer(offers, &r.Winner.Bid)
 	if err != nil {
 		return nil, err
@@ -252,7 +252,7 @@ func (n *Auction) deliveryService(offers []Offer, r *protocol.Record) (*Offer, e
 		if !winner.Signer.Key().Equal(member.Key) {
 			return nil, errors.New("wrong delivery signer")
 		}
-		if _, err := n.DecisionBody(r); err != nil {
+		if err := n.authenticateDelivery(r); err != nil {
 			return nil, err
 		}
 		if err := n.AcceptWindow(winner.Signer, r); err != nil {
@@ -262,8 +262,8 @@ func (n *Auction) deliveryService(offers []Offer, r *protocol.Record) (*Offer, e
 	return winner, nil
 }
 
-func (n *Auction) receiveDirect(ctx context.Context, clock Clock, s *rolesigner.Signer, winner *Offer, r *protocol.Record, plan []byte, serviceStart uint64) (deliveryReceipt, error) {
-	start, end, err := n.RevealWindow(r)
+func (n *Auction) receiveDirect(ctx context.Context, clock Clock, s *rolesigner.Signer, winner *Offer, r *protocol.AuctionRecord, plan []byte, serviceStart uint64) (deliveryReceipt, error) {
+	start, end, err := n.RevealWindow(&r.Record)
 	if err != nil {
 		return deliveryReceipt{}, err
 	}
@@ -306,7 +306,7 @@ func (n *Auction) receiveDirect(ctx context.Context, clock Clock, s *rolesigner.
 	return deliveryReceipt{at: at, fullService: true, durable: true}, nil
 }
 
-func (received *deliveryReceipt) recordDirect(ctx context.Context, clock Clock, s *rolesigner.Signer, r *protocol.Record, serviceStart, start, end uint64, read func() ([]byte, error)) error {
+func (received *deliveryReceipt) recordDirect(ctx context.Context, clock Clock, s *rolesigner.Signer, r *protocol.AuctionRecord, serviceStart, start, end uint64, read func() ([]byte, error)) error {
 	at := clock.Now()
 	raw, err := read()
 	if err != nil {
@@ -342,13 +342,13 @@ func (received *deliveryReceipt) recordDirect(ctx context.Context, clock Clock, 
 	return nil
 }
 
-func deliveryAuthorizedAt(r *protocol.Record) uint64 {
+func deliveryAuthorizedAt(r *protocol.AuctionRecord) uint64 {
 	if notice := r.Body.Recovery.ActualRecoveryNotice; notice != nil {
 		return notice.Notice.NoticeTime
 	}
 	return r.Selection.SignedTime
 }
-func resumeNotices(ctx context.Context, s *rolesigner.Signer, r *protocol.Record) (uint64, error) {
+func resumeNotices(ctx context.Context, s *rolesigner.Signer, r *protocol.AuctionRecord) (uint64, error) {
 	// An intent may survive without a response. Resume each exact notice before
 	// using the highest authorized round, including after an application rollback.
 	round := uint64(0)
@@ -365,10 +365,10 @@ func resumeNotices(ctx context.Context, s *rolesigner.Signer, r *protocol.Record
 			return 0, err
 		}
 		round++
-		if err := s.CheckDeliveryHistory(r, round, false); err != nil {
+		if err := s.CheckDeliveryHistory(&r.Record, round, false); err != nil {
 			return 0, err
 		}
-		want, err := RecoveryNotice(r, round, notice.NoticeTime)
+		want, err := RecoveryNotice(&r.Record, round, notice.NoticeTime)
 		if err != nil || want != notice || notice.NoticeTime < r.Selection.SignedTime {
 			return 0, errors.New("stored notice differs from selected responsibility")
 		}

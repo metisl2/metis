@@ -269,7 +269,7 @@ impl Model {
             let seq = self.queue.pop_front().unwrap();
             let record = &mut self.records[seq as usize - 1];
             assert_eq!(record.status, 3, "FIFO item must be reserved");
-            assert!(record.enqueue < r.header.execution_height);
+            assert!(record.enqueue < (r.open.parent.e + 1));
             let num = |key: &str| {
                 u64::from_str_radix(w[key].as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
             };
@@ -316,7 +316,7 @@ impl Model {
             self.records[seq as usize - 1].position = self.tail;
             self.queue.push_back(seq);
             self.tail += 1;
-            self.records[seq as usize - 1].enqueue = r.header.execution_height;
+            self.records[seq as usize - 1].enqueue = r.open.parent.e + 1;
         }
     }
 
@@ -581,7 +581,7 @@ impl Model {
             d.position = self.tail;
             self.queue.push_back(x.sequence);
             self.tail += 1;
-            d.enqueue = r.header.execution_height
+            d.enqueue = r.open.parent.e + 1
         }
         if let Some(v) = reveal {
             if d.status == 2 {
@@ -1006,16 +1006,11 @@ fn request_histories() {
                 (r.open.height, r.header.height, r.open.parent.h),
                 (h, h, h - 1)
             );
+            assert_eq!(r.open.protocol_profile, profile_at("ProtocolProfileID", h));
             assert_eq!(
-                r.header.protocol_profile,
-                profile_at("ProtocolProfileID", h)
-            );
-            assert_eq!(
-                r.header.execution_profile,
+                r.open.execution_profile,
                 profile_at("ExecutionProfileID", h)
             );
-            assert_eq!(r.header.protocol_profile, r.open.protocol_profile);
-            assert_eq!(r.header.execution_profile, r.open.execution_profile);
             assert_eq!(r.open.parent.consensus_root, native_parent);
             assert_eq!(r.body.unsigned().root().0, r.header.body_root);
             native_parent = r.header.consensus_root;
@@ -1023,9 +1018,8 @@ fn request_histories() {
             assert_eq!(r.header.parent_id, parent);
             assert_eq!(r.open.parent.execution_hash, el_hash);
             assert_eq!(r.open.parent.execution_root, el_root);
-            assert_eq!(r.header.parent_root, r.open.parent.consensus_root);
             assert_eq!(r.open.instance.as_slice(), bytes(&manifest["Instance"]));
-            assert_eq!(r.header.instance, r.open.instance);
+            assert_eq!(r.header.network_id, r.open.instance);
             let hdr = bytes(&data["Header"]);
             let header = rlp_list(&hdr);
             assert_eq!(r.open.parent.e, e);
@@ -1041,9 +1035,7 @@ fn request_histories() {
             } else {
                 assert!(data["Withdrawals"].as_array().unwrap().is_empty());
             }
-            assert_eq!(r.header.execution_height, e);
             assert_eq!(decode_exact::<u64>(header[8]).unwrap(), e);
-            assert_eq!(r.header.execution_root, el_root);
             assert_eq!(r.header.execution_hash, el_hash);
             assert_eq!(r.body.execution_hash, el_hash);
             assert_eq!(
@@ -1081,51 +1073,37 @@ fn request_histories() {
                     &bytes(&manifest["Sequencers"][0]["Key"]),
                 );
                 let original = std::mem::replace(sig, retired);
-                assert_eq!(
-                    verify_winner(&r, &model.validator, bidder_key),
-                    Err("wrong Bid signer")
-                );
+                assert_eq!(verify_winner(&r, bidder_key), Err("wrong Bid signer"));
                 r.winner.signature = original;
-                let retired = bytes(&data["RetiredOpenSignature"]);
+                let retired = bytes(&data["RetiredResultSignature"]);
                 signature(
-                    b"METIS_OPEN_SIGN",
-                    r.open.tree_hash_root().0,
+                    b"METIS_BLOCK_SIGN",
+                    r.header.tree_hash_root().0,
                     &retired,
                     &bytes(&manifest["Validator"]["Key"]),
                 );
-                let original =
-                    std::mem::replace(&mut r.open_signature, retired.try_into().unwrap());
-                assert_eq!(
-                    verify_winner(&r, &model.validator, bidder_key),
-                    Err("wrong Open signer")
-                );
-                r.open_signature = original;
+                assert!(!super::signing::verifies(
+                    b"METIS_BLOCK_SIGN",
+                    r.header.tree_hash_root().0,
+                    &retired,
+                    &model.validator
+                ));
             }
             if name == "TestMaximumRecoveryRecords.json.gz" && h == 6 {
                 r.winner.descriptor.original_length += 1;
                 assert_eq!(
-                    verify_winner(&r, &model.validator, bidder_key),
+                    verify_winner(&r, bidder_key),
                     Err("invalid candidate descriptor length")
                 );
                 r.winner.descriptor.original_length -= 1;
             }
-            verify_winner(&r, &model.validator, bidder_key).unwrap();
-            for (tag, root, sig, key) in [
-                (
-                    b"METIS_SELECTION_SIGN".as_slice(),
-                    r.selection.tree_hash_root(),
-                    &r.selection_signature,
-                    &model.validator,
-                ),
-                (
-                    b"METIS_BLOCK_SIGN",
-                    r.header.tree_hash_root(),
-                    &r.signature,
-                    &model.validator,
-                ),
-            ] {
-                signature(tag, root.0, sig, key);
-            }
+            verify_winner(&r, bidder_key).unwrap();
+            signature(
+                b"METIS_BLOCK_SIGN",
+                r.header.tree_hash_root().0,
+                &r.signature,
+                &model.validator,
+            );
             assert_eq!(r.body.open_root, r.open.tree_hash_root().0);
             assert_eq!(r.body.selection_root, r.selection.id());
             assert_eq!(keccak256(&hdr).0, el_hash);
@@ -1310,13 +1288,17 @@ fn request_histories() {
                     let request = &model.pending[&reveal.sequence];
                     let id = tagged(
                         b"METIS_KEY_ID",
-                        &[&r.header.instance, &1u16.to_le_bytes(), &reveal.public_key],
+                        &[
+                            &r.header.network_id,
+                            &1u16.to_le_bytes(),
+                            &reveal.public_key,
+                        ],
                     );
                     assert_eq!(id, request.keyId.0);
                     let digest = tagged(
                         b"METIS_OPERATOR_POP",
                         &[
-                            &r.header.instance,
+                            &r.header.network_id,
                             &hub,
                             &reveal.sequence.to_le_bytes(),
                             &id,
@@ -1425,9 +1407,9 @@ fn request_histories() {
             }
             if name == "TestMaximumRecoveryRecords.json.gz" && matches!(h, 3 | 4 | 6) {
                 let (kind, size, payload) = match h {
-                    3 => (1, 954606, 936636),
-                    4 => (2, 17970, 0),
-                    _ => (3, 1066546, 1048576),
+                    3 => (1, 947836, 936636),
+                    4 => (2, 11200, 0),
+                    _ => (3, 1059776, 1048576),
                 };
                 assert_eq!(
                     (

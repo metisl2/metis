@@ -174,6 +174,12 @@ func TestMixedHistory(t *testing.T) {
 				t.Fatal("absence judgment changed funds")
 			}
 			checkRecoveredAbsence(t, replica, r)
+			advanced := *r
+			advanced.Header.ExecutionHash[0] ^= 1
+			advanced.Signature = auctionTestSignature(t, val, protocol.ResultSigning, &advanced.Header)
+			if _, err := replica.verifyAuctionWitness(t.Context(), &advanced, w, nil, nil); err == nil || err.Error() != "result header differs from replay" {
+				t.Fatalf("signed NO_REVEAL with changed execution anchor: %v", err)
+			}
 		case protocol.InvalidPayload:
 			wantCustody := priorCustody
 			wantCustody.BondGwei -= n.native.SlashGwei
@@ -226,7 +232,7 @@ func TestMixedHistory(t *testing.T) {
 		}
 		if path := os.Getenv("METIS_MIXED_HISTORY"); path != "" {
 			base := filepath.Join(path, strconv.FormatUint(want.H, 10))
-			if sourceFile != "" && kind == protocol.Normal {
+			if kind == protocol.Normal {
 				header, err := rlp.EncodeToBytes(n.CurrentHeader())
 				if err != nil {
 					t.Fatal(err)
@@ -270,7 +276,7 @@ func TestMixedHistory(t *testing.T) {
 	}
 	outage := errors.New("delivery service offline")
 	interrupted := offer(2, 100)
-	interrupted.Deliver = func(context.Context, protocol.Selection, protocol.DecisionRecovery) (consensus.Delivery, error) {
+	interrupted.Deliver = func(context.Context, protocol.SignedSelection, protocol.DecisionRecovery) (consensus.Delivery, error) {
 		return consensus.Delivery{}, outage
 	}
 	prior := n.Head()
@@ -279,14 +285,14 @@ func TestMixedHistory(t *testing.T) {
 	}
 	clock += 10
 	silent := offer(2, 100)
-	silent.Deliver = func(ctx context.Context, _ protocol.Selection, d protocol.DecisionRecovery) (consensus.Delivery, error) {
+	silent.Deliver = func(ctx context.Context, _ protocol.SignedSelection, d protocol.DecisionRecovery) (consensus.Delivery, error) {
 		if d.DecisionRecoveryRound != 1 {
 			t.Fatal("missing recovery round")
 		}
 		return consensus.Delivery{WindowClosed: true}, clock.WaitUntil(ctx, d.ActualRecoveryNotice.Notice.RevealDeadline)
 	}
 	r = produce(protocol.NoReveal, 2, silent)
-	old := *r
+	old := protocol.AuctionRecord{Record: *r, SelectionSignature: auctionTestSignature(t, val, protocol.SelectionSigning, &r.Selection)}
 	old.Body.Recovery = protocol.DecisionRecovery{}
 	if err := n.auction().AcceptWindow(s2, &old); !errors.Is(err, consensus.ErrSupersededDelivery) {
 		t.Fatalf("superseded recovery round: %v", err)
@@ -346,7 +352,7 @@ func TestMixedHistory(t *testing.T) {
 			b := protocol.Bid{SequencerKeyID: n.native.Members[index].Key.ID(protocol.NetworkInstanceID(o.Instance)), AuctionID: id, SequencerIndex: index, Amount: quote, Payload: protocol.PayloadCommitment(protocol.Hash(id), d, nil), ExecutionHash: common.Hash{}}
 			sig, err := s.SignBid(t.Context(), &o, &b, raw, &clock)
 			return protocol.SignedBid{Bid: b, Signature: sig, Descriptor: d}, err
-		}, Deliver: func(context.Context, protocol.Selection, protocol.DecisionRecovery) (consensus.Delivery, error) {
+		}, Deliver: func(context.Context, protocol.SignedSelection, protocol.DecisionRecovery) (consensus.Delivery, error) {
 			return consensus.Delivery{OriginalInput: raw}, nil
 		}}
 	}
@@ -432,6 +438,23 @@ func checkRecoveredAbsence(t *testing.T, replica *Node, r *protocol.Record) {
 		if _, _, _, err := replica.round().Evaluate(t.Context(), &early); err == nil || err.Error() != tc.want {
 			t.Fatalf("absence at %d: got %v, want %s", tc.at, err, tc.want)
 		}
+	}
+	inputs, err := r.ReplayInputs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	signatures := r.RawSignatures()
+	signatures[0], signatures[1] = signatures[1], signatures[0]
+	swapped, err := inputs.WithSignatures(signatures)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err = replica.round().Evaluate(t.Context(), swapped); !errors.Is(err, protocol.ErrInvalidSignatureValues) {
+		t.Fatalf("swapped winning Bid and RecoveryNotice signatures: %v", err)
+	}
+	inputs.Body.DecisionRecoveryRound++
+	if _, err := inputs.WithSignatures(signatures); !errors.Is(err, protocol.ErrDecisionRecovery) {
+		t.Fatalf("notice from a different recovery round: %v", err)
 	}
 	bad := *notice
 	bad.Notice.SelectionID[0] ^= 1

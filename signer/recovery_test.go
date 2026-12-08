@@ -205,7 +205,7 @@ func TestL1ConflictGuardStopsInFlightAuction(t *testing.T) {
 	if _, err := s.SignSelection(t.Context(), &open, &protocol.Selection{}, nil, clock(9)); !errors.Is(err, l1source.ErrFinalityConflict) {
 		t.Fatalf("selection after conflict: %v", err)
 	}
-	if _, err := s.SignResult(t.Context(), &protocol.ResultHeader{ProtocolProfile: testkeys.Profile, Height: open.Height}, nil); !errors.Is(err, l1source.ErrFinalityConflict) {
+	if _, err := s.SignResult(t.Context(), &protocol.ResultHeader{Height: open.Height}, testkeys.Profile, nil); !errors.Is(err, l1source.ErrFinalityConflict) {
 		t.Fatalf("result after conflict: %v", err)
 	}
 	if backend.calls != 2 {
@@ -242,8 +242,8 @@ func TestL1ConflictSuppressesSignatureReturnedByBackend(t *testing.T) {
 		}
 		return nil
 	}
-	h := protocol.ResultHeader{ProtocolProfile: testkeys.Profile, Height: 1}
-	if sig, err := s.SignResult(t.Context(), &h, nil); len(sig) != 0 || !errors.Is(err, l1source.ErrFinalityConflict) {
+	h := protocol.ResultHeader{Height: 1}
+	if sig, err := s.SignResult(t.Context(), &h, testkeys.Profile, nil); len(sig) != 0 || !errors.Is(err, l1source.ErrFinalityConflict) {
 		t.Fatalf("backend result escaped the safety halt: sig=%x err=%v", sig, err)
 	}
 	if body, _, err := s.Intent(h.Height, protocol.ResultSigning); body == nil || err != nil {
@@ -274,7 +274,7 @@ func TestRemoteSigningRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	key := testkeys.Key{Private: fixture}
-	header := protocol.ResultHeader{Height: 1, ProtocolProfile: testkeys.Profile, Time: 14}
+	header := protocol.ResultHeader{Height: 1, Time: 14}
 	for _, name := range []string{"before dispatch", "response lost", "response before fsync", "persisted", "explicit refusal", "late", "safety guard"} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -298,12 +298,12 @@ func TestRemoteSigningRecovery(t *testing.T) {
 					}
 					return nil
 				}
-				if _, err := s.SignResult(t.Context(), &header, nil); !errors.Is(err, context.Canceled) || backend.calls != 0 {
+				if _, err := s.SignResult(t.Context(), &header, testkeys.Profile, nil); !errors.Is(err, context.Canceled) || backend.calls != 0 {
 					t.Fatal("dispatched after the guard stopped a marked request", err)
 				}
 			case "response lost":
 				backend.reply = func([]byte) ([]byte, error) { return nil, errLost }
-				if sig, err := s.SignResult(t.Context(), &header, nil); !errors.Is(err, signer.ErrSigningResponseUnknown) || !errors.Is(err, errLost) || len(sig) != 0 {
+				if sig, err := s.SignResult(t.Context(), &header, testkeys.Profile, nil); !errors.Is(err, signer.ErrSigningResponseUnknown) || !errors.Is(err, errLost) || len(sig) != 0 {
 					t.Fatal("ambiguous signature was not fenced", err)
 				}
 				wantUnresolved = true
@@ -319,7 +319,7 @@ func TestRemoteSigningRecovery(t *testing.T) {
 							t.Fatal("did not stop before persisting the response")
 						}
 					}()
-					_, _ = s.SignResult(t.Context(), &header, nil)
+					_, _ = s.SignResult(t.Context(), &header, testkeys.Profile, nil)
 				}()
 				wantUnresolved = true
 			case "persisted":
@@ -338,11 +338,11 @@ func TestRemoteSigningRecovery(t *testing.T) {
 							t.Fatal("did not stop after persisting the response")
 						}
 					}()
-					_, _ = s.SignResult(t.Context(), &header, nil)
+					_, _ = s.SignResult(t.Context(), &header, testkeys.Profile, nil)
 				}()
 			case "explicit refusal":
 				backend.reply = func([]byte) ([]byte, error) { return nil, signing.ErrSigningRefused }
-				if _, err := s.SignResult(t.Context(), &header, nil); !errors.Is(err, signing.ErrSigningRefused) || errors.Is(err, signer.ErrSigningResponseUnknown) {
+				if _, err := s.SignResult(t.Context(), &header, testkeys.Profile, nil); !errors.Is(err, signing.ErrSigningRefused) || errors.Is(err, signer.ErrSigningResponseUnknown) {
 					t.Fatal("definite refusal was treated as ambiguous", err)
 				}
 			case "late":
@@ -371,7 +371,7 @@ func TestRemoteSigningRecovery(t *testing.T) {
 					first = bytes.Clone(sig)
 					return sig, nil
 				}
-				if sig, err := s.SignResult(t.Context(), &header, nil); !errors.Is(err, signer.ErrSigningResponseUnknown) || !errors.Is(err, l1source.ErrFinalityConflict) || len(sig) != 0 {
+				if sig, err := s.SignResult(t.Context(), &header, testkeys.Profile, nil); !errors.Is(err, signer.ErrSigningResponseUnknown) || !errors.Is(err, l1source.ErrFinalityConflict) || len(sig) != 0 {
 					t.Fatal("response was not withheld on finality conflict", err)
 				}
 				wantUnresolved = true
@@ -380,7 +380,7 @@ func TestRemoteSigningRecovery(t *testing.T) {
 			if wantUnresolved {
 				conflict := header
 				conflict.Time++
-				if _, err := s.SignResult(t.Context(), &conflict, nil); !errors.Is(err, signer.ErrSigningResponseUnknown) {
+				if _, err := s.SignResult(t.Context(), &conflict, testkeys.Profile, nil); !errors.Is(err, signer.ErrSigningResponseUnknown) {
 					t.Fatal("unresolved response allowed a new signing obligation", err)
 				}
 				if err := s.CloseAttempt(1, 1); !errors.Is(err, signer.ErrSigningResponseUnknown) {
@@ -416,7 +416,7 @@ func TestRemoteSigningRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = s.Close() }()
-			got, err := s.SignResult(t.Context(), &header, nil)
+			got, err := s.SignResult(t.Context(), &header, testkeys.Profile, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -571,9 +571,9 @@ func TestCanceledResponsePersistsRemoteSignature(t *testing.T) {
 		}
 		return s
 	}
-	h := protocol.ResultHeader{Height: 1, ProtocolProfile: testkeys.Profile, Time: 14}
+	h := protocol.ResultHeader{Height: 1, Time: 14}
 	s := open()
-	if sig, err := s.SignResult(ctx, &h, nil); !errors.Is(err, context.Canceled) || errors.Is(err, signer.ErrSigningResponseUnknown) || len(sig) != 0 {
+	if sig, err := s.SignResult(ctx, &h, testkeys.Profile, nil); !errors.Is(err, context.Canceled) || errors.Is(err, signer.ErrSigningResponseUnknown) || len(sig) != 0 {
 		t.Fatalf("cancellation published or stranded the response: %v", err)
 	}
 	if err := s.Close(); err != nil {
@@ -581,7 +581,7 @@ func TestCanceledResponsePersistsRemoteSignature(t *testing.T) {
 	}
 	s = open()
 	defer func() { _ = s.Close() }()
-	if sig, err := s.SignResult(t.Context(), &h, nil); err != nil || !bytes.Equal(sig, signed) || backend.calls != 1 {
+	if sig, err := s.SignResult(t.Context(), &h, testkeys.Profile, nil); err != nil || !bytes.Equal(sig, signed) || backend.calls != 1 {
 		t.Fatalf("reopening did not return the original response: %v", err)
 	}
 }

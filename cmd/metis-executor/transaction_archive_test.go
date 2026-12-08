@@ -117,7 +117,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if rec.Header.ExecutionHeight != receipts[0].Receipt.BlockNumber.Uint64() {
+		if rec.Header.Kind != uint8(protocol.Normal) || rec.Header.ExecutionHash != receipts[0].Receipt.BlockHash {
 			continue
 		}
 		var input protocol.Input

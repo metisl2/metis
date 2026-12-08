@@ -6,6 +6,7 @@ import (
 	"crypto/mldsa"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/crypto"
@@ -43,7 +44,7 @@ func TestIndependentBidFailure(t *testing.T) {
 	clock := testClock(parent.Time)
 	var invalidChecks int
 	invalidRaise := consensus.Offer{Index: 1, Submit: func(ctx context.Context, o protocol.Open, sig protocol.NativeSignature) (protocol.SignedBid, error) {
-		r := protocol.Record{Open: o, OpenSignature: sig}
+		r := protocol.AuctionRecord{Open: o, OpenSignature: sig}
 		if err := n.auction().SignBid(ctx, &clock, s1, &r, 1, protocol.Input{BidGwei: 60}); err != nil {
 			t.Fatal(err)
 		}
@@ -238,15 +239,71 @@ func TestSignedHistoryHalt(t *testing.T) {
 		if err := observer.ObserveNextHeader(header); err != nil {
 			t.Fatal(err)
 		}
-		header.Header.ProtocolProfile[0] ^= 1
+		if err := observer.ObserveNextHeader(header); err != nil {
+			t.Fatal("duplicate header", err)
+		}
+		foreign := header
+		foreign.Header.NetworkID[0] ^= 1
+		foreign.Signature = auctionTestSignature(t, v2, protocol.ResultSigning, &foreign.Header)
+		if err := observer.ObserveNextHeader(foreign); !errors.Is(err, consensus.ErrInvalidSignedHeader) {
+			t.Fatal("foreign network", err)
+		}
+		next.Open.ProtocolProfile[0] ^= 1
+		next.Open.HeightContext, err = protocol.HeightContext(next.Open.Parent, next.Open.ProtocolProfile, next.Open.ExecutionProfile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		next.Body.OpenRoot, err = protocol.HashTreeRoot(&next.Open)
+		if err != nil {
+			t.Fatal(err)
+		}
+		header.Header.BodyRoot, err = next.Body.BodyRoot()
+		if err != nil {
+			t.Fatal(err)
+		}
 		if err := observer.ObserveNextHeader(header); !errors.Is(err, protocol.ErrInvalidSignatureValues) {
 			t.Fatalf("unsigned profile change: %v", err)
 		}
 		header.Signature = auctionTestSignature(t, v2, protocol.ResultSigning, &header.Header)
+		next.Header, next.Signature = header.Header, header.Signature
+		bad, err := protocol.MarshalSSZ(next)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fresh := installed(t, t.TempDir(), img)
+		defer func() { _ = fresh.Close() }()
+		if err := fresh.Import(t.Context(), bad); err == nil || err.Error() != "auction Open differs from frozen parent or development profile" {
+			t.Fatal("invalid Open profile", err)
+		}
 		if err := observer.ObserveNextHeader(header); !errors.Is(err, consensus.ErrSafetyHalt) || observer.Head() != next.Open.Parent {
 			t.Fatalf("authenticated profile conflict: %v", err)
 		}
 	})
+	for _, foreignFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("next height conflicting parents/foreign first %t", foreignFirst), func(t *testing.T) {
+			observer := installed(t, t.TempDir(), img)
+			defer func() { _ = observer.Close() }()
+			r, err := protocol.DecodeRecord(a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			local := protocol.SignedHeader{Header: r.Header, Signature: r.Signature}
+			foreign := local
+			foreign.Header.ParentID[0] ^= 1
+			foreign.Signature = auctionTestSignature(t, v2, protocol.ResultSigning, &foreign.Header)
+			first, second := local, foreign
+			if foreignFirst {
+				first, second = foreign, local
+			}
+			err = observer.ObserveNextHeader(first)
+			if foreignFirst && !errors.Is(err, consensus.ErrInvalidSignedHeader) || !foreignFirst && err != nil {
+				t.Fatalf("first announcement: %v", err)
+			}
+			if err := observer.ObserveNextHeader(second); !errors.Is(err, consensus.ErrSafetyHalt) || observer.Head() != r.Open.Parent {
+				t.Fatalf("conflicting next-height announcements: %v", err)
+			}
+		})
+	}
 	// FIPS 204 permits a second signature on the identical signing message.
 	alternate, err := protocol.DecodeRecord(a)
 	if err != nil {
@@ -296,9 +353,8 @@ func TestSignedHistoryHalt(t *testing.T) {
 	if err = n.Import(t.Context(), a); err != nil {
 		t.Fatal("unauthenticated conflict blocked history", err)
 	}
-	// A profile change does not give the original validator a second result
-	// responsibility for the same height and network.
-	r.Header.ProtocolProfile[0] ^= 1
+	// A distinct parent still shares the same network and height responsibility.
+	r.Header.ParentID[0] ^= 1
 	d, err := protocol.SigningDigest(protocol.ResultSigning, &r.Header)
 	if err != nil {
 		t.Fatal(err)

@@ -21,11 +21,11 @@ func CheckReceiptTime(stamped, received uint64) error {
 	return nil
 }
 
-// VerifyNextHeader authenticates a live announcement against the installed parent.
-// Record import validates the declared profiles before installing the result.
-func (n Round) VerifyNextHeader(h protocol.SignedHeader) error {
-	if h.Header.Instance != n.Image.ConsensusProfile().Instance || h.Header.Height != n.Head.H+1 || h.Header.ParentID != n.Head.BlockID {
-		return errors.Join(ErrInvalidSignedHeader, errors.New("header outside current parent"))
+// AuthenticateNextHeader verifies a next-height signature using the installed parent’s role.
+// Record import checks the profiles committed through Open against the schedule.
+func (n Round) AuthenticateNextHeader(h protocol.SignedHeader) error {
+	if h.Header.NetworkID != n.Image.ConsensusProfile().Instance || h.Header.Height == 0 || h.Header.Height != n.Head.H+1 {
+		return errors.Join(ErrInvalidSignedHeader, errors.New("header outside current network or height"))
 	}
 	if err := protocol.VerifySignature(n.SignaturePolicy(), protocol.ResultSigning, &h.Header, h.Signature, n.Native.ValidatorKey); err != nil {
 		return errors.Join(ErrInvalidSignedHeader, err)
@@ -35,10 +35,10 @@ func (n Round) VerifyNextHeader(h protocol.SignedHeader) error {
 
 // HeaderConflict authenticates a second, distinct header at the same height
 // against the validator key and protocol profile selected by installed history.
-// The profile claimed inside a conflicting header is part of the signed evidence.
+// A conflicting result need not extend the same parent.
 func HeaderConflict(prior, incoming protocol.SignedHeader, key protocol.KeyRecord, profile common.Hash) (bool, error) {
 	a, b := &prior.Header, &incoming.Header
-	if a.Height != b.Height || a.Instance != b.Instance {
+	if a.Height != b.Height || a.NetworkID != b.NetworkID {
 		return false, ErrInvalidSignedHeader
 	}
 	if err := protocol.VerifySignature(protocol.SignaturePolicyFor(profile), protocol.ResultSigning, b, incoming.Signature, key); err != nil {

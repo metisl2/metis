@@ -231,6 +231,7 @@ impl<'a> ReplayAccumulator<'a> {
     }
 
     fn push_inputs(&mut self, r: &ReplayInputs, inputs: &[u8]) -> Result<u8> {
+        r.verify_body_commitments()?;
         let h = &r.header;
         let height = self
             .manifest
@@ -240,18 +241,16 @@ impl<'a> ReplayAccumulator<'a> {
         ensure!(
             height <= self.manifest.endHeight
                 && h.height == height
-                && h.instance == self.manifest.networkInstanceId.0
-                && h.protocol_profile == self.manifest.sourceProtocolProfileId.0
+                && h.network_id == self.manifest.networkInstanceId.0
+                && r.open.protocol_profile == self.manifest.sourceProtocolProfileId.0
                 && h.parent_id == self.parent.0,
             "record outside manifest history"
         );
         ensure!(
             self.execution_profile
-                .is_none_or(|p| p == h.execution_profile)
-                && r.open.execution_profile == h.execution_profile
-                && r.open.protocol_profile == h.protocol_profile
+                .is_none_or(|p| p == r.open.execution_profile)
                 && r.open.height == height
-                && r.open.instance == h.instance
+                && r.open.instance == h.network_id
                 && r.open.parent.block_id == h.parent_id,
             "record context differs from batch profile or header"
         );
@@ -275,7 +274,7 @@ impl<'a> ReplayAccumulator<'a> {
         auth.update(roots.as_flattened());
         self.auth = auth.finalize();
         self.digest = step.finalize();
-        self.execution_profile = Some(h.execution_profile);
+        self.execution_profile = Some(r.open.execution_profile);
         self.parent = B256::from(
             derive_block_id(HeaderRoot(Hash(h.tree_hash_root().0)), self.domain)
                 .0
@@ -314,17 +313,27 @@ mod tests {
         };
         let mut raw = bytes(&v["framed"]);
         let mut wire = raw.as_slice();
-        let got = read_raw_signatures(&mut wire, 4).unwrap();
+        let got = read_raw_signatures(&mut wire, 2).unwrap();
         assert!(wire.is_empty());
         for (value, expected) in got.iter().zip(v["values"].as_array().unwrap()) {
             assert_eq!(&value[..], bytes(expected));
         }
         for i in 0..raw.len() {
-            assert!(read_raw_signatures(&mut &raw[..i], 4).is_err());
+            assert!(read_raw_signatures(&mut &raw[..i], 2).is_err());
+        }
+        for (obsolete, expected) in [(4, 2), (5, 3)] {
+            let mut old = raw.clone();
+            old[0] = obsolete;
+            assert_eq!(
+                read_raw_signatures(&mut old.as_slice(), expected)
+                    .unwrap_err()
+                    .to_string(),
+                "signature count differs from source obligations"
+            );
         }
         for bad in [0, metis_protocol::MAX_NATIVE_SIGNATURE_BYTES as u32 + 1] {
             raw[1..5].copy_from_slice(&bad.to_le_bytes());
-            assert!(read_raw_signatures(&mut raw.as_slice(), 4).is_err());
+            assert!(read_raw_signatures(&mut raw.as_slice(), 2).is_err());
         }
     }
 }

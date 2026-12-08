@@ -109,19 +109,19 @@ func replayManifest(records [][]byte, settlement common.Hash, domain protocol.Bl
 		}
 		h := r.Header
 		if i == 0 {
-			executionProfile = h.ExecutionProfile
+			executionProfile = r.Open.ExecutionProfile
 			span := uint64(len(records)) - 1
 			if h.Height == 0 || span > math.MaxUint64-h.Height {
 				return BatchManifest{}, errors.New("invalid batch height range")
 			}
 			m = BatchManifest{
-				NetworkInstanceID: h.Instance, SettlementProfileID: settlement, SourceProtocolProfileID: h.ProtocolProfile,
+				NetworkInstanceID: h.NetworkID, SettlementProfileID: settlement, SourceProtocolProfileID: r.Open.ProtocolProfile,
 				DACodecVersion: DevelopmentCodecVersion, StartHeight: h.Height, EndHeight: h.Height + span,
 				ParentBlockID: h.ParentID, LastBlockID: h.ParentID,
 			}
 			m.ReplayMode = RawReplay
 			m.AuthListCommitment = m.initialAuthCommitment()
-			m.ReplayCommitment = crypto.Keccak256Hash(initDomain[:], h.Instance[:], binary.BigEndian.AppendUint64(nil, m.StartHeight), binary.BigEndian.AppendUint64(nil, m.EndHeight), h.ParentID[:])
+			m.ReplayCommitment = crypto.Keccak256Hash(initDomain[:], h.NetworkID[:], binary.BigEndian.AppendUint64(nil, m.StartHeight), binary.BigEndian.AppendUint64(nil, m.EndHeight), h.ParentID[:])
 		}
 		if err := m.appendRecord(r, m.StartHeight+uint64(i), executionProfile, domain); err != nil {
 			return BatchManifest{}, err
@@ -153,10 +153,10 @@ func packManifest(m BatchManifest, segments []byte, records [][]byte) (BatchMani
 // appendRecord advances both commitments after validating the next canonical record.
 func (m *BatchManifest) appendRecord(r *protocol.Record, height uint64, executionProfile common.Hash, domain protocol.BlockIDDomain) error {
 	h := r.Header
-	if h.Height != height || h.ParentID != m.LastBlockID || h.Instance != m.NetworkInstanceID || h.ProtocolProfile != m.SourceProtocolProfileID {
+	if h.Height != height || h.ParentID != m.LastBlockID || h.NetworkID != m.NetworkInstanceID || r.Open.ProtocolProfile != m.SourceProtocolProfileID {
 		return errors.New("discontinuous batch history or profile")
 	}
-	if h.ExecutionProfile != executionProfile {
+	if r.Open.ExecutionProfile != executionProfile {
 		return errors.New("discontinuous batch execution profile")
 	}
 	if err := validateReplayContext(r); err != nil {
@@ -191,9 +191,23 @@ func (i BlobMismatch) Error() string { return fmt.Sprintf("blob %d differs from 
 
 func validateReplayContext(r *protocol.Record) error {
 	h := r.Header
-	if r.Open.ExecutionProfile != h.ExecutionProfile || r.Open.ProtocolProfile != h.ProtocolProfile ||
-		r.Open.Height != h.Height || r.Open.Instance != h.Instance || r.Open.Parent.BlockID != h.ParentID {
+	if r.Open.Height != h.Height || r.Open.Instance != h.NetworkID || r.Open.Parent.BlockID != h.ParentID {
 		return errors.New("record context differs from batch header")
+	}
+	open, err := protocol.HashTreeRoot(&r.Open)
+	if err != nil {
+		return err
+	}
+	selection, err := r.Selection.SelectionID()
+	if err != nil {
+		return err
+	}
+	body, err := r.Body.BodyRoot()
+	if err != nil {
+		return err
+	}
+	if open != r.Body.OpenRoot || selection != r.Body.SelectionRoot || body != h.BodyRoot {
+		return errors.New("record differs from committed Open, Selection or body")
 	}
 	return nil
 }

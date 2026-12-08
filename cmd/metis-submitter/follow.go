@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/spf13/cobra"
 
 	"github.com/metisl2/metis/da"
@@ -31,8 +32,9 @@ func (s commitSource) read(ctx context.Context, height uint64) (protocol.Head, [
 		return protocol.Head{}, nil, err
 	}
 	var entry struct {
-		Head   protocol.Head
-		Record []byte
+		Head            protocol.Head
+		Record          []byte
+		ExecutionHeader *types.Header
 	}
 	if err = json.Unmarshal(b, &entry); err != nil {
 		return protocol.Head{}, nil, err
@@ -49,7 +51,14 @@ func (s commitSource) read(ctx context.Context, height uint64) (protocol.Head, [
 		if err != nil {
 			return protocol.Head{}, nil, err
 		}
-		expected := protocol.Head{H: r.Header.Height, E: r.Header.ExecutionHeight, Time: r.Header.Time, BlockID: common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root), s.domain)), ConsensusRoot: r.Header.ConsensusRoot, ExecutionHash: r.Header.ExecutionHash, ExecutionRoot: r.Header.ExecutionRoot}
+		el := entry.ExecutionHeader
+		if el == nil {
+			return protocol.Head{}, nil, fmt.Errorf("%w: committed execution header", errNotAvailable)
+		}
+		if el.Number == nil || !el.Number.IsUint64() || el.Hash() != r.Header.ExecutionHash {
+			return protocol.Head{}, nil, errors.New("invalid committed execution header")
+		}
+		expected := protocol.Head{H: r.Header.Height, E: el.Number.Uint64(), Time: r.Header.Time, BlockID: common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root), s.domain)), ConsensusRoot: r.Header.ConsensusRoot, ExecutionHash: r.Header.ExecutionHash, ExecutionRoot: el.Root}
 		if entry.Head != expected {
 			return protocol.Head{}, nil, errors.New("record differs from installed source commit")
 		}

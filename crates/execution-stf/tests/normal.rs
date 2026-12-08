@@ -33,7 +33,7 @@ fn encode_raw_list(items: &[&[u8]]) -> Vec<u8> {
 #[test]
 fn signed_normals() -> Result<()> {
     for (sample, height, public) in [
-        ("wallet-interval", 10, "normal-public.json"),
+        ("wallet-interval", 9, "normal-public.json"),
         ("full-block-interval", 4, "public.json"),
         ("state-block-interval", 4, "public.json"),
     ] {
@@ -74,7 +74,7 @@ fn check(sample: &str, height: u64, public: &str) -> Result<()> {
     };
     let witness = read(&format!("{height}.witness.rlp"))?;
     let native = metis_protocol::native::NativeParent::open(
-        metis_protocol::NetworkInstanceID(metis_protocol::Hash(r.header.instance)),
+        metis_protocol::NetworkInstanceID(metis_protocol::Hash(r.header.network_id)),
         metis_protocol::Hash(parent.header.consensus_root),
         &witness,
     )?;
@@ -120,7 +120,7 @@ fn check(sample: &str, height: u64, public: &str) -> Result<()> {
     };
     let joint = || replay::ReplayContext {
         outbox_domain: None,
-        instance: r.header.instance.into(),
+        instance: r.header.network_id.into(),
         chain_id: 761001,
         execution_genesis: 0,
         upgrades: [0, 0],
@@ -132,16 +132,49 @@ fn check(sample: &str, height: u64, public: &str) -> Result<()> {
         da_price: r.body.da_gas_price,
     };
     let record = read(&format!("{height}.ssz"))?;
-    let verify =
-        |raw: &[u8]| replay::verify(&parent.head(), joint(), raw, &witness, &header, &requests);
+    let verify = |raw: &[u8]| {
+        replay::verify(
+            &parent.head(r.open.parent.e, r.open.parent.execution_root),
+            joint(),
+            raw,
+            &witness,
+            &header,
+            &requests,
+        )
+    };
     if sample == "wallet-interval" {
         use ssz::Encode;
+        let el: alloy_consensus::Header = decode_exact(&header)?;
+        let mut wrong_number = el.clone();
+        wrong_number.number += 1;
+        let mut wrong_root = el;
+        wrong_root.state_root = B256::ZERO;
+        for (bad, reason) in [
+            (wrong_number, "execution height mismatch"),
+            (wrong_root, "execution root mismatch"),
+        ] {
+            let mut authenticated = context();
+            authenticated.execution_hash = bad.hash_slow();
+            assert_eq!(
+                normal::execute(authenticated, &encode(&bad), &txs, &witness)
+                    .unwrap_err()
+                    .to_string(),
+                reason
+            );
+        }
         let mut stale = joint();
         stale.origin_storage_root = Some(B256::ZERO);
         assert_eq!(
-            replay::verify(&parent.head(), stale, &record, &witness, &header, &requests)
-                .unwrap_err()
-                .to_string(),
+            replay::verify(
+                &parent.head(r.open.parent.e, r.open.parent.execution_root),
+                stale,
+                &record,
+                &witness,
+                &header,
+                &requests
+            )
+            .unwrap_err()
+            .to_string(),
             "L1Origin differs from authenticated parent mirror"
         );
         let mut wrong = ReplayRecord::from_ssz_bytes(&record).unwrap();
@@ -175,7 +208,10 @@ fn check(sample: &str, height: u64, public: &str) -> Result<()> {
         (result.execution_gas, result.state_gas),
         (expected.execution_gas, expected.state_gas)
     );
-    assert_eq!(result.post_root, B256::from(r.header.execution_root));
+    assert_eq!(
+        result.post_root,
+        alloy_rlp::decode_exact::<alloy_consensus::Header>(&header)?.state_root
+    );
     assert_eq!(
         normal::execute(context(), &header, &txs[..1], &witness)
             .unwrap_err()
@@ -283,7 +319,7 @@ fn check_key_reveal_evidence(
     check_key_reveal_openings(
         range,
         record,
-        r.header.instance,
+        r.header.network_id,
         last.sequence,
         witness,
         true,
@@ -321,8 +357,8 @@ fn check_key_reveal_classifier(r: &ReplayRecord, input: Input, witness: &[u8]) -
         serde_json::from_value(profile["SystemAddresses"]["L2RequestHub"].clone())?;
     let apply = |record: &ReplayRecord| {
         NativeParent::open(
-            NetworkInstanceID(Hash(r.header.instance)),
-            Hash(r.header.parent_root),
+            NetworkInstanceID(Hash(r.header.network_id)),
+            Hash(r.open.parent.consensus_root),
             witness,
         )?
         .apply(record, &[], hub.0.0, None, None)
@@ -442,7 +478,7 @@ fn request_histories() -> Result<()> {
                 check_key_reveal_openings(
                     &mut range,
                     &record,
-                    r.header.instance,
+                    r.header.network_id,
                     input.key_reveals[0].sequence,
                     &witness,
                     false,
@@ -551,7 +587,7 @@ fn request_histories() -> Result<()> {
                     pre_root: interval.public.environment.pre_root,
                     genesis_number: execution_genesis,
                     parent_hash: r.open.parent.execution_hash.into(),
-                    execution_profile: r.header.execution_profile.into(),
+                    execution_profile: r.open.execution_profile.into(),
                 };
                 let environment = &interval.public.environment;
                 assert_eq!(
@@ -670,7 +706,7 @@ fn maximum_recovery_settlement() -> Result<()> {
                     (Bytes::new(), vec![])
                 };
                 if final_batch {
-                    assert_eq!((h, signed.header.kind, record.len()), (6, 3, 1_066_546));
+                    assert_eq!((h, signed.header.kind, record.len()), (6, 3, 1_059_776));
                 }
                 range.advance(&record, &witness, &header, &requests, &[], None)?;
                 Ok(())

@@ -295,6 +295,8 @@ func TestIndependentHistory(t *testing.T) {
 				{"unattributable reveal bytes", func(r *protocol.Record) { r.OriginalInput[0] ^= 1 }},
 				{"auction Open differs from frozen parent or development profile", func(r *protocol.Record) { r.Open.Parent.BlockID[0] ^= 1 }},
 				{protocol.ResultSigning.String() + ": invalid signature values", func(r *protocol.Record) { r.Signature = bytes.Clone(r.Signature); r.Signature[64] ^= 1 }},
+				{"selection differs from winner or deadline", func(r *protocol.Record) { r.Selection.WinningBid[0] ^= 1 }},
+				{protocol.ResultSigning.String() + ": invalid signature values", func(r *protocol.Record) { r.Signature, r.Winner.Signature = r.Winner.Signature, r.Signature }},
 				{"missing timely delivery judgment", func(r *protocol.Record) { r.OriginalInput = nil }},
 			} {
 				r, err := protocol.DecodeRecord(raw)
@@ -339,6 +341,15 @@ func TestIndependentHistory(t *testing.T) {
 		checkNormalFunds(t, replica, h)
 		if export != "" {
 			base := filepath.Join(export, new(big.Int).SetUint64(h).String())
+			if h == 1 {
+				header, err := rlp.EncodeToBytes(producer.CurrentHeader())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = os.WriteFile(base+".header.rlp", header, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err = os.WriteFile(base+".ssz", raw, 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -430,7 +441,20 @@ func inspectInstall(t *testing.T, img *genesis.Image, dir, stage string, height 
 		t.Fatal(err)
 	}
 	id := protocol.DeriveBlockID(protocol.HeaderRoot(headerRoot), protocol.BlockIDDomain(img.ConsensusProfile().BlockDomain))
-	next := protocol.Head{H: h.Height, E: h.ExecutionHeight, Time: h.Time, BlockID: common.Hash(id), ConsensusRoot: h.ConsensusRoot, ExecutionHash: h.ExecutionHash, ExecutionRoot: h.ExecutionRoot}
+	e, root := r.Open.Parent.E, r.Open.Parent.ExecutionRoot
+	if h.Kind == uint8(protocol.Normal) {
+		e++
+		if published {
+			root = rawdb.ReadHeader(el, h.ExecutionHash, e).Root
+		} else {
+			value, err := cl.Get([]byte(storage.PendingExecutionRootKey))
+			if err != nil {
+				t.Fatal(err)
+			}
+			root = common.BytesToHash(value)
+		}
+	}
+	next := protocol.Head{H: h.Height, E: e, Time: h.Time, BlockID: common.Hash(id), ConsensusRoot: h.ConsensusRoot, ExecutionHash: h.ExecutionHash, ExecutionRoot: root}
 	if next.H != height {
 		t.Fatalf("wrong durable height %d", next.H)
 	}
@@ -718,12 +742,12 @@ func TestInterruptedCommit(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if sig, err := s.SignResult(t.Context(), &r.Header, materials); err != nil || !bytes.Equal(sig, r.Signature) {
+				if sig, err := s.SignResult(t.Context(), &r.Header, r.Open.ProtocolProfile, materials); err != nil || !bytes.Equal(sig, r.Signature) {
 					t.Fatalf("retransmit original signature: %v", err)
 				}
 				conflict := r.Header
 				conflict.Time++
-				if _, err = s.SignResult(t.Context(), &conflict, materials); err == nil || err.Error() != "conflicting durable signing intent" {
+				if _, err = s.SignResult(t.Context(), &conflict, r.Open.ProtocolProfile, materials); err == nil || err.Error() != "conflicting durable signing intent" {
 					t.Fatalf("second result for same height: %v", err)
 				}
 				if err = n.Import(t.Context(), sealed); err != nil {

@@ -19,7 +19,7 @@ import (
 
 // Each Direct bidder owns one bounded worker. Linearize complete receptions before
 // signature validation; join all workers before freezing the receipt set.
-func collectDirect(ctx context.Context, clock Clock, s *rolesigner.Signer, offers []Offer, r *protocol.Record) ([]protocol.SignedBid, error) {
+func collectDirect(ctx context.Context, clock Clock, s *rolesigner.Signer, offers []Offer, r *protocol.AuctionRecord) ([]protocol.SignedBid, error) {
 	o := r.Open
 	entries, err := s.BidReceipts(o)
 	if err != nil {
@@ -74,7 +74,7 @@ func (n *Auction) BuildPoolBid(ctx context.Context, clock Clock, s *rolesigner.S
 	if err := protocol.VerifySignature(n.SignaturePolicy(), protocol.OpenSigning, &o, sig, n.Native.ValidatorKey); err != nil {
 		return zero, err
 	}
-	r := protocol.Record{Open: o, OpenSignature: sig}
+	r := protocol.AuctionRecord{Open: o, OpenSignature: sig}
 	// Resume the durable quote even if the transaction pool was lost.
 	var highest uint64
 	found := false
@@ -90,13 +90,13 @@ func (n *Auction) BuildPoolBid(ctx context.Context, clock Clock, s *rolesigner.S
 	return n.buildFreshPoolBid(ctx, clock, s, p, &r, index, prices)
 }
 
-func (n *Auction) poolBid(ctx context.Context, clock Clock, s *rolesigner.Signer, r *protocol.Record, index uint64, input protocol.Input) (protocol.SignedBid, error) {
+func (n *Auction) poolBid(ctx context.Context, clock Clock, s *rolesigner.Signer, r *protocol.AuctionRecord, index uint64, input protocol.Input) (protocol.SignedBid, error) {
 	if err := n.SignBid(ctx, clock, s, r, index, input); err != nil {
 		return protocol.SignedBid{}, err
 	}
 	return r.Winner, nil
 }
-func (n *Auction) buildFreshPoolBid(ctx context.Context, clock Clock, s *rolesigner.Signer, p TransactionSource, r *protocol.Record, index uint64, prices PoolBidPrices) (protocol.SignedBid, error) {
+func (n *Auction) buildFreshPoolBid(ctx context.Context, clock Clock, s *rolesigner.Signer, p TransactionSource, r *protocol.AuctionRecord, index uint64, prices PoolBidPrices) (protocol.SignedBid, error) {
 	var zero protocol.SignedBid
 	o := r.Open
 	if err := n.ValidateOpen(o); err != nil {
@@ -169,7 +169,7 @@ func envelopeSender(signer types.Signer, raw []byte) (common.Address, error) {
 	return types.Sender(signer, &tx)
 }
 
-func (n *Auction) SelectedInput(s *rolesigner.Signer, r *protocol.Record, plan []byte, index uint64) ([]byte, error) {
+func (n *Auction) SelectedInput(s *rolesigner.Signer, r *protocol.AuctionRecord, plan []byte, index uint64) ([]byte, error) {
 	if n.Halted {
 		return nil, ErrSafetyHalt
 	}
@@ -183,10 +183,10 @@ func (n *Auction) SelectedInput(s *rolesigner.Signer, r *protocol.Record, plan [
 	if r.Winner.Bid.SequencerIndex != index {
 		return nil, errors.New("not the selected sequencer")
 	}
-	if _, err := n.DecisionBody(r); err != nil {
+	if err := n.authenticateDelivery(r); err != nil {
 		return nil, err
 	}
-	if _, _, err := n.RevealWindow(r); err != nil {
+	if _, _, err := n.RevealWindow(&r.Record); err != nil {
 		return nil, err
 	}
 	bid, raw, err := s.Intent(r.Open.Height, protocol.BidSigning, r.Open.Attempt, r.Winner.Bid.Amount)

@@ -25,9 +25,9 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
-// H11's unsigned candidate straddles the first blob boundary in a Raw batch.
+// H13's unsigned candidate straddles the first blob boundary in a Raw batch.
 func TestTwoBlobOpening(t *testing.T) {
-	const first, last = 7, 11
+	const first, last = 12, 13
 	records := capacityRecords(t, first, last)
 	profile, err := jsonfile.Read[struct{ BlockIDDomain common.Hash }]("../genesis/profile.json")
 	if err != nil {
@@ -63,7 +63,7 @@ func TestTwoBlobOpening(t *testing.T) {
 	}
 	manifest, blobs, err := packManifest(base, segments, records)
 	if err != nil || len(blobs) != 2 || crossHeight != last {
-		t.Fatalf("expected H11 to cross the blob boundary: %d, %d, %v", crossHeight, len(blobs), err)
+		t.Fatalf("expected H%d to cross the blob boundary: %d, %d, %v", last, crossHeight, len(blobs), err)
 	}
 	id, err := manifest.ID()
 	if err != nil {

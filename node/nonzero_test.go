@@ -80,8 +80,8 @@ func checkNonzeroLifecycle(t *testing.T, img *genesis.Image, network string) {
 	for _, kind := range []protocol.CommitResult{protocol.Normal, protocol.NoReveal} {
 		o := consensus.Offer{Index: 1, Signer: s, Input: workload(t, n)}
 		if kind == protocol.NoReveal {
-			o.Deliver = func(ctx context.Context, sel protocol.Selection, _ protocol.DecisionRecovery) (consensus.Delivery, error) {
-				return consensus.Delivery{WindowClosed: true}, clock.WaitUntil(ctx, sel.RevealDeadline)
+			o.Deliver = func(ctx context.Context, sel protocol.SignedSelection, _ protocol.DecisionRecovery) (consensus.Delivery, error) {
+				return consensus.Delivery{WindowClosed: true}, clock.WaitUntil(ctx, sel.Selection.RevealDeadline)
 			}
 		}
 		raw, err := n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{o})

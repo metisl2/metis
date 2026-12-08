@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethdb"
 
 	"github.com/metisl2/metis/genesis"
@@ -12,15 +13,16 @@ import (
 )
 
 type Records struct {
-	head        protocol.Head
-	image       *genesis.Image
-	historyBase *protocol.Head
-	cl          ethdb.KeyValueReader
-	anchorRoot  common.Hash
+	headerByHash func(common.Hash) *types.Header
+	head         protocol.Head
+	image        *genesis.Image
+	historyBase  *protocol.Head
+	cl           ethdb.KeyValueReader
+	anchorRoot   common.Hash
 }
 
-func NewRecords(head protocol.Head, image *genesis.Image, base *protocol.Head, cl ethdb.KeyValueReader, anchorRoot common.Hash) Records {
-	return Records{head, image, base, cl, anchorRoot}
+func NewRecords(head protocol.Head, image *genesis.Image, base *protocol.Head, cl ethdb.KeyValueReader, anchorRoot common.Hash, headerByHash func(common.Hash) *types.Header) Records {
+	return Records{headerByHash, head, image, base, cl, anchorRoot}
 }
 func (r Records) Head() protocol.Head { return r.head }
 
@@ -102,7 +104,11 @@ func (n Records) HeadAt(h protocol.ResultHeader) (protocol.Head, error) {
 	if err != nil {
 		return protocol.Head{}, err
 	}
-	return protocol.Head{H: h.Height, E: h.ExecutionHeight, Time: h.Time, BlockID: id, ConsensusRoot: h.ConsensusRoot, ExecutionHash: h.ExecutionHash, ExecutionRoot: h.ExecutionRoot}, nil
+	el := n.headerByHash(h.ExecutionHash)
+	if el == nil || el.Number == nil || !el.Number.IsUint64() || el.Hash() != h.ExecutionHash {
+		return protocol.Head{}, storage.ErrInstalledHeaderUnavailable
+	}
+	return protocol.Head{H: h.Height, E: el.Number.Uint64(), Time: h.Time, BlockID: id, ConsensusRoot: h.ConsensusRoot, ExecutionHash: h.ExecutionHash, ExecutionRoot: el.Root}, nil
 }
 
 func (n Records) GenesisHead() protocol.Head {

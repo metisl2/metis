@@ -156,11 +156,11 @@ func TestNativeSignaturePolicyVector(t *testing.T) {
 func TestReconstructedRecordLimit(t *testing.T) {
 	record := ReplayRecord{OriginalInput: make([]byte, 1<<20)}
 	signature := make(NativeSignature, MaxNativeSignatureBytes)
-	sigs := []NativeSignature{signature, signature, signature, signature}
+	sigs := []NativeSignature{signature, signature}
 	if _, err := record.WithSignatures(sigs); err != nil {
 		t.Fatal(err)
 	}
-	for _, invalid := range [][]NativeSignature{sigs[:3], append(sigs, signature)} {
+	for _, invalid := range [][]NativeSignature{sigs[:1], append(sigs, signature)} {
 		if _, err := record.WithSignatures(invalid); err == nil {
 			t.Fatal("accepted incorrect signature count")
 		}

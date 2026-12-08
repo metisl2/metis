@@ -489,7 +489,11 @@ func TestActiveObjectsAtInstalledParent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := protocol.PublicAuction{Open: r.Open, OpenSignature: r.OpenSignature, Plan: plan}
+	openDigest, err := protocol.SigningDigest(protocol.OpenSigning, &r.Open)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := protocol.PublicAuction{Open: r.Open, OpenSignature: alternateValidatorSignature(t, openDigest), Plan: plan}
 	cache := func() p2p.AuctionRef {
 		t.Helper()
 		ref, err := p2p.AuctionReference(&a)
@@ -502,12 +506,16 @@ func TestActiveObjectsAtInstalledParent(t *testing.T) {
 		return ref
 	}
 	open := cache()
-	openDigest, err := protocol.SigningDigest(protocol.OpenSigning, &a.Open)
+	openDigest, err = protocol.SigningDigest(protocol.OpenSigning, &a.Open)
 	if err != nil {
 		t.Fatal(err)
 	}
 	a.OpenSignature = alternateValidatorSignature(t, openDigest)
-	a.Selection, a.SelectionSignature = r.Selection, r.SelectionSignature
+	selDigest, err := protocol.SigningDigest(protocol.SelectionSigning, &r.Selection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Selection, a.SelectionSignature = r.Selection, alternateValidatorSignature(t, selDigest)
 	a.Winner = &r.Winner
 	selected := cache()
 	// A late observer can receive the recovery snapshot as its first message.

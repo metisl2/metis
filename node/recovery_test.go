@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/rlp"
+
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/protocol"
@@ -45,7 +47,7 @@ func TestInterruptedRecovery(t *testing.T) {
 		}()
 		clock := testClock(n.Head().Time)
 		outage := errors.New("delivery unavailable")
-		disconnected := func(context.Context, protocol.Selection, protocol.DecisionRecovery) (consensus.Delivery, error) {
+		disconnected := func(context.Context, protocol.SignedSelection, protocol.DecisionRecovery) (consensus.Delivery, error) {
 			return consensus.Delivery{}, outage
 		}
 		offer := consensus.Offer{Index: 1, Signer: s, Input: protocol.Input{BidGwei: 20}, Deliver: disconnected}
@@ -222,11 +224,11 @@ func TestSuccessiveRecoveryRounds(t *testing.T) {
 	offer := consensus.Offer{Index: 1, Signer: s, Input: protocol.Input{BidGwei: 10}}
 	outage := errors.New("service interruption")
 	var rounds []uint64
-	var original protocol.Selection
-	offer.Deliver = func(_ context.Context, selected protocol.Selection, d protocol.DecisionRecovery) (consensus.Delivery, error) {
+	var original protocol.SignedSelection
+	offer.Deliver = func(_ context.Context, selected protocol.SignedSelection, d protocol.DecisionRecovery) (consensus.Delivery, error) {
 		if len(rounds) == 0 {
 			original = selected
-		} else if selected != original {
+		} else if selected.Selection != original.Selection || !bytes.Equal(selected.Signature, original.Signature) {
 			t.Fatal("recovery changed the selected bid or original deadline")
 		}
 		rounds = append(rounds, d.DecisionRecoveryRound)
@@ -261,7 +263,7 @@ func TestSuccessiveRecoveryRounds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Body.Recovery.DecisionRecoveryRound != 2 || r.Open.Attempt != 1 || r.Selection != original || r.Header.Kind != uint8(protocol.Normal) {
+	if r.Body.Recovery.DecisionRecoveryRound != 2 || r.Open.Attempt != 1 || r.Selection != original.Selection || r.Header.Kind != uint8(protocol.Normal) {
 		t.Fatal("replaced selected attempt or result kind")
 	}
 	clock += 50
@@ -273,6 +275,19 @@ func TestSuccessiveRecoveryRounds(t *testing.T) {
 		t.Fatal(err)
 	}
 	if path := os.Getenv("METIS_MIXED_HISTORY"); path != "" {
+		header, err := rlp.EncodeToBytes(n.CurrentHeader())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, witness, err := n.Export(r.Header.Height)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, bytes := range map[string][]byte{"round-2-normal.witness.rlp": witness, "round-2-normal.header.rlp": header} {
+			if err := os.WriteFile(filepath.Join(path, name), bytes, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if err := os.WriteFile(filepath.Join(path, "round-2-normal.ssz"), data, 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -343,7 +358,7 @@ func TestBidDeadlineAndAttemptRestart(t *testing.T) {
 	var oldBid protocol.SignedBid
 	afterSelection := true
 	delayed := consensus.Offer{Index: 1, Submit: func(ctx context.Context, o protocol.Open, sig protocol.NativeSignature) (protocol.SignedBid, error) {
-		r := protocol.Record{Open: o, OpenSignature: sig}
+		r := protocol.AuctionRecord{Open: o, OpenSignature: sig}
 		if err := n.auction().SignBid(ctx, &clock, s, &r, 1, protocol.Input{BidGwei: 20}); err != nil {
 			t.Fatal(err)
 		}

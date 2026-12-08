@@ -23,7 +23,7 @@ func receiptKey(b protocol.SignedBid) bidReceiptKey {
 	return bidReceiptKey{b.Bid, b.Descriptor, string(b.Signature)}
 }
 
-func (n *Auction) collectBids(ctx context.Context, clock Clock, s *rolesigner.Signer, offers []Offer, r *protocol.Record, services map[bidReceiptKey]*Offer) ([]protocol.SignedBid, error) {
+func (n *Auction) collectBids(ctx context.Context, clock Clock, s *rolesigner.Signer, offers []Offer, r *protocol.AuctionRecord, services map[bidReceiptKey]*Offer) ([]protocol.SignedBid, error) {
 	o := r.Open
 	entries, err := s.BidReceipts(o)
 	if err != nil {
@@ -62,7 +62,7 @@ func (n *Auction) collectBids(ctx context.Context, clock Clock, s *rolesigner.Si
 }
 
 // A bidder's source or execution failure leaves other members eligible.
-func (n *Auction) collectProposal(ctx context.Context, clock Clock, s *rolesigner.Signer, offer Offer, r *protocol.Record, exhausted map[uint64]bool) (protocol.SignedBid, bool, error) {
+func (n *Auction) collectProposal(ctx context.Context, clock Clock, s *rolesigner.Signer, offer Offer, r *protocol.AuctionRecord, exhausted map[uint64]bool) (protocol.SignedBid, bool, error) {
 	if _, known := n.Native.Members[offer.Index]; !known || exhausted[offer.Index] {
 		return protocol.SignedBid{}, false, nil
 	}
@@ -82,7 +82,7 @@ func (n *Auction) collectProposal(ctx context.Context, clock Clock, s *rolesigne
 	return entry, ok, ctx.Err()
 }
 
-func (n *Auction) proposal(ctx context.Context, clock Clock, offer Offer, r *protocol.Record) (protocol.SignedBid, bool, error) {
+func (n *Auction) proposal(ctx context.Context, clock Clock, offer Offer, r *protocol.AuctionRecord) (protocol.SignedBid, bool, error) {
 	if offer.Submit != nil {
 		entry, err := offer.Submit(ctx, r.Open, r.OpenSignature)
 		return entry, entry.Bid.SequencerIndex == offer.Index, err
@@ -95,7 +95,7 @@ func (n *Auction) proposal(ctx context.Context, clock Clock, offer Offer, r *pro
 	if !eligible {
 		return protocol.SignedBid{}, false, nil
 	}
-	trial := protocol.Record{Open: r.Open, OpenSignature: r.OpenSignature}
+	trial := protocol.AuctionRecord{Open: r.Open, OpenSignature: r.OpenSignature}
 	if err := n.SignBid(ctx, clock, offer.Signer, &trial, offer.Index, offer.Input); err != nil {
 		return protocol.SignedBid{}, false, err
 	}

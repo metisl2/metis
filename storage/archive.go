@@ -67,6 +67,7 @@ func ReadReplayBundle(root *os.Root, height uint64) (ReplayBundle, error) {
 }
 
 const CommonHeadKey = "common-head"
+const PendingExecutionRootKey = "pending-execution-root"
 const PendingRecordKey = "pending"
 
 const observedHeaderKey = "observed-next-header"
@@ -104,7 +105,10 @@ func PendingRecord(db ethdb.KeyValueReader) ([]byte, error) {
 	return readOptional(db, []byte(PendingRecordKey))
 }
 
-func PrepareRecord(db ethdb.KeyValueStore, rows ethdb.Batch, record []byte) error {
+func PrepareRecord(db ethdb.KeyValueStore, rows ethdb.Batch, record []byte, executionRoot common.Hash) error {
+	if err := rows.Put([]byte(PendingExecutionRootKey), executionRoot[:]); err != nil {
+		return err
+	}
 	if err := rows.Put([]byte(PendingRecordKey), record); err != nil {
 		return err
 	}
@@ -126,6 +130,9 @@ func PublishHead(db ethdb.KeyValueStore, rows ethdb.Batch, head []byte, h uint64
 		return err
 	}
 	if err := rows.Put(CommitKey(h), id[:]); err != nil {
+		return err
+	}
+	if err := rows.Delete([]byte(PendingExecutionRootKey)); err != nil {
 		return err
 	}
 	if err := rows.Delete([]byte(PendingRecordKey)); err != nil {

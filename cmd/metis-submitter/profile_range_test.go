@@ -10,7 +10,9 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/rlp"
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
@@ -25,7 +27,7 @@ func TestDeferredProfileSettlementVector(t *testing.T) {
 	var history struct {
 		Genesis     genesis.Commitments
 		HubUpgrades genesis.HubSchedule
-		Steps       []struct{ Record hexutil.Bytes }
+		Steps       []struct{ Record, Header hexutil.Bytes }
 	}
 	f, err := os.Open("spec/testvectors/requests/TestDeferredHubUpgrades.json.gz")
 	if err != nil {
@@ -97,8 +99,12 @@ func TestDeferredProfileSettlementVector(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		var el types.Header
+		if err := rlp.DecodeBytes(history.Steps[end-1].Header, &el); err != nil || el.Hash() != rec.Header.ExecutionHash {
+			t.Fatal("execution header mismatch", err)
+		}
 		h := rec.Header
-		parent = protocol.Head{H: end, E: h.ExecutionHeight, Time: h.Time, BlockID: p.Manifest.LastBlockID, ConsensusRoot: h.ConsensusRoot, ExecutionRoot: h.ExecutionRoot, ExecutionHash: h.ExecutionHash}
+		parent = protocol.Head{H: end, E: el.Number.Uint64(), Time: h.Time, BlockID: p.Manifest.LastBlockID, ConsensusRoot: h.ConsensusRoot, ExecutionRoot: el.Root, ExecutionHash: h.ExecutionHash}
 		raw, err := p.Manifest.ABIEncode()
 		if err != nil {
 			t.Fatal(err)

@@ -96,7 +96,7 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pos := da.Position{Network: protocol.NetworkInstanceID(r.Header.Instance), Settlement: common.HexToHash("0x02"), Batch: batch}
+	pos := da.Position{Network: protocol.NetworkInstanceID(r.Header.NetworkID), Settlement: common.HexToHash("0x02"), Batch: batch}
 	precompile := vm.PrecompiledContractsCancun[common.BytesToAddress([]byte{0x0a})]
 	count := common.BigToHash(new(big.Int).SetUint64(params.BlobTxFieldElementsPerBlob))
 	modulus := common.BigToHash(fr.Modulus())
@@ -177,7 +177,7 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 		Network, Settlement, Batch, BlockDomain common.Hash
 		Manifest, ReframedManifest              da.BatchManifest
 		Openings                                [][3]common.Hash
-	}{r.Header.Instance, pos.Settlement, pos.Batch, f.n.profile.BlockDomain, manifest, alternate, openings}, "", "  ")
+	}{r.Header.NetworkID, pos.Settlement, pos.Batch, f.n.profile.BlockDomain, manifest, alternate, openings}, "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,14 +200,12 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 // The SSZ fixed section includes offsets and the round-zero recovery union.
 func TestRecordSizeEnvelope(t *testing.T) {
 	const signatureBytes = 3309
-	const base = 1171 + 4*(4+signatureBytes)
+	const base = 1027 + 2*(4+signatureBytes)
 	const signedNotice = 6*32 + 5*8 + 2 + 4 + signatureBytes
 	for _, kind := range []protocol.CommitResult{protocol.Normal, protocol.NoReveal, protocol.InvalidPayload} {
 		for _, round := range []uint64{0, 1} {
 			r := protocol.Record{Header: protocol.ResultHeader{Kind: uint8(kind)}}
-			r.OpenSignature = make([]byte, signatureBytes)
 			r.Winner.Signature = make([]byte, signatureBytes)
-			r.SelectionSignature = make([]byte, signatureBytes)
 			r.Signature = make([]byte, signatureBytes)
 			if kind != protocol.NoReveal {
 				r.OriginalInput = make([]byte, consensus.MaxCandidateBytes)
@@ -329,7 +327,7 @@ func TestMaximumRecoveryRecords(t *testing.T) {
 		}
 		deliver := winner.Deliver
 		outage := errors.New("delivery interrupted")
-		winner.Deliver = func(context.Context, protocol.Selection, protocol.DecisionRecovery) (consensus.Delivery, error) {
+		winner.Deliver = func(context.Context, protocol.SignedSelection, protocol.DecisionRecovery) (consensus.Delivery, error) {
 			return consensus.Delivery{}, outage
 		}
 		offers = append(offers, winner)
@@ -340,7 +338,7 @@ func TestMaximumRecoveryRecords(t *testing.T) {
 		f.clock += 10
 		offers[len(offers)-1].Deliver = deliver
 		if kind == protocol.NoReveal {
-			offers[len(offers)-1].Deliver = func(ctx context.Context, _ protocol.Selection, d protocol.DecisionRecovery) (consensus.Delivery, error) {
+			offers[len(offers)-1].Deliver = func(ctx context.Context, _ protocol.SignedSelection, d protocol.DecisionRecovery) (consensus.Delivery, error) {
 				return consensus.Delivery{WindowClosed: true}, f.clock.WaitUntil(ctx, d.ActualRecoveryNotice.Notice.RevealDeadline)
 			}
 		}
@@ -353,12 +351,12 @@ func TestMaximumRecoveryRecords(t *testing.T) {
 			t.Fatal(err)
 		}
 		checkFullAuctionReceipts(t, f, r)
-		want := 1066546
+		want := 1059776
 		if kind == protocol.Normal {
-			want = 17970 + len(original)
+			want = 11200 + len(original)
 		}
 		if kind == protocol.NoReveal {
-			want = 17970
+			want = 11200
 		}
 		if len(raw) != want || r.Header.Kind != uint8(kind) || r.Body.Recovery.DecisionRecoveryRound != 1 {
 			t.Fatalf("kind %d: len %d round %d", kind, len(raw), r.Body.Recovery.DecisionRecoveryRound)
@@ -425,7 +423,7 @@ func malformedResourceOffer(f *requestHistory, evidence []byte) consensus.Offer 
 		b := protocol.Bid{SequencerKeyID: f.n.native.Members[1].Key.ID(protocol.NetworkInstanceID(o.Instance)), AuctionID: id, SequencerIndex: 1, Amount: 2, Payload: protocol.PayloadCommitment(protocol.Hash(id), d, nil)}
 		sig, err := f.seq.SignBid(ctx, &o, &b, evidence, &f.clock)
 		return protocol.SignedBid{Bid: b, Signature: sig, Descriptor: d}, err
-	}, Deliver: func(context.Context, protocol.Selection, protocol.DecisionRecovery) (consensus.Delivery, error) {
+	}, Deliver: func(context.Context, protocol.SignedSelection, protocol.DecisionRecovery) (consensus.Delivery, error) {
 		return consensus.Delivery{OriginalInput: evidence}, nil
 	}}
 }
@@ -449,7 +447,8 @@ func TestSettlementBlobCapacity(t *testing.T) {
 	for range warmup {
 		nextTail := (encoded + emptyRecordBytes) % da.BlobCapacity
 		if nextTail > 3*da.BlobCapacity/4 {
-			data := make([]byte, da.BlobCapacity/2)
+			// Cross one full carrier while leaving the same half-blob tail for collection.
+			data := make([]byte, da.BlobCapacity+da.BlobCapacity/2)
 			rules := f.n.config.Rules(new(big.Int).SetUint64(f.n.head.E+1), true, f.n.head.Time+1)
 			gas, err := core.FloorDataGas(rules, to, &to, common.U2560, data, nil)
 			if err != nil {

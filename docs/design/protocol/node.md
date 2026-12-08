@@ -143,7 +143,7 @@ Locking down Go/geth/Pebble v2 version, DB format, initialization/platform/param
 
 | Category | Long-term recoverable facts |
 | --- | --- |
-| Consensus | Original signatures: Open/winning Bid/Selection/Final RecoveryNotice/Results/Liability bytes, parent-child roots, role time sources and Profiles, records of signing responsibilities and security responsibilities; pending Bid replacements/receiver barriers and recovery round materials are retained per responsibilities |
+| Consensus | Final records retain Open and Selection preimages and the original winning Bid, final RecoveryNotice (when present) and Result signatures. Participants retain original signed Open and Selection objects, signing liabilities, delivery barriers, Bid replacements and recovery materials in their local journals. Conflict evidence preserves the signed observations and any conflicting signed final record. |
 | EVM/DA | Real Transactions/Receipt/Withdrawal/EIP-7685 Original Text, System Trace, Actual Fees, DA Binding and Verification Input |
 | L1 Source | Fixed L1Anchor/Plan and replaceable Ethereum Finality/Header/Fork/successor verification materials, trusted starting points; original true Blob, Manifest, Publication/Accepted/Verifier, along with reconstructed data from History Registry and FinalityTracker, are archived separately. |
 | Bridge | Actual regular transactions: Envelope/MPT/IMT/RootIdentity authentication evidence, historical Caller/Factory/real target results, Outbox/encrypted tree and last Epoch, permanent consumption/RefundEntitlement, regular refunds and paid amounts, receipt preparation/decommissioning |

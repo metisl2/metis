@@ -34,7 +34,8 @@ func TestPublicAuctionConflict(t *testing.T) {
 	img := testgenesis.Approved(t)
 	source := installed(t, t.TempDir(), img)
 	defer func() { _ = source.Close() }()
-	v, s := validatorSigner(t, t.TempDir(), 1), sequencerSigner(t, t.TempDir(), 2)
+	sequencerDir := t.TempDir()
+	v, s := validatorSigner(t, t.TempDir(), 1), sequencerSigner(t, sequencerDir, 2)
 	defer func() { _ = v.Close(); _ = s.Close() }()
 	var open, selected protocol.PublicAuction
 	source.OnPublicAuction = func(a protocol.PublicAuction) {
@@ -95,13 +96,25 @@ func TestPublicAuctionConflict(t *testing.T) {
 			t.Fatal("stale signed auction accepted or halted", err)
 		}
 	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = sequencerSigner(t, sequencerDir, 2)
+	var restored bool
+	if err := s.CheckResultAuthorization(r, false, func(saved *protocol.DeliveryAuthorization) error {
+		restored = saved.Open.Open == selected.Open && bytes.Equal(saved.Open.Signature, selected.OpenSignature) &&
+			saved.Selected.Selection == selected.Selection && bytes.Equal(saved.Selected.Signature, selected.SelectionSignature)
+		return nil
+	}); err != nil || !restored {
+		t.Fatalf("winner's original signed Open and Selection after restart: %v", err)
+	}
 	t.Run("winner circuit", func(t *testing.T) {
 		for _, conflict := range []string{"selection", "old notice"} {
 			t.Run(conflict, func(t *testing.T) {
 				dir := t.TempDir()
 				n := installed(t, dir, img)
 				receive := func(a protocol.PublicAuction) error {
-					packet := *r
+					packet := protocol.AuctionRecord{Record: *r, OpenSignature: a.OpenSignature}
 					packet.Selection, packet.SelectionSignature, packet.Body.Recovery = a.Selection, a.SelectionSignature, a.Recovery
 					_, err := n.SelectedInput(s, &packet, a.Plan, r.Winner.Bid.SequencerIndex)
 					return err
@@ -220,7 +233,7 @@ func TestPublicAuctionConflict(t *testing.T) {
 				switch route {
 				case "private notice":
 					signer, observed = s, nil
-					packet := *r
+					packet := protocol.AuctionRecord{Record: *r, OpenSignature: selected.OpenSignature, SelectionSignature: selected.SelectionSignature}
 					packet.Body.Recovery = notice(2, later+10).Recovery
 					if _, err := n.SelectedInput(s, &packet, first.Plan, r.Winner.Bid.SequencerIndex); err != nil {
 						t.Fatal(err)

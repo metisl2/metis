@@ -313,7 +313,11 @@ func (n *Node) rewindPendingPathState(ctx context.Context, data []byte) error {
 	if durableRoot == n.head.ExecutionRoot {
 		return nil
 	}
-	if record.Open.Parent != n.head || record.Header.ExecutionRoot != durableRoot {
+	expected, err := n.cl.Get([]byte(storage.PendingExecutionRootKey))
+	if err != nil {
+		return err
+	}
+	if record.Open.Parent != n.head || !bytes.Equal(expected, durableRoot[:]) {
 		return errors.New("path state ahead of recoverable common head")
 	}
 	if err := storage.WaitPathHistory(ctx, n.trie); err != nil {
@@ -404,7 +408,7 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 		return err
 	}
 	plan := r.Open.PublicationPlan
-	if err := n.prepareRecord(data, plan); err != nil {
+	if err := n.prepareRecord(data, plan, next.head.ExecutionRoot); err != nil {
 		return err
 	}
 	if n.afterSync != nil {
@@ -418,11 +422,11 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 	if err = n.publish(next, plan, data); err != nil {
 		return err
 	}
-	telemetry.From(ctx).InstalledHead(ctx, &r.Header, n.source.parentRoot != previousPublication)
+	telemetry.From(ctx).InstalledHead(ctx, &r.Header, next.head.E, n.source.parentRoot != previousPublication)
 	return nil
 }
 
-func (n *Node) prepareRecord(data []byte, plan common.Hash) error {
+func (n *Node) prepareRecord(data []byte, plan, executionRoot common.Hash) error {
 	rows := n.cl.NewBatch()
 	defer rows.Close()
 	if plan != n.source.parentRoot {
@@ -446,7 +450,7 @@ func (n *Node) prepareRecord(data []byte, plan common.Hash) error {
 		}
 	}
 	// The exact proof must survive the WAL before either chain is installed.
-	return storage.PrepareRecord(n.cl, rows, data)
+	return storage.PrepareRecord(n.cl, rows, data, executionRoot)
 }
 
 func (n *Node) installExecution(next transition) error {
@@ -812,7 +816,7 @@ func (v *History) Records() chainview.Records {
 	if v.historyBase != nil {
 		base = &v.historyBase.Head
 	}
-	return chainview.NewRecords(v.head, v.image, base, v.cl, v.profile.AnchorRoot)
+	return chainview.NewRecords(v.head, v.image, base, v.cl, v.profile.AnchorRoot, v.GetHeaderByHash)
 }
 
 func (n *Node) verifyReplayEndpoint(next transition, expected *protocol.Head, outbox *protocol.OutboxCheckpoint) error {

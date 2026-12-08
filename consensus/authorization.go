@@ -35,11 +35,14 @@ func (n Round) verifyPublicAuction(a *protocol.PublicAuction, parent []byte) err
 		}
 		return nil
 	}
-	r := protocol.Record{Open: o, Winner: *a.Winner, Selection: a.Selection, SelectionSignature: a.SelectionSignature, Body: protocol.ResultBody{Recovery: a.Recovery}}
+	r := protocol.Record{Open: o, Winner: *a.Winner, Selection: a.Selection, Body: protocol.ResultBody{Recovery: a.Recovery}}
 	if err = n.validateWinner(&r); err != nil {
 		return err
 	}
 	if err = n.VerifySelection(&r); err != nil {
+		return err
+	}
+	if err = protocol.VerifySignature(n.SignaturePolicy(), protocol.SelectionSigning, &r.Selection, a.SelectionSignature, n.Native.ValidatorKey); err != nil {
 		return err
 	}
 	_, _, err = n.RevealWindow(&r)
@@ -90,11 +93,11 @@ func conflictingAuctions(a, b *protocol.PublicAuction) bool {
 }
 
 // CheckAuctionResult is called after independent witness replay authenticated
-// the final record and the caller authenticated any public observation. A result in an older round conflicts with a later signed
-// Notice even when both carry the very same Selection.
+// the final record and the caller authenticated any public observation. A result
+// in an older round conflicts with a later signed notice for the same Selection.
 func (n *Auction) CheckAuctionResult(r *protocol.Record, signer *rolesigner.Signer, observed *protocol.PublicAuction) error {
 	if observed != nil {
-		result := r.PublicAuction(nil)
+		result := protocol.PublicAuction{Open: r.Open, Winner: &r.Winner, Selection: r.Selection, Recovery: r.Body.Recovery}
 		if conflictingAuctions(observed, &result) || observed.Recovery.DecisionRecoveryRound > result.Recovery.DecisionRecoveryRound {
 			raw, err := protocol.MarshalSSZ(&struct {
 				Observed protocol.PublicAuction
@@ -149,8 +152,8 @@ func (n *Auction) checkWindow(prior, current *protocol.DeliveryAuthorization) er
 
 // AcceptWindow records an authenticated selection and recovery notice before
 // delivery. Later rounds supersede earlier ones for the same selection.
-func (n *Auction) AcceptWindow(s *rolesigner.Signer, r *protocol.Record) error {
-	current := protocol.DeliveryAuthorization{Selected: r.SignedSelection(), Recovery: r.Body.Recovery}
+func (n *Auction) AcceptWindow(s *rolesigner.Signer, r *protocol.AuctionRecord) error {
+	current := protocol.DeliveryAuthorization{Open: protocol.SignedOpen{Open: r.Open, Signature: r.OpenSignature}, Selected: r.SignedSelection(), Recovery: r.Body.Recovery}
 	highest, err := s.RememberAuthorization(r.Open.Height, &current, n.checkWindow)
 	if err != nil {
 		return err
@@ -162,3 +165,14 @@ func (n *Auction) AcceptWindow(s *rolesigner.Signer, r *protocol.Record) error {
 }
 
 var ErrSupersededDelivery = errors.New("superseded delivery authorization")
+
+func (n Round) authenticateDelivery(r *protocol.AuctionRecord) error {
+	if err := protocol.VerifySignature(n.SignaturePolicy(), protocol.OpenSigning, &r.Open, r.OpenSignature, n.Native.ValidatorKey); err != nil {
+		return err
+	}
+	if err := protocol.VerifySignature(n.SignaturePolicy(), protocol.SelectionSigning, &r.Selection, r.SelectionSignature, n.Native.ValidatorKey); err != nil {
+		return err
+	}
+	_, err := n.DecisionBody(&r.Record)
+	return err
+}

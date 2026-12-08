@@ -117,11 +117,11 @@ func (n *History) PrepareStateRotation(ctx context.Context, trust chainsnapshot.
 		installedBackend: &backend,
 		frozen:           n.image.FrozenExecution(), verified: make(map[common.Hash]l1source.Anchor),
 	}
-	if err := execution.InstallPathState(db, n.el, td, snapshot.Header.ExecutionRoot, snapshot.Accounts); err != nil {
-		return nil, err
-	}
 	h, err := job.snapshot.Base.Accepted(n.image, trust)
 	if err != nil {
+		return nil, err
+	}
+	if err := execution.InstallPathState(db, n.el, td, h.ExecutionRoot, snapshot.Accounts); err != nil {
 		return nil, err
 	}
 	base, err := job.working.authenticateSnapshot(&job.snapshot.Base, trust, h, false)

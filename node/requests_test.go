@@ -47,19 +47,19 @@ import (
 )
 
 type requestStep struct {
-	AuthStatementRoots    []common.Hash                  `json:",omitempty"`
-	Interval              *execution.TransactionInterval `json:",omitempty"`
-	RequiredNode          *common.Hash                   `json:",omitempty"`
-	Witness               hexutil.Bytes                  `json:",omitempty"`
-	ReleaseCode           []hexutil.Bytes                `json:",omitempty"`
-	RetiredOpenSignature  hexutil.Bytes                  `json:",omitempty"`
-	RetiredBidSignature   hexutil.Bytes                  `json:",omitempty"`
-	FalseKeyRevealPenalty hexutil.Bytes                  `json:",omitempty"`
-	Record, Header        hexutil.Bytes
-	Requests              []hexutil.Bytes
-	Withdrawals           types.Withdrawals
-	AccessList            hexutil.Bytes   `json:",omitempty"`
-	Receipts              []hexutil.Bytes `json:",omitempty"`
+	AuthStatementRoots     []common.Hash                  `json:",omitempty"`
+	Interval               *execution.TransactionInterval `json:",omitempty"`
+	RequiredNode           *common.Hash                   `json:",omitempty"`
+	Witness                hexutil.Bytes                  `json:",omitempty"`
+	ReleaseCode            []hexutil.Bytes                `json:",omitempty"`
+	RetiredResultSignature hexutil.Bytes                  `json:",omitempty"`
+	RetiredBidSignature    hexutil.Bytes                  `json:",omitempty"`
+	FalseKeyRevealPenalty  hexutil.Bytes                  `json:",omitempty"`
+	Record, Header         hexutil.Bytes
+	Requests               []hexutil.Bytes
+	Withdrawals            types.Withdrawals
+	AccessList             hexutil.Bytes   `json:",omitempty"`
+	Receipts               []hexutil.Bytes `json:",omitempty"`
 }
 type requestHistory struct {
 	steps           []requestStep
@@ -478,6 +478,21 @@ func TestDeferredHubUpgrades(t *testing.T) {
 		if err := base.VerifyHeader(f.replica.image, head); err != nil {
 			t.Fatal(err)
 		}
+		wrongHead := head
+		wrongHead.BlockID[0] ^= 1
+		if err := base.VerifyHeader(img, wrongHead); err == nil {
+			t.Fatal("snapshot accepted wrong BlockID")
+		}
+		foreign := base
+		foreign.Header.NetworkID[0] ^= 1
+		root, err := protocol.HashTreeRoot(&foreign.Header)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wrongHead.BlockID = common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root), protocol.BlockIDDomain(img.ConsensusProfile().BlockDomain)))
+		if err := foreign.VerifyHeader(img, wrongHead); err == nil {
+			t.Fatal("snapshot accepted foreign network")
+		}
 		base.CaptureNative(*f.replica.native)
 		rebuilt, err := base.NativeState(img, f.replica.source.parentRoot, head.ConsensusRoot, protocol.OutboxCheckpoint{})
 		if err != nil || rebuilt.ConsumedSequence != f.replica.native.ConsumedSequence {
@@ -546,15 +561,17 @@ func TestDeferredHubUpgrades(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stale.OpenSignature = protocol.NativeSignature(sig)
+	if err := protocol.VerifySignature(f.n.round().SignaturePolicy(), protocol.OpenSigning, &stale.Open, sig, f.val.Key()); err != nil {
+		t.Fatal(err)
+	}
 	if err := f.n.round().Admit(&stale); err == nil || err.Error() != "auction Open differs from frozen parent or development profile" || f.n.Head() != prior {
 		t.Fatalf("stale re-signed profile at activation: %v", err)
 	}
 	queued := probe(1)
 	for range 2 {
 		f.clock += 12
-		f.block(consensus.Offer{Index: 2, Signer: f.other, Input: protocol.Input{BidGwei: 1}, Deliver: func(ctx context.Context, s protocol.Selection, _ protocol.DecisionRecovery) (consensus.Delivery, error) {
-			return consensus.Delivery{WindowClosed: true}, f.clock.WaitUntil(ctx, s.RevealDeadline)
+		f.block(consensus.Offer{Index: 2, Signer: f.other, Input: protocol.Input{BidGwei: 1}, Deliver: func(ctx context.Context, s protocol.SignedSelection, _ protocol.DecisionRecovery) (consensus.Delivery, error) {
+			return consensus.Delivery{WindowClosed: true}, f.clock.WaitUntil(ctx, s.Selection.RevealDeadline)
 		}})
 		checkBacklog()
 		checkSnapshot()
@@ -998,7 +1015,15 @@ func TestOperatorRotation(t *testing.T) {
 	if err := verifier.Import(t.Context(), f.steps[1].Record); err != nil {
 		t.Fatal(err)
 	}
-	step.RetiredOpenSignature = checkRetiredSignature(t, verifier, r2, protocol.OpenSigning, &r2.Open, &r2.OpenSignature, oldValidator)
+	plan, err := verifier.PublicPlan(r2.Open.PublicationPlan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := protocol.PublicAuction{Open: r2.Open, Plan: plan, OpenSignature: auctionTestSignature(t, oldValidator, protocol.OpenSigning, &r2.Open)}
+	if err := verifier.VerifyPublicAuction(&stale); !errors.Is(err, protocol.ErrInvalidSignatureValues) {
+		t.Fatalf("accepted live Open signed by retired validator: %v", err)
+	}
+	step.RetiredResultSignature = checkRetiredSignature(t, verifier, r2, protocol.ResultSigning, &r2.Header, &r2.Signature, oldValidator)
 	step.RetiredBidSignature = checkRetiredSignature(t, verifier, r2, protocol.BidSigning, &r2.Winner.Bid, &r2.Winner.Signature, oldOperator)
 	if err := verifier.Import(t.Context(), step.Record); err != nil || verifier.Head() != f.n.Head() {
 		t.Fatal("current keys after rejection", err)
@@ -1506,7 +1531,7 @@ func (f *requestHistory) committedCandidate(index uint64, signer *rolesigner.Sig
 		sig, err := signer.SignBid(f.t.Context(), &o, &b, raw, &f.clock)
 		return protocol.SignedBid{Bid: b, Signature: sig, Descriptor: d}, err
 	}
-	offer.Deliver = func(context.Context, protocol.Selection, protocol.DecisionRecovery) (consensus.Delivery, error) {
+	offer.Deliver = func(context.Context, protocol.SignedSelection, protocol.DecisionRecovery) (consensus.Delivery, error) {
 		return consensus.Delivery{OriginalInput: raw}, nil
 	}
 	return offer
@@ -1518,8 +1543,8 @@ func (f *requestHistory) outcome(kind protocol.CommitResult, index uint64, signe
 	offer := consensus.Offer{Index: index, Signer: signer, Input: protocol.Input{BidGwei: 1, Transactions: txs}}
 	switch kind {
 	case protocol.NoReveal:
-		offer.Deliver = func(ctx context.Context, s protocol.Selection, _ protocol.DecisionRecovery) (consensus.Delivery, error) {
-			return consensus.Delivery{WindowClosed: true}, f.clock.WaitUntil(ctx, s.RevealDeadline)
+		offer.Deliver = func(ctx context.Context, s protocol.SignedSelection, _ protocol.DecisionRecovery) (consensus.Delivery, error) {
+			return consensus.Delivery{WindowClosed: true}, f.clock.WaitUntil(ctx, s.Selection.RevealDeadline)
 		}
 	case protocol.InvalidPayload:
 		raw := []byte{0xff}
@@ -1984,8 +2009,6 @@ func checkFalseKeyRevealPenalty(t *testing.T, verifier *Node, step *requestStep)
 	r.Body.Predicate = consensus.InvalidKeyReveal
 	r.Body.ExecutionHash = parent.ExecutionHash
 	r.Header.Kind = uint8(protocol.InvalidPayload)
-	r.Header.ExecutionHeight = parent.E
-	r.Header.ExecutionRoot = parent.ExecutionRoot
 	r.Header.ExecutionHash = parent.ExecutionHash
 	r.Header.ConsensusRoot = common.Hash(native.Tree.Root())
 	r.Header.BodyRoot, err = r.Body.BodyRoot()

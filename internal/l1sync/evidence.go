@@ -475,7 +475,7 @@ type authenticatedPublication struct {
 }
 
 func verifyPublicationRanges(image *genesis.Image, event abi.Event, r route, ranges []publicationRange, carriers map[l1Event]authenticatedPublication, target checkpoint.VerifiedAccepted, id common.Hash) ([]BatchPublication, error) {
-	gen := chainview.NewRecords(protocol.Head{}, image, nil, nil, common.Hash{}).GenesisHead()
+	gen := chainview.NewRecords(protocol.Head{}, image, nil, nil, common.Hash{}, nil).GenesisHead()
 	gen.Time = 0
 	parent := checkpoint.VerifiedAccepted{Head: gen}
 	var result []BatchPublication

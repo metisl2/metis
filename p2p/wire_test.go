@@ -15,7 +15,7 @@ const fixtureSignatureBytes = 3309
 func maximumSelectionPacket() SelectionPacket {
 	signature := make(protocol.NativeSignature, fixtureSignatureBytes)
 	rec := protocol.Record{
-		OpenSignature: signature, Winner: protocol.SignedBid{Signature: signature}, SelectionSignature: signature, Signature: signature,
+		Winner: protocol.SignedBid{Signature: signature}, Signature: signature,
 		Selection: protocol.Selection{SignedTime: 1},
 		Body: protocol.ResultBody{Recovery: protocol.DecisionRecovery{
 			DecisionRecoveryRound: 1,
@@ -25,7 +25,7 @@ func maximumSelectionPacket() SelectionPacket {
 			},
 		}},
 	}
-	return SelectionPacket{Record: rec, Plan: make([]byte, 1024)}
+	return SelectionPacket{Record: protocol.AuctionRecord{Record: rec, OpenSignature: signature, SelectionSignature: signature}, Plan: make([]byte, 1024)}
 }
 
 func TestMaximumAuctionFrames(t *testing.T) {

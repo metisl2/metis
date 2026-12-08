@@ -120,9 +120,7 @@ func (n Round) Admit(r *protocol.Record) error {
 	if err != nil {
 		return err
 	}
-	if err = protocol.VerifySignature(n.SignaturePolicy(), protocol.OpenSigning, &r.Open, r.OpenSignature, n.Native.ValidatorKey); err != nil {
-		return err
-	}
+
 	return n.validateWinner(r)
 }
 
@@ -177,7 +175,7 @@ func (n Round) VerifySelection(r *protocol.Record) error {
 	if selected != r.Selection {
 		return errors.New("selection differs from winner or deadline")
 	}
-	return protocol.VerifySignature(n.SignaturePolicy(), protocol.SelectionSigning, &selected, r.SelectionSignature, n.Native.ValidatorKey)
+	return nil
 }
 
 func (n Round) DecisionBody(r *protocol.Record) (protocol.ResultBody, error) {
@@ -291,11 +289,11 @@ func (n Round) Finalize(r *protocol.Record, native state.BidState, c *execution.
 	if err != nil {
 		return protocol.ResultHeader{}, err
 	}
-	e, executionRoot, hash := n.Head.E, n.Head.ExecutionRoot, n.Head.ExecutionHash
+	hash := n.Head.ExecutionHash
 	if protocol.CommitResult(r.Header.Kind) == protocol.Normal {
-		e, executionRoot, hash = c.Block.NumberU64(), c.Block.Root(), c.Block.Hash()
+		hash = c.Block.Hash()
 	}
-	return protocol.ResultHeader{Instance: n.Image.ConsensusProfile().Instance, ProtocolProfile: r.Open.ProtocolProfile, ExecutionProfile: r.Open.ExecutionProfile, Kind: r.Header.Kind, Height: r.Open.Height, Slot: r.Open.Height, ExecutionHeight: e, Time: now, ParentID: n.Head.BlockID, ParentRoot: n.Head.ConsensusRoot, ConsensusRoot: common.Hash(native.Tree.Root()), ExecutionRoot: executionRoot, ExecutionHash: hash, BodyRoot: bodyRoot}, nil
+	return protocol.ResultHeader{NetworkID: n.Image.ConsensusProfile().Instance, Kind: r.Header.Kind, Height: r.Open.Height, Time: now, ParentID: n.Head.BlockID, ConsensusRoot: common.Hash(native.Tree.Root()), ExecutionHash: hash, BodyRoot: bodyRoot}, nil
 }
 
 func Better(a, b protocol.SignedBid) bool {

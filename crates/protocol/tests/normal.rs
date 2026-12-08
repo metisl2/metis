@@ -35,13 +35,9 @@ fn signed_normal_vector() {
         );
     }
     assert_eq!(record.header.parent_id, parent.block_id);
-    assert_eq!(record.header.parent_root, parent.consensus_root);
+
     assert_eq!(
-        (
-            record.header.kind,
-            record.header.height,
-            record.header.execution_height
-        ),
+        (record.header.kind, record.header.height, parent.e + 1),
         (1, 1, 1)
     );
     let manifest: serde_json::Value =
@@ -53,19 +49,7 @@ fn signed_normal_vector() {
     assert_eq!(record.winner.bid.sequencer_index, 1);
     for (tag, root, sig, signer) in [
         (
-            b"METIS_OPEN_SIGN".as_slice(),
-            record.open.tree_hash_root(),
-            &record.open_signature,
-            &validator,
-        ),
-        (
-            b"METIS_SELECTION_SIGN",
-            record.selection.tree_hash_root(),
-            &record.selection_signature,
-            &validator,
-        ),
-        (
-            b"METIS_BLOCK_SIGN",
+            b"METIS_BLOCK_SIGN".as_slice(),
             record.header.tree_hash_root(),
             &record.signature,
             &validator,
@@ -117,7 +101,7 @@ fn signed_normal_vector() {
         record.header.execution_hash,
         record.winner.bid.execution_hash
     );
-    // Parent BlockID carried by the second signed Open in the accepted history.
+    // The second signed Result and its Open reference the first BlockID.
     let mut domain = [0; 32];
     domain[..14].copy_from_slice(b"METIS_BLOCK_ID");
     let id = metis_protocol::derive_block_id(
@@ -130,12 +114,13 @@ fn signed_normal_vector() {
     assert_eq!(history.read("1.ssz").unwrap().as_slice(), bytes.as_slice());
     let second = ReplayRecord::from_ssz_bytes(&history.read("2.ssz").unwrap()).unwrap();
     signing::signature(
-        b"METIS_OPEN_SIGN",
-        second.open.tree_hash_root().0,
-        &second.open_signature,
+        b"METIS_BLOCK_SIGN",
+        second.header.tree_hash_root().0,
+        &second.signature,
         &validator,
     );
     assert_eq!(second.open.height, 2);
+    assert_eq!(id.0.0, second.header.parent_id);
     assert_eq!(id.0.0, second.open.parent.block_id);
 }
 #[test]

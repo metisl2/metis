@@ -243,7 +243,7 @@ func Auction(ctx context.Context, height, attempt uint64) {
 	Log(ctx, slog.LevelDebug, "auction opened", "height", height, "attempt", attempt)
 }
 
-func (n *Node) InstalledHead(ctx context.Context, h *protocol.ResultHeader, updated bool) {
+func (n *Node) InstalledHead(ctx context.Context, h *protocol.ResultHeader, e uint64, updated bool) {
 	if n == nil {
 		return
 	}
@@ -258,5 +258,5 @@ func (n *Node) InstalledHead(ctx context.Context, h *protocol.ResultHeader, upda
 		n.Publications.WithLabelValues(mode).Inc()
 	}
 	n.RecoveryRound.DeleteLabelValues()
-	Log(ctx, slog.LevelInfo, "head installed", "height", h.Height, "slot", h.Slot, "execution_height", h.ExecutionHeight, "kind", kind)
+	Log(ctx, slog.LevelInfo, "head installed", "height", h.Height, "slot", h.Height, "execution_height", e, "kind", kind)
 }

@@ -62,3 +62,48 @@ fn keccak256_vectors() {
         );
     }
 }
+
+#[test]
+fn result_header_vector() {
+    use metis_protocol::normal::Header;
+    use ssz::Encode;
+    use tree_hash::TreeHash;
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("../../../spec/testvectors/result-header.json")).unwrap();
+    let h = Header {
+        network_id: [1; 32],
+        kind: 2,
+        height: 3,
+        time: 6,
+        parent_id: [7; 32],
+        consensus_root: [9; 32],
+        execution_hash: [11; 32],
+        body_root: [12; 32],
+    };
+    let wire = h.as_ssz_bytes();
+    assert_eq!(wire.len(), 177);
+    assert_eq!(hex::encode(wire), v["ssz"]);
+    let root = HeaderRoot(Hash(h.tree_hash_root().0));
+    assert_eq!(hex::encode(root.0.0), v["header_root"]);
+    let domain = |tag: &[u8]| {
+        let mut bytes = [0; 32];
+        bytes[..tag.len()].copy_from_slice(tag);
+        Hash(bytes)
+    };
+    assert_eq!(
+        hex::encode(
+            derive_block_id(root, BlockIDDomain(domain(b"METIS_BLOCK_ID")))
+                .0
+                .0
+        ),
+        v["block_id"]
+    );
+    assert_eq!(
+        hex::encode(
+            derive_sign_digest(root, BlockSigningDomain(domain(b"METIS_BLOCK_SIGN")))
+                .0
+                .0
+        ),
+        v["sign_digest"]
+    );
+}

@@ -6,8 +6,8 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 )
 
-// BaseReplaySignatureCount covers Open, winning Bid, Selection and Result.
-const BaseReplaySignatureCount = 4
+// BaseReplaySignatureCount covers the winning Bid and Result.
+const BaseReplaySignatureCount = 2
 
 // AuthStatement is derived in source order from one canonical height.
 type AuthStatement struct {
@@ -31,22 +31,12 @@ func (r *ReplayRecord) AuthStatements(domain BlockIDDomain) ([]AuthStatement, er
 		statement.Digest = DeriveSignDigest(HeaderRoot(root), BlockSigningDomain(objectDomain(p.String())))
 		list = append(list, statement)
 	}
-	openRoot, err := HashTreeRoot(o)
-	if err != nil {
-		return nil, err
-	}
-	add(OpenSigning, 0, o.ValidatorKeyID, Hash(domainID("METIS_OPEN_ID", openRoot[:])), openRoot, 0)
 	b := &r.Winner.Bid
 	root, err := HashTreeRoot(b)
 	if err != nil {
 		return nil, err
 	}
 	add(BidSigning, b.SequencerIndex, b.SequencerKeyID, Hash(domainID("METIS_BID_ID", root[:])), root, 0)
-	root, err = HashTreeRoot(&r.Selection)
-	if err != nil {
-		return nil, err
-	}
-	add(SelectionSigning, 0, o.ValidatorKeyID, Hash(domainID("METIS_SELECTION_ID", root[:])), root, 0)
 	round := r.Body.DecisionRecoveryRound
 	if round != 0 {
 		n, ok := r.Body.ActualRecoveryNotice.Data.(RecoveryNotice)
@@ -72,7 +62,7 @@ func (r *ReplayRecord) AuthStatements(domain BlockIDDomain) ([]AuthStatement, er
 
 // RawSignatures follows AuthStatements, including the winning bid exactly once.
 func (r *Record) RawSignatures() []NativeSignature {
-	signatures := []NativeSignature{r.OpenSignature, r.Winner.Signature, r.SelectionSignature}
+	signatures := []NativeSignature{r.Winner.Signature}
 	if n := r.Body.Recovery.ActualRecoveryNotice; n != nil {
 		signatures = append(signatures, NativeSignature(n.OriginalHeightValidatorSignature))
 	}
@@ -89,9 +79,9 @@ func (r *ReplayRecord) WithSignatures(sigs []NativeSignature) (*Record, error) {
 		return nil, errors.New("incomplete raw signatures")
 	}
 	out := &Record{
-		Open: r.Open, OpenSignature: sigs[0],
-		Winner:    SignedBid{Bid: r.Winner.Bid, Descriptor: r.Winner.Descriptor, Signature: sigs[1]},
-		Selection: r.Selection, SelectionSignature: sigs[2],
+		Open:          r.Open,
+		Winner:        SignedBid{Bid: r.Winner.Bid, Descriptor: r.Winner.Descriptor, Signature: sigs[0]},
+		Selection:     r.Selection,
 		OriginalInput: r.OriginalInput, Header: r.Header, Signature: sigs[len(sigs)-1],
 	}
 	out.Body = ResultBody{OpenRoot: b.OpenRoot, SelectionRoot: b.SelectionRoot, Payload: b.Payload, ExecutionHash: b.ExecutionHash, DAGasPrice: b.DAGasPrice, Predicate: b.Predicate}

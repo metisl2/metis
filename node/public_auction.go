@@ -5,7 +5,7 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
-func (n *Node) publishAuction(r *protocol.Record) {
+func (n *Node) publishAuction(r *protocol.AuctionRecord) {
 	if n.OnPublicAuction == nil {
 		return
 	}

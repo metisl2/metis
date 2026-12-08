@@ -7,7 +7,7 @@ import (
 )
 
 type SelectionPacket struct {
-	Record protocol.Record
+	Record protocol.AuctionRecord
 	Plan   []byte `ssz-max:"1024"`
 }
 

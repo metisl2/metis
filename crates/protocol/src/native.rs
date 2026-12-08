@@ -287,7 +287,7 @@ impl<'a> NativeParent<'a> {
             use ssz::Decode;
             let input = crate::normal::Input::from_ssz_bytes(&r.original_input)
                 .map_err(|_| anyhow::anyhow!("invalid candidate input"))?;
-            let policy = crate::SignaturePolicy::for_profile(r.header.protocol_profile)?;
+            let policy = crate::SignaturePolicy::for_profile(r.open.protocol_profile)?;
             let keys = self.resolve_key_reveals(&input.key_reveals, hub, &policy)?;
             if key_penalty {
                 ensure!(keys.is_none(), "key reveal penalty lacks an invalid reveal");
@@ -311,7 +311,13 @@ impl<'a> NativeParent<'a> {
         let mut withdrawals = vec![];
         let mut deposit_outcomes = vec![];
         if r.header.kind == 1 {
-            withdrawals = self.payments(r.header.execution_height)?;
+            let e = r
+                .open
+                .parent
+                .e
+                .checked_add(1)
+                .context("execution height overflow")?;
+            withdrawals = self.payments(e)?;
             let winner = &mut self.members[index];
             winner.bond.active = winner
                 .bond
@@ -356,8 +362,8 @@ impl<'a> NativeParent<'a> {
                     )?;
                 }
             }
-            self.mature(r.open.execution_time, r.header.execution_height)?;
-            deposit_outcomes = self.consume(&parents, r, hub, requests, &resolved)?;
+            self.mature(r.open.execution_time, e)?;
+            deposit_outcomes = self.consume(&parents, r, e, hub, requests, &resolved)?;
             if let Some(checkpoint) = outbox {
                 commit_outbox(&mut self.frontier, self.network, checkpoint)?;
             }

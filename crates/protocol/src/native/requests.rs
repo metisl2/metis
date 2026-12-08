@@ -83,13 +83,13 @@ impl NativeParent<'_> {
         &mut self,
         parents: &[Member],
         record: &ReplayRecord,
+        e: u64,
         hub: [u8; 20],
         requests: &[HubRequest],
         resolved: &[(HubRequest, crate::KeyRecord)],
     ) -> Result<Vec<(HubRequest, bool)>> {
         let height = record.header.height;
         let time = record.open.execution_time;
-        let e = record.header.execution_height;
         let minimum = self.config.minimum;
         let delay = self.config.delay;
         let mut transferred = BTreeSet::new();

@@ -31,7 +31,7 @@ type interruptDirect struct {
 func (d *interruptDirect) PrepareRecovery(context.Context) error { return nil }
 
 func (d *interruptDirect) Bid(ctx context.Context, o protocol.Open, sig protocol.NativeSignature, receive func(func() (protocol.SignedBid, error)) error) error {
-	r := protocol.Record{Open: o, OpenSignature: sig}
+	r := protocol.AuctionRecord{Open: o, OpenSignature: sig}
 	if err := d.n.auction().SignBid(ctx, d.clock, d.s, &r, 1, protocol.Input{BidGwei: 1}); err != nil {
 		return err
 	}
@@ -139,8 +139,8 @@ func TestResultAndRecoveryShareSigner(t *testing.T) {
 	defer func() { _ = n.Close(); _ = v.Close(); _ = s.Close() }()
 	clock := testClock(n.Head().Time)
 	entered, resume := make(chan struct{}), make(chan struct{})
-	offer := consensus.Offer{Index: 1, Signer: s, Input: protocol.Input{BidGwei: 2}, Deliver: func(ctx context.Context, sel protocol.Selection, _ protocol.DecisionRecovery) (consensus.Delivery, error) {
-		clock = testClock(sel.RevealDeadline)
+	offer := consensus.Offer{Index: 1, Signer: s, Input: protocol.Input{BidGwei: 2}, Deliver: func(ctx context.Context, sel protocol.SignedSelection, _ protocol.DecisionRecovery) (consensus.Delivery, error) {
+		clock = testClock(sel.Selection.RevealDeadline)
 		close(entered)
 		<-resume
 		return consensus.Delivery{WindowClosed: true}, nil
@@ -238,6 +238,10 @@ func TestLoadedAuctionReceipts(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = db.Close() }()
+	initial, err := testgenesis.Approved(t).BidState()
+	if err != nil {
+		t.Fatal(err)
+	}
 	for h := 3; h <= 5; h++ {
 		t.Run(strconv.Itoa(h), func(t *testing.T) {
 			raw, err := os.ReadFile(filepath.Join(dir, "export", strconv.Itoa(h)+".ssz"))
@@ -252,7 +256,7 @@ func TestLoadedAuctionReceipts(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if r.Header.Kind != uint8(protocol.Normal) || r.Body.Recovery.DecisionRecoveryRound != 0 || !bytes.Equal(first, r.OpenSignature[:]) {
+			if r.Header.Kind != uint8(protocol.Normal) || r.Body.Recovery.DecisionRecoveryRound != 0 || protocol.VerifySignature(protocol.SignaturePolicyFor(r.Open.ProtocolProfile), protocol.OpenSigning, &r.Open, first, initial.ValidatorKey) != nil {
 				t.Fatal("expected NORMAL for the first eligible signed Open under load")
 			}
 			receipts, err := storage.BidReceipts(db, r.Open.Height, r.Open.Attempt)

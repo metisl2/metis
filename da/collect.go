@@ -218,13 +218,13 @@ func (b *batchStream) admit(h uint64, raw []byte, domain protocol.BlockIDDomain)
 		return nil, err
 	}
 	if len(b.records) == 0 {
-		b.instance = r.Header.Instance
-		b.profile, b.execution = r.Header.ProtocolProfile, r.Header.ExecutionProfile
+		b.instance = r.Header.NetworkID
+		b.profile, b.execution = r.Open.ProtocolProfile, r.Open.ExecutionProfile
 	}
-	if r.Header.Instance != b.instance {
+	if r.Header.NetworkID != b.instance {
 		return nil, errors.New("source network changed during collection")
 	}
-	if r.Header.ProtocolProfile != b.profile || r.Header.ExecutionProfile != b.execution {
+	if r.Open.ProtocolProfile != b.profile || r.Open.ExecutionProfile != b.execution {
 		return nil, nil
 	}
 	inputs, err := r.ReplayInputs()

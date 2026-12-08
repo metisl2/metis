@@ -115,7 +115,7 @@ impl<'a> SignedWitness<'a> {
                     .map(|time| time.max(record.open.open_time)),
             "invalid frozen execution time"
         );
-        let signed_head = record.head();
+        let mut signed_head = record.head(parent.e, parent.execution_root);
         let hub = profile.addresses["L2RequestHub"].0.0;
         let kind = record.header.kind;
         if kind != 1 {
@@ -137,10 +137,6 @@ impl<'a> SignedWitness<'a> {
             )?;
             // Execute the attributed proposal as NORMAL; only discipline was committed on chain.
             record.header.kind = 1;
-            record.header.execution_height = parent
-                .e
-                .checked_add(1)
-                .context("execution height overflow")?;
         }
         let input = Input::from_ssz_bytes(&record.original_input)
             .map_err(|e| anyhow::anyhow!("input SSZ: {e:?}"))?;
@@ -148,7 +144,7 @@ impl<'a> SignedWitness<'a> {
         ensure!(
             h.timestamp == record.open.execution_time
                 && (kind != 1 || record.header.time >= h.timestamp)
-                && h.number == record.header.execution_height
+                && Some(h.number) == parent.e.checked_add(1)
                 && h.slot_number == Some(record.header.height)
                 && h.beneficiary.0.0 == input.coinbase
                 && h.mix_hash.0 == input.random
@@ -222,6 +218,7 @@ impl<'a> SignedWitness<'a> {
             (candidate_hash.0 == record.winner.bid.execution_hash) == (kind == 1),
             "candidate contradicts signed execution judgment"
         );
+        let number = h.number;
         let result = execute_block(
             Context {
                 outbox_domain: context.outbox_domain,
@@ -243,10 +240,10 @@ impl<'a> SignedWitness<'a> {
             &txs,
             el,
         )?;
-        ensure!(
-            kind != 1 || result.public.post_root.0 == record.header.execution_root,
-            "signed execution root mismatch"
-        );
+        if kind == 1 {
+            signed_head.e = number;
+            signed_head.execution_root = result.public.post_root.0;
+        }
         Ok((signed_head, (kind == 1).then_some(result)))
     }
 }

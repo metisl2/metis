@@ -16,6 +16,10 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/rlp"
+
+	"github.com/metisl2/metis/internal/testarchive"
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/jsonfile"
@@ -56,20 +60,40 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	dir := t.TempDir()
+	testarchive.Extract(t, "spec/testvectors/normal-history.tar.gz", dir, "1.header.rlp")
+	headerBytes, err := os.ReadFile(filepath.Join(dir, "1.header.rlp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var el types.Header
+	if err = rlp.DecodeBytes(headerBytes, &el); err != nil {
+		t.Fatal(err)
+	}
 	h := rec.Header
-	head := protocol.Head{H: 1, E: h.ExecutionHeight, Time: h.Time, BlockID: common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root), domain)), ConsensusRoot: h.ConsensusRoot, ExecutionHash: h.ExecutionHash, ExecutionRoot: h.ExecutionRoot}
-	var contradiction atomic.Bool
+	head := protocol.Head{H: 1, E: el.Number.Uint64(), Time: h.Time, BlockID: common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root), domain)), ConsensusRoot: h.ConsensusRoot, ExecutionHash: h.ExecutionHash, ExecutionRoot: el.Root}
+	var contradiction atomic.Int32
 	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/committed/1" {
 			w.WriteHeader(503)
 			return
 		}
 		entry := struct {
-			Head   protocol.Head
-			Record []byte
-		}{head, raw}
-		if contradiction.Load() {
+			Head            protocol.Head
+			Record          []byte
+			ExecutionHeader *types.Header
+		}{head, raw, &el}
+		switch contradiction.Load() {
+		case 1:
 			entry.Head.E++
+		case 2:
+			entry.Head.ExecutionRoot[0] ^= 1
+		case 3:
+			entry.ExecutionHeader = nil
+		case 4:
+			changed := types.CopyHeader(entry.ExecutionHeader)
+			changed.Root[0] ^= 1
+			entry.ExecutionHeader = changed
 		}
 		_ = json.NewEncoder(w).Encode(entry)
 	}))
@@ -103,9 +127,13 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	if err != nil || p.Manifest.EndHeight != 1 || p.FinalizationStartedAt.Before(p.CollectionStartedAt.Add(50*time.Millisecond)) {
 		t.Fatal("missed independent deadline", p.Manifest.EndHeight, err)
 	}
-	contradiction.Store(true)
-	if _, err := src.next(ctx, 1); err == nil || temporarilyUnavailable(err) {
-		t.Fatal("invalid installed record should stop", err)
+	for i, name := range []string{"wrong execution number", "wrong execution root", "missing execution header", "substituted execution header"} {
+		t.Run(name, func(t *testing.T) {
+			contradiction.Store(int32(i + 1))
+			if _, _, err := src.read(ctx, 1); err == nil || temporarilyUnavailable(err) != (i == 2) {
+				t.Fatal("unexpected committed source error", err)
+			}
+		})
 	}
 }
 

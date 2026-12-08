@@ -86,6 +86,8 @@ func TestRecoverSharedSegment(t *testing.T) {
 	}{
 		{"wrong envelope mode", func(b []byte) []byte { b[sidecar] = ProvenReplay; return b }},
 		{"wrong list commitment", func(b []byte) []byte { b[sidecar+1] ^= 1; return b }},
+		{"obsolete four-signature count", func(b []byte) []byte { b[sidecar+1+common.HashLength] = 4; return b }},
+		{"obsolete five-signature count", func(b []byte) []byte { b[sidecar+1+common.HashLength] = 5; return b }},
 		{"missing obligation", func(b []byte) []byte { b[sidecar+1+common.HashLength]--; return b }},
 		{"truncated signature", func(b []byte) []byte { return b[:len(b)-1] }},
 		{"trailing envelope byte", func(b []byte) []byte { return append(b, 0) }},
@@ -139,6 +141,21 @@ func TestDeadlineAndPreparedRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	settlement, domain := v.Manifest.SettlementProfileID, protocol.BlockIDDomain(v.BlockDomain)
+	for _, tc := range []struct {
+		name   string
+		change func(*protocol.Record)
+	}{
+		{"uncommitted Open profile", func(r *protocol.Record) { r.Open.ProtocolProfile[0] ^= 1 }},
+		{"uncommitted body", func(r *protocol.Record) { r.Body.DAGasPrice++ }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			changed := *r
+			tc.change(&changed)
+			if err := validateReplayContext(&changed); err == nil {
+				t.Fatal("accepted uncommitted record")
+			}
+		})
+	}
 	invalid := *r
 	invalid.Open.Height++
 	body, err := protocol.MarshalSSZ(&invalid)
@@ -616,8 +633,9 @@ func TestCompressedHistorySoftEstimate(t *testing.T) {
 		entries[h.Name] = b
 	}
 	var b batchStream
-	for i := 1; i <= 100; i++ {
-		v := entries[fmt.Sprintf("%d.ssz", i)]
+	// Repeat the archived inputs until their uncompressed size crosses the soft target.
+	for i := 0; b.total <= BlobCapacity*7/8; i++ {
+		v := entries[fmt.Sprintf("%d.ssz", i%100+1)]
 		if len(v) == 0 {
 			t.Fatal(i)
 		}

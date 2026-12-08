@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/metisl2/metis/internal/telemetry"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/storage"
 )
 
 func AdminURL(dir string) (string, error) {
@@ -157,17 +159,27 @@ func (s *service) committed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	head, err := s.node.Records().InstalledHeadAt(height)
+	var el *types.Header
 	var record []byte
 	if err == nil && height != 0 {
 		record, err = s.node.Records().InstalledRecord(height)
+		el = s.node.GetHeaderByHash(head.ExecutionHash)
+		if el == nil {
+			err = storage.ErrInstalledHeaderUnavailable
+		}
 	}
 	s.mu.Unlock()
+	if errors.Is(err, storage.ErrInstalledHeaderUnavailable) {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	_ = json.NewEncoder(w).Encode(struct {
-		Head   protocol.Head
-		Record []byte
-	}{head, record})
+		Head            protocol.Head
+		Record          []byte
+		ExecutionHeader *types.Header
+	}{head, record, el})
 }

@@ -429,7 +429,7 @@ func checkPoolBidRetry(t *testing.T, n *Node, clock consensus.Clock, validator, 
 		t.Fatalf("changed signed bid after pool loss: %v", err)
 	}
 	// A second revision of the same Open supersedes the first on recovery.
-	record := protocol.Record{Open: o, OpenSignature: sig}
+	record := protocol.AuctionRecord{Open: o, OpenSignature: sig}
 	prices.FundedGwei++
 	txs, err := n.Transactions(filled, o, sequencer.Address())
 	if err != nil {

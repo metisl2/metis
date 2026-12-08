@@ -21,8 +21,6 @@ for (let leaves = 256; leaves > 1; leaves /= 2) {
 const parts = [
   Buffer.from([0xa1]),
   Buffer.from([0xb2, 0, 0xc3]),
-  Buffer.from([0xd4, 0xe5]),
-  Buffer.from([0xf6]),
 ];
 const enrolled = genesis.Validator;
 const id = keyID(genesis.Instance, enrolled.Algorithm, raw(enrolled.Key));

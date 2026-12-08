@@ -26,7 +26,12 @@ import (
 func TestRawReplayExpandedBudget(t *testing.T) {
 	const heights = 16
 	sig := make([]byte, 3309)
-	template := protocol.Record{OpenSignature: sig, Winner: protocol.SignedBid{Signature: sig}, SelectionSignature: sig, Signature: sig}
+	template := protocol.Record{Winner: protocol.SignedBid{Signature: sig}, Signature: sig}
+	selection, err := template.Selection.SelectionID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	template.Body.SelectionRoot = selection
 	inputs, err := template.ReplayInputs()
 	if err != nil {
 		t.Fatal(err)
@@ -36,8 +41,8 @@ func TestRawReplayExpandedBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Four-byte outer extent, mode and commitment, then for each height a
-	// signature count, four original signatures and the length-prefixed input.
-	padding := MaxBatchBytes - (4 + 1 + 32) - heights*(1+4*(4+len(sig))+4+base)
+	// signature count, two original signatures and the length-prefixed input.
+	padding := MaxBatchBytes - (4 + 1 + 32) - heights*(1+2*(4+len(sig))+4+base)
 	for _, extra := range []int{0, 1} {
 		t.Run(fmt.Sprint(MaxBatchBytes+extra), func(t *testing.T) {
 			var batch batchStream
@@ -45,6 +50,14 @@ func TestRawReplayExpandedBudget(t *testing.T) {
 				record := template
 				record.Header.Height, record.Open.Height = uint64(i+1), uint64(i+1)
 				record.Header.ParentID, record.Open.Parent.BlockID = batch.previous, batch.previous
+				record.Body.OpenRoot, err = protocol.HashTreeRoot(&record.Open)
+				if err != nil {
+					t.Fatal(err)
+				}
+				record.Header.BodyRoot, err = record.Body.BodyRoot()
+				if err != nil {
+					t.Fatal(err)
+				}
 				size := padding / heights
 				if i == heights-1 {
 					size += padding%heights + extra
@@ -224,7 +237,7 @@ func TestMaximumRecoveryCarriers(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw := vector.Steps[len(vector.Steps)-1].Record
-	if len(raw) != 1066546 {
+	if len(raw) != 1059776 {
 		t.Fatalf("maximum record: %d", len(raw))
 	}
 	profile, err := jsonfile.Read[struct{ BlockIDDomain common.Hash }]("../genesis/profile.json")
@@ -245,8 +258,8 @@ func TestMaximumRecoveryCarriers(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		purposes := []protocol.SigningPurpose{protocol.OpenSigning, protocol.BidSigning, protocol.SelectionSigning}
-		signatures := []protocol.NativeSignature{record.OpenSignature, record.Winner.Signature, record.SelectionSignature}
+		purposes := []protocol.SigningPurpose{protocol.BidSigning}
+		signatures := []protocol.NativeSignature{record.Winner.Signature}
 		if notice := record.Body.Recovery.ActualRecoveryNotice; notice != nil {
 			purposes = append(purposes, protocol.NoticeSigning)
 			signatures = append(signatures, notice.OriginalHeightValidatorSignature)
@@ -341,6 +354,13 @@ func TestRawSignatureWireVector(t *testing.T) {
 	for i := range len(v.Framed) {
 		if _, _, err = consumeRawSignatures(v.Framed[:i]); err == nil {
 			t.Fatalf("accepted a truncated frame at %d", i)
+		}
+	}
+	for _, obsolete := range []byte{4, 5} {
+		raw := bytes.Clone(v.Framed)
+		raw[0] = obsolete
+		if _, _, err := consumeRawSignatures(raw); err == nil || err.Error() != "invalid signature sidecar count" {
+			t.Fatalf("obsolete signature count %d: %v", obsolete, err)
 		}
 	}
 	for _, length := range []uint32{0, protocol.MaxNativeSignatureBytes + 1} {

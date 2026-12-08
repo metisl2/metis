@@ -13,7 +13,7 @@ pub const INVALID_EXECUTION_HASH: u8 = 2;
 pub const INVALID_KEY_REVEAL: u8 = 3;
 
 pub use crate::signature::Signature;
-const BASE_REPLAY_SIGNATURE_COUNT: usize = 4;
+const BASE_REPLAY_SIGNATURE_COUNT: usize = 2;
 pub const MAX_RECORD_BYTES: usize = 2 << 20;
 pub type OriginalBytes = VariableList<u8, U1048576>;
 
@@ -132,18 +132,12 @@ pub struct Body {
 }
 #[derive(Clone, Debug, Decode, Encode, TreeHash)]
 pub struct Header {
-    pub instance: Root,
-    pub protocol_profile: Root,
-    pub execution_profile: Root,
+    pub network_id: Root,
     pub kind: u8,
     pub height: u64,
-    pub slot: u64,
-    pub execution_height: u64,
     pub time: u64,
     pub parent_id: Root,
-    pub parent_root: Root,
     pub consensus_root: Root,
-    pub execution_root: Root,
     pub execution_hash: Root,
     pub body_root: Root,
 }
@@ -156,10 +150,8 @@ pub struct SignedBid {
 #[derive(Debug, Decode, Encode, TreeHash)]
 pub struct ReplayRecord {
     pub open: Open,
-    pub open_signature: Signature,
     pub winner: SignedBid,
     pub selection: Selection,
-    pub selection_signature: Signature,
     pub original_input: OriginalBytes,
     pub body: Body,
     pub header: Header,
@@ -252,6 +244,18 @@ struct AuthStatement {
 }
 
 impl ReplayInputs {
+    pub fn verify_body_commitments(&self) -> anyhow::Result<()> {
+        use anyhow::ensure;
+        use tree_hash::TreeHash;
+        ensure!(
+            self.open.tree_hash_root().0 == self.body.open_root
+                && self.selection.id() == self.body.selection_root
+                && self.body.root().0 == self.header.body_root,
+            "record differs from committed Open, Selection or body"
+        );
+        Ok(())
+    }
+
     /// Attach the original signatures in obligation order for historical STF verification.
     pub fn with_signatures(self, signatures: &[Signature]) -> anyhow::Result<ReplayRecord> {
         use anyhow::{anyhow, ensure};
@@ -267,14 +271,12 @@ impl ReplayInputs {
         use ssz::Encode as _;
         let record = ReplayRecord {
             open: self.open,
-            open_signature: signatures[0].clone(),
             winner: SignedBid {
                 bid: self.winner.bid,
                 descriptor: self.winner.descriptor,
-                signature: signatures[1].clone(),
+                signature: signatures[0].clone(),
             },
             selection: self.selection,
-            selection_signature: signatures[2].clone(),
             original_input: self.original_input,
             body: Body {
                 open_root: body.open_root,
@@ -327,16 +329,6 @@ impl ReplayInputs {
             )
         };
         let key = o.validator_key_id;
-        let open = o.tree_hash_root().0;
-        add(
-            1,
-            b"METIS_OPEN_SIGN",
-            0,
-            key,
-            auction_id_for(b"METIS_OPEN_ID", open),
-            open,
-            0,
-        );
         let bid = &self.winner.bid;
         add(
             2,
@@ -345,15 +337,6 @@ impl ReplayInputs {
             bid.sequencer_key_id,
             bid.id(),
             bid.tree_hash_root().0,
-            0,
-        );
-        add(
-            3,
-            b"METIS_SELECTION_SIGN",
-            0,
-            key,
-            self.selection.id(),
-            self.selection.tree_hash_root().0,
             0,
         );
         let round = self.body.decision_recovery_round;
@@ -437,13 +420,13 @@ impl ReplayRecord {
         }
     }
 
-    pub fn head(&self) -> Head {
+    pub fn head(&self, e: u64, execution_root: Root) -> Head {
         use crate::{BlockIDDomain, Hash, HeaderRoot, derive_block_id};
         use tree_hash::TreeHash;
         let h = &self.header;
         Head {
             h: h.height,
-            e: h.execution_height,
+            e,
             time: h.time,
             block_id: derive_block_id(
                 HeaderRoot(Hash(h.tree_hash_root().0)),
@@ -453,7 +436,7 @@ impl ReplayRecord {
             .0,
             consensus_root: h.consensus_root,
             execution_hash: h.execution_hash,
-            execution_root: h.execution_root,
+            execution_root,
         }
     }
 
@@ -479,24 +462,17 @@ impl ReplayRecord {
             .checked_add(1)
             .context("consensus height overflow")?;
         ensure!(
-            &self.open.parent == parent
-                && h.parent_id == parent.block_id
-                && h.parent_root == parent.consensus_root,
+            &self.open.parent == parent && h.parent_id == parent.block_id,
             "signed parent mismatch"
         );
         ensure!(
-            h.height == height
-                && self.open.height == height
-                && h.slot == height
-                && h.time > parent.time,
+            h.height == height && self.open.height == height && h.time > parent.time,
             "signed height or time mismatch"
         );
         ensure!(
-            h.instance == instance
+            h.network_id == instance
                 && self.open.instance == instance
-                && h.protocol_profile == protocol
                 && self.open.protocol_profile == protocol
-                && h.execution_profile == execution
                 && self.open.execution_profile == execution,
             "signed instance or profile mismatch"
         );
@@ -555,15 +531,13 @@ impl ReplayRecord {
         )?;
         match h.kind {
             1 => ensure!(
-                Some(h.execution_height) == parent.e.checked_add(1)
+                parent.e.checked_add(1).is_some()
                     && body.predicate == 0
                     && self.winner.bid.execution_hash == h.execution_hash,
                 "invalid NORMAL execution anchor"
             ),
             2 | 3 => ensure!(
-                h.execution_height == parent.e
-                    && h.execution_hash == parent.execution_hash
-                    && h.execution_root == parent.execution_root,
+                h.execution_hash == parent.execution_hash,
                 "CL-only execution anchor changed"
             ),
             _ => anyhow::bail!("unsupported result kind"),
@@ -592,12 +566,6 @@ impl ReplayRecord {
             "signed payload mismatch"
         );
         let open_root = self.open.tree_hash_root().0;
-        signed(
-            b"METIS_OPEN_SIGN",
-            open_root,
-            &self.open_signature,
-            validator,
-        )?;
         ensure!(
             body.open_root == open_root,
             "signed Open commitment mismatch"
@@ -620,13 +588,6 @@ impl ReplayRecord {
             bid.tree_hash_root().0,
             &self.winner.signature,
             key,
-        )?;
-        let selection = self.selection.tree_hash_root().0;
-        signed(
-            b"METIS_SELECTION_SIGN",
-            selection,
-            &self.selection_signature,
-            validator,
         )?;
         let selection_id = self.selection.id();
         ensure!(
@@ -766,12 +727,12 @@ mod tests {
                 .unwrap();
         signed.original_input = VariableList::new(vec![0; 1 << 20]).unwrap();
         let signature = Signature::new(vec![0; crate::MAX_NATIVE_SIGNATURE_BYTES]).unwrap();
-        let signatures = vec![signature; 4];
+        let signatures = vec![signature; BASE_REPLAY_SIGNATURE_COUNT];
         assert!(signed.replay_inputs().with_signatures(&signatures).is_ok());
         assert!(
             signed
                 .replay_inputs()
-                .with_signatures(&signatures[..3])
+                .with_signatures(&signatures[..1])
                 .is_err()
         );
         let mut extra = signatures.clone();

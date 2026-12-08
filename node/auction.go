@@ -138,7 +138,7 @@ func (n *Node) BuildPoolBid(ctx context.Context, clock consensus.Clock, s *roles
 	return a.BuildPoolBid(ctx, clock, s, p, o, sig, index, prices)
 }
 
-func (n *Node) SelectedInput(s *rolesigner.Signer, r *protocol.Record, plan []byte, index uint64) ([]byte, error) {
+func (n *Node) SelectedInput(s *rolesigner.Signer, r *protocol.AuctionRecord, plan []byte, index uint64) ([]byte, error) {
 	return n.auction().SelectedInput(s, r, plan, index)
 }
 func (n *Node) Transactions(pool consensus.TransactionSource, o protocol.Open, beneficiary common.Address) ([][]byte, error) {

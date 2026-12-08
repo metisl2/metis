@@ -1,10 +1,13 @@
 package protocol_test
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"os"
 	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/protocol"
 )
@@ -73,5 +76,39 @@ func TestKeccak256(t *testing.T) {
 		if hex.EncodeToString(digest[:]) != v.Digest {
 			t.Errorf("Keccak256(%x) = %x, want %s", input, digest, v.Digest)
 		}
+	}
+}
+
+func TestResultHeaderVector(t *testing.T) {
+	var v struct {
+		SSZ        string
+		HeaderRoot string `json:"header_root"`
+		BlockID    string `json:"block_id"`
+		SignDigest string `json:"sign_digest"`
+	}
+	data, err := os.ReadFile("../spec/testvectors/result-header.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &v); err != nil {
+		t.Fatal(err)
+	}
+	hash := func(i byte) common.Hash { return common.BytesToHash(bytes.Repeat([]byte{i}, 32)) }
+	h := protocol.ResultHeader{NetworkID: hash(1), Kind: 2, Height: 3, Time: 6,
+		ParentID: hash(7), ConsensusRoot: hash(9), ExecutionHash: hash(11), BodyRoot: hash(12)}
+	wire, err := protocol.MarshalSSZ(&h)
+	if err != nil || len(wire) != 177 || hex.EncodeToString(wire) != v.SSZ {
+		t.Fatal("result header encoding", err)
+	}
+	root, err := protocol.HashTreeRoot(&h)
+	if err != nil || hex.EncodeToString(root[:]) != v.HeaderRoot {
+		t.Fatal("result header root", err)
+	}
+	var domain protocol.BlockIDDomain
+	copy(domain[:], "METIS_BLOCK_ID")
+	id := protocol.DeriveBlockID(protocol.HeaderRoot(root), domain)
+	digest, err := protocol.SigningDigest(protocol.ResultSigning, &h)
+	if err != nil || hex.EncodeToString(id[:]) != v.BlockID || hex.EncodeToString(digest[:]) != v.SignDigest {
+		t.Fatal("result digests", err)
 	}
 }

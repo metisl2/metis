@@ -29,7 +29,7 @@ func appendAuthHeight(prior common.Hash, r *protocol.ReplayRecord, domain protoc
 		return common.Hash{}, err
 	}
 	input := binary.BigEndian.AppendUint64(nil, r.Header.Height)
-	input = append(input, byte(len(list))) // #nosec G115 -- AuthStatements bounds the list to one bid and four validator statements.
+	input = append(input, byte(len(list))) // #nosec G115 -- AuthStatements bounds the list to one bid and up to two validator statements.
 	for i := range list {
 		root, err := protocol.HashTreeRoot(&list[i])
 		if err != nil {
@@ -58,7 +58,7 @@ func rawFrame(m BatchManifest, segments []byte, records [][]byte) ([]byte, error
 		if len(stream)+size > MaxBatchBytes {
 			return nil, errors.New("raw authentication exceeds batch budget")
 		}
-		stream = append(stream, byte(len(sigs))) // #nosec G115 -- at most five original signatures.
+		stream = append(stream, byte(len(sigs))) // #nosec G115 -- at most three original signatures.
 		for _, sig := range sigs {
 			stream = binary.LittleEndian.AppendUint32(stream, uint32(len(sig))) // #nosec G115 -- rawSignaturesSize bounds each signature.
 			stream = append(stream, sig...)

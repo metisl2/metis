@@ -145,9 +145,7 @@ fn verify_open_context(
             ]
         )
     );
-    assert_eq!(r.header.instance, o.instance);
-    assert_eq!(r.header.protocol_profile, o.protocol_profile);
-    assert_eq!(r.header.execution_profile, o.execution_profile);
+    assert_eq!(r.header.network_id, o.instance);
 }
 fn verify_recovery(
     r: &ReplayRecord,
@@ -221,19 +219,11 @@ fn check_jail(open: u64, until: u64) -> Result<(), &'static str> {
 // from the caller's independently reconstructed parent member table.
 fn verify_winner<'a>(
     r: &ReplayRecord,
-    validator: &[u8],
     eligible_key: impl Fn(&Bid) -> Result<&'a [u8], &'static str>,
 ) -> Result<Root, &'static str> {
     let o = &r.open;
     let b = &r.winner.bid;
-    if !signing::verifies(
-        b"METIS_OPEN_SIGN",
-        o.tree_hash_root().0,
-        &r.open_signature,
-        validator,
-    ) {
-        return Err("wrong Open signer");
-    }
+
     let build = tagged(b"METIS_BUILD_CONTEXT", &[&o.as_ssz_bytes()]);
     let auction = tagged(
         b"METIS_AUCTION_ID",
@@ -405,7 +395,8 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
     let mut da_authority = funds::Authority::new(&m);
     for (i, &(entry, kind, predicate, round, winner_index)) in steps.iter().enumerate() {
         let h = i as u64 + 1;
-        let encoded = read(&format!("{h}.witness.rlp"));
+        let basename = entry.strip_suffix(".ssz").unwrap();
+        let encoded = read(&format!("{basename}.witness.rlp"));
         let native = metis_protocol::native::NativeParent::open(
             metis_protocol::NetworkInstanceID(Hash(network.as_slice().try_into().unwrap())),
             Hash(tree.root()),
@@ -507,11 +498,9 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
         assert_eq!(o.parent.h, h - 1);
         assert_eq!(o.parent.block_id, parent);
         assert_eq!(hdr.parent_id, parent);
-        assert_eq!(hdr.parent_root, tree.root());
-        assert_eq!(o.parent.consensus_root, hdr.parent_root);
+        assert_eq!(o.parent.consensus_root, tree.root());
         assert_eq!(o.height, h);
         assert_eq!(hdr.height, h);
-        assert_eq!(hdr.slot, h);
         assert_eq!(o.instance.as_slice(), network);
         assert_eq!(o.parent.e, e);
         assert_eq!(o.parent.execution_hash, execution_hash);
@@ -560,17 +549,12 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
         );
         if !live && hdr.kind == 1 && members[(b.sequencer_index - 1) as usize].jailed_until != 0 {
             assert_eq!(
-                verify_winner(&r, &validator, |bid| bidder_key(bid, o.open_time - 1)),
+                verify_winner(&r, |bid| bidder_key(bid, o.open_time - 1)),
                 Err("sequencer jailed at open")
             );
         }
-        let auction = verify_winner(&r, &validator, |bid| bidder_key(bid, o.open_time)).unwrap();
-        signature(
-            b"METIS_SELECTION_SIGN",
-            r.selection.tree_hash_root().0,
-            &r.selection_signature,
-            &validator,
-        );
+        let auction = verify_winner(&r, |bid| bidder_key(bid, o.open_time)).unwrap();
+        assert_eq!(r.body.open_root, o.tree_hash_root().0);
         let selection = r.selection.id();
         assert_eq!(body.selection_root, selection);
         let deadline = verify_recovery(&r, selection, auction, &validator).unwrap();
@@ -608,13 +592,12 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
                     );
                 }
                 if source || snapshot {
-                    let raw = read(&format!("{h}.header.rlp"));
+                    let raw = read(&format!("{basename}.header.rlp"));
                     assert_eq!(keccak256(&raw).0, hdr.execution_hash);
                     let header = rlp_list(&raw);
                     assert_eq!(rlp_bytes(header[0]), execution_hash);
                     assert_eq!(rlp_bytes(header[2]), input.coinbase);
                     assert_eq!(rlp_bytes(header[13]), input.random);
-                    assert_eq!(rlp_bytes(header[3]), hdr.execution_root);
                     assert_eq!(decode_exact::<u64>(header[8]).unwrap(), e + 1);
                     assert_eq!(decode_exact::<u64>(header[11]).unwrap(), o.execution_time);
                     assert_eq!(rlp_bytes(header[19]), parent);
@@ -709,7 +692,9 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
                 assert!(hdr.time >= o.execution_time);
                 execution_time = o.execution_time;
                 execution_hash = b.execution_hash;
-                execution_root = hdr.execution_root;
+                let raw = read(&format!("{basename}.header.rlp"));
+                assert_eq!(keccak256(&raw).0, hdr.execution_hash);
+                execution_root = rlp_bytes(rlp_list(&raw)[3]).try_into().unwrap();
             }
             2 => {
                 assert_eq!(body.predicate, 0);
@@ -807,8 +792,6 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
             ]),
         );
         assert_eq!(hdr.consensus_root, tree.root());
-        assert_eq!(hdr.execution_height, e);
-        assert_eq!(hdr.execution_root, execution_root);
         assert_eq!(hdr.execution_hash, execution_hash);
         assert_eq!(body.execution_hash, execution_hash);
         assert_eq!(body.unsigned().root().0, hdr.body_root);

@@ -95,9 +95,9 @@ func (s *Signer) SignSelection(ctx context.Context, o *protocol.Open, selected *
 	return sig, err
 }
 
-func (s *Signer) SignResult(ctx context.Context, h *protocol.ResultHeader, materials []byte) (protocol.NativeSignature, error) {
+func (s *Signer) SignResult(ctx context.Context, h *protocol.ResultHeader, profile common.Hash, materials []byte) (protocol.NativeSignature, error) {
 	ctx, end := telemetry.Start(ctx, "auction", "result_sign")
-	sig, fresh, err := seal(ctx, s, h.Instance, h.ProtocolProfile, h.Height, protocol.ResultSigning, h, materials, nil)
+	sig, fresh, err := seal(ctx, s, h.NetworkID, profile, h.Height, protocol.ResultSigning, h, materials, nil)
 	if t := telemetry.From(ctx); fresh && t != nil {
 		t.Signed.WithLabelValues(telemetry.Kind(h.Kind)).Inc()
 	}

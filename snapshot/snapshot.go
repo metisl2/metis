@@ -90,13 +90,12 @@ func (s *Base) NativeState(image *genesis.Image, source, root common.Hash, outbo
 
 func (s *Base) VerifyHeader(image *genesis.Image, h protocol.Head) error {
 	hdr := s.Header
-	profile, exec := image.ProfilesAt(h.H)
 	root, err := protocol.HashTreeRoot(&hdr)
 	if err != nil {
 		return err
 	}
 	id := protocol.DeriveBlockID(protocol.HeaderRoot(root), protocol.BlockIDDomain(image.ConsensusProfile().BlockDomain))
-	if hdr.Instance != image.ConsensusProfile().Instance || hdr.ProtocolProfile != profile || hdr.ExecutionProfile != exec || common.Hash(id) != h.BlockID || hdr.Height != h.H || hdr.ConsensusRoot != h.ConsensusRoot || hdr.ExecutionHeight != h.E || hdr.ExecutionHash != h.ExecutionHash || hdr.ExecutionRoot != h.ExecutionRoot {
+	if hdr.NetworkID != image.ConsensusProfile().Instance || common.Hash(id) != h.BlockID || hdr.Height != h.H || hdr.ConsensusRoot != h.ConsensusRoot || hdr.ExecutionHash != h.ExecutionHash {
 		return errors.New("snapshot result header differs from accepted anchor")
 	}
 	return nil
