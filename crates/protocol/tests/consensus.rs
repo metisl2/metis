@@ -219,13 +219,13 @@ fn check_jail(open: u64, until: u64) -> Result<(), &'static str> {
 
 // Both histories use the same signed auction format. Eligibility and keys come
 // from the caller's independently reconstructed parent member table.
-fn verify_bid_set<'a>(
+fn verify_winner<'a>(
     r: &ReplayRecord,
     validator: &[u8],
     eligible_key: impl Fn(&Bid) -> Result<&'a [u8], &'static str>,
 ) -> Result<Root, &'static str> {
     let o = &r.open;
-    let b = &r.bid;
+    let b = &r.winner.bid;
     if !signing::verifies(
         b"METIS_OPEN_SIGN",
         o.tree_hash_root().0,
@@ -245,42 +245,25 @@ fn verify_bid_set<'a>(
             &build,
         ],
     );
-    let packet = |bid: &Bid, sig: &[u8], desc: ObjectDescriptor| {
-        assert_eq!(bid.auction_id, auction);
-        assert_eq!((desc.object_type, desc.codec_version), (1, 1));
-        if !(1..=o.max_candidate_bytes).contains(&desc.original_length) {
-            return Err("invalid candidate descriptor length");
-        }
-        assert_eq!(bid.payload, payload_commitment(Hash(auction), desc, &[]).0);
-        if !signing::verifies(
-            b"METIS_BID_SIGN",
-            bid.tree_hash_root().0,
-            sig,
-            eligible_key(bid)?,
-        ) {
-            return Err("wrong Bid signer");
-        }
-        Ok(tagged(b"METIS_BID_ID", &[&bid.tree_hash_root().0]))
-    };
-    let winner = packet(b, &r.bid_signature, r.descriptor)?;
-    let mut packets = vec![winner];
-    let mut previous = b;
-    let mut bidders = std::collections::BTreeSet::from([b.sequencer_index]);
-    for other in &r.other_bids {
-        assert!(bidders.insert(other.bid.sequencer_index));
-        assert!(
-            previous.amount > other.bid.amount
-                || previous.amount == other.bid.amount
-                    && previous.sequencer_index < other.bid.sequencer_index
-        );
-        packets.push(packet(&other.bid, &other.signature, other.descriptor)?);
-        previous = &other.bid;
+    let descriptor = r.winner.descriptor;
+    assert_eq!(b.auction_id, auction);
+    assert_eq!((descriptor.object_type, descriptor.codec_version), (1, 1));
+    if !(1..=o.max_candidate_bytes).contains(&descriptor.original_length) {
+        return Err("invalid candidate descriptor length");
     }
-    let set = tree_hash::mix_in_length(
-        &tree_hash::merkle_root(packets.as_flattened(), 16),
-        packets.len(),
-    )
-    .0;
+    assert_eq!(
+        b.payload,
+        payload_commitment(Hash(auction), descriptor, &[]).0
+    );
+    if !signing::verifies(
+        b"METIS_BID_SIGN",
+        b.tree_hash_root().0,
+        &r.winner.signature,
+        eligible_key(b)?,
+    ) {
+        return Err("wrong Bid signer");
+    }
+    let winner = tagged(b"METIS_BID_ID", &[&b.tree_hash_root().0]);
     assert_eq!(r.selection.auction_id, auction);
     assert!((o.bid_deadline..=o.selection_deadline).contains(&r.selection.signed_time));
     assert_eq!(
@@ -289,8 +272,6 @@ fn verify_bid_set<'a>(
     );
     assert!(r.header.time >= r.selection.signed_time && r.header.time > o.parent.time);
     assert_eq!(r.selection.winning_bid, winner);
-    assert_eq!(r.selection.bid_set_root, set);
-    assert_eq!(r.body.bid_set_root, set);
     Ok(auction)
 }
 
@@ -436,7 +417,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
         assert_eq!(r.as_ssz_bytes(), raw);
         let o = &r.open;
         let hdr = &r.header;
-        let b = &r.bid;
+        let b = &r.winner.bid;
         let body = &r.body;
         assert_eq!(
             (
@@ -485,9 +466,6 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
         }
         if entry == "1.ssz" {
             assert_eq!((o.attempt, b.amount), (2, 80));
-            assert_eq!(r.other_bids.len(), 1);
-            let runner_up = &r.other_bids[0].bid;
-            assert_eq!((runner_up.sequencer_index, runner_up.amount), (2, 80));
         }
         if source {
             let parent = [
@@ -582,11 +560,11 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
         );
         if !live && hdr.kind == 1 && members[(b.sequencer_index - 1) as usize].jailed_until != 0 {
             assert_eq!(
-                verify_bid_set(&r, &validator, |bid| bidder_key(bid, o.open_time - 1)),
+                verify_winner(&r, &validator, |bid| bidder_key(bid, o.open_time - 1)),
                 Err("sequencer jailed at open")
             );
         }
-        let auction = verify_bid_set(&r, &validator, |bid| bidder_key(bid, o.open_time)).unwrap();
+        let auction = verify_winner(&r, &validator, |bid| bidder_key(bid, o.open_time)).unwrap();
         signature(
             b"METIS_SELECTION_SIGN",
             r.selection.tree_hash_root().0,
@@ -599,7 +577,10 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
         let member = &mut members[(b.sequencer_index - 1) as usize];
         let key = b.sequencer_index.to_le_bytes();
         if hdr.kind != 2 {
-            assert_eq!(r.descriptor, ObjectDescriptor::new(1, 1, &r.original_input))
+            assert_eq!(
+                r.winner.descriptor,
+                ObjectDescriptor::new(1, 1, &r.original_input)
+            )
         }
         assert_eq!(b.payload, body.payload);
         match hdr.kind {
@@ -672,7 +653,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
                             if keccak256(raw).0.as_slice() == expected_transfer {
                                 assert!(h > 2 && !saw_transfer);
                                 assert_eq!(
-                                    r.bid.sequencer_index, 2,
+                                    r.winner.bid.sequencer_index, 2,
                                     "local submitting sequencer won"
                                 );
                                 assert_eq!(metis_protocol::fees::meter(raw).unwrap(), 128);
@@ -922,7 +903,7 @@ fn recovery_absence_boundaries() {
         serde_json::from_str(include_str!("../../../spec/genesis/manifest.json")).unwrap();
     let validator = bytes(&manifest["Validator"]["Key"]);
     let selection = record.selection.id();
-    let auction = record.bid.auction_id;
+    let auction = record.winner.bid.auction_id;
     let notice = record
         .body
         .recovery
@@ -1069,7 +1050,7 @@ fn check_distributed_history(case: NetworkCase) {
             } else {
                 (1, r.body.recovery.decision_recovery_round())
             };
-            (file.as_str(), kind, 0, round, r.bid.sequencer_index)
+            (file.as_str(), kind, 0, round, r.winner.bid.sequencer_index)
         })
         .collect();
     let h = replay_history(&steps, true, case);

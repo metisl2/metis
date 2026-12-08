@@ -17,15 +17,13 @@ import (
 )
 
 const (
-	controlLimit = 64 << 10
-	// Includes all 16 signed bids, recovery notice, plan and signed route.
-	auctionSnapshotLimit      = 80 << 10
-	candidateLimit            = 1 << 20
-	historyLimit              = 16 << 20
-	frameHeader               = 10 // SSZ kind:u8, codec:u8, original_length:u32, payload offset:u32
-	requestFrame         byte = 1
-	responseFrame        byte = 2
-	terminalFrame        byte = 3
+	controlLimit        = 64 << 10
+	candidateLimit      = 1 << 20
+	historyLimit        = 16 << 20
+	frameHeader         = 10 // SSZ kind:u8, codec:u8, original_length:u32, payload offset:u32
+	requestFrame   byte = 1
+	responseFrame  byte = 2
+	terminalFrame  byte = 3
 )
 
 type method struct {

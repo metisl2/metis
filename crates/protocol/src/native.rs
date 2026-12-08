@@ -280,7 +280,7 @@ impl<'a> NativeParent<'a> {
         updated_source: Option<Root>,
         outbox: Option<crate::bridge::Checkpoint>,
     ) -> Result<Effects> {
-        self.bidder(&r.bid, r.open.open_time)?;
+        self.bidder(&r.winner.bid, r.open.open_time)?;
         let key_penalty =
             r.header.kind == 3 && r.body.predicate == crate::normal::INVALID_KEY_REVEAL;
         let resolved = if r.header.kind == 1 || key_penalty {
@@ -294,7 +294,10 @@ impl<'a> NativeParent<'a> {
                 Vec::new()
             } else {
                 let keys = keys.context("invalid candidate key reveal")?;
-                ensure!(input.bid_gwei == r.bid.amount, "candidate quote differs");
+                ensure!(
+                    input.bid_gwei == r.winner.bid.amount,
+                    "candidate quote differs"
+                );
                 keys
             }
         } else {
@@ -304,7 +307,7 @@ impl<'a> NativeParent<'a> {
         for m in &mut self.members {
             m.qualify(self.config.minimum);
         }
-        let index = usize::try_from(r.bid.sequencer_index - 1)?;
+        let index = usize::try_from(r.winner.bid.sequencer_index - 1)?;
         let mut withdrawals = vec![];
         let mut deposit_outcomes = vec![];
         if r.header.kind == 1 {
@@ -313,13 +316,13 @@ impl<'a> NativeParent<'a> {
             winner.bond.active = winner
                 .bond
                 .active
-                .checked_sub(r.bid.amount)
+                .checked_sub(r.winner.bid.amount)
                 .context("bid exceeds active bond")?;
             let c = &mut self.config;
             c.custody.bond = c
                 .custody
                 .bond
-                .checked_sub(r.bid.amount)
+                .checked_sub(r.winner.bid.amount)
                 .context("invalid bond custody")?;
             c.custody.penalty = 0;
             let reward = if c.custody.pool >= c.reward {
@@ -329,7 +332,7 @@ impl<'a> NativeParent<'a> {
             };
             c.custody.pool -= reward;
             let key = [
-                &r.bid.sequencer_index.to_le_bytes()[..],
+                &r.winner.bid.sequencer_index.to_le_bytes()[..],
                 &winner.identity.beneficiary,
             ]
             .concat();
@@ -337,7 +340,7 @@ impl<'a> NativeParent<'a> {
                 (
                     namespace::VALIDATOR_BID,
                     c.beneficiary.to_vec(),
-                    r.bid.amount,
+                    r.winner.bid.amount,
                 ),
                 (namespace::SEQUENCER_REWARD, key, reward),
             ] {

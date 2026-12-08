@@ -1034,7 +1034,7 @@ fn request_histories() {
                 e += 1;
                 assert_eq!(rlp_bytes(header[0]), el_hash);
                 assert_eq!(rlp_bytes(header[19]), parent);
-                el_hash = r.bid.execution_hash;
+                el_hash = r.winner.bid.execution_hash;
                 el_root = rlp_bytes(header[3]).try_into().unwrap();
             } else if i > 0 {
                 assert_eq!(data["Withdrawals"], steps[i - 1]["Withdrawals"]);
@@ -1047,10 +1047,10 @@ fn request_histories() {
             assert_eq!(r.header.execution_hash, el_hash);
             assert_eq!(r.body.execution_hash, el_hash);
             assert_eq!(
-                r.bid.payload,
-                payload_commitment(Hash(r.bid.auction_id), r.descriptor, &[]).0
+                r.winner.bid.payload,
+                payload_commitment(Hash(r.winner.bid.auction_id), r.winner.descriptor, &[]).0
             );
-            assert_eq!(r.body.payload, r.bid.payload);
+            assert_eq!(r.body.payload, r.winner.bid.payload);
             for m in &mut model.entities {
                 m.qualify(model.min)
             }
@@ -1068,17 +1068,11 @@ fn request_histories() {
                 check_jail(r.open.open_time, m.jail)?;
                 Ok(&m.key)
             };
-            if name == "TestOperatorRotation.json.gz" && (h == 3 || h == 4) {
+            if name == "TestOperatorRotation.json.gz" && h == 3 {
                 let retired =
                     metis_protocol::normal::Signature::new(bytes(&data["RetiredBidSignature"]))
                         .unwrap();
-                let (bid, sig) = if h == 3 {
-                    (&r.bid, &mut r.bid_signature)
-                } else {
-                    assert_eq!(r.other_bids.len(), 1);
-                    let loser = &mut r.other_bids[0];
-                    (&loser.bid, &mut loser.signature)
-                };
+                let (bid, sig) = (&r.winner.bid, &mut r.winner.signature);
                 assert_eq!(bid.sequencer_index, 1);
                 signature(
                     b"METIS_BID_SIGN",
@@ -1088,38 +1082,34 @@ fn request_histories() {
                 );
                 let original = std::mem::replace(sig, retired);
                 assert_eq!(
-                    verify_bid_set(&r, &model.validator, bidder_key),
+                    verify_winner(&r, &model.validator, bidder_key),
                     Err("wrong Bid signer")
                 );
-                if h == 3 {
-                    r.bid_signature = original;
-                    let retired = bytes(&data["RetiredOpenSignature"]);
-                    signature(
-                        b"METIS_OPEN_SIGN",
-                        r.open.tree_hash_root().0,
-                        &retired,
-                        &bytes(&manifest["Validator"]["Key"]),
-                    );
-                    let original =
-                        std::mem::replace(&mut r.open_signature, retired.try_into().unwrap());
-                    assert_eq!(
-                        verify_bid_set(&r, &model.validator, bidder_key),
-                        Err("wrong Open signer")
-                    );
-                    r.open_signature = original;
-                } else {
-                    r.other_bids[0].signature = original;
-                }
+                r.winner.signature = original;
+                let retired = bytes(&data["RetiredOpenSignature"]);
+                signature(
+                    b"METIS_OPEN_SIGN",
+                    r.open.tree_hash_root().0,
+                    &retired,
+                    &bytes(&manifest["Validator"]["Key"]),
+                );
+                let original =
+                    std::mem::replace(&mut r.open_signature, retired.try_into().unwrap());
+                assert_eq!(
+                    verify_winner(&r, &model.validator, bidder_key),
+                    Err("wrong Open signer")
+                );
+                r.open_signature = original;
             }
             if name == "TestMaximumRecoveryRecords.json.gz" && h == 6 {
-                r.descriptor.original_length += 1;
+                r.winner.descriptor.original_length += 1;
                 assert_eq!(
-                    verify_bid_set(&r, &model.validator, bidder_key),
+                    verify_winner(&r, &model.validator, bidder_key),
                     Err("invalid candidate descriptor length")
                 );
-                r.descriptor.original_length -= 1;
+                r.winner.descriptor.original_length -= 1;
             }
-            verify_bid_set(&r, &model.validator, bidder_key).unwrap();
+            verify_winner(&r, &model.validator, bidder_key).unwrap();
             for (tag, root, sig, key) in [
                 (
                     b"METIS_SELECTION_SIGN".as_slice(),
@@ -1161,22 +1151,25 @@ fn request_histories() {
             let frozen = model.entities.clone();
             let min = model.min;
             let delay = model.delay;
-            let m = &mut model.entities[r.bid.sequencer_index as usize - 1];
+            let m = &mut model.entities[r.winner.bid.sequencer_index as usize - 1];
             match r.header.kind {
                 1 => {
-                    assert_eq!(r.descriptor, ObjectDescriptor::new(1, 1, &r.original_input));
+                    assert_eq!(
+                        r.winner.descriptor,
+                        ObjectDescriptor::new(1, 1, &r.original_input)
+                    );
                     assert_eq!(
                         Input::from_ssz_bytes(&r.original_input).unwrap().bid_gwei,
-                        r.bid.amount
+                        r.winner.bid.amount
                     );
-                    m.active -= r.bid.amount;
+                    m.active -= r.winner.bid.amount;
                     model.claims.entry((1, 0, model.beneficiary)).or_default().0 +=
-                        U256::from(r.bid.amount);
+                        U256::from(r.winner.bid.amount);
                     if model.reward > 0 && model.pool >= model.reward {
                         model.pool -= model.reward;
                         model
                             .claims
-                            .entry((2, r.bid.sequencer_index, m.beneficiary))
+                            .entry((2, r.winner.bid.sequencer_index, m.beneficiary))
                             .or_default()
                             .0 += U256::from(model.reward);
                     }
@@ -1297,11 +1290,18 @@ fn request_histories() {
             }
             if name == "TestInvalidKeyReveal.json.gz" && h == 3 {
                 assert_eq!(
-                    (r.header.kind, r.body.predicate, r.bid.sequencer_index),
+                    (
+                        r.header.kind,
+                        r.body.predicate,
+                        r.winner.bid.sequencer_index
+                    ),
                     (3, 3, 2)
                 );
                 assert_eq!(r.original_input.len(), 1 << 20);
-                assert_eq!(r.descriptor, ObjectDescriptor::new(1, 1, &r.original_input));
+                assert_eq!(
+                    r.winner.descriptor,
+                    ObjectDescriptor::new(1, 1, &r.original_input)
+                );
                 let input = Input::from_ssz_bytes(&r.original_input).unwrap();
                 assert_eq!(input.key_reveals.len(), 16);
                 assert_eq!(model.pending.len(), 16);
@@ -1342,7 +1342,11 @@ fn request_histories() {
             }
             if name == "TestInvalidKeyReveal.json.gz" && h == 5 {
                 assert_eq!(
-                    (r.header.kind, r.body.predicate, r.bid.sequencer_index),
+                    (
+                        r.header.kind,
+                        r.body.predicate,
+                        r.winner.bid.sequencer_index
+                    ),
                     (3, 3, 1)
                 );
                 let input = Input::from_ssz_bytes(&r.original_input).unwrap();
@@ -1379,7 +1383,11 @@ fn request_histories() {
                             ReplayRecord::from_ssz_bytes(&bytes(&steps[i - 1]["Record"])).unwrap();
                         assert_eq!(r.original_input, original.original_input);
                         assert_eq!(
-                            (r.header.kind, r.body.predicate, r.bid.sequencer_index),
+                            (
+                                r.header.kind,
+                                r.body.predicate,
+                                r.winner.bid.sequencer_index
+                            ),
                             (3, 3, 2)
                         );
                         assert_eq!(model.records[0].status, 1);
@@ -1394,7 +1402,10 @@ fn request_histories() {
             {
                 assert_eq!(r.body.predicate, 1);
                 assert_eq!(&r.original_input[..], &[0xff]);
-                assert_eq!(r.descriptor, ObjectDescriptor::new(1, 1, &r.original_input));
+                assert_eq!(
+                    r.winner.descriptor,
+                    ObjectDescriptor::new(1, 1, &r.original_input)
+                );
                 assert_eq!(
                     Input::from_ssz_bytes(&r.original_input).unwrap_err(),
                     ssz::DecodeError::InvalidByteLength {
@@ -1403,11 +1414,20 @@ fn request_histories() {
                     }
                 );
             }
+            if name == "TestMaximumRecoveryRecords.json.gz" {
+                let expected: Vec<Root> = data["AuthStatementRoots"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|root| bytes(root).try_into().unwrap())
+                    .collect();
+                assert_eq!(r.replay_inputs().auth_roots(domain).unwrap(), expected);
+            }
             if name == "TestMaximumRecoveryRecords.json.gz" && matches!(h, 3 | 4 | 6) {
                 let (kind, size, payload) = match h {
-                    3 => (1, 1007245, 936636),
-                    4 => (2, 70609, 0),
-                    _ => (3, 1119185, 1048576),
+                    3 => (1, 954606, 936636),
+                    4 => (2, 17970, 0),
+                    _ => (3, 1066546, 1048576),
                 };
                 assert_eq!(
                     (
@@ -1417,12 +1437,11 @@ fn request_histories() {
                     ),
                     (kind, size, payload)
                 );
-                assert_eq!(r.other_bids.len(), 15);
                 assert_eq!(r.body.recovery.decision_recovery_round(), 1);
                 let deadline = verify_recovery(
                     &r,
                     r.body.selection_root,
-                    r.bid.auction_id,
+                    r.winner.bid.auction_id,
                     &model.validator,
                 )
                 .unwrap();
@@ -1435,9 +1454,11 @@ fn request_histories() {
             {
                 assert_eq!(r.header.kind, 3);
                 assert_eq!(r.body.predicate, 1);
-                assert_eq!(r.other_bids.len(), 15);
                 assert_eq!(r.original_input.len(), 1 << 20);
-                assert_eq!(r.descriptor, ObjectDescriptor::new(1, 1, &r.original_input));
+                assert_eq!(
+                    r.winner.descriptor,
+                    ObjectDescriptor::new(1, 1, &r.original_input)
+                );
                 assert_eq!(
                     Input::from_ssz_bytes(&r.original_input).unwrap_err(),
                     ssz::DecodeError::OffsetOutOfBounds(u32::MAX as usize)
@@ -1469,7 +1490,10 @@ fn request_histories() {
                     assert_eq!((model.records[1].status, model.records[2].status), (2, 1));
                 }
                 if h >= 5 {
-                    assert_eq!((r.bid.sequencer_index, model.records[4].status), (2, 1));
+                    assert_eq!(
+                        (r.winner.bid.sequencer_index, model.records[4].status),
+                        (2, 1)
+                    );
                 }
                 if h == 6 {
                     assert_eq!(model.records[6].status, 1);
@@ -1679,7 +1703,7 @@ fn request_histories() {
                     assert_eq!(payout_update.to, model.beneficiary);
                     assert_eq!(created.beneficiary, model.records[7].to);
                     assert_eq!(
-                        (r.bid.sequencer_index, created.active),
+                        (r.winner.bid.sequencer_index, created.active),
                         if h == 3 { (1, 2000) } else { (3, 1998) }
                     );
                 }

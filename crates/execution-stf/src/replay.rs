@@ -219,7 +219,7 @@ impl<'a> SignedWitness<'a> {
             .collect::<Vec<_>>();
         let candidate_hash = keccak256(raw_header);
         ensure!(
-            (candidate_hash.0 == record.bid.execution_hash) == (kind == 1),
+            (candidate_hash.0 == record.winner.bid.execution_hash) == (kind == 1),
             "candidate contradicts signed execution judgment"
         );
         let result = execute_block(

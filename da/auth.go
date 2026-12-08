@@ -29,7 +29,7 @@ func appendAuthHeight(prior common.Hash, r *protocol.ReplayRecord, domain protoc
 		return common.Hash{}, err
 	}
 	input := binary.BigEndian.AppendUint64(nil, r.Header.Height)
-	input = append(input, byte(len(list))) // #nosec G115 -- AuthStatements bounds the list to 16 bids and four validator statements.
+	input = append(input, byte(len(list))) // #nosec G115 -- AuthStatements bounds the list to one bid and four validator statements.
 	for i := range list {
 		root, err := protocol.HashTreeRoot(&list[i])
 		if err != nil {
@@ -51,13 +51,6 @@ func rawFrame(m BatchManifest, segments []byte, records [][]byte) ([]byte, error
 			return nil, err
 		}
 		sigs := r.RawSignatures()
-		expected := 4 + len(r.OtherBids)
-		if r.Body.Recovery.DecisionRecoveryRound > 0 {
-			expected++
-		}
-		if len(sigs) != expected {
-			return nil, errors.New("missing original signature")
-		}
 		size, err := rawSignaturesSize(sigs)
 		if err != nil {
 			return nil, err
@@ -65,7 +58,7 @@ func rawFrame(m BatchManifest, segments []byte, records [][]byte) ([]byte, error
 		if len(stream)+size > MaxBatchBytes {
 			return nil, errors.New("raw authentication exceeds batch budget")
 		}
-		stream = append(stream, byte(len(sigs))) // #nosec G115 -- at most MaxSequencers + 4 original signatures.
+		stream = append(stream, byte(len(sigs))) // #nosec G115 -- at most five original signatures.
 		for _, sig := range sigs {
 			stream = binary.LittleEndian.AppendUint32(stream, uint32(len(sig))) // #nosec G115 -- rawSignaturesSize bounds each signature.
 			stream = append(stream, sig...)
@@ -138,7 +131,7 @@ func consumeRawSignatures(auth []byte) ([]protocol.NativeSignature, []byte, erro
 	}
 	count := int(auth[0])
 	auth = auth[1:]
-	if count == 0 || count > protocol.MaxSequencers+4 {
+	if count < protocol.BaseReplaySignatureCount || count > protocol.BaseReplaySignatureCount+1 {
 		return nil, nil, errors.New("invalid signature sidecar count")
 	}
 	sigs := make([]protocol.NativeSignature, count)

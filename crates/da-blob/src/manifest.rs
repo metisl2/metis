@@ -314,17 +314,17 @@ mod tests {
         };
         let mut raw = bytes(&v["framed"]);
         let mut wire = raw.as_slice();
-        let got = read_raw_signatures(&mut wire, 2).unwrap();
+        let got = read_raw_signatures(&mut wire, 4).unwrap();
         assert!(wire.is_empty());
         for (value, expected) in got.iter().zip(v["values"].as_array().unwrap()) {
             assert_eq!(&value[..], bytes(expected));
         }
         for i in 0..raw.len() {
-            assert!(read_raw_signatures(&mut &raw[..i], 2).is_err());
+            assert!(read_raw_signatures(&mut &raw[..i], 4).is_err());
         }
         for bad in [0, metis_protocol::MAX_NATIVE_SIGNATURE_BYTES as u32 + 1] {
             raw[1..5].copy_from_slice(&bad.to_le_bytes());
-            assert!(read_raw_signatures(&mut raw.as_slice(), 2).is_err());
+            assert!(read_raw_signatures(&mut raw.as_slice(), 4).is_err());
         }
     }
 }

@@ -47,6 +47,7 @@ import (
 )
 
 type requestStep struct {
+	AuthStatementRoots    []common.Hash                  `json:",omitempty"`
 	Interval              *execution.TransactionInterval `json:",omitempty"`
 	RequiredNode          *common.Hash                   `json:",omitempty"`
 	Witness               hexutil.Bytes                  `json:",omitempty"`
@@ -546,7 +547,7 @@ func TestDeferredHubUpgrades(t *testing.T) {
 		t.Fatal(err)
 	}
 	stale.OpenSignature = protocol.NativeSignature(sig)
-	if _, err := f.n.round().Admit(&stale); err == nil || err.Error() != "auction Open differs from frozen parent or development profile" || f.n.Head() != prior {
+	if err := f.n.round().Admit(&stale); err == nil || err.Error() != "auction Open differs from frozen parent or development profile" || f.n.Head() != prior {
 		t.Fatalf("stale re-signed profile at activation: %v", err)
 	}
 	queued := probe(1)
@@ -998,7 +999,7 @@ func TestOperatorRotation(t *testing.T) {
 		t.Fatal(err)
 	}
 	step.RetiredOpenSignature = checkRetiredSignature(t, verifier, r2, protocol.OpenSigning, &r2.Open, &r2.OpenSignature, oldValidator)
-	step.RetiredBidSignature = checkRetiredSignature(t, verifier, r2, protocol.BidSigning, &r2.Bid, &r2.BidSignature, oldOperator)
+	step.RetiredBidSignature = checkRetiredSignature(t, verifier, r2, protocol.BidSigning, &r2.Winner.Bid, &r2.Winner.Signature, oldOperator)
 	if err := verifier.Import(t.Context(), step.Record); err != nil || verifier.Head() != f.n.Head() {
 		t.Fatal("current keys after rejection", err)
 	}
@@ -1008,13 +1009,29 @@ func TestOperatorRotation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.n.native.Members[3].ActiveGwei != 1998 || r3.Bid.SequencerIndex != 3 || len(r3.OtherBids) != 1 || r3.OtherBids[0].Bid.SequencerIndex != 1 {
+	if f.n.native.Members[3].ActiveGwei != 1998 || r3.Winner.Bid.SequencerIndex != 3 {
 		t.Fatal("new sequencer did not win against the rotated operator")
 	}
-	loser := &r3.OtherBids[0]
-	step.RetiredBidSignature = checkRetiredSignature(t, verifier, r3, protocol.BidSigning, &loser.Bid, &loser.Signature, oldOperator)
+	receipts, err := f.val.BidReceipts(r3.Open)
+	if err != nil || len(receipts) != 2 {
+		t.Fatalf("rotated operator receipts: %d, %v", len(receipts), err)
+	}
+	var runnerUp protocol.SignedBid
+	for _, entry := range receipts {
+		if entry.Bid.SequencerIndex == 1 {
+			runnerUp = entry
+		}
+	}
+	round := verifier.round()
+	if err := round.ValidateEntry(&r3.Open, r3.Selection.AuctionID, runnerUp); err != nil {
+		t.Fatal("rotated operator's losing bid", err)
+	}
+	runnerUp.Signature = auctionTestSignature(t, oldOperator, protocol.BidSigning, &runnerUp.Bid)
+	if err := round.ValidateEntry(&r3.Open, r3.Selection.AuctionID, runnerUp); !errors.Is(err, protocol.ErrInvalidSignatureValues) {
+		t.Fatalf("accepted losing bid from retired operator: %v", err)
+	}
 	if err := verifier.Import(t.Context(), step.Record); err != nil || verifier.Head() != f.n.Head() {
-		t.Fatal("valid losing bid after rejection", err)
+		t.Fatal("valid winning bid after rotation", err)
 	}
 }
 
@@ -1428,8 +1445,8 @@ func TestRaisedBidClaim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stale := protocol.Record{Open: open, Bid: protocol.Bid{SequencerIndex: 1, Amount: raise.BidGwei, ExecutionHash: low.Execution.Block.Hash()},
-		Descriptor: protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, raisedBytes), OriginalInput: raisedBytes}
+	stale := protocol.Record{Open: open, Winner: protocol.SignedBid{Bid: protocol.Bid{SequencerIndex: 1, Amount: raise.BidGwei, ExecutionHash: low.Execution.Block.Hash()},
+		Descriptor: protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, raisedBytes)}, OriginalInput: raisedBytes}
 	if _, predicate, err := f.n.round().CheckCandidate(t.Context(), &stale); err != nil || predicate != consensus.InvalidExecutionHash {
 		t.Fatalf("raised reveal with stale execution hash: %v", err)
 	}
@@ -1653,7 +1670,7 @@ func verifyRetiredRoute(t *testing.T, n *Node, route protocol.SignedRoute, now u
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := protocol.RecoveryRequest{Height: n.head.H, Auction: r.Bid.AuctionID, Selection: id, Route: route}
+	req := protocol.RecoveryRequest{Height: n.head.H, Auction: r.Winner.Bid.AuctionID, Selection: id, Route: route}
 	original, err := n.RecoveryRecord(req, route.Record.Peer, now)
 	if err != nil || !bytes.Equal(original, raw) {
 		t.Fatalf("original responsibility: %v", err)
@@ -1958,7 +1975,7 @@ func checkFalseKeyRevealPenalty(t *testing.T, verifier *Node, step *requestStep)
 		t.Fatal(err)
 	}
 	parent := verifier.Head()
-	native, err := verifier.native.ApplyDiscipline(r.Bid.SequencerIndex, r.Header.Time, protocol.InvalidPayload)
+	native, err := verifier.native.ApplyDiscipline(r.Winner.Bid.SequencerIndex, r.Header.Time, protocol.InvalidPayload)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2101,8 +2118,8 @@ func checkKeyRevealEvidence(t *testing.T, verifier *Node, r *protocol.Record, st
 		leaf.Data = original
 	}
 	changed := *r
-	changed.BidSignature = bytes.Clone(changed.BidSignature)
-	changed.BidSignature[0] ^= 1
+	changed.Winner.Signature = bytes.Clone(changed.Winner.Signature)
+	changed.Winner.Signature[0] ^= 1
 	if _, _, _, err := verifier.round().Evaluate(t.Context(), &changed); !errors.Is(err, protocol.ErrInvalidSignatureValues) {
 		t.Fatalf("unauthenticated winner: %v", err)
 	}

@@ -50,8 +50,7 @@ fn signed_normal_vector() {
         hex::decode(role["Key"].as_str().unwrap().strip_prefix("0x").unwrap()).unwrap()
     };
     let validator = key(&manifest["Validator"]);
-    assert_eq!(record.bid.sequencer_index, 1);
-    assert!(record.other_bids.is_empty());
+    assert_eq!(record.winner.bid.sequencer_index, 1);
     for (tag, root, sig, signer) in [
         (
             b"METIS_OPEN_SIGN".as_slice(),
@@ -73,8 +72,8 @@ fn signed_normal_vector() {
         ),
         (
             b"METIS_BID_SIGN",
-            record.bid.tree_hash_root(),
-            &record.bid_signature,
+            record.winner.bid.tree_hash_root(),
+            &record.winner.signature,
             &key(&manifest["Sequencers"][0]),
         ),
     ] {
@@ -83,17 +82,22 @@ fn signed_normal_vector() {
     let input = Input::from_ssz_bytes(&record.original_input).unwrap();
     assert_eq!(input.as_ssz_bytes().as_slice(), &record.original_input[..]);
     assert_eq!(input.transactions.len(), 4);
-    assert_eq!(input.bid_gwei, record.bid.amount);
+    assert_eq!(input.bid_gwei, record.winner.bid.amount);
     assert_eq!(record.body.recovery.decision_recovery_round(), 0);
     assert_eq!(
-        record.descriptor,
+        record.winner.descriptor,
         ObjectDescriptor::new(1, 1, &record.original_input)
     );
     assert_eq!(
-        payload_commitment(Hash(record.bid.auction_id), record.descriptor, &[]).0,
+        payload_commitment(
+            Hash(record.winner.bid.auction_id),
+            record.winner.descriptor,
+            &[]
+        )
+        .0,
         record.body.payload
     );
-    assert_eq!(record.bid.payload, record.body.payload);
+    assert_eq!(record.winner.bid.payload, record.body.payload);
     assert_eq!(record.body.execution_hash, record.header.execution_hash);
     let mut context = b"METIS_HEIGHT_CONTEXT".to_vec();
     context.resize(32, 0);
@@ -105,16 +109,14 @@ fn signed_normal_vector() {
         metis_protocol::keccak256(&context).0
     );
     assert_eq!(record.body.open_root, record.open.tree_hash_root().0);
-    let winner = record.bid.id();
+    let winner = record.winner.bid.id();
     assert_eq!(record.selection.winning_bid, winner);
-    assert_eq!(
-        record.body.bid_set_root,
-        tree_hash::mix_in_length(&tree_hash::merkle_root(winner.as_slice(), 16), 1).0
-    );
     assert_eq!(record.body.selection_root, record.selection.id());
     assert_eq!(record.body.unsigned().root().0, record.header.body_root);
-    assert_eq!(record.selection.bid_set_root, record.body.bid_set_root);
-    assert_eq!(record.header.execution_hash, record.bid.execution_hash);
+    assert_eq!(
+        record.header.execution_hash,
+        record.winner.bid.execution_hash
+    );
     // Parent BlockID carried by the second signed Open in the accepted history.
     let mut domain = [0; 32];
     domain[..14].copy_from_slice(b"METIS_BLOCK_ID");

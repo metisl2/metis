@@ -94,7 +94,7 @@ func (n *Auction) poolBid(ctx context.Context, clock Clock, s *rolesigner.Signer
 	if err := n.SignBid(ctx, clock, s, r, index, input); err != nil {
 		return protocol.SignedBid{}, err
 	}
-	return protocol.SignedBid{Bid: r.Bid, Signature: r.BidSignature, Descriptor: r.Descriptor}, nil
+	return r.Winner, nil
 }
 func (n *Auction) buildFreshPoolBid(ctx context.Context, clock Clock, s *rolesigner.Signer, p TransactionSource, r *protocol.Record, index uint64, prices PoolBidPrices) (protocol.SignedBid, error) {
 	var zero protocol.SignedBid
@@ -180,7 +180,7 @@ func (n *Auction) SelectedInput(s *rolesigner.Signer, r *protocol.Record, plan [
 	if !bytes.Equal(verified, plan) {
 		return nil, errors.New("selected plan differs from verified source")
 	}
-	if r.Bid.SequencerIndex != index {
+	if r.Winner.Bid.SequencerIndex != index {
 		return nil, errors.New("not the selected sequencer")
 	}
 	if _, err := n.DecisionBody(r); err != nil {
@@ -189,11 +189,11 @@ func (n *Auction) SelectedInput(s *rolesigner.Signer, r *protocol.Record, plan [
 	if _, _, err := n.RevealWindow(r); err != nil {
 		return nil, err
 	}
-	bid, raw, err := s.Intent(r.Open.Height, protocol.BidSigning, r.Open.Attempt, r.Bid.Amount)
+	bid, raw, err := s.Intent(r.Open.Height, protocol.BidSigning, r.Open.Attempt, r.Winner.Bid.Amount)
 	if err != nil {
 		return nil, err
 	}
-	expected, err := protocol.MarshalSSZ(&r.Bid)
+	expected, err := protocol.MarshalSSZ(&r.Winner.Bid)
 	if err != nil || !bytes.Equal(bid, expected) {
 		return nil, errors.New("selection differs from durable bid")
 	}

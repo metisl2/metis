@@ -5,10 +5,12 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/metisl2/metis/internal/testkeys"
+	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/testgenesis"
+	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
 	"github.com/metisl2/metis/storage"
@@ -36,7 +38,7 @@ func TestPublicAuctionConflict(t *testing.T) {
 	defer func() { _ = v.Close(); _ = s.Close() }()
 	var open, selected protocol.PublicAuction
 	source.OnPublicAuction = func(a protocol.PublicAuction) {
-		if len(a.Bids) == 0 {
+		if a.Winner == nil {
 			open = a
 		} else {
 			selected = a
@@ -101,7 +103,7 @@ func TestPublicAuctionConflict(t *testing.T) {
 				receive := func(a protocol.PublicAuction) error {
 					packet := *r
 					packet.Selection, packet.SelectionSignature, packet.Body.Recovery = a.Selection, a.SelectionSignature, a.Recovery
-					_, err := n.SelectedInput(s, &packet, a.Plan, r.Bid.SequencerIndex)
+					_, err := n.SelectedInput(s, &packet, a.Plan, r.Winner.Bid.SequencerIndex)
 					return err
 				}
 				wrongPlan := selected
@@ -220,7 +222,7 @@ func TestPublicAuctionConflict(t *testing.T) {
 					signer, observed = s, nil
 					packet := *r
 					packet.Body.Recovery = notice(2, later+10).Recovery
-					if _, err := n.SelectedInput(s, &packet, first.Plan, r.Bid.SequencerIndex); err != nil {
+					if _, err := n.SelectedInput(s, &packet, first.Plan, r.Winner.Bid.SequencerIndex); err != nil {
 						t.Fatal(err)
 					}
 				case "conflicting selection":
@@ -261,4 +263,63 @@ func TestPublicAuctionConflict(t *testing.T) {
 		}
 	})
 
+}
+
+// Both auctions have the same signed winner and different timely, eligible runner-up bids.
+func TestLosingBidDoesNotChangePublication(t *testing.T) {
+	img := testgenesis.Approved(t)
+	type publication struct {
+		selection              protocol.SignDigest
+		body, authentication   common.Hash
+		record, snapshot, blob string
+	}
+	var first publication
+	for _, amount := range []uint64{1, 2} {
+		f := newRequestNodes(t, img)
+		var snapshot []byte
+		f.n.OnPublicAuction = func(a protocol.PublicAuction) {
+			if a.Winner == nil {
+				return
+			}
+			receipts, err := f.val.BidReceipts(a.Open)
+			if err != nil || len(receipts) != 2 || receipts[0].Bid.Amount != amount {
+				t.Fatalf("frozen local receipts: %v, %v", len(receipts), err)
+			}
+			swapped := a
+			swapped.Winner = &receipts[0]
+			if err := f.replica.VerifyPublicAuction(&swapped); err == nil || err.Error() != "selection differs from winner or deadline" {
+				t.Fatalf("substituted eligible bid: %v", err)
+			}
+			snapshot, err = protocol.MarshalSSZ(&a)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.block(consensus.Offer{Index: 2, Signer: f.other, Input: protocol.Input{BidGwei: amount}}, consensus.Offer{Index: 1, Signer: f.seq, Input: protocol.Input{BidGwei: 3}})
+		raw := f.steps[0].Record
+		r, err := protocol.DecodeRecord(raw)
+		if err != nil || r.Winner.Bid.SequencerIndex != 1 || len(snapshot) == 0 {
+			t.Fatal("missing selected winner", err)
+		}
+		digest, err := protocol.SigningDigest(protocol.SelectionSigning, &r.Selection)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, blobs, err := da.BuildBatch([][]byte{raw}, common.HexToHash("0x04"), protocol.BlockIDDomain(f.n.profile.BlockDomain))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(blobs) != 1 {
+			t.Fatalf("expected one published blob, got %d", len(blobs))
+		}
+		got := publication{
+			selection: digest, body: r.Header.BodyRoot, authentication: m.AuthListCommitment,
+			record: string(raw), snapshot: string(snapshot), blob: string(blobs[0][:]),
+		}
+		if amount == 1 {
+			first = got
+		} else if got != first {
+			t.Fatal("runner-up changed a signed record, snapshot, published blob or commitment")
+		}
+	}
 }

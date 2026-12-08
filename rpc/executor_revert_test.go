@@ -113,7 +113,7 @@ func TestArchivedBatchGasRollback(t *testing.T) {
 	execute := func(raws [][]byte) (*execution.Candidate, error) {
 		branch := input
 		branch.Transactions = raws
-		run, err := node.PreExecuteNormal(t.Context(), &rec.Open, rec.Bid.SequencerIndex, &branch)
+		run, err := node.PreExecuteNormal(t.Context(), &rec.Open, rec.Winner.Bid.SequencerIndex, &branch)
 		if err != nil {
 			return nil, err
 		}

@@ -436,7 +436,7 @@ func checkPoolBidRetry(t *testing.T, n *Node, clock consensus.Clock, validator, 
 		t.Fatal(err)
 	}
 	err = n.auction().SignBid(t.Context(), clock, sequencer, &record, 1, protocol.Input{Coinbase: sequencer.Address(), BidGwei: prices.FundedGwei, Transactions: txs})
-	raised := protocol.SignedBid{Bid: record.Bid, Signature: record.BidSignature, Descriptor: record.Descriptor}
+	raised := record.Winner
 	if err != nil || raised.Bid.Amount != prices.FundedGwei {
 		t.Fatalf("raised bid: %v", err)
 	}

@@ -50,7 +50,8 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Header.Kind != uint8(protocol.InvalidPayload) || r.Body.Predicate != consensus.InvalidCandidateSSZ || len(r.OtherBids) != protocol.MaxSequencers-1 || !bytes.Equal(r.OriginalInput, evidence) {
+	checkFullAuctionReceipts(t, f, r)
+	if r.Header.Kind != uint8(protocol.InvalidPayload) || r.Body.Predicate != consensus.InvalidCandidateSSZ || !bytes.Equal(r.OriginalInput, evidence) {
 		t.Fatal("incorrect signed maximum evidence")
 	}
 	domain := protocol.BlockIDDomain(f.n.profile.BlockDomain)
@@ -199,23 +200,19 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 // The SSZ fixed section includes offsets and the round-zero recovery union.
 func TestRecordSizeEnvelope(t *testing.T) {
 	const signatureBytes = 3309
-	const base = 1235 + 4*(4+signatureBytes)
-	const signedBid = 144 + 4 + signatureBytes + 44 + 4
+	const base = 1171 + 4*(4+signatureBytes)
 	const signedNotice = 6*32 + 5*8 + 2 + 4 + signatureBytes
 	for _, kind := range []protocol.CommitResult{protocol.Normal, protocol.NoReveal, protocol.InvalidPayload} {
 		for _, round := range []uint64{0, 1} {
-			r := protocol.Record{Header: protocol.ResultHeader{Kind: uint8(kind)}, OtherBids: make([]protocol.SignedBid, protocol.MaxSequencers-1)}
+			r := protocol.Record{Header: protocol.ResultHeader{Kind: uint8(kind)}}
 			r.OpenSignature = make([]byte, signatureBytes)
-			r.BidSignature = make([]byte, signatureBytes)
+			r.Winner.Signature = make([]byte, signatureBytes)
 			r.SelectionSignature = make([]byte, signatureBytes)
 			r.Signature = make([]byte, signatureBytes)
-			for i := range r.OtherBids {
-				r.OtherBids[i].Signature = make([]byte, signatureBytes)
-			}
 			if kind != protocol.NoReveal {
 				r.OriginalInput = make([]byte, consensus.MaxCandidateBytes)
 			}
-			want := base + len(r.OtherBids)*signedBid + len(r.OriginalInput)
+			want := base + len(r.OriginalInput)
 			if round > 0 {
 				r.Body.Recovery = protocol.DecisionRecovery{DecisionRecoveryRound: round, ActualRecoveryNotice: &protocol.SignedRecoveryNotice{Notice: protocol.RecoveryNotice{RecoveryRound: round}, OriginalHeightValidatorSignature: make([]byte, signatureBytes)}}
 				want += signedNotice
@@ -252,6 +249,31 @@ func fullResourceBidSet(t *testing.T, f *requestHistory) []consensus.Offer {
 	f.normal(setup...)
 	f.withReveals(f.creationReveals(1, protocol.MaxSequencers-2), permissions...)
 	return offers
+}
+
+// These fixtures submit the highest bid last, after every other eligible member.
+func checkFullAuctionReceipts(t *testing.T, f *requestHistory, r *protocol.Record) {
+	t.Helper()
+	receipts, err := f.val.BidReceipts(r.Open)
+	if err != nil || len(receipts) != protocol.MaxSequencers {
+		t.Fatalf("H%d: got %d bid receipts, want %d: %v", r.Open.Height, len(receipts), protocol.MaxSequencers, err)
+	}
+	seen := make(map[uint64]bool)
+	round := f.replica.round()
+	for _, receipt := range receipts {
+		index := receipt.Bid.SequencerIndex
+		if seen[index] {
+			t.Fatalf("H%d: duplicate SequencerIndex %d", r.Open.Height, index)
+		}
+		seen[index] = true
+		if err := round.ValidateEntry(&r.Open, r.Selection.AuctionID, receipt); err != nil {
+			t.Fatalf("H%d: ineligible fixture bid from Sequencer %d: %v", r.Open.Height, index, err)
+		}
+	}
+	last := receipts[len(receipts)-1]
+	if last.Bid != r.Winner.Bid || last.Descriptor != r.Winner.Descriptor || !bytes.Equal(last.Signature, r.Winner.Signature) {
+		t.Fatalf("H%d: the last and highest bid did not win", r.Open.Height)
+	}
 }
 
 // Exercise full bid sets, the Amsterdam data floor and a signed recovery notice.
@@ -330,19 +352,20 @@ func TestMaximumRecoveryRecords(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := 1119185
+		checkFullAuctionReceipts(t, f, r)
+		want := 1066546
 		if kind == protocol.Normal {
-			want = 70609 + len(original)
+			want = 17970 + len(original)
 		}
 		if kind == protocol.NoReveal {
-			want = 70609
+			want = 17970
 		}
-		if len(raw) != want || r.Header.Kind != uint8(kind) || r.Body.Recovery.DecisionRecoveryRound != 1 || len(r.OtherBids) != 15 {
-			t.Fatalf("kind %d: len %d bids %d round %d", kind, len(raw), len(r.OtherBids), r.Body.Recovery.DecisionRecoveryRound)
+		if len(raw) != want || r.Header.Kind != uint8(kind) || r.Body.Recovery.DecisionRecoveryRound != 1 {
+			t.Fatalf("kind %d: len %d round %d", kind, len(raw), r.Body.Recovery.DecisionRecoveryRound)
 		}
 		if kind == protocol.InvalidPayload {
 			over := *r
-			over.Descriptor.OriginalByteLength++
+			over.Winner.Descriptor.OriginalByteLength++
 			rawOver, err := protocol.MarshalSSZ(&over)
 			if err != nil {
 				t.Fatal(err)
@@ -367,6 +390,28 @@ func TestMaximumRecoveryRecords(t *testing.T) {
 			t.Fatalf("unexpected discipline witness: %d leaves", len(w.Proof.Leaves))
 		}
 		t.Logf("kind=%d nativeLeaves=%d bitmapBytes=%d helperBytes=%d witnessRLP=%d", kind, len(w.Proof.Leaves), len(w.Proof.Bitmap), len(w.Proof.Helpers), len(encoded))
+	}
+	for i := range f.steps {
+		step := &f.steps[i]
+		record, err := protocol.DecodeRecord(step.Record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inputs, err := record.ReplayInputs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		statements, err := inputs.AuthStatements(protocol.BlockIDDomain(f.n.profile.BlockDomain))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for j := range statements {
+			root, err := protocol.HashTreeRoot(&statements[j])
+			if err != nil {
+				t.Fatal(err)
+			}
+			step.AuthStatementRoots = append(step.AuthStatementRoots, root)
+		}
 	}
 }
 

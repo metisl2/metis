@@ -39,7 +39,7 @@ func (d *interruptDirect) Bid(ctx context.Context, o protocol.Open, sig protocol
 		os.Exit(74)
 	}
 	err := receive(func() (protocol.SignedBid, error) {
-		return protocol.SignedBid{Bid: r.Bid, Signature: r.BidSignature, Descriptor: r.Descriptor}, nil
+		return r.Winner, nil
 	})
 	if err == nil && d.mode == "bid-after" {
 		os.Exit(74)
@@ -266,7 +266,7 @@ func TestLoadedAuctionReceipts(t *testing.T) {
 			}
 			for _, receipt := range receipts {
 				bid, bidAt := receipt.Bid, receipt.At
-				if bid.Bid != r.Bid || !bytes.Equal(bid.Signature, r.BidSignature) {
+				if bid.Bid != r.Winner.Bid || !bytes.Equal(bid.Signature, r.Winner.Signature) {
 					continue
 				}
 				at, input, err := storage.ReceivedDelivery(db, r.Open.Height, 0)

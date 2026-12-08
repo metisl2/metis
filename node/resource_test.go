@@ -611,7 +611,7 @@ func checkExcessWithdrawal(t *testing.T, f *requestHistory, raw []byte, input pr
 	if err != nil {
 		t.Fatal(err)
 	}
-	candidate, err := f.replica.PreExecuteNormal(t.Context(), &r.Open, r.Bid.SequencerIndex, &input)
+	candidate, err := f.replica.PreExecuteNormal(t.Context(), &r.Open, r.Winner.Bid.SequencerIndex, &input)
 	if err != nil {
 		t.Fatal(err)
 	}

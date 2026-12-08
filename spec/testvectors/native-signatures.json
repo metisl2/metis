@@ -10,9 +10,11 @@
   "rawSignatures": {
     "values": [
       "0xa1",
-      "0xb200c3"
+      "0xb200c3",
+      "0xd4e5",
+      "0xf6"
     ],
-    "framed": "0x0201000000a103000000b200c3"
+    "framed": "0x0401000000a103000000b200c302000000d4e501000000f6"
   },
   "proofOfPossession": {
     "profile": "0x8f3052043db1d1c75777c570449e88d7ec751c2a57aac003976857d612749613",

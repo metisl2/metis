@@ -181,7 +181,7 @@ The number of Peers, DHT routing results, maximum H/E, cumulative workload, and 
 
 | Data Category | Source available / Retention constraints applied |
 | --- | --- |
-| Current Open / Plan / BidSet / Selection / RecoveryNotice / Selected Reveal | Core Circuit and necessary recovery services, durable preimages, and historically certified closures; the old recovery cycles are archived by responsibility/audit, and there is no requirement for entering the Replay input for the final result |
+| Current Open / Plan / winning Bid / Selection / RecoveryNotice / Selected Reveal | Core Circuit and necessary recovery services, durable preimages, and historically certified closures; the old recovery cycles are archived by responsibility/audit, and there is no requirement for entering the Replay input for the final result |
 | SignedBlock, historical snapshots, and attribution evidence have been installed together. | Full Node actual retention scope, Archive Node, local archive or authentication Replay DA recovery; maintain all three types of real data |
 | Signed L1PublicationPlan / L1Anchor UPDATE vs. actual specification input | Precise preimage; recovered from P2P or Replay DA, non-replaceable |
 | Ethereum History: Finality/Header/Fork/Successive History: Witness | Independent sources/historical object services and verifiable archives; can reconstruct the same facts, according to DA/ZK §10 authentication; not a substitute for signed preimages |

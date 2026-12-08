@@ -47,9 +47,9 @@ func TestIndependentBidFailure(t *testing.T) {
 		if err := n.auction().SignBid(ctx, &clock, s1, &r, 1, protocol.Input{BidGwei: 60}); err != nil {
 			t.Fatal(err)
 		}
-		packet := protocol.SignedBid{Bid: r.Bid, Signature: r.BidSignature, Descriptor: r.Descriptor}
+		packet := r.Winner
 		packet.Signature[64] ^= 1
-		if err := n.round().ValidateEntry(&o, r.Bid.AuctionID, packet); err == nil || err.Error() != protocol.BidSigning.String()+": invalid signature values" {
+		if err := n.round().ValidateEntry(&o, r.Winner.Bid.AuctionID, packet); err == nil || err.Error() != protocol.BidSigning.String()+": invalid signature values" {
 			t.Fatalf("invalid higher quote: %v", err)
 		}
 		invalidChecks++
@@ -72,7 +72,7 @@ func TestIndependentBidFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if outage.calls != 2 || invalidChecks != 2 || r.Bid.Amount != ordinary.Input.BidGwei || r.Open.Parent != parent || r.Open.Attempt != 2 || r.Bid.SequencerIndex != 1 || len(r.OtherBids) != 0 {
+	if outage.calls != 2 || invalidChecks != 2 || r.Winner.Bid.Amount != ordinary.Input.BidGwei || r.Open.Parent != parent || r.Open.Attempt != 2 || r.Winner.Bid.SequencerIndex != 1 {
 		t.Fatal("bidder failure affected selection")
 	}
 }
@@ -188,7 +188,7 @@ func TestAmbiguousSelectionDeadline(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if r.Open.Attempt != 1 || r.Bid.Amount != 20 || r.Selection.SignedTime > r.Open.SelectionDeadline {
+				if r.Open.Attempt != 1 || r.Winner.Bid.Amount != 20 || r.Selection.SignedTime > r.Open.SelectionDeadline {
 					t.Fatal("recovery changed the original selection")
 				}
 			}
@@ -252,7 +252,7 @@ func TestSignedHistoryHalt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	digest, err := protocol.SigningDigest(protocol.BidSigning, &alternate.Bid)
+	digest, err := protocol.SigningDigest(protocol.BidSigning, &alternate.Winner.Bid)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,7 +264,7 @@ func TestSignedHistoryHalt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	alternate.BidSignature = protocol.NativeSignature(signature)
+	alternate.Winner.Signature = protocol.NativeSignature(signature)
 	alternateWire, err := protocol.MarshalSSZ(alternate)
 	if err != nil {
 		t.Fatal(err)
@@ -272,7 +272,7 @@ func TestSignedHistoryHalt(t *testing.T) {
 	if err := n.Import(t.Context(), alternateWire); err != nil {
 		t.Fatal("alternate valid signature", err)
 	}
-	alternate.BidSignature[0] ^= 1
+	alternate.Winner.Signature[0] ^= 1
 	alternateWire, err = protocol.MarshalSSZ(alternate)
 	if err != nil {
 		t.Fatal(err)

@@ -86,7 +86,7 @@ func prepareRecovery(s *rolesigner.Signer, ctx context.Context, offers []Offer, 
 	if err != nil || cached {
 		return err
 	}
-	winner, err := selectedOffer(offers, &r.Bid)
+	winner, err := selectedOffer(offers, &r.Winner.Bid)
 	if err != nil {
 		return err
 	}
@@ -153,7 +153,7 @@ func (o *Offer) selectedDelivery(ctx context.Context, r *protocol.Record) (Deliv
 	if o.Signer == nil {
 		return Delivery{}, errors.New("missing winner delivery service")
 	}
-	_, raw, err := o.Signer.Intent(r.Open.Height, protocol.BidSigning, r.Open.Attempt, r.Bid.Amount)
+	_, raw, err := o.Signer.Intent(r.Open.Height, protocol.BidSigning, r.Open.Attempt, r.Winner.Bid.Amount)
 	if err == nil && raw == nil {
 		return Delivery{}, errors.New("winner missing original candidate")
 	}
@@ -170,7 +170,7 @@ func (n *Auction) receiveDelivery(ctx context.Context, clock Clock, s *rolesigne
 	if receipt.fullService && at >= end && (len(raw) == 0 || at > end) {
 		raw = nil
 	} else {
-		at, err = receipt.confirmAvailable(ctx, clock, s, r.Open.Height, r.Descriptor, start, end)
+		at, err = receipt.confirmAvailable(ctx, clock, s, r.Open.Height, r.Winner.Descriptor, start, end)
 		if err != nil {
 			return 0, err
 		}
@@ -243,12 +243,12 @@ func selectedOffer(offers []Offer, bid *protocol.Bid) (*Offer, error) {
 }
 
 func (n *Auction) deliveryService(offers []Offer, r *protocol.Record) (*Offer, error) {
-	winner, err := selectedOffer(offers, &r.Bid)
+	winner, err := selectedOffer(offers, &r.Winner.Bid)
 	if err != nil {
 		return nil, err
 	}
 	if winner.Signer != nil {
-		member := n.Native.Members[r.Bid.SequencerIndex]
+		member := n.Native.Members[r.Winner.Bid.SequencerIndex]
 		if !winner.Signer.Key().Equal(member.Key) {
 			return nil, errors.New("wrong delivery signer")
 		}
@@ -315,7 +315,7 @@ func (received *deliveryReceipt) recordDirect(ctx context.Context, clock Clock, 
 	if at < serviceStart || at < received.at {
 		return errors.New("delivery clock moved backwards")
 	}
-	if uint64(len(raw)) != r.Descriptor.OriginalByteLength || protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, raw) != r.Descriptor {
+	if uint64(len(raw)) != r.Winner.Descriptor.OriginalByteLength || protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, raw) != r.Winner.Descriptor {
 		return errors.New("unattributable delivery")
 	}
 	t := telemetry.From(ctx)

@@ -115,39 +115,23 @@ func (n Round) ValidateOpen(o protocol.Open) error {
 	return err
 }
 
-func (n Round) Admit(r *protocol.Record) (common.Hash, error) {
+func (n Round) Admit(r *protocol.Record) error {
 	err := n.ValidateOpen(r.Open)
 	if err != nil {
-		return common.Hash{}, err
+		return err
 	}
 	if err = protocol.VerifySignature(n.SignaturePolicy(), protocol.OpenSigning, &r.Open, r.OpenSignature, n.Native.ValidatorKey); err != nil {
-		return common.Hash{}, err
+		return err
 	}
-	return n.AdmitEntries(r)
+	return n.validateWinner(r)
 }
 
-func (n Round) AdmitEntries(r *protocol.Record) (common.Hash, error) {
+func (n Round) validateWinner(r *protocol.Record) error {
 	id, err := r.Open.AuctionID()
 	if err != nil {
-		return common.Hash{}, err
+		return err
 	}
-	entries := append([]protocol.SignedBid{{Bid: r.Bid, Signature: r.BidSignature, Descriptor: r.Descriptor}}, r.OtherBids...)
-	set := protocol.BidSet{Entries: make([]common.Hash, len(entries))}
-	seen := make(map[uint64]bool)
-	for i, entry := range entries {
-		if err := n.ValidateEntry(&r.Open, id, entry); err != nil {
-			return common.Hash{}, err
-		}
-		if seen[entry.Bid.SequencerIndex] || i > 0 && !Better(entries[i-1], entry) {
-			return common.Hash{}, errors.New("duplicate or unordered bid")
-		}
-		seen[entry.Bid.SequencerIndex] = true
-		set.Entries[i], err = entry.Bid.BidID()
-		if err != nil {
-			return common.Hash{}, err
-		}
-	}
-	return protocol.HashTreeRoot(&set)
+	return n.ValidateEntry(&r.Open, id, r.Winner)
 }
 
 func (n Round) ValidateEntry(o *protocol.Open, id common.Hash, entry protocol.SignedBid) error {
@@ -174,19 +158,19 @@ func (n Round) ValidateEntry(o *protocol.Open, id common.Hash, entry protocol.Si
 	return nil
 }
 
-func (n Round) Selection(r *protocol.Record, set common.Hash, now uint64) (protocol.Selection, error) {
+func (n Round) Selection(r *protocol.Record, now uint64) (protocol.Selection, error) {
 	if now < r.Open.BidDeadline || now > r.Open.SelectionDeadline {
 		return protocol.Selection{}, errors.New("selection outside deadline")
 	}
-	winner, err := r.Bid.BidID()
+	winner, err := r.Winner.Bid.BidID()
 	if err != nil {
 		return protocol.Selection{}, err
 	}
-	return protocol.Selection{AuctionID: r.Bid.AuctionID, BidSetRoot: set, WinningBid: winner, SignedTime: now, RevealDeadline: now + r.Open.RevealWindow}, nil
+	return protocol.Selection{AuctionID: r.Winner.Bid.AuctionID, WinningBid: winner, SignedTime: now, RevealDeadline: now + r.Open.RevealWindow}, nil
 }
 
-func (n Round) VerifySelection(r *protocol.Record, set common.Hash) error {
-	selected, err := n.Selection(r, set, r.Selection.SignedTime)
+func (n Round) VerifySelection(r *protocol.Record) error {
+	selected, err := n.Selection(r, r.Selection.SignedTime)
 	if err != nil {
 		return err
 	}
@@ -197,11 +181,11 @@ func (n Round) VerifySelection(r *protocol.Record, set common.Hash) error {
 }
 
 func (n Round) DecisionBody(r *protocol.Record) (protocol.ResultBody, error) {
-	set, err := n.Admit(r)
+	err := n.Admit(r)
 	if err != nil {
 		return protocol.ResultBody{}, err
 	}
-	if err = n.VerifySelection(r, set); err != nil {
+	if err = n.VerifySelection(r); err != nil {
 		return protocol.ResultBody{}, err
 	}
 	openRoot, err := protocol.HashTreeRoot(&r.Open)
@@ -212,7 +196,7 @@ func (n Round) DecisionBody(r *protocol.Record) (protocol.ResultBody, error) {
 	if err != nil {
 		return protocol.ResultBody{}, err
 	}
-	return protocol.ResultBody{OpenRoot: openRoot, BidSetRoot: set, SelectionRoot: selectedRoot, Payload: common.Hash(r.Bid.Payload), ExecutionHash: n.Head.ExecutionHash, DAGasPrice: n.DAPrice(), Recovery: r.Body.Recovery}, nil
+	return protocol.ResultBody{OpenRoot: openRoot, SelectionRoot: selectedRoot, Payload: common.Hash(r.Winner.Bid.Payload), ExecutionHash: n.Head.ExecutionHash, DAGasPrice: n.DAPrice(), Recovery: r.Body.Recovery}, nil
 }
 
 func (n Round) Evaluate(ctx context.Context, r *protocol.Record) (state.BidState, *execution.Candidate, protocol.ResultBody, error) {
@@ -233,7 +217,7 @@ func (n Round) Evaluate(ctx context.Context, r *protocol.Record) (state.BidState
 		if kind != 0 && kind != protocol.NoReveal || r.Header.Time < end {
 			return zero, nil, body, errors.New("missing timely delivery judgment")
 		}
-		next, err := n.Native.ApplyDiscipline(r.Bid.SequencerIndex, r.Header.Time, protocol.NoReveal)
+		next, err := n.Native.ApplyDiscipline(r.Winner.Bid.SequencerIndex, r.Header.Time, protocol.NoReveal)
 		return next, nil, body, err
 	}
 	transition, predicate, err := n.CheckCandidate(ctx, r)
@@ -255,14 +239,14 @@ func (n Round) Evaluate(ctx context.Context, r *protocol.Record) (state.BidState
 	if transition != nil {
 		candidate = transition.Execution
 	}
-	next, err := n.Native.ApplyDiscipline(r.Bid.SequencerIndex, r.Header.Time, protocol.InvalidPayload)
+	next, err := n.Native.ApplyDiscipline(r.Winner.Bid.SequencerIndex, r.Header.Time, protocol.InvalidPayload)
 	return next, candidate, body, err
 }
 
 // CheckCandidate evaluates the committed bytes. Evaluate authenticates the
 // auction, winning bid and delivery window before applying any penalty.
 func (n Round) CheckCandidate(ctx context.Context, r *protocol.Record) (*CandidateTransition, uint8, error) {
-	if uint64(len(r.OriginalInput)) != r.Descriptor.OriginalByteLength || protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, r.OriginalInput) != r.Descriptor {
+	if uint64(len(r.OriginalInput)) != r.Winner.Descriptor.OriginalByteLength || protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, r.OriginalInput) != r.Winner.Descriptor {
 		return nil, 0, errors.New("unattributable reveal bytes")
 	}
 	var input protocol.Input
@@ -286,14 +270,14 @@ func (n Round) CheckCandidate(ctx context.Context, r *protocol.Record) (*Candida
 	if protocol.CommitResult(r.Header.Kind) == protocol.InvalidPayload && r.Body.Predicate == InvalidKeyReveal {
 		return nil, 0, errors.New("key reveal penalty lacks an invalid reveal")
 	}
-	if input.BidGwei != r.Bid.Amount {
+	if input.BidGwei != r.Winner.Bid.Amount {
 		return nil, 0, errors.New("candidate quote differs")
 	}
-	t, err := n.preExecuteNormal(ctx, &r.Open, r.Bid.SequencerIndex, &input, request)
+	t, err := n.preExecuteNormal(ctx, &r.Open, r.Winner.Bid.SequencerIndex, &input, request)
 	if err != nil {
 		return nil, 0, err
 	}
-	if t.Execution.Block.Hash() != r.Bid.ExecutionHash {
+	if t.Execution.Block.Hash() != r.Winner.Bid.ExecutionHash {
 		return t, InvalidExecutionHash, nil
 	}
 	return t, 0, nil

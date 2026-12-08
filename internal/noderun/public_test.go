@@ -508,7 +508,7 @@ func TestActiveObjectsAtInstalledParent(t *testing.T) {
 	}
 	a.OpenSignature = alternateValidatorSignature(t, openDigest)
 	a.Selection, a.SelectionSignature = r.Selection, r.SelectionSignature
-	a.Bids = append([]protocol.SignedBid{{Bid: r.Bid, Signature: r.BidSignature, Descriptor: r.Descriptor}}, r.OtherBids...)
+	a.Winner = &r.Winner
 	selected := cache()
 	// A late observer can receive the recovery snapshot as its first message.
 	// All three original references must then work without another announcement.
@@ -541,10 +541,10 @@ func TestActiveObjectsAtInstalledParent(t *testing.T) {
 	}{
 		{"plan preimage", func(a *protocol.PublicAuction) { a.Plan[len(a.Plan)-1] ^= 1 }},
 		{"parent plan", func(a *protocol.PublicAuction) { a.Plan[0] ^= 1 }},
-		{"parent role", func(a *protocol.PublicAuction) { a.OpenSignature = a.Bids[0].Signature }},
+		{"parent role", func(a *protocol.PublicAuction) { a.OpenSignature = a.Winner.Signature }},
 		{"parent block", func(a *protocol.PublicAuction) { a.Open.Parent.BlockID[0] ^= 1 }},
-		{"incomplete selection", func(a *protocol.PublicAuction) { a.Bids = nil }},
-		{"bid descriptor", func(a *protocol.PublicAuction) { a.Bids[0].Descriptor.OriginalByteLength++ }},
+		{"incomplete selection", func(a *protocol.PublicAuction) { a.Winner = nil }},
+		{"bid descriptor", func(a *protocol.PublicAuction) { a.Winner.Descriptor.OriginalByteLength++ }},
 		{"signed Notice", func(a *protocol.PublicAuction) { a.Recovery.ActualRecoveryNotice.Notice.WindowStart++ }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -571,15 +571,22 @@ func TestActiveObjectsAtInstalledParent(t *testing.T) {
 		if err = s.node.VerifyPublicAuction(&fetched); err != nil {
 			t.Fatal(err)
 		}
+		if ref == open {
+			if fetched.Winner != nil {
+				t.Fatal("Open snapshot disclosed a bid")
+			}
+		} else if fetched.Winner == nil || fetched.Winner.Bid != r.Winner.Bid || fetched.Winner.Descriptor != r.Winner.Descriptor || !bytes.Equal(fetched.Winner.Signature, r.Winner.Signature) {
+			t.Fatal("selected snapshot did not recover the original signed winner")
+		}
 		if got, err := p2p.AuctionReference(&fetched); err != nil || got != ref {
 			t.Fatalf("retrieved wrong auction stage %v for %v: %v", got, ref, err)
 		}
 	}
 	// The active-object service cannot address a Reveal by its private descriptor.
-	if _, err = s.active.ServeObject("", r.Descriptor.OriginalBytesHash[:]); err == nil {
+	if _, err = s.active.ServeObject("", r.Winner.Descriptor.OriginalBytesHash[:]); err == nil {
 		t.Fatal("private content address accepted")
 	}
-	privateQuery, _ := protocol.MarshalSSZ(&p2p.AuctionRef{Height: notice.Height, Auction: notice.Auction, Selection: common.Hash(r.Descriptor.OriginalBytesHash), Round: notice.Round})
+	privateQuery, _ := protocol.MarshalSSZ(&p2p.AuctionRef{Height: notice.Height, Auction: notice.Auction, Selection: common.Hash(r.Winner.Descriptor.OriginalBytesHash), Round: notice.Round})
 	if _, err = s.active.ServeObject("", privateQuery); err == nil {
 		t.Fatal("private content served for public reference")
 	}

@@ -99,7 +99,7 @@ func TestDedicatedRelays(t *testing.T) {
 	payload := bytes.Repeat([]byte{23}, 4096)
 	packet := maximumSelectionPacket()
 	cores[1].ServeSelections(ctx, func(_ context.Context, _ peer.ID, _ protocol.SignedRoute, got *SelectionPacket) (<-chan []byte, error) {
-		if len(got.Record.OtherBids) != len(packet.Record.OtherBids) || got.Record.Body.Recovery.DecisionRecoveryRound != 1 || !bytes.Equal(got.Plan, packet.Plan) {
+		if !bytes.Equal(got.Record.Winner.Signature, packet.Record.Winner.Signature) || got.Record.Body.Recovery.DecisionRecoveryRound != 1 || !bytes.Equal(got.Plan, packet.Plan) {
 			return nil, errors.New("incomplete selection packet")
 		}
 		ready := make(chan []byte, 1)

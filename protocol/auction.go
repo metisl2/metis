@@ -39,14 +39,14 @@ type Bid struct {
 	ExecutionHash          common.Hash
 }
 type Selection struct {
-	AuctionID, BidSetRoot, WinningBid common.Hash
-	SignedTime, RevealDeadline        uint64
+	AuctionID, WinningBid      common.Hash
+	SignedTime, RevealDeadline uint64
 }
 type ResultBody struct {
-	OpenRoot, BidSetRoot, SelectionRoot, Payload, ExecutionHash common.Hash
-	DAGasPrice                                                  uint64
-	Predicate                                                   uint8
-	Recovery                                                    DecisionRecovery
+	OpenRoot, SelectionRoot, Payload, ExecutionHash common.Hash
+	DAGasPrice                                      uint64
+	Predicate                                       uint8
+	Recovery                                        DecisionRecovery
 }
 type ResultHeader struct {
 	Instance, ProtocolProfile, ExecutionProfile                                 common.Hash
@@ -63,10 +63,7 @@ type SignedHeader struct {
 type Record struct {
 	Open               Open
 	OpenSignature      NativeSignature `ssz-max:"65536"`
-	Descriptor         ObjectDescriptor
-	Bid                Bid
-	BidSignature       NativeSignature `ssz-max:"65536"`
-	OtherBids          []SignedBid     `ssz-max:"15"`
+	Winner             SignedBid
 	Selection          Selection
 	SelectionSignature NativeSignature `ssz-max:"65536"`
 	OriginalInput      []byte          `ssz-max:"1048576"`
@@ -79,9 +76,6 @@ type SignedBid struct {
 	Bid        Bid
 	Signature  NativeSignature `ssz-max:"65536"`
 	Descriptor ObjectDescriptor
-}
-type BidSet struct {
-	Entries []common.Hash `ssz-max:"16"`
 }
 type SignedOpen struct {
 	Open      Open
@@ -125,7 +119,7 @@ type PublicAuction struct {
 	Open               Open
 	OpenSignature      NativeSignature `ssz-max:"65536"`
 	Plan               []byte          `ssz-max:"1024"`
-	Bids               []SignedBid     `ssz-max:"16"`
+	Winner             *SignedBid      `ssz-type:"optional-list"`
 	Selection          Selection
 	SelectionSignature NativeSignature `ssz-max:"65536"`
 	Recovery           DecisionRecovery
@@ -136,14 +130,15 @@ func (r *Record) PublicAuction(plan []byte) PublicAuction {
 	a := PublicAuction{Open: r.Open, OpenSignature: r.OpenSignature, Plan: plan}
 	if r.Selection != (Selection{}) {
 		a.Selection, a.SelectionSignature, a.Recovery = r.Selection, r.SelectionSignature, r.Body.Recovery
-		a.Bids = append([]SignedBid{{r.Bid, r.BidSignature, r.Descriptor}}, r.OtherBids...)
+		winner := r.Winner
+		a.Winner = &winner
 	}
 	return a
 }
 
 func (a *PublicAuction) Identities() (auction, selection common.Hash, err error) {
 	auction, err = a.Open.AuctionID()
-	if err == nil && len(a.Bids) > 0 {
+	if err == nil && a.Winner != nil {
 		selection, err = a.Selection.SelectionID()
 	}
 	return

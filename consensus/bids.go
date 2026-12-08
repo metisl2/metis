@@ -99,7 +99,7 @@ func (n *Auction) proposal(ctx context.Context, clock Clock, offer Offer, r *pro
 	if err := n.SignBid(ctx, clock, offer.Signer, &trial, offer.Index, offer.Input); err != nil {
 		return protocol.SignedBid{}, false, err
 	}
-	return protocol.SignedBid{Bid: trial.Bid, Signature: trial.BidSignature, Descriptor: trial.Descriptor}, true, nil
+	return trial.Winner, true, nil
 }
 func freezeBids(entries []protocol.SignedBid, validate func(protocol.SignedBid) bool) []protocol.SignedBid {
 	valid := make([]bool, len(entries))

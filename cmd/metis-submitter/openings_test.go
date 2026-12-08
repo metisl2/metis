@@ -66,7 +66,7 @@ func TestRangeFactsHistoricalSignatures(t *testing.T) {
 	if got, err := rangeFacts(n, manifest, [][]byte{candidate}); err != nil || !slices.Equal(got, want) {
 		t.Fatalf("equivalent historical proof gave %v, %v", got, err)
 	}
-	r.BidSignature[0] ^= 1
+	r.Winner.Signature[0] ^= 1
 	candidate, err = protocol.MarshalSSZ(r)
 	if err != nil {
 		t.Fatal(err)
@@ -74,7 +74,7 @@ func TestRangeFactsHistoricalSignatures(t *testing.T) {
 	if _, err := rangeFacts(n, manifest, [][]byte{candidate}); !errors.Is(err, protocol.ErrInvalidSignatureValues) {
 		t.Fatalf("invalid historical bid signature: %v", err)
 	}
-	r.BidSignature[0] ^= 1
+	r.Winner.Signature[0] ^= 1
 	r.OriginalInput[0] ^= 1
 	candidate, err = protocol.MarshalSSZ(r)
 	if err != nil {

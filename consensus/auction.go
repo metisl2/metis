@@ -104,8 +104,8 @@ func (n *Auction) SignBid(ctx context.Context, clock Clock, sequencer *rolesigne
 	if err != nil {
 		return err
 	}
-	r.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, r.OriginalInput)
-	r.Bid = protocol.Bid{SequencerKeyID: n.Native.Members[index].Key.ID(protocol.NetworkInstanceID(o.Instance)), AuctionID: auctionID, SequencerIndex: index, Amount: input.BidGwei, Payload: protocol.PayloadCommitment(protocol.Hash(auctionID), r.Descriptor, nil), ExecutionHash: transition.Execution.Block.Hash()}
+	r.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, r.OriginalInput)
+	r.Winner.Bid = protocol.Bid{SequencerKeyID: n.Native.Members[index].Key.ID(protocol.NetworkInstanceID(o.Instance)), AuctionID: auctionID, SequencerIndex: index, Amount: input.BidGwei, Payload: protocol.PayloadCommitment(protocol.Hash(auctionID), r.Winner.Descriptor, nil), ExecutionHash: transition.Execution.Block.Hash()}
 	if stored == nil {
 		a, err := n.Planned(o.PublicationPlan)
 		if err != nil {
@@ -120,7 +120,7 @@ func (n *Auction) SignBid(ctx context.Context, clock Clock, sequencer *rolesigne
 			return err
 		}
 	}
-	r.BidSignature, err = sequencer.SignBid(ctx, &o, &r.Bid, r.OriginalInput, clock)
+	r.Winner.Signature, err = sequencer.SignBid(ctx, &o, &r.Winner.Bid, r.OriginalInput, clock)
 	if err != nil {
 		return err
 	}
@@ -164,12 +164,11 @@ func (n *Auction) run(ctx context.Context, clock Clock, validator *rolesigner.Si
 			offers = []Offer{*selectedOffer}
 		}
 	}
-	set, err := n.Admit(r)
-	if err != nil {
+	if err := n.Admit(r); err != nil {
 		return 0, err
 	}
 	selectionCtx, end := telemetry.Start(ctx, "auction", "selection")
-	r.Selection, r.SelectionSignature, err = n.signSelection(selectionCtx, clock, validator, r, set)
+	r.Selection, r.SelectionSignature, err = n.signSelection(selectionCtx, clock, validator, r)
 	end(telemetry.Result(err))
 	if err != nil {
 		return 0, err
@@ -204,7 +203,7 @@ func (n *Auction) freezeAttempt(ctx context.Context, clock Clock, validator *rol
 		return nil, validator.CloseAttempt(o.Height, attempt)
 	}
 	w := ordered[0]
-	r.Bid, r.BidSignature, r.Descriptor, r.OtherBids = w.Bid, w.Signature, w.Descriptor, ordered[1:]
+	r.Winner = w
 	return services[receiptKey(w)], nil
 }
 
@@ -256,7 +255,7 @@ func (n *Auction) SignOpen(ctx context.Context, clock Clock, s *rolesigner.Signe
 	return
 }
 
-func (n *Auction) signSelection(ctx context.Context, clock Clock, s *rolesigner.Signer, r *protocol.Record, set common.Hash) (sel protocol.Selection, sig protocol.NativeSignature, err error) {
+func (n *Auction) signSelection(ctx context.Context, clock Clock, s *rolesigner.Signer, r *protocol.Record) (sel protocol.Selection, sig protocol.NativeSignature, err error) {
 	saved, _, err := s.Intent(r.Open.Height, protocol.SelectionSigning)
 	if err != nil {
 		return
@@ -268,11 +267,11 @@ func (n *Auction) signSelection(ctx context.Context, clock Clock, s *rolesigner.
 		}
 		now = sel.SignedTime
 	} else if now > r.Open.SelectionDeadline {
-		// Revalidating the frozen bids may have used the remaining window.
+		// Revalidating the winning bid may have used the remaining window.
 		err = s.CloseAttempt(r.Open.Height, r.Open.Attempt)
 		return
 	}
-	sel, err = n.Selection(r, set, now)
+	sel, err = n.Selection(r, now)
 	if err != nil {
 		return
 	}
@@ -316,7 +315,7 @@ func (n *Auction) Produce(ctx context.Context, clock Clock, validator *rolesigne
 	case len(r.OriginalInput) == 0:
 		r.Header.Kind = uint8(protocol.NoReveal)
 		if stamped != r.Header.Time {
-			native, err = n.Native.ApplyDiscipline(r.Bid.SequencerIndex, stamped, protocol.NoReveal)
+			native, err = n.Native.ApplyDiscipline(r.Winner.Bid.SequencerIndex, stamped, protocol.NoReveal)
 			if err != nil {
 				return nil, err
 			}

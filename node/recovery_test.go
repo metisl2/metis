@@ -80,7 +80,7 @@ func TestInterruptedRecovery(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if r.Body.Recovery.DecisionRecoveryRound != 1 || r.Bid.Amount != 20 || r.Header.Kind != uint8(protocol.Normal) {
+		if r.Body.Recovery.DecisionRecoveryRound != 1 || r.Winner.Bid.Amount != 20 || r.Header.Kind != uint8(protocol.Normal) {
 			t.Fatal("lost original responsibility")
 		}
 		if err = n.Import(t.Context(), data); err != nil {
@@ -347,7 +347,7 @@ func TestBidDeadlineAndAttemptRestart(t *testing.T) {
 		if err := n.auction().SignBid(ctx, &clock, s, &r, 1, protocol.Input{BidGwei: 20}); err != nil {
 			t.Fatal(err)
 		}
-		packet := protocol.SignedBid{Bid: r.Bid, Signature: r.BidSignature, Descriptor: r.Descriptor}
+		packet := r.Winner
 		id, err := o.AuctionID()
 		if err != nil {
 			t.Fatal(err)
@@ -392,7 +392,7 @@ func TestBidDeadlineAndAttemptRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Open.Attempt != 2 || r.Bid.Amount != 10 || r.Header.Height != 1 {
+	if r.Open.Attempt != 2 || r.Winner.Bid.Amount != 10 || r.Header.Height != 1 {
 		t.Fatal("late bid or reused attempt")
 	}
 }

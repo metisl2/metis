@@ -3,7 +3,7 @@ use crate::{DecisionRecovery, payload::ObjectDescriptor};
 use ssz_derive::{Decode, Encode};
 use ssz_types::{
     VariableList,
-    typenum::{U15, U16, U1024, U1048576},
+    typenum::{U16, U1024, U1048576},
 };
 use tree_hash_derive::TreeHash;
 
@@ -13,6 +13,7 @@ pub const INVALID_EXECUTION_HASH: u8 = 2;
 pub const INVALID_KEY_REVEAL: u8 = 3;
 
 pub use crate::signature::Signature;
+const BASE_REPLAY_SIGNATURE_COUNT: usize = 4;
 pub const MAX_RECORD_BYTES: usize = 2 << 20;
 pub type OriginalBytes = VariableList<u8, U1048576>;
 
@@ -115,7 +116,6 @@ pub struct Bid {
 #[derive(Clone, Debug, Decode, Encode, TreeHash)]
 pub struct Selection {
     pub auction_id: Root,
-    pub bid_set_root: Root,
     pub winning_bid: Root,
     pub signed_time: u64,
     pub reveal_deadline: u64,
@@ -123,7 +123,6 @@ pub struct Selection {
 #[derive(Debug, Decode, Encode, TreeHash)]
 pub struct Body {
     pub open_root: Root,
-    pub bid_set_root: Root,
     pub selection_root: Root,
     pub payload: Root,
     pub execution_hash: Root,
@@ -158,10 +157,7 @@ pub struct SignedBid {
 pub struct ReplayRecord {
     pub open: Open,
     pub open_signature: Signature,
-    pub descriptor: ObjectDescriptor,
-    pub bid: Bid,
-    pub bid_signature: Signature,
-    pub other_bids: VariableList<SignedBid, U15>,
+    pub winner: SignedBid,
     pub selection: Selection,
     pub selection_signature: Signature,
     pub original_input: OriginalBytes,
@@ -173,7 +169,6 @@ pub struct ReplayRecord {
 #[derive(Debug, Decode, Encode)]
 pub struct UnsignedBody {
     open_root: Root,
-    bid_set_root: Root,
     selection_root: Root,
     payload: Root,
     execution_hash: Root,
@@ -194,7 +189,6 @@ impl UnsignedBody {
             tree_hash::mix_in_selector(&value, selector).expect("optional notice selector");
         let fields = [
             self.open_root,
-            self.bid_set_root,
             self.selection_root,
             self.payload,
             self.execution_hash,
@@ -211,7 +205,6 @@ impl Body {
     pub fn unsigned(&self) -> UnsignedBody {
         UnsignedBody {
             open_root: self.open_root,
-            bid_set_root: self.bid_set_root,
             selection_root: self.selection_root,
             payload: self.payload,
             execution_hash: self.execution_hash,
@@ -235,7 +228,7 @@ struct ReplayBid {
 #[derive(Debug, Decode, Encode)]
 pub struct ReplayInputs {
     pub open: Open,
-    bids: VariableList<ReplayBid, U16>,
+    winner: ReplayBid,
     selection: Selection,
     original_input: OriginalBytes,
     body: UnsignedBody,
@@ -262,23 +255,10 @@ impl ReplayInputs {
     /// Attach the original signatures in obligation order for historical STF verification.
     pub fn with_signatures(self, signatures: &[Signature]) -> anyhow::Result<ReplayRecord> {
         use anyhow::{anyhow, ensure};
-        let num_bids = self.bids.len();
         let body = self.body;
-        let count = num_bids + 3 + usize::from(body.actual_recovery_notice.is_some());
-        ensure!(
-            num_bids > 0 && signatures.len() == count,
-            "incomplete raw signatures"
-        );
-        let mut bids = Vec::from(self.bids).into_iter();
-        let winner = bids.next().ok_or_else(|| anyhow!("missing winning bid"))?;
-        let other_bids = bids
-            .zip(&signatures[2..])
-            .map(|(item, signature)| SignedBid {
-                bid: item.bid,
-                signature: signature.clone(),
-                descriptor: item.descriptor,
-            })
-            .collect::<Vec<_>>();
+        let count =
+            BASE_REPLAY_SIGNATURE_COUNT + usize::from(body.actual_recovery_notice.is_some());
+        ensure!(signatures.len() == count, "incomplete raw signatures");
         let notice = body
             .actual_recovery_notice
             .map(|notice| crate::SignedRecoveryNotice::new(notice, signatures[count - 2].clone()));
@@ -288,17 +268,16 @@ impl ReplayInputs {
         let record = ReplayRecord {
             open: self.open,
             open_signature: signatures[0].clone(),
-            bid: winner.bid,
-            descriptor: winner.descriptor,
-            bid_signature: signatures[1].clone(),
-            other_bids: VariableList::new(other_bids)
-                .map_err(|err| anyhow!("invalid bid set: {err:?}"))?,
+            winner: SignedBid {
+                bid: self.winner.bid,
+                descriptor: self.winner.descriptor,
+                signature: signatures[1].clone(),
+            },
             selection: self.selection,
-            selection_signature: signatures[num_bids + 1].clone(),
+            selection_signature: signatures[2].clone(),
             original_input: self.original_input,
             body: Body {
                 open_root: body.open_root,
-                bid_set_root: body.bid_set_root,
                 selection_root: body.selection_root,
                 payload: body.payload,
                 execution_hash: body.execution_hash,
@@ -320,8 +299,7 @@ impl ReplayInputs {
         use crate::{BlockSigningDomain, Hash, HeaderRoot, derive_block_id, derive_sign_digest};
         use tree_hash::TreeHash;
         let o = &self.open;
-        anyhow::ensure!(!self.bids.is_empty(), "empty final bid set");
-        let mut roots = Vec::with_capacity(self.bids.len() + 4);
+        let mut roots = Vec::with_capacity(BASE_REPLAY_SIGNATURE_COUNT + 1);
         let mut add = |purpose, tag: &[u8], entity, key_id, object_id, root, round| {
             let digest = derive_sign_digest(
                 HeaderRoot(Hash(root)),
@@ -359,17 +337,16 @@ impl ReplayInputs {
             open,
             0,
         );
-        for bid in self.bids.iter().map(|b| &b.bid) {
-            add(
-                2,
-                b"METIS_BID_SIGN",
-                bid.sequencer_index,
-                bid.sequencer_key_id,
-                bid.id(),
-                bid.tree_hash_root().0,
-                0,
-            );
-        }
+        let bid = &self.winner.bid;
+        add(
+            2,
+            b"METIS_BID_SIGN",
+            bid.sequencer_index,
+            bid.sequencer_key_id,
+            bid.id(),
+            bid.tree_hash_root().0,
+            0,
+        );
         add(
             3,
             b"METIS_SELECTION_SIGN",
@@ -447,18 +424,12 @@ impl ReplayRecord {
     }
 
     pub fn replay_inputs(&self) -> ReplayInputs {
-        let bids = std::iter::once(ReplayBid {
-            bid: self.bid.clone(),
-            descriptor: self.descriptor,
-        })
-        .chain(self.other_bids.iter().map(|e| ReplayBid {
-            bid: e.bid.clone(),
-            descriptor: e.descriptor,
-        }))
-        .collect::<Vec<_>>();
         ReplayInputs {
             open: self.open.clone(),
-            bids: VariableList::new(bids).expect("winner and at most 15 other bids"),
+            winner: ReplayBid {
+                bid: self.winner.bid.clone(),
+                descriptor: self.winner.descriptor,
+            },
             selection: self.selection.clone(),
             original_input: self.original_input.clone(),
             body: self.body.unsigned(),
@@ -586,7 +557,7 @@ impl ReplayRecord {
             1 => ensure!(
                 Some(h.execution_height) == parent.e.checked_add(1)
                     && body.predicate == 0
-                    && self.bid.execution_hash == h.execution_hash,
+                    && self.winner.bid.execution_hash == h.execution_hash,
                 "invalid NORMAL execution anchor"
             ),
             2 | 3 => ensure!(
@@ -613,11 +584,11 @@ impl ReplayRecord {
             .concat(),
         );
         ensure!(
-            self.bid.auction_id == auction.0
+            self.winner.bid.auction_id == auction.0
                 && self.selection.auction_id == auction.0
-                && self.bid.payload == body.payload
+                && self.winner.bid.payload == body.payload
                 && body.payload
-                    == crate::payload::payload_commitment(auction, self.descriptor, &[]).0,
+                    == crate::payload::payload_commitment(auction, self.winner.descriptor, &[]).0,
             "signed payload mismatch"
         );
         let open_root = self.open.tree_hash_root().0;
@@ -631,43 +602,25 @@ impl ReplayRecord {
             body.open_root == open_root,
             "signed Open commitment mismatch"
         );
-        let packet = |b: &Bid, sig: &Signature, d: ObjectDescriptor| -> anyhow::Result<Root> {
-            ensure!(
-                b.auction_id == auction.0
-                    && d.object_type == 1
-                    && d.codec_version == 1
-                    && (1..=self.open.max_candidate_bytes).contains(&d.original_length)
-                    && b.payload == crate::payload::payload_commitment(auction, d, &[]).0,
-                "invalid bid descriptor"
-            );
-            let key = bidder(b)?;
-            ensure!(
-                key.id(instance) == b.sequencer_key_id,
-                "bid KeyID differs from parent binding"
-            );
-            signed(b"METIS_BID_SIGN", b.tree_hash_root().0, sig, key)?;
-            Ok(b.id())
-        };
-        let winner = packet(&self.bid, &self.bid_signature, self.descriptor)?;
-        let mut packets = vec![winner];
-        let mut bidders = std::collections::BTreeSet::from([self.bid.sequencer_index]);
-        let mut prev = &self.bid;
-        for other in &self.other_bids {
-            let b = &other.bid;
-            ensure!(
-                bidders.insert(b.sequencer_index)
-                    && (prev.amount > b.amount
-                        || (prev.amount == b.amount && prev.sequencer_index < b.sequencer_index)),
-                "invalid bid ordering"
-            );
-            packets.push(packet(b, &other.signature, other.descriptor)?);
-            prev = b;
-        }
-        let set = tree_hash::mix_in_length(
-            &tree_hash::merkle_root(packets.as_flattened(), 16),
-            packets.len(),
-        )
-        .0;
+        let bid = &self.winner.bid;
+        let descriptor = self.winner.descriptor;
+        ensure!(
+            descriptor.object_type == 1
+                && descriptor.codec_version == 1
+                && (1..=self.open.max_candidate_bytes).contains(&descriptor.original_length),
+            "invalid bid descriptor"
+        );
+        let key = bidder(bid)?;
+        ensure!(
+            key.id(instance) == bid.sequencer_key_id,
+            "bid KeyID differs from parent binding"
+        );
+        signed(
+            b"METIS_BID_SIGN",
+            bid.tree_hash_root().0,
+            &self.winner.signature,
+            key,
+        )?;
         let selection = self.selection.tree_hash_root().0;
         signed(
             b"METIS_SELECTION_SIGN",
@@ -677,10 +630,7 @@ impl ReplayRecord {
         )?;
         let selection_id = self.selection.id();
         ensure!(
-            body.selection_root == selection_id
-                && self.selection.winning_bid == winner
-                && self.selection.bid_set_root == set
-                && body.bid_set_root == set,
+            body.selection_root == selection_id && self.selection.winning_bid == bid.id(),
             "signed selection mismatch"
         );
         let mut start = self.selection.signed_time;
@@ -740,7 +690,7 @@ impl ReplayRecord {
             use ssz::{Decode, Encode};
             ensure!(
                 !self.original_input.is_empty()
-                    && self.descriptor == ObjectDescriptor::new(1, 1, &self.original_input),
+                    && self.winner.descriptor == ObjectDescriptor::new(1, 1, &self.original_input),
                 "unattributable reveal bytes"
             );
             let canonical = Input::from_ssz_bytes(&self.original_input)
@@ -808,7 +758,6 @@ mod key_reveal_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ssz::Encode as _;
 
     #[test]
     fn reconstructed_record_limit() {
@@ -816,40 +765,20 @@ mod tests {
             ReplayRecord::decode_canonical(include_bytes!("../../../spec/testvectors/normal.ssz"))
                 .unwrap();
         signed.original_input = VariableList::new(vec![0; 1 << 20]).unwrap();
-        let mut inputs = signed.replay_inputs();
-        inputs.bids = VariableList::new(
-            (0..16)
-                .map(|_| ReplayBid {
-                    bid: signed.bid.clone(),
-                    descriptor: signed.descriptor,
-                })
-                .collect(),
-        )
-        .unwrap();
         let signature = Signature::new(vec![0; crate::MAX_NATIVE_SIGNATURE_BYTES]).unwrap();
-        let error = inputs
-            .with_signatures(&vec![signature.clone(); 19])
-            .unwrap_err();
-        assert_eq!(error.to_string(), "oversized reconstructed record");
-
-        signed.other_bids = VariableList::new(
-            (0..15)
-                .map(|_| SignedBid {
-                    bid: signed.bid.clone(),
-                    descriptor: signed.descriptor,
-                    signature: signature.clone(),
-                })
-                .collect(),
-        )
-        .unwrap();
-        signed.open_signature = signature.clone();
-        signed.bid_signature = signature.clone();
-        signed.selection_signature = signature.clone();
-        signed.signature = signature;
-        let raw = signed.as_ssz_bytes();
-        assert!(raw.len() > MAX_RECORD_BYTES);
+        let signatures = vec![signature; 4];
+        assert!(signed.replay_inputs().with_signatures(&signatures).is_ok());
+        assert!(
+            signed
+                .replay_inputs()
+                .with_signatures(&signatures[..3])
+                .is_err()
+        );
+        let mut extra = signatures.clone();
+        extra.push(signatures[0].clone());
+        assert!(signed.replay_inputs().with_signatures(&extra).is_err());
         assert_eq!(
-            ReplayRecord::decode_canonical(&raw)
+            ReplayRecord::decode_canonical(&vec![0; MAX_RECORD_BYTES + 1])
                 .unwrap_err()
                 .to_string(),
             "oversized record"

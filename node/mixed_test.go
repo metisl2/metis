@@ -125,8 +125,8 @@ func TestMixedHistory(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if r.Header.Kind != uint8(kind) || r.Bid.SequencerIndex != winner {
-			t.Fatalf("unexpected decision: %d, %d", r.Header.Kind, r.Bid.SequencerIndex)
+		if r.Header.Kind != uint8(kind) || r.Winner.Bid.SequencerIndex != winner {
+			t.Fatalf("unexpected decision: %d, %d", r.Header.Kind, r.Winner.Bid.SequencerIndex)
 		}
 		if crashStage != "" && strconv.FormatUint(r.Header.Height, 10) == os.Getenv("METIS_MIXED_CRASH_HEIGHT") {
 			// Exercise the whole CL-only import, including trie and code access,
@@ -258,7 +258,7 @@ func TestMixedHistory(t *testing.T) {
 		t.Fatal("empty attempt", err)
 	}
 	r := produce(protocol.Normal, 1, offer(2, 80), offer(1, 40), offer(1, 80), offer(1, 900), offer(1, 10))
-	if r.Open.Attempt != 2 || r.Bid.Amount != 80 || len(r.OtherBids) != 1 || r.OtherBids[0].Bid.SequencerIndex != 2 || r.OtherBids[0].Bid.Amount != 80 || n.native.Members[2].ActiveGwei != 21000 {
+	if r.Open.Attempt != 2 || r.Winner.Bid.Amount != 80 || r.Winner.Bid.SequencerIndex != 1 || n.native.Members[2].ActiveGwei != 21000 {
 		t.Fatal("incorrect frozen bid set")
 	}
 	if sourceFile != "" {
@@ -454,12 +454,12 @@ func checkExecutionMismatch(t *testing.T, replica *Node, r *protocol.Record, raw
 	if err := protocol.UnmarshalSSZ(&input, r.OriginalInput); err != nil {
 		t.Fatal(err)
 	}
-	candidate, err := replica.PreExecuteNormal(t.Context(), &r.Open, r.Bid.SequencerIndex, &input)
+	candidate, err := replica.PreExecuteNormal(t.Context(), &r.Open, r.Winner.Bid.SequencerIndex, &input)
 	if err != nil {
 		t.Fatal(err)
 	}
 	block := candidate.Execution.Block
-	if block.Hash() == r.Bid.ExecutionHash || len(block.Transactions()) != 4 {
+	if block.Hash() == r.Winner.Bid.ExecutionHash || len(block.Transactions()) != 4 {
 		t.Fatal("expected an executable four-transaction candidate with a mismatching hash")
 	}
 	if path := os.Getenv("METIS_MIXED_HISTORY"); path != "" {
@@ -489,24 +489,17 @@ func checkExecutionMismatch(t *testing.T, replica *Node, r *protocol.Record, raw
 
 func checkFrozenAuction(t *testing.T, replica *Node, record *protocol.Record) {
 	t.Helper()
-	winner := protocol.SignedBid{Bid: record.Bid, Signature: record.BidSignature, Descriptor: record.Descriptor}
-	if len(record.OtherBids) != 1 {
-		t.Fatal("expected two eligible bidders")
-	}
-	other := record.OtherBids[0]
 	parent := replica.Head()
 	for _, tc := range []struct {
 		name, reason string
 		edit         func(*protocol.Record)
 	}{
-		{"reversed tie", "duplicate or unordered bid", func(r *protocol.Record) {
-			r.Bid, r.BidSignature, r.Descriptor = other.Bid, other.Signature, other.Descriptor
-			r.OtherBids = []protocol.SignedBid{winner}
-		}},
-		{"duplicate winner", "duplicate or unordered bid", func(r *protocol.Record) { r.OtherBids = []protocol.SignedBid{winner} }},
 		{"wrong selected bid", "selection differs from winner or deadline", func(r *protocol.Record) { r.Selection.WinningBid[0] ^= 1 }},
-		{"incomplete descriptor", "invalid candidate descriptor", func(r *protocol.Record) { r.Descriptor.OriginalByteLength = 0 }},
-		{"wrong bid signer", protocol.BidSigning.String() + ": invalid signature values", func(r *protocol.Record) { r.BidSignature = bytes.Clone(r.BidSignature); r.BidSignature[64] ^= 1 }},
+		{"incomplete descriptor", "invalid candidate descriptor", func(r *protocol.Record) { r.Winner.Descriptor.OriginalByteLength = 0 }},
+		{"wrong bid signer", protocol.BidSigning.String() + ": invalid signature values", func(r *protocol.Record) {
+			r.Winner.Signature = bytes.Clone(r.Winner.Signature)
+			r.Winner.Signature[64] ^= 1
+		}},
 	} {
 		r := *record
 		tc.edit(&r)

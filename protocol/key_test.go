@@ -154,13 +154,18 @@ func TestNativeSignaturePolicyVector(t *testing.T) {
 }
 
 func TestReconstructedRecordLimit(t *testing.T) {
-	record := ReplayRecord{Bids: make([]ReplayBid, MaxSequencers), OriginalInput: make([]byte, 1<<20)}
+	record := ReplayRecord{OriginalInput: make([]byte, 1<<20)}
 	signature := make(NativeSignature, MaxNativeSignatureBytes)
-	signatures := make([]NativeSignature, MaxSequencers+3)
-	for i := range signatures {
-		signatures[i] = signature
+	sigs := []NativeSignature{signature, signature, signature, signature}
+	if _, err := record.WithSignatures(sigs); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := record.WithSignatures(signatures); err == nil || err.Error() != "oversized reconstructed record" {
-		t.Fatalf("reconstructed record limit: %v", err)
+	for _, invalid := range [][]NativeSignature{sigs[:3], append(sigs, signature)} {
+		if _, err := record.WithSignatures(invalid); err == nil {
+			t.Fatal("accepted incorrect signature count")
+		}
+	}
+	if _, err := DecodeRecord(make([]byte, MaxRecordBytes+1)); err == nil || err.Error() != "record exceeds development limit" {
+		t.Fatalf("oversized record: %v", err)
 	}
 }

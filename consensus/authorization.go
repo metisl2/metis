@@ -29,19 +29,17 @@ func (n Round) verifyPublicAuction(a *protocol.PublicAuction, parent []byte) err
 	if err = protocol.VerifySignature(n.SignaturePolicy(), protocol.OpenSigning, &o, a.OpenSignature, n.Native.ValidatorKey); err != nil {
 		return err
 	}
-	if len(a.Bids) == 0 {
+	if a.Winner == nil {
 		if a.Selection != (protocol.Selection{}) || len(a.SelectionSignature) != 0 || a.Recovery.DecisionRecoveryRound != 0 || a.Recovery.ActualRecoveryNotice != nil {
-			return errors.New("selection without frozen bids")
+			return errors.New("selection without winning bid")
 		}
 		return nil
 	}
-	b := a.Bids[0]
-	r := protocol.Record{Open: o, Bid: b.Bid, BidSignature: b.Signature, Descriptor: b.Descriptor, OtherBids: a.Bids[1:], Selection: a.Selection, SelectionSignature: a.SelectionSignature, Body: protocol.ResultBody{Recovery: a.Recovery}}
-	set, err := n.AdmitEntries(&r)
-	if err != nil {
+	r := protocol.Record{Open: o, Winner: *a.Winner, Selection: a.Selection, SelectionSignature: a.SelectionSignature, Body: protocol.ResultBody{Recovery: a.Recovery}}
+	if err = n.validateWinner(&r); err != nil {
 		return err
 	}
-	if err = n.VerifySelection(&r, set); err != nil {
+	if err = n.VerifySelection(&r); err != nil {
 		return err
 	}
 	_, _, err = n.RevealWindow(&r)
@@ -81,10 +79,10 @@ func conflictingAuctions(a, b *protocol.PublicAuction) bool {
 	switch {
 	case a.Open.Attempt < b.Open.Attempt:
 		// Only an attempt closed without selection may be retried.
-		return len(a.Bids) != 0
+		return a.Winner != nil
 	case a.Open != b.Open:
 		return true
-	case len(a.Bids) != 0 && len(b.Bids) != 0 && a.Selection != b.Selection:
+	case a.Winner != nil && b.Winner != nil && a.Selection != b.Selection:
 		return true
 	default:
 		return conflictingNotices(a.Recovery, b.Recovery)

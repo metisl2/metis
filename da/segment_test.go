@@ -26,7 +26,7 @@ import (
 func TestRawReplayExpandedBudget(t *testing.T) {
 	const heights = 16
 	sig := make([]byte, 3309)
-	template := protocol.Record{OpenSignature: sig, BidSignature: sig, SelectionSignature: sig, Signature: sig}
+	template := protocol.Record{OpenSignature: sig, Winner: protocol.SignedBid{Signature: sig}, SelectionSignature: sig, Signature: sig}
 	inputs, err := template.ReplayInputs()
 	if err != nil {
 		t.Fatal(err)
@@ -224,7 +224,7 @@ func TestMaximumRecoveryCarriers(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw := vector.Steps[len(vector.Steps)-1].Record
-	if len(raw) != 1119185 {
+	if len(raw) != 1066546 {
 		t.Fatalf("maximum record: %d", len(raw))
 	}
 	profile, err := jsonfile.Read[struct{ BlockIDDomain common.Hash }]("../genesis/profile.json")
@@ -232,6 +232,37 @@ func TestMaximumRecoveryCarriers(t *testing.T) {
 		t.Fatal(err)
 	}
 	domain := protocol.BlockIDDomain(profile.BlockIDDomain)
+	for _, step := range vector.Steps {
+		record, err := protocol.DecodeRecord(step.Record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		replay, err := record.ReplayInputs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		statements, err := replay.AuthStatements(domain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		purposes := []protocol.SigningPurpose{protocol.OpenSigning, protocol.BidSigning, protocol.SelectionSigning}
+		signatures := []protocol.NativeSignature{record.OpenSignature, record.Winner.Signature, record.SelectionSignature}
+		if notice := record.Body.Recovery.ActualRecoveryNotice; notice != nil {
+			purposes = append(purposes, protocol.NoticeSigning)
+			signatures = append(signatures, notice.OriginalHeightValidatorSignature)
+		}
+		purposes = append(purposes, protocol.ResultSigning)
+		signatures = append(signatures, record.Signature)
+		originals := record.RawSignatures()
+		if len(statements) != len(purposes) || len(originals) != len(signatures) {
+			t.Fatalf("H%d: expected %d authentication items", record.Header.Height, len(purposes))
+		}
+		for i, purpose := range purposes {
+			if statements[i].Purpose != purpose || !bytes.Equal(originals[i], signatures[i]) {
+				t.Fatalf("H%d: wrong %s authentication at index %d", record.Header.Height, purpose, i)
+			}
+		}
+	}
 	base, err := replayManifest([][]byte{raw}, common.HexToHash("0x04"), domain)
 	if err != nil {
 		t.Fatal(err)

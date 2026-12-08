@@ -85,7 +85,7 @@ func TestDirectRevealLostACK(t *testing.T) {
 			defer func() { _ = s.Close() }()
 			raw := []byte("selected input")
 			r := protocol.Record{Open: protocol.Open{Height: 1}, Selection: protocol.Selection{SignedTime: 10, RevealDeadline: 12},
-				Descriptor: protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, raw)}
+				Winner: protocol.SignedBid{Descriptor: protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, raw)}}
 			clock := testClock(tc.firstAt)
 			winner := Offer{Direct: retryReveal{clock: &clock, raw: raw, retryAt: tc.retryAt}}
 			got, err := new(Auction).receiveDirect(t.Context(), &clock, s, &winner, &r, nil, 10)
@@ -229,6 +229,12 @@ func TestBidReceiptOrder(t *testing.T) {
 	samePrice := raise
 	samePrice.Bid.ExecutionHash[0] = 1
 	tied, higher := bid(2, 12), bid(2, 14)
+	var full []protocol.SignedBid
+	for index := uint64(1); index <= protocol.MaxSequencers; index++ {
+		full = append(full, bid(index, index))
+	}
+	descending := slices.Clone(full)
+	slices.Reverse(descending)
 	for _, tc := range []struct {
 		name          string
 		entries, want []protocol.SignedBid
@@ -236,6 +242,7 @@ func TestBidReceiptOrder(t *testing.T) {
 		{"tie after revisions", []protocol.SignedBid{first, tied, raise, samePrice, raise, lower, invalid}, []protocol.SignedBid{raise, tied}},
 		{"opposite same-price arrival", []protocol.SignedBid{samePrice, raise, tied}, []protocol.SignedBid{samePrice, tied}},
 		{"price precedes index", []protocol.SignedBid{first, higher, raise}, []protocol.SignedBid{higher, raise}},
+		{"all timely entities at capacity", full, descending},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			laterFinished := make(chan struct{})

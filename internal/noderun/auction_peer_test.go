@@ -116,13 +116,14 @@ func TestAuctionPeer(t *testing.T) {
 	})
 	s.host.ServeSelections(ctx, func(ctx context.Context, id peer.ID, route protocol.SignedRoute, pkt *p2p.SelectionPacket) (<-chan []byte, error) {
 		r := pkt.Record
+		announcement := r.PublicAuction(pkt.Plan)
 		h := r.Open.Height
 		var input []byte
 		if h == 4 && !loadProfile {
 			s.mu.Lock()
 			err := s.verifyValidator(id, route)
 			if err == nil {
-				err = n.VerifyPublicAuction(&protocol.PublicAuction{Open: r.Open, OpenSignature: r.OpenSignature, Plan: pkt.Plan, Bids: append([]protocol.SignedBid{{Bid: r.Bid, Signature: r.BidSignature, Descriptor: r.Descriptor}}, r.OtherBids...), Selection: r.Selection, SelectionSignature: r.SelectionSignature, Recovery: r.Body.Recovery})
+				err = n.VerifyPublicAuction(&announcement)
 			}
 			s.mu.Unlock()
 			if err != nil {
@@ -138,7 +139,6 @@ func TestAuctionPeer(t *testing.T) {
 		}
 		// The winner can re-fetch the original authorization from the busy
 		// Validator without its node coordinator or a public Gossip subscription.
-		announcement := protocol.PublicAuction{Open: r.Open, Bids: []protocol.SignedBid{{Bid: r.Bid}}, Selection: r.Selection, SelectionSignature: r.SelectionSignature, Recovery: r.Body.Recovery}
 		ref, err := p2p.AuctionReference(&announcement)
 		if err != nil {
 			return nil, err

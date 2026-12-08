@@ -100,7 +100,7 @@ func (a RouteAuthority) VerifyRecoveryRequest(r *protocol.Record, req protocol.R
 		return errors.New("different historical responsibility")
 	}
 	index := req.Route.Record.Index
-	if index != 0 && index != r.Bid.SequencerIndex {
+	if index != 0 && index != r.Winner.Bid.SequencerIndex {
 		return errors.New("not a party to this selection")
 	}
 	return a.VerifyRoute(req.Route, peer, now)

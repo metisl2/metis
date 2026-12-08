@@ -8,7 +8,7 @@ import (
 // ReplayRecord contains the source inputs shared by Raw and Proven Replay.
 type ReplayRecord struct {
 	Open          Open
-	Bids          []ReplayBid `ssz-max:"16"`
+	Winner        ReplayBid
 	Selection     Selection
 	OriginalInput []byte `ssz-max:"1048576"`
 	Body          UnsignedResultBody
@@ -21,11 +21,11 @@ type ReplayBid struct {
 }
 
 type UnsignedResultBody struct {
-	OpenRoot, BidSetRoot, SelectionRoot, Payload, ExecutionHash common.Hash
-	DAGasPrice                                                  uint64
-	Predicate                                                   uint8
-	DecisionRecoveryRound                                       uint64
-	ActualRecoveryNotice                                        dynssz.Union[struct {
+	OpenRoot, SelectionRoot, Payload, ExecutionHash common.Hash
+	DAGasPrice                                      uint64
+	Predicate                                       uint8
+	DecisionRecoveryRound                           uint64
+	ActualRecoveryNotice                            dynssz.Union[struct {
 		None   dynssz.None
 		Notice RecoveryNotice
 	}]
@@ -36,7 +36,7 @@ func (b *ResultBody) Unsigned() (UnsignedResultBody, error) {
 		return UnsignedResultBody{}, err
 	}
 	body := UnsignedResultBody{
-		OpenRoot: b.OpenRoot, BidSetRoot: b.BidSetRoot, SelectionRoot: b.SelectionRoot,
+		OpenRoot: b.OpenRoot, SelectionRoot: b.SelectionRoot,
 		Payload: b.Payload, ExecutionHash: b.ExecutionHash, DAGasPrice: b.DAGasPrice,
 		Predicate: b.Predicate, DecisionRecoveryRound: b.Recovery.DecisionRecoveryRound,
 	}
@@ -60,10 +60,9 @@ func (r *Record) ReplayInputs() (ReplayRecord, error) {
 	if err != nil {
 		return ReplayRecord{}, err
 	}
-	bids := make([]ReplayBid, 1, 1+len(r.OtherBids))
-	bids[0] = ReplayBid{r.Bid, r.Descriptor}
-	for _, b := range r.OtherBids {
-		bids = append(bids, ReplayBid{b.Bid, b.Descriptor})
-	}
-	return ReplayRecord{r.Open, bids, r.Selection, r.OriginalInput, body, r.Header}, nil
+	return ReplayRecord{
+		Open:      r.Open,
+		Winner:    ReplayBid{Bid: r.Winner.Bid, Descriptor: r.Winner.Descriptor},
+		Selection: r.Selection, OriginalInput: r.OriginalInput, Body: body, Header: r.Header,
+	}, nil
 }

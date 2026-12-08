@@ -97,7 +97,7 @@ func replayInterval[T any](ctx context.Context, n *Node, b storage.ReplayBundle,
 		return nil, err
 	}
 	_, profile := n.image.ProfilesAt(r.Header.Height)
-	interval, err := export(normalInterval{db: db, parent: parent, header: h, frozen: frozen, profile: profile, executionRoot: r.Header.ExecutionRoot, winner: r.Bid.SequencerIndex, input: &input})
+	interval, err := export(normalInterval{db: db, parent: parent, header: h, frozen: frozen, profile: profile, executionRoot: r.Header.ExecutionRoot, winner: r.Winner.Bid.SequencerIndex, input: &input})
 	if err != nil {
 		return nil, err
 	}

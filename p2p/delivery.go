@@ -28,7 +28,7 @@ const (
 	challengeBytes         = 16
 )
 
-var deliveryStream = method{"selection", auctionSnapshotLimit, candidateLimit, false, true}
+var deliveryStream = method{"selection", controlLimit, candidateLimit, false, true}
 
 // The handler authenticates the entire selection before acknowledging readiness.
 // A candidate can become available at any point on the live authorization.

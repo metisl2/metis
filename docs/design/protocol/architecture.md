@@ -323,7 +323,7 @@ The module is delivered in the following eight dimensions: responsibilities, aut
 
 | Main body | Actual Responsible Party | Power not possessed |
 | --- | --- | --- |
-| Active Validator | Frozen Height/Attempt, Public L1 Publication Plan, Collect and Publish Valid Bids, Select Highest Price, Verify Reveal, Sign Unique Result and Commit | No proxy construction, NORMAL or fictional balances or bonds, signature replacement instead of replay, subjective Slash |
+| Active Validator | Frozen Height/Attempt, Public L1 Publication Plan, Validate Timely Bids, Select Highest Price, Publish Winning SignedBid, Verify Reveal, Sign Unique Result and Commit | No proxy construction, NORMAL or fictional balances or bonds, signature replacement instead of replay, subjective Slash |
 | Sequencer | Independently verify the public launch plan and local Ethereum specification chain, select regular transactions and coinbase, pre-execute, sign Bid, Reveal | Does not assume E→M message scheduling/Go IMT/fee sharing; cannot be modified for signed inputs |
 | DA (L2 Operations Management) | L2DARegistry Current Owner manages two independent Vaults: DA and M→E; data publishing follows operational schedules | Do not receive Executor ETH claims, automatically obtain L1 permissions, misappropriate capital, or bypass full verification solely as a DA. |
 | Active Executor (L2) | Authorize Operator to execute E→M; the ETH fees from the first legal final state are recorded in a unified ledger, and the registry Owner receives historical earnings | Do not claim ownership, mint arbitrarily, enforce others' creditor rights, use two operating Vaults solely as Executor, or grant L1 permissions to oneself. |

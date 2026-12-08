@@ -104,16 +104,13 @@ fn maximum_signed_record_matches_geth_openings() -> anyhow::Result<()> {
         let record = hex::decode(step["Record"].as_str().unwrap().strip_prefix("0x").unwrap())?;
         let signed = metis_protocol::normal::ReplayRecord::from_ssz_bytes(&record).unwrap();
         let notice = signed.body.recovery.actual_recovery_notice();
-        sidecar.push((4 + signed.other_bids.len() + usize::from(notice.is_some())) as u8);
+        sidecar.push((4 + usize::from(notice.is_some())) as u8);
         let mut append_signature = |raw: &[u8]| {
             sidecar.extend_from_slice(&u32::try_from(raw.len()).unwrap().to_le_bytes());
             sidecar.extend_from_slice(raw);
         };
         append_signature(&signed.open_signature);
-        append_signature(&signed.bid_signature);
-        for b in signed.other_bids.iter() {
-            append_signature(&b.signature);
-        }
+        append_signature(&signed.winner.signature);
         append_signature(&signed.selection_signature);
         if let Some(n) = notice {
             append_signature(n.original_height_validator_signature());

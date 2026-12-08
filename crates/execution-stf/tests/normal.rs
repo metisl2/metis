@@ -289,9 +289,9 @@ fn check_key_reveal_evidence(
         true,
     )?;
     let mut changed = ReplayRecord::from_ssz_bytes(record).unwrap();
-    changed.bid_signature[0] ^= 1;
+    changed.winner.signature[0] ^= 1;
     let bad_signature = changed.as_ssz_bytes();
-    changed.bid_signature[0] ^= 1;
+    changed.winner.signature[0] ^= 1;
     let mut substituted = changed.original_input.to_vec();
     *substituted.last_mut().unwrap() ^= 1;
     changed.original_input = substituted.try_into().unwrap();
@@ -360,7 +360,7 @@ fn check_key_reveal_classifier(r: &ReplayRecord, input: Input, witness: &[u8]) -
     }
 
     // Isolate the native checks to pin the precedence of reveal faults over a mismatching quote.
-    input.bid_gwei = r.bid.amount + 1;
+    input.bid_gwei = r.winner.bid.amount + 1;
     input.key_reveals = last_invalid;
     changed.header.kind = 1;
     for (length, reason) in [
@@ -670,7 +670,7 @@ fn maximum_recovery_settlement() -> Result<()> {
                     (Bytes::new(), vec![])
                 };
                 if final_batch {
-                    assert_eq!((h, signed.header.kind, record.len()), (6, 3, 1_119_185));
+                    assert_eq!((h, signed.header.kind, record.len()), (6, 3, 1_066_546));
                 }
                 range.advance(&record, &witness, &header, &requests, &[], None)?;
                 Ok(())
