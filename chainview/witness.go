@@ -33,7 +33,7 @@ func (n *View) ExecutionWitness(ctx context.Context, h *types.Header) (*stateles
 			if progressErr == nil && height <= through {
 				return nil, execution.HistoryUnavailable("execution witness", "H", through+1)
 			}
-			return nil, execution.MissingHistory{Kind: "execution witness", Unit: "H", Height: height}
+			return nil, &execution.MissingHistory{Kind: "execution witness", Unit: "H", Height: height}
 		}
 		return nil, err
 	}

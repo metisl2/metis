@@ -121,10 +121,10 @@ type MissingHistory struct {
 	Height     uint64
 }
 
-func (e MissingHistory) Error() string {
+func (e *MissingHistory) Error() string {
 	return fmt.Sprintf("%s history unavailable at %s %d", e.Kind, e.Unit, e.Height)
 }
-func (MissingHistory) ErrorCode() int { return storage.HistoryUnavailableCode }
+func (*MissingHistory) ErrorCode() int { return storage.HistoryUnavailableCode }
 
 func HistoryUnavailable(kind, unit string, from uint64) error {
 	return unavailableHistory{kind, unit, from}
