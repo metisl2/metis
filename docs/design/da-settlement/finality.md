@@ -32,22 +32,22 @@ The GenesisAnchor and SettlementInstanceID are authenticated by the deployed Pro
 ### 11.2 Acceptance Algorithm
 
 ```text
-acceptRange(manifest, publications, openings, publicValues, proof):
+acceptRange(manifest, publicationLengths, openings, historyCheckpointID, post, proof):
     require authorizedProvers[msg.sender]
-    require protected settlement route enabled
-    parse strict manifest; compute BatchID; check network/profile/resource limits
-    require registeredBatchBlobCounts[BatchID] == len(manifest.blob_versioned_hashes) > 0
+    compute BatchID from the Manifest
+    require registeredBatchBlobCounts[BatchID] == len(openings) > 0
     require manifest.start_height == latestAcceptedHeight + 1 (checked)
-    require publicValues.parent_anchor == currentAcceptedOrGenesisAnchor() // all fields
+    parent = currentAnchor()
     require manifest.parent_block_id == parent.consensus_block_id
-    require manifest.end_height == publicValues.post_anchor.consensus_height
-    require manifest.last_block_id == publicValues.post_anchor.consensus_block_id
-    require publicValues matches BatchID, ReplayCommitment, domain, authorized profiles
-    require valid H/E bounds (full equality/transition certified by final proof)
-    verify ordered Publication coverage for complete Manifest from registered IDs
-    verify OpeningDigest matches PublicValues and every KZG Opening (§6)
+    require manifest.end_height == post.consensus_height
+    require manifest.last_block_id == post.consensus_block_id
+    require valid H/E bounds, CL-only inheritance and Outbox transition
     require approved HistoryRegistry authenticates exact historyCheckpointID
-    require approved historical verifier validates proof over exact PublicValues
+    derive versioned hashes from openings and check the Manifest commitment
+    verify the registered Publication for each length in the ordered exact partition
+    verify every KZG Opening and compute OpeningDigest (§6)
+    construct PublicValues using configuration, Manifest, OpeningDigest, checkpoint, parent and post
+    require approved verifier returns exact ABI true over the canonical PublicValues
     store immutable AcceptedRecord at manifest.end_height
     advance latestAcceptedHeight atomically
     emit RangeAccepted(start, end, AcceptedID, BatchID, parentAnchor, postAnchor, publicationIDs)

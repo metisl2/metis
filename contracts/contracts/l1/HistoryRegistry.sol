@@ -17,7 +17,7 @@ contract HistoryRegistry {
         bytes32 bodyRoot;
     }
 
-    /// @notice Metis network instance bound into checkpoint IDs.
+    /// @notice Ethereum genesis hash bound into checkpoint IDs.
     bytes32 public immutable network;
     /// @notice History registry instance bound into checkpoint IDs.
     bytes32 public immutable instance;
@@ -41,7 +41,7 @@ contract HistoryRegistry {
     event CheckpointRegistered(bytes32 indexed id, uint64 epoch, uint64 slot, bytes32 blockRoot, bytes32 stateRoot);
 
     /// @dev The deployment fixes the checkpoint identity parameters and the supported Beacon fork schedule.
-    /// @param network_ Metis network instance ID.
+    /// @param network_ Ethereum execution genesis hash.
     /// @param instance_ History registry instance ID.
     /// @param historyProfile_ History profile ID.
     /// @param gloasEpoch_ First epoch using the Gloas layout.

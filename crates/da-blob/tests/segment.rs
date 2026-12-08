@@ -306,7 +306,7 @@ fn accepted_fulu_range_matches_native_blob_and_solidity_record() -> anyhow::Resu
     use alloy_sol_types::SolValue;
     use metis_da_blob::{
         manifest::BatchManifest,
-        settlement::{OpeningPosition, SettlementPublicValues, opening_digest},
+        settlement::{Opening, OpeningPosition, SettlementPublicValues, opening_digest},
     };
     use metis_protocol::{BlockIDDomain, Hash};
     let vector: serde_json::Value = serde_json::from_str(include_str!(
@@ -337,6 +337,27 @@ fn accepted_fulu_range_matches_native_blob_and_solidity_record() -> anyhow::Resu
         |_| Ok(()),
     )?;
     let (z, y) = results[0];
+    let opening = &vector["opening"];
+    let commitment = hex::decode(
+        opening["Commitment"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("0x"),
+    )?;
+    let proof = hex::decode(opening["Proof"].as_str().unwrap().trim_start_matches("0x"))?;
+    let abi_opening = Opening {
+        z,
+        y,
+        commitmentHi: B256::from_slice(&commitment[..32]),
+        commitmentLo: alloy_primitives::FixedBytes::from_slice(&commitment[32..]),
+        proofHi: B256::from_slice(&proof[..32]),
+        proofLo: alloy_primitives::FixedBytes::from_slice(&proof[32..]),
+    };
+    assert_eq!(abi_opening.abi_encode(), bytes("openingABI")?);
+    assert_eq!(
+        [&hashes[0][..], &z[..], &y[..], &commitment, &proof].concat(),
+        bytes("pointEvaluationInput")?,
+    );
     let digest = opening_digest(&[OpeningPosition {
         index: 0,
         versionedHash: hashes[0],

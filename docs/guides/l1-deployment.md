@@ -16,13 +16,21 @@ Prepare the approved fresh Genesis directory as described in [Genesis and Local 
   "upgradeOwner": "<independent proxy upgrade owner>",
   "historyInstance": "<bytes32>",
   "historyProfile": "<bytes32>",
-  "settlementProfile": "<bytes32>",
+  "settlementProfile": "<approved production Profile ID>",
+  "settlementProgram": {
+    "aggregationProgramID": "<bytes32>",
+    "childProgramsCommitment": "<bytes32>",
+    "verificationKeyCommitment": "<bytes32>",
+    "backendJournalSchema": "<bytes32>"
+  },
   "rangeVerifier": {"address": "<address>", "codeHash": "<approved runtime keccak256>"},
   "finalityVerifier": {"address": "<address>", "codeHash": "<approved runtime keccak256>"},
   "publishers": ["<DA publisher>"],
   "provers": ["<prover>"]
 }
 ```
+
+The Profile commits to the approved program, source schedule and exact HistoryRegistry deployment, including its Ethereum genesis hash. The HistoryRegistry is the first CREATE from the configured deployer nonce, so release engineering can derive its address before building the adapters. Use the [canonical Profile encoding](../design/contracts/settlement.md#72-production-profile-binding) to prepare the Profile and pin the reviewed adapter runtimes. Both adapters expose `profileID()`. A change to the HistoryRegistry address or parameters, source schedule, program or journal requires recalculating the Profile and approving matching adapters. The external production delivery and real proof gate precede target deployment. [Production gates](../release.md#release-gates)
 
 Use `cast nonce "$DEPLOYER" --block pending --rpc-url "$L1_RPC_URL"` for the starting nonce. The tool derives the chain identity, settlement anchor, DA source profile schedule and configured Outbox domains from the Genesis package. It checks the reconstructed commitments against the approved file. A bridgeless Genesis supports settlement alone.
 

@@ -142,11 +142,8 @@ func readPublication(ctx context.Context, url string, id common.Hash, index uint
 	if err != nil {
 		return nil, nil, err
 	}
-	m, err := p.Manifest.ABIEncode()
-	if err != nil {
-		return nil, nil, err
-	}
-	data, err := contract.Pack("publishDA", id, index, uint32(1), m)
+	// A signed slice can be retried unchanged if a reorg removes the initial registration.
+	data, err := contract.Pack(publishBatchMethod, p.Manifest, index, uint32(1))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -746,28 +743,27 @@ func archivePublication(ctx context.Context, archives dastore.Archives, tx *type
 	return archives.Archive(ctx, m, id, blobs)
 }
 
+const publishBatchMethod = "publishBatch"
+
 func frozenPublication(tx *types.Transaction, id common.Hash, index uint32, hashes []common.Hash) (da.BatchManifest, *types.BlobTxSidecar, error) {
 	var m da.BatchManifest
 	contract, err := registryABI()
 	if err != nil {
 		return m, nil, err
 	}
-	method := contract.Methods["publishDA"]
 	data := tx.Data()
-	if len(data) < len(method.ID) || !bytes.Equal(data[:len(method.ID)], method.ID) {
+	method, err := contract.MethodById(data)
+	if err != nil || method.Name != publishBatchMethod {
 		return m, nil, errors.New("signed transaction is not a DA publication")
 	}
 	args, err := method.Inputs.Unpack(data[len(method.ID):])
 	if err != nil {
 		return m, nil, err
 	}
-	m, err = da.DecodeManifest(args[3].([]byte))
-	if err != nil {
-		return m, nil, err
-	}
+	m = *abi.ConvertType(args[0], new(da.BatchManifest)).(*da.BatchManifest)
 	got, err := m.ID()
 	sidecar := tx.BlobTxSidecar()
-	if err != nil || got != id || args[0].([32]byte) != id || args[1].(uint32) != index || args[2].(uint32) != 1 ||
+	if err != nil || got != id || args[1].(uint32) != index || args[2].(uint32) != 1 ||
 		m.VerifyBlobHashes(hashes) != nil || uint64(index) >= uint64(len(hashes)) || sidecar == nil || len(sidecar.Blobs) != 1 ||
 		len(tx.BlobHashes()) != 1 || tx.BlobHashes()[0] != hashes[index] {
 		return m, nil, errors.New("signed publication differs from frozen Batch")

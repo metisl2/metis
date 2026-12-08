@@ -14,6 +14,11 @@ import {L1BridgeEscrow} from "../contracts/l1/L1BridgeEscrow.sol";
 import {L1BridgeDispatcher} from "../contracts/l1/L1BridgeDispatcher.sol";
 import {L1AcceptedFinalityVerifier} from "../contracts/l1/L1AcceptedFinalityVerifier.sol";
 import {L1Settlement} from "../contracts/l1/L1Settlement.sol";
+import {
+    SettlementProgram,
+    settlementInstanceID,
+    settlementProgramCommitment
+} from "../contracts/l1/SettlementProfile.sol";
 
 /// @notice Simulate or broadcast one fresh deployment stage using the pinned build artifacts.
 contract DeployL1 is Script {
@@ -113,6 +118,18 @@ contract DeployL1 is Script {
         address range = development
             ? deploy("RangeVerifier", "DevelopmentProofFixtures", "")
             : externalContract("RangeVerifier", ".rangeVerifier");
+        bytes32 profile = configHash(".settlementProfile");
+        bytes32 program;
+        if (!development) {
+            program = settlementProgramCommitment(
+                SettlementProgram(
+                    configHash(".settlementProgram.aggregationProgramID"),
+                    configHash(".settlementProgram.childProgramsCommitment"),
+                    configHash(".settlementProgram.verificationKeyCommitment"),
+                    configHash(".settlementProgram.backendJournalSchema")
+                )
+            );
+        }
         address impl = deploy(
             "SettlementImplementation",
             "L1Settlement",
@@ -121,10 +138,13 @@ contract DeployL1 is Script {
                 range,
                 configHash(".outboxDomain"),
                 configHash(".successorOutboxDomain"),
-                configUint64(".outboxActivationE")
+                configUint64(".outboxActivationE"),
+                program
             )
         );
-        bytes32 instance = keccak256(abi.encode(configHash(".genesisHash"), impl));
+        // Development deploys a fresh range verifier. Production reuses the approved adapter.
+        address expectedProxy = predicted(development ? 3 : 2);
+        bytes32 instance = settlementInstanceID(block.chainid, configHash(".genesisHash"), expectedProxy);
         bytes32[] memory anchor = vm.parseJsonBytes32Array(cfg, ".anchor");
         uint256[] memory starts = vm.parseJsonUintArray(cfg, ".profileStarts");
         bytes32[] memory ids = vm.parseJsonBytes32Array(cfg, ".profiles");
@@ -142,12 +162,13 @@ contract DeployL1 is Script {
                     owner,
                     configHash(".network"),
                     instance,
-                    configHash(".settlementProfile"),
+                    profile,
                     schedule,
                     L1Settlement.GenesisAnchor(anchor[0], anchor[1], anchor[2], anchor[3])
                 )
             )
         );
+        require(target == expectedProxy, "settlement proxy address");
         address verifier = development
             ? deploy("FinalityVerifier", "DevelopmentProofFixtures", "")
             : externalContract("FinalityVerifier", ".finalityVerifier");

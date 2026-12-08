@@ -44,8 +44,8 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
 
     function testWorstCalldataByteCostFitsTransactionCap() external pure {
         // Both forks charge at most 12 extra intrinsic gas when an ABI byte becomes nonzero.
-        assertEq(CALL_GAS + 12 * uint256(52516), 13_630_192);
-        assertLt(uint256(13_630_192), 1 << 24);
+        assertEq(CALL_GAS + 12 * uint256(30724), 13_368_688);
+        assertLt(uint256(13_368_688), 1 << 24);
     }
 
     function testMaximumSettlementTransactionOsaka() external {
@@ -67,7 +67,7 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
         HistoryRegistry history = new HistoryRegistry(NETWORK, INSTANCE, PROFILE, type(uint64).max, 32);
         verifier = new DevelopmentProofFixtures();
         L1Settlement implementation =
-            new L1Settlement(history, verifier, INITIAL, scheduled ? NEXT : bytes32(0), scheduled ? ACTIVATION : 0);
+            new L1Settlement(history, verifier, INITIAL, scheduled ? NEXT : bytes32(0), scheduled ? ACTIVATION : 0, 0);
         L1Settlement.SourceProfileRange[] memory profiles = new L1Settlement.SourceProfileRange[](1);
         profiles[0] = L1Settlement.SourceProfileRange(1, PROFILE);
         registry = L1Settlement(
@@ -167,7 +167,7 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
         for (uint32 i; i < MAX_OPENINGS; ++i) {
             hashes[i] = versioned;
             cover[i] = 1;
-            opens[i] = Opening(bytes32(uint256(i) + 1), 0, infinity, infinity);
+            opens[i] = Opening(bytes32(uint256(i) + 1), 0, bytes32(infinity), 0, bytes32(infinity), 0);
             positions[i] = OpeningPosition(i, versioned, opens[i].z, 0);
         }
         BatchManifest memory manifest = BatchManifest(
@@ -208,8 +208,9 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
         );
         bytes memory proof = abi.encode(keccak256(abi.encode(values)));
         verifier.pin(abi.encode(values), proof);
-        bytes memory data = abi.encodeCall(L1Settlement.acceptRange, (manifest, cover, opens, values, proof));
-        assertEq(data.length, 52516);
+        bytes memory data =
+            abi.encodeCall(L1Settlement.acceptRange, (manifest, cover, opens, values.historyCheckpointID, post, proof));
+        assertEq(data.length, 30724);
         gasSpent = _execute(data);
         assertEq(registry.latestAcceptedHeight(), post.consensusHeight);
     }

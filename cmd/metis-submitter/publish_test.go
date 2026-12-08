@@ -53,6 +53,39 @@ func TestPublicationVector(t *testing.T) {
 	if err != nil || id != v.ID {
 		t.Fatal("publication ABI", id, err)
 	}
+
+	contract, err := registryABI()
+	if err != nil {
+		t.Fatal(err)
+	}
+	txData, err := contract.Pack("publishBatch", source.Manifest, v.Offset, uint32(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := source.Manifest.ABIEncode()
+	if err != nil || len(txData) != 4+len(canonical)+2*common.HashLength || !bytes.Equal(txData[4:4+len(canonical)], canonical) {
+		t.Fatal("publication calldata does not carry the canonical static manifest", err)
+	}
+	tx := types.NewTx(&types.BlobTx{
+		Data: txData, BlobHashes: []common.Hash{source.BlobVersionedHashes[v.Offset]},
+		Sidecar: &types.BlobTxSidecar{Blobs: make([]kzg4844.Blob, 1)},
+	})
+	decoded, _, err := frozenPublication(tx, batch, v.Offset, source.BlobVersionedHashes)
+	if err != nil || decoded != source.Manifest {
+		t.Fatal("publisher could not recover manifest from the signed archive input", err)
+	}
+	if _, _, err = frozenPublication(tx, batch, v.Offset-1, source.BlobVersionedHashes); err == nil {
+		t.Fatal("archive accepted publication with the wrong position")
+	}
+	refOnly, err := contract.Pack("publishDA", batch, v.Offset, uint32(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx = types.NewTx(&types.BlobTx{Data: refOnly})
+	if _, _, err = frozenPublication(tx, batch, v.Offset, source.BlobVersionedHashes); err == nil ||
+		!strings.Contains(err.Error(), "signed transaction is not a DA publication") {
+		t.Fatal("archive accepted a transaction without a manifest", err)
+	}
 }
 
 func TestReplacementCap(t *testing.T) {

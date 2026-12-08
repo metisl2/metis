@@ -2,7 +2,7 @@
 pragma solidity 0.8.39;
 
 import {L1Settlement} from "./L1Settlement.sol";
-import {IProofVerifier} from "./IProofVerifier.sol";
+import {IProofVerifier, IProfiledProofVerifier, verifyProof} from "./IProofVerifier.sol";
 
 /// @notice Records proof that a particular Metis Accepted record was included in finalized Ethereum state.
 contract L1AcceptedFinalityVerifier {
@@ -27,6 +27,10 @@ contract L1AcceptedFinalityVerifier {
             address(settlement_).code.length == 0 || address(verifier_).code.length == 0
                 || address(verifier_) == address(settlement_.rangeVerifier())
         ) revert InvalidEvidence();
+        if (
+            settlement_.settlementProgram() != 0
+                && IProfiledProofVerifier(address(verifier_)).profileID() != settlement_.settlementProfile()
+        ) revert InvalidEvidence();
         settlement = settlement_;
         verifier = verifier_;
     }
@@ -48,7 +52,7 @@ contract L1AcceptedFinalityVerifier {
             checkpoint,
             acceptedID
         );
-        if (!verifier.verify(values, proof)) revert InvalidEvidence();
+        if (!verifyProof(verifier, values, proof)) revert InvalidEvidence();
         isAcceptedFinalized[acceptedID] = true;
         emit AcceptedFinalized(acceptedID, checkpoint);
     }

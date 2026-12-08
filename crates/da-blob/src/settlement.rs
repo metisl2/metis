@@ -29,6 +29,15 @@ sol! {
         StateAnchor parent;
         StateAnchor post;
     }
+    /// Static L1 transaction encoding of an EIP-4844 point opening.
+    struct Opening {
+        bytes32 z;
+        bytes32 y;
+        bytes32 commitmentHi;
+        bytes16 commitmentLo;
+        bytes32 proofHi;
+        bytes16 proofLo;
+    }
     struct OpeningPosition {
         uint32 index;
         bytes32 versionedHash;

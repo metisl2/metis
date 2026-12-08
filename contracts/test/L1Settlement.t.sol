@@ -2,7 +2,11 @@
 pragma solidity 0.8.39;
 import {Test} from "forge-std/Test.sol";
 import {Vm} from "forge-std/Vm.sol";
-import {TransparentUpgradeableProxy} from "@openzeppelin/contracts/proxy/transparent/TransparentUpgradeableProxy.sol";
+import {ProxyAdmin} from "@openzeppelin/contracts/proxy/transparent/ProxyAdmin.sol";
+import {
+    TransparentUpgradeableProxy,
+    ITransparentUpgradeableProxy
+} from "@openzeppelin/contracts/proxy/transparent/TransparentUpgradeableProxy.sol";
 import {L1Settlement} from "../contracts/l1/L1Settlement.sol";
 import {BatchManifest, batchId, publicationId} from "../contracts/l1/BatchManifest.sol";
 
@@ -22,8 +26,8 @@ import {L1AcceptedFinalityVerifier} from "../contracts/l1/L1AcceptedFinalityVeri
 /// @dev Wrapper for checking the immediate publisher and actual blob transaction context.
 contract PublicationForwarder {
     /// @dev Forward initial one-blob publication through the wrapper.
-    function forward(L1Settlement registry, bytes32 id, bytes calldata manifest) external {
-        registry.publishDA(id, 0, 1, manifest);
+    function forward(L1Settlement registry, BatchManifest calldata manifest) external returns (bytes32) {
+        return registry.publishBatch(manifest, 0, 1);
     }
 
     function accept(
@@ -31,10 +35,11 @@ contract PublicationForwarder {
         BatchManifest calldata manifest,
         uint32[] calldata lengths,
         Opening[] calldata openings,
-        SettlementPublicValues calldata values,
+        bytes32 checkpoint,
+        StateAnchor calldata post,
         bytes calldata proof
     ) external {
-        registry.acceptRange(manifest, lengths, openings, values, proof);
+        registry.acceptRange(manifest, lengths, openings, checkpoint, post, proof);
     }
 }
 
@@ -46,6 +51,7 @@ contract L1SettlementTest is Test {
     bytes32 constant INSTANCE = keccak256("instance");
     bytes32 constant PROFILE = keccak256("profile");
     address publisher = address(0x1234);
+    address private constant UPGRADE_OWNER = address(0x2345);
 
     function setUp() public {
         deploySettlement(0, 0, 0);
@@ -63,10 +69,11 @@ contract L1SettlementTest is Test {
                             new DevelopmentProofFixtures(),
                             outboxDomain,
                             successor,
-                            activationE
+                            activationE,
+                            0
                         )
                     ),
-                    address(this),
+                    UPGRADE_OWNER,
                     abi.encodeCall(
                         L1Settlement.initialize,
                         (
@@ -92,12 +99,12 @@ contract L1SettlementTest is Test {
         Opening[] memory openings = new Opening[](blobs);
         for (uint32 i; i < blobs; ++i) {
             lengths[i] = 1;
-            openings[i] = Opening(0, 0, new bytes(48), new bytes(48));
+            openings[i] = Opening(0, 0, 0, 0, 0, 0);
         }
-        SettlementPublicValues memory values;
+        StateAnchor memory post;
         bytes memory callData =
-            abi.encodeCall(L1Settlement.acceptRange, (manifest, lengths, openings, values, new bytes(32)));
-        assertEq(callData.length, 52516);
+            abi.encodeCall(L1Settlement.acceptRange, (manifest, lengths, openings, bytes32(0), post, new bytes(32)));
+        assertEq(callData.length, 30724);
     }
 
     function testFirstActiveSettlementWritesOnlyAcceptedRecordAndHead() public {
@@ -121,7 +128,7 @@ contract L1SettlementTest is Test {
 
         // The first nonempty Accepted can allocate every field and the previously empty head.
         vm.record();
-        registry.acceptRange(r.m, r.lengths, r.o, r.v, hex"aa");
+        registry.acceptRange(r.m, r.lengths, r.o, r.v.historyCheckpointID, r.v.post, hex"aa");
         (, bytes32[] memory writes) = vm.accesses(address(registry));
         bytes32 base = keccak256(abi.encode(uint64(1), uint256(13)));
         uint256 seen;
@@ -158,7 +165,7 @@ contract L1SettlementTest is Test {
         reject(r, L1Settlement.InvalidRange.selector);
         r.v.post.outbox.identity = domain;
         fixture.pin(abi.encode(r.v), hex"aa");
-        registry.acceptRange(r.m, r.lengths, r.o, r.v, hex"aa");
+        registry.acceptRange(r.m, r.lengths, r.o, r.v.historyCheckpointID, r.v.post, hex"aa");
         (, bytes32 first) = registry.readAcceptedRecord(1);
         r = rangeFixture();
         r.v.post.outbox.count++;
@@ -166,7 +173,7 @@ contract L1SettlementTest is Test {
         reject(r, L1Settlement.InvalidRange.selector);
         r.v.post.outbox.count--;
         fixture.pin(abi.encode(r.v), hex"aa");
-        registry.acceptRange(r.m, r.lengths, r.o, r.v, hex"aa");
+        registry.acceptRange(r.m, r.lengths, r.o, r.v.historyCheckpointID, r.v.post, hex"aa");
         (AcceptedRecord memory inherited, bytes32 second) = registry.readAcceptedRecord(2);
         assertEq(inherited.postAnchor.outbox.root, keccak256("epoch root"));
         assertEq(inherited.postAnchor.outbox.count, 1);
@@ -200,7 +207,7 @@ contract L1SettlementTest is Test {
         reject(r, L1Settlement.InvalidRange.selector);
         r.v.post.outbox.identity = oldDomain;
         fixture.pin(abi.encode(r.v), hex"aa");
-        registry.acceptRange(r.m, r.lengths, r.o, r.v, hex"aa");
+        registry.acceptRange(r.m, r.lengths, r.o, r.v.historyCheckpointID, r.v.post, hex"aa");
         (, bytes32 historicalID) = registry.readAcceptedRecord(1);
 
         // H2/E1 inherits the primary despite H reaching the numeric boundary.
@@ -210,7 +217,7 @@ contract L1SettlementTest is Test {
         reject(r, L1Settlement.InvalidRange.selector);
         r.v.post.outbox.identity = oldDomain;
         fixture.pin(abi.encode(r.v), hex"aa");
-        registry.acceptRange(r.m, r.lengths, r.o, r.v, hex"aa");
+        registry.acceptRange(r.m, r.lengths, r.o, r.v.historyCheckpointID, r.v.post, hex"aa");
 
         // H3/E2 may reset the count only while binding the approved new identity.
         r = rangeFixture();
@@ -223,7 +230,7 @@ contract L1SettlementTest is Test {
         r.v.post.outbox.count = 0;
         r.v.post.outbox.root = newRoot;
         fixture.pin(abi.encode(r.v), hex"aa");
-        registry.acceptRange(r.m, r.lengths, r.o, r.v, hex"aa");
+        registry.acceptRange(r.m, r.lengths, r.o, r.v.historyCheckpointID, r.v.post, hex"aa");
 
         (AcceptedRecord memory old, bytes32 oldID) = registry.readAcceptedRecord(1);
         assertEq(oldID, historicalID);
@@ -254,11 +261,11 @@ contract L1SettlementTest is Test {
         PublicationForwarder forwarder = new PublicationForwarder();
         vm.prank(publisher);
         vm.expectRevert(L1Settlement.Unauthorized.selector);
-        forwarder.forward(registry, id, abi.encode(m));
+        forwarder.forward(registry, m);
         assertEq(registry.batchBlobCount(id), 0);
 
         registry.setDAPublisher(address(forwarder), true);
-        forwarder.forward(registry, id, abi.encode(m));
+        assertEq(forwarder.forward(registry, m), id);
         bytes32 domain = keccak256("METIS_PUBLICATION_V1");
         assertTrue(registry.publications(keccak256(abi.encode(domain, INSTANCE, id, uint32(0), actual))));
         assertFalse(registry.publications(keccak256(abi.encode(domain, INSTANCE, id, uint32(0), expected))));
@@ -271,44 +278,89 @@ contract L1SettlementTest is Test {
         BatchManifest memory m =
             BatchManifest(NETWORK, 1, 1, INSTANCE, 1, 2, 0, 0, 0, TWO_BLOB_MIN_BYTES, keccak256(abi.encode(hashes)));
         bytes32 id = batchId(m);
-        bytes memory manifest = abi.encode(m);
-        assertEq(manifest.length, 352);
         bytes32[] memory part = new bytes32[](1);
         part[0] = hashes[1];
         vm.blobhashes(part);
         vm.startPrank(publisher);
-        vm.expectRevert(L1Settlement.InvalidManifest.selector);
-        registry.publishDA(id, 1, 1, bytes.concat(manifest, hex"00"));
-        vm.expectRevert(L1Settlement.InvalidManifest.selector);
-        registry.publishDA(id, 1, 1, new bytes(manifest.length - 1));
-        vm.expectRevert(L1Settlement.InvalidManifest.selector);
-        registry.publishDA(id ^ bytes32(uint256(1)), 1, 1, manifest);
-        vm.expectRevert(L1Settlement.InvalidManifest.selector);
-        registry.publishDA(id, 1, 1, "");
-        // Codec version, replay mode, both heights and encoded length are narrow integers.
+        vm.expectRevert(L1Settlement.InvalidPublication.selector);
+        registry.publishDA(id, 1, 1);
+
+        bytes memory data = abi.encodeCall(L1Settlement.publishBatch, (m, 1, 1));
+        // The static tuple decoder rejects noncanonical padding on each narrow Manifest field.
         uint256[5] memory narrowWords = [uint256(1), 2, 4, 5, 9];
         for (uint256 i; i < narrowWords.length; ++i) {
-            uint256 start = narrowWords[i] * 32;
-            manifest[start] = 0x01;
-            vm.expectRevert();
-            registry.publishDA(id, 1, 1, manifest);
-            manifest[start] = 0x00;
+            uint256 start = 4 + narrowWords[i] * 32;
+            data[start] = 0x01;
+            (bool ok,) = address(registry).call(data);
+            assertFalse(ok);
+            data[start] = 0x00;
         }
-        vm.expectRevert(L1Settlement.InvalidPublication.selector);
-        registry.publishDA(id, 0, 2, manifest);
-        assertEq(registry.batchBlobCount(id), 0);
-        registry.publishDA(id, 1, 1, manifest);
+        m.encodedLength = (16 << 20) + 1;
         vm.expectRevert(L1Settlement.InvalidManifest.selector);
-        registry.publishDA(id, 1, 1, bytes.concat(manifest, hex"00"));
-        registry.publishDA(id, 1, 1, "");
-        bytes32 publication = keccak256(abi.encode(keccak256("METIS_PUBLICATION_V1"), INSTANCE, id, uint32(1), part));
+        registry.publishBatch(m, 1, 1);
+        m.encodedLength = TWO_BLOB_MIN_BYTES;
+        vm.expectRevert(L1Settlement.InvalidPublication.selector);
+        registry.publishBatch(m, 0, 2);
+        assertEq(registry.batchBlobCount(id), 0);
+        vm.expectRevert(L1Settlement.InvalidPublication.selector);
+        registry.publishBatch(m, 2, 1);
+        vm.expectRevert(L1Settlement.InvalidPublication.selector);
+        registry.publishBatch(m, 0, 0);
+
+        vm.recordLogs();
+        assertEq(registry.publishBatch(m, 1, 1), id);
+        assertEq(registry.publishBatch(m, 1, 1), id);
+        registry.publishDA(id, 1, 1);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        assertEq(logs.length, 4);
+        assertEq(logs[0].topics[0], keccak256("BatchRegistered(bytes32,bytes)"));
+        assertEq(logs[0].topics[1], id);
+        assertEq(abi.decode(logs[0].data, (bytes)), abi.encode(m));
+        bytes32 publication = publicationId(INSTANCE, id, 1, part);
+        for (uint256 i = 1; i < logs.length; ++i) {
+            assertEq(logs[i].topics[0], keccak256("DAPublished(bytes32,bytes32,uint32)"));
+            assertEq(logs[i].topics[2], publication);
+        }
         assertTrue(registry.publications(publication));
         vm.stopPrank();
         registry.setDAPublisher(publisher, false);
         vm.prank(publisher);
         vm.expectRevert(L1Settlement.Unauthorized.selector);
-        registry.publishDA(id, 0, 1, "");
+        registry.publishDA(id, 0, 1);
+        vm.prank(publisher);
+        vm.expectRevert(L1Settlement.Unauthorized.selector);
+        registry.publishBatch(m, 0, 1);
+
+        address secondPublisher = address(0x4321);
+        registry.setDAPublisher(secondPublisher, true);
+        part[0] = hashes[0];
+        vm.blobhashes(part);
+        vm.prank(secondPublisher);
+        registry.publishDA(id, 0, 1);
+        vm.blobhashes(hashes);
+        vm.prank(secondPublisher);
+        vm.expectRevert(L1Settlement.InvalidPublication.selector);
+        registry.publishDA(id, 0, 1);
+        assertTrue(registry.publications(publicationId(INSTANCE, id, 0, part)));
         assertTrue(registry.publications(publication));
+    }
+
+    function openingFromVector(string memory json, string memory path) private pure returns (Opening memory) {
+        bytes memory commitment = vm.parseJsonBytes(json, string.concat(path, ".Commitment"));
+        bytes memory proof = vm.parseJsonBytes(json, string.concat(path, ".Proof"));
+        assertEq(commitment.length, 48);
+        assertEq(proof.length, 48);
+        (bytes32 commitmentHi, bytes16 commitmentLo) =
+            abi.decode(bytes.concat(commitment, bytes16(0)), (bytes32, bytes16));
+        (bytes32 proofHi, bytes16 proofLo) = abi.decode(bytes.concat(proof, bytes16(0)), (bytes32, bytes16));
+        return Opening(
+            vm.parseJsonBytes32(json, string.concat(path, ".Z")),
+            vm.parseJsonBytes32(json, string.concat(path, ".Y")),
+            commitmentHi,
+            commitmentLo,
+            proofHi,
+            proofLo
+        );
     }
 
     /// @dev Verify supplied blob openings through the settlement helper.
@@ -317,27 +369,92 @@ contract L1SettlementTest is Test {
         return (verifyOpenings(hashes, openings), hashes);
     }
 
-    function testPublishedFuluRangeVector() public view {
+    function testPublishedFuluRangeVector() public {
         string memory json = vm.readFile("../spec/testvectors/da/accepted-range.json");
         BatchManifest memory manifest = abi.decode(vm.parseJsonBytes(json, ".manifest"), (BatchManifest));
-        SettlementPublicValues memory v = abi.decode(vm.parseJsonBytes(json, ".publicValues"), (SettlementPublicValues));
+        bytes memory publicValues = vm.parseJsonBytes(json, ".publicValues");
+        SettlementPublicValues memory v = abi.decode(publicValues, (SettlementPublicValues));
         Opening[] memory openings = new Opening[](1);
-        openings[0] = Opening(
-            vm.parseJsonBytes32(json, ".opening.Z"),
-            vm.parseJsonBytes32(json, ".opening.Y"),
-            vm.parseJsonBytes(json, ".opening.Commitment"),
-            vm.parseJsonBytes(json, ".opening.Proof")
-        );
+        openings[0] = openingFromVector(json, ".opening");
         assertEq(batchId(manifest), v.batch);
         assertEq(v.batch, vm.parseJsonBytes32(json, ".batchID"));
         (bytes32 digest, bytes32[] memory hashes) = this.checkOpenings(openings);
+        assertEq(abi.encode(openings[0]), vm.parseJsonBytes(json, ".openingABI"));
+        Opening memory opening = openings[0];
+        assertEq(
+            abi.encodePacked(
+                hashes[0],
+                opening.z,
+                opening.y,
+                opening.commitmentHi,
+                opening.commitmentLo,
+                opening.proofHi,
+                opening.proofLo
+            ),
+            vm.parseJsonBytes(json, ".pointEvaluationInput")
+        );
+        assertNotEq(opening.commitmentLo, bytes16(0));
+        assertNotEq(opening.proofLo, bytes16(0));
         assertEq(keccak256(abi.encode(hashes)), manifest.blobHashesCommitment);
         assertEq(digest, v.openings);
         assertEq(v.openings, vm.parseJsonBytes32(json, ".openingDigest"));
-        assertEq(
-            acceptedID(v.network, v.instance, AcceptedRecord(v.batch, v.profile, v.post)),
-            vm.parseJsonBytes32(json, ".acceptedID")
+        bytes32 expected = vm.parseJsonBytes32(json, ".acceptedID");
+        assertEq(acceptedID(v.network, v.instance, AcceptedRecord(v.batch, v.profile, v.post)), expected);
+
+        HistoryRegistry history = registry.historyRegistry();
+        DevelopmentProofFixtures fixture = DevelopmentProofFixtures(address(registry.rangeVerifier()));
+        L1Settlement.SourceProfileRange[] memory schedule = new L1Settlement.SourceProfileRange[](1);
+        schedule[0] = L1Settlement.SourceProfileRange(1, v.profile);
+        L1Settlement.GenesisAnchor memory genesis = L1Settlement.GenesisAnchor(
+            v.parent.consensusBlockID,
+            v.parent.consensusStateRoot,
+            v.parent.executionBlockHash,
+            v.parent.executionStateRoot
         );
+        registry = L1Settlement(
+            address(
+                new TransparentUpgradeableProxy(
+                    address(new L1Settlement(history, fixture, 0, 0, 0, 0)),
+                    UPGRADE_OWNER,
+                    abi.encodeCall(
+                        L1Settlement.initialize, (address(this), v.network, v.instance, v.profile, schedule, genesis)
+                    )
+                )
+            )
+        );
+        registry.setDAPublisher(publisher, true);
+        registry.setProver(address(this), true);
+        vm.blobhashes(hashes);
+        vm.prank(publisher);
+        registry.publishBatch(manifest, 0, 1);
+        vm.mockCall(address(history), abi.encodeCall(history.registered, (v.historyCheckpointID)), abi.encode(true));
+        uint32[] memory lengths = new uint32[](1);
+        lengths[0] = 1;
+        // Pin the original wire bytes, then verify the new call reconstructs them exactly.
+        fixture.pin(publicValues, hex"01");
+        registry.acceptRange(manifest, lengths, openings, v.historyCheckpointID, v.post, hex"01");
+        (, bytes32 actual) = registry.readAcceptedRecord(v.post.consensusHeight);
+        assertEq(actual, expected);
+    }
+
+    function testRejectsMalformedKZGOpening() public {
+        string memory json = vm.readFile("../spec/testvectors/da/accepted-range.json");
+        Opening[] memory openings = new Opening[](1);
+        openings[0] = openingFromVector(json, ".opening");
+        Opening memory valid = openingFromVector(json, ".opening");
+        openings[0].proofLo = bytes16(0);
+        vm.expectRevert(InvalidOpening.selector);
+        this.checkOpenings(openings);
+        openings[0] = valid;
+        // The scalar modulus itself is outside the canonical range.
+        openings[0].z = 0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001;
+        vm.expectRevert(InvalidOpening.selector);
+        this.checkOpenings(openings);
+        openings[0] = valid;
+        openings[0].commitmentHi = 0;
+        openings[0].commitmentLo = 0;
+        vm.expectRevert(InvalidOpening.selector);
+        this.checkOpenings(openings);
     }
 
     /// @dev Inputs for a development settlement range and its proof.
@@ -363,12 +480,7 @@ contract L1SettlementTest is Test {
             );
             Range memory r = ranges[i];
             r.o = new Opening[](1);
-            r.o[0] = Opening(
-                vm.parseJsonBytes32(json, string.concat(prefix, ".Opening.Z")),
-                vm.parseJsonBytes32(json, string.concat(prefix, ".Opening.Y")),
-                vm.parseJsonBytes(json, string.concat(prefix, ".Opening.Commitment")),
-                vm.parseJsonBytes(json, string.concat(prefix, ".Opening.Proof"))
-            );
+            r.o[0] = openingFromVector(json, string.concat(prefix, ".Opening"));
             r.lengths = new uint32[](1);
             r.lengths[0] = 1;
             r.v.network = r.m.networkInstanceId;
@@ -396,7 +508,7 @@ contract L1SettlementTest is Test {
         registry = L1Settlement(
             address(
                 new TransparentUpgradeableProxy(
-                    address(new L1Settlement(history, fixture, 0, 0, 0)),
+                    address(new L1Settlement(history, fixture, 0, 0, 0, 0)),
                     address(this),
                     abi.encodeCall(
                         L1Settlement.initialize,
@@ -414,19 +526,19 @@ contract L1SettlementTest is Test {
             if (i == 0) {
                 r.m.endHeight = 2;
                 vm.expectRevert(L1Settlement.InvalidManifest.selector);
-                registry.publishDA(batchId(r.m), 0, 1, abi.encode(r.m));
+                registry.publishBatch(r.m, 0, 1);
                 r.m.endHeight = 1;
             }
-            registry.publishDA(r.v.batch, 0, 1, abi.encode(r.m));
+            registry.publishBatch(r.m, 0, 1);
             r.v.parent = i == 0 ? registry.currentAnchor() : ranges[i - 1].v.post;
             fixture.pin(abi.encode(r.v), hex"01");
         }
         Range memory later = ranges[2];
         vm.expectRevert(L1Settlement.InvalidRange.selector);
-        registry.acceptRange(later.m, later.lengths, later.o, later.v, hex"01");
+        registry.acceptRange(later.m, later.lengths, later.o, later.v.historyCheckpointID, later.v.post, hex"01");
         for (uint256 i; i < ranges.length; ++i) {
             Range memory r = ranges[i];
-            registry.acceptRange(r.m, r.lengths, r.o, r.v, hex"01");
+            registry.acceptRange(r.m, r.lengths, r.o, r.v.historyCheckpointID, r.v.post, hex"01");
             assertEq(abi.encode(registry.currentAnchor()), abi.encode(r.v.post));
         }
         assertEq(registry.latestAcceptedHeight(), 5);
@@ -454,7 +566,7 @@ contract L1SettlementTest is Test {
         );
         r.hashes = hashes;
         r.o = new Opening[](1);
-        r.o[0] = Opening(bytes32(uint256(7)), 0, infinity, infinity);
+        r.o[0] = Opening(bytes32(uint256(7)), 0, bytes32(bytes1(0xc0)), 0, bytes32(bytes1(0xc0)), 0);
         r.lengths = new uint32[](1);
         r.lengths[0] = 1;
         OpeningPosition[] memory positions = new OpeningPosition[](1);
@@ -472,13 +584,13 @@ contract L1SettlementTest is Test {
         r.v.post.consensusBlockID = r.m.lastBlockId;
         vm.blobhashes(hashes);
         vm.prank(publisher);
-        registry.publishDA(r.v.batch, 0, 1, abi.encode(r.m));
+        registry.publishBatch(r.m, 0, 1);
     }
 
     function reject(Range memory r, bytes4 reason) private {
         uint64 beforeH = registry.latestAcceptedHeight();
         vm.expectRevert(reason);
-        registry.acceptRange(r.m, r.lengths, r.o, r.v, hex"aa");
+        registry.acceptRange(r.m, r.lengths, r.o, r.v.historyCheckpointID, r.v.post, hex"aa");
         assertEq(registry.latestAcceptedHeight(), beforeH);
         vm.expectRevert(L1Settlement.InvalidRange.selector);
         registry.readAcceptedRecord(r.m.endHeight);
@@ -490,7 +602,7 @@ contract L1SettlementTest is Test {
         bytes memory secondCommitment = new bytes(48);
         r.o = new Opening[](2);
         r.o[0] = firstOpening;
-        r.o[1] = Opening(0, 0, secondCommitment, new bytes(48));
+        r.o[1] = Opening(0, 0, 0, 0, 0, 0);
         bytes32 first = r.hashes[0];
         bytes32 second = bytes32((uint256(sha256(secondCommitment)) & type(uint248).max) | (uint256(1) << 248));
         r.hashes = new bytes32[](2);
@@ -504,10 +616,18 @@ contract L1SettlementTest is Test {
         reversed[1] = first;
         vm.blobhashes(reversed);
         vm.prank(publisher);
-        registry.publishDA(r.v.batch, 0, 2, abi.encode(r.m));
+        registry.publishBatch(r.m, 0, 2);
         registry.setProver(address(this), true);
+        vm.mockCall(
+            address(registry.historyRegistry()),
+            abi.encodeWithSignature("registered(bytes32)", PROFILE),
+            abi.encode(true)
+        );
         r.lengths[0] = 2;
         reject(r, L1Settlement.InvalidPublication.selector);
+        r.o[0] = r.o[1];
+        r.o[1] = firstOpening;
+        reject(r, L1Settlement.InvalidRange.selector);
     }
 
     function testPublicationPartitionUsesRegisteredOffsets() public {
@@ -521,7 +641,7 @@ contract L1SettlementTest is Test {
         r.v.batch = batchId(r.m);
         vm.blobhashes(r.hashes);
         vm.prank(publisher);
-        registry.publishDA(r.v.batch, 0, 2, abi.encode(r.m));
+        registry.publishBatch(r.m, 0, 2);
         Opening memory opening = r.o[0];
         r.o = new Opening[](2);
         r.o[0] = opening;
@@ -540,7 +660,7 @@ contract L1SettlementTest is Test {
         reject(r, L1Settlement.InvalidPublication.selector);
         r.lengths = new uint32[](1);
         r.lengths[0] = 2;
-        registry.acceptRange(r.m, r.lengths, r.o, r.v, hex"aa");
+        registry.acceptRange(r.m, r.lengths, r.o, r.v.historyCheckpointID, r.v.post, hex"aa");
         assertEq(registry.latestAcceptedHeight(), 1);
     }
 
@@ -560,10 +680,10 @@ contract L1SettlementTest is Test {
         competing[0] = r.hashes[0] ^ bytes32(uint256(1));
         vm.blobhashes(competing);
         vm.prank(publisher);
-        registry.publishDA(r.v.batch, 0, 1, "");
+        registry.publishDA(r.v.batch, 0, 1);
 
         vm.recordLogs();
-        forwarder.accept(registry, r.m, r.lengths, r.o, r.v, hex"aa");
+        forwarder.accept(registry, r.m, r.lengths, r.o, r.v.historyCheckpointID, r.v.post, hex"aa");
         Vm.Log[] memory logs = vm.getRecordedLogs();
         assertEq(logs.length, 1);
         assertEq(logs[0].emitter, address(registry));
@@ -573,36 +693,96 @@ contract L1SettlementTest is Test {
         assertEq(ids[0], publicationId(INSTANCE, r.v.batch, 0, r.hashes));
     }
 
+    function testRejectsMalformedVerifierReturnsAtomically() public {
+        Range memory r = rangeFixture();
+        registry.setProver(address(this), true);
+        HistoryRegistry history = registry.historyRegistry();
+        vm.mockCall(address(history), abi.encodeCall(history.registered, (PROFILE)), abi.encode(true));
+        address verifier = address(registry.rangeVerifier());
+        bytes memory query = abi.encodeCall(registry.rangeVerifier().verify, (abi.encode(r.v), hex"aa"));
+        bytes[4] memory invalid = [bytes(""), abi.encode(false), abi.encode(uint256(2)), abi.encode(true, true)];
+        for (uint256 i; i < invalid.length; ++i) {
+            vm.mockCall(verifier, query, invalid[i]);
+            reject(r, L1Settlement.InvalidRange.selector);
+        }
+        vm.mockCallRevert(verifier, query, hex"abcd");
+        reject(r, L1Settlement.InvalidRange.selector);
+        vm.clearMockedCalls();
+        vm.mockCall(address(history), abi.encodeCall(history.registered, (PROFILE)), abi.encode(true));
+        vm.mockCall(verifier, query, abi.encode(true));
+        registry.acceptRange(r.m, r.lengths, r.o, r.v.historyCheckpointID, r.v.post, hex"aa");
+        assertEq(registry.latestAcceptedHeight(), 1);
+    }
+
+    function testProtectedUpgradePreservesAcceptedHistoryAndPendingProof() public {
+        Range memory first = rangeFixture();
+        registry.setProver(address(this), true);
+        HistoryRegistry history = registry.historyRegistry();
+        DevelopmentProofFixtures verifier = DevelopmentProofFixtures(address(registry.rangeVerifier()));
+        vm.mockCall(address(history), abi.encodeCall(history.registered, (PROFILE)), abi.encode(true));
+        verifier.pin(abi.encode(first.v), hex"aa");
+        registry.acceptRange(first.m, first.lengths, first.o, first.v.historyCheckpointID, first.v.post, hex"aa");
+        (AcceptedRecord memory original, bytes32 id) = registry.readAcceptedRecord(1);
+        MockProofVerifier finalityVerifier =
+            new MockProofVerifier(abi.encode(NETWORK, address(registry), INSTANCE, PROFILE, PROFILE, id), hex"bb");
+        L1AcceptedFinalityVerifier cache = new L1AcceptedFinalityVerifier(registry, finalityVerifier);
+        Range memory pending = rangeFixture();
+        verifier.pin(abi.encode(pending.v), hex"aa");
+
+        L1Settlement replacement = new L1Settlement(history, verifier, 0, 0, 0, 0);
+        bytes32 slot = bytes32(uint256(keccak256("eip1967.proxy.admin")) - 1);
+        ProxyAdmin admin = ProxyAdmin(address(uint160(uint256(vm.load(address(registry), slot)))));
+        ITransparentUpgradeableProxy proxy = ITransparentUpgradeableProxy(address(registry));
+        vm.expectRevert(abi.encodeWithSignature("OwnableUnauthorizedAccount(address)", address(this)));
+        admin.upgradeAndCall(proxy, address(replacement), "");
+        vm.prank(UPGRADE_OWNER);
+        admin.upgradeAndCall(proxy, address(replacement), "");
+
+        (AcceptedRecord memory retained, bytes32 retainedID) = registry.readAcceptedRecord(1);
+        assertEq(abi.encode(retained), abi.encode(original));
+        assertEq(retainedID, id);
+        assertEq(registry.settlementInstance(), INSTANCE);
+        assertTrue(registry.publications(publicationId(INSTANCE, first.v.batch, 0, first.hashes)));
+        cache.authenticateAcceptedFinality(id, PROFILE, hex"bb");
+        assertTrue(cache.isAcceptedFinalized(id));
+        registry.acceptRange(
+            pending.m, pending.lengths, pending.o, pending.v.historyCheckpointID, pending.v.post, hex"aa"
+        );
+        assertEq(registry.latestAcceptedHeight(), 2);
+    }
+
     function testRangeAtomicityAndSpecificFinality() public {
         Range memory r = rangeFixture();
         reject(r, L1Settlement.Unauthorized.selector);
         registry.setProver(address(this), true);
         DevelopmentProofFixtures fixture = DevelopmentProofFixtures(address(registry.rangeVerifier()));
-        fixture.pin(abi.encode(r.v), hex"aa");
-        // Valid KZG and an approved output still require the exact on-chain checkpoint.
+        // A registered batch and valid proof inputs still require an on-chain checkpoint.
         reject(r, L1Settlement.InvalidRange.selector);
         vm.mockCall(
             address(registry.historyRegistry()),
             abi.encodeWithSignature("registered(bytes32)", PROFILE),
             abi.encode(true)
         );
+        StateAnchor memory parent = registry.currentAnchor();
         r.v.parent.consensusStateRoot = 0;
         fixture.pin(abi.encode(r.v), hex"aa");
         reject(r, L1Settlement.InvalidRange.selector);
-        r.v.parent = registry.currentAnchor();
+        r.v.parent = parent;
         r.v.network = INSTANCE;
         fixture.pin(abi.encode(r.v), hex"aa");
         reject(r, L1Settlement.InvalidRange.selector);
         r.v.network = NETWORK;
         r.v.instance = NETWORK;
+        fixture.pin(abi.encode(r.v), hex"aa");
         reject(r, L1Settlement.InvalidRange.selector);
         r.v.instance = INSTANCE;
         r.v.profile = INSTANCE;
+        fixture.pin(abi.encode(r.v), hex"aa");
         reject(r, L1Settlement.InvalidRange.selector);
         r.v.profile = PROFILE;
-        r.o[0].commitment[0] = 0x00;
+        r.o[0].commitmentHi = 0;
         reject(r, L1Settlement.InvalidRange.selector);
-        r.o[0].commitment[0] = 0xc0;
+        r.o[0].commitmentHi = bytes32(bytes1(0xc0));
         r.m.endHeight++;
         reject(r, L1Settlement.InvalidRange.selector);
         r.m.endHeight--;
@@ -617,20 +797,21 @@ contract L1SettlementTest is Test {
         fixture.pin(abi.encode(r.v), hex"aa");
         reject(r, L1Settlement.InvalidRange.selector);
         r.v.openings = digest;
+        fixture.pin(abi.encode(r.v), hex"aa");
         vm.expectRevert(L1Settlement.InvalidRange.selector);
-        registry.acceptRange(r.m, r.lengths, r.o, r.v, hex"ab");
+        registry.acceptRange(r.m, r.lengths, r.o, r.v.historyCheckpointID, r.v.post, hex"ab");
         assertEq(registry.latestAcceptedHeight(), 0);
         vm.expectRevert(L1Settlement.InvalidRange.selector);
         registry.readAcceptedRecord(1);
-        registry.acceptRange(r.m, r.lengths, r.o, r.v, hex"aa");
+        registry.acceptRange(r.m, r.lengths, r.o, r.v.historyCheckpointID, r.v.post, hex"aa");
         (, bytes32 first) = registry.readAcceptedRecord(1);
         registry.setProver(address(123), true);
         vm.prank(address(123));
         vm.expectRevert(L1Settlement.InvalidRange.selector);
-        registry.acceptRange(r.m, r.lengths, r.o, r.v, hex"aa");
+        registry.acceptRange(r.m, r.lengths, r.o, r.v.historyCheckpointID, r.v.post, hex"aa");
         r = rangeFixture();
         DevelopmentProofFixtures(address(registry.rangeVerifier())).pin(abi.encode(r.v), hex"aa");
-        registry.acceptRange(r.m, r.lengths, r.o, r.v, hex"aa");
+        registry.acceptRange(r.m, r.lengths, r.o, r.v.historyCheckpointID, r.v.post, hex"aa");
         (, bytes32 again) = registry.readAcceptedRecord(1);
         (, bytes32 second) = registry.readAcceptedRecord(2);
         assertEq(first, again);
@@ -638,6 +819,13 @@ contract L1SettlementTest is Test {
         MockProofVerifier verifier =
             new MockProofVerifier(abi.encode(NETWORK, address(registry), INSTANCE, PROFILE, PROFILE, first), hex"bb");
         L1AcceptedFinalityVerifier cache = new L1AcceptedFinalityVerifier(registry, verifier);
+        vm.expectRevert(L1AcceptedFinalityVerifier.InvalidEvidence.selector);
+        cache.authenticateAcceptedFinality(second, PROFILE, hex"bb");
+        assertFalse(cache.isAcceptedFinalized(second));
+        bytes memory query = abi.encodeCall(
+            verifier.verify, (abi.encode(NETWORK, address(registry), INSTANCE, PROFILE, PROFILE, second), hex"bb")
+        );
+        vm.mockCall(address(verifier), query, abi.encode(true, true));
         vm.expectRevert(L1AcceptedFinalityVerifier.InvalidEvidence.selector);
         cache.authenticateAcceptedFinality(second, PROFILE, hex"bb");
         assertFalse(cache.isAcceptedFinalized(second));

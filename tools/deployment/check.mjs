@@ -8,7 +8,9 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   createPublicClient,
+  encodeDeployData,
   encodeFunctionData,
+  getContractAddress,
   parseAbi,
   zeroAddress,
   http,
@@ -17,7 +19,12 @@ import {
   zeroHash,
 } from "viem";
 import { bridgeSourceDomain } from "@metisl2/sdk/bridge";
-import { deployLocal, run } from "./l1.mjs";
+import { deployLocal, productionProfile, run } from "./l1.mjs";
+const vector = JSON.parse(readFileSync("spec/testvectors/da/settlement-profile.json"));
+assert.deepEqual(productionProfile(vector, vector.history), {
+  commitment: vector.commitment,
+  profile: vector.profile,
+});
 const [work, url] = process.argv.slice(2);
 const client = createPublicClient({ transport: http(url) });
 const [deployer, upgradeOwner, owner] = await client.request({ method: "eth_accounts" });
@@ -90,9 +97,76 @@ const external = {
   nonce: await nonce(),
   development: false,
   owner,
-  rangeVerifier: fixture.contracts.RangeVerifier,
-  finalityVerifier: fixture.contracts.FinalityVerifier,
+  settlementProgram: {
+    aggregationProgramID: id("aggregate program"),
+    childProgramsCommitment: id("approved child program selection"),
+    verificationKeyCommitment: id("aggregate verification key"),
+    backendJournalSchema: id("journal schema"),
+  },
 };
+const history = getContractAddress({ from: deployer, nonce: BigInt(external.nonce) });
+external.settlementProfile = productionProfile(external, history).profile;
+const adapter = JSON.parse(
+  readFileSync("contracts/out/ProfiledVerifierFixture.sol/ProfiledVerifierFixture.json"),
+);
+const deployAdapter = async (profile) => {
+  const hash = await client.request({
+    method: "eth_sendTransaction",
+    params: [
+      {
+        from: owner,
+        data: encodeDeployData({
+          abi: adapter.abi,
+          bytecode: adapter.bytecode.object,
+          args: [profile],
+        }),
+      },
+    ],
+  });
+  const { contractAddress: address, status } = await client.waitForTransactionReceipt({ hash });
+  assert.equal(status, "success");
+  return { address, codeHash: keccak256(await client.getCode({ address })) };
+};
+external.rangeVerifier = await deployAdapter(external.settlementProfile);
+external.finalityVerifier = await deployAdapter(external.settlementProfile);
+const wrongProfileVerifier = await deployAdapter(config.settlementProfile);
+await assert.rejects(
+  plan("missing-program", { ...external, settlementProgram: undefined }),
+  /production settlement program required/,
+);
+await assert.rejects(
+  plan("development-verifier", { ...external, rangeVerifier: fixture.contracts.RangeVerifier }),
+  /Foundry settlement failed/,
+);
+await assert.rejects(
+  plan("development-finality", {
+    ...external,
+    finalityVerifier: fixture.contracts.FinalityVerifier,
+  }),
+  /Foundry settlement failed/,
+);
+await assert.rejects(
+  plan("wrong-finality-profile", { ...external, finalityVerifier: wrongProfileVerifier }),
+  /Foundry settlement failed/,
+);
+for (const [name, overrides] of Object.entries({
+  source: { profiles: [id("wrong source")] },
+  network: { network: id("wrong Metis network") },
+  "history-profile": { historyProfile: id("wrong history profile") },
+  "history-instance": { historyInstance: id("wrong history instance") },
+  "history-fork": { gloasEpoch: external.gloasEpoch + 1 },
+  "program-key": {
+    settlementProgram: { ...external.settlementProgram, verificationKeyCommitment: zeroHash },
+  },
+  program: {
+    settlementProgram: { ...external.settlementProgram, aggregationProgramID: id("wrong program") },
+  },
+})) {
+  await assert.rejects(
+    plan("wrong-" + name, { ...external, ...overrides }),
+    /Foundry settlement failed/,
+  );
+}
 await assert.rejects(
   plan("wrong-verifier", {
     ...external,
@@ -152,6 +226,19 @@ await transfer(zeroAddress);
 const verified = await run("export", join(work, "external"), { url, file: journal });
 assert(verified.contracts.RangeVerifier.reused && verified.contracts.FinalityVerifier.reused);
 assert.deepEqual(await run("export", join(work, "external"), { url }), verified);
+const productionPlanPath = join(work, "external", "plan.json");
+const productionPlan = readFileSync(productionPlanPath);
+const missingProgram = JSON.parse(productionPlan);
+delete missingProgram.config.settlementProgram;
+try {
+  writeFileSync(productionPlanPath, JSON.stringify(missingProgram));
+  await assert.rejects(
+    run("export", join(work, "external"), { url }),
+    /production settlement program required/,
+  );
+} finally {
+  writeFileSync(productionPlanPath, productionPlan);
+}
 const factory = "0x4e59b44847b379578588920cA78FbF26c0B4956C";
 const bridge = {
   ...config,
@@ -205,6 +292,18 @@ const full = {
   finality: verified.contracts.AcceptedFinality.address,
   metis: suite.contracts.METIS,
 };
+await assert.rejects(
+  plan(
+    "bridge-development-route",
+    {
+      ...full,
+      settlementDirectory: join(work, "development"),
+      finality: fixture.contracts.AcceptedFinality.address,
+    },
+    "bridge",
+  ),
+  /production bridge requires a bound production Settlement Profile/,
+);
 await plan("bridge", full, "bridge");
 const result = await broadcast("bridge");
 assert(result.contracts.NativeTransfer.reused && result.contracts.METIS.reused);

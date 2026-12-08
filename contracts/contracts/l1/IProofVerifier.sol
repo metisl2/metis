@@ -9,3 +9,16 @@ interface IProofVerifier {
     /// @return Whether the verifier accepts the pair.
     function verify(bytes calldata publicValues, bytes calldata proof) external view returns (bool);
 }
+
+/// @notice Production adapter for a fixed and audited Settlement Profile.
+interface IProfiledProofVerifier is IProofVerifier {
+    /// @notice Identify the profile the adapter actually verifies.
+    function profileID() external view returns (bytes32);
+}
+
+/// @dev Require the exact ABI encoding of a successful boolean response.
+function verifyProof(IProofVerifier verifier, bytes memory values, bytes calldata proof) view returns (bool) {
+    (bool success, bytes memory result) =
+        address(verifier).staticcall(abi.encodeCall(IProofVerifier.verify, (values, proof)));
+    return success && result.length == 32 && abi.decode(result, (uint256)) == 1;
+}

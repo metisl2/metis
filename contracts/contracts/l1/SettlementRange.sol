@@ -44,8 +44,10 @@ struct SettlementPublicValues {
 struct Opening {
     bytes32 z;
     bytes32 y;
-    bytes commitment;
-    bytes proof;
+    bytes32 commitmentHi;
+    bytes16 commitmentLo;
+    bytes32 proofHi;
+    bytes16 proofLo;
 }
 
 /// @dev Ordered public commitment to a blob's versioned hash and opening coordinates.
@@ -71,12 +73,12 @@ function acceptedID(bytes32 network, bytes32 instance, AcceptedRecord memory r) 
 error InvalidOpening();
 
 /// @dev Derive the EIP-4844 versioned hashes in opening order.
-// forge-lint: disable-next-item(require-revert-in-loop)
 function openingHashes(Opening[] calldata openings) pure returns (bytes32[] memory hashes) {
     hashes = new bytes32[](openings.length);
     for (uint256 i; i < openings.length; ++i) {
-        if (openings[i].commitment.length != 48) revert InvalidOpening();
-        hashes[i] = bytes32(uint256(sha256(openings[i].commitment)) & (type(uint256).max >> 8)) | bytes32(bytes1(0x01));
+        Opening calldata o = openings[i];
+        bytes32 digest = sha256(abi.encodePacked(o.commitmentHi, o.commitmentLo));
+        hashes[i] = bytes32(uint256(digest) & (type(uint256).max >> 8)) | bytes32(bytes1(0x01));
     }
 }
 
@@ -84,16 +86,15 @@ function openingHashes(Opening[] calldata openings) pure returns (bytes32[] memo
 /// @param hashes Expected versioned hashes in batch order.
 /// @param openings Commitments, coordinates and proofs in the same order.
 /// @return Domain-separated commitment to the verified positions and coordinates.
-// Each blob needs one successful precompile call. Both variable-length fields are checked to be 48 bytes.
-// forge-lint: disable-next-item(calls-loop, encode-packed-collision, require-revert-in-loop)
+// Each blob needs one successful precompile call over the 192-byte EIP-4844 input.
+// forge-lint: disable-next-item(calls-loop, require-revert-in-loop)
 function verifyOpenings(bytes32[] memory hashes, Opening[] calldata openings) view returns (bytes32) {
     if (openings.length != hashes.length) revert InvalidOpening();
     OpeningPosition[] memory positions = new OpeningPosition[](hashes.length);
     for (uint32 i; i < hashes.length; ++i) {
         Opening calldata o = openings[i];
-        if (o.commitment.length != 48 || o.proof.length != 48) revert InvalidOpening();
-        (bool ok, bytes memory output) =
-            address(0x0a).staticcall(abi.encodePacked(hashes[i], o.z, o.y, o.commitment, o.proof));
+        (bool ok, bytes memory output) = address(0x0a)
+            .staticcall(abi.encodePacked(hashes[i], o.z, o.y, o.commitmentHi, o.commitmentLo, o.proofHi, o.proofLo));
         if (!ok || output.length != 64) revert InvalidOpening();
         (uint256 elements, uint256 modulus) = abi.decode(output, (uint256, uint256));
         if (elements != 4096 || modulus != 0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001) {

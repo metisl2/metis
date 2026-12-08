@@ -27,6 +27,8 @@ import {
   slice,
   toHex,
   zeroAddress,
+  zeroHash,
+  parseAbiParameters,
 } from "viem";
 import { implementationSlot } from "../da/accepted-layout.mjs";
 import { parseProtocolJSON, stringifyProtocolJSON } from "../da/protocol-json.mjs";
@@ -34,6 +36,68 @@ import { parseProtocolJSON, stringifyProtocolJSON } from "../da/protocol-json.mj
 const json = (path) => parseProtocolJSON(readFileSync(path));
 const addr = (value) => getAddress(value.toLowerCase());
 const adminSlot = toHex(BigInt(keccak256(stringToHex("eip1967.proxy.admin"))) - 1n, { size: 32 });
+const domain = (name) => keccak256(stringToHex(name));
+
+function settlementInstance(c, proxy) {
+  return keccak256(
+    encodeAbiParameters(parseAbiParameters("bytes32,uint256,bytes32,address"), [
+      domain("METIS_SETTLEMENT_INSTANCE_V1"),
+      BigInt(c.chainId),
+      c.genesisHash,
+      proxy,
+    ]),
+  );
+}
+
+export function productionProfile(c, history) {
+  const program = [
+    c.settlementProgram.aggregationProgramID,
+    c.settlementProgram.childProgramsCommitment,
+    c.settlementProgram.verificationKeyCommitment,
+    c.settlementProgram.backendJournalSchema,
+  ];
+  assert(
+    program.every((id) => id && id !== zeroHash),
+    "incomplete settlement program",
+  );
+  const commitment = keccak256(
+    encodeAbiParameters(parseAbiParameters("bytes32,bytes32,bytes32,bytes32,bytes32"), [
+      domain("METIS_SETTLEMENT_PROGRAM_V1"),
+      ...program,
+    ]),
+  );
+  const schedule = keccak256(
+    encodeAbiParameters(parseAbiParameters("bytes32,(uint64,bytes32)[]"), [
+      domain("METIS_SOURCE_PROFILE_SCHEDULE_V1"),
+      c.profiles.map((profile, i) => [BigInt(c.profileStarts[i]), profile]),
+    ]),
+  );
+  const profile = keccak256(
+    encodeAbiParameters(
+      parseAbiParameters(
+        "bytes32,bytes32,bytes32,uint32,uint8,bytes32,address,bytes32,bytes32,bytes32,uint64,uint64,bytes32,bytes32",
+      ),
+      [
+        domain("METIS_SETTLEMENT_PROFILE_CONFIG_V1"),
+        c.network,
+        schedule,
+        1, // Shipped Blob codec.
+        1, // Raw replay mode.
+        domain("METIS_KZG_BINDING_V1"),
+        history,
+        c.genesisHash,
+        c.historyInstance,
+        c.historyProfile,
+        BigInt(c.gloasEpoch),
+        BigInt(c.slotsPerEpoch),
+        commitment,
+        domain("METIS_SETTLEMENT_PUBLIC_VALUES_V1"),
+      ],
+    ),
+  );
+  return { profile, commitment };
+}
+
 const proxies = {
   Settlement: "L1Settlement",
   Hub: "L1BridgeHub",
@@ -74,7 +138,8 @@ async function network(client, c) {
   );
 }
 
-async function state(client, c, contracts, stage, blockNumber, verifyGrants = true) {
+async function state(client, plan, contracts, blockNumber, verifyGrants = true) {
+  const { config: c, stage, genesisBindings } = plan;
   const read = (name, artifact, fn, args = []) =>
     client.readContract({
       blockNumber,
@@ -129,14 +194,8 @@ async function state(client, c, contracts, stage, blockNumber, verifyGrants = tr
       slotsPerEpoch: c.slotsPerEpoch,
     }))
       await check("HistoryRegistry", "HistoryRegistry", fn, expected);
-    const instance = keccak256(
-      encodeAbiParameters(
-        [{ type: "bytes32" }, { type: "address" }],
-        [c.genesisHash, contracts.SettlementImplementation.address],
-      ),
-    );
     for (const [fn, expected] of Object.entries({
-      settlementInstance: instance,
+      settlementInstance: genesisBindings.SettlementInstance,
       network: c.network,
       settlementProfile: c.settlementProfile,
       historyRegistry: contracts.HistoryRegistry.address,
@@ -167,6 +226,20 @@ async function state(client, c, contracts, stage, blockNumber, verifyGrants = tr
       "verifier",
       contracts.FinalityVerifier.address,
     );
+    if (!c.development) {
+      const { profile, commitment } = productionProfile(c, contracts.HistoryRegistry.address);
+      equal(c.settlementProfile, profile, "configured production profile");
+      await check("Settlement", "L1Settlement", "settlementProgram", commitment);
+      for (const name of ["RangeVerifier", "FinalityVerifier"]) {
+        const actual = await client.readContract({
+          blockNumber,
+          address: contracts[name].address,
+          abi: parseAbi(["function profileID() view returns (bytes32)"]),
+          functionName: "profileID",
+        });
+        equal(actual, profile, name + " profile");
+      }
+    }
     if (!verifyGrants) return;
     for (const [list, fn, setter] of [
       [c.publishers, "authorizedDAPublishers", "setDAPublisher"],
@@ -292,15 +365,22 @@ export async function run(action, dir, { stage, config, url, signing = [], file 
   stage = plan.stage;
   assert(["settlement", "bridge"].includes(stage), "unknown stage");
   await network(client, c);
+  if (stage === "settlement" && !c.development)
+    assert(c.settlementProgram, "production settlement program required");
   let previous = {};
   if (stage === "bridge") {
     const earlier = json(join(c.settlementDirectory, "plan.json"));
     assert.equal(earlier.stage, "settlement");
+    if (!c.development)
+      assert(
+        !earlier.config.development && earlier.config.settlementProgram,
+        "production bridge requires a bound production Settlement Profile",
+      );
     const prior = await run("export", c.settlementDirectory, { url });
     previous = prior.contracts;
     assert.equal(prior.network, c.network);
 
-    if (action !== "export") await state(client, earlier.config, prior.contracts, "settlement");
+    if (action !== "export") await state(client, earlier, prior.contracts);
     assert.equal(addr(c.finality), addr(prior.contracts.AcceptedFinality.address));
     assert.equal(c.outboxDomain, earlier.config.outboxDomain);
     assert.equal(c.successorOutboxDomain, earlier.config.successorOutboxDomain);
@@ -366,12 +446,7 @@ export async function run(action, dir, { stage, config, url, signing = [], file 
         stage === "settlement"
           ? {
               Settlement: proxy("Settlement"),
-              SettlementInstance: keccak256(
-                encodeAbiParameters(
-                  [{ type: "bytes32" }, { type: "address" }],
-                  [c.genesisHash, plan.contracts.SettlementImplementation.address],
-                ),
-              ),
+              SettlementInstance: settlementInstance(c, plan.contracts.Settlement.address),
               SettlementProfile: c.settlementProfile,
             }
           : {
@@ -505,9 +580,9 @@ export async function run(action, dir, { stage, config, url, signing = [], file 
       ? BigInt(json(recordPath).authorizationBlock)
       : await client.getBlockNumber()
     : deploymentBlock;
-  await state(client, c, contracts, stage, deploymentBlock, authorizationBlock === deploymentBlock);
+  await state(client, plan, contracts, deploymentBlock, authorizationBlock === deploymentBlock);
   if (authorizationBlock !== deploymentBlock)
-    await state(client, c, contracts, stage, authorizationBlock);
+    await state(client, plan, contracts, authorizationBlock);
 
   const record = {
     deploymentBlock: deploymentBlock.toString(),

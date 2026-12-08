@@ -27,9 +27,6 @@ struct BatchManifest {
     bytes32 blobHashesCommitment;
 }
 
-/// @dev The static manifest tuple occupies one 32-byte ABI word per field.
-uint256 constant BATCH_MANIFEST_ABI_BYTES = 11 * 32;
-
 /// @dev Derive the domain-separated identifier of a manifest.
 /// @param manifest Canonical batch descriptor.
 /// @return Batch identifier.
