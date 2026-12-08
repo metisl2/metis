@@ -20,7 +20,7 @@ while (( parent_height < 5 )); do
   parent_height=$(jq -er --argjson start "$parent_height" '.height | select(. > $start and . <= 5)' "$work/$name.accepted.json")
 done
 bash tools/da/prepare-range.sh "$work" maximum 6 --none
-jq -e '.Manifest.startHeight==6 and .Manifest.endHeight==6 and (.Manifest.blobVersionedHashes|length)==9' "$work/maximum.batch.json" >/dev/null
+jq -e '.Manifest.startHeight==6 and .Manifest.endHeight==6 and (.BlobVersionedHashes|length)==9' "$work/maximum.batch.json" >/dev/null
 node tools/da/accept-local.mjs "$work" maximum gloas
 slot=$(jq -er '.slot|tonumber' "$work/maximum.accepted.json")
 node tools/genesis/register-checkpoint.mjs "$work" settlement-gloas "$((slot+4))"

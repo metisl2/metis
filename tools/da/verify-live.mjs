@@ -44,6 +44,10 @@ function derive(at) {
     join(work, "route.json"),
     join(work, "source"),
     join(work, "independent"),
+    "--prepared-index",
+    join(work, "first.json"),
+    "--prepared-index",
+    join(work, "tail.jsonl"),
   ];
   if (at) args.push("--at", at);
   return JSON.parse(execFileSync(process.execPath, args, { encoding: "utf8" }));

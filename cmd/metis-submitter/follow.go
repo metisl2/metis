@@ -21,8 +21,9 @@ import (
 )
 
 type commitSource struct {
-	url    string
-	domain protocol.BlockIDDomain
+	url      string
+	domain   protocol.BlockIDDomain
+	profiles da.ProfilesAt
 }
 
 func (s commitSource) read(ctx context.Context, height uint64) (protocol.Head, []byte, error) {
@@ -125,7 +126,7 @@ func follow(parent context.Context, dir, source, node, route, addr string, durat
 	if err != nil {
 		return err
 	}
-	src := commitSource{node, protocol.BlockIDDomain(img.ConsensusProfile().BlockDomain)}
+	src := commitSource{url: node, domain: protocol.BlockIDDomain(img.ConsensusProfile().BlockDomain), profiles: img.ProfilesAt}
 	a, err := da.OpenArchive(dir, false)
 	if err != nil {
 		return err
@@ -138,10 +139,10 @@ func follow(parent context.Context, dir, source, node, route, addr string, durat
 	if configured.Network != img.ConsensusProfile().Instance || configured.Instance == (common.Hash{}) {
 		return errors.New("unexpected settlement deployment")
 	}
-	if _, err = a.BoundTo(configured.Network, configured.Instance); err != nil {
+	if _, err = a.BoundTo(configured.Network); err != nil {
 		return err
 	}
-	routeHead := func(ctx context.Context) (common.Hash, protocol.Head, error) {
+	routeHead := func(ctx context.Context) (da.SettlementTarget, protocol.Head, error) {
 		return settlementRoute(ctx, route, source, img.ConsensusProfile().Instance, a, src.installed(ctx))
 	}
 	done := make(chan error, 1)
@@ -168,24 +169,24 @@ func follow(parent context.Context, dir, source, node, route, addr string, durat
 	return src.followCollections(ctx, a, img, duration, routeHead)
 }
 
-func (s commitSource) followCollections(ctx context.Context, a *da.Archive, img *genesis.Image, duration time.Duration, routeHead func(context.Context) (common.Hash, protocol.Head, error)) error {
+func (s commitSource) followCollections(ctx context.Context, a *da.Archive, img *genesis.Image, duration time.Duration, routeHead func(context.Context) (da.SettlementTarget, protocol.Head, error)) error {
 	if err := s.awaitUpstream(ctx, a, func(check context.Context) error { return s.verifyGenesis(check, img) }); err != nil {
 		return err
 	}
 	for ctx.Err() == nil {
-		var profile common.Hash
+		var target da.SettlementTarget
 		var accepted, head protocol.Head
 		if err := s.awaitUpstream(ctx, a, func(check context.Context) error {
 			var err error
-			profile, accepted, err = routeHead(check)
+			target, accepted, err = routeHead(check)
 			if err == nil {
-				head, err = a.CoveredHead(accepted, profile, s.domain, s.installed(check))
+				head, err = a.CoveredHead(accepted, target, s.domain, s.installed(check))
 			}
 			return err
 		}); err != nil {
 			return err
 		}
-		if err := collectWhileCurrent(ctx, a, s, duration, head, profile, accepted, routeHead); err != nil {
+		if err := collectWhileCurrent(ctx, a, s, duration, head, target, accepted, routeHead); err != nil {
 			return err
 		}
 	}
@@ -194,7 +195,7 @@ func (s commitSource) followCollections(ctx context.Context, a *da.Archive, img 
 
 func (s commitSource) awaitUpstream(ctx context.Context, a *da.Archive, probe func(context.Context) error) error {
 	for ctx.Err() == nil {
-		deadline, err := a.SealExpiredCollection(ctx, s.domain)
+		deadline, err := a.SealExpiredCollection(ctx, s.domain, s.profiles)
 		if err != nil {
 			return err
 		}
@@ -228,7 +229,7 @@ func probeCollection(ctx context.Context, deadline time.Time, probe func(context
 	return err == nil, err
 }
 
-func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, duration time.Duration, head protocol.Head, profile common.Hash, accepted protocol.Head, routeHead func(context.Context) (common.Hash, protocol.Head, error)) error {
+func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, duration time.Duration, head protocol.Head, target da.SettlementTarget, accepted protocol.Head, routeHead func(context.Context) (da.SettlementTarget, protocol.Head, error)) error {
 	// A changed parent invalidates the collecting path even while the
 	// source is idle. Stable views leave its original timer running.
 	collecting, stop := context.WithCancelCause(ctx)
@@ -236,8 +237,16 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 	watched := make(chan struct{})
 	poll := time.NewTicker(5 * time.Second)
 	defer poll.Stop()
-	go watchParent(collecting, stop, watched, changed, profile, accepted, routeHead, poll.C)
-	_, err := a.Collect(collecting, head, profile, src.domain, da.CollectionPolicy{Through: math.MaxUint64, MaxWait: duration, Compress: true}, src.next)
+	go watchParent(collecting, stop, watched, changed, target, accepted, routeHead, poll.C)
+	probe := func(ctx context.Context, height uint64) ([]byte, error) {
+		_, raw, err := src.read(ctx, height)
+		if temporarilyUnavailable(err) {
+			return nil, nil
+		}
+		return raw, err
+	}
+	policy := da.CollectionPolicy{Through: math.MaxUint64, MaxWait: duration, Compress: true, ReadInstalled: probe}
+	_, err := a.Collect(collecting, head, target, src.domain, policy, src.next, src.profiles)
 	stop(nil)
 	<-watched
 	cause := context.Cause(collecting)
@@ -250,14 +259,14 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 	return err
 }
 
-func watchParent(collecting context.Context, stop context.CancelCauseFunc, watched chan struct{}, changed error, profile common.Hash, accepted protocol.Head, routeHead func(context.Context) (common.Hash, protocol.Head, error), ticks <-chan time.Time) {
+func watchParent(collecting context.Context, stop context.CancelCauseFunc, watched chan struct{}, changed error, target da.SettlementTarget, accepted protocol.Head, routeHead func(context.Context) (da.SettlementTarget, protocol.Head, error), ticks <-chan time.Time) {
 	defer close(watched)
 	for {
 		select {
 		case <-collecting.Done():
 			return
 		case <-ticks:
-			newProfile, next, e := routeHead(collecting)
+			newTarget, next, e := routeHead(collecting)
 			if temporarilyUnavailable(e) {
 				continue
 			}
@@ -265,7 +274,7 @@ func watchParent(collecting context.Context, stop context.CancelCauseFunc, watch
 				stop(e)
 				return
 			}
-			if newProfile != profile || next != accepted {
+			if newTarget != target || next != accepted {
 				stop(changed)
 				return
 			}

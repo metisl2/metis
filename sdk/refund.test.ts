@@ -60,11 +60,11 @@ const entitlementTopic = toEventSelector(
   "RefundEntitlementCreated(bytes32," + entitlementType + ")",
 );
 const rangeTopic = toEventSelector(
-  "RangeAccepted(uint64,uint64,bytes32,bytes32," + postType + "," + postType + ")",
+  "RangeAccepted(uint64,uint64,bytes32,bytes32," + postType + "," + postType + ",bytes32[])",
 );
 const rangeData = encodeAbiParameters(
-  parseAbiParameters("uint64,uint64," + postType + "," + postType),
-  [38n, 40n, post, post],
+  parseAbiParameters("uint64,uint64," + postType + "," + postType + ",bytes32[]"),
+  [38n, 40n, post, post, [word(19)]],
 );
 const implementationSlot = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
 

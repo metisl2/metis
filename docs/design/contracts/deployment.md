@@ -364,7 +364,7 @@ The interfaces in the document are logical ABIs; binding is generated from froze
 | DepositRecorded / DepositResultSynced / DepositRefunded | Real whole Gwei principal, corresponding real results or actual refunds (system logs are not ordinary Receipts, and ordinary transactions without fabricated system events are not classified as such). |
 | Withdrawal / RewardPoolFundingRequested | Actual regular withdrawal for Treasury/Vault; the actual capital injection request is not equivalent to CL acceptance |
 | DAPublisherUpdated / ProverUpdated | Independent actual authorization changes |
-| BatchRegistered / DAPublished | First Complete Manifest, Actual PublicationID/Blob Offset, Complete Ordered VersionedHashes |
+| BatchRegistered / DAPublished | First canonical Manifest, PublicationID and Blob offset. The type-3 transaction provides the ordered versioned hashes. |
 | RangeAccepted | Actual range/AcceptedID/BatchID/Authentication anchor |
 | HistoryCheckpointRegistered / AcceptedFinalityAuthenticated | Specific immutable authentication facts and necessary historical evidence locations |
 | AssetMappingRegistered | Immutable mapping version full identity/actual configuration and MappingCommitment |

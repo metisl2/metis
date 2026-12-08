@@ -25,20 +25,19 @@ pub fn public_values(
         "invalid final blob extent"
     );
     ensure!(
-        context[..32] == manifest.networkInstanceId.0
-            && manifest.blobVersionedHashes.as_slice()
-                == [
-                    B256::from_slice(&context[96..128]),
-                    B256::from_slice(&context[128..160])
-                ],
+        context[..32] == manifest.networkInstanceId.0,
         "pair manifest differs from opening context"
     );
+    let hashes = [
+        B256::from_slice(&context[96..128]),
+        B256::from_slice(&context[128..160]),
+    ];
     let mut records = Keccak256::new();
     let openings = manifest.bind_replay(
         B256::from_slice(&context[64..96]),
         B256::from_slice(&context[32..64]),
         domain,
-        blobs,
+        (&hashes, blobs),
         MAX_BATCH_BYTES,
         |record| {
             let bytes = record.replay_inputs().as_ssz_bytes();

@@ -10,8 +10,6 @@ contract BatchManifestTest is Test {
         string memory json = vm.readFile("../spec/testvectors/da/maximum-record-openings.json");
         BatchManifest memory m = BatchManifest({
             networkInstanceId: vm.parseJsonBytes32(json, ".Manifest.networkInstanceId"),
-            settlementProfileId: vm.parseJsonBytes32(json, ".Manifest.settlementProfileId"),
-            sourceProtocolProfileId: vm.parseJsonBytes32(json, ".Manifest.sourceProtocolProfileId"),
             daCodecVersion: uint32(vm.parseJsonUint(json, ".Manifest.daCodecVersion")),
             replayMode: uint8(vm.parseJsonUint(json, ".Manifest.replayMode")),
             authListCommitment: vm.parseJsonBytes32(json, ".Manifest.authListCommitment"),
@@ -21,11 +19,14 @@ contract BatchManifestTest is Test {
             lastBlockId: vm.parseJsonBytes32(json, ".Manifest.lastBlockId"),
             replayCommitment: vm.parseJsonBytes32(json, ".Manifest.replayCommitment"),
             encodedLength: uint64(vm.parseJsonUint(json, ".Manifest.encodedLength")),
-            blobVersionedHashes: vm.parseJsonBytes32Array(json, ".Manifest.blobVersionedHashes")
+            blobHashesCommitment: vm.parseJsonBytes32(json, ".Manifest.blobHashesCommitment")
         });
         bytes32 expected = vm.parseJsonBytes32(json, ".Batch");
         assertEq(batchId(m), expected);
-        (m.blobVersionedHashes[0], m.blobVersionedHashes[1]) = (m.blobVersionedHashes[1], m.blobVersionedHashes[0]);
+        bytes32[] memory hashes = vm.parseJsonBytes32Array(json, ".BlobVersionedHashes");
+        assertEq(keccak256(abi.encode(hashes)), m.blobHashesCommitment);
+        (hashes[0], hashes[1]) = (hashes[1], hashes[0]);
+        m.blobHashesCommitment = keccak256(abi.encode(hashes));
         assertNotEq(batchId(m), expected);
     }
 

@@ -318,7 +318,7 @@ func TestLosingBidDoesNotChangePublication(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		m, blobs, err := da.BuildBatch([][]byte{raw}, common.HexToHash("0x04"), protocol.BlockIDDomain(f.n.profile.BlockDomain))
+		m, blobs, err := da.BuildBatch([][]byte{raw}, protocol.BlockIDDomain(f.n.profile.BlockDomain))
 		if err != nil {
 			t.Fatal(err)
 		}

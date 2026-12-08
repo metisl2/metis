@@ -201,15 +201,15 @@ func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, h
 	if err := archives.VerifyManifest(ctx, m, batchID); err != nil {
 		return bad(m.StartHeight, nil, err)
 	}
-	blobs := make([]kzg4844.Blob, len(m.BlobVersionedHashes))
+	blobs := make([]kzg4844.Blob, len(batch.BlobVersionedHashes))
 	for i := range blobs {
-		blob, err := archives.ReadBlob(ctx, m, batchID, i)
+		blob, err := archives.ReadBlob(ctx, m, batchID, i, batch.BlobVersionedHashes[i])
 		if err != nil {
 			return bad(m.StartHeight, &i, err)
 		}
 		blobs[i] = blob
 	}
-	records, err := da.RecoverBatch(m, blobs, protocol.BlockIDDomain(image.ConsensusProfile().BlockDomain))
+	records, err := da.RecoverBatch(m, blobs, protocol.BlockIDDomain(image.ConsensusProfile().BlockDomain), image.ProfilesAt)
 	if err != nil {
 		return bad(m.StartHeight, nil, err)
 	}

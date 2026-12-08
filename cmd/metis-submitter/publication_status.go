@@ -15,6 +15,8 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
 	"github.com/spf13/cobra"
+
+	"github.com/metisl2/metis/da"
 )
 
 type broadcastObservation struct {
@@ -31,6 +33,9 @@ type inclusionObservation struct {
 }
 
 type publicationObservation struct {
+	Target                 da.SettlementTarget
+	Network                common.Hash
+	BatchHashes            []common.Hash `json:",omitempty"`
 	BlobHashes             []common.Hash `json:",omitempty"`
 	SignedVersions         []common.Hash `json:",omitempty"`
 	BatchID                common.Hash
@@ -46,7 +51,7 @@ type publicationObservation struct {
 }
 
 func (o *publicationObservation) key() []byte {
-	return fmt.Appendf(nil, "observation/%s/%d", o.BatchID, o.Index)
+	return fmt.Appendf(nil, "observation/%s/%s/%d", o.BatchID, o.Target.Key(), o.Index)
 }
 
 func (o *publicationObservation) load(db ethdb.KeyValueReader) error {
@@ -58,7 +63,15 @@ func (o *publicationObservation) load(db ethdb.KeyValueReader) error {
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal(raw, o)
+	expected := *o
+	if err := json.Unmarshal(raw, o); err != nil {
+		return err
+	}
+	if o.Target != expected.Target || o.Network != expected.Network || o.BatchID != expected.BatchID ||
+		o.Index != expected.Index || o.Publisher != expected.Publisher {
+		return errors.New("stored publication task differs from current target")
+	}
+	return nil
 }
 
 func (o *publicationObservation) put(w ethdb.KeyValueWriter) error {

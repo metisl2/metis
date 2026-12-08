@@ -22,34 +22,6 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
-func TestSettlementPublicationPartition(t *testing.T) {
-	t.Parallel()
-	part := func(count int, source byte) publication {
-		return publication{count: count, log: types.Log{BlockHash: common.Hash{source}}}
-	}
-	for _, tc := range []struct {
-		name   string
-		starts [][]publication
-		blocks []l1Point
-	}{
-		{"complete with retry", [][]publication{{part(1, 1), part(2, 2)}, nil, {part(1, 3)}}, []l1Point{{Hash: common.Hash{2}}, {Hash: common.Hash{3}}}},
-		{"hole", [][]publication{{part(1, 1)}, nil, {part(1, 3)}}, nil},
-		{"overlap covers positions without a partition", [][]publication{{part(2, 1)}, {part(2, 2)}, nil}, nil},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got := coverBatch(tc.starts)
-			if len(got) != len(tc.blocks) {
-				t.Fatalf("coverage points %v, want %v", got, tc.blocks)
-			}
-			for i := range got {
-				if got[i].l1Point != tc.blocks[i] {
-					t.Fatalf("coverage point %d: %v, want %v", i, got[i], tc.blocks[i])
-				}
-			}
-		})
-	}
-}
-
 type testL1Pair struct {
 	mu         sync.Mutex
 	chain      []*types.Header

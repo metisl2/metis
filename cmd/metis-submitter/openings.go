@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -21,22 +22,21 @@ import (
 
 // Export verified range inputs for the development verifier fixture.
 func rangeCommand(db, dir, source *string) *cobra.Command {
-	cmd := &cobra.Command{Use: "range-input BATCH INSTANCE", Args: cobra.ExactArgs(2)}
+	cmd := &cobra.Command{Use: "range-input BATCH", Args: cobra.ExactArgs(1)}
+	route := cmd.Flags().String("route", "", "approved Ethereum settlement route")
+	_ = cmd.MarkFlagRequired("route")
 	blobFile := cmd.Flags().String("blobs", "", "write verified blobs in manifest order")
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		var id, instance common.Hash
+		var id common.Hash
 		if err := id.UnmarshalText([]byte(args[0])); err != nil {
 			return err
 		}
-		if err := instance.UnmarshalText([]byte(args[1])); err != nil {
-			return err
-		}
-		return exportRange(cmd.OutOrStdout(), *db, *dir, *source, *blobFile, id, instance)
+		return exportRange(cmd.Context(), cmd.OutOrStdout(), *db, *dir, *source, *route, *blobFile, id)
 	}
 	return cmd
 }
 
-func exportRange(out io.Writer, db, dir, source, blobFile string, id, instance common.Hash) error {
+func exportRange(ctx context.Context, out io.Writer, db, dir, source, route, blobFile string, id common.Hash) error {
 	img, err := genesis.BuildApproved(source, "contracts/out")
 	if err != nil {
 		return err
@@ -56,11 +56,18 @@ func exportRange(out io.Writer, db, dir, source, blobFile string, id, instance c
 		return err
 	}
 	m := p.Manifest
-	blobs, openings, err := rangeOpenings(a, p, instance)
+	view, err := readSettlementView(ctx, route, source)
 	if err != nil {
 		return err
 	}
-	records, err := da.RecoverBatch(m, blobs, protocol.BlockIDDomain(img.ConsensusProfile().BlockDomain))
+	if view.Network != m.NetworkInstanceID {
+		return errors.New("settlement target is for a different Metis network")
+	}
+	blobs, openings, err := rangeOpenings(a, p, view.Instance)
+	if err != nil {
+		return err
+	}
+	records, err := da.RecoverBatch(m, blobs, protocol.BlockIDDomain(img.ConsensusProfile().BlockDomain), img.ProfilesAt)
 	if err != nil {
 		return err
 	}
@@ -99,11 +106,12 @@ func exportRange(out io.Writer, db, dir, source, blobFile string, id, instance c
 	}
 	return json.NewEncoder(out).Encode(struct {
 		Prepared                 da.Prepared
+		Target                   da.SettlementTarget
 		Parent, Post             protocol.Head
 		ParentOutbox, PostOutbox protocol.OutboxCheckpoint
 		Openings                 []opening
 		Facts                    []fact
-	}{p, parent, post, parentBox, postBox, openings, facts})
+	}{p, view.SettlementTarget, parent, post, parentBox, postBox, openings, facts})
 }
 
 type opening struct {
@@ -117,7 +125,7 @@ type fact struct {
 
 func rangeOpenings(a *da.Archive, p da.Prepared, instance common.Hash) ([]kzg4844.Blob, []opening, error) {
 	m := p.Manifest
-	blobs := make([]kzg4844.Blob, len(m.BlobVersionedHashes))
+	blobs := make([]kzg4844.Blob, len(p.BlobVersionedHashes))
 	openings := make([]opening, len(blobs))
 	for i := range blobs {
 		blob, err := a.Blob(p.ID, uint32(i))
@@ -130,7 +138,7 @@ func rangeOpenings(a *da.Archive, p da.Prepared, instance common.Hash) ([]kzg484
 		if err != nil {
 			return nil, nil, err
 		}
-		openings[i] = opening{common.Hash(pos.Challenge(&blob, m.BlobVersionedHashes[i])), common.Hash(y), c[:], proof[:]}
+		openings[i] = opening{common.Hash(pos.Challenge(&blob, p.BlobVersionedHashes[i])), common.Hash(y), c[:], proof[:]}
 	}
 
 	return blobs, openings, nil

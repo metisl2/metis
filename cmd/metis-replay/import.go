@@ -64,7 +64,7 @@ func importBatch(ctx context.Context, dir, source, history, path string) error {
 	if err != nil {
 		return err
 	}
-	m, records, err := readBatch(path, protocol.BlockIDDomain(img.ConsensusProfile().BlockDomain))
+	m, records, err := readBatch(path, protocol.BlockIDDomain(img.ConsensusProfile().BlockDomain), img.ProfilesAt)
 	if err != nil {
 		return errors.Join(errCandidate, err)
 	}
@@ -117,15 +117,20 @@ func installRecords(ctx context.Context, n *metisnode.Node, history string, m da
 	return nil
 }
 
-func readBatch(path string, domain protocol.BlockIDDomain) (da.BatchManifest, [][]byte, error) {
+func readBatch(path string, domain protocol.BlockIDDomain, schedule ...da.ProfilesAt) (da.BatchManifest, [][]byte, error) {
 	m, err := jsonfile.Read[da.BatchManifest](filepath.Join(path, "manifest.json"))
 	if err != nil {
 		return da.BatchManifest{}, nil, err
 	}
-	if len(m.BlobVersionedHashes) == 0 || len(m.BlobVersionedHashes) > da.MaxBatchBlobs {
+	count := m.BlobCount()
+	if count == 0 {
 		return da.BatchManifest{}, nil, errors.New("invalid blob count")
 	}
-	blobs := make([]kzg4844.Blob, len(m.BlobVersionedHashes))
+	blobs := make([]kzg4844.Blob, count)
+	hashes, indexErr := jsonfile.Read[[]common.Hash](filepath.Join(path, "blob-hashes.json"))
+	if indexErr != nil && !errors.Is(indexErr, os.ErrNotExist) {
+		return da.BatchManifest{}, nil, indexErr
+	}
 	for i := range blobs {
 		path := filepath.Join(path, fmt.Sprintf("%d.blob", i))
 		b, err := os.ReadFile(path) // #nosec G304 -- caller-selected retrieval directory.
@@ -137,7 +142,12 @@ func readBatch(path string, domain protocol.BlockIDDomain) (da.BatchManifest, []
 		}
 		copy(blobs[i][:], b)
 	}
-	records, err := da.RecoverBatch(m, blobs, domain)
+	var records [][]byte
+	if indexErr == nil {
+		records, err = da.RecoverIndexedBatch(m, blobs, hashes, domain, schedule...)
+	} else {
+		records, err = da.RecoverBatch(m, blobs, domain, schedule...)
+	}
 	if err != nil {
 		return da.BatchManifest{}, nil, err
 	}

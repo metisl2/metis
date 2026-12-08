@@ -936,7 +936,7 @@ func TestOperatorRotation(t *testing.T) {
 	}
 
 	domain := protocol.BlockIDDomain(f.n.profile.BlockDomain)
-	manifest, blobs, err := da.BuildBatch([][]byte{block.Record}, common.HexToHash("0x04"), domain)
+	manifest, blobs, err := da.BuildBatch([][]byte{block.Record}, domain)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1860,7 +1860,7 @@ func TestInvalidKeyReveal(t *testing.T) {
 		}
 	}
 
-	manifest, blobs, err := da.BuildBatch([][]byte{step.Record}, common.HexToHash("0x04"), protocol.BlockIDDomain(f.n.profile.BlockDomain))
+	manifest, blobs, err := da.BuildBatch([][]byte{step.Record}, protocol.BlockIDDomain(f.n.profile.BlockDomain))
 	if err != nil {
 		t.Fatal(err)
 	}

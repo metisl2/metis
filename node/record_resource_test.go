@@ -55,7 +55,7 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 		t.Fatal("incorrect signed maximum evidence")
 	}
 	domain := protocol.BlockIDDomain(f.n.profile.BlockDomain)
-	single, blobs, err := da.BuildBatch([][]byte{raw}, common.HexToHash("0x04"), domain)
+	single, blobs, err := da.BuildBatch([][]byte{raw}, domain)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,11 +85,11 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	manifest, carriers, err := da.BuildBatch(records, common.HexToHash("0x04"), domain)
+	manifest, carriers, err := da.BuildBatch(records, domain)
 	if err != nil || manifest.LastBlockID != f.replica.head.BlockID || len(carriers) != 10 {
 		t.Fatal("batch does not bind installed history", err)
 	}
-	if _, _, err := da.BuildBatch([][]byte{records[0], records[2]}, manifest.SettlementProfileID, domain); err == nil {
+	if _, _, err := da.BuildBatch([][]byte{records[0], records[2]}, domain); err == nil {
 		t.Fatal("accepted skipped record")
 	}
 	batch, err := manifest.ID()
@@ -113,7 +113,7 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 		z := pos.Challenge(&carriers[i], hash)
 		input := bytes.Join([][]byte{hash[:], z[:], y[:], commitment[:], proof[:]}, nil)
 		out, err := precompile.Run(input)
-		if err != nil || hash != manifest.BlobVersionedHashes[i] || !bytes.Equal(out, want) {
+		if err != nil || !bytes.Equal(out, want) {
 			t.Fatalf("opening at position %d: %x %v", i, out, err)
 		}
 		openings = append(openings, [3]common.Hash{hash, common.Hash(z), common.Hash(y)})
@@ -161,23 +161,25 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 	}
 	alternate := manifest
 	alternate.EncodedLength = uint64(len(stream))
-	alternate.BlobVersionedHashes = nil
-	for i := range repacked {
-		c, err := kzg4844.BlobToCommitment(&repacked[i])
-		if err != nil {
-			t.Fatal(err)
-		}
-		alternate.BlobVersionedHashes = append(alternate.BlobVersionedHashes, kzg4844.CalcBlobHashV1(sha256.New(), &c))
+	reframedHashes, err := da.BlobHashes(repacked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alternate.BlobHashesCommitment = da.BlobHashCommitment(reframedHashes)
+	blobHashes, err := da.BlobHashes(carriers)
+	if err != nil {
+		t.Fatal(err)
 	}
 	repackedID, err := alternate.ID()
 	if err != nil || repackedID == batch {
 		t.Fatal("reframed batch identity", err)
 	}
 	vector, err := json.MarshalIndent(struct {
-		Network, Settlement, Batch, BlockDomain common.Hash
-		Manifest, ReframedManifest              da.BatchManifest
-		Openings                                [][3]common.Hash
-	}{r.Header.NetworkID, pos.Settlement, pos.Batch, f.n.profile.BlockDomain, manifest, alternate, openings}, "", "  ")
+		Network, Settlement, Batch, BlockDomain          common.Hash
+		Manifest, ReframedManifest                       da.BatchManifest
+		BlobVersionedHashes, ReframedBlobVersionedHashes []common.Hash
+		Openings                                         [][3]common.Hash
+	}{r.Header.NetworkID, pos.Settlement, pos.Batch, f.n.profile.BlockDomain, manifest, alternate, blobHashes, reframedHashes, openings}, "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -499,7 +501,7 @@ func TestSettlementBlobCapacity(t *testing.T) {
 		}
 		f.normal(txs...)
 		raw := f.steps[len(f.steps)-1].Record
-		m, _, err := da.BuildBatch([][]byte{raw}, common.HexToHash("0x04"), protocol.BlockIDDomain(f.n.profile.BlockDomain))
+		m, _, err := da.BuildBatch([][]byte{raw}, protocol.BlockIDDomain(f.n.profile.BlockDomain))
 		if err != nil {
 			t.Fatal(err)
 		}

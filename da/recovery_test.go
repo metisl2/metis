@@ -19,12 +19,43 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/ethereum/go-ethereum/ethdb"
 
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/protocol"
 )
+
+func TestDecodeManifestFixedABI(t *testing.T) {
+	vector, err := jsonfile.Read[struct {
+		Manifest hexutil.Bytes
+		BatchID  common.Hash
+	}]("../spec/testvectors/da/accepted-range.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := DecodeManifest(vector.Manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := m.ID()
+	if err != nil || id != vector.BatchID || len(vector.Manifest) != 352 {
+		t.Fatal("canonical Manifest vector", id, err)
+	}
+	for _, input := range [][]byte{nil, vector.Manifest[:351], append(bytes.Clone(vector.Manifest), 0)} {
+		if _, err := DecodeManifest(input); err == nil {
+			t.Fatal("accepted wrong Manifest length", len(input))
+		}
+	}
+	for _, word := range []int{1, 2, 4, 5, 9} {
+		dirty := bytes.Clone(vector.Manifest)
+		dirty[word*32] = 1
+		if _, err := DecodeManifest(dirty); err == nil {
+			t.Fatal("accepted dirty integer word", word)
+		}
+	}
+}
 
 func TestRecoverSharedSegment(t *testing.T) {
 	v, err := jsonfile.Read[struct {
@@ -46,7 +77,7 @@ func TestRecoverSharedSegment(t *testing.T) {
 	if err != nil || readErr != nil || len(records) != 1 || !bytes.Equal(records[0], expected) {
 		t.Fatal("independent signed record mismatch", err, readErr)
 	}
-	plain, blobs, err := BuildBatch(records, v.Manifest.SettlementProfileID, domain)
+	plain, blobs, err := BuildBatch(records, domain)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,6 +86,15 @@ func TestRecoverSharedSegment(t *testing.T) {
 		t.Fatal("NONE round trip", err)
 	}
 	t.Logf("signed record %d bytes, NONE %d, Zstd %d", len(expected), plain.EncodedLength, v.Manifest.EncodedLength)
+	record, err := protocol.DecodeRecord(expected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RecoverBatch(v.Manifest, []kzg4844.Blob{blob}, domain, func(uint64) (common.Hash, common.Hash) {
+		return common.Hash{9}, record.Open.ExecutionProfile
+	}); err == nil || !strings.Contains(err.Error(), "historical source profiles") {
+		t.Fatalf("replay accepted Open outside its historical Profile: %v", err)
+	}
 
 	for _, tc := range []struct {
 		name   string
@@ -65,7 +105,7 @@ func TestRecoverSharedSegment(t *testing.T) {
 		{"ordered obligations", func(m *BatchManifest) { m.AuthListCommitment[0] ^= 1 }},
 		{"tail", func(m *BatchManifest) { m.LastBlockID[0] ^= 1 }},
 		{"range", func(m *BatchManifest) { m.EndHeight++ }},
-		{"carrier", func(m *BatchManifest) { m.BlobVersionedHashes = []common.Hash{{1}} }},
+		{"carrier", func(m *BatchManifest) { m.BlobHashesCommitment = common.Hash{1} }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := v.Manifest
@@ -140,7 +180,7 @@ func TestDeadlineAndPreparedRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	settlement, domain := v.Manifest.SettlementProfileID, protocol.BlockIDDomain(v.BlockDomain)
+	settlement, domain := SettlementTarget{Profile: common.Hash{4}}, protocol.BlockIDDomain(v.BlockDomain)
 	for _, tc := range []struct {
 		name   string
 		change func(*protocol.Record)
@@ -162,12 +202,12 @@ func TestDeadlineAndPreparedRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = a.Collect(t.Context(), r.Open.Parent, settlement, domain, CollectionPolicy{1, time.Hour, true}, func(context.Context, uint64) ([]byte, error) { return body, nil })
+	_, err = a.Collect(t.Context(), r.Open.Parent, settlement, domain, CollectionPolicy{Through: 1, MaxWait: time.Hour, Compress: true}, func(context.Context, uint64) ([]byte, error) { return body, nil })
 	if err == nil {
 		t.Fatal("accepted inconsistent record")
 	}
 	interrupted := errors.New("source interrupted")
-	_, err = a.Collect(t.Context(), r.Open.Parent, settlement, domain, CollectionPolicy{2, time.Hour, true}, func(_ context.Context, h uint64) ([]byte, error) {
+	_, err = a.Collect(t.Context(), r.Open.Parent, settlement, domain, CollectionPolicy{Through: 2, MaxWait: time.Hour, Compress: true}, func(_ context.Context, h uint64) ([]byte, error) {
 		if h == 1 {
 			return input, nil
 		}
@@ -201,14 +241,16 @@ func TestDeadlineAndPreparedRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = a.Close() }()
-	p, err := a.Collect(t.Context(), r.Open.Parent, settlement, domain, CollectionPolicy{2, time.Hour, false}, func(context.Context, uint64) ([]byte, error) {
+	originalTarget := settlement
+	settlement.Profile = common.Hash{9}
+	p, err := a.Collect(t.Context(), r.Open.Parent, settlement, domain, CollectionPolicy{Through: 2, MaxWait: time.Hour, Compress: false}, func(context.Context, uint64) ([]byte, error) {
 		t.Fatal("re-read source or extended deadline")
 		return nil, nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Manifest.EncodedLength >= uint64(len(input)) {
+	if p.CollectionStartedAt != active.First.UTC() || p.Manifest.EncodedLength >= uint64(len(input)) {
 		t.Fatal("resumed collection used replacement codec policy")
 	}
 	tail := protocol.Head{H: 1, BlockID: v.Manifest.LastBlockID}
@@ -222,7 +264,7 @@ func TestDeadlineAndPreparedRestart(t *testing.T) {
 	if err != nil || got != tail {
 		t.Fatal("frozen cover", got, err)
 	}
-	got, err = a.CoveredHead(r.Open.Parent, common.Hash{9}, domain, installed)
+	got, err = a.CoveredHead(r.Open.Parent, originalTarget, domain, installed)
 	if err != nil || got != r.Open.Parent {
 		t.Fatal("stale profile", got, err)
 	}
@@ -242,7 +284,7 @@ func TestDeadlineAndPreparedRestart(t *testing.T) {
 			if err != nil || got != r.Open.Parent {
 				t.Fatal("covered unusable blob", got, err)
 			}
-			repaired, err := a.Collect(t.Context(), r.Open.Parent, settlement, domain, CollectionPolicy{1, time.Minute, true}, func(context.Context, uint64) ([]byte, error) { return input, nil })
+			repaired, err := a.Collect(t.Context(), r.Open.Parent, settlement, domain, CollectionPolicy{Through: 1, MaxWait: time.Minute, Compress: true}, func(context.Context, uint64) ([]byte, error) { return input, nil })
 			if err != nil || repaired.ID != p.ID || repaired.PreparedAt != p.PreparedAt {
 				t.Fatal("repair changed immutable task or timing", err)
 			}
@@ -273,11 +315,11 @@ func TestPreparedCoverageAndBlockedSource(t *testing.T) {
 	}
 	defer func() { _ = a.Close() }()
 	domain := protocol.BlockIDDomain(v.BlockDomain)
-	profile := v.Manifest.SettlementProfileID
+	profile := SettlementTarget{Profile: common.Hash{4}}
 	installed := func(h uint64) (protocol.Head, error) { return heads[h], nil }
 	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
 	interrupted := errors.New("interrupted after H2")
-	_, err = a.Collect(t.Context(), heads[0], profile, domain, CollectionPolicy{3, time.Minute, true}, func(_ context.Context, h uint64) ([]byte, error) {
+	_, err = a.Collect(t.Context(), heads[0], profile, domain, CollectionPolicy{Through: 3, MaxWait: time.Minute, Compress: true}, func(_ context.Context, h uint64) ([]byte, error) {
 		if h == 3 {
 			return nil, interrupted
 		}
@@ -288,19 +330,19 @@ func TestPreparedCoverageAndBlockedSource(t *testing.T) {
 	}
 	rejectShorterRequest := func() {
 		t.Helper()
-		_, err := a.Collect(t.Context(), heads[0], profile, domain, CollectionPolicy{1, time.Minute, true}, load)
+		_, err := a.Collect(t.Context(), heads[0], profile, domain, CollectionPolicy{Through: 1, MaxWait: time.Minute, Compress: true}, load)
 		if err == nil || !strings.Contains(err.Error(), "exceeds requested end height 1") {
 			t.Fatalf("range through H2 returned for H1: %v", err)
 		}
 	}
 	rejectShorterRequest()
-	first, err := a.Collect(t.Context(), heads[0], profile, domain, CollectionPolicy{2, time.Minute, true}, load)
+	first, err := a.Collect(t.Context(), heads[0], profile, domain, CollectionPolicy{Through: 2, MaxWait: time.Minute, Compress: true}, load)
 	if err != nil {
 		t.Fatal(err)
 	}
 	rejectShorterRequest()
 	// The origin stalls after H3. Only the deadline can wake this load.
-	_, err = a.Collect(t.Context(), heads[2], profile, domain, CollectionPolicy{4, 100 * time.Millisecond, true}, func(ctx context.Context, h uint64) ([]byte, error) {
+	_, err = a.Collect(t.Context(), heads[2], profile, domain, CollectionPolicy{Through: 4, MaxWait: 100 * time.Millisecond, Compress: true}, func(ctx context.Context, h uint64) ([]byte, error) {
 		if h == 3 {
 			return raw[3], nil
 		}
@@ -316,7 +358,7 @@ func TestPreparedCoverageAndBlockedSource(t *testing.T) {
 			t.Fatalf("anchor %d: got %+v, %v", tc.anchor, got, err)
 		}
 	}
-	again, err := a.Collect(t.Context(), heads[0], profile, domain, CollectionPolicy{4, time.Minute, false}, func(_ context.Context, h uint64) ([]byte, error) {
+	again, err := a.Collect(t.Context(), heads[0], profile, domain, CollectionPolicy{Through: 4, MaxWait: time.Minute, Compress: false}, func(_ context.Context, h uint64) ([]byte, error) {
 		if h != first.Manifest.EndHeight {
 			t.Fatal("duplicate worker rebuilt a frozen prefix")
 		}
@@ -333,7 +375,7 @@ func TestPreparedCoverageAndBlockedSource(t *testing.T) {
 	if err != nil || len(tail.IDs) != 0 {
 		t.Fatal("repeated page", tail, err)
 	}
-	if err = a.db.Delete(slotKey(1)); err != nil {
+	if err = a.db.Delete(taskSlot(1, profile)); err != nil {
 		t.Fatal(err)
 	}
 	got, err := a.CoveredHead(heads[0], profile, domain, installed)
@@ -350,7 +392,7 @@ func TestPreparedTailReplanned(t *testing.T) {
 	}
 	defer func() { _ = a.Close() }()
 	var domain protocol.BlockIDDomain
-	var settlement common.Hash
+	var settlement SettlementTarget
 	policy := CollectionPolicy{Through: 1, MaxWait: time.Minute}
 	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
 	origin, err := a.Collect(t.Context(), heads[0], settlement, domain, policy, load)
@@ -401,7 +443,7 @@ func TestPreparedHandoffAfterInterruptedSync(t *testing.T) {
 	failure := errors.New("freeze sync interrupted")
 	a.db = failFreezeSync{a.db, failure}
 	var domain protocol.BlockIDDomain
-	_, err = a.Collect(t.Context(), heads[0], common.Hash{}, domain, CollectionPolicy{1, time.Minute, false}, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
+	_, err = a.Collect(t.Context(), heads[0], SettlementTarget{}, domain, CollectionPolicy{Through: 1, MaxWait: time.Minute, Compress: false}, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
 	if !errors.Is(err, failure) {
 		t.Fatal("missing freeze failure", err)
 	}
@@ -525,7 +567,7 @@ func BenchmarkPreparedHistory(b *testing.B) {
 				head := heads[0]
 				b.StartTimer()
 				for head.H < tail.H {
-					p, err := a.Collect(b.Context(), head, v.Manifest.SettlementProfileID, protocol.BlockIDDomain(v.BlockDomain), CollectionPolicy{tail.H, time.Minute, tc.compress}, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
+					p, err := a.Collect(b.Context(), head, SettlementTarget{Profile: common.Hash{4}}, protocol.BlockIDDomain(v.BlockDomain), CollectionPolicy{Through: tail.H, MaxWait: time.Minute, Compress: tc.compress}, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -533,7 +575,7 @@ func BenchmarkPreparedHistory(b *testing.B) {
 						input += uint64(len(raw[h]) + 4)
 					}
 					encoded += p.Manifest.EncodedLength
-					blobs += uint64(len(p.Manifest.BlobVersionedHashes))
+					blobs += uint64(len(p.BlobVersionedHashes))
 					head = heads[p.Manifest.EndHeight]
 				}
 				b.StopTimer()
@@ -543,6 +585,60 @@ func BenchmarkPreparedHistory(b *testing.B) {
 				b.ReportMetric(float64(blobs), "blobs/op")
 				b.ReportMetric(float64(input), "input-B/op")
 				b.ReportMetric(float64(encoded), "encoded-B/op")
+			}
+		})
+	}
+}
+
+func TestOptionalBatchReuseRespectsInstalledPrefix(t *testing.T) {
+	raw, heads := mixedRecords(t)
+	profile, err := jsonfile.Read[struct{ BlockIDDomain common.Hash }]("../genesis/profile.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	domain := protocol.BlockIDDomain(profile.BlockIDDomain)
+	for _, tc := range []struct {
+		name        string
+		through     uint64
+		shouldProbe bool
+	}{
+		{"shorter requested range", 1, false},
+		{"frozen tail ahead of source", 3, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := OpenArchive(t.TempDir(), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = a.Close() }()
+			original := SettlementTarget{Profile: common.Hash{1}}
+			first, err := a.Collect(t.Context(), heads[0], original, domain, CollectionPolicy{Through: 3, MaxWait: time.Minute}, func(_ context.Context, h uint64) ([]byte, error) {
+				return raw[h], nil
+			})
+			if err != nil || first.Manifest.EndHeight != 3 {
+				t.Fatal("prepare original target", err)
+			}
+			probed := false
+			policy := CollectionPolicy{Through: tc.through, MaxWait: time.Minute, ReadInstalled: func(_ context.Context, h uint64) ([]byte, error) {
+				if h != 3 {
+					t.Fatal("wrong reusable batch tail", h)
+				}
+				probed = true
+				return nil, nil
+			}}
+			p, err := a.Collect(t.Context(), heads[0], SettlementTarget{Profile: common.Hash{2}}, domain, policy, func(_ context.Context, h uint64) ([]byte, error) {
+				switch h {
+				case 1:
+					return raw[h], nil
+				case 2:
+					return nil, nil
+				default:
+					t.Fatal("collection waited for a different target's frozen tail")
+					return nil, nil
+				}
+			})
+			if err != nil || probed != tc.shouldProbe || p.Manifest.EndHeight != 1 {
+				t.Fatalf("collect available prefix: H%d, probe=%t, err=%v", p.Manifest.EndHeight, probed, err)
 			}
 		})
 	}
@@ -563,7 +659,7 @@ func TestCompetingAcceptedPrefixAndReorg(t *testing.T) {
 		t.Fatal(err)
 	}
 	domain := protocol.BlockIDDomain(vector.BlockDomain)
-	profile := vector.Manifest.SettlementProfileID
+	profile := SettlementTarget{Profile: common.Hash{4}}
 	local := func(h uint64) (protocol.Head, error) { return heads[h], nil }
 	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
 	whole, err := a.Collect(t.Context(), heads[0], profile, domain, CollectionPolicy{Through: 3, MaxWait: time.Minute, Compress: true}, load)

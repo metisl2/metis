@@ -67,7 +67,7 @@ func TestRawReplayExpandedBudget(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				value, err := batch.admit(record.Header.Height, raw, protocol.BlockIDDomain{})
+				value, err := batch.admit(record.Header.Height, raw, protocol.BlockIDDomain{}, nil)
 				admitted := value != nil
 				if err != nil || admitted != (i < heights-1 || extra == 0) {
 					t.Fatalf("collector admission at height %d: %t, %v", i+1, admitted, err)
@@ -151,7 +151,7 @@ func TestSegmentOpening(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plain, _, err := BuildBatch([][]byte{record}, common.HexToHash("0x04"), protocol.BlockIDDomain(profile.BlockIDDomain))
+	plain, _, err := BuildBatch([][]byte{record}, protocol.BlockIDDomain(profile.BlockIDDomain))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +176,7 @@ func TestSegmentOpening(t *testing.T) {
 	public := bytes.Join([][]byte{p.Network[:], p.Settlement[:], p.Batch[:], binary.BigEndian.AppendUint32(nil, p.Index), h[:], binary.BigEndian.AppendUint32(nil, uint32(len(segment))), z[:], y[:], crypto.Keccak256(raw)}, nil)
 	compressed := plain
 	compressed.EncodedLength = uint64(len(segment))
-	compressed.BlobVersionedHashes = []common.Hash{h}
+	compressed.BlobHashesCommitment = BlobHashCommitment([]common.Hash{h})
 	id, err := compressed.ID()
 	if err != nil {
 		t.Fatal(err)
@@ -196,8 +196,9 @@ func TestSegmentOpening(t *testing.T) {
 	}
 	fixture, err := json.MarshalIndent(struct {
 		Manifest                                     BatchManifest
+		BlobVersionedHashes                          []common.Hash
 		Batch, Settlement, BlockDomain, Point, Claim common.Hash
-	}{compressed, id, p.Settlement, profile.BlockIDDomain, common.Hash(point), common.Hash(claim)}, "", "  ")
+	}{compressed, []common.Hash{h}, id, p.Settlement, profile.BlockIDDomain, common.Hash(point), common.Hash(claim)}, "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +277,7 @@ func TestMaximumRecoveryCarriers(t *testing.T) {
 			}
 		}
 	}
-	base, err := replayManifest([][]byte{raw}, common.HexToHash("0x04"), domain)
+	base, err := replayManifest([][]byte{raw}, domain, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -305,7 +306,7 @@ func TestMaximumRecoveryCarriers(t *testing.T) {
 		if err != nil || binary.LittleEndian.Uint16(sealed) != c.codec {
 			t.Fatal("codec selection", err)
 		}
-		m, blobs, err := packManifest(base, sealed, [][]byte{raw})
+		m, blobs, hashes, err := packManifest(base, sealed, [][]byte{raw})
 		if err != nil || len(blobs) != c.blobs {
 			t.Fatal("blob count", len(blobs), err)
 		}
@@ -319,7 +320,7 @@ func TestMaximumRecoveryCarriers(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err = kzg4844.VerifyProof(commitment, p.Challenge(&blobs[i], m.BlobVersionedHashes[i]), y, proof); err != nil {
+			if err = kzg4844.VerifyProof(commitment, p.Challenge(&blobs[i], hashes[i]), y, proof); err != nil {
 				t.Fatal(err)
 			}
 		}

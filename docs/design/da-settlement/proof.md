@@ -109,7 +109,7 @@ struct SettlementPublicValues {
 }
 ```
 
-The strict specification defines the ABI encoding of PublicValues. The source Profile, Codec, etc., are constrained by both the Manifest guaranteed by BatchID and the approved routing; the History Profile and ProgramID/VK are constrained by the approved Settlement Profile. L1 performs a re-verification of the Manifest, identity at the start and end, H/E, ReplayCommitment, OpeningDigest, and HistoryRegistry registration with the current Accepted parent anchor. The final proof must be bound to the exact PublicValues bytes (the actual journal/public values hash on the backend is derived according to the locking verifier specification). It does not bind future submitters, authorization set versions, or operational task IDs.
+The strict specification defines the ABI encoding of PublicValues. The Manifest binds the codec and ordered Blob commitment. The approved historical schedule authenticates the source Profile in each signed Open, and a Batch falls within one activation interval. The approved Settlement Profile constrains the History Profile and ProgramID/VK. L1 performs a re-verification of the Manifest, identity at the start and end, H/E, ReplayCommitment, OpeningDigest, and HistoryRegistry registration with the current Accepted parent anchor. The final proof must be bound to the exact PublicValues bytes (the actual journal/public values hash on the backend is derived according to the locking verifier specification). It does not bind future submitters, authorization set versions, or operational task IDs.
 
 ### 9.3 Technology Stack and Host
 

@@ -128,7 +128,7 @@ func main() {
 		defer func() { _ = a.Close() }()
 		return serve(cmd.Context(), a, *addr, cmd.OutOrStdout())
 	}
-	root.AddCommand(rangeCommand(db, dir, source), prepare, server, publishCommand(), publicationStatusCommand(), followCommand(db, source))
+	root.AddCommand(rangeCommand(db, dir, source), prepare, server, publishCommand(source), publicationStatusCommand(), followCommand(db, source))
 	cli.Execute(root)
 }
 
@@ -151,13 +151,13 @@ func prepareInstalled(ctx context.Context, db, dir, source, settlement string, t
 	}
 	defer func() { _ = a.Close() }()
 	domain := protocol.BlockIDDomain(img.ConsensusProfile().BlockDomain)
-	profile, anchor, err := settlementRoute(ctx, settlement, source, img.ConsensusProfile().Instance, a, n.Records().InstalledHeadAt)
+	target, anchor, err := settlementRoute(ctx, settlement, source, img.ConsensusProfile().Instance, a, n.Records().InstalledHeadAt)
 	if err != nil {
 		return err
 	}
 	parent := anchor
 	if !next {
-		parent, err = a.CoveredHead(anchor, profile, domain, n.Records().InstalledHeadAt)
+		parent, err = a.CoveredHead(anchor, target, domain, n.Records().InstalledHeadAt)
 		if err != nil {
 			return err
 		}
@@ -165,8 +165,10 @@ func prepareInstalled(ctx context.Context, db, dir, source, settlement string, t
 	if through > n.Head().H {
 		return errors.New("requested range is not committed")
 	}
+	readInstalled := func(_ context.Context, h uint64) ([]byte, error) { return n.Records().InstalledRecord(h) }
+	policy := da.CollectionPolicy{Through: through, MaxWait: duration, Compress: compress, ReadInstalled: readInstalled}
 	for parent.H < through {
-		p, err := a.Collect(ctx, parent, profile, domain, da.CollectionPolicy{Through: through, MaxWait: duration, Compress: compress}, func(_ context.Context, h uint64) ([]byte, error) { return n.Records().InstalledRecord(h) })
+		p, err := a.Collect(ctx, parent, target, domain, policy, readInstalled, img.ProfilesAt)
 		if err != nil {
 			return err
 		}
@@ -184,41 +186,53 @@ func prepareInstalled(ctx context.Context, db, dir, source, settlement string, t
 	return nil
 }
 
-func settlementRoute(ctx context.Context, route, source string, network common.Hash, a *da.Archive, installed func(uint64) (protocol.Head, error)) (common.Hash, protocol.Head, error) {
+type settlementView struct {
+	da.SettlementTarget
+	Network                               common.Hash
+	Execution                             string
+	Implementation                        common.Address
+	ProxyCodeHash, ImplementationCodeHash common.Hash
+	Accepted                              struct {
+		H                                                    uint64 `json:",string"`
+		E                                                    uint64 `json:",string"`
+		BlockID, ConsensusRoot, ExecutionHash, ExecutionRoot common.Hash
+	}
+}
+
+func readSettlementView(ctx context.Context, route, source string) (settlementView, error) {
+	var view settlementView
 	cmd := exec.CommandContext(ctx, "node", "tools/da/derive.mjs", route, source, "--anchor") // #nosec G204 -- fixed program and argv.
 	cmd.Stderr = os.Stderr
 	data, err := cmd.Output()
-	var facts struct {
-		Network, Profile, Instance common.Hash
-		Accepted                   struct {
-			H                                                    uint64 `json:",string"`
-			E                                                    uint64 `json:",string"`
-			BlockID, ConsensusRoot, ExecutionHash, ExecutionRoot common.Hash
-		}
-	}
-	var head protocol.Head
 	if err != nil && ctx.Err() != nil {
-		return common.Hash{}, head, context.Cause(ctx)
+		return view, context.Cause(ctx)
 	}
 	if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() == 75 {
-		return common.Hash{}, head, fmt.Errorf("%w: settlement route", errNotAvailable)
+		return view, fmt.Errorf("%w: settlement route", errNotAvailable)
 	}
 	if err != nil {
-		return common.Hash{}, head, err
+		return view, err
 	}
-	if err = json.Unmarshal(data, &facts); err != nil {
-		return common.Hash{}, head, err
+	err = json.Unmarshal(data, &view)
+	return view, err
+}
+
+func settlementRoute(ctx context.Context, route, source string, network common.Hash, a *da.Archive, installed func(uint64) (protocol.Head, error)) (da.SettlementTarget, protocol.Head, error) {
+	facts, err := readSettlementView(ctx, route, source)
+	var head protocol.Head
+	if err != nil {
+		return da.SettlementTarget{}, head, err
 	}
 	if facts.Network != network {
-		return common.Hash{}, head, errors.New("unexpected settlement network")
+		return da.SettlementTarget{}, head, errors.New("unexpected settlement network")
 	}
 	v := facts.Accepted
 	head, err = installed(v.H)
 	if err != nil {
-		return common.Hash{}, head, err
+		return da.SettlementTarget{}, head, err
 	}
 	if head.H != v.H || head.E != v.E || head.BlockID != v.BlockID || head.ConsensusRoot != v.ConsensusRoot || head.ExecutionHash != v.ExecutionHash || head.ExecutionRoot != v.ExecutionRoot {
-		return common.Hash{}, head, errors.New("accepted anchor differs from installed source")
+		return da.SettlementTarget{}, head, errors.New("accepted anchor differs from installed source")
 	}
-	return facts.Profile, head, a.Bind(network, facts.Instance)
+	return facts.SettlementTarget, head, a.Bind(network)
 }

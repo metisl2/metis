@@ -9,28 +9,20 @@ const [work, batch, url] = process.argv.slice(2);
 const { address, execution } = JSON.parse(readFileSync(join(work, "route.json")));
 const reader = createPublicClient({ transport: http(execution), cacheTime: 0 });
 const abi = JSON.parse(readFileSync("contracts/out/L1Settlement.sol/L1Settlement.json")).abi;
-const args = [
-  "publish",
-  batch,
-  "--archive-config",
-  process.env.METIS_DA_ARCHIVE_CONFIG,
-  "--el",
-  execution,
-  "--contract",
-  address,
-  "--journal",
-  join(work, "journal"),
-  "--key",
-  join(work, "publisher.key"),
-];
-const publish = (source, key = args.at(-1)) =>
-  execFileSync(
-    process.env.METIS_SUBMITTER_BIN ?? "build/metis-submitter",
-    [...args.slice(0, -1), key, "--prepared", source],
-    {
-      encoding: "utf8",
+const publish = (source, key = join(work, "publisher.key")) =>
+  execFileSync(join(work, "publish.test"), ["-test.run", "^TestPublishDevelopmentEL$"], {
+    env: {
+      ...process.env,
+      METIS_DA_ANVIL_ROUTE: join(work, "route.json"),
+      METIS_DA_ANVIL_BATCH: batch,
+      METIS_DA_ANVIL_PREPARED: source,
+      METIS_DA_ANVIL_KEY: key,
+      METIS_DA_ANVIL_JOURNAL: join(work, "journal"),
     },
-  ).trim();
+    encoding: "utf8",
+  })
+    .split("\n")
+    .find((line) => /^0x[0-9a-f]{64}$/.test(line));
 const snapshot = await reader.request({ method: "evm_snapshot" });
 const hash = publish(url);
 // A fresh authorized sender observes the same frozen shard without spending a nonce.
@@ -46,7 +38,10 @@ assert.equal(await reader.request({ method: "evm_revert", params: [snapshot] }),
 assert.equal(await registered(), false);
 assert.equal(await reader.request({ method: "eth_getTransactionReceipt", params: [hash] }), null);
 // Reconcile the peer's orphan even though it has no signed sidecar to replay.
-assert.throws(() => publish("", relayKey), /requires a Prepared URL/);
+assert.throws(
+  () => publish("", relayKey),
+  (err) => err.stdout.includes("requires a Prepared URL"),
+);
 const retryBranch = await reader.request({ method: "evm_snapshot" });
 await reader.request({ method: "evm_mine" });
 assert.equal(publish("http://127.0.0.1:0"), hash);

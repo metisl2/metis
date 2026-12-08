@@ -29,4 +29,4 @@ until id=$(curl -fs "$api/batches" | jq -er '.IDs[0]'); do
   kill -0 "$builder"; ((SECONDS < deadline)); sleep 0.2
 done
 curl -fs "$api/batches/$id" | jq -e --slurpfile head "$run/head" '.Manifest.startHeight==1 and .Manifest.endHeight==3 and .Manifest.lastBlockId==$head[0].BlockID' >/dev/null
-"$METIS_SUBMITTER_BIN" publish "$id" --archive-config "$METIS_DA_ARCHIVE_CONFIG" --prepared "$api" --el "$(jq -r .el0 "$work/sources.json")" --contract "$(jq -r .address "$work/route.json")" --journal "$work/journal" --key "$work/relay.key"
+"$METIS_SUBMITTER_BIN" publish "$id" --archive-config "$METIS_DA_ARCHIVE_CONFIG" --prepared "$api" --el "$(jq -r .el0 "$work/sources.json")" --route "$work/route.json" --network "$work/source" --journal "$work/journal" --key "$work/relay.key"

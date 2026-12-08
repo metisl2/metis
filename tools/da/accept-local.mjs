@@ -1,7 +1,7 @@
 import { beaconPreset } from "../l1/preset.mjs";
 // Pin a native replay result on the isolated development verifier, then submit as the separate Prover.
 import { parseProtocolJSON, stringifyProtocolJSON } from "./protocol-json.mjs";
-import { publicationCover } from "./publication-cover.mjs";
+import { blobHashCommitment, publicationCarrier, publicationCover } from "./publication-cover.mjs";
 import { verifyRangeHistory } from "./range-history.mjs";
 import { saveTask } from "../genesis/registration-task.mjs";
 import assert from "node:assert/strict";
@@ -16,6 +16,7 @@ import {
   http,
   keccak256,
   parseAbiParameters,
+  parseEventLogs,
   stringToHex,
 } from "viem";
 import { mnemonicToAccount } from "viem/accounts";
@@ -38,8 +39,17 @@ const account = (i) =>
   });
 const abi = (n) => json("contracts/out/" + n + ".sol/" + n + ".json").abi;
 const settlement = { address: route.address, abi: abi("L1Settlement") };
-const { Prepared, Parent, Post, ParentOutbox, PostOutbox, Openings } = load(name + ".inputs.json");
+const { Target, Prepared, Parent, Post, ParentOutbox, PostOutbox, Openings } = load(
+  name + ".inputs.json",
+);
 const m = Prepared.Manifest;
+const hashes = Prepared.BlobVersionedHashes;
+assert.equal(blobHashCommitment(hashes), m.blobHashesCommitment);
+assert.equal(Target.Instance, route.instance);
+assert.equal(Target.Profile, route.settlementProfile);
+assert.equal(Target.Address.toLowerCase(), route.address.toLowerCase());
+assert.equal(Target.GenesisHash, route.genesisHash);
+assert.equal(Number(Target.ChainID), chain.id);
 const anchor = (h, outbox) => ({
   consensusHeight: BigInt(h.H),
   consensusBlockID: h.BlockID,
@@ -56,12 +66,12 @@ const registration = load(
 );
 await verifyRangeHistory(work, name, load(name + ".inputs.json").Facts, registration);
 const checkpoint = registration.id;
-const positions = Openings.map(({ Z, Y }, i) => [i, m.blobVersionedHashes[i], Z, Y]);
+const positions = Openings.map(({ Z, Y }, i) => [i, hashes[i], Z, Y]);
 const domain = (s) => keccak256(stringToHex(s));
 const values = {
   network: m.networkInstanceId,
   instance: route.instance,
-  profile: m.settlementProfileId,
+  profile: Target.Profile,
   batch: Prepared.ID,
   replay: m.replayCommitment,
   openings: keccak256(
@@ -123,8 +133,24 @@ const publications = await reader.getContractEvents({
   toBlock: "latest",
   strict: true,
 });
-const cover = publicationCover(m.blobVersionedHashes, publications);
-assert.ok(cover, "incomplete canonical publication coverage");
+const carriers = await Promise.all(
+  publications.map(async (log) =>
+    publicationCarrier(
+      route.instance,
+      log,
+      await reader.getTransaction({ hash: log.transactionHash }),
+    ),
+  ),
+);
+const cover = previous.length
+  ? previous[0].args.publicationIDs.map((id) =>
+      carriers.find((carrier) => carrier.args.publicationID === id),
+    )
+  : publicationCover(hashes, carriers);
+assert.ok(
+  cover?.every(Boolean) && publicationCover(hashes, cover),
+  "incomplete canonical publication coverage",
+);
 const receipt = previous.length
   ? await reader.getTransactionReceipt({ hash: previous[0].transactionHash })
   : await send(settlement, 1, "acceptRange", [
@@ -134,6 +160,16 @@ const receipt = previous.length
       values,
       proof,
     ]);
+const [acceptance] = parseEventLogs({
+  abi: settlement.abi,
+  eventName: "RangeAccepted",
+  logs: receipt.logs.filter((log) => log.address.toLowerCase() === route.address.toLowerCase()),
+  strict: true,
+});
+assert.deepEqual(
+  acceptance.args.publicationIDs,
+  cover.map((entry) => entry.args.publicationID),
+);
 if (previous.length) {
   const included = await reader.getTransaction({ hash: receipt.transactionHash });
   const call = decodeFunctionData({ abi: settlement.abi, data: included.input });

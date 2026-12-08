@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
 import {Test} from "forge-std/Test.sol";
+import {Vm} from "forge-std/Vm.sol";
 import {TransparentUpgradeableProxy} from "@openzeppelin/contracts/proxy/transparent/TransparentUpgradeableProxy.sol";
 import {L1Settlement} from "../contracts/l1/L1Settlement.sol";
-import {BatchManifest, batchId} from "../contracts/l1/BatchManifest.sol";
+import {BatchManifest, batchId, publicationId} from "../contracts/l1/BatchManifest.sol";
 
 import {HistoryRegistry} from "../contracts/l1/HistoryRegistry.sol";
 import {MockProofVerifier} from "../contracts/dev/l1/MockProofVerifier.sol";
@@ -15,7 +16,7 @@ import {
     OpeningPosition
 } from "../contracts/l1/SettlementRange.sol";
 import {DevelopmentProofFixtures} from "../contracts/dev/l1/DevelopmentProofFixtures.sol";
-import {InvalidOpening, verifyOpenings, acceptedID} from "../contracts/l1/SettlementRange.sol";
+import {InvalidOpening, openingHashes, verifyOpenings, acceptedID} from "../contracts/l1/SettlementRange.sol";
 import {L1AcceptedFinalityVerifier} from "../contracts/l1/L1AcceptedFinalityVerifier.sol";
 
 /// @dev Wrapper for checking the immediate publisher and actual blob transaction context.
@@ -23,6 +24,17 @@ contract PublicationForwarder {
     /// @dev Forward initial one-blob publication through the wrapper.
     function forward(L1Settlement registry, bytes32 id, bytes calldata manifest) external {
         registry.publishDA(id, 0, 1, manifest);
+    }
+
+    function accept(
+        L1Settlement registry,
+        BatchManifest calldata manifest,
+        uint32[] calldata lengths,
+        Opening[] calldata openings,
+        SettlementPublicValues calldata values,
+        bytes calldata proof
+    ) external {
+        registry.acceptRange(manifest, lengths, openings, values, proof);
     }
 }
 
@@ -76,7 +88,6 @@ contract L1SettlementTest is Test {
         // 16 MiB at 31 payload bytes per field element.
         uint32 blobs = 133;
         BatchManifest memory manifest;
-        manifest.blobVersionedHashes = new bytes32[](blobs);
         uint32[] memory lengths = new uint32[](blobs);
         Opening[] memory openings = new Opening[](blobs);
         for (uint32 i; i < blobs; ++i) {
@@ -86,7 +97,7 @@ contract L1SettlementTest is Test {
         SettlementPublicValues memory values;
         bytes memory callData =
             abi.encodeCall(L1Settlement.acceptRange, (manifest, lengths, openings, values, new bytes(32)));
-        assertEq(callData.length, 56900);
+        assertEq(callData.length, 52516);
     }
 
     function testFirstActiveSettlementWritesOnlyAcceptedRecordAndHead() public {
@@ -233,7 +244,8 @@ contract L1SettlementTest is Test {
     function testWrapperAuthorizationAndActualCarrierIdentity() public {
         bytes32[] memory expected = new bytes32[](1);
         expected[0] = bytes32(uint256(1) << 248);
-        BatchManifest memory m = BatchManifest(NETWORK, PROFILE, PROFILE, 1, 1, INSTANCE, 1, 1, 0, 0, 0, 42, expected);
+        BatchManifest memory m =
+            BatchManifest(NETWORK, 1, 1, INSTANCE, 1, 1, 0, 0, 0, 42, keccak256(abi.encode(expected)));
         bytes32 id = batchId(m);
         bytes32[] memory actual = new bytes32[](1);
         actual[0] = bytes32(uint256(expected[0]) + 1);
@@ -257,18 +269,37 @@ contract L1SettlementTest is Test {
         hashes[0] = bytes32(uint256(1) << 248);
         hashes[1] = bytes32(uint256(hashes[0]) + 1);
         BatchManifest memory m =
-            BatchManifest(NETWORK, PROFILE, PROFILE, 1, 1, INSTANCE, 1, 2, 0, 0, 0, TWO_BLOB_MIN_BYTES, hashes);
+            BatchManifest(NETWORK, 1, 1, INSTANCE, 1, 2, 0, 0, 0, TWO_BLOB_MIN_BYTES, keccak256(abi.encode(hashes)));
         bytes32 id = batchId(m);
+        bytes memory manifest = abi.encode(m);
+        assertEq(manifest.length, 352);
         bytes32[] memory part = new bytes32[](1);
         part[0] = hashes[1];
         vm.blobhashes(part);
         vm.startPrank(publisher);
         vm.expectRevert(L1Settlement.InvalidManifest.selector);
-        registry.publishDA(id, 1, 1, bytes.concat(abi.encode(m), hex"00"));
+        registry.publishDA(id, 1, 1, bytes.concat(manifest, hex"00"));
+        vm.expectRevert(L1Settlement.InvalidManifest.selector);
+        registry.publishDA(id, 1, 1, new bytes(manifest.length - 1));
+        vm.expectRevert(L1Settlement.InvalidManifest.selector);
+        registry.publishDA(id ^ bytes32(uint256(1)), 1, 1, manifest);
+        vm.expectRevert(L1Settlement.InvalidManifest.selector);
+        registry.publishDA(id, 1, 1, "");
+        // Codec version, replay mode, both heights and encoded length are narrow integers.
+        uint256[5] memory narrowWords = [uint256(1), 2, 4, 5, 9];
+        for (uint256 i; i < narrowWords.length; ++i) {
+            uint256 start = narrowWords[i] * 32;
+            manifest[start] = 0x01;
+            vm.expectRevert();
+            registry.publishDA(id, 1, 1, manifest);
+            manifest[start] = 0x00;
+        }
         vm.expectRevert(L1Settlement.InvalidPublication.selector);
-        registry.publishDA(id, 0, 2, abi.encode(m));
+        registry.publishDA(id, 0, 2, manifest);
         assertEq(registry.batchBlobCount(id), 0);
-        registry.publishDA(id, 1, 1, abi.encode(m));
+        registry.publishDA(id, 1, 1, manifest);
+        vm.expectRevert(L1Settlement.InvalidManifest.selector);
+        registry.publishDA(id, 1, 1, bytes.concat(manifest, hex"00"));
         registry.publishDA(id, 1, 1, "");
         bytes32 publication = keccak256(abi.encode(keccak256("METIS_PUBLICATION_V1"), INSTANCE, id, uint32(1), part));
         assertTrue(registry.publications(publication));
@@ -281,8 +312,9 @@ contract L1SettlementTest is Test {
     }
 
     /// @dev Verify supplied blob openings through the settlement helper.
-    function checkOpenings(bytes32[] calldata hashes, Opening[] calldata openings) external view returns (bytes32) {
-        return verifyOpenings(hashes, openings);
+    function checkOpenings(Opening[] calldata openings) external view returns (bytes32, bytes32[] memory hashes) {
+        hashes = openingHashes(openings);
+        return (verifyOpenings(hashes, openings), hashes);
     }
 
     function testPublishedFuluRangeVector() public view {
@@ -298,7 +330,9 @@ contract L1SettlementTest is Test {
         );
         assertEq(batchId(manifest), v.batch);
         assertEq(v.batch, vm.parseJsonBytes32(json, ".batchID"));
-        assertEq(this.checkOpenings(manifest.blobVersionedHashes, openings), v.openings);
+        (bytes32 digest, bytes32[] memory hashes) = this.checkOpenings(openings);
+        assertEq(keccak256(abi.encode(hashes)), manifest.blobHashesCommitment);
+        assertEq(digest, v.openings);
         assertEq(v.openings, vm.parseJsonBytes32(json, ".openingDigest"));
         assertEq(
             acceptedID(v.network, v.instance, AcceptedRecord(v.batch, v.profile, v.post)),
@@ -310,6 +344,7 @@ contract L1SettlementTest is Test {
     struct Range {
         BatchManifest m;
         Opening[] o;
+        bytes32[] hashes;
         uint32[] lengths;
         SettlementPublicValues v;
     }
@@ -341,7 +376,7 @@ contract L1SettlementTest is Test {
             r.v.profile = PROFILE;
             r.v.batch = batchId(r.m);
             r.v.replay = r.m.replayCommitment;
-            r.v.openings = this.checkOpenings(r.m.blobVersionedHashes, r.o);
+            (r.v.openings, r.hashes) = this.checkOpenings(r.o);
             r.v.historyCheckpointID = PROFILE;
             r.v.post.consensusHeight = uint64(vm.parseJsonUint(json, string.concat(prefix, ".Post.H")));
             r.v.post.consensusBlockID = vm.parseJsonBytes32(json, string.concat(prefix, ".Post.BlockID"));
@@ -375,16 +410,12 @@ contract L1SettlementTest is Test {
         vm.mockCall(address(history), abi.encodeCall(history.registered, (PROFILE)), abi.encode(true));
         for (uint256 i; i < ranges.length; ++i) {
             Range memory r = ranges[i];
-            vm.blobhashes(r.m.blobVersionedHashes);
+            vm.blobhashes(r.hashes);
             if (i == 0) {
                 r.m.endHeight = 2;
                 vm.expectRevert(L1Settlement.InvalidManifest.selector);
                 registry.publishDA(batchId(r.m), 0, 1, abi.encode(r.m));
                 r.m.endHeight = 1;
-                r.m.sourceProtocolProfileId = schedule[1].profile;
-                vm.expectRevert(L1Settlement.InvalidManifest.selector);
-                registry.publishDA(batchId(r.m), 0, 1, abi.encode(r.m));
-                r.m.sourceProtocolProfileId = schedule[0].profile;
             }
             registry.publishDA(r.v.batch, 0, 1, abi.encode(r.m));
             r.v.parent = i == 0 ? registry.currentAnchor() : ranges[i - 1].v.post;
@@ -410,8 +441,6 @@ contract L1SettlementTest is Test {
         hashes[0] = bytes32((uint256(sha256(infinity)) & type(uint248).max) | (uint256(1) << 248));
         r.m = BatchManifest(
             NETWORK,
-            PROFILE,
-            PROFILE,
             1,
             1,
             INSTANCE,
@@ -421,8 +450,9 @@ contract L1SettlementTest is Test {
             keccak256(abi.encode(parent)),
             INSTANCE,
             32,
-            hashes
+            keccak256(abi.encode(hashes))
         );
+        r.hashes = hashes;
         r.o = new Opening[](1);
         r.o[0] = Opening(bytes32(uint256(7)), 0, infinity, infinity);
         r.lengths = new uint32[](1);
@@ -456,11 +486,17 @@ contract L1SettlementTest is Test {
 
     function testRangeRejectsReorderedPublication() public {
         Range memory r = rangeFixture();
-        bytes32 first = r.m.blobVersionedHashes[0];
-        bytes32 second = first ^ bytes32(uint256(1));
-        r.m.blobVersionedHashes = new bytes32[](2);
-        r.m.blobVersionedHashes[0] = first;
-        r.m.blobVersionedHashes[1] = second;
+        Opening memory firstOpening = r.o[0];
+        bytes memory secondCommitment = new bytes(48);
+        r.o = new Opening[](2);
+        r.o[0] = firstOpening;
+        r.o[1] = Opening(0, 0, secondCommitment, new bytes(48));
+        bytes32 first = r.hashes[0];
+        bytes32 second = bytes32((uint256(sha256(secondCommitment)) & type(uint248).max) | (uint256(1) << 248));
+        r.hashes = new bytes32[](2);
+        r.hashes[0] = first;
+        r.hashes[1] = second;
+        r.m.blobHashesCommitment = keccak256(abi.encode(r.hashes));
         r.m.encodedLength = TWO_BLOB_MIN_BYTES;
         r.v.batch = batchId(r.m);
         bytes32[] memory reversed = new bytes32[](2);
@@ -476,20 +512,21 @@ contract L1SettlementTest is Test {
 
     function testPublicationPartitionUsesRegisteredOffsets() public {
         Range memory r = rangeFixture();
-        bytes32 first = r.m.blobVersionedHashes[0];
-        r.m.blobVersionedHashes = new bytes32[](2);
-        r.m.blobVersionedHashes[0] = first;
-        r.m.blobVersionedHashes[1] = first;
+        bytes32 first = r.hashes[0];
+        r.hashes = new bytes32[](2);
+        r.hashes[0] = first;
+        r.hashes[1] = first;
+        r.m.blobHashesCommitment = keccak256(abi.encode(r.hashes));
         r.m.encodedLength = TWO_BLOB_MIN_BYTES;
         r.v.batch = batchId(r.m);
-        vm.blobhashes(r.m.blobVersionedHashes);
+        vm.blobhashes(r.hashes);
         vm.prank(publisher);
         registry.publishDA(r.v.batch, 0, 2, abi.encode(r.m));
         Opening memory opening = r.o[0];
         r.o = new Opening[](2);
         r.o[0] = opening;
         r.o[1] = opening;
-        r.v.openings = this.checkOpenings(r.m.blobVersionedHashes, r.o);
+        (r.v.openings, r.hashes) = this.checkOpenings(r.o);
         registry.setProver(address(this), true);
         vm.mockCall(
             address(registry.historyRegistry()),
@@ -505,6 +542,35 @@ contract L1SettlementTest is Test {
         r.lengths[0] = 2;
         registry.acceptRange(r.m, r.lengths, r.o, r.v, hex"aa");
         assertEq(registry.latestAcceptedHeight(), 1);
+    }
+
+    function testForwardedAcceptanceEmitsSelectedPublicationIDs() public {
+        Range memory r = rangeFixture();
+        PublicationForwarder forwarder = new PublicationForwarder();
+        registry.setProver(address(forwarder), true);
+        vm.mockCall(
+            address(registry.historyRegistry()),
+            abi.encodeWithSignature("registered(bytes32)", PROFILE),
+            abi.encode(true)
+        );
+        DevelopmentProofFixtures(address(registry.rangeVerifier())).pin(abi.encode(r.v), hex"aa");
+
+        // A competing Blob at the same offset can register without supplying the accepted carrier.
+        bytes32[] memory competing = new bytes32[](1);
+        competing[0] = r.hashes[0] ^ bytes32(uint256(1));
+        vm.blobhashes(competing);
+        vm.prank(publisher);
+        registry.publishDA(r.v.batch, 0, 1, "");
+
+        vm.recordLogs();
+        forwarder.accept(registry, r.m, r.lengths, r.o, r.v, hex"aa");
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        assertEq(logs.length, 1);
+        assertEq(logs[0].emitter, address(registry));
+        assertEq(logs[0].topics[2], r.v.batch);
+        (,,,, bytes32[] memory ids) = abi.decode(logs[0].data, (uint64, uint64, StateAnchor, StateAnchor, bytes32[]));
+        assertEq(ids.length, 1);
+        assertEq(ids[0], publicationId(INSTANCE, r.v.batch, 0, r.hashes));
     }
 
     function testRangeAtomicityAndSpecificFinality() public {
@@ -528,6 +594,15 @@ contract L1SettlementTest is Test {
         fixture.pin(abi.encode(r.v), hex"aa");
         reject(r, L1Settlement.InvalidRange.selector);
         r.v.network = NETWORK;
+        r.v.instance = NETWORK;
+        reject(r, L1Settlement.InvalidRange.selector);
+        r.v.instance = INSTANCE;
+        r.v.profile = INSTANCE;
+        reject(r, L1Settlement.InvalidRange.selector);
+        r.v.profile = PROFILE;
+        r.o[0].commitment[0] = 0x00;
+        reject(r, L1Settlement.InvalidRange.selector);
+        r.o[0].commitment[0] = 0xc0;
         r.m.endHeight++;
         reject(r, L1Settlement.InvalidRange.selector);
         r.m.endHeight--;

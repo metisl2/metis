@@ -48,7 +48,7 @@ done
 server=$!
 until [[ -s "$work/listen" ]]; do kill -0 "$server"; sleep 0.1; done
 api="http://$(cat "$work/listen")"
-pub=("$METIS_SUBMITTER_BIN" publish --archive-config "$METIS_DA_ARCHIVE_CONFIG" --prepared "$api" --el "$(jq -r .el0 "$work/sources.json")" --contract "$(jq -r .address "$work/route.json")" --journal "$work/journal")
+pub=("$METIS_SUBMITTER_BIN" publish --archive-config "$METIS_DA_ARCHIVE_CONFIG" --prepared "$api" --el "$(jq -r .el0 "$work/sources.json")" --route "$work/route.json" --network "$work/source" --journal "$work/journal")
 first=$(jq -r .ID "$work/first.json")
 first_tx=$("${pub[@]}" "$first" --key "$work/publisher.key")
 [[ $("${pub[@]}" "$first" --key "$work/publisher.key") == "$first_tx" ]]
@@ -56,7 +56,7 @@ bash tools/da/reorg-check.sh "$work" "$first" "$api"
 partial=
 while IFS= read -r batch; do
   id=$(jq -r .ID <<< "$batch")
-  count=$(jq '.Manifest.blobVersionedHashes|length' <<< "$batch")
+  count=$(jq '.BlobVersionedHashes|length' <<< "$batch")
   for ((i=count-1;i>=0;i--)); do
     key="$work/publisher.key"; if (( i % 2 )); then key="$work/relay.key"; fi
     last=$("${pub[@]}" "$id" --index "$i" --key "$key")

@@ -18,9 +18,9 @@ const (
 	authFrameBytes                = 4 + 1 + 32 // segment stream extent, mode and list commitment
 )
 
-func (m BatchManifest) initialAuthCommitment() common.Hash {
+func (m BatchManifest) initialAuthCommitment(sourceProfile common.Hash) common.Hash {
 	domain := crypto.Keccak256Hash([]byte("METIS_AUTH_LIST"))
-	return crypto.Keccak256Hash(domain[:], m.NetworkInstanceID[:], m.SourceProtocolProfileID[:], binary.BigEndian.AppendUint64(nil, m.StartHeight), binary.BigEndian.AppendUint64(nil, m.EndHeight), m.ParentBlockID[:])
+	return crypto.Keccak256Hash(domain[:], m.NetworkInstanceID[:], sourceProfile[:], binary.BigEndian.AppendUint64(nil, m.StartHeight), binary.BigEndian.AppendUint64(nil, m.EndHeight), m.ParentBlockID[:])
 }
 
 func appendAuthHeight(prior common.Hash, r *protocol.ReplayRecord, domain protocol.BlockIDDomain) (common.Hash, error) {

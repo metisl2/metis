@@ -172,14 +172,14 @@ func DecodeBlob(data []byte, hash common.Hash) (kzg4844.Blob, error) {
 	return blob, nil
 }
 
-func (a Archives) ReadBlob(ctx context.Context, m da.BatchManifest, id common.Hash, index int) (kzg4844.Blob, error) {
+func (a Archives) ReadBlob(ctx context.Context, m da.BatchManifest, id common.Hash, index int, expected common.Hash) (kzg4844.Blob, error) {
 	var blob kzg4844.Blob
 	key := BlobKey(m.NetworkInstanceID, id, index)
 	var failures []error
 	for _, store := range a {
 		data, err := store.read(ctx, key, len(blob))
 		if err == nil {
-			blob, err = DecodeBlob(data, m.BlobVersionedHashes[index])
+			blob, err = DecodeBlob(data, expected)
 		}
 		if err == nil {
 			return blob, nil

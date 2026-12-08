@@ -39,6 +39,7 @@ fn zstd_and_plain_record_share_replay_commitment() -> anyhow::Result<()> {
         "../../../spec/testvectors/da/segment/manifest.json"
     ))?;
     let m: BatchManifest = serde_json::from_value(v["Manifest"].clone())?;
+    let hashes: Vec<B256> = serde_json::from_value(v["BlobVersionedHashes"].clone())?;
     let hash = |name: &str| -> B256 { v[name].as_str().unwrap().parse().unwrap() };
     let domain = BlockIDDomain(Hash(hash("BlockDomain").0));
     let raw = include_bytes!("../../../spec/testvectors/normal.ssz");
@@ -55,7 +56,7 @@ fn zstd_and_plain_record_share_replay_commitment() -> anyhow::Result<()> {
         hash("Batch"),
         hash("Settlement"),
         domain,
-        std::slice::from_ref(blob),
+        (&hashes, std::slice::from_ref(blob)),
         expanded_bytes,
         |record| {
             assert_eq!(record.as_ssz_bytes(), raw);
@@ -68,7 +69,7 @@ fn zstd_and_plain_record_share_replay_commitment() -> anyhow::Result<()> {
             hash("Batch"),
             hash("Settlement"),
             domain,
-            std::slice::from_ref(blob),
+            (&hashes, std::slice::from_ref(blob)),
             expanded_bytes - 1,
             |_| anyhow::bail!("visited record outside budget"),
         )
@@ -97,6 +98,9 @@ fn maximum_signed_record_matches_geth_openings() -> anyhow::Result<()> {
         serde_json::from_slice(&std::fs::read(dir.join("da/maximum-record-openings.json"))?)?;
     let hash = |v: &Value| -> B256 { v.as_str().unwrap().parse().unwrap() };
     let manifest: BatchManifest = serde_json::from_value(vector["Manifest"].clone())?;
+    let hashes: Vec<B256> = serde_json::from_value(vector["BlobVersionedHashes"].clone())?;
+    let reframed_hashes: Vec<B256> =
+        serde_json::from_value(vector["ReframedBlobVersionedHashes"].clone())?;
     let mut stream = Vec::new();
     let mut raw_bytes = 0;
     let mut merged_body = Vec::new();
@@ -171,14 +175,26 @@ fn maximum_signed_record_matches_geth_openings() -> anyhow::Result<()> {
         .map(|v| (hash(&v[1]), hash(&v[2])))
         .collect();
     assert_eq!(
-        manifest.bind_replay(id, settlement, domain, &blobs, expanded_bytes, |_| Ok(()))?,
+        manifest.bind_replay(
+            id,
+            settlement,
+            domain,
+            (&hashes, &blobs),
+            expanded_bytes,
+            |_| Ok(())
+        )?,
         expected
     );
     assert!(
         manifest
-            .bind_replay(id, settlement, domain, &blobs, expanded_bytes - 1, |_| Ok(
-                ()
-            ))
+            .bind_replay(
+                id,
+                settlement,
+                domain,
+                (&hashes, &blobs),
+                expanded_bytes - 1,
+                |_| Ok(())
+            )
             .is_err()
     );
     let alternate: BatchManifest = serde_json::from_value(vector["ReframedManifest"].clone())?;
@@ -199,7 +215,7 @@ fn maximum_signed_record_matches_geth_openings() -> anyhow::Result<()> {
         alternate.id(),
         settlement,
         domain,
-        &pack(&frame(&joined)),
+        (&reframed_hashes, &pack(&frame(&joined))),
         expanded_bytes,
         |_| Ok(()),
     )?;
@@ -210,7 +226,7 @@ fn maximum_signed_record_matches_geth_openings() -> anyhow::Result<()> {
             id,
             settlement,
             domain,
-            &pack(&changed_bytes),
+            (&hashes, &pack(&changed_bytes)),
             expanded_bytes,
             |_| Ok(()),
         )
@@ -220,35 +236,43 @@ fn maximum_signed_record_matches_geth_openings() -> anyhow::Result<()> {
             .contains("batch replay commitment or terminal identity"),
         "{err}"
     );
-    for field in ["replay", "tail", "range", "profile", "parent", "position"] {
+    for field in ["replay", "tail", "range", "auth", "parent", "position"] {
         let mut changed = manifest.clone();
         match field {
             "replay" => changed.replayCommitment = B256::ZERO,
             "tail" => changed.lastBlockId = B256::ZERO,
             "range" => changed.endHeight += 1,
-            "profile" => changed.sourceProtocolProfileId = B256::ZERO,
+            "auth" => changed.authListCommitment = B256::ZERO,
             "parent" => changed.parentBlockId = B256::ZERO,
-            _ => changed.blobVersionedHashes.swap(0, 1),
+            _ => {
+                let mut reordered = hashes.clone();
+                reordered.swap(0, 1);
+                changed.blobHashesCommitment =
+                    metis_da_blob::manifest::blob_hashes_commitment(&reordered);
+            }
         }
         assert_ne!(changed.id(), id);
         assert!(
             changed
-                .bind_replay(id, settlement, domain, &blobs, expanded_bytes, |_| Ok(()))
+                .bind_replay(
+                    id,
+                    settlement,
+                    domain,
+                    (&hashes, &blobs),
+                    expanded_bytes,
+                    |_| Ok(())
+                )
                 .is_err()
         );
         let result = changed.bind_replay(
             changed.id(),
             settlement,
             domain,
-            &blobs,
+            (&hashes, &blobs),
             expanded_bytes,
             |_| Ok(()),
         );
-        if field == "position" {
-            assert_ne!(result?, expected);
-        } else {
-            assert!(result.is_err());
-        }
+        assert!(result.is_err());
     }
     Ok(())
 }
@@ -303,18 +327,19 @@ fn accepted_fulu_range_matches_native_blob_and_solidity_record() -> anyhow::Resu
     {
         word[1..1 + src.len()].copy_from_slice(src);
     }
+    let hashes: Vec<B256> = serde_json::from_value(vector["blobVersionedHashes"].clone())?;
     let results = manifest.bind_replay(
         values.batch,
         values.instance,
         BlockIDDomain(Hash(hash("blockDomain")?.0)),
-        &[blob],
+        (&hashes, &[blob]),
         16 << 20,
         |_| Ok(()),
     )?;
     let (z, y) = results[0];
     let digest = opening_digest(&[OpeningPosition {
         index: 0,
-        versionedHash: manifest.blobVersionedHashes[0],
+        versionedHash: hashes[0],
         z,
         y,
     }]);
@@ -358,7 +383,10 @@ fn deferred_profiles_bind_five_signed_records() -> anyhow::Result<()> {
         .parse()?;
     let ranges = fixture["Ranges"].as_array().unwrap();
     assert_eq!(ranges.len(), 3);
-    for (range, (first, last)) in ranges.iter().zip([(1, 1), (2, 2), (3, 5)]) {
+    for (i, (range, (first, last))) in ranges.iter().zip([(1, 1), (2, 2), (3, 5)]).enumerate() {
+        use metis_protocol::normal::ReplayRecord;
+        let expected_profile: B256 =
+            serde_json::from_value(fixture["Profiles"][i]["profile"].clone())?;
         let manifest =
             BatchManifest::abi_decode_validate(&hex::decode(range["Manifest"].as_str().unwrap())?)?;
         assert_eq!(
@@ -376,6 +404,12 @@ fn deferred_profiles_bind_five_signed_records() -> anyhow::Result<()> {
                     .as_str()
                     .unwrap(),
             )?;
+            assert_eq!(
+                ReplayRecord::decode_canonical(&record)?
+                    .open
+                    .protocol_profile,
+                expected_profile.0
+            );
             replay.push(&record)?;
         }
         assert_eq!(replay.finish()?, manifest.replayCommitment);

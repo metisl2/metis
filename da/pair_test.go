@@ -34,7 +34,7 @@ func TestTwoBlobOpening(t *testing.T) {
 		t.Fatal(err)
 	}
 	domain := protocol.BlockIDDomain(profile.BlockIDDomain)
-	base, err := replayManifest(records, common.HexToHash("0x04"), domain)
+	base, err := replayManifest(records, domain, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +61,7 @@ func TestTwoBlobOpening(t *testing.T) {
 		all = binary.LittleEndian.AppendUint32(all, uint32(len(unsigned)))
 		all = append(all, unsigned...)
 	}
-	manifest, blobs, err := packManifest(base, segments, records)
+	manifest, blobs, _, err := packManifest(base, segments, records)
 	if err != nil || len(blobs) != 2 || crossHeight != last {
 		t.Fatalf("expected H%d to cross the blob boundary: %d, %d, %v", last, crossHeight, len(blobs), err)
 	}

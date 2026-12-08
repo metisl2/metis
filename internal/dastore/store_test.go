@@ -2,7 +2,7 @@ package dastore
 
 import (
 	"bytes"
-	"crypto/sha256"
+
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -34,13 +34,13 @@ func TestArchiveConfigurationRejectsUnknownFields(t *testing.T) {
 func TestArchiveRequiresEveryReplica(t *testing.T) {
 	var blobs [2]kzg4844.Blob
 	blobs[1][31] = 1
-	m := da.BatchManifest{NetworkInstanceID: common.Hash{1}}
-	for _, blob := range blobs {
-		c, err := kzg4844.BlobToCommitment(&blob)
-		if err != nil {
-			t.Fatal(err)
-		}
-		m.BlobVersionedHashes = append(m.BlobVersionedHashes, kzg4844.CalcBlobHashV1(sha256.New(), &c))
+	hashes, err := da.BlobHashes(blobs[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := da.BatchManifest{
+		NetworkInstanceID: common.Hash{1}, EncodedLength: da.BlobCapacity + 1,
+		BlobHashesCommitment: da.BlobHashCommitment(hashes),
 	}
 	id := common.Hash{2}
 	key := "/second/" + BlobKey(m.NetworkInstanceID, id, 1)
@@ -114,7 +114,7 @@ func TestArchiveRequiresEveryReplica(t *testing.T) {
 	if err := set.Archive(t.Context(), m, id, blobs[:]); err == nil || !strings.Contains(err.Error(), "immutable object") {
 		t.Fatal("conflicting immutable bytes must block the Batch", err)
 	}
-	got, err := (Archives{set[1], set[0]}).ReadBlob(t.Context(), m, id, 1)
+	got, err := (Archives{set[1], set[0]}).ReadBlob(t.Context(), m, id, 1, hashes[1])
 	if err != nil || got != blobs[1] {
 		t.Fatal("corrupt first replica prevented verified fallback", err)
 	}

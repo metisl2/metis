@@ -660,8 +660,9 @@ fn maximum_recovery_settlement() -> Result<()> {
         let accepted = json(&format!("{name}.accepted.json"))?;
         let bytes: Bytes = serde_json::from_value(accepted["publicValues"].clone())?;
         let public = SettlementPublicValues::abi_decode_validate(&bytes)?;
-        let batch: BatchManifest =
-            serde_json::from_value(json(&format!("{name}.batch.json"))?["Manifest"].clone())?;
+        let prepared = json(&format!("{name}.batch.json"))?;
+        let batch: BatchManifest = serde_json::from_value(prepared["Manifest"].clone())?;
+        let hashes: Vec<B256> = serde_json::from_value(prepared["BlobVersionedHashes"].clone())?;
         assert_eq!(
             range_anchor(&range).abi_encode(),
             public.parent.abi_encode()
@@ -683,7 +684,7 @@ fn maximum_recovery_settlement() -> Result<()> {
             public.batch,
             public.instance,
             BlockIDDomain(Hash(domain.0)),
-            blobs,
+            (&hashes, blobs),
             MAX_BATCH_BYTES,
             |signed| {
                 let h = signed.header.height;
@@ -712,8 +713,7 @@ fn maximum_recovery_settlement() -> Result<()> {
                 Ok(())
             },
         )?;
-        let positions = batch
-            .blobVersionedHashes
+        let positions = hashes
             .iter()
             .zip(openings)
             .enumerate()
@@ -783,14 +783,16 @@ fn capacity_batch() -> Result<()> {
             m.id(),
             accum.finish()?,
             m.networkInstanceId,
-            m.settlementProfileId
+            serde_json::from_value::<B256>(data["Target"]["Profile"].clone())?
         )
     );
+    let hashes: Vec<B256> =
+        serde_json::from_value(data["Prepared"]["BlobVersionedHashes"].clone())?;
     let openings = data["Openings"].as_array().unwrap();
-    assert_eq!(openings.len(), m.blobVersionedHashes.len());
+    assert_eq!(openings.len(), hashes.len());
     let positions = openings
         .iter()
-        .zip(&m.blobVersionedHashes)
+        .zip(&hashes)
         .enumerate()
         .map(|(i, (o, hash))| -> Result<_> {
             Ok(OpeningPosition {
@@ -808,7 +810,7 @@ fn capacity_batch() -> Result<()> {
         public.batch,
         public.instance,
         BlockIDDomain(Hash(domain.0)),
-        blobs,
+        (&hashes, blobs),
         usize::try_from(m.encodedLength)?,
         |record| {
             use ssz::Encode;

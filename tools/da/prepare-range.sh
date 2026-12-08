@@ -21,15 +21,15 @@ if [[ $resume != true || ! -s "$work/$name.batch.json" ]]; then
 fi
 id=$(jq -ers 'if length == 1 then .[0].ID else error("range preparation requires exactly one sealed batch") end' "$work/$name.batch.json")
 if [[ $resume != true || ! -s "$work/$name.inputs.json" || ! -s "$work/$name.blobs" ]]; then
-  "$METIS_SUBMITTER_BIN" range-input "$id" "$(jq -er .instance "$route")" "${common[@]}" --blobs "$work/$name.blobs" > "$work/$name.inputs.tmp"
+  "$METIS_SUBMITTER_BIN" range-input "$id" --route "$route" "${common[@]}" --blobs "$work/$name.blobs" > "$work/$name.inputs.tmp"
   mv "$work/$name.inputs.tmp" "$work/$name.inputs.json"
 fi
 : > "$work/$name.listen"
 "$METIS_SUBMITTER_BIN" serve --archive "$work/archive" --listen 127.0.0.1:0 > "$work/$name.listen" &
 server=$!
 until [[ -s "$work/$name.listen" ]]; do kill -0 "$server"; sleep 0.1; done
-count=$(jq '.Manifest.blobVersionedHashes|length' "$work/$name.batch.json")
-pub=("$METIS_SUBMITTER_BIN" publish "$id" --prepared "http://$(cat "$work/$name.listen")" --key "$work/publisher.key" --el "$(jq -er .el0 "$work/sources.json")" --contract "$(jq -er .address "$route")" --journal "$work/journal")
+count=$(jq '.BlobVersionedHashes|length' "$work/$name.batch.json")
+pub=("$METIS_SUBMITTER_BIN" publish "$id" --prepared "http://$(cat "$work/$name.listen")" --key "$work/publisher.key" --el "$(jq -er .el0 "$work/sources.json")" --route "$route" --network "$work/source" --journal "$work/journal")
 if [[ ${METIS_CHECK_ARCHIVE_GATE:-0} == 1 && $name == fulu ]]; then
   el=$(jq -er .el0 "$work/sources.json")
   publisher=$(cd tools && node --input-type=module - "../$work/publisher.key" <<'JS'

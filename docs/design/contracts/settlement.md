@@ -32,45 +32,45 @@ Manifest field, 31-byte Blob Packing, Replay Commitment and Hash domain follow D
 ```solidity
 struct BatchManifest {
     bytes32 networkInstanceId;
-    bytes32 settlementProfileId;
-    bytes32 sourceProtocolProfileId;
     uint32 daCodecVersion;
     uint8 replayMode;
     bytes32 authListCommitment;
     uint64 startHeight;
     uint64 endHeight;
-    bytes32 parentBlockID;
-    bytes32 lastBlockID;
+    bytes32 parentBlockId;
+    bytes32 lastBlockId;
     bytes32 replayCommitment;
     uint64 encodedLength;
-    bytes32[] blobVersionedHashes;
+    bytes32 blobHashesCommitment;
 }
 ```
 
-`BatchID = Keccak256(abi.encode(DOMAIN_BATCH, BatchManifest))`. Non-empty continuous H, start≥1, actual full length, canonical Blob count and order, approved Profile and resource constraints; no reference to future Publication/Proof/Accepted, full canonical ABI is strictly decoded and reencoded. The actual full Blob, compression, and Record/Replay correctness are verified by DA Guest/complete Proof, not by unverified publisher. `PublicationID = Keccak256(abi.encode(DOMAIN_PUBLICATION, SettlementInstanceID, BatchID, BlobOffset, OrderedBlobVersionedHashes))`.
+`BatchID = Keccak256(abi.encode(DOMAIN_BATCH, BatchManifest))`. The static Manifest commits to the ordered Blob versioned hashes as `blobHashesCommitment = keccak256(abi.encode(hashes))`. Derive the positive Blob count from `ceil(encodedLength / 126976)` after checking the encoded length bounds. First registration checks the Metis network, codec, and that the height range falls wholly within one configured source Profile activation interval. The proof verifies the source Profile of each signed `Open` against approved history. `PublicationID = Keccak256(abi.encode(DOMAIN_PUBLICATION, SettlementInstanceID, BatchID, BlobOffset, OrderedBlobVersionedHashes))`.
 
 ```solidity
 function publishDA(bytes32 batchID, uint32 blobOffset, uint32 blobCount,
                    bytes calldata manifest) external;
 event BatchRegistered(bytes32 indexed batchID, bytes manifest);
 event DAPublished(bytes32 indexed batchID, bytes32 indexed publicationID,
-                  uint32 blobOffset, bytes32[] versionedHashes);
+                  uint32 blobOffset);
 ```
 
 ```text
 publishDA:
     require authorizedDAPublishers[msg.sender]
     require positive blobCount and bounded offset/count
-    first registration: require full canonical Manifest, computed BatchID matches;
-        record actual total blob count, emit complete BatchRegistered
-    later: manifest may be absent; if supplied require exact committed Manifest
+    first registration: require a Manifest
+    whenever a Manifest is supplied: require 352 bytes (11 ABI words);
+        decode the static tuple and check the computed BatchID
+    first registration: store the Blob count derived from encodedLength, emit BatchRegistered
+    later: manifest may be absent
     read actual BLOBHASH(i), i=0..blobCount-1, require each nonzero
     require BLOBHASH(blobCount)==0 and checked offset+count within total count
     compute PublicationID from actual ordered hashes and register true (idempotent)
     emit DAPublished on each successful actual publication, including replayed content
 ```
 
-The first section does not need to start from position 0; disorder, retransmission, and Publisher competition are allowed. The subsequent actual Blob may not match the corresponding position in the Manifest, but only the actual carrier facts are recorded; it does not count as valid coverage. The original events of the first registered Manifest support wrapper calls, and actual transactions/Receipts must be verified with actual Storage. Incorrect or competing releases do not occupy the Accepted height; there are no timeout cancellations, partial acceptance, or per Blob success markers. SC06, DZ01/02/03/09.
+The first section does not need to start from position 0; disorder, retransmission, and Publisher competition are allowed. The subsequent actual Blob may not match the corresponding position in the Manifest, but only the actual carrier facts are recorded; it does not count as valid coverage. The first registration event carries the canonical Manifest for direct and wrapper calls. Obtain the ordered hashes of each publication from the authenticated Ethereum transaction carrying its successful receipt. Incorrect or competing releases do not occupy the Accepted height; there are no timeout cancellations, partial acceptance, or per Blob success markers. SC06, DZ01/02/03/09.
 
 ### 5.3 StateAnchor and Atomic acceptRange
 
@@ -103,23 +103,24 @@ SettlementPublicValues binds network/settlement instance/Profile, BatchID, Repla
 ```text
 acceptRange:
     require authorizedProvers[msg.sender], approved enabled historical route
-    parse strict Manifest; recompute BatchID; check domains, source/codec/profile and bounds
-    require registeredBatchBlobCounts[BatchID] == manifest.blob_count > 0
+    recompute BatchID from the Manifest and check the settlement public-value domains
+    require registeredBatchBlobCounts[BatchID] == openings.length > 0
     require manifest.startHeight == latestAcceptedHeight + 1 (checked)
     require PublicValues.parentAnchor == currentAcceptedOrGenesisAnchor() (all fields)
     require manifest.parentBlockID == parent.consensusBlockID
     require manifest.endHeight == postAnchor.H && manifest.lastBlockID == postAnchor.BlockID
     check full domain/BatchID/ReplayCommitment/OpeningDigest and H/E bounds
-    verify ordered complete coverage of all Blob positions by real registered PublicationIDs
+    derive ordered versioned hashes from the opening commitments and compare blobHashesCommitment
+    verify complete coverage by recalculating the registered PublicationID for each publication length
     verify every actual KZG Opening and canonical OpeningDigest
     require fixed HistoryRegistry has exact authenticated historyCheckpointID
     verify approved immutable aggregation verifier over exact canonical PublicValues
     require no preexisting record at endHeight
     store AcceptedRecord; advance latestAcceptedHeight atomically
-    emit RangeAccepted(startHeight,endHeight,AcceptedID,BatchID,authenticated anchors)
+    emit RangeAccepted(startHeight,endHeight,AcceptedID,BatchID,parentAnchor,postAnchor,publicationIDs)
 ```
 
-The coverage must be precisely partitioned in order across all Blob locations specified in the Manifest, with no gaps or overlaps, recalculating the PublicationID segment by segment and querying the actual Storage; the same hash is valid at different actual locations. The Opening list must match all Blob locations one-to-one; each entry is verified through the precompile according to historical EIP-4844 point evaluation using `(versionedHash,z,y,commitment[48],proof[48])`, the actual canonical input length, success status, and canonical return values (including the number of applicable domain elements and modulus). The `OpeningDigest` is recalculated by projecting the ordered `(index, versionedHash, z, y)` set according to DA/ZK §6.1. For Guest authentication, the `z` value is derived via Keccak-256 wide Hash-to-Field from the Fiat–Shamir transcript binding the complete Blob Keccak-256 digest, BatchID/location/network instance, etc., through evaluation on the same Blob and Replay decoding, and does not accept Prover-selected challenges or independent digests as substitutes for data equivalence. Precise HashToField, KZG transcript, proof parameters, and security proofs are frozen by DA/ZK.
+The acceptance event records the selected PublicationIDs in batch order so Replay can recover the exact partition for both direct and wrapper calls. The coverage must be precisely partitioned in order across all Blob locations specified in the Manifest, with no gaps or overlaps, recalculating the PublicationID segment by segment and querying the actual Storage; the same hash is valid at different actual locations. The Opening list must match all Blob locations one-to-one; each entry is verified through the precompile according to historical EIP-4844 point evaluation using `(versionedHash,z,y,commitment[48],proof[48])`, the actual canonical input length, success status, and canonical return values (including the number of applicable domain elements and modulus). The `OpeningDigest` is recalculated by projecting the ordered `(index, versionedHash, z, y)` set according to DA/ZK §6.1. For Guest authentication, the `z` value is derived via Keccak-256 wide Hash-to-Field from the Fiat–Shamir transcript binding the complete Blob Keccak-256 digest, BatchID/location/network instance, etc., through evaluation on the same Blob and Replay decoding, and does not accept Prover-selected challenges or independent digests as substitutes for data equivalence. Precise HashToField, KZG transcript, proof parameters, and security proofs are frozen by DA/ZK.
 
 The Verifier uses controlled `STATICCALL` / equivalent read-only verification to strictly check the actual returns; unknown/disabled routes, exceptions, incorrect PublicValues, and failures are all rejected. A full acceptRange rollback occurs, with no partial acceptance or manual approval; only complete continuous Batches can be accepted. Pure consensus Batches can be legally advanced to H while E does not increase; precise conversion and Outbox inheritance are based on a complete proof authentication. Multiple Prover competitors only allow the success of a verifiable parent anchor and cursor validators, and cannot capture the suffix of an old Batch. The Accepted transaction can precede the Ethereum Safe and finalized views; unfinalized L1 Reorg can revert actual records, and the already authenticated Metis history cannot be rewritten based on this. Rejection occurs if the necessary History checkpoint/route/proof is missing; only the exclusive materials for Executor are missing, which does not block other legal paths. SC07, T15/T16; DZ03/07/09/12/13, V16–V20/V73.
 <a id="sc-6"></a>

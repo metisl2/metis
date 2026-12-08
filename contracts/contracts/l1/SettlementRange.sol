@@ -70,13 +70,23 @@ function acceptedID(bytes32 network, bytes32 instance, AcceptedRecord memory r) 
 /// @notice The ordered openings do not match the expected blobs or fail KZG verification.
 error InvalidOpening();
 
+/// @dev Derive the EIP-4844 versioned hashes in opening order.
+// forge-lint: disable-next-item(require-revert-in-loop)
+function openingHashes(Opening[] calldata openings) pure returns (bytes32[] memory hashes) {
+    hashes = new bytes32[](openings.length);
+    for (uint256 i; i < openings.length; ++i) {
+        if (openings[i].commitment.length != 48) revert InvalidOpening();
+        hashes[i] = bytes32(uint256(sha256(openings[i].commitment)) & (type(uint256).max >> 8)) | bytes32(bytes1(0x01));
+    }
+}
+
 /// @dev Verify one point opening per blob through the Ethereum KZG point-evaluation precompile.
 /// @param hashes Expected versioned hashes in batch order.
 /// @param openings Commitments, coordinates and proofs in the same order.
 /// @return Domain-separated commitment to the verified positions and coordinates.
 // Each blob needs one successful precompile call. Both variable-length fields are checked to be 48 bytes.
 // forge-lint: disable-next-item(calls-loop, encode-packed-collision, require-revert-in-loop)
-function verifyOpenings(bytes32[] calldata hashes, Opening[] calldata openings) view returns (bytes32) {
+function verifyOpenings(bytes32[] memory hashes, Opening[] calldata openings) view returns (bytes32) {
     if (openings.length != hashes.length) revert InvalidOpening();
     OpeningPosition[] memory positions = new OpeningPosition[](hashes.length);
     for (uint32 i; i < hashes.length; ++i) {

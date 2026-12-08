@@ -84,7 +84,7 @@ func TestDeferredProfileSettlementVector(t *testing.T) {
 	}
 	parent := first.Open.Parent
 	for _, end := range []uint64{1, 2, 5} {
-		p, err := store.Collect(t.Context(), parent, crypto.Keccak256Hash([]byte("profile")), domain, da.CollectionPolicy{Through: 5, MaxWait: time.Minute, Compress: false}, func(_ context.Context, h uint64) ([]byte, error) { return history.Steps[h-1].Record, nil })
+		p, err := store.Collect(t.Context(), parent, da.SettlementTarget{Profile: crypto.Keccak256Hash([]byte("profile"))}, domain, da.CollectionPolicy{Through: 5, MaxWait: time.Minute, Compress: false}, func(_ context.Context, h uint64) ([]byte, error) { return history.Steps[h-1].Record, nil }, image.ProfilesAt)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -45,7 +45,7 @@ Fresh Genesis is the main development path. M0–M2 establish the first end-to-e
 | Hub/System CALL/Genesis artifacts | T05/T09, Solidity | geth, Rust, Genesis | Selector, CodeHash/Layout, historical schemas, gas and resources, actual return values, and funds |
 | `VerifyL1PublicationPlan` / `ProjectL1Origin` | T10/T17F | Auction, Execution, History Guest | Signed facts, interchangeable Witness data for the same facts, parent projection, and historical versions |
 | ReplayRecord / Witness Export / StateAnchor | T12/T14/T15 | External Prover, DA, Sync | Canonical original bytes, complete authenticated reads, semantics for missing evidence, and history retention responsibilities |
-| Manifest / PublicValues / Accepted | T14/T15/T16/T17F | Solidity, DA, Tracker, Executor | ABI, Keccak-256 Batch-local A and Blob digests, wide Hash-to-Field, standard KZG, actual historical facts, and the specific AcceptedID |
+| Manifest / PublicValues / Accepted | T14/T15/T16/T17F | Solidity, DA, Tracker, Executor | Compact Manifest ABI, ordered Blob hash commitment, selected PublicationIDs, Batch-local A, standard KZG, authenticated L1 history and the specific AcceptedID |
 | Envelope / RootIdentity / Layout | T17/T18 | Solidity, Go, Rust, TS, Executor | Source domain, nonce, Fee, historical deployment and storage slots, IMT, and full event preimages |
 | `GetAcceptedFinalityEvidence` / authenticated historical reads | T17F/T12/T20 | Executor/SDK, Bridge | Specific record, actual proof and historical route, pinned state root, and missing-evidence classification |
 

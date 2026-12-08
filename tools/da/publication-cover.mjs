@@ -1,3 +1,33 @@
+import { encodeAbiParameters, keccak256, parseAbiParameters, stringToHex } from "viem";
+
+export const blobHashCommitment = (hashes) =>
+  keccak256(encodeAbiParameters(parseAbiParameters("bytes32[]"), [hashes]));
+
+export const publicationID = (instance, batch, offset, hashes) =>
+  keccak256(
+    encodeAbiParameters(parseAbiParameters("bytes32,bytes32,bytes32,uint32,bytes32[]"), [
+      keccak256(stringToHex("METIS_PUBLICATION_V1")),
+      instance,
+      batch,
+      offset,
+      hashes,
+    ]),
+  );
+
+export function publicationCarrier(instance, log, transaction) {
+  const { batchID, publicationID: id, blobOffset } = log.args;
+  const hashes = transaction.blobVersionedHashes ?? [];
+  if (
+    transaction.type !== "eip4844" ||
+    !hashes.length ||
+    transaction.hash !== log.transactionHash ||
+    transaction.blockHash !== log.blockHash ||
+    publicationID(instance, batchID, blobOffset, hashes) !== id
+  )
+    throw Error("publication does not match its Blob transaction");
+  return { ...log, args: { ...log.args, versionedHashes: hashes } };
+}
+
 // Find a complete partition of the ordered manifest using actual publication events.
 export function publicationCover(hashes, publications) {
   const starts = new Map();

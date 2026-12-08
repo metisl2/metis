@@ -8,13 +8,14 @@ import (
 	"os"
 	"testing"
 
-	"github.com/metisl2/metis/da"
+	"github.com/ethereum/go-ethereum/common"
+
 	"github.com/metisl2/metis/internal/jsonfile"
 )
 
 func TestFetchBlobFromMirrors(t *testing.T) {
 	root := "../../spec/testvectors/da/segment/"
-	v, err := jsonfile.Read[struct{ Manifest da.BatchManifest }](root + "manifest.json")
+	v, err := jsonfile.Read[struct{ BlobVersionedHashes []common.Hash }](root + "manifest.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -30,7 +31,7 @@ func TestFetchBlobFromMirrors(t *testing.T) {
 		_, _ = w.Write(make([]byte, len(raw)))
 	}))
 	defer server.Close()
-	args := []string{v.Manifest.BlobVersionedHashes[0].Hex(), server.URL + "/bad"}
+	args := []string{v.BlobVersionedHashes[0].Hex(), server.URL + "/bad"}
 	var dst bytes.Buffer
 	if err := fetchBlob(t.Context(), args, &dst); !errors.Is(err, errInvalidMirrorBlob) || dst.Len() != 0 {
 		t.Fatalf("corrupt mirror diagnosis: %v", err)

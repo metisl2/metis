@@ -2,7 +2,7 @@
 // Fulu CL/EL pair. The only shared inputs with a publisher are the deployment
 // configuration and the approved Metis Genesis.
 import { parseProtocolJSON } from "./protocol-json.mjs";
-import { publicationCover } from "./publication-cover.mjs";
+import { blobHashCommitment, publicationCarrier, publicationCover } from "./publication-cover.mjs";
 import { checkpointRecoveryCommand } from "../go-command.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -40,6 +40,7 @@ const {
     at: { type: "string" },
     anchor: { type: "boolean" },
     evidence: { type: "string" },
+    "prepared-index": { type: "string", multiple: true },
   },
 });
 if (!datadir && !options.anchor)
@@ -92,17 +93,23 @@ const {
   successorOutboxDomain,
   outboxActivationE,
   archives = [],
+  proxyCodeHash,
+  implementation,
+  implementationCodeHash,
 } = parseProtocolJSON(readFileSync(routeFile));
-const authority = JSON.parse(readFileSync(join(genesisDir, "authority.json")));
+const authority = parseProtocolJSON(readFileSync(join(genesisDir, "authority.json")));
 assert.equal(genesisHash, authority.genesis);
 const client = createPublicClient({ transport: http(execution) });
 assert.equal((await client.getBlock({ blockNumber: 0n })).hash, genesisHash);
+const chainId = await client.getChainId();
+assert.equal(BigInt(chainId), BigInt(authority.chain.chainId));
 const abi = JSON.parse(readFileSync("contracts/out/L1Settlement.sol/L1Settlement.json")).abi;
 const event = (name) => abi.find((e) => e.type === "event" && e.name === name);
 const tuple = parseAbiParameters(
-  "(bytes32 networkInstanceId, bytes32 settlementProfileId, bytes32 sourceProtocolProfileId, uint32 daCodecVersion, uint8 replayMode, bytes32 authListCommitment, uint64 startHeight, uint64 endHeight, bytes32 parentBlockId, bytes32 lastBlockId, bytes32 replayCommitment, uint64 encodedLength, bytes32[] blobVersionedHashes)",
+  "(bytes32 networkInstanceId, uint32 daCodecVersion, uint8 replayMode, bytes32 authListCommitment, uint64 startHeight, uint64 endHeight, bytes32 parentBlockId, bytes32 lastBlockId, bytes32 replayCommitment, uint64 encodedLength, bytes32 blobHashesCommitment)",
 );
 const domain = (s) => keccak256(stringToHex(s));
+const blobPayloadBytes = 4096 * 31;
 const stringify = (value) =>
   JSON.stringify(value, (_, v) => (typeof v === "bigint" ? JSON.rawJSON(v.toString()) : v));
 const approvedGenesis = JSON.parse(readFileSync(join(genesisDir, "commitments.json")));
@@ -190,6 +197,21 @@ async function derive(view) {
   }
   const { instance, profile } = await verifyInstance(read);
   if (options.anchor) {
+    const block = { blockHash: view.hash, requireCanonical: true };
+    const slot = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
+    const proxyCode = await client.request({ method: "eth_getCode", params: [address, block] });
+    assert.equal(keccak256(proxyCode), proxyCodeHash, "unexpected settlement proxy runtime");
+    const impl = await client.request({
+      method: "eth_getStorageAt",
+      params: [address, slot, block],
+    });
+    assert.equal("0x" + impl.slice(-40), implementation.toLowerCase());
+    const code = await client.request({ method: "eth_getCode", params: [implementation, block] });
+    assert.equal(
+      keccak256(code),
+      implementationCodeHash,
+      "unexpected settlement implementation runtime",
+    );
     const accepted = await read("currentAnchor");
     if (accepted.outbox.present) {
       assert(
@@ -221,11 +243,27 @@ async function derive(view) {
         profile,
         network: await read("network"),
         instance,
+        chainId: String(chainId),
+        genesisHash,
+        address,
+        execution,
+        implementation,
+        proxyCodeHash,
+        implementationCodeHash,
       }),
     );
     process.exit(0);
   }
   const query = { address, fromBlock: BigInt(fromBlock), toBlock: view.number, strict: true };
+  const workIndices = new Map();
+  for (const file of options["prepared-index"] ?? []) {
+    for (const line of readFileSync(file, "utf8").split("\n").filter(Boolean)) {
+      const row = parseProtocolJSON(line);
+      workIndices.set(row.ID, row.BlobVersionedHashes);
+    }
+  }
+  const acceptedLogs = await client.getLogs({ ...query, event: event("RangeAccepted") });
+  const accepted = new Map(acceptedLogs.map((log) => [log.args.batch, log]));
   const registered = await client.getLogs({ ...query, event: event("BatchRegistered") });
   const published = await client.getLogs({ ...query, event: event("DAPublished") });
   const batches = new Map();
@@ -238,8 +276,9 @@ async function derive(view) {
       ),
     );
     assert.equal(id, log.args.batchID);
-    assert.equal(await read("batchBlobCount", [id]), m.blobVersionedHashes.length);
-    batches.set(id, { id, m, positions: new Map(), publications: [] });
+    const count = Math.ceil(Number(m.encodedLength) / blobPayloadBytes);
+    assert.equal(await read("batchBlobCount", [id]), count);
+    batches.set(id, { id, m, count, publications: [] });
   }
 
   async function blockData(log) {
@@ -271,22 +310,7 @@ async function derive(view) {
     assert.equal(blobs.length, offset);
     return { block, blobs, offsets };
   }
-  for (const log of published) {
-    const { batchID, publicationID, blobOffset, versionedHashes } = log.args;
-    const batch = batches.get(batchID);
-    if (!batch || versionedHashes.some((h, i) => h !== batch.m.blobVersionedHashes[blobOffset + i]))
-      continue;
-    const id = keccak256(
-      encodeAbiParameters(parseAbiParameters("bytes32, bytes32, bytes32, uint32, bytes32[]"), [
-        domain("METIS_PUBLICATION_V1"),
-        instance,
-        batchID,
-        blobOffset,
-        versionedHashes,
-      ]),
-    );
-    assert.equal(id, publicationID);
-    assert.equal(await read("publications", [id]), true);
+  async function verifyReceipt(log) {
     const receipt = await client.getTransactionReceipt({ hash: log.transactionHash });
     assert.equal(receipt.status, "success");
     assert.equal(receipt.blockHash, log.blockHash);
@@ -299,16 +323,15 @@ async function derive(view) {
           l.topics.join() === log.topics.join(),
       ),
     );
+  }
+  for (const log of published) {
+    const { batchID, publicationID, blobOffset } = log.args;
+    const batch = batches.get(batchID);
+    if (!batch || blobOffset >= batch.count) continue;
+    assert.equal(await read("publications", [publicationID]), true);
+    await verifyReceipt(log);
     const tx = await client.getTransaction({ hash: log.transactionHash });
-    assert.equal(tx.blockHash, log.blockHash);
-    assert.deepEqual(tx.blobVersionedHashes, versionedHashes);
-    batch.publications.push(log);
-    for (let i = 0; i < versionedHashes.length; i++) {
-      const index = blobOffset + i,
-        refs = batch.positions.get(index) ?? [];
-      refs.push({ log, index: i });
-      batch.positions.set(index, refs);
-    }
+    batch.publications.push(publicationCarrier(instance, log, tx));
   }
 
   let height = 0n,
@@ -319,11 +342,56 @@ async function derive(view) {
   const candidates = [...batches.values()].sort((a, b) =>
     a.m.startHeight < b.m.startHeight ? -1 : a.m.startHeight > b.m.startHeight ? 1 : 0,
   );
-  for (const { id, m, positions, publications } of candidates) {
+  for (const { id, m, count, publications } of candidates) {
     if (m.startHeight > height + 1n) continue;
     const batch = { batchID: id, startHeight: m.startHeight, endHeight: m.endHeight };
-    if (!publicationCover(m.blobVersionedHashes, publications)) {
-      const missing = m.blobVersionedHashes.findIndex((_, i) => !positions.has(i));
+    const acceptance = accepted.get(id);
+    let hashes;
+    let sources = publications;
+    if (acceptance) {
+      await verifyReceipt(acceptance);
+      const earlier = publications.filter(
+        (p) =>
+          p.blockNumber < acceptance.blockNumber ||
+          (p.blockNumber === acceptance.blockNumber && p.logIndex < acceptance.logIndex),
+      );
+      const byID = new Map(earlier.map((p) => [p.args.publicationID, p]));
+      hashes = [];
+      for (const publication of acceptance.args.publicationIDs) {
+        const found = byID.get(publication);
+        assert.ok(found, "missing accepted publication");
+        assert.equal(found.args.blobOffset, hashes.length, "accepted publication offset");
+        hashes.push(...found.args.versionedHashes);
+      }
+      sources = earlier;
+    } else {
+      hashes = workIndices.get(id);
+      if (!hashes) {
+        blockers.push({ ...batch, reason: "blobIndexUnavailable" });
+        continue;
+      }
+    }
+    if (
+      !Array.isArray(hashes) ||
+      hashes.length !== count ||
+      blobHashCommitment(hashes) !== m.blobHashesCommitment
+    ) {
+      blockers.push({ ...batch, reason: "validationFailed" });
+      continue;
+    }
+    const positions = new Map();
+    for (const log of sources) {
+      const { blobOffset, versionedHashes } = log.args;
+      if (!versionedHashes.every((hash, i) => hash === hashes[blobOffset + i])) continue;
+      for (let i = 0; i < versionedHashes.length; i++) {
+        const index = blobOffset + i;
+        const refs = positions.get(index) ?? [];
+        refs.push({ log, index: i });
+        positions.set(index, refs);
+      }
+    }
+    if (!publicationCover(hashes, sources)) {
+      const missing = hashes.findIndex((_, i) => !positions.has(i));
       blockers.push({
         ...batch,
         reason: "publicationIncomplete",
@@ -334,6 +402,7 @@ async function derive(view) {
     const dir = mkdtempSync(join(tmpdir(), "metis-da-"));
     try {
       writeFileSync(join(dir, "manifest.json"), stringify(m));
+      writeFileSync(join(dir, "blob-hashes.json"), stringify(hashes));
       const loaded = new Map();
       const invalid = new Set();
       // Keep the remaining sources for each position until RecoverBatch has
@@ -354,7 +423,7 @@ async function derive(view) {
             (base) =>
               new URL("batches/" + id + "/blobs/" + i, base.endsWith("/") ? base : base + "/").href,
           );
-          const mirror = runReplay(["fetch-blob", m.blobVersionedHashes[i], ...urls]);
+          const mirror = runReplay(["fetch-blob", hashes[i], ...urls]);
           if (mirror.error) throw mirror.error;
           if (mirror.status === 0) yield mirror.stdout;
           else {
@@ -376,7 +445,7 @@ async function derive(view) {
         return !done;
       }
       let complete = true;
-      for (const i of m.blobVersionedHashes.keys()) {
+      for (const i of hashes.keys()) {
         readers.set(i, sources(i, positions.get(i)));
         if (!(await retrieve(i))) {
           complete = false;
