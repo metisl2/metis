@@ -588,8 +588,8 @@ test("refund confirmation simulates the reviewed opening after a newer Accepted 
               address: filter.address,
               topics: [filter.topics[0], accepted, h(42)],
               data: encodeAbiParameters(
-                parseAbiParameters("uint64,uint64," + postType + "," + postType),
-                [38n, 40n, post, post],
+                parseAbiParameters("uint64,uint64," + postType + "," + postType + ",bytes32[]"),
+                [38n, 40n, post, post, [h(43)]],
               ),
             },
           ];
