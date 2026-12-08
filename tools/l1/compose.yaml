@@ -12,7 +12,7 @@ x-geth: &geth
         --authrpc.addr 0.0.0.0 --authrpc.vhosts '*' --authrpc.jwtsecret /work/jwt
 
 x-beacon: &beacon
-  image: ${PRYSM_BEACON_IMAGE:-gcr.io/offchainlabs/prysm/beacon-chain:v7.3.3}
+  image: ${PRYSM_BEACON_IMAGE:-gcr.io/offchainlabs/prysm/beacon-chain:v7.4.0}
   ports: ["127.0.0.1::3500"]
   entrypoint:
     - ${PRYSM_BEACON_ENTRY:-/beacon-chain}
@@ -63,7 +63,7 @@ services:
       RUSTFS_SECRET_KEY: metis-da-development
     volumes: ["da-archive-data:/data"]
   validator:
-    image: ${PRYSM_VALIDATOR_IMAGE:-gcr.io/offchainlabs/prysm/validator:v7.3.3}
+    image: ${PRYSM_VALIDATOR_IMAGE:-gcr.io/offchainlabs/prysm/validator:v7.4.0}
     volumes: ["${METIS_L1_DATA:-../../build/l1}:/work", "validator-data:/validator-data"]
     command:
       - --accept-terms-of-use
