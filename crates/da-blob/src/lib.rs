@@ -138,6 +138,7 @@ pub fn segment_public_values(context: &[u8], blob: &[u8; BLOB_BYTES]) -> Result<
 
 /// Decode one framed record stream under the caller's authenticated raw-size and window limit.
 pub fn decode_segment(input: &[u8], limit: usize) -> Result<Vec<u8>> {
+    use ruzstd::decoding::StreamingDecoder;
     use std::io::Read;
     ensure!(input.len() >= 22, "truncated segment");
     let codec = u16::from_le_bytes(input[..2].try_into()?);
@@ -155,21 +156,25 @@ pub fn decode_segment(input: &[u8], limit: usize) -> Result<Vec<u8>> {
             frame.to_vec()
         }
         1 => {
-            let (f, _) = ruzstd::frame::read_frame_header(frame)?;
+            // RFC 8878 §3.1.1.1 places the descriptor after the four-byte magic number.
+            const FRAME_DESCRIPTOR_OFFSET: usize = 4;
+            const RESERVED_BIT: u8 = 0x08;
+            const DICTIONARY_ID_FLAG_MASK: u8 = 0x03;
+            const CONTENT_SIZE_OR_SINGLE_SEGMENT_MASK: u8 = 0xe0;
+            let descriptor = *frame
+                .get(FRAME_DESCRIPTOR_OFFSET)
+                .ok_or_else(|| anyhow::anyhow!("truncated Zstd frame descriptor"))?;
+            ensure!(descriptor & RESERVED_BIT == 0, "reserved Zstd frame bit");
             ensure!(
-                !f.header.descriptor.reserved_flag(),
-                "reserved Zstd frame bit"
+                descriptor & DICTIONARY_ID_FLAG_MASK == 0,
+                "unsupported Zstd frame dictionary"
             );
+            let mut decoder = StreamingDecoder::new_with_max_window_size(frame, limit as u64)?;
             ensure!(
-                f.header.descriptor.frame_content_size_bytes()? == 0
-                    || f.header.frame_content_size() == raw_len,
+                descriptor & CONTENT_SIZE_OR_SINGLE_SEGMENT_MASK == 0
+                    || decoder.decoder.content_size() == raw_len,
                 "frame content size differs from segment"
             );
-            ensure!(
-                f.header.descriptor.dict_id_flag() == 0 && f.header.window_size()? <= limit as u64,
-                "unsupported frame window or dictionary"
-            );
-            let mut decoder = ruzstd::StreamingDecoder::new(frame)?;
             let mut out = Vec::new();
             (&mut decoder)
                 .take(raw_len.saturating_add(1))
@@ -243,9 +248,10 @@ mod tests {
     }
 
     #[test]
-    fn zstd_requires_valid_frame_descriptor_and_content_size() {
-        // A single-segment Zstd frame with one raw block holding a framed record.
-        let frame = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 5, 0x29, 0, 0, 1, 0, 0, 0, 42];
+    fn zstd_enforces_frame_constraints() {
+        // zstd --stdout --check --stream-size=5, with input [1, 0, 0, 0, 42].
+        let frame = hex::decode("28b52ffd2405290000010000002a50c1bfe9").unwrap();
+        let record = [1, 0, 0, 0, 42];
         let mut segment = Vec::new();
         segment.extend_from_slice(&1u16.to_le_bytes());
         segment.extend_from_slice(&1u32.to_le_bytes());
@@ -253,12 +259,30 @@ mod tests {
         segment.extend_from_slice(&(frame.len() as u64).to_le_bytes());
         let start = segment.len();
         segment.extend_from_slice(&frame);
-        assert_eq!(decode_segment(&segment, CAPACITY).unwrap(), &frame[9..]);
-        for (index, value) in [(4, 0x28), (5, 6)] {
+        assert_eq!(decode_segment(&segment, CAPACITY).unwrap(), record);
+        for (index, value, expected) in [
+            (4, 0x2c, "reserved Zstd frame bit"),
+            (4, 0x25, "unsupported Zstd frame dictionary"),
+            (5, 6, "frame content size differs from segment"),
+            (frame.len() - 1, 0, "frame checksum"),
+        ] {
             let mut bad = segment.clone();
             bad[start + index] = value;
-            assert!(decode_segment(&bad, CAPACITY).is_err());
+            assert_eq!(
+                decode_segment(&bad, CAPACITY).unwrap_err().to_string(),
+                expected
+            );
         }
+
+        // A non-single-segment frame with no content size and a 1 KiB window.
+        segment[start + 4..start + 6].copy_from_slice(&[0x04, 0]);
+        assert_eq!(decode_segment(&segment, 1024).unwrap(), record);
+        assert!(matches!(
+            decode_segment(&segment, 1023)
+                .unwrap_err()
+                .downcast_ref::<ruzstd::decoding::errors::FrameDecoderError>(),
+            Some(ruzstd::decoding::errors::FrameDecoderError::WindowSizeTooBig { .. })
+        ));
     }
 
     #[test]

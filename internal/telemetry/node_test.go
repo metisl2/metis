@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -130,8 +131,17 @@ metis_rpc_calls_total{method_group="other",result="method_not_found"} 1
 func TestExporterUnavailable(t *testing.T) {
 	server := httptest.NewServer(http.NotFoundHandler())
 	server.Close()
-	var logs bytes.Buffer
-	n, err := New(t.Context(), Config{Format: "json", Endpoint: server.URL + "/private-path", SampleRatio: 1}, "full", &logs)
+	// The SDK may log a failed retry after Close returns at its deadline.
+	logs, err := os.CreateTemp(t.TempDir(), "telemetry-*.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := logs.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	n, err := New(t.Context(), Config{Format: "json", Endpoint: server.URL + "/private-path", SampleRatio: 1}, "full", logs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,12 +152,23 @@ func TestExporterUnavailable(t *testing.T) {
 	go func() { n.Close(); close(done) }()
 	select {
 	case <-done:
-		var entry struct{ Msg, Level string }
-		if err := json.Unmarshal(logs.Bytes(), &entry); err != nil || entry.Msg != "telemetry SDK operation failed" || entry.Level != "WARN" || strings.Contains(logs.String(), "private-path") {
-			t.Fatalf("unexpected exporter diagnostic: %q", logs.String())
-		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("shutdown waited for unreachable collector")
+	}
+	output, err := os.ReadFile(logs.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for line := range strings.SplitSeq(strings.TrimSpace(string(output)), "\n") {
+		var entry struct{ Msg, Level string }
+		if err := json.Unmarshal([]byte(line), &entry); err != nil || entry.Level != "WARN" || strings.Contains(line, "private-path") {
+			t.Fatalf("unexpected exporter diagnostic: %q", line)
+		}
+		switch entry.Msg {
+		case "telemetry SDK operation failed", "trace export did not finish":
+		default:
+			t.Fatalf("unexpected exporter diagnostic: %q", line)
+		}
 	}
 }
 func TestConfigErrors(t *testing.T) {

@@ -65,7 +65,7 @@ impl Authority {
             RecoveryId::try_from(decode_exact::<u8>(tx[9]).unwrap()).unwrap(),
         )
         .unwrap();
-        let signer = keccak256(&key.to_encoded_point(false).as_bytes()[1..]);
+        let signer = keccak256(&key.to_sec1_point(false).as_bytes()[1..]);
         let sender = &signer.0[12..];
         let call = rlp_bytes(tx[7]);
         let receipt = rlp_list(&receipt[1..]);

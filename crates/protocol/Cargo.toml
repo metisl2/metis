@@ -10,23 +10,23 @@ alloy-sol-types = "1"
 alloy-eips = "2"
 alloy-rlp = { version = "0.3", features = ["derive"] }
 
-k256 = { version = "0.13.4", features = ["ecdsa"] }
 metis-native-state = { path = "../native-state" }
 metis-da-fees = { path = "../da-fees" }
 anyhow = "1"
 blst = "0.3.17"
 ethereum_ssz = "0.10.4"
 ethereum_ssz_derive = "0.10.4"
-num-bigint = "0.4"
+num-bigint = "0.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10.9"
+sha2 = "0.11.2"
 ssz_types = "0.14.1"
 tree_hash = "0.12.1"
 tree_hash_derive = "0.12.1"
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
+k256 = { version = "0.14.0", features = ["ecdsa"] }
 flate2 = "1"
 tar = { version = "0.4", default-features = false }
 alloy-trie = { version = "0.9", default-features = false }
