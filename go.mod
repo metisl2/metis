@@ -3,7 +3,7 @@ module github.com/metisl2/metis
 go 1.27.4
 
 require (
-	github.com/attestantio/go-eth2-client v0.30.1
+	github.com/attestantio/go-eth2-client v0.30.4
 	github.com/aws/aws-sdk-go-v2 v1.49.0
 	github.com/aws/aws-sdk-go-v2/config v1.33.26
 	github.com/aws/aws-sdk-go-v2/credentials v1.21.7
