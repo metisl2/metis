@@ -28,7 +28,7 @@ import (
 	"github.com/metisl2/metis/executor/txmanager"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
-	"github.com/metisl2/metis/internal/testsigner"
+	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
@@ -87,7 +87,7 @@ func TestArchivedOriginEviction(t *testing.T) {
 	open := func(id byte, ref l1source.Reference) *rolesigner.Signer {
 		key, e := crypto.ToECDSA(common.LeftPadBytes([]byte{id}, 32))
 		check(e)
-		s, e := testsigner.Open(filepath.Join(out, "signer-"+strconv.Itoa(int(id))), key, ref)
+		s, e := testkeys.Open(filepath.Join(out, "signer-"+strconv.Itoa(int(id))), key, ref)
 		check(e)
 		t.Cleanup(func() { _ = s.Close() })
 		return s

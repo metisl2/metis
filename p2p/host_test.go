@@ -18,7 +18,7 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/telemetry"
-	"github.com/metisl2/metis/internal/testsigner"
+	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
@@ -27,15 +27,15 @@ import (
 func TestDedicatedRelays(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	auth := consensus.RouteAuthority{SignaturePolicy: protocol.SignaturePolicyFor(testsigner.Profile), Operators: make(map[uint64]protocol.KeyRecord)}
+	auth := consensus.RouteAuthority{SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Profile), Operators: make(map[uint64]protocol.KeyRecord)}
 	var signers []*rolesigner.Signer
 	for i := range 2 {
 		k, err := ethcrypto.GenerateKey()
 		if err != nil {
 			t.Fatal(err)
 		}
-		auth.Operators[uint64(i)] = testsigner.Key{Private: k}.PublicKey()
-		s, err := testsigner.Open(t.TempDir(), k, l1source.Reference{})
+		auth.Operators[uint64(i)] = testkeys.Key{Private: k}.PublicKey()
+		s, err := testkeys.Open(t.TempDir(), k, l1source.Reference{})
 		if err != nil {
 			t.Fatal(err)
 		}

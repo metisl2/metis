@@ -38,7 +38,7 @@ The [Check workflow](../.github/workflows/check.yml) runs on pushes to `main`, t
 
 Solidity compiles and tests the contracts and uploads `contracts/out` as `contracts-out`. The Go, JavaScript, Replay, and Devnet jobs download the artifact from that run. They use `make --assume-old=contracts-build` to reuse it. Rust starts independently.
 
-Go checks `go.mod` and `go.sum` with `go mod tidy -diff` before building. The Genesis tests check the fixed system addresses across Go, Solidity, and the public profile. Rust and JavaScript use Cargo `--locked` and pnpm `--frozen-lockfile` in their Make targets. Solidity and Recovery require a committed `contracts/soldeer.lock` and check that Soldeer leaves it unchanged during installation.
+Go checks `go.mod` and `go.sum` with `go mod tidy -diff` before building. The `make test-go` target requires Docker and starts Rustack for the KMS, STS, and S3 tests. The Genesis tests check the fixed system addresses across Go, Solidity, and the public profile. Rust and JavaScript use Cargo `--locked` and pnpm `--frozen-lockfile` in their Make targets. Solidity and Recovery require a committed `contracts/soldeer.lock` and check that Soldeer leaves it unchanged during installation.
 
 Reproduce the Solidity dependency installation from the checkout with:
 
@@ -102,6 +102,6 @@ make metis-node-build && node integration/devnet/public-check.mjs
 make devnet-fixture-build && node integration/devnet/auction-check.mjs
 ```
 
-Run `bash tools/executor/kms.sh` for KMS signing, `bash tools/executor/disk.sh` for disk pressure, and `bash tools/executor/storage.sh` for object storage. For on-site settlement and bridge acceptance, run `make contracts-build` first, then run the on-site script in the mode specified by the milestone document.
+Run `make contracts-build && bash tools/executor/kms.sh` for Rustack-backed KMS signing, `bash tools/executor/disk.sh` for disk pressure, and `bash tools/executor/storage.sh` for object storage. For on-site settlement and bridge acceptance, run `make contracts-build` first, then run the on-site script in the mode specified by the milestone document.
 
 Use the [development plan](plans.md) to find milestone acceptance evidence for a height, network identity, or protocol behavior. To set up a devnet for ongoing use, see the [devnet guide](guides/devnet.md).

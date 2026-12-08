@@ -33,7 +33,7 @@ import (
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/signing"
-	"github.com/metisl2/metis/internal/testsigner"
+	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
@@ -144,7 +144,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	seq, err := testsigner.Open(t.TempDir(), seqKey, seqReference)
+	seq, err := testkeys.Open(t.TempDir(), seqKey, seqReference)
 	if err != nil {
 		t.Fatal(err)
 	}

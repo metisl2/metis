@@ -8,23 +8,18 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/aws/aws-sdk-go-v2/config"
-	"github.com/aws/smithy-go"
-
-	"github.com/metisl2/metis/internal/signing"
-
-	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/kms"
-	kmstypes "github.com/aws/aws-sdk-go-v2/service/kms/types"
+	"github.com/aws/smithy-go"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient/simulated"
 	"github.com/ethereum/go-ethereum/params"
 
-	"github.com/metisl2/metis/internal/signing/keystore"
-
 	"github.com/metisl2/metis/executor/txmanager"
+	"github.com/metisl2/metis/internal/signing"
+	"github.com/metisl2/metis/internal/signing/keystore"
+	"github.com/metisl2/metis/internal/testrustack"
 )
 
 func included(t *testing.T, addr common.Address, worker txmanager.Backend) {
@@ -108,38 +103,10 @@ func TestLocalKeystore(t *testing.T) {
 }
 
 func TestRustackKMS(t *testing.T) {
-	endpoint := os.Getenv("METIS_RUSTACK_KMS")
-	if endpoint == "" {
-		t.Skip("run bash tools/executor/kms.sh")
-	}
+	testrustack.Configure(t)
 	ctx := t.Context()
-	t.Setenv("AWS_CONFIG_FILE", os.DevNull)
-	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", os.DevNull)
-	t.Setenv("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "false")
-	t.Setenv("AWS_ENDPOINT_URL_KMS", endpoint)
-	t.Setenv("AWS_ACCESS_KEY_ID", "test")
-	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
-	t.Setenv("AWS_SESSION_TOKEN", "")
-	t.Setenv("AWS_PROFILE", "")
-	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion("us-east-1"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	client := kms.NewFromConfig(cfg)
-	created, err := client.CreateKey(ctx, &kms.CreateKeyInput{KeySpec: kmstypes.KeySpecEccSecgP256k1, KeyUsage: kmstypes.KeyUsageTypeSignVerify})
-	if err != nil {
-		t.Fatal(err)
-	}
-	arn := aws.ToString(created.KeyMetadata.Arn)
-	out, err := client.GetPublicKey(ctx, &kms.GetPublicKeyInput{KeyId: &arn})
-	if err != nil {
-		t.Fatal(err)
-	}
-	key, err := crypto.UnmarshalPubkey(out.PublicKey[len(out.PublicKey)-65:])
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := crypto.PubkeyToAddress(*key)
+	client := testrustack.KMS(t, testrustack.Region)
+	arn, addr := testrustack.CreateEthereumKey(t, client)
 	if _, err := signing.OpenKMS(ctx, arn, common.Address{}); err == nil || err.Error() != "KMS public key does not match configured sender" {
 		t.Fatalf("expected sender mismatch, got %v", err)
 	}

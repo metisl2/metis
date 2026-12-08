@@ -1,5 +1,5 @@
-// Package testsigner supplies reproducible test-only role keys from fixture seeds.
-package testsigner
+// Package testkeys supplies reproducible test-only role keys from fixture seeds.
+package testkeys
 
 import (
 	"context"

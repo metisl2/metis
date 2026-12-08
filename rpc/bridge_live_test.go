@@ -19,7 +19,7 @@ import (
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
-	"github.com/metisl2/metis/internal/testsigner"
+	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
@@ -85,7 +85,7 @@ func runBridgeLiveStep(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		signer, err := testsigner.Open(filepath.Join(work, "signer-"+strconv.Itoa(int(id))), key, reference)
+		signer, err := testkeys.Open(filepath.Join(work, "signer-"+strconv.Itoa(int(id))), key, reference)
 		if err != nil {
 			t.Fatal(err)
 		}

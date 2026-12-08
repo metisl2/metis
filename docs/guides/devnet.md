@@ -31,6 +31,10 @@ The devnet script initializes the network directory with `metis-node devnet init
 
 To create a separate devnet, pass a new `--dir` at startup. To run it alongside an existing devnet, select an unused port range with `--base-port` on first startup. Use the same directory to check status, export, restart, or stop.
 
+## Rustack-backed Go Tests
+
+With Docker running, `make test-go` starts an isolated Rustack container for the Go suite and removes it on exit. Use `bash tools/executor/kms.sh` for the focused KMS checks, or `bash tools/executor/kms.sh go test -count=1 ./internal/noderun -run '^TestKMSOperatorNormalReplay$'` to run the operator refusal and replay test alone. Build the Solidity artifacts with `make contracts-build` before running the focused suite.
+
 ## Validator and Sequencer Signing Keys
 
 Each core member sets `Algorithm` to `1` and reads its ML-DSA-65 public key from `PublicKey` in `operator.json`. Encode the 1,952-byte key as 0x-prefixed hex. For a local key, set `KeyFile` to the Metis Keystore V1 file and `PasswordFile` to its password file. Relative paths resolve against the member directory. Set `Coinbase` to the execution address used in new bids. For AWS KMS, use `KMSKeyARN` with an immutable `ML_DSA_65` key ARN in place of the two file fields. The node uses the AWS SDK credential chain and compares the backend public key with the configured value before opening the journal. An unresolved KMS signing response stops operator signing. Preserve the journal for recovery.

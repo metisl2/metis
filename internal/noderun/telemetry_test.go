@@ -18,7 +18,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/metisl2/metis/internal/telemetry"
-	"github.com/metisl2/metis/internal/testsigner"
+	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
 )
@@ -97,7 +97,7 @@ func TestNodeOperationTraces(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Absent source confirmation stops a real attempt before an Open can be signed.
-	local.signer, err = testsigner.Open(t.TempDir(), key, l1source.ArchivedFacts{})
+	local.signer, err = testkeys.Open(t.TempDir(), key, l1source.ArchivedFacts{})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -55,7 +55,7 @@ lint-contracts:
 test: test-js test-bridge-browser integration-check test-go test-rust test-contracts
 
 test-go: contracts-build
-	go test ./...
+	bash tools/executor/kms.sh go test ./...
 
 test-rust:
 	cargo test --workspace --locked

@@ -19,7 +19,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	ma "github.com/multiformats/go-multiaddr"
 
-	"github.com/metisl2/metis/internal/testsigner"
+	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
@@ -93,7 +93,7 @@ func TestKeyRevealPropagation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		signer, err := testsigner.Open(t.TempDir(), key, l1source.Reference{})
+		signer, err := testkeys.Open(t.TempDir(), key, l1source.Reference{})
 		if err != nil {
 			t.Fatal(err)
 		}

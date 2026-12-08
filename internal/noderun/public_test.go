@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/metisl2/metis/internal/testsigner"
+	"github.com/metisl2/metis/internal/testkeys"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -606,7 +606,7 @@ func TestActiveObjectsAtInstalledParent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n.OriginalHeightValidatorSignature, err = testsigner.Sign(digest[:], key)
+	n.OriginalHeightValidatorSignature, err = testkeys.Sign(digest[:], key)
 	if err != nil {
 		t.Fatal(err)
 	}

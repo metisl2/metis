@@ -1,21 +1,52 @@
 package main
 
 import (
+	"crypto/rand"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/arn"
+	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go"
 	"github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/metisl2/metis/executor/scheduler"
+	"github.com/metisl2/metis/executor/txmanager"
+	"github.com/metisl2/metis/internal/testrustack"
 )
 
 func TestAWSDefaultCredentials(t *testing.T) {
+	endpoint := testrustack.Configure(t)
+	const kmsRegion, s3Region = "ap-south-1", "eu-west-1"
+	keyARN, sender := testrustack.CreateEthereumKey(t, testrustack.KMS(t, kmsRegion))
+	keyID, err := arn.Parse(keyARN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.LoadDefaultConfig(t.Context(), config.WithRegion(s3Region))
+	if err != nil {
+		t.Fatal(err)
+	}
+	suffix := strings.ToLower(rand.Text())
+	buckets := [2]string{"credentials-primary-" + suffix, "credentials-mirror-" + suffix}
+	store := s3.NewFromConfig(cfg, func(o *s3.Options) {
+		o.BaseEndpoint = &endpoint
+		o.UsePathStyle = true
+	})
+	for _, bucket := range buckets {
+		if _, err := store.CreateBucket(t.Context(), &s3.CreateBucketInput{Bucket: &bucket}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	for _, source := range []string{"environment", "profile"} {
 		t.Run(source, func(t *testing.T) {
 			dir := t.TempDir()
@@ -39,31 +70,44 @@ func TestAWSDefaultCredentials(t *testing.T) {
 				}
 				t.Setenv("AWS_PROFILE", "operator")
 			}
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				service := "s3"
-				region := "eu-west-1"
-				if r.Header.Get("X-Amz-Target") == "TrentService.GetPublicKey" {
-					service, region = "kms", "ap-south-1"
+			const denial = "worker cannot read KMS key"
+			var deny atomic.Bool
+			proxy := testrustack.Observe(t, endpoint, func(r *http.Request) {
+				service, region := "s3", s3Region
+				if strings.HasPrefix(r.Header.Get("X-Amz-Target"), "TrentService.") {
+					service, region = "kms", keyID.Region
 				}
 				auth := r.Header.Get("Authorization")
 				if !strings.Contains(auth, "Credential="+access+"/") || !strings.Contains(auth, "/"+region+"/"+service+"/aws4_request") || r.Header.Get("X-Amz-Security-Token") != token {
 					t.Errorf("%s request used unexpected credentials or region", service)
 				}
-				if service == "kms" {
-					w.Header().Set("Content-Type", "application/x-amz-json-1.1")
-					w.WriteHeader(http.StatusBadRequest)
-					_, _ = w.Write([]byte(`{"__type":"AccessDeniedException","message":"fixture denial"}`))
+			})
+			proxy.ModifyResponse = func(r *http.Response) error {
+				if deny.Load() {
+					return testrustack.DenyGetPublicKey(r, denial)
 				}
-			}))
-			defer server.Close()
-			t.Setenv("AWS_ENDPOINT_URL_KMS", server.URL)
-			t.Setenv("AWS_REGION", "us-east-1")
-			key := workingKey{cfg: scheduler.Configuration{KMSKeyARN: "arn:aws:kms:ap-south-1:123456789012:key/fixture"}}
-			_, err := key.SignTx(t.Context(), types.NewTx(&types.LegacyTx{}), types.HomesteadSigner{})
-			if err == nil || !strings.Contains(err.Error(), "fixture denial") {
-				t.Fatalf("KMS request: %v", err)
+				return nil
 			}
-			r := replicas{Region: "eu-west-1", Endpoints: [2]string{server.URL, server.URL}, Buckets: [2]string{"primary", "mirror"}}
+			server := httptest.NewServer(proxy)
+			t.Cleanup(server.Close)
+			t.Setenv("AWS_ENDPOINT_URL_KMS", server.URL)
+			t.Setenv("AWS_REGION", "us-west-2")
+			key := workingKey{cfg: scheduler.Configuration{KMSKeyARN: keyARN, Domain: txmanager.Domain{Sender: sender}}}
+			rules := types.HomesteadSigner{}
+			signed, err := key.SignTx(t.Context(), types.NewTx(&types.LegacyTx{}), rules)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := types.Sender(rules, signed); err != nil || got != sender {
+				t.Fatalf("KMS transaction sender = %v, error %v", got, err)
+			}
+			deny.Store(true)
+			signed, err = key.SignTx(t.Context(), types.NewTx(&types.LegacyTx{}), rules)
+			if api, ok := errors.AsType[smithy.APIError](err); signed != nil || !ok ||
+				api.ErrorCode() != "AccessDeniedException" || api.ErrorMessage() != denial {
+				t.Fatalf("worker failed to propagate GetPublicKey access denial: %v", err)
+			}
+			r := replicas{Region: s3Region, Endpoints: [2]string{server.URL, server.URL}, Buckets: buckets}
 			stores, db, err := r.open(t.Context(), filepath.Join(dir, "index"))
 			if err != nil {
 				t.Fatal(err)

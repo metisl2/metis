@@ -28,7 +28,7 @@ import (
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/testgenesis"
-	"github.com/metisl2/metis/internal/testsigner"
+	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
@@ -106,7 +106,7 @@ func signerWithSource(t *testing.T, path string, b byte, validator bool) *rolesi
 		}
 	}
 	fixture := &signerFixture{key, source}
-	s, err := testsigner.Open(path, key, fixture)
+	s, err := testkeys.Open(path, key, fixture)
 	if err != nil {
 		t.Fatal(err)
 	}

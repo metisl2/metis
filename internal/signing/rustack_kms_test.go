@@ -3,49 +3,21 @@ package signing_test
 import (
 	"crypto/mldsa"
 	"errors"
-	"os"
 	"testing"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/config"
-	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/kms"
-	kmstypes "github.com/aws/aws-sdk-go-v2/service/kms/types"
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/internal/signing"
+	"github.com/metisl2/metis/internal/testrustack"
 )
 
 func TestRustackNativeKMS(t *testing.T) {
-	endpoint := os.Getenv("METIS_RUSTACK_KMS")
-	if endpoint == "" {
-		t.Skip("run bash tools/executor/kms.sh")
-	}
-	t.Setenv("AWS_CONFIG_FILE", os.DevNull)
-	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", os.DevNull)
-	t.Setenv("AWS_PROFILE", "")
-	t.Setenv("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "false")
-	t.Setenv("AWS_ENDPOINT_URL_KMS", endpoint)
+	testrustack.Configure(t)
 	ctx := t.Context()
-	region := config.WithRegion("us-east-1")
-	creds := config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider("test", "test", ""))
-	cfg, err := config.LoadDefaultConfig(ctx, region, creds)
-	if err != nil {
-		t.Fatal(err)
-	}
-	client := kms.NewFromConfig(cfg)
-	created, err := client.CreateKey(ctx, &kms.CreateKeyInput{
-		KeySpec: kmstypes.KeySpecMlDsa65, KeyUsage: kmstypes.KeyUsageTypeSignVerify,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	arn := aws.ToString(created.KeyMetadata.Arn)
-	key, err := signing.OpenNativeKMS(ctx, arn, region, creds)
-	if err != nil {
-		t.Fatal(err)
-	}
-	publicKey, err := mldsa.NewPublicKey(mldsa.MLDSA65(), key.PublicKey())
+	client := testrustack.KMS(t, testrustack.Region)
+	arn, publicKey := testrustack.CreateNativeKey(t, client)
+	key, err := signing.OpenNativeKMS(ctx, arn)
 	if err != nil {
 		t.Fatal(err)
 	}

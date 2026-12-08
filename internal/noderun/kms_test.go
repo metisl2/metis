@@ -5,18 +5,18 @@ import (
 	"crypto/mldsa"
 	"encoding/json"
 	"errors"
-	"io"
-	"net/http"
 	"os"
 	"path/filepath"
-	"sync/atomic"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/service/kms"
+	kmstypes "github.com/aws/aws-sdk-go-v2/service/kms/types"
 	"github.com/ethereum/go-ethereum/common"
 
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/signing"
 	"github.com/metisl2/metis/internal/signing/keystore"
-	"github.com/metisl2/metis/internal/testsigner"
+	"github.com/metisl2/metis/internal/testrustack"
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
 )
@@ -30,33 +30,30 @@ func (c *nativeSigningClock) WaitUntil(ctx context.Context, at uint64) error {
 }
 
 func TestKMSOperatorNormalReplay(t *testing.T) {
-	service := serviceAtGenesis(t, "../../spec/genesis", "")
+	testrustack.Configure(t)
+	t.Chdir("../..")
+	client := testrustack.KMS(t, testrustack.Region)
+	arn, public := testrustack.CreateNativeKey(t, client)
+	network := rustackValidatorGenesis(t, client, arn, public.Bytes())
+	service := serviceAtGenesis(t, network, "")
 	image := service.image
-	var refuseSign atomic.Bool
 	open := func(index uint64, role Role, remote bool) *rolesigner.Signer {
 		t.Helper()
-		var seed [32]byte
-		seed[len(seed)-1] = byte(index + 1)
-		key, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), seed[:])
-		if err != nil {
-			t.Fatal(err)
-		}
 		cfg := OperatorConfig{
-			Algorithm: protocol.MLDSA65Algorithm, PublicKey: key.PublicKey().Bytes(),
-			Coinbase: common.Address{2, byte(index)},
+			Algorithm: protocol.MLDSA65Algorithm,
+			Coinbase:  common.Address{2, byte(index)},
 		}
 		dir := t.TempDir()
 		if remote {
-			testsigner.ServeKMS(t, key, func(w http.ResponseWriter, action string, _ map[string]any) bool {
-				if action != "TrentService.Sign" || !refuseSign.Swap(false) {
-					return true
-				}
-				w.WriteHeader(http.StatusForbidden)
-				_, _ = io.WriteString(w, `{"__type":"ExpiredTokenException","message":"fixture session expired"}`)
-				return false
-			})
-			cfg.KMSKeyARN = testsigner.KMSKeyARN
+			cfg.KMSKeyARN, cfg.PublicKey = arn, public.Bytes()
 		} else {
+			var seed [32]byte
+			seed[len(seed)-1] = byte(index + 1)
+			key, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), seed[:])
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.PublicKey = key.PublicKey().Bytes()
 			cfg.KeyFile, cfg.PasswordFile = "key.json", "password"
 			if err := os.WriteFile(filepath.Join(dir, cfg.PasswordFile), []byte("test"), 0600); err != nil {
 				t.Fatal(err)
@@ -118,13 +115,18 @@ func TestKMSOperatorNormalReplay(t *testing.T) {
 	input := protocol.Input{Coinbase: sequencer.Address(), BidGwei: 30}
 	validator.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
 		if p == protocol.SelectionSigning && stage == "intent" {
-			refuseSign.Store(true)
+			if _, err := client.DisableKey(t.Context(), &kms.DisableKeyInput{KeyId: &arn}); err != nil {
+				t.Error(err)
+			}
 		}
 	}
 	if raw, err := service.node.Produce(t.Context(), &clock, validator, sequencer, input); len(raw) != 0 || !errors.Is(err, signing.ErrSigningRefused) {
 		t.Fatal("the first Selection must be refused by the KMS service", err)
 	}
 	validator.OnSigningStage = nil
+	if _, err := client.EnableKey(t.Context(), &kms.EnableKeyInput{KeyId: &arn}); err != nil {
+		t.Fatal(err)
+	}
 	original, _, err := validator.Intent(parent.H+1, protocol.OpenSigning, protocol.FirstAttempt)
 	if err != nil {
 		t.Fatal(err)
@@ -152,11 +154,60 @@ func TestKMSOperatorNormalReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	replica := serviceAtGenesis(t, "../../spec/genesis", "")
+	replica := serviceAtGenesis(t, network, "")
 	if _, err := replica.node.ReplayBundle(t.Context(), bundle, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := replica.node.Head(); got != final {
 		t.Fatal("independent replay diverged")
 	}
+}
+
+func rustackValidatorGenesis(t *testing.T, client *kms.Client, arn string, publicKey []byte) string {
+	t.Helper()
+	const source = "spec/genesis"
+	network := t.TempDir()
+	for _, name := range []string{"authority.json", "evidence.json"} {
+		data, err := os.ReadFile(filepath.Join(source, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(network, name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manifest, err := genesis.ReadManifest(filepath.Join(source, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest.Validator.Key = publicKey
+	key := protocol.KeyRecord{Algorithm: manifest.Validator.Algorithm, PublicKey: publicKey}
+	digest := protocol.GenesisProofDigest(protocol.NetworkInstanceID(manifest.Instance), 0, common.Address{}, manifest.Validator.Beneficiary, key)
+	proof, err := client.Sign(t.Context(), &kms.SignInput{
+		KeyId: &arn, Message: digest[:], MessageType: kmstypes.MessageTypeRaw,
+		SigningAlgorithm: kmstypes.SigningAlgorithmSpecMlDsaShake256,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest.Validator.ProofOfPossession = proof.Signature
+	raw, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(network, "manifest.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	image, err := genesis.Generate(network, developmentArtifacts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err = json.Marshal(image.Commitments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(network, "commitments.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return network
 }

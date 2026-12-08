@@ -36,7 +36,7 @@ import (
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/testgenesis"
-	"github.com/metisl2/metis/internal/testsigner"
+	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
 	metisrpc "github.com/metisl2/metis/rpc"
@@ -541,7 +541,7 @@ func TestDeferredHubUpgrades(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sig, err := testsigner.Sign(digest[:], fixtureFor(f.val).key)
+	sig, err := testkeys.Sign(digest[:], fixtureFor(f.val).key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -640,7 +640,7 @@ func TestDeferredHubUpgrades(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx := state.RequestContext{SignaturePolicy: protocol.SignaturePolicyFor(testsigner.Profile), Instance: recovered.profile.Instance, Hub: hub, Height: nextOpen.Height, ExecutionHeight: e, Time: nextOpen.ExecutionTime, Parent: recovered.native}
+	ctx := state.RequestContext{SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Profile), Instance: recovered.profile.Instance, Hub: hub, Height: nextOpen.Height, ExecutionHeight: e, Time: nextOpen.ExecutionTime, Parent: recovered.native}
 	if _, err := trial.EndNormal(ctx, 1, 1, prefix[:1]); err == nil || err.Error() != "hub request sequence mismatch" {
 		t.Fatalf("resubmitted original sequence 17 after recovery: %v", err)
 	}
@@ -815,7 +815,7 @@ func checkRetiredSignature[T any](t *testing.T, verifier *Node, record *protocol
 	if err != nil {
 		t.Fatal(err)
 	}
-	stale, err := testsigner.Sign(d[:], fixtureFor(retired).key)
+	stale, err := testkeys.Sign(d[:], fixtureFor(retired).key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1033,7 +1033,7 @@ func TestConsecutiveKeyRotations(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		id := f.keyID(testsigner.PublicKey(keys[i]))
+		id := f.keyID(testkeys.PublicKey(keys[i]))
 		if i < 2 {
 			transactions = append(transactions, f.tx(4, f.n.frozen.Hub, 0, "appointValidator", adminAddress, id))
 		} else {
@@ -1088,11 +1088,11 @@ func (f *requestHistory) reveal(seq uint64, key *ecdsa.PrivateKey) protocol.KeyR
 		f.t.Fatal(err)
 	}
 	d := r.ProofDigest(f.n.frozen.Hub)
-	sig, err := testsigner.Sign(d[:], key)
+	sig, err := testkeys.Sign(d[:], key)
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	return protocol.KeyReveal{Sequence: seq, Algorithm: protocol.MLDSA65Algorithm, PublicKey: testsigner.PublicKey(key), Proof: sig}
+	return protocol.KeyReveal{Sequence: seq, Algorithm: protocol.MLDSA65Algorithm, PublicKey: testkeys.PublicKey(key), Proof: sig}
 }
 func (f *requestHistory) withReveals(reveals []protocol.KeyReveal, txs ...[]byte) {
 	f.t.Helper()
@@ -1119,7 +1119,7 @@ func (f *requestHistory) createSequencer(operator byte, bond uint64) []byte {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	op := testsigner.PublicKey(key)
+	op := testkeys.PublicKey(key)
 	return f.tx(3, f.n.frozen.Escrow, bond, "createSequencer", owner, owner, f.keyID(op))
 }
 
@@ -1352,7 +1352,7 @@ func TestRequestAuthorityAndExit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	op := testsigner.PublicKey(newKey)
+	op := testkeys.PublicKey(newKey)
 	f.normal(f.tx(3, admin, 40000000, ""), f.tx(3, hub, 0, "setSequencerKey", uint64(1), f.keyID(op)), f.tx(3, hub, 0, "setSequencerKey", uint64(1), f.keyID(op)), f.tx(4, hub, 0, "authorizeSequencer", uint64(1), false))
 	valid := f.reveal(2, newKey)
 	invalid := valid
@@ -1834,7 +1834,7 @@ func TestInvalidKeyReveal(t *testing.T) {
 		f.replica.native.Custody.PendingPenaltyGwei != 0 || !f.el().GetBalance(treasury).Eq(settled) || !f.el().GetBalance(escrow).Eq(deposits) {
 		t.Fatal("next NORMAL failed to settle or resolve the pending request independently")
 	}
-	active := state.RequestContext{SignaturePolicy: protocol.SignaturePolicyFor(testsigner.Profile), Parent: f.replica.native, Hub: f.n.frozen.Hub, Instance: f.n.profile.Instance}
+	active := state.RequestContext{SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Profile), Parent: f.replica.native, Hub: f.n.frozen.Hub, Instance: f.n.profile.Instance}
 	if err := active.AuthenticateKeyReveals(good[:1]); !errors.Is(err, state.ErrInvalidKeyReveal) {
 		t.Fatalf("repeated terminal sequence: %v", err)
 	}
@@ -1945,7 +1945,7 @@ func TestRejectedKeyRevealReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	request := state.RequestContext{SignaturePolicy: protocol.SignaturePolicyFor(testsigner.Profile), Parent: &opened, Hub: f.n.frozen.Hub, Instance: f.n.profile.Instance}
+	request := state.RequestContext{SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Profile), Parent: &opened, Hub: f.n.frozen.Hub, Instance: f.n.profile.Instance}
 	if err := request.AuthenticateKeyReveals([]protocol.KeyReveal{reveal}); !errors.Is(err, sszutils.ErrUnexpectedEOF) {
 		t.Fatalf("withheld rejected status did not stop verification: %v", err)
 	}
@@ -1983,7 +1983,7 @@ func checkFalseKeyRevealPenalty(t *testing.T, verifier *Node, step *requestStep)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.Signature, err = (testsigner.Key{Private: key}).SignDigest(t.Context(), common.Hash(digest))
+	r.Signature, err = (testkeys.Key{Private: key}).SignDigest(t.Context(), common.Hash(digest))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2022,7 +2022,7 @@ func checkKeyRevealEvidence(t *testing.T, verifier *Node, r *protocol.Record, st
 	if err != nil {
 		t.Fatal(err)
 	}
-	context := state.RequestContext{SignaturePolicy: protocol.SignaturePolicyFor(testsigner.Profile), Parent: &parent, Hub: verifier.frozen.Hub, Instance: verifier.profile.Instance}
+	context := state.RequestContext{SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Profile), Parent: &parent, Hub: verifier.frozen.Hub, Instance: verifier.profile.Instance}
 	valid := good[0]
 	wrongAlgorithm := valid
 	wrongAlgorithm.Algorithm++

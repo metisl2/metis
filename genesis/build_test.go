@@ -19,7 +19,7 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 
 	"github.com/metisl2/metis/internal/jsonfile"
-	"github.com/metisl2/metis/internal/testsigner"
+	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/state"
 )
@@ -178,7 +178,7 @@ func signFixtureRole(t *testing.T, instance common.Hash, index uint64, owner com
 		if err != nil {
 			t.Fatal(err)
 		}
-		key := testsigner.Key{Private: k}
+		key := testkeys.Key{Private: k}
 		pub := key.PublicKey()
 		if !bytes.Equal(pub.PublicKey, role.Key) {
 			continue

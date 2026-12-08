@@ -5,7 +5,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/metisl2/metis/internal/testsigner"
+	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -15,7 +15,7 @@ func TestKeyRevealPolicyClassification(t *testing.T) {
 	reveal := protocol.KeyReveal{Sequence: 1, Algorithm: 2, PublicKey: []byte{3}}
 	request := protocol.HubRequest{Schema: protocol.RequestSchema, Instance: network, Sequence: reveal.Sequence, Kind: protocol.AppointValidator, EnqueuedHeight: 1,
 		KeyID: protocol.ConsensusKeyID(network, reveal.Algorithm, reveal.PublicKey)}
-	ctx := RequestContext{Instance: network, Height: 1, Parent: &state, SignaturePolicy: protocol.SignaturePolicyFor(testsigner.Profile)}
+	ctx := RequestContext{Instance: network, Height: 1, Parent: &state, SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Profile)}
 	if _, err := state.consumeRequest(ctx, request, false); err != nil {
 		t.Fatal(err)
 	}

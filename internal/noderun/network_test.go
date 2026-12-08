@@ -20,7 +20,7 @@ import (
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/testarchive"
-	"github.com/metisl2/metis/internal/testsigner"
+	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
@@ -186,7 +186,7 @@ func TestCrossNetworkHistory(t *testing.T) {
 			t.Fatal(err)
 		}
 		d := protocol.GenesisProofDigest(protocol.NetworkInstanceID(manifest.Instance), uint64(i), owner, role.Beneficiary, protocol.KeyRecord{Algorithm: role.Algorithm, PublicKey: role.Key})
-		role.ProofOfPossession, err = testsigner.Sign(d[:], key)
+		role.ProofOfPossession, err = testkeys.Sign(d[:], key)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -229,12 +229,12 @@ func TestOperatorRouteRenewal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.signer, err = testsigner.Open(t.TempDir(), key, l1source.ArchivedFacts{})
+	s.signer, err = testkeys.Open(t.TempDir(), key, l1source.ArchivedFacts{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = s.signer.Close() })
-	auth := consensus.RouteAuthority{SignaturePolicy: protocol.SignaturePolicyFor(testsigner.Profile), Operators: map[uint64]protocol.KeyRecord{0: s.signer.Key()}}
+	auth := consensus.RouteAuthority{SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Profile), Operators: map[uint64]protocol.KeyRecord{0: s.signer.Key()}}
 	const issued = 100
 	first, err := s.operatorRoute(t.Context(), auth, protocol.SignedRoute{}, issued)
 	if err != nil {

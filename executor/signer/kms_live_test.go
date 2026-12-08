@@ -1,13 +1,16 @@
 package signer
 
 import (
+	"bytes"
 	"context"
+	"encoding/xml"
 	"errors"
 	"flag"
 	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,6 +23,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/metisl2/metis/internal/signing"
+	"github.com/metisl2/metis/internal/testrustack"
 )
 
 var (
@@ -67,6 +71,8 @@ func TestAWSKMSSigningRoles(t *testing.T) {
 
 // Exercise the IAM gate's named profile using environment credentials as the source for AssumeRole.
 func TestKMSRoleProfile(t *testing.T) {
+	endpoint := testrustack.Configure(t)
+	keyARN, sender := testrustack.CreateEthereumKey(t, testrustack.KMS(t, testrustack.Region))
 	const roleARN = "arn:aws:iam::123456789012:role/operator"
 	cfgFile := filepath.Join(t.TempDir(), "config")
 	if err := os.WriteFile(cfgFile, []byte("[profile operator]\nrole_arn="+roleARN+"\ncredential_source=Environment\n"), 0600); err != nil {
@@ -78,28 +84,69 @@ func TestKMSRoleProfile(t *testing.T) {
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "source-secret")
 	t.Setenv("AWS_SESSION_TOKEN", "source-token")
 	t.Setenv("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "false")
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	type roleCredentials struct {
+		AccessKey string `xml:"AccessKeyId"`
+		Token     string `xml:"SessionToken"`
+	}
+	assumed := make(chan roleCredentials, 1)
+	proxy := testrustack.Observe(t, endpoint, func(r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		token := r.Header.Get("X-Amz-Security-Token")
 		if r.Header.Get("X-Amz-Target") == "TrentService.GetPublicKey" {
-			if !strings.Contains(r.Header.Get("Authorization"), "Credential=role-key/") || r.Header.Get("X-Amz-Security-Token") != "role-token" {
-				t.Error("KMS did not use the assumed role")
+			select {
+			case credentials := <-assumed:
+				if !strings.Contains(auth, "Credential="+credentials.AccessKey+"/") || token != credentials.Token {
+					t.Error("KMS did not use the assumed role")
+				}
+			default:
+				t.Error("KMS request arrived before AssumeRole")
 			}
-			w.Header().Set("Content-Type", "application/x-amz-json-1.1")
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = io.WriteString(w, `{"__type":"AccessDeniedException","message":"test role denied GetPublicKey"}`)
 			return
 		}
-		if r.FormValue("Action") != "AssumeRole" || r.FormValue("RoleArn") != roleARN || !strings.Contains(r.Header.Get("Authorization"), "Credential=source-key/") || r.Header.Get("X-Amz-Security-Token") != "source-token" {
+		body, err := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		query, queryErr := url.ParseQuery(string(body))
+		if err != nil || queryErr != nil || query.Get("Action") != "AssumeRole" || query.Get("RoleArn") != roleARN ||
+			!strings.Contains(auth, "Credential=source-key/") || token != "source-token" {
 			t.Error("unexpected STS role or source identity")
 		}
-		w.Header().Set("Content-Type", "text/xml")
-		_, _ = io.WriteString(w, `<AssumeRoleResponse><AssumeRoleResult><Credentials><AccessKeyId>role-key</AccessKeyId><SecretAccessKey>role-secret</SecretAccessKey><SessionToken>role-token</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleResult></AssumeRoleResponse>`)
-	}))
-	defer server.Close()
+	})
+	proxy.ModifyResponse = func(r *http.Response) error {
+		if r.Request.Header.Get("X-Amz-Target") != "" {
+			return testrustack.DenyGetPublicKey(r, "test role denied GetPublicKey")
+		}
+		if r.StatusCode != http.StatusOK {
+			return nil
+		}
+		body, err := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		if err != nil {
+			return err
+		}
+		var result struct {
+			Credentials roleCredentials `xml:"AssumeRoleResult>Credentials"`
+		}
+		if err := xml.Unmarshal(body, &result); err != nil {
+			return err
+		}
+		if result.Credentials.AccessKey == "" || result.Credentials.Token == "" {
+			return errors.New("Rustack returned no role credentials")
+		}
+		select {
+		case assumed <- result.Credentials:
+		default:
+			return errors.New("unexpected repeated AssumeRole")
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		return nil
+	}
+	server := httptest.NewServer(proxy)
+	t.Cleanup(server.Close)
 	t.Setenv("AWS_ENDPOINT_URL_STS", server.URL)
 	t.Setenv("AWS_ENDPOINT_URL_KMS", server.URL)
-	_, err := openProfileKey(t.Context(), "operator", "arn:aws:kms:eu-west-1:123456789012:key/fixture", common.Address{})
-	var denied smithy.APIError
-	if !errors.As(err, &denied) || denied.ErrorCode() != "AccessDeniedException" {
-		t.Fatalf("expected fixture KMS denial: %v", err)
+	key, err := openProfileKey(t.Context(), "operator", keyARN, sender)
+	if api, ok := errors.AsType[smithy.APIError](err); key != nil || !ok || api.ErrorCode() != "AccessDeniedException" {
+		t.Fatalf("expected GetPublicKey access denial with assumed credentials: %v", err)
 	}
 }

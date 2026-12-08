@@ -12,7 +12,7 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/testgenesis"
-	"github.com/metisl2/metis/internal/testsigner"
+	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
@@ -303,7 +303,7 @@ func TestSignedHistoryHalt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sig, err := testsigner.Sign(d[:], fixtureFor(v2).key)
+	sig, err := testkeys.Sign(d[:], fixtureFor(v2).key)
 	if err != nil {
 		t.Fatal(err)
 	}

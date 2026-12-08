@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-id=$(docker run -d --rm -e SERVICES=kms -p 127.0.0.1::4566 ghcr.io/islishude/rustack:v0.0.2)
+id=$(docker run -d --rm -e SERVICES=kms,s3,sts -p 127.0.0.1::4566 ghcr.io/islishude/rustack:v0.0.2)
 trap 'docker stop "$id" >/dev/null' EXIT
 endpoint=http://$(docker port "$id" 4566/tcp)
 curl --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 --max-time 3 "$endpoint/_health/ready" >/dev/null
-METIS_RUSTACK_KMS="$endpoint" go test -count=1 ./internal/signing ./executor/signer
+if [ "$#" -eq 0 ]; then
+  set -- go test -count=1 ./internal/signing ./executor/signer ./internal/noderun ./cmd/metis-node ./cmd/metis-executor -run 'KMS|NativeKeyCommands|AWSDefaultCredentials'
+fi
+METIS_RUSTACK_KMS="$endpoint" "$@"

@@ -11,7 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 
-	"github.com/metisl2/metis/internal/testsigner"
+	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
@@ -271,7 +271,7 @@ func validatorSigner(t *testing.T, dir string, b byte) *rolesigner.Signer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := testsigner.Open(dir, key, l1source.ArchivedFacts{})
+	s, err := testkeys.Open(dir, key, l1source.ArchivedFacts{})
 	if err != nil {
 		t.Fatal(err)
 	}
