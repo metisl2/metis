@@ -40,6 +40,7 @@ const {
     at: { type: "string" },
     anchor: { type: "boolean" },
     evidence: { type: "string" },
+    records: { type: "string" },
     "prepared-index": { type: "string", multiple: true },
   },
 });
@@ -106,7 +107,7 @@ assert.equal(BigInt(chainId), BigInt(authority.chain.chainId));
 const abi = JSON.parse(readFileSync("contracts/out/L1Settlement.sol/L1Settlement.json")).abi;
 const event = (name) => abi.find((e) => e.type === "event" && e.name === name);
 const tuple = parseAbiParameters(
-  "(bytes32 networkInstanceId, uint32 daCodecVersion, uint8 replayMode, bytes32 authListCommitment, uint64 startHeight, uint64 endHeight, bytes32 parentBlockId, bytes32 lastBlockId, bytes32 replayCommitment, uint64 encodedLength, bytes32 blobHashesCommitment)",
+  "(bytes32 networkInstanceId, uint32 daCodecVersion, bytes32 authListCommitment, uint64 startHeight, uint64 endHeight, bytes32 parentBlockId, bytes32 lastBlockId, bytes32 replayCommitment, uint64 encodedLength, bytes32 blobHashesCommitment)",
 );
 const domain = (s) => keccak256(stringToHex(s));
 const blobPayloadBytes = 4096 * 31;
@@ -454,6 +455,7 @@ async function derive(view) {
       }
       const args = ["import", dir, "--datadir", datadir, "--network", genesisDir];
       if (history) args.push("--history", history);
+      if (options.records) args.push("--records", options.records);
       let result;
       while (complete) {
         const imported = runReplay(args, { encoding: "utf8", maxBuffer: 32 << 20 });
@@ -467,7 +469,10 @@ async function derive(view) {
           invalid.add(i);
           complete = await retrieve(i);
         } else if (imported.status === 2) {
-          blockers.push({ ...batch, reason: "validationFailed" });
+          const reason = imported.stderr.includes("SIGNATURE_AUTH_PENDING")
+            ? "signatureAuthPending"
+            : "validationFailed";
+          blockers.push({ ...batch, reason });
           console.error(imported.stderr);
           break;
         } else {

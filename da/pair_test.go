@@ -25,7 +25,7 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
-// H13's unsigned candidate straddles the first blob boundary in a Raw batch.
+// H13's unsigned candidate straddles the first blob boundary in a Proven Replay batch.
 func TestTwoBlobOpening(t *testing.T) {
 	const first, last = 12, 13
 	records := capacityRecords(t, first, last)
@@ -61,7 +61,7 @@ func TestTwoBlobOpening(t *testing.T) {
 		all = binary.LittleEndian.AppendUint32(all, uint32(len(unsigned)))
 		all = append(all, unsigned...)
 	}
-	manifest, blobs, _, err := packManifest(base, segments, records)
+	manifest, blobs, _, err := packManifest(base, segments)
 	if err != nil || len(blobs) != 2 || crossHeight != last {
 		t.Fatalf("expected H%d to cross the blob boundary: %d, %d, %v", last, crossHeight, len(blobs), err)
 	}

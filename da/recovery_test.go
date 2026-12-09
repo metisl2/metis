@@ -13,6 +13,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -40,15 +41,15 @@ func TestDecodeManifestFixedABI(t *testing.T) {
 		t.Fatal(err)
 	}
 	id, err := m.ID()
-	if err != nil || id != vector.BatchID || len(vector.Manifest) != 352 {
+	if err != nil || id != vector.BatchID || len(vector.Manifest) != 320 {
 		t.Fatal("canonical Manifest vector", id, err)
 	}
-	for _, input := range [][]byte{nil, vector.Manifest[:351], append(bytes.Clone(vector.Manifest), 0)} {
+	for _, input := range [][]byte{nil, vector.Manifest[:319], append(bytes.Clone(vector.Manifest), 0), append(bytes.Clone(vector.Manifest), make([]byte, 32)...)} {
 		if _, err := DecodeManifest(input); err == nil {
 			t.Fatal("accepted wrong Manifest length", len(input))
 		}
 	}
-	for _, word := range []int{1, 2, 4, 5, 9} {
+	for _, word := range []int{1, 3, 4, 8} {
 		dirty := bytes.Clone(vector.Manifest)
 		dirty[word*32] = 1
 		if _, err := DecodeManifest(dirty); err == nil {
@@ -74,21 +75,24 @@ func TestRecoverSharedSegment(t *testing.T) {
 	domain := protocol.BlockIDDomain(v.BlockDomain)
 	records, err := RecoverBatch(v.Manifest, []kzg4844.Blob{blob}, domain)
 	expected, readErr := os.ReadFile("../spec/testvectors/normal.ssz")
-	if err != nil || readErr != nil || len(records) != 1 || !bytes.Equal(records[0], expected) {
-		t.Fatal("independent signed record mismatch", err, readErr)
+	if err != nil || readErr != nil || len(records) != 1 {
+		t.Fatal("independent replay record mismatch", err, readErr)
 	}
-	plain, blobs, err := BuildBatch(records, domain)
+	record, err := protocol.DecodeRecord(expected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs, err := record.ReplayInputs()
+	if err != nil || !reflect.DeepEqual(records[0], inputs) {
+		t.Fatal("recovered unsigned replay differs from signed source", err)
+	}
+	plain, blobs, err := BuildBatch([][]byte{expected}, domain)
 	if err != nil {
 		t.Fatal(err)
 	}
 	got, err := RecoverBatch(plain, blobs, domain)
-	if err != nil || !bytes.Equal(got[0], expected) || plain.ReplayCommitment != v.Manifest.ReplayCommitment {
+	if err != nil || !reflect.DeepEqual(got, records) || plain.ReplayCommitment != v.Manifest.ReplayCommitment {
 		t.Fatal("NONE round trip", err)
-	}
-	t.Logf("signed record %d bytes, NONE %d, Zstd %d", len(expected), plain.EncodedLength, v.Manifest.EncodedLength)
-	record, err := protocol.DecodeRecord(expected)
-	if err != nil {
-		t.Fatal(err)
 	}
 	if _, err := RecoverBatch(v.Manifest, []kzg4844.Blob{blob}, domain, func(uint64) (common.Hash, common.Hash) {
 		return common.Hash{9}, record.Open.ExecutionProfile
@@ -101,7 +105,6 @@ func TestRecoverSharedSegment(t *testing.T) {
 		mutate func(*BatchManifest)
 	}{
 		{"parent", func(m *BatchManifest) { m.ParentBlockID[0] ^= 1 }},
-		{"mode", func(m *BatchManifest) { m.ReplayMode = ProvenReplay }},
 		{"ordered obligations", func(m *BatchManifest) { m.AuthListCommitment[0] ^= 1 }},
 		{"tail", func(m *BatchManifest) { m.LastBlockID[0] ^= 1 }},
 		{"range", func(m *BatchManifest) { m.EndHeight++ }},
@@ -119,25 +122,7 @@ func TestRecoverSharedSegment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sidecar := 4 + int(binary.LittleEndian.Uint32(stream))
-	for _, tc := range []struct {
-		name   string
-		mutate func([]byte) []byte
-	}{
-		{"wrong envelope mode", func(b []byte) []byte { b[sidecar] = ProvenReplay; return b }},
-		{"wrong list commitment", func(b []byte) []byte { b[sidecar+1] ^= 1; return b }},
-		{"obsolete four-signature count", func(b []byte) []byte { b[sidecar+1+common.HashLength] = 4; return b }},
-		{"obsolete five-signature count", func(b []byte) []byte { b[sidecar+1+common.HashLength] = 5; return b }},
-		{"missing obligation", func(b []byte) []byte { b[sidecar+1+common.HashLength]--; return b }},
-		{"truncated signature", func(b []byte) []byte { return b[:len(b)-1] }},
-		{"trailing envelope byte", func(b []byte) []byte { return append(b, 0) }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if _, err := recoverRawFrame(v.Manifest, tc.mutate(bytes.Clone(stream))); err == nil {
-				t.Fatal("accepted invalid authentication envelope")
-			}
-		})
-	}
+
 	stream = stream[4 : 4+binary.LittleEndian.Uint32(stream)]
 	for _, tc := range []struct {
 		name   string
@@ -152,7 +137,7 @@ func TestRecoverSharedSegment(t *testing.T) {
 		{"extra record", func(s []byte) []byte { binary.LittleEndian.PutUint32(s[2:], 2); return s }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := decodeSegments(tc.change(bytes.Clone(stream)), MaxBatchBytes); err == nil {
+			if err := visitSegments(tc.change(bytes.Clone(stream)), MaxBatchBytes, func([]byte) error { return nil }); err == nil {
 				t.Fatal("accepted bad framing")
 			}
 		})
@@ -191,7 +176,11 @@ func TestDeadlineAndPreparedRestart(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			changed := *r
 			tc.change(&changed)
-			if err := validateReplayContext(&changed); err == nil {
+			inputs, err := changed.ReplayInputs()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := validateReplayContext(&inputs); err == nil {
 				t.Fatal("accepted uncommitted record")
 			}
 		})
@@ -477,6 +466,28 @@ func TestPreparedHandoffAfterInterruptedSync(t *testing.T) {
 	if err != nil || p.PreparedAt.IsZero() || p.FinalizationDuration <= 0 {
 		t.Fatal("incomplete handoff timing", p, err)
 	}
+	witness, err := a.SignedWitness(p.ID, 1)
+	if err != nil || !bytes.Equal(witness, raw[1]) {
+		t.Fatal("original signature witness did not survive handoff retry", err)
+	}
+	carrier, err := a.Blob(p.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := Unpack([]kzg4844.Blob{carrier}, int(p.Manifest.EncodedLength))
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := protocol.DecodeRecord(witness)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, signature := range record.RawSignatures() {
+		if bytes.Contains(stream, signature) {
+			t.Fatal("proof witness signature leaked into the Blob payload")
+		}
+	}
+
 	if err := a.verifyFrozen(p, domain); err != nil {
 		t.Fatal(err)
 	}
@@ -485,12 +496,12 @@ func TestPreparedHandoffAfterInterruptedSync(t *testing.T) {
 func TestSoftBlobTargetUsesSealedTail(t *testing.T) {
 	var batch batchStream
 	// NONE overshoots one Blob by one byte. The next segment should fill the tail.
-	full, err := batch.append(make([]byte, BlobCapacity+1-singleRecordPrefix), false)
-	if err != nil || full || len(batch.stream) != BlobCapacity+1 {
+	full, err := batch.append(make([]byte, BlobCapacity+1-singleRecordPrefix-segmentStreamExtentBytes), false)
+	if err != nil || full || len(batch.stream)+segmentStreamExtentBytes != BlobCapacity+1 {
 		t.Fatal("premature seal after overshoot", full, len(batch.stream), err)
 	}
 	full, err = batch.append(make([]byte, BlobCapacity-1-singleRecordPrefix), false)
-	if err != nil || !full || len(batch.stream) != 2*BlobCapacity {
+	if err != nil || !full || len(batch.stream)+segmentStreamExtentBytes != 2*BlobCapacity {
 		t.Fatal("expected two complete blobs", full, len(batch.stream), err)
 	}
 }
@@ -797,10 +808,10 @@ func TestLowCompressionBlobBoundary(t *testing.T) {
 	if err != nil || full || len(b.stream) != singleRecordPrefix+len(raw) || binary.LittleEndian.Uint16(b.stream) != codecNone {
 		t.Fatalf("first segment: %d bytes, full=%t, %v", len(b.stream), full, err)
 	}
-	tail := make([]byte, 2*BlobCapacity-len(b.stream)-singleRecordPrefix)
+	tail := make([]byte, 2*BlobCapacity-len(b.stream)-singleRecordPrefix-segmentStreamExtentBytes)
 	_, _ = rng.Read(tail)
 	full, err = b.append(tail, true)
-	if err != nil || !full || len(b.stream) != 2*BlobCapacity || binary.LittleEndian.Uint16(b.stream[singleRecordPrefix+len(raw):]) != codecNone {
+	if err != nil || !full || len(b.stream)+segmentStreamExtentBytes != 2*BlobCapacity || binary.LittleEndian.Uint16(b.stream[singleRecordPrefix+len(raw):]) != codecNone {
 		t.Fatalf("second segment: %d bytes, full=%t, %v", len(b.stream), full, err)
 	}
 }

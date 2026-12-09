@@ -1,6 +1,8 @@
 //! Native Metis protocol types and height transitions.
 
 mod signature;
+pub mod signature_batch;
+
 pub use signature::{KeyRecord, MAX_NATIVE_SIGNATURE_BYTES, ML_DSA_65_ALGORITHM, SignaturePolicy};
 
 mod block;

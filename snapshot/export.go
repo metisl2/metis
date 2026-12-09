@@ -41,11 +41,11 @@ func (a Archive) Export(ctx context.Context, trust Trust, reg checkpoint.Registr
 			return nil, err
 		}
 	}
-	signed, err := a.History.SignedHeaderAt(h.H)
+	record, err := a.History.InstalledReplay(h.H)
 	if err != nil {
 		return nil, err
 	}
-	s.Header = signed.Header
+	s.Header = record.Header
 	s.CaptureNative(native)
 	if err = a.CollectSources(&s.Base, h.H); err != nil {
 		return nil, err
@@ -76,7 +76,7 @@ func (a Archive) Export(ctx context.Context, trust Trust, reg checkpoint.Registr
 type Archive struct {
 	Image   *genesis.Image
 	History interface {
-		SignedHeaderAt(uint64) (protocol.SignedHeader, error)
+		InstalledReplay(uint64) (protocol.ReplayRecord, error)
 		ExecutionRequests(common.Hash) ([][]byte, error)
 		GetHeader(common.Hash, uint64) *types.Header
 	}

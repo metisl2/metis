@@ -325,7 +325,7 @@ func TestIndependentHistory(t *testing.T) {
 			different := fromWitness
 			different.ExecutionRoot[0] ^= 1
 			before := replica.Head()
-			if err = replica.importRecord(t.Context(), raw, record, &different, nil); err == nil || replica.Head() != before {
+			if err = replica.importRecord(t.Context(), raw, record, &different); err == nil || replica.Head() != before {
 				t.Fatal("published a head that differs from independent replay", err)
 			}
 			if pending, err := replica.cl.Has([]byte(storage.PendingRecordKey)); err != nil || pending {

@@ -7,6 +7,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/libp2p/go-libp2p/core/peer"
 
+	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
@@ -85,7 +86,7 @@ func (h *Host) FetchBundle(ctx context.Context, id peer.ID, height uint64) (b st
 
 type HeaderSource interface {
 	HistoryHead
-	FirstRecord() uint64
+	FirstSignedRecord() (uint64, error)
 	SignedHeaderAt(uint64) (protocol.SignedHeader, error)
 	HasWitness(uint64) (bool, error)
 }
@@ -94,7 +95,11 @@ func (q HeaderRangeRequest) EncodePage(node HeaderSource) ([]byte, error) {
 	if q.Start == 0 || q.Limit == 0 || q.Limit > HeaderPageSize {
 		return nil, errors.New("invalid header range")
 	}
-	page := HeaderPage{Head: node.Head(), First: node.FirstRecord()}
+	firstSigned, err := node.FirstSignedRecord()
+	if err != nil {
+		return nil, err
+	}
+	page := HeaderPage{Head: node.Head(), First: firstSigned}
 	if page.First == 0 || q.Start < page.First {
 		return protocol.MarshalSSZ(&page)
 	}
@@ -113,6 +118,9 @@ func (q HeaderRangeRequest) EncodePage(node HeaderSource) ([]byte, error) {
 	}
 	for i := first; i <= last && uint64(len(page.Headers)) < q.Limit; i++ {
 		h, err := node.SignedHeaderAt(i)
+		if errors.Is(err, chainview.ErrSignedRecordUnavailable) {
+			break
+		}
 		if err != nil {
 			return nil, err
 		}

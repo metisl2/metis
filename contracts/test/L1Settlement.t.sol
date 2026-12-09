@@ -104,7 +104,7 @@ contract L1SettlementTest is Test {
         StateAnchor memory post;
         bytes memory callData =
             abi.encodeCall(L1Settlement.acceptRange, (manifest, lengths, openings, bytes32(0), post, new bytes(32)));
-        assertEq(callData.length, 30724);
+        assertEq(callData.length, 30692);
     }
 
     function testFirstActiveSettlementWritesOnlyAcceptedRecordAndHead() public {
@@ -251,8 +251,7 @@ contract L1SettlementTest is Test {
     function testWrapperAuthorizationAndActualCarrierIdentity() public {
         bytes32[] memory expected = new bytes32[](1);
         expected[0] = bytes32(uint256(1) << 248);
-        BatchManifest memory m =
-            BatchManifest(NETWORK, 1, 1, INSTANCE, 1, 1, 0, 0, 0, 42, keccak256(abi.encode(expected)));
+        BatchManifest memory m = BatchManifest(NETWORK, 1, INSTANCE, 1, 1, 0, 0, 0, 42, keccak256(abi.encode(expected)));
         bytes32 id = batchId(m);
         bytes32[] memory actual = new bytes32[](1);
         actual[0] = bytes32(uint256(expected[0]) + 1);
@@ -276,7 +275,7 @@ contract L1SettlementTest is Test {
         hashes[0] = bytes32(uint256(1) << 248);
         hashes[1] = bytes32(uint256(hashes[0]) + 1);
         BatchManifest memory m =
-            BatchManifest(NETWORK, 1, 1, INSTANCE, 1, 2, 0, 0, 0, TWO_BLOB_MIN_BYTES, keccak256(abi.encode(hashes)));
+            BatchManifest(NETWORK, 1, INSTANCE, 1, 2, 0, 0, 0, TWO_BLOB_MIN_BYTES, keccak256(abi.encode(hashes)));
         bytes32 id = batchId(m);
         bytes32[] memory part = new bytes32[](1);
         part[0] = hashes[1];
@@ -287,7 +286,7 @@ contract L1SettlementTest is Test {
 
         bytes memory data = abi.encodeCall(L1Settlement.publishBatch, (m, 1, 1));
         // The static tuple decoder rejects noncanonical padding on each narrow Manifest field.
-        uint256[5] memory narrowWords = [uint256(1), 2, 4, 5, 9];
+        uint256[4] memory narrowWords = [uint256(1), 3, 4, 8];
         for (uint256 i; i < narrowWords.length; ++i) {
             uint256 start = 4 + narrowWords[i] * 32;
             data[start] = 0x01;
@@ -553,7 +552,6 @@ contract L1SettlementTest is Test {
         hashes[0] = bytes32((uint256(sha256(infinity)) & type(uint248).max) | (uint256(1) << 248));
         r.m = BatchManifest(
             NETWORK,
-            1,
             1,
             INSTANCE,
             parent.consensusHeight + 1,

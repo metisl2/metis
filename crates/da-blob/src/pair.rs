@@ -1,4 +1,4 @@
-//! Two ordered blobs carrying a complete Raw Replay batch.
+//! Two ordered blobs carrying a complete Proven Replay batch.
 use super::{
     BLOB_BYTES, CAPACITY,
     manifest::{BatchManifest, MAX_BATCH_BYTES},
@@ -40,7 +40,7 @@ pub fn public_values(
         (&hashes, blobs),
         MAX_BATCH_BYTES,
         |record| {
-            let bytes = record.replay_inputs().as_ssz_bytes();
+            let bytes = record.as_ssz_bytes();
             records.update(u32::try_from(bytes.len())?.to_le_bytes());
             records.update(&bytes);
             Ok(())

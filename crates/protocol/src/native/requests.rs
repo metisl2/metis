@@ -82,7 +82,7 @@ impl NativeParent<'_> {
     pub(super) fn consume(
         &mut self,
         parents: &[Member],
-        record: &ReplayRecord,
+        record: &ReplayInputs,
         e: u64,
         hub: [u8; 20],
         requests: &[HubRequest],

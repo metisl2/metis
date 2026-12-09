@@ -941,8 +941,8 @@ func TestOperatorRotation(t *testing.T) {
 		t.Fatal(err)
 	}
 	restored, err := da.RecoverBatch(manifest, blobs, domain)
-	if err != nil || len(restored) != 1 || !bytes.Equal(restored[0], block.Record) {
-		t.Fatal("DA failed to recover the signed block containing the exact reveal bytes", err)
+	if err != nil || len(restored) != 1 || !sameReplayBytes(restored[0], block.Record) {
+		t.Fatal("DA failed to recover the block containing the exact reveal bytes", err)
 	}
 
 	if _, err := f.n.AdmitKeyReveal(reveals[0]); err == nil {
@@ -1865,8 +1865,8 @@ func TestInvalidKeyReveal(t *testing.T) {
 		t.Fatal(err)
 	}
 	restored, err := da.RecoverBatch(manifest, blobs, protocol.BlockIDDomain(f.n.profile.BlockDomain))
-	if err != nil || len(restored) != 1 || !bytes.Equal(restored[0], step.Record) {
-		t.Fatal("Raw Replay lost committed penalty evidence", err)
+	if err != nil || len(restored) != 1 || !sameReplayBytes(restored[0], step.Record) {
+		t.Fatal("Proven Replay lost committed penalty evidence", err)
 	}
 	treasury := f.n.frozen.Treasury
 	settled := new(uint256.Int).AddUint64(f.el().GetBalance(treasury), slash*params.GWei)
@@ -2152,4 +2152,13 @@ func checkKeyRevealEvidence(t *testing.T, verifier *Node, r *protocol.Record, st
 	if _, _, _, err := verifier.round().Evaluate(t.Context(), &changed); err == nil || err.Error() != "unattributable reveal bytes" {
 		t.Fatalf("substituted delivery: %v", err)
 	}
+}
+
+func sameReplayBytes(input protocol.ReplayRecord, signed []byte) bool {
+	r, err := protocol.DecodeRecord(signed)
+	if err != nil {
+		return false
+	}
+	expected, err := r.ReplayInputs()
+	return err == nil && reflect.DeepEqual(input, expected)
 }

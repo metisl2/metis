@@ -27,7 +27,6 @@ function productionSettlementProfile(
     bytes32 network,
     bytes32 sourceSchedule,
     uint32 codec,
-    uint8 replayMode,
     HistoryRegistry history,
     bytes32 program
 ) view returns (bytes32) {
@@ -37,7 +36,6 @@ function productionSettlementProfile(
             network,
             sourceSchedule,
             codec,
-            replayMode,
             keccak256("METIS_KZG_BINDING_V1"),
             address(history),
             history.network(),

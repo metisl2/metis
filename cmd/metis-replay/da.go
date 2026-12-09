@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
@@ -82,6 +82,7 @@ func daCommand() *cobra.Command {
 	dir := f.String("datadir", "", "independent offline destination directory")
 	through := f.Uint64("through", 0, "target Accepted consensus height")
 	resume := f.Bool("resume", false, "continue the installed history")
+	snapshot := f.String("snapshot-datadir", "", "closed node directory containing an authenticated snapshot anchor")
 	var id common.Hash
 	f.TextVar(&id, "accepted-id", common.Hash{}, "target AcceptedID")
 	for _, name := range []string{"network", "route", "l1-evidence", "history", "archive-config", "datadir", "through", "accepted-id"} {
@@ -100,7 +101,7 @@ func daCommand() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		return replayDA(cmd.Context(), cmd.OutOrStdout(), image, *dir, *history, *resume, batches, archives)
+		return replayDA(cmd.Context(), cmd.OutOrStdout(), image, *dir, *history, *snapshot, *resume, batches, archives)
 	})
 	return cmd
 }
@@ -126,55 +127,74 @@ type replayCheckpoint struct {
 	Head       protocol.Head
 }
 
-func replayDA(ctx context.Context, out io.Writer, image *genesis.Image, dir, history string, resume bool, batches []l1sync.BatchPublication, archives dastore.Archives) (err error) {
-	n, err := openReplayDestination(ctx, image, dir, resume)
+func replayDA(ctx context.Context, out io.Writer, image *genesis.Image, dir, history, snapshot string, resume bool, batches []l1sync.BatchPublication, archives dastore.Archives) (err error) {
+	if len(batches) == 0 {
+		return errors.New("finalized publication evidence required")
+	}
+	for _, batch := range batches {
+		if !batch.Finalized() {
+			return errors.New("unauthenticated finalized publication")
+		}
+	}
+	stage, err := newReplayWorkspace(ctx, dir, image, resume, snapshot)
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, n.Close()) }()
+	defer func() { err = errors.Join(err, stage.close()) }()
+	n := stage.node
 	last := batches[len(batches)-1]
-	if _, snap := n.SnapshotHead(); snap || n.Head().H > last.Accepted.H {
-		return errors.New("destination is not a Genesis replay prefix")
+	if n.Head().H > last.Accepted.H {
+		return errors.New("destination is ahead of the finalized target")
 	}
-	result := replayResult{TargetAcceptedID: last.ID}
-	checkpointPath := filepath.Join(dir, replayCheckpointFile)
-	if resume {
-		batches, result.VerifiedThrough, err = resumeReplay(n, checkpointPath, batches)
+	result := replayResult{TargetAcceptedID: last.ID, CommonHead: n.Head(), VerifiedThrough: n.Head().H}
+	through := result.VerifiedThrough
+	checkpointPath := filepath.Join(stage.dir, "genesis", replayCheckpointFile)
+	if resume || snapshot != "" {
+		batches, through, err = resumeReplay(n, checkpointPath, batches, snapshot != "")
 		if err != nil {
 			return err
 		}
-	}
-	defer func() {
-		result.CommonHead = n.Head()
-		if result.Gap == nil && err == nil {
-			result.VerifiedThrough = n.Head().H
+		result.VerifiedThrough = through
+		if snapshot != "" {
+			// The snapshot exists only in the disposable workspace until publish.
+			result.CommonHead, result.VerifiedThrough = n.Records().GenesisHead(), 0
 		}
-		err = errors.Join(err, json.NewEncoder(out).Encode(result))
-	}()
+	}
+	defer func() { err = errors.Join(err, json.NewEncoder(out).Encode(result)) }()
 	for _, batch := range batches {
-		gap := replayBatch(ctx, image, n, history, checkpointPath, batch, archives, &result.VerifiedThrough)
-		if gap != nil {
+		if gap := replayBatch(ctx, image, n, history, checkpointPath, batch, archives, &through); gap != nil {
 			result.Gap = gap
 			return fmt.Errorf("replay stopped at H%d, Batch %s: %s", gap.Height, gap.BatchID, gap.Reason)
 		}
 	}
-	return nil
-}
-
-func openReplayDestination(ctx context.Context, image *genesis.Image, dir string, resume bool) (*metisnode.Node, error) {
-	if _, err := os.Stat(filepath.Join(dir, "genesis")); !resume || errors.Is(err, os.ErrNotExist) {
-		if err := image.Install(dir); err != nil {
-			return nil, err
+	head := n.Head()
+	if len(batches) != 0 || snapshot != "" {
+		if err = stage.publish(); err != nil && !stage.published {
+			return err
 		}
-	} else if err != nil {
-		return nil, err
 	}
-	return metisnode.OpenNodeContext(ctx, dir, image)
+	result.CommonHead, result.VerifiedThrough = head, through
+	return err
 }
 
-func resumeReplay(n *metisnode.Node, path string, batches []l1sync.BatchPublication) ([]l1sync.BatchPublication, uint64, error) {
+func resumeReplay(n *metisnode.Node, path string, batches []l1sync.BatchPublication, seedSnapshot bool) ([]l1sync.BatchPublication, uint64, error) {
+	if seedSnapshot {
+		base, ok := n.SnapshotHead()
+		trust, trusted := n.StateCheckpointTrust()
+		if !ok || !trusted || n.Head() != base {
+			return nil, 0, errors.New("snapshot seed must end at its authenticated snapshot anchor")
+		}
+		if err := saveReplayCheckpoint(filepath.Dir(path), path, replayCheckpoint{trust.AcceptedID, base}); err != nil {
+			return nil, 0, err
+		}
+	}
 	saved, err := jsonfile.Read[replayCheckpoint](path)
 	if errors.Is(err, os.ErrNotExist) {
+		// An offline signed import has no DA cursor. Compare its retained
+		// prefix against the finalized carriers before recording one.
+		if _, ok := n.SnapshotHead(); ok {
+			return nil, 0, errors.New("snapshot has no authenticated replay checkpoint")
+		}
 		return batches, 0, nil
 	}
 	if err != nil {
@@ -213,13 +233,14 @@ func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, h
 	if err != nil {
 		return bad(m.StartHeight, nil, err)
 	}
-	for i, raw := range records {
+	parent, err := n.Records().BlockIDAt(m.StartHeight - 1)
+	if err != nil || parent != m.ParentBlockID {
+		return bad(m.StartHeight, nil, errors.Join(err, errors.New("finalized publication differs from the installed parent")))
+	}
+	for i := range records {
 		h := m.StartHeight + uint64(i)
-		if err := importOfficialRecord(ctx, n, history, batch, h, raw); err != nil {
+		if err := applyReplayInput(ctx, n, history, h, &records[i]); err != nil {
 			return bad(h, nil, err)
-		}
-		if h < m.EndHeight {
-			*verified = h
 		}
 	}
 	head, err := installedReplayEndpoint(n, batch)
@@ -233,21 +254,22 @@ func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, h
 	return nil
 }
 
-func importOfficialRecord(ctx context.Context, n *metisnode.Node, history string, batch l1sync.BatchPublication, height uint64, raw []byte) error {
+// Compare any installed signed or unsigned prefix before replaying new heights.
+func applyReplayInput(ctx context.Context, n *metisnode.Node, history string, height uint64, input *protocol.ReplayRecord) error {
 	if height <= n.Head().H {
-		installed, err := n.Records().InstalledRecord(height)
-		if err != nil || !bytes.Equal(installed, raw) {
-			return errors.Join(err, errors.New("installed replay prefix differs from official DA"))
+		installed, err := n.Records().InstalledReplay(height)
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(installed, *input) {
+			return errors.New("installed record differs from finalized replay inputs")
 		}
 		return nil
 	}
 	if err := stageHistory(n, history, height); err != nil {
 		return err
 	}
-	if height == batch.Manifest.EndHeight {
-		return n.ImportAccepted(ctx, raw, batch.Accepted.Head, batch.Accepted.Outbox)
-	}
-	return n.Import(ctx, raw)
+	return n.ApplyFinalizedReplay(ctx, input)
 }
 
 func installedReplayEndpoint(n *metisnode.Node, batch l1sync.BatchPublication) (protocol.Head, error) {

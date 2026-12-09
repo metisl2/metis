@@ -13,7 +13,7 @@ pub const INVALID_EXECUTION_HASH: u8 = 2;
 pub const INVALID_KEY_REVEAL: u8 = 3;
 
 pub use crate::signature::Signature;
-const BASE_REPLAY_SIGNATURE_COUNT: usize = 2;
+pub(crate) const BASE_REPLAY_SIGNATURE_COUNT: usize = 2;
 pub const MAX_RECORD_BYTES: usize = 2 << 20;
 pub type OriginalBytes = VariableList<u8, U1048576>;
 
@@ -164,8 +164,8 @@ pub struct UnsignedBody {
     selection_root: Root,
     payload: Root,
     execution_hash: Root,
-    da_gas_price: u64,
-    predicate: u8,
+    pub da_gas_price: u64,
+    pub predicate: u8,
     decision_recovery_round: u64,
     actual_recovery_notice: Option<crate::RecoveryNotice>,
 }
@@ -212,23 +212,29 @@ impl Body {
 }
 
 #[derive(Debug, Decode, Encode)]
-struct ReplayBid {
-    bid: Bid,
+pub struct ReplayBid {
+    pub bid: Bid,
     descriptor: ObjectDescriptor,
 }
 
 #[derive(Debug, Decode, Encode)]
 pub struct ReplayInputs {
     pub open: Open,
-    winner: ReplayBid,
+    pub winner: ReplayBid,
     selection: Selection,
-    original_input: OriginalBytes,
-    body: UnsignedBody,
+    pub original_input: OriginalBytes,
+    pub body: UnsignedBody,
     pub header: Header,
 }
 
+pub struct ReplayIdentity {
+    pub instance: Root,
+    pub protocol_profile: Root,
+    pub execution_profile: Root,
+}
+
 #[derive(TreeHash)]
-struct AuthStatement {
+pub(crate) struct AuthStatement {
     instance: Root,
     profile: Root,
     height: u64,
@@ -238,9 +244,9 @@ struct AuthStatement {
     recovery_round: u64,
     purpose: u8,
     entity: u64,
-    key_id: Root,
+    pub(crate) key_id: Root,
     object_id: Root,
-    digest: Root,
+    pub(crate) digest: Root,
 }
 
 impl ReplayInputs {
@@ -298,10 +304,22 @@ impl ReplayInputs {
     }
 
     pub fn auth_roots(&self, domain: crate::BlockIDDomain) -> anyhow::Result<Vec<Root>> {
+        use tree_hash::TreeHash;
+        Ok(self
+            .auth_statements(domain)?
+            .iter()
+            .map(|statement| statement.tree_hash_root().0)
+            .collect())
+    }
+
+    pub(crate) fn auth_statements(
+        &self,
+        domain: crate::BlockIDDomain,
+    ) -> anyhow::Result<Vec<AuthStatement>> {
         use crate::{BlockSigningDomain, Hash, HeaderRoot, derive_block_id, derive_sign_digest};
         use tree_hash::TreeHash;
         let o = &self.open;
-        let mut roots = Vec::with_capacity(BASE_REPLAY_SIGNATURE_COUNT + 1);
+        let mut statements = Vec::with_capacity(BASE_REPLAY_SIGNATURE_COUNT + 1);
         let mut add = |purpose, tag: &[u8], entity, key_id, object_id, root, round| {
             let digest = derive_sign_digest(
                 HeaderRoot(Hash(root)),
@@ -309,24 +327,20 @@ impl ReplayInputs {
             )
             .0
             .0;
-            roots.push(
-                AuthStatement {
-                    instance: o.instance,
-                    profile: o.protocol_profile,
-                    height: o.height,
-                    parent_id: o.parent.block_id,
-                    parent_root: o.parent.consensus_root,
-                    attempt: o.attempt,
-                    recovery_round: round,
-                    purpose,
-                    entity,
-                    key_id,
-                    object_id,
-                    digest,
-                }
-                .tree_hash_root()
-                .0,
-            )
+            statements.push(AuthStatement {
+                instance: o.instance,
+                profile: o.protocol_profile,
+                height: o.height,
+                parent_id: o.parent.block_id,
+                parent_root: o.parent.consensus_root,
+                attempt: o.attempt,
+                recovery_round: round,
+                purpose,
+                entity,
+                key_id,
+                object_id,
+                digest,
+            })
         };
         let key = o.validator_key_id;
         let bid = &self.winner.bid;
@@ -374,7 +388,7 @@ impl ReplayInputs {
             header,
             round,
         );
-        Ok(roots)
+        Ok(statements)
     }
 }
 
@@ -421,9 +435,47 @@ impl ReplayRecord {
     }
 
     pub fn head(&self, e: u64, execution_root: Root) -> Head {
+        self.header.head(e, execution_root)
+    }
+
+    pub fn signatures(&self) -> Vec<&[u8]> {
+        let mut signatures: Vec<&[u8]> = vec![&self.winner.signature];
+        if let Some(notice) = self.body.recovery.actual_recovery_notice() {
+            signatures.push(notice.original_height_validator_signature());
+        }
+        signatures.push(&self.signature);
+        signatures
+    }
+
+    /// Authenticate the signed result and the original input it commits.
+    pub fn authenticate_result<'a>(
+        &self,
+        parent: &Head,
+        instance: Root,
+        protocol: Root,
+        execution: Root,
+        validator: &crate::KeyRecord,
+        bidder: impl Fn(&Bid) -> anyhow::Result<&'a crate::KeyRecord>,
+    ) -> anyhow::Result<()> {
+        self.replay_inputs().authenticate_signed(
+            parent,
+            ReplayIdentity {
+                instance,
+                protocol_profile: protocol,
+                execution_profile: execution,
+            },
+            validator,
+            bidder,
+            &self.signatures(),
+        )
+    }
+}
+
+impl Header {
+    pub fn head(&self, e: u64, execution_root: Root) -> Head {
         use crate::{BlockIDDomain, Hash, HeaderRoot, derive_block_id};
         use tree_hash::TreeHash;
-        let h = &self.header;
+        let h = self;
         Head {
             h: h.height,
             e,
@@ -439,22 +491,53 @@ impl ReplayRecord {
             execution_root,
         }
     }
+}
 
-    /// Authenticate the validator-signed result and the original input it commits.
-    /// The caller supplies the common parent, role key and profiles selected at this height.
-    /// Auction eligibility and the state transition are verified separately.
-    pub fn authenticate_result<'a>(
+impl ReplayInputs {
+    /// Check the native signatures in Bid, optional RecoveryNotice and Result order
+    /// using the keys derived independently from the historical parent.
+    pub fn authenticate_signed<'a>(
         &self,
         parent: &Head,
-        instance: Root,
-        protocol: Root,
-        execution: Root,
+        identity: ReplayIdentity,
         validator: &crate::KeyRecord,
         bidder: impl Fn(&Bid) -> anyhow::Result<&'a crate::KeyRecord>,
+        signatures: &[&[u8]],
     ) -> anyhow::Result<()> {
-        use crate::{BlockSigningDomain, Hash, HeaderRoot, derive_sign_digest};
-        use anyhow::{Context, ensure};
+        use anyhow::ensure;
+        let policy = crate::SignaturePolicy::for_profile(identity.protocol_profile)?;
+        let key = self.authenticate_roles(parent, identity, validator, bidder)?;
+        let statements = self.auth_statements(crate::BlockIDDomain(crate::Hash(
+            crate::payload::domain(b"METIS_BLOCK_ID"),
+        )))?;
+        ensure!(
+            signatures.len() == statements.len(),
+            "incomplete raw signatures"
+        );
+        for (i, (statement, signature)) in statements.iter().zip(signatures).enumerate() {
+            let signer = if i == 0 { key } else { validator };
+            ensure!(
+                policy.verify(signer, &statement.digest, signature),
+                "invalid native signature"
+            );
+        }
+        Ok(())
+    }
 
+    /// Check structure and historical role bindings before deriving State obligations.
+    /// The caller supplies the authenticated common parent, native roles and scheduled profiles.
+    pub fn authenticate_roles<'a>(
+        &self,
+        parent: &Head,
+        ReplayIdentity {
+            instance,
+            protocol_profile: protocol,
+            execution_profile: execution,
+        }: ReplayIdentity,
+        validator: &crate::KeyRecord,
+        bidder: impl Fn(&Bid) -> anyhow::Result<&'a crate::KeyRecord>,
+    ) -> anyhow::Result<&'a crate::KeyRecord> {
+        use anyhow::{Context, ensure};
         use tree_hash::TreeHash;
         let h = &self.header;
         let height = parent
@@ -477,7 +560,6 @@ impl ReplayRecord {
             "signed instance or profile mismatch"
         );
         let o = &self.open;
-        let signature_policy = crate::SignaturePolicy::for_profile(protocol)?;
         ensure!(
             validator.id(instance) == o.validator_key_id,
             "validator KeyID differs from parent binding"
@@ -505,30 +587,9 @@ impl ReplayRecord {
         );
         let body = &self.body;
         ensure!(
-            h.body_root == body.unsigned().root().0 && h.execution_hash == body.execution_hash,
+            h.body_root == body.root().0 && h.execution_hash == body.execution_hash,
             "signed body mismatch"
         );
-        let signed = |tag: &[u8],
-                      object: Root,
-                      raw: &[u8],
-                      expected: &crate::KeyRecord|
-         -> anyhow::Result<()> {
-            let digest = derive_sign_digest(
-                HeaderRoot(Hash(object)),
-                BlockSigningDomain(Hash(crate::payload::domain(tag))),
-            );
-            ensure!(
-                signature_policy.verify(expected, &digest.0.0, raw),
-                "invalid native signature"
-            );
-            Ok(())
-        };
-        signed(
-            b"METIS_BLOCK_SIGN",
-            h.tree_hash_root().0,
-            &self.signature,
-            validator,
-        )?;
         match h.kind {
             1 => ensure!(
                 parent.e.checked_add(1).is_some()
@@ -583,12 +644,6 @@ impl ReplayRecord {
             key.id(instance) == bid.sequencer_key_id,
             "bid KeyID differs from parent binding"
         );
-        signed(
-            b"METIS_BID_SIGN",
-            bid.tree_hash_root().0,
-            &self.winner.signature,
-            key,
-        )?;
         let selection_id = self.selection.id();
         ensure!(
             body.selection_root == selection_id && self.selection.winning_bid == bid.id(),
@@ -601,8 +656,12 @@ impl ReplayRecord {
                 && start.checked_add(self.open.reveal_window) == Some(end),
             "invalid selection window"
         );
-        if let Some(s) = body.recovery.actual_recovery_notice() {
-            let n = s.notice();
+        if let Some(n) = &body.actual_recovery_notice {
+            ensure!(
+                body.decision_recovery_round > 0
+                    && n.recovery_round == body.decision_recovery_round,
+                "invalid recovery round"
+            );
             let params = crate::keccak256(
                 &[
                     &crate::payload::domain(b"METIS_RECOVERY_PARAMETERS")[..],
@@ -629,14 +688,10 @@ impl ReplayRecord {
                         == Some(n.reveal_deadline),
                 "invalid recovery window"
             );
-            signed(
-                b"METIS_RECOVERY_NOTICE_SIGN",
-                n.tree_hash_root().0,
-                s.original_height_validator_signature(),
-                validator,
-            )?;
             start = n.window_start;
             end = n.reveal_deadline;
+        } else {
+            ensure!(body.decision_recovery_round == 0, "missing recovery notice");
         }
         ensure!(
             h.time >= start && (h.kind != 2 || h.time >= end),
@@ -666,7 +721,7 @@ impl ReplayRecord {
                 "candidate encoding contradicts signed result"
             );
         }
-        Ok(())
+        Ok(key)
     }
 }
 

@@ -34,6 +34,72 @@ func (round Round) Verify(ctx context.Context, r *protocol.Record, domain protoc
 		return VerifiedResult{}, errors.New("result header differs from replay")
 	}
 
+	return round.replayResult(h, native, c, domain)
+}
+
+// ReplayAccepted applies the deterministic relation. The caller must obtain
+// signature authentication from the specific verified Accepted publication.
+func (round Round) ReplayAccepted(ctx context.Context, r *protocol.ReplayRecord, domain protocol.BlockIDDomain) (VerifiedResult, error) {
+	if r.Header.Kind == 0 {
+		return VerifiedResult{}, errors.New("unsigned draft result kind")
+	}
+	if err := round.ValidateOpen(r.Open); err != nil {
+		return VerifiedResult{}, err
+	}
+	auction, err := r.Open.AuctionID()
+	if err != nil {
+		return VerifiedResult{}, err
+	}
+	if err := round.validateBid(&r.Open, auction, r.Winner.Bid, r.Winner.Descriptor); err != nil {
+		return VerifiedResult{}, err
+	}
+	selected, err := selection(&r.Open, &r.Winner.Bid, r.Selection.SignedTime)
+	if err != nil || selected != r.Selection {
+		return VerifiedResult{}, errors.Join(err, errors.New("selection differs from winner or deadline"))
+	}
+	var notice *protocol.RecoveryNotice
+	if r.Body.ActualRecoveryNotice.Variant != 0 {
+		value, ok := r.Body.ActualRecoveryNotice.Data.(protocol.RecoveryNotice)
+		if !ok || r.Body.ActualRecoveryNotice.Variant != 1 {
+			return VerifiedResult{}, protocol.ErrDecisionRecovery
+		}
+		notice = &value
+	}
+	start, end, err := recoveryWindow(&r.Open, &selected, r.Body.DecisionRecoveryRound, notice)
+	if err != nil {
+		return VerifiedResult{}, err
+	}
+
+	native, candidate, predicate, err := round.evaluateReplay(ctx, r, start, end)
+	if err != nil {
+		return VerifiedResult{}, err
+	}
+	body := r.Body
+	body.OpenRoot, err = protocol.HashTreeRoot(&r.Open)
+	if err != nil {
+		return VerifiedResult{}, err
+	}
+	body.SelectionRoot, err = selected.SelectionID()
+	if err != nil {
+		return VerifiedResult{}, err
+	}
+	body.Payload, body.ExecutionHash = common.Hash(r.Winner.Bid.Payload), round.Head.ExecutionHash
+	body.DAGasPrice, body.Predicate = round.DAPrice(), predicate
+	if r.Header.Kind == uint8(protocol.Normal) {
+		body.ExecutionHash = candidate.Block.Hash()
+	}
+	root, err := protocol.HashTreeRoot(&body)
+	if err != nil {
+		return VerifiedResult{}, err
+	}
+	header, err := round.finalizeReplay(&r.Open, &selected, r.Header.Kind, native, candidate, root, r.Header.Time)
+	if err != nil || header != r.Header {
+		return VerifiedResult{}, errors.Join(err, errors.New("result header differs from replay"))
+	}
+	return round.replayResult(header, native, candidate, domain)
+}
+
+func (round Round) replayResult(h protocol.ResultHeader, native state.BidState, c *execution.Candidate, domain protocol.BlockIDDomain) (VerifiedResult, error) {
 	headerRoot, err := protocol.HashTreeRoot(&h)
 	if err != nil {
 		return VerifiedResult{}, err

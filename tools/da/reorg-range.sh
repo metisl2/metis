@@ -10,7 +10,7 @@ leftanchor(){ node tools/da/derive.mjs "$work/minority.json" "$work/source" --an
 source tools/da/archive-fixture.sh "$work"
 export METIS_SUBMITTER_BIN="$PWD/$work/metis-submitter"
 observe() {
-  node tools/da/derive.mjs "$work/minority.json" "$work/source" "$work/observer" "$work/history" > "$work/$1.da.json" || return
+  node tools/da/derive.mjs "$work/minority.json" "$work/source" "$work/observer" "$work/history" --records "$work/history" > "$work/$1.da.json" || return
   cp "$work/observer/settlement-heads.json" "$work/$1.labels.json"
 }
 start_online() {
@@ -149,7 +149,7 @@ wait_online restarted '.Finalized.H==2 and .Safe.H==2 and .AcceptedID==.Finalize
 stop_online
 mv "$work/accepted-finality.offline" "$work/accepted-finality"
 trap - EXIT
-node tools/da/derive.mjs "$route" "$work/source" "$work/observer" "$work/history" --evidence "$work/accepted-finality" > "$work/final.da.json"
+node tools/da/derive.mjs "$route" "$work/source" "$work/observer" "$work/history" --records "$work/history" --evidence "$work/accepted-finality" > "$work/final.da.json"
 jq -e '.Accepted.H==2 and .Finalized.H==2 and .AcceptedID==.FinalizedID and .VerifiedReplay.H==2' "$work/observer/settlement-heads.json" >/dev/null
 METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_SETTLEMENT_REORG="$PWD/$work" go test -count=1 ./node -run '^TestSettlementReorgSigner$'
 METIS_ACCEPTED_ARCHIVE="$PWD/$work" go test -count=1 ./l1source/checkpoint -run '^TestAcceptedEvidenceIdentity$'
@@ -159,7 +159,7 @@ METIS_ACCEPTED_ARCHIVE="$PWD/$work" go test -count=1 ./l1source/checkpoint -run 
 mkdir -p "$work/incomplete"
 jq '{acceptedID,checkpoint}' "$work/accepted-finality/"*.result.json > "$work/incomplete/pending.result.json"
 for index in "$work/missing-index" "$work/observer"; do
-  node tools/da/derive.mjs "$route" "$work/source" "$index" "$work/history" --evidence "$work/incomplete" > "$work/missing.da.json"
+  node tools/da/derive.mjs "$route" "$work/source" "$index" "$work/history" --records "$work/history" --evidence "$work/incomplete" > "$work/missing.da.json"
   jq -e '.VerifiedReplay.H==2 and .Accepted.H==2' "$index/settlement-heads.json" >/dev/null
 done
 jq -e '.Finalized==null' "$work/missing-index/settlement-heads.json" >/dev/null

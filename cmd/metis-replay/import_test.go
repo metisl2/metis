@@ -96,7 +96,7 @@ func TestSnapshotBatchReplayCursor(t *testing.T) {
 		t.Fatal(err)
 	}
 	var cursorRows bytes.Buffer
-	err = installRecords(t.Context(), n, "", p.Manifest, records, &cursorRows)
+	err = installRecords(t.Context(), n, "", "", p.Manifest, records, &cursorRows)
 	if !errors.Is(err, errCandidate) || cursorRows.Len() != 0 || n.Head() != base || n.Halted() {
 		t.Fatalf("pre-anchor batch advanced replay: rows %q, error %v", cursorRows.Bytes(), err)
 	}

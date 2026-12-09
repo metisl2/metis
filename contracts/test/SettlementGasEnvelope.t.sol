@@ -44,8 +44,8 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
 
     function testWorstCalldataByteCostFitsTransactionCap() external pure {
         // Both forks charge at most 12 extra intrinsic gas when an ABI byte becomes nonzero.
-        assertEq(CALL_GAS + 12 * uint256(30724), 13_368_688);
-        assertLt(uint256(13_368_688), 1 << 24);
+        assertEq(CALL_GAS + 12 * uint256(30692), 13_368_304);
+        assertLt(uint256(13_368_304), 1 << 24);
     }
 
     function testMaximumSettlementTransactionOsaka() external {
@@ -173,7 +173,6 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
         BatchManifest memory manifest = BatchManifest(
             NETWORK,
             1,
-            1,
             INSTANCE,
             parentH + 1,
             post.consensusHeight,
@@ -210,7 +209,7 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
         verifier.pin(abi.encode(values), proof);
         bytes memory data =
             abi.encodeCall(L1Settlement.acceptRange, (manifest, cover, opens, values.historyCheckpointID, post, proof));
-        assertEq(data.length, 30724);
+        assertEq(data.length, 30692);
         gasSpent = _execute(data);
         assertEq(registry.latestAcceptedHeight(), post.consensusHeight);
     }

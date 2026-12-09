@@ -107,19 +107,27 @@ func (n *Node) round() consensus.Round {
 }
 
 func (n *Node) verify(ctx context.Context, r *protocol.Record) (transition, error) {
+	result, err := n.verificationRound().Verify(ctx, r, protocol.BlockIDDomain(n.profile.BlockDomain))
+	if err != nil {
+		return transition{}, err
+	}
+	return n.verifiedTransition(r.Open.PublicationPlan, result)
+}
+
+func (n *Node) verificationRound() consensus.Round {
 	replay := *n
 	parent := *n.native
 	parent.Tree.Track()
 	replay.native = &parent
-	result, err := replay.round().Verify(ctx, r, protocol.BlockIDDomain(n.profile.BlockDomain))
+	return replay.round()
+}
+
+func (n *Node) verifiedTransition(plan common.Hash, result consensus.VerifiedResult) (transition, error) {
+	anchor, err := n.planned(plan)
 	if err != nil {
 		return transition{}, err
 	}
-	anchor, err := n.planned(r.Open.PublicationPlan)
-	if err != nil {
-		return transition{}, err
-	}
-	return transition{anchor, r.Open.PublicationPlan, result.Head, result.Native, result.Candidate}, nil
+	return transition{anchor, plan, result.Head, result.Native, result.Candidate}, nil
 }
 
 func (n *Node) auction() *consensus.Auction {

@@ -3,7 +3,6 @@ package main
 import (
 	"crypto/mldsa"
 	"crypto/rand"
-	"errors"
 	"os"
 	"slices"
 	"testing"
@@ -14,7 +13,7 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
-func TestRangeFactsHistoricalSignatures(t *testing.T) {
+func TestRangeFactsUnsignedInputs(t *testing.T) {
 	img, err := genesis.BuildApproved("../../spec/genesis", "")
 	if err != nil {
 		t.Fatal(err)
@@ -40,7 +39,11 @@ func TestRangeFactsHistoricalSignatures(t *testing.T) {
 		t.Fatal(err)
 	}
 	manifest := da.BatchManifest{StartHeight: r.Header.Height}
-	want, err := rangeFacts(n, manifest, [][]byte{installed})
+	inputs, err := r.ReplayInputs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := rangeFacts(n, manifest, []protocol.ReplayRecord{inputs})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,28 +62,15 @@ func TestRangeFactsHistoricalSignatures(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.Signature = protocol.NativeSignature(signature)
-	candidate, err := protocol.MarshalSSZ(r)
+	candidate, err := r.ReplayInputs()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := rangeFacts(n, manifest, [][]byte{candidate}); err != nil || !slices.Equal(got, want) {
-		t.Fatalf("equivalent historical proof gave %v, %v", got, err)
+	if got, err := rangeFacts(n, manifest, []protocol.ReplayRecord{candidate}); err != nil || !slices.Equal(got, want) {
+		t.Fatalf("equivalent replay inputs gave %v, %v", got, err)
 	}
-	r.Winner.Signature[0] ^= 1
-	candidate, err = protocol.MarshalSSZ(r)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := rangeFacts(n, manifest, [][]byte{candidate}); !errors.Is(err, protocol.ErrInvalidSignatureValues) {
-		t.Fatalf("invalid historical bid signature: %v", err)
-	}
-	r.Winner.Signature[0] ^= 1
-	r.OriginalInput[0] ^= 1
-	candidate, err = protocol.MarshalSSZ(r)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := rangeFacts(n, manifest, [][]byte{candidate}); err == nil {
+	candidate.OriginalInput[0] ^= 1
+	if _, err := rangeFacts(n, manifest, []protocol.ReplayRecord{candidate}); err == nil {
 		t.Fatal("accepted different replay inputs")
 	}
 	if n.Halted() || n.Head().H != manifest.StartHeight {

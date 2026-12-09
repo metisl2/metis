@@ -79,20 +79,16 @@ func (n *View) ReplayTransactions(ctx context.Context, h *types.Header, count *u
 	return db, nil
 }
 
-// normalReplayState reconstructs the inputs to BeginNormal from the signed
+// normalReplayState reconstructs the inputs to BeginNormal from the installed
 // NORMAL and its installed native and execution parents.
 func (n *View) normalReplayState(ctx context.Context, chain execution.Chain, h *types.Header) (*elstate.StateDB, *types.Header, execution.NormalContext, error) {
 	var frozen execution.NormalContext
 	if h.SlotNumber == nil {
 		return nil, nil, frozen, errors.New("trace installed slot unavailable")
 	}
-	raw, err := n.InstalledRecord(*h.SlotNumber)
+	record, err := n.InstalledReplay(*h.SlotNumber)
 	if err != nil {
 		return nil, nil, frozen, fmt.Errorf("trace installed record unavailable: %w", err)
-	}
-	record, err := protocol.DecodeRecord(raw)
-	if err != nil {
-		return nil, nil, frozen, err
 	}
 	if record.Header.ExecutionHash != h.Hash() || record.Open.Parent.ExecutionHash != h.ParentHash {
 		return nil, nil, frozen, errors.New("trace history differs from installed block")
@@ -160,11 +156,7 @@ func (n *View) publicationAt(h *types.Header) (common.Hash, error) {
 	if h.Number.Uint64() == n.image.Execution.Number {
 		return n.anchorRoot, nil
 	}
-	raw, err := n.InstalledRecord(*h.SlotNumber)
-	if err != nil {
-		return common.Hash{}, err
-	}
-	r, err := protocol.DecodeRecord(raw)
+	r, err := n.InstalledReplay(*h.SlotNumber)
 	if err != nil {
 		return common.Hash{}, err
 	}
@@ -188,11 +180,7 @@ func (n *View) SystemCalls(ctx context.Context, height uint64) (*execution.Syste
 		result.Head = head
 		return result, nil
 	}
-	raw, err := n.InstalledRecord(height)
-	if err != nil {
-		return nil, err
-	}
-	r, err := protocol.DecodeRecord(raw)
+	r, err := n.InstalledReplay(height)
 	if err != nil {
 		return nil, err
 	}
@@ -203,6 +191,6 @@ func (n *View) SystemCalls(ctx context.Context, height uint64) (*execution.Syste
 	if protocol.CommitResult(r.Header.Kind) != protocol.Normal {
 		return result, nil
 	}
-	result.Calls, err = n.backend.ReplaySystemCalls(ctx, r)
+	result.Calls, err = n.backend.ReplaySystemCalls(ctx, &r)
 	return result, err
 }

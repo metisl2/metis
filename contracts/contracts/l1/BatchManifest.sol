@@ -7,8 +7,6 @@ struct BatchManifest {
     bytes32 networkInstanceId;
     /// @dev Codec version for decoding the batch stream.
     uint32 daCodecVersion;
-    /// @dev Authentication mode used by the replay stream.
-    uint8 replayMode;
     /// @dev Commitment to the ordered historical signature obligations.
     bytes32 authListCommitment;
     /// @dev First consensus height in the batch, inclusive.

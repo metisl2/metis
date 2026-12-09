@@ -75,14 +75,13 @@ export function productionProfile(c, history) {
   const profile = keccak256(
     encodeAbiParameters(
       parseAbiParameters(
-        "bytes32,bytes32,bytes32,uint32,uint8,bytes32,address,bytes32,bytes32,bytes32,uint64,uint64,bytes32,bytes32",
+        "bytes32,bytes32,bytes32,uint32,bytes32,address,bytes32,bytes32,bytes32,uint64,uint64,bytes32,bytes32",
       ),
       [
         domain("METIS_SETTLEMENT_PROFILE_CONFIG_V1"),
         c.network,
         schedule,
         1, // Shipped Blob codec.
-        1, // Raw replay mode.
         domain("METIS_KZG_BINDING_V1"),
         history,
         c.genesisHash,

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -21,9 +22,9 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
-// Isolate the Raw codec budget from STF authentication. The input payloads
+// Isolate the codec budget from STF authentication. The input payloads
 // are compressible so the carrier remains well below its encoded ceiling.
-func TestRawReplayExpandedBudget(t *testing.T) {
+func TestProvenReplayExpandedBudget(t *testing.T) {
 	const heights = 16
 	sig := make([]byte, 3309)
 	template := protocol.Record{Winner: protocol.SignedBid{Signature: sig}, Signature: sig}
@@ -40,9 +41,7 @@ func TestRawReplayExpandedBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Four-byte outer extent, mode and commitment, then for each height a
-	// signature count, two original signatures and the length-prefixed input.
-	padding := MaxBatchBytes - (4 + 1 + 32) - heights*(1+2*(4+len(sig))+4+base)
+	padding := MaxBatchBytes - segmentStreamExtentBytes - heights*(segmentRecordExtentBytes+base)
 	for _, extra := range []int{0, 1} {
 		t.Run(fmt.Sprint(MaxBatchBytes+extra), func(t *testing.T) {
 			var batch batchStream
@@ -98,14 +97,13 @@ func TestRawReplayExpandedBudget(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			m := BatchManifest{ReplayMode: RawReplay}
-			frame, err := rawFrame(m, batch.stream, batch.records)
+			frame, err := frameProvenSegments(batch.stream)
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := recoverRawFrame(m, frame)
+			got, err := DecodeProvenReplay(frame)
 			if extra == 0 {
-				if err != nil || len(got) != heights || !bytes.Equal(got[heights-1], batch.records[heights-1]) {
+				if err != nil || len(got) != heights || got[heights-1].Header.Height != heights {
 					t.Fatalf("exact expanded budget: %v", err)
 				}
 			} else if err == nil || err.Error() != "batch expanded byte budget exceeded" {
@@ -155,7 +153,7 @@ func TestSegmentOpening(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	segment, err = rawFrame(plain, segment, [][]byte{record})
+	segment, err = frameProvenSegments(segment)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,7 +304,7 @@ func TestMaximumRecoveryCarriers(t *testing.T) {
 		if err != nil || binary.LittleEndian.Uint16(sealed) != c.codec {
 			t.Fatal("codec selection", err)
 		}
-		m, blobs, hashes, err := packManifest(base, sealed, [][]byte{raw})
+		m, blobs, hashes, err := packManifest(base, sealed)
 		if err != nil || len(blobs) != c.blobs {
 			t.Fatal("blob count", len(blobs), err)
 		}
@@ -325,50 +323,9 @@ func TestMaximumRecoveryCarriers(t *testing.T) {
 			}
 		}
 		rows, err := RecoverBatch(m, blobs, domain)
-		if err != nil || len(rows) != 1 || !bytes.Equal(rows[0], raw) {
+		if err != nil || len(rows) != 1 || !reflect.DeepEqual(rows[0], replay) {
 			t.Fatal("recovered maximum record", err)
 		}
 		t.Logf("codec=%d record=%d segment=%d published=%d openings=%d", c.codec, len(raw), len(sealed), m.EncodedLength, len(blobs))
-	}
-}
-
-func TestRawSignatureWireVector(t *testing.T) {
-	vector, err := jsonfile.Read[struct {
-		RawSignatures struct {
-			Values []hexutil.Bytes
-			Framed hexutil.Bytes
-		}
-	}]("../spec/testvectors/native-signatures.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	v := vector.RawSignatures
-	sigs, rest, err := consumeRawSignatures(v.Framed)
-	if err != nil || len(rest) != 0 || len(sigs) != len(v.Values) {
-		t.Fatalf("raw signatures: %v %x", err, rest)
-	}
-	for i := range sigs {
-		if !bytes.Equal(sigs[i], v.Values[i]) {
-			t.Fatalf("signature %d: %x", i, sigs[i])
-		}
-	}
-	for i := range len(v.Framed) {
-		if _, _, err = consumeRawSignatures(v.Framed[:i]); err == nil {
-			t.Fatalf("accepted a truncated frame at %d", i)
-		}
-	}
-	for _, obsolete := range []byte{4, 5} {
-		raw := bytes.Clone(v.Framed)
-		raw[0] = obsolete
-		if _, _, err := consumeRawSignatures(raw); err == nil || err.Error() != "invalid signature sidecar count" {
-			t.Fatalf("obsolete signature count %d: %v", obsolete, err)
-		}
-	}
-	for _, length := range []uint32{0, protocol.MaxNativeSignatureBytes + 1} {
-		raw := bytes.Clone(v.Framed)
-		binary.LittleEndian.PutUint32(raw[1:5], length)
-		if _, _, err := consumeRawSignatures(raw); err == nil {
-			t.Fatalf("accepted invalid extent %d", length)
-		}
 	}
 }

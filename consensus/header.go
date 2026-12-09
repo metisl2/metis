@@ -33,11 +33,11 @@ func (n Round) AuthenticateNextHeader(h protocol.SignedHeader) error {
 	return nil
 }
 
-// HeaderConflict authenticates a second, distinct header at the same height
-// against the validator key and protocol profile selected by installed history.
+// HeaderConflict authenticates an incoming header against the historical
+// validator key and profile before comparing results at the same height.
 // A conflicting result need not extend the same parent.
-func HeaderConflict(prior, incoming protocol.SignedHeader, key protocol.KeyRecord, profile common.Hash) (bool, error) {
-	a, b := &prior.Header, &incoming.Header
+func HeaderConflict(prior protocol.ResultHeader, incoming protocol.SignedHeader, key protocol.KeyRecord, profile common.Hash) (bool, error) {
+	a, b := &prior, &incoming.Header
 	if a.Height != b.Height || a.NetworkID != b.NetworkID {
 		return false, ErrInvalidSignedHeader
 	}

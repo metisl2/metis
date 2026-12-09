@@ -39,7 +39,7 @@ type InstalledView interface {
 	TraceTransaction(context.Context, common.Hash, *tracing.Hooks) error
 	ReplayTransactions(context.Context, *types.Header, *uint64, execution.TransactionTrace) (*elstate.StateDB, error)
 	InstalledHeadAt(uint64) (protocol.Head, error)
-	SignedHeaderAt(uint64) (protocol.SignedHeader, error)
+	InstalledReplay(uint64) (protocol.ReplayRecord, error)
 	ExecutionRequests(common.Hash) ([][]byte, error)
 	InstalledRecord(uint64) ([]byte, error)
 	VaultFlows(*types.Header) (*execution.VaultFlows, error)

@@ -133,7 +133,14 @@ func (n Round) validateWinner(r *protocol.Record) error {
 }
 
 func (n Round) ValidateEntry(o *protocol.Open, id common.Hash, entry protocol.SignedBid) error {
-	b, d := entry.Bid, entry.Descriptor
+	b := entry.Bid
+	if err := n.validateBid(o, id, b, entry.Descriptor); err != nil {
+		return err
+	}
+	return protocol.VerifySignature(n.SignaturePolicy(), protocol.BidSigning, &b, entry.Signature, n.Native.Members[b.SequencerIndex].Key)
+}
+
+func (n Round) validateBid(o *protocol.Open, id common.Hash, b protocol.Bid, d protocol.ObjectDescriptor) error {
 	if d.ObjectType != protocol.CandidateObject || d.CodecVersion != protocol.NativeSSZ || d.OriginalByteLength == 0 || d.OriginalByteLength > o.MaxCandidateBytes {
 		return errors.New("invalid candidate descriptor")
 	}
@@ -150,21 +157,23 @@ func (n Round) ValidateEntry(o *protocol.Open, id common.Hash, entry protocol.Si
 	if b.SequencerKeyID != member.Key.ID(protocol.NetworkInstanceID(o.Instance)) {
 		return errors.New("bid KeyID differs from parent binding")
 	}
-	if err := protocol.VerifySignature(n.SignaturePolicy(), protocol.BidSigning, &b, entry.Signature, member.Key); err != nil {
-		return err
-	}
+
 	return nil
 }
 
 func (n Round) Selection(r *protocol.Record, now uint64) (protocol.Selection, error) {
-	if now < r.Open.BidDeadline || now > r.Open.SelectionDeadline {
+	return selection(&r.Open, &r.Winner.Bid, now)
+}
+
+func selection(open *protocol.Open, bid *protocol.Bid, now uint64) (protocol.Selection, error) {
+	if now < open.BidDeadline || now > open.SelectionDeadline {
 		return protocol.Selection{}, errors.New("selection outside deadline")
 	}
-	winner, err := r.Winner.Bid.BidID()
+	winner, err := bid.BidID()
 	if err != nil {
 		return protocol.Selection{}, err
 	}
-	return protocol.Selection{AuctionID: r.Winner.Bid.AuctionID, WinningBid: winner, SignedTime: now, RevealDeadline: now + r.Open.RevealWindow}, nil
+	return protocol.Selection{AuctionID: bid.AuctionID, WinningBid: winner, SignedTime: now, RevealDeadline: now + open.RevealWindow}, nil
 }
 
 func (n Round) VerifySelection(r *protocol.Record) error {
@@ -207,43 +216,63 @@ func (n Round) Evaluate(ctx context.Context, r *protocol.Record) (state.BidState
 	if err != nil {
 		return zero, nil, body, err
 	}
+	inputs, err := r.ReplayInputs()
+	if err != nil {
+		return zero, nil, body, err
+	}
+	native, candidate, predicate, err := n.evaluateReplay(ctx, &inputs, start, end)
+	body.Predicate = predicate
+	if err == nil && predicate == 0 && len(inputs.OriginalInput) != 0 {
+		body.ExecutionHash = candidate.Block.Hash()
+	}
+	return native, candidate, body, err
+}
+
+func (n Round) evaluateReplay(ctx context.Context, r *protocol.ReplayRecord, start, end uint64) (state.BidState, *execution.Candidate, uint8, error) {
+	var zero state.BidState
 	if r.Header.Time < start {
-		return zero, nil, body, errors.New("result before authorized window")
+		return zero, nil, 0, errors.New("result before authorized window")
 	}
 	kind := protocol.CommitResult(r.Header.Kind)
 	if len(r.OriginalInput) == 0 {
 		if kind != 0 && kind != protocol.NoReveal || r.Header.Time < end {
-			return zero, nil, body, errors.New("missing timely delivery judgment")
+			return zero, nil, 0, errors.New("missing timely delivery judgment")
 		}
 		next, err := n.Native.ApplyDiscipline(r.Winner.Bid.SequencerIndex, r.Header.Time, protocol.NoReveal)
-		return next, nil, body, err
+		return next, nil, 0, err
 	}
-	transition, predicate, err := n.CheckCandidate(ctx, r)
+	transition, predicate, err := n.checkReplayCandidate(ctx, r)
 	if err != nil {
-		return zero, nil, body, err
+		return zero, nil, 0, err
 	}
-	body.Predicate = predicate
 	if predicate == 0 {
 		if kind != 0 && kind != protocol.Normal {
-			return zero, nil, body, errors.New("valid candidate claimed invalid")
+			return zero, nil, 0, errors.New("valid candidate claimed invalid")
 		}
-		body.ExecutionHash = transition.Execution.Block.Hash()
-		return transition.Native, transition.Execution, body, nil
+		return transition.Native, transition.Execution, 0, nil
 	}
 	if kind != 0 && kind != protocol.InvalidPayload {
-		return zero, nil, body, errors.New("signed candidate violates registered predicate")
+		return zero, nil, 0, errors.New("signed candidate violates registered predicate")
 	}
 	var candidate *execution.Candidate
 	if transition != nil {
 		candidate = transition.Execution
 	}
 	next, err := n.Native.ApplyDiscipline(r.Winner.Bid.SequencerIndex, r.Header.Time, protocol.InvalidPayload)
-	return next, candidate, body, err
+	return next, candidate, predicate, err
 }
 
 // CheckCandidate evaluates the committed bytes. Evaluate authenticates the
 // auction, winning bid and delivery window before applying any penalty.
 func (n Round) CheckCandidate(ctx context.Context, r *protocol.Record) (*CandidateTransition, uint8, error) {
+	inputs, err := r.ReplayInputs()
+	if err != nil {
+		return nil, 0, err
+	}
+	return n.checkReplayCandidate(ctx, &inputs)
+}
+
+func (n Round) checkReplayCandidate(ctx context.Context, r *protocol.ReplayRecord) (*CandidateTransition, uint8, error) {
 	if uint64(len(r.OriginalInput)) != r.Winner.Descriptor.OriginalByteLength || protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, r.OriginalInput) != r.Winner.Descriptor {
 		return nil, 0, errors.New("unattributable reveal bytes")
 	}
@@ -282,18 +311,22 @@ func (n Round) CheckCandidate(ctx context.Context, r *protocol.Record) (*Candida
 }
 
 func (n Round) Finalize(r *protocol.Record, native state.BidState, c *execution.Candidate, body protocol.ResultBody, now uint64) (protocol.ResultHeader, error) {
-	if now <= n.Head.Time || (protocol.CommitResult(r.Header.Kind) == protocol.Normal && now < r.Open.ExecutionTime) || now < r.Selection.SignedTime {
-		return protocol.ResultHeader{}, errors.New("result below time gate")
-	}
 	bodyRoot, err := body.BodyRoot()
 	if err != nil {
 		return protocol.ResultHeader{}, err
 	}
+	return n.finalizeReplay(&r.Open, &r.Selection, r.Header.Kind, native, c, bodyRoot, now)
+}
+
+func (n Round) finalizeReplay(open *protocol.Open, selected *protocol.Selection, kind uint8, native state.BidState, c *execution.Candidate, bodyRoot common.Hash, now uint64) (protocol.ResultHeader, error) {
+	if now <= n.Head.Time || (protocol.CommitResult(kind) == protocol.Normal && now < open.ExecutionTime) || now < selected.SignedTime {
+		return protocol.ResultHeader{}, errors.New("result below time gate")
+	}
 	hash := n.Head.ExecutionHash
-	if protocol.CommitResult(r.Header.Kind) == protocol.Normal {
+	if protocol.CommitResult(kind) == protocol.Normal {
 		hash = c.Block.Hash()
 	}
-	return protocol.ResultHeader{NetworkID: n.Image.ConsensusProfile().Instance, Kind: r.Header.Kind, Height: r.Open.Height, Time: now, ParentID: n.Head.BlockID, ConsensusRoot: common.Hash(native.Tree.Root()), ExecutionHash: hash, BodyRoot: bodyRoot}, nil
+	return protocol.ResultHeader{NetworkID: n.Image.ConsensusProfile().Instance, Kind: kind, Height: open.Height, Time: now, ParentID: n.Head.BlockID, ConsensusRoot: common.Hash(native.Tree.Root()), ExecutionHash: hash, BodyRoot: bodyRoot}, nil
 }
 
 func Better(a, b protocol.SignedBid) bool {
@@ -301,15 +334,19 @@ func Better(a, b protocol.SignedBid) bool {
 }
 
 func RecoveryNotice(r *protocol.Record, round, now uint64) (protocol.RecoveryNotice, error) {
-	if round == 0 || now > math.MaxUint64-noticeLeadSeconds-r.Open.RevealWindow {
+	return recoveryNotice(&r.Open, &r.Selection, round, now)
+}
+
+func recoveryNotice(open *protocol.Open, selected *protocol.Selection, round, now uint64) (protocol.RecoveryNotice, error) {
+	if round == 0 || now > math.MaxUint64-noticeLeadSeconds-open.RevealWindow {
 		return protocol.RecoveryNotice{}, errors.New("recovery clock or round overflow")
 	}
-	sel, err := r.Selection.SelectionID()
+	sel, err := selected.SelectionID()
 	if err != nil {
 		return protocol.RecoveryNotice{}, err
 	}
 	start := now + noticeLeadSeconds
-	return protocol.RecoveryNotice{NetworkInstanceID: protocol.NetworkInstanceID(r.Open.Instance), H: protocol.ConsensusHeight(r.Open.Height), ParentConsensusBlockID: protocol.BlockID(r.Open.Parent.BlockID), AuctionID: protocol.Hash(r.Selection.AuctionID), SelectionID: protocol.Hash(sel), SourceProtocolProfileID: protocol.ProtocolProfileID(r.Open.ProtocolProfile), RecoveryRound: round, NoticeTime: now, WindowStart: start, RevealDeadline: start + r.Open.RevealWindow, FrozenRecoveryParametersID: protocol.RecoveryParametersID(noticeLeadSeconds, r.Open.RevealWindow), ReasonCode: interruptedDelivery}, nil
+	return protocol.RecoveryNotice{NetworkInstanceID: protocol.NetworkInstanceID(open.Instance), H: protocol.ConsensusHeight(open.Height), ParentConsensusBlockID: protocol.BlockID(open.Parent.BlockID), AuctionID: protocol.Hash(selected.AuctionID), SelectionID: protocol.Hash(sel), SourceProtocolProfileID: protocol.ProtocolProfileID(open.ProtocolProfile), RecoveryRound: round, NoticeTime: now, WindowStart: start, RevealDeadline: start + open.RevealWindow, FrozenRecoveryParametersID: protocol.RecoveryParametersID(noticeLeadSeconds, open.RevealWindow), ReasonCode: interruptedDelivery}, nil
 }
 
 func (n Round) RevealWindow(r *protocol.Record) (uint64, uint64, error) {
@@ -317,16 +354,30 @@ func (n Round) RevealWindow(r *protocol.Record) (uint64, uint64, error) {
 	if d.DecisionRecoveryRound == 0 && d.ActualRecoveryNotice == nil {
 		return r.Selection.SignedTime, r.Selection.RevealDeadline, nil
 	}
-	s := d.ActualRecoveryNotice
-	if s == nil || len(s.OriginalHeightValidatorSignature) == 0 || s.Notice.NoticeTime < r.Selection.SignedTime {
+	signed := d.ActualRecoveryNotice
+	if signed == nil || len(signed.OriginalHeightValidatorSignature) == 0 {
 		return 0, 0, errors.New("invalid recovery authorization")
 	}
-	want, err := RecoveryNotice(r, d.DecisionRecoveryRound, s.Notice.NoticeTime)
-	if err != nil || want != s.Notice {
-		return 0, 0, errors.New("notice differs from selected context")
-	}
-	if err = protocol.VerifySignature(n.SignaturePolicy(), protocol.NoticeSigning, &want, protocol.NativeSignature(s.OriginalHeightValidatorSignature), n.Native.ValidatorKey); err != nil {
+	start, end, err := recoveryWindow(&r.Open, &r.Selection, d.DecisionRecoveryRound, &signed.Notice)
+	if err != nil {
 		return 0, 0, err
+	}
+	if err := protocol.VerifySignature(n.SignaturePolicy(), protocol.NoticeSigning, &signed.Notice, protocol.NativeSignature(signed.OriginalHeightValidatorSignature), n.Native.ValidatorKey); err != nil {
+		return 0, 0, err
+	}
+	return start, end, nil
+}
+
+func recoveryWindow(open *protocol.Open, selected *protocol.Selection, round uint64, notice *protocol.RecoveryNotice) (uint64, uint64, error) {
+	if round == 0 && notice == nil {
+		return selected.SignedTime, selected.RevealDeadline, nil
+	}
+	if notice == nil || notice.NoticeTime < selected.SignedTime {
+		return 0, 0, errors.New("invalid recovery authorization")
+	}
+	want, err := recoveryNotice(open, selected, round, notice.NoticeTime)
+	if err != nil || want != *notice {
+		return 0, 0, errors.New("notice differs from selected context")
 	}
 	return want.WindowStart, want.RevealDeadline, nil
 }

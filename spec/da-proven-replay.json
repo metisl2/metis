@@ -1,0 +1,52 @@
+{
+  "daCodecVersion": 1,
+  "batchID": {
+    "domain": "METIS_BATCH_V1",
+    "encoding": "keccak256(abi.encode(keccak256(domain), manifest))"
+  },
+  "manifest": {
+    "abiBytes": 320,
+    "fields": [
+      ["networkInstanceId", "bytes32"],
+      ["daCodecVersion", "uint32"],
+      ["authListCommitment", "bytes32"],
+      ["startHeight", "uint64"],
+      ["endHeight", "uint64"],
+      ["parentBlockId", "bytes32"],
+      ["lastBlockId", "bytes32"],
+      ["replayCommitment", "bytes32"],
+      ["encodedLength", "uint64"],
+      ["blobHashesCommitment", "bytes32"]
+    ]
+  },
+  "batchStream": {
+    "segmentStreamLength": "uint32-le",
+    "segmentCodecIDs": {"none": 0, "zstd": 1},
+    "maxEncodedBytes": 16777216,
+    "maxExpandedBytes": 16777216,
+    "maxExpandedSegmentBytes": 4194304,
+    "maxRecordBytes": 2097152,
+    "maxBlobs": 133
+  },
+  "signaturePublicValues": {
+    "bytes": 208,
+    "contextDomain": "METIS_SIGNATURE_CONTEXT_V1",
+    "contextID": "keccak256(keccak256(contextDomain) || journal)",
+    "fields": [
+      ["networkInstanceID", "bytes32"],
+      ["sourceProfileID", "bytes32"],
+      ["signatureProfileID", "bytes32"],
+      ["startHeight", "uint64-be"],
+      ["endHeight", "uint64-be"],
+      ["parentBlockID", "bytes32"],
+      ["lastBlockID", "bytes32"],
+      ["authListCommitment", "bytes32"]
+    ]
+  },
+  "authList": {
+    "initialDomain": "METIS_AUTH_LIST",
+    "height": "uint64-be",
+    "count": "uint8",
+    "order": ["Bid", "RecoveryNotice (if present)", "Result"]
+  }
+}

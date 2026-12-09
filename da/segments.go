@@ -12,10 +12,11 @@ import (
 )
 
 const (
-	codecNone = 0
-	codecZstd = 1
+	codecNone                = 0
+	codecZstd                = 1
+	segmentRecordExtentBytes = 4
 	// Applies independently to the encoded batch and to the expanded record
-	// streams plus their Raw Replay authentication envelope and outer extent.
+	// streams plus their outer extent.
 	MaxBatchBytes   = 16 << 20
 	MaxBatchBlobs   = (MaxBatchBytes + BlobCapacity - 1) / BlobCapacity
 	MaxSegmentBytes = 4 << 20
@@ -92,54 +93,53 @@ func singleFrame(frame []byte) bool {
 	return false
 }
 
-func decodeSegments(stream []byte, remaining int) ([][]byte, error) {
-	var records [][]byte
+func visitSegments(stream []byte, remaining int, visit func([]byte) error) error {
 	for len(stream) > 0 {
 		if len(stream) < segmentHeaderSize {
-			return nil, errors.New("truncated segment header")
+			return errors.New("truncated segment header")
 		}
 		le := binary.LittleEndian
 		codec, count := le.Uint16(stream), le.Uint32(stream[2:])
 		rawLen, encLen := le.Uint64(stream[6:]), le.Uint64(stream[14:])
 		stream = stream[segmentHeaderSize:]
 		if count == 0 || rawLen == 0 || rawLen > MaxSegmentBytes || encLen == 0 || encLen > uint64(len(stream)) {
-			return nil, errors.New("segment exceeds extent or resource limit")
+			return errors.New("segment exceeds extent or resource limit")
 		}
 		if int(rawLen) > remaining {
-			return nil, errors.New("batch expanded byte budget exceeded")
+			return errors.New("batch expanded byte budget exceeded")
 		}
 		remaining -= int(rawLen)
-		body := stream[:encLen]
-		stream = stream[encLen:]
-		body, err := decodeBody(codec, body, rawLen)
+		body, err := decodeBody(codec, stream[:encLen], rawLen)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		records, err = appendSegmentRecords(records, body, count)
-		if err != nil {
-			return nil, err
+		stream = stream[encLen:]
+		if err := visitSegmentRecords(body, count, visit); err != nil {
+			return err
 		}
 	}
-	return records, nil
+	return nil
 }
 
-func appendSegmentRecords(records [][]byte, body []byte, count uint32) ([][]byte, error) {
+func visitSegmentRecords(body []byte, count uint32, visit func([]byte) error) error {
 	for range count {
-		if len(body) < 4 {
-			return nil, errors.New("missing record length")
+		if len(body) < segmentRecordExtentBytes {
+			return errors.New("missing record length")
 		}
 		n := binary.LittleEndian.Uint32(body)
-		body = body[4:]
+		body = body[segmentRecordExtentBytes:]
 		if n == 0 || n > protocol.MaxRecordBytes || uint64(n) > uint64(len(body)) {
-			return nil, errors.New("invalid record length")
+			return errors.New("invalid record length")
 		}
-		records = append(records, body[:n:n])
+		if err := visit(body[:n:n]); err != nil {
+			return err
+		}
 		body = body[n:]
 	}
 	if len(body) > 0 {
-		return nil, errors.New("trailing segment bytes")
+		return errors.New("trailing segment bytes")
 	}
-	return records, nil
+	return nil
 }
 
 func decodeBody(codec uint16, body []byte, rawLen uint64) ([]byte, error) {

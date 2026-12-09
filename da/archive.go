@@ -90,7 +90,24 @@ func (a *Archive) resumeFreeze() error {
 func (a *Archive) Close() error { return a.db.Close() }
 
 func objectKey(kind byte, id common.Hash) []byte { return append([]byte{kind}, id[:]...) }
-func slotKey(height uint64) []byte               { return binary.BigEndian.AppendUint64([]byte{'s'}, height) }
+func signatureWitnessKey(batch common.Hash, h uint64) []byte {
+	return binary.BigEndian.AppendUint64(objectKey('w', batch), h)
+}
+
+// SignedWitness returns the original native record archived with a frozen Batch.
+func (a *Archive) SignedWitness(batch common.Hash, height uint64) ([]byte, error) {
+	a.handoff.RLock()
+	defer a.handoff.RUnlock()
+	if a.handoffErr != nil {
+		return nil, a.handoffErr
+	}
+	if exists, err := a.db.Has(objectKey('m', batch)); err != nil || !exists {
+		return nil, errors.Join(errUnusableArtifact, err)
+	}
+	return a.db.Get(signatureWitnessKey(batch, height))
+}
+
+func slotKey(height uint64) []byte { return binary.BigEndian.AppendUint64([]byte{'s'}, height) }
 
 // PreparedPage is ordered by durable publication to the local read API. A
 // consumer can resume at Next even if lower-valued BatchIDs appear later.
@@ -226,6 +243,18 @@ func (a *Archive) freeze(ctx context.Context, active collection, finalizing time
 		key := binary.BigEndian.AppendUint32(objectKey('b', id), uint32(i))
 		if err = tx.Put(key, blobs[i][:]); err != nil {
 			return Prepared{}, err
+		}
+	}
+	for h := m.StartHeight; ; h++ {
+		witness, err := a.db.Get(recordKey(h))
+		if err != nil {
+			return Prepared{}, fmt.Errorf("signature witness H%d: %w", h, err)
+		}
+		if err := tx.Put(signatureWitnessKey(id, h), witness); err != nil {
+			return Prepared{}, err
+		}
+		if h == m.EndHeight {
+			break
 		}
 	}
 	// Freeze bytes and the recovery intent before making the task discoverable.

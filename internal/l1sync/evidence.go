@@ -32,7 +32,11 @@ type BatchPublication struct {
 	BlobVersionedHashes []common.Hash
 	Accepted            checkpoint.VerifiedAccepted
 	ID                  common.Hash
+	finalized           bool
 }
+
+// Finalized reports whether the complete finalized publication check succeeded.
+func (b BatchPublication) Finalized() bool { return b.finalized }
 
 type publicationAnchor struct {
 	ConsensusHeight                        uint64
@@ -429,7 +433,14 @@ func VerifyPublications(ctx context.Context, image *genesis.Image, routeFile, di
 	if err != nil {
 		return nil, err
 	}
-	return verifyPublicationRanges(image, contract.Events["RangeAccepted"], r, index.Ranges, carriers, target, id)
+	batches, err := verifyPublicationRanges(image, contract.Events["RangeAccepted"], r, index.Ranges, carriers, target, id)
+	if err != nil {
+		return nil, err
+	}
+	for i := range batches {
+		batches[i].finalized = true
+	}
+	return batches, nil
 }
 
 func verifyPublicationRanges(image *genesis.Image, event abi.Event, r route, ranges []publicationRange, carriers map[l1Event][]common.Hash, target checkpoint.VerifiedAccepted, id common.Hash) ([]BatchPublication, error) {
@@ -465,7 +476,7 @@ func verifyPublicationRanges(image *genesis.Image, event abi.Event, r route, ran
 		if err := parent.CheckID(r.AcceptedRoute, entry.Accept.Topics[1]); err != nil {
 			return nil, fmt.Errorf("accepted H%d: %w", parent.H, err)
 		}
-		result = append(result, BatchPublication{m, hashes, parent, entry.Accept.Topics[1]})
+		result = append(result, BatchPublication{Manifest: m, BlobVersionedHashes: hashes, Accepted: parent, ID: entry.Accept.Topics[1]})
 	}
 	if len(result) == 0 || parent != target || result[len(result)-1].ID != id {
 		return nil, errors.New("archived publication ranges differ from proved Accepted target")

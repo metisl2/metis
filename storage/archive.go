@@ -97,7 +97,30 @@ func ReadObservedHeader(db ethdb.KeyValueReader) (*protocol.SignedHeader, error)
 	return &h, nil
 }
 
-func RecordKey(h uint64) []byte  { return binary.BigEndian.AppendUint64([]byte("record/"), h) }
+const recordPrefix = "record/"
+
+func RecordKey(h uint64) []byte { return binary.BigEndian.AppendUint64([]byte(recordPrefix), h) }
+
+// FirstSignedRecord returns the first original signed record between the
+// replay base and the installed head. Rows prepared ahead of head are hidden.
+func FirstSignedRecord(db ethdb.Iteratee, from, through uint64) (uint64, error) {
+	rows := db.NewIterator([]byte(recordPrefix), binary.BigEndian.AppendUint64(nil, from))
+	defer rows.Release()
+	if rows.Next() {
+		key := rows.Key()
+		if len(key) != len(recordPrefix)+8 {
+			return 0, errors.New("invalid signed record key")
+		}
+		if h := binary.BigEndian.Uint64(key[len(recordPrefix):]); h <= through {
+			return h, nil
+		}
+	}
+	return 0, rows.Error()
+}
+func AuthenticatedReplayKey(h uint64) []byte {
+	return binary.BigEndian.AppendUint64([]byte("authenticated-replay/"), h)
+}
+
 func WitnessKey(h uint64) []byte { return binary.BigEndian.AppendUint64([]byte("witness/"), h) }
 func CommitKey(h uint64) []byte  { return binary.BigEndian.AppendUint64([]byte("commit/"), h) }
 

@@ -201,6 +201,49 @@ func archivedSourceDirectory(t *testing.T) string {
 	return dir
 }
 
+func TestFinalizedReplayRetainsSource(t *testing.T) {
+	t.Parallel()
+	dir := archivedSourceDirectory(t)
+	image := testgenesis.ApprovedFrom(t, dir)
+	destination := t.TempDir()
+	n := installed(t, destination, image)
+	src, err := jsonfile.Read[l1source.History](filepath.Join(dir, "1.history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "1.ssz"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := protocol.DecodeRecord(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input, err := record.ReplayInputs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.StageHistory(&src); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.ApplyFinalizedReplay(t.Context(), &input); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	n, err = OpenNode(destination, image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = n.Close() }()
+	got, err := storage.ReadArchiveSource(n.cl, 1)
+	want, marshalErr := json.Marshal(&src)
+	if err != nil || marshalErr != nil || !bytes.Equal(got, want) {
+		t.Fatalf("unsigned replay source unavailable after restart: %v", errors.Join(err, marshalErr))
+	}
+}
+
 // An identical older record is an idempotent network delivery, but cannot
 // advance a numbered offline archive.
 func TestReplayDirectoryRequiresNextHeight(t *testing.T) {

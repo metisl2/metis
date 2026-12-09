@@ -169,7 +169,11 @@ func TestFinalizedSnapshot(t *testing.T) {
 		}
 	}
 	for h := n.head.H + 1; h <= ref.head.H; h++ {
-		b, w, err := ref.Export(h)
+		b, err := os.ReadFile(filepath.Join(work, "history", fmt.Sprintf("%d.ssz", h)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, err := storage.ReadWitness(ctx, ref.cl, h)
 		if err != nil {
 			t.Fatal(err)
 		}

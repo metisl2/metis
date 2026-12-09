@@ -58,7 +58,7 @@ func parseRegistered(log types.Log, r route) (*batch, error) {
 	}
 	id, err := m.ID()
 	if err != nil || id != log.Topics[1] || m.NetworkInstanceID != r.Network ||
-		m.StartHeight == 0 || m.StartHeight > m.EndHeight || m.BlobCount() == 0 || m.DACodecVersion != da.DevelopmentCodecVersion || m.BlobHashesCommitment == (common.Hash{}) {
+		m.StartHeight == 0 || m.StartHeight > m.EndHeight || m.BlobCount() == 0 || m.DACodecVersion != da.DevelopmentCodecVersion || m.BlobHashesCommitment == (common.Hash{}) || m.AuthListCommitment == (common.Hash{}) {
 		return nil, errors.New("registered batch differs from settlement manifest")
 	}
 	return &batch{id: id, manifest: m}, nil

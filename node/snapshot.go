@@ -40,11 +40,11 @@ func collectSnapshotSources(s *chainsnapshot.Base, n *History, through uint64) e
 			return err
 		}
 		if len(raw) > 0 {
-			signed, err := n.Records().SignedHeaderAt(i)
+			record, err := n.Records().InstalledReplay(i)
 			if err != nil {
 				return err
 			}
-			if protocol.CommitResult(signed.Header.Kind) != protocol.Normal {
+			if protocol.CommitResult(record.Header.Kind) != protocol.Normal {
 				continue
 			}
 			var history l1source.History

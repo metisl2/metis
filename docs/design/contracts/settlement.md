@@ -33,7 +33,6 @@ Manifest field, 31-byte Blob Packing, Replay Commitment and Hash domain follow D
 struct BatchManifest {
     bytes32 networkInstanceId;
     uint32 daCodecVersion;
-    uint8 replayMode;
     bytes32 authListCommitment;
     uint64 startHeight;
     uint64 endHeight;
@@ -215,7 +214,7 @@ Program = keccak256(abi.encode(D("METIS_SETTLEMENT_PROGRAM_V1"),
     backendJournalSchema))
 
 SettlementProfileID = keccak256(abi.encode(D("METIS_SETTLEMENT_PROFILE_CONFIG_V1"),
-    metisNetwork, SourceSchedule, uint32(codec), uint8(replayMode), D("METIS_KZG_BINDING_V1"),
+    metisNetwork, SourceSchedule, uint32(codec), D("METIS_KZG_BINDING_V1"),
     address(historyRegistry), ethereumGenesisHash, historyInstance, historyProfile,
     uint64(gloasEpoch), uint64(slotsPerEpoch), Program, D("METIS_SETTLEMENT_PUBLIC_VALUES_V1")))
 
@@ -223,7 +222,7 @@ FreshSettlementInstanceID = keccak256(abi.encode(D("METIS_SETTLEMENT_INSTANCE_V1
     uint256(ethereumChainID), ethereumGenesisHash, address(settlementProxy)))
 ```
 
-The program fields are nonzero. The external release fixes the serialization used for the aggregation ProgramID, the commitment to the ordered child program and VK selection rules, the final verification key commitment, and the identifier of the canonical backend journal/hash schema. `METIS_SETTLEMENT_PUBLIC_VALUES_V1` identifies the existing fixed Solidity public-value layout. The deployed codec and Raw replay mode are both 1. The HistoryRegistry network is the Ethereum genesis hash and the Settlement network is the Metis NetworkInstanceID. H selects the source STF Profile and E selects the Outbox domain.
+The program fields are nonzero. The external release fixes the serialization used for the aggregation ProgramID, the commitment to the ordered child program and VK selection rules, the final verification key commitment, and the identifier of the canonical backend journal/hash schema. `METIS_SETTLEMENT_PUBLIC_VALUES_V1` identifies the existing fixed Solidity public-value layout. The [Proven Replay Manifest](../da-settlement/proven-replay.md#publication-and-proof-inputs) uses codec 1 and the existing BatchID domain. Production approval requires the aggregate program to authenticate the off-chain Signature Proof. The HistoryRegistry network is the Ethereum genesis hash and the Settlement network is the Metis NetworkInstanceID. H selects the source STF Profile and E selects the Outbox domain.
 
 In a production initializer the contract derives the schedule commitment from the input schedule and reads the HistoryRegistry parameters from the fixed route. It compares the result to the selected Settlement Profile and the range adapter's `profileID()`. The deployment plan checks the Ethereum chain and genesis, pins both external adapter runtime hashes and verifies the deployed configuration at export. The finality contract constructor also requires its adapter to declare the same profile. The adapter metadata is a consistency check. Production acceptance must verify that the audited immutable adapter and Guest enforce these exact program, schedule, HistoryRegistry and journal bindings, including the selected source Profile for every signed Open. The [configuration vector](../../../spec/testvectors/da/settlement-profile.json) fixes the encoding with test inputs. Approval of an actual Profile ID requires the external artifacts and joint verification.
 

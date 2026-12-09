@@ -1,7 +1,7 @@
 //! Decode bounded parent state from Go's RLP Witness and authenticate its SSZ commitments.
 use crate::{
     Hash, NetworkInstanceID,
-    normal::{Bid, ReplayRecord, WitnessSections},
+    normal::{Bid, ReplayInputs, WitnessSections},
 };
 use alloy_primitives::U256;
 use alloy_rlp::{RlpDecodable, decode_exact};
@@ -271,10 +271,10 @@ impl<'a> NativeParent<'a> {
         );
         Ok(&m.identity.key)
     }
-    /// Apply the signed outcome using the prefix reproduced by the EVM and the authenticated source plan.
+    /// Apply the authenticated outcome using the prefix reproduced by the EVM and the authenticated source plan.
     pub fn apply(
         mut self,
-        r: &ReplayRecord,
+        r: &ReplayInputs,
         requests: &[crate::hub::HubRequest],
         hub: [u8; 20],
         updated_source: Option<Root>,

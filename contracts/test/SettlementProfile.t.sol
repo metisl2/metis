@@ -50,7 +50,6 @@ contract SettlementProfileTest is Test {
             network,
             keccak256(abi.encode(keccak256("METIS_SOURCE_PROFILE_SCHEDULE_V1"), schedule)),
             1,
-            1,
             HistoryRegistry(registry),
             commitment
         );

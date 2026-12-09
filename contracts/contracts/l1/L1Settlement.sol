@@ -22,7 +22,6 @@ contract L1Settlement is Ownable2StepUpgradeable {
     uint256 internal constant BLOB_CAPACITY = 4096 * 31;
     uint256 internal constant MAX_BATCH_BYTES = 16 << 20;
     uint32 internal constant CODEC_VERSION = 1;
-    uint8 internal constant RAW_REPLAY_MODE = 1;
 
     /// @dev Consensus and execution commitments for the fresh-genesis profile at H=0 and E=0 with no Outbox.
     struct GenesisAnchor {
@@ -185,7 +184,7 @@ contract L1Settlement is Ownable2StepUpgradeable {
                 instance_ != settlementInstanceID(block.chainid, historyRegistry.network(), address(this))
                     || settlementProfile_
                         != productionSettlementProfile(
-                            network_, schedule, CODEC_VERSION, RAW_REPLAY_MODE, historyRegistry, settlementProgram
+                            network_, schedule, CODEC_VERSION, historyRegistry, settlementProgram
                         ) || IProfiledProofVerifier(address(rangeVerifier)).profileID() != settlementProfile_
             ) revert InvalidRange();
         }
@@ -240,10 +239,10 @@ contract L1Settlement is Ownable2StepUpgradeable {
         if (total == 0) {
             if (
                 manifest.networkInstanceId != network || !matchesSourceRange(manifest)
-                    || manifest.daCodecVersion != CODEC_VERSION || manifest.replayMode != RAW_REPLAY_MODE
-                    || manifest.authListCommitment == 0 || manifest.startHeight == 0
-                    || manifest.endHeight < manifest.startHeight || manifest.encodedLength == 0
-                    || manifest.encodedLength > MAX_BATCH_BYTES || manifest.blobHashesCommitment == 0
+                    || manifest.daCodecVersion != CODEC_VERSION || manifest.authListCommitment == 0
+                    || manifest.startHeight == 0 || manifest.endHeight < manifest.startHeight
+                    || manifest.encodedLength == 0 || manifest.encodedLength > MAX_BATCH_BYTES
+                    || manifest.blobHashesCommitment == 0
             ) revert InvalidManifest();
             total = uint32(1 + (uint256(manifest.encodedLength) - 1) / BLOB_CAPACITY);
             batchBlobCount[id] = total;

@@ -19,7 +19,6 @@ import (
 type BatchManifest struct {
 	NetworkInstanceID    common.Hash `abi:"networkInstanceId" json:"networkInstanceId"`       // Identity of the Metis network whose records are carried.
 	DACodecVersion       uint32      `abi:"daCodecVersion" json:"daCodecVersion"`             // Codec version for decoding the batch stream.
-	ReplayMode           uint8       `abi:"replayMode" json:"replayMode"`                     // Authentication mode used by the replay stream.
 	AuthListCommitment   common.Hash `abi:"authListCommitment" json:"authListCommitment"`     // Commitment to the ordered historical signature obligations.
 	StartHeight          uint64      `abi:"startHeight" json:"startHeight"`                   // First consensus height in the batch, inclusive.
 	EndHeight            uint64      `abi:"endHeight" json:"endHeight"`                       // Last consensus height in the batch, inclusive.
@@ -32,8 +31,8 @@ type BatchManifest struct {
 
 const DevelopmentCodecVersion = 1
 
-// The static Manifest has eleven ABI words.
-const batchManifestABIBytes = 11 * common.HashLength
+// The static Manifest has ten ABI words.
+const batchManifestABIBytes = 10 * common.HashLength
 
 var (
 	initDomain        = crypto.Keccak256Hash([]byte("METIS_REPLAY_INIT_V1"))
@@ -43,7 +42,7 @@ var (
 	manifestArguments = func() abi.Arguments {
 		fields := []abi.ArgumentMarshaling{
 			{Name: "networkInstanceId", Type: "bytes32"},
-			{Name: "daCodecVersion", Type: "uint32"}, {Name: "replayMode", Type: "uint8"}, {Name: "authListCommitment", Type: "bytes32"}, {Name: "startHeight", Type: "uint64"}, {Name: "endHeight", Type: "uint64"},
+			{Name: "daCodecVersion", Type: "uint32"}, {Name: "authListCommitment", Type: "bytes32"}, {Name: "startHeight", Type: "uint64"}, {Name: "endHeight", Type: "uint64"},
 			{Name: "parentBlockId", Type: "bytes32"}, {Name: "lastBlockId", Type: "bytes32"}, {Name: "replayCommitment", Type: "bytes32"},
 			{Name: "encodedLength", Type: "uint64"}, {Name: "blobHashesCommitment", Type: "bytes32"},
 		}
@@ -99,7 +98,7 @@ func BuildBatch(records [][]byte, domain protocol.BlockIDDomain) (BatchManifest,
 	}
 	var stream []byte
 	for _, raw := range records {
-		if len(stream)+singleRecordPrefix+len(raw) > MaxBatchBytes {
+		if len(stream)+singleRecordPrefix+segmentStreamExtentBytes >= MaxBatchBytes {
 			return BatchManifest{}, nil, errors.New("batch exceeds encoded size limit")
 		}
 		r, err := protocol.DecodeRecord(raw)
@@ -114,30 +113,56 @@ func BuildBatch(records [][]byte, domain protocol.BlockIDDomain) (BatchManifest,
 		if err != nil {
 			return BatchManifest{}, nil, err
 		}
+		if len(stream)+singleRecordPrefix+segmentStreamExtentBytes+len(encoded) > MaxBatchBytes {
+			return BatchManifest{}, nil, errors.New("batch exceeds encoded size limit")
+		}
 		stream = appendRecordSegment(stream, encoded)
 	}
-	m, blobs, _, err := packManifest(m, stream, records)
+	m, blobs, _, err := packManifest(m, stream)
 	return m, blobs, err
 }
 
 func replayManifest(records [][]byte, domain protocol.BlockIDDomain, schedule ProfilesAt) (BatchManifest, error) {
-	var m BatchManifest
-	if len(records) == 0 {
-		return m, errors.New("empty replay batch")
+	return summarizeReplay(len(records), func(i int) (protocol.ReplayRecord, error) {
+		r, err := protocol.DecodeRecord(records[i])
+		if err != nil {
+			return protocol.ReplayRecord{}, err
+		}
+		return r.ReplayInputs()
+	}, domain, schedule)
+}
+
+// VerifyReplayCommitments checks that unsigned records match the Manifest's
+// history. It verifies canonical replay commitments, with historical roles and
+// state transitions authenticated by the caller.
+func (m BatchManifest) VerifyReplayCommitments(records []protocol.ReplayRecord, domain protocol.BlockIDDomain, schedule ProfilesAt) error {
+	derived, err := summarizeReplay(len(records), func(i int) (protocol.ReplayRecord, error) {
+		return records[i], nil
+	}, domain, schedule)
+	if err != nil {
+		return err
 	}
+	return m.checkReplayCommitments(derived)
+}
+
+func summarizeReplay(count int, inputs func(int) (protocol.ReplayRecord, error), domain protocol.BlockIDDomain, schedule ProfilesAt) (BatchManifest, error) {
+	if count == 0 {
+		return BatchManifest{}, errors.New("empty replay batch")
+	}
+	var m BatchManifest
 	var sourceProfile, executionProfile common.Hash
-	for i, raw := range records {
-		r, err := protocol.DecodeRecord(raw)
+	for i := range count {
+		r, err := inputs(i)
 		if err != nil {
 			return BatchManifest{}, err
 		}
 		h := r.Header
-		if err := schedule.verify(r); err != nil {
+		if err := schedule.verify(h.Height, &r.Open); err != nil {
 			return BatchManifest{}, err
 		}
 		if i == 0 {
 			sourceProfile, executionProfile = r.Open.ProtocolProfile, r.Open.ExecutionProfile
-			span := uint64(len(records)) - 1
+			span := uint64(count) - 1
 			if h.Height == 0 || span > math.MaxUint64-h.Height {
 				return BatchManifest{}, errors.New("invalid batch height range")
 			}
@@ -146,19 +171,28 @@ func replayManifest(records [][]byte, domain protocol.BlockIDDomain, schedule Pr
 				DACodecVersion:    DevelopmentCodecVersion, StartHeight: h.Height, EndHeight: h.Height + span,
 				ParentBlockID: h.ParentID, LastBlockID: h.ParentID,
 			}
-			m.ReplayMode = RawReplay
-			m.AuthListCommitment = m.initialAuthCommitment(sourceProfile)
+			m.AuthListCommitment = protocol.InitialAuthListCommitment(m.NetworkInstanceID, sourceProfile, m.StartHeight, m.EndHeight, m.ParentBlockID)
 			m.ReplayCommitment = crypto.Keccak256Hash(initDomain[:], h.NetworkID[:], binary.BigEndian.AppendUint64(nil, m.StartHeight), binary.BigEndian.AppendUint64(nil, m.EndHeight), h.ParentID[:])
 		}
-		if err := m.appendRecord(r, m.StartHeight+uint64(i), sourceProfile, executionProfile, domain); err != nil {
+		if err := m.appendReplayRecord(&r, m.StartHeight+uint64(i), sourceProfile, executionProfile, domain); err != nil {
 			return BatchManifest{}, err
 		}
 	}
 	return m, nil
 }
 
-func packManifest(m BatchManifest, segments []byte, records [][]byte) (BatchManifest, []kzg4844.Blob, []common.Hash, error) {
-	stream, err := rawFrame(m, segments, records)
+func (m BatchManifest) checkReplayCommitments(derived BatchManifest) error {
+	if derived.AuthListCommitment != m.AuthListCommitment || derived.NetworkInstanceID != m.NetworkInstanceID ||
+		derived.StartHeight != m.StartHeight || derived.EndHeight != m.EndHeight ||
+		derived.ParentBlockID != m.ParentBlockID || derived.LastBlockID != m.LastBlockID ||
+		derived.ReplayCommitment != m.ReplayCommitment {
+		return errors.New("manifest differs from recovered history")
+	}
+	return nil
+}
+
+func packManifest(m BatchManifest, segments []byte) (BatchManifest, []kzg4844.Blob, []common.Hash, error) {
+	stream, err := frameProvenSegments(segments)
 	if err != nil {
 		return BatchManifest{}, nil, nil, err
 	}
@@ -229,8 +263,8 @@ func blobHashes(blobs []kzg4844.Blob, expected []common.Hash) ([]common.Hash, er
 	return hashes, nil
 }
 
-// appendRecord advances both commitments after validating the next canonical record.
-func (m *BatchManifest) appendRecord(r *protocol.Record, height uint64, sourceProfile, executionProfile common.Hash, domain protocol.BlockIDDomain) error {
+// appendReplayRecord advances both commitments after validating the next canonical record.
+func (m *BatchManifest) appendReplayRecord(r *protocol.ReplayRecord, height uint64, sourceProfile, executionProfile common.Hash, domain protocol.BlockIDDomain) error {
 	h := r.Header
 	if h.Height != height || h.ParentID != m.LastBlockID || h.NetworkID != m.NetworkInstanceID || r.Open.ProtocolProfile != sourceProfile {
 		return errors.New("discontinuous batch history or profile")
@@ -245,19 +279,18 @@ func (m *BatchManifest) appendRecord(r *protocol.Record, height uint64, sourcePr
 	if err != nil {
 		return err
 	}
-	inputs, err := r.ReplayInputs()
+	m.AuthListCommitment, err = r.AppendAuthHeight(m.AuthListCommitment, domain)
 	if err != nil {
 		return err
 	}
-	m.AuthListCommitment, err = appendAuthHeight(m.AuthListCommitment, &inputs, domain)
+	raw, err := protocol.MarshalSSZ(r)
 	if err != nil {
 		return err
 	}
-	raw, err := protocol.MarshalSSZ(&inputs)
-	if err != nil {
-		return err
+	if len(raw) > protocol.MaxRecordBytes {
+		return errors.New("replay inputs exceed record size limit")
 	}
-	recordHash := crypto.Keccak256Hash(recordDomain[:], binary.BigEndian.AppendUint64(nil, h.Height), binary.BigEndian.AppendUint32(nil, uint32(len(raw))), raw) // #nosec G115 -- DecodeRecord enforces MaxRecordBytes.
+	recordHash := crypto.Keccak256Hash(recordDomain[:], binary.BigEndian.AppendUint64(nil, h.Height), binary.BigEndian.AppendUint32(nil, uint32(len(raw))), raw) // #nosec G115 -- MaxRecordBytes bounds the record length.
 	m.ReplayCommitment = crypto.Keccak256Hash(stepDomain[:], m.ReplayCommitment[:], recordHash[:])
 	m.LastBlockID = common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root), domain))
 	return nil
@@ -268,7 +301,7 @@ type BlobMismatch int
 
 func (i BlobMismatch) Error() string { return fmt.Sprintf("blob %d differs from manifest", int(i)) }
 
-func validateReplayContext(r *protocol.Record) error {
+func validateReplayContext(r *protocol.ReplayRecord) error {
 	h := r.Header
 	if r.Open.Height != h.Height || r.Open.Instance != h.NetworkID || r.Open.Parent.BlockID != h.ParentID {
 		return errors.New("record context differs from batch header")
@@ -281,7 +314,7 @@ func validateReplayContext(r *protocol.Record) error {
 	if err != nil {
 		return err
 	}
-	body, err := r.Body.BodyRoot()
+	body, err := protocol.HashTreeRoot(&r.Body)
 	if err != nil {
 		return err
 	}
@@ -294,12 +327,12 @@ func validateReplayContext(r *protocol.Record) error {
 // ProfilesAt returns the approved source protocol and execution profiles at a height.
 type ProfilesAt func(height uint64) (protocolProfile, executionProfile common.Hash)
 
-func (schedule ProfilesAt) verify(r *protocol.Record) error {
+func (schedule ProfilesAt) verify(height uint64, open *protocol.Open) error {
 	if schedule == nil {
 		return nil
 	}
-	source, execution := schedule(r.Header.Height)
-	if r.Open.ProtocolProfile != source || r.Open.ExecutionProfile != execution {
+	source, execution := schedule(height)
+	if open.ProtocolProfile != source || open.ExecutionProfile != execution {
 		return errors.New("record differs from historical source profiles")
 	}
 	return nil
@@ -307,20 +340,20 @@ func (schedule ProfilesAt) verify(r *protocol.Record) error {
 
 // RecoverBatch validates all carrier positions and the complete replay history before
 // returning any records. The caller authenticates the expected Manifest and parent.
-func RecoverBatch(m BatchManifest, blobs []kzg4844.Blob, domain protocol.BlockIDDomain, schedule ...ProfilesAt) ([][]byte, error) {
+func RecoverBatch(m BatchManifest, blobs []kzg4844.Blob, domain protocol.BlockIDDomain, schedule ...ProfilesAt) ([]protocol.ReplayRecord, error) {
 	return recoverBatch(m, blobs, nil, domain, schedule)
 }
 
 // RecoverIndexedBatch verifies a detached Blob index and identifies which Blob
 // to replace when retrieved bytes disagree with the index.
-func RecoverIndexedBatch(m BatchManifest, blobs []kzg4844.Blob, expected []common.Hash, domain protocol.BlockIDDomain, schedule ...ProfilesAt) ([][]byte, error) {
+func RecoverIndexedBatch(m BatchManifest, blobs []kzg4844.Blob, expected []common.Hash, domain protocol.BlockIDDomain, schedule ...ProfilesAt) ([]protocol.ReplayRecord, error) {
 	if err := m.VerifyBlobHashes(expected); err != nil {
 		return nil, err
 	}
 	return recoverBatch(m, blobs, expected, domain, schedule)
 }
 
-func recoverBatch(m BatchManifest, blobs []kzg4844.Blob, expected []common.Hash, domain protocol.BlockIDDomain, schedule []ProfilesAt) ([][]byte, error) {
+func recoverBatch(m BatchManifest, blobs []kzg4844.Blob, expected []common.Hash, domain protocol.BlockIDDomain, schedule []ProfilesAt) ([]protocol.ReplayRecord, error) {
 	if m.DACodecVersion != DevelopmentCodecVersion || len(blobs) == 0 || len(blobs) != m.BlobCount() {
 		return nil, errors.New("invalid manifest extent or codec")
 	}
@@ -337,7 +370,7 @@ func recoverBatch(m BatchManifest, blobs []kzg4844.Blob, expected []common.Hash,
 	if err != nil {
 		return nil, err
 	}
-	records, err := recoverRawFrame(m, stream)
+	records, err := DecodeProvenReplay(stream)
 	if err != nil {
 		return nil, err
 	}
@@ -345,12 +378,8 @@ func recoverBatch(m BatchManifest, blobs []kzg4844.Blob, expected []common.Hash,
 	if len(schedule) > 0 {
 		profiles = schedule[0]
 	}
-	got, err := replayManifest(records, domain, profiles)
-	if err != nil {
+	if err := m.VerifyReplayCommitments(records, domain, profiles); err != nil {
 		return nil, err
-	}
-	if got.AuthListCommitment != m.AuthListCommitment || got.NetworkInstanceID != m.NetworkInstanceID || got.StartHeight != m.StartHeight || got.EndHeight != m.EndHeight || got.ParentBlockID != m.ParentBlockID || got.LastBlockID != m.LastBlockID || got.ReplayCommitment != m.ReplayCommitment {
-		return nil, errors.New("manifest differs from recovered history")
 	}
 	return records, nil
 }

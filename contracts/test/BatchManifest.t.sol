@@ -11,7 +11,6 @@ contract BatchManifestTest is Test {
         BatchManifest memory m = BatchManifest({
             networkInstanceId: vm.parseJsonBytes32(json, ".Manifest.networkInstanceId"),
             daCodecVersion: uint32(vm.parseJsonUint(json, ".Manifest.daCodecVersion")),
-            replayMode: uint8(vm.parseJsonUint(json, ".Manifest.replayMode")),
             authListCommitment: vm.parseJsonBytes32(json, ".Manifest.authListCommitment"),
             startHeight: uint64(vm.parseJsonUint(json, ".Manifest.startHeight")),
             endHeight: uint64(vm.parseJsonUint(json, ".Manifest.endHeight")),

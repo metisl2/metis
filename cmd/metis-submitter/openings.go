@@ -143,12 +143,21 @@ func rangeOpenings(a *da.Archive, p da.Prepared, instance common.Hash) ([]kzg484
 
 	return blobs, openings, nil
 }
-func rangeFacts(n *metisnode.Node, m da.BatchManifest, records [][]byte) ([]fact, error) {
+func rangeFacts(n *metisnode.Node, m da.BatchManifest, records []protocol.ReplayRecord) ([]fact, error) {
 	var facts []fact
-	for i, b := range records {
-		decoded, err := n.VerifyInstalledRecord(m.StartHeight+uint64(i), b)
+	for i := range records {
+		decoded := &records[i]
+		inputs, err := n.Records().InstalledReplay(m.StartHeight + uint64(i))
 		if err != nil {
 			return nil, err
+		}
+		expected, err := protocol.MarshalSSZ(&inputs)
+		if err != nil {
+			return nil, err
+		}
+		actual, err := protocol.MarshalSSZ(decoded)
+		if err != nil || !bytes.Equal(expected, actual) {
+			return nil, errors.Join(err, errors.New("replay inputs differ from installed history"))
 		}
 		input, err := n.SourceInput(decoded.Open.PublicationPlan)
 		if err != nil {

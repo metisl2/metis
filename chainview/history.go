@@ -17,16 +17,21 @@ type Records struct {
 	head         protocol.Head
 	image        *genesis.Image
 	historyBase  *protocol.Head
-	cl           ethdb.KeyValueReader
+	cl           recordStore
 	anchorRoot   common.Hash
 }
 
-func NewRecords(head protocol.Head, image *genesis.Image, base *protocol.Head, cl ethdb.KeyValueReader, anchorRoot common.Hash, headerByHash func(common.Hash) *types.Header) Records {
+type recordStore interface {
+	ethdb.KeyValueReader
+	ethdb.Iteratee
+}
+
+func NewRecords(head protocol.Head, image *genesis.Image, base *protocol.Head, cl recordStore, anchorRoot common.Hash, headerByHash func(common.Hash) *types.Header) Records {
 	return Records{headerByHash, head, image, base, cl, anchorRoot}
 }
 func (r Records) Head() protocol.Head { return r.head }
 
-// FirstRecord reports the first retained signed result, or zero for an empty range.
+// FirstRecord reports the first retained replay input, or zero for an empty range.
 func (n Records) FirstRecord() uint64 {
 	if n.head.H == 0 || n.historyBase != nil && n.head.H == n.historyBase.H {
 		return 0
@@ -37,12 +42,62 @@ func (n Records) FirstRecord() uint64 {
 	return 1
 }
 
-// InstalledRecord reads the retained canonical bytes for a published height.
+func (n Records) FirstSignedRecord() (uint64, error) {
+	first := n.FirstRecord()
+	if first == 0 {
+		return 0, nil
+	}
+	return storage.FirstSignedRecord(n.cl, first, n.head.H)
+}
+
+var ErrSignedRecordUnavailable = errors.New("original signed record unavailable")
+
+// InstalledRecord reads the original signed bytes for a published height.
 func (n Records) InstalledRecord(height uint64) ([]byte, error) {
 	if height == 0 || height > n.head.H || (n.historyBase != nil && height <= n.historyBase.H) {
 		return nil, errors.New("height outside installed history")
 	}
-	return n.cl.Get(storage.RecordKey(height))
+	raw, err := n.cl.Get(storage.RecordKey(height))
+	if err != nil {
+		hasReplay, check := n.cl.Has(storage.AuthenticatedReplayKey(height))
+		if check != nil {
+			return nil, check
+		}
+		if hasReplay {
+			return nil, ErrSignedRecordUnavailable
+		}
+	}
+	return raw, err
+}
+
+// InstalledReplay returns the canonical source inputs at a jointly installed height.
+func (n Records) InstalledReplay(height uint64) (protocol.ReplayRecord, error) {
+	if height == 0 || height > n.head.H || (n.historyBase != nil && height <= n.historyBase.H) {
+		return protocol.ReplayRecord{}, errors.New("height outside installed history")
+	}
+	key := storage.AuthenticatedReplayKey(height)
+	unsigned, err := n.cl.Has(key)
+	if err != nil {
+		return protocol.ReplayRecord{}, err
+	}
+	if unsigned {
+		raw, err := n.cl.Get(key)
+		if err != nil {
+			return protocol.ReplayRecord{}, err
+		}
+		var replay protocol.ReplayRecord
+		err = protocol.UnmarshalSSZ(&replay, raw)
+		return replay, err
+	}
+	raw, err := n.InstalledRecord(height)
+	if err != nil {
+		return protocol.ReplayRecord{}, err
+	}
+	record, err := protocol.DecodeRecord(raw)
+	if err != nil {
+		return protocol.ReplayRecord{}, err
+	}
+	return record.ReplayInputs()
 }
 
 func (n Records) SignedHeaderAt(height uint64) (protocol.SignedHeader, error) {
@@ -73,11 +128,11 @@ func (n Records) InstalledHeadAt(height uint64) (protocol.Head, error) {
 	if height == 0 {
 		return n.GenesisHead(), nil
 	}
-	signed, err := n.SignedHeaderAt(height)
+	replay, err := n.InstalledReplay(height)
 	if err != nil {
 		return protocol.Head{}, err
 	}
-	return n.HeadAt(signed.Header)
+	return n.HeadAt(replay.Header)
 }
 
 // BlockIDAt returns the committed identity used to reconcile overlapping histories.

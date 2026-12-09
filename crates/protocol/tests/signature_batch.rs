@@ -1,0 +1,178 @@
+use alloy_primitives::{B256, hex};
+use metis_protocol::{
+    BlockIDDomain, Hash, HeaderRoot, KeyRecord, derive_block_id,
+    normal::ReplayRecord,
+    signature_batch::{
+        SignatureAggregation, SignatureBatchVerifier, SignaturePublicValues, append_auth_height,
+        initial_auth_list_commitment,
+    },
+};
+use serde_json::Value;
+use std::process::Command;
+use tree_hash::TreeHash;
+
+fn bytes(value: &Value) -> Vec<u8> {
+    hex::decode(value.as_str().unwrap()).unwrap()
+}
+
+fn key(value: &Value) -> KeyRecord {
+    KeyRecord {
+        algorithm: value["Algorithm"].as_u64().unwrap().try_into().unwrap(),
+        public_key: ssz_types::VariableList::new(bytes(&value["Key"])).unwrap(),
+    }
+}
+
+#[test]
+fn signature_batch_and_aggregation() {
+    let vector: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/da/signature-public-values.json"
+    ))
+    .unwrap();
+    let raw = bytes(&vector["journal"]);
+    let expected = SignaturePublicValues::decode(&raw).unwrap();
+    assert_eq!(expected.encode().as_slice(), raw);
+    assert_eq!(
+        expected.context_id().0.as_slice(),
+        bytes(&vector["contextID"])
+    );
+    let mut trailing = raw.clone();
+    trailing.push(0);
+    assert!(SignaturePublicValues::decode(&trailing).is_err());
+    assert!(SignaturePublicValues::decode(&raw[..raw.len() - 1]).is_err());
+    let mut bad_range = expected;
+    bad_range.start_height = bad_range.end_height + 1;
+    assert!(SignaturePublicValues::decode(&bad_range.encode()).is_err());
+
+    let genesis: Value =
+        serde_json::from_str(include_str!("../../../spec/genesis/manifest.json")).unwrap();
+    let validator = key(&genesis["Validator"]);
+    let bidders: Vec<_> = genesis["Sequencers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(key)
+        .collect();
+    let profile: Value =
+        serde_json::from_str(include_str!("../../../genesis/profile.json")).unwrap();
+    let domain = BlockIDDomain(Hash(bytes(&profile["BlockIDDomain"]).try_into().unwrap()));
+    let history = Command::new("gzip")
+        .args([
+            "-dc",
+            "../../spec/testvectors/requests/TestMaximumRecoveryRecords.json.gz",
+        ])
+        .output()
+        .unwrap();
+    assert!(history.status.success());
+    let history: Value = serde_json::from_slice(&history.stdout).unwrap();
+    let steps = history["Steps"].as_array().unwrap();
+    let records: Vec<_> = steps
+        .iter()
+        .map(|step| ReplayRecord::decode_canonical(&bytes(&step["Record"])).unwrap())
+        .collect();
+    let roots: Vec<Vec<[u8; 32]>> = steps
+        .iter()
+        .map(|step| {
+            step["AuthStatementRoots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| bytes(v).try_into().unwrap())
+                .collect()
+        })
+        .collect();
+    let profile_id = expected.signature_profile_id;
+    assert!(SignatureBatchVerifier::new(expected, B256::ZERO, domain).is_err());
+    assert!(
+        SignatureBatchVerifier::new(expected, profile_id, domain)
+            .unwrap()
+            .finish()
+            .is_err()
+    );
+
+    let check_range = |start: usize, end: usize| {
+        let mut range = expected;
+        range.start_height = records[start].header.height;
+        range.end_height = records[end - 1].header.height;
+        range.parent_block_id = records[start].header.parent_id.into();
+        range.last_block_id = derive_block_id(
+            HeaderRoot(Hash(records[end - 1].header.tree_hash_root().0)),
+            domain,
+        )
+        .0
+        .0
+        .into();
+        let mut auth = initial_auth_list_commitment(
+            range.network_instance_id,
+            range.source_profile_id,
+            range.start_height,
+            range.end_height,
+            range.parent_block_id,
+        );
+        for (record, roots) in records[start..end].iter().zip(&roots[start..end]) {
+            auth = append_auth_height(auth, record.header.height, roots).unwrap();
+        }
+        range.auth_list_commitment = auth;
+        let mut verifier = SignatureBatchVerifier::new(range, profile_id, domain).unwrap();
+        for record in &records[start..end] {
+            let inputs = record.replay_inputs();
+            let bidder = &bidders[usize::try_from(record.winner.bid.sequencer_index - 1).unwrap()];
+            let mut keys = vec![bidder];
+            let mut signatures: Vec<&[u8]> = vec![&record.winner.signature];
+            if let Some(notice) = record.body.recovery.actual_recovery_notice() {
+                keys.push(&validator);
+                signatures.push(notice.original_height_validator_signature());
+            }
+            keys.push(&validator);
+            signatures.push(&record.signature);
+
+            let err = verifier
+                .push(&inputs, &keys[..keys.len() - 1], &signatures)
+                .unwrap_err();
+            assert_eq!(err.to_string(), "incomplete signature witness");
+            let mut wrong_keys = keys.clone();
+            wrong_keys.swap(0, keys.len() - 1);
+            let err = verifier
+                .push(&inputs, &wrong_keys, &signatures)
+                .unwrap_err();
+            assert_eq!(err.to_string(), "signature witness KeyID mismatch");
+            let mut corrupt = signatures[0].to_vec();
+            corrupt[0] ^= 1;
+            let mut wrong_signatures = signatures.clone();
+            wrong_signatures[0] = &corrupt;
+            let err = verifier
+                .push(&inputs, &keys, &wrong_signatures)
+                .unwrap_err();
+            assert_eq!(err.to_string(), "invalid native signature");
+            wrong_signatures = signatures.clone();
+            wrong_signatures.swap(0, signatures.len() - 1);
+            let err = verifier
+                .push(&inputs, &keys, &wrong_signatures)
+                .unwrap_err();
+            assert_eq!(err.to_string(), "invalid native signature");
+            verifier.push(&inputs, &keys, &signatures).unwrap();
+        }
+        verifier.finish().unwrap()
+    };
+
+    assert_eq!(check_range(0, records.len()), expected);
+    for split in [1, 3, 5] {
+        let first = check_range(0, split);
+        let last = check_range(split, records.len());
+        let mut aggregation = SignatureAggregation::new(expected).unwrap();
+        assert!(aggregation.push_child(last, &roots[split..]).is_err());
+        assert!(aggregation.push_child(first, &[]).is_err());
+        let mut replaced_roots = roots[..split].to_vec();
+        replaced_roots[0][0][0] ^= 1;
+        assert!(aggregation.push_child(first, &replaced_roots).is_err());
+        aggregation.push_child(first, &roots[..split]).unwrap();
+        assert!(aggregation.push_child(first, &roots[..split]).is_err());
+        let mut other = last;
+        other.signature_profile_id[0] ^= 1;
+        assert!(aggregation.push_child(other, &roots[split..]).is_err());
+        other = last;
+        other.parent_block_id[0] ^= 1;
+        assert!(aggregation.push_child(other, &roots[split..]).is_err());
+        aggregation.push_child(last, &roots[split..]).unwrap();
+        assert_eq!(aggregation.finish().unwrap(), expected);
+    }
+}

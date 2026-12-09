@@ -17,13 +17,27 @@ if "$node" "${export_args[@]}" "$run/incomplete.json" 2>"$run/missing-history.tx
   echo "Snapshot export accepted incomplete local history" >&2
   exit 1
 fi
-rg -Fxq 'Error: replay snapshot history to H2: pebble: not found' "$run/missing-history.txt"
+rg -Fxq 'Error: replay snapshot history to H2: restore height 1: pebble: not found' "$run/missing-history.txt"
 [[ ! -e "$run/incomplete.json" ]]
 go run ./cmd/metis-replay files --network "$work/source" --history "$work/history" --datadir "$run/archive" --resume --count 5 --expected-head "$work/head.json" > "$run/reference.json"
 "$node" "${export_args[@]}" "$run/snapshot.json"
 jq -n --arg dir "$run/full" --arg network "$work/source" \
   '{Dir:$dir,History:{Mode:"archive"},Network:$network,Listen:"/ip4/127.0.0.1/udp/0/quic-v1"}' > "$run/full.json"
 "$node" snapshot import "${trust[@]}" --config "$run/full.json" "$run/snapshot.json"
+# Start unsigned DA recovery at the exact accepted checkpoint.
+bash tools/da/replay-finalized.sh "$work" gloas "$run/da-recovered" --snapshot-datadir "$run/full" > "$run/da-recovered.json"
+jq -e --slurpfile expected "$work/head.json"   '.CommonHead==$expected[0] and .VerifiedThrough==$expected[0].H and .Gap==null' "$run/da-recovered.json" >/dev/null
+prepare_standalone_node "$node" "$run/da-recovered" "$work/source" archive > "$run/da-status.json"
+jq -e --slurpfile expected "$work/head.json" '.Head==$expected[0] and .Ranges.FirstRecord==3' "$run/da-status.json" >/dev/null
+
+# Re-export the authenticated snapshot using DA and historical source evidence alone.
+bash tools/da/replay-finalized.sh "$work" gloas "$run/unsigned" > "$run/unsigned-archive.json"
+prepare_standalone_node "$node" "$run/unsigned" "$work/source" full >/dev/null
+"$node" snapshot --dir "$run/unsigned" export "${trust[@]}" \
+  --registration "$dir/$checkpoint.registration.json" --evidence "$dir/$accepted.$checkpoint.evidence.json" \
+  "$run/unsigned-snapshot.json"
+cmp "$run/snapshot.json" "$run/unsigned-snapshot.json"
+
 # Start through the public node command before reopening the stores for replay.
 "$node" run --dir "$run/full" > "$run/full.log" 2>&1 &
 pid=$!

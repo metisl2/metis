@@ -1,6 +1,7 @@
 package rpc_test
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -82,6 +83,24 @@ func TestRecoveredSettlementRPC(t *testing.T) {
 	defer s.Stop()
 	client := rpc.DialInProc(s)
 	defer client.Close()
+	for h := uint64(1); h <= replayed.H; h++ {
+		want, err := producer.Records().InstalledReplay(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expected, err := protocol.MarshalSSZ(&want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got hexutil.Bytes
+		if err := client.CallContext(t.Context(), &got, "metis_getReplayRecord", hexutil.Uint64(h)); err != nil || !bytes.Equal(got, expected) {
+			t.Fatalf("unsigned replay RPC differs at H%d: %v", h, err)
+		}
+		if err := client.CallContext(t.Context(), &got, "metis_getSignedRecord", hexutil.Uint64(h)); err == nil {
+			t.Fatalf("signed record RPC fabricated a result at H%d", h)
+		}
+	}
+
 	var view metisrpc.SettlementHeads
 	if err = client.CallContext(t.Context(), &view, "metis_getSettlementHeads"); err != nil {
 		t.Fatal(err)

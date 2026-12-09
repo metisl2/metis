@@ -10,6 +10,14 @@ fn published_segment_and_pair_match_go_openings() -> anyhow::Result<()> {
         expected
     );
 
+    let mut suffixed = *blob;
+    let mut context = expected[..SEGMENT_CONTEXT_BYTES].to_vec();
+    let extent = u32::from_be_bytes(context[132..].try_into()?);
+    let offset = usize::try_from(extent)?;
+    suffixed[offset / 31 * 32 + offset % 31 + 1] = 1;
+    context[132..].copy_from_slice(&(extent + 1).to_be_bytes());
+    assert!(segment_public_values(&context, &suffixed).is_err());
+
     let bytes = include_bytes!("../../../spec/testvectors/da/pair/blob.bin");
     let expected = include_bytes!("../../../spec/testvectors/da/pair/public.bin");
     let (chunks, _) = bytes.as_chunks::<BLOB_BYTES>();
@@ -50,8 +58,8 @@ fn zstd_and_plain_record_share_replay_commitment() -> anyhow::Result<()> {
     use metis_protocol::normal::ReplayRecord;
     use ssz::{Decode, Encode};
     let signed = ReplayRecord::from_ssz_bytes(raw).unwrap();
-    let expanded_bytes =
-        4 + 1 + 32 + 1 + 2 * (4 + 3309) + 4 + signed.replay_inputs().ssz_bytes_len();
+    let unsigned = signed.replay_inputs().as_ssz_bytes();
+    let expanded_bytes = 4 + 4 + unsigned.len();
     let actual = m.bind_replay(
         hash("Batch"),
         hash("Settlement"),
@@ -59,7 +67,7 @@ fn zstd_and_plain_record_share_replay_commitment() -> anyhow::Result<()> {
         (&hashes, std::slice::from_ref(blob)),
         expanded_bytes,
         |record| {
-            assert_eq!(record.as_ssz_bytes(), raw);
+            assert_eq!(record.as_ssz_bytes(), unsigned);
             Ok(())
         },
     )?;
@@ -105,22 +113,9 @@ fn maximum_signed_record_matches_geth_openings() -> anyhow::Result<()> {
     let mut raw_bytes = 0;
     let mut merged_body = Vec::new();
     use ssz::{Decode, Encode};
-    let mut sidecar = vec![1u8];
-    sidecar.extend_from_slice(&manifest.authListCommitment.0);
     for step in history["Steps"].as_array().unwrap() {
         let record = hex::decode(step["Record"].as_str().unwrap().strip_prefix("0x").unwrap())?;
         let signed = metis_protocol::normal::ReplayRecord::from_ssz_bytes(&record).unwrap();
-        let notice = signed.body.recovery.actual_recovery_notice();
-        sidecar.push((2 + usize::from(notice.is_some())) as u8);
-        let mut append_signature = |raw: &[u8]| {
-            sidecar.extend_from_slice(&u32::try_from(raw.len()).unwrap().to_le_bytes());
-            sidecar.extend_from_slice(raw);
-        };
-        append_signature(&signed.winner.signature);
-        if let Some(n) = notice {
-            append_signature(n.original_height_validator_signature());
-        }
-        append_signature(&signed.signature);
         let record = signed.replay_inputs().as_ssz_bytes();
         let length = (record.len() + 4) as u64;
         stream.extend_from_slice(&0u16.to_le_bytes());
@@ -149,15 +144,8 @@ fn maximum_signed_record_matches_geth_openings() -> anyhow::Result<()> {
             })
             .collect()
     };
-    let frame = |segments: &[u8]| {
-        [
-            &(segments.len() as u32).to_le_bytes()[..],
-            segments,
-            &sidecar,
-        ]
-        .concat()
-    };
-    let expanded_bytes = 4 + sidecar.len() + raw_bytes;
+    let frame = |segments: &[u8]| [&(segments.len() as u32).to_le_bytes()[..], segments].concat();
+    let expanded_bytes = 4 + raw_bytes;
     let stream = frame(&stream);
     assert_eq!(
         stream.len(),
@@ -436,5 +424,60 @@ fn deferred_profiles_bind_five_signed_records() -> anyhow::Result<()> {
         assert_eq!(replay.finish()?, manifest.replayCommitment);
         parent = manifest.lastBlockId;
     }
+    Ok(())
+}
+
+#[test]
+fn proven_replay_stream_rejects_authentication_suffix_and_over_budget() -> anyhow::Result<()> {
+    use alloy_primitives::{B256, keccak256};
+    use alloy_sol_types::SolValue;
+    use metis_da_blob::manifest::{BatchManifest, ReplayAccumulator, visit_proven_stream};
+    use metis_protocol::{BlockIDDomain, Hash};
+    use serde_json::Value;
+
+    let vector: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/da/proven-stream.json"
+    ))?;
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/da/accepted-range.json"
+    ))?;
+    assert_eq!(vector["source"], "accepted-range.json");
+    let raw = hex::decode(fixture["stream"].as_str().unwrap())?;
+    let size = usize::try_from(vector["encodedBytes"].as_u64().unwrap())?;
+    let expanded = usize::try_from(vector["expandedBytes"].as_u64().unwrap())?;
+    let stream = &raw[..size];
+    let digest: B256 = serde_json::from_value(vector["streamKeccak256"].clone())?;
+    assert_eq!(keccak256(stream), digest);
+    let manifest =
+        BatchManifest::abi_decode_validate(&hex::decode(fixture["manifest"].as_str().unwrap())?)?;
+    let block_domain: B256 = serde_json::from_value(fixture["blockDomain"].clone())?;
+    let domain = BlockIDDomain(Hash(block_domain.0));
+    let mut replay = ReplayAccumulator::new(&manifest, domain)?;
+    let mut heights = Vec::new();
+    visit_proven_stream(stream, expanded, |record| {
+        replay.push_replay(&record)?;
+        heights.push(record.header.height);
+        Ok(())
+    })?;
+    assert_eq!(replay.finish()?, manifest.replayCommitment);
+    assert_eq!(heights, [1, 2]);
+    assert_eq!(
+        heights.len() as u64,
+        vector["recordCount"].as_u64().unwrap()
+    );
+
+    for invalid in [&stream[..stream.len() - 1], &[0; 4], &[]] {
+        assert!(visit_proven_stream(invalid, expanded, |_| Ok(())).is_err());
+    }
+    let mut extended = stream.to_vec();
+    extended.push(1);
+    let size = u32::try_from(extended.len() - 4)?;
+    extended[..4].copy_from_slice(&size.to_le_bytes());
+    assert!(visit_proven_stream(&extended, expanded, |_| Ok(())).is_err());
+    let err = visit_proven_stream(stream, expanded - 1, |_| {
+        panic!("visited over-budget segment")
+    })
+    .unwrap_err();
+    assert_eq!(err.to_string(), "batch raw byte budget exceeded");
     Ok(())
 }

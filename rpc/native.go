@@ -71,6 +71,15 @@ func (a *nativeAPI) GetSignedRecord(height hexutil.Uint64) (hexutil.Bytes, error
 	return node.InstalledRecord(uint64(height))
 }
 
+// GetReplayRecord returns the canonical unsigned inputs of an installed height.
+func (a *nativeAPI) GetReplayRecord(height hexutil.Uint64) (hexutil.Bytes, error) {
+	record, err := a.read().InstalledReplay(uint64(height))
+	if err != nil {
+		return nil, err
+	}
+	return protocol.MarshalSSZ(&record)
+}
+
 type Sequencer struct {
 	Head               protocol.Head  `json:"head"`
 	OperatorAlgorithm  uint16         `json:"operatorAlgorithm"`

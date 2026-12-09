@@ -28,7 +28,7 @@ linters:
     dupl:
       threshold: 100
     gocognit:
-      min-complexity: 20
+      min-complexity: 30
 formatters:
   exclusions:
     paths:

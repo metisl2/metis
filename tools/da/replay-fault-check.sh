@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise corrupt L1 evidence and restart inside the last accepted Batch.
+# Exercise corrupt L1 evidence and retry after a rejected replay workspace.
 set -euo pipefail
 work=$1
 name=${2:-gloas}
@@ -28,8 +28,11 @@ if "${replay[@]}" --history "$run/interrupted-history" > "$run/interrupted.json"
   echo "Replay accepted invalid history at H$through" >&2
   exit 1
 fi
-jq -e --argjson h "$through" '.VerifiedThrough==$h-1 and .Gap.Height==$h and .CommonHead.H==$h-1' "$run/interrupted.json" >/dev/null
-"${replay[@]}" --history "$work/history" --resume > "$run/resumed.json"
+jq -e --argjson h "$through" '.VerifiedThrough==0 and .Gap.Height==$h and .CommonHead.H==0' "$run/interrupted.json" >/dev/null
+test ! -e "$run/replay/genesis"
+mkdir "$run/facts"
+find "$work/history" -type f -name '*.history.json' -exec cp {} "$run/facts/" \;
+"${replay[@]}" --history "$run/facts" --resume > "$run/resumed.json"
 jq -e --slurpfile expected "$work/head.json" --argjson h "$through" '
   .CommonHead==$expected[0] and .VerifiedThrough==$h and .Gap==null
 ' "$run/resumed.json" >/dev/null

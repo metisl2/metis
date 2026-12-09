@@ -124,10 +124,8 @@ pub fn segment_public_values(context: &[u8], blob: &[u8; BLOB_BYTES]) -> Result<
             .ok_or_else(|| anyhow::anyhow!("missing segment extent"))?
             .try_into()?,
     ) as usize;
-    let segment = bound
-        .payload
-        .get(4..4 + n)
-        .ok_or_else(|| anyhow::anyhow!("invalid segment extent"))?;
+    let segment = &bound.payload[4..];
+    ensure!(n == segment.len() && n > 0, "invalid segment extent");
     let records = decode_segment(segment, CAPACITY)?;
     let mut public = context.to_vec();
     public.extend_from_slice(&bound.point);

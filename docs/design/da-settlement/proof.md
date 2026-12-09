@@ -81,12 +81,13 @@ OutboxCheckpoint authentication utilizes historical Outbox identities and the cu
 
 ### 9.2 Prove the connection relationship
 
-The State Guest derives the ordered authentication list from the parent role bindings at each height. On the Raw route it checks every original signature. On the Proven route the Signature Guest checks the signatures under the historical source Profile and the algorithms committed by the ordered KeyIDs, and aggregation verifies the approved program and the exact proof recovered by the DA Guest. Both routes connect the same complete STF, source range, replay accumulator and Ethereum history facts. A proof attached to a different payload, program, list or range fails verification.
+The State Guest derives the ordered authentication list from the parent role bindings at each height. The native consensus path verifies each original signature against its historical role key. In [Proven Replay](proven-replay.md#signature-journal-and-aggregation), the Signature Guest checks the native signatures off-chain. Aggregation verifies the approved signature program and matches its complete public context to the obligations independently derived by DA and State. The full STF, source range, replay accumulator and Ethereum history facts remain part of the final proof.
 
 | Logical Program | Results that must be calculated or verified |
 |---|---|
-| DA Guest | Complete BatchID/Manifest, all Blob summaries and evaluations, standardized decoding, ReplayCommitment, and OpeningDigest |
-| State Guest | STF for consecutive sub-intervals within the same Batch context, with preceding and subsequent A, StateAnchor, and actual historical fact commitments |
+| DA Guest | Complete BatchID/Manifest, all Blob summaries and evaluations, standardized decoding, ReplayCommitment, AuthListCommitment and OpeningDigest |
+| State Guest | STF for consecutive sub-intervals within the same Batch context, with preceding and subsequent A, StateAnchor, historically authorized signature obligations and actual historical fact commitments |
+| Signature Guest | Verify the full ordered list of native signatures and expose the complete signature journal. |
 | History Guest | Authenticate the complete historical dataset required for the Batch from a single authenticated finalized checkpoint. |
 | Aggregation Guest | Verify the approved subroutine ID/VK, public values, and all connection relationships. |
 | Accepted Finality Guest | Authentication is specifically accepted when it is recorded in the finalized state of real Ethereum, independent of the source Range Proof. |
@@ -121,7 +122,7 @@ The Host uses a persistent DAG scheduling mechanism (compatible with initial sta
 
 This repository maintains protocol types, deterministic native replay, Witness export, public input formats, and forward and reverse vectors. Independent Rust Prover implementations follow the commit references `metis-protocol`, `metis-execution-stf`, `metis-native-state`, `metis-da-fees`, and `metis-da-blob`, responsible for Guest and zkVM adaptation, generation and aggregation, key verification, and verifier production. During upgrades, this repository provides reversible inputs and expected roots. User transaction ranges start from independently authenticated `IntervalAnchor`, and public values and individual results can be recalculated using repository vectors. [Range Vector](../../../spec/testvectors/wallet-interval) / [Blob Vector](../../../spec/testvectors/da)
 
-Development verifiers accept fixed test pairs. The external delivery supplies reproducible DA, State, History and Aggregation Guests, child selection rules, ProgramID and VK, exact journal encoding, locked verification dependencies, and both the range and finality adapters with their audited runtime hashes. The range adapter must check the exact supplied public values, including the [production Settlement Profile](../contracts/settlement.md#72-production-profile-binding). The approved program must authenticate the identical H schedule and history route. Submit real positive and negative proofs on the target L1, including the maximum legal Batch, and record proof artifacts, Ethereum receipts and the independent finality evidence. [Release Plan](../../release.md#release-gates)
+Development verifiers accept fixed test pairs. The external delivery supplies reproducible Signature, DA, State, History and Aggregation Guests, child selection rules, ProgramID and VK, exact journal encoding, locked verification dependencies, and both the range and finality adapters with their audited runtime hashes. The range adapter must check the exact supplied public values, including the [production Settlement Profile](../contracts/settlement.md#72-production-profile-binding). The approved program must authenticate the identical H schedule and history route. Submit real positive and negative proofs on the target L1, including the maximum legal Batch, and record proof artifacts, Ethereum receipts and the independent finality evidence. [Release Plan](../../release.md#release-gates)
 
 ### 9.4 Prover Batch Admission and Speculative Proving
 

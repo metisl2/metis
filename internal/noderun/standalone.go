@@ -8,10 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/gofrs/flock"
 
+	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/storage"
@@ -164,17 +166,34 @@ func checkObserverDirectory(dir string, image *genesis.Image, allowInstalledGene
 	if err != nil {
 		return err
 	}
+	var generation string
+	if allowInstalledGenesis {
+		generation, err = storage.ReplayGeneration(dir)
+		if err != nil {
+			return err
+		}
+	}
 	for _, entry := range entries {
 		switch entry.Name() {
 		case storage.ObserverLockFile, peerKeyFile, observerSetupDir:
 			continue
+		case storage.ReplayConflictFile:
+			return consensus.ErrSafetyHalt
 		case "genesis":
 			if allowInstalledGenesis {
-				if err := image.Verify(dir); err != nil {
+				if generation == "" {
+					err = image.Verify(dir)
+				} else {
+					err = image.VerifyBase(dir)
+				}
+				if err != nil {
 					return fmt.Errorf("verify preinstalled Genesis: %w", err)
 				}
 				continue
 			}
+		}
+		if generation != "" && entry.IsDir() && strings.HasPrefix(entry.Name(), storage.ReplayGenerationPrefix) {
+			continue
 		}
 		return fmt.Errorf("cannot initialize node directory %q: found %s", dir, entry.Name())
 	}

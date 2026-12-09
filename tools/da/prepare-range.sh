@@ -20,10 +20,6 @@ if [[ $resume != true || ! -s "$work/$name.batch.json" ]]; then
   mv "$work/$name.batch.tmp" "$work/$name.batch.json"
 fi
 id=$(jq -ers 'if length == 1 then .[0].ID else error("range preparation requires exactly one sealed batch") end' "$work/$name.batch.json")
-if [[ $resume != true || ! -s "$work/$name.inputs.json" || ! -s "$work/$name.blobs" ]]; then
-  "$METIS_SUBMITTER_BIN" range-input "$id" --route "$route" "${common[@]}" --blobs "$work/$name.blobs" > "$work/$name.inputs.tmp"
-  mv "$work/$name.inputs.tmp" "$work/$name.inputs.json"
-fi
 : > "$work/$name.listen"
 "$METIS_SUBMITTER_BIN" serve --archive "$work/archive" --listen 127.0.0.1:0 > "$work/$name.listen" &
 server=$!
@@ -51,3 +47,11 @@ for ((i=0;i<count;i++)); do
   "${pub[@]}" --index "$i" --archive-config "$METIS_DA_ARCHIVE_CONFIG"
 done
 cleanup; server=
+
+
+# Export proof inputs after publication. A missing History Witness or proof
+# preparation failure leaves the frozen publication available for retry.
+if [[ $resume != true || ! -s "$work/$name.inputs.json" || ! -s "$work/$name.blobs" ]]; then
+  "$METIS_SUBMITTER_BIN" range-input "$id" --route "$route" "${common[@]}" --blobs "$work/$name.blobs" > "$work/$name.inputs.tmp"
+  mv "$work/$name.inputs.tmp" "$work/$name.inputs.json"
+fi

@@ -5,13 +5,15 @@ use alloy_sol_types::{SolValue, sol};
 use anyhow::{Result, anyhow, ensure};
 use metis_protocol::{
     BlockIDDomain, Hash, HeaderRoot, derive_block_id,
-    normal::{ReplayInputs, ReplayRecord, Signature},
+    normal::{ReplayInputs, ReplayRecord},
+    signature_batch::{append_auth_height, initial_auth_list_commitment},
 };
 use ssz::{Decode, Encode};
 use tree_hash::TreeHash;
 
 const DEVELOPMENT_CODEC_VERSION: u32 = 1;
-/// Maximum encoded or expanded Raw Replay batch size in bytes.
+const STREAM_EXTENT_BYTES: usize = 4;
+/// Maximum encoded or expanded batch size in bytes.
 pub const MAX_BATCH_BYTES: usize = 16 << 20;
 const MAX_SEGMENT_BYTES: usize = 4 << 20;
 
@@ -36,8 +38,6 @@ sol! {
         bytes32 networkInstanceId;
         /// Codec version for decoding the batch stream.
         uint32 daCodecVersion;
-        /// Authentication mode used by the replay stream.
-        uint8 replayMode;
         /// Commitment to the ordered historical signature obligations.
         bytes32 authListCommitment;
         /// First consensus height in the batch, inclusive.
@@ -78,10 +78,8 @@ impl BatchManifest {
         keccak256((keccak256(b"METIS_BATCH_V1"), self.clone()).abi_encode_params())
     }
 
-    /// Check the frozen manifest and stream the signed records recovered from its Raw payload.
-    /// The visitor checks each Open against the approved historical profile and authenticates
-    /// the stage signatures against the parent. Verify the returned (z,y) against the Ethereum
-    /// KZG commitments before using the result.
+    /// Bind the unsigned inputs and commitment to the expected Manifest. Verify
+    /// the returned (z,y) against the Ethereum KZG commitments before use.
     pub fn bind_replay(
         &self,
         expected_id: B256,
@@ -89,7 +87,7 @@ impl BatchManifest {
         block_domain: BlockIDDomain,
         carriers: (&[B256], &[[u8; BLOB_BYTES]]),
         max_raw_bytes: usize,
-        mut visit: impl FnMut(ReplayRecord) -> Result<()>,
+        mut visit: impl FnMut(ReplayInputs) -> Result<()>,
     ) -> Result<Vec<(B256, B256)>> {
         ensure!(
             self.id() == expected_id && self.daCodecVersion == DEVELOPMENT_CODEC_VERSION,
@@ -113,88 +111,72 @@ impl BatchManifest {
             openings.push((bound.point.into(), bound.claim.into()));
             stream.extend(bound.payload);
         }
-        ensure!(
-            stream.len() >= 37 && self.replayMode == 1,
-            "invalid raw batch frame"
-        );
-        let segment_size = u32::from_le_bytes(stream[..4].try_into()?) as usize;
-        let (mut segments, auth) = stream[4..]
-            .split_at_checked(segment_size)
-            .ok_or_else(|| anyhow!("bad segment extent"))?;
-        ensure!(
-            auth.len() >= 33
-                && auth[0] == self.replayMode
-                && auth[1..33] == self.authListCommitment.0,
-            "authentication envelope mismatch"
-        );
-        let mut budget = max_raw_bytes
-            .min(MAX_BATCH_BYTES)
-            .checked_sub(stream.len() - segment_size)
-            .ok_or_else(|| anyhow!("batch raw byte budget exceeded"))?;
-        let mut auth = &auth[33..];
-
-        while !segments.is_empty() {
-            let header = segments
-                .get(..22)
-                .ok_or_else(|| anyhow!("short segment header"))?;
-            let encoded = usize::try_from(u64::from_le_bytes(header[14..22].try_into()?))?;
-            let size = encoded
-                .checked_add(header.len())
-                .ok_or_else(|| anyhow!("segment size overflow"))?;
-            let (segment, tail) = segments
-                .split_at_checked(size)
-                .ok_or_else(|| anyhow!("short segment"))?;
-            let declared = usize::try_from(u64::from_le_bytes(header[6..14].try_into()?))?;
-            ensure!(declared <= budget, "batch raw byte budget exceeded");
-            let raw = decode_segment(segment, MAX_SEGMENT_BYTES)?;
-            budget -= raw.len();
-            let mut records = raw.as_slice();
-            // decode_segment has already checked every record extent and the segment count.
-            while !records.is_empty() {
-                let len = u32::from_le_bytes(records[..4].try_into()?);
-                let (bytes, rest) = records[4..].split_at(len as usize);
-                let inputs = ReplayInputs::from_ssz_bytes(bytes)
-                    .map_err(|e| anyhow!("invalid replay inputs: {e:?}"))?;
-                ensure!(inputs.as_ssz_bytes() == bytes, "noncanonical replay inputs");
-                let count = replay.push_inputs(&inputs, bytes)?;
-                let signatures = read_raw_signatures(&mut auth, count)?;
-                visit(inputs.with_signatures(&signatures)?)?;
-                records = rest;
-            }
-            segments = tail;
-        }
-        ensure!(auth.is_empty(), "trailing authentication data");
+        visit_proven_stream(&stream, max_raw_bytes, |inputs| {
+            replay.push_replay(&inputs)?;
+            visit(inputs)
+        })?;
         replay.finish()?;
         Ok(openings)
     }
 }
 
-fn read_raw_signatures(auth: &mut &[u8], expected: u8) -> Result<Vec<Signature>> {
+/// Visit canonical unsigned inputs. The caller must authenticate the carrier
+/// and use isolated state until the entire stream and its evidence pass.
+pub fn visit_proven_stream(
+    stream: &[u8],
+    max_expanded_bytes: usize,
+    mut visit: impl FnMut(ReplayInputs) -> Result<()>,
+) -> Result<()> {
     ensure!(
-        auth.first() == Some(&expected),
-        "signature count differs from source obligations"
+        (STREAM_EXTENT_BYTES + 1..=MAX_BATCH_BYTES).contains(&stream.len()),
+        "invalid Proven Replay stream extent"
     );
-    *auth = &auth[1..];
-    let mut signatures = Vec::with_capacity(usize::from(expected));
-    for _ in 0..expected {
-        let (length, bytes) = auth
-            .split_at_checked(4)
-            .ok_or_else(|| anyhow!("short raw signature length"))?;
-        let length = u32::from_le_bytes(length.try_into()?) as usize;
-        ensure!(
-            (1..=metis_protocol::MAX_NATIVE_SIGNATURE_BYTES).contains(&length),
-            "invalid raw signature length"
-        );
-        let (signature, remaining) = bytes
-            .split_at_checked(length)
-            .ok_or_else(|| anyhow!("short raw signature payload"))?;
-        signatures.push(
-            Signature::new(signature.to_vec())
-                .map_err(|_| anyhow!("signature exceeds envelope"))?,
-        );
-        *auth = remaining;
+    let size = u32::from_le_bytes(stream[..STREAM_EXTENT_BYTES].try_into()?) as usize;
+    ensure!(
+        size == stream.len() - STREAM_EXTENT_BYTES,
+        "invalid Proven Replay stream extent"
+    );
+    let budget = max_expanded_bytes
+        .min(MAX_BATCH_BYTES)
+        .checked_sub(STREAM_EXTENT_BYTES)
+        .ok_or_else(|| anyhow!("batch raw byte budget exceeded"))?;
+    visit_replay_segments(&stream[STREAM_EXTENT_BYTES..], budget, &mut visit)
+}
+
+fn visit_replay_segments(
+    mut segments: &[u8],
+    mut budget: usize,
+    mut visit: impl FnMut(ReplayInputs) -> Result<()>,
+) -> Result<()> {
+    while !segments.is_empty() {
+        let header = segments
+            .get(..22)
+            .ok_or_else(|| anyhow!("short segment header"))?;
+        let encoded = usize::try_from(u64::from_le_bytes(header[14..22].try_into()?))?;
+        let size = encoded
+            .checked_add(header.len())
+            .ok_or_else(|| anyhow!("segment size overflow"))?;
+        let (segment, tail) = segments
+            .split_at_checked(size)
+            .ok_or_else(|| anyhow!("short segment"))?;
+        let declared = usize::try_from(u64::from_le_bytes(header[6..14].try_into()?))?;
+        ensure!(declared <= budget, "batch raw byte budget exceeded");
+        let raw = decode_segment(segment, MAX_SEGMENT_BYTES)?;
+        budget -= raw.len();
+        let mut records = raw.as_slice();
+        // decode_segment has already checked every record extent and the segment count.
+        while !records.is_empty() {
+            let len = u32::from_le_bytes(records[..4].try_into()?);
+            let (bytes, rest) = records[4..].split_at(len as usize);
+            let inputs = ReplayInputs::from_ssz_bytes(bytes)
+                .map_err(|e| anyhow!("invalid replay inputs: {e:?}"))?;
+            ensure!(inputs.as_ssz_bytes() == bytes, "noncanonical replay inputs");
+            visit(inputs)?;
+            records = rest;
+        }
+        segments = tail;
     }
-    Ok(signatures)
+    Ok(())
 }
 
 /// Per-record state shared by carrier recovery and consumers of canonical replay bytes.
@@ -239,13 +221,22 @@ impl<'a> ReplayAccumulator<'a> {
     /// Advance only after encoding, height, profile and parent checks have succeeded.
     pub fn push(&mut self, bytes: &[u8]) -> Result<B256> {
         let r = ReplayRecord::decode_canonical(bytes)?;
-        let inputs = r.replay_inputs();
+        self.push_replay(&r.replay_inputs())
+    }
+
+    /// Advance the structural commitments over an unsigned input. Historical
+    /// role authorization and the STF are separate relations.
+    pub fn push_replay(&mut self, inputs: &ReplayInputs) -> Result<B256> {
         let raw = inputs.as_ssz_bytes();
-        self.push_inputs(&inputs, &raw)?;
+        ensure!(
+            raw.len() <= metis_protocol::normal::MAX_RECORD_BYTES,
+            "replay inputs exceed record size limit"
+        );
+        self.push_inputs(inputs, &raw)?;
         Ok(self.digest)
     }
 
-    fn push_inputs(&mut self, r: &ReplayInputs, inputs: &[u8]) -> Result<u8> {
+    fn push_inputs(&mut self, r: &ReplayInputs, inputs: &[u8]) -> Result<()> {
         r.verify_body_commitments()?;
         let h = &r.header;
         let height = self
@@ -280,25 +271,18 @@ impl<'a> ReplayAccumulator<'a> {
         step.update(self.digest);
         step.update(record.finalize());
         let roots = r.auth_roots(self.domain)?;
-        let count = u8::try_from(roots.len())?;
-        let mut auth = Keccak256::new();
         let initial_auth = if self.profiles.is_some() {
             self.auth
         } else {
-            let mut initial = Keccak256::new();
-            initial.update(keccak256(b"METIS_AUTH_LIST"));
-            initial.update(self.manifest.networkInstanceId);
-            initial.update(r.open.protocol_profile);
-            initial.update(self.manifest.startHeight.to_be_bytes());
-            initial.update(self.manifest.endHeight.to_be_bytes());
-            initial.update(self.manifest.parentBlockId);
-            initial.finalize()
+            initial_auth_list_commitment(
+                self.manifest.networkInstanceId,
+                r.open.protocol_profile.into(),
+                self.manifest.startHeight,
+                self.manifest.endHeight,
+                self.manifest.parentBlockId,
+            )
         };
-        auth.update(initial_auth);
-        auth.update(height.to_be_bytes());
-        auth.update([count]);
-        auth.update(roots.as_flattened());
-        self.auth = auth.finalize();
+        self.auth = append_auth_height(initial_auth, height, &roots)?;
         self.digest = step.finalize();
         self.profiles = Some(profiles);
         self.parent = B256::from(
@@ -308,7 +292,7 @@ impl<'a> ReplayAccumulator<'a> {
         );
         self.count += 1;
 
-        Ok(count)
+        Ok(())
     }
 
     pub fn finish(self) -> Result<B256> {
@@ -320,46 +304,5 @@ impl<'a> ReplayAccumulator<'a> {
             "batch replay commitment or terminal identity mismatch"
         );
         Ok(self.digest)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shared_raw_signature_wire() {
-        let v: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../spec/testvectors/native-signatures.json"
-        ))
-        .unwrap();
-        let v = &v["rawSignatures"];
-        let bytes = |item: &serde_json::Value| {
-            alloy_primitives::hex::decode(item.as_str().unwrap()).unwrap()
-        };
-        let mut raw = bytes(&v["framed"]);
-        let mut wire = raw.as_slice();
-        let got = read_raw_signatures(&mut wire, 2).unwrap();
-        assert!(wire.is_empty());
-        for (value, expected) in got.iter().zip(v["values"].as_array().unwrap()) {
-            assert_eq!(&value[..], bytes(expected));
-        }
-        for i in 0..raw.len() {
-            assert!(read_raw_signatures(&mut &raw[..i], 2).is_err());
-        }
-        for (obsolete, expected) in [(4, 2), (5, 3)] {
-            let mut old = raw.clone();
-            old[0] = obsolete;
-            assert_eq!(
-                read_raw_signatures(&mut old.as_slice(), expected)
-                    .unwrap_err()
-                    .to_string(),
-                "signature count differs from source obligations"
-            );
-        }
-        for bad in [0, metis_protocol::MAX_NATIVE_SIGNATURE_BYTES as u32 + 1] {
-            raw[1..5].copy_from_slice(&bad.to_le_bytes());
-            assert!(read_raw_signatures(&mut raw.as_slice(), 2).is_err());
-        }
     }
 }
