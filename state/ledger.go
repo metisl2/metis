@@ -179,7 +179,7 @@ func putValue[T any](tree *Tree, ns uint16, key []byte, value *T) error {
 func indexKey(i uint64) []byte { return binary.LittleEndian.AppendUint64(nil, i) }
 
 func (s *BidState) commitKey(key protocol.KeyRecord) (protocol.Hash, error) {
-	id := key.ID(s.Tree.network)
+	id := key.KeyID
 	root, err := nativeCodec.HashTreeRoot(&key)
 	if err != nil {
 		return id, err

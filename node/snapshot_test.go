@@ -14,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/consensus"
@@ -23,6 +24,7 @@ import (
 	"github.com/metisl2/metis/protocol"
 	metisrpc "github.com/metisl2/metis/rpc"
 	chainsnapshot "github.com/metisl2/metis/snapshot"
+	"github.com/metisl2/metis/state"
 	"github.com/metisl2/metis/storage"
 	"github.com/metisl2/metis/txpool"
 )
@@ -39,13 +41,14 @@ func TestNativeRoleKeyViews(t *testing.T) {
 	check := func(t *testing.T, keys map[uint64]protocol.KeyRecord) {
 		t.Helper()
 		for index, key := range map[uint64]protocol.KeyRecord{0: installed.ValidatorKey, 1: installed.Members[1].Key} {
-			original := key.Clone()
-			if !keys[index].Equal(original) {
+			if keys[index] != key {
 				t.Fatalf("role %d key differs from the installed state", index)
 			}
-			keys[index].PublicKey[0] ^= 1
-			if !key.Equal(original) {
-				t.Fatalf("modifying role %d key changed the installed state", index)
+			changed := keys[index]
+			changed.KeyID[0] ^= 1
+			keys[index] = changed
+			if keys[index] == key {
+				t.Fatalf("role %d test key did not change", index)
 			}
 		}
 	}
@@ -61,6 +64,62 @@ func TestNativeRoleKeyViews(t *testing.T) {
 	v.base = base
 	checkNative(base.Head)
 	check(t, round.RouteAuthority(false).Operators)
+}
+
+func TestSnapshotPublicKeyOpenings(t *testing.T) {
+	f := newRequestNodes(t, testgenesis.Approved(t))
+	admin, err := crypto.ToECDSA(common.LeftPadBytes([]byte{4}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	validator := validatorSigner(t, t.TempDir(), 7)
+	t.Cleanup(func() { _ = validator.Close() })
+	f.normal(f.tx(3, crypto.PubkeyToAddress(admin.PublicKey), 30000000, ""),
+		f.tx(4, f.n.frozen.Hub, 0, "appointValidator", f.other.Address(), f.keyID(validator.PublicKey())))
+	var snapshot chainsnapshot.Snapshot
+	snapshot.CaptureNative(*f.replica.native)
+	refs, err := snapshot.RegisteredKeys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ref := range refs {
+		raw, err := f.n.PublicKey(ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapshot.PublicKeys = append(snapshot.PublicKeys, chainsnapshot.PublicKeyOpening{Key: ref, PublicKey: raw})
+	}
+	key := validator.Key().Record(protocol.NetworkInstanceID(f.n.profile.Instance))
+	snapshot.PendingPublicKeys = []chainsnapshot.PublicKeyOpening{{Key: key, PublicKey: validator.PublicKey()}}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*chainsnapshot.Snapshot)
+	}{
+		{"missing registered key", func(s *chainsnapshot.Snapshot) { s.PublicKeys = s.PublicKeys[1:] }},
+		{"substituted pending key", func(s *chainsnapshot.Snapshot) { s.PendingPublicKeys[0].PublicKey = f.other.PublicKey() }},
+		{"unregistered pending key", func(s *chainsnapshot.Snapshot) { s.PendingPublicKeys[0].Key.KeyID[0] ^= 1 }},
+		{"duplicate pending key", func(s *chainsnapshot.Snapshot) {
+			s.PendingPublicKeys = append(s.PendingPublicKeys, s.PendingPublicKeys[0])
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := snapshot
+			bad.PendingPublicKeys = append([]chainsnapshot.PublicKeyOpening(nil), snapshot.PendingPublicKeys...)
+			tc.mutate(&bad)
+			if err := f.replica.restoreSnapshotPublicKeys(&bad, f.replica.Head().H); err == nil {
+				t.Fatal("accepted an invalid snapshot key opening")
+			}
+		})
+	}
+	if _, err := f.replica.PublicKey(key); !errors.Is(err, protocol.ErrPublicKeyUnavailable) {
+		t.Fatalf("rejected inputs produced a stored pending key: %v", err)
+	}
+	if err := f.replica.restoreSnapshotPublicKeys(&snapshot, f.replica.Head().H); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := f.replica.PublicKey(key); err != nil || !bytes.Equal(raw, validator.PublicKey()) || requestAt(t, f.replica.native, 1).Status != state.PendingKey {
+		t.Fatalf("accepted snapshot preimage did not preserve pending state: %v", err)
+	}
 }
 
 // The gate supplies two independently installed nodes. recovered obtained the

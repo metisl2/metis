@@ -1,6 +1,45 @@
 //! Historical Hub output shared by native and execution replay.
 use alloy_sol_types::{SolValue, sol, sol_data};
 use anyhow::{Result, ensure};
+use std::sync::LazyLock;
+
+static REQUEST_HUB_ADDRESS: LazyLock<[u8; 20]> = LazyLock::new(|| {
+    let profile: serde_json::Value =
+        serde_json::from_str(include_str!("../../../genesis/profile.json"))
+            .expect("embedded native profile");
+    let hub: alloy_primitives::Address =
+        serde_json::from_value(profile["SystemAddresses"]["L2RequestHub"].clone())
+            .expect("fixed RequestHub address");
+    hub.into_array()
+});
+
+pub(crate) fn request_hub_address() -> [u8; 20] {
+    *REQUEST_HUB_ADDRESS
+}
+
+pub(crate) fn request_id(network: [u8; 32], hub: [u8; 20], sequence: u64) -> [u8; 32] {
+    let mut hash = alloy_primitives::Keccak256::new();
+    hash.update(crate::payload::domain(b"METIS_HUB_REQUEST"));
+    hash.update(network);
+    hash.update(hub);
+    hash.update(sequence.to_le_bytes());
+    hash.finalize().0
+}
+
+pub(crate) fn request_pop_digest(
+    network: [u8; 32],
+    hub: [u8; 20],
+    sequence: u64,
+    key_id: [u8; 32],
+) -> [u8; 32] {
+    let mut hash = alloy_primitives::Keccak256::new();
+    hash.update(crate::payload::domain(b"METIS_OPERATOR_POP"));
+    hash.update(network);
+    hash.update(hub);
+    hash.update(sequence.to_le_bytes());
+    hash.update(key_id);
+    hash.finalize().0
+}
 pub const REQUEST_TYPE: u8 = 0x70;
 pub const KEY_REVEAL_TYPE: u8 = 0x72;
 pub const ITEM_BYTES: usize = 16 * 32;

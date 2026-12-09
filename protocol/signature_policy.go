@@ -57,7 +57,7 @@ func (p SignaturePolicy) Allows(algorithm uint16) bool {
 
 // Validate ensures unknown profiles and disabled or malformed public keys are
 // rejected before signing or admitting work.
-func (p SignaturePolicy) Validate(key KeyRecord) error {
+func (p SignaturePolicy) Validate(key SigningKey) error {
 	if !p.Known() {
 		return ErrUnknownSignatureProfile
 	}

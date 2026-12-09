@@ -53,9 +53,18 @@ metis-replay da --network "$SOURCE" --route "$ROUTE" --accepted-id "$ACCEPTED_ID
   --l1-evidence "$PUBLICATIONS" --history "$HISTORY" --datadir "$DESTINATION" --archive-config "$ARCHIVES"
 ```
 
-Keep the finalized publication evidence and History Witnesses with the published data. The second command reads the evidence from disk and fetches unsigned Blobs from the configured S3 archives. It restores the installed history without the native signature archive. Supply `--snapshot-datadir` to start from a closed snapshot node directory whose specific AcceptedID belongs to the same verified prefix. Use `--resume` to extend an existing offline replay workspace, including one with a signed prefix from `metis-replay import`. Finalized replay verifies the overlapping inputs before advancing the DA cursor. A failed invocation leaves the prior complete checkpoint available. An authenticated conflict persists a safety halt. The reported gap identifies the missing or invalid input. Start the recovered node with `metis-node run --dir "$DESTINATION" --network "$SOURCE"`. Query installed unsigned inputs with `metis_getReplayRecord`. `metis_getSignedRecord` requires an original signed record.
+Keep the finalized publication evidence and History Witnesses with the published data. The second command reads the evidence from disk and fetches unsigned Blobs from the configured S3 archives. It restores the finalized commitment state and EL history using the exact Accepted evidence and DA. The replay needs neither original PoP witnesses nor signer public keys. After restart, obtain any missing active public keys from the configured replicas before the node can participate in live consensus. Export a snapshot from an Archive with the complete authenticated public-key set. Supply `--snapshot-datadir` to start from a closed snapshot node directory whose specific AcceptedID belongs to the same verified prefix. Use `--resume` to extend an existing offline replay workspace, including one with a signed prefix from `metis-replay import`. Finalized replay verifies the overlapping inputs before advancing the DA cursor. A failed invocation leaves the prior complete checkpoint available. An authenticated conflict persists a safety halt. The reported gap identifies the missing or invalid input. Start the recovered node with `metis-node run --dir "$DESTINATION" --network "$SOURCE"`. Query installed unsigned inputs with `metis_getReplayRecord`. `metis_getSignedRecord` requires an original signed record.
 
 For an unsettled Batch, use `metis-replay import DIRECTORY --network SOURCE --datadir DESTINATION --records SIGNED_ARCHIVE --history HISTORY`. Independently retained `H.ssz` files supply the original signatures. The importer matches their unsigned inputs to the carrier, verifies the full native transition and installs the Batch together. Missing signatures return `SIGNATURE_AUTH_PENDING`. Use `metis-replay files` to recheck a numbered signed archive with its execution and history witnesses.
+
+## Verify a nonfinal Accepted range
+
+```sh
+metis-replay da-safe --network "$SOURCE" --route "$ROUTE" --references "$REFERENCES" \
+  --accepted-id "$ACCEPTED_ID" --through "$H" --history "$HISTORY" --archive-config "$ARCHIVES"
+```
+
+The command verifies the selected acceptance in the common Safe view of the configured CL/EL references and replays its unsigned DA in temporary storage. The independent EL reference supplies the historical state proofs, transactions and receipts. On success, `SafeView`, `TargetAcceptedID` and `ProvisionalHead` identify the verified Ethereum block, acceptance and Metis head at that observation. A reorganization or failed Safe confirmation during replay discards the result. The command removes its temporary state when it finishes. Use finalized replay for a durable node directory.
 
 ## Development replay before acceptance
 

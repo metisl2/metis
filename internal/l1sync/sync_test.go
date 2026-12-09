@@ -131,39 +131,49 @@ func TestSettlementCommonSafeView(t *testing.T) {
 	right := testL1Pair{chain: []*types.Header{genesis, one, two, rightTip}, fork: leftTip, version: "gloas", beaconHash: rightTip.Hash(), beaconSlot: 17}
 	a, el0 := left.endpoints(t)
 	b, el1 := right.endpoints(t)
-	s := Sync{primary: a, independent: b, authority: l1source.Authority{Genesis: genesis.Hash(), GloasEpoch: 2, Preset: l1source.Minimal}}
-	s.authority.BeaconGenesis.Time, s.authority.BeaconGenesis.Validators = 10, common.Hash{42}
+	authority := l1source.Authority{Genesis: genesis.Hash(), GloasEpoch: 2, Preset: l1source.Minimal}
+	p, q := settlementReference{a, el0}, settlementReference{b, el1}
+	authority.BeaconGenesis.Time, authority.BeaconGenesis.Validators = 10, common.Hash{42}
 	finalized := l1source.Anchor{Number: 1, Execution: one.Hash()}
-	got, err := s.safeHead(t.Context(), el0, el1, finalized)
+	got, err := commonSafeHead(t.Context(), authority, finalized, p, q)
 	if err != nil || got.Hash() != two.Hash() {
 		t.Fatalf("shared Safe must stop at the last common execution block: %v, %v", got, err)
 	}
 	if confirmed, err := continuesView(t.Context(), point(leftTip), point(two), el0, el1); err != nil || confirmed {
 		t.Fatalf("orphaned Safe survived a view reduction: %v, %v", confirmed, err)
 	}
+	if err := confirmSafeView(t.Context(), authority, finalized, p, q, point(two)); err != nil {
+		t.Fatalf("shared prefix lost confirmation: %v", err)
+	}
+	left.mu.Lock()
+	left.chain[3], left.beaconHash = rightTip, rightTip.Hash()
+	left.mu.Unlock()
+	if err := confirmSafeView(t.Context(), authority, finalized, p, q, point(leftTip)); !errors.Is(err, l1source.ErrReferencePending) || !strings.Contains(err.Error(), "Safe view changed") {
+		t.Fatalf("replaced Safe at the same height remained confirmed: %v", err)
+	}
 	right.mu.Lock()
 	right.optimistic = true
 	right.mu.Unlock()
-	if _, err := s.safeHead(t.Context(), el0, el1, finalized); !errors.Is(err, l1source.ErrReferencePending) || !strings.Contains(err.Error(), "justified view") {
+	if _, err := commonSafeHead(t.Context(), authority, finalized, p, q); !errors.Is(err, l1source.ErrReferencePending) || !strings.Contains(err.Error(), "justified view") {
 		t.Fatalf("optimistic Safe: %v", err)
 	}
 	right.mu.Lock()
 	right.optimistic = false
 	right.beaconHash = leftTip.Hash()
 	right.mu.Unlock()
-	if _, err := s.safeHead(t.Context(), el0, el1, finalized); !errors.Is(err, l1source.ErrReferencePending) || !strings.Contains(err.Error(), "CL and EL settlement heads differ") {
+	if _, err := commonSafeHead(t.Context(), authority, finalized, p, q); !errors.Is(err, l1source.ErrReferencePending) || !strings.Contains(err.Error(), "CL and EL settlement heads differ") {
 		t.Fatalf("inconsistent CL/EL pair: %v", err)
 	}
 	right.mu.Lock()
 	right.beaconHash = rightTip.Hash()
 	right.mu.Unlock()
 	finalized.Execution = common.Hash{77}
-	if _, err := s.safeHead(t.Context(), el0, el1, finalized); !errors.Is(err, l1source.ErrReferencePending) || !strings.Contains(err.Error(), "authenticated finality") {
+	if _, err := commonSafeHead(t.Context(), authority, finalized, p, q); !errors.Is(err, l1source.ErrReferencePending) || !strings.Contains(err.Error(), "authenticated finality") {
 		t.Fatalf("Safe outside authenticated finality: %v", err)
 	}
 	finalized.Execution = one.Hash()
-	s.authority.Genesis = common.Hash{1}
-	if _, err := s.safeHead(t.Context(), el0, el1, finalized); err == nil || !strings.Contains(err.Error(), "wrong Ethereum CL/EL settlement genesis") {
+	authority.Genesis = common.Hash{1}
+	if _, err := commonSafeHead(t.Context(), authority, finalized, p, q); err == nil || !strings.Contains(err.Error(), "wrong Ethereum CL/EL settlement genesis") {
 		t.Fatalf("wrong Ethereum chain: %v", err)
 	}
 }

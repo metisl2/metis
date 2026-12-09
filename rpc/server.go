@@ -47,6 +47,7 @@ type InstalledView interface {
 	PublishedAnchorAt(uint64, common.Hash) (*protocol.SourcePublication, error)
 	LedgerStateAt(context.Context, uint64) (protocol.Head, state.BidState, error)
 	NativeStateAt(uint64) (protocol.Head, state.BidState, error)
+	PublicKey(protocol.KeyRecord) ([]byte, error)
 }
 type Clock interface{ Now() uint64 }
 

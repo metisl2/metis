@@ -110,6 +110,7 @@ func (round Round) VerifyWitness(ctx context.Context, r *protocol.Record, encode
 	defer func() { _ = trie.Close() }()
 	db := elstate.NewDatabase(trie, elstate.NewCodeDB(disk))
 	round.Native = &s
+	round.PublicKey = nil // The portable record supplies its own signer-key openings.
 	round.Chain = headers(disk)
 	round.OpenCandidateState = func(root common.Hash) (*elstate.StateDB, error) { return elstate.New(root, db) }
 	round.CollectWitness = false

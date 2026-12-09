@@ -7,76 +7,107 @@ use crate::hub::{HubRequest, kind};
 
 use std::collections::BTreeSet;
 
-use crate::normal::KeyReveal;
 use alloy_sol_types::SolValue;
 
-impl KeyReveal {
-    fn authenticated_key(
-        &self,
-        network: [u8; 32],
-        r: &HubRequest,
-        hub: [u8; 20],
-        policy: &crate::SignaturePolicy,
-    ) -> Option<crate::KeyRecord> {
-        let key_id = crate::consensus_key_id(network, self.algorithm, &self.public_key);
-        if r.keyID.0 != key_id {
-            return None;
-        }
-        let key = crate::KeyRecord {
-            algorithm: self.algorithm,
-            public_key: self.public_key.clone(),
-        };
-        let digest = crate::keccak256(
-            &[
-                &crate::payload::domain(b"METIS_OPERATOR_POP")[..],
-                &r.instance.0,
-                &hub,
-                &r.sequence.to_le_bytes(),
-                &key_id,
-            ]
-            .concat(),
-        );
-        policy.verify(&key, &digest.0, &self.proof).then_some(key)
-    }
-}
+use crate::key_reveal::{
+    KeyRevealCommitment, KeyRevealFaultLocator, KeyRevealFaultStage, KeyRevealOutcome,
+    KeyRevealSidecar,
+};
+
+type ResolvedKeyReveals =
+    std::result::Result<Vec<(HubRequest, crate::KeyRecord)>, KeyRevealFaultLocator>;
 
 impl NativeParent<'_> {
-    /// None is an objective candidate fault. A failed parent opening propagates as Err.
+    /// Parent authentication failures propagate separately from a witnessed candidate fault.
     pub(super) fn resolve_key_reveals(
         &self,
-        reveals: &[KeyReveal],
+        reveals: &[KeyRevealCommitment],
+        witnesses: Option<&[KeyRevealSidecar]>,
+        claimed: Option<&KeyRevealFaultLocator>,
         hub: [u8; 20],
         policy: &crate::SignaturePolicy,
-    ) -> Result<Option<Vec<(HubRequest, crate::KeyRecord)>>> {
+    ) -> Result<ResolvedKeyReveals> {
         let mut resolved = Vec::with_capacity(reveals.len());
         let mut previous = 0;
-        for reveal in reveals {
-            if reveal.sequence <= previous || reveal.sequence > self.config.consumed {
-                return Ok(None);
+        for (index, reveal) in reveals.iter().enumerate() {
+            let index = u8::try_from(index)?;
+            let fault = |stage: KeyRevealFaultStage| {
+                Ok(Err(KeyRevealFaultLocator {
+                    index,
+                    stage: stage as u8,
+                }))
+            };
+            if reveal.sequence <= previous {
+                return fault(KeyRevealFaultStage::Sequence);
+            }
+            if reveal.sequence > self.config.consumed {
+                return fault(KeyRevealFaultStage::Cursor);
             }
             previous = reveal.sequence;
             let rec: Record = self.item(ledger::REQUEST, reveal.sequence)?;
             if rec.status != PENDING_KEY {
-                return Ok(None);
+                return fault(KeyRevealFaultStage::Status);
             }
             let encoded: [u8; crate::hub::ITEM_BYTES] =
                 self.item(namespace::PENDING_KEY, reveal.sequence)?;
-            let r = HubRequest::abi_decode_validate(&encoded)?;
+            let request = HubRequest::abi_decode_validate(&encoded)?;
             ensure!(
-                r.sequence == reveal.sequence
-                    && r.instance.0 == self.network.0.0
+                request.sequence == reveal.sequence
+                    && request.instance.0 == self.network.0.0
                     && matches!(
-                        r.kind,
+                        request.kind,
                         kind::APPOINT_VALIDATOR | kind::SET_SEQUENCER_KEY | kind::CREATE_SEQUENCER
                     ),
                 "invalid authenticated pending request"
             );
-            let Some(key) = reveal.authenticated_key(self.network.0.0, &r, hub, policy) else {
-                return Ok(None);
+            if request.keyID.0 != reveal.key_id {
+                return fault(KeyRevealFaultStage::KeyId);
+            }
+            if !policy.allows(reveal.algorithm) {
+                return fault(KeyRevealFaultStage::Algorithm);
+            }
+            let digest = crate::hub::request_pop_digest(
+                request.instance.0,
+                hub,
+                request.sequence,
+                reveal.key_id,
+            );
+            let outcome = if let Some(witnesses) = witnesses {
+                policy.verify_key_reveal_witness(
+                    self.network.0.0,
+                    reveal,
+                    &digest,
+                    witnesses.get(usize::from(index)),
+                )?
+            } else {
+                // The unsigned State relation is conditional on the Signature
+                // journal authenticating these ordered outcomes.
+                match claimed
+                    .filter(|fault| fault.index == index)
+                    .map(|fault| fault.stage)
+                {
+                    Some(stage) if stage == KeyRevealFaultStage::PublicKey as u8 => {
+                        KeyRevealOutcome::InvalidPublicKey
+                    }
+                    Some(stage) if stage == KeyRevealFaultStage::PoP as u8 => {
+                        KeyRevealOutcome::InvalidPoP
+                    }
+                    _ => KeyRevealOutcome::Valid,
+                }
             };
-            resolved.push((r, key));
+            match outcome {
+                KeyRevealOutcome::InvalidPublicKey => return fault(KeyRevealFaultStage::PublicKey),
+                KeyRevealOutcome::InvalidPoP => return fault(KeyRevealFaultStage::PoP),
+                KeyRevealOutcome::Valid => resolved.push((
+                    request,
+                    crate::KeyRecord {
+                        algorithm: reveal.algorithm,
+                        key_id: reveal.key_id,
+                    },
+                )),
+            }
         }
-        Ok(Some(resolved))
+        Ok(Ok(resolved))
     }
 
     pub(super) fn consume(
@@ -111,16 +142,7 @@ impl NativeParent<'_> {
             } else {
                 self.delete(namespace::PENDING_KEY, r.sequence)?;
             }
-            let id = crate::keccak256(
-                &[
-                    &crate::payload::domain(b"METIS_HUB_REQUEST")[..],
-                    &r.instance.0,
-                    &hub,
-                    &r.sequence.to_le_bytes(),
-                ]
-                .concat(),
-            )
-            .0;
+            let id = crate::hub::request_id(r.instance.0, hub, r.sequence);
             let mut rec = Record {
                 id,
                 sequence: r.sequence,
@@ -148,9 +170,8 @@ impl NativeParent<'_> {
                     && !transferred.contains(&r.entity)
             });
             let key = key.or_else(|| {
-                (r.kind == kind::APPOINT_VALIDATOR
-                    && r.keyID.0 == self.config.validator.id(self.network.0.0))
-                .then(|| self.config.validator.clone())
+                (r.kind == kind::APPOINT_VALIDATOR && r.keyID.0 == self.config.validator.key_id)
+                    .then(|| self.config.validator.clone())
             });
             if key.is_none()
                 && matches!(
@@ -262,7 +283,10 @@ impl NativeParent<'_> {
                         && !r.beneficiary.is_zero()
                         && self.config.custody.bond.checked_add(r.amount).is_some()
                         && let Some(key) = key.as_ref()
-                        && !self.members.iter().any(|m| &m.identity.key == key)
+                        && !self
+                            .members
+                            .iter()
+                            .any(|m| m.identity.key.key_id == key.key_id)
                     {
                         let mut m = Member {
                             discipline: Discipline::default(),
@@ -297,7 +321,7 @@ impl NativeParent<'_> {
                                     .members
                                     .iter()
                                     .enumerate()
-                                    .any(|(i, m)| i != k && &m.identity.key == *key)
+                                    .any(|(i, m)| i != k && m.identity.key.key_id == key.key_id)
                             })
                         } else {
                             None

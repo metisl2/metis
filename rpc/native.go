@@ -110,7 +110,11 @@ func (a *nativeAPI) GetSequencer(index hexutil.Uint64, height *hexutil.Uint64) (
 	if !ok {
 		return nil, nil
 	}
-	return &Sequencer{Head: head, OperatorAlgorithm: m.Key.Algorithm, Operator: m.Key.PublicKey, Owner: common.Address(m.Owner), Beneficiary: common.Address(m.Beneficiary), Nominee: common.Address(m.Nominee), NominationSequence: hexutil.Uint64(m.RequestSequence), CreatedAt: hexutil.Uint64(m.CreationHeight), ActiveGwei: hexutil.Uint64(m.ActiveGwei), PendingGwei: hexutil.Uint64(m.PendingGwei), JailUntil: hexutil.Uint64(m.JailUntil), EverQualified: m.EverQualified, Permission: m.Permission, SlashRestricted: m.SlashRestricted, Exiting: m.Exiting, Exited: m.Exited}, nil
+	key, err := node.PublicKey(m.Key)
+	if err != nil {
+		return nil, err
+	}
+	return &Sequencer{Head: head, OperatorAlgorithm: m.Key.Algorithm, Operator: key, Owner: common.Address(m.Owner), Beneficiary: common.Address(m.Beneficiary), Nominee: common.Address(m.Nominee), NominationSequence: hexutil.Uint64(m.RequestSequence), CreatedAt: hexutil.Uint64(m.CreationHeight), ActiveGwei: hexutil.Uint64(m.ActiveGwei), PendingGwei: hexutil.Uint64(m.PendingGwei), JailUntil: hexutil.Uint64(m.JailUntil), EverQualified: m.EverQualified, Permission: m.Permission, SlashRestricted: m.SlashRestricted, Exiting: m.Exiting, Exited: m.Exited}, nil
 }
 
 type Custody struct {
@@ -226,7 +230,11 @@ func (a *nativeAPI) GetNativeConfig(height *hexutil.Uint64) (*NativeConfig, erro
 	if err != nil {
 		return nil, err
 	}
-	return &NativeConfig{Head: head, ValidatorAlgorithm: native.ValidatorKey.Algorithm, ValidatorOperator: native.ValidatorKey.PublicKey, ValidatorBeneficiary: common.Address(native.Validator),
+	key, err := node.PublicKey(native.ValidatorKey)
+	if err != nil {
+		return nil, err
+	}
+	return &NativeConfig{Head: head, ValidatorAlgorithm: native.ValidatorKey.Algorithm, ValidatorOperator: key, ValidatorBeneficiary: common.Address(native.Validator),
 		MemberCount: hexutil.Uint64(len(native.Members)), MinBondGwei: hexutil.Uint64(native.MinBond), MaxBidGwei: hexutil.Uint64(native.MaxBid),
 		FixedRewardGwei: hexutil.Uint64(native.FixedReward), SlashGwei: hexutil.Uint64(native.SlashGwei), JailSeconds: hexutil.Uint64(native.JailSeconds), MaturityDelaySeconds: hexutil.Uint64(native.Delay)}, nil
 }

@@ -88,7 +88,7 @@ func (n *Auction) proposal(ctx context.Context, clock Clock, offer Offer, r *pro
 		return entry, entry.Bid.SequencerIndex == offer.Index, err
 	}
 	member, ok := n.Native.Members[offer.Index]
-	if !ok || offer.Signer == nil || !offer.Signer.Key().Equal(member.Key) {
+	if !ok || offer.Signer == nil || offer.Signer.Key().Record(protocol.NetworkInstanceID(r.Open.Instance)) != member.Key {
 		return protocol.SignedBid{}, false, errors.New("wrong sequencer signer")
 	}
 	eligible := member.JailUntil <= r.Open.OpenTime && n.Native.ValidateBid(offer.Index, offer.Input.BidGwei) == nil
@@ -96,7 +96,7 @@ func (n *Auction) proposal(ctx context.Context, clock Clock, offer Offer, r *pro
 		return protocol.SignedBid{}, false, nil
 	}
 	trial := protocol.AuctionRecord{Open: r.Open, OpenSignature: r.OpenSignature}
-	if err := n.SignBid(ctx, clock, offer.Signer, &trial, offer.Index, offer.Input); err != nil {
+	if err := n.SignBid(ctx, clock, offer.Signer, &trial, offer.Index, offer.Input, offer.KeyRevealWitnesses...); err != nil {
 		return protocol.SignedBid{}, false, err
 	}
 	return trial.Winner, true, nil

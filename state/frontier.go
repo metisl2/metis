@@ -13,7 +13,7 @@ import (
 // members, fits within this native-leaf budget.
 const MaxFrontierLeaves = 4096
 
-// The largest opened value is a KeyRecord with its SSZ offset.
+// Bound the encoded native leaf data, including the Hub request opening.
 const MaxOpenedValueBytes = 2 + 4 + protocol.MaxKeyPublicBytes
 
 // Frontier opens exactly the leaves read or replaced by a transition. Opaque

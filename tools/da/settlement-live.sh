@@ -70,5 +70,5 @@ if [[ ${1:-} == capacity ]]; then
 fi
 METIS_L1_SOURCES="$PWD/$work/sources.json" METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_MIXED_HISTORY="$PWD/$work/history" go test -count=1 -run '^TestMixedHistory$' ./node
 go run ./cmd/metis-replay files --network "$work/source" --datadir "$work/producer" --history "$work/history" --count 5 > "$work/head.json"
-bash tools/da/settlement-ranges.sh "$work"
+bash tools/da/settlement-ranges.sh "$work" "${1:-}"
 if [[ ${1:-} == snapshot ]]; then bash tools/da/snapshot-check.sh "$work"; fi

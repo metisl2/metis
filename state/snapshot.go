@@ -18,6 +18,10 @@ type LedgerLeaf struct {
 }
 
 func (t *Tree) LedgerLeaves() []LedgerLeaf {
+	return t.ledgerLeaves(0)
+}
+
+func (t *Tree) ledgerLeaves(namespace uint16) []LedgerLeaf {
 	var rows []LedgerLeaf
 	var walk func(*node, digest, int)
 	walk = func(n *node, path digest, d int) {
@@ -25,7 +29,7 @@ func (t *Tree) LedgerLeaves() []LedgerLeaf {
 			return
 		}
 		if d == depth {
-			if n.namespace != 0 {
+			if n.namespace != 0 && (namespace == 0 || n.namespace == namespace) {
 				var data []byte
 				if n.value != nil {
 					data = n.value.bytes()
@@ -42,6 +46,19 @@ func (t *Tree) LedgerLeaves() []LedgerLeaf {
 	}
 	walk(t.root, digest{}, 0)
 	return rows
+}
+
+// RegisteredKeyRecords returns the commitments retained for historical roles.
+func (s *BidState) RegisteredKeyRecords() ([]protocol.KeyRecord, error) {
+	var keys []protocol.KeyRecord
+	for _, row := range s.Tree.ledgerLeaves(KeyRecordNamespace) {
+		var key protocol.KeyRecord
+		if err := protocol.UnmarshalSSZ(&key, row.Data); err != nil {
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	return keys, nil
 }
 
 func ledgerValueRoot[T any](data []byte) (digest, error) {

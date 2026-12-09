@@ -1,8 +1,10 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
@@ -200,6 +202,9 @@ func (n *Node) installSnapshot(s *chainsnapshot.Snapshot, trust chainsnapshot.Tr
 	if err != nil {
 		return err
 	}
+	if err := n.restoreSnapshotPublicKeys(s, h.H); err != nil {
+		return err
+	}
 	data, err := json.Marshal(durableSnapshot{s.Base, trust})
 	if err != nil {
 		return err
@@ -226,6 +231,46 @@ func (n *Node) installSnapshot(s *chainsnapshot.Snapshot, trust chainsnapshot.Tr
 	n.publishInstalledView()
 	if n.afterSync != nil {
 		n.afterSync("published")
+	}
+	return nil
+}
+
+// Complete the off-chain key store before publishing a snapshot's CommonHead.
+func (n *Node) restoreSnapshotPublicKeys(s *chainsnapshot.Snapshot, height uint64) error {
+	network := protocol.NetworkInstanceID(n.profile.Instance)
+	keys := storage.NewPublicKeyStore(n.cl, network)
+	expected, err := s.RegisteredKeys()
+	if err != nil {
+		return err
+	}
+	if len(expected) != len(s.PublicKeys) {
+		return errors.New("incomplete snapshot public keys")
+	}
+	pending, err := s.PendingKeyIDs()
+	if err != nil {
+		return err
+	}
+	for i, opening := range s.PublicKeys {
+		if opening.Key != expected[i] {
+			return errors.New("snapshot public key differs from authenticated ledger")
+		}
+		delete(pending, opening.Key.KeyID)
+	}
+	profile, _ := n.image.ProfilesAt(height + 1)
+	policy := protocol.SignaturePolicyFor(profile)
+	for i, opening := range s.PendingPublicKeys {
+		key := opening.Key
+		if !pending[key.KeyID] || !policy.Allows(key.Algorithm) ||
+			i > 0 && bytes.Compare(s.PendingPublicKeys[i-1].Key.KeyID[:], key.KeyID[:]) >= 0 {
+			return errors.New("snapshot key has no eligible pending request or is out of order")
+		}
+	}
+	for _, openings := range [][]chainsnapshot.PublicKeyOpening{s.PublicKeys, s.PendingPublicKeys} {
+		for _, opening := range openings {
+			if err := keys.Put(opening.Key.Algorithm, opening.Key.KeyID, opening.PublicKey); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

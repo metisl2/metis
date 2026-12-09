@@ -1,5 +1,6 @@
-use alloy_primitives::{B256, Bytes};
-use alloy_rlp::{Decodable, RlpDecodable};
+use alloy_primitives::B256;
+use alloy_rlp::RlpDecodable;
+use ml_dsa::{KeyInit, MlDsa65, Signature as MlDsaSignature, Verifier, VerifyingKey};
 use serde::Deserialize;
 use ssz_derive::{Decode, Encode};
 use ssz_types::{
@@ -13,31 +14,21 @@ pub const ML_DSA_65_ALGORITHM: u16 = 1;
 pub const MAX_NATIVE_SIGNATURE_BYTES: usize = U65536::USIZE;
 pub type Signature = VariableList<u8, U65536>;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Decode, Encode, TreeHash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Decode, Encode, RlpDecodable, TreeHash)]
 pub struct KeyRecord {
+    pub algorithm: u16,
+    pub key_id: [u8; 32],
+}
+
+#[derive(Clone, Debug, Decode, Encode)]
+pub struct SigningKey {
     pub algorithm: u16,
     pub public_key: VariableList<u8, U8192>,
 }
 
-impl KeyRecord {
+impl SigningKey {
     pub fn id(&self, network: [u8; 32]) -> [u8; 32] {
         crate::consensus_key_id(network, self.algorithm, &self.public_key)
-    }
-}
-
-impl Decodable for KeyRecord {
-    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        #[derive(RlpDecodable)]
-        struct EncodedKey {
-            algorithm: u16,
-            public_key: Bytes,
-        }
-        let record = EncodedKey::decode(buf)?;
-        Ok(Self {
-            algorithm: record.algorithm,
-            public_key: VariableList::new(record.public_key.to_vec())
-                .map_err(|_| alloy_rlp::Error::Custom("native public key exceeds envelope"))?,
-        })
     }
 }
 
@@ -89,8 +80,12 @@ impl SignaturePolicy {
         Ok(Self(algorithms))
     }
 
-    pub fn verify(&self, key: &KeyRecord, digest: &[u8; 32], raw: &[u8]) -> bool {
-        if !self.0.contains(&key.algorithm) {
+    pub fn allows(&self, algorithm: u16) -> bool {
+        self.0.contains(&algorithm)
+    }
+
+    pub fn verify(&self, key: &SigningKey, digest: &[u8; 32], raw: &[u8]) -> bool {
+        if !self.allows(key.algorithm) {
             return false;
         }
         let spec = &REGISTRY.algorithms[&key.algorithm];
@@ -98,19 +93,19 @@ impl SignaturePolicy {
             return false;
         }
         match key.algorithm {
-            ML_DSA_65_ALGORITHM => {
-                use ml_dsa::{KeyInit, MlDsa65, Signature, Verifier, VerifyingKey};
-                let Ok(key) = VerifyingKey::<MlDsa65>::new_from_slice(&key.public_key) else {
-                    return false;
-                };
-                let Ok(signature) = Signature::<MlDsa65>::try_from(raw) else {
-                    return false;
-                };
-                key.verify(digest, &signature).is_ok()
-            }
+            ML_DSA_65_ALGORITHM => parse_ml_dsa_65(&key.public_key)
+                .is_some_and(|key| verify_ml_dsa_65(&key, digest, raw)),
             _ => false,
         }
     }
+}
+
+pub(crate) fn parse_ml_dsa_65(raw: &[u8]) -> Option<VerifyingKey<MlDsa65>> {
+    VerifyingKey::<MlDsa65>::new_from_slice(raw).ok()
+}
+
+pub(crate) fn verify_ml_dsa_65(key: &VerifyingKey<MlDsa65>, digest: &[u8; 32], raw: &[u8]) -> bool {
+    MlDsaSignature::<MlDsa65>::try_from(raw).is_ok_and(|sig| key.verify(digest, &sig).is_ok())
 }
 
 #[cfg(test)]
@@ -131,14 +126,10 @@ mod tests {
         let wire = bytes(&record["ssz"]);
         let key = KeyRecord::from_ssz_bytes(&wire).unwrap();
         assert_eq!(key.as_ssz_bytes(), wire);
-        assert_eq!(
-            key.id(bytes(&record["network"]).try_into().unwrap())
-                .to_vec(),
-            bytes(&record["keyID"])
-        );
+        assert_eq!(key.key_id.to_vec(), bytes(&record["keyID"]));
         assert_eq!(key.tree_hash_root().as_slice(), bytes(&record["root"]));
         let pop = &v["proofOfPossession"];
-        let mut key = KeyRecord {
+        let mut key = SigningKey {
             algorithm: pop["algorithm"].as_u64().unwrap().try_into().unwrap(),
             public_key: VariableList::new(bytes(&pop["publicKey"])).unwrap(),
         };

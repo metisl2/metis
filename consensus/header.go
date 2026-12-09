@@ -27,7 +27,11 @@ func (n Round) AuthenticateNextHeader(h protocol.SignedHeader) error {
 	if h.Header.NetworkID != n.Image.ConsensusProfile().Instance || h.Header.Height == 0 || h.Header.Height != n.Head.H+1 {
 		return errors.Join(ErrInvalidSignedHeader, errors.New("header outside current network or height"))
 	}
-	if err := protocol.VerifySignature(n.SignaturePolicy(), protocol.ResultSigning, &h.Header, h.Signature, n.Native.ValidatorKey); err != nil {
+	key, err := n.signingKey(n.Native.ValidatorKey)
+	if err != nil {
+		return err
+	}
+	if err := protocol.VerifySignature(n.SignaturePolicy(), protocol.ResultSigning, &h.Header, h.Signature, key); err != nil {
 		return errors.Join(ErrInvalidSignedHeader, err)
 	}
 	return nil
@@ -36,7 +40,7 @@ func (n Round) AuthenticateNextHeader(h protocol.SignedHeader) error {
 // HeaderConflict authenticates an incoming header against the historical
 // validator key and profile before comparing results at the same height.
 // A conflicting result need not extend the same parent.
-func HeaderConflict(prior protocol.ResultHeader, incoming protocol.SignedHeader, key protocol.KeyRecord, profile common.Hash) (bool, error) {
+func HeaderConflict(prior protocol.ResultHeader, incoming protocol.SignedHeader, key protocol.SigningKey, profile common.Hash) (bool, error) {
 	a, b := &prior, &incoming.Header
 	if a.Height != b.Height || a.NetworkID != b.NetworkID {
 		return false, ErrInvalidSignedHeader

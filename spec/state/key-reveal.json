@@ -11,42 +11,53 @@
       "uint16"
     ],
     [
-      "publicKey",
-      "ByteList[8192]"
+      "keyID",
+      "Bytes32"
     ],
     [
-      "proofOfPossession",
-      "ByteList[65536]"
+      "popCommitment",
+      "Bytes32"
     ]
   ],
-  "candidateField": "List[KeyReveal,16]",
+  "candidateField": "List[KeyRevealCommitment,16]",
   "maximumCandidateBytes": 1048576,
   "ordering": "strictly increasing sequence",
   "p2p": {
     "prefix": "/metis/<instance>/<consensusGenesis>/<executionGenesis>/dev/1/",
     "codec": "NONE",
-    "reference": "Container[sequence:uint64,keyID:Bytes32,size:uint32]",
-    "size": "byte length of the standalone canonical SSZ KeyReveal",
+    "reference": "Container[reveal:KeyRevealCommitment,size:uint32]",
+    "size": "byte length of the standalone SSZ KeyRevealSidecar; transport budget only",
     "announce-key-reveals": {
       "request": "List[reference,64]",
       "response": "empty"
     },
     "get-key-reveal-inventory": {
-      "request": "after:uint64",
+      "request": "after:KeyRevealCommitment",
       "response": "List[reference,64]",
-      "cursor": "exclusive sequence"
+      "cursor": "exclusive (sequence, algorithm, KeyID, PoPCommitment), integer order for the first two fields and lexicographic byte order for the last two"
     },
     "get-key-reveals": {
       "request": "List[reference,16]",
       "minimumRequestItems": 1,
-      "response": "Container[reveals:List[KeyReveal,16]]",
+      "response": "Container[reveals:List[KeyRevealSidecar,16]]",
       "maximumResponseBytes": 131072,
       "responseOrder": "requested order, unavailable entries omitted"
     },
     "wireOnlyExample": {
-      "metadataSSZ": "0x0807060504030201aabb0000000000000000000000000000000000000000000000000000000000009f140000",
-      "responseSSZ": "0x0400000004000000010000000000000001001200000014000000aabbcc"
-    }
+      "metadataSSZ": "0x08070605040302010100aabb000000000000000000000000000000000000000000000000000000000000cc00000000000000000000000000000000000000000000000000000000000000df140000",
+      "responseSSZ": "0x040000000400000001000000000000000100d1ae97022c3eab33feb9674b9682404b5c80b036d7dd3b13fc791511cbbcdcd4714961ea5d54baf9a3fac06c32e7187c83fb64a0c7c34c975e5bd9597cc9cbc95200000054000000aabbcc"
+    },
+    "retainedSidecarsPerPendingSequence": 4,
+    "get-public-keys": {
+      "request": "List[Container[algorithm:uint16,keyID:Bytes32],15]",
+      "minimumRequestItems": 1,
+      "response": "Container[keys:List[Container[reference:Container[algorithm:uint16,keyID:Bytes32],publicKey:ByteList[8192]],15]]",
+      "maximumResponseBytes": 131072,
+      "responseOrder": "requested order, unavailable entries omitted",
+      "authorization": "configured core links, registered Validator and Sequencer routes at Gateways, or peers in the same public mesh",
+      "validation": "verify canonical algorithm key encoding and recompute network-bound KeyID from response bytes"
+    },
+    "maximumQueuedSidecars": 1024
   },
   "validatorAppointment": {
     "compareKeyIDAt": "Hub consumption after candidate reveals",
@@ -55,29 +66,14 @@
   },
   "executionRequest": {
     "type": "0x72",
-    "payload": "SSZ(List[KeyReveal,16])",
+    "payload": "SSZ(List[KeyRevealCommitment,16])",
+    "elementBytes": 74,
+    "maximumPayloadBytes": 1184,
     "omitWhenEmpty": true
   },
   "signatureRegistry": "../../protocol/signature-policy.json",
   "algorithmEligibility": "source Protocol Profile at the height containing the reveal",
   "unknownAlgorithm": "reject activation",
-  "wireOnlyExample": {
-    "reveals": [
-      [
-        1,
-        2,
-        "0xaabb",
-        "0xcc"
-      ],
-      [
-        2,
-        3,
-        "0xdd",
-        "0xeeff"
-      ]
-    ],
-    "ssz": "0x080000001d000000010000000000000002001200000014000000aabbcc020000000000000003001200000013000000ddeeff"
-  },
   "keyIDExample": {
     "network": "0x0000000000000000000000000000000000000000000000000000000000000001",
     "algorithm": 258,
@@ -102,12 +98,13 @@
       "execution hash mismatch (predicate 2)"
     ],
     "objectiveErrors": [
-      "sequences not strictly increasing",
-      "sequence zero or beyond authenticated parent consumption cursor",
+      "non-increasing sequence, including zero",
+      "sequence beyond authenticated parent consumption cursor",
       "authenticated request status other than PendingKey",
-      "unsupported algorithm or noncanonical algorithm-specific bytes",
-      "KeyID mismatch",
-      "invalid request-bound proof of possession"
+      "KeyID differs from the immutable request",
+      "algorithm ineligible under historical profile",
+      "matching public-key bytes fail algorithm-specific encoding",
+      "matching PoP bytes fail verification under valid matching key"
     ],
     "requiredParentOpenings": [
       "consumption cursor",
@@ -116,9 +113,112 @@
     ],
     "requiredExecutionEvidence": "authenticated parent execution header, without EL trie nodes, EL code or candidate execution output",
     "claimWithoutAnInvalidReveal": "reject after checking the reveal list, before checking the quote or executing the candidate",
-    "missingOrInconsistentEvidence": "reject verification without a penalty, including missing or corrupt parent openings, invalid signatures, unattributable candidate bytes and local verification failures",
+    "missingOrInconsistentEvidence": "stop without a receipt or penalty, including missing, substituted or unreadable preimages and authenticated parent opening failures",
     "emptyRevealList": "valid, retain pending requests",
     "effects": "advance consensus height and apply the parent-frozen winner slash once, inherit the execution anchor and preserve all pending requests and deposits",
     "settlement": "the next NORMAL transfers the pending penalty to Treasury"
+  },
+  "keyRevealCommitment": {
+    "encoding": "SSZ",
+    "fields": [
+      [
+        "sequence",
+        "uint64"
+      ],
+      [
+        "algorithm",
+        "uint16"
+      ],
+      [
+        "keyID",
+        "Bytes32"
+      ],
+      [
+        "popCommitment",
+        "Bytes32"
+      ]
+    ],
+    "fixedBytes": 74,
+    "popCommitment": "Keccak256(zeroPad32(ASCII(\"METIS_KEY_REVEAL_POP\")) || LE32(len(rawPoP)) || rawPoP)",
+    "vectors": "../testvectors/requests/key-reveal-commitment.json",
+    "usage": "detached preimage transport and EIP-7685 family 0x72"
+  },
+  "keyRevealSidecar": {
+    "encoding": "SSZ",
+    "fields": [
+      [
+        "reveal",
+        "KeyRevealCommitment"
+      ],
+      [
+        "publicKey",
+        "ByteList[8192]"
+      ],
+      [
+        "proofOfPossession",
+        "ByteList[65536]"
+      ]
+    ],
+    "fixedSectionBytes": 82,
+    "maximumBytes": 73810,
+    "admission": "binding to both commitments and valid PoP over the historical request"
+  },
+  "witnessOutcome": {
+    "VALID": 1,
+    "INVALID_PUBLIC_KEY": 2,
+    "INVALID_POP": 3,
+    "unavailable": "absent, oversize, or wrong preimage required for the expected outcome"
+  },
+  "faultLocator": {
+    "encoding": "SSZ Container[index:uint8,stage:uint8]",
+    "maximumIndex": 15,
+    "stages": {
+      "sequence": 1,
+      "cursor": 2,
+      "status": 3,
+      "keyID": 4,
+      "algorithm": 5,
+      "publicKey": 6,
+      "PoP": 7
+    },
+    "usage": "required exclusively for predicate 3 in the signed and unsigned result body, protected by the Validator result signature",
+    "decisionEvidenceUnion": {
+      "0": "None",
+      "1": "RecoveryNotice",
+      "2": "KeyRevealFaultLocator",
+      "3": "Container[notice:RecoveryNotice,fault:KeyRevealFaultLocator]",
+      "noticeTypes": "SignedRecoveryNotice in the native result; RecoveryNotice in ReplayRecord and the signed body root"
+    }
+  },
+  "candidateDelivery": {
+    "encoding": "SSZ",
+    "format": "Container[originalInput:ByteList[1048576],keyRevealWitnesses:List[KeyRevealSidecar,16]]",
+    "maximumBytes": 2229608,
+    "signedDescriptor": "originalInput only",
+    "receipt": "canonical Candidate and authenticated preimages for each inspected cryptographic check through the first objective fault"
+  },
+  "signedArchiveWitnesses": {
+    "signerKeys": "List[Container[algorithm:uint16,publicKey:ByteList[8192]],2], exactly Bid then Validator",
+    "keyRevealWitnesses": "List[KeyRevealSidecar,16], exact prefix of cryptographic obligations",
+    "verification": "authenticate each raw key against the historical KeyRecord and each PoP against the signed Candidate commitment",
+    "unsignedReplay": "only the original canonical Candidate and unsigned Result inputs"
+  },
+  "keyRecord": {
+    "encoding": "SSZ",
+    "bytes": 34,
+    "fields": [
+      [
+        "algorithm",
+        "uint16"
+      ],
+      [
+        "keyID",
+        "Bytes32"
+      ]
+    ],
+    "ledgerIdentity": [
+      "keyID"
+    ],
+    "publicKey": "content-addressed off-chain opening"
   }
 }

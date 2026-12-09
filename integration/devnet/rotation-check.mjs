@@ -139,8 +139,23 @@ try {
     return r?.pendingKeyId === keyID && r;
   }, "pending consensus KeyID");
   assert.equal((await role()).operator, before.operator);
-  const reveal = nativeKey("reveal", "--hub", hub, "--sequence", String(BigInt(pending.Sequence)));
-  assert.equal(await rpc("full", "metis_submitKeyPreimage", reveal), true);
+  const sidecar = nativeKey("reveal", "--hub", hub, "--sequence", String(BigInt(pending.Sequence)));
+  assert.equal(await rpc("full", "metis_submitKeyPreimage", sidecar), true);
+  const envelope = Buffer.from(sidecar.slice(2), "hex");
+  const publicKeyOffset = envelope.readUInt32LE(74);
+  const proofOffset = envelope.readUInt32LE(78);
+  assert.equal(publicKeyOffset, 82);
+  assert.equal(`0x${envelope.subarray(10, 42).toString("hex")}`, keyID);
+  assert.equal(`0x${envelope.subarray(publicKeyOffset, proofOffset).toString("hex")}`, operator);
+  const proof = envelope.subarray(proofOffset);
+  const proofLength = Buffer.alloc(4);
+  proofLength.writeUInt32LE(proof.length);
+  const domain = Buffer.alloc(32);
+  domain.write("METIS_KEY_REVEAL_POP");
+  assert.equal(
+    `0x${envelope.subarray(42, 74).toString("hex")}`,
+    keccak256(Buffer.concat([domain, proofLength, proof])),
+  );
   const rotated = await waitFor(async () => {
     const current = await role();
     return current.operator === operator && current;
@@ -155,11 +170,20 @@ try {
   assert.equal(accepted.Status, "0x2");
   const revealBlock = await rpc("full", "eth_getBlockByNumber", toHex(accepted.Head.E), false);
   const signed = await rpc("full", "metis_getSignedRecord", toHex(revealHeight));
-  assert.ok(signed.includes(reveal.slice(2)), "installed candidate preserves the submitted reveal");
+  assert.ok(
+    signed.includes(envelope.toString("hex")),
+    "signed archive retains the detached Sidecar",
+  );
+  const replay = await rpc("full", "metis_getReplayRecord", toHex(revealHeight));
+  assert.ok(
+    replay.includes(envelope.subarray(0, 74).toString("hex")),
+    "replay retains the exact commitment",
+  );
+  assert.ok(!replay.includes(operator.slice(2)), "replay excludes the public-key preimage");
+  assert.ok(!replay.includes(proof.toString("hex")), "replay excludes the PoP preimage");
   const sha256 = (bytes) => createHash("sha256").update(bytes).digest();
-  // EIP-7685 commits to one family here. 0x72 is followed by the SSZ list's
-  // single 4-byte offset and the exact operator-submitted preimage.
-  const family = Buffer.from("7204000000" + reveal.slice(2), "hex");
+  // EIP-7685 commits to one family here, holding one 74-byte reveal commitment.
+  const family = Buffer.concat([Buffer.from("72", "hex"), envelope.subarray(0, 74)]);
   assert.equal(revealBlock.requestsHash, "0x" + sha256(sha256(family)).toString("hex"));
   const projection = await waitFor(
     async () => {

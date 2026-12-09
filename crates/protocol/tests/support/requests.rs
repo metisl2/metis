@@ -2,7 +2,7 @@
 use super::*;
 use alloy_primitives::U256;
 use alloy_sol_types::{SolType, SolValue, sol, sol_data};
-use metis_protocol::normal::KeyReveal;
+use metis_protocol::key_reveal::KeyRevealSidecar;
 use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
@@ -102,7 +102,7 @@ struct RequestBatch<'a> {
 
 struct Model {
     pending: BTreeMap<u64, HubItem>,
-    activated: BTreeMap<Root, Vec<u8>>,
+    activated: BTreeMap<Root, u16>,
     entities: Vec<Entity>,
     validator: Vec<u8>,
     beneficiary: Address,
@@ -173,10 +173,8 @@ impl Model {
     fn sync(&self, tree: &mut NativeTree) {
         let network = tree.network.clone();
         let key_id = |key: &[u8]| tagged(b"METIS_KEY_ID", &[&network, &1u16.to_le_bytes(), key]);
-        for (id, key) in &self.activated {
-            let data_root = tree_hash::merkle_root(key, 8192 / 32).0;
-            let key_root = container(&[data_root, (key.len() as u64).tree_hash_root().0]);
-            tree.put(22, id, container(&[1u16.tree_hash_root().0, key_root]));
+        for (id, algorithm) in &self.activated {
+            tree.put(22, id, container(&[algorithm.tree_hash_root().0, *id]));
         }
         for (seq, request) in &self.pending {
             tree.put(23, &seq.to_le_bytes(), fixed(&request.abi_encode()));
@@ -326,7 +324,7 @@ impl Model {
         x: HubItem,
         hub: &[u8],
         batch: &mut RequestBatch,
-        reveal: Option<&KeyReveal>,
+        reveal: Option<&KeyRevealSidecar>,
     ) -> Result<(), &'static str> {
         if reveal.is_none() && x.sequence != self.records.len() as u64 + 1 {
             return Err("hub request sequence mismatch");
@@ -474,10 +472,14 @@ impl Model {
                 };
                 let id = tagged(
                     b"METIS_KEY_ID",
-                    &[&x.instance.0, &v.algorithm.to_le_bytes(), &v.public_key],
+                    &[
+                        &x.instance.0,
+                        &v.reveal.algorithm.to_le_bytes(),
+                        &v.public_key,
+                    ],
                 );
                 let digest = tagged(b"METIS_OPERATOR_POP", &[&x.instance.0, hub, &seq, &id]);
-                assert_eq!(v.algorithm, 1);
+                assert_eq!(v.reveal.algorithm, 1);
                 assert_eq!(id, x.keyId.0);
                 assert!(super::signing::verify_native_signature(
                     &v.public_key,
@@ -585,7 +587,7 @@ impl Model {
         }
         if let Some(v) = reveal {
             if d.status == 2 {
-                self.activated.insert(x.keyId.0, v.public_key.to_vec());
+                self.activated.insert(x.keyId.0, v.reveal.algorithm);
             }
             self.records[x.sequence as usize - 1] = d;
         } else {
@@ -1160,18 +1162,25 @@ fn request_histories() {
                         handed_over: vec![false; frozen.len()],
                     };
                     let key_input = Input::from_ssz_bytes(&r.original_input).unwrap();
-                    let reveals = &key_input.key_reveals;
+                    let reveals = &r.key_reveal_witnesses;
+                    assert!(
+                        key_input
+                            .key_reveals
+                            .iter()
+                            .zip(reveals.iter())
+                            .all(|(reference, sidecar)| reference == &sidecar.reveal)
+                    );
                     assert!(requests.len() <= 2);
                     assert_eq!(
                         requests.iter().find(|v| v[0] == 0x72).map(|v| &v[1..]),
                         (!reveals.is_empty())
-                            .then(|| reveals.as_ssz_bytes())
+                            .then(|| key_input.key_reveal_request_bytes())
                             .as_deref()
                     );
                     for v in reveals.iter() {
                         let x = model
                             .pending
-                            .remove(&v.sequence)
+                            .remove(&v.reveal.sequence)
                             .expect("reveal must follow pending request");
                         model.consume(&r, x, &hub, &mut batch, Some(v)).unwrap();
                     }
@@ -1283,9 +1292,15 @@ fn request_histories() {
                 let input = Input::from_ssz_bytes(&r.original_input).unwrap();
                 assert_eq!(input.key_reveals.len(), 16);
                 assert_eq!(model.pending.len(), 16);
-                for (i, reveal) in input.key_reveals.iter().enumerate() {
-                    assert_eq!(reveal.sequence, i as u64 + 1);
-                    let request = &model.pending[&reveal.sequence];
+                for (i, (reference, reveal)) in input
+                    .key_reveals
+                    .iter()
+                    .zip(r.key_reveal_witnesses.iter())
+                    .enumerate()
+                {
+                    assert_eq!(reference, &reveal.reveal);
+                    assert_eq!(reference.sequence, i as u64 + 1);
+                    let request = &model.pending[&reference.sequence];
                     let id = tagged(
                         b"METIS_KEY_ID",
                         &[
@@ -1300,7 +1315,7 @@ fn request_histories() {
                         &[
                             &r.header.network_id,
                             &hub,
-                            &reveal.sequence.to_le_bytes(),
+                            &reference.sequence.to_le_bytes(),
                             &id,
                         ],
                     );
@@ -1351,7 +1366,10 @@ fn request_histories() {
                     2 => {
                         let input = Input::from_ssz_bytes(&r.original_input).unwrap();
                         assert_eq!(input.key_reveals.len(), 1);
-                        assert_eq!(&input.key_reveals[0].public_key[..], &model.entities[0].key);
+                        assert_eq!(
+                            &r.key_reveal_witnesses[0].public_key[..],
+                            &model.entities[0].key
+                        );
                         assert_eq!(model.entities.len(), frozen.len());
                         assert_eq!(
                             (r.header.kind, r.body.predicate, model.records[0].status),
@@ -1407,9 +1425,9 @@ fn request_histories() {
             }
             if name == "TestMaximumRecoveryRecords.json.gz" && matches!(h, 3 | 4 | 6) {
                 let (kind, size, payload) = match h {
-                    3 => (1, 947836, 936636),
-                    4 => (2, 11200, 0),
-                    _ => (3, 1059776, 1048576),
+                    3 => (1, 951768, 936636),
+                    4 => (2, 15132, 0),
+                    _ => (3, 1063708, 1048576),
                 };
                 assert_eq!(
                     (

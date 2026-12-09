@@ -1,9 +1,13 @@
 package protocol
 
 import (
+	"errors"
+
 	"github.com/ethereum/go-ethereum/common"
 	dynssz "github.com/pk910/dynamic-ssz"
 )
+
+var ErrKeyRevealFaultLocator = errors.New("predicate 3 requires exactly one valid key reveal fault locator")
 
 // ReplayRecord contains the source inputs shared by Raw and Proven Replay.
 type ReplayRecord struct {
@@ -20,15 +24,46 @@ type ReplayBid struct {
 	Descriptor ObjectDescriptor
 }
 
+type noticeWithKeyRevealFault struct {
+	Notice RecoveryNotice
+	Fault  KeyRevealFaultLocator
+}
+
 type UnsignedResultBody struct {
 	OpenRoot, SelectionRoot, Payload, ExecutionHash common.Hash
 	DAGasPrice                                      uint64
 	Predicate                                       uint8
 	DecisionRecoveryRound                           uint64
-	ActualRecoveryNotice                            dynssz.Union[struct {
-		None   dynssz.None
-		Notice RecoveryNotice
+	DecisionEvidence                                dynssz.Union[struct {
+		None        dynssz.None
+		Notice      RecoveryNotice
+		Fault       KeyRevealFaultLocator
+		NoticeFault noticeWithKeyRevealFault
 	}]
+}
+
+func (b *UnsignedResultBody) Evidence() (*RecoveryNotice, *KeyRevealFaultLocator, error) {
+	var notice *RecoveryNotice
+	var fault *KeyRevealFaultLocator
+	var selector uint8
+	switch data := b.DecisionEvidence.Data.(type) {
+	case RecoveryNotice:
+		notice, selector = &data, 1
+	case KeyRevealFaultLocator:
+		fault, selector = &data, 2
+	case noticeWithKeyRevealFault:
+		notice, fault, selector = &data.Notice, &data.Fault, 3
+	}
+	if b.DecisionEvidence.Variant != selector {
+		return nil, nil, ErrDecisionRecovery
+	}
+	if (b.Predicate == InvalidKeyRevealPredicate) != (fault != nil) || fault != nil && !fault.Valid() {
+		return nil, nil, ErrKeyRevealFaultLocator
+	}
+	if (b.DecisionRecoveryRound == 0) != (notice == nil) || notice != nil && notice.RecoveryRound != b.DecisionRecoveryRound {
+		return nil, nil, ErrDecisionRecovery
+	}
+	return notice, fault, nil
 }
 
 func (b *ResultBody) Unsigned() (UnsignedResultBody, error) {
@@ -40,9 +75,20 @@ func (b *ResultBody) Unsigned() (UnsignedResultBody, error) {
 		Payload: b.Payload, ExecutionHash: b.ExecutionHash, DAGasPrice: b.DAGasPrice,
 		Predicate: b.Predicate, DecisionRecoveryRound: b.Recovery.DecisionRecoveryRound,
 	}
-	if notice := b.Recovery.ActualRecoveryNotice; notice != nil {
-		body.ActualRecoveryNotice.Variant = 1
-		body.ActualRecoveryNotice.Data = notice.Notice
+	notice, fault := b.Recovery.ActualRecoveryNotice, b.Recovery.KeyRevealFault
+	if (b.Predicate == InvalidKeyRevealPredicate) != (fault != nil) {
+		return UnsignedResultBody{}, ErrKeyRevealFaultLocator
+	}
+	switch {
+	case notice != nil && fault != nil:
+		body.DecisionEvidence.Variant = 3
+		body.DecisionEvidence.Data = noticeWithKeyRevealFault{notice.Notice, *fault}
+	case fault != nil:
+		body.DecisionEvidence.Variant = 2
+		body.DecisionEvidence.Data = *fault
+	case notice != nil:
+		body.DecisionEvidence.Variant = 1
+		body.DecisionEvidence.Data = notice.Notice
 	}
 	return body, nil
 }

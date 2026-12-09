@@ -25,6 +25,7 @@ type Backend interface {
 	ReplayLedger(context.Context, protocol.Head) (protocol.Head, state.BidState, error)
 	ReplaySystemCalls(context.Context, *protocol.ReplayRecord) ([]execution.SystemCall, error)
 	WitnessPrunedThrough() (uint64, error)
+	PublicKey(protocol.KeyRecord) ([]byte, error)
 }
 
 type SourceBase struct {
@@ -44,6 +45,10 @@ type View struct {
 
 func New(records Records, chain execution.Chain, history Backend, native *state.BidState, el ethdb.Reader, base *SourceBase, index *filtermaps.FilterMaps) *View {
 	return &View{Records: records, Chain: chain, backend: history, native: native, el: el, base: base, logIndex: index}
+}
+
+func (v *View) PublicKey(key protocol.KeyRecord) ([]byte, error) {
+	return v.backend.PublicKey(key)
 }
 
 func (v *View) ExecutionChain() execution.Chain { return v.Chain }

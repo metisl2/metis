@@ -86,23 +86,25 @@ type NormalContext struct {
 	Hub, Escrow, Origin common.Address
 	Outbox              common.Address
 	protocol.OutboxSchedule
-	Consume           func([]protocol.HubRequest) ([]protocol.DepositResolution, error)
-	KeyReveals        []protocol.KeyReveal
-	OriginStorageRoot common.Hash
-	ParentProjection  []byte
+	Consume            func([]protocol.HubRequest) ([]protocol.DepositResolution, error)
+	KeyReveals         []protocol.KeyRevealCommitment
+	KeyRevealWitnesses []protocol.KeyRevealSidecar
+	OriginStorageRoot  common.Hash
+	ParentProjection   []byte
 }
 
 type Candidate struct {
-	traceSystemCall   func(SystemCall)
-	OriginStorageRoot common.Hash
-	ExecutionRequests [][]byte
-	Outbox            protocol.OutboxCheckpoint
-	Block             *types.Block
-	Witness           *stateless.Witness
-	State             *state.StateDB
-	Header            *types.Header
-	Receipts          types.Receipts
-	Accesses          *bal.ConstructionBlockAccessList
+	traceSystemCall    func(SystemCall)
+	KeyRevealWitnesses []protocol.KeyRevealSidecar
+	OriginStorageRoot  common.Hash
+	ExecutionRequests  [][]byte
+	Outbox             protocol.OutboxCheckpoint
+	Block              *types.Block
+	Witness            *stateless.Witness
+	State              *state.StateDB
+	Header             *types.Header
+	Receipts           types.Receipts
+	Accesses           *bal.ConstructionBlockAccessList
 }
 
 // ExecuteNormal executes the EL side of a NORMAL candidate and its ordered system operations.
@@ -209,6 +211,7 @@ func (candidate *Candidate) executeBlockBody(evm *vm.EVM, txs types.Transactions
 		if err != nil {
 			return nil, nil, err
 		}
+		candidate.KeyRevealWitnesses = frozen.KeyRevealWitnesses
 		candidate.ExecutionRequests = append(candidate.ExecutionRequests, append([]byte{protocol.KeyRevealRequestType}, encoded...))
 	}
 	return withdrawals, expectedDelta, nil

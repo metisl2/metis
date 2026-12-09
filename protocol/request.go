@@ -2,10 +2,12 @@ package protocol
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
 )
 
 const (
@@ -17,6 +19,12 @@ const (
 	HubRequestType       byte = 0x70
 	KeyRevealRequestType byte = 0x72
 )
+
+// RequestHubAddress is fixed by the native protocol profiles. Hub upgrades
+// replace the implementation at this address while request identities hold.
+func RequestHubAddress() common.Address { return requestHubAddress }
+
+var requestHubAddress = common.HexToAddress("0x4200000000000000000000000000000000001100")
 
 type RequestKind = uint8
 
@@ -49,6 +57,13 @@ type HubRequest struct {
 	Values                     [5]uint64
 	Beneficiary                common.Address
 	KeyID                      [32]byte
+}
+
+func (r HubRequest) ID(hub common.Address) common.Hash {
+	var sequence [8]byte
+	binary.LittleEndian.PutUint64(sequence[:], r.Sequence)
+	domain := objectDomain("METIS_HUB_REQUEST")
+	return crypto.Keccak256Hash(domain[:], r.Instance[:], hub[:], sequence[:])
 }
 
 var RequestSchema = func() (schema [32]byte) { copy(schema[:], "METIS_REQUEST_CURRENT"); return }()

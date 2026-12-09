@@ -21,9 +21,13 @@ type decisionCase struct {
 
 func TestDecisionRecovery(t *testing.T) {
 	var vectors struct {
-		Valid        []decisionCase
-		InvalidPairs []decisionCase                 `json:"invalid_pairs"`
-		InvalidWire  map[string]invalidRecoveryWire `json:"invalid_wire"`
+		Valid          []decisionCase
+		InvalidPairs   []decisionCase                 `json:"invalid_pairs"`
+		InvalidWire    map[string]invalidRecoveryWire `json:"invalid_wire"`
+		KeyRevealFault struct {
+			protocol.KeyRevealFaultLocator
+			SSZ, Root string
+		} `json:"key_reveal_fault"`
 	}
 	data, err := os.ReadFile("../spec/testvectors/decision_recovery.json")
 	if err != nil {
@@ -92,5 +96,20 @@ func TestDecisionRecovery(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s.check(t, codec.UnmarshalSSZ(new(protocol.DecisionRecovery), raw(t, s.SSZ)))
 		})
+	}
+	f := vectors.KeyRevealFault
+	decision := protocol.DecisionRecovery{KeyRevealFault: &f.KeyRevealFaultLocator}
+	encoded, err := codec.MarshalSSZ(&decision)
+	if err != nil || !bytes.Equal(encoded, raw(t, f.SSZ)) {
+		t.Fatalf("fault decision encoding %x: %v", encoded, err)
+	}
+	root, err := codec.HashTreeRoot(&decision)
+	if err != nil || hex.EncodeToString(root[:]) != f.Root {
+		t.Fatalf("fault decision root %x: %v", root, err)
+	}
+	for _, body := range []protocol.ResultBody{{Predicate: protocol.InvalidKeyRevealPredicate}, {Recovery: decision}} {
+		if _, err := body.BodyRoot(); !errors.Is(err, protocol.ErrKeyRevealFaultLocator) {
+			t.Fatalf("accepted locator outside the predicate 3 schema: %v", err)
+		}
 	}
 }

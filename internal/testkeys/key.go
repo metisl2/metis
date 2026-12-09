@@ -27,8 +27,8 @@ func (k Key) native() *mldsa.PrivateKey {
 	return key
 }
 func (k Key) Address() common.Address { return crypto.PubkeyToAddress(k.Private.PublicKey) }
-func (k Key) PublicKey() protocol.KeyRecord {
-	return protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, PublicKey: k.native().PublicKey().Bytes()}
+func (k Key) PublicKey() protocol.SigningKey {
+	return protocol.SigningKey{Algorithm: protocol.MLDSA65Algorithm, PublicKey: k.native().PublicKey().Bytes()}
 }
 func (k Key) Backend() *signing.LocalKey {
 	local, err := signing.NewLocalKey(k.native())

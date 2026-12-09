@@ -170,7 +170,11 @@ func CollectPublications(ctx context.Context, image *genesis.Image, routeFile, r
 	if err != nil {
 		return err
 	}
-	index.Ranges, err = collectPublicationRanges(ctx, el, r, final, target.H)
+	contract, err := settlementABI()
+	if err != nil {
+		return err
+	}
+	index.Ranges, err = collectPublicationRanges(ctx, el, contract.Events["RangeAccepted"], r, final.Number, target.H)
 	if err != nil {
 		return err
 	}
@@ -197,20 +201,9 @@ func publicationReferences(ctx context.Context, authority l1source.Authority, re
 	if err != nil {
 		return nil, nil, final, err
 	}
-	history, final, err := ref.FinalizedEvidence(ctx, authority)
+	history, final, err := referenceFinality(ctx, authority, ref, independent)
 	if err != nil {
 		return nil, nil, final, err
-	}
-	otherHistory, other, err := independent.FinalizedEvidence(ctx, authority)
-	if err != nil {
-		return nil, nil, final, err
-	}
-	order, err := other.CompareFinalized(final)
-	if err != nil {
-		return nil, nil, final, err
-	}
-	if order < 0 {
-		history, final = otherHistory, other
 	}
 	el, err := openExecution(ctx, independent)
 	if err != nil {
@@ -229,6 +222,27 @@ func publicationReferences(ctx context.Context, authority l1source.Authority, re
 		return nil, nil, final, errors.Join(err, l1source.ErrReferencePending)
 	}
 	return el, history, final, nil
+}
+
+// Both callers check that the selected finalized anchor is canonical on both
+// execution references before they use it.
+func referenceFinality(ctx context.Context, authority l1source.Authority, primary, independent l1source.Reference) (*l1source.History, l1source.Anchor, error) {
+	history, final, err := primary.FinalizedEvidence(ctx, authority)
+	if err != nil {
+		return nil, final, err
+	}
+	otherHistory, other, err := independent.FinalizedEvidence(ctx, authority)
+	if err != nil {
+		return nil, final, err
+	}
+	order, err := other.CompareFinalized(final)
+	if err != nil {
+		return nil, final, err
+	}
+	if order < 0 {
+		return otherHistory, other, nil
+	}
+	return history, final, nil
 }
 
 type publicationLogs struct {
@@ -288,14 +302,8 @@ func (index publicationLogs) add(logs []types.Log, event abi.Event, address comm
 	return nil
 }
 
-func collectPublicationRanges(ctx context.Context, el *ethclient.Client, r route, final l1source.Anchor, target uint64) ([]publicationRange, error) {
-	contract, err := settlementABI()
-	if err != nil {
-		return nil, err
-	}
-	event := contract.Events["RangeAccepted"]
-	reader := l1LogReader{el, make(map[common.Hash]executionBlock)}
-	logs, err := readPublicationLogs(ctx, el, event, r, final.Number)
+func collectPublicationRanges(ctx context.Context, el *ethclient.Client, event abi.Event, r route, through, target uint64) ([]publicationRange, error) {
+	logs, err := readPublicationLogs(ctx, el, event, r, through)
 	if err != nil {
 		return nil, err
 	}
@@ -318,10 +326,6 @@ func collectPublicationRanges(ctx context.Context, el *ethclient.Client, r route
 		if err != nil {
 			return nil, err
 		}
-		if _, _, err := reader.authenticate(ctx, a); err != nil {
-			return nil, err
-		}
-		delete(reader.blocks, a.BlockHash)
 		selected, err := b.selectPublications(reg, a, logs.publications[id], ids)
 		if err != nil {
 			return nil, err
@@ -507,31 +511,54 @@ func (b *batch) verifyPublicationCoverage(r route, entry publicationRange, ids [
 }
 
 func verifyPublicationBlocks(ctx context.Context, r route, dir string, final l1source.Anchor, ranges []publicationRange) (map[l1Event][]common.Hash, error) {
+	return verifyPublicationChain(ctx, r, l1Point{final.Number, final.Execution}, ranges,
+		func(_ context.Context, number uint64) (*types.Header, error) {
+			return jsonfile.Read[*types.Header](filepath.Join(dir, fmt.Sprintf("%d.header.json", number)))
+		},
+		func(_ context.Context, h *types.Header, logs []types.Log, carriers map[l1Event][]common.Hash) error {
+			data, err := jsonfile.Read[publicationBlock](filepath.Join(dir, fmt.Sprintf("%d.block.json", h.Number.Uint64())))
+			if err != nil {
+				return err
+			}
+			block := types.NewBlockWithHeader(h).WithBody(types.Body{Transactions: data.Transactions})
+			opened := executionBlock{block, data.Receipts}
+			if err := verifyExecutionBlock(h, opened); err != nil {
+				return err
+			}
+			return verifyPublicationBlock(r, h, opened, data.Proxy, data.Implementation, logs, carriers)
+		},
+	)
+}
+
+func verifyPublicationChain(ctx context.Context, r route, tip l1Point, ranges []publicationRange,
+	headerAt func(context.Context, uint64) (*types.Header, error),
+	checkBlock func(context.Context, *types.Header, []types.Log, map[l1Event][]common.Hash) error,
+) (map[l1Event][]common.Hash, error) {
 	events := make(map[uint64][]types.Log)
 	for _, entry := range ranges {
 		for _, log := range append([]types.Log{entry.Accept, entry.Register}, entry.Blobs...) {
-			if log.Removed || log.Address != r.Address || len(log.Topics) == 0 || log.BlockNumber < r.FromBlock || log.BlockNumber > final.Number {
+			if log.Removed || log.Address != r.Address || len(log.Topics) == 0 || log.BlockNumber < r.FromBlock || log.BlockNumber > tip.Number {
 				return nil, errors.New("publication log is outside the approved L1 range")
 			}
 			events[log.BlockNumber] = append(events[log.BlockNumber], log)
 		}
 	}
 	carriers := make(map[l1Event][]common.Hash)
-	expected := final.Execution
-	for number := final.Number; number >= r.FromBlock; number-- {
+	expected := tip.Hash
+	for number := tip.Number; number >= r.FromBlock; number-- {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		h, err := jsonfile.Read[*types.Header](filepath.Join(dir, fmt.Sprintf("%d.header.json", number)))
+		h, err := headerAt(ctx, number)
 		if err != nil {
 			return nil, err
 		}
 		if h == nil || h.Number == nil || !h.Number.IsUint64() || h.Number.Uint64() != number || h.Hash() != expected {
-			return nil, fmt.Errorf("invalid archived execution ancestor at L1 block %d", number)
+			return nil, fmt.Errorf("invalid publication execution ancestor at L1 block %d", number)
 		}
 		expected = h.ParentHash
 		if logs := events[number]; len(logs) != 0 {
-			if err := verifyPublicationBlock(r, dir, h, logs, carriers); err != nil {
+			if err := checkBlock(ctx, h, logs, carriers); err != nil {
 				return nil, err
 			}
 		}
@@ -539,20 +566,8 @@ func verifyPublicationBlocks(ctx context.Context, r route, dir string, final l1s
 	return carriers, nil
 }
 
-func verifyPublicationBlock(r route, dir string, h *types.Header, logs []types.Log, carriers map[l1Event][]common.Hash) error {
-	data, err := jsonfile.Read[publicationBlock](filepath.Join(dir, fmt.Sprintf("%d.block.json", h.Number.Uint64())))
-	if err != nil {
-		return err
-	}
-	if slices.Contains(data.Transactions, nil) {
-		return errors.New("nil archived transaction")
-	}
-	block := types.NewBlockWithHeader(h).WithBody(types.Body{Transactions: data.Transactions})
-	value := executionBlock{block, data.Receipts}
-	if err := verifyExecutionBlock(h, value); err != nil {
-		return err
-	}
-	if _, err := checkpoint.VerifyLatestAcceptedAt(h.Root, r.AcceptedRoute, data.Proxy, data.Implementation); err != nil {
+func verifyPublicationBlock(r route, h *types.Header, value executionBlock, proxy, implementation checkpoint.AccountOpening, logs []types.Log, carriers map[l1Event][]common.Hash) error {
+	if _, err := checkpoint.VerifyLatestAcceptedAt(h.Root, r.AcceptedRoute, proxy, implementation); err != nil {
 		return err
 	}
 	for _, log := range logs {
@@ -564,7 +579,7 @@ func verifyPublicationBlock(r route, dir string, h *types.Header, logs []types.L
 			return err
 		}
 		if log.Topics[0] == daPublished {
-			transaction := data.Transactions[tx]
+			transaction := value.block.Transactions()[tx]
 			if transaction.Type() != types.BlobTxType {
 				return errors.New("DA publication is not a Blob transaction")
 			}

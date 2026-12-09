@@ -27,8 +27,9 @@ type Submit func(context.Context, protocol.Open, protocol.NativeSignature) (prot
 // attests continuous service from authorization through the deadline and that
 // all complete arrivals through the inclusive cutoff have been accounted for.
 type Delivery struct {
-	OriginalInput []byte
-	WindowClosed  bool
+	OriginalInput      []byte
+	KeyRevealWitnesses []protocol.KeyRevealSidecar
+	WindowClosed       bool
 }
 type Deliver func(context.Context, protocol.SignedSelection, protocol.DecisionRecovery) (Delivery, error)
 
@@ -49,17 +50,18 @@ type DirectOffer interface {
 	Reveal(context.Context, DirectDelivery) (*protocol.CircuitWindow, error)
 }
 type Offer struct {
-	Direct  DirectOffer
-	Submit  Submit
-	Deliver Deliver
-	Index   uint64
-	Signer  *rolesigner.Signer
-	Input   protocol.Input
+	Direct             DirectOffer
+	Submit             Submit
+	Deliver            Deliver
+	Index              uint64
+	Signer             *rolesigner.Signer
+	Input              protocol.Input
+	KeyRevealWitnesses []protocol.KeyRevealSidecar
 }
 
 // Auction binds a round to the node operations needed for active signing and delivery.
 type Auction struct {
-	KeyReveals []protocol.KeyReveal
+	KeyReveals []protocol.KeyRevealSidecar
 	Round
 	PrepareOpen         func(context.Context, Clock, *rolesigner.Signer, uint64) (protocol.Open, error)
 	PublicPlan          func(common.Hash) ([]byte, error)
@@ -70,9 +72,9 @@ type Auction struct {
 	Halted              bool
 }
 
-func (n *Auction) SignBid(ctx context.Context, clock Clock, sequencer *rolesigner.Signer, r *protocol.AuctionRecord, index uint64, input protocol.Input) error {
+func (n *Auction) SignBid(ctx context.Context, clock Clock, sequencer *rolesigner.Signer, r *protocol.AuctionRecord, index uint64, input protocol.Input, witnesses ...protocol.KeyRevealSidecar) error {
 	o := r.Open
-	if err := protocol.VerifySignature(n.SignaturePolicy(), protocol.OpenSigning, &o, r.OpenSignature, n.Native.ValidatorKey); err != nil {
+	if err := verifyRoundSignature(n.Round, protocol.OpenSigning, &o, r.OpenSignature, n.Native.ValidatorKey); err != nil {
 		return err
 	}
 	stored, original, err := sequencer.Intent(o.Height, protocol.BidSigning, o.Attempt, input.BidGwei)
@@ -80,7 +82,12 @@ func (n *Auction) SignBid(ctx context.Context, clock Clock, sequencer *rolesigne
 		return err
 	}
 	if stored != nil {
-		if err = protocol.UnmarshalSSZ(&input, original); err != nil {
+		var delivery protocol.CandidateDelivery
+		if err = protocol.UnmarshalSSZ(&delivery, original); err != nil {
+			return err
+		}
+		witnesses = delivery.KeyRevealWitnesses
+		if err = protocol.UnmarshalSSZ(&input, delivery.OriginalInput); err != nil {
 			return err
 		}
 	}
@@ -96,7 +103,7 @@ func (n *Auction) SignBid(ctx context.Context, clock Clock, sequencer *rolesigne
 		return err
 	}
 
-	transition, err := n.PreExecuteNormal(ctx, &o, index, &input)
+	transition, err := n.PreExecuteNormal(ctx, &o, index, &input, witnesses...)
 	if err != nil {
 		return err
 	}
@@ -105,7 +112,7 @@ func (n *Auction) SignBid(ctx context.Context, clock Clock, sequencer *rolesigne
 		return err
 	}
 	r.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, r.OriginalInput)
-	r.Winner.Bid = protocol.Bid{SequencerKeyID: n.Native.Members[index].Key.ID(protocol.NetworkInstanceID(o.Instance)), AuctionID: auctionID, SequencerIndex: index, Amount: input.BidGwei, Payload: protocol.PayloadCommitment(protocol.Hash(auctionID), r.Winner.Descriptor, nil), ExecutionHash: transition.Execution.Block.Hash()}
+	r.Winner.Bid = protocol.Bid{SequencerKeyID: n.Native.Members[index].Key.KeyID, AuctionID: auctionID, SequencerIndex: index, Amount: input.BidGwei, Payload: protocol.PayloadCommitment(protocol.Hash(auctionID), r.Winner.Descriptor, nil), ExecutionHash: transition.Execution.Block.Hash()}
 	if stored == nil {
 		a, err := n.Planned(o.PublicationPlan)
 		if err != nil {
@@ -120,7 +127,11 @@ func (n *Auction) SignBid(ctx context.Context, clock Clock, sequencer *rolesigne
 			return err
 		}
 	}
-	r.Winner.Signature, err = sequencer.SignBid(ctx, &o, &r.Winner.Bid, r.OriginalInput, clock)
+	original, err = protocol.MarshalSSZ(&protocol.CandidateDelivery{OriginalInput: r.OriginalInput, KeyRevealWitnesses: witnesses})
+	if err != nil {
+		return err
+	}
+	r.Winner.Signature, err = sequencer.SignBid(ctx, &o, &r.Winner.Bid, original, clock)
 	if err != nil {
 		return err
 	}
@@ -279,6 +290,7 @@ func (n *Auction) signSelection(ctx context.Context, clock Clock, s *rolesigner.
 		return
 	}
 	r.Selection = sel
+
 	materials, err := protocol.MarshalSSZ(&r.Record)
 	if err != nil {
 		return
@@ -329,10 +341,25 @@ func (n *Auction) Produce(ctx context.Context, clock Clock, validator *rolesigne
 		r.Header.Kind = uint8(protocol.Normal)
 	}
 	r.Body = body
+	if body.Predicate == InvalidCandidateSSZ {
+		r.KeyRevealWitnesses = nil
+	}
+	if fault := body.Recovery.KeyRevealFault; fault != nil {
+		count := int(fault.Index)
+		if fault.Stage >= protocol.KeyRevealFaultPublicKey {
+			count++
+		}
+		r.KeyRevealWitnesses = r.KeyRevealWitnesses[:count]
+	}
 	r.Header, err = n.Finalize(&r.Record, native, c, body, stamped)
 	if err != nil {
 		return nil, err
 	}
+	winningKey, err := n.signingKey(n.Native.Members[r.Winner.Bid.SequencerIndex].Key)
+	if err != nil {
+		return nil, err
+	}
+	r.SignerKeys = []protocol.SigningKey{winningKey, validator.Key()}
 	materials, err := protocol.MarshalSSZ(&r.Record)
 	if err != nil {
 		return nil, err
@@ -347,7 +374,7 @@ func (n *Auction) Produce(ctx context.Context, clock Clock, validator *rolesigne
 
 // RecoverResult revalidates and completes the exact result reserved in the signer's journal.
 func (n Round) RecoverResult(ctx context.Context, s *rolesigner.Signer) ([]byte, error) {
-	if !s.Key().Equal(n.Native.ValidatorKey) {
+	if s.Key().Record(protocol.NetworkInstanceID(n.Image.ConsensusProfile().Instance)) != n.Native.ValidatorKey {
 		return nil, errors.New("incorrect result signer")
 	}
 	sealed, materials, err := s.Intent(n.Head.H+1, protocol.ResultSigning)

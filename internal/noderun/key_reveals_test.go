@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/mldsa"
 	"crypto/rand"
 	"encoding/json"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	ma "github.com/multiformats/go-multiaddr"
 
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/p2p"
@@ -54,7 +56,10 @@ func TestKeyRevealPropagation(t *testing.T) {
 	if err := p2p.Decode(rotated.OriginalInput, &input); err != nil || len(input.KeyReveals) == 0 {
 		t.Fatalf("rotation fixture lacks the reveal: %v", err)
 	}
-	reveal := input.KeyReveals[0]
+	if len(rotated.KeyRevealWitnesses) != len(input.KeyReveals) || rotated.KeyRevealWitnesses[0].Reveal != input.KeyReveals[0] {
+		t.Fatal("signed archive lacks matching detached witness")
+	}
+	reveal := rotated.KeyRevealWitnesses[0]
 	revealRaw, err := protocol.MarshalSSZ(&reveal)
 	if err != nil {
 		t.Fatal(err)
@@ -112,34 +117,39 @@ func TestKeyRevealPropagation(t *testing.T) {
 	entry := func(s *service) bool {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		_, ok := s.node.KeyReveal(reveal.Sequence)
+		_, ok := s.node.KeyRevealSidecar(reveal.Reveal)
 		return ok
 	}
 	install(a, 0)
 	install(good, 0)
-	keyID := protocol.ConsensusKeyID(protocol.NetworkInstanceID(a.node.RouteAuthority().Instance), reveal.Algorithm, reveal.PublicKey)
-	items := []p2p.KeyRevealAnnouncement{{Sequence: reveal.Sequence, KeyID: keyID, Size: uint32(len(revealRaw))}}
+	keyRef := protocol.KeyRecord{Algorithm: reveal.Reveal.Algorithm, KeyID: reveal.Reveal.KeyID}
+	bad.host.ServePublicKeys(ctx, false, func(protocol.KeyRecord) ([]byte, error) {
+		wrongKey := bytes.Clone(reveal.PublicKey)
+		wrongKey[0] ^= 1
+		return wrongKey, nil
+	})
+	items := []p2p.KeyRevealAnnouncement{{Reference: reveal.Reveal, Size: uint32(len(revealRaw))}}
 	badProof := reveal
 	badProof.Proof = bytes.Clone(reveal.Proof)
 	badProof.Proof[0] ^= 1
 	var served, badEmpty atomic.Uint64
 	var laggedScan atomic.Bool
 	// The gateway serves various replies under the same valid metadata.
-	badReplies := make(chan protocol.KeyReveal, 2)
+	badReplies := make(chan protocol.KeyRevealSidecar, 2)
 	badReplies <- badProof
 	short := reveal
 	short.Proof = short.Proof[:len(short.Proof)-1]
 	badReplies <- short
-	bad.host.ServeKeyReveals(ctx, false, func(after uint64) []p2p.KeyRevealAnnouncement {
-		if after >= reveal.Sequence {
+	bad.host.ServeKeyReveals(ctx, false, func(after protocol.KeyRevealCommitment) []p2p.KeyRevealAnnouncement {
+		if protocol.CompareKeyRevealCommitments(after, reveal.Reveal) >= 0 {
 			laggedScan.Store(true)
 			return nil
 		}
 		return items
-	}, func([]p2p.KeyRevealAnnouncement) []protocol.KeyReveal {
+	}, func([]p2p.KeyRevealAnnouncement) []protocol.KeyRevealSidecar {
 		select {
 		case v := <-badReplies:
-			return []protocol.KeyReveal{v}
+			return []protocol.KeyRevealSidecar{v}
 		default:
 			badEmpty.Add(1)
 			return nil
@@ -148,19 +158,26 @@ func TestKeyRevealPropagation(t *testing.T) {
 	if err := b.host.Connect(ctx, gateways[0]); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.host.FetchKeyRevealInventory(ctx, gateways[0].ID, 0); err == nil {
+	if _, err := b.host.FetchKeyRevealInventory(ctx, gateways[0].ID, protocol.KeyRevealCommitment{}); err == nil {
 		t.Fatal("unregistered hidden peer received inventory")
+	}
+	if _, err := b.host.FetchPublicKeys(ctx, gateways[0].ID, []protocol.KeyRecord{keyRef}); err == nil {
+		t.Fatal("unregistered hidden peer received public keys")
 	}
 	if usage := bad.host.BackgroundUsage(); usage.PeakStreams != 0 {
 		t.Fatalf("unregistered peer reserved background resources: %+v", usage)
 	}
 	register(b, 2, gateways[0])
-	refs, err := b.host.FetchKeyRevealInventory(ctx, gateways[0].ID, 0)
+	if _, err := b.host.FetchPublicKeys(ctx, gateways[0].ID, []protocol.KeyRecord{keyRef}); err == nil {
+		t.Fatal("accepted a substituted public-key preimage")
+	}
+	refs, err := b.host.FetchKeyRevealInventory(ctx, gateways[0].ID, protocol.KeyRevealCommitment{})
 	if err != nil || len(refs) != 1 || refs[0] != items[0] {
 		t.Fatalf("bad gateway metadata %v: %v", refs, err)
 	}
 	start := func(s *service) {
 		worker, stop := context.WithCancel(ctx)
+		s.servePublicKeys(worker, false)
 		s.startKeyReveals(worker, false)
 		t.Cleanup(func() { stop(); s.workers.Wait() })
 	}
@@ -188,6 +205,16 @@ func TestKeyRevealPropagation(t *testing.T) {
 		t.Fatal("sequencer admitted an invalid PoP or a body with the wrong size")
 	}
 	start(good)
+	validator := core()
+	register(validator, 0, gateways[1])
+	validatorRef := good.node.RouteAuthority().Operators[0]
+	validatorKeys, err := validator.host.FetchPublicKeys(ctx, gateways[1].ID, []protocol.KeyRecord{validatorRef})
+	if err != nil || len(validatorKeys) != 1 || validatorKeys[0].Reference != validatorRef {
+		t.Fatalf("registered Validator failed to retrieve its key from the gateway: %v", err)
+	}
+	if _, err := validator.host.FetchKeyRevealInventory(ctx, gateways[1].ID, protocol.KeyRevealCommitment{}); err == nil {
+		t.Fatal("registered Validator was admitted to pending reveal inventory")
+	}
 	start(a)
 	register(a, 1, gateways[1])
 	// Isolate live announcements on the first hop. On the second hop the
@@ -216,9 +243,74 @@ func TestKeyRevealPropagation(t *testing.T) {
 	if served.Load() != 0 {
 		t.Fatal("already admitted reveal generated a body request")
 	}
+
+	// Sign the same fixture request again with ML-DSA randomness. Its
+	// commitment must have distinct inventory, lookup and cache entries.
+	secret, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), common.LeftPadBytes([]byte{6}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(secret.PublicKey().Bytes(), reveal.PublicKey) {
+		t.Fatal("fixture H2 must first reveal the successor validator")
+	}
+	instance := protocol.NetworkInstanceID(rotated.Open.Instance)
+	profile, err := genesis.BuildApproved(genesisDir, developmentArtifacts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := protocol.HubRequest{Sequence: reveal.Reveal.Sequence, Instance: instance, KeyID: reveal.Reveal.KeyID}
+	digest := request.ProofDigest(profile.FrozenExecution().Hub)
+	newProof, err := secret.Sign(nil, digest[:], nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alternate, err := protocol.NewKeyRevealSidecar(instance, request.Sequence, reveal.Reveal.Algorithm, reveal.PublicKey, newProof)
+	if err != nil || alternate.Reveal == reveal.Reveal {
+		t.Fatalf("alternate PoP commitment: %v", err)
+	}
+	if err := good.admitKeyReveal(alternate); err != nil {
+		t.Fatalf("distinct valid PoP admission: %v", err)
+	}
+	refs, err = b.host.FetchKeyRevealInventory(ctx, gateways[1].ID, protocol.KeyRevealCommitment{})
+	if err != nil || len(refs) != 2 || refs[0].Reference == refs[1].Reference {
+		t.Fatalf("alternate PoP inventory: %v, %v", refs, err)
+	}
+	for _, witness := range rotated.KeyRevealWitnesses[1:] {
+		if err := good.admitKeyReveal(witness); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, step := range history.Steps[:2] {
+		record, err := protocol.DecodeRecord(step.Record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		input, err := record.ReplayInputs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := validator.node.ApplyAcceptedReplay(ctx, &input); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if missing, err := validator.node.History().MissingReplayPublicKeys(); err != nil || len(missing) != len(rotated.KeyRevealWitnesses) {
+		t.Fatalf("unsigned restore should need the new registered keys: %v, %v", missing, err)
+	}
+	recoverCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+	validator.recoverReplayPublicKeys(recoverCtx)
+	stop()
+	if missing, err := validator.node.History().MissingReplayPublicKeys(); err != nil || len(missing) != 0 {
+		t.Fatalf("Validator did not recover registered keys from the gateway: %v, %v", missing, err)
+	}
 	install(good, 1)
-	if refs, err := b.host.FetchKeyRevealInventory(ctx, gateways[1].ID, 0); err != nil || len(refs) != 0 {
+	if refs, err := b.host.FetchKeyRevealInventory(ctx, gateways[1].ID, protocol.KeyRevealCommitment{}); err != nil || len(refs) != 0 {
 		t.Fatalf("served terminal inventory %v: %v", refs, err)
+	}
+	missing := keyRef
+	missing.KeyID[0] ^= 1
+	keys, err := b.host.FetchPublicKeys(ctx, gateways[1].ID, []protocol.KeyRecord{missing, keyRef})
+	if err != nil || len(keys) != 1 || keys[0].Reference != keyRef || !bytes.Equal(keys[0].PublicKey, reveal.PublicKey) {
+		t.Fatalf("fetch installed public key after PoP eviction: %v", err)
 	}
 	auth := a.node.RouteAuthority()
 	auth.Instance[0] ^= 1
@@ -234,7 +326,7 @@ func TestKeyRevealPropagation(t *testing.T) {
 	if err := foreign.Connect(ctx, gateways[1]); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := foreign.FetchKeyRevealInventory(ctx, gateways[1].ID, 0); err == nil || !strings.Contains(err.Error(), "protocols not supported") {
+	if _, err := foreign.FetchKeyRevealInventory(ctx, gateways[1].ID, protocol.KeyRevealCommitment{}); err == nil || !strings.Contains(err.Error(), "protocols not supported") {
 		t.Fatalf("cross-instance inventory must fail protocol negotiation: %v", err)
 	}
 }

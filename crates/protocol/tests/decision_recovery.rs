@@ -31,6 +31,15 @@ struct Vectors {
     valid: Vec<Case>,
     invalid_pairs: Vec<Case>,
     invalid_wire: BTreeMap<String, invalid_ssz::InvalidWire>,
+    key_reveal_fault: FaultCase,
+}
+
+#[derive(Deserialize)]
+struct FaultCase {
+    index: u8,
+    stage: u8,
+    ssz: String,
+    root: String,
 }
 
 #[test]
@@ -76,4 +85,11 @@ fn decision_recovery_vectors() {
     for (name, input) in vectors.invalid_wire {
         input.check::<DecisionRecovery>(&name);
     }
+    let fault = vectors.key_reveal_fault;
+    let raw = hex::decode(fault.ssz).unwrap();
+    let record = DecisionRecovery::from_ssz_bytes(&raw).unwrap();
+    let locator = record.key_reveal_fault().unwrap();
+    assert_eq!((locator.index, locator.stage), (fault.index, fault.stage));
+    assert_eq!(record.as_ssz_bytes(), raw);
+    assert_eq!(hex::encode(record.tree_hash_root()), fault.root);
 }

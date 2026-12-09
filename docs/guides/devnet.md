@@ -54,11 +54,11 @@ Read the queued sequence from the transaction receipt. Once a NORMAL height cons
 
 ```sh
 cast rpc --rpc-url "$reveal_rpc" metis_getRequest "$(cast to-hex "$sequence")" | jq -e --arg id "$(jq -r .KeyID successor.json)" '.pendingKeyId == $id'
-reveal=$(metis-node native-key reveal --instance "$instance" --key-file successor.key --password-file "$password_file" --sequence "$sequence" --hub "$hub")
-cast rpc --rpc-url "$reveal_rpc" metis_submitKeyPreimage "$reveal"
+sidecar=$(metis-node native-key reveal --instance "$instance" --key-file successor.key --password-file "$password_file" --sequence "$sequence" --hub "$hub")
+cast rpc --rpc-url "$reveal_rpc" metis_submitKeyPreimage "$sidecar"
 ```
 
-A successful RPC response means the receiving node admitted the reveal locally. Connected nodes announce the reveal and fetch missing proofs, including through the configured Gateways. A request stays `PendingKey` until its reveal is included in a NORMAL result. Check the installed request and role at a subsequent height. Correct any rejected submission and resend it. Resubmit if every node holding the reveal loses its in-memory queue before inclusion. Once the installed state binds the successor, set the member's `Algorithm`, `PublicKey` and selected key source to the new values, keep its signing journal, and restart the member. Funded creation and Validator appointment use the same reveal command after their respective EVM requests. [Two-stage key activation](../design/protocol/governance.md#two-stage-key-activation)
+A successful RPC response means the receiving node verified the SSZ Sidecar and persisted its public key. Connected nodes announce its KeyID and exact PoP commitment and fetch missing Sidecars through the configured peers and Gateways. A request stays `PendingKey` until its reveal is included in a NORMAL result. Check the installed request and role at a subsequent height. Correct any rejected submission and resend it. Resubmit if every node holding the reveal loses its in-memory queue before inclusion. Once the installed state binds the successor, set the member's `Algorithm`, `PublicKey` and selected key source to the new values, keep its signing journal, and restart the member. Funded creation and Validator appointment use the same reveal command after their respective EVM requests. [Two-stage key activation](../design/protocol/governance.md#two-stage-key-activation)
 
 ## Public Devnet
 

@@ -1,6 +1,7 @@
 //! Public journal and native relation for the external Signature Guest.
 use crate::{
-    BlockIDDomain, Hash, HeaderRoot, KeyRecord, SignaturePolicy, derive_block_id,
+    BlockIDDomain, Hash, HeaderRoot, SignaturePolicy, SigningKey, derive_block_id,
+    key_reveal::{KeyRevealSidecar, MAX_KEY_REVEALS_PER_CANDIDATE},
     normal::{BASE_REPLAY_SIGNATURE_COUNT, ReplayInputs},
 };
 use alloy_primitives::{B256, Keccak256, keccak256};
@@ -96,7 +97,9 @@ pub fn initial_auth_list_commitment(
 
 pub fn append_auth_height(prior: B256, height: u64, roots: &[[u8; 32]]) -> Result<B256> {
     ensure!(
-        (BASE_REPLAY_SIGNATURE_COUNT..=BASE_REPLAY_SIGNATURE_COUNT + 1).contains(&roots.len()),
+        (BASE_REPLAY_SIGNATURE_COUNT
+            ..=BASE_REPLAY_SIGNATURE_COUNT + 1 + usize::from(MAX_KEY_REVEALS_PER_CANDIDATE))
+            .contains(&roots.len()),
         "invalid obligation count"
     );
     let mut hash = Keccak256::new();
@@ -148,12 +151,14 @@ impl SignatureBatchVerifier {
     }
 
     /// Checks a height before advancing. The borrowed public keys and signatures
-    /// must be provided in Bid, optional RecoveryNotice, Result order.
+    /// must be provided in Bid, optional RecoveryNotice, Result order. PoPs
+    /// follow the candidate order up to the outcome committed by the record.
     pub fn push(
         &mut self,
         inputs: &ReplayInputs,
-        keys: &[&KeyRecord],
+        keys: &[&SigningKey],
         signatures: &[&[u8]],
+        reveals: &[KeyRevealSidecar],
     ) -> Result<()> {
         let height = self.height.checked_add(1).context("height overflow")?;
         ensure!(
@@ -183,7 +188,13 @@ impl SignatureBatchVerifier {
                 "invalid native signature"
             );
         }
-        let roots: Vec<_> = statements.iter().map(|s| s.tree_hash_root().0).collect();
+        let pops = inputs.key_reveal_auth_inputs()?;
+        ensure!(pops.len() == reveals.len(), "incomplete key reveal witness");
+        let mut roots: Vec<_> = statements.iter().map(|s| s.tree_hash_root().0).collect();
+        for (statement, witness) in pops.iter().zip(reveals) {
+            statement.verify(&self.policy, witness)?;
+            roots.push(statement.tree_hash_root().0);
+        }
         self.auth = append_auth_height(self.auth, height, &roots)?;
         self.parent = derive_block_id(
             HeaderRoot(Hash(inputs.header.tree_hash_root().0)),

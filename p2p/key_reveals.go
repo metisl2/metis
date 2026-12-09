@@ -15,32 +15,40 @@ const (
 	KeyRevealPullLimit      = 16
 	keyRevealResponseBytes  = 128 << 10
 	keyRevealListOffset     = 4 // Offset to the response list, and one offset per variable-size item.
-	keyRevealMetadataBytes  = uint32(8 + len(protocol.Hash{}) + 4)
+	keyRevealMetadataBytes  = uint32(protocol.KeyRevealCommitmentBytes + 4)
 )
 
 var (
 	AnnounceKeyReveals  = method{"announce-key-reveals", KeyRevealInventoryLimit * keyRevealMetadataBytes, 0, false, false}
-	KeyRevealInventory  = method{"get-key-reveal-inventory", 8, KeyRevealInventoryLimit * keyRevealMetadataBytes, false, false}
+	KeyRevealInventory  = method{"get-key-reveal-inventory", protocol.KeyRevealCommitmentBytes, KeyRevealInventoryLimit * keyRevealMetadataBytes, false, false}
 	KeyRevealsByRequest = method{"get-key-reveals", KeyRevealPullLimit * keyRevealMetadataBytes, keyRevealResponseBytes, false, false}
 )
 
 type KeyRevealAnnouncement struct {
-	Sequence uint64
-	KeyID    protocol.Hash
-	Size     uint32
+	Reference protocol.KeyRevealCommitment
+	Size      uint32
 }
 
 type keyRevealResponse struct {
-	Reveals []protocol.KeyReveal `ssz-max:"16"`
+	Reveals []protocol.KeyRevealSidecar `ssz-max:"16"`
 }
 
 func keyRevealMethod(m method) bool {
-	return m == AnnounceKeyReveals || m == KeyRevealInventory || m == KeyRevealsByRequest
+	return m == AnnounceKeyReveals || m == KeyRevealInventory || m == KeyRevealsByRequest || m == PublicKeysByID
 }
 
 // KeyRevealPeer admits configured core links or peers advertising this instance's public mesh.
 // Callers use existing connections in both cases.
 func (h *Host) KeyRevealPeer(id peer.ID, public bool) bool {
+	return h.keyMaterialPeer(id, public, false)
+}
+
+// PublicKeyPeer also admits a registered Validator for public-key recovery.
+func (h *Host) PublicKeyPeer(id peer.ID, public bool) bool {
+	return h.keyMaterialPeer(id, public, true)
+}
+
+func (h *Host) keyMaterialPeer(id peer.ID, public, validatorAllowed bool) bool {
 	if h.gate != nil {
 		return h.gate[id] != nil
 	}
@@ -49,7 +57,7 @@ func (h *Host) KeyRevealPeer(id peer.ID, public bool) bool {
 		index, ok := h.active(id)
 		h.lock.RUnlock()
 		if ok {
-			return index != 0
+			return index != 0 || validatorAllowed
 		}
 	}
 	if public {
@@ -60,20 +68,22 @@ func (h *Host) KeyRevealPeer(id peer.ID, public bool) bool {
 	return false
 }
 
-func checkKeyRevealAnnouncements(items []KeyRevealAnnouncement, after uint64, limit int) error {
+func checkKeyRevealAnnouncements(items []KeyRevealAnnouncement, after protocol.KeyRevealCommitment, limit int) error {
 	if len(items) > limit {
 		return errors.New("too many key reveal references")
 	}
 	for _, item := range items {
-		if item.Sequence <= after || item.KeyID == (protocol.Hash{}) || item.Size == 0 || item.Size > protocol.MaxKeyRevealBytes {
+		if item.Reference.Sequence == 0 || item.Reference.Algorithm == 0 || item.Reference.KeyID == (protocol.Hash{}) ||
+			protocol.CompareKeyRevealCommitments(item.Reference, after) <= 0 ||
+			item.Size < protocol.KeyRevealSidecarHeaderBytes || item.Size > protocol.MaxKeyRevealSidecarBytes {
 			return errors.New("invalid key reveal reference")
 		}
-		after = item.Sequence
+		after = item.Reference
 	}
 	return nil
 }
 
-func (h *Host) ServeKeyReveals(ctx context.Context, public bool, inventory func(uint64) []KeyRevealAnnouncement, lookup func([]KeyRevealAnnouncement) []protocol.KeyReveal, announced func(peer.ID, []KeyRevealAnnouncement)) {
+func (h *Host) ServeKeyReveals(ctx context.Context, public bool, inventory func(protocol.KeyRevealCommitment) []KeyRevealAnnouncement, lookup func([]KeyRevealAnnouncement) []protocol.KeyRevealSidecar, announced func(peer.ID, []KeyRevealAnnouncement)) {
 	allowPeer := func(id peer.ID) bool { return h.KeyRevealPeer(id, public) }
 	serve := func(m method, reply func(peer.ID, []byte) ([]byte, error)) {
 		h.handleStream(ctx, m, allowPeer, func(ctx context.Context, s network.Stream) error {
@@ -90,7 +100,7 @@ func (h *Host) ServeKeyReveals(ctx context.Context, public bool, inventory func(
 		if err := Decode(raw, &items); err != nil {
 			return nil, err
 		}
-		if err := checkKeyRevealAnnouncements(items, 0, KeyRevealInventoryLimit); err != nil {
+		if err := checkKeyRevealAnnouncements(items, protocol.KeyRevealCommitment{}, KeyRevealInventoryLimit); err != nil {
 			return nil, err
 		}
 		if len(items) != 0 {
@@ -99,7 +109,7 @@ func (h *Host) ServeKeyReveals(ctx context.Context, public bool, inventory func(
 		return nil, nil
 	})
 	serve(KeyRevealInventory, func(_ peer.ID, raw []byte) ([]byte, error) {
-		var after uint64
+		var after protocol.KeyRevealCommitment
 		if err := Decode(raw, &after); err != nil {
 			return nil, err
 		}
@@ -111,7 +121,7 @@ func (h *Host) ServeKeyReveals(ctx context.Context, public bool, inventory func(
 		if err := Decode(raw, &items); err != nil {
 			return nil, err
 		}
-		if err := checkKeyRevealAnnouncements(items, 0, KeyRevealPullLimit); err != nil {
+		if err := checkKeyRevealAnnouncements(items, protocol.KeyRevealCommitment{}, KeyRevealPullLimit); err != nil {
 			return nil, err
 		}
 		if len(items) == 0 || keyRevealPullCount(items) != len(items) {
@@ -148,7 +158,7 @@ func PlanKeyRevealPull(items []KeyRevealAnnouncement, wants func(KeyRevealAnnoun
 	return wanted, len(items)
 }
 
-func (h *Host) FetchKeyRevealInventory(ctx context.Context, id peer.ID, after uint64) ([]KeyRevealAnnouncement, error) {
+func (h *Host) FetchKeyRevealInventory(ctx context.Context, id peer.ID, after protocol.KeyRevealCommitment) ([]KeyRevealAnnouncement, error) {
 	request, err := protocol.MarshalSSZ(&after)
 	if err != nil {
 		return nil, err
@@ -164,7 +174,7 @@ func (h *Host) FetchKeyRevealInventory(ctx context.Context, id peer.ID, after ui
 	return items, checkKeyRevealAnnouncements(items, after, KeyRevealInventoryLimit)
 }
 
-func (h *Host) FetchKeyReveals(ctx context.Context, id peer.ID, items []KeyRevealAnnouncement) ([]protocol.KeyReveal, error) {
+func (h *Host) FetchKeyReveals(ctx context.Context, id peer.ID, items []KeyRevealAnnouncement) ([]protocol.KeyRevealSidecar, error) {
 	request, err := protocol.MarshalSSZ(&items)
 	if err != nil {
 		return nil, err
@@ -185,16 +195,18 @@ func (h *Host) FetchKeyReveals(ctx context.Context, id peer.ID, items []KeyRevea
 
 func (r keyRevealResponse) validate(instance protocol.NetworkInstanceID, items []KeyRevealAnnouncement) error {
 	for _, reveal := range r.Reveals {
-		for len(items) > 0 && items[0].Sequence < reveal.Sequence {
+		for len(items) > 0 && protocol.CompareKeyRevealCommitments(items[0].Reference, reveal.Reveal) < 0 {
 			items = items[1:]
 		}
-		if len(items) == 0 || items[0].Sequence != reveal.Sequence ||
-			protocol.ConsensusKeyID(instance, reveal.Algorithm, reveal.PublicKey) != items[0].KeyID {
-			return errors.New("unrequested key reveal")
+		if len(items) == 0 || items[0].Reference != reveal.Reveal {
+			return errors.New("unrequested key reveal sidecar")
 		}
-		size, err := protocol.SizeSSZ(&reveal)
-		if err != nil || size != int(items[0].Size) {
+		size := protocol.KeyRevealSidecarHeaderBytes + len(reveal.PublicKey) + len(reveal.Proof)
+		if size != int(items[0].Size) {
 			return errors.New("key reveal size differs from announcement")
+		}
+		if !reveal.MatchPreimages(instance) {
+			return protocol.ErrKeyRevealUnavailable
 		}
 		items = items[1:]
 	}

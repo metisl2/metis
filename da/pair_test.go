@@ -1,18 +1,14 @@
 package da
 
 import (
-	"archive/tar"
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -25,10 +21,10 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
-// H13's unsigned candidate straddles the first blob boundary in a Proven Replay batch.
+// The second unsigned candidate straddles the first blob boundary in a Proven Replay batch.
 func TestTwoBlobOpening(t *testing.T) {
-	const first, last = 12, 13
-	records := capacityRecords(t, first, last)
+	const first, last = 1, 2
+	records := pairFixtureRecords(t)
 	profile, err := jsonfile.Read[struct{ BlockIDDomain common.Hash }]("../genesis/profile.json")
 	if err != nil {
 		t.Fatal(err)
@@ -116,53 +112,32 @@ func TestTwoBlobOpening(t *testing.T) {
 	t.Logf("encoded %d bytes, H%d crosses the boundary, precompile gas %d", manifest.EncodedLength, crossHeight, 2*params.BlobTxPointEvaluationPrecompileGas)
 }
 
-func capacityRecords(t *testing.T, first, last int) [][]byte {
+func pairFixtureRecords(t *testing.T) [][]byte {
 	t.Helper()
-	if work := os.Getenv("METIS_CAPACITY_RUN"); work != "" {
-		records := make([][]byte, 0, last-first+1)
-		for height := first; height <= last; height++ {
-			raw, err := os.ReadFile(filepath.Join(work, "history", strconv.Itoa(height)+".ssz"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			records = append(records, raw)
-		}
-		return records
-	}
-	file, err := os.Open("../spec/testvectors/settlement-capacity/history.tar.gz")
+	file, err := os.Open("../spec/testvectors/da/pair/source.ssz.gz")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = file.Close() }()
-	gz, err := gzip.NewReader(file)
+	zipped, err := gzip.NewReader(file)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = gz.Close() }()
-	entries := tar.NewReader(gz)
-	records := make([][]byte, last-first+1)
-	for {
-		h, err := entries.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
+	defer func() { _ = zipped.Close() }()
+	var records [][]byte
+	for range 2 {
+		var length uint32
+		if err := binary.Read(zipped, binary.LittleEndian, &length); err != nil {
 			t.Fatal(err)
 		}
-		if !strings.HasPrefix(h.Name, "history/") || !strings.HasSuffix(h.Name, ".ssz") {
-			continue
+		if length == 0 || length > protocol.MaxRecordBytes {
+			t.Fatalf("invalid signed fixture size %d", length)
 		}
-		height, err := strconv.Atoi(strings.TrimSuffix(filepath.Base(h.Name), ".ssz"))
-		if err != nil {
+		record := make([]byte, length)
+		if _, err := io.ReadFull(zipped, record); err != nil {
 			t.Fatal(err)
 		}
-		if height >= first && height <= last {
-			records[height-first], err = io.ReadAll(entries)
-			if err != nil {
-				t.Fatal(err)
-			}
-		}
+		records = append(records, record)
 	}
-
 	return records
 }

@@ -1,7 +1,9 @@
 package snapshot
 
 import (
+	"bytes"
 	"errors"
+	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -31,8 +33,15 @@ type Base struct {
 	Evidence     checkpoint.AcceptedEvidence
 }
 
+type PublicKeyOpening struct {
+	Key       protocol.KeyRecord
+	PublicKey []byte
+}
+
 type Snapshot struct {
-	OutboxRequests [][]byte `json:",omitempty"`
+	PublicKeys        []PublicKeyOpening
+	PendingPublicKeys []PublicKeyOpening `json:",omitempty"`
+	OutboxRequests    [][]byte           `json:",omitempty"`
 
 	Base
 	Body     []byte
@@ -113,4 +122,49 @@ func (s *Snapshot) VerifyOutbox(domain common.Hash, expected protocol.OutboxChec
 		return errors.New("snapshot checkpoint differs from finalized record")
 	}
 	return nil
+}
+
+// RegisteredKeys derives the immutable historical key set from the ledger
+// included in the authenticated snapshot. Roles and recovered signing history
+// can refer to a key after its first activation.
+func (s *Base) RegisteredKeys() ([]protocol.KeyRecord, error) {
+	var keys []protocol.KeyRecord
+	for _, leaf := range s.Ledger {
+		if leaf.Namespace != state.KeyRecordNamespace {
+			continue
+		}
+		var key protocol.KeyRecord
+		if err := protocol.UnmarshalSSZ(&key, leaf.Data); err != nil {
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	slices.SortFunc(keys, func(a, b protocol.KeyRecord) int { return bytes.Compare(a.KeyID[:], b.KeyID[:]) })
+	for i := 1; i < len(keys); i++ {
+		if keys[i-1].KeyID == keys[i].KeyID {
+			return nil, errors.New("duplicate snapshot key record")
+		}
+	}
+	return keys, nil
+}
+
+// PendingKeyIDs derives the network commitments that can still enter a future
+// Candidate. A Hub request can be pending before its operator supplies any key.
+func (s *Base) PendingKeyIDs() (map[protocol.Hash]bool, error) {
+	ids := make(map[protocol.Hash]bool)
+	for _, leaf := range s.Ledger {
+		if leaf.Namespace != state.PendingKeyNamespace {
+			continue
+		}
+		var item [protocol.HubItemBytes]byte
+		if err := protocol.UnmarshalSSZ(&item, leaf.Data); err != nil {
+			return nil, err
+		}
+		request, err := protocol.DecodeStoredRequest(item)
+		if err != nil {
+			return nil, err
+		}
+		ids[request.KeyID] = true
+	}
+	return ids, nil
 }

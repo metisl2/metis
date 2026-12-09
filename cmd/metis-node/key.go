@@ -27,12 +27,12 @@ func (o *nativeKeyOptions) instance() (protocol.NetworkInstanceID, error) {
 	return protocol.NetworkInstanceID(id), nil
 }
 
-func (o *nativeKeyOptions) open(ctx context.Context) (signing.Key, protocol.KeyRecord, error) {
+func (o *nativeKeyOptions) open(ctx context.Context) (signing.Key, protocol.SigningKey, error) {
 	key, err := signing.OpenNativeKey(ctx, o.file, o.passwordFile, o.keyARN)
 	if err != nil {
-		return nil, protocol.KeyRecord{}, err
+		return nil, protocol.SigningKey{}, err
 	}
-	pub, err := signer.NativeKeyRecord(key)
+	pub, err := signer.NativeSigningKey(key)
 	return key, pub, err
 }
 
@@ -70,7 +70,7 @@ func (o *nativeKeyOptions) publicCommand() *cobra.Command {
 func (o *nativeKeyOptions) revealCommand() *cobra.Command {
 	var hub string
 	var sequence uint64
-	reveal := &cobra.Command{Use: "reveal", Short: "Sign a pending request and print the hex-encoded SSZ KeyReveal", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+	reveal := &cobra.Command{Use: "reveal", Short: "Sign a pending request and print the hex-encoded SSZ KeyRevealSidecar", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		id, err := o.instance()
 		if err != nil {
 			return err
@@ -87,7 +87,11 @@ func (o *nativeKeyOptions) revealCommand() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		raw, err := protocol.MarshalSSZ(&protocol.KeyReveal{Sequence: sequence, Algorithm: pub.Algorithm, PublicKey: pub.PublicKey, Proof: proof[:]})
+		sidecar, err := protocol.NewKeyRevealSidecar(id, sequence, pub.Algorithm, pub.PublicKey, proof[:])
+		if err != nil {
+			return err
+		}
+		raw, err := protocol.MarshalSSZ(&sidecar)
 		if err != nil {
 			return err
 		}

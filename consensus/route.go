@@ -22,6 +22,7 @@ type RouteAuthority struct {
 	Head                               protocol.Head
 	SignaturePolicy                    protocol.SignaturePolicy
 	Operators                          map[uint64]protocol.KeyRecord
+	PublicKey                          func(protocol.KeyRecord) ([]byte, error)
 }
 
 // RouteAuthority derives live transport rights from the installed member state.
@@ -30,10 +31,11 @@ func (n Round) RouteAuthority(halted bool) RouteAuthority {
 	if halted {
 		return a
 	}
-	a.Operators = map[uint64]protocol.KeyRecord{0: n.Native.ValidatorKey.Clone()}
+	a.PublicKey = n.PublicKey
+	a.Operators = map[uint64]protocol.KeyRecord{0: n.Native.ValidatorKey}
 	for index, m := range n.Native.Members {
 		if m.Permission && !m.Exiting && !m.Exited {
-			a.Operators[index] = m.Key.Clone()
+			a.Operators[index] = m.Key
 		}
 	}
 	return a
@@ -42,7 +44,7 @@ func (n Round) RouteAuthority(halted bool) RouteAuthority {
 // AllowsRegisteredRoute checks the current operator and lifetime of a previously verified route.
 func (a RouteAuthority) AllowsRegisteredRoute(r *protocol.RolePeerRecord, now uint64) bool {
 	key, ok := a.Operators[r.Index]
-	return ok && key.ID(protocol.NetworkInstanceID(a.Instance)) == r.KeyID && a.SignaturePolicy.Allows(key.Algorithm) && r.Issued <= now && now < r.Expires
+	return ok && key.KeyID == r.KeyID && a.SignaturePolicy.Allows(key.Algorithm) && r.Issued <= now && now < r.Expires
 }
 
 func (a RouteAuthority) check(r *protocol.RolePeerRecord, peer []byte, now uint64) error {
@@ -67,7 +69,11 @@ func (a RouteAuthority) VerifyRoute(s protocol.SignedRoute, peer []byte, now uin
 	if err != nil {
 		return err
 	}
-	if err = a.SignaturePolicy.VerifyDigest(protocol.SignDigest(d), s.Signature, a.Operators[s.Record.Index]); err != nil {
+	key, err := a.Operators[s.Record.Index].Resolve(protocol.NetworkInstanceID(a.Instance), a.PublicKey)
+	if err != nil {
+		return err
+	}
+	if err = a.SignaturePolicy.VerifyDigest(protocol.SignDigest(d), s.Signature, key); err != nil {
 		return errors.New("invalid role routing signature")
 	}
 	return nil
@@ -77,7 +83,7 @@ var ErrRouteSignerUnauthorized = errors.New("route signer differs from authorize
 
 func (a RouteAuthority) Sign(ctx context.Context, s *rolesigner.Signer, index uint64, peer []byte, now uint64) (protocol.SignedRoute, error) {
 	key := s.Key()
-	if permitted, ok := a.Operators[index]; !ok || !permitted.Equal(key) || !a.SignaturePolicy.Allows(key.Algorithm) {
+	if permitted, ok := a.Operators[index]; !ok || permitted != key.Record(protocol.NetworkInstanceID(a.Instance)) || !a.SignaturePolicy.Allows(key.Algorithm) {
 		return protocol.SignedRoute{}, ErrRouteSignerUnauthorized
 	}
 	return SignPeerRecord(ctx, s, a.Instance, index, peer, now)

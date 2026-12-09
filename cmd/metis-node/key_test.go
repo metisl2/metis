@@ -47,7 +47,7 @@ func TestNativeKeyCommands(t *testing.T) {
 				}
 				flags = []string{"--key-file", file, "--password-file", password}
 			}
-			pub := protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, PublicKey: publicKey.Bytes()}
+			pub := protocol.SigningKey{Algorithm: protocol.MLDSA65Algorithm, PublicKey: publicKey.Bytes()}
 			keyID := pub.ID(protocol.NetworkInstanceID(instance))
 			run := func(action string, extra ...string) []byte {
 				t.Helper()
@@ -79,12 +79,17 @@ func TestNativeKeyCommands(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var reveal protocol.KeyReveal
-			if err := protocol.UnmarshalSSZ(&reveal, data); err != nil {
+			var sidecar protocol.KeyRevealSidecar
+			if err := protocol.UnmarshalSSZ(&sidecar, data); err != nil {
 				t.Fatal(err)
 			}
 			request := protocol.HubRequest{Sequence: 42, Instance: instance, KeyID: keyID}
-			if got, err := reveal.AuthenticatedKey(request, hub, protocol.SignaturePolicyFor(testkeys.Profile)); err != nil || !got.Equal(pub) {
+			if sidecar.Reveal.Sequence != request.Sequence || sidecar.Reveal.Algorithm != pub.Algorithm || sidecar.Reveal.KeyID != keyID || !bytes.Equal(sidecar.PublicKey, pub.PublicKey) {
+				t.Fatal("reveal sidecar differs from the request and selected key")
+			}
+			policy := protocol.SignaturePolicyFor(testkeys.Profile)
+			outcome, err := policy.VerifyKeyRevealWitness(protocol.NetworkInstanceID(instance), sidecar.Reveal, protocol.SignDigest(request.ProofDigest(hub)), &sidecar)
+			if err != nil || outcome != protocol.KeyRevealValid {
 				t.Fatal("invalid RequestHub opening", err)
 			}
 		})

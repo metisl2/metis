@@ -226,7 +226,7 @@ func TestFinalizedReplayRetainsSource(t *testing.T) {
 	if err := n.StageHistory(&src); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.ApplyFinalizedReplay(t.Context(), &input); err != nil {
+	if err := n.ApplyAcceptedReplay(t.Context(), &input); err != nil {
 		t.Fatal(err)
 	}
 	if err := n.Close(); err != nil {

@@ -162,10 +162,17 @@ func replayDA(ctx context.Context, out io.Writer, image *genesis.Image, dir, his
 	}
 	defer func() { err = errors.Join(err, json.NewEncoder(out).Encode(result)) }()
 	for _, batch := range batches {
-		if gap := replayBatch(ctx, image, n, history, checkpointPath, batch, archives, &through); gap != nil {
-			result.Gap = gap
-			return fmt.Errorf("replay stopped at H%d, Batch %s: %s", gap.Height, gap.BatchID, gap.Reason)
+		head, gap := replayBatch(ctx, image, n, history, batch, archives)
+		if gap == nil {
+			if err := saveReplayCheckpoint(filepath.Dir(checkpointPath), checkpointPath, replayCheckpoint{batch.ID, head}); err != nil {
+				gap = &replayGap{head.H, batch.Accepted.BatchID, nil, err.Error()}
+			}
 		}
+		if gap != nil {
+			result.Gap = gap
+			return gap
+		}
+		through = head.H
 	}
 	head := n.Head()
 	if len(batches) != 0 || snapshot != "" {
@@ -213,10 +220,14 @@ func resumeReplay(n *metisnode.Node, path string, batches []l1sync.BatchPublicat
 	return nil, 0, errors.New("replay checkpoint does not belong to the requested finalized history")
 }
 
-func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, history, path string, batch l1sync.BatchPublication, archives dastore.Archives, verified *uint64) *replayGap {
+func (g *replayGap) Error() string {
+	return fmt.Sprintf("replay stopped at H%d, Batch %s: %s", g.Height, g.BatchID, g.Reason)
+}
+
+func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, history string, batch l1sync.BatchPublication, archives dastore.Archives) (protocol.Head, *replayGap) {
 	m, batchID := batch.Manifest, batch.Accepted.BatchID
-	bad := func(height uint64, blobIndex *int, cause error) *replayGap {
-		return &replayGap{height, batchID, blobIndex, cause.Error()}
+	bad := func(height uint64, blobIndex *int, cause error) (protocol.Head, *replayGap) {
+		return protocol.Head{}, &replayGap{height, batchID, blobIndex, cause.Error()}
 	}
 	if err := archives.VerifyManifest(ctx, m, batchID); err != nil {
 		return bad(m.StartHeight, nil, err)
@@ -235,7 +246,7 @@ func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, h
 	}
 	parent, err := n.Records().BlockIDAt(m.StartHeight - 1)
 	if err != nil || parent != m.ParentBlockID {
-		return bad(m.StartHeight, nil, errors.Join(err, errors.New("finalized publication differs from the installed parent")))
+		return bad(m.StartHeight, nil, errors.Join(err, errors.New("accepted publication differs from the installed parent")))
 	}
 	for i := range records {
 		h := m.StartHeight + uint64(i)
@@ -247,11 +258,7 @@ func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, h
 	if err != nil {
 		return bad(m.EndHeight, nil, err)
 	}
-	if err := saveReplayCheckpoint(filepath.Dir(path), path, replayCheckpoint{batch.ID, head}); err != nil {
-		return bad(m.EndHeight, nil, err)
-	}
-	*verified = head.H
-	return nil
+	return head, nil
 }
 
 // Compare any installed signed or unsigned prefix before replaying new heights.
@@ -262,14 +269,14 @@ func applyReplayInput(ctx context.Context, n *metisnode.Node, history string, he
 			return err
 		}
 		if !reflect.DeepEqual(installed, *input) {
-			return errors.New("installed record differs from finalized replay inputs")
+			return errors.New("installed record differs from accepted replay inputs")
 		}
 		return nil
 	}
 	if err := stageHistory(n, history, height); err != nil {
 		return err
 	}
-	return n.ApplyFinalizedReplay(ctx, input)
+	return n.ApplyAcceptedReplay(ctx, input)
 }
 
 func installedReplayEndpoint(n *metisnode.Node, batch l1sync.BatchPublication) (protocol.Head, error) {

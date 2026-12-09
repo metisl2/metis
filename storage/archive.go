@@ -117,8 +117,17 @@ func FirstSignedRecord(db ethdb.Iteratee, from, through uint64) (uint64, error) 
 	}
 	return 0, rows.Error()
 }
+
+const authenticatedReplayPrefix = "authenticated-replay/"
+
 func AuthenticatedReplayKey(h uint64) []byte {
-	return binary.BigEndian.AppendUint64([]byte("authenticated-replay/"), h)
+	return binary.BigEndian.AppendUint64([]byte(authenticatedReplayPrefix), h)
+}
+
+func HasAuthenticatedReplay(db ethdb.Iteratee) (bool, error) {
+	rows := db.NewIterator([]byte(authenticatedReplayPrefix), nil)
+	defer rows.Release()
+	return rows.Next(), rows.Error()
 }
 
 func WitnessKey(h uint64) []byte { return binary.BigEndian.AppendUint64([]byte("witness/"), h) }

@@ -181,7 +181,7 @@ func rustackValidatorGenesis(t *testing.T, client *kms.Client, arn string, publi
 		t.Fatal(err)
 	}
 	manifest.Validator.Key = publicKey
-	key := protocol.KeyRecord{Algorithm: manifest.Validator.Algorithm, PublicKey: publicKey}
+	key := protocol.SigningKey{Algorithm: manifest.Validator.Algorithm, PublicKey: publicKey}
 	digest := protocol.GenesisProofDigest(protocol.NetworkInstanceID(manifest.Instance), 0, common.Address{}, manifest.Validator.Beneficiary, key)
 	proof, err := client.Sign(t.Context(), &kms.SignInput{
 		KeyId: &arn, Message: digest[:], MessageType: kmstypes.MessageTypeRaw,

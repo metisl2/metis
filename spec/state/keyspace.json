@@ -29,7 +29,7 @@
     {"id":19,"name":"PaymentQueueItem","identity":["position:u64"],"value":"u64"},
     {"id":20,"name":"MaturityHeapNode","identity":["position:u64"],"value":["matureAt:u64","requestSequence:u64"]},
     {"id":21,"name":"L2OutboxCheckpoint","identity":[],"value":["sourceDomain:bytes32","root:bytes32","globalCount:u64"],"absentUntil":"first enabled Outbox checkpoint"},
-    {"id":22,"name":"KeyRecord","identity":["keyID:bytes32"],"value":["algorithm:u16","publicKey:ByteList[8192]"]},
+    {"id":22,"name":"KeyRecord","identity":["keyID:bytes32"],"value":["algorithm:u16","keyID:Bytes32"]},
     {"id":23,"name":"PendingKeyRequest","identity":["sequence:u64"],"value":"bytes512","encoding":"canonical ABI Hub request"}
   ]
 }

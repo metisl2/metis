@@ -171,7 +171,7 @@ impl<'a> NativeParent<'a> {
         for (i, m) in self.members.iter().enumerate() {
             let k = (i as u64 + 1).to_le_bytes();
             let identity = &m.identity;
-            let id = identity.key.id(self.network.0.0);
+            let id = identity.key.key_id;
             put(namespace::KEY_RECORD, &id, key_record_root(&identity.key))?;
             put(
                 namespace::IDENTITY,
@@ -193,7 +193,7 @@ impl<'a> NativeParent<'a> {
             }
         }
         let c = &self.config;
-        let id = c.validator.id(self.network.0.0);
+        let id = c.validator.key_id;
         put(namespace::KEY_RECORD, &id, key_record_root(&c.validator))?;
         put(
             namespace::VALIDATOR,
@@ -275,25 +275,39 @@ impl<'a> NativeParent<'a> {
     pub fn apply(
         mut self,
         r: &ReplayInputs,
+        witnesses: Option<&[crate::key_reveal::KeyRevealSidecar]>,
         requests: &[crate::hub::HubRequest],
         hub: [u8; 20],
         updated_source: Option<Root>,
         outbox: Option<crate::bridge::Checkpoint>,
     ) -> Result<Effects> {
         self.bidder(&r.winner.bid, r.open.open_time)?;
-        let key_penalty =
-            r.header.kind == 3 && r.body.predicate == crate::normal::INVALID_KEY_REVEAL;
+        let fault = r.body.key_reveal_fault()?;
+        let key_penalty = r.header.kind == 3 && fault.is_some();
         let resolved = if r.header.kind == 1 || key_penalty {
             use ssz::Decode;
             let input = crate::normal::Input::from_ssz_bytes(&r.original_input)
                 .map_err(|_| anyhow::anyhow!("invalid candidate input"))?;
             let policy = crate::SignaturePolicy::for_profile(r.open.protocol_profile)?;
-            let keys = self.resolve_key_reveals(&input.key_reveals, hub, &policy)?;
+            let keys =
+                self.resolve_key_reveals(&input.key_reveals, witnesses, fault, hub, &policy)?;
             if key_penalty {
-                ensure!(keys.is_none(), "key reveal penalty lacks an invalid reveal");
+                let actual = keys
+                    .err()
+                    .context("key reveal penalty lacks an invalid reveal")?;
+                ensure!(
+                    Some(&actual) == fault,
+                    "key reveal fault locator differs from the first objective fault"
+                );
                 Vec::new()
             } else {
-                let keys = keys.context("invalid candidate key reveal")?;
+                let keys = keys.map_err(|fault| {
+                    anyhow::anyhow!(
+                        "invalid candidate key reveal at index {} stage {}",
+                        fault.index,
+                        fault.stage
+                    )
+                })?;
                 ensure!(
                     input.bid_gwei == r.winner.bid.amount,
                     "candidate quote differs"

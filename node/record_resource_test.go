@@ -2,6 +2,7 @@ package node
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"crypto/sha3"
@@ -196,7 +197,7 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 // The SSZ fixed section includes offsets and the round-zero recovery union.
 func TestRecordSizeEnvelope(t *testing.T) {
 	const signatureBytes = 3309
-	const base = 1027 + 2*(4+signatureBytes)
+	const base = 1027 + 2*(4+signatureBytes) + 2*4 // Detached witness list offsets.
 	const signedNotice = 6*32 + 5*8 + 2 + 4 + signatureBytes
 	for _, kind := range []protocol.CommitResult{protocol.Normal, protocol.NoReveal, protocol.InvalidPayload} {
 		for _, round := range []uint64{0, 1} {
@@ -347,12 +348,14 @@ func TestMaximumRecoveryRecords(t *testing.T) {
 			t.Fatal(err)
 		}
 		checkFullAuctionReceipts(t, f, r)
-		want := 1059776
+		// The signed archive adds two list offsets and two bounded signing keys.
+		const witnessBytes = 2*4 + 2*(4+2+4+1952)
+		want := 1059776 + witnessBytes
 		if kind == protocol.Normal {
-			want = 11200 + len(original)
+			want = 11200 + len(original) + witnessBytes
 		}
 		if kind == protocol.NoReveal {
-			want = 11200
+			want = 11200 + witnessBytes
 		}
 		if len(raw) != want || r.Header.Kind != uint8(kind) || r.Body.Recovery.DecisionRecoveryRound != 1 {
 			t.Fatalf("kind %d: len %d round %d", kind, len(raw), r.Body.Recovery.DecisionRecoveryRound)
@@ -395,16 +398,9 @@ func TestMaximumRecoveryRecords(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		statements, err := inputs.AuthStatements(protocol.BlockIDDomain(f.n.profile.BlockDomain))
+		step.AuthStatementRoots, err = inputs.AuthRoots(protocol.BlockIDDomain(f.n.profile.BlockDomain))
 		if err != nil {
 			t.Fatal(err)
-		}
-		for j := range statements {
-			root, err := protocol.HashTreeRoot(&statements[j])
-			if err != nil {
-				t.Fatal(err)
-			}
-			step.AuthStatementRoots = append(step.AuthStatementRoots, root)
 		}
 	}
 }
@@ -416,12 +412,50 @@ func malformedResourceOffer(f *requestHistory, evidence []byte) consensus.Offer 
 			return protocol.SignedBid{}, err
 		}
 		d := protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, evidence)
-		b := protocol.Bid{SequencerKeyID: f.n.native.Members[1].Key.ID(protocol.NetworkInstanceID(o.Instance)), AuctionID: id, SequencerIndex: 1, Amount: 2, Payload: protocol.PayloadCommitment(protocol.Hash(id), d, nil)}
+		b := protocol.Bid{SequencerKeyID: f.n.native.Members[1].Key.KeyID, AuctionID: id, SequencerIndex: 1, Amount: 2, Payload: protocol.PayloadCommitment(protocol.Hash(id), d, nil)}
 		sig, err := f.seq.SignBid(ctx, &o, &b, evidence, &f.clock)
 		return protocol.SignedBid{Bid: b, Signature: sig, Descriptor: d}, err
 	}, Deliver: func(context.Context, protocol.SignedSelection, protocol.DecisionRecovery) (consensus.Delivery, error) {
 		return consensus.Delivery{OriginalInput: evidence}, nil
 	}}
+}
+
+// A small signed prefix and one executable data payload cross exactly one
+// physical Blob boundary. The exported source is consumed by the KZG pair test.
+func TestTwoBlobFixtureHistory(t *testing.T) {
+	f := newRequestNodes(t, testgenesis.Approved(t))
+	f.normal()
+	to := f.other.Address()
+	data := make([]byte, da.BlobCapacity+da.BlobCapacity/2)
+	rules := f.n.config.Rules(new(big.Int).SetUint64(f.n.head.E+1), true, f.n.head.Time+1)
+	gas, err := core.FloorDataGas(rules, to, &to, common.U2560, data, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.normal(f.resourceTx(0, gas, &to, data))
+	first, second := f.steps[0].Record, f.steps[1].Record
+	_, blobs, err := da.BuildBatch([][]byte{first, second}, protocol.BlockIDDomain(f.n.profile.BlockDomain))
+	if err != nil || len(blobs) != 2 {
+		t.Fatalf("two-Blob signed carrier: %d blobs, %v", len(blobs), err)
+	}
+	if path := os.Getenv("METIS_BLOB_PAIR_SOURCE"); path != "" {
+		var packed bytes.Buffer
+		zipped := gzip.NewWriter(&packed)
+		for _, record := range [][]byte{first, second} {
+			if err := binary.Write(zipped, binary.LittleEndian, uint32(len(record))); err != nil { // #nosec G115 -- two bounded signed records.
+				t.Fatal(err)
+			}
+			if _, err = zipped.Write(record); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := zipped.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, packed.Bytes(), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 // Exercise the largest legal opening list with ordinary signed NORMALs. Fill each

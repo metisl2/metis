@@ -75,12 +75,14 @@ type History struct {
 type installedView = History
 
 type nodeRuntime struct {
-	keyReveals         map[uint64]QueuedKeyReveal // protected by coordinator
-	keyRevealsPrunedAt uint64
-	coordinator        sync.Mutex
-	published          atomic.Pointer[History]
-	logIndex           atomic.Pointer[filtermaps.FilterMaps]
-	logDisabled        atomic.Bool
+	keyReveals          map[protocol.KeyRevealCommitment]QueuedKeyReveal // protected by coordinator
+	keyRevealCounts     map[uint64]int
+	preferredKeyReveals map[uint64]protocol.KeyRevealCommitment
+	keyRevealsPrunedAt  uint64
+	coordinator         sync.Mutex
+	published           atomic.Pointer[History]
+	logIndex            atomic.Pointer[filtermaps.FilterMaps]
+	logDisabled         atomic.Bool
 }
 
 // Node's working state is driven serially by its in-process coordinator.
@@ -386,6 +388,16 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 	if expected != nil && next.head != *expected {
 		return errors.New("independent replay differs")
 	}
+	network := protocol.NetworkInstanceID(n.profile.Instance)
+	for _, signer := range r.SignerKeys {
+		ref := signer.Record(network)
+		if _, err := n.PublicKey(ref); err == nil {
+			continue
+		}
+		if err := n.RetainPublicKey(ref, signer.PublicKey); err != nil {
+			return err
+		}
+	}
 	plan := r.Open.PublicationPlan
 	if err := n.prepareRecord(data, plan, next.head.ExecutionRoot); err != nil {
 		return err
@@ -568,6 +580,9 @@ func (n *Node) archiveTransition(next transition, plan common.Hash, key, data []
 	defer rows.Close()
 	if next.head.E != n.head.E {
 		c := next.candidate
+		if err := n.archiveKeyReveals(rows, c, next.head.H); err != nil {
+			return err
+		}
 		if err := n.archiveVaultFlows(rows, c); err != nil {
 			return err
 		}
@@ -668,8 +683,8 @@ func (n *Node) Export(h uint64) (record, witness []byte, err error) {
 	return storage.ReadArchive(n.cl, h)
 }
 
-func (n *Node) PreExecuteNormal(ctx context.Context, o *protocol.Open, index uint64, input *protocol.Input) (*consensus.CandidateTransition, error) {
-	return n.round().PreExecuteNormal(ctx, o, index, input)
+func (n *Node) PreExecuteNormal(ctx context.Context, o *protocol.Open, index uint64, input *protocol.Input, witnesses ...protocol.KeyRevealSidecar) (*consensus.CandidateTransition, error) {
+	return n.round().PreExecuteNormal(ctx, o, index, input, witnesses...)
 }
 
 func (n *Node) openCandidateState(root common.Hash) (*elstate.StateDB, error) {
@@ -737,12 +752,7 @@ func (n *History) ReplayLedger(ctx context.Context, target protocol.Head) (proto
 }
 
 func copyNativeRoles(native state.BidState) state.BidState {
-	native.ValidatorKey = native.ValidatorKey.Clone()
 	native.Members = maps.Clone(native.Members)
-	for index, member := range native.Members {
-		member.Key = member.Key.Clone()
-		native.Members[index] = member
-	}
 	return native
 }
 

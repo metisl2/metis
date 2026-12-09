@@ -349,7 +349,7 @@ func TestMixedHistory(t *testing.T) {
 			if err != nil {
 				return protocol.SignedBid{}, err
 			}
-			b := protocol.Bid{SequencerKeyID: n.native.Members[index].Key.ID(protocol.NetworkInstanceID(o.Instance)), AuctionID: id, SequencerIndex: index, Amount: quote, Payload: protocol.PayloadCommitment(protocol.Hash(id), d, nil), ExecutionHash: common.Hash{}}
+			b := protocol.Bid{SequencerKeyID: n.native.Members[index].Key.KeyID, AuctionID: id, SequencerIndex: index, Amount: quote, Payload: protocol.PayloadCommitment(protocol.Hash(id), d, nil), ExecutionHash: common.Hash{}}
 			sig, err := s.SignBid(t.Context(), &o, &b, raw, &clock)
 			return protocol.SignedBid{Bid: b, Signature: sig, Descriptor: d}, err
 		}, Deliver: func(context.Context, protocol.SignedSelection, protocol.DecisionRecovery) (consensus.Delivery, error) {
@@ -445,7 +445,7 @@ func checkRecoveredAbsence(t *testing.T, replica *Node, r *protocol.Record) {
 	}
 	signatures := r.RawSignatures()
 	signatures[0], signatures[1] = signatures[1], signatures[0]
-	swapped, err := inputs.WithSignatures(signatures)
+	swapped, err := inputs.WithWitnesses(signatures, r.SignerKeys, r.KeyRevealWitnesses)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -453,7 +453,7 @@ func checkRecoveredAbsence(t *testing.T, replica *Node, r *protocol.Record) {
 		t.Fatalf("swapped winning Bid and RecoveryNotice signatures: %v", err)
 	}
 	inputs.Body.DecisionRecoveryRound++
-	if _, err := inputs.WithSignatures(signatures); !errors.Is(err, protocol.ErrDecisionRecovery) {
+	if _, err := inputs.WithWitnesses(signatures, r.SignerKeys, r.KeyRevealWitnesses); !errors.Is(err, protocol.ErrDecisionRecovery) {
 		t.Fatalf("notice from a different recovery round: %v", err)
 	}
 	bad := *notice
@@ -477,7 +477,7 @@ func checkExecutionMismatch(t *testing.T, replica *Node, r *protocol.Record, raw
 	if err := protocol.UnmarshalSSZ(&input, r.OriginalInput); err != nil {
 		t.Fatal(err)
 	}
-	candidate, err := replica.PreExecuteNormal(t.Context(), &r.Open, r.Winner.Bid.SequencerIndex, &input)
+	candidate, err := replica.PreExecuteNormal(t.Context(), &r.Open, r.Winner.Bid.SequencerIndex, &input, r.KeyRevealWitnesses...)
 	if err != nil {
 		t.Fatal(err)
 	}

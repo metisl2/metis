@@ -9,25 +9,25 @@ import (
 	"github.com/metisl2/metis/storage"
 )
 
-// ApplyFinalizedReplay runs one height in a disposable, offline recovery
-// workspace. The caller must authenticate the specific Accepted publication and
-// the complete carrier before calling. Publish the workspace only after checking
-// the complete range against its Accepted post-anchor.
-func (n *Node) ApplyFinalizedReplay(ctx context.Context, replay *protocol.ReplayRecord) error {
+// ApplyAcceptedReplay runs one height in a disposable recovery workspace.
+// The caller must authenticate the specific Accepted publication and its
+// complete carrier, then compare the full replayed range to the Accepted
+// post-anchor. Only finalized recovery can install the workspace durably.
+func (n *Node) ApplyAcceptedReplay(ctx context.Context, replay *protocol.ReplayRecord) error {
 	if n.halted {
 		return consensus.ErrSafetyHalt
 	}
 	if n.observed != nil || replay.Header.Height != n.head.H+1 {
-		return errors.New("finalized replay requires the next height in an offline workspace")
+		return errors.New("accepted replay requires the next height in an offline workspace")
 	}
 	pending, err := storage.PendingRecord(n.cl)
 	if err != nil {
 		return err
 	}
 	if pending != nil {
-		return errors.New("pending native commit in finalized replay workspace")
+		return errors.New("pending native commit in accepted replay workspace")
 	}
-	next, err := n.verifyFinalizedReplay(ctx, replay)
+	next, err := n.verifyAcceptedReplay(ctx, replay)
 	if err != nil {
 		return err
 	}
@@ -41,7 +41,7 @@ func (n *Node) ApplyFinalizedReplay(ctx context.Context, replay *protocol.Replay
 	return n.publish(next, replay.Open.PublicationPlan, storage.AuthenticatedReplayKey(next.head.H), data)
 }
 
-func (n *Node) verifyFinalizedReplay(ctx context.Context, r *protocol.ReplayRecord) (transition, error) {
+func (n *Node) verifyAcceptedReplay(ctx context.Context, r *protocol.ReplayRecord) (transition, error) {
 	result, err := n.verificationRound().ReplayAccepted(ctx, r, protocol.BlockIDDomain(n.profile.BlockDomain))
 	if err != nil {
 		return transition{}, err
@@ -66,7 +66,7 @@ func (n *Node) verifyStoredTransition(ctx context.Context, height uint64) (trans
 		if err := protocol.UnmarshalSSZ(&input, data); err != nil {
 			return transition{}, err
 		}
-		return n.verifyFinalizedReplay(ctx, &input)
+		return n.verifyAcceptedReplay(ctx, &input)
 	}
 	data, err := n.cl.Get(storage.RecordKey(height))
 	if err != nil {
@@ -76,5 +76,9 @@ func (n *Node) verifyStoredTransition(ctx context.Context, height uint64) (trans
 	if err != nil {
 		return transition{}, err
 	}
-	return n.verify(ctx, r)
+	result, err := n.verificationRound().Verify(ctx, r, protocol.BlockIDDomain(n.profile.BlockDomain))
+	if err != nil {
+		return transition{}, err
+	}
+	return n.verifiedTransition(r.Open.PublicationPlan, result)
 }

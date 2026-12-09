@@ -1,6 +1,6 @@
 use alloy_primitives::{B256, hex};
 use metis_protocol::{
-    BlockIDDomain, Hash, HeaderRoot, KeyRecord, derive_block_id,
+    BlockIDDomain, Hash, HeaderRoot, SigningKey, derive_block_id,
     normal::ReplayRecord,
     signature_batch::{
         SignatureAggregation, SignatureBatchVerifier, SignaturePublicValues, append_auth_height,
@@ -15,8 +15,8 @@ fn bytes(value: &Value) -> Vec<u8> {
     hex::decode(value.as_str().unwrap()).unwrap()
 }
 
-fn key(value: &Value) -> KeyRecord {
-    KeyRecord {
+fn key(value: &Value) -> SigningKey {
+    SigningKey {
         algorithm: value["Algorithm"].as_u64().unwrap().try_into().unwrap(),
         public_key: ssz_types::VariableList::new(bytes(&value["Key"])).unwrap(),
     }
@@ -115,6 +115,7 @@ fn signature_batch_and_aggregation() {
         let mut verifier = SignatureBatchVerifier::new(range, profile_id, domain).unwrap();
         for record in &records[start..end] {
             let inputs = record.replay_inputs();
+            let reveals = record.key_reveal_witnesses.to_vec();
             let bidder = &bidders[usize::try_from(record.winner.bid.sequencer_index - 1).unwrap()];
             let mut keys = vec![bidder];
             let mut signatures: Vec<&[u8]> = vec![&record.winner.signature];
@@ -126,13 +127,13 @@ fn signature_batch_and_aggregation() {
             signatures.push(&record.signature);
 
             let err = verifier
-                .push(&inputs, &keys[..keys.len() - 1], &signatures)
+                .push(&inputs, &keys[..keys.len() - 1], &signatures, &reveals)
                 .unwrap_err();
             assert_eq!(err.to_string(), "incomplete signature witness");
             let mut wrong_keys = keys.clone();
             wrong_keys.swap(0, keys.len() - 1);
             let err = verifier
-                .push(&inputs, &wrong_keys, &signatures)
+                .push(&inputs, &wrong_keys, &signatures, &reveals)
                 .unwrap_err();
             assert_eq!(err.to_string(), "signature witness KeyID mismatch");
             let mut corrupt = signatures[0].to_vec();
@@ -140,16 +141,36 @@ fn signature_batch_and_aggregation() {
             let mut wrong_signatures = signatures.clone();
             wrong_signatures[0] = &corrupt;
             let err = verifier
-                .push(&inputs, &keys, &wrong_signatures)
+                .push(&inputs, &keys, &wrong_signatures, &reveals)
                 .unwrap_err();
             assert_eq!(err.to_string(), "invalid native signature");
+            if !reveals.is_empty() {
+                let err = verifier.push(&inputs, &keys, &signatures, &[]).unwrap_err();
+                assert_eq!(err.to_string(), "incomplete key reveal witness");
+                let mut substituted = reveals.clone();
+                substituted[0].proof[0] ^= 1;
+                let err = verifier
+                    .push(&inputs, &keys, &signatures, &substituted)
+                    .unwrap_err();
+                assert_eq!(err.to_string(), "key reveal preimage unavailable");
+                if reveals.len() > 1 {
+                    let mut reordered = reveals.clone();
+                    reordered.swap(0, 1);
+                    let err = verifier
+                        .push(&inputs, &keys, &signatures, &reordered)
+                        .unwrap_err();
+                    assert_eq!(err.to_string(), "key reveal preimage unavailable");
+                }
+            }
             wrong_signatures = signatures.clone();
             wrong_signatures.swap(0, signatures.len() - 1);
             let err = verifier
-                .push(&inputs, &keys, &wrong_signatures)
+                .push(&inputs, &keys, &wrong_signatures, &reveals)
                 .unwrap_err();
             assert_eq!(err.to_string(), "invalid native signature");
-            verifier.push(&inputs, &keys, &signatures).unwrap();
+            verifier
+                .push(&inputs, &keys, &signatures, &reveals)
+                .unwrap();
         }
         verifier.finish().unwrap()
     };
@@ -175,4 +196,91 @@ fn signature_batch_and_aggregation() {
         aggregation.push_child(last, &roots[split..]).unwrap();
         assert_eq!(aggregation.finish().unwrap(), expected);
     }
+}
+
+#[test]
+fn exact_negative_key_reveal_witness() {
+    let history = Command::new("gzip")
+        .args([
+            "-dc",
+            "../../spec/testvectors/requests/TestInvalidKeyReveal.json.gz",
+        ])
+        .output()
+        .unwrap();
+    assert!(history.status.success());
+    let history: Value = serde_json::from_slice(&history.stdout).unwrap();
+    let step = &history["Steps"][2];
+    let record = ReplayRecord::decode_canonical(&bytes(&step["Record"])).unwrap();
+    let roots: Vec<[u8; 32]> = step["AuthStatementRoots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| bytes(v).try_into().unwrap())
+        .collect();
+    let genesis: Value =
+        serde_json::from_str(include_str!("../../../spec/genesis/manifest.json")).unwrap();
+    let profile: Value =
+        serde_json::from_str(include_str!("../../../genesis/profile.json")).unwrap();
+    let domain = BlockIDDomain(Hash(bytes(&profile["BlockIDDomain"]).try_into().unwrap()));
+    let validator = key(&genesis["Validator"]);
+    let index = usize::try_from(record.winner.bid.sequencer_index - 1).unwrap();
+    let winner = key(&genesis["Sequencers"][index]);
+    let keys = [&winner, &validator];
+    let inputs = record.replay_inputs();
+    let reveals = record.key_reveal_witnesses.to_vec();
+    assert_eq!(reveals.len(), 16);
+    assert_eq!(inputs.auth_roots(domain).unwrap(), roots);
+
+    let height = record.header.height;
+    let network = B256::from(record.open.instance);
+    let source = B256::from(record.open.protocol_profile);
+    let parent = B256::from(record.header.parent_id);
+    let last = B256::from(
+        derive_block_id(HeaderRoot(Hash(record.header.tree_hash_root().0)), domain)
+            .0
+            .0,
+    );
+    let signature_profile = B256::repeat_byte(1);
+    let expected = SignaturePublicValues {
+        network_instance_id: network,
+        source_profile_id: source,
+        signature_profile_id: signature_profile,
+        start_height: height,
+        end_height: height,
+        parent_block_id: parent,
+        last_block_id: last,
+        auth_list_commitment: append_auth_height(
+            initial_auth_list_commitment(network, source, height, height, parent),
+            height,
+            &roots,
+        )
+        .unwrap(),
+    };
+    let mut verifier = SignatureBatchVerifier::new(expected, signature_profile, domain).unwrap();
+    let wrong_fault = ReplayRecord::decode_canonical(&bytes(&step["WrongKeyRevealFault"])).unwrap();
+    let wrong_inputs = wrong_fault.replay_inputs();
+    let wrong_reveals = &wrong_fault.key_reveal_witnesses[..15];
+    assert_eq!(wrong_reveals.len(), 15);
+    let error = verifier
+        .push(
+            &wrong_inputs,
+            &keys,
+            &[&wrong_fault.winner.signature, &wrong_fault.signature],
+            wrong_reveals,
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "key reveal authentication outcome mismatch"
+    );
+
+    let sigs: [&[u8]; 2] = [&record.winner.signature, &record.signature];
+    let mut unbound_proof = reveals.clone();
+    unbound_proof[15].proof[0] ^= 1;
+    let error = verifier
+        .push(&inputs, &keys, &sigs, &unbound_proof)
+        .unwrap_err();
+    assert_eq!(error.to_string(), "key reveal preimage unavailable");
+    verifier.push(&inputs, &keys, &sigs, &reveals).unwrap();
+    assert_eq!(verifier.finish().unwrap(), expected);
 }

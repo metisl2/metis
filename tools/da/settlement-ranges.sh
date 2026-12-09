@@ -20,6 +20,10 @@ for name in fulu gloas; do
   fi
   node tools/da/accept-local.mjs "$work" "$name"
 done
+if [[ ${2:-} == safe ]]; then
+  source tools/da/archive-fixture.sh "$work"
+  METIS_SAFE_REPLAY_RUN="$PWD/$work" go test -v -count=1 ./cmd/metis-replay -run '^TestSafeDAReplayOnEthereum$'
+fi
 accepted=$(jq -er .acceptedID "$work/gloas.accepted.json")
 node tools/genesis/register-checkpoint.mjs "$work" consume-accepted "$accepted"
 for name in fulu gloas; do

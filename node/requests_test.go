@@ -43,6 +43,7 @@ import (
 	rolesigner "github.com/metisl2/metis/signer"
 	chainsnapshot "github.com/metisl2/metis/snapshot"
 	"github.com/metisl2/metis/state"
+	"github.com/metisl2/metis/storage"
 	"github.com/metisl2/metis/txpool"
 )
 
@@ -55,6 +56,7 @@ type requestStep struct {
 	RetiredResultSignature hexutil.Bytes                  `json:",omitempty"`
 	RetiredBidSignature    hexutil.Bytes                  `json:",omitempty"`
 	FalseKeyRevealPenalty  hexutil.Bytes                  `json:",omitempty"`
+	WrongKeyRevealFault    hexutil.Bytes                  `json:",omitempty"`
 	Record, Header         hexutil.Bytes
 	Requests               []hexutil.Bytes
 	Withdrawals            types.Withdrawals
@@ -796,7 +798,7 @@ func TestRightToHistoricalReward(t *testing.T) {
 	// The new owner holds a valid PoP for the second sequencer's occupied key.
 	op := f.other.PublicKey()
 	f.normal(f.tx(2, hub, 0, "setSequencerKey", uint64(1), f.keyID(op)), f.tx(2, hub, 0, "nominateOwner", uint64(1), payout))
-	f.withReveals([]protocol.KeyReveal{f.reveal(9, fixtureFor(f.other).key)}, f.tx(2, hub, 0, "acceptOwner", uint64(1), uint64(10)), f.tx(2, hub, 0, "configurePayout", uint64(1), recipient))
+	f.withReveals([]revealFixture{f.reveal(9, fixtureFor(f.other).key)}, f.tx(2, hub, 0, "acceptOwner", uint64(1), uint64(10)), f.tx(2, hub, 0, "configurePayout", uint64(1), recipient))
 	for i, want := range []uint8{state.Rejected, state.Accepted, state.Accepted, state.Rejected} {
 		if requestAt(t, f.n.native, uint64(i+9)).Status != want {
 			t.Fatalf("occupied key or self-handoff disposition at %d", i+9)
@@ -893,7 +895,7 @@ func TestOperatorRotation(t *testing.T) {
 		f.tx(3, f.n.frozen.Escrow, 2000, "createSequencer", owner, owner, f.keyID(createKey)),
 		f.tx(3, f.n.frozen.Escrow, 2000, "createSequencer", owner, owner, f.keyID(createKey)),
 		f.tx(3, hub, 0, "configurePayout", uint64(3), beneficiary))
-	if !f.n.native.ValidatorKey.Equal(oldValidator.Key()) || !f.n.native.Members[1].Key.Equal(oldOperator.Key()) || len(f.n.native.Members) != 2 || f.el().GetBalance(f.n.frozen.Escrow).CmpUint64(4000*params.GWei) != 0 {
+	if f.n.native.ValidatorKey != oldValidator.Key().Record(protocol.NetworkInstanceID(f.n.profile.Instance)) || f.n.native.Members[1].Key != oldOperator.Key().Record(protocol.NetworkInstanceID(f.n.profile.Instance)) || len(f.n.native.Members) != 2 || f.el().GetBalance(f.n.frozen.Escrow).CmpUint64(4000*params.GWei) != 0 {
 		t.Fatal("key commitments changed roles or consumed escrow")
 	}
 	for i := uint64(1); i <= 6; i++ {
@@ -901,23 +903,29 @@ func TestOperatorRotation(t *testing.T) {
 			t.Fatal("missing pending key", i)
 		}
 	}
-	reveals := []protocol.KeyReveal{f.reveal(2, fixtureFor(next).key), f.reveal(4, fixtureFor(operator).key), f.reveal(6, fixtureFor(created).key)}
+	reveals := []revealFixture{f.reveal(2, fixtureFor(next).key), f.reveal(4, fixtureFor(operator).key), f.reveal(6, fixtureFor(created).key)}
+	sidecars := make([]protocol.KeyRevealSidecar, 0, len(reveals))
 	for _, v := range reveals {
+		sidecar, err := protocol.NewKeyRevealSidecar(protocol.NetworkInstanceID(f.n.profile.Instance), v.Sequence, v.Algorithm, v.PublicKey, v.Proof)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sidecars = append(sidecars, sidecar)
 		damaged := v
 		damaged.Proof = bytes.Clone(v.Proof)
 		damaged.Proof[0] ^= 1
-		if _, err := f.n.AdmitKeyReveal(damaged); err == nil {
+		if _, err := f.admitKeyReveal(damaged); err == nil {
 			t.Fatal("accepted damaged proof")
 		}
 		replay := v
 		replay.Sequence--
-		if _, err := f.n.AdmitKeyReveal(replay); err == nil {
+		if _, err := f.admitKeyReveal(replay); err == nil {
 			t.Fatal("accepted proof for different sequence")
 		}
-		if added, err := f.n.AdmitKeyReveal(v); err != nil || !added {
+		if added, err := f.admitKeyReveal(v); err != nil || !added {
 			t.Fatalf("initial key reveal admission: added=%t, err=%v", added, err)
 		}
-		if added, err := f.n.AdmitKeyReveal(v); err != nil || added {
+		if added, err := f.admitKeyReveal(v); err != nil || added {
 			t.Fatalf("duplicate key reveal admission: added=%t, err=%v", added, err)
 		}
 	}
@@ -926,11 +934,30 @@ func TestOperatorRotation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = pool.Close() }()
+	var checkedUnpublished bool
+	f.replica.afterSync = func(stage string) {
+		if stage == "consensus" {
+			checkedUnpublished = true
+			for _, sidecar := range sidecars {
+				if _, ok := f.replica.KeyRevealSidecar(sidecar.Reveal); ok {
+					t.Fatal("served archived proof before CommonHead publication")
+				}
+			}
+		}
+	}
 	f.block(consensus.Offer{Index: 1, Signer: f.seq, Input: protocol.Input{BidGwei: 1}, Submit: func(ctx context.Context, o protocol.Open, sig protocol.NativeSignature) (protocol.SignedBid, error) {
 		return f.n.BuildPoolBid(ctx, &f.clock, f.seq, pool, o, sig, 1, consensus.PoolBidPrices{EmptyGwei: 1, FundedGwei: 2})
 	}})
+	f.replica.afterSync = nil
+	if !checkedUnpublished {
+		t.Fatal("replica did not reach the archive sync boundary")
+	}
 	block := f.steps[len(f.steps)-1]
-	encoded, err := protocol.MarshalSSZ(&reveals)
+	commitments := make([]protocol.KeyRevealCommitment, 0, len(sidecars))
+	for _, sidecar := range sidecars {
+		commitments = append(commitments, sidecar.Reveal)
+	}
+	encoded, err := protocol.MarshalSSZ(&commitments)
 	if err != nil || len(block.Requests) != 1 || !bytes.Equal(block.Requests[0], append([]byte{protocol.KeyRevealRequestType}, encoded...)) {
 		t.Fatal("execution block lacks ordered key reveals", err)
 	}
@@ -945,8 +972,17 @@ func TestOperatorRotation(t *testing.T) {
 		t.Fatal("DA failed to recover the block containing the exact reveal bytes", err)
 	}
 
-	if _, err := f.n.AdmitKeyReveal(reveals[0]); err == nil {
+	if _, err := f.admitKeyReveal(reveals[0]); err == nil {
 		t.Fatal("accepted terminal reveal")
+	}
+	if inventory := f.replica.KeyRevealInventory(protocol.KeyRevealCommitment{}, 16); len(inventory) != 0 {
+		t.Fatal("terminal reveal appeared in pending inventory")
+	}
+	for _, sidecar := range sidecars {
+		archived, ok := f.replica.KeyRevealSidecar(sidecar.Reveal)
+		if !ok || !bytes.Equal(archived.Sidecar.PublicKey, sidecar.PublicKey) || !bytes.Equal(archived.Sidecar.Proof, sidecar.Proof) {
+			t.Fatalf("missing exact committed sidecar at sequence %d", sidecar.Reveal.Sequence)
+		}
 	}
 	after := f.replica.native
 	verifyRetiredRoute(t, f.replica, oldRoute, f.clock.Now())
@@ -957,10 +993,10 @@ func TestOperatorRotation(t *testing.T) {
 		}
 	}
 	member := after.Members[3]
-	if len(after.Members) != 3 || !member.Key.Equal(protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, PublicKey: createKey}) || member.Owner != state.Address(owner) || member.Beneficiary != state.Address(owner) || member.ActiveGwei != 2000 || member.Permission || member.CreationHeight != 2 || requestAt(t, after, 5).Entity != 0 || requestAt(t, after, 6).Entity != 3 || f.el().GetBalance(f.n.frozen.Escrow).CmpUint64(2000*params.GWei) != 0 {
+	if len(after.Members) != 3 || member.Key != (protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, KeyID: f.keyID(createKey)}) || member.Owner != state.Address(owner) || member.Beneficiary != state.Address(owner) || member.ActiveGwei != 2000 || member.Permission || member.CreationHeight != 2 || requestAt(t, after, 5).Entity != 0 || requestAt(t, after, 6).Entity != 3 || f.el().GetBalance(f.n.frozen.Escrow).CmpUint64(2000*params.GWei) != 0 {
 		t.Fatal("creation allocated the wrong identity, permission or deposit")
 	}
-	if !after.ValidatorKey.Equal(protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, PublicKey: key}) || after.Validator != state.Address(beneficiary) || !after.Members[1].Key.Equal(protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, PublicKey: newOp}) || !after.Members[1].Permission {
+	if after.ValidatorKey != (protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, KeyID: f.keyID(key)}) || after.Validator != state.Address(beneficiary) || after.Members[1].Key != (protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, KeyID: f.keyID(newOp)}) || !after.Members[1].Permission {
 		t.Fatal("wrong successor keys or permission")
 	}
 	client := f.rpcClient()
@@ -992,7 +1028,7 @@ func TestOperatorRotation(t *testing.T) {
 	f.val, f.seq = next, operator
 	f.normal(f.tx(3, hub, 0, "configurePayout", uint64(3), beneficiary), f.tx(4, hub, 0, "authorizeSequencer", uint64(3), true),
 		f.tx(4, hub, 0, "appointValidator", owner, f.keyID(key)))
-	if requestAt(t, f.replica.native, 10).Status != state.Accepted || f.replica.native.Validator != state.Address(owner) || !f.replica.native.ValidatorKey.Equal(protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, PublicKey: key}) {
+	if requestAt(t, f.replica.native, 10).Status != state.Accepted || f.replica.native.Validator != state.Address(owner) || f.replica.native.ValidatorKey != (protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, KeyID: f.keyID(key)}) {
 		t.Fatal("beneficiary change did not retain the current Validator key")
 	}
 	if f.replica.native.Members[3].Beneficiary != state.Address(beneficiary) || !f.replica.native.Members[3].Permission {
@@ -1083,7 +1119,7 @@ func TestConsecutiveKeyRotations(t *testing.T) {
 		}
 	}
 	f.normal(transactions...)
-	var reveals []protocol.KeyReveal
+	var reveals []revealFixture
 	for i, key := range keys {
 		reveals = append(reveals, f.reveal(uint64(i+1), key))
 	}
@@ -1092,7 +1128,7 @@ func TestConsecutiveKeyRotations(t *testing.T) {
 		f.tx(4, f.n.frozen.Hub, 0, "appointValidator", adminAddress, f.keyID(f.val.PublicKey())),
 		f.tx(4, f.n.frozen.Hub, 0, "appointValidator", newBeneficiary, f.keyID(reveals[1].PublicKey)))
 	after := f.replica.native
-	if !after.ValidatorKey.Equal(protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, PublicKey: reveals[1].PublicKey}) || !after.Members[1].Key.Equal(protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, PublicKey: reveals[3].PublicKey}) {
+	if after.ValidatorKey != (protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, KeyID: f.keyID(reveals[1].PublicKey)}) || after.Members[1].Key != (protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, KeyID: f.keyID(reveals[3].PublicKey)}) {
 		t.Fatal("last accepted reveal did not bind its role")
 	}
 	if requestAt(t, after, 5).Status != state.PendingKey || requestAt(t, after, 6).Status != state.Accepted || after.Validator != state.Address(newBeneficiary) {
@@ -1100,7 +1136,7 @@ func TestConsecutiveKeyRotations(t *testing.T) {
 	}
 	stale := reveals[1]
 	stale.Sequence = 6
-	if _, err := f.n.AdmitKeyReveal(stale); err == nil || err.Error() != "no pending key request at sequence" {
+	if _, err := f.admitKeyReveal(stale); err == nil || err.Error() != "no pending key request at sequence" {
 		t.Fatalf("terminal beneficiary-only update accepted a reveal: %v", err)
 	}
 	registered := make(map[protocol.Hash]bool)
@@ -1110,7 +1146,7 @@ func TestConsecutiveKeyRotations(t *testing.T) {
 			if err := protocol.UnmarshalSSZ(&key, leaf.Data); err != nil {
 				t.Fatal(err)
 			}
-			registered[key.ID(protocol.NetworkInstanceID(f.n.profile.Instance))] = true
+			registered[key.KeyID] = true
 		}
 	}
 	for _, v := range reveals {
@@ -1123,7 +1159,14 @@ func TestConsecutiveKeyRotations(t *testing.T) {
 func (f *requestHistory) keyID(pub []byte) protocol.Hash {
 	return protocol.ConsensusKeyID(protocol.NetworkInstanceID(f.n.profile.Instance), protocol.MLDSA65Algorithm, pub)
 }
-func (f *requestHistory) reveal(seq uint64, key *ecdsa.PrivateKey) protocol.KeyReveal {
+
+type revealFixture struct {
+	Sequence         uint64
+	Algorithm        uint16
+	PublicKey, Proof []byte
+}
+
+func (f *requestHistory) reveal(seq uint64, key *ecdsa.PrivateKey) revealFixture {
 	f.t.Helper()
 	r, err := f.n.native.PendingKeyRequest(seq)
 	if err != nil {
@@ -1134,15 +1177,39 @@ func (f *requestHistory) reveal(seq uint64, key *ecdsa.PrivateKey) protocol.KeyR
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	return protocol.KeyReveal{Sequence: seq, Algorithm: protocol.MLDSA65Algorithm, PublicKey: testkeys.PublicKey(key), Proof: sig}
+	return revealFixture{Sequence: seq, Algorithm: protocol.MLDSA65Algorithm, PublicKey: testkeys.PublicKey(key), Proof: sig}
 }
-func (f *requestHistory) withReveals(reveals []protocol.KeyReveal, txs ...[]byte) {
+func (f *requestHistory) withReveals(reveals []revealFixture, txs ...[]byte) {
 	f.t.Helper()
-	f.block(consensus.Offer{Index: 1, Signer: f.seq, Input: protocol.Input{BidGwei: 1, KeyReveals: reveals, Transactions: txs}})
+	refs, sidecars := revealInputs(f.t, f.n.profile.Instance, reveals)
+	f.block(consensus.Offer{Index: 1, Signer: f.seq, Input: protocol.Input{BidGwei: 1, KeyReveals: refs, Transactions: txs}, KeyRevealWitnesses: sidecars})
 }
-func (f *requestHistory) creationReveals(firstSeq uint64, count int) []protocol.KeyReveal {
+func revealInputs(t *testing.T, network common.Hash, reveals []revealFixture) ([]protocol.KeyRevealCommitment, []protocol.KeyRevealSidecar) {
+	t.Helper()
+	var refs []protocol.KeyRevealCommitment
+	var sidecars []protocol.KeyRevealSidecar
+	for _, reveal := range reveals {
+		sidecar, err := protocol.NewKeyRevealSidecar(protocol.NetworkInstanceID(network), reveal.Sequence, reveal.Algorithm, reveal.PublicKey, reveal.Proof)
+		if err != nil {
+			t.Fatal(err)
+		}
+		refs = append(refs, sidecar.Reveal)
+		sidecars = append(sidecars, sidecar)
+	}
+	return refs, sidecars
+}
+
+func (f *requestHistory) admitKeyReveal(v revealFixture) (bool, error) {
+	sidecar, err := protocol.NewKeyRevealSidecar(protocol.NetworkInstanceID(f.n.profile.Instance), v.Sequence, v.Algorithm, v.PublicKey, v.Proof)
+	if err != nil {
+		return false, err
+	}
+	return f.n.AdmitKeyRevealSidecar(sidecar)
+}
+
+func (f *requestHistory) creationReveals(firstSeq uint64, count int) []revealFixture {
 	f.t.Helper()
-	var reveals []protocol.KeyReveal
+	var reveals []revealFixture
 	for i := range count {
 		key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{byte(10 + i)}, 32))
 		if err != nil {
@@ -1399,17 +1466,18 @@ func TestRequestAuthorityAndExit(t *testing.T) {
 	valid := f.reveal(2, newKey)
 	invalid := valid
 	invalid.Sequence = 1
-	if _, err := f.n.AdmitKeyReveal(invalid); err == nil || requestAt(t, f.n.native, 1).Status != state.PendingKey || f.n.native.Members[1].Permission || f.n.native.Members[1].Key.Equal(protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, PublicKey: op}) {
+	if _, err := f.admitKeyReveal(invalid); err == nil || requestAt(t, f.n.native, 1).Status != state.PendingKey || f.n.native.Members[1].Permission || f.n.native.Members[1].Key == (protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, KeyID: f.keyID(op)}) {
 		t.Fatal("premature activation or invalid proof")
 	}
-	f.block(consensus.Offer{Index: 2, Signer: f.other, Input: protocol.Input{BidGwei: 1, KeyReveals: []protocol.KeyReveal{valid}, Transactions: [][]byte{
+	refs, sidecars := revealInputs(t, f.n.profile.Instance, []revealFixture{valid})
+	f.block(consensus.Offer{Index: 2, Signer: f.other, KeyRevealWitnesses: sidecars, Input: protocol.Input{BidGwei: 1, KeyReveals: refs, Transactions: [][]byte{
 		f.tx(4, hub, 0, "authorizeSequencer", uint64(1), true), f.tx(3, hub, 0, "request", protocol.Exit, uint64(1), common.Address{}, uint64(0)),
 		f.tx(3, f.n.frozen.Escrow, 3, "deposit", protocol.TopUp, uint64(1), owner),
 		f.tx(3, hub, 0, "request", protocol.WithdrawPrincipal, uint64(1), owner, uint64(20999)),
 		f.tx(4, hub, 0, "restoreSequencer", uint64(1)),
 	}}})
 	m := f.n.native.Members[1]
-	if !m.Key.Equal(protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, PublicKey: op}) || !m.Exiting || m.Exited || m.ActiveGwei != 0 || m.PendingGwei != 20999 || requestAt(t, f.n.native, 6).Status != state.Rejected || requestAt(t, f.n.native, 8).Status != state.Rejected {
+	if m.Key != (protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, KeyID: f.keyID(op)}) || !m.Exiting || m.Exited || m.ActiveGwei != 0 || m.PendingGwei != 20999 || requestAt(t, f.n.native, 6).Status != state.Rejected || requestAt(t, f.n.native, 8).Status != state.Rejected {
 		t.Fatal("exiting entity allowed replenishment or restoration")
 	}
 	for i, want := range []uint8{state.PendingKey, state.Accepted, state.Accepted, state.Accepted, state.Accepted, state.Rejected, state.Reserved, state.Rejected} {
@@ -1499,7 +1567,8 @@ func TestRaisedBidClaim(t *testing.T) {
 			t.Fatal(err)
 		}
 		desc := protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, want)
-		if !bytes.Equal(raw, want) || bid.Amount != tc.input.BidGwei || bid.ExecutionHash != tc.hash || bid.Payload != protocol.PayloadCommitment(protocol.Hash(bid.AuctionID), desc, nil) {
+		delivery, decodeErr := protocol.DecodeCandidateDelivery(raw, desc)
+		if decodeErr != nil || !bytes.Equal(delivery.OriginalInput, want) || bid.Amount != tc.input.BidGwei || bid.ExecutionHash != tc.hash || bid.Payload != protocol.PayloadCommitment(protocol.Hash(bid.AuctionID), desc, nil) {
 			t.Fatalf("wrong durable bid at %d Gwei", tc.input.BidGwei)
 		}
 	}
@@ -1519,7 +1588,7 @@ func TestRaisedBidClaim(t *testing.T) {
 	}
 }
 
-func (f *requestHistory) committedCandidate(index uint64, signer *rolesigner.Signer, raw []byte) consensus.Offer {
+func (f *requestHistory) committedCandidate(index uint64, signer *rolesigner.Signer, raw []byte, witnesses ...protocol.KeyRevealSidecar) consensus.Offer {
 	offer := consensus.Offer{Index: index, Signer: signer}
 	offer.Submit = func(_ context.Context, o protocol.Open, _ protocol.NativeSignature) (protocol.SignedBid, error) {
 		d := protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, raw)
@@ -1527,12 +1596,12 @@ func (f *requestHistory) committedCandidate(index uint64, signer *rolesigner.Sig
 		if err != nil {
 			return protocol.SignedBid{}, err
 		}
-		b := protocol.Bid{SequencerKeyID: f.n.native.Members[index].Key.ID(protocol.NetworkInstanceID(o.Instance)), AuctionID: id, SequencerIndex: index, Amount: 1, Payload: protocol.PayloadCommitment(protocol.Hash(id), d, nil), ExecutionHash: common.Hash{}}
+		b := protocol.Bid{SequencerKeyID: f.n.native.Members[index].Key.KeyID, AuctionID: id, SequencerIndex: index, Amount: 1, Payload: protocol.PayloadCommitment(protocol.Hash(id), d, nil), ExecutionHash: common.Hash{}}
 		sig, err := signer.SignBid(f.t.Context(), &o, &b, raw, &f.clock)
 		return protocol.SignedBid{Bid: b, Signature: sig, Descriptor: d}, err
 	}
 	offer.Deliver = func(context.Context, protocol.SignedSelection, protocol.DecisionRecovery) (consensus.Delivery, error) {
-		return consensus.Delivery{OriginalInput: raw}, nil
+		return consensus.Delivery{OriginalInput: raw, KeyRevealWitnesses: witnesses}, nil
 	}
 	return offer
 }
@@ -1797,6 +1866,90 @@ func TestReplayTransactionEnvelopes(t *testing.T) {
 
 }
 
+func TestFinalizedKeyRotationRecovery(t *testing.T) {
+	f := newRequestNodes(t, testgenesis.Approved(t))
+	next := validatorSigner(t, t.TempDir(), 7)
+	t.Cleanup(func() { _ = next.Close() })
+	admin, err := crypto.ToECDSA(common.LeftPadBytes([]byte{4}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.normal(f.tx(3, crypto.PubkeyToAddress(admin.PublicKey), 30000000, ""),
+		f.tx(4, f.n.frozen.Hub, 0, "appointValidator", next.Address(), f.keyID(next.PublicKey())))
+	reveal := f.reveal(1, fixtureFor(next).key)
+	f.withReveals([]revealFixture{reveal})
+	f.val = next
+	f.normal()
+	last := validatorSigner(t, t.TempDir(), 8)
+	t.Cleanup(func() { _ = last.Close() })
+	f.normal(f.tx(4, f.n.frozen.Hub, 0, "appointValidator", last.Address(), f.keyID(last.PublicKey())))
+	second := f.reveal(2, fixtureFor(last).key)
+	f.withReveals([]revealFixture{second})
+	f.val = last
+	f.normal()
+	recovered := checkCommitmentOnlyKeyReplay(t, f, []revealFixture{reveal, second})
+	retired := next.Key().Record(protocol.NetworkInstanceID(f.n.profile.Instance))
+	if _, err := recovered.PublicKey(retired); !errors.Is(err, protocol.ErrPublicKeyUnavailable) {
+		t.Fatalf("active-key recovery unexpectedly included the intermediate Validator: %v", err)
+	}
+	underRetired, err := protocol.DecodeRecord(f.steps[2].Record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := recovered.CheckInstalledRecordHeader(underRetired); err != nil {
+		t.Fatalf("verify the retired Validator's header using the signed archive: %v", err)
+	}
+	missing, err := recovered.History().MissingReplayPublicKeys()
+	if err != nil || !slices.Contains(missing, retired) {
+		t.Fatalf("historical replay recovery did not find the retired Validator: %v, %v", missing, err)
+	}
+	for _, key := range missing {
+		raw, err := f.replica.PublicKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := recovered.RetainPublicKey(key, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if missing, err := recovered.History().MissingReplayPublicKeys(); err != nil || len(missing) != 0 {
+		t.Fatalf("registered keys still missing after exact recovery: %v, %v", missing, err)
+	}
+	if err := recovered.CheckInstalledHeader(protocol.SignedHeader{Header: underRetired.Header, Signature: underRetired.Signature}); err != nil {
+		t.Fatalf("verify a historical result from the recovered retired Validator: %v", err)
+	}
+}
+
+func TestUnavailableKeyRevealCannotSettleDelivery(t *testing.T) {
+	f := newRequestNodes(t, testgenesis.Approved(t))
+	next := fixtureFor(f.other).key
+	admin, err := crypto.ToECDSA(common.LeftPadBytes([]byte{4}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.normal(f.tx(3, crypto.PubkeyToAddress(admin.PublicKey), 30000000, ""),
+		f.tx(4, f.n.frozen.Hub, 0, "appointValidator", f.other.Address(), f.keyID(testkeys.PublicKey(next))))
+	refs, witnesses := revealInputs(t, f.n.profile.Instance, []revealFixture{f.reveal(1, next)})
+	raw, err := protocol.MarshalSSZ(&protocol.Input{BidGwei: 1, KeyReveals: refs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := f.n.Head()
+	substitute := witnesses[0]
+	substitute.Proof = bytes.Clone(substitute.Proof)
+	substitute.Proof[0] ^= 1
+	for _, sidecars := range [][]protocol.KeyRevealSidecar{nil, {substitute}} {
+		offer := f.committedCandidate(1, f.seq, raw, sidecars...)
+		if _, err := f.n.ProduceAuction(t.Context(), &f.clock, f.val, []consensus.Offer{offer}); !errors.Is(err, protocol.ErrKeyRevealUnavailable) {
+			t.Fatalf("unavailable witness produced a delivery judgment: %v", err)
+		}
+		_, received, err := f.val.ReceivedDelivery(parent.H+1, 0)
+		if err != nil || received != nil || f.n.Head() != parent || requestAt(t, f.n.native, 1).Status != state.PendingKey {
+			t.Fatalf("unavailable witness changed history or durably closed the round: %v", err)
+		}
+	}
+}
+
 func TestInvalidKeyReveal(t *testing.T) {
 	t.Parallel()
 	f := newRequestHistory(t, testgenesis.Approved(t))
@@ -1825,7 +1978,8 @@ func TestInvalidKeyReveal(t *testing.T) {
 	last := &bad[len(bad)-1]
 	last.Proof = bytes.Clone(last.Proof)
 	last.Proof[0] ^= 1
-	input := protocol.Input{BidGwei: 1, KeyReveals: bad, Transactions: [][]byte{{}}}
+	refs, witnesses := revealInputs(t, f.n.profile.Instance, bad)
+	input := protocol.Input{BidGwei: 1, KeyReveals: refs, Transactions: [][]byte{{}}}
 	size, err := protocol.SizeSSZ(&input)
 	if err != nil {
 		t.Fatal(err)
@@ -1835,7 +1989,7 @@ func TestInvalidKeyReveal(t *testing.T) {
 	if err != nil || len(raw) != consensus.MaxCandidateBytes {
 		t.Fatalf("maximum candidate size %d: %v", len(raw), err)
 	}
-	f.block(f.committedCandidate(2, f.other, raw))
+	f.block(f.committedCandidate(2, f.other, raw, witnesses...))
 	step := f.steps[2]
 	r, err := protocol.DecodeRecord(step.Record)
 	if err != nil {
@@ -1843,6 +1997,30 @@ func TestInvalidKeyReveal(t *testing.T) {
 	}
 	if protocol.CommitResult(r.Header.Kind) != protocol.InvalidPayload || r.Body.Predicate != consensus.InvalidKeyReveal || !bytes.Equal(r.OriginalInput, raw) {
 		t.Fatal("missing attributed KeyReveal penalty")
+	}
+	if fault := r.Body.Recovery.KeyRevealFault; fault == nil || *fault != (protocol.KeyRevealFaultLocator{Index: 15, Stage: protocol.KeyRevealFaultPoP}) {
+		t.Fatalf("incorrect first KeyReveal fault: %+v", fault)
+	}
+	inputs, err := r.ReplayInputs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.steps[2].AuthStatementRoots, err = inputs.AuthRoots(protocol.BlockIDDomain(f.n.profile.BlockDomain))
+	if err != nil || len(f.steps[2].AuthStatementRoots) != protocol.BaseReplaySignatureCount+16 {
+		t.Fatalf("incorrect authentication for predicate 3: %v", err)
+	}
+	archive, err := f.replica.ExportArchive(r.Header.Height)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sidecars []protocol.KeyRevealSidecar
+	if err := protocol.UnmarshalSSZ(&sidecars, archive.KeyRevealWitnesses); err != nil || len(sidecars) != len(bad) {
+		t.Fatalf("archived PoP witnesses: %v", err)
+	}
+	for i, sidecar := range sidecars {
+		if !bytes.Equal(sidecar.PublicKey, bad[i].PublicKey) || !bytes.Equal(sidecar.Proof, bad[i].Proof) || sidecar.Reveal.Sequence != bad[i].Sequence {
+			t.Fatalf("changed witness for reveal index %d", i)
+		}
 	}
 	after := f.replica.native
 	slash := after.SlashGwei
@@ -1877,7 +2055,8 @@ func TestInvalidKeyReveal(t *testing.T) {
 		t.Fatal("next NORMAL failed to settle or resolve the pending request independently")
 	}
 	active := state.RequestContext{SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Profile), Parent: f.replica.native, Hub: f.n.frozen.Hub, Instance: f.n.profile.Instance}
-	if err := active.AuthenticateKeyReveals(good[:1]); !errors.Is(err, state.ErrInvalidKeyReveal) {
+	goodRefs, goodWitnesses := revealInputs(t, f.n.profile.Instance, good[:1])
+	if err := active.AuthenticateKeyRevealCommitments(goodRefs, goodWitnesses); !errors.Is(err, state.ErrInvalidKeyReveal) {
 		t.Fatalf("repeated terminal sequence: %v", err)
 	}
 	verifier := installed(t, t.TempDir(), f.n.image)
@@ -1892,6 +2071,29 @@ func TestInvalidKeyReveal(t *testing.T) {
 			checkFalseKeyRevealPenalty(t, verifier, &f.steps[i])
 		case 3:
 			checkKeyRevealEvidence(t, verifier, r, step, good)
+			altered := *r
+			altered.Body.Recovery.KeyRevealFault = &protocol.KeyRevealFaultLocator{Index: 14, Stage: protocol.KeyRevealFaultPoP}
+			altered.Header.BodyRoot, err = altered.Body.BodyRoot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			altered.Signature = auctionTestSignature(t, f.val, protocol.ResultSigning, &altered.Header)
+			f.steps[i].WrongKeyRevealFault, err = protocol.MarshalSSZ(&altered)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := verifier.Head()
+			if err := verifier.Import(t.Context(), f.steps[i].WrongKeyRevealFault); err == nil || err.Error() != "result body differs from replay" || before != verifier.Head() {
+				t.Fatalf("import with incorrect fault locator: %v", err)
+			}
+			inputs, err := altered.ReplayInputs()
+			if err != nil {
+				t.Fatal(err)
+			}
+			inputs.Header = r.Header
+			if _, err := verifier.verificationRound().ReplayAccepted(t.Context(), &inputs, protocol.BlockIDDomain(verifier.profile.BlockDomain)); err == nil {
+				t.Fatalf("finalized replay with incorrect fault locator: %v", err)
+			}
 		}
 		if err := verifier.Import(t.Context(), f.steps[i].Record); err != nil {
 			t.Fatalf("valid history at H=%d after rejected alternatives: %v", i+1, err)
@@ -1899,7 +2101,7 @@ func TestInvalidKeyReveal(t *testing.T) {
 	}
 
 	// Its proof is still valid, but the request accepted at H4 is terminal.
-	terminal, err := protocol.MarshalSSZ(&protocol.Input{BidGwei: 1, KeyReveals: good[:1]})
+	terminal, err := protocol.MarshalSSZ(&protocol.Input{BidGwei: 1, KeyReveals: goodRefs})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1917,6 +2119,145 @@ func TestInvalidKeyReveal(t *testing.T) {
 		!f.el().GetBalance(escrow).Eq(deposits) {
 		t.Fatal("repeating a terminal reveal did not preserve execution and request dispositions")
 	}
+	checkCommitmentOnlyKeyReplay(t, f, bad)
+
+}
+
+// The range has been authenticated by the native fixture. This covers the
+// deterministic half of finalized replay independently of Ethereum finality.
+func checkCommitmentOnlyKeyReplay(t *testing.T, f *requestHistory, detached []revealFixture) *Node {
+	t.Helper()
+	destination := t.TempDir()
+	recovered := installed(t, destination, f.n.image)
+	domain := protocol.BlockIDDomain(f.n.profile.BlockDomain)
+	rows := recovered.cl.NewIterator([]byte("public-key/"), nil)
+	var keys [][]byte
+	for rows.Next() {
+		keys = append(keys, bytes.Clone(rows.Key()))
+	}
+	err := rows.Error()
+	rows.Release()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range keys {
+		if err := recovered.cl.Delete(key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	signedRecovery := installed(t, t.TempDir(), f.n.image)
+	t.Cleanup(func() { _ = signedRecovery.Close() })
+	for _, key := range keys {
+		if err := signedRecovery.cl.Delete(key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, step := range f.steps {
+		manifest, blobs, err := da.BuildBatch([][]byte{step.Record}, domain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inputs, err := da.RecoverBatch(manifest, blobs, domain)
+		if err != nil || len(inputs) != 1 {
+			t.Fatalf("open commitment-only DA carrier: %v", err)
+		}
+		input := &inputs[0]
+		raw, err := protocol.MarshalSSZ(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, reveal := range detached {
+			if bytes.Contains(raw, reveal.PublicKey) || bytes.Contains(raw, reveal.Proof) {
+				t.Fatalf("raw key or proof published at H%d", input.Header.Height)
+			}
+		}
+		if err := recovered.ApplyAcceptedReplay(t.Context(), input); err != nil {
+			t.Fatalf("replay H%d without key preimages: %v", input.Header.Height, err)
+		}
+		if i == 0 || i == len(f.steps)-1 {
+			if err := signedRecovery.Import(t.Context(), step.Record); err != nil {
+				t.Fatalf("import signed H%d through its attached role keys: %v", input.Header.Height, err)
+			}
+		} else if err := signedRecovery.ApplyAcceptedReplay(t.Context(), input); err != nil {
+			t.Fatalf("replay unsigned prefix H%d before signed successor: %v", input.Header.Height, err)
+		}
+		if _, err := recovered.History().VerifyInstalledRecord(input.Header.Height, step.Record); err != nil {
+			t.Fatalf("verify signed carrier over recovered H%d: %v", input.Header.Height, err)
+		}
+		record, err := protocol.DecodeRecord(step.Record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(record.KeyRevealWitnesses) != 0 {
+			for _, tc := range []struct {
+				name   string
+				mutate func(*protocol.Record)
+			}{
+				{"missing Sidecar", func(r *protocol.Record) { r.KeyRevealWitnesses = nil }},
+				{"substituted key", func(r *protocol.Record) { r.KeyRevealWitnesses[0].PublicKey[0] ^= 1 }},
+				{"substituted PoP", func(r *protocol.Record) { r.KeyRevealWitnesses[0].Proof[0] ^= 1 }},
+				{"substituted signer key", func(r *protocol.Record) { r.SignerKeys[0].PublicKey[0] ^= 1 }},
+			} {
+				bad, err := protocol.DecodeRecord(step.Record)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tc.mutate(bad)
+				wire, err := protocol.MarshalSSZ(bad)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, existing := range []*Node{signedRecovery, recovered} {
+					if _, err := existing.History().VerifyInstalledRecord(input.Header.Height, wire); err == nil {
+						t.Fatalf("verified %s over installed H%d", tc.name, input.Header.Height)
+					}
+				}
+			}
+		}
+	}
+	if recovered.Head() != f.replica.Head() || signedRecovery.Head() != f.replica.Head() {
+		t.Fatal("unsigned replay did not reproduce both roots and block identities")
+	}
+	for _, row := range recovered.native.Tree.LedgerLeaves() {
+		if row.Namespace == state.KeyRecordNamespace && len(row.Data) != 34 {
+			t.Fatal("non-commitment key record stored in CL")
+		}
+	}
+	if err := recovered.Close(); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err = OpenNode(destination, f.n.image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = recovered.Close() })
+	if recovered.Head() != f.replica.Head() {
+		t.Fatal("commitment-only history could not reopen")
+	}
+	if _, err := recovered.Produce(t.Context(), &f.clock, f.val, f.seq, protocol.Input{BidGwei: 1}); !errors.Is(err, storage.ErrPublicKeyUnavailable) {
+		t.Fatalf("live production without key material: %v", err)
+	}
+	for _, ref := range recovered.MissingActivePublicKeys() {
+		key, err := f.replica.PublicKey(ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := recovered.RetainPublicKey(ref, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(recovered.MissingActivePublicKeys()) != 0 {
+		t.Fatal("restoring exact public keys did not open the live gate")
+	}
+	open, err := recovered.open(f.clock.Now(), protocol.FirstAttempt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed := protocol.SignedOpen{Open: open, Signature: auctionTestSignature(t, f.val, protocol.OpenSigning, &open)}
+	if err := recovered.round().VerifyOpen(&signed); err != nil {
+		t.Fatalf("recovered parent could not verify its current Validator: %v", err)
+	}
+	return recovered
 }
 
 func TestRejectedKeyRevealReplay(t *testing.T) {
@@ -1933,10 +2274,10 @@ func TestRejectedKeyRevealReplay(t *testing.T) {
 	}
 	reveal := f.reveal(sequence, fixtureFor(f.seq).key)
 	roles := len(f.replica.native.Members)
-	if !f.replica.native.Members[registeredSequencer].Key.Equal(protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, PublicKey: reveal.PublicKey}) {
+	if f.replica.native.Members[registeredSequencer].Key != (protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, KeyID: f.keyID(reveal.PublicKey)}) {
 		t.Fatal("creation did not reuse an active Sequencer key")
 	}
-	f.withReveals([]protocol.KeyReveal{reveal})
+	f.withReveals([]revealFixture{reveal})
 	resolved, err := protocol.DecodeRecord(f.steps[1].Record)
 	if err != nil {
 		t.Fatal(err)
@@ -1988,7 +2329,8 @@ func TestRejectedKeyRevealReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	request := state.RequestContext{SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Profile), Parent: &opened, Hub: f.n.frozen.Hub, Instance: f.n.profile.Instance}
-	if err := request.AuthenticateKeyReveals([]protocol.KeyReveal{reveal}); !errors.Is(err, sszutils.ErrUnexpectedEOF) {
+	refs, witnesses := revealInputs(t, f.n.profile.Instance, []revealFixture{reveal})
+	if err := request.AuthenticateKeyRevealCommitments(refs, witnesses); !errors.Is(err, sszutils.ErrUnexpectedEOF) {
 		t.Fatalf("withheld rejected status did not stop verification: %v", err)
 	}
 }
@@ -2007,6 +2349,7 @@ func checkFalseKeyRevealPenalty(t *testing.T, verifier *Node, step *requestStep)
 	// Retain the valid candidate and winning Bid. Give the false judgment a
 	// valid Validator signature and the roots of the claimed slash transition.
 	r.Body.Predicate = consensus.InvalidKeyReveal
+	r.Body.Recovery.KeyRevealFault = &protocol.KeyRevealFaultLocator{Stage: protocol.KeyRevealFaultPoP}
 	r.Body.ExecutionHash = parent.ExecutionHash
 	r.Header.Kind = uint8(protocol.InvalidPayload)
 	r.Header.ExecutionHash = parent.ExecutionHash
@@ -2052,7 +2395,7 @@ func checkFalseKeyRevealPenalty(t *testing.T, verifier *Node, step *requestStep)
 	}
 }
 
-func checkKeyRevealEvidence(t *testing.T, verifier *Node, r *protocol.Record, step requestStep, good []protocol.KeyReveal) {
+func checkKeyRevealEvidence(t *testing.T, verifier *Node, r *protocol.Record, step requestStep, good []revealFixture) {
 	t.Helper()
 	var witness consensus.Witness
 	if err := rlp.DecodeBytes(step.Witness, &witness); err != nil {
@@ -2074,21 +2417,22 @@ func checkKeyRevealEvidence(t *testing.T, verifier *Node, r *protocol.Record, st
 	shortProof.Proof = valid.Proof[:len(valid.Proof)-1]
 	for _, tc := range []struct {
 		name    string
-		reveals []protocol.KeyReveal
+		reveals []revealFixture
 		invalid bool
 	}{
 		{"omitted", nil, false}, {"valid", good, false},
-		{"duplicate", []protocol.KeyReveal{valid, valid}, true},
-		{"descending", []protocol.KeyReveal{good[1], valid}, true},
-		{"unknown sequence", []protocol.KeyReveal{{Sequence: 17}}, true},
-		{"zero sequence", []protocol.KeyReveal{{}}, true},
-		{"algorithm", []protocol.KeyReveal{wrongAlgorithm}, true},
-		{"key", []protocol.KeyReveal{wrongKey}, true},
-		{"proof", []protocol.KeyReveal{wrongProof}, true},
-		{"proof length", []protocol.KeyReveal{shortProof}, true},
+		{"duplicate", []revealFixture{valid, valid}, true},
+		{"descending", []revealFixture{good[1], valid}, true},
+		{"unknown sequence", []revealFixture{{Sequence: 17}}, true},
+		{"zero sequence", []revealFixture{{}}, true},
+		{"algorithm", []revealFixture{wrongAlgorithm}, true},
+		{"key", []revealFixture{wrongKey}, true},
+		{"proof", []revealFixture{wrongProof}, true},
+		{"proof length", []revealFixture{shortProof}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := context.AuthenticateKeyReveals(tc.reveals)
+			refs, witnesses := revealInputs(t, verifier.profile.Instance, tc.reveals)
+			err := context.AuthenticateKeyRevealCommitments(refs, witnesses)
 			if tc.invalid && !errors.Is(err, state.ErrInvalidKeyReveal) || !tc.invalid && err != nil {
 				t.Fatalf("objective invalidity %t, got %v", tc.invalid, err)
 			}

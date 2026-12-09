@@ -76,7 +76,9 @@ func (s *service) installedArchiveHead(view *metisnode.History, base protocol.He
 	case height == base.H:
 		return base, nil
 	}
-	if _, err := s.installedBlockID(protocol.SignedHeader{Header: r.Header, Signature: r.Signature}); err != nil {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.headerResult(s.node.CheckInstalledRecordHeader(r)); err != nil {
 		return protocol.Head{}, err
 	}
 	return view.Records().InstalledHeadAt(height)

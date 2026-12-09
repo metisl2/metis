@@ -12,6 +12,9 @@ import (
 // verifyPublicAuction authenticates a public observation against the expected Open
 // and the source input committed by its installed parent.
 func (n Round) verifyPublicAuction(a *protocol.PublicAuction, parent []byte) error {
+	if a.Recovery.KeyRevealFault != nil {
+		return protocol.ErrKeyRevealFaultLocator
+	}
 	if len(a.Plan) != 2*len(parent) || !bytes.HasPrefix(a.Plan, parent) {
 		return errors.New("public plan differs from parent input")
 	}
@@ -26,7 +29,7 @@ func (n Round) verifyPublicAuction(a *protocol.PublicAuction, parent []byte) err
 	if o != a.Open {
 		return errors.New("public Open differs from plan or parent context")
 	}
-	if err = protocol.VerifySignature(n.SignaturePolicy(), protocol.OpenSigning, &o, a.OpenSignature, n.Native.ValidatorKey); err != nil {
+	if err = verifyRoundSignature(n, protocol.OpenSigning, &o, a.OpenSignature, n.Native.ValidatorKey); err != nil {
 		return err
 	}
 	if a.Winner == nil {
@@ -42,7 +45,7 @@ func (n Round) verifyPublicAuction(a *protocol.PublicAuction, parent []byte) err
 	if err = n.VerifySelection(&r); err != nil {
 		return err
 	}
-	if err = protocol.VerifySignature(n.SignaturePolicy(), protocol.SelectionSigning, &r.Selection, a.SelectionSignature, n.Native.ValidatorKey); err != nil {
+	if err = verifyRoundSignature(n, protocol.SelectionSigning, &r.Selection, a.SelectionSignature, n.Native.ValidatorKey); err != nil {
 		return err
 	}
 	_, _, err = n.RevealWindow(&r)
@@ -115,7 +118,7 @@ func (n *Auction) CheckAuctionResult(r *protocol.Record, signer *rolesigner.Sign
 	if n.Halted {
 		return ErrSafetyHalt
 	}
-	return signer.CheckResultAuthorization(r, signer.Key().Equal(n.Native.ValidatorKey), func(latest *protocol.DeliveryAuthorization) error {
+	return signer.CheckResultAuthorization(r, signer.Key().Record(protocol.NetworkInstanceID(n.Image.ConsensusProfile().Instance)) == n.Native.ValidatorKey, func(latest *protocol.DeliveryAuthorization) error {
 		if latest.Selected.Selection == r.Selection && !conflictingNotices(latest.Recovery, r.Body.Recovery) &&
 			latest.Recovery.DecisionRecoveryRound <= r.Body.Recovery.DecisionRecoveryRound {
 			return nil
@@ -167,10 +170,13 @@ func (n *Auction) AcceptWindow(s *rolesigner.Signer, r *protocol.AuctionRecord) 
 var ErrSupersededDelivery = errors.New("superseded delivery authorization")
 
 func (n Round) authenticateDelivery(r *protocol.AuctionRecord) error {
-	if err := protocol.VerifySignature(n.SignaturePolicy(), protocol.OpenSigning, &r.Open, r.OpenSignature, n.Native.ValidatorKey); err != nil {
+	if r.Body.Recovery.KeyRevealFault != nil {
+		return protocol.ErrKeyRevealFaultLocator
+	}
+	if err := verifyRoundSignature(n, protocol.OpenSigning, &r.Open, r.OpenSignature, n.Native.ValidatorKey); err != nil {
 		return err
 	}
-	if err := protocol.VerifySignature(n.SignaturePolicy(), protocol.SelectionSigning, &r.Selection, r.SelectionSignature, n.Native.ValidatorKey); err != nil {
+	if err := verifyRoundSignature(n, protocol.SelectionSigning, &r.Selection, r.SelectionSignature, n.Native.ValidatorKey); err != nil {
 		return err
 	}
 	_, err := n.DecisionBody(&r.Record)

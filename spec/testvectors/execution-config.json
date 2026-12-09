@@ -37,6 +37,6 @@
   "ExecutionConfigRoot": "0xbe4858cccf89acc1628a30ac4ecc59b1ee05df196107bb56d93cc78dee471e41",
   "FutureBogotaTime": 2000000000,
   "FutureExecutionConfigRoot": "0x906f52b0f2cb15439963447d3e8761fb53f04979a814c12f81dedec4ca61780e",
-  "FutureGenesisBlockID": "0xe95c768eb26f99f8575d15437d4d7c7025c68a8d0b83f4278592630b9abc206d",
-  "GenesisBlockID": "0x574a6f5526277502e22610bccdd142c9b55a0c3e4849f3743c2024835ec108d6"
+  "FutureGenesisBlockID": "0x7645b7faa679d57b8dc517af1796f05417589e8a837b53c285dff365aff9aef9",
+  "GenesisBlockID": "0x6059854810d83ab98cffaea3b94f04c72c525bd11e6cc82f3cb7d0d95a899908"
 }

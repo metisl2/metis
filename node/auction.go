@@ -16,11 +16,11 @@ func (n *Node) open(start, attempt uint64) (protocol.Open, error) {
 	return consensus.Open(n.head, n.native.ValidatorKey, n.image, n.CurrentHeader(), n.source.parentRoot, start, attempt)
 }
 
-func (n *Node) Produce(ctx context.Context, clock consensus.Clock, validator, sequencer *rolesigner.Signer, input protocol.Input) ([]byte, error) {
-	key := sequencer.Key()
+func (n *Node) Produce(ctx context.Context, clock consensus.Clock, validator, sequencer *rolesigner.Signer, input protocol.Input, witnesses ...protocol.KeyRevealSidecar) ([]byte, error) {
+	key := sequencer.Key().Record(protocol.NetworkInstanceID(n.profile.Instance))
 	for index, member := range n.native.Members {
-		if member.Key.Equal(key) {
-			return n.ProduceAuction(ctx, clock, validator, []consensus.Offer{{Index: index, Signer: sequencer, Input: input}})
+		if member.Key == key {
+			return n.ProduceAuction(ctx, clock, validator, []consensus.Offer{{Index: index, Signer: sequencer, Input: input, KeyRevealWitnesses: witnesses}})
 		}
 	}
 	return nil, errors.New("unknown sequencer signer")
@@ -29,9 +29,12 @@ func (n *Node) ProduceAuction(ctx context.Context, clock consensus.Clock, valida
 	if n.halted {
 		return nil, consensus.ErrSafetyHalt
 	}
+	if err := n.requireActivePublicKeys(); err != nil {
+		return nil, err
+	}
 	validator.Coordinator().Lock()
 	defer validator.Coordinator().Unlock()
-	if !validator.Key().Equal(n.native.ValidatorKey) {
+	if validator.Key().Record(protocol.NetworkInstanceID(n.profile.Instance)) != n.native.ValidatorKey {
 		return nil, errors.New("wrong validator")
 	}
 	if err := n.checkSigningHistory(validator); err != nil {
@@ -82,6 +85,9 @@ func (n *Node) RecoverResult(ctx context.Context, s *rolesigner.Signer) ([]byte,
 	if n.halted {
 		return nil, consensus.ErrSafetyHalt
 	}
+	if err := n.requireActivePublicKeys(); err != nil {
+		return nil, err
+	}
 	return n.round().RecoverResult(ctx, s)
 }
 
@@ -99,10 +105,14 @@ func (n *Node) ImportLive(ctx context.Context, data []byte, received uint64) err
 }
 
 func (n *Node) round() consensus.Round {
+	keys := storage.NewPublicKeyStore(n.cl, protocol.NetworkInstanceID(n.profile.Instance))
 	return consensus.Round{
 		Head: n.head, Native: n.native, Image: n.image, Chain: n,
 		Planned: n.planned, ParentPublication: n.source.parentRoot, Published: n.source.parent, AppliedPublication: n.source.applied,
 		Frozen: n.frozen, CollectWitness: true, OpenCandidateState: n.openCandidateState,
+		PublicKey: func(ref protocol.KeyRecord) ([]byte, error) {
+			return keys.Get(ref.Algorithm, ref.KeyID)
+		},
 	}
 }
 
@@ -139,14 +149,18 @@ func (n *Node) auction() *consensus.Auction {
 }
 
 func (n *Node) BuildPoolBid(ctx context.Context, clock consensus.Clock, s *rolesigner.Signer, p consensus.TransactionSource, o protocol.Open, sig protocol.NativeSignature, index uint64, prices consensus.PoolBidPrices) (protocol.SignedBid, error) {
-	a := n.auction()
-	for _, entry := range n.KeyRevealInventory(0, protocol.MaxKeyRevealsPerCandidate) {
-		a.KeyReveals = append(a.KeyReveals, entry.Reveal)
+	if err := n.requireActivePublicKeys(); err != nil {
+		return protocol.SignedBid{}, err
 	}
+	a := n.auction()
+	a.KeyReveals = n.preferredKeyReveals()
 	return a.BuildPoolBid(ctx, clock, s, p, o, sig, index, prices)
 }
 
 func (n *Node) SelectedInput(s *rolesigner.Signer, r *protocol.AuctionRecord, plan []byte, index uint64) ([]byte, error) {
+	if err := n.requireActivePublicKeys(); err != nil {
+		return nil, err
+	}
 	return n.auction().SelectedInput(s, r, plan, index)
 }
 func (n *Node) Transactions(pool consensus.TransactionSource, o protocol.Open, beneficiary common.Address) ([][]byte, error) {
@@ -158,8 +172,9 @@ func (n *Node) VerifyOpenEnvelope(o *protocol.SignedOpen) error {
 	if n.halted {
 		return consensus.ErrSafetyHalt
 	}
-	if err := n.round().ValidateOpenEnvelope(o.Open); err != nil {
+	round := n.round()
+	if err := round.ValidateOpenEnvelope(o.Open); err != nil {
 		return err
 	}
-	return protocol.VerifySignature(n.round().SignaturePolicy(), protocol.OpenSigning, &o.Open, o.Signature, n.native.ValidatorKey)
+	return round.VerifyOpen(o)
 }

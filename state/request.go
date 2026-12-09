@@ -5,7 +5,6 @@ import (
 	"math"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/metisl2/metis/protocol"
 )
@@ -22,6 +21,7 @@ type RequestContext struct {
 	Height, ExecutionHeight, Time uint64
 	Parent                        *BidState
 	reveals                       []resolvedKeyReveal
+	witnesses                     []protocol.KeyRevealSidecar
 }
 
 // EndNormal follows the EVM withdrawal and export phases. The bid and maturity
@@ -70,41 +70,117 @@ func (s *BidState) consumeRequests(c RequestContext, requests []protocol.HubRequ
 var ErrInvalidKeyReveal = errors.New("invalid candidate key reveal")
 var errNotPending = errors.New("no pending key request at sequence")
 
+type KeyRevealFault struct {
+	Locator protocol.KeyRevealFaultLocator
+	Cause   error
+}
+
+func (e *KeyRevealFault) Error() string {
+	return ErrInvalidKeyReveal.Error() + ": " + e.Cause.Error()
+}
+
+func (e *KeyRevealFault) Is(target error) bool { return target == ErrInvalidKeyReveal }
+func (e *KeyRevealFault) Unwrap() error        { return e.Cause }
+
 type resolvedKeyReveal struct {
 	request protocol.HubRequest
 	key     protocol.KeyRecord
 }
 
-func (c *RequestContext) AuthenticateKeyReveals(reveals []protocol.KeyReveal) error {
+func (c *RequestContext) AuthenticateKeyRevealCommitments(reveals []protocol.KeyRevealCommitment, witnesses []protocol.KeyRevealSidecar) error {
+	return c.resolveKeyReveals(reveals, witnesses, false, nil)
+}
+
+// ApplyFinalizedKeyReveals replays a proven outcome against the authenticated parent.
+func (c *RequestContext) ApplyFinalizedKeyReveals(reveals []protocol.KeyRevealCommitment, fault *protocol.KeyRevealFaultLocator) error {
+	return c.resolveKeyReveals(reveals, nil, true, fault)
+}
+
+func (c *RequestContext) resolveKeyReveals(reveals []protocol.KeyRevealCommitment, witnesses []protocol.KeyRevealSidecar, finalized bool, fault *protocol.KeyRevealFaultLocator) error {
+	if len(reveals) > protocol.MaxKeyRevealsPerCandidate || len(witnesses) > len(reveals) {
+		return errors.New("key reveal list exceeds candidate limit")
+	}
 	if !c.SignaturePolicy.Known() {
 		return protocol.ErrUnknownSignatureProfile
 	}
 	resolved := make([]resolvedKeyReveal, 0, len(reveals))
 	var previousSequence uint64
-	for i := range reveals {
-		v := &reveals[i]
-		if i > 0 && previousSequence >= v.Sequence {
-			return errors.Join(ErrInvalidKeyReveal, errors.New("key reveals must be strictly ordered"))
+	for i, v := range reveals {
+		var sidecar *protocol.KeyRevealSidecar
+		if i < len(witnesses) {
+			sidecar = &witnesses[i]
 		}
-		r, err := c.Parent.PendingKeyRequest(v.Sequence)
-		if errors.Is(err, errNotPending) {
-			return errors.Join(ErrInvalidKeyReveal, err)
+		var stage protocol.KeyRevealFaultStage
+		if fault != nil && int(fault.Index) == i {
+			stage = fault.Stage
 		}
+		reveal, err := c.authenticateKeyReveal(v, sidecar, i, previousSequence, finalized, stage)
 		if err != nil {
 			return err
 		}
-		if r.Instance != c.Instance || r.Sequence != v.Sequence || !r.KeyRequest() {
-			return errors.New("invalid authenticated pending request")
-		}
-		key, err := v.AuthenticatedKey(r, c.Hub, c.SignaturePolicy)
-		if err != nil {
-			return errors.Join(ErrInvalidKeyReveal, err)
-		}
-		resolved = append(resolved, resolvedKeyReveal{r, key})
+		resolved = append(resolved, reveal)
 		previousSequence = v.Sequence
 	}
-	c.reveals = resolved
+	c.reveals, c.witnesses = resolved, witnesses
 	return nil
+}
+
+func (c *RequestContext) KeyRevealWitnesses() []protocol.KeyRevealSidecar { return c.witnesses }
+
+func (c *RequestContext) authenticateKeyReveal(v protocol.KeyRevealCommitment, sidecar *protocol.KeyRevealSidecar, index int, previousSequence uint64, finalized bool, claimed protocol.KeyRevealFaultStage) (resolvedKeyReveal, error) {
+	var zero resolvedKeyReveal
+	fault := func(stage protocol.KeyRevealFaultStage, cause error) (resolvedKeyReveal, error) {
+		locator := protocol.KeyRevealFaultLocator{Index: uint8(index), Stage: stage} // #nosec G115 -- bounded candidate list index.
+		return zero, &KeyRevealFault{Locator: locator, Cause: cause}
+	}
+	if v.Sequence <= previousSequence {
+		return fault(protocol.KeyRevealFaultSequence, errors.New("key reveals must be strictly ordered"))
+	}
+	if v.Sequence > c.Parent.ConsumedSequence {
+		return fault(protocol.KeyRevealFaultCursor, errNotPending)
+	}
+	r, err := c.Parent.PendingKeyRequest(v.Sequence)
+	if errors.Is(err, errNotPending) {
+		return fault(protocol.KeyRevealFaultStatus, err)
+	}
+	if err != nil {
+		return zero, err
+	}
+	if r.Instance != c.Instance || r.Sequence != v.Sequence || !r.KeyRequest() {
+		return zero, errors.New("invalid authenticated pending request")
+	}
+	if v.KeyID != r.KeyID {
+		return fault(protocol.KeyRevealFaultKeyID, errors.New("key reveal differs from pending KeyID"))
+	}
+	if !c.SignaturePolicy.Allows(v.Algorithm) {
+		return fault(protocol.KeyRevealFaultAlgorithm, protocol.ErrUnsupportedSignatureAlgorithm)
+	}
+	var outcome protocol.KeyRevealOutcome
+	if finalized {
+		outcome = protocol.KeyRevealValid
+		switch claimed {
+		case protocol.KeyRevealFaultPublicKey:
+			outcome = protocol.KeyRevealInvalidPublicKey
+		case protocol.KeyRevealFaultPoP:
+			outcome = protocol.KeyRevealInvalidPoP
+		}
+	} else {
+		var err error
+		outcome, err = c.SignaturePolicy.VerifyKeyRevealWitness(protocol.NetworkInstanceID(c.Instance), v, protocol.SignDigest(r.ProofDigest(c.Hub)), sidecar)
+		if err != nil {
+			return zero, err
+		}
+	}
+	switch outcome {
+	case protocol.KeyRevealValid:
+		return resolvedKeyReveal{r, protocol.KeyRecord{Algorithm: v.Algorithm, KeyID: v.KeyID}}, nil
+	case protocol.KeyRevealInvalidPublicKey:
+		return fault(protocol.KeyRevealFaultPublicKey, errors.New("incorrect encoded public key"))
+	case protocol.KeyRevealInvalidPoP:
+		return fault(protocol.KeyRevealFaultPoP, protocol.ErrInvalidSignatureValues)
+	default:
+		return zero, errors.New("unknown key reveal outcome")
+	}
 }
 
 func (s *BidState) activatePendingKeys(c RequestContext) ([]protocol.DepositResolution, error) {
@@ -135,13 +211,11 @@ func (s *BidState) consumeRequest(c RequestContext, r protocol.HubRequest, trans
 	if r.Instance != c.Instance || r.EnqueuedHeight == 0 || r.EnqueuedHeight > c.Height {
 		return false, errors.New("hub request domain or enqueue height mismatch")
 	}
-	d := domain("METIS_HUB_REQUEST")
-	id := crypto.Keccak256Hash(d[:], r.Instance[:], c.Hub[:], indexKey(r.Sequence))
-	rec := RequestRecord{ID: id, Sequence: r.Sequence, Entity: r.Entity, Amount: r.GweiAmount, Kind: r.Kind, Applicant: Address(r.Applicant), Recipient: Address(r.Recipient)}
+	rec := RequestRecord{ID: r.ID(c.Hub), Sequence: r.Sequence, Entity: r.Entity, Amount: r.GweiAmount, Kind: r.Kind, Applicant: Address(r.Applicant), Recipient: Address(r.Recipient)}
 	accepted := false
 	var err error
 	switch {
-	case r.Kind == protocol.AppointValidator && r.KeyID == s.ValidatorKey.ID(protocol.NetworkInstanceID(c.Instance)):
+	case r.Kind == protocol.AppointValidator && r.KeyID == s.ValidatorKey.KeyID:
 		accepted, err = s.applyRequest(c, r, &rec, transferred, s.ValidatorKey)
 	case r.KeyRequest():
 		err = s.stageKeyRequest(c, r, &rec, transferred)
@@ -242,7 +316,7 @@ func (s *BidState) appointValidator(beneficiary common.Address, key protocol.Key
 	if beneficiary == (common.Address{}) {
 		return false, nil
 	}
-	if !s.ValidatorKey.Equal(key) {
+	if s.ValidatorKey != key {
 		if _, err := s.commitKey(key); err != nil {
 			return false, err
 		}
@@ -310,7 +384,7 @@ func transferOwner(r protocol.HubRequest, m *Member, parent Member, owner bool) 
 
 func (s *BidState) keyInUse(key protocol.KeyRecord, except uint64) bool {
 	for i, m := range s.Members {
-		if i != except && key.Equal(m.Key) {
+		if i != except && key.KeyID == m.Key.KeyID {
 			return true
 		}
 	}

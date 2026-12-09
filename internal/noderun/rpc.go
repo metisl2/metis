@@ -166,12 +166,12 @@ func (s *service) serveRPC(ctx context.Context, dir string, c RPCConfig) (func()
 
 type keyRevealRPC struct{ s *service }
 
-// SubmitKeyPreimage receives the canonical SSZ KeyReveal from an operator.
+// SubmitKeyPreimage receives the SSZ KeyRevealSidecar from an operator.
 func (a keyRevealRPC) SubmitKeyPreimage(raw hexutil.Bytes) (bool, error) {
-	if len(raw) > protocol.MaxKeyRevealBytes {
+	if len(raw) > protocol.MaxKeyRevealSidecarBytes {
 		return false, errors.New("invalid key reveal length")
 	}
-	var v protocol.KeyReveal
+	var v protocol.KeyRevealSidecar
 	if err := p2p.Decode(raw, &v); err != nil {
 		return false, err
 	}

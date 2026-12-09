@@ -28,7 +28,7 @@ func (n *Node) RecoveryRecord(req protocol.RecoveryRequest, peer []byte, now uin
 	if err != nil {
 		return nil, err
 	}
-	authority := (consensus.Round{Native: &native, Image: n.image, Head: r.Open.Parent}).RouteAuthority(false)
+	authority := (consensus.Round{Native: &native, Image: n.image, Head: r.Open.Parent, PublicKey: n.PublicKey}).RouteAuthority(false)
 	if err := authority.VerifyRecoveryRequest(r, req, peer, now); err != nil {
 		return nil, err
 	}

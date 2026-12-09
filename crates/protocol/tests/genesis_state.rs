@@ -89,31 +89,21 @@ fn verify_records(manifest: &str, commitments: &str, records: &str) {
             12 => &[20, 8],
             16 => &[8; 5],
             9 => &[],
-            22 => &[],
+            22 => &[2, 32],
             _ => panic!("unknown genesis namespace"),
         };
         let value_root = if ns == 9 {
             let (origin, tail) = value.split_at(144);
             let origin = container(origin, &[8, 8, 32, 32, 32, 32]);
             container(&[origin.as_slice(), tail].concat(), &[32, 32, 8, 32, 32, 4])
-        } else if ns == 22 {
-            assert_eq!(&value[2..6], &6u32.to_le_bytes());
-            let key = &value[6..];
-            assert!(!key.is_empty() && key.len() <= 8192);
-            let mut algorithm = [0; 32];
-            algorithm[..2].copy_from_slice(&value[..2]);
-            let mut length = [0; 32];
-            length[..8].copy_from_slice(&(key.len() as u64).to_le_bytes());
-            let mut chunks = vec![[0; 32]; 8192 / 32];
-            for (chunk, bytes) in chunks.iter_mut().zip(key.chunks(32)) {
-                chunk[..bytes.len()].copy_from_slice(bytes);
-            }
-            merkle(vec![algorithm, merkle(vec![merkle(chunks), length])])
         } else {
             container(&value, widths)
         };
         assert_eq!(value_root.as_slice(), bytes(&r["ValueRoot"]));
         let key = bytes(&r["Key"]);
+        if ns == 22 {
+            assert_eq!(key, value[2..]);
+        }
         let path = tagged(b"METIS_STATE_KEY", &[&network, &ns.to_le_bytes(), &key]);
         assert_eq!(path.as_slice(), bytes(&r["Path"]));
         let mut cur = tagged(

@@ -28,13 +28,17 @@ func TestDedicatedRelays(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	auth := consensus.RouteAuthority{SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Profile), Operators: make(map[uint64]protocol.KeyRecord)}
+	keys := make(map[protocol.KeyRecord][]byte)
+	auth.PublicKey = func(ref protocol.KeyRecord) ([]byte, error) { return keys[ref], nil }
 	var signers []*rolesigner.Signer
 	for i := range 2 {
 		k, err := ethcrypto.GenerateKey()
 		if err != nil {
 			t.Fatal(err)
 		}
-		auth.Operators[uint64(i)] = testkeys.Key{Private: k}.PublicKey()
+		key := (testkeys.Key{Private: k}).PublicKey()
+		ref := key.Record(protocol.NetworkInstanceID(auth.Instance))
+		auth.Operators[uint64(i)], keys[ref] = ref, key.PublicKey
 		s, err := testkeys.Open(t.TempDir(), k, l1source.Reference{})
 		if err != nil {
 			t.Fatal(err)

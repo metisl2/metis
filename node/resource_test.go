@@ -490,7 +490,8 @@ func fullBlockSystemWork(t *testing.T, f *requestHistory, history *l1source.Hist
 	last := len(txs) - 1
 	full := txs[last]
 	txs[last] = f.resourceTx(f.nonce[3]-1, gasLimits[last]+1, &blake2F, nil)
-	if _, err = f.n.PreExecuteNormal(t.Context(), &open, 1, &protocol.Input{BidGwei: 1, Transactions: txs, KeyReveals: reveals}); !errors.Is(err, core.ErrGasLimitReached) || f.n.Head() != parent {
+	refs, witnesses := revealInputs(t, f.n.profile.Instance, reveals)
+	if _, err = f.n.PreExecuteNormal(t.Context(), &open, 1, &protocol.Input{BidGwei: 1, Transactions: txs, KeyReveals: refs}, witnesses...); !errors.Is(err, core.ErrGasLimitReached) || f.n.Head() != parent {
 		t.Fatalf("execution budget exceeded by one: %v", err)
 	}
 	exportDir := os.Getenv("METIS_FULL_BLOCK_EXPORT")
@@ -502,8 +503,8 @@ func fullBlockSystemWork(t *testing.T, f *requestHistory, history *l1source.Hist
 	vaultBefore := f.el().GetBalance(f.n.frozen.DAVault).ToBig()
 	price := f.n.daPrice()
 	treasuryBefore := f.el().GetBalance(f.n.frozen.Treasury).ToBig()
-	input := protocol.Input{BidGwei: 1, Transactions: txs, KeyReveals: reveals}
-	record, err := f.n.Produce(t.Context(), &f.clock, f.val, f.seq, input)
+	input := protocol.Input{BidGwei: 1, Transactions: txs, KeyReveals: refs}
+	record, err := f.n.Produce(t.Context(), &f.clock, f.val, f.seq, input, witnesses...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -611,7 +612,7 @@ func checkExcessWithdrawal(t *testing.T, f *requestHistory, raw []byte, input pr
 	if err != nil {
 		t.Fatal(err)
 	}
-	candidate, err := f.replica.PreExecuteNormal(t.Context(), &r.Open, r.Winner.Bid.SequencerIndex, &input)
+	candidate, err := f.replica.PreExecuteNormal(t.Context(), &r.Open, r.Winner.Bid.SequencerIndex, &input, r.KeyRevealWitnesses...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -697,15 +698,16 @@ func exportResourceHistory(t *testing.T, f *requestHistory, exportDir string) {
 
 // The same parent/Open has a second valid candidate whose user writes dominate.
 // Its initcode returns zero-filled memory as deployed runtime code.
-func checkStateGasBoundary(t *testing.T, f *requestHistory, open *protocol.Open, nonce uint64, reveals []protocol.KeyReveal) ([][]byte, []byte) {
+func checkStateGasBoundary(t *testing.T, f *requestHistory, open *protocol.Open, nonce uint64, reveals []revealFixture) ([][]byte, []byte) {
 	t.Helper()
 	parent := f.n.Head()
+	refs, witnesses := revealInputs(t, f.n.profile.Instance, reveals)
 	limit := f.n.CurrentHeader().GasLimit
 	const codeBytes = 39070
 	init := []byte{byte(vm.PUSH2), 0, 0, byte(vm.PUSH0), byte(vm.RETURN)}
 	binary.BigEndian.PutUint16(init[1:3], codeBytes)
-	input := protocol.Input{BidGwei: 1, KeyReveals: reveals, Transactions: [][]byte{f.resourceTx(nonce, limit, nil, init)}}
-	run, err := f.n.PreExecuteNormal(t.Context(), open, 1, &input)
+	input := protocol.Input{BidGwei: 1, KeyReveals: refs, Transactions: [][]byte{f.resourceTx(nonce, limit, nil, init)}}
+	run, err := f.n.PreExecuteNormal(t.Context(), open, 1, &input, witnesses...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -740,8 +742,8 @@ func checkStateGasBoundary(t *testing.T, f *requestHistory, open *protocol.Open,
 		t.Fatalf("constructor could afford a larger runtime: %d gas remaining", limit-receipt.GasUsed)
 	}
 	binary.BigEndian.PutUint16(init[1:3], codeBytes+1)
-	larger := protocol.Input{BidGwei: 1, KeyReveals: reveals, Transactions: [][]byte{f.resourceTx(nonce, limit, nil, init)}}
-	over, err := f.n.PreExecuteNormal(t.Context(), open, 1, &larger)
+	larger := protocol.Input{BidGwei: 1, KeyReveals: refs, Transactions: [][]byte{f.resourceTx(nonce, limit, nil, init)}}
+	over, err := f.n.PreExecuteNormal(t.Context(), open, 1, &larger, witnesses...)
 	if err != nil || over.Execution.Receipts[0].Status != types.ReceiptStatusFailed || over.Execution.State.GetCodeSize(created) != 0 {
 		t.Fatalf("one more runtime byte: %v", err)
 	}
@@ -760,8 +762,8 @@ func checkStateGasBoundary(t *testing.T, f *requestHistory, open *protocol.Open,
 		}
 		db.SetTxContext(next.Hash(), 1, 2)
 		_, _, upstreamErr := core.ApplyTransaction(t.Context(), evm, pool, db, h, next)
-		combined := protocol.Input{BidGwei: 1, KeyReveals: reveals, Transactions: [][]byte{input.Transactions[0], extra}}
-		tr, err := f.n.PreExecuteNormal(t.Context(), open, 1, &combined)
+		combined := protocol.Input{BidGwei: 1, KeyReveals: refs, Transactions: [][]byte{input.Transactions[0], extra}}
+		tr, err := f.n.PreExecuteNormal(t.Context(), open, 1, &combined, witnesses...)
 		if gas > left {
 			invalid = extra
 			if limit-executionGas < gas || !errors.Is(upstreamErr, core.ErrGasLimitReached) || !errors.Is(err, core.ErrGasLimitReached) || f.n.Head() != parent {

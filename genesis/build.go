@@ -305,7 +305,7 @@ func (i *Image) BidState() (state.BidState, error) {
 	if common.Hash(tree.Root()) != i.Commitments.ConsensusStateRoot {
 		return state.BidState{}, errors.New("native genesis root mismatch")
 	}
-	s := state.BidState{Tree: *tree, Members: make(map[uint64]state.Member), DA: m.DA, Delay: m.Economics.WithdrawalDelaySeconds, ValidatorKey: m.Validator.keyRecord(), MinBond: m.MinBondGwei, MaxBid: m.MaxBidGwei, Validator: state.Address(m.Validator.Beneficiary), FixedReward: m.Economics.FixedRewardGwei, SlashGwei: m.Economics.SlashGwei, JailSeconds: m.Economics.JailSeconds}
+	s := state.BidState{Tree: *tree, Members: make(map[uint64]state.Member), DA: m.DA, Delay: m.Economics.WithdrawalDelaySeconds, ValidatorKey: m.Validator.signingKey().Record(protocol.NetworkInstanceID(m.Instance)), MinBond: m.MinBondGwei, MaxBid: m.MaxBidGwei, Validator: state.Address(m.Validator.Beneficiary), FixedReward: m.Economics.FixedRewardGwei, SlashGwei: m.Economics.SlashGwei, JailSeconds: m.Economics.JailSeconds}
 	s.Custody.RewardPoolGwei = m.RewardPoolGwei
 	pending := make(map[uint64]uint64)
 	if m.Migration != nil {
@@ -452,6 +452,14 @@ func (i *Image) writeCL(path string) error {
 		err = rows.Write()
 	}
 	rows.Close()
+	if err == nil {
+		keys := storage.NewPublicKeyStore(db, protocol.NetworkInstanceID(i.manifest.Instance))
+		for ref, key := range i.publicKeys() {
+			if err = keys.Put(ref.Algorithm, ref.KeyID, key); err != nil {
+				break
+			}
+		}
+	}
 	return errors.Join(err, db.Close())
 }
 func (i *Image) writeEL(dir string) (err error) {
@@ -531,6 +539,13 @@ func (i *Image) check(path string, initial bool) error {
 		return err
 	}
 	if initial {
+		keys := storage.NewPublicKeyStore(cl, protocol.NetworkInstanceID(i.manifest.Instance))
+		initialKeys := i.publicKeys()
+		for ref, key := range initialKeys {
+			if raw, err := keys.Get(ref.Algorithm, ref.KeyID); err != nil || !bytes.Equal(raw, key) {
+				return errors.Join(err, errors.New("CL genesis public key differs"))
+			}
+		}
 		iter := cl.NewIterator(nil, nil)
 		count := 0
 		for iter.Next() {
@@ -538,7 +553,7 @@ func (i *Image) check(path string, initial bool) error {
 		}
 		err = iter.Error()
 		iter.Release()
-		if err != nil || count != len(i.Records)+1 {
+		if err != nil || count != len(i.Records)+1+len(initialKeys) {
 			return errors.New("CL genesis key set differs")
 		}
 	}
@@ -864,4 +879,16 @@ func OpenPublishedAnchor(raw []byte, expected common.Hash) (*anchorValue, error)
 		return nil, errors.New("source input differs from signed publication")
 	}
 	return &a, nil
+}
+
+// The validated Genesis manifest supplies preimages independently of the CL tree.
+func (i *Image) publicKeys() map[protocol.KeyRecord][]byte {
+	network := protocol.NetworkInstanceID(i.manifest.Instance)
+	validator := i.manifest.Validator.signingKey()
+	keys := map[protocol.KeyRecord][]byte{validator.Record(network): validator.PublicKey}
+	for _, role := range i.manifest.Sequencers {
+		key := role.signingKey()
+		keys[key.Record(network)] = key.PublicKey
+	}
+	return keys
 }

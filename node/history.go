@@ -61,7 +61,7 @@ func (n *Node) checkConflict(known, incoming []byte, r *protocol.Record) error {
 func (n *Node) checkReplayConflict(prior *protocol.ReplayRecord, incoming []byte, r *protocol.Record) error {
 	if prior.Header != r.Header {
 		candidate := protocol.SignedHeader{Header: r.Header, Signature: r.Signature}
-		conflict, err := n.headerConflict(prior.Header, candidate)
+		conflict, err := n.headerConflict(prior.Header, candidate, validatorOpening(r))
 		if err != nil {
 			return err
 		}
@@ -70,6 +70,13 @@ func (n *Node) checkReplayConflict(prior *protocol.ReplayRecord, incoming []byte
 		}
 	}
 	return n.verifyRecordRepresentation(prior, r)
+}
+
+func validatorOpening(r *protocol.Record) *protocol.SigningKey {
+	if len(r.SignerKeys) == protocol.ArchiveSignerKeyCount {
+		return &r.SignerKeys[1]
+	}
+	return nil
 }
 
 // VerifyInstalledRecord opens a Raw record against the installed objects and
@@ -112,6 +119,11 @@ func (n *History) verifyRecordRepresentation(prior *protocol.ReplayRecord, r *pr
 	if err != nil {
 		return err
 	}
+	network := protocol.NetworkInstanceID(n.profile.Instance)
+	bidder := parent.Members[b.Winner.Bid.SequencerIndex].Key
+	if err := r.ValidateSignerKeys(network, bidder, parent.ValidatorKey); err != nil {
+		return err
+	}
 	sigs := r.RawSignatures()
 	if len(sigs) != len(statements) {
 		return errors.New("incomplete raw signatures")
@@ -119,15 +131,33 @@ func (n *History) verifyRecordRepresentation(prior *protocol.ReplayRecord, r *pr
 	profile, _ := n.image.ProfilesAt(prior.Header.Height)
 	policy := protocol.SignaturePolicyFor(profile)
 	for i, statement := range statements {
-		key := parent.ValidatorKey
+		key := r.SignerKeys[1]
+		ref := parent.ValidatorKey
 		if statement.Purpose == protocol.BidSigning {
-			key = parent.Members[statement.Entity].Key
+			key, ref = r.SignerKeys[0], bidder
 		}
-		if statement.Profile != profile || key.ID(protocol.NetworkInstanceID(statement.Instance)) != statement.KeyID {
+		if statement.Profile != profile || ref.KeyID != statement.KeyID {
 			return errors.New("authentication statement differs from historical role")
 		}
 		if err := policy.VerifyDigest(statement.Digest, sigs[i], key); err != nil {
 			return err
+		}
+	}
+	pops, err := b.KeyRevealAuthStatements()
+	if err != nil {
+		return err
+	}
+	if len(r.KeyRevealWitnesses) != len(pops) {
+		return errors.New("signed record contains an incorrect key reveal witness count")
+	}
+	for i, pop := range pops {
+		ref := protocol.KeyRevealCommitment{Sequence: pop.Context.Entity, Algorithm: pop.Algorithm, KeyID: pop.Context.KeyID, PoPCommitment: pop.PoPCommitment}
+		outcome, err := policy.VerifyKeyRevealWitness(network, ref, pop.Context.Digest, &r.KeyRevealWitnesses[i])
+		if err != nil {
+			return err
+		}
+		if outcome != pop.Outcome {
+			return errors.New("key reveal witness differs from committed outcome")
 		}
 	}
 	return nil
@@ -150,7 +180,7 @@ func (n *Node) markHalted() {
 	}
 }
 
-func (n *Node) headerConflict(prior protocol.ResultHeader, incoming protocol.SignedHeader) (bool, error) {
+func (n *Node) headerConflict(prior protocol.ResultHeader, incoming protocol.SignedHeader, opening *protocol.SigningKey) (bool, error) {
 	parent, err := n.Records().InstalledHeadAt(prior.Height - 1)
 	if err != nil {
 		return false, err
@@ -160,11 +190,29 @@ func (n *Node) headerConflict(prior protocol.ResultHeader, incoming protocol.Sig
 		return false, err
 	}
 	profile, _ := n.image.ProfilesAt(prior.Height)
-	return consensus.HeaderConflict(prior, incoming, native.ValidatorKey, profile)
+	network := protocol.NetworkInstanceID(n.profile.Instance)
+	if opening != nil && opening.Record(network) == native.ValidatorKey {
+		return consensus.HeaderConflict(prior, incoming, *opening, profile)
+	}
+	key, err := native.ValidatorKey.Resolve(network, n.PublicKey)
+	if err != nil {
+		return false, err
+	}
+	return consensus.HeaderConflict(prior, incoming, key, profile)
 }
 
 // CheckInstalledHeader persists authenticated evidence of a second signed result.
 func (n *Node) CheckInstalledHeader(h protocol.SignedHeader) error {
+	return n.checkInstalledHeader(h, nil)
+}
+
+// CheckInstalledRecordHeader uses the archive's detached Validator opening
+// when authenticating a signed header against installed history.
+func (n *Node) CheckInstalledRecordHeader(r *protocol.Record) error {
+	return n.checkInstalledHeader(protocol.SignedHeader{Header: r.Header, Signature: r.Signature}, validatorOpening(r))
+}
+
+func (n *Node) checkInstalledHeader(h protocol.SignedHeader, opening *protocol.SigningKey) error {
 	if n.halted {
 		return consensus.ErrSafetyHalt
 	}
@@ -183,7 +231,7 @@ func (n *Node) CheckInstalledHeader(h protocol.SignedHeader) error {
 	if h.Header == prior.Header && len(prior.Signature) != 0 && bytes.Equal(h.Signature, prior.Signature) {
 		return nil
 	}
-	conflict, err := n.headerConflict(reference, h)
+	conflict, err := n.headerConflict(reference, h, opening)
 	if err != nil {
 		return err
 	}
@@ -238,5 +286,5 @@ func (n *Node) ObserveSettlementRecord(height uint64, raw []byte) error {
 	if r.Header.Height != height {
 		return errors.New("DA record height differs")
 	}
-	return n.CheckInstalledHeader(protocol.SignedHeader{Header: r.Header, Signature: r.Signature})
+	return n.CheckInstalledRecordHeader(r)
 }

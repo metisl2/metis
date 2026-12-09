@@ -12,18 +12,18 @@ import (
 func TestKeyRevealPolicyClassification(t *testing.T) {
 	network := protocol.NetworkInstanceID{1}
 	state := BidState{Tree: *New(network)}
-	reveal := protocol.KeyReveal{Sequence: 1, Algorithm: 2, PublicKey: []byte{3}}
+	reveal := protocol.KeyRevealCommitment{Sequence: 1, Algorithm: 2, KeyID: protocol.ConsensusKeyID(network, 2, []byte{3})}
 	request := protocol.HubRequest{Schema: protocol.RequestSchema, Instance: network, Sequence: reveal.Sequence, Kind: protocol.AppointValidator, EnqueuedHeight: 1,
-		KeyID: protocol.ConsensusKeyID(network, reveal.Algorithm, reveal.PublicKey)}
+		KeyID: reveal.KeyID}
 	ctx := RequestContext{Instance: network, Height: 1, Parent: &state, SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Profile)}
 	if _, err := state.consumeRequest(ctx, request, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := ctx.AuthenticateKeyReveals([]protocol.KeyReveal{reveal}); !errors.Is(err, ErrInvalidKeyReveal) || !errors.Is(err, protocol.ErrUnsupportedSignatureAlgorithm) {
+	if err := ctx.AuthenticateKeyRevealCommitments([]protocol.KeyRevealCommitment{reveal}, nil); !errors.Is(err, ErrInvalidKeyReveal) || !errors.Is(err, protocol.ErrUnsupportedSignatureAlgorithm) {
 		t.Fatalf("pending request for an unapproved algorithm: %v", err)
 	}
 	ctx.SignaturePolicy = protocol.SignaturePolicyFor([32]byte{})
-	if err := ctx.AuthenticateKeyReveals([]protocol.KeyReveal{reveal}); !errors.Is(err, protocol.ErrUnknownSignatureProfile) || errors.Is(err, ErrInvalidKeyReveal) {
+	if err := ctx.AuthenticateKeyRevealCommitments([]protocol.KeyRevealCommitment{reveal}, nil); !errors.Is(err, protocol.ErrUnknownSignatureProfile) || errors.Is(err, ErrInvalidKeyReveal) {
 		t.Fatalf("unknown protocol profile: %v", err)
 	}
 }

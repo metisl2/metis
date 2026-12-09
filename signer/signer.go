@@ -22,12 +22,12 @@ import (
 	"github.com/metisl2/metis/storage"
 )
 
-// NativeKeyRecord maps the backend capability to the active native algorithm ID.
-func NativeKeyRecord(backend signing.Key) (protocol.KeyRecord, error) {
+// NativeSigningKey maps the backend capability to the active native algorithm ID.
+func NativeSigningKey(backend signing.Key) (protocol.SigningKey, error) {
 	if backend == nil || !slices.Contains(backend.SupportedAlgorithms(), signing.MLDSA65) {
-		return protocol.KeyRecord{}, protocol.ErrUnsupportedSignatureAlgorithm
+		return protocol.SigningKey{}, protocol.ErrUnsupportedSignatureAlgorithm
 	}
-	return protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, PublicKey: backend.PublicKey()}, nil
+	return protocol.SigningKey{Algorithm: protocol.MLDSA65Algorithm, PublicKey: backend.PublicKey()}, nil
 }
 
 type FinalizedSource interface {
@@ -44,17 +44,17 @@ type Signer struct {
 	backend        signing.Key
 	coinbase       common.Address
 	pendingRemote  bool
-	publicKey      protocol.KeyRecord
+	publicKey      protocol.SigningKey
 	OnSigningStage func(protocol.SigningPurpose, string)
 	// SigningGuard is installed before the signer begins serving requests.
 	SigningGuard func() error
 }
 
-func Open(dir string, backend signing.Key, key protocol.KeyRecord, coinbase common.Address, source FinalizedSource) (*Signer, error) {
+func Open(dir string, backend signing.Key, key protocol.SigningKey, coinbase common.Address, source FinalizedSource) (*Signer, error) {
 	if source == nil {
 		return nil, errors.New("independent finalized source required")
 	}
-	if actual, err := NativeKeyRecord(backend); err != nil || !actual.Equal(key) {
+	if actual, err := NativeSigningKey(backend); err != nil || !actual.Equal(key) {
 		return nil, errors.New("signing backend does not match operator public key")
 	}
 	db, err := storage.OpenSignerJournal(dir)
@@ -326,8 +326,8 @@ func (s *Signer) Intent(h uint64, p protocol.SigningPurpose, scope ...uint64) ([
 func (s *Signer) Address() common.Address { return s.coinbase }
 
 func (s *Signer) PublicKey() []byte { return bytes.Clone(s.publicKey.PublicKey) }
-func (s *Signer) Key() protocol.KeyRecord {
-	return protocol.KeyRecord{Algorithm: s.publicKey.Algorithm, PublicKey: s.PublicKey()}
+func (s *Signer) Key() protocol.SigningKey {
+	return protocol.SigningKey{Algorithm: s.publicKey.Algorithm, PublicKey: s.PublicKey()}
 }
 func (s *Signer) Confirm(ctx context.Context, a l1source.Anchor) error {
 	return s.source.Confirm(ctx, a)
@@ -367,7 +367,15 @@ func (s *Signer) CheckDeliveryHistory(r *protocol.Record, round uint64, finalize
 		if !finalized {
 			break
 		}
-		if obs.Round != round || obs.At > r.Header.Time || !bytes.Equal(obs.Input, r.OriginalInput) {
+		original := obs.Input
+		if len(original) != 0 {
+			delivery, err := protocol.DecodeCandidateDelivery(original, r.Winner.Descriptor)
+			if err != nil {
+				return err
+			}
+			original = delivery.OriginalInput
+		}
+		if obs.Round != round || obs.At > r.Header.Time || !bytes.Equal(original, r.OriginalInput) {
 			return errors.New("result conflicts with durable delivery judgment")
 		}
 	}

@@ -77,18 +77,43 @@ func InitialAuthListCommitment(network, sourceProfile common.Hash, start, end ui
 
 // AppendAuthHeight commits the original obligation order at one height.
 func (r *ReplayRecord) AppendAuthHeight(prior common.Hash, domain BlockIDDomain) (common.Hash, error) {
-	list, err := r.AuthStatements(domain)
+	roots, err := r.AuthRoots(domain)
 	if err != nil {
 		return common.Hash{}, err
 	}
 	input := binary.BigEndian.AppendUint64(nil, r.Header.Height)
-	input = append(input, byte(len(list))) // #nosec G115 -- one bid and up to two validator statements.
-	for i := range list {
-		root, err := HashTreeRoot(&list[i])
-		if err != nil {
-			return common.Hash{}, err
-		}
+	input = append(input, byte(len(roots))) // #nosec G115 -- at most three ordinary signatures and MaxKeyRevealsPerCandidate PoPs.
+	for _, root := range roots {
 		input = append(input, root[:]...)
 	}
 	return crypto.Keccak256Hash(prior[:], input), nil
+}
+
+// AuthRoots keeps the winning Bid, optional RecoveryNotice and Result first,
+// then appends the request-bound proof obligations in candidate order.
+func (r *ReplayRecord) AuthRoots(domain BlockIDDomain) ([]common.Hash, error) {
+	list, err := r.AuthStatements(domain)
+	if err != nil {
+		return nil, err
+	}
+	reveals, err := r.KeyRevealAuthStatements()
+	if err != nil {
+		return nil, err
+	}
+	roots := make([]common.Hash, 0, len(list)+len(reveals))
+	for i := range list {
+		root, err := HashTreeRoot(&list[i])
+		if err != nil {
+			return nil, err
+		}
+		roots = append(roots, root)
+	}
+	for i := range reveals {
+		root, err := HashTreeRoot(&reveals[i])
+		if err != nil {
+			return nil, err
+		}
+		roots = append(roots, root)
+	}
+	return roots, nil
 }

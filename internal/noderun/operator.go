@@ -75,7 +75,7 @@ func (s *service) openSigner(ctx context.Context, dir string, role Role, history
 	if err != nil {
 		return nil, err
 	}
-	operator, err := rolesigner.Open(filepath.Join(dir, "signer"), s.roleKey, protocol.KeyRecord{Algorithm: cfg.Algorithm, PublicKey: cfg.PublicKey}, cfg.Coinbase, source)
+	operator, err := rolesigner.Open(filepath.Join(dir, "signer"), s.roleKey, protocol.SigningKey{Algorithm: cfg.Algorithm, PublicKey: cfg.PublicKey}, cfg.Coinbase, source)
 	if err != nil {
 		return nil, err
 	}

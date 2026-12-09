@@ -74,7 +74,7 @@ func filesCommand() *cobra.Command {
 
 func replayCommand() *cobra.Command {
 	root := &cobra.Command{Use: "metis-replay", Short: "Verify and replay Metis history", RunE: cli.RequireSubcommand}
-	root.AddCommand(filesCommand(), historyCommand(), daCommand())
+	root.AddCommand(filesCommand(), historyCommand(), daCommand(), daSafeCommand())
 	addImportCommands(root)
 	return root
 }

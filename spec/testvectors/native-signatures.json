@@ -4,8 +4,8 @@
     "algorithm": 258,
     "publicKey": "0xaabb",
     "keyID": "0xc70d42b6bbfdf770c831aec98336e7026fdaba9649605d77632bfe9c1658abe8",
-    "ssz": "0x020106000000aabb",
-    "root": "0x489a91ddd8c10e5dc02819a37eef92917e59e7d39ca592f2c924ee5c665f783a"
+    "ssz": "0x0201c70d42b6bbfdf770c831aec98336e7026fdaba9649605d77632bfe9c1658abe8",
+    "root": "0xc5d0efcf690c164ce1031283a4e5692d8aecf7f1686ba38bb2275f61eadf3e21"
   },
   "proofOfPossession": {
     "profile": "0x8f3052043db1d1c75777c570449e88d7ec751c2a57aac003976857d612749613",

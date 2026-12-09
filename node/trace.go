@@ -14,7 +14,7 @@ func (n *History) ReplaySystemCalls(ctx context.Context, r *protocol.ReplayRecor
 	}
 	calls := []execution.SystemCall{}
 	replay.frozen.TraceSystemCall = func(c execution.SystemCall) { calls = append(calls, c) }
-	if _, err := replay.verifyFinalizedReplay(ctx, r); err != nil {
+	if _, err := replay.verifyAcceptedReplay(ctx, r); err != nil {
 		return nil, err
 	}
 	return calls, nil

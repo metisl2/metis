@@ -68,10 +68,10 @@ func (n *Auction) BuildPoolBid(ctx context.Context, clock Clock, s *rolesigner.S
 		return zero, err
 	}
 	m, ok := n.Native.Members[index]
-	if !ok || !m.Key.Equal(s.Key()) {
+	if !ok || m.Key != s.Key().Record(protocol.NetworkInstanceID(o.Instance)) {
 		return zero, errors.New("wrong sequencer key")
 	}
-	if err := protocol.VerifySignature(n.SignaturePolicy(), protocol.OpenSigning, &o, sig, n.Native.ValidatorKey); err != nil {
+	if err := verifyRoundSignature(n.Round, protocol.OpenSigning, &o, sig, n.Native.ValidatorKey); err != nil {
 		return zero, err
 	}
 	r := protocol.AuctionRecord{Open: o, OpenSignature: sig}
@@ -90,8 +90,8 @@ func (n *Auction) BuildPoolBid(ctx context.Context, clock Clock, s *rolesigner.S
 	return n.buildFreshPoolBid(ctx, clock, s, p, &r, index, prices)
 }
 
-func (n *Auction) poolBid(ctx context.Context, clock Clock, s *rolesigner.Signer, r *protocol.AuctionRecord, index uint64, input protocol.Input) (protocol.SignedBid, error) {
-	if err := n.SignBid(ctx, clock, s, r, index, input); err != nil {
+func (n *Auction) poolBid(ctx context.Context, clock Clock, s *rolesigner.Signer, r *protocol.AuctionRecord, index uint64, input protocol.Input, witnesses ...protocol.KeyRevealSidecar) (protocol.SignedBid, error) {
+	if err := n.SignBid(ctx, clock, s, r, index, input, witnesses...); err != nil {
 		return protocol.SignedBid{}, err
 	}
 	return r.Winner, nil
@@ -119,7 +119,7 @@ func (n *Auction) buildFreshPoolBid(ctx context.Context, clock Clock, s *rolesig
 		if len(txs) > 0 {
 			amount = prices.FundedGwei
 		}
-		bid, err := n.poolBid(ctx, clock, s, r, index, protocol.Input{Coinbase: s.Address(), BidGwei: amount, Transactions: txs, KeyReveals: reveals})
+		bid, err := n.poolBid(ctx, clock, s, r, index, protocol.Input{Coinbase: s.Address(), BidGwei: amount, Transactions: txs, KeyReveals: reveals}, n.KeyReveals[:len(reveals)]...)
 		if err == nil {
 			return bid, nil
 		}
@@ -139,24 +139,19 @@ func (n *Auction) buildFreshPoolBid(ctx context.Context, clock Clock, s *rolesig
 	}
 	return zero, errors.New("bid build deadline passed")
 }
-func fitKeyReveals(reveals []protocol.KeyReveal, maxBytes uint64) ([]protocol.KeyReveal, uint64, error) {
+func fitKeyReveals(witnesses []protocol.KeyRevealSidecar, maxBytes uint64) ([]protocol.KeyRevealCommitment, uint64, error) {
 	fixedBytes, err := protocol.SizeSSZ(&protocol.Input{})
 	if err != nil {
 		return nil, 0, err
 	}
-
+	var reveals []protocol.KeyRevealCommitment
 	var revealBytes uint64
-	for i := range reveals {
-		size, err := protocol.SizeSSZ(&reveals[i])
-		if err != nil {
-			return nil, 0, err
-		}
-		const listOffsetBytes = 4
-		next := revealBytes + uint64(size) + listOffsetBytes // #nosec G115 -- SizeSSZ succeeded.
-		if uint64(fixedBytes)+next > maxBytes {              // #nosec G115 -- SizeSSZ succeeded.
-			reveals = reveals[:i]
+	for _, witness := range witnesses {
+		next := revealBytes + protocol.KeyRevealCommitmentBytes
+		if uint64(fixedBytes)+next > maxBytes { // #nosec G115 -- SizeSSZ succeeded.
 			break
 		}
+		reveals = append(reveals, witness.Reveal)
 		revealBytes = next
 	}
 	return reveals, revealBytes, nil

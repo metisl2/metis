@@ -283,7 +283,7 @@ The `FinalizeCandidate` step only generates replayable `CandidateTransition` obj
 
 #### 3.12.4 Encoding, Header Commitments, and Cross-layer Delivery
 
-Family `0x70` carries the exported Hub prefix, `0x71` the enabled Outbox checkpoint and `0x72` the SSZ list of KeyReveals from the winning candidate. Omit empty families and hash the remaining families in ascending type order according to EIP-7685. [KeyReveal encoding](../../../spec/state/key-reveal.json) The new type in Metis does not conflict with Ethereum standard values; the Ethereum Validator service is not enabled automatically, and end-to-end processing must be defined independently via the Profile. Unknown/ inactive types are rejected. The actual enabled standard output shares a unique commitment with Metis, but does not occupy a Hub sequence number or budget. The checkpoint remains non-empty output.
+Family `0x70` carries the exported Hub prefix, `0x71` the enabled Outbox checkpoint and `0x72` the fixed-element SSZ list of KeyReveal commitments in winning-candidate order. Each element is 74 bytes. Omit empty families and hash the remaining families in ascending type order according to EIP-7685. [KeyReveal encoding](../../../spec/state/key-reveal.json) The new type in Metis does not conflict with Ethereum standard values; the Ethereum Validator service is not enabled automatically, and end-to-end processing must be defined independently via the Profile. Unknown/ inactive types are rejected. The actual enabled standard output shares a unique commitment with Metis, but does not occupy a Hub sequence number or budget. The checkpoint remains non-empty output.
 
 ```text
 Actual execution result: Metis request_data

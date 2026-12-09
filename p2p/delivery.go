@@ -28,7 +28,7 @@ const (
 	challengeBytes         = 16
 )
 
-var deliveryStream = method{"selection", controlLimit, candidateLimit, false, true}
+var deliveryStream = method{"selection", controlLimit, protocol.MaxCandidateDeliveryBytes, false, true}
 
 // The handler authenticates the entire selection before acknowledging readiness.
 // A candidate can become available at any point on the live authorization.
@@ -74,7 +74,7 @@ func sendReveal(s io.Writer, r *bufio.Reader, kind byte, candidate []byte) error
 	if len(candidate) == 0 {
 		return errors.New("empty Reveal")
 	}
-	if err := writeFrame(s, kind, candidate, candidateLimit, true); err != nil {
+	if err := writeFrame(s, kind, candidate, protocol.MaxCandidateDeliveryBytes, true); err != nil {
 		return err
 	}
 	if _, err := readFrame(r, terminalFrame, 0, false); err != nil {
@@ -87,7 +87,7 @@ func sendReveal(s io.Writer, r *bufio.Reader, kind byte, candidate []byte) error
 }
 
 func answerProbe(s io.Writer, r *bufio.Reader, candidates <-chan []byte) (bool, error) {
-	if err := writeFrame(s, responseFrame, nil, candidateLimit, false); err != nil {
+	if err := writeFrame(s, responseFrame, nil, protocol.MaxCandidateDeliveryBytes, false); err != nil {
 		return false, err
 	}
 	challenge, err := readScopedFrame(r, challengeFrame, challengeBytes, false, writerScope(s))
@@ -165,7 +165,7 @@ func (h *Host) Deliver(ctx context.Context, to, via peer.ID, req []byte, deadlin
 func receiveReveals(stream network.Stream, reader *bufio.Reader, receive func(func() ([]byte, error)) error, ready time.Time, deadlineSecond uint64, evidence *protocol.CircuitWindow) error {
 	previous := ready
 	for {
-		read, err := readObject(reader, responseFrame, candidateLimit, true, stream.Scope())
+		read, err := readObject(reader, responseFrame, protocol.MaxCandidateDeliveryBytes, true, stream.Scope())
 		if err != nil {
 			return err
 		}
@@ -212,7 +212,7 @@ func closeWindow(stream network.Stream, reader *bufio.Reader, ready, previous ti
 	if err := writeFrame(stream, terminalFrame, nil, 1, false); err != nil {
 		return err
 	}
-	closed, err := readObject(reader, windowClosedFrame, candidateLimit, true, stream.Scope())
+	closed, err := readObject(reader, windowClosedFrame, protocol.MaxCandidateDeliveryBytes, true, stream.Scope())
 	if err != nil {
 		return err
 	}

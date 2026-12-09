@@ -14,16 +14,21 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
-func (s *Sync) safeHead(ctx context.Context, left, right *ethclient.Client, finalized l1source.Anchor) (*types.Header, error) {
-	a, err := s.primary.SettlementHead(ctx, left, s.authority, true)
+type settlementReference struct {
+	l1source.Reference
+	el *ethclient.Client
+}
+
+func commonSafeHead(ctx context.Context, authority l1source.Authority, finalized l1source.Anchor, left, right settlementReference) (*types.Header, error) {
+	a, err := left.SettlementHead(ctx, left.el, authority, true)
 	if err != nil {
 		return nil, err
 	}
-	b, err := s.independent.SettlementHead(ctx, right, s.authority, true)
+	b, err := right.SettlementHead(ctx, right.el, authority, true)
 	if err != nil {
 		return nil, err
 	}
-	shared, err := commonSafePrefix(ctx, left, right, min(a.Number.Uint64(), b.Number.Uint64()), finalized)
+	shared, err := commonSafePrefix(ctx, left.el, right.el, min(a.Number.Uint64(), b.Number.Uint64()), finalized)
 	if err != nil {
 		return nil, err
 	}
@@ -32,7 +37,7 @@ func (s *Sync) safeHead(ctx context.Context, left, right *ethclient.Client, fina
 	for _, pair := range []struct {
 		el   *ethclient.Client
 		head *types.Header
-	}{{left, a}, {right, b}} {
+	}{{left.el, a}, {right.el, b}} {
 		h, err := atNumber(ctx, pair.el, pair.head.Number.Uint64())
 		if err != nil {
 			return nil, err
@@ -41,7 +46,7 @@ func (s *Sync) safeHead(ctx context.Context, left, right *ethclient.Client, fina
 			return nil, l1source.ErrReferencePending
 		}
 	}
-	ok, err := canonicalOn(ctx, point(shared), left, right)
+	ok, err := canonicalOn(ctx, point(shared), left.el, right.el)
 	if err != nil {
 		return nil, err
 	}
@@ -49,6 +54,21 @@ func (s *Sync) safeHead(ctx context.Context, left, right *ethclient.Client, fina
 		return nil, l1source.ErrReferencePending
 	}
 	return shared, nil
+}
+
+func confirmSafeView(ctx context.Context, authority l1source.Authority, finalized l1source.Anchor, left, right settlementReference, at l1Point) error {
+	end, err := commonSafeHead(ctx, authority, finalized, left, right)
+	if err != nil {
+		return err
+	}
+	confirmed, err := continuesView(ctx, at, point(end), left.el, right.el)
+	if err != nil {
+		return err
+	}
+	if !confirmed {
+		return fmt.Errorf("%w: common Ethereum Safe view changed", l1source.ErrReferencePending)
+	}
+	return nil
 }
 
 func commonSafePrefix(ctx context.Context, left, right *ethclient.Client, top uint64, finalized l1source.Anchor) (*types.Header, error) {
@@ -151,7 +171,8 @@ func (s *Sync) PollSafe(ctx context.Context) (err error) {
 		return err
 	}
 	defer right.Close()
-	header, err := s.safeHead(ctx, left, right, finalized)
+	a, b := settlementReference{s.primary, left}, settlementReference{s.independent, right}
+	header, err := commonSafeHead(ctx, s.authority, finalized, a, b)
 	if err != nil {
 		return err
 	}
@@ -168,16 +189,8 @@ func (s *Sync) PollSafe(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
-	end, err := s.safeHead(ctx, left, right, finalized)
-	if err != nil {
+	if err := confirmSafeView(ctx, s.authority, finalized, a, b, at); err != nil {
 		return err
-	}
-	confirmed, err := continuesView(ctx, at, point(end), left, right)
-	if err != nil {
-		return err
-	}
-	if !confirmed {
-		return l1source.ErrReferencePending
 	}
 	return s.publishSafe(at, local, chosen, chosenID)
 }

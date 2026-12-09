@@ -84,7 +84,7 @@ fn check(sample: &str, height: u64, public: &str) -> Result<()> {
     let hub: alloy_primitives::Address =
         serde_json::from_value(profile["SystemAddresses"]["L2RequestHub"].clone())?;
     let mut items = Vec::new();
-    let reveal_bytes = ssz::Encode::as_ssz_bytes(&input.key_reveals);
+    let reveal_bytes = input.key_reveal_request_bytes();
     for prefix in &requests {
         if prefix.first() == Some(&metis_protocol::hub::KEY_REVEAL_TYPE) {
             ensure!(
@@ -99,7 +99,14 @@ fn check(sample: &str, height: u64, public: &str) -> Result<()> {
         );
         items.extend(metis_protocol::hub::decode_prefix(&prefix[1..], 0)?);
     }
-    let effects = native.apply(&r.replay_inputs(), &items, hub.0.0, None, None)?;
+    let effects = native.apply(
+        &r.replay_inputs(),
+        Some(&r.key_reveal_witnesses),
+        &items,
+        hub.0.0,
+        None,
+        None,
+    )?;
     assert_eq!(effects.root.0, r.header.consensus_root);
     assert_eq!(effects.withdrawals, withdrawals);
     let context = || normal::Context {
@@ -349,7 +356,8 @@ fn check_key_reveal_evidence(
 }
 
 fn check_key_reveal_classifier(r: &ReplayRecord, input: Input, witness: &[u8]) -> Result<()> {
-    use metis_protocol::{Hash, NetworkInstanceID, native::NativeParent};
+    use metis_protocol::key_reveal::KeyRevealFaultStage;
+    use metis_protocol::{DecisionRecovery, Hash, NetworkInstanceID, native::NativeParent};
     use ssz::Encode;
     let profile: serde_json::Value =
         serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
@@ -361,7 +369,14 @@ fn check_key_reveal_classifier(r: &ReplayRecord, input: Input, witness: &[u8]) -
             Hash(r.open.parent.consensus_root),
             witness,
         )?
-        .apply(&record.replay_inputs(), &[], hub.0.0, None, None)
+        .apply(
+            &record.replay_inputs(),
+            Some(&record.key_reveal_witnesses),
+            &[],
+            hub.0.0,
+            None,
+            None,
+        )
     };
     let first = input.key_reveals[0].clone();
     let second = input.key_reveals[1].clone();
@@ -372,35 +387,113 @@ fn check_key_reveal_classifier(r: &ReplayRecord, input: Input, witness: &[u8]) -
     let mut algorithm = first.clone();
     algorithm.algorithm += 1;
     let mut wrong_key = first.clone();
-    wrong_key.public_key = second.public_key.clone();
-    let mut wrong_proof = first.clone();
-    wrong_proof.proof = second.proof.clone();
-    let mut short_proof = first.clone();
-    short_proof.proof = first.proof[..first.proof.len() - 1].to_vec().try_into()?;
+    wrong_key.key_id = second.key_id;
+    let mut wrong_witness = r.key_reveal_witnesses[0].clone();
+    wrong_witness.proof = r.key_reveal_witnesses[1].proof.clone();
+    wrong_witness.reveal.pop_commitment =
+        metis_protocol::key_reveal::key_reveal_pop_commitment(&wrong_witness.proof)?;
+    let mut short_witness = r.key_reveal_witnesses[0].clone();
+    short_witness.proof = short_witness.proof[..short_witness.proof.len() - 1]
+        .to_vec()
+        .try_into()?;
+    short_witness.reveal.pop_commitment =
+        metis_protocol::key_reveal::key_reveal_pop_commitment(&short_witness.proof)?;
     let mut input = input;
     let last_invalid = input.key_reveals.clone();
     let mut changed = ReplayRecord::from_ssz_bytes(&r.as_ssz_bytes()).unwrap();
-    for (name, reveals) in [
-        ("repeated sequence", vec![first.clone(), first.clone()]),
-        ("descending sequence", vec![second.clone(), first.clone()]),
-        ("zero sequence", vec![zero]),
-        ("unconsumed sequence", vec![unconsumed]),
-        ("unsupported algorithm", vec![algorithm]),
-        ("KeyID mismatch", vec![wrong_key]),
-        ("proof bound to another request", vec![wrong_proof]),
-        ("incorrect proof length", vec![short_proof]),
+    for (name, reveals, index, stage) in [
+        (
+            "repeated sequence",
+            vec![first.clone(), first.clone()],
+            1,
+            KeyRevealFaultStage::Sequence,
+        ),
+        (
+            "descending sequence",
+            vec![second.clone(), first.clone()],
+            1,
+            KeyRevealFaultStage::Sequence,
+        ),
+        (
+            "zero sequence",
+            vec![zero],
+            0,
+            KeyRevealFaultStage::Sequence,
+        ),
+        (
+            "unconsumed sequence",
+            vec![unconsumed],
+            0,
+            KeyRevealFaultStage::Cursor,
+        ),
+        (
+            "algorithm ineligible for the committed KeyID",
+            vec![algorithm],
+            0,
+            KeyRevealFaultStage::Algorithm,
+        ),
+        (
+            "KeyID mismatch",
+            vec![wrong_key],
+            0,
+            KeyRevealFaultStage::KeyId,
+        ),
+        (
+            "proof bound to another request",
+            vec![wrong_witness.reveal.clone()],
+            0,
+            KeyRevealFaultStage::PoP,
+        ),
+        (
+            "incorrect proof length",
+            vec![short_witness.reveal.clone()],
+            0,
+            KeyRevealFaultStage::PoP,
+        ),
     ] {
+        changed.key_reveal_witnesses = match name {
+            "descending sequence" => vec![r.key_reveal_witnesses[1].clone()],
+            "proof bound to another request" => vec![wrong_witness.clone()],
+            "incorrect proof length" => vec![short_witness.clone()],
+            "repeated sequence" => vec![r.key_reveal_witnesses[0].clone()],
+            _ => vec![],
+        }
+        .try_into()?;
         input.key_reveals = reveals.try_into()?;
         changed.original_input = input.as_ssz_bytes().try_into()?;
+        changed.body.recovery = DecisionRecovery::from_ssz_bytes(&[
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            12,
+            0,
+            0,
+            0,
+            2,
+            index,
+            stage as u8,
+        ])
+        .expect("round-zero decision evidence with a fault locator");
         assert_eq!(apply(&changed)?.root.0, r.header.consensus_root, "{name}");
     }
 
     // Isolate the native checks to pin the precedence of reveal faults over a mismatching quote.
     input.bid_gwei = r.winner.bid.amount + 1;
+    changed.key_reveal_witnesses = r.key_reveal_witnesses.clone();
     input.key_reveals = last_invalid;
     changed.header.kind = 1;
+    changed.body.predicate = 0;
+    changed.body.recovery = DecisionRecovery::default();
     for (length, reason) in [
-        (input.key_reveals.len(), "invalid candidate key reveal"),
+        (
+            input.key_reveals.len(),
+            "invalid candidate key reveal at index 15 stage 7",
+        ),
         (input.key_reveals.len() - 1, "candidate quote differs"),
     ] {
         input.key_reveals = input.key_reveals[..length].to_vec().try_into().unwrap();
@@ -465,6 +558,15 @@ fn request_histories() -> Result<()> {
             if key_reveal_history && r.header.height == 3 {
                 assert_eq!(r.body.predicate, metis_protocol::normal::INVALID_KEY_REVEAL);
                 check_key_reveal_evidence(&mut range, &record, &r, &witness)?;
+                let parent = range.head().clone();
+                assert_eq!(
+                    range
+                        .advance(&raw("WrongKeyRevealFault")?, &witness, &[], &[], &[], None)
+                        .unwrap_err()
+                        .to_string(),
+                    "key reveal fault locator differs from the first objective fault"
+                );
+                assert_eq!(range.head(), &parent);
             }
             if path.file_name().unwrap() == "TestRejectedKeyRevealReplay.json.gz"
                 && r.header.height == 3
@@ -833,7 +935,6 @@ fn capacity_batch() -> Result<()> {
     let work = std::env::var_os("METIS_CAPACITY_RUN").map(std::path::PathBuf::from);
     let archive = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../spec/testvectors/settlement-capacity/history.tar.gz");
-    let raw_baseline = work.is_none();
     let history = Fixture::open(archive, work)?;
     let read = |path: &str| history.read(path);
     let json =
@@ -862,27 +963,12 @@ fn capacity_batch() -> Result<()> {
     for h in m.startHeight..=m.endHeight {
         let raw = read(&format!("history/{h}.ssz"))?;
         accum.push(&raw)?;
-        if raw_baseline {
-            range.advance(
-                &raw,
-                &read(&format!("history/{h}.witness.rlp"))?,
-                &read(&format!("history/{h}.header.rlp"))?,
-                &[],
-                &[],
-                None,
-            )?;
-        }
     }
     let replay = accum.finish()?;
-    let expected_id = if raw_baseline {
-        serde_json::from_value(data["Prepared"]["ID"].clone())?
-    } else {
-        m.id()
-    };
     assert_eq!(
         (public.batch, public.replay, public.network, public.profile),
         (
-            expected_id,
+            m.id(),
             replay,
             m.networkInstanceId,
             serde_json::from_value::<B256>(data["Target"]["Profile"].clone())?
@@ -908,57 +994,31 @@ fn capacity_batch() -> Result<()> {
     let carriers = read("gloas.blobs")?;
     let (blobs, tail) = carriers.as_chunks::<{ metis_da_blob::BLOB_BYTES }>();
     ensure!(tail.is_empty(), "incomplete blob");
-    let recovered = if raw_baseline {
-        // Check the recorded historical positions without decoding the retired carrier.
-        use metis_da_blob::{CAPACITY, Position};
-        m.verify_blob_hashes(&hashes)?;
-        ensure!(
-            blobs.len() == hashes.len(),
-            "historical carrier extent mismatch"
-        );
-        let len = usize::try_from(m.encodedLength)?;
-        blobs
-            .iter()
-            .zip(&hashes)
-            .enumerate()
-            .map(|(index, (blob, hash))| {
-                let opening = Position {
-                    network: public.network.0,
-                    settlement: public.instance.0,
-                    batch: public.batch.0,
-                    index: index.try_into()?,
-                }
-                .bind(blob, hash.0, (len - index * CAPACITY).min(CAPACITY))?;
-                Ok((opening.point.into(), opening.claim.into()))
-            })
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        m.bind_replay(
-            public.batch,
-            public.instance,
-            BlockIDDomain(Hash(domain.0)),
-            (&hashes, blobs),
-            metis_da_blob::manifest::MAX_BATCH_BYTES,
-            |record| {
-                use metis_protocol::normal::ReplayRecord;
-                use ssz::Encode;
-                let h = record.header.height;
-                let raw = read(&format!("history/{h}.ssz"))?;
-                let signed = ReplayRecord::decode_canonical(&raw)?;
-                assert_eq!(record.as_ssz_bytes(), signed.replay_inputs().as_ssz_bytes());
-                range
-                    .advance(
-                        &raw,
-                        &read(&format!("history/{h}.witness.rlp"))?,
-                        &read(&format!("history/{h}.header.rlp"))?,
-                        &[],
-                        &[],
-                        None,
-                    )
-                    .map(|_| ())
-            },
-        )?
-    };
+    let recovered = m.bind_replay(
+        public.batch,
+        public.instance,
+        BlockIDDomain(Hash(domain.0)),
+        (&hashes, blobs),
+        metis_da_blob::manifest::MAX_BATCH_BYTES,
+        |record| {
+            use metis_protocol::normal::ReplayRecord;
+            use ssz::Encode;
+            let h = record.header.height;
+            let raw = read(&format!("history/{h}.ssz"))?;
+            let signed = ReplayRecord::decode_canonical(&raw)?;
+            assert_eq!(record.as_ssz_bytes(), signed.replay_inputs().as_ssz_bytes());
+            range
+                .advance(
+                    &raw,
+                    &read(&format!("history/{h}.witness.rlp"))?,
+                    &read(&format!("history/{h}.header.rlp"))?,
+                    &[],
+                    &[],
+                    None,
+                )
+                .map(|_| ())
+        },
+    )?;
     assert_eq!(range.head(), &common_head(&data["Post"])?);
     assert_eq!(range_anchor(&range).abi_encode(), public.post.abi_encode());
     assert_eq!(

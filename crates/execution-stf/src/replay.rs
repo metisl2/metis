@@ -42,7 +42,7 @@ pub fn verify(
         parent,
         context,
         signed.replay_inputs(),
-        Some(&signed.signatures()),
+        Some(&signed),
         raw_header,
         requests,
     )?;
@@ -77,7 +77,7 @@ impl<'a> ReplayWitness<'a> {
         parent: &metis_protocol::normal::Head,
         context: ReplayContext<'_>,
         mut record: ReplayInputs,
-        signatures: Option<&[&[u8]]>,
+        signed: Option<&ReplayRecord>,
         raw_header: &[u8],
         requests: &[Bytes],
     ) -> Result<(
@@ -100,8 +100,15 @@ impl<'a> ReplayWitness<'a> {
             execution_profile: execution_profile.0,
         };
         let bidder = |bid: &Bid| native.bidder(bid, record.open.open_time);
-        let auth = if let Some(signatures) = signatures {
-            record.authenticate_signed(parent, identity, native.validator(), bidder, signatures)?;
+        let auth = if let Some(signed) = signed {
+            record.authenticate_signed(
+                parent,
+                identity,
+                native.validator(),
+                bidder,
+                &signed.signatures(),
+                &signed.signer_keys,
+            )?;
             Vec::new()
         } else {
             record.authenticate_roles(parent, identity, native.validator(), bidder)?;
@@ -131,9 +138,20 @@ impl<'a> ReplayWitness<'a> {
         let mut head = record.header.head(parent.e, parent.execution_root);
         let hub = profile.addresses["L2RequestHub"].0.0;
         let kind = record.header.kind;
+        let reveal_witnesses = signed.map(|record| &record.key_reveal_witnesses[..]);
+        let witness_count_matches = match reveal_witnesses {
+            Some(witnesses) => record
+                .key_reveal_witness_count()
+                .map(|count| count == witnesses.len()),
+            None => Ok(true),
+        };
         if kind != 1 {
             ensure!(
-                native.apply(&record, &[], hub, None, None)?.root.0 == head.consensus_root,
+                native
+                    .apply(&record, reveal_witnesses, &[], hub, None, None)?
+                    .root
+                    .0
+                    == head.consensus_root,
                 "CL-only post root mismatch"
             );
             if record.body.predicate != metis_protocol::normal::INVALID_EXECUTION_HASH {
@@ -141,6 +159,7 @@ impl<'a> ReplayWitness<'a> {
                     raw_header.is_empty() && requests.is_empty(),
                     "unexpected candidate opening"
                 );
+                ensure!(witness_count_matches?, "incorrect key reveal witness count");
                 return Ok((head, None, auth));
             }
             native = NativeParent::open_sections(
@@ -181,6 +200,8 @@ impl<'a> ReplayWitness<'a> {
         let mut items = vec![];
         let mut checkpoint = None;
         let mut prev = None;
+        let key_reveal_bytes = input.key_reveal_request_bytes();
+        let mut reveal_family = false;
         for raw in requests {
             let (&ty, data) = raw.split_first().context("empty request family")?;
             ensure!(
@@ -200,18 +221,20 @@ impl<'a> ReplayWitness<'a> {
                     ensure!(checkpoint.is_some(), "absent Outbox request");
                 }
                 metis_protocol::hub::KEY_REVEAL_TYPE => {
-                    use ssz::Encode;
-                    ensure!(
-                        data == input.key_reveals.as_ssz_bytes(),
-                        "key reveal request mismatch"
-                    );
+                    ensure!(data == key_reveal_bytes, "key reveal request mismatch");
+                    reveal_family = true;
                 }
                 _ => anyhow::bail!("unknown request family"),
             }
         }
+        ensure!(
+            reveal_family == !key_reveal_bytes.is_empty(),
+            "missing key reveal request"
+        );
         let penalty_gwei = native.penalty_gwei();
         let effects = native.apply(
             &record,
+            reveal_witnesses,
             &items,
             profile.addresses["L2RequestHub"].0.0,
             context.updated_source,
@@ -221,6 +244,7 @@ impl<'a> ReplayWitness<'a> {
             kind != 1 || effects.root.0 == record.header.consensus_root,
             "native post root mismatch"
         );
+        ensure!(witness_count_matches?, "incorrect key reveal witness count");
         let txs = input
             .transactions
             .iter()
@@ -247,7 +271,7 @@ impl<'a> ReplayWitness<'a> {
                 origin_storage_root: context.origin_storage_root,
                 withdrawals: &effects.withdrawals,
                 deposit_outcomes: &effects.deposit_outcomes,
-                key_reveal_bytes: &ssz::Encode::as_ssz_bytes(&input.key_reveals),
+                key_reveal_bytes: &key_reveal_bytes,
             },
             h,
             &txs,
@@ -391,7 +415,7 @@ impl RangeReplay {
         let signed = ReplayRecord::decode_canonical(raw)?;
         let (public, _) = self.advance_inputs(
             signed.replay_inputs(),
-            Some(&signed.signatures()),
+            Some(&signed),
             witness,
             header,
             requests,
@@ -428,7 +452,7 @@ impl RangeReplay {
     fn advance_inputs(
         &mut self,
         input: ReplayInputs,
-        signatures: Option<&[&[u8]]>,
+        signed: Option<&ReplayRecord>,
         witness: &[u8],
         header: &[u8],
         requests: &[Bytes],
@@ -481,7 +505,7 @@ impl RangeReplay {
                 da_price,
             },
             input,
-            signatures,
+            signed,
             header,
             requests,
         )?;

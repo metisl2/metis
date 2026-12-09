@@ -28,6 +28,20 @@
     "maxRecordBytes": 2097152,
     "maxBlobs": 133
   },
+  "replayRecord": {
+    "keyRevealFaultLocator": "required for predicate 3, absent from all other predicates",
+    "candidateReveals": "List[KeyRevealCommitment,16], fixed 74-byte elements, shared with 0x72",
+    "decisionEvidenceSelectors": {"none": 0, "recoveryNotice": 1, "keyRevealFaultLocator": 2, "recoveryNoticeAndKeyRevealFaultLocator": 3},
+    "keyRevealSpecification": "state/key-reveal.json"
+  },
+  "safeReplay": {
+    "l1View": "common non-optimistic Ethereum Safe execution prefix from two independent CL/EL references anchored to authenticated finality",
+    "target": "specific AcceptedID under the approved Settlement code and storage at the sampled Safe execution hash",
+    "carrierAuthentication": "canonical ancestry, transaction and receipt roots, exact ordered Accepted publication partition, Manifest and Blob commitments",
+    "onSuccess": ["SafeView", "TargetAcceptedID", "ProvisionalHead"],
+    "requireReconfirmationAfterReplay": true,
+    "installState": false
+  },
   "signaturePublicValues": {
     "bytes": 208,
     "contextDomain": "METIS_SIGNATURE_CONTEXT_V1",
@@ -47,6 +61,17 @@
     "initialDomain": "METIS_AUTH_LIST",
     "height": "uint64-be",
     "count": "uint8",
-    "order": ["Bid", "RecoveryNotice (if present)", "Result"]
+    "order": ["Bid", "RecoveryNotice (if present)", "Result", "KeyRevealPoP in candidate order"],
+    "maximumCount": 19,
+    "keyRevealPoP": {
+      "purpose": 6,
+      "fields": [["context", "AuthStatement"], ["requestID", "Bytes32"], ["algorithm", "uint16"], ["popCommitment", "Bytes32"], ["outcome", "uint8"]],
+      "contextEntity": "request sequence",
+      "contextObjectID": "winning Bid PayloadCommitment",
+      "digest": "request-bound METIS_OPERATOR_POP",
+      "outcomes": {"VALID": 1, "INVALID_PUBLIC_KEY": 2, "INVALID_POP": 3},
+      "predicate3": "prefix of successful reveals, followed by the failing reveal only for the public-key or PoP stage",
+      "offchainWitness": "SSZ List[KeyRevealSidecar,16] in obligation order; PoP bytes are not required for INVALID_PUBLIC_KEY"
+    }
   }
 }

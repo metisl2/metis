@@ -74,7 +74,7 @@ type service struct {
 	active          p2p.AuctionStore
 	stopping        bool
 	mesh            *p2p.PublicMesh
-	keyRevealEvents chan uint64
+	keyRevealEvents chan protocol.KeyRevealCommitment
 	workers         sync.WaitGroup
 	events          chan common.Hash
 	headers         chan protocol.SignedHeader

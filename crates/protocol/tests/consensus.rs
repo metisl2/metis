@@ -537,6 +537,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
             native
                 .apply(
                     &r.replay_inputs(),
+                    Some(&r.key_reveal_witnesses),
                     &[],
                     [0; 20],
                     (hdr.kind == 1 && published != plan).then_some(plan),

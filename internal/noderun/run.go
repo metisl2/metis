@@ -139,6 +139,8 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 		return err
 	}
 	s.handlers(ctx, gateway)
+	s.servePublicKeys(ctx, s.mesh != nil)
+	s.workers.Go(func() { s.recoverReplayPublicKeys(ctx) })
 	if cfg.Role != ValidatorRole {
 		s.startKeyReveals(ctx, s.mesh != nil)
 	}
@@ -285,6 +287,7 @@ func (s *service) maintainGateways(ctx context.Context, renew p2p.Reservations, 
 	for _, g := range s.gateways {
 		err := renew.Ensure(ctx, s.host, g, r)
 		if err == nil {
+			s.recoverActivePublicKeys(ctx)
 			err = s.synchronize(ctx, g, s.index == 0)
 		} else if ctx.Err() == nil && s.host.Network().Connectedness(g.ID) == network.Connected {
 			// History remains available while the local signing role is catching up.

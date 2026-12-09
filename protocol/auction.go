@@ -28,9 +28,36 @@ type Input struct {
 	Random   common.Hash
 	BidGwei  uint64
 	// Each element is an EIP-2718 signed transaction in canonical binary form.
-	Transactions [][]byte    `ssz-max:"1024,1048576"`
-	KeyReveals   []KeyReveal `ssz-max:"16"`
+	Transactions [][]byte              `ssz-max:"1024,1048576"`
+	KeyReveals   []KeyRevealCommitment `ssz-max:"16"`
 }
+
+// CandidateDelivery carries canonical candidate bytes and detached PoP material.
+// Only OriginalInput is described by the winning Bid.
+type CandidateDelivery struct {
+	OriginalInput      []byte             `ssz-max:"1048576"`
+	KeyRevealWitnesses []KeyRevealSidecar `ssz-max:"16"`
+}
+
+const MaxCandidateBytes = 1 << 20
+const MaxCandidateDeliveryBytes = MaxCandidateBytes + 2*4 + MaxKeyRevealsPerCandidate*(4+MaxKeyRevealSidecarBytes)
+
+// DecodeCandidateDelivery authenticates the original bytes before opening the
+// independently framed witnesses. Malformed candidate bytes remain attributable.
+func DecodeCandidateDelivery(raw []byte, descriptor ObjectDescriptor) (CandidateDelivery, error) {
+	var delivery CandidateDelivery
+	if len(raw) > MaxCandidateDeliveryBytes {
+		return delivery, errors.New("candidate delivery exceeds envelope")
+	}
+	if err := UnmarshalSSZ(&delivery, raw); err != nil {
+		return delivery, err
+	}
+	if DescribeObject(CandidateObject, NativeSSZ, delivery.OriginalInput) != descriptor {
+		return delivery, errors.New("unattributable delivery")
+	}
+	return delivery, nil
+}
+
 type Bid struct {
 	SequencerKeyID         Hash
 	AuctionID              common.Hash
@@ -61,13 +88,15 @@ type SignedHeader struct {
 	Signature NativeSignature `ssz-max:"65536"`
 }
 type Record struct {
-	Open          Open
-	Winner        SignedBid
-	Selection     Selection
-	OriginalInput []byte `ssz-max:"1048576"`
-	Body          ResultBody
-	Header        ResultHeader
-	Signature     NativeSignature `ssz-max:"65536"`
+	Open               Open
+	Winner             SignedBid
+	Selection          Selection
+	OriginalInput      []byte `ssz-max:"1048576"`
+	Body               ResultBody
+	Header             ResultHeader
+	Signature          NativeSignature    `ssz-max:"65536"`
+	KeyRevealWitnesses []KeyRevealSidecar `ssz-max:"16"`
+	SignerKeys         []SigningKey       `ssz-max:"2"`
 }
 
 type SignedBid struct {
@@ -136,6 +165,7 @@ func (r *AuctionRecord) PublicAuction(plan []byte) PublicAuction {
 	a := PublicAuction{Open: r.Open, OpenSignature: r.OpenSignature, Plan: plan}
 	if r.Selection != (Selection{}) {
 		a.Selection, a.SelectionSignature, a.Recovery = r.Selection, r.SelectionSignature, r.Body.Recovery
+		a.Recovery.KeyRevealFault = nil
 		winner := r.Winner
 		a.Winner = &winner
 	}

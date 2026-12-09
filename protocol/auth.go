@@ -9,6 +9,19 @@ import (
 // BaseReplaySignatureCount covers the winning Bid and Result.
 const BaseReplaySignatureCount = 2
 
+// ArchiveSignerKeyCount covers the Bid signer and the historical Validator.
+const ArchiveSignerKeyCount = 2
+
+// ValidateSignerKeys binds the detached Bid and Validator openings to their
+// authenticated historical role records. The signature verifier checks the
+// encoding and verifies each signature under the selected opening.
+func (r *Record) ValidateSignerKeys(network NetworkInstanceID, bidder, validator KeyRecord) error {
+	if len(r.SignerKeys) != ArchiveSignerKeyCount || r.SignerKeys[0].Record(network) != bidder || r.SignerKeys[1].Record(network) != validator {
+		return errors.New("public key differs from authenticated role")
+	}
+	return nil
+}
+
 // AuthStatement is derived in source order from one canonical height.
 type AuthStatement struct {
 	Instance, Profile      common.Hash
@@ -38,19 +51,17 @@ func (r *ReplayRecord) AuthStatements(domain BlockIDDomain) ([]AuthStatement, er
 	}
 	add(BidSigning, b.SequencerIndex, b.SequencerKeyID, Hash(domainID("METIS_BID_ID", root[:])), root, 0)
 	round := r.Body.DecisionRecoveryRound
-	if round != 0 {
-		n, ok := r.Body.ActualRecoveryNotice.Data.(RecoveryNotice)
-		if !ok || n.RecoveryRound != round || r.Body.ActualRecoveryNotice.Variant != 1 {
-			return nil, ErrDecisionRecovery
-		}
-		root, err = HashTreeRoot(&n)
+	notice, _, err := r.Body.Evidence()
+	if err != nil {
+		return nil, err
+	}
+	if notice != nil {
+		root, err = HashTreeRoot(notice)
 		if err != nil {
 			return nil, err
 		}
 		id := hashRootWithDomain(Hash(root), objectDomain("METIS_RECOVERY_NOTICE_ID"))
 		add(NoticeSigning, 0, o.ValidatorKeyID, id, root, round)
-	} else if r.Body.ActualRecoveryNotice.Variant != 0 {
-		return nil, ErrDecisionRecovery
 	}
 	root, err = HashTreeRoot(&r.Header)
 	if err != nil {
@@ -69,30 +80,32 @@ func (r *Record) RawSignatures() []NativeSignature {
 	return append(signatures, r.Signature)
 }
 
-func (r *ReplayRecord) WithSignatures(sigs []NativeSignature) (*Record, error) {
+// WithWitnesses reconstructs a signed archive carrier for native verification.
+func (r *ReplayRecord) WithWitnesses(sigs []NativeSignature, keys []SigningKey, reveals []KeyRevealSidecar) (*Record, error) {
 	expected := BaseReplaySignatureCount
 	b := r.Body
 	if b.DecisionRecoveryRound > 0 {
 		expected++
 	}
-	if len(sigs) != expected {
-		return nil, errors.New("incomplete raw signatures")
+	if len(sigs) != expected || len(keys) != ArchiveSignerKeyCount {
+		return nil, errors.New("incomplete native signature witness")
 	}
 	out := &Record{
 		Open:          r.Open,
 		Winner:        SignedBid{Bid: r.Winner.Bid, Descriptor: r.Winner.Descriptor, Signature: sigs[0]},
 		Selection:     r.Selection,
 		OriginalInput: r.OriginalInput, Header: r.Header, Signature: sigs[len(sigs)-1],
+		SignerKeys: keys, KeyRevealWitnesses: reveals,
 	}
 	out.Body = ResultBody{OpenRoot: b.OpenRoot, SelectionRoot: b.SelectionRoot, Payload: b.Payload, ExecutionHash: b.ExecutionHash, DAGasPrice: b.DAGasPrice, Predicate: b.Predicate}
-	if b.DecisionRecoveryRound > 0 {
-		n, ok := b.ActualRecoveryNotice.Data.(RecoveryNotice)
-		if !ok || b.ActualRecoveryNotice.Variant != 1 || n.RecoveryRound != b.DecisionRecoveryRound {
-			return nil, ErrDecisionRecovery
-		}
-		out.Body.Recovery = DecisionRecovery{b.DecisionRecoveryRound, &SignedRecoveryNotice{n, sigs[len(sigs)-2]}}
-	} else if b.ActualRecoveryNotice.Variant != 0 {
-		return nil, ErrDecisionRecovery
+	notice, fault, err := b.Evidence()
+	if err != nil {
+		return nil, err
+	}
+	out.Body.Recovery.KeyRevealFault = fault
+	if notice != nil {
+		out.Body.Recovery.DecisionRecoveryRound = b.DecisionRecoveryRound
+		out.Body.Recovery.ActualRecoveryNotice = &SignedRecoveryNotice{*notice, sigs[len(sigs)-2]}
 	}
 	size, err := SizeSSZ(out)
 	if err != nil {

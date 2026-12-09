@@ -3,6 +3,8 @@ package genesis
 import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/params"
+
+	"github.com/metisl2/metis/protocol"
 )
 
 // These addresses are fixed by the execution protocol. SystemAddresses.sol
@@ -28,7 +30,7 @@ var systemAddresses = struct {
 	SystemCaller:           params.SystemAddress,
 	L2ETH:                  common.HexToAddress("0x420000000000000000000000000000000000000A"),
 	L1Origin:               common.HexToAddress("0x4200000000000000000000000000000000001000"),
-	L2RequestHub:           common.HexToAddress("0x4200000000000000000000000000000000001100"),
+	L2RequestHub:           protocol.RequestHubAddress(),
 	L2DepositEscrow:        common.HexToAddress("0x4200000000000000000000000000000000001101"),
 	L2Treasury:             common.HexToAddress("0x4200000000000000000000000000000000001102"),
 	L2DAFeeVault:           common.HexToAddress("0x4200000000000000000000000000000000001103"),

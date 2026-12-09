@@ -6,25 +6,37 @@ import (
 	dynssz "github.com/pk910/dynamic-ssz"
 )
 
-// DecisionRecovery contains the two recovery fields shared by all final result bodies.
+// DecisionRecovery carries the delivery window evidence and, for predicate 3,
+// the fault locator committed by the final result.
 type DecisionRecovery struct {
 	DecisionRecoveryRound uint64
 	ActualRecoveryNotice  *SignedRecoveryNotice
+	KeyRevealFault        *KeyRevealFaultLocator
 }
 
-type noticeOption = dynssz.Union[struct {
-	None   dynssz.None
+type signedNoticeWithKeyRevealFault struct {
 	Notice SignedRecoveryNotice
+	Fault  KeyRevealFaultLocator
+}
+
+type signedDecisionEvidence = dynssz.Union[struct {
+	None        dynssz.None
+	Notice      SignedRecoveryNotice
+	Fault       KeyRevealFaultLocator
+	NoticeFault signedNoticeWithKeyRevealFault
 }]
 
 type decisionRecoveryFields struct {
 	DecisionRecoveryRound uint64
-	ActualRecoveryNotice  noticeOption
+	Evidence              signedDecisionEvidence
 }
 
 var ErrDecisionRecovery = errors.New("round zero requires no notice; a positive round requires a notice of the same round")
 
 func (d DecisionRecovery) validate() error {
+	if d.KeyRevealFault != nil && !d.KeyRevealFault.Valid() {
+		return errors.New("invalid key reveal fault locator")
+	}
 	if d.ActualRecoveryNotice == nil {
 		if d.DecisionRecoveryRound == 0 {
 			return nil
@@ -40,8 +52,13 @@ func (d DecisionRecovery) fields() (decisionRecoveryFields, error) {
 		return decisionRecoveryFields{}, err
 	}
 	f := decisionRecoveryFields{DecisionRecoveryRound: d.DecisionRecoveryRound}
-	if d.ActualRecoveryNotice != nil {
-		f.ActualRecoveryNotice = noticeOption{Variant: 1, Data: *d.ActualRecoveryNotice}
+	switch {
+	case d.ActualRecoveryNotice != nil && d.KeyRevealFault != nil:
+		f.Evidence = signedDecisionEvidence{Variant: 3, Data: signedNoticeWithKeyRevealFault{*d.ActualRecoveryNotice, *d.KeyRevealFault}}
+	case d.KeyRevealFault != nil:
+		f.Evidence = signedDecisionEvidence{Variant: 2, Data: *d.KeyRevealFault}
+	case d.ActualRecoveryNotice != nil:
+		f.Evidence = signedDecisionEvidence{Variant: 1, Data: *d.ActualRecoveryNotice}
 	}
 	return f, nil
 }
@@ -68,9 +85,13 @@ func (d *DecisionRecovery) UnmarshalSSZ(input []byte) error {
 		return err
 	}
 	next := DecisionRecovery{DecisionRecoveryRound: f.DecisionRecoveryRound}
-	if f.ActualRecoveryNotice.Variant == 1 {
-		notice := f.ActualRecoveryNotice.Data.(SignedRecoveryNotice)
-		next.ActualRecoveryNotice = &notice
+	switch data := f.Evidence.Data.(type) {
+	case SignedRecoveryNotice:
+		next.ActualRecoveryNotice = &data
+	case KeyRevealFaultLocator:
+		next.KeyRevealFault = &data
+	case signedNoticeWithKeyRevealFault:
+		next.ActualRecoveryNotice, next.KeyRevealFault = &data.Notice, &data.Fault
 	}
 	if err := next.validate(); err != nil {
 		return err

@@ -185,7 +185,7 @@ func TestCrossNetworkHistory(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		d := protocol.GenesisProofDigest(protocol.NetworkInstanceID(manifest.Instance), uint64(i), owner, role.Beneficiary, protocol.KeyRecord{Algorithm: role.Algorithm, PublicKey: role.Key})
+		d := protocol.GenesisProofDigest(protocol.NetworkInstanceID(manifest.Instance), uint64(i), owner, role.Beneficiary, protocol.SigningKey{Algorithm: role.Algorithm, PublicKey: role.Key})
 		role.ProofOfPossession, err = testkeys.Sign(d[:], key)
 		if err != nil {
 			t.Fatal(err)
@@ -234,7 +234,9 @@ func TestOperatorRouteRenewal(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = s.signer.Close() })
-	auth := consensus.RouteAuthority{SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Profile), Operators: map[uint64]protocol.KeyRecord{0: s.signer.Key()}}
+	instance := s.image.ConsensusProfile().Instance
+	auth := consensus.RouteAuthority{Instance: instance, SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Profile),
+		Operators: map[uint64]protocol.KeyRecord{0: s.signer.Key().Record(protocol.NetworkInstanceID(instance))}}
 	const issued = 100
 	first, err := s.operatorRoute(t.Context(), auth, protocol.SignedRoute{}, issued)
 	if err != nil {
