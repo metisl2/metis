@@ -42,7 +42,7 @@ It must be proven that the worst legal Record (including incompressible data and
 
 | Audit subject | Current implementation |
 | --- | --- |
-| Replay, Blob and Publishing | [Go Encoding, Decoding and Batch Recovery](../../../da) / [Release, Follow and Replay](../../../cmd/metis-submitter) / [Rust Blob Integration](../../../crates/da-blob) |
+| Replay, Blob and Publishing | [Go Encoding, Decoding and Batch Recovery](../../../da) / [Builder and Publisher](../../../cmd/metis-submitter) / [Independent Replay](../../../cmd/metis-replay) / [Rust Blob Integration](../../../crates/da-blob) |
 | Witness and STF | [Go Witness Export](../../../node/witness.go) / [Rust Native State](../../../crates/native-state) / [Rust Execution and Replay](../../../crates/execution-stf) |
 | Historical Authority and Settlement | [L1 Source Certification](../../../l1source) / [Historical Registration and Settlement Contracts](../../../contracts/contracts/l1) / [Node Settlement View](../../../node/settlement.go) |
 | Production Proof | The Guest, Host, aggregation, and production verifiers are delivered by an external project. For interfaces and shared vectors, see [Delivery Agreement Proof](proof.md#external-prover-delivery). |

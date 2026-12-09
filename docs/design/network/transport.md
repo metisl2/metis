@@ -131,28 +131,26 @@ Each node still uses a unified go-libp2p Host; CL/EL does not create a separate 
 
 ### 1.3 Functional Scope
 
-V1 does not support DHT services. KV/Provider Record, IPFS/Bitswap, registration of on-chain network roles, custom encryption/multi-stream protocols, direct browser connections for WebTransport/WebRTC/WebSocket, custom tunnels or Sentry protocols, independent geth Snap Sync, unauthenticated Snapshot quick start, a unified network transaction pool, and a new receipt proof consensus. The libp2p upstream internal protocol encoding remains unchanged; the Metis custom application protocol does not include a Protobuf Envelope.
+The DHT is used for peer routing only. V1 excludes DHT value and provider records, IPFS/Bitswap, registration of on-chain network roles, custom encryption/multi-stream protocols, direct browser connections for WebTransport/WebRTC/WebSocket, custom tunnels or Sentry protocols, independent geth Snap Sync, unauthenticated Snapshot quick start, a unified network transaction pool, and a new receipt proof consensus. The libp2p upstream internal protocol encoding remains unchanged; the Metis custom application protocol does not include a Protobuf Envelope.
 ## 2. Network instances, node discovery, and connection topology
 
 ### 2.1 Independent Network Namespace
 
 `NetworkInstanceID`'s specification text is encoded in the Wire Profile. Each instance isolates the DHT, GossipSub underlying protocol ID, Topic, Metis Application Protocol ID, Status, Peerstore, and network cache. It cannot rely solely on ChainID; the legacy option retains the old ChainID but uses the new independent Genesis and network instances.
 
-Logical naming example (actual string and version mapping to be finalized):
+The development Wire implementation derives stream names from the network instance and both Genesis commitments. Hash components below are lowercase hex without the `0x` prefix.
 
 ```text
-prefix = /metis/<NetworkInstanceID>
-<prefix>/kad/1.0.0
-<prefix>/meshsub/<version>
-<prefix>/status/1
-<prefix>/roles/1
-<prefix>/auction/1
-<prefix>/sync/1
-<prefix>/objects/1
-<prefix>/transactions/1
+prefix = /metis/<NetworkInstanceID>/<CLGenesis>/<ELGenesis>/dev/1
+<prefix>/<method>
+<prefix>/public/kad/1.0.0
+<prefix>/public/meshsub/1.1.0
+<prefix>/public/auction/1
+<prefix>/public/block/1
+<prefix>/public/tx/1
 ```
 
-The public Gossip Topic uses separate `open/1`, `selection/1`, `recovery/1`, `block/1`, and `tx/1` instances under the same instance prefix; the core RolePeerRecord is exchanged only through a restricted routing service and does not participate in the public Topic. The custom GossipSub protocol and version feature mappings must be provided; a default connection to the public meshsub is not enabled. Basic protocols such as Identify, Ping, Noise, QUIC TLS, and Yamux are not modified. A successful underlying secure connection does not indicate passing the Metis network identity/G Genesis check.
+Public auction announcements share `auction/1`. The core RolePeerRecord is exchanged through a restricted routing service. The public mesh negotiates only its instance-scoped GossipSub protocol. The underlying libp2p transports retain standard protocols such as Identify, Ping, Noise, QUIC TLS and Yamux. Native messages still require verification against the authenticated network and parent. [Stream names](../../../p2p/host.go) / [Public host and topics](../../../p2p/public.go)
 
 ### 2.2 Kademlia DHT
 
@@ -164,22 +162,7 @@ The public Gossip Topic uses separate `open/1`, `selection/1`, `recovery/1`, `bl
 | ADD_PROVIDER / GET_PROVIDERS | Disable |
 | Roles, Sections, Transactions, States, DA | Do not store in DHT; do not establish authority from DHT |
 
-Configuration direction (schematic, not fixed by Go signature):
-
-```go
-kad, err := dht.New(ctx, host,
-    dht.ProtocolPrefix(networkPrefix), // Only /metis/ <NetworkInstanceID>
-    dht.BootstrapPeers(bootstrapPeers...),
-    dht.DisableValues(),
-    dht.DisableProviders(),
-    dht.Mode(configuredMode),
-)
-// Use the locked version of the actual API to start bootstrap, refresh, and FindPeer.
-```
-
-`ProtocolPrefix` without `/kad/1.0.0` suffix, derived from the locked version of the actual DHT Protocol ID. Configures independent Bootstrap Peers, avoiding participation in the public IPFS DHT; verifies and disables both the positive and negative interfaces of Value/Provider, as well as inbound processing and protocol isolation.
-
-Only public nodes (including applicable gateways) run DHT: stable dialable nodes can serve as Servers, while ordinary nodes that cannot be dialed over the public network can use Client or Auto; Bootstrap must be stable and provide a DHT Server. Hidden Core Nodes do not run DHT (including Client), and do not publish core addresses, PeerID routing, or Reservation announcements to the public routing table. DHT Client is not a normally routable Server node, and it cannot be assumed that any Peer behind a NAT can be stably discovered by FindPeer. The routing table and Peerstore can be persisted or rebuilt independently, and the records are only for dialing prompts. The target PeerID must be verified during connection; do not rely on the DHT returned address itself. There is no binding between the DHT service role and the role on the chain.
+The public host uses Server mode with the instance's public protocol prefix and disables value and provider records. Configure stable, reachable public peers as Bootstrap peers. Hidden Core Nodes publish their routes only through the restricted Gateway service. DHT addresses are dialing hints, and the caller authenticates the target PeerID during connection. [Public DHT implementation](../../../p2p/public.go)
 
 ### 2.3 Hidden core nodes and dedicated Relay Gateway
 

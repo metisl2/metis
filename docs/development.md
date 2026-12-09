@@ -25,9 +25,9 @@ Run `pnpm install --frozen-lockfile` from the repository root to restore depende
 | `pnpm --filter @metisl2/sdk test` | Run SDK wallet and bridge proof vector tests |
 | `make contracts-build && pnpm --filter @metisl2/tools test` | Build the contracts and run the tools' Outbox proof and checkpoint registration tests |
 | `pnpm --filter @metisl2/integration test` | Run the devnet integration tests used by `make integration-check` |
-| `make test` | Build the contracts and run pnpm workspace, Go, Rust, and Solidity tests |
+| `make test` | Build the contracts and run pnpm workspace tests, the Chromium bridge tests, seven devnet scenarios, and Go, Rust, and Solidity tests |
 | `make check` | Run the source, integration, and devnet checks used in PR validation |
-| `make check-docker` | Build and test the three container images locally with Docker and jq |
+| `make check-docker` | Check release tag naming and build and test the four container images locally with Docker and jq |
 | `make check-blob` | Build contracts and run the Go, Rust, and Solidity Blob checks |
 | `make check-replay` | Build contracts and run the Go and Rust Blob checks, cross-language claim proofs, six archive replays, interval Witness checks, and queue checks |
 | `make -k recovery-check` | Run the scheduled operator rotation, network isolation, and targeted Go race checks |

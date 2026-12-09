@@ -116,8 +116,6 @@ By default, a Full node retains Witness data for the latest 1,024 consensus heig
 
 Use `metis-node run --history.mode full|archive` to select a retention policy. The default is `full`. The `archive` mode retains local Witness and state data. Changing an existing node to archive mode preserves its current coverage and stops further Witness and state pruning. Recover earlier pruned data from authenticated history. Signing nodes use archive retention.
 
-For configurations from the earlier CLI, remove `Role` and keep your existing `History.Mode`. If the history mode was implicit, set it to the previous value of `Role` before restarting.
-
 On first startup, set `--history.witness`, `--history.cl-state`, `--history.state`, `--history.logs`, `--history.logs.disable`, and `--history.transactions` as needed. For an existing node, edit `History` in `network.json` and restart. Set the mode in `History.Mode`. The corresponding configuration fields are `Witness`, `CLState`, `State`, `Logs`, `DisableLogs`, and `Transactions`. A zero Witness window disables automatic pruning. Set both state windows to zero to retain all state. A zero log or transaction index window indexes all local history for that index.
 
 Configure [node settlement synchronization](da-settlement.md#settlement-observation) on the Full node and both Archive nodes. Set the approved route, two independent L1 CL/EL reference pairs and `History.FinalityEvidence` pointing to the raw registration and Accepted evidence. On the Full node, pin both independent Archives with `--archive`. Run `metis-node status --dir data/full` to see current coverage and any blocker. [Retention and Reclamation Rules](../../node/state_rotation.go)

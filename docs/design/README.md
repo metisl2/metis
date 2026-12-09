@@ -46,7 +46,7 @@ The [Metis Keystore V1 specification](keystore-v1.md) covers local consensus and
 
 | Chapter | Audit Scope |
 | --- | --- |
-| [Replay, Blob Binding, and Publication](da-settlement/publication.md) | Trace signed Replay bytes to Blob positions and Publication. Check the data needed for independent recovery. |
+| [Replay, Blob Binding, and Publication](da-settlement/publication.md) | Trace canonical unsigned replay inputs and their ordered authentication obligations to Blob positions and Publication. Check the data needed for independent recovery. |
 | [State Transition Proofs and Ethereum History](da-settlement/proof.md) | Check authenticated Witness reads, state roots, and public outputs from the external Prover. |
 | [Settlement, Finality, and Recovery](da-settlement/finality.md) | Trace finality, node tags, and dual-root recovery from a specific Accepted record. |
 | [Profiles, Interfaces, and Joint Acceptance](da-settlement/verification.md) | Check resource limits, proof delivery, and production gates by DZ ID. |

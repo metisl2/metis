@@ -1,6 +1,6 @@
 # Metis L2
 
-Metis L2 nodes run native consensus and geth execution. The chain supports authenticated historical replay, Ethereum Blob DA and settlement, a bidirectional bridge, and the Executor. This repository contains the Go nodes, Rust libraries for replay and proof inputs, Solidity contracts, and a TypeScript SDK.
+Metis L2 nodes run native consensus and geth execution. The chain supports signed historical replay, unsigned Ethereum Blob DA, settlement-derived RPC tags, and a bidirectional bridge with an Executor service. The repository tests settlement with a development verifier. Production proofs and target-network activation are tracked in the [release plan](docs/release.md#release-gates). This repository contains the Go nodes, Rust libraries for replay and proof inputs, Solidity contracts, and a TypeScript SDK.
 
 ## Local Quickstart
 

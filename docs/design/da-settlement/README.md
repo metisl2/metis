@@ -13,6 +13,7 @@ This repository delivers Replay DA, shared Rust STF, historical authentication, 
 - [5. Batch Manifest and Replay Commitment](publication.md#5-batch-manifest-and-replay-commitment)
 - [6. Blob Binding and DA Guest](publication.md#6-blob-binding-and-da-guest)
 - [7. DA Tool and Publication Protocol](publication.md#7-da-tool-and-publication-protocol)
+- [Proven Replay and Detached Authentication](proven-replay.md)
 
 ## [State Transition Proofs and Ethereum History](proof.md)
 

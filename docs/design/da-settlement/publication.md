@@ -23,7 +23,7 @@ This document is the only valid special design for the DA/ZK subsystem. The main
 
 | Name | Standard Meaning |
 |---|---|
-| ReplayRecord | A truly submitted H specification replay input and authentication content |
+| ReplayRecord | Canonical unsigned inputs of a jointly installed native result at height H. The signed source record and detached witnesses are archived separately. |
 | Segment | Complete Record's continuous sequence and independent compressed packaging |
 | Batch | Collection of Records with Continuous and Same Source State Transitions, a Complete Batch corresponds to a Single Settlement Range |
 | Manifest / BatchID | Batch encoding, range, parent tail identity, Replay commitment, and a commitment to the ordered Blob versioned hashes / specification commitment |
@@ -46,7 +46,7 @@ This document is the only valid special design for the DA/ZK subsystem. The main
 | Full/Archive Node → Prover | Proof of existence/death under parent CL SMT/EL MPT, real code hash, authentication history identity and deterministic updates; independent Ethereum historical fact authentication | Witness, Node Identity, Go Trace, Status Root Reporting, and Infeasible Physical Database |
 | L1Settlement → Publisher / Prover | During actual invocation, check authorizedDAPublishers and authorizedProvers respectively; real BLOBHASH, complete Publication coverage, individual Blob KZG Opening, approved aggregate Proof/History checkpoint, and current Accepted parent anchor. | Authorizes the right to not grant rooting, bypass Proof, or select another certified L2 history; the calculator, data provider, and submitter do not need to be the same |
 
-The trust starting point consists of the independent GenesisAnchor of the inspected Deployment/Activated Profile, the history of the Ethereum specification, and the actual status of the L1Settlement. Unsettled subsequent anchors must be continuously verified along the authenticated starting point (§9.4); no new trustworthy root is added. State Guest must derive the historical valid role, public key, qualifications, and parameters from the authenticated parent state of each H, and verify the signed Result, its body commitments to Open and Selection, the winning Bid signature, and the applicable signed RecoveryNotice and ruling evidence. Legal rotation only allows subsequent configurations to be written according to the actual STF; it cannot accept a public key list provided by a DA Submitter or governance service, nor can it verify old signatures with the current Key. The native signature authentication source and commitment, along with the complete STF authentication of the subsequent state, cannot be omitted.
+The trust starting point consists of the independent GenesisAnchor of the inspected Deployment/Activated Profile, the history of the Ethereum specification, and the actual status of the L1Settlement. Unsettled subsequent anchors must be continuously verified along the authenticated starting point (§9.4); no new trustworthy root is added. The State Guest derives historical role KeyIDs, qualifications and parameters from each authenticated parent. It checks the result and its body commitments and derives the ordered authentication obligations. The Signature Guest checks the detached Bid, applicable RecoveryNotice and Result signatures and required KeyReveal outcomes. Aggregation binds those checks to the same ordered obligations. Legal rotation only allows subsequent configurations to be written according to the actual STF; it cannot accept a public key list provided by a DA Submitter or governance service, nor can it verify old signatures with the current Key. The native signature authentication source and commitment, along with the complete STF authentication of the subsequent state, cannot be omitted.
 
 There is no additional multi-signature process such as DA Committee, Batch Signer, additional Validator/Sequencer Batch, or shared keys/databases or on-chain Registry between DA and Prover. The use of a common Commit by the DA Tool is a requirement for the acceptance of source data and durable operation. The history and logical transformation of the Prover’s certification specification do not prove actual fsync on the remote side, physical CL/EL installation, or the absence of other valid signatures or actual receipt on the entire network. Real conflicts are handled according to §13.2 SAFETY_HALT; ordinary invalid data is simply rejected as a candidate. If the authorized entity does not provide data or rejects the process, the functionality will be affected, and no illegal blocks, alternative proofs, or refunds/penalties can be created based on this. Governance/upgrades and the verification of system integrity remain in accordance with §1.1/§15.1.
 ## 2. System Architecture and Workflow
@@ -64,21 +64,24 @@ flowchart TD
     W -->|untrusted verifiable Witness| P
     P --> DP[DA Guest]
     P --> SP[State Guest]
+    P --> SG[Signature Guest]
     P --> HP[History Guest]
     R[L1HistoryRegistry] --> HP
     DP --> G[Aggregation Guest]
     SP --> G
     HP --> G
+    SG --> G
     G -->|acceptRange: Proof + Openings| S
     S --> F[L1AcceptedFinalityVerifier]
     R --> F
     F --> B[Bridge consumers]
     S --> T[FinalityTracker]
-    A --> T
+    A --> RR[Offline metis-replay]
+    S -->|authenticated publications and Accepted evidence| RR
     T --> N
 ```
 
-DA Tool is a standalone Go process that can reside at the same address as the Full/Archive Node. It only uses blocks that have complete source verification and combined Commit evidence from CL/EL (Snapshots are not considered evidence for replay at high height). There is never an official Batch for unselected, uninstalled, or pending candidate constructions. The Prover Host is a Rust process that can operate independently from the Publisher. The Prepared Batch can be delivered according to §7.3, and the DA/State/History Tasks can run before formal publication when their inputs are complete and meet the acceptance criteria of §9.4. The acceptance process still requires checking the complete official release, approved routing, and the current parent anchor. P2P and Ethereum DA use the same node Replay Import Pipeline.
+DA Tool is a standalone Go process that can reside at the same address as the Full/Archive Node. It only uses blocks that have complete source verification and combined Commit evidence from CL/EL (Snapshots are not considered evidence for replay at high height). There is never an official Batch for unselected, uninstalled, or pending candidate constructions. The Prover Host is a Rust process that can operate independently from the Publisher. The Prepared Batch can be delivered according to §7.3, and the DA, State, Signature and History tasks can run before formal publication when their inputs are complete and meet the acceptance criteria of §9.4. The acceptance process still requires checking the complete official release, approved routing, and the current parent anchor. Signed P2P import and offline Accepted DA recovery share the native state transition. They authenticate and store different representations. The live FinalityTracker projects Accepted evidence onto locally installed history.
 
 | Main body | Responsibilities and Permissions |
 |---|---|
@@ -98,32 +101,17 @@ Funding and DA Meter are governed by main specifications §3.7–3.11, §4.9: Bi
 
 The container uses a versioned SSZ format, which reuses the original specification encoding of the source Protocol Profile. Ethereum transactions use standard original typed/legacy byte encoding; historical headers follow the actual encoding of the applicable Fork; invalid internal retained original bytes are not re-encoded. The Replay Codec does not alter BlockID, signature fields, or source history. The standard SSZ `hash_tree_root` uses SHA-256 Merkleization, which is not equivalent to a direct hash of serialized bytes. Metis custom commitments use Keccak-256 (main specification §9.3.1).
 
-```rust
-// Logical types; precise SSZ schema, maximum list size, and union selector are defined by Profile
-struct ReplayRecord {
-    source_protocol_profile_id: Hash256,
-    height: u64,
-    signed_consensus_header: Bytes,
-    consensus_inputs: Bytes,
-    authentication_materials: Bytes,
-    result_payload: ResultReplayInput,
-}
-enum ResultReplayInput {
-    Normal(NormalReplayInput),
-    NoReveal(NoRevealEvidence),
-    InvalidPayload(InvalidPayloadEvidence),
-}
-```
+The V1 SSZ field order is `Open`, `Winner` (unsigned `Bid` and `ObjectDescriptor`), `Selection`, `OriginalInput`, `UnsignedResultBody`, and `ResultHeader`. The unsigned body carries the Open and Selection roots, payload and execution commitments, DA gas price, predicate, actual recovery round and decision evidence. The evidence union allows no evidence, the actual unsigned recovery notice, the KeyReveal fault locator, or both. See the [Go replay type](../../../protocol/replay.go) and the [machine specification](../../../spec/da-proven-replay.json).
 
 Each batch uses a single Protocol Profile and Execution Profile. The collector reads the pair from Open, checks its instance against the Result NetworkID, and verifies OpenRoot and BodyRoot before using either profile to determine the batch boundary.
 
-`consensus_inputs` restores the original Body, Open, HeightContext, Selection, winning Bid, signing preimages, necessary public Plan, T_open/T_exec/T_cons, and other committed non-derivative fields. If a field can be precisely derived from the same record/authentication parent state, the unique restoration relationship explicitly defined in the source Schema is used, without redundant storage or any omissions. Each Record reconstructs the committed Header, BodyRoot and BlockID and checks the parent-child relationship. The replay input carries the winning unsigned Bid and descriptor. The signature witnesses are retained separately. The recovery round only publishes the finally used `decisionRecoveryRound` and `actualRecoveryNotice` (0 corresponds to absent); the entire failed round chain, ACK/WAL, is not published. Each actual result is encoded according to the source Profile and verified against the actual round and Notice.
+The verifier checks the ResultHeader against the unsigned body's SSZ root, binds Open and Selection to that body and derives the BlockID. Parent context supplies derivable state. The replay input preserves the original bytes needed to check the winning candidate or invalidity evidence. Only the recovery round used in the decision and its actual notice are carried. Round zero has no notice. The original signatures, failed-round history, ACKs and signing journal remain outside the Blob stream.
 
 | Branch | Required recoverable data | Forbidden |
 |---|---|---|
-| NORMAL | Selected Candidate: Input/Reveal, Transaction Order and Original Text, coinbase, prevRandao Original 32 bytes, Sidecar and Actual Inaccessible Inputs | Posterior re-generation of prevRandao, replaced with new quotes/Plan, fictional transactions |
+| NORMAL | Selected Candidate: Input/Reveal, Transaction Order and Original Text, coinbase, prevRandao Original 32 bytes, and committed KeyReveal entries where present | Posterior re-generation of prevRandao, replaced with new quotes/Plan, fictional transactions |
 | NO_REVEAL | Valid Open/Selection, Historical Authorization Actual Delivery Ruling, Final Round, T-cons and Freeze Jail Parameters | Treating the lack of Witness/IO/shutdown as a penaltyable ruling |
-| INVALID_PAYLOAD | Valid Open/Selection, attributable objective predicate ID and bounded evidence, required signatures and illegal original text | Use local exception or unauthenticated limit exceeded to claim illegality |
+| INVALID_PAYLOAD | Valid Open/Selection, attributable objective predicate ID, bounded evidence and any required original invalid bytes | Use local exception or unauthenticated limit exceeded to claim illegality |
 
 The complete Bridge MPT/IMT calldata in a regular transaction is part of the transaction signing and cannot be replaced by historical references or free of DA fees. Receipts, Withdrawals, executionRequests, system results, real state differences, and state Witnesses can be reconstructed from the real parent state and deterministic inputs without requiring repeated publication. The distinction between auxiliary external authentication materials and deterministic Replay inputs is as follows: L1Anchor and actual specification inputs are fixed; the external History Witness for the same historical fact can be replaced, without entering consensus signing or mandatory DA Record. The real finalized source still needs to be verified before signing by the production node, see §10.
 
@@ -131,7 +119,7 @@ V1 does not introduce generic cross-Batch content for deduplication, recursive r
 
 ### 3.2 Input Constraints
 
-The SSZ offset, length, union, integers, types, signature fields, object identity, and order must be verified strictly according to the historical Profile. Non-specified containers, extra bytes, and duplicate ambiguous fields are rejected. There are definite hard limits for the Record length, nested lists, and INVALID_PAYLOAD evidence. If any required data is missing, UNAVAILABLE is returned; neither zero values are guessed nor unknown content is penalized as illegal. The state transitions in Main specification §2, §3, §4, §5, and §6 are the common semantic basis for both Rust and Go.
+The SSZ offset, length, union, integers, types, commitments, object identity, and order must be verified strictly according to the historical Profile. Non-specified containers, extra bytes, and duplicate ambiguous fields are rejected. There are definite hard limits for the Record length, nested lists, and INVALID_PAYLOAD evidence. If any required data is missing, UNAVAILABLE is returned; neither zero values are guessed nor unknown content is penalized as illegal. The state transitions in Main specification §2, §3, §4, §5, and §6 are the common semantic basis for both Rust and Go.
 ### 3.3 Historical signature obligations
 
 Reconstruct each height's ordered AuthStatements from its canonical inputs and authenticated parent. Each statement binds the network and profile, height and parent anchor, applicable attempt and recovery round, role and entity, KeyID, object identity, signing purpose and digest. The authentication order is winning Bid, optional final RecoveryNotice, Result, and the KeyReveal PoP obligations in Candidate order. The signed fault locator selects the verified prefix and any final negative obligation. Open and Selection preimages are authenticated by the signed result body. Initialize AuthListCommitment with Keccak-256 over the domain hash `keccak256("METIS_AUTH_LIST")`, Metis network ID, source Profile from the first validated Open, start and end heights as big-endian uint64, and the parent BlockID, in that order. Fold in each height, the count of its obligations, and their ordered SSZ roots.
@@ -166,7 +154,7 @@ struct SegmentHeader {
 
 Zstandard + NONE is a candidate implementation baseline (Go/Rust versions, windowing, acceptable frame subset, dictionary disabled, compression level and maximum decompression limit are pending confirmation). The compressed output does not need to be unique; the decoded result must be unique. There are no cross-Segment dictionaries or states. NONE requires the declared length to match the actual length. If Zstd cannot meet the real Guest proofing budget, a lighter algorithm should be selected before activation, and the corresponding profile should be registered. The Host decompression results cannot replace Guest validation.
 
-The small-end fixed-length header of the development Segment includes the codec, number of Records, expansion length, and encoding length. The body contains a complete Record with a length prefix. The maximum expansion size for Segment is 4 MiB, while both the Batch encoding and expansion have a limit of 16 MiB. NONE and single-frame dictionaries can be used interchangeably, and the segmenting uses the encoding based on the shorter actual byte size. The recovery end checks boundary, tail padding, ordered KZG commitment, true parent tail, and ReplayCommitment within the batch. [Recovery Acceptance](../../plans/m5.md#replay-da-release-and-independent-recovery)
+The small-end fixed-length header of the development Segment includes the codec, number of Records, expansion length, and encoding length. The body contains a complete Record with a length prefix. The maximum expansion size for Segment is 4 MiB, while both the Batch encoding and expansion have a limit of 16 MiB. Codec 0 carries the raw record stream. Codec 1 carries exactly one Zstd frame with no dictionary. When compression is enabled, the Builder selects Zstd only if it is smaller than the raw stream. The recovery end checks boundary, tail padding, ordered KZG commitment, true parent tail, and ReplayCommitment within the batch. [Recovery Acceptance](../../plans/m5.md#replay-da-release-and-independent-recovery)
 
 Both byte budgets charge the four-byte segment stream extent. The encoded budget also charges each segment header and encoded body. The expanded budget adds each segment's uncompressed record stream, including each four-byte record length. The receiver checks the remaining budget before decompressing each segment. Signed records and proof resources have independent retention and admission requirements.
 

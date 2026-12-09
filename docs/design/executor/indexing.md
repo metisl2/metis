@@ -23,7 +23,7 @@ Inherits the specification hierarchy from the main specification §0.2. The main
 
 | Field | V1 Implementation Baseline |
 |---|---|
-| Bidirectional Service | E→M Active Scheduling; M→E Active Indexing, Generating/Publishing Authentication and Tile Data; the client can execute or authorize the submission on demand (disabled by default) |
+| Bidirectional Service | E→M Active Scheduling; M→E Active Indexing, Generating/Publishing Authentication and Tile Data; the client can construct and submit its own transaction on demand |
 | Source data | E→M Index independently verifies the Ethereum Finalized history; M→E Index verifies the CommonHead, which is a jointly committed element; only the specific Accepted-finalized coverage is publicly released after it is published. |
 | IMT | Inherit a 32-layer Keccak Epoch IMT with incremental Frontier; stable nodes are permanently recoverable, eliminating the need to store the entire tree for each Root repeatedly |
 | Tile | SumDB concept; h=8, baseLevel=0/8/16/24, total 256×32 bytes, Partial Width independent addressing, Raw Binary; Root unrelated addressing, Go/TS client construction |
@@ -32,7 +32,7 @@ Inherits the specification hierarchy from the main specification §0.2. The main
 | Execute | SourceNonce sequential scanning, non-blocking independent message state, events and backoff recheck; adaptive Gas/DA/byte/resource batching; normal transactions, bidirectional parallel processing |
 | Transaction Management | Share the Go Library; each coordinator for a NonceDomain and normal transactions are not included in the transaction; they will be included and then advanced; persistent signing original text, replacement/cancellation/Reorg recovery |
 | Persistence | Independent Pebble v2, with module-based Namespace; atomic index submission, task Journal, conditional writing of external objects, and CAS-based index discovery; independent backup and redundant recovery |
-| Run | Single-Program Three-Mode; Independent L1/L2 Work Accounts and Budgets; Both Local Keystore and AWS KMS are officially supported; Single-Instance Signing, Optional Replica, Manual Controlled Takeover |
+| Run | `metis-executor serve` selects proof publication, authorized execution, or both through its service configuration. Worker accounts and budgets are scoped independently. Signers use Local Keystore or AWS KMS. |
 | Funding Support | Automatic index for two-way refund eligibility; Proof/submission based on needs; Claim queries, reconciliation, unsigned transactions; No ownership or governance keys |
 | Delivery | T25, EX01–EX16; Access control for the corresponding direction bridge production, does not block the core bootstrap-first; optional for independent inspection execution |
 
@@ -68,18 +68,20 @@ flowchart TD
     O --> CDN["HTTP CDN"]
     CDN --> C["Go / TS SDK: Dynamic Proof"]
     C --> D1["L1BridgeDispatcher: Public Execution"]
-    C --> Q["Optional Authorized Submission on Behalf of Users"]
+    C -.-> Q["Optional M→E worker submission, separate release scope"]
     Q --> T1["L1 Tx Manager + Signer"]
     T1 --> D1
 ```
 
-| Mode | E→M Indexer / Scheduler | M→E Indexer / Publisher | M→E L1 Generation Execution |
-|---|---|---|---|
-| `bidirectional` | Enable | Enable | Configurable; disabled by default |
-| `e2m` | Enable | Disable | Disable (reimbursement documentation can be provided separately; automatic execution from M→E is not enabled) |
-| `m2e` | Disable | Enable | Configurable; disabled by default |
+| Service configuration | Current behavior |
+| --- | --- |
+| `Proof` | Index installed M→E history and publish authenticated RootRefs, evidence and tiles. |
+| `Execution` | Run authorized E→M execution using the configured worker account and spending permission. |
+| Both objects | Run both loops in the same process with separate configuration and progress. |
 
-Refund assistant requires the necessary double-link read-only input configured for the enabled function; refund submission and message execution are configured separately. By default, users submit their own submissions. For refund submission via any link, the corresponding link’s working account and authorized budget must be configured. Reverse authorization, finality, or payment conditions are not allowed due to the one-way mode. The L1 submission capability can be omitted when no L1 submissions exist. The necessary HistoryRegistry registration is handled by T21’s independent registration operation, which can reuse legally completed registrations by public third parties. The two-way shared library and independent DB Namespace do not share the transaction coordination domain, budget, retry queue, or execution progress. Each module has its own bounded resources and cancellation capabilities; shared processes/DBs/machine failures may still affect both directions simultaneously, and can be deployed separately if necessary. The Executor does not embed CL/EL, does not directly read or write node DB, does not join the core Relay ACL, and does not act as a DA Publisher or Prover.
+M→E clients can construct and submit their own ordinary Ethereum transactions from static proof data. Optional M→E worker submission is a separate release scope. [Service configuration](../../../cmd/metis-executor/serve.go)
+
+Refund assistant requires the necessary double-link read-only input configured for the enabled function; refund submission and message execution are configured separately. By default, users submit their own submissions. For refund submission via any link, the corresponding link’s working account and authorized budget must be configured. Each configured service observes the applicable authorization, finality and payment conditions. The necessary HistoryRegistry registration is handled by T21’s independent registration operation, which can reuse legally completed registrations by public third parties. The two-way shared library and independent DB Namespace do not share the transaction coordination domain, budget, retry queue, or execution progress. Each module has its own bounded resources and cancellation capabilities; shared processes/DBs/machine failures may still affect both directions simultaneously, and can be deployed separately if necessary. The Executor does not embed CL/EL, does not directly read or write node DB, does not join the core Relay ACL, and does not act as a DA Publisher or Prover.
 ## 2. Data Sources and Incremental Indexing Across Both Chains
 
 ### 2.1 Authentication View and Minimum Input Requirements
