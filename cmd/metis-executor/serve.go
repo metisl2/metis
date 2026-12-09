@@ -52,7 +52,7 @@ func runProofService(ctx context.Context, c proofConfig, interval time.Duration,
 		return errors.Join(err, monitor.write(c, index, err))
 	}
 	defer func() { _ = ledger.Close() }()
-	if err = os.MkdirAll(c.Inbox, 0700); err != nil {
+	if err = publication.EnsureStagingDir(c.Inbox); err != nil {
 		return err
 	}
 

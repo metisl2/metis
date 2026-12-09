@@ -28,12 +28,15 @@ import (
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/holiman/uint256"
 	"github.com/spf13/cobra"
 
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/dastore"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/storage"
 )
@@ -44,7 +47,13 @@ var errObjectTooLarge = errors.New("read exceeds object limit")
 
 func temporarilyUnavailable(err error) bool {
 	var n *net.OpError
-	return errors.Is(err, errNotAvailable) || errors.As(err, &n) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET)
+	if status, ok := errors.AsType[rpc.HTTPError](err); ok {
+		switch status.StatusCode {
+		case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return true
+		}
+	}
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, l1source.ErrReferencePending) || errors.Is(err, errNotAvailable) || errors.As(err, &n) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET)
 }
 
 func get(ctx context.Context, url string, maxBytes int) ([]byte, error) {
@@ -87,7 +96,12 @@ func publishCommand(source *string) *cobra.Command {
 		if err != nil {
 			return err
 		}
-		view, err := readSettlementView(cmd.Context(), *route, *source)
+		// The publisher reads the approved network commitments without rebuilding the migrated execution state.
+		img, err := genesis.BuildInstalled(*source, "contracts/out")
+		if err != nil {
+			return err
+		}
+		view, err := readSettlementView(cmd.Context(), *route, img)
 		if err != nil {
 			return err
 		}

@@ -137,6 +137,6 @@ fi
 if [[ ${METIS_BRIDGE_MIXED:-} == 1 || $mode == metis ]]; then
   METIS_EXECUTOR_INDEX="$work/executor-ethereum" METIS_EXECUTOR_ARCHIVE="$work" go test -count=1 ./cmd/metis-executor -run '^TestSignedBridgeArchive$'
 fi
-if [[ $mode == metis ]]; then
+if [[ $mode == bridge || $mode == metis ]]; then
   METIS_INDEX_ACCEPTED="$PWD/$work" METIS_INDEX_LIVE_DEMAND=1 go test -count=1 ./cmd/metis-executor -run '^TestAcceptedAbovePrimary$'
 fi

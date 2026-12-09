@@ -3,21 +3,17 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"os/exec"
 	"path/filepath"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/common/hexutil"
-	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/executor/publication"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/l1source"
-	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol/bridge"
 )
 
@@ -30,68 +26,77 @@ func (c proofConfig) routeWork() string {
 
 func frozenRoute(work string, image *genesis.Image) publication.RouteCheck {
 	return func(ctx context.Context, f publication.FrozenEvidence) (*publication.Retirement, error) {
-		post, err := frozenAccepted(work, image, f)
+		a, err := f.Authentication()
 		if err != nil {
 			return nil, err
 		}
-		id := common.Hash(f.Finality[:32])
-		var output bytes.Buffer
-		if err = verifyRegisteredID(ctx, &output, work, id, image.SourceAuthority(), 0); err != nil {
+		d := readyEvidence{AcceptedID: a.Accepted, Checkpoint: a.Checkpoint, Height: a.Height}
+		post, err := verifyDemandPostAnchor(work, image, d)
+		if err != nil {
 			return nil, err
 		}
-		var cut struct{ Execution common.Hash }
-		if err = json.Unmarshal(output.Bytes(), &cut); err != nil {
+		if err := f.Snapshot.MatchAccepted(post); err != nil {
+			return nil, errors.Join(l1source.ErrFinalityConflict, err)
+		}
+		approved, _ := image.AcceptedRoute()
+		if !bytes.Equal(post.RecordABI(approved.SettlementProfile), f.Record) {
+			return nil, errors.New("frozen record differs from AcceptedID")
+		}
+		root, err := bridge.DecodeRootIdentity(f.Root)
+		if err != nil {
 			return nil, err
 		}
+		r, err := jsonfile.Read[publicationRoute](filepath.Join(work, "route.json"))
+		if err != nil {
+			return nil, err
+		}
+		cut, err := r.registeredAnchor(ctx, a.Checkpoint, image.SourceAuthority(), 0)
+		if err != nil {
+			return nil, err
+		}
+		client, err := rpc.DialContext(ctx, r.Execution)
+		if err != nil {
+			return nil, err
+		}
+		defer client.Close()
 		dispatcher, _ := image.RefundDispatchers()
-		r, err := bridge.DecodeRootIdentity(f.Root)
-		if err != nil {
+		at := contractView{client, cut.Execution}
+		if err := at.verifyBindings(ctx, r, approved.Address, dispatcher.Proxy.Account); err != nil {
 			return nil, err
 		}
-		historical := r.SourceDomain != post.Outbox.Identity || r.RootGlobalCount != post.Outbox.Count
-		payload := struct {
-			StateRoot                common.Hash
-			Historical               bool
-			Block                    common.Hash
-			Dispatcher               common.Address
-			Root, Evidence, Finality hexutil.Bytes
-		}{post.ExecutionRoot, historical, cut.Execution, dispatcher.Proxy.Account, f.Root, f.Evidence, f.Finality}
-		data, err := json.Marshal(payload)
-		if err != nil {
+		if err := at.verifyFinality(ctx, r.FinalityVerifier, approved, a); err != nil {
 			return nil, err
 		}
-		cmd := exec.CommandContext(ctx, "node", "tools/bridge/check-frozen-route.mjs", filepath.Join(work, "route.json")) // #nosec G204 G702 -- fixed script with one operator-owned deployment path; evidence goes via stdin.
-		cmd.Stdin = bytes.NewReader(data)
-		output.Reset()
-		cmd.Stderr = &output
-		cmd.Stdout = io.Discard
-		if err = cmd.Run(); err != nil {
-			return nil, fmt.Errorf("frozen route: %w: %s", err, output.String())
+		historical := root.SourceDomain != post.Outbox.Identity || root.RootGlobalCount != post.Outbox.Count
+		if historical || len(a.Opening.Account) != 0 || len(a.Opening.Count) != 0 || len(a.Opening.Root) != 0 {
+			outbox, code, err := at.outbox(ctx, dispatcher.Proxy.Account)
+			if err != nil {
+				return nil, err
+			}
+			_, err = verifyOutboxOpening(post.ExecutionRoot, outbox, code, root, a.Opening)
+			return nil, err
 		}
 		return nil, nil
 	}
 }
 
-func frozenAccepted(work string, image *genesis.Image, f publication.FrozenEvidence) (checkpoint.VerifiedAccepted, error) {
-	if len(f.Finality) < 96 {
-		return checkpoint.VerifiedAccepted{}, errors.New("incomplete frozen finality")
+func (v contractView) verifyBindings(ctx context.Context, r publicationRoute, settlement, dispatcher common.Address) error {
+	for _, check := range []struct {
+		contract, expected common.Address
+		method             string
+	}{
+		{dispatcher, r.Finality, "finality()"},
+		{r.Finality, settlement, "settlement()"},
+		{r.Finality, r.FinalityVerifier, "verifier()"},
+		{settlement, r.Registry, "historyRegistry()"},
+	} {
+		raw, err := v.call(ctx, check.contract, check.method, nil)
+		if err != nil {
+			return err
+		}
+		if check.expected == (common.Address{}) || !bytes.Equal(raw, common.LeftPadBytes(check.expected[:], common.HashLength)) {
+			return fmt.Errorf("frozen route differs at %s", check.method)
+		}
 	}
-	route, ok := image.AcceptedRoute()
-	if !ok {
-		return checkpoint.VerifiedAccepted{}, errors.New("approved settlement route missing")
-	}
-	tag := crypto.Keccak256([]byte("METIS_ACCEPTED_V1"))
-	if crypto.Keccak256Hash(tag, route.Network[:], route.Instance[:], f.Record) != f.Accepted {
-		return checkpoint.VerifiedAccepted{}, errors.New("frozen record differs from AcceptedID")
-	}
-	id := common.Hash(f.Finality[:32])
-	d := readyEvidence{AcceptedID: f.Accepted, Checkpoint: id, Height: f.Snapshot.Head.H}
-	post, err := verifyDemandPostAnchor(work, image, d)
-	if err != nil {
-		return checkpoint.VerifiedAccepted{}, err
-	}
-	if err = f.Snapshot.MatchAccepted(post); err != nil {
-		return checkpoint.VerifiedAccepted{}, errors.Join(l1source.ErrFinalityConflict, err)
-	}
-	return post, nil
+	return nil
 }

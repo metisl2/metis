@@ -39,21 +39,29 @@ func readRoute(path string, image *genesis.Image) (route, error) {
 	if err != nil {
 		return r, err
 	}
-	var zero common.Hash
-	var noAddress common.Address
-	if r.GenesisHash != image.SourceAuthority().Genesis || r.Network != image.ConsensusProfile().Instance ||
-		r.OutboxSchedule != image.FrozenExecution().OutboxSchedule {
-		return r, errors.New("settlement route differs from approved Genesis")
+	if err := r.validateSettlement(image); err != nil {
+		return r, err
 	}
-	if r.Address == noAddress || r.Implementation == noAddress || r.Registry == noAddress ||
-		r.ProxyCodeHash == zero || r.ImplementationCodeHash == zero || r.RegistryCodeHash == zero ||
-		r.Instance == zero || r.SettlementProfile == zero || r.FromBlock == 0 {
-		return r, errors.New("incomplete settlement route")
-	}
-	if approved, ok := image.AcceptedRoute(); ok && approved != r.AcceptedRoute {
-		return r, errors.New("settlement route differs from Genesis contract approval")
+	if r.Registry == (common.Address{}) || r.RegistryCodeHash == (common.Hash{}) || r.FromBlock == 0 {
+		return r, errors.New("incomplete settlement registry and log scan route")
 	}
 	return r, nil
+}
+
+func (r routeIdentity) validateSettlement(image *genesis.Image) error {
+	if r.GenesisHash != image.SourceAuthority().Genesis || r.Network != image.ConsensusProfile().Instance ||
+		r.OutboxSchedule != image.FrozenExecution().OutboxSchedule {
+		return errors.New("settlement route differs from approved Genesis")
+	}
+	if r.Address == (common.Address{}) || r.Implementation == (common.Address{}) ||
+		r.ProxyCodeHash == (common.Hash{}) || r.ImplementationCodeHash == (common.Hash{}) ||
+		r.Instance == (common.Hash{}) || r.SettlementProfile == (common.Hash{}) {
+		return errors.New("incomplete settlement route")
+	}
+	if approved, ok := image.AcceptedRoute(); ok && approved != r.AcceptedRoute {
+		return errors.New("settlement route differs from Genesis contract approval")
+	}
+	return nil
 }
 
 func call(ctx context.Context, el *ethclient.Client, r route, at common.Hash, method string, words ...common.Hash) ([]byte, error) {
@@ -90,11 +98,29 @@ func word(n uint64) (w common.Hash) {
 
 func (r route) verify(ctx context.Context, el *ethclient.Client, h *types.Header, genesis protocol.Head) error {
 	at := h.Hash()
+	if err := r.verifySettlement(ctx, el, at, genesis); err != nil {
+		return err
+	}
+	code, err := rpcCall(ctx, el, "eth_getCode", r.Registry, rpc.BlockNumberOrHashWithHash(at, true))
+	if err != nil {
+		return err
+	}
+	if len(code) == 0 || crypto.Keccak256Hash(code) != r.RegistryCodeHash {
+		return fmt.Errorf("settlement route code differs at %s", r.Registry)
+	}
+	registry, err := call(ctx, el, r, at, "historyRegistry()")
+	if err == nil && !bytes.Equal(registry, common.LeftPadBytes(r.Registry[:], common.HashLength)) {
+		err = errors.New("settlement route identity differs at historyRegistry()")
+	}
+	return err
+}
+
+func (r route) verifySettlement(ctx context.Context, el *ethclient.Client, at common.Hash, genesis protocol.Head) error {
 	for _, item := range []struct {
 		account common.Address
 		hash    common.Hash
 	}{
-		{r.Address, r.ProxyCodeHash}, {r.Implementation, r.ImplementationCodeHash}, {r.Registry, r.RegistryCodeHash},
+		{r.Address, r.ProxyCodeHash}, {r.Implementation, r.ImplementationCodeHash},
 	} {
 		code, err := rpcCall(ctx, el, "eth_getCode", item.account, rpc.BlockNumberOrHashWithHash(at, true))
 		if err != nil {
@@ -120,7 +146,7 @@ func (r route) verify(ctx context.Context, el *ethclient.Client, h *types.Header
 		want   []byte
 	}{
 		{"network()", r.Network[:]}, {"settlementInstance()", r.Instance[:]}, {"settlementProfile()", r.SettlementProfile[:]},
-		{"genesisAnchor()", anchor}, {"historyRegistry()", common.LeftPadBytes(r.Registry[:], common.HashLength)},
+		{"genesisAnchor()", anchor},
 	} {
 		got, err := call(ctx, el, r, at, check.method)
 		if err != nil {

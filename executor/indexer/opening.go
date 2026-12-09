@@ -5,11 +5,9 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"math/big"
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
 
@@ -25,8 +23,8 @@ type HubOpening struct {
 }
 
 func hubKeys(domain common.Hash) (common.Hash, common.Hash) {
-	slot := crypto.Keccak256Hash(treeSlotTag[:], domain[:])
-	return slot, common.BigToHash(new(big.Int).Add(slot.Big(), big.NewInt(2)))
+	slot := bridge.OutboxTreeSlot(domain)
+	return slot, bridge.OutboxRootSlot(slot, 0, false)
 }
 
 func hubOpening(proxy, impl checkpoint.AccountOpening, count, root common.Hash) (HubOpening, error) {
@@ -133,10 +131,7 @@ func (x *Index) HistoricalEthereumOpening(ctx context.Context, client *ethclient
 		return empty, HubOpening{}, err
 	}
 	countSlot, currentSlot := hubKeys(domain)
-	// EpochIMT.Tree reserves the frontier and the root before sealedRoots.
-	table := common.BigToHash(new(big.Int).Add(countSlot.Big(), big.NewInt(35)))
-	epochWord := common.BigToHash(new(big.Int).SetUint64(epoch))
-	sealedSlot := crypto.Keccak256Hash(epochWord[:], table[:])
+	sealedSlot := bridge.OutboxRootSlot(countSlot, epoch, true)
 	keys := []common.Hash{checkpoint.ImplementationSlot, countSlot, currentSlot, sealedSlot}
 	block := rpc.BlockNumberOrHashWithHash(s.BlockHash, true)
 	var proxy checkpoint.AccountOpening

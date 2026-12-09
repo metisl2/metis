@@ -20,6 +20,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/rlp"
+	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/internal/testarchive"
 
@@ -154,7 +155,7 @@ func TestRoutePollingRecoversAtOriginalParent(t *testing.T) {
 			attempt++
 			switch attempt {
 			case 1:
-				return da.SettlementTarget{}, protocol.Head{}, errNotAvailable
+				return da.SettlementTarget{}, protocol.Head{}, rpc.HTTPError{StatusCode: http.StatusServiceUnavailable}
 			case 2:
 				return profile, accepted, nil
 			default:

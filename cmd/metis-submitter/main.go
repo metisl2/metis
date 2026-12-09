@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"os/signal"
 	"strconv"
 	"syscall"
@@ -22,6 +21,7 @@ import (
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/cli"
+	"github.com/metisl2/metis/internal/l1sync"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 )
@@ -151,7 +151,7 @@ func prepareInstalled(ctx context.Context, db, dir, source, settlement string, t
 	}
 	defer func() { _ = a.Close() }()
 	domain := protocol.BlockIDDomain(img.ConsensusProfile().BlockDomain)
-	target, anchor, err := settlementRoute(ctx, settlement, source, img.ConsensusProfile().Instance, a, n.Records().InstalledHeadAt)
+	target, anchor, err := settlementRoute(ctx, settlement, img, a, n.Records().InstalledHeadAt)
 	if err != nil {
 		return err
 	}
@@ -192,39 +192,29 @@ type settlementView struct {
 	Execution                             string
 	Implementation                        common.Address
 	ProxyCodeHash, ImplementationCodeHash common.Hash
-	Accepted                              struct {
-		H                                                    uint64 `json:",string"`
-		E                                                    uint64 `json:",string"`
-		BlockID, ConsensusRoot, ExecutionHash, ExecutionRoot common.Hash
-	}
+	Accepted                              protocol.Head
 }
 
-func readSettlementView(ctx context.Context, route, source string) (settlementView, error) {
-	var view settlementView
-	cmd := exec.CommandContext(ctx, "node", "tools/da/derive.mjs", route, source, "--anchor") // #nosec G204 -- fixed program and argv.
-	cmd.Stderr = os.Stderr
-	data, err := cmd.Output()
-	if err != nil && ctx.Err() != nil {
-		return view, context.Cause(ctx)
-	}
-	if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() == 75 {
-		return view, fmt.Errorf("%w: settlement route", errNotAvailable)
-	}
+func readSettlementView(ctx context.Context, route string, img *genesis.Image) (settlementView, error) {
+	cut, err := l1sync.ReadCanonicalSettlement(ctx, route, img)
 	if err != nil {
-		return view, err
+		return settlementView{}, err
 	}
-	err = json.Unmarshal(data, &view)
-	return view, err
+	target := da.SettlementTarget{ChainID: cut.ChainID, GenesisHash: cut.GenesisHash,
+		Address: cut.Address, Instance: cut.Instance, Profile: cut.SettlementProfile}
+	return settlementView{
+		SettlementTarget: target,
+		Network:          cut.Network, Execution: cut.Execution, Implementation: cut.Implementation,
+		ProxyCodeHash: cut.ProxyCodeHash, ImplementationCodeHash: cut.ImplementationCodeHash,
+		Accepted: cut.Head,
+	}, nil
 }
 
-func settlementRoute(ctx context.Context, route, source string, network common.Hash, a *da.Archive, installed func(uint64) (protocol.Head, error)) (da.SettlementTarget, protocol.Head, error) {
-	facts, err := readSettlementView(ctx, route, source)
+func settlementRoute(ctx context.Context, route string, img *genesis.Image, a *da.Archive, installed func(uint64) (protocol.Head, error)) (da.SettlementTarget, protocol.Head, error) {
+	facts, err := readSettlementView(ctx, route, img)
 	var head protocol.Head
 	if err != nil {
 		return da.SettlementTarget{}, head, err
-	}
-	if facts.Network != network {
-		return da.SettlementTarget{}, head, errors.New("unexpected settlement network")
 	}
 	v := facts.Accepted
 	head, err = installed(v.H)
@@ -234,5 +224,5 @@ func settlementRoute(ctx context.Context, route, source string, network common.H
 	if head.H != v.H || head.E != v.E || head.BlockID != v.BlockID || head.ConsensusRoot != v.ConsensusRoot || head.ExecutionHash != v.ExecutionHash || head.ExecutionRoot != v.ExecutionRoot {
 		return da.SettlementTarget{}, head, errors.New("accepted anchor differs from installed source")
 	}
-	return facts.SettlementTarget, head, a.Bind(network)
+	return facts.SettlementTarget, head, a.Bind(facts.Network)
 }

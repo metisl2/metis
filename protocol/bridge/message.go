@@ -232,6 +232,11 @@ func (r RootIdentity) ID() (common.Hash, error) {
 	return crypto.Keccak256Hash(raw), nil
 }
 
+// EncodeABI returns the Solidity tuple used in an immutable root object.
+func (r RootIdentity) EncodeABI() ([]byte, error) {
+	return rootArgs[1:].Pack(r)
+}
+
 // DecodeRootIdentity opens the exact Solidity tuple used in the immutable root object.
 func DecodeRootIdentity(raw []byte) (RootIdentity, error) {
 	fields := rootArgs[1:]
@@ -240,7 +245,7 @@ func DecodeRootIdentity(raw []byte) (RootIdentity, error) {
 		return RootIdentity{}, err
 	}
 	r := *abi.ConvertType(values[0], new(RootIdentity)).(*RootIdentity)
-	canonical, err := fields.Pack(r)
+	canonical, err := r.EncodeABI()
 	if err != nil || !bytes.Equal(canonical, raw) || r.EpochCapacity == 0 || r.EpochCapacity > 1<<32 ||
 		r.EpochCount == 0 || r.EpochCount > r.EpochCapacity || r.Epoch > (^uint64(0)-r.EpochCount)/r.EpochCapacity ||
 		r.EpochStartNonce != r.Epoch*r.EpochCapacity || r.RootGlobalCount != r.EpochStartNonce+r.EpochCount {

@@ -1,12 +1,14 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
@@ -144,7 +146,7 @@ func exerciseLiveDemand(t *testing.T, work string, image *genesis.Image, d ready
 		}
 	}
 	t.Chdir("../..")
-	c := proofConfig{EvidenceWork: dir, Inbox: filepath.Join(dir, "inbox"), RPC: primaryURL, ArchiveRPC: archiveURL}
+	c := proofConfig{EvidenceWork: dir, Inbox: filepath.Join(dir, "inbox"), RPC: primaryURL, ArchiveRPC: archiveURL, workTimeout: 2 * time.Minute}
 	idx, err := indexer.Open(filepath.Join(dir, "index"))
 	if err != nil {
 		t.Fatal(err)
@@ -158,8 +160,23 @@ func exerciseLiveDemand(t *testing.T, work string, image *genesis.Image, d ready
 		t.Fatal(err)
 	}
 	defer func() { _ = ledger.Close() }()
-	if err = stageDemand(t.Context(), c, image, idx, ledger, d); err != nil {
+	demands := filepath.Join(dir, "executor-demands")
+	if err := os.Mkdir(demands, 0700); err != nil {
 		t.Fatal(err)
+	}
+	notification := filepath.Join(demands, d.AcceptedID.Hex()+"."+d.Checkpoint.Hex()+".json")
+	raw, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(notification, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = stageDemands(t.Context(), c, image, idx, ledger); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(notification); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("notification stayed pending after the durable Inbox handoff", err)
 	}
 	tasks, err := os.ReadDir(c.Inbox)
 	if err != nil {

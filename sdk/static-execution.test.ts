@@ -18,6 +18,7 @@ import {
   zeroAddress,
   zeroHash,
   type Hash,
+  type Hex,
 } from "viem";
 import { bridgeMessageID, rootIdentityType } from "./bridge.ts";
 import { StaticReader } from "./static-reader.ts";
@@ -27,6 +28,61 @@ import {
   staticExecution,
   staticRootObjects,
 } from "./static-execution.ts";
+
+test("staged RootRef matches the shared byte vector", () => {
+  const read = (name: string) =>
+    JSON.parse(readFileSync(new URL(`../spec/testvectors/${name}.json`, import.meta.url), "utf8"));
+  const { identity } = read("bridge/root");
+  const v: {
+    accepted: {
+      H: number;
+      E: number;
+      BlockID: Hash;
+      ConsensusRoot: Hash;
+      ExecutionHash: Hash;
+      ExecutionRoot: Hash;
+      BatchID: Hash;
+      Outbox: { present: boolean; identity: Hash; root: Hash; count: number };
+    };
+    acceptedID: Hash;
+    profile: Hash;
+    finality: { checkpoint: Hash; publicValues: Hex; proof: Hex };
+    account: Hex[];
+    count: Hex[];
+    root: Hex[];
+    manifest: ReturnType<typeof staticRootObjects>["manifest"];
+    objects: Record<string, Hex>;
+  } = read("executor/staged-root");
+  const a = v.accepted;
+  const post = {
+    consensusHeight: BigInt(a.H),
+    consensusBlockID: a.BlockID,
+    consensusStateRoot: a.ConsensusRoot,
+    executionHeight: BigInt(a.E),
+    executionBlockHash: a.ExecutionHash,
+    executionStateRoot: a.ExecutionRoot,
+    outbox: { ...a.Outbox, count: BigInt(a.Outbox.count) },
+  };
+  const result = staticRootObjects(
+    {
+      ...identity,
+      epochCapacity: BigInt(identity.epochCapacity),
+      epoch: BigInt(identity.epoch),
+      epochStartNonce: BigInt(identity.epochStartNonce),
+      epochCount: BigInt(identity.epochCount),
+      rootGlobalCount: BigInt(identity.rootGlobalCount),
+    },
+    {
+      height: BigInt(a.H),
+      acceptedID: v.acceptedID,
+      outboxAccount: v.account,
+      tree: { count: v.count, root: v.root },
+    },
+    [a.BatchID, v.profile, post],
+    v.finality,
+  );
+  assert.deepEqual(result, { manifest: v.manifest, objects: v.objects });
+});
 
 test("static wallet discovery and execution", async (t) => {
   const v: { tree: Hash; first: Hash; next: Hash; nextRoot: Hash; objects: Record<string, Hash> } =

@@ -59,7 +59,7 @@ function runReplay(args, options) {
   return spawnSync(replayBinary, args, options);
 }
 
-// EX_TEMPFAIL is consumed by the Go collector only for transport outages.
+// Report transient transport failures separately from invalid settlement data.
 if (options.anchor)
   process.on("uncaughtException", (error) => {
     let temporary = false;

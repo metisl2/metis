@@ -17,6 +17,8 @@ import (
 	"github.com/metisl2/metis/l1source/checkpoint"
 )
 
+const registrationWait = 2 * time.Minute
+
 // Verify the approved registry's registered[id] (mapping at slot zero) in an
 // authenticated execution state. A newly mined registration may still be pending.
 func registrationCommand() *cobra.Command {
@@ -28,7 +30,7 @@ func registrationCommand() *cobra.Command {
 	f := cmd.Flags()
 	f.StringVar(&work, "work", "", "Deployment route and approved L1 authority directory")
 	f.StringVar(&requested, "checkpoint", "", "CheckpointID")
-	f.DurationVar(&wait, "wait", 2*time.Minute, "Maximum wait for the registration to finalize")
+	f.DurationVar(&wait, "wait", registrationWait, "Maximum wait for the registration to finalize")
 	_ = cmd.MarkFlagRequired("work")
 	_ = cmd.MarkFlagRequired("checkpoint")
 	return cmd
@@ -43,19 +45,20 @@ func verifyRegistration(parent context.Context, out io.Writer, work, requested s
 	if err != nil {
 		return err
 	}
-	return verifyRegisteredID(parent, out, work, id, auth, wait)
-}
-
-func verifyRegisteredID(parent context.Context, out io.Writer, work string, id common.Hash, auth l1source.Authority, wait time.Duration) error {
-	r, err := jsonfile.Read[struct {
-		Beacon, Execution string
-		Registry          common.Address
-	}](filepath.Join(work, "route.json"))
+	r, err := jsonfile.Read[publicationRoute](filepath.Join(work, "route.json"))
 	if err != nil {
 		return err
 	}
+	cut, err := r.registeredAnchor(parent, id, auth, wait)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(struct{ Checkpoint, Execution, State common.Hash }{id, cut.Execution, cut.State})
+}
+
+func (r publicationRoute) registeredAnchor(parent context.Context, id common.Hash, auth l1source.Authority, wait time.Duration) (l1source.Anchor, error) {
 	if r.Registry == (common.Address{}) {
-		return errors.New("empty HistoryRegistry route")
+		return l1source.Anchor{}, errors.New("empty HistoryRegistry route")
 	}
 	reader := l1source.Reference{BeaconURL: r.Beacon, ExecutionURL: r.Execution}
 	ctx := parent
@@ -66,7 +69,7 @@ func verifyRegisteredID(parent context.Context, out io.Writer, work string, id c
 	}
 	el, err := rpc.DialContext(ctx, r.Execution)
 	if err != nil {
-		return err
+		return l1source.Anchor{}, err
 	}
 	defer el.Close()
 	var one common.Hash
@@ -75,23 +78,23 @@ func verifyRegisteredID(parent context.Context, out io.Writer, work string, id c
 	for {
 		a, err := reader.FinalizedExecution(ctx, auth)
 		if err != nil && !errors.Is(err, l1source.ErrReferencePending) {
-			return err
+			return l1source.Anchor{}, err
 		}
 		if err == nil {
 			registered, err := containsRegistration(ctx, el, a, r.Registry, key, one)
 			if err != nil {
-				return err
+				return l1source.Anchor{}, err
 			}
 			if registered {
-				return json.NewEncoder(out).Encode(struct{ Checkpoint, Execution, State common.Hash }{id, a.Execution, a.State})
+				return a, nil
 			}
 		}
 		if wait <= 0 {
-			return l1source.ErrReferencePending
+			return l1source.Anchor{}, l1source.ErrReferencePending
 		}
 		select {
 		case <-ctx.Done():
-			return errors.Join(ctx.Err(), errors.New("registration not confirmed at authenticated finality"))
+			return l1source.Anchor{}, errors.Join(ctx.Err(), errors.New("registration not confirmed at authenticated finality"))
 		case <-time.After(2 * time.Second):
 		}
 	}

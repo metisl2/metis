@@ -56,7 +56,7 @@ func exportRange(ctx context.Context, out io.Writer, db, dir, source, route, blo
 		return err
 	}
 	m := p.Manifest
-	view, err := readSettlementView(ctx, route, source)
+	view, err := readSettlementView(ctx, route, img)
 	if err != nil {
 		return err
 	}

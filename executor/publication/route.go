@@ -48,7 +48,7 @@ func supersededKey(t Task) []byte {
 }
 
 func (s Store) publicRef(ctx context.Context, m Manifest, ref []byte) (bool, error) {
-	key := fmt.Sprintf("v1/rootrefs/%s.bin", m.RootRef)
+	key := fmt.Sprintf(rootRefObjectPath, m.RootRef)
 	raw, _, err := s.read(ctx, key, int64(len(ref)))
 	if err == nil {
 		if !bytes.Equal(raw, ref) {
@@ -190,7 +190,7 @@ func publishReference(ctx context.Context, f FrozenEvidence, ref []byte, ledger 
 	if err := ledger.Set(stageVisibilityKey(m), m.RootRef[:], pebble.Sync); err != nil {
 		return err
 	}
-	key := fmt.Sprintf("v1/rootrefs/%s.bin", m.RootRef)
+	key := fmt.Sprintf(rootRefObjectPath, m.RootRef)
 	for _, store := range stores {
 		if err := store.Immutable(ctx, key, ref); err != nil {
 			return err

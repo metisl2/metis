@@ -10,7 +10,6 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
 	"github.com/ethereum/go-ethereum/trie"
@@ -48,7 +47,6 @@ type ethereumBlock struct {
 }
 
 var ethCursor = []byte("e2m/cursor")
-var treeSlotTag = crypto.Keccak256Hash([]byte("METIS_OUTBOX_TREE_V1"))
 
 func (x *Index) EthereumAt(number uint64) (EthereumSnapshot, error) {
 	var s EthereumSnapshot

@@ -143,7 +143,7 @@ func follow(parent context.Context, dir, source, node, route, addr string, durat
 		return err
 	}
 	routeHead := func(ctx context.Context) (da.SettlementTarget, protocol.Head, error) {
-		return settlementRoute(ctx, route, source, img.ConsensusProfile().Instance, a, src.installed(ctx))
+		return settlementRoute(ctx, route, img, a, src.installed(ctx))
 	}
 	done := make(chan error, 1)
 	go func() {

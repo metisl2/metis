@@ -1,20 +1,20 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/executor/indexer"
@@ -66,7 +66,18 @@ func stageDemands(ctx context.Context, c proofConfig, image *genesis.Image, inde
 	return errors.Join(failures...)
 }
 func stageDemand(ctx context.Context, c proofConfig, image *genesis.Image, index *indexer.Index, ledger *pebble.DB, d readyEvidence) error {
-	s, err := demandSnapshot(ctx, c, image, index, d)
+	post, err := verifyDemandPostAnchor(c.EvidenceWork, image, d)
+	if err != nil {
+		return err
+	}
+	route, err := jsonfile.Read[publicationRoute](filepath.Join(c.EvidenceWork, "route.json"))
+	if err != nil {
+		return err
+	}
+	if _, err := route.registeredAnchor(ctx, d.Checkpoint, image.SourceAuthority(), registrationWait); err != nil {
+		return err
+	}
+	s, err := demandSnapshot(ctx, c, image, index, post)
 	if err != nil {
 		return err
 	}
@@ -79,15 +90,68 @@ func stageDemand(ctx context.Context, c proofConfig, image *genesis.Image, index
 	if ok && initial.OutboxInstanceId != active.OutboxInstanceId {
 		domains = append(domains, initial)
 	}
-	stage := filepath.Join(c.EvidenceWork, "executor-objects")
-	if err = os.MkdirAll(stage, 0700); err != nil {
+	approved, _ := image.AcceptedRoute()
+	dispatcher, _ := image.RefundDispatchers()
+	client, err := ethclient.DialContext(ctx, route.Execution)
+	if err != nil {
 		return err
 	}
+	defer client.Close()
+	bundle := demandBundle{
+		notification: d, accepted: post, route: route, approved: approved, dispatcher: dispatcher.Proxy.Account, client: client,
+	}
 	for _, domain := range domains {
-		if err := stageEpochs(ctx, c, index, ledger, d, domain, domain.OutboxInstanceId == active.OutboxInstanceId, stage); err != nil {
+		if err := stageEpochs(ctx, c, index, ledger, &bundle, domain, domain.OutboxInstanceId == active.OutboxInstanceId); err != nil {
 			return err
 		}
 	}
+	return nil
+}
+
+type demandBundle struct {
+	notification readyEvidence
+	accepted     checkpoint.VerifiedAccepted
+	route        publicationRoute
+	approved     checkpoint.AcceptedRoute
+	dispatcher   common.Address
+	client       *ethclient.Client
+
+	l1         contractView
+	auth       publication.Authentication
+	record     []byte
+	outbox     common.Address
+	outboxCode common.Hash
+}
+
+func (b *demandBundle) prepare(ctx context.Context, work string) error {
+	if b.record != nil {
+		return nil
+	}
+	header, err := b.client.HeaderByNumber(ctx, nil)
+	if err != nil {
+		return err
+	}
+	b.l1 = contractView{b.client.Client(), header.Hash()}
+	d := b.notification
+	height := common.LeftPadBytes(binary.BigEndian.AppendUint64(nil, d.Height), common.HashLength)
+	raw, err := b.l1.call(ctx, b.approved.Address, "readAcceptedRecord(uint64)", height)
+	if err != nil {
+		return err
+	}
+	record := b.accepted.RecordABI(b.approved.SettlementProfile)
+	if !bytes.Equal(raw, append(bytes.Clone(record), d.AcceptedID[:]...)) {
+		return errors.New("live settlement record differs from authenticated Accepted")
+	}
+	result, err := jsonfile.Read[struct{ PublicValues, Proof hexutil.Bytes }](filepath.Join(work, "accepted-finality", d.AcceptedID.Hex()+"."+d.Checkpoint.Hex()+".result.json"))
+	if err != nil {
+		return err
+	}
+	b.auth = publication.Authentication{Height: d.Height, Accepted: d.AcceptedID, Checkpoint: d.Checkpoint,
+		PublicValues: result.PublicValues, Proof: result.Proof}
+	if err := b.l1.verifyFinality(ctx, b.route.FinalityVerifier, b.approved, b.auth); err != nil {
+		return err
+	}
+	b.record = record
 	return nil
 }
 
@@ -107,35 +171,51 @@ func epochCursor(ledger *pebble.DB, key []byte) (uint64, error) {
 	return next, nil
 }
 
-func stageEpochs(ctx context.Context, c proofConfig, index *indexer.Index, ledger *pebble.DB, d readyEvidence, domain bridge.SourceDomain, active bool, stage string) error {
+func stageEpochs(ctx context.Context, c proofConfig, index *indexer.Index, ledger *pebble.DB, b *demandBundle, domain bridge.SourceDomain, active bool) error {
 	id, err := domain.Hash()
 	if err != nil {
 		return err
 	}
+	d := b.notification
 	key := publication.StagedEpochsKey(id)
 	next, err := epochCursor(ledger, key)
 	if err != nil {
 		return err
 	}
-	for epoch := next; ; epoch++ {
+	last, _, err := index.DomainAt(id, d.Height)
+	if errors.Is(err, pebble.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if active && (last.RootGlobalCount != b.accepted.Outbox.Count || last.Root != b.accepted.Outbox.Root) {
+		return errors.New("indexed epoch tip differs from Accepted Outbox")
+	}
+	stage := filepath.Join(c.EvidenceWork, "executor-objects")
+	for epoch := next; epoch <= last.Epoch; epoch++ {
 		r, _, err := index.EpochAt(id, epoch, d.Height)
-		if errors.Is(err, pebble.ErrNotFound) {
-			break
-		}
 		if err != nil {
 			return err
 		}
-		manifest := filepath.Join(stage, fmt.Sprintf("%s.%s.%s.%d.json", d.AcceptedID, d.Checkpoint, id, epoch))
-		cmd := exec.CommandContext(ctx, "node", "tools/bridge/stage-root.mjs", c.EvidenceWork, d.AcceptedID.Hex(), d.Checkpoint.Hex(), stage, manifest, domain.OutboxInstanceId.Hex(), strconv.FormatUint(epoch, 10), c.RPC, c.ArchiveRPC) // #nosec G204 G702 -- fixed local script, direct argv, typed protocol IDs and operator paths/URLs.
-		cmd.Env = append(os.Environ(), "METIS_EXECUTOR_INBOX="+c.Inbox)
-		cmd.Stderr = os.Stderr
-		if err = cmd.Run(); err != nil {
+		if err := b.prepare(ctx, c.EvidenceWork); err != nil {
 			return err
 		}
-		if r.EpochCount < r.EpochCapacity && active {
+		a := b.auth
+		sealed := epoch < last.Epoch
+		if sealed || !active {
+			a.Opening, err = b.openHistorical(ctx, c, r, last.RootGlobalCount, sealed)
+			if err != nil {
+				return err
+			}
+		}
+		final := sealed || !active || r.EpochCount == r.EpochCapacity
+		if err := a.Stage(r, b.record, stage, c.Inbox, final); err != nil {
+			return err
+		}
+		if !final {
 			break
 		}
-		// The staging producer synchronously committed the exact task to the inbox.
 		if err = ledger.Set(key, binary.BigEndian.AppendUint64(nil, epoch+1), pebble.Sync); err != nil {
 			return err
 		}
@@ -143,15 +223,72 @@ func stageEpochs(ctx context.Context, c proofConfig, index *indexer.Index, ledge
 	return nil
 }
 
-func demandSnapshot(ctx context.Context, c proofConfig, image *genesis.Image, index *indexer.Index, d readyEvidence) (indexer.Snapshot, error) {
-	accepted, err := verifyDemandPostAnchor(c.EvidenceWork, image, d)
+func (b *demandBundle) openHistorical(ctx context.Context, c proofConfig, root bridge.RootIdentity, count uint64, sealed bool) (publication.OutboxOpening, error) {
+	if b.outbox == (common.Address{}) {
+		var err error
+		b.outbox, b.outboxCode, err = b.l1.outbox(ctx, b.dispatcher)
+		if err != nil {
+			return publication.OutboxOpening{}, err
+		}
+	}
+	keys := [2]common.Hash{bridge.OutboxTreeSlot(root.SourceDomain)}
+	keys[1] = bridge.OutboxRootSlot(keys[0], root.Epoch, sealed)
+	at := rpc.BlockNumberOrHashWithHash(b.accepted.ExecutionHash, true)
+	var failures []error
+	for _, endpoint := range []string{c.RPC, c.ArchiveRPC} {
+		if endpoint == "" {
+			continue
+		}
+		opening, err := loadOutboxOpening(ctx, endpoint, b.outbox, keys, at)
+		if err == nil {
+			var opened uint64
+			opened, err = verifyOutboxOpening(b.accepted.ExecutionRoot, b.outbox, b.outboxCode, root, opening)
+			if err == nil && opened == count {
+				return opening, nil
+			}
+			if err == nil {
+				err = errors.New("historical Outbox count differs from indexed history")
+			}
+		}
+		failures = append(failures, err)
+	}
+	return publication.OutboxOpening{}, fmt.Errorf("historical Outbox opening unavailable: %w", errors.Join(append(failures, errors.New("no authenticated source opening"))...))
+}
+
+func loadOutboxOpening(ctx context.Context, endpoint string, outbox common.Address, keys [2]common.Hash, at rpc.BlockNumberOrHash) (publication.OutboxOpening, error) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	el, err := rpc.DialContext(ctx, endpoint)
 	if err != nil {
-		return indexer.Snapshot{}, err
+		return publication.OutboxOpening{}, err
 	}
-	if err = verifyRegisteredID(ctx, io.Discard, c.EvidenceWork, d.Checkpoint, image.SourceAuthority(), 2*time.Minute); err != nil {
-		return indexer.Snapshot{}, err
+	defer el.Close()
+	var proof checkpoint.AccountOpening
+	if err := el.CallContext(ctx, &proof, "eth_getProof", outbox, keys, at); err != nil {
+		return publication.OutboxOpening{}, err
 	}
-	s, err := index.At(d.Height)
+	opening := publication.OutboxOpening{Account: proofBytes(proof.AccountProof)}
+	for _, word := range proof.StorageProof {
+		switch word.Key {
+		case keys[0]:
+			opening.Count = proofBytes(word.Proof)
+		case keys[1]:
+			opening.Root = proofBytes(word.Proof)
+		}
+	}
+	return opening, nil
+}
+
+func proofBytes(nodes []hexutil.Bytes) [][]byte {
+	out := make([][]byte, len(nodes))
+	for i, n := range nodes {
+		out[i] = n
+	}
+	return out
+}
+
+func demandSnapshot(ctx context.Context, c proofConfig, image *genesis.Image, index *indexer.Index, accepted checkpoint.VerifiedAccepted) (indexer.Snapshot, error) {
+	s, err := index.At(accepted.H)
 	if err == nil {
 		return s, s.MatchAccepted(accepted)
 	}

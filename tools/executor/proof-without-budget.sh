@@ -14,6 +14,11 @@ dir=$(mktemp -d "$work/budget-pause.XXXXXX")
 mkdir "$dir/inbox"
 ref=$(jq -er .rootRef "$work/static-history-manifest.json")
 height=$(jq -er .height "$work/static-history.accepted.json")
+# The archived proof can exist before its registry transaction is Beacon-finalized.
+accepted=$(jq -er .acceptedID "$work/static-history.accepted.json")
+evidence=$(jq -er .evidence "$work/static-history-manifest.json")
+checkpoint=0x$(od -An -N32 -v -tx1 "$work/static-stage/v1/finality/$accepted/$evidence.bin" | tr -d '[:space:]')
+go run ./cmd/metis-executor verify-registration --work "$work" --checkpoint "$checkpoint" >/dev/null
 jq -n --slurpfile m "$work/static-history-manifest.json" --arg h "$height" --arg stage "$work/static-stage" \
   '{manifest:$m[0],height:$h,stage:$stage}' > "$dir/inbox/$ref.json"
 sender=$(jq -er .Domain.Sender "$work/executor-config.json")
@@ -21,7 +26,7 @@ nonce=$(cast nonce "$sender" --rpc-url "$rpc")
 jq --arg rpc "$rpc" --arg journal "$dir/nonce" --argjson first "$nonce" \
   '.RPC=$rpc | .Journal=$journal | .Domain.FirstNonce=$first | .Indexed=null' \
   "$work/executor-config.json" > "$dir/account.json"
-jq '.MaxNetworkFeeWei=0 | .Indexed=false | .Tasks=[]' "$work/executor-permission.json" > "$dir/permission.json"
+jq '.MaxNetworkFeeWei=0 | .Indexed=false | .Tasks=[] | .Expires=(now + 900 | todateiso8601)' "$work/executor-permission.json" > "$dir/permission.json"
 jq --arg db "$dir/index" --arg inbox "$dir/inbox" --arg rpc "$rpc" --arg a "$M7_ORIGIN" --arg b "$M7_MIRROR" \
   --arg cfg "$dir/account.json" --arg permit "$dir/permission.json" \
   '.Proof.Database=$db | .Proof.Inbox=$inbox | .Proof.RPC=$rpc | .Proof.Stores.Endpoints=[$a,$b]

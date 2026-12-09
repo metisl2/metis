@@ -22,6 +22,12 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
+type testRPCRequest struct {
+	ID     json.RawMessage
+	Method string
+	Params []json.RawMessage
+}
+
 type testL1Pair struct {
 	mu         sync.Mutex
 	chain      []*types.Header
@@ -34,6 +40,7 @@ type testL1Pair struct {
 	logs       []types.Log
 	onGenesis  func()
 	callResult common.Hash
+	rpcReply   func(testRPCRequest) (any, bool)
 }
 
 func (p *testL1Pair) endpoints(t *testing.T) (l1source.Reference, *ethclient.Client) {
@@ -59,48 +66,52 @@ func (p *testL1Pair) endpoints(t *testing.T) (l1source.Reference, *ethclient.Cli
 			message := map[string]any{"slot": slot(), "body": body}
 			result = map[string]any{"version": p.version, "execution_optimistic": p.optimistic, "data": map[string]any{"message": message}}
 		default:
-			var req struct {
-				ID     json.RawMessage
-				Method string
-				Params []json.RawMessage
-			}
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Params) == 0 {
+			var req testRPCRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				http.Error(w, "malformed test request", http.StatusBadRequest)
 				return
 			}
-			var arg string
-			_ = json.Unmarshal(req.Params[0], &arg)
 			var reply any
-			switch req.Method {
-			case "eth_getBlockByNumber":
-				if arg == "safe" {
-					reply = p.chain[len(p.chain)-1]
-				} else if n, err := hexutil.DecodeUint64(arg); err == nil && n < uint64(len(p.chain)) {
-					reply = p.chain[n]
+			var handled bool
+			if p.rpcReply != nil {
+				reply, handled = p.rpcReply(req)
+			}
+			if !handled {
+				var arg string
+				if len(req.Params) > 0 {
+					_ = json.Unmarshal(req.Params[0], &arg)
 				}
-			case "eth_call":
-				reply = p.callResult
-			case "eth_getCode":
-				reply = hexutil.Bytes{}
-			case "eth_getLogs":
-				var window struct{ FromBlock, ToBlock hexutil.Uint64 }
-				if err := json.Unmarshal(req.Params[0], &window); err != nil {
-					http.Error(w, "invalid test log range", http.StatusBadRequest)
-					return
-				}
-				p.filters = append(p.filters, [2]uint64{uint64(window.FromBlock), uint64(window.ToBlock)})
-				events := make([]types.Log, 0)
-				for _, log := range p.logs {
-					if log.BlockNumber >= uint64(window.FromBlock) && log.BlockNumber <= uint64(window.ToBlock) {
-						events = append(events, log)
+				switch req.Method {
+				case "eth_getBlockByNumber":
+					if arg == "safe" {
+						reply = p.chain[len(p.chain)-1]
+					} else if n, err := hexutil.DecodeUint64(arg); err == nil && n < uint64(len(p.chain)) {
+						reply = p.chain[n]
 					}
-				}
-				reply = events
-			case "eth_getBlockByHash":
-				for _, candidate := range append(append([]*types.Header(nil), p.chain...), p.fork) {
-					if candidate != nil && candidate.Hash().Hex() == arg {
-						reply = candidate
-						break
+				case "eth_call":
+					reply = p.callResult
+				case "eth_getCode":
+					reply = hexutil.Bytes{}
+				case "eth_getLogs":
+					var window struct{ FromBlock, ToBlock hexutil.Uint64 }
+					if err := json.Unmarshal(req.Params[0], &window); err != nil {
+						http.Error(w, "invalid test log range", http.StatusBadRequest)
+						return
+					}
+					p.filters = append(p.filters, [2]uint64{uint64(window.FromBlock), uint64(window.ToBlock)})
+					events := make([]types.Log, 0)
+					for _, log := range p.logs {
+						if log.BlockNumber >= uint64(window.FromBlock) && log.BlockNumber <= uint64(window.ToBlock) {
+							events = append(events, log)
+						}
+					}
+					reply = events
+				case "eth_getBlockByHash":
+					for _, candidate := range append(append([]*types.Header(nil), p.chain...), p.fork) {
+						if candidate != nil && candidate.Hash().Hex() == arg {
+							reply = candidate
+							break
+						}
 					}
 				}
 			}

@@ -10,7 +10,7 @@ The node and Executor CLIs use Cobra. Run `go run ./cmd/metis-node --help` to li
 make bootstrap && make check
 ```
 
-Bootstrap needs network access to update Rust stable, including rustfmt and Clippy, install the latest golangci-lint with the current Go toolchain, and restore project dependencies from the lockfiles. The JavaScript and Devnet jobs select pnpm and Node.js from the root `package.json`. CI resolves the latest stable Go, Rust, and Foundry releases. Replay uses the latest stable Node.js. System contracts use Solidity 0.8.39, the Amsterdam EVM and the via-IR compiler pipeline. The default optimizer uses 200 runs. Both bridge dispatchers and their deployment scripts use one run.
+Bootstrap needs network access to update Rust stable, including rustfmt and Clippy, install the latest golangci-lint with the current Go toolchain, and restore project dependencies from the lockfiles. The JavaScript and Devnet jobs select pnpm and Node.js from the root `package.json`. CI resolves the latest stable Go, Rust, and Foundry releases. The development DA audit tools use the latest stable Node.js. System contracts use Solidity 0.8.39, the Amsterdam EVM and the via-IR compiler pipeline. The default optimizer uses 200 runs. Both bridge dispatchers and their deployment scripts use one run.
 
 Run `pnpm install --frozen-lockfile` from the repository root to restore dependencies. The TypeScript SDK, browser bridge, devnet integration tests, repository tools, and test vector scripts each declare their own dependencies and share the root lockfile.
 
@@ -82,9 +82,9 @@ docker run --rm metis-node:local version
 bash tools/docker/check.sh metis-node metis-node:local
 ```
 
-The Go binaries are built with CGO and Git metadata. The node reports the Go module version and full Git commit, with `+dirty` on builds from modified sources. The node image uses distroless Debian 13. All images run as UID 10001. Keep persistent data in a named volume mounted at `/data`, or grant that UID write access to the data bind mount. Provide the approved network directory, deployment configuration, and any required credentials at runtime. The images include the matching contract artifacts under `/opt/metis/contracts/out`.
+The Go binaries are built with CGO and Git metadata. The node reports the Go module version and full Git commit, with `+dirty` on builds from modified sources. The images use distroless Debian 13. All images run as UID 10001. Keep persistent data in a named volume mounted at `/data`, or grant that UID write access to the data bind mount. Provide the approved network directory, deployment configuration, and any required credentials at runtime. The images include the matching contract artifacts under `/opt/metis/contracts/out`.
 
-Submitter, Replay, and Executor images include `metis-replay` and set `METIS_REPLAY_BIN` for their bundled tools. These tools use the `l1-history checkpoint` subcommand for offline proof operations.
+Submitter, Replay, and Executor run directly from their respective Go binaries. Use the Replay image for `l1-history checkpoint` offline operations. Run the independent T21 registration, deployment, and DA audit tools from the development workspace.
 
 Check builds each target for `linux/amd64` and tests it on the runner's Docker engine. The separate [Publish Docker images workflow](../.github/workflows/docker.yml) runs on Git tag pushes and manual dispatch. It tests the published digests on native `linux/amd64` and `linux/arm64` runners before assigning image tags. The two workflows use independent BuildKit cache scopes per image and architecture.
 

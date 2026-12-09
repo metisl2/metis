@@ -37,16 +37,16 @@ func Publish(ctx context.Context, index *indexer.Index, height uint64, stage str
 	if err != nil {
 		return err
 	}
-	refKey := fmt.Sprintf("v1/rootrefs/%s.bin", m.RootRef)
+	refKey := fmt.Sprintf(rootRefObjectPath, m.RootRef)
 	ref := objects[refKey]
 	delete(objects, refKey)
-	evidence := objects[fmt.Sprintf("v1/root-evidence/%s/%s.bin", m.RootIdentity, m.Evidence)]
+	evidence := objects[fmt.Sprintf(evidenceObjectPath, m.RootIdentity, m.Evidence)]
 	accepted := common.Hash(evidence[32:64])
 	frozen := FrozenEvidence{
 		Manifest: m, Snapshot: s, Accepted: accepted, Evidence: evidence,
-		Root:     objects[fmt.Sprintf("v1/roots/%s/root.bin", m.RootIdentity)],
-		Record:   objects[fmt.Sprintf("v1/accepted/%s/record.bin", accepted)],
-		Finality: objects[fmt.Sprintf("v1/finality/%s/%s.bin", accepted, m.Evidence)],
+		Root:     objects[fmt.Sprintf(rootObjectPath, m.RootIdentity)],
+		Record:   objects[fmt.Sprintf(acceptedObjectPath, accepted)],
+		Finality: objects[fmt.Sprintf(finalityObjectPath, accepted, m.Evidence)],
 	}
 	if historicalOnly, err := frozen.authorize(ctx, ref, ledger, stores, check); err != nil && !historicalOnly {
 		return err
@@ -86,14 +86,14 @@ func checkBundle(index *indexer.Index, s indexer.Snapshot, height uint64, stage 
 		return data, err
 	}
 	id := m.RootIdentity
-	ref, err := read(fmt.Sprintf("v1/rootrefs/%s.bin", m.RootRef))
+	ref, err := read(fmt.Sprintf(rootRefObjectPath, m.RootRef))
 	if err != nil {
 		return nil, r, err
 	}
-	if len(ref) != 96 || tagged("ROOT_REF", ref) != m.RootRef || !bytes.Equal(ref, bytes.Join([][]byte{id[:], m.Profile[:], m.Evidence[:]}, nil)) {
+	if len(ref) != 96 || tagged("ROOT_REF", ref) != m.RootRef || !bytes.Equal(ref, m.refBytes()) {
 		return nil, r, errors.New("invalid staged RootRef")
 	}
-	root, err := read(fmt.Sprintf("v1/roots/%s/root.bin", id))
+	root, err := read(fmt.Sprintf(rootObjectPath, id))
 	if err != nil {
 		return nil, r, err
 	}
@@ -116,7 +116,7 @@ func checkBundle(index *indexer.Index, s indexer.Snapshot, height uint64, stage 
 	if r.CommitmentVersion != 1 || !s.Checkpoint.Present || m.Tree != tree || m.Profile != imt.TileProfileID || m.Epoch != r.Epoch || m.Count != r.EpochCount || m.Count == 0 || id != rootID {
 		return nil, r, errors.New("manifest differs from installed Outbox root")
 	}
-	evidence, err := read(fmt.Sprintf("v1/root-evidence/%s/%s.bin", id, m.Evidence))
+	evidence, err := read(fmt.Sprintf(evidenceObjectPath, id, m.Evidence))
 	if err != nil {
 		return nil, r, err
 	}
@@ -207,11 +207,11 @@ func (c publicationCursor) set(key string, n uint64) error {
 
 func checkAccepted(s indexer.Snapshot, evidenceID common.Hash, evidence []byte, read func(string) ([]byte, error)) error {
 	accepted := common.Hash(evidence[32:64])
-	finality, err := read(fmt.Sprintf("v1/finality/%s/%s.bin", accepted, evidenceID))
+	finality, err := read(fmt.Sprintf(finalityObjectPath, accepted, evidenceID))
 	if err != nil {
 		return err
 	}
-	record, err := read(fmt.Sprintf("v1/accepted/%s/record.bin", accepted))
+	record, err := read(fmt.Sprintf(acceptedObjectPath, accepted))
 	if err != nil {
 		return err
 	}

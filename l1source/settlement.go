@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"strings"
 
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient"
@@ -81,10 +82,16 @@ func (r Reference) SettlementHead(ctx context.Context, el *ethclient.Client, aut
 		return nil, fmt.Errorf("%w: missing Beacon execution block", ErrReferencePending)
 	}
 	header, err := referenceHeader(ctx, el, hash)
+	if errors.Is(err, ethereum.NotFound) {
+		return nil, fmt.Errorf("%w: settlement execution block unavailable", ErrReferencePending)
+	}
 	if err != nil {
 		return nil, err
 	}
 	canonical, err := referenceHeaderAt(ctx, el, header.Number.Uint64())
+	if errors.Is(err, ethereum.NotFound) {
+		return nil, fmt.Errorf("%w: settlement execution height unavailable", ErrReferencePending)
+	}
 	if err != nil {
 		return nil, err
 	}

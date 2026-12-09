@@ -5,12 +5,7 @@ target=$1
 image=$2
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 network=(--mount "type=bind,src=$root/spec/genesis,dst=/network,readonly")
-if [[ $target == metis-node ]]; then
-  [[ $(docker image inspect --format '{{.Config.User}}' "$image") == 10001:10001 ]]
-else
-  uid=$(docker run --rm --network none --entrypoint id "$image" -u)
-  [[ $uid =~ ^[1-9][0-9]*$ ]]
-fi
+[[ $(docker image inspect --format '{{.Config.User}}' "$image") == 10001:10001 ]]
 
 volume=
 container=
@@ -47,6 +42,30 @@ stop_container() {
   container=
 }
 
+if [[ $target != metis-node ]]; then
+  scratch=$(mktemp -d)
+  container=$(docker create "$image")
+  docker export "$container" | tar -tf - > "$scratch/files"
+  awk -F/ -v executable="$target" '
+    $1 == "usr" && $2 == "local" && $3 == "bin" && NF == 4 && $4 != "" {
+      if ($4 != executable) {print "Unexpected executable: " $0; bad = 1}
+      else binary = 1
+    }
+    /(^|\/)(node|nodejs|npm|pnpm|node_modules)(\/|$)|^opt\/metis\/(tools|sdk)\// {
+      print "Unexpected runtime dependency: " $0; bad = 1
+    }
+    /^etc\/ssl\/certs\/ca-certificates.crt$/ {ca = 1}
+    /^opt\/metis\/contracts\/out\// {abi = 1}
+    /^data\/$/ {data = 1}
+    /^home\/metis\/$/ {home = 1}
+    END {
+      if (!(binary && ca && abi && data && home)) print "Image is missing its executable, CA certificates, contract artifacts, /data, or /home/metis"
+      exit (bad || !(binary && ca && abi && data && home))
+    }' "$scratch/files"
+  docker rm "$container" >/dev/null
+  container=
+fi
+
 case "$target" in
   metis-node)
     revision=$(git -C "$root" rev-parse HEAD)
@@ -80,85 +99,73 @@ case "$target" in
   metis-submitter)
     volume=$(docker volume create)
     data=(--mount "type=volume,src=$volume,dst=/data")
-    scratch=$(mktemp -d)
     route=$scratch/route.json
     jq '{Network: .Instance, Instance: .Instance}' "$root/spec/genesis/manifest.json" > "$route"
     chmod a+r "$route"
     for command in follow serve; do
-      flags=(--archive /data/prepared --listen 127.0.0.1:8080)
+      flags=(--archive /data/prepared --listen 0.0.0.0:8080)
       if [[ $command == follow ]]; then
         flags+=(--node http://127.0.0.1:1 --route /route.json --network /network)
       fi
-      container=$(docker run -d --network none "${network[@]}" "${data[@]}" \
+      container=$(docker run -d --publish 127.0.0.1::8080 "${network[@]}" "${data[@]}" \
         --mount "type=bind,src=$route,dst=/route.json,readonly" "$image" \
         "$command" "${flags[@]}")
-      await_container node --input-type=module -e '
-        const response = await fetch("http://127.0.0.1:8080/batches");
-        if (!response.ok || (await response.json()).IDs?.length !== 0) process.exit(1);
-      ' >/dev/null
+      url="http://$(docker port "$container" 8080/tcp)/batches"
+      deadline=$((SECONDS + 30))
+      until result=$(curl -fsS --max-time 2 "$url" 2>/dev/null); do
+        [[ $(docker inspect --format '{{.State.Running}}' "$container") == true ]]
+        (( SECONDS < deadline ))
+        sleep 0.2
+      done
+      jq -e 'has("IDs") and (.IDs | length == 0)' <<< "$result" >/dev/null
       stop_container
     done
-    docker run --rm --network none --entrypoint node "$image" --input-type=module -e '
-      import assert from "node:assert/strict";
-      import { execFileSync } from "node:child_process";
-      import { requestAcceptedFinalityEvidence } from "./tools/da/accepted.mjs";
-      import { goCommand } from "./tools/go-command.mjs";
-      assert.equal(typeof requestAcceptedFinalityEvidence, "function");
-      assert.match(execFileSync(...goCommand(process.env.METIS_REPLAY_BIN, "./cmd/metis-replay", [
-        "import", "--help",
-      ]), { encoding: "utf8" }), /metis-replay import/);
-      await assert.rejects(import("./tools/da/derive.mjs"), /usage: derive\.mjs/);
-    '
     ;;
   metis-replay)
-    for command in da files l1-history import; do
+    for command in da da-safe files l1-history import; do
       docker run --rm --network none "$image" "$command" --help >/dev/null
     done
+    vector=$root/spec/testvectors/checkpoint-history/window
+    cpflags=(--id "$(jq -er .historicalID "$vector/result.json")" --gloas-epoch 6 \
+      --registration /vector/historical-registration.json)
+    replay=(docker run --rm --network none --mount "type=bind,src=$vector,dst=/vector,readonly" "$image" l1-history checkpoint)
+    result=$("${replay[@]}" verify "${cpflags[@]}" /vector/historical-opening.json)
+    [[ $result == "$(jq -er .anchor "$vector/result.json")" ]]
+    printf '%s\n' "$result"
+    code=0
+    result=$("${replay[@]}" verify-accepted "${cpflags[@]}" /missing-route.json "${cpflags[1]}" /vector/historical-opening.json 2>&1) || code=$?
+    [[ $code == 1 && $result == *"open /missing-route.json: no such file"* ]]
     ;;
   metis-executor)
     docker run --rm --network none "$image" serve --help >/dev/null
-    docker run --rm --network none --entrypoint node "$image" --input-type=module -e '
-      import assert from "node:assert/strict";
-      await assert.rejects(import("./tools/bridge/stage-root.mjs"), /usage: stage-root\.mjs/);
-      process.argv[2] = "/missing-route.json";
-      await assert.rejects(import("./tools/bridge/check-frozen-route.mjs"), {
-        code: "ENOENT", path: "/missing-route.json",
-      });
-    '
+    vector=$root/spec/testvectors/checkpoint-history/window
+    code=0
+    result=$(docker run --rm --network none --mount "type=bind,src=$vector,dst=/vector,readonly" "$image" \
+      verify-registration --work /vector --checkpoint "$(jq -er .historicalID "$vector/result.json")" 2>&1) || code=$?
+    [[ $code == 1 && $result == *"open /vector/route.json: no such file"* ]]
+    volume=$(docker volume create)
+    data=(--mount "type=volume,src=$volume,dst=/data")
+    cat > "$scratch/service.json" <<'EOF'
+{"Proof":{"Database":"/data/index","Inbox":"/data/inbox","StatusFile":"/data/status.json",
+  "Network":"/network","Contracts":"contracts/out","RPC":"http://127.0.0.1:1",
+  "Stores":{"Region":"us-east-1","Buckets":["smoke-origin","smoke-mirror"]}}}
+EOF
+    container=$(docker run -d --network none -e AWS_EC2_METADATA_DISABLED=true "${network[@]}" "${data[@]}" \
+      --mount "type=bind,src=$scratch/service.json,dst=/service.json,readonly" "$image" \
+      serve --config /service.json --interval 1m)
+    deadline=$((SECONDS + 30))
+    until docker cp "$container:/data/status.json" "$scratch/status.json" >/dev/null 2>&1; do
+      [[ $(docker inspect --format '{{.State.Running}}' "$container") == true ]]
+      (( SECONDS < deadline ))
+      sleep 0.2
+    done
+    jq -e '.lastError | contains("connection refused")' "$scratch/status.json" >/dev/null
+    stop_container
     ;;
   *)
     echo "Unknown image target: $target" >&2
     exit 1
     ;;
 esac
-
-if [[ $target != metis-node ]]; then
-  vector=$root/spec/testvectors/checkpoint-history/window
-  result=$(docker run --rm --network none --entrypoint node \
-    --mount "type=bind,src=$vector,dst=/vector,readonly" "$image" --input-type=module -e '
-      import assert from "node:assert/strict";
-      import { execFileSync, spawnSync } from "node:child_process";
-      import { checkpointRecoveryCommand, goCommand } from "./tools/go-command.mjs";
-      assert.ok(process.env.METIS_REPLAY_BIN);
-      const [checkpoint, ...flags] = process.argv.slice(1);
-      const opening = "/vector/historical-opening.json";
-      process.stdout.write(execFileSync(...checkpointRecoveryCommand(["verify", "--id", checkpoint, ...flags, opening])));
-      const accepted = spawnSync(...checkpointRecoveryCommand([
-        "verify-accepted", "--id", checkpoint, ...flags, "/missing-route.json", checkpoint, opening,
-      ]), { encoding: "utf8" });
-      assert.equal(accepted.status, 1, accepted.stderr);
-      assert.match(accepted.stderr, /open \/missing-route\.json: no such file/);
-      if (process.env.METIS_EXECUTOR_BIN) {
-        const registration = spawnSync(...goCommand(process.env.METIS_EXECUTOR_BIN, "./cmd/metis-executor", [
-          "verify-registration", "--work", "/vector", "--checkpoint", checkpoint,
-        ]), { encoding: "utf8" });
-        assert.equal(registration.status, 1, registration.stderr);
-        assert.match(registration.stderr, /open \/vector\/route\.json: no such file/);
-      }
-    ' "$(jq -er .historicalID "$vector/result.json")" --gloas-epoch 6 \
-    --registration /vector/historical-registration.json)
-  [[ $result == "$(jq -er .anchor "$vector/result.json")" ]]
-  printf '%s\n' "$result"
-fi
 
 echo "$target container checks passed"

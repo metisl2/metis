@@ -35,7 +35,9 @@ docker run -d --name metis-submitter --network container:metis-node --stop-timeo
   follow --node "$NODE_ADMIN" --route /route.json --network /network --archive /data/prepared
 ```
 
-Run a Publisher with `publish` as its container command. With the Builder configuration above, use `--network container:metis-node` and pass `--route /route.json --network /network --prepared http://127.0.0.1:8080` to `publish`. Mount the publication key read-only and put the journal on a persistent volume. Use the `metis-replay` image for offline recovery. The Accepted evidence utility remains available through `--entrypoint node` and `tools/da/accepted.mjs`. Mount the S3 configuration and pass `--archive-config` to the Submitter and Replay. Use container paths for all mounted inputs and output directories. [Local image builds](../development.md#docker-images)
+The image runs the Go Submitter directly. The Builder and Publisher read settlement at the canonical execution hash selected by the configured Ethereum CL/EL pair.
+
+Run a Publisher with `publish` as its container command. With the Builder configuration above, use `--network container:metis-node` and pass `--route /route.json --network /network --prepared http://127.0.0.1:8080` to `publish`. Mount the publication key read-only and put the journal on a persistent volume. Use the `metis-replay` image for offline recovery. Run the Accepted evidence utility from the development workspace with `node tools/da/accepted.mjs`. Mount the S3 configuration and pass `--archive-config` to the Submitter and Replay. Use container paths for all mounted inputs and output directories. [Local image builds](../development.md#docker-images)
 
 ## Settlement observation
 

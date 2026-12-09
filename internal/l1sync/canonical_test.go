@@ -1,0 +1,177 @@
+package l1sync
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"math/big"
+	"strings"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/rpc"
+
+	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/protocol"
+)
+
+func TestCanonicalSettlement(t *testing.T) {
+	vector, err := jsonfile.Read[struct {
+		PublicValues hexutil.Bytes
+		AcceptedID   common.Hash
+	}]("../../spec/testvectors/da/accepted-range.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// SettlementPublicValues provides the network, route, BatchID and parent/post anchors.
+	var facts [27]common.Hash
+	for i := range facts {
+		facts[i] = common.Hash(vector.PublicValues[i*32 : (i+1)*32])
+	}
+	parent, post := facts[7:17], facts[17:]
+	head := func(anchor []common.Hash) protocol.Head {
+		return protocol.Head{H: anchor[0].Big().Uint64(), E: anchor[3].Big().Uint64(),
+			BlockID: anchor[1], ConsensusRoot: anchor[2], ExecutionHash: anchor[4], ExecutionRoot: anchor[5]}
+	}
+	encode := func(words ...common.Hash) hexutil.Bytes {
+		raw := make([]byte, 0, len(words)*common.HashLength)
+		for _, word := range words {
+			raw = append(raw, word[:]...)
+		}
+		return raw
+	}
+	r := route{}
+	r.Network, r.Instance, r.SettlementProfile = facts[0], facts[1], facts[2]
+	r.Address, r.Implementation = common.Address{1}, common.Address{2}
+	proxy, impl := hexutil.Bytes{5}, hexutil.Bytes{7}
+	r.ProxyCodeHash, r.ImplementationCodeHash = crypto.Keccak256Hash(proxy), crypto.Keccak256Hash(impl)
+	g := &types.Header{Number: big.NewInt(0), Difficulty: new(big.Int)}
+	h := &types.Header{Number: big.NewInt(1), Difficulty: new(big.Int), ParentHash: g.Hash()}
+	replacement := types.CopyHeader(h)
+	replacement.Extra = []byte{8}
+	r.GenesisHash = g.Hash()
+	const chainID = 754157
+	auth := l1source.Authority{Genesis: g.Hash(), GloasEpoch: 2, Preset: l1source.Minimal, Chain: &params.ChainConfig{ChainID: big.NewInt(chainID)}}
+	auth.BeaconGenesis.Time, auth.BeaconGenesis.Validators = 10, common.Hash{42}
+	for _, c := range []struct {
+		name, fork, missingMethod                          string
+		genesis, reorg, wrongChain, wrongCode, wrongRecord bool
+		deploymentPending                                  bool
+		wantError                                          string
+	}{
+		{name: "Genesis", fork: "fulu", genesis: true},
+		{name: "Fulu Accepted", fork: "fulu"},
+		{name: "Gloas parent Accepted", fork: "gloas"},
+		{name: "reorg after last call", fork: "gloas", reorg: true, wantError: "reorganized"},
+		{name: "execution hash temporarily missing", fork: "fulu", missingMethod: "eth_getBlockByHash", wantError: "execution block unavailable"},
+		{name: "execution height temporarily missing", fork: "gloas", missingMethod: "eth_getBlockByNumber", wantError: "execution height unavailable"},
+		{name: "deployment not yet visible", fork: "gloas", deploymentPending: true, wantError: "settlement deployment is ahead"},
+		{name: "wrong chain", fork: "fulu", wrongChain: true, wantError: "chain ID"},
+		{name: "wrong implementation", fork: "fulu", wrongCode: true, wantError: "route code"},
+		{name: "wrong AcceptedID", fork: "fulu", wrongRecord: true, wantError: "identity mismatch"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := r
+			if c.deploymentPending {
+				r.FromBlock = 2
+			}
+			slot := uint64(1)
+			if c.fork == "gloas" {
+				slot = 17
+			}
+			p := testL1Pair{chain: []*types.Header{g, h}, fork: replacement, version: c.fork, beaconHash: h.Hash(), beaconSlot: slot}
+			required := rpc.BlockNumberOrHashWithHash(h.Hash(), true)
+			p.rpcReply = func(req testRPCRequest) (any, bool) {
+				param := 1
+				if req.Method == c.missingMethod && (req.Method == "eth_getBlockByHash" || string(req.Params[0]) == `"0x1"`) {
+					return nil, true
+				}
+				switch req.Method {
+				case "eth_chainId":
+					if c.wrongChain {
+						return "0x1", true
+					}
+					return hexutil.EncodeUint64(chainID), true
+				case "eth_getStorageAt":
+					param = 2
+				case "eth_getCode", "eth_call":
+				default:
+					return nil, false
+				}
+				var at rpc.BlockNumberOrHash
+				if err := json.Unmarshal(req.Params[param], &at); err != nil || at.BlockHash == nil || *at.BlockHash != *required.BlockHash || !at.RequireCanonical {
+					t.Errorf("%s not pinned to the actual canonical execution block: %s (%v)", req.Method, req.Params[param], err)
+				}
+				switch req.Method {
+				case "eth_getCode":
+					if c.deploymentPending {
+						return hexutil.Bytes{}, true
+					}
+					var addr common.Address
+					_ = json.Unmarshal(req.Params[0], &addr)
+					if addr == r.Address {
+						return proxy, true
+					}
+					if c.wrongCode {
+						return proxy, true
+					}
+					return impl, true
+				case "eth_getStorageAt":
+					return encode(common.BytesToHash(r.Implementation[:])), true
+				}
+				var input struct{ Data hexutil.Bytes }
+				_ = json.Unmarshal(req.Params[0], &input)
+				matches := func(signature string) bool {
+					return bytes.HasPrefix(input.Data, crypto.Keccak256([]byte(signature))[:4])
+				}
+				switch {
+				case matches("network()"):
+					return encode(r.Network), true
+				case matches("settlementInstance()"):
+					return encode(r.Instance), true
+				case matches("settlementProfile()"):
+					return encode(r.SettlementProfile), true
+				case matches("genesisAnchor()"):
+					return encode(parent[1], parent[2], parent[4], parent[5]), true
+				case matches("latestAcceptedHeight()"):
+					if c.genesis {
+						return encode(common.Hash{}), true
+					}
+					return encode(post[0]), true
+				case matches("readAcceptedRecord(uint64)"):
+					if c.reorg {
+						p.chain[1] = replacement
+					}
+					id := vector.AcceptedID
+					if c.wrongRecord {
+						id[0] ^= 1
+					}
+					return encode(append(append([]common.Hash{facts[3], facts[2]}, post...), id)...), true
+				}
+				t.Errorf("unexpected settlement call %x", input.Data)
+				return nil, true
+			}
+			ref, _ := p.endpoints(t)
+			got, err := readCanonicalSettlement(t.Context(), r, ref, auth, head(parent))
+			if c.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), c.wantError) ||
+					((c.reorg || c.missingMethod != "" || c.deploymentPending) && !errors.Is(err, l1source.ErrReferencePending)) {
+					t.Fatalf("expected %q, got %v", c.wantError, err)
+				}
+				return
+			}
+			want := head(post)
+			if c.genesis {
+				want = head(parent)
+			}
+			if err != nil || got.Head != want {
+				t.Fatalf("canonical anchor = %+v, %v; want %+v", got.Head, err, want)
+			}
+		})
+	}
+}

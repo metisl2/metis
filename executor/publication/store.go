@@ -85,6 +85,14 @@ func (s Store) Immutable(ctx context.Context, key string, data []byte) error {
 	return nil
 }
 
+const (
+	rootObjectPath     = "v1/roots/%s/root.bin"
+	rootRefObjectPath  = "v1/rootrefs/%s.bin"
+	evidenceObjectPath = "v1/root-evidence/%s/%s.bin"
+	finalityObjectPath = "v1/finality/%s/%s.bin"
+	acceptedObjectPath = "v1/accepted/%s/record.bin"
+)
+
 type Manifest struct {
 	Tree         common.Hash `json:"tree"`
 	Epoch        uint64      `json:"epoch,string"`
@@ -93,6 +101,10 @@ type Manifest struct {
 	RootIdentity common.Hash `json:"rootIdentity"`
 	Evidence     common.Hash `json:"evidence"`
 	RootRef      common.Hash `json:"rootRef"`
+}
+
+func (m Manifest) refBytes() []byte {
+	return bytes.Join([][]byte{m.RootIdentity[:], m.Profile[:], m.Evidence[:]}, nil)
 }
 
 type catalogHead struct {

@@ -221,14 +221,28 @@ func VerifyAcceptedRecord(route AcceptedRoute, h uint64, id common.Hash, record 
 	return result, nil
 }
 
-// CheckID authenticates the ABI event's decoded record against its AcceptedID.
-func (v VerifiedAccepted) CheckID(route AcceptedRoute, id common.Hash) error {
-	words := [12]common.Hash{v.BatchID, route.SettlementProfile, word(v.H), v.BlockID, v.ConsensusRoot,
+// RecordABI returns the canonical AcceptedRecord tuple (without its ID).
+func (v VerifiedAccepted) RecordABI(profile common.Hash) []byte {
+	words := v.recordWords(profile)
+	raw := make([]byte, 0, len(words)*common.HashLength)
+	for _, w := range words {
+		raw = append(raw, w[:]...)
+	}
+	return raw
+}
+
+func (v VerifiedAccepted) recordWords(profile common.Hash) [12]common.Hash {
+	words := [12]common.Hash{v.BatchID, profile, word(v.H), v.BlockID, v.ConsensusRoot,
 		word(v.E), v.ExecutionHash, v.ExecutionRoot, {}, v.Outbox.Identity, v.Outbox.Root, word(v.Outbox.Count)}
 	if v.Outbox.Present {
 		words[8] = word(1)
 	}
-	_, err := VerifyAcceptedRecord(route, v.H, id, words)
+	return words
+}
+
+// CheckID authenticates the ABI event's decoded record against its AcceptedID.
+func (v VerifiedAccepted) CheckID(route AcceptedRoute, id common.Hash) error {
+	_, err := VerifyAcceptedRecord(route, v.H, id, v.recordWords(route.SettlementProfile))
 	return err
 }
 

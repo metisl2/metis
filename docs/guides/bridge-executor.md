@@ -71,6 +71,8 @@ docker run -d --name metis-executor \
   serve --config /config/service.json
 ```
 
+For automatic publication, point `Proof.EvidenceWork` at the shared writable evidence directory under `/data`. Run the independent T21 producer against that directory. The Executor verifies its notifications and stages RootRef jobs in `Proof.Inbox`.
+
 When using a shared AWS profile, mount its files read-only and make them readable by the container user. Set `AWS_PROFILE` and point `AWS_CONFIG_FILE` and `AWS_SHARED_CREDENTIALS_FILE` to the mounted files inside the container. [Local image builds](../development.md#docker-images)
 
 ## Recover an E→M Reserve Incident
