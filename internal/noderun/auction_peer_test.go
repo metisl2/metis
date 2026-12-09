@@ -129,7 +129,13 @@ func TestAuctionPeer(t *testing.T) {
 			if err != nil {
 				return nil, err
 			}
-			input = bytes.Repeat([]byte{0xff}, int(r.Open.MaxCandidateBytes))
+			// Exercise malformed Candidate bytes inside a valid delivery envelope.
+			input, err = protocol.MarshalSSZ(&protocol.CandidateDelivery{
+				OriginalInput: bytes.Repeat([]byte{0xff}, int(r.Open.MaxCandidateBytes)),
+			})
+			if err != nil {
+				return nil, err
+			}
 		} else {
 			var err error
 			input, err = s.receiveSelection(ctx, id, route, pkt)

@@ -77,7 +77,7 @@ try {
     if (h !== 5) mark("release", h);
     await waitFor(
       async () => (await read("full", "/head")).H === h,
-      "installed recovered decision",
+      "installed recovered decision at H" + h,
     );
     const status = await read("full", "/public");
     assert.equal(status.Recovery.Height, h);
