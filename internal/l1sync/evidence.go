@@ -32,7 +32,20 @@ type BatchPublication struct {
 	BlobVersionedHashes []common.Hash
 	Accepted            checkpoint.VerifiedAccepted
 	ID                  common.Hash
+	BeaconBlobs         [][]BeaconBlobLocation `json:"-"`
 	finalized           bool
+}
+
+// BeaconBlobLocation identifies an authenticated transaction Blob by its
+// execution payload timestamp and its index in the block's Blob list.
+type BeaconBlobLocation struct {
+	Timestamp uint64
+	Index     int
+}
+
+type publicationCarrier struct {
+	Hashes   []common.Hash
+	Location BeaconBlobLocation
 }
 
 // Finalized reports whether the complete finalized publication check succeeded.
@@ -79,7 +92,7 @@ func settlementABI() (abi.ABI, error) {
 	return abi.JSON(bytes.NewReader(artifact.ABI))
 }
 
-func acceptedRange(event abi.Event, log types.Log) (start, end uint64, parent, post publicationAnchor, publications []common.Hash, err error) {
+func acceptedRange(event abi.Event, log types.Log) (start, end uint64, parent, post publicationAnchor, err error) {
 	if len(log.Topics) != 3 || log.Topics[0] != event.ID {
 		err = errors.New("invalid RangeAccepted topics")
 		return
@@ -91,7 +104,6 @@ func acceptedRange(event abi.Event, log types.Log) (start, end uint64, parent, p
 	start, end = args[0].(uint64), args[1].(uint64)
 	parent = *abi.ConvertType(args[2], new(publicationAnchor)).(*publicationAnchor)
 	post = *abi.ConvertType(args[3], new(publicationAnchor)).(*publicationAnchor)
-	publications = *abi.ConvertType(args[4], new([]common.Hash)).(*[]common.Hash)
 	if start == 0 || start-1 != parent.ConsensusHeight || post.ConsensusHeight != end || start > end {
 		err = errors.New("invalid RangeAccepted endpoints")
 	}
@@ -120,7 +132,7 @@ func (index publicationIndex) verify(image *genesis.Image, r route) (l1source.An
 }
 
 func earlierLog(a, b types.Log) bool {
-	return a.BlockNumber < b.BlockNumber || a.BlockNumber == b.BlockNumber && a.Index < b.Index
+	return a.BlockNumber < b.BlockNumber || a.BlockNumber == b.BlockNumber && (a.TxIndex < b.TxIndex || a.TxIndex == b.TxIndex && a.Index < b.Index)
 }
 
 func evidenceWrite(dir, file string, value any) error {
@@ -285,7 +297,7 @@ func (index publicationLogs) add(logs []types.Log, event abi.Event, address comm
 		}
 		switch log.Topics[0] {
 		case event.ID:
-			_, end, _, _, _, err := acceptedRange(event, log)
+			_, end, _, _, err := acceptedRange(event, log)
 			if err != nil {
 				return err
 			}
@@ -313,7 +325,7 @@ func collectPublicationRanges(ctx context.Context, el *ethclient.Client, event a
 		if !ok {
 			return nil, fmt.Errorf("missing RangeAccepted at H%d", end)
 		}
-		start, _, _, _, ids, err := acceptedRange(event, a)
+		start, _, _, _, err := acceptedRange(event, a)
 		if err != nil {
 			return nil, err
 		}
@@ -326,7 +338,7 @@ func collectPublicationRanges(ctx context.Context, el *ethclient.Client, event a
 		if err != nil {
 			return nil, err
 		}
-		selected, err := b.selectPublications(reg, a, logs.publications[id], ids)
+		selected, err := b.selectPublications(reg, a, logs.publications[id])
 		if err != nil {
 			return nil, err
 		}
@@ -338,25 +350,30 @@ func collectPublicationRanges(ctx context.Context, el *ethclient.Client, event a
 	return ranges, nil
 }
 
-func (b *batch) selectPublications(registration, acceptance types.Log, logs []types.Log, ids []common.Hash) ([]types.Log, error) {
-	if len(ids) == 0 || len(ids) > b.manifest.BlobCount() {
-		return nil, errors.New("invalid accepted publication count")
-	}
-	candidates := make(map[common.Hash]types.Log)
+func (b *batch) selectPublications(registration, acceptance types.Log, logs []types.Log) ([]types.Log, error) {
+	covered := make([]bool, b.manifest.BlobCount())
+	remaining := len(covered)
+	var selected []types.Log
 	for _, log := range logs {
-		if len(log.Topics) == 3 && !earlierLog(log, registration) && earlierLog(log, acceptance) {
-			candidates[log.Topics[2]] = log
+		if !earlierLog(registration, log) || !earlierLog(log, acceptance) {
+			continue
+		}
+		offset, count, err := b.publicationSlice(log)
+		if err != nil {
+			return nil, err
+		}
+		selected = append(selected, log)
+		for pos := offset; pos < offset+count; pos++ {
+			if !covered[pos] {
+				covered[pos] = true
+				remaining--
+			}
 		}
 	}
-	selected := make([]types.Log, len(ids))
-	for i, id := range ids {
-		log, ok := candidates[id]
-		if !ok {
-			return nil, fmt.Errorf("missing Publication %s for Batch %s", id, b.id)
-		}
-		selected[i] = log
+	if remaining == 0 {
+		return selected, nil
 	}
-	return selected, nil
+	return nil, fmt.Errorf("incomplete publication coverage for Batch %s", b.id)
 }
 
 func archivePublicationBlocks(ctx context.Context, el *ethclient.Client, r route, work string, final l1source.Anchor, ranges []publicationRange) error {
@@ -447,7 +464,7 @@ func VerifyPublications(ctx context.Context, image *genesis.Image, routeFile, di
 	return batches, nil
 }
 
-func verifyPublicationRanges(image *genesis.Image, event abi.Event, r route, ranges []publicationRange, carriers map[l1Event][]common.Hash, target checkpoint.VerifiedAccepted, id common.Hash) ([]BatchPublication, error) {
+func verifyPublicationRanges(image *genesis.Image, event abi.Event, r route, ranges []publicationRange, carriers map[l1Event]publicationCarrier, target checkpoint.VerifiedAccepted, id common.Hash) ([]BatchPublication, error) {
 	gen := chainview.NewRecords(protocol.Head{}, image, nil, nil, common.Hash{}, nil).GenesisHead()
 	gen.Time = 0
 	parent := checkpoint.VerifiedAccepted{Head: gen}
@@ -458,7 +475,7 @@ func verifyPublicationRanges(image *genesis.Image, event abi.Event, r route, ran
 			return nil, errors.New("accepted events are out of L1 order")
 		}
 		prior = entry.Accept
-		start, end, before, after, ids, err := acceptedRange(event, entry.Accept)
+		start, end, before, after, err := acceptedRange(event, entry.Accept)
 		if err != nil {
 			return nil, err
 		}
@@ -472,7 +489,7 @@ func verifyPublicationRanges(image *genesis.Image, event abi.Event, r route, ran
 			m.ParentBlockID != before.ConsensusBlockID || m.LastBlockID != after.ConsensusBlockID {
 			return nil, fmt.Errorf("discontinuous Accepted history for Batch %s", b.id)
 		}
-		hashes, err := b.verifyPublicationCoverage(r, entry, ids, carriers)
+		hashes, locations, err := b.verifyPublicationCoverage(entry, carriers)
 		if err != nil {
 			return nil, err
 		}
@@ -480,7 +497,7 @@ func verifyPublicationRanges(image *genesis.Image, event abi.Event, r route, ran
 		if err := parent.CheckID(r.AcceptedRoute, entry.Accept.Topics[1]); err != nil {
 			return nil, fmt.Errorf("accepted H%d: %w", parent.H, err)
 		}
-		result = append(result, BatchPublication{Manifest: m, BlobVersionedHashes: hashes, Accepted: parent, ID: entry.Accept.Topics[1]})
+		result = append(result, BatchPublication{Manifest: m, BlobVersionedHashes: hashes, BeaconBlobs: locations, Accepted: parent, ID: entry.Accept.Topics[1]})
 	}
 	if len(result) == 0 || parent != target || result[len(result)-1].ID != id {
 		return nil, errors.New("archived publication ranges differ from proved Accepted target")
@@ -488,34 +505,36 @@ func verifyPublicationRanges(image *genesis.Image, event abi.Event, r route, ran
 	return result, nil
 }
 
-func (b *batch) verifyPublicationCoverage(r route, entry publicationRange, ids []common.Hash, carriers map[l1Event][]common.Hash) ([]common.Hash, error) {
-	total := b.manifest.BlobCount()
-	if len(ids) == 0 || len(ids) > total || len(entry.Blobs) != len(ids) {
-		return nil, errors.New("incomplete accepted publication coverage")
-	}
-	hashes := make([]common.Hash, 0, total)
-	for i, log := range entry.Blobs {
-		offset, err := b.publicationOffset(log)
-		part := carriers[eventPoint(log)]
-		if err != nil || earlierLog(log, entry.Register) || !earlierLog(log, entry.Accept) ||
-			log.Topics[2] != ids[i] || int(offset) != len(hashes) || len(part) == 0 || len(part) > total-len(hashes) {
-			return nil, fmt.Errorf("invalid publication at Batch %s Blob %d", b.id, len(hashes))
+func (b *batch) verifyPublicationCoverage(entry publicationRange, carriers map[l1Event]publicationCarrier) ([]common.Hash, [][]BeaconBlobLocation, error) {
+	hashes := make([]common.Hash, b.manifest.BlobCount())
+	locations := make([][]BeaconBlobLocation, len(hashes))
+	for _, log := range entry.Blobs {
+		offset, count, err := b.publicationSlice(log)
+		carrier := carriers[eventPoint(log)]
+		part := carrier.Hashes
+		if err != nil || !earlierLog(entry.Register, log) || !earlierLog(log, entry.Accept) || len(part) != count {
+			return nil, nil, fmt.Errorf("invalid publication for Batch %s", b.id)
 		}
-		id, err := da.PublicationID(r.Instance, b.id, offset, part)
-		if err != nil || id != ids[i] {
-			return nil, fmt.Errorf("invalid publication identity for Batch %s Blob %d", b.id, offset)
+		for i, hash := range part {
+			if existing := hashes[offset+i]; existing != (common.Hash{}) && existing != hash {
+				return nil, nil, fmt.Errorf("conflicting publication for Batch %s Blob %d", b.id, offset+i)
+			}
+			hashes[offset+i] = hash
+			location := BeaconBlobLocation{carrier.Location.Timestamp, carrier.Location.Index + i}
+			if !slices.Contains(locations[offset+i], location) {
+				locations[offset+i] = append(locations[offset+i], location)
+			}
 		}
-		hashes = append(hashes, part...)
 	}
-	return hashes, b.manifest.VerifyBlobHashes(hashes)
+	return hashes, locations, b.manifest.VerifyBlobHashes(hashes)
 }
 
-func verifyPublicationBlocks(ctx context.Context, r route, dir string, final l1source.Anchor, ranges []publicationRange) (map[l1Event][]common.Hash, error) {
+func verifyPublicationBlocks(ctx context.Context, r route, dir string, final l1source.Anchor, ranges []publicationRange) (map[l1Event]publicationCarrier, error) {
 	return verifyPublicationChain(ctx, r, l1Point{final.Number, final.Execution}, ranges,
 		func(_ context.Context, number uint64) (*types.Header, error) {
 			return jsonfile.Read[*types.Header](filepath.Join(dir, fmt.Sprintf("%d.header.json", number)))
 		},
-		func(_ context.Context, h *types.Header, logs []types.Log, carriers map[l1Event][]common.Hash) error {
+		func(_ context.Context, h *types.Header, logs []types.Log, carriers map[l1Event]publicationCarrier) error {
 			data, err := jsonfile.Read[publicationBlock](filepath.Join(dir, fmt.Sprintf("%d.block.json", h.Number.Uint64())))
 			if err != nil {
 				return err
@@ -532,8 +551,8 @@ func verifyPublicationBlocks(ctx context.Context, r route, dir string, final l1s
 
 func verifyPublicationChain(ctx context.Context, r route, tip l1Point, ranges []publicationRange,
 	headerAt func(context.Context, uint64) (*types.Header, error),
-	checkBlock func(context.Context, *types.Header, []types.Log, map[l1Event][]common.Hash) error,
-) (map[l1Event][]common.Hash, error) {
+	checkBlock func(context.Context, *types.Header, []types.Log, map[l1Event]publicationCarrier) error,
+) (map[l1Event]publicationCarrier, error) {
 	events := make(map[uint64][]types.Log)
 	for _, entry := range ranges {
 		for _, log := range append([]types.Log{entry.Accept, entry.Register}, entry.Blobs...) {
@@ -543,7 +562,7 @@ func verifyPublicationChain(ctx context.Context, r route, tip l1Point, ranges []
 			events[log.BlockNumber] = append(events[log.BlockNumber], log)
 		}
 	}
-	carriers := make(map[l1Event][]common.Hash)
+	carriers := make(map[l1Event]publicationCarrier)
 	expected := tip.Hash
 	for number := tip.Number; number >= r.FromBlock; number-- {
 		if err := ctx.Err(); err != nil {
@@ -566,9 +585,16 @@ func verifyPublicationChain(ctx context.Context, r route, tip l1Point, ranges []
 	return carriers, nil
 }
 
-func verifyPublicationBlock(r route, h *types.Header, value executionBlock, proxy, implementation checkpoint.AccountOpening, logs []types.Log, carriers map[l1Event][]common.Hash) error {
+func verifyPublicationBlock(r route, h *types.Header, value executionBlock, proxy, implementation checkpoint.AccountOpening, logs []types.Log, carriers map[l1Event]publicationCarrier) error {
 	if _, err := checkpoint.VerifyLatestAcceptedAt(h.Root, r.AcceptedRoute, proxy, implementation); err != nil {
 		return err
+	}
+	transactions := value.block.Transactions()
+	firstBlob := make([]int, len(transactions))
+	var blobIndex int
+	for i, tx := range transactions {
+		firstBlob[i] = blobIndex
+		blobIndex += len(tx.BlobHashes())
 	}
 	for _, log := range logs {
 		if h.Hash() != log.BlockHash {
@@ -579,11 +605,11 @@ func verifyPublicationBlock(r route, h *types.Header, value executionBlock, prox
 			return err
 		}
 		if log.Topics[0] == daPublished {
-			transaction := value.block.Transactions()[tx]
+			transaction := transactions[tx]
 			if transaction.Type() != types.BlobTxType {
 				return errors.New("DA publication is not a Blob transaction")
 			}
-			carriers[eventPoint(log)] = transaction.BlobHashes()
+			carriers[eventPoint(log)] = publicationCarrier{transaction.BlobHashes(), BeaconBlobLocation{h.Time, firstBlob[tx]}}
 		}
 	}
 	return nil

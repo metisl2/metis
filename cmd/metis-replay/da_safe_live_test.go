@@ -127,14 +127,14 @@ func TestSafeDAReplayOnEthereum(t *testing.T) {
 		}
 	}
 
-	run := func(id common.Hash) (string, error) {
+	run := func(id common.Hash, config string) (string, error) {
 		var out bytes.Buffer
 		cmd := replayCommand()
 		cmd.SilenceUsage = true
 		cmd.SetOut(&out)
 		cmd.SetErr(io.Discard)
 		cmd.SetArgs([]string{"da-safe", "--network", filepath.Join(work, "source"), "--route", filepath.Join(work, "route.json"),
-			"--references", referenceFile, "--history", history, "--archive-config", archiveFile,
+			"--references", referenceFile, "--history", history, "--archive-config", config,
 			"--through", new(big.Int).SetUint64(want.H).String(), "--accepted-id", id.Hex()})
 		if err := cmd.ExecuteContext(ctx); err != nil {
 			return out.String(), err
@@ -154,7 +154,7 @@ func TestSafeDAReplayOnEthereum(t *testing.T) {
 		if finalized.Number.Cmp(inclusion.Number) >= 0 {
 			t.Fatalf("Accepted transaction finalized before the Safe-only replay check: %v", lastErr)
 		}
-		out, err := run(accepted.AcceptedID)
+		out, err := run(accepted.AcceptedID, archiveFile)
 		if reorg.Load() {
 			if !errors.Is(err, l1source.ErrReferencePending) || !strings.Contains(err.Error(), "common Ethereum Safe view changed") || out != "" {
 				t.Fatalf("withdrawn Safe view produced a result %q: %v", out, err)
@@ -173,11 +173,12 @@ func TestSafeDAReplayOnEthereum(t *testing.T) {
 	}
 	inject.Store(false)
 	reorg.Store(false)
-	out, err := run(accepted.AcceptedID)
-	var got struct {
+	out, err := run(accepted.AcceptedID, archiveFile)
+	type safeReplayResult struct {
 		SafeView, TargetAcceptedID common.Hash
 		ProvisionalHead            protocol.Head
 	}
+	var got safeReplayResult
 	if err != nil || json.Unmarshal([]byte(out), &got) != nil || got.SafeView == (common.Hash{}) || got.TargetAcceptedID != accepted.AcceptedID || got.ProvisionalHead != want {
 		t.Fatalf("confirmed provisional replay differs from signed head: %q, %v", out, err)
 	}
@@ -185,7 +186,12 @@ func TestSafeDAReplayOnEthereum(t *testing.T) {
 	if err != nil || reported.Number.Cmp(inclusion.Number) < 0 {
 		t.Fatalf("reported Ethereum block predates the selected acceptance: %v", err)
 	}
-	if out, err := run(common.Hash{42}); err == nil || !strings.Contains(err.Error(), "different AcceptedID") || out != "" {
+	beaconOnly, err := run(accepted.AcceptedID, "")
+	var fromBeacon safeReplayResult
+	if err != nil || json.Unmarshal([]byte(beaconOnly), &fromBeacon) != nil || fromBeacon.SafeView == (common.Hash{}) || fromBeacon.TargetAcceptedID != accepted.AcceptedID || fromBeacon.ProvisionalHead != want {
+		t.Fatalf("Beacon-only replay differs from signed head: %q, %v", beaconOnly, err)
+	}
+	if out, err := run(common.Hash{42}, archiveFile); err == nil || !strings.Contains(err.Error(), "different AcceptedID") || out != "" {
 		t.Fatalf("wrong AcceptedID produced a result %q: %v", out, err)
 	}
 	if entries, err := os.ReadDir(scratch); err != nil || len(entries) != 0 {

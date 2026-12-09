@@ -110,7 +110,7 @@ struct SettlementPublicValues {
 }
 ```
 
-The strict specification defines the ABI encoding of PublicValues. The Manifest binds the codec and ordered Blob commitment. The approved historical schedule authenticates the source Profile in each signed Open, and a Batch falls within one activation interval. The approved Settlement Profile constrains the History Profile and ProgramID/VK. L1 performs a re-verification of the Manifest, identity at the start and end, H/E, ReplayCommitment, OpeningDigest, and HistoryRegistry registration with the current Accepted parent anchor. The submission carries the Manifest, publication lengths, static Openings, checkpoint ID, post-anchor and proof. Settlement reconstructs the existing ABI tuple from these inputs, its fixed configuration, the current anchor and the verified OpeningDigest. The final proof must be bound to the exact PublicValues bytes (the actual journal/public values hash on the backend is derived according to the locking verifier specification). It does not bind future submitters, authorization set versions, or operational task IDs.
+The strict specification defines the ABI encoding of PublicValues. The Manifest binds the codec and position-bound Blob root. The DA Guest independently rebuilds the root and BatchID from the ordered Blob hashes and evaluates the complete canonical Blob witness for each position. The approved historical schedule authenticates the source Profile in each signed Open, and a Batch falls within one activation interval. The approved Settlement Profile constrains the History Profile and ProgramID/VK. L1 performs a re-verification of the Manifest, identity at the start and end, H/E, ReplayCommitment, OpeningDigest, and HistoryRegistry registration with the current Accepted parent anchor. The submission carries the Manifest, packed Openings, checkpoint ID, post-anchor and proof. Settlement reconstructs the existing ABI tuple from these inputs, its fixed configuration, the current anchor and the verified OpeningDigest. The final proof must be bound to the exact PublicValues bytes (the actual journal/public values hash on the backend is derived according to the locking verifier specification). It does not bind future submitters, authorization set versions, or operational task IDs.
 
 ### 9.3 Technology Stack and Host
 
@@ -157,7 +157,7 @@ Prepared / independently recovered frozen Batch
     -> Scheduled / Proving -> Verified proof (possibly conditional)
     -> ready for submission only if:
        verified input/dependency chain + exact current L1 parent
-       + complete official Publication coverage + approved history/route
+       + complete canonical Batch bitmap + approved history/route
        + valid aggregate/openings + current submitter authorization
     -> Submitted -> observed actual Accepted -> independent Finality
 ```

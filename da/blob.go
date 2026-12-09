@@ -85,3 +85,16 @@ func (p Position) Opening(blob *kzg4844.Blob) (commitment kzg4844.Commitment, pr
 	proof, claim, err = kzg4844.ComputeProof(blob, point)
 	return
 }
+
+// PackedOpeningBytes is the calldata width of one point evaluation opening.
+const PackedOpeningBytes = 160
+
+// PackOpening writes the ordered coordinates and compressed KZG points for L1.
+func PackOpening(z, y common.Hash, commitment kzg4844.Commitment, proof kzg4844.Proof) [PackedOpeningBytes]byte {
+	var raw [PackedOpeningBytes]byte
+	copy(raw[:32], z[:])
+	copy(raw[32:64], y[:])
+	copy(raw[64:112], commitment[:])
+	copy(raw[112:], proof[:])
+	return raw
+}

@@ -15,9 +15,8 @@ The same physical contract management DA Registry and Accepted state; verifier i
 ```solidity
 mapping(address => bool) authorizedDAPublishers;
 mapping(address => bool) authorizedProvers;
-// Non-zero count indicates registration; max count is limited by the Profile.
-mapping(bytes32 => uint32) registeredBatchBlobCounts;
-mapping(bytes32 => bool) registeredPublications;
+// Each set bit authenticates one manifest position.
+mapping(bytes32 => uint256) publishedBitmap;
 struct AcceptedRecord {
     bytes32 batchID;
     bytes32 settlementProfileID;
@@ -32,10 +31,11 @@ The GenesisAnchor and SettlementInstanceID are authenticated by the deployed Pro
 ### 11.2 Acceptance Algorithm
 
 ```text
-acceptRange(manifest, publicationLengths, openings, historyCheckpointID, post, proof):
+acceptRange(manifest, packedOpenings, historyCheckpointID, post, proof):
     require authorizedProvers[msg.sender]
     compute BatchID from the Manifest
-    require registeredBatchBlobCounts[BatchID] == len(openings) > 0
+    validate Manifest and derive positive Blob count N
+    require publishedBitmap[BatchID] == (1 << N) - 1
     require manifest.start_height == latestAcceptedHeight + 1 (checked)
     parent = currentAnchor()
     require manifest.parent_block_id == parent.consensus_block_id
@@ -43,14 +43,14 @@ acceptRange(manifest, publicationLengths, openings, historyCheckpointID, post, p
     require manifest.last_block_id == post.consensus_block_id
     require valid H/E bounds, CL-only inheritance and Outbox transition
     require approved HistoryRegistry authenticates exact historyCheckpointID
-    derive versioned hashes from openings and check the Manifest commitment
-    verify the registered Publication for each length in the ordered exact partition
+    require exactly 160 * N opening bytes
+    derive ordered versioned hashes from commitments and check blobHashesRoot
     verify every KZG Opening and compute OpeningDigest (§6)
     construct PublicValues using configuration, Manifest, OpeningDigest, checkpoint, parent and post
     require approved verifier returns exact ABI true over the canonical PublicValues
     store immutable AcceptedRecord at manifest.end_height
     advance latestAcceptedHeight atomically
-    emit RangeAccepted(start, end, AcceptedID, BatchID, parentAnchor, postAnchor, publicationIDs)
+    emit RangeAccepted(start, end, AcceptedID, BatchID, parentAnchor, postAnchor)
 ```
 
 Any failure will trigger a rollback of the entire call, with no PendingAccepted, challenge period, or manual approval. The verification entry prevents external calls from re-entering and errors; Verifier routing is used for controlled verification calls. The system must not show a semi-accepted state before or after a unique atomic commit. Multiple authorizations exist; only a complete Batch that meets the current cursor and parent anchor can succeed at the same time. Duplicate acceptations, jumps, partial Batches, and cross-Batch aggregate acceptations are all rejected. The competitive release does not equal the fork selection rules. If an accepted H causes the local Batch prefix to expire, the remaining unaccepted history that has not been covered by a valid continuous task will be replanned according to §7.1.2, without retaining the old Batch acceptance. The authorization Prover can use the historical registrations of other authorization DA Publishers without additional DA rights. The proof calculator can be different from the submitter.
@@ -100,9 +100,9 @@ The standard EVM tags resolve the chosen endpoint to its actual installed execut
 
 ### 13.2 Independent official DA replay
 
-Replay reads the selected PublicationIDs in batch order from the authenticated RangeAccepted receipt. Every selected DAPublished log is tied to its successful receipt and type-3 transaction. Replay recomputes each PublicationID from the actual transaction hashes, verifies exact offset coverage, and opens the Manifest commitment before reading archived Blobs.
+Replay locates the Manifest and published positions by BatchID in canonical L1 history. Each successful publication must follow the registration and precede the concrete acceptance, ordered by block, transaction and receipt log. A publication's count equals the entire type-3 transaction's ordered hash count. Each transaction hash belongs to position `offset + j` and overlapping positions must agree. Fill every position, rebuild the ordered root, and then authenticate bytes fetched by BatchID and position. Archives and Beacon sources may provide equivalent copies of the same authenticated position. Historical receipt and transaction proofs determine the location and the expected versioned hash. Each downloaded Blob is checked against that hash.
 
-The replay command selects a concrete Accepted-finalized target. Its publication index carries the L1 finality evidence, approved registry proof and target Accepted proof. Parent-hash-linked execution headers connect every publication block to the authenticated finalized endpoint. Transactions and receipts are rebuilt against the corresponding header roots. Their logs authenticate the accepted ranges, revision-free Manifest registration, and complete publication coverage before acceptance. The same receipt path authenticates the selected partition for direct and forwarded calls. The ordered transaction versioned hashes bind the original bytes fetched by BatchID and Blob index from S3. The tool recovers the complete signed Replay stream, checks each endpoint during joint installation, and reports the verified prefix or the first blocker. History Witnesses used by L2 execution have their own authenticated inputs. The replay directory and progress belong to the offline verifier.
+Finalized replay opens the specific Accepted record and approved proxy route against the finalized L1 state root. Parent-linked execution headers connect publication blocks to that authenticated endpoint. The execution header's transaction and receipt roots verify the events and actual Blob hashes, including calls forwarded through wrappers. Safe replay uses the same carrier checks, verifies the complete post-anchor in its temporary workspace, and reconfirms the sampled common Safe block before reporting. Finalized replay installs only after the full requested prefix matches all Accepted anchors. Missing data blocks recovery. Contradictions with independently authenticated Metis history enter SAFETY_HALT.
 
 ## 14. Archive, Snapshot, and Recovery
 

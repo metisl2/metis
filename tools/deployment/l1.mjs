@@ -1,6 +1,7 @@
 // Run from the repository root. Each directory owns one stage and its Foundry journal.
 import { bridgeSourceDomain } from "@metisl2/sdk/bridge";
 import { genesisConfig } from "./genesis.mjs";
+import { blobRootDomain } from "../da/blob-coverage.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
@@ -75,7 +76,7 @@ export function productionProfile(c, history) {
   const profile = keccak256(
     encodeAbiParameters(
       parseAbiParameters(
-        "bytes32,bytes32,bytes32,uint32,bytes32,address,bytes32,bytes32,bytes32,uint64,uint64,bytes32,bytes32",
+        "bytes32,bytes32,bytes32,uint32,bytes32,bytes32,address,bytes32,bytes32,bytes32,uint64,uint64,bytes32,bytes32",
       ),
       [
         domain("METIS_SETTLEMENT_PROFILE_CONFIG_V1"),
@@ -83,6 +84,7 @@ export function productionProfile(c, history) {
         schedule,
         1, // Shipped Blob codec.
         domain("METIS_KZG_BINDING_V1"),
+        blobRootDomain,
         history,
         c.genesisHash,
         c.historyInstance,

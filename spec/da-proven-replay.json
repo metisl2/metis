@@ -16,8 +16,39 @@
       ["lastBlockId", "bytes32"],
       ["replayCommitment", "bytes32"],
       ["encodedLength", "uint64"],
-      ["blobHashesCommitment", "bytes32"]
+      ["blobHashesRoot", "bytes32"]
     ]
+  },
+  "blobCoverage": {
+    "count": "1 + (encodedLength - 1) / 126976, after checking 1 <= encodedLength <= 16777216",
+    "width": "nextPowerOfTwo(count)",
+    "leaf": "keccak256(abi.encode(keccak256(UTF8(METIS_BLOB_LEAF_V1)), uint32(position), versionedHash))",
+    "pad": "keccak256(abi.encode(keccak256(UTF8(METIS_BLOB_PAD_V1)), uint32(position)))",
+    "node": "keccak256(abi.encode(keccak256(UTF8(METIS_BLOB_NODE_V1)), left, right))",
+    "root": "keccak256(abi.encode(keccak256(UTF8(METIS_BLOB_ROOT_V1)), uint32(count), treeRoot))",
+    "rangeProof": "Depth-first left-to-right. Rebuild covered leaves from BLOBHASH and all padding locally. Consume one node per disjoint all-real subtree. Split mixed subtrees and consume the proof exactly.",
+    "maxProofNodes": 16,
+    "publish": "publishDA(BatchManifest,uint32,bytes32[])",
+    "countSource": "complete ordered BLOBHASH sequence from the current transaction with one zero terminator",
+    "bitmap": "OR the authenticated position mask into publishedBitmap[BatchID]",
+    "events": ["BatchRegistered(bytes32 indexed batchID,bytes manifest)", "DAPublished(bytes32 indexed batchID,uint32 offset,uint32 count)"]
+  },
+  "settlement": {
+    "accept": "acceptRange(BatchManifest,bytes,bytes32,StateAnchor,bytes)",
+    "event": "RangeAccepted(uint64 start,uint64 end,bytes32 indexed accepted,bytes32 indexed batch,StateAnchor parent,StateAnchor post)",
+    "openingWidth": 160,
+    "openingOrder": ["z[32]", "y[32]", "commitment[48]", "proof[48]"],
+    "kzgInputWidth": 192,
+    "openingDigestDomain": "METIS_OPENINGS_V1",
+    "productionProfileBlobBinding": "keccak256(UTF8(METIS_BLOB_ROOT_V1))",
+    "publishedBitmapSlot": 10,
+    "acceptedRecordsSlot": 12
+  },
+  "blobRecovery": {
+    "archiveLookup": "BatchID and Batch position",
+    "beaconLookup": "slot derived from the authenticated execution timestamp and index in the authenticated block's concatenated transaction Blob hash lists",
+    "authentication": "recompute the KZG versioned hash from each candidate Blob and compare with the authenticated hash for its Batch position",
+    "copies": "any readable authenticated copy for each position"
   },
   "batchStream": {
     "segmentStreamLength": "uint32-le",
@@ -37,7 +68,7 @@
   "safeReplay": {
     "l1View": "common non-optimistic Ethereum Safe execution prefix from two independent CL/EL references anchored to authenticated finality",
     "target": "specific AcceptedID under the approved Settlement code and storage at the sampled Safe execution hash",
-    "carrierAuthentication": "canonical ancestry, transaction and receipt roots, exact ordered Accepted publication partition, Manifest and Blob commitments",
+    "carrierAuthentication": "canonical ancestry, transaction and receipt roots, successful pre-acceptance type-3 transactions covering every authenticated Manifest position, agreement on overlap, reconstructed Blob root and canonical Blob commitments",
     "onSuccess": ["SafeView", "TargetAcceptedID", "ProvisionalHead"],
     "requireReconfirmationAfterReplay": true,
     "installState": false

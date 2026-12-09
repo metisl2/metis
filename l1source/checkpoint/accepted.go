@@ -137,7 +137,7 @@ func AcceptedProofSlots(height uint64) []common.Hash {
 	if height == 0 {
 		return append(slots, latestAcceptedSlot)
 	}
-	endpoint, table := word(height), word(13)
+	endpoint, table := word(height), word(12)
 	base := crypto.Keccak256Hash(endpoint[:], table[:]).Big()
 	for i := range 12 {
 		slots = append(slots, common.BigToHash(new(big.Int).Add(base, big.NewInt(int64(i)))))

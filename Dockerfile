@@ -54,7 +54,7 @@ USER metis
 
 FROM service AS metis-submitter
 COPY --from=go-build /out/metis-submitter /usr/local/bin/metis-submitter
-COPY tools/da/derive.mjs tools/da/publication-cover.mjs tools/da/
+COPY tools/da/derive.mjs tools/da/blob-coverage.mjs tools/da/
 ENTRYPOINT ["/usr/local/bin/metis-submitter"]
 CMD ["--help"]
 

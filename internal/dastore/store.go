@@ -188,23 +188,3 @@ func (a Archives) ReadBlob(ctx context.Context, m da.BatchManifest, id common.Ha
 	}
 	return blob, fmt.Errorf("batch %s Blob %d unavailable: %w", id, index, errors.Join(failures...))
 }
-
-func (a Archives) VerifyManifest(ctx context.Context, m da.BatchManifest, id common.Hash) error {
-	raw, err := m.ABIEncode()
-	if err != nil {
-		return err
-	}
-	key := ManifestKey(m.NetworkInstanceID, id)
-	var failures []error
-	for _, store := range a {
-		got, err := store.read(ctx, key, len(raw))
-		if err == nil && bytes.Equal(got, raw) {
-			return nil
-		}
-		if err == nil {
-			err = errors.New("stored Manifest differs from L1")
-		}
-		failures = append(failures, fmt.Errorf("archive %s: %w", store.target.Bucket, err))
-	}
-	return fmt.Errorf("batch %s Manifest unavailable: %w", id, errors.Join(failures...))
-}

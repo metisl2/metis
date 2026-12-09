@@ -11,13 +11,12 @@ Implementation entry: [contracts/contracts/l1/L1Settlement.sol](../../../contrac
 
 ### 5.1 L1Settlement (P0) Unique Physical Authority
 
-A single Transparent Proxy instance handles official DA registration, acceptance of one complete Batch per call, and immutable Accepted history. Ownership transfers in two steps. The Owner manages two independent address sets through `setDAPublisher(address,bool)` and `setProver(address,bool)`. Each call checks Owner authorization directly, emits its own event, and forbids authorizing the zero address. `publishBatch`, `publishDA`, and `acceptRange` directly verify the actual `msg.sender`, and the authorized wrapper is itself the authorized principal; for ordinary computation/verification Proof, anyone can perform it, but only an authorized Prover can call the official `acceptRange` entry point. L2 roles, historical authentication submitters, and Executors do not automatically possess membership in either set. Revocation does not delete existing legal Publication/Accepted. An ordinary Owner cannot change the verification program, Accepted Cursor, root, or historical routing.
+A single Transparent Proxy instance handles official DA registration, acceptance of one complete Batch per call, and immutable Accepted history. Ownership transfers in two steps. The Owner manages two independent address sets through `setDAPublisher(address,bool)` and `setProver(address,bool)`. Each call checks Owner authorization directly, emits its own event, and forbids authorizing the zero address. `publishDA` and `acceptRange` directly verify the actual `msg.sender`, and the authorized wrapper is itself the authorized principal; for ordinary computation/verification Proof, anyone can perform it, but only an authorized Prover can call the official `acceptRange` entry point. L2 roles, historical authentication submitters, and Executors do not automatically possess membership in either set. Revocation does not delete existing legal Publication/Accepted. An ordinary Owner cannot change the verification program, Accepted Cursor, root, or historical routing.
 
 ```solidity
 mapping(address => bool) authorizedDAPublishers;
 mapping(address => bool) authorizedProvers;
-mapping(bytes32 => uint32) registeredBatchBlobCounts; // positive count = registered
-mapping(bytes32 => bool) registeredPublications;
+mapping(bytes32 => uint256) publishedBitmap;
 uint64 latestAcceptedHeight;
 mapping(uint64 => AcceptedRecord) acceptedRecords;
 // fixed GenesisAnchor / NetworkInstanceID / SettlementInstanceID and bound dependencies
@@ -40,26 +39,20 @@ struct BatchManifest {
     bytes32 lastBlockId;
     bytes32 replayCommitment;
     uint64 encodedLength;
-    bytes32 blobHashesCommitment;
+    bytes32 blobHashesRoot;
 }
 ```
 
-`BatchID = Keccak256(abi.encode(DOMAIN_BATCH, BatchManifest))`. The static Manifest commits to the ordered Blob versioned hashes as `blobHashesCommitment = keccak256(abi.encode(hashes))`. Derive the positive Blob count from `ceil(encodedLength / 126976)` after checking the encoded length bounds. First registration checks the Metis network, codec, and that the height range falls wholly within one configured source Profile activation interval. The proof verifies the source Profile of each signed `Open` against approved history. `PublicationID = Keccak256(abi.encode(DOMAIN_PUBLICATION, SettlementInstanceID, BatchID, BlobOffset, OrderedBlobVersionedHashes))`.
+Derive BatchID and the position-bound Blob root using [DA/ZK §5 and §7.2](../da-settlement/publication.md#72-authenticated-blob-coverage). The static Manifest has ten ABI words.
 
 ```solidity
-function publishBatch(BatchManifest calldata manifest, uint32 blobOffset, uint32 blobCount)
+function publishDA(BatchManifest calldata manifest, uint32 offset, bytes32[] calldata rangeProof)
     external returns (bytes32 batchID);
-function publishDA(bytes32 batchID, uint32 blobOffset, uint32 blobCount) external;
 event BatchRegistered(bytes32 indexed batchID, bytes manifest);
-event DAPublished(bytes32 indexed batchID, bytes32 indexed publicationID,
-                  uint32 blobOffset);
+event DAPublished(bytes32 indexed batchID, uint32 offset, uint32 count);
 ```
 
-`publishBatch` derives the BatchID from the typed Manifest. On first registration it checks the Manifest, stores the derived Blob count and emits `BatchRegistered` with `abi.encode(manifest)`. Retrying with the same Manifest reuses the registration. `publishDA` requires an existing registration and takes its BatchID.
-
-Both entry points require the DA permission of the immediate caller and use the same publication path. The path requires a positive count, checks `offset + count <= total`, reads the actual ordered nonzero `BLOBHASH(0..count-1)` values and requires `BLOBHASH(count) == 0`. It sets the resulting PublicationID to true and emits `DAPublished` for each successful call. Registration and first publication roll back together.
-
-The first section does not need to start from position 0; disorder, retransmission, and Publisher competition are allowed. The subsequent actual Blob may not match the corresponding position in the Manifest, but only the actual carrier facts are recorded; it does not count as valid coverage. The first registration event carries the canonical Manifest for direct and wrapper calls. Obtain the ordered hashes of each publication from the authenticated Ethereum transaction carrying its successful receipt. Incorrect or competing releases do not occupy the Accepted height; there are no timeout cancellations, partial acceptance, or per Blob success markers. SC06, DZ01/02/03/09.
+Every call validates the Manifest against the configured network, codec, limits and source Profile schedule and authenticates the full ordered sequence of transaction Blob hashes as a contiguous Manifest range. A successful call unions these positions into the Batch bitmap. First publication also emits the Manifest. Repeated or overlapping publications can provide additional download sources at unchanged positions. The bitmap occupies slot 10 and the Accepted mapping occupies slot 12 in the current implementation. Independent historical verification binds the layout to the approved implementation.
 
 ### 5.3 StateAnchor and Atomic acceptRange
 
@@ -90,17 +83,8 @@ Keccak256(abi.encode(DOMAIN_ACCEPTED, NetworkInstanceID, SettlementInstanceID,
 SettlementPublicValues binds network/settlement instance/Profile, BatchID, ReplayCommitment, OpeningDigest, historyCheckpointID, and the complete parentAnchor/postAnchor (DA/ZK §9.2). It does not bind to future submitters or list versions. The contract constructs these values before verifying the proof, and the record becomes immutable only after all verifications succeed.
 
 ```solidity
-struct Opening {
-    bytes32 z;
-    bytes32 y;
-    bytes32 commitmentHi;
-    bytes16 commitmentLo;
-    bytes32 proofHi;
-    bytes16 proofLo;
-}
 function acceptRange(
-    BatchManifest calldata manifest, uint32[] calldata publicationLengths,
-    Opening[] calldata openings, bytes32 historyCheckpointID,
+    BatchManifest calldata manifest, bytes calldata packedOpenings, bytes32 historyCheckpointID,
     StateAnchor calldata post, bytes calldata proof
 ) external;
 ```
@@ -109,25 +93,25 @@ function acceptRange(
 acceptRange:
     require authorizedProvers[msg.sender], approved enabled historical route
     recompute BatchID from the Manifest
-    require registeredBatchBlobCounts[BatchID] == openings.length > 0
+    validate Manifest and derive its positive Blob count N
+    require publishedBitmap[BatchID] == (1 << N) - 1
     require manifest.startHeight == latestAcceptedHeight + 1 (checked)
     read parentAnchor from currentAnchor()
     require manifest.parentBlockID == parent.consensusBlockID
     require manifest.endHeight == postAnchor.H && manifest.lastBlockID == postAnchor.BlockID
     check H/E bounds, CL-only inheritance and the Outbox transition
     require fixed HistoryRegistry has exact authenticated historyCheckpointID
-    derive ordered versioned hashes from the opening commitments and compare blobHashesCommitment
-    verify complete coverage by recalculating the registered PublicationID for each publication length
+    require exactly 160 * N opening bytes and rebuild blobHashesRoot from the commitments
     verify every actual KZG Opening and canonical OpeningDigest
     construct the canonical PublicValues from configuration, Manifest, verified openings,
         checkpoint ID, current parent and proposed post-anchor
     require exactly an ABI true from the fixed aggregation verifier
     require no preexisting record at endHeight
     store AcceptedRecord; advance latestAcceptedHeight atomically
-    emit RangeAccepted(startHeight,endHeight,AcceptedID,BatchID,parentAnchor,postAnchor,publicationIDs)
+    emit RangeAccepted(startHeight,endHeight,AcceptedID,BatchID,parentAnchor,postAnchor)
 ```
 
-The acceptance event records the selected PublicationIDs in batch order so Replay can recover the exact partition for both direct and wrapper calls. The coverage must be precisely partitioned in order across all Blob locations specified in the Manifest, with no gaps or overlaps, recalculating the PublicationID segment by segment and querying the actual Storage; the same hash is valid at different actual locations. The Opening list must match all Blob locations one-to-one; each entry is verified through the precompile according to historical EIP-4844 point evaluation using `(versionedHash,z,y,commitment[48],proof[48])`, the actual canonical input length, success status, and canonical return values (including the number of applicable domain elements and modulus). The `OpeningDigest` is recalculated by projecting the ordered `(index, versionedHash, z, y)` set according to DA/ZK §6.1. For Guest authentication, the `z` value is derived via Keccak-256 wide Hash-to-Field from the Fiat–Shamir transcript binding the complete Blob Keccak-256 digest, BatchID/location/network instance, etc., through evaluation on the same Blob and Replay decoding, and does not accept Prover-selected challenges or independent digests as substitutes for data equivalence. Precise HashToField, KZG transcript, proof parameters, and security proofs are frozen by DA/ZK.
+The acceptance event identifies the Batch and both anchors. The preceding successful publication logs and their authenticated Blob transactions provide position coverage for independent replay. Each opening contributes the exact 192-byte EIP-4844 point-evaluation input, including the derived versioned hash. The precompile must return the canonical field element count and BLS scalar modulus. The OpeningDigest and the approved Guest bind the same position, Blob hash and evaluations to the exact full Blob witness through [DA/ZK §6.1](../da-settlement/publication.md#61-security-relationships).
 
 The Verifier uses controlled `STATICCALL` / equivalent read-only verification to strictly check the actual returns; unknown/disabled routes, exceptions, incorrect PublicValues, and failures are all rejected. A full acceptRange rollback occurs, with no partial acceptance or manual approval; only complete continuous Batches can be accepted. Pure consensus Batches can be legally advanced to H while E does not increase; precise conversion and Outbox inheritance are based on a complete proof authentication. Multiple Prover competitors only allow the success of a verifiable parent anchor and cursor validators, and cannot capture the suffix of an old Batch. The Accepted transaction can precede the Ethereum Safe and finalized views; unfinalized L1 Reorg can revert actual records, and the already authenticated Metis history cannot be rewritten based on this. Rejection occurs if the necessary History checkpoint/route/proof is missing; only the exclusive materials for Executor are missing, which does not block other legal paths. SC07, T15/T16; DZ03/07/09/12/13, V16–V20/V73.
 <a id="sc-6"></a>
@@ -214,7 +198,7 @@ Program = keccak256(abi.encode(D("METIS_SETTLEMENT_PROGRAM_V1"),
     backendJournalSchema))
 
 SettlementProfileID = keccak256(abi.encode(D("METIS_SETTLEMENT_PROFILE_CONFIG_V1"),
-    metisNetwork, SourceSchedule, uint32(codec), D("METIS_KZG_BINDING_V1"),
+    metisNetwork, SourceSchedule, uint32(codec), D("METIS_KZG_BINDING_V1"), D("METIS_BLOB_ROOT_V1"),
     address(historyRegistry), ethereumGenesisHash, historyInstance, historyProfile,
     uint64(gloasEpoch), uint64(slotsPerEpoch), Program, D("METIS_SETTLEMENT_PUBLIC_VALUES_V1")))
 

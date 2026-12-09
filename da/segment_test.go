@@ -174,7 +174,7 @@ func TestSegmentOpening(t *testing.T) {
 	public := bytes.Join([][]byte{p.Network[:], p.Settlement[:], p.Batch[:], binary.BigEndian.AppendUint32(nil, p.Index), h[:], binary.BigEndian.AppendUint32(nil, uint32(len(segment))), z[:], y[:], crypto.Keccak256(raw)}, nil)
 	compressed := plain
 	compressed.EncodedLength = uint64(len(segment))
-	compressed.BlobHashesCommitment = BlobHashCommitment([]common.Hash{h})
+	compressed.BlobHashesRoot = BlobHashRoot([]common.Hash{h})
 	id, err := compressed.ID()
 	if err != nil {
 		t.Fatal(err)

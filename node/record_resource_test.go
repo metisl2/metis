@@ -160,7 +160,7 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	alternate.BlobHashesCommitment = da.BlobHashCommitment(reframedHashes)
+	alternate.BlobHashesRoot = da.BlobHashRoot(reframedHashes)
 	blobHashes, err := da.BlobHashes(carriers)
 	if err != nil {
 		t.Fatal(err)

@@ -76,7 +76,7 @@ func WithSafePublications(ctx context.Context, image *genesis.Image, routeFile, 
 	}
 	carriers, err := verifyPublicationChain(ctx, r, at, ranges,
 		func(ctx context.Context, number uint64) (*types.Header, error) { return atNumber(ctx, right, number) },
-		func(ctx context.Context, h *types.Header, logs []types.Log, carriers map[l1Event][]common.Hash) error {
+		func(ctx context.Context, h *types.Header, logs []types.Log, carriers map[l1Event]publicationCarrier) error {
 			opened, err := readExecutionBlock(ctx, right, h)
 			if err != nil {
 				return err

@@ -104,19 +104,26 @@ func exportRange(ctx context.Context, out io.Writer, db, dir, source, route, blo
 	if err != nil {
 		return err
 	}
+	packed := make(hexutil.Bytes, 0, len(openings)*da.PackedOpeningBytes)
+	for _, o := range openings {
+		record := da.PackOpening(o.Z, o.Y, o.Commitment, o.Proof)
+		packed = append(packed, record[:]...)
+	}
 	return json.NewEncoder(out).Encode(struct {
 		Prepared                 da.Prepared
 		Target                   da.SettlementTarget
 		Parent, Post             protocol.Head
 		ParentOutbox, PostOutbox protocol.OutboxCheckpoint
 		Openings                 []opening
+		PackedOpenings           hexutil.Bytes
 		Facts                    []fact
-	}{p, view.SettlementTarget, parent, post, parentBox, postBox, openings, facts})
+	}{p, view.SettlementTarget, parent, post, parentBox, postBox, openings, packed, facts})
 }
 
 type opening struct {
-	Z, Y              common.Hash
-	Commitment, Proof hexutil.Bytes
+	Z, Y       common.Hash
+	Commitment kzg4844.Commitment
+	Proof      kzg4844.Proof
 }
 type fact struct {
 	Slot                      uint64
@@ -138,7 +145,7 @@ func rangeOpenings(a *da.Archive, p da.Prepared, instance common.Hash) ([]kzg484
 		if err != nil {
 			return nil, nil, err
 		}
-		openings[i] = opening{common.Hash(pos.Challenge(&blob, p.BlobVersionedHashes[i])), common.Hash(y), c[:], proof[:]}
+		openings[i] = opening{common.Hash(pos.Challenge(&blob, p.BlobVersionedHashes[i])), common.Hash(y), c, proof}
 	}
 
 	return blobs, openings, nil

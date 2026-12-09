@@ -15,6 +15,7 @@ import {
     L2_CALLER_FACTORY,
     L2_EXECUTOR_REGISTRY,
     L2_FEE_LEDGER,
+    L2_ETH,
     L1_ORIGIN,
     SYSTEM_CALLER
 } from "../contracts/l2/system/SystemAddresses.sol";
@@ -54,6 +55,7 @@ contract BridgeRootCacheTest is Test {
             "L2ExecutorRegistry.sol:L2ExecutorRegistry", abi.encode(registryOwner, executor), L2_EXECUTOR_REGISTRY
         );
         deployCodeTo("L2FeeLedger.sol:L2FeeLedger", L2_FEE_LEDGER);
+        deployCodeTo("L2BridgeETH.sol:L2BridgeETH", L2_ETH);
         vm.prank(owner);
         invoke(vm.parseJsonBytes(v, ".enable"));
         latest = abi.decode(vm.parseJsonBytes(v, ".origin"), (L1Origin.Origin));

@@ -235,8 +235,7 @@ fn maximum_signed_record_matches_geth_openings() -> anyhow::Result<()> {
             _ => {
                 let mut reordered = hashes.clone();
                 reordered.swap(0, 1);
-                changed.blobHashesCommitment =
-                    metis_da_blob::manifest::blob_hashes_commitment(&reordered);
+                changed.blobHashesRoot = metis_da_blob::manifest::blob_hash_root(&reordered);
             }
         }
         assert_ne!(changed.id(), id);
@@ -266,25 +265,63 @@ fn maximum_signed_record_matches_geth_openings() -> anyhow::Result<()> {
 }
 
 #[test]
-fn publication_position_vector() -> anyhow::Result<()> {
-    use alloy_primitives::B256;
-    use metis_da_blob::manifest::publication_id;
+fn ordered_blob_merkle_root() -> anyhow::Result<()> {
+    use alloy_primitives::{B256, keccak256};
+    use alloy_sol_types::SolValue;
+    use metis_da_blob::manifest::blob_hash_root;
     #[derive(serde::Deserialize)]
     struct Vector {
-        instance: B256,
-        batch: B256,
-        offset: u32,
         hashes: Vec<B256>,
-        id: B256,
+        boundaries: Vec<Boundary>,
+        #[serde(flatten)]
+        range: Boundary,
+    }
+    #[derive(serde::Deserialize)]
+    struct Boundary {
+        #[serde(default)]
+        total: usize,
+        root: B256,
+        offset: usize,
+        count: usize,
+        proof: Vec<B256>,
     }
     let v: Vector = serde_json::from_str(include_str!(
-        "../../../spec/testvectors/da/publication.json"
+        "../../../spec/testvectors/da/merkle-range.json"
     ))?;
-    assert_eq!(
-        publication_id(v.instance, v.batch, v.offset, &v.hashes),
-        v.id
-    );
-    assert_ne!(publication_id(v.instance, v.batch, 0, &v.hashes), v.id);
+    let leaf = keccak256(b"METIS_BLOB_LEAF_V1");
+    let node = keccak256(b"METIS_BLOB_NODE_V1");
+    for range in std::iter::once(v.range).chain(v.boundaries) {
+        let total = if range.total == 0 {
+            v.hashes.len()
+        } else {
+            range.total
+        };
+        let hashes: Vec<_> = (0..total).map(|i| v.hashes[i % 63]).collect();
+        assert_eq!(blob_hash_root(&hashes), range.root);
+
+        // Decompose the two disjoint real intervals into maximal aligned
+        // subtrees, independent of the depth-first verifier traversal.
+        let mut proof = Vec::new();
+        for (mut start, end) in [(0, range.offset), (range.offset + range.count, total)] {
+            while start < end {
+                let size = 1 << (end - start).ilog2().min(start.trailing_zeros());
+                let mut roots: Vec<_> = (start..start + size)
+                    .map(|i| keccak256((leaf, i as u32, hashes[i]).abi_encode_params()))
+                    .collect();
+                while roots.len() > 1 {
+                    roots = roots
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|pair| keccak256((node, pair[0], pair[1]).abi_encode_params()))
+                        .collect();
+                }
+                proof.push(roots[0]);
+                start += size;
+            }
+        }
+        assert_eq!(proof, range.proof);
+    }
     Ok(())
 }
 
@@ -294,7 +331,7 @@ fn accepted_fulu_range_matches_native_blob_and_solidity_record() -> anyhow::Resu
     use alloy_sol_types::SolValue;
     use metis_da_blob::{
         manifest::BatchManifest,
-        settlement::{Opening, OpeningPosition, SettlementPublicValues, opening_digest},
+        settlement::{OpeningPosition, SettlementPublicValues, opening_digest, pack_opening},
     };
     use metis_protocol::{BlockIDDomain, Hash};
     let vector: serde_json::Value = serde_json::from_str(include_str!(
@@ -333,15 +370,13 @@ fn accepted_fulu_range_matches_native_blob_and_solidity_record() -> anyhow::Resu
             .trim_start_matches("0x"),
     )?;
     let proof = hex::decode(opening["Proof"].as_str().unwrap().trim_start_matches("0x"))?;
-    let abi_opening = Opening {
+    let packed = pack_opening(
         z,
         y,
-        commitmentHi: B256::from_slice(&commitment[..32]),
-        commitmentLo: alloy_primitives::FixedBytes::from_slice(&commitment[32..]),
-        proofHi: B256::from_slice(&proof[..32]),
-        proofLo: alloy_primitives::FixedBytes::from_slice(&proof[32..]),
-    };
-    assert_eq!(abi_opening.abi_encode(), bytes("openingABI")?);
+        commitment.as_slice().try_into()?,
+        proof.as_slice().try_into()?,
+    );
+    assert_eq!(packed.as_slice(), bytes("packedOpenings")?);
     assert_eq!(
         [&hashes[0][..], &z[..], &y[..], &commitment, &proof].concat(),
         bytes("pointEvaluationInput")?,

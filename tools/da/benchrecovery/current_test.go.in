@@ -1,0 +1,38 @@
+package l1sync
+
+import (
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+
+	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/internal/dastore"
+)
+
+type recoveryCarriers map[l1Event]publicationCarrier
+
+func newRecoveryCarriers() recoveryCarriers {
+	return make(recoveryCarriers)
+}
+
+func bindRecoveryRoot(m *da.BatchManifest, hashes []common.Hash) {
+	m.BlobHashesRoot = da.BlobHashRoot(hashes)
+}
+
+func (s *recoveryScenario) addCarrier(b *testing.B, offset int, block uint64, hashes []common.Hash) {
+	data, err := publicationLogArgs.Pack(uint32(offset), uint32(len(hashes)))
+	log := types.Log{BlockNumber: block, Topics: []common.Hash{daPublished, s.id}, Data: benchmarkResult(b, data, err)}
+	s.logs = append(s.logs, log)
+	s.carriers[eventPoint(log)] = publicationCarrier{hashes, BeaconBlobLocation{Timestamp: block * 12}}
+}
+
+func (s recoveryScenario) verifyCoverage(b *testing.B) []common.Hash {
+	entry := s.entry
+	selected, err := s.selectPublications(entry.Register, entry.Accept, s.logs)
+	entry.Blobs = benchmarkResult(b, selected, err)
+	hashes, _, err := s.verifyPublicationCoverage(entry, s.carriers)
+	return benchmarkResult(b, hashes, err)
+}
+
+func checkArchiveManifest(*testing.B, dastore.Archives, da.BatchManifest, common.Hash) {}

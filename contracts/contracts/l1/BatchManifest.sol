@@ -21,8 +21,8 @@ struct BatchManifest {
     bytes32 replayCommitment;
     /// @dev Length of the encoded batch stream in bytes before Blob padding.
     uint64 encodedLength;
-    /// @dev Keccak-256 of the ABI-encoded ordered Blob versioned hashes.
-    bytes32 blobHashesCommitment;
+    /// @dev Position-bound Merkle root of the ordered Blob versioned hashes.
+    bytes32 blobHashesRoot;
 }
 
 /// @dev Derive the domain-separated identifier of a manifest.
@@ -30,14 +30,4 @@ struct BatchManifest {
 /// @return Batch identifier.
 function batchId(BatchManifest memory manifest) pure returns (bytes32) {
     return keccak256(abi.encode(keccak256("METIS_BATCH_V1"), manifest));
-}
-
-/// @dev Bind a transaction's ordered blob hashes to their starting position in a batch.
-/// @param instance Settlement instance ID.
-/// @param batch Batch identifier.
-/// @param offset Zero-based starting blob index.
-/// @param hashes Versioned hashes in transaction order.
-/// @return Publication identifier.
-function publicationId(bytes32 instance, bytes32 batch, uint32 offset, bytes32[] memory hashes) pure returns (bytes32) {
-    return keccak256(abi.encode(keccak256("METIS_PUBLICATION_V1"), instance, batch, offset, hashes));
 }

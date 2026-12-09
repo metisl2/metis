@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
-	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core"
@@ -93,11 +92,11 @@ func TestBlobOpening(t *testing.T) {
 	}
 }
 
-func TestSettlementOpeningABI(t *testing.T) {
+func TestPackedSettlementOpening(t *testing.T) {
 	vector, err := jsonfile.Read[struct {
-		OpeningABI, PointEvaluationInput hexutil.Bytes
-		BlobVersionedHashes              []common.Hash
-		Opening                          struct {
+		PackedOpenings, PointEvaluationInput hexutil.Bytes
+		BlobVersionedHashes                  []common.Hash
+		Opening                              struct {
 			Z, Y       common.Hash
 			Commitment kzg4844.Commitment
 			Proof      kzg4844.Proof
@@ -107,18 +106,9 @@ func TestSettlementOpeningABI(t *testing.T) {
 		t.Fatal(err)
 	}
 	o := vector.Opening
-	var args abi.Arguments
-	for _, name := range []string{"bytes32", "bytes32", "bytes32", "bytes16", "bytes32", "bytes16"} {
-		typ, err := abi.NewType(name, "", nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		args = append(args, abi.Argument{Type: typ})
-	}
-	encoded, err := args.Pack(o.Z, o.Y, [32]byte(o.Commitment[:32]), [16]byte(o.Commitment[32:]),
-		[32]byte(o.Proof[:32]), [16]byte(o.Proof[32:]))
-	if err != nil || !bytes.Equal(encoded, vector.OpeningABI) {
-		t.Fatalf("opening ABI differs from vector: %v", err)
+	packed := PackOpening(o.Z, o.Y, o.Commitment, o.Proof)
+	if !bytes.Equal(packed[:], vector.PackedOpenings) {
+		t.Fatal("packed opening differs from vector")
 	}
 	hash := kzg4844.CalcBlobHashV1(sha256.New(), &o.Commitment)
 	input := bytes.Join([][]byte{hash[:], o.Z[:], o.Y[:], o.Commitment[:], o.Proof[:]}, nil)
@@ -134,7 +124,7 @@ func TestSettlementOpeningABI(t *testing.T) {
 // Maximum canonical acceptRange envelope for the development verifier. The Solidity
 // ABI and the full nonzero Accepted storage write set are checked in L1Settlement.t.sol.
 func TestMaximumDevelopmentSettlementGasComponents(t *testing.T) {
-	const calldataBytes = 30692
+	const calldataBytes = 22116
 	// Treat every ABI byte as nonzero to bound both zero/nonzero charging regimes.
 	data := bytes.Repeat([]byte{0xff}, calldataBytes)
 	from, to := common.Address{1}, common.Address{2}
@@ -143,8 +133,8 @@ func TestMaximumDevelopmentSettlementGasComponents(t *testing.T) {
 		amsterdam        bool
 		intrinsic, floor uint64
 	}{
-		{"Osaka", false, 512072, 1248680},
-		{"Amsterdam", true, 506072, 1979288},
+		{"Osaka", false, 374856, 905640},
+		{"Amsterdam", true, 368856, 1430424},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rules := params.Rules{IsIstanbul: true, IsOsaka: true, IsAmsterdam: tc.amsterdam}

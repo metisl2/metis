@@ -20,9 +20,9 @@ import (
 
 var (
 	batchRegistered    = crypto.Keccak256Hash([]byte("BatchRegistered(bytes32,bytes)"))
-	daPublished        = crypto.Keccak256Hash([]byte("DAPublished(bytes32,bytes32,uint32)"))
+	daPublished        = crypto.Keccak256Hash([]byte("DAPublished(bytes32,uint32,uint32)"))
 	manifestLogArgs    = abiArgs("bytes")
-	publicationLogArgs = abiArgs("uint32")
+	publicationLogArgs = abiArgs("uint32", "uint32")
 )
 
 func abiArgs(names ...string) abi.Arguments {
@@ -58,7 +58,7 @@ func parseRegistered(log types.Log, r route) (*batch, error) {
 	}
 	id, err := m.ID()
 	if err != nil || id != log.Topics[1] || m.NetworkInstanceID != r.Network ||
-		m.StartHeight == 0 || m.StartHeight > m.EndHeight || m.BlobCount() == 0 || m.DACodecVersion != da.DevelopmentCodecVersion || m.BlobHashesCommitment == (common.Hash{}) || m.AuthListCommitment == (common.Hash{}) {
+		m.StartHeight == 0 || m.StartHeight > m.EndHeight || m.BlobCount() == 0 || m.DACodecVersion != da.DevelopmentCodecVersion || m.BlobHashesRoot == (common.Hash{}) || m.AuthListCommitment == (common.Hash{}) {
 		return nil, errors.New("registered batch differs from settlement manifest")
 	}
 	return &batch{id: id, manifest: m}, nil
@@ -170,15 +170,19 @@ func verifyExecutionBlock(h *types.Header, opened executionBlock) error {
 	return nil
 }
 
-func (b *batch) publicationOffset(log types.Log) (uint32, error) {
-	if len(log.Topics) != 3 || log.Topics[0] != daPublished || log.Topics[1] != b.id || len(log.Data) != common.HashLength {
-		return 0, errors.New("invalid DA publication log")
+func (b *batch) publicationSlice(log types.Log) (offset, count int, err error) {
+	if len(log.Topics) != 2 || log.Topics[0] != daPublished || log.Topics[1] != b.id || len(log.Data) != 2*common.HashLength {
+		return 0, 0, errors.New("invalid DA publication log")
 	}
 	values, err := publicationLogArgs.Unpack(log.Data)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	return values[0].(uint32), nil
+	start, size := values[0].(uint32), values[1].(uint32)
+	if size == 0 || int64(start)+int64(size) > int64(b.manifest.BlobCount()) {
+		return 0, 0, errors.New("DA publication is outside manifest positions")
+	}
+	return int(start), int(size), nil
 }
 
 type l1Event struct {

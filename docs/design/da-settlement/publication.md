@@ -27,7 +27,7 @@ This document is the only valid special design for the DA/ZK subsystem. The main
 | Segment | Complete Record's continuous sequence and independent compressed packaging |
 | Batch | Collection of Records with Continuous and Same Source State Transitions, a Complete Batch corresponds to a Single Settlement Range |
 | Manifest / BatchID | Batch encoding, range, parent tail identity, Replay commitment, and a commitment to the ordered Blob versioned hashes / specification commitment |
-| Publication / PublicationID | The immutable segment registration and content identity of the real transaction Blob granted to the L1 entry does not equal the validity of Batch. |
+| Publication / Blob coverage | Successful Ethereum Blob transactions authenticate positions in one Manifest. The bitmap authorizes DA coverage for settlement. |
 | StateAnchor | H/Consensus ID/CL Root, E/Execution Hash/EL Root, Unified anchor for applicable Outbox checkpoint |
 | DA Proof / State Proof / History Proof | Binding of carriers for the same Replay / Complete STF / Verification of actual consumed Ethereum historical facts |
 | Accepted | The atomic record of L1Settlement accepting a complete Batch. The acceptance transaction itself may still be unfinalized |
@@ -57,7 +57,7 @@ flowchart TD
     N --> D[Go DA Tool: Replay / Segment / Blob / Manifest]
     N --> W[Go Witness Export]
     D --> A[DA Archive]
-    D -->|publishBatch / publishDA| S[L1Settlement]
+    D -->|publishDA| S[L1Settlement]
     D -->|Prepared Batch / untrusted handoff| P[Rust Prover Host]
     A -->|verified by content identity| P
     S -->|authenticated L1 View: parent / Publication| P
@@ -190,19 +190,24 @@ struct BatchManifest {
     last_block_id: Hash256,
     replay_commitment: Hash256,
     encoded_length: u64,
-    blob_hashes_commitment: Hash256,
+    blob_hashes_root: Hash256,
 }
 ```
 
-Non-empty continuous H, `end >= start >= 1`, with exactly `end-start+1` number of records; the parent is the true consensus BlockID for start-1; the final ID matches the actual last record; the source STF Profile remains constant throughout the Batch. The approved historical plan authenticates the Profile in each signed Open. The codec field selects the DA encoding, and the authenticated settlement route selects the Settlement and History Profiles. The Batch Manifest is frozen after being generated from the complete Blob encoding and KZG Commitment; it does not include the Blob within which it promises to be stored, and does not contain future PublicationID, transaction/block hash, Proof, or AcceptedID.
+Non-empty continuous H, `end >= start >= 1`, with exactly `end-start+1` number of records; the parent is the true consensus BlockID for start-1; the final ID matches the actual last record; the source STF Profile remains constant throughout the Batch. The approved historical plan authenticates the Profile in each signed Open. The codec field selects the DA encoding, and the authenticated settlement route selects the Settlement and History Profiles. The Batch Manifest is frozen after being generated from the complete Blob encoding and KZG Commitment; it does not include the Blob within which it promises to be stored, and does not contain future transaction/block hash, Proof, or AcceptedID.
 
 ```text
-BatchID = Keccak256(abi.encode(DOMAIN_BATCH, BatchManifest))
-BlobHashesCommitment = Keccak256(abi.encode(orderedBlobVersionedHashes))
-BlobCount = ceil(EncodedLength / 126976)
+D(label) = keccak256(UTF8(label))
+N = 1 + (EncodedLength - 1) / 126976
+M = nextPowerOfTwo(N)
+leaf(i) = keccak256(abi.encode(D("METIS_BLOB_LEAF_V1"), uint32(i), versionedHash[i]))
+pad(i)  = keccak256(abi.encode(D("METIS_BLOB_PAD_V1"), uint32(i)))
+node(l,r) = keccak256(abi.encode(D("METIS_BLOB_NODE_V1"), l, r))
+blobHashesRoot = keccak256(abi.encode(D("METIS_BLOB_ROOT_V1"), uint32(N), treeRoot))
+BatchID = keccak256(abi.encode(D("METIS_BATCH_V1"), BatchManifest))
 ```
 
-The initial official publication provides a complete Manifest via calldata, and the event includes the canonical bytes (including wrapper scenarios). In subsequent cases, the BatchID alone may be referenced. The node must be able to obtain the original text from the canonical Ethereum history and verifiable archives, without relying on a private API.
+Check `1 <= EncodedLength <= 16 MiB` before deriving `1 <= N <= 133`. The tree uses the ordered real leaves at positions `[0,N)` and the indexed padding leaves at `[N,M)`. A parent hashes its left and right child in that order. At N=1 the only leaf is the tree root. The root binds the number and order of the hashes, including repeated hashes at distinct positions. Every publication carries the complete ten-word Manifest. The first successful publication emits those exact ABI bytes, including when invoked through a wrapper.
 
 ### 5.2 Batch-local Rolling Accumulator
 
@@ -225,7 +230,7 @@ Development Codec version is 1. `DOMAIN_BATCH`, `DOMAIN_INIT`, `DOMAIN_RECORD`, 
 |---|---|
 | Native CL/EL/Signatures | Source Protocol/Execution Profile: Standard SSZ SHA-256, Metis outer ID/SignDigest, and Consensus SMT Keccak-256, as well as standard EL/signature primitives inheritance |
 | Replay Record, Accumulator, Full Blob Summary | Keccak-256 (Independent Domain for Record/Accumulator; Blob D_i is a full, fixed-length raw byte digest, with the outer KZG transcript binding used for specific purposes and instances) |
-| BatchID, PublicationID, OpeningDigest, AcceptedID | Keccak-256 + specification ABI encoding, independent Domain |
+| BatchID, OpeningDigest, AcceptedID | Keccak-256 + specification ABI encoding, independent Domain |
 | History Facts: Summary, CheckpointID, TaskID, InputCommitment, Custom Content/Artifact ID | Keccak-256 + corresponding independent Domain, standardized encoding; does not replace Ethereum's original root, nor verify backend identity or journal |
 | KZG Challenge | Keccak-256 wide Hash-to-Field with independent domain (BLS12-381 scalar domain, §6.1 candidate precise construction pending freeze/audit) |
 | Ethereum Versioned Hash / KZG / MPT / SSZ | It strictly inherits and applies the Ethereum Fork (Versioned Hash; the SHA-256 standard remains unchanged for Beacon SSZ). |
@@ -259,7 +264,7 @@ z_i = WideInteger(h0 || h1) mod r
 
 The use of unambiguous fixed-length transcripts; `Counter0/Counter1`, field width, end order, wide integer interpretation, scalar specification encoding, mapping deviation, and security parameters must be specially frozen and reviewed. This construction represents a challenge equivalent to Metis custom Blob, and no modification to Ethereum’s native KZG, Versioned Hash, standard Blob proof, or point evaluation precompile is allowed. The Prover’s optional z.DA Guest must parse the complete Manifest with a trusted Profile to calculate the BatchID; each Blob verifies its length and element specifications, the D_i and y_i values for the same byte; the evaluation follows the Ethereum KZG evaluation-form interpolation, with locking of 4096 root permutations/bit reversals, the branches where z falls within the evaluation domain, and the domain element boundaries. The §4 decoding, §3 Record structure validation, H/quantity/head and tail identity binding, and §5.2 cumulative commitment are executed using the same complete Blob stream. The Guest does not independently claim the validity of Record state transitions; this is handed over to the State Guest.
 
-L1 `acceptRange` receives one ordered static `Opening` per Blob. The six ABI words are `(bytes32 z, bytes32 y, bytes32 commitmentHi, bytes16 commitmentLo, bytes32 proofHi, bytes16 proofLo)`. Split each 48-byte KZG value after its first 32 bytes. The final 16 bytes are left aligned in their ABI word. The precompile receives exactly 192 bytes of `versionedHash || z || y || commitmentHi || commitmentLo || proofHi || proofLo`, omitting ABI padding. L1 derives the versioned hash from the complete commitment, checks the Manifest commitment and calls the point-evaluation precompile for every Blob. Success requires the two exact 32-byte return words for the 4096 field elements and BLS modulus. `OpeningDigest` retains the ordered position, hash and coordinates. The approved aggregation proof binds the full Blob digest and challenge derivation to the same BatchID, network and settlement instance.
+L1 `acceptRange` receives a byte string of exactly `160 * N` bytes in Manifest order. Each entry is `z[32] || y[32] || commitment[48] || proof[48]`. Before calling the precompile, L1 derives each versioned hash from its full commitment and rebuilds the ordered Merkle root. The point-evaluation precompile receives the versioned hash followed by the 160-byte entry. Success requires the two exact 32-byte return words for the 4096 field elements and BLS modulus. `OpeningDigest` commits to the ordered position, hash and coordinates. The DA Guest independently rebuilds the root and BatchID and derives evaluations from the full Blob witnesses. The approved aggregation proof binds the full Blob transcript to the same BatchID, network and settlement instance.
 
 Soundness relies on KZG binding, hash collision resistance/random oracle modeling, and proof of soundness. If the actual Blob polynomial p differs from Witness q, the degree of the difference polynomial is at most 4095; there is a uniform probability of being bounded at independent random points. The actual transcript can be affected by choices such as Batch/Blob/Manifest that attackers may attempt, and it is necessary to evaluate grinding, mapping deviations, multiple Blobs/multiple attempts, and security margins of the proof backend. The probability of a single attempt cannot be directly used as the system’s security bit length. This scheme is a selected cryptographic candidate; independent review, counterexamples, and actual proofs are required to activate the access control; verification using mock or ordinary KZG Blobs cannot replace equivalent proof.
 
@@ -329,18 +334,15 @@ BuildCursor    = checked(PreparedHeight + 1)
 - When a restart, L1 Reorg, accepted changes, Profile/route changes, or non-recoverable artifacts occur, the coverage is derived based on the latest inspected L1 parent anchor and the complete durable task. Expired or partially overlapping Batch instances cannot be intercepted for suffix acceptance; only the remaining history of un-covered Batch instances that have not been effectively continuously frozen can be used to rebuild a new Batch. If the complete subsequent Batch can still match the replanned continuous chain and applicable routes, the original immutable artifact can be reused. Tasks removed from coverage must not alter the old BatchID/byte or prematurely destroy materials that may still be used for Reorg recovery. L1 rollback allows the locally derived cursor to be rolled back, without rolling back the originally authenticated history of L2. When an activity candidate is frozen, the local task chain/planning phase and the latest observed parent anchor are reviewed; expired instances are replanned first, and the cursor is not advanced as a valid new coverage. All derived cursors can be rebuilt, without increasing L1 Storage, and do not participate in BlockID/StateRoot/Signer or Safe Head authority.
 - The Prover can generate proofs binding its parent StateAnchor (which is only a conditional input pending precursor verification) and BatchID/Accumulator in parallel according to §9.4 after subsequent Batch Preparation; however, the actual `acceptRange` still must wait for the current L1 parent anchor and complete Publication coverage to match the Batch, with sequential acceptance of consecutive ranges as per §11.2. Early construction/proofing does not allow skipping steps, accepting partial Batches, or accepting across Batches.
 
-### 7.2 Publication Identity
+### 7.2 Authenticated Blob Coverage
 
-```text
-PublicationID = Keccak256(abi.encode(DOMAIN_PUBLICATION,
-    SettlementInstanceID, BatchID, BlobOffset, OrderedBlobVersionedHashes))
-```
+`publishDA(manifest, offset, rangeProof)` requires the immediate caller's DA permission. It checks the Manifest's network, codec, nonzero AuthList commitment and Blob root, positive encoded length within the hard bound, and nonzero heights within a single configured Source Profile. Starting at transaction Blob index zero, it counts nonzero `BLOBHASH` values up to `N - offset` and requires a zero terminator at the next index. The positive count and offset define the covered interval.
 
-`publishBatch(manifest, blobOffset, blobCount)` derives the BatchID and registers the typed Manifest on its first successful publication. The first event carries `abi.encode(manifest)`. `publishDA(batchID, blobOffset, blobCount)` publishes against an existing registration. Both authorize the immediate DA Publisher, require a positive count within the full Blob range, read the actual nonzero `BLOBHASH(0..count-1)` and require `BLOBHASH(count) == 0`. The first publication may start at any valid offset. Duplicate content is idempotent in storage and each successful publication has its own transaction event.
+Open the root by walking the tree from left to right in depth-first order. Compute covered leaves from the transaction Blob hashes with their Batch positions. Consume one proof node for each disjoint subtree entirely below N. Compute indexed padding locally. A fixed precomputed root for a fully padded subtree is equivalent to hashing the indexed leaves at runtime. Split every mixed real/padded subtree, even if disjoint. Consume exactly the supplied nodes. The maximum tree depth is eight and the maximum canonical proof is 16 nodes.
 
-The minimum Storage does not maintain independent slots per Blob, variable Batch completion status, DA height cursors, or cancellation or timeout queues. Subsequent actual Blobs may not correspond to the index in the Manifest; such registration remains merely a factual carrier, and it will be rejected as a valid override during recovery/acceptance. The Manifest with an existing BatchID must not be modified. The historical revocation by the actual publisher does not invalidate its previously legally registered records. The Publication coverage in a single `acceptRange` must be a complete, ordered, gap-free, and non-overlapping set of index partitions, with each PublicationID recalculated and checked against the current specified L1 Storage; events alone cannot be relied upon. Multiple actual locations with the same Hash are valid, and no location should be omitted merely because the content is identical.
+After authentication, OR the interval mask into `publishedBitmap[BatchID]`. A previously zero bitmap emits `BatchRegistered(BatchID, abi.encode(manifest))`. Each successful call emits `DAPublished(BatchID, offset, count)`, including duplicates. The union is idempotent and commutative. The first publication may start at any valid offset, and Publishers may overlap, compete, or retransmit. A later authorization change does not invalidate prior successful coverage. Coverage is current Ethereum state and carries no independent finality or bridge authorization.
 
-The repository Publisher signs `publishBatch` for each slice so a retry can restore the registration after a reorg. It journals each signed version and the ordered Blob index with its BatchID, offset and settlement target before broadcast. The target consists of Ethereum chain ID, genesis hash, L1Settlement proxy address, settlement instance and settlement Profile. Resume only after authenticating the same target. Another target may reuse the frozen DA and starts its own task. Reconciliation checks the canonical successful receipt, the registry address, offset and exact PublicationID. The type-3 transaction supplies the ordered hashes. A consumed nonce permits a fresh transaction only after checking the chain for the missing position. An orphaned inclusion reopens the task. A temporary failure to read the source or authenticate the route delays new work. Previously accepted records retain the deadline established by the first record, and frozen Prepared objects remain readable.
+The Publisher journals signed versions and the ordered Blob index with their BatchID, offset, and settlement target before broadcast. The target includes Ethereum chain ID and genesis hash, proxy address, settlement instance and Profile. Another target may reuse the frozen DA with its own task identity. Reconcile a position against the canonical bitmap and locate its successful carrier receipt by BatchID, offset, count, and actual transaction hashes. Reconcile the sender nonce at the same sampled head before replacing an orphaned publication. A temporary failure to authenticate the route or obtain the frozen canonical carrier delays publication.
 
 ### 7.3 Batch Handoff Protocol and Independent Data Acquisition
 
@@ -357,7 +359,7 @@ struct BatchProofRequest {
 }
 ```
 
-`BlobRef` involves binding indices, expected Versioned Hash, and bounded retrieval positioning; the fixed Blob length is defined in §4, while the specific object format/protocol remains to be finalized. `PublicationRef` can locate Ethereum block/tx/log, PublicationID, offset/count, etc. Actual evidence must be independently verified by the Prover; the Included/Safe/Finalized flags provided by the sender are not accepted. Positioning, mirroring, notification IDs, transmission signatures, and future submitters do not alter the BatchID or change the public input. Use the complete canonical Manifest bytes. A height or hash list in a notification cannot substitute for them. The parent anchor is a full-field candidate; it must be authenticated according to §9.4 and match the parent identity of the Manifest; when independently discovered from L1, the request can be constructed independently without relying on the original Publisher to provide this field.
+`BlobRef` involves binding indices, expected Versioned Hash, and bounded retrieval positioning; the fixed Blob length is defined in §4, while the specific object format/protocol remains to be finalized. `PublicationRef` can locate Ethereum block/tx/log and offset/count, etc. Actual evidence must be independently verified by the Prover; the Included/Safe/Finalized flags provided by the sender are not accepted. Positioning, mirroring, notification IDs, transmission signatures, and future submitters do not alter the BatchID or change the public input. Use the complete canonical Manifest bytes. A height or hash list in a notification cannot substitute for them. The parent anchor is a full-field candidate; it must be authenticated according to §9.4 and match the parent identity of the Manifest; when independently discovered from L1, the request can be constructed independently without relying on the original Publisher to provide this field.
 
 | Logical Interface | Behavior and Returns |
 |---|---|

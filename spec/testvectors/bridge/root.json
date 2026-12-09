@@ -1,14 +1,14 @@
 {
   "identity": {
-    "sourceDomain": "0xef23c41b40ad5ef514a9cebfeaa70a5e221164f69ca9f527c0cfcf8a235e0614",
+    "sourceDomain": "0xdf38aef8253f2a71a35ce8ac8af650ccbb0d3df95ea6cf6981bed4196a454c42",
     "outboxInstanceId": "0x0000000000000000000000000000000000000000000000000000000000000001",
     "commitmentVersion": 1,
-    "epochCapacity": 300,
+    "epochCapacity": 3,
     "epoch": 0,
     "epochStartNonce": 0,
-    "epochCount": 1,
-    "rootGlobalCount": 1,
-    "root": "0x6eddfeb0757dabac797cad5acb8915029f329b2476e6d48e8f8971e822e9cfbd"
+    "epochCount": 3,
+    "rootGlobalCount": 3,
+    "root": "0xb966ba6aa2aef7eb0809a2c9772927adb7f5437f00ea0f0828a5fe55f031263d"
   },
-  "id": "0x678855e9ba1735e4b458c995622661f31d533f28177230a151293088b3379eb2"
+  "id": "0x14ccb4685afbe4ed81c977c23abf03ff201fa936ef032e92d96aff9961e0d7f2"
 }

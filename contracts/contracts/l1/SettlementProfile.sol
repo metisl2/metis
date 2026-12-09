@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
 
+import {BLOB_ROOT} from "./BlobCoverage.sol";
 import {HistoryRegistry} from "./HistoryRegistry.sol";
 
 /// @dev Identifies the exact external program and verifier configuration approved for production.
@@ -37,6 +38,7 @@ function productionSettlementProfile(
             sourceSchedule,
             codec,
             keccak256("METIS_KZG_BINDING_V1"),
+            BLOB_ROOT,
             address(history),
             history.network(),
             history.instance(),

@@ -1,6 +1,6 @@
 // Historical storage positions of the approved L1Settlement implementation.
 // Slot 8 stores the Genesis source-profile array length. Its elements are out of line,
-// so the Accepted mapping remains at slot 13.
+// so the Accepted mapping remains at slot 12.
 import assert from "node:assert/strict";
 import { encodeAbiParameters, keccak256, parseAbiParameters, toHex } from "viem";
 
@@ -12,7 +12,8 @@ const slots = {
   settlementInstance: 6n,
   settlementProfile: 7n,
   sourceProfiles: 8n,
-  acceptedRecords: 13n,
+  publishedBitmap: 10n,
+  acceptedRecords: 12n,
 };
 
 export function verifySettlementLayout(layout) {

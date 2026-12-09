@@ -6,6 +6,7 @@ import {
   encodeEventTopics,
   parseAbiParameters,
   slice,
+  toEventSelector,
   toFunctionSelector,
   toHex,
 } from "viem";
@@ -53,7 +54,9 @@ const config = {
   },
 };
 for (const width of [1280, 390]) {
-  test(`blue theme renders controls and wallet dialog at ${width}px`, async ({ page }, testInfo) => {
+  test(`blue theme renders controls and wallet dialog at ${width}px`, async ({
+    page,
+  }, testInfo) => {
     await page.setViewportSize({ width, height: 900 });
     await page.route("**/bridge-config.json", (route) =>
       route.fulfill({ json: { pairs: [config] } }),
@@ -62,7 +65,10 @@ for (const width of [1280, 390]) {
     await page.goto("/");
     await expect(page.locator("header")).toHaveCSS("background-color", "rgb(15, 23, 42)");
     await expect(page.locator("nav [aria-current]")).toHaveCSS("color", "rgb(37, 99, 235)");
-    await expect(page.locator(".network-strip")).toHaveCSS("background-color", "rgb(239, 246, 255)");
+    await expect(page.locator(".network-strip")).toHaveCSS(
+      "background-color",
+      "rgb(239, 246, 255)",
+    );
     const primary = page.locator(".primary");
     await expect(primary).toHaveCSS("background-color", "rgb(37, 99, 235)");
     await expect(primary).toHaveCSS("color", "rgb(255, 255, 255)");
@@ -77,7 +83,10 @@ for (const width of [1280, 390]) {
     await page.locator(".wallet-btn").click();
     await expect(page.getByRole("dialog")).toBeVisible();
     await expect(page.locator(".modal")).toHaveCSS("color", "rgb(30, 41, 59)");
-    await expect(page.locator(".modal-overlay")).toHaveCSS("background-color", "rgba(15, 23, 42, 0.5)");
+    await expect(page.locator(".modal-overlay")).toHaveCSS(
+      "background-color",
+      "rgba(15, 23, 42, 0.5)",
+    );
     await page.keyboard.press("Escape");
     await expect(page.getByRole("dialog")).not.toBeVisible();
   });
@@ -581,19 +590,23 @@ test("refund confirmation simulates the reviewed opening after a newer Accepted 
         break;
       case "eth_getLogs": {
         const filter = params[0];
-        if (filter.address === config.proof.settlement)
+        if (filter.address === config.proof.settlement) {
+          const acceptedTopic = toEventSelector(
+            "RangeAccepted(uint64,uint64,bytes32,bytes32," + postType + "," + postType + ")",
+          );
+          expect(filter.topics[0]).toBe(acceptedTopic);
           result = [
             {
               ...log,
               address: filter.address,
-              topics: [filter.topics[0], accepted, h(42)],
+              topics: [acceptedTopic, accepted, h(42)],
               data: encodeAbiParameters(
-                parseAbiParameters("uint64,uint64," + postType + "," + postType + ",bytes32[]"),
-                [38n, 40n, post, post, [h(43)]],
+                parseAbiParameters("uint64,uint64," + postType + "," + postType),
+                [38n, 40n, post, post],
               ),
             },
           ];
-        else if (chain === config.l2.chainId)
+        } else if (chain === config.l2.chainId)
           result = [
             {
               ...log,

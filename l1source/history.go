@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
@@ -133,6 +135,13 @@ func (r Reference) beacon(ctx context.Context, path string, out any) error {
 		return fmt.Errorf("beacon %s: %w", path, rpc.HTTPError{StatusCode: resp.StatusCode, Status: resp.Status})
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
+}
+
+// Blobs returns the Beacon node's untrusted Blob bytes in block order.
+func (r Reference) Blobs(ctx context.Context, slot uint64) ([]hexutil.Bytes, error) {
+	var response struct{ Data []hexutil.Bytes }
+	err := r.beacon(ctx, "/eth/v1/beacon/blobs/"+strconv.FormatUint(slot, 10), &response)
+	return response.Data, err
 }
 
 func (r Reference) finalityEvidence(ctx context.Context, a Authority, el *ethclient.Client) (*History, error) {

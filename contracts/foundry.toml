@@ -1,6 +1,6 @@
 [profile.default]
 src = "contracts"
-fs_permissions = [{ access = "read", path = "out" }, { access = "read-write", path = "cache/l1" }, { access = "read", path = "../spec/testvectors/bridge" }, { access = "read", path = "../spec/testvectors/da/maximum-record-openings.json" }, { access = "read", path = "../spec/testvectors/da/publication.json" }, { access = "read", path = "../spec/testvectors/da/deferred-profiles.json" }, { access = "read", path = "../spec/testvectors/da/accepted-range.json" }, { access = "read", path = "../spec/testvectors/da/settlement-profile.json" }]
+fs_permissions = [{ access = "read", path = "out" }, { access = "read-write", path = "cache/l1" }, { access = "read", path = "../spec/testvectors/bridge" }, { access = "read", path = "../spec/testvectors/da/maximum-record-openings.json" }, { access = "read", path = "../spec/testvectors/da/merkle-range.json" }, { access = "read", path = "../spec/testvectors/da/deferred-profiles.json" }, { access = "read", path = "../spec/testvectors/da/accepted-range.json" }, { access = "read", path = "../spec/testvectors/da/settlement-profile.json" }]
 out = "out"
 libs = ["dependencies"]
 solc = "0.8.39"

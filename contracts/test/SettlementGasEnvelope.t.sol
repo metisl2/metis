@@ -6,12 +6,12 @@ import {TransparentUpgradeableProxy} from "@openzeppelin/contracts/proxy/transpa
 import {L1Settlement} from "../contracts/l1/L1Settlement.sol";
 import {HistoryRegistry} from "../contracts/l1/HistoryRegistry.sol";
 import {DevelopmentProofFixtures} from "../contracts/dev/l1/DevelopmentProofFixtures.sol";
-import {BatchManifest, batchId, publicationId} from "../contracts/l1/BatchManifest.sol";
+import {blobRoot} from "../contracts/l1/BlobCoverage.sol";
+import {BatchManifest, batchId} from "../contracts/l1/BatchManifest.sol";
 import {
     StateAnchor,
     OutboxCheckpoint,
     SettlementPublicValues,
-    Opening,
     OpeningPosition
 } from "../contracts/l1/SettlementRange.sol";
 
@@ -44,8 +44,8 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
 
     function testWorstCalldataByteCostFitsTransactionCap() external pure {
         // Both forks charge at most 12 extra intrinsic gas when an ABI byte becomes nonzero.
-        assertEq(CALL_GAS + 12 * uint256(30692), 13_368_304);
-        assertLt(uint256(13_368_304), 1 << 24);
+        assertEq(CALL_GAS + 12 * uint256(22116), 13_265_392);
+        assertLt(uint256(13_265_392), 1 << 24);
     }
 
     function testMaximumSettlementTransactionOsaka() external {
@@ -129,7 +129,7 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
         if (parentH != 0) {
             // Seed a previously accepted parent. The real proxy must read and verify the complete anchor.
             vm.store(address(registry), bytes32(uint256(4)), bytes32(uint256(parentH)));
-            uint256 base = uint256(keccak256(abi.encode(parentH, uint256(13))));
+            uint256 base = uint256(keccak256(abi.encode(parentH, uint256(12))));
             bytes32[12] memory record = [
                 NETWORK,
                 PROFILE,
@@ -161,14 +161,17 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
         infinity[0] = 0xc0;
         bytes32 versioned = bytes32(uint256(uint248(uint256(sha256(infinity)))) | (uint256(1) << 248));
         bytes32[] memory hashes = new bytes32[](MAX_OPENINGS);
-        Opening[] memory opens = new Opening[](MAX_OPENINGS);
+        bytes memory opens = new bytes(uint256(MAX_OPENINGS) * 160);
         OpeningPosition[] memory positions = new OpeningPosition[](MAX_OPENINGS);
-        uint32[] memory cover = new uint32[](MAX_OPENINGS);
         for (uint32 i; i < MAX_OPENINGS; ++i) {
             hashes[i] = versioned;
-            cover[i] = 1;
-            opens[i] = Opening(bytes32(uint256(i) + 1), 0, bytes32(infinity), 0, bytes32(infinity), 0);
-            positions[i] = OpeningPosition(i, versioned, opens[i].z, 0);
+            bytes32 z = bytes32(uint256(i) + 1);
+            bytes memory opening = abi.encodePacked(z, bytes32(0), infinity, infinity);
+            uint256 offset = uint256(i) * 160;
+            assembly ("memory-safe") {
+                mcopy(add(add(opens, 32), offset), add(opening, 32), 160)
+            }
+            positions[i] = OpeningPosition(i, versioned, z, 0);
         }
         BatchManifest memory manifest = BatchManifest(
             NETWORK,
@@ -180,20 +183,10 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
             post.consensusBlockID,
             INSTANCE,
             16 << 20,
-            keccak256(abi.encode(hashes))
+            blobRoot(hashes)
         );
         bytes32 id = batchId(manifest);
-        // Every singleton lookup has a distinct cold key, including equal hashes at different positions.
-        vm.store(address(registry), keccak256(abi.encode(id, uint256(10))), bytes32(uint256(MAX_OPENINGS)));
-        bytes32[] memory one = new bytes32[](1);
-        one[0] = versioned;
-        for (uint32 i; i < MAX_OPENINGS; ++i) {
-            vm.store(
-                address(registry),
-                keccak256(abi.encode(publicationId(INSTANCE, id, i, one), uint256(11))),
-                bytes32(uint256(1))
-            );
-        }
+        vm.store(address(registry), keccak256(abi.encode(id, uint256(10))), bytes32((uint256(1) << MAX_OPENINGS) - 1));
         SettlementPublicValues memory values = SettlementPublicValues(
             NETWORK,
             INSTANCE,
@@ -208,8 +201,8 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
         bytes memory proof = abi.encode(keccak256(abi.encode(values)));
         verifier.pin(abi.encode(values), proof);
         bytes memory data =
-            abi.encodeCall(L1Settlement.acceptRange, (manifest, cover, opens, values.historyCheckpointID, post, proof));
-        assertEq(data.length, 30692);
+            abi.encodeCall(L1Settlement.acceptRange, (manifest, opens, values.historyCheckpointID, post, proof));
+        assertEq(data.length, 22116);
         gasSpent = _execute(data);
         assertEq(registry.latestAcceptedHeight(), post.consensusHeight);
     }

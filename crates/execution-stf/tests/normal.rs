@@ -894,7 +894,7 @@ fn maximum_recovery_settlement() -> Result<()> {
                     (Bytes::new(), vec![])
                 };
                 if final_batch {
-                    assert_eq!((h, signed.header.kind, original.len()), (6, 3, 1_059_776));
+                    assert_eq!((h, signed.header.kind, original.len()), (6, 3, 1_063_708));
                 }
                 range.advance(&original, &witness, &header, &requests, &[], None)?;
                 Ok(())

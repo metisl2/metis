@@ -2,7 +2,7 @@
 // Fulu CL/EL pair. The only shared inputs with a publisher are the deployment
 // configuration and the approved Metis Genesis.
 import { parseProtocolJSON } from "./protocol-json.mjs";
-import { blobHashCommitment, publicationCarrier, publicationCover } from "./publication-cover.mjs";
+import { blobHashRoot, publicationCarrier, blobPositions, earlierLog } from "./blob-coverage.mjs";
 import { checkpointRecoveryCommand } from "../go-command.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -107,7 +107,7 @@ assert.equal(BigInt(chainId), BigInt(authority.chain.chainId));
 const abi = JSON.parse(readFileSync("contracts/out/L1Settlement.sol/L1Settlement.json")).abi;
 const event = (name) => abi.find((e) => e.type === "event" && e.name === name);
 const tuple = parseAbiParameters(
-  "(bytes32 networkInstanceId, uint32 daCodecVersion, bytes32 authListCommitment, uint64 startHeight, uint64 endHeight, bytes32 parentBlockId, bytes32 lastBlockId, bytes32 replayCommitment, uint64 encodedLength, bytes32 blobHashesCommitment)",
+  "(bytes32 networkInstanceId, uint32 daCodecVersion, bytes32 authListCommitment, uint64 startHeight, uint64 endHeight, bytes32 parentBlockId, bytes32 lastBlockId, bytes32 replayCommitment, uint64 encodedLength, bytes32 blobHashesRoot)",
 );
 const domain = (s) => keccak256(stringToHex(s));
 const blobPayloadBytes = 4096 * 31;
@@ -278,8 +278,8 @@ async function derive(view) {
     );
     assert.equal(id, log.args.batchID);
     const count = Math.ceil(Number(m.encodedLength) / blobPayloadBytes);
-    assert.equal(await read("batchBlobCount", [id]), count);
-    batches.set(id, { id, m, count, publications: [] });
+    await verifyReceipt(log);
+    batches.set(id, { id, m, count, registration: log, publications: [] });
   }
 
   async function blockData(log) {
@@ -326,13 +326,20 @@ async function derive(view) {
     );
   }
   for (const log of published) {
-    const { batchID, publicationID, blobOffset } = log.args;
+    const { batchID, offset, count } = log.args;
     const batch = batches.get(batchID);
-    if (!batch || blobOffset >= batch.count) continue;
-    assert.equal(await read("publications", [publicationID]), true);
-    await verifyReceipt(log);
-    const tx = await client.getTransaction({ hash: log.transactionHash });
-    batch.publications.push(publicationCarrier(instance, log, tx));
+    if (!batch) continue;
+    assert(earlierLog(batch.registration, log) && offset + count <= batch.count);
+    const acceptance = accepted.get(batchID);
+    if (acceptance && !earlierLog(log, acceptance)) continue;
+    try {
+      await verifyReceipt(log);
+      const tx = await client.getTransaction({ hash: log.transactionHash });
+      batch.publications.push(publicationCarrier(log, tx));
+    } catch (error) {
+      // An unavailable copy need not block positions supplied by another transaction.
+      console.error(error.message);
+    }
   }
 
   let height = 0n,
@@ -347,57 +354,20 @@ async function derive(view) {
     if (m.startHeight > height + 1n) continue;
     const batch = { batchID: id, startHeight: m.startHeight, endHeight: m.endHeight };
     const acceptance = accepted.get(id);
-    let hashes;
-    let sources = publications;
-    if (acceptance) {
-      await verifyReceipt(acceptance);
-      const earlier = publications.filter(
-        (p) =>
-          p.blockNumber < acceptance.blockNumber ||
-          (p.blockNumber === acceptance.blockNumber && p.logIndex < acceptance.logIndex),
-      );
-      const byID = new Map(earlier.map((p) => [p.args.publicationID, p]));
-      hashes = [];
-      for (const publication of acceptance.args.publicationIDs) {
-        const found = byID.get(publication);
-        assert.ok(found, "missing accepted publication");
-        assert.equal(found.args.blobOffset, hashes.length, "accepted publication offset");
-        hashes.push(...found.args.versionedHashes);
-      }
-      sources = earlier;
-    } else {
-      hashes = workIndices.get(id);
-      if (!hashes) {
-        blockers.push({ ...batch, reason: "blobIndexUnavailable" });
-        continue;
-      }
-    }
-    if (
-      !Array.isArray(hashes) ||
-      hashes.length !== count ||
-      blobHashCommitment(hashes) !== m.blobHashesCommitment
-    ) {
-      blockers.push({ ...batch, reason: "validationFailed" });
+    if (acceptance) await verifyReceipt(acceptance);
+    const positions = blobPositions(count, publications);
+    if (positions.size !== count) {
+      const missing = Array.from({ length: count }, (_, i) => i).find((i) => !positions.has(i));
+      blockers.push({ ...batch, reason: "publicationIncomplete", blobIndex: missing });
       continue;
     }
-    const positions = new Map();
-    for (const log of sources) {
-      const { blobOffset, versionedHashes } = log.args;
-      if (!versionedHashes.every((hash, i) => hash === hashes[blobOffset + i])) continue;
-      for (let i = 0; i < versionedHashes.length; i++) {
-        const index = blobOffset + i;
-        const refs = positions.get(index) ?? [];
-        refs.push({ log, index: i });
-        positions.set(index, refs);
-      }
-    }
-    if (!publicationCover(hashes, sources)) {
-      const missing = hashes.findIndex((_, i) => !positions.has(i));
-      blockers.push({
-        ...batch,
-        reason: "publicationIncomplete",
-        blobIndex: missing >= 0 ? missing : undefined,
-      });
+    const hashes = Array.from({ length: count }, (_, i) => positions.get(i)[0].hash);
+    const indexed = workIndices.get(id);
+    if (
+      blobHashRoot(hashes) !== m.blobHashesRoot ||
+      (indexed && (indexed.length !== count || indexed.some((hash, i) => hash !== hashes[i])))
+    ) {
+      blockers.push({ ...batch, reason: "validationFailed" });
       continue;
     }
     const dir = mkdtempSync(join(tmpdir(), "metis-da-"));

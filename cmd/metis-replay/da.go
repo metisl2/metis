@@ -19,6 +19,7 @@ import (
 	"github.com/metisl2/metis/internal/dastore"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 )
@@ -79,13 +80,14 @@ func daCommand() *cobra.Command {
 	evidence := f.String("l1-evidence", "", "archived finalized L1 publication evidence")
 	history := f.String("history", "", "directory containing any required H.history.json witnesses")
 	config := f.String("archive-config", "", "JSON array of S3 DA archives")
+	references := f.String("references", "", "optional L1 CL/EL references for Beacon Blob recovery")
 	dir := f.String("datadir", "", "independent offline destination directory")
 	through := f.Uint64("through", 0, "target Accepted consensus height")
 	resume := f.Bool("resume", false, "continue the installed history")
 	snapshot := f.String("snapshot-datadir", "", "closed node directory containing an authenticated snapshot anchor")
 	var id common.Hash
 	f.TextVar(&id, "accepted-id", common.Hash{}, "target AcceptedID")
-	for _, name := range []string{"network", "route", "l1-evidence", "history", "archive-config", "datadir", "through", "accepted-id"} {
+	for _, name := range []string{"network", "route", "l1-evidence", "history", "datadir", "through", "accepted-id"} {
 		_ = cmd.MarkFlagRequired(name)
 	}
 	cmd.RunE = withReplaySignals(func(cmd *cobra.Command, _ []string) error {
@@ -97,11 +99,23 @@ func daCommand() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		archives, err := dastore.Open(cmd.Context(), *config)
-		if err != nil {
-			return err
+		var sources replayBlobSources
+		if *references != "" {
+			primary, independent, err := l1source.ReadReferences(*references)
+			if err != nil {
+				return err
+			}
+			sources.beacon = []l1source.Reference{primary, independent}
 		}
-		return replayDA(cmd.Context(), cmd.OutOrStdout(), image, *dir, *history, *snapshot, *resume, batches, archives)
+		if *config != "" {
+			sources.archives, err = dastore.Open(cmd.Context(), *config)
+			if err != nil {
+				return err
+			}
+		} else if len(sources.beacon) == 0 {
+			return errors.New("archive configuration or Beacon references required")
+		}
+		return replayDA(cmd.Context(), cmd.OutOrStdout(), image, *dir, *history, *snapshot, *resume, batches, sources)
 	})
 	return cmd
 }
@@ -127,7 +141,7 @@ type replayCheckpoint struct {
 	Head       protocol.Head
 }
 
-func replayDA(ctx context.Context, out io.Writer, image *genesis.Image, dir, history, snapshot string, resume bool, batches []l1sync.BatchPublication, archives dastore.Archives) (err error) {
+func replayDA(ctx context.Context, out io.Writer, image *genesis.Image, dir, history, snapshot string, resume bool, batches []l1sync.BatchPublication, sources replayBlobSources) (err error) {
 	if len(batches) == 0 {
 		return errors.New("finalized publication evidence required")
 	}
@@ -162,7 +176,7 @@ func replayDA(ctx context.Context, out io.Writer, image *genesis.Image, dir, his
 	}
 	defer func() { err = errors.Join(err, json.NewEncoder(out).Encode(result)) }()
 	for _, batch := range batches {
-		head, gap := replayBatch(ctx, image, n, history, batch, archives)
+		head, gap := replayBatch(ctx, image, n, history, batch, sources)
 		if gap == nil {
 			if err := saveReplayCheckpoint(filepath.Dir(checkpointPath), checkpointPath, replayCheckpoint{batch.ID, head}); err != nil {
 				gap = &replayGap{head.H, batch.Accepted.BatchID, nil, err.Error()}
@@ -224,17 +238,14 @@ func (g *replayGap) Error() string {
 	return fmt.Sprintf("replay stopped at H%d, Batch %s: %s", g.Height, g.BatchID, g.Reason)
 }
 
-func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, history string, batch l1sync.BatchPublication, archives dastore.Archives) (protocol.Head, *replayGap) {
+func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, history string, batch l1sync.BatchPublication, sources replayBlobSources) (protocol.Head, *replayGap) {
 	m, batchID := batch.Manifest, batch.Accepted.BatchID
 	bad := func(height uint64, blobIndex *int, cause error) (protocol.Head, *replayGap) {
 		return protocol.Head{}, &replayGap{height, batchID, blobIndex, cause.Error()}
 	}
-	if err := archives.VerifyManifest(ctx, m, batchID); err != nil {
-		return bad(m.StartHeight, nil, err)
-	}
 	blobs := make([]kzg4844.Blob, len(batch.BlobVersionedHashes))
 	for i := range blobs {
-		blob, err := archives.ReadBlob(ctx, m, batchID, i, batch.BlobVersionedHashes[i])
+		blob, err := sources.read(ctx, image.SourceAuthority(), batch, i)
 		if err != nil {
 			return bad(m.StartHeight, &i, err)
 		}

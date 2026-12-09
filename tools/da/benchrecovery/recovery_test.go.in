@@ -1,0 +1,236 @@
+package l1sync
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"hash/crc32"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync/atomic"
+	"syscall"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto/kzg4844"
+
+	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/internal/dastore"
+	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/protocol"
+)
+
+const recoveryFixtureSHA256 = "1d0834a6caa66c24e13d1ddfee7ce3c8d33b94d9f66166f4e9d1b66348e4372e"
+
+type recoveryScenario struct {
+	batch
+	route    route
+	entry    publicationRange
+	logs     []types.Log
+	hashes   []common.Hash
+	carriers recoveryCarriers
+}
+
+func benchmarkResult[T any](b *testing.B, value T, err error) T {
+	b.Helper()
+	if err != nil {
+		b.Fatal(err)
+	}
+	return value
+}
+
+func cpuMicros(b *testing.B) int64 {
+	b.Helper()
+	var usage syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &usage); err != nil {
+		b.Fatal(err)
+	}
+	return (int64(usage.Utime.Sec)+int64(usage.Stime.Sec))*1_000_000 +
+		int64(usage.Utime.Usec) + int64(usage.Stime.Usec)
+}
+
+func makeRecoveryScenario(b *testing.B, manifest da.BatchManifest, hashes []common.Hash) recoveryScenario {
+	if manifest.BlobCount() != len(hashes) {
+		manifest.EncodedLength = uint64(len(hashes) * da.BlobCapacity)
+	}
+	bindRecoveryRoot(&manifest, hashes)
+	batchID, err := manifest.ID()
+	benchmarkResult(b, batchID, err)
+	test := recoveryScenario{
+		batch: batch{id: batchID, manifest: manifest},
+		entry: publicationRange{
+			Register: types.Log{BlockNumber: 1},
+			Accept:   types.Log{BlockNumber: uint64(len(hashes)) + 3},
+		},
+		hashes:   hashes,
+		carriers: newRecoveryCarriers(),
+	}
+	test.route.Instance = common.Hash{1}
+
+	// Match the reverse-order six-Blob slices and singleton retransmission
+	// used for the common cases of the publication gas benchmark.
+	offsets := []int{len(hashes) - 1}
+	for offset := 0; offset < len(hashes)-1; offset += 6 {
+		offsets = append(offsets, offset)
+	}
+	slices.Reverse(offsets[1:])
+	for order, offset := range offsets {
+		end := min(offset+6, len(hashes)-1)
+		if offset == len(hashes)-1 {
+			end++
+		}
+		test.addCarrier(b, offset, uint64(order+2), hashes[offset:end])
+	}
+	test.addCarrier(b, len(hashes)-1, uint64(len(offsets)+2), hashes[len(hashes)-1:])
+	return test
+}
+
+func BenchmarkDARecovery(b *testing.B) {
+	dir := os.Getenv("METIS_DA_BENCHMARK_FIXTURE")
+	input, err := jsonfile.Read[struct {
+		Prepared struct {
+			Manifest            da.BatchManifest
+			BlobVersionedHashes []common.Hash
+		}
+	}](filepath.Join(dir, "gloas.inputs.json"))
+	benchmarkResult(b, input, err)
+	raw, err := os.ReadFile(filepath.Join(dir, "gloas.blobs"))
+	benchmarkResult(b, raw, err)
+	hashes := input.Prepared.BlobVersionedHashes
+	if len(hashes) != 133 || len(raw) != len(hashes)*len(kzg4844.Blob{}) ||
+		fmt.Sprintf("%x", sha256.Sum256(raw)) != recoveryFixtureSHA256 {
+		b.Fatal("unexpected benchmark fixture")
+	}
+	for _, n := range []int{1, 9, 128, 129, 133} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			test := makeRecoveryScenario(b, input.Prepared.Manifest, hashes[:n])
+			b.Run("coverage", func(b *testing.B) {
+				var got []common.Hash
+				start := cpuMicros(b)
+				for b.Loop() {
+					got = test.verifyCoverage(b)
+				}
+				b.ReportMetric(float64(cpuMicros(b)-start)/float64(b.N), "CPU-us/op")
+				if !slices.Equal(got, test.hashes) {
+					b.Fatal("publication verification changed Blob hash order")
+				}
+			})
+			b.Run("archive", func(b *testing.B) {
+				benchmarkArchiveRecovery(b, test, raw, dir)
+			})
+		})
+	}
+}
+
+func benchmarkArchiveRecovery(b *testing.B, test recoveryScenario, raw []byte, dir string) {
+	b.Setenv("AWS_ACCESS_KEY_ID", "local-fixture")
+	b.Setenv("AWS_SECRET_ACCESS_KEY", "local-fixture")
+	b.Setenv("AWS_SESSION_TOKEN", "")
+	b.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	b.Setenv("AWS_CONFIG_FILE", filepath.Join(b.TempDir(), "aws-config"))
+	b.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(b.TempDir(), "aws-credentials"))
+
+	const bucket = "da-benchmark"
+	m := test.manifest
+	manifest, err := m.ABIEncode()
+	benchmarkResult(b, manifest, err)
+	objects := map[string][]byte{"/" + bucket + "/" + dastore.ManifestKey(m.NetworkInstanceID, test.id): manifest}
+	blobBytes := len(kzg4844.Blob{})
+	for i := range test.hashes {
+		objects["/"+bucket+"/"+dastore.BlobKey(m.NetworkInstanceID, test.id, i)] = raw[i*blobBytes : (i+1)*blobBytes]
+	}
+	checksums := make(map[string]string, len(objects))
+	for path, data := range objects {
+		checksum := binary.BigEndian.AppendUint32(nil, crc32.ChecksumIEEE(data))
+		checksums[path] = base64.StdEncoding.EncodeToString(checksum)
+	}
+	var gets, readBytes atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, ok := objects[r.URL.Path]
+		if !ok || r.Method != http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
+		gets.Add(1)
+		readBytes.Add(int64(len(data)))
+		w.Header().Set("x-amz-checksum-crc32", checksums[r.URL.Path])
+		if _, err := w.Write(data); err != nil {
+			b.Error(err)
+		}
+	}))
+	defer server.Close()
+	config := filepath.Join(b.TempDir(), "archive.json")
+	data, err := json.Marshal([]dastore.Target{{Bucket: bucket, Region: "us-east-1", Endpoint: server.URL}})
+	benchmarkResult(b, data, err)
+	if err := os.WriteFile(config, data, 0600); err != nil {
+		b.Fatal(err)
+	}
+	archives, err := dastore.Open(b.Context(), config)
+	benchmarkResult(b, archives, err)
+	var records []protocol.ReplayRecord
+	var domain protocol.BlockIDDomain
+	decode := len(test.hashes) == 133
+	if decode {
+		config, err := jsonfile.Read[struct{ BlockIDDomain common.Hash }]("../../genesis/profile.json")
+		domain = protocol.BlockIDDomain(benchmarkResult(b, config, err).BlockIDDomain)
+	}
+
+	recoverArchive := func() []kzg4844.Blob {
+		hashes := test.verifyCoverage(b)
+		checkArchiveManifest(b, archives, m, test.id)
+		blobs := make([]kzg4844.Blob, len(hashes))
+		for i, hash := range hashes {
+			blob, err := archives.ReadBlob(b.Context(), m, test.id, i, hash)
+			blobs[i] = benchmarkResult(b, blob, err)
+		}
+		if decode {
+			got, err := da.RecoverBatch(m, blobs, domain)
+			records = benchmarkResult(b, got, err)
+		}
+		return blobs
+	}
+	// Warm KZG and the HTTP connection before timing or counting requests.
+	_ = recoverArchive()
+	gets.Store(0)
+	readBytes.Store(0)
+	var blobs []kzg4844.Blob
+	start := cpuMicros(b)
+	for b.Loop() {
+		blobs = recoverArchive()
+	}
+	b.ReportMetric(float64(cpuMicros(b)-start)/float64(b.N), "CPU-us/op")
+	b.ReportMetric(float64(gets.Load())/float64(b.N), "S3-GET/op")
+	b.ReportMetric(float64(readBytes.Load())/float64(b.N), "S3-B/op")
+	for i, blob := range blobs {
+		if !bytes.Equal(blob[:], raw[i*blobBytes:(i+1)*blobBytes]) {
+			b.Fatalf("recovered Blob %d differs from shared input", i)
+		}
+	}
+	if decode {
+		if uint64(len(records)) != m.EndHeight-m.StartHeight+1 {
+			b.Fatal("recovered record count differs")
+		}
+		for i := range records {
+			path := filepath.Join(dir, "history", fmt.Sprintf("%d.ssz", m.StartHeight+uint64(i)))
+			signed, err := os.ReadFile(path)
+			benchmarkResult(b, signed, err)
+			rec, err := protocol.DecodeRecord(signed)
+			benchmarkResult(b, rec, err)
+			input, err := rec.ReplayInputs()
+			benchmarkResult(b, input, err)
+			want, err := protocol.MarshalSSZ(&input)
+			benchmarkResult(b, want, err)
+			got, err := protocol.MarshalSSZ(&records[i])
+			if !bytes.Equal(want, benchmarkResult(b, got, err)) {
+				b.Fatalf("recovered record %d differs from the signed history", records[i].Header.Height)
+			}
+		}
+	}
+}

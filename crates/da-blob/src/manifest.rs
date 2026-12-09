@@ -17,20 +17,6 @@ const STREAM_EXTENT_BYTES: usize = 4;
 pub const MAX_BATCH_BYTES: usize = 16 << 20;
 const MAX_SEGMENT_BYTES: usize = 4 << 20;
 
-/// Identity of an official registration, including its actual ordered transaction hashes.
-pub fn publication_id(instance: B256, batch: B256, offset: u32, hashes: &[B256]) -> B256 {
-    keccak256(
-        (
-            keccak256(b"METIS_PUBLICATION_V1"),
-            instance,
-            batch,
-            offset,
-            hashes,
-        )
-            .abi_encode_params(),
-    )
-}
-
 sol! {
     #[derive(Debug, serde::Deserialize)]
     struct BatchManifest {
@@ -52,13 +38,37 @@ sol! {
         bytes32 replayCommitment;
         /// Length of the encoded batch stream in bytes before Blob padding.
         uint64 encodedLength;
-        /// Keccak-256 of the ABI-encoded ordered Blob versioned hashes.
-        bytes32 blobHashesCommitment;
+        /// Position-bound Merkle root of the ordered Blob versioned hashes.
+        bytes32 blobHashesRoot;
     }
 }
 
-pub fn blob_hashes_commitment(hashes: &[B256]) -> B256 {
-    keccak256((hashes,).abi_encode_params())
+pub fn blob_hash_root(hashes: &[B256]) -> B256 {
+    let leaf = keccak256(b"METIS_BLOB_LEAF_V1");
+    let pad = keccak256(b"METIS_BLOB_PAD_V1");
+    let node = keccak256(b"METIS_BLOB_NODE_V1");
+    let width = hashes.len().next_power_of_two();
+    let mut tree: Vec<_> = (0..width)
+        .map(|i| match hashes.get(i) {
+            Some(hash) => keccak256((leaf, i as u32, *hash).abi_encode_params()),
+            None => keccak256((pad, i as u32).abi_encode_params()),
+        })
+        .collect();
+    let mut size = width;
+    while size > 1 {
+        size /= 2;
+        for i in 0..size {
+            tree[i] = keccak256((node, tree[2 * i], tree[2 * i + 1]).abi_encode_params());
+        }
+    }
+    keccak256(
+        (
+            keccak256(b"METIS_BLOB_ROOT_V1"),
+            hashes.len() as u32,
+            tree[0],
+        )
+            .abi_encode_params(),
+    )
 }
 
 impl BatchManifest {
@@ -68,7 +78,7 @@ impl BatchManifest {
             (1..=MAX_BATCH_BYTES).contains(&length)
                 && hashes.len() == length.div_ceil(CAPACITY)
                 && hashes.iter().all(|hash| hash[0] == 1)
-                && blob_hashes_commitment(hashes) == self.blobHashesCommitment,
+                && blob_hash_root(hashes) == self.blobHashesRoot,
             "ordered Blob hashes differ from Manifest"
         );
         Ok(())

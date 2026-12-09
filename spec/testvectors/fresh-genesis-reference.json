@@ -57,11 +57,11 @@
     },
     "Commitments": {
       "ConsensusStateRoot": "0xa750ddfd820c15f97ff9f86739718db26ddf4c1369aab1dcfc0245aa83d69774",
-      "ExecutionStateRoot": "0x50c7ba7483cedfa262723609a959e62a680f48d669f7935d1a0e01074e598eda",
-      "GenesisBlockID": "0xa1c386cf00b9d7a6f631c6f88431c0b964c8234e06c5e35a2d28ea6c6deda246",
-      "ExecutionBlockHash": "0xf620a0dade8f3aa6b369348ba6701c5523f810869a4346ce604cf11724ead0c6"
+      "ExecutionStateRoot": "0x368d1131352c6e135dbd44e14ab36c767c0665b066b8aaf1e79e589d001ad113",
+      "GenesisBlockID": "0x5e7127290150fcadb4589972cba9b0ddf1bbb4cb439c765f7c16595576104e36",
+      "ExecutionBlockHash": "0xc213e325a52ce8ede08bb68b5a71eea2daf995763747359b6bde9f7d49607599"
     },
-    "DumpSHA256": "fedbcc646ae06e33601a77d373d3083e2b7c8455bebe7ebca50808a01440cea0"
+    "DumpSHA256": "89cfd1c3a553f5218b875741c50b0d19d65b8ef8a310884a49f9ca9aa1be6a06"
   },
   "nonzero": {
     "ManifestOverrides": {
@@ -122,11 +122,11 @@
     },
     "Commitments": {
       "ConsensusStateRoot": "0xa750ddfd820c15f97ff9f86739718db26ddf4c1369aab1dcfc0245aa83d69774",
-      "ExecutionStateRoot": "0x860123ad453154d405a106218ecb30f73f6a0ad08826ad9d6512fb04ce20b89a",
-      "GenesisBlockID": "0x6eedfa405624812a6963da1da550c4f82fc04cd4c5258d7d9dbfe3e9a72fd1ff",
-      "ExecutionBlockHash": "0x8c05ea2f63615bff9162c827915df043fc88d888e81d6424ea10feeeedad11db"
+      "ExecutionStateRoot": "0x5b0551fe6857254aac481c622a9343f51b4c74364b836775903189e4f30f3641",
+      "GenesisBlockID": "0x339c87479dfd9426eb439fa113ce0ff378c5d40e298379a785a64f6701ebd78b",
+      "ExecutionBlockHash": "0x03490165acc2891279870f589a8fbfa450e7b55902d7d08b063294a94051defc"
     },
-    "DumpSHA256": "1977a7822b7367c87c573230db2ec1683212dd5e9fcc86a89dd461e541df6d70"
+    "DumpSHA256": "87b653ec8cf5b6dbe08830204da1a020a574228b88992c51ebab8dd485bdd75a"
   },
   "upgrades": {
     "ManifestOverrides": {

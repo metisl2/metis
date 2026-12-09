@@ -228,14 +228,6 @@ func TestFollowServesPreparedDuringStartupOutage(t *testing.T) {
 	if err != nil || oldOpenings[0].Z == otherOpenings[0].Z {
 		t.Fatal("settlement targets shared an opening challenge", err)
 	}
-	oldPublication, err := da.PublicationID(instance, prepared.ID, 0, prepared.BlobVersionedHashes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	newPublication, err := da.PublicationID(other.Instance, reused.ID, 0, reused.BlobVersionedHashes)
-	if err != nil || oldPublication == newPublication {
-		t.Fatal("settlement targets shared a publication ID", err)
-	}
 	// A different parent has one durable, unsealed record when the source goes away.
 	file, err := os.Open("spec/testvectors/requests/TestRejectedKeyRevealReplay.json.gz")
 	if err != nil {

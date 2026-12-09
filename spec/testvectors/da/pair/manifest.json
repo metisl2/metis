@@ -8,5 +8,5 @@
   "lastBlockId": "0x5e85da4a11a3ef1075fcc30e236482704f79e484f522ba652191e39da2458d85",
   "replayCommitment": "0x80e597916a18cfdadf545bcae75cf28df9ad74fd4aae70b8b7953bc85751f279",
   "encodedLength": 192812,
-  "blobHashesCommitment": "0x8da609b4bb1f152599cfacee0627d9df86a862c3d4d7df1dc921a24b62af70e2"
+  "blobHashesRoot": "0x9e81f8c5a2632181c4173065c5c2def39dfc266fbe594fa3c4db4187fefb834e"
 }

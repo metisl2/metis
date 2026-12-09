@@ -1,8 +1,15 @@
 // Capture the two submitted ordinary transactions and their applied origins for offline replay.
 import { bridgeRootIdentityID } from "@metisl2/sdk/bridge";
-import { zeroHash, encodeAbiParameters, decodeAbiParameters, decodeFunctionData } from "viem";
+import assert from "node:assert/strict";
+import {
+  zeroHash,
+  encodeAbiParameters,
+  decodeAbiParameters,
+  decodeFunctionData,
+  encodeFunctionData,
+} from "viem";
 
-export async function cacheVector(client, profile, manifest, bridge, route, abi) {
+export async function cacheVector(client, profile, manifest, bridge, route, abi, direct) {
   const address = profile.L2BridgeDispatcher,
     receiver = abi("L2BridgeDispatcher"),
     originABI = abi("L1Origin");
@@ -23,17 +30,31 @@ export async function cacheVector(client, profile, manifest, bridge, route, abi)
   const {
     args: [, start],
   } = decodeFunctionData({ abi: receiver, data: enable });
+  const {
+    args: [directIdentity, , envelope, aux],
+  } = decodeFunctionData({
+    abi: receiver,
+    data: direct,
+  });
   const call = decodeFunctionData({ abi: receiver, data: execute });
   let [identity, proof] = call.args;
   if (call.functionName === "executeMessages") {
     const batch = call.args[0];
-    const root = batch.roots[batch.ranges[0].rootIndex];
+    const id = bridgeRootIdentityID(directIdentity);
+    const root = batch.roots.find((entry) => bridgeRootIdentityID(entry.identity) === id);
+    assert(root, "selected message root missing from executed batch");
     identity = root.identity;
     [proof] = decodeAbiParameters(
       [receiver.find((entry) => entry.name === "execute").inputs[1]],
       root.authenticationEvidence,
     );
   }
+  assert.deepEqual(directIdentity, identity);
+  const single = encodeFunctionData({
+    abi: receiver,
+    functionName: "execute",
+    args: [identity, proof, envelope, aux],
+  });
   const applied = async (id) => {
     const origin = await client.readContract({
       address: profile.L1Origin,
@@ -79,6 +100,6 @@ export async function cacheVector(client, profile, manifest, bridge, route, abi)
     initial: await applied(start),
     origin: await applied(proof.originIdentity),
     enable,
-    execute,
+    execute: single,
   };
 }

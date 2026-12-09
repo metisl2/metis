@@ -17,7 +17,6 @@ import (
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
-	"github.com/metisl2/metis/internal/dastore"
 	"github.com/metisl2/metis/internal/l1sync"
 	"github.com/metisl2/metis/internal/noderun"
 	"github.com/metisl2/metis/l1source/checkpoint"
@@ -83,7 +82,7 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 		t.Fatal(err)
 	}
 	batch := l1sync.BatchPublication{Manifest: manifest, Accepted: checkpoint.VerifiedAccepted{BatchID: id, Head: post, Outbox: outbox}, ID: common.Hash{1}}
-	if err := replayDA(t.Context(), io.Discard, image, dst, "", "", false, []l1sync.BatchPublication{batch}, dastore.Archives{}); err == nil {
+	if err := replayDA(t.Context(), io.Discard, image, dst, "", "", false, []l1sync.BatchPublication{batch}, replayBlobSources{}); err == nil {
 		t.Fatal("accepted an unauthenticated publication value")
 	}
 

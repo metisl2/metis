@@ -1,0 +1,53 @@
+package l1sync
+
+import (
+	"slices"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+
+	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/internal/dastore"
+)
+
+type recoveryCarriers struct {
+	facts map[l1Event][]common.Hash
+	ids   []common.Hash
+}
+
+func newRecoveryCarriers() recoveryCarriers {
+	return recoveryCarriers{facts: make(map[l1Event][]common.Hash)}
+}
+
+func bindRecoveryRoot(m *da.BatchManifest, hashes []common.Hash) {
+	m.BlobHashesCommitment = da.BlobHashCommitment(hashes)
+}
+
+func (s *recoveryScenario) addCarrier(b *testing.B, offset int, block uint64, hashes []common.Hash) {
+	id, err := da.PublicationID(s.route.Instance, s.id, uint32(offset), hashes)
+	benchmarkResult(b, id, err)
+	data, err := publicationLogArgs.Pack(uint32(offset))
+	log := types.Log{BlockNumber: block, Topics: []common.Hash{daPublished, s.id, id}, Data: benchmarkResult(b, data, err)}
+	s.logs = append(s.logs, log)
+	s.carriers.facts[eventPoint(log)] = hashes
+	// Publications arrive in reverse position order. RangeAccepted lists the
+	// corresponding IDs in position order.
+	if !slices.Contains(s.carriers.ids, id) {
+		s.carriers.ids = slices.Insert(s.carriers.ids, 0, id)
+	}
+}
+
+func (s recoveryScenario) verifyCoverage(b *testing.B) []common.Hash {
+	entry := s.entry
+	selected, err := s.selectPublications(entry.Register, entry.Accept, s.logs, s.carriers.ids)
+	entry.Blobs = benchmarkResult(b, selected, err)
+	hashes, err := s.verifyPublicationCoverage(s.route, entry, s.carriers.ids, s.carriers.facts)
+	return benchmarkResult(b, hashes, err)
+}
+
+func checkArchiveManifest(b *testing.B, archives dastore.Archives, manifest da.BatchManifest, id common.Hash) {
+	if err := archives.VerifyManifest(b.Context(), manifest, id); err != nil {
+		b.Fatal(err)
+	}
+}

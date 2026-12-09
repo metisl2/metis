@@ -108,7 +108,7 @@ func TestRecoverSharedSegment(t *testing.T) {
 		{"ordered obligations", func(m *BatchManifest) { m.AuthListCommitment[0] ^= 1 }},
 		{"tail", func(m *BatchManifest) { m.LastBlockID[0] ^= 1 }},
 		{"range", func(m *BatchManifest) { m.EndHeight++ }},
-		{"carrier", func(m *BatchManifest) { m.BlobHashesCommitment = common.Hash{1} }},
+		{"carrier", func(m *BatchManifest) { m.BlobHashesRoot = common.Hash{1} }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := v.Manifest

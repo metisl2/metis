@@ -40,6 +40,13 @@ test "$(cast nonce "$registrar" --rpc-url "$el")" = "$nonce"
 node tools/da/accepted-evidence.mjs "$work"
 bash tools/da/replay-finalized.sh "$work" gloas "$work/recovered" > "$work/recovered.json"
 jq -e --slurpfile expected "$work/head.json" '.CommonHead==$expected[0] and .VerifiedThrough==5 and .Gap==null' "$work/recovered.json" >/dev/null
+if [[ ${2:-} == safe ]]; then
+  "$work/metis-replay" da --network "$work/source" --route "$work/route.json" \
+    --l1-evidence "$work/publication-evidence-gloas" --references "$work/sources.json" \
+    --accepted-id "$accepted" --through 5 --history "$work/history" \
+    --datadir "$work/recovered-from-beacon" > "$work/recovered-from-beacon.json"
+  jq -e --slurpfile archive "$work/recovered.json" '. == $archive[0]' "$work/recovered-from-beacon.json" >/dev/null
+fi
 METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_RECOVERED_SETTLEMENT="$PWD/$work" go test -count=1 ./rpc -run '^TestRecoveredSettlementRPC$'
 METIS_ACCEPTED_ARCHIVE="$PWD/$work" go test -count=1 ./l1source/checkpoint -run '^TestAcceptedEvidenceIdentity$'
 

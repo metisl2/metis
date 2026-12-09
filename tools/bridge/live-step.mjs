@@ -441,8 +441,8 @@ if (action.startsWith("asset-")) {
   const cached = cli("prepare-execution", "e2m", String(delivered.sourceNonce), "cached", block);
   await l2.call({ account: m.Operator, to: cached.to, data: cached.data });
   save("cache-vector.json", {
-    ...(await cacheVector(l2, a, m, cfg, route, abi)),
-    fee: Number(fee),
+    ...(await cacheVector(l2, a, m, cfg, route, abi, cached.data)),
+    fee: Number(first.fee.amountWei),
     messageID: delivered.messageID,
   });
   save("bridge-result.json", {

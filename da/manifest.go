@@ -17,16 +17,16 @@ import (
 
 // BatchManifest commits the encoded carrier and the uncompressed replay history.
 type BatchManifest struct {
-	NetworkInstanceID    common.Hash `abi:"networkInstanceId" json:"networkInstanceId"`       // Identity of the Metis network whose records are carried.
-	DACodecVersion       uint32      `abi:"daCodecVersion" json:"daCodecVersion"`             // Codec version for decoding the batch stream.
-	AuthListCommitment   common.Hash `abi:"authListCommitment" json:"authListCommitment"`     // Commitment to the ordered historical signature obligations.
-	StartHeight          uint64      `abi:"startHeight" json:"startHeight"`                   // First consensus height in the batch, inclusive.
-	EndHeight            uint64      `abi:"endHeight" json:"endHeight"`                       // Last consensus height in the batch, inclusive.
-	ParentBlockID        common.Hash `abi:"parentBlockId" json:"parentBlockId"`               // Consensus BlockID at the height immediately before the batch.
-	LastBlockID          common.Hash `abi:"lastBlockId" json:"lastBlockId"`                   // Consensus BlockID at the last height in the batch.
-	ReplayCommitment     common.Hash `abi:"replayCommitment" json:"replayCommitment"`         // Rolling commitment to the ordered canonical unsigned replay inputs.
-	EncodedLength        uint64      `abi:"encodedLength" json:"encodedLength"`               // Length of the encoded batch stream in bytes before Blob padding.
-	BlobHashesCommitment common.Hash `abi:"blobHashesCommitment" json:"blobHashesCommitment"` // Keccak-256 of the ABI-encoded ordered Blob versioned hashes.
+	NetworkInstanceID  common.Hash `abi:"networkInstanceId" json:"networkInstanceId"`   // Identity of the Metis network whose records are carried.
+	DACodecVersion     uint32      `abi:"daCodecVersion" json:"daCodecVersion"`         // Codec version for decoding the batch stream.
+	AuthListCommitment common.Hash `abi:"authListCommitment" json:"authListCommitment"` // Commitment to the ordered historical signature obligations.
+	StartHeight        uint64      `abi:"startHeight" json:"startHeight"`               // First consensus height in the batch, inclusive.
+	EndHeight          uint64      `abi:"endHeight" json:"endHeight"`                   // Last consensus height in the batch, inclusive.
+	ParentBlockID      common.Hash `abi:"parentBlockId" json:"parentBlockId"`           // Consensus BlockID at the height immediately before the batch.
+	LastBlockID        common.Hash `abi:"lastBlockId" json:"lastBlockId"`               // Consensus BlockID at the last height in the batch.
+	ReplayCommitment   common.Hash `abi:"replayCommitment" json:"replayCommitment"`     // Rolling commitment to the ordered canonical unsigned replay inputs.
+	EncodedLength      uint64      `abi:"encodedLength" json:"encodedLength"`           // Length of the encoded batch stream in bytes before Blob padding.
+	BlobHashesRoot     common.Hash `abi:"blobHashesRoot" json:"blobHashesRoot"`         // Position-bound Merkle root of the ordered Blob versioned hashes.
 }
 
 const DevelopmentCodecVersion = 1
@@ -44,7 +44,7 @@ var (
 			{Name: "networkInstanceId", Type: "bytes32"},
 			{Name: "daCodecVersion", Type: "uint32"}, {Name: "authListCommitment", Type: "bytes32"}, {Name: "startHeight", Type: "uint64"}, {Name: "endHeight", Type: "uint64"},
 			{Name: "parentBlockId", Type: "bytes32"}, {Name: "lastBlockId", Type: "bytes32"}, {Name: "replayCommitment", Type: "bytes32"},
-			{Name: "encodedLength", Type: "uint64"}, {Name: "blobHashesCommitment", Type: "bytes32"},
+			{Name: "encodedLength", Type: "uint64"}, {Name: "blobHashesRoot", Type: "bytes32"},
 		}
 		digest, err := abi.NewType("bytes32", "", nil)
 		if err != nil {
@@ -57,29 +57,6 @@ var (
 		return abi.Arguments{{Type: digest}, {Type: tuple}}
 	}()
 )
-
-var publicationDomain = crypto.Keccak256Hash([]byte("METIS_PUBLICATION_V1"))
-
-var publicationIDArgs = func() abi.Arguments {
-	var args abi.Arguments
-	for _, name := range []string{"bytes32", "bytes32", "bytes32", "uint32", "bytes32[]"} {
-		t, err := abi.NewType(name, "", nil)
-		if err != nil {
-			panic(err)
-		}
-		args = append(args, abi.Argument{Type: t})
-	}
-	return args
-}()
-
-// PublicationID binds the actual carrier hashes to a batch offset and settlement instance.
-func PublicationID(instance, batch common.Hash, offset uint32, hashes []common.Hash) (common.Hash, error) {
-	raw, err := publicationIDArgs.Pack(publicationDomain, instance, batch, offset, hashes)
-	if err != nil {
-		return common.Hash{}, err
-	}
-	return crypto.Keccak256Hash(raw), nil
-}
 
 func (m BatchManifest) ID() (common.Hash, error) {
 	data, err := manifestArguments.Pack(batchDomain, m)
@@ -205,19 +182,8 @@ func packManifest(m BatchManifest, segments []byte) (BatchManifest, []kzg4844.Bl
 		return BatchManifest{}, nil, nil, err
 	}
 	m.EncodedLength = uint64(len(stream))
-	m.BlobHashesCommitment = BlobHashCommitment(hashes)
+	m.BlobHashesRoot = BlobHashRoot(hashes)
 	return m, blobs, hashes, nil
-}
-
-// BlobHashCommitment hashes the canonical ABI encoding of a single bytes32[].
-func BlobHashCommitment(hashes []common.Hash) common.Hash {
-	raw := make([]byte, 2*common.HashLength, (2+len(hashes))*common.HashLength)
-	raw[common.HashLength-1] = common.HashLength
-	binary.BigEndian.PutUint64(raw[len(raw)-8:], uint64(len(hashes)))
-	for _, hash := range hashes {
-		raw = append(raw, hash[:]...)
-	}
-	return crypto.Keccak256Hash(raw)
 }
 
 // BlobCount checks the encoded extent before a caller allocates carrier storage.
@@ -237,7 +203,7 @@ func (m BatchManifest) VerifyBlobHashes(hashes []common.Hash) error {
 			return errors.New("invalid KZG versioned hash")
 		}
 	}
-	if BlobHashCommitment(hashes) != m.BlobHashesCommitment {
+	if BlobHashRoot(hashes) != m.BlobHashesRoot {
 		return errors.New("ordered blob hashes differ from manifest")
 	}
 	return nil

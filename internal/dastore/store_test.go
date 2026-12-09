@@ -40,7 +40,7 @@ func TestArchiveRequiresEveryReplica(t *testing.T) {
 	}
 	m := da.BatchManifest{
 		NetworkInstanceID: common.Hash{1}, EncodedLength: da.BlobCapacity + 1,
-		BlobHashesCommitment: da.BlobHashCommitment(hashes),
+		BlobHashesRoot: da.BlobHashRoot(hashes),
 	}
 	id := common.Hash{2}
 	key := "/second/" + BlobKey(m.NetworkInstanceID, id, 1)

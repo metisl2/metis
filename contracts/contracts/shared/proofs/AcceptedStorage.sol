@@ -11,7 +11,7 @@ library AcceptedStorage {
     uint256 internal constant NETWORK_SLOT = 5;
     uint256 internal constant INSTANCE_SLOT = 6;
     uint256 internal constant PROFILE_SLOT = 7;
-    uint256 internal constant ACCEPTED_RECORDS_SLOT = 13;
+    uint256 internal constant ACCEPTED_RECORDS_SLOT = 12;
 
     /// @dev Approved historical settlement proxy and implementation, bound to network, instance and profile.
     struct Route {
