@@ -257,7 +257,7 @@ func TestSignedHistoryHalt(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		header.Header.BodyRoot, err = next.Body.BodyRoot()
+		header.Header.BodyRoot, err = protocol.HashTreeRoot(&next.Body)
 		if err != nil {
 			t.Fatal(err)
 		}

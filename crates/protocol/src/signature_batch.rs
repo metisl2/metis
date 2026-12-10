@@ -98,7 +98,7 @@ pub fn initial_auth_list_commitment(
 pub fn append_auth_height(prior: B256, height: u64, roots: &[[u8; 32]]) -> Result<B256> {
     ensure!(
         (BASE_REPLAY_SIGNATURE_COUNT
-            ..=BASE_REPLAY_SIGNATURE_COUNT + 1 + usize::from(MAX_KEY_REVEALS_PER_CANDIDATE))
+            ..=BASE_REPLAY_SIGNATURE_COUNT + usize::from(MAX_KEY_REVEALS_PER_CANDIDATE))
             .contains(&roots.len()),
         "invalid obligation count"
     );
@@ -151,7 +151,7 @@ impl SignatureBatchVerifier {
     }
 
     /// Checks a height before advancing. The borrowed public keys and signatures
-    /// must be provided in Bid, optional RecoveryNotice, Result order. PoPs
+    /// must be provided in Bid, Result order. PoPs
     /// follow the candidate order up to the outcome committed by the record.
     pub fn push(
         &mut self,

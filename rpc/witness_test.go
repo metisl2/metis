@@ -74,7 +74,7 @@ func TestArchivedWitnessRPC(t *testing.T) {
 		name          string
 		height, count uint64
 	}{
-		{"wallet-interval", 9, 1},
+		{"wallet-interval", 8, 1},
 		{"full-block-interval", 4, 4},
 		{"state-block-interval", 4, 2},
 	} {

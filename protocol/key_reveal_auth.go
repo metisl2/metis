@@ -40,7 +40,7 @@ func (r *ReplayRecord) KeyRevealAuthStatements() ([]KeyRevealAuthStatement, erro
 	if err != nil || !bytes.Equal(canonical, r.OriginalInput) {
 		return nil, errors.New("noncanonical key reveal authentication candidate")
 	}
-	_, fault, err := r.Body.Evidence()
+	fault, err := r.Body.KeyRevealFault()
 	if err != nil {
 		return nil, err
 	}
@@ -72,7 +72,7 @@ func (r *ReplayRecord) KeyRevealAuthStatements() ([]KeyRevealAuthStatement, erro
 	context := AuthStatement{
 		Instance: o.Instance, Profile: o.ProtocolProfile, Height: o.Height,
 		ParentID: o.Parent.BlockID, ParentRoot: o.Parent.ConsensusRoot, Attempt: o.Attempt,
-		RecoveryRound: r.Body.DecisionRecoveryRound, Purpose: KeyRevealPoPSigning, ObjectID: bid.Payload,
+		Purpose: KeyRevealPoPSigning, ObjectID: bid.Payload,
 	}
 	list := make([]KeyRevealAuthStatement, 0, count)
 	for i, entry := range input.KeyReveals[:count] {

@@ -69,16 +69,30 @@ func TestPublicAuctionConflict(t *testing.T) {
 	otherSel.Selection.SignedTime++
 	otherSel.Selection.RevealDeadline++
 	otherSel.SelectionSignature = auctionTestSignature(t, v, protocol.SelectionSigning, &otherSel.Selection)
-	notice := func(round, at uint64) protocol.PublicAuction {
-		a := selected
-		n, err := consensus.RecoveryNotice(r, round, at)
+	newAttempt := next
+	winner := r.Winner
+	winner.Bid.AuctionID, err = next.Open.AuctionID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	winner.Bid.Payload = protocol.PayloadCommitment(protocol.Hash(winner.Bid.AuctionID), winner.Descriptor, nil)
+	winner.Signature = auctionTestSignature(t, s, protocol.BidSigning, &winner.Bid)
+	newAttempt.Winner = &winner
+	newAttempt.Selection, err = source.round().Selection(&protocol.Record{Open: next.Open, Winner: winner}, next.Open.BidDeadline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newAttempt.SelectionSignature = auctionTestSignature(t, v, protocol.SelectionSigning, &newAttempt.Selection)
+	withNotice := func(a protocol.PublicAuction, round, at uint64) protocol.PublicAuction {
+		n, err := protocol.NewRecoveryNotice(a.Open, a.Selection, round, at)
 		if err != nil {
 			t.Fatal(err)
 		}
 		sig := auctionTestSignature(t, v, protocol.NoticeSigning, &n)
-		a.Recovery = protocol.DecisionRecovery{DecisionRecoveryRound: round, ActualRecoveryNotice: &protocol.SignedRecoveryNotice{Notice: n, OriginalHeightValidatorSignature: sig[:]}}
+		a.Recovery = protocol.DeliveryRecovery{RecoveryRound: round, Notice: &protocol.SignedRecoveryNotice{Notice: n, OriginalHeightValidatorSignature: sig[:]}}
 		return a
 	}
+	notice := func(round, at uint64) protocol.PublicAuction { return withNotice(selected, round, at) }
 	later := selected.Selection.RevealDeadline + 1
 	first := notice(1, later)
 	forged := newOpen(open.Open.Attempt)
@@ -86,16 +100,36 @@ func TestPublicAuctionConflict(t *testing.T) {
 	if err := source.ObservePublicAuction(&open, &forged); err == nil || errors.Is(err, consensus.ErrSafetyHalt) {
 		t.Fatal("unauthenticated Open caused conflict or passed verification", err)
 	}
+	observer := installed(t, t.TempDir(), img)
+	defer func() { _ = observer.Close() }()
 	for _, pair := range [][2]protocol.PublicAuction{{open, next}, {open, selected}, {selected, selected}, {selected, first}, {first, notice(2, later+10)}} {
-		if err := source.ObservePublicAuction(&pair[0], &pair[1]); err != nil {
+		if err := observer.ObservePublicAuction(&pair[0], &pair[1]); err != nil {
 			t.Fatal("compatible signed observations", err)
 		}
 	}
 	for _, stale := range [][2]protocol.PublicAuction{{next, open}, {notice(2, later+10), first}} {
-		if err := source.ObservePublicAuction(&stale[0], &stale[1]); err == nil || errors.Is(err, consensus.ErrSafetyHalt) {
+		if err := observer.ObservePublicAuction(&stale[0], &stale[1]); err == nil || errors.Is(err, consensus.ErrSafetyHalt) {
 			t.Fatal("stale signed auction accepted or halted", err)
 		}
 	}
+	t.Run("out-of-order window neighbors", func(t *testing.T) {
+		n := installed(t, t.TempDir(), img)
+		defer func() { _ = n.Close() }()
+		fourth, third := notice(4, later+30), notice(3, later+20)
+		if err := n.ObservePublicAuction(nil, &first); err != nil {
+			t.Fatal(err)
+		}
+		if err := n.ObservePublicAuction(&first, &fourth); err != nil {
+			t.Fatal(err)
+		}
+		if err := n.ObservePublicAuction(&fourth, &third); !errors.Is(err, consensus.ErrSupersededDelivery) || n.Halted() {
+			t.Fatal("consistent old authorization should stay superseded", err)
+		}
+		overlap := notice(2, later+1)
+		if err := n.ObservePublicAuction(&fourth, &overlap); !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() {
+			t.Fatal("later Notice hid a conflicting older window", err)
+		}
+	})
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +139,7 @@ func TestPublicAuctionConflict(t *testing.T) {
 		restored = saved.Open.Open == selected.Open && bytes.Equal(saved.Open.Signature, selected.OpenSignature) &&
 			saved.Selected.Selection == selected.Selection && bytes.Equal(saved.Selected.Signature, selected.SelectionSignature)
 		return nil
-	}); err != nil || !restored {
+	}, func([]byte) error { return consensus.ErrSafetyHalt }); err != nil || !restored {
 		t.Fatalf("winner's original signed Open and Selection after restart: %v", err)
 	}
 	t.Run("winner circuit", func(t *testing.T) {
@@ -115,7 +149,7 @@ func TestPublicAuctionConflict(t *testing.T) {
 				n := installed(t, dir, img)
 				receive := func(a protocol.PublicAuction) error {
 					packet := protocol.AuctionRecord{Record: *r, OpenSignature: a.OpenSignature}
-					packet.Selection, packet.SelectionSignature, packet.Body.Recovery = a.Selection, a.SelectionSignature, a.Recovery
+					packet.Selection, packet.SelectionSignature, packet.Recovery = a.Selection, a.SelectionSignature, a.Recovery
 					_, err := n.SelectedInput(s, &packet, a.Plan, r.Winner.Bid.SequencerIndex)
 					return err
 				}
@@ -217,13 +251,135 @@ func TestPublicAuctionConflict(t *testing.T) {
 			defer func() { _ = validator.Close() }()
 			n := installed(t, t.TempDir(), img)
 			defer func() { _ = n.Close() }()
-			if _, err := validator.SignNotice(t.Context(), &first.Recovery.ActualRecoveryNotice.Notice); err != nil {
+			draft := *r
+			draft.Signature = nil
+			materials, err := protocol.MarshalSSZ(&draft)
+			if err != nil {
+				t.Fatal(err)
+			}
+			clock := testClock(r.Selection.SignedTime)
+			if _, err = validator.SignSelection(t.Context(), &r.Open, &r.Selection, materials, &clock); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := validator.SignNotice(t.Context(), &first.Recovery.Notice.Notice); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw}, nil, validator, nil); err == nil || n.Head() != r.Open.Parent {
 				t.Fatal("result ignored validator's durable higher round", err)
 			}
 		})
+		t.Run("conflicting signed Open evidence", func(t *testing.T) {
+			validator := validatorSigner(t, t.TempDir(), 1)
+			defer func() { _ = validator.Close() }()
+			n := installed(t, t.TempDir(), img)
+			defer func() { _ = n.Close() }()
+			other := forged
+			sig, err := validator.SignOpen(t.Context(), &other.Open, other.Plan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw}, nil, validator, nil); !errors.Is(err, consensus.ErrSafetyHalt) || n.Head() != r.Open.Parent {
+				t.Fatal("Result ignored a conflicting signed Open", err)
+			}
+			original, err := protocol.MarshalSSZ(&other.Open)
+			if err != nil {
+				t.Fatal(err)
+			}
+			evidence, err := storage.ReadConflictEvidence(n.cl)
+			if err != nil || !bytes.Contains(evidence, original) || !bytes.Contains(evidence, sig) {
+				t.Fatal("halt lost the original Open preimage or signature", err)
+			}
+		})
+		t.Run("delayed notice", func(t *testing.T) {
+			n := installed(t, t.TempDir(), img)
+			defer func() { _ = n.Close() }()
+			if err := n.Import(t.Context(), raw); err != nil {
+				t.Fatal(err)
+			}
+			if err := n.ObserveInstalledNotice(&selected); err != nil || n.Halted() {
+				t.Fatal("duplicate Selection changed installed height", err)
+			}
+			bad := first
+			forged := *first.Recovery.Notice
+			forged.OriginalHeightValidatorSignature = bytes.Clone(forged.OriginalHeightValidatorSignature)
+			forged.OriginalHeightValidatorSignature[10] ^= 1
+			bad.Recovery.Notice = &forged
+			if err := n.ObserveInstalledNotice(&bad); err == nil || n.Halted() {
+				t.Fatal("unverified late Notice was usable as conflict evidence", err)
+			}
+			if err := n.ObserveInstalledNotice(&first); !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || n.Head() != source.Head() {
+				t.Fatal("authenticated late conflicting Notice did not halt", err)
+			}
+		})
+		for _, tc := range []struct {
+			name    string
+			auction protocol.PublicAuction
+		}{
+			{"delayed conflicting Selection", otherSel},
+			{"delayed Selection from later attempt", newAttempt},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				n := installed(t, t.TempDir(), img)
+				defer func() { _ = n.Close() }()
+				if err := n.Import(t.Context(), raw); err != nil {
+					t.Fatal(err)
+				}
+				conflict := withNotice(tc.auction, 1, tc.auction.Selection.RevealDeadline+1)
+				forged := conflict
+				forged.SelectionSignature = selected.SelectionSignature
+				if err := n.ObserveInstalledNotice(&forged); err == nil || n.Halted() {
+					t.Fatal("forged Selection triggered a halt", err)
+				}
+				if err := n.ObserveInstalledNotice(&conflict); !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || n.Head() != source.Head() {
+					t.Fatal("authenticated late Selection conflict did not halt", err)
+				}
+			})
+		}
+		t.Run("retained Notice guards signed import without gossip cache", func(t *testing.T) {
+			dir := t.TempDir()
+			n := installed(t, dir, img)
+			if err := n.ObservePublicAuction(nil, &first); err != nil {
+				t.Fatal(err)
+			}
+			if err := n.Close(); err != nil {
+				t.Fatal(err)
+			}
+			n, err := OpenNode(dir, img)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = n.Close() }()
+			profile := common.Hash{1}
+			j, err := da.InstalledSignatureJournal(t.Context(), r.Header.Height, r.Header.Height, profile,
+				protocol.BlockIDDomain(img.ConsensusProfile().BlockDomain), img.ProfilesAt, source.Records())
+			if err != nil {
+				t.Fatal(err)
+			}
+			proof := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: profile, VerifyingKeyID: profile, FormatID: profile, PublicValues: j.Bytes(), Proof: []byte{1}}
+			load := func(uint64) (EvidenceHeight, error) {
+				t.Fatal("proof history bypassed a retained public Notice")
+				return EvidenceHeight{}, nil
+			}
+			if err := n.InstallSignatureRange(t.Context(), profile, testRangeVerifier{j}, &proof, load); err == nil || err.Error() != "pending observed auction" {
+				t.Fatal("proof import failed to check the retained Notice", err)
+			}
+			if _, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw}, nil, nil, nil); !errors.Is(err, consensus.ErrSafetyHalt) || n.Head() != r.Open.Parent {
+				t.Fatal("signed import lost a verified Notice across restart", err)
+			}
+		})
+		t.Run("retained Notice checks round-zero snapshots", func(t *testing.T) {
+			n := installed(t, t.TempDir(), img)
+			defer func() { _ = n.Close() }()
+			for _, a := range []*protocol.PublicAuction{&first, &selected} {
+				if err := n.ObservePublicAuction(nil, a); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := n.ObservePublicAuction(nil, &otherSel); !errors.Is(err, consensus.ErrSafetyHalt) {
+				t.Fatal("round-zero snapshot bypassed the retained Selection", err)
+			}
+		})
+
 		for _, route := range []string{"public notice", "private notice", "conflicting selection"} {
 			t.Run(route, func(t *testing.T) {
 				dir := t.TempDir()
@@ -234,7 +390,7 @@ func TestPublicAuctionConflict(t *testing.T) {
 				case "private notice":
 					signer, observed = s, nil
 					packet := protocol.AuctionRecord{Record: *r, OpenSignature: selected.OpenSignature, SelectionSignature: selected.SelectionSignature}
-					packet.Body.Recovery = notice(2, later+10).Recovery
+					packet.Recovery = notice(2, later+10).Recovery
 					if _, err := n.SelectedInput(s, &packet, first.Plan, r.Winner.Bid.SequencerIndex); err != nil {
 						t.Fatal(err)
 					}

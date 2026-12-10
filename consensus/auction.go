@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"math"
 
 	"github.com/ethereum/go-ethereum/common"
 
@@ -31,7 +30,7 @@ type Delivery struct {
 	KeyRevealWitnesses []protocol.KeyRevealSidecar
 	WindowClosed       bool
 }
-type Deliver func(context.Context, protocol.SignedSelection, protocol.DecisionRecovery) (Delivery, error)
+type Deliver func(context.Context, protocol.SignedSelection, protocol.DeliveryRecovery) (Delivery, error)
 
 // DirectDelivery supplies the authenticated plan, service window and durable receipt handlers.
 type DirectDelivery struct {
@@ -67,6 +66,7 @@ type Auction struct {
 	PublicPlan          func(common.Hash) ([]byte, error)
 	PinSource           func(protocol.Open) error
 	Publish             func(*protocol.AuctionRecord)
+	RememberNotice      func(*protocol.AuctionRecord) error
 	HaltOnConflict      func([]byte) error
 	CheckSigningHistory func(*rolesigner.Signer) error
 	Halted              bool
@@ -312,6 +312,7 @@ func (n *Auction) Produce(ctx context.Context, clock Clock, validator *rolesigne
 	if err = clock.WaitUntil(ctx, max(o.ExecutionTime, n.Head.Time+o.Pacing)); err != nil {
 		return nil, err
 	}
+	r.Body.DecisionWindowStart = r.Recovery.WindowStart(r.Selection)
 	r.Header.Time = clock.Now()
 	if r.Header.Time < observedAt {
 		return nil, errors.New("result clock precedes delivery judgment")
@@ -344,7 +345,7 @@ func (n *Auction) Produce(ctx context.Context, clock Clock, validator *rolesigne
 	if body.Predicate == InvalidCandidateSSZ {
 		r.KeyRevealWitnesses = nil
 	}
-	if fault := body.Recovery.KeyRevealFault; fault != nil {
+	if fault, _ := body.KeyRevealFault(); fault != nil {
 		count := int(fault.Index)
 		if fault.Stage >= protocol.KeyRevealFaultPublicKey {
 			count++
@@ -360,12 +361,7 @@ func (n *Auction) Produce(ctx context.Context, clock Clock, validator *rolesigne
 		return nil, err
 	}
 	r.SignerKeys = []protocol.SigningKey{winningKey, validator.Key()}
-	materials, err := protocol.MarshalSSZ(&r.Record)
-	if err != nil {
-		return nil, err
-	}
-	profile, _ := n.Image.ProfilesAt(n.Head.H + 1)
-	r.Signature, err = validator.SignResult(ctx, &r.Header, profile, materials)
+	r.Signature, err = validator.SignResult(ctx, &r.Record, r.Recovery.RecoveryRound)
 	if err != nil {
 		return nil, err
 	}
@@ -381,23 +377,11 @@ func (n Round) RecoverResult(ctx context.Context, s *rolesigner.Signer) ([]byte,
 	if err != nil || sealed == nil {
 		return nil, err
 	}
-	r, err := protocol.DecodeRecord(materials)
-	if err != nil {
+	var intent rolesigner.ResultMaterials
+	if err := protocol.UnmarshalSSZ(&intent, materials); err != nil {
 		return nil, err
 	}
-	round := r.Body.Recovery.DecisionRecoveryRound
-	if err = s.CheckDeliveryHistory(r, round, true); err != nil {
-		return nil, err
-	}
-	if round < math.MaxUint64 {
-		future, _, err := s.Intent(r.Open.Height, protocol.NoticeSigning, round+1)
-		if err != nil {
-			return nil, err
-		}
-		if future != nil {
-			return nil, errors.New("sealed result conflicts with higher recovery intent")
-		}
-	}
+	r := &intent.Record
 	header, err := protocol.MarshalSSZ(&r.Header)
 	if err != nil || !bytes.Equal(header, sealed) {
 		return nil, errors.New("signing intent differs from materials")
@@ -413,8 +397,7 @@ func (n Round) RecoverResult(ctx context.Context, s *rolesigner.Signer) ([]byte,
 	if h != r.Header || !SameBody(body, r.Body) {
 		return nil, errors.New("sealed result differs from replay")
 	}
-	profile, _ := n.Image.ProfilesAt(n.Head.H + 1)
-	r.Signature, err = s.SignResult(ctx, &h, profile, materials)
+	r.Signature, err = s.SignResult(ctx, r, intent.Recovery.RecoveryRound)
 	if err != nil {
 		return nil, err
 	}

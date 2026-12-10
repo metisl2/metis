@@ -36,29 +36,29 @@ func ReplayRecordHash(height uint64, raw []byte) (common.Hash, error) {
 
 type SignatureSidecar struct {
 	RecordHash         common.Hash
-	Signatures         []NativeSignature  `ssz-max:"3,65536"`
+	Signatures         []NativeSignature  `ssz-max:"2,65536"`
 	KeyRevealWitnesses []KeyRevealSidecar `ssz-max:"16"`
 }
 
 // AuthStatement is derived in source order from one canonical height.
 type AuthStatement struct {
-	Instance, Profile      common.Hash
-	Height                 uint64
-	ParentID, ParentRoot   common.Hash
-	Attempt, RecoveryRound uint64
-	Purpose                SigningPurpose
-	Entity                 uint64 // zero for validator
-	KeyID, ObjectID        Hash
-	Digest                 SignDigest
+	Instance, Profile    common.Hash
+	Height               uint64
+	ParentID, ParentRoot common.Hash
+	Attempt              uint64
+	Purpose              SigningPurpose
+	Entity               uint64 // zero for validator
+	KeyID, ObjectID      Hash
+	Digest               SignDigest
 }
 
 func (r *ReplayRecord) AuthStatements(domain BlockIDDomain) ([]AuthStatement, error) {
 	o := &r.Open
 	base := AuthStatement{Instance: o.Instance, Profile: o.ProtocolProfile, Height: o.Height, ParentID: o.Parent.BlockID, ParentRoot: o.Parent.ConsensusRoot, Attempt: o.Attempt, KeyID: o.ValidatorKeyID}
-	list := make([]AuthStatement, 0, BaseReplaySignatureCount+1)
-	add := func(p SigningPurpose, entity uint64, key, id Hash, root common.Hash, round uint64) {
+	list := make([]AuthStatement, 0, BaseReplaySignatureCount)
+	add := func(p SigningPurpose, entity uint64, key, id Hash, root common.Hash) {
 		statement := base
-		statement.Purpose, statement.Entity, statement.KeyID, statement.ObjectID, statement.RecoveryRound = p, entity, key, id, round
+		statement.Purpose, statement.Entity, statement.KeyID, statement.ObjectID = p, entity, key, id
 		statement.Digest = DeriveSignDigest(HeaderRoot(root), BlockSigningDomain(objectDomain(p.String())))
 		list = append(list, statement)
 	}
@@ -67,63 +67,34 @@ func (r *ReplayRecord) AuthStatements(domain BlockIDDomain) ([]AuthStatement, er
 	if err != nil {
 		return nil, err
 	}
-	add(BidSigning, b.SequencerIndex, b.SequencerKeyID, Hash(domainID("METIS_BID_ID", root[:])), root, 0)
-	round := r.Body.DecisionRecoveryRound
-	notice, _, err := r.Body.Evidence()
-	if err != nil {
-		return nil, err
-	}
-	if notice != nil {
-		root, err = HashTreeRoot(notice)
-		if err != nil {
-			return nil, err
-		}
-		id := hashRootWithDomain(Hash(root), objectDomain("METIS_RECOVERY_NOTICE_ID"))
-		add(NoticeSigning, 0, o.ValidatorKeyID, id, root, round)
-	}
+	add(BidSigning, b.SequencerIndex, b.SequencerKeyID, Hash(domainID("METIS_BID_ID", root[:])), root)
 	root, err = HashTreeRoot(&r.Header)
 	if err != nil {
 		return nil, err
 	}
-	add(ResultSigning, 0, o.ValidatorKeyID, Hash(DeriveBlockID(HeaderRoot(root), domain)), root, round)
+	add(ResultSigning, 0, o.ValidatorKeyID, Hash(DeriveBlockID(HeaderRoot(root), domain)), root)
 	return list, nil
 }
 
 // RawSignatures follows AuthStatements, including the winning bid exactly once.
 func (r *Record) RawSignatures() []NativeSignature {
-	signatures := []NativeSignature{r.Winner.Signature}
-	if n := r.Body.Recovery.ActualRecoveryNotice; n != nil {
-		signatures = append(signatures, NativeSignature(n.OriginalHeightValidatorSignature))
-	}
-	return append(signatures, r.Signature)
+	return []NativeSignature{r.Winner.Signature, r.Signature}
 }
 
 // WithWitnesses reconstructs a signed archive carrier for native verification.
 func (r *ReplayRecord) WithWitnesses(sigs []NativeSignature, keys []SigningKey, reveals []KeyRevealSidecar) (*Record, error) {
-	expected := BaseReplaySignatureCount
-	b := r.Body
-	if b.DecisionRecoveryRound > 0 {
-		expected++
+	if _, err := r.Body.KeyRevealFault(); err != nil {
+		return nil, err
 	}
-	if len(sigs) != expected || len(keys) != ArchiveSignerKeyCount {
+	if len(sigs) != BaseReplaySignatureCount || len(keys) != ArchiveSignerKeyCount {
 		return nil, errors.New("incomplete native signature witness")
 	}
 	out := &Record{
 		Open:          r.Open,
 		Winner:        SignedBid{Bid: r.Winner.Bid, Descriptor: r.Winner.Descriptor, Signature: sigs[0]},
 		Selection:     r.Selection,
-		OriginalInput: r.OriginalInput, Header: r.Header, Signature: sigs[len(sigs)-1],
+		OriginalInput: r.OriginalInput, Body: r.Body, Header: r.Header, Signature: sigs[1],
 		SignerKeys: keys, KeyRevealWitnesses: reveals,
-	}
-	out.Body = ResultBody{OpenRoot: b.OpenRoot, SelectionRoot: b.SelectionRoot, Payload: b.Payload, ExecutionHash: b.ExecutionHash, Predicate: b.Predicate}
-	notice, fault, err := b.Evidence()
-	if err != nil {
-		return nil, err
-	}
-	out.Body.Recovery.KeyRevealFault = fault
-	if notice != nil {
-		out.Body.Recovery.DecisionRecoveryRound = b.DecisionRecoveryRound
-		out.Body.Recovery.ActualRecoveryNotice = &SignedRecoveryNotice{*notice, sigs[len(sigs)-2]}
 	}
 	size, err := SizeSSZ(out)
 	if err != nil {

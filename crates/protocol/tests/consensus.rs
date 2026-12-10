@@ -147,49 +147,24 @@ fn verify_open_context(
     );
     assert_eq!(r.header.network_id, o.instance);
 }
-fn verify_recovery(
-    r: &ReplayRecord,
-    selection: Root,
-    auction: Root,
-    validator: &[u8],
-) -> Result<u64, &'static str> {
-    let o = &r.open;
-    let mut start = r.selection.signed_time;
-    let mut deadline = r.selection.reveal_deadline;
-    if let Some(s) = r.body.recovery.actual_recovery_notice() {
-        let n = s.notice();
-        assert_eq!(n.network_instance_id, o.instance);
-        assert_eq!(n.parent_consensus_block_id, o.parent.block_id);
-        assert_eq!(n.h, o.height);
-        if n.selection_id != selection {
-            return Err("notice differs from selected context");
-        }
-        assert_eq!(n.auction_id, auction);
-        assert_eq!(n.source_protocol_profile_id, o.protocol_profile);
-        assert_eq!(n.recovery_round, r.body.recovery.decision_recovery_round());
-        assert_eq!(n.reason_code, 1);
-        assert!(n.notice_time >= r.selection.signed_time);
-        assert_eq!(n.window_start, n.notice_time + 1);
-        assert_eq!(
-            n.frozen_recovery_parameters_id,
-            tagged(
-                b"METIS_RECOVERY_PARAMETERS",
-                &[&1u64.to_le_bytes(), &o.reveal_window.to_le_bytes()]
-            )
-        );
-        start = n.window_start;
-        deadline = n.window_start + o.reveal_window;
-        assert_eq!(n.reveal_deadline, deadline);
-        let valid = signing::verifies(
-            b"METIS_RECOVERY_NOTICE_SIGN",
-            n.tree_hash_root().0,
-            s.original_height_validator_signature(),
-            validator,
-        );
-        if !valid {
-            return Err("wrong signer for METIS_RECOVERY_NOTICE_SIGN");
-        }
+fn verify_decision_window(r: &ReplayRecord) -> Result<u64, &'static str> {
+    let start = r.body.decision_window_start;
+    let original = r.selection.signed_time;
+    let original_deadline = original
+        .checked_add(r.open.reveal_window)
+        .ok_or("original deadline overflow")?;
+    assert_eq!(r.selection.reveal_deadline, original_deadline);
+    if start != original
+        && start
+            <= original_deadline
+                .checked_add(1)
+                .ok_or("minimum recovery window overflow")?
+    {
+        return Err("invalid recovery window");
     }
+    let deadline = start
+        .checked_add(r.open.reveal_window)
+        .ok_or("decision deadline overflow")?;
     if r.header.time < start {
         return Err("result before authorized window");
     }
@@ -393,7 +368,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
         hex::decode("85f35eb30b6251c0434f75cb7b124facbf0fa93c22c348e123c3de193448a0dc").unwrap();
     let mut saw_transfer = false;
     let mut da_authority = funds::Authority::new(&m);
-    for (i, &(entry, kind, predicate, round, winner_index)) in steps.iter().enumerate() {
+    for (i, &(entry, kind, predicate, recovered, winner_index)) in steps.iter().enumerate() {
         let h = i as u64 + 1;
         let basename = entry.strip_suffix(".ssz").unwrap();
         let encoded = read(&format!("{basename}.witness.rlp"));
@@ -414,10 +389,10 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
             (
                 hdr.kind,
                 body.predicate,
-                body.recovery.decision_recovery_round(),
+                body.decision_window_start != r.selection.signed_time,
                 b.sequencer_index
             ),
-            (kind, predicate, round, winner_index),
+            (kind, predicate, recovered != 0, winner_index),
             "{entry}"
         );
         if snapshot && h > 2 {
@@ -541,11 +516,11 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
                 Err("sequencer jailed at open")
             );
         }
-        let auction = verify_winner(&r, |bid| bidder_key(bid, o.open_time)).unwrap();
+        verify_winner(&r, |bid| bidder_key(bid, o.open_time)).unwrap();
         assert_eq!(r.body.open_root, o.tree_hash_root().0);
         let selection = r.selection.id();
         assert_eq!(body.selection_root, selection);
-        let deadline = verify_recovery(&r, selection, auction, &validator).unwrap();
+        let deadline = verify_decision_window(&r).unwrap();
         let member = &mut members[(b.sequencer_index - 1) as usize];
         let key = b.sequencer_index.to_le_bytes();
         if hdr.kind != 2 {
@@ -782,7 +757,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
         assert_eq!(hdr.consensus_root, tree.root());
         assert_eq!(hdr.execution_hash, execution_hash);
         assert_eq!(body.execution_hash, execution_hash);
-        assert_eq!(body.unsigned().root().0, hdr.body_root);
+        assert_eq!(body.tree_hash_root().0, hdr.body_root);
         signature(
             b"METIS_BLOCK_SIGN",
             hdr.tree_hash_root().0,
@@ -870,42 +845,25 @@ fn finalized_snapshot_interval() {
 #[test]
 fn recovery_absence_boundaries() {
     let mut record = ReplayRecord::from_ssz_bytes(&vector("2.ssz")).unwrap();
-    let manifest: Value =
-        serde_json::from_str(include_str!("../../../spec/genesis/manifest.json")).unwrap();
-    let validator = bytes(&manifest["Validator"]["Key"]);
-    let selection = record.selection.id();
-    let auction = record.winner.bid.auction_id;
-    let notice = record
-        .body
-        .recovery
-        .actual_recovery_notice()
-        .unwrap()
-        .notice();
-    let (start, end) = (notice.window_start, notice.reveal_deadline);
-    assert_eq!(
-        verify_recovery(&record, selection, auction, &validator),
-        Ok(end)
-    );
-    let sequencer = bytes(&manifest["Sequencers"][0]["Key"]);
-    assert_eq!(
-        verify_recovery(&record, selection, auction, &sequencer),
-        Err("wrong signer for METIS_RECOVERY_NOTICE_SIGN")
-    );
-    let mut foreign = selection;
-    foreign[0] ^= 1;
-    assert_eq!(
-        verify_recovery(&record, foreign, auction, &validator),
-        Err("notice differs from selected context")
-    );
+    let start = record.body.decision_window_start;
+    let end = start + record.open.reveal_window;
+    assert_eq!(verify_decision_window(&record), Ok(end));
+    let original = record.selection.signed_time;
+    let minimum = record.selection.reveal_deadline + 1;
+    for illegal in [original - 1, original + 1, minimum] {
+        record.body.decision_window_start = illegal;
+        assert_eq!(
+            verify_decision_window(&record),
+            Err("invalid recovery window")
+        );
+    }
+    record.body.decision_window_start = start;
     for (time, reason) in [
         (start - 1, "result before authorized window"),
         (end - 1, "missing timely delivery judgment"),
     ] {
         record.header.time = time;
-        assert_eq!(
-            verify_recovery(&record, selection, auction, &validator),
-            Err(reason)
-        );
+        assert_eq!(verify_decision_window(&record), Err(reason));
     }
 }
 
@@ -1019,7 +977,10 @@ fn check_distributed_history(case: NetworkCase) {
             let (kind, round) = if i == 1 {
                 (2, 1)
             } else {
-                (1, r.body.recovery.decision_recovery_round())
+                (
+                    1,
+                    u64::from(r.body.decision_window_start != r.selection.signed_time),
+                )
             };
             (file.as_str(), kind, 0, round, r.winner.bid.sequencer_index)
         })

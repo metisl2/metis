@@ -47,7 +47,7 @@ func TestInterruptedRecovery(t *testing.T) {
 		}()
 		clock := testClock(n.Head().Time)
 		outage := errors.New("delivery unavailable")
-		disconnected := func(context.Context, protocol.SignedSelection, protocol.DecisionRecovery) (consensus.Delivery, error) {
+		disconnected := func(context.Context, protocol.SignedSelection, protocol.DeliveryRecovery) (consensus.Delivery, error) {
 			return consensus.Delivery{}, outage
 		}
 		offer := consensus.Offer{Index: 1, Signer: s, Input: protocol.Input{BidGwei: 20}, Deliver: disconnected}
@@ -82,7 +82,7 @@ func TestInterruptedRecovery(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if r.Body.Recovery.DecisionRecoveryRound != 1 || r.Winner.Bid.Amount != 20 || r.Header.Kind != uint8(protocol.Normal) {
+		if r.Body.DecisionWindowStart <= r.Selection.RevealDeadline+protocol.NoticeLeadSeconds || r.Winner.Bid.Amount != 20 || r.Header.Kind != uint8(protocol.Normal) {
 			t.Fatal("lost original responsibility")
 		}
 		if err = n.Import(t.Context(), data); err != nil {
@@ -225,13 +225,21 @@ func TestSuccessiveRecoveryRounds(t *testing.T) {
 	outage := errors.New("service interruption")
 	var rounds []uint64
 	var original protocol.SignedSelection
-	offer.Deliver = func(_ context.Context, selected protocol.SignedSelection, d protocol.DecisionRecovery) (consensus.Delivery, error) {
+	var aWindow uint64
+	notices := make(map[uint64]protocol.PublicAuction)
+	n.OnPublicAuction = func(a protocol.PublicAuction) {
+		if a.Recovery.Notice != nil {
+			notices[a.Recovery.RecoveryRound] = a
+		}
+	}
+	offer.Deliver = func(_ context.Context, selected protocol.SignedSelection, d protocol.DeliveryRecovery) (consensus.Delivery, error) {
 		if len(rounds) == 0 {
 			original = selected
 		} else if selected.Selection != original.Selection || !bytes.Equal(selected.Signature, original.Signature) {
 			t.Fatal("recovery changed the selected bid or original deadline")
 		}
-		rounds = append(rounds, d.DecisionRecoveryRound)
+		rounds = append(rounds, d.RecoveryRound)
+		aWindow = d.WindowStart(selected.Selection)
 		return consensus.Delivery{}, outage
 	}
 	for _, elapsed := range []uint64{0, 10, 0, 10} {
@@ -241,7 +249,10 @@ func TestSuccessiveRecoveryRounds(t *testing.T) {
 			// signed Notice must remain queryable while the next round waits.
 			var published uint64
 			n.OnPublicAuction = func(a protocol.PublicAuction) {
-				published = a.Recovery.DecisionRecoveryRound
+				published = a.Recovery.RecoveryRound
+				if a.Recovery.Notice != nil {
+					notices[published] = a
+				}
 			}
 			if _, err := n.ProduceAuction(t.Context(), &clock, val, nil); err == nil || published != 1 {
 				t.Fatal("recovery lost the published last authorization", published, err)
@@ -263,7 +274,7 @@ func TestSuccessiveRecoveryRounds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Body.Recovery.DecisionRecoveryRound != 2 || r.Open.Attempt != 1 || r.Selection != original.Selection || r.Header.Kind != uint8(protocol.Normal) {
+	if r.Body.DecisionWindowStart != aWindow || r.Open.Attempt != 1 || r.Selection != original.Selection || r.Header.Kind != uint8(protocol.Normal) {
 		t.Fatal("replaced selected attempt or result kind")
 	}
 	clock += 50
@@ -271,9 +282,59 @@ func TestSuccessiveRecoveryRounds(t *testing.T) {
 	if err != nil || !bytes.Equal(again, data) {
 		t.Fatal("sealed result superseded", err)
 	}
+	first := notices[1]
+	if next, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: data}, nil, nil, &first); err != nil || next.Header != r.Header {
+		t.Fatal("observer required the missing final Notice", err)
+	}
+	for range 2 {
+		final := notices[2]
+		if final.Recovery.Notice == nil {
+			t.Fatal("missing final live Notice")
+		}
+		if err := n.ObserveInstalledNotice(&final); err != nil || n.Halted() {
+			t.Fatalf("duplicate final Notice conflicted with Result: %v", err)
+		}
+	}
 	if err = n.Import(t.Context(), data); err != nil {
 		t.Fatal(err)
 	}
+	alternate := first
+	changed, err := protocol.NewRecoveryNotice(r.Open, r.Selection, 1, first.Recovery.Notice.Notice.NoticeTime+1)
+	if err != nil || !protocol.CompatibleDecisionWindow(r.Open, changed.WindowStart, r.Body.DecisionWindowStart) {
+		t.Fatal("alternate Notice must be individually compatible with Result", err)
+	}
+	sig := auctionTestSignature(t, val, protocol.NoticeSigning, &changed)
+	alternate.Recovery.Notice = &protocol.SignedRecoveryNotice{Notice: changed, OriginalHeightValidatorSignature: sig}
+	t.Run("conflicting old round after restart", func(t *testing.T) {
+		for _, firstBeforeResult := range []bool{false, true} {
+			dir := t.TempDir()
+			replica := installed(t, dir, img)
+			if firstBeforeResult {
+				if err := replica.ObservePublicAuction(nil, &first); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := replica.Import(t.Context(), data); err != nil {
+				t.Fatal(err)
+			}
+			if !firstBeforeResult {
+				if err := replica.ObserveInstalledNotice(&first); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := replica.Close(); err != nil {
+				t.Fatal(err)
+			}
+			replica, err := OpenNode(dir, img)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = replica.Close() }()
+			if err := replica.ObserveInstalledNotice(&alternate); !errors.Is(err, consensus.ErrSafetyHalt) || !replica.Halted() {
+				t.Fatalf("same-round equivocation after Result (first observed before Result: %t): %v", firstBeforeResult, err)
+			}
+		}
+	})
 	if path := os.Getenv("METIS_MIXED_HISTORY"); path != "" {
 		header, err := rlp.EncodeToBytes(n.CurrentHeader())
 		if err != nil {
@@ -291,6 +352,9 @@ func TestSuccessiveRecoveryRounds(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(path, "round-2-normal.ssz"), data, 0600); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := n.ObserveInstalledNotice(&alternate); !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() {
+		t.Fatal("locally signed first Notice was lost at installation", err)
 	}
 }
 
@@ -409,5 +473,67 @@ func TestBidDeadlineAndAttemptRestart(t *testing.T) {
 	}
 	if r.Open.Attempt != 2 || r.Winner.Bid.Amount != 10 || r.Header.Height != 1 {
 		t.Fatal("late bid or reused attempt")
+	}
+}
+
+func TestSuccessiveCLOnlyRecoveryRounds(t *testing.T) {
+	img := testgenesis.Approved(t)
+	for _, tc := range []struct {
+		name string
+		kind protocol.CommitResult
+	}{
+		{"no reveal", protocol.NoReveal},
+		{"invalid payload", protocol.InvalidPayload},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRequestNodes(t, img)
+			offer := consensus.Offer{Index: 1, Signer: f.seq, Input: protocol.Input{BidGwei: 2}}
+			if tc.kind == protocol.InvalidPayload {
+				offer = malformedResourceOffer(f, []byte{0xff})
+			} else {
+				offer.Deliver = func(ctx context.Context, _ protocol.SignedSelection, d protocol.DeliveryRecovery) (consensus.Delivery, error) {
+					return consensus.Delivery{WindowClosed: true}, f.clock.WaitUntil(ctx, d.Notice.Notice.RevealDeadline)
+				}
+			}
+			deliver := offer.Deliver
+			outage := errors.New("interrupted delivery")
+			var expectedStart uint64
+			var latest uint64
+			offer.Deliver = func(context.Context, protocol.SignedSelection, protocol.DeliveryRecovery) (consensus.Delivery, error) {
+				return consensus.Delivery{}, outage
+			}
+			for range 2 {
+				if _, err := f.n.ProduceAuction(t.Context(), &f.clock, f.val, []consensus.Offer{offer}); !errors.Is(err, outage) {
+					t.Fatal("delivery interruption did not defer judgment", err)
+				}
+				f.clock += 10
+			}
+			offer.Deliver = func(ctx context.Context, selection protocol.SignedSelection, d protocol.DeliveryRecovery) (consensus.Delivery, error) {
+				latest, expectedStart = d.RecoveryRound, d.WindowStart(selection.Selection)
+				return deliver(ctx, selection, d)
+			}
+			raw, err := f.n.ProduceAuction(t.Context(), &f.clock, f.val, []consensus.Offer{offer})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := protocol.DecodeRecord(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if latest != 2 || r.Body.DecisionWindowStart != expectedStart || r.Header.Kind != uint8(tc.kind) {
+				t.Fatalf("incorrect decision at round %d, window %d, kind %d", latest, r.Body.DecisionWindowStart, r.Header.Kind)
+			}
+			unsigned, err := r.ReplayInputs()
+			if err != nil {
+				t.Fatal(err)
+			}
+			unsignedResult, err := f.replica.round().ReplayAccepted(t.Context(), &unsigned, protocol.BlockIDDomain(f.replica.profile.BlockDomain))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.replica.Import(t.Context(), raw); err != nil || f.replica.Head() != unsignedResult.Head || f.replica.Head().E != r.Open.Parent.E {
+				t.Fatal("signed and unsigned decisions differed or changed the execution anchor", err)
+			}
+		})
 	}
 }

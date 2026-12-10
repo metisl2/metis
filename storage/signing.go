@@ -343,3 +343,22 @@ func checkRetiredSlot(db ethdb.KeyValueStore, purpose protocol.SigningPurpose, s
 	}
 	return check(purpose, scope, body, common.Hash(v[:common.HashLength]))
 }
+
+// LatestNoticeRound returns the highest reserved Notice, including one whose
+// signing response is still outstanding.
+func LatestNoticeRound(db ethdb.Iteratee, height uint64) (uint64, error) {
+	prefix := NewSigningSlot(protocol.NoticeSigning, height).key
+	it := db.NewIterator(prefix, nil)
+	defer it.Release()
+	var round uint64
+	for it.Next() {
+		suffix := it.Key()[len(prefix):]
+		if len(suffix) != 9 {
+			return 0, errors.New("invalid notice journal key")
+		}
+		if suffix[8] == intentSuffix {
+			round = binary.BigEndian.Uint64(suffix)
+		}
+	}
+	return round, it.Error()
+}

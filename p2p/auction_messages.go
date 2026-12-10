@@ -40,5 +40,5 @@ type ActiveAuctionInventory struct {
 
 func AuctionReference(a *protocol.PublicAuction) (AuctionRef, error) {
 	id, selection, err := a.Identities()
-	return AuctionRef{Height: a.Open.Height, Auction: id, Selection: selection, Round: a.Recovery.DecisionRecoveryRound}, err
+	return AuctionRef{Height: a.Open.Height, Auction: id, Selection: selection, Round: a.Recovery.RecoveryRound}, err
 }

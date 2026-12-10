@@ -17,15 +17,15 @@ func maximumSelectionPacket() SelectionPacket {
 	rec := protocol.Record{
 		Winner: protocol.SignedBid{Signature: signature}, Signature: signature,
 		Selection: protocol.Selection{SignedTime: 1},
-		Body: protocol.ResultBody{Recovery: protocol.DecisionRecovery{
-			DecisionRecoveryRound: 1,
-			ActualRecoveryNotice: &protocol.SignedRecoveryNotice{
-				Notice:                           protocol.RecoveryNotice{RecoveryRound: 1},
-				OriginalHeightValidatorSignature: signature,
-			},
-		}},
 	}
-	return SelectionPacket{Record: protocol.AuctionRecord{Record: rec, OpenSignature: signature, SelectionSignature: signature}, Plan: make([]byte, 1024)}
+	recovery := protocol.DeliveryRecovery{
+		RecoveryRound: 1,
+		Notice: &protocol.SignedRecoveryNotice{
+			Notice:                           protocol.RecoveryNotice{RecoveryRound: 1},
+			OriginalHeightValidatorSignature: signature,
+		},
+	}
+	return SelectionPacket{Record: protocol.AuctionRecord{Record: rec, Recovery: recovery, OpenSignature: signature, SelectionSignature: signature}, Plan: make([]byte, 1024)}
 }
 
 func TestMaximumAuctionFrames(t *testing.T) {

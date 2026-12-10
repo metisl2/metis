@@ -1014,7 +1014,7 @@ fn request_histories() {
                 profile_at("ExecutionProfileID", h)
             );
             assert_eq!(r.open.parent.consensus_root, native_parent);
-            assert_eq!(r.body.unsigned().root().0, r.header.body_root);
+            assert_eq!(r.body.tree_hash_root().0, r.header.body_root);
             native_parent = r.header.consensus_root;
             assert_eq!(r.open.parent.block_id, parent);
             assert_eq!(r.header.parent_id, parent);
@@ -1425,9 +1425,9 @@ fn request_histories() {
             }
             if name == "TestMaximumRecoveryRecords.json.gz" && matches!(h, 3 | 4 | 6) {
                 let (kind, size, payload) = match h {
-                    3 => (1, 951760, 936636),
-                    4 => (2, 15124, 0),
-                    _ => (3, 1063700, 1048576),
+                    3 => (1, 948209, 936636),
+                    4 => (2, 11573, 0),
+                    _ => (3, 1060149, 1048576),
                 };
                 assert_eq!(
                     (
@@ -1437,14 +1437,8 @@ fn request_histories() {
                     ),
                     (kind, size, payload)
                 );
-                assert_eq!(r.body.recovery.decision_recovery_round(), 1);
-                let deadline = verify_recovery(
-                    &r,
-                    r.body.selection_root,
-                    r.winner.bid.auction_id,
-                    &model.validator,
-                )
-                .unwrap();
+                assert!(r.body.decision_window_start > r.selection.reveal_deadline + 1);
+                let deadline = verify_decision_window(&r).unwrap();
                 if kind == 2 {
                     assert!(r.header.time >= deadline);
                 }

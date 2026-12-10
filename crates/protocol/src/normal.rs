@@ -1,14 +1,14 @@
 //! Canonical replay containers for the development consensus profile.
-use crate::decision_recovery::DecisionEvidence;
-use crate::{DecisionRecovery, payload::ObjectDescriptor};
+use crate::{key_reveal::KeyRevealFaultLocator, payload::ObjectDescriptor};
 use ssz_derive::{Decode, Encode};
 use ssz_types::{
     VariableList,
-    typenum::{U2, U3, U16, U1024, U1048576},
+    typenum::{U2, U16, U1024, U1048576},
 };
 use tree_hash_derive::TreeHash;
 
 type Root = [u8; 32];
+const NOTICE_LEAD_SECONDS: u64 = 1;
 pub const INVALID_CANDIDATE_SSZ: u8 = 1;
 pub const INVALID_EXECUTION_HASH: u8 = 2;
 pub const INVALID_KEY_REVEAL: u8 = 3;
@@ -121,14 +121,15 @@ pub struct Selection {
     pub signed_time: u64,
     pub reveal_deadline: u64,
 }
-#[derive(Debug, Decode, Encode, TreeHash)]
-pub struct Body {
+#[derive(Clone, Debug, Encode, TreeHash)]
+pub struct ResultBody {
     pub open_root: Root,
     pub selection_root: Root,
     pub payload: Root,
     pub execution_hash: Root,
     pub predicate: u8,
-    pub recovery: DecisionRecovery,
+    pub decision_window_start: u64,
+    pub evidence: DecisionEvidence,
 }
 #[derive(Clone, Debug, Decode, Encode, TreeHash)]
 pub struct Header {
@@ -153,7 +154,7 @@ pub struct ReplayRecord {
     pub winner: SignedBid,
     pub selection: Selection,
     pub original_input: OriginalBytes,
-    pub body: Body,
+    pub body: ResultBody,
     pub header: Header,
     pub signature: Signature,
     pub key_reveal_witnesses: VariableList<crate::key_reveal::KeyRevealSidecar, U16>,
@@ -163,65 +164,85 @@ pub struct ReplayRecord {
 #[derive(Debug, Decode, Encode)]
 pub struct SignatureSidecar {
     pub record_hash: Root,
-    pub signatures: VariableList<Signature, U3>,
+    pub signatures: VariableList<Signature, U2>,
     pub key_reveal_witnesses: VariableList<crate::key_reveal::KeyRevealSidecar, U16>,
 }
 
-#[derive(Debug, Decode, Encode)]
-pub struct UnsignedBody {
-    open_root: Root,
-    selection_root: Root,
-    payload: Root,
-    execution_hash: Root,
-    pub predicate: u8,
-    decision_recovery_round: u64,
-    evidence: DecisionEvidence<crate::RecoveryNotice>,
+#[derive(Clone, Debug, Decode, Encode)]
+#[ssz(enum_behaviour = "union")]
+pub enum DecisionEvidence {
+    None([u8; 0]),
+    Fault(KeyRevealFaultLocator),
 }
 
-impl UnsignedBody {
-    pub fn key_reveal_fault(
-        &self,
-    ) -> anyhow::Result<Option<&crate::key_reveal::KeyRevealFaultLocator>> {
-        let fault = self.evidence.fault();
+impl tree_hash::TreeHash for DecisionEvidence {
+    fn tree_hash_type() -> tree_hash::TreeHashType {
+        tree_hash::TreeHashType::Container
+    }
+
+    fn tree_hash_packed_encoding(&self) -> tree_hash::PackedEncoding {
+        unreachable!("decision evidence is not packed")
+    }
+
+    fn tree_hash_packing_factor() -> usize {
+        unreachable!("decision evidence is not packed")
+    }
+
+    fn tree_hash_root(&self) -> tree_hash::Hash256 {
+        let (selector, root) = match self {
+            Self::None(_) => (0, tree_hash::Hash256::ZERO),
+            Self::Fault(fault) => (1, fault.tree_hash_root()),
+        };
+        tree_hash::mix_in_selector(&root, selector).expect("valid decision evidence selector")
+    }
+}
+
+impl ssz::Decode for ResultBody {
+    fn is_ssz_fixed_len() -> bool {
+        false
+    }
+
+    fn from_ssz_bytes(bytes: &[u8]) -> Result<Self, ssz::DecodeError> {
+        let mut builder = ssz::SszDecoderBuilder::new(bytes);
+        for _ in 0..4 {
+            builder.register_type::<Root>()?;
+        }
+        builder.register_type::<u8>()?;
+        builder.register_type::<u64>()?;
+        builder.register_type::<DecisionEvidence>()?;
+        let mut decoder = builder.build()?;
+        let body = Self {
+            open_root: decoder.decode_next()?,
+            selection_root: decoder.decode_next()?,
+            payload: decoder.decode_next()?,
+            execution_hash: decoder.decode_next()?,
+            predicate: decoder.decode_next()?,
+            decision_window_start: decoder.decode_next()?,
+            evidence: decoder.decode_next()?,
+        };
+        body.key_reveal_fault()
+            .map_err(|err| ssz::DecodeError::BytesInvalid(err.to_string()))?;
+        Ok(body)
+    }
+}
+
+impl ResultBody {
+    pub fn root(&self) -> Root {
+        use tree_hash::TreeHash;
+        self.tree_hash_root().0
+    }
+
+    pub fn key_reveal_fault(&self) -> anyhow::Result<Option<&KeyRevealFaultLocator>> {
+        let fault = match &self.evidence {
+            DecisionEvidence::None(_) => None,
+            DecisionEvidence::Fault(fault) => Some(fault),
+        };
         anyhow::ensure!(
             (self.predicate == INVALID_KEY_REVEAL) == fault.is_some()
-                && fault.is_none_or(|f| f.valid()),
+                && fault.is_none_or(KeyRevealFaultLocator::valid),
             "invalid key reveal fault locator"
         );
         Ok(fault)
-    }
-
-    pub fn root(&self) -> tree_hash::Hash256 {
-        use tree_hash::TreeHash;
-        let fields = [
-            self.open_root,
-            self.selection_root,
-            self.payload,
-            self.execution_hash,
-            self.predicate.tree_hash_root().0,
-            self.decision_recovery_round.tree_hash_root().0,
-            self.evidence.root().0,
-        ];
-        tree_hash::merkle_root(fields.as_flattened(), fields.len())
-    }
-}
-
-impl Body {
-    pub fn unsigned(&self) -> UnsignedBody {
-        UnsignedBody {
-            open_root: self.open_root,
-            selection_root: self.selection_root,
-            payload: self.payload,
-            execution_hash: self.execution_hash,
-            predicate: self.predicate,
-            decision_recovery_round: self.recovery.decision_recovery_round(),
-            evidence: DecisionEvidence::from_parts(
-                self.recovery
-                    .actual_recovery_notice()
-                    .map(|n| n.notice().clone()),
-                self.recovery.key_reveal_fault().cloned(),
-            ),
-        }
     }
 }
 
@@ -237,7 +258,7 @@ pub struct ReplayInputs {
     pub winner: ReplayBid,
     selection: Selection,
     pub original_input: OriginalBytes,
-    pub body: UnsignedBody,
+    pub body: ResultBody,
     pub header: Header,
 }
 
@@ -255,7 +276,6 @@ pub(crate) struct AuthStatement {
     parent_id: Root,
     parent_root: Root,
     attempt: u64,
-    recovery_round: u64,
     purpose: u8,
     entity: u64,
     pub(crate) key_id: Root,
@@ -307,7 +327,7 @@ impl ReplayInputs {
         ensure!(
             self.open.tree_hash_root().0 == self.body.open_root
                 && self.selection.id() == self.body.selection_root
-                && self.body.root().0 == self.header.body_root,
+                && self.body.root() == self.header.body_root,
             "record differs from committed Open, Selection or body"
         );
         Ok(())
@@ -320,23 +340,13 @@ impl ReplayInputs {
         signer_keys: VariableList<crate::SigningKey, U2>,
         key_reveal_witnesses: VariableList<crate::key_reveal::KeyRevealSidecar, U16>,
     ) -> anyhow::Result<ReplayRecord> {
-        use anyhow::{anyhow, ensure};
-        let body = self.body;
-        let count = BASE_REPLAY_SIGNATURE_COUNT + usize::from(body.evidence.notice().is_some());
+        use anyhow::ensure;
         ensure!(
-            signatures.len() == count && signer_keys.len() == BASE_REPLAY_SIGNATURE_COUNT,
+            signatures.len() == BASE_REPLAY_SIGNATURE_COUNT
+                && signer_keys.len() == BASE_REPLAY_SIGNATURE_COUNT,
             "incomplete native signature witness"
         );
-        let fault = body.key_reveal_fault()?.cloned();
-        let notice =
-            body.evidence.notice().cloned().map(|notice| {
-                crate::SignedRecoveryNotice::new(notice, signatures[count - 2].clone())
-            });
-        let recovery = DecisionRecovery::with_evidence(
-            body.decision_recovery_round,
-            DecisionEvidence::from_parts(notice, fault),
-        )
-        .map_err(|err| anyhow!("invalid decision recovery: {err:?}"))?;
+        self.body.key_reveal_fault()?;
         use ssz::Encode as _;
         let record = ReplayRecord {
             open: self.open,
@@ -347,16 +357,9 @@ impl ReplayInputs {
             },
             selection: self.selection,
             original_input: self.original_input,
-            body: Body {
-                open_root: body.open_root,
-                selection_root: body.selection_root,
-                payload: body.payload,
-                execution_hash: body.execution_hash,
-                predicate: body.predicate,
-                recovery,
-            },
+            body: self.body,
             header: self.header,
-            signature: signatures[count - 1].clone(),
+            signature: signatures[1].clone(),
             key_reveal_witnesses,
             signer_keys,
         };
@@ -468,7 +471,6 @@ impl ReplayInputs {
                     parent_id: open.parent.block_id,
                     parent_root: open.parent.consensus_root,
                     attempt: open.attempt,
-                    recovery_round: self.body.decision_recovery_round,
                     purpose: crate::key_reveal::KEY_REVEAL_POP_SIGNING,
                     entity: entry.sequence,
                     key_id: entry.key_id,
@@ -498,8 +500,8 @@ impl ReplayInputs {
         use crate::{BlockSigningDomain, Hash, HeaderRoot, derive_block_id, derive_sign_digest};
         use tree_hash::TreeHash;
         let o = &self.open;
-        let mut statements = Vec::with_capacity(BASE_REPLAY_SIGNATURE_COUNT + 1);
-        let mut add = |purpose, tag: &[u8], entity, key_id, object_id, root, round| {
+        let mut statements = Vec::with_capacity(BASE_REPLAY_SIGNATURE_COUNT);
+        let mut add = |purpose, tag: &[u8], entity, key_id, object_id, root| {
             let digest = derive_sign_digest(
                 HeaderRoot(Hash(root)),
                 BlockSigningDomain(Hash(crate::payload::domain(tag))),
@@ -513,7 +515,6 @@ impl ReplayInputs {
                 parent_id: o.parent.block_id,
                 parent_root: o.parent.consensus_root,
                 attempt: o.attempt,
-                recovery_round: round,
                 purpose,
                 entity,
                 key_id,
@@ -530,33 +531,7 @@ impl ReplayInputs {
             bid.sequencer_key_id,
             bid.id(),
             bid.tree_hash_root().0,
-            0,
         );
-        let round = self.body.decision_recovery_round;
-        match self.body.evidence.notice() {
-            None => anyhow::ensure!(round == 0, "missing recovery notice"),
-            Some(n) => {
-                anyhow::ensure!(
-                    round > 0 && round == n.recovery_round,
-                    "invalid recovery round"
-                );
-                let id = n
-                    .id(crate::RecoveryNoticeIDDomain(Hash(crate::payload::domain(
-                        b"METIS_RECOVERY_NOTICE_ID",
-                    ))))
-                    .0
-                    .0;
-                add(
-                    5,
-                    b"METIS_RECOVERY_NOTICE_SIGN",
-                    0,
-                    key,
-                    id,
-                    n.tree_hash_root().0,
-                    round,
-                );
-            }
-        }
         let header = self.header.tree_hash_root().0;
         add(
             4,
@@ -565,7 +540,6 @@ impl ReplayInputs {
             key,
             derive_block_id(HeaderRoot(Hash(header)), domain).0.0,
             header,
-            round,
         );
         Ok(statements)
     }
@@ -608,7 +582,7 @@ impl ReplayRecord {
             },
             selection: self.selection.clone(),
             original_input: self.original_input.clone(),
-            body: self.body.unsigned(),
+            body: self.body.clone(),
             header: self.header.clone(),
         }
     }
@@ -618,12 +592,7 @@ impl ReplayRecord {
     }
 
     pub fn signatures(&self) -> Vec<&[u8]> {
-        let mut signatures: Vec<&[u8]> = vec![&self.winner.signature];
-        if let Some(notice) = self.body.recovery.actual_recovery_notice() {
-            signatures.push(notice.original_height_validator_signature());
-        }
-        signatures.push(&self.signature);
-        signatures
+        vec![&self.winner.signature, &self.signature]
     }
 
     /// Authenticate the signed result and the original input it commits.
@@ -674,7 +643,7 @@ impl Header {
 }
 
 impl ReplayInputs {
-    /// Check the native signatures in Bid, optional RecoveryNotice and Result order
+    /// Check the native signatures in Bid and Result order
     /// using the keys derived independently from the historical parent.
     pub fn authenticate_signed<'a>(
         &self,
@@ -778,7 +747,7 @@ impl ReplayInputs {
         );
         let body = &self.body;
         ensure!(
-            h.body_root == body.root().0 && h.execution_hash == body.execution_hash,
+            h.body_root == body.root() && h.execution_hash == body.execution_hash,
             "signed body mismatch"
         );
         match h.kind {
@@ -841,50 +810,18 @@ impl ReplayInputs {
             body.selection_root == selection_id && self.selection.winning_bid == bid.id(),
             "signed selection mismatch"
         );
-        let mut start = self.selection.signed_time;
-        let mut end = self.selection.reveal_deadline;
         ensure!(
-            (self.open.bid_deadline..=self.open.selection_deadline).contains(&start)
-                && start.checked_add(self.open.reveal_window) == Some(end),
+            (self.open.bid_deadline..=self.open.selection_deadline)
+                .contains(&self.selection.signed_time),
             "invalid selection window"
         );
-        if let Some(n) = body.evidence.notice() {
-            ensure!(
-                body.decision_recovery_round > 0
-                    && n.recovery_round == body.decision_recovery_round,
-                "invalid recovery round"
-            );
-            let params = crate::keccak256(
-                &[
-                    &crate::payload::domain(b"METIS_RECOVERY_PARAMETERS")[..],
-                    &1u64.to_le_bytes(),
-                    &self.open.reveal_window.to_le_bytes(),
-                ]
-                .concat(),
-            );
-            ensure!(
-                n.network_instance_id == instance
-                    && n.h == height
-                    && n.parent_consensus_block_id == parent.block_id
-                    && n.auction_id == auction.0
-                    && n.selection_id == selection_id
-                    && n.source_protocol_profile_id == protocol
-                    && n.frozen_recovery_parameters_id == params.0
-                    && n.reason_code == 1,
-                "notice differs from selected context"
-            );
-            ensure!(
-                n.notice_time >= start
-                    && n.notice_time.checked_add(1) == Some(n.window_start)
-                    && n.window_start.checked_add(self.open.reveal_window)
-                        == Some(n.reveal_deadline),
-                "invalid recovery window"
-            );
-            start = n.window_start;
-            end = n.reveal_deadline;
-        } else {
-            ensure!(body.decision_recovery_round == 0, "missing recovery notice");
-        }
+        let start = body.decision_window_start;
+        let end = decision_deadline(
+            self.selection.signed_time,
+            self.selection.reveal_deadline,
+            self.open.reveal_window,
+            start,
+        )?;
         ensure!(
             h.time >= start && (h.kind != 2 || h.time >= end),
             "result before authorized window"
@@ -917,9 +854,55 @@ impl ReplayInputs {
     }
 }
 
+fn decision_deadline(
+    original: u64,
+    original_end: u64,
+    reveal_window: u64,
+    start: u64,
+) -> anyhow::Result<u64> {
+    use anyhow::{Context, ensure};
+    ensure!(
+        original.checked_add(reveal_window) == Some(original_end),
+        "invalid selection window"
+    );
+    if start != original {
+        let minimum = original_end
+            .checked_add(NOTICE_LEAD_SECONDS)
+            .context("minimum recovery window overflow")?;
+        ensure!(start > minimum, "invalid recovery window");
+    }
+    start
+        .checked_add(reveal_window)
+        .context("decision deadline overflow")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decision_deadline_uses_strict_recovery_and_checked_timestamps() {
+        let max = u64::MAX;
+        for (original, original_end, start, expected) in [
+            (0, 2, 0, Ok(2)),
+            (10, 12, 9, Err("invalid recovery window")),
+            (10, 12, 11, Err("invalid recovery window")),
+            (10, 12, 13, Err("invalid recovery window")),
+            (10, 12, 14, Ok(16)),
+            (10, 13, 10, Err("invalid selection window")),
+            (max - 1, 0, max - 1, Err("invalid selection window")),
+            (max - 2, max, 10, Err("minimum recovery window overflow")),
+            (10, 12, max - 1, Err("decision deadline overflow")),
+            (max - 2, max, max - 2, Ok(max)),
+            (10, 12, max - 2, Ok(max)),
+        ] {
+            let actual = decision_deadline(original, original_end, 2, start);
+            assert_eq!(
+                actual.as_ref().map_err(|e| e.to_string()),
+                expected.as_ref().map_err(|e| e.to_string())
+            );
+        }
+    }
 
     #[test]
     fn reconstructed_record_limit() {

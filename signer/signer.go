@@ -93,23 +93,32 @@ type deadline struct {
 }
 
 func (s *Signer) SignOpen(ctx context.Context, o *protocol.Open, plan []byte) (protocol.NativeSignature, error) {
-	sig, _, err := seal(ctx, s, o.Instance, o.ProtocolProfile, o.Parent.BlockID, o.Height, protocol.OpenSigning, o, plan, nil, o.Attempt)
+	sig, _, err := seal(ctx, s, o.Instance, o.ProtocolProfile, o.Parent.BlockID, o.Height, protocol.OpenSigning, o, plan, nil, nil, o.Attempt)
 	return sig, err
 }
 
 func (s *Signer) SignBid(ctx context.Context, o *protocol.Open, b *protocol.Bid, original []byte, clock Clock) (protocol.NativeSignature, error) {
-	sig, _, err := seal(ctx, s, o.Instance, o.ProtocolProfile, o.Parent.BlockID, o.Height, protocol.BidSigning, b, original, &deadline{clock, o.BidDeadline}, o.Attempt, b.Amount)
+	sig, _, err := seal(ctx, s, o.Instance, o.ProtocolProfile, o.Parent.BlockID, o.Height, protocol.BidSigning, b, original, &deadline{clock, o.BidDeadline}, nil, o.Attempt, b.Amount)
 	return sig, err
 }
 
 func (s *Signer) SignSelection(ctx context.Context, o *protocol.Open, selected *protocol.Selection, materials []byte, clock Clock) (protocol.NativeSignature, error) {
-	sig, _, err := seal(ctx, s, o.Instance, o.ProtocolProfile, o.Parent.BlockID, o.Height, protocol.SelectionSigning, selected, materials, &deadline{clock, o.SelectionDeadline})
+	sig, _, err := seal(ctx, s, o.Instance, o.ProtocolProfile, o.Parent.BlockID, o.Height, protocol.SelectionSigning, selected, materials, &deadline{clock, o.SelectionDeadline}, nil)
 	return sig, err
 }
 
-func (s *Signer) SignResult(ctx context.Context, h *protocol.ResultHeader, profile common.Hash, materials []byte) (protocol.NativeSignature, error) {
+// ResultMaterials are private journal data used to resume the exact Result request.
+type ResultMaterials struct {
+	Recovery protocol.DeliveryRecovery
+	Record   protocol.Record
+}
+
+func (s *Signer) SignResult(ctx context.Context, r *protocol.Record, expectedRound uint64) (protocol.NativeSignature, error) {
 	ctx, end := telemetry.Start(ctx, "auction", "result_sign")
-	sig, fresh, err := seal(ctx, s, h.NetworkID, profile, h.ParentID, h.Height, protocol.ResultSigning, h, materials, nil)
+	h := &r.Header
+	sig, fresh, err := seal(ctx, s, h.NetworkID, r.Open.ProtocolProfile, h.ParentID, h.Height, protocol.ResultSigning, h, nil, nil, func(slot storage.SigningSlot, body []byte) ([]byte, error) {
+		return s.prepareResult(slot, body, r, expectedRound)
+	})
 	if t := telemetry.From(ctx); fresh && t != nil {
 		t.Signed.WithLabelValues(telemetry.Kind(h.Kind)).Inc()
 	}
@@ -118,7 +127,9 @@ func (s *Signer) SignResult(ctx context.Context, h *protocol.ResultHeader, profi
 }
 
 func (s *Signer) SignNotice(ctx context.Context, n *protocol.RecoveryNotice) (protocol.NativeSignature, error) {
-	sig, fresh, err := seal(ctx, s, common.Hash(n.NetworkInstanceID), common.Hash(n.SourceProtocolProfileID), common.Hash(n.ParentConsensusBlockID), uint64(n.H), protocol.NoticeSigning, n, nil, nil, n.RecoveryRound)
+	sig, fresh, err := seal(ctx, s, common.Hash(n.NetworkInstanceID), common.Hash(n.SourceProtocolProfileID), common.Hash(n.ParentConsensusBlockID), uint64(n.H), protocol.NoticeSigning, n, nil, nil, func(slot storage.SigningSlot, body []byte) ([]byte, error) {
+		return nil, s.prepareNotice(slot, body, n)
+	}, n.RecoveryRound)
 	if t := telemetry.From(ctx); fresh && t != nil {
 		t.Recovery.WithLabelValues("notice_signed").Inc()
 		t.Recovery.WithLabelValues("round_started").Inc()
@@ -128,7 +139,7 @@ func (s *Signer) SignNotice(ctx context.Context, n *protocol.RecoveryNotice) (pr
 
 // Scope distinguishes open attempts, bid revisions and authorized recovery rounds.
 // Selection and all result kinds share their respective height-wide responsibilities.
-func seal[T protocol.Open | protocol.Bid | protocol.Selection | protocol.ResultHeader | protocol.RecoveryNotice](ctx context.Context, s *Signer, instance, profile, parent common.Hash, h uint64, p protocol.SigningPurpose, value *T, materials []byte, cutoff *deadline, scope ...uint64) (sig protocol.NativeSignature, newlySigned bool, err error) {
+func seal[T protocol.Open | protocol.Bid | protocol.Selection | protocol.ResultHeader | protocol.RecoveryNotice](ctx context.Context, s *Signer, instance, profile, parent common.Hash, h uint64, p protocol.SigningPurpose, value *T, materials []byte, cutoff *deadline, prepare func(storage.SigningSlot, []byte) ([]byte, error), scope ...uint64) (sig protocol.NativeSignature, newlySigned bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.pendingRemote {
@@ -156,6 +167,12 @@ func seal[T protocol.Open | protocol.Bid | protocol.Selection | protocol.ResultH
 		return sig, false, err
 	}
 	slot := storage.NewSigningSlot(p, h, scope...)
+	if prepare != nil {
+		materials, err = prepare(slot, body)
+		if err != nil {
+			return nil, false, err
+		}
+	}
 	keyID := s.publicKey.ID(protocol.NetworkInstanceID(instance))
 	requestID := signingRequestID(keyID, d)
 	remote := !s.backend.Deterministic()
@@ -378,54 +395,6 @@ func (s *Signer) advanceAttempt(height, attempt uint64, discardUnsignedSelection
 
 var ErrAttemptClosed = errors.New("attempt closed without selection")
 
-// A durable receipt closes its round. Imported history can skip any number of
-// unseen notices, so scan local judgments rather than the remote round count.
-func (s *Signer) CheckDeliveryHistory(r *protocol.Record, round uint64, finalized bool) error {
-	replay, err := r.ReplayInputs()
-	if err != nil {
-		return err
-	}
-	return s.checkDelivery(&replay, round, finalized)
-}
-func (s *Signer) checkDelivery(r *protocol.ReplayRecord, round uint64, finalized bool) error {
-	start, end := r.Selection.SignedTime, r.Selection.RevealDeadline
-	if finalized {
-		notice, _, err := r.Body.Evidence()
-		if err != nil {
-			return err
-		}
-		if notice != nil {
-			start, end = notice.WindowStart, notice.RevealDeadline
-		}
-	}
-	for obs, err := range storage.DeliveryHistory(s.db, r.Open.Height) {
-		if err != nil {
-			return err
-		}
-		if obs.Round < round {
-			return errors.New("recovery intent conflicts with prior delivery judgment")
-		}
-		if !finalized {
-			break
-		}
-		original := obs.Input
-		if len(original) != 0 {
-			delivery, err := protocol.DecodeCandidateDelivery(original, r.Winner.Descriptor)
-			if err != nil {
-				return err
-			}
-			original = delivery.OriginalInput
-		}
-		if obs.At < start || (len(obs.Input) == 0 && obs.At < end) || (len(obs.Input) != 0 && obs.At > end) {
-			return errors.New("delivery judgment outside authorized window")
-		}
-		if obs.Round != round || obs.At > r.Header.Time || !bytes.Equal(original, r.OriginalInput) {
-			return errors.New("result conflicts with durable delivery judgment")
-		}
-	}
-	return nil
-}
-
 // Charge each member before dispatch, including rejected and interrupted checks.
 func (s *Signer) ReserveProposal(o protocol.Open, index uint64) (bool, error) {
 	s.mu.Lock()
@@ -461,6 +430,11 @@ func (s *Signer) BidReceipts(o protocol.Open) ([]protocol.SignedBid, error) {
 const MaxProposalChecksPerMember uint64 = 256
 
 func (s *Signer) CheckInstalledDecision(r *protocol.Record) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pendingRemote {
+		return ErrSigningResponseUnknown
+	}
 	replay, err := r.ReplayInputs()
 	if err != nil {
 		return err
@@ -474,7 +448,7 @@ func (s *Signer) checkReplayDecision(r *protocol.ReplayRecord, rows ethdb.Batch)
 		return err
 	}
 	if active > r.Open.Attempt {
-		return errors.New("installed result belongs to a locally closed attempt")
+		return decisionConflict{errors.New("installed result belongs to a locally closed attempt")}
 	}
 	if err := matchIntent(s, h, protocol.OpenSigning, &r.Open, r.Open.Attempt); err != nil {
 		return err
@@ -485,27 +459,8 @@ func (s *Signer) checkReplayDecision(r *protocol.ReplayRecord, rows ethdb.Batch)
 	if err := matchIntent(s, h, protocol.ResultSigning, &r.Header); err != nil {
 		return err
 	}
-	round := r.Body.DecisionRecoveryRound
-	if err := s.checkDelivery(r, round, true); err != nil {
+	if err := s.checkReplayAuthorization(r); err != nil {
 		return err
-	}
-	if round > 0 {
-		notice, _, err := r.Body.Evidence()
-		if err != nil {
-			return err
-		}
-		if err := matchIntent(s, h, protocol.NoticeSigning, notice, round); err != nil {
-			return err
-		}
-	}
-	if round < math.MaxUint64 {
-		higher, _, err := s.Intent(h, protocol.NoticeSigning, round+1)
-		if err != nil {
-			return err
-		}
-		if higher != nil {
-			return errors.New("installed result uses superseded recovery round")
-		}
 	}
 	return s.checkRetiredMaterials(r, rows)
 }
@@ -520,7 +475,7 @@ func matchIntent[T any](s *Signer, h uint64, p protocol.SigningPurpose, object *
 		return err
 	}
 	if !bytes.Equal(saved, actual) {
-		return fmt.Errorf("installed history conflicts with %s intent at height %d", p.String(), h)
+		return decisionConflict{fmt.Errorf("installed history conflicts with %s intent at height %d", p.String(), h)}
 	}
 	return nil
 }
@@ -579,47 +534,42 @@ func (s *Signer) RememberAuthorization(height uint64, current *protocol.Delivery
 	if err := s.guardHeight(height); err != nil {
 		return 0, err
 	}
-	round := current.Recovery.DecisionRecoveryRound
-	latest, err := storage.LatestAuthorization(s.db, height)
-	if err != nil {
-		return 0, err
-	}
-	var highest uint64
-	if latest != nil {
-		highest = latest.Recovery.DecisionRecoveryRound
-		if err := compare(latest, current); err != nil || round == highest {
-			return highest, err
-		}
-	}
-	if round < highest {
-		prior, err := storage.ReadAuthorization(s.db, height, round)
-		if err != nil {
-			return highest, err
-		}
-		if prior != nil {
-			return highest, compare(prior, current)
-		}
-	}
-	return highest, storage.StoreAuthorization(s.db, height, current)
+	return storage.RememberAuthorization(s.db, height, current, compare)
 }
 
-func (s *Signer) CheckResultAuthorization(r *protocol.Record, isValidator bool, check func(*protocol.DeliveryAuthorization) error) error {
+func (s *Signer) CheckResultAuthorization(r *protocol.Record, isValidator bool, check func(*protocol.DeliveryAuthorization) error, halt func([]byte) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	latest, err := storage.LatestAuthorization(s.db, r.Open.Height)
+	if s.pendingRemote {
+		return ErrSigningResponseUnknown
+	}
+	h := r.Open.Height
+	latest, err := storage.LatestAuthorization(s.db, h)
 	if err != nil {
 		return err
 	}
 	if latest != nil {
-		// Retain authenticated equivocation evidence before reporting a local duty conflict.
 		if err := check(latest); err != nil {
 			return err
 		}
 	}
-	if isValidator {
-		return s.CheckInstalledDecision(r)
+	replay, err := r.ReplayInputs()
+	if err != nil {
+		return err
 	}
-	return nil
+	if isValidator {
+		err = s.checkReplayDecision(&replay, nil)
+	} else {
+		err = s.checkReplayAuthorization(&replay)
+	}
+	if _, conflict := errors.AsType[decisionConflict](err); !conflict {
+		return err
+	}
+	evidence, evidenceErr := s.decisionConflictEvidence(r)
+	if evidenceErr != nil {
+		return errors.Join(err, evidenceErr)
+	}
+	return errors.Join(err, halt(evidence))
 }
 
 // SignPeerRecord signs the transport binding prepared by the route protocol.

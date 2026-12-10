@@ -100,25 +100,26 @@
     "chunkBytes": 65536
   },
   "signatureSidecar": {
-    "sszFields": [["recordHash", "Bytes32"], ["signatures", "List[ByteList[65536],3]"], ["keyRevealWitnesses", "List[KeyRevealSidecar,16]"]],
-    "order": ["winning bid", "actual final recovery notice if present", "result"],
+    "sszFields": [["recordHash", "Bytes32"], ["signatures", "List[ByteList[65536],2]"], ["keyRevealWitnesses", "List[KeyRevealSidecar,16]"]],
+    "order": ["winning bid", "result"],
     "keyRevealOrder": "candidate order through the last required obligation"
   },
   "replayRecord": {
-    "sszFields": ["Open", "Winner", "Selection", "OriginalInput", "UnsignedResultBody", "ResultHeader"],
-    "unsignedBodySSZFields": [
+    "sszFields": ["Open", "Winner", "Selection", "OriginalInput", "ResultBody", "ResultHeader"],
+    "resultBodySSZFields": [
       ["OpenRoot", "Bytes32"],
       ["SelectionRoot", "Bytes32"],
       ["Payload", "Bytes32"],
       ["ExecutionHash", "Bytes32"],
       ["Predicate", "uint8"],
-      ["DecisionRecoveryRound", "uint64"],
-      ["DecisionEvidence", "Union"]
+      ["DecisionWindowStart", "uint64"],
+      ["Evidence", "Union[None,KeyRevealFaultLocator]"]
     ],
+    "decisionWindow": {"unit": "consensus seconds", "noticeLead": 1, "recoveryStart": "strictly after original Selection.RevealDeadline + noticeLead", "deadline": "DecisionWindowStart + Open.RevealWindow", "arithmetic": "checked uint64"},
     "daPriceSource": "authenticated parent L1Anchor and parent native DA parameters",
     "keyRevealFaultLocator": "required for predicate 3, absent from all other predicates",
     "candidateReveals": "List[KeyRevealCommitment,16], fixed 74-byte elements, shared with 0x72",
-    "decisionEvidenceSelectors": {"none": 0, "recoveryNotice": 1, "keyRevealFaultLocator": 2, "recoveryNoticeAndKeyRevealFaultLocator": 3},
+    "decisionEvidenceSelectors": {"none": 0, "keyRevealFaultLocator": 1},
     "keyRevealSpecification": "state/key-reveal.json"
   },
   "safeReplay": {
@@ -169,8 +170,9 @@
     "initialDomain": "METIS_AUTH_LIST",
     "height": "uint64-be",
     "count": "uint8",
-    "order": ["Bid", "RecoveryNotice (if present)", "Result", "KeyRevealPoP in candidate order"],
-    "maximumCount": 19,
+    "order": ["Bid", "Result", "KeyRevealPoP in candidate order"],
+    "maximumCount": 18,
+    "statementFields": [["instance", "Bytes32"], ["profile", "Bytes32"], ["height", "uint64"], ["parentID", "Bytes32"], ["parentRoot", "Bytes32"], ["attempt", "uint64"], ["purpose", "uint8"], ["entity", "uint64"], ["keyID", "Bytes32"], ["objectID", "Bytes32"], ["digest", "Bytes32"]],
     "keyRevealPoP": {
       "purpose": 6,
       "fields": [["context", "AuthStatement"], ["requestID", "Bytes32"], ["algorithm", "uint16"], ["popCommitment", "Bytes32"], ["outcome", "uint8"]],

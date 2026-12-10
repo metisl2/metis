@@ -229,17 +229,26 @@ func TestReplayDeliveryJudgmentWindow(t *testing.T) {
 			var r protocol.ReplayRecord
 			r.Open.Height = 1
 			r.Header.Time = 40
-			r.Body.DecisionRecoveryRound, r.Body.DecisionEvidence.Variant, r.Body.DecisionEvidence.Data = 1, 1, notice
+			r.Open.RevealWindow = 10
+			r.Selection.RevealDeadline = 10
+			r.Body.DecisionWindowStart = notice.WindowStart
+			r.Header.Kind = uint8(protocol.NoReveal)
+			auth := protocol.DeliveryAuthorization{Open: protocol.SignedOpen{Open: r.Open}, Selected: protocol.SignedSelection{Selection: r.Selection},
+				Recovery: protocol.DeliveryRecovery{RecoveryRound: 1, Notice: &protocol.SignedRecoveryNotice{Notice: notice}}}
+			if err := storage.StoreAuthorization(db, 1, &auth); err != nil {
+				t.Fatal(err)
+			}
 			var receipt []byte
 			if tc.delivered {
+				r.Header.Kind = uint8(protocol.Normal)
 				r.OriginalInput = candidate.OriginalInput
 				r.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, r.OriginalInput)
 				receipt = raw
 			}
-			if err := s.StoreReceivedDelivery(1, 1, tc.at, receipt); err != nil {
+			if err := storage.StoreReceivedDelivery(db, 1, 1, tc.at, receipt); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.checkDelivery(&r, 1, true); (err == nil) != tc.valid {
+			if err := s.checkDelivery(&r, nil); (err == nil) != tc.valid {
 				t.Fatalf("delivery at %d: %v", tc.at, err)
 			}
 		})

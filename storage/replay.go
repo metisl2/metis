@@ -100,11 +100,7 @@ func signedReplay(db ethdb.KeyValueReader, height uint64) (*protocol.ReplayRecor
 	if err := protocol.UnmarshalSSZ(&replay, raw); err != nil {
 		return nil, nil, err
 	}
-	expected := protocol.BaseReplaySignatureCount
-	if replay.Body.DecisionRecoveryRound != 0 {
-		expected++
-	}
-	if len(witness.Sidecar.Signatures) != expected {
+	if len(witness.Sidecar.Signatures) != protocol.BaseReplaySignatureCount {
 		return nil, nil, errors.New("incomplete stored native signatures")
 	}
 	return &replay, &witness, nil

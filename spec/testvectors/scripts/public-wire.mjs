@@ -34,7 +34,7 @@ const ref = Buffer.concat([
   Buffer.from(notice.SelectionId),
   uintLE(notice.RecoveryRound, 8),
 ]);
-const recoveryRoot = readVector("decision_recovery.json").valid.find(
+const recoveryRoot = readVector("delivery-recovery.json").valid.find(
   (v) => v.name === "first",
 ).root;
 const inventory = Buffer.concat([Buffer.from(recoveryRoot, "hex"), uintLE(36, 4), ref]);

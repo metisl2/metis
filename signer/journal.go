@@ -1,6 +1,7 @@
 package signer
 
 import (
+	"errors"
 	"iter"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -12,7 +13,7 @@ import (
 func (s *Signer) ActiveAttempt(height, initial uint64) (uint64, error) {
 	return storage.ActiveAttempt(s.db, height, initial)
 }
-func (s *Signer) BeginCircuit(height uint64, auction, selection common.Hash, recovery protocol.DecisionRecovery, serviceStart uint64) (bool, error) {
+func (s *Signer) BeginCircuit(height uint64, auction, selection common.Hash, recovery protocol.DeliveryRecovery, serviceStart uint64) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.guardHeight(height); err != nil {
@@ -31,6 +32,9 @@ func (s *Signer) CloseCircuit(height uint64, facts *protocol.CircuitJudgment, at
 		return err
 	}
 
+	if err := s.authorizeJudgment(height, facts.Recovery.RecoveryRound); err != nil {
+		return err
+	}
 	return storage.CloseCircuit(s.db, height, facts, at)
 }
 func (s *Signer) HasPreparedDelivery(height uint64) (bool, error) {
@@ -76,5 +80,28 @@ func (s *Signer) StoreReceivedDelivery(height, round, at uint64, input []byte) e
 		return err
 	}
 
+	if err := s.authorizeJudgment(height, round); err != nil {
+		return err
+	}
 	return storage.StoreReceivedDelivery(s.db, height, round, at, input)
+}
+
+func (s *Signer) authorizeJudgment(height, round uint64) error {
+	current, err := storage.LatestNoticeRound(s.db, height)
+	if err != nil {
+		return err
+	}
+	if round != current {
+		return errors.New("delivery judgment uses superseded or unauthorized window")
+	}
+	if round > 0 {
+		if _, err := s.completedNotice(height, round); err != nil {
+			return err
+		}
+	}
+	sealed, _, err := s.Intent(height, protocol.ResultSigning)
+	if err == nil && sealed != nil {
+		return errors.New("delivery judgment follows sealed Result")
+	}
+	return err
 }

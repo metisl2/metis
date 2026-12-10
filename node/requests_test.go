@@ -572,7 +572,7 @@ func TestDeferredHubUpgrades(t *testing.T) {
 	queued := probe(1)
 	for range 2 {
 		f.clock += 12
-		f.block(consensus.Offer{Index: 2, Signer: f.other, Input: protocol.Input{BidGwei: 1}, Deliver: func(ctx context.Context, s protocol.SignedSelection, _ protocol.DecisionRecovery) (consensus.Delivery, error) {
+		f.block(consensus.Offer{Index: 2, Signer: f.other, Input: protocol.Input{BidGwei: 1}, Deliver: func(ctx context.Context, s protocol.SignedSelection, _ protocol.DeliveryRecovery) (consensus.Delivery, error) {
 			return consensus.Delivery{WindowClosed: true}, f.clock.WaitUntil(ctx, s.Selection.RevealDeadline)
 		}})
 		checkBacklog()
@@ -1600,7 +1600,7 @@ func (f *requestHistory) committedCandidate(index uint64, signer *rolesigner.Sig
 		sig, err := signer.SignBid(f.t.Context(), &o, &b, raw, &f.clock)
 		return protocol.SignedBid{Bid: b, Signature: sig, Descriptor: d}, err
 	}
-	offer.Deliver = func(context.Context, protocol.SignedSelection, protocol.DecisionRecovery) (consensus.Delivery, error) {
+	offer.Deliver = func(context.Context, protocol.SignedSelection, protocol.DeliveryRecovery) (consensus.Delivery, error) {
 		return consensus.Delivery{OriginalInput: raw, KeyRevealWitnesses: witnesses}, nil
 	}
 	return offer
@@ -1612,7 +1612,7 @@ func (f *requestHistory) outcome(kind protocol.CommitResult, index uint64, signe
 	offer := consensus.Offer{Index: index, Signer: signer, Input: protocol.Input{BidGwei: 1, Transactions: txs}}
 	switch kind {
 	case protocol.NoReveal:
-		offer.Deliver = func(ctx context.Context, s protocol.SignedSelection, _ protocol.DecisionRecovery) (consensus.Delivery, error) {
+		offer.Deliver = func(ctx context.Context, s protocol.SignedSelection, _ protocol.DeliveryRecovery) (consensus.Delivery, error) {
 			return consensus.Delivery{WindowClosed: true}, f.clock.WaitUntil(ctx, s.Selection.RevealDeadline)
 		}
 	case protocol.InvalidPayload:
@@ -2024,7 +2024,7 @@ func TestInvalidKeyReveal(t *testing.T) {
 	if protocol.CommitResult(r.Header.Kind) != protocol.InvalidPayload || r.Body.Predicate != consensus.InvalidKeyReveal || !bytes.Equal(r.OriginalInput, raw) {
 		t.Fatal("missing attributed KeyReveal penalty")
 	}
-	if fault := r.Body.Recovery.KeyRevealFault; fault == nil || *fault != (protocol.KeyRevealFaultLocator{Index: 15, Stage: protocol.KeyRevealFaultPoP}) {
+	if fault, _ := r.Body.KeyRevealFault(); fault == nil || *fault != (protocol.KeyRevealFaultLocator{Index: 15, Stage: protocol.KeyRevealFaultPoP}) {
 		t.Fatalf("incorrect first KeyReveal fault: %+v", fault)
 	}
 	inputs, err := r.ReplayInputs()
@@ -2098,8 +2098,8 @@ func TestInvalidKeyReveal(t *testing.T) {
 		case 3:
 			checkKeyRevealEvidence(t, verifier, r, step, good)
 			altered := *r
-			altered.Body.Recovery.KeyRevealFault = &protocol.KeyRevealFaultLocator{Index: 14, Stage: protocol.KeyRevealFaultPoP}
-			altered.Header.BodyRoot, err = altered.Body.BodyRoot()
+			altered.Body.Evidence = protocol.DecisionEvidence{Variant: 1, Data: protocol.KeyRevealFaultLocator{Index: 14, Stage: protocol.KeyRevealFaultPoP}}
+			altered.Header.BodyRoot, err = protocol.HashTreeRoot(&altered.Body)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -2377,12 +2377,12 @@ func checkFalseKeyRevealPenalty(t *testing.T, verifier *Node, step *requestStep)
 	// Retain the valid candidate and winning Bid. Give the false judgment a
 	// valid Validator signature and the roots of the claimed slash transition.
 	r.Body.Predicate = consensus.InvalidKeyReveal
-	r.Body.Recovery.KeyRevealFault = &protocol.KeyRevealFaultLocator{Stage: protocol.KeyRevealFaultPoP}
+	r.Body.Evidence = protocol.DecisionEvidence{Variant: 1, Data: protocol.KeyRevealFaultLocator{Stage: protocol.KeyRevealFaultPoP}}
 	r.Body.ExecutionHash = parent.ExecutionHash
 	r.Header.Kind = uint8(protocol.InvalidPayload)
 	r.Header.ExecutionHash = parent.ExecutionHash
 	r.Header.ConsensusRoot = common.Hash(native.Tree.Root())
-	r.Header.BodyRoot, err = r.Body.BodyRoot()
+	r.Header.BodyRoot, err = protocol.HashTreeRoot(&r.Body)
 	if err != nil {
 		t.Fatal(err)
 	}

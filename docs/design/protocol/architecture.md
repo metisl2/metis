@@ -179,7 +179,7 @@ The module is delivered in the following eight dimensions: responsibilities, aut
 | --- | --- |
 | Responsibilities | Manage H/Attempt, BidSet, Selection, current RecoveryRound/RecoveryNotice, delivery responsibility assignment, and PBTS; do not handle NORMAL construction. |
 | Authoritative Status | Independent durability signer/Attempt/Recovery rounds and notification intent logging; CL discipline and economics are written to candidates by the common conversion and funding module. |
-| API | `PrepareHeight`, `PrepareAttempt`, `ValidateBid`, `Select`, `CreateRecoveryNoticeIntent`, `ResolveSelectedResponsibility` (including `VerifyReveal`), `VerifyDecisionRecoveryEvidence`, `FinalizeConsensusResult`, `SealResult` → single result; §2,§3.1. |
+| API | `PrepareHeight`, `PrepareAttempt`, `ValidateBid`, `Select`, `CreateRecoveryNoticeIntent`, `ResolveSelectedResponsibility` (including `VerifyReveal`), `ValidateDecisionWindow`, `FinalizeConsensusResult`, `SealResult` → single result; §2,§3.1. |
 | State Transition | §2.6 Common Height Conversion; §2.3 Three Types of Decisions; §2.7 Seal After Time Assignment; §2.9 The Current Round Recovery and Notification/Adjudication/Result Intention are mutually exclusive with Selection. |
 | Failure semantics | No Bid secure retry; NO_REVEAL only Jail; Slash only for objective INVALID_PAYLOAD; restore the same responsibility window when §2.9 is met, reject unsafe progression due to missing evidence/conflicts. |
 | Dependencies | M01/M03/M04/M05/M07/M09; source and pre-execution successful before signing the bid. |

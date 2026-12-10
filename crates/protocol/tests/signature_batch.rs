@@ -117,18 +117,19 @@ fn signature_batch_and_aggregation() {
             let inputs = record.replay_inputs();
             let reveals = record.key_reveal_witnesses.to_vec();
             let bidder = &bidders[usize::try_from(record.winner.bid.sequencer_index - 1).unwrap()];
-            let mut keys = vec![bidder];
-            let mut signatures: Vec<&[u8]> = vec![&record.winner.signature];
-            if let Some(notice) = record.body.recovery.actual_recovery_notice() {
-                keys.push(&validator);
-                signatures.push(notice.original_height_validator_signature());
-            }
-            keys.push(&validator);
-            signatures.push(&record.signature);
+            let keys = vec![bidder, &validator];
+            let signatures: Vec<&[u8]> = vec![&record.winner.signature, &record.signature];
 
             let err = verifier
                 .push(&inputs, &keys[..keys.len() - 1], &signatures, &reveals)
                 .unwrap_err();
+            assert_eq!(err.to_string(), "incomplete signature witness");
+            let err = verifier
+                .push(&inputs, &keys, &signatures[..1], &reveals)
+                .unwrap_err();
+            assert_eq!(err.to_string(), "incomplete signature witness");
+            let extra = [signatures[0], signatures[1], signatures[1]];
+            let err = verifier.push(&inputs, &keys, &extra, &reveals).unwrap_err();
             assert_eq!(err.to_string(), "incomplete signature witness");
             let mut wrong_keys = keys.clone();
             wrong_keys.swap(0, keys.len() - 1);
@@ -295,7 +296,7 @@ fn shared_signature_sidecar_encoding() {
     .unwrap();
     let raw = bytes(&fixture["ssz"]);
     let sidecar = SignatureSidecar::from_ssz_bytes(&raw).unwrap();
-    assert_eq!(sidecar.signatures.len(), 3);
+    assert_eq!(sidecar.signatures.len(), 2);
     assert_eq!(&sidecar.signatures[1][..], &[0xbb, 0xcc]);
     assert_eq!(sidecar.key_reveal_witnesses.len(), 1);
     assert_eq!(sidecar.key_reveal_witnesses[0].reveal.sequence, 7);

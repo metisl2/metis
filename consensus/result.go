@@ -85,11 +85,12 @@ func (round Round) ReplayAccepted(ctx context.Context, r *protocol.ReplayRecord,
 	if err != nil || selected != r.Selection {
 		return VerifiedResult{}, errors.Join(err, errors.New("selection differs from winner or deadline"))
 	}
-	notice, fault, err := r.Body.Evidence()
+	fault, err := r.Body.KeyRevealFault()
 	if err != nil {
 		return VerifiedResult{}, err
 	}
-	start, end, err := recoveryWindow(&r.Open, &selected, r.Body.DecisionRecoveryRound, notice)
+	start := r.Body.DecisionWindowStart
+	end, err := protocol.DecisionDeadline(r.Open, selected, start)
 	if err != nil {
 		return VerifiedResult{}, err
 	}

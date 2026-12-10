@@ -33,7 +33,7 @@ fn encode_raw_list(items: &[&[u8]]) -> Vec<u8> {
 #[test]
 fn signed_normals() -> Result<()> {
     for (sample, height, public) in [
-        ("wallet-interval", 9, "normal-public.json"),
+        ("wallet-interval", 8, "normal-public.json"),
         ("full-block-interval", 4, "public.json"),
         ("state-block-interval", 4, "public.json"),
     ] {
@@ -364,8 +364,11 @@ fn check_key_reveal_evidence(
 }
 
 fn check_key_reveal_classifier(r: &ReplayRecord, input: Input, witness: &[u8]) -> Result<()> {
-    use metis_protocol::key_reveal::KeyRevealFaultStage;
-    use metis_protocol::{DecisionRecovery, Hash, NetworkInstanceID, native::NativeParent};
+    use metis_protocol::{Hash, NetworkInstanceID, native::NativeParent};
+    use metis_protocol::{
+        key_reveal::{KeyRevealFaultLocator, KeyRevealFaultStage},
+        normal::DecisionEvidence,
+    };
     use ssz::Encode;
     let profile: serde_json::Value =
         serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
@@ -469,24 +472,10 @@ fn check_key_reveal_classifier(r: &ReplayRecord, input: Input, witness: &[u8]) -
         .try_into()?;
         input.key_reveals = reveals.try_into()?;
         changed.original_input = input.as_ssz_bytes().try_into()?;
-        changed.body.recovery = DecisionRecovery::from_ssz_bytes(&[
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            12,
-            0,
-            0,
-            0,
-            2,
+        changed.body.evidence = DecisionEvidence::Fault(KeyRevealFaultLocator {
             index,
-            stage as u8,
-        ])
-        .expect("round-zero decision evidence with a fault locator");
+            stage: stage as u8,
+        });
         assert_eq!(apply(&changed)?.root.0, r.header.consensus_root, "{name}");
     }
 
@@ -496,7 +485,7 @@ fn check_key_reveal_classifier(r: &ReplayRecord, input: Input, witness: &[u8]) -
     input.key_reveals = last_invalid;
     changed.header.kind = 1;
     changed.body.predicate = 0;
-    changed.body.recovery = DecisionRecovery::default();
+    changed.body.evidence = DecisionEvidence::None([]);
     for (length, reason) in [
         (
             input.key_reveals.len(),
@@ -799,6 +788,29 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
             );
             assert_eq!(range.head(), &parent);
         }
+        if r.header.kind == 2 {
+            let parent = range.head().clone();
+            let mut too_early = r.replay_inputs();
+            too_early.header.time = r.body.decision_window_start + r.open.reveal_window - 1;
+            assert_eq!(
+                range
+                    .advance_unsigned(too_early, &witness, &header, &requests, &[], None)
+                    .unwrap_err()
+                    .to_string(),
+                "result before authorized window"
+            );
+            let mut illegal_window = r.replay_inputs();
+            illegal_window.body.decision_window_start = r.selection.reveal_deadline + 1;
+            illegal_window.header.body_root = illegal_window.body.root();
+            assert_eq!(
+                range
+                    .advance_unsigned(illegal_window, &witness, &header, &requests, &[], None)
+                    .unwrap_err()
+                    .to_string(),
+                "invalid recovery window"
+            );
+            assert_eq!(range.head(), &parent);
+        }
         let input = ReplayInputs::from_ssz_bytes(&r.replay_inputs().as_ssz_bytes()).unwrap();
         let (_, roots) = range.advance_unsigned(input, &witness, &header, &requests, &[], None)?;
         let expected: Vec<B256> = serde_json::from_value(step["AuthStatementRoots"].clone())?;
@@ -948,7 +960,7 @@ fn maximum_recovery_settlement() -> Result<()> {
                     (Bytes::new(), vec![])
                 };
                 if final_batch {
-                    assert_eq!((h, signed.header.kind, original.len()), (6, 3, 1_063_700));
+                    assert_eq!((h, signed.header.kind, original.len()), (6, 3, 1_060_149));
                 }
                 range.advance(&original, &witness, &header, &requests, &[], None)?;
                 Ok(())

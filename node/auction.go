@@ -144,7 +144,8 @@ func (n *Node) auction() *consensus.Auction {
 	return &consensus.Auction{
 		Round: n.round(), Halted: n.halted,
 		PrepareOpen: n.prepareOpen, PublicPlan: n.PublicPlan,
-		Publish: n.publishAuction, PinSource: n.pinL1Source, HaltOnConflict: n.haltOnConflict, CheckSigningHistory: n.CheckSigningHistory,
+		Publish: n.publishAuction, PinSource: n.pinL1Source, RememberNotice: n.rememberDeliveryNotice,
+		HaltOnConflict: n.haltOnConflict, CheckSigningHistory: n.CheckSigningHistory,
 	}
 }
 

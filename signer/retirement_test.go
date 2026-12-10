@@ -159,7 +159,7 @@ func TestSigningRetirementRestart(t *testing.T) {
 			return s.SignSelection(t.Context(), &r.Open, &r.Selection, nil, clock(0))
 		}},
 		{"Result", func() (protocol.NativeSignature, error) {
-			return s.SignResult(t.Context(), &r.Header, r.Open.ProtocolProfile, nil)
+			return s.SignResult(t.Context(), &protocol.Record{Open: r.Open, Header: r.Header}, 0)
 		}},
 		{"Notice", func() (protocol.NativeSignature, error) {
 			return s.SignNotice(t.Context(), &protocol.RecoveryNotice{H: protocol.ConsensusHeight(h)})

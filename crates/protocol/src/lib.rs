@@ -15,9 +15,6 @@ pub use block::{
     derive_sign_digest,
 };
 
-mod decision_recovery;
-pub use decision_recovery::DecisionRecovery;
-
 mod signed_recovery;
 pub use signed_recovery::{MAX_RECOVERY_SIGNATURE_BYTES, SignedRecoveryNotice};
 

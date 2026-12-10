@@ -85,10 +85,12 @@ The signing-slot key starts with `u8(purpose) + BE64(H) + scope`. Each scope fie
 | `0x01` Open | `attempt` | `Open` | Original public L1 PublicationPlan bytes. | [Signing Purpose IDs](../protocol/signing.go) / [Signing Call Site](../node/auction.go) |
 | `0x02` Bid | `attempt + quoteGwei` | `Bid` | Original candidate input bytes. Scan intent keys for the same Attempt to recover reserved quote revisions. | [Signing Call Site](../node/auction.go) / [Quote Iteration](signing.go) |
 | `0x03` Selection | Empty | `Selection` | SSZ Record used for recovery. | [Signing Call Site](../node/auction.go) |
-| `0x04` Result | Empty | `ResultHeader` | SSZ Record for recovery. All result types share one signing obligation at H. | [Signing Call Site](../node/auction.go) |
+| `0x04` Result | Empty | `ResultHeader` | SSZ ResultMaterials containing the durable delivery authorization and exact unsigned Record with witnesses. All result types share one signing obligation at H. | [Signing Call Site](../node/auction.go) |
 | `0x05` Notice | `recoveryRound` | `RecoveryNotice` | Empty. | [Signing Call Site](../consensus/recovery.go) |
 
 The table entry `deliveryKey` is expanded to `"received/" + BE64(H) + 0x03 + BE64(recoveryRound)`, where `0x03` corresponds to `SelectionSigning`. In the table, `gatewayBytes` represents the original bytes of the relay `peer.ID`.
+
+The CL database also uses the delivery authorization key layout to retain authenticated Notices and their signed Open and Selection. These local observations survive installation and restart, including Notices produced locally or received over direct delivery. Signed history export, unsigned Replay and proof inputs omit this journal.
 
 | Key Bytes | Value Encoding and Use | Source Code |
 | --- | --- | --- |

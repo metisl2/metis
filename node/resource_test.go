@@ -629,7 +629,7 @@ func checkExcessWithdrawal(t *testing.T, f *requestHistory, raw []byte, input pr
 	header.WithdrawalsHash = &root17
 	r.Body.ExecutionHash = header.Hash()
 	r.Header.ExecutionHash = r.Body.ExecutionHash
-	r.Header.BodyRoot, err = r.Body.BodyRoot()
+	r.Header.BodyRoot, err = protocol.HashTreeRoot(&r.Body)
 	if err != nil {
 		t.Fatal(err)
 	}

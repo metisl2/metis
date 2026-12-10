@@ -7,7 +7,7 @@ mod signing;
 use alloy_primitives::hex;
 use metis_protocol::{
     Hash,
-    normal::{Body, Input, ReplayRecord, UnsignedBody},
+    normal::{Input, ReplayRecord, ResultBody},
     payload::{ObjectDescriptor, payload_commitment},
 };
 use ssz::{Decode, Encode};
@@ -67,7 +67,10 @@ fn signed_normal_vector() {
     assert_eq!(input.as_ssz_bytes().as_slice(), &record.original_input[..]);
     assert_eq!(input.transactions.len(), 4);
     assert_eq!(input.bid_gwei, record.winner.bid.amount);
-    assert_eq!(record.body.recovery.decision_recovery_round(), 0);
+    assert_eq!(
+        record.body.decision_window_start,
+        record.selection.signed_time
+    );
     assert_eq!(
         record.winner.descriptor,
         ObjectDescriptor::new(1, 1, &record.original_input)
@@ -96,7 +99,7 @@ fn signed_normal_vector() {
     let winner = record.winner.bid.id();
     assert_eq!(record.selection.winning_bid, winner);
     assert_eq!(record.body.selection_root, record.selection.id());
-    assert_eq!(record.body.unsigned().root().0, record.header.body_root);
+    assert_eq!(record.body.tree_hash_root().0, record.header.body_root);
     fn priced_body(wire: Vec<u8>, offset: usize) -> Vec<u8> {
         let mut legacy = wire[..128].to_vec();
         legacy.extend_from_slice(&224u64.to_le_bytes());
@@ -106,10 +109,8 @@ fn signed_normal_vector() {
             .copy_from_slice(&((old_offset + 4) as u32).to_le_bytes());
         legacy
     }
-    let legacy_signed = priced_body(record.body.as_ssz_bytes(), 129);
-    let legacy_unsigned = priced_body(record.body.unsigned().as_ssz_bytes(), 137);
-    assert!(Body::from_ssz_bytes(&legacy_signed).is_err());
-    assert!(UnsignedBody::from_ssz_bytes(&legacy_unsigned).is_err());
+    let legacy = priced_body(record.body.as_ssz_bytes(), 137);
+    assert!(ResultBody::from_ssz_bytes(&legacy).is_err());
     assert_eq!(
         record.header.execution_hash,
         record.winner.bid.execution_hash

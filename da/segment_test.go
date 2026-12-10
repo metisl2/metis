@@ -53,7 +53,7 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				record.Header.BodyRoot, err = record.Body.BodyRoot()
+				record.Header.BodyRoot, err = protocol.HashTreeRoot(&record.Body)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -236,7 +236,7 @@ func TestMaximumRecoveryCarriers(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw := vector.Steps[len(vector.Steps)-1].Record
-	if len(raw) != 1063700 {
+	if len(raw) != 1060149 {
 		t.Fatalf("maximum record: %d", len(raw))
 	}
 	profile, err := jsonfile.Read[struct{ BlockIDDomain common.Hash }]("../genesis/profile.json")
@@ -257,14 +257,8 @@ func TestMaximumRecoveryCarriers(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		purposes := []protocol.SigningPurpose{protocol.BidSigning}
-		signatures := []protocol.NativeSignature{record.Winner.Signature}
-		if notice := record.Body.Recovery.ActualRecoveryNotice; notice != nil {
-			purposes = append(purposes, protocol.NoticeSigning)
-			signatures = append(signatures, notice.OriginalHeightValidatorSignature)
-		}
-		purposes = append(purposes, protocol.ResultSigning)
-		signatures = append(signatures, record.Signature)
+		purposes := []protocol.SigningPurpose{protocol.BidSigning, protocol.ResultSigning}
+		signatures := []protocol.NativeSignature{record.Winner.Signature, record.Signature}
 		originals := record.RawSignatures()
 		if len(statements) != len(purposes) || len(originals) != len(signatures) {
 			t.Fatalf("H%d: expected %d authentication items", record.Header.Height, len(purposes))

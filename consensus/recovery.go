@@ -20,15 +20,14 @@ func (n *Auction) deliver(ctx context.Context, clock Clock, s *rolesigner.Signer
 	if err != nil {
 		return 0, err
 	}
-	if round > 0 {
-		if t := telemetry.From(ctx); t != nil {
-			t.RecoveryRound.WithLabelValues().Set(float64(round))
-		}
-		n.Publish(r)
-	}
-	start, end, err := n.RevealWindow(&r.Record)
+	start, end, err := n.RevealWindow(r)
 	if err != nil {
 		return 0, err
+	}
+	if round > 0 {
+		if err := n.publishRecovery(ctx, r); err != nil {
+			return 0, err
+		}
 	}
 	at, saved, err := s.ReceivedDelivery(r.Open.Height, round)
 	if err != nil {
@@ -49,16 +48,28 @@ func (n *Auction) deliver(ctx context.Context, clock Clock, s *rolesigner.Signer
 		if err = openRecovery(s, ctx, clock, offers, r, round, end); err != nil {
 			return 0, err
 		}
-		if t := telemetry.From(ctx); t != nil {
-			t.RecoveryRound.WithLabelValues().Set(float64(round))
-		}
-		start, end, err = n.RevealWindow(&r.Record)
+		start, end, err = n.RevealWindow(r)
 		if err != nil {
 			return 0, err
 		}
-		n.Publish(r)
+		if err := n.publishRecovery(ctx, r); err != nil {
+			return 0, err
+		}
 	}
 	return n.receiveDelivery(ctx, clock, s, offers, r, start, end, round)
+}
+
+func (n *Auction) publishRecovery(ctx context.Context, r *protocol.AuctionRecord) error {
+	if n.RememberNotice != nil {
+		if err := n.RememberNotice(r); err != nil {
+			return err
+		}
+	}
+	if t := telemetry.From(ctx); t != nil {
+		t.RecoveryRound.WithLabelValues().Set(float64(r.Recovery.RecoveryRound))
+	}
+	n.Publish(r)
+	return nil
 }
 
 func openRecovery(s *rolesigner.Signer, ctx context.Context, clock Clock, offers []Offer, r *protocol.AuctionRecord, round, end uint64) error {
@@ -81,7 +92,7 @@ func openRecovery(s *rolesigner.Signer, ctx context.Context, clock Clock, offers
 	if err != nil {
 		return err
 	}
-	r.Body.Recovery = protocol.DecisionRecovery{DecisionRecoveryRound: round, ActualRecoveryNotice: &protocol.SignedRecoveryNotice{Notice: notice, OriginalHeightValidatorSignature: sig[:]}}
+	r.Recovery = protocol.DeliveryRecovery{RecoveryRound: round, Notice: &protocol.SignedRecoveryNotice{Notice: notice, OriginalHeightValidatorSignature: sig[:]}}
 	return nil
 }
 func prepareRecovery(s *rolesigner.Signer, ctx context.Context, offers []Offer, r *protocol.AuctionRecord) error {
@@ -152,11 +163,11 @@ func (n *Auction) observeDelivery(ctx context.Context, clock Clock, s *rolesigne
 
 func (o *Offer) selectedDelivery(ctx context.Context, r *protocol.AuctionRecord) (Delivery, error) {
 	if o.Deliver != nil {
-		recovery := r.Body.Recovery
-		if signed := recovery.ActualRecoveryNotice; signed != nil {
+		recovery := r.Recovery
+		if signed := recovery.Notice; signed != nil {
 			copy := *signed
 			copy.OriginalHeightValidatorSignature = bytes.Clone(signed.OriginalHeightValidatorSignature)
-			recovery.ActualRecoveryNotice = &copy
+			recovery.Notice = &copy
 		}
 		return o.Deliver(ctx, protocol.SignedSelection{Selection: r.Selection, Signature: bytes.Clone(r.SelectionSignature)}, recovery)
 	}
@@ -297,7 +308,7 @@ func (n *Auction) deliveryService(offers []Offer, r *protocol.AuctionRecord) (*O
 }
 
 func (n *Auction) receiveDirect(ctx context.Context, clock Clock, s *rolesigner.Signer, winner *Offer, r *protocol.AuctionRecord, plan []byte, serviceStart uint64) (deliveryReceipt, error) {
-	start, end, err := n.RevealWindow(&r.Record)
+	start, end, err := n.RevealWindow(r)
 	if err != nil {
 		return deliveryReceipt{}, err
 	}
@@ -305,7 +316,7 @@ func (n *Auction) receiveDirect(ctx context.Context, clock Clock, s *rolesigner.
 	if err != nil {
 		return deliveryReceipt{}, err
 	}
-	height, recovery := r.Open.Height, r.Body.Recovery
+	height, recovery := r.Open.Height, r.Recovery
 	resumed, err := s.BeginCircuit(height, r.Selection.AuctionID, selection, recovery, serviceStart)
 	if err != nil {
 		return deliveryReceipt{}, err
@@ -319,7 +330,7 @@ func (n *Auction) receiveDirect(ctx context.Context, clock Clock, s *rolesigner.
 		},
 		RecordExchange: func(window *protocol.CircuitWindow, failed bool) error {
 			interrupted = interrupted || failed
-			return s.RecordCircuitExchange(height, recovery.DecisionRecoveryRound, window, failed)
+			return s.RecordCircuitExchange(height, recovery.RecoveryRound, window, failed)
 		},
 	})
 	if received.raw != nil {
@@ -366,7 +377,7 @@ func (n *Auction) recordDirect(ctx context.Context, received *deliveryReceipt, c
 		return nil
 	}
 	if timely {
-		err = s.StoreReceivedDelivery(r.Open.Height, r.Body.Recovery.DecisionRecoveryRound, at, raw)
+		err = s.StoreReceivedDelivery(r.Open.Height, r.Recovery.RecoveryRound, at, raw)
 	} else {
 		err = s.StorePreparedDelivery(r.Open.Height, at, raw)
 	}
@@ -381,7 +392,7 @@ func (n *Auction) recordDirect(ctx context.Context, received *deliveryReceipt, c
 }
 
 func deliveryAuthorizedAt(r *protocol.AuctionRecord) uint64 {
-	if notice := r.Body.Recovery.ActualRecoveryNotice; notice != nil {
+	if notice := r.Recovery.Notice; notice != nil {
 		return notice.Notice.NoticeTime
 	}
 	return r.Selection.SignedTime
@@ -390,6 +401,7 @@ func resumeNotices(ctx context.Context, s *rolesigner.Signer, r *protocol.Auctio
 	// An intent may survive without a response. Resume each exact notice before
 	// using the highest authorized round, including after an application rollback.
 	round := uint64(0)
+	previousEnd := r.Selection.RevealDeadline
 	for round < math.MaxUint64 {
 		saved, _, err := s.Intent(r.Open.Height, protocol.NoticeSigning, round+1)
 		if err != nil {
@@ -403,18 +415,19 @@ func resumeNotices(ctx context.Context, s *rolesigner.Signer, r *protocol.Auctio
 			return 0, err
 		}
 		round++
-		if err := s.CheckDeliveryHistory(&r.Record, round, false); err != nil {
+		if err := s.CheckRecoveryHistory(r.Open.Height, round); err != nil {
 			return 0, err
 		}
 		want, err := RecoveryNotice(&r.Record, round, notice.NoticeTime)
-		if err != nil || want != notice || notice.NoticeTime < r.Selection.SignedTime {
+		if err != nil || want != notice || notice.NoticeTime <= previousEnd {
 			return 0, errors.New("stored notice differs from selected responsibility")
 		}
 		sig, err := s.SignNotice(ctx, &notice)
 		if err != nil {
 			return 0, err
 		}
-		r.Body.Recovery = protocol.DecisionRecovery{DecisionRecoveryRound: round, ActualRecoveryNotice: &protocol.SignedRecoveryNotice{Notice: notice, OriginalHeightValidatorSignature: sig[:]}}
+		r.Recovery = protocol.DeliveryRecovery{RecoveryRound: round, Notice: &protocol.SignedRecoveryNotice{Notice: notice, OriginalHeightValidatorSignature: sig[:]}}
+		previousEnd = notice.RevealDeadline
 	}
 	return round, nil
 }

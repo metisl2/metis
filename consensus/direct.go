@@ -181,9 +181,6 @@ func (n *Auction) SelectedInput(s *rolesigner.Signer, r *protocol.AuctionRecord,
 	if err := n.authenticateDelivery(r); err != nil {
 		return nil, err
 	}
-	if _, _, err := n.RevealWindow(&r.Record); err != nil {
-		return nil, err
-	}
 	bid, raw, err := s.Intent(r.Open.Height, protocol.BidSigning, r.Open.Attempt, r.Winner.Bid.Amount)
 	if err != nil {
 		return nil, err

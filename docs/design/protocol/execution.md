@@ -23,8 +23,8 @@ NORMAL is the CL + EL conversion for the same candidate. The common Head is upda
 | SignedBid | Sequencer | Original candidate input commitments and real ExecutionBlockHash, quotes, identity, public L1PublicationPlan, and applicable historical context | Subsequent Selection, T_cons |
 | Selection / Reveal | Validator / Selected Sequencer | Unique winner, sorted set of highest valid bids per Seq item, frozen beneficiary identity, original hard deadline; Reveal provides the original specification input for the selected commitment | New quote/trade/payee after Selection, or new Plan |
 | RecoveryNotice | Original H Freeze Validator, sealed according to §2.9 durability requirements | Same H/Parent Identity/Auction/Selection/Profile, monotonic rounds, signing time, window, and freeze/restore parameters | New Attempt/Winner/Candidate execution input, own ID/Signature or future results |
-| VerifiedResponsibility / VerifiedTransition | Validator or independent verifier | Original Selection, actual decisionRecoveryRound/Notice, assignable delivery/illegal evidence or full replay conclusion; NORMAL indicates the replayed CandidateTransition, and the result for consensus is the examined ConsensusOnlyDraft | Unverified results and responsibilities inferred due to local failures |
-| UnsignedConsensusResult / SignedBlock | Validator with Rights | After reaching the PBTS and actual recovery window thresholds, determine T_cons, the final CL root, the true execution anchor, Header/Body/BlockID, decisionRecoveryRound/actual Notice; Seal records the durable preimage, and Sign generates the outer SignedBlock | Posterior modification of frozen ELs, signature backflow to their preimage |
+| VerifiedResponsibility / VerifiedTransition | Validator or independent verifier | Live decision uses the current authenticated delivery authorization. Historical replay uses the signed window start, original Selection, attributable evidence and the Candidate transition. |
+| UnsignedConsensusResult / SignedBlock | Validator with Rights | Determine T_cons, native root and execution anchor. Commit the actual decision window start in the shared ResultBody and seal the header after SafeSigner checks the live authorization. |
 
 `CandidateTransition = (ExecutionResult, ConsensusDraft, recoverableInputs)` is a temporary joint output; since no selected candidate is chosen, there is no formal economic effect.
 
@@ -40,9 +40,9 @@ bid = SignBid(open, candidateInput, transition.ExecutionResult)
 // bid per SequencerIndex, then sort by (-bidAmountGwei, SequencerIndex), §2.2.
 if no valid bid: CloseAttemptSafelyAndRetrySameHeight(); return
 selection = Select(open, frozenBidSet)  // durable intent, valid deadline, unique responsibility
-decisionRecoveryContext = OriginalWindowUnderAuthenticatedSourceProfile(selection)
+deliveryAuthorization = OriginalWindowUnderAuthenticatedSourceProfile(selection)
 // Original delivery window: round=0, notice=absent.
-responsibility = ResolveSelectedResponsibility(parent, selection, decisionRecoveryContext, deliveryEvidence)
+responsibility = ResolveSelectedResponsibility(parent, selection, deliveryAuthorization, deliveryEvidence)
 switch responsibility.kind:
     NORMAL: verifiedTransition = responsibility.replayedCandidateTransition
     NO_REVEAL, INVALID_PAYLOAD:
@@ -50,8 +50,8 @@ switch responsibility.kind:
     otherwise: enter §2.9/§8.1 recovery or wait/SAFETY_HALT; return
 // Validator: only after the complete verified transition and pacing/clock gate.
 T_cons = AssignConsensusTimeWhenReady(verifiedTransition)  // §2.7
-VerifyDecisionRecoveryEvidence(selection, decisionRecoveryContext, T_cons)
-exactResult = FinalizeConsensusResult(verifiedTransition, T_cons, decisionRecoveryContext)
+ValidateDecisionWindow(selection, DecisionWindowStart, T_cons)
+exactResult = FinalizeConsensusResult(verifiedTransition, T_cons, DecisionWindowStart)
 SealResult(exactResult)  // persist exact original and signing intent
 signedResult = SignSameResult(exactResult)
 VerifySignedResult(signedResult, verifiedTransition)

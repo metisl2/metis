@@ -29,13 +29,17 @@ func (a auctionSubscriber) validate(ctx context.Context, from peer.ID, msg *pubs
 	height := s.node.Head().H + 1
 	stopped, known := s.stopping, s.active.Read(ref) != nil
 	s.mu.Unlock()
-	if stopped || ref.Height != height {
+	if stopped || ref.Height > height || ref.Height < height && ref.Round == 0 {
 		if !stopped && ref.Height > height {
 			select {
 			case s.wake <- struct{}{}:
 			default:
 			}
 		}
+		return pubsub.ValidationIgnore
+	}
+	if ref.Height < height {
+		_ = a.fetch(ctx, from, ref)
 		return pubsub.ValidationIgnore
 	}
 	if known || a.fetch(ctx, from, ref) == nil {
@@ -85,6 +89,16 @@ func (a auctionSubscriber) refresh(ctx context.Context, from peer.ID) {
 func (s *service) acceptPublication(id peer.ID, msg *p2p.AuctionEnvelope, ref p2p.AuctionRef) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.stopping {
+		return context.Canceled
+	}
+	if msg.Auction.Open.Height <= s.node.Head().H && msg.Auction.Recovery.Notice != nil {
+		err := s.node.ObserveInstalledNoticeFrom(&msg.Auction, msg.Route, []byte(id), wallClock{}.Now())
+		if errors.Is(err, consensus.ErrSafetyHalt) {
+			s.host.Update(s.node.RouteAuthority())
+		}
+		return err
+	}
 	if err := s.verifyValidator(id, msg.Route); err != nil {
 		return err
 	}
@@ -94,6 +108,15 @@ func (s *service) acceptPublication(id peer.ID, msg *p2p.AuctionEnvelope, ref p2
 func (s *service) cacheAuction(ref p2p.AuctionRef, a *protocol.PublicAuction) error {
 	if s.stopping {
 		return context.Canceled
+	}
+	if a.Open.Height <= s.node.Head().H {
+		if err := s.node.ObserveInstalledNotice(a); err != nil {
+			if errors.Is(err, consensus.ErrSafetyHalt) {
+				s.host.Update(s.node.RouteAuthority())
+			}
+			return err
+		}
+		return nil
 	}
 	prior, err := s.active.Observed(a.Open.Height)
 	if err != nil {

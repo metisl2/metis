@@ -141,7 +141,7 @@ func TestResultAndRecoveryShareSigner(t *testing.T) {
 	defer func() { _ = n.Close(); _ = v.Close(); _ = s.Close() }()
 	clock := testClock(n.Head().Time)
 	entered, resume := make(chan struct{}), make(chan struct{})
-	offer := consensus.Offer{Index: 1, Signer: s, Input: protocol.Input{BidGwei: 2}, Deliver: func(ctx context.Context, sel protocol.SignedSelection, _ protocol.DecisionRecovery) (consensus.Delivery, error) {
+	offer := consensus.Offer{Index: 1, Signer: s, Input: protocol.Input{BidGwei: 2}, Deliver: func(ctx context.Context, sel protocol.SignedSelection, _ protocol.DeliveryRecovery) (consensus.Delivery, error) {
 		clock = testClock(sel.Selection.RevealDeadline)
 		close(entered)
 		<-resume
@@ -199,7 +199,10 @@ func TestArchivedCircuitJudgment(t *testing.T) {
 		if _, prior, err := storage.ReceivedDelivery(db, h, 0); err != nil || prior != nil {
 			t.Fatal("interrupted original round produced a judgment", h, err)
 		}
-		round := r.Body.Recovery.DecisionRecoveryRound
+		round, err := storage.LatestNoticeRound(db, h)
+		if err != nil || round == 0 {
+			t.Fatal("missing live Notice", err)
+		}
 		at, input, err := storage.ReceivedDelivery(db, h, round)
 		if err != nil || input == nil || !deliveryMatchesRecord(input, r) {
 			t.Fatal("local judgment differs from exported result", h, err)
@@ -215,12 +218,10 @@ func TestArchivedCircuitJudgment(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		notice := r.Body.Recovery.ActualRecoveryNotice.Notice
-		saved, err := facts.Recovery.HashTreeRoot()
-		expected, otherErr := r.Body.Recovery.HashTreeRoot()
-		if err != nil || otherErr != nil || saved != expected || facts.Selection != selected || facts.Auction != r.Selection.AuctionID {
+		if facts.Recovery.Notice == nil || facts.Recovery.WindowStart(r.Selection) != r.Body.DecisionWindowStart || facts.Selection != selected || facts.Auction != r.Selection.AuctionID {
 			t.Fatal("window bound to wrong authorization")
 		}
+		notice := facts.Recovery.Notice.Notice
 		w := facts.Window
 		if len(w.Gateway) == 0 || len(w.Winner) == 0 || w.SentNanos > w.ReadyNanos || w.ReadyNanos/uint64(time.Second) != notice.NoticeTime ||
 			w.ReadyNanos+uint64(500*time.Millisecond) > notice.WindowStart*uint64(time.Second) || w.ClosedNanos/uint64(time.Second) <= notice.RevealDeadline || w.ClosedNanos/uint64(time.Second) > at ||
@@ -271,7 +272,7 @@ func TestLoadedAuctionReceipts(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if r.Header.Kind != uint8(protocol.Normal) || r.Body.Recovery.DecisionRecoveryRound != 0 || protocol.VerifySignature(protocol.SignaturePolicyFor(r.Open.ProtocolProfile), protocol.OpenSigning, &r.Open, first, key) != nil {
+			if r.Header.Kind != uint8(protocol.Normal) || r.Body.DecisionWindowStart != r.Selection.SignedTime || protocol.VerifySignature(protocol.SignaturePolicyFor(r.Open.ProtocolProfile), protocol.OpenSigning, &r.Open, first, key) != nil {
 				t.Fatal("expected NORMAL for the first eligible signed Open under load")
 			}
 			receipts, err := storage.BidReceipts(db, r.Open.Height, r.Open.Attempt)

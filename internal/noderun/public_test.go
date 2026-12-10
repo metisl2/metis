@@ -2,6 +2,7 @@ package noderun
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/mldsa"
 	"crypto/rand"
@@ -20,6 +21,7 @@ import (
 	"github.com/metisl2/metis/internal/testkeys"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
@@ -453,7 +455,7 @@ func TestPublicInventorySources(t *testing.T) {
 
 func TestActiveObjectsAtInstalledParent(t *testing.T) {
 	t.Chdir("../..")
-	peersAtHeightOne := archivedServices(t, "consensus", "consensus")
+	peersAtHeightOne := archivedServices(t, "consensus", "consensus", "consensus")
 	s := peersAtHeightOne[0]
 	parent := s.node.Head()
 	archive := unpackHistory(t, "consensus")
@@ -502,15 +504,20 @@ func TestActiveObjectsAtInstalledParent(t *testing.T) {
 	// All three original references must then work without another announcement.
 	s.active = p2p.AuctionStore{}
 	s.evidence = publicEvidence{}
-	a.Recovery = r.Body.Recovery
-	notice := cache()
-	firstRoot := s.active.Inventory(notice.Height).RecoveryRoot
-	noticeDigest, err := protocol.SigningDigest(protocol.NoticeSigning, &a.Recovery.ActualRecoveryNotice.Notice)
+	fixtureNotice, err := protocol.NewRecoveryNotice(r.Open, r.Selection, 1, r.Body.DecisionWindowStart-protocol.NoticeLeadSeconds)
 	if err != nil {
 		t.Fatal(err)
 	}
+	noticeDigest, err := protocol.SigningDigest(protocol.NoticeSigning, &fixtureNotice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstSig := alternateValidatorSignature(t, noticeDigest)
+	a.Recovery = protocol.DeliveryRecovery{RecoveryRound: 1, Notice: &protocol.SignedRecoveryNotice{Notice: fixtureNotice, OriginalHeightValidatorSignature: firstSig}}
+	notice := cache()
+	firstRoot := s.active.Inventory(notice.Height).RecoveryRoot
 	otherSig := alternateValidatorSignature(t, noticeDigest)
-	a.Recovery.ActualRecoveryNotice.OriginalHeightValidatorSignature = otherSig[:]
+	a.Recovery.Notice.OriginalHeightValidatorSignature = otherSig[:]
 	if cache() != notice || s.active.Inventory(notice.Height).RecoveryRoot != firstRoot {
 		t.Fatal("alternate signature changed the cached notice identity")
 	}
@@ -518,7 +525,6 @@ func TestActiveObjectsAtInstalledParent(t *testing.T) {
 	if err := otherStore.cacheAuction(notice, &a); err != nil || !otherStore.active.Contains(notice, firstRoot) {
 		t.Fatal("independent caches disagree on authenticated notice identity", err)
 	}
-	otherStore.active = p2p.AuctionStore{}
 	original, err := protocol.MarshalSSZ(&a)
 	if err != nil {
 		t.Fatal(err)
@@ -533,7 +539,7 @@ func TestActiveObjectsAtInstalledParent(t *testing.T) {
 		{"parent block", func(a *protocol.PublicAuction) { a.Open.Parent.BlockID[0] ^= 1 }},
 		{"incomplete selection", func(a *protocol.PublicAuction) { a.Winner = nil }},
 		{"bid descriptor", func(a *protocol.PublicAuction) { a.Winner.Descriptor.OriginalByteLength++ }},
-		{"signed Notice", func(a *protocol.PublicAuction) { a.Recovery.ActualRecoveryNotice.Notice.WindowStart++ }},
+		{"signed Notice", func(a *protocol.PublicAuction) { a.Recovery.Notice.Notice.WindowStart++ }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var bad protocol.PublicAuction
@@ -584,7 +590,7 @@ func TestActiveObjectsAtInstalledParent(t *testing.T) {
 
 	// A second complete Notice can have the same inventory reference. Its
 	// original signed contents must be compared before treating it as a repeat.
-	n := a.Recovery.ActualRecoveryNotice
+	n := a.Recovery.Notice
 	n.Notice.NoticeTime++
 	n.Notice.WindowStart++
 	n.Notice.RevealDeadline++
@@ -605,7 +611,7 @@ func TestActiveObjectsAtInstalledParent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	other := peersAtHeightOne[1]
+	other := peersAtHeightOne[2]
 	if err := other.cacheAuction(notice, &a); err != nil {
 		t.Fatal(err)
 	}
@@ -635,5 +641,93 @@ func TestActiveObjectsAtInstalledParent(t *testing.T) {
 	}
 	if other.node.Head() != parent || len(other.node.RouteAuthority().Operators) != 0 {
 		t.Fatal("conflicting final record changed the parent or retained route authority")
+	}
+}
+
+func TestDelayedNoticeAfterValidatorRotation(t *testing.T) {
+	t.Chdir("../..")
+	f, err := os.Open("spec/testvectors/requests/TestOperatorRotation.json.gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	z, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = z.Close() }()
+	var fixture struct {
+		Steps []struct{ Record hexutil.Bytes }
+	}
+	if err := json.NewDecoder(z).Decode(&fixture); err != nil {
+		t.Fatal(err)
+	}
+	record, err := protocol.DecodeRecord(fixture.Steps[1].Record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	openDigest, err := protocol.SigningDigest(protocol.OpenSigning, &record.Open)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selectedDigest, err := protocol.SigningDigest(protocol.SelectionSigning, &record.Selection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	notice, err := protocol.NewRecoveryNotice(record.Open, record.Selection, 1, record.Selection.RevealDeadline+1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noticeDigest, err := protocol.SigningDigest(protocol.NoticeSigning, &notice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet := p2p.SelectionPacket{Record: protocol.AuctionRecord{
+		Record: *record, OpenSignature: alternateValidatorSignature(t, openDigest),
+		SelectionSignature: alternateValidatorSignature(t, selectedDigest),
+		Recovery: protocol.DeliveryRecovery{RecoveryRound: 1, Notice: &protocol.SignedRecoveryNotice{
+			Notice: notice, OriginalHeightValidatorSignature: alternateValidatorSignature(t, noticeDigest),
+		}},
+	}}
+	snapshot := packet.Record.PublicAuction(packet.Plan)
+	ref, err := p2p.AuctionReference(&snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"direct selection", "gateway publication"} {
+		t.Run(path, func(t *testing.T) {
+			s := serviceAtGenesis(t, "spec/genesis", "")
+			for _, step := range fixture.Steps[:2] {
+				if err := s.node.Import(t.Context(), step.Record); err != nil {
+					t.Fatal(err)
+				}
+			}
+			id := s.host.ID()
+			now := wallClock{}.Now()
+			old := protocol.RolePeerRecord{Instance: record.Open.Instance, Role: protocol.RouteRole(0),
+				KeyID: record.Open.ValidatorKeyID, Peer: []byte(id), Issued: now, Expires: now + protocol.RouteLifetimeSeconds}
+			digest, err := old.SigningDigest()
+			if err != nil {
+				t.Fatal(err)
+			}
+			route := protocol.SignedRoute{Record: old, Signature: alternateValidatorSignature(t, protocol.SignDigest(digest))}
+			if err := s.verifyValidator(id, route); err == nil {
+				t.Fatal("retired Validator still authorized at the current height")
+			}
+			receive := func(from peer.ID) error {
+				if path == "direct selection" {
+					_, err := s.receiveSelection(t.Context(), from, route, &packet)
+					return err
+				}
+				return s.acceptPublication(from, &p2p.AuctionEnvelope{Route: route, Auction: snapshot}, ref)
+			}
+			if err := receive(peer.ID("wrong-peer")); err == nil || s.node.Halted() {
+				t.Fatal("historical route accepted a different peer", err)
+			}
+			head := s.node.Head()
+			if err := receive(id); !errors.Is(err, consensus.ErrSafetyHalt) || s.node.Head() != head {
+				t.Fatal("retired Validator's late signed conflict failed to halt", err)
+			}
+		})
 	}
 }

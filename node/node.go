@@ -396,6 +396,15 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 	if err != nil {
 		return err
 	}
+	authorization, err := storage.LatestAuthorization(n.cl, r.Open.Height)
+	if err != nil {
+		return err
+	}
+	if authorization != nil {
+		if err := n.auction().CheckAuthorizedResult(authorization, r); err != nil {
+			return err
+		}
+	}
 	if check != nil {
 		if err := check(r, next.head); err != nil {
 			return err

@@ -235,11 +235,10 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 	t.Logf("record=%d segment=%d blobs=%d id=%s penaltyGwei=%d", len(raw), single.EncodedLength, len(blobs), f.replica.head.BlockID, f.replica.native.Custody.PendingPenaltyGwei)
 }
 
-// The SSZ fixed section includes offsets and the round-zero recovery union.
+// The SSZ fixed section includes offsets and the decision evidence union.
 func TestRecordSizeEnvelope(t *testing.T) {
 	const signatureBytes = 3309
-	const base = 1019 + 2*(4+signatureBytes) + 2*4 // Detached witness list offsets.
-	const signedNotice = 6*32 + 5*8 + 2 + 4 + signatureBytes
+	const base = 1015 + 2*(4+signatureBytes) + 2*4 // Detached witness list offsets.
 	for _, kind := range []protocol.CommitResult{protocol.Normal, protocol.NoReveal, protocol.InvalidPayload} {
 		for _, round := range []uint64{0, 1} {
 			r := protocol.Record{Header: protocol.ResultHeader{Kind: uint8(kind)}}
@@ -249,10 +248,7 @@ func TestRecordSizeEnvelope(t *testing.T) {
 				r.OriginalInput = make([]byte, consensus.MaxCandidateBytes)
 			}
 			want := base + len(r.OriginalInput)
-			if round > 0 {
-				r.Body.Recovery = protocol.DecisionRecovery{DecisionRecoveryRound: round, ActualRecoveryNotice: &protocol.SignedRecoveryNotice{Notice: protocol.RecoveryNotice{RecoveryRound: round}, OriginalHeightValidatorSignature: make([]byte, signatureBytes)}}
-				want += signedNotice
-			}
+			r.Body.DecisionWindowStart = round + 7
 			raw, err := protocol.MarshalSSZ(&r)
 			if err != nil || len(raw) != want || want > protocol.MaxRecordBytes {
 				t.Fatalf("kind %d round %d: size %d want %d: %v", kind, round, len(raw), want, err)
@@ -365,7 +361,7 @@ func TestMaximumRecoveryRecords(t *testing.T) {
 		}
 		deliver := winner.Deliver
 		outage := errors.New("delivery interrupted")
-		winner.Deliver = func(context.Context, protocol.SignedSelection, protocol.DecisionRecovery) (consensus.Delivery, error) {
+		winner.Deliver = func(context.Context, protocol.SignedSelection, protocol.DeliveryRecovery) (consensus.Delivery, error) {
 			return consensus.Delivery{}, outage
 		}
 		offers = append(offers, winner)
@@ -376,8 +372,8 @@ func TestMaximumRecoveryRecords(t *testing.T) {
 		f.clock += 10
 		offers[len(offers)-1].Deliver = deliver
 		if kind == protocol.NoReveal {
-			offers[len(offers)-1].Deliver = func(ctx context.Context, _ protocol.SignedSelection, d protocol.DecisionRecovery) (consensus.Delivery, error) {
-				return consensus.Delivery{WindowClosed: true}, f.clock.WaitUntil(ctx, d.ActualRecoveryNotice.Notice.RevealDeadline)
+			offers[len(offers)-1].Deliver = func(ctx context.Context, _ protocol.SignedSelection, d protocol.DeliveryRecovery) (consensus.Delivery, error) {
+				return consensus.Delivery{WindowClosed: true}, f.clock.WaitUntil(ctx, d.Notice.Notice.RevealDeadline)
 			}
 		}
 		raw, err := f.n.ProduceAuction(t.Context(), &f.clock, f.val, offers)
@@ -391,15 +387,15 @@ func TestMaximumRecoveryRecords(t *testing.T) {
 		checkFullAuctionReceipts(t, f, r)
 		// The signed archive adds two list offsets and two bounded signing keys.
 		const witnessBytes = 2*4 + 2*(4+2+4+1952)
-		want := 1059768 + witnessBytes
+		want := 1056217 + witnessBytes
 		if kind == protocol.Normal {
-			want = 11192 + len(original) + witnessBytes
+			want = 7641 + len(original) + witnessBytes
 		}
 		if kind == protocol.NoReveal {
-			want = 11192 + witnessBytes
+			want = 7641 + witnessBytes
 		}
-		if len(raw) != want || r.Header.Kind != uint8(kind) || r.Body.Recovery.DecisionRecoveryRound != 1 {
-			t.Fatalf("kind %d: len %d round %d", kind, len(raw), r.Body.Recovery.DecisionRecoveryRound)
+		if len(raw) != want || r.Header.Kind != uint8(kind) || r.Body.DecisionWindowStart <= r.Selection.RevealDeadline+protocol.NoticeLeadSeconds {
+			t.Fatalf("kind %d: len %d window %d", kind, len(raw), r.Body.DecisionWindowStart)
 		}
 		if kind == protocol.InvalidPayload {
 			over := *r
@@ -456,7 +452,7 @@ func malformedResourceOffer(f *requestHistory, evidence []byte) consensus.Offer 
 		b := protocol.Bid{SequencerKeyID: f.n.native.Members[1].Key.KeyID, AuctionID: id, SequencerIndex: 1, Amount: 2, Payload: protocol.PayloadCommitment(protocol.Hash(id), d, nil)}
 		sig, err := f.seq.SignBid(ctx, &o, &b, evidence, &f.clock)
 		return protocol.SignedBid{Bid: b, Signature: sig, Descriptor: d}, err
-	}, Deliver: func(context.Context, protocol.SignedSelection, protocol.DecisionRecovery) (consensus.Delivery, error) {
+	}, Deliver: func(context.Context, protocol.SignedSelection, protocol.DeliveryRecovery) (consensus.Delivery, error) {
 		return consensus.Delivery{OriginalInput: evidence}, nil
 	}}
 }

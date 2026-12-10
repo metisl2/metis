@@ -102,7 +102,7 @@ func TestSignatureSidecarEncoding(t *testing.T) {
 	if err := UnmarshalSSZ(&sidecar, fixture.SSZ); err != nil {
 		t.Fatal(err)
 	}
-	if len(sidecar.Signatures) != 3 || !bytes.Equal(sidecar.Signatures[1], []byte{0xbb, 0xcc}) || len(sidecar.KeyRevealWitnesses) != 1 || sidecar.KeyRevealWitnesses[0].Reveal.Sequence != 7 || !bytes.Equal(sidecar.KeyRevealWitnesses[0].Proof, []byte{3}) {
+	if len(sidecar.Signatures) != 2 || !bytes.Equal(sidecar.Signatures[1], []byte{0xbb, 0xcc}) || len(sidecar.KeyRevealWitnesses) != 1 || sidecar.KeyRevealWitnesses[0].Reveal.Sequence != 7 || !bytes.Equal(sidecar.KeyRevealWitnesses[0].Proof, []byte{3}) {
 		t.Fatal("decoded different sidecar")
 	}
 	encoded, err := MarshalSSZ(&sidecar)

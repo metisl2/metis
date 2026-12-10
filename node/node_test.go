@@ -743,12 +743,16 @@ func TestInterruptedCommit(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if sig, err := s.SignResult(t.Context(), &r.Header, r.Open.ProtocolProfile, materials); err != nil || !bytes.Equal(sig, r.Signature) {
+				var intent rolesigner.ResultMaterials
+				if err := protocol.UnmarshalSSZ(&intent, materials); err != nil {
+					t.Fatal(err)
+				}
+				if sig, err := s.SignResult(t.Context(), &intent.Record, intent.Recovery.RecoveryRound); err != nil || !bytes.Equal(sig, r.Signature) {
 					t.Fatalf("retransmit original signature: %v", err)
 				}
-				conflict := r.Header
-				conflict.Time++
-				if _, err = s.SignResult(t.Context(), &conflict, r.Open.ProtocolProfile, materials); err == nil || err.Error() != "conflicting durable signing intent" {
+				conflict := intent.Record
+				conflict.Header.Time++
+				if _, err = s.SignResult(t.Context(), &conflict, intent.Recovery.RecoveryRound); err == nil || err.Error() != "conflicting durable signing intent" {
 					t.Fatalf("second result for same height: %v", err)
 				}
 				if err = n.Import(t.Context(), sealed); err != nil {

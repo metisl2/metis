@@ -522,7 +522,7 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 	// A certified conflict in already installed history is detected while a
 	// CL-only import is paused. The halt serializes after that installation.
 	raw, err = n.ProduceAuction(ctx, &clock, validator, []consensus.Offer{{Index: 1, Signer: sequencer, Input: protocol.Input{BidGwei: 10},
-		Deliver: func(ctx context.Context, selection protocol.SignedSelection, _ protocol.DecisionRecovery) (consensus.Delivery, error) {
+		Deliver: func(ctx context.Context, selection protocol.SignedSelection, _ protocol.DeliveryRecovery) (consensus.Delivery, error) {
 			return consensus.Delivery{WindowClosed: true}, clock.WaitUntil(ctx, selection.Selection.RevealDeadline)
 		},
 	}})

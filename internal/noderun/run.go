@@ -339,6 +339,9 @@ func (s *service) produce(ctx context.Context, auth consensus.RouteAuthority, r 
 	height := s.node.Head().H + 1
 	telemetry.Height(ctx, height)
 	defer func() {
+		if errors.Is(retErr, consensus.ErrSafetyHalt) {
+			s.host.Update(s.node.RouteAuthority())
+		}
 		if retErr != nil && ctx.Err() == nil {
 			result := telemetry.Result(retErr)
 			if errors.Is(retErr, rolesigner.ErrAttemptClosed) {

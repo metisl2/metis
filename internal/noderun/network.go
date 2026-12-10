@@ -343,6 +343,16 @@ func (s *service) recoverDecision(id peer.ID, q protocol.RecoveryRequest) ([]byt
 func (s *service) receiveSelection(ctx context.Context, id peer.ID, route protocol.SignedRoute, selection *p2p.SelectionPacket) ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if selection.Record.Open.Height <= s.node.Head().H {
+		snapshot := selection.Record.PublicAuction(selection.Plan)
+		if err := s.node.ObserveInstalledNoticeFrom(&snapshot, route, []byte(id), wallClock{}.Now()); err != nil {
+			if errors.Is(err, consensus.ErrSafetyHalt) {
+				s.host.Update(s.node.RouteAuthority())
+			}
+			return nil, err
+		}
+		return nil, consensus.ErrSupersededDelivery
+	}
 	if err := s.verifyValidator(id, route); err != nil {
 		return nil, err
 	}
@@ -353,7 +363,7 @@ func (s *service) receiveSelection(ctx context.Context, id peer.ID, route protoc
 		if errors.Is(err, consensus.ErrSupersededDelivery) {
 			s.metrics.Recovery.WithLabelValues("stale_worker_rejected").Inc()
 		}
-		if err == nil && selection.Record.Body.Recovery.DecisionRecoveryRound != 0 {
+		if err == nil && selection.Record.Recovery.RecoveryRound != 0 {
 			s.metrics.Recovery.WithLabelValues("notice_delivered").Inc()
 		}
 	}

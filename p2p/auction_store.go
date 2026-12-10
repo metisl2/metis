@@ -33,9 +33,9 @@ func (store *AuctionStore) PutVerified(ref AuctionRef, a *protocol.PublicAuction
 	}
 	var recoveryRoot common.Hash
 	if ref.Round > 0 {
-		notice := a.Recovery.ActualRecoveryNotice
+		notice := a.Recovery.Notice
 		if notice == nil {
-			return nil, protocol.ErrDecisionRecovery
+			return nil, protocol.ErrDeliveryRecovery
 		}
 		root, err := protocol.HashTreeRoot(&notice.Notice)
 		if err != nil {
@@ -80,7 +80,7 @@ func missingAuctionStages(ref AuctionRef, object protocol.PublicAuction, prior m
 		switch {
 		case ref.Round > 0:
 			ref.Round = 0
-			object.Recovery = protocol.DecisionRecovery{}
+			object.Recovery = protocol.DeliveryRecovery{}
 		case ref.Selection != (common.Hash{}):
 			ref.Selection = common.Hash{}
 			object = protocol.PublicAuction{Open: object.Open, OpenSignature: object.OpenSignature, Plan: object.Plan}

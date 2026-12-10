@@ -61,11 +61,11 @@ func TestRetireCircuitActualNotice(t *testing.T) {
 		t.Fatal(err)
 	}
 	notice := protocol.RecoveryNotice{RecoveryRound: 1, NoticeTime: 50, WindowStart: 52, RevealDeadline: 60, SelectionID: protocol.Hash(selection), AuctionID: protocol.Hash(r.Selection.AuctionID)}
-	r.Body.DecisionRecoveryRound, r.Body.DecisionEvidence.Variant, r.Body.DecisionEvidence.Data = 1, 1, notice
+	r.Body.DecisionWindowStart = notice.WindowStart
 	t.Run("late preparation cannot close absence judgment", func(t *testing.T) {
 		db := memorydb.New()
 		defer func() { _ = db.Close() }()
-		recovery := protocol.DecisionRecovery{DecisionRecoveryRound: 1, ActualRecoveryNotice: &protocol.SignedRecoveryNotice{Notice: notice, OriginalHeightValidatorSignature: []byte{1}}}
+		recovery := protocol.DeliveryRecovery{RecoveryRound: 1, Notice: &protocol.SignedRecoveryNotice{Notice: notice, OriginalHeightValidatorSignature: []byte{1}}}
 		if _, err := BeginCircuit(db, r.Open.Height, r.Selection.AuctionID, selection, recovery, notice.NoticeTime); err != nil {
 			t.Fatal(err)
 		}
@@ -74,7 +74,12 @@ func TestRetireCircuitActualNotice(t *testing.T) {
 		}
 		absent := r
 		absent.Header.Kind = uint8(protocol.NoReveal)
-		if err := stageCircuitDuties(db, nil, &absent); err == nil {
+		if err := stageCircuitDuties(db, nil, &absent); err != nil {
+			t.Fatal("incomplete service conflicted with authenticated final absence", err)
+		}
+		rows := db.NewBatch()
+		defer rows.Close()
+		if err := stageCircuitDuties(db, rows, &absent); err == nil {
 			t.Fatal("retired unsigned absence judgment")
 		}
 	})
@@ -90,12 +95,12 @@ func TestRetireCircuitActualNotice(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			db := memorydb.New()
 			defer func() { _ = db.Close() }()
-			recovery := func(conflict bool) protocol.DecisionRecovery {
+			recovery := func(conflict bool) protocol.DeliveryRecovery {
 				n := notice
 				if conflict {
-					n.NoticeTime++
+					n.WindowStart++
 				}
-				return protocol.DecisionRecovery{DecisionRecoveryRound: n.RecoveryRound, ActualRecoveryNotice: &protocol.SignedRecoveryNotice{Notice: n, OriginalHeightValidatorSignature: []byte{1}}}
+				return protocol.DeliveryRecovery{RecoveryRound: n.RecoveryRound, Notice: &protocol.SignedRecoveryNotice{Notice: n, OriginalHeightValidatorSignature: []byte{1}}}
 			}
 			if _, err := BeginCircuit(db, r.Open.Height, r.Selection.AuctionID, selection, recovery(tc.wrongStart), notice.NoticeTime); err != nil {
 				t.Fatal(err)

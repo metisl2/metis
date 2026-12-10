@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"iter"
@@ -67,7 +68,19 @@ func StorePreparedDelivery(db ethdb.KeyValueStore, height, at uint64, input []by
 }
 
 func StoreReceivedDelivery(db ethdb.KeyValueStore, height, round, at uint64, input []byte) error {
-	return putSynced(db, deliveryKey(height, round), encodeDelivery(at, input))
+	key := deliveryKey(height, round)
+	encoded := encodeDelivery(at, input)
+	prior, err := readOptional(db, key)
+	if err != nil {
+		return err
+	}
+	if prior != nil {
+		if !bytes.Equal(prior, encoded) {
+			return errors.New("delivery judgment already committed")
+		}
+		return db.SyncKeyValue()
+	}
+	return putSynced(db, key, encoded)
 }
 
 func encodeDelivery(at uint64, input []byte) []byte {
@@ -111,14 +124,14 @@ func DeliveryHistory(db ethdb.Iteratee, height uint64) iter.Seq2[DeliveryObserva
 
 type circuitStart struct {
 	Auction, Selection common.Hash
-	Recovery           protocol.DecisionRecovery
+	Recovery           protocol.DeliveryRecovery
 	At                 uint64
 }
 
-func BeginCircuit(db ethdb.KeyValueStore, height uint64, auction, selection common.Hash, recovery protocol.DecisionRecovery, serviceStart uint64) (bool, error) {
+func BeginCircuit(db ethdb.KeyValueStore, height uint64, auction, selection common.Hash, recovery protocol.DeliveryRecovery, serviceStart uint64) (bool, error) {
 	// An interrupted attempt leaves its intent durable. Another stream can
 	// still supply a valid reveal, but cannot attest to the missing interval.
-	attemptKey := append([]byte(circuitStartPrefix), deliveryKey(height, recovery.DecisionRecoveryRound)...)
+	attemptKey := append([]byte(circuitStartPrefix), deliveryKey(height, recovery.RecoveryRound)...)
 	resumed, err := db.Has(attemptKey)
 	if err != nil || resumed {
 		return resumed, err
@@ -139,7 +152,17 @@ func CloseCircuit(db ethdb.KeyValueStore, height uint64, facts *protocol.Circuit
 	if err != nil {
 		return err
 	}
-	key := deliveryKey(height, facts.Recovery.DecisionRecoveryRound)
+	key := deliveryKey(height, facts.Recovery.RecoveryRound)
+	prior, err := readOptional(db, key)
+	if err != nil {
+		return err
+	}
+	if prior != nil {
+		if !bytes.Equal(prior, encodeDelivery(at, nil)) {
+			return errors.New("delivery judgment already committed")
+		}
+		return db.SyncKeyValue()
+	}
 	batch := db.NewBatch()
 	defer batch.Close()
 	if err = batch.Put(append([]byte(circuitJudgmentPrefix), key...), data); err != nil {
@@ -207,14 +230,10 @@ func stageCircuitDuties(db ethdb.KeyValueStore, batch ethdb.Batch, r *protocol.R
 	if err != nil {
 		return err
 	}
-	notice, _, err := r.Body.Evidence()
-	if err != nil {
-		return err
-	}
 	for _, namespace := range []string{circuitStartPrefix, circuitJudgmentPrefix, circuitTransmissionPrefix} {
 		prefix := append([]byte(namespace), deliveryPrefix(h)...)
 		if err := visitRetiredRows(db, batch, prefix, func(k, v []byte) error {
-			return checkRetiredCircuit(db, r, selection, notice, namespace, k[len(prefix):], v)
+			return checkRetiredCircuit(db, r, selection, namespace, k[len(prefix):], v, batch != nil)
 		}); err != nil {
 			return err
 		}
@@ -222,17 +241,15 @@ func stageCircuitDuties(db ethdb.KeyValueStore, batch ethdb.Batch, r *protocol.R
 	return nil
 }
 
-func checkRetiredCircuit(db ethdb.KeyValueStore, r *protocol.ReplayRecord, selection common.Hash, notice *protocol.RecoveryNotice, namespace string, suffix, v []byte) error {
+func checkRetiredCircuit(db ethdb.KeyValueStore, r *protocol.ReplayRecord, selection common.Hash, namespace string, suffix, v []byte, retiring bool) error {
 	h := r.Open.Height
 	if len(suffix) < 8 {
 		return errors.New("invalid circuit journal")
 	}
 	round := binary.BigEndian.Uint64(suffix)
-	if round > r.Body.DecisionRecoveryRound {
-		return errors.New("future circuit obligation")
-	}
-	matchesRecovery := func(recovery protocol.DecisionRecovery) bool {
-		return recovery.DecisionRecoveryRound == round && (round != r.Body.DecisionRecoveryRound || notice == nil || recovery.ActualRecoveryNotice != nil && recovery.ActualRecoveryNotice.Notice == *notice)
+	matchesRecovery := func(recovery protocol.DeliveryRecovery) bool {
+		return recovery.RecoveryRound == round &&
+			protocol.CompatibleDecisionWindow(r.Open, recovery.WindowStart(r.Selection), r.Body.DecisionWindowStart)
 	}
 	if namespace == circuitStartPrefix {
 		var start circuitStart
@@ -242,7 +259,7 @@ func checkRetiredCircuit(db ethdb.KeyValueStore, r *protocol.ReplayRecord, selec
 		if start.Selection != selection || start.Auction != r.Selection.AuctionID || !matchesRecovery(start.Recovery) {
 			return errors.New("circuit started for another responsibility")
 		}
-		if round != r.Body.DecisionRecoveryRound {
+		if !retiring || start.Recovery.WindowStart(r.Selection) != r.Body.DecisionWindowStart {
 			return nil
 		}
 		received, err := db.Has(deliveryKey(h, round))

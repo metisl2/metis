@@ -276,7 +276,7 @@ func TestMixedHistory(t *testing.T) {
 	}
 	outage := errors.New("delivery service offline")
 	interrupted := offer(2, 100)
-	interrupted.Deliver = func(context.Context, protocol.SignedSelection, protocol.DecisionRecovery) (consensus.Delivery, error) {
+	interrupted.Deliver = func(context.Context, protocol.SignedSelection, protocol.DeliveryRecovery) (consensus.Delivery, error) {
 		return consensus.Delivery{}, outage
 	}
 	prior := n.Head()
@@ -285,15 +285,15 @@ func TestMixedHistory(t *testing.T) {
 	}
 	clock += 10
 	silent := offer(2, 100)
-	silent.Deliver = func(ctx context.Context, _ protocol.SignedSelection, d protocol.DecisionRecovery) (consensus.Delivery, error) {
-		if d.DecisionRecoveryRound != 1 {
+	silent.Deliver = func(ctx context.Context, _ protocol.SignedSelection, d protocol.DeliveryRecovery) (consensus.Delivery, error) {
+		if d.RecoveryRound != 1 {
 			t.Fatal("missing recovery round")
 		}
-		return consensus.Delivery{WindowClosed: true}, clock.WaitUntil(ctx, d.ActualRecoveryNotice.Notice.RevealDeadline)
+		return consensus.Delivery{WindowClosed: true}, clock.WaitUntil(ctx, d.Notice.Notice.RevealDeadline)
 	}
 	r = produce(protocol.NoReveal, 2, silent)
 	old := protocol.AuctionRecord{Record: *r, SelectionSignature: auctionTestSignature(t, val, protocol.SelectionSigning, &r.Selection)}
-	old.Body.Recovery = protocol.DecisionRecovery{}
+	old.Body.DecisionWindowStart = old.Selection.SignedTime
 	if err := n.auction().AcceptWindow(s2, &old); !errors.Is(err, consensus.ErrSupersededDelivery) {
 		t.Fatalf("superseded recovery round: %v", err)
 	}
@@ -352,7 +352,7 @@ func TestMixedHistory(t *testing.T) {
 			b := protocol.Bid{SequencerKeyID: n.native.Members[index].Key.KeyID, AuctionID: id, SequencerIndex: index, Amount: quote, Payload: protocol.PayloadCommitment(protocol.Hash(id), d, nil), ExecutionHash: common.Hash{}}
 			sig, err := s.SignBid(t.Context(), &o, &b, raw, &clock)
 			return protocol.SignedBid{Bid: b, Signature: sig, Descriptor: d}, err
-		}, Deliver: func(context.Context, protocol.SignedSelection, protocol.DecisionRecovery) (consensus.Delivery, error) {
+		}, Deliver: func(context.Context, protocol.SignedSelection, protocol.DeliveryRecovery) (consensus.Delivery, error) {
 			return consensus.Delivery{OriginalInput: raw}, nil
 		}}
 	}
@@ -419,19 +419,17 @@ func TestMixedHistory(t *testing.T) {
 
 func checkRecoveredAbsence(t *testing.T, replica *Node, r *protocol.Record) {
 	t.Helper()
-	notice := r.Body.Recovery.ActualRecoveryNotice
-	if notice == nil || r.Body.Recovery.DecisionRecoveryRound != 1 {
-		t.Fatal("missing round-one absence judgment")
-	}
-	if notice.Notice.NoticeTime <= r.Selection.RevealDeadline || r.Header.Time != notice.Notice.RevealDeadline {
-		t.Fatal("absence judgment did not close the replacement window at its deadline")
+	start := r.Body.DecisionWindowStart
+	end, err := protocol.DecisionDeadline(r.Open, r.Selection, start)
+	if err != nil || start <= r.Selection.RevealDeadline+protocol.NoticeLeadSeconds || r.Header.Time != end {
+		t.Fatal("absence judgment did not close the replacement window at its deadline", err)
 	}
 	for _, tc := range []struct {
 		at   uint64
 		want string
 	}{
-		{notice.Notice.WindowStart - 1, "result before authorized window"},
-		{notice.Notice.RevealDeadline - 1, "missing timely delivery judgment"},
+		{start - 1, "result before authorized window"},
+		{end - 1, "missing timely delivery judgment"},
 	} {
 		early := *r
 		early.Header.Time = tc.at
@@ -450,25 +448,16 @@ func checkRecoveredAbsence(t *testing.T, replica *Node, r *protocol.Record) {
 		t.Fatal(err)
 	}
 	if _, _, _, err = replica.round().Evaluate(t.Context(), swapped); !errors.Is(err, protocol.ErrInvalidSignatureValues) {
-		t.Fatalf("swapped winning Bid and RecoveryNotice signatures: %v", err)
+		t.Fatalf("swapped winning Bid and Result signatures: %v", err)
 	}
-	inputs.Body.DecisionRecoveryRound++
-	if _, err := inputs.WithWitnesses(signatures, r.SignerKeys, r.KeyRevealWitnesses); !errors.Is(err, protocol.ErrDecisionRecovery) {
-		t.Fatalf("notice from a different recovery round: %v", err)
+	for _, start := range []uint64{r.Selection.SignedTime - 1, r.Selection.SignedTime + 1, r.Selection.RevealDeadline + protocol.NoticeLeadSeconds} {
+		forged := *r
+		forged.Body.DecisionWindowStart = start
+		if _, _, _, err := replica.round().Evaluate(t.Context(), &forged); err == nil || err.Error() != "invalid recovery window" {
+			t.Fatalf("illegal window %d: %v", start, err)
+		}
 	}
-	bad := *notice
-	bad.Notice.SelectionID[0] ^= 1
-	forged := *r
-	forged.Body.Recovery.ActualRecoveryNotice = &bad
-	if _, _, _, err := replica.round().Evaluate(t.Context(), &forged); err == nil || err.Error() != "notice differs from selected context" {
-		t.Fatalf("foreign selection notice: %v", err)
-	}
-	bad = *notice
-	bad.OriginalHeightValidatorSignature = bytes.Clone(notice.OriginalHeightValidatorSignature)
-	bad.OriginalHeightValidatorSignature[64] ^= 1
-	if _, _, _, err := replica.round().Evaluate(t.Context(), &forged); err == nil || err.Error() != protocol.NoticeSigning.String()+": invalid signature values" {
-		t.Fatalf("wrong recovery signer: %v", err)
-	}
+
 }
 
 func checkExecutionMismatch(t *testing.T, replica *Node, r *protocol.Record, raw, w []byte) common.Hash {

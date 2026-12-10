@@ -127,23 +127,21 @@ func (s *Signer) ReconcileBatch(start uint64, a SigningRetirement, load func(uin
 }
 
 func (s *Signer) checkRetiredMaterials(r *protocol.ReplayRecord, rows ethdb.Batch) error {
-	notice, _, err := r.Body.Evidence()
-	if err != nil {
-		return err
-	}
-	at, raw, err := s.PreparedDelivery(r.Header.Height)
-	if err != nil {
-		return err
-	}
-	if raw != nil {
-		delivery, err := protocol.DecodeCandidateDelivery(raw, r.Winner.Descriptor)
-		deadline := r.Selection.RevealDeadline
-		if notice != nil {
-			deadline = notice.RevealDeadline
+	if rows != nil {
+		at, raw, err := s.PreparedDelivery(r.Header.Height)
+		if err != nil {
+			return err
 		}
-		late := protocol.CommitResult(r.Header.Kind) == protocol.NoReveal && at > deadline
-		if err != nil || !late && (at > r.Header.Time || !bytes.Equal(delivery.OriginalInput, r.OriginalInput)) {
-			return errors.Join(err, errors.New("unresolved prepared delivery"))
+		if raw != nil {
+			delivery, err := protocol.DecodeCandidateDelivery(raw, r.Winner.Descriptor)
+			deadline, windowErr := protocol.DecisionDeadline(r.Open, r.Selection, r.Body.DecisionWindowStart)
+			if windowErr != nil {
+				return windowErr
+			}
+			late := protocol.CommitResult(r.Header.Kind) == protocol.NoReveal && at > deadline
+			if err != nil || !late && (at > r.Header.Time || !bytes.Equal(delivery.OriginalInput, r.OriginalInput)) {
+				return errors.Join(err, errors.New("unresolved prepared delivery"))
+			}
 		}
 	}
 	selection, err := r.Selection.SelectionID()
@@ -153,12 +151,9 @@ func (s *Signer) checkRetiredMaterials(r *protocol.ReplayRecord, rows ethdb.Batc
 	return storage.StageRetiredDuties(s.db, rows, r, func(p protocol.SigningPurpose, scope []uint64, body []byte, request common.Hash) error {
 		return s.checkRetirementIntent(r, selection, p, scope, body, request)
 	}, func(a *protocol.DeliveryAuthorization) error {
-		round := a.Recovery.DecisionRecoveryRound
-		if a.Open.Open != r.Open || a.Selected.Selection != r.Selection || round > r.Body.DecisionRecoveryRound {
+		if a.Open.Open != r.Open || a.Selected.Selection != r.Selection ||
+			!protocol.CompatibleDecisionWindow(r.Open, a.Recovery.WindowStart(r.Selection), r.Body.DecisionWindowStart) {
 			return errors.New("unresolved delivery authorization")
-		}
-		if round != 0 && round == r.Body.DecisionRecoveryRound && (notice == nil || a.Recovery.ActualRecoveryNotice == nil || a.Recovery.ActualRecoveryNotice.Notice != *notice) {
-			return errors.New("conflicting authorized recovery notice")
 		}
 		return nil
 	})
@@ -219,7 +214,7 @@ func (s *Signer) checkRetirementIntent(r *protocol.ReplayRecord, selection commo
 			return err
 		}
 		digest, err = protocol.SigningDigest(p, &n)
-		if len(scope) != 1 || scope[0] != n.RecoveryRound || n.RecoveryRound > r.Body.DecisionRecoveryRound || n.SelectionID != protocol.Hash(selection) || n.AuctionID != protocol.Hash(r.Selection.AuctionID) {
+		if len(scope) != 1 || scope[0] != n.RecoveryRound || !protocol.CompatibleDecisionWindow(r.Open, n.WindowStart, r.Body.DecisionWindowStart) || n.SelectionID != protocol.Hash(selection) || n.AuctionID != protocol.Hash(r.Selection.AuctionID) {
 			return errors.New("unresolved recovery duty")
 		}
 	case protocol.SelectionSigning, protocol.ResultSigning:

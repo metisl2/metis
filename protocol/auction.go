@@ -69,11 +69,6 @@ type Selection struct {
 	AuctionID, WinningBid      common.Hash
 	SignedTime, RevealDeadline uint64
 }
-type ResultBody struct {
-	OpenRoot, SelectionRoot, Payload, ExecutionHash common.Hash
-	Predicate                                       uint8
-	Recovery                                        DecisionRecovery
-}
 type ResultHeader struct {
 	NetworkID                                        common.Hash
 	Kind                                             uint8
@@ -116,7 +111,7 @@ type SignedSelection struct {
 type DeliveryAuthorization struct {
 	Open     SignedOpen
 	Selected SignedSelection
-	Recovery DecisionRecovery
+	Recovery DeliveryRecovery
 }
 
 func (s *Selection) SelectionID() (common.Hash, error) {
@@ -139,6 +134,7 @@ func auctionObjectID[T Bid | Selection](domain string, object *T) (common.Hash, 
 // AuctionRecord carries the original validator signatures during an active auction.
 type AuctionRecord struct {
 	Record
+	Recovery           DeliveryRecovery
 	OpenSignature      NativeSignature `ssz-max:"65536"`
 	SelectionSignature NativeSignature `ssz-max:"65536"`
 }
@@ -156,15 +152,14 @@ type PublicAuction struct {
 	Winner             *SignedBid      `ssz-type:"optional-list"`
 	Selection          Selection
 	SelectionSignature NativeSignature `ssz-max:"65536"`
-	Recovery           DecisionRecovery
+	Recovery           DeliveryRecovery
 }
 
 // PublicAuction projects the signed record to its public snapshot.
 func (r *AuctionRecord) PublicAuction(plan []byte) PublicAuction {
 	a := PublicAuction{Open: r.Open, OpenSignature: r.OpenSignature, Plan: plan}
 	if r.Selection != (Selection{}) {
-		a.Selection, a.SelectionSignature, a.Recovery = r.Selection, r.SelectionSignature, r.Body.Recovery
-		a.Recovery.KeyRevealFault = nil
+		a.Selection, a.SelectionSignature, a.Recovery = r.Selection, r.SelectionSignature, r.Recovery
 		winner := r.Winner
 		a.Winner = &winner
 	}

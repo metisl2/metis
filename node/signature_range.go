@@ -291,6 +291,12 @@ func (n *Node) installEvidenceRange(ctx context.Context, j protocol.SignaturePub
 	if j.EndHeight > n.head.H && (n.observed != nil || load == nil) {
 		return errors.New("signature install requires a clear observed head and complete suffix")
 	}
+	if j.EndHeight > n.head.H {
+		authorization, err := storage.LatestAuthorization(n.cl, n.head.H+1)
+		if err != nil || authorization != nil {
+			return errors.Join(err, errors.New("pending observed auction"))
+		}
+	}
 	if err := n.checkPendingRange(); err != nil {
 		return err
 	}
