@@ -1,0 +1,190 @@
+package noderun
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/internal/recoveryarchive"
+	"github.com/metisl2/metis/internal/telemetry"
+	"github.com/metisl2/metis/node"
+	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/storage"
+)
+
+// An audit replays the full prefix from each mount. It also checks redundancy
+// when the network is idle and no new Batch can be reclaimed.
+const archiveAuditInterval = time.Hour
+
+func (s *service) maintainSignatureHistory(ctx context.Context) {
+	ticker := time.NewTicker(historyRetryInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		case <-s.signatureWake:
+		}
+		if err := s.runSignatureMaintenance(ctx, false); err != nil && !errors.Is(err, errPruneBusy) {
+			telemetry.Log(ctx, slog.LevelWarn, "signature maintenance waiting", "reason", err.Error())
+		}
+	}
+}
+
+func (s *service) maintainSignatures(ctx context.Context, manual bool) (bool, error) {
+	if !s.signatureMaintenance.TryLock() {
+		return false, errPruneBusy
+	}
+	defer s.signatureMaintenance.Unlock()
+	pair := s.retention.SignatureArchives
+	view := s.node.History()
+	p, err := view.SignatureProgress()
+	if err != nil {
+		return false, err
+	}
+	first := view.Records().FirstRecord()
+	if first == 0 {
+		return false, nil
+	}
+	through := max(p.Through, first-1)
+	if s.signer != nil {
+		through = min(through, s.signer.RetiredThrough())
+	}
+	target, audit, err := s.signatureTarget(view, p, through, manual)
+	if err != nil || target.Head.H == 0 {
+		return false, err
+	}
+	coverage, err := da.VerifyRecoveryPair(pair, target, func(a da.RecoveryArchive) (da.BatchManifest, error) {
+		return recoveryarchive.Verify(ctx, s.image, s.retention.SettlementRoute, a.Root, target)
+	})
+	if err != nil {
+		return false, err
+	}
+	m, _, _ := coverage.Batch()
+	s.lastSignatureAudit = time.Now()
+	if audit {
+		return false, nil
+	}
+	if m.StartHeight == 0 || m.StartHeight-1 != through {
+		return false, errors.New("gap in recoverable Batch coverage")
+	}
+	return s.reclaimSignatures(ctx, view, p, coverage)
+}
+
+func (s *service) signatureTarget(view *node.History, p node.SignatureProgress, through uint64, manual bool) (protocol.FinalizedRange, bool, error) {
+	head := view.Head()
+	var target protocol.FinalizedRange
+	for _, f := range view.FinalizedCandidates(through) {
+		if f.Head.H <= head.H && head.H-f.Head.H >= s.retention.SignatureHistory && (target.Head.H == 0 || f.Head.H < target.Head.H) {
+			target = f
+		}
+	}
+	audit := target.Head.H == 0
+	if audit {
+		if p.Through == 0 || !manual && time.Since(s.lastSignatureAudit) < archiveAuditInterval {
+			return target, true, nil
+		}
+		for _, f := range view.FinalizedCandidates(p.Through - 1) {
+			if f.Head.H == p.Through && f.ID == p.AcceptedID {
+				target = f
+				break
+			}
+		}
+		if target.Head.H == 0 {
+			return target, true, errors.New("missing finalized history for archive audit")
+		}
+	}
+	return target, audit, nil
+}
+
+func (s *service) reclaimSignatures(ctx context.Context, view *node.History, p node.SignatureProgress, coverage da.RecoveryCoverage) (bool, error) {
+	m, _, _ := coverage.Batch()
+	// State rotation and history exports use the same lock ordering as witness GC.
+	s.stateGeneration.RLock()
+	attach, err := s.node.PrepareFinalizedHistory(ctx, m)
+	if err != nil {
+		s.stateGeneration.RUnlock()
+		return false, err
+	}
+	var changed, compaction, retired bool
+	reclaim := func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.node.Halted() || s.stopping || ctx.Err() != nil {
+			return errors.New("signature maintenance stopped")
+		}
+		h := s.node.Head().H
+		if h < m.EndHeight || h-m.EndHeight < s.retention.SignatureHistory {
+			return errors.New("signature retention window changed")
+		}
+		if err := attach(); err != nil {
+			return err
+		}
+		if err := s.checkSignatureDuties(coverage); err != nil {
+			return err
+		}
+		var gc, retirement error
+		if p.Through < m.EndHeight {
+			gc = s.node.PruneSignatureBatch(ctx, coverage, s.retention.SignatureHistory)
+			changed = gc == nil
+			compaction = changed
+		}
+		if s.signer != nil && s.signer.RetiredThrough() < m.EndHeight && !s.node.Halted() {
+			retirement = s.node.ReconcileSigningBatch(s.signer, coverage, s.retention.SignatureHistory, true)
+			retired = retirement == nil
+			changed = changed || retired
+		}
+		return errors.Join(gc, retirement)
+	}
+	if s.history == nil {
+		err = reclaim()
+	} else {
+		err = s.history.Prune(m.StartHeight, m.EndHeight, reclaim)
+	}
+	s.stateGeneration.RUnlock()
+	if compaction {
+		delta, compactErr := view.CompactSignatureHistory(m.StartHeight, m.EndHeight)
+		s.statusMu.Lock()
+		s.lastSignatureDiskDelta = delta
+		s.statusMu.Unlock()
+		err = errors.Join(err, compactErr)
+	}
+	if retired {
+		delta, compactErr := storage.MeasureCompaction(filepath.Join(s.dataDir, "signer"), s.signer.CompactJournal)
+		s.statusMu.Lock()
+		s.lastSignerDiskDelta = delta
+		s.statusMu.Unlock()
+		err = errors.Join(err, compactErr)
+	}
+	return changed, err
+}
+
+func (s *service) checkSignatureDuties(coverage da.RecoveryCoverage) error {
+	if s.signer != nil {
+		if err := s.node.CheckSigningHistory(s.signer); err != nil {
+			return err
+		}
+		return s.node.ReconcileSigningBatch(s.signer, coverage, s.retention.SignatureHistory, false)
+	}
+	_, err := os.Stat(filepath.Join(s.dataDir, "signer")) // #nosec G703 -- fixed operator journal directory under the selected node root.
+	if !errors.Is(err, os.ErrNotExist) {
+		return errors.Join(err, errors.New("offline signer journal requires duty reconciliation"))
+	}
+	return nil
+}
+
+func (s *service) runSignatureMaintenance(ctx context.Context, manual bool) error {
+	changed, err := s.maintainSignatures(ctx, manual)
+	s.mu.Lock()
+	s.historyStatus.SignatureWaiting = errorText(err)
+	s.mu.Unlock()
+	if changed && err == nil {
+		s.signalHistory()
+	}
+	return err
+}

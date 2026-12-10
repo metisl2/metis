@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -55,6 +56,43 @@ func (s *service) serveAdmin(ctx context.Context, port int) (func(), error) {
 	metrics := s.metrics
 	metrics.Registry.MustRegister(nodeCollector{s, metrics})
 	mux.Handle("GET /metrics", promhttp.HandlerFor(metrics.Registry, promhttp.HandlerOpts{}))
+	pins := http.NewCrossOriginProtection().Handler(http.HandlerFunc(s.signaturePin))
+	mux.Handle("PUT /signature-pins/{owner}/{from}/{to}", pins)
+	mux.Handle("DELETE /signature-pins/{owner}", pins)
+	mux.HandleFunc("GET /signature-coverage/{batch}", func(w http.ResponseWriter, r *http.Request) {
+		var id common.Hash
+		if err := id.UnmarshalText([]byte(r.PathValue("batch"))); err != nil {
+			http.Error(w, "invalid BatchID", http.StatusBadRequest)
+			return
+		}
+		receipt, err := s.node.History().SignatureArchiveReceipt(id)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if receipt == nil {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(receipt)
+	})
+	mux.Handle("POST /prune-signatures", http.NewCrossOriginProtection().Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A complete archive recovery can exceed the normal small-response deadline.
+		if err := http.NewResponseController(w).SetWriteDeadline(time.Time{}); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if err := s.runSignatureMaintenance(r.Context(), true); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		progress, err := s.node.History().SignatureProgress()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(progress)
+	})))
 	mux.Handle("POST /prune/{from}/{to}", http.NewCrossOriginProtection().Handler(http.HandlerFunc(s.prune)))
 	mux.HandleFunc("GET /background", func(w http.ResponseWriter, _ *http.Request) { _ = json.NewEncoder(w).Encode(s.host.BackgroundUsage()) })
 	mux.HandleFunc("GET /head", func(w http.ResponseWriter, _ *http.Request) {
@@ -161,15 +199,24 @@ func (s *service) committed(w http.ResponseWriter, r *http.Request) {
 	head, err := s.node.Records().InstalledHeadAt(height)
 	var el *types.Header
 	var record []byte
+	var resultHeader *protocol.ResultHeader
 	if err == nil && height != 0 {
-		record, err = s.node.Records().InstalledRecord(height)
+		if r.URL.Query().Get("form") == "header" {
+			var replay protocol.ReplayRecord
+			replay, err = s.node.Records().InstalledReplay(height)
+			if err == nil {
+				resultHeader = &replay.Header
+			}
+		} else {
+			record, err = s.node.Records().InstalledRecord(height)
+		}
 		el = s.node.GetHeaderByHash(head.ExecutionHash)
 		if el == nil {
 			err = storage.ErrInstalledHeaderUnavailable
 		}
 	}
 	s.mu.Unlock()
-	if errors.Is(err, storage.ErrInstalledHeaderUnavailable) {
+	if errors.Is(err, storage.ErrInstalledHeaderUnavailable) || errors.Is(err, storage.ErrSignedRecordUnavailable) {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
@@ -181,5 +228,33 @@ func (s *service) committed(w http.ResponseWriter, r *http.Request) {
 		Head            protocol.Head
 		Record          []byte
 		ExecutionHeader *types.Header
-	}{head, record, el})
+		ResultHeader    *protocol.ResultHeader `json:",omitempty"`
+	}{head, record, el, resultHeader})
+}
+
+func (s *service) signaturePin(w http.ResponseWriter, r *http.Request) {
+	var owner common.Hash
+	if err := owner.UnmarshalText([]byte(r.PathValue("owner"))); err != nil || owner == (common.Hash{}) {
+		http.Error(w, "invalid pin owner", http.StatusBadRequest)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var err error
+	if r.Method == http.MethodDelete {
+		err = s.node.ReleaseSignaturePin(owner)
+	} else {
+		from, e1 := strconv.ParseUint(r.PathValue("from"), 10, 64)
+		to, e2 := strconv.ParseUint(r.PathValue("to"), 10, 64)
+		if e1 != nil || e2 != nil {
+			http.Error(w, "invalid pin range", http.StatusBadRequest)
+			return
+		}
+		err = s.node.PinSignatureRange(owner, from, to)
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

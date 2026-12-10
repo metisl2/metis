@@ -8,8 +8,10 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
+const authorizationNamespace = "delivery-authorization/"
+
 func authorizationPrefix(height uint64) []byte {
-	return binary.BigEndian.AppendUint64([]byte("delivery-authorization/"), height)
+	return binary.BigEndian.AppendUint64([]byte(authorizationNamespace), height)
 }
 
 func authorizationKey(height, round uint64) []byte {

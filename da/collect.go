@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"time"
 
@@ -24,6 +25,8 @@ type CollectionPolicy struct {
 }
 
 type batchStream struct {
+	keys                                   PublicKeyDictionary
+	keyBytes                               int
 	records                                [][]byte
 	stream                                 []byte
 	segment                                segmentEncoder
@@ -55,6 +58,9 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target Sett
 		if err == nil && p.Manifest.EndHeight > policy.Through {
 			return Prepared{}, fmt.Errorf("frozen batch ends at %d, exceeds requested end height %d", p.Manifest.EndHeight, policy.Through)
 		}
+		if err == nil {
+			err = a.selectPreparedTask(p, target, true)
+		}
 		return p, err
 	}
 	active, err := a.resumeCollection(ctx, parent, target, domain, policy, schedule...)
@@ -67,10 +73,7 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target Sett
 			return Prepared{}, err
 		}
 		if ok {
-			if err := a.db.Put(taskSlot(parent.H+1, target), p.ID[:]); err != nil {
-				return Prepared{}, err
-			}
-			return p, a.db.SyncKeyValue()
+			return p, a.selectPreparedTask(p, target, false)
 		}
 	}
 	return a.collectActive(ctx, active, domain, policy, load, schedule...)
@@ -118,7 +121,7 @@ func (a *Archive) collectActive(ctx context.Context, active collection, domain p
 	if err != nil {
 		return Prepared{}, err
 	}
-	m, blobs, hashes, err := packManifest(m, batch.stream)
+	m, blobs, hashes, err := packManifest(m, batch.stream, batch.keys)
 	if err != nil {
 		return Prepared{}, err
 	}
@@ -271,7 +274,11 @@ func (b *batchStream) admit(h uint64, raw []byte, domain protocol.BlockIDDomain,
 		return nil, err
 	}
 	size := len(encoded) + segmentRecordExtentBytes
-	const reserved = segmentStreamExtentBytes
+	added, sizeDelta, err := b.keys.additions(r, &inputs)
+	if err != nil {
+		return nil, err
+	}
+	reserved := emptyCarrierOverhead + b.keyBytes + sizeDelta
 	if reserved+b.total+size > MaxBatchBytes {
 		return nil, nil
 	}
@@ -286,6 +293,13 @@ func (b *batchStream) admit(h uint64, raw []byte, domain protocol.BlockIDDomain,
 	root, err := protocol.HashTreeRoot(&r.Header)
 	if err != nil {
 		return nil, err
+	}
+	if len(added) > 0 {
+		if b.keys == nil {
+			b.keys = make(PublicKeyDictionary)
+		}
+		maps.Copy(b.keys, added)
+		b.keyBytes += sizeDelta
 	}
 	b.previous = common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root), domain))
 	return encoded, nil
@@ -309,7 +323,7 @@ func (b *batchStream) append(raw []byte, compress bool) (bool, error) {
 	}
 	b.total += size
 	const maxTailWaste = BlobCapacity / 8
-	carrierBytes := len(b.stream) + segmentStreamExtentBytes
+	carrierBytes := len(b.stream) + emptyCarrierOverhead + b.keyBytes
 	nextBoundary := (carrierBytes/BlobCapacity + 1) * BlobCapacity
 	estimate := b.segment.raw.Len()
 	if compress {
@@ -342,7 +356,7 @@ func (b *batchStream) append(raw []byte, compress bool) (bool, error) {
 	if err := b.seal(); err != nil {
 		return false, err
 	}
-	sealedBytes := len(b.stream) + segmentStreamExtentBytes
+	sealedBytes := len(b.stream) + emptyCarrierOverhead + b.keyBytes
 	tail := sealedBytes % BlobCapacity
 	return tail == 0 || tail >= BlobCapacity-maxTailWaste, nil
 }
@@ -362,6 +376,9 @@ func (batch *batchStream) collect(ctx context.Context, a *Archive, active *colle
 			return err
 		}
 		if encoded == nil {
+			if len(batch.records) == 0 {
+				return errors.New("first replay record exceeds batch capacity")
+			}
 			break
 		}
 		full, err := batch.append(encoded, active.Compress)

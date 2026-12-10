@@ -66,10 +66,16 @@ func (n *History) MissingReplayPublicKeys() ([]protocol.KeyRecord, error) {
 	if err != nil {
 		return nil, err
 	}
-	return slices.DeleteFunc(keys, func(key protocol.KeyRecord) bool {
+	missing := keys[:0]
+	for _, key := range keys {
 		_, err := n.PublicKey(key)
-		return err == nil
-	}), nil
+		if errors.Is(err, protocol.ErrPublicKeyUnavailable) {
+			missing = append(missing, key)
+		} else if err != nil {
+			return nil, err
+		}
+	}
+	return missing, nil
 }
 
 func (n *Node) requireActivePublicKeys() error {

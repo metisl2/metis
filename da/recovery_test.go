@@ -406,17 +406,18 @@ func TestPreparedTailReplanned(t *testing.T) {
 	}
 }
 
-type failFreezeSync struct {
+type failPreparedSync struct {
 	ethdb.KeyValueStore
+	trigger []byte
 	failure error
 }
 
-func (db failFreezeSync) SyncKeyValue() error {
-	sealing, err := db.Has([]byte(sealingKey))
+func (db failPreparedSync) SyncKeyValue() error {
+	triggered, err := db.Has(db.trigger)
 	if err != nil {
 		return err
 	}
-	if sealing {
+	if triggered {
 		return db.failure
 	}
 	return db.KeyValueStore.SyncKeyValue()
@@ -430,7 +431,7 @@ func TestPreparedHandoffAfterInterruptedSync(t *testing.T) {
 		t.Fatal(err)
 	}
 	failure := errors.New("freeze sync interrupted")
-	a.db = failFreezeSync{a.db, failure}
+	a.db = failPreparedSync{a.db, []byte(sealingKey), failure}
 	var domain protocol.BlockIDDomain
 	_, err = a.Collect(t.Context(), heads[0], SettlementTarget{}, domain, CollectionPolicy{Through: 1, MaxWait: time.Minute, Compress: false}, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
 	if !errors.Is(err, failure) {
@@ -466,9 +467,13 @@ func TestPreparedHandoffAfterInterruptedSync(t *testing.T) {
 	if err != nil || p.PreparedAt.IsZero() || p.FinalizationDuration <= 0 {
 		t.Fatal("incomplete handoff timing", p, err)
 	}
-	witness, err := a.SignedWitness(p.ID, 1)
-	if err != nil || !bytes.Equal(witness, raw[1]) {
-		t.Fatal("original signature witness did not survive handoff retry", err)
+	witness, err := a.PreparedInput(p.ID, 1, SignatureInput)
+	var retained protocol.SignatureSidecar
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := protocol.UnmarshalSSZ(&retained, witness); err != nil {
+		t.Fatal(err)
 	}
 	carrier, err := a.Blob(p.ID, 0)
 	if err != nil {
@@ -478,11 +483,18 @@ func TestPreparedHandoffAfterInterruptedSync(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	record, err := protocol.DecodeRecord(witness)
+	record, err := protocol.DecodeRecord(raw[1])
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, signature := range record.RawSignatures() {
+	sigs := record.RawSignatures()
+	if len(retained.Signatures) != len(sigs) {
+		t.Fatal("incomplete frozen sidecar after restart")
+	}
+	for i, signature := range sigs {
+		if !bytes.Equal(retained.Signatures[i], signature) {
+			t.Fatal("frozen signature changed after restart")
+		}
 		if bytes.Contains(stream, signature) {
 			t.Fatal("proof witness signature leaked into the Blob payload")
 		}
@@ -493,15 +505,53 @@ func TestPreparedHandoffAfterInterruptedSync(t *testing.T) {
 	}
 }
 
+func TestReusedPreparedCustodyRequiresSync(t *testing.T) {
+	raw, heads := mixedRecords(t)
+	dir := t.TempDir()
+	a, err := OpenArchive(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
+	policy := CollectionPolicy{Through: 1, MaxWait: time.Minute, ReadInstalled: load}
+	collect := func(target SettlementTarget) (Prepared, error) {
+		return a.Collect(t.Context(), heads[0], target, protocol.BlockIDDomain{}, policy, load)
+	}
+	first, err := collect(SettlementTarget{ChainID: "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := SettlementTarget{ChainID: "2"}
+	failure := errors.New("custody sync interrupted")
+	a.db = failPreparedSync{a.db, taskSlot(1, second), failure}
+	for attempt := range 2 {
+		if _, err := collect(second); !errors.Is(err, failure) {
+			t.Fatalf("attempt %d acknowledged a non-durable claim: %v", attempt+1, err)
+		}
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a, err = OpenArchive(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reused, err := collect(second)
+	if err != nil || reused.ID != first.ID {
+		t.Fatal("recover custody claim", err)
+	}
+}
+
 func TestSoftBlobTargetUsesSealedTail(t *testing.T) {
 	var batch batchStream
 	// NONE overshoots one Blob by one byte. The next segment should fill the tail.
-	full, err := batch.append(make([]byte, BlobCapacity+1-singleRecordPrefix-segmentStreamExtentBytes), false)
-	if err != nil || full || len(batch.stream)+segmentStreamExtentBytes != BlobCapacity+1 {
+	full, err := batch.append(make([]byte, BlobCapacity+1-singleRecordPrefix-emptyCarrierOverhead), false)
+	if err != nil || full || len(batch.stream)+emptyCarrierOverhead != BlobCapacity+1 {
 		t.Fatal("premature seal after overshoot", full, len(batch.stream), err)
 	}
 	full, err = batch.append(make([]byte, BlobCapacity-1-singleRecordPrefix), false)
-	if err != nil || !full || len(batch.stream)+segmentStreamExtentBytes != 2*BlobCapacity {
+	if err != nil || !full || len(batch.stream)+emptyCarrierOverhead != 2*BlobCapacity {
 		t.Fatal("expected two complete blobs", full, len(batch.stream), err)
 	}
 }
@@ -808,10 +858,195 @@ func TestLowCompressionBlobBoundary(t *testing.T) {
 	if err != nil || full || len(b.stream) != singleRecordPrefix+len(raw) || binary.LittleEndian.Uint16(b.stream) != codecNone {
 		t.Fatalf("first segment: %d bytes, full=%t, %v", len(b.stream), full, err)
 	}
-	tail := make([]byte, 2*BlobCapacity-len(b.stream)-singleRecordPrefix-segmentStreamExtentBytes)
+	tail := make([]byte, 2*BlobCapacity-len(b.stream)-singleRecordPrefix-emptyCarrierOverhead)
 	_, _ = rng.Read(tail)
 	full, err = b.append(tail, true)
-	if err != nil || !full || len(b.stream)+segmentStreamExtentBytes != 2*BlobCapacity || binary.LittleEndian.Uint16(b.stream[singleRecordPrefix+len(raw):]) != codecNone {
+	if err != nil || !full || len(b.stream)+emptyCarrierOverhead != 2*BlobCapacity || binary.LittleEndian.Uint16(b.stream[singleRecordPrefix+len(raw):]) != codecNone {
 		t.Fatalf("second segment: %d bytes, full=%t, %v", len(b.stream), full, err)
+	}
+}
+
+func TestPreparedInputRepairAndReuse(t *testing.T) {
+	raw, heads := mixedRecords(t)
+	a, err := OpenArchive(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+	var domain protocol.BlockIDDomain
+	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
+	collect := func(t *testing.T, target SettlementTarget) Prepared {
+		t.Helper()
+		p, err := a.Collect(t.Context(), heads[0], target, domain, CollectionPolicy{Through: 1, MaxWait: time.Minute}, load)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	p := collect(t, SettlementTarget{})
+	first, err := a.PreparedInput(p.ID, 1, SignatureInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, err := a.db.Get(proverInputRef(p.ID, 1, SignatureInput))
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := objectKey('o', common.Hash(ref))
+	for _, damage := range []string{"missing", "corrupt"} {
+		t.Run(damage, func(t *testing.T) {
+			if damage == "missing" {
+				err = a.db.Delete(key)
+			} else {
+				err = a.db.Put(key, []byte("corrupt"))
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := a.verifyFrozen(p, domain); !errors.Is(err, errUnusableArtifact) {
+				t.Fatalf("incomplete prover inputs advertised as reusable: %v", err)
+			}
+			if next := collect(t, SettlementTarget{}); next.ID != p.ID {
+				t.Fatal("repair changed BatchID")
+			}
+			got, err := a.PreparedInput(p.ID, 1, SignatureInput)
+			if err != nil || !bytes.Equal(got, first) {
+				t.Fatal("repair changed frozen bytes", err)
+			}
+		})
+	}
+	r, err := protocol.DecodeRecord(raw[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Signature = append(bytes.Clone(r.Signature), 1)
+	raw[1], err = protocol.MarshalSSZ(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := collect(t, SettlementTarget{ChainID: "another destination"})
+	got, err := a.PreparedInput(next.ID, 1, SignatureInput)
+	if err != nil || next.ID != p.ID || !bytes.Equal(got, first) {
+		t.Fatal("refreezing the same BatchID replaced an immutable input", err)
+	}
+	if err := a.db.Delete(proverInputRef(p.ID, 1, SignatureInput)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.PreparedInput(p.ID, 1, SignatureInput); !errors.Is(err, errUnusableArtifact) {
+		t.Fatalf("lost witness reported as an unknown height: %v", err)
+	}
+	if _, err := a.Collect(t.Context(), heads[0], SettlementTarget{}, domain, CollectionPolicy{Through: 1, MaxWait: time.Minute}, load); !errors.Is(err, errUnusableArtifact) {
+		t.Fatalf("replaced lost signature pin with an unconfirmed alternative: %v", err)
+	}
+}
+
+func TestPreparedSignatureRetirement(t *testing.T) {
+	raw, heads := mixedRecords(t)
+	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
+	installed := func(h uint64) (protocol.ReplayRecord, error) {
+		r, e := protocol.DecodeRecord(raw[h])
+		if e != nil {
+			return protocol.ReplayRecord{}, e
+		}
+		return r.ReplayInputs()
+	}
+	dir := t.TempDir()
+	a, err := OpenArchive(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+	fixture, err := jsonfile.Read[struct{ BlockDomain common.Hash }]("../spec/testvectors/da/segment/manifest.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	domain := protocol.BlockIDDomain(fixture.BlockDomain)
+	target := SettlementTarget{ChainID: "1"}
+	second := SettlementTarget{ChainID: "2"}
+	collect := func(end uint64, target SettlementTarget) Prepared {
+		p, err := a.Collect(t.Context(), heads[0], target, domain, CollectionPolicy{Through: end, MaxWait: time.Minute}, load)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	first := collect(1, target)
+	duplicate := collect(1, second)
+	// Distinct boundaries reuse the first height's content object.
+	third := SettlementTarget{ChainID: "3"}
+	longer := collect(2, third)
+	if duplicate.ID != first.ID || longer.ID == first.ID {
+		t.Fatal("fixture task identities")
+	}
+	coverage := RecoveryCoverage{manifest: longer.Manifest, accepted: common.Hash{7}, domains: [2]string{"a", "b"}}
+	release := func(p Prepared, target SettlementTarget) error {
+		return a.ReleasePreparedSignatures(t.Context(), p.ID, target, coverage, installed)
+	}
+	wrong := func(h uint64) (protocol.ReplayRecord, error) { r, e := installed(h); r.Header.Time++; return r, e }
+	if err := a.ReleasePreparedSignatures(t.Context(), first.ID, target, coverage, wrong); err == nil {
+		t.Fatal("released unrelated history")
+	}
+	if err := a.ReleasePreparedSignatures(t.Context(), first.ID, target, RecoveryCoverage{}, installed); err == nil {
+		t.Fatal("released without finalized coverage")
+	}
+	owner := common.Hash{9}
+	if err := a.SetPreparedWitnessPin(first.ID, owner, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a, err = OpenArchive(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := release(first, target); err == nil {
+		t.Fatal("external pin lost across restart")
+	}
+	if err := a.SetPreparedWitnessPin(first.ID, owner, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := release(first, target); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.PreparedInput(first.ID, 1, SignatureInput); err != nil {
+		t.Fatal("other target lost witness", err)
+	}
+	if err := release(first, second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.PreparedInput(first.ID, 1, SignatureInput); !errors.Is(err, ErrPreparedInputReleased) {
+		t.Fatal("completed Batch still serves witness", err)
+	}
+	if _, err := a.PreparedInput(longer.ID, 1, SignatureInput); err != nil {
+		t.Fatal("other Batch lost its shared witness", err)
+	}
+	ref, err := a.db.Get(proverInputRef(longer.ID, 1, SignatureInput))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := release(longer, third); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a, err = OpenArchive(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := release(longer, third); err != nil {
+		t.Fatal("retry", err)
+	}
+	if ok, err := a.db.Has(objectKey('o', common.Hash(ref))); err != nil || ok {
+		t.Fatal("orphaned shared signature", err)
+	}
+	for _, kind := range []ProverInputKind{ReplayInput, SignerKeysInput} {
+		if _, err := a.PreparedInput(longer.ID, 1, kind); err != nil {
+			t.Fatal(kind, err)
+		}
+	}
+	if _, err := a.Blob(longer.ID, 0); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -26,6 +26,7 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
 	chainsnapshot "github.com/metisl2/metis/snapshot"
@@ -419,6 +420,36 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	t.Run("ImportedSnapshotWithoutEarlierSidecars", func(t *testing.T) {
+		archive := archives[0]
+		dir := t.TempDir()
+		snap, err := jsonfile.Read[chainsnapshot.Snapshot](archive.recoverySnapshotPath(trust.AcceptedID, trust.RegisteredID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := node.InstallSnapshot(dir, archive.image, &snap, trust); err != nil {
+			t.Fatal(err)
+		}
+		recovery := serviceAtDataDir(t, dir, source, HistoryFull)
+		if err := recovery.bootstrap(t.Context(), filepath.Join(work, "history"), 3); err != nil {
+			t.Fatal(err)
+		}
+		if err := recovery.host.Connect(t.Context(), peer.AddrInfo{ID: archive.host.ID(), Addrs: archive.host.Addrs()}); err != nil {
+			t.Fatal(err)
+		}
+		archive.host.ServeHistory(func(h uint64) (storage.ReplayBundle, error) {
+			bundle, err := archive.node.ExportBundle(h)
+			if h <= selected.H {
+				bundle.Record = nil
+			}
+			return bundle, err
+		})
+		t.Cleanup(func() { archive.serveArchiveHistory() })
+		cur, err := recovery.replayArchive(t.Context(), archive.host.ID(), recovery.node.GenesisArchiveCursor(), 3)
+		if err != nil || cur.Head != recovery.node.Head() {
+			t.Fatal("peer snapshot and suffix failed to recover installed history", cur.Head, err)
+		}
+	})
 	snapPath := archives[1].recoverySnapshotPath(trust.AcceptedID, trust.RegisteredID)
 	original, err := os.ReadFile(snapPath)
 	if err != nil {
@@ -605,7 +636,7 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 		if err := recovery.host.Connect(t.Context(), peer.AddrInfo{ID: archive.host.ID(), Addrs: archive.host.Addrs()}); err != nil {
 			t.Fatal(err)
 		}
-		if err := recovery.recoverArchiveRange(t.Context(), archive.host.ID(), trust, true, head); err != nil {
+		if _, err := recovery.recoverArchiveRange(t.Context(), archive.host.ID(), trust, true, head); err != nil {
 			t.Fatalf("single-Archive recovery after rotation failed: %v", err)
 		}
 	}

@@ -77,6 +77,7 @@ func NativeValues(s state.BidState) ([][]byte, error) {
 // WitnessResult carries the authenticated successor and, for NORMAL, the new
 // origin storage root needed for verifying the next record.
 type WitnessResult struct {
+	Outbox            protocol.OutboxCheckpoint
 	Head              protocol.Head
 	OriginStorageRoot common.Hash
 }
@@ -84,6 +85,20 @@ type WitnessResult struct {
 // VerifyWitness verifies the signed result using only the native opening and
 // the headers, code and trie nodes carried in the execution witness.
 func (round Round) VerifyWitness(ctx context.Context, r *protocol.Record, encoded []byte, headers func(ethdb.Database) core.ChainContext) (WitnessResult, error) {
+	return round.withWitness(encoded, headers, func(isolated Round) (VerifiedResult, error) {
+		return isolated.Verify(ctx, r, protocol.BlockIDDomain(round.Image.ConsensusProfile().BlockDomain))
+	})
+}
+
+// ReplayProofWitness derives the conditional successor in an isolated state.
+// Publication requires independently closing the entire signature journal.
+func (round Round) ReplayProofWitness(ctx context.Context, r *protocol.ReplayRecord, encoded []byte, headers func(ethdb.Database) core.ChainContext) (WitnessResult, error) {
+	return round.withWitness(encoded, headers, func(isolated Round) (VerifiedResult, error) {
+		return isolated.ReplayAccepted(ctx, r, protocol.BlockIDDomain(round.Image.ConsensusProfile().BlockDomain))
+	})
+}
+
+func (round Round) withWitness(encoded []byte, headers func(ethdb.Database) core.ChainContext, execute func(Round) (VerifiedResult, error)) (WitnessResult, error) {
 	parent := round.Head
 	var w Witness
 	if err := rlp.DecodeBytes(encoded, &w); err != nil {
@@ -114,13 +129,14 @@ func (round Round) VerifyWitness(ctx context.Context, r *protocol.Record, encode
 	round.Chain = headers(disk)
 	round.OpenCandidateState = func(root common.Hash) (*elstate.StateDB, error) { return elstate.New(root, db) }
 	round.CollectWitness = false
-	next, err := round.Verify(ctx, r, protocol.BlockIDDomain(round.Image.ConsensusProfile().BlockDomain))
+	next, err := execute(round)
 	if err != nil {
 		return WitnessResult{}, err
 	}
 	result := WitnessResult{Head: next.Head}
 	if result.Head.E != parent.E {
 		result.OriginStorageRoot = next.Candidate.OriginStorageRoot
+		result.Outbox = next.Candidate.Outbox
 	}
 	return result, nil
 }

@@ -172,6 +172,12 @@ func (n *Node) ExportReplayPart(h, part uint64) (storage.ReplayBundle, storage.W
 	}
 	if index.Length == 0 {
 		b, err = n.ExportBundle(h)
+		if errors.Is(err, storage.ErrSignedRecordUnavailable) {
+			b.Witness, err = storage.ReadWitness(context.Background(), n.cl, h)
+			if err == nil {
+				b.Source, err = storage.ReadArchiveSource(n.cl, h)
+			}
+		}
 		if err != nil || len(b.Witness) <= storage.WitnessSegmentBytes {
 			return b, index, err
 		}
@@ -188,7 +194,10 @@ func (n *Node) ExportReplayPart(h, part uint64) (storage.ReplayBundle, storage.W
 		b.Witness = nil
 		return b, index, err
 	}
-	b.Record, err = n.cl.Get(storage.RecordKey(h))
+	b.Record, err = n.Records().InstalledRecord(h)
+	if errors.Is(err, storage.ErrSignedRecordUnavailable) {
+		err = nil
+	}
 	if err == nil {
 		b.Source, err = storage.ReadArchiveSource(n.cl, h)
 	}

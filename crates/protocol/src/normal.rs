@@ -4,7 +4,7 @@ use crate::{DecisionRecovery, payload::ObjectDescriptor};
 use ssz_derive::{Decode, Encode};
 use ssz_types::{
     VariableList,
-    typenum::{U2, U16, U1024, U1048576},
+    typenum::{U2, U3, U16, U1024, U1048576},
 };
 use tree_hash_derive::TreeHash;
 
@@ -158,6 +158,13 @@ pub struct ReplayRecord {
     pub signature: Signature,
     pub key_reveal_witnesses: VariableList<crate::key_reveal::KeyRevealSidecar, U16>,
     pub signer_keys: VariableList<crate::SigningKey, U2>,
+}
+
+#[derive(Debug, Decode, Encode)]
+pub struct SignatureSidecar {
+    pub record_hash: Root,
+    pub signatures: VariableList<Signature, U3>,
+    pub key_reveal_witnesses: VariableList<crate::key_reveal::KeyRevealSidecar, U16>,
 }
 
 #[derive(Debug, Decode, Encode)]
@@ -379,6 +386,16 @@ impl ReplayInputs {
     /// terminal negative cryptographic obligation.
     pub fn key_reveal_witness_count(&self) -> anyhow::Result<usize> {
         Ok(self.key_reveal_auth_inputs()?.len())
+    }
+
+    /// Required DA openings for this NORMAL candidate, including keys whose
+    /// authenticated requests are rejected by business rules.
+    pub fn normal_reveal_keys(&self) -> anyhow::Result<impl Iterator<Item = (u16, Root)>> {
+        anyhow::ensure!(self.header.kind == 1, "expected NORMAL replay record");
+        Ok(self
+            .key_reveal_auth_inputs()?
+            .into_iter()
+            .map(|statement| (statement.algorithm, statement.context.key_id)))
     }
 
     pub(crate) fn key_reveal_auth_inputs(&self) -> anyhow::Result<Vec<KeyRevealAuthStatement>> {

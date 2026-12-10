@@ -57,7 +57,7 @@ func TestTwoBlobOpening(t *testing.T) {
 		all = binary.LittleEndian.AppendUint32(all, uint32(len(unsigned)))
 		all = append(all, unsigned...)
 	}
-	manifest, blobs, _, err := packManifest(base, segments)
+	manifest, blobs, _, err := packManifest(base, segments, nil)
 	if err != nil || len(blobs) != 2 || crossHeight != last {
 		t.Fatalf("expected H%d to cross the blob boundary: %d, %d, %v", last, crossHeight, len(blobs), err)
 	}
@@ -140,4 +140,62 @@ func pairFixtureRecords(t *testing.T) [][]byte {
 		records = append(records, record)
 	}
 	return records
+}
+
+type journalHistory struct {
+	records      []protocol.ReplayRecord
+	parent, last common.Hash
+}
+
+func (h journalHistory) Head() protocol.Head { return protocol.Head{H: uint64(len(h.records))} }
+func (h journalHistory) BlockIDAt(height uint64) (common.Hash, error) {
+	if height == 0 {
+		return h.parent, nil
+	}
+	return h.last, nil
+}
+func (h journalHistory) InstalledReplay(height uint64) (protocol.ReplayRecord, error) {
+	return h.records[height-1], nil
+}
+
+func TestInstalledSignatureJournal(t *testing.T) {
+	manifest, err := jsonfile.Read[BatchManifest]("../spec/testvectors/da/pair/manifest.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := jsonfile.Read[struct{ BlockIDDomain common.Hash }]("../genesis/profile.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := journalHistory{parent: manifest.ParentBlockID, last: manifest.LastBlockID}
+	for _, wire := range pairFixtureRecords(t) {
+		r, err := protocol.DecodeRecord(wire)
+		if err != nil {
+			t.Fatal(err)
+		}
+		input, err := r.ReplayInputs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		history.records = append(history.records, input)
+	}
+	open := history.records[0].Open
+	profiles := func(uint64) (common.Hash, common.Hash) { return open.ProtocolProfile, open.ExecutionProfile }
+	signatureProfile := common.Hash{1}
+	derive := func() (protocol.SignaturePublicValues, error) {
+		return InstalledSignatureJournal(t.Context(), 1, 2, signatureProfile, protocol.BlockIDDomain(cfg.BlockIDDomain), profiles, history)
+	}
+	j, err := derive()
+	if err != nil || j.AuthListCommitment != manifest.AuthListCommitment || j.LastBlockID != manifest.LastBlockID || j.SignatureProfileID != signatureProfile {
+		t.Fatal(j, err)
+	}
+	history.last[0] ^= 1
+	if _, err := derive(); err == nil {
+		t.Fatal("accepted a different installed endpoint")
+	}
+	history.last = manifest.LastBlockID
+	history.records[1].Body.OpenRoot[0] ^= 1
+	if _, err := derive(); err == nil {
+		t.Fatal("accepted a substituted record body")
+	}
 }

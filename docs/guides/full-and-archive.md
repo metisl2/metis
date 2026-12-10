@@ -112,7 +112,7 @@ The node accepts records starting at the height after the anchor. If installatio
 
 Nodes store execution state in a Path MPT. Rebuild old-format data directories from authenticated history. A Full node can also import an authenticated dual-root snapshot into a new directory.
 
-By default, a Full node retains Witness data for the latest 1,024 consensus heights, and state and proofs for the latest 2,048 consensus heights and 1,024 execution heights. FilterMaps indexes roughly 65,536 execution blocks, and transaction hashes are indexed for the entire history by default. Nodes retain raw execution data locally. Log queries outside index coverage scan receipts. Archive and signing nodes retain everything by default.
+By default, a Full node retains Witness data for the latest 1,024 consensus heights, and state and proofs for the latest 2,048 consensus heights and 1,024 execution heights. FilterMaps indexes roughly 65,536 execution blocks, and transaction hashes are indexed for the entire history by default. Nodes retain raw execution data locally. Log queries outside index coverage scan receipts. Archive and signing nodes retain their complete installed Witness and state history by default.
 
 Use `metis-node run --history.mode full|archive` to select a retention policy. The default is `full`. The `archive` mode retains local Witness and state data. Changing an existing node to archive mode preserves its current coverage and stops further Witness and state pruning. Recover earlier pruned data from authenticated history. Signing nodes use archive retention.
 
@@ -121,6 +121,36 @@ On first startup, set `--history.witness`, `--history.cl-state`, `--history.stat
 Configure [node settlement synchronization](da-settlement.md#settlement-observation) on the Full node and both Archive nodes. Set the approved route, two independent L1 CL/EL reference pairs and `History.FinalityEvidence` pointing to the raw registration and Accepted evidence. On the Full node, pin both independent Archives with `--archive`. Run `metis-node status --dir data/full` to see current coverage and any blocker. [Retention and Reclamation Rules](../../node/state_rotation.go)
 
 After deploying to independent hosts, record the on-site results in [Cross-Host Recovery Acceptance](../release.md#cross-host-recovery).
+
+### Finalized signature retention
+
+Full, Archive and signing nodes keep original signatures for at least the last 1,024 locally installed consensus heights by default. Set `History.SignatureHistory` or `--history.signatures` to change this minimum. A zero minimum still requires a complete finalized Batch, local duty reconciliation and two successful archive recoveries.
+
+On a production network, enable reclamation only after the [production release gates](../release.md#release-gates) pass. Configure the Settlement route and finality tracker, then add two durable mounts to the node configuration. Operators must place these on independent failure domains and retain both copies for the history they cover.
+
+```json
+{
+  "History": {
+    "SignatureHistory": 1024,
+    "SignatureArchives": [
+      {"FailureDomain": "east", "Root": "/archives/east"},
+      {"FailureDomain": "west", "Root": "/archives/west"}
+    ]
+  }
+}
+```
+
+Each root uses the Publisher's object names `<NetworkInstanceID>/<BatchID>/manifest.abi` and `<NetworkInstanceID>/<BatchID>/blobs/<index>`. IDs include the `0x` prefix. Place the complete output of `metis-replay l1-history collect-publications` in `finality/`, or in `finality/<AcceptedID>/` for per-target evidence. Place required source transitions in `history/<H>.history.json`. Each mount must be able to restore from Genesis through the target, with the approved Genesis and Settlement route as trusted inputs. Budget temporary disk and time for a fresh replay of the complete prefix on each mount.
+
+Maintenance advances one complete Batch at a time. To run the same check manually, use `metis-node prune --dir DATA --signatures`. The response includes the durable height, AcceptedID, domains, reclaimed sidecar count and logical bytes. Query `GET /signature-coverage/<BatchID>` on the admin endpoint for the durable height interval, AcceptedID and two domains verified when that Batch was reclaimed. Current mount health comes from fresh recovery. When caught up, maintenance rechecks the pruned prefix hourly. Repair a failed mount and repeat the check. Monitor `metis_signature_pruned_through_height`, `metis_signature_prune_lag_heights`, `metis_signature_released_bytes_total` and `metis_signature_compaction_disk_delta_bytes`. Compare the CL watermark with `metis_signer_retired_through_height` on signing nodes. The CL delta includes concurrent writes. `metis_signer_compaction_disk_delta_bytes` reports the corresponding file-size change for the separate Signer Journal compaction. A proof-only height contributes zero removed sidecars.
+
+A custodian that needs this node's original material reserves its range through the loopback admin API using `PUT /signature-pins/<owner>/<from>/<to>` with a unique 32-byte owner ID. A successful response means the entire native range is locally available and durably pinned. Release the pin with `DELETE /signature-pins/<owner>` only after fulfilling the duty or verifying the durable handoff. Pins survive restarts. Prepared Submitter batches hold their own content-addressed inputs. Preserve both originals independently whenever a penalty needs two signatures.
+
+### Restarting a retired signer
+
+Restart the same exclusive key backend with its original, intact Signer Journal and current CL/EL databases. The journal binds its retired height to the network, key, BlockID and AcceptedID. Consensus signing waits for local authenticated finality and reconciliation of the remaining duties. A missing response from a remote signer requires the existing KMS reconciliation procedure. A key rotation requires a separately controlled journal and retention of the old key's outstanding duties.
+
+A restored old Signer Journal cannot establish that it contains the latest unfinalized signing duties. Run recovered backups and imported snapshots as observers. Keep the original key disabled when exclusive control or the current journal cannot be established.
 
 ### Recovery before automatic state rotation
 

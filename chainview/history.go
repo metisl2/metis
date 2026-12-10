@@ -31,6 +31,14 @@ func NewRecords(head protocol.Head, image *genesis.Image, base *protocol.Head, c
 }
 func (r Records) Head() protocol.Head { return r.head }
 
+// HistoryBaseHeight is the snapshot height preceding local replay history.
+func (n Records) HistoryBaseHeight() uint64 {
+	if n.historyBase != nil {
+		return n.historyBase.H
+	}
+	return 0
+}
+
 // FirstRecord reports the first retained replay input, or zero for an empty range.
 func (n Records) FirstRecord() uint64 {
 	if n.head.H == 0 || n.historyBase != nil && n.head.H == n.historyBase.H {
@@ -50,24 +58,14 @@ func (n Records) FirstSignedRecord() (uint64, error) {
 	return storage.FirstSignedRecord(n.cl, first, n.head.H)
 }
 
-var ErrSignedRecordUnavailable = errors.New("original signed record unavailable")
+var ErrSignedRecordUnavailable = storage.ErrSignedRecordUnavailable
 
 // InstalledRecord reads the original signed bytes for a published height.
 func (n Records) InstalledRecord(height uint64) ([]byte, error) {
 	if height == 0 || height > n.head.H || (n.historyBase != nil && height <= n.historyBase.H) {
 		return nil, errors.New("height outside installed history")
 	}
-	raw, err := n.cl.Get(storage.RecordKey(height))
-	if err != nil {
-		hasReplay, check := n.cl.Has(storage.AuthenticatedReplayKey(height))
-		if check != nil {
-			return nil, check
-		}
-		if hasReplay {
-			return nil, ErrSignedRecordUnavailable
-		}
-	}
-	return raw, err
+	return storage.ReadSignedRecord(n.cl, height)
 }
 
 // InstalledReplay returns the canonical source inputs at a jointly installed height.
@@ -75,41 +73,20 @@ func (n Records) InstalledReplay(height uint64) (protocol.ReplayRecord, error) {
 	if height == 0 || height > n.head.H || (n.historyBase != nil && height <= n.historyBase.H) {
 		return protocol.ReplayRecord{}, errors.New("height outside installed history")
 	}
-	key := storage.AuthenticatedReplayKey(height)
-	unsigned, err := n.cl.Has(key)
+	raw, err := n.cl.Get(storage.ReplayKey(height))
 	if err != nil {
 		return protocol.ReplayRecord{}, err
 	}
-	if unsigned {
-		raw, err := n.cl.Get(key)
-		if err != nil {
-			return protocol.ReplayRecord{}, err
-		}
-		var replay protocol.ReplayRecord
-		err = protocol.UnmarshalSSZ(&replay, raw)
-		return replay, err
-	}
-	raw, err := n.InstalledRecord(height)
-	if err != nil {
-		return protocol.ReplayRecord{}, err
-	}
-	record, err := protocol.DecodeRecord(raw)
-	if err != nil {
-		return protocol.ReplayRecord{}, err
-	}
-	return record.ReplayInputs()
+	var replay protocol.ReplayRecord
+	err = protocol.UnmarshalSSZ(&replay, raw)
+	return replay, err
 }
 
 func (n Records) SignedHeaderAt(height uint64) (protocol.SignedHeader, error) {
-	raw, err := n.InstalledRecord(height)
-	if err != nil {
-		return protocol.SignedHeader{}, err
+	if height == 0 || height > n.head.H || (n.historyBase != nil && height <= n.historyBase.H) {
+		return protocol.SignedHeader{}, errors.New("height outside installed history")
 	}
-	r, err := protocol.DecodeRecord(raw)
-	if err != nil {
-		return protocol.SignedHeader{}, err
-	}
-	return protocol.SignedHeader{Header: r.Header, Signature: r.Signature}, nil
+	return storage.ReadSignedHeader(n.cl, height)
 }
 
 // InstalledHeadAt returns the common commit identity at a published consensus height.

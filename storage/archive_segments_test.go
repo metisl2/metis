@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"context"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/core/rawdb"
@@ -14,9 +15,6 @@ func TestWitnessArchiveSegments(t *testing.T) {
 	raw := bytes.Repeat([]byte{0xa7}, WitnessSegmentBytes+23)
 	rows := db.NewBatch()
 	for height := uint64(1); height <= 2; height++ {
-		if err := rows.Put(RecordKey(height), []byte{0x88}); err != nil {
-			t.Fatal(err)
-		}
 		if err := PutWitness(rows, height, raw); err != nil {
 			t.Fatal(err)
 		}
@@ -32,14 +30,14 @@ func TestWitnessArchiveSegments(t *testing.T) {
 	if err != nil || len(last) != 23 {
 		t.Fatal("tail", len(last), err)
 	}
-	if _, w, err := ReadArchive(db, 1); err != nil || !bytes.Equal(w, raw) {
+	if w, err := ReadWitness(context.Background(), db, 1); err != nil || !bytes.Equal(w, raw) {
 		t.Fatal("reassembly", err)
 	}
 	last[1] ^= 1
 	if err := db.Put(witnessPartKey(1, 1), last); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := ReadArchive(db, 1); err == nil {
+	if _, err := ReadWitness(context.Background(), db, 1); err == nil {
 		t.Fatal("corrupt archive accepted")
 	}
 	if err := PruneWitnesses(db, 1, 1, nil); err != nil {
@@ -50,7 +48,7 @@ func TestWitnessArchiveSegments(t *testing.T) {
 			t.Fatal("pruned row remains", key, err)
 		}
 	}
-	if _, w, err := ReadArchive(db, 2); err != nil || !bytes.Equal(w, raw) {
+	if w, err := ReadWitness(context.Background(), db, 2); err != nil || !bytes.Equal(w, raw) {
 		t.Fatal("neighbor", err)
 	}
 }

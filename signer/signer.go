@@ -9,10 +9,11 @@ import (
 	"math"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/crypto"
+
 	"github.com/ethereum/go-ethereum/ethdb"
 
 	"github.com/metisl2/metis/internal/signing"
@@ -36,16 +37,22 @@ type FinalizedSource interface {
 
 // Signer stores exact intents and responses independently of either application database.
 type Signer struct {
-	coordinator    sync.Mutex
-	checked        protocol.Head
-	source         FinalizedSource
-	mu             sync.Mutex
-	db             ethdb.KeyValueStore
-	backend        signing.Key
-	coinbase       common.Address
-	pendingRemote  bool
-	publicKey      protocol.SigningKey
-	OnSigningStage func(protocol.SigningPurpose, string)
+	coordinator           sync.Mutex
+	checked               protocol.Head
+	retirement            SigningRetirement
+	retiredThrough        atomic.Uint64
+	retirementVerified    bool
+	journalOwner          *journalIdentity
+	retirementCommitError error
+	historyError          error
+	source                FinalizedSource
+	mu                    sync.Mutex
+	db                    ethdb.KeyValueStore
+	backend               signing.Key
+	coinbase              common.Address
+	pendingRemote         bool
+	publicKey             protocol.SigningKey
+	OnSigningStage        func(protocol.SigningPurpose, string)
 	// SigningGuard is installed before the signer begins serving requests.
 	SigningGuard func() error
 }
@@ -69,7 +76,12 @@ func Open(dir string, backend signing.Key, key protocol.SigningKey, coinbase com
 		}
 		return nil, ErrSigningResponseUnknown
 	}
-	return &Signer{db: db, backend: backend, coinbase: coinbase, publicKey: key.Clone(), source: source}, nil
+	s := &Signer{db: db, backend: backend, coinbase: coinbase, publicKey: key.Clone(), source: source}
+	if err := s.loadRetirement(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
 }
 func (s *Signer) Close() error { return s.db.Close() }
 
@@ -81,23 +93,23 @@ type deadline struct {
 }
 
 func (s *Signer) SignOpen(ctx context.Context, o *protocol.Open, plan []byte) (protocol.NativeSignature, error) {
-	sig, _, err := seal(ctx, s, o.Instance, o.ProtocolProfile, o.Height, protocol.OpenSigning, o, plan, nil, o.Attempt)
+	sig, _, err := seal(ctx, s, o.Instance, o.ProtocolProfile, o.Parent.BlockID, o.Height, protocol.OpenSigning, o, plan, nil, o.Attempt)
 	return sig, err
 }
 
 func (s *Signer) SignBid(ctx context.Context, o *protocol.Open, b *protocol.Bid, original []byte, clock Clock) (protocol.NativeSignature, error) {
-	sig, _, err := seal(ctx, s, o.Instance, o.ProtocolProfile, o.Height, protocol.BidSigning, b, original, &deadline{clock, o.BidDeadline}, o.Attempt, b.Amount)
+	sig, _, err := seal(ctx, s, o.Instance, o.ProtocolProfile, o.Parent.BlockID, o.Height, protocol.BidSigning, b, original, &deadline{clock, o.BidDeadline}, o.Attempt, b.Amount)
 	return sig, err
 }
 
 func (s *Signer) SignSelection(ctx context.Context, o *protocol.Open, selected *protocol.Selection, materials []byte, clock Clock) (protocol.NativeSignature, error) {
-	sig, _, err := seal(ctx, s, o.Instance, o.ProtocolProfile, o.Height, protocol.SelectionSigning, selected, materials, &deadline{clock, o.SelectionDeadline})
+	sig, _, err := seal(ctx, s, o.Instance, o.ProtocolProfile, o.Parent.BlockID, o.Height, protocol.SelectionSigning, selected, materials, &deadline{clock, o.SelectionDeadline})
 	return sig, err
 }
 
 func (s *Signer) SignResult(ctx context.Context, h *protocol.ResultHeader, profile common.Hash, materials []byte) (protocol.NativeSignature, error) {
 	ctx, end := telemetry.Start(ctx, "auction", "result_sign")
-	sig, fresh, err := seal(ctx, s, h.NetworkID, profile, h.Height, protocol.ResultSigning, h, materials, nil)
+	sig, fresh, err := seal(ctx, s, h.NetworkID, profile, h.ParentID, h.Height, protocol.ResultSigning, h, materials, nil)
 	if t := telemetry.From(ctx); fresh && t != nil {
 		t.Signed.WithLabelValues(telemetry.Kind(h.Kind)).Inc()
 	}
@@ -106,7 +118,7 @@ func (s *Signer) SignResult(ctx context.Context, h *protocol.ResultHeader, profi
 }
 
 func (s *Signer) SignNotice(ctx context.Context, n *protocol.RecoveryNotice) (protocol.NativeSignature, error) {
-	sig, fresh, err := seal(ctx, s, common.Hash(n.NetworkInstanceID), common.Hash(n.SourceProtocolProfileID), uint64(n.H), protocol.NoticeSigning, n, nil, nil, n.RecoveryRound)
+	sig, fresh, err := seal(ctx, s, common.Hash(n.NetworkInstanceID), common.Hash(n.SourceProtocolProfileID), common.Hash(n.ParentConsensusBlockID), uint64(n.H), protocol.NoticeSigning, n, nil, nil, n.RecoveryRound)
 	if t := telemetry.From(ctx); fresh && t != nil {
 		t.Recovery.WithLabelValues("notice_signed").Inc()
 		t.Recovery.WithLabelValues("round_started").Inc()
@@ -116,7 +128,7 @@ func (s *Signer) SignNotice(ctx context.Context, n *protocol.RecoveryNotice) (pr
 
 // Scope distinguishes open attempts, bid revisions and authorized recovery rounds.
 // Selection and all result kinds share their respective height-wide responsibilities.
-func seal[T protocol.Open | protocol.Bid | protocol.Selection | protocol.ResultHeader | protocol.RecoveryNotice](ctx context.Context, s *Signer, instance, profile common.Hash, h uint64, p protocol.SigningPurpose, value *T, materials []byte, cutoff *deadline, scope ...uint64) (sig protocol.NativeSignature, newlySigned bool, err error) {
+func seal[T protocol.Open | protocol.Bid | protocol.Selection | protocol.ResultHeader | protocol.RecoveryNotice](ctx context.Context, s *Signer, instance, profile, parent common.Hash, h uint64, p protocol.SigningPurpose, value *T, materials []byte, cutoff *deadline, scope ...uint64) (sig protocol.NativeSignature, newlySigned bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.pendingRemote {
@@ -124,6 +136,12 @@ func seal[T protocol.Open | protocol.Bid | protocol.Selection | protocol.ResultH
 	}
 	if err := s.checkSigningGuard(); err != nil {
 		return sig, false, err
+	}
+	if err := s.guardHeight(h); err != nil {
+		return nil, false, err
+	}
+	if err := s.bindNetwork(instance); err != nil {
+		return nil, false, err
 	}
 	policy := protocol.SignaturePolicyFor(profile)
 	if err := policy.Validate(s.publicKey); err != nil {
@@ -139,9 +157,9 @@ func seal[T protocol.Open | protocol.Bid | protocol.Selection | protocol.ResultH
 	}
 	slot := storage.NewSigningSlot(p, h, scope...)
 	keyID := s.publicKey.ID(protocol.NetworkInstanceID(instance))
-	requestID := crypto.Keccak256Hash([]byte("METIS_LOCAL_SIGN_REQUEST"), keyID[:], d[:])
+	requestID := signingRequestID(keyID, d)
 	remote := !s.backend.Deterministic()
-	fresh, err := slot.Reserve(s.db, requestID, body, materials, remote && p == protocol.SelectionSigning)
+	fresh, err := slot.Reserve(s.db, parent, requestID, body, materials, remote && p == protocol.SelectionSigning)
 	if err != nil {
 		return sig, false, err
 	}
@@ -260,6 +278,9 @@ func (s *Signer) signLocal(ctx context.Context, slot storage.SigningSlot, digest
 			return nil, s.expireIntent(ctx, h, p, true)
 		}
 	}
+	if err := s.guardHeight(h); err != nil {
+		return nil, err
+	}
 	return s.backend.SignDigest(ctx, signing.MLDSA65, common.Hash(digest))
 }
 
@@ -269,7 +290,7 @@ func (s *Signer) dispatchRemote(ctx context.Context, digest protocol.SignDigest,
 		return nil, errors.Join(ErrSigningResponseUnknown, err)
 	}
 	// The fsync can consume the remaining signing window.
-	if err := errors.Join(ctx.Err(), s.checkSigningGuard()); err != nil {
+	if err := errors.Join(ctx.Err(), s.checkSigningGuard(), s.guardHeight(h)); err != nil {
 		return nil, s.clearRemoteSigning(slot, nil, err)
 	}
 	if cutoff != nil && cutoff.clock.Now() > cutoff.end {
@@ -339,6 +360,9 @@ func (s *Signer) CloseAttempt(height, attempt uint64) error {
 	if s.pendingRemote {
 		return ErrSigningResponseUnknown
 	}
+	if err := s.guardHeight(height); err != nil {
+		return err
+	}
 	return s.advanceAttempt(height, attempt, false)
 }
 
@@ -357,6 +381,23 @@ var ErrAttemptClosed = errors.New("attempt closed without selection")
 // A durable receipt closes its round. Imported history can skip any number of
 // unseen notices, so scan local judgments rather than the remote round count.
 func (s *Signer) CheckDeliveryHistory(r *protocol.Record, round uint64, finalized bool) error {
+	replay, err := r.ReplayInputs()
+	if err != nil {
+		return err
+	}
+	return s.checkDelivery(&replay, round, finalized)
+}
+func (s *Signer) checkDelivery(r *protocol.ReplayRecord, round uint64, finalized bool) error {
+	start, end := r.Selection.SignedTime, r.Selection.RevealDeadline
+	if finalized {
+		notice, _, err := r.Body.Evidence()
+		if err != nil {
+			return err
+		}
+		if notice != nil {
+			start, end = notice.WindowStart, notice.RevealDeadline
+		}
+	}
 	for obs, err := range storage.DeliveryHistory(s.db, r.Open.Height) {
 		if err != nil {
 			return err
@@ -375,6 +416,9 @@ func (s *Signer) CheckDeliveryHistory(r *protocol.Record, round uint64, finalize
 			}
 			original = delivery.OriginalInput
 		}
+		if obs.At < start || (len(obs.Input) == 0 && obs.At < end) || (len(obs.Input) != 0 && obs.At > end) {
+			return errors.New("delivery judgment outside authorized window")
+		}
 		if obs.Round != round || obs.At > r.Header.Time || !bytes.Equal(original, r.OriginalInput) {
 			return errors.New("result conflicts with durable delivery judgment")
 		}
@@ -384,6 +428,11 @@ func (s *Signer) CheckDeliveryHistory(r *protocol.Record, round uint64, finalize
 
 // Charge each member before dispatch, including rejected and interrupted checks.
 func (s *Signer) ReserveProposal(o protocol.Open, index uint64) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.guardHeight(o.Height); err != nil {
+		return false, err
+	}
 	used, err := storage.ProposalCount(s.db, o.Height, o.Attempt, index)
 	if err != nil || used >= MaxProposalChecksPerMember {
 		return false, err
@@ -412,6 +461,13 @@ func (s *Signer) BidReceipts(o protocol.Open) ([]protocol.SignedBid, error) {
 const MaxProposalChecksPerMember uint64 = 256
 
 func (s *Signer) CheckInstalledDecision(r *protocol.Record) error {
+	replay, err := r.ReplayInputs()
+	if err != nil {
+		return err
+	}
+	return s.checkReplayDecision(&replay, nil)
+}
+func (s *Signer) checkReplayDecision(r *protocol.ReplayRecord, rows ethdb.Batch) error {
 	h := r.Open.Height
 	active, err := storage.ActiveAttempt(s.db, h, protocol.FirstAttempt)
 	if err != nil {
@@ -429,12 +485,16 @@ func (s *Signer) CheckInstalledDecision(r *protocol.Record) error {
 	if err := matchIntent(s, h, protocol.ResultSigning, &r.Header); err != nil {
 		return err
 	}
-	round := r.Body.Recovery.DecisionRecoveryRound
-	if err := s.CheckDeliveryHistory(r, round, true); err != nil {
+	round := r.Body.DecisionRecoveryRound
+	if err := s.checkDelivery(r, round, true); err != nil {
 		return err
 	}
 	if round > 0 {
-		if err := matchIntent(s, h, protocol.NoticeSigning, &r.Body.Recovery.ActualRecoveryNotice.Notice, round); err != nil {
+		notice, _, err := r.Body.Evidence()
+		if err != nil {
+			return err
+		}
+		if err := matchIntent(s, h, protocol.NoticeSigning, notice, round); err != nil {
 			return err
 		}
 	}
@@ -447,7 +507,7 @@ func (s *Signer) CheckInstalledDecision(r *protocol.Record) error {
 			return errors.New("installed result uses superseded recovery round")
 		}
 	}
-	return nil
+	return s.checkRetiredMaterials(r, rows)
 }
 
 func matchIntent[T any](s *Signer, h uint64, p protocol.SigningPurpose, object *T, scope ...uint64) error {
@@ -465,34 +525,49 @@ func matchIntent[T any](s *Signer, h uint64, p protocol.SigningPurpose, object *
 	return nil
 }
 
-func (s *Signer) CheckHistory(head protocol.Head, blockID func(uint64) (common.Hash, error), record func(uint64) ([]byte, error)) error {
-	if s.checked == head {
-		return nil
+func (s *Signer) CheckHistory(head protocol.Head, blockID func(uint64) (common.Hash, error), record func(uint64) (protocol.ReplayRecord, error), verify func(SigningRetirement) error) (result error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	defer func() { s.historyError = result }()
+	start := s.checked.H
+	if !s.retirementVerified {
+		if err := storage.CheckJournalTip(s.db, head.H); err != nil {
+			return err
+		}
 	}
-	if s.checked.H > 0 {
+	if head.H < math.MaxUint64 {
+		if err := storage.CheckSigningParent(s.db, head.H+1, head.BlockID); err != nil {
+			return err
+		}
+	}
+	if s.retirement.Through != 0 {
+		s.retirementVerified = false
+		if err := verify(s.retirement); err != nil {
+			return err
+		}
+		start = max(start, s.retirement.Through)
+	}
+	if start > head.H {
+		return errors.New("history behind signer watermark")
+	}
+	if s.checked.H != 0 {
 		id, err := blockID(s.checked.H)
-		if err != nil {
-			return err
-		}
-		if s.checked.H > head.H || id != s.checked.BlockID {
-			return errors.New("common history diverges from signer history")
+		if err != nil || id != s.checked.BlockID {
+			return errors.Join(err, errors.New("common history diverges from signer history"))
 		}
 	}
-	for h := s.checked.H; h < head.H; {
+	for h := start; h < head.H; {
 		h++
-		data, err := record(h)
+		replay, err := record(h)
 		if err != nil {
 			return err
 		}
-		r, err := protocol.DecodeRecord(data)
-		if err != nil {
-			return err
-		}
-		if err = s.CheckInstalledDecision(r); err != nil {
+		if err := s.checkReplayDecision(&replay, nil); err != nil {
 			return err
 		}
 	}
 	s.checked = head
+	s.retirementVerified = true
 	return nil
 }
 
@@ -501,6 +576,9 @@ func (s *Signer) CheckHistory(head protocol.Head, blockID func(uint64) (common.H
 func (s *Signer) RememberAuthorization(height uint64, current *protocol.DeliveryAuthorization, compare func(*protocol.DeliveryAuthorization, *protocol.DeliveryAuthorization) error) (uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.guardHeight(height); err != nil {
+		return 0, err
+	}
 	round := current.Recovery.DecisionRecoveryRound
 	latest, err := storage.LatestAuthorization(s.db, height)
 	if err != nil {
@@ -528,16 +606,20 @@ func (s *Signer) RememberAuthorization(height uint64, current *protocol.Delivery
 func (s *Signer) CheckResultAuthorization(r *protocol.Record, isValidator bool, check func(*protocol.DeliveryAuthorization) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if isValidator {
-		if err := s.CheckInstalledDecision(r); err != nil {
+	latest, err := storage.LatestAuthorization(s.db, r.Open.Height)
+	if err != nil {
+		return err
+	}
+	if latest != nil {
+		// Retain authenticated equivocation evidence before reporting a local duty conflict.
+		if err := check(latest); err != nil {
 			return err
 		}
 	}
-	latest, err := storage.LatestAuthorization(s.db, r.Open.Height)
-	if err != nil || latest == nil {
-		return err
+	if isValidator {
+		return s.CheckInstalledDecision(r)
 	}
-	return check(latest)
+	return nil
 }
 
 // SignPeerRecord signs the transport binding prepared by the route protocol.
@@ -556,4 +638,36 @@ func (s *Signer) SignPeerRecord(ctx context.Context, r protocol.RolePeerRecord) 
 		return protocol.SignedRoute{}, err
 	}
 	return protocol.SignedRoute{Record: r, Signature: sig}, nil
+}
+
+// InstallIdleRange holds the signing journal lock across the coordinator's
+// commit. Heights with local obligations must first reconcile native evidence.
+func (s *Signer) InstallIdleRange(start, end uint64, install func() error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pendingRemote {
+		return ErrSigningResponseUnknown
+	}
+	if start == 0 || end < start {
+		return errors.New("invalid signer history range")
+	}
+	for h := start; ; h++ {
+		if err := s.requireIdleHeight(h); err != nil {
+			return err
+		}
+		if h == end {
+			break
+		}
+	}
+	return install()
+}
+func (s *Signer) requireIdleHeight(h uint64) error {
+	busy, err := storage.HasSigningResponsibility(s.db, h)
+	if err != nil {
+		return err
+	}
+	if busy {
+		return fmt.Errorf("height %d requires native signer reconciliation", h)
+	}
+	return nil
 }

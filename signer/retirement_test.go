@@ -1,0 +1,180 @@
+package signer_test
+
+import (
+	"errors"
+	"os"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
+
+	"github.com/metisl2/metis/internal/testkeys"
+	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/signer"
+	"github.com/metisl2/metis/storage"
+)
+
+func TestSigningRetirementRestart(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	operator := testkeys.Key{Private: key}
+	backend := operator.Backend()
+	dir := t.TempDir()
+	open := func() *signer.Signer {
+		s, err := signer.Open(dir, backend, operator.PublicKey(), common.Address{}, l1source.ArchivedFacts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	s := open()
+	raw, err := os.ReadFile("../spec/testvectors/normal.ssz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed, err := protocol.DecodeRecord(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := signed.ReplayInputs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := r.Header.Height
+	if h != 1 {
+		t.Fatal("fixture must start at genesis")
+	}
+	network := protocol.NetworkInstanceID(r.Open.Instance)
+	a := signer.SigningRetirement{NetworkInstanceID: r.Open.Instance, KeyID: common.Hash(operator.PublicKey().ID(network)), Through: h, LastBlockID: common.Hash{3}, AcceptedID: common.Hash{4}}
+	load := func(uint64) (protocol.ReplayRecord, error) { return r, nil }
+	verify := func(v signer.SigningRetirement) error {
+		if v != a {
+			return errors.New("wrong accepted history")
+		}
+		return nil
+	}
+	if _, err = s.SignOpen(t.Context(), &r.Open, nil); err != nil {
+		t.Fatal(err)
+	}
+	next := r.Open
+	next.Height++
+	next.Parent.BlockID = a.LastBlockID
+	if _, err = s.SignOpen(t.Context(), &next, nil); err != nil {
+		t.Fatal(err)
+	}
+	losing := r.Winner.Bid
+	losing.SequencerKeyID = operator.PublicKey().ID(network)
+	losing.Amount++
+	if _, err = s.SignBid(t.Context(), &r.Open, &losing, nil, clock(r.Open.BidDeadline)); err != nil {
+		t.Fatal(err)
+	}
+	conflict := r
+	conflict.Open.OpenTime++
+	if err := s.ReconcileBatch(1, a, func(uint64) (protocol.ReplayRecord, error) { return conflict, nil }, verify, true); err == nil {
+		t.Fatal("conflict retired")
+	}
+	if body, _, err := s.Intent(h, protocol.OpenSigning, r.Open.Attempt); err != nil || body == nil {
+		t.Fatal("failed retirement erased intent", err)
+	}
+	// Race a new bid revision against finality reconciliation while the
+	// retirement transaction owns the journal. It must never reach dispatch.
+	racing := losing
+	racing.Amount++
+	started, finished := make(chan struct{}), make(chan error, 1)
+	dispatchDuringRetirement := func(v signer.SigningRetirement) error {
+		go func() {
+			close(started)
+			_, err := s.SignBid(t.Context(), &r.Open, &racing, nil, clock(r.Open.BidDeadline))
+			finished <- err
+		}()
+		<-started
+		return verify(v)
+	}
+	if err := s.CompactJournal(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := storage.DatabaseFileBytes(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReconcileBatch(1, a, load, dispatchDuringRetirement, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-finished; err == nil || err.Error() != "height fenced by signer retirement" {
+		t.Fatal("bid racing the retirement dispatched", err)
+	}
+	if err := s.CompactJournal(); err != nil {
+		t.Fatal(err)
+	}
+	after, err := storage.DatabaseFileBytes(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("H1 signer journal files before=%d B after=%d B", before, after)
+	if body, _, err := s.Intent(h, protocol.BidSigning, r.Open.Attempt, racing.Amount); err != nil || body != nil {
+		t.Fatal("retired height acquired a racing signing duty", err)
+	}
+	if body, _, err := s.Intent(h, protocol.OpenSigning, r.Open.Attempt); err != nil || body != nil {
+		t.Fatal("retired intent remains", err)
+	}
+	if body, _, err := s.Intent(h, protocol.BidSigning, r.Open.Attempt, losing.Amount); err != nil || body != nil {
+		t.Fatal("closed unselected bid remains", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = open()
+	defer func() { _ = s.Close() }()
+	if _, err := s.SignOpen(t.Context(), &next, nil); err == nil {
+		t.Fatal("unsigned startup fence")
+	}
+	head := protocol.Head{H: h, BlockID: a.LastBlockID}
+	block := func(uint64) (common.Hash, error) { return head.BlockID, nil }
+	if err := s.CheckHistory(protocol.Head{}, block, load, verify); err == nil {
+		t.Fatal("retired node accepted rollback")
+	}
+	if err := s.CheckHistory(head, block, load, func(signer.SigningRetirement) error { return errors.New("unknown AcceptedID") }); err == nil {
+		t.Fatal("wrong acceptance restored signing")
+	}
+	divergent := head
+	divergent.BlockID = common.Hash{9}
+	if err := s.CheckHistory(divergent, block, load, verify); err == nil {
+		t.Fatal("accepted next-height duty from a different common head")
+	}
+	if err := s.CheckHistory(head, block, load, verify); err != nil {
+		t.Fatal(err)
+	}
+	requests := []struct {
+		name string
+		sign func() (protocol.NativeSignature, error)
+	}{
+		{"Open", func() (protocol.NativeSignature, error) { return s.SignOpen(t.Context(), &r.Open, nil) }},
+		{"Bid", func() (protocol.NativeSignature, error) {
+			return s.SignBid(t.Context(), &r.Open, &protocol.Bid{}, nil, clock(0))
+		}},
+		{"Selection", func() (protocol.NativeSignature, error) {
+			return s.SignSelection(t.Context(), &r.Open, &r.Selection, nil, clock(0))
+		}},
+		{"Result", func() (protocol.NativeSignature, error) {
+			return s.SignResult(t.Context(), &r.Header, r.Open.ProtocolProfile, nil)
+		}},
+		{"Notice", func() (protocol.NativeSignature, error) {
+			return s.SignNotice(t.Context(), &protocol.RecoveryNotice{H: protocol.ConsensusHeight(h)})
+		}},
+	}
+	for _, rq := range requests {
+		sig, err := rq.sign()
+		if err == nil || err.Error() != "height fenced by signer retirement" || len(sig) != 0 {
+			t.Fatal(rq.name, err)
+		}
+	}
+	if body, _, err := s.Intent(h, protocol.OpenSigning, r.Open.Attempt); err != nil || body != nil {
+		t.Fatal("retired height reserved")
+	}
+	if _, err := s.SignOpen(t.Context(), &next, nil); err != nil {
+		t.Fatal("unretired intent lost", err)
+	}
+}

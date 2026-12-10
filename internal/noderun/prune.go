@@ -13,9 +13,12 @@ import (
 
 	"github.com/libp2p/go-libp2p/core/peer"
 
+	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/telemetry"
 	metisnode "github.com/metisl2/metis/node"
+	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/storage"
 )
 
 const witnessPruneBatch = 16
@@ -42,8 +45,25 @@ func (s *service) replayArchive(ctx context.Context, id peer.ID, cur metisnode.A
 	for cur.Head.H < through {
 		height := cur.Head.H + 1
 		bundle, err := s.host.FetchBundle(ctx, id, height)
+		if height <= base.H && (err != nil || len(bundle.Record) == 0) {
+			// A peer that released its pre-snapshot sidecars can instead restore
+			// the same authenticated baseline before serving its installed suffix.
+			trust, _ := view.ImportedSnapshotTrust()
+			cur, err = s.recoverArchiveRange(ctx, id, trust, true, base)
+			if err != nil {
+				return cur, err
+			}
+			continue
+		}
 		if err != nil {
 			return cur, err
+		}
+		if len(bundle.Record) == 0 {
+			cur, _, err = s.replayProvenArchiveHeight(ctx, id, cur, bundle)
+			if err != nil {
+				return cur, err
+			}
+			continue
 		}
 		r, err := protocol.DecodeRecord(bundle.Record)
 		if err != nil {
@@ -241,4 +261,70 @@ func (s *service) prune(w http.ResponseWriter, r *http.Request) {
 		Head     protocol.Head
 		Archives []peer.ID
 	}{from, to, target, s.archives})
+}
+
+func (s *service) replayProvenArchiveHeight(ctx context.Context, id peer.ID, cur metisnode.ArchiveCursor, b storage.ReplayBundle) (metisnode.ArchiveCursor, *protocol.ReplayRecord, error) {
+	h := cur.Head.H + 1
+	page, err := s.host.HistoryAvailability(ctx, id, p2p.AvailabilityRequest{Height: h})
+	if err != nil {
+		return cur, nil, err
+	}
+	if page.Record.Height != h || page.Record.Parent != cur.Head.BlockID {
+		return cur, nil, errors.New("archive replay identity mismatch")
+	}
+	r, err := s.host.FetchReplayRecord(ctx, id, page.Record, protocol.BlockIDDomain(s.image.ConsensusProfile().BlockDomain))
+	if err != nil {
+		return cur, nil, err
+	}
+	var proof *protocol.ProofArtifact
+	var m da.BatchManifest
+	if page.FinalizedRange.Start != 0 {
+		m, err = s.host.FetchFinalizedManifest(ctx, id, page.FinalizedRange.ID)
+		if err != nil {
+			return cur, nil, err
+		}
+		if m.StartHeight > h || m.EndHeight < h {
+			return cur, nil, errors.New("archive manifest excludes replay height")
+		}
+	} else {
+		if s.proofVerifier == nil || page.SignatureRange.Start == 0 {
+			return cur, nil, errors.New("archive lacks supported history evidence")
+		}
+		proof, err = s.host.FetchSignatureEvidence(ctx, id, h, s.proofConfig.MaxProofBytes, maxSignatureSyncHeights)
+		if err != nil {
+			return cur, nil, err
+		}
+		j, err := protocol.ParseSignaturePublicValues(proof.PublicValues)
+		if err != nil || j.StartHeight > h || j.EndHeight < h {
+			return cur, nil, errors.New("archive proof excludes height")
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if proof != nil {
+		err = s.node.InstallSignatureRange(ctx, s.proofConfig.SignatureProfileID, s.proofVerifier, proof, nil)
+	} else {
+		err = s.node.InstallFinalizedRange(ctx, m, nil)
+	}
+	if err != nil {
+		return cur, nil, err
+	}
+	view := s.node.History()
+	local, err := view.Records().InstalledReplay(h)
+	if err != nil {
+		return cur, nil, err
+	}
+	equal, err := local.EqualInputs(r)
+	if err != nil || !equal {
+		return cur, nil, errors.New("archive canonical replay differs from installed evidence")
+	}
+	next, err := view.AdvanceProvenArchiveCursor(ctx, cur, r, b)
+	if err != nil {
+		return cur, nil, err
+	}
+	head, err := view.Records().InstalledHeadAt(h)
+	if err != nil || next.Head != head {
+		return cur, nil, errors.Join(err, errors.New("archive witness produced different installed state"))
+	}
+	return next, r, nil
 }

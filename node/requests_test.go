@@ -1915,6 +1915,32 @@ func TestFinalizedKeyRotationRecovery(t *testing.T) {
 	if missing, err := recovered.History().MissingReplayPublicKeys(); err != nil || len(missing) != 0 {
 		t.Fatalf("registered keys still missing after exact recovery: %v, %v", missing, err)
 	}
+	var snap chainsnapshot.Snapshot
+	snap.CaptureNative(*recovered.native)
+	var original chainsnapshot.Snapshot
+	original.CaptureNative(*f.replica.native)
+	want, err := original.RegisteredKeys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys, err := snap.RegisteredKeys()
+	if err != nil || !slices.Equal(keys, want) || !slices.Contains(keys, retired) {
+		t.Fatal("snapshot omitted a registered or retired key", err)
+	}
+	for _, ref := range keys {
+		raw, err := recovered.PublicKey(ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap.PublicKeys = append(snap.PublicKeys, chainsnapshot.PublicKeyOpening{Key: ref, PublicKey: raw})
+	}
+	if err := recovered.restoreSnapshotPublicKeys(&snap, recovered.Head().H); err != nil {
+		t.Fatal(err)
+	}
+	snap.PublicKeys = slices.DeleteFunc(snap.PublicKeys, func(o chainsnapshot.PublicKeyOpening) bool { return o.Key == retired })
+	if err := recovered.restoreSnapshotPublicKeys(&snap, recovered.Head().H); err == nil {
+		t.Fatal("snapshot missing a retired validator key passed import")
+	}
 	if err := recovered.CheckInstalledHeader(protocol.SignedHeader{Header: underRetired.Header, Signature: underRetired.Signature}); err != nil {
 		t.Fatalf("verify a historical result from the recovered retired Validator: %v", err)
 	}
@@ -2099,6 +2125,8 @@ func TestInvalidKeyReveal(t *testing.T) {
 			t.Fatalf("valid history at H=%d after rejected alternatives: %v", i+1, err)
 		}
 	}
+
+	checkPrunedKeyRevealPenalty(t, verifier, f.steps, goodRefs[0], f.replica.native.Custody)
 
 	// Its proof is still valid, but the request accepted at H4 is terminal.
 	terminal, err := protocol.MarshalSSZ(&protocol.Input{BidGwei: 1, KeyReveals: goodRefs})
@@ -2505,4 +2533,45 @@ func sameReplayBytes(input protocol.ReplayRecord, signed []byte) bool {
 	}
 	expected, err := r.ReplayInputs()
 	return err == nil && reflect.DeepEqual(input, expected)
+}
+
+func TestBusinessRejectedKeyAvailability(t *testing.T) {
+	f := newRequestNodes(t, testgenesis.Approved(t))
+	key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{9}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := testkeys.PublicKey(key)
+	ref := protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, KeyID: f.keyID(pub)}
+	hub := f.n.frozen.Hub
+	f.normal(f.tx(3, hub, 0, "setSequencerKey", uint64(1), ref.KeyID), f.tx(3, hub, 0, "request", protocol.Exit, uint64(1), common.Address{}, uint64(0)))
+	refs, sidecars := revealInputs(t, f.n.profile.Instance, []revealFixture{f.reveal(1, key)})
+	f.block(consensus.Offer{Index: 2, Signer: f.other, KeyRevealWitnesses: sidecars, Input: protocol.Input{BidGwei: 1, KeyReveals: refs}})
+	keys, err := f.replica.native.RegisteredKeyRecords()
+	if err != nil || slices.Contains(keys, ref) || requestAt(t, f.replica.native, 1).Status != state.Rejected {
+		t.Fatal("exited member's replacement must remain unregistered", err)
+	}
+	raw, err := f.replica.PublicKey(ref)
+	if err != nil || !bytes.Equal(raw, pub) {
+		t.Fatal("native history lost a business-rejected key", err)
+	}
+	domain := protocol.BlockIDDomain(f.n.profile.BlockDomain)
+	m, blobs, err := da.BuildBatch([][]byte{f.steps[0].Record, f.steps[1].Record}, domain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, dict, err := da.RecoverBatchWithKeys(m, blobs, nil, domain, f.n.image.ProfilesAt)
+	if err != nil || len(dict) != 1 || !bytes.Equal(dict[ref.KeyID].PublicKey, pub) {
+		t.Fatal("Genesis DA recovery lost the only opening", err)
+	}
+	dst := installed(t, t.TempDir(), f.n.image)
+	defer func() { _ = dst.Close() }()
+	for _, r := range records {
+		if err := dst.ApplyAcceptedReplay(t.Context(), &r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if dst.Head() != f.replica.Head() || requestAt(t, dst.native, 1).Status != state.Rejected {
+		t.Fatal("DA changed NORMAL business rejection")
+	}
 }

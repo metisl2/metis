@@ -19,7 +19,12 @@ type settlementBackend struct {
 
 // PublishSettlement installs an immutable view from the local L1 verifier.
 func (n *Node) PublishSettlement(view protocol.SettlementView) error {
+	n.Coordinator().Lock()
+	defer n.Coordinator().Unlock()
 	history := n.History()
+	backend := *history.installedBackend
+	backend.settlement.onConflict = n.haltOnConflict
+	history.installedBackend = &backend
 	if _, err := history.projectSettlement(view); err != nil {
 		return err
 	}

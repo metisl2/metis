@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/telemetry"
 )
 
@@ -21,18 +22,22 @@ const (
 )
 
 type HistoryConfig struct {
-	Mode             string  `json:",omitempty"`
-	Witness          *uint64 `json:",omitempty"`
-	CLState          *uint64 `json:",omitempty"`
-	State            *uint64 `json:",omitempty"`
-	Logs             *uint64 `json:",omitempty"`
-	DisableLogs      bool    `json:",omitempty"`
-	Transactions     uint64  `json:",omitempty"`
-	FinalityEvidence string  `json:",omitempty"`
-	SettlementRoute  string  `json:",omitempty"`
+	SignatureHistory  *uint64              `json:",omitempty"`
+	SignatureArchives []da.RecoveryArchive `json:",omitempty"`
+	Mode              string               `json:",omitempty"`
+	Witness           *uint64              `json:",omitempty"`
+	CLState           *uint64              `json:",omitempty"`
+	State             *uint64              `json:",omitempty"`
+	Logs              *uint64              `json:",omitempty"`
+	DisableLogs       bool                 `json:",omitempty"`
+	Transactions      uint64               `json:",omitempty"`
+	FinalityEvidence  string               `json:",omitempty"`
+	SettlementRoute   string               `json:",omitempty"`
 }
 
 type historySettings struct {
+	SignatureHistory                            uint64
+	SignatureArchives                           []da.RecoveryArchive
 	Mode                                        string
 	Witness, CLState, State, Logs, Transactions uint64
 	DisableLogs                                 bool
@@ -47,7 +52,7 @@ func (c Config) retention() (historySettings, error) {
 	if mode != HistoryFull && mode != HistoryArchive {
 		return historySettings{}, errors.New("history.mode must be full or archive")
 	}
-	h := historySettings{Mode: mode, DisableLogs: c.History.DisableLogs, Transactions: c.History.Transactions,
+	h := historySettings{SignatureHistory: da.DefaultSignatureHistory, SignatureArchives: c.History.SignatureArchives, Mode: mode, DisableLogs: c.History.DisableLogs, Transactions: c.History.Transactions,
 		FinalityEvidence: c.History.FinalityEvidence, SettlementRoute: c.History.SettlementRoute}
 	if mode == HistoryFull {
 		h.Witness, h.CLState, h.State, h.Logs = defaultWitnessHistory, defaultCLStateHistory, defaultELStateHistory, defaultLogHistory
@@ -55,7 +60,7 @@ func (c Config) retention() (historySettings, error) {
 	for _, value := range []struct {
 		configured *uint64
 		effective  *uint64
-	}{{c.History.Witness, &h.Witness}, {c.History.CLState, &h.CLState},
+	}{{c.History.SignatureHistory, &h.SignatureHistory}, {c.History.Witness, &h.Witness}, {c.History.CLState, &h.CLState},
 		{c.History.State, &h.State}, {c.History.Logs, &h.Logs}} {
 		if value.configured != nil {
 			*value.effective = *value.configured
@@ -70,6 +75,14 @@ func (c Config) retention() (historySettings, error) {
 	if h.SettlementRoute != "" && c.L1References == "" {
 		return h, errors.New("settlement synchronization requires two L1 references")
 	}
+	if len(h.SignatureArchives) > 0 {
+		if err := da.CheckRecoveryDomains(h.SignatureArchives); err != nil {
+			return h, err
+		}
+		if h.SettlementRoute == "" {
+			return h, errors.New("signature archives require an approved settlement route")
+		}
+	}
 	if h.FinalityEvidence != "" && h.SettlementRoute == "" {
 		return h, errors.New("finality evidence requires a settlement route")
 	}
@@ -77,6 +90,10 @@ func (c Config) retention() (historySettings, error) {
 }
 
 func (s *service) signalHistory() {
+	select {
+	case s.signatureWake <- struct{}{}:
+	default:
+	}
 	select {
 	case s.historyWake <- struct{}{}:
 	default:
@@ -133,7 +150,7 @@ func errorText(err error) string {
 }
 
 type historyProgress struct {
-	IndexError, WitnessWaiting, StateWaiting string
+	IndexError, WitnessWaiting, StateWaiting, SignatureWaiting string
 }
 
 var errMaintenanceWaiting = errors.New("history maintenance waiting")

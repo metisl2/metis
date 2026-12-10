@@ -3,6 +3,10 @@ package storage
 import (
 	"testing"
 
+	"github.com/ethereum/go-ethereum/common"
+
+	"github.com/metisl2/metis/protocol"
+
 	"github.com/ethereum/go-ethereum/ethdb/memorydb"
 )
 
@@ -43,6 +47,71 @@ func TestDeliveryReceiptEncoding(t *testing.T) {
 			}
 			if tc.row == nil && count != 0 || tc.row != nil && count != 1 {
 				t.Fatalf("history returned %d entries", count)
+			}
+		})
+	}
+}
+
+func TestRetireCircuitActualNotice(t *testing.T) {
+	var r protocol.ReplayRecord
+	r.Header.Height, r.Open.Height = 1, 1
+	r.Selection.AuctionID = common.Hash{7}
+	selection, err := r.Selection.SelectionID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	notice := protocol.RecoveryNotice{RecoveryRound: 1, NoticeTime: 50, WindowStart: 52, RevealDeadline: 60, SelectionID: protocol.Hash(selection), AuctionID: protocol.Hash(r.Selection.AuctionID)}
+	r.Body.DecisionRecoveryRound, r.Body.DecisionEvidence.Variant, r.Body.DecisionEvidence.Data = 1, 1, notice
+	t.Run("late preparation cannot close absence judgment", func(t *testing.T) {
+		db := memorydb.New()
+		defer func() { _ = db.Close() }()
+		recovery := protocol.DecisionRecovery{DecisionRecoveryRound: 1, ActualRecoveryNotice: &protocol.SignedRecoveryNotice{Notice: notice, OriginalHeightValidatorSignature: []byte{1}}}
+		if _, err := BeginCircuit(db, r.Open.Height, r.Selection.AuctionID, selection, recovery, notice.NoticeTime); err != nil {
+			t.Fatal(err)
+		}
+		if err := StorePreparedDelivery(db, r.Open.Height, notice.RevealDeadline+1, []byte{1}); err != nil {
+			t.Fatal(err)
+		}
+		absent := r
+		absent.Header.Kind = uint8(protocol.NoReveal)
+		if err := stageCircuitDuties(db, nil, &absent); err == nil {
+			t.Fatal("retired unsigned absence judgment")
+		}
+	})
+
+	for _, tc := range []struct {
+		name                      string
+		wrongStart, wrongJudgment bool
+	}{
+		{"matching notice", false, false},
+		{"conflicting start notice", true, false},
+		{"conflicting judgment notice", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := memorydb.New()
+			defer func() { _ = db.Close() }()
+			recovery := func(conflict bool) protocol.DecisionRecovery {
+				n := notice
+				if conflict {
+					n.NoticeTime++
+				}
+				return protocol.DecisionRecovery{DecisionRecoveryRound: n.RecoveryRound, ActualRecoveryNotice: &protocol.SignedRecoveryNotice{Notice: n, OriginalHeightValidatorSignature: []byte{1}}}
+			}
+			if _, err := BeginCircuit(db, r.Open.Height, r.Selection.AuctionID, selection, recovery(tc.wrongStart), notice.NoticeTime); err != nil {
+				t.Fatal(err)
+			}
+			judgment := protocol.CircuitJudgment{Auction: r.Selection.AuctionID, Selection: selection, Recovery: recovery(tc.wrongJudgment)}
+			if err := CloseCircuit(db, r.Open.Height, &judgment, 60); err != nil {
+				t.Fatal(err)
+			}
+			b := db.NewBatch()
+			defer b.Close()
+			if err := stageCircuitDuties(db, b, &r); err != nil {
+				if !tc.wrongStart && !tc.wrongJudgment {
+					t.Fatal(err)
+				}
+			} else if tc.wrongStart || tc.wrongJudgment {
+				t.Fatal("retired a circuit with a conflicting notice")
 			}
 		})
 	}

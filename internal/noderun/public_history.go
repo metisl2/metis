@@ -113,6 +113,22 @@ func (s *service) installPublicHeader(ctx context.Context, id peer.ID, h protoco
 
 func (s *service) refreshPublicHistory(ctx context.Context, id peer.ID) (bool, error) {
 	before := s.commonHead().H
-	err := s.headerExchange().SyncPage(ctx, id)
-	return err == nil && s.commonHead().H > before, err
+	var evidenceErr error
+	if len(s.node.History().FinalizedCandidates(before)) > 0 {
+		evidenceErr = s.syncFinalizedRange(ctx, id)
+		if evidenceErr == nil || errors.Is(evidenceErr, consensus.ErrSafetyHalt) {
+			return evidenceErr == nil && s.commonHead().H > before, evidenceErr
+		}
+	}
+	if s.proofVerifier != nil {
+		err := s.syncSignatureRange(ctx, id)
+		if err == nil || errors.Is(err, consensus.ErrSafetyHalt) {
+			return err == nil && s.commonHead().H > before, err
+		}
+		evidenceErr = errors.Join(evidenceErr, err)
+	}
+	if err := s.headerExchange().SyncPage(ctx, id); err != nil {
+		return false, errors.Join(err, evidenceErr)
+	}
+	return s.commonHead().H > before, nil
 }

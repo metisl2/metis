@@ -27,7 +27,14 @@ type commitSource struct {
 }
 
 func (s commitSource) read(ctx context.Context, height uint64) (protocol.Head, []byte, error) {
+	return s.readCommit(ctx, height, false)
+}
+
+func (s commitSource) readCommit(ctx context.Context, height uint64, headerOnly bool) (protocol.Head, []byte, error) {
 	u := fmt.Sprintf("%s/committed/%d", strings.TrimRight(s.url, "/"), height)
+	if headerOnly {
+		u += "?form=header"
+	}
 	b, err := get(ctx, u, 2*protocol.MaxRecordBytes)
 	if err != nil {
 		return protocol.Head{}, nil, err
@@ -36,6 +43,7 @@ func (s commitSource) read(ctx context.Context, height uint64) (protocol.Head, [
 		Head            protocol.Head
 		Record          []byte
 		ExecutionHeader *types.Header
+		ResultHeader    *protocol.ResultHeader
 	}
 	if err = json.Unmarshal(b, &entry); err != nil {
 		return protocol.Head{}, nil, err
@@ -44,11 +52,15 @@ func (s commitSource) read(ctx context.Context, height uint64) (protocol.Head, [
 		return protocol.Head{}, nil, errors.New("wrong source height")
 	}
 	if height != 0 {
-		r, err := protocol.DecodeRecord(entry.Record)
-		if err != nil {
-			return protocol.Head{}, nil, err
+		h := entry.ResultHeader
+		if !headerOnly || h == nil {
+			r, err := protocol.DecodeRecord(entry.Record)
+			if err != nil {
+				return protocol.Head{}, nil, err
+			}
+			h = &r.Header
 		}
-		root, err := protocol.HashTreeRoot(&r.Header)
+		root, err := protocol.HashTreeRoot(h)
 		if err != nil {
 			return protocol.Head{}, nil, err
 		}
@@ -56,10 +68,10 @@ func (s commitSource) read(ctx context.Context, height uint64) (protocol.Head, [
 		if el == nil {
 			return protocol.Head{}, nil, fmt.Errorf("%w: committed execution header", errNotAvailable)
 		}
-		if el.Number == nil || !el.Number.IsUint64() || el.Hash() != r.Header.ExecutionHash {
+		if el.Number == nil || !el.Number.IsUint64() || el.Hash() != h.ExecutionHash {
 			return protocol.Head{}, nil, errors.New("invalid committed execution header")
 		}
-		expected := protocol.Head{H: r.Header.Height, E: el.Number.Uint64(), Time: r.Header.Time, BlockID: common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root), s.domain)), ConsensusRoot: r.Header.ConsensusRoot, ExecutionHash: r.Header.ExecutionHash, ExecutionRoot: el.Root}
+		expected := protocol.Head{H: h.Height, E: el.Number.Uint64(), Time: h.Time, BlockID: common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root), s.domain)), ConsensusRoot: h.ConsensusRoot, ExecutionHash: h.ExecutionHash, ExecutionRoot: el.Root}
 		if entry.Head != expected {
 			return protocol.Head{}, nil, errors.New("record differs from installed source commit")
 		}
@@ -69,7 +81,7 @@ func (s commitSource) read(ctx context.Context, height uint64) (protocol.Head, [
 
 func (s commitSource) installed(ctx context.Context) func(uint64) (protocol.Head, error) {
 	return func(h uint64) (protocol.Head, error) {
-		head, _, err := s.read(ctx, h)
+		head, _, err := s.readCommit(ctx, h, true)
 		return head, err
 	}
 }
@@ -110,13 +122,14 @@ func followCommand(db, source *string) *cobra.Command {
 	route := cmd.Flags().String("route", "", "approved Ethereum deployment and reference CL/EL endpoints")
 	addr := cmd.Flags().String("listen", "127.0.0.1:8080", "Prepared API listener")
 	duration := cmd.Flags().Duration("duration", time.Minute, "maximum collecting time")
+	token := cmd.Flags().String("prover-token-file", "", "bearer token file for private prover input reads")
 	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
-		return follow(cmd.Context(), *db, *source, *node, *route, *addr, *duration, cmd.OutOrStdout())
+		return follow(cmd.Context(), *db, *source, *node, *route, *addr, *token, *duration, cmd.OutOrStdout())
 	}
 	return cmd
 }
 
-func follow(parent context.Context, dir, source, node, route, addr string, duration time.Duration, output io.Writer) (result error) {
+func follow(parent context.Context, dir, source, node, route, addr, proverTokenFile string, duration time.Duration, output io.Writer) (result error) {
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
 	if dir == "" || node == "" {
@@ -147,7 +160,7 @@ func follow(parent context.Context, dir, source, node, route, addr string, durat
 	}
 	done := make(chan error, 1)
 	go func() {
-		err := serve(ctx, a, addr, output)
+		err := serve(ctx, a, addr, proverTokenFile, output)
 		cancel(err)
 		done <- err
 	}()

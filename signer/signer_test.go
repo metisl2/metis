@@ -1,0 +1,247 @@
+package signer
+
+import (
+	"bytes"
+	"crypto/mldsa"
+	"errors"
+	"os"
+	"os/exec"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/ethdb"
+
+	"github.com/metisl2/metis/internal/signing"
+	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/storage"
+)
+
+func TestProofRangePreservesSignerResponsibilities(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	defer func() { _ = db.Close() }()
+	s := &Signer{db: db}
+	installed := 0
+	install := func() error { installed++; return nil }
+	if err := s.InstallIdleRange(1, 3, install); err != nil || installed != 1 {
+		t.Fatal("idle signer blocked", err)
+	}
+	slot := storage.NewSigningSlot(protocol.BidSigning, 2, protocol.FirstAttempt, 12)
+	if _, err := slot.Reserve(db, common.Hash{}, common.Hash{1}, []byte{3}, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.InstallIdleRange(1, 3, install); err == nil || installed != 1 {
+		t.Fatal("proof consumed height with a signed obligation")
+	}
+	body, _, err := slot.ReadIntent(db)
+	if err != nil || !bytes.Equal(body, []byte{3}) {
+		t.Fatal("intent changed", err)
+	}
+}
+
+type retirementFaultDB struct {
+	ethdb.KeyValueStore
+	phase string
+}
+
+func (d *retirementFaultDB) NewBatch() ethdb.Batch {
+	return &retirementFaultBatch{d.KeyValueStore.NewBatch(), d}
+}
+
+func (d *retirementFaultDB) SyncKeyValue() error {
+	if d.phase == "sync" {
+		return errRetirementFault
+	}
+	if err := d.KeyValueStore.SyncKeyValue(); err != nil {
+		return err
+	}
+	if d.phase == "after sync" {
+		return errRetirementFault
+	}
+	return nil
+}
+
+type retirementFaultBatch struct {
+	ethdb.Batch
+	db *retirementFaultDB
+}
+
+var errRetirementFault = errors.New("injected retirement failure")
+
+func (b *retirementFaultBatch) Write() error {
+	if b.db.phase == "before commit" {
+		return errRetirementFault
+	}
+	if err := b.Batch.Write(); err != nil {
+		return err
+	}
+	if b.db.phase == "after commit" {
+		return errRetirementFault
+	}
+	return nil
+}
+
+func TestRetirementCommitBoundaries(t *testing.T) {
+	raw, err := os.ReadFile("../spec/testvectors/normal.ssz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed, err := protocol.DecodeRecord(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := signed.ReplayInputs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend, err := signing.NewLocalKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	public, err := NativeSigningKey(backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	network := protocol.NetworkInstanceID(r.Open.Instance)
+	a := SigningRetirement{NetworkInstanceID: r.Open.Instance, KeyID: common.Hash(public.ID(network)), Through: r.Header.Height, LastBlockID: common.Hash{1}, AcceptedID: common.Hash{2}}
+	load := func(uint64) (protocol.ReplayRecord, error) { return r, nil }
+	verify := func(anchor SigningRetirement) error {
+		if anchor != a {
+			return errors.New("wrong retirement anchor")
+		}
+		return nil
+	}
+	const childDir = "METIS_SIGNER_RETIREMENT_CRASH_DIR"
+	const crashStatus = 73
+	for _, phase := range []string{"before commit", "after commit", "sync", "after sync"} {
+		if childPhase := os.Getenv("METIS_SIGNER_RETIREMENT_PHASE"); childPhase != "" && childPhase != phase {
+			continue
+		}
+		t.Run(phase, func(t *testing.T) {
+			dir := os.Getenv(childDir)
+			child := dir != ""
+			if !child {
+				dir = t.TempDir()
+			}
+			open := func() *Signer {
+				s, err := Open(dir, backend, public, common.Address{}, l1source.ArchivedFacts{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return s
+			}
+			stale := signed.Winner
+			stale.Bid.AuctionID = common.Hash{7}
+			next := r.Open
+			next.Height++
+			next.Parent.BlockID = a.LastBlockID
+			if child {
+				s := open()
+				if _, err := s.SignOpen(t.Context(), &r.Open, nil); err != nil {
+					t.Fatal(err)
+				}
+				// Both validator intake paths journal packets before freezeBids filters them.
+				if err := s.StoreBidReceipt(a.Through, r.Open.Attempt, 0, r.Open.BidDeadline, stale); err != nil {
+					t.Fatal(err)
+				}
+				s.db = &retirementFaultDB{s.db, phase}
+				if err := s.ReconcileBatch(1, a, load, verify, true); !errors.Is(err, errRetirementFault) {
+					t.Fatalf("retirement did not reach injected %s failure: %v", phase, err)
+				}
+				if _, err := s.SignOpen(t.Context(), &next, nil); !errors.Is(err, errRetirementFault) {
+					t.Fatalf("uncertain durable fence allowed signing: %v", err)
+				}
+				os.Exit(crashStatus)
+			}
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRetirementCommitBoundaries$")
+			cmd.Env = append(os.Environ(), childDir+"="+dir, "METIS_SIGNER_RETIREMENT_PHASE="+phase)
+			out, err := cmd.CombinedOutput()
+			var crashed *exec.ExitError
+			if !errors.As(err, &crashed) || crashed.ExitCode() != crashStatus {
+				t.Fatalf("child failed: %v: %s", err, out)
+			}
+			s := open()
+			defer func() { _ = s.Close() }()
+			rows, err := s.BidReceipts(r.Open)
+			if err != nil {
+				t.Fatal(err)
+			}
+			intent, _, err := s.Intent(a.Through, protocol.OpenSigning, r.Open.Attempt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if phase == "before commit" && s.RetiredThrough() != 0 || phase == "after sync" && s.RetiredThrough() != a.Through {
+				t.Fatal("journal at wrong boundary", s.RetiredThrough())
+			}
+			if s.RetiredThrough() == 0 {
+				if intent == nil || len(rows) != 1 || rows[0].Bid != stale.Bid {
+					t.Fatal("failed batch lost active duties")
+				}
+				if err := s.ReconcileBatch(1, a, load, verify, true); err != nil {
+					t.Fatal("retirement retry", err)
+				}
+			} else if s.RetiredThrough() != a.Through || intent != nil || len(rows) != 0 {
+				t.Fatal("visible batch was partially applied")
+			}
+			if _, err := s.SignOpen(t.Context(), &next, nil); err == nil {
+				t.Fatal("retirement alone cleared the startup fence")
+			}
+			if err := s.CheckHistory(protocol.Head{H: a.Through, BlockID: a.LastBlockID}, nil, load, verify); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.SignOpen(t.Context(), &r.Open, nil); err == nil {
+				t.Fatal("retired height escaped durable fence")
+			}
+			if _, err := s.SignOpen(t.Context(), &next, nil); err != nil {
+				t.Fatal("fresh signing after recovery", err)
+			}
+		})
+	}
+}
+
+func TestReplayDeliveryJudgmentWindow(t *testing.T) {
+	candidate := protocol.CandidateDelivery{OriginalInput: []byte{1}}
+	raw, err := protocol.MarshalSSZ(&candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	notice := protocol.RecoveryNotice{RecoveryRound: 1, WindowStart: 20, RevealDeadline: 30}
+	for _, tc := range []struct {
+		name             string
+		at               uint64
+		delivered, valid bool
+	}{
+		{"before authorized recovery window", 19, true, false},
+		{"available at deadline", 30, true, true},
+		{"available after deadline", 31, true, false},
+		{"absence before deadline", 29, false, false},
+		{"absence at deadline", 30, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := rawdb.NewMemoryDatabase()
+			defer func() { _ = db.Close() }()
+			s := &Signer{db: db}
+			var r protocol.ReplayRecord
+			r.Open.Height = 1
+			r.Header.Time = 40
+			r.Body.DecisionRecoveryRound, r.Body.DecisionEvidence.Variant, r.Body.DecisionEvidence.Data = 1, 1, notice
+			var receipt []byte
+			if tc.delivered {
+				r.OriginalInput = candidate.OriginalInput
+				r.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, r.OriginalInput)
+				receipt = raw
+			}
+			if err := s.StoreReceivedDelivery(1, 1, tc.at, receipt); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.checkDelivery(&r, 1, true); (err == nil) != tc.valid {
+				t.Fatalf("delivery at %d: %v", tc.at, err)
+			}
+		})
+	}
+}

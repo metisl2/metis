@@ -1,8 +1,12 @@
 package node
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+
+	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/protocol"
@@ -31,14 +35,10 @@ func (n *Node) ApplyAcceptedReplay(ctx context.Context, replay *protocol.ReplayR
 	if err != nil {
 		return err
 	}
-	data, err := protocol.MarshalSSZ(replay)
-	if err != nil {
-		return err
-	}
 	if err := n.installExecution(next); err != nil {
 		return err
 	}
-	return n.publish(next, replay.Open.PublicationPlan, storage.AuthenticatedReplayKey(next.head.H), data)
+	return n.publish(next, replay.Open.PublicationPlan, replay, nil)
 }
 
 func (n *Node) verifyAcceptedReplay(ctx context.Context, r *protocol.ReplayRecord) (transition, error) {
@@ -50,17 +50,36 @@ func (n *Node) verifyAcceptedReplay(ctx context.Context, r *protocol.ReplayRecor
 }
 
 // verifyStoredTransition opens a jointly committed height from its original
-// signed record or from the separate authenticated replay record store.
+// signed record or from its accepted replay identity.
 func (n *Node) verifyStoredTransition(ctx context.Context, height uint64) (transition, error) {
-	key := storage.AuthenticatedReplayKey(height)
-	has, err := n.cl.Has(key)
-	if err != nil {
-		return transition{}, err
-	}
-	if has {
-		data, err := n.cl.Get(key)
+	for kind, key := range [][]byte{storage.AuthenticatedReplayKey(height), storage.SignatureReplayKey(height), storage.FinalizedReplayKey(height)} {
+		has, err := n.cl.Has(key)
 		if err != nil {
 			return transition{}, err
+		}
+		if !has {
+			continue
+		}
+		ref, err := n.cl.Get(key)
+		if err != nil {
+			return transition{}, err
+		}
+		if kind != 0 {
+			if len(ref) != 2*common.HashLength {
+				return transition{}, errors.New("invalid range evidence reference")
+			}
+			if err := n.checkRetainedRange(height, common.Hash(ref[:common.HashLength]), kind == 2); err != nil {
+				return transition{}, err
+			}
+			ref = ref[common.HashLength:]
+		}
+		data, err := n.cl.Get(storage.ReplayKey(height))
+		if err != nil {
+			return transition{}, err
+		}
+		hash, err := protocol.ReplayRecordHash(height, data)
+		if err != nil || !bytes.Equal(ref, hash[:]) {
+			return transition{}, errors.New("authenticated replay record differs from installed identity")
 		}
 		var input protocol.ReplayRecord
 		if err := protocol.UnmarshalSSZ(&input, data); err != nil {
@@ -68,7 +87,7 @@ func (n *Node) verifyStoredTransition(ctx context.Context, height uint64) (trans
 		}
 		return n.verifyAcceptedReplay(ctx, &input)
 	}
-	data, err := n.cl.Get(storage.RecordKey(height))
+	data, err := storage.ReadSignedRecord(n.cl, height)
 	if err != nil {
 		return transition{}, err
 	}
@@ -81,4 +100,55 @@ func (n *Node) verifyStoredTransition(ctx context.Context, height uint64) (trans
 		return transition{}, err
 	}
 	return n.verifiedTransition(r.Open.PublicationPlan, result)
+}
+
+type retainedRange struct {
+	id         common.Hash
+	start, end uint64
+	finalized  bool
+}
+
+func (n *Node) checkRetainedRange(height uint64, id common.Hash, finalized bool) error {
+	r := n.replayEvidence
+	if r.id != id || r.finalized != finalized || r.start == 0 {
+		r = retainedRange{id: id, finalized: finalized}
+		if finalized {
+			raw, err := n.cl.Get(finalityEvidenceKey(id))
+			if err != nil {
+				return err
+			}
+			var f finalizedRangeEvidence
+			if err := json.Unmarshal(raw, &f); err != nil {
+				return err
+			}
+			batch, err := f.Manifest.ID()
+			if err != nil || batch != f.Record.BatchID || f.Record.ID != id || f.Record.RegisteredID == (common.Hash{}) || f.Route == (common.Hash{}) {
+				return errors.New("retained finalized evidence mismatch")
+			}
+			r.start, r.end = f.Manifest.StartHeight, f.Manifest.EndHeight
+		} else {
+			raw, err := n.cl.Get(signatureArtifactKey(id))
+			if err != nil {
+				return err
+			}
+			var a protocol.ProofArtifact
+			if err := protocol.UnmarshalSSZ(&a, raw); err != nil {
+				return err
+			}
+			actual, err := a.ID()
+			if err != nil || actual != id || a.Kind != protocol.SignatureRangeProof {
+				return errors.New("retained signature proof mismatch")
+			}
+			j, err := protocol.ParseSignaturePublicValues(a.PublicValues)
+			if err != nil {
+				return err
+			}
+			r.start, r.end = j.StartHeight, j.EndHeight
+		}
+		n.replayEvidence = r
+	}
+	if height < r.start || height > r.end {
+		return errors.New("height outside retained evidence")
+	}
+	return nil
 }

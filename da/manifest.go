@@ -1,10 +1,12 @@
 package da
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
@@ -32,11 +34,10 @@ type BatchManifest struct {
 const DevelopmentCodecVersion = 1
 
 // The static Manifest has ten ABI words.
-const batchManifestABIBytes = 10 * common.HashLength
+const ManifestABIBytes = 10 * common.HashLength
 
 var (
 	initDomain        = crypto.Keccak256Hash([]byte("METIS_REPLAY_INIT_V1"))
-	recordDomain      = crypto.Keccak256Hash([]byte("METIS_REPLAY_RECORD_V1"))
 	stepDomain        = crypto.Keccak256Hash([]byte("METIS_REPLAY_STEP_V1"))
 	batchDomain       = crypto.Keccak256Hash([]byte("METIS_BATCH_V1"))
 	manifestArguments = func() abi.Arguments {
@@ -73,9 +74,11 @@ func BuildBatch(records [][]byte, domain protocol.BlockIDDomain) (BatchManifest,
 	if err != nil {
 		return BatchManifest{}, nil, err
 	}
+	keys := make(PublicKeyDictionary)
+	reserved := emptyCarrierOverhead
 	var stream []byte
 	for _, raw := range records {
-		if len(stream)+singleRecordPrefix+segmentStreamExtentBytes >= MaxBatchBytes {
+		if len(stream)+singleRecordPrefix+reserved >= MaxBatchBytes {
 			return BatchManifest{}, nil, errors.New("batch exceeds encoded size limit")
 		}
 		r, err := protocol.DecodeRecord(raw)
@@ -86,16 +89,22 @@ func BuildBatch(records [][]byte, domain protocol.BlockIDDomain) (BatchManifest,
 		if err != nil {
 			return BatchManifest{}, nil, err
 		}
+		added, size, err := keys.additions(r, &inputs)
+		if err != nil {
+			return BatchManifest{}, nil, err
+		}
+		reserved += size
+		maps.Copy(keys, added)
 		encoded, err := protocol.MarshalSSZ(&inputs)
 		if err != nil {
 			return BatchManifest{}, nil, err
 		}
-		if len(stream)+singleRecordPrefix+segmentStreamExtentBytes+len(encoded) > MaxBatchBytes {
+		if len(stream)+singleRecordPrefix+reserved+len(encoded) > MaxBatchBytes {
 			return BatchManifest{}, nil, errors.New("batch exceeds encoded size limit")
 		}
 		stream = appendRecordSegment(stream, encoded)
 	}
-	m, blobs, _, err := packManifest(m, stream)
+	m, blobs, _, err := packManifest(m, stream, keys)
 	return m, blobs, err
 }
 
@@ -119,7 +128,15 @@ func (m BatchManifest) VerifyReplayCommitments(records []protocol.ReplayRecord, 
 	if err != nil {
 		return err
 	}
-	return m.checkReplayCommitments(derived)
+	return m.CheckReplayCommitments(derived)
+}
+
+// SummarizeReplayRange folds the canonical records of one full evidence range.
+func SummarizeReplayRange(start, end uint64, load func(uint64) (protocol.ReplayRecord, error), domain protocol.BlockIDDomain, schedule ProfilesAt) (BatchManifest, error) {
+	if start == 0 || end < start || end-start >= math.MaxInt {
+		return BatchManifest{}, errors.New("invalid evidence range")
+	}
+	return summarizeReplay(int(end-start+1), func(i int) (protocol.ReplayRecord, error) { return load(start + uint64(i)) }, domain, schedule) // #nosec G115 -- bounded range and nonnegative callback index.
 }
 
 func summarizeReplay(count int, inputs func(int) (protocol.ReplayRecord, error), domain protocol.BlockIDDomain, schedule ProfilesAt) (BatchManifest, error) {
@@ -158,7 +175,7 @@ func summarizeReplay(count int, inputs func(int) (protocol.ReplayRecord, error),
 	return m, nil
 }
 
-func (m BatchManifest) checkReplayCommitments(derived BatchManifest) error {
+func (m BatchManifest) CheckReplayCommitments(derived BatchManifest) error {
 	if derived.AuthListCommitment != m.AuthListCommitment || derived.NetworkInstanceID != m.NetworkInstanceID ||
 		derived.StartHeight != m.StartHeight || derived.EndHeight != m.EndHeight ||
 		derived.ParentBlockID != m.ParentBlockID || derived.LastBlockID != m.LastBlockID ||
@@ -168,8 +185,8 @@ func (m BatchManifest) checkReplayCommitments(derived BatchManifest) error {
 	return nil
 }
 
-func packManifest(m BatchManifest, segments []byte) (BatchManifest, []kzg4844.Blob, []common.Hash, error) {
-	stream, err := frameProvenSegments(segments)
+func packManifest(m BatchManifest, segments []byte, keys PublicKeyDictionary) (BatchManifest, []kzg4844.Blob, []common.Hash, error) {
+	stream, err := frameProvenSegments(segments, keys)
 	if err != nil {
 		return BatchManifest{}, nil, nil, err
 	}
@@ -253,10 +270,10 @@ func (m *BatchManifest) appendReplayRecord(r *protocol.ReplayRecord, height uint
 	if err != nil {
 		return err
 	}
-	if len(raw) > protocol.MaxRecordBytes {
-		return errors.New("replay inputs exceed record size limit")
+	recordHash, err := protocol.ReplayRecordHash(h.Height, raw)
+	if err != nil {
+		return err
 	}
-	recordHash := crypto.Keccak256Hash(recordDomain[:], binary.BigEndian.AppendUint64(nil, h.Height), binary.BigEndian.AppendUint32(nil, uint32(len(raw))), raw) // #nosec G115 -- MaxRecordBytes bounds the record length.
 	m.ReplayCommitment = crypto.Keccak256Hash(stepDomain[:], m.ReplayCommitment[:], recordHash[:])
 	m.LastBlockID = common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root), domain))
 	return nil
@@ -307,47 +324,54 @@ func (schedule ProfilesAt) verify(height uint64, open *protocol.Open) error {
 // RecoverBatch validates all carrier positions and the complete replay history before
 // returning any records. The caller authenticates the expected Manifest and parent.
 func RecoverBatch(m BatchManifest, blobs []kzg4844.Blob, domain protocol.BlockIDDomain, schedule ...ProfilesAt) ([]protocol.ReplayRecord, error) {
-	return recoverBatch(m, blobs, nil, domain, schedule)
+	records, _, err := RecoverBatchWithKeys(m, blobs, nil, domain, schedule...)
+	return records, err
 }
 
 // RecoverIndexedBatch verifies a detached Blob index and identifies which Blob
 // to replace when retrieved bytes disagree with the index.
 func RecoverIndexedBatch(m BatchManifest, blobs []kzg4844.Blob, expected []common.Hash, domain protocol.BlockIDDomain, schedule ...ProfilesAt) ([]protocol.ReplayRecord, error) {
-	if err := m.VerifyBlobHashes(expected); err != nil {
-		return nil, err
+	if expected == nil {
+		return nil, errors.New("missing detached blob index")
 	}
-	return recoverBatch(m, blobs, expected, domain, schedule)
+	records, _, err := RecoverBatchWithKeys(m, blobs, expected, domain, schedule...)
+	return records, err
 }
 
-func recoverBatch(m BatchManifest, blobs []kzg4844.Blob, expected []common.Hash, domain protocol.BlockIDDomain, schedule []ProfilesAt) ([]protocol.ReplayRecord, error) {
+func RecoverBatchWithKeys(m BatchManifest, blobs []kzg4844.Blob, expected []common.Hash, domain protocol.BlockIDDomain, schedule ...ProfilesAt) ([]protocol.ReplayRecord, PublicKeyDictionary, error) {
 	if m.DACodecVersion != DevelopmentCodecVersion || len(blobs) == 0 || len(blobs) != m.BlobCount() {
-		return nil, errors.New("invalid manifest extent or codec")
+		return nil, nil, errors.New("invalid manifest extent or codec")
+	}
+	if expected != nil {
+		if err := m.VerifyBlobHashes(expected); err != nil {
+			return nil, nil, err
+		}
 	}
 	hashes, err := blobHashes(blobs, expected)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if expected == nil {
 		if err := m.VerifyBlobHashes(hashes); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	stream, err := Unpack(blobs, int(m.EncodedLength)) // #nosec G115 -- BlobCount bounds the encoded length.
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	records, err := DecodeProvenReplay(stream)
+	records, keys, err := decodeProvenReplay(stream)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var profiles ProfilesAt
 	if len(schedule) > 0 {
 		profiles = schedule[0]
 	}
 	if err := m.VerifyReplayCommitments(records, domain, profiles); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return records, nil
+	return records, keys, nil
 }
 
 // ABIEncode is the canonical Manifest byte string in the first publication event.
@@ -355,7 +379,7 @@ func (m BatchManifest) ABIEncode() ([]byte, error) { return manifestArguments[1:
 
 // DecodeManifest opens the exact canonical BatchRegistered event preimage.
 func DecodeManifest(data []byte) (BatchManifest, error) {
-	if len(data) != batchManifestABIBytes {
+	if len(data) != ManifestABIBytes {
 		return BatchManifest{}, errors.New("invalid ABI batch manifest length")
 	}
 	values, err := manifestArguments[1:].Unpack(data)
@@ -363,4 +387,39 @@ func DecodeManifest(data []byte) (BatchManifest, error) {
 		return BatchManifest{}, err
 	}
 	return *abi.ConvertType(values[0], new(BatchManifest)).(*BatchManifest), nil
+}
+
+// InstalledSignatureJournal derives a standalone journal over a locally
+// authenticated range. Both endpoints are checked against the same installed view.
+func InstalledSignatureJournal(ctx context.Context, start, end uint64, signatureProfile common.Hash, domain protocol.BlockIDDomain, schedule ProfilesAt, records interface {
+	Head() protocol.Head
+	BlockIDAt(uint64) (common.Hash, error)
+	InstalledReplay(uint64) (protocol.ReplayRecord, error)
+}) (protocol.SignaturePublicValues, error) {
+	var journal protocol.SignaturePublicValues
+	if start == 0 || end < start || end > records.Head().H || end-start >= math.MaxInt || signatureProfile == (common.Hash{}) || schedule == nil {
+		return journal, errors.New("invalid installed signature range or profile")
+	}
+	parent, err := records.BlockIDAt(start - 1)
+	if err != nil {
+		return journal, err
+	}
+	last, err := records.BlockIDAt(end)
+	if err != nil {
+		return journal, err
+	}
+	manifest, err := summarizeReplay(int(end-start+1), func(i int) (protocol.ReplayRecord, error) { // #nosec G115 -- checked above
+		if err := ctx.Err(); err != nil {
+			return protocol.ReplayRecord{}, err
+		}
+		return records.InstalledReplay(start + uint64(i)) // #nosec G115 -- index is nonnegative and bounded by end-start
+	}, domain, schedule)
+	if err != nil {
+		return journal, err
+	}
+	if start != manifest.StartHeight || end != manifest.EndHeight || parent != manifest.ParentBlockID || last != manifest.LastBlockID {
+		return journal, errors.New("journal differs from installed history")
+	}
+	source, _ := schedule(start)
+	return protocol.SignaturePublicValues{NetworkInstanceID: manifest.NetworkInstanceID, SourceProfileID: source, SignatureProfileID: signatureProfile, StartHeight: start, EndHeight: end, ParentBlockID: parent, LastBlockID: last, AuthListCommitment: manifest.AuthListCommitment}, nil
 }

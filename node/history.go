@@ -3,7 +3,6 @@ package node
 import (
 	"bytes"
 	"errors"
-	"reflect"
 
 	"github.com/ethereum/go-ethereum/common"
 
@@ -34,14 +33,81 @@ func (n *Node) checkInstalledRecord(raw []byte, r *protocol.Record) error {
 
 // A node may have imported history while its signer was offline. Before opening
 // the next auction, reconcile newly installed heights with this signer's journal.
-func (n *Node) checkSigningHistory(s *rolesigner.Signer) error {
+func (n *Node) CheckSigningHistory(s *rolesigner.Signer) error {
 	if n.base != nil {
 		return errors.New("snapshot Full node cannot resume signing")
 	}
-	return s.CheckHistory(n.head, func(h uint64) (common.Hash, error) {
-		raw, err := n.cl.Get(storage.CommitKey(h))
-		return common.BytesToHash(raw), err
-	}, n.Records().InstalledRecord)
+	return s.CheckHistory(n.head, n.Records().BlockIDAt, n.signingReplay, n.verifySigningRetirement)
+}
+
+func (n *Node) signingReplay(h uint64) (protocol.ReplayRecord, error) {
+	var r protocol.ReplayRecord
+	data, err := n.Records().InstalledRecord(h)
+	if err == nil {
+		signed, err := protocol.DecodeRecord(data)
+		if err != nil {
+			return r, err
+		}
+		return signed.ReplayInputs()
+	}
+	if !errors.Is(err, storage.ErrSignedRecordUnavailable) {
+		return r, err
+	}
+	raw, err := n.cl.Get(storage.ReplayKey(h))
+	if err != nil {
+		return r, err
+	}
+	digest, err := protocol.ReplayRecordHash(h, raw)
+	if err != nil {
+		return r, err
+	}
+	for _, final := range []bool{true, false} {
+		key := storage.SignatureReplayKey(h)
+		if final {
+			key = storage.FinalizedReplayKey(h)
+		}
+		has, err := n.cl.Has(key)
+		if err != nil {
+			return r, err
+		}
+		if !has {
+			continue
+		}
+		ref, err := n.cl.Get(key)
+		if err != nil {
+			return r, err
+		}
+		if len(ref) != 2*common.HashLength || !bytes.Equal(ref[common.HashLength:], digest[:]) {
+			return r, errors.New("invalid signer replay identity")
+		}
+		if err := n.checkRetainedRange(h, common.Hash(ref[:common.HashLength]), final); err != nil {
+			return r, err
+		}
+		err = protocol.UnmarshalSSZ(&r, raw)
+		return r, err
+	}
+	return r, errors.New("missing authenticated online history for signer")
+}
+
+func (n *Node) verifySigningRetirement(a rolesigner.SigningRetirement) error {
+	if n.halted || a.NetworkInstanceID != n.profile.Instance || a.Through > n.head.H {
+		return errors.New("signer retirement outside installed history")
+	}
+	installed, err := n.Records().InstalledHeadAt(a.Through)
+	if err != nil || installed.BlockID != a.LastBlockID {
+		return errors.Join(err, errors.New("signer retirement block mismatch"))
+	}
+	for _, f := range n.FinalizedCandidates(a.Through - 1) {
+		if f.ID != a.AcceptedID || !sameSettlementHead(installed, f.Head) || f.RegisteredID == (common.Hash{}) || f.Outbox == nil {
+			continue
+		}
+		outbox, err := n.InstalledOutbox(installed)
+		if err != nil || outbox != *f.Outbox {
+			return errors.Join(err, errors.New("signer retirement Outbox mismatch"))
+		}
+		return n.checkRetainedRange(a.Through, a.AcceptedID, true)
+	}
+	return errors.New("signer retirement awaits matching authenticated finalized history")
 }
 
 func (n *Node) checkConflict(known, incoming []byte, r *protocol.Record) error {
@@ -106,7 +172,11 @@ func (n *History) verifyRecordRepresentation(prior *protocol.ReplayRecord, r *pr
 	if err != nil {
 		return err
 	}
-	if !reflect.DeepEqual(*prior, b) {
+	equal, err := prior.EqualInputs(&b)
+	if err != nil {
+		return err
+	}
+	if !equal {
 		return errors.New("record differs from installed or pending history")
 	}
 	// The canonical objects and responsibilities are identical. Independently
@@ -115,14 +185,9 @@ func (n *History) verifyRecordRepresentation(prior *protocol.ReplayRecord, r *pr
 	if err != nil {
 		return err
 	}
-	parent, err := n.NativeAtHead(prior.Open.Parent)
-	if err != nil {
-		return err
-	}
 	network := protocol.NetworkInstanceID(n.profile.Instance)
-	bidder := parent.Members[b.Winner.Bid.SequencerIndex].Key
-	if err := r.ValidateSignerKeys(network, bidder, parent.ValidatorKey); err != nil {
-		return err
+	if len(r.SignerKeys) != protocol.ArchiveSignerKeyCount {
+		return errors.New("incomplete signer public key openings")
 	}
 	sigs := r.RawSignatures()
 	if len(sigs) != len(statements) {
@@ -132,11 +197,10 @@ func (n *History) verifyRecordRepresentation(prior *protocol.ReplayRecord, r *pr
 	policy := protocol.SignaturePolicyFor(profile)
 	for i, statement := range statements {
 		key := r.SignerKeys[1]
-		ref := parent.ValidatorKey
 		if statement.Purpose == protocol.BidSigning {
-			key, ref = r.SignerKeys[0], bidder
+			key = r.SignerKeys[0]
 		}
-		if statement.Profile != profile || ref.KeyID != statement.KeyID {
+		if statement.Profile != profile || key.ID(network) != statement.KeyID {
 			return errors.New("authentication statement differs from historical role")
 		}
 		if err := policy.VerifyDigest(statement.Digest, sigs[i], key); err != nil {
@@ -185,16 +249,29 @@ func (n *Node) headerConflict(prior protocol.ResultHeader, incoming protocol.Sig
 	if err != nil {
 		return false, err
 	}
-	native, err := n.NativeAtHead(parent)
-	if err != nil {
-		return false, err
-	}
-	profile, _ := n.image.ProfilesAt(prior.Height)
 	network := protocol.NetworkInstanceID(n.profile.Instance)
-	if opening != nil && opening.Record(network) == native.ValidatorKey {
+	profile, _ := n.image.ProfilesAt(prior.Height)
+	var validator protocol.KeyRecord
+	if n.base != nil && parent.H < n.base.Head.H {
+		installed, err := n.signingReplay(prior.Height)
+		if err != nil {
+			return false, err
+		}
+		if installed.Header != prior {
+			return false, errors.New("historical header differs from authenticated replay")
+		}
+		validator = protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, KeyID: installed.Open.ValidatorKeyID}
+	} else {
+		native, err := n.NativeAtHead(parent)
+		if err != nil {
+			return false, err
+		}
+		validator = native.ValidatorKey
+	}
+	if opening != nil && opening.Record(network) == validator {
 		return consensus.HeaderConflict(prior, incoming, *opening, profile)
 	}
-	key, err := native.ValidatorKey.Resolve(network, n.PublicKey)
+	key, err := validator.Resolve(network, n.PublicKey)
 	if err != nil {
 		return false, err
 	}

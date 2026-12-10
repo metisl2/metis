@@ -1,7 +1,6 @@
 package l1sync
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -84,13 +83,27 @@ type publicationBlock struct {
 	Proxy, Implementation checkpoint.AccountOpening
 }
 
-func settlementABI() (abi.ABI, error) {
-	artifact, err := jsonfile.Read[struct{ ABI json.RawMessage }]("contracts/out/L1Settlement.sol/L1Settlement.json")
+// The publication verifier also runs in installed binaries without Foundry artifacts.
+var rangeAcceptedEvent = func() abi.Event {
+	anchor, err := abi.NewType("tuple", "", []abi.ArgumentMarshaling{
+		{Name: "consensusHeight", Type: "uint64"}, {Name: "consensusBlockID", Type: "bytes32"},
+		{Name: "consensusStateRoot", Type: "bytes32"}, {Name: "executionHeight", Type: "uint64"},
+		{Name: "executionBlockHash", Type: "bytes32"}, {Name: "executionStateRoot", Type: "bytes32"},
+		{Name: "outbox", Type: "tuple", Components: []abi.ArgumentMarshaling{
+			{Name: "present", Type: "bool"}, {Name: "identity", Type: "bytes32"},
+			{Name: "root", Type: "bytes32"}, {Name: "count", Type: "uint64"},
+		}},
+	})
 	if err != nil {
-		return abi.ABI{}, err
+		panic(err)
 	}
-	return abi.JSON(bytes.NewReader(artifact.ABI))
-}
+	args := abiArgs("uint64", "uint64", "bytes32", "bytes32")
+	args[0].Name, args[1].Name = "start", "end"
+	args[2].Name, args[2].Indexed = "accepted", true
+	args[3].Name, args[3].Indexed = "batch", true
+	args = append(args, abi.Argument{Name: "parent", Type: anchor}, abi.Argument{Name: "post", Type: anchor})
+	return abi.NewEvent("RangeAccepted", "RangeAccepted", false, args)
+}()
 
 func acceptedRange(event abi.Event, log types.Log) (start, end uint64, parent, post publicationAnchor, err error) {
 	if len(log.Topics) != 3 || log.Topics[0] != event.ID {
@@ -182,11 +195,7 @@ func CollectPublications(ctx context.Context, image *genesis.Image, routeFile, r
 	if err != nil {
 		return err
 	}
-	contract, err := settlementABI()
-	if err != nil {
-		return err
-	}
-	index.Ranges, err = collectPublicationRanges(ctx, el, contract.Events["RangeAccepted"], r, final.Number, target.H)
+	index.Ranges, err = collectPublicationRanges(ctx, el, rangeAcceptedEvent, r, final.Number, target.H)
 	if err != nil {
 		return err
 	}
@@ -431,6 +440,16 @@ func (reader l1LogReader) archiveBlock(ctx context.Context, r route, work string
 }
 
 func VerifyPublications(ctx context.Context, image *genesis.Image, routeFile, dir string, through uint64, id common.Hash) ([]BatchPublication, error) {
+	return verifyPublishedHistory(ctx, image, routeFile, dir, through, id, true)
+}
+
+// VerifyPublicationPrefix authenticates a retained publication index that may
+// extend past the requested finalized endpoint.
+func VerifyPublicationPrefix(ctx context.Context, image *genesis.Image, routeFile, dir string, through uint64, id common.Hash) ([]BatchPublication, error) {
+	return verifyPublishedHistory(ctx, image, routeFile, dir, through, id, false)
+}
+
+func verifyPublishedHistory(ctx context.Context, image *genesis.Image, routeFile, dir string, through uint64, id common.Hash, exactEnd bool) ([]BatchPublication, error) {
 	r, err := readRoute(routeFile, image)
 	if err != nil {
 		return nil, err
@@ -443,25 +462,24 @@ func VerifyPublications(ctx context.Context, image *genesis.Image, routeFile, di
 	if err != nil {
 		return nil, err
 	}
-	if through == 0 || target.H != through || id != index.AcceptedID || final.Number < r.FromBlock {
+	if through == 0 || through > target.H || exactEnd && (target.H != through || id != index.AcceptedID) || final.Number < r.FromBlock {
 		return nil, errors.New("publication evidence authenticates a different target")
-	}
-	contract, err := settlementABI()
-	if err != nil {
-		return nil, err
 	}
 	carriers, err := verifyPublicationBlocks(ctx, r, dir, final, index.Ranges)
 	if err != nil {
 		return nil, err
 	}
-	batches, err := verifyPublicationRanges(image, contract.Events["RangeAccepted"], r, index.Ranges, carriers, target, id)
+	batches, err := verifyPublicationRanges(image, rangeAcceptedEvent, r, index.Ranges, carriers, target, index.AcceptedID)
 	if err != nil {
 		return nil, err
 	}
 	for i := range batches {
 		batches[i].finalized = true
+		if batches[i].Accepted.H == through && batches[i].ID == id {
+			return batches[:i+1], nil
+		}
 	}
-	return batches, nil
+	return nil, errors.New("requested AcceptedID absent from finalized publication history")
 }
 
 func verifyPublicationRanges(image *genesis.Image, event abi.Event, r route, ranges []publicationRange, carriers map[l1Event]publicationCarrier, target checkpoint.VerifiedAccepted, id common.Hash) ([]BatchPublication, error) {

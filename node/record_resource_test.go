@@ -33,6 +33,42 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
+func TestMaximumNormalRevealDictionary(t *testing.T) {
+	t.Parallel()
+	f := newRequestNodes(t, testgenesis.Approved(t))
+	var requests [][]byte
+	for i := range protocol.MaxKeyRevealsPerCandidate {
+		requests = append(requests, f.createSequencer(byte(10+i), 1))
+	}
+	f.normal(requests...)
+	reveals := f.creationReveals(1, len(requests))
+	f.withReveals(reveals)
+	domain := protocol.BlockIDDomain(f.n.profile.BlockDomain)
+	m, blobs, err := da.BuildBatch([][]byte{f.steps[len(f.steps)-1].Record}, domain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, dictionary, err := da.RecoverBatchWithKeys(m, blobs, nil, domain)
+	if err != nil || len(records) != 1 || len(dictionary) != 16 {
+		t.Fatalf("recovered %d records and %d keys: %v", len(records), len(dictionary), err)
+	}
+	dictionaryBytes := 4
+	for _, reveal := range reveals {
+		key := protocol.SigningKey{Algorithm: reveal.Algorithm, PublicKey: reveal.PublicKey}
+		id := key.ID(protocol.NetworkInstanceID(f.n.profile.Instance))
+		if !key.Equal(dictionary[id]) {
+			t.Fatalf("missing opening for request %d", reveal.Sequence)
+		}
+		dictionaryBytes += 38 + len(key.PublicKey)
+	}
+	// A single NONE segment also fits if the canonical record consumes its entire 2 MiB envelope.
+	framedRecord := 4 + protocol.MaxRecordBytes
+	worstCarrier := 4 + 22 + framedRecord + dictionaryBytes
+	if framedRecord > da.MaxSegmentBytes || worstCarrier > da.MaxBatchBytes || (worstCarrier+da.BlobCapacity-1)/da.BlobCapacity > da.MaxBatchBlobs {
+		t.Fatal("maximum record and all distinct reveal keys exceed carrier capacity")
+	}
+}
+
 func TestMaximumEvidenceRecord(t *testing.T) {
 	t.Parallel()
 
@@ -150,6 +186,11 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 	stream := binary.LittleEndian.AppendUint32(nil, uint32(len(joined)+len(body)))
 	stream = append(stream, joined...)
 	stream = append(stream, body...)
+	original, err := da.Unpack(carriers, int(manifest.EncodedLength))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream = append(stream, original[4+binary.LittleEndian.Uint32(original):]...)
 	repacked, err := da.Pack(stream)
 	if err != nil {
 		t.Fatal(err)
@@ -624,7 +665,11 @@ func TestNormalDuringSettlementBacklog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for ext, data := range map[string][]byte{".ssz": b.Record, ".witness.rlp": b.Witness} {
+	header, err := rlp.EncodeToBytes(n.CurrentHeader())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for ext, data := range map[string][]byte{".ssz": b.Record, ".witness.rlp": b.Witness, ".header.rlp": header} {
 		if err := os.WriteFile(filepath.Join(work, "history", strconv.FormatUint(n.Head().H, 10)+ext), data, 0600); err != nil {
 			t.Fatal(err)
 		}

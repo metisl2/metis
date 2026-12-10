@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"reflect"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
@@ -189,6 +188,14 @@ func replayDA(ctx context.Context, out io.Writer, image *genesis.Image, dir, his
 		through = head.H
 	}
 	head := n.Head()
+	missing, err := n.History().MissingReplayPublicKeys()
+	if err != nil {
+		return err
+	}
+	if len(missing) != 0 {
+		result.Gap = &replayGap{head.H, last.Accepted.BatchID, nil, fmt.Sprintf("missing registered public key %s", missing[0].KeyID)}
+		return result.Gap
+	}
 	if len(batches) != 0 || snapshot != "" {
 		if err = stage.publish(); err != nil && !stage.published {
 			return err
@@ -251,13 +258,18 @@ func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, h
 		}
 		blobs[i] = blob
 	}
-	records, err := da.RecoverBatch(m, blobs, protocol.BlockIDDomain(image.ConsensusProfile().BlockDomain), image.ProfilesAt)
+	records, keys, err := da.RecoverBatchWithKeys(m, blobs, nil, protocol.BlockIDDomain(image.ConsensusProfile().BlockDomain), image.ProfilesAt)
 	if err != nil {
 		return bad(m.StartHeight, nil, err)
 	}
 	parent, err := n.Records().BlockIDAt(m.StartHeight - 1)
 	if err != nil || parent != m.ParentBlockID {
 		return bad(m.StartHeight, nil, errors.Join(err, errors.New("accepted publication differs from the installed parent")))
+	}
+	for id, key := range keys {
+		if err := n.History().RetainPublicKey(protocol.KeyRecord{Algorithm: key.Algorithm, KeyID: id}, key.PublicKey); err != nil {
+			return bad(m.StartHeight, nil, err)
+		}
 	}
 	for i := range records {
 		h := m.StartHeight + uint64(i)
@@ -279,7 +291,11 @@ func applyReplayInput(ctx context.Context, n *metisnode.Node, history string, he
 		if err != nil {
 			return err
 		}
-		if !reflect.DeepEqual(installed, *input) {
+		equal, err := installed.EqualInputs(input)
+		if err != nil {
+			return err
+		}
+		if !equal {
 			return errors.New("installed record differs from accepted replay inputs")
 		}
 		return nil

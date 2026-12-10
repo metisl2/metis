@@ -163,6 +163,14 @@ func (n *History) SnapshotHead() (protocol.Head, bool) {
 	return n.historyBase.Head, true
 }
 
+// ImportedSnapshotTrust identifies the original history baseline even after later state rotations.
+func (n *History) ImportedSnapshotTrust() (chainsnapshot.Trust, bool) {
+	if n.historyBase == nil {
+		return chainsnapshot.Trust{}, false
+	}
+	return n.historyBase.Trust, true
+}
+
 func (n *History) EarliestExecutionState() uint64 {
 	if n.base != nil {
 		return n.base.Head.E

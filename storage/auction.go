@@ -9,8 +9,13 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
+const bidReceiptPrefix = "bids/"
+const proposalWorkPrefix = "bid-work/"
+
+const attemptPrefix = "attempt/"
+
 func attemptKey(height uint64) []byte {
-	return binary.BigEndian.AppendUint64([]byte("attempt/"), height)
+	return binary.BigEndian.AppendUint64([]byte(attemptPrefix), height)
 }
 
 func ActiveAttempt(db ethdb.KeyValueReader, height, initial uint64) (uint64, error) {
@@ -49,7 +54,7 @@ func AdvanceAttempt(db ethdb.KeyValueStore, height, next uint64, discardUnsigned
 }
 
 func bidPrefix(height, attempt uint64) []byte {
-	prefix := binary.BigEndian.AppendUint64([]byte("bids/"), height)
+	prefix := binary.BigEndian.AppendUint64([]byte(bidReceiptPrefix), height)
 	return binary.BigEndian.AppendUint64(prefix, attempt)
 }
 
@@ -86,7 +91,7 @@ func BidReceipts(db ethdb.Iteratee, height, attempt uint64) ([]BidReceipt, error
 }
 
 func proposalCountKey(height, attempt, index uint64) []byte {
-	key := binary.BigEndian.AppendUint64([]byte("bid-work/"), height)
+	key := binary.BigEndian.AppendUint64([]byte(proposalWorkPrefix), height)
 	key = binary.BigEndian.AppendUint64(key, attempt)
 	return binary.BigEndian.AppendUint64(key, index)
 }
@@ -104,4 +109,33 @@ func ProposalCount(db ethdb.KeyValueReader, height, attempt, index uint64) (uint
 
 func StoreProposalCount(db ethdb.KeyValueStore, height, attempt, index, used uint64) error {
 	return putSynced(db, proposalCountKey(height, attempt, index), binary.BigEndian.AppendUint64(nil, used))
+}
+
+// Receipts in a closed earlier attempt and losing revisions of a current bid
+// create no obligation to deliver the winning candidate.
+func stageAuctionReceipts(db ethdb.KeyValueStore, batch ethdb.Batch, r *protocol.ReplayRecord) error {
+	prefix := binary.BigEndian.AppendUint64([]byte(bidReceiptPrefix), r.Open.Height)
+	return visitRetiredRows(db, batch, prefix, func(k, v []byte) error {
+		suffix := k[len(prefix):]
+		if len(suffix) != 16 || len(v) < 8 {
+			return errors.New("invalid bid receipt")
+		}
+		attempt := binary.BigEndian.Uint64(suffix)
+		if attempt > r.Open.Attempt {
+			return errors.New("receipt from an unresolved attempt")
+		}
+		var bid protocol.SignedBid
+		if err := protocol.UnmarshalSSZ(&bid, v[8:]); err != nil {
+			return err
+		}
+		if attempt == r.Open.Attempt {
+			at := binary.LittleEndian.Uint64(v)
+			// Intake persists the packet before consensus validates its bid.
+			// A rejected packet creates no signing or delivery obligation.
+			if at < r.Open.OpenTime || at > r.Open.BidDeadline {
+				return errors.New("bid receipt differs from installed attempt")
+			}
+		}
+		return nil
+	})
 }

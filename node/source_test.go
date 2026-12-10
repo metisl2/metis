@@ -226,6 +226,11 @@ func TestFinalizedReplayRetainsSource(t *testing.T) {
 	if err := n.StageHistory(&src); err != nil {
 		t.Fatal(err)
 	}
+	changed := input
+	changed.Body.SelectionRoot[0] ^= 1
+	if err := n.ApplyAcceptedReplay(t.Context(), &changed); err == nil || n.Head().H != 0 {
+		t.Fatalf("installed replay with mismatched Selection commitment: %v", err)
+	}
 	if err := n.ApplyAcceptedReplay(t.Context(), &input); err != nil {
 		t.Fatal(err)
 	}
@@ -612,7 +617,7 @@ func checkPublicationFees(t *testing.T, n *Node, signer *rolesigner.Signer, pare
 		t.Fatalf("estimate after UPDATE: open %+v, price %d, want %+v, %d (%v)", open, estimate.DAGasPrice, want, n.daPrice(), err)
 	}
 	// A warm estimate uses the already opened source and projection.
-	key := storage.RecordKey(n.head.H)
+	key := storage.ReplayKey(n.head.H)
 	record, err := n.cl.Get(key)
 	if err != nil {
 		t.Fatal(err)

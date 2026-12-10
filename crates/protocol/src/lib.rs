@@ -1,5 +1,6 @@
 //! Native Metis protocol types and height transitions.
 
+pub mod proof_artifact;
 mod signature;
 pub mod signature_batch;
 
@@ -98,3 +99,5 @@ pub fn consensus_key_id(network: [u8; 32], algorithm: u16, key: &[u8]) -> [u8; 3
     )
     .0
 }
+
+pub use signature::public_key_size;

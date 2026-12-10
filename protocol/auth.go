@@ -1,9 +1,11 @@
 package protocol
 
 import (
+	"encoding/binary"
 	"errors"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
 )
 
 // BaseReplaySignatureCount covers the winning Bid and Result.
@@ -20,6 +22,22 @@ func (r *Record) ValidateSignerKeys(network NetworkInstanceID, bidder, validator
 		return errors.New("public key differs from authenticated role")
 	}
 	return nil
+}
+
+var replayRecordDomain = crypto.Keccak256Hash([]byte("METIS_REPLAY_RECORD_V1"))
+
+// ReplayRecordHash identifies the bounded canonical SSZ bytes at a height.
+func ReplayRecordHash(height uint64, raw []byte) (common.Hash, error) {
+	if len(raw) == 0 || len(raw) > MaxRecordBytes {
+		return common.Hash{}, errors.New("invalid replay record length")
+	}
+	return crypto.Keccak256Hash(replayRecordDomain[:], binary.BigEndian.AppendUint64(nil, height), binary.BigEndian.AppendUint32(nil, uint32(len(raw))), raw), nil // #nosec G115 -- bounded above.
+}
+
+type SignatureSidecar struct {
+	RecordHash         common.Hash
+	Signatures         []NativeSignature  `ssz-max:"3,65536"`
+	KeyRevealWitnesses []KeyRevealSidecar `ssz-max:"16"`
 }
 
 // AuthStatement is derived in source order from one canonical height.

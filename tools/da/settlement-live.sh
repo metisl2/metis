@@ -56,7 +56,6 @@ if [[ ${1:-} == capacity ]]; then
   node tools/da/accept-local.mjs "$work" tail gloas
   jq -e --slurpfile first "$work/gloas.accepted.json" --slurpfile head "$work/backlog-head.json" '.height==$head[0].H and .nonce==$first[0].nonce+1' "$work/tail.accepted.json" >/dev/null
   go run ./cmd/metis-replay files --network "$work/source" --datadir "$work/independent" --history "$work/history" --count "$(jq -er .H "$work/backlog-head.json")" --expected-head "$work/backlog-head.json"
-  METIS_CAPACITY_RUN="$PWD/$work" cargo test --locked -p metis-execution-stf --test normal capacity_batch
   accepted=$(jq -er .acceptedID "$work/tail.accepted.json")
   node tools/genesis/register-checkpoint.mjs "$work" consume-accepted "$accepted"
   jq -e .checkpoint "$work/window/accepted-$accepted.json" > "$work/window/settlement-gloas.json"
@@ -65,6 +64,8 @@ if [[ ${1:-} == capacity ]]; then
   jq -e --slurpfile head "$work/backlog-head.json" --arg id "$accepted" '
     .CommonHead==$head[0] and .TargetAcceptedID==$id and .Gap==null
   ' "$work/da-recovered.json" >/dev/null
+  node tools/da/pack-settlement-fixture.mjs "$work" capacity
+  METIS_CAPACITY_RUN="$PWD/$work" cargo test --locked -p metis-execution-stf --test normal capacity_batch
 
   exit
 fi

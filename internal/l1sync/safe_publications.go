@@ -65,11 +65,7 @@ func WithSafePublications(ctx context.Context, image *genesis.Image, routeFile, 
 	if acceptedID != id {
 		return common.Hash{}, errors.New("common Safe view authenticates a different AcceptedID")
 	}
-	contract, err := settlementABI()
-	if err != nil {
-		return common.Hash{}, err
-	}
-	event := contract.Events["RangeAccepted"]
+	event := rangeAcceptedEvent
 	ranges, err := collectPublicationRanges(ctx, right, event, r, at.Number, through)
 	if err != nil {
 		return common.Hash{}, err

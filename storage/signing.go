@@ -12,11 +12,31 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
+var ErrConflictingSigningIntent = errors.New("conflicting durable signing intent")
+
 const (
 	intentSuffix    byte = 0
 	signatureSuffix byte = 1
 	unsignedSuffix  byte = 2
 )
+
+const signingParentPrefix = "signing-parent/"
+
+func signingParentKey(height uint64) []byte {
+	return binary.BigEndian.AppendUint64([]byte(signingParentPrefix), height)
+}
+
+// CheckSigningParent compares the parent shared by all locally reserved duties at this height.
+func CheckSigningParent(db ethdb.KeyValueReader, height uint64, parent common.Hash) error {
+	raw, err := readOptional(db, signingParentKey(height))
+	if err != nil {
+		return err
+	}
+	if raw != nil && !bytes.Equal(raw, parent[:]) {
+		return ErrConflictingSigningIntent
+	}
+	return nil
+}
 
 type SigningSlot struct{ key []byte }
 
@@ -46,7 +66,11 @@ func (s SigningSlot) ForgetUnsigned(db ethdb.KeyValueStore) error {
 	return db.SyncKeyValue()
 }
 
-func (s SigningSlot) Reserve(db ethdb.KeyValueStore, requestID common.Hash, body, materials []byte, recordUnsigned bool) (bool, error) {
+func (s SigningSlot) Reserve(db ethdb.KeyValueStore, parent, requestID common.Hash, body, materials []byte, recordUnsigned bool) (bool, error) {
+	height := binary.BigEndian.Uint64(s.key[1:])
+	if err := CheckSigningParent(db, height, parent); err != nil {
+		return false, err
+	}
 	intent := binary.LittleEndian.AppendUint64(requestID.Bytes(), uint64(len(body)))
 	intent = append(intent, body...)
 
@@ -57,16 +81,18 @@ func (s SigningSlot) Reserve(db ethdb.KeyValueStore, requestID common.Hash, body
 	}
 	if prior == nil {
 		value := append(intent, materials...)
-		if !recordUnsigned {
-			return true, putSynced(db, key, value)
-		}
 		b := db.NewBatch()
 		defer b.Close()
 		if err := b.Put(key, value); err != nil {
 			return false, err
 		}
-		if err := b.Put(s.unsignedKey(), []byte{}); err != nil {
+		if err := b.Put(signingParentKey(height), parent[:]); err != nil {
 			return false, err
+		}
+		if recordUnsigned {
+			if err := b.Put(s.unsignedKey(), []byte{}); err != nil {
+				return false, err
+			}
 		}
 		if err := b.Write(); err != nil {
 			return false, err
@@ -76,7 +102,7 @@ func (s SigningSlot) Reserve(db ethdb.KeyValueStore, requestID common.Hash, body
 	// The fixed request ID, length and signing preimage identify the obligation.
 	// Keep the first recovery material, including its original signature sidecars.
 	if !bytes.HasPrefix(prior, intent) {
-		return false, errors.New("conflicting durable signing intent")
+		return false, ErrConflictingSigningIntent
 	}
 	return false, db.SyncKeyValue()
 }
@@ -172,4 +198,148 @@ func (s SigningSlot) CompleteRemoteSigning(db ethdb.KeyValueStore, sig protocol.
 		return err
 	}
 	return db.SyncKeyValue()
+}
+
+// HasSigningResponsibility checks local duties that a historical proof cannot
+// resolve. Retained bid receipts and delivery decisions also bind the signer.
+func HasSigningResponsibility(db ethdb.KeyValueStore, height uint64) (bool, error) {
+	prefixes := [][]byte{signingParentKey(height), attemptKey(height), preparedKey(height), authorizationPrefix(height), deliveryPrefix(height), binary.BigEndian.AppendUint64([]byte(bidReceiptPrefix), height), binary.BigEndian.AppendUint64([]byte(proposalWorkPrefix), height)}
+	for _, p := range []string{circuitStartPrefix, circuitJudgmentPrefix, circuitTransmissionPrefix} {
+		prefixes = append(prefixes, append([]byte(p), deliveryPrefix(height)...))
+	}
+	for purpose := protocol.OpenSigning; purpose <= protocol.NoticeSigning; purpose++ {
+		prefixes = append(prefixes, NewSigningSlot(purpose, height).key)
+	}
+	for _, prefix := range prefixes {
+		it := db.NewIterator(prefix, nil)
+		found := it.Next()
+		err := it.Error()
+		it.Release()
+		if found || err != nil {
+			return found, err
+		}
+	}
+	return false, nil
+}
+
+// StageRetiredDuties enumerates every height-scoped namespace in this journal.
+// The caller reconciles intent scopes and delivery authorizations before committing.
+func StageRetiredDuties(db ethdb.KeyValueStore, batch ethdb.Batch, r *protocol.ReplayRecord, check func(protocol.SigningPurpose, []uint64, []byte, common.Hash) error, authorization func(*protocol.DeliveryAuthorization) error) error {
+	h := r.Header.Height
+	if err := CheckSigningParent(db, h, r.Header.ParentID); err != nil {
+		return err
+	}
+	for purpose := protocol.OpenSigning; purpose <= protocol.NoticeSigning; purpose++ {
+		prefix := NewSigningSlot(purpose, h).key
+		err := visitRetiredRows(db, batch, prefix, func(k, v []byte) error {
+			return checkRetiredSlot(db, purpose, k[len(prefix):], k, v, check)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	if err := visitRetiredRows(db, batch, authorizationPrefix(h), func(_, v []byte) error {
+		var a protocol.DeliveryAuthorization
+		if err := protocol.UnmarshalSSZ(&a, v); err != nil {
+			return err
+		}
+		return authorization(&a)
+	}); err != nil {
+		return err
+	}
+	if err := stageAuctionReceipts(db, batch, r); err != nil {
+		return err
+	}
+	if err := stageCircuitDuties(db, batch, r); err != nil {
+		return err
+	}
+	for _, prefix := range [][]byte{signingParentKey(h), attemptKey(h), preparedKey(h), deliveryPrefix(h), binary.BigEndian.AppendUint64([]byte(proposalWorkPrefix), h)} {
+		if err := visitRetiredRows(db, batch, prefix, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func visitRetiredRows(db ethdb.Iteratee, batch ethdb.Batch, prefix []byte, check func([]byte, []byte) error) error {
+	it := db.NewIterator(prefix, nil)
+	defer it.Release()
+	for it.Next() {
+		if check != nil {
+			if err := check(it.Key(), it.Value()); err != nil {
+				return err
+			}
+		}
+		if batch != nil {
+			if err := batch.Delete(it.Key()); err != nil {
+				return err
+			}
+		}
+	}
+	return it.Error()
+}
+
+// CheckJournalTip rejects a CL rollback that would strand a later duty in the
+// original exclusive journal. The next auction may already have durable rows.
+func CheckJournalTip(db ethdb.KeyValueStore, head uint64) error {
+	if head < ^uint64(0) {
+		bound, err := db.Has(signingParentKey(head + 1))
+		if err != nil {
+			return err
+		}
+		if !bound {
+			active, err := HasSigningResponsibility(db, head+1)
+			if err != nil {
+				return err
+			}
+			if active {
+				return errors.New("next-height signing duties lack their parent binding")
+			}
+		}
+	}
+	if head >= ^uint64(0)-1 {
+		return nil
+	}
+	prefixes := [][]byte{[]byte(signingParentPrefix), []byte(attemptPrefix), []byte(preparedPrefix), []byte(receivedPrefix), []byte(authorizationNamespace), []byte(bidReceiptPrefix), []byte(proposalWorkPrefix)}
+	for _, p := range []string{circuitStartPrefix, circuitJudgmentPrefix, circuitTransmissionPrefix} {
+		prefixes = append(prefixes, []byte(p+receivedPrefix))
+	}
+	for purpose := protocol.OpenSigning; purpose <= protocol.NoticeSigning; purpose++ {
+		prefixes = append(prefixes, []byte{byte(purpose)})
+	}
+	for _, p := range prefixes {
+		it := db.NewIterator(p, binary.BigEndian.AppendUint64(nil, head+2))
+		bad := it.Next()
+		err := it.Error()
+		it.Release()
+		if bad || err != nil {
+			return errors.Join(err, errors.New("installed history behind active signing journal"))
+		}
+	}
+	return nil
+}
+
+func checkRetiredSlot(db ethdb.KeyValueStore, purpose protocol.SigningPurpose, suffix, k, v []byte, check func(protocol.SigningPurpose, []uint64, []byte, common.Hash) error) error {
+	if len(suffix)%8 != 1 {
+		return errors.New("malformed signing slot")
+	}
+	slot := SigningSlot{k[:len(k)-1]}
+	if suffix[len(suffix)-1] != intentSuffix {
+		if suffix[len(suffix)-1] != signatureSuffix && suffix[len(suffix)-1] != unsignedSuffix {
+			return errors.New("unknown journal slot row")
+		}
+		exists, err := db.Has(slot.intentKey())
+		if err != nil || !exists {
+			return errors.Join(err, errors.New("orphaned signing response"))
+		}
+		return nil
+	}
+	scope := make([]uint64, len(suffix)/8)
+	for i := range scope {
+		scope[i] = binary.BigEndian.Uint64(suffix[8*i:])
+	}
+	body, _, err := slot.ReadIntent(db)
+	if err != nil {
+		return err
+	}
+	return check(purpose, scope, body, common.Hash(v[:common.HashLength]))
 }

@@ -118,10 +118,10 @@ type HistoryHead interface {
 
 // SyncHistory reconciles a fetched status with local history. A publisher can
 // supply signed publications when the peer is behind.
-func (h *Host) SyncHistory(ctx context.Context, id peer.ID, remote protocol.Head, history HistoryHead, install func(context.Context, storage.ReplayBundle) error, publication func(uint64, uint64) (ReplayPublication, error)) error {
+func (h *Host) SyncHistory(ctx context.Context, id peer.ID, remote protocol.Head, history HistoryHead, tryRange func(uint64) (bool, error), install func(context.Context, storage.ReplayBundle) error, publication func(uint64, uint64) (ReplayPublication, error)) error {
 	local := history.Head()
 	if remote.H > local.H {
-		return h.pullHistory(ctx, id, remote, history.Head, install)
+		return h.pullHistory(ctx, id, remote, history, tryRange, install)
 	}
 	blockID, err := history.BlockIDAt(remote.H)
 	if err != nil {

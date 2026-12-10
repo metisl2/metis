@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -24,19 +25,18 @@ func NewPublicKeyStore(db ethdb.KeyValueStore, network protocol.NetworkInstanceI
 }
 
 func (s PublicKeyStore) Get(algorithm uint16, id protocol.Hash) ([]byte, error) {
-	key := s.key(id)
-	found, err := s.db.Has(key)
+	return readPublicKey(s.db, s.network, algorithm, id)
+}
+
+func readPublicKey(db ethdb.KeyValueReader, network protocol.NetworkInstanceID, algorithm uint16, id protocol.Hash) ([]byte, error) {
+	raw, err := readOptional(db, publicKeyKey(network, id))
 	if err != nil {
-		return nil, errors.Join(ErrPublicKeyUnavailable, err)
+		return nil, err
 	}
-	if !found {
+	if raw == nil {
 		return nil, ErrPublicKeyUnavailable
 	}
-	raw, err := s.db.Get(key)
-	if err != nil {
-		return nil, errors.Join(ErrPublicKeyUnavailable, err)
-	}
-	if err := protocol.ValidatePublicKeyPreimage(s.network, algorithm, id, raw); err != nil {
+	if err := protocol.ValidatePublicKeyPreimage(network, algorithm, id, raw); err != nil {
 		return nil, errors.Join(ErrPublicKeyUnavailable, err)
 	}
 	return raw, nil
@@ -48,18 +48,20 @@ func (s PublicKeyStore) Put(algorithm uint16, id protocol.Hash, raw []byte) erro
 	}
 	// The input is already authenticated by its content address. A valid
 	// replacement repairs an unreadable or corrupt copy at the same address.
-	if err := s.db.Put(s.key(id), raw); err != nil {
+	if err := s.db.Put(publicKeyKey(s.network, id), raw); err != nil {
 		return fmt.Errorf("store public key: %w", err)
 	}
 	return s.db.SyncKeyValue()
 }
 
-func (s PublicKeyStore) key(id protocol.Hash) []byte {
-	return append(append([]byte("public-key/"), s.network[:]...), id[:]...)
+func publicKeyKey(network protocol.NetworkInstanceID, id protocol.Hash) []byte {
+	return append(append([]byte("public-key/"), network[:]...), id[:]...)
 }
 
+const keyRevealPoPPrefix = "key-reveal-pop/"
+
 func keyRevealPoPKey(network protocol.NetworkInstanceID, ref protocol.KeyRevealCommitment) []byte {
-	key := append([]byte("key-reveal-pop/"), network[:]...)
+	key := append([]byte(keyRevealPoPPrefix), network[:]...)
 	key = binary.LittleEndian.AppendUint64(key, ref.Sequence)
 	key = binary.LittleEndian.AppendUint16(key, ref.Algorithm)
 	key = append(key, ref.KeyID[:]...)
@@ -72,7 +74,7 @@ func ArchiveKeyRevealPoP(rows ethdb.KeyValueWriter, network protocol.NetworkInst
 
 func ReadArchivedKeyRevealPoP(db ethdb.KeyValueReader, network protocol.NetworkInstanceID, ref protocol.KeyRevealCommitment, head uint64) ([]byte, error) {
 	const heightBytes = 8
-	raw, err := db.Get(keyRevealPoPKey(network, ref))
+	raw, err := readOptional(db, keyRevealPoPKey(network, ref))
 	if err != nil {
 		return nil, err
 	}
@@ -89,4 +91,32 @@ func ReadArchivedKeyRevealPoP(db ethdb.KeyValueReader, network protocol.NetworkI
 		return nil, protocol.ErrKeyRevealUnavailable
 	}
 	return proof, nil
+}
+
+// ReleaseKeyRevealPoP removes only the last committed use of this exact opening.
+func ReleaseKeyRevealPoP(db ethdb.KeyValueReader, rows ethdb.KeyValueWriter, network protocol.NetworkInstanceID, ref protocol.KeyRevealCommitment, height uint64) (uint64, error) {
+	key := keyRevealPoPKey(network, ref)
+	raw, err := readOptional(db, key)
+	if err != nil || raw == nil {
+		return 0, err
+	}
+	if len(raw) < 8 {
+		return 0, errors.New("corrupt archived PoP")
+	}
+	if binary.LittleEndian.Uint64(raw) != height {
+		return 0, nil
+	}
+	return uint64(len(raw)), rows.Delete(key)
+}
+
+func CompactKeyRevealPoPs(db ethdb.Compacter, network protocol.NetworkInstanceID) error {
+	prefix := append([]byte(keyRevealPoPPrefix), network[:]...)
+	end := bytes.Clone(prefix)
+	for i := len(end) - 1; i >= 0; i-- {
+		if end[i] != 255 {
+			end[i]++
+			return db.Compact(prefix, end[:i+1])
+		}
+	}
+	return errors.New("invalid PoP prefix")
 }

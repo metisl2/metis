@@ -24,8 +24,16 @@ const (
 type HistoryManifest struct {
 	Witness storage.WitnessIndex
 	Content ContentRef
-	Chunks  []common.Hash `ssz-max:"256"`
+	Chunks  []common.Hash `ssz-max:"257"`
 }
+
+func objectLimit(kind uint16) uint64 {
+	if kind == signatureArtifactType {
+		return signatureArtifactLimit
+	}
+	return historyLimit
+}
+
 type HistoryObject struct {
 	Manifest HistoryManifest
 	raw      []byte
@@ -39,7 +47,7 @@ func (h *Host) HistoryObject(raw []byte) (*HistoryObject, error) {
 	return h.historyObject(raw, replayBundleType)
 }
 func (h *Host) historyObject(raw []byte, kind uint16) (*HistoryObject, error) {
-	if len(raw) == 0 || len(raw) > historyLimit {
+	if len(raw) == 0 || uint64(len(raw)) > objectLimit(kind) {
 		return nil, errors.New("history object size outside limit")
 	}
 	m := HistoryManifest{Content: Content(h.instance, kind, bundleSSZ, raw)}
@@ -117,6 +125,21 @@ func (h *Host) fetchObject(ctx context.Context, from peer.ID, height, part uint6
 	data := make([]byte, 0, ref.Length)
 	for i := range m.Chunks {
 		chunk, err := h.fetchChunk(ctx, from, height, part, uint64(i), m)
+		if err != nil && kind == signatureArtifactType && ctx.Err() == nil {
+			for _, alternate := range h.Network().Peers() {
+				if alternate == from {
+					continue
+				}
+				chunk, err = h.fetchChunk(ctx, alternate, height, part, uint64(i), m)
+				if err == nil {
+					from = alternate
+					break
+				}
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -130,7 +153,7 @@ func (h *Host) fetchObject(ctx context.Context, from peer.ID, height, part uint6
 
 func (m HistoryManifest) validate(kind uint16) error {
 	ref := m.Content
-	if ref.Kind != kind || ref.Version != bundleSSZ || ref.Length == 0 || ref.Length > historyLimit || uint64(len(m.Chunks)) != (ref.Length+chunkBytes-1)/chunkBytes {
+	if ref.Kind != kind || ref.Version != bundleSSZ || ref.Length == 0 || ref.Length > objectLimit(kind) || uint64(len(m.Chunks)) != (ref.Length+chunkBytes-1)/chunkBytes {
 		return fmt.Errorf("%w: invalid history manifest", ErrInvalidBundle)
 	}
 	return nil
@@ -153,9 +176,13 @@ func (h *Host) fetchChunk(ctx context.Context, from peer.ID, height, part, pos u
 
 // HistoryServer serves manifests and chunks from the same cached replay object.
 type HistoryServer struct {
+	coverage      func(uint64) (protocol.HistoryEvidenceRange, protocol.HistoryEvidenceRange, error)
 	mu            sync.Mutex
 	host          *Host
 	export        func(uint64, uint64) (storage.ReplayBundle, storage.WitnessIndex, error)
+	replayView    func() CanonicalReplaySource
+	proof         func(uint64) (*protocol.ProofArtifact, error)
+	offer         signatureOffer
 	cachedPart    uint64
 	cachedHeight  uint64
 	cachedHistory *HistoryObject
@@ -194,7 +221,7 @@ func (s *HistoryServer) Object(h uint64) (*HistoryObject, error) {
 func (s *HistoryServer) object(h, part uint64) (*HistoryObject, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.cachedHistory != nil && s.cachedHeight == h && s.cachedPart == part {
+	if s.cachedHistory != nil && s.cachedHeight == h && s.cachedPart == part && (s.cachedHistory.Manifest.Content.Kind == replayBundleType || s.cachedHistory.Manifest.Content.Kind == witnessSegmentType) {
 		return s.cachedHistory, nil
 	}
 	b, index, err := s.export(h, part)
@@ -255,13 +282,39 @@ func (s *HistoryServer) Chunk(_ peer.ID, raw []byte) ([]byte, error) {
 		return nil, err
 	}
 	kind, limit := uint16(replayBundleType), uint64(historyLimit)
-	if req.Part > 0 {
+	if req.Content.Kind == canonicalReplayType && req.Part == 0 {
+		kind, limit = canonicalReplayType, protocol.MaxRecordBytes
+	} else if req.Content.Kind == signatureArtifactType && req.Part == 0 {
+		kind, limit = signatureArtifactType, signatureArtifactLimit
+	} else if req.Part > 0 {
 		kind, limit = witnessSegmentType, storage.WitnessSegmentBytes
 	}
 	if req.Content.Kind != kind || req.Content.Version != bundleSSZ || req.Content.Length == 0 || req.Content.Length > limit || req.Position > (req.Content.Length-1)/chunkBytes {
 		return nil, errors.New("chunk outside referenced object")
 	}
-	obj, err := s.object(req.Height, req.Part)
+	var obj *HistoryObject
+	var err error
+	if kind == signatureArtifactType {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		offer, err := s.signatureObject(req.Height)
+		if err != nil {
+			return nil, err
+		}
+		if offer.ID == (common.Hash{}) {
+			return nil, ErrMissingHistory
+		}
+		obj = s.cachedHistory
+		if obj == nil {
+			return nil, ErrMissingHistory
+		}
+		return obj.Chunk(req)
+	}
+	if kind == canonicalReplayType {
+		obj, err = s.replayObject(req.Height)
+	} else {
+		obj, err = s.object(req.Height, req.Part)
+	}
 	if err != nil {
 		return nil, err
 	}

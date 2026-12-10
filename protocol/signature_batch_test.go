@@ -88,3 +88,25 @@ func TestSignaturePublicValues(t *testing.T) {
 		t.Fatalf("signature list commitment: got %s, want %s", auth, values.AuthListCommitment)
 	}
 }
+
+func TestSignatureSidecarEncoding(t *testing.T) {
+	raw, err := os.ReadFile("../spec/testvectors/da/signature-sidecar.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct{ SSZ hexutil.Bytes }
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	var sidecar SignatureSidecar
+	if err := UnmarshalSSZ(&sidecar, fixture.SSZ); err != nil {
+		t.Fatal(err)
+	}
+	if len(sidecar.Signatures) != 3 || !bytes.Equal(sidecar.Signatures[1], []byte{0xbb, 0xcc}) || len(sidecar.KeyRevealWitnesses) != 1 || sidecar.KeyRevealWitnesses[0].Reveal.Sequence != 7 || !bytes.Equal(sidecar.KeyRevealWitnesses[0].Proof, []byte{3}) {
+		t.Fatal("decoded different sidecar")
+	}
+	encoded, err := MarshalSSZ(&sidecar)
+	if err != nil || !bytes.Equal(encoded, fixture.SSZ) {
+		t.Fatal("sidecar round trip", err)
+	}
+}

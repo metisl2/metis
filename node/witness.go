@@ -94,6 +94,11 @@ func (n *History) GenesisArchiveCursor() ArchiveCursor {
 	return ArchiveCursor{n.Records().GenesisHead(), n.image.Anchor(), n.profile.AnchorRoot, n.image.FrozenExecution().OriginStorageRoot}
 }
 
+// CurrentArchiveCursor returns the verified inputs at the current recovery head.
+func (n *Node) CurrentArchiveCursor() ArchiveCursor {
+	return ArchiveCursor{n.head, n.source.parent, n.source.applied, n.frozen.OriginStorageRoot}
+}
+
 // ArchiveCursorAt reopens a trusted installed parent for checking a bundle
 // that an Archive already passed during its incremental replay.
 func (n *History) ArchiveCursorAt(ctx context.Context, height uint64) (ArchiveCursor, error) {
@@ -104,16 +109,30 @@ func (n *History) ArchiveCursorAt(ctx context.Context, height uint64) (ArchiveCu
 	if err != nil {
 		return ArchiveCursor{}, err
 	}
-	return ArchiveCursor{replay.head, replay.source.parent, replay.source.applied, replay.frozen.OriginStorageRoot}, nil
+	return replay.CurrentArchiveCursor(), nil
 }
 
 func (n *History) AdvanceArchiveCursor(ctx context.Context, cur ArchiveCursor, r *protocol.Record, b storage.ReplayBundle) (ArchiveCursor, error) {
+	return n.advanceArchiveCursor(cur, r.Open.PublicationPlan, b, func(round consensus.Round, headers func(ethdb.Database) core.ChainContext) (consensus.WitnessResult, error) {
+		return round.VerifyWitness(ctx, r, b.Witness, headers)
+	})
+}
+
+// AdvanceProvenArchiveCursor consumes a canonical record after authenticating
+// the archive's complete proof or finalized manifest against installed history.
+func (n *History) AdvanceProvenArchiveCursor(ctx context.Context, cur ArchiveCursor, r *protocol.ReplayRecord, b storage.ReplayBundle) (ArchiveCursor, error) {
+	return n.advanceArchiveCursor(cur, r.Open.PublicationPlan, b, func(round consensus.Round, headers func(ethdb.Database) core.ChainContext) (consensus.WitnessResult, error) {
+		return round.ReplayProofWitness(ctx, r, b.Witness, headers)
+	})
+}
+
+func (n *History) advanceArchiveCursor(cur ArchiveCursor, plan common.Hash, b storage.ReplayBundle, replay func(consensus.Round, func(ethdb.Database) core.ChainContext) (consensus.WitnessResult, error)) (ArchiveCursor, error) {
 	parentRoot, err := n.image.AnchorRoot(cur.Published)
 	if err != nil {
 		return cur, err
 	}
 	anchor := cur.Published
-	if r.Open.PublicationPlan != parentRoot {
+	if plan != parentRoot {
 		var history l1source.History
 		if err := json.Unmarshal(b.Source, &history); err != nil {
 			return cur, err
@@ -123,7 +142,7 @@ func (n *History) AdvanceArchiveCursor(ctx context.Context, cur ArchiveCursor, r
 			return cur, err
 		}
 		root, err := n.image.AnchorRoot(anchor)
-		if err != nil || root != r.Open.PublicationPlan {
+		if err != nil || root != plan {
 			return cur, errors.New("archive source differs from signed publication plan")
 		}
 	} else if len(b.Source) != 0 {
@@ -131,7 +150,10 @@ func (n *History) AdvanceArchiveCursor(ctx context.Context, cur ArchiveCursor, r
 	}
 	frozen := n.image.FrozenExecution()
 	frozen.OriginStorageRoot = cur.OriginStorageRoot
-	next, err := n.replayWitness(ctx, r, b.Witness, cur.Head, sourceState{cur.Published, parentRoot, cur.Applied}, frozen, anchor)
+	round := consensus.Round{Head: cur.Head, Image: n.image, Frozen: frozen, Published: cur.Published, ParentPublication: parentRoot, AppliedPublication: cur.Applied, Planned: func(common.Hash) (l1source.Anchor, error) { return anchor, nil }}
+	next, err := replay(round, func(disk ethdb.Database) core.ChainContext {
+		return &History{head: cur.Head, installedBackend: &installedBackend{image: n.image, config: n.config, el: disk}}
+	})
 	if err != nil {
 		return cur, err
 	}

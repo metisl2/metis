@@ -122,8 +122,8 @@ func (s *Sync) restore() error {
 	iter := s.db.NewIterator([]byte(finalizedKeyPrefix), nil)
 	defer iter.Release()
 	for iter.Next() {
-		var record finalizedRecord
-		if err := json.Unmarshal(iter.Value(), &record); err != nil {
+		record, err := s.restoreFinalizedRecord(iter.Value())
+		if err != nil {
 			return err
 		}
 		s.finalized[record.Range.Head.H] = record
@@ -132,6 +132,36 @@ func (s *Sync) restore() error {
 		return err
 	}
 	return s.publishFinalized()
+}
+
+// Reopen the authenticated Accepted evidence for stored rows predating the BatchID field.
+func (s *Sync) restoreFinalizedRecord(raw []byte) (finalizedRecord, error) {
+	var record finalizedRecord
+	if err := json.Unmarshal(raw, &record); err != nil || record.Range.BatchID != (common.Hash{}) {
+		return record, err
+	}
+	ref := record.Range
+	data, err := s.db.Get(finalityProofKey(ref.ID, ref.RegisteredID))
+	if err != nil {
+		return record, err
+	}
+	var proof finalityProof
+	if err := json.Unmarshal(data, &proof); err != nil {
+		return record, err
+	}
+	anchor, err := proof.Metadata.Anchor(ref.RegisteredID, s.authority.GloasEpoch, s.authority.Preset)
+	if err != nil {
+		return record, err
+	}
+	accepted, err := anchor.VerifyAccepted(s.route.AcceptedRoute, ref.ID, proof.Accepted)
+	if err != nil {
+		return record, err
+	}
+	if accepted.Head != ref.Head || ref.Outbox == nil || accepted.Outbox != *ref.Outbox {
+		return record, errors.New("retained finalized opening differs from indexed anchor")
+	}
+	record.Range.BatchID = accepted.BatchID
+	return record, nil
 }
 
 func (s *Sync) publish(update func(*protocol.SettlementView)) error {

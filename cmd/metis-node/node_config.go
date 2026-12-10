@@ -63,6 +63,7 @@ func nodeConfigFlags(cmd *cobra.Command, dir *string) func() (string, *noderun.C
 		name, usage string
 		value       **uint64
 	}{
+		{"history.signatures", "minimum local signature retention in consensus heights", &cfg.History.SignatureHistory},
 		{"history.witness", "recent consensus heights of Witnesses (0 disables automatic pruning)", &cfg.History.Witness},
 		{"history.cl-state", "recent consensus heights of state (0 retains all)", &cfg.History.CLState},
 		{"history.state", "recent execution heights of state and proofs (0 retains all)", &cfg.History.State},

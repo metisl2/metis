@@ -115,6 +115,9 @@ func (round Round) ReplayAccepted(ctx context.Context, r *protocol.ReplayRecord,
 	if r.Header.Kind == uint8(protocol.Normal) {
 		body.ExecutionHash = candidate.Block.Hash()
 	}
+	if r.Body.OpenRoot != body.OpenRoot || r.Body.SelectionRoot != body.SelectionRoot || r.Body.Payload != body.Payload || r.Body.ExecutionHash != body.ExecutionHash || r.Body.Predicate != body.Predicate {
+		return VerifiedResult{}, errors.New("result body differs from replay")
+	}
 	root, err := protocol.HashTreeRoot(&body)
 	if err != nil {
 		return VerifiedResult{}, err

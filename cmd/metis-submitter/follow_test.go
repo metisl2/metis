@@ -278,7 +278,7 @@ func TestFollowServesPreparedDuringStartupOutage(t *testing.T) {
 	}
 	writeRoute(common.Hash{99})
 	var listener strings.Builder
-	if err = follow(t.Context(), dir, genesis, src.URL, route, "127.0.0.1:0", time.Minute, &listener); err == nil || !strings.Contains(err.Error(), "unexpected settlement deployment") || listener.Len() != 0 {
+	if err = follow(t.Context(), dir, genesis, src.URL, route, "127.0.0.1:0", "", time.Minute, &listener); err == nil || !strings.Contains(err.Error(), "unexpected settlement deployment") || listener.Len() != 0 {
 		t.Fatal("served an archive belonging to another deployment", err)
 	}
 	writeRoute(network.Instance)

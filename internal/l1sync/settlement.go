@@ -158,7 +158,7 @@ func (s *Sync) verifyFinalized(ctx context.Context, el *ethclient.Client, tip l1
 		return result, nil, err
 	}
 	return finalizedRecord{
-		Range:        protocol.FinalizedRange{ID: id, RegisteredID: registered, Head: accepted.Head, Outbox: &accepted.Outbox},
+		Range:        protocol.FinalizedRange{ID: id, BatchID: accepted.BatchID, RegisteredID: registered, Head: accepted.Head, Outbox: &accepted.Outbox},
 		Registration: l1Point{tip.Number, tip.Execution}, BeaconSlot: reg.Slot,
 	}, &finalityProof{tip, proof, reg, evidence}, nil
 }

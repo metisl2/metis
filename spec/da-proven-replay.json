@@ -51,6 +51,16 @@
     "copies": "any readable authenticated copy for each position"
   },
   "batchStream": {
+    "layout": ["segmentStreamLength", "segmentStream", "publicKeyDictionary"],
+    "publicKeyDictionary": {
+      "count": "uint32-le",
+      "entry": [["algorithm", "uint16-le"], ["keyID", "bytes32"], ["keyLength", "uint32-le"], ["publicKey", "bytes[keyLength]"]],
+      "order": "strictly increasing keyID bytes",
+      "coverage": "exactly the unique keyIDs of every NORMAL Candidate reveal in this Batch, including business rejection",
+      "authentication": "validate source Profile eligibility, canonical algorithm encoding and network-bound ConsensusKeyID",
+      "maxKeyBytes": 8192
+    },
+    "budget": "both encoded and expanded sizes include the segment extent and the complete uncompressed dictionary",
     "segmentStreamLength": "uint32-le",
     "segmentCodecIDs": {"none": 0, "zstd": 1},
     "maxEncodedBytes": 16777216,
@@ -58,6 +68,41 @@
     "maxExpandedSegmentBytes": 4194304,
     "maxRecordBytes": 2097152,
     "maxBlobs": 133
+  },
+  "proverTask": {
+    "kinds": ["reserved", "SignatureLeaf", "SignatureRecursive", "PublicSignatureRange", "State", "DataAvailability", "History", "SettlementAggregation"],
+    "inputsSSZFields": [["network", "Bytes32"], ["settlement", "Bytes32"], ["sourceProfile", "Bytes32"], ["startHeight", "uint64"], ["endHeight", "uint64"], ["parentBlockID", "Bytes32"], ["lastBlockID", "Bytes32"], ["parentAnchor", "Bytes32"], ["batchID", "Bytes32"], ["historyCheckpoint", "Bytes32"], ["statement", "Bytes32"], ["dependencies", "List[Dependency,1024]"]],
+    "dependencySSZFields": ["taskID:Bytes32", "programID:Bytes32", "verifyingKeyID:Bytes32", "formatID:Bytes32"],
+    "preparedInput": {"kinds": {"replay": 1, "signature": 2, "signerKeys": 3}, "id": "keccak256(uint8(kind) || SSZ(object))", "pin": ["batchID", "height", "kind"]},
+    "taskStates": ["reserved", "waitingForInputs", "prepared", "running", "verified", "failed", "cancelled"],
+    "publicSignatureStatement": "SignaturePublicValues.ContextID of the complete locally derived journal; profileID is its signatureProfileID",
+    "inputCommitment": "keccak256(keccak256(UTF8(METIS_PROVER_INPUT_V1)) || verifyingKeyID || formatID || SSZ(inputs))",
+    "id": "keccak256(keccak256(UTF8(METIS_TASK_ID_V1)) || uint8(kind) || programID || profileID || inputCommitment)",
+    "transport": "replaceable witness locations and proof bytes are excluded from TaskID"
+  },
+  "proofArtifact": {
+    "encoding": "SSZ",
+    "fields": [["kind", "uint8"], ["programID", "Bytes32"], ["verifyingKeyID", "Bytes32"], ["formatID", "Bytes32"], ["publicValues", "ByteList[864]"], ["proof", "ByteList[16777216]"]],
+    "kinds": {"signature": 1, "settlement": 2},
+    "id": "keccak256(keccak256(UTF8(METIS_PROOF_ARTIFACT_V1)) || SSZ(artifact))",
+    "verifierRequest": "one complete canonical signature artifact on stdin followed by EOF",
+    "verifierSuccess": "exit zero and exactly 32 raw ArtifactID bytes on stdout after cryptographic verification",
+    "trust": "local executable digest, program, VK, proof format, network, source and signature profiles; verify exact expected public journal"
+  },
+  "canonicalRecordTransport": {
+    "discoveryMethod": "get-history-availability",
+    "discoveryRequestSSZ": ["height:uint64", "viewHeight:uint64", "viewBlockID:Bytes32"],
+    "discoveryPageSSZ": ["viewHeight:uint64", "viewBlockID:Bytes32", "firstReplay:uint64", "record:ReplayRecordRequest", "hasRawSignatures:bool"],
+    "method": "get-replay-records",
+    "requestSSZ": ["height:uint64", "parentBlockID:Bytes32", "blockID:Bytes32", "recordHash:Bytes32"],
+    "response": "HistoryManifest, kind 3, part 0; retrieve by history-chunk",
+    "maxRecordBytes": 2097152,
+    "chunkBytes": 65536
+  },
+  "signatureSidecar": {
+    "sszFields": [["recordHash", "Bytes32"], ["signatures", "List[ByteList[65536],3]"], ["keyRevealWitnesses", "List[KeyRevealSidecar,16]"]],
+    "order": ["winning bid", "actual final recovery notice if present", "result"],
+    "keyRevealOrder": "candidate order through the last required obligation"
   },
   "replayRecord": {
     "sszFields": ["Open", "Winner", "Selection", "OriginalInput", "UnsignedResultBody", "ResultHeader"],
@@ -98,6 +143,27 @@
       ["lastBlockID", "bytes32"],
       ["authListCommitment", "bytes32"]
     ]
+  },
+  "onlineHistory": {
+    "availabilityRange": {"fields": ["Start:uint64", "End:uint64", "ID:Bytes32"], "signatureID": "ArtifactID", "finalizedID": "BatchID", "missing": "zero range", "upperBound": "selected view height"},
+    "signatureOffer": {"method": "get-authentication-evidence", "request": "uint64 height", "responseSSZ": ["Start:uint64", "End:uint64", "ID:Bytes32", "Manifest:HistoryManifest"], "contentKind": 4},
+    "finalizedManifest": {"method": "get-finalized-manifest", "request": "Bytes32 BatchID", "response": "320-byte ABI BatchManifest", "authority": "local verified finalized Accepted record"},
+    "developmentAdmission": {"maximumRangeHeights": 1024, "maximumStagedBytes": 536870912, "maximumConcurrentSuffixDownloads": 1},
+    "publishBoundary": "verified complete interval, durable evidence and all missing CL/EL successors, single Common Head publication",
+    "snapshotOverlap": "reconstruct a Genesis-starting prefix to the exact authenticated snapshot head before suffix publication; require alternate evidence if the range parent is unavailable",
+    "evidenceReplacement": "atomically rebind installed proof-dependent heights covered by the verified replacement; preserve uncovered dependencies and independent signature custody",
+    "standaloneFinality": false
+  },
+  "signatureRetention": {
+    "defaultHistoryH": 1024,
+    "archiveFailureDomains": 2,
+    "unit": "complete locally matched finalized Accepted Batch",
+    "recovery": "independent verified publication, ordered KZG blobs, manifest, dictionary, source history, replayed head and outbox per domain",
+    "cursor": ["Through", "AcceptedID", "Archives", "RemovedSidecars", "ReleasedBytes"],
+    "archiveReceipt": ["BatchID", "AcceptedID", "StartHeight", "EndHeight", "FailureDomains[2]"],
+    "preparedWitnessRelease": "target-scoped explicit closure, durable custodian pins, exact locally reclaimed finalized replay, fresh dual archive recovery and no outstanding object references",
+    "signingRetirementSSZ": ["NetworkInstanceID:Bytes32", "KeyID:Bytes32", "Through:uint64", "LastBlockID:Bytes32", "AcceptedID:Bytes32"],
+    "retiredHeightRule": "reject consensus signing H <= Through before reservation and dispatch"
   },
   "authList": {
     "initialDomain": "METIS_AUTH_LIST",

@@ -97,9 +97,11 @@ func ReadObservedHeader(db ethdb.KeyValueReader) (*protocol.SignedHeader, error)
 	return &h, nil
 }
 
-const recordPrefix = "record/"
+const recordPrefix = "sig-sidecar/"
 
-func RecordKey(h uint64) []byte { return binary.BigEndian.AppendUint64([]byte(recordPrefix), h) }
+func SignatureSidecarKey(h uint64) []byte {
+	return binary.BigEndian.AppendUint64([]byte(recordPrefix), h)
+}
 
 // FirstSignedRecord returns the first original signed record between the
 // replay base and the installed head. Rows prepared ahead of head are hidden.
@@ -118,16 +120,35 @@ func FirstSignedRecord(db ethdb.Iteratee, from, through uint64) (uint64, error) 
 	return 0, rows.Error()
 }
 
-const authenticatedReplayPrefix = "authenticated-replay/"
+func ReplayKey(h uint64) []byte { return binary.BigEndian.AppendUint64([]byte("replay/"), h) }
+
+const authenticatedReplayPrefix = "accepted-replay/"
 
 func AuthenticatedReplayKey(h uint64) []byte {
 	return binary.BigEndian.AppendUint64([]byte(authenticatedReplayPrefix), h)
 }
 
+const signatureReplayPrefix = "signature-replay/"
+
+const finalizedReplayPrefix = "finalized-replay-ref/"
+
+func FinalizedReplayKey(h uint64) []byte {
+	return binary.BigEndian.AppendUint64([]byte(finalizedReplayPrefix), h)
+}
+func SignatureReplayKey(h uint64) []byte {
+	return binary.BigEndian.AppendUint64([]byte(signatureReplayPrefix), h)
+}
 func HasAuthenticatedReplay(db ethdb.Iteratee) (bool, error) {
-	rows := db.NewIterator([]byte(authenticatedReplayPrefix), nil)
-	defer rows.Release()
-	return rows.Next(), rows.Error()
+	for _, prefix := range []string{authenticatedReplayPrefix, signatureReplayPrefix, finalizedReplayPrefix} {
+		rows := db.NewIterator([]byte(prefix), nil)
+		has := rows.Next()
+		err := rows.Error()
+		rows.Release()
+		if has || err != nil {
+			return has, err
+		}
+	}
+	return false, nil
 }
 
 func WitnessKey(h uint64) []byte { return binary.BigEndian.AppendUint64([]byte("witness/"), h) }
@@ -232,7 +253,7 @@ func ReadWitnessPart(db ethdb.KeyValueReader, h, part uint64) ([]byte, error) {
 }
 
 func ReadArchive(db ethdb.KeyValueReader, h uint64) (record, witness []byte, err error) {
-	record, err = db.Get(RecordKey(h))
+	record, err = ReadSignedRecord(db, h)
 	if err != nil {
 		return nil, nil, err
 	}

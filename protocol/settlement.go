@@ -13,6 +13,7 @@ type SettlementView struct {
 
 type FinalizedRange struct {
 	ID           common.Hash
+	BatchID      common.Hash `json:",omitzero"`
 	RegisteredID common.Hash `json:",omitzero"`
 	Head         Head
 	Outbox       *OutboxCheckpoint `json:",omitempty"`

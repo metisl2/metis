@@ -18,6 +18,7 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/l1source/checkpoint"
@@ -448,5 +449,75 @@ func TestSnapshotSourceContinuation(t *testing.T) {
 	s.Sources = nil
 	if _, err := archive.authenticateSnapshot(&s, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{Head: h}, false); err == nil || !strings.Contains(err.Error(), "consensus root") {
 		t.Fatal("accepted missing published source", err)
+	}
+}
+
+func TestFinalizedSnapshotSignatureRange(t *testing.T) {
+	run := os.Getenv("METIS_SNAPSHOT_RUN")
+	if run == "" {
+		t.Skip("requires settlement snapshot archive")
+	}
+	work := filepath.Dir(run)
+	img := testgenesis.ApprovedFrom(t, filepath.Join(work, "source"))
+	snap, err := jsonfile.Read[chainsnapshot.Snapshot](filepath.Join(run, "snapshot.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	trust, err := jsonfile.Read[chainsnapshot.Trust](filepath.Join(run, "trust.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := t.TempDir()
+	if err := InstallSnapshot(path, img, &snap, trust); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	native := installed(t, t.TempDir(), img)
+	defer func() { _ = native.Close() }()
+	if err := native.ReplayDirectory(ctx, filepath.Join(work, "history"), 5, nil); err != nil {
+		t.Fatal(err)
+	}
+	profile := common.Hash{5}
+	j, err := da.InstalledSignatureJournal(ctx, 1, 5, profile, protocol.BlockIDDomain(img.ConsensusProfile().BlockDomain), img.ProfilesAt, native.Records())
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: profile, VerifyingKeyID: profile, FormatID: profile, PublicValues: j.Bytes(), Proof: []byte{1}}
+	dst, err := OpenNode(path, img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if dst != nil {
+			_ = dst.Close()
+		}
+	}()
+	if dst.Head().H != 2 || dst.Records().FirstRecord() != 0 {
+		t.Fatal("expected H2 checkpoint with no installed records")
+	}
+	if err := dst.InstallSignatureRange(ctx, profile, testRangeVerifier{j}, &proof, func(h uint64) (EvidenceHeight, error) {
+		b, err := native.ExportBundle(h)
+		if err != nil {
+			return EvidenceHeight{}, err
+		}
+		r, err := native.Records().InstalledReplay(h)
+		return EvidenceHeight{Record: r, Source: b.Source, Witness: b.Witness}, err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dst.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dst, err = OpenNode(path, img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dst.Records().FirstRecord() != 3 || dst.Head() != native.Head() || dst.SourceStatus() != native.SourceStatus() {
+		t.Fatal("proof suffix differs from native or changed the snapshot history boundary")
+	}
+	validator := validatorSigner(t, t.TempDir(), 1)
+	defer func() { _ = validator.Close() }()
+	if err := dst.CheckSigningHistory(validator); err == nil {
+		t.Fatal("checkpoint suffix opened signing")
 	}
 }

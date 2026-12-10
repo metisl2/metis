@@ -18,6 +18,7 @@ import (
 )
 
 type Config struct {
+	SignatureVerifier  string    `json:",omitempty"`
 	RPC                RPCConfig `json:",omitzero"`
 	History            HistoryConfig
 	ReplayWitnessBytes uint64 `json:",omitempty"`
@@ -83,15 +84,15 @@ func validateConfigNulls(data []byte, prefix string, nullable []string) error {
 				return fmt.Errorf("%s%s cannot be null", prefix, name)
 			}
 		case '{':
-			if err := validateConfigNulls(raw, name+".", []string{"Witness", "CLState", "State", "Logs"}); err != nil {
+			if err := validateConfigNulls(raw, name+".", []string{"Witness", "CLState", "State", "Logs", "SignatureHistory", "SignatureArchives"}); err != nil {
 				return err
 			}
 		case '[':
-			var entries []*string
+			var entries []json.RawMessage
 			if err := json.Unmarshal(raw, &entries); err != nil {
 				return err
 			}
-			if i := slices.Index(entries, nil); i >= 0 {
+			if i := slices.IndexFunc(entries, func(raw json.RawMessage) bool { return string(raw) == "null" }); i >= 0 {
 				return fmt.Errorf("%s%s[%d] cannot be null", prefix, name, i)
 			}
 		}
@@ -100,7 +101,11 @@ func validateConfigNulls(data []byte, prefix string, nullable []string) error {
 }
 
 func (c *Config) resolvePaths() error {
-	for _, path := range []*string{&c.Network, &c.Artifacts, &c.L1References, &c.History.FinalityEvidence, &c.History.SettlementRoute} {
+	paths := []*string{&c.SignatureVerifier, &c.Network, &c.Artifacts, &c.L1References, &c.History.FinalityEvidence, &c.History.SettlementRoute}
+	for i := range c.History.SignatureArchives {
+		paths = append(paths, &c.History.SignatureArchives[i].Root)
+	}
+	for _, path := range paths {
 		if *path == "" {
 			continue
 		}

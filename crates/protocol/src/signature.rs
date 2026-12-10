@@ -71,6 +71,13 @@ static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
 
 pub struct SignaturePolicy(&'static [u16]);
 
+pub fn public_key_size(algorithm: u16) -> Option<usize> {
+    REGISTRY
+        .algorithms
+        .get(&algorithm)
+        .map(|spec| spec.public_key_bytes)
+}
+
 impl SignaturePolicy {
     pub fn for_profile(profile: [u8; 32]) -> anyhow::Result<Self> {
         let algorithms = REGISTRY
@@ -82,6 +89,19 @@ impl SignaturePolicy {
 
     pub fn allows(&self, algorithm: u16) -> bool {
         self.0.contains(&algorithm)
+    }
+
+    pub fn validate_public_key(
+        &self,
+        network: [u8; 32],
+        algorithm: u16,
+        id: [u8; 32],
+        raw: &[u8],
+    ) -> bool {
+        self.allows(algorithm)
+            && algorithm == ML_DSA_65_ALGORITHM
+            && parse_ml_dsa_65(raw).is_some()
+            && crate::consensus_key_id(network, algorithm, raw) == id
     }
 
     pub fn verify(&self, key: &SigningKey, digest: &[u8; 32], raw: &[u8]) -> bool {

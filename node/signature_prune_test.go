@@ -1,0 +1,405 @@
+package node
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
+
+	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/internal/testgenesis"
+	"github.com/metisl2/metis/internal/testkeys"
+	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/state"
+	"github.com/metisl2/metis/storage"
+)
+
+func TestFinalizedSignaturePrune(t *testing.T) {
+	src := archivedSourceDirectory(t)
+	img := testgenesis.ApprovedFrom(t, src)
+	dir := t.TempDir()
+	n := installed(t, dir, img)
+	defer func() { _ = n.Close() }()
+	if err := n.ReplayDirectory(t.Context(), src, 3, nil); err != nil {
+		t.Fatal(err)
+	}
+	records := n.Records()
+	raw, err := records.InstalledRecord(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, _, err := da.BuildBatch([][]byte{raw}, protocol.BlockIDDomain(n.profile.BlockDomain))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := m.ID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, err := records.InstalledHeadAt(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	box, err := n.InstalledOutbox(head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := protocol.FinalizedRange{Head: head, ID: common.Hash{1}, BatchID: id, RegisteredID: common.Hash{2}, Outbox: &box}
+	coverage, err := da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "east", Root: t.TempDir()}, {FailureDomain: "west", Root: t.TempDir()}}, f, func(da.RecoveryArchive) (da.BatchManifest, error) { return m, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.PruneSignatureBatch(t.Context(), da.RecoveryCoverage{}, 2); err == nil {
+		t.Fatal("missing archive coverage authorized deletion")
+	}
+	if err := n.PruneSignatureBatch(t.Context(), coverage, 2); err == nil {
+		t.Fatal("unfinalized prune succeeded")
+	}
+	if err := n.PublishSettlement(protocol.SettlementView{Network: n.profile.Instance, Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: &head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.InstallFinalizedRange(t.Context(), m, nil); err != nil {
+		t.Fatal(err)
+	}
+	pin := common.Hash{7}
+	if err := n.PinSignatureRange(pin, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.PruneSignatureBatch(t.Context(), coverage, 2); err == nil {
+		t.Fatal("pinned height lost")
+	}
+	if err := n.ReleaseSignaturePin(pin); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.PruneSignatureBatch(t.Context(), coverage, 3); err == nil {
+		t.Fatal("pruned inside local window")
+	}
+	// A restart between the independent commits may leave the signer ahead of CL GC.
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := testkeys.Open(t.TempDir(), key, l1source.ArchivedFacts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = signer.Close() }()
+	if err := n.ReconcileSigningBatch(signer, coverage, 3, true); err == nil {
+		t.Fatal("retired within local window")
+	}
+	if err := n.ReconcileSigningBatch(signer, coverage, 2, true); err != nil {
+		t.Fatal(err)
+	}
+	if signer.RetiredThrough() != 1 {
+		t.Fatal("signer fence missing")
+	}
+	if _, err := records.InstalledRecord(1); err != nil {
+		t.Fatal("signer commit changed CL history", err)
+	}
+	if _, err := n.CompactSignatureHistory(1, 1); err != nil {
+		t.Fatal(err)
+	}
+	before, err := storage.DatabaseFileBytes(n.cl.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.PruneSignatureBatch(t.Context(), coverage, 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := records.InstalledRecord(1); !errors.Is(err, storage.ErrSignedRecordUnavailable) {
+		t.Fatal("native signatures retained", err)
+	}
+	if _, err := records.InstalledRecord(2); err != nil {
+		t.Fatal("window lost", err)
+	}
+	p, err := n.SignatureProgress()
+	if err != nil || p.Through != 1 || p.RemovedSidecars != 1 || p.ReleasedBytes == 0 || p.AcceptedID != f.ID {
+		t.Fatal(p, err)
+	}
+	if _, err := n.CompactSignatureHistory(1, 1); err != nil {
+		t.Fatal(err)
+	}
+	after, err := storage.DatabaseFileBytes(n.cl.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("H1 CL database files before=%d B after=%d B sidecar release=%d B", before, after, p.ReleasedBytes)
+	if _, err := n.signingReplay(1); err != nil {
+		t.Fatal("signer lost authenticated inputs", err)
+	}
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	n, err = OpenNodeContext(t.Context(), dir, img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := n.SignatureProgress()
+	if err != nil || got != p {
+		t.Fatal("reopened progress", got, err)
+	}
+}
+
+// Interrupt the actual Pebble process, including the interval after Write
+// returns and before the explicit sync. Either durable outcome is valid there.
+func TestSignaturePruneCrash(t *testing.T) {
+	const childDir = "METIS_TEST_PRUNE_CRASH_DIR"
+	const exitAtBoundary = 84
+	dir := os.Getenv(childDir)
+	src := os.Getenv("METIS_TEST_PRUNE_SOURCE")
+	if dir == "" {
+		src = archivedSourceDirectory(t)
+	}
+	img := testgenesis.ApprovedFrom(t, src)
+	setup := func(n *Node) (da.RecoveryCoverage, error) {
+		var raws [][]byte
+		for h := uint64(1); h <= 2; h++ {
+			raw, err := os.ReadFile(filepath.Join(src, fmt.Sprintf("%d.ssz", h)))
+			if err != nil {
+				return da.RecoveryCoverage{}, err
+			}
+			raws = append(raws, raw)
+		}
+		m, _, err := da.BuildBatch(raws, protocol.BlockIDDomain(n.profile.BlockDomain))
+		if err != nil {
+			return da.RecoveryCoverage{}, err
+		}
+		id, err := m.ID()
+		if err != nil {
+			return da.RecoveryCoverage{}, err
+		}
+		head, err := n.Records().InstalledHeadAt(2)
+		if err != nil {
+			return da.RecoveryCoverage{}, err
+		}
+		box, err := n.InstalledOutbox(head)
+		if err != nil {
+			return da.RecoveryCoverage{}, err
+		}
+		f := protocol.FinalizedRange{Head: head, ID: common.Hash{1}, BatchID: id, RegisteredID: common.Hash{2}, Outbox: &box}
+		if err := n.PublishSettlement(protocol.SettlementView{Network: n.profile.Instance, Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: &head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
+			return da.RecoveryCoverage{}, err
+		}
+		if err := n.InstallFinalizedRange(t.Context(), m, nil); err != nil {
+			return da.RecoveryCoverage{}, err
+		}
+		return da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "a", Root: src}, {FailureDomain: "b", Root: n.cl.Path()}}, f, func(da.RecoveryArchive) (da.BatchManifest, error) { return m, nil })
+	}
+	if dir != "" {
+		n, err := OpenNode(dir, img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		coverage, err := setup(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n.afterSync = func(s string) {
+			if s == os.Getenv("METIS_TEST_PRUNE_STAGE") {
+				os.Exit(exitAtBoundary)
+			}
+		}
+		t.Fatal("missed crash boundary", n.PruneSignatureBatch(t.Context(), coverage, 1))
+	}
+	for _, stage := range []string{"signature-prune-staged", "signature-prune-written", "signature-prune-synced"} {
+		t.Run(stage, func(t *testing.T) {
+			dir := t.TempDir()
+			n := installed(t, dir, img)
+			if err := n.ReplayDirectory(t.Context(), src, 3, nil); err != nil {
+				t.Fatal(err)
+			}
+			want := n.Head()
+			if err := n.Close(); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSignaturePruneCrash$")
+			cmd.Env = append(os.Environ(), childDir+"="+dir, "METIS_TEST_PRUNE_SOURCE="+src, "METIS_TEST_PRUNE_STAGE="+stage)
+			out, err := cmd.CombinedOutput()
+			var crash *exec.ExitError
+			if !errors.As(err, &crash) || crash.ExitCode() != exitAtBoundary {
+				t.Fatalf("child failed: %v %s", err, out)
+			}
+			n, err = OpenNode(dir, img)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = n.Close() }()
+			p, err := n.SignatureProgress()
+			if err != nil || n.Head() != want || p.Through != 0 && p.Through != 2 || p.Through != p.RemovedSidecars {
+				t.Fatal("partial commit", p, err)
+			}
+			_, ref, err := n.History().EvidenceCoverage(2)
+			if err != nil || ref.End != 2 {
+				t.Fatal("lost installed finalized range", err)
+			}
+			receipt, err := n.History().SignatureArchiveReceipt(ref.ID)
+			if err != nil || (receipt != nil) != (p.Through == 2) {
+				t.Fatal("archive receipt differs from durable cursor", receipt, p, err)
+			}
+			if stage == "signature-prune-staged" && p.Through != 0 || stage == "signature-prune-synced" && p.Through != 2 {
+				t.Fatal(stage, p)
+			}
+			for h := uint64(1); h <= 2; h++ {
+				_, err := n.Records().InstalledRecord(h)
+				if p.Through == 0 && err != nil || p.Through == 2 && !errors.Is(err, storage.ErrSignedRecordUnavailable) {
+					t.Fatal("partial sidecar deletion", h, err)
+				}
+				if _, err := n.signingReplay(h); err != nil {
+					t.Fatal("lost installed authentication", err)
+				}
+			}
+			if p.Through == 0 {
+				coverage, err := setup(n)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := n.PruneSignatureBatch(t.Context(), coverage, 1); err != nil {
+					t.Fatal("retry", err)
+				}
+			}
+		})
+	}
+}
+
+// Replay the original four-height ledger through the negative PoP penalty and
+// its subsequent settlement after releasing both detached witness forms.
+func checkPrunedKeyRevealPenalty(t *testing.T, n *Node, steps []requestStep, ref protocol.KeyRevealCommitment, wantCustody state.Custody) {
+	t.Helper()
+	records := make([][]byte, len(steps))
+	for i := range steps {
+		records[i] = steps[i].Record
+	}
+	m, _, err := da.BuildBatch(records, protocol.BlockIDDomain(n.profile.BlockDomain))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := m.ID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := n.Head()
+	outbox, err := n.InstalledOutbox(head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := protocol.FinalizedRange{ID: common.Hash{6}, BatchID: id, RegisteredID: common.Hash{4}, Head: head, Outbox: &outbox}
+	if err := n.PublishSettlement(protocol.SettlementView{Network: n.profile.Instance, Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: &head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.InstallFinalizedRange(t.Context(), m, nil); err != nil {
+		t.Fatal(err)
+	}
+	c, err := da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "a", Root: t.TempDir()}, {FailureDomain: "b", Root: t.TempDir()}}, f, func(da.RecoveryArchive) (da.BatchManifest, error) { return m, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := n.KeyRevealSidecar(ref); !ok {
+		t.Fatal("missing pre-GC NORMAL PoP")
+	}
+	if err := n.PruneSignatureBatch(t.Context(), c, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := n.KeyRevealSidecar(ref); ok {
+		t.Fatal("released PoP still available")
+	}
+	if _, err := n.PublicKey(protocol.KeyRecord{KeyID: ref.KeyID, Algorithm: ref.Algorithm}); err != nil {
+		t.Fatal("revealed key lost", err)
+	}
+	if _, err := n.Records().InstalledRecord(3); !errors.Is(err, storage.ErrSignedRecordUnavailable) {
+		t.Fatal("negative PoP sidecar survived", err)
+	}
+	ctx := t.Context()
+	profile := common.Hash{5}
+	j, err := da.InstalledSignatureJournal(ctx, 1, head.H, profile, protocol.BlockIDDomain(n.profile.BlockDomain), n.image.ProfilesAt, n.Records())
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: profile, VerifyingKeyID: profile, FormatID: profile, PublicValues: j.Bytes(), Proof: []byte{1}}
+	for _, method := range []string{"signature", "finalized"} {
+		t.Run(method+" post-GC recovery", func(t *testing.T) {
+			dst := installed(t, t.TempDir(), n.image)
+			defer func() { _ = dst.Close() }()
+			keyRef := protocol.KeyRecord{Algorithm: ref.Algorithm, KeyID: ref.KeyID}
+			pub, err := n.PublicKey(keyRef)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var opening []byte
+			load := func(h uint64) (EvidenceHeight, error) {
+				r, err := n.Records().InstalledReplay(h)
+				if err != nil {
+					return EvidenceHeight{}, err
+				}
+				w, err := storage.ReadWitness(ctx, n.cl, h)
+				if err != nil {
+					return EvidenceHeight{}, err
+				}
+				source, err := storage.ReadArchiveSource(n.cl, h)
+				if err != nil {
+					return EvidenceHeight{}, err
+				}
+				input := EvidenceHeight{Record: r, Witness: w, Source: source}
+				if h == head.H && opening != nil {
+					input.Keys = map[protocol.Hash]protocol.SigningKey{ref.KeyID: {Algorithm: ref.Algorithm, PublicKey: opening}}
+				}
+				return input, nil
+			}
+			if method == "finalized" {
+				if err := dst.PublishSettlement(protocol.SettlementView{Network: n.profile.Instance, Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: &head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			install := func() error {
+				if method == "finalized" {
+					return dst.InstallFinalizedRange(ctx, m, load)
+				}
+				return dst.InstallSignatureRange(ctx, profile, testRangeVerifier{j}, &proof, load)
+			}
+			for _, bad := range [][]byte{nil, []byte("wrong public key")} {
+				opening = bad
+				if err := install(); err == nil || dst.Head().H != 0 {
+					t.Fatal("unavailable NORMAL opening published a range", err)
+				}
+			}
+			opening = pub
+			if err := install(); err != nil {
+				t.Fatal(err)
+			}
+			for h := uint64(1); h <= head.H; h++ {
+				got, err := dst.Records().InstalledHeadAt(h)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want, err := n.Records().InstalledHeadAt(h)
+				if err != nil || got != want {
+					t.Fatalf("post-GC H%d differs from native: %v", h, err)
+				}
+			}
+			// A state checkpoint removes access to the historical parent state.
+			// The installed canonical obligations still authenticate the full
+			// negative-PoP representation from the original signing archive.
+			view := *dst.History()
+			backend := *view.installedBackend
+			backend.base = &installedBase{Head: head}
+			view.installedBackend = &backend
+			if _, err := view.VerifyInstalledRecord(3, steps[2].Record); err != nil {
+				t.Fatal("historical role verification after CL state reclamation", err)
+			}
+			got, err := dst.PublicKey(keyRef)
+			if err != nil || !bytes.Equal(got, pub) || dst.native.Custody != wantCustody {
+				t.Fatal("post-GC key or penalty differs", err)
+			}
+		})
+	}
+	replay, err := n.History().replayedNode(t.Context(), head.H)
+	if err != nil || replay.Head() != head || replay.native.Custody != wantCustody {
+		t.Fatal("pruned penalty replay differs", err)
+	}
+}

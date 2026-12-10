@@ -18,6 +18,9 @@ sol! {
         bytes32 executionStateRoot;
         OutboxCheckpoint outbox;
     }
+    event RangeAccepted(
+        uint64 start, uint64 end, bytes32 indexed accepted, bytes32 indexed batch, StateAnchor parent, StateAnchor post
+    );
     struct SettlementPublicValues {
         bytes32 network;
         bytes32 instance;

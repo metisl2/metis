@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"bytes"
 	"errors"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -17,6 +18,19 @@ type ReplayRecord struct {
 	OriginalInput []byte `ssz-max:"1048576"`
 	Body          UnsignedResultBody
 	Header        ResultHeader
+}
+
+// EqualInputs compares canonical history bytes across storage and wire representations.
+func (r *ReplayRecord) EqualInputs(other *ReplayRecord) (bool, error) {
+	left, err := MarshalSSZ(r)
+	if err != nil {
+		return false, err
+	}
+	right, err := MarshalSSZ(other)
+	if err != nil {
+		return false, err
+	}
+	return bytes.Equal(left, right), nil
 }
 
 type ReplayBid struct {
@@ -110,4 +124,10 @@ func (r *Record) ReplayInputs() (ReplayRecord, error) {
 		Winner:    ReplayBid{Bid: r.Winner.Bid, Descriptor: r.Winner.Descriptor},
 		Selection: r.Selection, OriginalInput: r.OriginalInput, Body: body, Header: r.Header,
 	}, nil
+}
+
+// HistoryEvidenceRange identifies the full range of an advertised proof or Accepted Batch.
+type HistoryEvidenceRange struct {
+	Start, End uint64
+	ID         common.Hash
 }

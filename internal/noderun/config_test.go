@@ -22,7 +22,7 @@ func TestHistoryRetentionMode(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := Config{History: tc.history}
 			got, err := cfg.retention()
-			if err != nil || got.Mode != tc.mode || got.Witness != tc.witness || got.Logs != tc.logs {
+			if err != nil || got.Mode != tc.mode || got.SignatureHistory != 1024 || got.Witness != tc.witness || got.Logs != tc.logs {
 				t.Fatalf("retention=%+v, want %s with %d Witness heights and %d log heights: %v",
 					got, tc.mode, tc.witness, tc.logs, err)
 			}

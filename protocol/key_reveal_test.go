@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 
@@ -138,6 +139,68 @@ func TestKeyRevealCommitment(t *testing.T) {
 			outcome, err := policy.VerifyKeyRevealWitness(network, candidate, SignDigest(proof.Digest), witness)
 			if outcome != tc.want || (tc.want == 0 && !errors.Is(err, ErrKeyRevealUnavailable)) || (tc.want != 0 && err != nil) {
 				t.Fatalf("outcome %d, error %v, want %d", outcome, err, tc.want)
+			}
+		})
+	}
+}
+
+// Benchmark the native verifier and each cryptographic KeyReveal outcome on
+// the shared vector. Group measurements use sequential hot-key verification.
+func BenchmarkReplayAuthentication(b *testing.B) {
+	var vector struct {
+		KeyRecord         struct{ Network common.Hash }
+		ProofOfPossession struct {
+			Profile, Digest  common.Hash
+			Algorithm        uint16
+			PublicKey, Proof hexutil.Bytes
+		}
+	}
+	raw, err := os.ReadFile("../spec/testvectors/native-signatures.json")
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err = json.Unmarshal(raw, &vector); err != nil {
+		b.Fatal(err)
+	}
+	v := vector.ProofOfPossession
+	policy := SignaturePolicyFor(v.Profile)
+	key := SigningKey{Algorithm: v.Algorithm, PublicKey: v.PublicKey}
+	digest := SignDigest(v.Digest)
+	for _, size := range []int{1, 16} {
+		b.Run(fmt.Sprintf("native_%d", size), func(b *testing.B) {
+			for b.Loop() {
+				for range size {
+					if err := policy.VerifyDigest(digest, v.Proof, key); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*size), "ns/signature")
+		})
+	}
+	bad := bytes.Clone(v.Proof)
+	bad[0] ^= 1
+	for _, tc := range []struct {
+		name       string
+		key, proof []byte
+		want       KeyRevealOutcome
+	}{
+		{"valid", v.PublicKey, v.Proof, KeyRevealValid},
+		{"invalid_key", nil, nil, KeyRevealInvalidPublicKey},
+		{"invalid_proof", v.PublicKey, bad, KeyRevealInvalidPoP},
+		{"empty_proof", v.PublicKey, nil, KeyRevealInvalidPoP},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			network := NetworkInstanceID(vector.KeyRecord.Network)
+			w, err := NewKeyRevealSidecar(network, 1, v.Algorithm, tc.key, tc.proof)
+			if err != nil {
+				b.Fatal(err)
+			}
+			for b.Loop() {
+				got, err := policy.VerifyKeyRevealWitness(network, w.Reveal, digest, &w)
+				if err != nil || got != tc.want {
+					b.Fatal(got, err)
+				}
 			}
 		})
 	}

@@ -15,6 +15,7 @@ import (
 	"github.com/metisl2/metis/genesis"
 
 	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/proofverify"
 	"github.com/metisl2/metis/internal/signing"
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/l1source"
@@ -46,49 +47,57 @@ func (wallClock) WaitUntil(ctx context.Context, at uint64) error {
 }
 
 type service struct {
-	dataDir         string
-	l1Archive       *l1source.Archive
-	collector       *l1source.Collector
-	settlement      *l1sync.Sync
-	l1Primary       l1source.Reference
-	l1Independent   l1source.Reference
-	l1Retention     time.Duration
-	l1Wake          chan struct{}
-	l1Offer         atomic.Pointer[offeredL1Witness]
-	roleRoute       atomic.Pointer[protocol.SignedRoute]
-	usableGateways  int
-	lastSyncState   string
-	metrics         *telemetry.Node
-	statusMu        sync.RWMutex // protects cached history ranges and sync progress during scrapes
-	ranges          metisnode.HistoryRanges
-	stateGeneration sync.RWMutex // pins the rotating state stores until RPC readers finish
-	observer        bool
-	retention       historySettings
-	historyStatus   historyProgress
-	historyWake     chan struct{}
-	progress        syncProgress
-	image           *genesis.Image
-	archives        []peer.ID
-	pruning         atomic.Bool
-	auctionOut      p2p.AuctionPublisher
-	active          p2p.AuctionStore
-	stopping        bool
-	mesh            *p2p.PublicMesh
-	keyRevealEvents chan protocol.KeyRevealCommitment
-	workers         sync.WaitGroup
-	events          chan common.Hash
-	headers         chan protocol.SignedHeader
-	wake            chan struct{}
-	evidence        publicEvidence
-	mu              *sync.Mutex
-	node            *metisnode.Node
-	host            *p2p.Host
-	signer          *rolesigner.Signer
-	roleKey         signing.Key
-	pool            *txpool.Pool
-	gateways        []peer.AddrInfo
-	history         *p2p.HistoryServer
-	index           uint64
+	signatureMaintenance   sync.Mutex
+	lastSignatureDiskDelta int64
+	lastSignerDiskDelta    int64
+	lastSignatureAudit     time.Time
+	rangeDownload          sync.Mutex
+	proofVerifier          protocol.SignatureProofVerifier
+	proofConfig            proofverify.SignatureConfig
+	dataDir                string
+	l1Archive              *l1source.Archive
+	collector              *l1source.Collector
+	settlement             *l1sync.Sync
+	l1Primary              l1source.Reference
+	l1Independent          l1source.Reference
+	l1Retention            time.Duration
+	l1Wake                 chan struct{}
+	l1Offer                atomic.Pointer[offeredL1Witness]
+	roleRoute              atomic.Pointer[protocol.SignedRoute]
+	usableGateways         int
+	lastSyncState          string
+	metrics                *telemetry.Node
+	statusMu               sync.RWMutex // protects cached history ranges and sync progress during scrapes
+	ranges                 metisnode.HistoryRanges
+	stateGeneration        sync.RWMutex // pins the rotating state stores until RPC readers finish
+	observer               bool
+	retention              historySettings
+	historyStatus          historyProgress
+	historyWake            chan struct{}
+	signatureWake          chan struct{}
+	progress               syncProgress
+	image                  *genesis.Image
+	archives               []peer.ID
+	pruning                atomic.Bool
+	auctionOut             p2p.AuctionPublisher
+	active                 p2p.AuctionStore
+	stopping               bool
+	mesh                   *p2p.PublicMesh
+	keyRevealEvents        chan protocol.KeyRevealCommitment
+	workers                sync.WaitGroup
+	events                 chan common.Hash
+	headers                chan protocol.SignedHeader
+	wake                   chan struct{}
+	evidence               publicEvidence
+	mu                     *sync.Mutex
+	node                   *metisnode.Node
+	host                   *p2p.Host
+	signer                 *rolesigner.Signer
+	roleKey                signing.Key
+	pool                   *txpool.Pool
+	gateways               []peer.AddrInfo
+	history                *p2p.HistoryServer
+	index                  uint64
 }
 
 func (s *service) install(ctx context.Context, b storage.ReplayBundle) error {
@@ -125,6 +134,13 @@ func (s *service) serveArchiveHistory() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		return s.node.ExportReplayPart(height, part)
+	})
+	s.host.ServeFinalizedManifests(s.finalizedManifest)
+	s.history.ServeSignatureEvidence(func(h uint64) (*protocol.ProofArtifact, error) { return s.node.History().SignatureEvidence(h) }, func(h uint64) (protocol.HistoryEvidenceRange, protocol.HistoryEvidenceRange, error) {
+		return s.node.History().EvidenceCoverage(h)
+	})
+	s.history.ServeReplayRecords(func() p2p.CanonicalReplaySource {
+		return s.node.History().Records()
 	})
 }
 
@@ -189,7 +205,20 @@ func (s *service) synchronize(ctx context.Context, g peer.AddrInfo, validator bo
 			return s.historyPublication(ctx, height, part)
 		}
 	}
-	return s.host.SyncHistory(ctx, g.ID, remote, s, func(ctx context.Context, b storage.ReplayBundle) error {
+	tryRange := func(height uint64) (bool, error) {
+		if len(s.node.History().FinalizedCandidates(height)) > 0 {
+			if err := s.syncFinalizedRange(ctx, g.ID); err == nil || errors.Is(err, consensus.ErrSafetyHalt) {
+				return err == nil, err
+			}
+		}
+		if s.proofVerifier != nil {
+			if err := s.syncSignatureRange(ctx, g.ID); err == nil || errors.Is(err, consensus.ErrSafetyHalt) {
+				return err == nil, err
+			}
+		}
+		return false, nil
+	}
+	return s.host.SyncHistory(ctx, g.ID, remote, s, tryRange, func(ctx context.Context, b storage.ReplayBundle) error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		return s.install(ctx, b)

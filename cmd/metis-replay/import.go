@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"reflect"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -147,7 +146,11 @@ func readSignedReplay(dir string, height uint64, expected protocol.ReplayRecord)
 	if err != nil {
 		return nil, err
 	}
-	if !reflect.DeepEqual(inputs, expected) {
+	equal, err := inputs.EqualInputs(&expected)
+	if err != nil {
+		return nil, err
+	}
+	if !equal {
 		return nil, errors.New("signed record differs from published replay inputs")
 	}
 	return raw, nil

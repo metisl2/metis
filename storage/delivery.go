@@ -11,12 +11,19 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
+const circuitStartPrefix = "circuit-start/"
+const circuitTransmissionPrefix = "circuit-transmission/"
+
+const preparedPrefix = "prepared-delivery/"
+
+const receivedPrefix = "received/"
+
 func preparedKey(height uint64) []byte {
-	return binary.BigEndian.AppendUint64([]byte("prepared-delivery/"), height)
+	return binary.BigEndian.AppendUint64([]byte(preparedPrefix), height)
 }
 
 func deliveryPrefix(height uint64) []byte {
-	key := binary.BigEndian.AppendUint64([]byte("received/"), height)
+	key := binary.BigEndian.AppendUint64([]byte(receivedPrefix), height)
 	return append(key, byte(protocol.SelectionSigning))
 }
 
@@ -102,19 +109,21 @@ func DeliveryHistory(db ethdb.Iteratee, height uint64) iter.Seq2[DeliveryObserva
 	}
 }
 
+type circuitStart struct {
+	Auction, Selection common.Hash
+	Recovery           protocol.DecisionRecovery
+	At                 uint64
+}
+
 func BeginCircuit(db ethdb.KeyValueStore, height uint64, auction, selection common.Hash, recovery protocol.DecisionRecovery, serviceStart uint64) (bool, error) {
 	// An interrupted attempt leaves its intent durable. Another stream can
 	// still supply a valid reveal, but cannot attest to the missing interval.
-	attemptKey := append([]byte("circuit-start/"), deliveryKey(height, recovery.DecisionRecoveryRound)...)
+	attemptKey := append([]byte(circuitStartPrefix), deliveryKey(height, recovery.DecisionRecoveryRound)...)
 	resumed, err := db.Has(attemptKey)
 	if err != nil || resumed {
 		return resumed, err
 	}
-	started, err := protocol.MarshalSSZ(&struct {
-		Auction, Selection common.Hash
-		Recovery           protocol.DecisionRecovery
-		At                 uint64
-	}{auction, selection, recovery, serviceStart})
+	started, err := protocol.MarshalSSZ(&circuitStart{auction, selection, recovery, serviceStart})
 	if err != nil {
 		return false, err
 	}
@@ -161,7 +170,7 @@ func RecordCircuitExchange(db ethdb.KeyValueStore, height, round uint64, window 
 	if window == nil {
 		return nil
 	} // No signed material was sent on an authenticated circuit.
-	key := append([]byte("circuit-transmission/"), deliveryKey(height, round)...)
+	key := append([]byte(circuitTransmissionPrefix), deliveryKey(height, round)...)
 	key = append(key, window.Gateway...)
 	var history struct {
 		FirstSentNanos, Transmissions, Interruptions uint64
@@ -188,4 +197,76 @@ func RecordCircuitExchange(db ethdb.KeyValueStore, height, round uint64, window 
 		return err
 	}
 	return putSynced(db, key, raw)
+}
+
+// A closed recovery round supersedes its interrupted exchanges. For the final
+// round a durable receipt (or reused prepared delivery) must close the circuit.
+func stageCircuitDuties(db ethdb.KeyValueStore, batch ethdb.Batch, r *protocol.ReplayRecord) error {
+	h := r.Header.Height
+	selection, err := r.Selection.SelectionID()
+	if err != nil {
+		return err
+	}
+	notice, _, err := r.Body.Evidence()
+	if err != nil {
+		return err
+	}
+	for _, namespace := range []string{circuitStartPrefix, circuitJudgmentPrefix, circuitTransmissionPrefix} {
+		prefix := append([]byte(namespace), deliveryPrefix(h)...)
+		if err := visitRetiredRows(db, batch, prefix, func(k, v []byte) error {
+			return checkRetiredCircuit(db, r, selection, notice, namespace, k[len(prefix):], v)
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkRetiredCircuit(db ethdb.KeyValueStore, r *protocol.ReplayRecord, selection common.Hash, notice *protocol.RecoveryNotice, namespace string, suffix, v []byte) error {
+	h := r.Open.Height
+	if len(suffix) < 8 {
+		return errors.New("invalid circuit journal")
+	}
+	round := binary.BigEndian.Uint64(suffix)
+	if round > r.Body.DecisionRecoveryRound {
+		return errors.New("future circuit obligation")
+	}
+	matchesRecovery := func(recovery protocol.DecisionRecovery) bool {
+		return recovery.DecisionRecoveryRound == round && (round != r.Body.DecisionRecoveryRound || notice == nil || recovery.ActualRecoveryNotice != nil && recovery.ActualRecoveryNotice.Notice == *notice)
+	}
+	if namespace == circuitStartPrefix {
+		var start circuitStart
+		if err := protocol.UnmarshalSSZ(&start, v); err != nil {
+			return err
+		}
+		if start.Selection != selection || start.Auction != r.Selection.AuctionID || !matchesRecovery(start.Recovery) {
+			return errors.New("circuit started for another responsibility")
+		}
+		if round != r.Body.DecisionRecoveryRound {
+			return nil
+		}
+		received, err := db.Has(deliveryKey(h, round))
+		if err != nil || received {
+			return err
+		}
+		prepared, err := HasPreparedDelivery(db, h)
+		if err != nil || !prepared || protocol.CommitResult(r.Header.Kind) == protocol.NoReveal {
+			return errors.Join(err, errors.New("unclosed final delivery circuit"))
+		}
+		return nil
+	}
+	exists, err := db.Has(append([]byte(circuitStartPrefix), deliveryKey(h, round)...))
+	if err != nil || !exists {
+		return errors.Join(err, errors.New("missing circuit start"))
+	}
+	if namespace == circuitJudgmentPrefix {
+		var judgment protocol.CircuitJudgment
+		if err := protocol.UnmarshalSSZ(&judgment, v); err != nil {
+			return err
+		}
+		if judgment.Auction != r.Selection.AuctionID || judgment.Selection != selection || !matchesRecovery(judgment.Recovery) {
+			return errors.New("circuit judgment differs from responsibility")
+		}
+	}
+	return nil
 }

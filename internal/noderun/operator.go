@@ -79,6 +79,9 @@ func (s *service) openSigner(ctx context.Context, dir string, role Role, history
 	if err != nil {
 		return nil, err
 	}
+	if err := operator.BindNetwork(img.ConsensusProfile().Instance); err != nil {
+		return nil, errors.Join(err, operator.Close())
+	}
 	operator.SigningGuard = s.l1Archive.CheckActive
 	return operator, nil
 }

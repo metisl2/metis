@@ -1,0 +1,93 @@
+package storage
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/core/rawdb"
+
+	"github.com/metisl2/metis/protocol"
+)
+
+func TestCanonicalHistoryStorage(t *testing.T) {
+	original, err := os.ReadFile("../spec/testvectors/normal.ssz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := protocol.DecodeRecord(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay, err := record.ReplayInputs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := protocol.MarshalSSZ(&replay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	height := record.Header.Height
+	for _, native := range []bool{true, false} {
+		name := "accepted"
+		if native {
+			name = "native"
+		}
+		t.Run(name, func(t *testing.T) {
+			db := rawdb.NewMemoryDatabase()
+			defer func() { _ = db.Close() }()
+			batch := db.NewBatch()
+			defer batch.Close()
+			var signed *protocol.Record
+			network := protocol.NetworkInstanceID(replay.Open.Instance)
+			if native {
+				signed = record
+				store := NewPublicKeyStore(db, network)
+				for _, key := range record.SignerKeys {
+					if err := store.Put(key.Algorithm, key.ID(network), key.PublicKey); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if err := StoreReplay(batch, &replay, signed); err != nil {
+				t.Fatal(err)
+			}
+			if err := batch.Write(); err != nil {
+				t.Fatal(err)
+			}
+			saved, err := db.Get(ReplayKey(height))
+			if err != nil || !bytes.Equal(saved, canonical) {
+				t.Fatal("canonical replay mismatch", err)
+			}
+			raw, err := ReadSignedRecord(db, height)
+			if !native {
+				if !errors.Is(err, ErrSignedRecordUnavailable) {
+					t.Fatal("accepted history supplied native evidence", err)
+				}
+				return
+			}
+			if err != nil || !bytes.Equal(raw, original) {
+				t.Fatal("signed wire reconstruction mismatch", err)
+			}
+			key := record.SignerKeys[0]
+			if err := db.Delete(publicKeyKey(network, key.ID(network))); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ReadSignedRecord(db, height); !errors.Is(err, ErrPublicKeyUnavailable) || !errors.Is(err, ErrSignedRecordUnavailable) {
+				t.Fatal("expected missing role opening", err)
+			}
+			header, err := ReadSignedHeader(db, height)
+			if err != nil || header.Header != record.Header || !bytes.Equal(header.Signature, record.Signature) {
+				t.Fatal("header depends on detached role opening", err)
+			}
+			saved[len(saved)-1] ^= 1
+			if err := db.Put(ReplayKey(height), saved); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ReadSignedHeader(db, height); err == nil {
+				t.Fatal("substituted replay opened retained sidecar")
+			}
+		})
+	}
+}

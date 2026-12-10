@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
@@ -90,21 +91,155 @@ func (a *Archive) resumeFreeze() error {
 func (a *Archive) Close() error { return a.db.Close() }
 
 func objectKey(kind byte, id common.Hash) []byte { return append([]byte{kind}, id[:]...) }
-func signatureWitnessKey(batch common.Hash, h uint64) []byte {
-	return binary.BigEndian.AppendUint64(objectKey('w', batch), h)
+
+type ProverInputKind byte
+
+const (
+	ReplayInput ProverInputKind = iota + 1
+	SignatureInput
+	SignerKeysInput
+)
+
+func proverInputRef(batch common.Hash, height uint64, kind ProverInputKind) []byte {
+	return append(binary.BigEndian.AppendUint64(objectKey('w', batch), height), byte(kind))
 }
 
-// SignedWitness returns the original native record archived with a frozen Batch.
-func (a *Archive) SignedWitness(batch common.Hash, height uint64) ([]byte, error) {
+// PreparedInput returns an immutable canonical object pinned by the frozen Batch.
+func (a *Archive) PreparedInput(batch common.Hash, height uint64, kind ProverInputKind) ([]byte, error) {
 	a.handoff.RLock()
 	defer a.handoff.RUnlock()
 	if a.handoffErr != nil {
 		return nil, a.handoffErr
 	}
-	if exists, err := a.db.Has(objectKey('m', batch)); err != nil || !exists {
-		return nil, errors.Join(errUnusableArtifact, err)
+	if exists, err := a.db.Has(objectKey('m', batch)); err != nil {
+		return nil, err
+	} else if !exists {
+		return nil, ErrPreparedInputNotFound
 	}
-	return a.db.Get(signatureWitnessKey(batch, height))
+	ref, err := a.readInputKey(proverInputRef(batch, height, kind))
+	if errors.Is(err, ErrPreparedInputNotFound) && kind >= ReplayInput && kind <= SignerKeysInput {
+		p, manifestErr := a.prepared(batch)
+		if manifestErr != nil {
+			return nil, manifestErr
+		}
+		if height >= p.Manifest.StartHeight && height <= p.Manifest.EndHeight {
+			return nil, errUnusableArtifact
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(ref) != common.HashLength {
+		return nil, errUnusableArtifact
+	}
+	if kind == SignatureInput {
+		closed, err := a.db.Has(objectKey(releasedInputPrefix, batch))
+		if err != nil {
+			return nil, err
+		}
+		if closed {
+			return nil, ErrPreparedInputReleased
+		}
+	}
+	return a.readInputObject(kind, common.Hash(ref))
+}
+
+var ErrPreparedInputNotFound = errors.New("prepared input not found")
+
+func (a *Archive) readInputKey(key []byte) ([]byte, error) {
+	data, err := a.db.Get(key)
+	if err != nil {
+		if found, hasErr := a.db.Has(key); hasErr == nil && !found {
+			return nil, ErrPreparedInputNotFound
+		}
+	}
+	return data, err
+}
+
+func (a *Archive) readInputObject(kind ProverInputKind, id common.Hash) ([]byte, error) {
+	data, err := a.readInputKey(objectKey('o', id))
+	if errors.Is(err, ErrPreparedInputNotFound) {
+		return nil, errUnusableArtifact
+	}
+	if err == nil && crypto.Keccak256Hash([]byte{byte(kind)}, data) != id {
+		return nil, errUnusableArtifact
+	}
+	return data, err
+}
+
+func (a *Archive) stageProverInputs(tx ethdb.Batch, batch common.Hash, height uint64, witness []byte, previouslyFrozen bool) error {
+	record, err := protocol.DecodeRecord(witness)
+	if err != nil {
+		return err
+	}
+	replay, err := record.ReplayInputs()
+	if err != nil {
+		return err
+	}
+	raw, err := protocol.MarshalSSZ(&replay)
+	if err != nil {
+		return err
+	}
+	hash, err := protocol.ReplayRecordHash(height, raw)
+	if err != nil {
+		return err
+	}
+	sidecar, err := protocol.MarshalSSZ(&protocol.SignatureSidecar{RecordHash: hash, Signatures: record.RawSignatures(), KeyRevealWitnesses: record.KeyRevealWitnesses})
+	if err != nil {
+		return err
+	}
+	keys, err := protocol.MarshalSSZ(&record.SignerKeys)
+	if err != nil {
+		return err
+	}
+	for _, input := range []struct {
+		kind ProverInputKind
+		data []byte
+	}{{ReplayInput, raw}, {SignatureInput, sidecar}, {SignerKeysInput, keys}} {
+		if err := a.pinInput(tx, proverInputRef(batch, height, input.kind), input.kind, input.data, previouslyFrozen); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// A complete existing pin always wins, including an equivalent native signature
+// from an earlier freeze. A missing object can only be restored at its pinned ID.
+func (a *Archive) pinInput(tx ethdb.Batch, pin []byte, kind ProverInputKind, data []byte, previouslyFrozen bool) error {
+	id := crypto.Keccak256Hash([]byte{byte(kind)}, data)
+	ref, err := a.readInputKey(pin)
+	switch {
+	case err == nil:
+		if len(ref) != common.HashLength {
+			return errUnusableArtifact
+		}
+		pinned := common.Hash(ref)
+		if _, err = a.readInputObject(kind, pinned); err == nil {
+			return nil
+		}
+		if !errors.Is(err, errUnusableArtifact) {
+			return err
+		}
+		if pinned != id {
+			return fmt.Errorf("%w: original prover input %s required", errUnusableArtifact, pinned)
+		}
+	case errors.Is(err, ErrPreparedInputNotFound):
+		if previouslyFrozen {
+			return fmt.Errorf("%w: original frozen input reference required", errUnusableArtifact)
+		}
+		if err = tx.Put(pin, id[:]); err != nil {
+			return err
+		}
+		if _, err = a.readInputObject(kind, id); err == nil {
+			return nil
+		}
+		if !errors.Is(err, errUnusableArtifact) {
+			return err
+		}
+	default:
+		return err
+	}
+	return tx.Put(objectKey('o', id), data)
 }
 
 func slotKey(height uint64) []byte { return binary.BigEndian.AppendUint64([]byte{'s'}, height) }
@@ -245,12 +380,16 @@ func (a *Archive) freeze(ctx context.Context, active collection, finalizing time
 			return Prepared{}, err
 		}
 	}
+	previouslyFrozen, err := a.db.Has(objectKey('m', id))
+	if err != nil {
+		return Prepared{}, err
+	}
 	for h := m.StartHeight; ; h++ {
 		witness, err := a.db.Get(recordKey(h))
 		if err != nil {
 			return Prepared{}, fmt.Errorf("signature witness H%d: %w", h, err)
 		}
-		if err := tx.Put(signatureWitnessKey(id, h), witness); err != nil {
+		if err := a.stageProverInputs(tx, id, h, witness, previouslyFrozen); err != nil {
 			return Prepared{}, err
 		}
 		if h == m.EndHeight {
@@ -310,7 +449,7 @@ func (a *Archive) publishPrepared(p Prepared, target SettlementTarget) (Prepared
 	if err = tx.Put(slotKey(p.Manifest.StartHeight), p.ID[:]); err != nil {
 		return Prepared{}, err
 	}
-	if err = tx.Put(taskSlot(p.Manifest.StartHeight, target), p.ID[:]); err != nil {
+	if err = a.retainTask(tx, p, target, found); err != nil {
 		return Prepared{}, err
 	}
 	if err = tx.DeleteRange([]byte{'r'}, []byte{'s'}); err != nil {
@@ -373,6 +512,20 @@ func (a *Archive) verifyFrozen(p Prepared, domain protocol.BlockIDDomain) error 
 	}
 	if _, err = RecoverBatch(p.Manifest, blobs, domain); err != nil {
 		return errors.Join(errUnusableArtifact, err)
+	}
+	for h := p.Manifest.StartHeight; ; h++ {
+		for _, kind := range [...]ProverInputKind{ReplayInput, SignatureInput, SignerKeysInput} {
+			_, err := a.PreparedInput(p.ID, h, kind)
+			if errors.Is(err, ErrPreparedInputNotFound) || errors.Is(err, ErrPreparedInputReleased) {
+				return errUnusableArtifact
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if h == p.Manifest.EndHeight {
+			break
+		}
 	}
 	return nil
 }

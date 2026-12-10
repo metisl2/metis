@@ -30,4 +30,5 @@ bash tools/da/replay-finalized.sh "$work" maximum "$work/recovered" > "$work/rec
 jq -e --slurpfile head "$work/head.json" --slurpfile accepted "$work/maximum.accepted.json" '
   .CommonHead==$head[0] and .TargetAcceptedID==$accepted[0].acceptedID and .VerifiedThrough==6 and .Gap==null
 ' "$work/recovered.json" >/dev/null
-METIS_RECOVERY_SETTLEMENT="$PWD/$work" cargo test --locked -p metis-execution-stf --test normal maximum_recovery_settlement -- --ignored
+node tools/da/pack-settlement-fixture.mjs "$work" maximum-recovery
+METIS_RECOVERY_SETTLEMENT="$PWD/$work" cargo test --locked -p metis-execution-stf --test normal maximum_recovery_settlement -- --exact

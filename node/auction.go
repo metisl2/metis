@@ -37,7 +37,7 @@ func (n *Node) ProduceAuction(ctx context.Context, clock consensus.Clock, valida
 	if validator.Key().Record(protocol.NetworkInstanceID(n.profile.Instance)) != n.native.ValidatorKey {
 		return nil, errors.New("wrong validator")
 	}
-	if err := n.checkSigningHistory(validator); err != nil {
+	if err := n.CheckSigningHistory(validator); err != nil {
 		return nil, err
 	}
 	saved, err := n.resumeProduction(ctx, validator)
@@ -144,7 +144,7 @@ func (n *Node) auction() *consensus.Auction {
 	return &consensus.Auction{
 		Round: n.round(), Halted: n.halted,
 		PrepareOpen: n.prepareOpen, PublicPlan: n.PublicPlan,
-		Publish: n.publishAuction, PinSource: n.pinL1Source, HaltOnConflict: n.haltOnConflict, CheckSigningHistory: n.checkSigningHistory,
+		Publish: n.publishAuction, PinSource: n.pinL1Source, HaltOnConflict: n.haltOnConflict, CheckSigningHistory: n.CheckSigningHistory,
 	}
 }
 

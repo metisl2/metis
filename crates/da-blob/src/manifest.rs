@@ -9,6 +9,7 @@ use metis_protocol::{
     signature_batch::{append_auth_height, initial_auth_list_commitment},
 };
 use ssz::{Decode, Encode};
+use std::collections::{BTreeMap, BTreeSet};
 use tree_hash::TreeHash;
 
 const DEVELOPMENT_CODEC_VERSION: u32 = 1;
@@ -16,6 +17,11 @@ const STREAM_EXTENT_BYTES: usize = 4;
 /// Maximum encoded or expanded batch size in bytes.
 pub const MAX_BATCH_BYTES: usize = 16 << 20;
 const MAX_SEGMENT_BYTES: usize = 4 << 20;
+const DICTIONARY_COUNT_BYTES: usize = 4;
+const DICTIONARY_ENTRY_HEADER_BYTES: usize = 2 + 32 + 4;
+
+/// Batch-local canonical public keys indexed by their network-scoped KeyIDs.
+pub type PublicKeyDictionary<'a> = BTreeMap<[u8; 32], (u16, &'a [u8])>;
 
 sol! {
     #[derive(Debug, serde::Deserialize)]
@@ -130,27 +136,127 @@ impl BatchManifest {
     }
 }
 
+/// Frame encoded segments with their exact NORMAL reveal openings. Validate
+/// both byte budgets and the relation between the records and supplied keys.
+pub fn encode_proven_stream(segments: &[u8], keys: &PublicKeyDictionary<'_>) -> Result<Vec<u8>> {
+    let mut size = STREAM_EXTENT_BYTES + DICTIONARY_COUNT_BYTES;
+    ensure!(
+        !segments.is_empty() && segments.len() <= MAX_BATCH_BYTES - size,
+        "invalid segment extent"
+    );
+    size += segments.len();
+    for (algorithm, key) in keys.values() {
+        ensure!(
+            metis_protocol::public_key_size(*algorithm) == Some(key.len()),
+            "invalid dictionary public key length"
+        );
+        size += DICTIONARY_ENTRY_HEADER_BYTES + key.len();
+        ensure!(
+            size <= MAX_BATCH_BYTES,
+            "batch encoded byte budget exceeded"
+        );
+    }
+    let mut stream = Vec::with_capacity(size);
+    stream.extend(u32::try_from(segments.len())?.to_le_bytes());
+    stream.extend_from_slice(segments);
+    stream.extend(u32::try_from(keys.len())?.to_le_bytes());
+    for (id, (algorithm, key)) in keys {
+        stream.extend(algorithm.to_le_bytes());
+        stream.extend(id);
+        stream.extend(u32::try_from(key.len())?.to_le_bytes());
+        stream.extend_from_slice(key);
+    }
+    visit_proven_stream(&stream, MAX_BATCH_BYTES, |_| Ok(()))?;
+    Ok(stream)
+}
+
 /// Visit canonical unsigned inputs. The caller must authenticate the carrier
 /// and use isolated state until the entire stream and its evidence pass.
 pub fn visit_proven_stream(
     stream: &[u8],
     max_expanded_bytes: usize,
     mut visit: impl FnMut(ReplayInputs) -> Result<()>,
-) -> Result<()> {
+) -> Result<PublicKeyDictionary<'_>> {
     ensure!(
         (STREAM_EXTENT_BYTES + 1..=MAX_BATCH_BYTES).contains(&stream.len()),
         "invalid Proven Replay stream extent"
     );
     let size = u32::from_le_bytes(stream[..STREAM_EXTENT_BYTES].try_into()?) as usize;
+    let (segments, dictionary) = stream[STREAM_EXTENT_BYTES..]
+        .split_at_checked(size)
+        .ok_or_else(|| anyhow!("invalid segment extent"))?;
     ensure!(
-        size == stream.len() - STREAM_EXTENT_BYTES,
-        "invalid Proven Replay stream extent"
+        !segments.is_empty() && dictionary.len() >= DICTIONARY_COUNT_BYTES,
+        "invalid dictionary extent"
     );
     let budget = max_expanded_bytes
         .min(MAX_BATCH_BYTES)
-        .checked_sub(STREAM_EXTENT_BYTES)
+        .checked_sub(STREAM_EXTENT_BYTES + dictionary.len())
         .ok_or_else(|| anyhow!("batch raw byte budget exceeded"))?;
-    visit_replay_segments(&stream[STREAM_EXTENT_BYTES..], budget, &mut visit)
+    let count = u32::from_le_bytes(dictionary[..DICTIONARY_COUNT_BYTES].try_into()?) as usize;
+    let mut rest = &dictionary[DICTIONARY_COUNT_BYTES..];
+    ensure!(
+        count <= rest.len() / DICTIONARY_ENTRY_HEADER_BYTES,
+        "invalid dictionary count"
+    );
+    let mut keys = BTreeMap::new();
+    let mut previous = None;
+    for _ in 0..count {
+        let (header, tail) = rest
+            .split_at_checked(DICTIONARY_ENTRY_HEADER_BYTES)
+            .ok_or_else(|| anyhow!("short dictionary entry"))?;
+        let algorithm = u16::from_le_bytes(header[..2].try_into()?);
+        let id: [u8; 32] = header[2..34].try_into()?;
+        let len = u32::from_le_bytes(header[34..].try_into()?) as usize;
+        ensure!(
+            metis_protocol::public_key_size(algorithm) == Some(len)
+                && previous.is_none_or(|p| p < id),
+            "invalid dictionary entry"
+        );
+        let (key, tail) = tail
+            .split_at_checked(len)
+            .ok_or_else(|| anyhow!("short dictionary public key"))?;
+        keys.insert(id, (algorithm, key));
+        previous = Some(id);
+        rest = tail;
+    }
+    ensure!(rest.is_empty(), "trailing dictionary bytes");
+    let mut seen = BTreeSet::new();
+    let mut source = None;
+    visit_replay_segments(segments, budget, |inputs: ReplayInputs| {
+        let identity = (
+            inputs.open.instance,
+            inputs.open.protocol_profile,
+            inputs.open.execution_profile,
+        );
+        ensure!(
+            source.get_or_insert(identity) == &identity,
+            "mixed dictionary source profile"
+        );
+        if inputs.header.kind == 1 {
+            for (expected_algorithm, id) in inputs.normal_reveal_keys()? {
+                let &(algorithm, key) = keys
+                    .get(&id)
+                    .ok_or_else(|| anyhow!("missing public key dictionary entry"))?;
+                ensure!(
+                    algorithm == expected_algorithm,
+                    "dictionary algorithm differs"
+                );
+                let policy =
+                    metis_protocol::SignaturePolicy::for_profile(inputs.open.protocol_profile)?;
+                ensure!(policy.allows(algorithm), "algorithm outside source profile");
+                if seen.insert(id) {
+                    ensure!(
+                        policy.validate_public_key(inputs.open.instance, algorithm, id, key),
+                        "invalid dictionary public key"
+                    );
+                }
+            }
+        }
+        visit(inputs)
+    })?;
+    ensure!(seen.len() == keys.len(), "unreferenced dictionary entry");
+    Ok(keys)
 }
 
 fn visit_replay_segments(
@@ -177,6 +283,10 @@ fn visit_replay_segments(
         // decode_segment has already checked every record extent and the segment count.
         while !records.is_empty() {
             let len = u32::from_le_bytes(records[..4].try_into()?);
+            ensure!(
+                (len as usize) <= metis_protocol::normal::MAX_RECORD_BYTES,
+                "oversized replay record"
+            );
             let (bytes, rest) = records[4..].split_at(len as usize);
             let inputs = ReplayInputs::from_ssz_bytes(bytes)
                 .map_err(|e| anyhow!("invalid replay inputs: {e:?}"))?;

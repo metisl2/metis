@@ -284,3 +284,65 @@ fn exact_negative_key_reveal_witness() {
     verifier.push(&inputs, &keys, &sigs, &reveals).unwrap();
     assert_eq!(verifier.finish().unwrap(), expected);
 }
+
+#[test]
+fn shared_signature_sidecar_encoding() {
+    use metis_protocol::normal::SignatureSidecar;
+    use ssz::{Decode, Encode};
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/da/signature-sidecar.json"
+    ))
+    .unwrap();
+    let raw = bytes(&fixture["ssz"]);
+    let sidecar = SignatureSidecar::from_ssz_bytes(&raw).unwrap();
+    assert_eq!(sidecar.signatures.len(), 3);
+    assert_eq!(&sidecar.signatures[1][..], &[0xbb, 0xcc]);
+    assert_eq!(sidecar.key_reveal_witnesses.len(), 1);
+    assert_eq!(sidecar.key_reveal_witnesses[0].reveal.sequence, 7);
+    assert_eq!(&sidecar.key_reveal_witnesses[0].proof[..], &[3]);
+    assert_eq!(sidecar.as_ssz_bytes(), raw);
+}
+
+#[test]
+fn shared_artifact_identity() {
+    use metis_protocol::proof_artifact::ProofArtifact;
+    use ssz::{Decode, Encode};
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/da/proof-artifact.json"
+    ))
+    .unwrap();
+    let raw = bytes(&fixture["ssz"]);
+    let mut artifact = ProofArtifact::from_ssz_bytes(&raw).unwrap();
+    let expected = fixture["artifactID"]
+        .as_str()
+        .unwrap()
+        .parse::<B256>()
+        .unwrap();
+    assert_eq!(artifact.as_ssz_bytes(), raw);
+    assert_eq!(artifact.id().unwrap(), expected);
+    artifact.proof[0] ^= 1;
+    assert_ne!(artifact.id().unwrap(), expected);
+    artifact.kind = 2;
+    assert!(artifact.id().is_err());
+}
+
+#[test]
+fn shared_task_identity() {
+    use metis_protocol::proof_artifact::{ProgramRoute, TaskInputs};
+    use ssz::Decode;
+    let f: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/da/prover-task.json"
+    ))
+    .unwrap();
+    let mut inputs = TaskInputs::from_ssz_bytes(&bytes(&f["inputs"])).unwrap();
+    let hash = |key: &str| f[key].as_str().unwrap().parse::<B256>().unwrap();
+    let route = ProgramRoute {
+        program_id: hash("program").0,
+        verifying_key_id: hash("vk").0,
+        format_id: hash("format").0,
+    };
+    let id = inputs.task_id(7, &route, hash("profile").0).unwrap();
+    assert_eq!(id, hash("taskID"));
+    inputs.dependencies[0].task[0] ^= 1;
+    assert_ne!(inputs.task_id(7, &route, hash("profile").0).unwrap(), id);
+}

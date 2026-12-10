@@ -6,6 +6,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/core/rawdb"
+
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
 
 	"github.com/metisl2/metis/protocol"
@@ -38,6 +40,9 @@ func TestPublicKeyStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	const installHeight = 2
+	if _, err := ReadArchivedKeyRevealPoP(db, network, witness.Reveal, installHeight); !errors.Is(err, protocol.ErrKeyRevealUnavailable) {
+		t.Fatalf("missing PoP: %v", err)
+	}
 	if err := ArchiveKeyRevealPoP(db, network, witness.Reveal, installHeight, witness.Proof); err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +92,7 @@ func TestPublicKeyStore(t *testing.T) {
 	if _, err := store.Get(algorithm+1, id); !errors.Is(err, ErrPublicKeyUnavailable) {
 		t.Fatalf("lookup with the wrong algorithm: %v", err)
 	}
-	if err := db.Put(store.key(id), bad); err != nil {
+	if err := db.Put(publicKeyKey(store.network, id), bad); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.Get(algorithm, id); !errors.Is(err, ErrPublicKeyUnavailable) {
@@ -98,5 +103,39 @@ func TestPublicKeyStore(t *testing.T) {
 	}
 	if raw, err := store.Get(algorithm, id); err != nil || !bytes.Equal(raw, pub) {
 		t.Fatalf("repair with correct preimage: %v", err)
+	}
+}
+
+func TestReleaseKeyRevealLastUse(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	defer func() { _ = db.Close() }()
+	network := protocol.NetworkInstanceID{1}
+	ref := protocol.KeyRevealCommitment{Sequence: 1, Algorithm: 1, KeyID: protocol.Hash{3}, PoPCommitment: protocol.Hash{4}}
+	if err := ArchiveKeyRevealPoP(db, network, ref, 9, []byte{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	rows := db.NewBatch()
+	defer rows.Close()
+	for _, h := range []uint64{2, 8, 10} {
+		if n, err := ReleaseKeyRevealPoP(db, rows, network, ref, h); err != nil || n != 0 {
+			t.Fatal(n, err)
+		}
+	}
+	other := ref
+	other.PoPCommitment[0]++
+	if n, err := ReleaseKeyRevealPoP(db, rows, network, other, 9); err != nil || n != 0 {
+		t.Fatal(n, err)
+	}
+	if n, err := ReleaseKeyRevealPoP(db, rows, network, ref, 9); err != nil || n != 10 {
+		t.Fatal(n, err)
+	}
+	if exists, err := db.Has(keyRevealPoPKey(network, ref)); err != nil || !exists {
+		t.Fatal("premature deletion")
+	}
+	if err := rows.Write(); err != nil {
+		t.Fatal(err)
+	}
+	if exists, err := db.Has(keyRevealPoPKey(network, ref)); err != nil || exists {
+		t.Fatal("committed PoP still present", err)
 	}
 }

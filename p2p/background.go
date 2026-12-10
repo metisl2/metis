@@ -42,7 +42,7 @@ var errBackgroundBusy = errors.New("background service budget exhausted")
 
 func (h *Host) admitBackground(id string, m method) (func(), error) {
 	switch m {
-	case History, WitnessPage, Chunk, recoverySnapshotPage, HeadersByRange, SubmitTransaction, AnnounceTransactions, TransactionsByHash, TransactionInventory,
+	case History, historyAvailability, authenticationEvidence, finalizedManifest, replayRecords, WitnessPage, Chunk, recoverySnapshotPage, HeadersByRange, SubmitTransaction, AnnounceTransactions, TransactionsByHash, TransactionInventory,
 		AnnounceKeyReveals, KeyRevealInventory, KeyRevealsByRequest, PublicKeysByID:
 	default:
 		return nil, nil

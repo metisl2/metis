@@ -13,11 +13,11 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 	chainsnapshot "github.com/metisl2/metis/snapshot"
-	"github.com/metisl2/metis/storage"
 )
 
 func (s *service) recoverySnapshotPath(accepted, registered common.Hash) string {
@@ -113,48 +113,97 @@ func (s *service) verifyRotationArchives(ctx context.Context, view *metisnode.Hi
 		if err := s.mesh.ConnectArchive(ctx, s.host, archive); err != nil {
 			return fmt.Errorf("%w: %s: %w", errArchiveUnavailable, archive, err)
 		}
-		if err := s.recoverArchiveRange(ctx, archive, prior, hasPrior, anchor); err != nil {
+		if _, err := s.recoverArchiveRange(ctx, archive, prior, hasPrior, anchor); err != nil {
 			return fmt.Errorf("archive %s old state through H%d: %w", archive, anchor.H, err)
 		}
-		if err := s.recoverArchiveRange(ctx, archive, trust, true, target); err != nil {
+		if _, err := s.recoverArchiveRange(ctx, archive, trust, true, target); err != nil {
 			return fmt.Errorf("archive %s checkpoint H%d to H%d: %w", archive, anchor.H, target.H, err)
 		}
 	}
 	return nil
 }
 
-func (s *service) recoverArchiveRange(ctx context.Context, archive peer.ID, trust chainsnapshot.Trust, useSnapshot bool, target protocol.Head) error {
+func (s *service) recoverArchiveRange(ctx context.Context, archive peer.ID, trust chainsnapshot.Trust, useSnapshot bool, target protocol.Head) (metisnode.ArchiveCursor, error) {
+	var empty metisnode.ArchiveCursor
 	work, err := os.MkdirTemp(s.dataDir, ".archive-recovery-*")
 	if err != nil {
-		return err
+		return empty, err
 	}
-	defer func() { _ = os.RemoveAll(work) }()
+	defer func() { _ = os.RemoveAll(work) }() // #nosec G703 -- private directory returned by MkdirTemp.
 	store := work
 	if useSnapshot {
 		snap, err := s.fetchRecoverySnapshot(ctx, work, archive, trust.AcceptedID, trust.RegisteredID)
 		if err != nil {
-			return err
+			return empty, err
 		}
 
 		if err := metisnode.InstallSnapshot(store, s.image, &snap, trust); err != nil {
-			return err
+			return empty, err
 		}
 	} else if err := s.image.Install(store); err != nil {
-		return err
+		return empty, err
 	}
 	n, err := metisnode.OpenNodeContext(ctx, store, s.image)
 	if err != nil {
-		return err
+		return empty, err
 	}
 	defer func() { _ = n.Close() }()
-	err = n.ReplayArchive(ctx, target.H, nil, func(height uint64) (storage.ReplayBundle, error) {
-		return s.host.FetchBundle(ctx, archive, height)
-	}, nil)
+	for n.Head().H < target.H {
+		if err := s.restoreArchiveHeight(ctx, archive, n); err != nil {
+			return empty, err
+		}
+	}
+	if n.Head() != target {
+		return empty, errors.New("archive recovery Common Head differs")
+	}
+	return n.CurrentArchiveCursor(), nil
+}
+
+func (s *service) restoreArchiveHeight(ctx context.Context, archive peer.ID, n *metisnode.Node) error {
+	h := n.Head().H + 1
+	bundle, err := s.host.FetchBundle(ctx, archive, h)
 	if err != nil {
 		return err
 	}
-	if n.Head() != target {
-		return errors.New("archive recovery Common Head differs")
+	if len(bundle.Record) > 0 {
+		signed, err := n.ReplayBundle(ctx, bundle, nil, nil)
+		if err != nil {
+			return fmt.Errorf("replay height %d: %w", h, err)
+		}
+		if signed.Header.Height != h {
+			return fmt.Errorf("archive returned height %d for %d", signed.Header.Height, h)
+		}
+		return nil
+	}
+	next, r, err := s.replayProvenArchiveHeight(ctx, archive, n.CurrentArchiveCursor(), bundle)
+	if err != nil {
+		return err
+	}
+	if len(bundle.Source) > 0 {
+		var source l1source.History
+		if err := json.Unmarshal(bundle.Source, &source); err != nil {
+			return err
+		}
+		if err := n.StageHistory(&source); err != nil {
+			return err
+		}
+	}
+	if protocol.CommitResult(r.Header.Kind) == protocol.Normal {
+		keys, err := s.fetchRangeKeys(ctx, n.History(), []peer.ID{archive}, r)
+		if err != nil {
+			return err
+		}
+		for id, key := range keys {
+			if err := n.RetainPublicKey(protocol.KeyRecord{Algorithm: key.Algorithm, KeyID: id}, key.PublicKey); err != nil {
+				return err
+			}
+		}
+	}
+	if err := n.ApplyAcceptedReplay(ctx, r); err != nil {
+		return err
+	}
+	if n.Head() != next.Head {
+		return errors.New("restored archive state differs from authenticated witness")
 	}
 	return nil
 }
@@ -165,7 +214,7 @@ func (s *service) fetchRecoverySnapshot(ctx context.Context, work string, archiv
 	if err != nil {
 		return snap, err
 	}
-	defer func() { _ = os.Remove(file.Name()) }()
+	defer func() { _ = os.Remove(file.Name()) }() // #nosec G703 -- temporary file created in the private recovery workspace.
 
 	err = s.host.FetchRecoverySnapshot(ctx, archive, accepted, registered, file)
 	if err == nil {

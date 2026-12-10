@@ -416,18 +416,19 @@ func inspectInstall(t *testing.T, img *genesis.Image, dir, stage string, height 
 		key     []byte
 		present bool
 	}{
-		{[]byte(storage.PendingRecordKey), !published}, {storage.RecordKey(height), clReady},
+		{[]byte(storage.PendingRecordKey), !published}, {storage.ReplayKey(height), clReady}, {storage.SignatureSidecarKey(height), clReady},
 		{storage.WitnessKey(height), clReady}, {storage.CommitKey(height), published},
 	} {
 		if got, err := cl.Has(row.key); err != nil || got != row.present {
 			t.Fatalf("stage %s key %x present %v: %v", stage, row.key, got, err)
 		}
 	}
-	key := []byte(storage.PendingRecordKey)
+	var raw []byte
 	if published {
-		key = storage.RecordKey(height)
+		raw, err = storage.ReadSignedRecord(cl, height)
+	} else {
+		raw, err = cl.Get([]byte(storage.PendingRecordKey))
 	}
-	raw, err := cl.Get(key)
 	if err != nil {
 		t.Fatal(err)
 	}

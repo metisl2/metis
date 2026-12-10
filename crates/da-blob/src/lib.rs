@@ -117,20 +117,28 @@ pub fn segment_public_values(context: &[u8], blob: &[u8; BLOB_BYTES]) -> Result<
     };
     let encoded_len = u32::from_be_bytes(context[132..].try_into()?) as usize;
     let bound = pos.bind(blob, context[100..132].try_into()?, encoded_len)?;
-    let n = u32::from_le_bytes(
-        bound
-            .payload
-            .get(..4)
-            .ok_or_else(|| anyhow::anyhow!("missing segment extent"))?
-            .try_into()?,
-    ) as usize;
-    let segment = &bound.payload[4..];
-    ensure!(n == segment.len() && n > 0, "invalid segment extent");
-    let records = decode_segment(segment, CAPACITY)?;
+    let header = bound
+        .payload
+        .get(..26)
+        .ok_or_else(|| anyhow::anyhow!("short segment header"))?;
+    let segment_bytes = u32::from_le_bytes(header[..4].try_into()?);
+    let frame_bytes = u64::from_le_bytes(header[18..26].try_into()?);
+    ensure!(
+        u64::from(segment_bytes).checked_sub(22) == Some(frame_bytes),
+        "expected exactly one segment"
+    );
+    use ssz::Encode;
+    let mut records = Keccak256::new();
+    manifest::visit_proven_stream(&bound.payload, manifest::MAX_BATCH_BYTES, |record| {
+        let raw = record.as_ssz_bytes();
+        records.update(u32::try_from(raw.len())?.to_le_bytes());
+        records.update(raw);
+        Ok(())
+    })?;
     let mut public = context.to_vec();
     public.extend_from_slice(&bound.point);
     public.extend_from_slice(&bound.claim);
-    public.extend_from_slice(keccak256(records).as_slice());
+    public.extend_from_slice(records.finalize().as_slice());
     Ok(public)
 }
 

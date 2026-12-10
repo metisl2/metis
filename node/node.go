@@ -87,6 +87,7 @@ type nodeRuntime struct {
 
 // Node's working state is driven serially by its in-process coordinator.
 type Node struct {
+	replayEvidence   retainedRange
 	replaySource     *replaySource
 	l1Archive        *l1source.Archive
 	l1AnchorMaturity time.Duration
@@ -285,6 +286,14 @@ func (n *Node) restore(ctx context.Context) error {
 		}
 	}
 
+	if n.halted {
+		if pendingRange, err := n.cl.Has([]byte(rangeIntentKey)); pendingRange || err != nil {
+			return err
+		}
+	}
+	if err := n.restoreEvidenceRange(ctx); err != nil {
+		return err
+	}
 	if rawdb.ReadHeadBlockHash(n.el) != n.head.ExecutionHash || rawdb.ReadHeadHeaderHash(n.el) != n.head.ExecutionHash {
 		return errors.New("execution installation ahead of recoverable common head")
 	}
@@ -410,7 +419,11 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 	}
 	telemetry.Height(ctx, next.head.H)
 	previousPublication := n.source.parentRoot
-	if err = n.publish(next, plan, storage.RecordKey(next.head.H), data); err != nil {
+	replay, err := r.ReplayInputs()
+	if err != nil {
+		return err
+	}
+	if err = n.publish(next, plan, &replay, r); err != nil {
 		return err
 	}
 	telemetry.From(ctx).InstalledHead(ctx, &r.Header, next.head.E, n.source.parentRoot != previousPublication)
@@ -565,7 +578,7 @@ func (n *Node) archiveVaultFlows(rows ethdb.KeyValueWriter, c *execution.Candida
 	return rows.Put(storage.VaultFlowKey(c.Block.Hash()), raw)
 }
 
-func (n *Node) archiveTransition(next transition, plan common.Hash, key, data []byte) error {
+func (n *Node) archiveTransition(next transition, plan common.Hash, replay *protocol.ReplayRecord, signed *protocol.Record, intent *rangeInstallIntent) error {
 	var elWitness *stateless.Witness
 	if next.candidate != nil {
 		elWitness = next.candidate.Witness
@@ -590,7 +603,16 @@ func (n *Node) archiveTransition(next transition, plan common.Hash, key, data []
 			return err
 		}
 	}
-	if err = rows.Put(key, data); err != nil {
+	if intent == nil {
+		err = storage.StoreReplay(rows, replay, signed)
+	} else {
+		key := storage.SignatureReplayKey(next.head.H)
+		if intent.Finalized != nil {
+			key = storage.FinalizedReplayKey(next.head.H)
+		}
+		err = storage.StoreRangeReplay(rows, replay, key, intent.Artifact)
+	}
+	if err != nil {
 		return err
 	}
 	if err = n.archiveRecordSource(rows, next, plan); err != nil {
@@ -632,12 +654,12 @@ func (n *Node) archiveRecordSource(rows ethdb.Batch, next transition, plan commo
 	return nil
 }
 
-func (n *Node) publish(next transition, plan common.Hash, key, data []byte) error {
+func (n *Node) publish(next transition, plan common.Hash, replay *protocol.ReplayRecord, signed *protocol.Record) error {
 	encoded, err := protocol.MarshalSSZ(&next.head)
 	if err != nil {
 		return err
 	}
-	if err := n.archiveTransition(next, plan, key, data); err != nil {
+	if err := n.archiveTransition(next, plan, replay, signed, nil); err != nil {
 		return err
 	}
 	if n.afterSync != nil {

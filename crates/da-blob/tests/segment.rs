@@ -39,6 +39,47 @@ fn published_segment_and_pair_match_go_openings() -> anyhow::Result<()> {
 }
 
 #[test]
+fn single_blob_can_expand_beyond_blob_capacity() -> anyhow::Result<()> {
+    use metis_da_blob::CAPACITY;
+    use metis_protocol::normal::ReplayRecord;
+    use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+    use ssz::{Decode, Encode};
+    let signed =
+        ReplayRecord::from_ssz_bytes(include_bytes!("../../../spec/testvectors/normal.ssz"))
+            .unwrap();
+    let record = signed.replay_inputs().as_ssz_bytes();
+    let framed = [&u32::try_from(record.len())?.to_le_bytes()[..], &record].concat();
+    let count = CAPACITY / framed.len() + 1;
+    let raw = framed.repeat(count);
+    let compressed = compress_to_vec(raw.as_slice(), CompressionLevel::Fastest);
+    let mut segments = Vec::new();
+    segments.extend(1u16.to_le_bytes());
+    segments.extend(u32::try_from(count)?.to_le_bytes());
+    segments.extend(u64::try_from(raw.len())?.to_le_bytes());
+    segments.extend(u64::try_from(compressed.len())?.to_le_bytes());
+    segments.extend(compressed);
+    let stream = metis_da_blob::manifest::encode_proven_stream(&segments, &Default::default())?;
+    assert!(raw.len() > CAPACITY && stream.len() <= CAPACITY);
+    let mut blob = [0; BLOB_BYTES];
+    for (field, bytes) in blob
+        .as_chunks_mut::<32>()
+        .0
+        .iter_mut()
+        .zip(stream.chunks(31))
+    {
+        field[1..1 + bytes.len()].copy_from_slice(bytes);
+    }
+    let mut context = [0; SEGMENT_CONTEXT_BYTES];
+    context[132..].copy_from_slice(&u32::try_from(stream.len())?.to_be_bytes());
+    let public = segment_public_values(&context, &blob)?;
+    assert_eq!(
+        &public[public.len() - 32..],
+        alloy_primitives::keccak256(raw).as_slice()
+    );
+    Ok(())
+}
+
+#[test]
 fn zstd_and_plain_record_share_replay_commitment() -> anyhow::Result<()> {
     use alloy_primitives::B256;
     use metis_da_blob::manifest::{BatchManifest, ReplayAccumulator};
@@ -59,7 +100,7 @@ fn zstd_and_plain_record_share_replay_commitment() -> anyhow::Result<()> {
     use ssz::{Decode, Encode};
     let signed = ReplayRecord::from_ssz_bytes(raw).unwrap();
     let unsigned = signed.replay_inputs().as_ssz_bytes();
-    let expanded_bytes = 4 + 4 + unsigned.len();
+    let expanded_bytes = 4 + 4 + 4 + unsigned.len();
     let actual = m.bind_replay(
         hash("Batch"),
         hash("Settlement"),
@@ -112,10 +153,29 @@ fn maximum_signed_record_matches_geth_openings() -> anyhow::Result<()> {
     let mut stream = Vec::new();
     let mut raw_bytes = 0;
     let mut merged_body = Vec::new();
+    let mut keys = std::collections::BTreeMap::new();
+    let mut unrelated_signer = None;
     use ssz::{Decode, Encode};
     for step in history["Steps"].as_array().unwrap() {
         let record = hex::decode(step["Record"].as_str().unwrap().strip_prefix("0x").unwrap())?;
         let signed = metis_protocol::normal::ReplayRecord::from_ssz_bytes(&record).unwrap();
+        if unrelated_signer.is_none() {
+            unrelated_signer = signed.signer_keys.first().map(|key| {
+                (
+                    key.id(signed.open.instance),
+                    key.algorithm,
+                    key.public_key.to_vec(),
+                )
+            });
+        }
+        if signed.header.kind == 1 {
+            for witness in signed.key_reveal_witnesses.iter() {
+                keys.insert(
+                    witness.reveal.key_id,
+                    (witness.reveal.algorithm, witness.public_key.to_vec()),
+                );
+            }
+        }
         let record = signed.replay_inputs().as_ssz_bytes();
         let length = (record.len() + 4) as u64;
         stream.extend_from_slice(&0u16.to_le_bytes());
@@ -144,13 +204,99 @@ fn maximum_signed_record_matches_geth_openings() -> anyhow::Result<()> {
             })
             .collect()
     };
-    let frame = |segments: &[u8]| [&(segments.len() as u32).to_le_bytes()[..], segments].concat();
-    let expanded_bytes = 4 + raw_bytes;
-    let stream = frame(&stream);
+    let mut dictionary = (keys.len() as u32).to_le_bytes().to_vec();
+    for (id, (alg, key)) in &keys {
+        dictionary.extend(alg.to_le_bytes());
+        dictionary.extend(id);
+        dictionary.extend((key.len() as u32).to_le_bytes());
+        dictionary.extend(key);
+    }
+    let frame = |segments: &[u8]| {
+        [
+            &(segments.len() as u32).to_le_bytes()[..],
+            segments,
+            &dictionary,
+        ]
+        .concat()
+    };
+    let expanded_bytes = 4 + raw_bytes + dictionary.len();
+    let key_refs = keys
+        .iter()
+        .map(|(id, (alg, key))| (*id, (*alg, key.as_slice())))
+        .collect();
+    let segments = stream;
+    let stream = frame(&segments);
+    use metis_da_blob::manifest::{encode_proven_stream, visit_proven_stream};
+    assert_eq!(encode_proven_stream(&segments, &key_refs)?, stream);
+    assert_eq!(
+        visit_proven_stream(&stream, expanded_bytes, |_| Ok(()))?,
+        key_refs
+    );
+    if std::env::var_os("METIS_MEASURE_DICTIONARY").is_some() {
+        let iterations = 100;
+        let start = std::time::Instant::now();
+        for _ in 0..iterations {
+            let decoded =
+                visit_proven_stream(std::hint::black_box(&stream), expanded_bytes, |_| Ok(()))?;
+            std::hint::black_box(decoded);
+        }
+        eprintln!(
+            "NONE bytes={} expanded={} keys={} mean_decode_us={:.1}",
+            stream.len(),
+            expanded_bytes,
+            keys.len(),
+            start.elapsed().as_secs_f64() * 1e6 / f64::from(iterations)
+        );
+    }
     assert_eq!(
         stream.len(),
         manifest.encodedLength as usize,
         "original byte stream"
+    );
+    let dictionary_start = stream.len() - dictionary.len();
+    let entry_size = 38 + 1952;
+    assert_eq!(dictionary.len(), 4 + 14 * entry_size);
+    for offset in [0, 4, 4 + 2, 4 + 34, 4 + 38] {
+        let mut replaced = stream.clone();
+        replaced[dictionary_start + offset] ^= 1;
+        assert!(
+            metis_da_blob::manifest::visit_proven_stream(&replaced, expanded_bytes, |_| Ok(()))
+                .is_err()
+        );
+    }
+    let mut duplicate = stream.clone();
+    duplicate.copy_within(
+        dictionary_start + 4..dictionary_start + 4 + entry_size,
+        dictionary_start + 4 + entry_size,
+    );
+    assert!(
+        metis_da_blob::manifest::visit_proven_stream(&duplicate, expanded_bytes, |_| Ok(()))
+            .is_err()
+    );
+    let mut missing = key_refs.clone();
+    missing.pop_first();
+    assert_eq!(
+        encode_proven_stream(&segments, &missing)
+            .unwrap_err()
+            .to_string(),
+        "missing public key dictionary entry"
+    );
+    let (id, algorithm, key) = unrelated_signer.unwrap();
+    let mut extra = key_refs.clone();
+    assert!(extra.insert(id, (algorithm, &key)).is_none());
+    assert_eq!(
+        encode_proven_stream(&segments, &extra)
+            .unwrap_err()
+            .to_string(),
+        "unreferenced dictionary entry"
+    );
+    let mut reversed = stream.clone();
+    reversed[dictionary_start + 4..dictionary_start + 4 + 2 * entry_size].rotate_left(entry_size);
+    assert_eq!(
+        visit_proven_stream(&reversed, expanded_bytes, |_| Ok(()))
+            .unwrap_err()
+            .to_string(),
+        "invalid dictionary entry"
     );
     let blobs = pack(&stream);
     let id = hash(&vector["Batch"]);

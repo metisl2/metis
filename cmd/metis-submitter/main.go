@@ -26,8 +26,11 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
-func serve(ctx context.Context, a *da.Archive, addr string, output io.Writer) error {
+func serve(ctx context.Context, a *da.Archive, addr, proverTokenFile string, output io.Writer) error {
 	mux := http.NewServeMux()
+	if err := registerProverInputs(mux, a, proverTokenFile); err != nil {
+		return err
+	}
 	mux.HandleFunc("GET /batches", func(w http.ResponseWriter, r *http.Request) {
 		var after uint64
 		if value := r.URL.Query().Get("after"); value != "" {
@@ -116,6 +119,7 @@ func main() {
 		return prepareInstalled(cmd.Context(), *db, *dir, *source, *settlement, *through, *duration, !*plain, *next)
 	}
 	server := &cobra.Command{Use: "serve", Args: cobra.NoArgs}
+	token := server.Flags().String("prover-token-file", "", "bearer token file for private prover input reads")
 	addr := server.Flags().String("listen", "127.0.0.1:8080", "Prepared read API address")
 	server.RunE = func(cmd *cobra.Command, _ []string) error {
 		if *db == "" {
@@ -126,9 +130,9 @@ func main() {
 			return err
 		}
 		defer func() { _ = a.Close() }()
-		return serve(cmd.Context(), a, *addr, cmd.OutOrStdout())
+		return serve(cmd.Context(), a, *addr, *token, cmd.OutOrStdout())
 	}
-	root.AddCommand(rangeCommand(db, dir, source), prepare, server, publishCommand(source), publicationStatusCommand(), followCommand(db, source))
+	root.AddCommand(inputPinCommand(db), releaseInputsCommand(db, dir, source), rangeCommand(db, dir, source), prepare, server, publishCommand(source), publicationStatusCommand(), followCommand(db, source))
 	cli.Execute(root)
 }
 

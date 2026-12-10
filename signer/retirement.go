@@ -1,0 +1,292 @@
+package signer
+
+import (
+	"bytes"
+	"errors"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethdb"
+
+	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/storage"
+)
+
+type SigningRetirement struct {
+	NetworkInstanceID, KeyID common.Hash
+	Through                  uint64
+	LastBlockID, AcceptedID  common.Hash
+}
+
+type journalIdentity struct{ Network, KeyID common.Hash }
+
+const journalIdentityKey = "signing-identity"
+const retirementKey = "signing-retirement"
+
+func (s *Signer) loadRetirement() error {
+	has, err := s.db.Has([]byte(retirementKey))
+	if err != nil || !has {
+		return err
+	}
+	raw, err := s.db.Get([]byte(retirementKey))
+	if err != nil {
+		return err
+	}
+	if err := protocol.UnmarshalSSZ(&s.retirement, raw); err != nil {
+		return err
+	}
+	a := s.retirement
+	if a.Through == 0 || a.AcceptedID == (common.Hash{}) || a.LastBlockID == (common.Hash{}) || a.KeyID != common.Hash(s.publicKey.ID(protocol.NetworkInstanceID(a.NetworkInstanceID))) {
+		return errors.New("invalid signing retirement identity")
+	}
+	s.retiredThrough.Store(a.Through)
+	return nil
+}
+
+func (s *Signer) guardHeight(h uint64) error {
+	if s.historyError != nil {
+		return s.historyError
+	}
+	if s.retirementCommitError != nil {
+		return s.retirementCommitError
+	}
+	if s.retirement.Through != 0 && (!s.retirementVerified || h <= s.retirement.Through) {
+		return errors.New("height fenced by signer retirement")
+	}
+	return nil
+}
+
+// ReconcileBatch checks all local material even when CL pruning commits first.
+// Only the retiring call stages deletion, in the batch that seals the new fence.
+func (s *Signer) ReconcileBatch(start uint64, a SigningRetirement, load func(uint64) (protocol.ReplayRecord, error), verify func(SigningRetirement) error, retire bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.retirementCommitError != nil {
+		return s.retirementCommitError
+	}
+	if pending, err := storage.PendingRemoteSigning(s.db); err != nil || pending || s.pendingRemote {
+		return errors.Join(err, ErrSigningResponseUnknown)
+	}
+	if a.AcceptedID == (common.Hash{}) || a.LastBlockID == (common.Hash{}) || a.Through == 0 || start == 0 || start > a.Through || a.KeyID != common.Hash(s.publicKey.ID(protocol.NetworkInstanceID(a.NetworkInstanceID))) {
+		return errors.New("invalid retirement identity or interval")
+	}
+	if err := s.bindNetwork(a.NetworkInstanceID); err != nil {
+		return err
+	}
+	if err := verify(a); err != nil {
+		return err
+	}
+	old := s.retirement
+	if old.Through != 0 {
+		if old.KeyID != a.KeyID || old.NetworkInstanceID != a.NetworkInstanceID {
+			return errors.New("retirement scope changed")
+		}
+		if err := verify(old); err != nil {
+			return err
+		}
+		if old.Through >= a.Through {
+			return nil
+		}
+	}
+	if start != old.Through+1 && retire {
+		return errors.New("gap in signer retirement")
+	}
+	var rows ethdb.Batch
+	if retire {
+		rows = s.db.NewBatch()
+		defer rows.Close()
+	}
+	if err := s.reconcileDuties(start, a, load, rows); err != nil {
+		return err
+	}
+	if !retire {
+		return nil
+	}
+	raw, err := protocol.MarshalSSZ(&a)
+	if err != nil {
+		return err
+	}
+	if err := rows.Put([]byte(retirementKey), raw); err != nil {
+		return err
+	}
+	if err := rows.Write(); err != nil {
+		// A failed commit may already be visible. Reopen the journal to
+		// determine which atomic state survived before allowing dispatch.
+		s.retirementCommitError = err
+		return err
+	}
+	s.retirement = a
+	if err := s.db.SyncKeyValue(); err != nil {
+		s.retirementCommitError = err
+		return err
+	}
+	// Retirement only checks the finalized interval. Preserve the startup
+	// fence until CheckHistory has authenticated the remaining duties.
+	s.retiredThrough.Store(a.Through)
+	return nil
+}
+
+func (s *Signer) checkRetiredMaterials(r *protocol.ReplayRecord, rows ethdb.Batch) error {
+	notice, _, err := r.Body.Evidence()
+	if err != nil {
+		return err
+	}
+	at, raw, err := s.PreparedDelivery(r.Header.Height)
+	if err != nil {
+		return err
+	}
+	if raw != nil {
+		delivery, err := protocol.DecodeCandidateDelivery(raw, r.Winner.Descriptor)
+		deadline := r.Selection.RevealDeadline
+		if notice != nil {
+			deadline = notice.RevealDeadline
+		}
+		late := protocol.CommitResult(r.Header.Kind) == protocol.NoReveal && at > deadline
+		if err != nil || !late && (at > r.Header.Time || !bytes.Equal(delivery.OriginalInput, r.OriginalInput)) {
+			return errors.Join(err, errors.New("unresolved prepared delivery"))
+		}
+	}
+	selection, err := r.Selection.SelectionID()
+	if err != nil {
+		return err
+	}
+	return storage.StageRetiredDuties(s.db, rows, r, func(p protocol.SigningPurpose, scope []uint64, body []byte, request common.Hash) error {
+		return s.checkRetirementIntent(r, selection, p, scope, body, request)
+	}, func(a *protocol.DeliveryAuthorization) error {
+		round := a.Recovery.DecisionRecoveryRound
+		if a.Open.Open != r.Open || a.Selected.Selection != r.Selection || round > r.Body.DecisionRecoveryRound {
+			return errors.New("unresolved delivery authorization")
+		}
+		if round != 0 && round == r.Body.DecisionRecoveryRound && (notice == nil || a.Recovery.ActualRecoveryNotice == nil || a.Recovery.ActualRecoveryNotice.Notice != *notice) {
+			return errors.New("conflicting authorized recovery notice")
+		}
+		return nil
+	})
+}
+
+func (s *Signer) RetiredThrough() uint64 {
+	return s.retiredThrough.Load()
+}
+
+func signingRequestID(key protocol.Hash, digest protocol.SignDigest) common.Hash {
+	return crypto.Keccak256Hash([]byte("METIS_LOCAL_SIGN_REQUEST"), key[:], digest[:])
+}
+
+func (s *Signer) reconcileDuties(start uint64, a SigningRetirement, load func(uint64) (protocol.ReplayRecord, error), rows ethdb.Batch) error {
+	for h := start; ; h++ {
+		r, err := load(h)
+		if err != nil {
+			return err
+		}
+		if r.Header.Height != h || r.Open.Instance != a.NetworkInstanceID {
+			return errors.New("wrong signer replay history")
+		}
+		if err := s.checkReplayDecision(&r, rows); err != nil {
+			return err
+		}
+		if h == a.Through {
+			break
+		}
+	}
+	return nil
+}
+
+func (s *Signer) checkRetirementIntent(r *protocol.ReplayRecord, selection common.Hash, p protocol.SigningPurpose, scope []uint64, body []byte, request common.Hash) error {
+	var err error
+	var digest protocol.SignDigest
+	switch p {
+	case protocol.OpenSigning:
+		var open protocol.Open
+		if err := protocol.UnmarshalSSZ(&open, body); err != nil {
+			return err
+		}
+		digest, err = protocol.SigningDigest(p, &open)
+		if len(scope) != 1 || open.Attempt != scope[0] || open.Attempt > r.Open.Attempt || open.Parent != r.Open.Parent || open.Instance != r.Open.Instance || open.Height != r.Open.Height {
+			return errors.New("unresolved open attempt")
+		}
+	case protocol.BidSigning:
+		var bid protocol.Bid
+		if err := protocol.UnmarshalSSZ(&bid, body); err != nil {
+			return err
+		}
+		digest, err = protocol.SigningDigest(p, &bid)
+		if len(scope) != 2 || scope[0] > r.Open.Attempt || bid.Amount != scope[1] || bid.SequencerKeyID != s.publicKey.ID(protocol.NetworkInstanceID(r.Open.Instance)) || scope[0] == r.Open.Attempt && bid.AuctionID != r.Selection.AuctionID {
+			return errors.New("unresolved bid revision")
+		}
+	case protocol.NoticeSigning:
+		var n protocol.RecoveryNotice
+		if err := protocol.UnmarshalSSZ(&n, body); err != nil {
+			return err
+		}
+		digest, err = protocol.SigningDigest(p, &n)
+		if len(scope) != 1 || scope[0] != n.RecoveryRound || n.RecoveryRound > r.Body.DecisionRecoveryRound || n.SelectionID != protocol.Hash(selection) || n.AuctionID != protocol.Hash(r.Selection.AuctionID) {
+			return errors.New("unresolved recovery duty")
+		}
+	case protocol.SelectionSigning, protocol.ResultSigning:
+		if p == protocol.SelectionSigning {
+			digest, err = protocol.SigningDigest(p, &r.Selection)
+		} else {
+			digest, err = protocol.SigningDigest(p, &r.Header)
+		}
+		if len(scope) != 0 {
+			return errors.New("invalid height-wide signing scope")
+		}
+	}
+	if err != nil {
+		return err
+	}
+	key := s.publicKey.ID(protocol.NetworkInstanceID(r.Open.Instance))
+	if signingRequestID(key, digest) != request {
+		return errors.New("signer intent belongs to another network or key")
+	}
+	return nil
+}
+
+// BindNetwork checks the exclusive operator journal before any role-specific
+// service can create auxiliary duties. Embedded signers also bind on first use.
+func (s *Signer) BindNetwork(network common.Hash) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.bindNetwork(network)
+}
+func (s *Signer) bindNetwork(network common.Hash) error {
+	owner := journalIdentity{network, common.Hash(s.publicKey.ID(protocol.NetworkInstanceID(network)))}
+	if s.journalOwner != nil {
+		if *s.journalOwner != owner {
+			return storage.ErrConflictingSigningIntent
+		}
+		return nil
+	}
+	if a := s.retirement; a.Through != 0 && (a.NetworkInstanceID != network || a.KeyID != owner.KeyID) {
+		return storage.ErrConflictingSigningIntent
+	}
+	has, err := s.db.Has([]byte(journalIdentityKey))
+	if err != nil {
+		return err
+	}
+	raw, err := protocol.MarshalSSZ(&owner)
+	if err != nil {
+		return err
+	}
+	if has {
+		prior, err := s.db.Get([]byte(journalIdentityKey))
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(prior, raw) {
+			return storage.ErrConflictingSigningIntent
+		}
+	} else {
+		if err := s.db.Put([]byte(journalIdentityKey), raw); err != nil {
+			return err
+		}
+		if err := s.db.SyncKeyValue(); err != nil {
+			return err
+		}
+	}
+	s.journalOwner = &owner
+	return nil
+}
+
+// CompactJournal reclaims pages released by committed retirement batches.
+func (s *Signer) CompactJournal() error { return s.db.Compact(nil, nil) }

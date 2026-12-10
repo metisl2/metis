@@ -45,6 +45,12 @@ var (
 	descBackgroundRejectionsTotal          = prometheus.NewDesc("metis_background_rejections_total", "Background budget admission rejections.", nil, nil)
 	descHistoryAvailableFromHeight         = prometheus.NewDesc("metis_history_available_from_height", "Available history lower bound in H for CL state and E otherwise.", []string{"dataset"}, nil)
 	descLogIndexAvailableToHeight          = prometheus.NewDesc("metis_log_index_available_to_height", "Highest indexed execution block.", nil, nil)
+	descSignaturePruned                    = prometheus.NewDesc("metis_signature_pruned_through_height", "Last completely reclaimed finalized Batch endpoint.", nil, nil)
+	descSignatureReleased                  = prometheus.NewDesc("metis_signature_released_bytes_total", "Logical sidecar and PoP value bytes reclaimed.", nil, nil)
+	descSignerRetired                      = prometheus.NewDesc("metis_signer_retired_through_height", "Highest consensus height fenced by the signer retirement journal.", nil, nil)
+	descSignerDiskDelta                    = prometheus.NewDesc("metis_signer_compaction_disk_delta_bytes", "Net change in signer database file bytes over the last retirement compaction.", nil, nil)
+	descSignatureDiskDelta                 = prometheus.NewDesc("metis_signature_compaction_disk_delta_bytes", "Net change in CL database file bytes over the last signature compaction.", nil, nil)
+	descSignatureLag                       = prometheus.NewDesc("metis_signature_prune_lag_heights", "Heights beyond the signature window pending reclamation.", nil, nil)
 	descWitnessPrunedThroughHeight         = prometheus.NewDesc("metis_witness_pruned_through_height", "Highest consecutively pruned witness height.", nil, nil)
 	descP2pConnections                     = prometheus.NewDesc("metis_p2p_connections", "Open transport connections.", []string{"direction", "transport"}, nil)
 	descP2pConnectedPeers                  = prometheus.NewDesc("metis_p2p_connected_peers", "Distinct connected peers.", nil, nil)
@@ -78,6 +84,12 @@ func (c nodeCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- descBackgroundRejectionsTotal
 	ch <- descHistoryAvailableFromHeight
 	ch <- descLogIndexAvailableToHeight
+	ch <- descSignaturePruned
+	ch <- descSignatureReleased
+	ch <- descSignerRetired
+	ch <- descSignerDiskDelta
+	ch <- descSignatureDiskDelta
+	ch <- descSignatureLag
 	ch <- descWitnessPrunedThroughHeight
 	ch <- descP2pConnections
 	ch <- descP2pConnectedPeers
@@ -103,6 +115,7 @@ func (c nodeCollector) Collect(ch chan<- prometheus.Metric) {
 	view := s.node.History()
 	head, source, halted := view.Head(), view.SourceStatus(), view.Halted()
 	s.statusMu.RLock()
+	delta, signerDelta := s.lastSignatureDiskDelta, s.lastSignerDiskDelta
 	state, ranges := s.progress.State, s.ranges
 	s.statusMu.RUnlock()
 	if halted {
@@ -144,6 +157,18 @@ func (c nodeCollector) Collect(ch chan<- prometheus.Metric) {
 	if ranges.LogIndexFrom != nil && ranges.LogIndexTo != nil {
 		ch <- prometheus.MustNewConstMetric(descHistoryAvailableFromHeight, prometheus.GaugeValue, float64(*ranges.LogIndexFrom), "log_index")
 		ch <- prometheus.MustNewConstMetric(descLogIndexAvailableToHeight, prometheus.GaugeValue, float64(*ranges.LogIndexTo))
+	}
+	if s.signer != nil {
+		ch <- prometheus.MustNewConstMetric(descSignerRetired, prometheus.GaugeValue, float64(s.signer.RetiredThrough()))
+		ch <- prometheus.MustNewConstMetric(descSignerDiskDelta, prometheus.GaugeValue, float64(signerDelta))
+	}
+	if progress, err := view.SignatureProgress(); err == nil {
+		ch <- prometheus.MustNewConstMetric(descSignaturePruned, prometheus.GaugeValue, float64(progress.Through))
+		ch <- prometheus.MustNewConstMetric(descSignatureReleased, prometheus.CounterValue, float64(progress.ReleasedBytes))
+		limit := head.H - min(head.H, s.retention.SignatureHistory)
+		ch <- prometheus.MustNewConstMetric(descSignatureLag, prometheus.GaugeValue, float64(limit-min(limit, progress.Through)))
+
+		ch <- prometheus.MustNewConstMetric(descSignatureDiskDelta, prometheus.GaugeValue, float64(delta))
 	}
 	ch <- prometheus.MustNewConstMetric(descWitnessPrunedThroughHeight, prometheus.GaugeValue, float64(ranges.WitnessPrunedThrough))
 	counts := make(map[[2]string]int)

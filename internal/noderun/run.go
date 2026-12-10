@@ -17,6 +17,8 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/proofverify"
 	"github.com/metisl2/metis/internal/telemetry"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/p2p"
@@ -103,7 +105,19 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 	defer func() { _ = n.Close() }()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	s := &service{dataDir: dir, metrics: metrics, node: n, mu: n.Coordinator(), index: cfg.OperatorIndex, observer: cfg.Role == ObserverRole, archives: archives, image: img, retention: retention, historyWake: make(chan struct{}, 1)}
+	s := &service{dataDir: dir, metrics: metrics, node: n, mu: n.Coordinator(), index: cfg.OperatorIndex, observer: cfg.Role == ObserverRole, archives: archives, image: img, retention: retention, historyWake: make(chan struct{}, 1), signatureWake: make(chan struct{}, 1)}
+	if cfg.SignatureVerifier != "" {
+		var v *proofverify.SignatureVerifier
+		s.proofConfig, err = jsonfile.Read[proofverify.SignatureConfig](cfg.SignatureVerifier)
+		if err == nil {
+			v, err = proofverify.NewSignatureVerifier(s.proofConfig)
+		}
+		if err != nil {
+			telemetry.Log(ctx, slog.LevelWarn, "signature verifier unavailable", "error", err)
+		} else {
+			s.proofVerifier = v
+		}
+	}
 	if err := s.openHost(cfg, dir); err != nil {
 		return err
 	}
@@ -152,6 +166,7 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 	telemetry.Log(ctx, slog.LevelInfo, "node ready")
 	var historyWorkers sync.WaitGroup
 	historyWorkers.Go(func() { s.maintainHistory(ctx) })
+	historyWorkers.Go(func() { s.maintainSignatureHistory(ctx) })
 	s.signalHistory()
 	defer func() { cancel(); historyWorkers.Wait() }()
 	if cfg.Role == ObserverRole {

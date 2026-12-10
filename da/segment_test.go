@@ -41,7 +41,7 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	padding := MaxBatchBytes - segmentStreamExtentBytes - heights*(segmentRecordExtentBytes+base)
+	padding := MaxBatchBytes - emptyCarrierOverhead - heights*(segmentRecordExtentBytes+base)
 	for _, extra := range []int{0, 1} {
 		t.Run(fmt.Sprint(MaxBatchBytes+extra), func(t *testing.T) {
 			var batch batchStream
@@ -97,7 +97,7 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			frame, err := frameProvenSegments(batch.stream)
+			frame, err := frameProvenSegments(batch.stream, batch.keys)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -153,7 +153,7 @@ func TestSegmentOpening(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	segment, err = frameProvenSegments(segment)
+	segment, err = frameProvenSegments(segment, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -304,7 +304,7 @@ func TestMaximumRecoveryCarriers(t *testing.T) {
 		if err != nil || binary.LittleEndian.Uint16(sealed) != c.codec {
 			t.Fatal("codec selection", err)
 		}
-		m, blobs, hashes, err := packManifest(base, sealed)
+		m, blobs, hashes, err := packManifest(base, sealed, nil)
 		if err != nil || len(blobs) != c.blobs {
 			t.Fatal("blob count", len(blobs), err)
 		}

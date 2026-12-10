@@ -136,9 +136,21 @@ func (q HeaderRangeRequest) EncodePage(node HeaderSource) ([]byte, error) {
 	return protocol.MarshalSSZ(&page)
 }
 
-func (h *Host) pullHistory(ctx context.Context, id peer.ID, remote protocol.Head, head func() protocol.Head, install func(context.Context, storage.ReplayBundle) error) error {
-	local := head()
+func (h *Host) pullHistory(ctx context.Context, id peer.ID, remote protocol.Head, history HistoryHead, tryRange func(uint64) (bool, error), install func(context.Context, storage.ReplayBundle) error) error {
+	local := history.Head()
 	for local.H < remote.H {
+		advanced, err := tryRange(local.H)
+		if err != nil {
+			return err
+		}
+		if advanced {
+			next := history.Head()
+			if next.H <= local.H {
+				return errors.New("evidence range made no progress")
+			}
+			local = next
+			continue
+		}
 		b, err := h.FetchBundle(ctx, id, local.H+1)
 		if err != nil {
 			return err
@@ -150,11 +162,21 @@ func (h *Host) pullHistory(ctx context.Context, id peer.ID, remote protocol.Head
 			}
 			return err
 		}
-		next := head()
+		next := history.Head()
 		if next.H != local.H+1 {
 			return errors.New("peer returned wrong height")
 		}
 		local = next
+	}
+	if local.H > remote.H {
+		// A complete proof can extend beyond the peer's earlier status sample.
+		id, err := history.BlockIDAt(remote.H)
+		if err != nil {
+			return err
+		}
+		if id == remote.BlockID {
+			return nil
+		}
 	}
 	if local != remote {
 		return errors.New("advertised head differs from signed history")

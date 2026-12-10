@@ -42,6 +42,11 @@ func init() {
 	}
 }
 
+// PublicKeySize returns the canonical opening length for a registered algorithm.
+func PublicKeySize(algorithm uint16) int {
+	return signatureRegistry.Algorithms[algorithm].PublicKeyBytes
+}
+
 // SignaturePolicy is selected by a trusted Protocol Profile ID.
 type SignaturePolicy struct{ algorithms []uint16 }
 
@@ -64,7 +69,7 @@ func (p SignaturePolicy) Validate(key SigningKey) error {
 	if !p.Allows(key.Algorithm) {
 		return ErrUnsupportedSignatureAlgorithm
 	}
-	if len(key.PublicKey) != signatureRegistry.Algorithms[key.Algorithm].PublicKeyBytes {
+	if len(key.PublicKey) != PublicKeySize(key.Algorithm) {
 		return errors.New("incorrect native public key length")
 	}
 	return nil

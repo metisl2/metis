@@ -5,7 +5,6 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/protocol"
-	"github.com/metisl2/metis/storage"
 )
 
 func (n *Node) RouteAuthority() consensus.RouteAuthority {
@@ -16,7 +15,7 @@ func (n *Node) RecoveryRecord(req protocol.RecoveryRequest, peer []byte, now uin
 	if req.Height == 0 || req.Height > n.head.H {
 		return nil, errors.New("decision not installed")
 	}
-	data, err := n.cl.Get(storage.RecordKey(req.Height))
+	data, err := n.Records().InstalledRecord(req.Height)
 	if err != nil {
 		return nil, err
 	}

@@ -1,0 +1,896 @@
+// Package node installs authenticated consensus and execution history.
+package node
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/ethdb"
+
+	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/storage"
+)
+
+const rangeIntentKey = "metis/pending-evidence-range"
+const rangeProgressKey = "metis/pending-evidence-height"
+
+// EvidenceHeight supplies one missing height. Witness is consumed in isolation
+// before recording the installation intent and is regenerated during commit.
+type EvidenceHeight struct {
+	Record          protocol.ReplayRecord
+	Source, Witness []byte
+	Keys            map[protocol.Hash]protocol.SigningKey
+}
+
+type rangeStep struct {
+	Record []byte
+	Source []byte
+	Head   protocol.Head
+}
+
+type rangeInstallIntent struct {
+	Finalized *finalizedRangeEvidence `json:",omitempty"`
+	Parent    protocol.Head
+	Artifact  common.Hash
+	Steps     []rangeStep
+}
+
+func signatureArtifactKey(id common.Hash) []byte {
+	return append([]byte("signature-artifact/"), id[:]...)
+}
+func signatureCoverageKey(h uint64) []byte {
+	return binary.BigEndian.AppendUint64([]byte("signature-coverage/"), h)
+}
+
+// SignatureEvidence returns retained verified coverage of a published height.
+func (n *History) SignatureEvidence(h uint64) (*protocol.ProofArtifact, error) {
+	if h == 0 || h > n.head.H {
+		return nil, errors.New("height outside installed history")
+	}
+	ref, err := n.evidenceRange(signatureCoverageKey(h))
+	if err != nil || ref.ID == (common.Hash{}) {
+		return nil, err
+	}
+	raw, err := n.cl.Get(signatureArtifactKey(ref.ID))
+	if err != nil {
+		return nil, err
+	}
+	var a protocol.ProofArtifact
+	if err := protocol.UnmarshalSSZ(&a, raw); err != nil {
+		return nil, err
+	}
+	id, err := a.ID()
+	if err != nil || ref.ID != id {
+		return nil, errors.New("retained proof identity mismatch")
+	}
+	return &a, nil
+}
+
+// InstallSignatureRange requires the coordinator and a caller that has checked
+// live signer obligations. load supplies missing suffixes and any snapshot prefix
+// that must be reconstructed from Genesis.
+func (n *Node) InstallSignatureRange(ctx context.Context, profile common.Hash, v protocol.SignatureProofVerifier, a *protocol.ProofArtifact, load func(uint64) (EvidenceHeight, error)) error {
+	if n.halted {
+		return consensus.ErrSafetyHalt
+	}
+	if a == nil || v == nil || a.Kind != protocol.SignatureRangeProof {
+		return errors.New("missing signature proof or verifier")
+	}
+	j, err := protocol.ParseSignaturePublicValues(a.PublicValues)
+	if err != nil {
+		return err
+	}
+	if profile != j.SignatureProfileID {
+		return errors.New("wrong signature profile")
+	}
+	id, err := a.ID()
+	if err != nil {
+		return err
+	}
+	return n.installEvidenceRange(ctx, j, id, a, v, nil, load)
+}
+
+type finalizedRangeEvidence struct {
+	Route    common.Hash
+	Record   protocol.FinalizedRange
+	Manifest da.BatchManifest
+}
+
+func finalityEvidenceKey(id common.Hash) []byte {
+	return append([]byte("installed-finality/"), id[:]...)
+}
+func finalizedManifestKey(id common.Hash) []byte {
+	return append([]byte("finalized-manifest/"), id[:]...)
+}
+
+// FinalizedCandidates returns facts authenticated by this node's own L1 verifier,
+// including endpoints ahead of its local execution head.
+func (n *History) FinalizedCandidates(after uint64) []protocol.FinalizedRange {
+	view := n.settlement.current.Load()
+	if view == nil {
+		return nil
+	}
+	var out []protocol.FinalizedRange
+	for _, r := range view.FinalizedRecords {
+		if r.Head.H > after && r.BatchID != (common.Hash{}) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func (n *History) FinalizedManifest(id common.Hash) ([]byte, error) {
+	return n.cl.Get(finalizedManifestKey(id))
+}
+
+// InstallFinalizedRange authenticates a forwarded manifest using the locally
+// verified Accepted identity. Its parent and successor include the Outbox.
+func (n *Node) InstallFinalizedRange(ctx context.Context, m da.BatchManifest, load func(uint64) (EvidenceHeight, error)) error {
+	return n.installFinalizedRange(ctx, m, load, nil)
+}
+
+// PrepareFinalizedHistory checks immutable installed inputs without holding the
+// production coordinator. Invoke its returned commit under the coordinator.
+func (n *Node) PrepareFinalizedHistory(ctx context.Context, m da.BatchManifest) (func() error, error) {
+	view := n.History()
+	if m.StartHeight == 0 || m.EndHeight > view.head.H {
+		return nil, errors.New("finalized history is not installed")
+	}
+	id, err := m.ID()
+	if err != nil {
+		return nil, err
+	}
+	ref, err := view.evidenceRange(finalizedCoverageKey(m.EndHeight))
+	if err != nil {
+		return nil, err
+	}
+	if ref == (protocol.HistoryEvidenceRange{Start: m.StartHeight, End: m.EndHeight, ID: id}) {
+		return func() error { return n.InstallFinalizedRange(ctx, m, nil) }, nil
+	}
+	records := view.Records()
+	derived, err := da.SummarizeReplayRange(m.StartHeight, m.EndHeight, func(h uint64) (protocol.ReplayRecord, error) {
+		if err := ctx.Err(); err != nil {
+			return protocol.ReplayRecord{}, err
+		}
+		r, err := records.InstalledReplay(h)
+		if err == nil {
+			err = view.checkRangeKeys(&EvidenceHeight{Record: r}, nil)
+		}
+		return r, err
+	}, protocol.BlockIDDomain(view.profile.BlockDomain), view.image.ProfilesAt)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.CheckReplayCommitments(derived); err != nil {
+		return nil, err
+	}
+	return func() error { return n.installFinalizedRange(ctx, m, nil, view) }, nil
+}
+func (n *Node) installFinalizedRange(ctx context.Context, m da.BatchManifest, load func(uint64) (EvidenceHeight, error), matched *History) error {
+	if n.halted {
+		return consensus.ErrSafetyHalt
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if m.StartHeight == 0 || m.StartHeight > m.EndHeight || m.DACodecVersion != da.DevelopmentCodecVersion {
+		return errors.New("invalid finalized manifest range")
+	}
+	id, err := m.ID()
+	if err != nil {
+		return err
+	}
+	view := n.settlement.current.Load()
+	if view == nil {
+		return errors.New("local finalized evidence unavailable")
+	}
+	end, err := n.finalizedEndpoints(view, m, id)
+	if err != nil {
+		return err
+	}
+	if retained, err := n.hasFinalizedCertificate(m, id, end, view.Instance); err != nil || retained {
+		return err
+	}
+	source, _ := n.image.ProfilesAt(m.StartHeight)
+	j := protocol.SignaturePublicValues{StartHeight: m.StartHeight, EndHeight: m.EndHeight, ParentBlockID: m.ParentBlockID, LastBlockID: m.LastBlockID, NetworkInstanceID: m.NetworkInstanceID, SourceProfileID: source, AuthListCommitment: m.AuthListCommitment}
+	if matched != nil {
+		if matched.cl != n.cl || m.EndHeight > n.head.H || m.NetworkInstanceID != n.profile.Instance || m.LastBlockID != end.Head.BlockID {
+			return errors.New("matched finalized history changed")
+		}
+		// The current endpoint and parent above authenticate the immutable prefix
+		// whose replay and role commitments were checked during preparation.
+		parent, err := n.Records().BlockIDAt(m.StartHeight - 1)
+		if err != nil || parent != m.ParentBlockID {
+			return errors.Join(err, errors.New("finalized parent changed"))
+		}
+		if err := n.checkPendingRange(); err != nil {
+			return err
+		}
+		return n.commitEvidenceRange(ctx, j, nil, rangeInstallIntent{Parent: n.head, Artifact: end.ID, Finalized: &finalizedRangeEvidence{view.Instance, *end, m}}, nil)
+	}
+	return n.installEvidenceRange(ctx, j, end.ID, nil, nil, &finalizedRangeEvidence{view.Instance, *end, m}, load)
+}
+
+func (n *Node) finalizedEndpoints(view *protocol.SettlementView, m da.BatchManifest, id common.Hash) (*protocol.FinalizedRange, error) {
+	var end *protocol.FinalizedRange
+	parentOK := m.StartHeight == 1
+	for i := range view.FinalizedRecords {
+		r := &view.FinalizedRecords[i]
+		if r.Head.H == m.StartHeight-1 && r.Head.BlockID == m.ParentBlockID && r.Outbox != nil {
+			installed, err := n.Records().InstalledHeadAt(r.Head.H)
+			if err != nil {
+				return nil, err
+			}
+			outbox, err := n.InstalledOutbox(installed)
+			if err != nil {
+				return nil, err
+			}
+			parentOK = sameSettlementHead(installed, r.Head) && outbox == *r.Outbox
+		}
+		if r.Head.H == m.EndHeight && r.BatchID == id && r.Outbox != nil && r.RegisteredID != (common.Hash{}) {
+			end = r
+		}
+	}
+	if !parentOK || end == nil {
+		return nil, errors.New("finalized Batch lacks authenticated endpoints")
+	}
+	return end, nil
+}
+
+func (n *Node) hasFinalizedCertificate(m da.BatchManifest, id common.Hash, end *protocol.FinalizedRange, route common.Hash) (bool, error) {
+	if m.EndHeight > n.head.H {
+		return false, nil
+	}
+
+	installed, err := n.Records().InstalledHeadAt(m.EndHeight)
+	if err != nil {
+		return false, err
+	}
+	outbox, err := n.InstalledOutbox(installed)
+	if err != nil || !sameSettlementHead(installed, end.Head) || outbox != *end.Outbox {
+		return false, errors.Join(err, errors.New("installed endpoint differs from finalized Batch"))
+	}
+	// The completed coverage index and its certificate commit atomically. A
+	// repeated audit can reuse them after rechecking the current L1 endpoints.
+	ref, err := n.evidenceRange(finalizedCoverageKey(m.EndHeight))
+	if err != nil {
+		return false, err
+	}
+	if ref == (protocol.HistoryEvidenceRange{Start: m.StartHeight, End: m.EndHeight, ID: id}) {
+		raw, err := n.cl.Get(finalityEvidenceKey(end.ID))
+		if err != nil {
+			return false, err
+		}
+		var prior finalizedRangeEvidence
+		if err := json.Unmarshal(raw, &prior); err != nil {
+			return false, err
+		}
+		if prior.Route != route || prior.Manifest != m || prior.Record.ID != end.ID || prior.Record.BatchID != id || prior.Record.Outbox == nil || *prior.Record.Outbox != outbox || !sameSettlementHead(installed, prior.Record.Head) {
+			return false, errors.New("retained certificate differs from finalized view")
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+func (n *Node) installEvidenceRange(ctx context.Context, j protocol.SignaturePublicValues, id common.Hash, a *protocol.ProofArtifact, v protocol.SignatureProofVerifier, final *finalizedRangeEvidence, load func(uint64) (EvidenceHeight, error)) error {
+	if n.halted {
+		return consensus.ErrSafetyHalt
+	}
+	if j.StartHeight-1 > n.head.H || j.NetworkInstanceID != n.profile.Instance {
+		return errors.New("range outside installed network or history")
+	}
+	if j.EndHeight > n.head.H && (n.observed != nil || load == nil) {
+		return errors.New("signature install requires a clear observed head and complete suffix")
+	}
+	if err := n.checkPendingRange(); err != nil {
+		return err
+	}
+	parent, err := n.Records().BlockIDAt(j.StartHeight - 1)
+	if err != nil || parent != j.ParentBlockID {
+		return errors.Join(err, errors.New("signature range parent mismatch"))
+	}
+	if j.EndHeight <= n.head.H {
+		last, err := n.Records().BlockIDAt(j.EndHeight)
+		if err != nil || last != j.LastBlockID {
+			return errors.Join(err, errors.New("proof endpoint differs from installed history"))
+		}
+	}
+	source, _ := n.image.ProfilesAt(j.StartHeight)
+	if source != j.SourceProfileID {
+		return errors.New("signature source profile mismatch")
+	}
+	intent := rangeInstallIntent{Parent: n.head, Artifact: id, Finalized: final}
+	keys := make(map[protocol.Hash]protocol.SigningKey)
+	ends := make(map[uint64]replayEndpoint)
+	derived, err := n.prepareEvidenceRange(ctx, j, &intent, keys, ends, load)
+	if err != nil {
+		return err
+	}
+	if derived.StartHeight != j.StartHeight || derived.EndHeight != j.EndHeight || derived.NetworkInstanceID != j.NetworkInstanceID || derived.ParentBlockID != j.ParentBlockID || derived.LastBlockID != j.LastBlockID || derived.AuthListCommitment != j.AuthListCommitment {
+		return errors.New("signature journal differs from complete history")
+	}
+	if final != nil {
+		if err := final.Manifest.CheckReplayCommitments(derived); err != nil {
+			return err
+		}
+	} else if err := v.Verify(ctx, j, a); err != nil {
+		return err
+	}
+	if err := n.checkRangeFinality(ends, intent, a); err != nil {
+		return err
+	}
+	return n.commitEvidenceRange(ctx, j, a, intent, keys)
+}
+
+func (n *Node) checkPendingRange() error {
+	for _, k := range []string{storage.PendingRecordKey, rangeIntentKey} {
+		pending, err := n.cl.Has([]byte(k))
+		if err != nil || pending {
+			return errors.Join(err, errors.New("pending installation"))
+		}
+	}
+	return nil
+}
+
+type replayEndpoint struct {
+	head   protocol.Head
+	outbox protocol.OutboxCheckpoint
+}
+
+func (n *Node) prepareEvidenceRange(ctx context.Context, j protocol.SignaturePublicValues, intent *rangeInstallIntent, keys map[protocol.Hash]protocol.SigningKey, ends map[uint64]replayEndpoint, load func(uint64) (EvidenceHeight, error)) (da.BatchManifest, error) {
+	work := *n
+	work.verified = maps.Clone(n.verified)
+	base := n.Records().HistoryBaseHeight()
+	var prefix ArchiveCursor
+	if j.StartHeight <= base {
+		if load == nil || j.StartHeight != 1 || j.EndHeight < base {
+			return da.BatchManifest{}, errors.New("snapshot overlap needs a complete prefix from an authenticated parent")
+		}
+		prefix = n.GenesisArchiveCursor()
+	}
+	outbox, err := n.InstalledOutbox(n.head)
+	if err != nil {
+		return da.BatchManifest{}, err
+	}
+	return da.SummarizeReplayRange(j.StartHeight, j.EndHeight, func(h uint64) (protocol.ReplayRecord, error) {
+		var input EvidenceHeight
+		if err := ctx.Err(); err != nil {
+			return input.Record, err
+		}
+		if h > base && h <= n.head.H {
+			input.Record, err = n.Records().InstalledReplay(h)
+			if err != nil {
+				return input.Record, err
+			}
+			return input.Record, n.checkRangeKeys(&input, keys)
+		}
+		input, err = load(h)
+		if err != nil {
+			return input.Record, err
+		}
+		if err := n.checkRangeKeys(&input, keys); err != nil {
+			return input.Record, err
+		}
+		if h <= base {
+			prefix, err = n.AdvanceProvenArchiveCursor(ctx, prefix, &input.Record, storage.ReplayBundle{Source: input.Source, Witness: input.Witness})
+			if err == nil && h == base && prefix.Head != n.historyBase.Head {
+				err = errors.New("reconstructed proof prefix differs from authenticated snapshot")
+			}
+			return input.Record, err
+		}
+		step, err := work.preflightReplay(ctx, &input, &outbox)
+		if work.halted {
+			n.markHalted()
+		}
+		if err != nil {
+			return input.Record, err
+		}
+		intent.Steps = append(intent.Steps, step)
+		ends[h] = replayEndpoint{step.Head, outbox}
+		return input.Record, nil
+	}, protocol.BlockIDDomain(n.profile.BlockDomain), n.image.ProfilesAt)
+}
+
+func (n *History) checkRangeKeys(input *EvidenceHeight, keys map[protocol.Hash]protocol.SigningKey) error {
+	r := &input.Record
+	if protocol.CommitResult(r.Header.Kind) == protocol.Normal {
+		obs, err := r.KeyRevealAuthStatements()
+		if err != nil {
+			return err
+		}
+		for _, o := range obs {
+			ref := protocol.KeyRecord{Algorithm: o.Algorithm, KeyID: o.Context.KeyID}
+			if k, ok := keys[ref.KeyID]; ok && k.Algorithm == ref.Algorithm {
+				continue
+			}
+			if _, err := n.PublicKey(ref); err == nil {
+				continue
+			} else if !errors.Is(err, protocol.ErrPublicKeyUnavailable) {
+				return err
+			}
+			k, available := input.Keys[ref.KeyID]
+			if !available || k.Algorithm != ref.Algorithm || !protocol.SignaturePolicyFor(r.Open.ProtocolProfile).Allows(k.Algorithm) {
+				return errors.New("missing NORMAL public key")
+			}
+			if err := protocol.ValidatePublicKeyPreimage(protocol.NetworkInstanceID(n.profile.Instance), k.Algorithm, ref.KeyID, k.PublicKey); err != nil {
+				return err
+			}
+			keys[ref.KeyID] = k
+		}
+	}
+	return nil
+}
+
+func (work *Node) preflightReplay(ctx context.Context, input *EvidenceHeight, outbox *protocol.OutboxCheckpoint) (rangeStep, error) {
+	r := &input.Record
+	work.replaySource = nil
+	if len(input.Source) > 0 && r.Open.PublicationPlan == work.source.parentRoot {
+		return rangeStep{}, errors.New("unexpected history witness for inherited plan")
+	}
+	if err := work.prepareReplaySource(input.Source, r.Open.PublicationPlan); err != nil {
+		return rangeStep{}, err
+	}
+	anchor, err := work.planned(r.Open.PublicationPlan)
+	if err != nil {
+		return rangeStep{}, err
+	}
+	next, err := work.round().ReplayProofWitness(ctx, r, input.Witness, func(disk ethdb.Database) core.ChainContext {
+		return &History{head: work.head, installedBackend: &installedBackend{image: work.image, config: work.config, el: disk}}
+	})
+	if err != nil {
+		return rangeStep{}, fmt.Errorf("signature witness H%d: %w", r.Header.Height, err)
+	}
+	raw, err := protocol.MarshalSSZ(r)
+	if err != nil {
+		return rangeStep{}, err
+	}
+
+	if next.Head.E != work.head.E {
+		*outbox = next.Outbox
+		work.source.applied = work.source.parentRoot
+		work.source.parent, work.source.parentRoot = anchor, r.Open.PublicationPlan
+		work.frozen.OriginStorageRoot = next.OriginStorageRoot
+		clear(work.verified)
+	}
+	work.head = next.Head
+	return rangeStep{raw, input.Source, next.Head}, nil
+}
+
+func (n *Node) checkRangeFinality(ends map[uint64]replayEndpoint, intent rangeInstallIntent, proof *protocol.ProofArtifact) error {
+	if view := n.settlement.current.Load(); view != nil {
+		check := func(h protocol.Head, box *protocol.OutboxCheckpoint) error {
+			end, ok := ends[h.H]
+			if ok && (!sameSettlementHead(end.head, h) || box != nil && end.outbox != *box) {
+				raw, err := json.Marshal(struct {
+					Settlement *protocol.SettlementView
+					Range      rangeInstallIntent
+					Proof      *protocol.ProofArtifact
+				}{view, intent, proof})
+				if err != nil {
+					return err
+				}
+				return n.haltOnConflict(raw)
+			}
+			return nil
+		}
+		for _, f := range view.FinalizedRecords {
+			if err := check(f.Head, f.Outbox); err != nil {
+				return err
+			}
+		}
+		if view.Finalized != nil {
+			if err := check(*view.Finalized, nil); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (n *Node) commitEvidenceRange(ctx context.Context, j protocol.SignaturePublicValues, a *protocol.ProofArtifact, intent rangeInstallIntent, keys map[protocol.Hash]protocol.SigningKey) error {
+	final, id := intent.Finalized, intent.Artifact
+	for ref, k := range keys {
+		if err := n.RetainPublicKey(protocol.KeyRecord{Algorithm: k.Algorithm, KeyID: ref}, k.PublicKey); err != nil {
+			return err
+		}
+	}
+	rows := n.cl.NewBatch()
+	defer rows.Close()
+	if final != nil {
+		encoded, err := final.Manifest.ABIEncode()
+		if err != nil {
+			return err
+		}
+		if err := rows.Put(finalizedManifestKey(final.Record.BatchID), encoded); err != nil {
+			return err
+		}
+		encoded, err = json.Marshal(final)
+		if err != nil {
+			return err
+		}
+		if err := rows.Put(finalityEvidenceKey(id), encoded); err != nil {
+			return err
+		}
+	} else {
+		encoded, err := protocol.MarshalSSZ(a)
+		if err != nil {
+			return err
+		}
+		if err := rows.Put(signatureArtifactKey(id), encoded); err != nil {
+			return err
+		}
+	}
+	if len(intent.Steps) == 0 {
+		if err := n.indexRangeCoverage(rows, j, &intent); err != nil {
+			return err
+		}
+	} else {
+		raw, err := json.Marshal(intent)
+		if err != nil {
+			return err
+		}
+		if err := rows.Put([]byte(rangeIntentKey), raw); err != nil {
+			return err
+		}
+	}
+	if err := rows.Write(); err != nil {
+		return err
+	}
+	if err := n.cl.SyncKeyValue(); err != nil {
+		n.markHalted()
+		return err
+	}
+	if len(intent.Steps) == 0 {
+		return nil
+	}
+	if n.afterSync != nil {
+		n.afterSync("signature-intent")
+	}
+	if err := n.finishEvidenceRange(context.WithoutCancel(ctx), intent, j); err != nil {
+		n.markHalted()
+		return err
+	}
+	return nil
+}
+
+func finalizedCoverageKey(h uint64) []byte {
+	return binary.BigEndian.AppendUint64([]byte("finalized-coverage/"), h)
+}
+
+func (n *Node) indexRangeCoverage(batch ethdb.Batch, j protocol.SignaturePublicValues, intent *rangeInstallIntent) error {
+	key := signatureCoverageKey
+	id := intent.Artifact
+	if intent.Finalized != nil {
+		id = intent.Finalized.Record.BatchID
+		key = finalizedCoverageKey
+	}
+	ref := protocol.HistoryEvidenceRange{Start: j.StartHeight, End: j.EndHeight, ID: id}
+	raw, err := protocol.MarshalSSZ(&ref)
+	if err != nil {
+		return err
+	}
+	for h := j.StartHeight; ; h++ {
+		if h <= intent.Parent.H {
+			if err := n.replaceProofReference(batch, h, intent); err != nil {
+				return err
+			}
+		}
+		if err := batch.Put(key(h), raw); err != nil {
+			return err
+		}
+		if h == j.EndHeight {
+			return nil
+		}
+	}
+}
+
+// Rebind only rows that depended on a prior standalone proof. Native
+// signatures and finalized authority keep their existing retention rules.
+func (n *Node) replaceProofReference(batch ethdb.Batch, h uint64, intent *rangeInstallIntent) error {
+	key := storage.SignatureReplayKey(h)
+	has, err := n.cl.Has(key)
+	if err != nil || !has {
+		return err
+	}
+	ref, err := n.cl.Get(key)
+	if err != nil {
+		return err
+	}
+	if len(ref) != 2*common.HashLength {
+		return errors.New("invalid installed proof reference")
+	}
+	if intent.Finalized != nil {
+		if err := batch.Delete(key); err != nil {
+			return err
+		}
+		key = storage.FinalizedReplayKey(h)
+	}
+	copy(ref, intent.Artifact[:])
+	return batch.Put(key, ref)
+}
+
+func (n *History) evidenceRange(key []byte) (protocol.HistoryEvidenceRange, error) {
+	var ref protocol.HistoryEvidenceRange
+	has, err := n.cl.Has(key)
+	if err != nil || !has {
+		return ref, err
+	}
+	raw, err := n.cl.Get(key)
+	if err != nil {
+		return ref, err
+	}
+	err = protocol.UnmarshalSSZ(&ref, raw)
+	return ref, err
+}
+
+func (n *History) EvidenceCoverage(h uint64) (signature, finalized protocol.HistoryEvidenceRange, err error) {
+	if h == 0 || h > n.head.H {
+		return
+	}
+	signature, err = n.evidenceRange(signatureCoverageKey(h))
+	if err != nil {
+		return
+	}
+	if signature.ID != (common.Hash{}) {
+		var retained bool
+		retained, err = n.cl.Has(signatureArtifactKey(signature.ID))
+		if err != nil {
+			return
+		}
+		if !retained {
+			signature = protocol.HistoryEvidenceRange{}
+		}
+	}
+	finalized, err = n.evidenceRange(finalizedCoverageKey(h))
+	return
+}
+
+// Only the final CL batch selects the successor CommonHead. Progress names the
+// last synced execution/archive pair and allows an interrupted trie write to rewind.
+func (n *Node) finishEvidenceRange(ctx context.Context, intent rangeInstallIntent, j protocol.SignaturePublicValues) error {
+	if intent.Parent != n.head || len(intent.Steps) == 0 {
+		return errors.New("signature intent parent mismatch")
+	}
+	work := *n
+	work.verified = maps.Clone(n.verified)
+	if err := work.restoreRangeProgress(ctx, j.EndHeight); err != nil {
+		return err
+	}
+	for _, step := range intent.Steps {
+		if step.Head.H <= work.head.H {
+			continue
+		}
+		if err := work.commitReplayStep(ctx, step, &intent); err != nil {
+			return err
+		}
+		if n.afterSync != nil {
+			n.afterSync("signature-height")
+		}
+	}
+	if work.head.H != j.EndHeight || work.head.BlockID != j.LastBlockID {
+		return errors.New("incomplete signature installation")
+	}
+	if err := work.checkInstalled(work.head); err != nil {
+		return err
+	}
+	batch := n.cl.NewBatch()
+	defer batch.Close()
+	if err := n.indexRangeCoverage(batch, j, &intent); err != nil {
+		return err
+	}
+	for _, k := range []string{rangeIntentKey, rangeProgressKey} {
+		if err := batch.Delete([]byte(k)); err != nil {
+			return err
+		}
+	}
+	head, err := protocol.MarshalSSZ(&work.head)
+	if err != nil {
+		return err
+	}
+	if err := batch.Put([]byte(storage.CommonHeadKey), head); err != nil {
+		return err
+	}
+	if err := batch.Write(); err != nil {
+		return err
+	}
+	if err := n.cl.SyncKeyValue(); err != nil {
+		return err
+	}
+	n.installedState, n.source, n.frozen, n.verified = work.installedState, work.source, work.frozen, work.verified
+	n.publishInstalledView()
+	return nil
+}
+
+func (work *Node) restoreRangeProgress(ctx context.Context, end uint64) error {
+	has, err := work.cl.Has([]byte(rangeProgressKey))
+	if err != nil {
+		return err
+	}
+	if has {
+		raw, err := work.cl.Get([]byte(rangeProgressKey))
+		if err != nil {
+			return err
+		}
+		if len(raw) != 8 {
+			return errors.New("invalid signature progress")
+		}
+		h := binary.BigEndian.Uint64(raw)
+		if h <= work.head.H || h > end {
+			return errors.New("invalid signature progress height")
+		}
+		if err := work.replayTo(ctx, h); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (work *Node) commitReplayStep(ctx context.Context, step rangeStep, intent *rangeInstallIntent) error {
+	if root := work.durablePathRoot(); root != work.head.ExecutionRoot {
+		if root != step.Head.ExecutionRoot {
+			return errors.New("unexpected pending signature path root")
+		}
+		if err := storage.WaitPathHistory(ctx, work.trie); err != nil {
+			return err
+		}
+		if err := work.trie.Recover(work.head.ExecutionRoot); err != nil {
+			return err
+		}
+	}
+	var r protocol.ReplayRecord
+	if err := protocol.UnmarshalSSZ(&r, step.Record); err != nil {
+		return err
+	}
+	work.replaySource = nil
+	if err := work.prepareReplaySource(step.Source, r.Open.PublicationPlan); err != nil {
+		return err
+	}
+	next, err := work.verifyAcceptedReplay(ctx, &r)
+	if err != nil {
+		return err
+	}
+	if next.head != step.Head {
+		return errors.New("stateful signature replay differs from witness")
+	}
+	if err := work.installExecution(next); err != nil {
+		return err
+	}
+	if err := work.archiveTransition(next, r.Open.PublicationPlan, &r, nil, intent); err != nil {
+		return err
+	}
+	rows := work.cl.NewBatch()
+	err = work.stageRangeProgress(rows, next)
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	next.native.Tree.EndTrace()
+	work.advance(next)
+	return nil
+}
+
+func (n *Node) stageRangeProgress(rows ethdb.Batch, next transition) error {
+	h := next.head.H
+	if err := n.carrySource(next, rows); err != nil {
+		return err
+	}
+	if err := rows.Put(storage.CommitKey(h), next.head.BlockID[:]); err != nil {
+		return err
+	}
+	if err := rows.Put([]byte(rangeProgressKey), binary.BigEndian.AppendUint64(nil, h)); err != nil {
+		return err
+	}
+	if err := rows.Write(); err != nil {
+		return err
+	}
+	return n.cl.SyncKeyValue()
+}
+
+func (n *Node) restoreEvidenceRange(ctx context.Context) error {
+	has, err := n.cl.Has([]byte(rangeIntentKey))
+	if err != nil || !has {
+		return err
+	}
+	raw, err := n.cl.Get([]byte(rangeIntentKey))
+	if err != nil {
+		return err
+	}
+	var intent rangeInstallIntent
+	if err := json.Unmarshal(raw, &intent); err != nil {
+		return err
+	}
+	if f := intent.Finalized; f != nil {
+		id, err := f.Manifest.ID()
+		if err != nil || id != f.Record.BatchID || intent.Artifact != f.Record.ID {
+			return errors.New("invalid pending finalized range")
+		}
+		return n.finishEvidenceRange(ctx, intent, protocol.SignaturePublicValues{StartHeight: f.Manifest.StartHeight, EndHeight: f.Manifest.EndHeight, LastBlockID: f.Manifest.LastBlockID})
+	}
+	raw, err = n.cl.Get(signatureArtifactKey(intent.Artifact))
+	if err != nil {
+		return err
+	}
+	var a protocol.ProofArtifact
+	if err := protocol.UnmarshalSSZ(&a, raw); err != nil {
+		return err
+	}
+	id, err := a.ID()
+	if err != nil || id != intent.Artifact {
+		return errors.New("pending proof identity mismatch")
+	}
+	j, err := protocol.ParseSignaturePublicValues(a.PublicValues)
+	if err != nil {
+		return err
+	}
+	return n.finishEvidenceRange(ctx, intent, j)
+}
+
+// CheckSignatureConflict authenticates the complete offered statement before
+// comparing its Result obligations to roles in jointly installed history.
+func (n *Node) CheckSignatureConflict(ctx context.Context, profile common.Hash, v protocol.SignatureProofVerifier, a *protocol.ProofArtifact, records []protocol.ReplayRecord) error {
+	if n.halted {
+		return consensus.ErrSafetyHalt
+	}
+	if a == nil || v == nil || a.Kind != protocol.SignatureRangeProof || len(records) == 0 {
+		return errors.New("missing signature evidence")
+	}
+	j, err := protocol.ParseSignaturePublicValues(a.PublicValues)
+	if err != nil {
+		return err
+	}
+	source, _ := n.image.ProfilesAt(j.StartHeight)
+	if j.NetworkInstanceID != n.profile.Instance || j.SignatureProfileID != profile || j.SourceProfileID != source || j.StartHeight == 0 || j.EndHeight < j.StartHeight || j.EndHeight-j.StartHeight != uint64(len(records))-1 {
+		return errors.New("different network, profile or interval")
+	}
+	derived, err := da.SummarizeReplayRange(j.StartHeight, j.EndHeight, func(h uint64) (protocol.ReplayRecord, error) { return records[h-j.StartHeight], ctx.Err() }, protocol.BlockIDDomain(n.profile.BlockDomain), n.image.ProfilesAt)
+	if err != nil || derived.NetworkInstanceID != j.NetworkInstanceID || derived.ParentBlockID != j.ParentBlockID || derived.LastBlockID != j.LastBlockID || derived.AuthListCommitment != j.AuthListCommitment {
+		return errors.Join(err, errors.New("conflict evidence differs from statement"))
+	}
+	if err := v.Verify(ctx, j, a); err != nil {
+		return err
+	}
+	for i := range records {
+		r := &records[i]
+		h := r.Header.Height
+		if h < n.Records().FirstRecord() || h > n.head.H {
+			continue
+		}
+		prior, err := n.signingReplay(h)
+		if err != nil {
+			return err
+		}
+		if prior.Header == r.Header || prior.Open.ValidatorKeyID != r.Open.ValidatorKeyID {
+			continue
+		}
+		// The installed role is authenticated by the native transition or the
+		// complete installed range, including the historical parent role check.
+		encoded := make([][]byte, len(records))
+		for k := range records {
+			encoded[k], err = protocol.MarshalSSZ(&records[k])
+			if err != nil {
+				return err
+			}
+		}
+		raw, err := json.Marshal(struct {
+			Height   uint64
+			Artifact *protocol.ProofArtifact
+			Records  [][]byte
+		}{h, a, encoded})
+		if err != nil {
+			return err
+		}
+		// Halting also pins the installed side, including its original signatures
+		// or immutable proof, finalized binding and canonical replay records.
+		return n.haltOnConflict(raw)
+	}
+	return nil
+}
