@@ -66,7 +66,7 @@ type Auction struct {
 	PublicPlan          func(common.Hash) ([]byte, error)
 	PinSource           func(protocol.Open) error
 	Publish             func(*protocol.AuctionRecord)
-	RememberNotice      func(*protocol.AuctionRecord) error
+	AdmitDeliveryWindow func(*protocol.AuctionRecord) error
 	HaltOnConflict      func([]byte) error
 	CheckSigningHistory func(*rolesigner.Signer) error
 	Halted              bool

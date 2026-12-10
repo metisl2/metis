@@ -28,6 +28,10 @@ func (n *Auction) deliver(ctx context.Context, clock Clock, s *rolesigner.Signer
 		if err := n.publishRecovery(ctx, r); err != nil {
 			return 0, err
 		}
+	} else if n.AdmitDeliveryWindow != nil {
+		if err := n.AdmitDeliveryWindow(r); err != nil {
+			return 0, err
+		}
 	}
 	at, saved, err := s.ReceivedDelivery(r.Open.Height, round)
 	if err != nil {
@@ -60,8 +64,8 @@ func (n *Auction) deliver(ctx context.Context, clock Clock, s *rolesigner.Signer
 }
 
 func (n *Auction) publishRecovery(ctx context.Context, r *protocol.AuctionRecord) error {
-	if n.RememberNotice != nil {
-		if err := n.RememberNotice(r); err != nil {
+	if n.AdmitDeliveryWindow != nil {
+		if err := n.AdmitDeliveryWindow(r); err != nil {
 			return err
 		}
 	}

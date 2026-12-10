@@ -231,7 +231,7 @@ func TestL1ConflictSuppressesSignatureReturnedByBackend(t *testing.T) {
 	}
 	local := testkeys.Key{Private: key}
 	dir := t.TempDir()
-	r := sealSelectionForResult(t, dir, local, true)
+	r := sealSelectionForResult(t, dir, local, true, nil)
 	halt := false
 	backend := notifyingKey{local.Backend(), func() { halt = true }}
 	s, err := signer.Open(dir, backend, local.PublicKey(), common.Address{}, l1source.ArchivedFacts{})
@@ -281,7 +281,7 @@ func TestRemoteSigningRecovery(t *testing.T) {
 			dir := t.TempDir()
 			r := &protocol.Record{Header: protocol.ResultHeader{Height: 1, Time: 14}}
 			if name != "late" {
-				r = sealSelectionForResult(t, dir, key, true)
+				r = sealSelectionForResult(t, dir, key, true, nil)
 			}
 			backend := &remoteKey{LocalKey: key.Backend()}
 			open := func(k signing.Key) (*signer.Signer, error) {
@@ -579,7 +579,7 @@ func TestCanceledResponsePersistsRemoteSignature(t *testing.T) {
 		}
 		return s
 	}
-	r := sealSelectionForResult(t, dir, key, true)
+	r := sealSelectionForResult(t, dir, key, true, nil)
 	s := open()
 	if sig, err := s.SignResult(ctx, r, 0); !errors.Is(err, context.Canceled) || errors.Is(err, signer.ErrSigningResponseUnknown) || len(sig) != 0 {
 		t.Fatalf("cancellation published or stranded the response: %v", err)
@@ -594,7 +594,7 @@ func TestCanceledResponsePersistsRemoteSignature(t *testing.T) {
 	}
 }
 
-func sealSelectionForResult(t *testing.T, dir string, key testkeys.Key, closeWindow bool) *protocol.Record {
+func sealSelectionForResult(t *testing.T, dir string, key testkeys.Key, closeWindow bool, candidate []byte) *protocol.Record {
 	t.Helper()
 	s, err := signer.Open(dir, key.Backend(), key.PublicKey(), key.Address(), l1source.ArchivedFacts{})
 	if err != nil {
@@ -613,6 +613,11 @@ func sealSelectionForResult(t *testing.T, dir string, key testkeys.Key, closeWin
 		t.Fatal(err)
 	}
 	r.Selection.AuctionID, r.Winner.Bid.AuctionID = auction, auction
+	if candidate != nil {
+		r.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, candidate)
+		r.Winner.Bid.Payload = protocol.PayloadCommitment(protocol.Hash(auction), r.Winner.Descriptor, nil)
+		r.OriginalInput, r.Body.Payload = candidate, common.Hash(r.Winner.Bid.Payload)
+	}
 	r.Selection.WinningBid, err = r.Winner.Bid.BidID()
 	if err != nil {
 		t.Fatal(err)
@@ -644,6 +649,48 @@ func sealSelectionForResult(t *testing.T, dir string, key testkeys.Key, closeWin
 	return r
 }
 
+func TestSafeSignerRejectsUnregisteredPredicate(t *testing.T) {
+	private, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := testkeys.Key{Private: private}
+	dir := t.TempDir()
+	r := sealSelectionForResult(t, dir, key, false, []byte{0xff})
+	s, err := signer.Open(dir, key.Backend(), key.PublicKey(), key.Address(), l1source.ArchivedFacts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	delivery, err := protocol.MarshalSSZ(&protocol.CandidateDelivery{OriginalInput: r.OriginalInput})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StoreReceivedDelivery(r.Open.Height, 0, r.Selection.RevealDeadline, delivery); err != nil {
+		t.Fatal(err)
+	}
+	r.Header.Kind = uint8(protocol.InvalidPayload)
+	r.Body.Predicate = 255
+	r.Header.BodyRoot, err = protocol.HashTreeRoot(&r.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sig, err := s.SignResult(t.Context(), r, 0); err == nil || sig != nil {
+		t.Fatal("signed a result with an unregistered predicate", err)
+	}
+	if body, _, err := s.Intent(r.Open.Height, protocol.ResultSigning); err != nil || body != nil {
+		t.Fatal("unregistered predicate reserved the Result duty", err)
+	}
+	r.Body.Predicate = protocol.InvalidCandidateSSZPredicate
+	r.Header.BodyRoot, err = protocol.HashTreeRoot(&r.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SignResult(t.Context(), r, 0); err != nil {
+		t.Fatal("registered invalidity predicate failed to seal", err)
+	}
+}
+
 func TestSafeSignerDecisionWindow(t *testing.T) {
 	private, err := crypto.GenerateKey()
 	if err != nil {
@@ -651,7 +698,7 @@ func TestSafeSignerDecisionWindow(t *testing.T) {
 	}
 	key := testkeys.Key{Private: private}
 	dir := t.TempDir()
-	r := sealSelectionForResult(t, dir, key, false)
+	r := sealSelectionForResult(t, dir, key, false, nil)
 	open := func() *signer.Signer {
 		t.Helper()
 		s, err := signer.Open(dir, key.Backend(), key.PublicKey(), key.Address(), l1source.ArchivedFacts{})

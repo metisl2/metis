@@ -6,12 +6,33 @@ import (
 	"encoding/json"
 	"math"
 	"os"
+	"strconv"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/protocol"
 )
+
+func TestKeyRevealFaultEvidenceSchema(t *testing.T) {
+	raw, err := os.ReadFile("../spec/state/key-reveal.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema struct {
+		FaultLocator struct {
+			DecisionEvidenceUnion map[string]string
+		}
+	}
+	if err := json.Unmarshal(raw, &schema); err != nil {
+		t.Fatal(err)
+	}
+	selectors := schema.FaultLocator.DecisionEvidenceUnion
+	if len(selectors) != 2 || selectors["0"] != "None" ||
+		selectors[strconv.Itoa(protocol.KeyRevealFaultEvidenceSelector)] != "KeyRevealFaultLocator" {
+		t.Fatalf("published fault evidence selectors differ from ResultBody: %v", selectors)
+	}
+}
 
 func TestResultBodyVectors(t *testing.T) {
 	encoded, err := os.ReadFile("../spec/testvectors/result-body.json")

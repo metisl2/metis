@@ -182,7 +182,7 @@ func TestAuctionPeer(t *testing.T) {
 			}
 			return nil, nil
 		}
-		if !enabled(marker("recover", h)) || r.Body.DecisionWindowStart == r.Selection.SignedTime {
+		if !enabled(marker("recover", h)) || ref.Round == 0 {
 			return nil, errors.New("original delivery interrupted")
 		}
 		if h == 5 {

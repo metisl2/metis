@@ -38,10 +38,6 @@ func (a auctionSubscriber) validate(ctx context.Context, from peer.ID, msg *pubs
 		}
 		return pubsub.ValidationIgnore
 	}
-	if ref.Height < height {
-		_ = a.fetch(ctx, from, ref)
-		return pubsub.ValidationIgnore
-	}
 	if known || a.fetch(ctx, from, ref) == nil {
 		return pubsub.ValidationAccept
 	}
@@ -92,12 +88,12 @@ func (s *service) acceptPublication(id peer.ID, msg *p2p.AuctionEnvelope, ref p2
 	if s.stopping {
 		return context.Canceled
 	}
-	if msg.Auction.Open.Height <= s.node.Head().H && msg.Auction.Recovery.Notice != nil {
-		err := s.node.ObserveInstalledNoticeFrom(&msg.Auction, msg.Route, []byte(id), wallClock{}.Now())
-		if errors.Is(err, consensus.ErrSafetyHalt) {
-			s.host.Update(s.node.RouteAuthority())
+	if msg.Auction.Open.Height <= s.node.Head().H {
+		if msg.Auction.Recovery.Notice == nil {
+			return consensus.ErrSupersededDelivery
 		}
-		return err
+		err := s.node.ObserveInstalledNoticeFrom(&msg.Auction, msg.Route, []byte(id), wallClock{}.Now())
+		return s.cacheCompletedNotice(ref, &msg.Auction, err)
 	}
 	if err := s.verifyValidator(id, msg.Route); err != nil {
 		return err
@@ -110,13 +106,10 @@ func (s *service) cacheAuction(ref p2p.AuctionRef, a *protocol.PublicAuction) er
 		return context.Canceled
 	}
 	if a.Open.Height <= s.node.Head().H {
-		if err := s.node.ObserveInstalledNotice(a); err != nil {
-			if errors.Is(err, consensus.ErrSafetyHalt) {
-				s.host.Update(s.node.RouteAuthority())
-			}
-			return err
+		if a.Recovery.Notice == nil {
+			return consensus.ErrSupersededDelivery
 		}
-		return nil
+		return s.cacheCompletedNotice(ref, a, s.node.ObserveInstalledNotice(a))
 	}
 	prior, err := s.active.Observed(a.Open.Height)
 	if err != nil {
@@ -146,4 +139,14 @@ func (s *service) cacheAuction(ref p2p.AuctionRef, a *protocol.PublicAuction) er
 		s.evidence.LastActiveHeight, s.evidence.ObservedParent = object.Height, s.node.Head().H
 	}
 	return nil
+}
+
+func (s *service) cacheCompletedNotice(ref p2p.AuctionRef, a *protocol.PublicAuction, verified error) error {
+	if errors.Is(verified, consensus.ErrSafetyHalt) {
+		s.host.Update(s.node.RouteAuthority())
+	}
+	if verified != nil {
+		return verified
+	}
+	return s.active.PutCompletedNotice(ref, a)
 }

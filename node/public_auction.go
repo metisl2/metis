@@ -178,8 +178,18 @@ func (n *Node) rememberPublicNotice(a *protocol.PublicAuction) (uint64, error) {
 	return storage.RememberAuthorization(n.cl, a.Open.Height, &auth, n.auction().CheckDeliveryAuthorization)
 }
 
-func (n *Node) rememberDeliveryNotice(r *protocol.AuctionRecord) error {
+func (n *Node) admitDeliveryWindow(r *protocol.AuctionRecord) error {
 	a := r.PublicAuction(nil)
+	if r.Recovery.Notice == nil {
+		latest, err := storage.LatestAuthorization(n.cl, r.Open.Height)
+		if err != nil || latest == nil {
+			return err
+		}
+		if err := n.auction().CheckPreviouslyObservedSelection(latest, &a); err != nil {
+			return err
+		}
+		return consensus.ErrSupersededDelivery
+	}
 	highest, err := n.rememberPublicNotice(&a)
 	if err == nil && r.Recovery.RecoveryRound < highest {
 		return consensus.ErrSupersededDelivery

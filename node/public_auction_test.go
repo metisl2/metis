@@ -142,6 +142,26 @@ func TestPublicAuctionConflict(t *testing.T) {
 	}, func([]byte) error { return consensus.ErrSafetyHalt }); err != nil || !restored {
 		t.Fatalf("winner's original signed Open and Selection after restart: %v", err)
 	}
+	t.Run("public Notice fences older direct delivery and fresh signing", func(t *testing.T) {
+		n := installed(t, t.TempDir(), img)
+		defer func() { _ = n.Close() }()
+		if err := n.ObservePublicAuction(nil, &first); err != nil {
+			t.Fatal(err)
+		}
+		packet := protocol.AuctionRecord{Record: *r, OpenSignature: selected.OpenSignature, SelectionSignature: selected.SelectionSignature}
+		if raw, err := n.SelectedInput(s, &packet, selected.Plan, r.Winner.Bid.SequencerIndex); raw != nil || !errors.Is(err, consensus.ErrSupersededDelivery) {
+			t.Fatalf("public Notice failed to fence the original direct window: %v", err)
+		}
+		unreconciled := validatorSigner(t, t.TempDir(), 1)
+		defer func() { _ = unreconciled.Close() }()
+		clock := testClock(r.Open.OpenTime)
+		if raw, err := n.Produce(t.Context(), &clock, unreconciled, s, protocol.Input{BidGwei: r.Winner.Bid.Amount}); raw != nil || err == nil {
+			t.Fatalf("validator produced before reconciling an authenticated Notice: %v", err)
+		}
+		if body, _, err := unreconciled.Intent(r.Open.Height, protocol.OpenSigning, r.Open.Attempt); err != nil || body != nil {
+			t.Fatalf("validator reserved an Open before reconciling an authenticated Notice: %v", err)
+		}
+	})
 	t.Run("winner circuit", func(t *testing.T) {
 		for _, conflict := range []string{"selection", "old notice"} {
 			t.Run(conflict, func(t *testing.T) {

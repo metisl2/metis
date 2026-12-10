@@ -183,15 +183,15 @@ func (n *Auction) CheckDeliveryAuthorization(prior, current *protocol.DeliveryAu
 // AcceptWindow records an authenticated selection and recovery notice before
 // delivery. Later rounds supersede earlier ones for the same selection.
 func (n *Auction) AcceptWindow(s *rolesigner.Signer, r *protocol.AuctionRecord) error {
+	if n.AdmitDeliveryWindow != nil {
+		if err := n.AdmitDeliveryWindow(r); err != nil {
+			return err
+		}
+	}
 	current := protocol.DeliveryAuthorization{Open: protocol.SignedOpen{Open: r.Open, Signature: r.OpenSignature}, Selected: r.SignedSelection(), Recovery: r.Recovery}
 	highest, err := s.RememberAuthorization(r.Open.Height, &current, n.CheckDeliveryAuthorization)
 	if err != nil {
 		return err
-	}
-	if n.RememberNotice != nil && current.Recovery.Notice != nil {
-		if err := n.RememberNotice(r); err != nil {
-			return err
-		}
 	}
 	if current.Recovery.RecoveryRound < highest {
 		return ErrSupersededDelivery

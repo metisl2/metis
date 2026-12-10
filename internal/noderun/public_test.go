@@ -54,6 +54,47 @@ func alternateValidatorSignature(t *testing.T, digest protocol.SignDigest) proto
 	return protocol.NativeSignature(signature)
 }
 
+func firstRecoveryPacket(t *testing.T, r *protocol.Record, noticeTime uint64, plan []byte) p2p.SelectionPacket {
+	t.Helper()
+	open, err := protocol.SigningDigest(protocol.OpenSigning, &r.Open)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, err := protocol.SigningDigest(protocol.SelectionSigning, &r.Selection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	notice, err := protocol.NewRecoveryNotice(r.Open, r.Selection, 1, noticeTime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := protocol.SigningDigest(protocol.NoticeSigning, &notice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p2p.SelectionPacket{Plan: plan, Record: protocol.AuctionRecord{
+		Record: *r, OpenSignature: alternateValidatorSignature(t, open),
+		SelectionSignature: alternateValidatorSignature(t, selected),
+		Recovery: protocol.DeliveryRecovery{RecoveryRound: 1, Notice: &protocol.SignedRecoveryNotice{
+			Notice: notice, OriginalHeightValidatorSignature: alternateValidatorSignature(t, digest),
+		}},
+	}}
+}
+
+func historicalValidatorRoute(t *testing.T, open protocol.Open, id peer.ID) protocol.SignedRoute {
+	t.Helper()
+	now := wallClock{}.Now()
+	route := protocol.RolePeerRecord{
+		Instance: open.Instance, Role: protocol.RouteRole(0), KeyID: open.ValidatorKeyID,
+		Peer: []byte(id), Issued: now, Expires: now + protocol.RouteLifetimeSeconds,
+	}
+	digest, err := route.SigningDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return protocol.SignedRoute{Record: route, Signature: alternateValidatorSignature(t, protocol.SignDigest(digest))}
+}
+
 func TestPublicHistorySources(t *testing.T) {
 	t.Chdir("../..")
 	local := serviceAtGenesis(t, "spec/genesis", HistoryFull)
@@ -666,29 +707,7 @@ func TestDelayedNoticeAfterValidatorRotation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	openDigest, err := protocol.SigningDigest(protocol.OpenSigning, &record.Open)
-	if err != nil {
-		t.Fatal(err)
-	}
-	selectedDigest, err := protocol.SigningDigest(protocol.SelectionSigning, &record.Selection)
-	if err != nil {
-		t.Fatal(err)
-	}
-	notice, err := protocol.NewRecoveryNotice(record.Open, record.Selection, 1, record.Selection.RevealDeadline+1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	noticeDigest, err := protocol.SigningDigest(protocol.NoticeSigning, &notice)
-	if err != nil {
-		t.Fatal(err)
-	}
-	packet := p2p.SelectionPacket{Record: protocol.AuctionRecord{
-		Record: *record, OpenSignature: alternateValidatorSignature(t, openDigest),
-		SelectionSignature: alternateValidatorSignature(t, selectedDigest),
-		Recovery: protocol.DeliveryRecovery{RecoveryRound: 1, Notice: &protocol.SignedRecoveryNotice{
-			Notice: notice, OriginalHeightValidatorSignature: alternateValidatorSignature(t, noticeDigest),
-		}},
-	}}
+	packet := firstRecoveryPacket(t, record, record.Selection.RevealDeadline+1, nil)
 	snapshot := packet.Record.PublicAuction(packet.Plan)
 	ref, err := p2p.AuctionReference(&snapshot)
 	if err != nil {
@@ -703,14 +722,7 @@ func TestDelayedNoticeAfterValidatorRotation(t *testing.T) {
 				}
 			}
 			id := s.host.ID()
-			now := wallClock{}.Now()
-			old := protocol.RolePeerRecord{Instance: record.Open.Instance, Role: protocol.RouteRole(0),
-				KeyID: record.Open.ValidatorKeyID, Peer: []byte(id), Issued: now, Expires: now + protocol.RouteLifetimeSeconds}
-			digest, err := old.SigningDigest()
-			if err != nil {
-				t.Fatal(err)
-			}
-			route := protocol.SignedRoute{Record: old, Signature: alternateValidatorSignature(t, protocol.SignDigest(digest))}
+			route := historicalValidatorRoute(t, record.Open, id)
 			if err := s.verifyValidator(id, route); err == nil {
 				t.Fatal("retired Validator still authorized at the current height")
 			}
@@ -729,5 +741,62 @@ func TestDelayedNoticeAfterValidatorRotation(t *testing.T) {
 				t.Fatal("retired Validator's late signed conflict failed to halt", err)
 			}
 		})
+	}
+}
+
+func TestDelayedNoticeGossipAfterResult(t *testing.T) {
+	t.Chdir("../..")
+	nodes := archivedServices(t, "consensus", "consensus")
+	gateway, downstream := nodes[0], nodes[1]
+	raw, err := os.ReadFile(filepath.Join(unpackHistory(t, "consensus"), "2.ssz"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := protocol.DecodeRecord(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := gateway.node.PublicPlan(r.Open.PublicationPlan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet := firstRecoveryPacket(t, r, r.Body.DecisionWindowStart-protocol.NoticeLeadSeconds, plan)
+	auction := packet.Record.PublicAuction(packet.Plan)
+	ref, err := p2p.AuctionReference(&auction)
+	if err != nil {
+		t.Fatal(err)
+	}
+	announced, err := protocol.MarshalSSZ(&ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range nodes {
+		if err := s.install(t.Context(), storage.SignedReplay{Record: raw}, nil); err != nil {
+			t.Fatal(err)
+		}
+		s.active.Serve(s.host)
+	}
+	sender := peer.ID("original-validator")
+	envelope := p2p.AuctionEnvelope{Auction: auction, Route: historicalValidatorRoute(t, r.Open, sender)}
+	if err := gateway.acceptPublication(sender, &envelope, ref); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	id := gateway.host.ID()
+	if err := downstream.host.Connect(ctx, peer.AddrInfo{ID: id, Addrs: gateway.host.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	msg := &pubsub.Message{Message: &pb.Message{Data: announced}}
+	if got := (auctionSubscriber{node: downstream}).validate(ctx, id, msg); got != pubsub.ValidationAccept {
+		t.Fatalf("peer could not validate the gateway's delayed Notice reference: %v", got)
+	}
+	fetched, err := gateway.host.FetchAuction(ctx, downstream.host.ID(), ref)
+	if err != nil || fetched.Recovery.Notice == nil || fetched.Recovery.Notice.Notice != auction.Recovery.Notice.Notice {
+		t.Fatalf("forwarding peer could not serve the signed Notice: %v", err)
+	}
+	for _, s := range nodes {
+		if s.node.Head().H != ref.Height || s.node.Halted() || len(s.active.Inventory(ref.Height).Refs) != 0 {
+			t.Fatal("delayed Notice altered the installed head or reopened active inventory")
+		}
 	}
 }

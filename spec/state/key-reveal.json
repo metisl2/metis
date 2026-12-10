@@ -184,10 +184,7 @@
     "usage": "required exclusively for predicate 3 in the signed and unsigned result body, protected by the Validator result signature",
     "decisionEvidenceUnion": {
       "0": "None",
-      "1": "RecoveryNotice",
-      "2": "KeyRevealFaultLocator",
-      "3": "Container[notice:RecoveryNotice,fault:KeyRevealFaultLocator]",
-      "noticeTypes": "SignedRecoveryNotice in the native result; RecoveryNotice in ReplayRecord and the signed body root"
+      "1": "KeyRevealFaultLocator"
     }
   },
   "candidateDelivery": {

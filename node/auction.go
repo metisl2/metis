@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"errors"
 
@@ -88,6 +89,27 @@ func (n *Node) RecoverResult(ctx context.Context, s *rolesigner.Signer) ([]byte,
 	if err := n.requireActivePublicKeys(); err != nil {
 		return nil, err
 	}
+	// A verified Notice can survive in the node database even when this
+	// signer cannot account for it. Fence production and result recovery
+	// before creating or completing any signing request for this height.
+	latest, err := storage.LatestAuthorization(n.cl, n.head.H+1)
+	if err != nil {
+		return nil, err
+	}
+	if latest != nil {
+		round := latest.Recovery.RecoveryRound
+		body, _, err := s.Intent(latest.Open.Open.Height, protocol.NoticeSigning, round)
+		if err != nil {
+			return nil, err
+		}
+		want, err := protocol.MarshalSSZ(&latest.Recovery.Notice.Notice)
+		if err != nil {
+			return nil, err
+		}
+		if !bytes.Equal(body, want) {
+			return nil, errors.New("signer has not reconciled the verified recovery Notice")
+		}
+	}
 	return n.round().RecoverResult(ctx, s)
 }
 
@@ -144,7 +166,7 @@ func (n *Node) auction() *consensus.Auction {
 	return &consensus.Auction{
 		Round: n.round(), Halted: n.halted,
 		PrepareOpen: n.prepareOpen, PublicPlan: n.PublicPlan,
-		Publish: n.publishAuction, PinSource: n.pinL1Source, RememberNotice: n.rememberDeliveryNotice,
+		Publish: n.publishAuction, PinSource: n.pinL1Source, AdmitDeliveryWindow: n.admitDeliveryWindow,
 		HaltOnConflict: n.haltOnConflict, CheckSigningHistory: n.CheckSigningHistory,
 	}
 }

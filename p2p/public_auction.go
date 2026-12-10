@@ -126,10 +126,10 @@ func (store *AuctionStore) ServeObject(_ peer.ID, data []byte) ([]byte, error) {
 	if err := Decode(data, &ref); err != nil {
 		return nil, err
 	}
-	if raw := store.Read(ref); raw != nil {
+	if raw := store.publicObject(ref); raw != nil {
 		return raw, nil
 	}
-	return nil, errors.New("active public object unavailable")
+	return nil, errors.New("public auction object unavailable")
 }
 
 func (store *AuctionStore) ServeInventory(_ peer.ID, raw []byte) ([]byte, error) {
