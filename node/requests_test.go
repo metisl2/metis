@@ -2098,7 +2098,7 @@ func TestInvalidKeyReveal(t *testing.T) {
 		case 3:
 			checkKeyRevealEvidence(t, verifier, r, step, good)
 			altered := *r
-			altered.Body.Evidence = protocol.DecisionEvidence{Variant: 1, Data: protocol.KeyRevealFaultLocator{Index: 14, Stage: protocol.KeyRevealFaultPoP}}
+			altered.Body.Evidence = protocol.DecisionEvidence{Variant: protocol.KeyRevealFaultEvidenceSelector, Data: protocol.KeyRevealFaultLocator{Index: 14, Stage: protocol.KeyRevealFaultPoP}}
 			altered.Header.BodyRoot, err = protocol.HashTreeRoot(&altered.Body)
 			if err != nil {
 				t.Fatal(err)
@@ -2377,7 +2377,7 @@ func checkFalseKeyRevealPenalty(t *testing.T, verifier *Node, step *requestStep)
 	// Retain the valid candidate and winning Bid. Give the false judgment a
 	// valid Validator signature and the roots of the claimed slash transition.
 	r.Body.Predicate = consensus.InvalidKeyReveal
-	r.Body.Evidence = protocol.DecisionEvidence{Variant: 1, Data: protocol.KeyRevealFaultLocator{Stage: protocol.KeyRevealFaultPoP}}
+	r.Body.Evidence = protocol.DecisionEvidence{Variant: protocol.KeyRevealFaultEvidenceSelector, Data: protocol.KeyRevealFaultLocator{Stage: protocol.KeyRevealFaultPoP}}
 	r.Body.ExecutionHash = parent.ExecutionHash
 	r.Header.Kind = uint8(protocol.InvalidPayload)
 	r.Header.ExecutionHash = parent.ExecutionHash

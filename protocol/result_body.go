@@ -5,6 +5,8 @@ import (
 	dynssz "github.com/pk910/dynamic-ssz"
 )
 
+const KeyRevealFaultEvidenceSelector = 1
+
 type DecisionEvidence = dynssz.Union[struct {
 	None  dynssz.None
 	Fault KeyRevealFaultLocator
@@ -20,7 +22,7 @@ type ResultBody struct {
 func (b *ResultBody) KeyRevealFault() (*KeyRevealFaultLocator, error) {
 	switch data := b.Evidence.Data.(type) {
 	case KeyRevealFaultLocator:
-		if b.Evidence.Variant == 1 && b.Predicate == InvalidKeyRevealPredicate && data.Valid() {
+		if b.Evidence.Variant == KeyRevealFaultEvidenceSelector && b.Predicate == InvalidKeyRevealPredicate && data.Valid() {
 			return &data, nil
 		}
 	case nil, dynssz.None:

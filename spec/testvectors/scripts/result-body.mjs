@@ -17,18 +17,26 @@ const vector = (predicate, start, locator) => {
   const kind = predicate ? 3 : 2;
   const selector = locator.length ? 1 : 0;
   const fields = [...roots, Buffer.from([predicate]), uintLE(start, 8)];
-  const faultRoot = locator.length
-    ? pair(uintLE(locator[0], 32), uintLE(locator[1], 32))
-    : hash(0);
+  const faultRoot = locator.length ? pair(uintLE(locator[0], 32), uintLE(locator[1], 32)) : hash(0);
   const root = container([...fields, pair(faultRoot, uintLE(selector, 32))]);
-  const header = container([hash(5), uintLE(kind, 1), uintLE(9, 8), uintLE(start + 2n, 8),
-    hash(6), hash(7), hash(4), root]);
+  const header = container([
+    hash(5),
+    uintLE(kind, 1),
+    uintLE(9, 8),
+    uintLE(start + 2n, 8),
+    hash(6),
+    hash(7),
+    hash(4),
+    root,
+  ]);
   const domain = Buffer.alloc(32);
   domain.write("METIS_BLOCK_ID");
   return {
     kind,
     start,
-    ssz: Buffer.concat([...fields, uintLE(141, 4), Buffer.from([selector, ...locator])]).toString("hex"),
+    ssz: Buffer.concat([...fields, uintLE(141, 4), Buffer.from([selector, ...locator])]).toString(
+      "hex",
+    ),
     root: root.toString("hex"),
     block_id: keccak(Buffer.concat([header, domain])),
   };

@@ -239,7 +239,7 @@ func (n Round) Evaluate(ctx context.Context, r *protocol.Record) (state.BidState
 	native, candidate, predicate, fault, err := n.evaluateReplay(ctx, &inputs, r.KeyRevealWitnesses, start, end, false)
 	body.Predicate = predicate
 	if fault != nil {
-		body.Evidence = protocol.DecisionEvidence{Variant: 1, Data: *fault}
+		body.Evidence = protocol.DecisionEvidence{Variant: protocol.KeyRevealFaultEvidenceSelector, Data: *fault}
 	}
 	if err == nil && predicate == 0 && len(inputs.OriginalInput) != 0 {
 		body.ExecutionHash = candidate.Block.Hash()
