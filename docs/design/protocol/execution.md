@@ -149,7 +149,7 @@ The standard balance eligibility includes the value and the execution resource f
 
 #### 3.9.1 Pricing Authority, Dimensions, and Source of Validation
 
-DAGasPrice (METIS wei/DA Gas) is a native consensus logic field, with the same value as RPC and actual fees, and is not included in the standard EVM Header/Receipt/Signature. The parent L1Anchor is bound to the actual finalized Ethereum Execution Header, historical L1 Forks, and chain domains; along with the Header, it receives inputs for BaseFee and Blob fee, with BlobBaseFee derived based on the current Forks (including excess_blob_gas, etc.). It is prohibited for RPC to report Blob prices, mixing two L1 blocks, using the current L2 Fork, or interpreting history with a fixed Cancun constant. A single StateRoot does not prove the Header fee field.
+DAGasPrice (METIS wei/DA Gas) is a derived execution input. The actual charge and the RPC receipt use this value. The signed ResultBody, unsigned DA ReplayRecord and standard EVM header, receipt and signature all omit the price. The parent L1Anchor is bound to the actual finalized Ethereum Execution Header, historical L1 Forks, and chain domains; along with the Header, it receives inputs for BaseFee and Blob fee, with BlobBaseFee derived based on the current Forks (including excess_blob_gas, etc.). It is prohibited for RPC to report Blob prices, mixing two L1 blocks, using the current L2 Fork, or interpreting history with a fixed Cancun constant. A single StateRoot does not prove the Header fee field.
 
 #### 3.9.2 Confirmed Dual-Cost Weighting Formula
 
@@ -180,7 +180,7 @@ successor.NativeParameters = ApplyAcceptedNativeUpdatesInRequestOrder(parent.Nat
 
 #### 3.9.4 Unified L1Anchor Updates
 
-Cost input proceeds with a valid UPDATE for a unique L1Anchor (§1.6); public UPDATE is actually verified and freezes the precise candidate Anchor and specification input before Open (the auxiliary History Witness can be replaced), and the current H is still priced based on the parent Anchor. INHERIT allows unlimited continuation, without requiring the latest finalized Header or independent observation validity period; repeated same Header/rollback cannot be used as an UPDATE, and conflicts with the same high and different Hash or true finality are handled according to §1.6. The use of the parent authentication cost field for new materials is required. Historical Forks and the true fields of Header must be certified by T17F; the signature clock does not independently prove historical UTC.
+Cost input proceeds with a valid UPDATE for a unique L1Anchor (§1.6); public UPDATE is actually verified and freezes the precise candidate Anchor and specification input before Open (the auxiliary History Witness can be replaced), and the current H uses the price derived from the parent Anchor and parent parameters. A committed NORMAL publishes the new Anchor for pricing at H+1. CL-only results inherit the previous Anchor. INHERIT allows unlimited continuation, without requiring the latest finalized Header or independent observation validity period; repeated same Header/rollback cannot be used as an UPDATE, and conflicts with the same high and different Hash or true finality are handled according to §1.6. The use of the parent authentication cost field for new materials is required. Historical Forks and the true fields of Header must be certified by T17F; the signature clock does not independently prove historical UTC.
 
 #### 3.9.5 L1 Price Inheritance and Independent Fixed Rewards
 

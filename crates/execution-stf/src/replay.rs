@@ -117,8 +117,7 @@ impl<'a> ReplayWitness<'a> {
             )))?
         };
         ensure!(
-            record.open.publication_plan == context.publication_plan.0
-                && record.body.da_gas_price == context.da_price,
+            record.open.publication_plan == context.publication_plan.0,
             "signed source context mismatch"
         );
         let el = ParentExecution::open(sections.execution, parent.execution_hash.into(), parent.e)?;

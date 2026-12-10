@@ -458,27 +458,14 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
         if entry == "1.ssz" {
             assert_eq!((o.attempt, b.amount), (2, 80));
         }
-        if source {
-            let parent = [
-                &initial,
-                successor.as_ref().unwrap(),
-                second.as_ref().unwrap(),
-            ]
-            .into_iter()
-            .find(|a| a.value_root(&authority, version).unwrap() == published)
-            .unwrap();
-            let da = &m["DA"];
-            let param = |k: &str| da[k].as_u64().unwrap();
-            let price = metis_protocol::fees::price(
-                &parent.base_fee,
-                &parent.blob_fee,
-                [param("BlobWeight"), param("ExecutionWeight")],
-                param("Rate"),
-                param("Minimum"),
-                param("Maximum"),
-            );
-            assert_eq!(price, num_bigint::BigUint::from(body.da_gas_price));
-        }
+        let da_price = {
+            let parent = std::iter::once(&initial)
+                .chain(successor.iter())
+                .chain(second.iter())
+                .find(|a| a.value_root(&authority, version).unwrap() == published)
+                .unwrap();
+            native.price(parent)
+        };
         let planned = if live && h > 2 {
             second.as_ref().filter(|a| {
                 a.value_root(&authority, version).unwrap() == o.publication_plan
@@ -645,7 +632,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
                             }
                             vault += num_bigint::BigUint::from(
                                 metis_protocol::fees::meter(raw).unwrap(),
-                            ) * body.da_gas_price;
+                            ) * &da_price;
                             if case == NetworkCase::Funds {
                                 da_authority.apply(&profile, raw, &receipts[index], &mut vault);
                             }

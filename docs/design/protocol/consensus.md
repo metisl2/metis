@@ -103,7 +103,7 @@ NO_REVEAL: Only Jail, no Slash. After reaching the §2.7 timing threshold, `Jail
 
 ### 2.5 Production block authentication content and hash no-loop rules
 
-The signed header identifies the network, result kind, consensus height and time, parent BlockID, consensus state root, execution hash and body root. Replay uses the authenticated parent Head and the Open, winning Bid and Selection committed by the body to validate the frozen profiles, publication plan, candidate or ruling, DA price and state transition. An independently verifiable History Witness can open the committed L1Anchor. Section 2.9 binds the final recovery round and its actual notice. Round zero has no notice. For a positive round the result commits to the final notice and carries its original signature. Both CL-only kinds inherit the parent's execution anchor and L1Anchor and charge no execution fees.
+The signed header identifies the network, result kind, consensus height and time, parent BlockID, consensus state root, execution hash and body root. Replay uses the authenticated parent Head and the Open, winning Bid and Selection committed by the body to validate the frozen profiles, publication plan, candidate or ruling and state transition. Execution derives the DA price from the authenticated parent native parameters and published L1Anchor. An independently verifiable History Witness can open the committed L1Anchor. Section 2.9 binds the final recovery round and its actual notice. Round zero has no notice. For a positive round the result commits to the final notice and carries its original signature. Both CL-only kinds inherit the parent's execution anchor and L1Anchor and charge no execution fees.
 
 #### 2.5.1 SSZ Object Root, BlockID, and Signature Digest (Implementation Baseline)
 
@@ -115,7 +115,7 @@ SignDigest = Keccak256(HeaderRoot || BlockSigningDomain)
 SignedBlock = (UnsignedNativeBlockHeader, NativeBlockBody, ValidatorSignature)
 ```
 
-The ordinary Result header is a fixed 177-byte SSZ container. Its fields in order are NetworkID (the 32-byte Genesis network instance), Kind (uint8), Height and Time (uint64), then ParentID, ConsensusRoot, ExecutionHash and BodyRoot (bytes32). The validator signs the SSZ header, which commits to the unsigned result body. The body binds the Open root, SelectionID and actual unsigned RecoveryNotice for the final round. Selection commits to the winning BidID. The candidate descriptor commits to every byte of the candidate input, including transaction signatures and fixed KeyReveal commitments. The signed archive preserves original candidate bytes for attribution and the exact detached witnesses required to verify them.
+The ordinary Result header is a fixed 177-byte SSZ container. Its fields in order are NetworkID (the 32-byte Genesis network instance), Kind (uint8), Height and Time (uint64), then ParentID, ConsensusRoot, ExecutionHash and BodyRoot (bytes32). The validator signs the SSZ header, which commits to the unsigned result body. The signed record body encodes OpenRoot, SelectionRoot, Payload, ExecutionHash, Predicate and Recovery (DecisionRecovery) in that SSZ order. BodyRoot commits to the corresponding unsigned body, whose final fields are Predicate, DecisionRecoveryRound and DecisionEvidence. DecisionEvidence includes the unsigned RecoveryNotice for the final round when present. Selection commits to the winning BidID. The candidate descriptor commits to every byte of the candidate input, including transaction signatures and fixed KeyReveal commitments. The signed archive preserves original candidate bytes for attribution and the exact detached witnesses required to verify them.
 
 Each stage signs its own domain-separated digest. Verifiers resolve the Validator and each Sequencer from the authenticated parent state and check the algorithm of its immutable KeyRecord against the trusted source Protocol Profile. Every attached native signature uses SSZ ByteList[65536]. Live auction and delivery participants verify the original Open and Selection signatures and retain them in signing journals, delivery authorizations and conflict evidence. Historical replay verifies the winning Bid, any final RecoveryNotice and Result. It checks Open and Selection against their signed body commitments and the authenticated parent. Slot equals Height. NORMAL advances the parent execution number by one and authenticates the execution number and state root through the execution header hash. CL-only results inherit the complete parent execution anchor. Repeated references to the winning bid share one verification obligation.
 
@@ -171,7 +171,6 @@ BuildConsensusOnlyDraft(parentCL, selected, verifiedResponsibility):
             prepare frozenJailDuration and accountable identity
         otherwise: reject; do not manufacture a result
     inherit parent latest execution anchor, L2 Outbox checkpoint and L1Anchor
-    authenticate applicable derived DAGasPrice without charging
     return ConsensusOnlyDraft(workCL, verifiedResponsibility, deferredTimeFields)
 ```
 

@@ -280,11 +280,16 @@ func TestArchivedBatchGasRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, native, err := node.InstalledView().NativeStateAt(node.Head().H)
+	view := node.InstalledView()
+	_, native, err := view.NativeStateAt(node.Head().H)
 	if err != nil {
 		t.Fatal(err)
 	}
-	frozen.Price = uint256.NewInt(rec.Body.DAGasPrice)
+	source, _, err := view.OpenExecutionPublication(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frozen.Price = uint256.NewInt(native.DA.Price(source.BaseFee, source.BlobBaseFee))
 	frozen.PenaltyGwei = native.Custody.PendingPenaltyGwei
 	frozen.OriginStorageRoot = traceState.GetStorageRoot(frozen.Origin)
 	s := node.SourceStatus()

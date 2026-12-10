@@ -1425,9 +1425,9 @@ fn request_histories() {
             }
             if name == "TestMaximumRecoveryRecords.json.gz" && matches!(h, 3 | 4 | 6) {
                 let (kind, size, payload) = match h {
-                    3 => (1, 951768, 936636),
-                    4 => (2, 15132, 0),
-                    _ => (3, 1063708, 1048576),
+                    3 => (1, 951760, 936636),
+                    4 => (2, 15124, 0),
+                    _ => (3, 1063700, 1048576),
                 };
                 assert_eq!(
                     (

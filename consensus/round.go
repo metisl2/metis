@@ -220,7 +220,7 @@ func (n Round) DecisionBody(r *protocol.Record) (protocol.ResultBody, error) {
 	if err != nil {
 		return protocol.ResultBody{}, err
 	}
-	return protocol.ResultBody{OpenRoot: openRoot, SelectionRoot: selectedRoot, Payload: common.Hash(r.Winner.Bid.Payload), ExecutionHash: n.Head.ExecutionHash, DAGasPrice: n.DAPrice(), Recovery: r.Body.Recovery}, nil
+	return protocol.ResultBody{OpenRoot: openRoot, SelectionRoot: selectedRoot, Payload: common.Hash(r.Winner.Bid.Payload), ExecutionHash: n.Head.ExecutionHash, Recovery: r.Body.Recovery}, nil
 }
 
 func (n Round) Evaluate(ctx context.Context, r *protocol.Record) (state.BidState, *execution.Candidate, protocol.ResultBody, error) {

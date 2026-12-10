@@ -31,7 +31,6 @@ type noticeWithKeyRevealFault struct {
 
 type UnsignedResultBody struct {
 	OpenRoot, SelectionRoot, Payload, ExecutionHash common.Hash
-	DAGasPrice                                      uint64
 	Predicate                                       uint8
 	DecisionRecoveryRound                           uint64
 	DecisionEvidence                                dynssz.Union[struct {
@@ -72,7 +71,7 @@ func (b *ResultBody) Unsigned() (UnsignedResultBody, error) {
 	}
 	body := UnsignedResultBody{
 		OpenRoot: b.OpenRoot, SelectionRoot: b.SelectionRoot,
-		Payload: b.Payload, ExecutionHash: b.ExecutionHash, DAGasPrice: b.DAGasPrice,
+		Payload: b.Payload, ExecutionHash: b.ExecutionHash,
 		Predicate: b.Predicate, DecisionRecoveryRound: b.Recovery.DecisionRecoveryRound,
 	}
 	notice, fault := b.Recovery.ActualRecoveryNotice, b.Recovery.KeyRevealFault

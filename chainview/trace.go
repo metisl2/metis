@@ -105,11 +105,15 @@ func (n *View) normalReplayState(ctx context.Context, chain execution.Chain, h *
 	if err != nil {
 		return nil, nil, frozen, err
 	}
+	source, raw, err := n.OpenExecutionPublication(parent)
+	if err != nil {
+		return nil, nil, frozen, err
+	}
 	frozen = n.image.FrozenExecution()
 	frozen.PenaltyGwei = native.Custody.PendingPenaltyGwei
-	frozen.Price = uint256.NewInt(record.Body.DAGasPrice)
+	frozen.Price = uint256.NewInt(native.DA.Price(source.BaseFee, source.BlobBaseFee))
 	frozen.OriginStorageRoot = db.GetStorageRoot(frozen.Origin)
-	frozen.ParentProjection, err = n.TraceProjection(parent)
+	frozen.ParentProjection, err = n.ParentProjection(parent, source.AnchorRoot, raw)
 	return db, parent, frozen, err
 }
 

@@ -138,6 +138,13 @@ try {
         readdirSync(history).sort(),
       );
     }
+    execFileSync("go", ["test", "-count=1", "./node", "-run", "^TestSourceUpdateFees$"], {
+      env: {
+        ...env,
+        METIS_SOURCE_FEES_EXPORT: join(root, vectors, "source-update-fees.json.gz"),
+      },
+      stdio: "inherit",
+    });
   }
   for (const file of generatedGenesisFiles(work)) {
     copyFileSync(join(work, file), join(genesis, file));

@@ -1,6 +1,6 @@
 {
   "Profile": "0x64ba71fe6d8b74ce9420ae0eab976e36f2821365c6fad23690dc182ca043728d",
-  "PreRoot": "0x86093866f8424441c44ac02d30fa478cc5b7ed32cffd75c2eeac49a144d02ae4",
+  "PreRoot": "0x020d52a22407f42768864d1fa8fa1856e6b2eccc98eec44bfdf3f383097bca49",
   "ChainID": 761001,
   "Number": 3,
   "Slot": 4,
@@ -13,11 +13,11 @@
   "Treasury": "0x4200000000000000000000000000000000001102",
   "DAVault": "0x4200000000000000000000000000000000001103",
   "Random": "0x0000000000000000000000000000000000000000000000000000000000000000",
-  "PostRoot": "0x7df9674c950143af31ab6ad58d74ae17f427ceec20b59486ff7fce841b7c4185",
+  "PostRoot": "0xbc5042236787ed06be7210fe3fa1b5565f9750b637bbecda6d8aee79022fd9f1",
   "Results": [
     {
       "TxHash": "0x5058fd221498e96a6dff3a234b1d3773242dfc470e7ada239d00a416d71331b5",
-      "PostRoot": "0x2feb0762357bfd41003c015d90a31b23baed7b0835f63a6e7fea5391a74418ce",
+      "PostRoot": "0xc32e44e0f8ca1c57d9e287a2a5c2fe1c9ac1081af53198a974bfe72ef208e77d",
       "ReceiptHash": "0xb92aba6566557fc504066c13154b02803d629e7df747e6d70234bebbf5146da6",
       "Success": false,
       "GasUsed": 16777216,
@@ -25,7 +25,7 @@
     },
     {
       "TxHash": "0xd81439b2557717a321700ca5fdf429d9d79df313fd949e651f2df08febb83af5",
-      "PostRoot": "0x392ac8ffd8e0cb957617682c9c59b7a4d4364364a8b89869567e150cb761300f",
+      "PostRoot": "0x8dad13a03b3451edf7677e63f40c2c90e2450578a9b875c090fe5c1a30dfbbe4",
       "ReceiptHash": "0xfbbc89edef4c3fda959ae712aa784773531caea125cad6c289008e03ae98e831",
       "Success": false,
       "GasUsed": 16777216,
@@ -33,7 +33,7 @@
     },
     {
       "TxHash": "0x80e1238eca8e95f888e03d86f1362a77e547da184df5eab1a7677389b411bf0a",
-      "PostRoot": "0x2716cf7478afaa7887a536cfd5acb590bc74a36b5c7e439dbf1eacf0d401e368",
+      "PostRoot": "0x2883165804fbf6d273393cca47e9f763bd844f1d220a969c11edd255361d373d",
       "ReceiptHash": "0x356994aad6119e930b9895cbe943ed84c9c0303efda5a110b6b9d1caf1502a2a",
       "Success": false,
       "GasUsed": 16777216,
@@ -41,7 +41,7 @@
     },
     {
       "TxHash": "0xc2139d429c6cafd8fc38b230ccf0229e22ce1863de213acf25810c91569e12a6",
-      "PostRoot": "0x7df9674c950143af31ab6ad58d74ae17f427ceec20b59486ff7fce841b7c4185",
+      "PostRoot": "0xbc5042236787ed06be7210fe3fa1b5565f9750b637bbecda6d8aee79022fd9f1",
       "ReceiptHash": "0x2483496afb96ef0b76535f25ae41a3d47a246b42e878d50237e2c6520bf2321a",
       "Success": false,
       "GasUsed": 9668352,

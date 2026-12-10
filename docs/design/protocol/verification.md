@@ -1196,7 +1196,7 @@ E→M The maximum valid single transaction can be executed by a normal EVM trans
 
 ##### V32 | Price, integer boundaries, and reasonable costs
 
-- The same L1 anchor certified by the parent consensus authentication and the effective parameters are exported as a unique full-block DAGasPrice before the Bid.
+- The L1 anchor certified by the authenticated parent and the parent’s effective parameters determine one DAGasPrice before the Bid. The NORMAL that publishes an UPDATE uses its parent Anchor. The next height uses the published successor. Signed and unsigned replay derive both prices independently and reproduce the Vault credits and both state roots.
 - Dual-cost weighting/fixing point exchange rate, rounding, overflow, and absolute upper/lower limits follow the specifications; no additional per-step limiting/smoothing is applied.
 - When L1 Finality is stalled, valid anchors are used; native parameters are only provided to the next H for use after being truly received and committed in NORMAL mode, with no block writing an official parent root
 - The denominator for cost statistics includes only charging units; a zero denominator does not affect pricing. Excessive tips, duplicate postings, or invalid proofs are not automatically passed on. There are no historical price adjustments, deficit claims, or misappropriation of others' earnings.

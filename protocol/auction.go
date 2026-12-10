@@ -71,7 +71,6 @@ type Selection struct {
 }
 type ResultBody struct {
 	OpenRoot, SelectionRoot, Payload, ExecutionHash common.Hash
-	DAGasPrice                                      uint64
 	Predicate                                       uint8
 	Recovery                                        DecisionRecovery
 }

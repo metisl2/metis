@@ -78,7 +78,15 @@ fn check(sample: &str, height: u64, public: &str) -> Result<()> {
         metis_protocol::Hash(parent.header.consensus_root),
         &witness,
     )?;
-    let price_penalty = native.penalty_gwei();
+    let authority = serde_json::from_slice(&read("authority.json")?)?;
+    let evidence = serde_json::from_slice(&read("evidence.json")?)?;
+    let mut anchor = metis_protocol::l1::authenticate(&authority, &evidence)?;
+    if sample == "wallet-interval" {
+        let history = serde_json::from_slice(&read("1.history.json")?)?;
+        anchor = metis_protocol::l1::successor(&authority, &anchor, &history)?;
+    }
+    let price = native.price(&anchor).try_into()?;
+    let penalty = native.penalty_gwei();
     let profile: serde_json::Value =
         serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
     let hub: alloy_primitives::Address =
@@ -115,8 +123,8 @@ fn check(sample: &str, height: u64, public: &str) -> Result<()> {
         execution_hash: r.header.execution_hash.into(),
         chain_id: 761001,
         execution_genesis: 0,
-        da_price: r.body.da_gas_price,
-        penalty_gwei: price_penalty,
+        da_price: price,
+        penalty_gwei: penalty,
         upgrades: [0, 0],
         release_code: &[],
         projection: None,
@@ -136,7 +144,7 @@ fn check(sample: &str, height: u64, public: &str) -> Result<()> {
         updated_source: None,
         projection: None,
         origin_storage_root: None,
-        da_price: r.body.da_gas_price,
+        da_price: price,
     };
     let record = read(&format!("{height}.ssz"))?;
     let verify = |raw: &[u8]| {
@@ -894,7 +902,7 @@ fn maximum_recovery_settlement() -> Result<()> {
                     (Bytes::new(), vec![])
                 };
                 if final_batch {
-                    assert_eq!((h, signed.header.kind, original.len()), (6, 3, 1_063_708));
+                    assert_eq!((h, signed.header.kind, original.len()), (6, 3, 1_063_700));
                 }
                 range.advance(&original, &witness, &header, &requests, &[], None)?;
                 Ok(())
@@ -1053,72 +1061,178 @@ fn common_head(v: &serde_json::Value) -> Result<metis_protocol::normal::Head> {
 
 #[test]
 fn source_normals() -> Result<()> {
-    for sample in ["source-history.tar.gz", "gloas-history.tar.gz"] {
-        let archive = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../spec/testvectors")
-            .join(sample);
-        let history = Fixture::open(archive, None)?;
-        let read = |entry: &str| history.read(entry);
-        let json = |entry: &str| -> Result<serde_json::Value> {
-            Ok(serde_json::from_slice(&read(entry)?)?)
-        };
-        let manifest = json("manifest.json")?;
-        let authority = json("authority.json")?;
-        let evidence = json("evidence.json")?;
-        let initial = metis_protocol::l1::authenticate(&authority, &evidence)?;
-        let commitments = json("commitments.json")?;
-        let mut wrong = genesis_head(&commitments, initial.time)?;
-        wrong.block_id[0] ^= 1;
-        let rejected = replay::RangeReplay::from_genesis(
-            wrong,
+    source_replay("source-history.tar.gz", None)?;
+    source_replay("gloas-history.tar.gz", None)
+}
+
+#[test]
+fn source_update_fees() -> Result<()> {
+    let output = Command::new("gzip")
+        .arg("-dc")
+        .arg(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../spec/testvectors/source-update-fees.json.gz"),
+        )
+        .output()?;
+    ensure!(output.status.success(), "could not read source fee vector");
+    source_replay(
+        "source-history.tar.gz",
+        Some(&serde_json::from_slice(&output.stdout)?),
+    )
+}
+
+fn source_replay(sample: &str, fees: Option<&serde_json::Value>) -> Result<()> {
+    let archive = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../spec/testvectors")
+        .join(sample);
+    let history = Fixture::open(archive, None)?;
+    let read = |entry: &str| history.read(entry);
+    let json =
+        |entry: &str| -> Result<serde_json::Value> { Ok(serde_json::from_slice(&read(entry)?)?) };
+    let manifest = json("manifest.json")?;
+    let authority = json("authority.json")?;
+    let evidence = json("evidence.json")?;
+    let initial = metis_protocol::l1::authenticate(&authority, &evidence)?;
+    let commitments = json("commitments.json")?;
+    let mut wrong = genesis_head(&commitments, initial.time)?;
+    wrong.block_id[0] ^= 1;
+    let rejected = replay::RangeReplay::from_genesis(
+        wrong,
+        serde_json::from_value(manifest.clone())?,
+        None,
+        authority.clone(),
+        &evidence,
+    );
+    assert_eq!(
+        rejected
+            .err()
+            .expect("wrong Genesis ID accepted")
+            .to_string(),
+        "invalid Genesis BlockID"
+    );
+    let start = || {
+        replay::RangeReplay::from_genesis(
+            genesis_head(&commitments, initial.time)?,
             serde_json::from_value(manifest.clone())?,
             None,
             authority.clone(),
             &evidence,
-        );
-        assert_eq!(
-            rejected
-                .err()
-                .expect("wrong Genesis ID accepted")
-                .to_string(),
-            "invalid Genesis BlockID"
-        );
-        let start = || {
-            replay::RangeReplay::from_genesis(
-                genesis_head(&commitments, initial.time)?,
-                serde_json::from_value(manifest.clone())?,
-                None,
-                authority.clone(),
-                &evidence,
-            )
+        )
+    };
+    let mut range = start()?;
+    let mut unsigned = start()?;
+    let mut vault_balance = None;
+    let bytes = |v: &serde_json::Value, key: &str| -> Result<Bytes> {
+        Ok(serde_json::from_value(v[key].clone())?)
+    };
+    let profile: serde_json::Value =
+        serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
+    let vault: alloy_primitives::Address =
+        serde_json::from_value(profile["SystemAddresses"]["L2DAFeeVault"].clone())?;
+    for h in 1..=5 {
+        let successor = fees.filter(|_| h == 5);
+        let raw = match successor {
+            Some(v) => bytes(v, "Record")?.to_vec(),
+            None => read(&format!("{h}.ssz"))?,
         };
-        let mut range = start()?;
-        let mut unsigned = start()?;
-        for h in 1..=5 {
-            let raw = read(&format!("{h}.ssz"))?;
-            let r = ReplayRecord::from_ssz_bytes(&raw).unwrap();
-            let witness = read(&format!("{h}.witness.rlp"))?;
-            let header = match (r.header.kind, r.body.predicate) {
-                (1, _) => read(&format!("{h}.header.rlp"))?,
-                (3, 2) => read(&format!("{h}.candidate-header.rlp"))?,
-                _ => vec![],
+        let r = ReplayRecord::decode_canonical(&raw)?;
+        let witness = match successor {
+            Some(v) => bytes(v, "Witness")?.to_vec(),
+            None => read(&format!("{h}.witness.rlp"))?,
+        };
+        let header = match (successor, r.header.kind, r.body.predicate) {
+            (Some(v), 1, _) => bytes(v, "Header")?.to_vec(),
+            (_, 1, _) => read(&format!("{h}.header.rlp"))?,
+            (_, 3, 2) => read(&format!("{h}.candidate-header.rlp"))?,
+            _ => vec![],
+        };
+        let source = if h <= 2 {
+            Some(json(&format!("{h}.history.json"))?)
+        } else {
+            None
+        };
+        let inputs = match (fees, h) {
+            (Some(v), 4 | 5) => {
+                use metis_protocol::normal::ReplayInputs;
+                use ssz::Encode;
+                let raw = bytes(v, if h == 4 { "UpdateInputs" } else { "NextInputs" })?;
+                let inputs =
+                    ReplayInputs::from_ssz_bytes(&raw).expect("canonical Go DA replay inputs");
+                assert_eq!(inputs.as_ssz_bytes(), raw);
+                assert_eq!(r.replay_inputs().as_ssz_bytes(), raw);
+                inputs
+            }
+            _ => r.replay_inputs(),
+        };
+        let public = range.advance(&raw, &witness, &header, &[], &[], source.as_ref())?;
+        let (recovered, _) =
+            unsigned.advance_unsigned(inputs, &witness, &header, &[], &[], source.as_ref())?;
+        assert_eq!(public, recovered);
+        assert_eq!(unsigned.head(), range.head());
+        assert_eq!(
+            public.is_some(),
+            h == 1 || h == 4 || successor.is_some(),
+            "unexpected execution result at {sample} H{h}"
+        );
+
+        if let (Some(v), Some(output)) = (fees, public) {
+            let bal = match successor {
+                Some(v) => bytes(v, "BAL")?.to_vec(),
+                None => read(&format!("{h}.bal.rlp"))?,
             };
-            let history = if h <= 2 {
-                Some(json(&format!("{h}.history.json"))?)
-            } else {
-                None
-            };
-            range.advance(&raw, &witness, &header, &[], &[], history.as_ref())?;
-            unsigned.advance_unsigned(
-                r.replay_inputs(),
-                &witness,
-                &header,
-                &[],
-                &[],
-                history.as_ref(),
-            )?;
-            assert_eq!(unsigned.head(), range.head());
+            let el: alloy_consensus::Header = decode_exact(&header)?;
+            assert_eq!(
+                el.block_access_list_hash,
+                Some(alloy_primitives::keccak256(&bal))
+            );
+            let row = rlp_list(&bal)?
+                .into_iter()
+                .map(rlp_list)
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .find(|row| decode_exact::<alloy_primitives::Address>(row[0]).ok() == Some(vault))
+                .expect("DA Vault missing from authenticated BAL");
+            let changes = rlp_list(row[3])?;
+            let change = rlp_list(changes[0])?;
+            assert_eq!(changes.len(), 1);
+            assert_eq!(decode_exact::<u64>(change[0])?, 1);
+            let balance = decode_exact::<alloy_primitives::U256>(change[1])?;
+            if h >= 4 {
+                let (price, charge, key) = if h == 4 {
+                    (224, 38_976, "UpdateHead")
+                } else {
+                    (5, 870, "NextHead")
+                };
+                assert_eq!(output.environment.da_price, price);
+                assert_eq!(output.results.len(), 1);
+                assert!(output.results[0].success);
+                let input = Input::from_ssz_bytes(&r.original_input).expect("NORMAL candidate");
+                assert_eq!(metis_da_fees::meter(&input.transactions[0])?, 174);
+                use alloy_consensus::{Transaction, TxEnvelope};
+                use alloy_eips::eip2718::Decodable2718;
+                let tx = TxEnvelope::decode_2718_exact(&input.transactions[0])?;
+                let total_fee = alloy_primitives::U256::from(output.results[0].gas_used)
+                    * alloy_primitives::U256::from(
+                        tx.effective_gas_price(Some(output.environment.base_fee)),
+                    )
+                    + alloy_primitives::U256::from(charge);
+                assert_eq!(
+                    total_fee,
+                    serde_json::from_value::<alloy_primitives::U256>(
+                        v["TotalFees"][(h - 4) as usize].clone()
+                    )?
+                );
+                assert_eq!(
+                    balance - vault_balance.unwrap(),
+                    alloy_primitives::U256::from(charge)
+                );
+                assert_eq!(range.head(), &common_head(&v[key])?);
+                assert_eq!(output.post_root.0, range.head().execution_root);
+            }
+            vault_balance = Some(balance);
         }
+    }
+    if fees.is_none() {
         assert_eq!(range.head(), &common_head(&json("head.json")?)?);
     }
     Ok(())

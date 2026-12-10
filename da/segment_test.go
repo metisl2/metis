@@ -236,7 +236,7 @@ func TestMaximumRecoveryCarriers(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw := vector.Steps[len(vector.Steps)-1].Record
-	if len(raw) != 1063708 {
+	if len(raw) != 1063700 {
 		t.Fatalf("maximum record: %d", len(raw))
 	}
 	profile, err := jsonfile.Read[struct{ BlockIDDomain common.Hash }]("../genesis/profile.json")

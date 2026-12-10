@@ -97,7 +97,7 @@ func (r *ReplayRecord) WithWitnesses(sigs []NativeSignature, keys []SigningKey, 
 		OriginalInput: r.OriginalInput, Header: r.Header, Signature: sigs[len(sigs)-1],
 		SignerKeys: keys, KeyRevealWitnesses: reveals,
 	}
-	out.Body = ResultBody{OpenRoot: b.OpenRoot, SelectionRoot: b.SelectionRoot, Payload: b.Payload, ExecutionHash: b.ExecutionHash, DAGasPrice: b.DAGasPrice, Predicate: b.Predicate}
+	out.Body = ResultBody{OpenRoot: b.OpenRoot, SelectionRoot: b.SelectionRoot, Payload: b.Payload, ExecutionHash: b.ExecutionHash, Predicate: b.Predicate}
 	notice, fault, err := b.Evidence()
 	if err != nil {
 		return nil, err

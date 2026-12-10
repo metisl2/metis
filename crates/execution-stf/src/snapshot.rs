@@ -9,8 +9,10 @@ use std::{fs, path::PathBuf};
 #[ignore = "requires a finalized snapshot recovery archive"]
 fn finalized_snapshot_normal() -> anyhow::Result<()> {
     let dir = PathBuf::from(std::env::var("METIS_MIXED_HISTORY")?);
-    let manifest: serde_json::Value =
-        serde_json::from_str(include_str!("../../../spec/genesis/manifest.json"))?;
+    let json = |name| -> anyhow::Result<serde_json::Value> {
+        Ok(serde_json::from_slice(&fs::read(dir.join(name))?)?)
+    };
+    let manifest = json("manifest.json")?;
     let anchor: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("accepted.json"))?)?;
     let record = ReplayRecord::from_ssz_bytes(&fs::read(dir.join("4.ssz"))?).unwrap();
     let input = Input::from_ssz_bytes(&record.original_input).unwrap();
@@ -23,13 +25,26 @@ fn finalized_snapshot_normal() -> anyhow::Result<()> {
     let parent: Head = alloy_rlp::decode_exact(WitnessSections::decode(&witness)?.head)?;
     assert_eq!(parent.h, 3);
     assert_eq!(parent.execution_root, parent_root.0);
+    let authority = json("authority.json")?;
+    let source = metis_protocol::l1::authenticate(&authority, &json("evidence.json")?)?;
+    let profile: crate::Profile =
+        serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
+    assert_eq!(
+        record.open.publication_plan,
+        source.value_root(&authority, profile.auth_version.0)?
+    );
+    let native = metis_protocol::native::NativeParent::open(
+        metis_protocol::NetworkInstanceID(metis_protocol::Hash(record.header.network_id)),
+        metis_protocol::Hash(parent.consensus_root),
+        &witness,
+    )?;
     let ctx = Context {
         outbox_domain: None,
         parent_hash,
         execution_hash: record.header.execution_hash.into(),
         chain_id: manifest["ChainID"].as_u64().unwrap(),
         execution_genesis: manifest["ExecutionGenesisHeight"].as_u64().unwrap_or(0),
-        da_price: record.body.da_gas_price,
+        da_price: native.price(&source).try_into()?,
         upgrades: [0, 0],
         release_code: &[],
         projection: None,
@@ -37,7 +52,7 @@ fn finalized_snapshot_normal() -> anyhow::Result<()> {
         withdrawals: &[],
         key_reveal_bytes: &[],
         deposit_outcomes: &[],
-        penalty_gwei: manifest["Economics"]["SlashGwei"].as_u64().unwrap(),
+        penalty_gwei: native.penalty_gwei(),
     };
     let public = execute(ctx, &fs::read(dir.join("4.header.rlp"))?, &[], &witness)?;
     let el: alloy_consensus::Header = alloy_rlp::decode_exact(fs::read(dir.join("4.header.rlp"))?)?;

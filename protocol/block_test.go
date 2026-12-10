@@ -2,6 +2,7 @@ package protocol_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -110,5 +111,41 @@ func TestResultHeaderVector(t *testing.T) {
 	digest, err := protocol.SigningDigest(protocol.ResultSigning, &h)
 	if err != nil || hex.EncodeToString(id[:]) != v.BlockID || hex.EncodeToString(digest[:]) != v.SignDigest {
 		t.Fatal("result digests", err)
+	}
+}
+
+func TestResultBodyOmitsDAPrice(t *testing.T) {
+	signed := protocol.ResultBody{}
+	unsigned, err := signed.Unsigned()
+	if err != nil {
+		t.Fatal(err)
+	}
+	signedWire, err := protocol.MarshalSSZ(&signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unsignedWire, err := protocol.MarshalSSZ(&unsigned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		wire   []byte
+		offset uint32
+		decode func([]byte) error
+	}{
+		{"signed", signedWire, 129, func(wire []byte) error { return protocol.UnmarshalSSZ(&signed, wire) }},
+		{"unsigned", unsignedWire, 137, func(wire []byte) error { return protocol.UnmarshalSSZ(&unsigned, wire) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The four roots occupy 128 bytes. Insert the former uint64 before
+			// Predicate and adjust the recovery or evidence offset accordingly.
+			legacy := append(binary.LittleEndian.AppendUint64(tc.wire[:128:128], 224), tc.wire[128:]...)
+			oldOffset := tc.offset + 8
+			binary.LittleEndian.PutUint32(legacy[oldOffset:], oldOffset+4)
+			if err := tc.decode(legacy); err == nil {
+				t.Fatal("accepted the legacy priced body")
+			}
+		})
 	}
 }

@@ -171,7 +171,7 @@ func TestDeadlineAndPreparedRestart(t *testing.T) {
 		change func(*protocol.Record)
 	}{
 		{"uncommitted Open profile", func(r *protocol.Record) { r.Open.ProtocolProfile[0] ^= 1 }},
-		{"uncommitted body", func(r *protocol.Record) { r.Body.DAGasPrice++ }},
+		{"uncommitted body", func(r *protocol.Record) { r.Body.ExecutionHash[0] ^= 1 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			changed := *r

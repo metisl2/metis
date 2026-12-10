@@ -4,20 +4,22 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 root=$PWD
 baseline=4b8b515684323448cdf81c91719d2c762cf3e6fe
+merkle=ba78e5054c25df5da051b2ef936b7a62515be48c
+fixture=spec/testvectors/settlement-capacity/history.tar.gz
 samples=5
 coverage_iterations=5000
 archive_iterations=3
 mkdir -p build
 work=$(mktemp -d "$PWD/build/da-recovery-benchmark.XXXXXX")
 echo "Recovery benchmark artifacts: ${work#"$root"/}"
-mkdir "$work/baseline" "$work/fixture"
-git archive "$baseline" | tar -x -C "$work/baseline"
-tar -xzf spec/testvectors/settlement-capacity/history.tar.gz -C "$work/fixture" \
-    gloas.blobs gloas.inputs.json history
+mkdir "$work/old" "$work/current" "$work/fixture"
+echo "Comparing flat-list $baseline with Merkle $merkle"
+git archive "$baseline" | tar -x -C "$work/old"
+git archive "$merkle" | tar -x -C "$work/current"
+tar -xzf "$work/current/$fixture" -C "$work/fixture" gloas.blobs gloas.inputs.json history
 
 for variant in old current; do
-  tree=$root
-  if [[ $variant == old ]]; then tree="$work/baseline"; fi
+  tree="$work/$variant"
   python3 - "$tree" "$root/tools/da/benchrecovery" "$work/$variant-overlay.json" "$variant" <<'PY'
 import json
 import sys
@@ -41,7 +43,7 @@ run_sample() {
       -test.benchtime "${archive_iterations}x" -test.cpu 1 >> "$work/$1.txt"
 }
 # Alternate the order to reduce drift between the paired samples.
-cd internal/l1sync
+cd "$work/current/internal/l1sync"
 for ((sample=0; sample<samples; sample++)); do
   if (( sample % 2 == 0 )); then
     run_sample old

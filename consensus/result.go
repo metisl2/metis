@@ -111,7 +111,7 @@ func (round Round) ReplayAccepted(ctx context.Context, r *protocol.ReplayRecord,
 		return VerifiedResult{}, err
 	}
 	body.Payload, body.ExecutionHash = common.Hash(r.Winner.Bid.Payload), round.Head.ExecutionHash
-	body.DAGasPrice, body.Predicate = round.DAPrice(), predicate
+	body.Predicate = predicate
 	if r.Header.Kind == uint8(protocol.Normal) {
 		body.ExecutionHash = candidate.Block.Hash()
 	}

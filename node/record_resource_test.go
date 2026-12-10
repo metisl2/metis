@@ -197,7 +197,7 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 // The SSZ fixed section includes offsets and the round-zero recovery union.
 func TestRecordSizeEnvelope(t *testing.T) {
 	const signatureBytes = 3309
-	const base = 1027 + 2*(4+signatureBytes) + 2*4 // Detached witness list offsets.
+	const base = 1019 + 2*(4+signatureBytes) + 2*4 // Detached witness list offsets.
 	const signedNotice = 6*32 + 5*8 + 2 + 4 + signatureBytes
 	for _, kind := range []protocol.CommitResult{protocol.Normal, protocol.NoReveal, protocol.InvalidPayload} {
 		for _, round := range []uint64{0, 1} {
@@ -350,12 +350,12 @@ func TestMaximumRecoveryRecords(t *testing.T) {
 		checkFullAuctionReceipts(t, f, r)
 		// The signed archive adds two list offsets and two bounded signing keys.
 		const witnessBytes = 2*4 + 2*(4+2+4+1952)
-		want := 1059776 + witnessBytes
+		want := 1059768 + witnessBytes
 		if kind == protocol.Normal {
-			want = 11200 + len(original) + witnessBytes
+			want = 11192 + len(original) + witnessBytes
 		}
 		if kind == protocol.NoReveal {
-			want = 11200 + witnessBytes
+			want = 11192 + witnessBytes
 		}
 		if len(raw) != want || r.Header.Kind != uint8(kind) || r.Body.Recovery.DecisionRecoveryRound != 1 {
 			t.Fatalf("kind %d: len %d round %d", kind, len(raw), r.Body.Recovery.DecisionRecoveryRound)
