@@ -366,7 +366,7 @@ func (n *Node) Import(ctx context.Context, data []byte) error {
 	return n.importRecord(ctx, data, r, nil)
 }
 
-func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record, expected *protocol.Head) (retErr error) {
+func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record, check func(*protocol.Record, protocol.Head) error) (retErr error) {
 	if r.Header.Height <= n.head.H {
 		return n.checkInstalledRecord(data, r)
 	}
@@ -390,12 +390,16 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 			return err
 		}
 	}
-	next, err := n.verify(ctx, r)
+	replayCtx, endReplay := telemetry.Start(ctx, "sync", "replay_local")
+	next, err := n.verify(replayCtx, r)
+	endReplay(telemetry.Result(err))
 	if err != nil {
 		return err
 	}
-	if expected != nil && next.head != *expected {
-		return errors.New("independent replay differs")
+	if check != nil {
+		if err := check(r, next.head); err != nil {
+			return err
+		}
 	}
 	network := protocol.NetworkInstanceID(n.profile.Instance)
 	for _, signer := range r.SignerKeys {

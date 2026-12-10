@@ -100,13 +100,16 @@ type service struct {
 	index                  uint64
 }
 
-func (s *service) install(ctx context.Context, b storage.ReplayBundle) error {
+func (s *service) install(ctx context.Context, b storage.SignedReplay, matches func(protocol.ResultHeader) bool) error {
 	before := s.node.Head().H
 	observed, err := s.active.Observed(before + 1)
 	if err != nil {
 		return err
 	}
-	signed, err := s.node.ReplayBundle(ctx, b, s.signer, observed)
+	signed, err := s.node.ReplaySigned(ctx, b, matches, s.signer, observed)
+	if errors.Is(err, metisnode.ErrInvalidSignedReplay) {
+		return p2p.ErrInvalidBundle
+	}
 	if err == nil {
 		if signed.Header.Height > before {
 			s.signalHistory()
@@ -135,6 +138,11 @@ func (s *service) serveArchiveHistory() {
 		defer s.mu.Unlock()
 		return s.node.ExportReplayPart(height, part)
 	})
+	s.history.ServeSignedReplay(func(h uint64) (storage.SignedReplay, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.node.ExportSignedReplay(h)
+	})
 	s.host.ServeFinalizedManifests(s.finalizedManifest)
 	s.history.ServeSignatureEvidence(func(h uint64) (*protocol.ProofArtifact, error) { return s.node.History().SignatureEvidence(h) }, func(h uint64) (protocol.HistoryEvidenceRange, protocol.HistoryEvidenceRange, error) {
 		return s.node.History().EvidenceCoverage(h)
@@ -150,21 +158,19 @@ func (s *service) handlers(ctx context.Context, gateway bool) {
 		s.serveArchiveHistory()
 	}
 	if gateway {
+		if s.retention.Mode == HistoryFull && len(s.archives) == 2 {
+			s.host.ServeArchiveWitnessRelay(ctx, s.verifiedWitnessArchives, func(ctx context.Context, id peer.ID) error {
+				return s.mesh.ConnectArchive(ctx, s.host, id)
+			})
+		}
 		s.host.ServeRecovery(s.recoverDecision)
-		s.host.ServePublication(ctx, func(p peer.ID, msg *p2p.ReplayPublication) error {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			if msg.Witness.Length != 0 && msg.Height != s.node.Head().H+1 {
-				return errors.New("nonconsecutive witness publication")
-			}
-			return s.verifyValidator(p, msg.Route)
-		}, func(ctx context.Context, p peer.ID, msg *p2p.ReplayPublication) error {
+		s.host.ServePublication(ctx, func(ctx context.Context, p peer.ID, msg *p2p.ReplayPublication) error {
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			if err := s.verifyValidator(p, msg.Route); err != nil {
 				return err
 			}
-			return s.install(ctx, msg.Bundle)
+			return s.install(ctx, msg.Replay, nil)
 		})
 	} else if s.observer {
 		return
@@ -199,10 +205,10 @@ func (s *service) synchronize(ctx context.Context, g peer.AddrInfo, validator bo
 	if err != nil {
 		return err
 	}
-	var publication func(uint64, uint64) (p2p.ReplayPublication, error)
+	var publication func(uint64) (p2p.ReplayPublication, error)
 	if validator && s.signer != nil {
-		publication = func(height, part uint64) (p2p.ReplayPublication, error) {
-			return s.historyPublication(ctx, height, part)
+		publication = func(height uint64) (p2p.ReplayPublication, error) {
+			return s.historyPublication(ctx, height)
 		}
 	}
 	tryRange := func(height uint64) (bool, error) {
@@ -218,10 +224,10 @@ func (s *service) synchronize(ctx context.Context, g peer.AddrInfo, validator bo
 		}
 		return false, nil
 	}
-	return s.host.SyncHistory(ctx, g.ID, remote, s, tryRange, func(ctx context.Context, b storage.ReplayBundle) error {
+	return s.host.SyncHistory(ctx, g.ID, remote, s, tryRange, func(ctx context.Context, height uint64, b storage.SignedReplay) error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		return s.install(ctx, b)
+		return s.install(ctx, b, func(header protocol.ResultHeader) bool { return header.Height == height })
 	}, publication)
 }
 
@@ -232,15 +238,15 @@ func (s *service) BlockIDAt(height uint64) (common.Hash, error) {
 	return s.node.Records().BlockIDAt(height)
 }
 
-func (s *service) historyPublication(ctx context.Context, height, part uint64) (p2p.ReplayPublication, error) {
+func (s *service) historyPublication(ctx context.Context, height uint64) (p2p.ReplayPublication, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	bundle, index, err := s.node.ExportReplayPart(height, part)
+	replay, err := s.node.ExportSignedReplay(height)
 	if err != nil {
 		return p2p.ReplayPublication{}, err
 	}
 	route, err := consensus.SignPeerRecord(ctx, s.signer, s.node.RouteAuthority().Instance, 0, []byte(s.host.ID()), wallClock{}.Now())
-	return p2p.ReplayPublication{Height: height, Part: part, Witness: index, Bundle: bundle, Route: route}, err
+	return p2p.ReplayPublication{Route: route, Replay: replay}, err
 }
 
 func (s *service) receiveOpen(ctx context.Context, id peer.ID, route protocol.SignedRoute, o *protocol.SignedOpen) (protocol.SignedBid, error) {

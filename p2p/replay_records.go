@@ -236,7 +236,7 @@ func (h *Host) FetchReplayRecord(ctx context.Context, from peer.ID, q ReplayReco
 	if m.Content.Length > protocol.MaxRecordBytes || m.Witness != (storage.WitnessIndex{}) {
 		return nil, ErrInvalidBundle
 	}
-	raw, err = h.fetchObject(ctx, from, q.Height, 0, canonicalReplayType, m)
+	raw, err = h.fetchObject(ctx, from, q.Height, 0, canonicalReplayType, m, false, h.Call)
 	if err != nil {
 		return nil, err
 	}

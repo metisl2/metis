@@ -49,7 +49,7 @@ func (s *service) serveAdmin(ctx context.Context, port int) (func(), error) {
 	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(os.Getpid())
 	})
-	if s.observer {
+	if s.history != nil {
 		mux.HandleFunc("GET /status", s.nodeStatus)
 	}
 	mux.HandleFunc("GET /public", s.publicStatus)

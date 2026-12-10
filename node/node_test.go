@@ -325,7 +325,7 @@ func TestIndependentHistory(t *testing.T) {
 			different := fromWitness
 			different.ExecutionRoot[0] ^= 1
 			before := replica.Head()
-			if err = replica.importRecord(t.Context(), raw, record, &different); err == nil || replica.Head() != before {
+			if err = replica.importRecord(t.Context(), raw, record, matchReplayHead(different)); err == nil || replica.Head() != before {
 				t.Fatal("published a head that differs from independent replay", err)
 			}
 			if pending, err := replica.cl.Has([]byte(storage.PendingRecordKey)); err != nil || pending {
@@ -573,7 +573,7 @@ func TestInterruptedCommit(t *testing.T) {
 			}
 			os.Exit(crashExit)
 		}
-		if err = n.Import(t.Context(), data); err != nil {
+		if _, err = n.ReplaySigned(t.Context(), storage.SignedReplay{Record: data}, nil, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		t.Fatal("crash point not reached")

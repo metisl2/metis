@@ -44,6 +44,20 @@ type historySettings struct {
 	FinalityEvidence, SettlementRoute           string
 }
 
+func (c MemberConfig) retention() (historySettings, error) {
+	if c.History.Mode == HistoryFull && (c.Role == ValidatorRole || c.Role == SequencerRole) {
+		for _, window := range []*uint64{c.History.CLState, c.History.State} {
+			if window != nil && *window != 0 {
+				return historySettings{}, errors.New("signing nodes require complete CL/EL state retention")
+			}
+		}
+		// State rotation would introduce a snapshot base that signing cannot use.
+		var allState uint64
+		c.History.CLState, c.History.State = &allState, &allState
+	}
+	return c.Config.retention()
+}
+
 func (c Config) retention() (historySettings, error) {
 	mode := c.History.Mode
 	if mode == "" {

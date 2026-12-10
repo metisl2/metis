@@ -17,6 +17,7 @@ import (
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/storage"
 )
 
 // Local admission limits for one download, independent of proof validity.
@@ -25,7 +26,7 @@ const maxSignatureStageBytes = 512 << 20
 
 func (s *service) syncSignatureRange(ctx context.Context, from peer.ID) error {
 	parent := s.commonHead()
-	a, err := s.host.FetchSignatureEvidence(ctx, from, parent.H+1, s.proofConfig.MaxProofBytes, maxSignatureSyncHeights)
+	a, err := s.host.FetchSignatureEvidence(ctx, from, parent.H+1, s.proofConfig.MaxProofBytes, maxSignatureSyncHeights, true)
 	if err != nil {
 		return err
 	}
@@ -216,19 +217,26 @@ func (s *service) fetchEvidenceHeight(ctx context.Context, peers []peer.ID, h ui
 	if input.Record.Header.Height != h {
 		return input, p2p.ErrMissingHistory
 	}
-	for _, id := range peers {
-		b, err := s.host.FetchBundle(ctx, id, h)
-		if err != nil || len(b.Witness) == 0 {
-			continue
-		}
-		if len(b.Record) > 0 {
-			r, err := protocol.DecodeRecord(b.Record)
-			if err != nil || r.Header != input.Record.Header {
+	for _, fetch := range []func(context.Context, peer.ID, uint64) (storage.ReplayBundle, error){
+		s.host.FetchBundle, s.host.FetchRelayedBundle,
+	} {
+		for _, id := range peers {
+			b, err := fetch(ctx, id, h)
+			if err != nil || len(b.Witness) == 0 {
 				continue
 			}
+			if len(b.Record) > 0 {
+				r, err := protocol.DecodeRecord(b.Record)
+				if err != nil || r.Header != input.Record.Header {
+					continue
+				}
+			}
+			input.Source, input.Witness = b.Source, b.Witness
+			break
 		}
-		input.Source, input.Witness = b.Source, b.Witness
-		break
+		if len(input.Witness) > 0 {
+			break
+		}
 	}
 	if len(input.Witness) == 0 {
 		return input, p2p.ErrMissingWitness

@@ -23,11 +23,18 @@ func (n *Node) RecoveryRecord(req protocol.RecoveryRequest, peer []byte, now uin
 	if err != nil {
 		return nil, err
 	}
-	native, err := n.NativeAtHead(r.Open.Parent)
-	if err != nil {
-		return nil, err
+	// Installation authenticated these openings against the original parent.
+	// Retained signed history can serve its parties after parent state rotation.
+	network := protocol.NetworkInstanceID(r.Open.Instance)
+	bidder, validator := r.SignerKeys[0], r.SignerKeys[1]
+	profile, _ := n.image.ProfilesAt(req.Height)
+	authority := consensus.RouteAuthority{
+		Instance: r.Open.Instance, SignaturePolicy: protocol.SignaturePolicyFor(profile), PublicKey: n.PublicKey,
+		Operators: map[uint64]protocol.KeyRecord{
+			0:                           validator.Record(network),
+			r.Winner.Bid.SequencerIndex: bidder.Record(network),
+		},
 	}
-	authority := (consensus.Round{Native: &native, Image: n.image, Head: r.Open.Parent, PublicKey: n.PublicKey}).RouteAuthority(false)
 	if err := authority.VerifyRecoveryRequest(r, req, peer, now); err != nil {
 		return nil, err
 	}

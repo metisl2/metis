@@ -75,7 +75,8 @@ func (s *HistoryServer) signatureObject(h uint64) (signatureOffer, error) {
 }
 
 // FetchSignatureEvidence checks the advertised interval and size before requesting chunks.
-func (h *Host) FetchSignatureEvidence(ctx context.Context, id peer.ID, height uint64, maxProof, maxHeights uint32) (*protocol.ProofArtifact, error) {
+// Archive audits disable failover to verify what the requested peer can supply alone.
+func (h *Host) FetchSignatureEvidence(ctx context.Context, id peer.ID, height uint64, maxProof, maxHeights uint32, allowFailover bool) (*protocol.ProofArtifact, error) {
 	raw, err := protocol.MarshalSSZ(&height)
 	if err != nil {
 		return nil, err
@@ -91,7 +92,7 @@ func (h *Host) FetchSignatureEvidence(ctx context.Context, id peer.ID, height ui
 	if o.Start == 0 || o.Start > height || o.End < height || o.End-o.Start >= uint64(maxHeights) || o.Manifest.Content.Length > uint64(maxProof)+protocol.SignatureProofArtifactOverhead {
 		return nil, ErrMissingHistory
 	}
-	raw, err = h.fetchObject(ctx, id, height, 0, signatureArtifactType, o.Manifest)
+	raw, err = h.fetchObject(ctx, id, height, 0, signatureArtifactType, o.Manifest, allowFailover, h.Call)
 	if err != nil {
 		return nil, err
 	}

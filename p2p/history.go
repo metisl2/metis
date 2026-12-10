@@ -19,6 +19,7 @@ const (
 	replayBundleType   = 1
 	bundleSSZ          = 1
 	witnessSegmentType = 2
+	signedReplayType   = 5
 )
 
 type HistoryManifest struct {
@@ -28,10 +29,14 @@ type HistoryManifest struct {
 }
 
 func objectLimit(kind uint16) uint64 {
-	if kind == signatureArtifactType {
+	switch kind {
+	case signatureArtifactType:
 		return signatureArtifactLimit
+	case signedReplayType:
+		return signedReplayLimit
+	default:
+		return historyLimit
 	}
-	return historyLimit
 }
 
 type HistoryObject struct {
@@ -65,14 +70,14 @@ func (o *HistoryObject) Chunk(req ChunkRequest) ([]byte, error) {
 	return o.raw[start:min(start+chunkBytes, uint64(len(o.raw)))], nil
 }
 func (h *Host) FetchHistory(ctx context.Context, from peer.ID, height uint64) ([]byte, error) {
-	m, err := h.historyManifest(ctx, from, height, 0, storage.WitnessIndex{})
+	m, err := h.historyManifest(ctx, from, height, 0, storage.WitnessIndex{}, h.Call)
 	if err != nil {
 		return nil, err
 	}
 	if m.Witness.Length != 0 {
 		return nil, errors.New("segmented history requires FetchBundle")
 	}
-	return h.fetchObject(ctx, from, height, 0, replayBundleType, m)
+	return h.fetchObject(ctx, from, height, 0, replayBundleType, m, false, h.Call)
 }
 
 type segmentRequest struct {
@@ -80,7 +85,9 @@ type segmentRequest struct {
 	Witness      storage.WitnessIndex
 }
 
-func (h *Host) historyManifest(ctx context.Context, from peer.ID, height, part uint64, index storage.WitnessIndex) (HistoryManifest, error) {
+type historyCall func(context.Context, peer.ID, method, []byte) ([]byte, error)
+
+func (h *Host) historyManifest(ctx context.Context, from peer.ID, height, part uint64, index storage.WitnessIndex, call historyCall) (HistoryManifest, error) {
 	var m HistoryManifest
 	method := History
 	var request []byte
@@ -94,7 +101,7 @@ func (h *Host) historyManifest(ctx context.Context, from peer.ID, height, part u
 	if err != nil {
 		return m, err
 	}
-	raw, err := h.Call(ctx, from, method, request)
+	raw, err := call(ctx, from, method, request)
 	if err != nil {
 		return m, err
 	}
@@ -103,7 +110,7 @@ func (h *Host) historyManifest(ctx context.Context, from peer.ID, height, part u
 	}
 	return m, nil
 }
-func (h *Host) fetchObject(ctx context.Context, from peer.ID, height, part uint64, kind uint16, m HistoryManifest) ([]byte, error) {
+func (h *Host) fetchObject(ctx context.Context, from peer.ID, height, part uint64, kind uint16, m HistoryManifest, allowFailover bool, call historyCall) ([]byte, error) {
 	ref := m.Content
 	if err := m.validate(kind); err != nil {
 		return nil, err
@@ -124,13 +131,13 @@ func (h *Host) fetchObject(ctx context.Context, from peer.ID, height, part uint6
 	defer func() { b.mu.Lock(); b.usage.ObjectBytes -= size; b.mu.Unlock() }()
 	data := make([]byte, 0, ref.Length)
 	for i := range m.Chunks {
-		chunk, err := h.fetchChunk(ctx, from, height, part, uint64(i), m)
-		if err != nil && kind == signatureArtifactType && ctx.Err() == nil {
+		chunk, err := h.fetchChunk(ctx, from, height, part, uint64(i), m, call)
+		if err != nil && allowFailover && ctx.Err() == nil {
 			for _, alternate := range h.Network().Peers() {
 				if alternate == from {
 					continue
 				}
-				chunk, err = h.fetchChunk(ctx, alternate, height, part, uint64(i), m)
+				chunk, err = h.fetchChunk(ctx, alternate, height, part, uint64(i), m, call)
 				if err == nil {
 					from = alternate
 					break
@@ -158,12 +165,12 @@ func (m HistoryManifest) validate(kind uint16) error {
 	}
 	return nil
 }
-func (h *Host) fetchChunk(ctx context.Context, from peer.ID, height, part, pos uint64, m HistoryManifest) ([]byte, error) {
+func (h *Host) fetchChunk(ctx context.Context, from peer.ID, height, part, pos uint64, m HistoryManifest, call historyCall) ([]byte, error) {
 	raw, err := protocol.MarshalSSZ(&ChunkRequest{height, pos, part, m.Content})
 	if err != nil {
 		return nil, err
 	}
-	chunk, err := h.Call(ctx, from, Chunk, raw)
+	chunk, err := call(ctx, from, Chunk, raw)
 	if err != nil {
 		return nil, err
 	}
@@ -179,6 +186,7 @@ type HistoryServer struct {
 	coverage      func(uint64) (protocol.HistoryEvidenceRange, protocol.HistoryEvidenceRange, error)
 	mu            sync.Mutex
 	host          *Host
+	signedReplay  func(uint64) (storage.SignedReplay, error)
 	export        func(uint64, uint64) (storage.ReplayBundle, storage.WitnessIndex, error)
 	replayView    func() CanonicalReplaySource
 	proof         func(uint64) (*protocol.ProofArtifact, error)
@@ -286,6 +294,8 @@ func (s *HistoryServer) Chunk(_ peer.ID, raw []byte) ([]byte, error) {
 		kind, limit = canonicalReplayType, protocol.MaxRecordBytes
 	} else if req.Content.Kind == signatureArtifactType && req.Part == 0 {
 		kind, limit = signatureArtifactType, signatureArtifactLimit
+	} else if req.Content.Kind == signedReplayType && req.Part == 0 {
+		kind, limit = signedReplayType, objectLimit(signedReplayType)
 	} else if req.Part > 0 {
 		kind, limit = witnessSegmentType, storage.WitnessSegmentBytes
 	}
@@ -310,9 +320,12 @@ func (s *HistoryServer) Chunk(_ peer.ID, raw []byte) ([]byte, error) {
 		}
 		return obj.Chunk(req)
 	}
-	if kind == canonicalReplayType {
+	switch kind {
+	case signedReplayType:
+		obj, err = s.signedReplayObject(req.Height)
+	case canonicalReplayType:
 		obj, err = s.replayObject(req.Height)
-	} else {
+	default:
 		obj, err = s.object(req.Height, req.Part)
 	}
 	if err != nil {

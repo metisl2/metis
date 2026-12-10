@@ -150,7 +150,7 @@ func (s *service) refreshInventories(ctx context.Context, sources []peer.ID, cur
 	}
 }
 
-// A responsive peer at the same head can coexist with another peer missing a required witness.
+// A responsive peer at the same head can coexist with another peer missing required replay inputs.
 func (s *service) syncSources(ctx context.Context, sources []peer.ID) syncProgress {
 	result := syncProgress{State: waitingSource, Reason: "discovering history sources"}
 choose:

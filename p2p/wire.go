@@ -32,6 +32,12 @@ type method struct {
 	compressRequest, compressResponse bool
 }
 
+// Two publication offsets plus the bounded route and signed replay inputs.
+const replayPublicationLimit = 8 + signedRouteSSZLimit + signedReplayLimit
+
+// SignedRoute offsets, RolePeerRecord fixed fields and Peer bytes, and signature.
+const signedRouteSSZLimit = 8 + (32 + 1 + 8 + 32 + 4 + 8 + 8 + 64) + 65536
+
 var (
 	register    = method{"register", controlLimit, controlLimit, false, false}
 	lookup      = method{"lookup", controlLimit, controlLimit, false, false}
@@ -41,9 +47,11 @@ var (
 	History     = method{"history", controlLimit, controlLimit, false, false}
 	WitnessPage = method{"witness-page", controlLimit, controlLimit, false, false}
 	Chunk       = method{"history-chunk", controlLimit, chunkBytes, false, true}
-	Publish     = method{"publish", historyLimit, controlLimit, true, false}
+	Publish     = method{"publish", replayPublicationLimit, controlLimit, true, false}
 	Recover     = method{"recover-decision", controlLimit, 2 * candidateLimit, false, true}
 )
+
+var SignedReplayManifest = method{"get-signed-replay", controlLimit, controlLimit, false, false}
 
 func writeFrame(w io.Writer, kind byte, raw []byte, maximum uint32, compress bool) error {
 	if uint64(len(raw)) > uint64(maximum) {

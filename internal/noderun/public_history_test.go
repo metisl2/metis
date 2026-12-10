@@ -28,7 +28,7 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bundle, err := b.node.ExportBundle(1)
+	bundle, err := b.node.ExportSignedReplay(1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +68,7 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 				if send(second) != pubsub.ValidationReject {
 					t.Fatal("second signed result accepted")
 				}
-			} else if err := local.install(t.Context(), bundle); !errors.Is(err, consensus.ErrSafetyHalt) {
+			} else if err := local.install(t.Context(), bundle, nil); !errors.Is(err, consensus.ErrSafetyHalt) {
 				t.Fatalf("import returned %v", err)
 			}
 			restart()

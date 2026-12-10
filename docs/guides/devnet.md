@@ -75,6 +75,18 @@ The generated observer configurations set `History.Mode` to `archive` for `archi
 
 The public devnet starts `archive`, `archive-b`, and `full` by default. Once the Full node installs the target height, run `node tools/devnet/network.mjs prune --public full --from 2 --to 4` to prune historical Witness data in the inclusive range. Use the same `--dir` if you specified a custom directory. The command resumes verification from the last committed progress for each archive. On success, it returns the range, both archive PeerIDs, and the verified Common Head at the end of the range.
 
+### Gateway Retention
+
+A Gateway defaults to `archive`. To start it in `full` mode, stop it, set `History.Mode` to `"full"` in its `network.json`, and restart it. The same settings for Witness windows, state windows and finalized checkpoints apply to a Full Gateway and a Full observer. Pin two Archive PeerIDs in `Archives` before enabling automatic or manual Witness pruning. With public networking enabled, a Gateway can discover those peers through the DHT. A private Gateway uses existing connections to the configured peers. The Gateway waits for archive verification before reclaiming data.
+
+Use `metis-node status --dir DATA` to inspect retention coverage and waiting reasons. `metis-node prune --dir DATA --from H1 --to H2` runs the verified Witness pruning procedure on a Full Gateway. Keep the pinned Archives reachable for core members that need old Witnesses to catch up through finalized or signature-proven ranges. The Gateway can relay these downloads for verified heights. [Full history and state retention](full-and-archive.md#history-retention)
+
+### Signing Member Retention
+
+Validator and Sequencer members default to `archive`. To cap the number of stored state Witnesses, stop the member, merge `{"Mode":"full","Witness":1024}` into `History` in its `network.json`, and restart it. Omit `Witness` to use 1,024 heights. Set it to zero to disable automatic eviction. Keep `CLState` and `State` omitted or zero. Signing recovery uses complete CL/EL state and the signer journal, and the node rejects positive state windows for a signing member.
+
+Check `metis_witness_pruned_through_height` on the member's metrics endpoint. The local `/committed/<height>` endpoint still serves retained signed history after the corresponding state Witness has aged out of `/archive/<height>`. Use an Archive with coverage of the height for historical Witness queries. The separate finalized signature-retirement settings continue to govern original signatures and signer duties.
+
 ## Public RPC
 
 On a public Full node, use `eth_blockNumber`, `eth_getBlockByNumber`, `eth_getBlockByHash`, and `eth_getTransactionByHash` to locate transactions. Use `eth_getBalance` and `eth_call` to read balances and Registry permissions at the same execution block. `txpool_contentFrom` returns the currently executable and queued nonces for a sender.

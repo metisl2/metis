@@ -24,6 +24,7 @@ import (
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/storage"
 )
 
 // The two archives contain different signed results for H1 on the same Genesis.
@@ -38,18 +39,7 @@ func TestSyncForkEvidence(t *testing.T) {
 			t.Fatal(err)
 		}
 		// A false status backed by the local original must not halt this node.
-		obj, err := local.history.Object(1)
-		if err != nil {
-			t.Fatal(err)
-		}
-		remote.host.Handle(p2p.History, func(peer.ID, []byte) ([]byte, error) { return protocol.MarshalSSZ(&obj.Manifest) })
-		remote.host.Handle(p2p.Chunk, func(_ peer.ID, raw []byte) ([]byte, error) {
-			var req p2p.ChunkRequest
-			if err := p2p.Decode(raw, &req); err != nil {
-				return nil, err
-			}
-			return obj.Chunk(req)
-		})
+		remote.history.ServeSignedReplay(local.node.ExportSignedReplay)
 		if err := local.synchronize(t.Context(), info, false); err == nil || errors.Is(err, consensus.ErrSafetyHalt) {
 			t.Fatalf("unsigned head mismatch: %v", err)
 		}
@@ -59,6 +49,13 @@ func TestSyncForkEvidence(t *testing.T) {
 			if err := remote.bootstrap(t.Context(), dir, 2); err != nil {
 				t.Fatal(err)
 			}
+			remote.history.ServeSignedReplay(func(uint64) (storage.SignedReplay, error) {
+				return remote.node.ExportSignedReplay(1)
+			})
+			if err := local.synchronize(t.Context(), info, false); !errors.Is(err, p2p.ErrInvalidBundle) || local.node.Halted() || local.commonHead().H != 1 {
+				t.Fatalf("wrong-height signed record entered conflict processing: %v", err)
+			}
+			remote.handlers(t.Context(), true)
 		}
 		if err := local.synchronize(t.Context(), info, false); !errors.Is(err, consensus.ErrSafetyHalt) {
 			t.Fatalf("signed fork at overlap (peer ahead=%t): %v", ahead, err)
@@ -131,6 +128,9 @@ func TestOpenCatchesUpThroughSecondGateway(t *testing.T) {
 	if err := second.bootstrap(t.Context(), unpackHistory(t, "consensus"), 2); err != nil {
 		t.Fatal(err)
 	}
+	if err := second.node.PruneWitnesses(2, 2); err != nil {
+		t.Fatal(err)
+	}
 	for _, g := range []*service{first, second} {
 		info := peer.AddrInfo{ID: g.host.ID(), Addrs: g.host.Addrs()}
 		if err := local.host.Connect(t.Context(), info); err != nil {
@@ -144,6 +144,51 @@ func TestOpenCatchesUpThroughSecondGateway(t *testing.T) {
 	}
 	if local.node.Head() != second.node.Head() {
 		t.Fatal("first gateway behind signed history prevented catch-up")
+	}
+}
+
+func TestValidatorPublishesPrunedHistory(t *testing.T) {
+	t.Chdir("../..")
+	nodes := archivedServices(t, "consensus", "consensus")
+	validator, gateway := nodes[0], nodes[1]
+	if err := validator.bootstrap(t.Context(), unpackHistory(t, "consensus"), 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := validator.node.PruneWitnesses(1, 2); err != nil {
+		t.Fatal(err)
+	}
+	key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{1}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	validator.signer, err = testkeys.Open(t.TempDir(), key, l1source.ArchivedFacts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = validator.signer.Close() }()
+	addr := peer.AddrInfo{ID: gateway.host.ID(), Addrs: gateway.host.Addrs()}
+	if err := validator.host.Connect(t.Context(), addr); err != nil {
+		t.Fatal(err)
+	}
+	replay, err := validator.node.ExportSignedReplay(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unsignedRoute, err := protocol.MarshalSSZ(&p2p.ReplayPublication{Replay: replay})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := validator.host.Call(t.Context(), addr.ID, p2p.Publish, unsignedRoute); err == nil || gateway.commonHead().H != 1 {
+		t.Fatalf("Gateway accepted publication without an authorized route: %v", err)
+	}
+	if err := validator.synchronize(t.Context(), addr, true); err != nil {
+		t.Fatalf("publish H2 to Gateway at H%d: %v", gateway.commonHead().H, err)
+	}
+	if got, want := gateway.commonHead(), validator.commonHead(); got != want || got.H != 2 {
+		t.Fatalf("Gateway head = %+v, want %+v", got, want)
+	}
+	if has, err := gateway.node.Records().HasWitness(2); err != nil || !has {
+		t.Fatalf("locally generated Gateway witness at H2: %v", err)
 	}
 }
 

@@ -20,7 +20,7 @@ type HeaderExchange struct {
 	BlockIDAt    func(uint64) (common.Hash, error)
 	CheckOverlap func(protocol.SignedHeader) (common.Hash, error)
 	ObserveNext  func(protocol.SignedHeader) error
-	Install      func(context.Context, peer.ID, protocol.SignedHeader, storage.ReplayBundle) error
+	Install      func(context.Context, peer.ID, protocol.SignedHeader, storage.SignedReplay) error
 	Range        func(HeaderRangeRequest) ([]byte, error)
 	Gossip       func(protocol.SignedHeader) pubsub.ValidationResult
 }
@@ -67,8 +67,8 @@ func (s HeaderExchange) importPage(ctx context.Context, id peer.ID, parent proto
 	if page.First == 0 || page.First > parent.H+1 || page.Head.H <= parent.H || uint64(len(page.Headers)) > page.Head.H-parent.H {
 		return ErrInvalidHeaderPage
 	}
-	for i, h := range page.Headers {
-		if err := s.importHeader(ctx, id, h, page.Witnesses&(1<<i) != 0); err != nil {
+	for _, h := range page.Headers {
+		if err := s.importHeader(ctx, id, h); err != nil {
 			return err
 		}
 	}
@@ -79,22 +79,13 @@ func (s HeaderExchange) importPage(ctx context.Context, id peer.ID, parent proto
 	return nil
 }
 
-func (s HeaderExchange) importHeader(ctx context.Context, id peer.ID, h protocol.SignedHeader, available bool) error {
+func (s HeaderExchange) importHeader(ctx context.Context, id peer.ID, h protocol.SignedHeader) error {
 	if err := s.ObserveNext(h); err != nil {
 		return err
 	}
-	if !available {
-		return ErrMissingWitness
-	}
-	b, err := s.Host.FetchBundle(ctx, id, h.Header.Height)
+	b, err := s.Host.FetchSignedReplay(ctx, id, h.Header.Height)
 	if err != nil {
 		return err
-	}
-	r, err := protocol.DecodeRecord(b.Record)
-	// ObserveNext authenticates the announcement and Install independently verifies
-	// the bundle signatures. The two signatures may differ for the same header.
-	if err != nil || r.Header != h.Header {
-		return ErrInvalidBundle
 	}
 	return s.Install(ctx, id, h, b)
 }
@@ -118,7 +109,7 @@ type HistoryHead interface {
 
 // SyncHistory reconciles a fetched status with local history. A publisher can
 // supply signed publications when the peer is behind.
-func (h *Host) SyncHistory(ctx context.Context, id peer.ID, remote protocol.Head, history HistoryHead, tryRange func(uint64) (bool, error), install func(context.Context, storage.ReplayBundle) error, publication func(uint64, uint64) (ReplayPublication, error)) error {
+func (h *Host) SyncHistory(ctx context.Context, id peer.ID, remote protocol.Head, history HistoryHead, tryRange func(uint64) (bool, error), install func(context.Context, uint64, storage.SignedReplay) error, publication func(uint64) (ReplayPublication, error)) error {
 	local := history.Head()
 	if remote.H > local.H {
 		return h.pullHistory(ctx, id, remote, history, tryRange, install)
@@ -134,26 +125,9 @@ func (h *Host) SyncHistory(ctx context.Context, id peer.ID, remote protocol.Head
 		return nil
 	}
 	for height := remote.H; height < local.H; height++ {
-		if err := h.publishHeight(ctx, id, height+1, publication); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (h *Host) publishHeight(ctx context.Context, id peer.ID, height uint64, publication func(uint64, uint64) (ReplayPublication, error)) error {
-	var base storage.ReplayBundle
-	var part uint64
-	for {
-		msg, err := publication(height, part)
+		msg, err := publication(height + 1)
 		if err != nil {
 			return err
-		}
-		switch part {
-		case 0:
-			base = msg.Bundle
-		case (msg.Witness.Length-1)/storage.WitnessSegmentBytes + 1:
-			msg.Bundle.Record, msg.Bundle.Source = base.Record, base.Source
 		}
 		data, err := protocol.MarshalSSZ(&msg)
 		if err != nil {
@@ -163,21 +137,11 @@ func (h *Host) publishHeight(ctx context.Context, id peer.ID, height uint64, pub
 		if err != nil {
 			return err
 		}
-		if len(reply) == 0 {
-			return nil
+		if len(reply) != 0 {
+			return errors.New("unexpected publication response")
 		}
-		var next uint64
-		if err = Decode(reply, &next); err != nil {
-			return err
-		}
-		if next <= part {
-			return errors.New("publication made no progress")
-		}
-		if _, err = msg.Witness.SizeAt(next - 1); err != nil {
-			return err
-		}
-		part = next
 	}
+	return nil
 }
 
 func (s HeaderExchange) ServeRange(_ peer.ID, data []byte) ([]byte, error) {

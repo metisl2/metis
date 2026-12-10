@@ -95,7 +95,7 @@ func conflictingAuctions(a, b *protocol.PublicAuction) bool {
 	}
 }
 
-// CheckAuctionResult is called after independent witness replay authenticated
+// CheckAuctionResult is called after replay authenticated
 // the final record and the caller authenticated any public observation. A result
 // in an older round conflicts with a later signed notice for the same Selection.
 func (n *Auction) CheckAuctionResult(r *protocol.Record, signer *rolesigner.Signer, observed *protocol.PublicAuction) error {

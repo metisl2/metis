@@ -59,15 +59,19 @@ func (n *Node) verifyAuctionWitness(ctx context.Context, r *protocol.Record, enc
 	if err != nil {
 		return protocol.Head{}, err
 	}
-	if observed != nil {
-		if err := n.VerifyPublicAuction(observed); err != nil {
-			return protocol.Head{}, err
-		}
-	}
-	if err := n.auction().CheckAuctionResult(r, signer, observed); err != nil {
+	if err := n.checkReplayAuction(r, signer, observed); err != nil {
 		return protocol.Head{}, err
 	}
 	return next.Head, nil
+}
+
+func (n *Node) checkReplayAuction(r *protocol.Record, signer *rolesigner.Signer, observed *protocol.PublicAuction) error {
+	if observed != nil {
+		if err := n.VerifyPublicAuction(observed); err != nil {
+			return err
+		}
+	}
+	return n.auction().CheckAuctionResult(r, signer, observed)
 }
 
 func (n *History) replayWitness(ctx context.Context, r *protocol.Record, encoded []byte, parent protocol.Head, source sourceState, frozen execution.NormalContext, anchor l1source.Anchor) (consensus.WitnessResult, error) {

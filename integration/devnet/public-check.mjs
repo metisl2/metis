@@ -3,7 +3,7 @@ import { freshNetworkFiles } from "../../tools/genesis/package.mjs";
 import assert from "node:assert/strict";
 import { fromRlp, keccak256 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { mkdirSync, copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -26,7 +26,24 @@ const failures = [];
 try {
   prepareFixture(root, "24950", true);
   assert.throws(() => prepareFixture(root, "24950", false), /devnet mode differs/);
-  for (const name of ["relay-a", "relay-b", "archive", "sequencer-a", "sequencer-b", "validator"])
+  const signingNodes = ["validator", "sequencer-a", "sequencer-b"];
+  const gateways = ["relay-a", "relay-b"];
+  const { Archives } = JSON.parse(readFileSync(join(root, "full", "network.json"), "utf8"));
+  for (const name of [...signingNodes, ...gateways]) {
+    const path = join(root, name, "network.json");
+    const cfg = JSON.parse(readFileSync(path, "utf8"));
+    cfg.History = { ...cfg.History, Mode: "full", Witness: 1 };
+    if (gateways.includes(name)) cfg.Archives = Archives;
+    writeFileSync(path, JSON.stringify(cfg));
+  }
+  for (const name of [
+    ...gateways,
+    "archive",
+    "archive-b",
+    "sequencer-a",
+    "sequencer-b",
+    "validator",
+  ])
     await start(root, name);
   await waitFor(
     async () =>
@@ -79,7 +96,7 @@ try {
   const expected = (await get("archive", "/archive/" + height)).Head;
   for (const name of ["full", "sequencer-a", "sequencer-b"]) {
     await waitFor(async () => (await get(name, "/head")).H >= height, name);
-    assert.deepEqual((await get(name, "/archive/" + height)).Head, expected);
+    assert.deepEqual((await get(name, "/committed/" + height)).Head, expected);
     for (const r of receipts)
       assert.deepEqual(await rpc(name, "eth_getTransactionReceipt", r.transactionHash), r);
   }
@@ -136,15 +153,68 @@ try {
   assert.equal((await get("full", "/archive/2")).Head.E, 1);
   await start(root, "relay-a");
   await waitFor(async () => (await get("relay-a", "/head")).H >= height, "restored gateway");
-  assert.deepEqual((await get("relay-a", "/archive/" + height)).Head, expected);
+  assert.deepEqual((await get("relay-a", "/committed/" + height)).Head, expected);
   await waitFor(
     async () => (await get("archive", "/public")).Headers > 0,
     "authenticated SignedHeader gossip",
+  );
+  function witnessEvicted(name, h) {
+    return get(name, "/archive/" + h).then(
+      () => false,
+      (error) => {
+        if (/returned HTTP 404/.test(error.message)) return true;
+        throw error;
+      },
+    );
+  }
+  const retained = await get("archive", "/committed/1");
+  for (const name of [...signingNodes, ...gateways]) {
+    await waitFor(() => witnessEvicted(name, 1), name + " evicts the H1 state Witness");
+    assert.equal((await get(name, "/committed/1")).Record, retained.Record);
+  }
+  for (const name of gateways) {
+    const status = await get(name, "/status");
+    assert.equal(status.Retention.Mode, "full");
+    assert(status.Ranges.WitnessPrunedThrough >= 1);
+  }
+  await stop(root, "sequencer-a");
+  await stop(root, "sequencer-b");
+  await stop(root, "validator");
+  await start(root, "validator");
+  const beforeRestart = await get("validator", "/head");
+  // Only the restarted Sequencer can supply a bid and Reveal for a NORMAL result.
+  await start(root, "sequencer-a");
+  const freshTransaction = await signer.signTransaction({
+    chainId: 761001,
+    type: "eip1559",
+    nonce: 3,
+    gas: 21000n,
+    maxFeePerGas: 3000000000n,
+    maxPriorityFeePerGas: 6n,
+    value: 23n,
+    to: "0x0000000000000000000000000000000000001234",
+  });
+  const freshHash = await rpc("archive", "eth_sendRawTransaction", freshTransaction);
+  assert.equal(freshHash, keccak256(freshTransaction));
+  const freshReceipt = await waitFor(
+    () => rpc("archive", "eth_getTransactionReceipt", freshHash),
+    "new transaction signed and revealed after Validator and Sequencer restart",
+  );
+  assert.equal(freshReceipt.status, "0x1");
+  assert(BigInt(freshReceipt.blockNumber) > BigInt(beforeRestart.E));
+  await waitFor(
+    async () => (await get("validator", "/head")).E >= Number(freshReceipt.blockNumber),
+    "Validator installs the new NORMAL result",
+  );
+  await waitFor(
+    () => witnessEvicted("validator", beforeRestart.H),
+    "Witness eviction advances again after restart",
   );
   console.log(
     JSON.stringify({
       height,
       transactions: receipts.map((r) => r.transactionHash),
+      postRestartTransaction: freshHash,
       historyMatchesArchive: true,
       firstSourceThrough: replay.FirstSourceThrough,
     }),

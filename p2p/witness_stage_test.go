@@ -13,7 +13,6 @@ import (
 	ma "github.com/multiformats/go-multiaddr"
 
 	"github.com/metisl2/metis/consensus"
-	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
 )
 
@@ -77,56 +76,43 @@ func TestSegmentedReplayTransport(t *testing.T) {
 		t.Fatalf("resumed archive %d, first chunk requests %d, %v", len(got.Witness), first.Load(), err)
 	}
 
-	// Production publication protocol sends bounded segments and only installs after the full digest agrees.
-	var accepted atomic.Int32
-	server.ConfigureWitnessStore(t.TempDir(), uint64(len(b.Witness)))
-	server.ServePublication(t.Context(), func(peer.ID, *ReplayPublication) error { return nil }, func(_ context.Context, _ peer.ID, m *ReplayPublication) error {
-		if !bytes.Equal(m.Bundle.Record, b.Record) || !bytes.Equal(m.Bundle.Source, b.Source) || !bytes.Equal(m.Bundle.Witness, b.Witness) {
-			return errors.New("unexpected assembled publication")
+	damaged.Store(0)
+	if _, err := restarted.FetchBundle(t.Context(), server.ID(), 1); !errors.Is(err, ErrInvalidBundle) {
+		t.Fatalf("expected a staged prefix from the first Archive: %v", err)
+	}
+	second := newPeer()
+	secondArchive := second.ServeHistory(func(uint64) (storage.ReplayBundle, error) { return b, nil })
+	second.Handle(Chunk, func(p peer.ID, raw []byte) ([]byte, error) {
+		var q ChunkRequest
+		if err := Decode(raw, &q); err != nil {
+			return nil, err
 		}
-		accepted.Add(1)
-		return nil
+		if q.Part == 1 && q.Position == 0 {
+			return nil, ErrMissingWitness
+		}
+		return secondArchive.Chunk(p, raw)
 	})
-	send := func(part uint64, damage bool) (uint64, error) {
-		payload, index, err := b.TransportPart(part)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if part == 2 {
-			payload.Record, payload.Source = b.Record, b.Source
-		}
-		if damage {
-			payload.Witness = bytes.Clone(payload.Witness)
-			payload.Witness[0] ^= 1
-		}
-		msg := ReplayPublication{Height: 1, Part: part, Witness: index, Bundle: payload}
-		raw, err := protocol.MarshalSSZ(&msg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		reply, err := client.Call(t.Context(), server.ID(), Publish, raw)
-		var next uint64
-		if err == nil && len(reply) > 0 {
-			err = Decode(reply, &next)
-		}
-		return next, err
-	}
-	for _, tc := range []struct {
-		part, next     uint64
-		damage, reject bool
-	}{{0, 1, false, false}, {1, 2, false, false}, {0, 2, false, false}, {2, 0, true, true}, {0, 1, false, false}, {1, 2, false, false}} {
-		next, err := send(tc.part, tc.damage)
-		if next != tc.next || (err != nil) != tc.reject {
-			t.Fatalf("publication part %d: next=%d err=%v", tc.part, next, err)
-		}
-	}
-	if err := client.publishHeight(t.Context(), server.ID(), 1, func(height, part uint64) (ReplayPublication, error) {
-		payload, index, err := b.TransportPart(part)
-		return ReplayPublication{Height: height, Part: part, Witness: index, Bundle: payload}, err
-	}); err != nil {
+	if err := restarted.Connect(t.Context(), peer.AddrInfo{ID: second.ID(), Addrs: second.Addrs()}); err != nil {
 		t.Fatal(err)
 	}
-	if accepted.Load() != 1 {
-		t.Fatal("unexpected completed installations", accepted.Load())
+	if _, err := restarted.FetchBundle(t.Context(), second.ID(), 1); err == nil {
+		t.Fatal("independent Archive verification reused another Archive's staged bytes")
+	}
+
+	gateway := newPeer()
+	for _, source := range []*Host{server, second} {
+		if err := gateway.Connect(t.Context(), peer.AddrInfo{ID: source.ID(), Addrs: source.Addrs()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gateway.ServeArchiveWitnessRelay(t.Context(), func(uint64) []peer.ID {
+		return []peer.ID{second.ID(), server.ID()}
+	}, func(context.Context, peer.ID) error { return nil })
+	if err := restarted.Connect(t.Context(), peer.AddrInfo{ID: gateway.ID(), Addrs: gateway.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = restarted.FetchRelayedBundle(t.Context(), gateway.ID(), 1)
+	if err != nil || !bytes.Equal(got.Witness, b.Witness) || !bytes.Equal(got.Record, b.Record) || !bytes.Equal(got.Source, b.Source) {
+		t.Fatalf("relayed segmented archive with one incomplete source: %v", err)
 	}
 }

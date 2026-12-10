@@ -72,20 +72,6 @@ func TestPublicHistorySources(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Each failure uses the normal public range + object service.
-	b, err := source.node.ExportBundle(2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b.Witness = nil
-	data, err := protocol.MarshalSSZ(&b)
-	if err != nil {
-		t.Fatal(err)
-	}
-	obj, err := source.host.HistoryObject(data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	source.host.Handle(p2p.History, func(peer.ID, []byte) ([]byte, error) { return protocol.MarshalSSZ(&obj.Manifest) })
 	source.host.Handle(p2p.Chunk, func(peer.ID, []byte) ([]byte, error) { return []byte{0}, nil })
 	checkStatus := func(want string, head protocol.Head, source peer.ID) {
 		t.Helper()
@@ -137,38 +123,32 @@ func TestPublicHistorySources(t *testing.T) {
 	if testutil.ToFloat64(metrics.Failures.WithLabelValues("invalid_bundle")) != 1 {
 		t.Fatal("bad chunk was not classified as an invalid bundle")
 	}
-	source.host.Handle(p2p.Chunk, func(_ peer.ID, raw []byte) ([]byte, error) {
-		var q p2p.ChunkRequest
-		if err := p2p.Decode(raw, &q); err != nil {
-			return nil, err
-		}
-		return obj.Chunk(q)
-	})
-	check()
+	source.host.Handle(p2p.Chunk, source.history.Chunk)
 	source.host.Handle(p2p.HeadersByRange, func(peer.ID, []byte) ([]byte, error) {
 		return protocol.MarshalSSZ(&p2p.HeaderPage{Head: protocol.Head{H: 100}})
 	})
 	check()
-	source.host.Handle(p2p.HeadersByRange, func(id peer.ID, raw []byte) ([]byte, error) {
-		encoded, err := source.headerExchange().ServeRange(id, raw)
-		if err != nil {
-			return nil, err
-		}
-		var page p2p.HeaderPage
-		if err = p2p.Decode(encoded, &page); err != nil {
-			return nil, err
-		}
-		page.Witnesses = 0
-		return protocol.MarshalSSZ(&page)
+	source.host.Handle(p2p.HeadersByRange, source.headerExchange().ServeRange)
+	source.history.ServeSignedReplay(func(uint64) (storage.SignedReplay, error) {
+		return source.node.ExportSignedReplay(1)
 	})
 	check()
-	if local.progress.Reason != "peer lacks witness at required height" {
-		t.Fatalf("missing witness reason: %s", local.progress.Reason)
+	if local.progress.Reason != p2p.ErrInvalidBundle.Error() {
+		t.Fatalf("mismatched signed record reason: %s", local.progress.Reason)
 	}
 	good := peersAtHeightOne[1]
 	if err := good.bootstrap(t.Context(), dir, 2); err != nil {
 		t.Fatal(err)
 	}
+	if err := good.node.PruneWitnesses(2, 2); err != nil {
+		t.Fatal(err)
+	}
+	unexpectedArchiveRequest := func(peer.ID, []byte) ([]byte, error) {
+		t.Error("ordinary synchronization requested an archive or Witness page")
+		return nil, p2p.ErrMissingHistory
+	}
+	good.host.Handle(p2p.History, unexpectedArchiveRequest)
+	good.host.Handle(p2p.WitnessPage, unexpectedArchiveRequest)
 	header, err := good.node.Records().SignedHeaderAt(2)
 	if err != nil {
 		t.Fatal(err)
@@ -650,11 +630,7 @@ func TestActiveObjectsAtInstalledParent(t *testing.T) {
 	}
 	// The other gateway has seen only its own Notice. Installing the archived
 	// result must detect the conflict even without a competing announcement.
-	witness, err := os.ReadFile(filepath.Join(archive, "2.witness.rlp"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := other.install(t.Context(), storage.ReplayBundle{Record: raw, Witness: witness}); !errors.Is(err, consensus.ErrSafetyHalt) {
+	if err := other.install(t.Context(), storage.SignedReplay{Record: raw}, nil); !errors.Is(err, consensus.ErrSafetyHalt) {
 		t.Fatalf("final record conflicts with cached Notice: %v", err)
 	}
 	if other.node.Head() != parent || len(other.node.RouteAuthority().Operators) != 0 {

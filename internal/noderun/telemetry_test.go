@@ -114,11 +114,14 @@ func TestNodeOperationTraces(t *testing.T) {
 	metrics.Close()
 	mu.Lock()
 	defer mu.Unlock()
-	for _, pair := range [][2]string{{"node.produce", "auction.open"}, {"node.sync", "sync.replay_verify"}, {"node.sync", "sync.install"}, {"node.sync", "sync.bundle_fetch"}} {
+	for _, pair := range [][2]string{{"node.produce", "auction.open"}, {"sync.install", "sync.replay_local"}, {"node.sync", "sync.install"}, {"node.sync", "sync.bundle_fetch"}} {
 		parent, child := spans[pair[0]], spans[pair[1]]
 		if parent == nil || child == nil || !bytes.Equal(parent.SpanId, child.ParentSpanId) || !bytes.Equal(parent.TraceId, child.TraceId) {
 			t.Fatalf("lost trace relationship %v", pair)
 		}
+	}
+	if spans["sync.replay_verify"] != nil {
+		t.Fatal("ordinary synchronization ran a remote Witness replay")
 	}
 	if spans["auction.open"].Status.GetCode() != tracepb.Status_STATUS_CODE_ERROR || spans["node.produce"].Status.GetCode() != tracepb.Status_STATUS_CODE_ERROR || spans["sync.install"].Status.GetCode() == tracepb.Status_STATUS_CODE_ERROR {
 		t.Fatal("incorrect stage outcomes")

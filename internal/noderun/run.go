@@ -66,9 +66,6 @@ func RunMember(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.
 			return err
 		}
 	case GatewayRole, ValidatorRole, SequencerRole:
-		if cfg.History.Mode == HistoryFull {
-			return errors.New("full history mode requires a public observer")
-		}
 	default:
 		return errors.New("invalid node runtime role")
 	}

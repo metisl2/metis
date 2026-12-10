@@ -196,24 +196,6 @@ func TestDevnetHistoryModeTopology(t *testing.T) {
 			}
 		})
 	}
-	dir = filepath.Join(root, "validator")
-	path = filepath.Join(dir, "network.json")
-	validator, err := readDevnetConfig(path, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	validator.History.Mode = noderun.HistoryFull
-	data, err := json.Marshal(validator)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, data, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := Run(t.Context(), dir, "../../spec/genesis", developmentArtifacts, 0, telemetry.Config{}); err == nil || !strings.Contains(err.Error(), "full history mode requires a public observer") {
-		t.Fatalf("validator accepted a pruning policy: %v", err)
-	}
-
 }
 
 func TestDevnetObserverRequiresPublicListener(t *testing.T) {

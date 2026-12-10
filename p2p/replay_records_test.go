@@ -163,7 +163,13 @@ func TestSignatureProofChunkFailover(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	got, err := hosts[0].FetchSignatureEvidence(t.Context(), hosts[1].ID(), 1, chunkBytes+1, 1)
+	if _, err := hosts[0].FetchSignatureEvidence(t.Context(), hosts[1].ID(), 1, chunkBytes+1, 1, false); err == nil {
+		t.Fatal("first Archive lacks a complete proof")
+	}
+	if _, err := hosts[0].FetchSignatureEvidence(t.Context(), hosts[2].ID(), 1, chunkBytes+1, 1, false); err == nil {
+		t.Fatal("second Archive lacks a complete proof")
+	}
+	got, err := hosts[0].FetchSignatureEvidence(t.Context(), hosts[1].ID(), 1, chunkBytes+1, 1, true)
 	if err != nil || !bytes.Equal(got.Proof, a.Proof) {
 		t.Fatal("did not resume the same proof at the missing chunk", err)
 	}

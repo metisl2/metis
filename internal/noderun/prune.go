@@ -31,10 +31,33 @@ var (
 )
 
 func (s *service) configureArchives() error {
-	if s.observer && slices.Contains(s.archives, s.host.ID()) {
+	if slices.Contains(s.archives, s.host.ID()) {
 		return errors.New("local identity configured as an archive source")
 	}
 	return nil
+}
+
+func (s *service) verifiedWitnessArchives(height uint64) []peer.ID {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	view := s.node.History()
+	if height == 0 || height < view.Records().FirstRecord() || height > view.Head().H {
+		return nil
+	}
+	if has, err := view.Records().HasWitness(height); err != nil || has {
+		return nil
+	}
+	progress, err := view.WitnessPruneProgress()
+	if err != nil {
+		return nil
+	}
+	var sources []peer.ID
+	for _, archive := range progress.Archives {
+		if archive.Cursor.Head.H >= height && slices.Contains(s.archives, archive.Peer) {
+			sources = append(sources, archive.Peer)
+		}
+	}
+	return sources
 }
 
 // replayArchive authenticates the range starting after the trusted cursor.
@@ -127,6 +150,11 @@ func (s *service) verifyArchives(ctx context.Context, progress metisnode.Witness
 	view := s.node.History()
 	previous := progress.Archives
 	parent := sync.OnceValues(func() (metisnode.ArchiveCursor, error) {
+		if recheckFrom-1 < view.StateAnchor().H {
+			// The recheck must still read the overlap from each Archive
+			// when local state rotation has reclaimed its parent.
+			return view.GenesisArchiveCursor(), nil
+		}
 		return view.ArchiveCursorAt(ctx, recheckFrom-1)
 	})
 	for i, id := range s.archives {
@@ -174,21 +202,28 @@ func (s *service) pruneWitnesses(ctx context.Context, from, to uint64) (protocol
 	if err != nil {
 		return target, err
 	}
-	var recheckFrom uint64
-	if to > progress.Through {
-		recheckFrom = max(from, progress.Through+1)
+	if s.signer == nil {
+		var recheckFrom uint64
+		if to > progress.Through {
+			recheckFrom = max(from, progress.Through+1)
+		}
+		progress, err = s.verifyArchives(ctx, progress, to, recheckFrom)
+		if err != nil {
+			return target, err
+		}
 	}
-	progress, err = s.verifyArchives(ctx, progress, to, recheckFrom)
-	if err != nil {
-		return target, err
-	}
-	err = s.history.Prune(from, to, func() error {
+	remove := func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		err := s.node.PruneVerifiedWitnesses(from, to, progress)
+		var err error
+		if s.signer != nil {
+			err = s.node.PruneLocalWitnesses(from, to, progress)
+		} else {
+			err = s.node.PruneVerifiedWitnesses(from, to, progress)
+		}
 		if err == nil {
 			if current, e := s.node.WitnessPruneProgress(); e == nil {
 				s.statusMu.Lock()
@@ -197,8 +232,11 @@ func (s *service) pruneWitnesses(ctx context.Context, from, to uint64) (protocol
 			}
 		}
 		return err
-	})
-	return target, err
+	}
+	if s.history != nil {
+		return target, s.history.Prune(from, to, remove)
+	}
+	return target, remove()
 }
 
 func (s *service) autoPruneWitnesses(ctx context.Context) {
@@ -207,7 +245,7 @@ func (s *service) autoPruneWitnesses(ctx context.Context) {
 	view := s.node.History()
 	progress, err := view.WitnessPruneProgress()
 	first := view.Records().FirstRecord()
-	if err == nil && len(s.archives) != 2 {
+	if err == nil && s.signer == nil && len(s.archives) != 2 {
 		err = errPruneArchives
 	}
 	if err == nil && first != 0 && view.Head().H > s.retention.Witness {
@@ -228,7 +266,7 @@ func (s *service) autoPruneWitnesses(ctx context.Context) {
 }
 
 func (s *service) prune(w http.ResponseWriter, r *http.Request) {
-	if !s.observer || s.retention.Mode != HistoryFull {
+	if s.history == nil || s.retention.Mode != HistoryFull {
 		http.NotFound(w, r)
 		return
 	}
@@ -290,7 +328,7 @@ func (s *service) replayProvenArchiveHeight(ctx context.Context, id peer.ID, cur
 		if s.proofVerifier == nil || page.SignatureRange.Start == 0 {
 			return cur, nil, errors.New("archive lacks supported history evidence")
 		}
-		proof, err = s.host.FetchSignatureEvidence(ctx, id, h, s.proofConfig.MaxProofBytes, maxSignatureSyncHeights)
+		proof, err = s.host.FetchSignatureEvidence(ctx, id, h, s.proofConfig.MaxProofBytes, maxSignatureSyncHeights, false)
 		if err != nil {
 			return cur, nil, err
 		}

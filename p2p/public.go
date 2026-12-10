@@ -3,6 +3,7 @@ package p2p
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"slices"
 	"time"
 
@@ -171,6 +172,9 @@ const ArchiveLookupTimeout = 2 * time.Second
 func (m *PublicMesh) ConnectArchive(ctx context.Context, h *Host, id peer.ID) error {
 	if len(h.Network().ConnsToPeer(id)) != 0 {
 		return nil
+	}
+	if m == nil {
+		return errors.New("archive peer is disconnected and public routing is disabled")
 	}
 	return m.ConnectRoutedPeer(ctx, h, id)
 }

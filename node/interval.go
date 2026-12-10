@@ -102,7 +102,7 @@ func replayInterval[T any](ctx context.Context, n *Node, b storage.ReplayBundle,
 	if err != nil {
 		return nil, err
 	}
-	if err := n.importRecord(ctx, b.Record, r, &expected); err != nil {
+	if err := n.importRecord(ctx, b.Record, r, matchReplayHead(expected)); err != nil {
 		return nil, err
 	}
 	return interval, nil

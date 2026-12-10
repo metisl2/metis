@@ -55,6 +55,38 @@ func (n *Node) prepareReplaySource(raw []byte, target common.Hash) error {
 	return nil
 }
 
+var ErrInvalidSignedReplay = errors.New("invalid signed replay record")
+
+// ReplaySigned installs a record by executing it once against the local parent.
+// A non-nil matches function binds the decoded header to the network request
+// before the record can advance the head or serve as conflict evidence.
+func (n *Node) ReplaySigned(ctx context.Context, b storage.SignedReplay, matches func(protocol.ResultHeader) bool, signer *rolesigner.Signer, observed *protocol.PublicAuction) (protocol.SignedHeader, error) {
+	if n.halted {
+		return protocol.SignedHeader{}, consensus.ErrSafetyHalt
+	}
+	r, err := protocol.DecodeRecord(b.Record)
+	if err != nil {
+		return protocol.SignedHeader{}, errors.Join(ErrInvalidSignedReplay, err)
+	}
+	if matches != nil && !matches(r.Header) {
+		return protocol.SignedHeader{}, ErrInvalidSignedReplay
+	}
+	signed := protocol.SignedHeader{Header: r.Header, Signature: r.Signature}
+	if r.Header.Height <= n.head.H {
+		return signed, n.checkInstalledRecord(b.Record, r)
+	}
+	if r.Header.Height != n.head.H+1 {
+		return signed, errors.New("nonconsecutive history")
+	}
+	if err := n.prepareReplaySource(b.Source, r.Open.PublicationPlan); err != nil {
+		return signed, err
+	}
+	defer func() { n.replaySource = nil }()
+	return signed, n.importRecord(ctx, b.Record, r, func(verified *protocol.Record, _ protocol.Head) error {
+		return n.checkReplayAuction(verified, signer, observed)
+	})
+}
+
 // ReplayBundle checks already installed records for signed conflicts and
 // independently verifies the witness before installing a consecutive successor.
 func (n *Node) ReplayBundle(ctx context.Context, b storage.ReplayBundle, signer *rolesigner.Signer, observed *protocol.PublicAuction) (protocol.SignedHeader, error) {
@@ -86,7 +118,16 @@ func (n *Node) replayNext(ctx context.Context, b storage.ReplayBundle, r *protoc
 	if err != nil {
 		return err
 	}
-	return n.importRecord(ctx, b.Record, r, &expected)
+	return n.importRecord(ctx, b.Record, r, matchReplayHead(expected))
+}
+
+func matchReplayHead(expected protocol.Head) func(*protocol.Record, protocol.Head) error {
+	return func(_ *protocol.Record, actual protocol.Head) error {
+		if actual != expected {
+			return errors.New("independent replay differs")
+		}
+		return nil
+	}
 }
 
 // ReplayDirectory resumes at the installed head and binds each file to its height.
@@ -136,6 +177,15 @@ func (n *Node) ReplayArchive(ctx context.Context, through uint64, signer *rolesi
 		}
 	}
 	return nil
+}
+
+func (n *Node) ExportSignedReplay(h uint64) (storage.SignedReplay, error) {
+	record, err := n.Records().InstalledRecord(h)
+	if err != nil {
+		return storage.SignedReplay{}, err
+	}
+	source, err := storage.ReadArchiveSource(n.cl, h)
+	return storage.SignedReplay{Record: record, Source: source}, err
 }
 
 func (n *Node) ExportBundle(h uint64) (storage.ReplayBundle, error) {

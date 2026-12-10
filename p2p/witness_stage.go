@@ -40,7 +40,7 @@ type witnessFile struct {
 	offset uint64
 }
 
-func (s *witnessStage) open(index storage.WitnessIndex) (*witnessFile, error) {
+func (s *witnessStage) open(index storage.WitnessIndex, source peer.ID, relayed bool) (*witnessFile, error) {
 	limit := s.replayBytes
 	if limit == 0 {
 		limit = backgroundObjectBytes
@@ -58,11 +58,12 @@ func (s *witnessStage) open(index storage.WitnessIndex) (*witnessFile, error) {
 	if err := os.MkdirAll(s.dir, 0700); err != nil {
 		return nil, err
 	}
-	name := fmt.Sprintf("%x-%d.part", index.Hash[:], index.Length)
+	// Resuming against a different peer must still prove that peer serves every chunk.
+	name := fmt.Sprintf("%x-%d-%s-%t.part", index.Hash[:], index.Length, source, relayed)
 	if err := s.retain(name); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(filepath.Join(s.dir, name), os.O_CREATE|os.O_RDWR, 0600) // #nosec G304 -- fixed hex hash and decimal size under the node staging directory.
+	f, err := os.OpenFile(filepath.Join(s.dir, name), os.O_CREATE|os.O_RDWR, 0600) // #nosec G304 -- name derived from hash, size and encoded PeerID.
 	if err != nil {
 		return nil, err
 	}
@@ -102,7 +103,7 @@ func (s *witnessStage) retain(name string) error {
 	return nil
 }
 
-func (f *witnessFile) pullPage(ctx context.Context, h *Host, id peer.ID, height, part uint64, m HistoryManifest) error {
+func (f *witnessFile) pullPage(ctx context.Context, h *Host, id peer.ID, height, part uint64, m HistoryManifest, call historyCall) error {
 	if err := m.validate(witnessSegmentType); err != nil {
 		return err
 	}
@@ -110,7 +111,7 @@ func (f *witnessFile) pullPage(ctx context.Context, h *Host, id peer.ID, height,
 	fileStart := int64(start)           // #nosec G115 -- stage offset is bounded by MaxInt.
 	pageSize := int64(m.Content.Length) // #nosec G115 -- validated segment size.
 	for pos := (f.offset - start) / chunkBytes; pos < uint64(len(m.Chunks)); pos++ {
-		chunk, err := h.fetchChunk(ctx, id, height, part, pos, m)
+		chunk, err := h.fetchChunk(ctx, id, height, part, pos, m, call)
 		if err != nil {
 			return err
 		}

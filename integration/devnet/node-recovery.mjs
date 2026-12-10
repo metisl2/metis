@@ -206,7 +206,8 @@ try {
     /^metis_rpc_calls_total\{method_group="other",result="method_not_found"\} 1$/m,
   );
   assert.match(metrics, /^metis_rpc_http_request_duration_seconds_count\{status_class="2xx"\} 1$/m);
-  for (const stage of ["replay_verify", "install"]) {
+  assert.doesNotMatch(metrics, /stage="replay_verify"/);
+  for (const stage of ["replay_local", "install"]) {
     const series = `metis_sync_stage_duration_seconds_count{result="ok",stage="${stage}"}`;
     assert.equal(
       Number(

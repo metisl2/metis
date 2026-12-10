@@ -278,6 +278,7 @@ func TestReplayDirectoryRequiresNextHeight(t *testing.T) {
 func TestSourceInstallRecovery(t *testing.T) {
 	t.Parallel()
 	const crashDB = "METIS_SOURCE_CRASH_DB"
+	const receivedSource = "METIS_SOURCE_CRASH_RECEIVED"
 	const exitAfterExecution = 73
 	if path := os.Getenv(crashDB); path != "" {
 		img := testgenesis.Approved(t)
@@ -290,7 +291,20 @@ func TestSourceInstallRecovery(t *testing.T) {
 				os.Exit(exitAfterExecution)
 			}
 		}
-		raw, err := os.ReadFile(filepath.Join(os.Getenv("METIS_GENESIS_SOURCE_DIR"), "4.ssz"))
+		dir := os.Getenv("METIS_GENESIS_SOURCE_DIR")
+		if os.Getenv(receivedSource) != "" {
+			raw, err := os.ReadFile(filepath.Join(dir, "1.ssz"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			source, err := os.ReadFile(filepath.Join(dir, "1.history.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = n.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw, Source: source}, nil, nil, nil)
+			t.Fatal("failed to interrupt signed replay", err)
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, "4.ssz"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -298,6 +312,48 @@ func TestSourceInstallRecovery(t *testing.T) {
 	}
 	dir := archivedSourceDirectory(t)
 	img := testgenesis.ApprovedFrom(t, dir)
+	crashAfterExecution := func(t *testing.T, dbDir string, receive bool) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSourceInstallRecovery$")
+		cmd.Env = append(os.Environ(), crashDB+"="+dbDir, "METIS_GENESIS_SOURCE_DIR="+dir)
+		if receive {
+			cmd.Env = append(cmd.Env, receivedSource+"=1")
+		}
+		output, err := cmd.CombinedOutput()
+		var status *exec.ExitError
+		if !errors.As(err, &status) || status.ExitCode() != exitAfterExecution {
+			t.Fatalf("crash subprocess: %s %v", output, err)
+		}
+	}
+	t.Run("received source", func(t *testing.T) {
+		dbDir := t.TempDir()
+		if err := installed(t, dbDir, img).Close(); err != nil {
+			t.Fatal(err)
+		}
+		crashAfterExecution(t, dbDir, true)
+		n, err := OpenNode(dbDir, img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = n.Close() }()
+		received, err := jsonfile.Read[l1source.History](filepath.Join(dir, "1.history.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := received.Successor(img.SourceAuthority(), img.Anchor())
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := n.ExportSignedReplay(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		source, err := json.Marshal(received)
+		got, _ := n.PublishedL1Anchor()
+		if err != nil || !bytes.Equal(b.Source, source) || got.Execution != want.Execution || n.Head().H != 1 || n.Head().E != 1 {
+			t.Fatalf("did not recover the signed UPDATE and its received source proof: %+v, %v", n.Head(), err)
+		}
+	})
 	dbDir := t.TempDir()
 	n := installed(t, dbDir, img)
 	rolling := n.OpenL1Archive(l1source.DefaultAnchorMaturity)
@@ -361,13 +417,7 @@ func TestSourceInstallRecovery(t *testing.T) {
 			if err = n.Close(); err != nil {
 				t.Fatal(err)
 			}
-			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSourceInstallRecovery$")
-			cmd.Env = append(os.Environ(), crashDB+"="+dbDir, "METIS_GENESIS_SOURCE_DIR="+dir)
-			output, err := cmd.CombinedOutput()
-			var status *exec.ExitError
-			if !errors.As(err, &status) || status.ExitCode() != exitAfterExecution {
-				t.Fatalf("crash subprocess: %s %v", output, err)
-			}
+			crashAfterExecution(t, dbDir, false)
 			metrics, err := telemetry.New(t.Context(), telemetry.Config{}, "full", io.Discard)
 			if err != nil {
 				t.Fatal(err)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"maps"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -26,6 +27,8 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/testkeys"
+	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
@@ -158,8 +161,8 @@ func TestCheckedArchivePrune(t *testing.T) {
 		t.Fatal(err)
 	}
 	var page p2p.HeaderPage
-	if err = p2p.Decode(raw, &page); err != nil || len(page.Headers) != 1 || page.Witnesses != 0 {
-		t.Fatal("wrong retained headers or advertised witness availability", err)
+	if err = p2p.Decode(raw, &page); err != nil || len(page.Headers) != 1 {
+		t.Fatal("wrong retained headers", err)
 	}
 	history := unpackHistory(t, "normal")
 	for _, node := range []*service{full, first, second} {
@@ -214,13 +217,14 @@ func TestArchivePruneSignedConflict(t *testing.T) {
 	}
 }
 
-func TestHistoryPageWitnessVector(t *testing.T) {
+func TestHistoryPageAfterWitnessPrune(t *testing.T) {
 	t.Chdir("../..")
 	v, err := jsonfile.Read[struct {
 		HistoryPage struct {
-			Start, Count   uint64
-			Retained       []uint64
-			WitnessMaskSSZ hexutil.Bytes
+			Start, Count     uint64
+			Pruned           [2]uint64
+			FirstSSZ         hexutil.Bytes
+			HeadersOffsetSSZ hexutil.Bytes
 		}
 	}]("spec/testvectors/public-wire.json")
 	if err != nil {
@@ -231,7 +235,7 @@ func TestHistoryPageWitnessVector(t *testing.T) {
 	if err = s.bootstrap(t.Context(), unpackHistory(t, "normal"), vector.Count); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.node.PruneWitnesses(vector.Retained[0]+1, vector.Retained[1]-1); err != nil {
+	if err = s.node.PruneWitnesses(vector.Pruned[0], vector.Pruned[1]); err != nil {
 		t.Fatal(err)
 	}
 	parent, err := s.node.Records().BlockIDAt(vector.Start - 1)
@@ -247,8 +251,124 @@ func TestHistoryPageWitnessVector(t *testing.T) {
 		t.Fatal(err)
 	}
 	var page p2p.HeaderPage
-	if err = p2p.Decode(out, &page); err != nil || uint64(len(page.Headers)) != vector.Count || !bytes.HasPrefix(out, vector.WitnessMaskSSZ) {
+	if err = p2p.Decode(out, &page); err != nil || uint64(len(page.Headers)) != vector.Count || !bytes.HasPrefix(out, vector.FirstSSZ) ||
+		len(out) < 164 || !bytes.Equal(out[160:164], vector.HeadersOffsetSSZ) {
 		t.Fatal("range differs from wire vector", err)
+	}
+}
+
+func TestGatewayFullWitnessPrune(t *testing.T) {
+	t.Chdir("../..")
+	peers := archivedServices(t, "normal", "normal", "normal")
+	gateway, first, second := peers[0], peers[1], peers[2]
+	gateway.retention = historySettings{Mode: HistoryFull, Witness: 1}
+	gateway.archives = []peer.ID{first.host.ID(), gateway.host.ID()}
+	if err := gateway.configureArchives(); err == nil {
+		t.Fatal("Gateway accepted its own archive identity")
+	}
+	gateway.archives[1] = second.host.ID()
+	connect := func(t *testing.T, from, to *service) peer.AddrInfo {
+		t.Helper()
+		addr := peer.AddrInfo{ID: to.host.ID(), Addrs: to.host.Addrs()}
+		if err := from.host.Connect(t.Context(), addr); err != nil {
+			t.Fatal(err)
+		}
+		return addr
+	}
+	connect(t, gateway, first)
+	if _, err := gateway.pruneWitnesses(t.Context(), 1, 1); !errors.Is(err, errArchiveUnavailable) {
+		t.Fatalf("pruned without the disconnected Archive: %v", err)
+	}
+	if _, err := gateway.node.ExportBundle(1); err != nil {
+		t.Fatal("Gateway lost local Witness", err)
+	}
+	connect(t, gateway, second)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /prune/{from}/{to}", gateway.prune)
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+"/prune/1/1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("Gateway prune status %d", res.StatusCode)
+	}
+	if has, err := gateway.node.Records().HasWitness(1); err != nil || has {
+		t.Fatalf("Witness after Gateway pruning = %t, error %v", has, err)
+	}
+	client := serviceAtGenesis(t, "spec/genesis", "")
+	addr := connect(t, client, gateway)
+	if err := client.synchronize(t.Context(), addr, false); err != nil || client.commonHead() != gateway.commonHead() {
+		t.Fatalf("core pull after Gateway pruning: %v", err)
+	}
+}
+
+func TestSigningNodeWitnessEviction(t *testing.T) {
+	t.Chdir("../..")
+	fixture := unpackHistory(t, "source")
+	s := serviceAtGenesis(t, fixture, "")
+	s.retention = historySettings{Mode: HistoryFull, Witness: 1}
+	if err := s.bootstrap(t.Context(), fixture, 2); err != nil {
+		t.Fatal(err)
+	}
+	key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{1}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.signer, err = testkeys.Open(t.TempDir(), key, l1source.ArchivedFacts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.signer.Close() }()
+	before := s.node.Head()
+	expected, err := s.node.ExportSignedReplay(1)
+	if err != nil || len(expected.Source) == 0 {
+		t.Fatalf("fixture must carry a signed L1 publication: %v", err)
+	}
+
+	s.autoPruneWitnesses(t.Context())
+	if s.historyStatus.WitnessWaiting != "" {
+		t.Fatal(s.historyStatus.WitnessWaiting)
+	}
+	if err := s.node.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := node.OpenNode(s.dataDir, s.image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reopened.Close() }()
+	if got := reopened.Head(); got != before {
+		t.Fatalf("restart Head = %+v, want %+v", got, before)
+	}
+	if through, err := reopened.History().WitnessPrunedThrough(); err != nil || through != 1 {
+		t.Fatalf("restart prune progress = %d, error %v", through, err)
+	}
+	for _, h := range []uint64{1, 2} {
+		if has, err := reopened.Records().HasWitness(h); err != nil || has != (h == 2) {
+			t.Fatalf("witness availability at H%d = %t, error %v", h, has, err)
+		}
+	}
+	got, err := reopened.ExportSignedReplay(1)
+	if err != nil || !bytes.Equal(got.Record, expected.Record) || !bytes.Equal(got.Source, expected.Source) {
+		t.Fatalf("lost the signed replay inputs at H1: %v", err)
+	}
+	if err := reopened.CheckSigningHistory(s.signer); err != nil {
+		t.Fatalf("signer history after Witness eviction: %v", err)
+	}
+	s.node, s.mu = reopened, reopened.Coordinator()
+	if err := s.bootstrap(t.Context(), fixture, 3); err != nil {
+		t.Fatal(err)
+	}
+	s.autoPruneWitnesses(t.Context())
+	if through, err := reopened.History().WitnessPrunedThrough(); err != nil || through != 2 {
+		t.Fatalf("continued prune progress = %d, error %v", through, err)
 	}
 }
 
@@ -420,6 +540,100 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	t.Run("Gateway", func(t *testing.T) {
+		gateway := serviceAtGenesis(t, source, "")
+		gateway.retention = full.retention
+		gateway.retention.Mode = HistoryFull
+		gateway.archives = full.archives
+		gateway.handlers(t.Context(), true)
+		if err := gateway.bootstrap(t.Context(), filepath.Join(work, "history"), head.H); err != nil {
+			t.Fatal(err)
+		}
+		if err := gateway.node.PublishSettlement(initial); err != nil {
+			t.Fatal(err)
+		}
+		if err := gateway.maintainState(t.Context()); !errors.Is(err, errArchiveUnavailable) || gateway.node.StateAnchor().H != 0 {
+			t.Fatalf("Gateway reclaimed state without reachable Archives: %v", err)
+		}
+		for _, archive := range archives {
+			info := peer.AddrInfo{ID: archive.host.ID(), Addrs: archive.host.Addrs()}
+			if err := gateway.host.Connect(t.Context(), info); err != nil {
+				t.Fatal(err)
+			}
+		}
+		auth := gateway.node.RouteAuthority()
+		if _, err := gateway.pruneWitnesses(t.Context(), 1, 1); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := gateway.pruneWitnesses(t.Context(), 3, 3); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := gateway.node.Records().InstalledRecord(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record, err := protocol.DecodeRecord(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		selection, err := record.Selection.SelectionID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{1}, 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		signer, err := testkeys.Open(t.TempDir(), key, l1source.ArchivedFacts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = signer.Close() }()
+		peerID := []byte(gateway.host.ID())
+		route, err := consensus.SignPeerRecord(t.Context(), signer, auth.Instance, 0, peerID, head.Time)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := protocol.RecoveryRequest{Height: 1, Auction: record.Selection.AuctionID, Selection: selection, Route: route}
+		if got, err := gateway.node.RecoveryRecord(req, peerID, head.Time); err != nil || !bytes.Equal(got, raw) {
+			t.Fatalf("historical Validator recovery before rotation: %v", err)
+		}
+		if err := gateway.maintainState(t.Context()); err != nil || gateway.node.StateAnchor() != selected || gateway.node.Head() != head {
+			t.Fatalf("Gateway failed to rotate state at unchanged Common Head: %v", err)
+		}
+		if _, err := gateway.pruneWitnesses(t.Context(), 2, 2); err != nil {
+			t.Fatalf("rechecking the Witness gap below the rotated anchor: %v", err)
+		}
+		progress, err := gateway.node.History().WitnessPruneProgress()
+		if err != nil || progress.Through != 3 {
+			t.Fatalf("Witness eviction did not close the gap: %+v, %v", progress, err)
+		}
+		if err := gateway.node.Close(); err != nil {
+			t.Fatal(err)
+		}
+		reopened, err := node.OpenNode(gateway.dataDir, gateway.image)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = reopened.Close() }()
+		if reopened.StateAnchor() != selected || reopened.Head() != head ||
+			!maps.Equal(reopened.RouteAuthority().Operators, auth.Operators) {
+			t.Fatal("Gateway restart lost its state anchor, Common Head or role authority")
+		}
+		if _, err := reopened.ExportSignedReplay(1); err != nil {
+			t.Fatalf("missing signed replay preceding the state anchor: %v", err)
+		}
+		if got, err := reopened.RecoveryRecord(req, peerID, head.Time); err != nil || !bytes.Equal(got, raw) {
+			t.Fatalf("historical Validator recovery after rotation and restart: %v", err)
+		}
+		if _, err := reopened.RecoveryRecord(req, []byte("different-peer"), head.Time); err == nil {
+			t.Fatal("historical decision returned to a peer outside the signed route")
+		}
+		req.Selection[0] ^= 1
+		if _, err := reopened.RecoveryRecord(req, peerID, head.Time); err == nil {
+			t.Fatal("historical route authorized another selection")
+		}
+	})
 	t.Run("ImportedSnapshotWithoutEarlierSidecars", func(t *testing.T) {
 		archive := archives[0]
 		dir := t.TempDir()

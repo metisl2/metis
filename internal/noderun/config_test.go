@@ -30,6 +30,47 @@ func TestHistoryRetentionMode(t *testing.T) {
 	}
 }
 
+func TestGatewayFullRetention(t *testing.T) {
+	for _, public := range []bool{false, true} {
+		cfg := MemberConfig{Role: GatewayRole, Public: public, History: HistoryConfig{Mode: HistoryFull}}
+		got, err := cfg.retention()
+		if err != nil || got.Mode != HistoryFull || got.Witness != 1024 || got.CLState != 2048 || got.State != 1024 {
+			t.Fatalf("public=%t retention=%+v, error %v", public, got, err)
+		}
+	}
+}
+
+func TestSigningMemberFullRetention(t *testing.T) {
+	zero, one := uint64(0), uint64(1)
+	for _, role := range []Role{ValidatorRole, SequencerRole} {
+		for _, tc := range []struct {
+			name    string
+			history HistoryConfig
+			witness uint64
+			reject  bool
+		}{
+			{name: "defaults", history: HistoryConfig{Mode: HistoryFull}, witness: 1024},
+			{name: "bounded witness", history: HistoryConfig{Mode: HistoryFull, Witness: &one}, witness: 1},
+			{name: "no eviction", history: HistoryConfig{Mode: HistoryFull, Witness: &zero, CLState: &zero, State: &zero}},
+			{name: "state rotation", history: HistoryConfig{Mode: HistoryFull, CLState: &one, State: &one}, reject: true},
+		} {
+			t.Run(string(role)+"/"+tc.name, func(t *testing.T) {
+				cfg := MemberConfig{History: tc.history, Role: role}
+				got, err := cfg.retention()
+				if tc.reject {
+					if err == nil || !strings.Contains(err.Error(), "complete CL/EL state retention") {
+						t.Fatalf("state rotation accepted for signer: %v", err)
+					}
+					return
+				}
+				if err != nil || got.Mode != HistoryFull || got.Witness != tc.witness || got.CLState != 0 || got.State != 0 {
+					t.Fatalf("invalid signing retention: %+v, %v", got, err)
+				}
+			})
+		}
+	}
+}
+
 func TestOperatorL1Policy(t *testing.T) {
 	const defaultRetention = 336 * time.Hour
 	for _, tc := range []struct {

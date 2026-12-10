@@ -18,7 +18,7 @@ type VerifiedArchive struct {
 type WitnessPruneProgress struct {
 	Genesis  common.Hash
 	Through  uint64
-	Archives [2]VerifiedArchive
+	Archives [2]VerifiedArchive `json:",omitzero"`
 }
 
 func (n *History) WitnessPruneProgress() (WitnessPruneProgress, error) {
@@ -34,6 +34,18 @@ func (n *History) WitnessPruneProgress() (WitnessPruneProgress, error) {
 		return p, fmt.Errorf("witness pruning progress belongs to another Genesis")
 	}
 	return p, nil
+}
+
+// PruneLocalWitnesses evicts a consecutive prefix of derived Witness bytes
+// on a signing node. Its complete local states and authenticated replay inputs
+// support regeneration. The caller must hold the coordinator.
+func (n *Node) PruneLocalWitnesses(from, to uint64, progress WitnessPruneProgress) error {
+	if from == 0 || n.halted || n.base != nil || from != max(n.Records().FirstRecord(), progress.Through+1) ||
+		to < from || to > n.head.H || progress.Genesis != n.image.Commitments.GenesisBlockID {
+		return fmt.Errorf("cannot prune requested local witness history")
+	}
+	progress.Through = to
+	return n.persistWitnessPrune(from, to, progress)
 }
 
 func (n *Node) PruneVerifiedWitnesses(from, to uint64, progress WitnessPruneProgress) error {
@@ -62,6 +74,10 @@ func (n *Node) PruneVerifiedWitnesses(from, to uint64, progress WitnessPruneProg
 		}
 		progress.Through = h
 	}
+	return n.persistWitnessPrune(from, to, progress)
+}
+
+func (n *Node) persistWitnessPrune(from, to uint64, progress WitnessPruneProgress) error {
 	data, err := json.Marshal(progress)
 	if err != nil {
 		return err

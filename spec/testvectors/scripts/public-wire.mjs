@@ -53,15 +53,67 @@ function messageID(name, data) {
     )
   );
 }
-// Header page starts at H1. Only the first and last witnesses remain.
-const served = [1, 16];
-const mask = served.reduce((bits, height) => bits | (1 << (height - 1)), 0);
+// Assemble the signed replay and publication layouts independently of the node codec.
+const signedRecord = Buffer.from("01020304", "hex");
+const l1Source = Buffer.from("050607", "hex");
+const replaySSZ = Buffer.concat([
+  uintLE(8, 4),
+  uintLE(8 + signedRecord.length, 4),
+  signedRecord,
+  l1Source,
+]);
+const peer = Buffer.from("08090a", "hex");
+const routeRecord = Buffer.concat([
+  Buffer.from(instance.slice(2), "hex"),
+  uintLE(1, 1),
+  uintLE(0, 8),
+  Buffer.alloc(32, 0x0b),
+  uintLE(93, 4),
+  uintLE(30, 8),
+  uintLE(150, 8),
+  peer,
+]);
+const signature = Buffer.from("0c0d0e", "hex");
+const route = Buffer.concat([
+  uintLE(8, 4),
+  uintLE(8 + routeRecord.length, 4),
+  routeRecord,
+  signature,
+]);
+const publication = Buffer.concat([uintLE(8, 4), uintLE(8 + route.length, 4), route, replaySSZ]);
+const replayKind = 5;
+const contentDomain = Buffer.alloc(32);
+contentDomain.write("METIS_WIRE_CONTENT");
+const replayHash = keccak(
+  Buffer.concat([
+    contentDomain,
+    Buffer.from(instance.slice(2), "hex"),
+    uintLE(replayKind, 2),
+    uintLE(1, 2),
+    replaySSZ,
+  ]),
+);
+
+// All signed headers remain servable after pruning witnesses at H2 through H15.
 emit({
   historyPage: {
     start: 1,
     count: 16,
-    retained: served,
-    witnessMaskSSZ: "0x" + uintLE(mask, 2).toString("hex"),
+    pruned: [2, 15],
+    firstSSZ: "0x" + uintLE(1, 8).toString("hex"),
+    headersOffsetSSZ: "0x" + uintLE(164, 4).toString("hex"),
+  },
+  signedReplay: {
+    record: "0x" + signedRecord.toString("hex"),
+    source: "0x" + l1Source.toString("hex"),
+    ssz: "0x" + replaySSZ.toString("hex"),
+    contentKind: replayKind,
+    contentHash: "0x" + replayHash,
+    publicationSSZ: "0x" + publication.toString("hex"),
+  },
+  archiveWitnessRelay: {
+    height: 7,
+    ssz: "0x" + Buffer.concat([uintLE(1, 1), uintLE(5, 4), uintLE(7, 8)]).toString("hex"),
   },
   instance,
   topic,

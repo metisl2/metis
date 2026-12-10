@@ -12,11 +12,14 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/crypto"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/proofverify"
+	"github.com/metisl2/metis/internal/testkeys"
+	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
@@ -191,6 +194,42 @@ func TestMixedPublicHistory(t *testing.T) {
 		t.Fatal("proof-only heights counted as deleted", progress, err)
 	}
 
+	local.retention.Mode = HistoryFull
+	local.archives = []peer.ID{remote.host.ID(), mirror.host.ID()}
+	local.handlers(ctx, true)
+	if _, err := local.pruneWitnesses(ctx, 1, 2); err != nil {
+		t.Fatalf("Full Gateway could not independently verify its two Archives: %v", err)
+	}
+	stale := serviceAtGenesis(t, "spec/genesis", "")
+	stale.proofConfig, stale.proofVerifier = local.proofConfig, local.proofVerifier
+	key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{1}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale.signer, err = testkeys.Open(t.TempDir(), key, l1source.ArchivedFacts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stale.signer.Close() }()
+	gateway := peer.AddrInfo{ID: local.host.ID(), Addrs: local.host.Addrs()}
+	if err := stale.host.Connect(ctx, gateway); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stale.host.FetchBundle(ctx, gateway.ID, 1); err == nil {
+		t.Fatal("Gateway offered a relayed Witness as independently stored history")
+	}
+	if err := stale.syncSignatureRange(ctx, gateway.ID); err != nil || stale.node.Head() != parent.Head {
+		t.Fatalf("stale signer could not replay proof-backed history through the Full Gateway: %v", err)
+	}
+	if err := stale.node.PublishSettlement(view); err != nil {
+		t.Fatal(err)
+	}
+	if err := stale.synchronize(ctx, gateway, false); err != nil || stale.node.Head() != local.node.Head() {
+		t.Fatalf("signer did not catch up through finalized and signed successors: %v", err)
+	}
+	if err := stale.node.CheckSigningHistory(stale.signer); err != nil {
+		t.Fatalf("signer could not resume after proof-backed synchronization: %v", err)
+	}
 }
 
 func TestProofHistoryPublicKeys(t *testing.T) {

@@ -138,12 +138,12 @@ func TestSettlementWithoutBlobAccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	for h := uint64(1); h <= 2; h++ {
-		bundle, err := lagging.host.FetchBundle(t.Context(), remote.ID, h)
+		bundle, err := lagging.host.FetchSignedReplay(t.Context(), remote.ID, h)
 		if err != nil {
 			t.Fatal(err)
 		}
 		lagging.mu.Lock()
-		err = lagging.install(t.Context(), bundle)
+		err = lagging.install(t.Context(), bundle, nil)
 		lagging.mu.Unlock()
 		if err != nil {
 			t.Fatal(err)

@@ -137,6 +137,16 @@ func TestReplayBundleCapacity(t *testing.T) {
 		t.Fatal("maximum bundle decode", err)
 	}
 
+	signed := storage.SignedReplay{Record: b.Record, Source: b.Source}
+	wire, err := protocol.MarshalSSZ(&signed)
+	if err != nil || len(wire) != (6<<20)+8 {
+		t.Fatalf("maximum signed replay SSZ: %d %v", len(wire), err)
+	}
+	var signedDecoded storage.SignedReplay
+	if err := p2p.Decode(wire, &signedDecoded); err != nil || len(signedDecoded.Record) != len(b.Record) || len(signedDecoded.Source) != len(b.Source) {
+		t.Fatal("maximum signed replay decode", err)
+	}
+
 	for _, tc := range []struct {
 		name   string
 		bundle storage.ReplayBundle

@@ -220,7 +220,7 @@ func TestPublicAuctionConflict(t *testing.T) {
 			if _, err := validator.SignNotice(t.Context(), &first.Recovery.ActualRecoveryNotice.Notice); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := n.VerifyAuctionWitness(t.Context(), raw, witness, validator, nil); err == nil || n.Head() != r.Open.Parent {
+			if _, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw}, nil, validator, nil); err == nil || n.Head() != r.Open.Parent {
 				t.Fatal("result ignored validator's durable higher round", err)
 			}
 		})
@@ -248,13 +248,13 @@ func TestPublicAuctionConflict(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := n.VerifyAuctionWitness(t.Context(), bad, witness, signer, observed); err == nil || errors.Is(err, consensus.ErrSafetyHalt) {
+				if _, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: bad}, nil, signer, observed); err == nil || errors.Is(err, consensus.ErrSafetyHalt) {
 					t.Fatal("unauthenticated result accepted as conflict", err)
 				}
 				if got, err := n.VerifyAuctionWitness(t.Context(), raw, witness, nil, &selected); err != nil || got != source.Head() {
 					t.Fatal("result disagreed with original Selection", err)
 				}
-				if _, err := n.VerifyAuctionWitness(t.Context(), raw, witness, signer, observed); !errors.Is(err, consensus.ErrSafetyHalt) {
+				if _, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw}, nil, signer, observed); !errors.Is(err, consensus.ErrSafetyHalt) {
 					t.Fatal("result ignored prior signed authorization", err)
 				}
 				if err := n.Close(); err != nil {
