@@ -15,12 +15,13 @@ import (
 )
 
 func TestExecutionConfigurationCommitment(t *testing.T) {
+	const path = "../spec/testvectors/execution-config.json"
 	vector, err := jsonfile.Read[struct {
 		ChainConfig                                     params.ChainConfig
 		ExecutionConfigRoot, GenesisBlockID             common.Hash
 		FutureBogotaTime                                uint64
 		FutureExecutionConfigRoot, FutureGenesisBlockID common.Hash
-	}]("../spec/testvectors/execution-config.json")
+	}](path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,6 +44,10 @@ func TestExecutionConfigurationCommitment(t *testing.T) {
 			t.Fatalf("genesis block ID %s: %v", block, err)
 		}
 	}
+	refresh := os.Getenv("METIS_REFRESH_EXECUTION_CONFIG_VECTOR") == "1"
+	if refresh {
+		vector.GenesisBlockID = img.Commitments.GenesisBlockID
+	}
 	check(vector.ExecutionConfigRoot, vector.GenesisBlockID)
 	if img.Commitments.GenesisBlockID != vector.GenesisBlockID {
 		t.Fatal("genesis builder used another configuration root")
@@ -56,7 +61,22 @@ func TestExecutionConfigurationCommitment(t *testing.T) {
 	if got := img.Execution.ToBlock().Hash(); got != img.Commitments.ExecutionBlockHash {
 		t.Fatalf("future fork changed execution Genesis hash: %s", got)
 	}
+	if refresh {
+		vector.FutureGenesisBlockID, err = headerID(img.manifest, img.Commitments, vector.FutureExecutionConfigRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	check(vector.FutureExecutionConfigRoot, vector.FutureGenesisBlockID)
+	if refresh {
+		raw, err := json.MarshalIndent(vector, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, append(raw, '\n'), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func TestUnsupportedExecutionProfile(t *testing.T) {

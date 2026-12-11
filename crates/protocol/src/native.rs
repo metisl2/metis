@@ -41,6 +41,7 @@ struct EndBlockResolution {
 }
 
 type Root = [u8; 32];
+const MIN_KEY_REVEAL_TIMEOUT: u64 = 2;
 const MAX_KEY_REVEAL_TIMEOUT: u64 = i64::MAX as u64;
 #[derive(Clone, Default, RlpDecodable, TreeHash)]
 struct Discipline {
@@ -218,7 +219,7 @@ impl<'a> NativeParent<'a> {
         }
         let c = &self.config;
         ensure!(
-            (1..=MAX_KEY_REVEAL_TIMEOUT).contains(&c.key_reveal_timeout),
+            (MIN_KEY_REVEAL_TIMEOUT..=MAX_KEY_REVEAL_TIMEOUT).contains(&c.key_reveal_timeout),
             "invalid key reveal timeout"
         );
         let id = c.validator.key_id;

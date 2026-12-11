@@ -213,6 +213,7 @@ func TestRejectGenesisInputs(t *testing.T) {
 		{"principal delay outside profile", "genesis duration outside profile range", func(m *Manifest) { m.Economics.WithdrawalDelaySeconds = state.MaxDurationSeconds + 1 }},
 		{"missing key reveal fee", "invalid genesis key reveal fee or timeout", func(m *Manifest) { m.KeyRevealDAFeeWei = nil }},
 		{"zero key reveal timeout", "invalid genesis key reveal fee or timeout", func(m *Manifest) { m.Economics.KeyRevealTimeout = 0 }},
+		{"one-height key reveal timeout", "invalid genesis key reveal fee or timeout", func(m *Manifest) { m.Economics.KeyRevealTimeout = 1 }},
 		{"key reveal timeout outside profile", "invalid genesis key reveal fee or timeout", func(m *Manifest) {
 			m.Economics.KeyRevealTimeout = state.MaxKeyRevealTimeout + 1
 		}},

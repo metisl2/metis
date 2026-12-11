@@ -223,10 +223,11 @@
   },
   "requestLifecycle": {
     "requestSchema": "METIS_REQUEST_KEY_REVEAL",
+    "maximumRequestKind": 15,
     "hubItemBytes": 512,
     "hubQueueCapacity": 128,
     "maximumPending": 16,
-    "atCapacity": "reject admissions requiring another PendingKey slot and make the fee and any Bond refundable; expiration, parent reveals and earlier cancellations free slots",
+    "atCapacity": "reject admissions requiring another PendingKey slot and make the fee and any Bond refundable; expiration, parent reveals and earlier automatic rotation cancellations free slots",
     "pendingNamespaces": {
       "creationByApplicant": 24,
       "rotationBySequencer": 25,
@@ -237,19 +238,6 @@
     "initialPendingCount": 0,
     "cancelledRequestStatus": 6,
     "creation": "the actual payer calls Hub; Hub consumes one owner-granted authorization and locks the Bond and fee in Escrow atomically; activation allocates a permanent index with Permission true",
-    "cancelKind": 16,
-    "cancelEncoding": {
-      "entity": 0,
-      "values[0]": "nonzero target sequence below the new request sequence",
-      "values[1]": "0 or 1, whether the actual caller was Hub Owner at enqueue",
-      "applicant": "actual caller",
-      "otherPayloadFields": "canonical zero"
-    },
-    "cancelAuthority": {
-      "create": "original applicant or Hub Owner at enqueue",
-      "rotation": "original applicant or current Sequencer Owner",
-      "validator": "Hub Owner at enqueue"
-    },
     "ordering": [
       "authenticate parent reveals",
       "after native maturity, expire due parent PendingKey in ascending sequence",
@@ -257,6 +245,7 @@
       "consume Hub requests in FIFO order",
       "resolve Bonds and apply fee actions in CL transition order"
     ],
+    "abandonment": "Withhold the Reveal and wait for expiry. A propagated Reveal remains eligible until its deadline or an earlier terminal transition.",
     "autoCancel": [
       "successful Sequencer ownership acceptance",
       "successful Sequencer exit"
@@ -275,12 +264,12 @@
         0,
         0
       ],
-      "minimum": 1,
+      "minimum": 2,
       "maximum": "9223372036854775807",
       "genesisField": "Economics.KeyRevealTimeout",
       "developmentGenesis": 256,
       "admission": "Freeze from parent; PendingSinceH = current H, ExpiresAtH = checked_add(H, timeout). Reject admission and refund if the sum overflows.",
-      "reveal": "PendingSinceH < candidate H < ExpiresAtH",
+      "reveal": "PendingSinceH < candidate H < ExpiresAtH; timeout 2 leaves only PendingSinceH + 1 if that height is NORMAL",
       "consensusOnly": "Keep pending records and EL balances until the next NORMAL."
     }
   },
@@ -290,8 +279,9 @@
     "createValue": "bondGwei * 1000000000 + KeyRevealDAFee + tipWei",
     "otherKeyRequestValue": "KeyRevealDAFee + tipWei",
     "refundAddress": {
-      "create": "explicit and shared with Bond",
-      "rotationOrValidator": "original payer"
+      "create": "explicit nonzero address fixed at enqueue and shared with Bond",
+      "rotationOrValidator": "explicit nonzero address fixed at enqueue, independent of the payer and reward beneficiary",
+      "tipIncrease": "third-party Tip increases add to the same fixed refund entitlement"
     },
     "statuses": {
       "Missing": 0,
@@ -351,9 +341,8 @@
       "revokeSequencerCreation(address)": "0x008b5fcd",
       "creationAuthorized(address)": "0x46555b81",
       "createSequencer(address,address,bytes32,uint64,uint256)": "0x9b9d012a",
-      "setSequencerKey(uint64,bytes32,uint256)": "0x66f36aaf",
-      "appointValidator(address,bytes32,uint256)": "0x5ad67ed9",
-      "cancelKeyRequest(uint64)": "0xc799744b",
+      "setSequencerKey(uint64,bytes32,address,uint256)": "0x57f8702e",
+      "appointValidator(address,bytes32,address,uint256)": "0xcb68584a",
       "increaseKeyRevealTip(uint64)": "0x224905c6",
       "claimKeyRevealFeeRefund(uint64)": "0x8d3672fe",
       "keyRevealDAFee()": "0x9f40d57d",
@@ -366,7 +355,7 @@
     "systemReturn": {
       "resolve": "Exactly 64 bytes, two ABI uint256 words. Admit returns (daPaidWei, 0); Settle returns (0, tipPaidWei); Reject and RefundTip return (0, 0)."
     },
-    "localSelection": "authenticated parent tip descending, then sequence ascending; selected sidecars encoded in ascending sequence",
+    "localSelection": "authenticated parent tip descending, then sequence ascending; selected sidecars encoded in ascending sequence; preserve each valid preferred commitment, or choose the smallest surviving commitment for that sequence",
     "nonNormal": "Escrow liabilities and execution balances inherit the parent."
   }
 }

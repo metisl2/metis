@@ -272,10 +272,18 @@ func (n *Node) pruneKeyReveals() error {
 			}
 		}
 	}
+	fallback := make(map[uint64]protocol.KeyRevealCommitment)
 	for ref := range n.runtime.keyReveals {
-		if _, exists := n.runtime.preferredKeyReveals[ref.Sequence]; !exists {
-			n.runtime.preferredKeyReveals[ref.Sequence] = ref
+		if _, exists := n.runtime.preferredKeyReveals[ref.Sequence]; exists {
+			continue
 		}
+		best, exists := fallback[ref.Sequence]
+		if !exists || protocol.CompareKeyRevealCommitments(ref, best) < 0 {
+			fallback[ref.Sequence] = ref
+		}
+	}
+	for sequence, ref := range fallback {
+		n.runtime.preferredKeyReveals[sequence] = ref
 	}
 	n.runtime.keyRevealsPrunedAt = n.head.H
 	return nil

@@ -16,9 +16,8 @@ import {
 const hubABI = parseAbi([
   "function keyRevealDAFee() view returns (uint256)",
   "function createSequencer(address refund,address beneficiary,bytes32 keyID,uint64 bondGwei,uint256 tip) payable returns (uint64 sequence)",
-  "function setSequencerKey(uint64 entity,bytes32 keyID,uint256 tip) payable returns (uint64 sequence)",
-  "function appointValidator(address beneficiary,bytes32 keyID,uint256 tip) payable returns (uint64 sequence)",
-  "function cancelKeyRequest(uint64 targetSequence) returns (uint64 sequence)",
+  "function setSequencerKey(uint64 entity,bytes32 keyID,address refund,uint256 tip) payable returns (uint64 sequence)",
+  "function appointValidator(address beneficiary,bytes32 keyID,address refund,uint256 tip) payable returns (uint64 sequence)",
 ]);
 const escrowABI = parseAbi([
   "function increaseKeyRevealTip(uint64 sequence) payable",
@@ -103,6 +102,11 @@ type KeyRequestResult = {
 };
 
 type KeyRevealReadSchema =
+  | {
+      Method: "metis_getCommonHead";
+      Parameters: [];
+      ReturnType: (CommonHead & { height: Hex }) | null;
+    }
   | {
       Method: "metis_getKeyRevealFee";
       Parameters: [Hex, Hex?];
@@ -240,8 +244,9 @@ export function prepareSequencerCreation(
 
 export function prepareSequencerKeyRotation(
   hub: Address,
-  { daFeeWei, tipWei = 0n, keyID, entity }: KeyRevealPayment & { entity: bigint },
+  { daFeeWei, tipWei = 0n, keyID, entity, refund }: KeyRevealPayment & { entity: bigint; refund: Address },
 ): KeyRevealTransaction {
+  if (refund === zeroAddress) throw Error("nonzero refund required");
   if (entity <= 0n) throw Error("positive Sequencer index required");
   return {
     to: hub,
@@ -249,15 +254,19 @@ export function prepareSequencerKeyRotation(
     data: encodeFunctionData({
       abi: hubABI,
       functionName: "setSequencerKey",
-      args: [entity, keyID, tipWei],
+      args: [entity, keyID, refund, tipWei],
     }),
   };
 }
 
 export function prepareValidatorAppointment(
   hub: Address,
-  { daFeeWei, tipWei = 0n, keyID, beneficiary }: KeyRevealPayment & { beneficiary: Address },
+  { daFeeWei, tipWei = 0n, keyID, beneficiary, refund }: KeyRevealPayment & {
+    beneficiary: Address;
+    refund: Address;
+  },
 ): KeyRevealTransaction {
+  if (refund === zeroAddress) throw Error("nonzero refund required");
   if (beneficiary === zeroAddress) throw Error("nonzero beneficiary required");
   return {
     to: hub,
@@ -265,21 +274,50 @@ export function prepareValidatorAppointment(
     data: encodeFunctionData({
       abi: hubABI,
       functionName: "appointValidator",
-      args: [beneficiary, keyID, tipWei],
+      args: [beneficiary, keyID, refund, tipWei],
     }),
   };
 }
 
-export function prepareKeyRequestCancellation(
-  hub: Address,
+/**
+ * Check eligibility at one installed CommonHead before preparing a tip increase.
+ * The head can advance before execution. Any refund goes to the original fixed recipient.
+ */
+export async function prepareCheckedKeyRevealTipIncrease(
+  client: PublicClient,
+  escrow: Address,
   sequence: bigint,
-): KeyRevealTransaction {
-  if (sequence <= 0n) throw Error("positive request sequence required");
-  return {
-    to: hub,
-    value: 0n,
-    data: encodeFunctionData({ abi: hubABI, functionName: "cancelKeyRequest", args: [sequence] }),
-  };
+  amountWei: bigint,
+): Promise<KeyRevealTransaction> {
+  const tx = prepareKeyRevealTipIncrease(escrow, sequence, amountWei);
+  const head = await client.request<KeyRevealRead<"metis_getCommonHead">>({
+    method: "metis_getCommonHead",
+    params: [],
+  });
+  if (!head || head.height === undefined) throw Error("CommonHead height unavailable");
+  const height = BigInt(head.height);
+  const fee = await getKeyRevealFee(client, sequence, height);
+  if (!fee || fee.head.BlockID !== head.BlockID)
+    throw Error("KeyReveal fee unavailable at CommonHead");
+  if (fee.status === KeyRevealFeeStatus.PendingAdmission) return tx;
+  if (fee.status !== KeyRevealFeeStatus.PendingReveal)
+    throw Error("KeyReveal fee cannot accept more tip");
+
+  const request = await getKeyRequestStatus(client, sequence, height);
+  if (
+    !request ||
+    request.head.BlockID !== head.BlockID ||
+    request.sequence !== sequence ||
+    request.status !== KeyRequestStatus.PendingKey ||
+    request.expiresAtH === undefined ||
+    request.pendingSinceH === undefined ||
+    request.pendingSinceH > height ||
+    !request.pendingKeyId
+  )
+    throw Error("PendingKey deadline unavailable at CommonHead");
+  if (request.awaitingExpiryCleanup || height + 1n >= request.expiresAtH)
+    throw Error("KeyReveal deadline leaves no eligible next height");
+  return tx;
 }
 
 export function prepareKeyRevealTipIncrease(

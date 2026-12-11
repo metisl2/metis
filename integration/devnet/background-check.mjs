@@ -186,7 +186,7 @@ try {
     assert.deepEqual(await api(root, "full", "/archive/" + h), archived);
     assert.deepEqual(
       await rpc("full", "metis_getCommonHead", "0x" + h.toString(16)),
-      archived.Head,
+      { ...archived.Head, height: "0x" + h.toString(16) },
     );
   }
   assert.equal(

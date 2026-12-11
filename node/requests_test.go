@@ -189,7 +189,11 @@ func (f *requestHistory) tx(k byte, to common.Address, value uint64, method stri
 		args = append(args, value, new(big.Int))
 		wei.Add(wei, f.keyRevealCharge())
 	case "setSequencerKey", "appointValidator":
-		args = append(args, new(big.Int))
+		key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{k}, 32))
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		args = append(args, crypto.PubkeyToAddress(key.PublicKey), new(big.Int))
 		wei.Add(wei, f.keyRevealCharge())
 	}
 	return f.txWei(k, to, wei, method, args...)

@@ -57,14 +57,22 @@ func (a *nativeAPI) GetSettlementHeads() (SettlementHeads, error) {
 	return heads, nil
 }
 
-func (a *nativeAPI) GetCommonHead(height *hexutil.Uint64) (*protocol.Head, error) {
+type commonHeadResult struct {
+	protocol.Head
+	Height hexutil.Uint64 `json:"height"`
+}
+
+func (a *nativeAPI) GetCommonHead(height *hexutil.Uint64) (*commonHeadResult, error) {
 	node := a.read()
 	target := heightOrLatest(node, height)
 	if target > node.Head().H {
 		return nil, nil
 	}
 	head, err := node.InstalledHeadAt(target)
-	return &head, err
+	if err != nil {
+		return nil, err
+	}
+	return &commonHeadResult{Head: head, Height: hexutil.Uint64(head.H)}, nil
 }
 
 // GetSignedRecord returns the exact installed SSZ bytes, including the signed

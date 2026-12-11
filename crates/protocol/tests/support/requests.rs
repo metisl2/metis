@@ -483,7 +483,7 @@ impl Model {
                         self.delay = v[2];
                         d.status = 2
                     }
-                    4 if v[0] > 0 && i64::try_from(v[0]).is_ok() && v[1..] == [0; 4] => {
+                    4 if v[0] >= 2 && i64::try_from(v[0]).is_ok() && v[1..] == [0; 4] => {
                         self.timeout = v[0];
                         d.status = 2;
                     }
@@ -625,28 +625,6 @@ impl Model {
                 {
                     m.restricted = false;
                     d.status = 2
-                }
-            }
-            16 => {
-                let target = x.values[0];
-                if let Some(p) = self.pending.get(&target) {
-                    let authorized =
-                        match p.kind {
-                            7 => x.values[1] == 1,
-                            8 => x.values[1] == 1 || x.applicant == p.applicant,
-                            12 => {
-                                x.applicant == p.applicant
-                                    || self.entities.iter().enumerate().any(|(i, m)| {
-                                        i as u64 + 1 == p.entity && m.owner == d.caller
-                                    })
-                            }
-                            _ => unreachable!(),
-                        };
-                    if authorized {
-                        self.pending.remove(&target);
-                        self.records[target as usize - 1].status = 6;
-                        d.status = 2;
-                    }
                 }
             }
             _ => panic!("unrecognized Hub operation"),
@@ -888,26 +866,11 @@ fn decode_hub_item(raw: &[u8], current_schema_from: u64) -> Result<HubItem, &'st
     } else {
         b"METIS_REQUEST_KEY_REVEAL".as_slice()
     };
-    if item.abi_encode() != encoded || item.schema.as_slice() != fixed(schema) || item.kind > 16 {
+    if item.abi_encode() != encoded || item.schema.as_slice() != fixed(schema) || item.kind > 15 {
         return Err("unsupported or noncanonical Hub request");
     }
     if initial != (item.enqueued < current_schema_from) {
         return Err("request Schema differs from enqueue profile");
-    }
-    if item.kind == 16
-        && (initial
-            || item.values[0] == 0
-            || item.values[0] >= item.sequence
-            || item.values[1] > 1
-            || item.values[2..] != [0; 3]
-            || item.entity != 0
-            || item.applicant.is_zero()
-            || !item.recipient.is_zero()
-            || item.amount != 0
-            || !item.beneficiary.is_zero()
-            || !item.keyId.is_zero())
-    {
-        return Err("noncanonical key request cancellation");
     }
     Ok(item)
 }
@@ -1035,7 +998,7 @@ fn request_histories() {
         ("TestKeyRevealAutomaticCancellation.json.gz", 5),
         ("TestKeyRevealPendingCapacity.json.gz", 3),
         ("TestKeyRevealExpiry.json.gz", 6),
-        ("TestMaximumKeyRevealExpiryWork.json.gz", 3),
+        ("TestMaximumKeyRevealExpiryWork.json.gz", 4),
         ("TestKeyRevealFeeLifecycle.json.gz", 3),
         ("TestKeyRevealEscrowCoinbase.json.gz", 3),
         ("TestMaximumKeyRevealFeeWork.json.gz", 2),
@@ -1977,7 +1940,7 @@ fn request_histories() {
                     }
                 }
                 ("TestKeyRevealFeeLifecycle.json.gz", _) => {
-                    let want: &[_] = if h == 1 { &[5, 5] } else { &[2, 6, 2, 1] };
+                    let want: &[_] = if h == 1 { &[5, 5] } else { &[2, 6, 2] };
                     assert_eq!(
                         model.records.iter().map(|r| r.status).collect::<Vec<_>>(),
                         want
@@ -2015,13 +1978,22 @@ fn request_histories() {
                     assert_eq!((creation.pending_since_h, creation.expires_at_h), (2, 4));
                     assert_eq!(creation.status, if h < 5 { 5 } else { 7 });
                     if h >= 5 {
-                        assert_eq!(model.records[4].status, 1);
-                        assert_eq!(model.records[5].status, 6);
-                        assert_eq!(model.records[6].status, 2);
+                        assert_eq!(model.records[4].status, 6);
+                        assert_eq!(model.records[5].status, 2);
                         assert!(model.pending.is_empty());
                     }
+                    if h == 6 {
+                        assert_eq!(
+                            model.records[6..]
+                                .iter()
+                                .map(|r| r.status)
+                                .collect::<Vec<_>>(),
+                            [1, 1, 2, 2, 2, 1]
+                        );
+                        assert_eq!(model.timeout, i64::MAX as u64);
+                    }
                 }
-                ("TestMaximumKeyRevealExpiryWork.json.gz", 3) => {
+                ("TestMaximumKeyRevealExpiryWork.json.gz", 4) => {
                     assert!(model.records[1..17].iter().all(|record| record.status == 7));
                     assert!(
                         model.records[17..33]
@@ -2033,8 +2005,8 @@ fn request_histories() {
                 ("TestKeyRevealPendingCapacity.json.gz", _) => {
                     let expected = match h {
                         1 => vec![5; 16],
-                        2 => [vec![5; 15], vec![6, 1, 2, 5]].concat(),
-                        3 => [vec![2], vec![5; 14], vec![6, 1, 2, 5, 5]].concat(),
+                        2 => [vec![5; 16], vec![1]].concat(),
+                        3 => [vec![2], vec![5; 15], vec![1, 5]].concat(),
                         _ => unreachable!(),
                     };
                     assert_eq!(

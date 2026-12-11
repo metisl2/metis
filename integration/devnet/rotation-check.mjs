@@ -134,7 +134,8 @@ try {
   assert.equal(daFeeWei, BigInt(manifest.KeyRevealDAFeeWei));
   assert.equal(await getKeyRevealDAFee(client, hub, BigInt(before.head.E)), daFeeWei);
   const tipWei = 37n;
-  const rotation = prepareSequencerKeyRotation(hub, { daFeeWei, entity: 1n, keyID, tipWei });
+  const refund = next.address;
+  const rotation = prepareSequencerKeyRotation(hub, { daFeeWei, entity: 1n, keyID, refund, tipWei });
   const gas = 2_000_000n;
   const tx = await owner.signTransaction({
     ...rotation,
@@ -162,7 +163,7 @@ try {
   assert.ok(locked, "rotation receipt records fee admission");
   const { args: lockedFee } = decodeEventLog({ abi: [keyRevealFeeLocked], ...locked });
   assert.equal(lockedFee.payer.toLowerCase(), owner.address.toLowerCase());
-  assert.equal(lockedFee.refund.toLowerCase(), owner.address.toLowerCase());
+  assert.equal(lockedFee.refund.toLowerCase(), refund.toLowerCase());
   assert.equal(lockedFee.daFee, daFeeWei);
   assert.equal(lockedFee.tip, tipWei);
   const sequence = toHex(lockedFee.sequence);
@@ -173,6 +174,7 @@ try {
     return r?.pendingKeyId === keyID && r;
   }, "pending consensus KeyID");
   assert.equal(pending.keyRevealFee.status, "0x2");
+  assert.equal(pending.keyRevealFee.refund.toLowerCase(), refund.toLowerCase());
   assert.ok(pending.keyRevealFee.daFeePaid);
   assert.equal(BigInt(pending.keyRevealFee.refundableWei), 0n);
   assert.equal(

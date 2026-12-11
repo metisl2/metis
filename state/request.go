@@ -12,6 +12,7 @@ import (
 const (
 	HubConsumptionNamespace    uint16 = 14
 	MaxDurationSeconds                = math.MaxInt64
+	MinKeyRevealTimeout               = 2
 	MaxKeyRevealTimeout               = math.MaxInt64
 	MaxPendingKeyRequests             = 16
 	MaxKeyRevealFeeResolutions        = MaxPendingKeyRequests + protocol.MaxRequestPrefix
@@ -246,8 +247,6 @@ func (s *BidState) consumeRequest(c RequestContext, r protocol.HubRequest, trans
 		accepted, err = s.applyRequest(c, r, &rec, transferred, s.ValidatorKey)
 	case r.KeyRequest():
 		err = s.stageKeyRequest(c, r, &rec, transferred)
-	case r.Kind == protocol.CancelKeyRequest:
-		accepted, err = s.cancelKeyRequest(r, outcomes)
 	default:
 		accepted, err = s.applyRequest(c, r, &rec, transferred, protocol.KeyRecord{})
 	}
@@ -453,7 +452,7 @@ func (s *BidState) parameters(family uint64, v [5]uint64) bool {
 		}
 		s.FixedReward, s.JailSeconds, s.Delay = v[0], v[1], v[2]
 	case 4:
-		if v[0] == 0 || v[0] > MaxKeyRevealTimeout || v[1]|v[2]|v[3]|v[4] != 0 {
+		if v[0] < MinKeyRevealTimeout || v[0] > MaxKeyRevealTimeout || v[1]|v[2]|v[3]|v[4] != 0 {
 			return false
 		}
 		s.KeyRevealTimeout = v[0]

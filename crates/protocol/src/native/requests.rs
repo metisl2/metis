@@ -265,7 +265,8 @@ impl NativeParent<'_> {
                 && rec.pending_since_h > 0
                 && rec.pending_since_h >= r.enqueued
                 && rec.expires_at_h > rec.pending_since_h
-                && rec.expires_at_h - rec.pending_since_h <= MAX_KEY_REVEAL_TIMEOUT
+                && (MIN_KEY_REVEAL_TIMEOUT..=MAX_KEY_REVEAL_TIMEOUT)
+                    .contains(&(rec.expires_at_h - rec.pending_since_h))
                 && !r.keyID.is_zero()
                 && matches!(
                     r.kind,
@@ -556,31 +557,6 @@ impl NativeParent<'_> {
                         false
                     }
                 }
-                kind::CANCEL_KEY_REQUEST => {
-                    r.validate_cancel()?;
-                    if let Some((record, target)) = self.pending_key_request(r.values[0])? {
-                        let authorized = match target.kind {
-                            kind::CREATE_SEQUENCER => {
-                                target.applicant == r.applicant || r.values[1] == 1
-                            }
-                            kind::SET_SEQUENCER_KEY => {
-                                target.applicant == r.applicant
-                                    || self.members.iter().enumerate().any(|(i, m)| {
-                                        i as u64 + 1 == target.entity
-                                            && m.identity.owner == rec.applicant
-                                    })
-                            }
-                            kind::APPOINT_VALIDATOR => r.values[1] == 1,
-                            _ => unreachable!("authenticated pending key request kind"),
-                        };
-                        if authorized {
-                            self.refund_pending_key(record, target, CANCELLED, &mut outcomes)?;
-                        }
-                        authorized
-                    } else {
-                        false
-                    }
-                }
                 _ => {
                     if let Some(k) = k.filter(|k| *k < self.members.len()) {
                         let new_key = if r.kind == kind::SET_SEQUENCER_KEY {
@@ -739,7 +715,9 @@ impl NativeParent<'_> {
                 self.config.jail = v[1];
                 self.config.delay = v[2];
             }
-            4 if (1..=MAX_KEY_REVEAL_TIMEOUT).contains(&v[0]) && v[1..] == [0; 4] => {
+            4 if (MIN_KEY_REVEAL_TIMEOUT..=MAX_KEY_REVEAL_TIMEOUT).contains(&v[0])
+                && v[1..] == [0; 4] =>
+            {
                 self.config.key_reveal_timeout = v[0];
             }
             _ => return false,

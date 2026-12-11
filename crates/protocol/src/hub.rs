@@ -62,7 +62,6 @@ pub mod kind {
     pub const NOMINATE_OWNER: u8 = 13;
     pub const ACCEPT_OWNER: u8 = 14;
     pub const RESTORE_SEQUENCER: u8 = 15;
-    pub const CANCEL_KEY_REQUEST: u8 = 16;
     pub fn funded(kind: u8) -> bool {
         matches!(kind, TOP_UP | FUND_REWARDS | CREATE_SEQUENCER)
     }
@@ -82,27 +81,6 @@ sol! {
        address beneficiary;
        bytes32 keyID;
    }
-}
-impl HubRequest {
-    pub(crate) fn validate_cancel(&self) -> Result<()> {
-        let mut schema = [0; 32];
-        schema[..CURRENT_SCHEMA.len()].copy_from_slice(CURRENT_SCHEMA);
-        ensure!(
-            self.schema.0 == schema
-                && self.values[0] != 0
-                && self.values[0] < self.sequence
-                && self.values[1] <= 1
-                && self.values[2..] == [0; 3]
-                && self.entity == 0
-                && !self.applicant.is_zero()
-                && self.recipient.is_zero()
-                && self.amount == 0
-                && self.beneficiary.is_zero()
-                && self.keyID.is_zero(),
-            "noncanonical key request cancellation"
-        );
-        Ok(())
-    }
 }
 pub(crate) const MAX_REQUEST_PREFIX: usize = 16;
 
@@ -137,7 +115,7 @@ pub fn decode_prefix(raw: &[u8], current_from: u64) -> Result<Vec<HubRequest>> {
             ensure!(
                 request.schema.0 == schema
                     && initial == (request.enqueued < current_from)
-                    && request.kind <= kind::CANCEL_KEY_REQUEST,
+                    && request.kind <= kind::RESTORE_SEQUENCER,
                 "Hub request schema mismatch"
             );
             let canonical = if initial {
@@ -149,9 +127,6 @@ pub fn decode_prefix(raw: &[u8], current_from: u64) -> Result<Vec<HubRequest>> {
                 canonical.as_slice() == item.as_ref(),
                 "noncanonical Hub item"
             );
-            if request.kind == kind::CANCEL_KEY_REQUEST {
-                request.validate_cancel()?;
-            }
             Ok(request)
         })
         .collect()

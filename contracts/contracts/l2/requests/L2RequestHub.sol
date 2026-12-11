@@ -42,8 +42,6 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
     error ZeroBondAmount();
     error InsufficientBondPayment(uint256 suppliedWei, uint256 bondWei);
     error InvalidCreationFeePayment(uint256 suppliedFeeWei, uint256 daFeeWei, uint256 tipWei);
-    error UnsupportedCancellationSchema();
-    error UnknownCancellationSequence();
     error ZeroPayoutAddress();
 
     /// @notice Changes the unused creation authorization of an applicant.
@@ -200,9 +198,10 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
     /// @notice As Hub owner, propose a validator key and reward beneficiary.
     /// @param beneficiary Nonzero validator reward recipient.
     /// @param keyID Network-scoped native consensus KeyID.
+    /// @param refund Fixed recipient of the fee refund.
     /// @param tip Additional Wei escrowed for the block that includes the reveal.
     /// @return sequence Assigned Hub sequence.
-    function appointValidator(address beneficiary, bytes32 keyID, uint256 tip)
+    function appointValidator(address beneficiary, bytes32 keyID, address refund, uint256 tip)
         external
         payable
         onlyOwner
@@ -210,10 +209,11 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
     {
         require(beneficiary != address(0), ZeroBeneficiary());
         require(keyID != bytes32(0), ZeroKeyID());
+        require(refund != address(0), ZeroRefundAddress());
         Request memory r = prepare(RequestKind.AppointValidator, 0, msg.sender, beneficiary, 0);
         r.keyID = keyID;
         sequence = enqueue(r);
-        ESCROW.lockKeyRevealFee{value: msg.value}(sequence, msg.sender, msg.sender, keyRevealDAFee, tip);
+        ESCROW.lockKeyRevealFee{value: msg.value}(sequence, msg.sender, refund, keyRevealDAFee, tip);
     }
 
     /// @notice Consume a creation authorization and lock the bond and KeyReveal fee separately.
@@ -256,28 +256,22 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
     /// @notice Request an operator key change for the sequencer, binding the caller and commitment.
     /// @param entity Sequencer identifier.
     /// @param keyID Network-scoped native consensus KeyID.
+    /// @param refund Fixed recipient of the fee refund.
     /// @param tip Additional Wei escrowed for the block that includes the reveal.
     /// @return sequence Assigned Hub sequence.
-    function setSequencerKey(uint64 entity, bytes32 keyID, uint256 tip) external payable returns (uint64 sequence) {
+    function setSequencerKey(uint64 entity, bytes32 keyID, address refund, uint256 tip)
+        external
+        payable
+        returns (uint64 sequence)
+    {
         require(keyID != bytes32(0), ZeroKeyID());
+        require(refund != address(0), ZeroRefundAddress());
         Request memory r = prepare(RequestKind.SetSequencerKey, entity, msg.sender, address(0), 0);
         r.keyID = keyID;
         sequence = enqueue(r);
         // Forward only the caller's payment to the fixed Escrow.
         // forge-lint: disable-next-line(arbitrary-send-eth)
-        ESCROW.lockKeyRevealFee{value: msg.value}(sequence, msg.sender, msg.sender, keyRevealDAFee, tip);
-    }
-
-    /// @notice Request cancellation of an earlier key request. Consensus checks the caller against the pending request.
-    /// @param targetSequence Sequence of the key request to cancel.
-    /// @return sequence Assigned Hub sequence of the cancellation.
-    function cancelKeyRequest(uint64 targetSequence) external returns (uint64 sequence) {
-        require(requestSchema() == KEY_REVEAL_REQUEST_SCHEMA, UnsupportedCancellationSchema());
-        require(targetSequence > 0 && targetSequence <= allocated, UnknownCancellationSequence());
-        Request memory r = prepare(RequestKind.CancelKeyRequest, 0, msg.sender, address(0), 0);
-        r.values[0] = targetSequence;
-        r.values[1] = msg.sender == owner() ? 1 : 0;
-        return enqueue(r);
+        ESCROW.lockKeyRevealFee{value: msg.value}(sequence, msg.sender, refund, keyRevealDAFee, tip);
     }
 
     /// @notice As Hub owner, request approval or revocation of sequencer permission.

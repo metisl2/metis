@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -74,7 +75,7 @@ func TestArchivedWitnessRPC(t *testing.T) {
 		name          string
 		height, count uint64
 	}{
-		{"wallet-interval", 9, 1},
+		{"wallet-interval", 8, 1},
 		{"full-block-interval", 4, 4},
 		{"state-block-interval", 4, 2},
 	} {
@@ -218,6 +219,11 @@ func TestArchivedSystemIntervals(t *testing.T) {
 				name = "1.json"
 			}
 			equalIntervalJSON(t, filepath.Join("../spec/testvectors/origin-interval", name), raw)
+			public, err := json.MarshalIndent(interval.Public, "", "  ")
+			if err != nil {
+				t.Fatal(err)
+			}
+			equalIntervalJSON(t, filepath.Join("../spec/testvectors/origin-interval", strings.TrimSuffix(name, ".json")+".public.json"), public)
 		})
 	}
 }

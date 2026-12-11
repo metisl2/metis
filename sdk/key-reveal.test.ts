@@ -17,7 +17,7 @@ import {
   getKeyRevealFee,
   getKeyRevealDAFee,
   getPendingSequencerRotation,
-  prepareKeyRequestCancellation,
+  prepareCheckedKeyRevealTipIncrease,
   prepareKeyRevealFeeRefund,
   prepareKeyRevealTipIncrease,
   prepareSequencerCreation,
@@ -167,20 +167,20 @@ test("create, rotate and appoint encode their payable ABI with separate Gwei bon
       args: [refund, beneficiary, keyID, bondGwei, tipWei],
     },
     {
-      tx: prepareSequencerKeyRotation(hub, { daFeeWei, keyID, entity: 7n, tipWei }),
+      tx: prepareSequencerKeyRotation(hub, { daFeeWei, keyID, refund, entity: 7n, tipWei }),
       to: hub,
       value: daFeeWei + tipWei,
-      selector: "0x66f36aaf",
-      layout: "uint64,bytes32,uint256",
-      args: [7n, keyID, tipWei],
+      selector: "0x57f8702e",
+      layout: "uint64,bytes32,address,uint256",
+      args: [7n, keyID, refund, tipWei],
     },
     {
-      tx: prepareValidatorAppointment(hub, { daFeeWei, beneficiary, keyID }),
+      tx: prepareValidatorAppointment(hub, { daFeeWei, beneficiary, refund, keyID }),
       to: hub,
       value: daFeeWei,
-      selector: "0x5ad67ed9",
-      layout: "address,bytes32,uint256",
-      args: [beneficiary, keyID, 0n],
+      selector: "0xcb68584a",
+      layout: "address,bytes32,address,uint256",
+      args: [beneficiary, keyID, refund, 0n],
     },
   ];
   for (const { tx, to, value, selector, layout, args } of fixtures) {
@@ -194,13 +194,8 @@ test("create, rotate and appoint encode their payable ABI with separate Gwei bon
   }
 });
 
-test("cancel, add tip and claim a fee refund retain the full uint64 sequence", () => {
+test("add tip and claim a fee refund retain the full uint64 sequence", () => {
   const suffix = toHex(maxUint64, { size: 32 }).slice(2);
-  assert.deepEqual(prepareKeyRequestCancellation(hub, maxUint64), {
-    to: hub,
-    value: 0n,
-    data: `0xc799744b${suffix}`,
-  });
   assert.deepEqual(prepareKeyRevealTipIncrease(escrow, maxUint64, 1n), {
     to: escrow,
     value: 1n,
@@ -226,13 +221,59 @@ test("transaction builders reject impossible amounts before signing", () => {
     /whole-Gwei bond/,
   );
   assert.throws(
-    () => prepareSequencerKeyRotation(hub, { daFeeWei, keyID, entity: 1n, tipWei: maxUint256 }),
+    () => prepareSequencerKeyRotation(hub, { daFeeWei, keyID, refund, entity: 1n, tipWei: maxUint256 }),
     /payment in Wei/,
   );
   assert.throws(
-    () => prepareValidatorAppointment(hub, { daFeeWei, beneficiary, keyID: zeroHash }),
+    () => prepareValidatorAppointment(hub, { daFeeWei, beneficiary, refund, keyID: zeroHash }),
     /nonzero KeyID/,
   );
   assert.throws(() => prepareKeyRevealTipIncrease(escrow, 1n, 0n), /positive KeyReveal tip/);
   assert.throws(() => prepareKeyRevealFeeRefund(escrow, 0n), /positive request sequence/);
+});
+
+test("Tip precheck pins fee and deadline reads to the same full-width CommonHead", async () => {
+  const height = maxUint64 - 3n;
+  const head = { height: toHex(height), BlockID: keyID };
+  const sequence = maxUint64;
+  const pinned = [toHex(sequence), toHex(height)];
+  const tx = prepareKeyRevealTipIncrease(escrow, sequence, 7n);
+  for (const sample of [
+    { status: "0x1", deadline: undefined, cleanup: false, error: undefined },
+    { status: "0x2", deadline: height + 2n, cleanup: false, error: undefined },
+    { status: "0x1", deadline: undefined, cleanup: false, error: /fee unavailable/, mismatchedFeeHead: true },
+    { status: "0x2", deadline: height + 2n, cleanup: false, error: /deadline unavailable/, mismatchedRequestHead: true },
+    { status: "0x2", deadline: height + 1n, cleanup: false, error: /deadline/ },
+    { status: "0x2", deadline: height, cleanup: true, error: /deadline/ },
+    { status: "0x2", deadline: undefined, cleanup: false, error: /unavailable/ },
+    { status: "0x4", deadline: undefined, cleanup: false, error: /cannot accept/ },
+    { status: "0x0", deadline: undefined, cleanup: false, error: /cannot accept/ },
+    { status: null, deadline: undefined, cleanup: false, error: /unavailable/ },
+  ]) {
+    const otherHead = { ...head, BlockID: zeroHash };
+    const client = createPublicClient({
+      transport: custom({
+        async request({ method, params }) {
+          if (method === "metis_getCommonHead") return head;
+          assert.deepEqual(params, pinned);
+          if (method === "metis_getKeyRevealFee") {
+            if (sample.status === null) return null;
+            return { head: sample.mismatchedFeeHead ? otherHead : head, status: sample.status, daFeeWei: "0x1", tipWei: "0x2", refundableWei: "0x0" };
+          }
+          assert.equal(method, "metis_getRequest");
+          assert.equal(sample.status, "0x2");
+          return {
+            Head: sample.mismatchedRequestHead ? otherHead : head,
+            Sequence: toHex(sequence), Kind: "0xc", Status: "0x5", pendingKeyId: keyID,
+            pendingSinceH: toHex(height - 1n),
+            expiresAtH: sample.deadline === undefined ? undefined : toHex(sample.deadline),
+            awaitingExpiryCleanup: sample.cleanup,
+          };
+        },
+      }),
+    });
+    const prepared = prepareCheckedKeyRevealTipIncrease(client, escrow, sequence, 7n);
+    if (sample.error) await assert.rejects(prepared, sample.error);
+    else assert.deepEqual(await prepared, tx);
+  }
 });

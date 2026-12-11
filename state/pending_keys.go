@@ -138,7 +138,7 @@ func (s *BidState) stageKeyRequest(c RequestContext, r protocol.HubRequest, rec 
 		return err
 	}
 	timeout := c.Parent.KeyRevealTimeout
-	if timeout == 0 || timeout > MaxKeyRevealTimeout {
+	if timeout < MinKeyRevealTimeout || timeout > MaxKeyRevealTimeout {
 		return errors.New("invalid frozen key reveal timeout")
 	}
 	if c.Height > math.MaxUint64-timeout {
@@ -227,6 +227,7 @@ func (s *BidState) loadPendingKey(sequence uint64) (protocol.HubRequest, Request
 
 func (r RequestRecord) hasKeyDeadline() bool {
 	return r.PendingSinceH > 0 && r.ExpiresAtH > r.PendingSinceH &&
+		r.ExpiresAtH-r.PendingSinceH >= MinKeyRevealTimeout &&
 		r.ExpiresAtH-r.PendingSinceH <= MaxKeyRevealTimeout
 }
 
@@ -292,35 +293,6 @@ func (s *BidState) cancelPendingKey(r protocol.HubRequest, outcomes *EndBlockRes
 	}
 	outcomes.resolveKey(r, KeyRevealFeeRefundTip, false)
 	return nil
-}
-
-func (s *BidState) cancelKeyRequest(cancel protocol.HubRequest, outcomes *EndBlockResolution) (bool, error) {
-	if err := cancel.ValidateCancel(); err != nil {
-		return false, err
-	}
-	r, err := s.PendingKeyRequest(cancel.Values[0])
-	if errors.Is(err, errNotPending) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	ownerAuthorized := cancel.Values[1] == 1
-	switch r.Kind {
-	case protocol.CreateSequencer:
-		if !ownerAuthorized && cancel.Applicant != r.Applicant {
-			return false, nil
-		}
-	case protocol.SetSequencerKey:
-		if cancel.Applicant != r.Applicant && Address(cancel.Applicant) != s.Members[r.Entity].Owner {
-			return false, nil
-		}
-	case protocol.AppointValidator:
-		if !ownerAuthorized {
-			return false, nil
-		}
-	}
-	return true, s.cancelPendingKey(r, outcomes)
 }
 
 func (o *EndBlockResolution) resolveKey(r protocol.HubRequest, action KeyRevealFeeAction, accepted bool) {

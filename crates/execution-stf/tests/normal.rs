@@ -33,7 +33,7 @@ fn encode_raw_list(items: &[&[u8]]) -> Vec<u8> {
 #[test]
 fn signed_normals() -> Result<()> {
     for (sample, height, public) in [
-        ("wallet-interval", 9, "normal-public.json"),
+        ("wallet-interval", 8, "normal-public.json"),
         ("full-block-interval", 4, "public.json"),
         ("state-block-interval", 4, "public.json"),
     ] {
@@ -742,6 +742,40 @@ fn request_histories() -> Result<()> {
                     "execution parent mismatch"
                 );
             }
+            if fee_lifecycle && r.header.height == 1 {
+                use metis_protocol::{Hash, NetworkInstanceID, hub, native::NativeParent};
+                let parent = NativeParent::open(
+                    NetworkInstanceID(Hash(r.open.instance)),
+                    Hash(r.open.parent.consensus_root),
+                    &witness,
+                )?;
+                let prefix = hub::decode_prefix(&requests[0][1..], 0)?;
+                let mut overflow = r.replay_inputs();
+                overflow.header.height = u64::MAX;
+                let profile: serde_json::Value =
+                    serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
+                let hub_address: alloy_primitives::Address =
+                    serde_json::from_value(profile["SystemAddresses"]["L2RequestHub"].clone())?;
+                let effects = parent.apply(
+                    &overflow,
+                    None,
+                    &prefix,
+                    hub_address.into_array(),
+                    None,
+                    None,
+                )?;
+                assert_eq!(
+                    effects
+                        .key_reveal_fees
+                        .into_iter()
+                        .map(|fee| (fee.sequence, fee.action))
+                        .collect::<Vec<_>>(),
+                    [
+                        (1, metis_protocol::native::KeyRevealFeeAction::Reject),
+                        (2, metis_protocol::native::KeyRevealFeeAction::Reject)
+                    ]
+                );
+            }
             if fee_lifecycle && r.header.height == 2 {
                 check_pending_index_and_count_openings(
                     &mut range, &record, &r, &witness, &header, &requests,
@@ -760,10 +794,10 @@ fn request_histories() -> Result<()> {
                     true,
                 )?;
             }
-            if expiry && r.header.height == 5 || maximum_expiry && r.header.height == 3 {
+            if expiry && r.header.height == 5 || maximum_expiry && r.header.height == 4 {
                 use metis_protocol::native::KeyRevealFeeAction::{Admit, RefundTip, Settle};
                 let expected: Vec<_> = if expiry {
-                    vec![(4, RefundTip), (2, Settle), (6, Admit), (6, RefundTip)]
+                    vec![(4, RefundTip), (2, Settle), (5, Admit), (5, RefundTip)]
                 } else {
                     (2..=17)
                         .map(|seq| (seq, RefundTip))
@@ -818,7 +852,7 @@ fn request_histories() -> Result<()> {
             }
             if expiry && r.header.height == 6 {
                 let result = signed.as_ref().context("missing expiration refunds")?;
-                assert_eq!(result.results.len(), 3);
+                assert_eq!(result.results.len(), 9);
                 assert!(result.results.iter().all(|r| r.success));
             }
             if auto_cancel && r.header.height == 5 {

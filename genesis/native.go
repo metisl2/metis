@@ -322,7 +322,7 @@ func (m Manifest) validateNativeGenesis() (*big.Int, error) {
 		return nil, errors.New("genesis duration outside profile range")
 	}
 	if m.KeyRevealDAFeeWei == nil || m.KeyRevealDAFeeWei.ToInt().Sign() < 0 || m.KeyRevealDAFeeWei.ToInt().BitLen() > 256 ||
-		m.Economics.KeyRevealTimeout == 0 || m.Economics.KeyRevealTimeout > state.MaxKeyRevealTimeout {
+		m.Economics.KeyRevealTimeout < state.MinKeyRevealTimeout || m.Economics.KeyRevealTimeout > state.MaxKeyRevealTimeout {
 		return nil, errors.New("invalid genesis key reveal fee or timeout")
 	}
 	if m.Economics.SlashGwei > m.MinBondGwei || m.DA.Rate == 0 || m.DA.BlobWeight|m.DA.ExecutionWeight == 0 || m.DA.Minimum > m.DA.Maximum {

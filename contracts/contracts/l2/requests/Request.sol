@@ -18,8 +18,7 @@ enum RequestKind {
     SetSequencerKey,
     NominateOwner,
     AcceptOwner,
-    RestoreSequencer,
-    CancelKeyRequest
+    RestoreSequencer
 }
 
 /// @dev The Hub assigns sequence and consensus height at enqueue time. The schema and network instance travel with the request.

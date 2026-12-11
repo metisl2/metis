@@ -51,7 +51,8 @@ key_id=$(jq -er .KeyID successor.json)
 tip_wei=37
 fee_wei=$(cast call --rpc-url "$execution_rpc" "$hub" 'keyRevealDAFee()(uint256)' | awk '{print $1}')
 payment_wei=$(node -p 'String(BigInt(process.argv[1]) + BigInt(process.argv[2]))' "$fee_wei" "$tip_wei")
-receipt=$(cast send --json --rpc-url "$execution_rpc" --account "$owner_account" --gas-limit 2000000 --value "$payment_wei" "$hub" 'setSequencerKey(uint64,bytes32,uint256)' "$index" "$key_id" "$tip_wei")
+# Set refund to the address that should receive any fee refund.
+receipt=$(cast send --json --rpc-url "$execution_rpc" --account "$owner_account" --gas-limit 2000000 --value "$payment_wei" "$hub" 'setSequencerKey(uint64,bytes32,address,uint256)' "$index" "$key_id" "$refund" "$tip_wei")
 ```
 
 Use `cast call --block "$execution_height"` for a historical fee. If the Hub Owner updates the fee before inclusion, a transaction using the previous fee may revert. Read the current getter and sign again. `eth_estimateGas` uses the selected execution state. `metis_estimateTransactionFees` also estimates the ordinary transaction DA fee.
@@ -83,18 +84,19 @@ cast send --rpc-url "$execution_rpc" --account "$applicant_account" --gas-limit 
 
 When a submission reverts, decode the returned data with the ABI from the compiled Hub or Escrow artifact. The Hub can propagate Escrow errors, including `InvalidKeyRevealFeePayment(uint256,uint256,uint256)` with the supplied Wei, current DA fee and requested tip. `InvalidCreationFeePayment(uint256,uint256,uint256)` reports the portion supplied above the bond, the current DA fee and the requested tip. Read the Hub fee again when the current fee differs from the price used to construct the payment.
 
-For Validator appointment, the Hub Owner submits `appointValidator(address,bytes32,uint256)` to the Hub with the beneficiary, KeyID and tip. Use the freshly calculated `payment_wei`. For pending requests, the commands below show how to add a tip, request cancellation, read the fee record and claim a refund. Only an authorized actor can cancel. Anyone can add a tip or claim a `Refundable` fee on behalf of its fixed recipient. Before CL admission, Reject refunds the full fee. After Admit, cancellation and expiry refund the accumulated Tip. For a rejected, cancelled or expired creation, claim a refundable Bond separately with `claimRefund(uint64)`.
+For Validator appointment, the Hub Owner submits `appointValidator(address,bytes32,address,uint256)` with the beneficiary, KeyID, nonzero refund address and Tip. Use the freshly calculated `payment_wei`.
+
+Anyone can increase the Tip or claim a refundable fee. The fee record's fixed address receives the entire refund, including any sponsored Tip. Before increasing a Tip, check the fee at the installed CommonHead. The `metis_getCommonHead` response includes the hex quantity `height` for full-width height arithmetic. For a PendingReveal fee, check the request at that same height and increase only while the next height is below `expiresAtH`. The SDK's `prepareCheckedKeyRevealTipIncrease` performs that precheck. The installed state can change before the transaction executes.
 
 ```sh
-cast send --rpc-url "$execution_rpc" --account "$payer_account" --value "$extra_tip_wei" "$escrow" 'increaseKeyRevealTip(uint64)' "$sequence"
-cast send --rpc-url "$execution_rpc" --account "$cancelling_account" "$hub" 'cancelKeyRequest(uint64)' "$sequence"
 cast rpc --rpc-url "$reveal_rpc" metis_getKeyRevealFee "$sequence_hex"
+cast send --rpc-url "$execution_rpc" --account "$payer_account" --value "$extra_tip_wei" "$escrow" 'increaseKeyRevealTip(uint64)' "$sequence"
 ```
 
-After a NORMAL consumes the cancellation, query the target sequence for `Cancelled` (`0x6`) and a `Refundable` fee before claiming. Fee status codes are `0x1` PendingAdmission, `0x2` PendingReveal, `0x3` Settled, `0x4` Refundable, and `0x5` Refunded. `refundableWei` reports the amount assigned to the fixed refund recipient.
+Before admission, Reject makes the full fee refundable. After admission, expiry and automatic rotation cancellation make the Tip refundable. To abandon a request, withhold its Reveal and wait for expiry. Successful ownership acceptance or Exit automatically cancels a still-pending rotation. A rejected or expired creation can also have a refundable Bond via `claimRefund(uint64)`. Fee status codes are `0x1` PendingAdmission, `0x2` PendingReveal, `0x3` Settled, `0x4` Refundable, and `0x5` Refunded. `refundableWei` reports the amount assigned to the fixed refund recipient.
 
 ```sh
-cast rpc --rpc-url "$reveal_rpc" metis_getRequest "$sequence_hex" | jq -e '.Status == "0x6" and .keyRevealFee.status == "0x4"'
+cast rpc --rpc-url "$reveal_rpc" metis_getRequest "$sequence_hex" | jq -e '.keyRevealFee.status == "0x4"'
 cast send --rpc-url "$execution_rpc" --account "$payer_account" "$escrow" 'claimKeyRevealFeeRefund(uint64)' "$sequence"
 ```
 
