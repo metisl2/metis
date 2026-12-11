@@ -8,6 +8,7 @@
     "./bridge": "./bridge.ts",
     "./claim": "./claim.ts",
     "./imt": "./imt.ts",
+    "./key-reveal": "./key-reveal.ts",
     "./outbox-opening": "./outbox-opening.ts",
     "./static-execution": "./static-execution.ts"
   },

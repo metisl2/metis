@@ -106,7 +106,7 @@ func (n *Auction) buildFreshPoolBid(ctx context.Context, clock Clock, s *rolesig
 	if err != nil {
 		return zero, err
 	}
-	reveals, revealBytes, err := fitKeyReveals(n.KeyReveals, o.MaxCandidateBytes)
+	reveals, witnesses, revealBytes, err := fitKeyReveals(n.KeyReveals, o.MaxCandidateBytes)
 	if err != nil {
 		return zero, err
 	}
@@ -119,7 +119,7 @@ func (n *Auction) buildFreshPoolBid(ctx context.Context, clock Clock, s *rolesig
 		if len(txs) > 0 {
 			amount = prices.FundedGwei
 		}
-		bid, err := n.poolBid(ctx, clock, s, r, index, protocol.Input{Coinbase: s.Address(), BidGwei: amount, Transactions: txs, KeyReveals: reveals}, n.KeyReveals[:len(reveals)]...)
+		bid, err := n.poolBid(ctx, clock, s, r, index, protocol.Input{Coinbase: s.Address(), BidGwei: amount, Transactions: txs, KeyReveals: reveals}, witnesses...)
 		if err == nil {
 			return bid, nil
 		}
@@ -139,22 +139,30 @@ func (n *Auction) buildFreshPoolBid(ctx context.Context, clock Clock, s *rolesig
 	}
 	return zero, errors.New("bid build deadline passed")
 }
-func fitKeyReveals(witnesses []protocol.KeyRevealSidecar, maxBytes uint64) ([]protocol.KeyRevealCommitment, uint64, error) {
+func fitKeyReveals(witnesses []protocol.KeyRevealSidecar, maxBytes uint64) ([]protocol.KeyRevealCommitment, []protocol.KeyRevealSidecar, uint64, error) {
 	fixedBytes, err := protocol.SizeSSZ(&protocol.Input{})
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
-	var reveals []protocol.KeyRevealCommitment
 	var revealBytes uint64
-	for _, witness := range witnesses {
+	var count int
+	for range witnesses {
 		next := revealBytes + protocol.KeyRevealCommitmentBytes
 		if uint64(fixedBytes)+next > maxBytes { // #nosec G115 -- SizeSSZ succeeded.
 			break
 		}
-		reveals = append(reveals, witness.Reveal)
+		count++
 		revealBytes = next
 	}
-	return reveals, revealBytes, nil
+	selected := slices.Clone(witnesses[:count])
+	slices.SortFunc(selected, func(a, b protocol.KeyRevealSidecar) int {
+		return protocol.CompareKeyRevealCommitments(a.Reveal, b.Reveal)
+	})
+	reveals := make([]protocol.KeyRevealCommitment, len(selected))
+	for i, witness := range selected {
+		reveals[i] = witness.Reveal
+	}
+	return reveals, selected, revealBytes, nil
 }
 func envelopeSender(signer types.Signer, raw []byte) (common.Address, error) {
 	var tx types.Transaction

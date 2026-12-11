@@ -15,8 +15,16 @@ const MaxForkCodeBytes = 32 * 1024
 var (
 	hubReleaseSlot = common.BytesToHash([]byte{5})
 	hubLayoutSlot  = common.BytesToHash([]byte{6})
-	HubLayoutID    = crypto.Keccak256Hash([]byte("METIS_HUB_LAYOUT_BYTES_QUEUE"))
+	oldHubLayoutID = crypto.Keccak256Hash([]byte("METIS_HUB_LAYOUT_BYTES_QUEUE"))
+	HubLayoutID    = crypto.Keccak256Hash([]byte("METIS_HUB_LAYOUT_KEY_REVEAL"))
 )
+
+func HubLayoutAt(stage uint8) common.Hash {
+	if stage == FinalHubRelease {
+		return HubLayoutID
+	}
+	return oldHubLayoutID
+}
 
 type HubRelease struct {
 	Code []byte
@@ -64,7 +72,7 @@ func (f HubForks) apply(db hubState, hub common.Address, parent, height uint64) 
 		if db.GetState(hub, hubReleaseSlot) != common.BytesToHash([]byte{stage}) {
 			return errors.New("hub predecessor release position mismatch")
 		}
-		if db.GetState(hub, hubLayoutSlot) != HubLayoutID {
+		if db.GetState(hub, hubLayoutSlot) != HubLayoutAt(stage) {
 			return errors.New("hub predecessor layout mismatch")
 		}
 		if db.GetCodeHash(hub) != f.Releases[stage].Hash {
@@ -80,6 +88,9 @@ func (f HubForks) apply(db hubState, hub common.Address, parent, height uint64) 
 		}
 		db.SetCode(hub, r.Code, tracing.CodeChangeUnspecified)
 		db.SetState(hub, hubReleaseSlot, common.BytesToHash([]byte{stage}))
+		if stage == FinalHubRelease {
+			db.SetState(hub, hubLayoutSlot, HubLayoutID)
+		}
 		if stage == target {
 			break
 		}

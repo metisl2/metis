@@ -12,6 +12,7 @@ import (
 
 	"github.com/metisl2/metis/executor/publication"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/abimethod"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol/bridge"
@@ -83,19 +84,19 @@ func frozenRoute(work string, image *genesis.Image) publication.RouteCheck {
 func (v contractView) verifyBindings(ctx context.Context, r publicationRoute, settlement, dispatcher common.Address) error {
 	for _, check := range []struct {
 		contract, expected common.Address
-		method             string
+		method             abimethod.Method
 	}{
-		{dispatcher, r.Finality, "finality()"},
-		{r.Finality, settlement, "settlement()"},
-		{r.Finality, r.FinalityVerifier, "verifier()"},
-		{settlement, r.Registry, "historyRegistry()"},
+		{dispatcher, r.Finality, finalityMethod},
+		{r.Finality, settlement, settlementMethod},
+		{r.Finality, r.FinalityVerifier, verifierMethod},
+		{settlement, r.Registry, historyRegistryMethod},
 	} {
 		raw, err := v.call(ctx, check.contract, check.method, nil)
 		if err != nil {
 			return err
 		}
 		if check.expected == (common.Address{}) || !bytes.Equal(raw, common.LeftPadBytes(check.expected[:], common.HashLength)) {
-			return fmt.Errorf("frozen route differs at %s", check.method)
+			return fmt.Errorf("frozen route differs at %s", check.method.Signature)
 		}
 	}
 	return nil

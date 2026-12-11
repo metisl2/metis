@@ -270,6 +270,7 @@ impl<'a> ReplayWitness<'a> {
                 origin_storage_root: context.origin_storage_root,
                 withdrawals: &effects.withdrawals,
                 deposit_outcomes: &effects.deposit_outcomes,
+                key_reveal_fees: &effects.key_reveal_fees,
                 key_reveal_bytes: &key_reveal_bytes,
             },
             h,
@@ -300,7 +301,7 @@ impl OutboxSchedule {
 }
 
 /// Identity fields from the operator-selected Genesis manifest.
-#[derive(serde::Deserialize)]
+#[derive(Clone, Copy, serde::Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct GenesisIdentity {
     pub instance: B256,

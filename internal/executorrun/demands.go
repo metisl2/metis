@@ -134,7 +134,7 @@ func (b *demandBundle) prepare(ctx context.Context, work string) error {
 	b.l1 = contractView{b.client.Client(), header.Hash()}
 	d := b.notification
 	height := common.LeftPadBytes(binary.BigEndian.AppendUint64(nil, d.Height), common.HashLength)
-	raw, err := b.l1.call(ctx, b.approved.Address, "readAcceptedRecord(uint64)", height)
+	raw, err := b.l1.call(ctx, b.approved.Address, readAcceptedRecordMethod, height)
 	if err != nil {
 		return err
 	}

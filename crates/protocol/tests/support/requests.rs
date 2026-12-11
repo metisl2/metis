@@ -7,6 +7,8 @@ use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 
+const MAX_PENDING_KEY_REQUESTS: usize = 16;
+
 sol! {
     struct HubItem {
         bytes32 schema; bytes32 instance; uint64 sequence; uint8 kind;
@@ -178,7 +180,14 @@ impl Model {
         }
         for (seq, request) in &self.pending {
             tree.put(23, &seq.to_le_bytes(), fixed(&request.abi_encode()));
+            match request.kind {
+                7 => tree.put(26, &[], fields(&[*seq])),
+                8 => tree.put(24, request.applicant.as_slice(), fields(&[*seq])),
+                12 => tree.put(25, &request.entity.to_le_bytes(), fields(&[*seq])),
+                _ => panic!("invalid indexed request"),
+            }
         }
+        tree.put(27, &[], fields(&[self.pending.len() as u64]));
         tree.put(
             3,
             &[],
@@ -351,12 +360,20 @@ impl Model {
         let min = batch.min;
         let delay = batch.delay;
         let parent = idx.and_then(|i| batch.frozen.get(i));
-        let key_occupied = matches!(x.kind, 8 | 12)
-            && self.entities.iter().enumerate().any(|(i, m)| {
-                (x.kind == 8 || Some(i) != idx)
-                    && reveal.is_some_and(|v| m.key.as_slice() == &v.public_key[..])
+        let key_id =
+            |key: &[u8]| tagged(b"METIS_KEY_ID", &[&x.instance.0, &1u16.to_le_bytes(), key]);
+        let validator_same_key = x.keyId.0 == key_id(&self.validator);
+        let key_occupied = (validator_same_key && (x.kind != 7 || reveal.is_none()))
+            || self.entities.iter().enumerate().any(|(i, m)| {
+                (x.kind != 12 || reveal.is_none() || Some(i) != idx) && key_id(&m.key) == x.keyId.0
             });
         let bond: u64 = self.entities.iter().map(|m| m.active).sum();
+        let can_create = self.entities.len() < 16
+            && x.amount > 0
+            && d.caller != [0; 20]
+            && d.to != [0; 20]
+            && x.beneficiary.0.0 != [0; 20]
+            && bond.checked_add(x.amount).is_some();
         let m = idx.and_then(|i| self.entities.get_mut(i));
         let owner = parent
             .zip(m.as_deref())
@@ -452,20 +469,35 @@ impl Model {
             }
             7 | 8 | 12 => {
                 let Some(v) = reveal else {
-                    if x.kind == 7
-                        && x.keyId.0
-                            == tagged(
-                                b"METIS_KEY_ID",
-                                &[&x.instance.0, &1u16.to_le_bytes(), &self.validator],
-                            )
-                    {
+                    if x.kind == 7 && validator_same_key {
                         if d.to != [0; 20] {
                             self.beneficiary = d.to;
                             d.status = 2;
                         }
-                    } else if x.kind != 12 || owner && m.is_some_and(|m| !m.exiting) {
-                        d.status = 5;
-                        self.pending.insert(x.sequence, x.clone());
+                    } else {
+                        let valid_role = match x.kind {
+                            7 => d.to != [0; 20],
+                            8 => can_create,
+                            12 => owner && m.is_some_and(|m| !m.exiting),
+                            _ => unreachable!(),
+                        };
+                        let busy = self.pending.values().any(|p| {
+                            p.kind == x.kind
+                                && match x.kind {
+                                    7 => true,
+                                    8 => p.applicant == x.applicant,
+                                    12 => p.entity == x.entity,
+                                    _ => unreachable!(),
+                                }
+                        });
+                        if valid_role
+                            && !key_occupied
+                            && !busy
+                            && self.pending.len() < MAX_PENDING_KEY_REQUESTS
+                        {
+                            d.status = 5;
+                            self.pending.insert(x.sequence, x.clone());
+                        }
                     }
                     self.records.push(d);
                     return Ok(());
@@ -500,12 +532,7 @@ impl Model {
                         m.key = v.public_key.to_vec();
                         d.status = 2
                     }
-                    if x.kind == 8
-                        && self.entities.len() < 16
-                        && x.amount > 0
-                        && bond.checked_add(x.amount).is_some()
-                        && x.beneficiary.0.0 != [0; 20]
-                    {
+                    if x.kind == 8 && can_create {
                         self.entities.push(Entity {
                             key: v.public_key.to_vec(),
                             owner: d.caller,
@@ -513,6 +540,7 @@ impl Model {
                             created: r.open.height,
                             active: x.amount,
                             qualified: x.amount >= min,
+                            permitted: true,
                             ..Default::default()
                         });
                         d.entity = self.entities.len() as u64;
@@ -573,7 +601,39 @@ impl Model {
                     d.status = 2
                 }
             }
+            16 => {
+                let target = x.values[0];
+                if let Some(p) = self.pending.get(&target) {
+                    let authorized =
+                        match p.kind {
+                            7 => x.values[1] == 1,
+                            8 => x.values[1] == 1 || x.applicant == p.applicant,
+                            12 => {
+                                x.applicant == p.applicant
+                                    || self.entities.iter().enumerate().any(|(i, m)| {
+                                        i as u64 + 1 == p.entity && m.owner == d.caller
+                                    })
+                            }
+                            _ => unreachable!(),
+                        };
+                    if authorized {
+                        self.pending.remove(&target);
+                        self.records[target as usize - 1].status = 6;
+                        d.status = 2;
+                    }
+                }
+            }
             _ => panic!("unrecognized Hub operation"),
+        }
+        if d.status == 2
+            && matches!(x.kind, 5 | 14)
+            && let Some((&seq, _)) = self
+                .pending
+                .iter()
+                .find(|(_, p)| p.kind == 12 && p.entity == x.entity)
+        {
+            self.pending.remove(&seq);
+            self.records[seq as usize - 1].status = 6;
         }
         if d.status == 3 {
             d.accepted_h = r.header.height;
@@ -734,7 +794,8 @@ fn hub_prefix_vectors() {
     assert!(output.status.success());
     let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
     for row in rows {
-        let actual = decode_hub_prefix(&bytes(&row["data"])).and_then(|list| {
+        let raw = bytes(&row["data"]);
+        let actual = decode_hub_prefix(&raw).and_then(|list| {
             list.iter()
                 .map(|item| decode_hub_item(item, 0))
                 .collect::<Result<Vec<_>, _>>()
@@ -743,12 +804,40 @@ fn hub_prefix_vectors() {
         if expected.is_empty() {
             let list = actual.unwrap();
             assert_eq!(list.len(), 1);
+            let production = metis_protocol::hub::decode_prefix(&raw, 0).unwrap();
+            let vector = &row["request"];
+            let values: [u64; 5] = serde_json::from_value(vector["values"].clone()).unwrap();
+            let want = (
+                vector["sequence"].as_u64().unwrap(),
+                vector["kind"].as_u64().unwrap() as u8,
+                vector["amount"].as_u64().unwrap(),
+                values,
+            );
             assert_eq!(
-                (list[0].sequence, list[0].kind, list[0].amount),
-                (1, 0, 100)
+                (
+                    list[0].sequence,
+                    list[0].kind,
+                    list[0].amount,
+                    list[0].values
+                ),
+                want
+            );
+            assert_eq!(
+                (
+                    production[0].sequence,
+                    production[0].kind,
+                    production[0].amount,
+                    production[0].values
+                ),
+                want
             );
         } else {
             assert_eq!(actual.err(), Some(expected), "{}", row["name"]);
+            assert!(
+                metis_protocol::hub::decode_prefix(&raw, 0).is_err(),
+                "{}",
+                row["name"]
+            );
         }
     }
 }
@@ -764,13 +853,28 @@ fn decode_hub_item(raw: &[u8], current_schema_from: u64) -> Result<HubItem, &'st
     let schema = if initial {
         b"METIS_REQUEST_INITIAL".as_slice()
     } else {
-        b"METIS_REQUEST_CURRENT".as_slice()
+        b"METIS_REQUEST_KEY_REVEAL".as_slice()
     };
-    if item.abi_encode() != encoded || item.schema.as_slice() != fixed(schema) || item.kind > 15 {
+    if item.abi_encode() != encoded || item.schema.as_slice() != fixed(schema) || item.kind > 16 {
         return Err("unsupported or noncanonical Hub request");
     }
     if initial != (item.enqueued < current_schema_from) {
         return Err("request Schema differs from enqueue profile");
+    }
+    if item.kind == 16
+        && (initial
+            || item.values[0] == 0
+            || item.values[0] >= item.sequence
+            || item.values[1] > 1
+            || item.values[2..] != [0; 3]
+            || item.entity != 0
+            || item.applicant.is_zero()
+            || !item.recipient.is_zero()
+            || item.amount != 0
+            || !item.beneficiary.is_zero()
+            || !item.keyId.is_zero())
+    {
+        return Err("noncanonical key request cancellation");
     }
     Ok(item)
 }
@@ -841,6 +945,13 @@ fn verify_hub_upgrade_writes(
             assert_eq!(keccak256(rlp_bytes(change[1])).0, final_code);
             assert_eq!(slots[&U256::from(5)], [(0, U256::from(2))]);
             assert_eq!(
+                slots[&U256::from(6)],
+                [(
+                    0,
+                    U256::from_be_bytes(keccak256(b"METIS_HUB_LAYOUT_KEY_REVEAL").0)
+                )]
+            );
+            assert_eq!(
                 slots[&U256::from(3)],
                 [(1, cursor(16, 18)), (2, cursor(18, 18))]
             );
@@ -888,6 +999,13 @@ fn request_histories() {
         ("TestConsecutiveKeyRotations.json.gz", 2),
         ("TestInvalidKeyReveal.json.gz", 5),
         ("TestRejectedKeyRevealReplay.json.gz", 3),
+        ("TestKeyRevealAutomaticCancellation.json.gz", 5),
+        ("TestKeyRevealPendingCapacity.json.gz", 3),
+        ("TestKeyRevealFeeLifecycle.json.gz", 3),
+        ("TestKeyRevealEscrowCoinbase.json.gz", 3),
+        ("TestMaximumKeyRevealFeeWork.json.gz", 2),
+        ("TestAllKeyRevealFeeRefunds.json.gz", 1),
+        ("TestKeyRevealPricingAfterConsensusOnly.json.gz", 3),
         ("TestRequestAuthorityAndExit.json.gz", 4),
         ("TestRightToHistoricalReward.json.gz", 9),
         ("TestNativePayments.json.gz", 3),
@@ -954,7 +1072,8 @@ fn request_histories() {
         let mut native_parent: Root = bytes(&genesis["ConsensusStateRoot"]).try_into().unwrap();
         assert_eq!(
             native_parent.as_slice(),
-            bytes(&anchor["ConsensusStateRoot"])
+            bytes(&anchor["ConsensusStateRoot"]),
+            "{name} consensus state root at Genesis"
         );
         let mut initial = NativeTree::new(bytes(&manifest["Instance"]), &rows);
         model.sync(&mut initial);
@@ -1235,8 +1354,8 @@ fn request_histories() {
                                 assert_eq!((batch.min, model.min), (500, 400));
                                 assert!(
                                     member.qualified
-                                        && !member.permitted
-                                        && member.owner == x.applicant.0.0
+                                        && member.permitted
+                                        && (member.owner == x.applicant.0.0) == (kind == 2)
                                 );
                                 assert_eq!(
                                     (member.active, member.pending, member.exiting),
@@ -1361,19 +1480,35 @@ fn request_histories() {
             if name == "TestRejectedKeyRevealReplay.json.gz" {
                 match h {
                     1 => {
-                        assert_eq!((model.records[0].status, model.pending.len()), (5, 1));
+                        assert_eq!(
+                            model.records.iter().map(|r| r.status).collect::<Vec<_>>(),
+                            [5, 5]
+                        );
+                        assert_eq!(model.pending.len(), 2);
                     }
                     2 => {
                         let input = Input::from_ssz_bytes(&r.original_input).unwrap();
-                        assert_eq!(input.key_reveals.len(), 1);
                         assert_eq!(
-                            &r.key_reveal_witnesses[0].public_key[..],
-                            &model.entities[0].key
+                            input
+                                .key_reveals
+                                .iter()
+                                .map(|v| v.sequence)
+                                .collect::<Vec<_>>(),
+                            [1, 2]
                         );
-                        assert_eq!(model.entities.len(), frozen.len());
                         assert_eq!(
-                            (r.header.kind, r.body.predicate, model.records[0].status),
-                            (1, 0, 1)
+                            &r.key_reveal_witnesses[1].public_key[..],
+                            &model.entities[2].key
+                        );
+                        assert_eq!(model.entities.len(), frozen.len() + 1);
+                        assert_eq!(
+                            (
+                                r.header.kind,
+                                r.body.predicate,
+                                model.records[0].status,
+                                model.records[1].status
+                            ),
+                            (1, 0, 2, 1)
                         );
                         assert!(model.pending.is_empty());
                         assert_eq!(model.penalty, 0);
@@ -1381,7 +1516,9 @@ fn request_histories() {
                     3 => {
                         let original =
                             ReplayRecord::from_ssz_bytes(&bytes(&steps[i - 1]["Record"])).unwrap();
-                        assert_eq!(r.original_input, original.original_input);
+                        let rejected = Input::from_ssz_bytes(&r.original_input).unwrap();
+                        let previous = Input::from_ssz_bytes(&original.original_input).unwrap();
+                        assert_eq!(&rejected.key_reveals[..], &previous.key_reveals[1..]);
                         assert_eq!(
                             (
                                 r.header.kind,
@@ -1390,7 +1527,7 @@ fn request_histories() {
                             ),
                             (3, 3, 2)
                         );
-                        assert_eq!(model.records[0].status, 1);
+                        assert_eq!(model.records[1].status, 1);
                         assert!(model.pending.is_empty());
                         assert_eq!(model.penalty, model.slash);
                     }
@@ -1586,7 +1723,7 @@ fn request_histories() {
                 assert_eq!(model.entities.len(), if h == 1 { 2 } else { 16 });
                 assert!(model.entities[..2].iter().all(|m| !m.exiting));
                 for m in &model.entities[2..] {
-                    assert_eq!((m.created, m.active, m.permitted), (2, 1, false));
+                    assert_eq!((m.created, m.active, m.permitted), (2, 1, true));
                     assert_eq!((m.qualified, m.exiting, m.exited), (h >= 5, h >= 7, false));
                 }
                 let statuses: Vec<_> = model.records[16..].iter().map(|r| r.status).collect();
@@ -1616,7 +1753,7 @@ fn request_histories() {
                     for (offset, member) in model.entities[2..].iter().enumerate() {
                         assert_eq!(
                             (member.created, member.permitted, member.exited),
-                            (2, false, false)
+                            (2, true, false)
                         );
                         assert_eq!(
                             (member.qualified, member.exiting),
@@ -1665,12 +1802,12 @@ fn request_histories() {
                     assert_eq!(model.entities.len(), 2);
                     assert_eq!(
                         model.records.iter().map(|r| r.status).collect::<Vec<_>>(),
-                        [5, 5, 5, 5, 5, 5, 1]
+                        [5, 1, 5, 1, 5, 1, 1]
                     );
                 }
                 ("TestOperatorRotation.json.gz", 2) => {
                     let statuses: Vec<_> = model.records.iter().map(|r| r.status).collect();
-                    assert_eq!(statuses, [5, 2, 5, 2, 5, 2, 1]);
+                    assert_eq!(statuses, [2, 1, 2, 1, 2, 1, 1]);
                     assert_ne!(model.validator, bytes(&manifest["Validator"]["Key"]));
                     assert_ne!(
                         model.entities[0].key,
@@ -1679,14 +1816,14 @@ fn request_histories() {
                     assert!(model.entities[0].permitted);
                     assert_eq!(model.entities.len(), 3);
                     let created = &model.entities[2];
-                    assert_eq!((model.records[4].entity, model.records[5].entity), (0, 3));
+                    assert_eq!((model.records[4].entity, model.records[5].entity), (3, 0));
                     assert_eq!(
                         (created.owner, created.beneficiary),
-                        (model.records[5].caller, model.records[5].caller)
+                        (model.records[4].caller, model.records[4].caller)
                     );
                     assert_eq!(
                         (created.created, created.permitted, created.active),
-                        (2, false, 2000)
+                        (2, true, 2000)
                     );
                 }
                 ("TestOperatorRotation.json.gz", 3 | 4) => {
@@ -1699,6 +1836,26 @@ fn request_histories() {
                     assert_eq!(
                         (r.winner.bid.sequencer_index, created.active),
                         if h == 3 { (1, 2000) } else { (3, 1998) }
+                    );
+                }
+                ("TestConsecutiveKeyRotations.json.gz", 1) => {
+                    assert_eq!(
+                        model.records.iter().map(|r| r.status).collect::<Vec<_>>(),
+                        [5, 1, 5, 1]
+                    );
+                    assert_eq!(model.pending.keys().copied().collect::<Vec<_>>(), [1, 3]);
+                }
+                ("TestConsecutiveKeyRotations.json.gz", 2) => {
+                    assert_eq!(
+                        model.records.iter().map(|r| r.status).collect::<Vec<_>>(),
+                        [2, 1, 2, 1, 5, 2]
+                    );
+                    assert_eq!(model.pending.keys().copied().collect::<Vec<_>>(), [5]);
+                    assert_eq!(model.beneficiary, model.records[5].to);
+                    assert_eq!(&model.validator, &r.key_reveal_witnesses[0].public_key[..]);
+                    assert_eq!(
+                        &model.entities[0].key,
+                        &r.key_reveal_witnesses[1].public_key[..]
                     );
                 }
                 (_, 2) if qualification_kind.is_some() => {
@@ -1744,6 +1901,7 @@ fn request_histories() {
                     );
                 }
                 ("TestRequestAuthorityAndExit.json.gz", 2..=4) => {
+                    assert_eq!((model.records[0].status, model.records[1].status), (2, 1));
                     let m = &model.entities[0];
                     let record = &model.records[6];
                     assert_eq!(
@@ -1772,6 +1930,54 @@ fn request_histories() {
                         ),
                         _ => unreachable!(),
                     }
+                }
+                ("TestKeyRevealFeeLifecycle.json.gz", _) => {
+                    let want: &[_] = if h == 1 { &[5, 5] } else { &[2, 6, 2, 1] };
+                    assert_eq!(
+                        model.records.iter().map(|r| r.status).collect::<Vec<_>>(),
+                        want
+                    );
+                    assert_eq!(model.pending.len(), if h == 1 { 2 } else { 0 });
+                }
+                ("TestKeyRevealAutomaticCancellation.json.gz", _) => {
+                    let want: &[_] = match h {
+                        1 => &[5, 2],
+                        2 => &[6, 2, 2],
+                        3 => &[6, 2, 2, 5],
+                        4 | 5 => &[6, 2, 2, 6, 1, 2],
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(
+                        model
+                            .records
+                            .iter()
+                            .map(|record| record.status)
+                            .collect::<Vec<_>>(),
+                        want
+                    );
+                    assert_eq!(model.pending.len(), usize::from(h == 1 || h == 3));
+                }
+                ("TestAllKeyRevealFeeRefunds.json.gz", _) => {
+                    assert_eq!(model.records.len(), 16);
+                    assert!(model.records.iter().all(|record| record.status == 2));
+                    assert!(model.pending.is_empty());
+                }
+                ("TestKeyRevealPendingCapacity.json.gz", _) => {
+                    let expected = match h {
+                        1 => vec![5; 16],
+                        2 => [vec![5; 15], vec![6, 1, 2, 5]].concat(),
+                        3 => [vec![2], vec![5; 14], vec![6, 1, 2, 5, 5]].concat(),
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(
+                        model
+                            .records
+                            .iter()
+                            .map(|record| record.status)
+                            .collect::<Vec<_>>(),
+                        expected
+                    );
+                    assert_eq!(model.pending.len(), 16);
                 }
                 ("TestRightToHistoricalReward.json.gz", 2 | 3) => {
                     let reserved = &model.records[5];

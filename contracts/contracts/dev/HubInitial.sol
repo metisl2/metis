@@ -10,7 +10,9 @@ contract HubInitial is L2RequestHub {
     /// @notice Deploy the initial development Hub release.
     /// @param admin Initial Hub owner.
     /// @param network Network instance bound into requests.
-    constructor(address admin, bytes32 network) L2RequestHub(admin, network) {}
+    constructor(address admin, bytes32 network) L2RequestHub(admin, network) {
+        layoutID = keccak256("METIS_HUB_LAYOUT_BYTES_QUEUE");
+    }
 
     /// @notice Return the schema identifier used by the initial release.
     /// @return Initial request schema identifier.

@@ -10,9 +10,28 @@ import (
 )
 
 const (
-	HubConsumptionNamespace uint16 = 14
-	MaxDurationSeconds             = math.MaxInt64
+	HubConsumptionNamespace    uint16 = 14
+	MaxDurationSeconds                = math.MaxInt64
+	MaxPendingKeyRequests             = 16
+	MaxKeyRevealFeeResolutions        = protocol.MaxKeyRevealsPerCandidate + protocol.MaxRequestPrefix
 )
+
+type KeyRevealFeeAction uint8
+
+const (
+	KeyRevealFeeSettle KeyRevealFeeAction = 1
+	KeyRevealFeeRefund KeyRevealFeeAction = 2
+)
+
+type KeyRevealFeeResolution struct {
+	Sequence uint64
+	Action   KeyRevealFeeAction
+}
+
+type EndBlockResolution struct {
+	Deposits      []protocol.DepositResolution
+	KeyRevealFees []KeyRevealFeeResolution
+}
 
 type RequestContext struct {
 	SignaturePolicy               protocol.SignaturePolicy
@@ -26,40 +45,40 @@ type RequestContext struct {
 
 // EndNormal follows the EVM withdrawal and export phases. The bid and maturity
 // use the still-frozen parent parameters before any queued update is accepted.
-func (s *BidState) EndNormal(c RequestContext, index, amount uint64, requests []protocol.HubRequest) ([]protocol.DepositResolution, error) {
+func (s *BidState) EndNormal(c RequestContext, index, amount uint64, requests []protocol.HubRequest) (EndBlockResolution, error) {
 	if err := s.award(index, amount); err != nil {
-		return nil, err
+		return EndBlockResolution{}, err
 	}
 	if err := s.matureParent(c.Time, c.ExecutionHeight); err != nil {
-		return nil, err
+		return EndBlockResolution{}, err
 	}
 	return s.consumeRequests(c, requests)
 }
-func (s *BidState) consumeRequests(c RequestContext, requests []protocol.HubRequest) ([]protocol.DepositResolution, error) {
+func (s *BidState) consumeRequests(c RequestContext, requests []protocol.HubRequest) (EndBlockResolution, error) {
+	if len(requests) > protocol.MaxRequestPrefix {
+		return EndBlockResolution{}, errors.New("oversized Hub prefix")
+	}
 	var handedOver [protocol.MaxSequencers + 1]bool
-	outcomes, err := s.activatePendingKeys(c)
-	if err != nil {
-		return nil, err
+	var outcomes EndBlockResolution
+	if err := s.activatePendingKeys(c, &outcomes); err != nil {
+		return EndBlockResolution{}, err
 	}
 	for _, r := range requests {
 		transferred := r.Entity <= protocol.MaxSequencers && handedOver[r.Entity]
-		accepted, err := s.consumeRequest(c, r, transferred)
+		accepted, err := s.consumeRequest(c, r, transferred, &outcomes)
 		if err != nil {
-			return nil, err
+			return EndBlockResolution{}, err
 		}
 		if accepted && r.Kind == protocol.AcceptOwner {
 			handedOver[r.Entity] = true
 		}
-		if r.Kind == protocol.FundRewards || r.Kind == protocol.TopUp {
-			outcomes = append(outcomes, protocol.DepositResolution{Request: r, Accepted: accepted})
-		}
 	}
 	if len(requests)+len(c.reveals) > 0 {
 		if err := s.commitConfig(); err != nil {
-			return nil, err
+			return EndBlockResolution{}, err
 		}
 		if err := putValue(&s.Tree, CustodyNamespace, nil, &s.Custody); err != nil {
-			return nil, err
+			return EndBlockResolution{}, err
 		}
 	}
 	return outcomes, s.CommitLedger()
@@ -183,28 +202,27 @@ func (c *RequestContext) authenticateKeyReveal(v protocol.KeyRevealCommitment, s
 	}
 }
 
-func (s *BidState) activatePendingKeys(c RequestContext) ([]protocol.DepositResolution, error) {
-	var outcomes []protocol.DepositResolution
+func (s *BidState) activatePendingKeys(c RequestContext, outcomes *EndBlockResolution) error {
 	for _, reveal := range c.reveals {
 		r := reveal.request
-		rec, _ := s.Request(r.Sequence)
+		rec, ok := s.Request(r.Sequence)
+		if !ok || rec.Status != PendingKey {
+			return errors.New("missing working pending key request")
+		}
 		accepted, err := s.applyRequest(c, r, &rec, false, reveal.key)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		rec.recordOutcome(c, accepted)
-		if err = storeItem(&s.Tree, RequestRecordNamespace, r.Sequence, &rec); err != nil {
-			return nil, err
+		if err := s.finishPendingKey(r, &rec); err != nil {
+			return err
 		}
-		s.Tree.removeTyped(PendingKeyNamespace, indexKey(r.Sequence))
-		if r.Kind == protocol.CreateSequencer {
-			outcomes = append(outcomes, protocol.DepositResolution{Request: r, Accepted: accepted})
-		}
+		outcomes.resolveKey(r, KeyRevealFeeSettle, accepted)
 	}
-	return outcomes, nil
+	return nil
 }
 
-func (s *BidState) consumeRequest(c RequestContext, r protocol.HubRequest, transferred bool) (bool, error) {
+func (s *BidState) consumeRequest(c RequestContext, r protocol.HubRequest, transferred bool, outcomes *EndBlockResolution) (bool, error) {
 	if s.ConsumedSequence == math.MaxUint64 || r.Sequence != s.ConsumedSequence+1 {
 		return false, errors.New("hub request sequence mismatch")
 	}
@@ -219,6 +237,8 @@ func (s *BidState) consumeRequest(c RequestContext, r protocol.HubRequest, trans
 		accepted, err = s.applyRequest(c, r, &rec, transferred, s.ValidatorKey)
 	case r.KeyRequest():
 		err = s.stageKeyRequest(c, r, &rec, transferred)
+	case r.Kind == protocol.CancelKeyRequest:
+		accepted, err = s.cancelKeyRequest(r, outcomes)
 	default:
 		accepted, err = s.applyRequest(c, r, &rec, transferred, protocol.KeyRecord{})
 	}
@@ -228,32 +248,34 @@ func (s *BidState) consumeRequest(c RequestContext, r protocol.HubRequest, trans
 	if rec.Status != PendingKey {
 		rec.recordOutcome(c, accepted)
 	}
+	switch {
+	case r.KeyRequest() && rec.Status != PendingKey:
+		outcomes.resolveKey(r, KeyRevealFeeRefund, false)
+	case r.Kind == protocol.FundRewards || r.Kind == protocol.TopUp:
+		outcomes.Deposits = append(outcomes.Deposits, protocol.DepositResolution{Request: r, Accepted: accepted})
+	case accepted && (r.Kind == protocol.Exit || r.Kind == protocol.AcceptOwner):
+		sequence, err := s.PendingRotationBySequencer(r.Entity)
+		if err != nil {
+			return false, err
+		}
+		if sequence != 0 {
+			pending, err := s.PendingKeyRequest(sequence)
+			if err != nil {
+				return false, err
+			}
+			if pending.Kind != protocol.SetSequencerKey || pending.Entity != r.Entity {
+				return false, errors.New("pending rotation index misdirected")
+			}
+			if err := s.cancelPendingKey(pending, outcomes); err != nil {
+				return false, err
+			}
+		}
+	}
 	s.ConsumedSequence = r.Sequence
 	if err := storeItem(&s.Tree, RequestRecordNamespace, r.Sequence, &rec); err != nil {
 		return false, err
 	}
 	return accepted, nil
-}
-
-func (s *BidState) stageKeyRequest(c RequestContext, r protocol.HubRequest, rec *RequestRecord, transferred bool) error {
-	if r.KeyID == ([32]byte{}) {
-		return errors.New("empty Hub key commitment")
-	}
-	if r.Kind == protocol.SetSequencerKey {
-		parent, exists := c.Parent.Members[r.Entity]
-		if !exists || transferred || parent.Owner != Address(r.Applicant) || s.Members[r.Entity].Exiting {
-			return nil
-		}
-	}
-	encoded, err := r.Encode()
-	if err != nil {
-		return err
-	}
-	if err = storeItem(&s.Tree, PendingKeyNamespace, r.Sequence, &encoded); err != nil {
-		return err
-	}
-	rec.Status = PendingKey
-	return nil
 }
 
 func (r *RequestRecord) recordOutcome(c RequestContext, accepted bool) {
@@ -289,12 +311,12 @@ func (s *BidState) applyRequest(c RequestContext, r protocol.HubRequest, rec *Re
 		m.Qualify(c.Parent.MinBond)
 		s.Custody.BondGwei += r.GweiAmount
 	case protocol.CreateSequencer:
-		if len(s.Members) >= protocol.MaxSequencers || s.keyInUse(key, 0) || r.Beneficiary == (common.Address{}) || r.GweiAmount == 0 || r.GweiAmount > math.MaxUint64-s.Custody.BondGwei {
+		if !s.canCreateSequencer(r) {
 			return false, nil
 		}
 		r.Entity = uint64(len(s.Members) + 1)
 		rec.Entity = r.Entity
-		m = Member{Key: key, Owner: Address(r.Applicant), Beneficiary: Address(r.Beneficiary), CreationHeight: c.Height, ActiveGwei: r.GweiAmount}
+		m = Member{Key: key, Owner: Address(r.Applicant), Beneficiary: Address(r.Beneficiary), CreationHeight: c.Height, Permission: true, ActiveGwei: r.GweiAmount}
 		m.Qualify(c.Parent.MinBond)
 		s.Custody.BondGwei += r.GweiAmount
 	case protocol.WithdrawPrincipal, protocol.ClaimBid, protocol.ClaimReward:
@@ -316,7 +338,10 @@ func (s *BidState) appointValidator(beneficiary common.Address, key protocol.Key
 	if beneficiary == (common.Address{}) {
 		return false, nil
 	}
-	if s.ValidatorKey != key {
+	if s.ValidatorKey.KeyID != key.KeyID {
+		if s.keyInUse(key.KeyID, 0) {
+			return false, nil
+		}
 		if _, err := s.commitKey(key); err != nil {
 			return false, err
 		}
@@ -345,7 +370,7 @@ func applyRole(c RequestContext, r protocol.HubRequest, m *Member, parent Member
 		}
 		m.SlashRestricted = false
 	case protocol.SetSequencerKey:
-		if !owner || m.Exiting || s.keyInUse(key, r.Entity) {
+		if !owner || m.Exiting || m.Key.KeyID == key.KeyID || s.keyInUse(key.KeyID, r.Entity) {
 			return false
 		}
 		m.Key = key
@@ -382,28 +407,18 @@ func transferOwner(r protocol.HubRequest, m *Member, parent Member, owner bool) 
 	return true
 }
 
-func (s *BidState) keyInUse(key protocol.KeyRecord, except uint64) bool {
+// The working role table owns occupied keys. The retained KeyRecords are
+// historical verification material and place no restriction on later reuse.
+func (s *BidState) keyInUse(keyID protocol.Hash, except uint64) bool {
+	if s.ValidatorKey.KeyID == keyID {
+		return true
+	}
 	for i, m := range s.Members {
-		if i != except && key.KeyID == m.Key.KeyID {
+		if i != except && keyID == m.Key.KeyID {
 			return true
 		}
 	}
 	return false
-}
-
-func (s *BidState) PendingKeyRequest(sequence uint64) (protocol.HubRequest, error) {
-	rec, ok := s.Request(sequence)
-	if err := s.Tree.Err(); err != nil {
-		return protocol.HubRequest{}, err
-	}
-	if !ok || rec.Status != PendingKey {
-		return protocol.HubRequest{}, errNotPending
-	}
-	encoded := readItem[[protocol.HubItemBytes]byte](&s.Tree, PendingKeyNamespace, sequence)
-	if err := s.Tree.Err(); err != nil {
-		return protocol.HubRequest{}, err
-	}
-	return protocol.DecodeStoredRequest(encoded)
 }
 
 func (s *BidState) parameters(family uint64, v [5]uint64) bool {

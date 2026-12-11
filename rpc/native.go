@@ -2,12 +2,17 @@ package rpc
 
 import (
 	"context"
+	"errors"
+	"math"
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/holiman/uint256"
 
 	"github.com/metisl2/metis/execution"
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/state"
 )
@@ -88,6 +93,7 @@ type Sequencer struct {
 	Beneficiary        common.Address `json:"beneficiary"`
 	Nominee            common.Address `json:"nominee"`
 	NominationSequence hexutil.Uint64 `json:"nominationSequence"`
+	PendingKeySequence hexutil.Uint64 `json:"pendingKeySequence"`
 	CreatedAt          hexutil.Uint64 `json:"createdAt"`
 	ActiveGwei         hexutil.Uint64 `json:"activeGwei"`
 	PendingGwei        hexutil.Uint64 `json:"pendingGwei"`
@@ -114,7 +120,11 @@ func (a *nativeAPI) GetSequencer(index hexutil.Uint64, height *hexutil.Uint64) (
 	if err != nil {
 		return nil, err
 	}
-	return &Sequencer{Head: head, OperatorAlgorithm: m.Key.Algorithm, Operator: key, Owner: common.Address(m.Owner), Beneficiary: common.Address(m.Beneficiary), Nominee: common.Address(m.Nominee), NominationSequence: hexutil.Uint64(m.RequestSequence), CreatedAt: hexutil.Uint64(m.CreationHeight), ActiveGwei: hexutil.Uint64(m.ActiveGwei), PendingGwei: hexutil.Uint64(m.PendingGwei), JailUntil: hexutil.Uint64(m.JailUntil), EverQualified: m.EverQualified, Permission: m.Permission, SlashRestricted: m.SlashRestricted, Exiting: m.Exiting, Exited: m.Exited}, nil
+	pending, err := native.PendingRotationBySequencer(uint64(index))
+	if err != nil {
+		return nil, err
+	}
+	return &Sequencer{Head: head, OperatorAlgorithm: m.Key.Algorithm, Operator: key, Owner: common.Address(m.Owner), Beneficiary: common.Address(m.Beneficiary), Nominee: common.Address(m.Nominee), NominationSequence: hexutil.Uint64(m.RequestSequence), PendingKeySequence: hexutil.Uint64(pending), CreatedAt: hexutil.Uint64(m.CreationHeight), ActiveGwei: hexutil.Uint64(m.ActiveGwei), PendingGwei: hexutil.Uint64(m.PendingGwei), JailUntil: hexutil.Uint64(m.JailUntil), EverQualified: m.EverQualified, Permission: m.Permission, SlashRestricted: m.SlashRestricted, Exiting: m.Exiting, Exited: m.Exited}, nil
 }
 
 type Custody struct {
@@ -155,7 +165,8 @@ func heightOrLatest(node InstalledView, height *hexutil.Uint64) uint64 {
 }
 
 type Request struct {
-	PendingKeyID                                     *common.Hash `json:"pendingKeyId,omitempty"`
+	PendingKeyID                                     *common.Hash  `json:"pendingKeyId,omitempty"`
+	KeyRevealFee                                     *KeyRevealFee `json:"keyRevealFee,omitempty"`
 	Head                                             protocol.Head
 	ID                                               common.Hash
 	Sequence, Entity, AmountGwei, MatureAt, EnqueueE hexutil.Uint64
@@ -184,8 +195,120 @@ func (a *nativeAPI) GetRequest(ctx context.Context, sequence hexutil.Uint64, hei
 		id := common.Hash(pending.KeyID)
 		pendingID = &id
 	}
-	return &Request{PendingKeyID: pendingID, Head: head, ID: r.ID, Sequence: sequence, Entity: hexutil.Uint64(r.Entity), AmountGwei: hexutil.Uint64(r.Amount), MatureAt: hexutil.Uint64(r.MatureAt), EnqueueE: hexutil.Uint64(r.EnqueueE),
+	var fee *KeyRevealFee
+	if (protocol.HubRequest{Kind: r.Kind}).KeyRequest() {
+		fee, err = readKeyRevealFee(ctx, view, head, uint64(sequence))
+		if err != nil {
+			return nil, err
+		}
+		if fee == nil {
+			return nil, errors.New("key request has no authenticated fee record")
+		}
+	}
+	return &Request{PendingKeyID: pendingID, KeyRevealFee: fee, Head: head, ID: r.ID, Sequence: sequence, Entity: hexutil.Uint64(r.Entity), AmountGwei: hexutil.Uint64(r.Amount), MatureAt: hexutil.Uint64(r.MatureAt), EnqueueE: hexutil.Uint64(r.EnqueueE),
 		AcceptedHeight: hexutil.Uint64(r.AcceptedHeight), AcceptedTime: hexutil.Uint64(r.AcceptedTime), QueuePosition: hexutil.Uint64(r.QueuePosition), Kind: hexutil.Uint64(r.Kind), Status: hexutil.Uint64(r.Status), Applicant: common.Address(r.Applicant), Recipient: common.Address(r.Recipient)}, nil
+}
+
+type KeyRevealFee struct {
+	Head     protocol.Head  `json:"head"`
+	Payer    common.Address `json:"payer"`
+	Refund   common.Address `json:"refund"`
+	DAFeeWei *hexutil.Big   `json:"daFeeWei"`
+	TipWei   *hexutil.Big   `json:"tipWei"`
+	Status   hexutil.Uint64 `json:"status"`
+}
+
+func readKeyRevealFee(ctx context.Context, view InstalledView, head protocol.Head, sequence uint64) (*KeyRevealFee, error) {
+	db, err := view.ExecutionChain().StateAtContext(ctx, head.ExecutionRoot, new(big.Int).SetUint64(head.E))
+	if err != nil {
+		return nil, err
+	}
+	record, err := execution.ReadKeyRevealFee(db, genesis.DepositEscrowAddress(), sequence)
+	if err != nil || record.Status == execution.KeyRevealFeeMissing {
+		return nil, err
+	}
+	return &KeyRevealFee{head, record.Payer, record.Refund, (*hexutil.Big)(record.DAFeeWei.ToBig()), (*hexutil.Big)(record.TipWei.ToBig()), hexutil.Uint64(record.Status)}, nil
+}
+
+// GetKeyRevealFee can read a queued fee before the request reaches the CL.
+func (a *nativeAPI) GetKeyRevealFee(ctx context.Context, sequence hexutil.Uint64, height *hexutil.Uint64) (*KeyRevealFee, error) {
+	view, closeView := a.openState()
+	defer closeView()
+	head, err := view.InstalledHeadAt(heightOrLatest(view, height))
+	if err != nil {
+		return nil, err
+	}
+	return readKeyRevealFee(ctx, view, head, uint64(sequence))
+}
+
+type KeyRevealAdmission struct {
+	Head                     protocol.Head  `json:"head"`
+	CreationAuthorized       bool           `json:"creationAuthorized"`
+	PendingCreationSequence  hexutil.Uint64 `json:"pendingCreationSequence"`
+	PendingValidatorSequence hexutil.Uint64 `json:"pendingValidatorSequence"`
+	PendingCount             hexutil.Uint64 `json:"pendingCount"`
+}
+
+func (a *nativeAPI) GetKeyRevealAdmission(ctx context.Context, applicant common.Address, height *hexutil.Uint64) (*KeyRevealAdmission, error) {
+	view, closeView := a.openState()
+	defer closeView()
+	head, native, err := view.LedgerStateAt(ctx, heightOrLatest(view, height))
+	if err != nil {
+		return nil, err
+	}
+	creation, err := native.PendingCreationByApplicant(applicant)
+	if err != nil {
+		return nil, err
+	}
+	validator, err := native.PendingValidatorKey()
+	if err != nil {
+		return nil, err
+	}
+	count, err := native.PendingKeyCount()
+	if err != nil {
+		return nil, err
+	}
+	db, err := view.ExecutionChain().StateAtContext(ctx, head.ExecutionRoot, new(big.Int).SetUint64(head.E))
+	if err != nil {
+		return nil, err
+	}
+	const creationAuthorizedSlot = 7
+	var key [64]byte
+	copy(key[12:32], applicant[:])
+	key[63] = creationAuthorizedSlot
+	authorized := db.GetState(genesis.RequestHubAddress(), crypto.Keccak256Hash(key[:]))
+	if authorized != (common.Hash{}) && authorized != (common.Hash{31: 1}) {
+		return nil, errors.New("invalid creation authorization")
+	}
+	return &KeyRevealAdmission{head, authorized[31] == 1, hexutil.Uint64(creation), hexutil.Uint64(validator), hexutil.Uint64(count)}, db.Error()
+}
+
+type KeyRevealQuote struct {
+	ParentBlockID     common.Hash    `json:"parentBlockId"`
+	Height            hexutil.Uint64 `json:"height"`
+	ProtocolProfile   common.Hash    `json:"protocolProfile"`
+	ExecutionProfile  common.Hash    `json:"executionProfile"`
+	KeyRevealDAGas    hexutil.Uint64 `json:"keyRevealDAGas"`
+	DAGasPrice        hexutil.Uint64 `json:"daGasPrice"`
+	KeyRevealDAFeeWei *hexutil.Big   `json:"keyRevealDAFeeWei"`
+}
+
+func (a *nativeAPI) GetKeyRevealQuote() (*KeyRevealQuote, error) {
+	view, closeView := a.openState()
+	defer closeView()
+	height := view.Head().H
+	if height == math.MaxUint64 {
+		return nil, errors.New("next consensus height overflows")
+	}
+	quote, err := view.NextDAQuote(height)
+	if err != nil || quote == nil {
+		return nil, err
+	}
+	fee, err := execution.KeyRevealFee(uint256.NewInt(quote.PriceWei))
+	if err != nil {
+		return nil, err
+	}
+	return &KeyRevealQuote{quote.Source.Head.BlockID, hexutil.Uint64(height + 1), quote.ProtocolProfile, quote.ExecutionProfile, execution.KeyRevealDAGas, hexutil.Uint64(quote.PriceWei), (*hexutil.Big)(fee.ToBig())}, nil
 }
 
 type BeneficiaryReward struct {

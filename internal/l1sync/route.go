@@ -17,10 +17,21 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/abimethod"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol"
+)
+
+var (
+	historyRegistryMethod      = abimethod.New("historyRegistry()")
+	networkMethod              = abimethod.New("network()")
+	settlementInstanceMethod   = abimethod.New("settlementInstance()")
+	settlementProfileMethod    = abimethod.New("settlementProfile()")
+	genesisAnchorMethod        = abimethod.New("genesisAnchor()")
+	latestAcceptedHeightMethod = abimethod.New("latestAcceptedHeight()")
+	readAcceptedRecordMethod   = abimethod.New("readAcceptedRecord(uint64)")
 )
 
 type routeIdentity struct {
@@ -64,8 +75,8 @@ func (r routeIdentity) validateSettlement(image *genesis.Image) error {
 	return nil
 }
 
-func call(ctx context.Context, el *ethclient.Client, r route, at common.Hash, method string, words ...common.Hash) ([]byte, error) {
-	data := crypto.Keccak256([]byte(method))[:4:4]
+func call(ctx context.Context, el *ethclient.Client, r route, at common.Hash, method abimethod.Method, words ...common.Hash) ([]byte, error) {
+	data := method.ID[:]
 	for _, word := range words {
 		data = append(data, word[:]...)
 	}
@@ -108,7 +119,7 @@ func (r route) verify(ctx context.Context, el *ethclient.Client, h *types.Header
 	if len(code) == 0 || crypto.Keccak256Hash(code) != r.RegistryCodeHash {
 		return fmt.Errorf("settlement route code differs at %s", r.Registry)
 	}
-	registry, err := call(ctx, el, r, at, "historyRegistry()")
+	registry, err := call(ctx, el, r, at, historyRegistryMethod)
 	if err == nil && !bytes.Equal(registry, common.LeftPadBytes(r.Registry[:], common.HashLength)) {
 		err = errors.New("settlement route identity differs at historyRegistry()")
 	}
@@ -142,18 +153,18 @@ func (r route) verifySettlement(ctx context.Context, el *ethclient.Client, at co
 		anchor = append(anchor, hash[:]...)
 	}
 	for _, check := range []struct {
-		method string
+		method abimethod.Method
 		want   []byte
 	}{
-		{"network()", r.Network[:]}, {"settlementInstance()", r.Instance[:]}, {"settlementProfile()", r.SettlementProfile[:]},
-		{"genesisAnchor()", anchor},
+		{networkMethod, r.Network[:]}, {settlementInstanceMethod, r.Instance[:]}, {settlementProfileMethod, r.SettlementProfile[:]},
+		{genesisAnchorMethod, anchor},
 	} {
 		got, err := call(ctx, el, r, at, check.method)
 		if err != nil {
 			return err
 		}
 		if !bytes.Equal(got, check.want) {
-			return fmt.Errorf("settlement route identity differs at %s", check.method)
+			return fmt.Errorf("settlement route identity differs at %s", check.method.Signature)
 		}
 	}
 	return nil
@@ -161,7 +172,7 @@ func (r route) verifySettlement(ctx context.Context, el *ethclient.Client, at co
 
 func (r route) accepted(ctx context.Context, el *ethclient.Client, at common.Hash) (checkpoint.VerifiedAccepted, common.Hash, error) {
 	var record checkpoint.VerifiedAccepted
-	raw, err := call(ctx, el, r, at, "latestAcceptedHeight()")
+	raw, err := call(ctx, el, r, at, latestAcceptedHeightMethod)
 	if err != nil {
 		return record, common.Hash{}, err
 	}
@@ -172,7 +183,7 @@ func (r route) accepted(ctx context.Context, el *ethclient.Client, at common.Has
 	if h.Sign() == 0 {
 		return record, common.Hash{}, nil
 	}
-	raw, err = call(ctx, el, r, at, "readAcceptedRecord(uint64)", word(h.Uint64()))
+	raw, err = call(ctx, el, r, at, readAcceptedRecordMethod, word(h.Uint64()))
 	if err != nil {
 		return record, common.Hash{}, err
 	}

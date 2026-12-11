@@ -1,9 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -19,7 +23,7 @@ func TestPruneRejectsInvalidBoundsBeforeContactingNode(t *testing.T) {
 }
 
 func TestCommandGroupsRequireOperation(t *testing.T) {
-	for _, group := range []string{"genesis", "history", "snapshot"} {
+	for _, group := range []string{"genesis", "history", "snapshot", "key-reveal"} {
 		for _, tc := range []struct {
 			args []string
 			want string
@@ -33,6 +37,46 @@ func TestCommandGroupsRequireOperation(t *testing.T) {
 				t.Fatalf("%s %v: expected %q, got %v", group, tc.args, tc.want, err)
 			}
 		}
+	}
+}
+
+func TestKeyRevealCLI(t *testing.T) {
+	for _, tc := range []struct {
+		args   []string
+		method string
+		params []string
+	}{
+		{[]string{"quote"}, "metis_getKeyRevealQuote", nil},
+		{[]string{"fee", "--sequence", "17", "--height", "0"}, "metis_getKeyRevealFee", []string{"0x11", "0x0"}},
+		{[]string{"admission", "--applicant", "0x000000000000000000000000000000000000000a"}, "metis_getKeyRevealAdmission", []string{"0x000000000000000000000000000000000000000a"}},
+	} {
+		t.Run(tc.args[0], func(t *testing.T) {
+			client := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request struct {
+					ID     json.RawMessage
+					Method string
+					Params []string
+				}
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+					t.Error(err)
+				}
+				if request.Method != tc.method || !slices.Equal(request.Params, tc.params) {
+					t.Errorf("got %q %q, want %q %q", request.Method, request.Params, tc.method, tc.params)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if err := json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": map[string]string{"tipWei": "0x123"}}); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer client.Close()
+			var out bytes.Buffer
+			cmd := nodeCommand()
+			cmd.SetOut(&out)
+			cmd.SetArgs(append(append([]string{"key-reveal"}, tc.args...), "--rpc", client.URL))
+			if err := cmd.Execute(); err != nil || out.String() != "{\"tipWei\":\"0x123\"}\n" {
+				t.Fatalf("result %q, err %v", out.String(), err)
+			}
+		})
 	}
 }
 

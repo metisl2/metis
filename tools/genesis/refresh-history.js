@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import {
   copyFileSync,
   cpSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -93,20 +94,22 @@ try {
     .filter((name) => name.endsWith(".json.gz"))
     .map((name) => name.slice(0, -".json.gz".length));
   const openings = join(work, "maximum-record-openings.json");
+  const fullBlock = join(work, "full-block-interval");
+  mkdirSync(fullBlock);
   execFileSync("go", ["test", "-count=1", "./node", "-run", "^(" + requests.join("|") + ")$"], {
     env: {
       ...env,
       METIS_REQUEST_HISTORY_EXPORT: join(work, "requests"),
       METIS_MAX_RECORD_OPENINGS: openings,
+      METIS_FULL_BLOCK_EXPORT: fullBlock,
     },
     stdio: "inherit",
   });
-  copyFileSync(openings, join(vectors, "da/maximum-record-openings.json"));
   if (rebuild) {
     for (const kind of ["source", "gloas"]) {
-      const archive = join(vectors, kind + "-history.tar.gz");
+      const archive = kind + "-history.tar.gz";
       const history = mkdtempSync(join(work, kind));
-      await extract({ file: archive, cwd: history });
+      await extract({ file: join(vectors, archive), cwd: history });
       copyFileSync(join(work, "manifest.json"), join(history, "manifest.json"));
       for (const [command, file] of [
         ["generate", "commitments.json"],
@@ -116,7 +119,7 @@ try {
           "run",
           "./cmd/metis-node",
           "genesis",
-          command,
+          ...(command === "records" ? ["inspect", command] : [command]),
           "--network",
           history,
         ]);
@@ -134,20 +137,57 @@ try {
         stdio: "inherit",
       });
       await create(
-        { cwd: history, file: archive, portable: true, noMtime: true, gzip: true },
+        { cwd: history, file: join(work, archive), portable: true, noMtime: true, gzip: true },
         readdirSync(history).sort(),
       );
+      outputs.push(archive);
     }
+    const sourceFees = "source-update-fees.json.gz";
     execFileSync("go", ["test", "-count=1", "./node", "-run", "^TestSourceUpdateFees$"], {
       env: {
         ...env,
-        METIS_SOURCE_FEES_EXPORT: join(root, vectors, "source-update-fees.json.gz"),
+        METIS_SOURCE_FEES_EXPORT: join(work, sourceFees),
       },
       stdio: "inherit",
     });
+    outputs.push(sourceFees);
   }
+  for (const file of freshNetworkFiles(work)) {
+    copyFileSync(join(work, file), join(fullBlock, file));
+  }
+  const fullBlockArchive = join(work, "full-block-history.tar.gz");
+  await create(
+    {
+      cwd: fullBlock,
+      file: fullBlockArchive,
+      portable: true,
+      noMtime: true,
+      gzip: true,
+    },
+    readdirSync(fullBlock).sort(),
+  );
+  const witnessExport = join(work, "witness");
+  execFileSync(
+    "go",
+    ["test", "-count=1", "./rpc", "-run", "^TestArchivedWitnessRPC$/^full-block-interval$"],
+    {
+      env: {
+        ...env,
+        METIS_WITNESS_FIXTURE_ARCHIVE: fullBlockArchive,
+        METIS_WITNESS_FIXTURE_EXPORT: witnessExport,
+      },
+      stdio: "inherit",
+    },
+  );
   for (const file of generatedGenesisFiles(work)) {
     copyFileSync(join(work, file), join(genesis, file));
+  }
+  copyFileSync(openings, join(vectors, "da/maximum-record-openings.json"));
+  const fullBlockVectors = join(vectors, "full-block-interval");
+  copyFileSync(fullBlockArchive, join(fullBlockVectors, "history.tar.gz"));
+  copyFileSync(join(fullBlock, "over-budget.hex"), join(fullBlockVectors, "over-budget.hex"));
+  for (const file of ["interval.json", "public.json", "normal.json"]) {
+    copyFileSync(join(witnessExport, "full-block-interval", file), join(fullBlockVectors, file));
   }
   cpSync(join(work, "requests"), join(vectors, "requests"), { recursive: true });
   for (const file of outputs) copyFileSync(join(work, file), join(vectors, file));

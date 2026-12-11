@@ -15,7 +15,7 @@ import (
 )
 
 // Profile is the default development profile used by isolated signer tests.
-var Profile = common.HexToHash("0x8f3052043db1d1c75777c570449e88d7ec751c2a57aac003976857d612749613")
+var Profile = common.HexToHash("0x5018090e3ae15c2ce1859ecf188edb9848a5a161d2eb77e57eb226066e94b624")
 
 type Key struct{ Private *ecdsa.PrivateKey }
 

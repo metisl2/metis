@@ -28,6 +28,10 @@ pub const MAX_SEQUENCERS: usize = 16;
 pub mod namespace {
     pub const KEY_RECORD: u16 = 22;
     pub const PENDING_KEY: u16 = 23;
+    pub const PENDING_CREATION_BY_APPLICANT: u16 = 24;
+    pub const PENDING_ROTATION_BY_SEQUENCER: u16 = 25;
+    pub const PENDING_VALIDATOR_KEY: u16 = 26;
+    pub const PENDING_KEY_COUNT: u16 = 27;
     pub const VALIDATOR_BID: u16 = 1;
     pub const SEQUENCER_REWARD: u16 = 2;
     pub const VALIDATOR: u16 = 3;

@@ -9,6 +9,7 @@ const PAYMENT: u16 = 19;
 const HEAP: u16 = 20;
 pub(super) const RESERVED: u8 = 3;
 pub(super) const PENDING_KEY: u8 = 5;
+pub(super) const CANCELLED: u8 = 6;
 #[derive(Clone, TreeHash, Encode, Decode)]
 pub(super) struct Record {
     pub id: Root,
@@ -32,19 +33,34 @@ struct Maturity {
 }
 impl NativeParent<'_> {
     pub(super) fn item<T: Decode + TreeHash>(&self, ns: u16, index: u64) -> Result<T> {
+        self.read_value(ns, &index.to_le_bytes())?
+            .context("missing native ledger item")
+    }
+    pub(super) fn read_value<T: Decode + TreeHash>(
+        &self,
+        ns: u16,
+        key: &[u8],
+    ) -> Result<Option<T>> {
         self.frontier
-            .read(path(self.network, ns, &index.to_le_bytes()), ns, |raw| {
+            .read(path(self.network, ns, key), ns, |raw| {
                 let v = T::from_ssz_bytes(raw).map_err(|_| "invalid native ledger SSZ")?;
                 let root = v.tree_hash_root().0;
                 Ok((v, root))
             })
-            .map_err(anyhow::Error::msg)?
-            .context("missing native ledger item")
+            .map_err(anyhow::Error::msg)
     }
     pub(super) fn store<T: Encode + TreeHash>(&mut self, ns: u16, index: u64, v: &T) -> Result<()> {
+        self.store_value(ns, &index.to_le_bytes(), v)
+    }
+    pub(super) fn store_value<T: Encode + TreeHash>(
+        &mut self,
+        ns: u16,
+        key: &[u8],
+        v: &T,
+    ) -> Result<()> {
         self.frontier
             .store(
-                path(self.network, ns, &index.to_le_bytes()),
+                path(self.network, ns, key),
                 ns,
                 v.tree_hash_root().0,
                 v.as_ssz_bytes(),

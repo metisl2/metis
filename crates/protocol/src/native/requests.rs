@@ -1,9 +1,9 @@
 //! Native consumption of the Hub prefix in enqueue order.
 use super::{
-    ledger::{PENDING_KEY, RESERVED, Record},
+    ledger::{CANCELLED, PENDING_KEY, RESERVED, Record},
     *,
 };
-use crate::hub::{HubRequest, kind};
+use crate::hub::{HubRequest, MAX_REQUEST_PREFIX, kind};
 
 use std::collections::BTreeSet;
 
@@ -11,11 +11,27 @@ use alloy_sol_types::SolValue;
 
 use crate::key_reveal::{
     KeyRevealCommitment, KeyRevealFaultLocator, KeyRevealFaultStage, KeyRevealOutcome,
-    KeyRevealSidecar,
+    KeyRevealSidecar, MAX_KEY_REVEALS_PER_CANDIDATE,
 };
 
 type ResolvedKeyReveals =
     std::result::Result<Vec<(HubRequest, crate::KeyRecord)>, KeyRevealFaultLocator>;
+
+const MAX_PENDING_KEY_REQUESTS: u64 = 16;
+const MAX_KEY_REVEAL_FEE_RESOLUTIONS: usize =
+    MAX_REQUEST_PREFIX + MAX_KEY_REVEALS_PER_CANDIDATE as usize;
+
+fn pending_index<'a>(request: &'a HubRequest, index: &'a [u8; 8]) -> Result<(u16, &'a [u8])> {
+    match request.kind {
+        kind::CREATE_SEQUENCER => Ok((
+            namespace::PENDING_CREATION_BY_APPLICANT,
+            request.applicant.as_slice(),
+        )),
+        kind::SET_SEQUENCER_KEY => Ok((namespace::PENDING_ROTATION_BY_SEQUENCER, index)),
+        kind::APPOINT_VALIDATOR => Ok((namespace::PENDING_VALIDATOR_KEY, &[])),
+        _ => anyhow::bail!("invalid pending key request kind"),
+    }
+}
 
 impl NativeParent<'_> {
     /// Parent authentication failures propagate separately from a witnessed candidate fault.
@@ -44,22 +60,9 @@ impl NativeParent<'_> {
                 return fault(KeyRevealFaultStage::Cursor);
             }
             previous = reveal.sequence;
-            let rec: Record = self.item(ledger::REQUEST, reveal.sequence)?;
-            if rec.status != PENDING_KEY {
+            let Some((_, request)) = self.pending_key_request(reveal.sequence)? else {
                 return fault(KeyRevealFaultStage::Status);
-            }
-            let encoded: [u8; crate::hub::ITEM_BYTES] =
-                self.item(namespace::PENDING_KEY, reveal.sequence)?;
-            let request = HubRequest::abi_decode_validate(&encoded)?;
-            ensure!(
-                request.sequence == reveal.sequence
-                    && request.instance.0 == self.network.0.0
-                    && matches!(
-                        request.kind,
-                        kind::APPOINT_VALIDATOR | kind::SET_SEQUENCER_KEY | kind::CREATE_SEQUENCER
-                    ),
-                "invalid authenticated pending request"
-            );
+            };
             if request.keyID.0 != reveal.key_id {
                 return fault(KeyRevealFaultStage::KeyId);
             }
@@ -110,6 +113,121 @@ impl NativeParent<'_> {
         Ok(Ok(resolved))
     }
 
+    fn pending_count(&self) -> Result<u64> {
+        let count = self
+            .read_value::<u64>(namespace::PENDING_KEY_COUNT, &[])?
+            .context("missing pending key request count")?;
+        ensure!(
+            count <= MAX_PENDING_KEY_REQUESTS,
+            "invalid pending key request count"
+        );
+        Ok(count)
+    }
+
+    fn pending_index_sequence(&self, ns: u16, key: &[u8]) -> Result<Option<u64>> {
+        let sequence = self.read_value::<u64>(ns, key)?;
+        ensure!(
+            sequence.is_none_or(|n| n != 0 && n <= self.config.consumed),
+            "invalid pending key index sequence"
+        );
+        Ok(sequence)
+    }
+
+    fn stage_key_request(&mut self, r: &HubRequest) -> Result<bool> {
+        let index = r.entity.to_le_bytes();
+        let (ns, key) = pending_index(r, &index)?;
+        if self.pending_index_sequence(ns, key)?.is_some() {
+            return Ok(false);
+        }
+        let count = self.pending_count()?;
+        if count == MAX_PENDING_KEY_REQUESTS {
+            return Ok(false);
+        }
+        let encoded: [u8; crate::hub::ITEM_BYTES] = r
+            .abi_encode()
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("invalid Hub item size"))?;
+        self.store(namespace::PENDING_KEY, r.sequence, &encoded)?;
+        self.store_value(ns, key, &r.sequence)?;
+        self.store_value(namespace::PENDING_KEY_COUNT, &[], &(count + 1))?;
+        Ok(true)
+    }
+
+    fn remove_pending_key(&mut self, r: &HubRequest) -> Result<()> {
+        let index = r.entity.to_le_bytes();
+        let (ns, key) = pending_index(r, &index)?;
+        ensure!(
+            self.pending_index_sequence(ns, key)? == Some(r.sequence),
+            "invalid pending key request index"
+        );
+        let count = self
+            .pending_count()?
+            .checked_sub(1)
+            .context("pending key request count underflow")?;
+        self.delete(namespace::PENDING_KEY, r.sequence)?;
+        self.frontier
+            .write(path(self.network, ns, key), ns, None)
+            .map_err(anyhow::Error::msg)?;
+        self.store_value(namespace::PENDING_KEY_COUNT, &[], &count)
+    }
+
+    fn pending_key_request(&self, sequence: u64) -> Result<Option<(Record, HubRequest)>> {
+        let rec: Record = self.item(ledger::REQUEST, sequence)?;
+        ensure!(
+            rec.sequence == sequence && (1..=CANCELLED).contains(&rec.status),
+            "invalid authenticated request record"
+        );
+        if rec.status != PENDING_KEY {
+            return Ok(None);
+        }
+        let encoded: [u8; crate::hub::ITEM_BYTES] = self.item(namespace::PENDING_KEY, sequence)?;
+        let r = HubRequest::abi_decode_validate(&encoded)?;
+        ensure!(
+            r.sequence == sequence
+                && r.instance.0 == self.network.0.0
+                && rec.kind == r.kind
+                && rec.applicant == r.applicant.into_array()
+                && rec.recipient == r.recipient.into_array()
+                && rec.entity == r.entity
+                && rec.amount == r.amount
+                && !r.keyID.is_zero()
+                && matches!(
+                    r.kind,
+                    kind::CREATE_SEQUENCER | kind::SET_SEQUENCER_KEY | kind::APPOINT_VALIDATOR
+                ),
+            "invalid authenticated pending request"
+        );
+        Ok(Some((rec, r)))
+    }
+
+    fn cancel_pending_key(
+        &mut self,
+        mut rec: Record,
+        r: HubRequest,
+        outcomes: &mut EndBlockResolution,
+    ) -> Result<()> {
+        self.remove_pending_key(&r)?;
+        rec.status = CANCELLED;
+        self.save_request(&rec)?;
+        outcomes.key_reveal_fees.push(KeyRevealFeeResolution {
+            sequence: r.sequence,
+            action: KeyRevealFeeAction::Refund,
+        });
+        if r.kind == kind::CREATE_SEQUENCER {
+            outcomes.deposits.push((r, false));
+        }
+        Ok(())
+    }
+
+    fn key_in_use(&self, key: Root, except: Option<usize>) -> bool {
+        self.config.validator.key_id == key
+            || self
+                .members
+                .iter()
+                .enumerate()
+                .any(|(i, m)| Some(i) != except && m.identity.key.key_id == key)
+    }
+
     pub(super) fn consume(
         &mut self,
         parents: &[Member],
@@ -118,13 +236,13 @@ impl NativeParent<'_> {
         hub: [u8; 20],
         requests: &[HubRequest],
         resolved: &[(HubRequest, crate::KeyRecord)],
-    ) -> Result<Vec<(HubRequest, bool)>> {
+    ) -> Result<EndBlockResolution> {
         let height = record.header.height;
         let time = record.open.execution_time;
         let minimum = self.config.minimum;
         let delay = self.config.delay;
         let mut transferred = BTreeSet::new();
-        let mut outcomes = Vec::new();
+        let mut outcomes = EndBlockResolution::default();
         for (r, key) in resolved
             .iter()
             .map(|(r, k)| (r, Some(k.clone())))
@@ -138,9 +256,8 @@ impl NativeParent<'_> {
                         && r.enqueued <= height,
                     "invalid Hub request sequence or domain"
                 );
-                self.config.consumed = r.sequence;
             } else {
-                self.delete(namespace::PENDING_KEY, r.sequence)?;
+                self.remove_pending_key(r)?;
             }
             let id = crate::hub::request_id(r.instance.0, hub, r.sequence);
             let mut rec = Record {
@@ -169,28 +286,43 @@ impl NativeParent<'_> {
                     && m.identity.owner == p.identity.owner
                     && !transferred.contains(&r.entity)
             });
+            let revealed = key.is_some();
             let key = key.or_else(|| {
                 (r.kind == kind::APPOINT_VALIDATOR && r.keyID.0 == self.config.validator.key_id)
                     .then(|| self.config.validator.clone())
             });
-            if key.is_none()
-                && matches!(
-                    r.kind,
-                    kind::APPOINT_VALIDATOR | kind::CREATE_SEQUENCER | kind::SET_SEQUENCER_KEY
-                )
-            {
+            let charged = matches!(
+                r.kind,
+                kind::APPOINT_VALIDATOR | kind::CREATE_SEQUENCER | kind::SET_SEQUENCER_KEY
+            );
+            if key.is_none() && charged {
                 ensure!(!r.keyID.is_zero(), "empty Hub key commitment");
-                if r.kind != kind::SET_SEQUENCER_KEY
-                    || owner && m.is_some_and(|m| !m.discipline.exiting)
-                {
-                    let encoded: [u8; crate::hub::ITEM_BYTES] = r
-                        .abi_encode()
-                        .try_into()
-                        .map_err(|_| anyhow::anyhow!("invalid Hub item size"))?;
-                    self.store(namespace::PENDING_KEY, r.sequence, &encoded)?;
+                let admissible = match r.kind {
+                    kind::CREATE_SEQUENCER => {
+                        self.members.len() < MAX_SEQUENCERS
+                            && !r.applicant.is_zero()
+                            && !r.recipient.is_zero()
+                            && !r.beneficiary.is_zero()
+                            && r.amount > 0
+                            && self.config.custody.bond.checked_add(r.amount).is_some()
+                    }
+                    kind::SET_SEQUENCER_KEY => owner && m.is_some_and(|m| !m.discipline.exiting),
+                    kind::APPOINT_VALIDATOR => !r.recipient.is_zero(),
+                    _ => unreachable!("charged Hub request kind"),
+                };
+                if admissible && !self.key_in_use(r.keyID.0, None) && self.stage_key_request(r)? {
                     rec.status = PENDING_KEY;
+                } else {
+                    outcomes.key_reveal_fees.push(KeyRevealFeeResolution {
+                        sequence: r.sequence,
+                        action: KeyRevealFeeAction::Refund,
+                    });
+                    if r.kind == kind::CREATE_SEQUENCER {
+                        outcomes.deposits.push((r.clone(), false));
+                    }
                 }
                 self.save_request(&rec)?;
+                self.config.consumed = r.sequence;
                 continue;
             }
             let accepted = match r.kind {
@@ -269,6 +401,11 @@ impl NativeParent<'_> {
                 kind::APPOINT_VALIDATOR => {
                     if !r.recipient.is_zero()
                         && let Some(key) = key.as_ref()
+                        && (!revealed
+                            || !self
+                                .members
+                                .iter()
+                                .any(|m| m.identity.key.key_id == key.key_id))
                     {
                         self.config.validator = key.clone();
                         self.config.beneficiary = rec.recipient;
@@ -280,13 +417,12 @@ impl NativeParent<'_> {
                 kind::CREATE_SEQUENCER => {
                     if self.members.len() < MAX_SEQUENCERS
                         && r.amount > 0
+                        && !r.applicant.is_zero()
+                        && !r.recipient.is_zero()
                         && !r.beneficiary.is_zero()
                         && self.config.custody.bond.checked_add(r.amount).is_some()
                         && let Some(key) = key.as_ref()
-                        && !self
-                            .members
-                            .iter()
-                            .any(|m| m.identity.key.key_id == key.key_id)
+                        && !self.key_in_use(key.key_id, None)
                     {
                         let mut m = Member {
                             discipline: Discipline::default(),
@@ -299,7 +435,7 @@ impl NativeParent<'_> {
                                 key: key.clone(),
                                 owner: rec.applicant,
                                 beneficiary: r.beneficiary.into_array(),
-                                permission: false,
+                                permission: true,
                                 creation: height,
                             },
                             nomination: Nomination::default(),
@@ -313,15 +449,37 @@ impl NativeParent<'_> {
                         false
                     }
                 }
+                kind::CANCEL_KEY_REQUEST => {
+                    r.validate_cancel()?;
+                    if let Some((record, target)) = self.pending_key_request(r.values[0])? {
+                        let authorized = match target.kind {
+                            kind::CREATE_SEQUENCER => {
+                                target.applicant == r.applicant || r.values[1] == 1
+                            }
+                            kind::SET_SEQUENCER_KEY => {
+                                target.applicant == r.applicant
+                                    || self.members.iter().enumerate().any(|(i, m)| {
+                                        i as u64 + 1 == target.entity
+                                            && m.identity.owner == rec.applicant
+                                    })
+                            }
+                            kind::APPOINT_VALIDATOR => r.values[1] == 1,
+                            _ => unreachable!("authenticated pending key request kind"),
+                        };
+                        if authorized {
+                            self.cancel_pending_key(record, target, &mut outcomes)?;
+                        }
+                        authorized
+                    } else {
+                        false
+                    }
+                }
                 _ => {
                     if let Some(k) = k.filter(|k| *k < self.members.len()) {
                         let new_key = if r.kind == kind::SET_SEQUENCER_KEY {
                             key.as_ref().filter(|key| {
-                                !self
-                                    .members
-                                    .iter()
-                                    .enumerate()
-                                    .any(|(i, m)| i != k && m.identity.key.key_id == key.key_id)
+                                self.members[k].identity.key.key_id != key.key_id
+                                    && !self.key_in_use(key.key_id, Some(k))
                             })
                         } else {
                             None
@@ -389,8 +547,35 @@ impl NativeParent<'_> {
                     }
                 }
             };
+            if accepted
+                && matches!(r.kind, kind::EXIT | kind::ACCEPT_OWNER)
+                && let Some(sequence) = self.pending_index_sequence(
+                    namespace::PENDING_ROTATION_BY_SEQUENCER,
+                    &r.entity.to_le_bytes(),
+                )?
+            {
+                let (record, target) = self
+                    .pending_key_request(sequence)?
+                    .context("pending rotation index has no pending request")?;
+                ensure!(
+                    target.kind == kind::SET_SEQUENCER_KEY && target.entity == r.entity,
+                    "invalid pending rotation index"
+                );
+                self.cancel_pending_key(record, target, &mut outcomes)?;
+            }
             if kind::funded(r.kind) {
-                outcomes.push((r.clone(), accepted));
+                outcomes.deposits.push((r.clone(), accepted));
+            }
+            if charged {
+                let action = if revealed {
+                    KeyRevealFeeAction::Settle
+                } else {
+                    KeyRevealFeeAction::Refund
+                };
+                outcomes.key_reveal_fees.push(KeyRevealFeeResolution {
+                    sequence: r.sequence,
+                    action,
+                });
             }
             if accepted {
                 if let Some(key) = key.as_ref() {
@@ -416,7 +601,14 @@ impl NativeParent<'_> {
                 rec.accepted_time = time;
             }
             self.save_request(&rec)?;
+            if !revealed {
+                self.config.consumed = r.sequence;
+            }
         }
+        ensure!(
+            outcomes.key_reveal_fees.len() <= MAX_KEY_REVEAL_FEE_RESOLUTIONS,
+            "too many key reveal fee resolutions"
+        );
         Ok(outcomes)
     }
     fn parameters(&mut self, family: u64, v: [u64; 5]) -> bool {

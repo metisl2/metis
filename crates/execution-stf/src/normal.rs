@@ -10,20 +10,24 @@ use alloy_eips::{
     eip4895::{GWEI_TO_WEI, Withdrawal},
     eip7685::Requests,
 };
-use alloy_primitives::{B256, Bytes, U256, keccak256};
+use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_rlp::decode_exact;
 use alloy_sol_types::{SolCall, sol};
 use revm::Database;
 use serde::{Deserialize, Serialize};
 sol! {
     function resolve(uint64 sequence,address applicant,address recipient,uint64 amount,bool accepted);
+    function setKeyRevealDAFee(uint256 fee);
+    function resolveKeyRevealFee(uint64 sequence, uint8 action) returns (uint256 daFee, uint256 tip);
 }
 
 use alloy_trie::{KECCAK_EMPTY, root::ordered_trie_root_encoded};
 use anyhow::{Context as _, Result, ensure};
 use eth_trie::Trie;
+use metis_protocol::native::{KeyRevealFeeAction, KeyRevealFeeResolution};
 use metis_protocol::normal::{Head, WitnessSections};
 use revm::context::BlockEnv;
+use std::collections::BTreeMap;
 
 /// Values supplied by the verified consensus transition for this execution slice.
 pub struct Context<'a> {
@@ -40,8 +44,10 @@ pub struct Context<'a> {
     /// Mirror installed at the previous NORMAL. The initial mirror is opened against Genesis.
     pub origin_storage_root: Option<B256>,
     pub withdrawals: &'a [Withdrawal],
-    /// CL decisions for funded requests, ordered as in the returned Hub prefix.
+    /// Bond dispositions in the order derived by the native transition.
     pub deposit_outcomes: &'a [(metis_protocol::hub::HubRequest, bool)],
+    /// Fee decisions in reveal order, followed by Hub consumption order.
+    pub key_reveal_fees: &'a [KeyRevealFeeResolution],
     pub key_reveal_bytes: &'a [u8],
 }
 
@@ -105,6 +111,7 @@ pub(super) fn execute_block(
         origin_storage_root,
         withdrawals,
         deposit_outcomes,
+        key_reveal_fees,
         key_reveal_bytes,
     } = context;
     ensure!(
@@ -176,9 +183,16 @@ pub(super) fn execute_block(
             && account.code_hash == profile.hub_hashes[from],
         "Hub predecessor release mismatch"
     );
+    let layout = |stage| {
+        U256::from_be_bytes(if stage == 2 {
+            keccak256(b"METIS_HUB_LAYOUT_KEY_REVEAL").0
+        } else {
+            keccak256(b"METIS_HUB_LAYOUT_BYTES_QUEUE").0
+        })
+    };
+    let old_layout = db.storage(hub, layout_slot)?;
     ensure!(
-        db.storage(hub, layout_slot)?
-            == U256::from_be_bytes(keccak256(b"METIS_HUB_LAYOUT_BYTES_QUEUE").0),
+        old_layout == layout(from),
         "Hub predecessor layout mismatch"
     );
     for release in from + 1..=target {
@@ -203,6 +217,20 @@ pub(super) fn execute_block(
         account.code_hash = hash;
         db.put(hub, account)
             .set_storage(release_slot, U256::from(from), U256::from(release));
+    }
+    let new_layout = layout(target);
+    if new_layout != old_layout {
+        db.access
+            .accounts
+            .entry(hub)
+            .or_default()
+            .storage
+            .storage
+            .entry(layout_slot)
+            .or_default()
+            .update(Default::default(), &old_layout, new_layout);
+        db.put(hub, account)
+            .set_storage(layout_slot, old_layout, new_layout);
     }
     let base_fee = h.base_fee_per_gas.context("missing base fee")?;
     let block = BlockEnv {
@@ -257,6 +285,32 @@ pub(super) fn execute_block(
             origin,
             data.into(),
         )?;
+    }
+    let escrow = profile.addresses["L2DepositEscrow"];
+    let fee_slot = U256::from(1u64);
+    db.access
+        .accounts
+        .entry(escrow)
+        .or_default()
+        .storage
+        .update_reads([fee_slot].into_iter());
+    ensure!(
+        db.account(escrow)?
+            .is_some_and(|account| account.code_hash == profile.deposit_escrow_hash),
+        "unapproved deposit escrow runtime"
+    );
+    let fee = metis_da_fees::key_reveal_fee(U256::from(da_price))
+        .context("key reveal DA fee overflow")?;
+    if db.storage(escrow, fee_slot)? != fee {
+        let (_, _, output) = system_call(
+            spec_id,
+            &mut db,
+            block.clone(),
+            chain_id,
+            escrow,
+            setKeyRevealDAFeeCall { fee }.abi_encode().into(),
+        )?;
+        ensure!(output.is_empty(), "unexpected key reveal fee setter output");
     }
     ensure!(h.excess_blob_gas == Some(0), "unsupported blob environment");
     let environment = BlockEnvironment {
@@ -319,7 +373,6 @@ pub(super) fn execute_block(
     let mut deposited = U256::ZERO;
     for (request, accepted) in deposit_outcomes {
         let accepted = *accepted;
-        let escrow = profile.addresses["L2DepositEscrow"];
         let call = resolveCall {
             sequence: request.sequence,
             applicant: request.applicant,
@@ -341,6 +394,32 @@ pub(super) fn execute_block(
                 escrow,
                 U256::from(request.amount) * U256::from(GWEI_TO_WEI),
                 false,
+            )?;
+        }
+    }
+    for resolution in key_reveal_fees {
+        let call = resolveKeyRevealFeeCall {
+            sequence: resolution.sequence,
+            action: resolution.action as u8,
+        };
+        let (_, _, raw) = system_call(
+            spec_id,
+            &mut db,
+            block.clone(),
+            chain_id,
+            escrow,
+            call.abi_encode().into(),
+        )?;
+        ensure!(raw.len() == 64, "invalid key reveal fee resolution output");
+        if resolution.action == KeyRevealFeeAction::Settle {
+            let values = resolveKeyRevealFeeCall::abi_decode_returns_validate(&raw)?;
+            distribute_key_reveal_fee(
+                &mut db,
+                escrow,
+                environment.da_vault,
+                h.beneficiary,
+                values.daFee,
+                values.tip,
             )?;
         }
     }
@@ -417,6 +496,113 @@ pub(super) fn execute_block(
         },
         origin_storage_root: origin_account.storage_root,
     })
+}
+
+fn distribute_key_reveal_fee(
+    db: &mut State,
+    escrow: Address,
+    vault: Address,
+    coinbase: Address,
+    da_fee: U256,
+    tip: U256,
+) -> Result<()> {
+    let gross = da_fee
+        .checked_add(tip)
+        .context("key reveal fee amount overflow")?;
+    db.access.accounts.entry(escrow).or_default();
+    let balance = db.account(escrow)?.unwrap_or_default().balance;
+    let after = balance
+        .checked_sub(gross)
+        .context("insufficient key reveal escrow backing")?;
+    let mut balances = BTreeMap::from([(escrow, (balance, after))]);
+    for (recipient, credit) in [(vault, da_fee), (coinbase, tip)] {
+        if credit.is_zero() {
+            continue;
+        }
+        db.access.accounts.entry(recipient).or_default();
+        let (_, after) = match balances.entry(recipient) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                let before = db.account(recipient)?.unwrap_or_default().balance;
+                e.insert((before, before))
+            }
+        };
+        *after = after
+            .checked_add(credit)
+            .context("key reveal fee recipient balance overflow")?;
+    }
+    for (address, (before, after)) in balances {
+        if after > before {
+            db.adjust_balance(address, after - before, true)?;
+        } else if before > after {
+            db.adjust_balance(address, before - after, false)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eth_trie::{EthTrie, MemoryDB};
+    use std::sync::Arc;
+
+    #[test]
+    fn fee_distribution_validates_gross_and_applies_net_balances() -> Result<()> {
+        let escrow = Address::with_last_byte(1);
+        let vault = Address::with_last_byte(2);
+        let coinbase = Address::with_last_byte(3);
+        let wei = |amount: u64| U256::from(amount);
+        let funded = |initial| -> Result<State> {
+            let mut trie = EthTrie::new(Arc::new(MemoryDB::new(false)));
+            let key = keccak256(escrow);
+            let account = alloy_trie::TrieAccount {
+                balance: wei(initial),
+                ..Default::default()
+            };
+            trie.insert(key.as_slice(), &alloy_rlp::encode(account))?;
+            let root = trie.root_hash()?;
+            let proof = trie
+                .get_proof(key.as_slice())?
+                .into_iter()
+                .map(Bytes::from)
+                .collect();
+            State::open(root, proof, vec![])
+        };
+        for (vault, coinbase, initial, expected) in [
+            (
+                vault,
+                coinbase,
+                50,
+                [(escrow, 38), (vault, 5), (coinbase, 7)],
+            ),
+            (vault, vault, 50, [(escrow, 38), (vault, 12), (coinbase, 0)]),
+            (vault, escrow, 50, [(escrow, 45), (vault, 5), (coinbase, 0)]),
+            (
+                escrow,
+                escrow,
+                50,
+                [(escrow, 50), (vault, 0), (coinbase, 0)],
+            ),
+        ] {
+            let mut db = funded(initial)?;
+            distribute_key_reveal_fee(&mut db, escrow, vault, coinbase, wei(5), wei(7))?;
+            for (addr, expected) in expected {
+                assert_eq!(db.account(addr)?.unwrap_or_default().balance, wei(expected));
+            }
+        }
+        let mut db = funded(11)?;
+        assert!(distribute_key_reveal_fee(&mut db, escrow, vault, escrow, wei(5), wei(7)).is_err());
+        assert_eq!(db.account(escrow)?.unwrap().balance, wei(11));
+        assert!(db.account(vault)?.is_none());
+        db.adjust_balance(coinbase, U256::MAX, true)?;
+        assert!(
+            distribute_key_reveal_fee(&mut db, escrow, vault, coinbase, wei(5), wei(1)).is_err()
+        );
+        assert_eq!(db.account(escrow)?.unwrap().balance, wei(11));
+        assert!(db.account(vault)?.is_none());
+        Ok(())
+    }
 }
 
 #[derive(alloy_rlp::RlpDecodable)]

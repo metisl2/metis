@@ -48,39 +48,12 @@ func (a Archive) Export(ctx context.Context, trust Trust, reg checkpoint.Registr
 		return nil, err
 	}
 	s.Header = record.Header
-	s.CaptureNative(native)
-	keys, err := s.RegisteredKeys()
-	if err != nil {
+	if err := s.CaptureNative(native); err != nil {
 		return nil, err
 	}
-	registered := make(map[protocol.Hash]bool, len(keys))
-	for _, key := range keys {
-		raw, err := a.History.PublicKey(key)
-		if err != nil {
-			return nil, err
-		}
-		s.PublicKeys = append(s.PublicKeys, PublicKeyOpening{key, raw})
-		registered[key.KeyID] = true
-	}
-	pending, err := s.PendingKeyIDs()
-	if err != nil {
+	if err := a.capturePublicKeys(s, h.H); err != nil {
 		return nil, err
 	}
-	profile, _ := a.Image.ProfilesAt(h.H + 1)
-	if protocol.SignaturePolicyFor(profile).Allows(protocol.MLDSA65Algorithm) {
-		for id := range pending {
-			if registered[id] {
-				continue
-			}
-			key := protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, KeyID: id}
-			if raw, err := a.History.PublicKey(key); err == nil {
-				s.PendingPublicKeys = append(s.PendingPublicKeys, PublicKeyOpening{key, raw})
-			}
-		}
-	}
-	slices.SortFunc(s.PendingPublicKeys, func(a, b PublicKeyOpening) int {
-		return bytes.Compare(a.Key.KeyID[:], b.Key.KeyID[:])
-	})
 	if err = a.CollectSources(&s.Base, h.H); err != nil {
 		return nil, err
 	}
@@ -105,6 +78,42 @@ func (a Archive) Export(ctx context.Context, trust Trust, reg checkpoint.Registr
 	}
 	s.Accounts, err = execution.ExportState(a.Execution, a.Trie, h.ExecutionRoot)
 	return s, err
+}
+
+func (a Archive) capturePublicKeys(s *Snapshot, height uint64) error {
+	keys, err := s.RegisteredKeys()
+	if err != nil {
+		return err
+	}
+	registered := make(map[protocol.Hash]bool, len(keys))
+	for _, key := range keys {
+		raw, err := a.History.PublicKey(key)
+		if err != nil {
+			return err
+		}
+		s.PublicKeys = append(s.PublicKeys, PublicKeyOpening{key, raw})
+		registered[key.KeyID] = true
+	}
+	pending, err := s.PendingKeyIDs()
+	if err != nil {
+		return err
+	}
+	profile, _ := a.Image.ProfilesAt(height + 1)
+	if protocol.SignaturePolicyFor(profile).Allows(protocol.MLDSA65Algorithm) {
+		for id := range pending {
+			if registered[id] {
+				continue
+			}
+			key := protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, KeyID: id}
+			if raw, err := a.History.PublicKey(key); err == nil {
+				s.PendingPublicKeys = append(s.PendingPublicKeys, PublicKeyOpening{key, raw})
+			}
+		}
+	}
+	slices.SortFunc(s.PendingPublicKeys, func(a, b PublicKeyOpening) int {
+		return bytes.Compare(a.Key.KeyID[:], b.Key.KeyID[:])
+	})
+	return nil
 }
 
 type Archive struct {

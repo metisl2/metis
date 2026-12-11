@@ -44,6 +44,7 @@ type InstalledView interface {
 	InstalledRecord(uint64) ([]byte, error)
 	VaultFlows(*types.Header) (*execution.VaultFlows, error)
 	DAFeeConfig(uint64) (*protocol.DAFeeConfig, error)
+	NextDAQuote(uint64) (*protocol.DAQuote, error)
 	PublishedAnchorAt(uint64, common.Hash) (*protocol.SourcePublication, error)
 	LedgerStateAt(context.Context, uint64) (protocol.Head, state.BidState, error)
 	NativeStateAt(uint64) (protocol.Head, state.BidState, error)

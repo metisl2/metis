@@ -179,7 +179,16 @@ func (n *Node) storeNative(s state.BidState) error {
 	if err != nil {
 		return err
 	}
-	proof, err := s.SnapshotProof(nil)
+	// The role RPC needs the authenticated rotation index even after pruning
+	// the transition witnesses used to reconstruct the full ledger.
+	roles := s
+	roles.Tree.Track()
+	for index := range roles.Members {
+		if _, err := roles.PendingRotationBySequencer(index); err != nil {
+			return err
+		}
+	}
+	proof, err := s.SnapshotProof(&roles)
 	if err != nil {
 		return err
 	}

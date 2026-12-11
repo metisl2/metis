@@ -64,30 +64,36 @@ func (n *View) OpenExecutionPublication(block *types.Header) (*protocol.SourcePu
 	return &protocol.SourcePublication{AnchorRoot: root, BeaconRoot: anchor.BeaconRoot, BeaconSlot: anchor.BeaconSlot, ExecutionNumber: anchor.Origin.BlockNumber, ExecutionHash: anchor.Origin.BlockHash, StateRoot: anchor.Origin.StateRoot, ExecutionTime: anchor.Origin.Timestamp, ForkVersion: anchor.ForkVersion, BaseFee: base.ToBig(), BlobBaseFee: blob.ToBig()}, raw, nil
 }
 
-// DAFeeConfig returns the next candidate's quote at the specified installed parent.
-func (n *View) DAFeeConfig(height uint64) (*protocol.DAFeeConfig, error) {
+// NextDAQuote derives the next candidate's quote using only the installed parent.
+func (n *View) NextDAQuote(height uint64) (*protocol.DAQuote, error) {
 	source, err := n.installedPublication(height)
 	if err != nil || source == nil {
 		return nil, err
 	}
-	next, err := n.quoteAfter(source)
+	quote, err := n.quoteAfter(source)
 	if err != nil {
 		return nil, err
 	}
-	result := &protocol.DAFeeConfig{DAQuote: next, SourceLagSeconds: source.Head.Time - min(source.Head.Time, source.ExecutionTime)}
+	return &quote, nil
+}
+
+// DAFeeConfig returns the next candidate's quote and any charge at the installed height.
+func (n *View) DAFeeConfig(height uint64) (*protocol.DAFeeConfig, error) {
+	next, err := n.NextDAQuote(height)
+	if err != nil || next == nil {
+		return nil, err
+	}
+	source := &next.Source
+	result := &protocol.DAFeeConfig{DAQuote: *next, SourceLagSeconds: source.Head.Time - min(source.Head.Time, source.ExecutionTime)}
 	// CL-only heights inherit the last execution header and incur no charge.
 	// The slot binds that distinction even at the first retained CL height.
 	header := n.GetHeader(source.Head.ExecutionHash, source.Head.E)
 	if header.SlotNumber != nil && *header.SlotNumber == height && height > 0 {
-		parent, err := n.installedPublication(height - 1)
+		charged, err := n.NextDAQuote(height - 1)
 		if err != nil {
 			return nil, err
 		}
-		charged, err := n.quoteAfter(parent)
-		if err != nil {
-			return nil, err
-		}
-		result.Charged = &charged
+		result.Charged = charged
 	}
 	return result, nil
 }

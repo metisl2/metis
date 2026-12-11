@@ -39,26 +39,66 @@ With Docker running, `make test-go` starts an isolated Rustack container for the
 
 Each core member sets `Algorithm` to `1` and reads its ML-DSA-65 public key from `PublicKey` in `operator.json`. Encode the 1,952-byte key as 0x-prefixed hex. For a local key, set `KeyFile` to the Metis Keystore V1 file and `PasswordFile` to its password file. Relative paths resolve against the member directory. Set `Coinbase` to the execution address used in new bids. For AWS KMS, use `KMSKeyARN` with an immutable `ML_DSA_65` key ARN in place of the two file fields. The node uses the AWS SDK credential chain and compares the backend public key with the configured value before opening the journal. An unresolved KMS signing response stops operator signing. Preserve the journal for recovery.
 
-Devnet initialization creates `operator.key` and `operator.password` for each fixture operator. The fixture keys are public development inputs. Existing member configurations are preserved on restart. Use a new devnet directory for V1 fixtures if the old directory contains pre-V1 key files.
+Devnet initialization creates `operator.key` and `operator.password` for each fixture operator. The fixture keys are public development inputs. Existing member configurations are preserved on restart. Start a new devnet directory for the KeyReveal fee Profile so both chains initialize the new escrow and pending-request state at Genesis.
 
-For a rotation, generate the encrypted successor key and read its consensus KeyID using the network instance from the approved manifest. Submit its consensus KeyID through the role owner's EVM account. The example rotates an existing Sequencer. Set the shell variables to your network instance, contract address, role index, RPC endpoints, password file, and funded Foundry account.
+For a rotation, generate the encrypted successor key and read its consensus KeyID using the network instance from the approved manifest. The request must pay the quoted DA fee and the chosen tip in Wei. `metis_getKeyRevealQuote` returns the parent BlockID, next consensus height, Profiles, DA gas price and fee. Refresh the quote if the installed parent changes. Set the shell variables for your network instance, Hub and Escrow addresses, role index, RPC endpoints, password file, and funded Foundry account.
 
 ```sh
 make metis-key-build
 build/metis-key generate --algorithm ml-dsa-65 --key-file successor.key --password-file "$password_file"
 build/metis-key native public --instance "$instance" --key-file successor.key --password-file "$password_file" > successor.json
-cast send --rpc-url "$execution_rpc" --account "$owner_account" "$hub" 'setSequencerKey(uint64,bytes32)' "$index" "$(jq -r .KeyID successor.json)"
+key_id=$(jq -er .KeyID successor.json)
+tip_wei=37
+quote=$(build/metis-node key-reveal quote --rpc "$execution_rpc")
+fee_wei=$(printf '%s\n' "$quote" | jq -er .keyRevealDAFeeWei)
+payment_wei=$(node -p 'String(BigInt(process.argv[1]) + BigInt(process.argv[2]))' "$fee_wei" "$tip_wei")
+receipt=$(cast send --json --rpc-url "$execution_rpc" --account "$owner_account" --gas-limit 2000000 --value "$payment_wei" "$hub" 'setSequencerKey(uint64,bytes32,uint256)' "$index" "$key_id" "$tip_wei")
 ```
 
-Read the queued sequence from the transaction receipt. Once a NORMAL height consumes it, check that the pending KeyID matches the generated value. Set `reveal_rpc` to a Full, Archive or Sequencer endpoint. Use the decimal sequence for the offline CLI and the hex quantity for JSON-RPC.
+The Escrow getter and `eth_estimateGas` use the installed execution state. A transaction paying the next NORMAL quote may therefore revert during standard gas estimation when the fee changes. The commands here set the gas limit explicitly. To estimate against the next NORMAL state, use `metis_estimateTransactionFees` with the sender and encoded transaction. A mined revert after a price change leaves the request unqueued and the authorization unused. Quote again and submit a fresh transaction.
+
+Read the queued sequence from the Escrow's `KeyRevealFeeLocked` log. Once a NORMAL height consumes the request, check that the pending KeyID matches the generated value. Set `reveal_rpc` to a Full, Archive or Sequencer endpoint. Use the decimal sequence for the offline CLI and the hex quantity for JSON-RPC.
 
 ```sh
-cast rpc --rpc-url "$reveal_rpc" metis_getRequest "$(cast to-hex "$sequence")" | jq -e --arg id "$(jq -r .KeyID successor.json)" '.pendingKeyId == $id'
+fee_locked_topic=$(cast keccak 'KeyRevealFeeLocked(uint64,address,address,uint256,uint256)')
+sequence_word=$(printf '%s\n' "$receipt" | jq -er --arg escrow "$escrow" --arg topic "$fee_locked_topic" '.logs[] | select((.address | ascii_downcase) == ($escrow | ascii_downcase) and .topics[0] == $topic) | .topics[1]')
+sequence=$(cast to-dec "$sequence_word")
+sequence_hex=$(cast to-hex "$sequence")
+cast rpc --rpc-url "$reveal_rpc" metis_getRequest "$sequence_hex" | jq -e --arg id "$key_id" '.pendingKeyId == $id and .keyRevealFee.status == "0x1"'
 sidecar=$(build/metis-key native reveal --instance "$instance" --key-file successor.key --password-file "$password_file" --sequence "$sequence" --hub "$hub")
 cast rpc --rpc-url "$reveal_rpc" metis_submitKeyPreimage "$sidecar"
 ```
 
-A successful RPC response means the receiving node verified the SSZ Sidecar and persisted its public key. Connected nodes announce its KeyID and exact PoP commitment and fetch missing Sidecars through the configured peers and Gateways. A request stays `PendingKey` until its reveal is included in a NORMAL result. Check the installed request and role at a subsequent height. Correct any rejected submission and resend it. Resubmit if every node holding the reveal loses its in-memory queue before inclusion. Funded creation and Validator appointment use the same reveal command after their respective EVM requests. [Two-stage key activation](../design/protocol/governance.md#two-stage-key-activation)
+A successful RPC response means the receiving node verified the SSZ Sidecar and persisted its public key. Connected nodes announce its KeyID and exact PoP commitment and fetch missing Sidecars through the configured peers and Gateways. A request stays `PendingKey` until its reveal is included in a NORMAL result or it is cancelled. Check the installed request and role at a subsequent height. Correct and resend any rejected Sidecar submission. Resubmit if every node holding the reveal loses its in-memory queue before inclusion. Funded creation and Validator appointment use the same reveal command after their respective EVM requests. All three request types share 16 `PendingKey` slots. The Hub holds up to 128 requests awaiting export. At that limit, transactions that enqueue requests revert until a NORMAL exports the next prefix. A request rejected at capacity has a refundable fee and, for funded creation, a refundable bond. [Two-stage key activation](../design/protocol/governance.md#two-stage-key-activation)
+
+For funded creation, the Hub Owner grants the intended applicant a one-time authorization. The applicant pays the whole-Gwei bond plus the quoted fee and chosen Wei tip. Set `applicant_account` to the applicant's funded Foundry account and supply the refund and reward beneficiary addresses.
+
+```sh
+cast send --rpc-url "$execution_rpc" --account "$hub_owner_account" "$hub" 'authorizeSequencerCreation(address)' "$applicant"
+cast rpc --rpc-url "$execution_rpc" metis_getKeyRevealAdmission "$applicant" | jq -e '.creationAuthorized'
+quote=$(build/metis-node key-reveal quote --rpc "$execution_rpc")
+fee_wei=$(printf '%s\n' "$quote" | jq -er .keyRevealDAFeeWei)
+payment_wei=$(node -p 'String(BigInt(process.argv[1]) + BigInt(process.argv[2]))' "$fee_wei" "$tip_wei")
+creation_value=$(node -p 'String(BigInt(process.argv[1]) + BigInt(process.argv[2]) * 1000000000n)' "$payment_wei" "$bond_gwei")
+cast send --rpc-url "$execution_rpc" --account "$applicant_account" --gas-limit 2000000 --value "$creation_value" "$escrow" 'createSequencer(address,address,bytes32,uint64,uint256)' "$refund" "$beneficiary" "$key_id" "$bond_gwei" "$tip_wei"
+```
+
+For Validator appointment, the Hub Owner submits `appointValidator(address,bytes32,uint256)` to the Hub with the beneficiary, KeyID and tip. Use the freshly calculated `payment_wei`. For pending requests, the commands below show how to add a tip, request cancellation, read the fee record and claim a refund. Only an authorized actor can cancel. Anyone can add a tip or claim a `Refundable` fee on behalf of its fixed recipient. For a rejected or cancelled creation, claim a refundable bond separately with `claimRefund(uint64)`.
+
+```sh
+cast send --rpc-url "$execution_rpc" --account "$payer_account" --value "$extra_tip_wei" "$escrow" 'increaseKeyRevealTip(uint64)' "$sequence"
+cast send --rpc-url "$execution_rpc" --account "$cancelling_account" "$hub" 'cancelKeyRequest(uint64)' "$sequence"
+cast rpc --rpc-url "$reveal_rpc" metis_getKeyRevealFee "$sequence_hex"
+```
+
+After a NORMAL consumes the cancellation, query the target sequence for `Cancelled` (`0x6`) and a `Refundable` fee before claiming. Fee status `0x1` is Pending, `0x2` is Settled, `0x3` is Refundable and `0x4` is Refunded.
+
+```sh
+cast rpc --rpc-url "$reveal_rpc" metis_getRequest "$sequence_hex" | jq -e '.Status == "0x6" and .keyRevealFee.status == "0x3"'
+cast send --rpc-url "$execution_rpc" --account "$payer_account" "$escrow" 'claimKeyRevealFeeRefund(uint64)' "$sequence"
+```
+
+Fee and request queries report the CommonHead used for their state reads. The TypeScript SDK exports `getKeyRevealQuote`, `getKeyRevealFee`, `getKeyRequestStatus`, `getKeyRevealAdmission`, `getPendingSequencerRotation` and transaction builders from `@metisl2/sdk/key-reveal`. Pass an explicit consensus height to the state readers to compare results at one installed height.
 
 Once the installed state binds the successor, resolve any outstanding signing duties and stop the outgoing member. Set `Algorithm`, `PublicKey` and the key source in `operator.json` to the successor values. For a new key, create the journal directory with `mkdir -m 700 "$member_dir/signer-successor"`, where `member_dir` is the node data directory, and set `"SignerJournal":"signer-successor"`. If the successor key was used previously, select its original journal. Restart with the same node data directory and keep the outgoing journal, which defaults to `signer`. Keep the selected journal path for future restarts with the same key. A journal already bound to a different key or network rejects startup. [Signing node recovery](full-and-archive.md#restarting-a-retired-signer)
 

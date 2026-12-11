@@ -30,6 +30,10 @@
     {"id":20,"name":"MaturityHeapNode","identity":["position:u64"],"value":["matureAt:u64","requestSequence:u64"]},
     {"id":21,"name":"L2OutboxCheckpoint","identity":[],"value":["sourceDomain:bytes32","root:bytes32","globalCount:u64"],"absentUntil":"first enabled Outbox checkpoint"},
     {"id":22,"name":"KeyRecord","identity":["keyID:bytes32"],"value":["algorithm:u16","keyID:Bytes32"]},
-    {"id":23,"name":"PendingKeyRequest","identity":["sequence:u64"],"value":"bytes512","encoding":"canonical ABI Hub request"}
+    {"id":23,"name":"PendingKeyRequest","identity":["sequence:u64"],"value":"bytes512","encoding":"canonical ABI Hub request"},
+    {"id":24,"name":"PendingCreationByApplicant","identity":["applicant:bytes20"],"value":"u64","absentUntil":"pending creation"},
+    {"id":25,"name":"PendingRotationBySequencer","identity":["index:u64"],"value":"u64","absentUntil":"pending rotation"},
+    {"id":26,"name":"PendingValidatorKey","identity":[],"value":"u64","absentUntil":"pending appointment"},
+    {"id":27,"name":"PendingKeyCount","identity":[],"value":"u64","genesisValue":0}
   ]
 }

@@ -45,6 +45,7 @@ const (
 	NominateOwner
 	AcceptOwner
 	RestoreSequencer
+	CancelKeyRequest
 )
 
 type HubRequest struct {
@@ -66,7 +67,7 @@ func (r HubRequest) ID(hub common.Address) common.Hash {
 	return crypto.Keccak256Hash(domain[:], r.Instance[:], hub[:], sequence[:])
 }
 
-var RequestSchema = func() (schema [32]byte) { copy(schema[:], "METIS_REQUEST_CURRENT"); return }()
+var RequestSchema = func() (schema [32]byte) { copy(schema[:], "METIS_REQUEST_KEY_REVEAL"); return }()
 
 var InitialRequestSchema = func() (schema [32]byte) { copy(schema[:], "METIS_REQUEST_INITIAL"); return }()
 var prefixArgs = abi.Arguments{{Type: abiType("bytes[]", nil)}}
@@ -118,6 +119,17 @@ func (r HubRequest) KeyRequest() bool {
 	return r.Kind == CreateSequencer || r.Kind == SetSequencerKey || r.Kind == AppointValidator
 }
 
+// ValidateCancel authenticates which fields the current Hub schema may export
+// for cancellation. Values[1] is set by the Hub from its owner at enqueue.
+func (r HubRequest) ValidateCancel() error {
+	if r.Schema != RequestSchema || r.Applicant == (common.Address{}) || r.Entity != 0 ||
+		r.Recipient != (common.Address{}) || r.GweiAmount != 0 || r.Beneficiary != (common.Address{}) || r.KeyID != ([32]byte{}) ||
+		r.Values[0] == 0 || r.Values[0] >= r.Sequence || r.Values[1] > 1 || r.Values[2] != 0 || r.Values[3] != 0 || r.Values[4] != 0 {
+		return errors.New("noncanonical key request cancellation")
+	}
+	return nil
+}
+
 type DepositResolution struct {
 	Request  HubRequest
 	Accepted bool
@@ -149,11 +161,14 @@ func decodeHubItem(item []byte, currentSchemaFrom uint64) (HubRequest, error) {
 	}
 	r := abi.ConvertType(fields[0], new(HubRequest)).(*HubRequest)
 	canonical, err := requestArgs.Pack(*r)
-	if err != nil || !bytes.Equal(canonical, item) || (initial && r.Schema != InitialRequestSchema || !initial && r.Schema != RequestSchema) || r.Kind > RestoreSequencer {
+	if err != nil || !bytes.Equal(canonical, item) || (initial && r.Schema != InitialRequestSchema || !initial && r.Schema != RequestSchema) || r.Kind > CancelKeyRequest {
 		return HubRequest{}, errors.New("unsupported or noncanonical Hub request")
 	}
 	if initial != (r.EnqueuedHeight < currentSchemaFrom) {
 		return HubRequest{}, errors.New("request Schema differs from enqueue profile")
+	}
+	if r.Kind == CancelKeyRequest {
+		return *r, r.ValidateCancel()
 	}
 	return *r, nil
 }

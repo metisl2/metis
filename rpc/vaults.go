@@ -9,12 +9,21 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/crypto"
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/abimethod"
 	"github.com/metisl2/metis/protocol"
+)
+
+var (
+	ownerMethod        = abimethod.New("owner()")
+	pendingOwnerMethod = abimethod.New("pendingOwner()")
+	executorMethod     = abimethod.New("executor()")
+	allocatedMethod    = abimethod.New("allocated()")
+	exportedMethod     = abimethod.New("exported()")
+	latestOriginMethod = abimethod.New("latest()")
 )
 
 type FeeVaults struct {
@@ -82,9 +91,9 @@ func (a *nativeAPI) GetFeeVaults(ctx context.Context, ref *gethrpc.BlockNumberOr
 	result.Accepted = result.Finalized || (view.Accepted != nil && height <= view.Accepted.H && view.Accepted.H <= result.CommonHead.H)
 	for _, field := range []struct {
 		contract common.Address
-		method   string
+		method   abimethod.Method
 		address  *common.Address
-	}{{registry, "owner()", &result.Owner}, {registry, "pendingOwner()", &result.PendingOwner}, {treasury, "owner()", &result.TreasuryOwner}, {treasury, "pendingOwner()", &result.TreasuryPendingOwner}} {
+	}{{registry, ownerMethod, &result.Owner}, {registry, pendingOwnerMethod, &result.PendingOwner}, {treasury, ownerMethod, &result.TreasuryOwner}, {treasury, pendingOwnerMethod, &result.TreasuryPendingOwner}} {
 		word, err := registryWord(ctx, chain, h, db, field.contract, field.method)
 		if err != nil {
 			return nil, err
@@ -98,13 +107,13 @@ func (a *nativeAPI) GetFeeVaults(ctx context.Context, ref *gethrpc.BlockNumberOr
 	return &result, err
 }
 
-func registryWord(ctx context.Context, chain execution.Chain, h *types.Header, db *state.StateDB, address common.Address, method string) (common.Hash, error) {
+func registryWord(ctx context.Context, chain execution.Chain, h *types.Header, db *state.StateDB, address common.Address, method abimethod.Method) (common.Hash, error) {
 	value, err := readContract(ctx, chain, h, db, address, method)
 	if err != nil {
 		return common.Hash{}, err
 	}
 	if len(value) != common.HashLength {
-		return common.Hash{}, errors.New("invalid registry result for " + method)
+		return common.Hash{}, errors.New("invalid registry result for " + method.Signature)
 	}
 	return common.BytesToHash(value), nil
 }
@@ -125,10 +134,10 @@ func (a *nativeAPI) GetExecutor(ctx context.Context, ref *gethrpc.BlockNumberOrH
 	}
 	result := Executor{BlockHash: h.Hash(), Registry: genesis.ExecutorRegistryAddress()}
 	for _, field := range []struct {
-		method string
+		method abimethod.Method
 		dst    *common.Address
 	}{
-		{"owner()", &result.Owner}, {"pendingOwner()", &result.PendingOwner}, {"executor()", &result.Executor},
+		{ownerMethod, &result.Owner}, {pendingOwnerMethod, &result.PendingOwner}, {executorMethod, &result.Executor},
 	} {
 		word, err := registryWord(ctx, chain, h, db, result.Registry, field.method)
 		if err != nil {
@@ -160,9 +169,9 @@ func (a *nativeAPI) GetRequestQueue(ctx context.Context, height *hexutil.Uint64)
 	}
 	result := RequestQueue{Head: head, Hub: genesis.RequestHubAddress(), Consumed: hexutil.Uint64(native.ConsumedSequence)}
 	for _, field := range []struct {
-		method string
+		method abimethod.Method
 		dst    *hexutil.Uint64
-	}{{"allocated()", &result.Allocated}, {"exported()", &result.Exported}} {
+	}{{allocatedMethod, &result.Allocated}, {exportedMethod, &result.Exported}} {
 		word, err := registryWord(ctx, chain, h, db, result.Hub, field.method)
 		if err != nil {
 			return nil, err
@@ -170,9 +179,9 @@ func (a *nativeAPI) GetRequestQueue(ctx context.Context, height *hexutil.Uint64)
 		*field.dst = hexutil.Uint64(word.Big().Uint64())
 	}
 	for _, field := range []struct {
-		method string
+		method abimethod.Method
 		dst    *common.Address
-	}{{"owner()", &result.Owner}, {"pendingOwner()", &result.PendingOwner}} {
+	}{{ownerMethod, &result.Owner}, {pendingOwnerMethod, &result.PendingOwner}} {
 		word, err := registryWord(ctx, chain, h, db, result.Hub, field.method)
 		if err != nil {
 			return nil, err
@@ -182,8 +191,8 @@ func (a *nativeAPI) GetRequestQueue(ctx context.Context, height *hexutil.Uint64)
 	return &result, nil
 }
 
-func readContract(ctx context.Context, chain execution.Chain, h *types.Header, db *state.StateDB, address common.Address, method string) ([]byte, error) {
-	data := hexutil.Bytes(crypto.Keccak256([]byte(method))[:4])
+func readContract(ctx context.Context, chain execution.Chain, h *types.Header, db *state.StateDB, address common.Address, method abimethod.Method) ([]byte, error) {
+	data := hexutil.Bytes(method.ID[:])
 	args := callArgs{To: &address, Input: &data}
 	msg, err := args.message(h, chain.Config().ChainID)
 	if err != nil {
@@ -222,7 +231,7 @@ func (a *nativeAPI) GetAppliedOrigin(ctx context.Context, height *hexutil.Uint64
 	if err != nil {
 		return nil, err
 	}
-	data, err := readContract(ctx, chain, header, db, genesis.OriginAddress(), "latest()")
+	data, err := readContract(ctx, chain, header, db, genesis.OriginAddress(), latestOriginMethod)
 	if err != nil {
 		return nil, err
 	}

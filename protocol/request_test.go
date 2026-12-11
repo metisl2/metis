@@ -31,6 +31,11 @@ func TestHubPrefixVectors(t *testing.T) {
 	var rows []struct {
 		Name, Error string
 		Data        hexutil.Bytes
+		Request     struct {
+			Sequence, Amount uint64
+			Kind             RequestKind
+			Values           [5]uint64
+		}
 	}
 	if err = json.NewDecoder(z).Decode(&rows); err != nil {
 		t.Fatal(err)
@@ -44,8 +49,9 @@ func TestHubPrefixVectors(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || len(got) != 1 || got[0].Sequence != 1 || got[0].Kind != TopUp || got[0].GweiAmount != 100 {
-				t.Fatal("valid top-up", err)
+			if err != nil || len(got) != 1 || got[0].Sequence != row.Request.Sequence || got[0].Kind != row.Request.Kind ||
+				got[0].GweiAmount != row.Request.Amount || got[0].Values != row.Request.Values {
+				t.Fatalf("decoded %+v, want %+v: %v", got, row.Request, err)
 			}
 		})
 	}

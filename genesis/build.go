@@ -25,6 +25,7 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/metisl2/metis/execution"
+	"github.com/metisl2/metis/internal/abimethod"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
@@ -184,7 +185,7 @@ func (i *Image) loadExecution(directory, artifacts, packageDir string, installed
 	if err != nil {
 		return nil, err
 	}
-	i.Execution, err = executionGenesis(m, i.origin, artifacts)
+	i.Execution, err = executionGenesis(m, i.origin, i.anchor, artifacts)
 	if err != nil {
 		return nil, err
 	}
@@ -341,7 +342,7 @@ func (i *Image) restoreNativeTree(tree *state.Tree) error {
 		if r.Namespace <= uint16(state.SequencerRewardClaimable) {
 			continue
 		}
-		if r.Namespace == state.KeyRecordNamespace || r.Namespace == state.RequestRecordNamespace || r.Namespace == state.PaymentItemNamespace || r.Namespace == state.HeapNodeNamespace {
+		if r.Namespace == state.KeyRecordNamespace || r.Namespace == state.RequestRecordNamespace || r.Namespace == state.PaymentItemNamespace || r.Namespace == state.HeapNodeNamespace || r.Namespace == state.PendingKeyCountNamespace {
 			if _, err := tree.PutLedgerValue(r.Namespace, r.Key, protocol.Hash(r.ValueRoot), r.Value); err != nil {
 				return err
 			}
@@ -358,7 +359,7 @@ func (i *Image) restoreNativeTree(tree *state.Tree) error {
 func (i *Image) FrozenExecution() execution.NormalContext {
 	a := systemAddresses
 	fees := execution.Fees{Treasury: a.L2Treasury, DAVault: a.L2DAFeeVault, Price: uint256.NewInt(i.manifest.DA.Price(i.anchor.BaseFee, i.anchor.BlobFee))}
-	frozen := execution.NormalContext{ExecutionGenesis: i.Execution.Number, Forks: i.forks, Fees: fees, Hub: a.L2RequestHub, Escrow: a.L2DepositEscrow, Origin: a.L1Origin, OriginStorageRoot: i.originStorageRoot}
+	frozen := execution.NormalContext{ExecutionGenesis: i.Execution.Number, Forks: i.forks, Fees: fees, Hub: a.L2RequestHub, Escrow: a.L2DepositEscrow, EscrowCodeHash: development.DepositEscrowCodeHash, Origin: a.L1Origin, OriginStorageRoot: i.originStorageRoot}
 	if b := i.manifest.GenericBridge; b != nil {
 		frozen.Outbox = a.L2Outbox
 		// Build has validated both IDs and executed the matching constructor.
@@ -696,9 +697,46 @@ func (i *Image) verifyAlloc(db *evmstate.StateDB, ledger custody) error {
 	return nil
 }
 
+var (
+	originCapacityMethod         = abimethod.New("CAPACITY()")
+	latestOriginMethod           = abimethod.New("latest()")
+	getOriginMethod              = abimethod.New("getOrigin(bytes32)")
+	originRecordCountMethod      = abimethod.New("recordCount()")
+	originLatestSequenceMethod   = abimethod.New("latestSequence()")
+	ownerMethod                  = abimethod.New("owner()")
+	instanceMethod               = abimethod.New("instance()")
+	appliedReleaseMethod         = abimethod.New("appliedRelease()")
+	releaseMethod                = abimethod.New("release()")
+	layoutIDMethod               = abimethod.New("layoutID()")
+	requestSchemaMethod          = abimethod.New("requestSchema()")
+	allocatedMethod              = abimethod.New("allocated()")
+	exportedMethod               = abimethod.New("exported()")
+	keyRevealDAFeeMethod         = abimethod.New("keyRevealDAFee()")
+	escrowLiabilityMethod        = abimethod.New("escrowLiability()")
+	availableBalanceMethod       = abimethod.New("availableBalance()")
+	pendingOwnerMethod           = abimethod.New("pendingOwner()")
+	executorMethod               = abimethod.New("executor()")
+	totalSupplyMethod            = abimethod.New("totalSupply()")
+	genesisExecutionHeightMethod = abimethod.New("genesisExecutionHeight()")
+	sourceDomainMethod           = abimethod.New("sourceDomain()")
+	baseFeeMethod                = abimethod.New("baseFee()")
+	maxTargetGasMethod           = abimethod.New("maxTargetGas()")
+	maxDataBytesMethod           = abimethod.New("maxDataBytes()")
+	epochCapacityMethod          = abimethod.New("epochCapacity()")
+	metisTokenMethod             = abimethod.New("metisToken()")
+	sourceMethod                 = abimethod.New("source()")
+	dispatcherMethod             = abimethod.New("dispatcher()")
+	sendEnabledMethod            = abimethod.New("sendEnabled()")
+	executionCheckpointMethod    = abimethod.New("executionCheckpoint()")
+	receivePreparedMethod        = abimethod.New("receivePrepared(bytes32)")
+	totalEarnedETHWeiMethod      = abimethod.New("totalEarnedETHWei()")
+	totalClaimedETHWeiMethod     = abimethod.New("totalClaimedETHWei()")
+	disabledError                = abimethod.New("Disabled()")
+)
+
 type genesisGetter struct {
 	addr       common.Address
-	method     string
+	method     abimethod.Method
 	args, want []byte
 }
 
@@ -719,34 +757,45 @@ func (i *Image) checkContracts(cfg *runtime.Config) error {
 	if stage != execution.FinalHubRelease {
 		schema = protocol.InitialRequestSchema
 	}
+	hubLayout := execution.HubLayoutAt(stage)
+	fee, err := execution.KeyRevealFee(uint256.NewInt(m.DA.Price(i.anchor.BaseFee, i.anchor.BlobFee)))
+	if err != nil {
+		return err
+	}
+	feeWord := fee.Bytes32()
+	if cfg.State.GetCodeHash(systemAddresses.L2DepositEscrow) != development.DepositEscrowCodeHash {
+		return errors.New("unapproved deposit escrow runtime")
+	}
 	checks := []genesisGetter{
-		{systemAddresses.L1Origin, "CAPACITY()", nil, number(development.OriginCapacity)},
-		{systemAddresses.L1Origin, "latest()", nil, originBytes},
-		{systemAddresses.L1Origin, "getOrigin(bytes32)", id, originBytes},
-		{systemAddresses.L1Origin, "recordCount()", nil, number(1)},
-		{systemAddresses.L1Origin, "latestSequence()", nil, number(0)},
-		{systemAddresses.L2RequestHub, "owner()", nil, word(m.HubOwner)},
-		{systemAddresses.L2RequestHub, "instance()", nil, m.Instance[:]},
-		{systemAddresses.L2RequestHub, "appliedRelease()", nil, number(uint64(stage))},
-		{systemAddresses.L2RequestHub, "release()", nil, number(uint64(stage))},
-		{systemAddresses.L2RequestHub, "layoutID()", nil, execution.HubLayoutID[:]},
-		{systemAddresses.L2RequestHub, "requestSchema()", nil, schema[:]},
-		{systemAddresses.L2RequestHub, "allocated()", nil, number(consumed)},
-		{systemAddresses.L2RequestHub, "exported()", nil, number(consumed)},
-		{systemAddresses.L2Treasury, "owner()", nil, word(m.TreasuryOwner)},
-		{systemAddresses.L2DAFeeVault, "availableBalance()", nil, number(0)},
-		{systemAddresses.L2DARegistry, "owner()", nil, word(m.DAOwner)},
-		{systemAddresses.L2DARegistry, "pendingOwner()", nil, number(0)},
-		{systemAddresses.L2ExecutorRegistry, "owner()", nil, word(m.ExecutorOwner)},
-		{systemAddresses.L2ExecutorRegistry, "pendingOwner()", nil, number(0)},
-		{systemAddresses.L2ExecutorRegistry, "executor()", nil, word(m.Operator)},
+		{systemAddresses.L1Origin, originCapacityMethod, nil, number(development.OriginCapacity)},
+		{systemAddresses.L1Origin, latestOriginMethod, nil, originBytes},
+		{systemAddresses.L1Origin, getOriginMethod, id, originBytes},
+		{systemAddresses.L1Origin, originRecordCountMethod, nil, number(1)},
+		{systemAddresses.L1Origin, originLatestSequenceMethod, nil, number(0)},
+		{systemAddresses.L2RequestHub, ownerMethod, nil, word(m.HubOwner)},
+		{systemAddresses.L2RequestHub, instanceMethod, nil, m.Instance[:]},
+		{systemAddresses.L2RequestHub, appliedReleaseMethod, nil, number(uint64(stage))},
+		{systemAddresses.L2RequestHub, releaseMethod, nil, number(uint64(stage))},
+		{systemAddresses.L2RequestHub, layoutIDMethod, nil, hubLayout[:]},
+		{systemAddresses.L2RequestHub, requestSchemaMethod, nil, schema[:]},
+		{systemAddresses.L2RequestHub, allocatedMethod, nil, number(consumed)},
+		{systemAddresses.L2RequestHub, exportedMethod, nil, number(consumed)},
+		{systemAddresses.L2DepositEscrow, keyRevealDAFeeMethod, nil, feeWord[:]},
+		{systemAddresses.L2DepositEscrow, escrowLiabilityMethod, nil, number(0)},
+		{systemAddresses.L2Treasury, ownerMethod, nil, word(m.TreasuryOwner)},
+		{systemAddresses.L2DAFeeVault, availableBalanceMethod, nil, number(0)},
+		{systemAddresses.L2DARegistry, ownerMethod, nil, word(m.DAOwner)},
+		{systemAddresses.L2DARegistry, pendingOwnerMethod, nil, number(0)},
+		{systemAddresses.L2ExecutorRegistry, ownerMethod, nil, word(m.ExecutorOwner)},
+		{systemAddresses.L2ExecutorRegistry, pendingOwnerMethod, nil, number(0)},
+		{systemAddresses.L2ExecutorRegistry, executorMethod, nil, word(m.Operator)},
 	}
 	expectedSupply := make([]byte, 32)
 	if m.Migration != nil {
 		expectedSupply = m.Migration.L2ETHSupplyWei.PaddedBytes(32)
-		checks = append(checks, genesisGetter{wrappedMetis, "totalSupply()", nil, m.Migration.WrappedSupplyWei.PaddedBytes(32)})
+		checks = append(checks, genesisGetter{wrappedMetis, totalSupplyMethod, nil, m.Migration.WrappedSupplyWei.PaddedBytes(32)})
 	}
-	checks = append(checks, genesisGetter{systemAddresses.L2ETH, "totalSupply()", nil, expectedSupply})
+	checks = append(checks, genesisGetter{systemAddresses.L2ETH, totalSupplyMethod, nil, expectedSupply})
 
 	if b := m.GenericBridge; b != nil {
 		a := systemAddresses
@@ -759,38 +808,38 @@ func (i *Image) checkContracts(cfg *runtime.Config) error {
 			return err
 		}
 		checks = append(checks, []genesisGetter{
-			{a.L2Outbox, "owner()", nil, word(b.Owner)},
-			{a.L2BridgeDispatcher, "owner()", nil, word(b.Owner)},
-			{a.L2AssetAdapterRegistry, "owner()", nil, word(b.Owner)},
-			{a.L2Outbox, "genesisExecutionHeight()", nil, number(m.ExecutionGenesisHeight)},
-			{a.L2BridgeDispatcher, "genesisExecutionHeight()", nil, number(m.ExecutionGenesisHeight)},
-			{a.L2Outbox, "sourceDomain()", nil, outboxDomain[:]},
-			{a.L2Outbox, "baseFee()", nil, common.LeftPadBytes(b.FixedFeeWei.Bytes(), 32)},
-			{a.L2Outbox, "maxTargetGas()", nil, number(b.MaxTargetGas)},
-			{a.L2Outbox, "maxDataBytes()", nil, number(b.MaxDataBytes)},
-			{a.L2BridgeDispatcher, "epochCapacity()", nil, number(b.EpochCapacity)},
-			{a.L2AssetAdapterRegistry, "metisToken()", nil, word(b.L1METISToken)},
-			{a.L2AssetAdapterRegistry, "source()", nil, word(a.L2Outbox)},
-			{a.L2AssetAdapterRegistry, "dispatcher()", nil, word(a.L2BridgeDispatcher)},
-			{a.L2Outbox, "sendEnabled()", nil, number(0)},
-			{a.L2Outbox, "executionCheckpoint()", nil, make([]byte, 96)},
-			{a.L2BridgeDispatcher, "receivePrepared(bytes32)", domain[:], number(0)},
-			{a.L2CallerFactory, "dispatcher()", nil, word(a.L2BridgeDispatcher)},
-			{a.L2FeeLedger, "totalEarnedETHWei()", nil, number(0)},
-			{a.L2FeeLedger, "totalClaimedETHWei()", nil, number(0)},
-			{a.L2BridgeFeeVault, "availableBalance()", nil, number(0)},
+			{a.L2Outbox, ownerMethod, nil, word(b.Owner)},
+			{a.L2BridgeDispatcher, ownerMethod, nil, word(b.Owner)},
+			{a.L2AssetAdapterRegistry, ownerMethod, nil, word(b.Owner)},
+			{a.L2Outbox, genesisExecutionHeightMethod, nil, number(m.ExecutionGenesisHeight)},
+			{a.L2BridgeDispatcher, genesisExecutionHeightMethod, nil, number(m.ExecutionGenesisHeight)},
+			{a.L2Outbox, sourceDomainMethod, nil, outboxDomain[:]},
+			{a.L2Outbox, baseFeeMethod, nil, common.LeftPadBytes(b.FixedFeeWei.Bytes(), 32)},
+			{a.L2Outbox, maxTargetGasMethod, nil, number(b.MaxTargetGas)},
+			{a.L2Outbox, maxDataBytesMethod, nil, number(b.MaxDataBytes)},
+			{a.L2BridgeDispatcher, epochCapacityMethod, nil, number(b.EpochCapacity)},
+			{a.L2AssetAdapterRegistry, metisTokenMethod, nil, word(b.L1METISToken)},
+			{a.L2AssetAdapterRegistry, sourceMethod, nil, word(a.L2Outbox)},
+			{a.L2AssetAdapterRegistry, dispatcherMethod, nil, word(a.L2BridgeDispatcher)},
+			{a.L2Outbox, sendEnabledMethod, nil, number(0)},
+			{a.L2Outbox, executionCheckpointMethod, nil, make([]byte, 96)},
+			{a.L2BridgeDispatcher, receivePreparedMethod, domain[:], number(0)},
+			{a.L2CallerFactory, dispatcherMethod, nil, word(a.L2BridgeDispatcher)},
+			{a.L2FeeLedger, totalEarnedETHWeiMethod, nil, number(0)},
+			{a.L2FeeLedger, totalClaimedETHWeiMethod, nil, number(0)},
+			{a.L2BridgeFeeVault, availableBalanceMethod, nil, number(0)},
 		}...)
 	}
 	for _, check := range checks {
-		input := append(crypto.Keccak256([]byte(check.method))[:4:4], check.args...)
+		input := append(check.method.ID[:], check.args...)
 		got, _, err := runtime.Call(check.addr, input, cfg)
 		if err != nil || !bytes.Equal(got, check.want) {
-			return fmt.Errorf("predeploy %s %s differs", check.addr, check.method)
+			return fmt.Errorf("predeploy %s %s differs", check.addr, check.method.Signature)
 		}
 	}
 	for _, addr := range disabledPredeploys(m) {
 		ret, _, err := runtime.Call(addr, nil, cfg)
-		if !errors.Is(err, vm.ErrExecutionReverted) || !bytes.Equal(ret, crypto.Keccak256([]byte("Disabled()"))[:4]) {
+		if !errors.Is(err, vm.ErrExecutionReverted) || !bytes.Equal(ret, disabledError.ID[:]) {
 			return fmt.Errorf("predeploy %s is not disabled", addr)
 		}
 	}

@@ -11,9 +11,13 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/vm/runtime"
 
+	"github.com/metisl2/metis/internal/abimethod"
 	"github.com/metisl2/metis/internal/jsonfile"
 )
+
+var hubQueueCapacitySelector = abimethod.Selector("QUEUE_CAPACITY()")
 
 func freshNetwork(t *testing.T, manifest string) string {
 	t.Helper()
@@ -164,14 +168,25 @@ func TestPackagedHubReleases(t *testing.T) {
 	if err = os.WriteFile(filepath.Join(dir, "commitments.json"), approval, 0600); err != nil {
 		t.Fatal(err)
 	}
-	runtime := releaseFile(dir, development.HubCodeHashes[1])
-	if err = os.Remove(runtime); err != nil {
+	packaged, err := BuildApproved(dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := common.Hash{31: 128}
+	for stage, release := range packaged.forks.Releases {
+		result, _, err := runtime.Execute(release.Code, hubQueueCapacitySelector[:], nil)
+		if err != nil || !bytes.Equal(result, want[:]) {
+			t.Fatalf("packaged Hub release %d returned queue capacity 0x%x: %v", stage, result, err)
+		}
+	}
+	releasePath := releaseFile(dir, development.HubCodeHashes[1])
+	if err = os.Remove(releasePath); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := BuildApproved(dir, ""); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("missing scheduled release: %v", err)
 	}
-	if err = os.WriteFile(runtime, i.forks.Releases[2].Code, 0600); err != nil {
+	if err = os.WriteFile(releasePath, i.forks.Releases[2].Code, 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := BuildApproved(dir, ""); err == nil || !strings.Contains(err.Error(), "unapproved Hub runtime") {
@@ -186,7 +201,7 @@ func TestZeroLiquidGenesis(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if image.Commitments.ExecutionStateRoot != common.HexToHash("0xb1091b0d62f40d9065af0a281d792d60336d5dc9bfd5ff97a79ae00836cc13c2") {
+	if image.Commitments.ExecutionStateRoot != common.HexToHash("0xdc7584d5f4002e91005a486d4dcdec9c5c9f02f22fde2a83e227b49e2b2bc11e") {
 		t.Fatalf("zero-balance recipient differs from the approved allocation semantics: %s", image.Commitments.ExecutionStateRoot)
 	}
 }

@@ -184,7 +184,7 @@ func (n Round) beginNormal(frozen *execution.NormalContext, h *types.Header, hei
 		return nil, err
 	}
 	frozen.Withdrawals = withdrawals
-	frozen.Consume = func(requests []protocol.HubRequest) ([]protocol.DepositResolution, error) {
+	frozen.Consume = func(requests []protocol.HubRequest) (state.EndBlockResolution, error) {
 		return native.EndNormal(request, index, bid, requests)
 	}
 	return &native, nil

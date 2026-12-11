@@ -19,11 +19,19 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/types/bal"
 	"github.com/ethereum/go-ethereum/core/vm"
-	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
 
+	"github.com/metisl2/metis/internal/abimethod"
 	"github.com/metisl2/metis/protocol"
+	native "github.com/metisl2/metis/state"
+)
+
+var (
+	executionCheckpointSelector = abimethod.Selector("executionCheckpoint()")
+	dequeueSelector             = abimethod.Selector("dequeue()")
+	resolveDepositSelector      = abimethod.Selector("resolve(uint64,address,address,uint64,bool)")
+	setOriginSelector           = abimethod.Selector("setOrigin((uint64,uint64,bytes32,bytes32,bytes32,bytes32))")
 )
 
 // NormalHeader freezes the block environment before candidate execution.
@@ -86,7 +94,8 @@ type NormalContext struct {
 	Hub, Escrow, Origin common.Address
 	Outbox              common.Address
 	protocol.OutboxSchedule
-	Consume            func([]protocol.HubRequest) ([]protocol.DepositResolution, error)
+	Consume            func([]protocol.HubRequest) (native.EndBlockResolution, error)
+	EscrowCodeHash     common.Hash
 	KeyReveals         []protocol.KeyRevealCommitment
 	KeyRevealWitnesses []protocol.KeyRevealSidecar
 	OriginStorageRoot  common.Hash
@@ -222,7 +231,7 @@ func (candidate *Candidate) exportOutbox(evm *vm.EVM, frozen NormalContext, post
 		return nil
 	}
 
-	raw, _, err := candidate.systemCall(evm, frozen.Outbox, crypto.Keccak256([]byte("executionCheckpoint()"))[:4], post)
+	raw, _, err := candidate.systemCall(evm, frozen.Outbox, executionCheckpointSelector[:], post)
 	if err != nil {
 		return fmt.Errorf("export Outbox checkpoint: %w", err)
 	}
@@ -249,7 +258,7 @@ func (candidate *Candidate) setReceiptBlockHash() {
 type systemCaller func(*vm.EVM, common.Address, []byte, uint32) ([]byte, vm.GasBudget, error)
 
 func (candidate *Candidate) endBlock(evm *vm.EVM, frozen NormalContext, post uint32, expectedDelta *big.Int, call systemCaller) error {
-	prefix, _, err := call(evm, frozen.Hub, crypto.Keccak256([]byte("dequeue()"))[:4], post)
+	prefix, _, err := call(evm, frozen.Hub, dequeueSelector[:], post)
 	if err != nil {
 		return fmt.Errorf("export Hub prefix: %w", err)
 	}
@@ -267,9 +276,14 @@ func (candidate *Candidate) endBlock(evm *vm.EVM, frozen NormalContext, post uin
 	if err != nil {
 		return err
 	}
-	for _, resolution := range outcomes {
+	for _, resolution := range outcomes.Deposits {
 		if err := candidate.resolveDeposit(evm, frozen.Escrow, resolution.Request, resolution.Accepted, post, expectedDelta, call); err != nil {
 			return err
+		}
+	}
+	for _, resolution := range outcomes.KeyRevealFees {
+		if err := candidate.resolveKeyRevealFee(evm, frozen, resolution, post, call); err != nil {
+			return fmt.Errorf("resolve key reveal fee %d: %w", resolution.Sequence, err)
 		}
 	}
 	if len(requests) > 0 {
@@ -298,7 +312,7 @@ func (candidate *Candidate) systemCall(evm *vm.EVM, addr common.Address, data []
 
 func (candidate *Candidate) resolveDeposit(evm *vm.EVM, escrow common.Address, r protocol.HubRequest, accepted bool, post uint32, delta *big.Int, call systemCaller) error {
 	var data [4 + 5*32]byte
-	copy(data[:4], crypto.Keccak256([]byte("resolve(uint64,address,address,uint64,bool)")))
+	copy(data[:4], resolveDepositSelector[:])
 	binary.BigEndian.PutUint64(data[28:36], r.Sequence)
 	copy(data[48:68], r.Applicant[:])
 	copy(data[80:100], r.Recipient[:])
@@ -388,8 +402,7 @@ func (candidate *Candidate) applyOrigin(evm *vm.EVM, frozen NormalContext) (vm.G
 	if frozen.ParentProjection == nil {
 		return vm.GasBudget{}, nil
 	}
-	setter := crypto.Keccak256([]byte("setOrigin((uint64,uint64,bytes32,bytes32,bytes32,bytes32))"))[:4]
-	_, gas, err := candidate.systemCall(evm, frozen.Origin, append(setter, frozen.ParentProjection...), 0)
+	_, gas, err := candidate.systemCall(evm, frozen.Origin, append(setOriginSelector[:], frozen.ParentProjection...), 0)
 	if err != nil {
 		return gas, fmt.Errorf("apply parent L1Origin: %w", err)
 	}
@@ -403,6 +416,9 @@ func BeginNormal(ctx context.Context, chain core.ChainContext, parent, h *types.
 		return nil, err
 	}
 	if _, err := candidate.applyOrigin(evm, frozen); err != nil {
+		return nil, err
+	}
+	if err := candidate.syncKeyRevealFee(evm, frozen); err != nil {
 		return nil, err
 	}
 	return candidate, nil

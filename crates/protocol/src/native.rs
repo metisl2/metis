@@ -16,6 +16,26 @@ pub struct Effects {
     pub root: Hash,
     pub withdrawals: Vec<alloy_eips::eip4895::Withdrawal>,
     pub deposit_outcomes: Vec<(crate::hub::HubRequest, bool)>,
+    pub key_reveal_fees: Vec<KeyRevealFeeResolution>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum KeyRevealFeeAction {
+    Settle = 1,
+    Refund = 2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyRevealFeeResolution {
+    pub sequence: u64,
+    pub action: KeyRevealFeeAction,
+}
+
+#[derive(Default)]
+struct EndBlockResolution {
+    deposits: Vec<(crate::hub::HubRequest, bool)>,
+    key_reveal_fees: Vec<KeyRevealFeeResolution>,
 }
 
 type Root = [u8; 32];
@@ -323,7 +343,7 @@ impl<'a> NativeParent<'a> {
         }
         let index = usize::try_from(r.winner.bid.sequencer_index - 1)?;
         let mut withdrawals = vec![];
-        let mut deposit_outcomes = vec![];
+        let mut resolutions = EndBlockResolution::default();
         if r.header.kind == 1 {
             let e = r
                 .open
@@ -377,7 +397,7 @@ impl<'a> NativeParent<'a> {
                 }
             }
             self.mature(r.open.execution_time, e)?;
-            deposit_outcomes = self.consume(&parents, r, e, hub, requests, &resolved)?;
+            resolutions = self.consume(&parents, r, e, hub, requests, &resolved)?;
             if let Some(checkpoint) = outbox {
                 commit_outbox(&mut self.frontier, self.network, checkpoint)?;
             }
@@ -428,7 +448,8 @@ impl<'a> NativeParent<'a> {
         Ok(Effects {
             root: self.root()?,
             withdrawals,
-            deposit_outcomes,
+            deposit_outcomes: resolutions.deposits,
+            key_reveal_fees: resolutions.key_reveal_fees,
         })
     }
 }

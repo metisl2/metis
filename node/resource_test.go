@@ -23,6 +23,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb/memorydb"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/trie"
+	"github.com/holiman/uint256"
 
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/internal/jsonfile"
@@ -127,15 +128,7 @@ func TestFullOriginQueueAndMinBond(t *testing.T) {
 		t.Run(strconv.FormatUint(minimum, 10), func(t *testing.T) {
 			f := newRequestNodes(t, testgenesis.ApprovedFrom(t, dir))
 			setResourceSource(f, f.n.image.Anchor())
-			adminKey, err := crypto.ToECDSA(common.LeftPadBytes([]byte{4}, 32))
-			if err != nil {
-				t.Fatal(err)
-			}
-			setup := [][]byte{f.tx(3, crypto.PubkeyToAddress(adminKey.PublicKey), 40000000, "")}
-			for i := range protocol.MaxSequencers - 2 {
-				setup = append(setup, f.createSequencer(byte(10+i), 1))
-			}
-			f.normal(setup...)
+			f.normal(f.creationTransactions(protocol.MaxSequencers-2, 1)...)
 			f.withReveals(f.creationReveals(1, protocol.MaxSequencers-2))
 			setMin := func(minimum uint64) []byte {
 				return f.tx(4, f.n.frozen.Hub, 0, "setParameters", uint64(2), [5]uint64{minimum, 200, 1})
@@ -411,9 +404,8 @@ func fullBlockSystemWork(t *testing.T, f *requestHistory, history *l1source.Hist
 	for range state.PaymentLimit {
 		txs = append(txs, f.tx(3, f.n.frozen.Hub, 0, "request", protocol.WithdrawPrincipal, uint64(1), recipient, uint64(1)))
 	}
-	for i := range protocol.MaxRequestPrefix {
-		txs = append(txs, f.createSequencer(byte(10+i), 1))
-	}
+	txs = append(txs, f.creationTransactions(protocol.MaxRequestPrefix, 1)...)
+	admissionFee := f.keyRevealCharge()
 	f.normal(txs...)
 	f.clock += 5
 
@@ -441,7 +433,7 @@ func fullBlockSystemWork(t *testing.T, f *requestHistory, history *l1source.Hist
 	if penalty != f.replica.native.SlashGwei || penalty == 0 {
 		t.Fatal("missing parent penalty")
 	}
-	if f.el().GetBalance(f.n.frozen.Escrow).CmpUint64((2*protocol.MaxRequestPrefix+1)*params.GWei) != 0 {
+	if f.el().GetBalance(f.n.frozen.Escrow).Cmp(uint256.MustFromBig(new(big.Int).Add(big.NewInt((2*protocol.MaxRequestPrefix+1)*params.GWei), new(big.Int).Mul(admissionFee, big.NewInt(protocol.MaxRequestPrefix))))) != 0 {
 		t.Fatal("missing pending deposits before full block")
 	}
 
@@ -578,8 +570,10 @@ func fullBlockSystemWork(t *testing.T, f *requestHistory, history *l1source.Hist
 	}
 	db := f.el()
 	vaultDelta := new(big.Int).Sub(db.GetBalance(f.n.frozen.DAVault).ToBig(), vaultBefore)
+	wantVault := new(big.Int).Mul(admissionFee, big.NewInt(protocol.MaxRequestPrefix))
+	wantVault.Add(wantVault, new(big.Int).SetUint64(uint64(len(txs))*128*price))
 	const expectedEscrow = 3 * params.GWei // Two refundable and one still queued.
-	if db.GetBalance(f.n.frozen.Escrow).CmpUint64(expectedEscrow) != 0 || db.GetBalance(recipient).CmpUint64(state.PaymentLimit*params.GWei) != 0 || vaultDelta.Cmp(new(big.Int).SetUint64(uint64(len(txs))*128*price)) != 0 {
+	if db.GetBalance(f.n.frozen.Escrow).CmpUint64(expectedEscrow) != 0 || db.GetBalance(recipient).CmpUint64(state.PaymentLimit*params.GWei) != 0 || vaultDelta.Cmp(wantVault) != 0 {
 		t.Fatal("incorrect escrow, payment or DA balance after full block")
 	}
 	wantTreasury := new(big.Int).Mul(h.BaseFee, new(big.Int).SetUint64(limit))

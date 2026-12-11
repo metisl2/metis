@@ -84,7 +84,7 @@ fn verify_records(manifest: &str, commitments: &str, records: &str) {
             6 => &[8, 8],
             7 | 15 => &[8; 4],
             8 => &[8; 3],
-            10 | 13 | 14 | 17 => &[8],
+            10 | 13 | 14 | 17 | 27 => &[8],
             11 => &[8, 1, 1, 1],
             12 => &[20, 8],
             16 => &[8; 5],
@@ -103,6 +103,10 @@ fn verify_records(manifest: &str, commitments: &str, records: &str) {
         let key = bytes(&r["Key"]);
         if ns == 22 {
             assert_eq!(key, value[2..]);
+        }
+        if ns == 27 {
+            assert!(key.is_empty());
+            assert_eq!(value, 0u64.to_le_bytes());
         }
         let path = tagged(b"METIS_STATE_KEY", &[&network, &ns.to_le_bytes(), &key]);
         assert_eq!(path.as_slice(), bytes(&r["Path"]));
@@ -151,6 +155,7 @@ fn verify_records(manifest: &str, commitments: &str, records: &str) {
         );
         assert!(namespaces.remove(&(22, id.to_vec())));
     }
+    assert!(namespaces.remove(&(27, vec![])));
     if let Some(m) = manifest.get("Migration") {
         for claim in m["Claims"].as_array().unwrap() {
             let kind = claim["Kind"].as_u64().unwrap() as u16;

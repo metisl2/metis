@@ -16,6 +16,14 @@ import (
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
+
+	"github.com/metisl2/metis/internal/abimethod"
+)
+
+var (
+	l1TokenMethod  = abimethod.New("l1Token()")
+	l2BridgeMethod = abimethod.New("l2Bridge()")
+	decimalsMethod = abimethod.New("decimals()")
 )
 
 const (
@@ -202,10 +210,10 @@ func (approval LegacyAssetApproval) verifyAcceptance(l1, l2 common.Hash) error {
 	return nil
 }
 
-func historicalWord(evm *vm.EVM, token common.Address, method string) (common.Hash, error) {
-	data, _, err := evm.StaticCall(common.Address{}, token, crypto.Keccak256([]byte(method))[:4], vm.NewGasBudget(params.MaxTxGas, 0))
+func historicalWord(evm *vm.EVM, token common.Address, method abimethod.Method) (common.Hash, error) {
+	data, _, err := evm.StaticCall(common.Address{}, token, method.ID[:], vm.NewGasBudget(params.MaxTxGas, 0))
 	if err != nil || len(data) != common.HashLength {
-		return common.Hash{}, fmt.Errorf("historical token %s %s returned an invalid word", token, method)
+		return common.Hash{}, fmt.Errorf("historical token %s %s returned an invalid word", token, method.Signature)
 	}
 	return common.BytesToHash(data), nil
 }
@@ -216,7 +224,7 @@ type historicalTokenIdentity struct {
 }
 
 func addHistoricalDebt(evm *vm.EVM, token common.Address, approved map[common.Address]historicalTokenIdentity, debts map[common.Address]*big.Int) error {
-	word, err := historicalWord(evm, token, "l1Token()")
+	word, err := historicalWord(evm, token, l1TokenMethod)
 	if err != nil {
 		return err
 	}
@@ -225,11 +233,11 @@ func addHistoricalDebt(evm *vm.EVM, token common.Address, approved map[common.Ad
 		return fmt.Errorf("invalid historical underlying at %s", token)
 	}
 	if id, ok := approved[token]; ok {
-		bridge, err := historicalWord(evm, token, "l2Bridge()")
+		bridge, err := historicalWord(evm, token, l2BridgeMethod)
 		if err != nil {
 			return err
 		}
-		decimals, err := historicalWord(evm, token, "decimals()")
+		decimals, err := historicalWord(evm, token, decimalsMethod)
 		if err != nil {
 			return err
 		}
@@ -241,7 +249,7 @@ func addHistoricalDebt(evm *vm.EVM, token common.Address, approved map[common.Ad
 	if total == nil {
 		return nil
 	}
-	supply, err := historicalWord(evm, token, "totalSupply()")
+	supply, err := historicalWord(evm, token, totalSupplyMethod)
 	if err != nil {
 		return err
 	}

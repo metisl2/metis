@@ -6,7 +6,7 @@ The production commands are `metis-node`, `metis-da`, `metis-executor`, and `met
 | --- | --- | --- |
 | CLI-01 | `done` | Command tree and flag meanings. [M0.1](m0.md), [M1.8](m1.md), [M4](m4.md), [M5](m5.md), [M7](m7.md), [M9.9–10](m9.md). |
 | CLI-02 | `done` | Direct Signed, atomic Signed Batch, Finalized and temporary Safe replay under the node command. [CLI-A03](#cli-a03-signed-replay)–[CLI-A05](#cli-a05-safe-replay). |
-| CLI-03 | `done` | Node initialization, Genesis inspection, Snapshot, L1 History Archive, Proof and database verification. [CLI-A02](#cli-a02-genesis-and-node-lifecycle), [CLI-A06](#cli-a06-l1-history-checkpoint-and-snapshot), [CLI-A07](#cli-a07-proof-and-witness). |
+| CLI-03 | `done` | Node initialization, Genesis inspection, Snapshot, L1 History Archive, Proof, database verification, and KeyReveal queries. [CLI-A02](#cli-a02-genesis-and-node-lifecycle), [CLI-A06](#cli-a06-l1-history-checkpoint-and-snapshot), [CLI-A07](#cli-a07-proof-and-witness), [KeyReveal](m4.md#fee-aware-rotation-and-operator-queries). |
 | CLI-04 | `done` | Builder, Publisher, Prepared Archive, retention and Settlement evidence. [CLI-A08](#cli-a08-da-builder-and-http), [CLI-A09](#cli-a09-publisher). |
 | CLI-05 | `done` | Key and Executor commands, shared runtime and Devnet test tools. [CLI-A10](#cli-a10-keys-and-executor). |
 | CLI-06 | `done` | Command-specific flags, help, context and output contracts. [CLI-A01](#cli-a01-command-surface). |

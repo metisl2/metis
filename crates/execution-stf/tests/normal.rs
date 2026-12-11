@@ -33,7 +33,7 @@ fn encode_raw_list(items: &[&[u8]]) -> Vec<u8> {
 #[test]
 fn signed_normals() -> Result<()> {
     for (sample, height, public) in [
-        ("wallet-interval", 8, "normal-public.json"),
+        ("wallet-interval", 9, "normal-public.json"),
         ("full-block-interval", 4, "public.json"),
         ("state-block-interval", 4, "public.json"),
     ] {
@@ -132,6 +132,7 @@ fn check(sample: &str, height: u64, public: &str) -> Result<()> {
         withdrawals: &withdrawals,
         key_reveal_bytes: &reveal_bytes,
         deposit_outcomes: &effects.deposit_outcomes,
+        key_reveal_fees: &effects.key_reveal_fees,
     };
     let joint = || replay::ReplayContext {
         outbox_domain: None,
@@ -529,8 +530,34 @@ fn request_histories() -> Result<()> {
         let mut head = genesis_head(&history["Genesis"], start.time)?;
         let execution_genesis = history["ExecutionGenesis"].as_u64().unwrap_or(0);
         head.e = execution_genesis;
+        let name = path.file_name().unwrap();
+        let fee_lifecycle = name == "TestKeyRevealFeeLifecycle.json.gz";
+        let maximum_fee_work = name == "TestMaximumKeyRevealFeeWork.json.gz";
+        let fee_repricing = name == "TestKeyRevealPricingAfterConsensusOnly.json.gz";
+        let escrow_coinbase = name == "TestKeyRevealEscrowCoinbase.json.gz";
+        let auto_cancel = name == "TestKeyRevealAutomaticCancellation.json.gz";
+        let all_fee_refunds = name == "TestAllKeyRevealFeeRefunds.json.gz";
+        let pending_capacity = name == "TestKeyRevealPendingCapacity.json.gz";
+        let mut unsigned = (fee_lifecycle
+            || maximum_fee_work
+            || fee_repricing
+            || escrow_coinbase
+            || auto_cancel
+            || all_fee_refunds
+            || pending_capacity)
+            .then(|| {
+                replay::RangeReplay::from_genesis(
+                    head.clone(),
+                    identity,
+                    None,
+                    authority.clone(),
+                    &evidence,
+                )
+            })
+            .transpose()?;
         let mut range =
-            replay::RangeReplay::from_genesis(head, identity, None, authority, &evidence)?;
+            replay::RangeReplay::from_genesis(head, identity, None, authority, &evidence)
+                .with_context(|| format!("{} Genesis", path.display()))?;
         let key_reveal_history = path.file_name().unwrap() == "TestInvalidKeyReveal.json.gz";
         for step in history["Steps"].as_array().context("missing steps")? {
             let raw =
@@ -711,9 +738,176 @@ fn request_histories() -> Result<()> {
                     "execution parent mismatch"
                 );
             }
-            range
+            if fee_lifecycle && r.header.height == 2 {
+                check_pending_index_and_count_openings(
+                    &mut range, &record, &r, &witness, &header, &requests,
+                )?;
+            }
+            if (maximum_fee_work && r.header.height == 2) || all_fee_refunds {
+                check_maximum_key_reveal_fee_outcomes(&r, &witness, &requests)?;
+            }
+            let signed = range
                 .advance(&record, &witness, &header, &requests, &code, None)
                 .with_context(|| format!("{} H{}", path.display(), r.header.height))?;
+            if let Some(unsigned) = &mut unsigned {
+                let (result, roots) = unsigned.advance_unsigned(
+                    r.replay_inputs(),
+                    &witness,
+                    &header,
+                    &requests,
+                    &code,
+                    None,
+                )?;
+                assert_eq!(result, signed);
+                assert_eq!(unsigned.head(), range.head());
+                let expected = match r.header.height {
+                    2 if maximum_fee_work => 18,
+                    2 if fee_lifecycle || escrow_coinbase => 3,
+                    3 if pending_capacity => 3,
+                    _ => 2,
+                };
+                assert_eq!(roots.len(), expected);
+                let go_roots: Vec<B256> =
+                    serde_json::from_value(step["AuthStatementRoots"].clone())?;
+                assert_eq!(
+                    roots,
+                    go_roots.into_iter().map(|root| root.0).collect::<Vec<_>>()
+                );
+            }
+            if fee_repricing && r.header.height == 3 {
+                let result = signed.as_ref().context("missing repriced NORMAL result")?;
+                assert_eq!(result.environment.da_price, 41);
+                assert_eq!(
+                    result.results.iter().map(|r| r.success).collect::<Vec<_>>(),
+                    [false, true]
+                );
+            }
+            if escrow_coinbase && r.header.height == 3 {
+                let result = signed
+                    .as_ref()
+                    .context("missing post-settlement refund attempt")?;
+                assert_eq!(result.results.len(), 1);
+                assert!(!result.results[0].success);
+            }
+            if auto_cancel && r.header.height == 5 {
+                let result = signed.as_ref().context("missing cancellation refunds")?;
+                assert_eq!(result.results.len(), 2);
+                assert!(result.results.iter().all(|r| r.success));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_maximum_key_reveal_fee_outcomes(
+    r: &ReplayRecord,
+    witness: &[u8],
+    requests: &[Bytes],
+) -> Result<()> {
+    use metis_protocol::{
+        Hash, NetworkInstanceID, hub,
+        native::{KeyRevealFeeAction, KeyRevealFeeResolution, NativeParent},
+    };
+    let profile: serde_json::Value =
+        serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
+    let address: alloy_primitives::Address =
+        serde_json::from_value(profile["SystemAddresses"]["L2RequestHub"].clone())?;
+    let parent = NativeParent::open(
+        NetworkInstanceID(Hash(r.open.instance)),
+        Hash(r.open.parent.consensus_root),
+        witness,
+    )?;
+    let settled = if r.header.height == 2 {
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1][0], hub::KEY_REVEAL_TYPE);
+        16
+    } else {
+        assert_eq!(requests.len(), 1);
+        0
+    };
+    assert_eq!(requests[0][0], hub::REQUEST_TYPE);
+    let prefix = hub::decode_prefix(&requests[0][1..], 0)?;
+    let effects = parent.apply(
+        &r.replay_inputs(),
+        Some(&r.key_reveal_witnesses),
+        &prefix,
+        address.into_array(),
+        None,
+        None,
+    )?;
+    let expected: Vec<_> = (1..=settled + 16)
+        .map(|sequence| KeyRevealFeeResolution {
+            sequence,
+            action: if sequence <= settled {
+                KeyRevealFeeAction::Settle
+            } else {
+                KeyRevealFeeAction::Refund
+            },
+        })
+        .collect();
+    assert_eq!(effects.key_reveal_fees, expected);
+    assert_eq!(effects.root.0, r.header.consensus_root);
+    Ok(())
+}
+
+fn check_pending_index_and_count_openings(
+    range: &mut replay::RangeReplay,
+    record: &[u8],
+    r: &ReplayRecord,
+    witness: &[u8],
+    header: &[u8],
+    requests: &[Bytes],
+) -> Result<()> {
+    use anyhow::Context;
+    let parent = range.head().clone();
+    let sections = rlp_list(witness)?;
+    let frontier = rlp_list(sections[2])?;
+    let leaves = rlp_list(frontier[0])?;
+    let mut domain = [0; 32];
+    domain[..b"METIS_STATE_KEY".len()].copy_from_slice(b"METIS_STATE_KEY");
+    for (namespace, key) in [(25u16, &1u64.to_le_bytes()[..]), (26, &[]), (27, &[])] {
+        let path = alloy_primitives::keccak256(
+            [
+                domain.as_slice(),
+                &r.header.network_id,
+                &namespace.to_le_bytes(),
+                key,
+            ]
+            .concat(),
+        );
+        let (index, row) = leaves
+            .iter()
+            .enumerate()
+            .find_map(|(i, leaf)| {
+                let row = rlp_list(leaf).ok()?;
+                (decode_exact::<B256>(row[0]).ok()? == path).then_some((i, row))
+            })
+            .with_context(|| format!("missing expected namespace {namespace} witness path"))?;
+        let mut corrupted = decode_exact::<Bytes>(row[2])?.to_vec();
+        assert_eq!(corrupted.len(), 8);
+        corrupted[0] ^= 1;
+        for (data, expected) in [
+            (&[][..], "invalid native ledger SSZ"),
+            (&corrupted, "native preimage commitment mismatch"),
+        ] {
+            let mut row = row.clone();
+            let encoded = encode(data);
+            row[2] = &encoded;
+            let row = encode_raw_list(&row);
+            let mut leaves = leaves.clone();
+            leaves[index] = &row;
+            let leaves = encode_raw_list(&leaves);
+            let mut frontier = frontier.clone();
+            frontier[0] = &leaves;
+            let frontier = encode_raw_list(&frontier);
+            let mut sections = sections.clone();
+            sections[2] = &frontier;
+            let invalid = encode_raw_list(&sections);
+            let err = range
+                .advance(record, &invalid, header, requests, &[], None)
+                .unwrap_err();
+            assert_eq!(err.to_string(), expected, "namespace {namespace}");
+            assert_eq!(range.head(), &parent);
         }
     }
     Ok(())

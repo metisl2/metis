@@ -23,8 +23,11 @@ import (
 	"github.com/metisl2/metis/executor/scheduler"
 	"github.com/metisl2/metis/executor/txmanager"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/abimethod"
 	"github.com/metisl2/metis/internal/jsonfile"
 )
+
+var checkedRouteSelector = abimethod.Selector("checkedRoute((bytes32,uint32,uint8,uint256,address,address))")
 
 type reserveIncident struct {
 	Block               common.Hash
@@ -46,7 +49,7 @@ func (w *worker) incidents() (*pebble.DB, error) {
 func (w *worker) nativeRelease(ctx context.Context, view txmanager.View, msg scheduler.Message) (bool, error) {
 	registry, reserve := genesis.AssetReserveAddresses()
 	// DecodeMessage already verified the canonical static AssetTransfer tuple.
-	data := append(crypto.Keccak256([]byte("checkedRoute((bytes32,uint32,uint8,uint256,address,address))"))[:4:4], msg.Payload...)
+	data := append(checkedRouteSelector[:], msg.Payload...)
 	block := view.Block.Hash()
 	raw, err := w.client.CallContractAtHash(ctx, ethereum.CallMsg{To: &registry, Data: data}, block)
 	if e, ok := errors.AsType[rpc.Error](err); ok && e.ErrorCode() == 3 {
@@ -239,7 +242,7 @@ func (w *worker) recoveryHead(ctx context.Context) (txmanager.View, error) {
 func (w *worker) remainingPrincipal(ctx context.Context, view txmanager.View, messages []scheduler.Message) (*big.Int, error) {
 	required := new(big.Int)
 	for _, msg := range messages {
-		outcome, err := w.readWord(ctx, w.cfg.Dispatcher, "outcomes(bytes32)", msg.ID[:], view.Block.Hash())
+		outcome, err := w.readWord(ctx, w.cfg.Dispatcher, outcomesSelector, msg.ID[:], view.Block.Hash())
 		if err != nil {
 			return nil, err
 		}

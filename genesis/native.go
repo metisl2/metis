@@ -121,9 +121,10 @@ var codec = dynssz.NewDynSsz(nil)
 //go:embed profile.json
 var profileBytes []byte
 var development struct {
-	ExecutionConfig executionConfig
-	HubCodeHashes   [3]common.Hash
-	SystemAddresses json.RawMessage // Fixed protocol addresses are also published for Rust and JavaScript.
+	ExecutionConfig       executionConfig
+	HubCodeHashes         [3]common.Hash
+	DepositEscrowCodeHash common.Hash
+	SystemAddresses       json.RawMessage // Fixed protocol addresses are also published for Rust and JavaScript.
 
 	ProtocolProfileID, ExecutionProfileID, AuthenticationVersion, BlockIDDomain common.Hash
 	ExecutionGasLimit, OriginCapacity                                           uint64
@@ -226,6 +227,7 @@ func native(m Manifest, a l1source.Anchor, authority l1source.Authority) ([]Reco
 		{state.LastIndexNamespace, nil, &struct{ LastIndex uint64 }{uint64(len(m.Sequencers))}},
 		{state.HeapNamespace, nil, &struct{ HeapSize uint64 }{uint64(len(pending))}},
 		{state.HubConsumptionNamespace, nil, &struct{ ConsumedSequence uint64 }{uint64(len(due) + len(pending))}},
+		{state.PendingKeyCountNamespace, nil, new(uint64)},
 		{state.EconomicsNamespace, nil, &m.Economics},
 		{state.DANamespace, nil, &m.DA},
 		{initialSupply, nil, &struct{ InitialSupplyGwei uint64 }{m.SupplyGwei}},

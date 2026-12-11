@@ -106,7 +106,7 @@ func (s *BidState) RestoreLedger(rows []LedgerLeaf, finalized ConsensusStateRoot
 			root, err = ledgerValueRoot[RequestRecord](row.Data)
 		case HeapNodeNamespace:
 			root, err = ledgerValueRoot[maturityNode](row.Data)
-		case PaymentItemNamespace:
+		case PaymentItemNamespace, PendingCreationByApplicantNamespace, PendingRotationBySequencerNamespace, PendingValidatorKeyNamespace, PendingKeyCountNamespace:
 			root, err = ledgerValueRoot[uint64](row.Data)
 		default:
 			return errors.New("unknown snapshot ledger namespace")
@@ -121,23 +121,37 @@ func (s *BidState) RestoreLedger(rows []LedgerLeaf, finalized ConsensusStateRoot
 	if t.Root() != finalized {
 		return errors.New("snapshot consensus root mismatch")
 	}
-	if err := candidate.checkSnapshotPayments(rows); err != nil {
+	if err := candidate.checkSnapshotLedger(rows); err != nil {
 		return err
 	}
 	s.Tree = candidate.Tree
 	return nil
 }
 
-// checkSnapshotPayments verifies that each unpaid request has exactly one place
-// in the queue or maturity heap, with its funds still reserved for payment.
-func (s *BidState) checkSnapshotPayments(rows []LedgerLeaf) error {
-	var requests, queued, heaped, keyRequests uint64
+// AuditLedger returns the authenticated ledger rows after checking that every
+// pending key and payment is reachable through its indexes.
+func (s *BidState) AuditLedger() ([]LedgerLeaf, error) {
+	rows := s.Tree.LedgerLeaves()
+	if err := s.checkSnapshotLedger(rows); err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+// checkSnapshotLedger verifies that each unpaid request has exactly one place
+// in the queue or maturity heap, and each pending key has exactly one index.
+func (s *BidState) checkSnapshotLedger(rows []LedgerLeaf) error {
+	var requests, queued, heaped, keyRequests, keyIndexes, keyCounts uint64
 	for _, row := range rows {
 		switch row.Namespace {
 		case RequestRecordNamespace:
 			requests++
 		case PendingKeyNamespace:
 			keyRequests++
+		case PendingCreationByApplicantNamespace, PendingRotationBySequencerNamespace, PendingValidatorKeyNamespace:
+			keyIndexes++
+		case PendingKeyCountNamespace:
+			keyCounts++
 		case PaymentItemNamespace:
 			queued++
 		case HeapNodeNamespace:
@@ -147,6 +161,13 @@ func (s *BidState) checkSnapshotPayments(rows []LedgerLeaf) error {
 	meta := s.Ledger.Meta
 	if requests != s.ConsumedSequence || meta.Head > meta.Tail || meta.NextIndex != meta.Head || meta.Tail-meta.Head != queued || s.Ledger.HeapSize != heaped || heaped > MaxPendingPrincipal {
 		return errors.New("inconsistent snapshot ledger counts")
+	}
+	count, err := s.PendingKeyCount()
+	if err != nil {
+		return err
+	}
+	if count != keyRequests || count != keyIndexes || keyCounts != 1 {
+		return errors.New("inconsistent snapshot pending key counts")
 	}
 
 	pending := make(map[uint64]RequestRecord)
@@ -158,12 +179,24 @@ func (s *BidState) checkSnapshotPayments(rows []LedgerLeaf) error {
 		}
 		switch r.Status {
 		case PendingKey:
-			pending, err := s.PendingKeyRequest(seq)
-			if err != nil || keyRequests == 0 || !pending.KeyRequest() || pending.Sequence != seq || pending.Kind != r.Kind || pending.KeyID == ([32]byte{}) {
-				return errors.New("invalid pending key snapshot")
+			keyRequest, err := s.PendingKeyRequest(seq)
+			if err != nil {
+				return err
+			}
+			namespace, key := pendingKeyIndex(keyRequest)
+			index, err := s.pendingKeyIndex(namespace, key)
+			if err != nil {
+				return err
+			}
+			if keyRequests == 0 || index != seq {
+				return errors.New("inconsistent snapshot pending key index")
 			}
 			keyRequests--
 		case Rejected, Accepted:
+		case Cancelled:
+			if !(protocol.HubRequest{Kind: r.Kind}).KeyRequest() {
+				return errors.New("non-key request cancelled in snapshot")
+			}
 		case Paid:
 			paid++
 		case Reserved:
@@ -172,7 +205,10 @@ func (s *BidState) checkSnapshotPayments(rows []LedgerLeaf) error {
 			return errors.New("invalid snapshot request status")
 		}
 	}
-	if keyRequests != 0 || paid != meta.Head {
+	if keyRequests != 0 {
+		return errors.New("snapshot contains unindexed pending key requests")
+	}
+	if paid != meta.Head {
 		return errors.New("snapshot payment totals mismatch")
 	}
 	if err := s.checkReservedBalances(pending, rows); err != nil {

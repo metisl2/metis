@@ -246,12 +246,12 @@ This is the unique business timing shared by Sequencer pre-execution, Validator/
 | Stage | Call/Convert | Output and Boundaries |
 | --- | --- | --- |
 | 1. Freeze | Deriving from the parent state: native parameters, native identity and beneficiary addresses, parent L1Anchor, DAGasPrice, parent RewardPool, Bid, parent FIFO maximum payment prefix; frozen T_exec, candidate transaction/coinbase, original value of CandidateInput.prevRandao, public L1PublicationPlan | prevRandao is obtained from candidate inputs, not derived from parent states or the public Open; the new Anchor of the current L1PublicationPlan only follows CL; it is derived and applies a common height transformation in an isolated CL, with the parent state remaining unchanged |
-| 2. BeginBlock + Tx | Per §5.6.2, perform all due but unapplied EL hard fork conversions; complete operations before enabling standard blocks; the L1Origin comparison uses the parent Anchor projection, and the setter is called only once due to the change; the Treasury receives full settlement for the parent penalty; execute transactions and DA deductions according to the standard procedure, with each BaseFeePart settled into Treasury as per §3.3 | User has read-only access to the parent source; EL business roles/rates take effect in the actual call order; subsequent transactions can see previous BaseFee credits; E→M MPT/IMT applies only to genuine regular transactions; system resources are independent |
+| 2. BeginBlock + Tx | Apply due EL hard-fork transitions (§5.6.2) and standard pre-block processing. Settle parent penalties into Treasury, apply the parent L1Origin when it changes and synchronize the KeyReveal DA fee before user transactions. Execute transactions and deduct their DA fees, with each BaseFeePart credited to Treasury (§3.3). | Transactions see the parent source projection and the frozen fee. Subsequent transactions can see previous BaseFee credits. E→M MPT/IMT applies only to ordinary transactions. System resources are accounted for independently. |
 | 3. Withdrawals | In the standard payment phase, Phase 1 parent FIFO prefix, actual EIP-4895, with corresponding CL claims/Custody | No payment is made for new team member items section. |
 | 4. EndBlock export | Export the Hub prefix, applicable Outbox checkpoint and the candidate’s ordered KeyReveal list | Get real EIP-7685 data/commitment; does not consume transaction gas |
 | 5. Economics + Maturity | This candidate quote simulates the Winning Bid deduction ratio and fixed rewards based on the parent pool; the parent Heap uses frozen T_exec as a common FIFO mechanism | Prior to the new claim in this section; recharges in this section do not provide Bid/Reward. |
 | 6. Consume | Resolve authenticated reveals against parent pending requests, then consume the new Hub prefix in sequence and authenticate the Outbox checkpoint | Unauthorized native new identities; team authorization for management roles is separate from entity consumption authorization; new earnings and zero-wait principal are allocated in consumption order |
-| 7. SyncFunds | For accepted payments, verify the real Escrow SubBalance for each request; for rejected payments, record the unique refund rights; synchronize results according to the same numbering. | The credit is temporarily recorded during consumption, and the actual deduction does not result in duplicate credit; atomic conservation |
+| 7. SyncFunds | Resolve deposits and debit accepted principal. Apply KeyReveal fee resolutions in their emitted order. | Accepted principal backs the native credit. Settled fees and tips go to the DA Vault and Coinbase respectively. Refundable fees remain in Escrow. |
 | 8. Publish + FinalizeCandidate | Release verified L1Anchor UPDATE/INHERIT; verify common eligibility conversion, sequential subsequent native configuration, and actual funds; verify that EL L1Origin equals the parent Anchor projection; lock down CL/EL, Withdrawal/requests_hash/execution hash | L1Origin is only written under the BeginBlock condition; the new Anchor uses the earliest NORMAL application; all rollbacks are applied for candidates that have not been submitted. |
 
 ```text
@@ -261,15 +261,17 @@ workCL, workEL = ForkCandidate(parentCL, parentEL)
 ApplyHeightTransition(workCL, ctx.derivedHeight)  // §2.6, isolated CL only
 ApplyDueELUpgradesInOrder(workEL, authenticatedParentExecution, ctx) // §5.6.2
 StandardPreBlock(workEL, ctx.executionProfile)
-ApplyParentL1OriginIfChanged(workEL, ProjectL1Origin(ctx.parentL1Anchor))
 SettleAllParentPenalties(workCL, workEL)
+ApplyParentL1OriginIfChanged(workEL, ProjectL1Origin(ctx.parentL1Anchor))
+SyncKeyRevealDAFeeIfChanged(workEL, ctx.daFeeContext)
 ExecuteStandardTransactionsWithDA(workEL, ctx.txs, ctx.daFeeContext) // per-tx BaseFee settlement: §3.3
 PayParentFIFOUsingEIP4895(workCL, workEL, ctx.frozenPayments)
 requests = EncodeExecutionRequests(ExportHubAndOutbox(workEL, ctx.systemBudgets), candidateInput.keyReveals)
 SimulateCandidateBidAndFixedReward(workCL, ctx.candidateEconomics) // §3.1
 EnqueueMatureParentPrincipal(workCL, ctx.parentHeap, ctx.T_exec, ctx.maturityBudget)
 results = ResolveParentKeyRevealsThenConsumeHubPrefix(workCL, requests, ctx)
-DebitAcceptedDepositsAndSyncResults(workCL, workEL, results, ctx)
+ResolveDepositsAndDebitAcceptedPrincipal(workEL, results.deposits, ctx)
+ApplyOrderedKeyRevealFeeResolutions(workEL, results.keyRevealFees, ctx)
 PublishOrInheritL1Anchor(workCL, ctx.verifiedPublicationPlan)
 VerifySuccessorNativeConfigAndFunds(workCL, ctx, results)
 VerifyAppliedOriginEqualsParentProjection(workEL, ctx.parentL1Anchor)
@@ -284,6 +286,11 @@ The `FinalizeCandidate` step only generates replayable `CandidateTransition` obj
 #### 3.12.4 Encoding, Header Commitments, and Cross-layer Delivery
 
 Family `0x70` carries the exported Hub prefix, `0x71` the enabled Outbox checkpoint and `0x72` the fixed-element SSZ list of KeyReveal commitments in winning-candidate order. Each element is 74 bytes. Omit empty families and hash the remaining families in ascending type order according to EIP-7685. [KeyReveal encoding](../../../spec/state/key-reveal.json) The new type in Metis does not conflict with Ethereum standard values; the Ethereum Validator service is not enabled automatically, and end-to-end processing must be defined independently via the Profile. Unknown/ inactive types are rejected. The actual enabled standard output shares a unique commitment with Metis, but does not occupy a Hub sequence number or budget. The checkpoint remains non-empty output.
+
+For each NORMAL, after applying due EL releases and before executing ordinary transactions, authenticate the Escrow runtime and compare the installed price slot with `2176 × frozen DA gas price`. The frozen price uses the authenticated parent CL parameters and L1 anchor. Only a difference triggers `setKeyRevealDAFee(uint256)`. Genesis initializes the same fee from its authenticated anchor. CL-only results inherit EL.
+
+CL returns up to 32 ordered fee actions after processing the 16 parent reveals and 16 Hub items. Each legal reveal settles its fee, including a business-rejected activation. Admission rejection, beneficiary-only Validator updates and cancellations release only a refund right. For settlement the fixed Escrow returns its authenticated DA fee and tip in two ABI words. EL verifies gross backing, then transfers the DA fee to the DA Vault and the tip to the current NORMAL Coinbase using merged balance changes for aliased addresses. These internal transfers join the block access list and witness and sum to zero in execution supply. Bond resolution retains its separate custody accounting. [Fee actions and selectors](../../../spec/state/key-reveal.json)
+
 
 ```text
 Actual execution result: Metis request_data

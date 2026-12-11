@@ -64,12 +64,18 @@ func (s *Base) Accepted(image *genesis.Image, trust Trust) (checkpoint.VerifiedA
 	return anchor.VerifyAccepted(trust.Route, trust.AcceptedID, s.Evidence)
 }
 
-func (s *Base) CaptureNative(native state.BidState) {
+func (s *Base) CaptureNative(native state.BidState) error {
+	rows, err := native.AuditLedger()
+	if err != nil {
+		return err
+	}
 	s.Config = native.NativeConfig
+	s.Members = make([]state.Member, 0, len(native.Members))
 	for i := uint64(1); i <= uint64(len(native.Members)); i++ {
 		s.Members = append(s.Members, native.Members[i])
 	}
-	s.Ledger = native.Tree.LedgerLeaves()
+	s.Ledger = rows
+	return nil
 }
 
 func (s *Base) NativeState(image *genesis.Image, source, root common.Hash, outbox protocol.OutboxCheckpoint) (state.BidState, error) {

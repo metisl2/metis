@@ -227,21 +227,14 @@ func TestKeyRevealPropagation(t *testing.T) {
 	wait("gateway did not fetch the announced reveal", func() bool { return entry(good) })
 	register(b, 2, gateways[1])
 	wait("late sequencer did not fetch the inventoried reveal", func() bool { return entry(b) })
+	if err := b.host.Network().ClosePeer(gateways[1].ID); err != nil {
+		t.Fatal(err)
+	}
 	if len(b.host.Network().ConnsToPeer(gateways[0].ID)) == 0 {
 		t.Fatal("faulty gateway disconnected before checking source fallback")
 	}
 	if err := bad.host.Close(); err != nil {
 		t.Fatal(err)
-	}
-	good.host.Handle(p2p.KeyRevealsByRequest, func(peer.ID, []byte) ([]byte, error) {
-		served.Add(1)
-		return nil, nil
-	})
-	if _, err := b.pullKeyReveals(ctx, gateways[1].ID, refs); err != nil {
-		t.Fatal(err)
-	}
-	if served.Load() != 0 {
-		t.Fatal("already admitted reveal generated a body request")
 	}
 
 	// Sign the same fixture request again with ML-DSA randomness. Its
@@ -271,9 +264,26 @@ func TestKeyRevealPropagation(t *testing.T) {
 	if err := good.admitKeyReveal(alternate); err != nil {
 		t.Fatalf("distinct valid PoP admission: %v", err)
 	}
+	register(b, 2, gateways[1])
+	wait("reconnected sequencer did not rescan for the missed reveal", func() bool {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		_, ok := b.node.KeyRevealSidecar(alternate.Reveal)
+		return ok
+	})
 	refs, err = b.host.FetchKeyRevealInventory(ctx, gateways[1].ID, protocol.KeyRevealCommitment{})
 	if err != nil || len(refs) != 2 || refs[0].Reference == refs[1].Reference {
 		t.Fatalf("alternate PoP inventory: %v, %v", refs, err)
+	}
+	good.host.Handle(p2p.KeyRevealsByRequest, func(peer.ID, []byte) ([]byte, error) {
+		served.Add(1)
+		return nil, nil
+	})
+	if _, err := b.pullKeyReveals(ctx, gateways[1].ID, refs); err != nil {
+		t.Fatal(err)
+	}
+	if served.Load() != 0 {
+		t.Fatal("already admitted reveals generated a body request")
 	}
 	for _, witness := range rotated.KeyRevealWitnesses[1:] {
 		if err := good.admitKeyReveal(witness); err != nil {

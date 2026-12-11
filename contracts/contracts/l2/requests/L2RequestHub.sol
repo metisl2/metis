@@ -8,27 +8,36 @@ import {Request, RequestKind} from "./Request.sol";
 
 import {BusinessOwner} from "../../shared/access/BusinessOwner.sol";
 
+interface IKeyRevealFeeEscrow {
+    function lockKeyRevealFee(uint64 sequence, address payer, uint256 tip) external payable;
+}
+
 /// @notice Queues execution-layer requests for ordered processing by consensus.
 /// @dev A returned sequence confirms admission to the queue. Consensus decides the outcome after export.
 ///      Every enqueue reverts while QUEUE_CAPACITY requests are pending.
 contract L2RequestHub is SystemAccess, BusinessOwner {
+    bytes32 internal constant KEY_REVEAL_REQUEST_SCHEMA = "METIS_REQUEST_KEY_REVEAL";
+
+    /// @notice Changes the unused creation authorization of an applicant.
+    event SequencerCreationAuthorizationChanged(address indexed applicant, bool authorized);
+
     /// @notice Bind the Hub owner and network and record the runtime release and queue layout.
     /// @param admin Initial Hub owner.
     /// @param network Network instance written into requests.
     constructor(address admin, bytes32 network) BusinessOwner(admin) {
         instance = network;
         appliedRelease = release();
-        layoutID = keccak256("METIS_HUB_LAYOUT_BYTES_QUEUE");
+        layoutID = keccak256("METIS_HUB_LAYOUT_KEY_REVEAL");
     }
     /// @notice Maximum number of requests exported in one system dequeue.
     uint256 public constant BATCH_SIZE = 16;
     /// @notice Maximum number of requests awaiting export.
-    uint64 public constant QUEUE_CAPACITY = 1024;
+    uint64 public constant QUEUE_CAPACITY = 128;
 
     /// @notice Schema identifier attached to requests at enqueue time.
     /// @return Schema identifier for the current request encoding.
     function requestSchema() public pure virtual returns (bytes32) {
-        return "METIS_REQUEST_CURRENT";
+        return KEY_REVEAL_REQUEST_SCHEMA;
     }
 
     /// @notice Return the release number of the current Hub runtime.
@@ -47,6 +56,24 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
     uint256 public appliedRelease;
     /// @notice Identifier of the persisted encoded request queue layout.
     bytes32 public layoutID;
+    /// @notice Whether an applicant has an unused one-time creation authorization.
+    mapping(address applicant => bool) public creationAuthorized;
+
+    /// @notice Authorize an applicant to enqueue one funded creation request.
+    /// @param applicant Intended caller of the creation entry point.
+    function authorizeSequencerCreation(address applicant) external onlyOwner {
+        require(applicant != address(0));
+        creationAuthorized[applicant] = true;
+        emit SequencerCreationAuthorizationChanged(applicant, true);
+    }
+
+    /// @notice Withdraw an applicant's unused authorization.
+    /// @param applicant Intended caller of the creation entry point.
+    function revokeSequencerCreation(address applicant) external onlyOwner {
+        require(applicant != address(0));
+        delete creationAuthorized[applicant];
+        emit SequencerCreationAuthorizationChanged(applicant, false);
+    }
 
     /// @notice Only the fixed deposit escrow may enqueue a funded top-up or reward-pool request.
     /// @param kind Top-up or reward-pool funding.
@@ -122,13 +149,20 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
     /// @notice As Hub owner, propose a validator key and reward beneficiary.
     /// @param beneficiary Nonzero validator reward recipient.
     /// @param keyID Network-scoped native consensus KeyID.
+    /// @param tip Additional Wei escrowed for the block that includes the reveal.
     /// @return sequence Assigned Hub sequence.
-    function appointValidator(address beneficiary, bytes32 keyID) external onlyOwner returns (uint64 sequence) {
+    function appointValidator(address beneficiary, bytes32 keyID, uint256 tip)
+        external
+        payable
+        onlyOwner
+        returns (uint64 sequence)
+    {
         require(beneficiary != address(0));
         require(keyID != bytes32(0));
         Request memory r = prepare(RequestKind.AppointValidator, 0, msg.sender, beneficiary, 0);
         r.keyID = keyID;
-        return enqueue(r);
+        sequence = enqueue(r);
+        IKeyRevealFeeEscrow(L2_DEPOSIT_ESCROW).lockKeyRevealFee{value: msg.value}(sequence, msg.sender, tip);
     }
 
     /// @notice Only the fixed deposit escrow may enqueue a sequencer creation backed by the initial bond.
@@ -142,8 +176,10 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
         external
         returns (uint64 sequence)
     {
-        require(msg.sender == L2_DEPOSIT_ESCROW && beneficiary != address(0));
-        require(keyID != bytes32(0));
+        require(msg.sender == L2_DEPOSIT_ESCROW && creationAuthorized[payer]);
+        require(refund != address(0) && amount > 0 && beneficiary != address(0) && keyID != bytes32(0));
+        delete creationAuthorized[payer];
+        emit SequencerCreationAuthorizationChanged(payer, false);
         Request memory r = prepare(RequestKind.CreateSequencer, 0, payer, refund, amount);
         r.beneficiary = beneficiary;
         r.keyID = keyID;
@@ -153,11 +189,26 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
     /// @notice Request an operator key change for the sequencer, binding the caller and commitment.
     /// @param entity Sequencer identifier.
     /// @param keyID Network-scoped native consensus KeyID.
+    /// @param tip Additional Wei escrowed for the block that includes the reveal.
     /// @return sequence Assigned Hub sequence.
-    function setSequencerKey(uint64 entity, bytes32 keyID) external returns (uint64 sequence) {
+    function setSequencerKey(uint64 entity, bytes32 keyID, uint256 tip) external payable returns (uint64 sequence) {
         require(keyID != bytes32(0));
         Request memory r = prepare(RequestKind.SetSequencerKey, entity, msg.sender, address(0), 0);
         r.keyID = keyID;
+        sequence = enqueue(r);
+        // Forward only the caller's payment to the fixed Escrow.
+        // forge-lint: disable-next-line(arbitrary-send-eth)
+        IKeyRevealFeeEscrow(L2_DEPOSIT_ESCROW).lockKeyRevealFee{value: msg.value}(sequence, msg.sender, tip);
+    }
+
+    /// @notice Request cancellation of an earlier key request. Consensus checks the caller against the pending request.
+    /// @param targetSequence Sequence of the key request to cancel.
+    /// @return sequence Assigned Hub sequence of the cancellation.
+    function cancelKeyRequest(uint64 targetSequence) external returns (uint64 sequence) {
+        require(requestSchema() == KEY_REVEAL_REQUEST_SCHEMA && targetSequence > 0 && targetSequence <= allocated);
+        Request memory r = prepare(RequestKind.CancelKeyRequest, 0, msg.sender, address(0), 0);
+        r.values[0] = targetSequence;
+        r.values[1] = msg.sender == owner() ? 1 : 0;
         return enqueue(r);
     }
 

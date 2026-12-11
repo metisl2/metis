@@ -41,6 +41,9 @@ func TestSnapshotPaymentConsistency(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := BidState{Tree: *New(protocol.NetworkInstanceID{}), Members: map[uint64]Member{1: {PendingGwei: 3}}}
+			if err := storeLedgerValue(&s.Tree, PendingKeyCountNamespace, nil, new(uint64)); err != nil {
+				t.Fatal(err)
+			}
 			s.Custody.UnpaidPrincipalGwei = 3
 			s.ConsumedSequence = 3
 			s.Ledger.HeapSize = 2

@@ -27,16 +27,16 @@
     "codec": "NONE",
     "reference": "Container[reveal:KeyRevealCommitment,size:uint32]",
     "size": "byte length of the standalone SSZ KeyRevealSidecar; transport budget only",
-    "announce-key-reveals": {
+    "key_reveal/announce": {
       "request": "List[reference,64]",
       "response": "empty"
     },
-    "get-key-reveal-inventory": {
+    "key_reveal/inventory": {
       "request": "after:KeyRevealCommitment",
       "response": "List[reference,64]",
       "cursor": "exclusive (sequence, algorithm, KeyID, PoPCommitment), integer order for the first two fields and lexicographic byte order for the last two"
     },
-    "get-key-reveals": {
+    "key_reveal/get": {
       "request": "List[reference,16]",
       "minimumRequestItems": 1,
       "response": "Container[reveals:List[KeyRevealSidecar,16]]",
@@ -57,7 +57,8 @@
       "authorization": "configured core links, registered Validator and Sequencer routes at Gateways, or peers in the same public mesh",
       "validation": "verify canonical algorithm key encoding and recompute network-bound KeyID from response bytes"
     },
-    "maximumQueuedSidecars": 1024
+    "maximumQueuedSidecars": 64,
+    "queuedSidecarCapacityRule": "requestLifecycle.maximumPending * retainedSidecarsPerPendingSequence"
   },
   "validatorAppointment": {
     "compareKeyIDAt": "Hub consumption after candidate reveals",
@@ -217,5 +218,117 @@
       "keyID"
     ],
     "publicKey": "content-addressed off-chain opening"
+  },
+  "requestLifecycle": {
+    "requestSchema": "METIS_REQUEST_KEY_REVEAL",
+    "hubItemBytes": 512,
+    "hubQueueCapacity": 128,
+    "maximumPending": 16,
+    "atCapacity": "reject admissions requiring another PendingKey slot and make their fee and any Bond refundable; parent reveals and earlier cancellations in the same Hub prefix can free slots",
+    "pendingNamespaces": {
+      "creationByApplicant": 24,
+      "rotationBySequencer": 25,
+      "validatorKey": 26,
+      "count": 27
+    },
+    "initialPendingCount": 0,
+    "cancelledRequestStatus": 6,
+    "creation": "fixed Escrow enqueues the actual payer's request and the Hub consumes one authorization from its owner atomically; activation allocates a permanent index with Permission true",
+    "cancelKind": 16,
+    "cancelEncoding": {
+      "entity": 0,
+      "values[0]": "nonzero target sequence below the new request sequence",
+      "values[1]": "0 or 1, whether the actual caller was Hub Owner at enqueue",
+      "applicant": "actual caller",
+      "otherPayloadFields": "canonical zero"
+    },
+    "cancelAuthority": {
+      "create": "original applicant or Hub Owner at enqueue",
+      "rotation": "original applicant or current Sequencer Owner",
+      "validator": "Hub Owner at enqueue"
+    },
+    "ordering": [
+      "authenticate and apply parent reveals by ascending sequence",
+      "consume Hub requests in prefix order",
+      "resolve Bonds and KeyReveal fees"
+    ],
+    "autoCancel": [
+      "successful Sequencer ownership acceptance",
+      "successful Sequencer exit"
+    ],
+    "keyUniqueness": "check current keys of the Validator and all assigned Sequencers at admission and activation; there is no pending KeyID reservation",
+    "validatorWorkingKey": "accept beneficiary-only update and refund its fee without replacing the existing pending request or modifying its target beneficiary"
+  },
+  "fee": {
+    "daGas": 2176,
+    "referenceBytes": {
+      "MLDSA65PublicKey": 1952,
+      "dictionaryMetadata": 38,
+      "commitment": 74,
+      "meterAllowance": 112
+    },
+    "unit": "wei",
+    "price": "checked multiplication of daGas by the frozen DA gas price from the authenticated parent; initialized at Genesis and synchronized with the installed Escrow before ordinary NORMAL transactions if different",
+    "createValue": "bondGwei * 1000000000 + KeyRevealDAFee + tipWei",
+    "otherKeyRequestValue": "KeyRevealDAFee + tipWei",
+    "refundAddress": {
+      "create": "explicit and shared with Bond",
+      "rotationOrValidator": "original payer"
+    },
+    "statuses": {
+      "Missing": 0,
+      "Pending": 1,
+      "Settled": 2,
+      "Refundable": 3,
+      "Refunded": 4
+    },
+    "settlementActions": {
+      "settle": 1,
+      "refund": 2
+    },
+    "maximumResolutionsPerNormal": 32,
+    "resolution": {
+      "settle": "all legal parent reveals, including business rejections; gross DA fee to L2DAFeeVault, gross tip to NORMAL Header.Coinbase",
+      "refund": "admission rejection, beneficiary-only Validator update, explicit cancellation and lifecycle cancellation",
+      "movesFunds": "settle is a native EL transfer; refund grants a pull refund against the fixed EL address"
+    },
+    "storage": {
+      "hubCreationAuthorized": 7,
+      "bondMapping": 0,
+      "daFee": 1,
+      "feeMapping": 2,
+      "escrowLiabilityWei": 3,
+      "feeRecordOffsets": {
+        "payer": 0,
+        "refund": 1,
+        "daFeeWei": 2,
+        "tipWei": 3,
+        "status": 4
+      }
+    },
+    "hubLayoutID": "0xc29d84d3cb0d11082efb2508e7393b10d81618243e7ab0cb0d68b8b2203d949e",
+    "abi": {
+      "authorizeSequencerCreation(address)": "0x69f826d7",
+      "revokeSequencerCreation(address)": "0x008b5fcd",
+      "creationAuthorized(address)": "0x46555b81",
+      "createSequencer(address,address,bytes32,uint64,uint256)": "0x9b9d012a",
+      "setSequencerKey(uint64,bytes32,uint256)": "0x66f36aaf",
+      "appointValidator(address,bytes32,uint256)": "0x5ad67ed9",
+      "cancelKeyRequest(uint64)": "0xc799744b",
+      "increaseKeyRevealTip(uint64)": "0x224905c6",
+      "claimKeyRevealFeeRefund(uint64)": "0x8d3672fe",
+      "keyRevealDAFee()": "0x9f40d57d",
+      "keyRevealFees(uint64)": "0xbccbcfda",
+      "lockKeyRevealFee(uint64,address,uint256)": "0x5269839b",
+      "escrowLiability()": "0xd0ec7666",
+      "setKeyRevealDAFee(uint256)": "0xa985ce16",
+      "resolveKeyRevealFee(uint64,uint8)": "0x4c4e95ba"
+    },
+    "systemReturn": {
+      "setter": "empty",
+      "resolve": "exactly 64 bytes, two ABI uint256 words for daFeeWei and tipWei"
+    },
+    "localSelection": "authenticated parent tip descending, then sequence ascending; selected sidecars encoded in ascending sequence",
+    "nonNormal": "no fee synchronization or resolution"
   }
 }

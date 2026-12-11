@@ -43,6 +43,8 @@ pub(crate) fn request_pop_digest(
 pub const REQUEST_TYPE: u8 = 0x70;
 pub const KEY_REVEAL_TYPE: u8 = 0x72;
 pub const ITEM_BYTES: usize = 16 * 32;
+const INITIAL_SCHEMA: &[u8] = b"METIS_REQUEST_INITIAL";
+const CURRENT_SCHEMA: &[u8] = b"METIS_REQUEST_KEY_REVEAL";
 pub mod kind {
     pub const TOP_UP: u8 = 0;
     pub const FUND_REWARDS: u8 = 1;
@@ -60,6 +62,7 @@ pub mod kind {
     pub const NOMINATE_OWNER: u8 = 13;
     pub const ACCEPT_OWNER: u8 = 14;
     pub const RESTORE_SEQUENCER: u8 = 15;
+    pub const CANCEL_KEY_REQUEST: u8 = 16;
     pub fn funded(kind: u8) -> bool {
         matches!(kind, TOP_UP | FUND_REWARDS | CREATE_SEQUENCER)
     }
@@ -80,39 +83,61 @@ sol! {
        bytes32 keyID;
    }
 }
+impl HubRequest {
+    pub(crate) fn validate_cancel(&self) -> Result<()> {
+        let mut schema = [0; 32];
+        schema[..CURRENT_SCHEMA.len()].copy_from_slice(CURRENT_SCHEMA);
+        ensure!(
+            self.schema.0 == schema
+                && self.values[0] != 0
+                && self.values[0] < self.sequence
+                && self.values[1] <= 1
+                && self.values[2..] == [0; 3]
+                && self.entity == 0
+                && !self.applicant.is_zero()
+                && self.recipient.is_zero()
+                && self.amount == 0
+                && self.beneficiary.is_zero()
+                && self.keyID.is_zero(),
+            "noncanonical key request cancellation"
+        );
+        Ok(())
+    }
+}
+pub(crate) const MAX_REQUEST_PREFIX: usize = 16;
+
 pub fn decode_prefix(raw: &[u8], current_from: u64) -> Result<Vec<HubRequest>> {
-    const MAX_ITEMS: usize = 16;
     ensure!(
-        raw.len() <= 64 + MAX_ITEMS * (64 + ITEM_BYTES),
+        raw.len() <= 64 + MAX_REQUEST_PREFIX * (64 + ITEM_BYTES),
         "Hub prefix exceeds byte budget"
     );
     let items =
         <sol_data::Array<sol_data::Bytes> as alloy_sol_types::SolType>::abi_decode_validate(raw)?;
     ensure!(
-        items.len() <= MAX_ITEMS && items.abi_encode() == raw,
+        items.len() <= MAX_REQUEST_PREFIX && items.abi_encode() == raw,
         "noncanonical Hub prefix"
     );
     items
         .into_iter()
         .map(|item| {
             ensure!(item.len() == ITEM_BYTES, "invalid Hub item length");
-            let initial = item.starts_with(b"METIS_REQUEST_INITIAL");
+            let initial = item.starts_with(INITIAL_SCHEMA);
             let request = if initial {
                 HubRequest::abi_decode_params_validate(&item)?
             } else {
                 HubRequest::abi_decode_validate(&item)?
             };
             let label = if initial {
-                b"METIS_REQUEST_INITIAL".as_slice()
+                INITIAL_SCHEMA
             } else {
-                b"METIS_REQUEST_CURRENT".as_slice()
+                CURRENT_SCHEMA
             };
             let mut schema = [0; 32];
             schema[..label.len()].copy_from_slice(label);
             ensure!(
                 request.schema.0 == schema
                     && initial == (request.enqueued < current_from)
-                    && request.kind <= kind::RESTORE_SEQUENCER,
+                    && request.kind <= kind::CANCEL_KEY_REQUEST,
                 "Hub request schema mismatch"
             );
             let canonical = if initial {
@@ -124,6 +149,9 @@ pub fn decode_prefix(raw: &[u8], current_from: u64) -> Result<Vec<HubRequest>> {
                 canonical.as_slice() == item.as_ref(),
                 "noncanonical Hub item"
             );
+            if request.kind == kind::CANCEL_KEY_REQUEST {
+                request.validate_cancel()?;
+            }
             Ok(request)
         })
         .collect()
