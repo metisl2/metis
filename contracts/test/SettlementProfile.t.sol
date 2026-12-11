@@ -13,8 +13,41 @@ import {
     productionSettlementProfile,
     settlementInstanceID
 } from "../contracts/l1/SettlementProfile.sol";
+import {ProofConfig, childProgramsCommitment, ZIREN_JOURNAL_SCHEMA} from "../contracts/l1/SettlementRange.sol";
 
 contract SettlementProfileTest is Test {
+    /// @dev The vector's program is that of its proof configuration and verifier key hash.
+    function checkVectorProgram(string memory json, SettlementProgram memory program) private pure {
+        ProofConfig memory config = ProofConfig(
+            vm.parseJsonBytes32(json, ".proofConfig.aggregationVkey"),
+            vm.parseJsonBytes32(json, ".proofConfig.rangeVkeyCommitment"),
+            vm.parseJsonBytes32(json, ".proofConfig.daVkeyCommitment"),
+            vm.parseJsonBytes32(json, ".proofConfig.signatureVkeyCommitment"),
+            vm.parseJsonBytes32(json, ".proofConfig.rollupConfigHash")
+        );
+        assertEq(program.aggregationProgramID, config.aggregationVkey);
+        assertEq(program.childProgramsCommitment, childProgramsCommitment(config));
+        assertEq(program.verificationKeyCommitment, vm.parseJsonBytes32(json, ".verifierHash"));
+        assertEq(program.backendJournalSchema, ZIREN_JOURNAL_SCHEMA);
+    }
+
+    function deployedConfig() private pure returns (ProofConfig memory) {
+        return ProofConfig(
+            keccak256("aggregation"), keccak256("range"), keccak256("da"), keccak256("signature"), keccak256("rollup")
+        );
+    }
+
+    function deployedProgram(ProofConfig memory config, address range) private pure returns (bytes32) {
+        return settlementProgramCommitment(
+            SettlementProgram(
+                config.aggregationVkey,
+                childProgramsCommitment(config),
+                ProfiledVerifierFixture(range).VERIFIER_HASH(),
+                ZIREN_JOURNAL_SCHEMA
+            )
+        );
+    }
+
     function testProductionProfileVector() external {
         string memory json = vm.readFile("../spec/testvectors/da/settlement-profile.json");
         SettlementProgram memory program = SettlementProgram(
@@ -23,6 +56,7 @@ contract SettlementProfileTest is Test {
             vm.parseJsonBytes32(json, ".settlementProgram.verificationKeyCommitment"),
             vm.parseJsonBytes32(json, ".settlementProgram.backendJournalSchema")
         );
+        checkVectorProgram(json, program);
         bytes32 commitment = settlementProgramCommitment(program);
         assertEq(commitment, vm.parseJsonBytes32(json, ".commitment"));
         address registry = vm.parseJsonAddress(json, ".history");
@@ -55,14 +89,25 @@ contract SettlementProfileTest is Test {
         );
         assertEq(profile, vm.parseJsonBytes32(json, ".profile"));
 
+        // A deployed settlement's program commits to its genesis proof configuration and its verifier.
+        ProofConfig memory config = deployedConfig();
+        address range = address(new ProfiledVerifierFixture(0));
+        commitment = deployedProgram(config, range);
+        profile = productionSettlementProfile(
+            network,
+            keccak256(abi.encode(keccak256("METIS_SOURCE_PROFILE_SCHEDULE_V1"), schedule)),
+            1,
+            HistoryRegistry(registry),
+            commitment
+        );
         bytes32 genesis = vm.parseJsonBytes32(json, ".genesisHash");
-        L1Settlement implementation =
-            new L1Settlement(HistoryRegistry(registry), new ProfiledVerifierFixture(profile), 0, 0, 0, commitment);
+        L1Settlement implementation = new L1Settlement(HistoryRegistry(registry), range, 0, 0, 0, commitment);
         L1Settlement.GenesisAnchor memory anchor = L1Settlement.GenesisAnchor(network, network, network, network);
         address predicted = vm.computeCreateAddress(address(this), vm.getNonce(address(this)));
         bytes32 instance = settlementInstanceID(block.chainid, genesis, predicted);
-        bytes memory init =
-            abi.encodeCall(L1Settlement.initialize, (address(this), network, instance, profile, schedule, anchor));
+        bytes memory init = abi.encodeCall(
+            L1Settlement.initialize, (address(this), network, instance, profile, schedule, anchor, config)
+        );
         L1Settlement first =
             L1Settlement(address(new TransparentUpgradeableProxy(address(implementation), address(this), init)));
         assertEq(first.settlementInstance(), instance);
@@ -72,7 +117,8 @@ contract SettlementProfileTest is Test {
         new TransparentUpgradeableProxy(address(implementation), address(this), init);
         predicted = vm.computeCreateAddress(address(this), vm.getNonce(address(this)));
         bytes32 other = settlementInstanceID(block.chainid, genesis, predicted);
-        init = abi.encodeCall(L1Settlement.initialize, (address(this), network, other, profile, schedule, anchor));
+        init =
+            abi.encodeCall(L1Settlement.initialize, (address(this), network, other, profile, schedule, anchor, config));
         L1Settlement second =
             L1Settlement(address(new TransparentUpgradeableProxy(address(implementation), address(this), init)));
         assertEq(second.settlementInstance(), other);

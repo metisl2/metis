@@ -29,11 +29,11 @@ func TestCanonicalSettlement(t *testing.T) {
 		t.Fatal(err)
 	}
 	// SettlementPublicValues provides the network, route, BatchID and parent/post anchors.
-	var facts [27]common.Hash
+	var facts [26]common.Hash
 	for i := range facts {
 		facts[i] = common.Hash(vector.PublicValues[i*32 : (i+1)*32])
 	}
-	parent, post := facts[7:17], facts[17:]
+	parent, post := facts[6:16], facts[16:]
 	head := func(anchor []common.Hash) protocol.Head {
 		return protocol.Head{H: anchor[0].Big().Uint64(), E: anchor[3].Big().Uint64(),
 			BlockID: anchor[1], ConsensusRoot: anchor[2], ExecutionHash: anchor[4], ExecutionRoot: anchor[5]}

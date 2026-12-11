@@ -13,6 +13,7 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/execution"
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
@@ -179,7 +180,8 @@ func (n *Node) storeNative(s state.BidState) error {
 	if err != nil {
 		return err
 	}
-	proof, err := s.SnapshotProof(nil)
+	// The published source leaf is opened too, for ReplayParent at this height.
+	proof, err := s.SnapshotProof(nil, state.TypedKey{Namespace: genesis.SourceAnchorNamespace})
 	if err != nil {
 		return err
 	}

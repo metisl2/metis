@@ -1,5 +1,5 @@
 use alloy_primitives::hex;
-use metis_protocol::l1::{FinalityConflict, advancing_anchor, authenticate};
+use metis_protocol::l1::{Finality, FinalityConflict, advancing_anchor, authenticate, external};
 use serde_json::Value;
 #[test]
 fn fulu_genesis() {
@@ -14,6 +14,67 @@ fn fulu_genesis() {
     );
     e["header"]["baseFeePerGas"] = "0x11".into();
     assert!(authenticate(&auth, &e).is_err());
+}
+
+/// Without the light client an evidence still gives the same Anchor, bound to
+/// its execution header, but its finality is the caller's to show.
+#[test]
+fn external_finality() {
+    let auth: Value =
+        serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
+    let e: Value =
+        serde_json::from_str(include_str!("../../../spec/genesis/evidence.json")).unwrap();
+    let anchor = authenticate(&auth, &e).unwrap();
+    assert_eq!(external(&auth, &e).unwrap(), anchor);
+    assert_eq!(Finality::External.anchor(&auth, &e).unwrap(), anchor);
+
+    // Only the finalized header and the execution header are read.
+    let mut bare = serde_json::json!({ "light": { "version": e["light"]["version"], "data": {
+        "finalized_header": e["light"]["data"]["finalized_header"],
+    } }, "header": e["header"] });
+    assert!(authenticate(&auth, &bare).is_err());
+    assert_eq!(external(&auth, &bare).unwrap(), anchor);
+
+    // The execution header is the one the finalized header's body proves, and
+    // every field of the Anchor comes from it.
+    for field in [
+        "baseFeePerGas",
+        "stateRoot",
+        "timestamp",
+        "number",
+        "excessBlobGas",
+    ] {
+        let mut changed = bare.clone();
+        changed["header"][field] = "0x11".into();
+        assert!(external(&auth, &changed).is_err(), "{field}");
+    }
+    let slot = &mut bare["light"]["data"]["finalized_header"]["beacon"]["slot"];
+    *slot = (slot.as_str().unwrap().parse::<u64>().unwrap() + 1)
+        .to_string()
+        .into();
+    assert!(external(&auth, &bare).is_err(), "slot");
+
+    // A successor must advance in slot and in execution number.
+    let history = serde_json::json!({ "Evidence": e });
+    assert!(
+        Finality::External
+            .successor(&auth, &anchor, &history)
+            .is_err()
+    );
+    let mut older = anchor.clone();
+    older.slot -= 1;
+    assert!(
+        Finality::External
+            .successor(&auth, &older, &history)
+            .is_err()
+    );
+    older.number -= 1;
+    assert_eq!(
+        Finality::External
+            .successor(&auth, &older, &history)
+            .unwrap(),
+        anchor
+    );
 }
 
 #[test]

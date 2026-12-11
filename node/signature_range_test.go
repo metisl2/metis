@@ -166,7 +166,7 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 		if err := n.PublishSettlement(protocol.SettlementView{Network: j.NetworkInstanceID, Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{9}, Finalized: &head, FinalizedID: final.ID, FinalizedRecords: []protocol.FinalizedRange{final}}); err != nil {
 			t.Fatal(err)
 		}
-		if err := n.InstallFinalizedRange(t.Context(), m, nil); err != nil {
+		if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil); err != nil {
 			t.Fatal(err)
 		}
 		replaced, err := replacement.ID()

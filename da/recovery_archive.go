@@ -26,18 +26,21 @@ func CheckRecoveryDomains(pair []RecoveryArchive) error {
 }
 
 // RecoveryCoverage is issued only after the recovery verifier has independently
-// restored the specific finalized Batch from each configured failure domain.
+// restored the Batches of the specific finalized settlement from each configured
+// failure domain.
 type RecoveryCoverage struct {
-	manifest BatchManifest
-	accepted common.Hash
-	domains  [2]string
+	manifests SettledManifests
+	accepted  common.Hash
+	domains   [2]string
 }
 
-func (c RecoveryCoverage) Batch() (BatchManifest, common.Hash, [2]string) {
-	return c.manifest, c.accepted, c.domains
+// Settlement returns the manifests of the recovered settlement, its Accepted ID
+// and the failure domains. The manifests are empty in the zero coverage.
+func (c RecoveryCoverage) Settlement() (SettledManifests, common.Hash, [2]string) {
+	return c.manifests, c.accepted, c.domains
 }
 
-func VerifyRecoveryPair(pair []RecoveryArchive, target protocol.FinalizedRange, recover func(RecoveryArchive) (BatchManifest, error)) (RecoveryCoverage, error) {
+func VerifyRecoveryPair(pair []RecoveryArchive, target protocol.FinalizedRange, recover func(RecoveryArchive) (SettledManifests, error)) (RecoveryCoverage, error) {
 	var c RecoveryCoverage
 	if err := CheckRecoveryDomains(pair); err != nil {
 		return c, err
@@ -55,16 +58,22 @@ func VerifyRecoveryPair(pair []RecoveryArchive, target protocol.FinalizedRange, 
 			return RecoveryCoverage{}, errors.New("duplicate or invalid recovery mount")
 		}
 		first = info
-		m, err := recover(a)
+		s, err := recover(a)
 		if err != nil {
 			return RecoveryCoverage{}, fmt.Errorf("archive %s: %w", a.FailureDomain, err)
 		}
-		id, err := m.ID()
-		if err != nil || id != target.BatchID || m.EndHeight != target.Head.H || m.LastBlockID != target.Head.BlockID {
+		if err := s.Check(); err != nil {
+			return RecoveryCoverage{}, fmt.Errorf("archive %s: %w", a.FailureDomain, err)
+		}
+		id, err := s.ID()
+		if err != nil || id != target.BatchID || s.Last().EndHeight != target.Head.H || s.Last().LastBlockID != target.Head.BlockID {
 			return RecoveryCoverage{}, errors.Join(err, errors.New("archive recovered a different finalized batch"))
 		}
+		if c.manifests != nil && !c.manifests.Equal(s) {
+			return RecoveryCoverage{}, errors.New("archives recovered different Batches")
+		}
 		c.domains[i] = a.FailureDomain
-		c.manifest = m
+		c.manifests = s
 	}
 	c.accepted = target.ID
 	return c, nil

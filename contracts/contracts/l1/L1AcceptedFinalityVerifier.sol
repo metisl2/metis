@@ -25,7 +25,7 @@ contract L1AcceptedFinalityVerifier {
     constructor(L1Settlement settlement_, IProofVerifier verifier_) {
         if (
             address(settlement_).code.length == 0 || address(verifier_).code.length == 0
-                || address(verifier_) == address(settlement_.rangeVerifier())
+                || address(verifier_) == settlement_.rangeVerifier()
         ) revert InvalidEvidence();
         if (
             settlement_.settlementProgram() != 0

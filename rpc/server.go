@@ -13,6 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/node"
 	"github.com/ethereum/go-ethereum/rpc"
 
+	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/internal/nodeversion"
 	"github.com/metisl2/metis/protocol"
@@ -48,6 +49,9 @@ type InstalledView interface {
 	LedgerStateAt(context.Context, uint64) (protocol.Head, state.BidState, error)
 	NativeStateAt(uint64) (protocol.Head, state.BidState, error)
 	PublicKey(protocol.KeyRecord) ([]byte, error)
+	ReplayInput(context.Context, uint64) (*chainview.ReplayInput, error)
+	ReplayWitnessPart(ctx context.Context, height, offset, size uint64) ([]byte, error)
+	ReplayParent(context.Context, uint64) (*chainview.ReplayParent, error)
 }
 type Clock interface{ Now() uint64 }
 
@@ -64,16 +68,20 @@ type metisAPI struct {
 }
 
 // NewServer serves views whose backing stores stay open for the server lifetime.
-func NewServer[V InstalledView](view func() V, pool Pool, clock Clock) (*rpc.Server, error) {
+func NewServer[V InstalledView](view func() V, pool Pool, clock Clock, opts ...Option) (*rpc.Server, error) {
 	s := rpc.NewServer()
 	s.SetBatchLimits(node.DefaultConfig.BatchRequestLimit, node.DefaultConfig.BatchResponseMaxSize)
 	openState := func() (InstalledView, func()) { return view(), func() {} }
-	err := node.RegisterApis(APIs(view, openState, pool, clock, nil), nil, s)
+	err := node.RegisterApis(APIs(view, openState, pool, clock, nil, opts...), nil, s)
 	return s, err
 }
 
 // APIs constructs the services once so all transports share execution resources.
-func APIs[V InstalledView](view func() V, openState func() (InstalledView, func()), pool Pool, clock Clock, events *Subscriptions) []rpc.API {
+func APIs[V InstalledView](view func() V, openState func() (InstalledView, func()), pool Pool, clock Clock, events *Subscriptions, opts ...Option) []rpc.API {
+	var o options
+	for _, opt := range opts {
+		opt(&o)
+	}
 	read := func() InstalledView { return view() }
 	eth := &ethAPI{openState: openState, read: read, pool: pool, oracle: execution.NewGasPriceOracle(read().ExecutionChain().Config()), traceSlots: make(traceSlots, maxConcurrentTraces)}
 	apis := []rpc.API{
@@ -82,7 +90,7 @@ func APIs[V InstalledView](view func() V, openState func() (InstalledView, func(
 		{Namespace: "web3", Service: web3API{version: "Metis/" + nodeversion.Current.Version}},
 		{Namespace: "txpool", Service: &poolAPI{eth}},
 		{Namespace: "debug", Service: &debugAPI{openState: openState, slots: eth.traceSlots}},
-		{Namespace: "metis", Service: &nativeAPI{openState: openState, read: read}},
+		{Namespace: "metis", Service: &nativeAPI{openState: openState, read: read, replayConfig: o.replayConfig}},
 	}
 	if events != nil {
 		apis = append(apis, rpc.API{Namespace: "eth", Service: &subscriptionAPI{read, events}})

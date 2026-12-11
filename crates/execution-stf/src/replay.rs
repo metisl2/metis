@@ -5,8 +5,9 @@ use crate::{
 };
 use alloy_consensus::Header;
 use alloy_eips::eip7685::Requests;
-use alloy_primitives::{B256, Bytes, keccak256};
+use alloy_primitives::{B256, Bytes, U256, keccak256};
 use alloy_rlp::{decode_exact, encode};
+use alloy_sol_types::SolValue;
 use anyhow::{Context as _, Result, ensure};
 use metis_protocol::normal::{Bid, ReplayIdentity, ReplayInputs, ReplayRecord, WitnessSections};
 
@@ -300,7 +301,7 @@ impl OutboxSchedule {
 }
 
 /// Identity fields from the operator-selected Genesis manifest.
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct GenesisIdentity {
     pub instance: B256,
@@ -322,6 +323,7 @@ pub struct RangeReplay {
     execution_genesis: u64,
     upgrades: [u64; 2],
     authority: serde_json::Value,
+    finality: metis_protocol::l1::Finality,
     published: metis_protocol::l1::Anchor,
     pending: Option<metis_protocol::l1::Anchor>,
     applied: [u8; 32],
@@ -331,32 +333,28 @@ pub struct RangeReplay {
 }
 
 impl RangeReplay {
+    /// `finality` says who shows that the L1 sources are finalized history:
+    /// the authority's light client, or the caller. With
+    /// [`Finality::External`](metis_protocol::l1::Finality::External) the
+    /// caller must authenticate the execution block of the source this
+    /// returns as [`published`](Self::published), and of every
+    /// [`pending`](Self::pending) source after an advance that was given a
+    /// History.
     pub fn from_genesis(
         head: metis_protocol::normal::Head,
         identity: GenesisIdentity,
         outbox_schedule: Option<OutboxSchedule>,
         authority: serde_json::Value,
+        finality: metis_protocol::l1::Finality,
         evidence: &serde_json::Value,
     ) -> Result<Self> {
-        let published = metis_protocol::l1::authenticate(&authority, evidence)?;
+        let published = finality.anchor(&authority, evidence)?;
         ensure!(
-            head.h == 0
-                && head.time == published.time
-                && identity.instance != B256::ZERO
-                && identity.chain_id != 0,
+            head.h == 0 && head.time == published.time,
             "invalid Genesis cursor"
         );
-        let profile: Profile = serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
+        let profile = checked_profile(&identity)?;
         use metis_protocol::{BlockIDDomain, Hash, execution_config::GenesisHeader};
-        ensure!(
-            identity.execution_profile == profile.id,
-            "unsupported Genesis execution profile"
-        );
-        ensure!(
-            identity.upgrades == [0, 0]
-                || (identity.upgrades[0] > 0 && identity.upgrades[0] < identity.upgrades[1]),
-            "unordered Hub upgrades"
-        );
         let (protocol_profile, execution_profile) = profile.profiles_at(identity.upgrades, 0);
         let header = GenesisHeader {
             instance: identity.instance.0,
@@ -385,6 +383,7 @@ impl RangeReplay {
             chain_id: identity.chain_id,
             upgrades: identity.upgrades,
             authority,
+            finality,
             published,
             pending: None,
             applied,
@@ -393,8 +392,103 @@ impl RangeReplay {
             ethereum_genesis,
         })
     }
+    /// Start at an accepted non-Genesis parent, authenticating the cursor
+    /// state a replay from Genesis would have carried to it:
+    ///
+    /// - the common head, from the parent's result header and the execution
+    ///   header it names. The result header gives the height, time, consensus
+    ///   root and execution hash, and its root gives the BlockID, which must
+    ///   be the parent anchor's and which the caller binds. The result header
+    ///   does not carry the execution height or state root, so they are read
+    ///   from the execution header whose hash it commits to;
+    /// - the published L1 source, from the parent CL state (`L1_ANCHOR`);
+    /// - whether that source is already projected into the execution state,
+    ///   from the latest L1Origin record in the parent execution state.
+    ///
+    /// A pending successor is not carried: the caller supplies its History
+    /// again at the first height that needs it, which authenticates it the same
+    /// way. The Outbox checkpoint is the parent anchor's, bound by the caller.
+    ///
+    /// `finality` is as in [`from_genesis`](Self::from_genesis). The published
+    /// source is authenticated by the parent CL state under either.
+    pub fn from_parent(
+        identity: GenesisIdentity,
+        execution_genesis: u64,
+        outbox_schedule: Option<OutboxSchedule>,
+        authority: serde_json::Value,
+        finality: metis_protocol::l1::Finality,
+        parent: ParentState<'_>,
+    ) -> Result<Self> {
+        use metis_protocol::{Hash, NetworkInstanceID};
+        use ssz::Decode;
+        let profile = checked_profile(&identity)?;
+        let header = metis_protocol::normal::Header::from_ssz_bytes(parent.header)
+            .map_err(|e| anyhow::anyhow!("parent header SSZ: {e:?}"))?;
+        ensure!(
+            header.network_id == identity.instance.0 && header.height > 0,
+            "parent header outside this network"
+        );
+        ensure!(
+            keccak256(parent.execution_header).0 == header.execution_hash,
+            "parent execution header mismatch"
+        );
+        let execution: Header = decode_exact(parent.execution_header)?;
+        ensure!(
+            execution.number >= execution_genesis,
+            "parent before execution Genesis"
+        );
+        let head = header.head(execution.number, execution.state_root.0);
+        let version = profile.auth_version.0;
+        let ethereum_genesis: B256 = serde_json::from_value(authority["genesis"].clone())?;
+        let source = parent.published.value_root(&authority, version)?;
+        metis_protocol::native::authenticate_source(
+            NetworkInstanceID(Hash(identity.instance.0)),
+            Hash(head.consensus_root),
+            parent.source_frontier,
+            source,
+        )?;
+        let projected = latest_origin(
+            head.execution_root.into(),
+            parent.origin_nodes,
+            profile.addresses["L1Origin"],
+        )? == [
+            U256::from(parent.published.number),
+            U256::from(parent.published.time),
+            U256::from_be_bytes(parent.published.execution),
+            U256::from_be_bytes(parent.published.state),
+            U256::from_be_bytes(ethereum_genesis.0),
+            U256::from_be_bytes(version),
+        ];
+        Ok(Self {
+            execution_genesis,
+            outbox_schedule,
+            outbox: parent.outbox,
+            head,
+            instance: identity.instance,
+            chain_id: identity.chain_id,
+            upgrades: identity.upgrades,
+            authority,
+            finality,
+            published: parent.published,
+            pending: None,
+            // A value root is never zero, so an unprojected source is projected
+            // by the next NORMAL block, as in a replay from Genesis.
+            applied: if projected { source } else { [0; 32] },
+            origin_storage_root: None,
+            version,
+            ethereum_genesis,
+        })
+    }
     pub fn outbox(&self) -> Option<metis_protocol::bridge::Checkpoint> {
         self.outbox
+    }
+    /// The published L1 source.
+    pub fn published(&self) -> &metis_protocol::l1::Anchor {
+        &self.published
+    }
+    /// The authenticated successor not yet published, if any.
+    pub fn pending(&self) -> Option<&metis_protocol::l1::Anchor> {
+        self.pending.as_ref()
     }
     pub fn head(&self) -> &metis_protocol::normal::Head {
         &self.head
@@ -462,7 +556,7 @@ impl RangeReplay {
         let da_price = replay.native.price(&self.published).try_into()?;
         let parent = self.published.value_root(&self.authority, self.version)?;
         let new = history
-            .map(|h| metis_protocol::l1::successor(&self.authority, &self.published, h))
+            .map(|h| self.finality.successor(&self.authority, &self.published, h))
             .transpose()?;
         let plan = input.open.publication_plan;
         if new.is_some() || plan != parent {
@@ -522,4 +616,71 @@ impl RangeReplay {
         self.head = head;
         Ok((output.map(|b| b.public), auth))
     }
+}
+
+/// Parent state a [`RangeReplay`] starts from, authenticated by
+/// [`RangeReplay::from_parent`].
+pub struct ParentState<'a> {
+    /// SSZ `normal::Header` of the parent height.
+    pub header: &'a [u8],
+    /// RLP of the execution header the parent header names by hash: the
+    /// parent's own block for a NORMAL, else the last block before it.
+    pub execution_header: &'a [u8],
+    /// Outbox checkpoint of the parent anchor.
+    pub outbox: Option<metis_protocol::bridge::Checkpoint>,
+    /// L1 source the parent CL state publishes.
+    pub published: metis_protocol::l1::Anchor,
+    /// CL frontier opening the `L1_ANCHOR` leaf against the parent consensus root.
+    pub source_frontier: &'a [u8],
+    /// Execution trie nodes, against the parent execution root, of the
+    /// L1Origin account, its slot 0 and the five slots of its latest record.
+    pub origin_nodes: Vec<Bytes>,
+}
+
+fn checked_profile(identity: &GenesisIdentity) -> Result<Profile> {
+    ensure!(
+        identity.instance != B256::ZERO && identity.chain_id != 0,
+        "invalid network identity"
+    );
+    let profile: Profile = serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
+    ensure!(
+        identity.execution_profile == profile.id,
+        "unsupported Genesis execution profile"
+    );
+    ensure!(
+        identity.upgrades == [0, 0]
+            || (identity.upgrades[0] > 0 && identity.upgrades[0] < identity.upgrades[1]),
+        "unordered Hub upgrades"
+    );
+    Ok(profile)
+}
+
+/// The latest L1Origin record `(blockNumber, timestamp, blockHash, stateRoot,
+/// ethereumNetworkIdentity, authenticationVersion)` in the execution state
+/// `root`, opened from `nodes`. Storage: slot 0 packs `latestSequence` (low 8 bytes) and
+/// `recordCount`; `records` is the mapping at slot 1, five slots per record,
+/// the first packing `blockNumber` (low 8 bytes) and `timestamp`.
+pub fn latest_origin(
+    root: B256,
+    nodes: Vec<Bytes>,
+    origin: alloy_primitives::Address,
+) -> Result<[U256; 6]> {
+    // L1Origin.CAPACITY, the profile's OriginCapacity.
+    const CAPACITY: u64 = 16;
+    let state = crate::State::open(root, nodes, vec![])?;
+    let account = state.account(origin)?.context("missing L1Origin")?;
+    let slot = |key: U256| state.storage_value(key, account.storage_root);
+    let low64 = |word: U256| U256::from(word.as_limbs()[0]);
+    let latest = low64(slot(U256::ZERO)?).to::<u64>() % CAPACITY;
+    let base =
+        U256::from_be_bytes(keccak256((U256::from(latest), U256::from(1)).abi_encode_params()).0);
+    let packed = slot(base)?;
+    Ok([
+        low64(packed),
+        low64(packed >> 64),
+        slot(base + U256::from(1))?,
+        slot(base + U256::from(2))?,
+        slot(base + U256::from(3))?,
+        slot(base + U256::from(4))?,
+    ])
 }

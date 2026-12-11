@@ -139,8 +139,7 @@ Adhere to the unified Hash Policy per Main Specification §9.3.1: Metis custom A
 | `EpochIMTLib` / `RangeProofLib` | Real incremental Append, fixed 32-layer root and consecutive leaf proof | Maintain left-right order, explicit empty auxiliary nodes, fully consumed |
 | `RLPReaderLib` / `MPTProofLib` | Ethereum Accounts and Storage Presence/Non-presence Proof | Historical standard RLP/Trie, strict encoding and complete authentication path |
 | `SSZProofLib` | Beacon Header/State/Checkpoint Bounded Branch | SHA-256, actual history Schema/gindex, not native Consensus SMT |
-| `KZGOpeningLib` | EIP-4844 Point Evaluation Native Pre-compilation | Fixed input/output check, bound to OpeningDigest, does not independently determine the equivalence of DA data |
-| `SettlementHashLib` | BatchID, Blob Root, OpeningDigest, AcceptedID | Keccak-256 + independent domain; strictly encoded according to Manifest/PublicValues specifications, following DA/ZK standards |
+| `SettlementHashLib` | BatchID, Blob Root, AcceptedID, multi-Batch `batch`/`replay` folds | Keccak-256 + independent domain; strictly encoded according to Manifest/PublicValues specifications, following DA/ZK standards |
 | `HistoryHashLib` | CheckpointID and other Metis custom historical identity attributes | Keccak-256 + independent domain; shares a standardized ABI per DA/ZK §10, does not replace the standard Beacon SSZ proof |
 | `GasEnvelopeLib` | History: Under fork, layer-by-layer sufficient resources are called. | Do not use ServiceGasUnits or simulation instead of actual inspection |
 | `AssetTransferLib` | SafeERC20, true balance difference, standard native payment | Real 1:1, restricted access; funds cannot be used independently |

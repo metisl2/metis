@@ -36,13 +36,13 @@ func readArchiveObject(path string, size int) ([]byte, error) {
 }
 
 // Verify authenticates the publication history and restores its full prefix from root.
-func Verify(ctx context.Context, image *genesis.Image, route, root string, target protocol.FinalizedRange) (_ da.BatchManifest, err error) {
-	var empty da.BatchManifest
+func Verify(ctx context.Context, image *genesis.Image, route, root string, target protocol.FinalizedRange) (_ da.SettledManifests, err error) {
+	var empty da.SettledManifests
 	dirName := filepath.Join(root, "finality", target.ID.Hex())
 	if _, err := os.Stat(dirName); errors.Is(err, os.ErrNotExist) {
 		dirName = filepath.Join(root, "finality")
 	}
-	batches, err := l1sync.VerifyPublicationPrefix(ctx, image, route, dirName, target.Head.H, target.ID)
+	settlements, err := l1sync.VerifyPublicationPrefix(ctx, image, route, dirName, target.Head.H, target.ID)
 	if err != nil {
 		return empty, err
 	}
@@ -59,31 +59,54 @@ func Verify(ctx context.Context, image *genesis.Image, route, root string, targe
 		return empty, err
 	}
 	defer func() { err = errors.Join(err, workspace.Close()) }()
-	for _, b := range batches {
-		if err := RestoreBatch(ctx, image, root, workspace, b); err != nil {
+	for _, s := range settlements {
+		if err := RestoreSettlement(ctx, image, root, workspace, s); err != nil {
 			return empty, err
 		}
 	}
-	last := batches[len(batches)-1]
+	last := settlements[len(settlements)-1]
 	head := workspace.Head()
 	want := target.Head
 	if want.Time == 0 {
 		// The L1 StateAnchor omits the consensus timestamp.
 		want.Time = head.Time
 	}
-	if last.ID != target.ID || head != want || last.Accepted.BatchID != target.BatchID || target.Outbox == nil || last.Accepted.Outbox != *target.Outbox {
+	if last.AcceptedID != target.ID || head != want || last.Accepted.BatchID != target.BatchID || target.Outbox == nil || last.Accepted.Outbox != *target.Outbox {
 		return empty, errors.New("archive recovered a different Accepted endpoint")
 	}
 	missing, err := workspace.History().MissingReplayPublicKeys()
 	if err != nil || len(missing) > 0 {
 		return empty, errors.Join(err, errors.New("incomplete recovered public keys"))
 	}
-	return last.Manifest, nil
+	// The caller ties the finalized range to the manifests of its settlement.
+	settled := make(da.SettledManifests, 0, len(last.Batches))
+	for _, b := range last.Batches {
+		settled = append(settled, b.Manifest)
+	}
+	return settled, nil
 }
 
-// RestoreBatch replays one Batch against a publication authenticated by the caller.
-func RestoreBatch(ctx context.Context, image *genesis.Image, root string, workspace *node.Node, b l1sync.BatchPublication) error {
-	m, id := b.Manifest, b.Accepted.BatchID
+// RestoreSettlement replays the Batches of one settlement, in order, against a
+// publication authenticated by the caller, and checks the endpoint they reach.
+func RestoreSettlement(ctx context.Context, image *genesis.Image, root string, workspace *node.Node, s l1sync.SettlementPublication) error {
+	for _, b := range s.Batches {
+		if err := restoreBatch(ctx, image, root, workspace, b); err != nil {
+			return err
+		}
+	}
+	head := workspace.Head()
+	want := s.Accepted.Head
+	want.Time = head.Time
+	outbox, err := workspace.InstalledOutbox(head)
+	if err != nil || head != want || outbox != s.Accepted.Outbox {
+		return errors.Join(err, errors.New("recovered endpoint differs from Accepted"))
+	}
+	return nil
+}
+
+// restoreBatch replays one Batch, archived under its own ID.
+func restoreBatch(ctx context.Context, image *genesis.Image, root string, workspace *node.Node, b l1sync.BatchPublication) error {
+	m, id := b.Manifest, b.BatchID
 	raw, err := readArchiveObject(filepath.Join(root, dastore.ManifestKey(m.NetworkInstanceID, id)), da.ManifestABIBytes)
 	if err != nil {
 		return err
@@ -125,13 +148,6 @@ func RestoreBatch(ctx context.Context, image *genesis.Image, root string, worksp
 		if err := workspace.ApplyAcceptedReplay(ctx, r); err != nil {
 			return err
 		}
-	}
-	head := workspace.Head()
-	want := b.Accepted.Head
-	want.Time = head.Time
-	outbox, err := workspace.InstalledOutbox(head)
-	if err != nil || head != want || outbox != b.Accepted.Outbox {
-		return errors.Join(err, errors.New("recovered endpoint differs from Accepted"))
 	}
 	return nil
 }

@@ -1,22 +1,29 @@
 package l1sync
 
 import (
+	"bytes"
+	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 
+	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/protocol"
 )
 
 func TestPublicationEvidenceUsesPositionsBeforeAcceptance(t *testing.T) {
 	hashes := []common.Hash{{1, 4}, {1, 4}, {1, 5}}
 	b := batch{id: common.Hash{1}, manifest: da.BatchManifest{EncodedLength: 2*da.BlobCapacity + 1, BlobHashesRoot: da.BlobHashRoot(hashes)}}
-	entry := publicationRange{
-		Register: types.Log{BlockNumber: 2, TxIndex: 1, Index: 3},
-		Accept:   types.Log{BlockNumber: 2, TxIndex: 2, Index: 6},
-	}
+	entry := publicationMember{Register: types.Log{BlockNumber: 2, TxIndex: 1, Index: 3}}
+	accept := types.Log{BlockNumber: 2, TxIndex: 2, Index: 6}
 	carriers := make(map[l1Event]publicationCarrier)
 	build := func(offset uint32, index, tx uint, part []common.Hash) types.Log {
 		t.Helper()
@@ -34,24 +41,411 @@ func TestPublicationEvidenceUsesPositionsBeforeAcceptance(t *testing.T) {
 	tooEarly := build(0, 2, 1, hashes)
 	tooLate := build(0, 7, 2, hashes)
 	var err error
-	entry.Blobs, err = b.selectPublications(entry.Register, entry.Accept, []types.Log{tooEarly, second, first, duplicate, tooLate})
+	entry.Blobs, err = b.selectPublications(entry.Register, accept, []types.Log{tooEarly, second, first, duplicate, tooLate})
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, locations, err := b.verifyPublicationCoverage(entry, carriers)
+	got, locations, err := b.verifyPublicationCoverage(entry, accept, carriers)
 	if err != nil || !slices.Equal(got, hashes) {
 		t.Fatalf("overlapping publication coverage: %v, %v", got, err)
 	}
 	if len(locations[0]) != 2 || len(locations[1]) != 3 || len(locations[2]) != 1 {
 		t.Fatalf("recovery lost repeated carriers: %v", locations)
 	}
-	if _, err := b.selectPublications(entry.Register, entry.Accept, []types.Log{first, tooLate}); err == nil {
+	if _, err := b.selectPublications(entry.Register, accept, []types.Log{first, tooLate}); err == nil {
 		t.Fatal("post-acceptance coverage was accepted")
 	}
 	for _, part := range [][]common.Hash{nil, {{1, 9}, hashes[2]}, {hashes[1], {1, 9}}} {
 		carriers[eventPoint(first)] = publicationCarrier{Hashes: part}
-		if _, _, err := b.verifyPublicationCoverage(entry, carriers); err == nil {
+		if _, _, err := b.verifyPublicationCoverage(entry, accept, carriers); err == nil {
 			t.Fatalf("substituted carrier was accepted: %v", part)
 		}
+	}
+}
+
+func TestBatchCommitmentMatchesSettlementContract(t *testing.T) {
+	a, b, c := crypto.Keccak256Hash([]byte("a")), crypto.Keccak256Hash([]byte("b")), crypto.Keccak256Hash([]byte("c"))
+	// chainDigest(BATCHES_TAG, keccak256("a"), keccak256("b")) in SettlementRange.sol.
+	pair := common.HexToHash("0xb3fcca22893900f3105818da6f3f3bd5d9870650ab79b6370735ea50116663d1")
+	if got := extendBatchCommitment(a, b); got != pair {
+		t.Fatalf("fold differs from the settlement contract: %s", got)
+	}
+	if _, ok := batchCommitment(nil); ok {
+		t.Fatal("committed to no Batch")
+	}
+	if got, ok := batchCommitment([]common.Hash{a}); !ok || got != a {
+		t.Fatalf("a single Batch does not commit to its own ID: %s", got)
+	}
+	if got, _ := batchCommitment([]common.Hash{a, b}); got != pair {
+		t.Fatalf("two Batches: %s", got)
+	}
+	if got, _ := batchCommitment([]common.Hash{a, b, c}); got != extendBatchCommitment(pair, c) {
+		t.Fatalf("three Batches: %s", got)
+	}
+	if got, _ := batchCommitment([]common.Hash{b, a}); got == pair {
+		t.Fatal("fold ignores the Batch order")
+	}
+}
+
+// settlementFixture builds settlement logs the way L1Settlement emits them.
+// Every log is placed in its own L1 block, in the order it is created.
+type settlementFixture struct {
+	t        *testing.T
+	image    *genesis.Image
+	event    abi.Event
+	r        route
+	genesis  publicationAnchor
+	carriers map[l1Event]publicationCarrier
+	block    uint64
+}
+
+type registeredTestBatch struct {
+	id                common.Hash
+	hash              common.Hash
+	register, publish types.Log
+}
+
+func (b registeredTestBatch) logs() []types.Log { return []types.Log{b.register, b.publish} }
+
+func (b registeredTestBatch) member() publicationMember {
+	return publicationMember{Register: b.register, Blobs: []types.Log{b.publish}}
+}
+
+func newSettlementFixture(t *testing.T) *settlementFixture {
+	t.Helper()
+	image, err := genesis.BuildApproved("../../spec/genesis", "../../contracts/out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	artifact, err := jsonfile.Read[struct{ ABI json.RawMessage }]("../../contracts/out/L1Settlement.sol/L1Settlement.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	contract, err := abi.JSON(bytes.NewReader(artifact.ABI))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &settlementFixture{t: t, image: image, event: contract.Events["RangeAccepted"], carriers: make(map[l1Event]publicationCarrier)}
+	f.r.Network, f.r.Instance, f.r.SettlementProfile = image.ConsensusProfile().Instance, common.Hash{2}, common.Hash{3}
+	f.r.Address, f.r.FromBlock = common.Address{4}, 1
+	head := chainview.NewRecords(protocol.Head{}, image, nil, nil, common.Hash{}, nil).GenesisHead()
+	f.genesis = publicationAnchor{ConsensusBlockID: head.BlockID, ConsensusStateRoot: head.ConsensusRoot,
+		ExecutionHeight: head.E, ExecutionBlockHash: head.ExecutionHash, ExecutionStateRoot: head.ExecutionRoot}
+	return f
+}
+
+// anchor is the state at consensus height h. Height zero is the Genesis head.
+func (f *settlementFixture) anchor(h uint64) publicationAnchor {
+	if h == 0 {
+		return f.genesis
+	}
+	return publicationAnchor{ConsensusHeight: h, ConsensusBlockID: common.Hash{0xb, byte(h)}, ConsensusStateRoot: common.Hash{0xc, byte(h)},
+		ExecutionHeight: f.genesis.ExecutionHeight + h, ExecutionBlockHash: common.Hash{0xd, byte(h)}, ExecutionStateRoot: common.Hash{0xe, byte(h)}}
+}
+
+func (f *settlementFixture) log(data []byte, topics ...common.Hash) types.Log {
+	f.block++
+	return types.Log{Address: f.r.Address, Topics: topics, Data: data, BlockNumber: f.block,
+		BlockHash: common.Hash{0xa, byte(f.block >> 8), byte(f.block)}, TxHash: common.Hash{0xf, byte(f.block >> 8), byte(f.block)}}
+}
+
+// batch registers a one-Blob Manifest for the heights start through end on the
+// fixture's blocks and publishes its Blob. Manifests that differ only in
+// variant compete for the same heights and blocks.
+func (f *settlementFixture) batch(start, end uint64, variant byte) registeredTestBatch {
+	f.t.Helper()
+	b := registeredTestBatch{hash: common.Hash{1, byte(start), variant}}
+	m := da.BatchManifest{NetworkInstanceID: f.r.Network, DACodecVersion: da.DevelopmentCodecVersion, AuthListCommitment: common.Hash{9},
+		StartHeight: start, EndHeight: end, ParentBlockID: f.anchor(start - 1).ConsensusBlockID, LastBlockID: f.anchor(end).ConsensusBlockID,
+		ReplayCommitment: common.Hash{8, variant}, EncodedLength: 1, BlobHashesRoot: da.BlobHashRoot([]common.Hash{b.hash})}
+	var err error
+	if b.id, err = m.ID(); err != nil {
+		f.t.Fatal(err)
+	}
+	encoded, err := m.ABIEncode()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	data, err := manifestLogArgs.Pack(encoded)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	b.register = f.log(data, batchRegistered, b.id)
+	data, err = publicationLogArgs.Pack(uint32(0), uint32(1))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	b.publish = f.log(data, daPublished, b.id)
+	f.carriers[eventPoint(b.publish)] = publicationCarrier{[]common.Hash{b.hash}, BeaconBlobLocation{Timestamp: b.publish.BlockNumber}}
+	return b
+}
+
+// accept emits RangeAccepted from parent to post for a Batch commitment, with
+// the AcceptedID the contract derives from the stored record.
+func (f *settlementFixture) accept(parent, post publicationAnchor, commitment common.Hash) types.Log {
+	f.t.Helper()
+	data, err := f.event.Inputs.NonIndexed().Pack(parent.ConsensusHeight+1, post.ConsensusHeight, parent, post)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	record := post.record(commitment).RecordABI(f.r.SettlementProfile)
+	id := crypto.Keccak256Hash(crypto.Keccak256([]byte("METIS_ACCEPTED_V1")), f.r.Network[:], f.r.Instance[:], record)
+	return f.log(data, f.event.ID, id, commitment)
+}
+
+// named emits the BatchesAccepted event that follows an acceptance, with the
+// Batch IDs the settlement call listed.
+func (f *settlementFixture) named(accept types.Log, ids ...common.Hash) types.Log {
+	f.t.Helper()
+	list := make([][32]byte, len(ids))
+	for i, id := range ids {
+		list[i] = id
+	}
+	data, err := batchesLogArgs.Pack(list)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return f.log(data, batchesAccepted, accept.Topics[1])
+}
+
+// resolve reads the logs as one eth_getLogs response and resolves the Accepted
+// history through the acceptance target.
+func (f *settlementFixture) resolve(target types.Log, logs ...[]types.Log) ([]publicationRange, error) {
+	f.t.Helper()
+	index := newPublicationLogs()
+	if err := index.add(slices.Concat(logs...), f.event, f.r.Address, 1, f.block); err != nil {
+		f.t.Fatal(err)
+	}
+	_, end, _, _, err := acceptedRange(f.event, target)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return index.ranges(f.event, f.r, end)
+}
+
+// verify checks ranges against the Accepted record of the acceptance target.
+func (f *settlementFixture) verify(target types.Log, ranges []publicationRange) ([]SettlementPublication, error) {
+	f.t.Helper()
+	_, _, _, post, err := acceptedRange(f.event, target)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return verifyPublicationRanges(f.image, f.event, f.r, ranges, f.carriers, post.record(target.Topics[2]), target.Topics[1])
+}
+
+func batchIDs(settlement SettlementPublication) []common.Hash {
+	ids := make([]common.Hash, len(settlement.Batches))
+	for i, b := range settlement.Batches {
+		ids[i] = b.BatchID
+	}
+	return ids
+}
+
+func TestSettlementOfSeveralBatches(t *testing.T) {
+	f := newSettlementFixture(t)
+	// One Batch, then three Batches in one settlement, then one Batch again.
+	a := f.batch(1, 2, 0)
+	first := f.accept(f.anchor(0), f.anchor(2), a.id)
+	b := f.batch(3, 4, 0)
+	// A second registration for the same height and blocks as c, earlier on L1.
+	competing := f.batch(5, 5, 1)
+	c, d := f.batch(5, 5, 0), f.batch(6, 8, 0)
+	commitment, _ := batchCommitment([]common.Hash{b.id, c.id, d.id})
+	second := f.accept(f.anchor(2), f.anchor(8), commitment)
+	e := f.batch(9, 9, 0)
+	third := f.accept(f.anchor(8), f.anchor(9), e.id)
+	prefix := slices.Concat(a.logs(), []types.Log{first})
+	suffix := slices.Concat(e.logs(), []types.Log{third})
+	accepted := []types.Log{second, f.named(second, b.id, c.id, d.id)}
+	wantRejected := func(t *testing.T, err error, reason string) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), reason) {
+			t.Fatalf("expected %q, got %v", reason, err)
+		}
+	}
+	// replaced returns the verified evidence of the three-Batch settlement
+	// with its members and acceptance replaced.
+	replaced := func(accept types.Log, members ...registeredTestBatch) []publicationRange {
+		entry := publicationRange{Accept: accept}
+		for _, member := range members {
+			entry.Members = append(entry.Members, member.member())
+		}
+		return []publicationRange{{Accept: first, Members: []publicationMember{a.member()}}, entry}
+	}
+
+	for _, alternative := range [][]types.Log{nil, competing.logs()} {
+		ranges, err := f.resolve(third, prefix, b.logs(), alternative, c.logs(), d.logs(), accepted, suffix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		settlements, err := f.verify(third, ranges)
+		if err != nil || len(settlements) != 3 {
+			t.Fatalf("history with a three-Batch settlement: %d, %v", len(settlements), err)
+		}
+		single, several, last := settlements[0], settlements[1], settlements[2]
+		if !slices.Equal(batchIDs(single), []common.Hash{a.id}) || single.Accepted.BatchID != a.id || single.AcceptedID != first.Topics[1] {
+			t.Fatalf("single-Batch settlement changed: %+v", single)
+		}
+		if !slices.Equal(batchIDs(several), []common.Hash{b.id, c.id, d.id}) {
+			t.Fatalf("settled Batches resolved as %v", batchIDs(several))
+		}
+		if several.Accepted.BatchID != commitment || several.AcceptedID != second.Topics[1] || several.Accepted.H != 8 || several.Accepted.BlockID != f.anchor(8).ConsensusBlockID {
+			t.Fatalf("settlement endpoint differs from the event: %+v", several.Accepted)
+		}
+		for i, member := range []registeredTestBatch{b, c, d} {
+			got := several.Batches[i]
+			if !slices.Equal(got.BlobVersionedHashes, []common.Hash{member.hash}) || len(got.BeaconBlobs) != 1 ||
+				!slices.Equal(got.BeaconBlobs[0], []BeaconBlobLocation{{Timestamp: member.publish.BlockNumber}}) {
+				t.Fatalf("Batch %d lost its own publication: %+v", i, got)
+			}
+		}
+		// The following settlement continues from the fold, not from a Batch ID.
+		if !slices.Equal(batchIDs(last), []common.Hash{e.id}) || last.Accepted.BatchID != e.id || last.AcceptedID != third.Topics[1] {
+			t.Fatalf("settlement after several Batches: %+v", last)
+		}
+		for _, settlement := range settlements {
+			if settlement.Finalized() {
+				t.Fatal("range verification alone marked a settlement finalized")
+			}
+		}
+	}
+
+	// rejected resolves the history through an acceptance, which the reader
+	// does from the events alone, and requires verification to refuse it.
+	rejected := func(t *testing.T, target types.Log, reason string, logs ...[]types.Log) {
+		t.Helper()
+		ranges, err := f.resolve(target, logs...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = f.verify(target, ranges)
+		wantRejected(t, err, reason)
+	}
+	t.Run("missing registration", func(t *testing.T) {
+		_, err := f.resolve(second, prefix, b.logs(), []types.Log{c.publish}, d.logs(), accepted)
+		wantRejected(t, err, "missing registration for Batch "+c.id.String())
+		_, err = f.verify(second, replaced(second, b, d))
+		wantRejected(t, err, "discontinuous Accepted history")
+		_, err = f.verify(second, replaced(second))
+		wantRejected(t, err, "no registered Batch")
+	})
+	t.Run("reordered", func(t *testing.T) {
+		for _, order := range [][]registeredTestBatch{{c, b, d}, {b, d, c}, {d, c, b}} {
+			_, err := f.verify(second, replaced(second, order...))
+			wantRejected(t, err, "discontinuous Accepted history")
+		}
+		// An acceptance of the same Batches in another order names no
+		// contiguous registered history.
+		swapped, _ := batchCommitment([]common.Hash{c.id, b.id, d.id})
+		other := f.accept(f.anchor(2), f.anchor(8), swapped)
+		rejected(t, other, "discontinuous Accepted history", prefix, b.logs(), c.logs(), d.logs(), []types.Log{other, f.named(other, c.id, b.id, d.id)})
+		_, err := f.verify(other, replaced(other, b, c, d))
+		wantRejected(t, err, "registered Batches differ from the commitment")
+	})
+	t.Run("names differ from commitment", func(t *testing.T) {
+		// The event's list is only a hint. One that names the Batches in the
+		// settled order under another commitment, leaves one out, or names a
+		// competing Manifest that links the same blocks, does not fold to the
+		// commitment of the acceptance.
+		swapped, _ := batchCommitment([]common.Hash{c.id, b.id, d.id})
+		other := f.accept(f.anchor(2), f.anchor(8), swapped)
+		rejected(t, other, "registered Batches differ from the commitment", prefix, b.logs(), c.logs(), d.logs(), []types.Log{other, f.named(other, b.id, c.id, d.id)})
+		rejected(t, second, "discontinuous Accepted history", prefix, b.logs(), c.logs(), d.logs(), []types.Log{second, f.named(second, b.id, d.id)})
+		rejected(t, second, "registered Batches differ from the commitment", prefix, b.logs(), competing.logs(), c.logs(), d.logs(), []types.Log{second, f.named(second, b.id, competing.id, d.id)})
+		_, err := f.verify(second, replaced(second, b, competing, d))
+		wantRejected(t, err, "registered Batches differ from the commitment")
+	})
+	t.Run("unnamed Batches", func(t *testing.T) {
+		// Without the event an acceptance names one Batch, by its commitment.
+		_, err := f.resolve(second, prefix, b.logs(), c.logs(), d.logs(), []types.Log{second})
+		wantRejected(t, err, "missing registration for Batch "+commitment.String())
+		index := newPublicationLogs()
+		named := f.named(second, b.id, c.id, d.id)
+		if err := index.add([]types.Log{named, named}, f.event, f.r.Address, 1, f.block); err == nil {
+			t.Fatal("an Accepted record named its Batches twice")
+		}
+	})
+	t.Run("incomplete coverage", func(t *testing.T) {
+		for _, uncovered := range []registeredTestBatch{b, c, d} {
+			logs := slices.DeleteFunc(slices.Concat(b.logs(), c.logs(), d.logs()), func(log types.Log) bool {
+				return log.BlockNumber == uncovered.publish.BlockNumber
+			})
+			_, err := f.resolve(second, prefix, logs, accepted)
+			wantRejected(t, err, "incomplete publication coverage for Batch "+uncovered.id.String())
+			ranges := replaced(second, b, c, d)
+			for i := range ranges[1].Members {
+				if ranges[1].Members[i].Register.BlockNumber == uncovered.register.BlockNumber {
+					ranges[1].Members[i].Blobs = nil
+				}
+			}
+			_, err = f.verify(second, ranges)
+			wantRejected(t, err, "invalid KZG versioned hash")
+		}
+		// A publication after the acceptance does not cover the Batch.
+		late := d
+		late.publish.BlockNumber = second.BlockNumber + 1
+		f.carriers[eventPoint(late.publish)] = f.carriers[eventPoint(d.publish)]
+		_, err := f.resolve(second, prefix, b.logs(), c.logs(), late.logs(), accepted)
+		wantRejected(t, err, "incomplete publication coverage")
+		_, err = f.verify(second, replaced(second, b, c, late))
+		wantRejected(t, err, "invalid publication for Batch")
+		// A carrier with another Blob hash is not the Manifest's Blob.
+		ranges := replaced(second, b, c, d)
+		original := f.carriers[eventPoint(c.publish)]
+		f.carriers[eventPoint(c.publish)] = publicationCarrier{Hashes: []common.Hash{{1, 0xff}}}
+		_, err = f.verify(second, ranges)
+		f.carriers[eventPoint(c.publish)] = original
+		wantRejected(t, err, "ordered blob hashes differ from manifest")
+	})
+	t.Run("registration after acceptance", func(t *testing.T) {
+		late := c
+		late.register.BlockNumber = second.BlockNumber + 1
+		// Its publication does not precede the registration, so the reader
+		// already finds the Batch uncovered.
+		_, err := f.resolve(second, prefix, b.logs(), late.logs(), d.logs(), accepted)
+		wantRejected(t, err, "incomplete publication coverage for Batch "+c.id.String())
+		_, err = f.verify(second, replaced(second, b, late, d))
+		wantRejected(t, err, "discontinuous Accepted history")
+	})
+	t.Run("last block differs from post anchor", func(t *testing.T) {
+		post := f.anchor(8)
+		post.ConsensusBlockID[31] ^= 1
+		other := f.accept(f.anchor(2), post, commitment)
+		rejected(t, other, "discontinuous Accepted history for Batch "+d.id.String(), prefix, b.logs(), c.logs(), d.logs(), []types.Log{other, f.named(other, b.id, c.id, d.id)})
+		_, err := f.verify(other, replaced(other, b, c, d))
+		wantRejected(t, err, "discontinuous Accepted history for Batch "+d.id.String())
+	})
+	t.Run("first block differs from parent anchor", func(t *testing.T) {
+		parent := f.anchor(2)
+		parent.ConsensusBlockID[31] ^= 1
+		other := f.accept(parent, f.anchor(8), commitment)
+		rejected(t, other, "discontinuous Accepted history", prefix, b.logs(), c.logs(), d.logs(), []types.Log{other, f.named(other, b.id, c.id, d.id)})
+		_, err := f.verify(other, replaced(other, b, c, d))
+		wantRejected(t, err, "discontinuous Accepted history")
+	})
+}
+
+// Registrations that compete for the same heights do not make a settlement
+// harder to resolve: the acceptance names its Batches.
+func TestSettlementIsResolvedByName(t *testing.T) {
+	f := newSettlementFixture(t)
+	const heights = 17
+	var logs []types.Log
+	var ids []common.Hash
+	for h := uint64(1); h <= heights; h++ {
+		settled, competing := f.batch(h, h, 0), f.batch(h, h, 1)
+		logs = append(logs, competing.logs()...)
+		logs = append(logs, settled.logs()...)
+		ids = append(ids, settled.id)
+	}
+	commitment, _ := batchCommitment(ids)
+	accept := f.accept(f.anchor(0), f.anchor(heights), commitment)
+	ranges, err := f.resolve(accept, logs, []types.Log{accept, f.named(accept, ids...)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	settlements, err := f.verify(accept, ranges)
+	if err != nil || len(settlements) != 1 || !slices.Equal(batchIDs(settlements[0]), ids) {
+		t.Fatalf("settlement of %d named Batches: %v", heights, err)
 	}
 }

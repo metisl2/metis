@@ -45,6 +45,12 @@ func (s *service) syncSignatureRange(ctx context.Context, from peer.ID) error {
 	return errors.Join(installErr, s.checkPeerSignatureConflict(ctx, from, j, a))
 }
 
+// maxFinalizedManifestBytes bounds the manifests of one settlement read from an
+// evidence file, as the reply that carries them to a peer is bounded.
+const maxFinalizedManifestBytes = 64 << 10
+
+// finalizedManifest returns the ABI manifests of the settlement whose Accepted
+// record carries BatchID id.
 func (s *service) finalizedManifest(id common.Hash) ([]byte, error) {
 	raw, err := s.node.History().FinalizedManifest(id)
 	if err == nil || s.retention.FinalityEvidence == "" {
@@ -55,11 +61,11 @@ func (s *service) finalizedManifest(id common.Hash) ([]byte, error) {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
-	raw, err = io.ReadAll(io.LimitReader(f, da.ManifestABIBytes+1))
+	raw, err = io.ReadAll(io.LimitReader(f, maxFinalizedManifestBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(raw) != da.ManifestABIBytes {
+	if len(raw) == 0 || len(raw) > maxFinalizedManifestBytes || len(raw)%da.ManifestABIBytes != 0 {
 		return nil, errors.New("invalid finalized manifest size")
 	}
 	return raw, nil
@@ -71,10 +77,10 @@ func (s *service) syncFinalizedRange(ctx context.Context, from peer.ID) error {
 		if f.Head.H-parent.H > maxSignatureSyncHeights {
 			continue
 		}
-		var m da.BatchManifest
+		var m da.SettledManifests
 		raw, err := s.finalizedManifest(f.BatchID)
 		if err == nil {
-			m, err = da.DecodeManifest(raw)
+			m, err = da.DecodeSettledManifests(raw)
 		}
 		if err != nil {
 			m, err = s.host.FetchFinalizedManifest(ctx, from, f.BatchID)
@@ -83,15 +89,16 @@ func (s *service) syncFinalizedRange(ctx context.Context, from peer.ID) error {
 			continue
 		}
 		id, err := m.ID()
-		if err != nil || id != f.BatchID || m.StartHeight == 0 || m.StartHeight > parent.H+1 || m.EndHeight != f.Head.H || m.EndHeight-m.StartHeight >= maxSignatureSyncHeights {
+		start, end := m.First().StartHeight, m.Last().EndHeight
+		if err != nil || id != f.BatchID || start > parent.H+1 || end != f.Head.H || end-start >= maxSignatureSyncHeights {
 			continue
 		}
-		return s.syncEvidenceSuffix(ctx, from, parent, m.StartHeight, m.EndHeight, nil, &m)
+		return s.syncEvidenceSuffix(ctx, from, parent, start, end, nil, m)
 	}
 	return p2p.ErrMissingHistory
 }
 
-func (s *service) syncEvidenceSuffix(ctx context.Context, from peer.ID, parent protocol.Head, start, end uint64, a *protocol.ProofArtifact, m *da.BatchManifest) error {
+func (s *service) syncEvidenceSuffix(ctx context.Context, from peer.ID, parent protocol.Head, start, end uint64, a *protocol.ProofArtifact, m da.SettledManifests) error {
 	if !s.rangeDownload.TryLock() {
 		return errors.New("history range download already active")
 	}
@@ -165,7 +172,7 @@ func (s *service) syncEvidenceSuffix(ctx context.Context, from peer.ID, parent p
 }
 
 // Serialize final admission and publication after all network reads have completed.
-func (s *service) installDownloadedHistory(ctx context.Context, from peer.ID, parent protocol.Head, end uint64, a *protocol.ProofArtifact, m *da.BatchManifest, load func(uint64) (metisnode.EvidenceHeight, error)) error {
+func (s *service) installDownloadedHistory(ctx context.Context, from peer.ID, parent protocol.Head, end uint64, a *protocol.ProofArtifact, m da.SettledManifests, load func(uint64) (metisnode.EvidenceHeight, error)) error {
 	s.stateGeneration.Lock()
 	defer s.stateGeneration.Unlock()
 	s.mu.Lock()
@@ -179,7 +186,7 @@ func (s *service) installDownloadedHistory(ctx context.Context, from peer.ID, pa
 	}
 	install := func() error {
 		if m != nil {
-			return s.node.InstallFinalizedRange(ctx, *m, load)
+			return s.node.InstallFinalizedRange(ctx, m, load)
 		}
 		return s.node.InstallSignatureRange(ctx, s.proofConfig.SignatureProfileID, s.proofVerifier, a, load)
 	}

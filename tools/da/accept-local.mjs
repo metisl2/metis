@@ -19,7 +19,6 @@ import {
   parseEventLogs,
   stringToHex,
   size,
-  concatHex,
 } from "viem";
 import { mnemonicToAccount } from "viem/accounts";
 const [work, name, fork = name, resume] = process.argv.slice(2);
@@ -41,9 +40,7 @@ const account = (i) =>
   });
 const abi = (n) => json("contracts/out/" + n + ".sol/" + n + ".json").abi;
 const settlement = { address: route.address, abi: abi("L1Settlement") };
-const { Target, Prepared, Parent, Post, ParentOutbox, PostOutbox, Openings, PackedOpenings } = load(
-  name + ".inputs.json",
-);
+const { Target, Prepared, Parent, Post, ParentOutbox, PostOutbox } = load(name + ".inputs.json");
 const m = Prepared.Manifest;
 const hashes = Prepared.BlobVersionedHashes;
 assert.equal(blobHashRoot(hashes), m.blobHashesRoot);
@@ -68,7 +65,6 @@ const registration = load(
 );
 await verifyRangeHistory(work, name, load(name + ".inputs.json").Facts, registration);
 const checkpoint = registration.id;
-const positions = Openings.map(({ Z, Y }, i) => [i, hashes[i], Z, Y]);
 const domain = (s) => keccak256(stringToHex(s));
 const values = {
   network: m.networkInstanceId,
@@ -76,12 +72,6 @@ const values = {
   profile: Target.Profile,
   batch: Prepared.ID,
   replay: m.replayCommitment,
-  openings: keccak256(
-    encodeAbiParameters(parseAbiParameters("bytes32,(uint32,bytes32,bytes32,bytes32)[]"), [
-      domain("METIS_OPENINGS_V1"),
-      positions,
-    ]),
-  ),
   historyCheckpointID: checkpoint,
   parent: anchor(Parent, ParentOutbox),
   post: anchor(Post, PostOutbox),
@@ -98,19 +88,61 @@ const previous =
     : [];
 assert(previous.length <= 1);
 if (!previous.length) assert.deepEqual(await read("currentAnchor"), values.parent);
-const types = settlement.abi.find((v) => v.name === "acceptRange").inputs;
+// The claim is what the prover supplies, with the name of the proof configuration its proof was made under. The
+// contract derives the rest of the public values from its own state.
+const configName = keccak256(stringToHex("metis_genesis_proof_config"));
+const claimType = settlement.abi
+  .find((v) => v.name === "acceptRange")
+  .inputs.find((v) => v.name === "claim");
+const anchorType = claimType.components.find((v) => v.name === "post");
+const claim = {
+  // One Batch: its ID is the commitment the proof's public values carry.
+  batches: [values.batch],
+  replay: values.replay,
+  historyCheckpointID: checkpoint,
+  post: values.post,
+};
 const valuesType = {
   type: "tuple",
   components: [
-    ...["network", "instance", "profile", "batch", "replay", "openings", "historyCheckpointID"].map(
-      (name) => ({ type: "bytes32", name }),
-    ),
-    { ...types[3], name: "parent" },
-    types[3],
+    ...["network", "instance", "profile", "batch", "replay", "historyCheckpointID"].map((name) => ({
+      type: "bytes32",
+      name,
+    })),
+    { ...anchorType, name: "parent" },
+    anchorType,
   ],
 };
 const publicValues = encodeAbiParameters([valuesType], [values]);
-const proof = keccak256(publicValues);
+// The proof commits the public values with the settlement's address and the configuration's rollup configuration
+// hash and child program key commitments. The genesis configuration is not retired on a local network.
+const config = await read("proofConfigs", [configName]);
+const word = (name) => ({ type: "bytes32", name });
+const proofValues = encodeAbiParameters(
+  [
+    {
+      type: "tuple",
+      components: [
+        word("network"),
+        word("instance"),
+        { type: "address", name: "settlement" },
+        ...["profile", "batch", "replay", "historyCheckpointID"].map(word),
+        ...[
+          "rollupConfigHash",
+          "rangeVkeyCommitment",
+          "daVkeyCommitment",
+          "signatureVkeyCommitment",
+        ].map(word),
+        { ...anchorType, name: "parent" },
+        anchorType,
+      ],
+    },
+  ],
+  [{ ...values, ...config, settlement: route.address }],
+);
+if (!previous.length)
+  assert.equal(await read("proofPublicValues", [configName, claim]), proofValues);
+const proof = keccak256(proofValues);
 async function send(contract, signer, functionName, args) {
   const hash = await wallet.writeContract({
     ...contract,
@@ -128,19 +160,12 @@ async function send(contract, signer, functionName, args) {
 }
 if (!previous.length)
   await send({ address: route.rangeVerifier, abi: abi("DevelopmentProofFixtures") }, 0, "pin", [
-    publicValues,
+    proofValues,
     proof,
   ]);
-const packedOpenings = concatHex(
-  Openings.flatMap(({ Z, Y, Commitment, Proof }) => {
-    assert.equal(size(Commitment), 48);
-    assert.equal(size(Proof), 48);
-    return [Z, Y, Commitment, Proof];
-  }),
-);
-assert.equal(packedOpenings, PackedOpenings);
+// The development verifier does not check publication. A real proof reads this bitmap under the checkpoint.
 assert.equal(await read("publishedBitmap", [Prepared.ID]), (1n << BigInt(hashes.length)) - 1n);
-const args = [m, packedOpenings, checkpoint, values.post, proof];
+const args = [configName, claim, proof];
 const receipt = previous.length
   ? await reader.getTransactionReceipt({ hash: previous[0].transactionHash })
   : await send(settlement, 1, "acceptRange", args);
@@ -163,7 +188,7 @@ const [record, id] = await read("readAcceptedRecord", [m.endHeight]);
 assert.deepEqual(record.postAnchor, values.post);
 const acceptedID = keccak256(
   encodeAbiParameters(
-    [...parseAbiParameters("bytes32,bytes32,bytes32,bytes32,bytes32"), types[3]],
+    [...parseAbiParameters("bytes32,bytes32,bytes32,bytes32,bytes32"), anchorType],
     [
       domain("METIS_ACCEPTED_V1"),
       values.network,
@@ -188,6 +213,7 @@ saveTask(
   {
     acceptedID,
     publicValues,
+    proofValues,
     proof,
     checkpoint,
     blockHash: block.hash,
@@ -197,7 +223,6 @@ saveTask(
     proofBytes: size(proof),
     gasUsed: receipt.gasUsed,
     blockGasLimit: block.gasLimit,
-    openingCount: Openings.length,
     slot: String(slot),
     height: m.endHeight,
   },

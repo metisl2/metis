@@ -475,10 +475,7 @@ fn ordered_blob_merkle_root() -> anyhow::Result<()> {
 fn accepted_fulu_range_matches_native_blob_and_solidity_record() -> anyhow::Result<()> {
     use alloy_primitives::B256;
     use alloy_sol_types::SolValue;
-    use metis_da_blob::{
-        manifest::BatchManifest,
-        settlement::{OpeningPosition, SettlementPublicValues, opening_digest, pack_opening},
-    };
+    use metis_da_blob::{manifest::BatchManifest, settlement::SettlementPublicValues};
     use metis_protocol::{BlockIDDomain, Hash};
     let vector: serde_json::Value = serde_json::from_str(include_str!(
         "../../../spec/testvectors/da/accepted-range.json"
@@ -516,25 +513,14 @@ fn accepted_fulu_range_matches_native_blob_and_solidity_record() -> anyhow::Resu
             .trim_start_matches("0x"),
     )?;
     let proof = hex::decode(opening["Proof"].as_str().unwrap().trim_start_matches("0x"))?;
-    let packed = pack_opening(
-        z,
-        y,
-        commitment.as_slice().try_into()?,
-        proof.as_slice().try_into()?,
+    assert_eq!(
+        [&z[..], &y[..], &commitment, &proof].concat(),
+        bytes("packedOpenings")?
     );
-    assert_eq!(packed.as_slice(), bytes("packedOpenings")?);
     assert_eq!(
         [&hashes[0][..], &z[..], &y[..], &commitment, &proof].concat(),
         bytes("pointEvaluationInput")?,
     );
-    let digest = opening_digest(&[OpeningPosition {
-        index: 0,
-        versionedHash: hashes[0],
-        z,
-        y,
-    }]);
-    assert_eq!(digest, hash("openingDigest")?);
-    assert_eq!(digest, values.openings);
     assert_eq!(values.accepted_id(), hash("acceptedID")?);
     Ok(())
 }

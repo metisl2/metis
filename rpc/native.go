@@ -13,8 +13,9 @@ import (
 )
 
 type nativeAPI struct {
-	openState func() (InstalledView, func())
-	read      func() InstalledView
+	openState    func() (InstalledView, func())
+	read         func() InstalledView
+	replayConfig *ReplayConfig
 }
 
 type SettlementHeads struct {

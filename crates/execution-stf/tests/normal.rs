@@ -1,6 +1,6 @@
 #[path = "../../test-support/archive.rs"]
 mod archive;
-use alloy_primitives::{B256, Bytes};
+use alloy_primitives::{B256, Bytes, U256};
 use alloy_rlp::{Header, PayloadView, decode_exact, encode};
 use anyhow::{Result, ensure};
 use archive::Fixture;
@@ -529,8 +529,14 @@ fn request_histories() -> Result<()> {
         let mut head = genesis_head(&history["Genesis"], start.time)?;
         let execution_genesis = history["ExecutionGenesis"].as_u64().unwrap_or(0);
         head.e = execution_genesis;
-        let mut range =
-            replay::RangeReplay::from_genesis(head, identity, None, authority, &evidence)?;
+        let mut range = replay::RangeReplay::from_genesis(
+            head,
+            identity,
+            None,
+            authority,
+            metis_protocol::l1::Finality::LightClient,
+            &evidence,
+        )?;
         let key_reveal_history = path.file_name().unwrap() == "TestInvalidKeyReveal.json.gz";
         for step in history["Steps"].as_array().context("missing steps")? {
             let raw =
@@ -753,6 +759,7 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
         identity,
         None,
         authority,
+        metis_protocol::l1::Finality::LightClient,
         &evidence,
     )?;
     let mut auth = initial_auth_list_commitment(
@@ -877,7 +884,7 @@ fn maximum_recovery_settlement() -> Result<()> {
     use alloy_sol_types::SolValue;
     use metis_da_blob::{
         manifest::{BatchManifest, MAX_BATCH_BYTES},
-        settlement::{OpeningPosition, SettlementPublicValues, opening_digest},
+        settlement::SettlementPublicValues,
     };
     use metis_protocol::{BlockIDDomain, Hash};
     use ssz::Encode;
@@ -903,6 +910,7 @@ fn maximum_recovery_settlement() -> Result<()> {
         serde_json::from_value(manifest)?,
         None,
         authority,
+        metis_protocol::l1::Finality::LightClient,
         &evidence,
     )?;
     while range.head().h < 6 {
@@ -966,20 +974,7 @@ fn maximum_recovery_settlement() -> Result<()> {
                 Ok(())
             },
         )?;
-        let positions = hashes
-            .iter()
-            .zip(openings)
-            .enumerate()
-            .map(|(i, (hash, (z, y)))| -> Result<_> {
-                Ok(OpeningPosition {
-                    index: i.try_into()?,
-                    versionedHash: *hash,
-                    z,
-                    y,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        assert_eq!(opening_digest(&positions), public.openings);
+        assert_eq!(openings.len(), hashes.len());
         assert_eq!(
             public.accepted_id(),
             serde_json::from_value::<B256>(accepted["acceptedID"].clone())?
@@ -995,7 +990,7 @@ fn capacity_batch() -> Result<()> {
     use alloy_sol_types::SolValue;
     use metis_da_blob::{
         manifest::{BatchManifest, ReplayAccumulator},
-        settlement::{OpeningPosition, SettlementPublicValues, opening_digest},
+        settlement::SettlementPublicValues,
     };
     use metis_protocol::{BlockIDDomain, Hash};
     let work = std::env::var_os("METIS_CAPACITY_RUN").map(std::path::PathBuf::from);
@@ -1014,6 +1009,7 @@ fn capacity_batch() -> Result<()> {
         serde_json::from_value(manifest)?,
         None,
         json("source/authority.json")?,
+        metis_protocol::l1::Finality::LightClient,
         &json("source/evidence.json")?,
     )?;
     for name in ["gloas", "tail"] {
@@ -1057,15 +1053,11 @@ fn capacity_batch() -> Result<()> {
         assert_eq!(openings.len(), hashes.len());
         let positions = openings
             .iter()
-            .zip(&hashes)
-            .enumerate()
-            .map(|(i, (o, hash))| -> Result<_> {
-                Ok(OpeningPosition {
-                    index: i.try_into()?,
-                    versionedHash: *hash,
-                    z: serde_json::from_value(o["Z"].clone())?,
-                    y: serde_json::from_value(o["Y"].clone())?,
-                })
+            .map(|o| -> Result<(B256, B256)> {
+                Ok((
+                    serde_json::from_value(o["Z"].clone())?,
+                    serde_json::from_value(o["Y"].clone())?,
+                ))
             })
             .collect::<Result<Vec<_>>>()?;
         let carriers = read(&format!("{name}.blobs"))?;
@@ -1098,11 +1090,7 @@ fn capacity_batch() -> Result<()> {
         )?;
         assert_eq!(range.head(), &common_head(&data["Post"])?);
         assert_eq!(range_anchor(&range).abi_encode(), public.post.abi_encode());
-        assert_eq!(
-            recovered,
-            positions.iter().map(|p| (p.z, p.y)).collect::<Vec<_>>()
-        );
-        assert_eq!(opening_digest(&positions), public.openings);
+        assert_eq!(recovered, positions);
         assert_eq!(
             public.historyCheckpointID,
             serde_json::from_value::<B256>(accepted["checkpoint"].clone())?
@@ -1171,6 +1159,7 @@ fn source_replay(sample: &str, fees: Option<&serde_json::Value>) -> Result<()> {
         serde_json::from_value(manifest.clone())?,
         None,
         authority.clone(),
+        metis_protocol::l1::Finality::LightClient,
         &evidence,
     );
     assert_eq!(
@@ -1186,6 +1175,7 @@ fn source_replay(sample: &str, fees: Option<&serde_json::Value>) -> Result<()> {
             serde_json::from_value(manifest.clone())?,
             None,
             authority.clone(),
+            metis_protocol::l1::Finality::LightClient,
             &evidence,
         )
     };
@@ -1325,6 +1315,7 @@ fn isolated_networks() -> Result<()> {
             serde_json::from_value(json("manifest.json")?)?,
             None,
             authority,
+            metis_protocol::l1::Finality::LightClient,
             &evidence,
         )?;
         let other = work.join(foreign).join("export");
@@ -1437,6 +1428,7 @@ fn bridge_ranges() -> Result<()> {
         serde_json::from_value(m)?,
         Some(schedule),
         auth,
+        metis_protocol::l1::Finality::LightClient,
         &proof,
     )?;
     let mut generic = vec![("fulu", None), ("enabled", Some(1)), ("gloas", Some(1))];
@@ -1513,6 +1505,254 @@ fn bridge_ranges() -> Result<()> {
         assert_eq!(
             public.accepted_id(),
             serde_json::from_value::<B256>(accepted["acceptedID"].clone())?
+        );
+    }
+    Ok(())
+}
+
+/// Record, Witness, header and History of one height.
+type Inputs = (Vec<u8>, Vec<u8>, Vec<u8>, Option<serde_json::Value>);
+
+/// Starting at a non-Genesis parent and replaying the rest of the archive
+/// reaches the same head as replaying it from Genesis. The parent's L1 source
+/// is opened by the next height's CL frontier, and its L1Origin record and
+/// execution header by the next height's execution witness.
+#[test]
+fn source_resume() -> Result<()> {
+    use anyhow::Context;
+    use metis_protocol::l1::Finality;
+    use ssz::Encode;
+    // Only an archive whose height after the parent publishes a new source
+    // opens the parent's source leaf in its Witness. The other archives plan
+    // a successor and return to the published source without installing it,
+    // so no Witness of theirs opens the leaf; a node serves the opening for
+    // such a parent from its stored state.
+    for (sample, last, parent) in [
+        ("source-history.tar.gz", 5, 3),
+        ("gloas-history.tar.gz", 5, 3),
+    ] {
+        let archive = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../spec/testvectors")
+            .join(sample);
+        let history = Fixture::open(archive, None)?;
+        let read = |entry: &str| history.read(entry);
+        let json = |entry: &str| -> Result<serde_json::Value> {
+            Ok(serde_json::from_slice(&read(entry)?)?)
+        };
+        let manifest = json("manifest.json")?;
+        let authority = json("authority.json")?;
+        let evidence = json("evidence.json")?;
+        let initial = metis_protocol::l1::authenticate(&authority, &evidence)?;
+        let commitments = json("commitments.json")?;
+        let identity: replay::GenesisIdentity = serde_json::from_value(manifest.clone())?;
+        let mut genesis = replay::RangeReplay::from_genesis(
+            genesis_head(&commitments, initial.time)?,
+            identity.clone(),
+            None,
+            authority.clone(),
+            Finality::LightClient,
+            &evidence,
+        )?;
+        let inputs = |h: u64| -> Result<Inputs> {
+            let raw = read(&format!("{h}.ssz"))?;
+            let r = ReplayRecord::from_ssz_bytes(&raw).unwrap();
+            let witness = read(&format!("{h}.witness.rlp"))?;
+            let header = match (r.header.kind, r.body.predicate) {
+                (1, _) => read(&format!("{h}.header.rlp"))?,
+                (3, 2) => read(&format!("{h}.candidate-header.rlp"))?,
+                _ => vec![],
+            };
+            let history = read(&format!("{h}.history.json"))
+                .ok()
+                .map(|b| serde_json::from_slice(&b))
+                .transpose()?;
+            Ok((raw, witness, header, history))
+        };
+        // The same replay with finality left to the caller: the evidence
+        // holds no bootstrap, committee update or signature.
+        let bare = |e: &serde_json::Value| {
+            serde_json::json!({ "light": { "version": e["light"]["version"], "data": {
+                "finalized_header": e["light"]["data"]["finalized_header"],
+            } }, "header": e["header"] })
+        };
+        let bare_history = |h: &Option<serde_json::Value>| {
+            h.as_ref()
+                .map(|h| serde_json::json!({ "Evidence": bare(&h["Evidence"]) }))
+        };
+        let mut external = replay::RangeReplay::from_genesis(
+            genesis_head(&commitments, initial.time)?,
+            identity.clone(),
+            None,
+            authority.clone(),
+            Finality::External,
+            &bare(&evidence),
+        )?;
+        assert_eq!(external.published(), &initial, "{sample}");
+        let mut supplied = None;
+        for h in 1..=parent {
+            let (raw, witness, header, history) = inputs(h)?;
+            genesis.advance(&raw, &witness, &header, &[], &[], history.as_ref())?;
+            external.advance(
+                &raw,
+                &witness,
+                &header,
+                &[],
+                &[],
+                bare_history(&history).as_ref(),
+            )?;
+            assert_eq!(external.head(), genesis.head(), "{sample}: height {h}");
+            assert_eq!(
+                external.pending(),
+                genesis.pending(),
+                "{sample}: height {h}"
+            );
+            if history.is_some() {
+                supplied = history;
+            }
+        }
+        let parent_record = ReplayRecord::from_ssz_bytes(&read(&format!("{parent}.ssz"))?).unwrap();
+        let parent_header = parent_record.header.as_ssz_bytes();
+        let next = read(&format!("{}.witness.rlp", parent + 1))?;
+        let sections = metis_protocol::normal::WitnessSections::decode(&next)?;
+        let execution = rlp_list(sections.execution)?;
+        // The execution witness of the next height carries the execution
+        // header the parent names, and the state nodes its block reads.
+        let execution_header = rlp_list(execution[0])?
+            .into_iter()
+            .find(|raw| alloy_primitives::keccak256(raw).0 == parent_record.header.execution_hash)
+            .context("missing parent execution header")?;
+        let nodes = rlp_list(execution[2])?
+            .into_iter()
+            .map(|node| {
+                Ok(Bytes::from(
+                    Header::decode_bytes(&mut &node[..], false)?.to_vec(),
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let from_parent = |finality,
+                           header: &[u8],
+                           execution_header: &[u8],
+                           published: metis_protocol::l1::Anchor| {
+            replay::RangeReplay::from_parent(
+                identity.clone(),
+                0,
+                None,
+                authority.clone(),
+                finality,
+                replay::ParentState {
+                    header,
+                    execution_header,
+                    outbox: genesis.outbox(),
+                    published,
+                    source_frontier: sections.native_frontier,
+                    origin_nodes: nodes.clone(),
+                },
+            )
+        };
+        let resume = |published| {
+            from_parent(
+                Finality::LightClient,
+                &parent_header,
+                execution_header,
+                published,
+            )
+        };
+        // The parent has switched source but not yet projected it: its latest
+        // L1Origin record is still the Genesis source.
+        let origin = replay::latest_origin(
+            genesis.head().execution_root.into(),
+            nodes.clone(),
+            serde_json::from_str::<serde_json::Value>(include_str!(
+                "../../../genesis/profile.json"
+            ))?["SystemAddresses"]["L1Origin"]
+                .as_str()
+                .unwrap()
+                .parse()?,
+        )?;
+        assert_ne!(genesis.published(), &initial, "{sample}");
+        assert_eq!(
+            origin[..4],
+            [
+                U256::from(initial.number),
+                U256::from(initial.time),
+                U256::from_be_bytes(initial.execution),
+                U256::from_be_bytes(initial.state),
+            ],
+            "{sample}"
+        );
+        // A source other than the one the parent publishes is rejected.
+        let mut wrong = genesis.published().clone();
+        wrong.number += 1;
+        assert!(resume(wrong).is_err(), "{sample}: wrong source accepted");
+        // So is an execution header other than the one the parent header
+        // names, and a parent header of another network.
+        let other = rlp_list(execution[0])?
+            .into_iter()
+            .find(|raw| *raw != execution_header);
+        for other in other
+            .into_iter()
+            .chain([&read(&format!("{parent}.ssz"))?[..]])
+        {
+            assert!(
+                from_parent(
+                    Finality::LightClient,
+                    &parent_header,
+                    other,
+                    genesis.published().clone()
+                )
+                .is_err(),
+                "{sample}: wrong execution header accepted"
+            );
+        }
+        let mut foreign = parent_record.header.clone();
+        foreign.network_id[0] ^= 1;
+        assert!(
+            from_parent(
+                Finality::LightClient,
+                &foreign.as_ssz_bytes(),
+                execution_header,
+                genesis.published().clone()
+            )
+            .is_err(),
+            "{sample}: foreign parent header accepted"
+        );
+        let mut resumed = resume(genesis.published().clone())?;
+        assert_eq!(resumed.head(), genesis.head());
+        let mut resumed_external = from_parent(
+            Finality::External,
+            &parent_header,
+            execution_header,
+            genesis.published().clone(),
+        )?;
+        for h in parent + 1..=last {
+            let (raw, witness, header, mut history) = inputs(h)?;
+            genesis.advance(&raw, &witness, &header, &[], &[], history.as_ref())?;
+            // The pending successor is not carried across the start: its History is supplied again.
+            if h == parent + 1 && history.is_none() && supplied.is_some() {
+                history = supplied.take();
+            }
+            resumed.advance(&raw, &witness, &header, &[], &[], history.as_ref())?;
+            for replay in [&mut external, &mut resumed_external] {
+                replay.advance(
+                    &raw,
+                    &witness,
+                    &header,
+                    &[],
+                    &[],
+                    bare_history(&history).as_ref(),
+                )?;
+                assert_eq!(replay.head(), genesis.head(), "{sample}: height {h}");
+                assert_eq!(replay.outbox(), genesis.outbox(), "{sample}: height {h}");
+            }
+            assert_eq!(resumed.head(), genesis.head(), "{sample}: height {h}");
+            assert_eq!(resumed.outbox(), genesis.outbox(), "{sample}: height {h}");
+        }
+        assert_eq!(resumed.published(), genesis.published(), "{sample}");
+        assert_eq!(external.published(), genesis.published(), "{sample}");
+        assert_eq!(
+            resumed_external.published(),
+            genesis.published(),
+            "{sample}"
         );
     }
     Ok(())

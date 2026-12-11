@@ -113,8 +113,8 @@ func (a *Archive) ReleasePreparedSignatures(ctx context.Context, id common.Hash,
 	if err != nil {
 		return err
 	}
-	m, accepted, _ := coverage.Batch()
-	if accepted == (common.Hash{}) || m.NetworkInstanceID != p.Manifest.NetworkInstanceID || p.Manifest.EndHeight > m.EndHeight {
+	s, accepted, _ := coverage.Settlement()
+	if accepted == (common.Hash{}) || len(s) == 0 || s.Last().NetworkInstanceID != p.Manifest.NetworkInstanceID || p.Manifest.EndHeight > s.Last().EndHeight {
 		return errors.New("prepared range outside recovered finalized prefix")
 	}
 	owners, err := a.inputOwners(p)

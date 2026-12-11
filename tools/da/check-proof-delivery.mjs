@@ -83,7 +83,7 @@ assert.equal(call.functionName, "acceptRange");
 const proof = readFileSync(aggregate);
 assert.ok(proof.length > 0);
 assert.ok(
-  proof.equals(hexToBytes(call.args[4])),
+  proof.equals(hexToBytes(call.args.at(-1))),
   "delivered aggregate differs from finalized acceptRange calldata",
 );
 console.log(

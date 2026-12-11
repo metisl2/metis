@@ -57,6 +57,9 @@ func RequestHubAddress() common.Address { return systemAddresses.L2RequestHub }
 
 func OriginAddress() common.Address { return systemAddresses.L1Origin }
 
+// OriginCapacity is L1Origin.CAPACITY, the length of its record ring.
+func OriginCapacity() uint64 { return development.OriginCapacity }
+
 // AssetReserveAddresses returns the pinned Metis mapping registry and native custody account.
 func AssetReserveAddresses() (registry, reserve common.Address) {
 	return systemAddresses.L2AssetAdapterRegistry, systemAddresses.L2NativeReserve

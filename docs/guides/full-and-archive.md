@@ -126,6 +126,8 @@ After deploying to independent hosts, record the on-site results in [Cross-Host 
 
 Full, Archive and signing nodes keep original signatures for at least the last 1,024 locally installed consensus heights by default. Set `History.SignatureHistory` or `--history.signatures` to change this minimum. A zero minimum still requires a complete finalized Batch, local duty reconciliation and two successful archive recoveries.
 
+A settlement may accept several Batches under one Accepted record. The node reclaims their signatures together, after both archives recover every one of them, and the reclamation never stops between two Batches of one settlement. `GET /signature-coverage/{batch}` takes the BatchID of the Accepted record, which for several Batches is the commitment to their IDs and not the ID of one of them.
+
 On a production network, enable reclamation only after the [production release gates](../release.md#release-gates) pass. Configure the Settlement route and finality tracker, then add two durable mounts to the node configuration. Operators must place these on independent failure domains and retain both copies for the history they cover.
 
 ```json

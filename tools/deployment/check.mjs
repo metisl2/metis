@@ -21,7 +21,7 @@ import {
 import { bridgeSourceDomain } from "@metisl2/sdk/bridge";
 import { deployLocal, productionProfile, run } from "./l1.mjs";
 const vector = JSON.parse(readFileSync("spec/testvectors/da/settlement-profile.json"));
-assert.deepEqual(productionProfile(vector, vector.history), {
+assert.deepEqual(productionProfile(vector, vector.history, vector.verifierHash), {
   commitment: vector.commitment,
   profile: vector.profile,
 });
@@ -97,15 +97,18 @@ const external = {
   nonce: await nonce(),
   development: false,
   owner,
-  settlementProgram: {
-    aggregationProgramID: id("aggregate program"),
-    childProgramsCommitment: id("approved child program selection"),
-    verificationKeyCommitment: id("aggregate verification key"),
-    backendJournalSchema: id("journal schema"),
+  proofConfig: {
+    aggregationVkey: id("aggregation"),
+    rangeVkeyCommitment: id("range"),
+    daVkeyCommitment: id("da"),
+    signatureVkeyCommitment: id("signature"),
+    rollupConfigHash: id("rollup"),
   },
 };
 const history = getContractAddress({ from: deployer, nonce: BigInt(external.nonce) });
-external.settlementProfile = productionProfile(external, history).profile;
+// Key hash the verifier fixture reports.
+const verifierHash = id("Metis.Test.VerifierHash");
+external.settlementProfile = productionProfile(external, history, verifierHash).profile;
 const adapter = JSON.parse(
   readFileSync("contracts/out/ProfiledVerifierFixture.sol/ProfiledVerifierFixture.json"),
 );
@@ -131,8 +134,8 @@ external.rangeVerifier = await deployAdapter(external.settlementProfile);
 external.finalityVerifier = await deployAdapter(external.settlementProfile);
 const wrongProfileVerifier = await deployAdapter(config.settlementProfile);
 await assert.rejects(
-  plan("missing-program", { ...external, settlementProgram: undefined }),
-  /production settlement program required/,
+  plan("missing-program", { ...external, proofConfig: undefined }),
+  /production proof configuration required/,
 );
 await assert.rejects(
   plan("development-verifier", { ...external, rangeVerifier: fixture.contracts.RangeVerifier }),
@@ -156,10 +159,13 @@ for (const [name, overrides] of Object.entries({
   "history-instance": { historyInstance: id("wrong history instance") },
   "history-fork": { gloasEpoch: external.gloasEpoch + 1 },
   "program-key": {
-    settlementProgram: { ...external.settlementProgram, verificationKeyCommitment: zeroHash },
+    proofConfig: { ...external.proofConfig, signatureVkeyCommitment: zeroHash },
   },
   program: {
-    settlementProgram: { ...external.settlementProgram, aggregationProgramID: id("wrong program") },
+    proofConfig: { ...external.proofConfig, aggregationVkey: id("wrong program") },
+  },
+  "rollup-config": {
+    proofConfig: { ...external.proofConfig, rollupConfigHash: id("wrong rollup") },
   },
 })) {
   await assert.rejects(
@@ -229,12 +235,12 @@ assert.deepEqual(await run("export", join(work, "external"), { url }), verified)
 const productionPlanPath = join(work, "external", "plan.json");
 const productionPlan = readFileSync(productionPlanPath);
 const missingProgram = JSON.parse(productionPlan);
-delete missingProgram.config.settlementProgram;
+delete missingProgram.config.proofConfig;
 try {
   writeFileSync(productionPlanPath, JSON.stringify(missingProgram));
   await assert.rejects(
     run("export", join(work, "external"), { url }),
-    /production settlement program required/,
+    /production proof configuration required/,
   );
 } finally {
   writeFileSync(productionPlanPath, productionPlan);

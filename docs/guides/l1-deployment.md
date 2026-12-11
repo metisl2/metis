@@ -17,11 +17,12 @@ Prepare the approved fresh Genesis directory as described in [Genesis and Local 
   "historyInstance": "<bytes32>",
   "historyProfile": "<bytes32>",
   "settlementProfile": "<approved production Profile ID>",
-  "settlementProgram": {
-    "aggregationProgramID": "<bytes32>",
-    "childProgramsCommitment": "<bytes32>",
-    "verificationKeyCommitment": "<bytes32>",
-    "backendJournalSchema": "<bytes32>"
+  "proofConfig": {
+    "aggregationVkey": "<bytes32>",
+    "rangeVkeyCommitment": "<bytes32>",
+    "daVkeyCommitment": "<bytes32>",
+    "signatureVkeyCommitment": "<bytes32>",
+    "rollupConfigHash": "<bytes32>"
   },
   "rangeVerifier": {"address": "<address>", "codeHash": "<approved runtime keccak256>"},
   "finalityVerifier": {"address": "<address>", "codeHash": "<approved runtime keccak256>"},
@@ -30,7 +31,7 @@ Prepare the approved fresh Genesis directory as described in [Genesis and Local 
 }
 ```
 
-The Profile commits to the approved program, source schedule and exact HistoryRegistry deployment, including its Ethereum genesis hash. The HistoryRegistry is the first CREATE from the configured deployer nonce, so release engineering can derive its address before building the adapters. Use the [canonical Profile encoding](../design/contracts/settlement.md#72-production-profile-binding) to prepare the Profile and pin the reviewed adapter runtimes. Both adapters expose `profileID()`. A change to the HistoryRegistry address or parameters, source schedule, program or journal requires recalculating the Profile and approving matching adapters. The external production delivery and real proof gate precede target deployment. [Production gates](../release.md#release-gates)
+`proofConfig` is the proof configuration the Settlement is initialized with: the Ziren key of the aggregation program, the commitments to the range, DA and Signature program keys and the rollup configuration hash. `rangeVerifier` is the Ziren verifier. The Profile commits to that configuration and the verifier's `VERIFIER_HASH`, the source schedule and the exact HistoryRegistry deployment, including its Ethereum genesis hash. The HistoryRegistry is the first CREATE from the configured deployer nonce, so release engineering can derive its address before building the finality adapter. Use the [canonical Profile encoding](../design/contracts/settlement.md#72-production-profile-binding) to prepare the Profile and pin the reviewed verifier and adapter runtimes. The finality adapter exposes `profileID()`. A change to the HistoryRegistry address or parameters, source schedule, genesis proof configuration or verifier requires recalculating the Profile and approving a matching finality adapter. A proof configuration approved after deployment, through `upgradeAndCall` with the current implementation and `approveProofConfig` as data, changes neither the Profile nor the implementation. The external production delivery and real proof gate precede target deployment. [Production gates](../release.md#release-gates)
 
 Use `cast nonce "$DEPLOYER" --block pending --rpc-url "$L1_RPC_URL"` for the starting nonce. The tool derives the chain identity, settlement anchor, DA source profile schedule and configured Outbox domains from the Genesis package. It checks the reconstructed commitments against the approved file. A bridgeless Genesis supports settlement alone.
 

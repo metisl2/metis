@@ -288,7 +288,7 @@ fn execution(h: &Value) -> Result<Root> {
     Ok(keccak256(&alloy_rlp::encode(encoded)).0)
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Anchor {
     pub finalized: Root,
     pub fork_version: [u8; 4],
@@ -319,54 +319,201 @@ fn verify_committee_slots(
     );
     Ok(())
 }
-/// Verify the complete finalized Fulu association at the selected trusted checkpoint.
-pub fn authenticate(auth: &Value, e: &Value) -> Result<Anchor> {
-    let preset = match auth.get("preset") {
-        None => &MAINNET,
-        Some(v) if v == "mainnet" => &MAINNET,
-        Some(v) if v == "minimal" => &MINIMAL,
-        _ => anyhow::bail!("unsupported Beacon preset"),
-    };
-    let period_slots = preset.slots_per_epoch * preset.epochs_per_period;
-    let config = &auth["chain"];
-    let genesis = &auth["beaconGenesis"];
-    ensure!(
-        config["chainId"] == 754157 && num(&auth["fuluEpoch"])? == 0,
-        "unsupported chain"
-    );
-    let fork = fixed::<4>(&auth["lightClient"]["ForkVersion"])?;
-    ensure!(fork == [6, 11, 129, 237], "unsupported fork");
-    let epoch = num(&auth["gloasEpoch"])?;
-    let genesis_time = num(&genesis["genesis_time"])?;
-    ensure!(
-        config["osakaTime"]
-            .as_u64()
-            .is_some_and(|t| t <= genesis_time),
-        "Fulu genesis requires Osaka execution"
-    );
-    let duration = auth["slotSeconds"].as_u64().context("slot duration")?;
-    ensure!(matches!(duration, 2 | 3), "slot duration");
-    if epoch != u64::MAX {
-        let activation = epoch
-            .checked_mul(preset.slots_per_epoch * duration)
-            .and_then(|t| t.checked_add(genesis_time))
-            .context("Gloas time")?;
+/// The fork schedule and timing of an authority's L1.
+struct Schedule<'a> {
+    auth: &'a Value,
+    preset: &'static Preset,
+    fork: [u8; 4],
+    gloas_epoch: u64,
+    genesis_time: u64,
+    duration: u64,
+}
+
+impl<'a> Schedule<'a> {
+    fn new(auth: &'a Value) -> Result<Self> {
+        let preset = match auth.get("preset") {
+            None => &MAINNET,
+            Some(v) if v == "mainnet" => &MAINNET,
+            Some(v) if v == "minimal" => &MINIMAL,
+            _ => anyhow::bail!("unsupported Beacon preset"),
+        };
+        let config = &auth["chain"];
         ensure!(
-            epoch > 0
-                && fixed::<4>(&auth["lightClient"]["GloasVersion"])? == [7, 11, 129, 237]
-                && config["amsterdamTime"].as_u64() == Some(activation),
-            "Gloas schedule"
+            config["chainId"] == 754157 && num(&auth["fuluEpoch"])? == 0,
+            "unsupported chain"
         );
-    } else {
-        ensure!(config["amsterdamTime"].is_null(), "Amsterdam without Gloas");
+        let fork = fixed::<4>(&auth["lightClient"]["ForkVersion"])?;
+        ensure!(fork == [6, 11, 129, 237], "unsupported fork");
+        let gloas_epoch = num(&auth["gloasEpoch"])?;
+        let genesis_time = num(&auth["beaconGenesis"]["genesis_time"])?;
+        ensure!(
+            config["osakaTime"]
+                .as_u64()
+                .is_some_and(|t| t <= genesis_time),
+            "Fulu genesis requires Osaka execution"
+        );
+        let duration = auth["slotSeconds"].as_u64().context("slot duration")?;
+        ensure!(matches!(duration, 2 | 3), "slot duration");
+        if gloas_epoch != u64::MAX {
+            let activation = gloas_epoch
+                .checked_mul(preset.slots_per_epoch * duration)
+                .and_then(|t| t.checked_add(genesis_time))
+                .context("Gloas time")?;
+            ensure!(
+                gloas_epoch > 0
+                    && fixed::<4>(&auth["lightClient"]["GloasVersion"])? == [7, 11, 129, 237]
+                    && config["amsterdamTime"].as_u64() == Some(activation),
+                "Gloas schedule"
+            );
+        } else {
+            ensure!(config["amsterdamTime"].is_null(), "Amsterdam without Gloas");
+        }
+        Ok(Self {
+            auth,
+            preset,
+            fork,
+            gloas_epoch,
+            genesis_time,
+            duration,
+        })
     }
-    let fork_at = |slot: u64| {
-        if slot / preset.slots_per_epoch >= epoch {
+
+    fn fork_at(&self, slot: u64) -> &'static str {
+        if slot / self.preset.slots_per_epoch >= self.gloas_epoch {
             GLOAS
         } else {
             FULU
         }
-    };
+    }
+
+    fn supports_wire(&self, wire: &Value, slot: u64) -> bool {
+        wire == self.fork_at(slot) || (wire == GLOAS && self.gloas_epoch != u64::MAX)
+    }
+
+    /// The Anchor of the evidence's finalized header: the header's root and
+    /// slot, the execution block its body proves, and that block's header
+    /// fields. Nothing here shows that the header is finalized.
+    fn anchor(&self, e: &Value) -> Result<Anchor> {
+        let config = &self.auth["chain"];
+        let f = &e["light"]["data"]["finalized_header"];
+        let slot = num(&f["beacon"]["slot"])?;
+        let finalized = beacon(&f["beacon"])?;
+        let wire = text(&e["light"]["version"])?;
+        let executed = executed_hash(f, wire, self.fork_at(slot))?;
+        let el = &e["header"];
+        let hash = execution(el)?;
+        ensure!(hash == executed, "execution block hash");
+        let time: u64 = quantity(&el["timestamp"])?.try_into()?;
+        let elapsed = time
+            .checked_sub(self.genesis_time)
+            .context("execution timestamp")?;
+        let el_slot = elapsed / self.duration;
+        ensure!(
+            elapsed.is_multiple_of(self.duration)
+                && if self.fork_at(slot) == GLOAS {
+                    el_slot < slot
+                } else {
+                    el_slot == slot
+                },
+            "execution timestamp"
+        );
+        let amsterdam = config["amsterdamTime"].as_u64().is_some_and(|t| t <= time);
+        ensure!(
+            config["osakaTime"].as_u64().is_some_and(|t| t <= time)
+                && amsterdam == !el["slotNumber"].is_null()
+                && (!amsterdam || quantity(&el["slotNumber"])? == BigUint::from(el_slot)),
+            "execution fork"
+        );
+        let base_fee = quantity(&el["baseFeePerGas"])?;
+        let blob_fee = blob_base_fee(config, time, quantity(&el["excessBlobGas"])?.try_into()?)?;
+        u256le(&base_fee)?;
+        u256le(&blob_fee)?;
+        Ok(Anchor {
+            finalized,
+            fork_version: if self.fork_at(slot) == GLOAS {
+                fixed(&self.auth["lightClient"]["GloasVersion"])?
+            } else {
+                self.fork
+            },
+            slot,
+            execution: hash,
+            number: quantity(&el["number"])?.try_into()?,
+            state: fixed(&el["stateRoot"])?,
+            time,
+            base_fee,
+            blob_fee,
+        })
+    }
+}
+
+/// Who shows that an L1 source is finalized Ethereum history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Finality {
+    /// The light client of the authority: sync-committee signatures from its
+    /// trusted checkpoint, and hash paths between successive sources.
+    LightClient,
+    /// The caller. Evidence is checked only for the association of its
+    /// finalized header with an execution header and that header's fields
+    /// ([`external`]). The caller must show, outside this crate, that the
+    /// execution block of every source it used is finalized history of the
+    /// authority's Ethereum, for example under a registered history
+    /// checkpoint. The Beacon root and slot of a source are then bound to its
+    /// execution block only as far as the header's body proves it.
+    External,
+}
+
+impl Finality {
+    /// The first source, from its evidence.
+    pub fn anchor(self, auth: &Value, evidence: &Value) -> Result<Anchor> {
+        match self {
+            Self::LightClient => authenticate(auth, evidence),
+            Self::External => external(auth, evidence),
+        }
+    }
+
+    /// A source after `parent`, from its History.
+    pub fn successor(self, auth: &Value, parent: &Anchor, history: &Value) -> Result<Anchor> {
+        match self {
+            Self::LightClient => successor(auth, parent, history),
+            Self::External => {
+                let child = external(auth, &history["Evidence"])?;
+                ensure!(
+                    child.slot > parent.slot && child.number > parent.number,
+                    "non-advancing anchor"
+                );
+                Ok(child)
+            }
+        }
+    }
+}
+
+/// The Anchor an evidence describes, without authenticating its finality: no
+/// sync-committee signature, finality branch or trusted checkpoint is read.
+/// The finalized header's body must prove the execution header's hash, and
+/// the time, fork and fee fields come from that execution header as in
+/// [`authenticate`]. See [`Finality::External`] for what the caller owes.
+pub fn external(auth: &Value, e: &Value) -> Result<Anchor> {
+    let schedule = Schedule::new(auth)?;
+    let slot = num(&e["light"]["data"]["finalized_header"]["beacon"]["slot"])?;
+    ensure!(
+        schedule.supports_wire(&e["light"]["version"], slot),
+        "finalized fork"
+    );
+    schedule.anchor(e)
+}
+
+/// Verify the complete finalized Fulu association at the selected trusted checkpoint.
+pub fn authenticate(auth: &Value, e: &Value) -> Result<Anchor> {
+    let schedule = Schedule::new(auth)?;
+    let Schedule {
+        preset,
+        fork,
+        gloas_epoch: epoch,
+        ..
+    } = schedule;
+    let period_slots = preset.slots_per_epoch * preset.epochs_per_period;
+    let genesis = &auth["beaconGenesis"];
+    let fork_at = |slot: u64| schedule.fork_at(slot);
     let supports_wire =
         |wire: &Value, slot: u64| wire == fork_at(slot) || (wire == GLOAS && epoch != u64::MAX);
     let domain = |signature_slot: u64| -> Result<Root> {
@@ -487,50 +634,7 @@ pub fn authenticate(auth: &Value, e: &Value) -> Result<Anchor> {
     )?;
     let wire = text(&e["light"]["version"])?;
     executed_hash(h, wire, fork_at(observed))?;
-    let executed = executed_hash(f, wire, fork_at(slot))?;
-    let el = &e["header"];
-    let hash = execution(el)?;
-    ensure!(hash == executed, "execution block hash");
-    let time: u64 = quantity(&el["timestamp"])?.try_into()?;
-    let elapsed = time
-        .checked_sub(genesis_time)
-        .context("execution timestamp")?;
-    let el_slot = elapsed / duration;
-    ensure!(
-        elapsed.is_multiple_of(duration)
-            && if fork_at(slot) == GLOAS {
-                el_slot < slot
-            } else {
-                el_slot == slot
-            },
-        "execution timestamp"
-    );
-    let amsterdam = config["amsterdamTime"].as_u64().is_some_and(|t| t <= time);
-    ensure!(
-        config["osakaTime"].as_u64().is_some_and(|t| t <= time)
-            && amsterdam == !el["slotNumber"].is_null()
-            && (!amsterdam || quantity(&el["slotNumber"])? == BigUint::from(el_slot)),
-        "execution fork"
-    );
-    let base_fee = quantity(&el["baseFeePerGas"])?;
-    let blob_fee = blob_base_fee(config, time, quantity(&el["excessBlobGas"])?.try_into()?)?;
-    u256le(&base_fee)?;
-    u256le(&blob_fee)?;
-    Ok(Anchor {
-        finalized,
-        fork_version: if fork_at(slot) == GLOAS {
-            fixed(&auth["lightClient"]["GloasVersion"])?
-        } else {
-            fork
-        },
-        slot,
-        execution: hash,
-        number: quantity(&el["number"])?.try_into()?,
-        state: fixed(&el["stateRoot"])?,
-        time,
-        base_fee,
-        blob_fee,
-    })
+    schedule.anchor(e)
 }
 fn blob_base_fee(config: &Value, time: u64, excess: u64) -> Result<BigUint> {
     let mut schedule = None;

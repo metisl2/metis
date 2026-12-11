@@ -86,6 +86,9 @@ type Commitments struct {
 	MigrationManifestHash                                                      common.Hash `json:",omitzero"`
 }
 
+// SourceAnchorNamespace is the native namespace of the published L1 source.
+const SourceAnchorNamespace = sourceAnchor
+
 const (
 	sourceAnchor  uint16 = 9
 	initialSupply uint16 = 17

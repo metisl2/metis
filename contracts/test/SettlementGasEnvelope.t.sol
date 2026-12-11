@@ -6,13 +6,12 @@ import {TransparentUpgradeableProxy} from "@openzeppelin/contracts/proxy/transpa
 import {L1Settlement} from "../contracts/l1/L1Settlement.sol";
 import {HistoryRegistry} from "../contracts/l1/HistoryRegistry.sol";
 import {DevelopmentProofFixtures} from "../contracts/dev/l1/DevelopmentProofFixtures.sol";
-import {blobRoot} from "../contracts/l1/BlobCoverage.sol";
-import {BatchManifest, batchId} from "../contracts/l1/BatchManifest.sol";
 import {
     StateAnchor,
     OutboxCheckpoint,
-    SettlementPublicValues,
-    OpeningPosition
+    SettlementClaim,
+    ProofConfig,
+    GENESIS_PROOF_CONFIG
 } from "../contracts/l1/SettlementRange.sol";
 
 /// @dev Checks settlement gas limits under Osaka and Amsterdam, including Outbox domain cutover.
@@ -24,9 +23,11 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
     bytes32 private constant NEXT = keccak256("next");
     bytes32 private constant EPOCH = keccak256("epoch");
     uint256 private constant PROVER_KEY = 1;
-    uint32 private constant MAX_OPENINGS = 133;
-    uint64 private constant SUCCESS_PATHS = 24;
-    uint256 private constant CALL_GAS = 13_000_000;
+    uint256 private constant CALL_GAS = 2_000_000;
+    /// @dev The contract does not bound the Batches of one settlement. Each adds one calldata word, one storage read,
+    ///      one hash and one word of event data; the envelope is measured for this many.
+    uint256 private constant SETTLED_BATCHES = 64;
+    uint256 private constant CALLDATA_BYTES = 4 + 3 * 32 + 13 * 32 + 32 + SETTLED_BATCHES * 32 + 32 + 32;
     uint64 private constant ACTIVATION = 20;
 
     L1Settlement private registry;
@@ -44,20 +45,45 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
 
     function testWorstCalldataByteCostFitsTransactionCap() external pure {
         // Both forks charge at most 12 extra intrinsic gas when an ABI byte becomes nonzero.
-        assertEq(CALL_GAS + 12 * uint256(22116), 13_265_392);
-        assertLt(uint256(13_265_392), 1 << 24);
+        assertEq(CALL_GAS + 12 * CALLDATA_BYTES, 2_031_920);
+        assertLt(uint256(2_031_920), 1 << 24);
     }
 
     function testMaximumSettlementTransactionOsaka() external {
-        vm.expectCall(address(0x0a), bytes(""), uint64(MAX_OPENINGS) * SUCCESS_PATHS);
+        vm.expectCall(address(0x0a), bytes(""), 0);
         _run("osaka", true);
         _run("osaka", false);
     }
 
     function testMaximumSettlementTransactionAmsterdam() external {
-        vm.expectCall(address(0x0a), bytes(""), uint64(MAX_OPENINGS) * SUCCESS_PATHS);
+        vm.expectCall(address(0x0a), bytes(""), 0);
         _run("amsterdam", true);
         _run("amsterdam", false);
+    }
+
+    function proofConfig() private pure returns (ProofConfig memory) {
+        return ProofConfig(
+            keccak256("aggregation vkey"),
+            keccak256("range vkey"),
+            keccak256("da vkey"),
+            keccak256("signature vkey"),
+            keccak256("rollup config")
+        );
+    }
+
+    function initializer(L1Settlement.SourceProfileRange[] memory profiles) private view returns (bytes memory) {
+        return abi.encodeCall(
+            L1Settlement.initialize,
+            (
+                address(this),
+                NETWORK,
+                INSTANCE,
+                PROFILE,
+                profiles,
+                L1Settlement.GenesisAnchor(NETWORK, PROFILE, INSTANCE, PROFILE),
+                proofConfig()
+            )
+        );
     }
 
     function _run(string memory fork, bool scheduled) private {
@@ -66,28 +92,13 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
         vm.deal(vm.addr(PROVER_KEY), 1 ether);
         HistoryRegistry history = new HistoryRegistry(NETWORK, INSTANCE, PROFILE, type(uint64).max, 32);
         verifier = new DevelopmentProofFixtures();
-        L1Settlement implementation =
-            new L1Settlement(history, verifier, INITIAL, scheduled ? NEXT : bytes32(0), scheduled ? ACTIVATION : 0, 0);
+        L1Settlement implementation = new L1Settlement(
+            history, address(verifier), INITIAL, scheduled ? NEXT : bytes32(0), scheduled ? ACTIVATION : 0, 0
+        );
         L1Settlement.SourceProfileRange[] memory profiles = new L1Settlement.SourceProfileRange[](1);
         profiles[0] = L1Settlement.SourceProfileRange(1, PROFILE);
         registry = L1Settlement(
-            address(
-                new TransparentUpgradeableProxy(
-                    address(implementation),
-                    address(this),
-                    abi.encodeCall(
-                        L1Settlement.initialize,
-                        (
-                            address(this),
-                            NETWORK,
-                            INSTANCE,
-                            PROFILE,
-                            profiles,
-                            L1Settlement.GenesisAnchor(NETWORK, PROFILE, INSTANCE, PROFILE)
-                        )
-                    )
-                )
-            )
+            address(new TransparentUpgradeableProxy(address(implementation), address(this), initializer(profiles)))
         );
         registry.setProver(vm.addr(PROVER_KEY), true);
         vm.store(address(history), keccak256(abi.encode(PROFILE, uint256(0))), bytes32(uint256(1)));
@@ -146,7 +157,6 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
             ];
             for (uint256 i; i < 12; ++i) vm.store(address(registry), bytes32(base + i), record[i]);
         }
-        StateAnchor memory parent = registry.currentAnchor();
         StateAnchor memory post = registry.currentAnchor();
         post.consensusHeight = parentH + 1 + path.postE - path.parentE;
         post.consensusBlockID = keccak256("next block");
@@ -157,52 +167,23 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
             post.executionStateRoot = keccak256("next state");
         }
         if (path.postDomain != 0) post.outbox = OutboxCheckpoint(true, path.postDomain, EPOCH, path.increment ? 4 : 3);
-        bytes memory infinity = new bytes(48);
-        infinity[0] = 0xc0;
-        bytes32 versioned = bytes32(uint256(uint248(uint256(sha256(infinity)))) | (uint256(1) << 248));
-        bytes32[] memory hashes = new bytes32[](MAX_OPENINGS);
-        bytes memory opens = new bytes(uint256(MAX_OPENINGS) * 160);
-        OpeningPosition[] memory positions = new OpeningPosition[](MAX_OPENINGS);
-        for (uint32 i; i < MAX_OPENINGS; ++i) {
-            hashes[i] = versioned;
-            bytes32 z = bytes32(uint256(i) + 1);
-            bytes memory opening = abi.encodePacked(z, bytes32(0), infinity, infinity);
-            uint256 offset = uint256(i) * 160;
-            assembly ("memory-safe") {
-                mcopy(add(add(opens, 32), offset), add(opening, 32), 160)
-            }
-            positions[i] = OpeningPosition(i, versioned, z, 0);
+        // A settlement of several Batches: the call names each by its ID.
+        bytes32[] memory batches = new bytes32[](SETTLED_BATCHES);
+        for (uint256 i; i < SETTLED_BATCHES; ++i) {
+            batches[i] = keccak256(abi.encode("batch", i));
+            // Registered, as `publishDA` leaves a Batch: a nonzero bitmap, read cold by the settlement.
+            vm.store(
+                address(registry),
+                keccak256(abi.encode(batches[i], registry.PUBLISHED_BITMAP_SLOT())),
+                bytes32(uint256(1))
+            );
         }
-        BatchManifest memory manifest = BatchManifest(
-            NETWORK,
-            1,
-            INSTANCE,
-            parentH + 1,
-            post.consensusHeight,
-            parent.consensusBlockID,
-            post.consensusBlockID,
-            INSTANCE,
-            16 << 20,
-            blobRoot(hashes)
-        );
-        bytes32 id = batchId(manifest);
-        vm.store(address(registry), keccak256(abi.encode(id, uint256(10))), bytes32((uint256(1) << MAX_OPENINGS) - 1));
-        SettlementPublicValues memory values = SettlementPublicValues(
-            NETWORK,
-            INSTANCE,
-            PROFILE,
-            id,
-            INSTANCE,
-            keccak256(abi.encode(keccak256("METIS_OPENINGS_V1"), positions)),
-            PROFILE,
-            parent,
-            post
-        );
-        bytes memory proof = abi.encode(keccak256(abi.encode(values)));
-        verifier.pin(abi.encode(values), proof);
-        bytes memory data =
-            abi.encodeCall(L1Settlement.acceptRange, (manifest, opens, values.historyCheckpointID, post, proof));
-        assertEq(data.length, 22116);
+        SettlementClaim memory claim = SettlementClaim(batches, INSTANCE, PROFILE, post);
+        bytes memory values = registry.proofPublicValues(GENESIS_PROOF_CONFIG, claim);
+        bytes memory proof = abi.encode(keccak256(values));
+        verifier.pin(values, proof);
+        bytes memory data = abi.encodeCall(L1Settlement.acceptRange, (GENESIS_PROOF_CONFIG, claim, proof));
+        assertEq(data.length, CALLDATA_BYTES);
         gasSpent = _execute(data);
         assertEq(registry.latestAcceptedHeight(), post.consensusHeight);
     }

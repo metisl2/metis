@@ -34,12 +34,25 @@
     "events": ["BatchRegistered(bytes32 indexed batchID,bytes manifest)", "DAPublished(bytes32 indexed batchID,uint32 offset,uint32 count)"]
   },
   "settlement": {
-    "accept": "acceptRange(BatchManifest,bytes,bytes32,StateAnchor,bytes)",
+    "accept": "acceptRange(bytes32 configName,SettlementClaim,bytes)",
+    "claim": [
+      ["batches", "bytes32[]"],
+      ["replay", "bytes32"],
+      ["historyCheckpointID", "bytes32"],
+      ["post", "StateAnchor"]
+    ],
+    "claimBatches": "IDs of the settled Batches in height order, at least one; the contract folds them into batch",
+    "publicValues": ["network", "instance", "profile", "batch", "replay", "historyCheckpointID", "parent", "post"],
+    "proofValues": ["network", "instance", "settlement", "profile", "batch", "replay", "historyCheckpointID", "rollupConfigHash", "rangeVkeyCommitment", "daVkeyCommitment", "signatureVkeyCommitment", "parent", "post"],
+    "proofConfig": ["aggregationVkey", "rangeVkeyCommitment", "daVkeyCommitment", "signatureVkeyCommitment", "rollupConfigHash"],
+    "genesisProofConfig": "keccak256(UTF8(metis_genesis_proof_config))",
+    "batchFold": "first value, then keccak256(abi.encode(keccak256(UTF8(tag)), previous, next))",
+    "batchTag": "METIS_BATCHES_V1",
+    "replayTag": "METIS_REPLAYS_V1",
     "event": "RangeAccepted(uint64 start,uint64 end,bytes32 indexed accepted,bytes32 indexed batch,StateAnchor parent,StateAnchor post)",
-    "openingWidth": 160,
-    "openingOrder": ["z[32]", "y[32]", "commitment[48]", "proof[48]"],
-    "kzgInputWidth": 192,
-    "openingDigestDomain": "METIS_OPENINGS_V1",
+    "batchesEvent": "BatchesAccepted(bytes32 indexed accepted,bytes32[] batches), emitted after every RangeAccepted",
+    "blobAuthentication": "the proof checks every Blob against the position-bound root its BatchID commits to",
+    "publicationAuthentication": "the proof reads publishedBitmap[BatchID] under the history checkpoint and requires every position",
     "productionProfileBlobBinding": "keccak256(UTF8(METIS_BLOB_ROOT_V1))",
     "publishedBitmapSlot": 10,
     "acceptedRecordsSlot": 12

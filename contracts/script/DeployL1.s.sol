@@ -14,6 +14,8 @@ import {L1BridgeEscrow} from "../contracts/l1/L1BridgeEscrow.sol";
 import {L1BridgeDispatcher} from "../contracts/l1/L1BridgeDispatcher.sol";
 import {L1AcceptedFinalityVerifier} from "../contracts/l1/L1AcceptedFinalityVerifier.sol";
 import {L1Settlement} from "../contracts/l1/L1Settlement.sol";
+import {ProofConfig, childProgramsCommitment, ZIREN_JOURNAL_SCHEMA} from "../contracts/l1/SettlementRange.sol";
+import {IZKMVerifierWithHash} from "@zkm-contracts/IZKMVerifier.sol";
 import {
     SettlementProgram,
     settlementInstanceID,
@@ -103,6 +105,28 @@ contract DeployL1 is Script {
         return record(name, deployCode(path, abi.encode(implementation, adminOwner, init)), false);
     }
 
+    /// @dev Proof configuration the settlement is initialized with: the programs and rollup configuration of its
+    ///      range proof. The development verifier accepts pinned pairs whatever the program keys, so a development
+    ///      deployment only needs nonzero values.
+    function proofConfig() private view returns (ProofConfig memory) {
+        if (development) {
+            return ProofConfig(
+                keccak256("Metis.Dev.AggregationVkey"),
+                keccak256("Metis.Dev.RangeVkeyCommitment"),
+                keccak256("Metis.Dev.DaVkeyCommitment"),
+                keccak256("Metis.Dev.SignatureVkeyCommitment"),
+                keccak256("Metis.Dev.RollupConfigHash")
+            );
+        }
+        return ProofConfig(
+            configHash(".proofConfig.aggregationVkey"),
+            configHash(".proofConfig.rangeVkeyCommitment"),
+            configHash(".proofConfig.daVkeyCommitment"),
+            configHash(".proofConfig.signatureVkeyCommitment"),
+            configHash(".proofConfig.rollupConfigHash")
+        );
+    }
+
     function settlement() external stage {
         address history = deploy(
             "HistoryRegistry",
@@ -119,14 +143,16 @@ contract DeployL1 is Script {
             ? deploy("RangeVerifier", "DevelopmentProofFixtures", "")
             : externalContract("RangeVerifier", ".rangeVerifier");
         bytes32 profile = configHash(".settlementProfile");
+        // The production profile commits to the genesis proof configuration and the verifier's key hash.
+        ProofConfig memory genesisConfig = proofConfig();
         bytes32 program;
         if (!development) {
             program = settlementProgramCommitment(
                 SettlementProgram(
-                    configHash(".settlementProgram.aggregationProgramID"),
-                    configHash(".settlementProgram.childProgramsCommitment"),
-                    configHash(".settlementProgram.verificationKeyCommitment"),
-                    configHash(".settlementProgram.backendJournalSchema")
+                    genesisConfig.aggregationVkey,
+                    childProgramsCommitment(genesisConfig),
+                    IZKMVerifierWithHash(range).VERIFIER_HASH(),
+                    ZIREN_JOURNAL_SCHEMA
                 )
             );
         }
@@ -142,7 +168,7 @@ contract DeployL1 is Script {
                 program
             )
         );
-        // Development deploys a fresh range verifier. Production reuses the approved adapter.
+        // Development deploys a fresh range verifier. Production reuses the approved Ziren verifier.
         address expectedProxy = predicted(development ? 3 : 2);
         bytes32 instance = settlementInstanceID(block.chainid, configHash(".genesisHash"), expectedProxy);
         bytes32[] memory anchor = vm.parseJsonBytes32Array(cfg, ".anchor");
@@ -164,7 +190,8 @@ contract DeployL1 is Script {
                     instance,
                     profile,
                     schedule,
-                    L1Settlement.GenesisAnchor(anchor[0], anchor[1], anchor[2], anchor[3])
+                    L1Settlement.GenesisAnchor(anchor[0], anchor[1], anchor[2], anchor[3]),
+                    genesisConfig
                 )
             )
         );

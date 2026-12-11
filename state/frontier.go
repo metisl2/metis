@@ -164,12 +164,32 @@ func (r *frontierReader) walk(leaves []OpenedLeaf, level int) (*node, error) {
 	return &node{children: [2]*node{l, rightNode}, hash: hash(nodeDomain, left[:], right[:])}, nil
 }
 
-// SnapshotProof adds the paths necessary to authenticate the bounded member
+// OpenTyped opens the typed leaf (namespace, key), present or not, against the
+// tree's root and nothing else.
+func (t *Tree) OpenTyped(namespace uint16, key []byte) Frontier {
+	return t.frontier(accessSet{hash(keyDomain, t.network[:], le16(namespace), key): {}})
+}
+
+// TypedLeaf is the leaf hash PutTypedValue installs at path.
+func TypedLeaf(path protocol.Hash, namespace uint16, valueRoot protocol.Hash) protocol.Hash {
+	return hash(leafDomain, path[:], le16(namespace), le16(1), valueRoot[:])
+}
+
+// TypedKey names a typed leaf.
+type TypedKey struct {
+	Namespace uint16
+	Key       []byte
+}
+
+// SnapshotProof also opens the typed leaves asked for. It adds the paths necessary to authenticate the bounded member
 // table and configuration. Dynamic ledger access comes from the actual replay.
-func (s BidState) SnapshotProof(next *BidState) (Frontier, error) {
+func (s BidState) SnapshotProof(next *BidState, typed ...TypedKey) (Frontier, error) {
 	s.Tree.Track()
 	if err := s.RestoreCommitments(); err != nil {
 		return Frontier{}, err
+	}
+	for _, k := range typed {
+		s.Tree.access[hash(keyDomain, s.Tree.network[:], le16(k.Namespace), k.Key)] = struct{}{}
 	}
 	if next != nil {
 		for p := range next.Tree.access {

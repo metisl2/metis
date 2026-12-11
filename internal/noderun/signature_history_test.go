@@ -124,7 +124,7 @@ func TestMixedPublicHistory(t *testing.T) {
 	}
 	wrong := m
 	wrong.ReplayCommitment[0] ^= 1
-	if err := local.node.InstallFinalizedRange(ctx, wrong, nil); err == nil || local.node.Head() != parent.Head || local.node.Halted() {
+	if err := local.node.InstallFinalizedRange(ctx, da.SettledManifests{wrong}, nil); err == nil || local.node.Head() != parent.Head || local.node.Halted() {
 		t.Fatalf("unmatched manifest changed history: %v", err)
 	}
 	advance(3)
@@ -178,10 +178,10 @@ func TestMixedPublicHistory(t *testing.T) {
 		m da.BatchManifest
 		f protocol.FinalizedRange
 	}{{first, parent}, {m, f}} {
-		if err := local.node.InstallFinalizedRange(ctx, batch.m, nil); err != nil {
+		if err := local.node.InstallFinalizedRange(ctx, da.SettledManifests{batch.m}, nil); err != nil {
 			t.Fatal(err)
 		}
-		coverage, err := da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "east", Root: t.TempDir()}, {FailureDomain: "west", Root: t.TempDir()}}, batch.f, func(da.RecoveryArchive) (da.BatchManifest, error) { return batch.m, nil })
+		coverage, err := da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "east", Root: t.TempDir()}, {FailureDomain: "west", Root: t.TempDir()}}, batch.f, func(da.RecoveryArchive) (da.SettledManifests, error) { return da.SettledManifests{batch.m}, nil })
 		if err != nil {
 			t.Fatal(err)
 		}

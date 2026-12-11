@@ -22,6 +22,7 @@ remappings = [
   "@openzeppelin/contracts/=dependencies/@openzeppelin-contracts-5.7.0/contracts/",
   "@openzeppelin/contracts-upgradeable/=dependencies/openzeppelin-contracts-upgradeable-5.7.0/contracts/",
   "forge-std/=dependencies/forge-std-1.17.0/src/",
+  "@zkm-contracts/=dependencies/zkm-contracts-2.1.0-rc.1/contracts/src/",
 ]
 ignored_error_codes = [5159]
 # OpenZeppelin's transient reentrancy guard clears its slot on exit.
@@ -41,5 +42,6 @@ remappings_version = false
 "@openzeppelin-contracts" = { version = "5.7.0", git = "https://github.com/OpenZeppelin/openzeppelin-contracts.git", rev = "cab19933c33c2ad1d4c7a84864a3601dddfd16f3" }
 "openzeppelin-contracts-upgradeable" = { version = "5.7.0", git = "https://github.com/OpenZeppelin/openzeppelin-contracts-upgradeable.git", rev = "14f52c54d3a1eefbda3d4071efba24d3c1e07e8a" }
 forge-std = { version = "1.17.0", git = "https://github.com/foundry-rs/forge-std.git", rev = "f3dae6e6ee381f25eb6a246f7da9b85c91a68219" }
+zkm-contracts = { version = "2.1.0-rc.1", git = "https://github.com/ProjectZKM/zkm-contracts", rev = "a939b965ea4da3251685307c734cae123d19ccf7" }
 
 # See more config options https://github.com/foundry-rs/foundry/blob/master/crates/config/README.md#all-options

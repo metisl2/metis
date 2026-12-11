@@ -16,7 +16,7 @@ import (
 // chain under one common Ethereum Safe block. replay may stage the result in
 // isolation. The returned hash authorizes a point-in-time report only, and
 // only after the original block is reconfirmed in the common Safe prefix.
-func WithSafePublications(ctx context.Context, image *genesis.Image, routeFile, references string, through uint64, id common.Hash, replay func([]BatchPublication) error) (common.Hash, error) {
+func WithSafePublications(ctx context.Context, image *genesis.Image, routeFile, references string, through uint64, id common.Hash, replay func([]SettlementPublication) error) (common.Hash, error) {
 	if through == 0 || id == (common.Hash{}) {
 		return common.Hash{}, errors.New("specific Safe Accepted height and ID required")
 	}
@@ -87,11 +87,11 @@ func WithSafePublications(ctx context.Context, image *genesis.Image, routeFile, 
 	if err != nil {
 		return common.Hash{}, err
 	}
-	batches, err := verifyPublicationRanges(image, event, r, ranges, carriers, target, id)
+	settlements, err := verifyPublicationRanges(image, event, r, ranges, carriers, target, id)
 	if err != nil {
 		return common.Hash{}, err
 	}
-	if err := replay(batches); err != nil {
+	if err := replay(settlements); err != nil {
 		return common.Hash{}, err
 	}
 	if err := confirmSafeView(ctx, authority, finalized, a, b, at); err != nil {

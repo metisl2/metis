@@ -50,21 +50,36 @@ function settlementInstance(c, proxy) {
   );
 }
 
-export function productionProfile(c, history) {
-  const program = [
-    c.settlementProgram.aggregationProgramID,
-    c.settlementProgram.childProgramsCommitment,
-    c.settlementProgram.verificationKeyCommitment,
-    c.settlementProgram.backendJournalSchema,
-  ];
+const genesisProofConfig = keccak256(stringToHex("metis_genesis_proof_config"));
+const proofConfigKeys = [
+  "aggregationVkey",
+  "rangeVkeyCommitment",
+  "daVkeyCommitment",
+  "signatureVkeyCommitment",
+  "rollupConfigHash",
+];
+
+// The production profile commits to the genesis proof configuration and the Ziren verifier's key hash. A proof
+// configuration approved later does not change it.
+export function productionProfile(c, history, verifierHash) {
+  const config = proofConfigKeys.map((key) => c.proofConfig?.[key]);
   assert(
-    program.every((id) => id && id !== zeroHash),
-    "incomplete settlement program",
+    config.every((id) => id && id !== zeroHash) && verifierHash && verifierHash !== zeroHash,
+    "incomplete proof configuration",
   );
+  const [aggregationVkey, ...children] = config;
   const commitment = keccak256(
     encodeAbiParameters(parseAbiParameters("bytes32,bytes32,bytes32,bytes32,bytes32"), [
       domain("METIS_SETTLEMENT_PROGRAM_V1"),
-      ...program,
+      aggregationVkey,
+      keccak256(
+        encodeAbiParameters(parseAbiParameters("bytes32,bytes32,bytes32,bytes32,bytes32"), [
+          domain("METIS_ZIREN_CHILD_PROGRAMS_V1"),
+          ...children,
+        ]),
+      ),
+      verifierHash,
+      domain("METIS_ZIREN_SETTLEMENT_PROOF_VALUES_V1"),
     ]),
   );
   const schedule = keccak256(
@@ -164,6 +179,8 @@ async function state(client, plan, contracts, blockNumber, verifyGrants = true) 
       );
     const implementation = await slot(implementationSlot);
     const admin = await slot(adminSlot);
+    // Without an admin nothing can upgrade the proxy, nor approve a proof configuration of the settlement.
+    assert.notEqual(admin, zeroAddress, name + " proxy admin");
     const owner = await client.readContract({
       blockNumber,
       address: admin,
@@ -204,9 +221,20 @@ async function state(client, plan, contracts, blockNumber, verifyGrants = true) 
       outboxDomain: c.outboxDomain,
       successorOutboxDomain: c.successorOutboxDomain,
       outboxActivationE: c.outboxActivationE,
+      // One proof configuration is approved at initialization.
+      currentProofConfig: genesisProofConfig,
+      previousProofConfig: zeroHash,
     }))
       await check("Settlement", "L1Settlement", fn, expected);
     await check("Settlement", "L1Settlement", "genesisAnchor", c.anchor);
+    // A development deployment gets placeholder program keys from the script.
+    if (!c.development) {
+      const approved = await read("Settlement", "L1Settlement", "proofConfigs", [
+        genesisProofConfig,
+      ]);
+      for (const key of proofConfigKeys)
+        equal(approved[key], c.proofConfig[key], "Settlement.proofConfigs." + key);
+    }
     for (let i = 0; i < c.profiles.length; i++)
       await check(
         "Settlement",
@@ -228,18 +256,26 @@ async function state(client, plan, contracts, blockNumber, verifyGrants = true) 
       contracts.FinalityVerifier.address,
     );
     if (!c.development) {
-      const { profile, commitment } = productionProfile(c, contracts.HistoryRegistry.address);
+      const verifierHash = await client.readContract({
+        blockNumber,
+        address: contracts.RangeVerifier.address,
+        abi: parseAbi(["function VERIFIER_HASH() view returns (bytes32)"]),
+        functionName: "VERIFIER_HASH",
+      });
+      const { profile, commitment } = productionProfile(
+        c,
+        contracts.HistoryRegistry.address,
+        verifierHash,
+      );
       equal(c.settlementProfile, profile, "configured production profile");
       await check("Settlement", "L1Settlement", "settlementProgram", commitment);
-      for (const name of ["RangeVerifier", "FinalityVerifier"]) {
-        const actual = await client.readContract({
-          blockNumber,
-          address: contracts[name].address,
-          abi: parseAbi(["function profileID() view returns (bytes32)"]),
-          functionName: "profileID",
-        });
-        equal(actual, profile, name + " profile");
-      }
+      const finalityProfile = await client.readContract({
+        blockNumber,
+        address: contracts.FinalityVerifier.address,
+        abi: parseAbi(["function profileID() view returns (bytes32)"]),
+        functionName: "profileID",
+      });
+      equal(finalityProfile, profile, "FinalityVerifier profile");
     }
     if (!verifyGrants) return;
     for (const [list, fn, setter] of [
@@ -367,14 +403,14 @@ export async function run(action, dir, { stage, config, url, signing = [], file 
   assert(["settlement", "bridge"].includes(stage), "unknown stage");
   await network(client, c);
   if (stage === "settlement" && !c.development)
-    assert(c.settlementProgram, "production settlement program required");
+    assert(c.proofConfig, "production proof configuration required");
   let previous = {};
   if (stage === "bridge") {
     const earlier = json(join(c.settlementDirectory, "plan.json"));
     assert.equal(earlier.stage, "settlement");
     if (!c.development)
       assert(
-        !earlier.config.development && earlier.config.settlementProgram,
+        !earlier.config.development && earlier.config.proofConfig,
         "production bridge requires a bound production Settlement Profile",
       );
     const prior = await run("export", c.settlementDirectory, { url });

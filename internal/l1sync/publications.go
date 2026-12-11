@@ -21,6 +21,8 @@ import (
 var (
 	batchRegistered    = crypto.Keccak256Hash([]byte("BatchRegistered(bytes32,bytes)"))
 	daPublished        = crypto.Keccak256Hash([]byte("DAPublished(bytes32,uint32,uint32)"))
+	batchesAccepted    = crypto.Keccak256Hash([]byte("BatchesAccepted(bytes32,bytes32[])"))
+	batchesLogArgs     = abiArgs("bytes32[]")
 	manifestLogArgs    = abiArgs("bytes")
 	publicationLogArgs = abiArgs("uint32", "uint32")
 )
@@ -42,6 +44,25 @@ const l1LogWindow = 2048
 type batch struct {
 	id       common.Hash
 	manifest da.BatchManifest
+}
+
+func extendBatchCommitment(previous, next common.Hash) common.Hash {
+	return da.ExtendBatchCommitment(previous, next)
+}
+
+// batchCommitment folds ordered Batch IDs into the value a RangeAccepted event
+// and its Accepted record carry. One Batch commits to its own ID, so a
+// single-Batch settlement keeps the ID it always had. There is no commitment
+// to zero Batches.
+func batchCommitment(ids []common.Hash) (common.Hash, bool) {
+	if len(ids) == 0 {
+		return common.Hash{}, false
+	}
+	commitment := ids[0]
+	for _, id := range ids[1:] {
+		commitment = extendBatchCommitment(commitment, id)
+	}
+	return commitment, true
 }
 
 func parseRegistered(log types.Log, r route) (*batch, error) {

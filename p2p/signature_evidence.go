@@ -111,7 +111,10 @@ func (h *Host) FetchSignatureEvidence(ctx context.Context, id peer.ID, height ui
 	return &a, nil
 }
 
-// The receiver binds the ABI manifest to a BatchID authenticated by its own Settlement verifier.
+// The receiver binds the ABI manifests of one settlement, in order, to the
+// BatchID of the Accepted record authenticated by its own Settlement verifier.
+// A reply holds controlLimit / da.ManifestABIBytes manifests at most; a node
+// syncs a settlement of more Batches from signature proofs instead.
 var finalizedManifest = method{"get-finalized-manifest", controlLimit, controlLimit, false, false}
 
 func (h *Host) ServeFinalizedManifests(get func(common.Hash) ([]byte, error)) {
@@ -123,18 +126,18 @@ func (h *Host) ServeFinalizedManifests(get func(common.Hash) ([]byte, error)) {
 		return get(id)
 	})
 }
-func (h *Host) FetchFinalizedManifest(ctx context.Context, id peer.ID, batch common.Hash) (da.BatchManifest, error) {
+func (h *Host) FetchFinalizedManifest(ctx context.Context, id peer.ID, batch common.Hash) (da.SettledManifests, error) {
 	raw, err := h.Call(ctx, id, finalizedManifest, batch[:])
 	if err != nil {
-		return da.BatchManifest{}, err
+		return nil, err
 	}
-	m, err := da.DecodeManifest(raw)
+	s, err := da.DecodeSettledManifests(raw)
 	if err != nil {
-		return m, err
+		return nil, err
 	}
-	ref, err := m.ID()
+	ref, err := s.ID()
 	if err != nil || ref != batch {
-		return m, ErrInvalidBundle
+		return nil, ErrInvalidBundle
 	}
-	return m, nil
+	return s, nil
 }

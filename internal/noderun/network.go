@@ -22,6 +22,7 @@ import (
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
+	metisrpc "github.com/metisl2/metis/rpc"
 	rolesigner "github.com/metisl2/metis/signer"
 	"github.com/metisl2/metis/storage"
 	"github.com/metisl2/metis/txpool"
@@ -77,6 +78,7 @@ type service struct {
 	signatureWake          chan struct{}
 	progress               syncProgress
 	image                  *genesis.Image
+	replayConfig           *metisrpc.ReplayConfig
 	archives               []peer.ID
 	pruning                atomic.Bool
 	auctionOut             p2p.AuctionPublisher
