@@ -75,6 +75,28 @@ struct Disposition {
     to: Address,
 }
 impl Disposition {
+    fn ssz(&self) -> Vec<u8> {
+        let mut bytes = self.id.to_vec();
+        for field in [
+            self.seq,
+            self.entity,
+            self.amount,
+            self.mature,
+            self.enqueue,
+            self.accepted_h,
+            self.accepted_time,
+            self.position,
+            self.pending_since_h,
+            self.expires_at_h,
+        ] {
+            bytes.extend_from_slice(&field.to_le_bytes());
+        }
+        bytes.extend([self.kind, self.status]);
+        bytes.extend(self.caller);
+        bytes.extend(self.to);
+        bytes
+    }
+
     fn root(&self) -> Root {
         container(&[
             self.id,
@@ -695,6 +717,107 @@ fn balance_changes(bal: &[u8], address: &[u8]) -> Vec<(u64, U256)> {
         .collect()
 }
 
+// The STF separately reconstructs and authenticates this BAL with REVM. Fold
+// final writes across blocks to compare each tracked storage word and balance
+// with the standalone geth reads exported by the producer.
+fn compare_seeded_fields(
+    model: &Model,
+    data: &Value,
+    header: &[&[u8]],
+    escrow: &[u8],
+    network: &[u8],
+    slots: &mut BTreeMap<U256, U256>,
+    balances: &mut BTreeMap<Vec<u8>, U256>,
+) {
+    let expected = &data["KeyRevealObservation"];
+    let records = expected["Records"].as_array().unwrap();
+    assert_eq!(model.records.len(), records.len());
+    for (record, expected) in model.records.iter().zip(records) {
+        assert_eq!(
+            record.ssz(),
+            bytes(expected),
+            "RequestRecord {}",
+            record.seq
+        );
+    }
+    assert_eq!(
+        model.pending.len() as u64,
+        expected["Count"].as_u64().unwrap()
+    );
+    let pending = expected["Pending"].as_object().unwrap();
+    assert_eq!(model.pending.len(), pending.len());
+    for (sequence, request) in &model.pending {
+        assert_eq!(request.abi_encode(), bytes(&pending[&sequence.to_string()]));
+    }
+
+    let mut ledger = BTreeMap::new();
+    let mut enumeration = Vec::from_iter(model.pending.keys().flat_map(|seq| seq.to_le_bytes()));
+    enumeration.resize(8 * MAX_PENDING_KEY_REQUESTS, 0);
+    let path = |namespace, key: &[u8]| {
+        tagged(
+            b"METIS_STATE_KEY",
+            &[network, &u16::to_le_bytes(namespace), key],
+        )
+    };
+    ledger.insert(path(28, &[]), enumeration);
+    for (&sequence, request) in &model.pending {
+        let key = match request.kind {
+            7 => path(26, &[]),
+            8 => path(24, request.applicant.as_slice()),
+            12 => path(25, &request.entity.to_le_bytes()),
+            _ => panic!("invalid pending kind"),
+        };
+        ledger.insert(key, sequence.to_le_bytes().to_vec());
+    }
+    let observed: BTreeMap<Root, Vec<u8>> = expected["PendingLedger"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(path, value)| {
+            (
+                bytes(&Value::String(path.clone())).try_into().unwrap(),
+                bytes(value),
+            )
+        })
+        .collect();
+    assert_eq!(ledger, observed, "pending enumeration or reverse index");
+
+    let bal = verified_access_list(data, header);
+    if let Some(row) = rlp_list(&bal)
+        .into_iter()
+        .map(rlp_list)
+        .find(|row| rlp_bytes(row[0]) == escrow)
+    {
+        for change in rlp_list(row[1]).into_iter().map(rlp_list) {
+            let slot = U256::from_be_slice(rlp_bytes(change[0]));
+            let last = rlp_list(rlp_list(change[1]).pop().unwrap());
+            slots.insert(slot, U256::from_be_slice(rlp_bytes(last[1])));
+        }
+    }
+    let storage = expected["Slots"].as_object().unwrap();
+    // Two Bond words, six Fee Record words, and one Escrow liability.
+    assert_eq!(storage.len(), 8 * records.len() + 1);
+    for (slot, expected) in storage {
+        let key = U256::from_be_slice(&bytes(&Value::String(slot.clone())));
+        assert_eq!(
+            slots.get(&key).copied().unwrap_or_default(),
+            U256::from_be_slice(&bytes(expected)),
+            "Escrow slot {slot}"
+        );
+    }
+    for (address, expected) in expected["Balances"].as_object().unwrap() {
+        let key = bytes(&Value::String(address.clone()));
+        if let Some((_, balance)) = balance_changes(&bal, &key).last() {
+            balances.insert(key.clone(), *balance);
+        }
+        assert_eq!(
+            balances.get(&key).copied().unwrap_or_default(),
+            U256::from_be_slice(&bytes(expected)),
+            "balance at {address}"
+        );
+    }
+}
+
 fn assert_gwei_writes(bal: &[u8], address: &[u8], writes: &[(u64, u64)], height: u64) {
     let expected: Vec<_> = writes
         .iter()
@@ -998,6 +1121,7 @@ fn request_histories() {
         ("TestKeyRevealAutomaticCancellation.json.gz", 5),
         ("TestKeyRevealPendingCapacity.json.gz", 3),
         ("TestKeyRevealExpiry.json.gz", 6),
+        ("TestSeededKeyRevealDifferential.json.gz", 8),
         ("TestMaximumKeyRevealExpiryWork.json.gz", 4),
         ("TestKeyRevealFeeLifecycle.json.gz", 3),
         ("TestKeyRevealEscrowCoinbase.json.gz", 3),
@@ -1040,6 +1164,8 @@ fn request_histories() {
         .map(|v| bytes(v).try_into().unwrap())
         .collect();
     for file in files {
+        let mut seeded_slots = BTreeMap::new();
+        let mut seeded_balances = BTreeMap::new();
         let name = file.file_name().unwrap().to_str().unwrap();
         let res = Command::new("gzip").arg("-dc").arg(&file).output().unwrap();
         assert!(res.status.success(), "{name}");
@@ -1389,6 +1515,18 @@ fn request_histories() {
                     m.qualify(min)
                 }
                 _ => panic!("unknown result"),
+            }
+            if name == "TestSeededKeyRevealDifferential.json.gz" && r.header.kind == 1 {
+                let escrow = bytes(&profile["SystemAddresses"]["L2DepositEscrow"]);
+                compare_seeded_fields(
+                    &model,
+                    data,
+                    &header,
+                    &escrow,
+                    &r.open.instance,
+                    &mut seeded_slots,
+                    &mut seeded_balances,
+                );
             }
             if name == "TestInvalidKeyReveal.json.gz" && h == 2 {
                 assert_eq!((r.header.kind, r.body.predicate), (1, 0));

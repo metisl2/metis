@@ -539,6 +539,7 @@ fn request_histories() -> Result<()> {
         let all_fee_refunds = name == "TestAllKeyRevealFeeRefunds.json.gz";
         let pending_capacity = name == "TestKeyRevealPendingCapacity.json.gz";
         let expiry = name == "TestKeyRevealExpiry.json.gz";
+        let seeded = name == "TestSeededKeyRevealDifferential.json.gz";
         let maximum_expiry = name == "TestMaximumKeyRevealExpiryWork.json.gz";
         let mut unsigned = (fee_lifecycle
             || maximum_fee_work
@@ -548,7 +549,8 @@ fn request_histories() -> Result<()> {
             || all_fee_refunds
             || pending_capacity
             || expiry
-            || maximum_expiry)
+            || maximum_expiry
+            || seeded)
             .then(|| {
                 replay::RangeReplay::from_genesis(
                     head.clone(),
@@ -806,6 +808,23 @@ fn request_histories() -> Result<()> {
                 };
                 check_key_reveal_fee_order(&r, &witness, &requests, &expected)?;
             }
+            if seeded && r.header.kind == 1 {
+                let expected = &step["KeyRevealObservation"];
+                let effects = key_reveal_effects(&r, &witness, &requests)?;
+                let fees: Vec<_> = effects
+                    .key_reveal_fees
+                    .iter()
+                    .map(|fee| [fee.sequence, fee.action as u64])
+                    .collect();
+                let deposits: Vec<_> = effects
+                    .deposit_outcomes
+                    .iter()
+                    .map(|(request, accepted)| [request.sequence, u64::from(*accepted)])
+                    .collect();
+                assert_eq!(serde_json::to_value(fees)?, expected["Fees"]);
+                assert_eq!(serde_json::to_value(deposits)?, expected["Deposits"]);
+                assert_eq!(effects.root.0, r.header.consensus_root);
+            }
             let signed = range
                 .advance(&record, &witness, &header, &requests, &code, None)
                 .with_context(|| format!("{} H{}", path.display(), r.header.height))?;
@@ -825,6 +844,8 @@ fn request_histories() -> Result<()> {
                     2 if fee_lifecycle || escrow_coinbase => 3,
                     3 if pending_capacity => 3,
                     5 if expiry => 3,
+                    3 if seeded => 4,
+                    6 if seeded => 3,
                     _ => 2,
                 };
                 assert_eq!(roots.len(), expected);
@@ -871,6 +892,22 @@ fn check_key_reveal_fee_order(
     requests: &[Bytes],
     expected: &[(u64, metis_protocol::native::KeyRevealFeeAction)],
 ) -> Result<()> {
+    let effects = key_reveal_effects(r, witness, requests)?;
+    let actual: Vec<_> = effects
+        .key_reveal_fees
+        .into_iter()
+        .map(|item| (item.sequence, item.action))
+        .collect();
+    assert_eq!(actual, expected);
+    assert_eq!(effects.root.0, r.header.consensus_root);
+    Ok(())
+}
+
+fn key_reveal_effects(
+    r: &ReplayRecord,
+    witness: &[u8],
+    requests: &[Bytes],
+) -> Result<metis_protocol::native::Effects> {
     use metis_protocol::{Hash, NetworkInstanceID, hub, native::NativeParent};
     let profile: serde_json::Value =
         serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
@@ -881,23 +918,20 @@ fn check_key_reveal_fee_order(
         Hash(r.open.parent.consensus_root),
         witness,
     )?;
-    let prefix = hub::decode_prefix(&requests[0][1..], 0)?;
-    let effects = parent.apply(
+    let prefix = requests
+        .iter()
+        .find(|request| request[0] == hub::REQUEST_TYPE)
+        .map(|request| hub::decode_prefix(&request[1..], 0))
+        .transpose()?
+        .unwrap_or_default();
+    parent.apply(
         &r.replay_inputs(),
         Some(&r.key_reveal_witnesses),
         &prefix,
         hub.into_array(),
         None,
         None,
-    )?;
-    let actual: Vec<_> = effects
-        .key_reveal_fees
-        .into_iter()
-        .map(|item| (item.sequence, item.action))
-        .collect();
-    assert_eq!(actual, expected);
-    assert_eq!(effects.root.0, r.header.consensus_root);
-    Ok(())
+    )
 }
 
 fn check_maximum_key_reveal_fee_outcomes(

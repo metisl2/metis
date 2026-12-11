@@ -48,6 +48,7 @@ import (
 )
 
 type requestStep struct {
+	KeyRevealObservation   *keyRevealObservation          `json:",omitempty"`
 	AuthStatementRoots     []common.Hash                  `json:",omitempty"`
 	Interval               *execution.TransactionInterval `json:",omitempty"`
 	RequiredNode           *common.Hash                   `json:",omitempty"`
