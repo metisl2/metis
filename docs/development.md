@@ -10,7 +10,7 @@ Run `go run ./cmd/metis-node --help` to list the standalone node, Genesis, repla
 make bootstrap && make check
 ```
 
-Bootstrap needs network access to update Rust stable, including rustfmt and Clippy, install the latest golangci-lint with the current Go toolchain, and restore project dependencies from the lockfiles. The JavaScript and Devnet jobs select pnpm and Node.js from the root `package.json`. CI resolves the latest stable Go, Rust, and Foundry releases. The development DA audit tools use the latest stable Node.js. System contracts use Solidity 0.8.39, the Amsterdam EVM and the via-IR compiler pipeline. The default optimizer uses 200 runs. Both bridge dispatchers and their deployment scripts use one run.
+Bootstrap needs network access to update Rust stable, including rustfmt and Clippy, install the latest golangci-lint with the current Go toolchain, and restore project dependencies from the lockfiles. The JavaScript and Devnet jobs select pnpm and Node.js from the root `package.json`. CI resolves the latest stable Go, Rust, and Foundry releases. The development DA audit tools use the latest stable Node.js. System contracts use Solidity 0.8.39, the Amsterdam EVM and the via-IR compiler pipeline. The default optimizer uses 200 runs. Both bridge dispatchers and the `DeployL1.s.sol` deployment script use one run.
 
 Run `pnpm install --frozen-lockfile` from the repository root to restore dependencies. The TypeScript SDK, browser bridge, devnet integration tests, repository tools, and test vector scripts each declare their own dependencies and share the root lockfile.
 
@@ -26,7 +26,8 @@ Run `pnpm install --frozen-lockfile` from the repository root to restore depende
 | `make contracts-build && pnpm --filter @metisl2/tools test` | Build the contracts and run the tools' Outbox proof and checkpoint registration tests |
 | `pnpm --filter @metisl2/integration test` | Run the devnet integration tests used by `make integration-check` |
 | `make test` | Build the contracts and run pnpm workspace tests, the Chromium bridge tests, seven devnet scenarios, and Go, Rust, and Solidity tests |
-| `make check` | Run the source, integration, and devnet checks used in PR validation |
+| `make check` | Run the local build, lint, workspace, devnet, Blob, replay and CLI checks |
+| `make check-cli` | Build the four production commands and verify their command trees, help and argument validation |
 | `make check-docker` | Check release tag naming and build and test the Node, DA, and Executor container images locally with Docker and jq |
 | `make check-blob` | Build contracts and run the Go, Rust, and Solidity Blob checks |
 | `make check-replay` | Build contracts and run the Go and Rust Blob checks, cross-language claim proofs, six archive replays, interval Witness checks, and queue checks |
@@ -57,7 +58,7 @@ Then run `make bootstrap-go bootstrap-rust bootstrap-js && go mod tidy -diff && 
 | Rust | `make build-rust lint-rust test-rust` |
 | JavaScript | `make lint-js test-js test-bridge-browser` (on Linux, install browser system dependencies with `pnpm --dir bridge-spa exec playwright install-deps chromium`) |
 | Replay | `make check-replay` |
-| Devnet | `make integration-check` |
+| Devnet | `make check-cli integration-check` |
 | Docker | `make check-docker` |
 
 Rerun failed jobs to reuse an available Solidity artifact. If the artifact has expired, rerun the entire workflow.

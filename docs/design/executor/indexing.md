@@ -1,6 +1,6 @@
 # Indexing, Proof Construction, and Publication
 
-[Executor and Proof Data Service Specification V1.0.5](README.md) / [Design Audit Index](../README.md)
+[Executor and Proof Data Service Specification](README.md) / [Design Audit Index](../README.md)
 
 Reconstruct the IMT from the source event, verify authentication materials along RootRef, and validate static objects and client certificates.
 

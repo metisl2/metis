@@ -1,6 +1,6 @@
 # Bridge Messages, Historical Proofs, and Execution
 
-[System Contract Specification V1.1.2](README.md) / [Design Audit Index](../README.md)
+[System Contract Specification](README.md) / [Design Audit Index](../README.md)
 
 Verify message domain, historical layout, range proof, and unique consumption on the target side.
 
@@ -28,7 +28,8 @@ enum MessageType { Invalid, AssetTransfer, GenericCall }
 struct SourceFee {
     uint64 feeVersion;
     uint256 amountWei;
-    // fixed-width canonicalMessageBytes and serviceGasUnits where applicable
+    uint64 canonicalMessageBytes;
+    uint64 serviceGasUnits;
 }
 struct Envelope {
     bytes32 sourceDomain;
@@ -84,14 +85,16 @@ function sendGeneric(address target, bytes calldata data, uint64 targetGasLimit,
 
 The actual sourceSender, SourceNonce, SourceDomain, payment amount, and version are derived from legitimate source entries, and callers cannot directly set these authoritative fields using input data. The asset identity must match the current legitimate sending mapping and the actual permissions of the chain; Generic targets and Gas/byte resources must fall within the legitimate domain allowed by the historical Profile.
 
-The source entry locks the actual sending eligibility, current source domain/instance, FeeVersion, and rate before external asset calls are made. It strictly compares expectedSourceDomain with expectedFeeVersion; any mismatch results in a rollback (including reusing old rate values or version numbers for new instances). The specification message is generated based on the actual call order. Locking assets/terminating, actual charging, source responsibility, nonce/IMT Append, and identical EVM transaction atomic commits are all atomic operations. Any failure results in no message being established, the count not changing, or the root being sealed. The source does not have limits on single transactions, windows, or uncollected exposure transactions; the amount is still constrained by the representable range, actual funds, and deterministic resource constraints. Permanent shutdown/instance switching must be mutually exclusive with sending (§16–17).
+The source entry locks the actual sending eligibility, current source domain/instance, FeeVersion, and rate before external asset calls are made. It compares expectedSourceDomain with the current source domain and expectedFeeVersion with the current fee version. Any mismatch results in a rollback (including reusing old rate values or version numbers for new instances). The specification message is generated based on the actual call order. Locking assets/terminating, actual charging, source responsibility, nonce/IMT Append, and identical EVM transaction atomic commits are all atomic operations. Any failure results in no message being established, the count not changing, or the root being sealed. The source does not have limits on single transactions, windows, or uncollected exposure transactions; the amount is still constrained by the representable range, actual funds, and deterministic resource constraints. Permanent shutdown/instance switching must be mutually exclusive with sending (§16–17).
 
 ```solidity
 event MessageAppended(bytes32 indexed messageID, bytes32 indexed sourceDomain,
                       uint64 indexed sourceNonce, bytes envelope);
-event EpochSealed(uint64 indexed epoch, bytes32 root, uint64 globalCount);
-event OutboxClosed(bytes32 indexed sourceDomain, bytes32 finalRoot, uint64 finalGlobalCount);
+event EpochSealed(bytes32 indexed domain, uint64 indexed epoch, bytes32 root, uint64 globalCount);
+event AssetSendingClosed(bytes32 indexed id, RetirementBoundary boundary);
 ```
+
+`EpochSealed` is emitted when the next append starts a new epoch and seals the full prior epoch. Asset closure emits the per-mapping retirement boundary.
 
 `envelope` must be a complete Canonical Bytes, including internal call parameters and actual fees, rather than just a summary or outer calldata. The Executor can directly recover indirect calls/multiple Append operations from the actual complete Receipt, and verify the authentication root/count/affected snapshot root and consecutive nonce by block by block; the event serves as the original reference, and does not replace Storage or actual lock assets/destruction proofs. L2 uses CommonHead to index jointly installed history, and CL-only does not create fake Receipts; L1 only indexes real finalized sources. Permanent Envelope/Tile/RootRef/evidence are archived by the Executor, and not all historical calldata are stored on the chain; the original principal commitment and refund rights/reserved payments remain intact. SC09/10, EX01/03/06.
 <a id="sc-9"></a>
@@ -278,11 +281,11 @@ The Ethereum Dispatcher also exposes `executeGenericOrRevert(RootIdentity, RootP
 
 ```solidity
 enum Outcome { None, Succeeded, GenericFailedFinal, FailedFinal }
-mapping(bytes32 => Outcome) outcomes;
-// isConsumed(id) := outcomes[id] != Outcome.None
+function outcomes(bytes32 id) public view returns (Outcome);
+// consumed iff outcomes(id) != Outcome.None
 ```
 
-Outcome is the only permanent consumption authority; there is no independent consumed mapping or ExecutedCursor. WAITING/ALREADY_TERMINAL applies only to this result, without adding any new permanent message queue. The terminal state cannot be reset. `RefundEntitlement`: Only when Asset is in a valid two-stage permanent decommissioning state without delivery, an atomic relationship is established with FailedFinal (§17).
+The Outcome is stored as a uint256 at `Keccak256(abi.encode(Keccak256("METIS_MESSAGE_OUTCOME_SLOT_V1"), messageID))`. Outcome is the only permanent consumption authority; there is no independent consumed mapping or ExecutedCursor. WAITING/ALREADY_TERMINAL applies only to this result, without adding any new permanent message queue. The terminal state cannot be reset. `RefundEntitlement`: Only when Asset is in a valid two-stage permanent decommissioning state without delivery, an atomic relationship is established with FailedFinal (§17).
 
 | Business Facts | New Outcome | E→M Earn | Processing |
 | --- | --- | --- | --- |

@@ -1,6 +1,6 @@
 # Recovery, Service Interfaces, and Acceptance
 
-[Executor and Proof Data Service Specification V1.0.5](README.md) / [Design Audit Index](../README.md)
+[Executor and Proof Data Service Specification](README.md) / [Design Audit Index](../README.md)
 
 Verify service recovery, publication visibility, and EX-specific acceptance criteria.
 

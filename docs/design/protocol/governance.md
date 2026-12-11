@@ -1,6 +1,6 @@
 # Roles, Genesis, and Upgrades
 
-[Native Protocol Specification V1.17.11](README.md) / [Design Audit Index](../README.md)
+[Native Protocol Specification](README.md) / [Design Audit Index](../README.md)
 
 Determine the authorizer, roles, and effective version based on the initial commitment or historical parent state.
 

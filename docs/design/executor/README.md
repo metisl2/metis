@@ -1,8 +1,8 @@
 # Executor and Proof Data Service Specification
 
-Version V1.0.5 (2026-11-28). Article numbers are sequential within this specification.
+Article numbers are sequential within this specification.
 
-The service is responsible for automatically executing E→M and publishing proof data and performing on-demand execution for M→E. Each direction maintain their own work accounts, nonces, and fee budgets. EX01–EX16 apply to both fresh networks and networks initialized from legacy state; for the boundaries of old bridge historical tasks, refer to the [Contract Migration Specification](../contracts/deployment.md#sc-21). [Design Audit Index](../README.md) / [Specification Versions and Responsibilities](../protocol/architecture.md#04-implementation-and-document-boundaries).
+The service is responsible for automatically executing E→M and publishing proof data and performing on-demand execution for M→E. Each direction maintain their own work accounts, nonces, and fee budgets. EX01–EX16 apply to both fresh networks and networks initialized from legacy state; for the boundaries of old bridge historical tasks, refer to the [Contract Migration Specification](../contracts/deployment.md#sc-21). [Design Audit Index](../README.md) / [Specification Responsibilities](../protocol/architecture.md#04-implementation-and-document-boundaries).
 
 ## [Index, Proof Construction, and Publication](indexing.md)
 

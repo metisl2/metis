@@ -14,11 +14,21 @@ Durably archive each full signed record and its history inputs before freezing a
 
 ## Signature journal and aggregation
 
-The journal concatenates the eight fields in machine-spec order. Heights are big-endian uint64 and the other fields are 32 bytes each. The journal occupies exactly 208 bytes. The context ID is `keccak256(keccak256("METIS_SIGNATURE_CONTEXT_V1") || journal)`. This task identity stays stable across compression, publication retries, and replacement proof bytes. The approved Signature Profile binds the native algorithm policy, obligation schema, journal schema and authorized Guest programs and verification keys. The recursive verifier authenticates the actual program and key before consuming a child journal.
+The journal concatenates the eight fields in machine-spec order. Heights are big-endian uint64 and the other fields are 32 bytes each. The journal occupies exactly 208 bytes. The context ID is `keccak256(keccak256("METIS_SIGNATURE_CONTEXT_V1") || journal)`. The context ID commits to the signature journal and stays stable across compression, publication retries and replacement proof bytes. Public Signature Range tasks use it as their statement commitment together with the verifier route and other task inputs. The approved Signature Profile binds the native algorithm policy, obligation schema, journal schema and authorized Guest programs and verification keys. The recursive verifier authenticates the actual program and key before consuming a child journal.
 
-Within each height, the winning Bid and Result come first. KeyReveal PoPs follow in Candidate order. Their statement embeds the same AuthStatement context with purpose 6, request sequence as the entity and the winning PayloadCommitment as the object. The maximum is eighteen statements. The Signature and State relations agree on the ordered roots and `AuthListCommitment`. The State relation validates `DecisionWindowStart` and the Result time gate before applying the state transition.
+Within each height, the winning Bid and Result come first. KeyReveal PoPs follow in Candidate order. Their statement embeds the same AuthStatement context with purpose 6, request sequence as the entity and the winning PayloadCommitment as the object. The maximum is eighteen statements per height. Predicate 3 retains the successful prefix and adds a failing reveal statement only at the public-key or PoP stage. The Signature and State relations agree on the ordered roots and `AuthListCommitment`. The State relation validates `DecisionWindowStart` and the Result time gate before applying the state transition.
 
 The node's local `GET /archive/{height}` export includes `KeyRevealWitnesses` as a base64-encoded SSZ `List[KeyRevealSidecar,16]` for heights with PoP obligations. Sidecars follow obligation order. A public-key failure requires only its public-key opening. The native archive also supplies the exact historical Bid and Validator public keys as independent openings. The DA and State relations derive the same ordered obligations from Candidate commitments. State authenticates each request opening and the first-fault position before applying the deterministic state effects. The resulting conditional State journal requires a Signature journal with the same ordered outcomes. Verified finalized replay can use those authenticated outcomes with the full state transition and endpoint checks.
+
+The commitment folds standard SSZ tree roots of the ordered statements. The opening hash binds the source Profile and exact range, with the two heights encoded as big-endian uint64.
+
+```text
+A0 = Keccak256(Keccak256("METIS_AUTH_LIST") || NetworkInstanceID ||
+               SourceProfileID || BE64(StartHeight) || BE64(EndHeight) || ParentBlockID)
+A_h = Keccak256(A_previous || BE64(Height) || uint8(StatementCount) ||
+                Root_0 || ... || Root_(StatementCount-1))
+AuthListCommitment = A_EndHeight
+```
 
 A signature sub-range uses the same journal and seeds its own list fold with its own endpoints and range. Given ordered per-height obligation roots, the recursive Guest first verifies each approved child proof, matches those roots against the child's commitment, and folds them into the parent range's commitment. It checks the exact range coverage, adjacent parent and last BlockIDs, network, source profile and signature profile. The final fold is independent of how the child ranges were split.
 

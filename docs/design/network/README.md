@@ -1,8 +1,8 @@
 # P2P Network Specification
 
-Version V1.1.6 (2026-11-28). Article numbers are sequential throughout this specification.
+Article numbers are sequential throughout this specification.
 
-This specification applies to both fresh-genesis and legacy-migrate new networks. The network layer is responsible for identity, document delivery, and history synchronization; the validity after receipt is determined by [native consensus](../protocol/consensus.md) and [execution replay](../protocol/execution.md). The network acceptance numbers are V82–V91. [Design audit index](../README.md) / [specification version and responsibilities](../protocol/architecture.md#04-implementation-and-document-boundaries).
+This specification applies to both fresh-genesis and legacy-migrate new networks. The network layer is responsible for identity, document delivery, and history synchronization; the validity after receipt is determined by [native consensus](../protocol/consensus.md) and [execution replay](../protocol/execution.md). The network acceptance numbers are V82–V91. [Design audit index](../README.md) / [Specification Responsibilities](../protocol/architecture.md#04-implementation-and-document-boundaries).
 
 ## [Network Identity, Connections, and Wire](transport.md)
 

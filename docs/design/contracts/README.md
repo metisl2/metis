@@ -1,8 +1,8 @@
 # System Contract Specification
 
-Version V1.1.2 (2026-11-28). Article numbers are sequential within this specification.
+Article numbers are sequential within this specification.
 
-This specification defines the permissions, funds, historical layout, and deployment of the L1/L2 contracts. SC01–SC16 apply to fresh and legacy networks according to the features enabled. SC17 applies only to legacy asset continuity. The closure of old bridges, liquidation, and fund migration are subject to the on-site evidence provided by the [Cutover Plan](../../legacy-cutover.md). [Design Audit Index](../README.md) / [Specification Version and Responsibilities](../protocol/architecture.md#04-implementation-and-document-boundaries).
+This specification defines the permissions, funds, historical layout, and deployment of the L1/L2 contracts. SC01–SC16 apply to fresh and legacy networks according to the features enabled. SC17 applies only to legacy asset continuity. The closure of old bridges, liquidation, and fund migration are subject to the on-site evidence provided by the [Cutover Plan](../../legacy-cutover.md). [Design Audit Index](../README.md) / [Specification Responsibilities](../protocol/architecture.md#04-implementation-and-document-boundaries).
 
 ## [Permissions, Pre-deployment, and Native Requests](system.md)
 

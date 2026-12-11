@@ -1,6 +1,6 @@
 # Assets, Fees, Refunds, and Solvency
 
-[System Contract Specification V1.1.2](README.md) / [Design Audit Index](../README.md)
+[System Contract Specification](README.md) / [Design Audit Index](../README.md)
 
 For asset tracking lock, minting, payments, and refunds, verify the accounts after failed calls.
 

@@ -46,7 +46,7 @@ For a rotation, generate the encrypted successor key and read its consensus KeyI
 ```sh
 make metis-key-build
 build/metis-key generate --algorithm ml-dsa-65 --key-file successor.key --password-file "$password_file"
-metis-key native public --instance "$instance" --key-file successor.key --password-file "$password_file" > successor.json
+build/metis-key native public --instance "$instance" --key-file successor.key --password-file "$password_file" > successor.json
 cast send --rpc-url "$execution_rpc" --account "$owner_account" "$hub" 'setSequencerKey(uint64,bytes32)' "$index" "$(jq -r .KeyID successor.json)"
 ```
 
@@ -54,7 +54,7 @@ Read the queued sequence from the transaction receipt. Once a NORMAL height cons
 
 ```sh
 cast rpc --rpc-url "$reveal_rpc" metis_getRequest "$(cast to-hex "$sequence")" | jq -e --arg id "$(jq -r .KeyID successor.json)" '.pendingKeyId == $id'
-sidecar=$(metis-key native reveal --instance "$instance" --key-file successor.key --password-file "$password_file" --sequence "$sequence" --hub "$hub")
+sidecar=$(build/metis-key native reveal --instance "$instance" --key-file successor.key --password-file "$password_file" --sequence "$sequence" --hub "$hub")
 cast rpc --rpc-url "$reveal_rpc" metis_submitKeyPreimage "$sidecar"
 ```
 

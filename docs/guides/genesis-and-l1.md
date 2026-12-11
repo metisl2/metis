@@ -49,9 +49,9 @@ Each Genesis operator prepares an ML-DSA-65 key and a proof for the exact networ
 ```sh
 make metis-key-build
 build/metis-key generate --algorithm ml-dsa-65 --key-file operator.key --password-file "$password_file"
-metis-key native public --instance "$instance" --key-file operator.key --password-file "$password_file" > operator-public.json
-metis-key native genesis-proof --instance "$instance" --key-file operator.key --password-file "$password_file" --beneficiary "$validator_beneficiary"
-metis-key native genesis-proof --instance "$instance" --key-file sequencer.key --password-file "$sequencer_password_file" --index 1 --owner "$owner" --beneficiary "$sequencer_beneficiary"
+build/metis-key native public --instance "$instance" --key-file operator.key --password-file "$password_file" > operator-public.json
+build/metis-key native genesis-proof --instance "$instance" --key-file operator.key --password-file "$password_file" --beneficiary "$validator_beneficiary"
+build/metis-key native genesis-proof --instance "$instance" --key-file sequencer.key --password-file "$sequencer_password_file" --index 1 --owner "$owner" --beneficiary "$sequencer_beneficiary"
 ```
 
 The standalone generator defaults to Standard and accepts `--light` for the explicit lower-cost profile. Its KeyID identifies a V1 file's key. Read the network-scoped consensus KeyID with `metis-key native public`. For a separately provisioned AWS KMS key of type `ML_DSA_65`, supply `--kms-key-arn "$key_arn"` to `public`, `genesis-proof` and `reveal` in place of the file and password flags. The application needs `kms:GetPublicKey` for identity checks and `kms:Sign` for proofs. Reuse an existing V1 file directly. For a role with a pre-V1 key, prepare a V1 file for the same key using the V1 library, or follow the role rotation procedure to register a new key. Preserve the signing journal. [Metis Keystore V1](../design/keystore-v1.md)
@@ -113,9 +113,9 @@ go run ./cmd/metis-node history l1 export --network build/bridge-devnet/source \
   --l1-history-dir build/bridge-devnet/validator/genesis/cl --output build/l1-history-export
 ```
 
-An export contains its Authority, starting evidence and numbered intervals. If collection pauses on an authenticated sample inside a pruned interval, stop the affected signing process and supply an export spanning both that sample and its retained floor with `--repair-from`. The command verifies the overlap before clearing the pause or recording a conflict. If the direct interval to the current finalized point exceeds the wire budget, the offline `--offer` command accepts a bounded, verified interval from the parent in `--source/evidence.json`; the Validator applies its usual eligibility and independent confirmation rules.
+An export contains its Authority, starting evidence and numbered intervals. If collection pauses on an authenticated sample inside a pruned interval, stop the affected signing process. Run `metis-node history l1 repair --input DIRECTORY` with a verified export spanning both the sample and its retained floor. The command verifies the overlap before clearing the pause or recording a conflict. If the direct interval exceeds the wire budget, use `metis-node history l1 offer FILE` to retain a bounded candidate Witness without advancing the authenticated Tip. The Validator still applies its eligibility and independent confirmation rules.
 
-Use `metis-node history l1 import FILE...` to append History JSON files in the supplied order. Set `--seed-source-anchor` when initializing an empty archive from the approved network. Both import and `verify` print the authenticated Tip. Use `repair --input DIRECTORY` for a verified export that covers a delayed Observation. Use `offer FILE` to retain a candidate for a later request without advancing the Tip. Every operation takes `--network` and `--l1-history-dir`.
+Use `metis-node history l1 import FILE...` to append History JSON files in the supplied order. Set `--seed-source-anchor` when initializing an empty archive from the approved network. Both import and `verify` print the authenticated Tip. Every operation takes `--network` and `--l1-history-dir`.
 
 Test capture with `go run ./tools/devnet/l1-history` requires a positive `--count` and stops when the archive reaches that many intervals. `bash tools/l1/source-history.sh` seeds the capture tool with the supplied Genesis Anchor to produce two reproducible proof intervals. It publishes the capture directory once Go and Rust replay pass. Pass a nonexistent output path as the second argument to specify the destination. Run `make contracts-build && bash tools/replay/source.sh` offline to reverify the bundled signed history, source replacement and installation recovery. [M4 acceptance evidence](../plans/m4.md#embedded-l1-synchronization)
 

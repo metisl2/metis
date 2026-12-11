@@ -1,6 +1,6 @@
 # Network Identity, Connections, and Wire Protocol
 
-[P2P Network Specification V1.1.6](README.md) / [Design Audit Index](../README.md)
+[P2P Network Specification](README.md) / [Design Audit Index](../README.md)
 
 Verify instance isolation, role access, and message encoding.
 
@@ -16,7 +16,7 @@ Inherits the layers of Protocol Invariant, Protocol Semantics, Implementation Ba
 | --- | --- |
 | Protocol Profile | Native consensus, roles, candidate commitments, signature domains, H/Attempt, validity and state transitions; verified according to the approved source Profile |
 | Execution Profile | Historical Ethereum execution rules, Geth differences, standard transactions, DA fee access, and EL state transitions |
-| DA Codec / History / Settlement Profile | SSZ Replay Record, Segment, Blob, historical authority, full state transition proof, and Ethereum Settlement; divided versions and routing according to DA/ZK V2.0.6 §15, without Wire or P2P reachability authentication DA |
+| DA Codec / History / Settlement Profile | SSZ Replay Record, Segment, Blob, historical authority, full state transition proof, and Ethereum Settlement; divided versions and routing according to the [DA and Proof Specification](../da-settlement/README.md) §15, without Wire or P2P reachability authentication DA |
 | Wire Profile | Network protocol ID, Topic, Wire SSZ, Frame, compression, network capabilities, and resources/safety rules; independent coordination activation |
 | Local Execution Configuration | Peer, Address, Priority, Caching, Throttling, Health Clock, Operating Budget and Monitoring; No changes to historical validity |
 
@@ -66,7 +66,7 @@ Metis is a single active Validator, licensed Sequencer, independent EVM executor
 | `HistoryWitness` (History Witness) | Auxiliary proof/Header/subsequent materials for certifying historical facts of Ethereum; can replace the same fact and does not enter native signature, CandidateInput descriptor, or mandatory Replay Record |
 | `Replay Import` | The source history authentication shared by P2P and the official Ethereum DA, as well as the CL/EL STF replay and common installation entry, rather than an additional state database |
 | Accepted, Safe and Finalized | L1Settlement observations and authenticated anchors per DA/ZK §13.1. Standard EVM `safe` and `finalized` resolve installed execution anchors under Network §8.4.2. |
-| `DA Batch` / `Publication` | Registration of the logical Record set and actual official L1 Blob for DA/ZK V2.0.6; different from Wire Frame/ChunkManifest; no new formal registration is created within P2P |
+| `DA Batch` / `Publication` | Registration of the logical Record set and actual official L1 Blob under the [DA and Proof Specification](../da-settlement/README.md); different from Wire Frame/ChunkManifest; no new formal registration is created within P2P |
 | `PoolRequiredCost` | Standard trading pool budget plus local pending transactions budget applicable to DA fees; does not replace execution validity |
 ## 1. Technical baseline and overall architecture
 

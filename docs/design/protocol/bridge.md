@@ -1,6 +1,6 @@
 # Cross-Chain Messages and Fund Consumption
 
-[Native Protocol Specification V1.17.11](README.md) / [Design Audit Index](../README.md)
+[Native Protocol Specification](README.md) / [Design Audit Index](../README.md)
 
 Mutually exclusive states for tracking source messages, authentication root, target consumption, and refunds.
 
@@ -472,7 +472,7 @@ k=1/0, Alignment/Non-alignment, Left/Right boundaries, First/last leaf, Auxiliar
 
 ### 6.12 Executor Independent Service and Cross-chain Proof Data
 
-The under-the-floor project is defined as [Executor specification](../executor/README.md) V1.0.5. The unified Go program operates independently in two directions: E→M for active execution; M→E for active indexing, building, and publishing Proof materials, with the public client either executing independently or optionally authorizing submission (disabled by default). Both directions reuse incremental IMT, Proof Builder, Batch Builder, and TxManager/Signer for implementation, as well as independent accounts, Nonces, tasks, budget, and recovery. The E→M index is based on the real Ethereum Finalized, while the M→E index is based on the CommonHead from the verified common commit. It uses protected nodes/archive interfaces and does not directly access node CL/EL DB. It includes independent Pebble v2 durable records without adding protocol-level message-based cursors.
+The under-the-floor project is defined as [Executor specification](../executor/README.md). The unified Go program operates independently in two directions: E→M for active execution; M→E for active indexing, building, and publishing Proof materials, with the public client either executing independently or optionally authorizing submission (disabled by default). Both directions reuse incremental IMT, Proof Builder, Batch Builder, and TxManager/Signer for implementation, as well as independent accounts, Nonces, tasks, budget, and recovery. The E→M index is based on the real Ethereum Finalized, while the M→E index is based on the CommonHead from the verified common commit. It uses protected nodes/archive interfaces and does not directly access node CL/EL DB. It includes independent Pebble v2 durable records without adding protocol-level message-based cursors.
 
 M→E adopts Immutable Tiles + Incremental Updates + Client-side Proof Construction: Fixed Keccak nodes at h=8, Level 0/8/16/24, independent width addressing for Raw Binary and Partial Tiles, permanent object storage + CDN; new authentic RootRef is published in Epoch format, and is made public only after the specific Accepted-finalized and complete materials are available; historical snapshots and closed instances must have a recoverable last root. RootIdentity is separate from the evidence; RootRef/TileProfile are off-chain objects; Go/TS SDK dynamically assembles the original §6.11 Proof based on the specified RootRef, without changing on-chain IMT, ABI semantics, message identity, paid or complete ZK. The Accepted Finality Proof reuses DA/ZK, with active preparation and on-chain authentication as needed. CDN/object services do not replace the true historical authority; invalid old paths can recover legitimate historical messages according to §6.10.3.
 

@@ -1,6 +1,6 @@
 # Deployment, Upgrades, Legacy Bridge, and Contract Acceptance
 
-[System Contract Specification V1.1.2](README.md) / [Design Audit Index](../README.md)
+[System Contract Specification](README.md) / [Design Audit Index](../README.md)
 
 Verify the deployment matrix, historical ABI, and layout, and conduct SC acceptance based on asset scope.
 
@@ -366,11 +366,11 @@ The interfaces in the document are logical ABIs; binding is generated from froze
 | DAPublisherUpdated / ProverUpdated | Independent actual authorization changes |
 | BatchRegistered / DAPublished | First canonical Manifest, then each successful Blob offset and count. The type-3 transaction provides the ordered versioned hashes. |
 | RangeAccepted | Actual range/AcceptedID/BatchID/Authentication anchor |
-| HistoryCheckpointRegistered / AcceptedFinalityAuthenticated | Specific immutable authentication facts and necessary historical evidence locations |
+| CheckpointRegistered / AcceptedFinalized | Specific immutable authentication facts and necessary historical evidence locations |
 | AssetMappingRegistered | Immutable mapping version full identity/actual configuration and MappingCommitment |
 | FeeConfigUpdated | Actual SourceDomain/instances, Monotonous FeeVersion, Current Rate |
 | MessageAppended | Complete Canonical Envelope, MessageID, SourceDomain, SourceNonce |
-| EpochSealed / OutboxClosed | Actual seal/final root/count and historical instances |
+| EpochSealed / AssetSendingClosed | Sealed epoch root and cumulative count, or the per-mapping retirement boundary |
 | ExecutorFeeAccrued / ExecutorFeeClaimed | Accrued amount and recipient of payment; Claim atomic deduction/Mint |
 | ReceivePrepared / SendEnabled | Realistic historical preparation or legal transmission for activation and full scope of functionality, Asset MappingCommitment |
 | AssetSendingClosed / AssetReceivingRetired | Complete RetirementBoundary / Actual Proof Reference |
@@ -469,20 +469,20 @@ Freezing process: Determine required fields and resource relationships according
 
 | Source Document | Primary Dependence Clauses | This document interface |
 | --- | --- | --- |
-| Main V1.17.4 | §1.3/1.6/1.7; §3.3–3.13; §4/5 | CL/EL authority, real system contracts, Owner/native requests/real funds, DA, source, deployment hard fork (detailed in this article) |
-| Main V1.17.4 | §5.5/5.6; §6; §7.4/7.6; §10–11 | Bidirectional bridge service, unique consumption/recovery/fees, specific Bootstrap versions, native/contract activation modes, and existing Gate; old chain State is set to Genesis input; settlement of old asset bridges, compatible layout, and special acceptance details are provided in §21 (legacy) |
-| DA/ZK V2.0.6 | §3–7, §8–12, §15–17 | Realistic ordinary calldata – original Replay; Complete STF includes actual hard splits/system operations/enabled bridges; Realistic Blob/KZG/History; Continuous Accepted; Specific Finality; DZ acceptance |
-| Executor V1.0.5 | §2–7, §8–11, §14–15 | Complete Envelope Events and Authentication: root/count, RootIdentity/MPT/RangeProof, Multiple Roots/Ranges, SDK/Normal Transactions/Actual Outcomes, Refund MPT and Claim; EX Acceptance |
-| P2P V1.1.6 | §0.2, §5.5, §8.4/8.5, §9–10 | Normal rawtx and Proof calldata original bytes, independent History Witness, common Replay Import/CommonHead and authentication history reading; no core Relay ACL/privileged transactions or new Wire; applicable interfaces for V82–V91 |
+| [Native Protocol Specification](../protocol/README.md) | §1.3/1.6/1.7; §3.3–3.13; §4/5 | CL/EL authority, real system contracts, Owner/native requests/real funds, DA, source, deployment hard fork (detailed in this article) |
+| [Native Protocol Specification](../protocol/README.md) | §5.5/5.6; §6; §7.4/7.6; §10–11 | Bidirectional bridge service, unique consumption/recovery/fees, specific Bootstrap versions, native/contract activation modes, and existing Gate; old chain State is set to Genesis input; settlement of old asset bridges, compatible layout, and special acceptance details are provided in §21 (legacy) |
+| [DA and Proof Specification](../da-settlement/README.md) | §3–7, §8–12, §15–17 | Realistic ordinary calldata – original Replay; Complete STF includes actual hard splits/system operations/enabled bridges; Realistic Blob/KZG/History; Continuous Accepted; Specific Finality; DZ acceptance |
+| [Executor Specification](../executor/README.md) | §2–7, §8–11, §14–15 | Complete Envelope Events and Authentication: root/count, RootIdentity/MPT/RangeProof, Multiple Roots/Ranges, SDK/Normal Transactions/Actual Outcomes, Refund MPT and Claim; EX Acceptance |
+| [P2P Specification](../network/README.md) | §0.2, §5.5, §8.4/8.5, §9–10 | Normal rawtx and Proof calldata original bytes, independent History Witness, common Replay Import/CommonHead and authentication history reading; no core Relay ACL/privileged transactions or new Wire; applicable interfaces for V82–V91 |
 | metis-l2state (only for legacy) | Main Specification §11, Approved Actual Migration Version and Deliverables | §19.2/§21: Compatible contract code and layout input, target Genesis/LegacyStateDispositionRef and real dual roots, METIS primitive/WrappedMetis; State transformation algorithms are not defined herein, S13/SC17/G-H |
 
 `BuildExecutionTransactions` Uses the actual frozen ABI. Within the same authenticated CommonHead or target view, it verifies the application of L1Origin, root cache, execution address authorization, current business conditions, and real resources. M→E first prepares permanent available Tile/Envelope/RootRef/Accepted Finality evidence, which can be independently constructed by the client for authentication/execution as needed, without changing on-chain rights due to service offline. `BuildRefundProof` Direct target state MPT; `BuildUnsignedClaim` Only constructs legal Owner unsigned transactions. DA Tool/Executor reuse the off-chain TxManager/Signer without increasing on-chain permissions. P2P maintains real transaction propagation and cannot replace signed MPT/IMT bytes or bypass DA. Full/Archive Node provides authentication inputs via actual jointly installed history/fixed Hash queries. Snapshot/Receipt/FinalityTracker cannot replace the authoritative actual message-by-message Storage. Actual cross-language encoding, system calls, proofs, fees, and state changes all fall under executable acceptance. Legacy assets are executed via standard new bridge mapping and transaction paths; Executor does not follow old bridge indices, message proofs, or execution tasks. DA/ZK use the authenticated target Genesis to cover actual old Token/Controller execution.
 ## Reference specifications and engineering documents
 
-- [Native Protocol Specification](../protocol/README.md) V1.17.4
-- [DA and Proof Specification](../da-settlement/README.md) V2.0.6
-- [Executor Specification](../executor/README.md) V1.0.5
-- [P2P Specification](../network/README.md) V1.1.6
+- [Native Protocol Specification](../protocol/README.md)
+- [DA and Proof Specification](../da-settlement/README.md)
+- [Executor Specification](../executor/README.md)
+- [P2P Specification](../network/README.md)
 - [metis-l2state:Old Chain State Migration](https://github.com/metis-devops/metis-l2state)(legacy deployment input, actual approved version to be frozen)
 - Old chain reference implementations: [Lib_PredeployAddresses](https://github.com/MetisProtocol/mvm/blob/develop/packages/contracts/contracts/libraries/constants/Lib_PredeployAddresses.sol), [OVM_ETH](https://github.com/MetisProtocol/mvm/blob/develop/packages/contracts/contracts/L2/predeploys/OVM_ETH.sol), [L2StandardERC20](https://github.com/MetisProtocol/mvm/blob/develop/packages/contracts/contracts/standards/L2StandardERC20.sol), [L2StandardBridge](https://github.com/MetisProtocol/mvm/blob/develop/packages/contracts/contracts/L2/messaging/L2StandardBridge.sol), [L1StandardBridge](https://github.com/MetisProtocol/mvm/blob/develop/packages/contracts/contracts/L1/messaging/L1StandardBridge.sol), [Old Bridge Token List](https://github.com/MetisProtocol/metis-bridge-resources/blob/master/metis-l2-token-list.json); these are only used as input for verifying S13 source code/assets lists and do not replace actual historical deployment records, frozen state information, or proof of asset transfer.
 - Ethereum Historical Execution / Consensus Specification and main reference standards: EIP-150, EIP-1186, ERC-1967, EIP-4788, EIP-4844, EIP-4895, EIP-6780, EIP-7685, EIP-7702, EIP-7997; the actual applicable version and historical forks are subject to the approved Profile.

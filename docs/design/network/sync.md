@@ -1,6 +1,6 @@
 # Synchronization, Archiving, and Transaction Propagation
 
-[P2P Network Specification V1.1.6](README.md) / [Design Audit Index](../README.md)
+[P2P Network Specification](README.md) / [Design Audit Index](../README.md)
 
 Check continuous height import, historical material availability, and normal trade pool entry boundaries.
 

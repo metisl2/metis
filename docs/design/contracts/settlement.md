@@ -1,6 +1,6 @@
 # Settlement, Historical Authentication, and Verifiers
 
-[System Contract Specification V1.1.2](README.md) / [Design Audit Index](../README.md)
+[System Contract Specification](README.md) / [Design Audit Index](../README.md)
 
 Review batches, historical facts, verification programs, and public inputs at their contract entry points.
 
@@ -52,11 +52,17 @@ event BatchRegistered(bytes32 indexed batchID, bytes manifest);
 event DAPublished(bytes32 indexed batchID, uint32 offset, uint32 count);
 ```
 
-Every call validates the Manifest against the configured network, codec, limits and source Profile schedule and authenticates the full ordered sequence of transaction Blob hashes as a contiguous Manifest range. A successful call unions these positions into the Batch bitmap. First publication also emits the Manifest. Repeated or overlapping publications can provide additional download sources at unchanged positions. The bitmap occupies slot 10 and the Accepted mapping occupies slot 12 in the current implementation. Independent historical verification binds the layout to the approved implementation.
+Every call validates the Manifest against the configured network, codec and limits. It checks that the entire Manifest height range belongs to one configured source-profile interval. It authenticates the full ordered sequence of transaction Blob hashes as a contiguous Manifest range. A successful call unions these positions into the Batch bitmap. First publication also emits the Manifest. Repeated or overlapping publications can provide additional download sources at unchanged positions. The bitmap occupies slot 10 and the Accepted mapping occupies slot 12 in the current implementation. Independent historical verification binds the layout to the approved implementation.
 
 ### 5.3 StateAnchor and Atomic acceptRange
 
 ```solidity
+struct OutboxCheckpoint {
+    bool present;
+    bytes32 identity;
+    bytes32 root;
+    uint64 count;
+}
 struct StateAnchor {
     uint64 consensusHeight;
     bytes32 consensusBlockID;
@@ -64,7 +70,7 @@ struct StateAnchor {
     uint64 executionHeight;
     bytes32 executionBlockHash;
     bytes32 executionStateRoot;
-    OutboxCheckpoint outboxCheckpoint; // explicit absent/present + authenticated identity/root/count
+    OutboxCheckpoint outbox;
 }
 struct AcceptedRecord {
     bytes32 batchID;
@@ -73,14 +79,14 @@ struct AcceptedRecord {
 }
 ```
 
-OutboxCheckpoint is explicitly absent, and the assumption that it is not enabled based on zero root is incorrect; the actual Outbox identity in history is bound to the approval source Profile and checkpoint, and the current Outbox cannot be used alone. AcceptedID is derived from a complete record according to DA/ZK §11.1:
+An absent Outbox has `present = false` and zero identity, root and count. A present Outbox must use the domain scheduled at the post-anchor execution height. A present parent cannot transition to absent. Within the same domain, the count cannot decrease and an unchanged count preserves the root. When E does not advance, the execution hash, state root and entire Outbox tuple must equal the parent's. See DA/ZK §11.1 for AcceptedID.
 
 ```text
-Keccak256(abi.encode(DOMAIN_ACCEPTED, NetworkInstanceID, SettlementInstanceID,
+Keccak256(abi.encode(Keccak256("METIS_ACCEPTED_V1"), NetworkInstanceID, SettlementInstanceID,
                      batchID, settlementProfileID, postAnchor))
 ```
 
-SettlementPublicValues binds network/settlement instance/Profile, BatchID, ReplayCommitment, OpeningDigest, historyCheckpointID, and the complete parentAnchor/postAnchor (DA/ZK §9.2). It does not bind to future submitters or list versions. The contract constructs these values before verifying the proof, and the record becomes immutable only after all verifications succeed.
+SettlementPublicValues binds network/settlement instance/Profile, BatchID, ReplayCommitment, OpeningDigest, historyCheckpointID, and the complete parentAnchor/postAnchor (DA/ZK §9.2). It does not bind to future submitters or list versions. The verifier receives a static ABI tuple of 27 words (864 bytes). The contract constructs these values before verifying the proof, and the record becomes immutable only after all verifications succeed.
 
 ```solidity
 function acceptRange(
@@ -91,7 +97,7 @@ function acceptRange(
 
 ```text
 acceptRange:
-    require authorizedProvers[msg.sender], approved enabled historical route
+    require authorizedProvers[msg.sender]
     recompute BatchID from the Manifest
     validate Manifest and derive its positive Blob count N
     require publishedBitmap[BatchID] == (1 << N) - 1
@@ -106,7 +112,6 @@ acceptRange:
     construct the canonical PublicValues from configuration, Manifest, verified openings,
         checkpoint ID, current parent and proposed post-anchor
     require exactly an ABI true from the fixed aggregation verifier
-    require no preexisting record at endHeight
     store AcceptedRecord; advance latestAcceptedHeight atomically
     emit RangeAccepted(startHeight,endHeight,AcceptedID,BatchID,parentAnchor,postAnchor)
 ```
@@ -122,36 +127,31 @@ The Verifier uses controlled `STATICCALL` / equivalent read-only verification to
 The current deployment uses a standalone immutable registry with permissionless checkpoint registration. Based on the Ethereum EIP-4788 parent Beacon Block Root, directly executes the bounded Solidity SSZ Proof verification and permanently registers the true finalized checkpoint; the EIP-4788 ring buffer is not a permanent root storage, nor does it provide direct Finality authentication.
 
 ```solidity
-struct HistoryCheckpoint {
-    uint64 epoch;
+struct Header {
     uint64 slot;
-    bytes32 beaconBlockRoot;
-    bytes32 beaconStateRoot;
-    bytes32 historyProfileID;
+    uint64 proposerIndex;
+    bytes32 parentRoot;
+    bytes32 stateRoot;
+    bytes32 bodyRoot;
 }
-mapping(bytes32 => HistoryCheckpoint) checkpoints;
-// explicit presence encoding frozen with layout
-function registerFinalizedCheckpoint(uint64 timestamp, bytes calldata evidence)
-    external returns (bytes32 checkpointID);
-function getCheckpoint(bytes32 checkpointID) external view returns (HistoryCheckpoint memory);
-function isRegistered(bytes32 checkpointID) external view returns (bool);
+mapping(bytes32 id => bool) public registered;
+function registerFinalizedCheckpoint(
+    uint256 timestamp, Header calldata observed, uint64 epoch,
+    Header calldata finalized, bytes32[] calldata branch
+) external returns (bytes32 id);
+event CheckpointRegistered(bytes32 indexed id, uint64 epoch, uint64 slot,
+                           bytes32 blockRoot, bytes32 stateRoot);
 ```
+
+The EIP-4788 result at the supplied execution timestamp must be exactly the SSZ root of `observed`. The registry uses the observed slot and immutable preset and Gloas epoch to select generalized index 169 (Fulu layout) or 735 (Gloas layout). The branch starts at the finalized header's SSZ root. Its first sibling is the padded little-endian checkpoint epoch. The branch must reach the observed state root at exactly the configured depth. The finalized slot may precede the epoch boundary if slots were skipped.
 
 ```text
-registerFinalizedCheckpoint:
-    query EIP4788 using actual execution timestamp; strict success and root identity
-    authenticate actual Beacon Block/Header and state_root against returned root
-    authenticate finalized_checkpoint(epoch, checkpoint_root) in that state
-    authenticate actual finalized Beacon Header/Block against checkpoint_root
-    derive actual slot, state_root, historical fork/profile and complete identity
-    enforce supported network, precise historical SSZ schema and canonical proof paths
-    checkpointID = Keccak256(abi.encode(DOMAIN_HISTORY_CHECKPOINT, EthereumNetworkIdentity,
-                              RegistryInstanceID, epoch, slot, BeaconBlockRoot,
-                              BeaconStateRoot, HistoryProfileID))  // DA/ZK §10.3
-    persist immutable checkpoint (idempotent), emit registration
+CheckpointID = Keccak256(abi.encode(Keccak256("METIS_HISTORY_CHECKPOINT_V1"),
+    EthereumExecutionGenesisHash, RegistryInstanceID, epoch, finalized.slot,
+    SSZ.hash_tree_root(finalized), finalized.stateRoot, HistoryProfileID))
 ```
 
-The registry selects the generalized index from the observed slot and the configured Fulu/Gloas schedule. It verifies the epoch and finalized header against the EIP-4788 root. A skipped slot can place the finalized header before the checkpoint epoch boundary. There is no setRoot, no administrator-identified latest root, no registration or self-reporting of finalizedHeight by each Anchor/Execution Header. The new Profile and SSZ path are upgraded along with the protected implementation, and historical records remain queryable and non-repetitive.
+The storage entry is a boolean at `registered[CheckpointID]`. The first successful registration emits the preimage fields that are not immutable deployment parameters. Callers retain the complete preimage and can rederive the ID offline. Repeat submissions authenticate the branch again and leave the existing flag unchanged. See the [registry](../../../contracts/contracts/l1/HistoryRegistry.sol) and [Go checkpoint opening](../../../l1source/checkpoint/registration.go).
 
 History Guest uses this checkpoint actual field to calculate the checkpointID independently. Through historical `block_roots` / `historical_roots` / `historical_summaries` and other verification paths, the complete Batch History Facts Set (parent Anchor, all applicable; UPDATE includes unpublished penalty blocks candidates and actual consumption facts) is authenticated. It requires authentication of the real execution Header, fees, and Beacon/Execution relationships (including the real payload of future ePBS), and does not consider the builder commitment as execution completion. The aggregated proof binds the actual checkpointID, and the L1Settlement query records it accurately. The CL real-time source is still verified by independent Ethereum CL/EL entities, not synchronized by a HistoryRegistry replacement node; the auxiliary fact History Witness can be replaced, while the signed Anchor/real common calldata remains unchanged. History Proof does not verify the actual UTC or the latest signing moment.
 
@@ -162,11 +162,13 @@ T17F provides authentication and query interfaces; T21 operates independently fo
 The current deployment uses a standalone finality contract with immutable references to the Settlement proxy and finality adapter. Anyone can submit evidence. There is no duplication of AcceptedRecord/StateAnchor/proofs, nor is there a separate latest FinalizedHeight.
 
 ```solidity
-mapping(bytes32 => bool) finalizedAccepted;
+mapping(bytes32 => bool) public isAcceptedFinalized;
 function authenticateAcceptedFinality(bytes32 acceptedID,
     bytes32 historyCheckpointID, bytes calldata proof) external;
-function isAcceptedFinalized(bytes32 acceptedID) external view returns (bool);
+event AcceptedFinalized(bytes32 indexed acceptedID, bytes32 indexed checkpoint);
 ```
+
+For a new ID the verifier receives six static ABI words (192 bytes), in order: Metis network ID, Settlement contract address, Settlement instance ID, Settlement Profile ID, checkpoint ID and AcceptedID. The call checks registry membership and requires exactly ABI true from the pinned verifier. A cached ID returns before checking the supplied checkpoint or proof.
 
 The initial authentication requires an accurately registered checkpoint; Accepted Finality Guest recalculates the ID based on the actual checkpoint identity to verify the genuine finalized Ethereum Execution StateRoot, including the actual L1Settlement historical accounts, addresses/instances, proxy runtime, actual historical implementation addresses and account CodeHash, applicable Layout, and non-empty immutable AcceptedRecords corresponding to the endHeight slot (H>0, with the slot matching postAnchor.H), thereby recomputing a complete AcceptedID. After approving an independent Verifier to authenticate the precise binding of public values to the network, contracts/instances, checkpoints, and acceptedID, a permanently immutable record of `true` is created, and the authentication event is made public. The routing of proofs is subject to inspection based on the approved historical Profile and the standardized identity of the actual proofs/public values; arbitrary Verifiers called by the requester are not accepted; specific ABIs are defined in Appendix E. First, the complete identity and genuine, still valid cache are checked; if a match is found, a potentially idempotent response is returned, without requiring the initial Verifier routing to remain active or repeated proofing; only in the case of no match is the current approved evidence routing verified. Historical facts are not altered. Setting Finalized, the current accepted flag, Receipt, RPC tags, the latest height, or fixed wait times are not allowed as substitutes for genuine authentication. The same new acceptRange cannot self-verify its Finality.
 

@@ -1,6 +1,6 @@
 # Execution, System Calls, and Fees
 
-[Native Protocol Specification V1.17.11](README.md) / [Design Audit Index](../README.md)
+[Native Protocol Specification](README.md) / [Design Audit Index](../README.md)
 
 Verify the pre-execution and replay according to the NORMAL dependency order. Note that the check fees are derived from the parent state, and the EndBlock request is consumed only once.
 
@@ -135,7 +135,7 @@ daFeeWei = billableDaGas * daGasPrice
 totalNetworkFeeWei = standardExecutionFeeWei(tx) + daFeeWei
 ```
 
-Fixed budget covers variable-length scalars such as signatures, nonce/value/gasLimit/fee cap, etc.; calldata/access list/authorization list are measured according to the specification content, and signatures/scalars within the lists are also processed accordingly. The stability before and after signing remains consistent, and Send Max/edit Gas do not create loops. Precise units, fields, rounding, limits, and rejection vectors are defined in the Meter Profile; actual compression, future Batch, or local dictionaries are not considered. The normal transaction DA is not exempted due to target address, user tags, RPC, or previous publication on L1. Non-trading system operations, consensus-specific blocks, and block-free waits do not receive user DA.
+The current meter supports legacy, EIP-2930, EIP-1559 and EIP-7702 transactions. Each pays 128 units for its envelope plus one per calldata byte. Each access-list entry adds 20 units for the address and 32 per storage key. Each authorization adds 125 units for the chain ID, address, nonce and signature. Metering counts these fields independently of their encoded scalar lengths. The stability before and after signing remains consistent, and Send Max/edit Gas do not create loops. Precise units, fields, rounding, limits, and rejection vectors are defined in the Meter Profile; actual compression, future Batch, or local dictionaries are not considered. The normal transaction DA is not exempted due to target address, user tags, RPC, or previous publication on L1. Non-trading system operations, consensus-specific blocks, and block-free waits do not receive user DA.
 
 ### 3.8 Balance Check, Withdrawal, Execution, and Refund
 
@@ -162,7 +162,7 @@ rawDAGasPrice = ceil_div(costNumerator, Q * Q)
 DAGasPrice(H) = min(Params_H.maxDAGasPrice, max(Params_H.minDAGasPrice, rawDAGasPrice))
 ```
 
-Q Fixed integer precision; blobWeight/Q = L1 blob gas per DA Gas, executionWeight/Q = L1 execution gas per DA Gas, ethToMetisRate/Q = METIS wei/ETH wei. The L1 cost is expressed in ETH wei/ corresponding gas, with min/max indicating METIS wei/DA Gas. Only the final division is rounded up, with no floating-point, item-by-item rounding, or overflow before clamping; uses a sufficiently wide integer or equivalent upper bound algorithm. The exchange rate is positive, weights are non-negative, and neither is zero; 0≤min≤max. The more restrictive allowed domain and upper bound are to be measured. Q/algorithm/authentication and the allowed domain require unusual tuning. Actual batch costs, traffic, and L2 BaseFee/Priority Fee are not included in the formula.
+The current Profile sets Q = 1,000,000. `blobWeight/Q` and `executionWeight/Q` express L1 gas per DA Gas. `ethToMetisRate/Q` expresses METIS wei per ETH wei. The L1 cost is expressed in ETH wei/ corresponding gas, with min/max indicating METIS wei/DA Gas. The implementation uses wide integer arithmetic, rounds up once at the final division and clamps the result to the configured range. The exchange rate is positive and at least one weight must be nonzero. Either weight may individually be zero. The uint64 minimum and maximum must satisfy min ≤ max. Actual batch costs, traffic, and L2 BaseFee/Priority Fee are not included in the formula.
 
 #### 3.9.3 Native configuration acceptance, next H activation, and height freezing
 

@@ -1,6 +1,6 @@
 # Authorization, Predeploys, and Native Requests
 
-[System Contract Specification V1.1.2](README.md) / [Design Audit Index](../README.md)
+[System Contract Specification](README.md) / [Design Audit Index](../README.md)
 
 Verify the system caller, request source, and actual fund transfer.
 
@@ -169,7 +169,7 @@ mapping(uint256 => Origin) records;
 mapping(bytes32 => uint256) recordIndexes; // OriginIdentity -> encoded slot reference
 ```
 
-Based on actual usage frequency, the circular position is advanced. The capacity `K_origin` (at least 1) includes latest, independent of Outbox K, wall clock, and the number of consecutive L1 blocks. The Genesis installation maintains the same initial projection and index/valid count as the actual projection. `OriginIdentity = Keccak256(abi.encode(DOMAIN_L1_ORIGIN, ethereumNetworkIdentity, authenticationVersion, blockNumber, blockHash, stateRoot, timestamp))`: All fields participate in authentication. The version is the actual projection authentication Schema/Profile identity, not the caller's self-report. The index uses the complete OriginIdentity (with clear existence and slot 0 encoding). Different authentication versions can record in the same L1 block. Before coverage, only the index pointing to the evicted position and the complete old identity are deleted. If the same identity re-enters the circular history, the latest position is used as the index, and the old position cannot delete a new index that remains valid. The latest pointer dereferencing records are unique, without creating a complete copy. Historical queries locate by OriginIdentity and recalculate the complete identity in the slots; if the eviction/absence/misleading field or hash indicates a clear failure, no zero root/latest root fallback is returned. Capacity, position, and count use validated integers, without re-winding. `K_origin`: The authentication version and record encoding are frozen by the validated Profile. After upgrading, if the new projection identity changes like the Anchor, it is applied normally once.
+Based on actual usage frequency, the circular position is advanced. The capacity `CAPACITY = 16` includes latest, independent of Outbox K, wall clock, and the number of consecutive L1 blocks. The Genesis installation maintains the same initial projection and index/valid count as the actual projection. `OriginIdentity = Keccak256(abi.encode(DOMAIN_L1_ORIGIN, ethereumNetworkIdentity, authenticationVersion, blockNumber, blockHash, stateRoot, timestamp))`: DOMAIN_L1_ORIGIN is the bytes32 ASCII label `METIS_L1_ORIGIN` padded with trailing zeros. All fields participate in authentication. The version is the actual projection authentication Schema/Profile identity, not the caller's self-report. The index uses the complete OriginIdentity (with clear existence and slot 0 encoding). Different authentication versions can record in the same L1 block. Before coverage, only the index pointing to the evicted position and the complete old identity are deleted. If the same identity re-enters the circular history, the latest position is used as the index, and the old position cannot delete a new index that remains valid. The latest pointer dereferencing records are unique, without creating a complete copy. Historical queries locate by OriginIdentity and recalculate the complete identity in the slots; if the eviction/absence/misleading field or hash indicates a clear failure, no zero root/latest root fallback is returned. Capacity, position, and count use validated integers, without re-winding. `K_origin`: The authentication version and record encoding are frozen by the validated Profile. After upgrading, if the new projection identity changes like the Anchor, it is applied normally once.
 
 | Entry (Logic) | Permissions and Results |
 | --- | --- |
@@ -237,17 +237,12 @@ withdraw(recipient, amountWei):
 The Hub is the only entry point for ordered requests from EL→CL, holding its own Owner/pendingOwner, unique global request sequence number, and real queue; it does not store the second authoritative copy of ValidatorConfig, SequencerIdentity/Owner, Bond, RewardPool, rewards, discipline, or CL consumption results. The native query is provided by the node authentication RPC. The management entry point performs direct Owner authentication; entity permissions, economics, PoP, acceptance, and historical benefit checks dependent on CL are executed by CL in accordance with sections 5.2 and 4 of the main specification. The success of the source transaction only indicates successful queuing.
 
 ```solidity
-// head: next request to export; tail: next sequence to assign
-uint64 head;
-uint64 tail;
-struct QueuedRequest {
-    bytes32 requestSchemaID;
-    bytes canonicalRequest;
-}
-mapping(uint64 => QueuedRequest) requests;
+uint64 exported;  // last sequence exported
+uint64 allocated; // last sequence assigned
+mapping(uint64 sequence => bytes) private queue;
 ```
 
-`[head, tail)` is the unique continuous sequence to be exported. The initial index and boundaries are frozen by the Profile, and it is monotonic and does not wrap. During enqueueing, check the hard capacity of each item and the total capacity of the queue, as well as the standard type/length/required fields. If the limit is exceeded, the real rollback is performed, and existing queues remain unchanged. The maximum single item must be accommodated by EndBlock, advancing while NORMAL blocks continue and capacity is positive with the maximum valid consecutive prefix; No priority, skipping items, cancellation, or expiration. Storage holding consumed preimages is deleted from the queue, without moving the remaining elements; The canonical history can be derived from source transactions, real EIP-7685 outputs, Replay DA, and archive restores. The status deletion only applies to candidates that have been actually exported, consumed in CL order, and jointly committed. It does not remove pending deposits and historical anti-duplication facts.
+Pending requests occupy `(exported, allocated]`. Both counters start at zero. The first assigned sequence is one. The queue holds up to 1,024 pending requests, and the system exports up to 16 at each NORMAL EndBlock. During enqueueing, check the hard capacity of each item and the total capacity of the queue, as well as the standard type/length/required fields. If the limit is exceeded, the real rollback is performed, and existing queues remain unchanged. The maximum single item must be accommodated by EndBlock, advancing while NORMAL blocks continue and capacity is positive with the maximum valid consecutive prefix; No priority, skipping items, cancellation, or expiration. Storage holding consumed preimages is deleted from the queue, without moving the remaining elements; The canonical history can be derived from source transactions, real EIP-7685 outputs, Replay DA, and archive restores. The status deletion only applies to candidates that have been actually exported, consumed in CL order, and jointly committed. It does not remove pending deposits and historical anti-duplication facts.
 
 The hard fork does not change the identity of the same Hub instance or the global sequence number. Historical backlog items retain the SchemaID, complete original bytes, and actual authorization identity at the time they were queued; dequeuing uses the bounded versioning framing defined by the current Profile (with item-level version identifiers and original bytes). CL/Rust decodes according to the original Schema/historical entry semantics, and then processes them in the order defined by the native rules of consumption H. There is no possibility of re-encoding old preimages according to the current ABI, re-authenticating with the current Hub Owner, skipping old items, or downgrading them to REJECTED for dequeuing. The historical decoder, mapping of valid request fields, the original requestId/sequence number of Escrow, and the result synchronization interface must be available; if all pending historical items can be fully exported and consumed according to the new budget before the upgrade, otherwise activation is blocked. Only the outer framing can change with the Profile adjustment; the actual EndBlock export, EIP-7685 commitment, and CL consumption bytes remain consistent.
 
@@ -256,16 +251,16 @@ The hard fork does not change the identity of the same Hub instance or the globa
 | Logical Entry | True Source and Authentication | Key Points for CL Acceptance |
 | --- | --- | --- |
 | `appointValidator(beneficiary, keyID)` | Hub Owner, Full Configuration Group | Queues a nonzero KeyID and beneficiary. A change of key requires two-stage activation. |
-| `setNativeParameters(group)` | Hub Owner, atomic parameter set | Sequential subsequent configuration joint constraints; the final valid value is applicable for H+1, not effective until reported by the user |
-| `setSequencerPermission(index, permission)` / `reinstateSequencer(index)` | Hub Owner | Real entities and disciplinary conditions; Jail/Slash that cannot be released cannot be removed, and exit from revival is not possible |
+| `setParameters(uint64 family, uint64[5] values)` | Hub Owner, atomic parameter set | Valid groups update the successor configuration in request order. The final accepted values apply at H+1. |
+| `authorizeSequencer(index, approved)` / `restoreSequencer(index)` | Hub Owner | Real entities and disciplinary conditions; Jail/Slash that cannot be released cannot be removed, and exit from revival is not possible |
 | `createSequencer(...)` | DepositEscrow Real initial capital and applicant, through the verified registration portal | Only after success will the CL permanent SequencerIndex be allocated; initial Permission = false |
-| `topUpBond(index, ...)` | DepositEscrow: actual payment; Hub authenticates the genuine source and queues it H | The parent state entity exists and is labeled `creationHeight < enqueuedHeight <= H`; it is not EXITING/EXITED; there are no personal investment claims from third parties |
+| `deposit(TopUp, index, refund)` | DepositEscrow: actual payment; Hub authenticates the genuine source and queues it H | The parent state entity exists and is labeled `creationHeight < enqueuedHeight <= H`; it is not EXITING/EXITED; there are no personal investment claims from third parties |
 | `setSequencerKey(index, keyID)` / `configurePayout(index, recipient)` | Record the actual caller | Consumption H Freeze Owner, Temporary State Order, and Legal New Configuration |
-| `transferSequencerOwnership` / `cancelSequencerOwnershipTransfer` / `acceptSequencerOwnership` | Record the actual caller and the required nomination request number. | Parent state: Owner/pendingOwner and order restrictions; new nominations cannot be accepted by H, and old acceptances are rejected after cancellation/removal |
-| `exitSequencer` / `withdrawBond` | Record the actual caller, entity, amountGwei, and recipient. | Legal Owner/Balance/Exit Conditions; Time for Principal Reserve and Freezing; Jail/Revocation of Rights Does Not Automatically Cancel Principal Rights |
-| `claimSequencerReward` / `claimValidatorBid` | Record the true history: earningBeneficiary caller, amountGwei, recipient | I have no reserved claims in my history; they cannot be collected by the current Key, Owner, or Coinbase |
-| `fundRewardPool` | DepositEscrow publicly releases the actual Gwei contributions | After acceptance, it cannot be revoked, and no governance rights exist; no compensation for parent pool rewards is provided for this H recharge. |
-| `dequeueRequests` | onlySystem; Unique EndBlock Export | Full prefix and authentic canonical bytes; native inspected consumption |
+| `nominateOwner(entity, nominee)` / `acceptOwner(entity, nomination)` | Record the actual caller and the required nomination request number. | Parent state: Owner/pendingOwner and order restrictions; new nominations cannot be accepted by H, and old acceptances are rejected after cancellation/removal |
+| `request` with `Exit` or `WithdrawPrincipal` | Record the actual caller, entity, amountGwei, and recipient. | Legal Owner/Balance/Exit Conditions; Time for Principal Reserve and Freezing; Jail/Revocation of Rights Does Not Automatically Cancel Principal Rights |
+| `request` with `ClaimReward` or `ClaimBid` | Record the true history: earningBeneficiary caller, amountGwei, recipient | Only the historical beneficiary may reserve its unclaimed earnings. |
+| `deposit(FundRewards, 0, refund)` | DepositEscrow holds the actual Gwei contribution | After acceptance, it cannot be revoked, and no governance rights exist; no compensation for parent pool rewards is provided for this H recharge. |
+| `dequeue()` | onlySystem; Unique EndBlock Export | Full prefix and authentic canonical bytes; native inspected consumption |
 
 The payment interface has Escrow receive the actual value. The Hub only allows the registration of fixed escrow addresses and the types of historical code variants, along with records of the original caller, payer, frozen refundRecipient, amountGwei, escrow relationships, and the actual source registration H. The `msg.sender` tokens forwarded through Escrow must not be regarded as user identities, and ordinary users must not be allowed to report their recipients for forwarding. The reading method/ABI of the real `SLOTNUM=H` is frozen jointly by the Execution Profile and Solidity; the use of `block.number=E` or user input as a substitute H is not permitted.
 
@@ -273,39 +268,46 @@ Each request is bound to the identity of a network/stable Hub instance, the orig
 
 ### 4.2 L2DepositEscrow (P1)
 
-Independent real payment principal custody, without managing Bond, RewardPool, or native returns, and without assigning request sequence numbers on its own. Sources `createSequencer`, `topUpBond`, and `fundRewardPool` are real payable entry points; the amount must be a strictly positive whole number of Gwei, checked for bit-width overflow, with the actual payer/refundRecipient fixed; there are no arbitrary payment entry points with an `owner`. Real payments and Hub assigned sequence numbers, along with registration custody records, are completed atomically within the same call stack. Treasury performs real payments via the same public injection path.
+Independent real payment principal custody, without managing Bond, RewardPool, or native returns, and without assigning request sequence numbers on its own. The payable `createSequencer` and `deposit` entries cover initial bond, top-up and reward-pool funding. The amount must be a strictly positive whole number of Gwei, checked for bit-width overflow, with the actual payer/refundRecipient fixed; there are no arbitrary payment entry points with an `owner`. Real payments and Hub assigned sequence numbers, along with registration custody records, are completed atomically within the same call stack. Treasury performs real payments via the same public injection path.
 
 ```solidity
-enum DepositStatus { None, Pending, Accepted, Rejected, Refunded }
-struct DepositRecord {
+enum Status { Missing, Pending, Accepted, Refundable, Refunded }
+struct Deposit {
     address payer;
-    address refundRecipient;
-    uint256 amountGwei;
-    DepositStatus status;
+    address refund;
+    uint64 amount; // Gwei
+    Status status;
 }
-mapping(uint64 => DepositRecord) deposits; // Hub sequence; requestId/domain checked
+mapping(uint64 sequence => Deposit) public deposits;
 ```
 
 ```mermaid
 flowchart TD
     A["real msg.value, exact Gwei"] --> B["Escrow record + Hub enqueue: Pending"]
     B --> C["EndBlock actual prefix / CL validation"]
-    C -->|"accepted"| D["CL credit + real SubBalance + sync Accepted"]
-    C -->|"rejected"| R["no CL credit; sync Rejected, real balance retained"]
-    R --> F["public refund(sequence) → frozen refundRecipient"]
+    C -->|"accepted"| D["CL credit + resolve Accepted + real SubBalance"]
+    C -->|"rejected"| R["no CL credit; resolve Refundable, real balance retained"]
+    R --> F["public claimRefund(sequence) → frozen refundRecipient"]
     F --> G["Refunded: payment + status atomic"]
 ```
 
 | Entry | Permissions and Actions |
 | --- | --- |
-| Three types of payment entry points | Real payer; Verification `msg.value > 0 && msg.value % 1 gwei == 0`; Fixed Hub record; Amount conversion without truncation |
-| `syncDepositResults(results)` | onlySystem; actual sequence of fund inflows corresponding to the prefix/real requestId, amount, and result for continuous export; only allows transition from Pending→Accepted/Rejected, no further credit/queueing, no user callback |
-| `refund(sequence)` | The public can trigger it; only for Rejected, the actual balance of the original refund, fixed as Refunded Recipient; shared fund protection, actual regular payment and Refunded atom |
-| `getDeposit(sequence)` | Publicly read the corresponding actual state |
+| `deposit` and `createSequencer` | Real payer; Verification `msg.value > 0 && msg.value % 1 gwei == 0`; Fixed Hub record; Amount conversion without truncation |
+| `resolve(sequence, payer, refund, amount, accepted)` | onlySystem. Matches the pending record's payer, refund recipient and amount. Marks it Accepted or Refundable without a transfer, queue entry or callback. |
+| `claimRefund(sequence)` | Anyone may trigger a Refundable deposit's fixed-recipient payment. On success the status is Refunded. |
+| `deposits(sequence)` | Publicly read the corresponding actual state |
 
-Stage 6 CL initially records `Custody += amountGwei` and increases the corresponding Bond/Pool by the same amount; in Stage 7, the actual custody responsibility and unused quota are verified per request, and after `StateDB.SubBalance(Escrow, amountGwei * 10^9)`, it is marked as Accepted without further credit. Actual deductions can be combined but must be authenticated per request. Rejected requests incur no deduction or credit, with the principal and sole refund right retained; refunds use a standard security value CALL, and failures result in the status remaining Rejected. Pending/Accepted statuses do not allow refunds, while Refunded statuses are not reused. Forced/unintended transfers do not create principal records and cannot be used to conceal actual custody gaps. There are no withdrawals, sweeps, or Mint/Burn operations; all state transitions and rollbacks are authenticated by joint CL/EL Commit. SC04; T05/T06/T09, V10–V12/V37.
+Stage 6 CL initially records `Custody += amountGwei` and increases the corresponding Bond/Pool by the same amount; in Stage 7, the system resolves each deposit against its exact recorded terms. After an Accepted resolution, the STF verifies sufficient escrow balance and executes `StateDB.SubBalance(Escrow, amountGwei * 10^9)` without a second native credit. Rejected requests incur no deduction or credit, with the principal and sole refund right retained; refunds use a standard security value CALL, and failures result in the Escrow status remaining Refundable. Pending/Accepted statuses do not allow refunds, while Refunded statuses are not reused. Forced/unintended transfers do not create principal records and cannot be used to conceal actual custody gaps. There are no withdrawals, sweeps, or Mint/Burn operations; all state transitions and rollbacks are authenticated by joint CL/EL Commit. SC04; T05/T06/T09, V10–V12/V37.
 
-The initial Hub request ABI for the development Profile uses fields as top-level parameters, while the final Schema employs a dynamic tuple. Historical decoding selects the Schema from authenticated queued Hs. Execution requests with non-empty exports are of type 0x70 and consist of the ABI `bytes[]` returned by actual dequeue; this type is omitted if there is no prefix. RequestID is derived by sequentially taking `METIS_HUB_REQUEST`, the network instance, the Hub address, and a little-endian uint64 global sequence number, right-padded to 32 bytes, and applying Keccak-256.
+The initial Hub ABI encodes the fields as top-level parameters. The current Hub ABI encodes one static tuple. Both items are 512 bytes with the same field order and distinct bytes32 schema tags, `METIS_REQUEST_INITIAL` and `METIS_REQUEST_CURRENT`, padded with trailing zeros. In order, the fields are `schema:bytes32`, `instance:bytes32`, `sequence:uint64`, `kind:uint8`, `entity:uint64`, `applicant:address`, `recipient:address`, `gweiAmount:uint64`, `enqueuedHeight:uint64`, `values:uint64[5]`, `beneficiary:address` and `keyID:bytes32`. The request kind ordinal follows [Request.sol](../../../contracts/contracts/l2/requests/Request.sol). Go and Rust verify the schema against the enqueue-height schedule and check canonical item bytes. A nonempty `dequeue()` return is emitted under EIP-7685 type `0x70` as ABI `bytes[]`. An empty export omits this family.
+
+```text
+RequestID = Keccak256(padRight32("METIS_HUB_REQUEST") ||
+                      NetworkInstanceID[32] || HubAddress[20] || LE64(sequence))
+```
+
+The Hub address and sequence are concatenated at their native widths. Only the domain label is padded. See the [Go encoder](../../../protocol/request.go) and [Rust encoder](../../../crates/protocol/src/hub.rs).
 
 The Hub accepts a nonzero native consensus `KeyID` in `appointValidator(address,bytes32)`, `setSequencerKey(uint64,bytes32)` and the escrow's `createSequencer(address,address,bytes32)`. Each exported request has 16 static ABI words. At the first NORMAL, an authorized request advances the Hub frontier. An appointment retaining the current working Validator KeyID updates the beneficiary immediately. Requests for new bindings enter PendingKey. A creation deposit remains in escrow. The new public key and its proof travel off-chain to a Sequencer. A subsequent NORMAL includes them in the candidate and the execution header commits to their EIP-7685 family. [Two-stage key activation](../protocol/governance.md#two-stage-key-activation)
 
@@ -329,9 +331,9 @@ Solidity Hub only sends requests; the actual principal, yields, reserves, maturi
 | System Entry | Goal/Permissions | Actual results |
 | --- | --- | --- |
 | `setOrigin` | L1Origin / SYSTEM_ADDRESS | Only one change is written for projection |
-| `dequeueRequests` | L2RequestHub / SYSTEM_ADDRESS | Truly bounded dequeue and return the normalized request |
-| `checkpoint` | L2Outbox / Fixed inspection system read-only path | Real `(root, uint64 globalCount)` ;This read-only query can be made public without granting system write permissions |
-| `syncDepositResults` | L2DepositEscrow / SYSTEM_ADDRESS | Real result synchronization, no secondary export |
+| `dequeue()` | L2RequestHub / SYSTEM_ADDRESS | Truly bounded dequeue and return the normalized request |
+| `executionCheckpoint()` | L2Outbox / public read-only query | `(bytes32 sourceDomain, bytes32 root, uint64 globalCount)` |
+| `resolve(uint64,address,address,uint64,bool)` | L2DepositEscrow / SYSTEM_ADDRESS | Real result synchronization, no secondary export |
 
 System: CALL is fixed to directly use CALLER/ORIGIN=SYSTEM_ADDRESS and CALLVALUE/GASPRICE=0, adopting the current block environment; each independent transaction has its own scope for initializing/ending access sets, transient storage, refunds, call identities, etc., without merely resetting the TxContext. Target/selector/real CodeHash, dedicated Gas/bytes/amount/status/provingment budgets are frozen. Ordinary transactions have no right to forge system identities; native balance transfers do not use the system caller as a fund address. Standard upstream system operations inherit independently from historical Forks; the entry point of the inspected system does not consume ordinary tx Gas, has no ordinary Receipt, and does not accept DA. Even after using up all execution Gas, the maximum legal system prefix can still be processed. When Outbox is enabled, a real checkpoint is output every NORMAL (even during suspension/no new messages); when not enabled, it is explicitly absent. Hub and Outbox are two families of EIP-7685 requests; Outbox does not use the Hub sequence number; the standard envelope/type ordering/empty data/requests_hash remain unchanged, and new types do not conflict with upstream. The EndBlock call of the controlled Generic Profile is fixed to Outbox `executionCheckpoint()`, returning the specification ABI `(bytes32 sourceDomain, bytes32 root, uint64 globalCount)`. Disabling returns results in all zeros and the request is omitted; when enabled, it is encoded in the type `0x71` with the above three characters in sequence, after `0x70` of the Hub. See [Message ABI and Hash Domain](messages.md#sc-8).
 

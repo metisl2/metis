@@ -1,6 +1,6 @@
 # Resources, Operations, and Network Acceptance
 
-[P2P Network Specification V1.1.6](README.md) / [Design Audit Index](../README.md)
+[P2P Network Specification](README.md) / [Design Audit Index](../README.md)
 
 Check the backend budget, recovery path, and V82–V91 network acceptance criteria.
 
@@ -400,7 +400,7 @@ The network scenarios jointly validated with Appendix D.13 of the main specifica
 
 ### C.1 Independent Maintenance and Primary Definition Ownership
 
-The main specification V1.17.4, this document V1.1.6, the DA/ZK specification V2.0.6, and the Executor V1.0.5 are maintained independently. For references to the current document’s dependencies, please refer to [Main Specification §0.4](../protocol/architecture.md#04-implementation-and-document-boundaries). Section 8.4 of the main specification retains the network technology baseline and an overview of native interfaces; this document retains all aspects of network behavior, Wire, engineering interfaces, resource rules, and V82–V91; the DA/ZK specification retains Replay/complete proof/historical authority/Settlement/complete authenticated Batch recovery, as well as the archive and DZ01–DZ13 acceptance groups. The document version does not equate to a machine Profile, dependency libraries, or a production deployment version.
+See [Main Specification §0.4](../protocol/architecture.md#04-implementation-and-document-boundaries) for specification responsibilities and dependencies. Section 8.4 of the main specification retains the network technology baseline and an overview of native interfaces; this document retains all aspects of network behavior, Wire, engineering interfaces, resource rules, and V82–V91; the DA/ZK specification retains Replay/complete proof/historical authority/Settlement/complete authenticated Batch recovery, as well as the archive and DZ01–DZ13 acceptance groups.
 
 The interface is defined by its responsibilities. The main specification is responsible for PayloadInputCommitment, signatures, liability, PBTS, and STF; this document is responsible for transmission and recovery implementation; DA/ZK is responsible for Replay, proofing, and settlement; Executor is responsible for off-chain incremental indexing, Proof data, and ordinary transaction management. Each implementation must pass the joint review of the corresponding specification.
 
@@ -429,7 +429,7 @@ The interface is defined by its responsibilities. The main specification is resp
 
 | Corresponding position in the main specification | Requirements for interfaces that must be jointly maintained (not a completion statement) |
 | --- | --- |
-| Document Scope, Navigation, Table of Contents | Maintain separate entry points for each document, with §0.4 Document Version Dependencies and §10.6 Joint Acceptance Index; each document version is registered separately from the machine Profile/Evidence status |
+| Document Scope, Navigation, Table of Contents | Maintain separate entry points for each document, with specification responsibilities in §0.4 and the joint acceptance index in §10.6 |
 | §0.1 System Model and Module Development Navigation | P2P connection, auction-based delivery, and H synchronization are included in the implementation main line; do not treat them as role/state authority; M02/M09, T13 entry points |
 | §0.2 Specification Hierarchy | Clarify the independent rolling evolution of Wire Profile, while the historical native Profile remains intact. ObjectDescriptor belongs to a Protocol Profile. |
 | §0.3 Overview of Confirmed Specifications | P2P baseline references are consistent: unified go-libp2p Host, Hidden Core/dedicated Circuit Relay v2/dynamic role ACL, common Kad-DHT/GossipSub, Node Key, QUIC/TCP, SSZ Wire, Zstd, H synchronization |
@@ -444,7 +444,7 @@ The interface is defined by its responsibilities. The main specification is resp
 | §2.3 Liability Assignment | Distinguish between full receipt/ACK/verification/physical disk writing; categorize binding of illegal original bytes, objective overlimits after selection, and network errors; admission errors determinable during the Bid phase should not be penalized after selection; automatic NO_REVEAL or Slash is not applicable for unbroadcasted/local failures or unclear responsibilities |
 | §2.5 / §2.5.1 | Native ObjectDescriptor, original binding of CandidateInput/Sidecar, Hash/SSZ fields and acyclic relationships; SignedHeader reuses the original signature and BodyRoot; Wire content hash and fragments lack verifiability |
 | §2.6–2.9 | The resource limit is separate from the local budget; the overall qualification conversion of MinBond covers entities affected without Permission, as well as the actual write operations of joint freeze order H, SMT/Witness/comprehensive proof and network resource upper bounds; PBTS R, end-to-end MSGDELAY, WindowStart/realtime catch-up and LIVE threshold; Bid/current round Reveal barrier, Notice/old round ruling/result intention mutual exclusivity; the original deadline remains, and the new window is only authorized by the original Validator according to §2.9 |
-| §3.1–3.2 | CandidateInput/Sidecar descriptor, complete preimage for Bid, Sequencer durable storage, mutual exclusion of independent quota/reference and cleanup, independent replay closure; no addition of Bid/Reveal signature or reflow of posterior input to candidate |
+| §3.1–3.2 | CandidateInput descriptor for Bid, detached Sidecar openings for Reveal, Sequencer durable storage, mutual exclusion of independent quota/reference and cleanup, independent replay closure; no addition of Bid/Reveal signature or reflow of posterior input to candidate |
 | §3.6/§3.8 | Local transmission failures are distinct from original illegal transactions; unified geth TxPool’s individual and total DA budget, as well as Nonce replacement/upgrade, CL-only Head update-related context revalidation, and network cap limits do not affect the validity of standard transactions |
 | §5.2, §5.4, §5.7 | PeerID is a non-on-chain entity; role-based routing, H+1 rotation, dynamic Relay ACL/revocation and legacy responsibility permissions, Key migration, pending original channel responsibilities, multiple PeerID/multiple Relay shared resource quotas for authentication roles; network segmentation and exhaustion of candidate storage lead to security shutdown |
 | §5.6 | Independent Wire Profile is activated via coordination without altering the original commitments; any changes to the original rules are activated through the protected Protocol Profile. |

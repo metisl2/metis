@@ -1,6 +1,6 @@
 # Metis L2 Design and Code Audit
 
-Start with the behavior under audit. Each chapter identifies implementation entry points and milestone acceptance records. Use section numbers and acceptance IDs with the version of the owning specification. See the [shared vectors](../../spec/testvectors) for machine inputs and independent expectations. See the [Development Plan](../plans.md) for current delivery scope, the [Release Plan](../release.md) for target-network approval, and the [Cutover Plan](../legacy-cutover.md) for the formal legacy cutover.
+Start with the behavior under audit. Each chapter identifies implementation entry points and milestone acceptance records. Cite the owning specification in this checkout by section number or acceptance ID. See the [shared vectors](../../spec/testvectors) for machine inputs and independent expectations. See the [Development Plan](../plans.md) for current delivery scope, the [Release Plan](../release.md) for target-network approval, and the [Cutover Plan](../legacy-cutover.md) for the formal legacy cutover.
 
 ## Cross-Component Audit Paths
 
@@ -14,7 +14,7 @@ The [Metis Keystore V1 specification](keystore-v1.md) covers local consensus and
 
 ## Native Protocol
 
-[Specification Index V1.17.11](protocol/README.md)
+[Specification Index](protocol/README.md)
 
 | Chapter | Audit Scope |
 | --- | --- |
@@ -31,7 +31,7 @@ The [Metis Keystore V1 specification](keystore-v1.md) covers local consensus and
 
 ## P2P Network
 
-[Specification Index V1.1.6](network/README.md)
+[Specification Index](network/README.md)
 
 | Chapter | Audit Scope |
 | --- | --- |
@@ -42,7 +42,7 @@ The [Metis Keystore V1 specification](keystore-v1.md) covers local consensus and
 
 ## DA, Proof, and Settlement
 
-[Specification Index V2.0.13](da-settlement/README.md)
+[Specification Index](da-settlement/README.md)
 
 | Chapter | Audit Scope |
 | --- | --- |
@@ -53,7 +53,7 @@ The [Metis Keystore V1 specification](keystore-v1.md) covers local consensus and
 
 ## System Contracts
 
-[Specification Index V1.1.2](contracts/README.md)
+[Specification Index](contracts/README.md)
 
 | Chapter | Audit Scope |
 | --- | --- |
@@ -65,7 +65,7 @@ The [Metis Keystore V1 specification](keystore-v1.md) covers local consensus and
 
 ## Executor and Proof Data Service
 
-[Specification Index V1.0.5](executor/README.md)
+[Specification Index](executor/README.md)
 
 | Chapter | Audit Scope |
 | --- | --- |

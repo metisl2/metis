@@ -1,6 +1,6 @@
 # Scheduling, Signing, and Reconciliation
 
-[Executor and Proof Data Service Specification V1.0.5](README.md) / [Design Audit Index](../README.md)
+[Executor and Proof Data Service Specification](README.md) / [Design Audit Index](../README.md)
 
 Track the working account, nonce, replacement, and final cost attribution for the two-chain transactions.
 
