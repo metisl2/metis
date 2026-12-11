@@ -3,6 +3,7 @@ package node
 import (
 	"bytes"
 	"errors"
+	"maps"
 	"slices"
 
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -282,9 +283,7 @@ func (n *Node) pruneKeyReveals() error {
 			fallback[ref.Sequence] = ref
 		}
 	}
-	for sequence, ref := range fallback {
-		n.runtime.preferredKeyReveals[sequence] = ref
-	}
+	maps.Copy(n.runtime.preferredKeyReveals, fallback)
 	n.runtime.keyRevealsPrunedAt = n.head.H
 	return nil
 }

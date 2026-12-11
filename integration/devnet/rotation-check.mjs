@@ -135,7 +135,13 @@ try {
   assert.equal(await getKeyRevealDAFee(client, hub, BigInt(before.head.E)), daFeeWei);
   const tipWei = 37n;
   const refund = next.address;
-  const rotation = prepareSequencerKeyRotation(hub, { daFeeWei, entity: 1n, keyID, refund, tipWei });
+  const rotation = prepareSequencerKeyRotation(hub, {
+    daFeeWei,
+    entity: 1n,
+    keyID,
+    refund,
+    tipWei,
+  });
   const gas = 2_000_000n;
   const tx = await owner.signTransaction({
     ...rotation,
