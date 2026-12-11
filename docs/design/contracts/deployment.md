@@ -291,7 +291,7 @@ The addresses in the following table are entirely in the `0x42000000000000000000
 | 0010 | LegacyTokenController (only for legacy-migrate) | P1 | Original L2StandardBridge address and actual compatible layout; fixed Outbox/Dispatcher/Asset Registry; no Owner |
 | 1000 | L1Origin | P0 | Real Parent Anchor projection, circular legal initial state |
 | 1100 | L2RequestHub | P0 | Owner, empty FIFO, fixed DepositEscrow for fund locks |
-| 1101 | L2DepositEscrow | P1 | Fixed Hub as lock caller, empty principal and fee records, installed KeyReveal DA fee |
+| 1101 | L2DepositEscrow | P1 | Fixed Hub as lock caller, empty principal and fee records, zero liability |
 | 1102 | L2Treasury | P1 | Owner, native balance, fixed RequestHub for reward-pool funding |
 | 1103 | L2DAFeeVault | P1 | DARegistry, Real Balance; Core Activation |
 | 1105 | L2DARegistry | P1 | Non-zero DA Owner, pendingOwner initial state |
@@ -325,7 +325,8 @@ The addresses in the following table are entirely in the `0x42000000000000000000
 | Hub `deposit` / `createSequencer` | Actual payer, with one-time authorization for creation | Whole-Gwei principal, exact payable value, actual applicant and fixed refund address |
 | Escrow `lockDeposit` / `lockKeyRevealFee` | Fixed L2RequestHub | Each record uses the Hub sequence. Creation locks principal and fee atomically in separate records. |
 | Escrow `claimRefund` / `claimKeyRevealFeeRefund` | Public | Pay the fixed recipient of a refundable record once |
-| Escrow `increaseKeyRevealTip` | Public | Positive Wei contribution to a Pending fee |
+| Escrow `increaseKeyRevealTip` | Public | Positive Wei contribution in PendingAdmission or PendingReveal |
+| Hub `setKeyRevealDAFee` | Hub Owner | Set the fixed Wei fee for subsequent submissions |
 | Treasury withdraw/fundRewardPool | Treasury Owner | Actual balance, pool funds, fixed capital injection targets, and shared protection |
 | DARegistry Ownership | Current DA Owner/pendingOwner | Two stages, no renounce; no other entity rights |
 | Two-Operation Vault Withdraw | Current DARegistry.owner() | Entry snapshot, actual balance per pool, feature activation; no Executor query |

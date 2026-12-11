@@ -211,6 +211,11 @@ func TestRejectGenesisInputs(t *testing.T) {
 		{"no excess", "no positive eligible bid", func(m *Manifest) { setAllBonds(m, m.MinBondGwei) }},
 		{"jail duration outside profile", "genesis duration outside profile range", func(m *Manifest) { m.Economics.JailSeconds = state.MaxDurationSeconds + 1 }},
 		{"principal delay outside profile", "genesis duration outside profile range", func(m *Manifest) { m.Economics.WithdrawalDelaySeconds = state.MaxDurationSeconds + 1 }},
+		{"missing key reveal fee", "invalid genesis key reveal fee or timeout", func(m *Manifest) { m.KeyRevealDAFeeWei = nil }},
+		{"zero key reveal timeout", "invalid genesis key reveal fee or timeout", func(m *Manifest) { m.Economics.KeyRevealTimeout = 0 }},
+		{"key reveal timeout outside profile", "invalid genesis key reveal fee or timeout", func(m *Manifest) {
+			m.Economics.KeyRevealTimeout = state.MaxKeyRevealTimeout + 1
+		}},
 		{"no positive bid", "no positive eligible bid", func(m *Manifest) { m.MaxBidGwei = 0 }},
 		{"invalid validator", "incorrect native public key length", func(m *Manifest) { m.Validator.Key = badKey }},
 		{"invalid second sequencer key", "incorrect native public key length", func(m *Manifest) { m.Sequencers[1].Key = badKey }},

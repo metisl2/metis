@@ -17,6 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/holiman/uint256"
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
@@ -543,7 +544,7 @@ func TestSnapshotSourceContinuation(t *testing.T) {
 	}
 }
 
-func TestKeyRevealQuoteAtNormalSnapshot(t *testing.T) {
+func TestKeyRevealFeeAtNormalSnapshot(t *testing.T) {
 	t.Parallel()
 	f := newRequestNodes(t, testgenesis.Approved(t))
 	ownerKey, err := crypto.ToECDSA(common.Hash{31: 4}.Bytes())
@@ -578,13 +579,15 @@ func TestKeyRevealQuoteAtNormalSnapshot(t *testing.T) {
 		t.Fatal("snapshot must hide pre-anchor history")
 	}
 	client := f.rpcClient()
-	var quote metisrpc.KeyRevealQuote
-	if err := client.CallContext(t.Context(), &quote, "metis_getKeyRevealQuote"); err != nil {
+	getter, err := f.hub.Pack("keyRevealDAFee")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if quote.ParentBlockID != head.BlockID || uint64(quote.Height) != head.H+1 ||
-		quote.KeyRevealDAFeeWei.ToInt().Cmp(f.keyRevealCharge()) != 0 {
-		t.Fatalf("wrong next NORMAL quote at snapshot: %+v", quote)
+	var fee hexutil.Bytes
+	if err := client.CallContext(t.Context(), &fee, "eth_call", map[string]any{
+		"to": f.n.frozen.Hub, "input": hexutil.Bytes(getter),
+	}, "latest"); err != nil || len(fee) != 32 || !new(uint256.Int).SetBytes(fee).Eq(uint256.MustFromBig(f.keyRevealCharge())) {
+		t.Fatalf("wrong Hub fee at snapshot: %x, %v", fee, err)
 	}
 	var admission metisrpc.KeyRevealAdmission
 	if err := client.CallContext(t.Context(), &admission, "metis_getKeyRevealAdmission", applicant); err != nil ||

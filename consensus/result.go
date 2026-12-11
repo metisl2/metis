@@ -168,7 +168,7 @@ func (n Round) BeginNormal(frozen *execution.NormalContext, h *types.Header, hei
 }
 
 func (n Round) newRequestContext() state.RequestContext {
-	return state.RequestContext{SignaturePolicy: n.SignaturePolicy(), Instance: n.Image.ConsensusProfile().Instance, Hub: n.Frozen.Hub, Parent: n.Native}
+	return state.RequestContext{SignaturePolicy: n.SignaturePolicy(), Instance: n.Image.ConsensusProfile().Instance, Hub: n.Frozen.Hub, Parent: n.Native, Height: n.Head.H + 1}
 }
 
 func (n Round) keyRequestContext(reveals []protocol.KeyRevealCommitment, witnesses []protocol.KeyRevealSidecar) (state.RequestContext, error) {

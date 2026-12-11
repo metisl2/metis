@@ -162,11 +162,14 @@ func (s *Base) PendingKeyIDs() (map[protocol.Hash]bool, error) {
 		if leaf.Namespace != state.PendingKeyNamespace {
 			continue
 		}
-		var item [protocol.HubItemBytes]byte
+		var item state.PendingKeyRecord
 		if err := protocol.UnmarshalSSZ(&item, leaf.Data); err != nil {
 			return nil, err
 		}
-		request, err := protocol.DecodeStoredRequest(item)
+		if item.ExpiresAtH <= 1 || s.Header.Height >= item.ExpiresAtH-1 {
+			continue
+		}
+		request, err := protocol.DecodeStoredRequest(item.Request)
 		if err != nil {
 			return nil, err
 		}

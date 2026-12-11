@@ -17,8 +17,7 @@ use revm::Database;
 use serde::{Deserialize, Serialize};
 sol! {
     function resolve(uint64 sequence,address applicant,address recipient,uint64 amount,bool accepted);
-    function setKeyRevealDAFee(uint256 fee);
-    function resolveKeyRevealFee(uint64 sequence, uint8 action) returns (uint256 daFee, uint256 tip);
+    function resolveKeyRevealFee(uint64 sequence, uint8 action) returns (uint256 daPaidWei, uint256 tipPaidWei);
 }
 
 use alloy_trie::{KECCAK_EMPTY, root::ordered_trie_root_encoded};
@@ -287,31 +286,12 @@ pub(super) fn execute_block(
         )?;
     }
     let escrow = profile.addresses["L2DepositEscrow"];
-    let fee_slot = U256::from(1u64);
-    db.access
-        .accounts
-        .entry(escrow)
-        .or_default()
-        .storage
-        .update_reads([fee_slot].into_iter());
+    db.access.accounts.entry(escrow).or_default();
     ensure!(
         db.account(escrow)?
             .is_some_and(|account| account.code_hash == profile.deposit_escrow_hash),
         "unapproved deposit escrow runtime"
     );
-    let fee = metis_da_fees::key_reveal_fee(U256::from(da_price))
-        .context("key reveal DA fee overflow")?;
-    if db.storage(escrow, fee_slot)? != fee {
-        let (_, _, output) = system_call(
-            spec_id,
-            &mut db,
-            block.clone(),
-            chain_id,
-            escrow,
-            setKeyRevealDAFeeCall { fee }.abi_encode().into(),
-        )?;
-        ensure!(output.is_empty(), "unexpected key reveal fee setter output");
-    }
     ensure!(h.excess_blob_gas == Some(0), "unsupported blob environment");
     let environment = BlockEnvironment {
         profile: if target == 2 {
@@ -411,15 +391,20 @@ pub(super) fn execute_block(
             call.abi_encode().into(),
         )?;
         ensure!(raw.len() == 64, "invalid key reveal fee resolution output");
-        if resolution.action == KeyRevealFeeAction::Settle {
-            let values = resolveKeyRevealFeeCall::abi_decode_returns_validate(&raw)?;
+        let values = resolveKeyRevealFeeCall::abi_decode_returns_validate(&raw)?;
+        ensure!(
+            (resolution.action == KeyRevealFeeAction::Admit || values.daPaidWei.is_zero())
+                && (resolution.action == KeyRevealFeeAction::Settle || values.tipPaidWei.is_zero()),
+            "invalid key reveal fee payout for action"
+        );
+        if !values.daPaidWei.is_zero() || !values.tipPaidWei.is_zero() {
             distribute_key_reveal_fee(
                 &mut db,
                 escrow,
                 environment.da_vault,
                 h.beneficiary,
-                values.daFee,
-                values.tip,
+                values.daPaidWei,
+                values.tipPaidWei,
             )?;
         }
     }

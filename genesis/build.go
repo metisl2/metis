@@ -185,7 +185,7 @@ func (i *Image) loadExecution(directory, artifacts, packageDir string, installed
 	if err != nil {
 		return nil, err
 	}
-	i.Execution, err = executionGenesis(m, i.origin, i.anchor, artifacts)
+	i.Execution, err = executionGenesis(m, i.origin, artifacts)
 	if err != nil {
 		return nil, err
 	}
@@ -306,7 +306,7 @@ func (i *Image) BidState() (state.BidState, error) {
 	if common.Hash(tree.Root()) != i.Commitments.ConsensusStateRoot {
 		return state.BidState{}, errors.New("native genesis root mismatch")
 	}
-	s := state.BidState{Tree: *tree, Members: make(map[uint64]state.Member), DA: m.DA, Delay: m.Economics.WithdrawalDelaySeconds, ValidatorKey: m.Validator.signingKey().Record(protocol.NetworkInstanceID(m.Instance)), MinBond: m.MinBondGwei, MaxBid: m.MaxBidGwei, Validator: state.Address(m.Validator.Beneficiary), FixedReward: m.Economics.FixedRewardGwei, SlashGwei: m.Economics.SlashGwei, JailSeconds: m.Economics.JailSeconds}
+	s := state.BidState{Tree: *tree, Members: make(map[uint64]state.Member), DA: m.DA, Delay: m.Economics.WithdrawalDelaySeconds, KeyRevealTimeout: m.Economics.KeyRevealTimeout, ValidatorKey: m.Validator.signingKey().Record(protocol.NetworkInstanceID(m.Instance)), MinBond: m.MinBondGwei, MaxBid: m.MaxBidGwei, Validator: state.Address(m.Validator.Beneficiary), FixedReward: m.Economics.FixedRewardGwei, SlashGwei: m.Economics.SlashGwei, JailSeconds: m.Economics.JailSeconds}
 	s.Custody.RewardPoolGwei = m.RewardPoolGwei
 	pending := make(map[uint64]uint64)
 	if m.Migration != nil {
@@ -342,7 +342,7 @@ func (i *Image) restoreNativeTree(tree *state.Tree) error {
 		if r.Namespace <= uint16(state.SequencerRewardClaimable) {
 			continue
 		}
-		if r.Namespace == state.KeyRecordNamespace || r.Namespace == state.RequestRecordNamespace || r.Namespace == state.PaymentItemNamespace || r.Namespace == state.HeapNodeNamespace || r.Namespace == state.PendingKeyCountNamespace {
+		if r.Namespace == state.KeyRecordNamespace || r.Namespace == state.RequestRecordNamespace || r.Namespace == state.PaymentItemNamespace || r.Namespace == state.HeapNodeNamespace || r.Namespace == state.PendingKeyCountNamespace || r.Namespace == state.PendingKeySequencesNamespace {
 			if _, err := tree.PutLedgerValue(r.Namespace, r.Key, protocol.Hash(r.ValueRoot), r.Value); err != nil {
 				return err
 			}
@@ -758,11 +758,7 @@ func (i *Image) checkContracts(cfg *runtime.Config) error {
 		schema = protocol.InitialRequestSchema
 	}
 	hubLayout := execution.HubLayoutAt(stage)
-	fee, err := execution.KeyRevealFee(uint256.NewInt(m.DA.Price(i.anchor.BaseFee, i.anchor.BlobFee)))
-	if err != nil {
-		return err
-	}
-	feeWord := fee.Bytes32()
+	feeWord := common.LeftPadBytes(m.KeyRevealDAFeeWei.ToInt().Bytes(), 32)
 	if cfg.State.GetCodeHash(systemAddresses.L2DepositEscrow) != development.DepositEscrowCodeHash {
 		return errors.New("unapproved deposit escrow runtime")
 	}
@@ -780,7 +776,7 @@ func (i *Image) checkContracts(cfg *runtime.Config) error {
 		{systemAddresses.L2RequestHub, requestSchemaMethod, nil, schema[:]},
 		{systemAddresses.L2RequestHub, allocatedMethod, nil, number(consumed)},
 		{systemAddresses.L2RequestHub, exportedMethod, nil, number(consumed)},
-		{systemAddresses.L2DepositEscrow, keyRevealDAFeeMethod, nil, feeWord[:]},
+		{systemAddresses.L2RequestHub, keyRevealDAFeeMethod, nil, feeWord},
 		{systemAddresses.L2DepositEscrow, escrowLiabilityMethod, nil, number(0)},
 		{systemAddresses.L2Treasury, ownerMethod, nil, word(m.TreasuryOwner)},
 		{systemAddresses.L2DAFeeVault, availableBalanceMethod, nil, number(0)},

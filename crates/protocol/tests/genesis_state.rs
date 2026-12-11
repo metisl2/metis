@@ -75,21 +75,22 @@ fn verify_records(manifest: &str, commitments: &str, records: &str) {
         let value = bytes(&r["Value"]);
         let widths: &[usize] = match ns {
             1 | 2 => &[32, 32],
-            18 => &[32, 8, 8, 8, 8, 8, 8, 8, 8, 1, 1, 20, 20],
+            18 => &[32, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 1, 1, 20, 20],
             19 => &[8],
             20 => &[8, 8],
             3 => &[32, 20],
             4 => &[32, 20, 20, 1, 8],
             5 => &[8, 8, 1],
             6 => &[8, 8],
-            7 | 15 => &[8; 4],
+            7 => &[8; 4],
             8 => &[8; 3],
             10 | 13 | 14 | 17 | 27 => &[8],
             11 => &[8, 1, 1, 1],
             12 => &[20, 8],
-            16 => &[8; 5],
+            15 | 16 => &[8; 5],
             9 => &[],
             22 => &[2, 32],
+            28 => &[128],
             _ => panic!("unknown genesis namespace"),
         };
         let value_root = if ns == 9 {
@@ -107,6 +108,19 @@ fn verify_records(manifest: &str, commitments: &str, records: &str) {
         if ns == 27 {
             assert!(key.is_empty());
             assert_eq!(value, 0u64.to_le_bytes());
+        }
+        if ns == 28 {
+            assert!(key.is_empty());
+            assert_eq!(value, [0u8; 128]);
+        }
+        if ns == 15 {
+            assert_eq!(
+                value[32..],
+                manifest["Economics"]["KeyRevealTimeout"]
+                    .as_u64()
+                    .unwrap()
+                    .to_le_bytes()
+            );
         }
         let path = tagged(b"METIS_STATE_KEY", &[&network, &ns.to_le_bytes(), &key]);
         assert_eq!(path.as_slice(), bytes(&r["Path"]));
@@ -156,6 +170,7 @@ fn verify_records(manifest: &str, commitments: &str, records: &str) {
         assert!(namespaces.remove(&(22, id.to_vec())));
     }
     assert!(namespaces.remove(&(27, vec![])));
+    assert!(namespaces.remove(&(28, vec![])));
     if let Some(m) = manifest.get("Migration") {
         for claim in m["Claims"].as_array().unwrap() {
             let kind = claim["Kind"].as_u64().unwrap() as u16;

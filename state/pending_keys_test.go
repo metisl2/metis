@@ -24,13 +24,14 @@ var (
 func newKeyRequestState(t *testing.T) BidState {
 	t.Helper()
 	s := BidState{
-		ValidatorKey: protocol.KeyRecord{Algorithm: 1, KeyID: [32]byte{1}},
-		Tree:         *New(keyRequestNetwork),
+		KeyRevealTimeout: 256,
+		ValidatorKey:     protocol.KeyRecord{Algorithm: 1, KeyID: [32]byte{1}},
+		Tree:             *New(keyRequestNetwork),
 		Members: map[uint64]Member{
 			1: {Key: protocol.KeyRecord{Algorithm: 1, KeyID: [32]byte{2}}, Owner: Address(requestOwner), Permission: true},
 		},
 	}
-	if err := storeLedgerValue(&s.Tree, PendingKeyCountNamespace, nil, new(uint64)); err != nil {
+	if err := s.storePendingKeySequences(PendingKeySequences{}, 0); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.RestoreCommitments(); err != nil {
@@ -60,7 +61,7 @@ func cancelRequest(sequence, target uint64, caller common.Address, admin uint64)
 }
 
 func keyRequestContext(parent *BidState) RequestContext {
-	return RequestContext{Instance: keyRequestNetwork, Height: 1, Hub: protocol.RequestHubAddress(), Parent: parent,
+	return RequestContext{Instance: keyRequestNetwork, Height: parent.ConsumedSequence + 1, Hub: protocol.RequestHubAddress(), Parent: parent,
 		SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Profile)}
 }
 
@@ -120,7 +121,11 @@ func TestPendingKeyAdmissionAndRevealResolutions(t *testing.T) {
 	if seq, err := pending.PendingValidatorKey(); err != nil || seq != 7 {
 		t.Fatalf("beneficiary-only appointment displaced the pending request: %d, %v", seq, err)
 	}
-	want := []KeyRevealFeeResolution{{2, KeyRevealFeeRefund}, {3, KeyRevealFeeRefund}, {4, KeyRevealFeeRefund}, {5, KeyRevealFeeRefund}, {8, KeyRevealFeeRefund}, {9, KeyRevealFeeRefund}}
+	want := []KeyRevealFeeResolution{
+		{1, KeyRevealFeeAdmit}, {2, KeyRevealFeeReject}, {3, KeyRevealFeeReject},
+		{4, KeyRevealFeeReject}, {5, KeyRevealFeeReject}, {6, KeyRevealFeeAdmit},
+		{7, KeyRevealFeeAdmit}, {8, KeyRevealFeeReject}, {9, KeyRevealFeeReject},
+	}
 	if !slices.Equal(outcomes.KeyRevealFees, want) {
 		t.Fatalf("admission fee resolutions %+v, want %+v", outcomes.KeyRevealFees, want)
 	}
@@ -183,7 +188,7 @@ func TestPendingKeyCancellationPermissions(t *testing.T) {
 			assertKeyRequestStatus(t, &next, 1, Cancelled)
 			assertKeyRequestStatus(t, &next, 2, Accepted)
 			assertPendingKeyCount(t, &next, 0)
-			if !slices.Equal(resolution.KeyRevealFees, []KeyRevealFeeResolution{{1, KeyRevealFeeRefund}}) {
+			if !slices.Equal(resolution.KeyRevealFees, []KeyRevealFeeResolution{{1, KeyRevealFeeRefundTip}}) {
 				t.Fatalf("cancellation fee resolutions %+v", resolution.KeyRevealFees)
 			}
 			if tc.kind == protocol.CreateSequencer && (len(resolution.Deposits) != 1 || resolution.Deposits[0].Accepted) {
@@ -205,7 +210,7 @@ func TestPendingRotationOwnershipAndExit(t *testing.T) {
 	nominate := keyRequest(2, protocol.NominateOwner, 0)
 	nominate.Entity, nominate.Recipient = 1, nominee
 	pending, resolution := consumeKeyRequestBlock(t, initial, nil, keyRequest(1, protocol.SetSequencerKey, 3), nominate)
-	if len(resolution.KeyRevealFees) != 0 {
+	if !slices.Equal(resolution.KeyRevealFees, []KeyRevealFeeResolution{{1, KeyRevealFeeAdmit}}) {
 		t.Fatal("nomination cancelled pending rotation")
 	}
 	accept := keyRequest(3, protocol.AcceptOwner, 0)
@@ -214,7 +219,7 @@ func TestPendingRotationOwnershipAndExit(t *testing.T) {
 	assertKeyRequestStatus(t, &next, 1, Cancelled)
 	assertKeyRequestStatus(t, &next, 3, Accepted)
 	assertKeyRequestStatus(t, &next, 4, Rejected)
-	if next.Members[1].Owner != Address(nominee) || !slices.Equal(resolution.KeyRevealFees, []KeyRevealFeeResolution{{1, KeyRevealFeeRefund}, {4, KeyRevealFeeRefund}}) {
+	if next.Members[1].Owner != Address(nominee) || !slices.Equal(resolution.KeyRevealFees, []KeyRevealFeeResolution{{1, KeyRevealFeeRefundTip}, {4, KeyRevealFeeReject}}) {
 		t.Fatalf("handover state %+v, resolution %+v", next.Members[1], resolution)
 	}
 	nominateBack := keyRequest(5, protocol.NominateOwner, 0)
@@ -232,7 +237,7 @@ func TestPendingRotationOwnershipAndExit(t *testing.T) {
 	exit.Entity = 1
 	next, resolution = consumeKeyRequestBlock(t, pending, nil, exit)
 	assertKeyRequestStatus(t, &next, 1, Cancelled)
-	if !next.Members[1].Exiting || !slices.Equal(resolution.KeyRevealFees, []KeyRevealFeeResolution{{1, KeyRevealFeeRefund}}) {
+	if !next.Members[1].Exiting || !slices.Equal(resolution.KeyRevealFees, []KeyRevealFeeResolution{{1, KeyRevealFeeRefundTip}}) {
 		t.Fatalf("exit state %+v, resolution %+v", next.Members[1], resolution)
 	}
 	next, resolution = consumeKeyRequestBlock(t, pending, []protocol.KeyRevealCommitment{{Sequence: 1, Algorithm: 1, KeyID: [32]byte{3}}}, exit)
@@ -254,7 +259,7 @@ func TestDisciplineDoesNotCancelPendingRotation(t *testing.T) {
 	revoke := keyRequest(2, protocol.RevokeSequencer, 0)
 	revoke.Entity, revoke.Applicant = 1, requestAdmin
 	pending, resolution := consumeKeyRequestBlock(t, initial, nil, keyRequest(1, protocol.SetSequencerKey, 3), revoke)
-	if pending.Members[1].Permission || len(resolution.KeyRevealFees) != 0 {
+	if pending.Members[1].Permission || !slices.Equal(resolution.KeyRevealFees, []KeyRevealFeeResolution{{1, KeyRevealFeeAdmit}}) {
 		t.Fatal("revocation did not preserve the pending rotation")
 	}
 	for _, kind := range []protocol.CommitResult{protocol.NoReveal, protocol.InvalidPayload} {
@@ -288,8 +293,8 @@ func TestPendingKeyCapacityAndFeeResolutionLimit(t *testing.T) {
 		}
 		var resolution EndBlockResolution
 		pending, resolution = consumeKeyRequestBlock(t, pending, nil, requests[:]...)
-		if len(resolution.KeyRevealFees)+len(resolution.Deposits) != 0 {
-			t.Fatalf("premature resolution before capacity: %+v", resolution)
+		if len(resolution.KeyRevealFees) != len(requests) || len(resolution.Deposits) != 0 {
+			t.Fatalf("wrong admission actions before capacity: %+v", resolution)
 		}
 	}
 	assertPendingKeyCount(t, &pending, MaxPendingKeyRequests)
@@ -301,7 +306,7 @@ func TestPendingKeyCapacityAndFeeResolutionLimit(t *testing.T) {
 	assertKeyRequestStatus(t, &pending, cancelled, Cancelled)
 	assertKeyRequestStatus(t, &pending, replacement, PendingKey)
 	assertPendingKeyCount(t, &pending, MaxPendingKeyRequests)
-	if !slices.Equal(resolution.KeyRevealFees, []KeyRevealFeeResolution{{setback, KeyRevealFeeRefund}, {cancelled, KeyRevealFeeRefund}}) {
+	if !slices.Equal(resolution.KeyRevealFees, []KeyRevealFeeResolution{{setback, KeyRevealFeeReject}, {cancelled, KeyRevealFeeRefundTip}, {replacement, KeyRevealFeeAdmit}}) {
 		t.Fatalf("capacity/cancellation resolutions %+v", resolution)
 	}
 	if !slices.Equal(resolution.Deposits, []protocol.DepositResolution{{Request: makeCreation(setback)}, {Request: makeCreation(cancelled)}}) {
@@ -321,7 +326,7 @@ func TestPendingKeyCapacityAndFeeResolutionLimit(t *testing.T) {
 	}
 	for i := range requests {
 		requests[i] = makeCreation(pending.ConsumedSequence + uint64(i) + 1)
-		want = append(want, KeyRevealFeeResolution{requests[i].Sequence, KeyRevealFeeRefund})
+		want = append(want, KeyRevealFeeResolution{requests[i].Sequence, KeyRevealFeeReject})
 	}
 	next, resolution := consumeKeyRequestBlock(t, pending, reveals[:], requests[:]...)
 	if len(resolution.KeyRevealFees) != MaxKeyRevealFeeResolutions || !slices.Equal(resolution.KeyRevealFees, want) || len(resolution.Deposits) != MaxKeyRevealFeeResolutions {
@@ -364,6 +369,7 @@ func TestPendingKeyIndexWitnessAndSnapshot(t *testing.T) {
 	if replay.Tree.Root() != pending.Tree.Root() {
 		t.Fatal("authenticated index absence yielded a different successor")
 	}
+	pending, _ = consumeKeyRequestBlock(t, pending, nil, keyRequest(2, protocol.AppointValidator, 4))
 	for _, tc := range []struct {
 		name string
 		edit func(*Tree) error
@@ -377,6 +383,25 @@ func TestPendingKeyIndexWitnessAndSnapshot(t *testing.T) {
 			seq := uint64(1)
 			return storeLedgerValue(tree, PendingRotationBySequencerNamespace, indexKey(2), &seq)
 		}},
+		{"missing enumeration", func(tree *Tree) error {
+			tree.removeTyped(PendingKeySequencesNamespace, nil)
+			return nil
+		}},
+		{"omitted sequence", func(tree *Tree) error {
+			return storeLedgerValue(tree, PendingKeySequencesNamespace, nil, &PendingKeySequences{})
+		}},
+		{"duplicate sequence", func(tree *Tree) error {
+			return storeLedgerValue(tree, PendingKeySequencesNamespace, nil, &PendingKeySequences{1, 1})
+		}},
+		{"descending sequence", func(tree *Tree) error {
+			return storeLedgerValue(tree, PendingKeySequencesNamespace, nil, &PendingKeySequences{2, 1})
+		}},
+		{"mismatched deadline", func(tree *Tree) error {
+			record := readItem[PendingKeyRecord](tree, PendingKeyNamespace, 1)
+			record.ExpiresAtH--
+			return storeItem(tree, PendingKeyNamespace, 1, &record)
+		}},
+
 		{"wrong count", func(tree *Tree) error {
 			return storeLedgerValue(tree, PendingKeyCountNamespace, nil, new(uint64))
 		}},
@@ -398,5 +423,82 @@ func TestPendingKeyIndexWitnessAndSnapshot(t *testing.T) {
 				t.Fatalf("corrupt snapshot restored or changed live state: %v", err)
 			}
 		})
+	}
+}
+
+func TestPendingKeyDeadline(t *testing.T) {
+	initial := newKeyRequestState(t)
+	initial.KeyRevealTimeout = 3
+	ctx := keyRequestContext(&initial)
+	ctx.Height = 10
+	request := keyRequest(1, protocol.SetSequencerKey, 3)
+	pending := initial
+	outcomes, err := pending.consumeRequests(ctx, []protocol.HubRequest{request})
+	if err != nil || !slices.Equal(outcomes.KeyRevealFees, []KeyRevealFeeResolution{{1, KeyRevealFeeAdmit}}) {
+		t.Fatalf("backlogged request admission: %+v, %v", outcomes, err)
+	}
+	rec, _ := pending.Request(1)
+	if rec.PendingSinceH != 10 || rec.ExpiresAtH != 13 {
+		t.Fatalf("request deadline must use CL admission height: %+v", rec)
+	}
+	ctx.Parent = &pending
+	reveal := protocol.KeyRevealCommitment{Sequence: 1, Algorithm: 1, KeyID: request.KeyID}
+	for _, tc := range []struct {
+		height  uint64
+		expired bool
+	}{{12, false}, {13, true}, {14, true}} {
+		ctx.Height = tc.height
+		err := ctx.ApplyFinalizedKeyReveals([]protocol.KeyRevealCommitment{reveal}, nil)
+		var fault *KeyRevealFault
+		if tc.expired {
+			if !errors.As(err, &fault) || fault.Locator.Stage != protocol.KeyRevealFaultStatus {
+				t.Fatalf("height %d expected deadline fault, got %v", tc.height, err)
+			}
+		} else if err != nil {
+			t.Fatalf("last usable reveal height: %v", err)
+		}
+	}
+	// A forged deadline preimage cannot turn an unavailable opening into a fault.
+	bad := pending
+	item := readItem[PendingKeyRecord](&bad.Tree, PendingKeyNamespace, 1)
+	item.ExpiresAtH--
+	if err := storeItem(&bad.Tree, PendingKeyNamespace, 1, &item); err != nil {
+		t.Fatal(err)
+	}
+	ctx.Parent = &bad
+	if err := ctx.ApplyFinalizedKeyReveals([]protocol.KeyRevealCommitment{reveal}, nil); err == nil || errors.Is(err, ErrInvalidKeyReveal) {
+		t.Fatalf("inconsistent deadline was attributed to the candidate: %v", err)
+	}
+
+	overflow := initial
+	ctx = keyRequestContext(&initial)
+	ctx.Height = ^uint64(0) - 2
+	outcomes, err = overflow.consumeRequests(ctx, []protocol.HubRequest{request})
+	if err != nil || !slices.Equal(outcomes.KeyRevealFees, []KeyRevealFeeResolution{{1, KeyRevealFeeReject}}) {
+		t.Fatalf("overflowing admission did not refund: %+v, %v", outcomes, err)
+	}
+	assertKeyRequestStatus(t, &overflow, 1, Rejected)
+	assertPendingKeyCount(t, &overflow, 0)
+}
+
+func TestKeyRevealTimeoutParameter(t *testing.T) {
+	for _, tc := range []struct {
+		values   [5]uint64
+		accepted bool
+	}{
+		{[5]uint64{1}, true},
+		{[5]uint64{MaxKeyRevealTimeout}, true},
+		{[5]uint64{0}, false},
+		{[5]uint64{MaxKeyRevealTimeout + 1}, false},
+		{[5]uint64{1, 1}, false},
+	} {
+		s := BidState{KeyRevealTimeout: 8}
+		want := s.KeyRevealTimeout
+		if tc.accepted {
+			want = tc.values[0]
+		}
+		if s.parameters(4, tc.values) != tc.accepted || s.KeyRevealTimeout != want {
+			t.Fatalf("unexpected timeout transition for %v: %d", tc.values, s.KeyRevealTimeout)
+		}
 	}
 }

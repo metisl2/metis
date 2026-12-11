@@ -12,15 +12,18 @@ import (
 const (
 	HubConsumptionNamespace    uint16 = 14
 	MaxDurationSeconds                = math.MaxInt64
+	MaxKeyRevealTimeout               = math.MaxInt64
 	MaxPendingKeyRequests             = 16
-	MaxKeyRevealFeeResolutions        = protocol.MaxKeyRevealsPerCandidate + protocol.MaxRequestPrefix
+	MaxKeyRevealFeeResolutions        = MaxPendingKeyRequests + protocol.MaxRequestPrefix
 )
 
 type KeyRevealFeeAction uint8
 
 const (
-	KeyRevealFeeSettle KeyRevealFeeAction = 1
-	KeyRevealFeeRefund KeyRevealFeeAction = 2
+	KeyRevealFeeAdmit KeyRevealFeeAction = iota + 1
+	KeyRevealFeeSettle
+	KeyRevealFeeReject
+	KeyRevealFeeRefundTip
 )
 
 type KeyRevealFeeResolution struct {
@@ -60,6 +63,9 @@ func (s *BidState) consumeRequests(c RequestContext, requests []protocol.HubRequ
 	}
 	var handedOver [protocol.MaxSequencers + 1]bool
 	var outcomes EndBlockResolution
+	if err := s.expirePendingKeys(c.Height, &outcomes); err != nil {
+		return EndBlockResolution{}, err
+	}
 	if err := s.activatePendingKeys(c, &outcomes); err != nil {
 		return EndBlockResolution{}, err
 	}
@@ -72,6 +78,9 @@ func (s *BidState) consumeRequests(c RequestContext, requests []protocol.HubRequ
 		if accepted && r.Kind == protocol.AcceptOwner {
 			handedOver[r.Entity] = true
 		}
+	}
+	if len(outcomes.KeyRevealFees) > MaxKeyRevealFeeResolutions {
+		return EndBlockResolution{}, errors.New("too many key reveal fee resolutions")
 	}
 	if len(requests)+len(c.reveals) > 0 {
 		if err := s.commitConfig(); err != nil {
@@ -158,8 +167,8 @@ func (c *RequestContext) authenticateKeyReveal(v protocol.KeyRevealCommitment, s
 	if v.Sequence > c.Parent.ConsumedSequence {
 		return fault(protocol.KeyRevealFaultCursor, errNotPending)
 	}
-	r, err := c.Parent.PendingKeyRequest(v.Sequence)
-	if errors.Is(err, errNotPending) {
+	r, err := c.Parent.PendingKeyRequestAt(v.Sequence, c.Height)
+	if errors.Is(err, errNotPending) || errors.Is(err, errKeyRevealExpired) {
 		return fault(protocol.KeyRevealFaultStatus, err)
 	}
 	if err != nil {
@@ -249,8 +258,12 @@ func (s *BidState) consumeRequest(c RequestContext, r protocol.HubRequest, trans
 		rec.recordOutcome(c, accepted)
 	}
 	switch {
-	case r.KeyRequest() && rec.Status != PendingKey:
-		outcomes.resolveKey(r, KeyRevealFeeRefund, false)
+	case r.KeyRequest():
+		if rec.Status == PendingKey {
+			outcomes.resolveKey(r, KeyRevealFeeAdmit, false)
+		} else {
+			outcomes.resolveKey(r, KeyRevealFeeReject, false)
+		}
 	case r.Kind == protocol.FundRewards || r.Kind == protocol.TopUp:
 		outcomes.Deposits = append(outcomes.Deposits, protocol.DepositResolution{Request: r, Accepted: accepted})
 	case accepted && (r.Kind == protocol.Exit || r.Kind == protocol.AcceptOwner):
@@ -439,6 +452,11 @@ func (s *BidState) parameters(family uint64, v [5]uint64) bool {
 			return false
 		}
 		s.FixedReward, s.JailSeconds, s.Delay = v[0], v[1], v[2]
+	case 4:
+		if v[0] == 0 || v[0] > MaxKeyRevealTimeout || v[1]|v[2]|v[3]|v[4] != 0 {
+			return false
+		}
+		s.KeyRevealTimeout = v[0]
 	default:
 		return false
 	}

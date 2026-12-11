@@ -92,7 +92,7 @@ func (n *Node) AdmitKeyRevealSidecar(v protocol.KeyRevealSidecar) (bool, error) 
 		return false, err
 	}
 	ref := v.Reveal
-	r, err := n.native.PendingKeyRequest(ref.Sequence)
+	r, err := n.native.PendingKeyRequestAt(ref.Sequence, n.head.H+1)
 	if err != nil {
 		return false, err
 	}
@@ -139,7 +139,7 @@ func (n *Node) WantsKeyReveal(ref protocol.KeyRevealCommitment) bool {
 	if _, exists := n.runtime.keyReveals[ref]; exists {
 		return false
 	}
-	r, err := n.native.PendingKeyRequest(ref.Sequence)
+	r, err := n.native.PendingKeyRequestAt(ref.Sequence, n.head.H+1)
 	return err == nil && r.KeyID == ref.KeyID && n.round().SignaturePolicy().Allows(ref.Algorithm) && n.runtime.keyRevealCounts[ref.Sequence] < maxQueuedSidecarsPerRequest
 }
 
@@ -222,7 +222,7 @@ func (n *Node) preferredKeyReveals() []protocol.KeyRevealSidecar {
 		if err != nil {
 			return nil
 		}
-		if fee.Status == execution.KeyRevealFeePending {
+		if fee.Status == execution.KeyRevealFeePendingReveal {
 			available = append(available, paidReveal{ref, fee})
 		}
 	}
@@ -259,7 +259,7 @@ func (n *Node) pruneKeyReveals() error {
 			if err != nil {
 				return err
 			}
-			keep = pending.KeyID == ref.KeyID
+			keep = pending.KeyID == ref.KeyID && n.head.H < record.ExpiresAtH-1
 		}
 		if !keep {
 			delete(n.runtime.keyReveals, ref)

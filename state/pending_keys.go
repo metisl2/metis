@@ -3,11 +3,21 @@ package state
 import (
 	"errors"
 	"math"
+	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/protocol"
 )
+
+type PendingKeyRecord struct {
+	Request                   [protocol.HubItemBytes]byte
+	PendingSinceH, ExpiresAtH uint64
+}
+
+type PendingKeySequences [MaxPendingKeyRequests]uint64
+
+var errKeyRevealExpired = errors.New("pending key request expired")
 
 // PendingCreationByApplicant, PendingRotationBySequencer and PendingValidatorKey
 // return zero for an authenticated absence.
@@ -32,6 +42,39 @@ func (s *BidState) PendingKeyCount() (uint64, error) {
 		return 0, errors.New("invalid pending key count")
 	}
 	return count, nil
+}
+
+func (s *BidState) pendingKeySequences() (PendingKeySequences, uint64, error) {
+	count, err := s.PendingKeyCount()
+	if err != nil {
+		return PendingKeySequences{}, 0, err
+	}
+	sequences, exists := readLedgerValue[PendingKeySequences](&s.Tree, PendingKeySequencesNamespace, nil)
+	if err := s.Tree.Err(); err != nil {
+		return sequences, 0, err
+	}
+	if !exists {
+		return sequences, 0, errors.New("missing pending key sequences")
+	}
+	var previous uint64
+	for i, seq := range sequences {
+		if uint64(i) < count {
+			if seq <= previous || seq > s.ConsumedSequence {
+				return sequences, 0, errors.New("invalid pending key sequence order")
+			}
+		} else if seq != 0 {
+			return sequences, 0, errors.New("invalid pending key sequence padding")
+		}
+		previous = seq
+	}
+	return sequences, count, nil
+}
+
+func (s *BidState) storePendingKeySequences(sequences PendingKeySequences, count uint64) error {
+	if err := storeLedgerValue(&s.Tree, PendingKeyCountNamespace, nil, &count); err != nil {
+		return err
+	}
+	return storeLedgerValue(&s.Tree, PendingKeySequencesNamespace, nil, &sequences)
 }
 
 func (s *BidState) pendingKeyIndex(namespace uint16, key []byte) (uint64, error) {
@@ -90,53 +133,125 @@ func (s *BidState) stageKeyRequest(c RequestContext, r protocol.HubRequest, rec 
 	if err != nil || sequence != 0 {
 		return err
 	}
-	count, err := s.PendingKeyCount()
+	sequences, count, err := s.pendingKeySequences()
 	if err != nil || count == MaxPendingKeyRequests {
 		return err
+	}
+	timeout := c.Parent.KeyRevealTimeout
+	if timeout == 0 || timeout > MaxKeyRevealTimeout {
+		return errors.New("invalid frozen key reveal timeout")
+	}
+	if c.Height > math.MaxUint64-timeout {
+		return nil
 	}
 	encoded, err := r.Encode()
 	if err != nil {
 		return err
 	}
-	if err = storeItem(&s.Tree, PendingKeyNamespace, r.Sequence, &encoded); err != nil {
+	record := PendingKeyRecord{encoded, c.Height, c.Height + timeout}
+	if err = storeItem(&s.Tree, PendingKeyNamespace, r.Sequence, &record); err != nil {
 		return err
 	}
 	if err = storeLedgerValue(&s.Tree, namespace, key, &r.Sequence); err != nil {
 		return err
 	}
-	count++
-	rec.Status = PendingKey
-	return storeLedgerValue(&s.Tree, PendingKeyCountNamespace, nil, &count)
+	sequences[count] = r.Sequence
+	rec.Status, rec.PendingSinceH, rec.ExpiresAtH = PendingKey, record.PendingSinceH, record.ExpiresAtH
+	return s.storePendingKeySequences(sequences, count+1)
 }
 
 func (s *BidState) PendingKeyRequest(sequence uint64) (protocol.HubRequest, error) {
-	rec, ok := s.Request(sequence)
-	if err := s.Tree.Err(); err != nil {
-		return protocol.HubRequest{}, err
+	r, _, err := s.loadPendingKey(sequence)
+	return r, err
+}
+
+// PendingKeyRequestAt authenticates the parent request before classifying its deadline.
+func (s *BidState) PendingKeyRequestAt(sequence, height uint64) (protocol.HubRequest, error) {
+	r, rec, err := s.loadPendingKey(sequence)
+	if err != nil {
+		return r, err
 	}
-	if !ok {
-		return protocol.HubRequest{}, errNotPending
-	}
-	if rec.Sequence != sequence || rec.Status < Rejected || rec.Status > Cancelled {
-		return protocol.HubRequest{}, errors.New("inconsistent request record")
-	}
-	if rec.Status != PendingKey {
-		return protocol.HubRequest{}, errNotPending
-	}
-	encoded := readItem[[protocol.HubItemBytes]byte](&s.Tree, PendingKeyNamespace, sequence)
-	if err := s.Tree.Err(); err != nil {
-		return protocol.HubRequest{}, err
-	}
-	r, err := protocol.DecodeStoredRequest(encoded)
+	sequences, count, err := s.pendingKeySequences()
 	if err != nil {
 		return protocol.HubRequest{}, err
 	}
-	if !r.KeyRequest() || r.Sequence != sequence || r.Kind != rec.Kind ||
-		r.Instance != s.Tree.network || r.KeyID == ([32]byte{}) || r.Entity != rec.Entity || r.GweiAmount != rec.Amount ||
-		Address(r.Applicant) != rec.Applicant || Address(r.Recipient) != rec.Recipient {
-		return protocol.HubRequest{}, errors.New("inconsistent pending key request")
+	if _, found := slices.BinarySearch(sequences[:count], sequence); !found {
+		return protocol.HubRequest{}, errors.New("inconsistent pending key enumeration")
+	}
+	if height <= rec.PendingSinceH {
+		return protocol.HubRequest{}, errors.New("pending key admission is not before candidate")
+	}
+	if height >= rec.ExpiresAtH {
+		return protocol.HubRequest{}, errKeyRevealExpired
 	}
 	return r, nil
+}
+
+func (s *BidState) loadPendingKey(sequence uint64) (protocol.HubRequest, RequestRecord, error) {
+	rec, ok := s.Request(sequence)
+	var zero protocol.HubRequest
+	if err := s.Tree.Err(); err != nil {
+		return zero, rec, err
+	}
+	if !ok || rec.Sequence != sequence || rec.Status < Rejected || rec.Status > Expired {
+		return zero, rec, errors.New("inconsistent request record")
+	}
+	if rec.Status != PendingKey {
+		return zero, rec, errNotPending
+	}
+	pending := readItem[PendingKeyRecord](&s.Tree, PendingKeyNamespace, sequence)
+	if err := s.Tree.Err(); err != nil {
+		return zero, rec, err
+	}
+	r, err := protocol.DecodeStoredRequest(pending.Request)
+	if err != nil {
+		return zero, rec, err
+	}
+	if !r.KeyRequest() || r.Sequence != sequence || r.Kind != rec.Kind ||
+		r.Instance != s.Tree.network || r.KeyID == ([32]byte{}) || r.Entity != rec.Entity || r.GweiAmount != rec.Amount ||
+		Address(r.Applicant) != rec.Applicant || Address(r.Recipient) != rec.Recipient ||
+		rec.PendingSinceH != pending.PendingSinceH || rec.ExpiresAtH != pending.ExpiresAtH ||
+		rec.PendingSinceH < r.EnqueuedHeight || !rec.hasKeyDeadline() {
+		return zero, rec, errors.New("inconsistent pending key request")
+	}
+	namespace, key := pendingKeyIndex(r)
+	index, err := s.pendingKeyIndex(namespace, key)
+	if err != nil {
+		return zero, rec, err
+	}
+	if index != sequence {
+		return zero, rec, errors.New("inconsistent pending key reverse index")
+	}
+	return r, rec, nil
+}
+
+func (r RequestRecord) hasKeyDeadline() bool {
+	return r.PendingSinceH > 0 && r.ExpiresAtH > r.PendingSinceH &&
+		r.ExpiresAtH-r.PendingSinceH <= MaxKeyRevealTimeout
+}
+
+func (s *BidState) expirePendingKeys(height uint64, outcomes *EndBlockResolution) error {
+	sequences, count, err := s.pendingKeySequences()
+	if err != nil {
+		return err
+	}
+	for _, seq := range sequences[:count] {
+		r, rec, err := s.loadPendingKey(seq)
+		if err != nil {
+			return err
+		}
+		if rec.PendingSinceH >= height {
+			return errors.New("inconsistent parent pending key lifecycle")
+		}
+		if height >= rec.ExpiresAtH {
+			rec.Status = Expired
+			if err := s.finishPendingKey(r, &rec); err != nil {
+				return err
+			}
+			outcomes.resolveKey(r, KeyRevealFeeRefundTip, false)
+		}
+	}
+	return nil
 }
 
 func (s *BidState) finishPendingKey(r protocol.HubRequest, terminal *RequestRecord) error {
@@ -145,11 +260,12 @@ func (s *BidState) finishPendingKey(r protocol.HubRequest, terminal *RequestReco
 	if err != nil {
 		return err
 	}
-	count, err := s.PendingKeyCount()
+	sequences, count, err := s.pendingKeySequences()
 	if err != nil {
 		return err
 	}
-	if sequence != r.Sequence || count == 0 {
+	position, found := slices.BinarySearch(sequences[:count], r.Sequence)
+	if sequence != r.Sequence || !found {
 		return errors.New("inconsistent pending key index")
 	}
 	s.Tree.removeTyped(PendingKeyNamespace, indexKey(r.Sequence))
@@ -157,8 +273,9 @@ func (s *BidState) finishPendingKey(r protocol.HubRequest, terminal *RequestReco
 	if err := s.Tree.Err(); err != nil {
 		return err
 	}
-	count--
-	if err := storeLedgerValue(&s.Tree, PendingKeyCountNamespace, nil, &count); err != nil {
+	copy(sequences[position:], sequences[position+1:count])
+	sequences[count-1] = 0
+	if err := s.storePendingKeySequences(sequences, count-1); err != nil {
 		return err
 	}
 	return storeItem(&s.Tree, RequestRecordNamespace, r.Sequence, terminal)
@@ -173,7 +290,7 @@ func (s *BidState) cancelPendingKey(r protocol.HubRequest, outcomes *EndBlockRes
 	if err := s.finishPendingKey(r, &rec); err != nil {
 		return err
 	}
-	outcomes.resolveKey(r, KeyRevealFeeRefund, false)
+	outcomes.resolveKey(r, KeyRevealFeeRefundTip, false)
 	return nil
 }
 
@@ -208,7 +325,7 @@ func (s *BidState) cancelKeyRequest(cancel protocol.HubRequest, outcomes *EndBlo
 
 func (o *EndBlockResolution) resolveKey(r protocol.HubRequest, action KeyRevealFeeAction, accepted bool) {
 	o.KeyRevealFees = append(o.KeyRevealFees, KeyRevealFeeResolution{Sequence: r.Sequence, Action: action})
-	if r.Kind == protocol.CreateSequencer {
+	if r.Kind == protocol.CreateSequencer && action != KeyRevealFeeAdmit {
 		o.Deposits = append(o.Deposits, protocol.DepositResolution{Request: r, Accepted: accepted})
 	}
 }

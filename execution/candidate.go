@@ -418,10 +418,15 @@ func BeginNormal(ctx context.Context, chain core.ChainContext, parent, h *types.
 	if _, err := candidate.applyOrigin(evm, frozen); err != nil {
 		return nil, err
 	}
-	if err := candidate.syncKeyRevealFee(evm, frozen); err != nil {
-		return nil, err
+	// Authenticate the fixed runtime independently of whether this block resolves a fee.
+	rules := evm.GetRules()
+	db.SetTxContext(common.Hash{}, 0, 0)
+	db.Prepare(rules, params.SystemAddress, h.Coinbase, &frozen.Escrow, nil, nil)
+	if db.GetCodeHash(frozen.Escrow) != frozen.EscrowCodeHash {
+		return nil, errors.New("unapproved deposit escrow runtime")
 	}
-	return candidate, nil
+	candidate.Accesses.Merge(db.Finalise(rules))
+	return candidate, db.Error()
 }
 
 func beforeOrigin(ctx context.Context, chain core.ChainContext, parent, h *types.Header, db *state.StateDB, evm *vm.EVM, frozen NormalContext) (*Candidate, error) {

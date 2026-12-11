@@ -81,7 +81,7 @@ func TestArchivedWitnessRPC(t *testing.T) {
 		t.Run(sample.name, func(t *testing.T) {
 			dir := filepath.Join("../spec/testvectors", sample.name)
 			archivePath := filepath.Join(dir, "history.tar.gz")
-			if path := os.Getenv("METIS_WITNESS_FIXTURE_ARCHIVE"); path != "" && sample.name == "full-block-interval" {
+			if path := os.Getenv("METIS_WITNESS_FIXTURE_ARCHIVE"); path != "" {
 				archivePath = path
 			}
 			n, archive := openIntervalArchive(t, archivePath)

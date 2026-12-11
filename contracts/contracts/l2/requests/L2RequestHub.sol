@@ -10,9 +10,10 @@ import {Request, RequestKind} from "./Request.sol";
 import {BusinessOwner} from "../../shared/access/BusinessOwner.sol";
 
 interface IRequestEscrow {
-    function keyRevealDAFee() external view returns (uint256);
     function lockDeposit(uint64 sequence, address payer, address refund, uint64 amountGwei) external payable;
-    function lockKeyRevealFee(uint64 sequence, address payer, address refund, uint256 tip) external payable;
+    function lockKeyRevealFee(uint64 sequence, address payer, address refund, uint256 daFee, uint256 tip)
+        external
+        payable;
 }
 
 /// @notice Queues execution-layer requests for ordered processing by consensus.
@@ -48,10 +49,14 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
     /// @notice Changes the unused creation authorization of an applicant.
     event SequencerCreationAuthorizationChanged(address indexed applicant, bool authorized);
 
+    event KeyRevealDAFeeUpdated(uint256 oldFee, uint256 newFee);
+
     /// @notice Bind the Hub owner and network and record the runtime release and queue layout.
     /// @param admin Initial Hub owner.
     /// @param network Network instance written into requests.
-    constructor(address admin, bytes32 network) BusinessOwner(admin) {
+    /// @param initialKeyRevealDAFee Initial fixed KeyReveal DA fee in Wei.
+    constructor(address admin, bytes32 network, uint256 initialKeyRevealDAFee) BusinessOwner(admin) {
+        keyRevealDAFee = initialKeyRevealDAFee;
         instance = network;
         appliedRelease = release();
         layoutID = keccak256("METIS_HUB_LAYOUT_KEY_REVEAL");
@@ -85,6 +90,16 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
     bytes32 public layoutID;
     /// @notice Whether an applicant has an unused one-time creation authorization.
     mapping(address applicant => bool) public creationAuthorized;
+
+    /// @notice The fixed KeyReveal DA fee in Wei charged when a request is submitted.
+    uint256 public keyRevealDAFee;
+
+    /// @notice Set the KeyReveal DA fee for subsequent submissions.
+    function setKeyRevealDAFee(uint256 newFee) external onlyOwner {
+        uint256 oldFee = keyRevealDAFee;
+        keyRevealDAFee = newFee;
+        emit KeyRevealDAFeeUpdated(oldFee, newFee);
+    }
 
     /// @notice Authorize an applicant to enqueue one funded creation request.
     /// @param applicant Intended caller of the creation entry point.
@@ -198,7 +213,7 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
         Request memory r = prepare(RequestKind.AppointValidator, 0, msg.sender, beneficiary, 0);
         r.keyID = keyID;
         sequence = enqueue(r);
-        ESCROW.lockKeyRevealFee{value: msg.value}(sequence, msg.sender, msg.sender, tip);
+        ESCROW.lockKeyRevealFee{value: msg.value}(sequence, msg.sender, msg.sender, keyRevealDAFee, tip);
     }
 
     /// @notice Consume a creation authorization and lock the bond and KeyReveal fee separately.
@@ -219,7 +234,7 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
         require(keyID != bytes32(0), ZeroKeyID());
         require(bondGwei > 0, ZeroBondAmount());
         uint256 bondWei = uint256(bondGwei) * 1 gwei;
-        uint256 daFee = ESCROW.keyRevealDAFee();
+        uint256 daFee = keyRevealDAFee;
         require(msg.value >= bondWei, InsufficientBondPayment(msg.value, bondWei));
         uint256 feeWei = msg.value - bondWei;
         require(feeWei >= daFee && feeWei - daFee == tip, InvalidCreationFeePayment(feeWei, daFee, tip));
@@ -235,7 +250,7 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
         // forge-lint: disable-next-line(arbitrary-send-eth)
         ESCROW.lockDeposit{value: bondWei}(sequence, msg.sender, refund, bondGwei);
         // forge-lint: disable-next-line(arbitrary-send-eth)
-        ESCROW.lockKeyRevealFee{value: feeWei}(sequence, msg.sender, refund, tip);
+        ESCROW.lockKeyRevealFee{value: feeWei}(sequence, msg.sender, refund, daFee, tip);
     }
 
     /// @notice Request an operator key change for the sequencer, binding the caller and commitment.
@@ -250,7 +265,7 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
         sequence = enqueue(r);
         // Forward only the caller's payment to the fixed Escrow.
         // forge-lint: disable-next-line(arbitrary-send-eth)
-        ESCROW.lockKeyRevealFee{value: msg.value}(sequence, msg.sender, msg.sender, tip);
+        ESCROW.lockKeyRevealFee{value: msg.value}(sequence, msg.sender, msg.sender, keyRevealDAFee, tip);
     }
 
     /// @notice Request cancellation of an earlier key request. Consensus checks the caller against the pending request.

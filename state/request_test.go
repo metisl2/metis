@@ -11,8 +11,8 @@ import (
 
 func TestKeyRevealPolicyClassification(t *testing.T) {
 	network := protocol.NetworkInstanceID{1}
-	state := BidState{Tree: *New(network)}
-	if err := storeLedgerValue(&state.Tree, PendingKeyCountNamespace, nil, new(uint64)); err != nil {
+	state := BidState{Tree: *New(network), KeyRevealTimeout: 256}
+	if err := state.storePendingKeySequences(PendingKeySequences{}, 0); err != nil {
 		t.Fatal(err)
 	}
 	reveal := protocol.KeyRevealCommitment{Sequence: 1, Algorithm: 2, KeyID: protocol.ConsensusKeyID(network, 2, []byte{3})}
@@ -22,6 +22,7 @@ func TestKeyRevealPolicyClassification(t *testing.T) {
 	if _, err := state.consumeRequest(ctx, request, false, new(EndBlockResolution)); err != nil {
 		t.Fatal(err)
 	}
+	ctx.Height = 2
 	if err := ctx.AuthenticateKeyRevealCommitments([]protocol.KeyRevealCommitment{reveal}, nil); !errors.Is(err, ErrInvalidKeyReveal) || !errors.Is(err, protocol.ErrUnsupportedSignatureAlgorithm) {
 		t.Fatalf("pending request for an unapproved algorithm: %v", err)
 	}

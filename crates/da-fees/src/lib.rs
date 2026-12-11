@@ -4,12 +4,6 @@ use alloy_eips::eip2718::Decodable2718;
 use alloy_primitives::{Address, B256, U256};
 use anyhow::Result;
 
-pub const KEY_REVEAL_DA_GAS: u64 = 2176;
-
-pub fn key_reveal_fee(price: U256) -> Option<U256> {
-    price.checked_mul(U256::from(KEY_REVEAL_DA_GAS))
-}
-
 pub fn meter(raw: &[u8]) -> Result<u64> {
     meter_envelope(&TxEnvelope::decode_2718_exact(raw)?)
 }
@@ -60,14 +54,6 @@ mod tests {
     use alloy_primitives::{Signature, hex};
     use serde_json::Value;
 
-    #[test]
-    fn key_reveal_fee_uses_wei_and_rejects_overflow() {
-        assert_eq!(key_reveal_fee(U256::ZERO), Some(U256::ZERO));
-        assert_eq!(key_reveal_fee(U256::from(3)), Some(U256::from(6528)));
-        let limit = U256::MAX / U256::from(2176);
-        assert!(key_reveal_fee(limit).is_some());
-        assert!(key_reveal_fee(limit + U256::from(1)).is_none());
-    }
     #[test]
     fn fee_vectors() {
         let vectors: Value =

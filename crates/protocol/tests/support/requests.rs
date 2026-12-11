@@ -67,6 +67,8 @@ struct Disposition {
     accepted_h: u64,
     accepted_time: u64,
     position: u64,
+    pending_since_h: u64,
+    expires_at_h: u64,
     kind: u8,
     status: u8,
     caller: Address,
@@ -84,6 +86,8 @@ impl Disposition {
             self.accepted_h.tree_hash_root().0,
             self.accepted_time.tree_hash_root().0,
             self.position.tree_hash_root().0,
+            self.pending_since_h.tree_hash_root().0,
+            self.expires_at_h.tree_hash_root().0,
             self.kind.tree_hash_root().0,
             self.status.tree_hash_root().0,
             fixed(&self.caller),
@@ -99,6 +103,7 @@ struct RequestBatch<'a> {
     frozen: &'a [Entity],
     min: u64,
     delay: u64,
+    timeout: u64,
     handed_over: Vec<bool>,
 }
 
@@ -122,6 +127,7 @@ struct Model {
     reward: u64,
     jail: u64,
     delay: u64,
+    timeout: u64,
     da: [u64; 5],
 }
 impl Model {
@@ -162,6 +168,7 @@ impl Model {
             reward: e["FixedRewardGwei"].as_u64().unwrap(),
             jail: e["JailSeconds"].as_u64().unwrap(),
             delay: e["WithdrawalDelaySeconds"].as_u64().unwrap(),
+            timeout: e["KeyRevealTimeout"].as_u64().unwrap(),
             da: [
                 "BlobWeight",
                 "ExecutionWeight",
@@ -179,7 +186,16 @@ impl Model {
             tree.put(22, id, container(&[algorithm.tree_hash_root().0, *id]));
         }
         for (seq, request) in &self.pending {
-            tree.put(23, &seq.to_le_bytes(), fixed(&request.abi_encode()));
+            let disposition = &self.records[*seq as usize - 1];
+            tree.put(
+                23,
+                &seq.to_le_bytes(),
+                container(&[
+                    fixed(&request.abi_encode()),
+                    disposition.pending_since_h.tree_hash_root().0,
+                    disposition.expires_at_h.tree_hash_root().0,
+                ]),
+            );
             match request.kind {
                 7 => tree.put(26, &[], fields(&[*seq])),
                 8 => tree.put(24, request.applicant.as_slice(), fields(&[*seq])),
@@ -188,6 +204,9 @@ impl Model {
             }
         }
         tree.put(27, &[], fields(&[self.pending.len() as u64]));
+        let mut enumeration = Vec::from_iter(self.pending.keys().flat_map(|seq| seq.to_le_bytes()));
+        enumeration.resize(8 * MAX_PENDING_KEY_REQUESTS, 0);
+        tree.put(28, &[], fixed(&enumeration));
         tree.put(
             3,
             &[],
@@ -211,7 +230,7 @@ impl Model {
         tree.put(
             15,
             &[],
-            fields(&[self.slash, self.reward, self.jail, self.delay]),
+            fields(&[self.slash, self.reward, self.jail, self.delay, self.timeout]),
         );
         tree.put(16, &[], fields(&self.da));
         for (i, m) in self.entities.iter().enumerate() {
@@ -464,6 +483,10 @@ impl Model {
                         self.delay = v[2];
                         d.status = 2
                     }
+                    4 if v[0] > 0 && i64::try_from(v[0]).is_ok() && v[1..] == [0; 4] => {
+                        self.timeout = v[0];
+                        d.status = 2;
+                    }
                     _ => {}
                 }
             }
@@ -494,8 +517,11 @@ impl Model {
                             && !key_occupied
                             && !busy
                             && self.pending.len() < MAX_PENDING_KEY_REQUESTS
+                            && let Some(expires_at_h) = r.header.height.checked_add(batch.timeout)
                         {
                             d.status = 5;
+                            d.pending_since_h = r.header.height;
+                            d.expires_at_h = expires_at_h;
                             self.pending.insert(x.sequence, x.clone());
                         }
                     }
@@ -649,7 +675,14 @@ impl Model {
             if d.status == 2 {
                 self.activated.insert(x.keyId.0, v.reveal.algorithm);
             }
-            self.records[x.sequence as usize - 1] = d;
+            let previous = &mut self.records[x.sequence as usize - 1];
+            assert!(
+                previous.pending_since_h < r.header.height
+                    && r.header.height < previous.expires_at_h
+            );
+            d.pending_since_h = previous.pending_since_h;
+            d.expires_at_h = previous.expires_at_h;
+            *previous = d;
         } else {
             self.records.push(d);
         }
@@ -1001,6 +1034,8 @@ fn request_histories() {
         ("TestRejectedKeyRevealReplay.json.gz", 3),
         ("TestKeyRevealAutomaticCancellation.json.gz", 5),
         ("TestKeyRevealPendingCapacity.json.gz", 3),
+        ("TestKeyRevealExpiry.json.gz", 6),
+        ("TestMaximumKeyRevealExpiryWork.json.gz", 3),
         ("TestKeyRevealFeeLifecycle.json.gz", 3),
         ("TestKeyRevealEscrowCoinbase.json.gz", 3),
         ("TestMaximumKeyRevealFeeWork.json.gz", 2),
@@ -1278,8 +1313,18 @@ fn request_histories() {
                         frozen: &frozen,
                         min,
                         delay,
+                        timeout: model.timeout,
                         handed_over: vec![false; frozen.len()],
                     };
+                    model.pending.retain(|seq, _| {
+                        let record = &mut model.records[*seq as usize - 1];
+                        if h >= record.expires_at_h {
+                            record.status = 7;
+                            false
+                        } else {
+                            true
+                        }
+                    });
                     let key_input = Input::from_ssz_bytes(&r.original_input).unwrap();
                     let reveals = &r.key_reveal_witnesses;
                     assert!(
@@ -1961,6 +2006,29 @@ fn request_histories() {
                     assert_eq!(model.records.len(), 16);
                     assert!(model.records.iter().all(|record| record.status == 2));
                     assert!(model.pending.is_empty());
+                }
+                ("TestKeyRevealExpiry.json.gz", 2..=6) => {
+                    let rotation = &model.records[1];
+                    assert_eq!((rotation.pending_since_h, rotation.expires_at_h), (1, 257));
+                    assert_eq!(rotation.status, if h < 5 { 5 } else { 2 });
+                    let creation = &model.records[3];
+                    assert_eq!((creation.pending_since_h, creation.expires_at_h), (2, 4));
+                    assert_eq!(creation.status, if h < 5 { 5 } else { 7 });
+                    if h >= 5 {
+                        assert_eq!(model.records[4].status, 1);
+                        assert_eq!(model.records[5].status, 6);
+                        assert_eq!(model.records[6].status, 2);
+                        assert!(model.pending.is_empty());
+                    }
+                }
+                ("TestMaximumKeyRevealExpiryWork.json.gz", 3) => {
+                    assert!(model.records[1..17].iter().all(|record| record.status == 7));
+                    assert!(
+                        model.records[17..33]
+                            .iter()
+                            .all(|record| record.status == 5)
+                    );
+                    assert_eq!(model.pending.len(), MAX_PENDING_KEY_REQUESTS);
                 }
                 ("TestKeyRevealPendingCapacity.json.gz", _) => {
                     let expected = match h {

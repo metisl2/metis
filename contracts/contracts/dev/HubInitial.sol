@@ -10,7 +10,10 @@ contract HubInitial is L2RequestHub {
     /// @notice Deploy the initial development Hub release.
     /// @param admin Initial Hub owner.
     /// @param network Network instance bound into requests.
-    constructor(address admin, bytes32 network) L2RequestHub(admin, network) {
+    /// @param initialKeyRevealDAFee Initial fixed KeyReveal DA fee in Wei.
+    constructor(address admin, bytes32 network, uint256 initialKeyRevealDAFee)
+        L2RequestHub(admin, network, initialKeyRevealDAFee)
+    {
         layoutID = keccak256("METIS_HUB_LAYOUT_BYTES_QUEUE");
     }
 

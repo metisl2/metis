@@ -22,8 +22,10 @@ pub struct Effects {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum KeyRevealFeeAction {
-    Settle = 1,
-    Refund = 2,
+    Admit = 1,
+    Settle = 2,
+    Reject = 3,
+    RefundTip = 4,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +41,7 @@ struct EndBlockResolution {
 }
 
 type Root = [u8; 32];
+const MAX_KEY_REVEAL_TIMEOUT: u64 = i64::MAX as u64;
 #[derive(Clone, Default, RlpDecodable, TreeHash)]
 struct Discipline {
     jail_until: u64,
@@ -103,6 +106,7 @@ struct Config {
     ledger: Ledger,
     validator: crate::KeyRecord,
     delay: u64,
+    key_reveal_timeout: u64,
     da: Fees,
     consumed: u64,
     reward: u64,
@@ -213,6 +217,10 @@ impl<'a> NativeParent<'a> {
             }
         }
         let c = &self.config;
+        ensure!(
+            (1..=MAX_KEY_REVEAL_TIMEOUT).contains(&c.key_reveal_timeout),
+            "invalid key reveal timeout"
+        );
         let id = c.validator.key_id;
         put(namespace::KEY_RECORD, &id, key_record_root(&c.validator))?;
         put(
@@ -233,6 +241,7 @@ impl<'a> NativeParent<'a> {
                 c.reward.tree_hash_root().0,
                 c.jail.tree_hash_root().0,
                 c.delay.tree_hash_root().0,
+                c.key_reveal_timeout.tree_hash_root().0,
             ]),
         )?;
         for (ns, root) in [
@@ -309,8 +318,14 @@ impl<'a> NativeParent<'a> {
             let input = crate::normal::Input::from_ssz_bytes(&r.original_input)
                 .map_err(|_| anyhow::anyhow!("invalid candidate input"))?;
             let policy = crate::SignaturePolicy::for_profile(r.open.protocol_profile)?;
-            let keys =
-                self.resolve_key_reveals(&input.key_reveals, witnesses, fault, hub, &policy)?;
+            let keys = self.resolve_key_reveals(
+                &input.key_reveals,
+                witnesses,
+                fault,
+                hub,
+                &policy,
+                r.header.height,
+            )?;
             if key_penalty {
                 let actual = keys
                     .err()

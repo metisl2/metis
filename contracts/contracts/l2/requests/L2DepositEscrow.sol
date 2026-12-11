@@ -8,8 +8,10 @@ import {SystemAccess} from "../system/SystemAccess.sol";
 
 /// @notice Escrows native METIS for Hub requests and pays refunds after rejection.
 contract L2DepositEscrow is ReentrancyGuardTransient, SystemAccess {
-    uint8 private constant SETTLE_KEY_REVEAL_FEE = 1;
-    uint8 private constant REFUND_KEY_REVEAL_FEE = 2;
+    uint8 private constant ADMIT_KEY_REVEAL_FEE = 1;
+    uint8 private constant SETTLE_KEY_REVEAL_FEE = 2;
+    uint8 private constant REJECT_KEY_REVEAL_FEE = 3;
+    uint8 private constant REFUND_KEY_REVEAL_TIP = 4;
 
     error UnauthorizedHub();
     error ZeroEscrowSequence();
@@ -68,13 +70,11 @@ contract L2DepositEscrow is ReentrancyGuardTransient, SystemAccess {
     /// @notice Deposit terms and status for a Hub sequence. An unrecorded sequence returns status Missing.
     mapping(uint64 sequence => Deposit) public deposits;
 
-    /// @notice The KeyReveal DA fee in Wei frozen for the installed execution block.
-    uint256 public keyRevealDAFee;
-
     /// @dev A KeyReveal fee has a lifecycle independent of any bond deposit with the same sequence.
     enum FeeStatus {
         Missing,
-        Pending,
+        PendingAdmission,
+        PendingReveal,
         Settled,
         Refundable,
         Refunded
@@ -85,7 +85,9 @@ contract L2DepositEscrow is ReentrancyGuardTransient, SystemAccess {
         address refund;
         uint256 daFeeWei;
         uint256 tipWei;
+        uint256 refundableWei;
         FeeStatus status;
+        bool daFeePaid;
     }
 
     /// @notice KeyReveal fee terms and status for a Hub sequence. An unrecorded sequence returns Missing.
@@ -123,16 +125,20 @@ contract L2DepositEscrow is ReentrancyGuardTransient, SystemAccess {
     /// @param sequence Sequence allocated by the Hub.
     /// @param payer The original payer.
     /// @param refund Fixed recipient of any refund.
+    /// @param daFee Fixed DA fee in Wei confirmed by the Hub.
     /// @param tip Additional Wei escrowed for the block that includes the reveal.
-    function lockKeyRevealFee(uint64 sequence, address payer, address refund, uint256 tip) external payable onlyHub {
+    function lockKeyRevealFee(uint64 sequence, address payer, address refund, uint256 daFee, uint256 tip)
+        external
+        payable
+        onlyHub
+    {
         require(sequence != 0, ZeroEscrowSequence());
         require(payer != address(0), ZeroPayer());
         require(refund != address(0), ZeroRefundAddress());
         require(keyRevealFees[sequence].status == FeeStatus.Missing, KeyRevealFeeAlreadyRecorded());
-        uint256 daFee = keyRevealDAFee;
         require(msg.value >= daFee && msg.value - daFee == tip, InvalidKeyRevealFeePayment(msg.value, daFee, tip));
 
-        keyRevealFees[sequence] = KeyRevealFee(payer, refund, daFee, tip, FeeStatus.Pending);
+        keyRevealFees[sequence] = KeyRevealFee(payer, refund, daFee, tip, 0, FeeStatus.PendingAdmission, false);
         escrowLiability += msg.value;
         emit KeyRevealFeeLocked(sequence, payer, refund, daFee, tip);
     }
@@ -141,43 +147,50 @@ contract L2DepositEscrow is ReentrancyGuardTransient, SystemAccess {
     /// @param sequence Pending KeyReveal fee sequence.
     function increaseKeyRevealTip(uint64 sequence) external payable {
         KeyRevealFee storage held = keyRevealFees[sequence];
-        require(held.status == FeeStatus.Pending, KeyRevealFeeNotPending());
+        require(
+            held.status == FeeStatus.PendingAdmission || held.status == FeeStatus.PendingReveal,
+            KeyRevealFeeNotPending()
+        );
         require(msg.value > 0, ZeroTipIncrease());
         held.tipWei += msg.value;
         escrowLiability += msg.value;
         emit KeyRevealTipIncreased(sequence, msg.sender, msg.value);
     }
 
-    /// @notice Install the fee frozen by the execution layer for a NORMAL block.
-    /// @param fee KeyReveal DA charge in Wei.
-    function setKeyRevealDAFee(uint256 fee) external onlySystem {
-        keyRevealDAFee = fee;
-    }
-
-    /// @notice Resolve a pending fee once. The execution layer moves balances for a settlement.
-    /// @param sequence Pending KeyReveal fee sequence.
-    /// @param action Settlement (1) or refundable without moving funds (2).
-    /// @return daFee Frozen DA charge in Wei.
-    /// @return tip Original tip plus any contributions in Wei.
+    /// @notice Apply one fee transition. The execution layer transfers the returned amounts.
+    /// @param sequence Hub sequence of the fee.
+    /// @param action Admit (1), Settle (2), Reject (3) or RefundTip (4).
+    /// @return daPaidWei Amount payable to the DA Vault in this transition.
+    /// @return tipPaidWei Amount payable to Coinbase in this transition.
     function resolveKeyRevealFee(uint64 sequence, uint8 action)
         external
         onlySystem
-        returns (uint256 daFee, uint256 tip)
+        returns (uint256 daPaidWei, uint256 tipPaidWei)
     {
         KeyRevealFee storage held = keyRevealFees[sequence];
-        require(held.status == FeeStatus.Pending, KeyRevealFeeNotPending());
         require(address(this).balance >= escrowLiability, EscrowUnderfunded(address(this).balance, escrowLiability));
-        daFee = held.daFeeWei;
-        tip = held.tipWei;
-        if (action == SETTLE_KEY_REVEAL_FEE) {
+        if (action == ADMIT_KEY_REVEAL_FEE) {
+            require(held.status == FeeStatus.PendingAdmission, KeyRevealFeeNotPending());
+            held.status = FeeStatus.PendingReveal;
+            held.daFeePaid = true;
+            daPaidWei = held.daFeeWei;
+        } else if (action == SETTLE_KEY_REVEAL_FEE) {
+            require(held.status == FeeStatus.PendingReveal, KeyRevealFeeNotPending());
             held.status = FeeStatus.Settled;
-            // The system call has no transaction receipt. The record exposes the terminal status.
-            // forge-lint: disable-next-line(missing-events-arithmetic)
-            escrowLiability -= daFee + tip;
-        } else {
-            require(action == REFUND_KEY_REVEAL_FEE, InvalidKeyRevealFeeAction());
+            tipPaidWei = held.tipWei;
+        } else if (action == REJECT_KEY_REVEAL_FEE) {
+            require(held.status == FeeStatus.PendingAdmission, KeyRevealFeeNotPending());
             held.status = FeeStatus.Refundable;
+            held.refundableWei = held.daFeeWei + held.tipWei;
+        } else {
+            require(action == REFUND_KEY_REVEAL_TIP, InvalidKeyRevealFeeAction());
+            require(held.status == FeeStatus.PendingReveal, KeyRevealFeeNotPending());
+            held.status = FeeStatus.Refundable;
+            held.refundableWei = held.tipWei;
         }
+        // System calls do not emit transaction receipts. The fee record exposes the transition.
+        // forge-lint: disable-next-line(missing-events-arithmetic)
+        if (daPaidWei != 0 || tipPaidWei != 0) escrowLiability -= daPaidWei + tipPaidWei;
     }
 
     /// @notice As the system caller, resolve a pending deposit once. This call only updates its status.
@@ -217,7 +230,7 @@ contract L2DepositEscrow is ReentrancyGuardTransient, SystemAccess {
         KeyRevealFee storage held = keyRevealFees[sequence];
         require(held.status == FeeStatus.Refundable, KeyRevealFeeNotRefundable());
         held.status = FeeStatus.Refunded;
-        uint256 amount = held.daFeeWei + held.tipWei;
+        uint256 amount = held.refundableWei;
         payRefund(held.refund, amount);
         // The shared nonReentrant guard prevents an intervening refund claim.
         // forge-lint: disable-next-line(reentrancy-events)

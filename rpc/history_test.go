@@ -1,7 +1,6 @@
 package rpc_test
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"math/big"
@@ -375,14 +374,9 @@ func TestHistoricalAppliedOrigin(t *testing.T) {
 			}
 		case 4:
 			frozen := img.FrozenExecution()
-			if len(calls.Calls) != 3 || calls.Calls[0].To != frozen.Origin || calls.Calls[0].ExecutionGas != 99_352 ||
-				calls.Calls[0].StateGas != 587520 || calls.Calls[1].To != frozen.Escrow || calls.Calls[2].To != frozen.Hub {
-				t.Fatal("wrong parent projection, KeyReveal price update or Hub call", calls)
-			}
-			want := append([]byte{0xa9, 0x85, 0xce, 0x16}, // setKeyRevealDAFee(uint256)
-				common.LeftPadBytes(big.NewInt(224*execution.KeyRevealDAGas).Bytes(), 32)...)
-			if setFee := calls.Calls[1]; !bytes.Equal(setFee.Input, want) || len(setFee.Output) != 0 {
-				t.Fatalf("wrong KeyReveal price setter at H%d: %+v", height, setFee)
+			if len(calls.Calls) != 2 || calls.Calls[0].To != frozen.Origin || calls.Calls[0].ExecutionGas != 99_352 ||
+				calls.Calls[0].StateGas != 587520 || calls.Calls[1].To != frozen.Hub {
+				t.Fatal("wrong parent projection or Hub call", calls)
 			}
 		}
 		var published *protocol.SourcePublication

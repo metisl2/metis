@@ -131,7 +131,7 @@ func TestFinalizedMigration(t *testing.T) {
 	ref.HistoricalQualificationRefs = map[uint64]string{2: "fixture/prior-bond-qualification"}
 	m.LiquidGwei += m.Sequencers[1].BondGwei - (m.MinBondGwei - 1)
 	m.Sequencers[1].BondGwei = m.MinBondGwei - 1
-	target, err := executionGenesis(m, fresh.origin, fresh.anchor, "../contracts/out")
+	target, err := executionGenesis(m, fresh.origin, "../contracts/out")
 	if err != nil {
 		t.Fatal(err)
 	}

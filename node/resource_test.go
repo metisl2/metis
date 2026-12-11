@@ -23,7 +23,6 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb/memorydb"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/trie"
-	"github.com/holiman/uint256"
 
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/internal/jsonfile"
@@ -405,7 +404,6 @@ func fullBlockSystemWork(t *testing.T, f *requestHistory, history *l1source.Hist
 		txs = append(txs, f.tx(3, f.n.frozen.Hub, 0, "request", protocol.WithdrawPrincipal, uint64(1), recipient, uint64(1)))
 	}
 	txs = append(txs, f.creationTransactions(protocol.MaxRequestPrefix, 1)...)
-	admissionFee := f.keyRevealCharge()
 	f.normal(txs...)
 	f.clock += 5
 
@@ -433,7 +431,7 @@ func fullBlockSystemWork(t *testing.T, f *requestHistory, history *l1source.Hist
 	if penalty != f.replica.native.SlashGwei || penalty == 0 {
 		t.Fatal("missing parent penalty")
 	}
-	if f.el().GetBalance(f.n.frozen.Escrow).Cmp(uint256.MustFromBig(new(big.Int).Add(big.NewInt((2*protocol.MaxRequestPrefix+1)*params.GWei), new(big.Int).Mul(admissionFee, big.NewInt(protocol.MaxRequestPrefix))))) != 0 {
+	if f.el().GetBalance(f.n.frozen.Escrow).CmpUint64((2*protocol.MaxRequestPrefix+1)*params.GWei) != 0 {
 		t.Fatal("missing pending deposits before full block")
 	}
 
@@ -570,8 +568,7 @@ func fullBlockSystemWork(t *testing.T, f *requestHistory, history *l1source.Hist
 	}
 	db := f.el()
 	vaultDelta := new(big.Int).Sub(db.GetBalance(f.n.frozen.DAVault).ToBig(), vaultBefore)
-	wantVault := new(big.Int).Mul(admissionFee, big.NewInt(protocol.MaxRequestPrefix))
-	wantVault.Add(wantVault, new(big.Int).SetUint64(uint64(len(txs))*128*price))
+	wantVault := new(big.Int).SetUint64(uint64(len(txs)) * 128 * price)
 	const expectedEscrow = 3 * params.GWei // Two refundable and one still queued.
 	if db.GetBalance(f.n.frozen.Escrow).CmpUint64(expectedEscrow) != 0 || db.GetBalance(recipient).CmpUint64(state.PaymentLimit*params.GWei) != 0 || vaultDelta.Cmp(wantVault) != 0 {
 		t.Fatal("incorrect escrow, payment or DA balance after full block")

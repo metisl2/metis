@@ -38,7 +38,7 @@ type Member struct {
 type NativeConfig struct {
 	Ledger                              Ledger
 	ValidatorKey                        protocol.KeyRecord
-	Delay                               uint64
+	Delay, KeyRevealTimeout             uint64
 	DA                                  protocol.DAParameters
 	ConsumedSequence                    uint64
 	FixedReward, SlashGwei, JailSeconds uint64

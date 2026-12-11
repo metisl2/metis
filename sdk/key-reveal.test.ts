@@ -15,7 +15,7 @@ import {
   getKeyRequestStatus,
   getKeyRevealAdmission,
   getKeyRevealFee,
-  getKeyRevealQuote,
+  getKeyRevealDAFee,
   getPendingSequencerRotation,
   prepareKeyRequestCancellation,
   prepareKeyRevealFeeRefund,
@@ -30,38 +30,20 @@ const escrow = toHex(0x1101, { size: 20 });
 const refund = toHex(9, { size: 20 });
 const beneficiary = getAddress(toHex(10, { size: 20 }));
 const keyID = toHex(11, { size: 32 });
-const quote = {
-  parentBlockId: toHex(12, { size: 32 }),
-  protocolProfile: toHex(13, { size: 32 }),
-  executionProfile: toHex(14, { size: 32 }),
-  height: 9_007_199_254_740_995n,
-  daGasPrice: 9_007_199_254_740_997n,
-  keyRevealDAGas: 2176n,
-  keyRevealDAFeeWei: 19_599_665_578_316_409_472n,
-};
+const daFeeWei = 19_599_665_578_316_409_472n;
 
-test("next NORMAL quote retains the precise parent, Profiles and Wei quantities", async () => {
-  let available = true;
+test("Hub fee read uses standard eth_call at a pinned execution block", async () => {
+  const blockNumber = 9007n;
   const client = createPublicClient({
     transport: custom({
       async request({ method, params }) {
-        assert.equal(method, "metis_getKeyRevealQuote");
-        assert.deepEqual(params ?? [], []);
-        return available
-          ? {
-              ...quote,
-              height: toHex(quote.height),
-              daGasPrice: toHex(quote.daGasPrice),
-              keyRevealDAGas: toHex(quote.keyRevealDAGas),
-              keyRevealDAFeeWei: toHex(quote.keyRevealDAFeeWei),
-            }
-          : null;
+        assert.equal(method, "eth_call");
+        assert.deepEqual(params, [{ to: hub, data: "0x9f40d57d" }, toHex(blockNumber)]);
+        return toHex(daFeeWei, { size: 32 });
       },
     }),
   });
-  assert.deepEqual(await getKeyRevealQuote(client), quote);
-  available = false;
-  await assert.rejects(getKeyRevealQuote(client), /quote unavailable/);
+  assert.equal(await getKeyRevealDAFee(client, hub, blockNumber), daFeeWei);
 });
 
 test("KeyReveal reads retain the requested height, CommonHead and full-width quantities", async () => {
@@ -69,7 +51,7 @@ test("KeyReveal reads retain the requested height, CommonHead and full-width qua
     H: 7,
     E: 6,
     Time: 120,
-    BlockID: quote.parentBlockId,
+    BlockID: toHex(12, { size: 32 }),
     ConsensusRoot: toHex(15, { size: 32 }),
     ExecutionHash: toHex(16, { size: 32 }),
     ExecutionRoot: toHex(17, { size: 32 }),
@@ -78,11 +60,19 @@ test("KeyReveal reads retain the requested height, CommonHead and full-width qua
     head,
     payer: beneficiary,
     refund,
-    daFeeWei: quote.keyRevealDAFeeWei,
+    daFeeWei,
     tipWei: 17n,
-    status: 3n,
+    status: 4n,
+    refundableWei: 17n,
+    daFeePaid: true,
   };
-  const wireFee = { ...fee, daFeeWei: toHex(fee.daFeeWei), tipWei: "0x11", status: "0x3" };
+  const wireFee = {
+    ...fee,
+    daFeeWei: toHex(fee.daFeeWei),
+    tipWei: "0x11",
+    refundableWei: "0x11",
+    status: "0x4",
+  };
   const wireSequence = toHex(maxUint64);
   const requests = [
     { method: "metis_getKeyRevealFee", params: [wireSequence], result: wireFee },
@@ -94,7 +84,9 @@ test("KeyReveal reads retain the requested height, CommonHead and full-width qua
         ID: keyID,
         Sequence: wireSequence,
         Kind: "0x2",
-        Status: "0x6",
+        Status: "0x7",
+        pendingSinceH: "0x3",
+        expiresAtH: "0x7",
         Applicant: beneficiary,
         Recipient: refund,
         keyRevealFee: wireFee,
@@ -136,7 +128,10 @@ test("KeyReveal reads retain the requested height, CommonHead and full-width qua
     id: keyID,
     sequence: maxUint64,
     kind: 2n,
-    status: 6n,
+    status: 7n,
+    pendingSinceH: 3n,
+    expiresAtH: 7n,
+    awaitingExpiryCleanup: false,
     applicant: beneficiary,
     recipient: refund,
     pendingKeyId: undefined,
@@ -164,25 +159,25 @@ test("create, rotate and appoint encode their payable ABI with separate Gwei bon
   const bondGwei = 3n;
   const fixtures = [
     {
-      tx: prepareSequencerCreation(hub, { quote, refund, beneficiary, keyID, bondGwei, tipWei }),
+      tx: prepareSequencerCreation(hub, { daFeeWei, refund, beneficiary, keyID, bondGwei, tipWei }),
       to: hub,
-      value: 3_000_000_000n + quote.keyRevealDAFeeWei + tipWei,
+      value: 3_000_000_000n + daFeeWei + tipWei,
       selector: "0x9b9d012a",
       layout: "address,address,bytes32,uint64,uint256",
       args: [refund, beneficiary, keyID, bondGwei, tipWei],
     },
     {
-      tx: prepareSequencerKeyRotation(hub, { quote, keyID, entity: 7n, tipWei }),
+      tx: prepareSequencerKeyRotation(hub, { daFeeWei, keyID, entity: 7n, tipWei }),
       to: hub,
-      value: quote.keyRevealDAFeeWei + tipWei,
+      value: daFeeWei + tipWei,
       selector: "0x66f36aaf",
       layout: "uint64,bytes32,uint256",
       args: [7n, keyID, tipWei],
     },
     {
-      tx: prepareValidatorAppointment(hub, { quote, beneficiary, keyID }),
+      tx: prepareValidatorAppointment(hub, { daFeeWei, beneficiary, keyID }),
       to: hub,
-      value: quote.keyRevealDAFeeWei,
+      value: daFeeWei,
       selector: "0x5ad67ed9",
       layout: "address,bytes32,uint256",
       args: [beneficiary, keyID, 0n],
@@ -222,7 +217,7 @@ test("transaction builders reject impossible amounts before signing", () => {
   assert.throws(
     () =>
       prepareSequencerCreation(hub, {
-        quote,
+        daFeeWei,
         refund,
         beneficiary,
         keyID,
@@ -231,11 +226,11 @@ test("transaction builders reject impossible amounts before signing", () => {
     /whole-Gwei bond/,
   );
   assert.throws(
-    () => prepareSequencerKeyRotation(hub, { quote, keyID, entity: 1n, tipWei: maxUint256 }),
+    () => prepareSequencerKeyRotation(hub, { daFeeWei, keyID, entity: 1n, tipWei: maxUint256 }),
     /payment in Wei/,
   );
   assert.throws(
-    () => prepareValidatorAppointment(hub, { quote, beneficiary, keyID: zeroHash }),
+    () => prepareValidatorAppointment(hub, { daFeeWei, beneficiary, keyID: zeroHash }),
     /nonzero KeyID/,
   );
   assert.throws(() => prepareKeyRevealTipIncrease(escrow, 1n, 0n), /positive KeyReveal tip/);

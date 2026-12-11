@@ -43,9 +43,6 @@ func keyRevealCommand() *cobra.Command {
 		}
 		return args
 	}
-	quote := query("quote", "Quote the KeyReveal fee for the next NORMAL", "metis_getKeyRevealQuote", func(*cobra.Command) ([]any, error) {
-		return nil, nil
-	})
 	fee := query("fee", "Read the escrow status for a Hub sequence", "metis_getKeyRevealFee", func(cmd *cobra.Command) ([]any, error) {
 		if sequence == 0 {
 			return nil, errors.New("positive Hub sequence required")
@@ -64,7 +61,7 @@ func keyRevealCommand() *cobra.Command {
 	admission.Flags().StringVar(&applicant, "applicant", "", "creation applicant address")
 	admission.Flags().Uint64Var(&height, "height", 0, "installed consensus height (default: CommonHead)")
 	cli.RequireFlags(admission, "applicant")
-	cmd := cli.Group("key-reveal", "Inspect KeyReveal fees and pending requests through RPC", quote, fee, admission)
+	cmd := cli.Group("key-reveal", "Inspect KeyReveal fees and pending requests through RPC", fee, admission)
 	cmd.PersistentFlags().StringVar(&endpoint, "rpc", "", "Metis RPC endpoint")
 	_ = cmd.MarkPersistentFlagRequired("rpc")
 	return cmd

@@ -33,6 +33,7 @@ const (
 	PendingRotationBySequencerNamespace uint16 = 25
 	PendingValidatorKeyNamespace        uint16 = 26
 	PendingKeyCountNamespace            uint16 = 27
+	PendingKeySequencesNamespace        uint16 = 28
 	MaxPendingPrincipal                        = 1<<31 - 1 // Fixed bound for consensus heap indexes across architectures.
 	PaymentLimit                               = 16
 	MaturityLimit                              = 16
@@ -83,6 +84,7 @@ type RequestRecord struct {
 	ID                                           [32]byte
 	Sequence, Entity, Amount, MatureAt, EnqueueE uint64
 	AcceptedHeight, AcceptedTime, QueuePosition  uint64
+	PendingSinceH, ExpiresAtH                    uint64
 	Kind, Status                                 uint8
 	Applicant, Recipient                         Address
 }
@@ -94,6 +96,7 @@ const (
 	Paid
 	PendingKey
 	Cancelled
+	Expired
 )
 
 type PaymentMeta struct{ Head, Tail, NextIndex uint64 }
@@ -273,7 +276,7 @@ func (s *BidState) commitConfig() error {
 	if err := putValue(&s.Tree, AuctionNamespace, nil, &params); err != nil {
 		return err
 	}
-	econ := struct{ Slash, Reward, Jail, Delay uint64 }{s.SlashGwei, s.FixedReward, s.JailSeconds, s.Delay}
+	econ := struct{ Slash, Reward, Jail, Delay, KeyRevealTimeout uint64 }{s.SlashGwei, s.FixedReward, s.JailSeconds, s.Delay, s.KeyRevealTimeout}
 	if err := putValue(&s.Tree, EconomicsNamespace, nil, &econ); err != nil {
 		return err
 	}

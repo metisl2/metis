@@ -82,7 +82,10 @@ func (n *View) VaultFlows(h *types.Header) (*execution.VaultFlows, error) {
 	if err != nil {
 		return nil, err
 	}
-	return ComputeVaultFlows(before, after, block, receipts, daPrice, native.Custody.PendingPenaltyGwei, requests)
+	if h.RequestsHash == nil || types.CalcRequestsHash(requests) != *h.RequestsHash {
+		return nil, errors.New("vault index execution requests differ from the authenticated header")
+	}
+	return ComputeVaultFlows(before, after, block, receipts, daPrice, native.Custody.PendingPenaltyGwei, n.image.FrozenExecution().Forks.Heights[execution.FinalHubRelease-1], requests)
 }
 
 func (n *View) genesisFlows(h *types.Header) (*execution.VaultFlows, error) {
@@ -100,7 +103,7 @@ func (n *View) genesisFlows(h *types.Header) (*execution.VaultFlows, error) {
 }
 
 // ComputeVaultFlows reconciles the block's receipts and withdrawals against both state roots.
-func ComputeVaultFlows(before, after *state.StateDB, b *types.Block, receipts types.Receipts, price, penalty uint64, requests [][]byte) (*execution.VaultFlows, error) {
+func ComputeVaultFlows(before, after *state.StateDB, b *types.Block, receipts types.Receipts, price, penalty, hubSchemaFrom uint64, requests [][]byte) (*execution.VaultFlows, error) {
 	h := b.Header()
 	var flows execution.VaultFlows
 	treasury, vault, _ := genesis.FeeVaultAddresses()
@@ -110,27 +113,8 @@ func ComputeVaultFlows(before, after *state.StateDB, b *types.Block, receipts ty
 	if err := classifyVaultReceipts(&flows, h, b.Transactions(), receipts, price); err != nil {
 		return nil, err
 	}
-	for _, family := range requests {
-		if len(family) == 0 || family[0] != protocol.KeyRevealRequestType {
-			continue
-		}
-		var reveals []protocol.KeyRevealCommitment
-		if err := protocol.UnmarshalSSZ(&reveals, family[1:]); err != nil {
-			return nil, err
-		}
-		for _, reveal := range reveals {
-			fee, err := execution.ReadKeyRevealFee(after, genesis.DepositEscrowAddress(), reveal.Sequence)
-			if err != nil {
-				return nil, err
-			}
-			if fee.Status != execution.KeyRevealFeeSettled {
-				return nil, errors.New("revealed request lacks settled key reveal fee")
-			}
-			flows.DAVault.KeyRevealFees.Add(&flows.DAVault.KeyRevealFees, fee.DAFeeWei.ToBig())
-			if f := byAddress[h.Coinbase]; f != nil {
-				f.KeyRevealTips.Add(&f.KeyRevealTips, fee.TipWei.ToBig())
-			}
-		}
+	if err := classifyKeyRevealVaultFlows(&flows.DAVault, byAddress[h.Coinbase], after, hubSchemaFrom, requests); err != nil {
+		return nil, err
 	}
 	for _, w := range b.Withdrawals() {
 		if f := byAddress[w.Address]; f != nil {
@@ -152,6 +136,64 @@ func ComputeVaultFlows(before, after *state.StateDB, b *types.Block, receipts ty
 		}
 	}
 	return &flows, errors.Join(before.Error(), after.Error())
+}
+
+func classifyKeyRevealVaultFlows(daVault, coinbase *execution.VaultFlow, after *state.StateDB, hubSchemaFrom uint64, requests [][]byte) error {
+	escrow := genesis.DepositEscrowAddress()
+	for _, family := range requests {
+		if len(family) == 0 {
+			continue
+		}
+		switch family[0] {
+		case protocol.HubRequestType:
+			if err := collectAdmissionFees(daVault, after, escrow, family[1:], hubSchemaFrom); err != nil {
+				return err
+			}
+		case protocol.KeyRevealRequestType:
+			var reveals []protocol.KeyRevealCommitment
+			if err := protocol.UnmarshalSSZ(&reveals, family[1:]); err != nil {
+				return err
+			}
+			for _, reveal := range reveals {
+				fee, err := execution.ReadKeyRevealFee(after, escrow, reveal.Sequence)
+				if err != nil {
+					return err
+				}
+				if fee.Status != execution.KeyRevealFeeSettled || !fee.DAFeePaid {
+					return errors.New("revealed request lacks settled key reveal fee")
+				}
+				if coinbase != nil {
+					coinbase.KeyRevealTips.Add(&coinbase.KeyRevealTips, fee.TipWei.ToBig())
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func collectAdmissionFees(vault *execution.VaultFlow, after *state.StateDB, escrow common.Address, encoded []byte, hubSchemaFrom uint64) error {
+	prefix, err := protocol.DecodeRequestPrefix(encoded, hubSchemaFrom)
+	if err != nil {
+		return err
+	}
+	for _, request := range prefix {
+		if !request.KeyRequest() {
+			continue
+		}
+		fee, err := execution.ReadKeyRevealFee(after, escrow, request.Sequence)
+		if err != nil {
+			return err
+		}
+		if fee.Status == execution.KeyRevealFeeMissing || fee.Status == execution.KeyRevealFeePendingAdmission {
+			return errors.New("exported key request has unresolved admission fee")
+		}
+		// The sequence entered CL in this block. Its fee stays paid
+		// when a later item in this prefix cancels it after admission.
+		if fee.DAFeePaid {
+			vault.KeyRevealFees.Add(&vault.KeyRevealFees, fee.DAFeeWei.ToBig())
+		}
+	}
+	return nil
 }
 
 func classifyVaultReceipts(flows *execution.VaultFlows, h *types.Header, txs types.Transactions, receipts types.Receipts, price uint64) error {

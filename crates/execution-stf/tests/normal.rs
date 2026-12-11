@@ -290,7 +290,7 @@ fn check_key_reveal_openings(
         }
         let (index, row) = opening.with_context(|| format!("missing expected {name} opening"))?;
         let mut corrupted = decode_exact::<Bytes>(row[2])?.to_vec();
-        corrupted[0] ^= 1;
+        *corrupted.last_mut().context("empty request opening")? ^= 1;
         for (data, error) in [
             (&[][..], "invalid native ledger SSZ"),
             (&corrupted, "native preimage commitment mismatch"),
@@ -538,13 +538,17 @@ fn request_histories() -> Result<()> {
         let auto_cancel = name == "TestKeyRevealAutomaticCancellation.json.gz";
         let all_fee_refunds = name == "TestAllKeyRevealFeeRefunds.json.gz";
         let pending_capacity = name == "TestKeyRevealPendingCapacity.json.gz";
+        let expiry = name == "TestKeyRevealExpiry.json.gz";
+        let maximum_expiry = name == "TestMaximumKeyRevealExpiryWork.json.gz";
         let mut unsigned = (fee_lifecycle
             || maximum_fee_work
             || fee_repricing
             || escrow_coinbase
             || auto_cancel
             || all_fee_refunds
-            || pending_capacity)
+            || pending_capacity
+            || expiry
+            || maximum_expiry)
             .then(|| {
                 replay::RangeReplay::from_genesis(
                     head.clone(),
@@ -746,6 +750,28 @@ fn request_histories() -> Result<()> {
             if (maximum_fee_work && r.header.height == 2) || all_fee_refunds {
                 check_maximum_key_reveal_fee_outcomes(&r, &witness, &requests)?;
             }
+            if expiry && r.header.height == 4 {
+                check_key_reveal_openings(
+                    &mut range,
+                    &record,
+                    r.header.network_id,
+                    4,
+                    &witness,
+                    true,
+                )?;
+            }
+            if expiry && r.header.height == 5 || maximum_expiry && r.header.height == 3 {
+                use metis_protocol::native::KeyRevealFeeAction::{Admit, RefundTip, Settle};
+                let expected: Vec<_> = if expiry {
+                    vec![(4, RefundTip), (2, Settle), (6, Admit), (6, RefundTip)]
+                } else {
+                    (2..=17)
+                        .map(|seq| (seq, RefundTip))
+                        .chain((18..=33).map(|seq| (seq, Admit)))
+                        .collect()
+                };
+                check_key_reveal_fee_order(&r, &witness, &requests, &expected)?;
+            }
             let signed = range
                 .advance(&record, &witness, &header, &requests, &code, None)
                 .with_context(|| format!("{} H{}", path.display(), r.header.height))?;
@@ -764,6 +790,7 @@ fn request_histories() -> Result<()> {
                     2 if maximum_fee_work => 18,
                     2 if fee_lifecycle || escrow_coinbase => 3,
                     3 if pending_capacity => 3,
+                    5 if expiry => 3,
                     _ => 2,
                 };
                 assert_eq!(roots.len(), expected);
@@ -779,7 +806,7 @@ fn request_histories() -> Result<()> {
                 assert_eq!(result.environment.da_price, 41);
                 assert_eq!(
                     result.results.iter().map(|r| r.success).collect::<Vec<_>>(),
-                    [false, true]
+                    [true, false, true]
                 );
             }
             if escrow_coinbase && r.header.height == 3 {
@@ -788,6 +815,11 @@ fn request_histories() -> Result<()> {
                     .context("missing post-settlement refund attempt")?;
                 assert_eq!(result.results.len(), 1);
                 assert!(!result.results[0].success);
+            }
+            if expiry && r.header.height == 6 {
+                let result = signed.as_ref().context("missing expiration refunds")?;
+                assert_eq!(result.results.len(), 3);
+                assert!(result.results.iter().all(|r| r.success));
             }
             if auto_cancel && r.header.height == 5 {
                 let result = signed.as_ref().context("missing cancellation refunds")?;
@@ -799,24 +831,47 @@ fn request_histories() -> Result<()> {
     Ok(())
 }
 
-fn check_maximum_key_reveal_fee_outcomes(
+fn check_key_reveal_fee_order(
     r: &ReplayRecord,
     witness: &[u8],
     requests: &[Bytes],
+    expected: &[(u64, metis_protocol::native::KeyRevealFeeAction)],
 ) -> Result<()> {
-    use metis_protocol::{
-        Hash, NetworkInstanceID, hub,
-        native::{KeyRevealFeeAction, KeyRevealFeeResolution, NativeParent},
-    };
+    use metis_protocol::{Hash, NetworkInstanceID, hub, native::NativeParent};
     let profile: serde_json::Value =
         serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
-    let address: alloy_primitives::Address =
+    let hub: alloy_primitives::Address =
         serde_json::from_value(profile["SystemAddresses"]["L2RequestHub"].clone())?;
     let parent = NativeParent::open(
         NetworkInstanceID(Hash(r.open.instance)),
         Hash(r.open.parent.consensus_root),
         witness,
     )?;
+    let prefix = hub::decode_prefix(&requests[0][1..], 0)?;
+    let effects = parent.apply(
+        &r.replay_inputs(),
+        Some(&r.key_reveal_witnesses),
+        &prefix,
+        hub.into_array(),
+        None,
+        None,
+    )?;
+    let actual: Vec<_> = effects
+        .key_reveal_fees
+        .into_iter()
+        .map(|item| (item.sequence, item.action))
+        .collect();
+    assert_eq!(actual, expected);
+    assert_eq!(effects.root.0, r.header.consensus_root);
+    Ok(())
+}
+
+fn check_maximum_key_reveal_fee_outcomes(
+    r: &ReplayRecord,
+    witness: &[u8],
+    requests: &[Bytes],
+) -> Result<()> {
+    use metis_protocol::{hub, native::KeyRevealFeeAction};
     let settled = if r.header.height == 2 {
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[1][0], hub::KEY_REVEAL_TYPE);
@@ -826,28 +881,17 @@ fn check_maximum_key_reveal_fee_outcomes(
         0
     };
     assert_eq!(requests[0][0], hub::REQUEST_TYPE);
-    let prefix = hub::decode_prefix(&requests[0][1..], 0)?;
-    let effects = parent.apply(
-        &r.replay_inputs(),
-        Some(&r.key_reveal_witnesses),
-        &prefix,
-        address.into_array(),
-        None,
-        None,
-    )?;
     let expected: Vec<_> = (1..=settled + 16)
-        .map(|sequence| KeyRevealFeeResolution {
-            sequence,
-            action: if sequence <= settled {
+        .map(|sequence| {
+            let action = if sequence <= settled {
                 KeyRevealFeeAction::Settle
             } else {
-                KeyRevealFeeAction::Refund
-            },
+                KeyRevealFeeAction::Reject
+            };
+            (sequence, action)
         })
         .collect();
-    assert_eq!(effects.key_reveal_fees, expected);
-    assert_eq!(effects.root.0, r.header.consensus_root);
-    Ok(())
+    check_key_reveal_fee_order(r, witness, requests, &expected)
 }
 
 fn check_pending_index_and_count_openings(
@@ -865,7 +909,12 @@ fn check_pending_index_and_count_openings(
     let leaves = rlp_list(frontier[0])?;
     let mut domain = [0; 32];
     domain[..b"METIS_STATE_KEY".len()].copy_from_slice(b"METIS_STATE_KEY");
-    for (namespace, key) in [(25u16, &1u64.to_le_bytes()[..]), (26, &[]), (27, &[])] {
+    for (namespace, key) in [
+        (25u16, &1u64.to_le_bytes()[..]),
+        (26, &[]),
+        (27, &[]),
+        (28, &[]),
+    ] {
         let path = alloy_primitives::keccak256(
             [
                 domain.as_slice(),
@@ -884,7 +933,7 @@ fn check_pending_index_and_count_openings(
             })
             .with_context(|| format!("missing expected namespace {namespace} witness path"))?;
         let mut corrupted = decode_exact::<Bytes>(row[2])?.to_vec();
-        assert_eq!(corrupted.len(), 8);
+        assert_eq!(corrupted.len(), if namespace == 28 { 128 } else { 8 });
         corrupted[0] ^= 1;
         for (data, expected) in [
             (&[][..], "invalid native ledger SSZ"),

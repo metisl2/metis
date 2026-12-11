@@ -101,7 +101,9 @@ func (s *BidState) RestoreLedger(rows []LedgerLeaf, finalized ConsensusStateRoot
 		case KeyRecordNamespace:
 			root, err = ledgerValueRoot[protocol.KeyRecord](row.Data)
 		case PendingKeyNamespace:
-			root, err = ledgerValueRoot[[protocol.HubItemBytes]byte](row.Data)
+			root, err = ledgerValueRoot[PendingKeyRecord](row.Data)
+		case PendingKeySequencesNamespace:
+			root, err = ledgerValueRoot[PendingKeySequences](row.Data)
 		case RequestRecordNamespace:
 			root, err = ledgerValueRoot[RequestRecord](row.Data)
 		case HeapNodeNamespace:
@@ -141,7 +143,7 @@ func (s *BidState) AuditLedger() ([]LedgerLeaf, error) {
 // checkSnapshotLedger verifies that each unpaid request has exactly one place
 // in the queue or maturity heap, and each pending key has exactly one index.
 func (s *BidState) checkSnapshotLedger(rows []LedgerLeaf) error {
-	var requests, queued, heaped, keyRequests, keyIndexes, keyCounts uint64
+	var requests, queued, heaped, keyRequests, keyIndexes, keyCounts, keyLists uint64
 	for _, row := range rows {
 		switch row.Namespace {
 		case RequestRecordNamespace:
@@ -152,6 +154,8 @@ func (s *BidState) checkSnapshotLedger(rows []LedgerLeaf) error {
 			keyIndexes++
 		case PendingKeyCountNamespace:
 			keyCounts++
+		case PendingKeySequencesNamespace:
+			keyLists++
 		case PaymentItemNamespace:
 			queued++
 		case HeapNodeNamespace:
@@ -162,41 +166,37 @@ func (s *BidState) checkSnapshotLedger(rows []LedgerLeaf) error {
 	if requests != s.ConsumedSequence || meta.Head > meta.Tail || meta.NextIndex != meta.Head || meta.Tail-meta.Head != queued || s.Ledger.HeapSize != heaped || heaped > MaxPendingPrincipal {
 		return errors.New("inconsistent snapshot ledger counts")
 	}
-	count, err := s.PendingKeyCount()
+	sequences, count, err := s.pendingKeySequences()
 	if err != nil {
 		return err
 	}
-	if count != keyRequests || count != keyIndexes || keyCounts != 1 {
+	if count != keyRequests || count != keyIndexes || keyCounts != 1 || keyLists != 1 {
 		return errors.New("inconsistent snapshot pending key counts")
 	}
 
 	pending := make(map[uint64]RequestRecord)
 	var paid uint64
+	var keyPosition uint64
 	for seq := uint64(1); seq <= requests; seq++ {
 		r, ok := s.Request(seq)
 		if !ok || r.Sequence != seq {
 			return errors.New("missing snapshot request")
 		}
+		isKey := (protocol.HubRequest{Kind: r.Kind}).KeyRequest()
+		if (r.PendingSinceH|r.ExpiresAtH != 0 || r.Status == PendingKey || r.Status == Cancelled || r.Status == Expired) &&
+			(!isKey || !r.hasKeyDeadline()) {
+			return errors.New("invalid snapshot request deadline")
+		}
 		switch r.Status {
 		case PendingKey:
-			keyRequest, err := s.PendingKeyRequest(seq)
-			if err != nil {
+			if _, err := s.PendingKeyRequest(seq); err != nil {
 				return err
 			}
-			namespace, key := pendingKeyIndex(keyRequest)
-			index, err := s.pendingKeyIndex(namespace, key)
-			if err != nil {
-				return err
-			}
-			if keyRequests == 0 || index != seq {
+			if keyPosition >= count || sequences[keyPosition] != seq {
 				return errors.New("inconsistent snapshot pending key index")
 			}
-			keyRequests--
-		case Rejected, Accepted:
-		case Cancelled:
-			if !(protocol.HubRequest{Kind: r.Kind}).KeyRequest() {
-				return errors.New("non-key request cancelled in snapshot")
-			}
+			keyPosition++
+		case Rejected, Accepted, Cancelled, Expired:
 		case Paid:
 			paid++
 		case Reserved:
@@ -205,7 +205,7 @@ func (s *BidState) checkSnapshotLedger(rows []LedgerLeaf) error {
 			return errors.New("invalid snapshot request status")
 		}
 	}
-	if keyRequests != 0 {
+	if keyPosition != count {
 		return errors.New("snapshot contains unindexed pending key requests")
 	}
 	if paid != meta.Head {

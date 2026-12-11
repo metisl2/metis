@@ -201,8 +201,17 @@ func TestZeroLiquidGenesis(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if image.Commitments.ExecutionStateRoot != common.HexToHash("0x20e50ba506848bfca7397c59b2f375e4103c5216995d04b890f767c60a99e674") {
-		t.Fatalf("zero-balance recipient differs from the approved allocation semantics: %s", image.Commitments.ExecutionStateRoot)
+	account, exists := image.executionAccounts()[image.manifest.LiquidRecipient]
+	if !exists || account.Balance == nil || account.Balance.Sign() != 0 || account.Nonce != 0 || len(account.Code) != 0 {
+		t.Fatalf("zero liquid allocation lost its empty account leaf: %+v", account)
+	}
+	// Verify the same allocation after reopening the authenticated dump.
+	reopened, err := BuildNetwork(dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if account, exists := reopened.executionAccounts()[image.manifest.LiquidRecipient]; !exists || account.Balance == nil || account.Balance.Sign() != 0 {
+		t.Fatalf("zero liquid account was absent from the dump: %+v", account)
 	}
 }
 

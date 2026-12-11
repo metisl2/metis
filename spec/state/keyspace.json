@@ -22,18 +22,19 @@
     {"id":12,"name":"Nomination","identity":["index:u64"],"value":["nominee:bytes20","requestSequence:u64"]},
     {"id":13,"name":"MaturityHeapSize","identity":[],"value":["size:u64"]},
     {"id":14,"name":"HubConsumption","identity":[],"value":["consumedSequence:u64"]},
-    {"id":15,"name":"Economics","identity":[],"value":["slashGwei:u64","fixedRewardGwei:u64","jailSeconds:u64","withdrawalDelaySeconds:u64"]},
+    {"id":15,"name":"Economics","identity":[],"value":["slashGwei:u64","fixedRewardGwei:u64","jailSeconds:u64","withdrawalDelaySeconds:u64","keyRevealTimeout:u64"]},
     {"id":16,"name":"DAParameters","identity":[],"value":["blobWeight:u64","executionWeight:u64","rate:u64","minimum:u64","maximum:u64"]},
     {"id":17,"name":"InitialSupply","identity":[],"value":["supplyGwei:u64"]},
-    {"id":18,"name":"RequestRecord","identity":["sequence:u64"],"value":["id:bytes32","sequence:u64","entity:u64","amount:u64","matureAt:u64","enqueueE:u64","acceptedHeight:u64","acceptedTime:u64","queuePosition:u64","kind:u8","status:u8","applicant:bytes20","recipient:bytes20"]},
+    {"id":18,"name":"RequestRecord","identity":["sequence:u64"],"value":["id:bytes32","sequence:u64","entity:u64","amount:u64","matureAt:u64","enqueueE:u64","acceptedHeight:u64","acceptedTime:u64","queuePosition:u64","pendingSinceH:u64","expiresAtH:u64","kind:u8","status:u8","applicant:bytes20","recipient:bytes20"]},
     {"id":19,"name":"PaymentQueueItem","identity":["position:u64"],"value":"u64"},
     {"id":20,"name":"MaturityHeapNode","identity":["position:u64"],"value":["matureAt:u64","requestSequence:u64"]},
     {"id":21,"name":"L2OutboxCheckpoint","identity":[],"value":["sourceDomain:bytes32","root:bytes32","globalCount:u64"],"absentUntil":"first enabled Outbox checkpoint"},
     {"id":22,"name":"KeyRecord","identity":["keyID:bytes32"],"value":["algorithm:u16","keyID:Bytes32"]},
-    {"id":23,"name":"PendingKeyRequest","identity":["sequence:u64"],"value":"bytes512","encoding":"canonical ABI Hub request"},
+    {"id":23,"name":"PendingKeyRequest","identity":["sequence:u64"],"value":["request:bytes512","pendingSinceH:u64","expiresAtH:u64"],"encoding":"SSZ container with canonical ABI Hub request"},
     {"id":24,"name":"PendingCreationByApplicant","identity":["applicant:bytes20"],"value":"u64","absentUntil":"pending creation"},
     {"id":25,"name":"PendingRotationBySequencer","identity":["index:u64"],"value":"u64","absentUntil":"pending rotation"},
     {"id":26,"name":"PendingValidatorKey","identity":[],"value":"u64","absentUntil":"pending appointment"},
-    {"id":27,"name":"PendingKeyCount","identity":[],"value":"u64","genesisValue":0}
+    {"id":27,"name":"PendingKeyCount","identity":[],"value":"u64","genesisValue":0},
+    {"id":28,"name":"PendingKeySequences","identity":[],"value":"Vector[uint64,16]","encoding":"ascending nonzero sequences with zero tail","genesisValue":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}
   ]
 }

@@ -46,7 +46,6 @@ func TestKeyRevealCLI(t *testing.T) {
 		method string
 		params []string
 	}{
-		{[]string{"quote"}, "metis_getKeyRevealQuote", nil},
 		{[]string{"fee", "--sequence", "17", "--height", "0"}, "metis_getKeyRevealFee", []string{"0x11", "0x0"}},
 		{[]string{"admission", "--applicant", "0x000000000000000000000000000000000000000a"}, "metis_getKeyRevealAdmission", []string{"0x000000000000000000000000000000000000000a"}},
 	} {

@@ -41,6 +41,7 @@ var hubSlots = []hubSlot{
 	{"exported", "3", "t_uint64", 0}, {"allocated", "3", "t_uint64", 8}, {"queue", "4", "t_mapping(t_uint64,t_bytes_storage)", 0},
 	{"appliedRelease", "5", "t_uint256", 0}, {"layoutID", "6", "t_bytes32", 0},
 	{"creationAuthorized", "7", "t_mapping(t_address,t_bool)", 0},
+	{"keyRevealDAFee", "8", "t_uint256", 0},
 }
 var releaseNames = [3]string{"HubInitial", "HubIntermediate", "L2RequestHub"}
 

@@ -196,7 +196,8 @@ func (f *requestHistory) tx(k byte, to common.Address, value uint64, method stri
 }
 
 func (f *requestHistory) keyRevealCharge() *big.Int {
-	return new(big.Int).Mul(new(big.Int).SetUint64(f.n.daPrice()), big.NewInt(execution.KeyRevealDAGas))
+	word := f.el().GetState(f.n.frozen.Hub, common.Hash{31: 8}) // Hub keyRevealDAFee, checked against compiler layout.
+	return new(big.Int).SetBytes(word[:])
 }
 
 func (f *requestHistory) txWei(k byte, to common.Address, wei *big.Int, method string, args ...any) []byte {
@@ -927,7 +928,7 @@ func TestOperatorRotation(t *testing.T) {
 		f.tx(4, hub, 0, "authorizeSequencerCreation", owner),
 		f.tx(3, f.n.frozen.Hub, 2000, "createSequencer", owner, owner, f.keyID(createKey)),
 		f.tx(3, hub, 0, "configurePayout", uint64(3), beneficiary))
-	if f.n.native.ValidatorKey != oldValidator.Key().Record(protocol.NetworkInstanceID(f.n.profile.Instance)) || f.n.native.Members[1].Key != oldOperator.Key().Record(protocol.NetworkInstanceID(f.n.profile.Instance)) || len(f.n.native.Members) != 2 || f.el().GetBalance(f.n.frozen.Escrow).Cmp(uint256.MustFromBig(new(big.Int).Add(big.NewInt(4000*params.GWei), new(big.Int).Mul(f.keyRevealCharge(), big.NewInt(6))))) != 0 {
+	if f.n.native.ValidatorKey != oldValidator.Key().Record(protocol.NetworkInstanceID(f.n.profile.Instance)) || f.n.native.Members[1].Key != oldOperator.Key().Record(protocol.NetworkInstanceID(f.n.profile.Instance)) || len(f.n.native.Members) != 2 || f.el().GetBalance(f.n.frozen.Escrow).Cmp(uint256.MustFromBig(new(big.Int).Add(big.NewInt(4000*params.GWei), new(big.Int).Mul(f.keyRevealCharge(), big.NewInt(3))))) != 0 {
 		t.Fatal("key commitments changed roles or consumed escrow")
 	}
 	for i := uint64(1); i <= 6; i++ {
@@ -2056,11 +2057,10 @@ func TestInvalidKeyReveal(t *testing.T) {
 	t.Parallel()
 	f := newRequestHistory(t, testgenesis.Approved(t))
 	count := protocol.MaxKeyRevealsPerCandidate
-	fee := f.keyRevealCharge()
 	f.normal(f.creationTransactions(count, 1)...)
 	queued := f.n.Head()
 	escrow := f.n.frozen.Escrow
-	unit := new(big.Int).Add(fee, big.NewInt(params.GWei))
+	unit := big.NewInt(params.GWei)
 	deposits := uint256.MustFromBig(new(big.Int).Mul(unit, big.NewInt(int64(count))))
 	f.normal() // No preimages delivered at H2.
 	parent := f.n.Head()
@@ -2521,7 +2521,7 @@ func checkKeyRevealEvidence(t *testing.T, verifier *Node, r *protocol.Record, st
 	if err != nil {
 		t.Fatal(err)
 	}
-	context := state.RequestContext{SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Profile), Parent: &parent, Hub: verifier.frozen.Hub, Instance: verifier.profile.Instance}
+	context := state.RequestContext{SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Profile), Parent: &parent, Hub: verifier.frozen.Hub, Instance: verifier.profile.Instance, Height: r.Header.Height}
 	valid := good[0]
 	wrongAlgorithm := valid
 	wrongAlgorithm.Algorithm++
@@ -2569,10 +2569,14 @@ func checkKeyRevealEvidence(t *testing.T, verifier *Node, r *protocol.Record, st
 	if err != nil {
 		t.Fatal(err)
 	}
+	pendingBytes, err := protocol.MarshalSSZ(&state.PendingKeyRecord{Request: encoded, PendingSinceH: rec.PendingSinceH, ExpiresAtH: rec.ExpiresAtH})
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, evidence := range []struct {
 		name string
 		data []byte
-	}{{"status", statusBytes}, {"pending request", encoded[:]}} {
+	}{{"status", statusBytes}, {"pending request", pendingBytes}} {
 		idx := slices.IndexFunc(witness.Proof.Leaves, func(leaf state.OpenedLeaf) bool {
 			return bytes.Equal(leaf.Data, evidence.data)
 		})

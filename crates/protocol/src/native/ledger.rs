@@ -10,6 +10,7 @@ const HEAP: u16 = 20;
 pub(super) const RESERVED: u8 = 3;
 pub(super) const PENDING_KEY: u8 = 5;
 pub(super) const CANCELLED: u8 = 6;
+pub(super) const EXPIRED: u8 = 7;
 #[derive(Clone, TreeHash, Encode, Decode)]
 pub(super) struct Record {
     pub id: Root,
@@ -21,6 +22,8 @@ pub(super) struct Record {
     pub accepted_height: u64,
     pub accepted_time: u64,
     pub queue_position: u64,
+    pub pending_since_h: u64,
+    pub expires_at_h: u64,
     pub kind: u8,
     pub status: u8,
     pub applicant: [u8; 20],

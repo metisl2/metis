@@ -3,7 +3,6 @@ package execution
 import (
 	"encoding/binary"
 	"errors"
-	"fmt"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/state"
@@ -17,58 +16,19 @@ import (
 	native "github.com/metisl2/metis/state"
 )
 
-const KeyRevealDAGas = 2176
-
 const (
 	KeyRevealFeeMissing uint8 = iota
-	KeyRevealFeePending
+	KeyRevealFeePendingAdmission
+	KeyRevealFeePendingReveal
 	KeyRevealFeeSettled
 	KeyRevealFeeRefundable
 	KeyRevealFeeRefunded
 )
 
 var (
-	KeyRevealDAFeeSlot          = common.Hash{31: 1}
-	keyRevealRecordsSlot        = common.Hash{31: 2}
-	setKeyRevealFeeSelector     = abimethod.Selector("setKeyRevealDAFee(uint256)")
+	keyRevealRecordsSlot        = common.Hash{31: 1}
 	resolveKeyRevealFeeSelector = abimethod.Selector("resolveKeyRevealFee(uint64,uint8)")
 )
-
-// KeyRevealFee calculates the fixed Profile charge at the frozen DA gas price.
-func KeyRevealFee(price *uint256.Int) (uint256.Int, error) {
-	var wei uint256.Int
-	if _, overflow := wei.MulOverflow(price, uint256.NewInt(KeyRevealDAGas)); overflow {
-		return uint256.Int{}, errors.New("key reveal DA fee overflow")
-	}
-	return wei, nil
-}
-
-func (c *Candidate) syncKeyRevealFee(evm *vm.EVM, frozen NormalContext) error {
-	db, rules := c.State, evm.GetRules()
-	db.SetTxContext(common.Hash{}, 0, 0)
-	db.Prepare(rules, params.SystemAddress, c.Header.Coinbase, &frozen.Escrow, nil, nil)
-	if db.GetCodeHash(frozen.Escrow) != frozen.EscrowCodeHash {
-		return errors.New("unapproved deposit escrow runtime")
-	}
-	fee, err := KeyRevealFee(frozen.Price)
-	if err != nil {
-		return err
-	}
-	encoded := fee.Bytes32()
-	current := db.GetState(frozen.Escrow, KeyRevealDAFeeSlot)
-	c.Accesses.Merge(db.Finalise(rules))
-	if current == encoded {
-		return db.Error()
-	}
-	out, _, err := c.systemCall(evm, frozen.Escrow, append(setKeyRevealFeeSelector[:], encoded[:]...), 0)
-	if err != nil {
-		return fmt.Errorf("sync key reveal DA fee: %w", err)
-	}
-	if len(out) != 0 {
-		return errors.New("unexpected key reveal fee setter output")
-	}
-	return db.Error()
-}
 
 func (c *Candidate) resolveKeyRevealFee(evm *vm.EVM, frozen NormalContext, resolution native.KeyRevealFeeResolution, post uint32, call systemCaller) error {
 	var data [4 + 2*32]byte
@@ -82,11 +42,15 @@ func (c *Candidate) resolveKeyRevealFee(evm *vm.EVM, frozen NormalContext, resol
 	if len(out) != 64 {
 		return errors.New("invalid key reveal fee resolution output")
 	}
-	if resolution.Action == native.KeyRevealFeeRefund {
-		return nil
-	}
 	daFee := new(uint256.Int).SetBytes(out[:32])
 	tip := new(uint256.Int).SetBytes(out[32:])
+	if (resolution.Action != native.KeyRevealFeeAdmit && !daFee.IsZero()) ||
+		(resolution.Action != native.KeyRevealFeeSettle && !tip.IsZero()) {
+		return errors.New("invalid key reveal fee payout for action")
+	}
+	if daFee.IsZero() && tip.IsZero() {
+		return nil
+	}
 	gross, overflow := new(uint256.Int).AddOverflow(daFee, tip)
 	db, rules := c.State, evm.GetRules()
 	db.SetTxContext(common.Hash{}, 0, post)
@@ -130,9 +94,10 @@ func (c *Candidate) resolveKeyRevealFee(evm *vm.EVM, frozen NormalContext, resol
 }
 
 type KeyRevealFeeRecord struct {
-	Payer, Refund    common.Address
-	DAFeeWei, TipWei uint256.Int
-	Status           uint8
+	Payer, Refund                   common.Address
+	DAFeeWei, TipWei, RefundableWei uint256.Int
+	DAFeePaid                       bool
+	Status                          uint8
 }
 
 // ReadKeyRevealFee opens the Escrow slots at the caller's pinned execution root.
@@ -141,7 +106,7 @@ func ReadKeyRevealFee(db *state.StateDB, escrow common.Address, sequence uint64)
 	binary.BigEndian.PutUint64(input[24:32], sequence)
 	copy(input[32:], keyRevealRecordsSlot[:])
 	slot := new(uint256.Int).SetBytes(crypto.Keccak256(input[:]))
-	var words [5]common.Hash
+	var words [6]common.Hash
 	for i := range words {
 		words[i] = db.GetState(escrow, slot.Bytes32())
 		slot.AddUint64(slot, 1)
@@ -149,6 +114,6 @@ func ReadKeyRevealFee(db *state.StateDB, escrow common.Address, sequence uint64)
 	return KeyRevealFeeRecord{
 		Payer: common.BytesToAddress(words[0][:]), Refund: common.BytesToAddress(words[1][:]),
 		DAFeeWei: *new(uint256.Int).SetBytes(words[2][:]), TipWei: *new(uint256.Int).SetBytes(words[3][:]),
-		Status: words[4][31],
+		RefundableWei: *new(uint256.Int).SetBytes(words[4][:]), Status: words[5][31], DAFeePaid: words[5][30] == 1,
 	}, db.Error()
 }

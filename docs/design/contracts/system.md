@@ -294,7 +294,7 @@ flowchart TD
 | Entry | Permissions and Actions |
 | --- | --- |
 | `lockDeposit(sequence, payer, refund, amountGwei)` | Fixed Hub. Locks exactly the principal in Wei. |
-| `lockKeyRevealFee(sequence, payer, refund, tip)` | Fixed Hub. Locks exactly the installed KeyReveal DA fee plus tip in Wei, including zero when both are zero. |
+| `lockKeyRevealFee(sequence, payer, refund, daFee, tip)` | Fixed Hub. Locks exactly the confirmed Hub DA fee plus tip in Wei, including zero when both are zero. |
 | `resolve(sequence, payer, refund, amount, accepted)` | onlySystem. Matches the pending record's payer, refund recipient and amount. Marks it Accepted or Refundable without a transfer, queue entry or callback. |
 | `claimRefund(sequence)` | Anyone may trigger a Refundable deposit's fixed-recipient payment. On success the status is Refunded. |
 | `deposits(sequence)` | Publicly read the corresponding actual state |
@@ -312,7 +312,7 @@ The Hub address and sequence are concatenated at their native widths. Only the d
 
 The Hub accepts a nonzero native consensus `KeyID` in `appointValidator(address,bytes32,uint256)`, `setSequencerKey(uint64,bytes32,uint256)` and `createSequencer(address,address,bytes32,uint64,uint256)`. Each exported request has 16 static ABI words. At the first NORMAL, an authorized request advances the Hub frontier. An appointment retaining the current working Validator KeyID updates the beneficiary immediately. Requests for new bindings enter PendingKey. A creation deposit remains in escrow. The new public key and its proof travel off-chain to a Sequencer. A subsequent NORMAL includes them in the candidate and the execution header commits to their EIP-7685 family. [Two-stage key activation](../protocol/governance.md#two-stage-key-activation)
 
-The creation applicant sends the positive whole-Gwei Bond plus the installed KeyReveal DA fee and explicit tip in Wei. Rotation and appointment send the fee plus tip. Payment must be exact. The Escrow stores each fee and fixed refund address independently of the Bond and tracks outstanding Wei liability. Third parties may add a positive tip to a Pending record. The system resolver authenticates and closes each fee once and returns the full amounts for native transfer. Any caller may claim a refundable fee for its fixed recipient. An unsuccessful transfer restores the claim. [ABI and storage layout](../../../spec/state/key-reveal.json)
+The creation applicant sends the positive whole-Gwei Bond plus the current Hub KeyReveal DA fee and explicit Tip in Wei. The Hub Owner sets the fixed DA fee using `setKeyRevealDAFee(uint256)`. Rotation and appointment send the fee plus tip. Payment must be exact. The Escrow stores each fee and fixed refund address independently of the Bond and tracks outstanding Wei liability. Third parties may add a positive Tip in PendingAdmission or PendingReveal. The system resolver returns the actual payout for Admit or Settle and records the refundable amount for Reject or RefundTip. Any caller may claim a refundable fee for its fixed recipient. An unsuccessful transfer restores the claim. [ABI and storage layout](../../../spec/state/key-reveal.json)
 
 
 ### 4.3 Native Withdrawal and Revenue Payment Boundaries
@@ -324,22 +324,21 @@ Solidity Hub only sends requests; the actual principal, yields, reserves, maturi
 | Stage | System/Contract Interaction and State Boundaries |
 | --- | --- |
 | 1. Freeze | Freeze parent native configuration, L1Anchor/DA prices, identity, parent RewardPool/FIFO, Bid, T_exec, transactions, etc.; isolate workCL/workEL, combined qualification conversion |
-| 2. BeginBlock + Tx | Apply due EL hard-fork transitions, run standard pre-block processing, settle parent penalties into Treasury and conditionally apply the parent L1Origin. Authenticate the Escrow runtime and synchronize the parent-derived KeyReveal DA fee before processing ordinary transactions with their DA fee and BaseFeePart. |
+| 2. BeginBlock + Tx | Apply due EL hard-fork transitions, run standard pre-block processing, settle parent penalties into Treasury and conditionally apply the parent L1Origin. Authenticate the Escrow runtime before processing ordinary transactions with their DA fee and BaseFeePart. |
 | 3. Withdrawals | Standard EIP-4895 parent FIFO paid-in and CL debt deduction |
 | 4. EndBlock export | Export the bounded consecutive Hub prefix, the applicable L2Outbox checkpoint and the candidate's ordered KeyReveal commitments alongside standard execution requests. |
 | 5. Economics + Maturity | Winning mark deduction, parent pool fixed rewards, parent Heap mature prefix entry, combined FIFO |
-| 6. Consume | Resolve authenticated reveals against parent pending requests before consuming the new Hub prefix in sequence. Verify the Outbox checkpoint and derive the successor native state. |
-| 7. SyncFunds | Resolve deposits and debit accepted Bond or Pool principal. Apply the ordered KeyReveal fee resolutions. Transfer settled DA fees to the DA Vault and tips to the current Coinbase. Refundable fees remain in the Escrow for the fixed recipient. |
+| 6. Consume | Expire due parent requests, activate authenticated reveals, then consume the new Hub prefix in sequence. Verify the Outbox checkpoint and derive the successor native state. |
+| 7. SyncFunds | Resolve deposits and debit accepted Bond or Pool principal. Apply the ordered KeyReveal fee resolutions. Admit transfers the DA fee to the DA Vault. Settle transfers the Tip to the current Coinbase. Refundable fees remain in the Escrow for the fixed recipient. |
 | 8. Publish + FinalizeCandidate | Release the verified new L1Anchor to the subsequent CL, verify actual parent EL projection, funding, and all root/commitments; only candidates, waiting for real results for a joint commit. |
 
 | System Entry | Goal/Permissions | Actual results |
 | --- | --- | --- |
 | `setOrigin` | L1Origin / SYSTEM_ADDRESS | Only one change is written for projection |
-| `setKeyRevealDAFee(uint256)` | L2DepositEscrow / SYSTEM_ADDRESS | Update the exact Wei price when it differs from the authenticated slot. |
 | `dequeue()` | L2RequestHub / SYSTEM_ADDRESS | Truly bounded dequeue and return the normalized request |
 | `executionCheckpoint()` | L2Outbox / public read-only query | `(bytes32 sourceDomain, bytes32 root, uint64 globalCount)` |
 | `resolve(uint64,address,address,uint64,bool)` | L2DepositEscrow / SYSTEM_ADDRESS | Real result synchronization, no secondary export |
-| `resolveKeyRevealFee(uint64,uint8)` | L2DepositEscrow / SYSTEM_ADDRESS | Close the Pending fee as Settled or Refundable and return the values for native settlement. |
+| `resolveKeyRevealFee(uint64,uint8)` | L2DepositEscrow / SYSTEM_ADDRESS | Apply Admit, Settle, Reject or RefundTip in the order derived by CL. Return the Wei for native payout or record the amount claimable by the fixed recipient. |
 
 System: CALL is fixed to directly use CALLER/ORIGIN=SYSTEM_ADDRESS and CALLVALUE/GASPRICE=0, adopting the current block environment; each independent transaction has its own scope for initializing/ending access sets, transient storage, refunds, call identities, etc., without merely resetting the TxContext. Target/selector/real CodeHash, dedicated Gas/bytes/amount/status/provingment budgets are frozen. Ordinary transactions have no right to forge system identities; native balance transfers do not use the system caller as a fund address. Standard upstream system operations inherit independently from historical Forks; the entry point of the inspected system does not consume ordinary tx Gas, has no ordinary Receipt, and does not accept DA. Even after using up all execution Gas, the maximum legal system prefix can still be processed. When Outbox is enabled, a real checkpoint is output every NORMAL (even during suspension/no new messages); when not enabled, it is explicitly absent. Metis exports the Hub prefix, Outbox checkpoint and KeyReveal commitments as distinct EIP-7685 families. Outbox has its own message count. The standard request envelope, ascending type order, omission of empty families and requests_hash rules apply. The EndBlock call of the controlled Generic Profile is fixed to Outbox `executionCheckpoint()`, returning the specification ABI `(bytes32 sourceDomain, bytes32 root, uint64 globalCount)`. Disabling returns results in all zeros and the request is omitted; when enabled, it is encoded in the type `0x71` with the above three characters in sequence, after `0x70` of the Hub and before `0x72` of KeyReveal. See [Message ABI and Hash Domain](messages.md#sc-8).
 

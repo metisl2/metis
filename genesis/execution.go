@@ -23,10 +23,6 @@ import (
 	"github.com/ethereum/go-ethereum/core/vm/runtime"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
-	"github.com/holiman/uint256"
-
-	"github.com/metisl2/metis/execution"
-	"github.com/metisl2/metis/l1source"
 )
 
 type deployment struct {
@@ -51,7 +47,7 @@ func executionTemplate(m Manifest, o origin) *core.Genesis {
 	return &core.Genesis{Number: m.ExecutionGenesisHeight, Config: development.ExecutionConfig.chainConfig(m.ChainID), Timestamp: o.Timestamp, GasLimit: development.ExecutionGasLimit, Difficulty: new(big.Int)}
 }
 
-func executionGenesis(m Manifest, o origin, anchor l1source.Anchor, artifacts string) (*core.Genesis, error) {
+func executionGenesis(m Manifest, o origin, artifacts string) (*core.Genesis, error) {
 	el := executionTemplate(m, o)
 	chain := el.Config
 	if err := chain.CheckConfigForkOrder(); err != nil {
@@ -71,7 +67,7 @@ func executionGenesis(m Manifest, o origin, anchor l1source.Anchor, artifacts st
 	}
 	specs := []deployment{
 		{"L1Origin", a.L1Origin, []any{o}},
-		{hub, a.L2RequestHub, []any{m.HubOwner, m.Instance}},
+		{hub, a.L2RequestHub, []any{m.HubOwner, m.Instance, m.KeyRevealDAFeeWei.ToInt()}},
 		{"L2DepositEscrow", a.L2DepositEscrow, nil},
 		{"L2Treasury", a.L2Treasury, []any{m.TreasuryOwner}},
 		{"L2DAFeeVault", a.L2DAFeeVault, nil},
@@ -120,17 +116,6 @@ func executionGenesis(m Manifest, o origin, anchor l1source.Anchor, artifacts st
 	escrow := alloc[a.L2DepositEscrow]
 	if crypto.Keccak256Hash(escrow.Code) != development.DepositEscrowCodeHash {
 		return nil, errors.New("unapproved deposit escrow runtime")
-	}
-	fee, err := execution.KeyRevealFee(uint256.NewInt(m.DA.Price(anchor.BaseFee, anchor.BlobFee)))
-	if err != nil {
-		return nil, err
-	}
-	if !fee.IsZero() {
-		if escrow.Storage == nil {
-			escrow.Storage = make(map[common.Hash]common.Hash)
-		}
-		escrow.Storage[execution.KeyRevealDAFeeSlot] = fee.Bytes32()
-		alloc[a.L2DepositEscrow] = escrow
 	}
 	if m.Migration != nil && len(m.Migration.Principals) > 0 {
 		// The approved Hub layout packs exported and allocated uint64 counters at slot 3.

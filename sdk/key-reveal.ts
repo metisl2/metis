@@ -14,6 +14,7 @@ import {
 } from "viem";
 
 const hubABI = parseAbi([
+  "function keyRevealDAFee() view returns (uint256)",
   "function createSequencer(address refund,address beneficiary,bytes32 keyID,uint64 bondGwei,uint256 tip) payable returns (uint64 sequence)",
   "function setSequencerKey(uint64 entity,bytes32 keyID,uint256 tip) payable returns (uint64 sequence)",
   "function appointValidator(address beneficiary,bytes32 keyID,uint256 tip) payable returns (uint64 sequence)",
@@ -28,45 +29,34 @@ export const keyRevealFeeLocked = parseAbiItem(
   "event KeyRevealFeeLocked(uint64 indexed sequence,address indexed payer,address indexed refund,uint256 daFee,uint256 tip)",
 );
 
-type KeyRevealQuoteSchema = {
-  Method: "metis_getKeyRevealQuote";
-  Parameters: [];
-  ReturnType: {
-    parentBlockId: Hash;
-    height: Hex;
-    protocolProfile: Hash;
-    executionProfile: Hash;
-    keyRevealDAGas: Hex;
-    daGasPrice: Hex;
-    keyRevealDAFeeWei: Hex;
-  } | null;
-};
-
-export type KeyRevealQuote = {
-  parentBlockId: Hash;
-  height: bigint;
-  protocolProfile: Hash;
-  executionProfile: Hash;
-  keyRevealDAGas: bigint;
-  daGasPrice: bigint;
-  keyRevealDAFeeWei: bigint;
-};
-
-/** Quote the next NORMAL from the node's installed CommonHead. Requote if the parent changes. */
-export async function getKeyRevealQuote(client: PublicClient): Promise<KeyRevealQuote> {
-  const quote = await client.request<KeyRevealQuoteSchema>({
-    method: "metis_getKeyRevealQuote",
-    params: [],
+/** Read the Hub fee at an execution block. Read it again before signing a submission. */
+export async function getKeyRevealDAFee(client: PublicClient, hub: Address, blockNumber?: bigint) {
+  return client.readContract({
+    address: hub,
+    abi: hubABI,
+    functionName: "keyRevealDAFee",
+    blockNumber,
   });
-  if (!quote) throw Error("KeyReveal quote unavailable");
-  return {
-    ...quote,
-    height: BigInt(quote.height),
-    keyRevealDAGas: BigInt(quote.keyRevealDAGas),
-    daGasPrice: BigInt(quote.daGasPrice),
-    keyRevealDAFeeWei: BigInt(quote.keyRevealDAFeeWei),
-  };
 }
+
+export const KeyRevealFeeStatus = {
+  Missing: 0n,
+  PendingAdmission: 1n,
+  PendingReveal: 2n,
+  Settled: 3n,
+  Refundable: 4n,
+  Refunded: 5n,
+} as const;
+
+export const KeyRequestStatus = {
+  Rejected: 1n,
+  Accepted: 2n,
+  Reserved: 3n,
+  Paid: 4n,
+  PendingKey: 5n,
+  Cancelled: 6n,
+  Expired: 7n,
+} as const;
 
 type CommonHead = {
   H: number;
@@ -84,6 +74,8 @@ type KeyRevealFeeResult = {
   refund: Address;
   daFeeWei: Hex;
   tipWei: Hex;
+  refundableWei: Hex;
+  daFeePaid: boolean;
   status: Hex;
 };
 
@@ -104,6 +96,9 @@ type KeyRequestResult = {
   Applicant: Address;
   Recipient: Address;
   pendingKeyId?: Hash;
+  pendingSinceH?: Hex;
+  expiresAtH?: Hex;
+  awaitingExpiryCleanup?: boolean;
   keyRevealFee?: KeyRevealFeeResult;
 };
 
@@ -135,6 +130,7 @@ function decodeKeyRevealFee(fee: KeyRevealFeeResult) {
     ...fee,
     daFeeWei: BigInt(fee.daFeeWei),
     tipWei: BigInt(fee.tipWei),
+    refundableWei: BigInt(fee.refundableWei),
     status: BigInt(fee.status),
   };
 }
@@ -164,6 +160,9 @@ export async function getKeyRequestStatus(client: PublicClient, sequence: bigint
     applicant: request.Applicant,
     recipient: request.Recipient,
     pendingKeyId: request.pendingKeyId,
+    pendingSinceH: request.pendingSinceH === undefined ? undefined : BigInt(request.pendingSinceH),
+    expiresAtH: request.expiresAtH === undefined ? undefined : BigInt(request.expiresAtH),
+    awaitingExpiryCleanup: request.awaitingExpiryCleanup ?? false,
     keyRevealFee: request.keyRevealFee && decodeKeyRevealFee(request.keyRevealFee),
   };
 }
@@ -199,13 +198,13 @@ export async function getPendingSequencerRotation(
   );
 }
 
-type KeyRevealPayment = { quote: KeyRevealQuote; tipWei?: bigint; keyID: Hash };
+type KeyRevealPayment = { daFeeWei: bigint; tipWei?: bigint; keyID: Hash };
 type KeyRevealTransaction = { to: Address; data: Hex; value: bigint };
 
-function keyRevealValue(quote: KeyRevealQuote, keyID: Hash, tipWei: bigint, bondWei = 0n) {
-  const value = quote.keyRevealDAFeeWei + tipWei + bondWei;
+function keyRevealValue(daFeeWei: bigint, keyID: Hash, tipWei: bigint, bondWei = 0n) {
+  const value = daFeeWei + tipWei + bondWei;
   if (keyID === zeroHash) throw Error("nonzero KeyID required");
-  if (quote.keyRevealDAFeeWei < 0n || tipWei < 0n || value > maxUint256)
+  if (daFeeWei < 0n || tipWei < 0n || value > maxUint256)
     throw Error("invalid KeyReveal payment in Wei");
   return value;
 }
@@ -213,7 +212,7 @@ function keyRevealValue(quote: KeyRevealQuote, keyID: Hash, tipWei: bigint, bond
 export function prepareSequencerCreation(
   hub: Address,
   {
-    quote,
+    daFeeWei,
     tipWei = 0n,
     keyID,
     refund,
@@ -230,7 +229,7 @@ export function prepareSequencerCreation(
     throw Error("nonzero refund and beneficiary required");
   return {
     to: hub,
-    value: keyRevealValue(quote, keyID, tipWei, bondGwei * 1_000_000_000n),
+    value: keyRevealValue(daFeeWei, keyID, tipWei, bondGwei * 1_000_000_000n),
     data: encodeFunctionData({
       abi: hubABI,
       functionName: "createSequencer",
@@ -241,12 +240,12 @@ export function prepareSequencerCreation(
 
 export function prepareSequencerKeyRotation(
   hub: Address,
-  { quote, tipWei = 0n, keyID, entity }: KeyRevealPayment & { entity: bigint },
+  { daFeeWei, tipWei = 0n, keyID, entity }: KeyRevealPayment & { entity: bigint },
 ): KeyRevealTransaction {
   if (entity <= 0n) throw Error("positive Sequencer index required");
   return {
     to: hub,
-    value: keyRevealValue(quote, keyID, tipWei),
+    value: keyRevealValue(daFeeWei, keyID, tipWei),
     data: encodeFunctionData({
       abi: hubABI,
       functionName: "setSequencerKey",
@@ -257,12 +256,12 @@ export function prepareSequencerKeyRotation(
 
 export function prepareValidatorAppointment(
   hub: Address,
-  { quote, tipWei = 0n, keyID, beneficiary }: KeyRevealPayment & { beneficiary: Address },
+  { daFeeWei, tipWei = 0n, keyID, beneficiary }: KeyRevealPayment & { beneficiary: Address },
 ): KeyRevealTransaction {
   if (beneficiary === zeroAddress) throw Error("nonzero beneficiary required");
   return {
     to: hub,
-    value: keyRevealValue(quote, keyID, tipWei),
+    value: keyRevealValue(daFeeWei, keyID, tipWei),
     data: encodeFunctionData({
       abi: hubABI,
       functionName: "appointValidator",
