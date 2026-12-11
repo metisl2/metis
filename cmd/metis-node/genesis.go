@@ -28,12 +28,16 @@ func genesisCommand() *cobra.Command {
 	_ = publish.MarkFlagRequired("output")
 	root.AddCommand(publish)
 	for _, op := range []struct{ name, short string }{
-		{"generate", "Generate the fresh execution state and candidate commitments"}, {"build", "Build Genesis commitments"}, {"code-hashes", "Export runtime code hashes from this Genesis"}, {"records", "Export Genesis records"}, {"source-profiles", "Export approved settlement source profile ranges"},
-		{"authenticate", "Authenticate the Genesis L1 anchor"}, {"init", "Install approved Genesis databases"},
-		{"verify", "Verify installed Genesis databases"},
+		{"generate", "Generate the fresh execution state and candidate commitments"},
+		{"build", "Build Genesis commitments"},
+		{"authenticate", "Authenticate the Genesis L1 anchor"},
 	} {
 		root.AddCommand(genesisOperation(op.name, op.short))
 	}
+	root.AddCommand(cli.Group("inspect", "Inspect approved Genesis data",
+		genesisOperation("records", "Export Genesis records"),
+		genesisOperation("code-hashes", "Export Genesis runtime code hashes"),
+		genesisOperation("source-profiles", "Export approved settlement source profile ranges")))
 	return root
 }
 
@@ -54,12 +58,7 @@ func genesisOperation(name, short string) *cobra.Command {
 	}
 	if name == "init" || name == "verify" {
 		flags.StringVar(&in.dir, "datadir", "", "parent of genesis databases")
-		cmd.PreRunE = func(*cobra.Command, []string) error {
-			if in.dir == "" {
-				return errors.New("--datadir is required")
-			}
-			return nil
-		}
+		cli.RequireFlags(cmd, "datadir")
 	}
 	return cmd
 }
@@ -83,6 +82,12 @@ func (in *genesisInputs) authenticate(cmd *cobra.Command, _ []string) error {
 }
 
 func (in *genesisInputs) execute(cmd *cobra.Command, _ []string) error {
+	if in.network == "" {
+		return errors.New("nonempty --network is required")
+	}
+	if (cmd.Name() == "init" || cmd.Name() == "verify") && in.dir == "" {
+		return errors.New("nonempty --datadir is required")
+	}
 	build := genesis.BuildApproved
 	switch cmd.Name() {
 	case "generate":

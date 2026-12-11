@@ -4,7 +4,7 @@
 
 Trace the unsigned replay inputs and Manifest commitment to the ordered blobs registered in an official publication.
 
-Implementation entry: [da/record.go](../../../da/record.go) / [da/segments.go](../../../da/segments.go) / [da/manifest.go](../../../da/manifest.go) / [crates/da-blob](../../../crates/da-blob) / [cmd/metis-submitter](../../../cmd/metis-submitter). Development evidence: [M0 Blob Binding Independent Review](../../plans/m0.md#blob-binding-independent-review) / [M5 Replay DA Release and Independent Recovery](../../plans/m5.md#replay-da-release-and-independent-recovery).
+Implementation entry: [da/record.go](../../../da/record.go) / [da/segments.go](../../../da/segments.go) / [da/manifest.go](../../../da/manifest.go) / [crates/da-blob](../../../crates/da-blob) / [cmd/metis-da](../../../cmd/metis-da). Development evidence: [M0 Blob Binding Independent Review](../../plans/m0.md#blob-binding-independent-review) / [M5 Replay DA Release and Independent Recovery](../../plans/m5.md#replay-da-release-and-independent-recovery).
 
 ## 1. Objectives, Terminology, and Trust Model
 
@@ -76,7 +76,7 @@ flowchart TD
     R --> F
     F --> B[Bridge consumers]
     S --> T[FinalityTracker]
-    A --> RR[Offline metis-replay]
+    A --> RR[Offline metis-node replay]
     S -->|authenticated publications and Accepted evidence| RR
     T --> N
 ```
@@ -270,6 +270,8 @@ Public network instance, Settlement instance/Profile, Source STF/Codec identity,
 ## 7. DA Tool and Publication Protocol
 
 ### 7.1 Go Services
+
+`metis-da builder run` owns the Prepared Archive write lock and serves Prepared reads in the same process. `metis-da archive serve` opens a closed archive read-only. `metis-da publisher publish` reads Prepared data over HTTP and uses its own transaction journal, S3 credentials and signing key. The node binary owns database recovery and exposes separate signed, finalized and temporary safe replay operations.
 
 ```go
 type ReplaySource interface {

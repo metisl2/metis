@@ -74,7 +74,7 @@ const cli = (cmd, ...args) =>
   execFileSync(
     ...checkpointRecoveryCommand([
       cmd,
-      "--id",
+      "--checkpoint-id",
       id,
       "--registration",
       path(dir + "/" + id + ".registration.json"),
@@ -181,10 +181,11 @@ for (const name of selected ? [selected] : mode === "reorg" ? ["fulu"] : ["fulu"
       const cut = JSON.parse(
         execFileSync(
           ...goCommand(process.env.METIS_EXECUTOR_BIN, "./cmd/metis-executor", [
+            "proof",
             "verify-registration",
             "--work",
             work,
-            "--checkpoint",
+            "--checkpoint-id",
             id,
           ]),
         ),

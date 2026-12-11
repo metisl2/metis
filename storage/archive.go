@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 
@@ -53,6 +54,11 @@ func (b ReplayBundle) TransportPart(part uint64) (ReplayBundle, WitnessIndex, er
 
 // ReadReplayBundle reads the three files used by the numbered offline archive.
 func ReadReplayBundle(root *os.Root, height uint64) (ReplayBundle, error) {
+	return ReadReplayBundleWithHistory(root, height, "")
+}
+
+// ReadReplayBundleWithHistory uses a separate Witness source when supplied.
+func ReadReplayBundleWithHistory(root *os.Root, height uint64, history string) (ReplayBundle, error) {
 	var bundle ReplayBundle
 	name := strconv.FormatUint(height, 10)
 	var err error
@@ -62,7 +68,11 @@ func ReadReplayBundle(root *os.Root, height uint64) (ReplayBundle, error) {
 	if bundle.Witness, err = root.ReadFile(name + ".witness.rlp"); err != nil {
 		return ReplayBundle{}, err
 	}
-	bundle.Source, err = root.ReadFile(name + ".history.json")
+	if history != "" {
+		bundle.Source, err = os.ReadFile(filepath.Join(history, name+".history.json")) // #nosec G304 -- the caller selects the archive.
+	} else {
+		bundle.Source, err = root.ReadFile(name + ".history.json")
+	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return ReplayBundle{}, err
 	}
@@ -71,6 +81,9 @@ func ReadReplayBundle(root *os.Root, height uint64) (ReplayBundle, error) {
 	}
 	return bundle, nil
 }
+
+// GenesisCommitmentsKey binds the consensus database to its approved Genesis.
+const GenesisCommitmentsKey = "genesis"
 
 const CommonHeadKey = "common-head"
 const PendingExecutionRootKey = "pending-execution-root"

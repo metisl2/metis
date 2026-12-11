@@ -4,8 +4,8 @@ export function goCommand(binary, pkg, args) {
 }
 
 export function checkpointRecoveryCommand(args) {
-  return goCommand(process.env.METIS_REPLAY_BIN, "./cmd/metis-replay", [
-    "l1-history",
+  return goCommand(process.env.METIS_DA_BIN, "./cmd/metis-da", [
+    "settlement",
     "checkpoint",
     ...args,
   ]);

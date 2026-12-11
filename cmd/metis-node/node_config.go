@@ -52,7 +52,7 @@ func nodeConfigFlags(cmd *cobra.Command, dir *string) func() (string, *noderun.C
 		bindNodeFlag(flags, flags.StringVar, &cfg.Announce, "announce", "external QUIC multiaddress (defaults to listener addresses)"),
 		bindNodeFlag(flags, flags.IntVar, &cfg.AdminPort, "admin-port", "loopback management port"),
 		bindNodeFlag(flags, flags.StringArrayVar, &cfg.Seeds, "seed", "bootstrap multiaddress with PeerID (repeatable)"),
-		bindNodeFlag(flags, flags.StringArrayVar, &cfg.Archives, "archive", "preferred archive PeerID (repeatable)"),
+		bindNodeFlag(flags, flags.StringArrayVar, &cfg.Archives, "archive-peer", "preferred archive PeerID (repeatable)"),
 		bindNodeFlag(flags, flags.StringVar, &cfg.History.Mode, "history.mode", "history retention mode (full or archive, defaults to full)"),
 		bindNodeFlag(flags, flags.BoolVar, &cfg.History.DisableLogs, "history.logs.disable", "disable and delete the log search index"),
 		bindNodeFlag(flags, flags.Uint64Var, &cfg.History.Transactions, "history.transactions", "recent execution heights indexed by transaction hash (0 indexes all)"),
@@ -81,7 +81,7 @@ func nodeConfigFlags(cmd *cobra.Command, dir *string) func() (string, *noderun.C
 	return func() (string, *noderun.Config, error) {
 		cfg = defaults
 		provided := flags.Changed("config")
-		if err := cfg.load(*dir, *configPath, provided, flags.Changed("dir")); err != nil {
+		if err := cfg.load(*dir, *configPath, provided, flags.Changed("datadir")); err != nil {
 			return "", nil, err
 		}
 		for _, apply := range overrides {

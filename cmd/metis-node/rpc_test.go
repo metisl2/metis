@@ -40,7 +40,7 @@ func TestRunRPCEndpoints(t *testing.T) {
 	run := func(ctx context.Context, args ...string) error {
 		cmd := nodeCommand()
 		cmd.SilenceUsage = true
-		cmd.SetArgs(append([]string{"run", "--dir", dir}, args...))
+		cmd.SetArgs(append([]string{"run", "--datadir", dir}, args...))
 		return cmd.ExecuteContext(ctx)
 	}
 	getAdmin := func(ctx context.Context, path string) (*http.Response, error) {

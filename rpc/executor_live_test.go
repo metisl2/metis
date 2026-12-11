@@ -436,7 +436,7 @@ func submitDuringProofOutage(t *testing.T, work string) {
 	if err = os.WriteFile(file, input, 0600); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.CommandContext(t.Context(), "go", "run", "./cmd/metis-executor", "serve", "--once", "--config", file)
+	cmd := exec.CommandContext(t.Context(), "go", "run", "./cmd/metis-executor", "run", "--once", "--config", file)
 	cmd.Dir = ".."
 	output, err := cmd.CombinedOutput()
 	if err == nil {
@@ -449,7 +449,7 @@ func submitDuringProofOutage(t *testing.T, work string) {
 		LastError       string
 	}](filepath.Join(work, "executor-nonce.status.json"))
 	if err != nil || account.LastError != "" || account.Head == nil || account.NextNonce == nil || account.PendingExposure == nil || !account.PendingExposure.UnboundedDA || account.PendingExposure.OperatingTotalWei == nil || account.PendingExposure.OperatingTotalWei.Sign() <= 0 {
-		t.Fatalf("execution account did not reserve its signed fee exposure during proof source outage: %+v %v", account, err)
+		t.Fatalf("execution account did not reserve its signed fee exposure during proof source outage: %+v %v; executor output: %s", account, err, output)
 	}
 	observed, err := json.Marshal(account)
 	if err != nil {

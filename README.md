@@ -14,6 +14,17 @@ node tools/devnet/network.mjs status
 
 The status output lists one Validator, two Sequencers, and two Relays. Stop the devnet with `make core-devnet-down`. Run `make check` for the [full development checks](docs/development.md).
 
+## Production commands
+
+`make build-go` writes the following commands to `build/`.
+
+| Command | Responsibilities |
+| --- | --- |
+| `metis-node` | Run nodes, manage Genesis and history, and recover state. |
+| `metis-da` | Build, serve, publish, and verify data availability and settlement artifacts. |
+| `metis-executor` | Index, publish proofs, and execute cross-chain messages. |
+| `metis-key` | Generate encrypted keys and prepare native public keys and proofs. |
+
 ## Documentation
 
 - [Genesis and Local Ethereum L1](docs/guides/genesis-and-l1.md)

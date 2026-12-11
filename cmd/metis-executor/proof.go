@@ -21,7 +21,7 @@ func proofCommand() *cobra.Command {
 	var origin, domainFile, id string
 	var nonce, width uint64
 	var budget int64
-	cmd := &cobra.Command{Use: "proof", Short: "Open a historical range using static HTTP objects", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+	cmd := &cobra.Command{Use: "open", Short: "Open a historical range using static HTTP objects", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		origin, err := url.Parse(origin)
 		if err != nil {
 			return err

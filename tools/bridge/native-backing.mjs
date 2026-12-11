@@ -138,7 +138,7 @@ const cut = parseProtocolJSON(
   execFileSync(
     ...checkpointRecoveryCommand([
       "verify-accepted",
-      "--id",
+      "--checkpoint-id",
       checkpoint,
       "--registration",
       path("accepted-finality", checkpoint + ".registration.json"),
@@ -148,8 +148,11 @@ const cut = parseProtocolJSON(
       String(authority.gloasEpoch),
       "--accounts",
       path(filename),
+      "--route",
       path("route.json"),
+      "--accepted-id",
       acceptedID,
+      "--accepted-evidence",
       ev,
     ]),
   ),

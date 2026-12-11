@@ -51,5 +51,5 @@ bash tools/l1/capture.sh "$work"
 node tools/da/deploy-local.mjs "$work"
 mkdir "$work/history"
 METIS_MIXED_SIGNER_DIR="$PWD/$work/signer" METIS_L1_SOURCES="$PWD/$work/sources.json" METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_MIXED_HISTORY="$PWD/$work/history" go test -count=1 -run '^TestMixedHistory$' ./node
-go run ./cmd/metis-replay files --network "$work/source" --datadir "$work/producer" --history "$work/history" --count 5 > "$work/head.json"
+go run ./cmd/metis-node replay signed --network "$work/source" --datadir "$work/producer" --records "$work/history" --through 5 > "$work/head.json"
 bash tools/da/reorg-range.sh "$work"

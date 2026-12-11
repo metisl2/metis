@@ -5,10 +5,22 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/cockroachdb/pebble/v2"
 )
 
 const ReplayGenerationPrefix = ".da-replay-"
 const ReplayConflictFile = ".da-replay-conflict"
+
+// StoreLockedReplayConflict retains conflict evidence in the previous generation
+// without giving up the lock held by the replay workspace.
+func StoreLockedReplayConflict(path string, lock *pebble.Lock, evidence []byte) error {
+	db, err := pebble.Open(path, &pebble.Options{Lock: lock, ErrorIfNotExists: true})
+	if err != nil {
+		return err
+	}
+	return errors.Join(db.Set([]byte(conflictEvidenceKey), evidence, pebble.Sync), db.Close())
+}
 
 // ReplayGeneration identifies the active generation of an offline replay
 // workspace. A regular Genesis directory has no managed generation.

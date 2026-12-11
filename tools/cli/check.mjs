@@ -1,0 +1,227 @@
+// Exercise the packaged commands, including group and parse error exit statuses.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import {
+  copyFileSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const tree = {
+  "metis-node": {
+    init: null,
+    run: null,
+    status: null,
+    version: null,
+    genesis: {
+      generate: null,
+      build: null,
+      authenticate: null,
+      inspect: { records: null, "code-hashes": null, "source-profiles": null },
+      "publish-migration": null,
+    },
+    replay: { signed: null, finalized: null, safe: null },
+    snapshot: { export: null, import: null },
+    history: {
+      "prune-witnesses": null,
+      "prune-signatures": null,
+      l1: { import: null, export: null, verify: null, repair: null, offer: null },
+    },
+    proof: { verify: null, import: null },
+    db: { verify: null },
+  },
+  "metis-da": {
+    builder: { run: null, build: null },
+    publisher: { publish: null, status: null },
+    archive: { serve: null, "fetch-blob": null },
+    inputs: { export: null, pin: null, unpin: null, release: null },
+    settlement: {
+      publications: { collect: null, verify: null },
+      checkpoint: { build: null, verify: null, "verify-accepted": null, "verify-block": null },
+    },
+  },
+  "metis-key": { generate: null, native: { public: null, reveal: null, "genesis-proof": null } },
+  "metis-executor": {
+    run: null,
+    status: null,
+    index: { metis: null, ethereum: null },
+    publication: { publish: null, rebuild: null },
+    proof: { open: null, "verify-registration": null },
+    transactions: null,
+    "refund-candidate": null,
+    reserve: { list: null, recover: null },
+  },
+};
+
+function execute(binary, args, failure, failureCode = 1, failureOutput = "") {
+  const result = spawnSync("build/" + binary, args, { encoding: "utf8" });
+  if (result.error) throw result.error;
+  const path = [binary, ...args].join(" ");
+  if (failure) {
+    assert.equal(result.status, failureCode, path);
+    assert.match(result.stderr, failure, path);
+    assert.equal(result.stdout, failureOutput, path);
+  } else {
+    assert.equal(result.status, 0, path + "\n" + result.stderr);
+    assert.equal(result.stderr, "", path);
+  }
+  return result.stdout;
+}
+
+function check(binary, path, children) {
+  const help = execute(binary, [...path, "--help"]);
+  assert.match(help, /^Usage:/m, path.join(" "));
+  if (children === null) {
+    execute(binary, [...path, "--invalid-option"], /unknown flag/);
+    return;
+  }
+  const listed =
+    help
+      .split("Available Commands:\n")[1]
+      ?.split("\n\n")[0]
+      .split("\n")
+      .map((line) => line.trim().split(/\s+/)[0])
+      .filter((name) => name !== "help") ?? [];
+  assert.deepEqual(listed.sort(), Object.keys(children).sort(), [binary, ...path].join(" "));
+  execute(binary, path, /subcommand is required/);
+  execute(binary, [...path, "invalid-command"], /unknown command/);
+  for (const [name, subcommands] of Object.entries(children)) {
+    check(binary, [...path, name], subcommands);
+  }
+}
+
+for (const [binary, commands] of Object.entries(tree)) check(binary, [], commands);
+execute("metis-node", ["init", "--network", "absent"], /required.*datadir/);
+execute("metis-node", ["init", "--network", "absent", "--datadir="], /nonempty --datadir/);
+execute("metis-node", ["db", "verify", "--network", "absent", "--datadir="], /nonempty --datadir/);
+execute("metis-node", ["replay", "signed"], /required.*records/);
+execute(
+  "metis-node",
+  [
+    "replay",
+    "signed",
+    "--network",
+    "n",
+    "--datadir",
+    "d",
+    "--records",
+    "r",
+    "--through",
+    "1",
+    "--batch",
+    "b",
+  ],
+  /none of the others can be/,
+);
+execute(
+  "metis-node",
+  [
+    "replay",
+    "finalized",
+    "--network",
+    "n",
+    "--datadir",
+    "d",
+    "--route",
+    "r",
+    "--accepted-id",
+    "0x" + "11".repeat(32),
+    "--through",
+    "1",
+    "--l1-evidence",
+    "e",
+    "--history",
+    "h",
+  ],
+  /at least one of the flags/,
+);
+for (const flag of ["--datadir", "--resume", "--snapshot-datadir"]) {
+  execute("metis-node", ["replay", "safe", flag], /unknown flag/);
+}
+for (const mode of ["safe", "finalized"]) {
+  const args = [
+    "replay",
+    mode,
+    "--network",
+    "absent",
+    "--route",
+    "r",
+    "--l1-references",
+    "l1",
+    "--accepted-id",
+    "0x" + "11".repeat(32),
+    "--through",
+    "1",
+    "--history=",
+  ];
+  if (mode === "finalized") args.push("--datadir", "d", "--l1-evidence", "e");
+  execute("metis-node", args, /nonempty .*--history/);
+}
+execute("metis-node", ["history", "prune-signatures", "--from", "1"], /unknown flag/);
+execute("metis-node", ["history", "prune-signatures", "--datadir="], /--datadir is required/);
+execute("metis-node", ["proof", "verify", "c", "j", "a", "--network", "n"], /must all be set/);
+execute(
+  "metis-node",
+  ["proof", "verify", "c", "j", "a", "--network=", "--datadir="],
+  /nonempty --datadir and --network must be provided together/,
+);
+execute("metis-node", ["proof", "import", "c", "j", "a"], /required.*datadir/);
+execute("metis-da", ["builder", "build", "--node", "n"], /unknown flag/);
+execute("metis-da", ["publisher", "publish", "b", "--archive", "a"], /unknown flag/);
+execute("metis-da", ["archive", "serve", "--network", "n"], /unknown flag/);
+execute(
+  "metis-da",
+  ["inputs", "export", "batch", "--datadir=", "--archive", "db", "--network", "n", "--route", "r"],
+  /nonempty .*--datadir/,
+);
+execute("metis-key", ["native", "public", "--instance", "n"], /at least one of the flags/);
+execute("metis-executor", ["index", "ethereum", "--through", "1"], /unknown flag/);
+const finalizedHelp = execute("metis-node", ["replay", "finalized", "--help"]);
+assert.match(finalizedHelp, /at least one of --archive-config and --l1-references/);
+assert.match(finalizedHelp, /Required flags\n.*--datadir/);
+const checkpointHelp = execute("metis-da", ["settlement", "checkpoint", "verify", "--help"]);
+assert.match(checkpointHelp, /Required flags\n.*--checkpoint-id/);
+assert.match(execute("metis-da", ["publisher", "publish", "--help"]), /S3 write access/);
+assert.match(
+  execute("metis-node", ["snapshot", "export", "--help"]),
+  /Specify the closed node directory with --datadir/,
+);
+assert.match(
+  execute("metis-key", ["native", "public", "--help"]),
+  /--key-file and --password-file .* or --kms-key-arn/,
+);
+const batch = mkdtempSync(join(tmpdir(), "metis-cli-batch-"));
+try {
+  const fixture = "spec/testvectors/da/segment";
+  const vector = JSON.parse(readFileSync(join(fixture, "manifest.json")));
+  const manifest = join(batch, "manifest.json");
+  const blob = join(batch, "0.blob");
+  const destination = join(batch, "data");
+  writeFileSync(manifest, JSON.stringify(vector.Manifest));
+  writeFileSync(join(batch, "blob-hashes.json"), JSON.stringify(vector.BlobVersionedHashes));
+  const args = [
+    "replay",
+    "signed",
+    "--network",
+    "spec/genesis",
+    "--batch",
+    batch,
+    "--datadir",
+    destination,
+    "--records",
+    "",
+  ];
+  writeFileSync(blob, "");
+  execute("metis-node", args, /blob/i, 3, "0\n");
+  copyFileSync(join(fixture, "blob.bin"), blob);
+  execute("metis-node", args, /SIGNATURE_AUTH_PENDING/, 2);
+  assert.equal(existsSync(join(destination, "genesis")), false);
+} finally {
+  rmSync(batch, { recursive: true, force: true });
+}
+console.log("Four production command trees, help, and invalid inputs verified");

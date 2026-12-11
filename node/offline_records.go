@@ -1,0 +1,82 @@
+package node
+
+import (
+	"encoding/json"
+	"errors"
+	"path/filepath"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/ethdb/pebble"
+
+	"github.com/metisl2/metis/chainview"
+	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/storage"
+)
+
+// WithOfflineRecords reads the published consensus history without running
+// startup recovery or opening any writable state database.
+func WithOfflineRecords(dir string, image *genesis.Image, read func(chainview.Records) error) (err error) {
+	if err := image.VerifyBase(dir); err != nil {
+		return err
+	}
+	db, err := pebble.New(filepath.Join(dir, "genesis", "cl"), 16, 16, "", true)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, db.Close()) }()
+	profile := image.ConsensusProfile()
+	genesisRecords := chainview.NewRecords(protocol.Head{}, image, nil, db, profile.AnchorRoot, nil)
+	head := genesisRecords.GenesisHead()
+	if found, err := db.Has([]byte(storage.CommonHeadKey)); err != nil {
+		return err
+	} else if found {
+		data, err := db.Get([]byte(storage.CommonHeadKey))
+		if err != nil {
+			return err
+		}
+		if err := protocol.UnmarshalSSZ(&head, data); err != nil {
+			return err
+		}
+	}
+	var base *protocol.Head
+	if found, err := db.Has([]byte(snapshotBaseKey)); err != nil {
+		return err
+	} else if found {
+		data, err := db.Get([]byte(snapshotBaseKey))
+		if err != nil {
+			return err
+		}
+		var saved durableSnapshot
+		if err := json.Unmarshal(data, &saved); err != nil {
+			return err
+		}
+		accepted, err := saved.Base.Accepted(image, saved.Trust)
+		if err != nil {
+			return err
+		}
+		base = &accepted.Head
+	}
+	el, err := pebble.New(filepath.Join(dir, "genesis", "el"), 16, 16, "", true)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, el.Close()) }()
+	execution := rawdb.NewDatabase(el)
+	if rawdb.ReadHeadBlockHash(execution) != head.ExecutionHash || rawdb.ReadHeadHeaderHash(execution) != head.ExecutionHash {
+		return errors.New("execution installation differs from the published common head")
+	}
+	header := rawdb.ReadHeader(execution, head.ExecutionHash, head.E)
+	if header == nil || header.Root != head.ExecutionRoot {
+		return errors.New("execution header differs from the published common head")
+	}
+	return read(chainview.NewRecords(head, image, base, db, profile.AnchorRoot, func(hash common.Hash) *types.Header {
+		number, ok := rawdb.ReadHeaderNumber(execution, hash)
+		if !ok {
+			return nil
+		}
+		return rawdb.ReadHeader(execution, hash, number)
+	}))
+}

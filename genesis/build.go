@@ -445,7 +445,7 @@ func (i *Image) writeCL(path string) error {
 		var meta []byte
 		meta, err = json.Marshal(i.Commitments)
 		if err == nil {
-			err = rows.Put([]byte("genesis"), meta)
+			err = rows.Put([]byte(storage.GenesisCommitmentsKey), meta)
 		}
 	}
 	if err == nil {
@@ -520,19 +520,28 @@ func (i *Image) Verify(dir string) error {
 
 // VerifyBase authenticates Genesis in databases that also contain successors and pending commits.
 func (i *Image) VerifyBase(dir string) error { return i.check(filepath.Join(dir, "genesis"), false) }
-func (i *Image) check(path string, initial bool) error {
-	cl, err := pebble.New(filepath.Join(path, "cl"), 16, 16, "", true)
-	if err != nil {
-		return fmt.Errorf("open CL: %w", err)
-	}
-	defer func() { _ = cl.Close() }()
-	meta, err := cl.Get([]byte("genesis"))
+
+// VerifyConsensusIdentity checks the approved Genesis commitment against an open CL store.
+func (i *Image) VerifyConsensusIdentity(db ethdb.KeyValueReader) error {
+	meta, err := db.Get([]byte(storage.GenesisCommitmentsKey))
 	if err != nil {
 		return err
 	}
 	var stored Commitments
 	if err = json.Unmarshal(meta, &stored); err != nil || stored != i.Commitments {
 		return errors.New("CL genesis commitments differ")
+	}
+	return nil
+}
+
+func (i *Image) check(path string, initial bool) error {
+	cl, err := pebble.New(filepath.Join(path, "cl"), 16, 16, "", true)
+	if err != nil {
+		return fmt.Errorf("open CL: %w", err)
+	}
+	defer func() { _ = cl.Close() }()
+	if err := i.VerifyConsensusIdentity(cl); err != nil {
+		return err
 	}
 	ledger, err := i.installedCustody(cl)
 	if err != nil {

@@ -16,8 +16,8 @@ if [[ -e "$destination" ]]; then
   fi
   destination=$destination.${work##*.}
 fi
-go build -o "$work/metis-replay" ./cmd/metis-replay
-l1_history=("$work/metis-replay" l1-history --source "$l1/source" --references "$l1/sources.json" --seed-source-anchor)
+go build -o "$work/metis-l1-fixture" ./tools/devnet/l1-history
+l1_history=("$work/metis-l1-fixture" --network "$l1/source" --l1-references "$l1/sources.json" --seed-source-anchor)
 
 if [[ ${3:-} == gloas ]]; then
   # Sample from the first post-fork attestation; the collector verifies its proof.
@@ -36,7 +36,7 @@ fi
 first=""
 while :; do
   sample=$(mktemp -d "$work/observation.XXXXXX")
-  "${l1_history[@]}" --archive "$sample" --count 1 --export "$sample/export" > "$sample/anchor.json"
+  "${l1_history[@]}" --l1-history-dir "$sample" --count 1 --output "$sample/export" > "$sample/anchor.json"
   if [[ ${3:-} == gloas ]]; then
     if ! jq -e '.Evidence.light.version == "gloas"' "$sample/export/000001.history.json" >/dev/null; then
       rm -rf "$sample"
@@ -62,7 +62,7 @@ while :; do
   sleep 1
 done
 # Restart the collector and extend the selected history from its archived tip.
-"${l1_history[@]}" --archive "$first" --count 2 --export "$first/extended"
+"${l1_history[@]}" --l1-history-dir "$first" --count 2 --output "$first/extended"
 cp "$first/extended/000002.history.json" "$out/2.history.json"
 cp "$l1/source"/{manifest.json,authority.json,evidence.json,commitments.json,execution.l2state} "$out/"
 for runtime in "$l1/source"/0x*.bin; do
@@ -75,11 +75,11 @@ if [[ ${3:-} == gloas ]]; then
     jq -e '.data.message.body.signed_execution_payload_bid.message | {slot,block_hash,parent_block_hash}' > "$out/bid.json"
   METIS_REPLAY_HISTORY_DIR="$out" go test -count=1 ./l1source -run '^TestGloasCapture$'
 fi
-go run ./cmd/metis-node genesis records --network "$out" > "$out/genesis_state.json"
+go run ./cmd/metis-node genesis inspect records --network "$out" > "$out/genesis_state.json"
 METIS_SOURCE_HISTORY="$out/1.history.json" METIS_ALTERNATE_HISTORY="$out/1.alternate.history.json" \
   METIS_MIXED_HISTORY="$out" METIS_GENESIS_SOURCE_DIR="$out" METIS_L1_SOURCES="$l1/sources.json" \
   go test -count=1 ./node -run '^TestMixedHistory$'
-go run ./cmd/metis-replay files --network "$out" --history "$out" --datadir "$work/replay" --count 5 --expected-head "$out/head.json"
+go run ./cmd/metis-node replay signed --network "$out" --records "$out" --datadir "$work/replay" --through 5 --expected-head "$out/head.json"
 METIS_REPLAY_HISTORY_DIR="$out" cargo test --locked -p metis-protocol --test consensus publication_history
 # Publish only after both replays pass. rename fails if a populated directory
 # appeared at the requested name while the capture was running.

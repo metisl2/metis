@@ -32,7 +32,7 @@ Inherits the specification hierarchy from the main specification §0.2. The main
 | Execute | SourceNonce sequential scanning, non-blocking independent message state, events and backoff recheck; adaptive Gas/DA/byte/resource batching; normal transactions, bidirectional parallel processing |
 | Transaction Management | Share the Go Library; each coordinator for a NonceDomain and normal transactions are not included in the transaction; they will be included and then advanced; persistent signing original text, replacement/cancellation/Reorg recovery |
 | Persistence | Independent Pebble v2, with module-based Namespace; atomic index submission, task Journal, conditional writing of external objects, and CAS-based index discovery; independent backup and redundant recovery |
-| Run | `metis-executor serve` selects proof publication, authorized execution, or both through its service configuration. Worker accounts and budgets are scoped independently. Signers use Local Keystore or AWS KMS. |
+| Run | `metis-executor run` selects proof publication, authorized execution, or both through its service configuration. Worker accounts and budgets are scoped independently. Signers use Local Keystore or AWS KMS. |
 | Funding Support | Automatic index for two-way refund eligibility; Proof/submission based on needs; Claim queries, reconciliation, unsigned transactions; No ownership or governance keys |
 | Delivery | T25, EX01–EX16; Access control for the corresponding direction bridge production, does not block the core bootstrap-first; optional for independent inspection execution |
 

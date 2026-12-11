@@ -9,7 +9,7 @@ RUN --mount=type=bind,target=/src \
     --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
     test -d .git \
     && go build -mod=readonly -trimpath -buildvcs=true -o /out/ \
-    ./cmd/metis-node ./cmd/metis-submitter ./cmd/metis-replay ./cmd/metis-executor \
+    ./cmd/metis-node ./cmd/metis-da ./cmd/metis-executor \
     && mkdir -p /runtime/data /service-home
 
 FROM ghcr.io/foundry-rs/foundry:v1.10.1 AS contracts
@@ -36,14 +36,9 @@ FROM runtime AS service
 COPY --from=go-build --chown=10001:10001 /service-home/ /home/metis/
 ENV HOME=/home/metis
 
-FROM service AS metis-submitter
-COPY --from=go-build /out/metis-submitter /usr/local/bin/metis-submitter
-ENTRYPOINT ["/usr/local/bin/metis-submitter"]
-CMD ["--help"]
-
-FROM service AS metis-replay
-COPY --from=go-build /out/metis-replay /usr/local/bin/metis-replay
-ENTRYPOINT ["/usr/local/bin/metis-replay"]
+FROM service AS metis-da
+COPY --from=go-build /out/metis-da /usr/local/bin/metis-da
+ENTRYPOINT ["/usr/local/bin/metis-da"]
 CMD ["--help"]
 
 FROM service AS metis-executor

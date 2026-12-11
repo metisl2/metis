@@ -23,7 +23,8 @@ import { parseArgs } from "node:util";
 
 export const nodes = ["relay-a", "relay-b", "validator", "sequencer-a", "sequencer-b"];
 const binary = resolve("build/metis-node");
-const memberCommand = ["devnet", "run"];
+const memberBinary = resolve("build/metis-devnet");
+const memberCommand = ["run"];
 
 export const publicNodes = [...nodes, "archive", "archive-b", "full"];
 
@@ -45,7 +46,7 @@ function checkNetworkMode(root, publicNetwork) {
       throw Error(
         "standalone node configuration in " +
           path +
-          "; use metis-node run --dir " +
+          "; use metis-node run --datadir " +
           JSON.stringify(dirname(path)),
       );
     if ((config.Public ?? false) !== publicNetwork) {
@@ -72,7 +73,7 @@ export function prepare(root, port, publicNetwork = false, fixture) {
         if (!existsSync(target)) copyFileSync(join("spec/genesis", name), target);
       }
       if (!existsSync(join(source, "manifest.json"))) {
-        execFileSync(binary, ["devnet", "manifest", "--network", source]);
+        execFileSync(memberBinary, ["manifest", "--network", source]);
       }
       const candidate = execFileSync(binary, ["genesis", "generate", "--network", source]);
       const target = join(source, "commitments.json");
@@ -81,10 +82,10 @@ export function prepare(root, port, publicNetwork = false, fixture) {
     }
   }
   if (!initialized) {
-    const args = ["devnet", "init", "--dir", root];
+    const args = ["init", "--dir", root];
     if (publicNetwork) args.push("--public");
     if (port !== undefined) args.push("--base-port", port);
-    execFileSync(binary, args, { stdio: "inherit" });
+    execFileSync(memberBinary, args, { stdio: "inherit" });
   }
 }
 
@@ -99,7 +100,8 @@ function livePid(directory) {
   if (!Number.isSafeInteger(pid) || pid <= 0) throw Error("invalid pid in " + directory);
   const ps = spawnSync("ps", ["-ww", "-p", String(pid), "-o", "command="], { encoding: "utf8" });
   if (ps.error) throw ps.error;
-  const memberPrefix = [binary, ...memberCommand, "--dir", directory, "--network"].join(" ") + " ";
+  const memberPrefix =
+    [memberBinary, ...memberCommand, "--dir", directory, "--network"].join(" ") + " ";
   if (ps.status === 0 && ps.stdout.trimStart().startsWith(memberPrefix)) return pid;
 }
 
@@ -119,7 +121,7 @@ export async function start(
     const log = openSync(join(directory, "node.log"), "a");
     try {
       child = spawn(
-        binary,
+        memberBinary,
         [
           ...memberCommand,
           "--dir",
@@ -242,7 +244,7 @@ export async function exportHistory(root, name, height, target, source = join(ro
   try {
     for (const file of freshNetworkFiles(source))
       copyFileSync(join(source, file), join(stage, file));
-    const records = execFileSync(binary, ["genesis", "records", "--network", stage]);
+    const records = execFileSync(binary, ["genesis", "inspect", "records", "--network", stage]);
     writeFileSync(join(stage, "genesis_state.json"), records);
     const { GenesisBlockID } = JSON.parse(readFileSync(join(stage, "commitments.json"), "utf8"));
     let head;

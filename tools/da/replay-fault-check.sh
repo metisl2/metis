@@ -9,21 +9,21 @@ accepted=$(jq -er .acceptedID "$work/$name.accepted.json")
 through=$(jq -er .height "$work/$name.accepted.json")
 evidence="$work/publication-evidence-$name"
 run=$(mktemp -d "$work/replay-fault.XXXXXX")
-go build -o "$run/metis-replay" ./cmd/metis-replay
+go build -o "$run/" ./cmd/metis-node ./cmd/metis-da
 common=(--network "$work/source" --route "$work/route.json" --accepted-id "$accepted" --through "$through")
 cp -R "$evidence" "$run/corrupt"
 publication=$(jq -er '.Ranges[0].Register.blockNumber' "$evidence/publications.json")
 receipt="$run/corrupt/$((publication)).block.json"
 jq '.Receipts[0].cumulativeGasUsed = "0x1"' "$receipt" > "$receipt.tmp"
 mv "$receipt.tmp" "$receipt"
-if "$run/metis-replay" l1-history verify-publications "${common[@]}" --l1-evidence "$run/corrupt" > "$run/corrupt.log" 2>&1; then
+if "$run/metis-da" settlement publications verify "${common[@]}" --l1-evidence "$run/corrupt" > "$run/corrupt.log" 2>&1; then
   echo "Accepted a corrupt receipt under the archived execution header" >&2
   exit 1
 fi
 rg 'transactions or receipts differ from canonical header' "$run/corrupt.log" >/dev/null
 cp -R "$work/history" "$run/interrupted-history"
 printf '{' > "$run/interrupted-history/$through.history.json"
-replay=("$run/metis-replay" da "${common[@]}" --l1-evidence "$evidence" --archive-config "$METIS_DA_ARCHIVE_CONFIG" --datadir "$run/replay")
+replay=("$run/metis-node" replay finalized "${common[@]}" --l1-evidence "$evidence" --archive-config "$METIS_DA_ARCHIVE_CONFIG" --datadir "$run/replay")
 if "${replay[@]}" --history "$run/interrupted-history" > "$run/interrupted.json" 2>"$run/interrupted.log"; then
   echo "Replay accepted invalid history at H$through" >&2
   exit 1

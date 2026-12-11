@@ -10,6 +10,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/rpc"
 
+	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/l1source"
@@ -23,6 +24,10 @@ type CanonicalSettlement struct {
 	ChainID     string
 	Execution   string
 	Head        protocol.Head
+}
+
+func (c CanonicalSettlement) Target() da.SettlementTarget {
+	return da.SettlementTarget{ChainID: c.ChainID, GenesisHash: c.GenesisHash, Address: c.Address, Instance: c.Instance, Profile: c.SettlementProfile}
 }
 
 // ReadCanonicalSettlement selects the configured CL/EL pair's live canonical

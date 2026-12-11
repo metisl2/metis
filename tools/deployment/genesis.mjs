@@ -13,9 +13,20 @@ export function genesisConfig(stage, settings, local) {
   const json = (file) => parseProtocolJSON(readFileSync(file));
   const genesis = (command) =>
     parseProtocolJSON(
-      execFileSync("go", ["run", "./cmd/metis-node", "genesis", command, "--network", dir], {
-        maxBuffer: 16 * 1024 * 1024,
-      }),
+      execFileSync(
+        "go",
+        [
+          "run",
+          "./cmd/metis-node",
+          "genesis",
+          ...(command === "build" ? [command] : ["inspect", command]),
+          "--network",
+          dir,
+        ],
+        {
+          maxBuffer: 16 * 1024 * 1024,
+        },
+      ),
     );
   const m = local?.manifest ?? json(join(dir, "manifest.json"));
   const authority = json(join(dir, "authority.json"));

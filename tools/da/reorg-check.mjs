@@ -65,11 +65,12 @@ assert.equal((await reader.getTransactionReceipt({ hash: repriced })).logs.at(-1
 assert.equal(await registered(), 1n);
 const firstBlock = await reader.getBlock({ blockNumber: 0n });
 const status = execFileSync(
-  process.env.METIS_SUBMITTER_BIN ?? "build/metis-submitter",
+  process.env.METIS_DA_BIN ?? "build/metis-da",
   [
-    "publication-status",
+    "publisher",
+    "status",
     batch,
-    "--network",
+    "--l1-genesis-hash",
     firstBlock.hash,
     "--contract",
     address,

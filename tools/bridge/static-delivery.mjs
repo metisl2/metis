@@ -114,6 +114,7 @@ async function compareGo(base, outbox, ref, tx, nonce = 0, width = 1) {
           "run",
           "./cmd/metis-executor",
           "proof",
+          "open",
           "--origin",
           base,
           "--source-domain",

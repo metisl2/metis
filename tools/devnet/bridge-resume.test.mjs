@@ -224,8 +224,8 @@ test("resume a settlement with accepted parts after interruption before finality
 
   // The replay and Ethereum submissions already succeeded. Reject any second acceptance attempt.
   writeFileSync(
-    join(work, "metis-replay"),
-    '#!/bin/sh\ntest "$1" = files && test "$2" = --resume\n',
+    join(work, "metis-node"),
+    '#!/bin/sh\ntest "$1" = replay && test "$2" = signed && test "$3" = --resume\n',
     {
       mode: 0o700,
     },

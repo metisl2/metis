@@ -204,7 +204,7 @@ Starting from the checkpoint’s actual state root, the History Guest uses the a
 
 ### 10.4 HistoryRegistry Registration and Operation
 
-The offline `metis-replay l1-history checkpoint` command builds and verifies historical execution openings and verifies specific Accepted records. For trusted use, the caller independently confirms the checkpoint ID in the approved HistoryRegistry and supplies the preset and Gloas epoch fixed for that registry.
+The offline `metis-da settlement checkpoint` command builds and verifies historical execution openings and verifies specific Accepted records. For trusted use, the caller independently confirms the checkpoint ID in the approved HistoryRegistry and supplies the preset and Gloas epoch fixed for that registry.
 
 T17F is responsible for checkpoint authentication, verification of required historical coverage, registration materials, and query/submission interfaces; T21 is responsible for deploying actual registration tasks, defining operational responsibilities, configuring Ethereum working accounts and independent ETH budgets, and conducting continuous monitoring and fault recovery. Registration uses the public entry point specified in §10.3, and any entity can submit valid authentication; the operational responsibilities do not add contract Owner, exclusive submission permissions, or root authority. The Proof-only Executor may operate by requesting and reading materials, without needing an L1 private key; the on-chain authentication for specific Accepted Finality/RootIdentity is submitted based on actual consumption needs, without actively sending authentication transactions for each RootRef.
 

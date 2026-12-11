@@ -46,7 +46,7 @@ fi
 if [[ ${1:-} == capacity ]]; then
   METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_CAPACITY_HISTORY="$PWD/$work/history" go test -count=1 -v ./node -run '^TestSettlementBlobCapacity$'
   height=$(find "$work/history" -name '*.ssz' | wc -l | tr -d ' ')
-  go run ./cmd/metis-replay files --network "$work/source" --datadir "$work/producer" --history "$work/history" --count "$height" > "$work/head.json"
+  go run ./cmd/metis-node replay signed --network "$work/source" --datadir "$work/producer" --records "$work/history" --through "$height" > "$work/head.json"
   node tools/genesis/register-checkpoint.mjs "$work" settlement-gloas
   bash tools/da/prepare-range.sh "$work" gloas "$height" --none
   jq -se 'length==1 and (.[0].BlobVersionedHashes|length)==133' "$work/gloas.batch.json" >/dev/null
@@ -55,7 +55,7 @@ if [[ ${1:-} == capacity ]]; then
   node tools/da/accept-local.mjs "$work" gloas
   node tools/da/accept-local.mjs "$work" tail gloas
   jq -e --slurpfile first "$work/gloas.accepted.json" --slurpfile head "$work/backlog-head.json" '.height==$head[0].H and .nonce==$first[0].nonce+1' "$work/tail.accepted.json" >/dev/null
-  go run ./cmd/metis-replay files --network "$work/source" --datadir "$work/independent" --history "$work/history" --count "$(jq -er .H "$work/backlog-head.json")" --expected-head "$work/backlog-head.json"
+  go run ./cmd/metis-node replay signed --network "$work/source" --datadir "$work/independent" --records "$work/history" --through "$(jq -er .H "$work/backlog-head.json")" --expected-head "$work/backlog-head.json"
   accepted=$(jq -er .acceptedID "$work/tail.accepted.json")
   node tools/genesis/register-checkpoint.mjs "$work" consume-accepted "$accepted"
   jq -e .checkpoint "$work/window/accepted-$accepted.json" > "$work/window/settlement-gloas.json"
@@ -70,6 +70,9 @@ if [[ ${1:-} == capacity ]]; then
   exit
 fi
 METIS_L1_SOURCES="$PWD/$work/sources.json" METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_MIXED_HISTORY="$PWD/$work/history" go test -count=1 -run '^TestMixedHistory$' ./node
-go run ./cmd/metis-replay files --network "$work/source" --datadir "$work/producer" --history "$work/history" --count 5 > "$work/head.json"
+go run ./cmd/metis-node replay signed --network "$work/source" --datadir "$work/producer" --records "$work/history" --through 5 > "$work/head.json"
 bash tools/da/settlement-ranges.sh "$work" "${1:-}"
-if [[ ${1:-} == snapshot ]]; then bash tools/da/snapshot-check.sh "$work"; fi
+case ${1:-} in
+  safe) bash tools/da/replay-fault-check.sh "$work" ;;
+  snapshot) bash tools/da/snapshot-check.sh "$work" ;;
+esac

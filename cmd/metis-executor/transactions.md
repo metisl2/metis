@@ -24,8 +24,8 @@ Use hexadecimal for hashes and addresses and JSON numbers for integers in `opera
 Prepare a new worker key with the standalone generator, then use its reported `Address` as `Domain.Sender`. Apply the normal account authorization and funding procedure before use.
 
 ```sh
-make metis-keystore-build
-build/metis-keystore generate --algorithm secp256k1 --key-file executor.json --password-file executor.password
+make metis-key-build
+build/metis-key generate --algorithm secp256k1 --key-file executor.json --password-file executor.password
 ```
 
 Reuse an already provisioned V1 file for an existing sender. To keep a sender whose key is in a pre-V1 file, prepare a V1 file from its key material using the V1 library. Otherwise authorize and fund a newly generated sender. A KMS worker uses `KMSKeyARN` in place of the local key and password fields. [Metis Keystore V1](../../docs/design/keystore-v1.md)
@@ -67,7 +67,7 @@ Each execution round atomically updates `<Journal>.status.json`. It reports the 
 ```sh
 go test -count=1 ./executor/txmanager
 make contracts-build && bash tools/da/settlement-live.sh bridge
-METIS_EXECUTOR_INDEX="build/settlement.<run>/executor-ethereum" METIS_EXECUTOR_ARCHIVE="build/settlement.<run>" go test -count=1 -run '^TestSignedBridgeArchive$' -v ./cmd/metis-executor
+METIS_EXECUTOR_INDEX="build/settlement.<run>/executor-ethereum" METIS_EXECUTOR_ARCHIVE="build/settlement.<run>" go test -count=1 -run '^TestSignedBridgeArchive$' -v ./internal/executorrun
 ```
 
 Use the artifact directory from the current live Generic bridge acceptance run. The archive test installs the parent Common Head of the first E→M delivery in a separate empty database, submits the worker-signed transaction to a real transaction pool, and installs the historical signed NORMAL. Check inclusion, message terminal states, source-fee earnings, and execution and DA fees by the original transaction hash. A duplicate transaction independently submitted in the same block triggers the unknown-nonce freeze. Two ranges across Epochs cover three messages. Check the success, failure, and success terminal states and the three service fees, and verify network fees once per transaction. At the same parent Common Head, separately reduce the calldata byte limit or the network budget including DA to just below what is needed. The independent pool accepts only the prefix that still fits within the resource budget. The asset gate uses the same entry point to check recipient asset balances. Replace the paths above with the current asset artifact directory. If the index has yet to cache the MPT proof for a sealed root, set METIS_EXECUTOR_ARCHIVE_L1=1 to retrieve the proof from retained geth history by the original block hash.

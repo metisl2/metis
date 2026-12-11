@@ -23,7 +23,7 @@ publish() {
   local manifest=$1
   shift
   node tools/bridge/stage-root.mjs "$work" "$range" "$checkpoint" "$stage" "$manifest" "$@"
-  go run ./cmd/metis-executor serve --config "$service" --once
+  go run ./cmd/metis-executor run --config "$service" --once
 }
 if [[ $range == asset-return ]]; then
   while IFS= read -r instance; do
@@ -37,7 +37,7 @@ elif [[ $range == static-history ]]; then
   catalog="v1/trees/$tree/epochs/0/roots"
   aws --endpoint-url "$M7_MIRROR" s3api delete-object --bucket "$M7_BUCKET" --key "$catalog/index.json" >/dev/null
   [[ $(curl -sS -o /dev/null -w '%{http_code}' "$M7_MIRROR/$M7_BUCKET/$catalog/index.json") == 404 ]]
-  go run ./cmd/metis-executor rebuild-publication --config "$service"
+  go run ./cmd/metis-executor publication rebuild --config "$service"
 else
   checkpoint=$(jq -er .id "$work/static-first-registration.json") publish "$work/static-manifest.json"
   publish "$work/static-alternate.json"
@@ -49,7 +49,7 @@ else
   aws --endpoint-url "$M7_MIRROR" s3api delete-object --bucket "$M7_BUCKET" --key "$catalog/pages/$page.json" >/dev/null
   aws --endpoint-url "$M7_MIRROR" s3api delete-object --bucket "$M7_BUCKET" --key "$key" >/dev/null
   [[ $(curl -sS -o /dev/null -w '%{http_code}' "$M7_MIRROR/$M7_BUCKET/$key") == 404 ]]
-  go run ./cmd/metis-executor publish --repair --network "$work/source" --db "$db" --height "$height" --stage "$stage" \
+  go run ./cmd/metis-executor publication publish --repair --network "$work/source" --db "$db" --height "$height" --stage "$stage" \
     --manifest "$work/static-manifest.json" --origin "$M7_ORIGIN" --mirror "$M7_MIRROR" \
     --origin-bucket "$M7_BUCKET" --mirror-bucket "$M7_BUCKET"
   curl -fsS "$M7_ORIGIN/$M7_BUCKET/$key" > "$db.origin.bin"

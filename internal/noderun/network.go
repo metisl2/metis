@@ -93,6 +93,7 @@ type service struct {
 	node                   *metisnode.Node
 	host                   *p2p.Host
 	signer                 *rolesigner.Signer
+	signerJournal          string
 	roleKey                signing.Key
 	pool                   *txpool.Pool
 	gateways               []peer.AddrInfo

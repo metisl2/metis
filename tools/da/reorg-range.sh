@@ -8,7 +8,7 @@ node tools/genesis/register-checkpoint.mjs "$work" settlement-fulu
 jq --arg beacon "$bn0" --arg execution "$el0" '.beacon=$beacon|.execution=$execution' "$route" > "$work/minority.json"
 leftanchor(){ node tools/da/derive.mjs "$work/minority.json" "$work/source" --anchor; }
 source tools/da/archive-fixture.sh "$work"
-export METIS_SUBMITTER_BIN="$PWD/$work/metis-submitter"
+export METIS_DA_BIN="$PWD/$work/metis-da"
 observe() {
   node tools/da/derive.mjs "$work/minority.json" "$work/source" "$work/observer" "$work/history" --records "$work/history" > "$work/$1.da.json" || return
   cp "$work/observer/settlement-heads.json" "$work/$1.labels.json"
@@ -42,7 +42,7 @@ start_online
 trap 'touch "$work/online.stop"; wait "$online_pid" || true' EXIT
 wait_online common '.SafeView!="0x0000000000000000000000000000000000000000000000000000000000000000" and .Accepted==null'
 # Start the partition once both branches can read the common deployment at Safe.
-go build -o "$METIS_SUBMITTER_BIN" ./cmd/metis-submitter
+go build -o "$METIS_DA_BIN" ./cmd/metis-da
 deadline=$((SECONDS+300))
 until (( $(cast block safe --field number --rpc-url "$el0") >= $(jq -r .fromBlock "$route") )) && observe common && jq -e '.verifiedReplay==null' "$work/common.da.json" >/dev/null; do ((SECONDS<deadline)) || exit 1; sleep 2; done
 # Match the execution prefix before isolating validators.
@@ -84,7 +84,7 @@ jq -e '.accepted.H=="2"' "$work/orphan-head.json" >/dev/null
 observe orphan
 wait_online orphan '.Accepted.H==2 and .Safe==null and .Finalized==null'
 jq -e '.Accepted.H==2 and .VerifiedReplay==null and .Finalized==null' "$work/orphan.labels.json" >/dev/null
-"$METIS_SUBMITTER_BIN" prepare --route "$work/minority.json" --archive "$work/archive" --network "$work/source" --datadir "$work/producer" --through 5 > "$work/orphan-tail.json"
+"$METIS_DA_BIN" builder build --route "$work/minority.json" --archive "$work/archive" --network "$work/source" --datadir "$work/producer" --through 5 > "$work/orphan-tail.json"
 jq -e '.Manifest.startHeight==3 and .Manifest.endHeight==5' "$work/orphan-tail.json" >/dev/null
 curl -fsS "$bn0/eth/v1/beacon/headers/head" > "$work/orphan-beacon.json"
 # Consume the submitter's nonce on the majority branch to make automatic
@@ -125,16 +125,16 @@ METIS_SETTLEMENT_REORG="$PWD/$work" go test -count=1 ./l1source/checkpoint -run 
 jq -n --arg before "$orphan" --arg after "$winner" --arg height "$height" '{height:$height,before:$before,after:$after}' > "$work/reorg.json"
 curl -fsS "$bn0/eth/v1/beacon/headers/head" > "$work/winning-beacon.json"
 # Reopen the builder on the winning chain and reuse the intact frozen task.
-"$work/metis-submitter" prepare --route "$route" --archive "$work/archive" --network "$work/source" --datadir "$work/producer" --through 2 > "$work/reorg-prepared.json"
+"$work/metis-da" builder build --route "$route" --archive "$work/archive" --network "$work/source" --datadir "$work/producer" --through 2 > "$work/reorg-prepared.json"
 test ! -s "$work/reorg-prepared.json"
 id=$(jq -er .ID "$work/fulu.batch.json")
-"$METIS_SUBMITTER_BIN" range-input "$id" --route "$route" --archive "$work/archive" --network "$work/source" --datadir "$work/producer" > "$work/reorg-inputs.json"
+"$METIS_DA_BIN" inputs export "$id" --route "$route" --archive "$work/archive" --network "$work/source" --datadir "$work/producer" > "$work/reorg-inputs.json"
 cmp "$work/fulu.inputs.json" "$work/reorg-inputs.json"
 # Resume submission on the winning EL, which already includes both replacement nonces.
 export METIS_L1_SOURCES="$PWD/$work/winning-sources.json"
 jq '.bn0=.bn1 | .el0=.el1' "$work/sources.json" > "$METIS_L1_SOURCES"
 for ((i=0;i<$(jq '.BlobVersionedHashes|length' "$work/fulu.batch.json");i++)); do
-  "$METIS_SUBMITTER_BIN" publish "$id" --archive-config "$METIS_DA_ARCHIVE_CONFIG" --index "$i" --prepared http://127.0.0.1:0 --key "$work/publisher.key" --el "$el1" --route "$route" --network "$work/source" --journal "$work/journal"
+  "$METIS_DA_BIN" publisher publish "$id" --archive-config "$METIS_DA_ARCHIVE_CONFIG" --index "$i" --prepared http://127.0.0.1:0 --key-file "$work/publisher.key" --el "$el1" --route "$route" --network "$work/source" --journal "$work/journal"
 done
 node tools/da/accept-local.mjs "$work" fulu
 jq -e --slurpfile old "$work/orphan.accepted.json" '.acceptedID==$old[0].acceptedID and .blockHash!=$old[0].blockHash' "$work/fulu.accepted.json" >/dev/null

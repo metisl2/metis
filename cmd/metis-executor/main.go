@@ -2,11 +2,10 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
-	"os"
-	"time"
+
+	"github.com/metisl2/metis/internal/executorrun"
 
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/spf13/cobra"
@@ -14,26 +13,39 @@ import (
 	"github.com/metisl2/metis/executor/indexer"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/cli"
-	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/l1source"
 )
 
-func main() {
-	root := &cobra.Command{Use: "metis-executor"}
-	root.AddCommand(reserveCommand(), metisIndexCommand(), ethereumIndexCommand(), proofCommand(), refundCandidateCommand(), statusCommand(), rebuildCommand(), publishCommand(), transactionCommand(), serveCommand(), registrationCommand())
-	cli.Execute(root)
+func main() { cli.Execute(executorCommand()) }
+
+func executorCommand() *cobra.Command {
+	root := cli.Group("metis-executor", "Operate cross-chain message execution",
+		serveCommand(), statusCommand(), transactionCommand(), refundCandidateCommand(), reserveCommand(),
+		cli.Group("index", "Index verified cross-chain messages", metisIndexCommand(), ethereumIndexCommand()),
+		cli.Group("publication", "Publish proofs or rebuild publication indexes", publishCommand(), rebuildCommand()),
+		cli.Group("proof", "Inspect historical openings or verify checkpoint registration", proofCommand(), registrationCommand()))
+	for _, group := range root.Commands() {
+		for _, command := range group.Commands() {
+			command.RunE = cli.WithSignals(command.RunE)
+		}
+		if !group.HasSubCommands() {
+			group.RunE = cli.WithSignals(group.RunE)
+		}
+	}
+	return root
 }
 
 func metisIndexCommand() *cobra.Command {
-	sync := &cobra.Command{Use: "index", Short: "Index M→E receipts through the current CommonHead", Args: cobra.NoArgs}
+	sync := &cobra.Command{Use: "metis", Short: "Index M→E receipts through the current CommonHead", Args: cobra.NoArgs}
 	flags := sync.Flags()
-	dir := flags.String("datadir", "", "Executor Pebble directory")
+	dir := flags.String("db", "", "Executor Pebble directory")
 	url := flags.String("rpc", "", "verified Metis node RPC")
 	archiveURL := flags.String("archive-rpc", "", "verified Archive RPC for missing block data")
 	source := flags.String("network", "", "approved Genesis network directory")
+	cli.RequireFlags(sync, "db", "rpc", "network")
 	sync.RunE = func(cmd *cobra.Command, _ []string) error {
 		if *dir == "" || *url == "" {
-			return errors.New("datadir and rpc required")
+			return errors.New("db and rpc required")
 		}
 		image, err := genesis.BuildApproved(*source, "contracts/out")
 		if err != nil {
@@ -61,20 +73,21 @@ func metisIndexCommand() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		return json.NewEncoder(os.Stdout).Encode(s)
+		return json.NewEncoder(cmd.OutOrStdout()).Encode(s)
 	}
 	return sync
 }
 
 func ethereumIndexCommand() *cobra.Command {
-	eth := &cobra.Command{Use: "index-ethereum", Short: "Index the Ethereum Outbox through verified Beacon finality", Args: cobra.NoArgs}
+	eth := &cobra.Command{Use: "ethereum", Short: "Index the Ethereum Outbox through verified Beacon finality", Args: cobra.NoArgs}
 	ef := eth.Flags()
-	ed := ef.String("datadir", "", "Executor Pebble directory")
+	ed := ef.String("db", "", "Executor Pebble directory")
 	el := ef.String("execution", "", "archive Ethereum execution RPC")
 	bn := ef.String("beacon", "", "Ethereum Beacon API")
 	upgrades := ef.StringArray("deployment-upgrade", nil, "reviewed compatible Hub or Dispatcher deployment record, in activation order")
-	through := ef.Uint64("through", 0, "wait for the verified index to cover this Ethereum height")
+	through := ef.Uint64("l1-through", 0, "wait for the verified index to cover this Ethereum height")
 	es := ef.String("network", "", "approved Genesis network directory")
+	cli.RequireFlags(eth, "db", "execution", "beacon", "network")
 	eth.RunE = func(cmd *cobra.Command, _ []string) error {
 		if *ed == "" || *el == "" || *bn == "" {
 			return errors.New("datadir, execution and beacon required")
@@ -88,43 +101,11 @@ func ethereumIndexCommand() *cobra.Command {
 			return err
 		}
 		defer func() { _ = x.Close() }()
-		if err = approveUpgrades(x, image, *upgrades); err != nil {
+		if err = executorrun.ApproveUpgrades(x, image, *upgrades); err != nil {
 			return err
 		}
 		ref := l1source.Reference{BeaconURL: *bn, ExecutionURL: *el}
-		return waitForEthereum(cmd.Context(), x, image, ref, *through)
+		return executorrun.WaitForEthereum(cmd.Context(), cmd.OutOrStdout(), x, image, ref, *through)
 	}
 	return eth
-}
-
-func approveUpgrades(x *indexer.Index, image *genesis.Image, files []string) error {
-	for _, file := range files {
-		u, err := jsonfile.Read[indexer.DeploymentUpgrade](file)
-		if err != nil {
-			return err
-		}
-		if err = x.ApproveUpgrade(image, u); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func waitForEthereum(ctx context.Context, x *indexer.Index, image *genesis.Image, ref l1source.Reference, through uint64) error {
-	for {
-		s, err := x.SyncEthereum(ctx, image, ref)
-		if err == nil && s.Number >= through {
-			return json.NewEncoder(os.Stdout).Encode(s)
-		}
-		if err != nil && !errors.Is(err, l1source.ErrReferencePending) {
-			return err
-		}
-		// A sub-quorum response or an earlier finalized head may be replaced at the next slot.
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(time.Duration(image.SourceAuthority().SlotSeconds) * time.Second): // #nosec G115 -- Genesis validates slot duration before indexing.
-		}
-	}
-
 }

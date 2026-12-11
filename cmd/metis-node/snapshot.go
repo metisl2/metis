@@ -33,18 +33,17 @@ func snapshotCommand() *cobra.Command {
 		_ = cmd.MarkPersistentFlagRequired(name)
 	}
 	export := &cobra.Command{Use: "export SNAPSHOT.json", Args: cobra.ExactArgs(1), Short: "Export finalized state from an offline node with the required history"}
+	export.Long = "Export finalized state to a file. Specify the closed node directory with --datadir and provide the authenticated checkpoint and Accepted evidence."
 	export.Flags().StringVar(&registration, "registration", "", "registered checkpoint preimage JSON")
-	export.Flags().StringVar(&evidence, "evidence", "", "accepted finality opening JSON")
-	for _, name := range []string{"registration", "evidence"} {
-		_ = export.MarkFlagRequired(name)
-	}
+	export.Flags().StringVar(&evidence, "accepted-evidence", "", "accepted finality opening JSON")
+	cli.RequireFlags(export, "registration", "accepted-evidence")
 	imp := &cobra.Command{Use: "import SNAPSHOT.json", Args: cobra.ExactArgs(1), Short: "Install a finalized snapshot into a fresh node"}
 	readTrust := func() (chainsnapshot.Trust, error) {
 		r, err := jsonfile.Read[checkpoint.AcceptedRoute](route)
 		return chainsnapshot.Trust{Route: r, RegisteredID: registered, AcceptedID: accepted}, err
 	}
 	export.PreRunE = requireNodeDir(dir)
-	export.RunE = func(c *cobra.Command, args []string) error {
+	export.RunE = cli.WithSignals(func(c *cobra.Command, args []string) error {
 		cfg, err := noderun.ReadObserverConfig(*dir)
 		if err != nil {
 			return err
@@ -58,7 +57,7 @@ func snapshotCommand() *cobra.Command {
 			return err
 		}
 		return exportSnapshot(c.Context(), *dir, args[0], image, trust, registration, evidence)
-	}
+	})
 	readConfig := nodeConfigFlags(imp, dir)
 	imp.RunE = func(_ *cobra.Command, args []string) error {
 		dir, cfg, err := readConfig()
@@ -93,7 +92,7 @@ func exportSnapshot(ctx context.Context, dir, path string, image *genesis.Image,
 	if err != nil {
 		return err
 	}
-	n, err := metisnode.OpenNode(dir, image)
+	n, err := metisnode.OpenNodeContext(ctx, dir, image)
 	if err != nil {
 		return err
 	}

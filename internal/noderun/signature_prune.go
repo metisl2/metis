@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/recoveryarchive"
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/node"
@@ -155,7 +156,7 @@ func (s *service) reclaimSignatures(ctx context.Context, view *node.History, p n
 		err = errors.Join(err, compactErr)
 	}
 	if retired {
-		delta, compactErr := storage.MeasureCompaction(filepath.Join(s.dataDir, "signer"), s.signer.CompactJournal)
+		delta, compactErr := storage.MeasureCompaction(s.signerJournal, s.signer.CompactJournal)
 		s.statusMu.Lock()
 		s.lastSignerDiskDelta = delta
 		s.statusMu.Unlock()
@@ -171,11 +172,17 @@ func (s *service) checkSignatureDuties(coverage da.RecoveryCoverage) error {
 		}
 		return s.node.ReconcileSigningBatch(s.signer, coverage, s.retention.SignatureHistory, false)
 	}
-	_, err := os.Stat(filepath.Join(s.dataDir, "signer")) // #nosec G703 -- fixed operator journal directory under the selected node root.
-	if !errors.Is(err, os.ErrNotExist) {
-		return errors.Join(err, errors.New("offline signer journal requires duty reconciliation"))
+	cfg, err := jsonfile.Read[OperatorConfig](filepath.Join(s.dataDir, OperatorConfigFile))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
-	return nil
+	if cfg.SignerJournal == "" {
+		_, err = os.Stat(filepath.Join(s.dataDir, defaultSignerJournal)) // #nosec G703 -- fixed journal directory under the selected node root.
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+	}
+	return errors.Join(err, errors.New("offline signer journal requires duty reconciliation"))
 }
 
 func (s *service) runSignatureMaintenance(ctx context.Context, manual bool) error {

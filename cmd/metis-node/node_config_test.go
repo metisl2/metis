@@ -88,9 +88,9 @@ func TestRunConfig(t *testing.T) {
 		{
 			name: "explicit flags override JSON", dir: "flag-node", mode: "archive", source: "override", pairs: "cli-pairs.json",
 			flags: []string{
-				"--dir", "flag-node", "--history.mode", "archive", "--network", "override", "--history.logs=0",
+				"--datadir", "flag-node", "--history.mode", "archive", "--network", "override", "--history.logs=0",
 				"--history.logs.disable=false", "--l1-references", "cli-pairs.json", "--seed", seed(third), "--seed", seed(second),
-				"--archive", third, "--archive", second,
+				"--archive-peer", third, "--archive-peer", second,
 			},
 			seeds: []string{seed(third), seed(second)}, archives: []string{third, second},
 		},
@@ -160,7 +160,7 @@ func TestRunPartialConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd := prepareConfigCommand()
-	cmd.SetArgs([]string{"run", "--config", config, "--dir", dir, "--admin-port", "25010",
+	cmd.SetArgs([]string{"run", "--config", config, "--datadir", dir, "--admin-port", "25010",
 		"--listen", "/ip4/127.0.0.1/udp/0/quic-v1", "--history.logs=0"})
 	if err := cmd.Execute(); err != nil {
 		t.Fatal(err)
@@ -203,7 +203,7 @@ func TestRunRejectsInvalidConfigBeforeCreatingDirectory(t *testing.T) {
 				t.Fatal(err)
 			}
 			cmd := nodeCommand()
-			cmd.SetArgs([]string{"run", "--config", config, "--dir", dir, "--network", ".",
+			cmd.SetArgs([]string{"run", "--config", config, "--datadir", dir, "--network", ".",
 				"--listen", "/ip4/127.0.0.1/udp/0/quic-v1"})
 			if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("expected %q, got %v", tc.want, err)
@@ -223,7 +223,7 @@ func TestRunRejectsObsoleteSavedArchiveRole(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd := nodeCommand()
-	cmd.SetArgs([]string{"run", "--dir", dir})
+	cmd.SetArgs([]string{"run", "--datadir", dir})
 	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), `unknown field "Role"`) {
 		t.Fatalf("legacy archive configuration must fail before applying full defaults: %v", err)
 	}
@@ -243,7 +243,7 @@ func TestRunRejectsNullSavedHistory(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "archive")
 			cmd := prepareConfigCommand()
-			cmd.SetArgs([]string{"run", "--dir", dir, "--network", "../../spec/genesis",
+			cmd.SetArgs([]string{"run", "--datadir", dir, "--network", "../../spec/genesis",
 				"--listen", "/ip4/127.0.0.1/udp/0/quic-v1", "--history.mode", "archive"})
 			if err := cmd.Execute(); err != nil {
 				t.Fatal(err)
@@ -266,7 +266,7 @@ func TestRunRejectsNullSavedHistory(t *testing.T) {
 				t.Fatal(err)
 			}
 			cmd = prepareConfigCommand()
-			cmd.SetArgs([]string{"run", "--dir", dir})
+			cmd.SetArgs([]string{"run", "--datadir", dir})
 			if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("expected %q before applying full-mode defaults, got %v", tc.want, err)
 			}

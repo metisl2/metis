@@ -4,8 +4,8 @@ LINT := .local/bin/golangci-lint
 .PHONY: build build-go build-rust contracts-build
 .PHONY: lint lint-go lint-rust lint-js lint-contracts
 .PHONY: test test-go test-rust test-js test-contracts test-bridge-browser
-.PHONY: check check-docker check-blob check-blob-go check-blob-rust check-blob-solidity check-replay
-.PHONY: metis-keystore-build metis-node-build devnet-fixture-build core-devnet-up core-devnet-down integration-check
+.PHONY: check check-cli check-docker check-blob check-blob-go check-blob-rust check-blob-solidity check-replay
+.PHONY: metis-key-build metis-node-build devnet-fixture-build core-devnet-up core-devnet-down integration-check
 .PHONY: recovery-check check-operator-rotation check-network-isolation test-go-recovery-race
 
 bootstrap: bootstrap-rust bootstrap-js bootstrap-go bootstrap-contracts
@@ -25,7 +25,10 @@ bootstrap-contracts:
 
 build: contracts-build build-go build-rust
 
+GO_CLI := metis-node metis-da metis-executor metis-key
+
 build-go:
+	go build -o build/ $(addprefix ./cmd/,$(GO_CLI))
 	go build ./...
 
 build-rust:
@@ -71,11 +74,14 @@ test-bridge-browser:
 test-contracts: contracts-build
 	forge test --root contracts
 
-check: build lint test check-blob check-replay
+check: build lint test check-blob check-replay check-cli
+
+check-cli: contracts-build build-go
+	node tools/cli/check.mjs
 
 check-docker:
 	bash tools/docker/release-tags-test.sh
-	set -e; for image in metis-node metis-submitter metis-replay metis-executor; do \
+	set -e; for image in metis-node metis-da metis-executor; do \
 		docker build --load --target "$$image" --tag "$$image:docker-check" .; \
 		bash tools/docker/check.sh "$$image" "$$image:docker-check"; \
 	done
@@ -103,16 +109,17 @@ check-replay: contracts-build check-blob-go check-blob-rust
 	go test -count=1 ./rpc -run '^TestArchivedWitnessRPC$$'
 	bash tools/replay/queue.sh
 
-metis-keystore-build:
-	go build -o build/metis-keystore ./cmd/metis-keystore
+metis-key-build:
+	go build -o build/metis-key ./cmd/metis-key
 
 metis-node-build: contracts-build
 	go build -o build/metis-node ./cmd/metis-node
 
 devnet-fixture-build: metis-node-build
+	go build -o build/metis-devnet ./tools/devnet/command
 	go test -c -o build/metis-auction-peer ./internal/noderun
 
-core-devnet-up: metis-node-build
+core-devnet-up: devnet-fixture-build
 	node tools/devnet/network.mjs start
 
 core-devnet-down:
@@ -129,10 +136,10 @@ integration-check: devnet-fixture-build
 
 recovery-check: check-operator-rotation check-network-isolation test-go-recovery-race
 
-check-operator-rotation: metis-node-build
+check-operator-rotation: devnet-fixture-build
 	node integration/devnet/rotation-check.mjs
 
-check-network-isolation: metis-node-build
+check-network-isolation: devnet-fixture-build
 	node integration/devnet/network-isolation.mjs
 
 test-go-recovery-race: contracts-build
@@ -141,7 +148,7 @@ test-go-recovery-race: contracts-build
 	go test -race -count=1 -v ./internal/noderun -run '^Test(CrossNetworkHistory|PublicHistorySources)$$'
 
 .PHONY: bridge-devnet-up bridge-devnet-down bridge-devnet-status bridge-devnet-fund
-bridge-devnet-up: metis-node-build
+bridge-devnet-up: devnet-fixture-build
 	pnpm --filter @metisl2/bridge-spa build
 	bash tools/devnet/bridge.sh up
 

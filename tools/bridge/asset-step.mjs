@@ -93,10 +93,10 @@ export async function assetStep({
     client.getContractEvents({ address, abi: abi(name), eventName, fromBlock: 0n, strict: true });
   const refundIndex = () => {
     const dir = file("refund-index");
-    const flags = ["--datadir", dir, "--network", file("source")];
+    const flags = ["--db", dir, "--network", file("source")];
     const { el1, bn1 } = load(file("sources.json"));
     const { l2RPC } = load(file("wallet-route.json"));
-    execFileSync("go", ["run", "./cmd/metis-executor", "index", "--rpc", l2RPC, ...flags]);
+    execFileSync("go", ["run", "./cmd/metis-executor", "index", "metis", "--rpc", l2RPC, ...flags]);
     const upgrades =
       kind === "asset"
         ? ["dispatcher-upgrade.json"]
@@ -107,7 +107,8 @@ export async function assetStep({
     execFileSync("go", [
       "run",
       "./cmd/metis-executor",
-      "index-ethereum",
+      "index",
+      "ethereum",
       "--execution",
       el1,
       "--beacon",

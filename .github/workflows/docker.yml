@@ -40,7 +40,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [metis-node, metis-submitter, metis-replay, metis-executor]
+        image: [metis-node, metis-da, metis-executor]
         platform:
           - arch: amd64
             runner: ubuntu-latest
@@ -104,7 +104,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [metis-node, metis-submitter, metis-replay, metis-executor]
+        image: [metis-node, metis-da, metis-executor]
     env:
       IMAGE: ghcr.io/${{ github.repository }}/${{ matrix.image }}
     steps:

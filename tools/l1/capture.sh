@@ -15,7 +15,7 @@ if [[ -d "$work/source" ]]; then
   echo "Verified previously captured Genesis source in $work/source"
   exit 0
 fi
-go run ./cmd/metis-node devnet manifest --network "$work/l2-genesis"
+go run ./tools/devnet/command manifest --network "$work/l2-genesis"
 cp "$work/l2-genesis/manifest.json" "$stage/"
 sources="$work/sources.json"
 bn0=$(jq -er .bn0 "$sources")

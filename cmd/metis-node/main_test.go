@@ -11,15 +11,15 @@ import (
 func TestPruneRejectsInvalidBoundsBeforeContactingNode(t *testing.T) {
 	for _, args := range [][]string{nil, {"--from", "1"}, {"--to", "1"}, {"--from", "2", "--to", "1"}} {
 		cmd := nodeCommand()
-		cmd.SetArgs(append([]string{"prune", "--dir", filepath.Join(t.TempDir(), "absent")}, args...))
-		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "--from") {
+		cmd.SetArgs(append([]string{"history", "prune-witnesses", "--datadir", filepath.Join(t.TempDir(), "absent")}, args...))
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "from") && !strings.Contains(err.Error(), "to") {
 			t.Fatalf("prune %v: %v", args, err)
 		}
 	}
 }
 
 func TestCommandGroupsRequireOperation(t *testing.T) {
-	for _, group := range []string{"genesis", "devnet", "snapshot"} {
+	for _, group := range []string{"genesis", "history", "snapshot"} {
 		for _, tc := range []struct {
 			args []string
 			want string
@@ -52,7 +52,7 @@ func TestHistoryModeCLI(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "node")
-			args := []string{"run", "--dir", dir, "--listen", "/ip4/127.0.0.1/udp/0/quic-v1", "--network", "../../spec/genesis"}
+			args := []string{"run", "--datadir", dir, "--listen", "/ip4/127.0.0.1/udp/0/quic-v1", "--network", "../../spec/genesis"}
 			if tc.mode != "" {
 				args = append(args, "--history.mode", tc.mode)
 			}
@@ -91,9 +91,9 @@ func TestHistoryModeCLI(t *testing.T) {
 	}
 }
 
-func TestTopLevelInitRemoved(t *testing.T) {
+func TestNestedGenesisInitRemoved(t *testing.T) {
 	cmd := nodeCommand()
-	cmd.SetArgs([]string{"init"})
+	cmd.SetArgs([]string{"genesis", "init"})
 	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "unknown command") {
 		t.Fatalf("expected removed command error, got %v", err)
 	}

@@ -27,8 +27,8 @@ project(){
     count=$((count+1))
     exported=$(mktemp -d "$work/.l1-project.XXXXXX")
     filename=$(printf '%06d.history.json' "$count")
-    go run ./cmd/metis-replay l1-history --source "$work/source" --archive "$work/observations-db" --seed-source-anchor \
-      --references "$work/sources.json" --count "$count" --export "$exported/history" > "$exported/tip.json"
+    go run ./tools/devnet/l1-history --network "$work/source" --l1-history-dir "$work/observations-db" --seed-source-anchor \
+      --l1-references "$work/sources.json" --count "$count" --output "$exported/history" > "$exported/tip.json"
     step "" "$PWD/$exported/history/$filename"
     mv "$exported/history/$filename" "$work/observations/$filename"
     mv "$exported/tip.json" "$work/current-origin.json"
@@ -111,7 +111,7 @@ step static-history-audit
 last=static-history
 count=2
 fi
-go run ./cmd/metis-replay files --network "$work/source" --datadir "$work/independent" --history "$work/history" --count "$(jq -er .H "$work/head.json")" --expected-head "$work/head.json"
+go run ./cmd/metis-node replay signed --network "$work/source" --datadir "$work/independent" --records "$work/history" --through "$(jq -er .H "$work/head.json")" --expected-head "$work/head.json"
 if [[ $mode == bridge ]]; then
   go test -count=1 ./rpc -run '^TestArchived(FeeClaimWallet|BatchGasRollback|ProofDuringBudgetPause)$'
 else
@@ -132,11 +132,11 @@ if [[ $mode == asset ]]; then
 fi
 if [[ $mode == bridge ]]; then
   bash tools/bridge/origin-eviction.sh "$work"
-  METIS_FROZEN_WORK="$PWD/$work" go test -count=1 ./cmd/metis-executor -run '^TestFrozenRouteAtFinalizedDeployment$'
+  METIS_FROZEN_WORK="$PWD/$work" go test -count=1 ./internal/executorrun -run '^TestFrozenRouteAtFinalizedDeployment$'
 fi
 if [[ ${METIS_BRIDGE_MIXED:-} == 1 || $mode == metis ]]; then
-  METIS_EXECUTOR_INDEX="$work/executor-ethereum" METIS_EXECUTOR_ARCHIVE="$work" go test -count=1 ./cmd/metis-executor -run '^TestSignedBridgeArchive$'
+  METIS_EXECUTOR_INDEX="$work/executor-ethereum" METIS_EXECUTOR_ARCHIVE="$work" go test -count=1 ./internal/executorrun -run '^TestSignedBridgeArchive$'
 fi
 if [[ $mode == bridge || $mode == metis ]]; then
-  METIS_INDEX_ACCEPTED="$PWD/$work" METIS_INDEX_LIVE_DEMAND=1 go test -count=1 ./cmd/metis-executor -run '^TestAcceptedAbovePrimary$'
+  METIS_INDEX_ACCEPTED="$PWD/$work" METIS_INDEX_LIVE_DEMAND=1 go test -count=1 ./internal/executorrun -run '^TestAcceptedAbovePrimary$'
 fi

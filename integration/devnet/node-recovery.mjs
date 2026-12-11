@@ -30,7 +30,7 @@ const basePort = Number(process.env.METIS_RECOVERY_BASE_PORT ?? 25100);
 const nodes = new Map();
 const read = (path) => JSON.parse(readFileSync(path));
 const command = (name, action, ...args) =>
-  execFileSync(binary, [action, "--dir", join(root, name), ...args], {
+  execFileSync(binary, [...action.split(" "), "--datadir", join(root, name), ...args], {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -59,15 +59,16 @@ function replay(dir, source, count, ...args) {
     "go",
     [
       "run",
-      "./cmd/metis-replay",
-      "files",
+      "./cmd/metis-node",
+      "replay",
+      "signed",
       "--datadir",
       dir,
-      "--history",
+      "--records",
       source,
       "--network",
       trusted,
-      "--count",
+      "--through",
       String(count),
       ...args,
     ],
@@ -75,7 +76,7 @@ function replay(dir, source, count, ...args) {
   );
 }
 async function start(name, ...args) {
-  const child = spawn(binary, ["run", "--dir", join(root, name), ...args], {
+  const child = spawn(binary, ["run", "--datadir", join(root, name), ...args], {
     cwd: root,
     stdio: ["ignore", "ignore", "inherit"],
   });
@@ -160,7 +161,10 @@ try {
       (await api(root, "full", "/archive/" + h)).Head,
       (await api(root, "second", "/archive/" + h)).Head,
     );
-  assert.throws(() => command("second", "prune", "--from", "1", "--to", "1"), /404/);
+  assert.throws(
+    () => command("second", "history prune-witnesses", "--from", "1", "--to", "1"),
+    /404/,
+  );
   // A standalone node uses the same executable but must not be stopped as a devnet member.
   writeFileSync(join(root, "full", "pid"), String(nodes.get("full").child.pid));
   await stopDevnet(root, "full");
@@ -244,7 +248,10 @@ try {
       name,
     );
 
-  assert.throws(() => command("full", "prune", "--from", "1", "--to", "1"), /503/);
+  assert.throws(
+    () => command("full", "history prune-witnesses", "--from", "1", "--to", "1"),
+    /503/,
+  );
   for (let h = 1; h <= expected.H; h++)
     assert.deepEqual(
       (await api(root, "full", "/archive/" + h)).Head,
@@ -259,7 +266,7 @@ try {
   await waitFor(async () => status("first").Head.H >= 2, "first archive joins");
   const receipt = await waitFor(async () => {
     try {
-      return JSON.parse(command("full", "prune", "--from", "1", "--to", "1"));
+      return JSON.parse(command("full", "history prune-witnesses", "--from", "1", "--to", "1"));
     } catch (error) {
       if (!error.stderr?.includes("503 Service Unavailable")) throw error;
     }
@@ -303,7 +310,10 @@ try {
   assert.equal(archivalFull.Retention.State, 0);
   assert.equal(archivalFull.Ranges.WitnessPrunedThrough, expected.H - 2);
   assert.deepEqual(archivalFull.Head, expected);
-  assert.throws(() => command("full", "prune", "--from", "5", "--to", "5"), /404/);
+  assert.throws(
+    () => command("full", "history prune-witnesses", "--from", "5", "--to", "5"),
+    /404/,
+  );
   assert.deepEqual((await api(root, "full", "/archive/" + expected.H)).Head, expected);
   replay(
     join(root, "offline"),

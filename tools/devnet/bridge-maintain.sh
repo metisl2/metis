@@ -9,7 +9,7 @@ export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-e
 unset AWS_SESSION_TOKEN AWS_PROFILE
 mkdir -p "$work/history" "$work/window"
 case "$mode" in
-  executor) "$work/metis-executor" serve --interval 3s --config "$work/executor.json"; exit ;;
+  executor) "$work/metis-executor" run --interval 3s --config "$work/executor.json"; exit ;;
 esac
 settle(){
   local name=$1 h part slot agreed=0 end
@@ -19,7 +19,7 @@ settle(){
   # The standalone replay reader verifies exactly the fixed target, independently of live block production.
   if [[ ! -s "$work/$name.accepted.json" || ! -s "$work/$name.inputs.json" ]]; then
     net export "$h"
-    "$work/metis-replay" files --resume --network "$work/source" --history "$work/history" --datadir "$work/producer" --count "$h"
+    "$work/metis-node" replay signed --resume --network "$work/source" --records "$work/history" --datadir "$work/producer" --through "$h"
     while (( agreed < h )); do
       part="$name-part-$agreed"
       if [[ ! -s "$work/$part.accepted.json" ]]; then

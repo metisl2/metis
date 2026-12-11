@@ -155,7 +155,7 @@ jobs:
           path: contracts/out/
       - run: make bootstrap-rust
       - run: make bootstrap-js
-      - run: make --assume-old=contracts-build integration-check
+      - run: make --assume-old=contracts-build check-cli integration-check
 
   docker:
     name: Docker (${{ matrix.image }})
@@ -164,7 +164,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [metis-node, metis-submitter, metis-replay, metis-executor]
+        image: [metis-node, metis-da, metis-executor]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

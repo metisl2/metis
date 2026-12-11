@@ -69,7 +69,7 @@ fi
 # Compose may allocate new host ports after a stop. Settlement identity stays pinned to Genesis.
 jq --slurpfile s "$work/sources.json" '.execution=$s[0].el1 | .beacon=$s[0].bn1' "$work/route.json" > "$work/route.tmp"
 mv "$work/route.tmp" "$work/route.json"
-for cmd in metis-replay metis-executor; do go build -o "$work/$cmd" "./cmd/$cmd"; done
+for cmd in metis-node metis-da metis-executor; do go build -o "$work/$cmd" "./cmd/$cmd"; done
 net init
 if [[ ! -f "$work/routes-ready" ]]; then bash tools/devnet/bridge-maintain.sh "$work" setup; fi
 stores=()

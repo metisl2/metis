@@ -26,12 +26,12 @@ jq -e --slurpfile candidate "$work/candidate.json" '. == $candidate[0]' spec/gen
 
 `generate` authenticates the L1 anchor, executes precompiled constructors in the embedded EVM and checks their runtimes. It publishes the verified execution state and scheduled runtimes and prints candidate commitments. For a new network, independently review the manifest, L1 evidence and reproduced commitments before publishing the approved values as `commitments.json`. The development fixture derives role addresses and signing identities from local development scalars 1–9.
 
-Operators can use the node binary and a copy of the approved package in a clean directory. `build` recomputes the four candidate commitments. `genesis init` verifies approval and installs the databases atomically under a new data directory. Standalone Full and Archive startup can install fresh Genesis directly from the approved package. `verify` checks the installed initial state. Use `genesis records` to export CL SSZ preimages, keys, object roots and membership proofs. [Genesis Build and Startup Specification](../design/protocol/governance.md#551-independent-genesis-and-initial-roles)
+Operators can use the node binary and a copy of the approved package in a clean directory. `build` recomputes the four candidate commitments. `init` verifies approval and installs the databases atomically under a new data directory. Standalone Full and Archive startup can install fresh Genesis directly from the approved package. `db verify` checks the installed initial state. Use `genesis inspect records` to export CL SSZ preimages, keys, object roots and membership proofs. [Genesis Build and Startup Specification](../design/protocol/governance.md#551-independent-genesis-and-initial-roles)
 
 ```sh
 metis-node genesis build --network NETWORK
-metis-node genesis init --network NETWORK --datadir DATA
-metis-node genesis verify --network NETWORK --datadir DATA
+metis-node init --network NETWORK --datadir DATA
+metis-node db verify --network NETWORK --datadir DATA
 ```
 
 To recapture evidence, run a local Fulu/Osaka PoS network with a Beacon node serving the light client API and a reference CL/EL pair that verifies finality and execution independently. Choose an independent trusted checkpoint for the new instance. Record the actual execution Genesis hash, chain configuration, Beacon Genesis, and fork schedule in the source authority file. The capture tool verifies the network of both pairs, checks the same finalized Beacon header’s non-optimistic status and verifies its execution block on the reference nodes, and writes the output file after offline verification succeeds. Each capture may produce a new valid Anchor.
@@ -47,14 +47,14 @@ go run ./cmd/metis-node genesis authenticate --network "$NETWORK"
 Each Genesis operator prepares an ML-DSA-65 key and a proof for the exact network instance, role index, owner and beneficiary. Copy the generated `Algorithm` and `PublicKey` into the role’s `Algorithm` and `Key` fields in the manifest. Set that role's `ProofOfPossession` to the proof. The Validator uses index zero. Sequencer indices start at one and follow manifest order.
 
 ```sh
-make metis-keystore-build
-build/metis-keystore generate --algorithm ml-dsa-65 --key-file operator.key --password-file "$password_file"
-metis-node native-key public --instance "$instance" --key-file operator.key --password-file "$password_file" > operator-public.json
-metis-node native-key genesis-proof --instance "$instance" --key-file operator.key --password-file "$password_file" --beneficiary "$validator_beneficiary"
-metis-node native-key genesis-proof --instance "$instance" --key-file sequencer.key --password-file "$sequencer_password_file" --index 1 --owner "$owner" --beneficiary "$sequencer_beneficiary"
+make metis-key-build
+build/metis-key generate --algorithm ml-dsa-65 --key-file operator.key --password-file "$password_file"
+metis-key native public --instance "$instance" --key-file operator.key --password-file "$password_file" > operator-public.json
+metis-key native genesis-proof --instance "$instance" --key-file operator.key --password-file "$password_file" --beneficiary "$validator_beneficiary"
+metis-key native genesis-proof --instance "$instance" --key-file sequencer.key --password-file "$sequencer_password_file" --index 1 --owner "$owner" --beneficiary "$sequencer_beneficiary"
 ```
 
-The standalone generator defaults to Standard and accepts `--light` for the explicit lower-cost profile. Its KeyID identifies a V1 file's key. Read the network-scoped consensus KeyID with `native-key public`. For a separately provisioned AWS KMS key of type `ML_DSA_65`, supply `--kms-key-arn "$key_arn"` to `public`, `genesis-proof` and `reveal` in place of the file and password flags. The application needs `kms:GetPublicKey` for identity checks and `kms:Sign` for proofs. Reuse an existing V1 file directly. For a role with a pre-V1 key, prepare a V1 file for the same key using the V1 library, or follow the role rotation procedure to register a new key. Preserve the signing journal. [Metis Keystore V1](../design/keystore-v1.md)
+The standalone generator defaults to Standard and accepts `--light` for the explicit lower-cost profile. Its KeyID identifies a V1 file's key. Read the network-scoped consensus KeyID with `metis-key native public`. For a separately provisioned AWS KMS key of type `ML_DSA_65`, supply `--kms-key-arn "$key_arn"` to `public`, `genesis-proof` and `reveal` in place of the file and password flags. The application needs `kms:GetPublicKey` for identity checks and `kms:Sign` for proofs. Reuse an existing V1 file directly. For a role with a pre-V1 key, prepare a V1 file for the same key using the V1 library, or follow the role rotation procedure to register a new key. Preserve the signing journal. [Metis Keystore V1](../design/keystore-v1.md)
 
 After Genesis, creation, appointment and rotation use the pending RequestHub sequence and its dedicated proof. [Role rotation procedure](devnet.md#validator-and-sequencer-signing-keys)
 
@@ -64,8 +64,8 @@ After offline finalize, place the frozen `source.l2state`, indexed `baseline.l2s
 
 ```sh
 metis-node genesis publish-migration --network CANDIDATE --output NETWORK --artifacts contracts/out
-metis-node genesis init --network NETWORK --datadir DATA --artifacts contracts/out
-metis-node genesis verify --network NETWORK --datadir DATA --artifacts contracts/out
+metis-node init --network NETWORK --datadir DATA --artifacts contracts/out
+metis-node db verify --network NETWORK --datadir DATA --artifacts contracts/out
 ```
 
 Publication checks both streams against the approved frozen block and historical state root, verifies the baseline final root, and checks the sealed target against the approved changes and Genesis commitments. Installation uses the published target state. After verifying the installed databases, point `metis-node run` at that data directory and the approved network directory. [Offline migration delivery format](../design/protocol/legacy.md#offline-migration-delivery-format)
@@ -95,7 +95,7 @@ docker compose -f tools/l1/compose.yaml down
 `docker compose -f tools/l1/compose.yaml down` stops this project's containers and preserves chain data. Run `bash tools/l1/up.sh` later to resume the same chain. To reverify exported records after stopping L1, use the history directory printed by the live test and a new database directory.
 
 ```sh
-go run ./cmd/metis-replay files --network build/l1/source --history "$HISTORY_DIR" --datadir build/live-replay --expected-head "$HISTORY_DIR/head.json"
+go run ./cmd/metis-node replay signed --network build/l1/source --records "$HISTORY_DIR" --datadir build/live-replay --through "$(jq -er .H "$HISTORY_DIR/head.json")" --expected-head "$HISTORY_DIR/head.json"
 ```
 
 ## L1 Source Synchronization and the Public Publication Plan
@@ -106,24 +106,26 @@ Configure `L1References` in each node's `network.json` with the two-pair sources
 
 Set `L1AnchorMaturity` in the Validator's `operator.json` to a positive duration such as `"60s"`. It defaults to `"60s"` and is read at startup. The Validator considers an UPDATE after that duration has elapsed since the first verified write, and skips the newest endpoint when multiple candidates are available. Sequencers recover the exact evidence for the Open over Core relay when their local cache misses. A successful NORMAL publishes the Anchor and a later NORMAL applies it as `L1Origin`. To check the applied origin, query `metis_getAppliedOrigin` on the Sequencers. The CI operator rotation scenario sets `L1AnchorMaturity` to `"10s"` in its Validator fixture.
 
-`L1HistoryRetention` in `operator.json` defaults to `"336h"`. Use `"0"` to disable automatic deletion. A positive retention duration must exceed the configured maturity on the Validator and 60 seconds on a Sequencer. Use `metis-replay l1-history` to verify and export a stopped node's rolling L1 store without Ethereum RPC access.
+`L1HistoryRetention` in `operator.json` defaults to `"336h"`. Use `"0"` to disable automatic deletion. A positive retention duration must exceed the configured maturity on the Validator and 60 seconds on a Sequencer. Use `metis-node history l1` to verify and export a stopped node's rolling L1 store without Ethereum RPC access.
 
 ```sh
-go run ./cmd/metis-replay l1-history --verify --source build/bridge-devnet/source \
-  --archive build/bridge-devnet/validator/genesis/cl --export build/l1-history-export
+go run ./cmd/metis-node history l1 export --network build/bridge-devnet/source \
+  --l1-history-dir build/bridge-devnet/validator/genesis/cl --output build/l1-history-export
 ```
 
 An export contains its Authority, starting evidence and numbered intervals. If collection pauses on an authenticated sample inside a pruned interval, stop the affected signing process and supply an export spanning both that sample and its retained floor with `--repair-from`. The command verifies the overlap before clearing the pause or recording a conflict. If the direct interval to the current finalized point exceeds the wire budget, the offline `--offer` command accepts a bounded, verified interval from the parent in `--source/evidence.json`; the Validator applies its usual eligibility and independent confirmation rules.
 
-Test capture with `metis-replay l1-history` requires a positive `--count` and stops when the archive reaches that many intervals. `bash tools/l1/source-history.sh` seeds the capture tool with the supplied Genesis Anchor to produce two reproducible proof intervals. It publishes the capture directory once Go and Rust replay pass. Pass a nonexistent output path as the second argument to specify the destination. Run `make contracts-build && bash tools/replay/source.sh` offline to reverify the bundled signed history, source replacement and installation recovery. [M4 acceptance evidence](../plans/m4.md#embedded-l1-synchronization)
+Use `metis-node history l1 import FILE...` to append History JSON files in the supplied order. Set `--seed-source-anchor` when initializing an empty archive from the approved network. Both import and `verify` print the authenticated Tip. Use `repair --input DIRECTORY` for a verified export that covers a delayed Observation. Use `offer FILE` to retain a candidate for a later request without advancing the Tip. Every operation takes `--network` and `--l1-history-dir`.
+
+Test capture with `go run ./tools/devnet/l1-history` requires a positive `--count` and stops when the archive reaches that many intervals. `bash tools/l1/source-history.sh` seeds the capture tool with the supplied Genesis Anchor to produce two reproducible proof intervals. It publishes the capture directory once Go and Rust replay pass. Pass a nonexistent output path as the second argument to specify the destination. Run `make contracts-build && bash tools/replay/source.sh` offline to reverify the bundled signed history, source replacement and installation recovery. [M4 acceptance evidence](../plans/m4.md#embedded-l1-synchronization)
 
 ### Recover history from a registered checkpoint
 
-Use `metis-replay l1-history checkpoint` with a checkpoint ID independently confirmed in the approved HistoryRegistry, its registration JSON, and the network's Beacon preset and Gloas epoch. Verify a historical execution header opening offline with:
+Use `metis-da settlement checkpoint` with a checkpoint ID independently confirmed in the approved HistoryRegistry, its registration JSON, and the network's Beacon preset and Gloas epoch. Verify a historical execution header opening offline using the following command.
 
 ```sh
-metis-replay l1-history checkpoint verify --id "$CHECKPOINT_ID" \
+metis-da settlement checkpoint verify --checkpoint-id "$CHECKPOINT_ID" \
   --registration registration.json --preset "$PRESET" --gloas-epoch "$GLOAS_EPOCH" opening.json
 ```
 
-Use `build` to generate the opening from archived Beacon state, block and execution header data. Use `verify-block` to authenticate the registered checkpoint block and its execution hash. For `verify-accepted ROUTE ACCEPTED_ID EVIDENCE`, supply the locally approved L1Settlement route and the independently selected AcceptedID. Pass `--accounts` when additional L1 and L2 account openings are required. [Checkpoint fixtures and expected outputs](../plans/m0.md#registered-checkpoints-historical-execution-header-recovery)
+Use `build` to generate the opening from archived Beacon state, block and execution header data. Use `verify-block` to authenticate the registered checkpoint block and its execution hash. For `verify-accepted --route ROUTE --accepted-id ACCEPTED_ID --accepted-evidence EVIDENCE`, supply the locally approved L1Settlement route and the independently selected AcceptedID. Pass `--accounts` when additional L1 and L2 account openings are required. [Checkpoint fixtures and expected outputs](../plans/m0.md#registered-checkpoints-historical-execution-header-recovery)

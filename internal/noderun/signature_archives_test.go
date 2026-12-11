@@ -296,7 +296,8 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	journal := filepath.Join(s.dataDir, "signer")
+	journal := filepath.Join(s.dataDir, "signer-rotation")
+	s.signerJournal = journal
 	s.signer, err = testkeys.Open(journal, key, l1source.ArchivedFacts{})
 	if err != nil {
 		t.Fatal(err)

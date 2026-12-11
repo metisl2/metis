@@ -31,7 +31,7 @@ const candidate = indexDir
             "run",
             "./cmd/metis-executor",
             "refund-candidate",
-            "--datadir",
+            "--db",
             indexDir,
             "--message-id",
             messageID,

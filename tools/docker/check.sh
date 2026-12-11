@@ -77,13 +77,18 @@ case "$target" in
     printf '%s\n' "$version"
     volume=$(docker volume create)
     data=(--mount "type=volume,src=$volume,dst=/data")
-    flags=(--dir /data/node --history.mode archive --network /network --listen /ip4/127.0.0.1/udp/0/quic-v1)
+    flags=(--datadir /data/node --history.mode archive --network /network --listen /ip4/127.0.0.1/udp/0/quic-v1)
+    docker run --rm --network none "${network[@]}" "${data[@]}" "$image" init --network /network --datadir /data/node
+    docker run --rm --network none "${network[@]}" "${data[@]}" "$image" db verify --network /network --datadir /data/node
+    for command in signed finalized safe; do
+      docker run --rm --network none "$image" replay "$command" --help >/dev/null
+    done
     for attempt in start restart; do
       container=$(docker run -d --network none "${network[@]}" "${data[@]}" "$image" run "${flags[@]}")
-      status=$(await_container metis-node status --dir /data/node)
+      status=$(await_container metis-node status --datadir /data/node)
       if [[ $attempt == start ]]; then
         peer=$(jq -er '.PeerID | select(length > 0)' <<< "$status")
-        flags=(--dir /data/node)
+        flags=(--datadir /data/node)
       fi
       jq -e --arg peer "$peer" --slurpfile genesis "$root/spec/genesis/commitments.json" '
         .Retention.Mode == "archive" and .PeerID == $peer and .Head.H == 0 and
@@ -96,20 +101,23 @@ case "$target" in
       echo "Verified Genesis identity and commitments on $attempt"
     done
     ;;
-  metis-submitter)
+  metis-da)
     volume=$(docker volume create)
     data=(--mount "type=volume,src=$volume,dst=/data")
     route=$scratch/route.json
     jq '{Network: .Instance, Instance: .Instance}' "$root/spec/genesis/manifest.json" > "$route"
     chmod a+r "$route"
-    for command in follow serve; do
+    for command in builder archive; do
       flags=(--archive /data/prepared --listen 0.0.0.0:8080)
-      if [[ $command == follow ]]; then
+      if [[ $command == builder ]]; then
+        operation=run
         flags+=(--node http://127.0.0.1:1 --route /route.json --network /network)
+      else
+        operation=serve
       fi
       container=$(docker run -d --publish 127.0.0.1::8080 "${network[@]}" "${data[@]}" \
         --mount "type=bind,src=$route,dst=/route.json,readonly" "$image" \
-        "$command" "${flags[@]}")
+        "$command" "$operation" "${flags[@]}")
       url="http://$(docker port "$container" 8080/tcp)/batches"
       deadline=$((SECONDS + 30))
       until result=$(curl -fsS --max-time 2 "$url" 2>/dev/null); do
@@ -120,28 +128,23 @@ case "$target" in
       jq -e 'has("IDs") and (.IDs | length == 0)' <<< "$result" >/dev/null
       stop_container
     done
-    ;;
-  metis-replay)
-    for command in da da-safe files l1-history import; do
-      docker run --rm --network none "$image" "$command" --help >/dev/null
-    done
     vector=$root/spec/testvectors/checkpoint-history/window
-    cpflags=(--id "$(jq -er .historicalID "$vector/result.json")" --gloas-epoch 6 \
+    cpflags=(--checkpoint-id "$(jq -er .historicalID "$vector/result.json")" --gloas-epoch 6 \
       --registration /vector/historical-registration.json)
-    replay=(docker run --rm --network none --mount "type=bind,src=$vector,dst=/vector,readonly" "$image" l1-history checkpoint)
+    replay=(docker run --rm --network none --mount "type=bind,src=$vector,dst=/vector,readonly" "$image" settlement checkpoint)
     result=$("${replay[@]}" verify "${cpflags[@]}" /vector/historical-opening.json)
     [[ $result == "$(jq -er .anchor "$vector/result.json")" ]]
     printf '%s\n' "$result"
     code=0
-    result=$("${replay[@]}" verify-accepted "${cpflags[@]}" /missing-route.json "${cpflags[1]}" /vector/historical-opening.json 2>&1) || code=$?
+    result=$("${replay[@]}" verify-accepted "${cpflags[@]}" --route /missing-route.json --accepted-id "${cpflags[1]}" --accepted-evidence /vector/historical-opening.json 2>&1) || code=$?
     [[ $code == 1 && $result == *"open /missing-route.json: no such file"* ]]
     ;;
   metis-executor)
-    docker run --rm --network none "$image" serve --help >/dev/null
+    docker run --rm --network none "$image" run --help >/dev/null
     vector=$root/spec/testvectors/checkpoint-history/window
     code=0
     result=$(docker run --rm --network none --mount "type=bind,src=$vector,dst=/vector,readonly" "$image" \
-      verify-registration --work /vector --checkpoint "$(jq -er .historicalID "$vector/result.json")" 2>&1) || code=$?
+      proof verify-registration --work /vector --checkpoint-id "$(jq -er .historicalID "$vector/result.json")" 2>&1) || code=$?
     [[ $code == 1 && $result == *"open /vector/route.json: no such file"* ]]
     volume=$(docker volume create)
     data=(--mount "type=volume,src=$volume,dst=/data")
@@ -152,7 +155,7 @@ case "$target" in
 EOF
     container=$(docker run -d --network none -e AWS_EC2_METADATA_DISABLED=true "${network[@]}" "${data[@]}" \
       --mount "type=bind,src=$scratch/service.json,dst=/service.json,readonly" "$image" \
-      serve --config /service.json --interval 1m)
+      run --config /service.json --interval 1m)
     deadline=$((SECONDS + 30))
     until docker cp "$container:/data/status.json" "$scratch/status.json" >/dev/null 2>&1; do
       [[ $(docker inspect --format '{{.State.Running}}' "$container") == true ]]

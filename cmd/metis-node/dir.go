@@ -8,12 +8,12 @@ import (
 )
 
 func nodeDirFlag(flags *pflag.FlagSet) *string {
-	return flags.String("dir", "", "node data directory")
+	return flags.String("datadir", "", "node data directory")
 }
 
 func checkNodeDir(dir string) error {
 	if dir == "" {
-		return errors.New("--dir is required")
+		return errors.New("--datadir is required")
 	}
 	return nil
 }

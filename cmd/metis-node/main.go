@@ -1,27 +1,19 @@
-// metis-node operates independent nodes and development networks and manages Genesis data.
+// metis-node operates nodes and manages authenticated state.
 package main
 
 import (
-	"context"
-	"os"
-	"os/signal"
-	"syscall"
-
 	"github.com/spf13/cobra"
 
 	"github.com/metisl2/metis/internal/cli"
 )
 
-func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	cmd := nodeCommand()
-	cmd.SetContext(ctx)
-	cli.Execute(cmd)
-}
+func main() { cli.Execute(nodeCommand()) }
 
 func nodeCommand() *cobra.Command {
-	root := &cobra.Command{Use: "metis-node", Short: "Operate nodes and development networks and manage Genesis data"}
-	root.AddCommand(nativeKeyCommand(), runCommand(), statusCommand(), pruneCommand(), snapshotCommand(), genesisCommand(), devnetCommand(), versionCommand())
-	return root
+	return cli.Group("metis-node", "Operate nodes and manage authenticated state",
+		genesisOperation("init", "Install approved Genesis databases into an offline directory"),
+		runCommand(), statusCommand(), versionCommand(), genesisCommand(), replayCommand(),
+		snapshotCommand(), nodeHistoryCommand(), proofCommand(),
+		cli.Group("db", "Check offline node databases",
+			genesisOperation("verify", "Verify an offline Genesis database against the approved network")))
 }

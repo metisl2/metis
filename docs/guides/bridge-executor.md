@@ -50,11 +50,17 @@ node tools/bridge/static-wallet.mjs "$WALLET_ROUTE" "$STATIC_ORIGIN" "$TREE_ID" 
 
 `STATIC_ORIGIN` points to an HTTP directory that serves `v1/` objects directly. For one range, `rootRef` identifies the historical root and evidence. For multiple ranges, use `rootRefs`. The `transactions` array lists the target address, calldata, and amount in dependency order. If the destination chain has yet to register finality for that Accepted record, first sign `authenticateAcceptedFinality` and wait for a successful receipt. Run the same command again to simulate and sign `execute`. A root that has already been authenticated can be used directly. For consecutive messages in one Epoch, specify WIDTH to build one `executeRange` transaction. For multiple ranges, pass `--ranges ranges.json` in place of the tree, Epoch, and nonce arguments. The JSON array lists each range's `tree`, `epoch`, `nonce`, and `width` in execution order and encodes integers as decimal strings. The user pays Ethereum gas. The SDK verifies the message leaf, root, historical MPT proof, and authentication materials. The Ethereum contracts validate finality, message authorization, and terminal state.
 
-Start the standalone Executor with `go run ./cmd/metis-executor serve --config run/service.json`. Proof publication and E→M worker accounts can run independently or in one deployment. Query runtime status and the durable ledger by direction. [Service Configuration and Recovery](../../cmd/metis-executor/publication.md) / [Transactions and Budgets](../../cmd/metis-executor/transactions.md) / [M7 Acceptance Matrix](../plans/m7.md#acceptance-evidence)
+Start the standalone Executor with `go run ./cmd/metis-executor run --config run/service.json`. Proof publication and E→M worker accounts can run independently or in one deployment. Query runtime status and the durable ledger by direction. [Service Configuration and Recovery](../../cmd/metis-executor/publication.md) / [Transactions and Budgets](../../cmd/metis-executor/transactions.md) / [M7 Acceptance Matrix](../plans/m7.md#acceptance-evidence)
 
 For E→M Generic calls to a target awaiting deployment, operators can set `Indexed.NoCodeWaitSeconds` in the worker configuration. The default keeps retrying. A local `NoExecutableTarget` entry identifies the message and the Metis block where retries stopped. [Waiting for a Generic target to deploy](../../cmd/metis-executor/transactions.md#waiting-for-a-generic-target-to-deploy)
 
-The AWS SDK default credential chain supplies runtime credentials for both KMS worker accounts and S3 publication. It supports temporary credentials from the environment, shared AWS profiles, and deployment roles. To use the current identity, run the command above directly. To use a named profile, run `AWS_PROFILE=executor go run ./cmd/metis-executor serve --config run/service.json`. The transaction key's region comes from `KMSKeyARN`. Object storage uses the region, bucket, and endpoint in the publication configuration.
+The AWS SDK default credential chain supplies runtime credentials for both KMS worker accounts and S3 publication. It supports temporary credentials from the environment, shared AWS profiles, and deployment roles. To use the current identity, run the command above directly. To use a named profile, run `AWS_PROFILE=executor go run ./cmd/metis-executor run --config run/service.json`. The transaction key's region comes from `KMSKeyARN`. Object storage uses the region, bucket, and endpoint in the publication configuration.
+
+## Index and inspect a deployment
+
+`metis-executor index metis --db INDEX --network NETWORK --rpc METIS_RPC` reads the installed Metis Outbox from a verified node. `metis-executor index ethereum --db INDEX --network NETWORK --beacon BEACON_API --execution EXECUTION_RPC --l1-through NUMBER` waits for the index to cover the selected Ethereum execution height under Beacon finality. Use the same closed index with `metis-executor status --db INDEX` or `metis-executor refund-candidate --db INDEX --message-id MESSAGE_ID`.
+
+`metis-executor proof verify-registration --work DEPLOYMENT --checkpoint-id CHECKPOINT_ID` checks the registered storage value at a verified Beacon-finalized execution block. `proof open` reads an opening from the published static proof objects.
 
 ## Run the Executor in Docker
 
@@ -68,7 +74,7 @@ docker run -d --name metis-executor \
   --mount type=volume,src=metis-executor-data,dst=/data \
   --mount "type=bind,src=$CONFIG_DIR,dst=/config,readonly" \
   --mount "type=bind,src=$SOURCE,dst=/network,readonly" "$image" \
-  serve --config /config/service.json
+  run --config /config/service.json
 ```
 
 For automatic publication, point `Proof.EvidenceWork` at the shared writable evidence directory under `/data`. Run the independent T21 producer against that directory. The Executor verifies its notifications and stages RootRef jobs in `Proof.Inbox`.

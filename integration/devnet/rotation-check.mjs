@@ -2,7 +2,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { encodeFunctionData, keccak256, parseAbi, toHex } from "viem";
@@ -51,15 +51,17 @@ try {
   await stop(root, "validator");
   execFileSync("go", [
     "run",
-    "./cmd/metis-replay",
-    "l1-history",
-    "--source",
+    "./cmd/metis-node",
+    "history",
+    "l1",
+    "import",
+    "--network",
     join(root, "source"),
-    "--archive",
+    "--l1-history-dir",
     join(root, "validator", "genesis", "cl"),
     "--seed-source-anchor",
-    "--import",
-    join(root, "source", "1.history.json") + "," + join(root, "source", "2.history.json"),
+    join(root, "source", "1.history.json"),
+    join(root, "source", "2.history.json"),
   ]);
   for (const name of ["sequencer-a", "sequencer-b"]) {
     await start(root, name);
@@ -91,7 +93,7 @@ try {
   ];
   execFileSync("go", [
     "run",
-    "./cmd/metis-keystore",
+    "./cmd/metis-key",
     "generate",
     "--algorithm",
     "ml-dsa-65",
@@ -99,7 +101,7 @@ try {
     ...keyArgs.slice(0, 4),
   ]);
   const nativeKey = (action, ...args) =>
-    execFileSync("go", ["run", "./cmd/metis-node", "native-key", action, ...keyArgs, ...args], {
+    execFileSync("go", ["run", "./cmd/metis-key", "native", action, ...keyArgs, ...args], {
       encoding: "utf8",
     }).trim();
   const {
@@ -251,6 +253,9 @@ try {
   await enqueueTransfers();
   await stop(root, "relay-a");
   await stop(root, "sequencer-a");
+  const boundary = await api(root, "full", "/head");
+  const successorJournal = "signer-successor";
+  mkdirSync(join(member, successorJournal), { mode: 0o700 });
   writeFileSync(
     configPath,
     JSON.stringify({
@@ -259,13 +264,12 @@ try {
       Algorithm: algorithm,
       PublicKey: operator,
       Coinbase: next.address,
+      SignerJournal: successorJournal,
     }),
     { mode: 0o600 },
   );
   await start(root, "sequencer-a");
   await enqueueTransfers();
-  const boundary = await api(root, "full", "/head");
-  // An outstanding selection must still be deliverable by its original winner.
   // Scan every installed execution block so a fast successor cannot hide the rotation.
   let cursor = boundary.E;
   const rotatedBlock = await waitFor(async () => {

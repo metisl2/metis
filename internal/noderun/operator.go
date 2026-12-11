@@ -20,7 +20,10 @@ import (
 	rolesigner "github.com/metisl2/metis/signer"
 )
 
-const OperatorConfigFile = "operator.json"
+const (
+	OperatorConfigFile   = "operator.json"
+	defaultSignerJournal = "signer"
+)
 
 type OperatorConfig struct {
 	L1AnchorMaturity   string `json:",omitempty"`
@@ -31,6 +34,21 @@ type OperatorConfig struct {
 	KeyFile            string `json:",omitempty"`
 	PasswordFile       string `json:",omitempty"`
 	KMSKeyARN          string `json:",omitempty"`
+	SignerJournal      string `json:",omitempty"`
+}
+
+func operatorPath(dir, path string) string {
+	if path == "" || filepath.IsAbs(path) {
+		return path
+	}
+	return filepath.Join(dir, path)
+}
+
+func (cfg OperatorConfig) journalPath(dir string) string {
+	if cfg.SignerJournal == "" {
+		return filepath.Join(dir, defaultSignerJournal)
+	}
+	return operatorPath(dir, cfg.SignerJournal)
 }
 
 func signerFinalizedSource(paths []string, img *genesis.Image) (l1source.ArchivedFacts, error) {
@@ -58,12 +76,6 @@ func (s *service) openSigner(ctx context.Context, dir string, role Role, history
 	if err != nil {
 		return nil, err
 	}
-	resolve := func(path string) string {
-		if path == "" || filepath.IsAbs(path) {
-			return path
-		}
-		return filepath.Join(dir, path)
-	}
 	source, err := s.configureL1Signer(cfg, role, history, img)
 	if err != nil {
 		return nil, err
@@ -71,17 +83,26 @@ func (s *service) openSigner(ctx context.Context, dir string, role Role, history
 	if cfg.Algorithm != protocol.MLDSA65Algorithm || len(cfg.PublicKey) == 0 {
 		return nil, errors.New("operator requires the native ML-DSA-65 algorithm and public key")
 	}
-	s.roleKey, err = signing.OpenNativeKey(ctx, resolve(cfg.KeyFile), resolve(cfg.PasswordFile), cfg.KMSKeyARN)
+	s.roleKey, err = signing.OpenNativeKey(ctx, operatorPath(dir, cfg.KeyFile), operatorPath(dir, cfg.PasswordFile), cfg.KMSKeyARN)
 	if err != nil {
 		return nil, err
 	}
-	operator, err := rolesigner.Open(filepath.Join(dir, "signer"), s.roleKey, protocol.SigningKey{Algorithm: cfg.Algorithm, PublicKey: cfg.PublicKey}, cfg.Coinbase, source)
+	journal := cfg.journalPath(dir)
+	// Provision a new explicit directory separately so a path typo on restart
+	// cannot silently replace a journal with an empty one.
+	if cfg.SignerJournal != "" {
+		if _, err := os.Stat(journal); err != nil { // #nosec G703 -- operator-selected signing journal.
+			return nil, fmt.Errorf("open configured signer journal: %w", err)
+		}
+	}
+	operator, err := rolesigner.Open(journal, s.roleKey, protocol.SigningKey{Algorithm: cfg.Algorithm, PublicKey: cfg.PublicKey}, cfg.Coinbase, source)
 	if err != nil {
 		return nil, err
 	}
 	if err := operator.BindNetwork(img.ConsensusProfile().Instance); err != nil {
-		return nil, errors.Join(err, operator.Close())
+		return nil, errors.Join(fmt.Errorf("bind signer journal %q to configured network and key: %w", journal, err), operator.Close())
 	}
+	s.signerJournal = journal
 	operator.SigningGuard = s.l1Archive.CheckActive
 	return operator, nil
 }

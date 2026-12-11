@@ -7,7 +7,7 @@ Run `make metis-node-build`. For a fresh network, distribute `build/metis-node` 
 Start each Archive node in its own data directory. Set `LISTEN` to the local QUIC listen multiaddr and `ANNOUNCE` to a QUIC multiaddr that other nodes can dial. Set `SEED` to a public node address on the same network, including `/p2p/<PeerID>`. Pass `--seed` more than once to provide multiple addresses. To join an existing loopback devnet, first start a public node on the Gateway's host, using the Gateway's loopback address as its seed. Give other machines the public node's reachable advertised address.
 
 ```sh
-build/metis-node run --history.mode archive --dir data/archive --network "$SOURCE" \
+build/metis-node run --history.mode archive --datadir data/archive --network "$SOURCE" \
   --listen "$LISTEN" --announce "$ANNOUNCE" --seed "$SEED"
 ```
 
@@ -22,19 +22,19 @@ You can also put the startup options in JSON. For example, save the following as
 }
 ```
 
-Fields supplied by defaults or the CLI are optional. Explicit CLI flags override JSON. Each of `--seed` and `--archive` replaces the entire corresponding list. JSON accepts `Seeds`, `Archives`, `AdminPort`, and nested `History` and `RPC` objects. Unknown fields and type errors are rejected. Peer lists and optional history windows accept `null` for unset values. Genesis and artifact paths resolve against the command's working directory. On first startup, the node writes `network.json` and a private `peer.key` into its data directory. Restart with `metis-node run --dir data/archive` to reuse the saved configuration, PeerID, and databases. You can also repeat the same startup configuration. To change settings, edit the saved configuration before restarting. Keep the key with the data directory, including when using a persistent Docker volume. If a previously configured node cannot load its key, restore the original key before restarting.
+Fields supplied by defaults or the CLI are optional. Explicit CLI flags override JSON. Each of `--seed` and `--archive-peer` replaces the entire corresponding list. JSON accepts `Seeds`, `Archives`, `AdminPort`, and nested `History` and `RPC` objects. Unknown fields and type errors are rejected. Peer lists and optional history windows accept `null` for unset values. Genesis and artifact paths resolve against the command's working directory. On first startup, the node writes `network.json` and a private `peer.key` into its data directory. Restart with `metis-node run --datadir data/archive` to reuse the saved configuration, PeerID, and databases. You can also repeat the same startup configuration. To change settings, edit the saved configuration before restarting. Keep the key with the data directory, including when using a persistent Docker volume. If a previously configured node cannot load its key, restore the original key before restarting.
 
-Once each Archive is running, read its PeerID with `metis-node status --dir DATA` and add both PeerIDs to the Full configuration. The DHT resolves each identity to its actual address. The admin endpoint binds to loopback. Set a separate `--admin-port` for each node running on the same host. Use a second terminal to query status or prune.
+Once each Archive is running, read its PeerID with `metis-node status --datadir DATA` and add both PeerIDs to the Full configuration. The DHT resolves each identity to its actual address. The admin endpoint binds to loopback. Set a separate `--admin-port` for each node running on the same host. Use a second terminal to query status or prune.
 
 ```sh
-build/metis-node run --history.mode full --dir data/full --network "$SOURCE" \
+build/metis-node run --history.mode full --datadir data/full --network "$SOURCE" \
   --listen "$LISTEN" --announce "$ANNOUNCE" --seed "$SEED" \
-  --archive "$ARCHIVE_A" --archive "$ARCHIVE_B"
+  --archive-peer "$ARCHIVE_A" --archive-peer "$ARCHIVE_B"
 ```
 
 ```sh
-build/metis-node status --dir data/full
-build/metis-node prune --dir data/full --from 2 --to 4
+build/metis-node status --datadir data/full
+build/metis-node history prune-witnesses --datadir data/full --from 2 --to 4
 ```
 
 See [Node logs, metrics and traces](node-observability.md) for the metric dictionary, startup flags and diagnostic queries.
@@ -46,7 +46,7 @@ The local `GET /status` endpoint returns the PeerID, installed `Head`, sync stat
 On a standalone node the default endpoint is the private Unix socket `metis.ipc` in its data directory. IPC serves the methods available to the node's role. To enable HTTP and WebSocket on an initialized node, run:
 
 ```sh
-build/metis-node run --dir data/full --http --ws --http.api eth,net,web3,metis
+build/metis-node run --datadir data/full --http --ws --http.api eth,net,web3,metis
 ```
 
 HTTP listens on `localhost:8545` and WS on `localhost:8546`. Each defaults to `eth,net,web3`. Add `metis`, `txpool` or `debug` to the desired transport's API list to expose its methods. Query `rpc_modules` on that connection to see its namespaces. The loopback management port serves the node CLI, status and metrics.
@@ -72,7 +72,7 @@ Use JSON arrays for module, host and origin lists, or comma-separated values on 
 }
 ```
 
-Save this as `rpc.json` and start the existing node with `build/metis-node run --dir data/full --config rpc.json`. RPC settings supplied at restart apply to that run. Edit `network.json` to persist them. First startup saves the effective settings.
+Save this as `rpc.json` and start the existing node with `build/metis-node run --datadir data/full --config rpc.json`. RPC settings supplied at restart apply to that run. Edit `network.json` to persist them. First startup saves the effective settings.
 
 Use `eth_subscribe` over WS or IPC with `["newHeads"]` or `["logs", {"address": "0x…", "topics": [...]}]`. Pass `["logs", {}]` for all new logs. Both log subscriptions and `eth_getLogs` accept up to 100 addresses per filter. Use the returned ID with `eth_unsubscribe`. Events start with the next installed execution block. When a connection drops, reconnect, subscribe again, and query blocks or logs from the last processed height to fill the gap.
 
@@ -86,9 +86,9 @@ docker pull "$image"
 docker volume create metis-node-data
 docker run -d --name metis-node --mount type=volume,src=metis-node-data,dst=/data \
   --mount "type=bind,src=$SOURCE,dst=/network,readonly" \
-  --publish 24900:24900/udp "$image" run --history.mode archive --dir /data/node --network /network \
+  --publish 24900:24900/udp "$image" run --history.mode archive --datadir /data/node --network /network \
   --listen /ip4/0.0.0.0/udp/24900/quic-v1 --announce "$ANNOUNCE" --seed "$SEED"
-docker exec metis-node metis-node status --dir /data/node
+docker exec metis-node metis-node status --datadir /data/node
 ```
 
 Use [Docker Images](../development.md#docker-images) to build a local image and substitute its tag above.
@@ -98,12 +98,12 @@ Use [Docker Images](../development.md#docker-images) to build a local image and 
 Stop the exporting node. Export requires enough local history and execution state to reconstruct the requested finalized checkpoint. Import into a new directory before its first `run`. Set `Dir` to `data/full` in `full.json`, and supply the approved network path, listen address, and history sources as for a regular node. On both sides, use the locally approved Settlement route, the independently verified HistoryRegistry registration ID, and the selected AcceptedID.
 
 ```sh
-build/metis-node snapshot --dir data/archive export checkpoint.json \
+build/metis-node snapshot --datadir data/archive export checkpoint.json \
   --route "$ROUTE" --checkpoint-id "$CHECKPOINT_ID" --accepted-id "$ACCEPTED_ID" \
-  --registration "$REGISTRATION" --evidence "$ACCEPTED_EVIDENCE"
+  --registration "$REGISTRATION" --accepted-evidence "$ACCEPTED_EVIDENCE"
 build/metis-node snapshot import checkpoint.json --config full.json \
   --route "$ROUTE" --checkpoint-id "$CHECKPOINT_ID" --accepted-id "$ACCEPTED_ID"
-build/metis-node run --dir data/full
+build/metis-node run --datadir data/full
 ```
 
 The node accepts records starting at the height after the anchor. If installation is interrupted, restart with the same directory. You can import with either history mode. In archive mode the node retains history from the imported checkpoint onward. Query an Archive with the required coverage for earlier history. [M5.3.10 Acceptance Evidence](../plans/m5.md#archive-replay-and-settlement-tags)
@@ -118,7 +118,7 @@ Use `metis-node run --history.mode full|archive` to select a retention policy. T
 
 On first startup, set `--history.witness`, `--history.cl-state`, `--history.state`, `--history.logs`, `--history.logs.disable`, and `--history.transactions` as needed. For an existing node, edit `History` in `network.json` and restart. Set the mode in `History.Mode`. The corresponding configuration fields are `Witness`, `CLState`, `State`, `Logs`, `DisableLogs`, and `Transactions`. A zero Witness window disables automatic pruning. Set both state windows to zero to retain all state. A zero log or transaction index window indexes all local history for that index.
 
-Configure [node settlement synchronization](da-settlement.md#settlement-observation) on the Full node and both Archive nodes. Set the approved route, two independent L1 CL/EL reference pairs and `History.FinalityEvidence` pointing to the raw registration and Accepted evidence. On the Full node, pin both independent Archives with `--archive`. Run `metis-node status --dir data/full` to see current coverage and any blocker. [Retention and Reclamation Rules](../../node/state_rotation.go)
+Configure [node settlement synchronization](da-settlement.md#settlement-observation) on the Full node and both Archive nodes. Set the approved route, two independent L1 CL/EL reference pairs and `History.FinalityEvidence` pointing to the raw registration and Accepted evidence. On the Full node, pin both independent Archives with `--archive-peer`. Run `metis-node status --datadir data/full` to see current coverage and any blocker. [Retention and Reclamation Rules](../../node/state_rotation.go)
 
 After deploying to independent hosts, record the on-site results in [Cross-Host Recovery Acceptance](../release.md#cross-host-recovery).
 
@@ -140,15 +140,15 @@ On a production network, enable reclamation only after the [production release g
 }
 ```
 
-Each root uses the Publisher's object names `<NetworkInstanceID>/<BatchID>/manifest.abi` and `<NetworkInstanceID>/<BatchID>/blobs/<index>`. IDs include the `0x` prefix. Place the complete output of `metis-replay l1-history collect-publications` in `finality/`, or in `finality/<AcceptedID>/` for per-target evidence. Place required source transitions in `history/<H>.history.json`. Each mount must be able to restore from Genesis through the target, with the approved Genesis and Settlement route as trusted inputs. Budget temporary disk and time for a fresh replay of the complete prefix on each mount.
+Each root uses the Publisher's object names `<NetworkInstanceID>/<BatchID>/manifest.abi` and `<NetworkInstanceID>/<BatchID>/blobs/<index>`. IDs include the `0x` prefix. Place the complete output of `metis-da settlement publications collect` in `finality/`, or in `finality/<AcceptedID>/` for per-target evidence. Place required source transitions in `history/<H>.history.json`. Each mount must be able to restore from Genesis through the target, with the approved Genesis and Settlement route as trusted inputs. Budget temporary disk and time for a fresh replay of the complete prefix on each mount.
 
-Maintenance advances one complete Batch at a time. To run the same check manually, use `metis-node prune --dir DATA --signatures`. The response includes the durable height, AcceptedID, domains, reclaimed sidecar count and logical bytes. Query `GET /signature-coverage/<BatchID>` on the admin endpoint for the durable height interval, AcceptedID and two domains verified when that Batch was reclaimed. Current mount health comes from fresh recovery. When caught up, maintenance rechecks the pruned prefix hourly. Repair a failed mount and repeat the check. Monitor `metis_signature_pruned_through_height`, `metis_signature_prune_lag_heights`, `metis_signature_released_bytes_total` and `metis_signature_compaction_disk_delta_bytes`. Compare the CL watermark with `metis_signer_retired_through_height` on signing nodes. The CL delta includes concurrent writes. `metis_signer_compaction_disk_delta_bytes` reports the corresponding file-size change for the separate Signer Journal compaction. A proof-only height contributes zero removed sidecars.
+Maintenance advances one complete Batch at a time. To run the same check manually, use `metis-node history prune-signatures --datadir DATA`. The response includes the durable height, AcceptedID, domains, reclaimed sidecar count and logical bytes. Query `GET /signature-coverage/<BatchID>` on the admin endpoint for the durable height interval, AcceptedID and two domains verified when that Batch was reclaimed. Current mount health comes from fresh recovery. When caught up, maintenance rechecks the pruned prefix hourly. Repair a failed mount and repeat the check. Monitor `metis_signature_pruned_through_height`, `metis_signature_prune_lag_heights`, `metis_signature_released_bytes_total` and `metis_signature_compaction_disk_delta_bytes`. Compare the CL watermark with `metis_signer_retired_through_height` on signing nodes. The CL delta includes concurrent writes. `metis_signer_compaction_disk_delta_bytes` reports the corresponding file-size change for the separate Signer Journal compaction. A proof-only height contributes zero removed sidecars.
 
 A custodian that needs this node's original material reserves its range through the loopback admin API using `PUT /signature-pins/<owner>/<from>/<to>` with a unique 32-byte owner ID. A successful response means the entire native range is locally available and durably pinned. Release the pin with `DELETE /signature-pins/<owner>` only after fulfilling the duty or verifying the durable handoff. Pins survive restarts. Prepared Submitter batches hold their own content-addressed inputs. Preserve both originals independently whenever a penalty needs two signatures.
 
 ### Restarting a retired signer
 
-Restart the same exclusive key backend with its original, intact Signer Journal and current CL/EL databases. The journal binds its retired height to the network, key, BlockID and AcceptedID. For a selected height still in progress, the journal retains the signed recovery authorization and any sealed Result request needed to resume that exact duty. Consensus signing waits for local authenticated finality and reconciliation of the remaining duties. A missing response from a remote signer requires the existing KMS reconciliation procedure. A key rotation requires a separately controlled journal and retention of the old key's outstanding duties.
+Restart the same exclusive key backend with its original, intact Signer Journal and current CL/EL databases. Reuse the original `SignerJournal` setting in `operator.json`. The journal binds its retired height to the network, key, BlockID and AcceptedID. For a selected height still in progress, the journal retains the signed recovery authorization and any sealed Result request needed to resume that exact duty. Consensus signing waits for local authenticated finality and reconciliation of the remaining duties. A missing response from a remote signer requires the existing KMS reconciliation procedure. For a planned key change, follow the [operator rotation procedure](devnet.md#validator-and-sequencer-signing-keys).
 
 A restored old Signer Journal cannot establish that it contains the latest unfinalized signing duties. Run recovered backups and imported snapshots as observers. Keep the original key disabled when exclusive control or the current journal cannot be established.
 

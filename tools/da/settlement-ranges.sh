@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 work=$1
-export METIS_SUBMITTER_BIN="$PWD/$work/metis-submitter"
+export METIS_DA_BIN="$PWD/$work/metis-da"
 export METIS_CHECK_ARCHIVE_GATE=1
 route="$work/route.json"
 for name in fulu gloas; do
@@ -22,7 +22,7 @@ for name in fulu gloas; do
 done
 if [[ ${2:-} == safe ]]; then
   source tools/da/archive-fixture.sh "$work"
-  METIS_SAFE_REPLAY_RUN="$PWD/$work" go test -v -count=1 ./cmd/metis-replay -run '^TestSafeDAReplayOnEthereum$'
+  METIS_SAFE_REPLAY_RUN="$PWD/$work" go test -v -count=1 ./cmd/metis-node -run '^TestSafeDAReplayOnEthereum$'
 fi
 accepted=$(jq -er .acceptedID "$work/gloas.accepted.json")
 node tools/genesis/register-checkpoint.mjs "$work" consume-accepted "$accepted"
@@ -41,8 +41,8 @@ node tools/da/accepted-evidence.mjs "$work"
 bash tools/da/replay-finalized.sh "$work" gloas "$work/recovered" > "$work/recovered.json"
 jq -e --slurpfile expected "$work/head.json" '.CommonHead==$expected[0] and .VerifiedThrough==5 and .Gap==null' "$work/recovered.json" >/dev/null
 if [[ ${2:-} == safe ]]; then
-  "$work/metis-replay" da --network "$work/source" --route "$work/route.json" \
-    --l1-evidence "$work/publication-evidence-gloas" --references "$work/sources.json" \
+  "$work/metis-node" replay finalized --network "$work/source" --route "$work/route.json" \
+    --l1-evidence "$work/publication-evidence-gloas" --l1-references "$work/sources.json" \
     --accepted-id "$accepted" --through 5 --history "$work/history" \
     --datadir "$work/recovered-from-beacon" > "$work/recovered-from-beacon.json"
   jq -e --slurpfile archive "$work/recovered.json" '. == $archive[0]' "$work/recovered-from-beacon.json" >/dev/null

@@ -40,7 +40,7 @@ try {
     const check = (bundle) =>
       spawnSync(
         "build/metis-node",
-        ["genesis", "verify", "--datadir", join(root, "full"), "--network", bundle],
+        ["db", "verify", "--datadir", join(root, "full"), "--network", bundle],
         { encoding: "utf8" },
       );
     const wrong = check(network(roots[1 - i]));
@@ -66,15 +66,16 @@ try {
       "go",
       [
         "run",
-        "./cmd/metis-replay",
-        "files",
+        "./cmd/metis-node",
+        "replay",
+        "signed",
         "--network",
         bundle,
-        "--history",
+        "--records",
         history,
         "--datadir",
         dir,
-        "--count",
+        "--through",
         "2",
         "--expected-head",
         join(history, "head.json"),
@@ -109,11 +110,9 @@ try {
     copyFileSync(join(network(roots[file === "manifest.json" ? 1 : 0]), file), join(mixed, file));
   assert.throws(
     () =>
-      execFileSync(
-        "build/metis-node",
-        ["genesis", "init", "--network", mixed, "--datadir", mixed],
-        { stdio: "pipe" },
-      ),
+      execFileSync("build/metis-node", ["init", "--network", mixed, "--datadir", mixed], {
+        stdio: "pipe",
+      }),
     /expected genesis commitments differ/,
   );
   console.log(JSON.stringify({ chainID: manifests[0].ChainID, networks: 2, replayedHeight: 2 }));

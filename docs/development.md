@@ -2,7 +2,7 @@
 
 Run the commands on this page from the repository root. Install Git, Make, Go, rustup, Foundry, Node.js, and pnpm. See the [Makefile](../Makefile) and [CI workflow](../.github/workflows/check.yml) for toolchain selection and CI steps.
 
-The node and Executor CLIs use Cobra. Run `go run ./cmd/metis-node --help` to list the standalone node, `genesis`, and `devnet` commands. Run `go run ./cmd/metis-node run --help` for the standalone node startup options.
+Run `go run ./cmd/metis-node --help` to list the standalone node, Genesis, replay, and maintenance commands. Run `go run ./cmd/metis-node run --help` for the standalone node startup options. The development member commands live under `go run ./tools/devnet/command --help`.
 
 `internal/noderun` owns node process configuration, local identity, network and RPC startup, and history maintenance. `internal/devnet` provisions the development topology and supplies its role and bootstrap settings to the same node runtime.
 
@@ -27,7 +27,7 @@ Run `pnpm install --frozen-lockfile` from the repository root to restore depende
 | `pnpm --filter @metisl2/integration test` | Run the devnet integration tests used by `make integration-check` |
 | `make test` | Build the contracts and run pnpm workspace tests, the Chromium bridge tests, seven devnet scenarios, and Go, Rust, and Solidity tests |
 | `make check` | Run the source, integration, and devnet checks used in PR validation |
-| `make check-docker` | Check release tag naming and build and test the four container images locally with Docker and jq |
+| `make check-docker` | Check release tag naming and build and test the Node, DA, and Executor container images locally with Docker and jq |
 | `make check-blob` | Build contracts and run the Go, Rust, and Solidity Blob checks |
 | `make check-replay` | Build contracts and run the Go and Rust Blob checks, cross-language claim proofs, six archive replays, interval Witness checks, and queue checks |
 | `make -k recovery-check` | Run the scheduled operator rotation, network isolation, and targeted Go race checks |
@@ -74,7 +74,7 @@ Review these pull requests with the corresponding [Check jobs](#github-actions).
 
 ## Docker Images
 
-Build and load a single target on the local Docker platform from a Git checkout with its own `.git` directory. The available targets are `metis-node`, `metis-submitter`, `metis-replay`, and `metis-executor`.
+Build and load a single target on the local Docker platform from a Git checkout with its own `.git` directory. The available targets are `metis-node`, `metis-da`, and `metis-executor`.
 
 ```sh
 docker build --load --target metis-node --tag metis-node:local .
@@ -84,7 +84,7 @@ bash tools/docker/check.sh metis-node metis-node:local
 
 The Go binaries are built with CGO and Git metadata. The node reports the Go module version and full Git commit, with `+dirty` on builds from modified sources. The images use distroless Debian 13. All images run as UID 10001. Keep persistent data in a named volume mounted at `/data`, or grant that UID write access to the data bind mount. Provide the approved network directory, deployment configuration, and any required credentials at runtime. The images include the matching contract artifacts under `/opt/metis/contracts/out`.
 
-Submitter, Replay, and Executor run directly from their respective Go binaries. Use the Replay image for `l1-history checkpoint` offline operations. Run the independent T21 registration, deployment, and DA audit tools from the development workspace.
+Use the node image for offline replay and the DA image for `settlement checkpoint` operations. `make build-go` also builds the local `metis-key` tool. Run the independent T21 registration, deployment, and DA audit tools from the development workspace.
 
 Check builds each target for `linux/amd64` and tests it on the runner's Docker engine. The separate [Publish Docker images workflow](../.github/workflows/docker.yml) runs on Git tag pushes and manual dispatch. It tests the published digests on native `linux/amd64` and `linux/arm64` runners before assigning image tags. The two workflows use independent BuildKit cache scopes per image and architecture.
 
@@ -100,11 +100,11 @@ See the runtime examples for [nodes](guides/full-and-archive.md#run-a-node-in-do
 
 ## Running Individual Acceptance Checks
 
-Run these commands from the repository root. Run `go test ./genesis -run TestFixedSystemAddresses` to check the system address bindings. The node build produces `build/metis-node` and the fixture build also produces `build/metis-auction-peer`. Checks run together can share a build. Set `METIS_AUCTION_BASE_PORT` to the start of an unused port range when another local devnet occupies the auction fixture's default range.
+Run these commands from the repository root. Run `go test ./genesis -run TestFixedSystemAddresses` to check the system address bindings. The node build produces `build/metis-node` and the fixture build also produces `build/metis-devnet` and `build/metis-auction-peer`. Checks run together can share a build. Set `METIS_AUCTION_BASE_PORT` to the start of an unused port range when another local devnet occupies the auction fixture's default range.
 
 ```sh
 make contracts-build && bash tools/replay/archive.sh normal
-make metis-node-build && node integration/devnet/public-check.mjs
+make devnet-fixture-build && node integration/devnet/public-check.mjs
 make devnet-fixture-build && node integration/devnet/auction-check.mjs
 ```
 

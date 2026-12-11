@@ -8,7 +8,6 @@ import { api, nodes, prepare, start, stop, waitFor } from "../../tools/devnet/ne
 const image = "ghcr.io/islishude/rustack:v0.0.2";
 const run = (command, args) =>
   execFileSync(command, args, { encoding: "utf8", timeout: 30_000 }).trim();
-const node = (...args) => run("build/metis-node", args);
 const root = mkdtempSync(join(tmpdir(), "metis-kms-devnet-"));
 const source = join(root, "source");
 const readJSON = (path) => JSON.parse(readFileSync(path, "utf8"));
@@ -46,7 +45,7 @@ try {
     AWS_ENDPOINT_URL_KMS: endpoint,
     AWS_PAGER: "",
   });
-  node("devnet", "manifest", "--network", source);
+  execFileSync("build/metis-devnet", ["manifest", "--network", source]);
   const manifestPath = join(source, "manifest.json");
   const manifest = readJSON(manifestPath);
   const operators = new Map();
@@ -67,12 +66,17 @@ try {
     ]);
     const role = index === 0 ? manifest.Validator : manifest.Sequencers[index - 1];
     const flags = ["--instance", manifest.Instance, "--kms-key-arn", arn];
-    const key = JSON.parse(node("native-key", "public", ...flags));
+    const key = JSON.parse(run("build/metis-key", ["native", "public", ...flags]));
     const proofFlags = ["--index", String(index), "--beneficiary", role.Beneficiary];
     if (index !== 0) proofFlags.push("--owner", role.Owner);
     role.Algorithm = key.Algorithm;
     role.Key = key.PublicKey;
-    role.ProofOfPossession = node("native-key", "genesis-proof", ...flags, ...proofFlags);
+    role.ProofOfPossession = run("build/metis-key", [
+      "native",
+      "genesis-proof",
+      ...flags,
+      ...proofFlags,
+    ]);
     operators.set(name, { Algorithm: key.Algorithm, PublicKey: key.PublicKey, KMSKeyARN: arn });
   }
   assert.equal(new Set([...operators.values()].map((op) => op.PublicKey)).size, operators.size);

@@ -123,12 +123,12 @@ Sync the Blobs and sealing intent first. A later batch publishes the batch metad
 
 ### DA Submission Log / `<journal>/<L1 Genesis hash>/<contract address>/<sender address>`
 
-All three directory components use geth `Hex()` text. Address directories preserve its checksum casing. The transaction and its first corresponding observation can be synced in one batch. Retries read the saved transaction and verify actual submission status. [Submission Command](../cmd/metis-submitter/publish.go)
+All three directory components use geth `Hex()` text. Address directories preserve its checksum casing. The transaction and its first corresponding observation can be synced in one batch. Retries read the saved transaction and verify actual submission status. [Submission Command](../cmd/metis-da/publish.go)
 
 | Key Bytes | Value Encoding and Use | Source Code |
 | --- | --- | --- |
-| `hex(batchID) + "/" + dec(blobIndex)` | geth `Transaction.MarshalBinary` bytes. Persists a signed L1 Blob transaction for recovery, resending, or replacement. | [Submission Command](../cmd/metis-submitter/publish.go) |
-| `"observation/" + hex(batchID) + "/" + dec(blobIndex)` | `JSON(publicationObservation)`, containing preparation time and broadcast and inclusion observations. The status command reads by Batch prefix. | [Publication Observation](../cmd/metis-submitter/publication_status.go) |
+| `hex(batchID) + "/" + dec(blobIndex)` | geth `Transaction.MarshalBinary` bytes. Persists a signed L1 Blob transaction for recovery, resending, or replacement. | [Submission Command](../cmd/metis-da/publish.go) |
+| `"observation/" + hex(batchID) + "/" + dec(blobIndex)` | `JSON(publicationObservation)`, containing preparation time and broadcast and inclusion observations. The status command reads by Batch prefix. | [Publication Observation](../cmd/metis-da/publication_status.go) |
 
 ### Executor Index Database / Directory Opened by `indexer.Open`
 
@@ -173,14 +173,14 @@ Publication progress keys share the prefix `P`, defined as `hex(profile) + "/" +
 
 | Key Bytes | Value Encoding and Use | Source Code |
 | --- | --- | --- |
-| `"stores"` | `JSON([2][2]string)`, binding the endpoint and bucket of both publication targets in order. | [Open Database](../cmd/metis-executor/publish.go) |
+| `"stores"` | `JSON([2][2]string)`, binding the endpoint and bucket of both publication targets in order. | [Open Database](../internal/executorrun/publish.go) |
 | `"collect/" + hex(profile) + "/" + hex(tree) + "/" + dec20(epoch)` | `JSON(candidate)`, containing the mergeable Task and freeze deadline. | [Publication Queue](../executor/publication/queue.go) |
 | `"frozen/" + hex(rootRef)` | `JSON(Task)` for an exact, frozen RootRef awaiting processing. | [Publication Queue](../executor/publication/queue.go) |
 | `"done/" + hex(rootRef)` | `JSON(Task)`, persisted once discovery indexes are complete on both replicas. Used to skip completed jobs after restart and to rebuild publication. | [Publication Queue](../executor/publication/queue.go) / [Rebuild](../executor/publication/rebuild.go) |
 | `"superseded-unpublished/" + hex(rootRef)` | `JSON(retiredTask)`, containing the retired job, retirement evidence, and observations that the reference remained unpublished on both replicas. | [Publication Queue](../executor/publication/queue.go) / [Route](../executor/publication/route.go) |
 | `"root-write/" + hex(rootRef)` | 32-byte RootRef. Visibility intent synced before writing the public reference remotely. | [Route](../executor/publication/route.go) |
 | `"public-root/" + hex(rootRef)` | 32-byte RootRef, used to record confirmed public references for identification during recovery. | [Route](../executor/publication/route.go) |
-| `"staged-epochs/" + sourceDomain` | `BE64(nextEpoch)`, the staging cursor for sealed Epochs. It can roll back when a retired task must be retried. | [Staging](../cmd/metis-executor/demands.go) / [Publication Queue](../executor/publication/queue.go) |
+| `"staged-epochs/" + sourceDomain` | `BE64(nextEpoch)`, the staging cursor for sealed Epochs. It can roll back when a retired task must be retried. | [Staging](../internal/executorrun/demands.go) / [Publication Queue](../executor/publication/queue.go) |
 | `P + "envelopes"` | `BE64(nextIndex)`, the contiguous prefix of replicated messages in this Epoch. | [Publication Cursor](../executor/publication/publish.go) |
 | `P + "level/" + dec(level)` | `BE64(nextTileIndex)`, the contiguous prefix of complete replicated Tiles at this level. | [Publication Cursor](../executor/publication/publish.go) |
 | `P + "v1/tiles/" + hex(profile) + "/" + hex(tree) + "/" + dec(epoch) + "/" + dec(level) + "/" + dec(tileIndex) + ".p/" + dec(width)` | `BE64(width)`, the exact width of this partial Tile. The full object path follows `P`, so profile, tree, and Epoch each appear twice. | [Publication Cursor](../executor/publication/publish.go) / [Tile Path](../executor/imt/tiles.go) |

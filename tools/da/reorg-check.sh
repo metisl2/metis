@@ -14,5 +14,5 @@ trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true' EXIT
 until listen=$(sed -n 's/^Listening on //p' "$work/anvil.log") && [[ -n "$listen" ]]; do kill -0 "$pid"; sleep 0.1; done
 jq -n --arg url "http://$listen" '{el0:$url,el1:$url}' > "$work/sources.json"
 node tools/da/deploy-local.mjs "$work"
-go test -c -o "$work/publish.test" ./cmd/metis-submitter
+go test -c -o "$work/publish.test" ./internal/dapublisher
 node tools/da/reorg-check.mjs "$work" "$batch" "$api"

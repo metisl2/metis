@@ -37,7 +37,7 @@ try {
       "run",
       "./cmd/metis-node",
       "genesis",
-      command,
+      ...(command === "records" ? ["inspect", command] : [command]),
       "--network",
       work,
     ]);

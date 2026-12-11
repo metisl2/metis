@@ -7,7 +7,8 @@ import { decodeFunctionData, hexToBytes, toHex } from "viem";
 import { parseProtocolJSON } from "./protocol-json.mjs";
 
 const [
-  binary,
+  nodeBinary,
+  daBinary,
   config,
   journalFile,
   artifact,
@@ -20,16 +21,18 @@ const [
 ] = process.argv.slice(2);
 assert.equal(
   process.argv.length,
-  12,
-  "usage: node tools/da/check-proof-delivery.mjs REPLAY CONFIG JOURNAL ARTIFACT AGGREGATE_PROOF NETWORK DATADIR ROUTE L1_EVIDENCE ACCEPTED_ID",
+  13,
+  "usage: node tools/da/check-proof-delivery.mjs NODE DA CONFIG JOURNAL ARTIFACT AGGREGATE_PROOF NETWORK DATADIR ROUTE L1_EVIDENCE ACCEPTED_ID",
 );
-const run = (...args) => execFileSync(binary, args, { encoding: "utf8" }).trim();
+const run = (binary, ...args) => execFileSync(binary, args, { encoding: "utf8" }).trim();
 const json = (file) => parseProtocolJSON(readFileSync(file));
 const journal = readFileSync(journalFile);
 assert.equal(journal.length, 208);
 const through = journal.readBigUInt64BE(104);
 const artifactID = run(
-  "verify-signature-proof",
+  nodeBinary,
+  "proof",
+  "verify",
   config,
   journalFile,
   artifact,
@@ -40,8 +43,10 @@ const artifactID = run(
 );
 const batch = parseProtocolJSON(
   run(
-    "l1-history",
-    "verify-publications",
+    daBinary,
+    "settlement",
+    "publications",
+    "verify",
     "--network",
     network,
     "--route",
@@ -63,7 +68,7 @@ assert.equal(toHex(journal.subarray(112, 144)), m.parentBlockId);
 assert.equal(toHex(journal.subarray(144, 176)), m.lastBlockId);
 assert.equal(toHex(journal.subarray(176)), m.authListCommitment);
 
-// verify-publications checks these block transactions and receipt logs against
+// Publication verification checks these block transactions and receipt logs against
 // their trie roots, the Ethereum finality anchor and the approved proxy code.
 const log = json(join(evidence, "publications.json")).Ranges.at(-1).Accept;
 assert.equal(log.topics[1], accepted);

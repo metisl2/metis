@@ -77,10 +77,11 @@ if (endpoint === "--offline") {
     execFileSync("go", [
       "run",
       "./cmd/metis-executor",
+      "proof",
       "verify-registration",
       "--work",
       work,
-      "--checkpoint",
+      "--checkpoint-id",
       checkpoint,
     ]),
   );
@@ -100,7 +101,7 @@ try {
     join(archive, "..", "metis-node"),
     [
       "snapshot",
-      "--dir",
+      "--datadir",
       archive,
       "export",
       "--route",
@@ -111,7 +112,7 @@ try {
       acceptedID,
       "--registration",
       reg,
-      "--evidence",
+      "--accepted-evidence",
       evidence,
       out,
     ],
@@ -299,7 +300,7 @@ const verified = parseProtocolJSON(
   execFileSync(
     ...checkpointRecoveryCommand([
       "verify-accepted",
-      "--id",
+      "--checkpoint-id",
       checkpoint,
       "--registration",
       reg,
@@ -309,8 +310,11 @@ const verified = parseProtocolJSON(
       String(authority.gloasEpoch),
       "--accounts",
       openings,
+      "--route",
       file("route.json"),
+      "--accepted-id",
       acceptedID,
+      "--accepted-evidence",
       evidence,
     ]),
   ),

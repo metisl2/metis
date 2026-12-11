@@ -18,7 +18,7 @@ height=$(jq -er .height "$work/static-history.accepted.json")
 accepted=$(jq -er .acceptedID "$work/static-history.accepted.json")
 evidence=$(jq -er .evidence "$work/static-history-manifest.json")
 checkpoint=0x$(od -An -N32 -v -tx1 "$work/static-stage/v1/finality/$accepted/$evidence.bin" | tr -d '[:space:]')
-go run ./cmd/metis-executor verify-registration --work "$work" --checkpoint "$checkpoint" >/dev/null
+go run ./cmd/metis-executor proof verify-registration --work "$work" --checkpoint-id "$checkpoint" >/dev/null
 jq -n --slurpfile m "$work/static-history-manifest.json" --arg h "$height" --arg stage "$work/static-stage" \
   '{manifest:$m[0],height:$h,stage:$stage}' > "$dir/inbox/$ref.json"
 sender=$(jq -er .Domain.Sender "$work/executor-config.json")
@@ -31,7 +31,7 @@ jq --arg db "$dir/index" --arg inbox "$dir/inbox" --arg rpc "$rpc" --arg a "$M7_
   --arg cfg "$dir/account.json" --arg permit "$dir/permission.json" \
   '.Proof.Database=$db | .Proof.Inbox=$inbox | .Proof.RPC=$rpc | .Proof.Stores.Endpoints=[$a,$b]
    | .Execution={Config:$cfg,Permission:$permit}' "$work/history-executor-db.service.json" > "$dir/service.json"
-if go run ./cmd/metis-executor serve --config "$dir/service.json" --once; then
+if go run ./cmd/metis-executor run --config "$dir/service.json" --once; then
   echo 'expected exhausted account budget' >&2
   exit 1
 fi

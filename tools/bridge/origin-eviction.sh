@@ -6,7 +6,7 @@ archive="$work/eviction-observations"
 out="$work/eviction"
 db="$work/eviction-observations-db"
 mkdir -p "$archive" "$out"
-l1_history=(go run ./cmd/metis-replay l1-history --source "$work/source" --seed-source-anchor)
+capture_l1=(go run ./tools/devnet/l1-history --network "$work/source" --seed-source-anchor)
 if [[ ! -f "$out/collector-initialized" ]]; then
   sources=("$work"/observations/*.history.json)
   if [[ -f "${sources[0]}" ]]; then
@@ -15,8 +15,7 @@ if [[ ! -f "$out/collector-initialized" ]]; then
       (
         staging=$(mktemp -d "$work/.l1-eviction-import.XXXXXX")
         trap 'rm -r -- "$staging"' EXIT
-        IFS=,
-        "${l1_history[@]}" --archive "$staging/archive" --import "${sources[*]}"
+        go run ./cmd/metis-node history l1 import --network "$work/source" --l1-history-dir "$staging/archive" --seed-source-anchor "${sources[@]}"
         mv "$staging/archive" "$db"
       )
     fi
@@ -27,7 +26,7 @@ fi
 capture(){
   local exported
   exported=$(mktemp -d "$work/.l1-eviction.XXXXXX")
-  "${l1_history[@]}" --archive "$db" --references "$work/sources.json" --count "$1" --export "$exported/history"
+  "${capture_l1[@]}" --l1-history-dir "$db" --l1-references "$work/sources.json" --count "$1" --output "$exported/history"
   cp "$exported"/history/*.history.json "$archive/"
   rm -r -- "$exported"
 }

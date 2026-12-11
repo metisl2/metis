@@ -47,16 +47,21 @@ const {
 if (!datadir && !options.anchor)
   throw Error("usage: derive.mjs ROUTE GENESIS_SOURCE DATADIR [VERIFIABLE_HISTORY]");
 
-let replayBinary = process.env.METIS_REPLAY_BIN;
-function runReplay(args, options) {
+const binaries = new Map([
+  ["metis-node", process.env.METIS_NODE_BIN],
+  ["metis-da", process.env.METIS_DA_BIN],
+]);
+function runCommand(name, args, options) {
+  let binary = binaries.get(name);
   // Execute the binary directly to preserve its validation exit statuses.
-  if (!replayBinary) {
-    const dir = mkdtempSync(join(tmpdir(), "metis-replay-"));
+  if (!binary) {
+    const dir = mkdtempSync(join(tmpdir(), name + "-"));
     process.once("exit", () => rmSync(dir, { recursive: true, force: true }));
-    replayBinary = join(dir, "metis-replay");
-    execFileSync("go", ["build", "-o", replayBinary, "./cmd/metis-replay"]);
+    binary = join(dir, name);
+    binaries.set(name, binary);
+    execFileSync("go", ["build", "-o", binary, "./cmd/" + name]);
   }
-  return spawnSync(replayBinary, args, options);
+  return spawnSync(binary, args, options);
 }
 
 // Report transient transport failures separately from invalid settlement data.
@@ -394,7 +399,7 @@ async function derive(view) {
             (base) =>
               new URL("batches/" + id + "/blobs/" + i, base.endsWith("/") ? base : base + "/").href,
           );
-          const mirror = runReplay(["fetch-blob", hashes[i], ...urls]);
+          const mirror = runCommand("metis-da", ["archive", "fetch-blob", hashes[i], ...urls]);
           if (mirror.error) throw mirror.error;
           if (mirror.status === 0) yield mirror.stdout;
           else {
@@ -423,12 +428,22 @@ async function derive(view) {
           break;
         }
       }
-      const args = ["import", dir, "--datadir", datadir, "--network", genesisDir];
+      const args = [
+        "replay",
+        "signed",
+        "--resume",
+        "--batch",
+        dir,
+        "--datadir",
+        datadir,
+        "--network",
+        genesisDir,
+      ];
       if (history) args.push("--history", history);
-      if (options.records) args.push("--records", options.records);
+      args.push("--records", options.records ?? "");
       let result;
       while (complete) {
-        const imported = runReplay(args, { encoding: "utf8", maxBuffer: 32 << 20 });
+        const imported = runCommand("metis-node", args, { encoding: "utf8", maxBuffer: 32 << 20 });
         if (imported.error) throw imported.error;
         if (imported.status === 0) {
           result = imported.stdout;
@@ -542,14 +557,17 @@ async function publishHeads(view, derived) {
             "verify-accepted",
             "--registration",
             join(dir, checkpoint + ".registration.json"),
-            "--id",
+            "--checkpoint-id",
             checkpoint,
             "--preset",
             authority.preset ?? "mainnet",
             "--gloas-epoch",
             authority.gloasEpoch,
+            "--route",
             routeFile,
+            "--accepted-id",
             id,
+            "--accepted-evidence",
             join(dir, id + "." + checkpoint + ".evidence.json"),
           ]),
           { encoding: "utf8" },

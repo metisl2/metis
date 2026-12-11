@@ -3,6 +3,8 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -17,7 +19,7 @@ func TestWrongExpectedIdentityLeavesDatadirEmpty(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd := nodeCommand()
-	cmd.SetArgs([]string{"genesis", "init", "--network", network, "--artifacts", "../../contracts/out", "--datadir", dir})
+	cmd.SetArgs([]string{"init", "--network", network, "--artifacts", "../../contracts/out", "--datadir", dir})
 	err := cmd.Execute()
 	if err == nil || err.Error() != "expected genesis commitments differ" {
 		t.Fatalf("unexpected validation: %v", err)
@@ -28,10 +30,10 @@ func TestWrongExpectedIdentityLeavesDatadirEmpty(t *testing.T) {
 }
 
 func TestDatadirRequiredBeforeGenesisReads(t *testing.T) {
-	for _, op := range []string{"init", "verify"} {
+	for _, op := range [][]string{{"init"}, {"db", "verify"}} {
 		cmd := nodeCommand()
-		cmd.SetArgs([]string{"genesis", op, "--network", "missing"})
-		if err := cmd.Execute(); err == nil || err.Error() != "--datadir is required" {
+		cmd.SetArgs(append(slices.Clone(op), "--network", "missing"))
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), `"datadir" not set`) {
 			t.Fatalf("%s: %v", op, err)
 		}
 	}

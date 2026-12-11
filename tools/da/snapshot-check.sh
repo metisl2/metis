@@ -12,14 +12,14 @@ dir="$work/accepted-finality"
 checkpoint=$(jq -er .id "$work/window/settlement-gloas.json")
 result="$dir/$accepted.$checkpoint.result.json"
 trust=(--route "$work/route.json" --accepted-id "$accepted" --checkpoint-id "$checkpoint")
-export_args=(snapshot --dir "$run/archive" export "${trust[@]}" --registration "$dir/$checkpoint.registration.json" --evidence "$dir/$accepted.$checkpoint.evidence.json")
+export_args=(snapshot --datadir "$run/archive" export "${trust[@]}" --registration "$dir/$checkpoint.registration.json" --accepted-evidence "$dir/$accepted.$checkpoint.evidence.json")
 if "$node" "${export_args[@]}" "$run/incomplete.json" 2>"$run/missing-history.txt"; then
   echo "Snapshot export accepted incomplete local history" >&2
   exit 1
 fi
 rg -Fxq 'Error: replay snapshot history to H2: restore height 1: pebble: not found' "$run/missing-history.txt"
 [[ ! -e "$run/incomplete.json" ]]
-go run ./cmd/metis-replay files --network "$work/source" --history "$work/history" --datadir "$run/archive" --resume --count 5 --expected-head "$work/head.json" > "$run/reference.json"
+go run ./cmd/metis-node replay signed --network "$work/source" --records "$work/history" --datadir "$run/archive" --resume --through 5 --expected-head "$work/head.json" > "$run/reference.json"
 "$node" "${export_args[@]}" "$run/snapshot.json"
 jq -n --arg dir "$run/full" --arg network "$work/source" \
   '{Dir:$dir,History:{Mode:"archive"},Network:$network,Listen:"/ip4/127.0.0.1/udp/0/quic-v1"}' > "$run/full.json"
@@ -33,18 +33,18 @@ jq -e --slurpfile expected "$work/head.json" '.Head==$expected[0] and .Ranges.Fi
 # Re-export the authenticated snapshot using DA and historical source evidence alone.
 bash tools/da/replay-finalized.sh "$work" gloas "$run/unsigned" > "$run/unsigned-archive.json"
 prepare_standalone_node "$node" "$run/unsigned" "$work/source" full >/dev/null
-"$node" snapshot --dir "$run/unsigned" export "${trust[@]}" \
-  --registration "$dir/$checkpoint.registration.json" --evidence "$dir/$accepted.$checkpoint.evidence.json" \
+"$node" snapshot --datadir "$run/unsigned" export "${trust[@]}" \
+  --registration "$dir/$checkpoint.registration.json" --accepted-evidence "$dir/$accepted.$checkpoint.evidence.json" \
   "$run/unsigned-snapshot.json"
 cmp "$run/snapshot.json" "$run/unsigned-snapshot.json"
 
 # Start through the public node command before reopening the stores for replay.
-"$node" run --dir "$run/full" > "$run/full.log" 2>&1 &
+"$node" run --datadir "$run/full" > "$run/full.log" 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
 for ((attempt=0;attempt<100;attempt++)); do
   kill -0 "$pid"
-  if "$node" status --dir "$run/full" > "$run/status.json" 2>/dev/null; then break; fi
+  if "$node" status --datadir "$run/full" > "$run/status.json" 2>/dev/null; then break; fi
   sleep 0.1
 done
 jq -e --slurpfile accepted "$result" '.Retention.Mode=="archive" and .Ranges.CLStateFrom==$accepted[0].verified.H and .Ranges.FirstRecord==0 and .Head.BlockID==$accepted[0].verified.BlockID' "$run/status.json" > /dev/null
@@ -53,7 +53,7 @@ wait "$pid"
 trap - EXIT
 jq -n --slurpfile route "$work/route.json" --arg registered "$checkpoint" --arg accepted "$accepted" '{Route:$route[0],RegisteredID:$registered,AcceptedID:$accepted}' > "$run/trust.json"
 export METIS_SNAPSHOT_RUN="$run" METIS_GENESIS_SOURCE_DIR="$work/source"
-go test -count=1 ./cmd/metis-replay -run '^TestSnapshotBatchReplayCursor$'
+go test -count=1 ./internal/replay -run '^TestSnapshotBatchReplayCursor$'
 go test -race -count=1 -v ./node -run '^Test(FinalizedSnapshot|FinalizedSnapshotSignatureRange|FinalizedStateRotation)$'
 go test -race -count=1 -v ./internal/noderun -run '^TestFinalizedAutomaticStateRotation$'
 go test -count=1 ./p2p -run '^TestSnapshotHeaderRange$'
@@ -62,6 +62,6 @@ for runtime in "$work/source"/0x*.bin; do
   if [[ -f "$runtime" ]]; then cp "$runtime" "$run/"; fi
 done
 cp "$result" "$run/accepted.json"
-go run ./cmd/metis-node genesis records --network "$work/source" > "$run/genesis_state.json"
+go run ./cmd/metis-node genesis inspect records --network "$work/source" > "$run/genesis_state.json"
 METIS_MIXED_HISTORY="$run" cargo test --locked -p metis-protocol --test consensus finalized_snapshot_interval -- --ignored
 METIS_MIXED_HISTORY="$run" cargo test --locked -p metis-execution-stf finalized_snapshot_normal -- --ignored

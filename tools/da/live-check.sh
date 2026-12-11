@@ -29,11 +29,11 @@ node tools/da/deploy-local.mjs "$work"
 mkdir "$work/history"
 METIS_L1_SOURCES="$PWD/$work/sources.json" METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" \
   METIS_MIXED_HISTORY="$PWD/$work/history" go test -count=1 -run '^TestMixedHistory$' ./node
-go run ./cmd/metis-replay files --network "$work/source" --datadir "$work/producer" --history "$work/history" --count 5 > "$work/head.json"
+go run ./cmd/metis-node replay signed --network "$work/source" --datadir "$work/producer" --records "$work/history" --through 5 > "$work/head.json"
 source tools/da/archive-fixture.sh "$work"
-export METIS_SUBMITTER_BIN="$PWD/$work/metis-submitter"
-go build -o "$METIS_SUBMITTER_BIN" ./cmd/metis-submitter
-prepare=("$METIS_SUBMITTER_BIN" prepare --route "$work/route.json" --archive "$work/archive" --network "$work/source" --datadir "$work/producer")
+export METIS_DA_BIN="$PWD/$work/metis-da"
+go build -o "$METIS_DA_BIN" ./cmd/metis-da
+prepare=("$METIS_DA_BIN" builder build --route "$work/route.json" --archive "$work/archive" --network "$work/source" --datadir "$work/producer")
 # Wait for the deployment's authoritative Safe state before reading the Genesis anchor.
 deadline=$((SECONDS+360))
 until node tools/da/derive.mjs "$work/route.json" "$work/source" --anchor >/dev/null 2>&1; do
@@ -44,14 +44,14 @@ done
 # Freeze H3 on its own so this gate exercises a partially published nine-Blob Batch.
 "${prepare[@]}" --through 3 --none > "$work/tail.jsonl"
 "${prepare[@]}" --through 5 --none >> "$work/tail.jsonl"
-"$METIS_SUBMITTER_BIN" serve --archive "$work/archive" --listen 127.0.0.1:0 > "$work/listen" &
+"$METIS_DA_BIN" archive serve --archive "$work/archive" --listen 127.0.0.1:0 > "$work/listen" &
 server=$!
 until [[ -s "$work/listen" ]]; do kill -0 "$server"; sleep 0.1; done
 api="http://$(cat "$work/listen")"
-pub=("$METIS_SUBMITTER_BIN" publish --archive-config "$METIS_DA_ARCHIVE_CONFIG" --prepared "$api" --el "$(jq -r .el0 "$work/sources.json")" --route "$work/route.json" --network "$work/source" --journal "$work/journal")
+pub=("$METIS_DA_BIN" publisher publish --archive-config "$METIS_DA_ARCHIVE_CONFIG" --prepared "$api" --el "$(jq -r .el0 "$work/sources.json")" --route "$work/route.json" --network "$work/source" --journal "$work/journal")
 first=$(jq -r .ID "$work/first.json")
-first_tx=$("${pub[@]}" "$first" --key "$work/publisher.key")
-[[ $("${pub[@]}" "$first" --key "$work/publisher.key") == "$first_tx" ]]
+first_tx=$("${pub[@]}" "$first" --key-file "$work/publisher.key")
+[[ $("${pub[@]}" "$first" --key-file "$work/publisher.key") == "$first_tx" ]]
 bash tools/da/reorg-check.sh "$work" "$first" "$api"
 partial=
 while IFS= read -r batch; do
@@ -59,7 +59,7 @@ while IFS= read -r batch; do
   count=$(jq '.BlobVersionedHashes|length' <<< "$batch")
   for ((i=count-1;i>=0;i--)); do
     key="$work/publisher.key"; if (( i % 2 )); then key="$work/relay.key"; fi
-    last=$("${pub[@]}" "$id" --index "$i" --key "$key")
+    last=$("${pub[@]}" "$id" --index "$i" --key-file "$key")
     if [[ -z "$partial" && $i -gt 0 ]]; then partial=$last; fi
   done
 done < "$work/tail.jsonl"

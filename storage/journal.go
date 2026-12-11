@@ -30,8 +30,15 @@ func putSynced(db ethdb.KeyValueStore, key, value []byte) error {
 
 // DatabaseFileBytes sums database file lengths, allowing for Pebble obsolete-file cleanup.
 func DatabaseFileBytes(dir string) (int64, error) {
+	root, err := filepath.EvalSymlinks(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
 	var total int64
-	err := filepath.WalkDir(dir, func(_ string, entry os.DirEntry, err error) error {
+	err = filepath.WalkDir(root, func(_ string, entry os.DirEntry, err error) error {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}

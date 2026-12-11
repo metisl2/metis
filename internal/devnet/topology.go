@@ -39,7 +39,7 @@ func readDevnetConfig(path string, starting bool) (noderun.MemberFile, error) {
 	}
 	cfg, err := read(path)
 	if err == nil && cfg.Network != "" {
-		return noderun.MemberFile{}, fmt.Errorf("standalone node configuration in %s; use metis-node run --dir %q", path, filepath.Dir(path))
+		return noderun.MemberFile{}, fmt.Errorf("standalone node configuration in %s; use metis-node run --datadir %q", path, filepath.Dir(path))
 	}
 	return cfg, err
 }

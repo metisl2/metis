@@ -58,7 +58,7 @@ export async function verifyRangeHistory(
     execFileSync(
       ...checkpointRecoveryCommand([
         op,
-        "--id",
+        "--checkpoint-id",
         checkpoint.id,
         "--registration",
         regPath,

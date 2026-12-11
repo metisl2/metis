@@ -27,7 +27,7 @@ tx=$(cast rpc --rpc-url "$rpc" eth_sendRawTransaction "$raw" | jq -r .)
 cast receipt --rpc-url "$rpc" "$tx"
 ```
 
-The devnet script initializes the network directory with `metis-node devnet init`. It starts a single member with `metis-node devnet run --dir` and `--network` specifying the member directory and network materials respectively. Use `export --network DIR` to select the same network materials when exporting. The default is `source` under the devnet root.
+The devnet script initializes the network directory with `build/metis-devnet init`. It starts a single member with `build/metis-devnet run --dir` and `--network` specifying the member directory and network materials respectively. Use `export --network DIR` to select the same network materials when exporting. The default is `source` under the devnet root.
 
 To create a separate devnet, pass a new `--dir` at startup. To run it alongside an existing devnet, select an unused port range with `--base-port` on first startup. Use the same directory to check status, export, restart, or stop.
 
@@ -44,9 +44,9 @@ Devnet initialization creates `operator.key` and `operator.password` for each fi
 For a rotation, generate the encrypted successor key and read its consensus KeyID using the network instance from the approved manifest. Submit its consensus KeyID through the role owner's EVM account. The example rotates an existing Sequencer. Set the shell variables to your network instance, contract address, role index, RPC endpoints, password file, and funded Foundry account.
 
 ```sh
-make metis-keystore-build
-build/metis-keystore generate --algorithm ml-dsa-65 --key-file successor.key --password-file "$password_file"
-metis-node native-key public --instance "$instance" --key-file successor.key --password-file "$password_file" > successor.json
+make metis-key-build
+build/metis-key generate --algorithm ml-dsa-65 --key-file successor.key --password-file "$password_file"
+metis-key native public --instance "$instance" --key-file successor.key --password-file "$password_file" > successor.json
 cast send --rpc-url "$execution_rpc" --account "$owner_account" "$hub" 'setSequencerKey(uint64,bytes32)' "$index" "$(jq -r .KeyID successor.json)"
 ```
 
@@ -54,24 +54,26 @@ Read the queued sequence from the transaction receipt. Once a NORMAL height cons
 
 ```sh
 cast rpc --rpc-url "$reveal_rpc" metis_getRequest "$(cast to-hex "$sequence")" | jq -e --arg id "$(jq -r .KeyID successor.json)" '.pendingKeyId == $id'
-sidecar=$(metis-node native-key reveal --instance "$instance" --key-file successor.key --password-file "$password_file" --sequence "$sequence" --hub "$hub")
+sidecar=$(metis-key native reveal --instance "$instance" --key-file successor.key --password-file "$password_file" --sequence "$sequence" --hub "$hub")
 cast rpc --rpc-url "$reveal_rpc" metis_submitKeyPreimage "$sidecar"
 ```
 
-A successful RPC response means the receiving node verified the SSZ Sidecar and persisted its public key. Connected nodes announce its KeyID and exact PoP commitment and fetch missing Sidecars through the configured peers and Gateways. A request stays `PendingKey` until its reveal is included in a NORMAL result. Check the installed request and role at a subsequent height. Correct any rejected submission and resend it. Resubmit if every node holding the reveal loses its in-memory queue before inclusion. Once the installed state binds the successor, set the member's `Algorithm`, `PublicKey` and selected key source to the new values, keep its signing journal, and restart the member. Funded creation and Validator appointment use the same reveal command after their respective EVM requests. [Two-stage key activation](../design/protocol/governance.md#two-stage-key-activation)
+A successful RPC response means the receiving node verified the SSZ Sidecar and persisted its public key. Connected nodes announce its KeyID and exact PoP commitment and fetch missing Sidecars through the configured peers and Gateways. A request stays `PendingKey` until its reveal is included in a NORMAL result. Check the installed request and role at a subsequent height. Correct any rejected submission and resend it. Resubmit if every node holding the reveal loses its in-memory queue before inclusion. Funded creation and Validator appointment use the same reveal command after their respective EVM requests. [Two-stage key activation](../design/protocol/governance.md#two-stage-key-activation)
+
+Once the installed state binds the successor, resolve any outstanding signing duties and stop the outgoing member. Set `Algorithm`, `PublicKey` and the key source in `operator.json` to the successor values. For a new key, create the journal directory with `mkdir -m 700 "$member_dir/signer-successor"`, where `member_dir` is the node data directory, and set `"SignerJournal":"signer-successor"`. If the successor key was used previously, select its original journal. Restart with the same node data directory and keep the outgoing journal, which defaults to `signer`. Keep the selected journal path for future restarts with the same key. A journal already bound to a different key or network rejects startup. [Signing node recovery](full-and-archive.md#restarting-a-retired-signer)
 
 ## Public Devnet
 
 Build the node from the repository root, then use `--public` to start the core members, two Archives, and a Full node. Use the same mode and directory for status and shutdown.
 
 ```sh
-make metis-node-build
+make devnet-fixture-build
 node tools/devnet/network.mjs start --public --dir build/public-devnet
 node tools/devnet/network.mjs status --public --dir build/public-devnet
 node tools/devnet/network.mjs stop --public --dir build/public-devnet
 ```
 
-The generated observer configurations set `History.Mode` to `archive` for `archive` and `archive-b`, and `full` for `full`. To refresh a stopped devnet created with the earlier configuration schema, rerun `metis-node devnet init` with the same root, mode, and port range. Initialization reuses existing identities.
+The generated observer configurations set `History.Mode` to `archive` for `archive` and `archive-b`, and `full` for `full`. To refresh a stopped devnet created with the earlier configuration schema, rerun `build/metis-devnet init` with the same root, mode, and port range. Initialization reuses existing identities.
 
 The public devnet starts `archive`, `archive-b`, and `full` by default. Once the Full node installs the target height, run `node tools/devnet/network.mjs prune --public full --from 2 --to 4` to prune historical Witness data in the inclusive range. Use the same `--dir` if you specified a custom directory. The command resumes verification from the last committed progress for each archive. On success, it returns the range, both archive PeerIDs, and the verified Common Head at the end of the range.
 
@@ -79,7 +81,7 @@ The public devnet starts `archive`, `archive-b`, and `full` by default. Once the
 
 A Gateway defaults to `archive`. To start it in `full` mode, stop it, set `History.Mode` to `"full"` in its `network.json`, and restart it. The same settings for Witness windows, state windows and finalized checkpoints apply to a Full Gateway and a Full observer. Pin two Archive PeerIDs in `Archives` before enabling automatic or manual Witness pruning. With public networking enabled, a Gateway can discover those peers through the DHT. A private Gateway uses existing connections to the configured peers. The Gateway waits for archive verification before reclaiming data.
 
-Use `metis-node status --dir DATA` to inspect retention coverage and waiting reasons. `metis-node prune --dir DATA --from H1 --to H2` runs the verified Witness pruning procedure on a Full Gateway. Keep the pinned Archives reachable for core members that need old Witnesses to catch up through finalized or signature-proven ranges. The Gateway can relay these downloads for verified heights. [Full history and state retention](full-and-archive.md#history-retention)
+Use `metis-node status --datadir DATA` to inspect retention coverage and waiting reasons. `metis-node history prune-witnesses --datadir DATA --from H1 --to H2` runs the verified Witness pruning procedure on a Full Gateway. Keep the pinned Archives reachable for core members that need old Witnesses to catch up through finalized or signature-proven ranges. The Gateway can relay these downloads for verified heights. [Full history and state retention](full-and-archive.md#history-retention)
 
 ### Signing Member Retention
 

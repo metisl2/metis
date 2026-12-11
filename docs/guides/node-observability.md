@@ -1,9 +1,9 @@
 # Node logs, metrics and traces
 
-Use the same flags with `metis-node run` and `metis-node devnet run`. For example, use an existing Full node directory and a local OTLP/HTTP collector:
+Use the same flags with `metis-node run` and `build/metis-devnet run`. For example, use an existing Full node directory and a local OTLP/HTTP collector:
 
 ```sh
-build/metis-node run --dir "$NODE_DIR" --log-format=json --log-level=info \
+build/metis-node run --datadir "$NODE_DIR" --log-format=json --log-level=info \
   --trace-endpoint=http://127.0.0.1:4318/v1/traces --trace-sample-ratio=1
 ```
 
