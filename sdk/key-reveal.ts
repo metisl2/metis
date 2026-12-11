@@ -14,12 +14,12 @@ import {
 } from "viem";
 
 const hubABI = parseAbi([
+  "function createSequencer(address refund,address beneficiary,bytes32 keyID,uint64 bondGwei,uint256 tip) payable returns (uint64 sequence)",
   "function setSequencerKey(uint64 entity,bytes32 keyID,uint256 tip) payable returns (uint64 sequence)",
   "function appointValidator(address beneficiary,bytes32 keyID,uint256 tip) payable returns (uint64 sequence)",
   "function cancelKeyRequest(uint64 targetSequence) returns (uint64 sequence)",
 ]);
 const escrowABI = parseAbi([
-  "function createSequencer(address refund,address beneficiary,bytes32 keyID,uint64 bondGwei,uint256 tip) payable returns (uint64 sequence)",
   "function increaseKeyRevealTip(uint64 sequence) payable",
   "function claimKeyRevealFeeRefund(uint64 sequence)",
 ]);
@@ -211,7 +211,7 @@ function keyRevealValue(quote: KeyRevealQuote, keyID: Hash, tipWei: bigint, bond
 }
 
 export function prepareSequencerCreation(
-  escrow: Address,
+  hub: Address,
   {
     quote,
     tipWei = 0n,
@@ -229,10 +229,10 @@ export function prepareSequencerCreation(
   if (refund === zeroAddress || beneficiary === zeroAddress)
     throw Error("nonzero refund and beneficiary required");
   return {
-    to: escrow,
+    to: hub,
     value: keyRevealValue(quote, keyID, tipWei, bondGwei * 1_000_000_000n),
     data: encodeFunctionData({
-      abi: escrowABI,
+      abi: hubABI,
       functionName: "createSequencer",
       args: [refund, beneficiary, keyID, bondGwei, tipWei],
     }),

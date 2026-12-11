@@ -149,7 +149,7 @@ func TestFullOriginQueueAndMinBond(t *testing.T) {
 			setResourceSource(f, next)
 			requests := [][]byte{setMin(minimum)}
 			for range 2 * protocol.MaxRequestPrefix {
-				requests = append(requests, f.tx(3, f.n.frozen.Escrow, 1, "deposit", protocol.FundRewards, uint64(0), common.HexToAddress("0xc0ffee")))
+				requests = append(requests, f.tx(3, f.n.frozen.Hub, 1, "deposit", protocol.FundRewards, uint64(0), common.HexToAddress("0xc0ffee")))
 			}
 			f.normal(requests...)
 			if f.n.native.MinBond != minimum || f.n.source.applied == f.n.source.parentRoot || f.el().GetBalance(f.n.frozen.Escrow).CmpUint64((protocol.MaxRequestPrefix+1)*params.GWei) != 0 {
@@ -412,9 +412,9 @@ func fullBlockSystemWork(t *testing.T, f *requestHistory, history *l1source.Hist
 	// A full block resolves the earlier key commitments and exports another funded prefix.
 	txs = nil
 	for range protocol.MaxRequestPrefix {
-		txs = append(txs, f.tx(3, f.n.frozen.Escrow, 1, "deposit", protocol.FundRewards, uint64(0), recipient))
+		txs = append(txs, f.tx(3, f.n.frozen.Hub, 1, "deposit", protocol.FundRewards, uint64(0), recipient))
 	}
-	txs = append(txs, f.tx(3, f.n.frozen.Escrow, 1, "deposit", protocol.TopUp, uint64(protocol.MaxSequencers+1), recipient))
+	txs = append(txs, f.tx(3, f.n.frozen.Hub, 1, "deposit", protocol.TopUp, uint64(protocol.MaxSequencers+1), recipient))
 	if history != nil {
 		for _, n := range []*Node{f.n, f.replica} {
 			if err := n.StageHistory(history); err != nil {

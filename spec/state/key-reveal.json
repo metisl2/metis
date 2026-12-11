@@ -233,7 +233,7 @@
     },
     "initialPendingCount": 0,
     "cancelledRequestStatus": 6,
-    "creation": "fixed Escrow enqueues the actual payer's request and the Hub consumes one authorization from its owner atomically; activation allocates a permanent index with Permission true",
+    "creation": "the actual payer calls Hub; Hub consumes one owner-granted authorization and locks the Bond and fee in Escrow atomically; activation allocates a permanent index with Permission true",
     "cancelKind": 16,
     "cancelEncoding": {
       "entity": 0,
@@ -307,7 +307,14 @@
       }
     },
     "hubLayoutID": "0xc29d84d3cb0d11082efb2508e7393b10d81618243e7ab0cb0d68b8b2203d949e",
+    "abiTargets": {
+      "submissionAndAuthorization": "L2RequestHub",
+      "fundLocks": "L2DepositEscrow, callable only by the fixed L2RequestHub address",
+      "feeRecordsPricingSettlementTipsAndRefunds": "L2DepositEscrow"
+    },
     "abi": {
+      "deposit(uint8,uint64,address)": "0x931bc15d",
+      "lockDeposit(uint64,address,address,uint64)": "0xef83d849",
       "authorizeSequencerCreation(address)": "0x69f826d7",
       "revokeSequencerCreation(address)": "0x008b5fcd",
       "creationAuthorized(address)": "0x46555b81",
@@ -319,7 +326,7 @@
       "claimKeyRevealFeeRefund(uint64)": "0x8d3672fe",
       "keyRevealDAFee()": "0x9f40d57d",
       "keyRevealFees(uint64)": "0xbccbcfda",
-      "lockKeyRevealFee(uint64,address,uint256)": "0x5269839b",
+      "lockKeyRevealFee(uint64,address,address,uint256)": "0x44007fae",
       "escrowLiability()": "0xd0ec7666",
       "setKeyRevealDAFee(uint256)": "0xa985ce16",
       "resolveKeyRevealFee(uint64,uint8)": "0x4c4e95ba"

@@ -197,7 +197,11 @@ func TestAuthenticatedFinalityHalt(t *testing.T) {
 func archivedSourceDirectory(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	testarchive.Extract(t, "../spec/testvectors/source-history.tar.gz", dir)
+	archive := os.Getenv("METIS_SOURCE_HISTORY_ARCHIVE")
+	if archive == "" {
+		archive = "../spec/testvectors/source-history.tar.gz"
+	}
+	testarchive.Extract(t, archive, dir)
 	return dir
 }
 

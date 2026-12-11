@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
 
+import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import {L2_DEPOSIT_ESCROW} from "../system/SystemAddresses.sol";
 
 import {SystemAccess} from "../system/SystemAccess.sol";
@@ -8,15 +9,41 @@ import {Request, RequestKind} from "./Request.sol";
 
 import {BusinessOwner} from "../../shared/access/BusinessOwner.sol";
 
-interface IKeyRevealFeeEscrow {
-    function lockKeyRevealFee(uint64 sequence, address payer, uint256 tip) external payable;
+interface IRequestEscrow {
+    function keyRevealDAFee() external view returns (uint256);
+    function lockDeposit(uint64 sequence, address payer, address refund, uint64 amountGwei) external payable;
+    function lockKeyRevealFee(uint64 sequence, address payer, address refund, uint256 tip) external payable;
 }
 
 /// @notice Queues execution-layer requests for ordered processing by consensus.
 /// @dev A returned sequence confirms admission to the queue. Consensus decides the outcome after export.
 ///      Every enqueue reverts while QUEUE_CAPACITY requests are pending.
 contract L2RequestHub is SystemAccess, BusinessOwner {
+    IRequestEscrow private constant ESCROW = IRequestEscrow(L2_DEPOSIT_ESCROW);
     bytes32 internal constant KEY_REVEAL_REQUEST_SCHEMA = "METIS_REQUEST_KEY_REVEAL";
+
+    error ZeroApplicant();
+    error InvalidDepositKind();
+    error InvalidDepositEntity();
+    error ZeroRefundAddress();
+    error ZeroDepositAmount();
+    error FractionalGweiDeposit();
+    error InvalidRequestKind();
+    error InvalidRequestEntity();
+    error NonzeroExitRecipient();
+    error NonzeroExitAmount();
+    error ZeroRequestRecipient();
+    error ZeroRequestAmount();
+    error RequestQueueFull();
+    error ZeroBeneficiary();
+    error ZeroKeyID();
+    error CreationNotAuthorized();
+    error ZeroBondAmount();
+    error InsufficientBondPayment(uint256 suppliedWei, uint256 bondWei);
+    error InvalidCreationFeePayment(uint256 suppliedFeeWei, uint256 daFeeWei, uint256 tipWei);
+    error UnsupportedCancellationSchema();
+    error UnknownCancellationSequence();
+    error ZeroPayoutAddress();
 
     /// @notice Changes the unused creation authorization of an applicant.
     event SequencerCreationAuthorizationChanged(address indexed applicant, bool authorized);
@@ -62,7 +89,8 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
     /// @notice Authorize an applicant to enqueue one funded creation request.
     /// @param applicant Intended caller of the creation entry point.
     function authorizeSequencerCreation(address applicant) external onlyOwner {
-        require(applicant != address(0));
+        require(applicant != address(0), ZeroApplicant());
+        // forge-lint: disable-next-line(missing-events-access-control)
         creationAuthorized[applicant] = true;
         emit SequencerCreationAuthorizationChanged(applicant, true);
     }
@@ -70,25 +98,28 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
     /// @notice Withdraw an applicant's unused authorization.
     /// @param applicant Intended caller of the creation entry point.
     function revokeSequencerCreation(address applicant) external onlyOwner {
-        require(applicant != address(0));
+        require(applicant != address(0), ZeroApplicant());
+        // forge-lint: disable-next-line(missing-events-access-control)
         delete creationAuthorized[applicant];
         emit SequencerCreationAuthorizationChanged(applicant, false);
     }
 
-    /// @notice Only the fixed deposit escrow may enqueue a funded top-up or reward-pool request.
+    /// @notice Queue a bond top-up or reward-pool contribution and lock its principal in Escrow.
     /// @param kind Top-up or reward-pool funding.
     /// @param entity Sequencer ID for a top-up, or zero for reward-pool funding.
-    /// @param payer Original depositor recorded by the trusted escrow.
     /// @param refund Address entitled to a refund if rejected.
-    /// @param amount Whole Gwei held in escrow.
-    /// @return Assigned Hub sequence.
-    function enqueueDeposit(RequestKind kind, uint64 entity, address payer, address refund, uint64 amount)
-        external
-        returns (uint64)
-    {
-        require(msg.sender == L2_DEPOSIT_ESCROW);
-        require((kind == RequestKind.TopUp && entity != 0) || (kind == RequestKind.FundRewards && entity == 0));
-        return enqueue(prepare(kind, entity, payer, refund, amount));
+    /// @return sequence Assigned Hub sequence.
+    function deposit(RequestKind kind, uint64 entity, address refund) external payable returns (uint64 sequence) {
+        require(kind == RequestKind.TopUp || kind == RequestKind.FundRewards, InvalidDepositKind());
+        require((kind == RequestKind.TopUp) == (entity != 0), InvalidDepositEntity());
+        require(refund != address(0), ZeroRefundAddress());
+        require(msg.value > 0, ZeroDepositAmount());
+        require(msg.value % 1 gwei == 0, FractionalGweiDeposit());
+        uint64 amount = SafeCast.toUint64(msg.value / 1 gwei);
+        sequence = enqueue(prepare(kind, entity, msg.sender, refund, amount));
+        // Forward only the caller's payment to the fixed Escrow.
+        // forge-lint: disable-next-line(arbitrary-send-eth)
+        ESCROW.lockDeposit{value: msg.value}(sequence, msg.sender, refund, amount);
     }
 
     /// @notice Queue a principal withdrawal, bid claim, reward claim or sequencer exit as the caller.
@@ -98,10 +129,15 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
     /// @param amount Positive requested amount in Gwei, or zero for an exit.
     /// @return Assigned Hub sequence.
     function request(RequestKind kind, uint64 entity, address recipient, uint64 amount) external returns (uint64) {
-        require(kind >= RequestKind.WithdrawPrincipal && kind <= RequestKind.Exit);
-        require((kind == RequestKind.ClaimBid) == (entity == 0));
-        if (kind == RequestKind.Exit) require(recipient == address(0) && amount == 0);
-        else require(recipient != address(0) && amount > 0);
+        require(kind >= RequestKind.WithdrawPrincipal && kind <= RequestKind.Exit, InvalidRequestKind());
+        require((kind == RequestKind.ClaimBid) == (entity == 0), InvalidRequestEntity());
+        if (kind == RequestKind.Exit) {
+            require(recipient == address(0), NonzeroExitRecipient());
+            require(amount == 0, NonzeroExitAmount());
+        } else {
+            require(recipient != address(0), ZeroRequestRecipient());
+            require(amount > 0, ZeroRequestAmount());
+        }
         return enqueue(prepare(kind, entity, msg.sender, recipient, amount));
     }
 
@@ -110,7 +146,7 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
         private
         returns (Request memory r)
     {
-        require(allocated - exported < QUEUE_CAPACITY);
+        require(allocated - exported < QUEUE_CAPACITY, RequestQueueFull());
         // The sequence is recorded in the queued request and returned to the submitter.
         // forge-lint: disable-next-line(missing-events-arithmetic)
         r.sequence = ++allocated;
@@ -157,33 +193,49 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
         onlyOwner
         returns (uint64 sequence)
     {
-        require(beneficiary != address(0));
-        require(keyID != bytes32(0));
+        require(beneficiary != address(0), ZeroBeneficiary());
+        require(keyID != bytes32(0), ZeroKeyID());
         Request memory r = prepare(RequestKind.AppointValidator, 0, msg.sender, beneficiary, 0);
         r.keyID = keyID;
         sequence = enqueue(r);
-        IKeyRevealFeeEscrow(L2_DEPOSIT_ESCROW).lockKeyRevealFee{value: msg.value}(sequence, msg.sender, tip);
+        ESCROW.lockKeyRevealFee{value: msg.value}(sequence, msg.sender, msg.sender, tip);
     }
 
-    /// @notice Only the fixed deposit escrow may enqueue a sequencer creation backed by the initial bond.
-    /// @param payer Original depositor recorded by escrow.
-    /// @param refund Address entitled to a refund if rejected.
-    /// @param amount Initial bond in Gwei.
+    /// @notice Consume a creation authorization and lock the bond and KeyReveal fee separately.
+    /// @param refund Fixed recipient of either refund.
     /// @param beneficiary Nonzero sequencer reward recipient.
     /// @param keyID Network-scoped native consensus KeyID.
+    /// @param bondGwei Initial bond in whole Gwei.
+    /// @param tip Additional Wei escrowed for the block that includes the reveal.
     /// @return sequence Assigned Hub sequence.
-    function enqueueCreation(address payer, address refund, uint64 amount, address beneficiary, bytes32 keyID)
+    function createSequencer(address refund, address beneficiary, bytes32 keyID, uint64 bondGwei, uint256 tip)
         external
+        payable
         returns (uint64 sequence)
     {
-        require(msg.sender == L2_DEPOSIT_ESCROW && creationAuthorized[payer]);
-        require(refund != address(0) && amount > 0 && beneficiary != address(0) && keyID != bytes32(0));
-        delete creationAuthorized[payer];
-        emit SequencerCreationAuthorizationChanged(payer, false);
-        Request memory r = prepare(RequestKind.CreateSequencer, 0, payer, refund, amount);
+        require(creationAuthorized[msg.sender], CreationNotAuthorized());
+        require(refund != address(0), ZeroRefundAddress());
+        require(beneficiary != address(0), ZeroBeneficiary());
+        require(keyID != bytes32(0), ZeroKeyID());
+        require(bondGwei > 0, ZeroBondAmount());
+        uint256 bondWei = uint256(bondGwei) * 1 gwei;
+        uint256 daFee = ESCROW.keyRevealDAFee();
+        require(msg.value >= bondWei, InsufficientBondPayment(msg.value, bondWei));
+        uint256 feeWei = msg.value - bondWei;
+        require(feeWei >= daFee && feeWei - daFee == tip, InvalidCreationFeePayment(feeWei, daFee, tip));
+
+        // forge-lint: disable-next-line(missing-events-access-control)
+        delete creationAuthorized[msg.sender];
+        emit SequencerCreationAuthorizationChanged(msg.sender, false);
+        Request memory r = prepare(RequestKind.CreateSequencer, 0, msg.sender, refund, bondGwei);
         r.beneficiary = beneficiary;
         r.keyID = keyID;
-        return enqueue(r);
+        sequence = enqueue(r);
+        // Both calls forward portions of the caller's payment to the fixed Escrow.
+        // forge-lint: disable-next-line(arbitrary-send-eth)
+        ESCROW.lockDeposit{value: bondWei}(sequence, msg.sender, refund, bondGwei);
+        // forge-lint: disable-next-line(arbitrary-send-eth)
+        ESCROW.lockKeyRevealFee{value: feeWei}(sequence, msg.sender, refund, tip);
     }
 
     /// @notice Request an operator key change for the sequencer, binding the caller and commitment.
@@ -192,20 +244,21 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
     /// @param tip Additional Wei escrowed for the block that includes the reveal.
     /// @return sequence Assigned Hub sequence.
     function setSequencerKey(uint64 entity, bytes32 keyID, uint256 tip) external payable returns (uint64 sequence) {
-        require(keyID != bytes32(0));
+        require(keyID != bytes32(0), ZeroKeyID());
         Request memory r = prepare(RequestKind.SetSequencerKey, entity, msg.sender, address(0), 0);
         r.keyID = keyID;
         sequence = enqueue(r);
         // Forward only the caller's payment to the fixed Escrow.
         // forge-lint: disable-next-line(arbitrary-send-eth)
-        IKeyRevealFeeEscrow(L2_DEPOSIT_ESCROW).lockKeyRevealFee{value: msg.value}(sequence, msg.sender, tip);
+        ESCROW.lockKeyRevealFee{value: msg.value}(sequence, msg.sender, msg.sender, tip);
     }
 
     /// @notice Request cancellation of an earlier key request. Consensus checks the caller against the pending request.
     /// @param targetSequence Sequence of the key request to cancel.
     /// @return sequence Assigned Hub sequence of the cancellation.
     function cancelKeyRequest(uint64 targetSequence) external returns (uint64 sequence) {
-        require(requestSchema() == KEY_REVEAL_REQUEST_SCHEMA && targetSequence > 0 && targetSequence <= allocated);
+        require(requestSchema() == KEY_REVEAL_REQUEST_SCHEMA, UnsupportedCancellationSchema());
+        require(targetSequence > 0 && targetSequence <= allocated, UnknownCancellationSequence());
         Request memory r = prepare(RequestKind.CancelKeyRequest, 0, msg.sender, address(0), 0);
         r.values[0] = targetSequence;
         r.values[1] = msg.sender == owner() ? 1 : 0;
@@ -236,7 +289,7 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
     /// @param payout Proposed nonzero payout address.
     /// @return Assigned Hub sequence.
     function configurePayout(uint64 entity, address payout) external returns (uint64) {
-        require(payout != address(0));
+        require(payout != address(0), ZeroPayoutAddress());
         return enqueue(prepare(RequestKind.ConfigurePayout, entity, msg.sender, payout, 0));
     }
 

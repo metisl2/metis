@@ -372,9 +372,9 @@ func TestNativePayments(t *testing.T) {
 	hub, escrow := f.n.frozen.Hub, f.n.frozen.Escrow
 	recipient := common.HexToAddress("0xcafe")
 	f.normal(
-		f.tx(3, escrow, 100, "deposit", protocol.TopUp, uint64(1), recipient),
-		f.tx(3, escrow, 30, "deposit", protocol.TopUp, uint64(3), recipient),
-		f.tx(3, escrow, 20, "deposit", protocol.FundRewards, uint64(0), recipient),
+		f.tx(3, hub, 100, "deposit", protocol.TopUp, uint64(1), recipient),
+		f.tx(3, hub, 30, "deposit", protocol.TopUp, uint64(3), recipient),
+		f.tx(3, hub, 20, "deposit", protocol.FundRewards, uint64(0), recipient),
 		f.tx(3, hub, 0, "request", protocol.WithdrawPrincipal, uint64(1), recipient, uint64(1000)),
 		f.tx(3, hub, 0, "request", protocol.ClaimReward, uint64(2), recipient, uint64(1)),
 	)
@@ -397,7 +397,7 @@ func TestNativePayments(t *testing.T) {
 	f.clock += 5
 	otherRecipient := common.HexToAddress("0xbeef")
 	f.normal(
-		f.tx(3, escrow, 30, "deposit", protocol.TopUp, uint64(3), otherRecipient),
+		f.tx(3, hub, 30, "deposit", protocol.TopUp, uint64(3), otherRecipient),
 		f.tx(3, escrow, 0, "claimRefund", uint64(2)),
 		f.tx(3, escrow, 0, "claimRefund", uint64(2)),
 	)
@@ -484,7 +484,7 @@ func TestDeferredHubUpgrades(t *testing.T) {
 	recipient := common.HexToAddress("0xabcd")
 	var txs [][]byte
 	for range 17 {
-		txs = append(txs, f.tx(3, f.n.frozen.Escrow, 1, "deposit", protocol.FundRewards, uint64(0), recipient))
+		txs = append(txs, f.tx(3, f.n.frozen.Hub, 1, "deposit", protocol.FundRewards, uint64(0), recipient))
 	}
 	f.normal(txs...)
 	f.captureAccessList()
@@ -606,7 +606,7 @@ func TestDeferredHubUpgrades(t *testing.T) {
 	if !bytes.Equal(probe(2), queued) {
 		t.Fatal("upgrades changed the queued request bytes")
 	}
-	f.normal(f.tx(3, f.n.frozen.Escrow, 2, "deposit", protocol.FundRewards, uint64(0), recipient))
+	f.normal(f.tx(3, f.n.frozen.Hub, 2, "deposit", protocol.FundRewards, uint64(0), recipient))
 	f.captureAccessList()
 	checkSnapshot()
 	want := img.FrozenExecution().Forks.Releases[execution.FinalHubRelease].Hash
@@ -923,9 +923,9 @@ func TestOperatorRotation(t *testing.T) {
 		f.tx(3, hub, 0, "setSequencerKey", uint64(1), f.keyID(newOp)),
 		f.tx(3, hub, 0, "setSequencerKey", uint64(1), f.keyID(newOp)),
 		f.tx(4, hub, 0, "authorizeSequencerCreation", owner),
-		f.tx(3, f.n.frozen.Escrow, 2000, "createSequencer", owner, owner, f.keyID(createKey)),
+		f.tx(3, f.n.frozen.Hub, 2000, "createSequencer", owner, owner, f.keyID(createKey)),
 		f.tx(4, hub, 0, "authorizeSequencerCreation", owner),
-		f.tx(3, f.n.frozen.Escrow, 2000, "createSequencer", owner, owner, f.keyID(createKey)),
+		f.tx(3, f.n.frozen.Hub, 2000, "createSequencer", owner, owner, f.keyID(createKey)),
 		f.tx(3, hub, 0, "configurePayout", uint64(3), beneficiary))
 	if f.n.native.ValidatorKey != oldValidator.Key().Record(protocol.NetworkInstanceID(f.n.profile.Instance)) || f.n.native.Members[1].Key != oldOperator.Key().Record(protocol.NetworkInstanceID(f.n.profile.Instance)) || len(f.n.native.Members) != 2 || f.el().GetBalance(f.n.frozen.Escrow).Cmp(uint256.MustFromBig(new(big.Int).Add(big.NewInt(4000*params.GWei), new(big.Int).Mul(f.keyRevealCharge(), big.NewInt(6))))) != 0 {
 		t.Fatal("key commitments changed roles or consumed escrow")
@@ -1309,7 +1309,7 @@ func (f *requestHistory) createSequencer(applicant, operator byte, bond uint64) 
 	return [][]byte{
 		f.tx(3, owner, 20_000_000+bond, ""),
 		f.tx(4, f.n.frozen.Hub, 0, "authorizeSequencerCreation", owner),
-		f.tx(applicant, f.n.frozen.Escrow, bond, "createSequencer", f.other.Address(), f.other.Address(), f.keyID(testkeys.PublicKey(key))),
+		f.tx(applicant, f.n.frozen.Hub, bond, "createSequencer", f.other.Address(), f.other.Address(), f.keyID(testkeys.PublicKey(key))),
 	}
 }
 
@@ -1340,7 +1340,9 @@ func TestPrincipalRequestOrder(t *testing.T) {
 	withdraw := func(index uint64) []byte {
 		return f.tx(byte(40+index-3), hub, 0, "request", protocol.WithdrawPrincipal, index, principal, uint64(150))
 	}
-	topup := func(index uint64) []byte { return f.tx(3, escrow, 100, "deposit", protocol.TopUp, index, refund) }
+	topup := func(index uint64) []byte {
+		return f.tx(3, hub, 100, "deposit", protocol.TopUp, index, refund)
+	}
 	f.normal(setMin(400), withdraw(3), topup(3), topup(4), withdraw(4))
 	s = f.replica.native
 	f.captureAccessList()
@@ -1455,8 +1457,8 @@ func permanentSequencers(t *testing.T, kind protocol.CommitResult) {
 		if requestAt(t, f.replica.native, 25).Status != state.Accepted {
 			t.Fatal("successor minimum reduction rejected")
 		}
-		f.normal(f.tx(3, f.n.frozen.Escrow, 1, "deposit", protocol.TopUp, uint64(3), sender),
-			f.tx(3, f.n.frozen.Escrow, 1, "deposit", protocol.TopUp, uint64(2), sender))
+		f.normal(f.tx(3, f.n.frozen.Hub, 1, "deposit", protocol.TopUp, uint64(3), sender),
+			f.tx(3, f.n.frozen.Hub, 1, "deposit", protocol.TopUp, uint64(2), sender))
 		check(1, true, true)
 		if requestAt(t, f.replica.native, 26).Status != state.Rejected || requestAt(t, f.replica.native, 27).Status != state.Accepted {
 			t.Fatal("topup after effective MinBond reduction")
@@ -1539,7 +1541,7 @@ func TestRequestAuthorityAndExit(t *testing.T) {
 	refs, sidecars := revealInputs(t, f.n.profile.Instance, []revealFixture{valid})
 	f.block(consensus.Offer{Index: 2, Signer: f.other, KeyRevealWitnesses: sidecars, Input: protocol.Input{BidGwei: 1, KeyReveals: refs, Transactions: [][]byte{
 		f.tx(4, hub, 0, "authorizeSequencer", uint64(1), true), f.tx(3, hub, 0, "request", protocol.Exit, uint64(1), common.Address{}, uint64(0)),
-		f.tx(3, f.n.frozen.Escrow, 3, "deposit", protocol.TopUp, uint64(1), owner),
+		f.tx(3, f.n.frozen.Hub, 3, "deposit", protocol.TopUp, uint64(1), owner),
 		f.tx(3, hub, 0, "request", protocol.WithdrawPrincipal, uint64(1), owner, uint64(20999)),
 		f.tx(4, hub, 0, "restoreSequencer", uint64(1)),
 	}}})

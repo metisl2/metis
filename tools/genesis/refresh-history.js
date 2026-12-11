@@ -147,6 +147,7 @@ try {
       env: {
         ...env,
         METIS_SOURCE_FEES_EXPORT: join(work, sourceFees),
+        METIS_SOURCE_HISTORY_ARCHIVE: join(work, "source-history.tar.gz"),
       },
       stdio: "inherit",
     });

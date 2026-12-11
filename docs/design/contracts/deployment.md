@@ -290,9 +290,9 @@ The addresses in the following table are entirely in the `0x42000000000000000000
 | 000A | L2ETH | P1 | Fixed address, unified compatibility with old Layout Runtime, real supply support; dedicated Mint permissions |
 | 0010 | LegacyTokenController (only for legacy-migrate) | P1 | Original L2StandardBridge address and actual compatible layout; fixed Outbox/Dispatcher/Asset Registry; no Owner |
 | 1000 | L1Origin | P0 | Real Parent Anchor projection, circular legal initial state |
-| 1100 | L2RequestHub | P0 | Legal Owner, Unique FIFO Initial State |
-| 1101 | L2DepositEscrow | P1 | Hub, Initial Actual Hosting State |
-| 1102 | L2Treasury | P1 | Owner, Actual Legal Balance, Escrow |
+| 1100 | L2RequestHub | P0 | Owner, empty FIFO, fixed DepositEscrow for fund locks |
+| 1101 | L2DepositEscrow | P1 | Fixed Hub as lock caller, empty principal and fee records, installed KeyReveal DA fee |
+| 1102 | L2Treasury | P1 | Owner, native balance, fixed RequestHub for reward-pool funding |
 | 1103 | L2DAFeeVault | P1 | DARegistry, Real Balance; Core Activation |
 | 1105 | L2DARegistry | P1 | Non-zero DA Owner, pendingOwner initial state |
 | 1106 | L2ExecutorRegistry | P1 | owner, pendingOwner, executor |
@@ -319,11 +319,13 @@ The addresses in the following table are entirely in the `0x42000000000000000000
 | L1Settlement setDAPublisher/setProver | Settlement Owner | Two sets are independent; historical roots/proof bypassing rights are not granted |
 | `publishDA` / `acceptRange` | Corresponding Authorization Address | True BLOBHASH/Full official coverage/Continuous parent anchor/True Proof; Wrapper self-authentication |
 | registerFinalizedCheckpoint / authenticateAcceptedFinality | Public | Strict History/Proof, precise ID; no arbitrary setRoot/setFinalized |
-| L1Origin setter / Hub dequeue / Escrow sync | SYSTEM_ADDRESS | Fixed target/selector/code, actual system scope, zero value, standard budget |
+| L1Origin setter / Hub dequeue / Escrow fee pricing and resolution | SYSTEM_ADDRESS | Fixed target, selector and code, zero value and bounded system gas |
 | Hub native request management | Hub Owner | Only real join permissions are allowed; CL is accepted in the legal order, and the next H takes effect |
 | Hub Entity/Revenue Request | Actual business caller | CL Freezing Permissions, Real Historical Beneficiaries, Sequential Check |
-| Escrow Payment/Public Investment → Hub | Actual payee / Fixed Escrow transfer | Real whole Gwei, original applicant/payer/refund address, same serial number |
-| DepositEscrow refund | Public | Rejected: Original gold, frozen recipient, actual balance |
+| Hub `deposit` / `createSequencer` | Actual payer, with one-time authorization for creation | Whole-Gwei principal, exact payable value, actual applicant and fixed refund address |
+| Escrow `lockDeposit` / `lockKeyRevealFee` | Fixed L2RequestHub | Each record uses the Hub sequence. Creation locks principal and fee atomically in separate records. |
+| Escrow `claimRefund` / `claimKeyRevealFeeRefund` | Public | Pay the fixed recipient of a refundable record once |
+| Escrow `increaseKeyRevealTip` | Public | Positive Wei contribution to a Pending fee |
 | Treasury withdraw/fundRewardPool | Treasury Owner | Actual balance, pool funds, fixed capital injection targets, and shared protection |
 | DARegistry Ownership | Current DA Owner/pendingOwner | Two stages, no renounce; no other entity rights |
 | Two-Operation Vault Withdraw | Current DARegistry.owner() | Entry snapshot, actual balance per pool, feature activation; no Executor query |

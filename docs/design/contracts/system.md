@@ -80,8 +80,8 @@ flowchart TD
     DA["L2DARegistry"] --> BV
     DA --> DV["L2DAFeeVault"]
     HUB["L2RequestHub"] <-->|"request_data / sync"| CL
-    DE["L2DepositEscrow"] --> HUB
-    T["L2Treasury"] --> DE
+    HUB -->|"lock principal or fee"| DE["L2DepositEscrow"]
+    T["L2Treasury"] -->|"deposit"| HUB
 ```
 
 The cross-chain connections in the diagram indicate authentication facts and Proof input, but do not represent cross-chain synchronization of Solidity CALL. Both chains share a common business and proof library, but do not share physical storage or unified governance access. The actual address of each contract on L1 originates from the Deployment Manifest; the fixed address and code on L2 are installed via Genesis/hard fork verification. The LegacyTokenController and the existing LegacyStandardERC20 path are only used for `legacy-migrate`; New Bridge does not rely on the old Messenger. For the full physical matrix, see Appendix A; for access permissions, see Appendix B.
@@ -207,7 +207,7 @@ True `address(this).balance` is usable funds, and the balance ledger is not repl
 | Entry | Permissions and Actions |
 | --- | --- |
 | `withdraw(recipient, amountWei)` | Owner; positive number and not exceeding the actual balance, recipient is non-zero and not the same, normal security value CALL, successful and event atomic |
-| `fundRewardPool(amountGwei)` | Owner; a positive integer Gwei is converted to Wei within a bounded range, the actual value uses the fixed DepositEscrow public funding interface, and the refund address is fixed as Treasury |
+| `fundRewardPool(amountGwei)` | Owner; a positive integer Gwei is converted to Wei within a bounded range, the actual value uses the fixed RequestHub public deposit entry, and the refund address is fixed as Treasury |
 | `availableBalance()` / `receive()` | Public; Real balance inquiry and actual refunds for normal deposits/refusals of capital contributions |
 
 Both funding distribution entry points share re-entry protection, and arbitrary targets, call data, any CL credits, or usage from other pools are not allowed. Failure/rollback operations do not incur fees. Only when the RewardPool is injected with CL will native equity be formed; no additional financial management rights or refund rights are granted. SC04/05, T05/T09/T09D.
@@ -253,22 +253,22 @@ The hard fork does not change the identity of the same Hub instance or the globa
 | `appointValidator(beneficiary, keyID, tip)` | Hub Owner, Full Configuration Group | Queues a nonzero KeyID and beneficiary. A change of key requires two-stage activation. |
 | `setParameters(uint64 family, uint64[5] values)` | Hub Owner, atomic parameter set | Valid groups update the successor configuration in request order. The final accepted values apply at H+1. |
 | `authorizeSequencer(index, approved)` / `restoreSequencer(index)` | Hub Owner | Real entities and disciplinary conditions; Jail/Slash that cannot be released cannot be removed, and exit from revival is not possible |
-| `createSequencer(...)` | DepositEscrow Real initial capital and applicant, through the verified registration portal | Only after success will the CL permanent SequencerIndex be allocated; initial Permission = true |
-| `deposit(TopUp, index, refund)` | DepositEscrow: actual payment; Hub authenticates the genuine source and queues it H | The parent state entity exists and is labeled `creationHeight < enqueuedHeight <= H`; it is not EXITING/EXITED; there are no personal investment claims from third parties |
+| `createSequencer(...)` | Hub consumes the caller’s one-time authorization and locks the Bond and KeyReveal fee in Escrow | Only after success will the CL permanent SequencerIndex be allocated; initial Permission = true |
+| `deposit(TopUp, index, refund)` | Hub records the paying caller and consensus enqueue height H and locks the principal in Escrow | The parent state entity exists and is labeled `creationHeight < enqueuedHeight <= H`; it is not EXITING/EXITED; there are no personal investment claims from third parties |
 | `setSequencerKey(index, keyID, tip)` / `configurePayout(index, recipient)` | Record the actual caller | Consumption H Freeze Owner, Temporary State Order, and Legal New Configuration |
 | `nominateOwner(entity, nominee)` / `acceptOwner(entity, nomination)` | Record the actual caller and the required nomination request number. | Parent state: Owner/pendingOwner and order restrictions; new nominations cannot be accepted by H, and old acceptances are rejected after cancellation/removal |
 | `request` with `Exit` or `WithdrawPrincipal` | Record the actual caller, entity, amountGwei, and recipient. | Legal Owner/Balance/Exit Conditions; Time for Principal Reserve and Freezing; Jail/Revocation of Rights Does Not Automatically Cancel Principal Rights |
 | `request` with `ClaimReward` or `ClaimBid` | Record the true history: earningBeneficiary caller, amountGwei, recipient | Only the historical beneficiary may reserve its unclaimed earnings. |
-| `deposit(FundRewards, 0, refund)` | DepositEscrow holds the actual Gwei contribution | After acceptance, it cannot be revoked, and no governance rights exist; no compensation for parent pool rewards is provided for this H recharge. |
+| `deposit(FundRewards, 0, refund)` | Hub records the paying caller and locks the contribution in Escrow | After acceptance, it cannot be revoked, and no governance rights exist; no compensation for parent pool rewards is provided for this H recharge. |
 | `dequeue()` | onlySystem; Unique EndBlock Export | Full prefix and authentic canonical bytes; native inspected consumption |
 
-The payment interface has Escrow receive the actual value. The Hub only allows the registration of fixed escrow addresses and the types of historical code variants, along with records of the original caller, payer, frozen refundRecipient, amountGwei, escrow relationships, and the actual source registration H. The `msg.sender` tokens forwarded through Escrow must not be regarded as user identities, and ordinary users must not be allowed to report their recipients for forwarding. The reading method/ABI of the real `SLOTNUM=H` is frozen jointly by the Execution Profile and Solidity; the use of `block.number=E` or user input as a substitute H is not permitted.
+The payer calls the Hub with the actual value and fixed refund recipient. The Hub validates the business fields, records the actual caller and consensus enqueue height H, assigns the sequence and forwards the required value to the fixed Escrow. A failure to lock any part of the payment reverts the request, sequence assignment and any creation authorization consumed by the call. The Hub reads H from the execution environment’s `SLOTNUM`.
 
 Each request is bound to the identity of a network/stable Hub instance, the original enqueued RequestSchemaID (including historical entry semantics), a global sequence, opKind, the actual caller, the source enqueued H, and applicable business fields; `requestId` is deterministically derived from the domain, Hub identity, and sequence, without referencing any currently unknown BlockHash. Only typed business entries are provided; no `enqueue(bytes)`, reordering, or forced dequeueing operations are exposed. Enqueued events and sequence numbers can be recorded for verification, but they do not replace the actual queue. Requests with incorrect formats are rejected at the source call; requests with valid formats but insufficient CL conditions are marked as REJECTED, occupying slots and terminating without rolling back any submitted source transactions or fees. Valid management requests are authenticated by the Hub Owner at the time of actual enqueueing, and cannot be revoked retroactively by a new Owner at the time of consumption; for native role requests, the role and sequence status are temporarily frozen by the consuming H. Once the Owner accepts takeover, the previous Owner no longer authorizes subsequent self-management for the same H, and the new Owner can only authorize from the next H; historical earnings remain independent. Global consumed sequence numbers, historical authorizations, and standardized acceptance results are authoritative based on the native status/authorization history, and the Hub does not permanently maintain a mirror of ordinary management request results. SC03, T05/T06/T09/T03; V13/V35/V37–V39/V74.
 
 ### 4.2 L2DepositEscrow (P1)
 
-Escrow holds the actual principal for initial bonds, top-ups and reward-pool funding. The principal is a strictly positive `uint64` number of Gwei. `deposit` takes that exact principal in Wei. `createSequencer` takes the principal plus the KeyReveal DA fee and tip in Wei. Each record fixes the actual payer and refund recipient. Payment, Hub sequence allocation and custody recording complete atomically in the same call stack. Treasury funds the reward pool through the same public deposit entry.
+Escrow holds principal for initial bonds, top-ups and reward-pool funding and holds KeyReveal fees separately. Only the fixed Hub can lock funds. Escrow checks each record’s sequence, payer, fixed refund address, exact payment and initial Missing status using its own state. Principal is a positive `uint64` number of Gwei. A creation locks its principal and fee under the same sequence, with independent status transitions. Each Pending or Refundable record contributes its full Wei value to outstanding liability. The Escrow balance must cover this liability, including before any system resolution or refund.
 
 ```solidity
 enum Status { Missing, Pending, Accepted, Refundable, Refunded }
@@ -283,7 +283,7 @@ mapping(uint64 sequence => Deposit) public deposits;
 
 ```mermaid
 flowchart TD
-    A["real msg.value, exact Gwei"] --> B["Escrow record + Hub enqueue: Pending"]
+    A["real msg.value, exact Gwei"] --> B["Hub enqueue + Escrow lock: Pending"]
     B --> C["EndBlock actual prefix / CL validation"]
     C -->|"accepted"| D["CL credit + resolve Accepted + real SubBalance"]
     C -->|"rejected"| R["no CL credit; resolve Refundable, real balance retained"]
@@ -293,8 +293,8 @@ flowchart TD
 
 | Entry | Permissions and Actions |
 | --- | --- |
-| `deposit` | The payer funds exactly the positive whole-Gwei amount in the Hub record. |
-| `createSequencer` | An authorized applicant funds exactly the positive whole-Gwei Bond, installed KeyReveal DA fee and explicit tip. The fee and tip are denominated in Wei. |
+| `lockDeposit(sequence, payer, refund, amountGwei)` | Fixed Hub. Locks exactly the principal in Wei. |
+| `lockKeyRevealFee(sequence, payer, refund, tip)` | Fixed Hub. Locks exactly the installed KeyReveal DA fee plus tip in Wei, including zero when both are zero. |
 | `resolve(sequence, payer, refund, amount, accepted)` | onlySystem. Matches the pending record's payer, refund recipient and amount. Marks it Accepted or Refundable without a transfer, queue entry or callback. |
 | `claimRefund(sequence)` | Anyone may trigger a Refundable deposit's fixed-recipient payment. On success the status is Refunded. |
 | `deposits(sequence)` | Publicly read the corresponding actual state |
@@ -310,7 +310,7 @@ RequestID = Keccak256(padRight32("METIS_HUB_REQUEST") ||
 
 The Hub address and sequence are concatenated at their native widths. Only the domain label is padded. See the [Go encoder](../../../protocol/request.go) and [Rust encoder](../../../crates/protocol/src/hub.rs).
 
-The Hub accepts a nonzero native consensus `KeyID` in `appointValidator(address,bytes32,uint256)`, `setSequencerKey(uint64,bytes32,uint256)` and the escrow's `createSequencer(address,address,bytes32,uint64,uint256)`. Each exported request has 16 static ABI words. At the first NORMAL, an authorized request advances the Hub frontier. An appointment retaining the current working Validator KeyID updates the beneficiary immediately. Requests for new bindings enter PendingKey. A creation deposit remains in escrow. The new public key and its proof travel off-chain to a Sequencer. A subsequent NORMAL includes them in the candidate and the execution header commits to their EIP-7685 family. [Two-stage key activation](../protocol/governance.md#two-stage-key-activation)
+The Hub accepts a nonzero native consensus `KeyID` in `appointValidator(address,bytes32,uint256)`, `setSequencerKey(uint64,bytes32,uint256)` and `createSequencer(address,address,bytes32,uint64,uint256)`. Each exported request has 16 static ABI words. At the first NORMAL, an authorized request advances the Hub frontier. An appointment retaining the current working Validator KeyID updates the beneficiary immediately. Requests for new bindings enter PendingKey. A creation deposit remains in escrow. The new public key and its proof travel off-chain to a Sequencer. A subsequent NORMAL includes them in the candidate and the execution header commits to their EIP-7685 family. [Two-stage key activation](../protocol/governance.md#two-stage-key-activation)
 
 The creation applicant sends the positive whole-Gwei Bond plus the installed KeyReveal DA fee and explicit tip in Wei. Rotation and appointment send the fee plus tip. Payment must be exact. The Escrow stores each fee and fixed refund address independently of the Bond and tracks outstanding Wei liability. Third parties may add a positive tip to a Pending record. The system resolver authenticates and closes each fee once and returns the full amounts for native transfer. Any caller may claim a refundable fee for its fixed recipient. An unsuccessful transfer restores the claim. [ABI and storage layout](../../../spec/state/key-reveal.json)
 

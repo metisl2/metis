@@ -1,19 +1,36 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
 
-import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import {L2_REQUEST_HUB} from "../system/SystemAddresses.sol";
 
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import {SystemAccess} from "../system/SystemAccess.sol";
-import {L2RequestHub} from "./L2RequestHub.sol";
-import {RequestKind} from "./Request.sol";
 
 /// @notice Escrows native METIS for Hub requests and pays refunds after rejection.
 contract L2DepositEscrow is ReentrancyGuardTransient, SystemAccess {
-    L2RequestHub internal constant HUB = L2RequestHub(L2_REQUEST_HUB);
     uint8 private constant SETTLE_KEY_REVEAL_FEE = 1;
     uint8 private constant REFUND_KEY_REVEAL_FEE = 2;
+
+    error UnauthorizedHub();
+    error ZeroEscrowSequence();
+    error ZeroPayer();
+    error ZeroRefundAddress();
+    error ZeroDepositPrincipal();
+    error DepositAlreadyRecorded();
+    error InvalidDepositPayment(uint256 suppliedWei, uint256 principalWei);
+    error KeyRevealFeeAlreadyRecorded();
+    error InvalidKeyRevealFeePayment(uint256 suppliedWei, uint256 daFeeWei, uint256 tipWei);
+    error KeyRevealFeeNotPending();
+    error ZeroTipIncrease();
+    error EscrowUnderfunded(uint256 balanceWei, uint256 liabilityWei);
+    error InvalidKeyRevealFeeAction();
+    error DepositNotPending();
+    error DepositAmountMismatch();
+    error DepositPayerMismatch();
+    error DepositRefundAddressMismatch();
+    error DepositNotRefundable();
+    error KeyRevealFeeNotRefundable();
+    error RefundTransferFailed();
 
     /// @notice Records the original KeyReveal DA fee, tip and refund terms in Wei.
     event KeyRevealFeeLocked(
@@ -77,57 +94,46 @@ contract L2DepositEscrow is ReentrancyGuardTransient, SystemAccess {
     /// @notice Total Wei owed by pending and refundable deposits and KeyReveal fees.
     uint256 public escrowLiability;
 
-    /// @notice Submit a bond top-up or reward-pool deposit. Send a positive whole number of Gwei.
-    /// @param kind Bond top-up or reward-pool funding.
-    /// @param entity Sequencer ID for a top-up, or zero for reward-pool funding.
-    /// @param refund Fixed recipient paid by a successful claimRefund call after rejection.
-    /// @return sequence Hub sequence identifying both the request and the escrow record.
-    function deposit(RequestKind kind, uint64 entity, address refund) external payable returns (uint64 sequence) {
-        require(refund != address(0) && msg.value > 0 && msg.value % 1 gwei == 0);
-        uint64 amount = SafeCast.toUint64(msg.value / 1 gwei);
-        sequence = HUB.enqueueDeposit(kind, entity, msg.sender, refund, amount);
-        deposits[sequence] = Deposit(msg.sender, refund, amount, Status.Pending);
+    modifier onlyHub() {
+        require(msg.sender == L2_REQUEST_HUB, UnauthorizedHub());
+        _;
+    }
+
+    /// @notice Lock a request's whole-Gwei principal.
+    /// @param sequence Sequence allocated by the Hub.
+    /// @param payer The original payer.
+    /// @param refund Fixed recipient of any refund.
+    /// @param amountGwei Principal in whole Gwei.
+    function lockDeposit(uint64 sequence, address payer, address refund, uint64 amountGwei) external payable onlyHub {
+        require(sequence != 0, ZeroEscrowSequence());
+        require(payer != address(0), ZeroPayer());
+        require(refund != address(0), ZeroRefundAddress());
+        require(amountGwei > 0, ZeroDepositPrincipal());
+        require(deposits[sequence].status == Status.Missing, DepositAlreadyRecorded());
+        uint256 principalWei = uint256(amountGwei) * 1 gwei;
+        require(msg.value == principalWei, InvalidDepositPayment(msg.value, principalWei));
+
+        deposits[sequence] = Deposit(payer, refund, amountGwei, Status.Pending);
         // This liability is observable through the deposit record.
         // forge-lint: disable-next-line(missing-events-arithmetic)
         escrowLiability += msg.value;
     }
 
-    /// @notice Request creation with a positive whole-Gwei bond and a separate KeyReveal fee and tip.
-    /// @param refund Nonzero address entitled to any refund.
-    /// @param beneficiary Address designated to receive sequencer rewards.
-    /// @param keyID Network-scoped native consensus KeyID.
-    /// @param bondGwei Initial bond held separately in whole Gwei.
+    /// @notice Lock the current KeyReveal DA fee and tip.
+    /// @param sequence Sequence allocated by the Hub.
+    /// @param payer The original payer.
+    /// @param refund Fixed recipient of any refund.
     /// @param tip Additional Wei escrowed for the block that includes the reveal.
-    /// @return sequence Hub sequence used to resolve this deposit or claim its refund.
-    function createSequencer(address refund, address beneficiary, bytes32 keyID, uint64 bondGwei, uint256 tip)
-        external
-        payable
-        returns (uint64 sequence)
-    {
+    function lockKeyRevealFee(uint64 sequence, address payer, address refund, uint256 tip) external payable onlyHub {
+        require(sequence != 0, ZeroEscrowSequence());
+        require(payer != address(0), ZeroPayer());
+        require(refund != address(0), ZeroRefundAddress());
+        require(keyRevealFees[sequence].status == FeeStatus.Missing, KeyRevealFeeAlreadyRecorded());
         uint256 daFee = keyRevealDAFee;
-        require(bondGwei > 0 && msg.value == uint256(bondGwei) * 1 gwei + daFee + tip);
-        sequence = HUB.enqueueCreation(msg.sender, refund, bondGwei, beneficiary, keyID);
-        deposits[sequence] = Deposit(msg.sender, refund, bondGwei, Status.Pending);
-        recordKeyRevealFee(sequence, msg.sender, refund, daFee, tip);
-    }
+        require(msg.value >= daFee && msg.value - daFee == tip, InvalidKeyRevealFeePayment(msg.value, daFee, tip));
 
-    /// @notice Only the fixed Hub may lock a rotation or appointment fee under its newly enqueued sequence.
-    /// @param sequence Sequence just allocated by the Hub.
-    /// @param payer The authenticated Hub caller, also the fixed refund recipient.
-    /// @param tip Additional Wei escrowed for the block that includes the reveal.
-    function lockKeyRevealFee(uint64 sequence, address payer, uint256 tip) external payable {
-        require(msg.sender == address(HUB) && sequence != 0 && sequence == HUB.allocated() && payer != address(0));
-        uint256 daFee = keyRevealDAFee;
-        require(msg.value == daFee + tip);
-        recordKeyRevealFee(sequence, payer, payer, daFee, tip);
-    }
-
-    function recordKeyRevealFee(uint64 sequence, address payer, address refund, uint256 daFee, uint256 tip) private {
-        require(keyRevealFees[sequence].status == FeeStatus.Missing);
         keyRevealFees[sequence] = KeyRevealFee(payer, refund, daFee, tip, FeeStatus.Pending);
         escrowLiability += msg.value;
-        // The only external call on either funding path targets the fixed Hub.
-        // forge-lint: disable-next-line(reentrancy-events)
         emit KeyRevealFeeLocked(sequence, payer, refund, daFee, tip);
     }
 
@@ -135,7 +141,8 @@ contract L2DepositEscrow is ReentrancyGuardTransient, SystemAccess {
     /// @param sequence Pending KeyReveal fee sequence.
     function increaseKeyRevealTip(uint64 sequence) external payable {
         KeyRevealFee storage held = keyRevealFees[sequence];
-        require(held.status == FeeStatus.Pending && msg.value > 0);
+        require(held.status == FeeStatus.Pending, KeyRevealFeeNotPending());
+        require(msg.value > 0, ZeroTipIncrease());
         held.tipWei += msg.value;
         escrowLiability += msg.value;
         emit KeyRevealTipIncreased(sequence, msg.sender, msg.value);
@@ -158,7 +165,8 @@ contract L2DepositEscrow is ReentrancyGuardTransient, SystemAccess {
         returns (uint256 daFee, uint256 tip)
     {
         KeyRevealFee storage held = keyRevealFees[sequence];
-        require(held.status == FeeStatus.Pending && address(this).balance >= escrowLiability);
+        require(held.status == FeeStatus.Pending, KeyRevealFeeNotPending());
+        require(address(this).balance >= escrowLiability, EscrowUnderfunded(address(this).balance, escrowLiability));
         daFee = held.daFeeWei;
         tip = held.tipWei;
         if (action == SETTLE_KEY_REVEAL_FEE) {
@@ -167,7 +175,7 @@ contract L2DepositEscrow is ReentrancyGuardTransient, SystemAccess {
             // forge-lint: disable-next-line(missing-events-arithmetic)
             escrowLiability -= daFee + tip;
         } else {
-            require(action == REFUND_KEY_REVEAL_FEE);
+            require(action == REFUND_KEY_REVEAL_FEE, InvalidKeyRevealFeeAction());
             held.status = FeeStatus.Refundable;
         }
     }
@@ -180,10 +188,11 @@ contract L2DepositEscrow is ReentrancyGuardTransient, SystemAccess {
     /// @param accepted True marks the deposit Accepted; false makes it eligible for claimRefund.
     function resolve(uint64 sequence, address payer, address refund, uint64 amount, bool accepted) external onlySystem {
         Deposit storage held = deposits[sequence];
-        require(
-            held.status == Status.Pending && held.amount == amount && held.payer == payer && held.refund == refund
-                && address(this).balance >= escrowLiability
-        );
+        require(held.status == Status.Pending, DepositNotPending());
+        require(held.amount == amount, DepositAmountMismatch());
+        require(held.payer == payer, DepositPayerMismatch());
+        require(held.refund == refund, DepositRefundAddressMismatch());
+        require(address(this).balance >= escrowLiability, EscrowUnderfunded(address(this).balance, escrowLiability));
         held.status = accepted ? Status.Accepted : Status.Refundable;
         if (accepted) {
             // The system call has no transaction receipt. The record exposes the terminal status.
@@ -197,7 +206,7 @@ contract L2DepositEscrow is ReentrancyGuardTransient, SystemAccess {
     /// @param sequence Rejected Hub deposit sequence.
     function claimRefund(uint64 sequence) external nonReentrant {
         Deposit storage held = deposits[sequence];
-        require(held.status == Status.Refundable);
+        require(held.status == Status.Refundable, DepositNotRefundable());
         held.status = Status.Refunded;
         payRefund(held.refund, uint256(held.amount) * 1 gwei);
     }
@@ -206,7 +215,7 @@ contract L2DepositEscrow is ReentrancyGuardTransient, SystemAccess {
     /// @param sequence Refundable KeyReveal fee sequence.
     function claimKeyRevealFeeRefund(uint64 sequence) external nonReentrant {
         KeyRevealFee storage held = keyRevealFees[sequence];
-        require(held.status == FeeStatus.Refundable);
+        require(held.status == FeeStatus.Refundable, KeyRevealFeeNotRefundable());
         held.status = FeeStatus.Refunded;
         uint256 amount = held.daFeeWei + held.tipWei;
         payRefund(held.refund, amount);
@@ -216,7 +225,7 @@ contract L2DepositEscrow is ReentrancyGuardTransient, SystemAccess {
     }
 
     function payRefund(address recipient, uint256 amount) private {
-        require(address(this).balance >= escrowLiability);
+        require(address(this).balance >= escrowLiability, EscrowUnderfunded(address(this).balance, escrowLiability));
         // The claim status records the removal of the liability.
         // forge-lint: disable-next-line(missing-events-arithmetic)
         escrowLiability -= amount;
@@ -224,6 +233,6 @@ contract L2DepositEscrow is ReentrancyGuardTransient, SystemAccess {
         // Pay the refund address recorded when this deposit was accepted.
         // forge-lint: disable-next-line(arbitrary-send-eth)
         (bool paid,) = payable(recipient).call{value: amount}("");
-        require(paid);
+        require(paid, RefundTransferFailed());
     }
 }

@@ -201,7 +201,7 @@ func TestZeroLiquidGenesis(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if image.Commitments.ExecutionStateRoot != common.HexToHash("0xdc7584d5f4002e91005a486d4dcdec9c5c9f02f22fde2a83e227b49e2b2bc11e") {
+	if image.Commitments.ExecutionStateRoot != common.HexToHash("0x20e50ba506848bfca7397c59b2f375e4103c5216995d04b890f767c60a99e674") {
 		t.Fatalf("zero-balance recipient differs from the approved allocation semantics: %s", image.Commitments.ExecutionStateRoot)
 	}
 }

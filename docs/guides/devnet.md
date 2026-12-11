@@ -71,7 +71,7 @@ cast rpc --rpc-url "$reveal_rpc" metis_submitKeyPreimage "$sidecar"
 
 A successful RPC response means the receiving node verified the SSZ Sidecar and persisted its public key. Connected nodes announce its KeyID and exact PoP commitment and fetch missing Sidecars through the configured peers and Gateways. A request stays `PendingKey` until its reveal is included in a NORMAL result or it is cancelled. Check the installed request and role at a subsequent height. Correct and resend any rejected Sidecar submission. Resubmit if every node holding the reveal loses its in-memory queue before inclusion. Funded creation and Validator appointment use the same reveal command after their respective EVM requests. All three request types share 16 `PendingKey` slots. The Hub holds up to 128 requests awaiting export. At that limit, transactions that enqueue requests revert until a NORMAL exports the next prefix. A request rejected at capacity has a refundable fee and, for funded creation, a refundable bond. [Two-stage key activation](../design/protocol/governance.md#two-stage-key-activation)
 
-For funded creation, the Hub Owner grants the intended applicant a one-time authorization. The applicant pays the whole-Gwei bond plus the quoted fee and chosen Wei tip. Set `applicant_account` to the applicant's funded Foundry account and supply the refund and reward beneficiary addresses.
+For funded creation, the Hub Owner grants the intended applicant a one-time authorization. The applicant submits to the Hub and pays the whole-Gwei bond plus the quoted fee and chosen Wei tip. Top-ups and reward-pool funding also use the Hub’s payable `deposit(uint8,uint64,address)`, with a whole-Gwei payment and fixed refund address. Set `applicant_account` to the applicant's funded Foundry account and supply the refund and reward beneficiary addresses.
 
 ```sh
 cast send --rpc-url "$execution_rpc" --account "$hub_owner_account" "$hub" 'authorizeSequencerCreation(address)' "$applicant"
@@ -80,8 +80,10 @@ quote=$(build/metis-node key-reveal quote --rpc "$execution_rpc")
 fee_wei=$(printf '%s\n' "$quote" | jq -er .keyRevealDAFeeWei)
 payment_wei=$(node -p 'String(BigInt(process.argv[1]) + BigInt(process.argv[2]))' "$fee_wei" "$tip_wei")
 creation_value=$(node -p 'String(BigInt(process.argv[1]) + BigInt(process.argv[2]) * 1000000000n)' "$payment_wei" "$bond_gwei")
-cast send --rpc-url "$execution_rpc" --account "$applicant_account" --gas-limit 2000000 --value "$creation_value" "$escrow" 'createSequencer(address,address,bytes32,uint64,uint256)' "$refund" "$beneficiary" "$key_id" "$bond_gwei" "$tip_wei"
+cast send --rpc-url "$execution_rpc" --account "$applicant_account" --gas-limit 2000000 --value "$creation_value" "$hub" 'createSequencer(address,address,bytes32,uint64,uint256)' "$refund" "$beneficiary" "$key_id" "$bond_gwei" "$tip_wei"
 ```
+
+When a submission reverts, decode the returned data with the ABI from the compiled Hub or Escrow artifact. The Hub can propagate Escrow errors, including `InvalidKeyRevealFeePayment(uint256,uint256,uint256)` with the supplied Wei, current DA fee and requested tip. `InvalidCreationFeePayment(uint256,uint256,uint256)` reports the portion supplied above the bond, the current DA fee and the requested tip. Requote when the current fee differs from the price used to construct the payment.
 
 For Validator appointment, the Hub Owner submits `appointValidator(address,bytes32,uint256)` to the Hub with the beneficiary, KeyID and tip. Use the freshly calculated `payment_wei`. For pending requests, the commands below show how to add a tip, request cancellation, read the fee record and claim a refund. Only an authorized actor can cancel. Anyone can add a tip or claim a `Refundable` fee on behalf of its fixed recipient. For a rejected or cancelled creation, claim a refundable bond separately with `claimRefund(uint64)`.
 

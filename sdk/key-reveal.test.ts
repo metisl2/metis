@@ -164,8 +164,8 @@ test("create, rotate and appoint encode their payable ABI with separate Gwei bon
   const bondGwei = 3n;
   const fixtures = [
     {
-      tx: prepareSequencerCreation(escrow, { quote, refund, beneficiary, keyID, bondGwei, tipWei }),
-      to: escrow,
+      tx: prepareSequencerCreation(hub, { quote, refund, beneficiary, keyID, bondGwei, tipWei }),
+      to: hub,
       value: 3_000_000_000n + quote.keyRevealDAFeeWei + tipWei,
       selector: "0x9b9d012a",
       layout: "address,address,bytes32,uint64,uint256",
@@ -221,7 +221,7 @@ test("cancel, add tip and claim a fee refund retain the full uint64 sequence", (
 test("transaction builders reject impossible amounts before signing", () => {
   assert.throws(
     () =>
-      prepareSequencerCreation(escrow, {
+      prepareSequencerCreation(hub, {
         quote,
         refund,
         beneficiary,
