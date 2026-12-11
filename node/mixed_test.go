@@ -101,13 +101,14 @@ func TestMixedHistory(t *testing.T) {
 		stageSourceFixture(t, n, replica, &history)
 	}
 	clock := testClock(n.head.Time)
+	feeHistory := sourceFile != "" || os.Getenv("METIS_MIXED_FEE_FIXTURE") == "1"
 	offer := func(i, amount uint64) consensus.Offer {
 		s := s1
 		if i == 2 {
 			s = s2
 		}
 		input := protocol.Input{BidGwei: amount}
-		if sourceFile != "" && (n.head.H == 0 || n.head.H == 3) {
+		if feeHistory && (n.head.H == 0 || n.head.H == 3) {
 			input.Transactions = [][]byte{originReader(t, n, s2, n.head.E)}
 		}
 		return consensus.Offer{Index: i, Signer: s, Input: input}
@@ -325,7 +326,7 @@ func TestMixedHistory(t *testing.T) {
 				data := make([]byte, (budget-base)/(params.TxTokenPerNonZeroByte*params.TxCostFloorPerToken7976))
 				input := protocol.Input{BidGwei: quote}
 				var readerNonces uint64
-				if sourceFile != "" {
+				if feeHistory {
 					readerNonces = n.head.E
 				}
 				for nonce := range uint64(txCount) {

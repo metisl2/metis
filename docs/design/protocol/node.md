@@ -223,7 +223,7 @@ After activation, each genuine standard Receipt (including legal REVERT/OOG) is 
 
 #### 8.5.5 Special Results, History, and Unavailable Data
 
-For unknown/untracked/only old archive txs, the result is null. For known transactions with expected fee details but missing data, they are clearly unavailable and not disguised as zero/unknown transactions. For native non-transaction/consensus-specific results, there is no standard Receipt. The fee index is bound to the block, transaction position, and historical Meter/price context. Reorganization/recovery/reconstruction must match the actual fees recorded, not just txHash or current price. The target network implements the same DA Meter and Receipt rules starting from the first NORMAL.
+For unknown or unindexed transactions, `eth_getTransactionReceipt` returns null. An indexed transaction with a missing receipt returns `-32001` (`indexed receipt unavailable`). Both fee receipt methods return `-32001` (`historical DA price unavailable`) when the historical price cannot be read or its encoding is invalid. An encoded zero price is valid. For native non-transaction/consensus-specific results, there is no standard Receipt. The fee index is bound to the block, transaction position, and historical Meter/price context. Reorganization/recovery/reconstruction must match the actual fees recorded, not just txHash or current price. The target network implements the same DA Meter and Receipt rules starting from the first NORMAL.
 
 #### 8.5.6 Configuration, Estimation, and Operational Funding Query
 

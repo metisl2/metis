@@ -47,6 +47,8 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	fees := captureFeeHistory(t, n, n.GetHeader(head.ExecutionHash, head.E))
+	fees.assertTxLookup(t, n, true)
 	box, err := n.InstalledOutbox(head)
 	if err != nil {
 		t.Fatal(err)
@@ -66,6 +68,10 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := n.InstallFinalizedRange(t.Context(), m, nil); err != nil {
+		t.Fatal(err)
+	}
+	wantReplay, err := n.cl.Get(storage.ReplayKey(head.H))
+	if err != nil {
 		t.Fatal(err)
 	}
 	pin := common.Hash{7}
@@ -113,27 +119,48 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 	if err := n.PruneSignatureBatch(t.Context(), coverage, 2); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := records.InstalledRecord(1); !errors.Is(err, storage.ErrSignedRecordUnavailable) {
-		t.Fatal("native signatures retained", err)
-	}
-	if _, err := records.InstalledRecord(2); err != nil {
-		t.Fatal("window lost", err)
-	}
 	p, err := n.SignatureProgress()
 	if err != nil || p.Through != 1 || p.RemovedSidecars != 1 || p.ReleasedBytes == 0 || p.AcceptedID != f.ID {
 		t.Fatal(p, err)
 	}
+	checkPruned := func() {
+		t.Helper()
+		if present, err := n.cl.Has(storage.SignatureSidecarKey(head.H)); err != nil || present {
+			t.Fatalf("H%d signature sidecar still present: %v, %v", head.H, present, err)
+		}
+		records := n.Records()
+		if _, err := records.InstalledRecord(head.H); !errors.Is(err, storage.ErrSignedRecordUnavailable) {
+			t.Fatal("native signatures still available", err)
+		}
+		if _, err := records.InstalledRecord(head.H + 1); err != nil {
+			t.Fatal("window lost", err)
+		}
+		if got, err := n.SignatureProgress(); err != nil || got != p {
+			t.Fatal("changed pruning progress", got, err)
+		}
+		if got, err := records.InstalledHeadAt(head.H); err != nil || got != head {
+			t.Fatal("changed installed head at pruned height", got, err)
+		}
+		replay, err := n.signingReplay(head.H)
+		if err != nil {
+			t.Fatal("signer lost authenticated inputs", err)
+		}
+		if got, err := protocol.MarshalSSZ(&replay); err != nil || !bytes.Equal(got, wantReplay) {
+			t.Fatal("changed authenticated replay at pruned height", err)
+		}
+		fees.assertBlock(t, n)
+		fees.assertTxLookup(t, n, true)
+	}
+	checkPruned()
 	if _, err := n.CompactSignatureHistory(1, 1); err != nil {
 		t.Fatal(err)
 	}
+	checkPruned()
 	after, err := storage.DatabaseFileBytes(n.cl.Path())
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("H1 CL database files before=%d B after=%d B sidecar release=%d B", before, after, p.ReleasedBytes)
-	if _, err := n.signingReplay(1); err != nil {
-		t.Fatal("signer lost authenticated inputs", err)
-	}
 	if err := n.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -141,10 +168,7 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := n.SignatureProgress()
-	if err != nil || got != p {
-		t.Fatal("reopened progress", got, err)
-	}
+	checkPruned()
 }
 
 // Interrupt the actual Pebble process, including the interval after Write

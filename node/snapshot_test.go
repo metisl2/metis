@@ -14,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rpc"
 
@@ -155,8 +156,58 @@ func TestFinalizedSnapshot(t *testing.T) {
 	if base == nil || n.head.H != 2 {
 		t.Fatal("expected H2 snapshot")
 	}
-	checkView := func() {
+	checkAnchorFees := func(t *testing.T, n *Node, client *rpc.Client) {
 		t.Helper()
+		ctx := t.Context()
+		hash, e := base.Head.ExecutionHash, base.Head.E
+		header := n.GetHeader(hash, e)
+		body := rawdb.ReadBody(n.el, hash, e)
+		if header == nil || body == nil || len(body.Transactions) == 0 ||
+			header.TxHash == types.EmptyTxsHash || header.ReceiptHash == types.EmptyReceiptsHash {
+			t.Fatal("fee snapshot fixture requires a transaction-bearing anchor")
+		}
+		if rawdb.HasReceipts(n.el, hash, e) {
+			t.Fatal("snapshot supplied historical anchor receipts")
+		}
+		for _, key := range [][]byte{archivedDAPriceKey(hash), storage.VaultFlowKey(hash)} {
+			if present, err := n.cl.Has(key); err != nil || present {
+				t.Fatalf("snapshot contains unexpected anchor key %q: present %v, %v", key, present, err)
+			}
+		}
+		if _, err := storage.NewExecution(n.el, n.cl).BlockDAPrice(hash); !errors.Is(err, storage.ErrDAPriceUnavailable) {
+			t.Fatal("snapshot historical DA price did not return unavailable", err)
+		}
+		if flows, err := n.InstalledView().VaultFlows(header); err == nil || flows != nil {
+			t.Fatalf("snapshot served unavailable vault flows: %+v, %v", flows, err)
+		}
+		for _, tx := range body.Transactions {
+			if rawdb.ReadTxLookupEntry(n.el, tx.Hash()) != nil {
+				t.Fatalf("snapshot populated an anchor lookup for %s", tx.Hash())
+			}
+			var receipt json.RawMessage
+			if err := client.CallContext(ctx, &receipt, "eth_getTransactionReceipt", tx.Hash()); err != nil || string(receipt) != "null" {
+				t.Fatalf("snapshot anchor transaction %s: %s, %v", tx.Hash(), receipt, err)
+			}
+		}
+		var receipts json.RawMessage
+		err := client.CallContext(ctx, &receipts, "eth_getBlockReceipts", hash)
+		code, ok := errors.AsType[rpc.Error](err)
+		if !ok || code.ErrorCode() != -32001 || err.Error() != storage.ErrReceiptsUnavailable.Error() {
+			t.Fatalf("snapshot nonempty anchor E%d: %s, %v", e, receipts, err)
+		}
+		// The same authenticated window includes the empty Genesis header.
+		empty := n.GetHeaderByNumber(img.Execution.Number)
+		if empty == nil || empty.TxHash != types.EmptyTxsHash || empty.ReceiptHash != types.EmptyReceiptsHash {
+			t.Fatal("snapshot fixture requires an empty Genesis execution header")
+		}
+		if err := client.CallContext(ctx, &receipts, "eth_getBlockReceipts", empty.Hash()); err != nil || string(receipts) != "[]" {
+			t.Fatalf("snapshot empty historical header: %s, %v", receipts, err)
+		}
+		t.Logf("snapshot anchor H%d/E%d %s: %d transactions, no local receipt, DA price, or vault flow rows", base.Head.H, e, hash, len(body.Transactions))
+	}
+	checkView := func(t *testing.T, n *Node) {
+		t.Helper()
+		ctx := t.Context()
 		v, err := n.SettlementView()
 		if err != nil || v.Safe != nil || v.FinalizedID != base.Trust.AcceptedID || v.Finalized == nil || *v.Finalized != base.Head || *v.ExecutionAnchor(false) != base.Head {
 			t.Fatalf("incorrect snapshot finality %+v %v", v, err)
@@ -190,9 +241,9 @@ func TestFinalizedSnapshot(t *testing.T) {
 		if err = client.CallContext(ctx, &head, "metis_getCommonHead", hexutil.Uint64(2)); err != nil || head != base.Head {
 			t.Fatal("RPC anchor mismatch", err)
 		}
-
+		checkAnchorFees(t, n, client)
 	}
-	checkView()
+	checkView(t, n)
 	if first := n.HistoryRanges().FirstRecord; first != 0 {
 		t.Fatalf("snapshot reported signed records before replay: %d", first)
 	}
@@ -228,6 +279,7 @@ func TestFinalizedSnapshot(t *testing.T) {
 			}
 		}
 	}
+	var feeBlocks []feeHistory
 	for h := n.head.H + 1; h <= ref.head.H; h++ {
 		b, err := os.ReadFile(filepath.Join(work, "history", fmt.Sprintf("%d.ssz", h)))
 		if err != nil {
@@ -241,6 +293,7 @@ func TestFinalizedSnapshot(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		priorE := n.head.E
 		if _, err = n.ReplayBundle(ctx, storage.ReplayBundle{Record: b, Witness: w, Source: source}, nil, nil); err != nil {
 			t.Fatal(h, err)
 		}
@@ -252,8 +305,16 @@ func TestFinalizedSnapshot(t *testing.T) {
 			t.Fatalf("head H%d differs: %v", h, err)
 		}
 		if n.head.E > base.Head.E {
-			if n.CurrentHeader().GasUsed != ref.GetHeader(want.ExecutionHash, want.E).GasUsed || !bytes.Equal(rawdb.ReadReceiptsRLP(n.el, want.ExecutionHash, want.E), rawdb.ReadReceiptsRLP(ref.el, want.ExecutionHash, want.E)) {
+			header := ref.GetHeader(want.ExecutionHash, want.E)
+			if n.CurrentHeader().GasUsed != header.GasUsed || !bytes.Equal(rawdb.ReadReceiptsRLP(n.el, want.ExecutionHash, want.E), rawdb.ReadReceiptsRLP(ref.el, want.ExecutionHash, want.E)) {
 				t.Fatal("execution receipts differ")
+			}
+			if n.head.E > priorE && header.TxHash != types.EmptyTxsHash {
+				fees := captureFeeHistory(t, ref, header)
+				fees.assertTxLookup(t, ref, true)
+				fees.assertBlock(t, n)
+				fees.assertTxLookup(t, n, true)
+				feeBlocks = append(feeBlocks, fees)
 			}
 		}
 		t.Logf("H%d E%d BlockID %s CL %s EL %s", h, want.E, want.BlockID, want.ConsensusRoot, want.ExecutionRoot)
@@ -268,7 +329,32 @@ func TestFinalizedSnapshot(t *testing.T) {
 	if n.head != ref.head {
 		t.Fatal("cold start differs")
 	}
-	checkView()
+	if len(feeBlocks) == 0 {
+		t.Fatal("settlement snapshot fixture needs a fee-bearing post-anchor execution block")
+	}
+	for _, fees := range feeBlocks {
+		fees.assertBlock(t, n)
+		fees.assertTxLookup(t, n, true)
+	}
+	checkView(t, n)
+	t.Run("finalized_unsigned_continuation", func(t *testing.T) {
+		recovered, err := OpenNode(filepath.Join(run, "da-recovered"), img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = recovered.Close() }()
+		if recovered.Head() != ref.Head() || recovered.Records().FirstRecord() != base.Head.H+1 {
+			t.Fatal("DA recovery did not continue from the authenticated snapshot")
+		}
+		if first, err := recovered.Records().FirstSignedRecord(); err != nil || first != 0 {
+			t.Fatal("expected snapshot continuation from unsigned DA", first, err)
+		}
+		for _, fees := range feeBlocks {
+			fees.assertBlock(t, recovered)
+			fees.assertTxLookup(t, recovered, true)
+		}
+		checkView(t, recovered)
+	})
 	raw, err := os.ReadFile(filepath.Join(run, "snapshot.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -388,6 +474,7 @@ func TestFinalizedSnapshot(t *testing.T) {
 			if after.head != base.Head {
 				t.Fatal("wrong restart head")
 			}
+			checkView(t, after)
 		})
 	}
 }

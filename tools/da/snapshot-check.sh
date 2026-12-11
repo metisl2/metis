@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Operate on the archive and finality openings of settlement-crossfork-check.
+# Recheck the fee-bearing archive and finality openings from settlement-live.sh snapshot.
 set -euo pipefail
 work=$(cd "${1:?settlement archive required}" && pwd)
 run=$(mktemp -d "$work/snapshot.XXXXXX")

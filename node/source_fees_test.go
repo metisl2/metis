@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
 	metisrpc "github.com/metisl2/metis/rpc"
+	"github.com/metisl2/metis/storage"
 	"github.com/metisl2/metis/txpool"
 )
 
@@ -43,7 +45,8 @@ func TestSourceUpdateFees(t *testing.T) {
 	)
 	dir := archivedSourceDirectory(t)
 	image := testgenesis.ApprovedFrom(t, dir)
-	signed := installed(t, t.TempDir(), image)
+	signedDir := t.TempDir()
+	signed := installed(t, signedDir, image)
 	unsigned := installed(t, t.TempDir(), image)
 	t.Cleanup(func() { _ = signed.Close(); _ = unsigned.Close() })
 
@@ -262,4 +265,101 @@ func TestSourceUpdateFees(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+
+	t.Run("historical_fee_rpc", func(t *testing.T) {
+		check := cases[0]
+		ref := gethrpc.BlockNumberOrHashWithHash(check.head.ExecutionHash, true)
+		key := archivedDAPriceKey(check.head.ExecutionHash)
+		price, err := signed.cl.Get(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := signed.cl.Put(key, price); err != nil {
+				t.Error(err)
+			}
+		})
+		var want *metisrpc.FeeReceipt
+		if err := client.CallContext(t.Context(), &want, "eth_getTransactionReceipt", check.txHash); err != nil || want == nil {
+			t.Fatal("missing baseline RPC receipt", err)
+		}
+		for _, tc := range []struct {
+			name string
+			edit func() error
+		}{
+			{"missing", func() error { return signed.cl.Delete(key) }},
+			{"invalid", func() error { return signed.cl.Put(key, []byte{1}) }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if err := tc.edit(); err != nil {
+					t.Fatal(err)
+				}
+				for _, call := range []struct {
+					method string
+					arg    common.Hash
+				}{
+					{"eth_getTransactionReceipt", check.txHash},
+					{"eth_getBlockReceipts", check.head.ExecutionHash},
+				} {
+					var got json.RawMessage
+					err := client.CallContext(t.Context(), &got, call.method, call.arg)
+					code, ok := errors.AsType[gethrpc.Error](err)
+					if !ok || code.ErrorCode() != -32001 || err.Error() != "historical DA price unavailable" {
+						t.Fatalf("%s returned %s, %v", call.method, got, err)
+					}
+				}
+				if err := signed.cl.Put(key, price); err != nil {
+					t.Fatal(err)
+				}
+				var tx *metisrpc.FeeReceipt
+				var block []*metisrpc.FeeReceipt
+				if err := client.CallContext(t.Context(), &tx, "eth_getTransactionReceipt", check.txHash); err != nil || !reflect.DeepEqual(tx, want) {
+					t.Fatalf("transaction receipt after restoring the price: %+v, %v", tx, err)
+				}
+				if err := client.CallContext(t.Context(), &block, "eth_getBlockReceipts", ref); err != nil || !reflect.DeepEqual(block, []*metisrpc.FeeReceipt{want}) {
+					t.Fatalf("block receipts after restoring the price: %+v, %v", block, err)
+				}
+			})
+		}
+		var unknown json.RawMessage
+		if err := client.CallContext(t.Context(), &unknown, "eth_getTransactionReceipt", common.Hash{}); err != nil || string(unknown) != "null" {
+			t.Fatalf("unknown transaction receipt: %s, %v", unknown, err)
+		}
+	})
+
+	t.Run("witness_pruning", func(t *testing.T) {
+		history := make([]feeHistory, 0, len(cases))
+		for _, check := range cases {
+			history = append(history, captureFeeHistory(t, signed, signed.GetHeaderByNumber(check.head.E)))
+			if witness, err := storage.ReadWitness(t.Context(), signed.cl, check.head.H); err != nil || len(witness) == 0 {
+				t.Fatalf("missing pre-prune witness H%d: %v", check.head.H, err)
+			}
+		}
+		if err := signed.PruneWitnesses(cases[0].head.H, cases[len(cases)-1].head.H); err != nil {
+			t.Fatal(err)
+		}
+		checkPruned := func() {
+			t.Helper()
+			for i, check := range cases {
+				rows := signed.cl.NewIterator(storage.WitnessKey(check.head.H), nil)
+				present, err := rows.Next(), rows.Error()
+				rows.Release()
+				if present || err != nil {
+					t.Fatalf("H%d witness rows remain after pruning: present %v, %v", check.head.H, present, err)
+				}
+				history[i].assertBlock(t, signed)
+				history[i].assertTxLookup(t, signed, true)
+			}
+		}
+		checkPruned()
+		if err := signed.Close(); err != nil {
+			t.Fatal(err)
+		}
+		reopened, err := OpenNode(signedDir, image)
+		if err != nil {
+			t.Fatal(err)
+		}
+		signed = reopened
+		checkPruned()
+	})
 }

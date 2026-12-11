@@ -25,6 +25,8 @@ const (
 	ErrInstalledHeaderUnavailable historyError = "installed execution header unavailable"
 	ErrReceiptsUnavailable        historyError = "installed execution receipts unavailable"
 	ErrIndexedTxUnavailable       historyError = "indexed transaction unavailable"
+	ErrIndexedReceiptUnavailable  historyError = "indexed receipt unavailable"
+	ErrDAPriceUnavailable         historyError = "historical DA price unavailable"
 )
 
 type Execution struct {
@@ -43,7 +45,7 @@ func feePriceKey(block common.Hash) []byte {
 func (s Execution) BlockDAPrice(block common.Hash) (uint64, error) {
 	b, err := s.cl.Get(feePriceKey(block))
 	if err != nil || len(b) != 8 {
-		return 0, errors.New("historical DA price unavailable")
+		return 0, ErrDAPriceUnavailable
 	}
 	return binary.BigEndian.Uint64(b), nil
 }
@@ -135,7 +137,7 @@ func (s Execution) Receipt(hash common.Hash, published uint64) (*ReceiptRecord, 
 	blockHash := header.Hash()
 	receipt, position, err := rawdb.ReadCanonicalRawReceipt(s.el, blockHash, header.Number.Uint64(), index)
 	if err != nil {
-		return nil, errors.New("indexed receipt unavailable")
+		return nil, ErrIndexedReceiptUnavailable
 	}
 	price, err := s.BlockDAPrice(blockHash)
 	if err != nil {
