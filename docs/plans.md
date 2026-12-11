@@ -22,6 +22,8 @@ Fresh Genesis is the main development path. M0–M2 establish the first end-to-e
 
 The [CLI responsibilities work package](plans/cli.md) tracks the four production entry points and the CLI regression checks shared by M0, M1, M4, M5, M7, and M9.
 
+Historical DA fee evidence follows [joint publication and WAL recovery](plans/m2.md#consensus-conversion-and-node-installation), [receipt errors](plans/m4.md#historical-fees-for-wallets), [lookup and Witness retention](plans/m4.md#automatic-historical-maintenance-and-path-mpt), [snapshot replay](plans/m5.md#dual-root-snapshot-and-post-anchor-replay), [state rotation](plans/m5.md#live-dual-root-state-reclamation), and [signature retention](plans/m5.md#signature-retention-and-signer-retirement).
+
 ## Parallel Development and Cross-Component Interfaces
 
 | Track | Earliest Start | Main Joint Acceptance Stages | Key Interfaces |

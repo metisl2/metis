@@ -22,6 +22,7 @@ import (
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testgenesis"
+	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol"
 	chainsnapshot "github.com/metisl2/metis/snapshot"
 	"github.com/metisl2/metis/storage"
@@ -72,9 +73,26 @@ func TestPathHistoryProofAndTransactionIndex(t *testing.T) {
 		t.Fatal("fixture needs an old transaction-bearing execution block")
 	}
 	hashAt := body.Transactions[0].Hash()
-	if _, _, err := path.MaintainTransactionIndex(1); err != nil {
-		t.Fatal(err)
+	fees := captureFeeHistory(t, path, header)
+	fees.assertTxLookup(t, path, true)
+	maintain := func(window, wantTail uint64) {
+		t.Helper()
+		for {
+			changed, more, err := path.MaintainTransactionIndex(window)
+			if err != nil || more && !changed {
+				t.Fatalf("transaction index maintenance made no progress: %v", err)
+			}
+			if !more {
+				break
+			}
+		}
+		if tail := rawdb.ReadTxIndexTail(path.el); tail == nil || *tail != wantTail {
+			t.Fatalf("transaction index did not reach E%d", wantTail)
+		}
 	}
+	maintain(1, path.head.E)
+	fees.assertBlock(t, path)
+	fees.assertTxLookup(t, path, false)
 	if err := path.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -83,18 +101,20 @@ func TestPathHistoryProofAndTransactionIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 	chain := path.ExecutionChain()
+	if tail := rawdb.ReadTxIndexTail(path.el); tail == nil || *tail != path.Head().E {
+		t.Fatal("pruned lookup tail did not survive restart")
+	}
 	if tx, _, _, err := chain.PublishedTransaction(hashAt); err != nil || tx != nil {
 		t.Fatal("pruned hash lookup reappeared on restart", err)
 	}
 	if block := chain.GetBlock(header.Hash(), header.Number.Uint64()); block == nil || block.Transactions()[0].Hash() != hashAt {
 		t.Fatal("index pruning changed the original block")
 	}
-	if _, _, err := path.MaintainTransactionIndex(0); err != nil {
-		t.Fatal(err)
-	}
-	if receipt, err := chain.TransactionReceipt(hashAt); err != nil || receipt == nil {
-		t.Fatal("rebuilding hash indexes did not restore the receipt lookup", err)
-	}
+	fees.assertBlock(t, path)
+	fees.assertTxLookup(t, path, false)
+	maintain(0, path.image.Execution.Number+1)
+	fees.assertBlock(t, path)
+	fees.assertTxLookup(t, path, true)
 
 	key := path.image.FrozenExecution().Origin
 	for _, h := range []*types.Header{path.GetHeaderByNumber(path.image.Execution.Number), header} {
@@ -126,16 +146,32 @@ func TestPathHistoryProofAndTransactionIndex(t *testing.T) {
 }
 
 func TestFinalizedStateRotation(t *testing.T) {
+	const publishedTip = "state-published-tip"
 	run := os.Getenv("METIS_SNAPSHOT_RUN")
 	if run == "" {
 		t.Skip("requires settlement snapshot archive")
 	}
 	img := testgenesis.Approved(t)
-	snapshot, err := jsonfile.Read[chainsnapshot.Snapshot](filepath.Join(run, "snapshot.json"))
+	base, err := jsonfile.Read[chainsnapshot.Base](filepath.Join(run, "snapshot.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	trust, err := jsonfile.Read[chainsnapshot.Trust](filepath.Join(run, "trust.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	work := filepath.Dir(run)
+	tip, err := jsonfile.Read[struct {
+		AcceptedID common.Hash
+		Height     uint64
+	}](filepath.Join(work, "gloas.accepted.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The later Accepted record puts E1 strictly below the new E2 state
+	// boundary. The same registered checkpoint already authenticates both.
+	tipEvidence, err := jsonfile.Read[checkpoint.AcceptedEvidence](filepath.Join(work, "accepted-finality",
+		fmt.Sprintf("%s.%s.evidence.json", tip.AcceptedID, trust.RegisteredID)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +182,11 @@ func TestFinalizedStateRotation(t *testing.T) {
 		}
 		defer func() { _ = n.Close() }()
 		stage := os.Getenv("METIS_ROTATION_CRASH")
-		job, err := n.History().PrepareStateRotation(t.Context(), trust, snapshot.Registration, snapshot.Evidence)
+		if stage == publishedTip {
+			trust.AcceptedID, base.Evidence = tip.AcceptedID, tipEvidence
+			stage = "state-published"
+		}
+		job, err := n.History().PrepareStateRotation(t.Context(), trust, base.Registration, base.Evidence)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -209,22 +249,30 @@ func TestFinalizedStateRotation(t *testing.T) {
 		}
 		t.Fatal("expected exit before cleanup")
 	}
-	archive := filepath.Join(filepath.Dir(run), "history")
-	for _, stage := range []string{"state-prepared", "state-published", "finality-replaced"} {
+	archive := filepath.Join(work, "history")
+	for _, stage := range []string{"state-prepared", "state-published", publishedTip, "finality-replaced"} {
 		t.Run(stage, func(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
 			n := installed(t, dir, img)
-			if err := n.ReplayDirectory(t.Context(), archive, 5, nil); err != nil {
+			if err := n.ReplayDirectory(t.Context(), archive, tip.Height, nil); err != nil {
 				t.Fatal(err)
 			}
 			latest := n.Head()
+			historicalAnchor, err := n.Records().InstalledHeadAt(base.Header.Height)
+			if err != nil || historicalAnchor.E >= latest.E || historicalAnchor.H >= latest.H {
+				t.Fatal("historical checkpoint needs an installed execution suffix", err)
+			}
 			old, err := n.Records().InstalledHeadAt(1)
 			if err != nil {
 				t.Fatal(err)
 			}
 			oldHeader := n.GetHeader(old.ExecutionHash, old.E)
-			oldReceipts := rawdb.ReadReceiptsRLP(n.el, old.ExecutionHash, old.E)
+			fees := captureFeeHistory(t, n, oldHeader)
+			fees.assertTxLookup(t, n, true)
+			if _, err := n.ExecutionChain().StateAt(oldHeader.Root, oldHeader.Number, oldHeader.Time); err != nil {
+				t.Fatal("expected state for the fee-bearing block before rotation", err)
+			}
 			if err := n.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -249,9 +297,16 @@ func TestFinalizedStateRotation(t *testing.T) {
 			if n.Halted() != (stage == "finality-replaced") {
 				t.Fatal("finality conflict did not survive reopening the node")
 			}
-			committed := stage == "state-published"
+			committed := stage == "state-published" || stage == publishedTip
 			anchor := n.StateAnchor()
-			if committed != (anchor.H == snapshot.Header.Height) {
+			wantAnchor := n.Records().GenesisHead()
+			switch stage {
+			case "state-published":
+				wantAnchor = historicalAnchor
+			case publishedTip:
+				wantAnchor = latest
+			}
+			if anchor != wantAnchor {
 				t.Fatalf("selected checkpoint H%d after %s", anchor.H, stage)
 			}
 			_, retired := os.Stat(filepath.Join(dir, "genesis", storage.InitialStateDirectory))
@@ -264,16 +319,23 @@ func TestFinalizedStateRotation(t *testing.T) {
 			if installed, err := n.Records().InstalledHeadAt(old.H); err != nil || installed != old {
 				t.Fatal("lost installed history identity", err)
 			}
-			if n.GetHeader(old.ExecutionHash, old.E).Hash() != oldHeader.Hash() ||
-				!bytes.Equal(oldReceipts, rawdb.ReadReceiptsRLP(n.el, old.ExecutionHash, old.E)) {
-				t.Fatal("state rotation removed original execution history")
-			}
+			fees.assertBlock(t, n)
+			fees.assertTxLookup(t, n, true)
 			if committed && anchor.E > img.Execution.Number {
 				genesis := n.GetHeaderByNumber(img.Execution.Number)
 				_, err := n.ExecutionChain().StateAt(genesis.Root, genesis.Number, genesis.Time)
 				if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("before E %d", anchor.E)) {
 					t.Fatal("expired Ethereum state did not report retained boundary", err)
 				}
+			}
+			_, err = n.ExecutionChain().StateAt(oldHeader.Root, oldHeader.Number, oldHeader.Time)
+			if stage == publishedTip {
+				if old.E >= anchor.E || err == nil || !strings.Contains(err.Error(), fmt.Sprintf("before E %d", anchor.E)) {
+					t.Fatalf("fee-bearing state E%d should be outside coverage starting at E%d: %v", old.E, anchor.E, err)
+				}
+				t.Logf("state rotated to H%d/E%d, preserving fee history at E%d", anchor.H, anchor.E, old.E)
+			} else if err != nil {
+				t.Fatalf("fee-bearing state E%d should remain readable at anchor E%d: %v", old.E, anchor.E, err)
 			}
 		})
 	}

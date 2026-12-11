@@ -22,8 +22,10 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
 	"github.com/ethereum/go-ethereum/rlp"
+	gethrpc "github.com/ethereum/go-ethereum/rpc"
 	"github.com/ethereum/go-ethereum/trie"
 
+	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
@@ -31,9 +33,11 @@ import (
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
+	metisrpc "github.com/metisl2/metis/rpc"
 	rolesigner "github.com/metisl2/metis/signer"
 	"github.com/metisl2/metis/state"
 	"github.com/metisl2/metis/storage"
+	"github.com/metisl2/metis/txpool"
 )
 
 type testClock uint64
@@ -388,7 +392,7 @@ func checkNormalFunds(t *testing.T, n *Node, h uint64) {
 }
 
 // Inspect the durable state before OpenNode gets a chance to finish the WAL.
-func inspectInstall(t *testing.T, img *genesis.Image, dir, stage string, height uint64) ([]byte, protocol.Head) {
+func inspectInstall(t *testing.T, img *genesis.Image, dir, stage string, height uint64, fees *feeHistory) ([]byte, protocol.Head) {
 	t.Helper()
 	cl, err := pebble.New(filepath.Join(dir, "genesis", "cl"), 16, 16, "", true)
 	if err != nil {
@@ -499,11 +503,19 @@ func inspectInstall(t *testing.T, img *genesis.Image, dir, stage string, height 
 		if durable != want {
 			t.Fatalf("%s: durable state %s, want %s", stage, durable, want)
 		}
-		for _, prefix := range []string{"metis/da-price/", "metis/requests/"} {
-			key := append([]byte(prefix), next.ExecutionHash[:]...)
+		for _, key := range [][]byte{archivedDAPriceKey(next.ExecutionHash), append([]byte("metis/requests/"), next.ExecutionHash[:]...)} {
 			if got, err := cl.Has(key); err != nil || got != clReady {
-				t.Fatalf("%s: CL %s present %v: %v", stage, prefix, got, err)
+				t.Fatalf("%s: CL key %q present %v: %v", stage, key, got, err)
 			}
+		}
+		if found, err := cl.Has(storage.VaultFlowKey(next.ExecutionHash)); err != nil || found != clReady {
+			t.Fatalf("%s: vault flow present %v: %v", stage, found, err)
+		}
+		if clReady && fees != nil {
+			if fees.hash != next.ExecutionHash {
+				t.Fatal("inspected a different execution block from the fee baseline")
+			}
+			fees.assertIndexes(t, cl)
 		}
 		for name, present := range map[string]bool{
 			"body":        rawdb.HasBody(el, next.ExecutionHash, next.E),
@@ -550,7 +562,8 @@ func TestInterruptedCommit(t *testing.T) {
 			}
 		}
 		clock := testClock(n.head.Time)
-		data, err := n.Produce(t.Context(), &clock, validator, sequencer, workload(t, n))
+		input := workload(t, n)
+		data, err := n.Produce(t.Context(), &clock, validator, sequencer, input)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -570,6 +583,51 @@ func TestInterruptedCommit(t *testing.T) {
 				}
 			} else if err == nil || err.Error() != "execution block outside published history" || requests != nil || n.GetHeaderByHash(hash) != nil {
 				t.Fatal("unpublished execution visible at " + stage)
+			}
+			switch stage {
+			case "execution", "consensus", "published":
+				txHash := crypto.Keccak256Hash(input.Transactions[0])
+				tx, blockHash, e, _ := rawdb.ReadCanonicalTransaction(n.el, txHash)
+				if tx == nil || blockHash != hash || e != r.Open.Parent.E+1 || !rawdb.HasReceipts(n.el, hash, e) {
+					t.Fatal("hook did not reach the indexed EL transaction and receipts")
+				}
+				view := n.InstalledView()
+				pinned := func() *chainview.View { return view }
+				pool, err := txpool.New(pinned, common.Address{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				server, err := metisrpc.NewServer(pinned, pool, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				client := gethrpc.DialInProc(server)
+				var blockReceipts []*metisrpc.FeeReceipt
+				var txReceipt *metisrpc.FeeReceipt
+				blockErr := client.CallContext(t.Context(), &blockReceipts, "eth_getBlockReceipts", gethrpc.BlockNumberOrHashWithHash(hash, true))
+				txErr := client.CallContext(t.Context(), &txReceipt, "eth_getTransactionReceipt", txHash)
+				client.Close()
+				server.Stop()
+				if err := pool.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if blockErr != nil || txErr != nil {
+					t.Fatalf("%s receipt RPC errors: %v, %v", stage, blockErr, txErr)
+				}
+				header := rawdb.ReadHeader(n.el, hash, e)
+				if header == nil {
+					t.Fatal("hook did not reach the installed EL block")
+				}
+				flows, flowErr := view.VaultFlows(header)
+				if stage == "published" {
+					if len(blockReceipts) != len(input.Transactions) || blockReceipts[0] == nil || blockReceipts[0].TransactionHash != txHash ||
+						txReceipt == nil || txReceipt.TransactionHash != txHash || txReceipt.BlockHash != hash ||
+						txReceipt.DAFee == nil || txReceipt.DAFee.ToInt().Sign() <= 0 || flows == nil || flowErr != nil || flows.DAVault.Fees.Sign() <= 0 {
+						t.Fatalf("published fee history inaccessible: %v", flowErr)
+					}
+				} else if blockReceipts != nil || txReceipt != nil || flows != nil || flowErr == nil || flowErr.Error() != "unpublished execution block" {
+					t.Fatalf("%s exposed unpublished receipt or vault flow", stage)
+				}
 			}
 			os.Exit(crashExit)
 		}
@@ -612,6 +670,8 @@ func TestInterruptedCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantHead := baseline.Head()
+	fees := captureFeeHistory(t, baseline, baseline.CurrentHeader())
+	fees.assertTxLookup(t, baseline, true)
 	// A signed CL record alone cannot publish a partially installed EL.
 	for _, tc := range []struct {
 		name   string
@@ -667,9 +727,11 @@ func TestInterruptedCommit(t *testing.T) {
 			if !errors.As(err, &exit) || exit.ExitCode() != crashExit {
 				t.Fatalf("crash %v: %s", err, output)
 			}
+			installationStage := false
 			switch stage {
 			case "prepare", "trie", "execution", "consensus", "published":
-				raw, head := inspectInstall(t, img, dir, stage, 1)
+				installationStage = true
+				raw, head := inspectInstall(t, img, dir, stage, 1, &fees)
 				if !bytes.Equal(raw, want) || head != wantHead {
 					t.Fatal("different durable result")
 				}
@@ -692,7 +754,17 @@ func TestInterruptedCommit(t *testing.T) {
 					t.Error(err)
 				}
 			}()
-			if n.head.H == 0 {
+			if installationStage {
+				if n.Head() != wantHead {
+					t.Fatal("OpenNode did not restore the installed result before signer recovery")
+				}
+				if pending, err := storage.PendingRecord(n.cl); err != nil || pending != nil {
+					t.Fatal("OpenNode did not clear the WAL before reimport", err)
+				}
+			} else {
+				if n.head.H != 0 {
+					t.Fatal("signing interruption unexpectedly installed a result")
+				}
 				s := validatorSigner(t, filepath.Join(dir, "validator"), 1)
 				defer func() {
 					if err := s.Close(); err != nil {
@@ -763,10 +835,14 @@ func TestInterruptedCommit(t *testing.T) {
 				t.Fatal("wrong common head after recovery")
 			}
 			checkNormalFunds(t, n, 1)
+			fees.assertBlock(t, n)
+			fees.assertTxLookup(t, n, true)
 			if err = n.Import(t.Context(), want); err != nil {
 				t.Fatal(err)
 			}
 			checkNormalFunds(t, n, 1)
+			fees.assertBlock(t, n)
+			fees.assertTxLookup(t, n, true)
 			if pending, err := n.cl.Has([]byte(storage.PendingRecordKey)); err != nil || pending {
 				t.Fatal("WAL not cleared", err)
 			}

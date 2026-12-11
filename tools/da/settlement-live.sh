@@ -69,7 +69,10 @@ if [[ ${1:-} == capacity ]]; then
 
   exit
 fi
-METIS_L1_SOURCES="$PWD/$work/sources.json" METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_MIXED_HISTORY="$PWD/$work/history" go test -count=1 -run '^TestMixedHistory$' ./node
+# The snapshot gate needs user fees on both sides of its authenticated anchor.
+fee_fixture=0
+if [[ ${1:-} == snapshot ]]; then fee_fixture=1; fi
+METIS_MIXED_FEE_FIXTURE="$fee_fixture" METIS_L1_SOURCES="$PWD/$work/sources.json" METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_MIXED_HISTORY="$PWD/$work/history" go test -count=1 -run '^TestMixedHistory$' ./node
 go run ./cmd/metis-node replay signed --network "$work/source" --datadir "$work/producer" --records "$work/history" --through 5 > "$work/head.json"
 bash tools/da/settlement-ranges.sh "$work" "${1:-}"
 case ${1:-} in

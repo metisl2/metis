@@ -145,7 +145,7 @@ func TestInterruptedConsensusOnlyInstall(t *testing.T) {
 				if !errors.As(err, &x) || x.ExitCode() != 73 {
 					t.Fatalf("CL-only crash: %v %s", err, out)
 				}
-				raw, head := inspectInstall(t, img, dir, stage, height)
+				raw, head := inspectInstall(t, img, dir, stage, height, nil)
 				n := openReadOnlyExecution(t, dir, img)
 				defer func() {
 					if err := n.Close(); err != nil {
