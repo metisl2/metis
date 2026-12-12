@@ -36,7 +36,7 @@ func fixtureAddress(file, passwordFile string) (common.Address, error) {
 	key, err := keystore.Load(file, password)
 	if errors.Is(err, os.ErrNotExist) {
 		var scalar [32]byte
-		scalar[len(scalar)-1] = 9 // The funded worker in the bridge development manifest.
+		scalar[len(scalar)-1] = 9 // The funded signer used by the bridge development scenario.
 		key, err = crypto.ToECDSA(scalar[:])
 		if err == nil {
 			err = keystore.Save(file, key, password, keystore.LightKDFParams())

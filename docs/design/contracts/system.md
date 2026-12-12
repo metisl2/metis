@@ -4,7 +4,7 @@
 
 Verify the system caller, request source, and actual fund transfer.
 
-Implementation entry: [contracts/contracts/shared/access](../../../contracts/contracts/shared/access) / [contracts/contracts/l2/requests](../../../contracts/contracts/l2/requests) / [contracts/contracts/l2/system](../../../contracts/contracts/l2/system). Development evidence: [M1 Single-Address Executor Genesis](../../plans/m1.md#single-address-executor-genesis) / [M4 Installed Height System Calls, Source, and Permissions](../../plans/m4.md#installed-system-calls-sources-and-permissions-at-the-height).
+Implementation entry: [contracts/contracts/shared/access](../../../contracts/contracts/shared/access) / [contracts/contracts/l2/requests](../../../contracts/contracts/l2/requests) / [contracts/contracts/l2/system](../../../contracts/contracts/l2/system). Development evidence: [M1 Fee Ledger Ownership at Genesis](../../plans/m1.md#fee-ledger-ownership-at-genesis) / [M4 Installed Height System Calls, Source, and Permissions](../../plans/m4.md#installed-system-calls-sources-and-permissions-at-the-height).
 
 <a id="sc-0"></a>
 ## 0. Specification level, design boundaries, and implementation baseline
@@ -27,7 +27,7 @@ Inherits the levels of Protocol Invariant, Protocol Semantics, Implementation Ba
 | Immutable Deployment | Versioned Proof Verifier, Asset Adapter, Historical L1 CallerFactory, Dynamic GenericCaller, BridgedERC20, NativeTransfer; L2 Fixed Factory based on hard fork and retains historical derived capabilities |
 | Permissions | Independent Ownable two-stage ownership transition; renunciation is prohibited; applicable to local Pauser only for suspension; minimum direct caller authentication; no general writable address Registry |
 | Storage | For cross-chain authentication fields, explicitly define namespaces, slots, and versions; other internal states use a compatible Solidity layout; deployment and historical proof explanations are bound to the actual CodeHash. |
-| Core System | L1Origin Single-portion Ring History, RequestHub Unique Mapping FIFO, DepositEscrow Real Trust and Refund Mechanism, Treasury and Operational Vault Real Balances, Independent DA / Executor Registry |
+| Core System | L1Origin Single-portion Ring History, RequestHub Unique Mapping FIFO, DepositEscrow Real Trust and Refund Mechanism, Treasury and Operational Vault Real Balances, Independent DA Registry and Fee Ledger |
 | L1 Settlement | The same physical contract preserves the official Publication minimum registration and continuous immutable acceptance; EIP-4844 KZG and complete aggregate Proof atomic acceptance; two independent authorization sets for operations |
 | Historical Certifications | EIP-4788 + Solidity bounded SSZ Proof checkpoint registration; separate Accepted Finality Guest/Verifier and persistent AcceptedID cache; proof routing written into core implementation code |
 | Bridge Data | Standard ABI Canonical Envelope; Independent Keccak domain; 32-level Epoch IMT, complete Envelope events, RootIdentity cache, strict Account/Storage MPT, continuous RangeProof (same algorithm with k=1), multi-Root/multi-Range ABI |
@@ -60,7 +60,6 @@ flowchart TD
     H1["L1BridgeHub: send / IMT"] --> ES["L1BridgeEscrow"]
     H1 -->|"Historical MPT + IMT"| D2["L2BridgeDispatcher"]
     O --> D2
-    X["L2ExecutorRegistry"] -->|"Claim owner"| FL
     D2 --> FL["L2FeeLedger"]
     FL --> ETH["L2ETH"]
     D2 --> A2["L2 Adapter / Reserve / Caller"]
@@ -91,7 +90,7 @@ The cross-chain connections in the diagram indicate authentication facts and Pro
 | Security Level | Physical Implementation Rules |
 | --- | --- |
 | P0: Protocol Consensus Trust Boundary | L1Origin, L2RequestHub, L1Settlement, HistoryRegistry, Accepted Finality, and Approved Verifier/Routing. Native Source, Request ordering, Official DA/Acceptance of Proof, and Root/Message Identity rules are activated only according to the checked protocol version. |
-| P1: Funds and Irreversible Consumption | Two Source Bridges, Dispatcher, Escrow/Reserve, Asset Registry/Adapter, Factory, L2ETH/FeeLedger, Applicable LegacyTokenController, DepositEscrow, Treasury, DA/Executor Registry, Two Vaults. Protect all funds and historical claims, paid amounts, identities, and final state |
+| P1: Funds and Irreversible Consumption | Two Source Bridges, Dispatcher, Escrow/Reserve, Asset Registry/Adapter, Factory, L2ETH/FeeLedger, Applicable LegacyTokenController, DepositEscrow, Treasury, DA Registry, Two Vaults. Protect all funds and historical claims, paid amounts, identities, and final state |
 | P2: General non-privileged operation | Auxiliary functions that do not hold funds or alter trust boundaries; ordinary parameter management is limited to defined business domains. When co-located with the core system, it follows the highest level of protection. |
 | P3: Immutable Auxiliary | NativeTransfer, historical GenericCaller, and other immutable/dynamic code; historical identities and derived capabilities can still be verified |
 
@@ -194,11 +193,11 @@ Complete comparison of project identities and versions, not just Number/Root. Th
 
 ### 3.2 L2DARegistry (P1)
 
-Independent `MetisOwnable2Step`, only `owner/pendingOwner`; Genesis is a valid non-zero DA Owner. Zero pending indicates no pending nominations. There is no DAEntityId, ActiveDA, working account, Bond, or historical private claims. The two operating Vaults can be queried directly by their current owner. The DA Owner does not transfer, update L1 DA/Prover authorizations, change Executor claims, nor grants Mint, rate management, or code modification rights. SC01/05, T03/T18D.
+Independent `MetisOwnable2Step`, only `owner/pendingOwner`; Genesis is a valid non-zero DA Owner. Zero pending indicates no pending nominations. There is no DAEntityId, ActiveDA, working account, Bond, or historical private claims. The two operating Vaults can be queried directly by their current owner. The DA Owner does not transfer, update L1 DA/Prover authorizations, claim Fee Ledger service fees, nor grants Mint, rate management, or code modification rights. SC01/05, T03/T18D.
 
-### 3.3 L2ExecutorRegistry (P1)
+### 3.3 L2FeeLedger Ownership (P1)
 
-The registry uses BusinessOwner’s two-step ownership transfer. Only the current Owner may call `setExecutor(address)` to rotate the automated signing account or disable it with the zero address. `executor()` and `ExecutorChanged(previousExecutor,newExecutor)` expose this designation. Any address may submit E→M delivery. The current Owner controls the entire outstanding fee balance. SC05/13/14, T03/T17, V13/V21/V75.
+The Fee Ledger uses BusinessOwner’s two-step ownership transfer. The current Owner controls the outstanding fee balance until the nominee accepts ownership. Any address may submit E→M delivery. SC05/13/14, T03/T17, V13/V21/V75.
 
 ### 3.4 L2Treasury (P1)
 
@@ -214,7 +213,7 @@ Both funding distribution entry points share re-entry protection, and arbitrary 
 
 ### 3.5 L2DAFeeVault / L2BridgeFeeVault (P1)
 
-For the same abstract Vault implementation, there are independent physical addresses and actual balances. No independent Owner Storage exists; the entry point directly queries the fixed `L2DARegistry.owner()`, without relying on the Executor Registry. DAFeeVault belongs to the core DA, while BridgeFeeVault is enabled during the M→E process; no service is provided until it is activated. The DA fee is deducted directly into the pool, and the M→E service fee is transferred from the original transaction to the appropriate account. Both are isolated from the principal amount, FeeLedger, Treasury, and Consensus Custody.
+For the same abstract Vault implementation, there are independent physical addresses and actual balances. No independent Owner Storage exists; the entry point directly queries the fixed `L2DARegistry.owner()`, independently of Fee Ledger ownership. DAFeeVault belongs to the core DA, while BridgeFeeVault is enabled during the M→E process; no service is provided until it is activated. The DA fee is deducted directly into the pool, and the M→E service fee is transferred from the original transaction to the appropriate account. Both are isolated from the principal amount, FeeLedger, Treasury, and Consensus Custody.
 
 ```text
 withdraw(recipient, amountWei):

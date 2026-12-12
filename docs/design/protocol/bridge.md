@@ -37,7 +37,7 @@ sequenceDiagram
     D->>O: Read authenticated snapshot
     D->>D: Verify source / consume once / record actual terminal outcome
     D->>F: Record full ETH Wei Earn in the unified ledger
-    Note over F: Subsequent Registry Owner Claim, atomic debt cancellation and Mint L2ETH
+    Note over F: Subsequent Fee Ledger Owner Claim, atomic debt cancellation and Mint L2ETH
 ```
 
 ### 6.1 Business boundaries, unique messages, and authentic authorization
@@ -152,7 +152,7 @@ L1 Source Log shares a shared Asset/Generic nonce; a common Solidity consumer co
 
 #### 6.5.2 Execution Entry and Authorization
 
-Any address may call `execute`, `executeRange`, or `executeMessages` on the L2 Dispatcher and pay the execution and DA fees. After authenticating the root and message, the Dispatcher checks `outcomes(messageID)` before applying effects. Each newly terminal message earns its source fee once for the unified L2FeeLedger. Only the current Registry Owner may claim those fees as L2ETH. The registered work address controls automatic signing by metis-executor (§5.3).
+Any address may call `execute`, `executeRange`, or `executeMessages` on the L2 Dispatcher and pay the execution and DA fees. After authenticating the root and message, the Dispatcher checks `outcomes(messageID)` before applying effects. Each newly terminal message earns its source fee once for the unified L2FeeLedger. Only the current Fee Ledger Owner may claim those fees as L2ETH. Automated signing uses the local worker configuration (§5.3).
 
 #### 6.5.3 Proof, Bulk, and Transaction Rollbacks
 
@@ -329,7 +329,7 @@ CanonicalMessageBytes refers to the complete specification Envelope bytes (exclu
 
 ```text
 claimETH(recipient, amountWei):
-    require msg.sender == L2ExecutorRegistry.owner()
+    require msg.sender == L2FeeLedger.owner()
     capture recipient, amountWei
     require valid nonzero recipient
     require positive amount within claimableETHWei()
@@ -346,7 +346,7 @@ The fixed METIS Wei service fees and versions for each M→E source message crea
 
 #### 6.8.3 Execution fees, DA fees, adjustment fees and actual transactions
 
-The sender of an E→M execution or Owner claim pays the standard METIS execution + DA; the source ETH fees are not paid on behalf of others or refunded based on gasUsed. M→E sends standard execution/DA along with a fixed fee for successful messages. L1BridgeHub Owner directly modifies the unit prices of E→M Base/Byte/Gas, while L2Outbox Owner directly modifies the fixed Wei fee for M→E; all operate according to the normal EVM invocation order within the activated and legal allowed domain. The FeeVersion of each source instance is monotonically increasing, non-reusable or re-rotated; the initial version and actual fee rates are initialized; each legal configuration change updates the version, and charging, locking assets, and message commitments use the same snapshot (§5.3.3) for the sending entry point. New configurations are sent independently for reading in the same block or same transaction, and the previously sent amounts/versions and responsibilities are not revised; the sending entry strictly matches expectedSourceDomain and expectedFeeVersion, and the exact msg.value; the quote returns the current domain/version and pricing basis; the upgrade of the same source instance cannot reset or reuse FeeVersion, and the new instance is initialized according to the independent source domain, while the old fee version remains interpreted as the original source instance. Through real historical status, standard transactions, and archive verification, there is no mandatory requirement for a separate historical fee mapping. Measurement/algorithm/allowed domain/identity/payment timing changes follow the inspected Profile. The cost of both currencies and exchange rate risk operations are borne, and batch cost calibration is based on real Proof/Caller; it does not guarantee profit per item or repeated coverage of the same DA cost. The actual ETH payer in L1, the DA Owner in L2, and Executor/Owner are independent, not requiring the same economic entity, and do not automatically distribute or reimburse across chains.
+The sender of an E→M execution or Owner claim pays the standard METIS execution + DA; the source ETH fees are not paid on behalf of others or refunded based on gasUsed. M→E sends standard execution/DA along with a fixed fee for successful messages. L1BridgeHub Owner directly modifies the unit prices of E→M Base/Byte/Gas, while L2Outbox Owner directly modifies the fixed Wei fee for M→E; all operate according to the normal EVM invocation order within the activated and legal allowed domain. The FeeVersion of each source instance is monotonically increasing, non-reusable or re-rotated; the initial version and actual fee rates are initialized; each legal configuration change updates the version, and charging, locking assets, and message commitments use the same snapshot (§5.3.3) for the sending entry point. New configurations are sent independently for reading in the same block or same transaction, and the previously sent amounts/versions and responsibilities are not revised; the sending entry strictly matches expectedSourceDomain and expectedFeeVersion, and the exact msg.value; the quote returns the current domain/version and pricing basis; the upgrade of the same source instance cannot reset or reuse FeeVersion, and the new instance is initialized according to the independent source domain, while the old fee version remains interpreted as the original source instance. Through real historical status, standard transactions, and archive verification, there is no mandatory requirement for a separate historical fee mapping. Measurement/algorithm/allowed domain/identity/payment timing changes follow the inspected Profile. The cost of both currencies and exchange rate risk operations are borne, and batch cost calibration is based on real Proof/Caller; it does not guarantee profit per item or repeated coverage of the same DA cost. The actual ETH payer in L1, the DA Owner, the E→M sender and the Fee Ledger Owner can be independent parties. Each pays or claims under the rules of the respective entry point.
 
 #### 6.8.4 Unearned Revenue and Liability Preservation
 
@@ -354,7 +354,7 @@ Temporary suspension/timeouts/Executor non-execution or permanent disconnection 
 
 #### 6.8.5 Public Enforcement and Charges in Other Directions
 
-Either destination accepts public delivery. Submitters pay the destination transaction fees. E→M earnings accrue to the Executor ledger and the Registry Owner controls claims. M→E service fees fund the independent operating vault.
+Either destination accepts public delivery. Submitters pay the destination transaction fees. E→M earnings accrue to the Fee Ledger and the Fee Ledger Owner controls claims. M→E service fees fund the independent operating vault.
 
 ### 6.9 Business Suspension, Governance, and Post-Upgrade Debt
 
@@ -466,7 +466,7 @@ Auxiliary positions are derived uniquely from (d,s,k), in ascending order of bot
 
 #### 6.11.4 Acceptance Scope
 
-k=1/0, Alignment/Non-alignment, Left/Right boundaries, First/last leaf, Auxiliary nodes fully consumed, Count overflow, Tampering/Rearrangement/Repetition, Across Epoch, Misanchored/Historical code, Recovery after eviction, Real regular transaction Gas/DA/Receipt, Executor/Owner rotation, Full-fee Earn/Claim/Mint, Public M→E and real Ethereum Finality, Caller isolation and layer-by-layer Gas, Real target failure state and outer rollback, Actual asset reserve/regular refund/Permanent payment are mutually exclusive. For detailed acceptance cases, see Appendix D (§10.6 is the classification index). Actual proof/Gas cost, not textual estimates, determines the resource limit.
+k=1/0, Alignment/Non-alignment, Left/Right boundaries, First/last leaf, Auxiliary nodes fully consumed, Count overflow, Tampering/Rearrangement/Repetition, Across Epoch, Misanchored/Historical code, Recovery after eviction, Real regular transaction Gas/DA/Receipt, local worker rotation, Fee Ledger ownership handover and full-fee Earn/Claim/Mint, Public M→E and real Ethereum Finality, Caller isolation and layer-by-layer Gas, Real target failure state and outer rollback, Actual asset reserve/regular refund/Permanent payment are mutually exclusive. For detailed acceptance cases, see Appendix D (§10.6 is the classification index). Actual proof/Gas cost, not textual estimates, determines the resource limit.
 
 ### 6.12 Executor Independent Service and Cross-chain Proof Data
 

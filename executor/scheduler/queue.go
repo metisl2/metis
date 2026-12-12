@@ -33,7 +33,7 @@ func OpenQueue(path string, account txmanager.Domain) (*Queue, error) {
 	if account.ChainID == nil || account.ChainID.Sign() <= 0 || account.Genesis == (common.Hash{}) || account.Sender == (common.Address{}) {
 		return nil, errors.New("missing working-account domain for scheduling ledger")
 	}
-	// Preserve old signed liabilities when the active operator changes.
+	// Preserve old signed liabilities when spending permission changes.
 	dir := filepath.Join(path, account.Genesis.Hex(), account.ChainID.String(), account.Sender.Hex())
 	db, err := pebble.Open(dir, &pebble.Options{})
 	if err != nil {

@@ -27,7 +27,6 @@ import (
 	"github.com/metisl2/metis/executor/scheduler"
 	"github.com/metisl2/metis/executor/signer"
 	"github.com/metisl2/metis/executor/txmanager"
-	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/protocol/bridge"
@@ -38,7 +37,6 @@ import (
 var (
 	outcomesSelector       = abimethod.Selector("outcomes(bytes32)")
 	originIdentitySelector = abimethod.Selector("identity((uint64,uint64,bytes32,bytes32,bytes32,bytes32))")
-	executorSelector       = abimethod.Selector("executor()")
 	deliveryPausedSelector = abimethod.Selector("deliveryPaused()")
 )
 
@@ -233,13 +231,6 @@ func (w *worker) deployment(ctx context.Context, block common.Hash) error {
 	}
 	if len(code) == 0 || crypto.Keccak256Hash(code) != w.cfg.DispatcherCodeHash {
 		return errors.New("unexpected L2 dispatcher deployment")
-	}
-	op, err := w.readWord(ctx, genesis.ExecutorRegistryAddress(), executorSelector, nil, block)
-	if err != nil {
-		return err
-	}
-	if op != common.BytesToHash(w.cfg.Domain.Sender.Bytes()) {
-		return errors.New("working account is not the active operator")
 	}
 	return nil
 }

@@ -77,6 +77,9 @@ func TestFreshGenesis(t *testing.T) {
 		i := approvedFixture(t)
 		got, _ := json.Marshal(i.Records)
 		want, _ := json.Marshal(vector)
+		if _, allocated := i.Execution.Alloc[common.HexToAddress("0x4200000000000000000000000000000000001106")]; allocated {
+			t.Fatal("retired predeploy address remains allocated")
+		}
 		if i.Commitments != expected || !bytes.Equal(got, want) {
 			t.Fatal("published genesis commitments or records differ")
 		}
@@ -166,9 +169,6 @@ func TestRewardPoolBoundaries(t *testing.T) {
 		}
 	}
 }
-func TestGenesisWithoutAuthorizedExecutor(t *testing.T) {
-	image(t, writeManifest(t, func(m *Manifest) { m.Operator = common.Address{} }))
-}
 
 // Each role proof binds the network, index, owner and beneficiary.
 func signFixtureRole(t *testing.T, instance common.Hash, index uint64, owner common.Address, role *Role) {
@@ -224,7 +224,7 @@ func TestRejectGenesisInputs(t *testing.T) {
 			m.Sequencers[1].Key = m.Sequencers[0].Key
 			signFixtureRole(t, m.Instance, 2, m.Sequencers[1].Owner, &m.Sequencers[1].Role)
 		}},
-		{"missing executor owner", "missing genesis role", func(m *Manifest) { m.ExecutorOwner = common.Address{} }},
+		{"missing fee ledger owner", "missing genesis role", func(m *Manifest) { m.FeeLedgerOwner = common.Address{} }},
 		{"double counted bond", "native supply mismatch", func(m *Manifest) { m.SupplyGwei += m.Sequencers[0].BondGwei }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -241,7 +241,7 @@ func TestRejectDatabaseMismatch(t *testing.T) {
 	if err := i.Install(dir); err != nil {
 		t.Fatal(err)
 	}
-	foreign := image(t, writeManifest(t, func(m *Manifest) { m.DAOwner = m.Operator }))
+	foreign := image(t, writeManifest(t, func(m *Manifest) { m.DAOwner = m.FeeLedgerOwner }))
 	other := t.TempDir()
 	if err := foreign.Install(other); err != nil {
 		t.Fatal(err)
@@ -313,7 +313,11 @@ func TestRejectInvalidCommittedPredeploy(t *testing.T) {
 	}{
 		{"wrong DA owner", fmt.Sprintf("predeploy %s owner() differs", systemAddresses.L2DARegistry), func(i *Image) {
 			acc := i.Execution.Alloc[systemAddresses.L2DARegistry]
-			acc.Storage[common.Hash{}] = common.BytesToHash(i.manifest.Operator[:])
+			acc.Storage[common.Hash{}] = common.BytesToHash(i.manifest.FeeLedgerOwner[:])
+		}},
+		{"wrong fee ledger owner", fmt.Sprintf("predeploy %s owner() differs", systemAddresses.L2FeeLedger), func(i *Image) {
+			acc := i.Execution.Alloc[systemAddresses.L2FeeLedger]
+			acc.Storage[common.Hash{}] = common.BytesToHash(i.manifest.DAOwner[:])
 		}},
 		{"wrong L1Origin", fmt.Sprintf("predeploy %s latest() differs", systemAddresses.L1Origin), func(i *Image) {
 			acc := i.Execution.Alloc[systemAddresses.L1Origin]

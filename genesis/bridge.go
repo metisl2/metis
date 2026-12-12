@@ -69,7 +69,6 @@ func (b GenericBridge) deployments(m Manifest, o origin) []deployment {
 		registry,
 		{"L2BridgeETH", a.L2ETH, nil},
 		{"L2NativeReserve", a.L2NativeReserve, nil},
-		{"L2FeeLedger", a.L2FeeLedger, nil},
 		{"L2BridgeFeeVault", a.L2BridgeFeeVault, nil},
 		{"GenericCallerFactory", a.L2CallerFactory, []any{a.L2BridgeDispatcher}},
 		{dispatcher, a.L2BridgeDispatcher, []any{b.Owner, b.domain(m, o, bridge.EthereumToMetis), m.ExecutionGenesisHeight, route, b.Hub, b.EpochCapacity, b.L1Transition}},

@@ -3,10 +3,8 @@ pragma solidity 0.8.39;
 import {Test} from "forge-std/Test.sol";
 import {L2FeeLedger} from "../contracts/l2/bridge/L2FeeLedger.sol";
 import {L2BridgeETH} from "../contracts/l2/bridge/L2BridgeETH.sol";
-import {L2ExecutorRegistry} from "../contracts/l2/roles/L2ExecutorRegistry.sol";
 import {
     L2_FEE_LEDGER,
-    L2_EXECUTOR_REGISTRY,
     L2_BRIDGE_DISPATCHER,
     L2_ETH,
     L2_OUTBOX,
@@ -18,14 +16,11 @@ import {Unauthorized} from "../contracts/l2/system/SystemAccess.sol";
 /// @dev Checks shared service fees, ownership rotation and failed-mint rollback.
 contract GenericFeesTest is Test {
     function testClaimAfterRotationAndMintRollback() external {
-        address owner = makeAddr("registry owner");
+        address owner = makeAddr("fee ledger owner");
         address next = makeAddr("successor");
-        deployCodeTo(
-            "L2ExecutorRegistry.sol:L2ExecutorRegistry", abi.encode(owner, makeAddr("operator")), L2_EXECUTOR_REGISTRY
-        );
-        deployCodeTo("L2FeeLedger.sol:L2FeeLedger", L2_FEE_LEDGER);
+        deployCodeTo("L2FeeLedger.sol:L2FeeLedger", abi.encode(owner), L2_FEE_LEDGER);
         L2FeeLedger ledger = L2FeeLedger(L2_FEE_LEDGER);
-        L2ExecutorRegistry registry = L2ExecutorRegistry(L2_EXECUTOR_REGISTRY);
+        vm.prank(owner);
         vm.expectRevert(L2FeeLedger.InvalidAccrual.selector);
         ledger.accrueExecutorFee(73);
         vm.prank(L2_BRIDGE_DISPATCHER);
@@ -40,26 +35,23 @@ contract GenericFeesTest is Test {
         vm.prank(L2_BRIDGE_DISPATCHER);
         vm.expectRevert(Unauthorized.selector);
         eth.mintL1BridgeFee(owner, 1);
-        vm.prank(owner);
-        registry.setExecutor(next);
         vm.prank(next);
         vm.expectRevert(L2FeeLedger.InvalidClaim.selector);
         ledger.claimAllETH(next);
         vm.prank(owner);
         ledger.claimETH(owner, 19);
         vm.prank(owner);
-        registry.transferOwnership(next);
+        ledger.transferOwnership(next);
+        assertEq(ledger.owner(), owner);
+        assertEq(ledger.pendingOwner(), next);
         vm.prank(next);
         vm.expectRevert(L2FeeLedger.InvalidClaim.selector);
         ledger.claimAllETH(next);
         vm.prank(next);
-        registry.acceptOwnership();
-        assertEq(registry.executor(), next);
-        vm.prank(owner);
-        vm.expectRevert();
-        registry.setExecutor(owner);
-        vm.prank(next);
-        registry.setExecutor(address(0));
+        ledger.acceptOwnership();
+        assertEq(ledger.owner(), next);
+        assertEq(ledger.pendingOwner(), address(0));
+        assertEq(ledger.claimableETHWei(), 54);
         vm.prank(owner);
         vm.expectRevert(L2FeeLedger.InvalidClaim.selector);
         ledger.claimAllETH(owner);

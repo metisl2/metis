@@ -67,7 +67,7 @@ type Backend interface {
 	SignTx(context.Context, *types.Transaction, types.Signer) (*types.Transaction, error)
 }
 
-// Authorize rechecks active operator rights, destination/selector, frozen
+// Authorize rechecks spending permission, destination/selector, frozen
 // message membership, limits and balance before each signature and broadcast.
 type Authorize func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error)
 

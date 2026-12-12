@@ -4,7 +4,6 @@ pragma solidity 0.8.39;
 import {Bytes} from "@openzeppelin/contracts/utils/Bytes.sol";
 import {BridgeCodec} from "../contracts/shared/bridge/BridgeCodec.sol";
 import {Test} from "forge-std/Test.sol";
-import {L2ExecutorRegistry} from "../contracts/l2/roles/L2ExecutorRegistry.sol";
 import {L1Origin} from "../contracts/l2/origin/L1Origin.sol";
 import {L2BridgeDispatcher} from "../contracts/l2/bridge/L2BridgeDispatcher.sol";
 import {L2FeeLedger} from "../contracts/l2/bridge/L2FeeLedger.sol";
@@ -14,23 +13,16 @@ import {GenericDelivery} from "../contracts/shared/bridge/GenericDelivery.sol";
 import {
     L2_BRIDGE_DISPATCHER,
     L2_CALLER_FACTORY,
-    L2_EXECUTOR_REGISTRY,
     L2_FEE_LEDGER,
     L2_ETH,
     L1_ORIGIN,
     SYSTEM_CALLER
 } from "../contracts/l2/system/SystemAddresses.sol";
 
-/// @dev Generic target with authority to rotate the registry work address during delivery.
-contract RotatingTarget {
-    address private immutable successor;
-
-    constructor(address newExecutor) {
-        successor = newExecutor;
-    }
-
+/// @dev A nominated fee ledger owner accepts ownership in the delivery callback.
+contract AcceptingTarget {
     fallback() external {
-        L2ExecutorRegistry(L2_EXECUTOR_REGISTRY).setExecutor(successor);
+        L2FeeLedger(L2_FEE_LEDGER).acceptOwnership();
     }
 }
 
@@ -40,10 +32,7 @@ contract BridgeRootCacheTest is Test {
     L2BridgeDispatcher private constant dispatcher = L2BridgeDispatcher(L2_BRIDGE_DISPATCHER);
     L2FeeLedger private constant ledger = L2FeeLedger(L2_FEE_LEDGER);
 
-    function install(string memory v, address registryOwner, address executor)
-        private
-        returns (L1Origin.Origin memory latest)
-    {
+    function install(string memory v, address ledgerOwner) private returns (L1Origin.Origin memory latest) {
         vm.chainId(vm.parseJsonUint(v, ".chainId"));
         address owner = vm.parseJsonAddress(v, ".owner");
         bytes memory start = vm.parseJsonBytes(v, ".initial");
@@ -52,10 +41,7 @@ contract BridgeRootCacheTest is Test {
             "L2BridgeDispatcher.sol:L2BridgeDispatcher", vm.parseJsonBytes(v, ".deployment"), L2_BRIDGE_DISPATCHER
         );
         deployCodeTo("GenericCallerFactory.sol:GenericCallerFactory", abi.encode(dispatcher), L2_CALLER_FACTORY);
-        deployCodeTo(
-            "L2ExecutorRegistry.sol:L2ExecutorRegistry", abi.encode(registryOwner, executor), L2_EXECUTOR_REGISTRY
-        );
-        deployCodeTo("L2FeeLedger.sol:L2FeeLedger", L2_FEE_LEDGER);
+        deployCodeTo("L2FeeLedger.sol:L2FeeLedger", abi.encode(ledgerOwner), L2_FEE_LEDGER);
         deployCodeTo("L2BridgeETH.sol:L2BridgeETH", L2_ETH);
         vm.prank(owner);
         invoke(vm.parseJsonBytes(v, ".enable"));
@@ -67,7 +53,7 @@ contract BridgeRootCacheTest is Test {
     function testWaitingRootSurvivesOriginEviction() external {
         string memory v = vm.readFile("../spec/testvectors/bridge/cache.json");
         address owner = vm.parseJsonAddress(v, ".owner");
-        L1Origin.Origin memory latest = install(v, owner, makeAddr("registered worker"));
+        L1Origin.Origin memory latest = install(v, owner);
         bytes32 referenceID = origins.identity(latest);
         bytes memory delivery = vm.parseJsonBytes(v, ".execute");
         uint256 beforeCache = vm.snapshotState();
@@ -96,7 +82,7 @@ contract BridgeRootCacheTest is Test {
         assertEq(ledger.totalEarnedETHWei(), fee);
     }
 
-    function testPublicDeliveryAcrossWorkerRotation() external {
+    function testPublicDeliveryAcrossFeeLedgerHandover() external {
         string memory v = vm.readFile("../spec/testvectors/bridge/cache.json");
         bytes memory delivery = vm.parseJsonBytes(v, ".execute");
         (
@@ -109,22 +95,14 @@ contract BridgeRootCacheTest is Test {
         );
         BridgeCodec.Envelope memory message = abi.decode(envelope, (BridgeCodec.Envelope));
         BridgeCodec.GenericCall memory action = abi.decode(message.payload, (BridgeCodec.GenericCall));
-        address owner = action.target;
-        address worker = makeAddr("worker");
-        address successor = makeAddr("new worker");
-        install(v, owner, address(0));
-        // Keep the fixture's real origin and storage openings. Only the Generic target call rotates the work address.
-        vm.mockFunction(action.target, address(new RotatingTarget(successor)), action.data);
-        L2ExecutorRegistry roles = L2ExecutorRegistry(L2_EXECUTOR_REGISTRY);
+        address successor = action.target;
+        address owner = makeAddr("fee ledger owner");
+        address sender = makeAddr("public submitter");
+        install(v, owner);
+        // Keep the fixture's real origin and storage openings. Only replace the target callback.
+        vm.mockFunction(successor, address(new AcceptingTarget()), action.data);
         vm.prank(owner);
-        roles.setExecutor(worker);
-        vm.prank(worker);
-        vm.expectRevert();
-        roles.setExecutor(worker);
-        vm.expectEmit(true, true, false, false, L2_EXECUTOR_REGISTRY);
-        emit L2ExecutorRegistry.ExecutorChanged(worker, address(0));
-        vm.prank(owner);
-        roles.setExecutor(address(0));
+        ledger.transferOwnership(successor);
         GenericDelivery.ExecutionBatch memory batch;
         batch.roots = new GenericDelivery.RootInput[](1);
         batch.roots[0] = GenericDelivery.RootInput(root, abi.encode(proof));
@@ -136,16 +114,16 @@ contract BridgeRootCacheTest is Test {
         assertEq(uint8(dispatcher.outcomes(id)), uint8(Outcome.None));
         // First delivery of the same proof through the range and batch entries in independent states.
         uint256 beforeDelivery = vm.snapshotState();
-        vm.prank(worker);
+        vm.prank(sender);
         dispatcher.executeRange(root, proof, envelopes, aux);
         assertEq(uint8(dispatcher.outcomes(id)), uint8(Outcome.Succeeded));
         assertEq(ledger.totalEarnedETHWei(), message.sourceFee.amountWei);
         assertTrue(vm.revertToState(beforeDelivery));
 
-        // A former worker submits while the registered address is zero. Its callback registers the successor.
-        vm.prank(worker);
+        // A public sender delivers the batch while the callback completes the Fee Ledger handover.
+        vm.prank(sender);
         dispatcher.executeMessages(batch);
-        assertEq(roles.executor(), successor);
+        assertEq(ledger.owner(), successor);
         assertEq(uint8(dispatcher.outcomes(id)), uint8(Outcome.Succeeded));
         assertEq(ledger.totalEarnedETHWei(), message.sourceFee.amountWei);
 
@@ -153,7 +131,7 @@ contract BridgeRootCacheTest is Test {
         vm.prank(successor);
         dispatcher.execute(root, proof, envelope, aux);
         dispatcher.executeRange(root, proof, envelopes, aux);
-        vm.prank(worker);
+        vm.prank(sender);
         dispatcher.executeMessages(batch);
         assertEq(vm.getRecordedLogs().length, 0);
         assertEq(ledger.totalEarnedETHWei(), message.sourceFee.amountWei);
@@ -161,11 +139,14 @@ contract BridgeRootCacheTest is Test {
         vm.expectRevert(EpochIMT.InvalidRange.selector);
         dispatcher.execute(root, proof, envelope, aux);
 
-        vm.prank(worker);
+        vm.prank(sender);
         vm.expectRevert(L2FeeLedger.InvalidClaim.selector);
-        ledger.claimAllETH(worker);
+        ledger.claimAllETH(sender);
         vm.prank(owner);
+        vm.expectRevert(L2FeeLedger.InvalidClaim.selector);
         ledger.claimAllETH(owner);
+        vm.prank(successor);
+        ledger.claimAllETH(successor);
         assertEq(ledger.totalClaimedETHWei(), message.sourceFee.amountWei);
     }
 

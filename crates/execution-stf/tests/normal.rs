@@ -33,7 +33,7 @@ fn encode_raw_list(items: &[&[u8]]) -> Vec<u8> {
 #[test]
 fn signed_normals() -> Result<()> {
     for (sample, height, public) in [
-        ("wallet-interval", 4, "normal-public.json"),
+        ("wallet-interval", 9, "normal-public.json"),
         ("full-block-interval", 4, "public.json"),
         ("state-block-interval", 4, "public.json"),
     ] {

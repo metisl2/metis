@@ -7,7 +7,6 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"testing"
 
@@ -124,33 +123,6 @@ func TestArchivedBatchGasRollback(t *testing.T) {
 	if err != nil || len(good.Receipts) != 1 || good.Receipts[0].Status != types.ReceiptStatusSuccessful || good.Receipts[0].GasUsed != original[0].Receipt.GasUsed {
 		t.Fatal("positive control differs from signed receipt", err)
 	}
-	ownerKey, err := crypto.ToECDSA(common.LeftPadBytes([]byte{8}, 32))
-	if err != nil {
-		t.Fatal(err)
-	}
-	registry := genesis.ExecutorRegistryAddress()
-	revoke, err := types.SignNewTx(ownerKey, types.LatestSignerForChainID(tx.ChainId()), &types.DynamicFeeTx{
-		ChainID: tx.ChainId(), Nonce: before.GetNonce(crypto.PubkeyToAddress(ownerKey.PublicKey)),
-		GasTipCap: tx.GasTipCap(), GasFeeCap: tx.GasFeeCap(), Gas: 100000, To: &registry,
-		Data: append(crypto.Keccak256([]byte("setExecutor(address)"))[:4], make([]byte, 32)...),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	revocation, err := revoke.MarshalBinary()
-	if err != nil {
-		t.Fatal(err)
-	}
-	revoked, err := execute([][]byte{revocation, input.Transactions[0]})
-	if err != nil || len(revoked.Receipts) != 2 || revoked.Receipts[0].Status != 1 || revoked.Receipts[1].Status != 1 || len(revoked.Receipts[1].Logs) != len(good.Receipts[0].Logs) {
-		t.Fatal("signed public delivery must still execute after worker revocation", err)
-	}
-	for i, log := range revoked.Receipts[1].Logs {
-		want := good.Receipts[0].Logs[i]
-		if log.Address != want.Address || !slices.Equal(log.Topics, want.Topics) || !bytes.Equal(log.Data, want.Data) {
-			t.Fatal("worker revocation changed delivery effects", i)
-		}
-	}
 	// Search near the success boundary so that the outer revert happens after actual effects.
 	lo, hi := uint64(0), tx.Gas()
 	for hi-lo > 1 {
@@ -192,12 +164,13 @@ func TestArchivedBatchGasRollback(t *testing.T) {
 	if err != nil || tx.To() == nil || *tx.To() != config.Dispatcher {
 		t.Fatal("wrong dispatcher", err)
 	}
-	artifact, err := jsonfile.Read[struct {
+	type contractArtifact struct {
 		ABI           json.RawMessage
 		StorageLayout struct {
 			Storage []struct{ Label, Slot string }
 		}
-	}](filepath.Join(artifacts, "L2BridgeDispatcher.sol", "L2BridgeDispatcher.json"))
+	}
+	artifact, err := jsonfile.Read[contractArtifact](filepath.Join(artifacts, "L2BridgeDispatcher.sol", "L2BridgeDispatcher.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,12 +236,29 @@ func TestArchivedBatchGasRollback(t *testing.T) {
 	if len(messageIDs) < 3 {
 		t.Fatal("expected at least three distinct source messages")
 	}
-	// FeeLedger stores cumulative earned and claimed in slots zero and one.
-	for slot, delta := range map[common.Hash]*big.Int{{}: earned, common.BigToHash(big.NewInt(1)): new(big.Int)} {
+	ledger, err := jsonfile.Read[contractArtifact](filepath.Join(artifacts, "L2FeeLedger.sol", "L2FeeLedger.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deltas := map[string]*big.Int{"totalEarnedETHWei": earned, "totalClaimedETHWei": new(big.Int)}
+	for _, field := range ledger.StorageLayout.Storage {
+		delta, ok := deltas[field.Label]
+		if !ok {
+			continue
+		}
+		index, ok := new(big.Int).SetString(field.Slot, 10)
+		if !ok {
+			t.Fatal("invalid fee ledger slot", field.Label, field.Slot)
+		}
+		slot := common.BigToHash(index)
 		prior := before.GetState(config.FeeLedger, slot)
 		if prior != bad.State.GetState(config.FeeLedger, slot) || new(big.Int).Sub(good.State.GetState(config.FeeLedger, slot).Big(), prior.Big()).Cmp(delta) != 0 {
-			t.Fatal("fee ledger totals differ from committed outcomes", slot)
+			t.Fatal("fee ledger totals differ from committed outcomes", field.Label, slot)
 		}
+		delete(deltas, field.Label)
+	}
+	if len(deltas) != 0 {
+		t.Fatal("missing fee ledger counters in storage layout", deltas)
 	}
 	fee := original[0].DAFee
 	if fee.Sign() <= 0 || signed == input.Coinbase {

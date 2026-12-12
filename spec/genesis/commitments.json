@@ -1,6 +1,6 @@
 {
   "ConsensusStateRoot": "0xa2883cdd8e20440bbc10118498e977683bfaa1513d207211f7f036efe1b62e37",
-  "ExecutionStateRoot": "0x8417bc527482eeb3f7281213e3327713584e59c96154c2bb6757b181a2f314a6",
-  "GenesisBlockID": "0x62d74dc9273515289433402d58824cdf32618a08a1789807814fdd0e89fa73ba",
-  "ExecutionBlockHash": "0x78b41d53a9ac8e36a88ab1a374f8f379584ab70a5908688f8e8edb9a2896c546"
+  "ExecutionStateRoot": "0x0161b5c2f0c9facbb179c70a94e916f97fc1589c16e92bb05db1a314d96c21f1",
+  "GenesisBlockID": "0x5ab66d354ce6afcffd8c6ada5ec64160f355090aaee07935bef122d39d788f31",
+  "ExecutionBlockHash": "0x6a67165b7910586af573d6b93fa10a77be75e4a724087ccadfd74debdbd9bf1e"
 }

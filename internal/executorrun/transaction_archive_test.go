@@ -186,9 +186,6 @@ func TestSignedBridgeArchive(t *testing.T) {
 	if err := keystore.Save(keyFile, senderKey, []byte("archive-test"), keystore.LightKDFParams()); err != nil {
 		t.Fatal(err)
 	}
-	if manifest.Operator != sender {
-		t.Fatal("archive operator changed")
-	}
 	passfile := filepath.Join(t.TempDir(), "password")
 	if err = os.WriteFile(passfile, []byte("archive-test"), 0600); err != nil {
 		t.Fatal(err)
@@ -421,12 +418,6 @@ func TestSignedBridgeArchive(t *testing.T) {
 		t.Fatal("reserved or signed with insufficient resources or a stale origin", err)
 	}
 	_ = observer.Close()
-	unauthorized := cfg
-	unauthorized.Journal = t.TempDir()
-	unauthorized.Domain.Sender = common.HexToAddress("0x4567")
-	if err = RunTransactions(ctx, io.Discard, io.Discard, write("inactive.json", unauthorized), write("active.json", p), nil, false, false); err == nil || !strings.Contains(err.Error(), "not the active operator") {
-		t.Fatal("wrong rejection for an inactive working account", err)
-	}
 	key, err := signing.OpenKeystore(keyFile, passfile, sender)
 	if err != nil {
 		t.Fatal(err)

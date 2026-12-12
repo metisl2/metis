@@ -6,7 +6,7 @@ import {L1Origin} from "../contracts/l2/origin/L1Origin.sol";
 import {SYSTEM_CALLER, L2_DA_REGISTRY} from "../contracts/l2/system/SystemAddresses.sol";
 import {Unauthorized} from "../contracts/l2/system/SystemAccess.sol";
 import {L2DARegistry} from "../contracts/l2/roles/L2DARegistry.sol";
-import {L2ExecutorRegistry} from "../contracts/l2/roles/L2ExecutorRegistry.sol";
+import {L2FeeLedger} from "../contracts/l2/bridge/L2FeeLedger.sol";
 import {L2ETH} from "../contracts/l2/assets/L2ETH.sol";
 import {L2DAFeeVault} from "../contracts/l2/assets/L2DAFeeVault.sol";
 
@@ -50,12 +50,11 @@ contract GenesisTest is Test {
 
     function testDAWithdrawalFollowsOwnerAcceptance() external {
         address next = makeAddr("da owner");
-        address worker = makeAddr("executor operator");
+        address feeOwner = makeAddr("fee ledger owner");
         deployCodeTo("L2DARegistry.sol:L2DARegistry", abi.encode(address(this)), L2_DA_REGISTRY);
-        L2ExecutorRegistry executors = new L2ExecutorRegistry(address(this), worker);
+        L2FeeLedger ledger = new L2FeeLedger(feeOwner);
         L2DAFeeVault vault = new L2DAFeeVault();
         vm.deal(address(vault), 2 ether);
-        assertEq(executors.executor(), worker);
         L2DARegistry(L2_DA_REGISTRY).transferOwnership(next);
         vm.prank(next);
         vm.expectRevert();
@@ -66,15 +65,16 @@ contract GenesisTest is Test {
         L2DARegistry(L2_DA_REGISTRY).acceptOwnership();
         vm.expectRevert();
         vault.withdraw(payable(next), 1 ether);
-        vm.startPrank(worker);
+        vm.startPrank(feeOwner);
         vm.expectRevert();
         vault.withdraw(payable(next), 1 ether);
         vm.expectRevert();
-        vault.withdraw(payable(worker), 1 ether);
+        vault.withdraw(payable(feeOwner), 1 ether);
         vm.stopPrank();
         vm.prank(next);
         vault.withdraw(payable(next), 1 ether);
         assertEq(next.balance, 2 ether);
         assertEq(vault.availableBalance(), 0);
+        assertEq(ledger.owner(), feeOwner);
     }
 }

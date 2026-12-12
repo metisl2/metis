@@ -20,7 +20,6 @@ import (
 var (
 	ownerMethod        = abimethod.New("owner()")
 	pendingOwnerMethod = abimethod.New("pendingOwner()")
-	executorMethod     = abimethod.New("executor()")
 	allocatedMethod    = abimethod.New("allocated()")
 	exportedMethod     = abimethod.New("exported()")
 	latestOriginMethod = abimethod.New("latest()")
@@ -116,36 +115,6 @@ func registryWord(ctx context.Context, chain execution.Chain, h *types.Header, d
 		return common.Hash{}, errors.New("invalid registry result for " + method.Signature)
 	}
 	return common.BytesToHash(value), nil
-}
-
-type Executor struct {
-	BlockHash                               common.Hash
-	Registry, Owner, PendingOwner, Executor common.Address
-}
-
-// GetExecutor reads the executor authorization at one installed execution block.
-func (a *nativeAPI) GetExecutor(ctx context.Context, ref *gethrpc.BlockNumberOrHash) (*Executor, error) {
-	view, closeView := a.openState()
-	defer closeView()
-	chain := view.ExecutionChain()
-	h, db, err := rpcState(chain, blockOrLatest(ref))
-	if err != nil {
-		return nil, err
-	}
-	result := Executor{BlockHash: h.Hash(), Registry: genesis.ExecutorRegistryAddress()}
-	for _, field := range []struct {
-		method abimethod.Method
-		dst    *common.Address
-	}{
-		{ownerMethod, &result.Owner}, {pendingOwnerMethod, &result.PendingOwner}, {executorMethod, &result.Executor},
-	} {
-		word, err := registryWord(ctx, chain, h, db, result.Registry, field.method)
-		if err != nil {
-			return nil, err
-		}
-		*field.dst = common.BytesToAddress(word[:])
-	}
-	return &result, nil
 }
 
 // RequestQueue binds the Hub's execution cursors to the native consumption height.

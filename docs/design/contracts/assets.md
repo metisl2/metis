@@ -220,9 +220,12 @@ E→M: The actual full fee enters the protected ETH-backed funds in L1BridgeEscr
 
 ### 15.2 L2FeeLedger (P1)
 
-Independent ETH Wei debt ledger; does not hold actual ETH or METIS rights, and does not inherit Ownable. Manages the unclaimed balance and audited cumulative amount maintained by a single operating entity.
+The Fee Ledger tracks source ETH fees in wei and uses `BusinessOwner` for two-step ownership transfer. The current Owner controls claims. The ledger settles claims in L2ETH through the dedicated mint entry.
 
 ```solidity
+// Logical state, including inherited ownership.
+address owner;
+address pendingOwner;
 uint256 totalEarnedETHWei;
 uint256 totalClaimedETHWei;
 ```
@@ -232,23 +235,23 @@ totalClaimedETHWei <= totalEarnedETHWei
 claimableETHWei() == totalEarnedETHWei - totalClaimedETHWei
 ```
 
-Cumulative reconciliation is performed without establishing separate individual claims; the total sum is not calculated through enumeration on the boundary chain. `accrueExecutorFee(amountWei)` only fixes the current protected batch call of L2BridgeDispatcher, using the full historical amount corresponding to the first legitimate new final state, checked and written in one go. Succeeded/GenericFailedFinal/FailedFinal full ETH Wei Earn,WAITING/repetition/outer rollback does not add any new items; no separate fee claim is stored, nor is any distribution to Validator/Sequencer/DA/Prover performed. The rotation or decommissioning of the Registry does not cancel historical earnings. Unearned fees remain a true liability; pauses/disconnection/permanent chain shutdown does not automatically return funds or misappropriate them.
+Cumulative reconciliation is performed without establishing separate individual claims; the total sum is not calculated through enumeration on the boundary chain. `accrueExecutorFee(amountWei)` only fixes the current protected batch call of L2BridgeDispatcher, using the full historical amount corresponding to the first legitimate new final state, checked and written in one go. Succeeded/GenericFailedFinal/FailedFinal full ETH Wei Earn,WAITING/repetition/outer rollback does not add any new items; no separate fee claim is stored, nor is any distribution to Validator/Sequencer/DA/Prover performed. The accrued balance persists through Fee Ledger ownership transfers. Unearned fees remain a true liability; pauses/disconnection/permanent chain shutdown does not automatically return funds or misappropriate them.
 
 ```text
 claimETH(recipient, amountWei):
     enter claim guard
-    require msg.sender == Registry.owner()
+    require msg.sender == L2FeeLedger.owner()
     capture identity/recipient/amount; require nonzero recipient, positive amount <= claimable
     totalClaimedETHWei += amountWei
     L2ETH.mintL1BridgeFee(recipient, amountWei) // fixed fee-only mint
     emit actual ExecutorFeeClaimed; exit guard
 ```
 
-`claimAllETH(recipient)` Reuse the same core, with full actual amount read at the entrance, still requiring positive values; public queries for `claimableETHWei` and cumulative amounts. Earned funds can be claimed via regular transactions, without Gwei conversion or different block levels being accepted-finalized; failed real rollbacks result in debt/supply/event issues. Only the current Owner registered in the registry can receive the balance, and key exchange or rights revocation does not affect the amount that can be claimed. L2 soft Claim does not grant the right to pay real ETH in advance during L1. SC14; T17 is responsible for the independent FeeLedger, EX14/16.
+`claimAllETH(recipient)` Reuse the same core, with full actual amount read at the entrance, still requiring positive values; public queries for `claimableETHWei` and cumulative amounts. Earned funds can be claimed via regular transactions, without Gwei conversion or different block levels being accepted-finalized; failed real rollbacks result in debt/supply/event issues. Only the current Fee Ledger Owner can claim the balance and choose the recipient. Worker changes leave the balance available to that Owner. L2 soft Claim does not grant the right to pay real ETH in advance during L1. SC14; T17 is responsible for the independent FeeLedger, EX14/16.
 
 ### 15.3 M→E Operating Funds and Independent Costs
 
-L2BridgeFeeVault is managed by T18, and L2DAFeeVault is managed by T18D. Both are withdrawals based on the current real balance of the DA Owner as defined in §3.5; the two pools are independent. The M→E source service fee is attributed to the operation pool at the time of actual sending, without waiting for target execution, acceptance, or finality. The public L1 executor pays ETH Gas out of their own pocket, without receiving any protocol share or reimbursement. The E→M transaction sender pays Metis execution and DA fees; the working key only executes tasks and does not hold the registry Owner/govorship signature; DA publishing, proving, HistoryRegistry, and optional submission are all independent from each other in terms of accounts/budgets. The DA price is calculated by the parent L1Anchor and the native parameters of CL; the actual proving/Executor costs do not automatically go into DA billing; the native governance can only legally request configuration modifications through the Hub (main specification §3.7–3.11).
+L2BridgeFeeVault is managed by T18, and L2DAFeeVault is managed by T18D. Both are withdrawals based on the current real balance of the DA Owner as defined in §3.5; the two pools are independent. The M→E source service fee is attributed to the operation pool at the time of actual sending, without waiting for target execution, acceptance, or finality. The public L1 executor pays ETH Gas out of their own pocket, without receiving any protocol share or reimbursement. The E→M transaction sender pays Metis execution and DA fees; the working key only executes tasks and does not hold the Fee Ledger Owner or governance keys; DA publishing, proving, HistoryRegistry, and optional submission are all independent from each other in terms of accounts/budgets. The DA price is calculated by the parent L1Anchor and the native parameters of CL; the actual proving/Executor costs do not automatically go into DA billing; the native governance can only legally request configuration modifications through the Hub (main specification §3.7–3.11).
 <a id="sc-16"></a>
 ## 16. Bootstrap, Lifecycle, and Pause
 

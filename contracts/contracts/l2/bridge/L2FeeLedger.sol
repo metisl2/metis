@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
-import {L2_EXECUTOR_REGISTRY, L2_BRIDGE_DISPATCHER, L2_ETH} from "../system/SystemAddresses.sol";
-import {L2ExecutorRegistry} from "../roles/L2ExecutorRegistry.sol";
+import {L2_BRIDGE_DISPATCHER, L2_ETH} from "../system/SystemAddresses.sol";
+import {BusinessOwner} from "../../shared/access/BusinessOwner.sol";
 
 /// @notice L2 Ether minting interface used by the executor fee ledger.
 interface IFeeMint {
     /// @notice Mint L2 Ether to settle a claim for earned Ethereum service fees.
-    /// @param recipient Recipient chosen by the executor owner.
+    /// @param recipient Recipient chosen by the fee ledger owner.
     /// @param amountWei Claimed fee in wei.
     function mintL1BridgeFee(address recipient, uint256 amountWei) external;
 }
 
 /// @notice Tracks earned Ethereum service fees and settles claims in L2 Ether.
-contract L2FeeLedger is ReentrancyGuardTransient {
+contract L2FeeLedger is BusinessOwner, ReentrancyGuardTransient {
     /// @notice Cumulative fees earned in wei.
     uint256 public totalEarnedETHWei;
     /// @notice Cumulative fees claimed in wei.
@@ -30,6 +30,8 @@ contract L2FeeLedger is ReentrancyGuardTransient {
     /// @param amountWei Fee claimed in wei.
     event ExecutorFeeClaimed(address indexed recipient, uint256 amountWei);
 
+    constructor(address initialOwner) BusinessOwner(initialOwner) {}
+
     /// @notice Unclaimed service fees in wei.
     function claimableETHWei() public view returns (uint256) {
         return totalEarnedETHWei - totalClaimedETHWei;
@@ -43,15 +45,16 @@ contract L2FeeLedger is ReentrancyGuardTransient {
         emit ExecutorFeeAccrued(amountWei);
     }
 
-    /// @notice As registry owner, claim part of the earned fees as L2 Ether.
+    /// @notice As fee ledger owner, claim part of the earned fees as L2 Ether.
     /// @param recipient Nonzero mint recipient.
     /// @param amountWei Positive fee amount in wei, capped at the unclaimed balance.
     function claimETH(address recipient, uint256 amountWei) public nonReentrant {
         require(
-            msg.sender == L2ExecutorRegistry(L2_EXECUTOR_REGISTRY).owner() && recipient != address(0) && amountWei > 0
-                && amountWei <= claimableETHWei(),
+            msg.sender == owner() && recipient != address(0) && amountWei > 0 && amountWei <= claimableETHWei(),
             InvalidClaim()
         );
+        // ExecutorFeeClaimed records the increase after a successful mint.
+        // forge-lint: disable-next-line(missing-events-access-control)
         totalClaimedETHWei += amountWei;
         IFeeMint(L2_ETH).mintL1BridgeFee(recipient, amountWei);
         // The claim guard covers the mint and its completion event.
@@ -59,7 +62,7 @@ contract L2FeeLedger is ReentrancyGuardTransient {
         emit ExecutorFeeClaimed(recipient, amountWei);
     }
 
-    /// @notice As registry owner, claim the entire positive fee balance as L2 Ether.
+    /// @notice As fee ledger owner, claim the entire positive fee balance as L2 Ether.
     /// @param recipient Nonzero mint recipient.
     function claimAllETH(address recipient) external {
         claimETH(recipient, claimableETHWei());

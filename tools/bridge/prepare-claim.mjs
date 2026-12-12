@@ -18,7 +18,6 @@ const blockHash = anchor === "latest" ? (await client.getBlock()).hash : anchor;
 const tx = await prepareFeeClaim(
   client,
   blockHash,
-  system.L2ExecutorRegistry,
   system.L2FeeLedger,
   recipient,
   amount === undefined ? undefined : BigInt(amount),

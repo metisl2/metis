@@ -8,8 +8,8 @@ import {
   type PublicClient,
 } from "viem";
 
-const roles = parseAbi(["function owner() view returns (address)"]);
 const fees = parseAbi([
+  "function owner() view returns (address)",
   "function claimableETHWei() view returns (uint256)",
   "function claimETH(address,uint256)",
 ]);
@@ -18,15 +18,14 @@ const fees = parseAbi([
 export async function prepareFeeClaim(
   client: PublicClient,
   view: Hash,
-  registry: Address,
   ledger: Address,
   recipient: Address,
   amount?: bigint,
 ) {
   if (recipient === zeroAddress) throw Error("invalid claim recipient");
-  const read = async (to: Address, data: Hash) => {
+  const read = async (data: Hash) => {
     const { data: result } = await client.call({
-      to,
+      to: ledger,
       data,
       blockHash: view,
       requireCanonical: true,
@@ -35,14 +34,14 @@ export async function prepareFeeClaim(
     return result;
   };
   const owner = decodeFunctionResult({
-    abi: roles,
+    abi: fees,
     functionName: "owner",
-    data: await read(registry, encodeFunctionData({ abi: roles, functionName: "owner" })),
+    data: await read(encodeFunctionData({ abi: fees, functionName: "owner" })),
   });
   const available = decodeFunctionResult({
     abi: fees,
     functionName: "claimableETHWei",
-    data: await read(ledger, encodeFunctionData({ abi: fees, functionName: "claimableETHWei" })),
+    data: await read(encodeFunctionData({ abi: fees, functionName: "claimableETHWei" })),
   });
   const value = amount ?? available;
   if (owner === zeroAddress || value <= 0n || value > available)

@@ -93,9 +93,6 @@ func executorDelivery(t *testing.T, work, url string, n *metisnode.Node, img *ge
 		t.Fatal(err)
 	}
 	sender := crypto.PubkeyToAddress(key.PublicKey)
-	if !retired && sender != manifest.Operator {
-		t.Fatal("development work account changed")
-	}
 	if err := os.MkdirAll(keys, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -165,11 +162,15 @@ func executorDelivery(t *testing.T, work, url string, n *metisnode.Node, img *ge
 	if retired {
 		call := ethereum.CallMsg{From: sender, To: ready[0].To(), Data: ready[0].Data(), Gas: ready[0].Gas()}
 		if _, err := client.CallContractAtHash(ctx, call, n.Head().ExecutionHash); err != nil {
-			t.Fatal("current operator cannot execute the retired message", err)
+			t.Fatal("replacement worker cannot execute the retired message", err)
 		}
-		call.From = manifest.Operator
+		previous, err := crypto.ToECDSA(common.LeftPadBytes([]byte{9}, 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		call.From = crypto.PubkeyToAddress(previous.PublicKey)
 		if _, err := client.CallContractAtHash(ctx, call, n.Head().ExecutionHash); err != nil {
-			t.Fatal("previous operator cannot submit public delivery after rotation", err)
+			t.Fatal("previous worker cannot submit public delivery", err)
 		}
 	}
 	raw, err := ready[0].MarshalBinary()

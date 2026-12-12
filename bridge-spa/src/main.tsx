@@ -238,7 +238,7 @@ function App() {
                   <span>{t("Delivery", "投递方式")}</span>
                   <b>
                     {r.inbound
-                      ? t("Registered executor", "注册执行器")
+                      ? t("Automatic delivery", "自动投递")
                       : t("Execute with wallet", "用户钱包执行")}
                   </b>
                 </div>

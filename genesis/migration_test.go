@@ -81,6 +81,7 @@ func fixtureInventory(alloc types.GenesisAlloc) (map[common.Address]*migrationAc
 }
 
 func TestFinalizedMigration(t *testing.T) {
+	legacyHolder := common.HexToAddress("0xF7Edc8FA1eCc32967F827C9043FcAe6ba73afA5c")
 	m, err := jsonfile.Read[Manifest](manifestPath)
 	if err != nil {
 		t.Fatal(err)
@@ -114,7 +115,7 @@ func TestFinalizedMigration(t *testing.T) {
 		SourceGenesis:              common.HexToHash("0x123"),
 		SourceHeight:               m.ExecutionGenesisHeight,
 		SourceFinalTimestamp:       fresh.Execution.Timestamp,
-		L2ETHHolders:               []common.Address{m.Operator},
+		L2ETHHolders:               []common.Address{legacyHolder},
 		WrappedSupplyWei:           uint256.NewInt(19),
 		L2ETHSupplyWei:             uint256.NewInt(25),
 		SourceFreezeRef:            "fixture/source-freeze",
@@ -123,9 +124,9 @@ func TestFinalizedMigration(t *testing.T) {
 	}
 	ref.ToolVersion = ref.ToolCommit
 	ref.Claims = []MigrationClaim{{Kind: state.ValidatorBidClaimable, Beneficiary: m.TreasuryOwner, AmountGwei: 7}}
-	ref.Principals = []MigrationPrincipal{{ID: crypto.Keccak256Hash([]byte("historic accepted principal")), Entity: 1, Applicant: m.Operator, Recipient: m.TreasuryOwner, AmountGwei: 9, MatureAt: ref.SourceFinalTimestamp}}
-	ref.Claims = append(ref.Claims, MigrationClaim{Kind: state.SequencerRewardClaimable, SequencerIndex: 1, Beneficiary: m.ExecutorOwner, AmountGwei: 3})
-	ref.Principals = append(ref.Principals, MigrationPrincipal{ID: crypto.Keccak256Hash([]byte("later principal")), Entity: 2, Applicant: m.Operator, Recipient: m.ExecutorOwner, AmountGwei: 4, MatureAt: ref.SourceFinalTimestamp + 3600})
+	ref.Principals = []MigrationPrincipal{{ID: crypto.Keccak256Hash([]byte("historic accepted principal")), Entity: 1, Applicant: legacyHolder, Recipient: m.TreasuryOwner, AmountGwei: 9, MatureAt: ref.SourceFinalTimestamp}}
+	ref.Claims = append(ref.Claims, MigrationClaim{Kind: state.SequencerRewardClaimable, SequencerIndex: 1, Beneficiary: m.FeeLedgerOwner, AmountGwei: 3})
+	ref.Principals = append(ref.Principals, MigrationPrincipal{ID: crypto.Keccak256Hash([]byte("later principal")), Entity: 2, Applicant: legacyHolder, Recipient: m.FeeLedgerOwner, AmountGwei: 4, MatureAt: ref.SourceFinalTimestamp + 3600})
 	m.LiquidGwei -= 23
 	m.Migration = &ref
 	ref.HistoricalQualificationRefs = map[uint64]string{2: "fixture/prior-bond-qualification"}
@@ -148,8 +149,8 @@ func TestFinalizedMigration(t *testing.T) {
 	target.Alloc[m.LiquidRecipient] = types.Account{Balance: new(big.Int).Sub(wei(m.LiquidGwei), big.NewInt(19))}
 	ref.WrappedMetisCodeHash = crypto.Keccak256Hash(wrap.Code)
 	target.Alloc[wrappedMetis] = wrap
-	balances := map[common.Hash]common.Hash{common.HexToHash("0x2"): common.HexToHash("0x19"), crypto.Keccak256Hash(common.LeftPadBytes(m.Operator[:], 32), make([]byte, 32)): common.HexToHash("0x19"), common.HexToHash("0x6"): common.BytesToHash(legacyController[:])}
-	allowanceSlot := crypto.Keccak256Hash(common.LeftPadBytes(m.Operator[:], 32), common.LeftPadBytes([]byte{1}, 32))
+	balances := map[common.Hash]common.Hash{common.HexToHash("0x2"): common.HexToHash("0x19"), crypto.Keccak256Hash(common.LeftPadBytes(legacyHolder[:], 32), make([]byte, 32)): common.HexToHash("0x19"), common.HexToHash("0x6"): common.BytesToHash(legacyController[:])}
+	allowanceSlot := crypto.Keccak256Hash(common.LeftPadBytes(legacyHolder[:], 32), common.LeftPadBytes([]byte{1}, 32))
 	balances[crypto.Keccak256Hash(common.LeftPadBytes(m.TreasuryOwner[:], 32), allowanceSlot[:])] = common.HexToHash("0x09")
 	ethAccount := target.Alloc[l2eth]
 	ethAccount.Storage = balances
@@ -349,7 +350,7 @@ func TestFinalizedMigration(t *testing.T) {
 		ref.StateDeltaReceipt = crypto.Keccak256Hash(write("state-delta.json", changes))
 		break
 	}
-	ref.WrappedHolders[1].Address = m.Operator
+	ref.WrappedHolders[1].Address = legacyHolder
 	write("manifest.json", m)
 	if _, err := Build(filepath.Join(dir, "manifest.json"), authorityPath, evidencePath, "../contracts/out"); err == nil || !strings.Contains(err.Error(), "wrapped holder") {
 		t.Fatalf("wrong native recipient: %v", err)
@@ -361,7 +362,7 @@ func TestFinalizedMigration(t *testing.T) {
 	if _, err := Build(filepath.Join(dir, "manifest.json"), authorityPath, evidencePath, "../contracts/out"); err == nil || !strings.Contains(err.Error(), "L2ETH holder inventory") {
 		t.Fatalf("omitted holder and understated supply: %v", err)
 	}
-	ref.L2ETHHolders = []common.Address{m.Operator}
+	ref.L2ETHHolders = []common.Address{legacyHolder}
 	ref.L2ETHSupplyWei.SetUint64(25)
 	ref.SourceChainID++
 	write("manifest.json", m)

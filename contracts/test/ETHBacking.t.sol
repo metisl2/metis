@@ -7,13 +7,7 @@ import {L1BridgeEscrow, IActiveFeeLock} from "../contracts/l1/L1BridgeEscrow.sol
 import {L2BridgeETH} from "../contracts/l2/bridge/L2BridgeETH.sol";
 import {L2FeeLedger} from "../contracts/l2/bridge/L2FeeLedger.sol";
 import {NativeTransfer, nativeTransferAddress} from "../contracts/shared/NativeTransfer.sol";
-import {
-    L2_BRIDGE_DISPATCHER,
-    L2_OUTBOX,
-    L2_FEE_LEDGER,
-    L2_ETH,
-    L2_EXECUTOR_REGISTRY
-} from "../contracts/l2/system/SystemAddresses.sol";
+import {L2_BRIDGE_DISPATCHER, L2_OUTBOX, L2_FEE_LEDGER, L2_ETH} from "../contracts/l2/system/SystemAddresses.sol";
 import {
     AssetOperation,
     AssetDisposition,
@@ -42,7 +36,7 @@ contract ETHBackingTest is Test {
     function setUp() external {
         escrow = new L1BridgeEscrow(hub, dispatcher, address(0));
         deployCodeTo("L2BridgeETH.sol:L2BridgeETH", L2_ETH);
-        deployCodeTo("L2FeeLedger.sol:L2FeeLedger", L2_FEE_LEDGER);
+        deployCodeTo("L2FeeLedger.sol:L2FeeLedger", abi.encode(payer), L2_FEE_LEDGER);
         (bool ok,) = address(0x4e59b44847b379578588920cA78FbF26c0B4956C)
             .call(abi.encodePacked(keccak256("Metis.NativeTransfer.v1"), type(NativeTransfer).creationCode));
         assertTrue(ok);
@@ -103,7 +97,6 @@ contract ETHBackingTest is Test {
 
         vm.prank(L2_BRIDGE_DISPATCHER);
         ledger.accrueExecutorFee(10);
-        vm.mockCall(L2_EXECUTOR_REGISTRY, abi.encodeWithSignature("owner()"), abi.encode(payer));
         vm.prank(payer);
         ledger.claimAllETH(payer);
         assertEq(ledger.claimableETHWei(), 0);
