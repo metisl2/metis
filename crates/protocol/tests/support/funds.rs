@@ -8,7 +8,6 @@ sol! {
     function transferOwnership(address successor);
     function acceptOwnership();
     function withdraw(address recipient, uint256 amount);
-    function setExecutor(address worker);
 }
 
 // The signed role calls expected from the public funds scenario, in transaction order.
@@ -16,7 +15,7 @@ pub struct Authority {
     role_call: usize,
     old: [u8; 20],
     nominee: [u8; 20],
-    executor_owner: [u8; 20],
+    fee_owner: [u8; 20],
 }
 
 impl Authority {
@@ -27,7 +26,7 @@ impl Authority {
             old: address("DAOwner"),
             nominee: alloy_primitives::address!("d41c057fd1c78805aac12b0a94a405c0461a6fbb")
                 .into_array(),
-            executor_owner: address("ExecutorOwner"),
+            fee_owner: address("FeeLedgerOwner"),
         }
     }
 
@@ -39,8 +38,8 @@ impl Authority {
         let to = rlp_bytes(tx[5]);
         let registry = bytes(&addresses["L2DARegistry"]);
         let vault_address = bytes(&addresses["L2DAFeeVault"]);
-        let executor = bytes(&addresses["L2ExecutorRegistry"]);
-        if to != registry && to != vault_address && to != executor {
+        let ledger = bytes(&addresses["L2FeeLedger"]);
+        if to != registry && to != vault_address && to != ledger {
             return;
         }
         assert_eq!(raw[0], 2);
@@ -77,7 +76,7 @@ impl Authority {
         }
         let old = self.old.into();
         let nominee = self.nominee.into();
-        let executor_owner = self.executor_owner.into();
+        let fee_owner = self.fee_owner.into();
         let recipient = alloy_primitives::U160::from(0xabcd)
             .to_be_bytes::<20>()
             .into();
@@ -87,13 +86,7 @@ impl Authority {
             alloy_primitives::U256::from(100)
         };
         let withdraw = withdrawCall { recipient, amount };
-        let rotate = setExecutorCall { worker: old };
-        let revoke = setExecutorCall {
-            worker: Default::default(),
-        };
-        let activate = setExecutorCall {
-            worker: executor_owner,
-        };
+        let nominate = transferOwnershipCall { successor: old };
         let (contract, caller, calldata, expected_status) = match self.role_call {
             0 => (
                 &registry,
@@ -106,12 +99,12 @@ impl Authority {
             3 => (&registry, nominee, acceptOwnershipCall {}.abi_encode(), 1),
             4 => (&vault_address, old, withdraw.abi_encode(), 0),
             5 => (&vault_address, nominee, withdraw.abi_encode(), 1),
-            6 => (&executor, nominee, rotate.abi_encode(), 0),
-            7 => (&executor, executor_owner, rotate.abi_encode(), 1),
-            8 => (&vault_address, executor_owner, withdraw.abi_encode(), 0),
-            9 => (&executor, executor_owner, revoke.abi_encode(), 1),
-            10 => (&executor, old, rotate.abi_encode(), 0),
-            11 => (&executor, executor_owner, activate.abi_encode(), 1),
+            6 => (&ledger, nominee, nominate.abi_encode(), 0),
+            7 => (&ledger, fee_owner, nominate.abi_encode(), 1),
+            8 => (&vault_address, fee_owner, withdraw.abi_encode(), 0),
+            9 => (&ledger, nominee, acceptOwnershipCall {}.abi_encode(), 0),
+            10 => (&ledger, old, acceptOwnershipCall {}.abi_encode(), 1),
+            11 => (&ledger, fee_owner, nominate.abi_encode(), 0),
             _ => panic!("unexpected additional funds scenario call"),
         };
         assert_eq!(to, contract);

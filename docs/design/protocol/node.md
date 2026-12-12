@@ -204,7 +204,7 @@ The [node telemetry interface](../../guides/node-observability.md) defines proce
 | Bridge | Source has coverage ≠ Target transaction included ≠ Target permanent final state ≠ Accepted-finalized ≠ L1 paid; Real message position/txHash, RootIdentity/Epoch, Waiting/insufficient/permanent consumption, Real Caller/targetSuccess, Asset/refund/source paid |
 | Costs | E→M Source lock fee/Historical weight/Unified ledger Earned/Claimable/Claimed/Private Mint; Actual balances in two operation pools/Current Owner/Real revenue and external inflows/Withdrawal; Roles Gwei Claim/Principal waiting/Joining queue/Paid |
 | Execution and System | Standard transaction Gas/Receipt are separate from the dedicated Gas/Trace/Result for non-transaction systems; fictional admittedCursor/isAdmitted or system bridge Receipt are not provided |
-| Permissions and Requests | Specified block real DA Registry Owner/pendingOwner, Executor Registry owner/pendingOwner/executor/source rate, each contract Owner/Pauser, native parent configuration/frozen H/subsequent configuration, beneficiary ledger, nomination number, Hub backlog and before/after legal management requests; distinguish from queuing/acceptance/come into effect/paid |
+| Permissions and Requests | Specified block real DA Registry Owner/pendingOwner, Fee Ledger owner/pendingOwner, source rate, each contract Owner/Pauser, native parent configuration/frozen H/subsequent configuration, beneficiary ledger, nomination number, Hub backlog and before/after legal management requests; distinguish from queuing/acceptance/come into effect/paid |
 
 #### 8.5.3 Standard Interface and Metis Fee Boundaries
 
@@ -232,7 +232,7 @@ For unknown or unindexed transactions, `eth_getTransactionReceipt` returns null.
 | metis_getDAFeeConfig | Measurement/Algorithm/Parameter version, DA price/unit, Parent L1Anchor/Header/Fork/BaseFee/BlobBaseFee, exchange rate/weight/upper/lower limits, current configuration in parent state, subsequent configuration after consumption and acceptance H, historical Anchor updates and operational latency (separated from fixed rewards) |
 | metis_estimateTransactionFees | Execute Gas estimation and cap budget, DA unit/price/cost, total estimated cost/required balance, parent state/H/HeightContextRef/version; Send Max takes into account two types of budgets |
 | metis_getFeeVaults | Specify two Vault addresses/actual available balances for the block, the L2DARegistry address, as well as the current DA Owner/pendingOwner authentication, income/external transfers/withdrawals indices, and finality |
-| Role and Permission Query | Specified authentication block: actual CL native configuration/identity/nomination/historical beneficiary ledger, as well as EL DA Registry Owner/pendingOwner, Executor Registry owner/pendingOwner/executor, source rate, request queue, and actual processing results; unsubmitted candidates are not considered in the formal status |
+| Role and Permission Query | Specified authentication block: actual CL native configuration/identity/nomination/historical beneficiary ledger, as well as EL DA Registry Owner/pendingOwner, Fee Ledger owner/pendingOwner, source rate, request queue, and actual processing results; unsubmitted candidates are not considered in the formal status |
 
 Estimates include the paid expectation, execution fee cap budget, and current DA quote; if the context changes, the old quote is replaced and re-allocated. No commitment regarding future DA cap; no reference to real-time external exchange rates, future parameters, cost reports, or user exemption indicators. The source bridge service fees are handled separately, and the L1 original text cannot replace the standard rawtx.
 
@@ -248,7 +248,7 @@ For recovery, first verify signing and installation facts under §8.1. Handle no
 
 #### 8.6.2 E→M Execution Activity and Source Updates
 
-Bridge backlog / Executor missing / Root lag does not block legal normal state; unified UPDATE/INHERIT follows §1.6. In case of missing, it is handled through L2ExecutorRegistry normal transaction rotation of Executor/Operator, without public takeover; historical Owner's claims are retained. Chain termination/overdue deadline does not become FAILED_FINAL or refund proof.
+Bridge backlog / Executor missing / Root lag does not block legal normal state; unified UPDATE/INHERIT follows §1.6. In case of missing, any address can deliver messages. A service operator can change the configured worker. Fees remain claimable by the current Fee Ledger Owner. Chain termination/overdue deadline does not become FAILED_FINAL or refund proof.
 
 #### 8.6.3 Migration and normal rotation of Validator instance
 

@@ -34,6 +34,7 @@ const hashes = parseProtocolJSON(
     "run",
     "./cmd/metis-node",
     "genesis",
+    "inspect",
     "code-hashes",
     "--artifacts",
     artifacts,

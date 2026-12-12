@@ -108,12 +108,16 @@ func TestSignedBridgeArchive(t *testing.T) {
 		Receipt                *types.Receipt
 		DAFee, TotalNetworkFee *big.Int
 	}](filepath.Join(work, step+".receipts.json"))
-	if err != nil || len(receipts) != 2 {
+	if err != nil || (len(receipts) != 2 && len(receipts) != 3) {
 		t.Fatal("expected original and duplicate delivery", err)
 	}
+	// The mixed asset fixture includes a public delivery before the worker batch and its duplicate.
+	workerIndex := len(receipts) - 2
+	workerReceipt := receipts[workerIndex]
 	var archived types.Transaction
 	var height uint64
-	var open protocol.Open
+	var delivery *protocol.Record
+	var deliveryInput protocol.Input
 	for height = genesisHead.H + 1; ; height++ {
 		bundle, err := storage.ReadReplayBundle(archive, height)
 		if err != nil {
@@ -123,20 +127,21 @@ func TestSignedBridgeArchive(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if rec.Header.Kind != uint8(protocol.Normal) || rec.Header.ExecutionHash != receipts[0].Receipt.BlockHash {
+		if rec.Header.Kind != uint8(protocol.Normal) || rec.Header.ExecutionHash != workerReceipt.Receipt.BlockHash {
 			continue
 		}
 		var input protocol.Input
-		if err = protocol.UnmarshalSSZ(&input, rec.OriginalInput); err != nil || len(input.Transactions) != 2 {
+		if err = protocol.UnmarshalSSZ(&input, rec.OriginalInput); err != nil || len(input.Transactions) != len(receipts) {
 			t.Fatal("signed transaction input", err)
 		}
-		if err = archived.UnmarshalBinary(input.Transactions[0]); err != nil {
+		if err = archived.UnmarshalBinary(input.Transactions[workerIndex]); err != nil {
 			t.Fatal(err)
 		}
-		open = rec.Open
+		delivery, deliveryInput = rec, input
 		break
 	}
-	if archived.Hash() != receipts[0].Receipt.TxHash {
+	open := delivery.Open
+	if archived.Hash() != workerReceipt.Receipt.TxHash {
 		t.Fatal("receipt not included in original signed input")
 	}
 	if err = node.ReplayDirectory(ctx, history, height-1, nil); err != nil {
@@ -180,9 +185,6 @@ func TestSignedBridgeArchive(t *testing.T) {
 	sender := crypto.PubkeyToAddress(senderKey.PublicKey)
 	if err := keystore.Save(keyFile, senderKey, []byte("archive-test"), keystore.LightKDFParams()); err != nil {
 		t.Fatal(err)
-	}
-	if manifest.Operator != sender {
-		t.Fatal("archive operator changed")
 	}
 	passfile := filepath.Join(t.TempDir(), "password")
 	if err = os.WriteFile(passfile, []byte("archive-test"), 0600); err != nil {
@@ -253,7 +255,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	w := worker{cfg: cfg, client: client, method: receiver.Methods[purpose], rangeMethod: receiver.Methods["executeRange"], batchMethod: receiver.Methods["executeMessages"]}
+	w := worker{out: io.Discard, diagnostics: io.Discard, cfg: cfg, client: client, method: receiver.Methods[purpose], rangeMethod: receiver.Methods["executeRange"], batchMethod: receiver.Methods["executeMessages"]}
 	var recipient, token common.Address
 	var principal, prior *big.Int
 	balance := func(block common.Hash) *big.Int {
@@ -416,12 +418,6 @@ func TestSignedBridgeArchive(t *testing.T) {
 		t.Fatal("reserved or signed with insufficient resources or a stale origin", err)
 	}
 	_ = observer.Close()
-	unauthorized := cfg
-	unauthorized.Journal = t.TempDir()
-	unauthorized.Domain.Sender = common.HexToAddress("0x4567")
-	if err = RunTransactions(ctx, io.Discard, io.Discard, write("inactive.json", unauthorized), write("active.json", p), nil, false, false); err == nil || !strings.Contains(err.Error(), "not the active operator") {
-		t.Fatal("wrong rejection for an inactive working account", err)
-	}
 	key, err := signing.OpenKeystore(keyFile, passfile, sender)
 	if err != nil {
 		t.Fatal(err)
@@ -430,6 +426,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 	if pool.PooledTransaction(archived.Hash()) != nil {
 		t.Fatal("sent to pool after spending authority changed")
 	}
+	preparedPermit := p
 	if indexDir := os.Getenv("METIS_EXECUTOR_INDEX"); indexDir != "" {
 		if !filepath.IsAbs(indexDir) {
 			indexDir = filepath.Join("..", "..", indexDir)
@@ -459,21 +456,94 @@ func TestSignedBridgeArchive(t *testing.T) {
 		if err = client.Client().CallContext(ctx, &estimate, "metis_estimateTransactionFees", sender, hexutil.Bytes(wire)); err != nil {
 			t.Fatal(err)
 		}
+		newPool := func(t *testing.T) (*txpool.Pool, string) {
+			t.Helper()
+			pool, err := txpool.New(node.InstalledView, seq.Address())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = pool.Close() })
+			rpc, err := metisrpc.NewServer(node.InstalledView, pool, auctionClock(open.OpenTime))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(rpc.Stop)
+			server := httptest.NewServer(rpc)
+			t.Cleanup(server.Close)
+			return pool, server.URL
+		}
+		if mixed {
+			for _, tc := range []struct {
+				name      string
+				positions []int
+			}{
+				{"different-length", []int{2, 4}},
+				{"different-order", []int{3, 1, 0}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					sc := cfg
+					sc.Journal = t.TempDir()
+					idx := *cfg.Indexed
+					idx.Queue, idx.ScanLimit = t.TempDir(), 1
+					domain := envelope.SourceDomain
+					q, err := scheduler.OpenQueue(idx.Queue, cfg.Domain)
+					if err != nil {
+						t.Fatal(err)
+					}
+					// Crash after reserving N but before writing the journal.
+					now := time.Now()
+					if err := q.Discover(domain, 5, 5, now); err != nil {
+						t.Fatal(err)
+					}
+					rows, err := q.Ready(domain, now, 5)
+					if err != nil || len(rows) != 5 {
+						t.Fatal(rows, err)
+					}
+					var stale []scheduler.Reservation
+					for _, n := range tc.positions {
+						stale = append(stale, scheduler.Reservation{Domain: domain, Due: rows[n]})
+					}
+					err = q.Reserve(stale, now.Add(time.Hour), archived.Nonce())
+					if err = errors.Join(err, q.Close()); err != nil {
+						t.Fatal(err)
+					}
+					first, url := newPool(t)
+					sc.RPC, sc.Indexed = url, nil
+					if err := RunTransactions(ctx, io.Discard, io.Discard, write("prepared.json", sc), write("tasks.json", preparedPermit), nil, false, false); err != nil {
+						t.Fatal(err)
+					}
+					if first.PooledTransaction(archived.Hash()) == nil {
+						t.Fatal("prepared batch was not signed")
+					}
+					empty, url := newPool(t)
+					sc.RPC, sc.Indexed = url, &idx
+					if err := RunTransactions(ctx, io.Discard, io.Discard, write("indexed.json", sc), write("permission.json", p), nil, false, false); err != nil {
+						t.Fatal(err)
+					}
+					if empty.PooledTransaction(archived.Hash()) == nil {
+						t.Fatal("stale reservation blocked exact rebroadcast")
+					}
+					q, err = scheduler.OpenQueue(idx.Queue, cfg.Domain)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer func() { _ = q.Close() }()
+					rows, err = q.Ready(domain, now.Add(2*time.Hour), 6)
+					if err != nil || len(rows) != 5 {
+						t.Fatal("missing or duplicate queue rows", rows, err)
+					}
+					for i, n := range []uint64{2, 4, 0, 1, 3} {
+						if rows[i].Nonce != n || (rows[i].TransactionNonce != nil) != (i >= 2) {
+							t.Fatal("unexpected reservation after rebroadcast", rows)
+						}
+					}
+				})
+			}
+		}
 		for _, bound := range []string{"bytes", "DA"} {
-			splitPool, err := txpool.New(node.InstalledView, seq.Address())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = splitPool.Close() }()
-			splitRPC, err := metisrpc.NewServer(node.InstalledView, splitPool, auctionClock(open.OpenTime))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer splitRPC.Stop()
-			splitServer := httptest.NewServer(splitRPC)
-			defer splitServer.Close()
+			splitPool, url := newPool(t)
 			sc := cfg
-			sc.RPC = splitServer.URL
+			sc.RPC = url
 			sc.Journal = t.TempDir()
 			idx := *cfg.Indexed
 			idx.Queue = t.TempDir()
@@ -617,28 +687,92 @@ func TestSignedBridgeArchive(t *testing.T) {
 	}
 	var recoveredQueue string
 	if cfg.Indexed != nil && len(raws) > 1 {
-		restartedPool, err := txpool.New(node.InstalledView, seq.Address())
+		restartNode := node
+		if mixed && workerIndex == 1 {
+			fresh := deliveryInput
+			fresh.Transactions = deliveryInput.Transactions[1:2]
+			run, err := node.PreExecuteNormal(ctx, &open, delivery.Winner.Bid.SequencerIndex, &fresh)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkFreshMixedReceipt(t, cfg, run.Execution.Receipts[0], raws, receipts[0].Receipt, workerReceipt.Receipt)
+			restartNode = headAfterPublicDelivery(t, img, history, delivery, deliveryInput, receipts[0].Receipt.TxHash)
+		}
+		restartedPool, err := txpool.New(restartNode.InstalledView, seq.Address())
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer func() { _ = restartedPool.Close() }()
-		rpc, err := metisrpc.NewServer(node.InstalledView, restartedPool, auctionClock(open.OpenTime))
+		rpc, err := metisrpc.NewServer(restartNode.InstalledView, restartedPool, auctionClock(max(open.OpenTime, restartNode.Head().Time+1)))
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer rpc.Stop()
-		server := httptest.NewServer(rpc)
+		var handler stdhttp.Handler = rpc
+		if restartNode != node {
+			// Only the publicly settled member is an asset. Neither replay nor
+			// replacement should query its route for principal reserves.
+			routeCall := []byte(hexutil.Encode(append(checkedRouteSelector[:], envelope.Payload...)))
+			handler = stdhttp.HandlerFunc(func(out stdhttp.ResponseWriter, req *stdhttp.Request) {
+				body, err := io.ReadAll(req.Body)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if bytes.Contains(body, routeCall) {
+					t.Error("checked principal reserves for publicly settled asset")
+				}
+				req.Body = io.NopCloser(bytes.NewReader(body))
+				rpc.ServeHTTP(out, req)
+			})
+		}
+		server := httptest.NewServer(handler)
 		defer server.Close()
 		restarted := cfg
 		idx := *cfg.Indexed
 		idx.ScanLimit = 1
+		if restartNode != node {
+			idx.Queue = t.TempDir()
+		}
 		idx.NoCodeWaitSeconds = new(uint32)
 		restarted.Indexed, restarted.RPC = &idx, server.URL
-		if err = RunTransactions(ctx, io.Discard, io.Discard, write("restart.json", restarted), pFile, nil, false, false); err != nil {
+		restartFile := write("restart.json", restarted)
+		if err = RunTransactions(ctx, io.Discard, io.Discard, restartFile, pFile, nil, false, false); err != nil {
 			t.Fatal(err)
 		}
 		if restartedPool.PooledTransaction(archived.Hash()) == nil {
-			t.Fatal("restart with a narrower discovery window lost the frozen batch")
+			t.Fatal("restart did not rebroadcast the exact frozen batch")
+		}
+		if restartNode != node {
+			// Make the reserved retry due without waiting for wall-clock backoff.
+			q, err := scheduler.OpenQueue(idx.Queue, cfg.Domain)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = q.RetryBatch(archived.Nonce(), time.Now())
+			if err = errors.Join(err, q.Close()); err != nil {
+				t.Fatal(err)
+			}
+			bump := p
+			bump.FeeCapWei = new(big.Int).Lsh(p.FeeCapWei, 1)
+			bump.TipCapWei = new(big.Int).Lsh(p.TipCapWei, 1)
+			if err := RunTransactions(ctx, io.Discard, io.Discard, restartFile, write("bump.json", bump), nil, true, false); err != nil {
+				t.Fatal(err)
+			}
+			_, pending, _, err := restartedPool.PendingAccount(sender)
+			if err != nil || len(pending) != 1 || pending[0].Nonce() != archived.Nonce() || pending[0].GasFeeCap().Cmp(bump.FeeCapWei) != 0 {
+				t.Fatal("expected the authorized same-nonce fee replacement", err)
+			}
+			replaced, err := w.decodeCall(scheduler.Prepared{To: cfg.Dispatcher, Data: pending[0].Data()}, envelope.SourceFee.ServiceGasUnits)
+			if err != nil || len(replaced) != len(raws) {
+				t.Fatal("replacement did not preserve the complete batch", err)
+			}
+			for i, raw := range raws {
+				_, commit, err := bridge.DecodeAppended(cfg.Source, raw)
+				if err != nil || replaced[i].ID != commit.MessageID {
+					t.Fatal("changed frozen message", i, err)
+				}
+			}
 		}
 		// The journal can also outlive the queue, as when enabling indexed scheduling
 		// after a prepared submission. Disallow new submissions during rediscovery.
@@ -659,7 +793,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 	if err = node.ReplayDirectory(ctx, history, height, nil); err != nil {
 		t.Fatal(err)
 	}
-	verifyWithdrawn(receipts[0].DAFee)
+	verifyWithdrawn(workerReceipt.DAFee)
 	m, err := txmanager.Open(cfg.Journal, cfg.Domain, metisFeeChain{client}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -749,12 +883,26 @@ func TestSignedBridgeArchive(t *testing.T) {
 	if err = json.Unmarshal(buf.Bytes(), &result); err != nil {
 		t.Fatal(err)
 	}
+	if mixed {
+		terminal := p
+		terminal.Indexed = false
+		terminal.Tasks = []scheduler.Task{{AssetServiceGas: envelope.SourceFee.ServiceGasUnits, Call: scheduler.Prepared{To: cfg.Dispatcher, Data: archived.Data()}}}
+		w.permit = write("terminal.json", terminal)
+		nonce, err := client.NonceAtHash(ctx, sender, view.Block.Hash())
+		if err != nil {
+			t.Fatal(err)
+		}
+		replay := types.NewTx(&types.DynamicFeeTx{ChainID: archived.ChainId(), Nonce: nonce, Gas: archived.Gas(), GasFeeCap: archived.GasFeeCap(), GasTipCap: archived.GasTipCap(), To: archived.To(), Data: archived.Data()})
+		if quote, err := w.spendingQuote(ctx, view, result.Record.Intent, replay); quote != nil || !errors.Is(err, errWaiting) {
+			t.Fatal("worker should withhold spending on a fully terminal batch", quote, err)
+		}
+	}
 	inc := result.Record.Included
 	reserved := result.Record.Versions[0].Reservation
-	if reserved == nil || reserved.DA == nil || reserved.DAExposure != txmanager.UnboundedDA || inc.ActualDAWei == nil || inc.ActualDAWei.Cmp(receipts[0].DAFee) != 0 || inc.DAOverReserveWei == nil {
+	if reserved == nil || reserved.DA == nil || reserved.DAExposure != txmanager.UnboundedDA || inc.ActualDAWei == nil || inc.ActualDAWei.Cmp(workerReceipt.DAFee) != 0 || inc.DAOverReserveWei == nil {
 		t.Fatal("durable signed-version DA reconciliation missing", reserved, inc)
 	}
-	wantOver := new(big.Int).Sub(receipts[0].DAFee, reserved.DA.ReserveWei)
+	wantOver := new(big.Int).Sub(workerReceipt.DAFee, reserved.DA.ReserveWei)
 	if wantOver.Sign() < 0 {
 		wantOver.SetUint64(0)
 	}
@@ -763,7 +911,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 	}
 	t.Logf("execution cap %s, DA units %d price %d estimate %s reserve %s actual %s excess %s", reserved.MaxExecutionFeeWei, reserved.DA.Units, reserved.DA.PriceWei, reserved.DA.EstimateWei, reserved.DA.ReserveWei, inc.ActualDAWei, inc.DAOverReserveWei)
 
-	if result.Record.Included.Hash != archived.Hash() || result.Record.Included.Block != receipts[0].Receipt.BlockHash || result.NetworkReceipt.DAFee.ToInt().Cmp(receipts[0].DAFee) != 0 || result.NetworkReceipt.TotalNetworkFee.ToInt().Cmp(receipts[0].TotalNetworkFee) != 0 {
+	if result.Record.Included.Hash != archived.Hash() || result.Record.Included.Block != workerReceipt.Receipt.BlockHash || result.NetworkReceipt.DAFee.ToInt().Cmp(workerReceipt.DAFee) != 0 || result.NetworkReceipt.TotalNetworkFee.ToInt().Cmp(workerReceipt.TotalNetworkFee) != 0 {
 		t.Fatal("canonical inclusion or fee mismatch")
 	}
 	id := result.Record.Intent.Messages[0]
@@ -780,12 +928,22 @@ func TestSignedBridgeArchive(t *testing.T) {
 		if i == 1 && !mixed || i == 2 && mixed {
 			want = int64(scheduler.GenericFailedFinal)
 		}
-		if result.Record.Intent.Messages[i] != commit.MessageID || result.Outcomes[commit.MessageID].Cmp(big.NewInt(want)) != 0 || result.MessageEarned[commit.MessageID].Cmp(env.SourceFee.AmountWei) != 0 {
+		if result.Record.Intent.Messages[i] != commit.MessageID || result.Outcomes[commit.MessageID].Cmp(big.NewInt(want)) != 0 {
 			t.Fatal("incorrect individual settlement", commit.MessageID)
+		}
+		amount := result.MessageEarned[commit.MessageID]
+		if workerIndex == 1 && i == 0 {
+			if !mixed || amount != nil {
+				t.Fatal("worker credited for the public asset delivery", commit.MessageID)
+			}
+			continue
+		}
+		if amount == nil || amount.Cmp(env.SourceFee.AmountWei) != 0 {
+			t.Fatal("wrong source fee credited for worker delivery", commit.MessageID, amount)
 		}
 		total.Add(total, env.SourceFee.AmountWei)
 	}
-	if commitments.MessageID != id || result.EarnedWei.Cmp(total) != 0 || result.Outcomes[id].Cmp(big.NewInt(1)) != 0 || len(receipts[1].Receipt.Logs) != 0 {
+	if commitments.MessageID != id || result.EarnedWei.Cmp(total) != 0 || result.Outcomes[id].Cmp(big.NewInt(1)) != 0 || len(receipts[workerIndex+1].Receipt.Logs) != 0 {
 		t.Fatal("source fee, actual outcome or duplicate earn mismatch")
 	}
 	if principal != nil {
@@ -795,5 +953,5 @@ func TestSignedBridgeArchive(t *testing.T) {
 		}
 		t.Logf("recipient=%s initial=%s final=%s principal=%s", recipient, prior, after, principal)
 	}
-	t.Logf("H%d/E%d tx=%s message=%s outcome=%s message-earn=%s total-earn=%s execution-fee=%s DA-fee=%s", height, view.Block.Number.Uint64(), archived.Hash(), id, result.Outcomes[id], result.MessageEarned[id], result.EarnedWei, result.Record.Included.ExecutionFee, receipts[0].DAFee)
+	t.Logf("H%d/E%d tx=%s message=%s outcome=%s batch-earn=%s execution-fee=%s DA-fee=%s", height, view.Block.Number.Uint64(), archived.Hash(), id, result.Outcomes[id], result.EarnedWei, result.Record.Included.ExecutionFee, workerReceipt.DAFee)
 }

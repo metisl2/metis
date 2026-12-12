@@ -36,7 +36,7 @@ func disabledPredeploys(m Manifest) []common.Address {
 	if m.GenericBridge != nil {
 		return nil
 	}
-	return []common.Address{a.L2BridgeDispatcher, a.L2Outbox, a.L2NativeReserve, a.L2AssetAdapterRegistry, a.L2CallerFactory, a.L2FeeLedger, a.L2BridgeFeeVault}
+	return []common.Address{a.L2BridgeDispatcher, a.L2Outbox, a.L2NativeReserve, a.L2AssetAdapterRegistry, a.L2CallerFactory, a.L2BridgeFeeVault}
 }
 
 func wei(gwei uint64) *big.Int {
@@ -72,7 +72,7 @@ func executionGenesis(m Manifest, o origin, artifacts string) (*core.Genesis, er
 		{"L2Treasury", a.L2Treasury, []any{m.TreasuryOwner}},
 		{"L2DAFeeVault", a.L2DAFeeVault, nil},
 		{"L2DARegistry", a.L2DARegistry, []any{m.DAOwner}},
-		{"L2ExecutorRegistry", a.L2ExecutorRegistry, []any{m.ExecutorOwner, m.Operator}},
+		{"L2FeeLedger", a.L2FeeLedger, []any{m.FeeLedgerOwner}},
 	}
 	db, err := evmstate.New(types.EmptyRootHash, evmstate.NewDatabaseForTesting())
 	if err != nil {
@@ -231,11 +231,7 @@ type compiledContract struct {
 // The solc source-unit identity binds artifacts to the fixed Solidity addresses.
 const addressSourcePath = "contracts/l2/system/SystemAddresses.sol"
 
-var (
-	addressSourceHash = common.HexToHash("0x8d80f21e0444b757175e5919cd5899b664290a7f1525b3c222324cf30bc804d1")
-	// Older compiler products contain the same declarations with a different comment.
-	generatedAddressSourceHash = common.HexToHash("0xcd65b25479783ea62b8014585ecefa8f2599643dfc2ba86e72f1c51b915b5284")
-)
+var addressSourceHash = common.HexToHash("0x75c6f2434ab837b9ab3da017299a7c9eac3725ab4ff171af6e7d55f615c63e5e")
 
 func readArtifact(data []byte, name string) (compiledContract, error) {
 	var artifact compiledContract
@@ -251,7 +247,7 @@ func readArtifact(data []byte, name string) (compiledContract, error) {
 			return artifact, errors.New("missing address bindings in compiler metadata; rebuild contracts")
 		}
 	}
-	if imported && binding.Keccak256 != addressSourceHash && binding.Keccak256 != generatedAddressSourceHash {
+	if imported && binding.Keccak256 != addressSourceHash {
 		return artifact, errors.New("compiled address bindings differ from the fixed system addresses; rebuild contracts")
 	}
 	return artifact, nil

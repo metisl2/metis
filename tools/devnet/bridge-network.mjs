@@ -204,7 +204,6 @@ if (action === "init") {
     path(keyFile),
     path("operator.password"),
   ]).trim();
-  assert.equal(worker.toLowerCase(), m.Operator.toLowerCase());
   const tx = serializeTransaction(
     {
       chainId: m.ChainID,

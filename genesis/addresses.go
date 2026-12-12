@@ -18,7 +18,6 @@ var systemAddresses = struct {
 	L2Treasury             common.Address
 	L2DAFeeVault           common.Address
 	L2DARegistry           common.Address
-	L2ExecutorRegistry     common.Address
 	L2BridgeDispatcher     common.Address
 	L2Outbox               common.Address
 	L2NativeReserve        common.Address
@@ -35,7 +34,6 @@ var systemAddresses = struct {
 	L2Treasury:             common.HexToAddress("0x4200000000000000000000000000000000001102"),
 	L2DAFeeVault:           common.HexToAddress("0x4200000000000000000000000000000000001103"),
 	L2DARegistry:           common.HexToAddress("0x4200000000000000000000000000000000001105"),
-	L2ExecutorRegistry:     common.HexToAddress("0x4200000000000000000000000000000000001106"),
 	L2BridgeDispatcher:     common.HexToAddress("0x4200000000000000000000000000000000002000"),
 	L2Outbox:               common.HexToAddress("0x4200000000000000000000000000000000002001"),
 	L2NativeReserve:        common.HexToAddress("0x4200000000000000000000000000000000002100"),
@@ -50,8 +48,6 @@ func FeeVaultAddresses() (treasury, vault, registry common.Address) {
 	a := systemAddresses
 	return a.L2Treasury, a.L2DAFeeVault, a.L2DARegistry
 }
-
-func ExecutorRegistryAddress() common.Address { return systemAddresses.L2ExecutorRegistry }
 
 func RequestHubAddress() common.Address { return systemAddresses.L2RequestHub }
 

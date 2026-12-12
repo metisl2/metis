@@ -47,7 +47,7 @@ const manifest = JSON.parse(readFileSync("spec/genesis/manifest.json"));
 const {
   L2DARegistry: registry,
   L2DAFeeVault: vault,
-  L2ExecutorRegistry: executor,
+  L2FeeLedger: ledger,
 } = profile.SystemAddresses;
 const abi = parseAbi([
   "function owner() view returns (address)",
@@ -55,14 +55,12 @@ const abi = parseAbi([
   "function transferOwnership(address)",
   "function acceptOwnership()",
   "function withdraw(address,uint256)",
-  "function setExecutor(address)",
-  "function executor() view returns (address)",
 ]);
 const data = (functionName, ...args) => encodeFunctionData({ abi, functionName, args });
 const account = (id) => privateKeyToAccount(toHex(id, { size: 32 }));
-const [payer, old, nominee, executorOwner] = [3, 6, 7, 8].map(account);
+const [payer, old, nominee, feeOwner] = [3, 6, 7, 8].map(account);
 assert.equal(old.address, manifest.DAOwner);
-assert.equal(executorOwner.address, manifest.ExecutorOwner);
+assert.equal(feeOwner.address, manifest.FeeLedgerOwner);
 const recipient = "0x000000000000000000000000000000000000abcd";
 const daUnits = (input) => 128n + BigInt((input.length - 2) / 2);
 const nonce = new Map([[payer, 1]]);
@@ -158,7 +156,7 @@ async function run() {
   );
   const livePrice = fixturePublishedL1.daGasPrice;
   assert.equal(Number(await rpc("eth_chainId")), manifest.ChainID);
-  for (const who of [old, nominee, executorOwner])
+  for (const who of [old, nominee, feeOwner])
     await send(payer, who.address, "0x", 5000000000000000n, 1);
   await send(payer, vault, "0x", 321n, 1);
   const transfer = await send(old, registry, data("transferOwnership", nominee.address), 0n, 1);
@@ -177,34 +175,21 @@ async function run() {
     fullAmount,
   );
   assert.equal(await balance(vault, emptied), 0n);
-  await send(nominee, executor, data("setExecutor", old.address), 0n, 0);
-  const rotation = await send(executorOwner, executor, data("setExecutor", old.address), 0n, 1);
-  await send(executorOwner, vault, withdraw, 0n, 0);
-  const revoked = await send(executorOwner, executor, data("setExecutor", zeroAddress), 0n, 1);
-  await send(old, executor, data("setExecutor", old.address), 0n, 0);
-  const activated = await send(
-    executorOwner,
-    executor,
-    data("setExecutor", executorOwner.address),
-    0n,
-    1,
-  );
+  const nominate = data("transferOwnership", old.address);
+  await send(nominee, ledger, nominate, 0n, 0);
+  const nominated = await send(feeOwner, ledger, nominate, 0n, 1);
+  await send(feeOwner, vault, withdraw, 0n, 0);
+  await send(nominee, ledger, data("acceptOwnership"), 0n, 0);
+  const handedOver = await send(old, ledger, data("acceptOwnership"), 0n, 1);
+  await send(feeOwner, ledger, nominate, 0n, 0);
   assert.equal(await call(registry, data("owner"), transfer), old.address.toLowerCase());
   assert.equal(await call(registry, data("pendingOwner"), transfer), nominee.address.toLowerCase());
   assert.equal(await call(registry, data("owner"), accept), nominee.address.toLowerCase());
   assert.equal(await call(registry, data("pendingOwner"), accept), zeroAddress);
-  for (const [ref, worker] of [
-    [rotation, old.address],
-    [revoked, zeroAddress],
-    [activated, executorOwner.address],
-  ]) {
-    const record = await rpc("metis_getExecutor", ref);
-    assert.equal(record.BlockHash, ref.blockHash);
-    assert.equal(record.Registry.toLowerCase(), executor.toLowerCase());
-    assert.equal(record.Owner.toLowerCase(), executorOwner.address.toLowerCase());
-    assert.equal(record.PendingOwner, zeroAddress);
-    assert.equal(record.Executor.toLowerCase(), worker.toLowerCase());
-  }
+  assert.equal(await call(ledger, data("owner"), nominated), feeOwner.address.toLowerCase());
+  assert.equal(await call(ledger, data("pendingOwner"), nominated), old.address.toLowerCase());
+  assert.equal(await call(ledger, data("owner"), handedOver), old.address.toLowerCase());
+  assert.equal(await call(ledger, data("pendingOwner"), handedOver), zeroAddress);
   for (const [ref, owner, pendingOwner] of [
     [transfer, old.address, nominee.address],
     [accept, nominee.address, zeroAddress],

@@ -247,22 +247,6 @@ func TestSelectedGenesisArtifacts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Run("previous address source comment", func(t *testing.T) {
-		data := bytes.ReplaceAll(original, []byte(addressSourceHash.Hex()), []byte(generatedAddressSourceHash.Hex()))
-		if bytes.Equal(data, original) {
-			t.Fatal("artifact metadata lacks the current address source hash")
-		}
-		if err := os.WriteFile(source, data, 0600); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := Generate(network, selected); err != nil {
-			t.Fatal(err)
-		}
-		current, err := os.ReadFile(dump)
-		if err != nil || !bytes.Equal(current, published) {
-			t.Fatalf("the previous address source comment changed the dump: %v", err)
-		}
-	})
 	for _, tc := range []struct {
 		name, creationCode, want string
 		staleAddresses           bool
@@ -287,7 +271,7 @@ func TestSelectedGenesisArtifacts(t *testing.T) {
 				}
 				data = updated
 			case tc.staleAddresses:
-				data = bytes.ReplaceAll(original, []byte(addressSourceHash.Hex()), []byte(common.Hash{}.Hex()))
+				data = bytes.ReplaceAll(original, []byte(addressSourceHash.Hex()), []byte("0x8d80f21e0444b757175e5919cd5899b664290a7f1525b3c222324cf30bc804d1"))
 				if bytes.Equal(data, original) {
 					t.Fatal("artifact metadata lacks the current address source hash")
 				}

@@ -37,12 +37,10 @@ await withWalletFork(archive, block, m.ChainID, async (rpc) => {
     daOwner = wallet(key(6)),
     liquid = wallet(key(3)),
     next = wallet(privateKeyToAccount(generatePrivateKey()));
-  assert.equal(owner.account.address, getAddress(m.ExecutorOwner));
-  assert.equal(operator.account.address, getAddress(m.Operator));
+  assert.equal(owner.account.address, getAddress(m.FeeLedgerOwner));
   assert.equal(daOwner.account.address, getAddress(m.DAOwner));
   const art = (n) => load("contracts/out/" + n + ".sol/" + n + ".json").abi;
   const ledger = system.L2FeeLedger,
-    registry = system.L2ExecutorRegistry,
     eth = system.L2ETH;
   const get = (n, address, functionName, args = []) =>
     client.readContract({ abi: art(n), address, functionName, args });
@@ -92,9 +90,6 @@ await withWalletFork(archive, block, m.ChainID, async (rpc) => {
   );
   for (const signer of [next, daOwner])
     await pay(liquid, { to: signer.account.address, value: parseEther("0.02") });
-  await pay(owner, call("L2ExecutorRegistry", registry, "setExecutor", [liquid.account.address]));
-  assert.equal(await get("L2ExecutorRegistry", registry, "executor"), liquid.account.address);
-  assert.equal(await debt(), earned);
   const daRegistry = system.L2DARegistry;
   await pay(
     daOwner,
@@ -116,14 +111,11 @@ await withWalletFork(archive, block, m.ChainID, async (rpc) => {
   const first = await pay(owner, partial);
   assert.equal(await debt(), earned - half);
   const stale = quote("latest", next.account.address);
-  await pay(
-    owner,
-    call("L2ExecutorRegistry", registry, "transferOwnership", [next.account.address]),
-  );
+  await pay(owner, call("L2FeeLedger", ledger, "transferOwnership", [next.account.address]));
   assert.equal(quote("latest", next.account.address).from, owner.account.address);
-  const accepted = await pay(next, call("L2ExecutorRegistry", registry, "acceptOwnership", []));
+  const accepted = await pay(next, call("L2FeeLedger", ledger, "acceptOwnership", []));
   const denied = await pay(owner, stale, "reverted");
-  await pay(operator, stale, "reverted");
+  const workerDenied = await pay(operator, stale, "reverted");
   assert.equal(await debt(), earned - half);
   const current = quote("latest", next.account.address);
   assert.equal(current.from, next.account.address);
@@ -145,8 +137,8 @@ await withWalletFork(archive, block, m.ChainID, async (rpc) => {
       partialClaim: first.transactionHash,
       ownershipAccepted: accepted.transactionHash,
       vaultWithdrawal: withdrawal.transactionHash,
-      executor: liquid.account.address,
       staleOwner: denied.transactionHash,
+      workerDenied: workerDenied.transactionHash,
       finalClaim: last.transactionHash,
       duplicate: duplicate.transactionHash,
     }),

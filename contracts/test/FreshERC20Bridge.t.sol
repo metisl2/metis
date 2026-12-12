@@ -5,6 +5,7 @@ import {LegacyDisposition} from "../contracts/l2/bridge/LegacyDisposition.sol";
 import {LegacyTokenController, LEGACY_TOKEN_CONTROLLER} from "../contracts/l2/bridge/LegacyTokenController.sol";
 import {L2_ASSET_ADAPTER_REGISTRY} from "../contracts/l2/system/SystemAddresses.sol";
 import {InstanceTransition} from "../contracts/shared/bridge/OutboxInstances.sol";
+import {Vm} from "forge-std/Vm.sol";
 import {Test} from "forge-std/Test.sol";
 import {Hashes} from "@openzeppelin/contracts/utils/cryptography/Hashes.sol";
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
@@ -39,9 +40,26 @@ import {DevelopmentERC20} from "../contracts/dev/l1/DevelopmentERC20.sol";
 import {DevelopmentMETIS} from "../contracts/dev/l1/DevelopmentMETIS.sol";
 import {L2NativeReserve} from "../contracts/l2/bridge/L2NativeReserve.sol";
 import {L2BridgeETH} from "../contracts/l2/bridge/L2BridgeETH.sol";
-import {NativeTransfer, nativeTransferAddress} from "../contracts/shared/NativeTransfer.sol";
+import {DETERMINISTIC_FACTORY, NativeTransfer, nativeTransferAddress} from "../contracts/shared/NativeTransfer.sol";
 
 import {L2_NATIVE_RESERVE, L2_ETH, L2_OUTBOX, L2_BRIDGE_DISPATCHER} from "../contracts/l2/system/SystemAddresses.sol";
+
+/// @dev Invoke the genesis CREATE2 factory with the default-profile creation bytecode.
+function deployStandardToken(
+    Vm vm,
+    bytes32 assetId,
+    address underlying,
+    string memory name,
+    string memory symbol,
+    uint8 decimals
+) returns (BridgedERC20) {
+    bytes32 salt = keccak256(abi.encode(keccak256("METIS_BRIDGED_ERC20_CREATE2_V1"), assetId));
+    bytes memory code = vm.getCode("out/BridgedERC20.sol/BridgedERC20.json");
+    (bool ok, bytes memory deployed) =
+        DETERMINISTIC_FACTORY.call(bytes.concat(salt, code, abi.encode(underlying, name, symbol, decimals)));
+    require(ok && deployed.length == 20);
+    return BridgedERC20(address(bytes20(deployed)));
+}
 
 /// @dev Exercises production source principal and epoch logic with directly supplied test commitments.
 contract AssetSourceFixture is GenericOutbox, LegacyDisposition {
@@ -291,7 +309,7 @@ contract FreshERC20BridgeTest is AssetLifecycleFixture {
     uint256 private constant amount = 123456789;
 
     function setUp() external {
-        metisToken = new DevelopmentMETIS(address(this), 4 * amount);
+        metisToken = DevelopmentMETIS(deployCode("DevelopmentMETIS", abi.encode(address(this), 4 * amount)));
         l1Registry = AssetMappingRegistry(
             deployCode(
                 "AssetMappingRegistry.sol:AssetMappingRegistry",
@@ -310,11 +328,10 @@ contract FreshERC20BridgeTest is AssetLifecycleFixture {
         original = DevelopmentERC20(
             deployCode("DevelopmentERC20.sol:DevelopmentERC20", abi.encode("Test", "TT", address(this)))
         );
-        representation =
-            BridgedERC20(deployCode("BridgedERC20.sol:BridgedERC20", abi.encode(address(original), "Test", "TT", 6)));
+        asset = keccak256(abi.encode(keccak256("METIS_ASSET_ID_V1"), ethereum, uint8(1), address(original)));
+        representation = deployStandardToken(vm, asset, address(original), "Test", "TT", 6);
         ERC20Adapter a1 = new ERC20Adapter(l1Registry);
         ERC20Adapter a2 = new ERC20Adapter(l2Registry);
-        asset = keccak256(abi.encode(keccak256("METIS_ASSET_ID_V1"), ethereum, uint8(1), address(original)));
         mappingConfig = ERC20Mapping(
             ethereum,
             metis,
@@ -354,13 +371,13 @@ contract FreshERC20BridgeTest is AssetLifecycleFixture {
     }
 
     function _send(AssetSourceFixture source) private returns (bytes memory raw, bytes32 id) {
-        (bytes32 domain,, B.SourceFee memory fee) = source.quoteAssetFee(asset, 1);
+        (bytes32 domain,, B.SourceFee memory fee) = source.quoteAssetFee(asset, mappingConfig.version);
         B.AssetTransfer memory transfer =
-            B.AssetTransfer(asset, 1, source.direction(), amount, address(this), refundRecipient);
+            B.AssetTransfer(asset, mappingConfig.version, source.direction(), amount, address(this), refundRecipient);
         raw = abi.encode(B.Envelope(domain, 0, address(this), B.MessageType.AssetTransfer, fee, abi.encode(transfer)));
         bool native = address(source) == address(hub) ? mappingConfig.assetType == 2 : mappingConfig.assetType == 3;
         id = source.sendAsset{value: fee.amountWei + (native ? amount : 0)}(
-            asset, 1, amount, address(this), refundRecipient, domain, fee.feeVersion
+            asset, mappingConfig.version, amount, address(this), refundRecipient, domain, fee.feeVersion
         );
     }
 
@@ -640,10 +657,36 @@ contract FreshERC20BridgeTest is AssetLifecycleFixture {
 
     function _enableSuccessor() private {
         mappingConfig.version = 2;
+        ERC20Adapter replacement = new ERC20Adapter(l2Registry);
+        mappingConfig.l2Adapter = address(replacement);
+        mappingConfig.l2AdapterCode = address(replacement).codehash;
+        mappingConfig.serviceGasUnits = 60000;
         l2Registry.register(mappingConfig);
         l1Registry.register(mappingConfig);
         l1.prepare(asset, 2);
         outbox.enable(asset, 2, l1Registry.route(asset, 2).commitment);
+    }
+
+    function testUpgradePreservesAllowanceCustodyAndInFlightDeposit() external {
+        original.approve(address(escrow), 2 * amount);
+        (bytes memory deposit,) = _send(hub);
+        representation.approve(address(outbox), amount);
+        bytes32 oldCommitment = l2Registry.route(asset, 1).commitment;
+        _enableSuccessor();
+        assertEq(l1Registry.route(asset, 2).commitment, l2Registry.route(asset, 2).commitment);
+        assertNotEq(l2Registry.route(asset, 2).commitment, oldCommitment);
+        outbox.close(asset, 1, 2);
+        _deliver(hub, l2, deposit);
+        assertEq(representation.balanceOf(address(this)), amount);
+        assertEq(original.allowance(address(this), address(escrow)), amount);
+        assertEq(representation.allowance(address(this), address(outbox)), amount);
+        assertEq(escrow.lockedPrincipal(address(original)), amount);
+        (bytes memory withdrawal,) = _send(outbox);
+        _deliver(outbox, l1, withdrawal);
+        assertEq(representation.totalSupply(), 0);
+        assertEq(representation.allowance(address(this), address(outbox)), 0);
+        assertEq(escrow.lockedPrincipal(address(original)), 0);
+        assertEq(original.balanceOf(address(escrow)), 0);
     }
 
     function testEscrowRejectsInexactTokenReceipts() external {
@@ -680,6 +723,41 @@ contract FreshERC20BridgeTest is AssetLifecycleFixture {
         l1Registry.register(mappingConfig);
     }
 
+    function testFirstRegistrationRequiresCanonicalDeployment() external {
+        DevelopmentERC20 underlying =
+            DevelopmentERC20(deployCode("DevelopmentERC20", abi.encode("USD", "USD", address(this))));
+        bytes32 newAsset =
+            keccak256(abi.encode(keccak256("METIS_ASSET_ID_V1"), ethereum, uint8(1), address(underlying)));
+        mappingConfig.assetId = newAsset;
+        mappingConfig.l1Token = address(underlying);
+        BridgedERC20 wrong =
+            BridgedERC20(deployCode("BridgedERC20", abi.encode(address(underlying), "USD", "USD", uint8(6))));
+        mappingConfig.l2Token = address(wrong);
+        mappingConfig.l2TokenCode = address(wrong).codehash;
+        vm.expectRevert(AssetMappingRegistry.InvalidMapping.selector);
+        l2Registry.register(mappingConfig);
+        assertEq(l2Registry.standardRepresentation(newAsset), address(0));
+        assertEq(l2Registry.latestVersion(newAsset), 0);
+        assertEq(l2Registry.representedAsset(address(wrong)), bytes32(0));
+        BridgedERC20 standard = deployStandardToken(vm, newAsset, address(underlying), "USD", "USD", 6);
+        assertEq(address(standard).codehash, address(wrong).codehash);
+        mappingConfig.l2Token = address(standard);
+        l2Registry.register(mappingConfig);
+        assertEq(l2Registry.standardRepresentation(newAsset), address(standard));
+    }
+
+    function testOrdinaryVersionCannotRebindEvenToCanonicalDeployment() external {
+        BridgedERC20 second = deployStandardToken(vm, asset, address(original), "Second", "T2", 6);
+        mappingConfig.version = 2;
+        mappingConfig.l2Token = address(second);
+        mappingConfig.l2TokenCode = address(second).codehash;
+        vm.expectRevert(AssetMappingRegistry.InvalidMapping.selector);
+        l2Registry.register(mappingConfig);
+        assertEq(l2Registry.latestVersion(asset), 1);
+        assertEq(l2Registry.standardRepresentation(asset), address(representation));
+        assertEq(l1Registry.standardRepresentation(asset), address(0));
+    }
+
     function testTwoChainsMustMatchEntireDescriptor() external {
         mappingConfig.version = 2;
         l1Registry.register(mappingConfig);
@@ -690,6 +768,10 @@ contract FreshERC20BridgeTest is AssetLifecycleFixture {
         assertTrue(remote != l1Registry.route(asset, 2).commitment);
         vm.expectRevert(GenericOutbox.InvalidSend.selector);
         hub.enable(asset, 2, remote);
+        l1.prepare(asset, 2);
+        bytes32 l1Commitment = l1Registry.route(asset, 2).commitment;
+        vm.expectRevert(GenericOutbox.InvalidSend.selector);
+        outbox.enable(asset, 2, l1Commitment);
     }
 
     function testCloseRedemptionRequiresEquivalentOpenPath() external {

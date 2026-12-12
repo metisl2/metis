@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"math/big"
+	"slices"
 	"testing"
 	"time"
 
@@ -91,5 +92,172 @@ func TestTerminalMessageKind(t *testing.T) {
 		if (err == nil) != tc.valid || tc.valid && got != tc.word {
 			t.Fatal(tc, got, err)
 		}
+	}
+}
+
+func TestRestoreBatchAcrossDiscoveryCursor(t *testing.T) {
+	dir := t.TempDir()
+	account := txmanager.Domain{Genesis: common.Hash{1}, ChainID: big.NewInt(1), Sender: common.Address{9}}
+	domain := common.Hash{2}
+	now := time.Unix(100, 0)
+	q, err := OpenQueue(dir, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Discover(domain, 5, 1, now); err != nil {
+		t.Fatal(err)
+	}
+	items := []Reservation{
+		{Domain: domain, Due: Due{Nonce: 0}},
+		{Domain: domain, Due: Due{Nonce: 1}},
+		{Domain: domain, Due: Due{Nonce: 3}},
+	}
+	later := now.Add(time.Minute)
+	if err := q.RestoreBatch(items, later, 7); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Close(); err != nil {
+		t.Fatal(err)
+	}
+	q, err = OpenQueue(dir, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = q.Close() }()
+	restored, err := q.ReservedBatch(7)
+	if err != nil || len(restored) != 3 {
+		t.Fatal(restored, err)
+	}
+	for i, n := range []uint64{0, 1, 3} {
+		row := restored[i]
+		if row.Domain != domain || row.Due.Nonce != n || row.Due.TransactionNonce == nil || *row.Due.TransactionNonce != 7 {
+			t.Fatal("lost frozen order or nonce", row)
+		}
+	}
+	// Rebuild again from journal positions alone before discovery advances.
+	later = later.Add(time.Second)
+	again := []Reservation{
+		{Domain: domain, Due: Due{Nonce: 1}},
+		{Domain: domain, Due: Due{Nonce: 3}},
+	}
+	if err := q.RestoreBatch(again, later, 8); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := q.Ready(domain, later, 6)
+	if err != nil || len(rows) != 3 || rows[2].Nonce != 3 || rows[2].TransactionNonce == nil || *rows[2].TransactionNonce != 8 {
+		t.Fatal("repeated restoration left duplicate retries", rows, err)
+	}
+	// Settle one member before discovery reaches it. Leave another in flight.
+	if err := q.Update(domain, again[0].Due, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Discover(domain, 5, 4, now); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = q.Ready(domain, later, 6)
+	if err != nil || len(rows) != 4 {
+		t.Fatal(rows, err)
+	}
+	for i, n := range []uint64{2, 4, 0, 3} {
+		if rows[i].Nonce != n || (rows[i].TransactionNonce != nil) != (i >= 2) {
+			t.Fatal("discovery changed reservations or skipped a gap", rows)
+		}
+	}
+}
+
+func TestRestoreBatchReplacesStaleDomain(t *testing.T) {
+	account := txmanager.Domain{Genesis: common.Hash{1}, ChainID: big.NewInt(1), Sender: common.Address{9}}
+	q, err := OpenQueue(t.TempDir(), account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = q.Close() }()
+	a, b := common.Hash{1}, common.Hash{2}
+	now := time.Unix(100, 0)
+	later := now.Add(time.Minute)
+	stale := []Reservation{{Domain: a}, {Domain: a, Due: Due{Nonce: 1}}}
+	if err := q.RestoreBatch(stale, later, 7); err != nil {
+		t.Fatal(err)
+	}
+	// A row can be retired independently while the queue has no journal entry.
+	if err := q.Update(a, stale[0].Due, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	current := []Reservation{{Domain: b}, {Domain: b, Due: Due{Nonce: 1}}}
+	if err := q.RestoreBatch(current, now, 7); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := q.Ready(a, later, 3)
+	if err != nil || len(rows) != 1 || rows[0].Nonce != 1 || rows[0].TransactionNonce != nil || !rows[0].ReadyAt(now) {
+		t.Fatal("stale domain should retain only its outstanding message", rows, err)
+	}
+	if err := q.RetryBatch(7, later); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.RestoreBatch(current, now, 7); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range current {
+		if item.Domain != b || item.Due.ReadyAt(now) || !item.Due.ReadyAt(later) || item.Due.Failures != 1 {
+			t.Fatal("matching journal bypassed retry backoff", item)
+		}
+	}
+}
+
+func TestRestoreBatchChecksLiveRows(t *testing.T) {
+	start := time.Unix(100, 0)
+	later := start.Add(time.Second)
+	other := uint64(8)
+	for _, tc := range []struct {
+		name   string
+		member int
+		at     *time.Time
+		owner  *uint64
+	}{
+		{"moved", 0, &later, nil},
+		{"removed", 1, nil, nil},
+		{"unbound", 1, &start, nil},
+		{"reassigned", 1, &start, &other},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := txmanager.Domain{Genesis: common.Hash{1}, ChainID: big.NewInt(1), Sender: common.Address{9}}
+			q, err := OpenQueue(t.TempDir(), account)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = q.Close() }()
+			domain := common.Hash{2}
+			positions := []Reservation{{Domain: domain}, {Domain: domain, Due: Due{Nonce: 1}}}
+			stored := slices.Clone(positions)
+			if err := q.Reserve(stored, start, 7); err != nil {
+				t.Fatal(err)
+			}
+			if err := q.Update(domain, stored[tc.member].Due, tc.at, tc.owner, nil); err != nil {
+				t.Fatal(err)
+			}
+			restoreAt := later.Add(500 * time.Millisecond)
+			if err := q.RestoreBatch(positions, restoreAt, 7); err != nil {
+				t.Fatal(err)
+			}
+			for _, item := range positions {
+				if item.Due.ReadyAt(later) || !item.Due.ReadyAt(restoreAt) || item.Due.TransactionNonce == nil || *item.Due.TransactionNonce != 7 {
+					t.Errorf("stale batch reused: %+v", item.Due)
+				}
+			}
+			// Rebroadcast replaces the restored due keys with the next retry.
+			retry := later.Add(time.Second)
+			if err := q.Reserve(positions, retry, 7); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := q.Ready(domain, retry, 3)
+			if err != nil || len(rows) != 2 {
+				t.Fatal("unexpected rows after rebroadcast", rows, err)
+			}
+			for i, row := range rows {
+				if row.Nonce != uint64(i) || row.TransactionNonce == nil || *row.TransactionNonce != 7 {
+					t.Fatal("lost batch reservation", rows)
+				}
+			}
+		})
 	}
 }

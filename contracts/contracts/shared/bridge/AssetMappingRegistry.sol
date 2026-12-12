@@ -12,7 +12,9 @@ import {
     IAssetDispositionContext
 } from "./AssetDisposition.sol";
 
-import {nativeTransferAddress} from "../NativeTransfer.sol";
+import {Create2} from "@openzeppelin/contracts/utils/Create2.sol";
+import {StorageSlot} from "@openzeppelin/contracts/utils/StorageSlot.sol";
+import {DETERMINISTIC_FACTORY, nativeTransferAddress} from "../NativeTransfer.sol";
 import {BridgeCodec as B} from "./BridgeCodec.sol";
 
 uint8 constant STANDARD_ERC20 = 1;
@@ -164,6 +166,35 @@ contract AssetMappingRegistry is Ownable2StepUpgradeable {
         _register(m, BRIDGED_ERC20, bytes32(0));
     }
 
+    /// @notice Return the ordinary L2 representation first registered for the asset, or zero if unbound.
+    /// @param assetId Ethereum asset identity.
+    /// @return The canonical standard representation. Only the Metis registry establishes this binding.
+    function standardRepresentation(bytes32 assetId) external view returns (address) {
+        return _representationSlot(assetId).value;
+    }
+
+    // Domain-separated so that inherited historical registry storage keeps its original slots.
+    function _representationSlot(bytes32 assetId) private pure returns (StorageSlot.AddressSlot storage) {
+        return StorageSlot.getAddressSlot(keccak256(abi.encode(keccak256("METIS_STANDARD_REPRESENTATION_V1"), assetId)));
+    }
+
+    function _bindStandardRepresentation(ERC20Mapping calldata m) private {
+        StorageSlot.AddressSlot storage binding = _representationSlot(m.assetId);
+        if (binding.value != address(0)) {
+            require(binding.value == m.l2Token, InvalidMapping());
+            return;
+        }
+        IERC20Metadata token = IERC20Metadata(m.l2Token);
+        bytes32 salt = keccak256(abi.encode(keccak256("METIS_BRIDGED_ERC20_CREATE2_V1"), m.assetId));
+        bytes32 initHash = keccak256(
+            bytes.concat(
+                type(BridgedERC20).creationCode, abi.encode(m.l1Token, token.name(), token.symbol(), m.decimals)
+            )
+        );
+        require(Create2.computeAddress(salt, initHash, DETERMINISTIC_FACTORY) == m.l2Token, InvalidMapping());
+        binding.value = m.l2Token;
+    }
+
     function _register(ERC20Mapping calldata m, uint8 standardKind, bytes32 migrationApproval)
         internal
         returns (bytes32 commitment)
@@ -211,8 +242,12 @@ contract AssetMappingRegistry is Ownable2StepUpgradeable {
             );
         }
         if (!native) require(IERC20Metadata(token).decimals() == m.decimals, InvalidMapping());
-        if (onEthereum) require(IBridgeCustody(source).escrow() == m.l1Escrow, InvalidMapping());
-        else if (m.assetType == STANDARD_ERC20) require(BridgedERC20(token).l1Token() == m.l1Token, InvalidMapping());
+        if (onEthereum) {
+            require(IBridgeCustody(source).escrow() == m.l1Escrow, InvalidMapping());
+        } else if (m.assetType == STANDARD_ERC20) {
+            require(BridgedERC20(token).l1Token() == m.l1Token, InvalidMapping());
+            if (standardKind == BRIDGED_ERC20) _bindStandardRepresentation(m);
+        }
         bytes32 previousAsset = representedAsset[m.l2Token];
         require(previousAsset == 0 || previousAsset == m.assetId, InvalidMapping());
         representedAsset[m.l2Token] = m.assetId;

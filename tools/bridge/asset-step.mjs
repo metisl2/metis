@@ -16,6 +16,8 @@ import {
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { bridgeRootIdentityID } from "@metisl2/sdk/bridge";
+import { parseWalletMessage } from "@metisl2/sdk/wallet";
+import { standardTokenDeployment } from "./standard-token.mjs";
 import { acceptedSlots, implementationSlot } from "../da/accepted-layout.mjs";
 
 const tag = (name) => keccak256(stringToHex("METIS_" + name + "_V1"));
@@ -34,6 +36,7 @@ const l1Recipient = "0x000000000000000000000000000000000000b101",
 
 export async function assetStep({
   action,
+  worker,
   cfg,
   m,
   a,
@@ -58,6 +61,7 @@ export async function assetStep({
   cli,
   abi,
 }) {
+  const retirementWorker = privateKeyToAccount(toHex(11, { size: 32 })).address;
   const address = wallet.account.address;
   const sendL1 = (name, to, method, args) => txL1({ to, data: calldata(name, method, args) });
   const kind = process.env.METIS_BRIDGE_ASSET ?? "asset";
@@ -66,7 +70,7 @@ export async function assetStep({
     metis = kind === "metis",
     native = eth || metis;
   const mixed = process.env.METIS_BRIDGE_MIXED === "1";
-  const versions = native ? [1, 2] : [1];
+  const versions = [1, 2];
   const successorsFirst = [...cfg.outboxInstances.m2e].reverse();
   const switched = successorsFirst.length > 1;
   const assetType = eth ? 2 : metis ? 3 : 1;
@@ -128,31 +132,32 @@ export async function assetStep({
   };
   if (action === "asset-deploy") {
     const nonce = await l2.getTransactionCount({ address: m.LiquidRecipient });
-    const deploy = async (name, path, args) => {
-      const art = load("contracts/out/" + path + ".sol/" + name + ".json");
-      await sign(
-        3,
-        undefined,
-        encodeDeployData({ abi: art.abi, bytecode: art.bytecode.object, args }),
-      );
-    };
-    await deploy("ERC20Adapter", "AssetMappingRegistry", [a.L2AssetAdapterRegistry]);
-    if (!native)
-      await deploy("BridgedERC20", "BridgedERC20", [
-        cfg.l1Token,
+    const adapter = getContractAddress({ from: m.LiquidRecipient, nonce: BigInt(nonce) });
+    const artifact = load("contracts/out/AssetMappingRegistry.sol/ERC20Adapter.json");
+    await sign(
+      3,
+      undefined,
+      encodeDeployData({
+        abi: artifact.abi,
+        bytecode: artifact.bytecode.object,
+        args: [a.L2AssetAdapterRegistry],
+      }),
+    );
+    let token = eth ? a.L2ETH : a.L2NativeReserve;
+    if (!native) {
+      const deployment = standardTokenDeployment(
+        asset,
+        l1Token,
         "Bridged Development USD",
         "bDUSD",
         6,
-      ]);
-    await sign(3, m.Operator, "0x", 80000000000000000n);
-    save("asset-addresses.json", {
-      adapter: getContractAddress({ from: m.LiquidRecipient, nonce: BigInt(nonce) }),
-      token: eth
-        ? a.L2ETH
-        : metis
-          ? a.L2NativeReserve
-          : getContractAddress({ from: m.LiquidRecipient, nonce: BigInt(nonce + 1) }),
-    });
+      );
+      token = deployment.address;
+      if (!(await l2.getCode({ address: token })))
+        await sign(3, deployment.factory, deployment.data);
+    }
+    await sign(3, worker, "0x", 80000000000000000n);
+    save("asset-addresses.json", { adapter, token });
     return;
   }
   const addresses = load(file("asset-addresses.json"));
@@ -188,6 +193,29 @@ export async function assetStep({
     };
     for (const version of versions) {
       mapping.version = version;
+      if (!native && version === 2) mapping.serviceGasUnits = 60000n;
+      if (!native) {
+        for (const [client, registry, account] of [
+          [l1, cfg.l1Registry, address],
+          [l2, a.L2AssetAdapterRegistry, m.LiquidRecipient],
+        ]) {
+          // A resumed ceremony may already have mined this registration on Ethereum.
+          // txL1 will verify the receipt for its journaled transaction.
+          if (
+            client === l1 &&
+            process.env.METIS_BRIDGE_CEREMONY &&
+            (await read(l1, "AssetMappingRegistry", registry, "latestVersion", [asset])) >= version
+          )
+            continue;
+          await client.simulateContract({
+            address: registry,
+            account,
+            abi: abi("AssetMappingRegistry"),
+            functionName: "register",
+            args: [mapping],
+          });
+        }
+      }
       await sendL1("AssetMappingRegistry", cfg.l1Registry, "register", [mapping]);
       await sign(
         3,
@@ -204,6 +232,27 @@ export async function assetStep({
   ]);
   assert.equal(left.commitment, right.commitment);
   if (action === "asset-prepare-l1") {
+    if (!native) {
+      assert.equal(
+        await read(l2, "AssetMappingRegistry", a.L2AssetAdapterRegistry, "standardRepresentation", [
+          asset,
+        ]),
+        token,
+      );
+      const l1v2 = await read(l1, "AssetMappingRegistry", cfg.l1Registry, "route", [asset, 2]);
+      const l2v2 = await read(l2, "AssetMappingRegistry", a.L2AssetAdapterRegistry, "route", [
+        asset,
+        2,
+      ]);
+      assert.equal(l1v2.commitment, l2v2.commitment);
+      assert.notEqual(l1v2.commitment, left.commitment);
+      save("asset-registration.json", {
+        asset,
+        l1Token,
+        l2Token: token,
+        versions: [left.commitment, l1v2.commitment],
+      });
+    }
     const { height, id } = await accepted("asset-bootstrap");
     for (const version of versions) {
       for (const { domain } of successorsFirst) {
@@ -363,14 +412,8 @@ export async function assetStep({
         );
         await txL1(generic);
         genericFee = BigInt(generic.value);
-        assert.equal(await l2.getCode({ address: m.Operator }), undefined);
-        const wait = cli(
-          "prepare-send",
-          "e2m",
-          m.Operator,
-          "0x",
-          String(m.GenericBridge.MaxTargetGas),
-        );
+        assert.equal(await l2.getCode({ address: worker }), undefined);
+        const wait = cli("prepare-send", "e2m", worker, "0x", String(m.GenericBridge.MaxTargetGas));
         await txL1(wait);
         waitingFee = BigInt(wait.value);
         const failed = cli(
@@ -420,7 +463,7 @@ export async function assetStep({
       assert.equal(assetResult.Transaction, genericResult.Transaction);
       assert.equal(assetResult.Transaction, failedResult.Transaction);
       const tx = await l2.getTransaction({ hash: assetResult.Transaction });
-      assert.equal(tx.from.toLowerCase(), m.Operator.toLowerCase());
+      assert.equal(tx.from.toLowerCase(), worker.toLowerCase());
       const sourceLogs = await events(l1, "L1BridgeHub", cfg.l1Hub, "MessageAppended");
       assert.equal(sourceLogs.length, 5);
       for (const [position, result, outcome] of [
@@ -439,22 +482,48 @@ export async function assetStep({
         0,
       );
       assert.equal(BigInt(failedResult.EarnedWei), BigInt(baseline.failedFee));
-      const amount =
-        BigInt(assetResult.EarnedWei) +
-        BigInt(genericResult.EarnedWei) +
-        BigInt(failedResult.EarnedWei);
+      assert.equal(BigInt(assetResult.EarnedWei), 0n);
+      const assetFee = parseWalletMessage(sourceLogs[0].args.envelope).fee.amountWei;
+      const workerFee = BigInt(genericResult.EarnedWei) + BigInt(failedResult.EarnedWei);
+      const amount = assetFee + workerFee;
       const accruals = await events(l2, "L2FeeLedger", a.L2FeeLedger, "ExecutorFeeAccrued");
-      assert.equal(accruals.length, 1);
-      assert.equal(accruals[0].transactionHash, tx.hash);
-      assert.equal(accruals[0].args.amountWei, amount);
+      assert.equal(accruals.length, 2);
+      const publicTx = await l2.getTransaction({ hash: accruals[0].transactionHash });
+      assert.equal(publicTx.from.toLowerCase(), m.LiquidRecipient.toLowerCase());
+      assert.equal(accruals[0].args.amountWei, assetFee);
+      assert.equal(accruals[1].transactionHash, tx.hash);
+      assert.equal(accruals[1].args.amountWei, workerFee);
+      const executions = await events(
+        l2,
+        "L2BridgeDispatcher",
+        a.L2BridgeDispatcher,
+        "MessageExecuted",
+      );
+      assert.deepEqual(
+        executions.map((event) => [event.args.messageID, event.transactionHash]),
+        [
+          [assetResult.Message, publicTx.hash],
+          [genericResult.Message, tx.hash],
+          [failedResult.Message, tx.hash],
+        ],
+      );
       assert.equal(await read(l2, "L2FeeLedger", a.L2FeeLedger, "claimableETHWei", []), amount);
       save("mixed-delivery.json", {
-        transaction: tx.hash,
-        operator: tx.from,
-        earned: amount,
-        asset: assetResult,
-        generic: genericResult,
-        failed: failedResult,
+        publicDelivery: {
+          transaction: publicTx.hash,
+          sender: publicTx.from,
+          message: assetResult.Message,
+          earnedWei: assetFee,
+        },
+        workerBatch: {
+          transaction: tx.hash,
+          sender: tx.from,
+          earnedWei: workerFee,
+          asset: assetResult,
+          generic: genericResult,
+          failed: failedResult,
+        },
+        claimableETHWei: amount,
         waiting: sourceLogs[2].args.messageID,
       });
     }
@@ -497,7 +566,7 @@ export async function assetStep({
       await sign(3, a.L2Outbox, calldata("L2Outbox", "closeAssetSending", [outbound, asset, 1, 2]));
   } else if (action === "asset-successor-burn") {
     assert.equal(outbound, cfg.outboxInstances.m2e[1].domain);
-    const tx = cli("prepare-send", "m2e", "asset", asset, "1", "1", address, m.LiquidRecipient);
+    const tx = cli("prepare-send", "m2e", "asset", asset, "2", "1", address, m.LiquidRecipient);
     await sign(3, tx.to, tx.data, BigInt(tx.value));
   } else if (action === "asset-retire") {
     const [
@@ -519,15 +588,9 @@ export async function assetStep({
         entry(p, key).proof,
       ]),
     );
-    const replacement = privateKeyToAccount(toHex(11, { size: 32 })).address;
     await sign(3, a.L2BridgeDispatcher, calldata("L2BridgeDispatcher", "pauseDelivery", [true]));
-    await sign(3, replacement, "0x", 25000000000000000n);
-    await sign(3, m.ExecutorOwner, "0x", 25000000000000000n);
-    await sign(
-      8,
-      a.L2ExecutorRegistry,
-      calldata("L2ExecutorRegistry", "setExecutor", [replacement]),
-    );
+    await sign(3, retirementWorker, "0x", 25000000000000000n);
+    await sign(3, m.FeeLedgerOwner, "0x", 25000000000000000n);
   } else if (action === "asset-release") {
     const { height, id, record } = await accepted("asset-return");
     const releasedRoots = [];
@@ -656,19 +719,17 @@ export async function assetStep({
       signed.push(raw);
     } else await sign(3, refund.to, refund.data);
     const accruals = await events(l2, "L2FeeLedger", a.L2FeeLedger, "ExecutorFeeAccrued");
-    assert.equal(accruals.length, 2);
+    assert.equal(accruals.length, mixed ? 3 : 2);
     const workers = await Promise.all(
       accruals.map(({ transactionHash }) => l2.getTransaction({ hash: transactionHash })),
     );
-    assert.equal(workers[0].from.toLowerCase(), m.Operator.toLowerCase());
-    assert.equal(
-      workers[1].from.toLowerCase(),
-      privateKeyToAccount(toHex(11, { size: 32 })).address.toLowerCase(),
-    );
+    if (mixed) assert.equal(workers[0].from.toLowerCase(), m.LiquidRecipient.toLowerCase());
+    assert.equal(workers.at(-2).from.toLowerCase(), worker.toLowerCase());
+    assert.equal(workers.at(-1).from.toLowerCase(), retirementWorker.toLowerCase());
     const earned = accruals.reduce((sum, event) => sum + event.args.amountWei, 0n);
     assert.equal(await read(l2, "L2FeeLedger", a.L2FeeLedger, "claimableETHWei"), earned);
-    const beforeClaim = await read(l2, "L2BridgeETH", a.L2ETH, "balanceOf", [m.ExecutorOwner]);
-    await sign(8, a.L2FeeLedger, calldata("L2FeeLedger", "claimAllETH", [m.ExecutorOwner]));
+    const beforeClaim = await read(l2, "L2BridgeETH", a.L2ETH, "balanceOf", [m.FeeLedgerOwner]);
+    await sign(8, a.L2FeeLedger, calldata("L2FeeLedger", "claimAllETH", [m.FeeLedgerOwner]));
     save("asset-refund-l2.json", { messageID: entitlement.messageID, earned, beforeClaim });
   } else if (action === "asset-audit") {
     const { id } = await accepted("asset-refunded");
@@ -679,7 +740,7 @@ export async function assetStep({
       BigInt(earned),
     );
     assert.equal(
-      await read(l2, "L2BridgeETH", a.L2ETH, "balanceOf", [m.ExecutorOwner]),
+      await read(l2, "L2BridgeETH", a.L2ETH, "balanceOf", [m.FeeLedgerOwner]),
       BigInt(beforeClaim) + BigInt(earned),
     );
     const base = load(file("asset-locked.json"));

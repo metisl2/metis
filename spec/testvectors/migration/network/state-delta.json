@@ -248,33 +248,6 @@
     ]
   },
   {
-    "Address": "0x4200000000000000000000000000000000001106",
-    "Reason": "controlled genesis allocation",
-    "ApprovalRef": "controlled-fixture",
-    "Source": null,
-    "Baseline": null,
-    "Target": {
-      "Nonce": 1,
-      "Balance": "0",
-      "CodeHash": "0x1802aca8d5803e688154a04e448650d4870025968274c5040b5c517f0093043e",
-      "StorageRoot": "0x87a7ca2e8e95cb4672d05cb76722fa9888283de5004e389af41c3dbba9ffdcc3"
-    },
-    "ChangedKeys": [
-      {
-        "Key": "0x290decd9548b62a8d60345a988386fc84ba6bc95484008f6362f93160ef3e563",
-        "Source": "0x0000000000000000000000000000000000000000000000000000000000000000",
-        "Baseline": "0x0000000000000000000000000000000000000000000000000000000000000000",
-        "Target": "0x000000000000000000000000f1f6619b38a98d6de0800f1defc0a6399eb6d30c"
-      },
-      {
-        "Key": "0x405787fa12a823e0f2b7631cc41b3ba8828b3321ca811111fa75cd3aa3bb5ace",
-        "Source": "0x0000000000000000000000000000000000000000000000000000000000000000",
-        "Baseline": "0x0000000000000000000000000000000000000000000000000000000000000000",
-        "Target": "0x000000000000000000000000f7edc8fa1ecc32967f827c9043fcae6ba73afa5c"
-      }
-    ]
-  },
-  {
     "Address": "0x4200000000000000000000000000000000002000",
     "Reason": "controlled genesis allocation",
     "ApprovalRef": "controlled-fixture",
@@ -283,7 +256,7 @@
     "Target": {
       "Nonce": 1,
       "Balance": "0",
-      "CodeHash": "0xc4458c1e14dd89b0528476f144ce95e41d7ab30284c8c0a5234e3793fff17e3a",
+      "CodeHash": "0xee6f32e781c33180915380d7afe7986cf2e59da6561e7f33344c665df808a3b8",
       "StorageRoot": "0xd5e149b77952519e0bfc7fdc23a0e7e19d111f21a2e451bd76243eb75d101c19"
     },
     "ChangedKeys": [
@@ -504,7 +477,7 @@
     "Target": {
       "Nonce": 1,
       "Balance": "0",
-      "CodeHash": "0x500aeb543dddf55ad54cf3e44d24d37ff2d31f510f9ee34c3ee50b600f781387",
+      "CodeHash": "0x95854bf907a24c0bd531bc525110ac0984aa61b6cf13fd483e0fecbac4383c53",
       "StorageRoot": "0x949e1d407da38ed1acd1a1bc647d2245a1c1ed21ddd11f727b40bf2ee6d70b6e"
     },
     "ChangedKeys": [
@@ -544,9 +517,17 @@
     "Target": {
       "Nonce": 1,
       "Balance": "0",
-      "CodeHash": "0x4d9ca8881a54703a5fd0316d1031f5ae969bce4fd301a0012f020a28a460953a",
-      "StorageRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"
-    }
+      "CodeHash": "0x4187ce60544ce969c5f96f43ba95c17bf15c818b1d65ac8336c156401864bc09",
+      "StorageRoot": "0x0411be897f77a217128edcfba2a7d95e66c572a4cba01d53110422e6fad3e01a"
+    },
+    "ChangedKeys": [
+      {
+        "Key": "0x290decd9548b62a8d60345a988386fc84ba6bc95484008f6362f93160ef3e563",
+        "Source": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "Baseline": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "Target": "0x000000000000000000000000f1f6619b38a98d6de0800f1defc0a6399eb6d30c"
+      }
+    ]
   },
   {
     "Address": "0x4200000000000000000000000000000000002301",

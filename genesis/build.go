@@ -715,7 +715,6 @@ var (
 	escrowLiabilityMethod        = abimethod.New("escrowLiability()")
 	availableBalanceMethod       = abimethod.New("availableBalance()")
 	pendingOwnerMethod           = abimethod.New("pendingOwner()")
-	executorMethod               = abimethod.New("executor()")
 	totalSupplyMethod            = abimethod.New("totalSupply()")
 	genesisExecutionHeightMethod = abimethod.New("genesisExecutionHeight()")
 	sourceDomainMethod           = abimethod.New("sourceDomain()")
@@ -782,9 +781,10 @@ func (i *Image) checkContracts(cfg *runtime.Config) error {
 		{systemAddresses.L2DAFeeVault, availableBalanceMethod, nil, number(0)},
 		{systemAddresses.L2DARegistry, ownerMethod, nil, word(m.DAOwner)},
 		{systemAddresses.L2DARegistry, pendingOwnerMethod, nil, number(0)},
-		{systemAddresses.L2ExecutorRegistry, ownerMethod, nil, word(m.ExecutorOwner)},
-		{systemAddresses.L2ExecutorRegistry, pendingOwnerMethod, nil, number(0)},
-		{systemAddresses.L2ExecutorRegistry, executorMethod, nil, word(m.Operator)},
+		{systemAddresses.L2FeeLedger, ownerMethod, nil, word(m.FeeLedgerOwner)},
+		{systemAddresses.L2FeeLedger, pendingOwnerMethod, nil, number(0)},
+		{systemAddresses.L2FeeLedger, totalEarnedETHWeiMethod, nil, number(0)},
+		{systemAddresses.L2FeeLedger, totalClaimedETHWeiMethod, nil, number(0)},
 	}
 	expectedSupply := make([]byte, 32)
 	if m.Migration != nil {
@@ -821,8 +821,6 @@ func (i *Image) checkContracts(cfg *runtime.Config) error {
 			{a.L2Outbox, executionCheckpointMethod, nil, make([]byte, 96)},
 			{a.L2BridgeDispatcher, receivePreparedMethod, domain[:], number(0)},
 			{a.L2CallerFactory, dispatcherMethod, nil, word(a.L2BridgeDispatcher)},
-			{a.L2FeeLedger, totalEarnedETHWeiMethod, nil, number(0)},
-			{a.L2FeeLedger, totalClaimedETHWeiMethod, nil, number(0)},
 			{a.L2BridgeFeeVault, availableBalanceMethod, nil, number(0)},
 		}...)
 	}

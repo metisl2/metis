@@ -55,6 +55,7 @@ const calldata = (name, functionName, args) =>
   encodeFunctionData({ abi: abi(name), functionName, args });
 const signers = new Map(),
   signed = [];
+const worker = privateKeyToAccount(toHex(9, { size: 32 })).address;
 const sign = async (id, to, data, value = 0n) => {
   const account = privateKeyToAccount(toHex(id, { size: 32 }));
   const nonce =
@@ -167,6 +168,7 @@ if (action.startsWith("asset-")) {
     });
   await assetStep({
     action,
+    worker,
     cfg,
     m,
     a,
@@ -245,7 +247,7 @@ if (action.startsWith("asset-")) {
     const targetData = maxData("DevelopmentERC20", "approve", [m.LiquidRecipient, 1n]);
     const send = cli("prepare-send", "m2e", cfg.l1Token, targetData, gas);
     await sign(3, send.to, send.data, BigInt(send.value));
-    for (const address of [m.Operator, m.ExecutorOwner])
+    for (const address of [worker, m.FeeLedgerOwner])
       await sign(3, address, "0x", 80000000000000000n);
   }
 } else if (action === "deliver-l1") {
@@ -295,8 +297,8 @@ if (action.startsWith("asset-")) {
   });
   // An EOA remains a legal waiting Generic target. Its earlier nonce must
   // not block execution or earn a fee from the later, ready message.
-  assert.equal(await l2.getCode({ address: m.Operator }), undefined);
-  const waiting = cli("prepare-send", "e2m", m.Operator, "0x", gas);
+  assert.equal(await l2.getCode({ address: worker }), undefined);
+  const waiting = cli("prepare-send", "e2m", worker, "0x", gas);
   await txL1(waiting);
   const send = cli(
     "prepare-send",
@@ -337,11 +339,10 @@ if (action.startsWith("asset-")) {
   const claim = await prepareFeeClaim(
     l2,
     (await l2.getBlock()).hash,
-    a.L2ExecutorRegistry,
     a.L2FeeLedger,
-    m.ExecutorOwner,
+    m.FeeLedgerOwner,
   );
-  assert.equal(claim.from.toLowerCase(), m.ExecutorOwner.toLowerCase());
+  assert.equal(claim.from.toLowerCase(), m.FeeLedgerOwner.toLowerCase());
   await sign(8, claim.to, claim.data);
   assert.equal(
     await l2.getBalance({ address: a.L2BridgeFeeVault }),
@@ -384,7 +385,10 @@ if (action.startsWith("asset-")) {
   );
 } else if (action === "audit") {
   const { fee, block, waiting, batch, multi } = load(file("l1-send.json"));
-  assert.equal(await read(l2, "L2BridgeETH", a.L2ETH, "balanceOf", [m.ExecutorOwner]), BigInt(fee));
+  assert.equal(
+    await read(l2, "L2BridgeETH", a.L2ETH, "balanceOf", [m.FeeLedgerOwner]),
+    BigInt(fee),
+  );
   assert.equal(await read(l2, "L2FeeLedger", a.L2FeeLedger, "totalClaimedETHWei"), BigInt(fee));
   assert.equal(await l2.getBalance({ address: a.L2BridgeFeeVault }), 0n);
   assert.equal(
@@ -439,7 +443,7 @@ if (action.startsWith("asset-")) {
   ]);
   await assertCallerApprovals(l2, "L2BridgeETH", a.L2ETH, caller);
   const cached = cli("prepare-execution", "e2m", String(delivered.sourceNonce), "cached", block);
-  await l2.call({ account: m.Operator, to: cached.to, data: cached.data });
+  await l2.call({ account: worker, to: cached.to, data: cached.data });
   save("cache-vector.json", {
     ...(await cacheVector(l2, a, m, cfg, route, abi, cached.data)),
     fee: Number(first.fee.amountWei),

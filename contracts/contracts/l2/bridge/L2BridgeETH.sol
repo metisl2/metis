@@ -8,7 +8,7 @@ import {Unauthorized} from "../system/SystemAccess.sol";
 /// @notice Bridge-enabled runtime at the historical L2ETH address, with the same storage layout.
 contract L2BridgeETH is L2ETH, BridgeAssetToken {
     /// @notice Mint the L2 Ether representation of an earned Ethereum service fee. Only the fixed fee ledger may call.
-    /// @param recipient Recipient chosen by the claiming executor owner.
+    /// @param recipient Recipient chosen by the Fee Ledger Owner.
     /// @param amountWei Earned fee in wei.
     function mintL1BridgeFee(address recipient, uint256 amountWei) external {
         require(msg.sender == L2_FEE_LEDGER, Unauthorized());

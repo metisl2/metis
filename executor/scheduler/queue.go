@@ -33,7 +33,7 @@ func OpenQueue(path string, account txmanager.Domain) (*Queue, error) {
 	if account.ChainID == nil || account.ChainID.Sign() <= 0 || account.Genesis == (common.Hash{}) || account.Sender == (common.Address{}) {
 		return nil, errors.New("missing working-account domain for scheduling ledger")
 	}
-	// Preserve old signed liabilities when the active operator changes.
+	// Preserve old signed liabilities when spending permission changes.
 	dir := filepath.Join(path, account.Genesis.Hex(), account.ChainID.String(), account.Sender.Hex())
 	db, err := pebble.Open(dir, &pebble.Options{})
 	if err != nil {
@@ -53,27 +53,43 @@ func millis(t time.Time) uint64 {
 
 func (d Due) ReadyAt(t time.Time) bool { return d.At <= millis(t) }
 
+func duePrefix(domain common.Hash) []byte {
+	return append([]byte("due/"), domain[:]...)
+}
+
+func cursorKey(domain common.Hash) []byte {
+	return append([]byte("discovered/"), domain[:]...)
+}
+
 func dueKey(domain common.Hash, d Due) []byte {
-	key := append([]byte("due/"), domain[:]...)
+	key := duePrefix(domain)
 	key = binary.BigEndian.AppendUint64(key, d.At)
 	return binary.BigEndian.AppendUint64(key, d.Nonce)
 }
 
+func earlyKey(domain common.Hash, nonce uint64) []byte {
+	return binary.BigEndian.AppendUint64(append([]byte("early/"), domain[:]...), nonce)
+}
+
+func (q *Queue) discovered(domain common.Hash) (uint64, error) {
+	v, c, err := q.db.Get(cursorKey(domain))
+	if errors.Is(err, pebble.ErrNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = c.Close() }()
+	if len(v) != 8 {
+		return 0, errors.New("invalid discovery cursor")
+	}
+	return binary.BigEndian.Uint64(v), nil
+}
+
 // Discover atomically registers a bounded prefix of previously unseen nonces.
 func (q *Queue) Discover(domain common.Hash, count, limit uint64, now time.Time) error {
-	cursor := append([]byte("discovered/"), domain[:]...)
-	v, c, err := q.db.Get(cursor)
-	var next uint64
-	switch {
-	case err == nil:
-		if len(v) != 8 {
-			_ = c.Close()
-			return errors.New("invalid discovery cursor")
-		}
-		next = binary.BigEndian.Uint64(v)
-		_ = c.Close()
-	case errors.Is(err, pebble.ErrNotFound):
-	default:
+	next, err := q.discovered(domain)
+	if err != nil {
 		return err
 	}
 	if next > count {
@@ -86,18 +102,29 @@ func (q *Queue) Discover(domain common.Hash, count, limit uint64, now time.Time)
 		return nil
 	}
 	for n := next; n < through; n++ {
+		// A restored journal row may already have settled by the time we reach it.
+		key := earlyKey(domain, n)
+		if _, closer, err := q.db.Get(key); err == nil {
+			_ = closer.Close()
+			if err := b.Delete(key, nil); err != nil {
+				return err
+			}
+			continue
+		} else if !errors.Is(err, pebble.ErrNotFound) {
+			return err
+		}
 		if err = b.Set(dueKey(domain, Due{Nonce: n, At: millis(now)}), nil, nil); err != nil {
 			return err
 		}
 	}
-	if err = b.Set(cursor, binary.BigEndian.AppendUint64(nil, through), nil); err != nil {
+	if err = b.Set(cursorKey(domain), binary.BigEndian.AppendUint64(nil, through), nil); err != nil {
 		return err
 	}
 	return b.Commit(pebble.Sync)
 }
 
 func (q *Queue) Ready(domain common.Hash, now time.Time, limit uint64) ([]Due, error) {
-	prefix := append([]byte("due/"), domain[:]...)
+	prefix := duePrefix(domain)
 	iter, err := q.db.NewIter(&pebble.IterOptions{LowerBound: prefix})
 	if err != nil {
 		return nil, err
@@ -264,20 +291,31 @@ func NextFailureCount(count uint8) uint8 {
 	return min(count, math.MaxUint8-1) + 1
 }
 
+func (q *Queue) queuedNonce(key []byte) (*uint64, error) {
+	value, closer, err := q.db.Get(key)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = closer.Close() }()
+	if len(value) == 8 || len(value) == 9 {
+		nonce := binary.BigEndian.Uint64(value[len(value)-8:])
+		return &nonce, nil
+	}
+	return nil, nil
+}
+
 func (q *Queue) Retry(domain common.Hash, old Due, at time.Time) error {
 	// A submission may already have replaced this row with an in-flight reservation.
-	value, closer, err := q.db.Get(dueKey(domain, old))
+	nonce, err := q.queuedNonce(dueKey(domain, old))
 	if errors.Is(err, pebble.ErrNotFound) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if len(value) == 8 || len(value) == 9 {
-		nonce := binary.BigEndian.Uint64(value[len(value)-8:])
-		old.TransactionNonce = &nonce
+	if nonce != nil {
+		old.TransactionNonce = nonce
 	}
-	_ = closer.Close()
 	return q.update(domain, old, &at, old.TransactionNonce, nil, NextFailureCount(old.Failures))
 }
 func (q *Queue) update(domain common.Hash, old Due, at *time.Time, txNonce *uint64, settled *Settlement, failures uint8) error {
@@ -322,29 +360,144 @@ func (q *Queue) Settled(hash, message common.Hash) (Settlement, error) {
 	return s, err
 }
 
-// Reserve binds an entire ordinary transaction to its due rows in a single WAL write.
 type Reservation struct {
 	Domain common.Hash
 	Due    Due
 }
 
+func (q *Queue) heldBy(key []byte, nonce uint64) (bool, error) {
+	held, err := q.queuedNonce(key)
+	if errors.Is(err, pebble.ErrNotFound) {
+		return false, nil
+	}
+	return held != nil && *held == nonce, err
+}
+
+// An independent scan can move or release a row without changing the batch snapshot.
+func (q *Queue) matchesBatch(stored, items []Reservation, nonce uint64) (bool, error) {
+	if len(stored) != len(items) {
+		return false, nil
+	}
+	for i, old := range stored {
+		if old.Domain != items[i].Domain || old.Due.Nonce != items[i].Due.Nonce {
+			return false, nil
+		}
+		held, err := q.heldBy(dueKey(old.Domain, old.Due), nonce)
+		if err != nil || !held {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// RestoreBatch preserves the retry deadline only for the journal's ordered
+// positions. A crash before journal submission can leave a different batch at N.
+func (q *Queue) RestoreBatch(items []Reservation, next time.Time, nonce uint64) error {
+	stored, err := q.ReservedBatch(nonce)
+	if err != nil {
+		return err
+	}
+	matches, err := q.matchesBatch(stored, items, nonce)
+	if err != nil {
+		return err
+	}
+	if matches {
+		copy(items, stored)
+		return nil
+	}
+	b := q.db.NewBatch()
+	defer func() { _ = b.Close() }()
+	byDomain := make(map[common.Hash]map[uint64]bool)
+	for _, item := range items {
+		if byDomain[item.Domain] == nil {
+			byDomain[item.Domain] = make(map[uint64]bool)
+		}
+		byDomain[item.Domain][item.Due.Nonce] = true
+	}
+	for _, old := range stored {
+		if byDomain[old.Domain][old.Due.Nonce] {
+			continue
+		}
+		if err := q.releaseStale(b, old, next, nonce); err != nil {
+			return err
+		}
+	}
+	for domain, positions := range byDomain {
+		cursor, err := q.discovered(domain)
+		if err != nil {
+			return err
+		}
+		for n := range positions {
+			if n >= cursor {
+				if err := b.Set(earlyKey(domain, n), nil, nil); err != nil {
+					return err
+				}
+			}
+		}
+		// Earlier restores can already have queued positions beyond the cursor.
+		if err := q.deleteDuePositions(b, domain, positions); err != nil {
+			return err
+		}
+	}
+	return writeReservation(b, items, next, nonce, 0)
+}
+
+// Only release a row still held by this reservation. A scan without a
+// journal entry may already have rescheduled or retired it independently.
+func (q *Queue) releaseStale(b *pebble.Batch, old Reservation, next time.Time, nonce uint64) error {
+	key := dueKey(old.Domain, old.Due)
+	held, err := q.heldBy(key, nonce)
+	if err != nil || !held {
+		return err
+	}
+	if err := b.Delete(key, nil); err != nil {
+		return err
+	}
+	return b.Set(dueKey(old.Domain, Due{Nonce: old.Due.Nonce, At: millis(next)}), nil, nil)
+}
+
+// Due keys sort by time first. Only queue reconstruction needs this scan.
+func (q *Queue) deleteDuePositions(b *pebble.Batch, domain common.Hash, positions map[uint64]bool) error {
+	prefix := duePrefix(domain)
+	iter, err := q.db.NewIter(&pebble.IterOptions{LowerBound: prefix})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = iter.Close() }()
+	for ok := iter.First(); ok && bytes.HasPrefix(iter.Key(), prefix); ok = iter.Next() {
+		key := iter.Key()
+		if len(key) != len(prefix)+16 {
+			return errors.New("invalid due index")
+		}
+		n := binary.BigEndian.Uint64(key[len(prefix)+8:])
+		if positions[n] {
+			if err := b.Delete(key, nil); err != nil {
+				return err
+			}
+		}
+	}
+	return iter.Error()
+}
+
+// Reserve binds an entire ordinary transaction to its due rows in a single WAL write.
 func (q *Queue) Reserve(items []Reservation, next time.Time, nonce uint64) error {
 	var failures uint8
 	for _, item := range items {
 		failures = max(failures, item.Due.Failures)
 	}
-	return q.writeReservation(items, next, nonce, failures)
+	b := q.db.NewBatch()
+	defer func() { _ = b.Close() }()
+	return writeReservation(b, items, next, nonce, failures)
 }
 func (q *Queue) RetryBatch(nonce uint64, next time.Time) error {
 	items, err := q.ReservedBatch(nonce)
 	if err != nil || len(items) == 0 {
 		return err
 	}
-	return q.writeReservation(items, next, nonce, NextFailureCount(items[0].Due.Failures))
+	items[0].Due.Failures = NextFailureCount(items[0].Due.Failures)
+	return q.Reserve(items, next, nonce)
 }
-func (q *Queue) writeReservation(items []Reservation, next time.Time, nonce uint64, failures uint8) error {
-	b := q.db.NewBatch()
-	defer func() { _ = b.Close() }()
+func writeReservation(b *pebble.Batch, items []Reservation, next time.Time, nonce uint64, failures uint8) error {
 	for i, entry := range items {
 		domain, item := entry.Domain, entry.Due
 		if err := b.Delete(dueKey(domain, item), nil); err != nil {

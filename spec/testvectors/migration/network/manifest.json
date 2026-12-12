@@ -62,8 +62,8 @@
     "SourceChainID": 761001,
     "SourceFinalTimestamp": 1795873882,
     "ToolCommit": "8c4faa6cc955b39f56189df893afdda2f93443da",
-    "TargetExecutionGenesisRoot": "0x56f4a83ad7ff2f8d8be701828810dfca9a5f3fbd6433f9f9f1162f89988e810f",
-    "StateDeltaReceipt": "0xed3fdf9fc6a0ac66a6908652c4a94b67fa518b4de1931027ed97d3fd848e7e2c",
+    "TargetExecutionGenesisRoot": "0x7b018d682ae50e69f25a13a4afff1f89e1c04c267894f866cb657cdb05b34493",
+    "StateDeltaReceipt": "0xafc13eaad98e8d1bdf7867e706c7134fac5c66eeff0258f333d5891f4e29f800",
     "ApprovedMappings": "0x0000000000000000000000000000000000000000000000000000000000000000",
     "WrappedMetisCodeHash": "0xcea5a3b6288194aea4394940c1c8078185ab163d286655da2f9b391eeb37a5b3"
   },
@@ -157,8 +157,7 @@
   "KeyRevealDAFeeWei": "0x77000",
   "TreasuryOwner": "0xe1ab8145f7e55dc933d51a18c793f901a3a0b276",
   "DAOwner": "0xe57bfe9f44b819898f47bf37e5af72a0783e1141",
-  "ExecutorOwner": "0xf1f6619b38a98d6de0800f1defc0a6399eb6d30c",
-  "Operator": "0xf7edc8fa1ecc32967f827c9043fcae6ba73afa5c",
+  "FeeLedgerOwner": "0xf1f6619b38a98d6de0800f1defc0a6399eb6d30c",
   "Economics": {
     "SlashGwei": 100,
     "FixedRewardGwei": 1,

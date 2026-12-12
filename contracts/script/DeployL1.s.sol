@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
 
-import {NATIVE_TRANSFER_SALT, NATIVE_TRANSFER_FACTORY} from "../contracts/shared/NativeTransfer.sol";
+import {NATIVE_TRANSFER_SALT, DETERMINISTIC_FACTORY} from "../contracts/shared/NativeTransfer.sol";
 import {Script} from "forge-std/Script.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
@@ -315,14 +315,14 @@ contract DeployL1 is Script {
                 "METIS prediction"
             );
         }
-        require(NATIVE_TRANSFER_FACTORY.codehash == configHash(".factoryCodeHash"), "factory code");
-        record("DeterministicFactory", NATIVE_TRANSFER_FACTORY, true);
+        require(DETERMINISTIC_FACTORY.codehash == configHash(".factoryCodeHash"), "factory code");
+        record("DeterministicFactory", DETERMINISTIC_FACTORY, true);
         string memory artifact = string.concat(vm.projectRoot(), "/out/NativeTransfer.sol/NativeTransfer.json");
         bytes memory code = vm.getCode(artifact);
-        address forwarder = vm.computeCreate2Address(NATIVE_TRANSFER_SALT, keccak256(code), NATIVE_TRANSFER_FACTORY);
+        address forwarder = vm.computeCreate2Address(NATIVE_TRANSFER_SALT, keccak256(code), DETERMINISTIC_FACTORY);
         bool reused = forwarder.code.length != 0;
         if (!reused) {
-            (bool ok,) = NATIVE_TRANSFER_FACTORY.call(abi.encodePacked(NATIVE_TRANSFER_SALT, code));
+            (bool ok,) = DETERMINISTIC_FACTORY.call(abi.encodePacked(NATIVE_TRANSFER_SALT, code));
             require(ok, "NativeTransfer CREATE2");
         }
         require(forwarder.codehash == keccak256(vm.getDeployedCode(artifact)), "NativeTransfer code");
