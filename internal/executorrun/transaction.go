@@ -621,7 +621,11 @@ func (w *worker) executionEvents(result *receiptReport) (map[common.Hash]*big.In
 }
 
 func (w *worker) allocateEarned(result *receiptReport, executed map[common.Hash]*big.Int) error {
-	parts, err := w.includedMessages(result.Record)
+	included, err := includedTransaction(result.Record)
+	if err != nil {
+		return err
+	}
+	parts, err := w.executionSegments(included)
 	if err != nil {
 		return err
 	}
@@ -657,38 +661,34 @@ func (w *worker) allocateEarned(result *receiptReport, executed map[common.Hash]
 	return nil
 }
 
-type receiptSegment struct {
+type executionSegment struct {
 	domain    common.Hash
 	envelopes [][]byte
 }
 
-func (w *worker) includedMessages(record txmanager.Record) ([]receiptSegment, error) {
-	included, err := includedTransaction(record)
-	if err != nil {
-		return nil, err
-	}
-	if w.batchMethod.Sig == scheduler.ExecuteMessagesSignature && bytes.HasPrefix(included.Data(), w.batchMethod.ID) {
-		batch, err := scheduler.BatchInputs(w.batchMethod, included.Data())
+func (w *worker) executionSegments(tx *types.Transaction) ([]executionSegment, error) {
+	if w.batchMethod.Sig == scheduler.ExecuteMessagesSignature && bytes.HasPrefix(tx.Data(), w.batchMethod.ID) {
+		batch, err := scheduler.BatchInputs(w.batchMethod, tx.Data())
 		if err != nil {
 			return nil, err
 		}
-		parts := make([]receiptSegment, len(batch.Ranges))
+		parts := make([]executionSegment, len(batch.Ranges))
 		for i, r := range batch.Ranges {
 			if int64(r.RootIndex) >= int64(len(batch.Roots)) {
-				return nil, errors.New("invalid included root index")
+				return nil, errors.New("invalid execution root index")
 			}
-			parts[i] = receiptSegment{batch.Roots[r.RootIndex].Identity.SourceDomain, r.Envelopes}
+			parts[i] = executionSegment{batch.Roots[r.RootIndex].Identity.SourceDomain, r.Envelopes}
 		}
 		return parts, nil
 	}
 	method := w.method
-	if w.rangeMethod.Sig == scheduler.ExecuteRangeSignature && bytes.HasPrefix(included.Data(), w.rangeMethod.ID) {
+	if w.rangeMethod.Sig == scheduler.ExecuteRangeSignature && bytes.HasPrefix(tx.Data(), w.rangeMethod.ID) {
 		method = w.rangeMethod
 	}
-	if len(included.Data()) < 4 || !bytes.Equal(method.ID, included.Data()[:4]) {
-		return nil, errors.New("unknown included execution selector")
+	if len(tx.Data()) < 4 || !bytes.Equal(method.ID, tx.Data()[:4]) {
+		return nil, errors.New("unknown execution selector")
 	}
-	args, err := method.Inputs.Unpack(included.Data()[4:])
+	args, err := method.Inputs.Unpack(tx.Data()[4:])
 	if err != nil {
 		return nil, err
 	}
@@ -699,10 +699,10 @@ func (w *worker) includedMessages(record txmanager.Record) ([]receiptSegment, er
 	case scheduler.ExecuteRangeSignature:
 		raws = args[2].([][]byte)
 	default:
-		return nil, errors.New("included unexpected dispatcher method")
+		return nil, errors.New("unexpected dispatcher method")
 	}
 	root := abi.ConvertType(args[0], new(bridge.RootIdentity)).(*bridge.RootIdentity)
-	return []receiptSegment{{root.SourceDomain, raws}}, nil
+	return []executionSegment{{root.SourceDomain, raws}}, nil
 }
 
 func includedTransaction(record txmanager.Record) (*types.Transaction, error) {

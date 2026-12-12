@@ -634,11 +634,32 @@ func TestSignedBridgeArchive(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer rpc.Stop()
-		server := httptest.NewServer(rpc)
+		var handler stdhttp.Handler = rpc
+		if restartNode != node {
+			// Only the publicly settled member is an asset. Neither replay nor
+			// replacement should query its route for principal reserves.
+			routeCall := []byte(hexutil.Encode(append(checkedRouteSelector[:], envelope.Payload...)))
+			handler = stdhttp.HandlerFunc(func(out stdhttp.ResponseWriter, req *stdhttp.Request) {
+				body, err := io.ReadAll(req.Body)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if bytes.Contains(body, routeCall) {
+					t.Error("checked principal reserves for publicly settled asset")
+				}
+				req.Body = io.NopCloser(bytes.NewReader(body))
+				rpc.ServeHTTP(out, req)
+			})
+		}
+		server := httptest.NewServer(handler)
 		defer server.Close()
 		restarted := cfg
 		idx := *cfg.Indexed
 		idx.ScanLimit = 1
+		if restartNode != node {
+			idx.Queue = t.TempDir()
+		}
 		idx.NoCodeWaitSeconds = new(uint32)
 		restarted.Indexed, restarted.RPC = &idx, server.URL
 		restartFile := write("restart.json", restarted)

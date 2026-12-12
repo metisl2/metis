@@ -93,3 +93,60 @@ func TestTerminalMessageKind(t *testing.T) {
 		}
 	}
 }
+
+func TestRestoreBatchAcrossDiscoveryCursor(t *testing.T) {
+	dir := t.TempDir()
+	account := txmanager.Domain{Genesis: common.Hash{1}, ChainID: big.NewInt(1), Sender: common.Address{9}}
+	domain := common.Hash{2}
+	now := time.Unix(100, 0)
+	q, err := OpenQueue(dir, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Discover(domain, 5, 1, now); err != nil {
+		t.Fatal(err)
+	}
+	items := []Reservation{
+		{Domain: domain, Due: Due{Nonce: 0}},
+		{Domain: domain, Due: Due{Nonce: 1}},
+		{Domain: domain, Due: Due{Nonce: 3}},
+	}
+	later := now.Add(time.Minute)
+	if err := q.RestoreBatch(items, later, 7); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Close(); err != nil {
+		t.Fatal(err)
+	}
+	q, err = OpenQueue(dir, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = q.Close() }()
+	restored, err := q.ReservedBatch(7)
+	if err != nil || len(restored) != 3 {
+		t.Fatal(restored, err)
+	}
+	for i, n := range []uint64{0, 1, 3} {
+		row := restored[i]
+		if row.Domain != domain || row.Due.Nonce != n || row.Due.TransactionNonce == nil || *row.Due.TransactionNonce != 7 {
+			t.Fatal("lost frozen order or nonce", row)
+		}
+	}
+	// Settle one member before discovery reaches it. Leave another in flight.
+	if err := q.Update(domain, restored[1].Due, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Discover(domain, 5, 4, now); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := q.Ready(domain, later, 6)
+	if err != nil || len(rows) != 4 {
+		t.Fatal(rows, err)
+	}
+	for i, n := range []uint64{2, 4, 0, 3} {
+		if rows[i].Nonce != n || (rows[i].TransactionNonce != nil) != (i >= 2) {
+			t.Fatal("discovery changed reservations or skipped a gap", rows)
+		}
+	}
+}

@@ -48,21 +48,21 @@ type candidate struct {
 
 type scanRound struct {
 	*worker
-	index           *indexer.Index
-	queue           *scheduler.Queue
-	manager         *txmanager.Manager
-	view            txmanager.View
-	nonce           uint64
-	pendingMessages []common.Hash
-	streams         map[common.Hash]candidate
-	receipts        map[uint64]receiptReport
-	replace         bool
-	now, retry      time.Time
-	number          uint64
-	originID        common.Hash
-	snapshot        indexer.EthereumSnapshot
-	source          *ethclient.Client
-	image           *genesis.Image
+	index      *indexer.Index
+	queue      *scheduler.Queue
+	manager    *txmanager.Manager
+	view       txmanager.View
+	nonce      uint64
+	pending    txmanager.Record
+	streams    map[common.Hash]candidate
+	receipts   map[uint64]receiptReport
+	replace    bool
+	now, retry time.Time
+	number     uint64
+	originID   common.Hash
+	snapshot   indexer.EthereumSnapshot
+	source     *ethclient.Client
+	image      *genesis.Image
 }
 
 func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.View, nonce uint64, frozen error, replace bool, now time.Time) error {
@@ -102,7 +102,7 @@ func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.
 		if err != nil && !errors.Is(err, pebble.ErrNotFound) {
 			return err
 		}
-		round.pendingMessages = record.Intent.Messages
+		round.pending = record
 	}
 	jobs, err = round.reconcileDue(ctx, jobs)
 	if err != nil {
@@ -577,7 +577,7 @@ func (round *scanRound) reconcileDue(ctx context.Context, jobs []candidate) ([]c
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if job.item.TransactionNonce != nil || len(round.pendingMessages) > 0 {
+		if job.item.TransactionNonce != nil || len(round.pending.Intent.Messages) == 1 {
 			done, err := round.reconcileReserved(ctx, &job)
 			if retryableIO(err) && !errors.Is(ctx.Err(), context.Canceled) {
 				if e := round.retryIO(job); e != nil {
@@ -609,7 +609,7 @@ func (round *scanRound) reconcileReserved(ctx context.Context, job *candidate) (
 	}
 	// A prepared submission can predate indexed scheduling. Restore the receipt
 	// association before this row can be assessed as an unsigned message.
-	if job.item.TransactionNonce == nil && slices.Contains(round.pendingMessages, commit.MessageID) {
+	if job.item.TransactionNonce == nil && slices.Contains(round.pending.Intent.Messages, commit.MessageID) {
 		return true, round.queue.Update(domain, job.item, &round.now, &round.nonce, nil)
 	}
 	return round.reconcileMessage(ctx, &job.item, domain, env, commit)

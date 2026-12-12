@@ -26,7 +26,8 @@ func (round *scanRound) tryBatch(ctx context.Context, jobs []candidate) (bool, e
 	if round.rangeMethod.Sig != scheduler.ExecuteRangeSignature {
 		return false, nil
 	}
-	if len(round.pendingMessages) == 1 || len(round.pendingMessages) == 0 && len(jobs) < 2 {
+	frozen := round.pending.Intent.Messages
+	if len(frozen) == 1 || len(frozen) == 0 && len(jobs) < 2 {
 		return false, nil
 	}
 	permit, err := round.readPermit()
@@ -36,21 +37,62 @@ func (round *scanRound) tryBatch(ctx context.Context, jobs []candidate) (bool, e
 	if !permit.Indexed || len(permit.Tasks) != 0 {
 		return false, errors.New("indexed batch requires indexed-stream permission")
 	}
-	if len(round.pendingMessages) > 1 {
+	if len(frozen) > 1 {
 		reserved, err := round.queue.ReservedBatch(round.nonce)
 		if err != nil {
 			return false, err
 		}
-		if len(reserved) > 0 {
-			// Keep these rows together even if a member now waits.
-			err = round.resumeBatch(ctx, permit, round.pendingMessages, reserved)
-			if retryableIO(err) && !errors.Is(ctx.Err(), context.Canceled) {
-				return true, round.queue.RetryBatch(round.nonce, round.ioRetryAt(reserved[0].Due.Failures))
+		if len(reserved) == 0 {
+			reserved, err = round.restoreBatch()
+			if err != nil {
+				return true, err
 			}
-			return true, err
 		}
+		// Keep these rows together even if a member now waits.
+		err = round.resumeBatch(ctx, permit, frozen, reserved)
+		if retryableIO(err) && !errors.Is(ctx.Err(), context.Canceled) {
+			return true, round.queue.RetryBatch(round.nonce, round.ioRetryAt(reserved[0].Due.Failures))
+		}
+		return true, err
 	}
 	return round.planBatch(ctx, permit, jobs)
+}
+
+// The original request retains the source positions even after a fee bump or cancellation.
+func (round *scanRound) restoreBatch() ([]scheduler.Reservation, error) {
+	if len(round.pending.Versions) == 0 {
+		return nil, errors.New("missing original batch request")
+	}
+	var tx types.Transaction
+	if err := tx.UnmarshalBinary(round.pending.Versions[0].Unsigned); err != nil {
+		return nil, err
+	}
+	parts, err := round.executionSegments(&tx)
+	if err != nil {
+		return nil, err
+	}
+	frozen := round.pending.Intent.Messages
+	rows := make([]scheduler.Reservation, 0, len(frozen))
+	for _, part := range parts {
+		stream, ok := round.streams[part.domain]
+		if !ok {
+			return nil, errors.New("frozen batch source unavailable")
+		}
+		for _, raw := range part.envelopes {
+			env, ids, err := bridge.DecodeAppended(stream.source, raw)
+			if err != nil {
+				return nil, err
+			}
+			if len(rows) >= len(frozen) || ids.MessageID != frozen[len(rows)] || env.SourceNonce >= stream.root.RootGlobalCount {
+				return nil, errors.New("journal batch differs from frozen intent or source")
+			}
+			rows = append(rows, scheduler.Reservation{Domain: part.domain, Due: scheduler.Due{Nonce: env.SourceNonce}})
+		}
+	}
+	if len(rows) != len(frozen) {
+		return nil, errors.New("incomplete journal batch")
+	}
+	return rows, round.queue.RestoreBatch(rows, round.now, round.nonce)
 }
 
 func (round *scanRound) planBatch(ctx context.Context, permit scheduler.Permission, jobs []candidate) (bool, error) {
