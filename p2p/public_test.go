@@ -41,11 +41,16 @@ func TestPublicHeaderIngressOrder(t *testing.T) {
 			return data
 		}
 		topic := publicBlockTopic
+		var admitted *pubsub.Message
 		incoming := func(raw []byte, author []byte) bool {
 			rpc := &pubsub.RPC{}
 			rpc.Publish = []*pubsubpb.Message{{Topic: &topic, Data: raw, From: author}}
 			mesh.headers.admit(topic, "sender", rpc, 0)
-			return len(rpc.Publish) != 0
+			if len(rpc.Publish) == 0 {
+				return false
+			}
+			admitted = &pubsub.Message{Message: rpc.Publish[0], ID: mesh.headers.messageID(rpc.Publish[0])}
+			return true
 		}
 		stamped := uint64(time.Now().Unix())
 		time.Sleep(3 * time.Second)
@@ -57,11 +62,11 @@ func TestPublicHeaderIngressOrder(t *testing.T) {
 		if consensus.CheckReceiptTime(stamped, uint64(direct.Unix())) == nil {
 			t.Fatal("expected late direct publication")
 		}
-		receipt := mesh.PublicationReceipt(1, raw(1), direct)
+		receipt := mesh.PublicationReceipt(raw(1), direct)
 		if !receipt.Equal(first) || consensus.CheckReceiptTime(stamped, uint64(receipt.Unix())) != nil {
 			t.Fatal("late publication replaced timely gossip receipt", receipt)
 		}
-		if other := mesh.PublicationReceipt(1, raw(2), direct); !other.Equal(direct) {
+		if other := mesh.PublicationReceipt(raw(2), direct); !other.Equal(direct) {
 			t.Fatal("a rejected gossip envelope established a publication receipt", other)
 		}
 		if _, pending := mesh.headers.gossipReceipt(string(raw(1))); pending != nil {
@@ -72,12 +77,19 @@ func TestPublicHeaderIngressOrder(t *testing.T) {
 		if incoming(raw(3), nil) {
 			t.Fatal("over-budget envelope reached validation")
 		}
-		if got := mesh.PublicationReceipt(1, raw(1), time.Now()); !got.Equal(first) {
+		if got := mesh.PublicationReceipt(raw(1), time.Now()); !got.Equal(first) {
 			t.Fatalf("pending receipt replaced: %v", got)
 		}
-		mesh.headers.completed(string(raw(1)))
+		// A terminal event for an older envelope with the same ID cannot
+		// retire this validation or erase its timestamp.
+		tracer := headerReceiptTracer{topic, &mesh.headers}
+		tracer.DuplicateMessage(&pubsub.Message{Message: &pubsubpb.Message{Topic: &topic, Data: raw(1)}, ID: admitted.ID})
+		if got := mesh.PublicationReceipt(raw(1), time.Now()); !got.Equal(first) {
+			t.Fatal("duplicate retired active validation")
+		}
+		mesh.headers.completed(admitted)
 		direct, done = mesh.headers.beginPublication()
-		got := mesh.PublicationReceipt(1, raw(2), direct)
+		got := mesh.PublicationReceipt(raw(2), direct)
 		if !got.Equal(direct) || consensus.CheckReceiptTime(uint64(direct.Unix()), uint64(got.Unix())) != nil {
 			t.Fatalf("unrelated gossip suppressed timely publication: %v", got)
 		}
@@ -99,7 +111,7 @@ func TestPublicHeaderIngressOrder(t *testing.T) {
 			t.Fatal("publication released gossip before authentication")
 		default:
 		}
-		if receipt := mesh.PublicationReceipt(1, raw(2), direct); !receipt.Equal(direct) || consensus.CheckReceiptTime(stamped, uint64(receipt.Unix())) == nil {
+		if receipt := mesh.PublicationReceipt(raw(2), direct); !receipt.Equal(direct) || consensus.CheckReceiptTime(stamped, uint64(receipt.Unix())) == nil {
 			t.Fatal("later gossip replaced early publication", receipt)
 		}
 		done()
@@ -453,7 +465,7 @@ func TestPublicHeaderPeerAdmission(t *testing.T) {
 		}
 		return nil
 	})
-	recv, err := pubsub.NewGossipSubWithRouter(ctx, gateway, router, append(slices.Clone(opts), score, inspect, router.WithDefaultTagTracer())...)
+	recv, err := pubsub.NewGossipSubWithRouter(ctx, gateway, router, append(slices.Clone(opts), score, inspect, pubsub.WithRawTracer(headerReceiptTracer{topic, &mesh.headers}), router.WithDefaultTagTracer())...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -488,7 +500,11 @@ func TestPublicHeaderPeerAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	join := func(ps *pubsub.PubSub) (*pubsub.Topic, *pubsub.Subscription) {
-		tp, err := ps.Join(topic)
+		var options []pubsub.TopicOpt
+		if ps == recv {
+			options = append(options, pubsub.WithTopicMessageIdFn(mesh.headers.messageID))
+		}
+		tp, err := ps.Join(topic, options...)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -572,7 +588,7 @@ func TestPublicHeaderPeerAdmission(t *testing.T) {
 	if err := native.VerifySignature(native.SignaturePolicyFor(testkeys.Profile), native.ResultSigning, &header.Header, header.Signature, key.PublicKey()); err != nil {
 		t.Fatal(err)
 	}
-	receipt := mesh.PublicationReceipt(1, raw, first)
+	receipt := mesh.PublicationReceipt(raw, first)
 	done()
 	if !receipt.Equal(first) || consensus.CheckReceiptTime(header.Header.Time, uint64(receipt.Unix())) != nil {
 		t.Fatal("lost timely direct receipt", receipt)

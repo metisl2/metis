@@ -50,7 +50,8 @@ type PublicMesh struct {
 // its ingress with GossipSub before either path starts asynchronous validation.
 type headerIngress struct {
 	mu              sync.Mutex
-	heights         map[uint64]map[string]headerArrival
+	offered         map[string]headerArrival // current RPC only; uncharged until router dispatch
+	pending         map[string]headerArrival
 	byPeer          map[peer.ID]int
 	limit, perPeer  int
 	id              func([]byte) string
@@ -59,8 +60,9 @@ type headerIngress struct {
 }
 
 type headerArrival struct {
-	at   time.Time
-	from peer.ID
+	at      time.Time
+	from    peer.ID
+	message *pb.Message
 }
 
 // This hook runs on the GossipSub event loop. Gate the transport envelope
@@ -80,20 +82,14 @@ func (h *headerIngress) inspector(topic string, router *pubsub.GossipSubRouter, 
 func (h *headerIngress) admit(topic string, from peer.ID, rpc *pubsub.RPC, head uint64) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for height, pending := range h.heights {
-		if height < head {
-			for _, arrival := range pending {
-				h.release(arrival.from)
-			}
-			delete(h.heights, height)
-		}
-	}
+	// A router may discard an entire RPC without any per-message callbacks.
+	clear(h.offered)
 	at := time.Now()
 	rpc.Publish = slices.DeleteFunc(rpc.Publish, func(msg *pb.Message) bool {
 		if msg.GetTopic() != topic || msg.From != nil || msg.Signature != nil || msg.Seqno != nil || msg.Key != nil {
 			return false
 		}
-		if h.byPeer[from] >= h.perPeer || len(h.heights[head])+len(h.heights[head+1]) >= h.limit {
+		if h.byPeer[from]+len(h.offered) >= h.perPeer || len(h.pending)+len(h.offered) >= h.limit {
 			return true
 		}
 		var header native.SignedHeader
@@ -104,41 +100,46 @@ func (h *headerIngress) admit(topic string, from peer.ID, rpc *pubsub.RPC, head 
 		if height == 0 || (height != head && height != head+1) {
 			return false
 		}
-		if h.heights == nil {
-			h.heights = make(map[uint64]map[string]headerArrival)
+		if h.offered == nil {
+			h.offered = make(map[string]headerArrival)
+			h.pending = make(map[string]headerArrival)
 			h.byPeer = make(map[peer.ID]int)
 		}
-		pending := h.heights[height]
-		if pending == nil {
-			pending = make(map[string]headerArrival)
-			h.heights[height] = pending
-		}
 		id := h.id(msg.Data)
-		if _, ok := pending[id]; !ok {
-			pending[id] = headerArrival{at, from}
-			h.byPeer[from]++
+		if _, ok := h.pending[id]; ok {
+			return true
 		}
+		if _, ok := h.offered[id]; ok {
+			return true
+		}
+		h.offered[id] = headerArrival{at, from, msg}
 		return false
 	})
 }
 
-func (h *headerIngress) release(from peer.ID) {
-	h.byPeer[from]--
-	if h.byPeer[from] == 0 {
-		delete(h.byPeer, from)
+// GossipSub asks for the topic ID after router admission and envelope checks,
+// before deduplication or queueing. Local publishes and older copies may also
+// request an ID; only the exact offered envelope owns a validation slot.
+func (h *headerIngress) messageID(msg *pb.Message) string {
+	id := h.id(msg.Data)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if a, ok := h.offered[id]; ok && a.message == msg {
+		delete(h.offered, id)
+		h.pending[id] = a
+		h.byPeer[a.from]++
 	}
+	return id
 }
 
 func (h *headerIngress) gossipReceipt(id string) (time.Time, <-chan struct{}) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for _, pending := range h.heights {
-		if a, ok := pending[id]; ok {
-			if h.publicationAt.Before(a.at) {
-				return a.at, h.publicationDone
-			}
-			return a.at, nil
+	if a, ok := h.pending[id]; ok {
+		if h.publicationAt.Before(a.at) {
+			return a.at, h.publicationDone
 		}
+		return a.at, nil
 	}
 	return time.Time{}, h.publicationDone
 }
@@ -146,6 +147,9 @@ func (h *headerIngress) gossipReceipt(id string) (time.Time, <-chan struct{}) {
 func (h *headerIngress) validator(local peer.ID, block pubsub.ValidatorEx) pubsub.ValidatorEx {
 	return func(ctx context.Context, id peer.ID, msg *pubsub.Message) pubsub.ValidationResult {
 		if id != local {
+			// Local publication can win the final delivery dedup race, so an
+			// accepted remote validator need not produce a DeliverMessage.
+			defer h.completed(msg)
 			received, pending := h.gossipReceipt(msg.ID)
 			if pending != nil {
 				select {
@@ -156,21 +160,31 @@ func (h *headerIngress) validator(local peer.ID, block pubsub.ValidatorEx) pubsu
 			}
 			msg.ValidatorData = received
 		}
-		result := block(ctx, id, msg)
-		if id != local && result != pubsub.ValidationIgnore {
-			h.completed(msg.ID)
-		}
-		return result
+		return block(ctx, id, msg)
 	}
 }
 
-func (h *headerIngress) completed(id string) {
+// Terminal callbacks can arrive out of order across deliveries of identical
+// bytes. A callback may only retire the envelope that acquired the slot.
+func (h *headerIngress) completed(msg *pubsub.Message) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for _, pending := range h.heights {
-		if a, ok := pending[id]; ok {
-			h.release(a.from)
-			delete(pending, id)
+	id := msg.ID
+	if id == "" {
+		// Some envelope rejections precede message ID assignment.
+		if len(h.offered) == 0 {
+			return
+		}
+		id = h.id(msg.Data)
+	}
+	if a, ok := h.offered[id]; ok && a.message == msg.Message {
+		delete(h.offered, id)
+	}
+	if a, ok := h.pending[id]; ok && a.message == msg.Message {
+		delete(h.pending, id)
+		h.byPeer[a.from]--
+		if h.byPeer[a.from] == 0 {
+			delete(h.byPeer, a.from)
 		}
 	}
 }
@@ -191,14 +205,19 @@ func (h *headerIngress) beginPublication() (time.Time, func()) {
 // PublicationReceipt includes earlier Gossip ingress of the identical signed
 // bytes, even while its validator is queued. The caller authenticates the
 // publication before persisting this observation.
-func (m *PublicMesh) PublicationReceipt(height uint64, raw []byte, received time.Time) time.Time {
+func (m *PublicMesh) PublicationReceipt(raw []byte, received time.Time) time.Time {
 	if m == nil {
 		return received
 	}
 	h := &m.headers
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if a, ok := h.heights[height][h.id(raw)]; ok && (received.IsZero() || a.at.Before(received)) {
+	id := h.id(raw)
+	a, ok := h.pending[id]
+	if !ok {
+		a, ok = h.offered[id]
+	}
+	if ok && (received.IsZero() || a.at.Before(received)) {
 		return a.at
 	}
 	return received
@@ -263,7 +282,7 @@ func (h *Host) JoinPublic(ctx context.Context, seeds []peer.AddrInfo, tx, block,
 			_ = routing.Close()
 		}
 	}()
-	// Keep ingress clocks and digests, never message bodies.
+	// Bound in-flight block validation globally and per forwarding peer.
 	const maxPendingReceipts = 1024
 	const maxPendingReceiptsPerPeer = 32
 	blockTopic := string(prefix) + "/" + publicBlockTopic
@@ -277,7 +296,7 @@ func (h *Host) JoinPublic(ctx context.Context, seeds []peer.AddrInfo, tx, block,
 		return h.authority.Head.H
 	})
 	validateBlock := mesh.headers.validator(h.ID(), block)
-	ps, err := pubsub.NewGossipSubWithRouter(ctx, h.Host, router, router.WithDefaultTagTracer(), pubsub.WithAppSpecificRpcInspector(inspect), pubsub.WithNoAuthor(), pubsub.WithMessageSignaturePolicy(pubsub.StrictNoSign), pubsub.WithGossipSubProtocols([]protocol.ID{proto}, func(f pubsub.GossipSubFeature, p protocol.ID) bool {
+	ps, err := pubsub.NewGossipSubWithRouter(ctx, h.Host, router, router.WithDefaultTagTracer(), pubsub.WithRawTracer(headerReceiptTracer{blockTopic, &mesh.headers}), pubsub.WithAppSpecificRpcInspector(inspect), pubsub.WithNoAuthor(), pubsub.WithMessageSignaturePolicy(pubsub.StrictNoSign), pubsub.WithGossipSubProtocols([]protocol.ID{proto}, func(f pubsub.GossipSubFeature, p protocol.ID) bool {
 		return p == proto && pubsub.GossipSubDefaultFeatures(f, pubsub.GossipSubID_v11)
 	}), pubsub.WithMessageIdFn(h.gossipID), pubsub.WithMaxMessageSize(controlLimit), publicPeerScore(prefix))
 	if err != nil {
@@ -292,7 +311,11 @@ func (h *Host) JoinPublic(ctx context.Context, seeds []peer.AddrInfo, tx, block,
 		if err = ps.RegisterTopicValidator(name, h.observeGossip(t.name, t.validator), pubsub.WithValidatorConcurrency(4)); err != nil {
 			return nil, err
 		}
-		topic, err := ps.Join(name)
+		var opts []pubsub.TopicOpt
+		if t.name == publicBlockTopic {
+			opts = append(opts, pubsub.WithTopicMessageIdFn(mesh.headers.messageID))
+		}
+		topic, err := ps.Join(name, opts...)
 		if err != nil {
 			return nil, err
 		}

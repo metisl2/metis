@@ -114,7 +114,7 @@ func (s *service) retainLiveHeader(h protocol.SignedHeader, received time.Time) 
 	if err != nil {
 		return time.Time{}, err
 	}
-	return s.node.FirstLiveReceipt(h.Header.Height, raw, s.mesh.PublicationReceipt(h.Header.Height, raw, received))
+	return s.node.FirstLiveReceipt(h.Header.Height, raw, s.mesh.PublicationReceipt(raw, received))
 }
 
 func (s *service) checkLiveHeader(h protocol.SignedHeader, first time.Time) error {
