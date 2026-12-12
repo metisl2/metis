@@ -323,7 +323,7 @@ The addresses in the following table are entirely in the `0x42000000000000000000
 | Hub native request management | Hub Owner | Only real join permissions are allowed; CL is accepted in the legal order, and the next H takes effect |
 | Hub Entity/Revenue Request | Actual business caller | CL Freezing Permissions, Real Historical Beneficiaries, Sequential Check |
 | Hub `deposit` / `createSequencer` | Actual payer, with one-time authorization for creation | Whole-Gwei principal, exact payable value, actual applicant and fixed refund address |
-| Escrow `lockDeposit` / `lockKeyRevealFee` | Fixed L2RequestHub | Each record uses the Hub sequence. Creation locks principal and fee atomically in separate records. |
+| Escrow `lockDeposit` / `lockKeyRevealTip` | Fixed L2RequestHub | Each record uses the Hub sequence. Creation locks principal and Tip in separate records in the same transaction that pays the DA Vault. |
 | Escrow `claimRefund` / `claimKeyRevealFeeRefund` | Public | Pay the fixed recipient of a refundable record once |
 | Escrow `increaseKeyRevealTip` | Public | Positive Wei contribution in PendingAdmission or PendingReveal |
 | Hub `setKeyRevealDAFee` | Hub Owner | Set the fixed Wei fee for subsequent submissions |

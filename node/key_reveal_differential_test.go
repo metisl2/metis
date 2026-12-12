@@ -105,8 +105,8 @@ func TestSeededKeyRevealDifferential(t *testing.T) {
 				}
 				result.Pending[seq] = encoded[:]
 			}
-			// The Escrow maps principal (two slots) and fees (six slots) separately.
-			for mapping, width := range [2]int{2, 6} {
+			// The Escrow maps principal (two slots) and tips (five slots) separately.
+			for mapping, width := range [2]int{2, 5} {
 				var input [64]byte
 				binary.BigEndian.PutUint64(input[24:32], seq)
 				input[63] = byte(mapping)

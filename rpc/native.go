@@ -223,10 +223,8 @@ type KeyRevealFee struct {
 	Head          protocol.Head  `json:"head"`
 	Payer         common.Address `json:"payer"`
 	Refund        common.Address `json:"refund"`
-	DAFeeWei      *hexutil.Big   `json:"daFeeWei"`
 	TipWei        *hexutil.Big   `json:"tipWei"`
 	RefundableWei *hexutil.Big   `json:"refundableWei"`
-	DAFeePaid     bool           `json:"daFeePaid"`
 	Status        hexutil.Uint64 `json:"status"`
 }
 
@@ -239,7 +237,7 @@ func readKeyRevealFee(ctx context.Context, view InstalledView, head protocol.Hea
 	if err != nil || record.Status == execution.KeyRevealFeeMissing {
 		return nil, err
 	}
-	return &KeyRevealFee{head, record.Payer, record.Refund, (*hexutil.Big)(record.DAFeeWei.ToBig()), (*hexutil.Big)(record.TipWei.ToBig()), (*hexutil.Big)(record.RefundableWei.ToBig()), record.DAFeePaid, hexutil.Uint64(record.Status)}, nil
+	return &KeyRevealFee{head, record.Payer, record.Refund, (*hexutil.Big)(record.TipWei.ToBig()), (*hexutil.Big)(record.RefundableWei.ToBig()), hexutil.Uint64(record.Status)}, nil
 }
 
 // GetKeyRevealFee can read a queued fee before the request reaches the CL.

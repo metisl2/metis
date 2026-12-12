@@ -1,6 +1,6 @@
 {
-  "ProtocolProfileID": "0xef6d008b1ca6029178326b4e36d0e796f024ee82ea927eab1b9aeab5e1d4ee96",
-  "ExecutionProfileID": "0x7838f493eff1fa839ddf7df4bf660ab159d53474ee34210d2aadde69021fcfb3",
+  "ProtocolProfileID": "0x370b83e336796675c53415a102388ec4b62dc42e8ef63eb931211ec1b62289b6",
+  "ExecutionProfileID": "0xb3768cc03257a08bdcbbedaa95acab898ae0964531b28ddc06b235eb307d605c",
   "ExecutionConfig": {
     "GenesisFork": "amsterdam"
   },
@@ -26,10 +26,10 @@
     "L2FeeLedger": "0x4200000000000000000000000000000000002300",
     "L2BridgeFeeVault": "0x4200000000000000000000000000000000002301"
   },
-  "DepositEscrowCodeHash": "0x8e43562cd7f85f9b34adf5c614ff8f27ef3fd136acf37b368b29a58e9b598d5a",
+  "DepositEscrowCodeHash": "0x5d8cd15f2611d0a184cab2faa2f147ffef03717b5baa6079dff559eb215a7767",
   "HubCodeHashes": [
-    "0xfb170cc71b3f16fb9251368a0de516b3446207e83509fbd126710e979b7b143f",
-    "0xc11ff13ffd5f6dccca8c6f1b8f0beb203d533c4e0f11f294bc64c8ca555b7423",
-    "0x3b867602bbd00dc6a3d0fbf5e18ba84f4300b088158397140882d89685a5bd72"
+    "0xfa318b9fc50cb346113735e1302cafe5c66ec0ae4a80d79923d9cea739d26192",
+    "0xbca12bff4f3a04b0ef57938eb52346d174fc69aa5f4d5bfecc819e4b25a06c2a",
+    "0x13f10f4eb45ba503ef24c36cd9ddcdd2e5fef937c9cc5a44851fd00396df916e"
   ]
 }

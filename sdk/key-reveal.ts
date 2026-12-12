@@ -24,8 +24,8 @@ const escrowABI = parseAbi([
   "function claimKeyRevealFeeRefund(uint64 sequence)",
 ]);
 
-export const keyRevealFeeLocked = parseAbiItem(
-  "event KeyRevealFeeLocked(uint64 indexed sequence,address indexed payer,address indexed refund,uint256 daFee,uint256 tip)",
+export const keyRevealFeeSubmitted = parseAbiItem(
+  "event KeyRevealFeeSubmitted(uint64 indexed sequence,address indexed payer,address indexed refund,uint256 daFee,uint256 tip)",
 );
 
 /** Read the Hub fee at an execution block. Read it again before signing a submission. */
@@ -71,10 +71,8 @@ type KeyRevealFeeResult = {
   head: CommonHead;
   payer: Address;
   refund: Address;
-  daFeeWei: Hex;
   tipWei: Hex;
   refundableWei: Hex;
-  daFeePaid: boolean;
   status: Hex;
 };
 
@@ -132,7 +130,6 @@ type KeyRevealRead<Method extends KeyRevealReadSchema["Method"]> = Extract<
 function decodeKeyRevealFee(fee: KeyRevealFeeResult) {
   return {
     ...fee,
-    daFeeWei: BigInt(fee.daFeeWei),
     tipWei: BigInt(fee.tipWei),
     refundableWei: BigInt(fee.refundableWei),
     status: BigInt(fee.status),

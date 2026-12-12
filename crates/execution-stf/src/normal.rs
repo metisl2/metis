@@ -17,7 +17,7 @@ use revm::Database;
 use serde::{Deserialize, Serialize};
 sol! {
     function resolve(uint64 sequence,address applicant,address recipient,uint64 amount,bool accepted);
-    function resolveKeyRevealFee(uint64 sequence, uint8 action) returns (uint256 daPaidWei, uint256 tipPaidWei);
+    function resolveKeyRevealFee(uint64 sequence, uint8 action) returns (uint256 tipPaidWei);
 }
 
 use alloy_trie::{KECCAK_EMPTY, root::ordered_trie_root_encoded};
@@ -26,7 +26,6 @@ use eth_trie::Trie;
 use metis_protocol::native::{KeyRevealFeeAction, KeyRevealFeeResolution};
 use metis_protocol::normal::{Head, WitnessSections};
 use revm::context::BlockEnv;
-use std::collections::BTreeMap;
 
 /// Values supplied by the verified consensus transition for this execution slice.
 pub struct Context<'a> {
@@ -390,22 +389,14 @@ pub(super) fn execute_block(
             escrow,
             call.abi_encode().into(),
         )?;
-        ensure!(raw.len() == 64, "invalid key reveal fee resolution output");
-        let values = resolveKeyRevealFeeCall::abi_decode_returns_validate(&raw)?;
+        ensure!(raw.len() == 32, "invalid key reveal fee resolution output");
+        let tip = resolveKeyRevealFeeCall::abi_decode_returns_validate(&raw)?;
         ensure!(
-            (resolution.action == KeyRevealFeeAction::Admit || values.daPaidWei.is_zero())
-                && (resolution.action == KeyRevealFeeAction::Settle || values.tipPaidWei.is_zero()),
+            resolution.action == KeyRevealFeeAction::Settle || tip.is_zero(),
             "invalid key reveal fee payout for action"
         );
-        if !values.daPaidWei.is_zero() || !values.tipPaidWei.is_zero() {
-            distribute_key_reveal_fee(
-                &mut db,
-                escrow,
-                environment.da_vault,
-                h.beneficiary,
-                values.daPaidWei,
-                values.tipPaidWei,
-            )?;
+        if !tip.is_zero() {
+            distribute_key_reveal_tip(&mut db, escrow, h.beneficiary, tip)?;
         }
     }
     let mut outbox = None;
@@ -483,45 +474,24 @@ pub(super) fn execute_block(
     })
 }
 
-fn distribute_key_reveal_fee(
+fn distribute_key_reveal_tip(
     db: &mut State,
     escrow: Address,
-    vault: Address,
     coinbase: Address,
-    da_fee: U256,
     tip: U256,
 ) -> Result<()> {
-    let gross = da_fee
-        .checked_add(tip)
-        .context("key reveal fee amount overflow")?;
     db.access.accounts.entry(escrow).or_default();
     let balance = db.account(escrow)?.unwrap_or_default().balance;
-    let after = balance
-        .checked_sub(gross)
-        .context("insufficient key reveal escrow backing")?;
-    let mut balances = BTreeMap::from([(escrow, (balance, after))]);
-    for (recipient, credit) in [(vault, da_fee), (coinbase, tip)] {
-        if credit.is_zero() {
-            continue;
-        }
-        db.access.accounts.entry(recipient).or_default();
-        let (_, after) = match balances.entry(recipient) {
-            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::btree_map::Entry::Vacant(e) => {
-                let before = db.account(recipient)?.unwrap_or_default().balance;
-                e.insert((before, before))
-            }
-        };
-        *after = after
-            .checked_add(credit)
-            .context("key reveal fee recipient balance overflow")?;
-    }
-    for (address, (before, after)) in balances {
-        if after > before {
-            db.adjust_balance(address, after - before, true)?;
-        } else if before > after {
-            db.adjust_balance(address, before - after, false)?;
-        }
+    ensure!(balance >= tip, "insufficient key reveal escrow backing");
+    if escrow != coinbase {
+        db.access.accounts.entry(coinbase).or_default();
+        let balance = db.account(coinbase)?.unwrap_or_default().balance;
+        ensure!(
+            balance.checked_add(tip).is_some(),
+            "key reveal fee recipient balance overflow"
+        );
+        db.adjust_balance(escrow, tip, false)?;
+        db.adjust_balance(coinbase, tip, true)?;
     }
     Ok(())
 }
@@ -533,7 +503,7 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn fee_distribution_validates_gross_and_applies_net_balances() -> Result<()> {
+    fn tip_distribution_checks_backing_and_recipient_overflow() -> Result<()> {
         let escrow = Address::with_last_byte(1);
         let vault = Address::with_last_byte(2);
         let coinbase = Address::with_last_byte(3);
@@ -554,38 +524,17 @@ mod tests {
                 .collect();
             State::open(root, proof, vec![])
         };
-        for (vault, coinbase, initial, expected) in [
-            (
-                vault,
-                coinbase,
-                50,
-                [(escrow, 38), (vault, 5), (coinbase, 7)],
-            ),
-            (vault, vault, 50, [(escrow, 38), (vault, 12), (coinbase, 0)]),
-            (vault, escrow, 50, [(escrow, 45), (vault, 5), (coinbase, 0)]),
-            (
-                escrow,
-                escrow,
-                50,
-                [(escrow, 50), (vault, 0), (coinbase, 0)],
-            ),
-        ] {
-            let mut db = funded(initial)?;
-            distribute_key_reveal_fee(&mut db, escrow, vault, coinbase, wei(5), wei(7))?;
-            for (addr, expected) in expected {
-                assert_eq!(db.account(addr)?.unwrap_or_default().balance, wei(expected));
-            }
-        }
-        let mut db = funded(11)?;
-        assert!(distribute_key_reveal_fee(&mut db, escrow, vault, escrow, wei(5), wei(7)).is_err());
-        assert_eq!(db.account(escrow)?.unwrap().balance, wei(11));
-        assert!(db.account(vault)?.is_none());
-        db.adjust_balance(coinbase, U256::MAX, true)?;
-        assert!(
-            distribute_key_reveal_fee(&mut db, escrow, vault, coinbase, wei(5), wei(1)).is_err()
-        );
-        assert_eq!(db.account(escrow)?.unwrap().balance, wei(11));
-        assert!(db.account(vault)?.is_none());
+        let mut db = funded(50)?;
+        distribute_key_reveal_tip(&mut db, escrow, coinbase, wei(7))?;
+        assert_eq!(db.account(escrow)?.unwrap().balance, wei(43));
+        assert_eq!(db.account(coinbase)?.unwrap().balance, wei(7));
+        distribute_key_reveal_tip(&mut db, escrow, escrow, wei(7))?;
+        assert_eq!(db.account(escrow)?.unwrap().balance, wei(43));
+        assert!(distribute_key_reveal_tip(&mut db, escrow, escrow, wei(44)).is_err());
+        db.adjust_balance(vault, U256::MAX, true)?;
+        assert!(distribute_key_reveal_tip(&mut db, escrow, vault, wei(1)).is_err());
+        assert_eq!(db.account(escrow)?.unwrap().balance, wei(43));
+        assert_eq!(db.account(vault)?.unwrap().balance, U256::MAX);
         Ok(())
     }
 }

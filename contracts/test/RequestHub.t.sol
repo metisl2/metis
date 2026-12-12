@@ -9,7 +9,12 @@ import {L2Treasury} from "../contracts/l2/assets/L2Treasury.sol";
 import {L2RequestHub} from "../contracts/l2/requests/L2RequestHub.sol";
 import {Request, RequestKind} from "../contracts/l2/requests/Request.sol";
 import {L2DepositEscrow} from "../contracts/l2/requests/L2DepositEscrow.sol";
-import {SYSTEM_CALLER, L2_DEPOSIT_ESCROW, L2_REQUEST_HUB} from "../contracts/l2/system/SystemAddresses.sol";
+import {
+    SYSTEM_CALLER,
+    L2_DA_FEE_VAULT,
+    L2_DEPOSIT_ESCROW,
+    L2_REQUEST_HUB
+} from "../contracts/l2/system/SystemAddresses.sol";
 import {Unauthorized} from "../contracts/l2/system/SystemAccess.sol";
 
 /// @dev Checks capacity and export order for the execution request queue.
@@ -109,7 +114,7 @@ contract FundedRequestTest is Test {
         vm.expectRevert(L2DepositEscrow.UnauthorizedHub.selector);
         escrow.lockDeposit{value: 1 gwei}(1, address(this), address(this), 1);
         vm.expectRevert(L2DepositEscrow.UnauthorizedHub.selector);
-        escrow.lockKeyRevealFee(1, address(this), address(this), 0, 0);
+        escrow.lockKeyRevealTip(1, address(this), address(this), 0);
         assertEq(hub.allocated(), 0);
         assertEq(escrow.escrowLiability(), 0);
     }
@@ -150,17 +155,19 @@ contract FundedRequestTest is Test {
         vm.expectPartialRevert(L2DepositEscrow.InvalidDepositPayment.selector);
         escrow.lockDeposit(sequence, payer, refund, 1);
         vm.expectRevert(L2DepositEscrow.ZeroEscrowSequence.selector);
-        escrow.lockKeyRevealFee(0, payer, refund, 0, 0);
+        escrow.lockKeyRevealTip(0, payer, refund, 0);
         vm.expectRevert(L2DepositEscrow.ZeroPayer.selector);
-        escrow.lockKeyRevealFee(sequence, address(0), refund, 0, 0);
+        escrow.lockKeyRevealTip(sequence, address(0), refund, 0);
         vm.expectRevert(L2DepositEscrow.ZeroRefundAddress.selector);
-        escrow.lockKeyRevealFee(sequence, payer, address(0), 0, 0);
+        escrow.lockKeyRevealTip(sequence, payer, address(0), 0);
+        vm.expectRevert(abi.encodeWithSelector(L2DepositEscrow.InvalidKeyRevealTipPayment.selector, 0, 1));
+        escrow.lockKeyRevealTip(sequence, payer, refund, 1);
         escrow.lockDeposit{value: 1 gwei}(sequence, payer, refund, 1);
-        escrow.lockKeyRevealFee(sequence, payer, refund, 0, 0);
+        escrow.lockKeyRevealTip(sequence, payer, refund, 0);
         vm.expectRevert(L2DepositEscrow.DepositAlreadyRecorded.selector);
         escrow.lockDeposit{value: 1 gwei}(sequence, payer, refund, 1);
         vm.expectRevert(L2DepositEscrow.KeyRevealFeeAlreadyRecorded.selector);
-        escrow.lockKeyRevealFee(sequence, payer, refund, 0, 0);
+        escrow.lockKeyRevealTip(sequence, payer, refund, 0);
         vm.stopPrank();
         assertEq(hub.allocated(), 0);
         assertEq(escrow.escrowLiability(), 1 gwei);
@@ -346,6 +353,7 @@ contract KeyRevealFeeTest is Test {
             "L2RequestHub.sol:L2RequestHub", abi.encode(address(this), bytes32(uint256(1)), uint256(0)), L2_REQUEST_HUB
         );
         deployCodeTo("L2DepositEscrow.sol:L2DepositEscrow", L2_DEPOSIT_ESCROW);
+        deployCodeTo("L2DAFeeVault.sol:L2DAFeeVault", L2_DA_FEE_VAULT);
         vm.deal(applicant, 10 ether);
         vm.deal(sponsor, 1 ether);
         setDAFee(DA_FEE);
@@ -355,24 +363,14 @@ contract KeyRevealFeeTest is Test {
         HUB.setKeyRevealDAFee(fee);
     }
 
-    function assertFee(
-        uint64 sequence,
-        address payer,
-        address refund,
-        uint256 daFee,
-        uint256 tip,
-        L2DepositEscrow.FeeStatus status
-    ) private view {
-        (
-            address heldPayer,
-            address heldRefund,
-            uint256 heldDA,
-            uint256 heldTip,,
-            L2DepositEscrow.FeeStatus heldStatus,
-        ) = ESCROW.keyRevealFees(sequence);
+    function assertFee(uint64 sequence, address payer, address refund, uint256 tip, L2DepositEscrow.FeeStatus status)
+        private
+        view
+    {
+        (address heldPayer, address heldRefund, uint256 heldTip,, L2DepositEscrow.FeeStatus heldStatus) =
+            ESCROW.keyRevealFees(sequence);
         assertEq(heldPayer, payer);
         assertEq(heldRefund, refund);
-        assertEq(heldDA, daFee);
         assertEq(heldTip, tip);
         assertEq(uint8(heldStatus), uint8(status));
     }
@@ -413,8 +411,9 @@ contract KeyRevealFeeTest is Test {
         assertTrue(HUB.creationAuthorized(applicant));
         assertEq(HUB.allocated(), 0);
         assertEq(address(ESCROW).balance, 0);
+        assertEq(L2_DA_FEE_VAULT.balance, 0);
         assertEq(ESCROW.escrowLiability(), 0);
-        assertFee(1, address(0), address(0), 0, 0, L2DepositEscrow.FeeStatus.Missing);
+        assertFee(1, address(0), address(0), 0, L2DepositEscrow.FeeStatus.Missing);
 
         vm.prank(applicant);
         uint64 sequence = HUB.createSequencer{value: value + 1}(sponsor, beneficiary, KEY_ID, BOND_GWEI, TIP);
@@ -423,9 +422,9 @@ contract KeyRevealFeeTest is Test {
         vm.prank(applicant);
         HUB.createSequencer{value: value + 1}(sponsor, beneficiary, KEY_ID, BOND_GWEI, TIP);
         assertEq(HUB.allocated(), 1);
-        assertEq(address(ESCROW).balance, value + 1);
-        assertEq(ESCROW.escrowLiability(), value + 1);
-        assertFee(sequence, applicant, sponsor, DA_FEE + 1, TIP, L2DepositEscrow.FeeStatus.PendingAdmission);
+        assertEscrowBalances(uint256(BOND_GWEI) * 1 gwei + TIP, 0);
+        assertEq(L2_DA_FEE_VAULT.balance, DA_FEE + 1);
+        assertFee(sequence, applicant, sponsor, TIP, L2DepositEscrow.FeeStatus.PendingAdmission);
         (address payer, address refund, uint64 amount, L2DepositEscrow.Status status) = ESCROW.deposits(sequence);
         assertEq(payer, applicant);
         assertEq(refund, sponsor);
@@ -459,14 +458,15 @@ contract KeyRevealFeeTest is Test {
         HUB.deposit{value: 1 gwei}(RequestKind.TopUp, 1, applicant);
         assertTrue(HUB.creationAuthorized(applicant));
         assertEq(HUB.allocated(), capacity);
+        assertEq(L2_DA_FEE_VAULT.balance, 0);
         assertEq(ESCROW.escrowLiability(), 0);
         assertEq(address(ESCROW).balance, 0);
     }
 
     function testSecondCreationLockFailureRollsBackBondAndAuthorization() external {
-        vm.deal(L2_REQUEST_HUB, DA_FEE);
+        vm.deal(L2_REQUEST_HUB, TIP);
         vm.prank(L2_REQUEST_HUB);
-        ESCROW.lockKeyRevealFee{value: DA_FEE}(1, sponsor, sponsor, DA_FEE, 0);
+        ESCROW.lockKeyRevealTip{value: TIP}(1, sponsor, sponsor, TIP);
         HUB.authorizeSequencerCreation(applicant);
 
         uint256 initialBalance = applicant.balance;
@@ -484,13 +484,38 @@ contract KeyRevealFeeTest is Test {
         assertEq(HUB.exported(), 0);
         assertEq(applicant.balance, initialBalance);
         assertEq(L2_REQUEST_HUB.balance, 0);
-        assertEq(L2_DEPOSIT_ESCROW.balance, DA_FEE);
-        assertEq(ESCROW.escrowLiability(), DA_FEE);
+        assertEscrowBalances(TIP, 0);
+        assertEq(L2_DA_FEE_VAULT.balance, 0);
         (,,, L2DepositEscrow.Status status) = ESCROW.deposits(1);
         assertEq(uint8(status), uint8(L2DepositEscrow.Status.Missing));
-        assertFee(1, sponsor, sponsor, DA_FEE, 0, L2DepositEscrow.FeeStatus.PendingAdmission);
+        assertFee(1, sponsor, sponsor, TIP, L2DepositEscrow.FeeStatus.PendingAdmission);
         vm.prank(SYSTEM_CALLER);
         assertEq(HUB.dequeue().length, 0);
+    }
+
+    function testVaultRejectionRollsBackFundingAndQueue() external {
+        vm.etch(L2_DA_FEE_VAULT, hex"60006000fd");
+        HUB.authorizeSequencerCreation(applicant);
+        uint256 value = uint256(BOND_GWEI) * 1 gwei + DA_FEE + TIP;
+        uint256 before = applicant.balance;
+        vm.expectCall(L2_DA_FEE_VAULT, DA_FEE, "");
+        vm.expectRevert(L2RequestHub.KeyRevealDAFeeTransferFailed.selector);
+        vm.prank(applicant);
+        HUB.createSequencer{value: value}(sponsor, beneficiary, KEY_ID, BOND_GWEI, TIP);
+        assertEq(applicant.balance, before);
+        assertTrue(HUB.creationAuthorized(applicant));
+        assertEq(HUB.allocated(), 0);
+        assertEscrowBalances(0, 0);
+        assertEq(L2_DA_FEE_VAULT.balance, 0);
+        (,,, L2DepositEscrow.Status status) = ESCROW.deposits(1);
+        assertEq(uint8(status), uint8(L2DepositEscrow.Status.Missing));
+        assertFee(1, address(0), address(0), 0, L2DepositEscrow.FeeStatus.Missing);
+
+        deployCodeTo("L2DAFeeVault.sol:L2DAFeeVault", L2_DA_FEE_VAULT);
+        vm.expectEmit(true, true, true, true, L2_REQUEST_HUB);
+        emit L2RequestHub.KeyRevealFeeSubmitted(1, applicant, sponsor, DA_FEE, TIP);
+        vm.prank(applicant);
+        assertEq(HUB.createSequencer{value: value}(sponsor, beneficiary, KEY_ID, BOND_GWEI, TIP), 1);
     }
 
     function testFuzzLiabilityAcrossIndependentResolutions(
@@ -518,34 +543,29 @@ contract KeyRevealFeeTest is Test {
         uint64 sequence = HUB.createSequencer{value: bondWei + initialFee}(beneficiary, beneficiary, KEY_ID, bond, tip);
         uint64 topUpSequence = HUB.deposit{value: topUpWei}(RequestKind.TopUp, 1, beneficiary);
         vm.stopPrank();
-        assertEscrowBalances(bondWei + initialFee + topUpWei, surplus);
+        assertEscrowBalances(bondWei + tip + topUpWei, surplus);
+        assertEq(L2_DA_FEE_VAULT.balance, DA_FEE);
 
         vm.prank(sponsor);
         ESCROW.increaseKeyRevealTip{value: tipIncrease}(sequence);
-        uint256 fullFee = initialFee + tipIncrease;
-        assertEscrowBalances(bondWei + fullFee + topUpWei, surplus);
+        uint256 fullTip = uint256(tip) + tipIncrease;
+        assertEscrowBalances(bondWei + fullTip + topUpWei, surplus);
 
         vm.prank(SYSTEM_CALLER);
         ESCROW.resolve(sequence, applicant, beneficiary, bond, acceptBond);
         assertFee(
-            sequence,
-            applicant,
-            beneficiary,
-            DA_FEE,
-            uint256(tip) + tipIncrease,
-            L2DepositEscrow.FeeStatus.PendingAdmission
+            sequence, applicant, beneficiary, uint256(tip) + tipIncrease, L2DepositEscrow.FeeStatus.PendingAdmission
         );
         uint256 heldBond = acceptBond ? 0 : bondWei;
         // Model the native execution debit using the specified principal.
         if (acceptBond) vm.deal(L2_DEPOSIT_ESCROW, L2_DEPOSIT_ESCROW.balance - bondWei);
-        assertEscrowBalances(heldBond + fullFee + topUpWei, surplus);
+        assertEscrowBalances(heldBond + fullTip + topUpWei, surplus);
 
-        if (settleFee) admitFee(sequence, DA_FEE);
+        if (settleFee) admitFee(sequence);
         vm.prank(SYSTEM_CALLER);
-        (uint256 chargedDA, uint256 chargedTip) = ESCROW.resolveKeyRevealFee(sequence, settleFee ? 2 : 3);
-        assertEq(chargedDA, 0);
+        uint256 chargedTip = ESCROW.resolveKeyRevealFee(sequence, settleFee ? 2 : 3);
         assertEq(chargedTip, settleFee ? uint256(tip) + tipIncrease : 0);
-        uint256 heldFee = settleFee ? 0 : fullFee;
+        uint256 heldFee = settleFee ? 0 : fullTip;
         if (settleFee) vm.deal(L2_DEPOSIT_ESCROW, L2_DEPOSIT_ESCROW.balance - chargedTip);
         assertEscrowBalances(heldBond + heldFee + topUpWei, surplus);
         (,,, L2DepositEscrow.Status status) = ESCROW.deposits(sequence);
@@ -565,16 +585,12 @@ contract KeyRevealFeeTest is Test {
         assertEscrowBalances(0, surplus);
     }
 
-    function admitFee(uint64 sequence, uint256 expectedDA) private {
+    function admitFee(uint64 sequence) private {
         vm.prank(SYSTEM_CALLER);
-        (uint256 daFee, uint256 tip) = ESCROW.resolveKeyRevealFee(sequence, 1);
-        assertEq(daFee, expectedDA);
-        assertEq(tip, 0);
-        (,,,, uint256 refundable, L2DepositEscrow.FeeStatus status, bool paid) = ESCROW.keyRevealFees(sequence);
+        assertEq(ESCROW.resolveKeyRevealFee(sequence, 1), 0);
+        (,,, uint256 refundable, L2DepositEscrow.FeeStatus status) = ESCROW.keyRevealFees(sequence);
         assertEq(refundable, 0);
         assertEq(uint8(status), uint8(L2DepositEscrow.FeeStatus.PendingReveal));
-        assertTrue(paid);
-        vm.deal(L2_DEPOSIT_ESCROW, L2_DEPOSIT_ESCROW.balance - daFee);
     }
 
     function assertEscrowBalances(uint256 liability, uint256 surplus) private view {
@@ -588,9 +604,9 @@ contract KeyRevealFeeTest is Test {
         vm.prank(applicant);
         HUB.setKeyRevealDAFee(0);
         vm.expectRevert(L2DepositEscrow.UnauthorizedHub.selector);
-        ESCROW.lockKeyRevealFee{value: DA_FEE}(1, applicant, applicant, DA_FEE, 0);
+        ESCROW.lockKeyRevealTip(1, applicant, applicant, 0);
         vm.expectRevert(
-            abi.encodeWithSelector(L2DepositEscrow.InvalidKeyRevealFeePayment.selector, DA_FEE + TIP + 1, DA_FEE, TIP)
+            abi.encodeWithSelector(L2RequestHub.InvalidKeyRevealFeePayment.selector, DA_FEE + TIP + 1, DA_FEE, TIP)
         );
         vm.prank(applicant);
         HUB.setSequencerKey{value: DA_FEE + TIP + 1}(1, KEY_ID, sponsor, TIP);
@@ -608,31 +624,33 @@ contract KeyRevealFeeTest is Test {
 
         vm.prank(applicant);
         uint64 rotation = HUB.setSequencerKey{value: DA_FEE + TIP}(1, KEY_ID, sponsor, TIP);
+        vm.expectRevert(abi.encodeWithSelector(L2RequestHub.InvalidKeyRevealFeePayment.selector, DA_FEE - 1, DA_FEE, 0));
+        HUB.appointValidator{value: DA_FEE - 1}(beneficiary, KEY_ID, applicant, 0);
+        vm.etch(L2_DA_FEE_VAULT, hex"60006000fd");
         setDAFee(0);
         uint64 appointment = HUB.appointValidator(beneficiary, KEY_ID, applicant, 0);
-        assertFee(rotation, applicant, sponsor, DA_FEE, TIP, L2DepositEscrow.FeeStatus.PendingAdmission);
-        assertFee(appointment, address(this), applicant, 0, 0, L2DepositEscrow.FeeStatus.PendingAdmission);
+        assertFee(rotation, applicant, sponsor, TIP, L2DepositEscrow.FeeStatus.PendingAdmission);
+        assertFee(appointment, address(this), applicant, 0, L2DepositEscrow.FeeStatus.PendingAdmission);
         (,,, L2DepositEscrow.Status rotationPrincipal) = ESCROW.deposits(rotation);
         (,,, L2DepositEscrow.Status appointmentPrincipal) = ESCROW.deposits(appointment);
         assertEq(uint8(rotationPrincipal), uint8(L2DepositEscrow.Status.Missing));
         assertEq(uint8(appointmentPrincipal), uint8(L2DepositEscrow.Status.Missing));
-        assertEq(ESCROW.escrowLiability(), DA_FEE + TIP);
-        assertEq(L2_DEPOSIT_ESCROW.balance, DA_FEE + TIP);
+        assertEscrowBalances(TIP, 0);
+        assertEq(L2_DA_FEE_VAULT.balance, DA_FEE);
         assertEq(L2_REQUEST_HUB.balance, 0);
 
         vm.expectRevert(L2DepositEscrow.KeyRevealFeeAlreadyRecorded.selector);
         vm.prank(L2_REQUEST_HUB);
-        ESCROW.lockKeyRevealFee(appointment, applicant, applicant, 0, 0);
+        ESCROW.lockKeyRevealTip(appointment, applicant, applicant, 0);
 
-        admitFee(appointment, 0);
+        admitFee(appointment);
         vm.prank(SYSTEM_CALLER);
-        (uint256 daFee, uint256 tip) = ESCROW.resolveKeyRevealFee(appointment, 4);
-        assertEq(daFee, 0);
+        uint256 tip = ESCROW.resolveKeyRevealFee(appointment, 4);
         assertEq(tip, 0);
         refundRejected = true;
         ESCROW.claimKeyRevealFeeRefund(appointment);
-        assertFee(appointment, address(this), applicant, 0, 0, L2DepositEscrow.FeeStatus.Refunded);
-        assertEq(ESCROW.escrowLiability(), DA_FEE + TIP);
+        assertFee(appointment, address(this), applicant, 0, L2DepositEscrow.FeeStatus.Refunded);
+        assertEq(ESCROW.escrowLiability(), TIP);
     }
 
     function testContractPayersCanChooseIndependentRefundAddress() external {
@@ -640,8 +658,8 @@ contract KeyRevealFeeTest is Test {
         uint256 payment = DA_FEE + TIP;
         uint64 rotation = HUB.setSequencerKey{value: payment}(1, KEY_ID, sponsor, TIP);
         uint64 appointment = HUB.appointValidator{value: payment}(beneficiary, KEY_ID, sponsor, TIP);
-        assertFee(rotation, address(this), sponsor, DA_FEE, TIP, L2DepositEscrow.FeeStatus.PendingAdmission);
-        assertFee(appointment, address(this), sponsor, DA_FEE, TIP, L2DepositEscrow.FeeStatus.PendingAdmission);
+        assertFee(rotation, address(this), sponsor, TIP, L2DepositEscrow.FeeStatus.PendingAdmission);
+        assertFee(appointment, address(this), sponsor, TIP, L2DepositEscrow.FeeStatus.PendingAdmission);
         vm.startPrank(SYSTEM_CALLER);
         ESCROW.resolveKeyRevealFee(rotation, 3);
         ESCROW.resolveKeyRevealFee(appointment, 3);
@@ -651,7 +669,8 @@ contract KeyRevealFeeTest is Test {
         ESCROW.claimKeyRevealFeeRefund(rotation);
         ESCROW.claimKeyRevealFeeRefund(appointment);
         vm.stopPrank();
-        assertEq(sponsor.balance, before + 2 * payment);
+        assertEq(sponsor.balance, before + 2 * TIP);
+        assertEq(L2_DA_FEE_VAULT.balance, 2 * DA_FEE);
         assertEq(ESCROW.escrowLiability(), 0);
         assertEq(L2_DEPOSIT_ESCROW.balance, 0);
     }
@@ -661,7 +680,7 @@ contract KeyRevealFeeTest is Test {
         uint64 sequence = HUB.setSequencerKey{value: DA_FEE + TIP}(1, KEY_ID, sponsor, TIP);
         vm.prank(sponsor);
         ESCROW.increaseKeyRevealTip{value: 2}(sequence);
-        uint256 gross = DA_FEE + TIP + 2;
+        uint256 gross = TIP + 2;
         HUB.deposit{value: 1 gwei}(RequestKind.TopUp, 1, address(this));
         uint256 liability = gross + 1 gwei;
 
@@ -679,23 +698,20 @@ contract KeyRevealFeeTest is Test {
         vm.deal(L2_DEPOSIT_ESCROW, liability - 1);
         vm.expectPartialRevert(L2DepositEscrow.EscrowUnderfunded.selector);
         ESCROW.resolveKeyRevealFee(sequence, 1);
-        assertFee(sequence, applicant, sponsor, DA_FEE, TIP + 2, L2DepositEscrow.FeeStatus.PendingAdmission);
+        assertFee(sequence, applicant, sponsor, TIP + 2, L2DepositEscrow.FeeStatus.PendingAdmission);
         vm.deal(L2_DEPOSIT_ESCROW, liability);
-        (uint256 daFee, uint256 tip) = ESCROW.resolveKeyRevealFee(sequence, 1);
-        assertEq(daFee, DA_FEE);
+        uint256 tip = ESCROW.resolveKeyRevealFee(sequence, 1);
         assertEq(tip, 0);
-        assertEq(ESCROW.escrowLiability(), liability - DA_FEE);
+        assertEq(ESCROW.escrowLiability(), liability);
         assertEq(L2_DEPOSIT_ESCROW.balance, liability);
-        vm.deal(L2_DEPOSIT_ESCROW, liability - DA_FEE);
         vm.expectRevert(L2DepositEscrow.KeyRevealFeeNotPending.selector);
         ESCROW.resolveKeyRevealFee(sequence, 1);
         vm.expectRevert(L2DepositEscrow.KeyRevealFeeNotPending.selector);
         ESCROW.resolveKeyRevealFee(sequence, 3);
-        (daFee, tip) = ESCROW.resolveKeyRevealFee(sequence, 2);
-        assertEq(daFee, 0);
+        tip = ESCROW.resolveKeyRevealFee(sequence, 2);
         assertEq(tip, TIP + 2);
         assertEq(ESCROW.escrowLiability(), 1 gwei);
-        assertFee(sequence, applicant, sponsor, DA_FEE, TIP + 2, L2DepositEscrow.FeeStatus.Settled);
+        assertFee(sequence, applicant, sponsor, TIP + 2, L2DepositEscrow.FeeStatus.Settled);
         vm.expectRevert(L2DepositEscrow.KeyRevealFeeNotPending.selector);
         ESCROW.resolveKeyRevealFee(sequence, 2);
         vm.stopPrank();
@@ -718,21 +734,20 @@ contract KeyRevealFeeTest is Test {
 
         vm.startPrank(SYSTEM_CALLER);
         ESCROW.resolve(sequence, applicant, address(this), BOND_GWEI, false);
-        (uint256 daFee, uint256 tip) = ESCROW.resolveKeyRevealFee(sequence, 3);
+        uint256 tip = ESCROW.resolveKeyRevealFee(sequence, 3);
         vm.stopPrank();
-        assertEq(daFee, 0);
         assertEq(tip, 0);
         assertFalse(HUB.creationAuthorized(applicant));
-        assertEq(ESCROW.escrowLiability(), payment + 3);
-        assertEq(L2_DEPOSIT_ESCROW.balance, payment + 3);
+        assertEq(ESCROW.escrowLiability(), payment - DA_FEE + 3);
+        assertEq(L2_DEPOSIT_ESCROW.balance, payment - DA_FEE + 3);
 
         refundRejected = true;
         vm.expectRevert(L2DepositEscrow.RefundTransferFailed.selector);
         vm.prank(sponsor);
         ESCROW.claimKeyRevealFeeRefund(sequence);
-        assertFee(sequence, applicant, address(this), DA_FEE, TIP + 3, L2DepositEscrow.FeeStatus.Refundable);
-        assertEq(ESCROW.escrowLiability(), payment + 3);
-        assertEq(L2_DEPOSIT_ESCROW.balance, payment + 3);
+        assertFee(sequence, applicant, address(this), TIP + 3, L2DepositEscrow.FeeStatus.Refundable);
+        assertEq(ESCROW.escrowLiability(), payment - DA_FEE + 3);
+        assertEq(L2_DEPOSIT_ESCROW.balance, payment - DA_FEE + 3);
 
         refundRejected = false;
         nestedClaim = sequence;
@@ -741,10 +756,11 @@ contract KeyRevealFeeTest is Test {
         vm.prank(sponsor);
         ESCROW.claimKeyRevealFeeRefund(sequence);
         assertEq(nestedClaim, 0);
-        assertEq(address(this).balance, refundBalance + DA_FEE + TIP + 3);
+        assertEq(L2_DA_FEE_VAULT.balance, DA_FEE);
+        assertEq(address(this).balance, refundBalance + TIP + 3);
         assertEq(sponsor.balance, sponsorBalance);
         assertEq(ESCROW.escrowLiability(), uint256(BOND_GWEI) * 1 gwei);
-        assertFee(sequence, applicant, address(this), DA_FEE, TIP + 3, L2DepositEscrow.FeeStatus.Refunded);
+        assertFee(sequence, applicant, address(this), TIP + 3, L2DepositEscrow.FeeStatus.Refunded);
         vm.expectRevert(L2DepositEscrow.KeyRevealFeeNotRefundable.selector);
         ESCROW.claimKeyRevealFeeRefund(sequence);
         vm.prank(sponsor);
@@ -764,9 +780,10 @@ contract KeyRevealFeeTest is Test {
         vm.stopPrank();
         ESCROW.claimRefund(sequence);
         ESCROW.claimKeyRevealFeeRefund(sequence);
-        assertEq(L2_DEPOSIT_ESCROW.balance, payment);
+        assertEq(L2_DEPOSIT_ESCROW.balance, payment - DA_FEE);
+        assertEq(L2_DA_FEE_VAULT.balance, DA_FEE);
         assertEq(ESCROW.escrowLiability(), 0);
-        assertFee(sequence, applicant, L2_DEPOSIT_ESCROW, DA_FEE, TIP, L2DepositEscrow.FeeStatus.Refunded);
+        assertFee(sequence, applicant, L2_DEPOSIT_ESCROW, TIP, L2DepositEscrow.FeeStatus.Refunded);
     }
 
     receive() external payable {

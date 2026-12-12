@@ -795,8 +795,8 @@ fn compare_seeded_fields(
         }
     }
     let storage = expected["Slots"].as_object().unwrap();
-    // Two Bond words, six Fee Record words, and one Escrow liability.
-    assert_eq!(storage.len(), 8 * records.len() + 1);
+    // Two Bond words, five Tip record words, and one Escrow liability.
+    assert_eq!(storage.len(), 7 * records.len() + 1);
     for (slot, expected) in storage {
         let key = U256::from_be_slice(&bytes(&Value::String(slot.clone())));
         assert_eq!(
@@ -1124,6 +1124,7 @@ fn request_histories() {
         ("TestSeededKeyRevealDifferential.json.gz", 8),
         ("TestMaximumKeyRevealExpiryWork.json.gz", 4),
         ("TestKeyRevealFeeLifecycle.json.gz", 3),
+        ("TestKeyRevealDAFeeBeforeAdmission.json.gz", 2),
         ("TestKeyRevealEscrowCoinbase.json.gz", 3),
         ("TestMaximumKeyRevealFeeWork.json.gz", 2),
         ("TestAllKeyRevealFeeRefunds.json.gz", 1),

@@ -933,7 +933,7 @@ func TestOperatorRotation(t *testing.T) {
 		f.tx(4, hub, 0, "authorizeSequencerCreation", owner),
 		f.tx(3, f.n.frozen.Hub, 2000, "createSequencer", owner, owner, f.keyID(createKey)),
 		f.tx(3, hub, 0, "configurePayout", uint64(3), beneficiary))
-	if f.n.native.ValidatorKey != oldValidator.Key().Record(protocol.NetworkInstanceID(f.n.profile.Instance)) || f.n.native.Members[1].Key != oldOperator.Key().Record(protocol.NetworkInstanceID(f.n.profile.Instance)) || len(f.n.native.Members) != 2 || f.el().GetBalance(f.n.frozen.Escrow).Cmp(uint256.MustFromBig(new(big.Int).Add(big.NewInt(4000*params.GWei), new(big.Int).Mul(f.keyRevealCharge(), big.NewInt(3))))) != 0 {
+	if f.n.native.ValidatorKey != oldValidator.Key().Record(protocol.NetworkInstanceID(f.n.profile.Instance)) || f.n.native.Members[1].Key != oldOperator.Key().Record(protocol.NetworkInstanceID(f.n.profile.Instance)) || len(f.n.native.Members) != 2 || f.el().GetBalance(f.n.frozen.Escrow).CmpUint64(4000*params.GWei) != 0 {
 		t.Fatal("key commitments changed roles or consumed escrow")
 	}
 	for i := uint64(1); i <= 6; i++ {
@@ -945,7 +945,6 @@ func TestOperatorRotation(t *testing.T) {
 			t.Fatal("unexpected key request status", i)
 		}
 	}
-	revealFee := f.keyRevealCharge()
 	reveals := []revealFixture{f.reveal(1, fixtureFor(next).key), f.reveal(3, fixtureFor(operator).key), f.reveal(5, fixtureFor(created).key)}
 	sidecars := make([]protocol.KeyRevealSidecar, 0, len(reveals))
 	for _, v := range reveals {
@@ -1036,7 +1035,7 @@ func TestOperatorRotation(t *testing.T) {
 		}
 	}
 	member := after.Members[3]
-	if len(after.Members) != 3 || member.Key != (protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, KeyID: f.keyID(createKey)}) || member.Owner != state.Address(owner) || member.Beneficiary != state.Address(owner) || member.ActiveGwei != 2000 || !member.Permission || member.CreationHeight != 2 || requestAt(t, after, 5).Entity != 3 || requestAt(t, after, 6).Entity != 0 || f.el().GetBalance(f.n.frozen.Escrow).Cmp(uint256.MustFromBig(new(big.Int).Add(big.NewInt(2000*params.GWei), new(big.Int).Mul(revealFee, big.NewInt(3))))) != 0 {
+	if len(after.Members) != 3 || member.Key != (protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, KeyID: f.keyID(createKey)}) || member.Owner != state.Address(owner) || member.Beneficiary != state.Address(owner) || member.ActiveGwei != 2000 || !member.Permission || member.CreationHeight != 2 || requestAt(t, after, 5).Entity != 3 || requestAt(t, after, 6).Entity != 0 || f.el().GetBalance(f.n.frozen.Escrow).CmpUint64(2000*params.GWei) != 0 {
 		t.Fatal("creation allocated the wrong identity, permission or deposit")
 	}
 	if after.ValidatorKey != (protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, KeyID: f.keyID(key)}) || after.Validator != state.Address(beneficiary) || after.Members[1].Key != (protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, KeyID: f.keyID(newOp)}) || !after.Members[1].Permission {

@@ -56,7 +56,7 @@ func TestKeyRevealFeeLifecycle(t *testing.T) {
 	}
 	if db := f.el(); !db.GetBalance(coinbase).IsZero() ||
 		db.GetBalance(escrow).ToBig().Cmp(new(big.Int).Add(rotationTip, tip)) != 0 {
-		t.Fatal("admission did not pay DA fees and leave both tips escrowed")
+		t.Fatal("submissions did not leave both tips escrowed")
 	}
 	for _, seq := range []uint64{1, 2} {
 		if ok, err := f.admitKeyReveal(f.reveal(seq, next)); err != nil || !ok {
@@ -132,6 +132,75 @@ func TestKeyRevealFeeLifecycle(t *testing.T) {
 	f.recordKeyRevealAuthRoots()
 }
 
+func TestKeyRevealDAFeeBeforeAdmission(t *testing.T) {
+	t.Parallel()
+	f := newRequestHistory(t, testgenesis.Approved(t))
+	hub, escrow := f.n.frozen.Hub, f.n.frozen.Escrow
+	charge, tip := f.keyRevealCharge(), big.NewInt(19)
+	payment := new(big.Int).Add(charge, tip)
+	var txs [][]byte
+	for range protocol.MaxRequestPrefix {
+		txs = append(txs, f.tx(3, hub, 0, "request", protocol.ClaimBid, uint64(0), f.other.Address(), uint64(1)))
+	}
+	keyID := f.keyID(f.other.PublicKey())
+	refund := f.other.Address()
+	txs = append(txs,
+		f.txWei(3, hub, new(big.Int).Add(payment, big.NewInt(1)), "setSequencerKey", uint64(1), keyID, refund, tip),
+		f.txWei(3, hub, payment, "setSequencerKey", uint64(1), keyID, refund, tip))
+	f.normal(txs...)
+	if f.replica.native.ConsumedSequence != protocol.MaxRequestPrefix {
+		t.Fatal("the submission block did not exhaust its Hub prefix")
+	}
+	sequence := uint64(protocol.MaxRequestPrefix + 1)
+	fee, err := execution.ReadKeyRevealFee(f.el(), escrow, sequence)
+	if err != nil || fee.Status != execution.KeyRevealFeePendingAdmission ||
+		f.el().GetBalance(escrow).ToBig().Cmp(tip) != 0 {
+		t.Fatalf("queued request must escrow only the Tip: %+v, %v", fee, err)
+	}
+	view := f.replica.InstalledView()
+	header := f.replica.CurrentHeader()
+	receipts, _, err := view.ExecutionChain().BlockReceipts(header)
+	if err != nil || len(receipts) != len(txs) ||
+		receipts[len(txs)-2].Status != types.ReceiptStatusFailed || len(receipts[len(txs)-2].Logs) != 0 ||
+		receipts[len(txs)-1].Status != types.ReceiptStatusSuccessful {
+		t.Fatalf("unexpected receipts for the overpayment and exact payment: %v", err)
+	}
+	indexed, err := view.VaultFlows(header)
+	if err != nil || indexed.DAVault.KeyRevealFees.Cmp(charge) != 0 || indexed.DAVault.Fees.Sign() <= 0 ||
+		indexed.DAVault.ExternalIn.Sign() != 0 ||
+		new(big.Int).Sub(&indexed.DAVault.Closing, &indexed.DAVault.Opening).Cmp(new(big.Int).Add(charge, &indexed.DAVault.Fees)) != 0 {
+		t.Fatalf("submission must credit the fixed charge and ordinary transaction DA fees: %+v, %v", indexed, err)
+	}
+	if err := f.replica.cl.Delete(storage.VaultFlowKey(header.Hash())); err != nil {
+		t.Fatal(err)
+	}
+	rebuilt, err := view.VaultFlows(header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archived, err := rlp.EncodeToBytes(indexed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reconstructed, err := rlp.EncodeToBytes(rebuilt)
+	if err != nil || !bytes.Equal(reconstructed, archived) {
+		t.Fatalf("rebuilt submission flows differ from the index: %+v, %v", rebuilt, err)
+	}
+	f.normal()
+	if requestAt(t, f.replica.native, sequence).Status != state.Rejected {
+		t.Fatal("the occupied Sequencer key should be rejected by consensus")
+	}
+	fee, err = execution.ReadKeyRevealFee(f.el(), escrow, sequence)
+	if err != nil || fee.Status != execution.KeyRevealFeeRefundable || fee.RefundableWei.ToBig().Cmp(tip) != 0 {
+		t.Fatalf("rejection must refund only the Tip: %+v, %v", fee, err)
+	}
+	flows, err := f.replica.InstalledView().VaultFlows(f.replica.CurrentHeader())
+	if err != nil || flows.DAVault.KeyRevealFees.Sign() != 0 {
+		t.Fatalf("request consumption must leave fixed DA Fee inflow at zero: %+v, %v", flows, err)
+	}
+	f.recordKeyRevealAuthRoots()
+}
+
 func (f *requestHistory) recordKeyRevealAuthRoots() {
 	f.t.Helper()
 	for i := range f.steps {
@@ -174,9 +243,21 @@ func TestAllKeyRevealFeeRefunds(t *testing.T) {
 	f.checkKeyRevealFeeCalls(1, 0, protocol.MaxRequestPrefix, 0, state.KeyRevealFeeReject)
 	escrow := f.n.frozen.Escrow
 	db := f.el()
-	want := new(big.Int).Mul(charge, big.NewInt(protocol.MaxRequestPrefix))
-	if db.GetBalance(escrow).ToBig().Cmp(want) != 0 {
-		t.Fatal("refund actions moved the fees out of escrow")
+	wantTip := big.NewInt(protocol.MaxRequestPrefix)
+	if db.GetBalance(escrow).ToBig().Cmp(wantTip) != 0 {
+		t.Fatal("beneficiary-only updates must retain only Tips in escrow")
+	}
+	for sequence := uint64(1); sequence <= protocol.MaxRequestPrefix; sequence++ {
+		fee, err := execution.ReadKeyRevealFee(db, escrow, sequence)
+		if err != nil || fee.Status != execution.KeyRevealFeeRefundable || fee.RefundableWei.CmpUint64(1) != 0 ||
+			requestAt(t, f.replica.native, sequence).Status != state.Accepted {
+			t.Fatalf("beneficiary-only update %d must refund its 1 Wei Tip: %+v, %v", sequence, fee, err)
+		}
+	}
+	flows, err := f.replica.InstalledView().VaultFlows(f.replica.CurrentHeader())
+	wantCharge := new(big.Int).Mul(charge, big.NewInt(protocol.MaxRequestPrefix))
+	if err != nil || flows.DAVault.KeyRevealFees.Cmp(wantCharge) != 0 {
+		t.Fatalf("beneficiary-only updates must pay the fixed DA Fee: %+v, %v", flows, err)
 	}
 	f.recordKeyRevealAuthRoots()
 }
@@ -184,7 +265,8 @@ func TestAllKeyRevealFeeRefunds(t *testing.T) {
 func (f *requestHistory) validatorFeeRefundTransactions() [][]byte {
 	transactions := make([][]byte, protocol.MaxRequestPrefix)
 	for i := range transactions {
-		transactions[i] = f.tx(4, f.n.frozen.Hub, 0, "appointValidator", f.other.Address(), f.n.native.ValidatorKey.KeyID)
+		transactions[i] = f.txWei(4, f.n.frozen.Hub, new(big.Int).Add(f.keyRevealCharge(), big.NewInt(1)),
+			"appointValidator", f.other.Address(), f.n.native.ValidatorKey.KeyID, f.other.Address(), big.NewInt(1))
 	}
 	return transactions
 }
@@ -210,7 +292,7 @@ func (f *requestHistory) checkKeyRevealFeeCalls(firstSequence uint64, parentCoun
 			action = prefixAction
 		}
 		if len(call.Input) != 68 || binary.BigEndian.Uint64(call.Input[28:36]) != sequence ||
-			call.Input[67] != byte(action) || len(call.Output) != 64 {
+			call.Input[67] != byte(action) || len(call.Output) != 32 {
 			f.t.Fatalf("noncanonical fee action %d: %+v", sequence, call)
 		}
 		count++
@@ -283,7 +365,7 @@ func TestKeyRevealEscrowCoinbase(t *testing.T) {
 		t.Fatal("incorrect net balances when the escrow is the reveal Coinbase")
 	}
 	fee, err := execution.ReadKeyRevealFee(db, escrow, 1)
-	if err != nil || fee.Status != execution.KeyRevealFeeSettled || fee.TipWei.ToBig().Cmp(tip) != 0 || fee.DAFeeWei.ToBig().Cmp(charge) != 0 {
+	if err != nil || fee.Status != execution.KeyRevealFeeSettled || fee.TipWei.ToBig().Cmp(tip) != 0 {
 		t.Fatalf("settled self-tip lost its gross fee record: %+v, %v", fee, err)
 	}
 	getter, err := f.escrow.Pack("escrowLiability")
@@ -470,7 +552,7 @@ func TestKeyRevealAutomaticCancellation(t *testing.T) {
 	}{{1, owner}, {4, nominee}} {
 		fee, err := execution.ReadKeyRevealFee(f.el(), escrow, tc.sequence)
 		if err != nil || fee.Status != execution.KeyRevealFeeRefundable || fee.Refund != tc.refund ||
-			!fee.DAFeePaid || fee.RefundableWei.ToBig().Cmp(tip) != 0 || fee.TipWei.ToBig().Cmp(tip) != 0 || fee.DAFeeWei.ToBig().Cmp(f.keyRevealCharge()) != 0 {
+			fee.RefundableWei.ToBig().Cmp(tip) != 0 || fee.TipWei.ToBig().Cmp(tip) != 0 {
 			t.Fatalf("wrong fee after automatic cancellation of %d: %+v, %v", tc.sequence, fee, err)
 		}
 	}
@@ -608,8 +690,7 @@ func TestKeyRevealExpiry(t *testing.T) {
 	}
 	for _, tc := range []struct{ sequence, tip uint64 }{{creationSeq, 31}, {refundRotationSeq, 13}} {
 		fee, err := execution.ReadKeyRevealFee(f.el(), escrow, tc.sequence)
-		if err != nil || fee.Status != execution.KeyRevealFeeRefundable || !fee.DAFeePaid || fee.RefundableWei.CmpUint64(tc.tip) != 0 ||
-			fee.DAFeeWei.ToBig().Cmp(charge) != 0 {
+		if err != nil || fee.Status != execution.KeyRevealFeeRefundable || fee.RefundableWei.CmpUint64(tc.tip) != 0 {
 			t.Fatalf("wrong refundable fee for %d: %+v, %v", tc.sequence, fee, err)
 		}
 	}
@@ -619,7 +700,7 @@ func TestKeyRevealExpiry(t *testing.T) {
 	}
 	rebuilt, err := f.replica.InstalledView().VaultFlows(h)
 	if err != nil || rebuilt.DAVault.KeyRevealFees.Cmp(charge) != 0 || rebuilt.DAVault.KeyRevealTips.Cmp(big.NewInt(rotationTip)) != 0 {
-		t.Fatalf("archive lost the same-block admission fee or reveal tip: %+v, %v", rebuilt, err)
+		t.Fatalf("archive lost the same-block submission fee or reveal tip: %+v, %v", rebuilt, err)
 	}
 	view := f.replica.InstalledView()
 	requests, err := view.ExecutionRequests(h.Hash())

@@ -2,7 +2,7 @@
 pragma solidity 0.8.39;
 
 import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
-import {L2_DEPOSIT_ESCROW} from "../system/SystemAddresses.sol";
+import {L2_DA_FEE_VAULT, L2_DEPOSIT_ESCROW} from "../system/SystemAddresses.sol";
 
 import {SystemAccess} from "../system/SystemAccess.sol";
 import {Request, RequestKind} from "./Request.sol";
@@ -11,9 +11,7 @@ import {BusinessOwner} from "../../shared/access/BusinessOwner.sol";
 
 interface IRequestEscrow {
     function lockDeposit(uint64 sequence, address payer, address refund, uint64 amountGwei) external payable;
-    function lockKeyRevealFee(uint64 sequence, address payer, address refund, uint256 daFee, uint256 tip)
-        external
-        payable;
+    function lockKeyRevealTip(uint64 sequence, address payer, address refund, uint256 tip) external payable;
 }
 
 /// @notice Queues execution-layer requests for ordered processing by consensus.
@@ -42,12 +40,17 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
     error ZeroBondAmount();
     error InsufficientBondPayment(uint256 suppliedWei, uint256 bondWei);
     error InvalidCreationFeePayment(uint256 suppliedFeeWei, uint256 daFeeWei, uint256 tipWei);
+    error InvalidKeyRevealFeePayment(uint256 suppliedFeeWei, uint256 daFeeWei, uint256 tipWei);
+    error KeyRevealDAFeeTransferFailed();
     error ZeroPayoutAddress();
 
     /// @notice Changes the unused creation authorization of an applicant.
     event SequencerCreationAuthorizationChanged(address indexed applicant, bool authorized);
 
     event KeyRevealDAFeeUpdated(uint256 oldFee, uint256 newFee);
+    event KeyRevealFeeSubmitted(
+        uint64 indexed sequence, address indexed payer, address indexed refund, uint256 daFee, uint256 tip
+    );
 
     /// @notice Bind the Hub owner and network and record the runtime release and queue layout.
     /// @param admin Initial Hub owner.
@@ -198,7 +201,7 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
     /// @notice As Hub owner, propose a validator key and reward beneficiary.
     /// @param beneficiary Nonzero validator reward recipient.
     /// @param keyID Network-scoped native consensus KeyID.
-    /// @param refund Fixed recipient of the fee refund.
+    /// @param refund Fixed recipient of any Tip refund.
     /// @param tip Additional Wei escrowed for the block that includes the reveal.
     /// @return sequence Assigned Hub sequence.
     function appointValidator(address beneficiary, bytes32 keyID, address refund, uint256 tip)
@@ -210,13 +213,15 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
         require(beneficiary != address(0), ZeroBeneficiary());
         require(keyID != bytes32(0), ZeroKeyID());
         require(refund != address(0), ZeroRefundAddress());
+        uint256 daFee = keyRevealDAFee;
+        require(msg.value >= daFee && msg.value - daFee == tip, InvalidKeyRevealFeePayment(msg.value, daFee, tip));
         Request memory r = prepare(RequestKind.AppointValidator, 0, msg.sender, beneficiary, 0);
         r.keyID = keyID;
         sequence = enqueue(r);
-        ESCROW.lockKeyRevealFee{value: msg.value}(sequence, msg.sender, refund, keyRevealDAFee, tip);
+        fundKeyReveal(sequence, refund, daFee, tip);
     }
 
-    /// @notice Consume a creation authorization and lock the bond and KeyReveal fee separately.
+    /// @notice Consume a creation authorization, lock the Bond and Tip separately, and pay the DA Vault.
     /// @param refund Fixed recipient of either refund.
     /// @param beneficiary Nonzero sequencer reward recipient.
     /// @param keyID Network-scoped native consensus KeyID.
@@ -246,17 +251,16 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
         r.beneficiary = beneficiary;
         r.keyID = keyID;
         sequence = enqueue(r);
-        // Both calls forward portions of the caller's payment to the fixed Escrow.
+        // Forward the caller's Bond to the fixed Escrow.
         // forge-lint: disable-next-line(arbitrary-send-eth)
         ESCROW.lockDeposit{value: bondWei}(sequence, msg.sender, refund, bondGwei);
-        // forge-lint: disable-next-line(arbitrary-send-eth)
-        ESCROW.lockKeyRevealFee{value: feeWei}(sequence, msg.sender, refund, daFee, tip);
+        fundKeyReveal(sequence, refund, daFee, tip);
     }
 
     /// @notice Request an operator key change for the sequencer, binding the caller and commitment.
     /// @param entity Sequencer identifier.
     /// @param keyID Network-scoped native consensus KeyID.
-    /// @param refund Fixed recipient of the fee refund.
+    /// @param refund Fixed recipient of any Tip refund.
     /// @param tip Additional Wei escrowed for the block that includes the reveal.
     /// @return sequence Assigned Hub sequence.
     function setSequencerKey(uint64 entity, bytes32 keyID, address refund, uint256 tip)
@@ -266,12 +270,24 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
     {
         require(keyID != bytes32(0), ZeroKeyID());
         require(refund != address(0), ZeroRefundAddress());
+        uint256 daFee = keyRevealDAFee;
+        require(msg.value >= daFee && msg.value - daFee == tip, InvalidKeyRevealFeePayment(msg.value, daFee, tip));
         Request memory r = prepare(RequestKind.SetSequencerKey, entity, msg.sender, address(0), 0);
         r.keyID = keyID;
         sequence = enqueue(r);
-        // Forward only the caller's payment to the fixed Escrow.
-        // forge-lint: disable-next-line(arbitrary-send-eth)
-        ESCROW.lockKeyRevealFee{value: msg.value}(sequence, msg.sender, refund, keyRevealDAFee, tip);
+        fundKeyReveal(sequence, refund, daFee, tip);
+    }
+
+    // Both destinations are fixed system contracts. Each payment is a portion of msg.value.
+    // forge-lint: disable-next-item(reentrancy-events)
+    function fundKeyReveal(uint64 sequence, address refund, uint256 daFee, uint256 tip) private {
+        ESCROW.lockKeyRevealTip{value: tip}(sequence, msg.sender, refund, tip);
+        if (daFee != 0) {
+            // forge-lint: disable-next-line(arbitrary-send-eth)
+            (bool paid,) = L2_DA_FEE_VAULT.call{value: daFee}("");
+            require(paid, KeyRevealDAFeeTransferFailed());
+        }
+        emit KeyRevealFeeSubmitted(sequence, msg.sender, refund, daFee, tip);
     }
 
     /// @notice As Hub owner, request approval or revocation of sequencer permission.

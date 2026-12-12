@@ -60,15 +60,12 @@ test("KeyReveal reads retain the requested height, CommonHead and full-width qua
     head,
     payer: beneficiary,
     refund,
-    daFeeWei,
     tipWei: 17n,
     status: 4n,
     refundableWei: 17n,
-    daFeePaid: true,
   };
   const wireFee = {
     ...fee,
-    daFeeWei: toHex(fee.daFeeWei),
     tipWei: "0x11",
     refundableWei: "0x11",
     status: "0x4",
@@ -258,7 +255,7 @@ test("Tip precheck pins fee and deadline reads to the same full-width CommonHead
           assert.deepEqual(params, pinned);
           if (method === "metis_getKeyRevealFee") {
             if (sample.status === null) return null;
-            return { head: sample.mismatchedFeeHead ? otherHead : head, status: sample.status, daFeeWei: "0x1", tipWei: "0x2", refundableWei: "0x0" };
+            return { head: sample.mismatchedFeeHead ? otherHead : head, status: sample.status, tipWei: "0x2", refundableWei: "0x0" };
           }
           assert.equal(method, "metis_getRequest");
           assert.equal(sample.status, "0x2");

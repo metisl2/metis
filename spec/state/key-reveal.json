@@ -227,7 +227,7 @@
     "hubItemBytes": 512,
     "hubQueueCapacity": 128,
     "maximumPending": 16,
-    "atCapacity": "reject admissions requiring another PendingKey slot and make the fee and any Bond refundable; expiration, parent reveals and earlier automatic rotation cancellations free slots",
+    "atCapacity": "reject admissions requiring another PendingKey slot and make the Tip and any Bond refundable; expiration, parent reveals and earlier automatic rotation cancellations free slots",
     "pendingNamespaces": {
       "creationByApplicant": 24,
       "rotationBySequencer": 25,
@@ -237,7 +237,7 @@
     },
     "initialPendingCount": 0,
     "cancelledRequestStatus": 6,
-    "creation": "the actual payer calls Hub; Hub consumes one owner-granted authorization and locks the Bond and fee in Escrow atomically; activation allocates a permanent index with Permission true",
+    "creation": "the actual payer calls Hub; Hub consumes one owner-granted authorization and locks the Bond and Tip in Escrow and pays the fixed DA fee to L2DAFeeVault atomically; activation allocates a permanent index with Permission true",
     "ordering": [
       "authenticate parent reveals",
       "after native maturity, expire due parent PendingKey in ascending sequence",
@@ -251,7 +251,7 @@
       "successful Sequencer exit"
     ],
     "keyUniqueness": "check current keys of the Validator and all assigned Sequencers at admission and activation; there is no pending KeyID reservation",
-    "validatorWorkingKey": "accept beneficiary-only update and refund its fee without replacing the existing pending request or modifying its target beneficiary",
+    "validatorWorkingKey": "accept beneficiary-only update and refund its Tip without replacing the existing pending request or modifying its target beneficiary",
     "expiredRequestStatus": 7,
     "pendingRecord": "Container[request:Bytes512,pendingSinceH:uint64,expiresAtH:uint64]",
     "sequenceEnumeration": "Vector[uint64,16], strictly increasing nonzero prefix of PendingKeyCount, zero padding to 16",
@@ -268,16 +268,26 @@
       "maximum": "9223372036854775807",
       "genesisField": "Economics.KeyRevealTimeout",
       "developmentGenesis": 256,
-      "admission": "Freeze from parent; PendingSinceH = current H, ExpiresAtH = checked_add(H, timeout). Reject admission and refund if the sum overflows.",
+      "admission": "Freeze from parent; PendingSinceH = current H, ExpiresAtH = checked_add(H, timeout). Reject admission and make the Tip and applicable Bond refundable if the sum overflows.",
       "reveal": "PendingSinceH < candidate H < ExpiresAtH; timeout 2 leaves only PendingSinceH + 1 if that height is NORMAL",
       "consensusOnly": "Keep pending records and EL balances until the next NORMAL."
     }
   },
   "fee": {
     "unit": "wei",
-    "price": "KeyRevealDAFeeWei in Genesis; current uint256 Hub keyRevealDAFee() when each payable EVM transaction executes. Only the Hub Owner can change the price. Locked fees are immutable.",
+    "price": "KeyRevealDAFeeWei in Genesis; current uint256 Hub keyRevealDAFee() when each payable EVM transaction executes. Only the Hub Owner can change the price.",
     "createValue": "bondGwei * 1000000000 + KeyRevealDAFee + tipWei",
     "otherKeyRequestValue": "KeyRevealDAFee + tipWei",
+    "daPayment": {
+      "recipient": "L2DAFeeVault",
+      "timing": "The Hub transfers the nonzero DA fee during the successful payable submission, atomically with enqueue and the Escrow locks. A failed transfer reverts the submission.",
+      "refund": "The Vault retains the fee on any CL outcome, including a beneficiary-only Validator update.",
+      "receiptEvent": "KeyRevealFeeSubmitted(uint64,address,address,uint256,uint256)",
+      "topic0": "0x7bcf217c30a0f2c47e4482123c2fb9a4c9b0df63de1f6ff81901f1aefc0e3a20",
+      "indexed": ["sequence", "payer", "refund"],
+      "data": ["daFee", "tip"],
+      "accounting": "Index the fixed Hub event in the successful submission receipt."
+    },
     "refundAddress": {
       "create": "explicit nonzero address fixed at enqueue and shared with Bond",
       "rotationOrValidator": "explicit nonzero address fixed at enqueue, independent of the payer and reward beneficiary",
@@ -299,12 +309,12 @@
     },
     "maximumResolutionsPerNormal": 32,
     "resolution": {
-      "admit": "PendingAdmission to PendingReveal; pay original DA fee to L2DAFeeVault and mark daFeePaid even for a zero charge",
+      "admit": "PendingAdmission to PendingReveal",
       "settle": "PendingReveal to Settled; pay all tip to Coinbase, including for business-rejected legal reveals",
-      "reject": "PendingAdmission to Refundable; set refundableWei to original DA fee plus all tip, including for beneficiary-only updates",
+      "reject": "PendingAdmission to Refundable; set refundableWei to all tip, including for beneficiary-only updates",
       "refundTip": "PendingReveal to Refundable; set refundableWei to all tip for cancellations and expirations",
       "ordering": "CL transition order, including Admit then RefundTip for a sequence admitted and cancelled in the same prefix",
-      "movesFunds": "Native EL transfers reduce gross escrow liability by the amount actually paid. Refund actions grant a pull refund to the recorded address."
+      "movesFunds": "Settle reduces escrow liability by the Tip and EL pays Coinbase. Refund actions grant a pull refund to the recorded address."
     },
     "storage": {
       "hubCreationAuthorized": 7,
@@ -315,16 +325,11 @@
       "feeRecordOffsets": {
         "payer": 0,
         "refund": 1,
-        "daFeeWei": 2,
-        "tipWei": 3,
-        "refundableWei": 4,
+        "tipWei": 2,
+        "refundableWei": 3,
         "status": {
-          "slot": 5,
+          "slot": 4,
           "byteOffset": 0
-        },
-        "daFeePaid": {
-          "slot": 5,
-          "byteOffset": 1
         }
       }
     },
@@ -350,10 +355,10 @@
       "escrowLiability()": "0xd0ec7666",
       "setKeyRevealDAFee(uint256)": "0xa985ce16",
       "resolveKeyRevealFee(uint64,uint8)": "0x4c4e95ba",
-      "lockKeyRevealFee(uint64,address,address,uint256,uint256)": "0xb21177be"
+      "lockKeyRevealTip(uint64,address,address,uint256)": "0x39a6b09b"
     },
     "systemReturn": {
-      "resolve": "Exactly 64 bytes, two ABI uint256 words. Admit returns (daPaidWei, 0); Settle returns (0, tipPaidWei); Reject and RefundTip return (0, 0)."
+      "resolve": "Exactly 32 bytes, one ABI uint256. Settle returns tipPaidWei. Admit, Reject and RefundTip return zero."
     },
     "localSelection": "authenticated parent tip descending, then sequence ascending; selected sidecars encoded in ascending sequence; preserve each valid preferred commitment, or choose the smallest surviving commitment for that sequence",
     "nonNormal": "Escrow liabilities and execution balances inherit the parent."

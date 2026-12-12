@@ -18,9 +18,10 @@ import (
 )
 
 var (
-	treasuryWithdrawal = crypto.Keccak256Hash([]byte("Withdrawal(address,uint256)"))
-	daWithdrawal       = crypto.Keccak256Hash([]byte("Withdrawal(address,address,uint256)"))
-	rewardDeposit      = crypto.Keccak256Hash([]byte("RewardPoolDeposit(uint64,uint64)"))
+	treasuryWithdrawal    = crypto.Keccak256Hash([]byte("Withdrawal(address,uint256)"))
+	daWithdrawal          = crypto.Keccak256Hash([]byte("Withdrawal(address,address,uint256)"))
+	rewardDeposit         = crypto.Keccak256Hash([]byte("RewardPoolDeposit(uint64,uint64)"))
+	keyRevealFeeSubmitted = crypto.Keccak256Hash([]byte("KeyRevealFeeSubmitted(uint64,address,address,uint256,uint256)"))
 )
 
 // VaultFlows opens the installed index, rebuilding older entries from authenticated history.
@@ -85,7 +86,7 @@ func (n *View) VaultFlows(h *types.Header) (*execution.VaultFlows, error) {
 	if h.RequestsHash == nil || types.CalcRequestsHash(requests) != *h.RequestsHash {
 		return nil, errors.New("vault index execution requests differ from the authenticated header")
 	}
-	return ComputeVaultFlows(before, after, block, receipts, daPrice, native.Custody.PendingPenaltyGwei, n.image.FrozenExecution().Forks.Heights[execution.FinalHubRelease-1], requests)
+	return ComputeVaultFlows(before, after, block, receipts, daPrice, native.Custody.PendingPenaltyGwei, requests)
 }
 
 func (n *View) genesisFlows(h *types.Header) (*execution.VaultFlows, error) {
@@ -103,7 +104,7 @@ func (n *View) genesisFlows(h *types.Header) (*execution.VaultFlows, error) {
 }
 
 // ComputeVaultFlows reconciles the block's receipts and withdrawals against both state roots.
-func ComputeVaultFlows(before, after *state.StateDB, b *types.Block, receipts types.Receipts, price, penalty, hubSchemaFrom uint64, requests [][]byte) (*execution.VaultFlows, error) {
+func ComputeVaultFlows(before, after *state.StateDB, b *types.Block, receipts types.Receipts, price, penalty uint64, requests [][]byte) (*execution.VaultFlows, error) {
 	h := b.Header()
 	var flows execution.VaultFlows
 	treasury, vault, _ := genesis.FeeVaultAddresses()
@@ -113,7 +114,7 @@ func ComputeVaultFlows(before, after *state.StateDB, b *types.Block, receipts ty
 	if err := classifyVaultReceipts(&flows, h, b.Transactions(), receipts, price); err != nil {
 		return nil, err
 	}
-	if err := classifyKeyRevealVaultFlows(&flows.DAVault, byAddress[h.Coinbase], after, hubSchemaFrom, requests); err != nil {
+	if err := classifyKeyRevealTips(byAddress[h.Coinbase], after, requests); err != nil {
 		return nil, err
 	}
 	for _, w := range b.Withdrawals() {
@@ -138,59 +139,27 @@ func ComputeVaultFlows(before, after *state.StateDB, b *types.Block, receipts ty
 	return &flows, errors.Join(before.Error(), after.Error())
 }
 
-func classifyKeyRevealVaultFlows(daVault, coinbase *execution.VaultFlow, after *state.StateDB, hubSchemaFrom uint64, requests [][]byte) error {
+func classifyKeyRevealTips(coinbase *execution.VaultFlow, after *state.StateDB, requests [][]byte) error {
 	escrow := genesis.DepositEscrowAddress()
 	for _, family := range requests {
-		if len(family) == 0 {
+		if len(family) == 0 || family[0] != protocol.KeyRevealRequestType {
 			continue
 		}
-		switch family[0] {
-		case protocol.HubRequestType:
-			if err := collectAdmissionFees(daVault, after, escrow, family[1:], hubSchemaFrom); err != nil {
-				return err
-			}
-		case protocol.KeyRevealRequestType:
-			var reveals []protocol.KeyRevealCommitment
-			if err := protocol.UnmarshalSSZ(&reveals, family[1:]); err != nil {
-				return err
-			}
-			for _, reveal := range reveals {
-				fee, err := execution.ReadKeyRevealFee(after, escrow, reveal.Sequence)
-				if err != nil {
-					return err
-				}
-				if fee.Status != execution.KeyRevealFeeSettled || !fee.DAFeePaid {
-					return errors.New("revealed request lacks settled key reveal fee")
-				}
-				if coinbase != nil {
-					coinbase.KeyRevealTips.Add(&coinbase.KeyRevealTips, fee.TipWei.ToBig())
-				}
-			}
-		}
-	}
-	return nil
-}
-
-func collectAdmissionFees(vault *execution.VaultFlow, after *state.StateDB, escrow common.Address, encoded []byte, hubSchemaFrom uint64) error {
-	prefix, err := protocol.DecodeRequestPrefix(encoded, hubSchemaFrom)
-	if err != nil {
-		return err
-	}
-	for _, request := range prefix {
-		if !request.KeyRequest() {
-			continue
-		}
-		fee, err := execution.ReadKeyRevealFee(after, escrow, request.Sequence)
-		if err != nil {
+		var reveals []protocol.KeyRevealCommitment
+		if err := protocol.UnmarshalSSZ(&reveals, family[1:]); err != nil {
 			return err
 		}
-		if fee.Status == execution.KeyRevealFeeMissing || fee.Status == execution.KeyRevealFeePendingAdmission {
-			return errors.New("exported key request has unresolved admission fee")
-		}
-		// The sequence entered CL in this block. Its fee stays paid
-		// when a later item in this prefix cancels it after admission.
-		if fee.DAFeePaid {
-			vault.KeyRevealFees.Add(&vault.KeyRevealFees, fee.DAFeeWei.ToBig())
+		for _, reveal := range reveals {
+			fee, err := execution.ReadKeyRevealFee(after, escrow, reveal.Sequence)
+			if err != nil {
+				return err
+			}
+			if fee.Status != execution.KeyRevealFeeSettled {
+				return errors.New("revealed request lacks settled key reveal tip")
+			}
+			if coinbase != nil {
+				coinbase.KeyRevealTips.Add(&coinbase.KeyRevealTips, fee.TipWei.ToBig())
+			}
 		}
 	}
 	return nil
@@ -198,6 +167,7 @@ func collectAdmissionFees(vault *execution.VaultFlow, after *state.StateDB, escr
 
 func classifyVaultReceipts(flows *execution.VaultFlows, h *types.Header, txs types.Transactions, receipts types.Receipts, price uint64) error {
 	treasury, vault, _ := genesis.FeeVaultAddresses()
+	hub := genesis.RequestHubAddress()
 	byAddress := map[common.Address]*execution.VaultFlow{treasury: &flows.Treasury, vault: &flows.DAVault}
 	gwei := big.NewInt(params.GWei)
 	var priorGas uint64
@@ -218,17 +188,25 @@ func classifyVaultReceipts(flows *execution.VaultFlows, h *types.Header, txs typ
 			return err
 		}
 		flows.DAVault.Fees.Add(&flows.DAVault.Fees, execution.DAFee(units, price))
+		if r.Status != types.ReceiptStatusSuccessful {
+			continue
+		}
 		for _, l := range r.Logs {
-			f := byAddress[l.Address]
-			if f == nil || len(l.Topics) == 0 {
+			if len(l.Topics) == 0 {
 				continue
 			}
-			amount := new(big.Int).SetBytes(l.Data)
 			switch {
+			case l.Address == hub && l.Topics[0] == keyRevealFeeSubmitted:
+				if len(l.Topics) != 4 || len(l.Data) != 64 {
+					return errors.New("invalid key reveal fee submission log")
+				}
+				flows.DAVault.KeyRevealFees.Add(&flows.DAVault.KeyRevealFees, new(big.Int).SetBytes(l.Data[:32]))
 			case l.Address == treasury && l.Topics[0] == treasuryWithdrawal, l.Address == vault && l.Topics[0] == daWithdrawal:
-				f.Withdrawals.Add(&f.Withdrawals, amount)
+				f := byAddress[l.Address]
+				f.Withdrawals.Add(&f.Withdrawals, new(big.Int).SetBytes(l.Data))
 			case l.Address == treasury && l.Topics[0] == rewardDeposit:
-				f.RewardDeposits.Add(&f.RewardDeposits, amount.Mul(amount, gwei))
+				amount := new(big.Int).SetBytes(l.Data)
+				flows.Treasury.RewardDeposits.Add(&flows.Treasury.RewardDeposits, amount.Mul(amount, gwei))
 			}
 		}
 	}

@@ -33,7 +33,7 @@ fn encode_raw_list(items: &[&[u8]]) -> Vec<u8> {
 #[test]
 fn signed_normals() -> Result<()> {
     for (sample, height, public) in [
-        ("wallet-interval", 8, "normal-public.json"),
+        ("wallet-interval", 4, "normal-public.json"),
         ("full-block-interval", 4, "public.json"),
         ("state-block-interval", 4, "public.json"),
     ] {
@@ -532,6 +532,7 @@ fn request_histories() -> Result<()> {
         head.e = execution_genesis;
         let name = path.file_name().unwrap();
         let fee_lifecycle = name == "TestKeyRevealFeeLifecycle.json.gz";
+        let deferred_admission = name == "TestKeyRevealDAFeeBeforeAdmission.json.gz";
         let maximum_fee_work = name == "TestMaximumKeyRevealFeeWork.json.gz";
         let fee_repricing = name == "TestKeyRevealPricingAfterConsensusOnly.json.gz";
         let escrow_coinbase = name == "TestKeyRevealEscrowCoinbase.json.gz";
@@ -542,6 +543,7 @@ fn request_histories() -> Result<()> {
         let seeded = name == "TestSeededKeyRevealDifferential.json.gz";
         let maximum_expiry = name == "TestMaximumKeyRevealExpiryWork.json.gz";
         let mut unsigned = (fee_lifecycle
+            || deferred_admission
             || maximum_fee_work
             || fee_repricing
             || escrow_coinbase
@@ -786,6 +788,15 @@ fn request_histories() -> Result<()> {
             if (maximum_fee_work && r.header.height == 2) || all_fee_refunds {
                 check_maximum_key_reveal_fee_outcomes(&r, &witness, &requests)?;
             }
+            if deferred_admission {
+                use metis_protocol::native::KeyRevealFeeAction::Reject;
+                let fees: &[_] = if r.header.height == 1 {
+                    &[]
+                } else {
+                    &[(17, Reject)]
+                };
+                check_key_reveal_fee_order(&r, &witness, &requests, fees)?;
+            }
             if expiry && r.header.height == 4 {
                 check_key_reveal_openings(
                     &mut range,
@@ -863,6 +874,19 @@ fn request_histories() -> Result<()> {
                     result.results.iter().map(|r| r.success).collect::<Vec<_>>(),
                     [true, false, true]
                 );
+            }
+            if deferred_admission {
+                let result = signed
+                    .as_ref()
+                    .context("missing deferred-admission NORMAL")?;
+                if r.header.height == 1 {
+                    assert_eq!(result.results.len(), 18);
+                    assert!(result.results[..16].iter().all(|receipt| receipt.success));
+                    assert!(!result.results[16].success);
+                    assert!(result.results[17].success);
+                } else {
+                    assert!(result.results.is_empty());
+                }
             }
             if escrow_coinbase && r.header.height == 3 {
                 let result = signed
