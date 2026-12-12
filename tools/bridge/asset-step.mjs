@@ -16,6 +16,7 @@ import {
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { bridgeRootIdentityID } from "@metisl2/sdk/bridge";
+import { standardTokenDeployment } from "./standard-token.mjs";
 import { acceptedSlots, implementationSlot } from "../da/accepted-layout.mjs";
 
 const tag = (name) => keccak256(stringToHex("METIS_" + name + "_V1"));
@@ -66,7 +67,7 @@ export async function assetStep({
     metis = kind === "metis",
     native = eth || metis;
   const mixed = process.env.METIS_BRIDGE_MIXED === "1";
-  const versions = native ? [1, 2] : [1];
+  const versions = [1, 2];
   const successorsFirst = [...cfg.outboxInstances.m2e].reverse();
   const switched = successorsFirst.length > 1;
   const assetType = eth ? 2 : metis ? 3 : 1;
@@ -128,31 +129,32 @@ export async function assetStep({
   };
   if (action === "asset-deploy") {
     const nonce = await l2.getTransactionCount({ address: m.LiquidRecipient });
-    const deploy = async (name, path, args) => {
-      const art = load("contracts/out/" + path + ".sol/" + name + ".json");
-      await sign(
-        3,
-        undefined,
-        encodeDeployData({ abi: art.abi, bytecode: art.bytecode.object, args }),
-      );
-    };
-    await deploy("ERC20Adapter", "AssetMappingRegistry", [a.L2AssetAdapterRegistry]);
-    if (!native)
-      await deploy("BridgedERC20", "BridgedERC20", [
-        cfg.l1Token,
+    const adapter = getContractAddress({ from: m.LiquidRecipient, nonce: BigInt(nonce) });
+    const artifact = load("contracts/out/AssetMappingRegistry.sol/ERC20Adapter.json");
+    await sign(
+      3,
+      undefined,
+      encodeDeployData({
+        abi: artifact.abi,
+        bytecode: artifact.bytecode.object,
+        args: [a.L2AssetAdapterRegistry],
+      }),
+    );
+    let token = eth ? a.L2ETH : a.L2NativeReserve;
+    if (!native) {
+      const deployment = standardTokenDeployment(
+        asset,
+        l1Token,
         "Bridged Development USD",
         "bDUSD",
         6,
-      ]);
+      );
+      token = deployment.address;
+      if (!(await l2.getCode({ address: token })))
+        await sign(3, deployment.factory, deployment.data);
+    }
     await sign(3, m.Operator, "0x", 80000000000000000n);
-    save("asset-addresses.json", {
-      adapter: getContractAddress({ from: m.LiquidRecipient, nonce: BigInt(nonce) }),
-      token: eth
-        ? a.L2ETH
-        : metis
-          ? a.L2NativeReserve
-          : getContractAddress({ from: m.LiquidRecipient, nonce: BigInt(nonce + 1) }),
-    });
+    save("asset-addresses.json", { adapter, token });
     return;
   }
   const addresses = load(file("asset-addresses.json"));
@@ -188,6 +190,29 @@ export async function assetStep({
     };
     for (const version of versions) {
       mapping.version = version;
+      if (!native && version === 2) mapping.serviceGasUnits = 60000n;
+      if (!native) {
+        for (const [client, registry, account] of [
+          [l1, cfg.l1Registry, address],
+          [l2, a.L2AssetAdapterRegistry, m.LiquidRecipient],
+        ]) {
+          // A resumed ceremony may already have mined this registration on Ethereum.
+          // txL1 will verify the receipt for its journaled transaction.
+          if (
+            client === l1 &&
+            process.env.METIS_BRIDGE_CEREMONY &&
+            (await read(l1, "AssetMappingRegistry", registry, "latestVersion", [asset])) >= version
+          )
+            continue;
+          await client.simulateContract({
+            address: registry,
+            account,
+            abi: abi("AssetMappingRegistry"),
+            functionName: "register",
+            args: [mapping],
+          });
+        }
+      }
       await sendL1("AssetMappingRegistry", cfg.l1Registry, "register", [mapping]);
       await sign(
         3,
@@ -204,6 +229,27 @@ export async function assetStep({
   ]);
   assert.equal(left.commitment, right.commitment);
   if (action === "asset-prepare-l1") {
+    if (!native) {
+      assert.equal(
+        await read(l2, "AssetMappingRegistry", a.L2AssetAdapterRegistry, "standardRepresentation", [
+          asset,
+        ]),
+        token,
+      );
+      const l1v2 = await read(l1, "AssetMappingRegistry", cfg.l1Registry, "route", [asset, 2]);
+      const l2v2 = await read(l2, "AssetMappingRegistry", a.L2AssetAdapterRegistry, "route", [
+        asset,
+        2,
+      ]);
+      assert.equal(l1v2.commitment, l2v2.commitment);
+      assert.notEqual(l1v2.commitment, left.commitment);
+      save("asset-registration.json", {
+        asset,
+        l1Token,
+        l2Token: token,
+        versions: [left.commitment, l1v2.commitment],
+      });
+    }
     const { height, id } = await accepted("asset-bootstrap");
     for (const version of versions) {
       for (const { domain } of successorsFirst) {
@@ -497,7 +543,7 @@ export async function assetStep({
       await sign(3, a.L2Outbox, calldata("L2Outbox", "closeAssetSending", [outbound, asset, 1, 2]));
   } else if (action === "asset-successor-burn") {
     assert.equal(outbound, cfg.outboxInstances.m2e[1].domain);
-    const tx = cli("prepare-send", "m2e", "asset", asset, "1", "1", address, m.LiquidRecipient);
+    const tx = cli("prepare-send", "m2e", "asset", asset, "2", "1", address, m.LiquidRecipient);
     await sign(3, tx.to, tx.data, BigInt(tx.value));
   } else if (action === "asset-retire") {
     const [

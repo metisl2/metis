@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
 
-address constant NATIVE_TRANSFER_FACTORY = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
+address constant DETERMINISTIC_FACTORY = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
 bytes32 constant NATIVE_TRANSFER_SALT = keccak256("Metis.NativeTransfer.v1");
 
 /// @notice Forwards the entire balance without invoking recipient code.
@@ -19,7 +19,7 @@ contract NativeTransfer {
 /// @notice Canonical CREATE2 deployment in the controlled Ethereum and Metis profiles.
 /// @return Predicted address of the approved NativeTransfer helper.
 function nativeTransferAddress() pure returns (address) {
-    address factory = NATIVE_TRANSFER_FACTORY;
+    address factory = DETERMINISTIC_FACTORY;
     bytes32 initCodeHash = keccak256(type(NativeTransfer).creationCode);
     return
         address(

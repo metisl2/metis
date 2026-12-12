@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
 import {BridgeCodec as B} from "../contracts/shared/bridge/BridgeCodec.sol";
-import {AssetLifecycleFixture, AssetSourceFixture, AssetTargetFixture} from "./FreshERC20Bridge.t.sol";
+import {
+    deployStandardToken,
+    AssetLifecycleFixture,
+    AssetSourceFixture,
+    AssetTargetFixture
+} from "./FreshERC20Bridge.t.sol";
 import {L1BridgeEscrow, LegacyL1BridgeEscrow} from "../contracts/l1/L1BridgeEscrow.sol";
 import {DevelopmentERC20} from "../contracts/dev/l1/DevelopmentERC20.sol";
 import {
@@ -10,6 +15,7 @@ import {
     EntitlementProof,
     closureSlot
 } from "../contracts/shared/bridge/AssetRetirement.sol";
+import {GenericOutbox} from "../contracts/shared/bridge/GenericOutbox.sol";
 import {GenericDelivery} from "../contracts/shared/bridge/GenericDelivery.sol";
 import {Test} from "forge-std/Test.sol";
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
@@ -169,11 +175,26 @@ contract LegacyAssetTest is Test {
         vm.expectRevert(AssetMappingRegistry.InvalidMapping.selector);
         registry.register(mappingConfig);
 
-        BridgedERC20 fresh = new BridgedERC20(mappingConfig.l1Token, "Fresh", "F", mappingConfig.decimals);
+        assertEq(registry.standardRepresentation(mappingConfig.assetId), address(0));
+        BridgedERC20 fresh =
+            deployStandardToken(vm, mappingConfig.assetId, mappingConfig.l1Token, "Fresh", "F", mappingConfig.decimals);
+        string memory vector = vm.readFile("../spec/testvectors/bridge/standard-representation.json");
+        assertEq(mappingConfig.assetId, vm.parseJsonBytes32(vector, ".assetId"));
+        assertEq(address(fresh), vm.parseJsonAddress(vector, ".address"));
         mappingConfig.l2Token = address(fresh);
         mappingConfig.l2TokenCode = address(fresh).codehash;
         registry.register(mappingConfig);
         assertEq(registry.route(mappingConfig.assetId, 2).token, address(fresh));
+        assertEq(registry.route(mappingConfig.assetId, 1).token, address(token));
+        assertEq(registry.standardRepresentation(mappingConfig.assetId), address(fresh));
+        mappingConfig.version = 3;
+        BridgedERC20 second = deployStandardToken(
+            vm, mappingConfig.assetId, mappingConfig.l1Token, "Second", "S", mappingConfig.decimals
+        );
+        mappingConfig.l2Token = address(second);
+        mappingConfig.l2TokenCode = address(second).codehash;
+        vm.expectRevert(AssetMappingRegistry.InvalidMapping.selector);
+        registry.register(mappingConfig);
     }
 
     function testFundingShortfallRejectsAdmission() external {
@@ -339,6 +360,29 @@ contract LegacyAssetLifecycleTest is AssetLifecycleFixture {
         assertEq(token.balanceOf(address(this)), 93);
         assertEq(token.totalSupply(), 100);
         assertEq(escrow.lockedPrincipal(address(underlying)), 100);
+    }
+
+    function testNewStandardRepresentationCannotCloseHistoricalRedemption() external {
+        AssetMappingRegistry r1 = AssetMappingRegistry(l1reg);
+        AssetMappingRegistry r2 = AssetMappingRegistry(L2_ASSET_ADAPTER_REGISTRY);
+        BridgedERC20 fresh = deployStandardToken(vm, route.assetId, route.l1Token, "Fresh", "F", route.decimals);
+        route.version = 3;
+        route.representationKind = 1;
+        route.l2Token = address(fresh);
+        route.l2TokenCode = address(fresh).codehash;
+        r1.register(route);
+        r2.register(route);
+        l1.prepare(route.assetId, 3);
+        outbox.enable(route.assetId, 3, r1.route(route.assetId, 3).commitment);
+        outbox.close(route.assetId, 2, 1);
+        vm.expectRevert(GenericOutbox.InvalidSend.selector);
+        outbox.close(route.assetId, 1, 3);
+        token.approve(L2_OUTBOX, 30);
+        (bytes memory withdrawal,) = send(outbox);
+        _deliver(outbox, l1, withdrawal);
+        assertEq(escrow.lockedPrincipal(address(underlying)), 70);
+        assertEq(token.totalSupply(), 70);
+        assertEq(fresh.totalSupply(), 0);
     }
 
     function testLegacyRefundAfterRetirement() external {
