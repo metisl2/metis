@@ -8,7 +8,6 @@ import (
 	"math"
 	"math/big"
 	"path/filepath"
-	"slices"
 	"time"
 
 	"github.com/cockroachdb/pebble/v2"
@@ -366,6 +365,31 @@ type Reservation struct {
 	Due    Due
 }
 
+func (q *Queue) heldBy(key []byte, nonce uint64) (bool, error) {
+	held, err := q.queuedNonce(key)
+	if errors.Is(err, pebble.ErrNotFound) {
+		return false, nil
+	}
+	return held != nil && *held == nonce, err
+}
+
+// An independent scan can move or release a row without changing the batch snapshot.
+func (q *Queue) matchesBatch(stored, items []Reservation, nonce uint64) (bool, error) {
+	if len(stored) != len(items) {
+		return false, nil
+	}
+	for i, old := range stored {
+		if old.Domain != items[i].Domain || old.Due.Nonce != items[i].Due.Nonce {
+			return false, nil
+		}
+		held, err := q.heldBy(dueKey(old.Domain, old.Due), nonce)
+		if err != nil || !held {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
 // RestoreBatch preserves the retry deadline only for the journal's ordered
 // positions. A crash before journal submission can leave a different batch at N.
 func (q *Queue) RestoreBatch(items []Reservation, next time.Time, nonce uint64) error {
@@ -373,9 +397,11 @@ func (q *Queue) RestoreBatch(items []Reservation, next time.Time, nonce uint64) 
 	if err != nil {
 		return err
 	}
-	if slices.EqualFunc(stored, items, func(a, b Reservation) bool {
-		return a.Domain == b.Domain && a.Due.Nonce == b.Due.Nonce
-	}) {
+	matches, err := q.matchesBatch(stored, items, nonce)
+	if err != nil {
+		return err
+	}
+	if matches {
 		copy(items, stored)
 		return nil
 	}
@@ -420,15 +446,9 @@ func (q *Queue) RestoreBatch(items []Reservation, next time.Time, nonce uint64) 
 // journal entry may already have rescheduled or retired it independently.
 func (q *Queue) releaseStale(b *pebble.Batch, old Reservation, next time.Time, nonce uint64) error {
 	key := dueKey(old.Domain, old.Due)
-	held, err := q.queuedNonce(key)
-	if errors.Is(err, pebble.ErrNotFound) {
-		return nil
-	}
-	if err != nil {
+	held, err := q.heldBy(key, nonce)
+	if err != nil || !held {
 		return err
-	}
-	if held == nil || *held != nonce {
-		return nil
 	}
 	if err := b.Delete(key, nil); err != nil {
 		return err
