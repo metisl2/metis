@@ -6,13 +6,20 @@ import (
 	"crypto/rand"
 	"errors"
 	"io"
+	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	ethcrypto "github.com/ethereum/go-ethereum/crypto"
 	lpcrypto "github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/sec"
+	"github.com/libp2p/go-libp2p/p2p/muxer/yamux"
+	"github.com/libp2p/go-libp2p/p2p/net/swarm"
+	"github.com/libp2p/go-libp2p/p2p/security/noise"
 	ma "github.com/multiformats/go-multiaddr"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
@@ -23,6 +30,43 @@ import (
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
 )
+
+func TestCoreGatewayEndpoints(t *testing.T) {
+	peers := make([]peer.AddrInfo, 2)
+	for i := range peers {
+		key, _, err := lpcrypto.GenerateEd25519Key(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		peers[i].ID, err = peer.IDFromPrivateKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	peers[0].Addrs = []ma.Multiaddr{ma.StringCast("/ip6/::1/udp/4100/quic-v1"), ma.StringCast("/ip6/::1/tcp/4100")}
+	for _, tc := range []struct {
+		name, endpoint string
+		valid          bool
+	}{
+		{"IPv4 TCP", "/ip4/127.0.0.1/tcp/4200", true},
+		{"missing endpoint", "", false},
+		{"wildcard", "/ip4/0.0.0.0/tcp/4200", false},
+		{"unassigned port", "/ip6/::1/udp/0/quic-v1", false},
+		{"DNS", "/dns4/localhost/tcp/4200", false},
+		{"relay instead of direct endpoint", "/ip4/127.0.0.1/tcp/4200/p2p/" + peers[0].ID.String() + "/p2p-circuit", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			peers[1].Addrs = nil
+			if tc.endpoint != "" {
+				peers[1].Addrs = []ma.Multiaddr{ma.StringCast(tc.endpoint)}
+			}
+			_, err := newCoreGate(peers)
+			if (err == nil) != tc.valid {
+				t.Fatalf("endpoint %q: %v", tc.endpoint, err)
+			}
+		})
+	}
+}
 
 func TestDedicatedRelays(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
@@ -51,7 +95,11 @@ func TestDedicatedRelays(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		h, err := New(k, auth, addr, gs)
+		var tcpListen ma.Multiaddr
+		if addr != nil {
+			tcpListen = ma.StringCast("/ip4/127.0.0.1/tcp/0")
+		}
+		h, err := NewHost(k, auth, addr, tcpListen, gs, addr != nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -59,14 +107,60 @@ func TestDedicatedRelays(t *testing.T) {
 	}
 	var gs []peer.AddrInfo
 	var gateways []*Host
-	for range 2 {
+	for i := range 2 {
 		h := create(ma.StringCast("/ip4/127.0.0.1/udp/0/quic-v1"), nil)
 		gateways = append(gateways, h)
-		gs = append(gs, peer.AddrInfo{ID: h.ID(), Addrs: h.Addrs()})
+		addrs := h.Addrs()
+		if i == 1 {
+			// Only the configured TCP endpoint is reachable at the backup.
+			addrs = []ma.Multiaddr{ma.StringCast("/ip4/127.0.0.1/udp/1/quic-v1")}
+			for _, a := range h.Addrs() {
+				if _, err := a.ValueForProtocol(ma.P_TCP); err == nil {
+					addrs = append(addrs, a)
+				}
+			}
+		}
+		gs = append(gs, peer.AddrInfo{ID: h.ID(), Addrs: addrs})
 	}
 	t.Cleanup(func() {
 		if gateways[1] != nil {
 			_ = gateways[1].Close()
+		}
+	})
+	t.Run("TCP fallback requires the configured address and authenticated peer", func(t *testing.T) {
+		a, b := gs[0].ID, gs[1].ID
+		var tcpA ma.Multiaddr
+		for _, addr := range gateways[0].Addrs() {
+			if _, err := addr.ValueForProtocol(ma.P_TCP); err == nil {
+				tcpA = addr
+			}
+		}
+		if tcpA == nil {
+			t.Fatal("gateway A has no TCP listener")
+		}
+		// Only B is configured at this TCP endpoint. The listener actually belongs to A.
+		core := create(nil, []peer.AddrInfo{
+			{ID: a, Addrs: []ma.Multiaddr{gs[1].Addrs[0]}},
+			{ID: b, Addrs: []ma.Multiaddr{tcpA}},
+		})
+		defer func() { _ = core.Close() }()
+		if len(core.Addrs()) != 0 || slices.ContainsFunc(core.Network().ListenAddresses(), func(addr ma.Multiaddr) bool {
+			return !addr.Equal(ma.StringCast("/p2p-circuit"))
+		}) {
+			t.Fatal("hidden core listens or advertises a direct endpoint")
+		}
+		peerAt := func(id peer.ID) peer.AddrInfo { return peer.AddrInfo{ID: id, Addrs: []ma.Multiaddr{tcpA}} }
+		err := core.Connect(ctx, peerAt(a))
+		if !errors.Is(err, swarm.ErrGaterDisallowedConnection) {
+			t.Fatalf("expected the gate to reject A at B's configured TCP address: %v", err)
+		}
+		err = core.Connect(ctx, peerAt(b))
+		var mismatch sec.ErrPeerIDMismatch
+		if !errors.As(err, &mismatch) || mismatch.Expected != b || mismatch.Actual != a {
+			t.Fatalf("expected TCP Noise identity mismatch: %v", err)
+		}
+		if len(core.Network().Peers()) != 0 {
+			t.Fatal("a rejected TCP connection reached the swarm")
 		}
 	})
 	var cores []*Host
@@ -100,6 +194,97 @@ func TestDedicatedRelays(t *testing.T) {
 			t.Fatal("missing relay reservations")
 		}
 	}
+	for i, want := range []string{"quic-v1", "tcp"} {
+		conns := cores[0].Network().ConnsToPeer(gs[i].ID)
+		if len(conns) == 0 || conns[0].ConnState().Transport != want {
+			t.Fatalf("relay %d transport, wanted %s: %v", i, want, conns)
+		}
+	}
+	tcp := cores[0].Network().ConnsToPeer(gs[1].ID)[0]
+	state := tcp.ConnState()
+	if tcp.RemotePeer() != gs[1].ID || !tcp.RemoteMultiaddr().Equal(gs[1].Addrs[1]) || state.Security != noise.ID || state.StreamMultiplexer != yamux.ID {
+		t.Fatalf("unexpected TCP fallback endpoint or negotiation: %s %s %+v", tcp.RemotePeer(), tcp.RemoteMultiaddr(), state)
+	}
+	t.Run("slow connected primary", func(t *testing.T) {
+		var calls atomic.Int32
+		release := make(chan struct{})
+		defer close(release)
+		o := protocol.Open{Height: 1, BidDeadline: routeTime() + 2}
+		cores[1].ServeBids(ctx, func(_ context.Context, _ peer.ID, _ protocol.SignedRoute, packet *protocol.SignedOpen) (protocol.SignedBid, error) {
+			if packet.Open != o {
+				return protocol.SignedBid{}, errors.New("changed Open on retry")
+			}
+			if calls.Add(1) == 1 {
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+			}
+			return protocol.SignedBid{}, nil
+		})
+		circuit := AuctionCircuit{Host: cores[0], Gateways: gs, Target: 1, Route: routes[0]}
+		circuit.PrepareBids(ctx)
+		if len(cores[0].Network().ConnsToPeer(cores[1].ID())) == 0 {
+			t.Fatal("primary circuit was not established before Open")
+		}
+		receipts := 0
+		err := circuit.Bid(ctx, o, nil, func(read func() (protocol.SignedBid, error)) error {
+			_, err := read()
+			if err == nil {
+				receipts++
+			}
+			return err
+		})
+		if err != nil || receipts != 1 || calls.Load() != 2 || cores[0].Network().Connectedness(gs[0].ID) != network.Connected {
+			t.Fatalf("bid calls=%d receipts=%d err=%v", calls.Load(), receipts, err)
+		}
+	})
+	t.Run("multiple peer IDs for one role", func(t *testing.T) {
+		// The replacement is registered but has no reservation yet.
+		standby := create(nil, gs)
+		defer func() { _ = standby.Close() }()
+		g := gs[0]
+		if err := standby.Connect(ctx, g); err != nil {
+			t.Fatal(err)
+		}
+		registerPeer := func(h *Host) error {
+			r, err := auth.Sign(ctx, signers[1], 1, []byte(h.ID()), routeTime())
+			if err != nil {
+				return err
+			}
+			raw, err := protocol.MarshalSSZ(&r)
+			if err != nil {
+				return err
+			}
+			_, err = h.Call(ctx, g.ID, register, raw)
+			return err
+		}
+		if err := registerPeer(standby); err != nil {
+			t.Fatal(err)
+		}
+		if err := registerPeer(standby); err != nil {
+			t.Fatal("renewal", err)
+		}
+		list, err := cores[0].lookupCandidates(ctx, g, 1)
+		if err != nil || len(list) != 2 {
+			t.Fatalf("candidate count %d: %v", len(list), err)
+		}
+		if peer.ID(list[0].Record.Peer) != standby.ID() {
+			list[0], list[1] = list[1], list[0]
+		}
+		p, err := cores[0].connectCandidates(ctx, g, list, "")
+		if err != nil || p != cores[1].ID() {
+			t.Fatalf("reachable candidate %s: %v", p, err)
+		}
+		third := create(nil, gs)
+		defer func() { _ = third.Close() }()
+		if err := third.Connect(ctx, g); err != nil {
+			t.Fatal(err)
+		}
+		if err := registerPeer(third); err == nil {
+			t.Fatal("third endpoint obtained a role slot")
+		}
+	})
 	payload := bytes.Repeat([]byte{23}, 4096)
 	packet := maximumSelectionPacket()
 	cores[1].ServeSelections(ctx, func(_ context.Context, _ peer.ID, _ protocol.SignedRoute, got *SelectionPacket) (<-chan []byte, error) {
@@ -110,7 +295,8 @@ func TestDedicatedRelays(t *testing.T) {
 		ready <- payload
 		return ready, nil
 	})
-	dial := func(g peer.AddrInfo) {
+	dial := func(t *testing.T, g peer.AddrInfo) {
+		t.Helper()
 		p, err := cores[0].Resolve(ctx, g, 1)
 		if err != nil {
 			t.Fatal(err)
@@ -135,11 +321,32 @@ func TestDedicatedRelays(t *testing.T) {
 			}
 		}
 	}
-	dial(gs[0])
+	dial(t, gs[0])
+	t.Run("established QUIC reconnects over approved TCP", func(t *testing.T) {
+		g := gateways[0]
+		for _, addr := range g.Network().ListenAddresses() {
+			if _, err := addr.ValueForProtocol(ma.P_QUIC_V1); err == nil {
+				g.Network().(*swarm.Swarm).ListenClose(addr)
+			}
+		}
+		for i, core := range cores {
+			if err := core.Network().ClosePeer(g.ID()); err != nil {
+				t.Fatal(err)
+			}
+			if err := core.reserve(ctx, gs[0], routes[i], "renew"); err != nil {
+				t.Fatal(err)
+			}
+			conns := core.Network().ConnsToPeer(g.ID())
+			if len(conns) != 1 || conns[0].ConnState().Transport != "tcp" || !slices.ContainsFunc(gs[0].Addrs, conns[0].RemoteMultiaddr().Equal) {
+				t.Fatal("gateway did not reconnect at its configured TCP endpoint")
+			}
+		}
+		dial(t, gs[0])
+	})
 	if err := gateways[0].Close(); err != nil {
 		t.Fatal(err)
 	}
-	dial(gs[1])
+	dial(t, gs[1])
 	auction := common.Hash{3}
 	cores[0].ServeL1Witness(ctx, func(id common.Hash) ([]byte, error) {
 		if id != auction {
@@ -179,9 +386,10 @@ func TestDedicatedRelays(t *testing.T) {
 	for _, c := range cores[0].Network().ConnsToPeer(cores[1].ID()) {
 		_ = c.Close()
 	}
-	directAddr := gs[1].Addrs[0]
-	if cores[0].gate.InterceptAddrDial(cores[1].ID(), directAddr) {
-		t.Fatal("core permits direct dial")
+	for _, addr := range gs[1].Addrs {
+		if cores[0].gate.InterceptAddrDial(cores[1].ID(), addr) || cores[0].gate.InterceptAddrDial(gs[0].ID, addr) {
+			t.Fatalf("core permits unconfigured direct route to %s", addr)
+		}
 	}
 	closed, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()

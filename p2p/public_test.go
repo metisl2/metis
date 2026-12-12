@@ -3,10 +3,13 @@ package p2p
 import (
 	"context"
 	"crypto/rand"
+	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	lru "github.com/hashicorp/golang-lru/v2"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	pubsubpb "github.com/libp2p/go-libp2p-pubsub/pb"
 	lpcrypto "github.com/libp2p/go-libp2p/core/crypto"
@@ -14,10 +17,69 @@ import (
 	"github.com/libp2p/go-libp2p/p2p/host/peerstore/pstoremem"
 	mocknet "github.com/libp2p/go-libp2p/p2p/net/mock"
 	ma "github.com/multiformats/go-multiaddr"
+	manet "github.com/multiformats/go-multiaddr/net"
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/jsonfile"
 )
+
+func TestPublicHeaderIngressOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache, err := lru.New[string, time.Time](4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mesh := PublicMesh{headers: headerIngress{gossip: cache, id: func(raw []byte) string { return string(raw) }}}
+		topic := publicBlockTopic
+		incoming := func(raw string, author []byte) {
+			rpc := &pubsub.RPC{}
+			rpc.Publish = []*pubsubpb.Message{{Topic: &topic, Data: []byte(raw), From: author}}
+			mesh.headers.observeGossip(topic, rpc)
+		}
+		stamped := uint64(time.Now().Unix())
+		time.Sleep(3 * time.Second)
+		first := time.Now()
+		incoming("second", []byte("author"))
+		incoming("first", nil)
+		time.Sleep(time.Second)
+		direct, done := mesh.headers.beginPublication()
+		if consensus.CheckReceiptTime(stamped, uint64(direct.Unix())) == nil {
+			t.Fatal("expected late direct publication")
+		}
+		receipt := mesh.PublicationReceipt([]byte("first"), direct)
+		if !receipt.Equal(first) || consensus.CheckReceiptTime(stamped, uint64(receipt.Unix())) != nil {
+			t.Fatal("late publication replaced timely gossip receipt", receipt)
+		}
+		if other := mesh.PublicationReceipt([]byte("second"), direct); !other.Equal(direct) {
+			t.Fatal("a rejected gossip envelope established a publication receipt", other)
+		}
+		if _, pending := mesh.headers.gossipReceipt("first"); pending != nil {
+			t.Fatal("earlier gossip waited for later publication")
+		}
+		done()
+
+		// An early publication must finish authentication before later timely
+		// gossip can establish a different receipt or forward this header.
+		direct, done = mesh.headers.beginPublication()
+		stamped = uint64(direct.Unix()) + 2
+		time.Sleep(2 * time.Second)
+		incoming("second", nil)
+		gossip, pending := mesh.headers.gossipReceipt("second")
+		if pending == nil || consensus.CheckReceiptTime(stamped, uint64(gossip.Unix())) != nil {
+			t.Fatal("later timely gossip can overtake direct publication")
+		}
+		select {
+		case <-pending:
+			t.Fatal("publication released gossip before authentication")
+		default:
+		}
+		if receipt := mesh.PublicationReceipt([]byte("second"), direct); !receipt.Equal(direct) || consensus.CheckReceiptTime(stamped, uint64(receipt.Unix())) == nil {
+			t.Fatal("later gossip replaced early publication", receipt)
+		}
+		done()
+		<-pending
+	})
+}
 
 func TestPublicGossipIdentity(t *testing.T) {
 	v, err := jsonfile.Read[struct {
@@ -79,6 +141,90 @@ func TestPublicAnnouncedAddress(t *testing.T) {
 	defer func() { _ = h.Close() }()
 	if addrs := h.Addrs(); len(addrs) != 1 || !addrs[0].Equal(advertised) {
 		t.Fatalf("advertised %v", addrs)
+	}
+}
+
+func TestPublicDualListeners(t *testing.T) {
+	key, _, err := lpcrypto.GenerateEd25519Key(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	quic := ma.StringCast("/ip4/127.0.0.1/udp/0/quic-v1")
+	tcp := ma.StringCast("/ip4/127.0.0.1/tcp/0")
+	tcpAnnounce := ma.StringCast("/dns4/node.example/tcp/49000")
+	t.Run("TCP announcement preserves bound QUIC address", func(t *testing.T) {
+		h, err := NewHost(key, consensus.RouteAuthority{}, ma.StringCast("/dns4/localhost/udp/0/quic-v1"), ma.StringCast("/ip4/0.0.0.0/tcp/0"), nil, false, tcpAnnounce)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = h.Close() }()
+		announced := h.Addrs()
+		if len(announced) != 2 || !slices.ContainsFunc(announced, tcpAnnounce.Equal) {
+			t.Fatalf("announced %v", announced)
+		}
+		bound := h.Network().ListenAddresses()
+		if len(bound) != 2 {
+			t.Fatalf("bound %v", bound)
+		}
+		for _, addr := range bound {
+			if port, err := addr.ValueForProtocol(ma.P_UDP); err == nil {
+				if port == "0" || !slices.ContainsFunc(announced, addr.Equal) {
+					t.Fatalf("bound QUIC %s, announced %v", addr, announced)
+				}
+			} else if port, err := addr.ValueForProtocol(ma.P_TCP); err != nil || port == "0" || slices.ContainsFunc(announced, addr.Equal) {
+				t.Fatalf("bound TCP %s, announced %v", addr, announced)
+			}
+		}
+	})
+	busyTCP, err := manet.Listen(tcp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = busyTCP.Close() }()
+	busyUDP, err := manet.ListenPacket(ma.StringCast("/ip4/127.0.0.1/udp/0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = busyUDP.Close() }()
+	blockedQUIC := busyUDP.LocalMultiaddr().Encapsulate(ma.StringCast("/quic-v1"))
+	quicAnnounce := ma.StringCast("/dns4/node.example/udp/49000/quic-v1")
+	for _, tc := range []struct {
+		name                 string
+		quic, tcp, announced ma.Multiaddr
+	}{
+		{"occupied TCP", quic, busyTCP.Multiaddr(), quicAnnounce},
+		{"occupied UDP", blockedQUIC, tcp, tcpAnnounce},
+		{"both occupied", blockedQUIC, busyTCP.Multiaddr(), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, err := NewHost(key, consensus.RouteAuthority{}, tc.quic, tc.tcp, nil, false, quicAnnounce, tcpAnnounce)
+			if tc.announced == nil {
+				if err == nil {
+					defer func() { _ = h.Close() }()
+					t.Fatalf("started without an available listener and advertised %v", h.Addrs())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = h.Close() }()
+			if addrs := h.Addrs(); len(addrs) != 1 || !addrs[0].Equal(tc.announced) {
+				t.Fatalf("announced %v, want %s", addrs, tc.announced)
+			}
+			listeners := h.Network().ListenAddresses()
+			if len(listeners) != 1 {
+				t.Fatalf("bound %v", listeners)
+			}
+			client, err := NewPublic(nil, consensus.RouteAuthority{}, quic)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = client.Close() }()
+			if err := client.Connect(t.Context(), peer.AddrInfo{ID: h.ID(), Addrs: listeners}); err != nil {
+				t.Fatalf("connect to surviving listener %s: %v", listeners[0], err)
+			}
+		})
 	}
 }
 

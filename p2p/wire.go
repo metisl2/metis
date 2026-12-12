@@ -47,7 +47,7 @@ var (
 	History     = method{"history", controlLimit, controlLimit, false, false}
 	WitnessPage = method{"witness-page", controlLimit, controlLimit, false, false}
 	Chunk       = method{"history-chunk", controlLimit, chunkBytes, false, true}
-	Publish     = method{"publish", replayPublicationLimit, controlLimit, true, false}
+	Publish     = method{"publish", replayPublicationLimit, controlLimit, false, false}
 	Recover     = method{"recover-decision", controlLimit, 2 * candidateLimit, false, true}
 )
 

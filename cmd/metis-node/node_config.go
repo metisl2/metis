@@ -50,6 +50,8 @@ func nodeConfigFlags(cmd *cobra.Command, dir *string) func() (string, *noderun.C
 		bindNodeFlag(flags, flags.StringVar, &cfg.L1References, "l1-references", "two independent L1 Beacon/Execution pairs"),
 		bindNodeFlag(flags, flags.StringVar, &cfg.Listen, "listen", "QUIC listen multiaddress"),
 		bindNodeFlag(flags, flags.StringVar, &cfg.Announce, "announce", "external QUIC multiaddress (defaults to listener addresses)"),
+		bindNodeFlag(flags, flags.StringVar, &cfg.TCPListen, "tcp-listen", "optional TCP fallback listen multiaddress"),
+		bindNodeFlag(flags, flags.StringVar, &cfg.TCPAnnounce, "tcp-announce", "external TCP fallback multiaddress"),
 		bindNodeFlag(flags, flags.IntVar, &cfg.AdminPort, "admin-port", "loopback management port"),
 		bindNodeFlag(flags, flags.StringArrayVar, &cfg.Seeds, "seed", "bootstrap multiaddress with PeerID (repeatable)"),
 		bindNodeFlag(flags, flags.StringArrayVar, &cfg.Archives, "archive-peer", "preferred archive PeerID (repeatable)"),

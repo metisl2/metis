@@ -32,6 +32,8 @@ The real-time received `R` indicates the local observation time when the first c
 T_cons - PRECISION <= R <= T_cons + MSGDELAY + PRECISION
 ```
 
+The public node samples local arrival at GossipSub application ingress, before asynchronous topic validation and the node coordinator lock. A public Gateway orders this ingress with completion of a direct publication frame. The later path uses the earlier observation of the exact signed bytes once authenticated, even if validation callbacks run in the opposite order. A durable receipt takes precedence after restart. A late next header wakes historical synchronization and receives IGNORE. A valid conflicting signature persists halt evidence and also receives IGNORE, preserving the forwarding peer’s score. Invalid signatures receive REJECT. Historical pulls can install a valid delayed record. Only an authenticated, timely publication can originate live Header gossip at a Gateway.
+
 Do not use announcements containing only the BlockID, other headers, invalid signing targets, or the posterior body verification time; re-transmission of the same preimage does not reset R. Signing variations or other messages cannot serve as a signature for the current preimage; the equivalence of identities with the same legal result cannot obscure the signing conflict between different results. The time comparison between R and T_cons is for real-time timeliness checks; historical complete proof does not independently verify R/absolute UTC.
 
 ```mermaid
@@ -144,6 +146,8 @@ The externally confirmed main definition is [DA/ZK §13](../da-settlement/finali
 
 The formal Batch/State Task for DA Tool and Prover is based solely on the real common commit history. When retrieving data from independent nodes, DA/archive, or untrusted Witness Providers, it is necessary to independently verify the complete source history and task inputs. For formal publish/acceptRange, separate checks are performed for the L1 authorization Publisher/Prover, as well as the P2P PeerID/role ACL. The P2P network only provides bounded access and authentication inputs; it does not implement DA Guest, KZG on-chain verification, or Settlement state machines. The production access control is combined with T14/T15/T16/T17F/DZ01–DZ13.
 
+Public Gateways pull missing signed history from public sources, and dedicated Gateways use configured peer addresses for recovery. Their local installer verifies each transition through a Validator rotation before the successor can obtain live route privileges. The retired Validator may be offline during catch-up.
+
 ### 8.5 Minimum synchronization interface
 
 | Interface (Logic) | Input → Output |
@@ -179,7 +183,7 @@ After each valid co-install H (including NO_REVEAL and INVALID_PAYLOAD) atomic r
 | Remote declaration is higher than H or higher than E | Only for notification purposes; for independent verification only, not automatically accepted |
 | Incorrect network/parent anchor/signature or protocol invalid | Reject corresponding data; due to majority adoption by peers |
 | Lack necessary historical authorization, parent state, or evidence | Bounded complementation shall not trigger a SAFETY_HALT due to unauthenticated conflict declarations; it shall continue to wait or safely halt according to the original rules even in the absence of necessary status or responsibility information. |
-| True conflict signature with H (independently authenticated per the original unique responsibility domain) | Signing: SAFETY_HALT – preserves the original evidence; a genuine signing conflict is only identified when both conflicting objects have completed legal execution |
+| True conflict signature with H (independently authenticated per the original unique responsibility domain) | Persist the original evidence and enter SAFETY_HALT as soon as both distinct headers authenticate under the historical Validator at that network and height. This check also applies before either body is available. |
 | Certified specific items have conflicts with the locally certified history | SAFETY_HALT, no coverage for history |
 
 The number of Peers, DHT routing results, maximum H/E, cumulative workload, and GossipSub propagation level are not factors in chain selection. Conflict evidence can be independently verified through restricted object services based on resource budget; no additional arbitration, evidence consensus, or automatic economic penalties are introduced. The unfinalized L1 reorg and FinalityTracker reconstruction do not affect CL/EL, CommitID, or signing responsibility; for complete authenticated Batch recovery/Accepted independent rollback rules, see §8.4.2 of this document.

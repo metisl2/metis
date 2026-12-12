@@ -19,6 +19,10 @@ import (
 type publicEvidence struct {
 	Push, LargePull, Announcements              uint64
 	Headers                                     uint64
+	HeaderHeight                                uint64
+	HeaderParent                                common.Hash
+	HeaderReceived                              time.Time
+	HeaderTiming                                string
 	ActiveOpen, ActiveSelection, ActiveRecovery uint64
 	Selection, Recovery                         p2p.AuctionRef
 	LastActiveHeight, ObservedParent            uint64
@@ -44,15 +48,13 @@ func (s *service) startPublic(ctx context.Context, c Config) error {
 			}
 		}
 	}
-	var seeds []peer.AddrInfo
+	seeds, err := peerAddresses(c.Seeds)
+	if err != nil {
+		return err
+	}
 	var gateways []peer.ID
-	for _, addr := range c.Seeds {
-		p, err := peer.AddrInfoFromString(addr)
-		if err != nil {
-			return err
-		}
-		seeds = append(seeds, *p)
-		gateways = append(gateways, p.ID)
+	for _, seed := range seeds {
+		gateways = append(gateways, seed.ID)
 	}
 	auctions := auctionSubscriber{s, gateways}
 	if c.Listen != "" {
@@ -110,7 +112,7 @@ func (s *service) discover(ctx context.Context, seeds []peer.AddrInfo, auctions 
 	var preferred peer.ID
 	for ctx.Err() == nil {
 		sources := s.publicSources(ctx, seeds, preferred, deadline)
-		if s.observer {
+		if s.mesh != nil {
 			result := s.syncSources(ctx, sources)
 			if result.State == safetyHalt {
 				telemetry.Log(ctx, slog.LevelError, "history synchronization halted")

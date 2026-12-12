@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/network"
@@ -20,6 +21,34 @@ type AuctionCircuit struct {
 	Gateways []peer.AddrInfo
 	Target   uint64
 	Route    protocol.SignedRoute
+	prepared [][]protocol.SignedRoute
+}
+
+// PrepareBids verifies both routes and opens the preferred available Circuit before Open.
+// Circuit establishment stays serialized per target so changing relays cannot
+// interrupt an active Open or its nested witness request.
+func (d *AuctionCircuit) PrepareBids(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, ArchiveLookupTimeout)
+	defer cancel()
+	d.prepared = make([][]protocol.SignedRoute, len(d.Gateways))
+	var wg sync.WaitGroup
+	for i, g := range d.Gateways {
+		if d.Host.Network().Connectedness(g.ID) == network.Connected {
+			wg.Go(func() { d.prepared[i], _ = d.Host.lookupCandidates(ctx, g, d.Target) })
+		}
+	}
+	wg.Wait()
+	for i, g := range d.Gateways {
+		if len(d.prepared[i]) > 0 {
+			if _, err := d.Host.connectCandidates(ctx, g, d.prepared[i], ""); err == nil {
+				break
+			}
+		}
+	}
+}
+
+func (d AuctionCircuit) canBidThrough(i int) bool {
+	return (d.prepared == nil || len(d.prepared[i]) > 0) && d.Host.Network().Connectedness(d.Gateways[i].ID) == network.Connected
 }
 
 func (d AuctionCircuit) Bid(ctx context.Context, o protocol.Open, sig protocol.NativeSignature, receive func(func() (protocol.SignedBid, error)) error) error {
@@ -35,12 +64,26 @@ func (d AuctionCircuit) Bid(ctx context.Context, o protocol.Open, sig protocol.N
 	}
 	last := errors.New("no connected gateway")
 	for i, g := range d.Gateways {
-		if d.Host.Network().Connectedness(g.ID) != network.Connected {
+		if !d.canBidThrough(i) {
 			continue
 		}
-		id, err := d.Host.Resolve(ctx, g, d.Target)
+		attempt := ctx
+		stop := func() {}
+		for j := i + 1; j < len(d.Gateways); j++ {
+			if d.canBidThrough(j) {
+				deadline, _ := ctx.Deadline()
+				attempt, stop = context.WithTimeout(ctx, time.Until(deadline)/2)
+				break
+			}
+		}
+		var id peer.ID
+		if d.prepared == nil {
+			id, err = d.Host.Resolve(attempt, g, d.Target)
+		} else {
+			id, err = d.Host.connectCandidates(attempt, g, d.prepared[i], "")
+		}
 		if err == nil {
-			_, err = d.Host.Exchange(ctx, id, Open, req, func(read func() ([]byte, error)) error {
+			_, err = d.Host.Exchange(attempt, id, Open, req, func(read func() ([]byte, error)) error {
 				return receive(func() (protocol.SignedBid, error) {
 					var bid protocol.SignedBid
 					raw, err := read()
@@ -52,6 +95,7 @@ func (d AuctionCircuit) Bid(ctx context.Context, o protocol.Open, sig protocol.N
 				})
 			})
 		}
+		stop()
 		if err == nil {
 			if t := d.Host.metrics.Load(); t != nil && i > 0 {
 				t.Fallbacks.WithLabelValues("bid").Inc()

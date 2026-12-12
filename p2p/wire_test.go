@@ -122,6 +122,36 @@ func TestFrameBoundaries(t *testing.T) {
 	}
 }
 
+func TestUncompressedControlObjects(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		kind     byte
+		limit    uint32
+		compress bool
+	}{
+		{"header page", responseFrame, HeadersByRange.responseLimit, HeadersByRange.compressResponse},
+		{"replay publication", requestFrame, Publish.requestLimit, Publish.compressRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := bytes.Repeat([]byte{0x31}, 2048)
+			var encoded bytes.Buffer
+			if err := writeFrame(&encoded, tc.kind, raw, tc.limit, tc.compress); err != nil {
+				t.Fatal(err)
+			}
+			got, err := readFrame(bufio.NewReader(&encoded), tc.kind, tc.limit, false)
+			if err != nil || !bytes.Equal(got, raw) {
+				t.Fatal("sender did not use NONE", err)
+			}
+			if err := writeFrame(&encoded, tc.kind, raw, tc.limit, true); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := readFrame(bufio.NewReader(&encoded), tc.kind, tc.limit, tc.compress); err == nil {
+				t.Fatal("accepted compressed control object")
+			}
+		})
+	}
+}
+
 func TestTransactionResponseFrames(t *testing.T) {
 	for _, size := range []int{0, TxChunkSize - 1, TxChunkSize, TxChunkSize + 1, TxResponseLimit} {
 		raw := bytes.Repeat([]byte{0x23}, size)

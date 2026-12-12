@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -88,6 +89,24 @@ const GenesisCommitmentsKey = "genesis"
 const CommonHeadKey = "common-head"
 const PendingExecutionRootKey = "pending-execution-root"
 const PendingRecordKey = "pending"
+
+// FirstLiveReceipt is local PBTS evidence. Distinct signed encodings have
+// independent observations even when they describe the same result.
+func FirstLiveReceipt(db ethdb.KeyValueStore, height uint64, signed []byte, received time.Time) (time.Time, error) {
+	key := binary.BigEndian.AppendUint64([]byte("live-header-receipt/"), height)
+	key = append(key, crypto.Keccak256(signed)...)
+	raw, err := readOptional(db, key)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if raw != nil {
+		if len(raw) != 8 {
+			return time.Time{}, errors.New("invalid live header receipt")
+		}
+		return time.Unix(0, int64(binary.BigEndian.Uint64(raw))), nil // #nosec G115 -- signed Unix nanoseconds round-trip
+	}
+	return received, putSynced(db, key, binary.BigEndian.AppendUint64(nil, uint64(received.UnixNano()))) // #nosec G115 -- signed Unix nanoseconds round-trip
+}
 
 const observedHeaderKey = "observed-next-header"
 const conflictEvidenceKey = "conflicting-signed-result"

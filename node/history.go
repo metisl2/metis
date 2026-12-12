@@ -3,6 +3,7 @@ package node
 import (
 	"bytes"
 	"errors"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 
@@ -320,6 +321,12 @@ func (n *Node) checkInstalledHeader(h protocol.SignedHeader, opening *protocol.S
 		return err
 	}
 	return n.haltOnConflict(raw)
+}
+
+// FirstLiveReceipt retains the local arrival of a previously authenticated signed
+// preimage. The coordinator serializes it with header authentication and install.
+func (n *Node) FirstLiveReceipt(height uint64, signed []byte, received time.Time) (time.Time, error) {
+	return storage.FirstLiveReceipt(n.cl, height, signed, received)
 }
 
 // ObserveNextHeader retains the first authenticated result until its height is

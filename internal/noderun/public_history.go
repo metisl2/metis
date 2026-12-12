@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
@@ -57,7 +58,7 @@ func (s *service) installedBlockID(h protocol.SignedHeader) (common.Hash, error)
 	return s.node.Records().BlockIDAt(h.Header.Height)
 }
 
-func (s *service) acceptGossipHeader(h protocol.SignedHeader) pubsub.ValidationResult {
+func (s *service) acceptGossipHeader(h protocol.SignedHeader, received time.Time) pubsub.ValidationResult {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.stopping || s.node.Halted() {
@@ -80,13 +81,44 @@ func (s *service) acceptGossipHeader(h protocol.SignedHeader) pubsub.ValidationR
 		return pubsub.ValidationIgnore
 	}
 	if err = s.headerResult(err); err != nil {
-		if errors.Is(err, consensus.ErrInvalidSignedHeader) || errors.Is(err, consensus.ErrSafetyHalt) {
+		if errors.Is(err, consensus.ErrInvalidSignedHeader) && !errors.Is(err, consensus.ErrSafetyHalt) {
 			return pubsub.ValidationReject
+		}
+		return pubsub.ValidationIgnore
+	}
+	if received.IsZero() || h.Header.Height < height {
+		return pubsub.ValidationIgnore
+	}
+	if err := s.checkLiveHeader(h, received); err != nil {
+		if h.Header.Height > height {
+			s.setProgress(syncProgress{State: syncingHistory, Reason: err.Error()})
 		}
 		return pubsub.ValidationIgnore
 	}
 	s.evidence.Headers++
 	return pubsub.ValidationAccept
+}
+
+// The caller holds the coordinator lock and has authenticated the signed header.
+func (s *service) checkLiveHeader(h protocol.SignedHeader, received time.Time) error {
+	raw, err := protocol.MarshalSSZ(&h)
+	if err != nil {
+		return err
+	}
+	first, err := s.node.FirstLiveReceipt(h.Header.Height, raw, s.mesh.PublicationReceipt(raw, received))
+	if err != nil {
+		return err
+	}
+	s.evidence.HeaderHeight = h.Header.Height
+	s.evidence.HeaderParent = h.Header.ParentID
+	s.evidence.HeaderReceived = first
+	err = consensus.CheckReceiptTime(h.Header.Time, uint64(first.Unix())) // #nosec G115 -- local Unix receipt time
+	if err != nil {
+		s.evidence.HeaderTiming = err.Error()
+		return err
+	}
+	s.evidence.HeaderTiming = "timely"
+	return nil
 }
 
 // The sync coordinator holds the node lock across installation and evidence publication.

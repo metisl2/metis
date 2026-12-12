@@ -198,6 +198,42 @@ func TestDevnetHistoryModeTopology(t *testing.T) {
 	}
 }
 
+func TestDevnetMemberTransportConfiguration(t *testing.T) {
+	root := t.TempDir()
+	if err := InitNetwork(root, 24900, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		member, listen, want string
+	}{
+		{"validator", "/ip4/127.0.0.1/udp/0/quic-v1", "hidden core"},
+		{"sequencer-a", "", "hidden core"},
+		{"relay-a", "/ip4/127.0.0.1/tcp/0", "invalid QUIC listen address"},
+	} {
+		t.Run(tc.member, func(t *testing.T) {
+			dir := filepath.Join(root, tc.member)
+			path := filepath.Join(dir, "network.json")
+			cfg, err := readDevnetConfig(path, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.Listen = tc.listen
+			cfg.TCPListen = "/ip4/127.0.0.1/tcp/0"
+			raw, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			err = Run(t.Context(), dir, "", "", 0, telemetry.Config{})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected %q before opening genesis: %v", tc.want, err)
+			}
+		})
+	}
+}
+
 func TestDevnetObserverRequiresPublicListener(t *testing.T) {
 	t.Chdir("../..")
 	root := t.TempDir()

@@ -102,6 +102,10 @@ type service struct {
 }
 
 func (s *service) install(ctx context.Context, b storage.SignedReplay, matches func(protocol.ResultHeader) bool) error {
+	return s.installReceived(ctx, b, matches, time.Time{})
+}
+
+func (s *service) installReceived(ctx context.Context, b storage.SignedReplay, matches func(protocol.ResultHeader) bool, received time.Time) error {
 	before := s.node.Head().H
 	observed, err := s.active.Observed(before + 1)
 	if err != nil {
@@ -111,20 +115,30 @@ func (s *service) install(ctx context.Context, b storage.SignedReplay, matches f
 	if errors.Is(err, metisnode.ErrInvalidSignedReplay) {
 		return p2p.ErrInvalidBundle
 	}
-	if err == nil {
-		if signed.Header.Height > before {
-			s.signalHistory()
-			select {
-			case s.headers <- signed:
-			default:
-			}
-		}
-		s.active.Installed(s.node.Head().H)
-	}
 	if err == nil || errors.Is(err, consensus.ErrSafetyHalt) {
 		s.host.Update(s.node.RouteAuthority())
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	s.active.Installed(s.node.Head().H)
+	if signed.Header.Height > before {
+		s.signalHistory()
+	}
+	// History may already have installed this height before the publication.
+	if !received.IsZero() && s.headers != nil && signed.Header.Height == s.node.Head().H {
+		if err := s.checkLiveHeader(signed, received); err != nil {
+			if errors.Is(err, consensus.ErrReceiptTime) {
+				return nil
+			}
+			return err
+		}
+		select {
+		case s.headers <- signed:
+		default:
+		}
+	}
+	return nil
 }
 
 func (s *service) verifyValidator(id peer.ID, route protocol.SignedRoute) error {
@@ -165,13 +179,13 @@ func (s *service) handlers(ctx context.Context, gateway bool) {
 			})
 		}
 		s.host.ServeRecovery(s.recoverDecision)
-		s.host.ServePublication(ctx, func(ctx context.Context, p peer.ID, msg *p2p.ReplayPublication) error {
+		s.host.ServePublication(ctx, s.mesh, func(ctx context.Context, p peer.ID, msg *p2p.ReplayPublication, received time.Time) error {
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			if err := s.verifyValidator(p, msg.Route); err != nil {
 				return err
 			}
-			return s.install(ctx, msg.Replay, nil)
+			return s.installReceived(ctx, msg.Replay, nil, received)
 		})
 	} else if s.observer {
 		return
@@ -192,6 +206,40 @@ func (s *service) handlers(ctx context.Context, gateway bool) {
 			return out, nil
 		})
 	}
+}
+
+// Dedicated gateways pull from their configured peers without a public mesh.
+func (s *service) startGatewayHistory(ctx context.Context, seeds []string) error {
+	if len(seeds) == 0 {
+		return nil
+	}
+	peers, err := peerAddresses(seeds)
+	if err != nil {
+		return err
+	}
+	s.workers.Go(func() {
+		tick := time.NewTicker(time.Second)
+		defer tick.Stop()
+		for ctx.Err() == nil {
+			for _, source := range peers {
+				attempt, cancel := context.WithTimeout(ctx, p2p.ArchiveLookupTimeout)
+				err := s.host.Connect(attempt, source)
+				cancel()
+				if err != nil {
+					continue
+				}
+				if err := s.synchronize(ctx, source, false); errors.Is(err, consensus.ErrSafetyHalt) {
+					return
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+			}
+		}
+	})
+	return nil
 }
 
 func (s *service) synchronize(ctx context.Context, g peer.AddrInfo, validator bool) (retErr error) {
