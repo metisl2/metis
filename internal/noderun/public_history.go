@@ -68,7 +68,7 @@ func (s *service) acceptGossipHeader(h protocol.SignedHeader, received time.Time
 	var first time.Time
 	retain := func() error {
 		var err error
-		first, err = s.retainLiveHeader(h, received)
+		first, err = s.retainLiveHeader(h, func(raw []byte) time.Time { return s.mesh.GossipReceipt(raw, received) })
 		return err
 	}
 	var err error
@@ -109,12 +109,12 @@ func (s *service) acceptGossipHeader(h protocol.SignedHeader, received time.Time
 }
 
 // The caller holds the coordinator lock and has authenticated the signed header.
-func (s *service) retainLiveHeader(h protocol.SignedHeader, received time.Time) (time.Time, error) {
+func (s *service) retainLiveHeader(h protocol.SignedHeader, receipt func([]byte) time.Time) (time.Time, error) {
 	raw, err := protocol.MarshalSSZ(&h)
 	if err != nil {
 		return time.Time{}, err
 	}
-	return s.node.FirstLiveReceipt(h.Header.Height, raw, s.mesh.PublicationReceipt(raw, received))
+	return s.node.FirstLiveReceipt(h.Header.Height, raw, receipt(raw))
 }
 
 func (s *service) checkLiveHeader(h protocol.SignedHeader, first time.Time) error {

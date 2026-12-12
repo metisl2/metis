@@ -102,10 +102,10 @@ type service struct {
 }
 
 func (s *service) install(ctx context.Context, b storage.SignedReplay, matches func(protocol.ResultHeader) bool) error {
-	return s.installReceived(ctx, b, matches, time.Time{})
+	return s.installReceived(ctx, b, matches, p2p.PublicationArrival{})
 }
 
-func (s *service) installReceived(ctx context.Context, b storage.SignedReplay, matches func(protocol.ResultHeader) bool, received time.Time) error {
+func (s *service) installReceived(ctx context.Context, b storage.SignedReplay, matches func(protocol.ResultHeader) bool, arrival p2p.PublicationArrival) error {
 	before := s.node.Head().H
 	observed, err := s.active.Observed(before + 1)
 	if err != nil {
@@ -113,10 +113,10 @@ func (s *service) installReceived(ctx context.Context, b storage.SignedReplay, m
 	}
 	var first time.Time
 	var retain func(protocol.SignedHeader) error
-	if !received.IsZero() && s.headers != nil {
+	if !arrival.Received.IsZero() && s.headers != nil {
 		retain = func(h protocol.SignedHeader) error {
 			var err error
-			first, err = s.retainLiveHeader(h, received)
+			first, err = s.retainLiveHeader(h, arrival.FirstReceipt)
 			return err
 		}
 	}
@@ -188,13 +188,13 @@ func (s *service) handlers(ctx context.Context, gateway bool) {
 			})
 		}
 		s.host.ServeRecovery(s.recoverDecision)
-		s.host.ServePublication(ctx, s.mesh, func(ctx context.Context, p peer.ID, msg *p2p.ReplayPublication, received time.Time) error {
+		s.host.ServePublication(ctx, s.mesh, func(ctx context.Context, p peer.ID, msg *p2p.ReplayPublication, arrival p2p.PublicationArrival) error {
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			if err := s.verifyValidator(p, msg.Route); err != nil {
 				return err
 			}
-			return s.installReceived(ctx, msg.Replay, nil, received)
+			return s.installReceived(ctx, msg.Replay, nil, arrival)
 		})
 	} else if s.observer {
 		return

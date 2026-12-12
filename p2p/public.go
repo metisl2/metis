@@ -189,12 +189,39 @@ func (h *headerIngress) completed(msg *pubsub.Message) {
 	}
 }
 
-func (h *headerIngress) beginPublication() (time.Time, func()) {
+// PublicationArrival binds one complete direct frame to the Gossip observations
+// still eligible at its arrival. It contains only digests and local timestamps.
+type PublicationArrival struct {
+	Received time.Time
+	earlier  map[string]time.Time
+	id       func([]byte) string
+}
+
+func (p PublicationArrival) FirstReceipt(signedHeader []byte) time.Time {
+	if len(p.earlier) > 0 {
+		if at, ok := p.earlier[p.id(signedHeader)]; ok {
+			return at
+		}
+	}
+	return p.Received
+}
+
+func (h *headerIngress) beginPublication() (PublicationArrival, func()) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.publicationAt = time.Now()
 	h.publicationDone = make(chan struct{})
-	return h.publicationAt, func() {
+	arrival := PublicationArrival{Received: h.publicationAt, id: h.id}
+	if count := len(h.offered) + len(h.pending); count > 0 {
+		arrival.earlier = make(map[string]time.Time, count)
+		for id, offered := range h.offered {
+			arrival.earlier[id] = offered.at
+		}
+		for id, pending := range h.pending {
+			arrival.earlier[id] = pending.at
+		}
+	}
+	return arrival, func() {
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		close(h.publicationDone)
@@ -202,10 +229,8 @@ func (h *headerIngress) beginPublication() (time.Time, func()) {
 	}
 }
 
-// PublicationReceipt includes earlier Gossip ingress of the identical signed
-// bytes, even while its validator is queued. The caller authenticates the
-// publication before persisting this observation.
-func (m *PublicMesh) PublicationReceipt(raw []byte, received time.Time) time.Time {
+// GossipReceipt includes any earlier live observation of the same signed bytes.
+func (m *PublicMesh) GossipReceipt(raw []byte, received time.Time) time.Time {
 	if m == nil {
 		return received
 	}

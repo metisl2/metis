@@ -14,6 +14,7 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	metisnode "github.com/metisl2/metis/node"
+	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -80,7 +81,7 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 		if got := local.acceptGossipHeader(second, early); got != pubsub.ValidationIgnore {
 			t.Fatal(got)
 		}
-		if err := local.installReceived(t.Context(), bundle, nil, direct); err != nil || local.node.Head().H != 1 ||
+		if err := local.installReceived(t.Context(), bundle, nil, p2p.PublicationArrival{Received: direct}); err != nil || local.node.Head().H != 1 ||
 			!local.evidence.HeaderReceived.Equal(early) || local.evidence.HeaderTiming != consensus.ErrReceiptTime.Error() || len(local.headers) != 0 {
 			t.Fatalf("direct publication replaced the earlier overflow receipt: %+v, %v", local.evidence, err)
 		}
@@ -94,7 +95,7 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 		if got := local.acceptGossipHeader(invalid, received); got != pubsub.ValidationReject {
 			t.Fatal("invalid overflow was not rejected", got)
 		}
-		if err := local.installReceived(t.Context(), bundle, nil, received); err != nil || !local.evidence.HeaderReceived.Equal(received) {
+		if err := local.installReceived(t.Context(), bundle, nil, p2p.PublicationArrival{Received: received}); err != nil || !local.evidence.HeaderReceived.Equal(received) {
 			t.Fatal("direct receipt after invalid gossip", local.evidence, err)
 		}
 		select {
@@ -113,7 +114,7 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 			t.Fatal("historical replay originated gossip", err)
 		}
 		received := time.Unix(int64(second.Header.Time), 123)
-		if err := local.installReceived(t.Context(), bundle, nil, received); err != nil || len(local.headers) != 1 || !local.evidence.HeaderReceived.Equal(received) {
+		if err := local.installReceived(t.Context(), bundle, nil, p2p.PublicationArrival{Received: received}); err != nil || len(local.headers) != 1 || !local.evidence.HeaderReceived.Equal(received) {
 			t.Fatal("timely publication did not announce installed head", err)
 		}
 	})

@@ -230,7 +230,7 @@ func TestPublicHeaderValidationLifecycle(t *testing.T) {
 	send(second, throttled)
 	outcome(throttled, pubsub.RejectValidationThrottled)
 	checkSlots(1)
-	if got := mesh.PublicationReceipt(topicHold, time.Now()); original.IsZero() || !got.Equal(original) {
+	if got := mesh.GossipReceipt(topicHold, time.Now()); original.IsZero() || !got.Equal(original) {
 		t.Fatal("lost queued first receipt", got, original)
 	}
 	releaseTopic()
