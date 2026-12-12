@@ -133,20 +133,72 @@ func TestRestoreBatchAcrossDiscoveryCursor(t *testing.T) {
 			t.Fatal("lost frozen order or nonce", row)
 		}
 	}
+	// Rebuild again from journal positions alone before discovery advances.
+	later = later.Add(time.Second)
+	again := []Reservation{
+		{Domain: domain, Due: Due{Nonce: 1}},
+		{Domain: domain, Due: Due{Nonce: 3}},
+	}
+	if err := q.RestoreBatch(again, later, 8); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := q.Ready(domain, later, 6)
+	if err != nil || len(rows) != 3 || rows[2].Nonce != 3 || rows[2].TransactionNonce == nil || *rows[2].TransactionNonce != 8 {
+		t.Fatal("repeated restoration left duplicate retries", rows, err)
+	}
 	// Settle one member before discovery reaches it. Leave another in flight.
-	if err := q.Update(domain, restored[1].Due, nil, nil, nil); err != nil {
+	if err := q.Update(domain, again[0].Due, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := q.Discover(domain, 5, 4, now); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := q.Ready(domain, later, 6)
+	rows, err = q.Ready(domain, later, 6)
 	if err != nil || len(rows) != 4 {
 		t.Fatal(rows, err)
 	}
 	for i, n := range []uint64{2, 4, 0, 3} {
 		if rows[i].Nonce != n || (rows[i].TransactionNonce != nil) != (i >= 2) {
 			t.Fatal("discovery changed reservations or skipped a gap", rows)
+		}
+	}
+}
+
+func TestRestoreBatchReplacesStaleDomain(t *testing.T) {
+	account := txmanager.Domain{Genesis: common.Hash{1}, ChainID: big.NewInt(1), Sender: common.Address{9}}
+	q, err := OpenQueue(t.TempDir(), account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = q.Close() }()
+	a, b := common.Hash{1}, common.Hash{2}
+	now := time.Unix(100, 0)
+	later := now.Add(time.Minute)
+	stale := []Reservation{{Domain: a}, {Domain: a, Due: Due{Nonce: 1}}}
+	if err := q.RestoreBatch(stale, later, 7); err != nil {
+		t.Fatal(err)
+	}
+	// A row can be retired independently while the queue has no journal entry.
+	if err := q.Update(a, stale[0].Due, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	current := []Reservation{{Domain: b}, {Domain: b, Due: Due{Nonce: 1}}}
+	if err := q.RestoreBatch(current, now, 7); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := q.Ready(a, later, 3)
+	if err != nil || len(rows) != 1 || rows[0].Nonce != 1 || rows[0].TransactionNonce != nil || !rows[0].ReadyAt(now) {
+		t.Fatal("stale domain should retain only its outstanding message", rows, err)
+	}
+	if err := q.RetryBatch(7, later); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.RestoreBatch(current, now, 7); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range current {
+		if item.Domain != b || item.Due.ReadyAt(now) || !item.Due.ReadyAt(later) || item.Due.Failures != 1 {
+			t.Fatal("matching journal bypassed retry backoff", item)
 		}
 	}
 }

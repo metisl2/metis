@@ -8,6 +8,7 @@ import (
 	"math"
 	"math/big"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/cockroachdb/pebble/v2"
@@ -291,20 +292,31 @@ func NextFailureCount(count uint8) uint8 {
 	return min(count, math.MaxUint8-1) + 1
 }
 
+func (q *Queue) queuedNonce(key []byte) (*uint64, error) {
+	value, closer, err := q.db.Get(key)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = closer.Close() }()
+	if len(value) == 8 || len(value) == 9 {
+		nonce := binary.BigEndian.Uint64(value[len(value)-8:])
+		return &nonce, nil
+	}
+	return nil, nil
+}
+
 func (q *Queue) Retry(domain common.Hash, old Due, at time.Time) error {
 	// A submission may already have replaced this row with an in-flight reservation.
-	value, closer, err := q.db.Get(dueKey(domain, old))
+	nonce, err := q.queuedNonce(dueKey(domain, old))
 	if errors.Is(err, pebble.ErrNotFound) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if len(value) == 8 || len(value) == 9 {
-		nonce := binary.BigEndian.Uint64(value[len(value)-8:])
-		old.TransactionNonce = &nonce
+	if nonce != nil {
+		old.TransactionNonce = nonce
 	}
-	_ = closer.Close()
 	return q.update(domain, old, &at, old.TransactionNonce, nil, NextFailureCount(old.Failures))
 }
 func (q *Queue) update(domain common.Hash, old Due, at *time.Time, txNonce *uint64, settled *Settlement, failures uint8) error {
@@ -354,9 +366,19 @@ type Reservation struct {
 	Due    Due
 }
 
-// RestoreBatch replaces any existing due times and marks positions beyond
-// discovery without advancing the cursor past unrelated messages.
+// RestoreBatch preserves the retry deadline only for the journal's ordered
+// positions. A crash before journal submission can leave a different batch at N.
 func (q *Queue) RestoreBatch(items []Reservation, next time.Time, nonce uint64) error {
+	stored, err := q.ReservedBatch(nonce)
+	if err != nil {
+		return err
+	}
+	if slices.EqualFunc(stored, items, func(a, b Reservation) bool {
+		return a.Domain == b.Domain && a.Due.Nonce == b.Due.Nonce
+	}) {
+		copy(items, stored)
+		return nil
+	}
 	b := q.db.NewBatch()
 	defer func() { _ = b.Close() }()
 	byDomain := make(map[common.Hash]map[uint64]bool)
@@ -365,6 +387,14 @@ func (q *Queue) RestoreBatch(items []Reservation, next time.Time, nonce uint64) 
 			byDomain[item.Domain] = make(map[uint64]bool)
 		}
 		byDomain[item.Domain][item.Due.Nonce] = true
+	}
+	for _, old := range stored {
+		if byDomain[old.Domain][old.Due.Nonce] {
+			continue
+		}
+		if err := q.releaseStale(b, old, next, nonce); err != nil {
+			return err
+		}
 	}
 	for domain, positions := range byDomain {
 		cursor, err := q.discovered(domain)
@@ -376,17 +406,34 @@ func (q *Queue) RestoreBatch(items []Reservation, next time.Time, nonce uint64) 
 				if err := b.Set(earlyKey(domain, n), nil, nil); err != nil {
 					return err
 				}
-				delete(positions, n)
 			}
 		}
-		if len(positions) == 0 {
-			continue
-		}
+		// Earlier restores can already have queued positions beyond the cursor.
 		if err := q.deleteDuePositions(b, domain, positions); err != nil {
 			return err
 		}
 	}
 	return writeReservation(b, items, next, nonce, 0)
+}
+
+// Only release a row still held by this reservation. A scan without a
+// journal entry may already have rescheduled or retired it independently.
+func (q *Queue) releaseStale(b *pebble.Batch, old Reservation, next time.Time, nonce uint64) error {
+	key := dueKey(old.Domain, old.Due)
+	held, err := q.queuedNonce(key)
+	if errors.Is(err, pebble.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if held == nil || *held != nonce {
+		return nil
+	}
+	if err := b.Delete(key, nil); err != nil {
+		return err
+	}
+	return b.Set(dueKey(old.Domain, Due{Nonce: old.Due.Nonce, At: millis(next)}), nil, nil)
 }
 
 // Due keys sort by time first. Only queue reconstruction needs this scan.
@@ -406,10 +453,6 @@ func (q *Queue) deleteDuePositions(b *pebble.Batch, domain common.Hash, position
 		if positions[n] {
 			if err := b.Delete(key, nil); err != nil {
 				return err
-			}
-			delete(positions, n)
-			if len(positions) == 0 {
-				break
 			}
 		}
 	}

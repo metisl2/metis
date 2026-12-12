@@ -38,15 +38,9 @@ func (round *scanRound) tryBatch(ctx context.Context, jobs []candidate) (bool, e
 		return false, errors.New("indexed batch requires indexed-stream permission")
 	}
 	if len(frozen) > 1 {
-		reserved, err := round.queue.ReservedBatch(round.nonce)
+		reserved, err := round.restoreBatch()
 		if err != nil {
-			return false, err
-		}
-		if len(reserved) == 0 {
-			reserved, err = round.restoreBatch()
-			if err != nil {
-				return true, err
-			}
+			return true, err
 		}
 		// Keep these rows together even if a member now waits.
 		err = round.resumeBatch(ctx, permit, frozen, reserved)

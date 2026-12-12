@@ -577,6 +577,11 @@ func (round *scanRound) reconcileDue(ctx context.Context, jobs []candidate) ([]c
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		// The journal batch owns this nonce. Validate all its positions together
+		// before any stale row can trigger a retry.
+		if n := job.item.TransactionNonce; n != nil && *n == round.nonce && len(round.pending.Intent.Messages) > 1 {
+			continue
+		}
 		if job.item.TransactionNonce != nil || len(round.pending.Intent.Messages) == 1 {
 			done, err := round.reconcileReserved(ctx, &job)
 			if retryableIO(err) && !errors.Is(ctx.Err(), context.Canceled) {

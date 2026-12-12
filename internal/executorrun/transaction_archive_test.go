@@ -426,6 +426,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 	if pool.PooledTransaction(archived.Hash()) != nil {
 		t.Fatal("sent to pool after spending authority changed")
 	}
+	preparedPermit := p
 	if indexDir := os.Getenv("METIS_EXECUTOR_INDEX"); indexDir != "" {
 		if !filepath.IsAbs(indexDir) {
 			indexDir = filepath.Join("..", "..", indexDir)
@@ -455,21 +456,94 @@ func TestSignedBridgeArchive(t *testing.T) {
 		if err = client.Client().CallContext(ctx, &estimate, "metis_estimateTransactionFees", sender, hexutil.Bytes(wire)); err != nil {
 			t.Fatal(err)
 		}
+		newPool := func(t *testing.T) (*txpool.Pool, string) {
+			t.Helper()
+			pool, err := txpool.New(node.InstalledView, seq.Address())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = pool.Close() })
+			rpc, err := metisrpc.NewServer(node.InstalledView, pool, auctionClock(open.OpenTime))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(rpc.Stop)
+			server := httptest.NewServer(rpc)
+			t.Cleanup(server.Close)
+			return pool, server.URL
+		}
+		if mixed {
+			for _, tc := range []struct {
+				name      string
+				positions []int
+			}{
+				{"different-length", []int{2, 4}},
+				{"different-order", []int{3, 1, 0}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					sc := cfg
+					sc.Journal = t.TempDir()
+					idx := *cfg.Indexed
+					idx.Queue, idx.ScanLimit = t.TempDir(), 1
+					domain := envelope.SourceDomain
+					q, err := scheduler.OpenQueue(idx.Queue, cfg.Domain)
+					if err != nil {
+						t.Fatal(err)
+					}
+					// Crash after reserving N but before writing the journal.
+					now := time.Now()
+					if err := q.Discover(domain, 5, 5, now); err != nil {
+						t.Fatal(err)
+					}
+					rows, err := q.Ready(domain, now, 5)
+					if err != nil || len(rows) != 5 {
+						t.Fatal(rows, err)
+					}
+					var stale []scheduler.Reservation
+					for _, n := range tc.positions {
+						stale = append(stale, scheduler.Reservation{Domain: domain, Due: rows[n]})
+					}
+					err = q.Reserve(stale, now.Add(time.Hour), archived.Nonce())
+					if err = errors.Join(err, q.Close()); err != nil {
+						t.Fatal(err)
+					}
+					first, url := newPool(t)
+					sc.RPC, sc.Indexed = url, nil
+					if err := RunTransactions(ctx, io.Discard, io.Discard, write("prepared.json", sc), write("tasks.json", preparedPermit), nil, false, false); err != nil {
+						t.Fatal(err)
+					}
+					if first.PooledTransaction(archived.Hash()) == nil {
+						t.Fatal("prepared batch was not signed")
+					}
+					empty, url := newPool(t)
+					sc.RPC, sc.Indexed = url, &idx
+					if err := RunTransactions(ctx, io.Discard, io.Discard, write("indexed.json", sc), write("permission.json", p), nil, false, false); err != nil {
+						t.Fatal(err)
+					}
+					if empty.PooledTransaction(archived.Hash()) == nil {
+						t.Fatal("stale reservation blocked exact rebroadcast")
+					}
+					q, err = scheduler.OpenQueue(idx.Queue, cfg.Domain)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer func() { _ = q.Close() }()
+					rows, err = q.Ready(domain, now.Add(2*time.Hour), 6)
+					if err != nil || len(rows) != 5 {
+						t.Fatal("missing or duplicate queue rows", rows, err)
+					}
+					for i, n := range []uint64{2, 4, 0, 1, 3} {
+						if rows[i].Nonce != n || (rows[i].TransactionNonce != nil) != (i >= 2) {
+							t.Fatal("unexpected reservation after rebroadcast", rows)
+						}
+					}
+				})
+			}
+		}
 		for _, bound := range []string{"bytes", "DA"} {
-			splitPool, err := txpool.New(node.InstalledView, seq.Address())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = splitPool.Close() }()
-			splitRPC, err := metisrpc.NewServer(node.InstalledView, splitPool, auctionClock(open.OpenTime))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer splitRPC.Stop()
-			splitServer := httptest.NewServer(splitRPC)
-			defer splitServer.Close()
+			splitPool, url := newPool(t)
 			sc := cfg
-			sc.RPC = splitServer.URL
+			sc.RPC = url
 			sc.Journal = t.TempDir()
 			idx := *cfg.Indexed
 			idx.Queue = t.TempDir()
