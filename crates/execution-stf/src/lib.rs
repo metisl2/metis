@@ -45,8 +45,8 @@ pub struct BlockEnvironment {
     pub da_price: u64,
     pub coinbase: Address,
     pub treasury: Address,
-    #[serde(rename = "DAVault")]
-    pub da_vault: Address,
+    #[serde(rename = "OperationsVault")]
+    pub operations_vault: Address,
     pub random: B256,
 }
 
@@ -482,7 +482,7 @@ fn execute_prefix(p: Environment, transactions: &[Bytes], db: &mut State) -> Res
             || profile.hub_hashes[..2]
                 .iter()
                 .any(|hash| { p.block.profile == keccak256([profile.id.0, hash.0].concat()) }))
-            && p.block.da_vault == profile.addresses["L2DAFeeVault"]
+            && p.block.operations_vault == profile.addresses["L2OperationsVault"]
             && p.block.treasury == profile.addresses["L2Treasury"],
         "unsupported execution profile"
     );
@@ -535,7 +535,7 @@ fn execute_transaction(
     let tx_hash = keccak256(transaction);
     let da = U256::from(metis_da_fees::meter_envelope(&envelope)?) * U256::from(p.da_price);
     db.adjust_balance(sender, da, false)?;
-    db.adjust_balance(p.da_vault, da, true)?;
+    db.adjust_balance(p.operations_vault, da, true)?;
     let block = BlockEnv {
         number: U256::from(p.number),
         beneficiary: p.coinbase,
@@ -808,7 +808,10 @@ mod tests {
                 (sender, audit.before[&sender] - base - tip - da),
                 (p.block.coinbase, audit.before[&p.block.coinbase] + tip),
                 (p.block.treasury, audit.before[&p.block.treasury] + base),
-                (p.block.da_vault, audit.before[&p.block.da_vault] + da),
+                (
+                    p.block.operations_vault,
+                    audit.before[&p.block.operations_vault] + da,
+                ),
             ] {
                 assert_eq!(db.account(addr)?.unwrap_or_default().balance, expected);
                 assert_eq!(audit.after[&addr], expected);
@@ -900,7 +903,12 @@ mod tests {
         let slot = mapping(spender.into_word(), owner_slot).into();
         let oracle: serde_json::Value = serde_json::from_str(VECTOR)?;
         let audit: Audit = serde_json::from_value(oracle["Audit"][0].clone())?;
-        let addresses = [sender, p.block.coinbase, p.block.treasury, p.block.da_vault];
+        let addresses = [
+            sender,
+            p.block.coinbase,
+            p.block.treasury,
+            p.block.operations_vault,
+        ];
         let balances = |db: &State| -> Result<Vec<U256>> {
             addresses
                 .into_iter()

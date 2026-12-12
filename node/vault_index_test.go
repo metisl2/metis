@@ -21,7 +21,7 @@ func TestTreasuryFlowCategories(t *testing.T) {
 	t.Parallel()
 
 	f := newRequestNodes(t, testgenesis.Approved(t))
-	treasury, vault := f.n.frozen.Treasury, f.n.frozen.DAVault
+	treasury, vault := f.n.frozen.Treasury, f.n.frozen.OperationsVault
 	owner, err := crypto.ToECDSA(common.LeftPadBytes([]byte{5}, 32))
 	if err != nil {
 		t.Fatal(err)
@@ -40,7 +40,7 @@ func TestTreasuryFlowCategories(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if flows.Treasury.RewardDeposits.Cmp(big.NewInt(3*params.GWei)) != 0 || flows.Treasury.Withdrawals.Cmp(big.NewInt(321)) != 0 || flows.DAVault.ExternalIn.Cmp(big.NewInt(321)) != 0 ||
+	if flows.Treasury.RewardDeposits.Cmp(big.NewInt(3*params.GWei)) != 0 || flows.Treasury.Withdrawals.Cmp(big.NewInt(321)) != 0 || flows.OperationsVault.ExternalIn.Cmp(big.NewInt(321)) != 0 ||
 		flows.Treasury.ExternalIn.Sign() != 0 || requestAt(t, f.replica.native, 2).Status != state.Accepted {
 		t.Fatalf("wrong treasury gross flows: %+v", flows)
 	}
@@ -67,7 +67,7 @@ func TestTreasuryFlowCategories(t *testing.T) {
 	if has, err := f.replica.cl.Has(storage.VaultFlowKey(f.replica.CurrentHeader().Hash())); err != nil || has {
 		t.Fatalf("vault query persisted a derived row: %t, %v", has, err)
 	}
-	if paid.DAVault.RolePayments.Cmp(big.NewInt(7*params.GWei)) != 0 || paid.DAVault.ExternalIn.Sign() != 0 || requestAt(t, f.replica.native, 1).Status != state.Paid {
+	if paid.OperationsVault.RolePayments.Cmp(big.NewInt(7*params.GWei)) != 0 || paid.OperationsVault.ExternalIn.Sign() != 0 || requestAt(t, f.replica.native, 1).Status != state.Paid {
 		t.Fatal("principal payment into vault misclassified", paid)
 	}
 	// Read both authorities at each historical hash after the handover is complete.
@@ -90,7 +90,7 @@ func TestTreasuryFlowCategories(t *testing.T) {
 		if err := client.Call(&v, "metis_getFeeVaults", gethrpc.BlockNumberOrHashWithHash(row.hash, true)); err != nil {
 			t.Fatal(err)
 		}
-		if v.BlockHash != row.hash || v.TreasuryOwner != row.owner || v.TreasuryPendingOwner != row.pending || v.Owner == row.owner || v.PendingOwner != (common.Address{}) {
+		if v.BlockHash != row.hash || v.TreasuryOwner != row.owner || v.TreasuryPendingOwner != row.pending || v.OperationsVaultOwner == row.owner || v.OperationsVaultPendingOwner != (common.Address{}) {
 			t.Fatal("historical vault authorities", v)
 		}
 	}

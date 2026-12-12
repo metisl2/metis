@@ -179,7 +179,7 @@ func TestPooledFees(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if vaultFees.Cmp(db.GetBalance(n.frozen.DAVault).ToBig()) != 0 {
+	if vaultFees.Cmp(db.GetBalance(n.frozen.OperationsVault).ToBig()) != 0 {
 		t.Fatal("vault balance differs from receipts")
 	}
 	if got := new(big.Int).Sub(n.image.FreshExecutionAccount(from).Balance, db.GetBalance(from).ToBig()); got.Cmp(senderSpent) != 0 {
@@ -524,7 +524,7 @@ func TestCommonHeadRPCVisibility(t *testing.T) {
 		}
 	}
 	var balance hexutil.Big
-	if err := client.CallContext(t.Context(), &balance, "eth_getBalance", n.frozen.DAVault, ref); err == nil {
+	if err := client.CallContext(t.Context(), &balance, "eth_getBalance", n.frozen.OperationsVault, ref); err == nil {
 		t.Fatal("staged state visible")
 	}
 	var logs []*types.Log
@@ -551,7 +551,7 @@ func TestCommonHeadRPCVisibility(t *testing.T) {
 	if err != nil || got == nil {
 		t.Fatal("missing installed header", err)
 	}
-	if err := client.CallContext(t.Context(), &balance, "eth_getBalance", n.frozen.DAVault, ref); err == nil {
+	if err := client.CallContext(t.Context(), &balance, "eth_getBalance", n.frozen.OperationsVault, ref); err == nil {
 		t.Fatal("absent state returned a zero balance")
 	}
 	rawdb.DeleteBody(n.el, block.Hash(), block.NumberU64())

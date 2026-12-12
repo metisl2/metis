@@ -211,6 +211,7 @@ func TestRejectGenesisInputs(t *testing.T) {
 		{"no excess", "no positive eligible bid", func(m *Manifest) { setAllBonds(m, m.MinBondGwei) }},
 		{"jail duration outside profile", "genesis duration outside profile range", func(m *Manifest) { m.Economics.JailSeconds = state.MaxDurationSeconds + 1 }},
 		{"principal delay outside profile", "genesis duration outside profile range", func(m *Manifest) { m.Economics.WithdrawalDelaySeconds = state.MaxDurationSeconds + 1 }},
+		{"missing operations owner", "missing genesis role", func(m *Manifest) { m.OperationsVaultOwner = common.Address{} }},
 		{"missing key reveal fee", "invalid genesis key reveal fee or timeout", func(m *Manifest) { m.KeyRevealDAFeeWei = nil }},
 		{"zero key reveal timeout", "invalid genesis key reveal fee or timeout", func(m *Manifest) { m.Economics.KeyRevealTimeout = 0 }},
 		{"one-height key reveal timeout", "invalid genesis key reveal fee or timeout", func(m *Manifest) { m.Economics.KeyRevealTimeout = 1 }},
@@ -241,7 +242,7 @@ func TestRejectDatabaseMismatch(t *testing.T) {
 	if err := i.Install(dir); err != nil {
 		t.Fatal(err)
 	}
-	foreign := image(t, writeManifest(t, func(m *Manifest) { m.DAOwner = m.FeeLedgerOwner }))
+	foreign := image(t, writeManifest(t, func(m *Manifest) { m.OperationsVaultOwner = m.FeeLedgerOwner }))
 	other := t.TempDir()
 	if err := foreign.Install(other); err != nil {
 		t.Fatal(err)
@@ -311,13 +312,22 @@ func TestRejectInvalidCommittedPredeploy(t *testing.T) {
 		name, want string
 		alter      func(*Image)
 	}{
-		{"wrong DA owner", fmt.Sprintf("predeploy %s owner() differs", systemAddresses.L2DARegistry), func(i *Image) {
-			acc := i.Execution.Alloc[systemAddresses.L2DARegistry]
+		{"wrong operations vault runtime", "unapproved operations vault runtime", func(i *Image) {
+			acc := i.Execution.Alloc[systemAddresses.L2OperationsVault]
+			acc.Code = append(acc.Code, 0)
+			i.Execution.Alloc[systemAddresses.L2OperationsVault] = acc
+		}},
+		{"wrong operations vault owner", fmt.Sprintf("predeploy %s owner() differs", systemAddresses.L2OperationsVault), func(i *Image) {
+			acc := i.Execution.Alloc[systemAddresses.L2OperationsVault]
 			acc.Storage[common.Hash{}] = common.BytesToHash(i.manifest.FeeLedgerOwner[:])
+		}},
+		{"pending operations owner", fmt.Sprintf("predeploy %s pendingOwner() differs", systemAddresses.L2OperationsVault), func(i *Image) {
+			acc := i.Execution.Alloc[systemAddresses.L2OperationsVault]
+			acc.Storage[common.HexToHash("0x01")] = common.BytesToHash(i.manifest.FeeLedgerOwner[:])
 		}},
 		{"wrong fee ledger owner", fmt.Sprintf("predeploy %s owner() differs", systemAddresses.L2FeeLedger), func(i *Image) {
 			acc := i.Execution.Alloc[systemAddresses.L2FeeLedger]
-			acc.Storage[common.Hash{}] = common.BytesToHash(i.manifest.DAOwner[:])
+			acc.Storage[common.Hash{}] = common.BytesToHash(i.manifest.OperationsVaultOwner[:])
 		}},
 		{"wrong L1Origin", fmt.Sprintf("predeploy %s latest() differs", systemAddresses.L1Origin), func(i *Image) {
 			acc := i.Execution.Alloc[systemAddresses.L1Origin]

@@ -253,3 +253,32 @@ func DecodeRootIdentity(raw []byte) (RootIdentity, error) {
 	}
 	return r, nil
 }
+
+// MessageAppendedID identifies the canonical Outbox append event.
+var MessageAppendedID = crypto.Keccak256Hash([]byte("MessageAppended(bytes32,bytes32,uint64,bytes)"))
+
+// DecodeAppendLog binds the indexed identity, domain and nonce to the emitted
+// canonical envelope. The caller authenticates the emitter and receipt status.
+func DecodeAppendLog(d SourceDomain, topics []common.Hash, data []byte) (Envelope, Commitments, []byte, error) {
+	if len(topics) != 4 || topics[0] != MessageAppendedID {
+		return Envelope{}, Commitments{}, nil, errors.New("invalid Outbox append topics")
+	}
+	args := abi.Arguments{rawBytes}
+	v, err := args.Unpack(data)
+	if err != nil {
+		return Envelope{}, Commitments{}, nil, err
+	}
+	canonical, err := args.Pack(v...)
+	if err != nil || !bytes.Equal(canonical, data) {
+		return Envelope{}, Commitments{}, nil, errors.New("noncanonical Outbox event")
+	}
+	raw := v[0].([]byte)
+	env, ids, err := DecodeAppended(d, raw)
+	if err != nil {
+		return Envelope{}, Commitments{}, nil, err
+	}
+	if ids.MessageID != topics[1] || env.SourceDomain != topics[2] || common.BigToHash(new(big.Int).SetUint64(env.SourceNonce)) != topics[3] {
+		return Envelope{}, Commitments{}, nil, errors.New("outbox message identity mismatch")
+	}
+	return env, ids, raw, nil
+}

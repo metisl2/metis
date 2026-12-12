@@ -46,16 +46,16 @@ func TestRPCProofAgainstGenesis(t *testing.T) {
 		}
 		return value
 	}
-	// OpenZeppelin Ownable stores L2DARegistry's owner in slot zero.
-	token := common.HexToAddress("0x4200000000000000000000000000000000001105")
+	// OpenZeppelin Ownable stores L2OperationsVault's owner in slot zero.
+	_, token := genesis.FeeVaultAddresses()
 	manifest, err := genesis.ReadManifest("../spec/genesis/manifest.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := common.BytesToHash(manifest.DAOwner[:])
+	want := common.BytesToHash(manifest.OperationsVaultOwner[:])
 	present, missing := common.Hash{}, crypto.Keccak256Hash([]byte("unknown storage slot"))
 	if want == (common.Hash{}) {
-		t.Fatal("Genesis DA Owner missing")
+		t.Fatal("Genesis Operations Vault Owner missing")
 	}
 	const shortSlot = "0x0"
 	result, err := gethclient.New(client).GetProof(t.Context(), token, []string{present.Hex(), missing.Hex(), shortSlot}, nil)

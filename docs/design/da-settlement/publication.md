@@ -91,10 +91,10 @@ DA Tool is a standalone Go process that can reside at the same address as the Fu
 | L1Settlement Owner | Two-stage ownership transfer; manage two authorization sets separately. No root modification or bypass of verification is allowed. |
 | Protocol Upgrade Authority | Protected version activation, Verifier routing and emergency deactivation; not obtained due to business Owner identity |
 | History Registry / Accepted Finality Certification Submitter | Anybody can submit strictly valid historical fact certifications; T17F provides the certification and interface, while T21 is responsible for the actual operation of HistoryRegistry registration, accounts/budgets, alerts, and recovery (§10.4); no new Metis Accepted is created. |
-| L2 DA Owner / Executor | Each independently manages the operation pool and bridge ETH claims in accordance with the main specifications; L1 permissions are not automatically granted. |
+| L2 OperationsVault Owner / Executor | Each independently manages the operation pool and bridge ETH claims in accordance with the main specifications; L1 permissions are not automatically granted. |
 | Executor Service (Under Chain) | Independent request/obtain the original Accepted Finality output and authentication history; proactive preparation of M→E Proof data with on-chain authentication as needed, ordinary transactions for E→M; no formal DA/Settlement permissions |
 
-Funding and DA Meter are governed by main specifications §3.7–3.11, §4.9: Billing is independent of actual compression, publishing costs, and Batch retries; cost of off-chain proving is not automatically included in DA fees; errors or repeated Publications do not incur additional user fees. DA is independent of M→E Vault, and bridge capital cannot be used for operations.
+Funding and DA Meter are governed by main specifications §3.7–3.11, §4.9: Billing is independent of actual compression, publishing costs, and Batch retries; cost of off-chain proving is not automatically included in DA fees; errors or repeated Publications do not incur additional user fees. DA and M→E service fees are priced independently and share L2OperationsVault, and bridge capital cannot be used for operations.
 ## 3. Canonical Replay Record
 
 ### 3.1 Encoding and Closures

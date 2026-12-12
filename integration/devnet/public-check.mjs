@@ -103,7 +103,7 @@ try {
   const counts = originals.map(() => 0);
   const vault = JSON.parse(
     readFileSync("genesis/profile.json"),
-  ).SystemAddresses.L2DAFeeVault.toLowerCase();
+  ).SystemAddresses.L2OperationsVault.toLowerCase();
   let vaultBalance = 0n;
   const verifiedFees = new Set();
   for (let h = 1; h <= height; h++) {

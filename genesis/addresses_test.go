@@ -35,9 +35,14 @@ func TestFixedSystemAddresses(t *testing.T) {
 	if len(profile) != goBindings.NumField() || len(solidity) != goBindings.NumField() {
 		t.Fatal("system address counts differ across Go, Solidity and the public profile")
 	}
+	seen := make(map[common.Address]string)
 	for i := range goBindings.NumField() {
 		name := goBindings.Type().Field(i).Name
 		address := goBindings.Field(i).Interface().(common.Address)
+		if prior, ok := seen[address]; ok {
+			t.Errorf("%s and %s share system address %s", prior, name, address)
+		}
+		seen[address] = name
 		if address == (common.Address{}) || address != profile[name] || address != solidity[strings.ToUpper(name)] {
 			t.Errorf("%s differs across Go, Solidity and the public profile", name)
 		}

@@ -2,7 +2,7 @@
 pragma solidity 0.8.39;
 
 import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
-import {L2_DA_FEE_VAULT, L2_DEPOSIT_ESCROW} from "../system/SystemAddresses.sol";
+import {L2_OPERATIONS_VAULT, L2_DEPOSIT_ESCROW} from "../system/SystemAddresses.sol";
 
 import {SystemAccess} from "../system/SystemAccess.sol";
 import {Request, RequestKind} from "./Request.sol";
@@ -221,7 +221,7 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
         fundKeyReveal(sequence, refund, daFee, tip);
     }
 
-    /// @notice Consume a creation authorization, lock the Bond and Tip separately, and pay the DA Vault.
+    /// @notice Consume a creation authorization, lock the Bond and Tip separately, and pay the Operations Vault.
     /// @param refund Fixed recipient of either refund.
     /// @param beneficiary Nonzero sequencer reward recipient.
     /// @param keyID Network-scoped native consensus KeyID.
@@ -284,7 +284,7 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
         ESCROW.lockKeyRevealTip{value: tip}(sequence, msg.sender, refund, tip);
         if (daFee != 0) {
             // forge-lint: disable-next-line(arbitrary-send-eth)
-            (bool paid,) = L2_DA_FEE_VAULT.call{value: daFee}("");
+            (bool paid,) = L2_OPERATIONS_VAULT.call{value: daFee}("");
             require(paid, KeyRevealDAFeeTransferFailed());
         }
         emit KeyRevealFeeSubmitted(sequence, msg.sender, refund, daFee, tip);

@@ -237,7 +237,7 @@
     },
     "initialPendingCount": 0,
     "cancelledRequestStatus": 6,
-    "creation": "the actual payer calls Hub; Hub consumes one owner-granted authorization and locks the Bond and Tip in Escrow and pays the fixed DA fee to L2DAFeeVault atomically; activation allocates a permanent index with Permission true",
+    "creation": "the actual payer calls Hub; Hub consumes one owner-granted authorization and locks the Bond and Tip in Escrow and pays the fixed DA fee to L2OperationsVault atomically; activation allocates a permanent index with Permission true",
     "ordering": [
       "authenticate parent reveals",
       "after native maturity, expire due parent PendingKey in ascending sequence",
@@ -279,7 +279,7 @@
     "createValue": "bondGwei * 1000000000 + KeyRevealDAFee + tipWei",
     "otherKeyRequestValue": "KeyRevealDAFee + tipWei",
     "daPayment": {
-      "recipient": "L2DAFeeVault",
+      "recipient": "L2OperationsVault",
       "timing": "The Hub transfers the nonzero DA fee during the successful payable submission, atomically with enqueue and the Escrow locks. A failed transfer reverts the submission.",
       "refund": "The Vault retains the fee on any CL outcome, including a beneficiary-only Validator update.",
       "receiptEvent": "KeyRevealFeeSubmitted(uint64,address,address,uint256,uint256)",

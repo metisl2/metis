@@ -367,7 +367,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
     let expected_transfer =
         hex::decode("85f35eb30b6251c0434f75cb7b124facbf0fa93c22c348e123c3de193448a0dc").unwrap();
     let mut saw_transfer = false;
-    let mut da_authority = funds::Authority::new(&m);
+    let mut vault_authority = funds::Authority::new(&m);
     for (i, &(entry, kind, predicate, recovered, winner_index)) in steps.iter().enumerate() {
         let h = i as u64 + 1;
         let basename = entry.strip_suffix(".ssz").unwrap();
@@ -587,7 +587,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
                         Vec::new()
                     };
                     if live && !transactions.is_empty() {
-                        let vault_address = bytes(&profile["SystemAddresses"]["L2DAFeeVault"]);
+                        let vault_address = bytes(&profile["SystemAddresses"]["L2OperationsVault"]);
                         let rows = rlp_list(&bal);
                         let row = rows
                             .into_iter()
@@ -609,7 +609,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
                                 metis_protocol::fees::meter(raw).unwrap(),
                             ) * &da_price;
                             if case == NetworkCase::Funds {
-                                da_authority.apply(&profile, raw, &receipts[index], &mut vault);
+                                vault_authority.apply(&profile, raw, &receipts[index], &mut vault);
                             }
                             let change = rlp_list(balances[index]);
                             assert_eq!(decode_exact::<u64>(change[0]).unwrap(), index as u64 + 1);
@@ -770,7 +770,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
         parent_time = hdr.time;
     }
     if case == NetworkCase::Funds {
-        da_authority.check_final();
+        vault_authority.check_final();
     }
     assert!(
         case != NetworkCase::Transfer || saw_transfer,

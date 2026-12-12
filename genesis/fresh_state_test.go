@@ -126,7 +126,7 @@ func TestFreshStateRejection(t *testing.T) {
 	for _, kind := range []string{"storage", "code", "timestamp"} {
 		t.Run(kind, func(t *testing.T) {
 			el := *constructed.Execution
-			addr := systemAddresses.L2DARegistry
+			addr := systemAddresses.L2OperationsVault
 			el.Alloc = maps.Clone(el.Alloc)
 			a := el.Alloc[addr]
 			switch kind {

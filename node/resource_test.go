@@ -353,7 +353,7 @@ func testOriginRingCandidate(t *testing.T, f *requestHistory, combined bool) {
 	}
 	wantDA := new(big.Int).Mul(big.NewInt(4*128), frozen.Price.ToBig())
 	wantBase := new(big.Int).Mul(new(big.Int).SetUint64(cumulative), h.BaseFee)
-	for addr, want := range map[common.Address]*big.Int{frozen.DAVault: wantDA, frozen.Treasury: wantBase} {
+	for addr, want := range map[common.Address]*big.Int{frozen.OperationsVault: wantDA, frozen.Treasury: wantBase} {
 		delta := new(big.Int).Sub(full.State.GetBalance(addr).ToBig(), candidate.State.GetBalance(addr).ToBig())
 		if delta.Cmp(want) != 0 {
 			t.Fatalf("fee delta at %s: got %s want %s", addr, delta, want)
@@ -490,7 +490,7 @@ func fullBlockSystemWork(t *testing.T, f *requestHistory, history *l1source.Hist
 	}
 	txs[last] = full
 	upstreamParent := f.replica.CurrentHeader()
-	vaultBefore := f.el().GetBalance(f.n.frozen.DAVault).ToBig()
+	vaultBefore := f.el().GetBalance(f.n.frozen.OperationsVault).ToBig()
 	price := f.n.daPrice()
 	treasuryBefore := f.el().GetBalance(f.n.frozen.Treasury).ToBig()
 	input := protocol.Input{BidGwei: 1, Transactions: txs, KeyReveals: refs}
@@ -567,7 +567,7 @@ func fullBlockSystemWork(t *testing.T, f *requestHistory, history *l1source.Hist
 		}
 	}
 	db := f.el()
-	vaultDelta := new(big.Int).Sub(db.GetBalance(f.n.frozen.DAVault).ToBig(), vaultBefore)
+	vaultDelta := new(big.Int).Sub(db.GetBalance(f.n.frozen.OperationsVault).ToBig(), vaultBefore)
 	wantVault := new(big.Int).SetUint64(uint64(len(txs)) * 128 * price)
 	const expectedEscrow = 3 * params.GWei // Two refundable and one still queued.
 	if db.GetBalance(f.n.frozen.Escrow).CmpUint64(expectedEscrow) != 0 || db.GetBalance(recipient).CmpUint64(state.PaymentLimit*params.GWei) != 0 || vaultDelta.Cmp(wantVault) != 0 {

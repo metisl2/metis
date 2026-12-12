@@ -26,14 +26,14 @@ var (
 )
 
 type FeeVaults struct {
-	InstalledAt, CommonHead               protocol.Head
-	Safe, Accepted, Finalized             bool
-	Flows                                 *execution.VaultFlows
-	BlockHash                             common.Hash
-	Treasury, DAVault, DARegistry         common.Address
-	TreasuryBalanceWei, DAVaultBalanceWei *hexutil.Big
-	Owner, PendingOwner                   common.Address
-	TreasuryOwner, TreasuryPendingOwner   common.Address
+	InstalledAt, CommonHead                           protocol.Head
+	Safe, Accepted, Finalized                         bool
+	Flows                                             *execution.VaultFlows
+	BlockHash                                         common.Hash
+	Treasury, OperationsVault                         common.Address
+	TreasuryBalanceWei, OperationsVaultBalanceWei     *hexutil.Big
+	OperationsVaultOwner, OperationsVaultPendingOwner common.Address
+	TreasuryOwner, TreasuryPendingOwner               common.Address
 }
 
 // Resolve the tag against the same settlement view used for the vault coverage flags.
@@ -66,8 +66,8 @@ func (a *nativeAPI) GetFeeVaults(ctx context.Context, ref *gethrpc.BlockNumberOr
 	if err != nil {
 		return nil, err
 	}
-	treasury, vault, registry := genesis.FeeVaultAddresses()
-	result := FeeVaults{BlockHash: h.Hash(), Treasury: treasury, DAVault: vault, DARegistry: registry, TreasuryBalanceWei: (*hexutil.Big)(db.GetBalance(treasury).ToBig()), DAVaultBalanceWei: (*hexutil.Big)(db.GetBalance(vault).ToBig())}
+	treasury, vault := genesis.FeeVaultAddresses()
+	result := FeeVaults{BlockHash: h.Hash(), Treasury: treasury, OperationsVault: vault, TreasuryBalanceWei: (*hexutil.Big)(db.GetBalance(treasury).ToBig()), OperationsVaultBalanceWei: (*hexutil.Big)(db.GetBalance(vault).ToBig())}
 	var height uint64
 	if h.Number.Uint64() != chain.GenesisHeight() {
 		if h.SlotNumber == nil {
@@ -92,7 +92,7 @@ func (a *nativeAPI) GetFeeVaults(ctx context.Context, ref *gethrpc.BlockNumberOr
 		contract common.Address
 		method   abimethod.Method
 		address  *common.Address
-	}{{registry, ownerMethod, &result.Owner}, {registry, pendingOwnerMethod, &result.PendingOwner}, {treasury, ownerMethod, &result.TreasuryOwner}, {treasury, pendingOwnerMethod, &result.TreasuryPendingOwner}} {
+	}{{vault, ownerMethod, &result.OperationsVaultOwner}, {vault, pendingOwnerMethod, &result.OperationsVaultPendingOwner}, {treasury, ownerMethod, &result.TreasuryOwner}, {treasury, pendingOwnerMethod, &result.TreasuryPendingOwner}} {
 		word, err := registryWord(ctx, chain, h, db, field.contract, field.method)
 		if err != nil {
 			return nil, err

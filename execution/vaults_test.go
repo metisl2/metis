@@ -4,17 +4,32 @@ import (
 	"encoding/json"
 	"math/big"
 	"testing"
+
+	"github.com/ethereum/go-ethereum/rlp"
 )
 
 func TestVaultFlowQuantities(t *testing.T) {
 	var source VaultFlow
 	source.Fees.Lsh(big.NewInt(1), 180)
+	source.DAFeeWei.Lsh(big.NewInt(1), 128)
+	source.BridgeFees.Lsh(big.NewInt(1), 220)
+	sameFees := func(f *VaultFlow) bool {
+		return f.Fees.Cmp(&source.Fees) == 0 && f.DAFeeWei.Cmp(&source.DAFeeWei) == 0 && f.BridgeFees.Cmp(&source.BridgeFees) == 0
+	}
+	stored, err := rlp.EncodeToBytes(&VaultFlows{OperationsVault: source})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored VaultFlows
+	if err = rlp.DecodeBytes(stored, &restored); err != nil || !sameFees(&restored.OperationsVault) {
+		t.Fatalf("stored fees: %+v %v", restored, err)
+	}
 	wire, err := json.Marshal(source)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var flow VaultFlow
-	if err := json.Unmarshal(wire, &flow); err != nil || flow.Fees.Cmp(&source.Fees) != 0 {
+	if err := json.Unmarshal(wire, &flow); err != nil || !sameFees(&flow) {
 		t.Fatalf("fee round trip: %s %v", &flow.Fees, err)
 	}
 	var fields map[string]json.RawMessage
@@ -31,7 +46,7 @@ func TestVaultFlowQuantities(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := json.Unmarshal(raw, &flow); err == nil || flow.Fees.Cmp(&source.Fees) != 0 {
+		if err := json.Unmarshal(raw, &flow); err == nil || !sameFees(&flow) {
 			t.Fatalf("invalid fees %s accepted or replaced prior value", bad)
 		}
 	}

@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/cockroachdb/pebble/v2"
+	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -61,7 +62,7 @@ func indexCase(t *testing.T) receiptCase {
 		t.Fatal(err)
 	}
 	outbox := common.HexToAddress("0x01")
-	receipt := &types.Receipt{Status: types.ReceiptStatusSuccessful, Logs: []*types.Log{{Address: outbox, Topics: []common.Hash{eventID, commit.MessageID, id, {}}, Data: data}}}
+	receipt := &types.Receipt{Status: types.ReceiptStatusSuccessful, Logs: []*types.Log{{Address: outbox, Topics: []common.Hash{bridge.MessageAppendedID, commit.MessageID, id, {}}, Data: data}}}
 	rawReceipt, err := receipt.MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
@@ -231,3 +232,11 @@ func TestIncompletePrimaryReceiptRecoveredFromArchive(t *testing.T) {
 		})
 	}
 }
+
+var eventData = func() abi.Arguments {
+	t, err := abi.NewType("bytes", "", nil)
+	if err != nil {
+		panic(err)
+	}
+	return abi.Arguments{{Type: t}}
+}()

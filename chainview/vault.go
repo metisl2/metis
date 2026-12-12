@@ -14,12 +14,14 @@ import (
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/protocol/bridge"
 	"github.com/metisl2/metis/storage"
 )
 
 var (
+	bridgeFeeCollected    = crypto.Keccak256Hash([]byte("BridgeFeeCollected(bytes32,uint256)"))
 	treasuryWithdrawal    = crypto.Keccak256Hash([]byte("Withdrawal(address,uint256)"))
-	daWithdrawal          = crypto.Keccak256Hash([]byte("Withdrawal(address,address,uint256)"))
+	operationsWithdrawal  = crypto.Keccak256Hash([]byte("Withdrawal(address,address,uint256)"))
 	rewardDeposit         = crypto.Keccak256Hash([]byte("RewardPoolDeposit(uint64,uint64)"))
 	keyRevealFeeSubmitted = crypto.Keccak256Hash([]byte("KeyRevealFeeSubmitted(uint64,address,address,uint256,uint256)"))
 )
@@ -86,7 +88,7 @@ func (n *View) VaultFlows(h *types.Header) (*execution.VaultFlows, error) {
 	if h.RequestsHash == nil || types.CalcRequestsHash(requests) != *h.RequestsHash {
 		return nil, errors.New("vault index execution requests differ from the authenticated header")
 	}
-	return ComputeVaultFlows(before, after, block, receipts, daPrice, native.Custody.PendingPenaltyGwei, requests)
+	return ComputeVaultFlows(n.image, before, after, block, receipts, daPrice, native.Custody.PendingPenaltyGwei, requests)
 }
 
 func (n *View) genesisFlows(h *types.Header) (*execution.VaultFlows, error) {
@@ -94,9 +96,9 @@ func (n *View) genesisFlows(h *types.Header) (*execution.VaultFlows, error) {
 	if err != nil {
 		return nil, err
 	}
-	treasury, vault, _ := genesis.FeeVaultAddresses()
+	treasury, vault := genesis.FeeVaultAddresses()
 	var flows execution.VaultFlows
-	for addr, f := range map[common.Address]*execution.VaultFlow{treasury: &flows.Treasury, vault: &flows.DAVault} {
+	for addr, f := range map[common.Address]*execution.VaultFlow{treasury: &flows.Treasury, vault: &flows.OperationsVault} {
 		f.Closing.Set(db.GetBalance(addr).ToBig())
 		f.Opening.Set(&f.Closing)
 	}
@@ -104,14 +106,15 @@ func (n *View) genesisFlows(h *types.Header) (*execution.VaultFlows, error) {
 }
 
 // ComputeVaultFlows reconciles the block's receipts and withdrawals against both state roots.
-func ComputeVaultFlows(before, after *state.StateDB, b *types.Block, receipts types.Receipts, price, penalty uint64, requests [][]byte) (*execution.VaultFlows, error) {
+func ComputeVaultFlows(image *genesis.Image, before, after *state.StateDB, b *types.Block, receipts types.Receipts, price, penalty uint64, requests [][]byte) (*execution.VaultFlows, error) {
 	h := b.Header()
 	var flows execution.VaultFlows
-	treasury, vault, _ := genesis.FeeVaultAddresses()
-	byAddress := map[common.Address]*execution.VaultFlow{treasury: &flows.Treasury, vault: &flows.DAVault}
+	treasury, vault := genesis.FeeVaultAddresses()
+	byAddress := map[common.Address]*execution.VaultFlow{treasury: &flows.Treasury, vault: &flows.OperationsVault}
 	gwei := big.NewInt(params.GWei)
 	flows.Treasury.Penalties.Mul(new(big.Int).SetUint64(penalty), gwei)
-	if err := classifyVaultReceipts(&flows, h, b.Transactions(), receipts, price); err != nil {
+	domain, _, enabled := image.OutboxProfile(h.Number.Uint64())
+	if err := classifyVaultReceipts(domain, enabled, &flows, h, b.Transactions(), receipts, price); err != nil {
 		return nil, err
 	}
 	if err := classifyKeyRevealTips(byAddress[h.Coinbase], after, requests); err != nil {
@@ -129,7 +132,7 @@ func ComputeVaultFlows(before, after *state.StateDB, b *types.Block, receipts ty
 		for _, out := range []*big.Int{&f.Withdrawals, &f.RewardDeposits} {
 			f.ExternalIn.Add(&f.ExternalIn, out)
 		}
-		for _, in := range []*big.Int{&f.Fees, &f.Tips, &f.Penalties, &f.RolePayments, &f.KeyRevealFees, &f.KeyRevealTips} {
+		for _, in := range []*big.Int{&f.Fees, &f.DAFeeWei, &f.BridgeFees, &f.Tips, &f.Penalties, &f.RolePayments, &f.KeyRevealFees, &f.KeyRevealTips} {
 			f.ExternalIn.Sub(&f.ExternalIn, in)
 		}
 		if f.ExternalIn.Sign() < 0 {
@@ -165,11 +168,9 @@ func classifyKeyRevealTips(coinbase *execution.VaultFlow, after *state.StateDB, 
 	return nil
 }
 
-func classifyVaultReceipts(flows *execution.VaultFlows, h *types.Header, txs types.Transactions, receipts types.Receipts, price uint64) error {
-	treasury, vault, _ := genesis.FeeVaultAddresses()
-	hub := genesis.RequestHubAddress()
-	byAddress := map[common.Address]*execution.VaultFlow{treasury: &flows.Treasury, vault: &flows.DAVault}
-	gwei := big.NewInt(params.GWei)
+func classifyVaultReceipts(domain bridge.SourceDomain, enabled bool, flows *execution.VaultFlows, h *types.Header, txs types.Transactions, receipts types.Receipts, price uint64) error {
+	treasury, vault := genesis.FeeVaultAddresses()
+	byAddress := map[common.Address]*execution.VaultFlow{treasury: &flows.Treasury, vault: &flows.OperationsVault}
 	var priorGas uint64
 	for i, tx := range txs {
 		r := receipts[i]
@@ -187,28 +188,80 @@ func classifyVaultReceipts(flows *execution.VaultFlows, h *types.Header, txs typ
 		if err != nil {
 			return err
 		}
-		flows.DAVault.Fees.Add(&flows.DAVault.Fees, execution.DAFee(units, price))
+		flows.OperationsVault.DAFeeWei.Add(&flows.OperationsVault.DAFeeWei, execution.DAFee(units, price))
 		if r.Status != types.ReceiptStatusSuccessful {
 			continue
 		}
-		for _, l := range r.Logs {
-			if len(l.Topics) == 0 {
-				continue
-			}
-			switch {
-			case l.Address == hub && l.Topics[0] == keyRevealFeeSubmitted:
-				if len(l.Topics) != 4 || len(l.Data) != 64 {
-					return errors.New("invalid key reveal fee submission log")
-				}
-				flows.DAVault.KeyRevealFees.Add(&flows.DAVault.KeyRevealFees, new(big.Int).SetBytes(l.Data[:32]))
-			case l.Address == treasury && l.Topics[0] == treasuryWithdrawal, l.Address == vault && l.Topics[0] == daWithdrawal:
-				f := byAddress[l.Address]
-				f.Withdrawals.Add(&f.Withdrawals, new(big.Int).SetBytes(l.Data))
-			case l.Address == treasury && l.Topics[0] == rewardDeposit:
-				amount := new(big.Int).SetBytes(l.Data)
-				flows.Treasury.RewardDeposits.Add(&flows.Treasury.RewardDeposits, amount.Mul(amount, gwei))
-			}
+		if err := classifyVaultLogs(domain, enabled, flows, r.Logs); err != nil {
+			return err
 		}
 	}
+	return nil
+}
+
+func classifyVaultLogs(domain bridge.SourceDomain, enabled bool, flows *execution.VaultFlows, logs []*types.Log) error {
+	treasury, vault := genesis.FeeVaultAddresses()
+	// _collectFee precedes each append. An EpochSealed log can intervene.
+	var pending *types.Log
+	for _, l := range logs {
+		if len(l.Topics) == 0 {
+			continue
+		}
+		switch {
+		case l.Address == genesis.OutboxAddress() && l.Topics[0] == bridgeFeeCollected:
+			if !enabled || pending != nil || len(l.Topics) != 2 || len(l.Data) != 32 {
+				return errors.New("invalid bridge fee collection")
+			}
+			pending = l
+		case l.Address == genesis.OutboxAddress() && l.Topics[0] == bridge.MessageAppendedID:
+			amount, err := matchedBridgeFee(domain, pending, l)
+			if err != nil {
+				return err
+			}
+			flows.OperationsVault.BridgeFees.Add(&flows.OperationsVault.BridgeFees, amount)
+			pending = nil
+		case l.Address == genesis.RequestHubAddress() && l.Topics[0] == keyRevealFeeSubmitted:
+			if len(l.Topics) != 4 || len(l.Data) != 64 {
+				return errors.New("invalid key reveal fee submission log")
+			}
+			flows.OperationsVault.KeyRevealFees.Add(&flows.OperationsVault.KeyRevealFees, new(big.Int).SetBytes(l.Data[:32]))
+		case l.Address == treasury && l.Topics[0] == treasuryWithdrawal:
+			if err := recordWithdrawal(&flows.Treasury, l, 2); err != nil {
+				return err
+			}
+		case l.Address == vault && l.Topics[0] == operationsWithdrawal:
+			if err := recordWithdrawal(&flows.OperationsVault, l, 3); err != nil {
+				return err
+			}
+		case l.Address == treasury && l.Topics[0] == rewardDeposit:
+			amount := new(big.Int).SetBytes(l.Data)
+			flows.Treasury.RewardDeposits.Add(&flows.Treasury.RewardDeposits, amount.Mul(amount, big.NewInt(params.GWei)))
+		}
+	}
+	if pending != nil {
+		return errors.New("bridge fee without append")
+	}
+	return nil
+}
+
+func matchedBridgeFee(domain bridge.SourceDomain, payment, appended *types.Log) (*big.Int, error) {
+	if payment == nil {
+		return nil, errors.New("missing matching bridge fee")
+	}
+	env, ids, _, err := bridge.DecodeAppendLog(domain, appended.Topics, appended.Data)
+	if err != nil {
+		return nil, err
+	}
+	if ids.MessageID != payment.Topics[1] || env.SourceFee.AmountWei.Cmp(new(big.Int).SetBytes(payment.Data)) != 0 {
+		return nil, errors.New("bridge fee differs from appended envelope")
+	}
+	return env.SourceFee.AmountWei, nil
+}
+
+func recordWithdrawal(flow *execution.VaultFlow, log *types.Log, topics int) error {
+	if len(log.Data) != common.HashLength || len(log.Topics) != topics {
+		return errors.New("invalid vault withdrawal")
+	}
+	flow.Withdrawals.Add(&flow.Withdrawals, new(big.Int).SetBytes(log.Data))
 	return nil
 }

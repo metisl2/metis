@@ -155,6 +155,52 @@ async function assertCallerApprovals(client, name, token, caller) {
   );
   assert.ok(await client.getCode({ address: caller, blockNumber: approvals[0].blockNumber }));
 }
+// These fresh runs have no other operating revenue or external transfers.
+async function auditOperations(messages, withdrawals) {
+  const fixed = BigInt(m.GenericBridge.FixedFeeWei);
+  const logs = (eventName) =>
+    l2.getContractEvents({
+      address: a.L2Outbox,
+      abi: abi("L2Outbox"),
+      eventName,
+      fromBlock: 0n,
+      strict: true,
+    });
+  const appends = await logs("MessageAppended");
+  const fees = await logs("BridgeFeeCollected");
+  assert.equal(appends.length, messages);
+  assert.equal(fees.length, messages);
+  const byBlock = new Map();
+  for (const [index, log] of appends.entries()) {
+    const msg = parseWalletMessage(log.args.envelope);
+    const fee = fees[index];
+    assert.equal(fee.transactionHash, log.transactionHash);
+    assert.equal(fee.args.messageId, log.args.messageID);
+    assert.equal(msg.messageID, fee.args.messageId);
+    assert.equal(msg.fee.amountWei, fixed);
+    assert.equal(fee.args.amountWei, fixed);
+    byBlock.set(log.blockHash, (byBlock.get(log.blockHash) ?? 0n) + fixed);
+  }
+  let total = 0n;
+  let spent = 0n;
+  const end = await l2.getBlockNumber();
+  for (let height = 1n; height <= end; height++) {
+    const { BlockHash, Flows } = await l2.request({
+      method: "metis_getFeeVaults",
+      params: [toHex(height)],
+    });
+    const flow = Flows.OperationsVault;
+    assert.equal(BigInt(flow.Opening), total);
+    assert.equal(BigInt(flow.BridgeFees), byBlock.get(BlockHash) ?? 0n);
+    assert.equal(BigInt(flow.ExternalIn), 0n);
+    spent += BigInt(flow.Withdrawals);
+    total += BigInt(flow.DAFeeWei) + BigInt(flow.BridgeFees) - BigInt(flow.Withdrawals);
+    assert.equal(BigInt(flow.Closing), total);
+  }
+  assert.equal(spent, BigInt(withdrawals) * fixed);
+  assert.equal(await l2.getBalance({ address: a.L2OperationsVault }), total);
+}
+if (action === "asset-release") await auditOperations(2, 0);
 if (action.startsWith("asset-")) {
   const asset = process.env.METIS_BRIDGE_ASSET;
   if (action === "asset-prepare-l1" && (asset === "eth" || asset === "metis")) {
@@ -344,16 +390,16 @@ if (action.startsWith("asset-")) {
   );
   assert.equal(claim.from.toLowerCase(), m.FeeLedgerOwner.toLowerCase());
   await sign(8, claim.to, claim.data);
-  assert.equal(
-    await l2.getBalance({ address: a.L2BridgeFeeVault }),
-    BigInt(m.GenericBridge.FixedFeeWei),
-  );
+  await auditOperations(1, 0);
   assert.equal(await l2.getBalance({ address: vaultRecipient }), 0n);
-  await sign(3, m.DAOwner, "0x", 80000000000000000n);
+  await sign(3, m.OperationsVaultOwner, "0x", 80000000000000000n);
   await sign(
     6,
-    a.L2BridgeFeeVault,
-    calldata("L2BridgeFeeVault", "withdraw", [vaultRecipient, BigInt(m.GenericBridge.FixedFeeWei)]),
+    a.L2OperationsVault,
+    calldata("L2OperationsVault", "withdraw", [
+      vaultRecipient,
+      BigInt(m.GenericBridge.FixedFeeWei),
+    ]),
   );
 } else if (action === "extend-outbox") {
   const data = calldata("DevelopmentERC20", "approve", [m.LiquidRecipient, 2n]);
@@ -379,10 +425,7 @@ if (action.startsWith("asset-")) {
     first.sourceSender,
   ]);
   await assertCallerApprovals(l1, "DevelopmentERC20", cfg.l1Token, caller);
-  assert.equal(
-    await l2.getBalance({ address: a.L2BridgeFeeVault }),
-    BigInt(m.GenericBridge.FixedFeeWei),
-  );
+  await auditOperations(2, 1);
 } else if (action === "audit") {
   const { fee, block, waiting, batch, multi } = load(file("l1-send.json"));
   assert.equal(
@@ -390,7 +433,7 @@ if (action.startsWith("asset-")) {
     BigInt(fee),
   );
   assert.equal(await read(l2, "L2FeeLedger", a.L2FeeLedger, "totalClaimedETHWei"), BigInt(fee));
-  assert.equal(await l2.getBalance({ address: a.L2BridgeFeeVault }), 0n);
+  await auditOperations(1, 1);
   assert.equal(
     await l2.getBalance({ address: vaultRecipient }),
     BigInt(m.GenericBridge.FixedFeeWei),

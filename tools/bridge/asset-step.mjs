@@ -381,7 +381,6 @@ export async function assetStep({
     const initialL1Recipient = await readL1Token(l1Recipient),
       initialL1Refund = await readL1Token(l1Refund);
     const initialL2Refund = await readL2Token(l2Refund);
-    const initialFeeVault = await l2.getBalance({ address: a.L2BridgeFeeVault });
     const initialSupply = metis ? 0n : await read(l2, "BridgedERC20", token, "totalSupply");
     if (!eth)
       await sendL1("DevelopmentERC20", l1Token, "approve", [cfg.l1Escrow, delivered + pending]);
@@ -453,7 +452,6 @@ export async function assetStep({
       initialL1Recipient,
       initialL1Refund,
       initialL2Refund,
-      initialFeeVault,
       initialSupply,
     });
   } else if (action === "asset-burn") {
@@ -760,10 +758,6 @@ export async function assetStep({
         await read(l2, "BridgedERC20", token, "totalSupply"),
         BigInt(base.initialSupply) + outstanding + (eth ? BigInt(earned) : 0n),
       );
-    assert.equal(
-      await l2.getBalance({ address: a.L2BridgeFeeVault }),
-      BigInt(base.initialFeeVault) + 2n * BigInt(m.GenericBridge.FixedFeeWei),
-    );
     const sealedRoots = [];
     assert.equal(m.GenericBridge.EpochCapacity, 1);
     for (const [src, dst, outbox, dispatcher, domain, instance, srcABI, dstABI] of [

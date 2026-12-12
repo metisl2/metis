@@ -24,7 +24,7 @@ var ErrInvalidTransactionPrefix = errors.New("invalid transaction prefix length"
 type IntervalPublic struct {
 	Profile, PreRoot                                                            common.Hash
 	ChainID, Number, Slot, Timestamp, GasLimit, BaseFee, ExcessBlobGas, DAPrice uint64
-	Coinbase, Treasury, DAVault                                                 common.Address
+	Coinbase, Treasury, OperationsVault                                         common.Address
 	Random, PostRoot                                                            common.Hash
 	Results                                                                     []TransactionResult
 	ExecutionGas, StateGas                                                      uint64
@@ -84,7 +84,7 @@ func TransactionPrefix(ctx context.Context, chain Chain, db *state.StateDB, pare
 		ChainID: chain.Config().ChainID.Uint64(), Number: header.Number.Uint64(), Slot: *header.SlotNumber,
 		Timestamp: header.Time, GasLimit: header.GasLimit, BaseFee: header.BaseFee.Uint64(),
 		ExcessBlobGas: *header.ExcessBlobGas, DAPrice: frozen.Price.Uint64(),
-		Coinbase: header.Coinbase, Treasury: frozen.Treasury, DAVault: frozen.DAVault,
+		Coinbase: header.Coinbase, Treasury: frozen.Treasury, OperationsVault: frozen.OperationsVault,
 		Random: header.MixDigest,
 	}}
 	if err := out.replayPrefix(ctx, candidate, userEVM, frozen.Fees, headers, missingBlockHash, txs, receipts); err != nil {
@@ -115,7 +115,7 @@ func (out *TransactionInterval) replayPrefix(ctx context.Context, candidate *Can
 		if err != nil {
 			return err
 		}
-		addresses := [4]common.Address{from, header.Coinbase, fees.Treasury, fees.DAVault}
+		addresses := [4]common.Address{from, header.Coinbase, fees.Treasury, fees.OperationsVault}
 		before := intervalBalances(fresh, addresses)
 
 		err = candidate.replayTransaction(ctx, evm, signer, tx, fees, pool, i, receipts[i], nil)

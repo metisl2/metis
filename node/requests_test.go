@@ -1931,7 +1931,7 @@ func TestReplayTransactionEnvelopes(t *testing.T) {
 	}
 	f.normal(f.tx(3, crypto.PubkeyToAddress(admin.PublicKey), 40000000, ""),
 		f.tx(4, f.n.frozen.Hub, 0, "setParameters", uint64(1), [5]uint64{1, 1, 1, 0, 0}))
-	vault := f.n.frozen.DAVault
+	vault := f.n.frozen.OperationsVault
 	before := new(uint256.Int).Set(f.el().GetBalance(vault))
 	f.normal(f.tx(3, addr, 1, ""))
 	if f.n.daPrice() != 0 || !before.Eq(f.el().GetBalance(vault)) {
