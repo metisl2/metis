@@ -53,7 +53,7 @@ func TestCandidateTransactions(t *testing.T) {
 		runtime = append(runtime, byte(op), byte(vm.PUSH1), byte(slot), byte(vm.SSTORE))
 	}
 	frozen := img.FrozenExecution()
-	for i, address := range []common.Address{frozen.Treasury, frozen.DAVault} {
+	for i, address := range []common.Address{frozen.Treasury, frozen.OperationsVault} {
 		runtime = append(runtime, byte(vm.PUSH20))
 		runtime = append(runtime, address[:]...)
 		runtime = append(runtime, byte(vm.BALANCE), byte(vm.PUSH1), byte(5+i), byte(vm.SSTORE))
@@ -136,7 +136,7 @@ func TestCandidateTransactions(t *testing.T) {
 	}
 	base := new(big.Int).Mul(new(big.Int).SetUint64(gas), h.BaseFee)
 	da := units * fees.Price.Uint64()
-	if c.State.GetBalance(fees.Treasury).ToBig().Cmp(base) != 0 || c.State.GetBalance(fees.DAVault).Uint64() != da || c.State.GetBalance(coinbase).Uint64() != gas*3 {
+	if c.State.GetBalance(fees.Treasury).ToBig().Cmp(base) != 0 || c.State.GetBalance(fees.OperationsVault).Uint64() != da || c.State.GetBalance(coinbase).Uint64() != gas*3 {
 		t.Fatal("fee settlement")
 	}
 	initial := db.GetBalance(sender).ToBig()

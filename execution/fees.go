@@ -52,7 +52,7 @@ func (n Chain) EstimateFees(ctx context.Context, parent, header *types.Header, f
 		return nil, core.ErrInsufficientFunds
 	}
 	db.SubBalance(from, charge, tracing.BalanceChangeTransfer)
-	db.AddBalance(frozen.DAVault, charge, tracing.BalanceChangeTransfer)
+	db.AddBalance(frozen.OperationsVault, charge, tracing.BalanceChangeTransfer)
 	gasPrice := EffectiveGasPrice(header.BaseFee, tx.GasFeeCap(), tx.GasTipCap())
 	if tx.Value().BitLen() > 256 || tx.GasFeeCap().BitLen() > 256 || tx.GasTipCap().BitLen() > 256 || tx.GasFeeCap().Cmp(header.BaseFee) < 0 || tx.GasFeeCap().Cmp(tx.GasTipCap()) < 0 {
 		return nil, errors.New("invalid execution fee cap")

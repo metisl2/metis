@@ -91,7 +91,7 @@ func TestKeyRevealFeeLifecycle(t *testing.T) {
 	}
 	view := f.replica.InstalledView()
 	flows, err := view.VaultFlows(f.replica.CurrentHeader())
-	if err != nil || flows.DAVault.KeyRevealFees.Sign() != 0 || flows.DAVault.Fees.Sign() == 0 {
+	if err != nil || flows.OperationsVault.KeyRevealFees.Sign() != 0 || flows.OperationsVault.DAFeeWei.Sign() == 0 {
 		t.Fatalf("vault gross fees: %+v, %v", flows, err)
 	}
 	receipts, _, err := view.ExecutionChain().BlockReceipts(f.replica.CurrentHeader())
@@ -166,9 +166,9 @@ func TestKeyRevealDAFeeBeforeAdmission(t *testing.T) {
 		t.Fatalf("unexpected receipts for the overpayment and exact payment: %v", err)
 	}
 	indexed, err := view.VaultFlows(header)
-	if err != nil || indexed.DAVault.KeyRevealFees.Cmp(charge) != 0 || indexed.DAVault.Fees.Sign() <= 0 ||
-		indexed.DAVault.ExternalIn.Sign() != 0 ||
-		new(big.Int).Sub(&indexed.DAVault.Closing, &indexed.DAVault.Opening).Cmp(new(big.Int).Add(charge, &indexed.DAVault.Fees)) != 0 {
+	if err != nil || indexed.OperationsVault.KeyRevealFees.Cmp(charge) != 0 || indexed.OperationsVault.DAFeeWei.Sign() <= 0 ||
+		indexed.OperationsVault.ExternalIn.Sign() != 0 ||
+		new(big.Int).Sub(&indexed.OperationsVault.Closing, &indexed.OperationsVault.Opening).Cmp(new(big.Int).Add(charge, &indexed.OperationsVault.DAFeeWei)) != 0 {
 		t.Fatalf("submission must credit the fixed charge and ordinary transaction DA fees: %+v, %v", indexed, err)
 	}
 	if err := f.replica.cl.Delete(storage.VaultFlowKey(header.Hash())); err != nil {
@@ -195,7 +195,7 @@ func TestKeyRevealDAFeeBeforeAdmission(t *testing.T) {
 		t.Fatalf("rejection must refund only the Tip: %+v, %v", fee, err)
 	}
 	flows, err := f.replica.InstalledView().VaultFlows(f.replica.CurrentHeader())
-	if err != nil || flows.DAVault.KeyRevealFees.Sign() != 0 {
+	if err != nil || flows.OperationsVault.KeyRevealFees.Sign() != 0 {
 		t.Fatalf("request consumption must leave fixed DA Fee inflow at zero: %+v, %v", flows, err)
 	}
 	f.recordKeyRevealAuthRoots()
@@ -256,7 +256,7 @@ func TestAllKeyRevealFeeRefunds(t *testing.T) {
 	}
 	flows, err := f.replica.InstalledView().VaultFlows(f.replica.CurrentHeader())
 	wantCharge := new(big.Int).Mul(charge, big.NewInt(protocol.MaxRequestPrefix))
-	if err != nil || flows.DAVault.KeyRevealFees.Cmp(wantCharge) != 0 {
+	if err != nil || flows.OperationsVault.KeyRevealFees.Cmp(wantCharge) != 0 {
 		t.Fatalf("beneficiary-only updates must pay the fixed DA Fee: %+v, %v", flows, err)
 	}
 	f.recordKeyRevealAuthRoots()
@@ -354,7 +354,7 @@ func TestKeyRevealEscrowCoinbase(t *testing.T) {
 	charge, tip := f.keyRevealCharge(), big.NewInt(99)
 	id := f.keyID(testkeys.PublicKey(operator))
 	f.normal(f.txWei(3, f.n.frozen.Hub, new(big.Int).Add(charge, tip), "setSequencerKey", uint64(1), id, f.seq.Address(), tip))
-	vault := f.n.frozen.DAVault
+	vault := f.n.frozen.OperationsVault
 	before := new(uint256.Int).Set(f.el().GetBalance(vault))
 	refs, sidecars := revealInputs(t, f.n.profile.Instance, []revealFixture{f.reveal(1, operator)})
 	f.block(consensus.Offer{Index: 2, Signer: f.other, KeyRevealWitnesses: sidecars, Input: protocol.Input{
@@ -673,7 +673,7 @@ func TestKeyRevealExpiry(t *testing.T) {
 	refs, sidecars := revealInputs(t, f.n.profile.Instance, []revealFixture{f.reveal(rotationSeq, rotationKey)})
 	f.clock += testClock(f.n.native.JailSeconds)
 	f.block(consensus.Offer{Index: 2, Signer: f.other, KeyRevealWitnesses: sidecars, Input: protocol.Input{
-		BidGwei: 1, Coinbase: f.n.frozen.DAVault, KeyReveals: refs, Transactions: [][]byte{
+		BidGwei: 1, Coinbase: f.n.frozen.OperationsVault, KeyReveals: refs, Transactions: [][]byte{
 			// Admit and automatically cancel the rotation in the same FIFO prefix.
 			f.txWei(3, hub, new(big.Int).Add(charge, big.NewInt(13)), "setSequencerKey", uint64(1), f.keyID(reveal.PublicKey), common.HexToAddress("0xbeef"), big.NewInt(13)),
 			f.tx(3, hub, 0, "request", protocol.Exit, uint64(1), common.Address{}, uint64(0)),
@@ -699,7 +699,7 @@ func TestKeyRevealExpiry(t *testing.T) {
 		t.Fatal(err)
 	}
 	rebuilt, err := f.replica.InstalledView().VaultFlows(h)
-	if err != nil || rebuilt.DAVault.KeyRevealFees.Cmp(charge) != 0 || rebuilt.DAVault.KeyRevealTips.Cmp(big.NewInt(rotationTip)) != 0 {
+	if err != nil || rebuilt.OperationsVault.KeyRevealFees.Cmp(charge) != 0 || rebuilt.OperationsVault.KeyRevealTips.Cmp(big.NewInt(rotationTip)) != 0 {
 		t.Fatalf("archive lost the same-block submission fee or reveal tip: %+v, %v", rebuilt, err)
 	}
 	view := f.replica.InstalledView()

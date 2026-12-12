@@ -87,7 +87,7 @@ func TestSourceUpdateFees(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return state.GetBalance(n.frozen.DAVault).Uint64()
+		return state.GetBalance(n.frozen.OperationsVault).Uint64()
 	}
 	cases := [...]struct {
 		parentAnchor uint64
@@ -207,7 +207,7 @@ func TestSourceUpdateFees(t *testing.T) {
 
 		view := signed.InstalledView()
 		trace, err := view.ReplayTransactions(t.Context(), block.Header(), new(uint64(1)), nil)
-		if err != nil || trace.GetBalance(signed.frozen.DAVault).Uint64() != before+check.fee {
+		if err != nil || trace.GetBalance(signed.frozen.OperationsVault).Uint64() != before+check.fee {
 			t.Fatalf("H%d historical execution used the wrong DA price: %v", height, err)
 		}
 	}

@@ -1533,7 +1533,7 @@ fn source_replay(sample: &str, fees: Option<&serde_json::Value>) -> Result<()> {
     let profile: serde_json::Value =
         serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
     let vault: alloy_primitives::Address =
-        serde_json::from_value(profile["SystemAddresses"]["L2DAFeeVault"].clone())?;
+        serde_json::from_value(profile["SystemAddresses"]["L2OperationsVault"].clone())?;
     for h in 1..=5 {
         let successor = fees.filter(|_| h == 5);
         let raw = match successor {
@@ -1596,7 +1596,7 @@ fn source_replay(sample: &str, fees: Option<&serde_json::Value>) -> Result<()> {
                 .collect::<Result<Vec<_>>>()?
                 .into_iter()
                 .find(|row| decode_exact::<alloy_primitives::Address>(row[0]).ok() == Some(vault))
-                .expect("DA Vault missing from authenticated BAL");
+                .expect("Operations Vault missing from authenticated BAL");
             let changes = rlp_list(row[3])?;
             let change = rlp_list(changes[0])?;
             assert_eq!(changes.len(), 1);

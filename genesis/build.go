@@ -358,7 +358,7 @@ func (i *Image) restoreNativeTree(tree *state.Tree) error {
 // FrozenExecution returns inputs authenticated by this Genesis for the initial L1 projection.
 func (i *Image) FrozenExecution() execution.NormalContext {
 	a := systemAddresses
-	fees := execution.Fees{Treasury: a.L2Treasury, DAVault: a.L2DAFeeVault, Price: uint256.NewInt(i.manifest.DA.Price(i.anchor.BaseFee, i.anchor.BlobFee))}
+	fees := execution.Fees{Treasury: a.L2Treasury, OperationsVault: a.L2OperationsVault, Price: uint256.NewInt(i.manifest.DA.Price(i.anchor.BaseFee, i.anchor.BlobFee))}
 	frozen := execution.NormalContext{ExecutionGenesis: i.Execution.Number, Forks: i.forks, Fees: fees, Hub: a.L2RequestHub, Escrow: a.L2DepositEscrow, EscrowCodeHash: development.DepositEscrowCodeHash, Origin: a.L1Origin, OriginStorageRoot: i.originStorageRoot}
 	if b := i.manifest.GenericBridge; b != nil {
 		frozen.Outbox = a.L2Outbox
@@ -758,6 +758,9 @@ func (i *Image) checkContracts(cfg *runtime.Config) error {
 	}
 	hubLayout := execution.HubLayoutAt(stage)
 	feeWord := common.LeftPadBytes(m.KeyRevealDAFeeWei.ToInt().Bytes(), 32)
+	if cfg.State.GetCodeHash(systemAddresses.L2OperationsVault) != development.OperationsVaultCodeHash {
+		return errors.New("unapproved operations vault runtime")
+	}
 	if cfg.State.GetCodeHash(systemAddresses.L2DepositEscrow) != development.DepositEscrowCodeHash {
 		return errors.New("unapproved deposit escrow runtime")
 	}
@@ -778,9 +781,9 @@ func (i *Image) checkContracts(cfg *runtime.Config) error {
 		{systemAddresses.L2RequestHub, keyRevealDAFeeMethod, nil, feeWord},
 		{systemAddresses.L2DepositEscrow, escrowLiabilityMethod, nil, number(0)},
 		{systemAddresses.L2Treasury, ownerMethod, nil, word(m.TreasuryOwner)},
-		{systemAddresses.L2DAFeeVault, availableBalanceMethod, nil, number(0)},
-		{systemAddresses.L2DARegistry, ownerMethod, nil, word(m.DAOwner)},
-		{systemAddresses.L2DARegistry, pendingOwnerMethod, nil, number(0)},
+		{systemAddresses.L2OperationsVault, availableBalanceMethod, nil, number(0)},
+		{systemAddresses.L2OperationsVault, ownerMethod, nil, word(m.OperationsVaultOwner)},
+		{systemAddresses.L2OperationsVault, pendingOwnerMethod, nil, number(0)},
 		{systemAddresses.L2FeeLedger, ownerMethod, nil, word(m.FeeLedgerOwner)},
 		{systemAddresses.L2FeeLedger, pendingOwnerMethod, nil, number(0)},
 		{systemAddresses.L2FeeLedger, totalEarnedETHWeiMethod, nil, number(0)},
@@ -821,7 +824,6 @@ func (i *Image) checkContracts(cfg *runtime.Config) error {
 			{a.L2Outbox, executionCheckpointMethod, nil, make([]byte, 96)},
 			{a.L2BridgeDispatcher, receivePreparedMethod, domain[:], number(0)},
 			{a.L2CallerFactory, dispatcherMethod, nil, word(a.L2BridgeDispatcher)},
-			{a.L2BridgeFeeVault, availableBalanceMethod, nil, number(0)},
 		}...)
 	}
 	for _, check := range checks {

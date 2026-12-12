@@ -57,7 +57,9 @@ receipt=$(cast send --json --rpc-url "$execution_rpc" --account "$owner_account"
 
 Use `cast call --block "$execution_height"` for a historical fee. If the Hub Owner updates the fee before inclusion, a transaction using the previous fee may revert. Read the current getter and sign again. `eth_estimateGas` uses the selected execution state. `metis_estimateTransactionFees` also estimates the ordinary transaction DA fee.
 
-Read the queued sequence and paid DA fee from the Hub’s `KeyRevealFeeSubmitted` log. The successful submission credits the Vault immediately. At the receipt block, `metis_getFeeVaults` reports this payment in `Flows.DAVault.KeyRevealFees` and ordinary transaction DA in `Flows.DAVault.Fees`. Once a NORMAL height consumes the request, check that the pending KeyID matches the generated value. Set `reveal_rpc` to a Full, Archive or Sequencer endpoint. Use the decimal sequence for the offline CLI and the hex quantity for JSON-RPC.
+Read the queued sequence and paid DA fee from the Hub’s `KeyRevealFeeSubmitted` log. The successful submission credits the Vault immediately. At the receipt block, `metis_getFeeVaults` reports this payment in `Flows.OperationsVault.KeyRevealFees` and ordinary transaction DA in `Flows.OperationsVault.DAFeeWei`. Once a NORMAL height consumes the request, check that the pending KeyID matches the generated value. Set `reveal_rpc` to a Full, Archive or Sequencer endpoint. Use the decimal sequence for the offline CLI and the hex quantity for JSON-RPC.
+
+At the selected block, check `OperationsVault`, `OperationsVaultBalanceWei`, `OperationsVaultOwner` and `OperationsVaultPendingOwner`. Use `Flows.OperationsVault.BridgeFees` for M→E payments. Match each Outbox `BridgeFeeCollected` to the corresponding `MessageAppended` in the same receipt. Check the balance equation in [§4.9](../design/protocol/accounting.md#49-da-and-me-operating-fund-withdrawals) using hexadecimal Wei quantities.
 
 ```sh
 fee_submitted_topic=$(cast keccak 'KeyRevealFeeSubmitted(uint64,address,address,uint256,uint256)')

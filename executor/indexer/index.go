@@ -11,7 +11,7 @@ import (
 	"sync"
 
 	"github.com/cockroachdb/pebble/v2"
-	"github.com/ethereum/go-ethereum/accounts/abi"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -218,15 +218,7 @@ func checkRecoveredFrontier(root bridge.RootIdentity, frontier *imt.Frontier) er
 	return nil
 }
 
-var eventID = crypto.Keccak256Hash([]byte("MessageAppended(bytes32,bytes32,uint64,bytes)"))
 var sealID = crypto.Keccak256Hash([]byte("EpochSealed(bytes32,uint64,bytes32,uint64)"))
-var eventData = func() abi.Arguments {
-	t, err := abi.NewType("bytes", "", nil)
-	if err != nil {
-		panic(err)
-	}
-	return abi.Arguments{{Type: t}}
-}()
 
 func (x *Index) apply(prev position, b *metisrpc.OutboxBlock, domain bridge.SourceDomain, capacity uint64, outbox, dispatcher common.Address) error {
 	if b.Head.H != prev.Head.H+1 || prev.Head.H == math.MaxUint64 {
@@ -362,7 +354,7 @@ func appendReceipts(batch *pebble.Batch, root *bridge.RootIdentity, frontier *im
 			switch log.Topics[0] {
 			case sealID:
 				err = t.seal(log)
-			case eventID:
+			case bridge.MessageAppendedID:
 				err = t.append(log)
 			}
 			if err != nil {
@@ -391,23 +383,11 @@ func (t *blockTree) seal(log *types.Log) error {
 
 func (t *blockTree) append(log *types.Log) error {
 	r := t.root
-	if len(log.Topics) != 4 || log.Topics[2] != r.SourceDomain || log.Topics[3] != common.BigToHash(new(big.Int).SetUint64(r.RootGlobalCount)) {
-		return errors.New("unexpected Outbox event domain or nonce")
-	}
-	v, err := eventData.Unpack(log.Data)
+	env, commit, raw, err := bridge.DecodeAppendLog(t.domain, log.Topics, log.Data)
 	if err != nil {
 		return err
 	}
-	canonical, err := eventData.Pack(v...)
-	if err != nil || !bytes.Equal(canonical, log.Data) {
-		return errors.New("noncanonical Outbox event")
-	}
-	raw := v[0].([]byte)
-	env, commit, err := bridge.DecodeAppended(t.domain, raw)
-	if err != nil {
-		return err
-	}
-	if env.SourceNonce != r.RootGlobalCount || commit.MessageID != log.Topics[1] || env.SourceNonce == math.MaxUint64 {
+	if env.SourceNonce != r.RootGlobalCount || env.SourceDomain != r.SourceDomain || env.SourceNonce == math.MaxUint64 {
 		return errors.New("outbox message identity mismatch")
 	}
 	if err = t.batch.Set(domainKey("tree/envelope/", r.SourceDomain, env.SourceNonce), raw, nil); err != nil {

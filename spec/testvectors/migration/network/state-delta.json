@@ -222,20 +222,7 @@
     "Target": {
       "Nonce": 1,
       "Balance": "0",
-      "CodeHash": "0x4a106ba547156f7c249fd32b131710b244ba27d9720246c99f4b2077fb7bc046",
-      "StorageRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"
-    }
-  },
-  {
-    "Address": "0x4200000000000000000000000000000000001105",
-    "Reason": "controlled genesis allocation",
-    "ApprovalRef": "controlled-fixture",
-    "Source": null,
-    "Baseline": null,
-    "Target": {
-      "Nonce": 1,
-      "Balance": "0",
-      "CodeHash": "0x2df551a4bb9199d4e62e1beaca706709c01b0a8b84faebd8a43e2d7b5d9f91d3",
+      "CodeHash": "0xdf4e3efd386224853304afb82d5a7a7a17cf49c57c90876634a5d7ef77471473",
       "StorageRoot": "0x9a04f9b4235d130a6569223979217bcaf4aa434f9531a26215db098c09c7a341"
     },
     "ChangedKeys": [
@@ -343,7 +330,7 @@
     "Target": {
       "Nonce": 1,
       "Balance": "0",
-      "CodeHash": "0xa8dc3be894f944502d4ecc63fef47b8cb48dfbd007d5f02f898ac9930f50a669",
+      "CodeHash": "0x8205f2a6c96921ed891dc9fdc1305b9a0fdb953944707e033015490a2c4760eb",
       "StorageRoot": "0x9ece03a481a8b961596cc08cb10100429ce28af457e5b6dc7f4ac7590ef29f40"
     },
     "ChangedKeys": [
@@ -528,19 +515,6 @@
         "Target": "0x000000000000000000000000f1f6619b38a98d6de0800f1defc0a6399eb6d30c"
       }
     ]
-  },
-  {
-    "Address": "0x4200000000000000000000000000000000002301",
-    "Reason": "controlled genesis allocation",
-    "ApprovalRef": "controlled-fixture",
-    "Source": null,
-    "Baseline": null,
-    "Target": {
-      "Nonce": 1,
-      "Balance": "0",
-      "CodeHash": "0xa18935e48faab7ca1d5dbcedf6af885765710d0c9ab8e8aba229d5f1bef34a99",
-      "StorageRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"
-    }
   },
   {
     "Address": "0x4e59b44847b379578588920ca78fbf26c0b4956c",

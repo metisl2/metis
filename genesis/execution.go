@@ -36,7 +36,7 @@ func disabledPredeploys(m Manifest) []common.Address {
 	if m.GenericBridge != nil {
 		return nil
 	}
-	return []common.Address{a.L2BridgeDispatcher, a.L2Outbox, a.L2NativeReserve, a.L2AssetAdapterRegistry, a.L2CallerFactory, a.L2BridgeFeeVault}
+	return []common.Address{a.L2BridgeDispatcher, a.L2Outbox, a.L2NativeReserve, a.L2AssetAdapterRegistry, a.L2CallerFactory}
 }
 
 func wei(gwei uint64) *big.Int {
@@ -70,8 +70,7 @@ func executionGenesis(m Manifest, o origin, artifacts string) (*core.Genesis, er
 		{hub, a.L2RequestHub, []any{m.HubOwner, m.Instance, m.KeyRevealDAFeeWei.ToInt()}},
 		{"L2DepositEscrow", a.L2DepositEscrow, nil},
 		{"L2Treasury", a.L2Treasury, []any{m.TreasuryOwner}},
-		{"L2DAFeeVault", a.L2DAFeeVault, nil},
-		{"L2DARegistry", a.L2DARegistry, []any{m.DAOwner}},
+		{"L2OperationsVault", a.L2OperationsVault, []any{m.OperationsVaultOwner}},
 		{"L2FeeLedger", a.L2FeeLedger, []any{m.FeeLedgerOwner}},
 	}
 	db, err := evmstate.New(types.EmptyRootHash, evmstate.NewDatabaseForTesting())
@@ -112,6 +111,9 @@ func executionGenesis(m Manifest, o origin, artifacts string) (*core.Genesis, er
 	}
 	if err := constructAlloc(env, artifacts, alloc, specs, precompiles); err != nil {
 		return nil, err
+	}
+	if crypto.Keccak256Hash(alloc[a.L2OperationsVault].Code) != development.OperationsVaultCodeHash {
+		return nil, errors.New("unapproved operations vault runtime")
 	}
 	escrow := alloc[a.L2DepositEscrow]
 	if crypto.Keccak256Hash(escrow.Code) != development.DepositEscrowCodeHash {
@@ -231,7 +233,7 @@ type compiledContract struct {
 // The solc source-unit identity binds artifacts to the fixed Solidity addresses.
 const addressSourcePath = "contracts/l2/system/SystemAddresses.sol"
 
-var addressSourceHash = common.HexToHash("0x75c6f2434ab837b9ab3da017299a7c9eac3725ab4ff171af6e7d55f615c63e5e")
+var addressSourceHash = common.HexToHash("0x110ba526d0ebb93badca94a0612da0ae523a82e476a37314342da1191876fad1")
 
 func readArtifact(data []byte, name string) (compiledContract, error) {
 	var artifact compiledContract
@@ -242,7 +244,7 @@ func readArtifact(data []byte, name string) (compiledContract, error) {
 	// These runtimes enforce or call a fixed system address. Older artifacts
 	// may have inlined that literal before the shared source existed.
 	switch name {
-	case "L1Origin", "L2RequestHub", "L2DepositEscrow", "L2Treasury", "L2DAFeeVault":
+	case "L1Origin", "L2RequestHub", "L2DepositEscrow", "L2Treasury":
 		if !imported {
 			return artifact, errors.New("missing address bindings in compiler metadata; rebuild contracts")
 		}

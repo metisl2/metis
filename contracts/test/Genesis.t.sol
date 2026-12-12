@@ -3,14 +3,13 @@ pragma solidity 0.8.39;
 
 import {Test} from "forge-std/Test.sol";
 import {L1Origin} from "../contracts/l2/origin/L1Origin.sol";
-import {SYSTEM_CALLER, L2_DA_REGISTRY} from "../contracts/l2/system/SystemAddresses.sol";
+import {SYSTEM_CALLER} from "../contracts/l2/system/SystemAddresses.sol";
 import {Unauthorized} from "../contracts/l2/system/SystemAccess.sol";
-import {L2DARegistry} from "../contracts/l2/roles/L2DARegistry.sol";
 import {L2FeeLedger} from "../contracts/l2/bridge/L2FeeLedger.sol";
 import {L2ETH} from "../contracts/l2/assets/L2ETH.sol";
-import {L2DAFeeVault} from "../contracts/l2/assets/L2DAFeeVault.sol";
+import {L2OperationsVault} from "../contracts/l2/assets/L2OperationsVault.sol";
 
-/// @dev Checks token metadata, L1 origin history and DA owner rotation against genesis assumptions.
+/// @dev Checks token metadata, L1 origin history and operations vault owner rotation against genesis assumptions.
 contract GenesisTest is Test {
     function testL2ETHMetadata() external {
         L2ETH token = new L2ETH();
@@ -48,21 +47,20 @@ contract GenesisTest is Test {
         vm.stopPrank();
     }
 
-    function testDAWithdrawalFollowsOwnerAcceptance() external {
-        address next = makeAddr("da owner");
+    function testOperationsWithdrawalFollowsOwnerAcceptance() external {
+        address next = makeAddr("vault owner");
         address feeOwner = makeAddr("fee ledger owner");
-        deployCodeTo("L2DARegistry.sol:L2DARegistry", abi.encode(address(this)), L2_DA_REGISTRY);
         L2FeeLedger ledger = new L2FeeLedger(feeOwner);
-        L2DAFeeVault vault = new L2DAFeeVault();
+        L2OperationsVault vault = new L2OperationsVault(address(this));
         vm.deal(address(vault), 2 ether);
-        L2DARegistry(L2_DA_REGISTRY).transferOwnership(next);
+        vault.transferOwnership(next);
         vm.prank(next);
         vm.expectRevert();
         vault.withdraw(payable(next), 1 ether);
         vault.withdraw(payable(next), 1 ether);
         assertEq(next.balance, 1 ether);
         vm.prank(next);
-        L2DARegistry(L2_DA_REGISTRY).acceptOwnership();
+        vault.acceptOwnership();
         vm.expectRevert();
         vault.withdraw(payable(next), 1 ether);
         vm.startPrank(feeOwner);

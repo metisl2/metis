@@ -20,11 +20,16 @@ import {StateProof} from "../../shared/proofs/StateProof.sol";
 import {AcceptedStorage} from "../../shared/proofs/AcceptedStorage.sol";
 import {AcceptedRecord} from "../../l1/SettlementRange.sol";
 import {L1Origin} from "../origin/L1Origin.sol";
-import {L1_ORIGIN, L2_BRIDGE_FEE_VAULT} from "../system/SystemAddresses.sol";
+import {L1_ORIGIN, L2_OPERATIONS_VAULT} from "../system/SystemAddresses.sol";
 
 /// @notice Metis source for messages sent to Ethereum, with native METIS service fees and an execution checkpoint for
 ///         settlement.
 contract L2Outbox is GenericOutbox, BusinessOwner {
+    /// @notice Native service fee paid for one appended source message.
+    /// @param messageId Identity committed by MessageAppended.
+    /// @param amountWei Amount received by the operations vault, including zero.
+    event BridgeFeeCollected(bytes32 indexed messageId, uint256 amountWei);
+
     AcceptedStorage.Route private settlement;
     HistoricalDeployment.Proxy private receiver;
     /// @notice Metis genesis execution height excluded from bootstrap evidence.
@@ -158,12 +163,15 @@ contract L2Outbox is GenericOutbox, BusinessOwner {
         return (0, 0, 0);
     }
 
-    /// @dev Pay the service fee into the independent L2 bridge fee vault.
-    function _collectFee(bytes32, uint256 fee) internal override {
+    /// @dev Pay the service fee into the operations vault.
+    function _collectFee(bytes32 messageId, uint256 fee) internal override {
         // The destination is a fixed system contract.
         // forge-lint: disable-next-line(arbitrary-send-eth)
-        (bool paid,) = L2_BRIDGE_FEE_VAULT.call{value: fee}("");
+        (bool paid,) = L2_OPERATIONS_VAULT.call{value: fee}("");
         require(paid, InvalidSend());
+        // The fixed vault receive function performs no external calls.
+        // forge-lint: disable-next-line(reentrancy-events)
+        emit BridgeFeeCollected(messageId, fee);
     }
 
     /// @notice Open the approved Ethereum Dispatcher proxy under an applied L1 origin.

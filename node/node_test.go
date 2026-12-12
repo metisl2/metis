@@ -622,7 +622,7 @@ func TestInterruptedCommit(t *testing.T) {
 				if stage == "published" {
 					if len(blockReceipts) != len(input.Transactions) || blockReceipts[0] == nil || blockReceipts[0].TransactionHash != txHash ||
 						txReceipt == nil || txReceipt.TransactionHash != txHash || txReceipt.BlockHash != hash ||
-						txReceipt.DAFee == nil || txReceipt.DAFee.ToInt().Sign() <= 0 || flows == nil || flowErr != nil || flows.DAVault.Fees.Sign() <= 0 {
+						txReceipt.DAFee == nil || txReceipt.DAFee.ToInt().Sign() <= 0 || flows == nil || flowErr != nil || flows.OperationsVault.DAFeeWei.Sign() <= 0 {
 						t.Fatalf("published fee history inaccessible: %v", flowErr)
 					}
 				} else if blockReceipts != nil || txReceipt != nil || flows != nil || flowErr == nil || flowErr.Error() != "unpublished execution block" {

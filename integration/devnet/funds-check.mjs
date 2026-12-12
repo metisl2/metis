@@ -1,4 +1,4 @@
-// Exercise DA authority and reconcile each execution block on a public Full node.
+// Exercise operations vault authority and reconcile each execution block on a public Full node.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
@@ -44,11 +44,7 @@ const stage = destination ? mkdtempSync(destination + ".tmp-") : root;
 const archive = join(stage, "history");
 const profile = JSON.parse(readFileSync("genesis/profile.json"));
 const manifest = JSON.parse(readFileSync("spec/genesis/manifest.json"));
-const {
-  L2DARegistry: registry,
-  L2DAFeeVault: vault,
-  L2FeeLedger: ledger,
-} = profile.SystemAddresses;
+const { L2OperationsVault: vault, L2FeeLedger: ledger } = profile.SystemAddresses;
 const abi = parseAbi([
   "function owner() view returns (address)",
   "function pendingOwner() view returns (address)",
@@ -59,7 +55,7 @@ const abi = parseAbi([
 const data = (functionName, ...args) => encodeFunctionData({ abi, functionName, args });
 const account = (id) => privateKeyToAccount(toHex(id, { size: 32 }));
 const [payer, old, nominee, feeOwner] = [3, 6, 7, 8].map(account);
-assert.equal(old.address, manifest.DAOwner);
+assert.equal(old.address, manifest.OperationsVaultOwner);
 assert.equal(feeOwner.address, manifest.FeeLedgerOwner);
 const recipient = "0x000000000000000000000000000000000000abcd";
 const daUnits = (input) => 128n + BigInt((input.length - 2) / 2);
@@ -159,11 +155,11 @@ async function run() {
   for (const who of [old, nominee, feeOwner])
     await send(payer, who.address, "0x", 5000000000000000n, 1);
   await send(payer, vault, "0x", 321n, 1);
-  const transfer = await send(old, registry, data("transferOwnership", nominee.address), 0n, 1);
+  const transfer = await send(old, vault, data("transferOwnership", nominee.address), 0n, 1);
   const withdraw = data("withdraw", recipient, 100n);
   await send(nominee, vault, withdraw, 0n, 0);
   await send(old, vault, withdraw, 0n, 1, 100n);
-  const accept = await send(nominee, registry, data("acceptOwnership"), 0n, 1);
+  const accept = await send(nominee, vault, data("acceptOwnership"), 0n, 1);
   await send(old, vault, withdraw, 0n, 0);
   const fullAmount = (await balance(vault, "latest")) + daUnits(withdraw) * livePrice;
   const emptied = await send(
@@ -182,10 +178,10 @@ async function run() {
   await send(nominee, ledger, data("acceptOwnership"), 0n, 0);
   const handedOver = await send(old, ledger, data("acceptOwnership"), 0n, 1);
   await send(feeOwner, ledger, nominate, 0n, 0);
-  assert.equal(await call(registry, data("owner"), transfer), old.address.toLowerCase());
-  assert.equal(await call(registry, data("pendingOwner"), transfer), nominee.address.toLowerCase());
-  assert.equal(await call(registry, data("owner"), accept), nominee.address.toLowerCase());
-  assert.equal(await call(registry, data("pendingOwner"), accept), zeroAddress);
+  assert.equal(await call(vault, data("owner"), transfer), old.address.toLowerCase());
+  assert.equal(await call(vault, data("pendingOwner"), transfer), nominee.address.toLowerCase());
+  assert.equal(await call(vault, data("owner"), accept), nominee.address.toLowerCase());
+  assert.equal(await call(vault, data("pendingOwner"), accept), zeroAddress);
   assert.equal(await call(ledger, data("owner"), nominated), feeOwner.address.toLowerCase());
   assert.equal(await call(ledger, data("pendingOwner"), nominated), old.address.toLowerCase());
   assert.equal(await call(ledger, data("owner"), handedOver), old.address.toLowerCase());
@@ -196,9 +192,9 @@ async function run() {
   ]) {
     const funds = await rpc("metis_getFeeVaults", ref);
     assert.equal(funds.BlockHash, ref.blockHash);
-    assert.equal(funds.Owner.toLowerCase(), owner.toLowerCase());
-    assert.equal(funds.PendingOwner.toLowerCase(), pendingOwner.toLowerCase());
-    assert.equal(BigInt(funds.DAVaultBalanceWei), await balance(vault, ref));
+    assert.equal(funds.OperationsVaultOwner.toLowerCase(), owner.toLowerCase());
+    assert.equal(funds.OperationsVaultPendingOwner.toLowerCase(), pendingOwner.toLowerCase());
+    assert.equal(BigInt(funds.OperationsVaultBalanceWei), await balance(vault, ref));
     assert.equal(
       BigInt(funds.TreasuryBalanceWei),
       await balance(profile.SystemAddresses.L2Treasury, ref),
@@ -243,7 +239,11 @@ async function run() {
         BigInt(r.effectiveGasPrice) * BigInt(r.gasUsed) + fee,
       );
       fees += fee;
-      const withdrawalLogs = r.logs.filter((l) => l.address.toLowerCase() === vault.toLowerCase());
+      const withdrawalLogs = r.logs.filter(
+        (l) =>
+          l.address.toLowerCase() === vault.toLowerCase() &&
+          l.topics[0] === keccak256(toHex("Withdrawal(address,address,uint256)")),
+      );
       if (row?.withdrawn) {
         paid += row.withdrawn;
         assert.equal(withdrawalLogs.length, 1);
@@ -270,11 +270,11 @@ async function run() {
     });
     assert.deepEqual(InstalledAt, b.Head);
     assert.ok(CommonHead.H >= InstalledAt.H);
-    assert.equal(BigInt(Flows.DAVault.Fees), fees);
-    assert.equal(BigInt(Flows.DAVault.Withdrawals), paid);
-    assert.equal(BigInt(Flows.DAVault.ExternalIn), external);
+    assert.equal(BigInt(Flows.OperationsVault.DAFeeWei), fees);
+    assert.equal(BigInt(Flows.OperationsVault.Withdrawals), paid);
+    assert.equal(BigInt(Flows.OperationsVault.ExternalIn), external);
     assert.equal(BigInt(Flows.Treasury.Fees), executionFees);
-    assert.equal(BigInt(Flows.DAVault.Closing), await balance(vault, block.number));
+    assert.equal(BigInt(Flows.OperationsVault.Closing), await balance(vault, block.number));
     writeFileSync(join(archive, h + ".receipts.json"), JSON.stringify(receipts));
   }
   assert.equal(consumed, expected.size);

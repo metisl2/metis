@@ -27,12 +27,12 @@ Inherits the levels of Protocol Invariant, Protocol Semantics, Implementation Ba
 | Immutable Deployment | Versioned Proof Verifier, Asset Adapter, Historical L1 CallerFactory, Dynamic GenericCaller, BridgedERC20, NativeTransfer; L2 Fixed Factory based on hard fork and retains historical derived capabilities |
 | Permissions | Independent Ownable two-stage ownership transition; renunciation is prohibited; applicable to local Pauser only for suspension; minimum direct caller authentication; no general writable address Registry |
 | Storage | For cross-chain authentication fields, explicitly define namespaces, slots, and versions; other internal states use a compatible Solidity layout; deployment and historical proof explanations are bound to the actual CodeHash. |
-| Core System | L1Origin Single-portion Ring History, RequestHub Unique Mapping FIFO, DepositEscrow Real Trust and Refund Mechanism, Treasury and Operational Vault Real Balances, Independent DA Registry and Fee Ledger |
+| Core System | L1Origin Single-portion Ring History, RequestHub Unique Mapping FIFO, DepositEscrow Real Trust and Refund Mechanism, Treasury and OperationsVault real balances, independent Fee Ledger |
 | L1 Settlement | The same physical contract preserves the official Publication minimum registration and continuous immutable acceptance; EIP-4844 KZG and complete aggregate Proof atomic acceptance; two independent authorization sets for operations |
 | Historical Certifications | EIP-4788 + Solidity bounded SSZ Proof checkpoint registration; separate Accepted Finality Guest/Verifier and persistent AcceptedID cache; proof routing written into core implementation code |
 | Bridge Data | Standard ABI Canonical Envelope; Independent Keccak domain; 32-level Epoch IMT, complete Envelope events, RootIdentity cache, strict Account/Storage MPT, continuous RangeProof (same algorithm with k=1), multi-Root/multi-Range ABI |
 | Business Execution | Public E→M and M→E execution; Single permanent Outcome; Actual 1:1 delivery of assets; Generic: Independent CREATE2 Caller, sufficient Gas, zero value, true CALL success status; Shared entry lock |
-| Costs and Lifecycle | Source rate snapshot, precise msg.value and expectedSourceDomain/expectedFeeVersion; E→M unified ledger ETH Wei Earn/Claim; M→E independent METIS Vault; bootstrap-first, target preparation; two-stage permanent decommissioning and true state proof refunds |
+| Costs and Lifecycle | Source rate snapshot, precise msg.value and expectedSourceDomain/expectedFeeVersion; E→M unified ledger ETH Wei Earn/Claim; M→E shared OperationsVault; bootstrap-first, target preparation; two-stage permanent decommissioning and true state proof refunds |
 | Old Asset Bridge Continuity | Only for legacy migration; the old bridge must be closed first and all fund transfers must be settled; real L1 assets are moved to Escrow; L2ETH is compatible with the old layout; the original L2StandardBridge is installed at the same location with the LegacyTokenController; the old representation indicates Token Code/Storage/address remain unchanged; a unified mapping and settlement of the new bridge are implemented without introducing the old message protocol. |
 | Acceptance | SC01–SC16; legacy: SC17; main specification T work package and G-A–G-G (legacy: G-H), in conjunction with V/DZ/EX/P2P; activation requires evidence from prototypes, real proofs, both chains’ states, and audits |
 
@@ -41,7 +41,7 @@ Inherits the levels of Protocol Invariant, Protocol Semantics, Implementation Ba
 | Authoritative | Actual Status | Contract Responsibilities and Boundaries |
 | --- | --- | --- |
 | CL Native Consensus SMT | Native Validator/Sequencer, Parent Native Configuration, Bond/Reward/Bid, Jail/Slash/Exit, Custody, MaturityHeap/FIFO, Unique L1Anchor, L2 Outbox checkpoint | Solidity only provides genuine native request sources, fund escrow, and general source projections; it does not replicate native qualifications/economic ledgers |
-| Metis EVM MPT | Actual Balance/Code/Storage, L1Origin, Registry, Hub, Escrow, Bridge Service/State/Refund, FeeLedger, Vault, Outbox | Only legitimate NORMAL conversions modify EL; full ZK covers all actually enabled services. |
+| Metis EVM MPT | Actual Balance/Code/Storage, L1Origin, Hub, Escrow, Bridge Service/State/Refund, FeeLedger, Vault, Outbox | Only legitimate NORMAL conversions modify EL; full ZK covers all actually enabled services. |
 | Ethereum History | Truly finalized Beacon/Execution history and historical contract storage | EIP-4788 and Authentication History/Accepted Proof; L2 services utilize the applied L1Origin |
 | L1Settlement | Official Publication, the only accepted cursor and immutable historical accepted state | Settlement does not attest to its own finality. Spending actual L1 assets requires independent authentication that the specific Accepted record has finalized. |
 | Source: Outbox | Actual locked capital/lock fees or destruction related to global nonce and Epoch IMT | Root authentication does not represent consumption, payment, or current mutable permissions |
@@ -75,11 +75,11 @@ flowchart TD
     F --> D1
     D1 --> ES
     D1 --> A1["L1 Adapter / Caller"]
-    H2 --> BV["L2BridgeFeeVault"]
-    DA["L2DARegistry"] --> BV
-    DA --> DV["L2DAFeeVault"]
+    H2 --> V["L2OperationsVault"]
+    HUB -->|"KeyReveal DA fee"| V
+    EL["Ordinary DA fee"] --> V
     HUB["L2RequestHub"] <-->|"request_data / sync"| CL
-    HUB -->|"lock principal or fee"| DE["L2DepositEscrow"]
+    HUB -->|"lock principal or Tip"| DE["L2DepositEscrow"]
     T["L2Treasury"] -->|"deposit"| HUB
 ```
 
@@ -90,7 +90,7 @@ The cross-chain connections in the diagram indicate authentication facts and Pro
 | Security Level | Physical Implementation Rules |
 | --- | --- |
 | P0: Protocol Consensus Trust Boundary | L1Origin, L2RequestHub, L1Settlement, HistoryRegistry, Accepted Finality, and Approved Verifier/Routing. Native Source, Request ordering, Official DA/Acceptance of Proof, and Root/Message Identity rules are activated only according to the checked protocol version. |
-| P1: Funds and Irreversible Consumption | Two Source Bridges, Dispatcher, Escrow/Reserve, Asset Registry/Adapter, Factory, L2ETH/FeeLedger, Applicable LegacyTokenController, DepositEscrow, Treasury, DA Registry, Two Vaults. Protect all funds and historical claims, paid amounts, identities, and final state |
+| P1: Funds and Irreversible Consumption | Two Source Bridges, Dispatcher, Escrow/Reserve, Asset Registry/Adapter, Factory, L2ETH/FeeLedger, Applicable LegacyTokenController, DepositEscrow, Treasury, L2OperationsVault. Protect all funds and historical claims, paid amounts, identities, and final state |
 | P2: General non-privileged operation | Auxiliary functions that do not hold funds or alter trust boundaries; ordinary parameter management is limited to defined business domains. When co-located with the core system, it follows the highest level of protection. |
 | P3: Immutable Auxiliary | NativeTransfer, historical GenericCaller, and other immutable/dynamic code; historical identities and derived capabilities can still be verified |
 
@@ -191,9 +191,9 @@ CL-only result: inherit parent L1Anchor and applied EL projection; no EL call/wr
 
 Complete comparison of project identities and versions, not just Number/Root. The new candidate Anchor will first show the actual NORMAL status; Executor does not use the unapplied CL Anchor in advance. There are no Ownable or general update entry points. Invalid candidates due to missing code, incorrect CodeHash, failed deterministic setter, or excessive system resources; invalid cases/local failures are classified according to native rules. Regular dApps perform self-verification of MPT, historical accounts/layouts, validity, and anti-replay mechanisms. SC02, SC11; T09/T10/T17F, V44/V52/V76, EX07.
 
-### 3.2 L2DARegistry (P1)
+### 3.2 Operations authority (P1)
 
-Independent `MetisOwnable2Step`, only `owner/pendingOwner`; Genesis is a valid non-zero DA Owner. Zero pending indicates no pending nominations. There is no DAEntityId, ActiveDA, working account, Bond, or historical private claims. The two operating Vaults can be queried directly by their current owner. The DA Owner does not transfer, update L1 DA/Prover authorizations, claim Fee Ledger service fees, nor grants Mint, rate management, or code modification rights. SC01/05, T03/T18D.
+The core vault inherits BusinessOwner. Genesis sets its nonzero OperationsVaultOwner and clears pendingOwner. Only the current owner can nominate, replace or cancel a successor. Acceptance transfers control of the entire balance. Renunciation is disabled. No other contract derives authority from this role.
 
 ### 3.3 L2FeeLedger Ownership (P1)
 
@@ -211,23 +211,13 @@ True `address(this).balance` is usable funds, and the balance ledger is not repl
 
 Both funding distribution entry points share re-entry protection, and arbitrary targets, call data, any CL credits, or usage from other pools are not allowed. Failure/rollback operations do not incur fees. Only when the RewardPool is injected with CL will native equity be formed; no additional financial management rights or refund rights are granted. SC04/05, T05/T09/T09D.
 
-### 3.5 L2DAFeeVault / L2BridgeFeeVault (P1)
+### 3.5 L2OperationsVault (P1)
 
-For the same abstract Vault implementation, there are independent physical addresses and actual balances. No independent Owner Storage exists; the entry point directly queries the fixed `L2DARegistry.owner()`, independently of Fee Ledger ownership. DAFeeVault belongs to the core DA, while BridgeFeeVault is enabled during the M→E process; no service is provided until it is activated. The DA fee is deducted directly into the pool, and the M→E service fee is transferred from the original transaction to the appropriate account. Both are isolated from the principal amount, FeeLedger, Treasury, and Consensus Custody.
+The core predeploy at `0x4200000000000000000000000000000000001103` accepts native METIS through `receive()`. Execution credits ordinary DA fees by balance update. RequestHub pays the fixed KeyReveal DA fee and Outbox pays each M→E service fee by value call. The contract keeps no category balances or claims.
 
-```text
-withdraw(recipient, amountWei):
-    enter independent vault guard
-    require feature enabled and applicable safety checks
-    daOwner = L2DARegistry.owner()
-    require msg.sender == daOwner
-    require 0 < amountWei <= actual balance
-    require recipient != zero and recipient != this
-    ordinary value CALL; require success
-    emit actual Withdrawal; exit guard
-```
+`availableBalance()` returns the actual account balance, including voluntary and forced transfers. The guarded `withdraw(recipient, amountWei)` requires the direct caller to be the current owner, a nonzero recipient other than the vault, and a positive amount within that balance. It transfers value with empty calldata and emits `Withdrawal(owner,recipient,amountWei)` on success. Payment failure or outer revert rolls back the withdrawal and event. A callback cannot reenter or change the authorization of the current payment.
 
-`availableBalance()` Returns the actual balance. Voluntary/forced transfers do not constitute additional income claims; the input captures the current Owner, recipient, and amount, and the callback process only affects the next independent entry point. Regular bridges are suspended without blocking withdrawals; already actually collected DA fees (including current legal transaction pre-withdrawals) can be used without waiting for L1 confirmation, and without going through Hub/Gwei FIFO/NativeTransfer. The current Owner can withdraw all balances, and must maintain budget continuity on their own; there are no private historical DA claims, automatic distribution, reimbursement, currency conversion, or recovery permissions based on actual Ethereum costs. SC05/14, T09D/T18D/T18, V28–V34/V40–V43/V75.
+Withdrawals work with no Outbox, with sending disabled or paused, and before L1 publication or settlement. Source sends retain their activation, pause, fee and principal checks. See protocol §4.9 for receipt accounting.
 <a id="sc-4"></a>
 ## 4. Native requests, fund custody, and system calls
 
@@ -252,7 +242,7 @@ The hard fork does not change the identity of the same Hub instance or the globa
 | `appointValidator(beneficiary, keyID, refund, tip)` | Hub Owner, Full Configuration Group | Queues a nonzero KeyID and beneficiary. A change of key requires two-stage activation. |
 | `setParameters(uint64 family, uint64[5] values)` | Hub Owner, atomic parameter set | Valid groups update the successor configuration in request order. The final accepted values apply at H+1. |
 | `authorizeSequencer(index, approved)` / `restoreSequencer(index)` | Hub Owner | Real entities and disciplinary conditions; Jail/Slash that cannot be released cannot be removed, and exit from revival is not possible |
-| `createSequencer(...)` | Hub consumes the caller’s one-time authorization and locks the Bond and Tip in Escrow and pays the DA Vault | Only after success will the CL permanent SequencerIndex be allocated; initial Permission = true |
+| `createSequencer(...)` | Hub consumes the caller’s one-time authorization and locks the Bond and Tip in Escrow and pays the OperationsVault | Only after success will the CL permanent SequencerIndex be allocated; initial Permission = true |
 | `deposit(TopUp, index, refund)` | Hub records the paying caller and consensus enqueue height H and locks the principal in Escrow | The parent state entity exists and is labeled `creationHeight < enqueuedHeight <= H`; it is not EXITING/EXITED; there are no personal investment claims from third parties |
 | `setSequencerKey(index, keyID, refund, tip)` / `configurePayout(index, recipient)` | Record the actual caller | Consumption H Freeze Owner, Temporary State Order, and Legal New Configuration |
 | `nominateOwner(entity, nominee)` / `acceptOwner(entity, nomination)` | Record the actual caller and the required nomination request number. | Parent state: Owner/pendingOwner and order restrictions; new nominations cannot be accepted by H, and old acceptances are rejected after cancellation/removal |
@@ -261,7 +251,7 @@ The hard fork does not change the identity of the same Hub instance or the globa
 | `deposit(FundRewards, 0, refund)` | Hub records the paying caller and locks the contribution in Escrow | After acceptance, it cannot be revoked, and no governance rights exist; no compensation for parent pool rewards is provided for this H recharge. |
 | `dequeue()` | onlySystem; Unique EndBlock Export | Full prefix and authentic canonical bytes; native inspected consumption |
 
-The payer calls the Hub with the actual value and fixed refund recipient. The Hub validates the business fields, records the actual caller and consensus enqueue height H, assigns the sequence and forwards the principal and any Tip to the fixed Escrow. KeyReveal submissions pay the fixed DA fee to the DA Vault. A failure to lock funds or pay the Vault reverts the request, sequence assignment and any creation authorization consumed by the call. The Hub reads H from the execution environment’s `SLOTNUM`.
+The payer calls the Hub with the actual value and fixed refund recipient. The Hub validates the business fields, records the actual caller and consensus enqueue height H, assigns the sequence and forwards the principal and any Tip to the fixed Escrow. KeyReveal submissions pay the fixed DA fee to the OperationsVault. A failure to lock funds or pay the Vault reverts the request, sequence assignment and any creation authorization consumed by the call. The Hub reads H from the execution environment’s `SLOTNUM`.
 
 Each request is bound to the identity of a network/stable Hub instance, the original enqueued RequestSchemaID (including historical entry semantics), a global sequence, opKind, the actual caller, the source enqueued H, and applicable business fields; `requestId` is deterministically derived from the domain, Hub identity, and sequence, without referencing any currently unknown BlockHash. Only typed business entries are provided; no `enqueue(bytes)`, reordering, or forced dequeueing operations are exposed. Enqueued events and sequence numbers can be recorded for verification, but they do not replace the actual queue. Requests with incorrect formats are rejected at the source call; requests with valid formats but insufficient CL conditions are marked as REJECTED, occupying slots and terminating without rolling back any submitted source transactions or fees. Valid management requests are authenticated by the Hub Owner at the time of actual enqueueing, and cannot be revoked retroactively by a new Owner at the time of consumption; for native role requests, the role and sequence status are temporarily frozen by the consuming H. Once the Owner accepts takeover, the previous Owner no longer authorizes subsequent self-management for the same H, and the new Owner can only authorize from the next H; historical earnings remain independent. Global consumed sequence numbers, historical authorizations, and standardized acceptance results are authoritative based on the native status/authorization history, and the Hub does not permanently maintain a mirror of ordinary management request results. SC03, T05/T06/T09/T03; V13/V35/V37–V39/V74.
 
@@ -311,7 +301,7 @@ The Hub address and sequence are concatenated at their native widths. Only the d
 
 The Hub accepts a nonzero native consensus `KeyID` in `appointValidator(address,bytes32,address,uint256)`, `setSequencerKey(uint64,bytes32,address,uint256)` and `createSequencer(address,address,bytes32,uint64,uint256)`. Rotation and appointment pay the exact DA fee plus Tip with the actual payer and a caller-supplied nonzero refund address. The Tip record fixes that address at enqueue. The exported Appointment recipient stays the reward beneficiary, and the exported Rotation recipient stays zero. Each exported request has 16 static ABI words. When a NORMAL exports the request within the bounded prefix, it advances the Hub frontier. An appointment retaining the current working Validator KeyID updates the beneficiary immediately. Requests for new bindings enter PendingKey. A creation deposit remains in escrow. The new public key and its proof travel off-chain to a Sequencer. A subsequent NORMAL includes them in the candidate and the execution header commits to their EIP-7685 family. [Two-stage key activation](../protocol/governance.md#two-stage-key-activation)
 
-The creation applicant sends the positive whole-Gwei Bond plus the current Hub KeyReveal DA fee and explicit Tip in Wei. The Hub Owner sets the fixed DA fee using `setKeyRevealDAFee(uint256)`. Rotation and appointment send the fee plus tip. Payment must be exact. The Hub pays the DA fee directly to the DA Vault and emits `KeyRevealFeeSubmitted` with sequence, payer, refund address, DA fee and Tip after funding succeeds. The Escrow stores each Tip and fixed refund address independently of the Bond and tracks outstanding Wei liability. Third parties may add a positive Tip in PendingAdmission or PendingReveal. The original fixed refund address receives any refund of sponsored Tips. Admit advances the Tip state. The system resolver returns the actual Tip payout for Settle and zero for every other action. Reject and RefundTip record the refundable Tip. Any caller may claim it for the fixed recipient. An unsuccessful transfer restores the claim. [ABI and storage layout](../../../spec/state/key-reveal.json)
+The creation applicant sends the positive whole-Gwei Bond plus the current Hub KeyReveal DA fee and explicit Tip in Wei. The Hub Owner sets the fixed DA fee using `setKeyRevealDAFee(uint256)`. Rotation and appointment send the fee plus tip. Payment must be exact. The Hub pays the DA fee directly to the OperationsVault and emits `KeyRevealFeeSubmitted` with sequence, payer, refund address, DA fee and Tip after funding succeeds. The Escrow stores each Tip and fixed refund address independently of the Bond and tracks outstanding Wei liability. Third parties may add a positive Tip in PendingAdmission or PendingReveal. The original fixed refund address receives any refund of sponsored Tips. Admit advances the Tip state. The system resolver returns the actual Tip payout for Settle and zero for every other action. Reject and RefundTip record the refundable Tip. Any caller may claim it for the fixed recipient. An unsuccessful transfer restores the claim. [ABI and storage layout](../../../spec/state/key-reveal.json)
 
 
 ### 4.3 Native Withdrawal and Revenue Payment Boundaries
@@ -346,4 +336,4 @@ actual EndBlock request_data == committed EIP-7685 request_data
                              == actual CL consumed bytes
 ```
 
-Treasury fines and BaseFee, DA withholding, CL principal deductions, standard EIP-4895 uses the actual native state transition without being encapsulated into Solidity deposit/mint. DA Fee is independently deducted into DAFeeVault based on the native configuration of the parent L1Anchor and the current H. For legal transactions, REVERT/OOG still incur standard execution fees and DA; for non-trading system operations, illegal or unselected candidates do not incur deductions. There is no DA signature fee cap, and DA is waived during L1 releases due to bridge calldata. The consensus-specific blocks do not call the above system entries or modify EL. Errors/overlimit outputs, misordering, mismatched real deductions, duplicate consumption, missing required code or deterministic system failures reject candidates; local missing credentials/IO/resource failures cannot be automatically attributed. SC02–05/16, T04/T09/T09D/T15, V03/V30/V33–V39/V52/V75.
+Treasury fines and BaseFee, DA withholding, CL principal deductions, standard EIP-4895 uses the actual native state transition without being encapsulated into Solidity deposit/mint. DA Fee is independently deducted into OperationsVault based on the native configuration of the parent L1Anchor and the current H. For legal transactions, REVERT/OOG still incur standard execution fees and DA; for non-trading system operations, illegal or unselected candidates do not incur deductions. There is no DA signature fee cap, and DA is waived during L1 releases due to bridge calldata. The consensus-specific blocks do not call the above system entries or modify EL. Errors/overlimit outputs, misordering, mismatched real deductions, duplicate consumption, missing required code or deterministic system failures reject candidates; local missing credentials/IO/resource failures cannot be automatically attributed. SC02–05/16, T04/T09/T09D/T15, V03/V30/V33–V39/V52/V75.

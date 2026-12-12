@@ -23,7 +23,7 @@ impl Authority {
         let address = |name: &str| bytes(&manifest[name]).try_into().unwrap();
         Self {
             role_call: 0,
-            old: address("DAOwner"),
+            old: address("OperationsVaultOwner"),
             nominee: alloy_primitives::address!("d41c057fd1c78805aac12b0a94a405c0461a6fbb")
                 .into_array(),
             fee_owner: address("FeeLedgerOwner"),
@@ -36,10 +36,9 @@ impl Authority {
         let addresses = &profile["SystemAddresses"];
         let tx = rlp_list(&raw[1..]);
         let to = rlp_bytes(tx[5]);
-        let registry = bytes(&addresses["L2DARegistry"]);
-        let vault_address = bytes(&addresses["L2DAFeeVault"]);
+        let vault_address = bytes(&addresses["L2OperationsVault"]);
         let ledger = bytes(&addresses["L2FeeLedger"]);
-        if to != registry && to != vault_address && to != ledger {
+        if to != vault_address && to != ledger {
             return;
         }
         assert_eq!(raw[0], 2);
@@ -89,14 +88,19 @@ impl Authority {
         let nominate = transferOwnershipCall { successor: old };
         let (contract, caller, calldata, expected_status) = match self.role_call {
             0 => (
-                &registry,
+                &vault_address,
                 old,
                 transferOwnershipCall { successor: nominee }.abi_encode(),
                 1,
             ),
             1 => (&vault_address, nominee, withdraw.abi_encode(), 0),
             2 => (&vault_address, old, withdraw.abi_encode(), 1),
-            3 => (&registry, nominee, acceptOwnershipCall {}.abi_encode(), 1),
+            3 => (
+                &vault_address,
+                nominee,
+                acceptOwnershipCall {}.abi_encode(),
+                1,
+            ),
             4 => (&vault_address, old, withdraw.abi_encode(), 0),
             5 => (&vault_address, nominee, withdraw.abi_encode(), 1),
             6 => (&ledger, nominee, nominate.abi_encode(), 0),
@@ -117,6 +121,20 @@ impl Authority {
             .into_iter()
             .map(rlp_list)
             .filter(|log| rlp_bytes(log[0]) == vault_address);
+        if matches!(self.role_call, 1 | 4) {
+            let event = vault_events.next().expect("ownership event");
+            let signature = if self.role_call == 1 {
+                "OwnershipTransferStarted(address,address)"
+            } else {
+                "OwnershipTransferred(address,address)"
+            };
+            let topics = rlp_list(event[1]);
+            assert_eq!(rlp_bytes(topics[0]), keccak256(signature.as_bytes()).0);
+            assert_eq!(rlp_bytes(topics[1]), old.abi_encode());
+            assert_eq!(rlp_bytes(topics[2]), nominee.abi_encode());
+            assert!(vault_events.next().is_none());
+            return;
+        }
         if to != vault_address || status == 0 {
             assert!(vault_events.next().is_none());
             return;

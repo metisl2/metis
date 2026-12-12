@@ -37,7 +37,7 @@ const manifest = json("spec/genesis/manifest.json");
 const {
   L2RequestHub: hub,
   L2DepositEscrow: escrow,
-  L2DAFeeVault: daVault,
+  L2OperationsVault: operationsVault,
 } = json("genesis/profile.json").SystemAddresses;
 const owner = privateKeyToAccount(toHex(3, { size: 32 }));
 const newKey = toHex(9, { size: 32 });
@@ -274,19 +274,19 @@ try {
     return BigInt(balances[1]) - BigInt(balances[0]);
   };
   assert.equal(await delta(escrow), -tipWei);
-  assert.equal(await delta(daVault), 0n);
+  assert.equal(await delta(operationsVault), 0n);
   assert.equal(await delta(revealBlock.miner), tipWei);
   const { Flows } = await rpc("full", "metis_getFeeVaults", {
     blockHash: revealBlock.hash,
     requireCanonical: true,
   });
-  assert.equal(BigInt(Flows.DAVault.KeyRevealFees), 0n);
+  assert.equal(BigInt(Flows.OperationsVault.KeyRevealFees), 0n);
   const submissionFlows = await rpc("full", "metis_getFeeVaults", {
     blockHash: receipt.blockHash,
     requireCanonical: true,
   });
-  assert.equal(BigInt(submissionFlows.Flows.DAVault.KeyRevealFees), daFeeWei);
-  assert.ok(BigInt(submissionFlows.Flows.DAVault.Fees) > 0n);
+  assert.equal(BigInt(submissionFlows.Flows.OperationsVault.KeyRevealFees), daFeeWei);
+  assert.ok(BigInt(submissionFlows.Flows.OperationsVault.DAFeeWei) > 0n);
   const submissionHeight = submissionFlows.InstalledAt.H;
   const queued = await rpc("full", "metis_getKeyRevealFee", sequence, toHex(submissionHeight));
   assert.equal(queued.status, "0x1");
@@ -295,9 +295,9 @@ try {
   const admissionFlows = await rpc("full", "metis_getFeeVaults", {
     blockNumber: toHex(admission.Head.E),
   });
-  assert.equal(BigInt(admissionFlows.Flows.DAVault.KeyRevealFees), 0n);
-  assert.equal(BigInt(admissionFlows.Flows.DAVault.Fees), 0n);
-  assert.equal(BigInt(Flows.DAVault.Fees), 0n);
+  assert.equal(BigInt(admissionFlows.Flows.OperationsVault.KeyRevealFees), 0n);
+  assert.equal(BigInt(admissionFlows.Flows.OperationsVault.DAFeeWei), 0n);
+  assert.equal(BigInt(Flows.OperationsVault.DAFeeWei), 0n);
   const signed = await rpc("full", "metis_getSignedRecord", toHex(revealHeight));
   assert.ok(
     signed.includes(envelope.toString("hex")),

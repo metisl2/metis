@@ -70,7 +70,7 @@ type Manifest struct {
 	HubOwner               common.Address
 	KeyRevealDAFeeWei      *hexutil.Big
 	TreasuryOwner          common.Address
-	DAOwner                common.Address
+	OperationsVaultOwner   common.Address
 	FeeLedgerOwner         common.Address
 	Economics              economics
 	DA                     protocol.DAParameters
@@ -121,10 +121,11 @@ var codec = dynssz.NewDynSsz(nil)
 //go:embed profile.json
 var profileBytes []byte
 var development struct {
-	ExecutionConfig       executionConfig
-	HubCodeHashes         [3]common.Hash
-	DepositEscrowCodeHash common.Hash
-	SystemAddresses       json.RawMessage // Fixed protocol addresses are also published for Rust and JavaScript.
+	ExecutionConfig         executionConfig
+	HubCodeHashes           [3]common.Hash
+	DepositEscrowCodeHash   common.Hash
+	OperationsVaultCodeHash common.Hash
+	SystemAddresses         json.RawMessage // Fixed protocol addresses are also published for Rust and JavaScript.
 
 	ProtocolProfileID, ExecutionProfileID, AuthenticationVersion, BlockIDDomain common.Hash
 	ExecutionGasLimit, OriginCapacity                                           uint64
@@ -310,7 +311,7 @@ func (m Manifest) validateNativeGenesis() (*big.Int, error) {
 	if m.Instance == zero || m.ChainID == 0 {
 		return nil, errors.New("missing network identity")
 	}
-	if slices.Contains([]common.Address{m.Validator.Beneficiary, m.HubOwner, m.TreasuryOwner, m.DAOwner, m.FeeLedgerOwner}, common.Address{}) || m.Migration == nil && m.LiquidRecipient == (common.Address{}) {
+	if slices.Contains([]common.Address{m.Validator.Beneficiary, m.HubOwner, m.TreasuryOwner, m.OperationsVaultOwner, m.FeeLedgerOwner}, common.Address{}) || m.Migration == nil && m.LiquidRecipient == (common.Address{}) {
 		return nil, errors.New("missing genesis role")
 	}
 	totalBond, err := m.validateMembers()

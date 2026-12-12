@@ -36,7 +36,7 @@ func TestSeededKeyRevealDifferential(t *testing.T) {
 	const seed = 0x4d45544953
 	rng := rand.New(rand.NewPCG(seed, 0))
 	f := newRequestHistory(t, testgenesis.Approved(t))
-	hub, escrow, vault := f.n.frozen.Hub, f.n.frozen.Escrow, f.n.frozen.DAVault
+	hub, escrow, vault := f.n.frozen.Hub, f.n.frozen.Escrow, f.n.frozen.OperationsVault
 	coinbase, refund := common.HexToAddress("0xb001"), common.HexToAddress("0xb002")
 	key := func(index byte) *ecdsa.PrivateKey {
 		t.Helper()

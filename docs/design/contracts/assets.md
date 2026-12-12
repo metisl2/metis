@@ -75,7 +75,7 @@ interface IAssetAdapter {
 | L1 ETH Lock / Service Fee | L1BridgeHub → L1BridgeEscrow With precise value, the true responsibilities are recorded separately based on the authenticated principal/ fees; service fees cannot be refunded as principal |
 | L2 BridgedERC20/L2ETH Burn | L2Outbox directly invokes the corresponding representation of the Token, `burnBridgeAsset(payer, amount)`; the Token checks the fixed Outbox, the current active context, and the actual allowance of the payer for Outbox, followed by an equal amount of Burn |
 | L2 LegacyStandardERC20 Burn | L2Outbox is the actual spender of `safeTransferFrom(payer, Outbox, amount)`; after real authorization acquisition → LegacyTokenController → the original Token `burn(Outbox, amount)`, verify the actual balance discrepancy and supply, see §21.5 |
-| L2 native METIS Lock | L2Outbox → L2NativeReserve with precise principal value; the fixed Hub/Outbox fees are diverted to BridgeFeeVault and are not managed by the Adapter |
+| L2 native METIS Lock | L2Outbox → L2NativeReserve with precise principal value; the fixed L2Outbox fee goes to OperationsVault and are not managed by the Adapter |
 | E→M BridgedERC20/L2ETH Mint | L2BridgeDispatcher directly calls the history representation Token: `mintBridgeAsset`; Token only accepts a fixed Dispatcher and an authenticated current delivery responsibility, and does not accept an Adapter |
 | E→M LegacyStandardERC20 Mint | L2BridgeDispatcher → LegacyTokenController → Original Token `mint(recipient, amount)` ;Verify the historical mapping, actual assets, and current delivery responsibilities, and confirm the accurate amount for Minting |
 | E→M native METIS Release | L2BridgeDispatcher → L2NativeReserve → NativeTransfer; Reserve ensures a fixed Dispatcher and activity delivery context |
@@ -94,7 +94,7 @@ Independent protected Transparent Proxy manages actual L1 ETH, standard ERC20, M
 
 ### 12.4 L2NativeReserve (P1)
 
-Independent fixed Predeploy, Genesis installation of legitimate and legal METIS support balance and protected disabled initial state; Release/Lock activation requires METIS access control, and no fabricated balance is allowed. E→M real native Release, M→E actual native Lock, and original fund refunds are directly locked by fixed L2Outbox or directly released/refunded by fixed L2BridgeDispatcher (§12.2); no use of ordinary EIP-4895, any StateDB.SubBalance, or native Mint bypass. Insufficient balance is due to security blocking, unspent, not Earn/automatic refund. Only use the real balance of this Reserve, without using Consensus Bond/RewardPool, Treasury, DA, or BridgeFeeVault. No general withdrawal, Owner fund replenishment, or administrator asset transfer; external legitimate support funds must not create fabricated supply or new rights, and must be reconciled according to §18.
+Independent fixed Predeploy, Genesis installation of legitimate and legal METIS support balance and protected disabled initial state; Release/Lock activation requires METIS access control, and no fabricated balance is allowed. E→M real native Release, M→E actual native Lock, and original fund refunds are directly locked by fixed L2Outbox or directly released/refunded by fixed L2BridgeDispatcher (§12.2); no use of ordinary EIP-4895, any StateDB.SubBalance, or native Mint bypass. Insufficient balance is due to security blocking, unspent, not Earn/automatic refund. Only use the real balance of this Reserve, without using Consensus Bond/RewardPool, Treasury or OperationsVault. No general withdrawal, Owner fund replenishment, or administrator asset transfer; external legitimate support funds must not create fabricated supply or new rights, and must be reconciled according to §18.
 
 ### 12.5 NativeTransfer (P3)
 
@@ -216,7 +216,7 @@ The sending entry provides `expectedSourceDomain` and `expectedFeeVersion`, whic
 | L2 native METIS Asset | METIS Principal Amount + METIS Service Fee |
 | L2 ERC20/L2ETH Asset or Generic | METIS Service Fees |
 
-E→M: The actual full fee enters the protected ETH-backed funds in L1BridgeEscrow; M→E: The actual fixed fee enters the separate L2BridgeFeeVault. Asset locking/destruction, fee collection, and Append are atomic operations—on failure, the service fee and principal conversion are reversed. Regular transaction execution fees (with separate DA for Metis) follow the actual rules. Historical fees are not repriced based on future rates, exchange rates, actual Gas costs, batch processing, decommissioning, or refunds. V1 does not include automatic payment, cross-chain reimbursement, refunds, Paymaster, or additional operational fee contracts. SC09/14, V21/V28–V34/V75, EX14/16.
+E→M: The actual full fee enters the protected ETH-backed funds in L1BridgeEscrow; M→E: The actual fixed fee enters the L2OperationsVault. Asset locking/destruction, fee collection, and Append are atomic operations—on failure, the service fee and principal conversion are reversed. Regular transaction execution fees (with separate DA for Metis) follow the actual rules. Historical fees are not repriced based on future rates, exchange rates, actual Gas costs, batch processing, decommissioning, or refunds. V1 does not include automatic payment, cross-chain reimbursement, refunds, Paymaster, or additional operational fee contracts. SC09/14, V21/V28–V34/V75, EX14/16.
 
 ### 15.2 L2FeeLedger (P1)
 
@@ -251,7 +251,7 @@ claimETH(recipient, amountWei):
 
 ### 15.3 M→E Operating Funds and Independent Costs
 
-L2BridgeFeeVault is managed by T18, and L2DAFeeVault is managed by T18D. Both are withdrawals based on the current real balance of the DA Owner as defined in §3.5; the two pools are independent. The M→E source service fee is attributed to the operation pool at the time of actual sending, without waiting for target execution, acceptance, or finality. The public L1 executor pays ETH Gas out of their own pocket, without receiving any protocol share or reimbursement. The E→M transaction sender pays Metis execution and DA fees; the working key only executes tasks and does not hold the Fee Ledger Owner or governance keys; DA publishing, proving, HistoryRegistry, and optional submission are all independent from each other in terms of accounts/budgets. The DA price is calculated by the parent L1Anchor and the native parameters of CL; the actual proving/Executor costs do not automatically go into DA billing; the native governance can only legally request configuration modifications through the Hub (main specification §3.7–3.11).
+T18 and T18D share L2OperationsVault (§3.5). Only the fixed service fee goes to this vault. The asset principal follows its mapping’s Lock or Burn rules. Each successful append has one matching BridgeFeeCollected event, including zero fees. The vault owner gains no rights over principal or ETH claims.
 <a id="sc-16"></a>
 ## 16. Bootstrap, Lifecycle, and Pause
 

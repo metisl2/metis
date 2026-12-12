@@ -58,8 +58,8 @@ func NormalHeader(config *params.ChainConfig, parent *types.Header, parentHeight
 }
 
 type Fees struct {
-	Treasury, DAVault common.Address
-	Price             *uint256.Int
+	Treasury, OperationsVault common.Address
+	Price                     *uint256.Int
 }
 
 // MeterDA counts fixed envelope units and variable bytes independently of fees and signature.
@@ -385,7 +385,7 @@ func (candidate *Candidate) applyTransaction(evm *vm.EVM, signer types.Signer, t
 		return nil, &TransactionError{index, errors.New("insufficient DA balance")}
 	}
 	db.SubBalance(msg.From, charge, tracing.BalanceChangeTransfer)
-	db.AddBalance(fees.DAVault, charge, tracing.BalanceChangeTransfer)
+	db.AddBalance(fees.OperationsVault, charge, tracing.BalanceChangeTransfer)
 	result, err := core.ApplyMessage(evm, msg, pool)
 	if err != nil {
 		return nil, &TransactionError{index, err}

@@ -88,12 +88,12 @@ func captureFeeHistory(t *testing.T, n *Node, header *types.Header) feeHistory {
 		t.Fatalf("E%d %s must charge a nonzero DA fee", height, hash)
 	}
 	flows := baseline.readVaultFlows(t, n, header)
-	if flows.DAVault.Fees.Cmp(&fees) != 0 {
-		t.Fatalf("E%d DA Vault fees %s, want %s", height, &flows.DAVault.Fees, &fees)
+	if flows.OperationsVault.DAFeeWei.Cmp(&fees) != 0 {
+		t.Fatalf("E%d Operations Vault fees %s, want %s", height, &flows.OperationsVault.DAFeeWei, &fees)
 	}
-	for _, flow := range []*execution.VaultFlow{&flows.Treasury, &flows.DAVault} {
+	for _, flow := range []*execution.VaultFlow{&flows.Treasury, &flows.OperationsVault} {
 		closing := new(big.Int).Set(&flow.Opening)
-		for _, in := range []*big.Int{&flow.Fees, &flow.Tips, &flow.Penalties, &flow.RolePayments, &flow.ExternalIn} {
+		for _, in := range []*big.Int{&flow.Fees, &flow.DAFeeWei, &flow.KeyRevealFees, &flow.BridgeFees, &flow.KeyRevealTips, &flow.Tips, &flow.Penalties, &flow.RolePayments, &flow.ExternalIn} {
 			closing.Add(closing, in)
 		}
 		closing.Sub(closing, &flow.Withdrawals).Sub(closing, &flow.RewardDeposits)

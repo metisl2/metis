@@ -18,7 +18,7 @@ This module is the sole migration contract between CL funds and the actual balan
 | --- | --- | --- |
 | ActiveBond, Unpaid PendingBond, RewardPool, SequencerReward, ValidatorBid, PendingTreasuryPenalty | CL SMT | Integer Gwei |
 | Native account, execution fees, Treasury, DepositEscrow, L2NativeReserve | EL Actual Balance | METIS Wei |
-| DA fee and M→E source service fee | Independent DAFeeVault, BridgeFeeVault Actual Balances | METIS Wei |
+| Ordinary DA, KeyReveal DA and M→E service fees | L2OperationsVault actual balance | METIS Wei |
 | E→M Source Service Fee Reserve | L1 Bridge ETH Escrow Revenue Share Allocation | ETH Wei |
 | E→M Executor Historical Returns, Specialized Mint | EL L2FeeLedger, L2ETH | ETH Wei / 18 decimals smallest unit |
 
@@ -106,7 +106,7 @@ flowchart TD
 
 The Hub records the actual applicant, assigns a unique sequence and forwards the positive whole-Gwei principal to DepositEscrow. Creation also locks its KeyReveal Tip under the same sequence in a separate record. If a lock or DA fee payment reverts, the source transaction restores the payment and queue state, including any consumed creation authorization. Pending deposits stay locked until resolution. A successful creation allocates the next permanent SequencerIndex. A top-up can be accepted only if its target was created before the top-up’s enqueue height and remains eligible under §5.2.1. Accepted third-party top-ups increase the entity’s bond without creating a separate claim for the payer. A rejected deposit becomes refundable to its recorded address.
 
-The Hub pays the fixed KeyReveal DA fee directly to the DA Vault on successful submission. The Tip starts in PendingAdmission as an Escrow liability. Admit changes it to PendingReveal. A legal included reveal pays the accumulated Tip to the current NORMAL Coinbase, including when native activation rejects. Rejection before admission, a beneficiary-only Validator update, automatic rotation cancellation and expiry make the accumulated Tip refundable. A funded creation’s refundable Bond is resolved separately. A successful pull refund decreases liability and pays the original refund address. The vault index attributes the fixed DA fee to the submission NORMAL using the fixed Hub’s successful transaction receipt. It records the Tip in the reveal NORMAL when a vault is Coinbase. [Fee state machine](../../../spec/state/key-reveal.json)
+The Hub pays the fixed KeyReveal DA fee directly to the OperationsVault on successful submission. The Tip starts in PendingAdmission as an Escrow liability. Admit changes it to PendingReveal. A legal included reveal pays the accumulated Tip to the current NORMAL Coinbase, including when native activation rejects. Rejection before admission, a beneficiary-only Validator update, automatic rotation cancellation and expiry make the accumulated Tip refundable. A funded creation’s refundable Bond is resolved separately. A successful pull refund decreases liability and pays the original refund address. The vault index attributes the fixed DA fee to the submission NORMAL using the fixed Hub’s successful transaction receipt. It records the Tip in the reveal NORMAL when a vault is Coinbase. [Fee state machine](../../../spec/state/key-reveal.json)
 
 Anyone can fund RewardPool through the Hub’s payable `deposit(FundRewards, 0, refund)` entry. Treasury uses the same entry through its restricted `fundRewardPool` function. The Hub validates the contribution and locks it in Escrow. An accepted donation is irreversible and grants no governance, redemption, reward collection or parameter modification rights. The Hub Owner manages reward parameters. New deposits do not fund the parent height’s rewards.
 
@@ -214,29 +214,23 @@ General: Next H native configuration, unchanged accepted Bid, historical penalti
 
 #### 4.9.1 Ownership of funds and actual payments
 
-The DA fee is fully and accurately deposited into `L2DAFeeVault` per §3.8, while the fixed service fee for M→E is deposited into a separate `L2BridgeFeeVault` per §6.8.2. Both pools are managed by DA operational roles, which separately record actual receipts, external transfers, and withdrawals. They are physically isolated and cannot be interchanged or misused for bridge funds. Both pools serve as operational funds and do not generate private claims based on the historical roles of DA/Executor/Prover. The ETH earnings from E→M belong exclusively to the Executor entity and are recorded in the FeeLedger. The DA Vault is a core DA function, whereas the BridgeFeeVault is activated only when M→E is enabled; withdrawals are not permitted if it is not enabled. Ordinary bridge suspensions do not apply to operational withdrawals; functional activation, actual balance, and the inherent security conditions of that entry must still be met. The balance includes voluntary/mandatory transfers, but external transfers are not considered protocol fee income and do not generate separate cumulative income claims.
+Ordinary DA fees (§3.8), fixed KeyReveal DA fees and fixed M→E service fees (§6.8.2) share the actual native balance of L2OperationsVault. Pricing and attribution remain independent. No historical DA, Executor or Prover role earns a private claim. Treasury income, ETH service claims in FeeLedger, Reserve principal and DepositEscrow liabilities remain separate.
 
-#### 4.9.2 Authorization Withdrawals and Balance Conservation
+#### 4.9.2 Authorization and reconciliation
+
+The current owner can withdraw any positive amount up to the actual balance, including DA prepaid before code execution in the same transaction. The recipient must be nonzero and distinct from the vault. The guarded entry authenticates msg.sender once and pays by ordinary value CALL. A failed transfer or outer revert cancels payment and its event. Neither bridge activation nor L1 publication, Accepted or Finalized is required.
+
+For each installed execution block, read balances under the authenticated parent and post-state roots. Reconcile exact Wei amounts as follows.
 
 ```text
-withdraw(recipient, amountWei):  // logical ordinary nonpayable entry
-    EnterVaultGuard()
-    require featureEnabled && applicableSafetyAllows
-    authorizedDAOwner = L2DARegistry.owner()
-    require msg.sender == authorizedDAOwner
-    capture amountWei, recipient
-    require 0 < amountWei <= address(this).balance
-    require recipient != zero && recipient != address(this)
-    value CALL(recipient, amountWei)
-    require transferSuccess
-    emit withdrawal event
-    ExitVaultGuard()
+Closing = Opening + DAFeeWei + KeyRevealFees + BridgeFees
+        + Tips + KeyRevealTips + RolePayments + ExternalIn - Withdrawals
 ```
 
-The availableBalance for each of the two Vaults is used to query the actual balance; the permissions are directly checked in `L2DARegistry.owner()`, independently of Fee Ledger ownership. During a single withdrawal at the entry authentication, the DA Owner and amount/recipient are fixed; in a legitimate callback, the transfer of the DA Owner affects a separate entry point, without altering the current authorization. There is independent re-entry protection and a rollback mechanism for failed transfers. Only the current legitimate DA Owner can make withdrawals; Fee Ledger Owner/Operator, previous DA Owner, Prover, and L1 release or settlement addresses cannot make withdrawals based solely on their own credentials, and do not use tx.origin or self-reported roles. Payments are performed via a normal security value CALL (not a forced path for bridge NativeTransfer), and are only processed within this Vault; failures or outer Revert rollbacks result in expenses/events, while normal transaction fees/DA are still collected. Withdrawals are allowed for the actual balance at the time of the transaction, as well as for DA fees collected before the execution of this transaction. The actual expenditure amount is measured, without misjudgment based on net balance. General bridge suspension does not apply; there are no Mint, Gwei FIFO, SYSTEM_ADDRESS, Hub, or L1 confirmation conditions; it is consistent with the full EVM/ZK atomicity, and the native supply/Custody remain unchanged. Payments based on L1 actual assets still require finality.
+DAFeeWei uses metered units and the block DA price for all included transactions, including REVERT and OOG. Only successful receipts from the fixed Hub, Outbox and vault count for KeyRevealFeeSubmitted, BridgeFeeCollected and Withdrawal respectively. Match each bridge payment to the same receipt’s canonical MessageAppended by message ID and amount. Count priority and settled KeyReveal tips when the vault is Coinbase and actual role payments by destination. The residual ExternalIn includes voluntary and forced transfers and must be nonnegative. It creates no fee revenue or separate spending entitlement.
 
 #### 4.9.3 Handover and Operation Responsibilities
 
-DA Owner, after the two-stage handover per §5.3.1, manages the remaining funds in the two pools as the new legal Owner. The previous owner does not retain any personal claims related to historical operations; paid transfers and the E→M history earned by the Executor are unaffected. Changes in worker configuration or Fee Ledger ownership, Prover adjustments, and L1 work address authorization do not automatically alter the balance of DA Owner or the two Vaults. DA Owner can withdraw all real balances even before the DA/proof release, and must ensure continuity of budget for release and settlement. No protocol-based automatic compensation, recovery, or bill revaluation rights are granted. The authority to release L1 DA and submit for settlement, as well as the actual ETH expenditure, are independent of this Vault. No L2 payment rights are automatically established based on operational authorization sets or actual L1 costs; for cost boundaries, see §3.10.
+Acceptance under §5.3.1 gives the successor control of all remaining funds. A handover during a callback affects subsequent entries only. The previous owner retains no claim or withdrawal authority.
 
 ---

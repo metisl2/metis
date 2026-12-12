@@ -308,7 +308,7 @@ pub(super) fn execute_block(
         da_price,
         coinbase: h.beneficiary,
         treasury,
-        da_vault: profile.addresses["L2DAFeeVault"],
+        operations_vault: profile.addresses["L2OperationsVault"],
         random: h.mix_hash,
     };
     let mut meter = TransactionMeter::default();

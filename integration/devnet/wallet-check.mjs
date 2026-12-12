@@ -40,7 +40,7 @@ const participants = [
 ];
 const json = (file) => JSON.parse(readFileSync(file, "utf8"));
 const { ChainID, LiquidRecipient } = json("spec/genesis/manifest.json");
-const { L2ETH: token, L2DAFeeVault: vault } = json("genesis/profile.json").SystemAddresses;
+const { L2ETH: token, L2OperationsVault: vault } = json("genesis/profile.json").SystemAddresses;
 const runtime = json("contracts/out/L2ETH.sol/L2ETH.json").deployedBytecode.object;
 const account = privateKeyToAccount(toHex(3, { size: 32 }));
 assert.equal(account.address, LiquidRecipient);

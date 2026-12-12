@@ -266,7 +266,7 @@ func TestArchivedBatchGasRollback(t *testing.T) {
 	}
 	executionFee := new(big.Int).Mul(new(big.Int).SetUint64(bad.Receipts[0].GasUsed), execution.EffectiveGasPrice(bad.Header.BaseFee, tx.GasFeeCap(), tx.GasTipCap()))
 	actualCost := new(big.Int).Sub(before.GetBalance(signed).ToBig(), bad.State.GetBalance(signed).ToBig())
-	vaultGain := new(big.Int).Sub(bad.State.GetBalance(frozen.DAVault).ToBig(), before.GetBalance(frozen.DAVault).ToBig())
+	vaultGain := new(big.Int).Sub(bad.State.GetBalance(frozen.OperationsVault).ToBig(), before.GetBalance(frozen.OperationsVault).ToBig())
 	if bad.State.GetNonce(signed) != before.GetNonce(signed)+1 || actualCost.Cmp(new(big.Int).Add(executionFee, fee)) != 0 || vaultGain.Cmp(fee) != 0 {
 		t.Fatal("reverted transaction did not pay actual execution/DA fees", actualCost, executionFee, fee, vaultGain)
 	}
