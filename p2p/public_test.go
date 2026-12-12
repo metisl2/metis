@@ -1,18 +1,22 @@
 package p2p
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
-	"errors"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	ethcrypto "github.com/ethereum/go-ethereum/crypto"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	pubsubpb "github.com/libp2p/go-libp2p-pubsub/pb"
 	lpcrypto "github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/p2p/host/peerstore/pstoremem"
 	mocknet "github.com/libp2p/go-libp2p/p2p/net/mock"
@@ -21,12 +25,13 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/testkeys"
 	native "github.com/metisl2/metis/protocol"
 )
 
 func TestPublicHeaderIngressOrder(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		mesh := PublicMesh{headers: headerIngress{limit: 1, id: func(raw []byte) string { return string(raw) }}}
+		mesh := PublicMesh{headers: headerIngress{limit: 2, perPeer: 1, id: func(raw []byte) string { return string(raw) }}}
 		raw := func(sig byte) []byte {
 			h := native.SignedHeader{Header: native.ResultHeader{Height: 1}, Signature: []byte{sig}}
 			data, err := native.MarshalSSZ(&h)
@@ -36,10 +41,11 @@ func TestPublicHeaderIngressOrder(t *testing.T) {
 			return data
 		}
 		topic := publicBlockTopic
-		incoming := func(raw []byte, author []byte) {
+		incoming := func(raw []byte, author []byte) bool {
 			rpc := &pubsub.RPC{}
 			rpc.Publish = []*pubsubpb.Message{{Topic: &topic, Data: raw, From: author}}
-			mesh.headers.observeGossip(t.Context(), topic, rpc, 0)
+			mesh.headers.admit(topic, "sender", rpc, 0)
+			return len(rpc.Publish) != 0
 		}
 		stamped := uint64(time.Now().Unix())
 		time.Sleep(3 * time.Second)
@@ -62,50 +68,21 @@ func TestPublicHeaderIngressOrder(t *testing.T) {
 			t.Fatal("earlier gossip waited for later publication")
 		}
 		done()
-		// A local storage failure during overflow leaves the time unknown.
-		mesh.headers.retain = func(native.SignedHeader, time.Time) error { return errors.New("receipt store offline") }
-		incoming(raw(3), nil)
+		// The sender's slot is occupied before the next envelope is offered.
+		if incoming(raw(3), nil) {
+			t.Fatal("over-budget envelope reached validation")
+		}
 		if got := mesh.PublicationReceipt(1, raw(1), time.Now()); !got.Equal(first) {
 			t.Fatalf("pending receipt replaced: %v", got)
 		}
-		if got := mesh.PublicationReceipt(1, raw(3), time.Now().Add(time.Second)); !got.IsZero() {
-			t.Fatal("discarded receipt became live", got)
-		}
-		mesh.headers = headerIngress{limit: 1, id: mesh.headers.id}
-		// Fill the single asynchronous slot before a healthy, independent
-		// direct publication. An invalid overflow must affect only itself.
-		checking := make(chan struct{})
-		resume := make(chan struct{})
-		finished := make(chan struct{})
-		mesh.headers.retain = func(h native.SignedHeader, received time.Time) error {
-			if h.Signature[0] != 3 || !received.Equal(time.Now()) {
-				t.Error("unexpected overflow observation")
-			}
-			close(checking)
-			<-resume
-			return nil // the node conclusively rejected this signature
-		}
-		incoming(raw(1), nil)
-		first = time.Now()
-		go func() {
-			incoming(raw(3), nil)
-			close(finished)
-		}()
-		<-checking
-		time.Sleep(time.Millisecond)
-		if got := mesh.PublicationReceipt(1, raw(3), time.Now()); !got.Equal(first) {
-			t.Fatalf("direct publication lost in-flight overflow receipt: %v", got)
-		}
-		close(resume)
-		<-finished
-		mesh.headers.rejected(string(raw(1)))
+		mesh.headers.completed(string(raw(1)))
 		direct, done = mesh.headers.beginPublication()
 		got := mesh.PublicationReceipt(1, raw(2), direct)
 		if !got.Equal(direct) || consensus.CheckReceiptTime(uint64(direct.Unix()), uint64(got.Unix())) != nil {
 			t.Fatalf("unrelated gossip suppressed timely publication: %v", got)
 		}
 		done()
-		mesh.headers = headerIngress{limit: 1, id: mesh.headers.id}
+		mesh.headers = headerIngress{limit: 2, perPeer: 1, id: mesh.headers.id}
 
 		// An early publication must finish authentication before later timely
 		// gossip can establish a different receipt or forward this header.
@@ -292,7 +269,7 @@ func TestPublicGossipHasNoAuthor(t *testing.T) {
 	accept := func(context.Context, peer.ID, *pubsub.Message) pubsub.ValidationResult {
 		return pubsub.ValidationAccept
 	}
-	mesh, err := h.JoinPublic(ctx, nil, accept, accept, accept, func(native.SignedHeader, time.Time) error { return nil })
+	mesh, err := h.JoinPublic(ctx, nil, accept, accept, accept)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -424,5 +401,206 @@ func TestPublicPeerScore(t *testing.T) {
 			}
 			break
 		}
+	}
+}
+
+// Exercise transport admission on the real GossipSub process loop. A fixed
+// application score makes the graylist transition deterministic in mocknet.
+func TestPublicHeaderPeerAdmission(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	net := mocknet.New()
+	defer func() { _ = net.Close() }()
+	newPeer := func() host.Host {
+		h, err := net.GenPeer()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	sender, gateway, observer := newPeer(), newPeer(), newPeer()
+	if err := net.LinkAll(); err != nil {
+		t.Fatal(err)
+	}
+	const topic = "/test/public/block/1"
+	var gray atomic.Bool
+	router := pubsub.DefaultGossipSubRouter(gateway)
+	mesh := PublicMesh{headers: headerIngress{limit: 2, perPeer: 1, id: func(raw []byte) string { return string(raw) }}}
+	dropped := make(chan struct{}, 1)
+	opts := []pubsub.Option{
+		pubsub.WithNoAuthor(), pubsub.WithMessageSignaturePolicy(pubsub.StrictNoSign), pubsub.WithFloodPublish(true),
+		pubsub.WithMessageIdFn(func(m *pubsubpb.Message) string { return string(m.Data) }),
+	}
+	score := pubsub.WithPeerScore(&pubsub.PeerScoreParams{
+		AppSpecificWeight: 1, AppSpecificScore: func(id peer.ID) float64 {
+			if id == sender.ID() && gray.Load() {
+				return -10
+			}
+			return 0
+		}, DecayInterval: pubsub.DefaultDecayInterval, DecayToZero: pubsub.DefaultDecayToZero,
+	}, &pubsub.PeerScoreThresholds{GossipThreshold: -1, PublishThreshold: -4, GraylistThreshold: -9})
+	inspectHeader := mesh.headers.inspector(topic, router, func() uint64 { return 0 })
+	inspect := pubsub.WithAppSpecificRpcInspector(func(from peer.ID, rpc *pubsub.RPC) error {
+		count := len(rpc.Publish)
+		if err := inspectHeader(from, rpc); err != nil {
+			return err
+		}
+		if count > 0 && from == sender.ID() && gray.Load() && len(rpc.Publish) == 0 {
+			select {
+			case dropped <- struct{}{}:
+			default:
+			}
+		}
+		return nil
+	})
+	recv, err := pubsub.NewGossipSubWithRouter(ctx, gateway, router, append(slices.Clone(opts), score, inspect, router.WithDefaultTagTracer())...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	busy, release := make(chan struct{}, 1), make(chan struct{})
+	closeValidation := sync.OnceFunc(func() { close(release) })
+	defer closeValidation()
+	var remoteCalls atomic.Int32
+	validate := func(ctx context.Context, id peer.ID, _ *pubsub.Message) pubsub.ValidationResult {
+		if id == gateway.ID() {
+			return pubsub.ValidationAccept
+		}
+		remoteCalls.Add(1)
+		select {
+		case busy <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return pubsub.ValidationReject
+	}
+	validated := make(chan struct{}, 1)
+	wrapped := mesh.headers.validator(gateway.ID(), validate)
+	if err := recv.RegisterTopicValidator(topic, func(ctx context.Context, id peer.ID, msg *pubsub.Message) pubsub.ValidationResult {
+		result := wrapped(ctx, id, msg)
+		if id == sender.ID() {
+			validated <- struct{}{}
+		}
+		return result
+	}); err != nil {
+		t.Fatal(err)
+	}
+	join := func(ps *pubsub.PubSub) (*pubsub.Topic, *pubsub.Subscription) {
+		tp, err := ps.Join(topic)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sub, err := tp.Subscribe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(sub.Cancel)
+		return tp, sub
+	}
+	mesh.Blocks, _ = join(recv)
+	events, err := mesh.Blocks.EventHandler()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer events.Cancel()
+	remote := func(h host.Host) (*pubsub.Topic, *pubsub.Subscription) {
+		ps, err := pubsub.NewGossipSub(ctx, h, opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return join(ps)
+	}
+	out, _ := remote(sender)
+	_, delivered := remote(observer)
+	for _, h := range []host.Host{sender, observer} {
+		if _, err := net.ConnectPeers(h.ID(), gateway.ID()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for peers := map[peer.ID]bool{}; !peers[sender.ID()] || !peers[observer.ID()]; {
+		event, err := events.NextPeerEvent(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		peers[event.Peer] = event.Type == pubsub.PeerJoin
+	}
+	header := native.SignedHeader{Header: native.ResultHeader{Height: 1, Time: uint64(time.Now().Unix())}}
+	send := func(signature byte) {
+		msg := header
+		msg.Signature = []byte{signature}
+		raw, err := native.MarshalSSZ(&msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := out.Publish(ctx, raw, pubsub.WithReadiness(pubsub.MinTopicSize(1))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send(1)
+	select {
+	case <-busy:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	gray.Store(true)
+	send(2)
+	select {
+	case <-dropped:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	private, err := ethcrypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := testkeys.Key{Private: private}
+	digest, err := native.SigningDigest(native.ResultSigning, &header.Header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	header.Signature, err = key.SignDigest(ctx, common.Hash(digest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := native.MarshalSSZ(&header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, done := mesh.headers.beginPublication()
+	if err := native.VerifySignature(native.SignaturePolicyFor(testkeys.Profile), native.ResultSigning, &header.Header, header.Signature, key.PublicKey()); err != nil {
+		t.Fatal(err)
+	}
+	receipt := mesh.PublicationReceipt(1, raw, first)
+	done()
+	if !receipt.Equal(first) || consensus.CheckReceiptTime(header.Header.Time, uint64(receipt.Unix())) != nil {
+		t.Fatal("lost timely direct receipt", receipt)
+	}
+	if err := mesh.PublishHeader(ctx, header); err != nil {
+		t.Fatal(err)
+	}
+	got, err := delivered.Next(ctx)
+	if err != nil || !bytes.Equal(got.GetData(), raw) || remoteCalls.Load() != 1 {
+		t.Fatal("independent publication delivery", err, remoteCalls.Load())
+	}
+	closeValidation()
+	select {
+	case <-validated:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	// The peer now has a free slot. Only the router's score decision can
+	// keep this next envelope out of receipt accounting.
+	send(3)
+	select {
+	case <-dropped:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	mesh.headers.mu.Lock()
+	defer mesh.headers.mu.Unlock()
+	if mesh.headers.byPeer[sender.ID()] != 0 || remoteCalls.Load() != 1 {
+		t.Fatal("graylisted sender charged after its slot was released")
 	}
 }

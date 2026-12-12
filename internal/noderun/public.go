@@ -58,7 +58,7 @@ func (s *service) startPublic(ctx context.Context, c Config) error {
 	}
 	auctions := auctionSubscriber{s, gateways}
 	if c.Listen != "" {
-		mesh, err := s.host.JoinPublic(ctx, seeds, s.validateTransactionGossip, s.headerExchange().ValidateGossip, auctions.validate, s.retainOverflowHeader)
+		mesh, err := s.host.JoinPublic(ctx, seeds, s.validateTransactionGossip, s.headerExchange().ValidateGossip, auctions.validate)
 		if err != nil {
 			return err
 		}

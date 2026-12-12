@@ -49,125 +49,98 @@ type PublicMesh struct {
 // One complete Validator publication at a time is admitted by the Host. Order
 // its ingress with GossipSub before either path starts asynchronous validation.
 type headerIngress struct {
-	mu      sync.Mutex
-	heights map[uint64]*heightReceipts
-	// The pubsub inspector handles one size-limited RPC at a time. Keep
-	// excess entries visible to concurrent direct publication until checked.
-	checking        map[string]time.Time
-	retain          func(native.SignedHeader, time.Time) error
-	limit           int
+	mu              sync.Mutex
+	heights         map[uint64]map[string]headerArrival
+	byPeer          map[peer.ID]int
+	limit, perPeer  int
 	id              func([]byte) string
 	publicationAt   time.Time
 	publicationDone chan struct{}
 }
 
-// Only the installed height and its successor are eligible for live admission.
-// Once an observation cannot be retained, later copies of an unknown header at
-// that height must use history. Already admitted identities remain eligible.
-type heightReceipts struct {
-	pending map[string]time.Time
-	lostAt  time.Time
+type headerArrival struct {
+	at   time.Time
+	from peer.ID
 }
 
-type overflowHeader struct {
-	id     string
-	header native.SignedHeader
+// This hook runs on the GossipSub event loop. Gate the transport envelope
+// before decoding any new application header. Only topic validators perform
+// signature checks, acquire the coordinator or access durable storage.
+func (h *headerIngress) inspector(topic string, router *pubsub.GossipSubRouter, head func() uint64) func(peer.ID, *pubsub.RPC) error {
+	return func(from peer.ID, rpc *pubsub.RPC) error {
+		if router.AcceptFrom(from) != pubsub.AcceptAll {
+			rpc.Publish = nil // preserve subscriptions and control frames
+			return nil
+		}
+		h.admit(topic, from, rpc, head())
+		return nil
+	}
 }
 
-func (h *headerIngress) admitGossip(topic string, rpc *pubsub.RPC, head uint64) []overflowHeader {
+func (h *headerIngress) admit(topic string, from peer.ID, rpc *pubsub.RPC, head uint64) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	received := time.Now()
-	var overflow []overflowHeader
-	for height := range h.heights {
+	for height, pending := range h.heights {
 		if height < head {
+			for _, arrival := range pending {
+				h.release(arrival.from)
+			}
 			delete(h.heights, height)
 		}
 	}
-	for _, msg := range rpc.GetPublish() {
+	at := time.Now()
+	rpc.Publish = slices.DeleteFunc(rpc.Publish, func(msg *pb.Message) bool {
 		if msg.GetTopic() != topic || msg.From != nil || msg.Signature != nil || msg.Seqno != nil || msg.Key != nil {
-			continue
+			return false
+		}
+		if h.byPeer[from] >= h.perPeer || len(h.heights[head])+len(h.heights[head+1]) >= h.limit {
+			return true
 		}
 		var header native.SignedHeader
-		if err := native.UnmarshalSSZ(&header, msg.Data); err != nil {
-			continue
+		if native.UnmarshalSSZ(&header, msg.Data) != nil {
+			return false
 		}
 		height := header.Header.Height
 		if height == 0 || (height != head && height != head+1) {
-			continue
+			return false
 		}
 		if h.heights == nil {
-			h.heights = make(map[uint64]*heightReceipts)
+			h.heights = make(map[uint64]map[string]headerArrival)
+			h.byPeer = make(map[peer.ID]int)
 		}
-		b := h.heights[height]
-		if b == nil {
-			b = &heightReceipts{pending: make(map[string]time.Time)}
-			h.heights[height] = b
+		pending := h.heights[height]
+		if pending == nil {
+			pending = make(map[string]headerArrival)
+			h.heights[height] = pending
 		}
 		id := h.id(msg.Data)
-		if _, ok := b.pending[id]; ok || !b.lostAt.IsZero() {
-			continue
+		if _, ok := pending[id]; !ok {
+			pending[id] = headerArrival{at, from}
+			h.byPeer[from]++
 		}
-		if len(b.pending) >= h.limit {
-			if _, ok := h.checking[id]; !ok {
-				if h.checking == nil {
-					h.checking = make(map[string]time.Time)
-				}
-				h.checking[id] = received
-				overflow = append(overflow, overflowHeader{id, header})
-			}
-			continue
-		}
-		b.pending[id] = received
-	}
-	return overflow
+		return false
+	})
 }
 
-// Backpressure only this public RPC while the coordinator authenticates excess
-// preimages. Direct publication can still read their original arrival times.
-func (h *headerIngress) observeGossip(ctx context.Context, topic string, rpc *pubsub.RPC, head uint64) {
-	for _, entry := range h.admitGossip(topic, rpc, head) {
-		received, prior := h.gossipReceipt(entry.id)
-		if prior != nil {
-			select {
-			case <-prior:
-			case <-ctx.Done():
-				return
-			}
-		}
-		err := h.retain(entry.header, received)
-		h.mu.Lock()
-		if err != nil {
-			// A local failure prevented authentication or durable retention.
-			// Preserve uncertainty for later copies at this height.
-			b := h.heights[entry.header.Header.Height]
-			if b.lostAt.IsZero() {
-				b.lostAt = received
-			}
-		}
-		delete(h.checking, entry.id)
-		h.mu.Unlock()
+func (h *headerIngress) release(from peer.ID) {
+	h.byPeer[from]--
+	if h.byPeer[from] == 0 {
+		delete(h.byPeer, from)
 	}
 }
 
 func (h *headerIngress) gossipReceipt(id string) (time.Time, <-chan struct{}) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	received := h.checking[id]
-	if received.IsZero() {
-		for _, b := range h.heights {
-			if first, ok := b.pending[id]; ok {
-				received = first
-				break
+	for _, pending := range h.heights {
+		if a, ok := pending[id]; ok {
+			if h.publicationAt.Before(a.at) {
+				return a.at, h.publicationDone
 			}
+			return a.at, nil
 		}
 	}
-	if !received.IsZero() && !h.publicationAt.Before(received) {
-		return received, nil
-	}
-	// An earlier authenticated direct publication can establish the receipt
-	// even if this gossip message was not admitted.
-	return received, h.publicationDone
+	return time.Time{}, h.publicationDone
 }
 
 func (h *headerIngress) validator(local peer.ID, block pubsub.ValidatorEx) pubsub.ValidatorEx {
@@ -184,18 +157,21 @@ func (h *headerIngress) validator(local peer.ID, block pubsub.ValidatorEx) pubsu
 			msg.ValidatorData = received
 		}
 		result := block(ctx, id, msg)
-		if result == pubsub.ValidationReject {
-			h.rejected(msg.ID)
+		if id != local && result != pubsub.ValidationIgnore {
+			h.completed(msg.ID)
 		}
 		return result
 	}
 }
 
-func (h *headerIngress) rejected(id string) {
+func (h *headerIngress) completed(id string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for _, b := range h.heights {
-		delete(b.pending, id)
+	for _, pending := range h.heights {
+		if a, ok := pending[id]; ok {
+			h.release(a.from)
+			delete(pending, id)
+		}
 	}
 }
 
@@ -222,18 +198,8 @@ func (m *PublicMesh) PublicationReceipt(height uint64, raw []byte, received time
 	h := &m.headers
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	id := h.id(raw)
-	if first, ok := h.checking[id]; ok && (received.IsZero() || first.Before(received)) {
-		return first
-	}
-	if b := h.heights[height]; b != nil {
-		if first, ok := b.pending[id]; ok {
-			if received.IsZero() || first.Before(received) {
-				return first
-			}
-		} else if !b.lostAt.IsZero() && !received.Before(b.lostAt) {
-			return time.Time{}
-		}
+	if a, ok := h.heights[height][h.id(raw)]; ok && (received.IsZero() || a.at.Before(received)) {
+		return a.at
 	}
 	return received
 }
@@ -284,7 +250,7 @@ func publicPeerScore(prefix protocol.ID) pubsub.Option {
 	}, &pubsub.PeerScoreThresholds{GossipThreshold: -1, PublishThreshold: -4, GraylistThreshold: -9})
 }
 
-func (h *Host) JoinPublic(ctx context.Context, seeds []peer.AddrInfo, tx, block, auction pubsub.ValidatorEx, retainOverflow func(native.SignedHeader, time.Time) error) (*PublicMesh, error) {
+func (h *Host) JoinPublic(ctx context.Context, seeds []peer.AddrInfo, tx, block, auction pubsub.ValidatorEx) (*PublicMesh, error) {
 	prefix := h.IDFor(method{name: "public"})
 	proto := prefix + publicMeshProtocol
 	routing, err := dht.New(routingHost{h.Host, publicStore{h.Peerstore(), proto}}, dht.ProtocolPrefix(prefix), dht.Mode(dht.ModeServer), dht.DisableValues(), dht.DisableProviders(), dht.BootstrapPeers(seeds...))
@@ -298,20 +264,20 @@ func (h *Host) JoinPublic(ctx context.Context, seeds []peer.AddrInfo, tx, block,
 		}
 	}()
 	// Keep ingress clocks and digests, never message bodies.
-	const maxPendingReceiptsPerHeight = 512
+	const maxPendingReceipts = 1024
+	const maxPendingReceiptsPerPeer = 32
 	blockTopic := string(prefix) + "/" + publicBlockTopic
 	mesh := &PublicMesh{Routing: routing, headers: headerIngress{
-		retain: retainOverflow, limit: maxPendingReceiptsPerHeight, id: func(raw []byte) string { return h.gossipID(&pb.Message{Topic: &blockTopic, Data: raw}) },
+		limit: maxPendingReceipts, perPeer: maxPendingReceiptsPerPeer, id: func(raw []byte) string { return h.gossipID(&pb.Message{Topic: &blockTopic, Data: raw}) },
 	}}
-	inspect := pubsub.WithAppSpecificRpcInspector(func(_ peer.ID, rpc *pubsub.RPC) error {
+	router := pubsub.DefaultGossipSubRouter(h.Host)
+	inspect := mesh.headers.inspector(blockTopic, router, func() uint64 {
 		h.lock.RLock()
-		head := h.authority.Head.H
-		h.lock.RUnlock()
-		mesh.headers.observeGossip(ctx, blockTopic, rpc, head)
-		return nil
+		defer h.lock.RUnlock()
+		return h.authority.Head.H
 	})
 	validateBlock := mesh.headers.validator(h.ID(), block)
-	ps, err := pubsub.NewGossipSub(ctx, h.Host, inspect, pubsub.WithNoAuthor(), pubsub.WithMessageSignaturePolicy(pubsub.StrictNoSign), pubsub.WithGossipSubProtocols([]protocol.ID{proto}, func(f pubsub.GossipSubFeature, p protocol.ID) bool {
+	ps, err := pubsub.NewGossipSubWithRouter(ctx, h.Host, router, router.WithDefaultTagTracer(), pubsub.WithAppSpecificRpcInspector(inspect), pubsub.WithNoAuthor(), pubsub.WithMessageSignaturePolicy(pubsub.StrictNoSign), pubsub.WithGossipSubProtocols([]protocol.ID{proto}, func(f pubsub.GossipSubFeature, p protocol.ID) bool {
 		return p == proto && pubsub.GossipSubDefaultFeatures(f, pubsub.GossipSubID_v11)
 	}), pubsub.WithMessageIdFn(h.gossipID), pubsub.WithMaxMessageSize(controlLimit), publicPeerScore(prefix))
 	if err != nil {
