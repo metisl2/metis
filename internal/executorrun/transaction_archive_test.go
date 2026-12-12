@@ -31,6 +31,7 @@ import (
 	"github.com/metisl2/metis/executor/signer"
 	"github.com/metisl2/metis/executor/txmanager"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/abimethod"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/signing"
 	"github.com/metisl2/metis/internal/testkeys"
@@ -41,6 +42,11 @@ import (
 	metisrpc "github.com/metisl2/metis/rpc"
 	"github.com/metisl2/metis/storage"
 	"github.com/metisl2/metis/txpool"
+)
+
+var (
+	balanceOfSelector      = abimethod.Selector("balanceOf(address)")
+	totalEarnedETHSelector = abimethod.Selector("totalEarnedETHWei()")
 )
 
 type auctionClock uint64
@@ -259,7 +265,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 			}
 			return result
 		}
-		result, err := w.readWord(ctx, token, "balanceOf(address)", common.LeftPadBytes(recipient.Bytes(), 32), block)
+		result, err := w.readWord(ctx, token, balanceOfSelector, common.LeftPadBytes(recipient.Bytes(), 32), block)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -575,11 +581,11 @@ func TestSignedBridgeArchive(t *testing.T) {
 				if err != nil || stop.Reason != "NoExecutableTarget" || stop.Message != waitingID || stop.Block != node.Head().ExecutionHash || stop.BlockTime-stop.FirstObserved != uint64(*idx.NoCodeWaitSeconds) {
 					t.Fatal("missing pinned local stop", stop, err)
 				}
-				outcome, err := w.readWord(ctx, cfg.Dispatcher, "outcomes(bytes32)", waitingID[:], stop.Block)
+				outcome, err := w.readWord(ctx, cfg.Dispatcher, outcomesSelector, waitingID[:], stop.Block)
 				if err != nil || outcome != (common.Hash{}) {
 					t.Fatal("stopped Generic consumed", outcome, err)
 				}
-				earned, err := w.readWord(ctx, cfg.FeeLedger, "totalEarnedETHWei()", nil, stop.Block)
+				earned, err := w.readWord(ctx, cfg.FeeLedger, totalEarnedETHSelector, nil, stop.Block)
 				if err != nil || earned != (common.Hash{}) {
 					t.Fatal("unexpected fees at pre-delivery head", earned, err)
 				}

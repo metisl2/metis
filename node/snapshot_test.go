@@ -17,6 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/holiman/uint256"
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
@@ -79,7 +80,9 @@ func TestSnapshotPublicKeyOpenings(t *testing.T) {
 	f.normal(f.tx(3, crypto.PubkeyToAddress(admin.PublicKey), 30000000, ""),
 		f.tx(4, f.n.frozen.Hub, 0, "appointValidator", f.other.Address(), f.keyID(validator.PublicKey())))
 	var snapshot chainsnapshot.Snapshot
-	snapshot.CaptureNative(*f.replica.native)
+	if err := snapshot.CaptureNative(*f.replica.native); err != nil {
+		t.Fatal(err)
+	}
 	refs, err := snapshot.RegisteredKeys()
 	if err != nil {
 		t.Fatal(err)
@@ -496,7 +499,9 @@ func TestSnapshotSourceContinuation(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := chainsnapshot.Base{Header: signed.Header}
-	s.CaptureNative(*archive.native)
+	if err := s.CaptureNative(*archive.native); err != nil {
+		t.Fatal(err)
+	}
 	if err := collectSnapshotSources(&s, archive.History(), h.H); err != nil {
 		t.Fatal(err)
 	}
@@ -536,6 +541,58 @@ func TestSnapshotSourceContinuation(t *testing.T) {
 	s.Sources = nil
 	if _, err := archive.authenticateSnapshot(&s, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{Head: h}, false); err == nil || !strings.Contains(err.Error(), "consensus root") {
 		t.Fatal("accepted missing published source", err)
+	}
+}
+
+func TestKeyRevealFeeAtNormalSnapshot(t *testing.T) {
+	t.Parallel()
+	f := newRequestNodes(t, testgenesis.Approved(t))
+	ownerKey, err := crypto.ToECDSA(common.Hash{31: 4}.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	applicant := f.other.Address()
+	f.normal(f.tx(3, crypto.PubkeyToAddress(ownerKey.PublicKey), 40_000_000, ""),
+		f.tx(4, f.n.frozen.Hub, 0, "authorizeSequencerCreation", applicant))
+
+	n := f.replica
+	head := n.Head()
+	signed, err := n.Records().SignedHeaderAt(head.H)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := chainsnapshot.Base{Header: signed.Header}
+	if err := snap.CaptureNative(*n.native); err != nil {
+		t.Fatal(err)
+	}
+	if err := collectSnapshotSources(&snap, n.History(), head.H); err != nil {
+		t.Fatal(err)
+	}
+	base, err := n.authenticateSnapshot(&snap, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{Head: head}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.useBase(base)
+	n.historyBase = base
+	n.publishInstalledView()
+	if _, err := n.InstalledView().InstalledHeadAt(head.H - 1); err == nil {
+		t.Fatal("snapshot must hide pre-anchor history")
+	}
+	client := f.rpcClient()
+	getter, err := f.hub.Pack("keyRevealDAFee")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fee hexutil.Bytes
+	if err := client.CallContext(t.Context(), &fee, "eth_call", map[string]any{
+		"to": f.n.frozen.Hub, "input": hexutil.Bytes(getter),
+	}, "latest"); err != nil || len(fee) != 32 || !new(uint256.Int).SetBytes(fee).Eq(uint256.MustFromBig(f.keyRevealCharge())) {
+		t.Fatalf("wrong Hub fee at snapshot: %x, %v", fee, err)
+	}
+	var admission metisrpc.KeyRevealAdmission
+	if err := client.CallContext(t.Context(), &admission, "metis_getKeyRevealAdmission", applicant); err != nil ||
+		admission.Head != head || !admission.CreationAuthorized || admission.PendingCreationSequence != 0 {
+		t.Fatalf("wrong unused creation authorization at snapshot: %+v, %v", admission, err)
 	}
 }
 

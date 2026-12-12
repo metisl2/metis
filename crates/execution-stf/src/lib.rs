@@ -408,6 +408,8 @@ struct Profile {
     id: B256,
     #[serde(rename = "HubCodeHashes")]
     hub_hashes: [B256; 3],
+    #[serde(rename = "DepositEscrowCodeHash")]
+    deposit_escrow_hash: B256,
     #[serde(rename = "SystemAddresses")]
     addresses: BTreeMap<String, Address>,
 }

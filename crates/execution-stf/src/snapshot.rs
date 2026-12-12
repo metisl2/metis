@@ -56,6 +56,7 @@ fn finalized_snapshot_normal() -> anyhow::Result<()> {
         withdrawals: &[],
         key_reveal_bytes: &[],
         deposit_outcomes: &[],
+        key_reveal_fees: &[],
         penalty_gwei: native.penalty_gwei(),
     };
     let header = fs::read(dir.join("4.header.rlp"))?;

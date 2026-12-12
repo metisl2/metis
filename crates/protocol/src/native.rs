@@ -16,9 +16,33 @@ pub struct Effects {
     pub root: Hash,
     pub withdrawals: Vec<alloy_eips::eip4895::Withdrawal>,
     pub deposit_outcomes: Vec<(crate::hub::HubRequest, bool)>,
+    pub key_reveal_fees: Vec<KeyRevealFeeResolution>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum KeyRevealFeeAction {
+    Admit = 1,
+    Settle = 2,
+    Reject = 3,
+    RefundTip = 4,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyRevealFeeResolution {
+    pub sequence: u64,
+    pub action: KeyRevealFeeAction,
+}
+
+#[derive(Default)]
+struct EndBlockResolution {
+    deposits: Vec<(crate::hub::HubRequest, bool)>,
+    key_reveal_fees: Vec<KeyRevealFeeResolution>,
 }
 
 type Root = [u8; 32];
+const MIN_KEY_REVEAL_TIMEOUT: u64 = 2;
+const MAX_KEY_REVEAL_TIMEOUT: u64 = i64::MAX as u64;
 #[derive(Clone, Default, RlpDecodable, TreeHash)]
 struct Discipline {
     jail_until: u64,
@@ -83,6 +107,7 @@ struct Config {
     ledger: Ledger,
     validator: crate::KeyRecord,
     delay: u64,
+    key_reveal_timeout: u64,
     da: Fees,
     consumed: u64,
     reward: u64,
@@ -193,6 +218,10 @@ impl<'a> NativeParent<'a> {
             }
         }
         let c = &self.config;
+        ensure!(
+            (MIN_KEY_REVEAL_TIMEOUT..=MAX_KEY_REVEAL_TIMEOUT).contains(&c.key_reveal_timeout),
+            "invalid key reveal timeout"
+        );
         let id = c.validator.key_id;
         put(namespace::KEY_RECORD, &id, key_record_root(&c.validator))?;
         put(
@@ -213,6 +242,7 @@ impl<'a> NativeParent<'a> {
                 c.reward.tree_hash_root().0,
                 c.jail.tree_hash_root().0,
                 c.delay.tree_hash_root().0,
+                c.key_reveal_timeout.tree_hash_root().0,
             ]),
         )?;
         for (ns, root) in [
@@ -289,8 +319,14 @@ impl<'a> NativeParent<'a> {
             let input = crate::normal::Input::from_ssz_bytes(&r.original_input)
                 .map_err(|_| anyhow::anyhow!("invalid candidate input"))?;
             let policy = crate::SignaturePolicy::for_profile(r.open.protocol_profile)?;
-            let keys =
-                self.resolve_key_reveals(&input.key_reveals, witnesses, fault, hub, &policy)?;
+            let keys = self.resolve_key_reveals(
+                &input.key_reveals,
+                witnesses,
+                fault,
+                hub,
+                &policy,
+                r.header.height,
+            )?;
             if key_penalty {
                 let actual = keys
                     .err()
@@ -323,7 +359,7 @@ impl<'a> NativeParent<'a> {
         }
         let index = usize::try_from(r.winner.bid.sequencer_index - 1)?;
         let mut withdrawals = vec![];
-        let mut deposit_outcomes = vec![];
+        let mut resolutions = EndBlockResolution::default();
         if r.header.kind == 1 {
             let e = r
                 .open
@@ -377,7 +413,7 @@ impl<'a> NativeParent<'a> {
                 }
             }
             self.mature(r.open.execution_time, e)?;
-            deposit_outcomes = self.consume(&parents, r, e, hub, requests, &resolved)?;
+            resolutions = self.consume(&parents, r, e, hub, requests, &resolved)?;
             if let Some(checkpoint) = outbox {
                 commit_outbox(&mut self.frontier, self.network, checkpoint)?;
             }
@@ -428,7 +464,8 @@ impl<'a> NativeParent<'a> {
         Ok(Effects {
             root: self.root()?,
             withdrawals,
-            deposit_outcomes,
+            deposit_outcomes: resolutions.deposits,
+            key_reveal_fees: resolutions.key_reveal_fees,
         })
     }
 }

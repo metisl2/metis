@@ -184,10 +184,10 @@ try {
   for (let h = 1; h <= restored.H; h++) {
     const archived = await api(root, "archive-b", "/archive/" + h);
     assert.deepEqual(await api(root, "full", "/archive/" + h), archived);
-    assert.deepEqual(
-      await rpc("full", "metis_getCommonHead", "0x" + h.toString(16)),
-      archived.Head,
-    );
+    assert.deepEqual(await rpc("full", "metis_getCommonHead", "0x" + h.toString(16)), {
+      ...archived.Head,
+      height: "0x" + h.toString(16),
+    });
   }
   assert.equal(
     await rpc("full", "eth_getTransactionCount", account.address, "pending"),

@@ -8,7 +8,9 @@ contract HubIntermediate is HubInitial {
     /// @notice Deploy the intermediate development Hub release.
     /// @param admin Initial Hub owner.
     /// @param network Network instance bound into requests.
-    constructor(address admin, bytes32 network) HubInitial(admin, network) {}
+    constructor(address admin, bytes32 network, uint256 initialKeyRevealDAFee)
+        HubInitial(admin, network, initialKeyRevealDAFee)
+    {}
 
     /// @notice Return the intermediate Hub release number.
     /// @return Release one.

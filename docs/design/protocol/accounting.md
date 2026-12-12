@@ -95,18 +95,20 @@ In the case of INVALID_PAYLOAD, the current H penalty amount is transferred from
 
 ```mermaid
 flowchart TD
-    A["Standard EVM Transaction: Real Gwei Payment"] --> B["DepositEscrow: Escrow Management + Hub Unique Transaction Registration ID"]
+    A["Payable RequestHub transaction"] --> B["Hub assigns sequence and locks funds in DepositEscrow"]
     B --> C["NORMAL EndBlock: Continuous prefix of Hub"]
     C --> D{"CL Sequential Check"}
     D -->|ACCEPTED| E["Temporary Bond/Pool + Custody"]
     E --> F["Real SubBalance + accepted result"]
     D -->|REJECTED| G["No CL credit; the principal remains in escrow, with a registered sole refund right."]
-    G --> H["Subsequent regular transactions: refunds and abandoned atom submissions"]
+    G --> H["Refund to the recorded address"]
 ```
 
-The source transaction must consist of a real positive integer Gwei, a valid identity, corresponding escrow records, and a unique Hub requestId; Escrow does not have an independent sequence number or queue. Source rollback allows for the cancellation of payments and the removal from the queue. Pending transactions must not be misappropriated, refunded in advance, or declared multiple times. The Sequencer create includes an initial real principal; only after successful processing is a monotonous SequencerIndex assigned; independent topups only reference entities that have been submitted before the source is added to the queue, and unassigned IDs cannot be predicted; the determination is based on the creation acceptance H and the actual source addition H as per §5.2.1, and these remain valid even if they are delayed to subsequent H. Third-party real topups return the principal to the entity, without establishing personal investment claims; both EXITING and EXITED requests are rejected. Rejected deposits are returned to the frozen refund address.
+The Hub records the actual applicant, assigns a unique sequence and forwards the positive whole-Gwei principal to DepositEscrow. Creation also locks its KeyReveal Tip under the same sequence in a separate record. If a lock or DA fee payment reverts, the source transaction restores the payment and queue state, including any consumed creation authorization. Pending deposits stay locked until resolution. A successful creation allocates the next permanent SequencerIndex. A top-up can be accepted only if its target was created before the top-up’s enqueue height and remains eligible under §5.2.1. Accepted third-party top-ups increase the entity’s bond without creating a separate claim for the payer. A rejected deposit becomes refundable to its recorded address.
 
-RewardPool is funded as a public, real Gwei-based donation portal that can be accessed by any actual payer (including Treasury with the restricted `fundRewardPool` function). It verifies the true source, amount, and escrow; once processed, the donation is irreversible, and no rights related to governance, redemption, reward collection, or parameter modification are granted. Reward parameters are managed solely by the Hub Owner; new deposits do not replenish the rewards of the parent H pool.
+The Hub pays the fixed KeyReveal DA fee directly to the DA Vault on successful submission. The Tip starts in PendingAdmission as an Escrow liability. Admit changes it to PendingReveal. A legal included reveal pays the accumulated Tip to the current NORMAL Coinbase, including when native activation rejects. Rejection before admission, a beneficiary-only Validator update, automatic rotation cancellation and expiry make the accumulated Tip refundable. A funded creation’s refundable Bond is resolved separately. A successful pull refund decreases liability and pays the original refund address. The vault index attributes the fixed DA fee to the submission NORMAL using the fixed Hub’s successful transaction receipt. It records the Tip in the reveal NORMAL when a vault is Coinbase. [Fee state machine](../../../spec/state/key-reveal.json)
+
+Anyone can fund RewardPool through the Hub’s payable `deposit(FundRewards, 0, refund)` entry. Treasury uses the same entry through its restricted `fundRewardPool` function. The Hub validates the contribution and locks it in Escrow. An accepted donation is irreversible and grants no governance, redemption, reward collection or parameter modification rights. The Hub Owner manages reward parameters. New deposits do not fund the parent height’s rewards.
 
 #### 4.5.2 Actual migration of the recipient item
 

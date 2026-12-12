@@ -3,6 +3,7 @@ package node
 import (
 	"bytes"
 	"errors"
+	"maps"
 	"slices"
 
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -13,8 +14,8 @@ import (
 	"github.com/metisl2/metis/storage"
 )
 
-const maxQueuedKeyRevealSidecars = 1024
 const maxQueuedSidecarsPerRequest = 4
+const maxQueuedKeyRevealSidecars = state.MaxPendingKeyRequests * maxQueuedSidecarsPerRequest
 
 // QueuedKeyReveal contains authenticated material held by the coordinator.
 // A caller must treat its byte slices as immutable.
@@ -92,7 +93,7 @@ func (n *Node) AdmitKeyRevealSidecar(v protocol.KeyRevealSidecar) (bool, error) 
 		return false, err
 	}
 	ref := v.Reveal
-	r, err := n.native.PendingKeyRequest(ref.Sequence)
+	r, err := n.native.PendingKeyRequestAt(ref.Sequence, n.head.H+1)
 	if err != nil {
 		return false, err
 	}
@@ -139,7 +140,7 @@ func (n *Node) WantsKeyReveal(ref protocol.KeyRevealCommitment) bool {
 	if _, exists := n.runtime.keyReveals[ref]; exists {
 		return false
 	}
-	r, err := n.native.PendingKeyRequest(ref.Sequence)
+	r, err := n.native.PendingKeyRequestAt(ref.Sequence, n.head.H+1)
 	return err == nil && r.KeyID == ref.KeyID && n.round().SignaturePolicy().Allows(ref.Algorithm) && n.runtime.keyRevealCounts[ref.Sequence] < maxQueuedSidecarsPerRequest
 }
 
@@ -205,15 +206,37 @@ func (n *Node) preferredKeyReveals() []protocol.KeyRevealSidecar {
 	if err := n.pruneKeyReveals(); err != nil {
 		return nil
 	}
-	sequences := make([]uint64, 0, len(n.runtime.preferredKeyReveals))
-	for sequence := range n.runtime.preferredKeyReveals {
-		sequences = append(sequences, sequence)
+	if len(n.runtime.preferredKeyReveals) == 0 {
+		return nil
 	}
-	slices.Sort(sequences)
-	count := min(protocol.MaxKeyRevealsPerCandidate, len(sequences))
+	db, err := n.openCandidateState(n.head.ExecutionRoot)
+	if err != nil || db.GetCodeHash(n.frozen.Escrow) != n.frozen.EscrowCodeHash {
+		return nil
+	}
+	type paidReveal struct {
+		ref protocol.KeyRevealCommitment
+		fee execution.KeyRevealFeeRecord
+	}
+	available := make([]paidReveal, 0, len(n.runtime.preferredKeyReveals))
+	for sequence, ref := range n.runtime.preferredKeyReveals {
+		fee, err := execution.ReadKeyRevealFee(db, n.frozen.Escrow, sequence)
+		if err != nil {
+			return nil
+		}
+		if fee.Status == execution.KeyRevealFeePendingReveal {
+			available = append(available, paidReveal{ref, fee})
+		}
+	}
+	slices.SortFunc(available, func(a, b paidReveal) int {
+		if comparison := b.fee.TipWei.Cmp(&a.fee.TipWei); comparison != 0 {
+			return comparison
+		}
+		return protocol.CompareKeyRevealCommitments(a.ref, b.ref)
+	})
+	count := min(protocol.MaxKeyRevealsPerCandidate, len(available))
 	reveals := make([]protocol.KeyRevealSidecar, 0, count)
-	for _, sequence := range sequences[:count] {
-		reveals = append(reveals, n.runtime.keyReveals[n.runtime.preferredKeyReveals[sequence]].Sidecar)
+	for _, entry := range available[:count] {
+		reveals = append(reveals, n.runtime.keyReveals[entry.ref].Sidecar)
 	}
 	return reveals
 }
@@ -231,7 +254,15 @@ func (n *Node) pruneKeyReveals() error {
 		if err := n.native.Tree.Err(); err != nil {
 			return err
 		}
-		if !ok || record.Status != state.PendingKey || !policy.Allows(ref.Algorithm) {
+		keep := ok && record.Status == state.PendingKey && policy.Allows(ref.Algorithm)
+		if keep {
+			pending, err := n.native.PendingKeyRequest(ref.Sequence)
+			if err != nil {
+				return err
+			}
+			keep = pending.KeyID == ref.KeyID && n.head.H < record.ExpiresAtH-1
+		}
+		if !keep {
 			delete(n.runtime.keyReveals, ref)
 			n.runtime.keyRevealCounts[ref.Sequence]--
 			if n.runtime.preferredKeyReveals[ref.Sequence] == ref {
@@ -242,6 +273,17 @@ func (n *Node) pruneKeyReveals() error {
 			}
 		}
 	}
+	fallback := make(map[uint64]protocol.KeyRevealCommitment)
+	for ref := range n.runtime.keyReveals {
+		if _, exists := n.runtime.preferredKeyReveals[ref.Sequence]; exists {
+			continue
+		}
+		best, exists := fallback[ref.Sequence]
+		if !exists || protocol.CompareKeyRevealCommitments(ref, best) < 0 {
+			fallback[ref.Sequence] = ref
+		}
+	}
+	maps.Copy(n.runtime.preferredKeyReveals, fallback)
 	n.runtime.keyRevealsPrunedAt = n.head.H
 	return nil
 }

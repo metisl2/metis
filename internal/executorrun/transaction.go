@@ -20,6 +20,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 
+	"github.com/metisl2/metis/internal/abimethod"
 	"github.com/metisl2/metis/internal/signing"
 
 	"github.com/metisl2/metis/execution"
@@ -32,6 +33,13 @@ import (
 	"github.com/metisl2/metis/protocol/bridge"
 
 	metisrpc "github.com/metisl2/metis/rpc"
+)
+
+var (
+	outcomesSelector       = abimethod.Selector("outcomes(bytes32)")
+	originIdentitySelector = abimethod.Selector("identity((uint64,uint64,bytes32,bytes32,bytes32,bytes32))")
+	executorSelector       = abimethod.Selector("executor()")
+	deliveryPausedSelector = abimethod.Selector("deliveryPaused()")
 )
 
 const purpose = "execute"
@@ -87,8 +95,8 @@ func (w *worker) readPermit() (scheduler.Permission, error) {
 	return p, nil
 }
 
-func (w *worker) readWord(ctx context.Context, addr common.Address, signature string, args []byte, block common.Hash) (common.Hash, error) {
-	data := append(crypto.Keccak256([]byte(signature))[:4:4], args...)
+func (w *worker) readWord(ctx context.Context, addr common.Address, selector [4]byte, args []byte, block common.Hash) (common.Hash, error) {
+	data := append(selector[:], args...)
 	raw, err := w.client.CallContractAtHash(ctx, ethereum.CallMsg{To: &addr, Data: data}, block)
 	if err != nil {
 		return common.Hash{}, err
@@ -216,7 +224,7 @@ func (w *worker) deployment(ctx context.Context, block common.Hash) error {
 	if len(code) == 0 || crypto.Keccak256Hash(code) != w.cfg.DispatcherCodeHash {
 		return errors.New("unexpected L2 dispatcher deployment")
 	}
-	op, err := w.readWord(ctx, genesis.ExecutorRegistryAddress(), "executor()", nil, block)
+	op, err := w.readWord(ctx, genesis.ExecutorRegistryAddress(), executorSelector, nil, block)
 	if err != nil {
 		return err
 	}
@@ -227,14 +235,14 @@ func (w *worker) deployment(ctx context.Context, block common.Hash) error {
 }
 func (w *worker) messageReady(ctx context.Context, view txmanager.View, msg scheduler.Message) error {
 	block := view.Block.Hash()
-	outcome, err := w.readWord(ctx, w.cfg.Dispatcher, "outcomes(bytes32)", msg.ID[:], block)
+	outcome, err := w.readWord(ctx, w.cfg.Dispatcher, outcomesSelector, msg.ID[:], block)
 	if err != nil {
 		return err
 	}
 	if outcome != (common.Hash{}) {
 		return fmt.Errorf("%w: outcome %s", errWaiting, outcome.Big())
 	}
-	paused, err := w.readWord(ctx, w.cfg.Dispatcher, "deliveryPaused()", nil, block)
+	paused, err := w.readWord(ctx, w.cfg.Dispatcher, deliveryPausedSelector, nil, block)
 	if err != nil {
 		return err
 	}
@@ -561,7 +569,7 @@ func (w *worker) receipt(ctx context.Context, manager *txmanager.Manager, n uint
 	}
 	result.Outcomes = make(map[common.Hash]*big.Int)
 	for _, id := range rec.Intent.Messages {
-		value, err := w.readWord(ctx, w.cfg.Dispatcher, "outcomes(bytes32)", id[:], r.BlockHash)
+		value, err := w.readWord(ctx, w.cfg.Dispatcher, outcomesSelector, id[:], r.BlockHash)
 		if err != nil {
 			return receiptReport{}, err
 		}

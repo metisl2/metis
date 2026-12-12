@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -74,13 +75,17 @@ func TestArchivedWitnessRPC(t *testing.T) {
 		name          string
 		height, count uint64
 	}{
-		{"wallet-interval", 8, 1},
+		{"wallet-interval", 4, 1},
 		{"full-block-interval", 4, 4},
 		{"state-block-interval", 4, 2},
 	} {
 		t.Run(sample.name, func(t *testing.T) {
 			dir := filepath.Join("../spec/testvectors", sample.name)
-			n, archive := openIntervalArchive(t, filepath.Join(dir, "history.tar.gz"))
+			archivePath := filepath.Join(dir, "history.tar.gz")
+			if path := os.Getenv("METIS_WITNESS_FIXTURE_ARCHIVE"); path != "" {
+				archivePath = path
+			}
+			n, archive := openIntervalArchive(t, archivePath)
 			if err := n.ReplayDirectory(t.Context(), archive.Name(), sample.height, nil); err != nil {
 				t.Fatal(err)
 			}
@@ -123,6 +128,11 @@ func TestArchivedWitnessRPC(t *testing.T) {
 			}
 			intervalPath := filepath.Join(dir, "interval.json")
 			equalIntervalJSON(t, intervalPath, prefix)
+			public, err := json.MarshalIndent(interval.Public, "", "  ")
+			if err != nil {
+				t.Fatal(err)
+			}
+			equalIntervalJSON(t, filepath.Join(dir, "public.json"), public)
 			if sample.name == "wallet-interval" && os.Getenv("METIS_WITNESS_FIXTURE_EXPORT") != "" {
 				var full execution.TransactionInterval
 				if err := client.CallContext(t.Context(), &full, "debug_transactionPrefixWitness", number, hexutil.Uint64(2)); err != nil {
@@ -209,6 +219,11 @@ func TestArchivedSystemIntervals(t *testing.T) {
 				name = "1.json"
 			}
 			equalIntervalJSON(t, filepath.Join("../spec/testvectors/origin-interval", name), raw)
+			public, err := json.MarshalIndent(interval.Public, "", "  ")
+			if err != nil {
+				t.Fatal(err)
+			}
+			equalIntervalJSON(t, filepath.Join("../spec/testvectors/origin-interval", strings.TrimSuffix(name, ".json")+".public.json"), public)
 		})
 	}
 }

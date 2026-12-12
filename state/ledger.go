@@ -14,24 +14,29 @@ import (
 )
 
 const (
-	ValidatorNamespace     uint16 = 3
-	IdentityNamespace      uint16 = 4
-	AuctionNamespace       uint16 = 6
-	QueueNamespace         uint16 = 8
-	LastIndexNamespace     uint16 = 10
-	NominationNamespace    uint16 = 12
-	HeapNamespace          uint16 = 13
-	EconomicsNamespace     uint16 = 15
-	DANamespace            uint16 = 16
-	RequestRecordNamespace uint16 = 18
-	PaymentItemNamespace   uint16 = 19
-	HeapNodeNamespace      uint16 = 20
-	OutboxNamespace        uint16 = 21
-	KeyRecordNamespace     uint16 = 22
-	PendingKeyNamespace    uint16 = 23
-	MaxPendingPrincipal           = 1<<31 - 1 // Fixed bound for consensus heap indexes across architectures.
-	PaymentLimit                  = 16
-	MaturityLimit                 = 16
+	ValidatorNamespace                  uint16 = 3
+	IdentityNamespace                   uint16 = 4
+	AuctionNamespace                    uint16 = 6
+	QueueNamespace                      uint16 = 8
+	LastIndexNamespace                  uint16 = 10
+	NominationNamespace                 uint16 = 12
+	HeapNamespace                       uint16 = 13
+	EconomicsNamespace                  uint16 = 15
+	DANamespace                         uint16 = 16
+	RequestRecordNamespace              uint16 = 18
+	PaymentItemNamespace                uint16 = 19
+	HeapNodeNamespace                   uint16 = 20
+	OutboxNamespace                     uint16 = 21
+	KeyRecordNamespace                  uint16 = 22
+	PendingKeyNamespace                 uint16 = 23
+	PendingCreationByApplicantNamespace uint16 = 24
+	PendingRotationBySequencerNamespace uint16 = 25
+	PendingValidatorKeyNamespace        uint16 = 26
+	PendingKeyCountNamespace            uint16 = 27
+	PendingKeySequencesNamespace        uint16 = 28
+	MaxPendingPrincipal                        = 1<<31 - 1 // Fixed bound for consensus heap indexes across architectures.
+	PaymentLimit                               = 16
+	MaturityLimit                              = 16
 )
 
 type Identity struct {
@@ -79,6 +84,7 @@ type RequestRecord struct {
 	ID                                           [32]byte
 	Sequence, Entity, Amount, MatureAt, EnqueueE uint64
 	AcceptedHeight, AcceptedTime, QueuePosition  uint64
+	PendingSinceH, ExpiresAtH                    uint64
 	Kind, Status                                 uint8
 	Applicant, Recipient                         Address
 }
@@ -89,6 +95,8 @@ const (
 	Reserved
 	Paid
 	PendingKey
+	Cancelled
+	Expired
 )
 
 type PaymentMeta struct{ Head, Tail, NextIndex uint64 }
@@ -131,7 +139,10 @@ func (h maturityHeap) Pop() any {
 }
 
 func storeItem[T any](tree *Tree, ns uint16, index uint64, value *T) error {
-	k := indexKey(index)
+	return storeLedgerValue(tree, ns, indexKey(index), value)
+}
+
+func storeLedgerValue[T any](tree *Tree, ns uint16, key []byte, value *T) error {
 	data, err := nativeCodec.MarshalSSZ(value)
 	if err != nil {
 		return err
@@ -140,14 +151,22 @@ func storeItem[T any](tree *Tree, ns uint16, index uint64, value *T) error {
 	if err != nil {
 		return err
 	}
-	_, err = tree.PutLedgerValue(ns, k, root, data)
+	_, err = tree.PutLedgerValue(ns, key, root, data)
 	return err
 }
-func readItem[T any](tree *Tree, ns uint16, index uint64) (v T) {
-	path := hash(keyDomain, tree.network[:], le16(ns), indexKey(index))
-	n := tree.leafAt(path)
-	if n == nil {
+
+func readItem[T any](tree *Tree, ns uint16, index uint64) T {
+	v, exists := readLedgerValue[T](tree, ns, indexKey(index))
+	if tree.Err() == nil && !exists {
 		tree.fault = errors.New("missing native ledger item")
+	}
+	return v
+}
+
+func readLedgerValue[T any](tree *Tree, ns uint16, key []byte) (v T, exists bool) {
+	path := hash(keyDomain, tree.network[:], le16(ns), key)
+	n := tree.leafAt(path)
+	if tree.Err() != nil || n == nil {
 		return
 	}
 	if err := nativeCodec.UnmarshalSSZ(&v, n.data); err != nil {
@@ -157,8 +176,9 @@ func readItem[T any](tree *Tree, ns uint16, index uint64) (v T) {
 	root, err := nativeCodec.HashTreeRoot(&v)
 	if err != nil || hash(leafDomain, path[:], le16(ns), le16(1), root[:]) != n.hash {
 		tree.fault = errors.New("invalid native ledger preimage")
+		return
 	}
-	return
+	return v, true
 }
 func (s *BidState) Request(sequence uint64) (RequestRecord, bool) {
 	if sequence == 0 || sequence > s.ConsumedSequence {
@@ -256,7 +276,7 @@ func (s *BidState) commitConfig() error {
 	if err := putValue(&s.Tree, AuctionNamespace, nil, &params); err != nil {
 		return err
 	}
-	econ := struct{ Slash, Reward, Jail, Delay uint64 }{s.SlashGwei, s.FixedReward, s.JailSeconds, s.Delay}
+	econ := struct{ Slash, Reward, Jail, Delay, KeyRevealTimeout uint64 }{s.SlashGwei, s.FixedReward, s.JailSeconds, s.Delay, s.KeyRevealTimeout}
 	if err := putValue(&s.Tree, EconomicsNamespace, nil, &econ); err != nil {
 		return err
 	}

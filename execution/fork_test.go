@@ -40,12 +40,12 @@ func TestHubForkPredecessor(t *testing.T) {
 		badRelease  int
 		reason      string
 	}{
-		{"wrong code", 0, 1, HubLayoutID, 0, "hub predecessor code hash mismatch"},
+		{"wrong code", 0, 1, oldHubLayoutID, 0, "hub predecessor code hash mismatch"},
 		{"skipped", 1, 0, HubLayoutID, 0, "hub predecessor release position mismatch"},
 		{"already applied", 2, 2, HubLayoutID, 0, "hub predecessor release position mismatch"},
 		{"wrong layout", 0, 0, common.Hash{}, 0, "hub predecessor layout mismatch"},
-		{"wrong intermediate", 0, 0, HubLayoutID, 1, "unapproved Hub successor code"},
-		{"wrong final", 0, 0, HubLayoutID, 2, "unapproved Hub successor code"},
+		{"wrong intermediate", 0, 0, oldHubLayoutID, 1, "unapproved Hub successor code"},
+		{"wrong final", 0, 0, oldHubLayoutID, 2, "unapproved Hub successor code"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
@@ -68,7 +68,7 @@ func TestHubForkPredecessor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	base.SetState(hub, hubLayoutSlot, HubLayoutID)
+	base.SetState(hub, hubLayoutSlot, oldHubLayoutID)
 	base.SetCode(hub, f.Releases[0].Code, tracing.CodeChangeGenesis)
 	db := &observedHubState{StateDB: base.Copy()}
 	if err := f.apply(db, hub, 1, 4); err != nil {
@@ -76,7 +76,7 @@ func TestHubForkPredecessor(t *testing.T) {
 	}
 	one, two := common.BytesToHash([]byte{1}), common.BytesToHash([]byte{2})
 	want := []hubReleaseWrite{{common.Hash{}, one, f.Releases[1].Hash}, {one, two, f.Releases[2].Hash}}
-	if !slices.Equal(db.writes, want) {
+	if !slices.Equal(db.writes, want) || db.GetState(hub, hubLayoutSlot) != HubLayoutID {
 		t.Fatalf("release writes: %v", db.writes)
 	}
 	db.writes = nil

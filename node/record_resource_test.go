@@ -36,12 +36,8 @@ import (
 func TestMaximumNormalRevealDictionary(t *testing.T) {
 	t.Parallel()
 	f := newRequestNodes(t, testgenesis.Approved(t))
-	var requests [][]byte
-	for i := range protocol.MaxKeyRevealsPerCandidate {
-		requests = append(requests, f.createSequencer(byte(10+i), 1))
-	}
-	f.normal(requests...)
-	reveals := f.creationReveals(1, len(requests))
+	f.normal(f.creationTransactions(protocol.MaxKeyRevealsPerCandidate, 1)...)
+	reveals := f.creationReveals(1, protocol.MaxKeyRevealsPerCandidate)
 	f.withReveals(reveals)
 	domain := protocol.BlockIDDomain(f.n.profile.BlockDomain)
 	m, blobs, err := da.BuildBatch([][]byte{f.steps[len(f.steps)-1].Record}, domain)
@@ -259,16 +255,11 @@ func TestRecordSizeEnvelope(t *testing.T) {
 
 func fullResourceBidSet(t *testing.T, f *requestHistory) []consensus.Offer {
 	t.Helper()
-	admin, err := crypto.ToECDSA(common.LeftPadBytes([]byte{4}, 32))
-	if err != nil {
-		t.Fatal(err)
-	}
-	setup := [][]byte{f.tx(3, crypto.PubkeyToAddress(admin.PublicKey), 40000000, "")}
+	setup := f.creationTransactions(protocol.MaxSequencers-2, f.n.native.MinBond+1)
 	var permissions [][]byte
 	offers := []consensus.Offer{{Index: 2, Signer: f.other, Input: protocol.Input{BidGwei: 1}}}
 	for i := 3; i <= protocol.MaxSequencers; i++ {
 		key := byte(i + 7)
-		setup = append(setup, f.createSequencer(key, f.n.native.MinBond+1))
 		permissions = append(permissions, f.tx(4, f.n.frozen.Hub, 0, "authorizeSequencer", uint64(i), true))
 		signer := sequencerSigner(t, t.TempDir(), key)
 		t.Cleanup(func() {

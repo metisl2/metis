@@ -43,6 +43,8 @@ pub(crate) fn request_pop_digest(
 pub const REQUEST_TYPE: u8 = 0x70;
 pub const KEY_REVEAL_TYPE: u8 = 0x72;
 pub const ITEM_BYTES: usize = 16 * 32;
+const INITIAL_SCHEMA: &[u8] = b"METIS_REQUEST_INITIAL";
+const CURRENT_SCHEMA: &[u8] = b"METIS_REQUEST_KEY_REVEAL";
 pub mod kind {
     pub const TOP_UP: u8 = 0;
     pub const FUND_REWARDS: u8 = 1;
@@ -80,32 +82,33 @@ sol! {
        bytes32 keyID;
    }
 }
+pub(crate) const MAX_REQUEST_PREFIX: usize = 16;
+
 pub fn decode_prefix(raw: &[u8], current_from: u64) -> Result<Vec<HubRequest>> {
-    const MAX_ITEMS: usize = 16;
     ensure!(
-        raw.len() <= 64 + MAX_ITEMS * (64 + ITEM_BYTES),
+        raw.len() <= 64 + MAX_REQUEST_PREFIX * (64 + ITEM_BYTES),
         "Hub prefix exceeds byte budget"
     );
     let items =
         <sol_data::Array<sol_data::Bytes> as alloy_sol_types::SolType>::abi_decode_validate(raw)?;
     ensure!(
-        items.len() <= MAX_ITEMS && items.abi_encode() == raw,
+        items.len() <= MAX_REQUEST_PREFIX && items.abi_encode() == raw,
         "noncanonical Hub prefix"
     );
     items
         .into_iter()
         .map(|item| {
             ensure!(item.len() == ITEM_BYTES, "invalid Hub item length");
-            let initial = item.starts_with(b"METIS_REQUEST_INITIAL");
+            let initial = item.starts_with(INITIAL_SCHEMA);
             let request = if initial {
                 HubRequest::abi_decode_params_validate(&item)?
             } else {
                 HubRequest::abi_decode_validate(&item)?
             };
             let label = if initial {
-                b"METIS_REQUEST_INITIAL".as_slice()
+                INITIAL_SCHEMA
             } else {
-                b"METIS_REQUEST_CURRENT".as_slice()
+                CURRENT_SCHEMA
             };
             let mut schema = [0; 32];
             schema[..label.len()].copy_from_slice(label);

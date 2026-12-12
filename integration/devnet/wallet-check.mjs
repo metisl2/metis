@@ -97,7 +97,8 @@ async function run() {
   const traceConfig = { tracer: "callTracer", tracerConfig: { withLog: true } };
   assert.equal(await client.getChainId(), chain.id);
   const nativeHead = await client.request({ method: "metis_getCommonHead" });
-  assert.deepEqual(nativeHead, (await api(root, "full", "/committed/" + nativeHead.H)).Head);
+  const installedHead = (await api(root, "full", "/committed/" + nativeHead.H)).Head;
+  assert.deepEqual(nativeHead, { ...installedHead, height: toHex(installedHead.H) });
   const signed = await client.request({
     method: "metis_getSignedRecord",
     params: [toHex(nativeHead.H)],

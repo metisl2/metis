@@ -117,6 +117,7 @@
     ],
     "decisionWindow": {"unit": "consensus seconds", "noticeLead": 1, "recoveryStart": "strictly after original Selection.RevealDeadline + noticeLead", "deadline": "DecisionWindowStart + Open.RevealWindow", "arithmetic": "checked uint64"},
     "daPriceSource": "authenticated parent L1Anchor and parent native DA parameters",
+    "keyRevealFees": "derive CL actions in native replay and apply the authenticated Escrow balance and storage transition in State replay; see state/key-reveal.json; no fee or tip fields in the unsigned input, dictionary or AuthList",
     "keyRevealFaultLocator": "required for predicate 3, absent from all other predicates",
     "candidateReveals": "List[KeyRevealCommitment,16], fixed 74-byte elements, shared with 0x72",
     "decisionEvidenceSelectors": {"none": 0, "keyRevealFaultLocator": 1},

@@ -67,7 +67,7 @@ func executionGenesis(m Manifest, o origin, artifacts string) (*core.Genesis, er
 	}
 	specs := []deployment{
 		{"L1Origin", a.L1Origin, []any{o}},
-		{hub, a.L2RequestHub, []any{m.HubOwner, m.Instance}},
+		{hub, a.L2RequestHub, []any{m.HubOwner, m.Instance, m.KeyRevealDAFeeWei.ToInt()}},
 		{"L2DepositEscrow", a.L2DepositEscrow, nil},
 		{"L2Treasury", a.L2Treasury, []any{m.TreasuryOwner}},
 		{"L2DAFeeVault", a.L2DAFeeVault, nil},
@@ -112,6 +112,10 @@ func executionGenesis(m Manifest, o origin, artifacts string) (*core.Genesis, er
 	}
 	if err := constructAlloc(env, artifacts, alloc, specs, precompiles); err != nil {
 		return nil, err
+	}
+	escrow := alloc[a.L2DepositEscrow]
+	if crypto.Keccak256Hash(escrow.Code) != development.DepositEscrowCodeHash {
+		return nil, errors.New("unapproved deposit escrow runtime")
 	}
 	if m.Migration != nil && len(m.Migration.Principals) > 0 {
 		// The approved Hub layout packs exported and allocated uint64 counters at slot 3.

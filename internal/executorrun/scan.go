@@ -14,7 +14,6 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 
 	"github.com/metisl2/metis/executor/imt"
@@ -22,9 +21,15 @@ import (
 	"github.com/metisl2/metis/executor/scheduler"
 	"github.com/metisl2/metis/executor/txmanager"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/abimethod"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol/bridge"
 	metisrpc "github.com/metisl2/metis/rpc"
+)
+
+var (
+	latestOriginSelector       = abimethod.Selector("latest()")
+	authenticatedRootsSelector = abimethod.Selector("authenticatedRoots(bytes32)")
 )
 
 type originProof struct {
@@ -181,11 +186,11 @@ func (round *scanRound) resolveOrigin(ctx context.Context) error {
 		return errors.New("indexed finalized source differs from applied L1Origin")
 	}
 	// Compute the retained projection key through the deployed protocol's identity method.
-	raw, err := w.client.CallContractAtHash(ctx, ethereum.CallMsg{To: new(genesis.OriginAddress()), Data: crypto.Keccak256([]byte("latest()"))[:4]}, view.Block.Hash())
+	raw, err := w.client.CallContractAtHash(ctx, ethereum.CallMsg{To: new(genesis.OriginAddress()), Data: latestOriginSelector[:]}, view.Block.Hash())
 	if err != nil {
 		return err
 	}
-	id, err := w.readWord(ctx, genesis.OriginAddress(), "identity((uint64,uint64,bytes32,bytes32,bytes32,bytes32))", raw, view.Block.Hash())
+	id, err := w.readWord(ctx, genesis.OriginAddress(), originIdentitySelector, raw, view.Block.Hash())
 	if err != nil {
 		return err
 	}
@@ -323,7 +328,7 @@ func (round *scanRound) rootAuthority(ctx context.Context, root bridge.RootIdent
 	if err != nil {
 		return originProof{}, err
 	}
-	cacheCall := append(crypto.Keccak256([]byte("authenticatedRoots(bytes32)"))[:4:4], rootID[:]...)
+	cacheCall := append(authenticatedRootsSelector[:], rootID[:]...)
 	cached, err := w.client.CallContractAtHash(ctx, ethereum.CallMsg{To: &w.cfg.Dispatcher, Data: cacheCall}, view.Block.Hash())
 	if err != nil {
 		return originProof{}, err
@@ -439,7 +444,7 @@ func (round *scanRound) process(ctx context.Context, job candidate) (bool, error
 		return false, errors.New("indexed source nonce mismatch")
 	}
 
-	outcome, err := w.readWord(ctx, w.cfg.Dispatcher, "outcomes(bytes32)", commit.MessageID[:], view.Block.Hash())
+	outcome, err := w.readWord(ctx, w.cfg.Dispatcher, outcomesSelector, commit.MessageID[:], view.Block.Hash())
 	if err != nil {
 		return false, err
 	}

@@ -53,6 +53,7 @@ mod tests {
     use alloy_eips::eip2718::Encodable2718;
     use alloy_primitives::{Signature, hex};
     use serde_json::Value;
+
     #[test]
     fn fee_vectors() {
         let vectors: Value =

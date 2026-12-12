@@ -11,14 +11,18 @@ import (
 
 func TestKeyRevealPolicyClassification(t *testing.T) {
 	network := protocol.NetworkInstanceID{1}
-	state := BidState{Tree: *New(network)}
-	reveal := protocol.KeyRevealCommitment{Sequence: 1, Algorithm: 2, KeyID: protocol.ConsensusKeyID(network, 2, []byte{3})}
-	request := protocol.HubRequest{Schema: protocol.RequestSchema, Instance: network, Sequence: reveal.Sequence, Kind: protocol.AppointValidator, EnqueuedHeight: 1,
-		KeyID: reveal.KeyID}
-	ctx := RequestContext{Instance: network, Height: 1, Parent: &state, SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Profile)}
-	if _, err := state.consumeRequest(ctx, request, false); err != nil {
+	state := BidState{Tree: *New(network), KeyRevealTimeout: 256}
+	if err := state.storePendingKeySequences(PendingKeySequences{}, 0); err != nil {
 		t.Fatal(err)
 	}
+	reveal := protocol.KeyRevealCommitment{Sequence: 1, Algorithm: 2, KeyID: protocol.ConsensusKeyID(network, 2, []byte{3})}
+	request := protocol.HubRequest{Schema: protocol.RequestSchema, Instance: network, Sequence: reveal.Sequence, Kind: protocol.AppointValidator, EnqueuedHeight: 1,
+		KeyID: reveal.KeyID, Recipient: [20]byte{1}}
+	ctx := RequestContext{Instance: network, Height: 1, Parent: &state, SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Profile)}
+	if _, err := state.consumeRequest(ctx, request, false, new(EndBlockResolution)); err != nil {
+		t.Fatal(err)
+	}
+	ctx.Height = 2
 	if err := ctx.AuthenticateKeyRevealCommitments([]protocol.KeyRevealCommitment{reveal}, nil); !errors.Is(err, ErrInvalidKeyReveal) || !errors.Is(err, protocol.ErrUnsupportedSignatureAlgorithm) {
 		t.Fatalf("pending request for an unapproved algorithm: %v", err)
 	}

@@ -19,9 +19,9 @@ const (
 )
 
 var (
-	AnnounceKeyReveals  = method{"announce-key-reveals", KeyRevealInventoryLimit * keyRevealMetadataBytes, 0, false, false}
-	KeyRevealInventory  = method{"get-key-reveal-inventory", protocol.KeyRevealCommitmentBytes, KeyRevealInventoryLimit * keyRevealMetadataBytes, false, false}
-	KeyRevealsByRequest = method{"get-key-reveals", KeyRevealPullLimit * keyRevealMetadataBytes, keyRevealResponseBytes, false, false}
+	AnnounceKeyReveals  = method{"key_reveal/announce", KeyRevealInventoryLimit * keyRevealMetadataBytes, 0, false, false}
+	KeyRevealInventory  = method{"key_reveal/inventory", protocol.KeyRevealCommitmentBytes, KeyRevealInventoryLimit * keyRevealMetadataBytes, false, false}
+	KeyRevealsByRequest = method{"key_reveal/get", KeyRevealPullLimit * keyRevealMetadataBytes, keyRevealResponseBytes, false, false}
 )
 
 type KeyRevealAnnouncement struct {

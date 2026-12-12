@@ -18,6 +18,7 @@ const tree = {
     run: null,
     status: null,
     version: null,
+    "key-reveal": { fee: null, admission: null },
     genesis: {
       generate: null,
       build: null,
@@ -96,6 +97,18 @@ function check(binary, path, children) {
 }
 
 for (const [binary, commands] of Object.entries(tree)) check(binary, [], commands);
+execute("metis-node", ["key-reveal", "fee", "--sequence", "1"], /required.*rpc/);
+execute("metis-node", ["key-reveal", "fee", "--sequence", "1", "--rpc="], /nonempty --rpc/);
+execute(
+  "metis-node",
+  ["key-reveal", "fee", "--rpc", "absent", "--sequence", "0"],
+  /positive Hub sequence/,
+);
+execute(
+  "metis-node",
+  ["key-reveal", "admission", "--rpc", "absent", "--applicant", "bad"],
+  /invalid applicant address/,
+);
 execute("metis-node", ["init", "--network", "absent"], /required.*datadir/);
 execute("metis-node", ["init", "--network", "absent", "--datadir="], /nonempty --datadir/);
 execute("metis-node", ["db", "verify", "--network", "absent", "--datadir="], /nonempty --datadir/);

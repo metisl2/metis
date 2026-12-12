@@ -153,7 +153,41 @@ func TestCandidateTransactions(t *testing.T) {
 	}
 }
 
-func candidateChain(t *testing.T, img *genesis.Image) *core.BlockChain {
+func BenchmarkNormalWithoutKeyRequests(b *testing.B) {
+	img := testgenesis.Approved(b)
+	chain := candidateChain(b, img)
+	parent := chain.CurrentHeader()
+	db, err := chain.StateAt(parent.Root, parent.Number, parent.Time)
+	if err != nil {
+		b.Fatal(err)
+	}
+	header, err := execution.NormalHeader(chain.Config(), parent, 0, img.Commitments.GenesisBlockID, parent.Time+1, common.Hash{}, common.Address{19: 0x42})
+	if err != nil {
+		b.Fatal(err)
+	}
+	key, err := crypto.ToECDSA(common.Hash{31: 3}.Bytes())
+	if err != nil {
+		b.Fatal(err)
+	}
+	recipient := common.Address{19: 0x43}
+	tx, err := types.SignNewTx(key, types.LatestSigner(chain.Config()), &types.DynamicFeeTx{
+		ChainID: chain.Config().ChainID, GasFeeCap: big.NewInt(2 * params.GWei), GasTipCap: big.NewInt(1),
+		Gas: params.TxGas, To: &recipient, Value: big.NewInt(1),
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	frozen := img.FrozenExecution()
+	txs := types.Transactions{tx}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err = execution.ExecuteNormal(b.Context(), chain, parent, db, header, txs, frozen, true); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func candidateChain(t testing.TB, img *genesis.Image) *core.BlockChain {
 	t.Helper()
 	disk := rawdb.NewMemoryDatabase()
 	t.Cleanup(func() {

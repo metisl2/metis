@@ -68,6 +68,7 @@ type Manifest struct {
 	Sequencers             []Member
 	LiquidRecipient        common.Address
 	HubOwner               common.Address
+	KeyRevealDAFeeWei      *hexutil.Big
 	TreasuryOwner          common.Address
 	DAOwner                common.Address
 	ExecutorOwner          common.Address
@@ -104,7 +105,7 @@ type origin struct {
 type sequencer = state.SequencerRole
 type bond = state.Bond
 type discipline = state.Discipline
-type economics struct{ SlashGwei, FixedRewardGwei, JailSeconds, WithdrawalDelaySeconds uint64 }
+type economics struct{ SlashGwei, FixedRewardGwei, JailSeconds, WithdrawalDelaySeconds, KeyRevealTimeout uint64 }
 type auction struct{ MinBondGwei, MaxBidGwei uint64 }
 type custody = state.Custody
 type queues struct{ FIFOHead, FIFOTail, NextWithdrawalIndex uint64 }
@@ -121,9 +122,10 @@ var codec = dynssz.NewDynSsz(nil)
 //go:embed profile.json
 var profileBytes []byte
 var development struct {
-	ExecutionConfig executionConfig
-	HubCodeHashes   [3]common.Hash
-	SystemAddresses json.RawMessage // Fixed protocol addresses are also published for Rust and JavaScript.
+	ExecutionConfig       executionConfig
+	HubCodeHashes         [3]common.Hash
+	DepositEscrowCodeHash common.Hash
+	SystemAddresses       json.RawMessage // Fixed protocol addresses are also published for Rust and JavaScript.
 
 	ProtocolProfileID, ExecutionProfileID, AuthenticationVersion, BlockIDDomain common.Hash
 	ExecutionGasLimit, OriginCapacity                                           uint64
@@ -226,6 +228,8 @@ func native(m Manifest, a l1source.Anchor, authority l1source.Authority) ([]Reco
 		{state.LastIndexNamespace, nil, &struct{ LastIndex uint64 }{uint64(len(m.Sequencers))}},
 		{state.HeapNamespace, nil, &struct{ HeapSize uint64 }{uint64(len(pending))}},
 		{state.HubConsumptionNamespace, nil, &struct{ ConsumedSequence uint64 }{uint64(len(due) + len(pending))}},
+		{state.PendingKeyCountNamespace, nil, new(uint64)},
+		{state.PendingKeySequencesNamespace, nil, new(state.PendingKeySequences)},
 		{state.EconomicsNamespace, nil, &m.Economics},
 		{state.DANamespace, nil, &m.DA},
 		{initialSupply, nil, &struct{ InitialSupplyGwei uint64 }{m.SupplyGwei}},
@@ -316,6 +320,10 @@ func (m Manifest) validateNativeGenesis() (*big.Int, error) {
 	}
 	if m.Economics.JailSeconds > state.MaxDurationSeconds || m.Economics.WithdrawalDelaySeconds > state.MaxDurationSeconds {
 		return nil, errors.New("genesis duration outside profile range")
+	}
+	if m.KeyRevealDAFeeWei == nil || m.KeyRevealDAFeeWei.ToInt().Sign() < 0 || m.KeyRevealDAFeeWei.ToInt().BitLen() > 256 ||
+		m.Economics.KeyRevealTimeout < state.MinKeyRevealTimeout || m.Economics.KeyRevealTimeout > state.MaxKeyRevealTimeout {
+		return nil, errors.New("invalid genesis key reveal fee or timeout")
 	}
 	if m.Economics.SlashGwei > m.MinBondGwei || m.DA.Rate == 0 || m.DA.BlobWeight|m.DA.ExecutionWeight == 0 || m.DA.Minimum > m.DA.Maximum {
 		return nil, errors.New("invalid genesis parameters")

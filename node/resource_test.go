@@ -127,15 +127,7 @@ func TestFullOriginQueueAndMinBond(t *testing.T) {
 		t.Run(strconv.FormatUint(minimum, 10), func(t *testing.T) {
 			f := newRequestNodes(t, testgenesis.ApprovedFrom(t, dir))
 			setResourceSource(f, f.n.image.Anchor())
-			adminKey, err := crypto.ToECDSA(common.LeftPadBytes([]byte{4}, 32))
-			if err != nil {
-				t.Fatal(err)
-			}
-			setup := [][]byte{f.tx(3, crypto.PubkeyToAddress(adminKey.PublicKey), 40000000, "")}
-			for i := range protocol.MaxSequencers - 2 {
-				setup = append(setup, f.createSequencer(byte(10+i), 1))
-			}
-			f.normal(setup...)
+			f.normal(f.creationTransactions(protocol.MaxSequencers-2, 1)...)
 			f.withReveals(f.creationReveals(1, protocol.MaxSequencers-2))
 			setMin := func(minimum uint64) []byte {
 				return f.tx(4, f.n.frozen.Hub, 0, "setParameters", uint64(2), [5]uint64{minimum, 200, 1})
@@ -156,7 +148,7 @@ func TestFullOriginQueueAndMinBond(t *testing.T) {
 			setResourceSource(f, next)
 			requests := [][]byte{setMin(minimum)}
 			for range 2 * protocol.MaxRequestPrefix {
-				requests = append(requests, f.tx(3, f.n.frozen.Escrow, 1, "deposit", protocol.FundRewards, uint64(0), common.HexToAddress("0xc0ffee")))
+				requests = append(requests, f.tx(3, f.n.frozen.Hub, 1, "deposit", protocol.FundRewards, uint64(0), common.HexToAddress("0xc0ffee")))
 			}
 			f.normal(requests...)
 			if f.n.native.MinBond != minimum || f.n.source.applied == f.n.source.parentRoot || f.el().GetBalance(f.n.frozen.Escrow).CmpUint64((protocol.MaxRequestPrefix+1)*params.GWei) != 0 {
@@ -411,18 +403,16 @@ func fullBlockSystemWork(t *testing.T, f *requestHistory, history *l1source.Hist
 	for range state.PaymentLimit {
 		txs = append(txs, f.tx(3, f.n.frozen.Hub, 0, "request", protocol.WithdrawPrincipal, uint64(1), recipient, uint64(1)))
 	}
-	for i := range protocol.MaxRequestPrefix {
-		txs = append(txs, f.createSequencer(byte(10+i), 1))
-	}
+	txs = append(txs, f.creationTransactions(protocol.MaxRequestPrefix, 1)...)
 	f.normal(txs...)
 	f.clock += 5
 
 	// A full block resolves the earlier key commitments and exports another funded prefix.
 	txs = nil
 	for range protocol.MaxRequestPrefix {
-		txs = append(txs, f.tx(3, f.n.frozen.Escrow, 1, "deposit", protocol.FundRewards, uint64(0), recipient))
+		txs = append(txs, f.tx(3, f.n.frozen.Hub, 1, "deposit", protocol.FundRewards, uint64(0), recipient))
 	}
-	txs = append(txs, f.tx(3, f.n.frozen.Escrow, 1, "deposit", protocol.TopUp, uint64(protocol.MaxSequencers+1), recipient))
+	txs = append(txs, f.tx(3, f.n.frozen.Hub, 1, "deposit", protocol.TopUp, uint64(protocol.MaxSequencers+1), recipient))
 	if history != nil {
 		for _, n := range []*Node{f.n, f.replica} {
 			if err := n.StageHistory(history); err != nil {
@@ -578,8 +568,9 @@ func fullBlockSystemWork(t *testing.T, f *requestHistory, history *l1source.Hist
 	}
 	db := f.el()
 	vaultDelta := new(big.Int).Sub(db.GetBalance(f.n.frozen.DAVault).ToBig(), vaultBefore)
+	wantVault := new(big.Int).SetUint64(uint64(len(txs)) * 128 * price)
 	const expectedEscrow = 3 * params.GWei // Two refundable and one still queued.
-	if db.GetBalance(f.n.frozen.Escrow).CmpUint64(expectedEscrow) != 0 || db.GetBalance(recipient).CmpUint64(state.PaymentLimit*params.GWei) != 0 || vaultDelta.Cmp(new(big.Int).SetUint64(uint64(len(txs))*128*price)) != 0 {
+	if db.GetBalance(f.n.frozen.Escrow).CmpUint64(expectedEscrow) != 0 || db.GetBalance(recipient).CmpUint64(state.PaymentLimit*params.GWei) != 0 || vaultDelta.Cmp(wantVault) != 0 {
 		t.Fatal("incorrect escrow, payment or DA balance after full block")
 	}
 	wantTreasury := new(big.Int).Mul(h.BaseFee, new(big.Int).SetUint64(limit))

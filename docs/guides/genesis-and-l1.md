@@ -1,5 +1,7 @@
 # Genesis and Local Ethereum L1
 
+The Genesis manifest requires `Economics.KeyRevealTimeout` in consensus heights and `KeyRevealDAFeeWei` as a hexadecimal Wei quantity. The development manifest uses 256 heights and `0x77000` Wei. Set the deployment price explicitly, including `"0x0"` if no DA fee is needed.
+
 ## Build Fresh Genesis Offline
 
 A fresh network package contains `manifest.json`, `authority.json`, `evidence.json`, `execution.l2state`, and the approved `commitments.json`. A scheduled Hub upgrade also requires the supplied `0x<code-hash>.bin` files. Distribute these files together.

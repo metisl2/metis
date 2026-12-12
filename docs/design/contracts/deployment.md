@@ -290,9 +290,9 @@ The addresses in the following table are entirely in the `0x42000000000000000000
 | 000A | L2ETH | P1 | Fixed address, unified compatibility with old Layout Runtime, real supply support; dedicated Mint permissions |
 | 0010 | LegacyTokenController (only for legacy-migrate) | P1 | Original L2StandardBridge address and actual compatible layout; fixed Outbox/Dispatcher/Asset Registry; no Owner |
 | 1000 | L1Origin | P0 | Real Parent Anchor projection, circular legal initial state |
-| 1100 | L2RequestHub | P0 | Legal Owner, Unique FIFO Initial State |
-| 1101 | L2DepositEscrow | P1 | Hub, Initial Actual Hosting State |
-| 1102 | L2Treasury | P1 | Owner, Actual Legal Balance, Escrow |
+| 1100 | L2RequestHub | P0 | Owner, empty FIFO, fixed DepositEscrow for fund locks |
+| 1101 | L2DepositEscrow | P1 | Fixed Hub as lock caller, empty principal and fee records, zero liability |
+| 1102 | L2Treasury | P1 | Owner, native balance, fixed RequestHub for reward-pool funding |
 | 1103 | L2DAFeeVault | P1 | DARegistry, Real Balance; Core Activation |
 | 1105 | L2DARegistry | P1 | Non-zero DA Owner, pendingOwner initial state |
 | 1106 | L2ExecutorRegistry | P1 | owner, pendingOwner, executor |
@@ -319,11 +319,14 @@ The addresses in the following table are entirely in the `0x42000000000000000000
 | L1Settlement setDAPublisher/setProver | Settlement Owner | Two sets are independent; historical roots/proof bypassing rights are not granted |
 | `publishDA` / `acceptRange` | Corresponding Authorization Address | True BLOBHASH/Full official coverage/Continuous parent anchor/True Proof; Wrapper self-authentication |
 | registerFinalizedCheckpoint / authenticateAcceptedFinality | Public | Strict History/Proof, precise ID; no arbitrary setRoot/setFinalized |
-| L1Origin setter / Hub dequeue / Escrow sync | SYSTEM_ADDRESS | Fixed target/selector/code, actual system scope, zero value, standard budget |
+| L1Origin setter / Hub dequeue / Escrow fee pricing and resolution | SYSTEM_ADDRESS | Fixed target, selector and code, zero value and bounded system gas |
 | Hub native request management | Hub Owner | Only real join permissions are allowed; CL is accepted in the legal order, and the next H takes effect |
 | Hub Entity/Revenue Request | Actual business caller | CL Freezing Permissions, Real Historical Beneficiaries, Sequential Check |
-| Escrow Payment/Public Investment → Hub | Actual payee / Fixed Escrow transfer | Real whole Gwei, original applicant/payer/refund address, same serial number |
-| DepositEscrow refund | Public | Rejected: Original gold, frozen recipient, actual balance |
+| Hub `deposit` / `createSequencer` | Actual payer, with one-time authorization for creation | Whole-Gwei principal, exact payable value, actual applicant and fixed refund address |
+| Escrow `lockDeposit` / `lockKeyRevealTip` | Fixed L2RequestHub | Each record uses the Hub sequence. Creation locks principal and Tip in separate records in the same transaction that pays the DA Vault. |
+| Escrow `claimRefund` / `claimKeyRevealFeeRefund` | Public | Pay the fixed recipient of a refundable record once |
+| Escrow `increaseKeyRevealTip` | Public | Positive Wei contribution in PendingAdmission or PendingReveal |
+| Hub `setKeyRevealDAFee` | Hub Owner | Set the fixed Wei fee for subsequent submissions |
 | Treasury withdraw/fundRewardPool | Treasury Owner | Actual balance, pool funds, fixed capital injection targets, and shared protection |
 | DARegistry Ownership | Current DA Owner/pendingOwner | Two stages, no renounce; no other entity rights |
 | Two-Operation Vault Withdraw | Current DARegistry.owner() | Entry snapshot, actual balance per pool, feature activation; no Executor query |
@@ -406,7 +409,7 @@ specification for each group includes positive, negative, boundary, resource, an
 | --- | --- | --- |
 | SC01 Permissions and Upgrades | Owner nomination/cancellation/replacement/acceptance, zero address/renounce, EOA/contract Owner, direct caller/wrapper, Pauser only pauses, business Owner attempts code modification, L1 ProxyAdmin/initialization isolation, cross-role/cross-pool permissions | No arbitrary access or fund bypass; business and upgrade are decentralized, and historical authorizations are not redefined. V13/V60/V75; G-B/F/G |
 | SC02 L1Origin | Real Genesis, K=1/multiple records, L1 height, UPDATE/INHERIT/continuous CL-only, full identity change, circular coverage and old indexes, wrong domain/wrong hash/eviction, ordinary transaction fake system identity, system failure; different authentication versions within the same Ethereum block, eviction of duplicate positions with the same full identity does not delete the new indexes | Single write per change, no zero calls/writes; strict historical query handling, with parent projection separated from CL new releases. V19/V20/V44/V52/V76, DZ05/08, EX07 |
-| SC03 RequestHub | Global sequence number, type/management queue admission control, Owner transition during backlog, predictive Sequencer ID/actual H, queue capacity, maximum valid prefix, reordering/repetition/missing items, no general cancellation, same H nomination/acceptance/old authorization, EIP-7685 type/bytes; after queuing before upgrade, export/consumption according to original Schema/bytes and historical authorization, stable requestId, historical maximum single item and version framing | Real Queue == Commitment == CL Consumption; REJECTED occupies the sequence number; the native next H takes effect, and legal historical management is queued without retroactive cancellation. V13/V35/V37–V39/V74, DZ04/05 |
+| SC03 RequestHub | Global sequence number, type/management queue admission control, Owner transition during backlog, predictive Sequencer ID/actual H, queue capacity, maximum valid prefix, reordering/repetition/missing items, authenticated PendingKey cancellation and reveal precedence, same H nomination/acceptance/old authorization, EIP-7685 type/bytes; after queuing before upgrade, export/consumption according to original Schema/bytes and historical authorization, stable requestId, historical maximum single item and version framing | Real Queue == Commitment == CL Consumption; REJECTED occupies the sequence number; the native next H takes effect, and historical Hub authorization remains valid and cancellation is a separate queued operation. V13/V35/V37–V39/V74, DZ04/05 |
 | SC04 DepositEscrow | Accuracy/zero amount, actual msg.value linked to sequence number, third-party topup, predicted ID, create/RewardPool injection, actual SubBalance for Accepted, refund for Rejected, duplicate/incorrect requestId/forced transfer, refund callback/failure, real CL/EL rollback, Treasury refund | Real migration and unique credit are equal; Pending/Accepted: no refunds, Rejected: principal retained, Refunded: no double payment, No candidates submitted: no status. V10–V12/V37/V38/V39, DZ05/13 |
 | SC05 Registry and Finance/DA | DA Owner handover, independent actual balances and withdrawals for two Vaults, visibility of current transaction DA deductions, failure rollback; authorization, revocation, key replacement for the sole executor separated from Owner permissions, Treasury parent penalty and transaction-based BaseFee, restricted funding | Actual balance/direct permissions, entry snapshot; two pools remain separate; no historical DA private debts, no bridge-dependent core DA; no free code modification/fund bypassing. V13/V15/V28–V34/V40–V43/V75, DZ05/13 |
 | SC06 Publication | Real Blob transactions/BLOBHASH, initial complete Manifest, wrapper, subsequent empty Manifest, disordered/non-zero offset, duplicate/multiple authorization conflicts, incorrect count/out-of-bounds/incorrect domain, real carrier mismatch Manifest | True Publication registers idempotent and complete events; there is no per-Blob progress tracking, and no erroneous publications occupy the Accepted status; erroneous registrations cannot be used as coverage. DZ01–03/09, V16–V18 |

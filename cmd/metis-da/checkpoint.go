@@ -15,12 +15,15 @@ import (
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/spf13/cobra"
 
+	"github.com/metisl2/metis/internal/abimethod"
 	"github.com/metisl2/metis/internal/cli"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol"
 )
+
+var escrowSelector = abimethod.Selector("escrow()")
 
 func checkpointCommand() *cobra.Command {
 	cmd := &cobra.Command{
@@ -147,7 +150,7 @@ func writeAccountCut(out io.Writer, openings string, executionHeader []byte, hea
 		return errors.New("historical Hub implementation code mismatch")
 	}
 	// The approved implementation's escrow() getter reads a constructor immutable.
-	raw, _, err := runtime.Execute(cut.HubCode, crypto.Keccak256([]byte("escrow()"))[:4], &runtime.Config{GasLimit: 100000})
+	raw, _, err := runtime.Execute(cut.HubCode, escrowSelector[:], &runtime.Config{GasLimit: 100000})
 	if err != nil || len(raw) != common.HashLength {
 		return errors.New("cannot read historical Hub custody")
 	}

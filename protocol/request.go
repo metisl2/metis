@@ -66,7 +66,7 @@ func (r HubRequest) ID(hub common.Address) common.Hash {
 	return crypto.Keccak256Hash(domain[:], r.Instance[:], hub[:], sequence[:])
 }
 
-var RequestSchema = func() (schema [32]byte) { copy(schema[:], "METIS_REQUEST_CURRENT"); return }()
+var RequestSchema = func() (schema [32]byte) { copy(schema[:], "METIS_REQUEST_KEY_REVEAL"); return }()
 
 var InitialRequestSchema = func() (schema [32]byte) { copy(schema[:], "METIS_REQUEST_INITIAL"); return }()
 var prefixArgs = abi.Arguments{{Type: abiType("bytes[]", nil)}}

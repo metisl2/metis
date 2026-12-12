@@ -2,13 +2,81 @@ package p2p
 
 import (
 	"bytes"
+	"crypto/rand"
+	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	lpcrypto "github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/peer"
+	libprotocol "github.com/libp2p/go-libp2p/core/protocol"
+	ma "github.com/multiformats/go-multiaddr"
 
+	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/protocol"
 )
+
+func TestKeyRevealProtocolNegotiation(t *testing.T) {
+	auth := consensus.RouteAuthority{Instance: common.Hash{1}, ConsensusGenesis: common.Hash{2}, ExecutionGenesis: common.Hash{3}}
+	newPeer := func() *Host {
+		t.Helper()
+		key, _, err := lpcrypto.GenerateEd25519Key(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := NewPublic(key, auth, ma.StringCast("/ip4/127.0.0.1/udp/0/quic-v1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = h.Close() })
+		return h
+	}
+	server, client := newPeer(), newPeer()
+	server.ServeKeyReveals(t.Context(), true, func(protocol.KeyRevealCommitment) []KeyRevealAnnouncement { return nil },
+		func([]KeyRevealAnnouncement) []protocol.KeyRevealSidecar { return nil }, func(peer.ID, []KeyRevealAnnouncement) {})
+	server.ServePublicKeys(t.Context(), true, func(protocol.KeyRecord) ([]byte, error) { return nil, nil })
+	if err := client.Connect(t.Context(), peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	prefix := fmt.Sprintf("/metis/%x/%x/%x/dev/1/", auth.Instance[:], auth.ConsensusGenesis[:], auth.ExecutionGenesis[:])
+	for _, tc := range []struct {
+		method method
+		wire   string
+	}{
+		{AnnounceKeyReveals, "key_reveal/announce"},
+		{KeyRevealInventory, "key_reveal/inventory"},
+		{KeyRevealsByRequest, "key_reveal/get"},
+		{PublicKeysByID, "get-public-keys"},
+	} {
+		t.Run(tc.wire, func(t *testing.T) {
+			want := libprotocol.ID(prefix + tc.wire)
+			if got := server.IDFor(tc.method); got != want {
+				t.Fatalf("method ID %q, want %q", got, want)
+			}
+			if tc.method.compressRequest || tc.method.compressResponse || !keyRevealMethod(tc.method) {
+				t.Fatal("changed method codec or key-material classification")
+			}
+			stream, err := client.NewStream(t.Context(), server.ID(), want)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = stream.Close()
+		})
+	}
+	for _, old := range []string{"announce-key-reveals", "get-key-reveal-inventory", "get-key-reveals"} {
+		stream, err := client.NewStream(t.Context(), server.ID(), libprotocol.ID(prefix+old))
+		if err == nil {
+			_ = stream.Close()
+			t.Fatalf("negotiated retired method %q", old)
+		}
+		if !strings.Contains(err.Error(), "protocols not supported") {
+			t.Fatalf("retired method %q failed after negotiation: %v", old, err)
+		}
+	}
+}
 
 func TestKeyRevealWire(t *testing.T) {
 	vector, err := jsonfile.Read[struct {

@@ -580,7 +580,7 @@ func (n *Node) archiveVaultFlows(rows ethdb.KeyValueWriter, c *execution.Candida
 	if err != nil {
 		return err
 	}
-	flows, err := chainview.ComputeVaultFlows(before, after, c.Block, c.Receipts, n.daPrice(), n.native.Custody.PendingPenaltyGwei)
+	flows, err := chainview.ComputeVaultFlows(before, after, c.Block, c.Receipts, n.daPrice(), n.native.Custody.PendingPenaltyGwei, c.ExecutionRequests)
 	if err != nil {
 		return err
 	}
