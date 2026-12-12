@@ -120,12 +120,12 @@ func answerProbe(s io.Writer, r *bufio.Reader, candidates <-chan []byte) (bool, 
 	return false, nil
 }
 
-func (h *Host) Deliver(ctx context.Context, to, via peer.ID, req []byte, deadlineSecond uint64, receive func(func() ([]byte, error)) error) (window *protocol.CircuitWindow, retErr error) {
+func (h *Host) Deliver(ctx, setup context.Context, to, via peer.ID, req []byte, deadlineSecond uint64, receive func(func() ([]byte, error)) error) (window *protocol.CircuitWindow, retErr error) {
 	ctx, finish := h.request(ctx, deliveryStream, "outbound")
 	defer func() { finish(telemetry.Result(retErr)) }()
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	stream, err := h.NewStream(network.WithAllowLimitedConn(ctx, "selected delivery"), to, h.IDFor(deliveryStream))
+	stream, err := h.NewStream(network.WithAllowLimitedConn(setup, "selected delivery"), to, h.IDFor(deliveryStream))
 	if err != nil {
 		return nil, err
 	}
@@ -133,7 +133,7 @@ func (h *Host) Deliver(ctx context.Context, to, via peer.ID, req []byte, deadlin
 	defer func() { _ = stream.Close() }()
 	stop := context.AfterFunc(ctx, func() { _ = stream.Reset() })
 	defer stop()
-	deadline, _ := ctx.Deadline()
+	deadline, _ := setup.Deadline()
 	if err = stream.SetDeadline(deadline); err != nil {
 		return nil, err
 	}
@@ -156,6 +156,12 @@ func (h *Host) Deliver(ctx context.Context, to, via peer.ID, req []byte, deadlin
 		return &evidence, err
 	}
 	ready := time.Now()
+	// Once READY is obtained, keep the continuous service window through
+	// its closing handshake even when setup shared a budget with a standby.
+	deadline, _ = ctx.Deadline()
+	if err = stream.SetDeadline(deadline); err != nil {
+		return &evidence, err
+	}
 
 	evidence.ReadyNanos = uint64(ready.UnixNano())
 	observeInterval(&evidence, sent, ready)

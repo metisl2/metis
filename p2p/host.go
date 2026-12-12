@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"log/slog"
 	"os"
 	"slices"
@@ -453,33 +454,54 @@ func (h *Host) Resolve(ctx context.Context, g peer.AddrInfo, index uint64) (peer
 
 func (h *Host) connectCandidates(ctx context.Context, g peer.AddrInfo, routes []protocol.SignedRoute, required peer.ID) (peer.ID, error) {
 	last := errors.New("no reachable target route")
-	for i, r := range routes {
-		p := peer.ID(r.Record.Peer)
-		if required != "" && required != p {
-			continue
+	for attempt := range h.candidateAttempts(ctx, g, routes, required) {
+		if attempt.err == nil {
+			return attempt.id, nil
 		}
-		h.lock.Lock()
-		active := h.authority.AllowsRegisteredRoute(&r.Record, routeTime())
-		if active {
-			h.routes[p] = r
-		}
-		h.lock.Unlock()
-		if !active {
-			continue
-		}
-		attempt := ctx
-		cancel := func() {}
-		if deadline, ok := ctx.Deadline(); ok && required == "" && i+1 < len(routes) {
-			attempt, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(routes)-i))
-		}
-		id, err := h.dialCircuit(attempt, g, p)
-		cancel()
-		if err == nil {
-			return id, nil
-		}
-		last = err
+		last = attempt.err
 	}
 	return "", last
+}
+
+type candidateAttempt struct {
+	ctx context.Context
+	id  peer.ID
+	err error
+}
+
+// Keep the per-candidate budget alive through the caller's exchange.
+func (h *Host) candidateAttempts(ctx context.Context, g peer.AddrInfo, routes []protocol.SignedRoute, required peer.ID) iter.Seq[candidateAttempt] {
+	return func(yield func(candidateAttempt) bool) {
+		for i, r := range routes {
+			p := peer.ID(r.Record.Peer)
+			if ctx.Err() != nil {
+				return
+			}
+			if required != "" && required != p {
+				continue
+			}
+			h.lock.Lock()
+			active := h.authority.AllowsRegisteredRoute(&r.Record, routeTime())
+			if active {
+				h.routes[p] = r
+			}
+			h.lock.Unlock()
+			if !active {
+				continue
+			}
+			attempt := ctx
+			cancel := func() {}
+			if deadline, ok := ctx.Deadline(); ok && required == "" && i+1 < len(routes) {
+				attempt, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(routes)-i))
+			}
+			id, err := h.dialCircuit(attempt, g, p)
+			more := yield(candidateAttempt{attempt, id, err})
+			cancel()
+			if !more {
+				return
+			}
+		}
+	}
 }
 
 func (h *Host) dialCircuit(ctx context.Context, g peer.AddrInfo, p peer.ID) (peer.ID, error) {

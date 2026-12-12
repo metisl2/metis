@@ -19,6 +19,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/sec"
 	"github.com/libp2p/go-libp2p/p2p/muxer/yamux"
 	"github.com/libp2p/go-libp2p/p2p/net/swarm"
+	"github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/client"
 	"github.com/libp2p/go-libp2p/p2p/security/noise"
 	ma "github.com/multiformats/go-multiaddr"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -247,8 +248,9 @@ func TestDedicatedRelays(t *testing.T) {
 		if err := standby.Connect(ctx, g); err != nil {
 			t.Fatal(err)
 		}
+		issued := routes[1].Record.Issued - 1
 		registerPeer := func(h *Host) error {
-			r, err := auth.Sign(ctx, signers[1], 1, []byte(h.ID()), routeTime())
+			r, err := auth.Sign(ctx, signers[1], 1, []byte(h.ID()), issued)
 			if err != nil {
 				return err
 			}
@@ -275,6 +277,74 @@ func TestDedicatedRelays(t *testing.T) {
 		p, err := cores[0].connectCandidates(ctx, g, list, "")
 		if err != nil || p != cores[1].ID() {
 			t.Fatalf("reachable candidate %s: %v", p, err)
+		}
+		// Both candidates now have a Circuit. The preferred one has no bid.
+		if _, err := client.Reserve(ctx, standby.Host, g); err != nil {
+			t.Fatal(err)
+		}
+		cores[0].Network().(*swarm.Swarm).Backoff().Clear(standby.ID())
+		var unavailable, wrongWinner atomic.Int32
+		standby.ServeBids(ctx, func(context.Context, peer.ID, protocol.SignedRoute, *protocol.SignedOpen) (protocol.SignedBid, error) {
+			unavailable.Add(1)
+			return protocol.SignedBid{}, errors.New("signer offline")
+		})
+		standby.ServeSelections(ctx, func(context.Context, peer.ID, protocol.SignedRoute, *SelectionPacket) (<-chan []byte, error) {
+			wrongWinner.Add(1)
+			return nil, errors.New("no matching durable bid")
+		})
+		packet := maximumSelectionPacket()
+		cores[1].ServeBids(ctx, func(context.Context, peer.ID, protocol.SignedRoute, *protocol.SignedOpen) (protocol.SignedBid, error) {
+			return packet.Record.Winner, nil
+		})
+		cores[1].ServeSelections(ctx, func(context.Context, peer.ID, protocol.SignedRoute, *SelectionPacket) (<-chan []byte, error) {
+			ready := make(chan []byte, 1)
+			ready <- []byte("winner")
+			return ready, nil
+		})
+		c := AuctionCircuit{Host: cores[0], Gateways: []peer.AddrInfo{g}, Target: 1, Route: routes[0], prepared: [][]protocol.SignedRoute{list}}
+		o := packet.Record.Open
+		o.BidDeadline = routeTime() + 2
+		err = c.Bid(ctx, o, nil, func(read func() (protocol.SignedBid, error)) error {
+			_, err := read()
+			return err
+		})
+		if err != nil || unavailable.Load() != 1 {
+			t.Fatalf("connected candidate prevented bid: %v, attempts %d", err, unavailable.Load())
+		}
+		// A new auction initially discovers the working provider first. Renew
+		// the standby after Bid so a fresh lookup reverses that ordering.
+		c.prepared, c.providers = nil, nil
+		current, err := cores[0].lookupCandidates(ctx, g, 1)
+		if err != nil || len(current) != 2 || peer.ID(current[0].Record.Peer) != cores[1].ID() {
+			t.Fatalf("unexpected route order before Bid: %v, %v", current, err)
+		}
+		if err := c.Bid(ctx, o, nil, func(read func() (protocol.SignedBid, error)) error {
+			_, err := read()
+			return err
+		}); err != nil || unavailable.Load() != 1 {
+			t.Fatalf("new auction did not reach preferred provider: %v", err)
+		}
+		issued = routeTime()
+		if err := registerPeer(standby); err != nil {
+			t.Fatal(err)
+		}
+		deliver := consensus.DirectDelivery{Record: &packet.Record, Plan: packet.Plan, Deadline: routeTime() + 2,
+			Receive: func(read func() ([]byte, error)) error {
+				raw, err := read()
+				if err == nil && string(raw) != "winner" {
+					return errors.New("unexpected reveal")
+				}
+				return err
+			},
+			RecordExchange: func(*protocol.CircuitWindow, bool) error { return nil },
+		}
+		if _, err := c.Reveal(ctx, deliver); err != nil || wrongWinner.Load() != 0 {
+			t.Fatalf("did not prefer bid provider: %v", err)
+		}
+		// A fresh process has no provider hint and must retry the actual exchange.
+		fresh := AuctionCircuit{Host: c.Host, Gateways: c.Gateways, Target: c.Target, Route: c.Route}
+		if _, err := fresh.Reveal(ctx, deliver); err != nil || wrongWinner.Load() != 1 {
+			t.Fatalf("recovery did not try both candidates: %v (%d rejected selections)", err, wrongWinner.Load())
 		}
 		third := create(nil, gs)
 		defer func() { _ = third.Close() }()
