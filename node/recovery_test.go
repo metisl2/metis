@@ -283,7 +283,7 @@ func TestSuccessiveRecoveryRounds(t *testing.T) {
 		t.Fatal("sealed result superseded", err)
 	}
 	first := notices[1]
-	if next, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: data}, nil, nil, &first); err != nil || next.Header != r.Header {
+	if next, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: data}, nil, nil, &first, nil); err != nil || next.Header != r.Header {
 		t.Fatal("observer required the missing final Notice", err)
 	}
 	for range 2 {

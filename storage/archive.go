@@ -100,10 +100,17 @@ func FirstLiveReceipt(db ethdb.KeyValueStore, height uint64, signed []byte, rece
 		return time.Time{}, err
 	}
 	if raw != nil {
+		if len(raw) == 1 && raw[0] == 0 {
+			return time.Time{}, nil
+		}
 		if len(raw) != 8 {
 			return time.Time{}, errors.New("invalid live header receipt")
 		}
 		return time.Unix(0, int64(binary.BigEndian.Uint64(raw))), nil // #nosec G115 -- signed Unix nanoseconds round-trip
+	}
+	if received.IsZero() {
+		// Receipt admission overflow is durable for this authenticated preimage.
+		return time.Time{}, putSynced(db, key, []byte{0})
 	}
 	return received, putSynced(db, key, binary.BigEndian.AppendUint64(nil, uint64(received.UnixNano()))) // #nosec G115 -- signed Unix nanoseconds round-trip
 }

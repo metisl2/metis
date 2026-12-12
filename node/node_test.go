@@ -631,7 +631,7 @@ func TestInterruptedCommit(t *testing.T) {
 			}
 			os.Exit(crashExit)
 		}
-		if _, err = n.ReplaySigned(t.Context(), storage.SignedReplay{Record: data}, nil, nil, nil); err != nil {
+		if _, err = n.ReplaySigned(t.Context(), storage.SignedReplay{Record: data}, nil, nil, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		t.Fatal("crash point not reached")

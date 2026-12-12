@@ -33,35 +33,44 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Run("late gossip persists its receipt across replay and restart", func(t *testing.T) {
-		dir := t.TempDir()
-		local := serviceAtDataDir(t, dir, "spec/genesis", "")
-		local.wake = make(chan struct{}, 1)
-		raw, err := protocol.MarshalSSZ(&second)
-		if err != nil {
-			t.Fatal(err)
-		}
-		message := &pubsub.Message{Message: &pb.Message{Data: raw}, ValidatorData: time.Unix(int64(second.Header.Time)+4, 123)}
-		if got := local.headerExchange().ValidateGossip(t.Context(), b.host.ID(), message); got != pubsub.ValidationIgnore || local.evidence.HeaderHeight != 1 || local.evidence.HeaderParent != second.Header.ParentID || local.evidence.HeaderTiming != consensus.ErrReceiptTime.Error() || local.node.Head().H != 0 {
-			t.Fatal("late header entered live path", got)
-		}
-		select {
-		case <-local.wake:
-		default:
-			t.Fatal("late header did not wake history sync")
-		}
-		if err := local.install(t.Context(), bundle, nil); err != nil {
-			t.Fatal(err)
-		}
-		if err := local.node.Close(); err != nil {
-			t.Fatal(err)
-		}
-		restarted := serviceAtDataDir(t, dir, "spec/genesis", "")
-		message.ValidatorData = time.Unix(int64(second.Header.Time), 0)
-		if got := restarted.headerExchange().ValidateGossip(t.Context(), b.host.ID(), message); got != pubsub.ValidationIgnore || !restarted.evidence.HeaderReceived.Equal(local.evidence.HeaderReceived) || restarted.node.Head().H != 1 {
-			t.Fatal("retransmission changed original PBTS observation", got)
-		}
-	})
+	for _, tc := range []struct {
+		name    string
+		receipt time.Time
+		reason  string
+	}{
+		{"late", time.Unix(int64(second.Header.Time)+4, 123), consensus.ErrReceiptTime.Error()},
+		{"unavailable", time.Time{}, "first receipt unavailable"},
+	} {
+		t.Run(tc.name+" gossip receipt survives replay and restart", func(t *testing.T) {
+			dir := t.TempDir()
+			local := serviceAtDataDir(t, dir, "spec/genesis", "")
+			local.wake = make(chan struct{}, 1)
+			raw, err := protocol.MarshalSSZ(&second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			message := &pubsub.Message{Message: &pb.Message{Data: raw}, ValidatorData: tc.receipt}
+			if got := local.headerExchange().ValidateGossip(t.Context(), b.host.ID(), message); got != pubsub.ValidationIgnore || local.evidence.HeaderHeight != 1 || local.evidence.HeaderParent != second.Header.ParentID || local.evidence.HeaderTiming != tc.reason || local.node.Head().H != 0 {
+				t.Fatal("late header entered live path", got)
+			}
+			select {
+			case <-local.wake:
+			default:
+				t.Fatal("late header did not wake history sync")
+			}
+			if err := local.install(t.Context(), bundle, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := local.node.Close(); err != nil {
+				t.Fatal(err)
+			}
+			restarted := serviceAtDataDir(t, dir, "spec/genesis", "")
+			message.ValidatorData = time.Unix(int64(second.Header.Time), 0)
+			if got := restarted.headerExchange().ValidateGossip(t.Context(), b.host.ID(), message); got != pubsub.ValidationIgnore || restarted.evidence.HeaderTiming != tc.reason || !restarted.evidence.HeaderReceived.Equal(tc.receipt) || restarted.node.Head().H != 1 {
+				t.Fatal("retransmission changed original PBTS observation", got)
+			}
+		})
+	}
 	t.Run("live publication after historical installation", func(t *testing.T) {
 		local := serviceAtDataDir(t, t.TempDir(), "spec/genesis", "")
 		local.headers = make(chan protocol.SignedHeader, 1)

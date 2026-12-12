@@ -91,7 +91,7 @@ func TestSignedReplayFromLocalParent(t *testing.T) {
 		{"wrong root", "result header differs from replay", badRoot, first.Source},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := dest.ReplaySigned(t.Context(), storage.SignedReplay{Record: tc.record, Source: tc.source}, nil, nil, nil)
+			_, err := dest.ReplaySigned(t.Context(), storage.SignedReplay{Record: tc.record, Source: tc.source}, nil, nil, nil, nil)
 			if err == nil || !strings.Contains(err.Error(), tc.reason) || dest.Head() != parent || dest.Halted() {
 				t.Fatalf("head %+v, replay error %v", dest.Head(), err)
 			}
@@ -112,7 +112,7 @@ func TestSignedReplayFromLocalParent(t *testing.T) {
 			t.Fatal(err)
 		}
 		for range 2 {
-			if _, err := dest.ReplaySigned(ctx, storage.SignedReplay{Record: b.Record, Source: b.Source}, nil, nil, nil); err != nil {
+			if _, err := dest.ReplaySigned(ctx, storage.SignedReplay{Record: b.Record, Source: b.Source}, nil, nil, nil, nil); err != nil {
 				t.Fatalf("H%d: %v", h, err)
 			}
 		}

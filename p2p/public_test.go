@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	lru "github.com/hashicorp/golang-lru/v2"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	pubsubpb "github.com/libp2p/go-libp2p-pubsub/pb"
 	lpcrypto "github.com/libp2p/go-libp2p/core/crypto"
@@ -21,50 +20,65 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/jsonfile"
+	native "github.com/metisl2/metis/protocol"
 )
 
 func TestPublicHeaderIngressOrder(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cache, err := lru.New[string, time.Time](4)
-		if err != nil {
-			t.Fatal(err)
+		mesh := PublicMesh{headers: headerIngress{limit: 1, id: func(raw []byte) string { return string(raw) }}}
+		raw := func(sig byte) []byte {
+			h := native.SignedHeader{Header: native.ResultHeader{Height: 1}, Signature: []byte{sig}}
+			data, err := native.MarshalSSZ(&h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return data
 		}
-		mesh := PublicMesh{headers: headerIngress{gossip: cache, id: func(raw []byte) string { return string(raw) }}}
 		topic := publicBlockTopic
-		incoming := func(raw string, author []byte) {
+		incoming := func(raw []byte, author []byte) {
 			rpc := &pubsub.RPC{}
-			rpc.Publish = []*pubsubpb.Message{{Topic: &topic, Data: []byte(raw), From: author}}
-			mesh.headers.observeGossip(topic, rpc)
+			rpc.Publish = []*pubsubpb.Message{{Topic: &topic, Data: raw, From: author}}
+			mesh.headers.observeGossip(topic, rpc, 0)
 		}
 		stamped := uint64(time.Now().Unix())
 		time.Sleep(3 * time.Second)
 		first := time.Now()
-		incoming("second", []byte("author"))
-		incoming("first", nil)
+		incoming(raw(2), []byte("author"))
+		incoming(raw(1), nil)
 		time.Sleep(time.Second)
 		direct, done := mesh.headers.beginPublication()
 		if consensus.CheckReceiptTime(stamped, uint64(direct.Unix())) == nil {
 			t.Fatal("expected late direct publication")
 		}
-		receipt := mesh.PublicationReceipt([]byte("first"), direct)
+		receipt := mesh.PublicationReceipt(1, raw(1), direct)
 		if !receipt.Equal(first) || consensus.CheckReceiptTime(stamped, uint64(receipt.Unix())) != nil {
 			t.Fatal("late publication replaced timely gossip receipt", receipt)
 		}
-		if other := mesh.PublicationReceipt([]byte("second"), direct); !other.Equal(direct) {
+		if other := mesh.PublicationReceipt(1, raw(2), direct); !other.Equal(direct) {
 			t.Fatal("a rejected gossip envelope established a publication receipt", other)
 		}
-		if _, pending := mesh.headers.gossipReceipt("first"); pending != nil {
+		if _, pending := mesh.headers.gossipReceipt(string(raw(1))); pending != nil {
 			t.Fatal("earlier gossip waited for later publication")
 		}
+		// Distinct candidates exceeding live validation capacity cannot
+		// replace the first admitted receipt. Unknown receipts fail closed.
+		incoming(raw(3), nil)
+		if got := mesh.PublicationReceipt(1, raw(1), time.Now()); !got.Equal(first) {
+			t.Fatalf("pending receipt replaced: %v", got)
+		}
+		if got := mesh.PublicationReceipt(1, raw(3), time.Now().Add(time.Second)); !got.IsZero() {
+			t.Fatal("discarded receipt became live", got)
+		}
 		done()
+		mesh.headers = headerIngress{limit: 1, id: mesh.headers.id}
 
 		// An early publication must finish authentication before later timely
 		// gossip can establish a different receipt or forward this header.
 		direct, done = mesh.headers.beginPublication()
 		stamped = uint64(direct.Unix()) + 2
 		time.Sleep(2 * time.Second)
-		incoming("second", nil)
-		gossip, pending := mesh.headers.gossipReceipt("second")
+		incoming(raw(2), nil)
+		gossip, pending := mesh.headers.gossipReceipt(string(raw(2)))
 		if pending == nil || consensus.CheckReceiptTime(stamped, uint64(gossip.Unix())) != nil {
 			t.Fatal("later timely gossip can overtake direct publication")
 		}
@@ -73,7 +87,7 @@ func TestPublicHeaderIngressOrder(t *testing.T) {
 			t.Fatal("publication released gossip before authentication")
 		default:
 		}
-		if receipt := mesh.PublicationReceipt([]byte("second"), direct); !receipt.Equal(direct) || consensus.CheckReceiptTime(stamped, uint64(receipt.Unix())) == nil {
+		if receipt := mesh.PublicationReceipt(1, raw(2), direct); !receipt.Equal(direct) || consensus.CheckReceiptTime(stamped, uint64(receipt.Unix())) == nil {
 			t.Fatal("later gossip replaced early publication", receipt)
 		}
 		done()

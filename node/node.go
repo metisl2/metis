@@ -371,7 +371,7 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 		return n.checkInstalledRecord(data, r)
 	}
 	if n.observed != nil && r.Header != n.observed.Header {
-		return n.ObserveNextHeader(protocol.SignedHeader{Header: r.Header, Signature: r.Signature})
+		return n.ObserveNextHeader(protocol.SignedHeader{Header: r.Header, Signature: r.Signature}, nil)
 	}
 	ctx, end := telemetry.Start(ctx, "sync", "install")
 	defer func() { end(telemetry.Result(retErr)) }()

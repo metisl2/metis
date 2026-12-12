@@ -111,7 +111,16 @@ func (s *service) installReceived(ctx context.Context, b storage.SignedReplay, m
 	if err != nil {
 		return err
 	}
-	signed, err := s.node.ReplaySigned(ctx, b, matches, s.signer, observed)
+	var first time.Time
+	var retain func(protocol.SignedHeader) error
+	if !received.IsZero() && s.headers != nil {
+		retain = func(h protocol.SignedHeader) error {
+			var err error
+			first, err = s.retainLiveHeader(h, received)
+			return err
+		}
+	}
+	signed, err := s.node.ReplaySigned(ctx, b, matches, s.signer, observed, retain)
 	if errors.Is(err, metisnode.ErrInvalidSignedReplay) {
 		return p2p.ErrInvalidBundle
 	}
@@ -126,8 +135,8 @@ func (s *service) installReceived(ctx context.Context, b storage.SignedReplay, m
 		s.signalHistory()
 	}
 	// History may already have installed this height before the publication.
-	if !received.IsZero() && s.headers != nil && signed.Header.Height == s.node.Head().H {
-		if err := s.checkLiveHeader(signed, received); err != nil {
+	if retain != nil && signed.Header.Height == s.node.Head().H {
+		if err := s.checkLiveHeader(signed, first); err != nil {
 			if errors.Is(err, consensus.ErrReceiptTime) {
 				return nil
 			}

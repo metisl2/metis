@@ -170,10 +170,10 @@ func TestIndependentSignatureArchiveRecovery(t *testing.T) {
 		}
 		// This next-height check uses only the result header and signature.
 		// Its Validator opening must already have been recovered from the DA.
-		if err := n.ObserveNextHeader(protocol.SignedHeader{Header: successor.Header, Signature: protocol.NativeSignature(history.Steps[2].RetiredResultSignature)}); !errors.Is(err, protocol.ErrInvalidSignatureValues) {
+		if err := n.ObserveNextHeader(protocol.SignedHeader{Header: successor.Header, Signature: protocol.NativeSignature(history.Steps[2].RetiredResultSignature)}, nil); !errors.Is(err, protocol.ErrInvalidSignatureValues) {
 			t.Fatal("retired Validator signature", err)
 		}
-		if err := n.ObserveNextHeader(protocol.SignedHeader{Header: successor.Header, Signature: successor.Signature}); err != nil {
+		if err := n.ObserveNextHeader(protocol.SignedHeader{Header: successor.Header, Signature: successor.Signature}, nil); err != nil {
 			t.Fatal("current Validator signature", err)
 		}
 		if err := n.Import(t.Context(), history.Steps[2].Record); err != nil || n.Head().H != head.H+1 {
