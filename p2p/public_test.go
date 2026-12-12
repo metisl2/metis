@@ -3,6 +3,7 @@ package p2p
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"slices"
 	"testing"
 	"testing/synctest"
@@ -38,7 +39,7 @@ func TestPublicHeaderIngressOrder(t *testing.T) {
 		incoming := func(raw []byte, author []byte) {
 			rpc := &pubsub.RPC{}
 			rpc.Publish = []*pubsubpb.Message{{Topic: &topic, Data: raw, From: author}}
-			mesh.headers.observeGossip(topic, rpc, 0)
+			mesh.headers.observeGossip(t.Context(), topic, rpc, 0)
 		}
 		stamped := uint64(time.Now().Unix())
 		time.Sleep(3 * time.Second)
@@ -60,14 +61,48 @@ func TestPublicHeaderIngressOrder(t *testing.T) {
 		if _, pending := mesh.headers.gossipReceipt(string(raw(1))); pending != nil {
 			t.Fatal("earlier gossip waited for later publication")
 		}
-		// Distinct candidates exceeding live validation capacity cannot
-		// replace the first admitted receipt. Unknown receipts fail closed.
+		done()
+		// A local storage failure during overflow leaves the time unknown.
+		mesh.headers.retain = func(native.SignedHeader, time.Time) error { return errors.New("receipt store offline") }
 		incoming(raw(3), nil)
 		if got := mesh.PublicationReceipt(1, raw(1), time.Now()); !got.Equal(first) {
 			t.Fatalf("pending receipt replaced: %v", got)
 		}
 		if got := mesh.PublicationReceipt(1, raw(3), time.Now().Add(time.Second)); !got.IsZero() {
 			t.Fatal("discarded receipt became live", got)
+		}
+		mesh.headers = headerIngress{limit: 1, id: mesh.headers.id}
+		// Fill the single asynchronous slot before a healthy, independent
+		// direct publication. An invalid overflow must affect only itself.
+		checking := make(chan struct{})
+		resume := make(chan struct{})
+		finished := make(chan struct{})
+		mesh.headers.retain = func(h native.SignedHeader, received time.Time) error {
+			if h.Signature[0] != 3 || !received.Equal(time.Now()) {
+				t.Error("unexpected overflow observation")
+			}
+			close(checking)
+			<-resume
+			return nil // the node conclusively rejected this signature
+		}
+		incoming(raw(1), nil)
+		first = time.Now()
+		go func() {
+			incoming(raw(3), nil)
+			close(finished)
+		}()
+		<-checking
+		time.Sleep(time.Millisecond)
+		if got := mesh.PublicationReceipt(1, raw(3), time.Now()); !got.Equal(first) {
+			t.Fatalf("direct publication lost in-flight overflow receipt: %v", got)
+		}
+		close(resume)
+		<-finished
+		mesh.headers.rejected(string(raw(1)))
+		direct, done = mesh.headers.beginPublication()
+		got := mesh.PublicationReceipt(1, raw(2), direct)
+		if !got.Equal(direct) || consensus.CheckReceiptTime(uint64(direct.Unix()), uint64(got.Unix())) != nil {
+			t.Fatalf("unrelated gossip suppressed timely publication: %v", got)
 		}
 		done()
 		mesh.headers = headerIngress{limit: 1, id: mesh.headers.id}
@@ -257,7 +292,7 @@ func TestPublicGossipHasNoAuthor(t *testing.T) {
 	accept := func(context.Context, peer.ID, *pubsub.Message) pubsub.ValidationResult {
 		return pubsub.ValidationAccept
 	}
-	mesh, err := h.JoinPublic(ctx, nil, accept, accept, accept)
+	mesh, err := h.JoinPublic(ctx, nil, accept, accept, accept, func(native.SignedHeader, time.Time) error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}

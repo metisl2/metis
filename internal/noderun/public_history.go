@@ -65,6 +65,52 @@ func (s *service) acceptGossipHeader(h protocol.SignedHeader, received time.Time
 		return pubsub.ValidationIgnore
 	}
 	height := s.node.Head().H
+	if h.Header.Height == 0 || h.Header.Height > height+1 {
+		return pubsub.ValidationIgnore
+	}
+	first, err := s.observePublicHeader(h, received, height)
+	if err != nil {
+		if errors.Is(err, consensus.ErrInvalidSignedHeader) && !errors.Is(err, consensus.ErrSafetyHalt) {
+			return pubsub.ValidationReject
+		}
+		return pubsub.ValidationIgnore
+	}
+	if h.Header.Height == height+1 {
+		select {
+		case s.wake <- struct{}{}:
+		default:
+		}
+	}
+	if h.Header.Height < height {
+		return pubsub.ValidationIgnore
+	}
+	if err := s.checkLiveHeader(h, first); err != nil {
+		if h.Header.Height > height {
+			s.setProgress(syncProgress{State: syncingHistory, Reason: err.Error()})
+		}
+		return pubsub.ValidationIgnore
+	}
+	s.evidence.Headers++
+	return pubsub.ValidationAccept
+}
+
+// The inspector calls this only when its asynchronous receipt slots are full.
+// Apply the same authentication and durable receipt ordering as normal gossip.
+func (s *service) retainOverflowHeader(h protocol.SignedHeader, received time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	height := s.node.Head().H
+	if s.stopping || s.node.Halted() || h.Header.Height < height || h.Header.Height > height+1 {
+		return nil
+	}
+	_, err := s.observePublicHeader(h, received, height)
+	if errors.Is(err, consensus.ErrInvalidSignedHeader) || errors.Is(err, consensus.ErrSafetyHalt) {
+		return nil
+	}
+	return err
+}
+
+func (s *service) observePublicHeader(h protocol.SignedHeader, received time.Time, height uint64) (time.Time, error) {
 	var first time.Time
 	retain := func() error {
 		var err error
@@ -80,32 +126,8 @@ func (s *service) acceptGossipHeader(h protocol.SignedHeader, received time.Time
 		}
 	case h.Header.Height == height+1:
 		err = s.node.ObserveNextHeader(h, retain)
-		if err == nil {
-			select {
-			case s.wake <- struct{}{}:
-			default:
-			}
-		}
-	default:
-		return pubsub.ValidationIgnore
 	}
-	if err = s.headerResult(err); err != nil {
-		if errors.Is(err, consensus.ErrInvalidSignedHeader) && !errors.Is(err, consensus.ErrSafetyHalt) {
-			return pubsub.ValidationReject
-		}
-		return pubsub.ValidationIgnore
-	}
-	if h.Header.Height < height {
-		return pubsub.ValidationIgnore
-	}
-	if err := s.checkLiveHeader(h, first); err != nil {
-		if h.Header.Height > height {
-			s.setProgress(syncProgress{State: syncingHistory, Reason: err.Error()})
-		}
-		return pubsub.ValidationIgnore
-	}
-	s.evidence.Headers++
-	return pubsub.ValidationAccept
+	return first, s.headerResult(err)
 }
 
 // The caller holds the coordinator lock and has authenticated the signed header.

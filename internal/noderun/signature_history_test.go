@@ -296,7 +296,7 @@ func TestProofHistoryPublicKeys(t *testing.T) {
 	accept := func(context.Context, peer.ID, *pubsub.Message) pubsub.ValidationResult {
 		return pubsub.ValidationAccept
 	}
-	mesh, err := client.host.JoinPublic(ctx, nil, accept, accept, accept)
+	mesh, err := client.host.JoinPublic(ctx, nil, accept, accept, accept, client.retainOverflowHeader)
 	if err != nil {
 		t.Fatal(err)
 	}

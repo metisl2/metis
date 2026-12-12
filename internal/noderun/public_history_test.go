@@ -1,6 +1,7 @@
 package noderun
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
@@ -71,6 +72,43 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 			}
 		})
 	}
+	t.Run("authenticated overflow keeps its first receipt", func(t *testing.T) {
+		local := serviceAtDataDir(t, t.TempDir(), "spec/genesis", "")
+		local.headers = make(chan protocol.SignedHeader, 1)
+		direct := time.Unix(int64(second.Header.Time), 123)
+		early := direct.Add(-2 * time.Second)
+		if err := local.retainOverflowHeader(second, early); err != nil {
+			t.Fatal(err)
+		}
+		if err := local.installReceived(t.Context(), bundle, nil, direct); err != nil || local.node.Head().H != 1 ||
+			!local.evidence.HeaderReceived.Equal(early) || local.evidence.HeaderTiming != consensus.ErrReceiptTime.Error() || len(local.headers) != 0 {
+			t.Fatalf("direct publication replaced the earlier overflow receipt: %+v, %v", local.evidence, err)
+		}
+	})
+	t.Run("invalid overflow before a timely direct publication", func(t *testing.T) {
+		local := serviceAtDataDir(t, t.TempDir(), "spec/genesis", "")
+		local.headers = make(chan protocol.SignedHeader, 1)
+		received := time.Unix(int64(second.Header.Time), 123)
+		invalid := second
+		invalid.Signature = first.Signature
+		if err := local.retainOverflowHeader(invalid, received); err != nil {
+			t.Fatalf("invalid overflow marked the height unavailable: %v", err)
+		}
+		if got := local.acceptGossipHeader(invalid, received); got != pubsub.ValidationReject {
+			t.Fatal("invalid overflow was not rejected", got)
+		}
+		if err := local.installReceived(t.Context(), bundle, nil, received); err != nil || !local.evidence.HeaderReceived.Equal(received) {
+			t.Fatal("direct receipt after invalid gossip", local.evidence, err)
+		}
+		select {
+		case h := <-local.headers:
+			if h.Header != second.Header || !bytes.Equal(h.Signature, second.Signature) {
+				t.Fatal("announced different header")
+			}
+		default:
+			t.Fatal("direct publication was not forwarded")
+		}
+	})
 	t.Run("live publication after historical installation", func(t *testing.T) {
 		local := serviceAtDataDir(t, t.TempDir(), "spec/genesis", "")
 		local.headers = make(chan protocol.SignedHeader, 1)

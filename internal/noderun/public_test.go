@@ -461,7 +461,7 @@ func TestPublicInventorySources(t *testing.T) {
 	accept := func(context.Context, peer.ID, *pubsub.Message) pubsub.ValidationResult {
 		return pubsub.ValidationAccept
 	}
-	mesh, err := local.host.JoinPublic(ctx, nil, accept, accept, accept)
+	mesh, err := local.host.JoinPublic(ctx, nil, accept, accept, accept, local.retainOverflowHeader)
 	if err != nil {
 		t.Fatal(err)
 	}
