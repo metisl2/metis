@@ -200,7 +200,7 @@ async function auditOperations(messages, withdrawals) {
   assert.equal(spent, BigInt(withdrawals) * fixed);
   assert.equal(await l2.getBalance({ address: a.L2OperationsVault }), total);
 }
-if (action === "asset-release") await auditOperations(2, 0);
+if (action === "asset-release" || action === "asset-audit") await auditOperations(2, 0);
 if (action.startsWith("asset-")) {
   const asset = process.env.METIS_BRIDGE_ASSET;
   if (action === "asset-prepare-l1" && (asset === "eth" || asset === "metis")) {

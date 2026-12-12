@@ -66,6 +66,7 @@ contract OperationsVaultTest is Test {
 
     receive() external payable {
         require(!reject);
+        if (vault.pendingOwner() == address(this)) vault.acceptOwnership();
         try vault.withdraw(payable(address(42)), 1) {}
         catch (bytes memory reason) {
             nestedError = bytes4(reason);
@@ -119,6 +120,31 @@ contract OperationsVaultTest is Test {
         vault.withdraw(payable(address(42)), 11);
         assertEq(vault.availableBalance(), 0);
         assertEq(address(42).balance, 11);
+    }
+
+    function testOwnershipAcceptedDuringWithdrawal() external {
+        address authorizer = makeAddr("authorizer");
+        vault.transferOwnership(authorizer);
+        vm.startPrank(authorizer);
+        vault.acceptOwnership();
+        vault.transferOwnership(address(this));
+        vm.deal(address(vault), 12);
+        uint256 before = address(this).balance;
+        vm.expectEmit(address(vault));
+        emit L2OperationsVault.Withdrawal(authorizer, address(this), 7);
+        vault.withdraw(payable(address(this)), 7);
+        assertEq(address(this).balance, before + 7);
+        assertEq(vault.availableBalance(), 5);
+        assertEq(vault.owner(), address(this));
+        assertEq(vault.pendingOwner(), address(0));
+        assertEq(nestedError, ReentrancyGuardTransient.ReentrancyGuardReentrantCall.selector);
+
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, authorizer));
+        vault.withdraw(payable(address(42)), 5);
+        vm.stopPrank();
+        vault.withdraw(payable(address(42)), 5);
+        assertEq(address(42).balance, 5);
+        assertEq(vault.availableBalance(), 0);
     }
 
     function testVaultOwnerHasNoOtherPrivileges() external {
