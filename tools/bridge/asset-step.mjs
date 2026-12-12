@@ -16,6 +16,7 @@ import {
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { bridgeRootIdentityID } from "@metisl2/sdk/bridge";
+import { parseWalletMessage } from "@metisl2/sdk/wallet";
 import { standardTokenDeployment } from "./standard-token.mjs";
 import { acceptedSlots, implementationSlot } from "../da/accepted-layout.mjs";
 
@@ -485,22 +486,48 @@ export async function assetStep({
         0,
       );
       assert.equal(BigInt(failedResult.EarnedWei), BigInt(baseline.failedFee));
-      const amount =
-        BigInt(assetResult.EarnedWei) +
-        BigInt(genericResult.EarnedWei) +
-        BigInt(failedResult.EarnedWei);
+      assert.equal(BigInt(assetResult.EarnedWei), 0n);
+      const assetFee = parseWalletMessage(sourceLogs[0].args.envelope).fee.amountWei;
+      const workerFee = BigInt(genericResult.EarnedWei) + BigInt(failedResult.EarnedWei);
+      const amount = assetFee + workerFee;
       const accruals = await events(l2, "L2FeeLedger", a.L2FeeLedger, "ExecutorFeeAccrued");
-      assert.equal(accruals.length, 1);
-      assert.equal(accruals[0].transactionHash, tx.hash);
-      assert.equal(accruals[0].args.amountWei, amount);
+      assert.equal(accruals.length, 2);
+      const publicTx = await l2.getTransaction({ hash: accruals[0].transactionHash });
+      assert.equal(publicTx.from.toLowerCase(), m.LiquidRecipient.toLowerCase());
+      assert.equal(accruals[0].args.amountWei, assetFee);
+      assert.equal(accruals[1].transactionHash, tx.hash);
+      assert.equal(accruals[1].args.amountWei, workerFee);
+      const executions = await events(
+        l2,
+        "L2BridgeDispatcher",
+        a.L2BridgeDispatcher,
+        "MessageExecuted",
+      );
+      assert.deepEqual(
+        executions.map((event) => [event.args.messageID, event.transactionHash]),
+        [
+          [assetResult.Message, publicTx.hash],
+          [genericResult.Message, tx.hash],
+          [failedResult.Message, tx.hash],
+        ],
+      );
       assert.equal(await read(l2, "L2FeeLedger", a.L2FeeLedger, "claimableETHWei", []), amount);
       save("mixed-delivery.json", {
-        transaction: tx.hash,
-        operator: tx.from,
-        earned: amount,
-        asset: assetResult,
-        generic: genericResult,
-        failed: failedResult,
+        publicDelivery: {
+          transaction: publicTx.hash,
+          sender: publicTx.from,
+          message: assetResult.Message,
+          earnedWei: assetFee,
+        },
+        workerBatch: {
+          transaction: tx.hash,
+          sender: tx.from,
+          earnedWei: workerFee,
+          asset: assetResult,
+          generic: genericResult,
+          failed: failedResult,
+        },
+        claimableETHWei: amount,
         waiting: sourceLogs[2].args.messageID,
       });
     }
@@ -702,13 +729,14 @@ export async function assetStep({
       signed.push(raw);
     } else await sign(3, refund.to, refund.data);
     const accruals = await events(l2, "L2FeeLedger", a.L2FeeLedger, "ExecutorFeeAccrued");
-    assert.equal(accruals.length, 2);
+    assert.equal(accruals.length, mixed ? 3 : 2);
     const workers = await Promise.all(
       accruals.map(({ transactionHash }) => l2.getTransaction({ hash: transactionHash })),
     );
-    assert.equal(workers[0].from.toLowerCase(), m.Operator.toLowerCase());
+    if (mixed) assert.equal(workers[0].from.toLowerCase(), m.LiquidRecipient.toLowerCase());
+    assert.equal(workers.at(-2).from.toLowerCase(), m.Operator.toLowerCase());
     assert.equal(
-      workers[1].from.toLowerCase(),
+      workers.at(-1).from.toLowerCase(),
       privateKeyToAccount(toHex(11, { size: 32 })).address.toLowerCase(),
     );
     const earned = accruals.reduce((sum, event) => sum + event.args.amountWei, 0n);

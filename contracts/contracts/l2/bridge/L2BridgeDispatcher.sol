@@ -30,8 +30,7 @@ import {GenericCallerFactory} from "../../shared/bridge/GenericCallerFactory.sol
 import {HistoricalDeployment} from "../../shared/proofs/HistoricalDeployment.sol";
 import {OutboxStorage} from "../../shared/proofs/OutboxStorage.sol";
 import {L2FeeLedger} from "./L2FeeLedger.sol";
-import {L2ExecutorRegistry} from "../roles/L2ExecutorRegistry.sol";
-import {L1_ORIGIN, L2_CALLER_FACTORY, L2_EXECUTOR_REGISTRY, L2_FEE_LEDGER} from "../system/SystemAddresses.sol";
+import {L1_ORIGIN, L2_CALLER_FACTORY, L2_FEE_LEDGER} from "../system/SystemAddresses.sol";
 
 /// @notice Delivers Ethereum-to-Metis bridge messages and pays proven refunds of Metis-to-Ethereum principal.
 /// @dev Authenticates Ethereum state under an applied L1 origin. The fee ledger accrues the source fee when a
@@ -143,7 +142,7 @@ contract L2BridgeDispatcher is BusinessOwner, GenericDelivery {
         emit DeliveryPaused(paused);
     }
 
-    /// @notice As active executor operator, attempt delivery of one proven Ethereum message.
+    /// @notice Attempt permissionless delivery of one proven Ethereum message.
     /// @param r Source root identity and tree shape.
     /// @param proof Evidence required on the first authentication of this root.
     /// @param canonical Canonical message envelope.
@@ -154,13 +153,12 @@ contract L2BridgeDispatcher is BusinessOwner, GenericDelivery {
         bytes calldata canonical,
         bytes32[] calldata aux
     ) external nonReentrant {
-        _requireExecutor();
         _authenticate(r, proof);
         (bool earned, uint256 fee) = _deliver(r, canonical, aux);
         if (earned) L2FeeLedger(L2_FEE_LEDGER).accrueExecutorFee(fee);
     }
 
-    /// @notice As active executor operator, attempt delivery of a contiguous Ethereum message range in order.
+    /// @notice Attempt permissionless delivery of a contiguous Ethereum message range in order.
     /// @param r Source root identity and tree shape.
     /// @param proof Evidence required on the first authentication of this root.
     /// @param canonicals Canonical envelopes in ascending position order.
@@ -171,22 +169,14 @@ contract L2BridgeDispatcher is BusinessOwner, GenericDelivery {
         bytes[] calldata canonicals,
         bytes32[] calldata aux
     ) external nonReentrant {
-        _requireExecutor();
         _authenticate(r, proof);
         uint256 earned = _deliverRange(r, canonicals, aux);
         if (earned != 0) L2FeeLedger(L2_FEE_LEDGER).accrueExecutorFee(earned);
     }
 
-    /// @dev Require the currently authorized executor at delivery entry.
-    function _requireExecutor() private view {
-        L2ExecutorRegistry registry = L2ExecutorRegistry(L2_EXECUTOR_REGISTRY);
-        require(msg.sender == registry.executor(), InvalidDelivery());
-    }
-
-    /// @notice As active executor operator, attempt delivery of ordered ranges under authenticated Ethereum roots.
+    /// @notice Attempt permissionless delivery of ordered ranges under authenticated Ethereum roots.
     /// @param batch Root evidence and ordered message ranges.
     function executeMessages(ExecutionBatch calldata batch) external nonReentrant {
-        _requireExecutor();
         uint256 earned = _deliverBatch(batch);
         if (earned != 0) L2FeeLedger(L2_FEE_LEDGER).accrueExecutorFee(earned);
     }

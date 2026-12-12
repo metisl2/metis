@@ -248,7 +248,7 @@ The first time the uncached root is in the next NORMAL BeginBlock may be evicted
 
 ### 11.1 Physical Responsibilities and Access Permissions
 
-L1BridgeHub E→M Gateway and the unique active L1 Outbox; L2Outbox M→E Gateway and the unique active L2 Outbox are responsible for real source sending, source rates, original principal obligations, and inspection shutdown. L1BridgeDispatcher handles the public execution of M→E independently; L2BridgeDispatcher handles the current Operator execution of E→M independently. Both Dispatcher systems share the verification/consumption core, refund authentication, and real source refund paid protection; source hubs/outboxes provide real original obligations, without requiring a separate independent funding payment bypass. L1 Escrow, L2 Reserve/Token, and the applicable LegacyTokenController only perform fixed core-authorized real asset dispositions; immutable Adapters only provide inspected read-only operation plans (§12.2). Ordinary transactions follow the order of execution, with transaction Gas/Receipt, DA, and standard CALL inheriting the real Fork.
+L1BridgeHub E→M Gateway and the unique active L1 Outbox; L2Outbox M→E Gateway and the unique active L2 Outbox are responsible for real source sending, source rates, original principal obligations, and inspection shutdown. L1BridgeDispatcher handles the public execution of M→E independently; L2BridgeDispatcher handles the public execution of E→M independently. Both Dispatcher systems share the verification/consumption core, refund authentication, and real source refund paid protection; source hubs/outboxes provide real original obligations, without requiring a separate independent funding payment bypass. L1 Escrow, L2 Reserve/Token, and the applicable LegacyTokenController only perform fixed core-authorized real asset dispositions; immutable Adapters only provide inspected read-only operation plans (§12.2). Ordinary transactions follow the order of execution, with transaction Gas/Receipt, DA, and standard CALL inheriting the real Fork.
 
 ### 11.2 Multi-Root / Multi-Range Execution ABI
 
@@ -299,8 +299,6 @@ The Outcome is stored as a uint256 at `Keccak256(abi.encode(Keccak256("METIS_MES
 ```text
 executeBatch(batch):
     enter shared execution guard
-    if E2M:
-        require msg.sender == Registry.executor()
 
     verify all roots, full envelopes, range proofs, duplicates and positions
     earned = 0
@@ -325,7 +323,7 @@ executeBatch(batch):
     exit shared guard
 ```
 
-E→M is the address where the entry validation is executed. The costs associated with the new final state of the entire batch are recorded in a unified ledger, even if the Registry is modified via a legal callback. M→E does not check Executor, and there is no corresponding target ETH Earn; the public pays the ETH Gas themselves. Before processing each message, the current normal pause, permanent decommissioning, asset eligibility, real final state/unpaid items, and resources are rechecked. The decommissioning ends before the normal delivery pause/waiting, but does not bypass its inherent proof/permissions/safety conditions. CALLer is only created when actual service of Generic is performed; WAITING/final state/asset decommissioned do not create or CALL. If the real target fails, the next message can continue; if the protocol exception causes a rollback, the entire affected batch is reset, and if the outermost layer fails, all newly added caches, assets, CALLer, consumption, refunds, fees, and locks are revoked; the real normal Gas/DA are still settled according to the rules. There are no independent system transactions per message or half-submission across transactions.
+Any address can query `outcomes(messageID)` before submission. After proof verification, the Dispatcher skips every previously terminal message, including when the whole batch is terminal. The costs associated with the new final state of the entire batch are recorded in a unified ledger, even if the Registry is modified via a legal callback. M→E does not check Executor, and there is no corresponding target ETH Earn; the public pays the ETH Gas themselves. Before processing each message, the current normal pause, permanent decommissioning, asset eligibility, real final state/unpaid items, and resources are rechecked. The decommissioning ends before the normal delivery pause/waiting, but does not bypass its inherent proof/permissions/safety conditions. CALLer is only created when actual service of Generic is performed; WAITING/final state/asset decommissioned do not create or CALL. If the real target fails, the next message can continue; if the protocol exception causes a rollback, the entire affected batch is reset, and if the outermost layer fails, all newly added caches, assets, CALLer, consumption, refunds, fees, and locks are revoked; the real normal Gas/DA are still settled according to the rules. There are no independent system transactions per message or half-submission across transactions.
 
 ### 11.4 Public Queries and Shared Protection
 

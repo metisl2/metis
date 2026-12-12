@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -141,8 +142,14 @@ func TestArchivedBatchGasRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	revoked, err := execute([][]byte{revocation, input.Transactions[0]})
-	if err != nil || len(revoked.Receipts) != 2 || revoked.Receipts[0].Status != 1 || revoked.Receipts[1].Status != 0 || len(revoked.Receipts[1].Logs) != 0 {
-		t.Fatal("signed delivery must revert after owner revocation", err)
+	if err != nil || len(revoked.Receipts) != 2 || revoked.Receipts[0].Status != 1 || revoked.Receipts[1].Status != 1 || len(revoked.Receipts[1].Logs) != len(good.Receipts[0].Logs) {
+		t.Fatal("signed public delivery must still execute after worker revocation", err)
+	}
+	for i, log := range revoked.Receipts[1].Logs {
+		want := good.Receipts[0].Logs[i]
+		if log.Address != want.Address || !slices.Equal(log.Topics, want.Topics) || !bytes.Equal(log.Data, want.Data) {
+			t.Fatal("worker revocation changed delivery effects", i)
+		}
 	}
 	// Search near the success boundary so that the outer revert happens after actual effects.
 	lo, hi := uint64(0), tx.Gas()

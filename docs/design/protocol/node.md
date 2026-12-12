@@ -248,7 +248,7 @@ For recovery, first verify signing and installation facts under §8.1. Handle no
 
 #### 8.6.2 E→M Execution Activity and Source Updates
 
-Bridge backlog / Executor missing / Root lag does not block legal normal state; unified UPDATE/INHERIT follows §1.6. In case of missing, it is handled through L2ExecutorRegistry normal transaction rotation of Executor/Operator, without public takeover; historical Owner's claims are retained. Chain termination/overdue deadline does not become FAILED_FINAL or refund proof.
+Bridge backlog / Executor missing / Root lag does not block legal normal state; unified UPDATE/INHERIT follows §1.6. In case of missing, any address can deliver messages and the Registry Owner can rotate the automated worker; all previously earned fees remain claimable by the current Registry Owner. Chain termination/overdue deadline does not become FAILED_FINAL or refund proof.
 
 #### 8.6.3 Migration and normal rotation of Validator instance
 

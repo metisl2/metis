@@ -108,6 +108,7 @@ func (w *worker) readWord(ctx context.Context, addr common.Address, selector [4]
 }
 
 var errWaiting = errors.New("message is waiting")
+var errTerminal = fmt.Errorf("%w: message already terminal", errWaiting)
 var errNoExecutableTarget = fmt.Errorf("%w: target code unavailable", errWaiting)
 
 func (w *worker) authorize(ctx context.Context, view txmanager.View, intent txmanager.Intent, tx *types.Transaction) error {
@@ -156,12 +157,21 @@ func (w *worker) spendingQuote(ctx context.Context, view txmanager.View, intent 
 	if p.MaxMessages != 0 && uint64(len(messages)) > p.MaxMessages || p.MaxCalldataBytes != 0 && uint64(len(tx.Data())) > p.MaxCalldataBytes {
 		return nil, fmt.Errorf("%w: message or calldata budget exceeded", errWaiting)
 	}
+	var pending []scheduler.Message
 	for _, msg := range messages {
-		if err = w.messageReady(ctx, view, msg); err != nil {
+		err := w.messageReady(ctx, view, msg)
+		if errors.Is(err, errTerminal) {
+			continue
+		}
+		if err != nil {
 			return nil, err
 		}
+		pending = append(pending, msg)
 	}
-	if err = w.checkReserves(ctx, view, messages); err != nil {
+	if len(pending) == 0 {
+		return nil, errTerminal
+	}
+	if err = w.checkReserves(ctx, view, pending); err != nil {
 		return nil, err
 	}
 	return w.checkBudget(ctx, head, p, tx)
@@ -240,7 +250,10 @@ func (w *worker) messageReady(ctx context.Context, view txmanager.View, msg sche
 		return err
 	}
 	if outcome != (common.Hash{}) {
-		return fmt.Errorf("%w: outcome %s", errWaiting, outcome.Big())
+		if _, err := scheduler.MessageOutcome(msg.MessageType, outcome.Big()); err != nil {
+			return err
+		}
+		return errTerminal
 	}
 	paused, err := w.readWord(ctx, w.cfg.Dispatcher, deliveryPausedSelector, nil, block)
 	if err != nil {

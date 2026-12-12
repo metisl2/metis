@@ -145,6 +145,10 @@ func (round *scanRound) readyBatch(ctx context.Context, jobs []candidate, limit 
 			return nil, err
 		}
 		err = round.indexedMessageReady(ctx, &jobs[i], message, commit.Leaf)
+		// Keep the signed order on recovery. The dispatcher skips a terminal member.
+		if job.item.TransactionNonce != nil && errors.Is(err, errTerminal) {
+			err = nil
+		}
 		if errors.Is(err, errWaiting) && !retryableIO(err) {
 			continue
 		}

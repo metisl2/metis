@@ -8,6 +8,7 @@ import {L2ExecutorRegistry} from "../contracts/l2/roles/L2ExecutorRegistry.sol";
 import {L1Origin} from "../contracts/l2/origin/L1Origin.sol";
 import {L2BridgeDispatcher} from "../contracts/l2/bridge/L2BridgeDispatcher.sol";
 import {L2FeeLedger} from "../contracts/l2/bridge/L2FeeLedger.sol";
+import {EpochIMT} from "../contracts/shared/proofs/EpochIMT.sol";
 import {Outcome} from "../contracts/shared/bridge/AssetRetirement.sol";
 import {GenericDelivery} from "../contracts/shared/bridge/GenericDelivery.sol";
 import {
@@ -66,7 +67,7 @@ contract BridgeRootCacheTest is Test {
     function testWaitingRootSurvivesOriginEviction() external {
         string memory v = vm.readFile("../spec/testvectors/bridge/cache.json");
         address owner = vm.parseJsonAddress(v, ".owner");
-        L1Origin.Origin memory latest = install(v, owner, address(this));
+        L1Origin.Origin memory latest = install(v, owner, makeAddr("registered worker"));
         bytes32 referenceID = origins.identity(latest);
         bytes memory delivery = vm.parseJsonBytes(v, ".execute");
         uint256 beforeCache = vm.snapshotState();
@@ -95,7 +96,7 @@ contract BridgeRootCacheTest is Test {
         assertEq(ledger.totalEarnedETHWei(), fee);
     }
 
-    function testRevocationAndCallbackRotationAtDeliveryEntries() external {
+    function testPublicDeliveryAcrossWorkerRotation() external {
         string memory v = vm.readFile("../spec/testvectors/bridge/cache.json");
         bytes memory delivery = vm.parseJsonBytes(v, ".execute");
         (
@@ -131,28 +132,41 @@ contract BridgeRootCacheTest is Test {
         envelopes[0] = envelope;
         batch.ranges = new GenericDelivery.MessageRange[](1);
         batch.ranges[0] = GenericDelivery.MessageRange(0, message.sourceNonce, envelopes, aux);
-        vm.startPrank(worker);
-        vm.expectRevert(GenericDelivery.InvalidDelivery.selector);
-        dispatcher.execute(root, proof, envelope, aux);
-        vm.expectRevert(GenericDelivery.InvalidDelivery.selector);
+        bytes32 id = vm.parseJsonBytes32(v, ".messageID");
+        assertEq(uint8(dispatcher.outcomes(id)), uint8(Outcome.None));
+        // First delivery of the same proof through the range and batch entries in independent states.
+        uint256 beforeDelivery = vm.snapshotState();
+        vm.prank(worker);
         dispatcher.executeRange(root, proof, envelopes, aux);
-        vm.expectRevert(GenericDelivery.InvalidDelivery.selector);
-        dispatcher.executeMessages(batch);
-        vm.stopPrank();
+        assertEq(uint8(dispatcher.outcomes(id)), uint8(Outcome.Succeeded));
+        assertEq(ledger.totalEarnedETHWei(), message.sourceFee.amountWei);
+        assertTrue(vm.revertToState(beforeDelivery));
 
-        vm.prank(owner);
-        roles.setExecutor(worker);
+        // A former worker submits while the registered address is zero. Its callback registers the successor.
         vm.prank(worker);
         dispatcher.executeMessages(batch);
         assertEq(roles.executor(), successor);
-        assertEq(uint8(dispatcher.outcomes(vm.parseJsonBytes32(v, ".messageID"))), uint8(Outcome.Succeeded));
+        assertEq(uint8(dispatcher.outcomes(id)), uint8(Outcome.Succeeded));
         assertEq(ledger.totalEarnedETHWei(), message.sourceFee.amountWei);
-        vm.prank(worker);
-        vm.expectRevert(GenericDelivery.InvalidDelivery.selector);
-        dispatcher.executeMessages(batch);
+
+        vm.recordLogs();
         vm.prank(successor);
+        dispatcher.execute(root, proof, envelope, aux);
+        dispatcher.executeRange(root, proof, envelopes, aux);
+        vm.prank(worker);
         dispatcher.executeMessages(batch);
+        assertEq(vm.getRecordedLogs().length, 0);
         assertEq(ledger.totalEarnedETHWei(), message.sourceFee.amountWei);
+        aux[0] ^= bytes32(uint256(1));
+        vm.expectRevert(EpochIMT.InvalidRange.selector);
+        dispatcher.execute(root, proof, envelope, aux);
+
+        vm.prank(worker);
+        vm.expectRevert(L2FeeLedger.InvalidClaim.selector);
+        ledger.claimAllETH(worker);
+        vm.prank(owner);
+        ledger.claimAllETH(owner);
+        assertEq(ledger.totalClaimedETHWei(), message.sourceFee.amountWei);
     }
 
     function evict(L1Origin.Origin memory o) private {

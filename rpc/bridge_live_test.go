@@ -3,6 +3,7 @@ package rpc_test
 import (
 	"context"
 	"encoding/json"
+	"math/big"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -15,6 +16,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethclient"
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/genesis"
@@ -168,8 +170,38 @@ func runBridgeLiveStep(t *testing.T) {
 			t.Fatal("missing ordinary transactions", err)
 		}
 		if action == "deliver-l2" || action == "asset-deliver-l2" || action == "asset-retirement-delivery" {
-			if len(receipts) != 2 || len(receipts[1].Receipt.Logs) != 0 {
-				t.Fatal("duplicate delivery emitted a second effect")
+			worker := 0
+			if os.Getenv("METIS_BRIDGE_MIXED") == "1" {
+				if len(receipts) != 3 {
+					t.Fatal("expected public delivery, worker batch and duplicate")
+				}
+				public := receipts[2]
+				if action == "asset-deliver-l2" {
+					worker, public = 1, receipts[0]
+				}
+				if public.From == receipts[worker].From || public.TotalNetworkFee.Cmp(public.DAFee) <= 0 {
+					t.Fatal("expected a distinct payer with execution and DA fees")
+				}
+				client, err := ethclient.DialContext(t.Context(), server.URL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer client.Close()
+				before, err := client.BalanceAtHash(t.Context(), public.From, parent.ExecutionHash)
+				if err != nil {
+					t.Fatal(err)
+				}
+				after, err := client.BalanceAtHash(t.Context(), public.From, a.Head.ExecutionHash)
+				if err != nil || new(big.Int).Sub(before, after).Cmp(public.TotalNetworkFee) != 0 {
+					t.Fatal("public sender balance does not reflect receipt costs", err)
+				}
+			} else if len(receipts) != 2 {
+				t.Fatal("expected original and duplicate delivery")
+			}
+			for _, duplicate := range receipts[worker+1:] {
+				if len(duplicate.Receipt.Logs) != 0 {
+					t.Fatal("duplicate delivery emitted a second effect")
+				}
 			}
 		}
 		for i, priced := range receipts {

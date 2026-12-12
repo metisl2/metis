@@ -22,7 +22,7 @@ Formal Management Contracts (including Hub, DA Registry, Executor Registry, Trea
 | Both sides Dispatcher | Owner: Inspection receipt, retirement, and normal delivery are suspended | Any execution, set state, or reset consumption/rebate |
 | L2RequestHub | Owner grants or revokes unused creation authorizations and submits native management requests for review | Modify queues, forge authorizations/system identities, or write any CL entries |
 | L2DARegistry | Current non-zero owner two-stage transfer process, for direct authentication by two Vault operators | Add entity creditor's rights, modify Executor permissions, automatically obtain L1 permissions, or modify the code |
-| L2ExecutorRegistry | The owner may authorize, replace, or revoke the execution address, and receive the cumulative service fee accordingly. | Modify the code or use DA Vault |
+| L2ExecutorRegistry | The owner may designate, rotate, or disable the automated signing address, and receive the cumulative service fee accordingly. | Modify the code or use DA Vault |
 | L2Treasury | Owner can use the actual balance of this pool and inject funds into the restricted public RewardPool (§3.5) | Any external calls, cross-domain funds, or fabricated CL credit |
 | Two-Operation Vault | The current DA Owners of L2DARegistry withdraw funds separately in accordance with the law (§4.9) | Add a management sweep or modify the authorization authority |
 | L1BridgeEscrow / L2NativeReserve / L2ETH / L2FeeLedger / L2DepositEscrow | Only the actually defined protected business entry points | Free Mint, flexible payment bridges/deposit amounts, repaid other debts |
@@ -136,15 +136,15 @@ address pendingOwner;
 
 #### 5.3.2 Executor Authorization
 
-`L2ExecutorRegistry` Saves a non-zero owner, pendingOwner, and unique executor address. Only the current owner can invoke `setExecutor(address)`; the new address immediately replaces the old one, and the authorization is revoked for the zero address. Genesis allows starting execution from a zero executor address. Ownership follows the two-step transfer procedure in §5.1; after acceptance, the new owner manages execution authorization and all pending ETH service fees. Both the executor address and the pending balance are retained.
+`L2ExecutorRegistry` Saves a non-zero owner, pendingOwner, and unique executor address. Only the current owner can invoke `setExecutor(address)`; the new address immediately replaces the old one, and the authorization is revoked for the zero address. Genesis allows starting execution from a zero executor address. Ownership follows the two-step transfer procedure in §5.1; after acceptance, the new owner manages automated signing and all pending ETH service fees. Both the executor address and the pending balance are retained.
 
-Genesis authentication: the Executor Owner is non-zero, while the unique execution address is optional. Setting the execution address to zero pauses E→M; direct invocation is authenticated based on the actual execution address, with rotation preserving the recorded consumption results. Upon reaching the final state of the first charge, the funds are recorded in a unified account. When the Owner receives the amount, the remaining amount to be received is reduced in the same transaction, and an equal amount of L2ETH is minted to the designated recipient. After the two-step transfer takes effect, the new Owner takes over all unclaimed balances and execution permissions. RPC and wallet queries historical roles and claims are performed based on the specified execution block. Both DA Vaults continue to use DA Registry permissions. [Regular key exchange and evidence collection](../../plans/m6.md#executor-key-exchange-and-service-fees)
+Genesis requires a nonzero Executor Owner. Setting the work address to zero stops new automated signatures. Valid delivery transactions remain executable by any address. Rotation preserves consumption and fee accounting. The first terminal transition credits the unified ledger. Claiming debits that balance and mints the same amount of L2ETH to the Owner’s chosen recipient. After ownership transfer, the new Owner controls the outstanding balance and the worker designation. Wallets can query both at a specific execution block. [Key rotation and fees](../../plans/m6.md#executor-key-exchange-and-service-fees)
 
 #### 5.3.3 Direct authentication and single business entry snapshot
 
 | Business Entry | Direct Authorization and Snapshots |
 | --- | --- |
-| E→M Message Execution | After entering shared execution protection, the verification ensures that the direct caller is equal to `executor()` |
+| E→M Message Execution | Any address may submit. The Dispatcher authenticates the proof and checks the permanent outcome under the shared guard. |
 | `L2FeeLedger.claimETH` | Direct caller equals `L2ExecutorRegistry.owner()`; fixed amount/recipient, atomic payment debts and special Mint |
 | Two-Operation Vault `withdraw` | Read the current `L2DARegistry.owner()`, verify the direct caller, freeze the current identity/amount/recipient; actual balance and independent re-entry protection |
 | Left and Right Source Bridges `send` | Capture the current rate/version of the source contract before protected sending entry and external asset calls, using the same snapshot for charging and message processing as committed |
@@ -265,7 +265,7 @@ Initial real parent L1Anchor/Historical Fork, initial parameters and governance 
 | No new L1Anchor | Legal INHERIT, no time limit shutdown; Parent L1 cost field + H valid parameters, fixed reward based on parent pool |
 | Bridge root / Proof latency | Normal block; only executes authenticated historical messages and available business facts |
 | L1: Both operation authorization sets are invalidated / Settlement delay | If the formal release or settlement is blocked, the legal production by L2 will not stop |
-| Executor is missing | E→M service delay; Registry normal transactions are rotated immediately without a timeout for public takeover |
+| Executor is missing | E→M service delay; any address can deliver, and the Owner may rotate the automated worker |
 | Signed specification input cannot be recovered / Actual signing or final conflict | Restore original responsibility or perform safe shutdown per §1.6/§8 |
 | The Validator is permanently offline and cannot be legally restored | Permitted permanent discontinuation |
 

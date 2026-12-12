@@ -1,6 +1,7 @@
 package rpc_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"math/big"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum"
+	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -166,8 +168,8 @@ func executorDelivery(t *testing.T, work, url string, n *metisnode.Node, img *ge
 			t.Fatal("current operator cannot execute the retired message", err)
 		}
 		call.From = manifest.Operator
-		if _, err := client.CallContractAtHash(ctx, call, n.Head().ExecutionHash); err == nil || !strings.Contains(err.Error(), "revert") {
-			t.Fatal("previous operator accepted after rotation", err)
+		if _, err := client.CallContractAtHash(ctx, call, n.Head().ExecutionHash); err != nil {
+			t.Fatal("previous operator cannot submit public delivery after rotation", err)
 		}
 	}
 	raw, err := ready[0].MarshalBinary()
@@ -184,7 +186,59 @@ func executorDelivery(t *testing.T, work, url string, n *metisnode.Node, img *ge
 	if err != nil {
 		t.Fatal(err)
 	}
-	return [][]byte{raw, duplicate}
+	transactions := [][]byte{raw, duplicate}
+	if os.Getenv("METIS_BRIDGE_MIXED") != "1" {
+		return transactions
+	}
+	// In the mixed run a second payer wins the asset race, then loses the retirement race.
+	data := tx.Data()
+	if !retired {
+		artifact, err := jsonfile.Read[struct{ ABI json.RawMessage }](filepath.Join("..", cfg.DispatcherArtifact))
+		if err != nil {
+			t.Fatal(err)
+		}
+		api, err := abi.JSON(bytes.NewReader(artifact.ABI))
+		if err != nil {
+			t.Fatal(err)
+		}
+		method := api.Methods["executeMessages"]
+		batch, err := scheduler.BatchInputs(method, data)
+		if err != nil || len(batch.Ranges) < 2 {
+			t.Fatal("expected a mixed multi-range batch", err)
+		}
+		part := batch.Ranges[0]
+		if part.StartNonce != 0 || len(part.Envelopes) != 1 {
+			t.Fatal("expected a single asset in the first epoch")
+		}
+		root := batch.Roots[part.RootIndex]
+		part.RootIndex = 0
+		data, err = api.Pack(method.Name, scheduler.ExecutionBatch{Roots: []scheduler.RootInput{root}, Ranges: []scheduler.MessageRange{part}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	payer, err := crypto.ToECDSA(common.LeftPadBytes([]byte{3}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce, err := client.NonceAtHash(ctx, crypto.PubkeyToAddress(payer.PublicKey), n.Head().ExecutionHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	public, err := types.SignNewTx(payer, types.LatestSignerForChainID(tx.ChainId()), &types.DynamicFeeTx{
+		ChainID: tx.ChainId(), Nonce: nonce, Gas: tx.Gas(), GasFeeCap: tx.GasFeeCap(), GasTipCap: tx.GasTipCap(), To: tx.To(), Data: data,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := public.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retired {
+		return append(transactions, wire)
+	}
+	return append([][]byte{wire}, transactions...)
 }
 
 func checkExecutorDelivery(t *testing.T, work, url string) {
@@ -315,7 +369,11 @@ func checkExecutorDelivery(t *testing.T, work, url string) {
 		if i == 1 && !mixed || i == 2 && mixed {
 			want = scheduler.GenericFailedFinal
 		}
-		if settled.Message != commitments.MessageID || settled.Message != id || settled.Outcome != want || settled.EarnedWei != envelope.SourceFee.AmountWei.String() || settled.ExecutionFeeWei != r.Included.ExecutionFee.String() || settled.DAFeeWei == "0" {
+		wantEarned := envelope.SourceFee.AmountWei.String()
+		if mixed && !retired && i == 0 {
+			wantEarned = "0"
+		}
+		if settled.Message != commitments.MessageID || settled.Message != id || settled.Outcome != want || settled.EarnedWei != wantEarned || settled.ExecutionFeeWei != r.Included.ExecutionFee.String() || settled.DAFeeWei == "0" {
 			t.Fatal("wrong per-message outcome or fees", settled)
 		}
 		if retired {

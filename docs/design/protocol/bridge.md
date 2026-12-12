@@ -16,7 +16,7 @@ Development entry: [protocol/bridge](../../../protocol/bridge) / [contracts/cont
 | --- | --- | --- |
 | Source sending | L1 Hub Atomic Lock Capital / Lock ETH Fees / Additional IMT | L2 Outbox Regular Transactions: Lock/Burn; Fixed METIS Fees: BridgeFeeVault; Additional IMT |
 | Root Authentication | L1 Finality/Header→CL L1Anchor→Next NORMAL L1Origin→Solidity Full History MPT/IMT | NORMAL EndBlock checkpoint→Sequential DA/ZK/Accepted→Ethereum Finality; Historical Independent Verification |
-| Executor | Current valid exclusive authorization executor | Ethereum Public Third-Party/Users |
+| Executor | Any L2 submitter | Ethereum Public Third-Party/Users |
 | Execution Method | Metis standard transactions, Solidity verification and operations, standard Gas/Receipt/DA | Ethereum standard transaction, Solidity verification: specific Accepted-finalized and member Proof |
 | Costs | The first legal final state full amount of ETH Wei is recorded in the Executor unified ledger; subsequently, Owner Claim → L2ETH | Real-time transmission will incur actual charges; DA Owner manages and operates the Vault; Public target executors pay for L1 Gas. |
 | Refund | Target FAILED_FINAL/RefundEntitlement After being processed by Metis Accepted-finalized, L1 source bridge payment | Target L1 FAILED_FINAL/RefundEntitlement After obtaining the verified L1 status certificate by Metis source bridge payment |
@@ -26,7 +26,7 @@ sequenceDiagram
     participant L as Ethereum Source Hub
     participant C as Metis CL
     participant O as L1Origin
-    participant P as Executor Operator
+    participant P as L2 submitter
     participant D as L2BridgeDispatcher
     participant F as L2FeeLedger
     L->>L: Lock asset/ETH fee + Append canonical leaf
@@ -152,7 +152,7 @@ L1 Source Log shares a shared Asset/Generic nonce; a common Solidity consumer co
 
 #### 6.5.2 Execution Entry and Authorization
 
-`executeMessage/executeMessages` The initial execution is only permitted for currently authenticated and authorized executors. After entering shared execution protection, the executor is directly read from the L2ExecutorRegistry, and the direct caller is verified. The benefits are recorded in a unified ledger. tx.origin, revoked Operator, and entities using Proxy/Caller/Claim/Adapter to bypass the direct identity check are prohibited. Contracts legally designated as Operators are the direct authorized entities, and their internal call permissions are managed by those contracts. Historical ETH claims and refunds, governance, and M→E payments for legitimate users are processed according to their respective permissions, and are not subject to this unnecessary exclusive blocking. For lost accounts, normal rotation follows §5.3 Registry procedures, without adding new public timeout executions or protocol-mediated Gas payments.
+Any address may call `execute`, `executeRange`, or `executeMessages` on the L2 Dispatcher and pay the execution and DA fees. After authenticating the root and message, the Dispatcher checks `outcomes(messageID)` before applying effects. Each newly terminal message earns its source fee once for the unified L2FeeLedger. Only the current Registry Owner may claim those fees as L2ETH. The registered work address controls automatic signing by metis-executor (§5.3).
 
 #### 6.5.3 Proof, Bulk, and Transaction Rollbacks
 
@@ -161,7 +161,6 @@ Logical interface `executeMessages(batch, rootIdentities, authenticationEvidence
 ```text
 executeMessages(batch, rootIdentities, authenticationEvidence, proofs):
     EnterExecutionGuard()  // same guard across aliases/Dispatcher/Caller/Adapter/Proxy
-    require msg.sender == L2ExecutorRegistry.executor()
 
 
     VerifyAllRootIdentitiesAndFullMessagesBeforeService(batch, rootIdentities, authenticationEvidence, proofs)
@@ -170,8 +169,7 @@ executeMessages(batch, rootIdentities, authenticationEvidence, proofs):
     for message in verified order:
         RequireReceivePreparedForHistoricalVersion(message)
         if existing terminal or already settled:
-            if existing result may be returned: report existing result; continue
-            else: revert affected batch
+            continue
         VerifyTerminalAndPaymentExclusion(message)
         // do not treat a pause limited to normal delivery as a ban on retirement
         if eligible permanently retired asset direction:
@@ -198,23 +196,23 @@ executeMessages(batch, rootIdentities, authenticationEvidence, proofs):
 
 Coverage: Coverage; Settlement: Settlement; Recovery: Recovery Execution protection covers all synonymous entries and the entire batch, including proof/cache, Caller creation, Adapter, FeeLedger writes; internal trusted forwarding is executed only within the authorized context of the current active message, and cannot re-enter public entries or start other messages. `EnterMessageContext` is the protected dynamic context of the bridge itself, not a new EVM system transaction; Generic binds MessageID/SourceKey/Caller/target/calldata/gas. The permanently retired branch only records the final state and rights, does not create Caller, and does not execute target; the active context is only used for this protected processing. Each normal return branch must release the obtained context and locks; skipping and waiting do not create an active target context; protocol errors recover all related states and locks through real rollback, and cannot swallow exceptions while retaining a half-state. If the actual outermost transaction fails, all new root caches, services, Caller creation, consumption, claims, and locks are rolled back; ordinary Gas/DA are settled according to §3.8.
 
-The Registry rotation in legitimate callbacks does not alter the authorization for the current entry; the next independent call will use the new permissions. Before processing each message, check for suspension, decommissioning, and mutual exclusions between assets and permanent consumption/payment based on the current business status; irreversible lifecycle operations on the target are mutually exclusive with affected active deliveries; during the protected periods of message business eligibility verification, actual delivery, final state determination, and necessary accounting, it is prohibited to establish a contrary decommissioning status before submitting the current delivery. Subsequent messages require re-checking of the actual business status.
+Before processing each message, check for suspension, decommissioning, and mutual exclusions between assets and permanent consumption/payment based on the current business status; irreversible lifecycle operations on the target are mutually exclusive with affected active deliveries; during the protected periods of message business eligibility verification, actual delivery, final state determination, and necessary accounting, it is prohibited to establish a contrary decommissioning status before submitting the current delivery. Subsequent messages require re-checking of the actual business status.
 
 | Category | Processing and Persistence Boundaries |
 | --- | --- |
-| Permanent state / Fully settled | Return to original result or rejection; no repeated consumption/fee |
+| Permanent state / Fully settled | Skip the message and continue the batch with zero additional fee |
 | Legal waiting (including undeployed targets and only normal delivery suspension) | No calls, no termination, no charges; Report additional safety incidents if Reserve is insufficient |
 | Real Generic target failed and outer submission | `GENERIC_FAILED_FINAL`, consumption, full fee; allow continuation to the next item |
 | Two-stage permanent decommissioning has taken effect; no actual delivery has occurred yet | `FAILED_FINAL`, Unique Refund Benefits, Consumption, Full Fees; Comply with the security requirements inherent in this entry point |
 | Illegal source, unauthorized access, insufficient external resources, Caller/Adapter error | Roll back the affected protocol batch; cannot disguise it as a legitimate target, failure |
 
-First complete the relevant proofs before providing services; the required Gas, returned bytes, and batch ledger work for target execution and result registration must be bounded and actually preserved. Batch shared standard transaction access sets or transient storage, etc., do not create system transactions for each message. The Earn entry point of `L2FeeLedger` only accepts certified Dispatcher real state accumulation and is based on the final submission of the same transaction; ordinary Owner/Executor cannot write profits independently. The above pseudocode is not fixed to Solidity ABI/exceptional implementations; specific lock storage, Gas envelope, and rollback evidence are frozen by T17/T19/T19G. M→E corresponds to the same public execution path for reuse of the same consumption/context protection and failure categories, but follows §6.10.3 for the first authentication of specific Accepted-finalized or reuse of its legal root cache, without E→M Executor checks or ETH Earn (§6.11.3).
+First complete the relevant proofs before providing services; the required Gas, returned bytes, and batch ledger work for target execution and result registration must be bounded and actually preserved. Batch shared standard transaction access sets or transient storage, etc., do not create system transactions for each message. The Earn entry point of `L2FeeLedger` only accepts certified Dispatcher real state accumulation and is based on the final submission of the same transaction; ordinary Owner/Executor cannot write profits independently. The above pseudocode is not fixed to Solidity ABI/exceptional implementations; specific lock storage, Gas envelope, and rollback evidence are frozen by T17/T19/T19G. M→E corresponds to the same public execution path for reuse of the same consumption/context protection and failure categories, but follows §6.10.3 for the first authentication of specific Accepted-finalized or reuse of its legal root cache, with no L2 fee accrual (§6.11.3).
 
 `NormalDeliveryAllowed` Check the current general delivery conditions according to §5.5.3; review the facts of irreversible shutdown, original responsibilities, and termination entry points, as well as the inherent safety conditions, and do not use the suspension of general delivery as a basis for rejection. Historical refunds are determined independently according to §6.7.
 
 #### 6.5.4 There is no mandatory Admission and message service progress.
 
-E→M is independently executed by the current L2Executor on any authenticated historical message; the message progress is determined by the permanent final state of the target Solidity. CL does not maintain per-message access, consumption queues, forced service scheduling, or dedicated Receipt/Gas. Items that are not included, not processed, or in backlog are not considered consensus violations; retries are only applied to messages that have not been permanently consumed. Changes to root/Executor/ABI/Epoch do not reset previous consumption.
+Any submitter can execute an authenticated historical E→M message; the message progress is determined by the permanent final state of the target Solidity. CL does not maintain per-message access, consumption queues, forced service scheduling, or dedicated Receipt/Gas. Items that are not included, not processed, or in backlog are not considered consensus violations; retries are only applied to messages that have not been permanently consumed. Changes to root/Executor/ABI/Epoch do not reset previous consumption.
 
 ### 6.6 Assets, Generic, One-time Execution, and Final States
 
@@ -348,7 +346,7 @@ The fixed METIS Wei service fees and versions for each M→E source message crea
 
 #### 6.8.3 Execution fees, DA fees, adjustment fees and actual transactions
 
-E→M Executor/Owner’s execute/claim actually pays the standard METIS execution + DA; the source ETH fees are not paid on behalf of others or refunded based on gasUsed. M→E sends standard execution/DA along with a fixed fee for successful messages. L1BridgeHub Owner directly modifies the unit prices of E→M Base/Byte/Gas, while L2Outbox Owner directly modifies the fixed Wei fee for M→E; all operate according to the normal EVM invocation order within the activated and legal allowed domain. The FeeVersion of each source instance is monotonically increasing, non-reusable or re-rotated; the initial version and actual fee rates are initialized; each legal configuration change updates the version, and charging, locking assets, and message commitments use the same snapshot (§5.3.3) for the sending entry point. New configurations are sent independently for reading in the same block or same transaction, and the previously sent amounts/versions and responsibilities are not revised; the sending entry strictly matches expectedSourceDomain and expectedFeeVersion, and the exact msg.value; the quote returns the current domain/version and pricing basis; the upgrade of the same source instance cannot reset or reuse FeeVersion, and the new instance is initialized according to the independent source domain, while the old fee version remains interpreted as the original source instance. Through real historical status, standard transactions, and archive verification, there is no mandatory requirement for a separate historical fee mapping. Measurement/algorithm/allowed domain/identity/payment timing changes follow the inspected Profile. The cost of both currencies and exchange rate risk operations are borne, and batch cost calibration is based on real Proof/Caller; it does not guarantee profit per item or repeated coverage of the same DA cost. The actual ETH payer in L1, the DA Owner in L2, and Executor/Owner are independent, not requiring the same economic entity, and do not automatically distribute or reimburse across chains.
+The sender of an E→M execution or Owner claim pays the standard METIS execution + DA; the source ETH fees are not paid on behalf of others or refunded based on gasUsed. M→E sends standard execution/DA along with a fixed fee for successful messages. L1BridgeHub Owner directly modifies the unit prices of E→M Base/Byte/Gas, while L2Outbox Owner directly modifies the fixed Wei fee for M→E; all operate according to the normal EVM invocation order within the activated and legal allowed domain. The FeeVersion of each source instance is monotonically increasing, non-reusable or re-rotated; the initial version and actual fee rates are initialized; each legal configuration change updates the version, and charging, locking assets, and message commitments use the same snapshot (§5.3.3) for the sending entry point. New configurations are sent independently for reading in the same block or same transaction, and the previously sent amounts/versions and responsibilities are not revised; the sending entry strictly matches expectedSourceDomain and expectedFeeVersion, and the exact msg.value; the quote returns the current domain/version and pricing basis; the upgrade of the same source instance cannot reset or reuse FeeVersion, and the new instance is initialized according to the independent source domain, while the old fee version remains interpreted as the original source instance. Through real historical status, standard transactions, and archive verification, there is no mandatory requirement for a separate historical fee mapping. Measurement/algorithm/allowed domain/identity/payment timing changes follow the inspected Profile. The cost of both currencies and exchange rate risk operations are borne, and batch cost calibration is based on real Proof/Caller; it does not guarantee profit per item or repeated coverage of the same DA cost. The actual ETH payer in L1, the DA Owner in L2, and Executor/Owner are independent, not requiring the same economic entity, and do not automatically distribute or reimburse across chains.
 
 #### 6.8.4 Unearned Revenue and Liability Preservation
 
@@ -356,7 +354,7 @@ Temporary suspension/timeouts/Executor non-execution or permanent disconnection 
 
 #### 6.8.5 Public Enforcement and Charges in Other Directions
 
-E→M: The exclusive execution mode always requires the current authorization from Executor; it cannot be bypassed using historical aliases/wrapper/Asset Claim. M→E: Public Ethereum access allows third-party peripheral services to arrange tasks, but the protocol does not cover gas fees or operate the Vault for the executor; legal historical Claims/refunds are independent of the exclusive execution permissions.
+Either destination accepts public delivery. Submitters pay the destination transaction fees. E→M earnings accrue to the Executor ledger and the Registry Owner controls claims. M→E service fees fund the independent operating vault.
 
 ### 6.9 Business Suspension, Governance, and Post-Upgrade Debt
 
@@ -462,7 +460,7 @@ Auxiliary positions are derived uniquely from (d,s,k), in ascending order of bot
 
 #### 6.11.3 Two-way Solidity batch execution per message
 
-- E→M: Verify the entry and capture ordinary transactions of the current Registry executor. First, follow §6.10.3 for a complete source/RangeProof/single-leaf verification, then check the final state/settlement/decommissioning/waiting/complete resources one by one in the verified order, and apply §6.5–6.8; the total ETH Wei income from all new legal final states is accumulated in a unified ledger; the execution order follows §6.5.4.
+- E→M: Any address may submit an ordinary delivery transaction. First, follow §6.10.3 for a complete source/RangeProof/single-leaf verification, then check the final state/settlement/decommissioning/waiting/complete resources one by one in the verified order, and apply §6.5–6.8; the total ETH Wei income from all new legal final states is accumulated in a unified ledger; the execution order follows §6.5.4.
 - M→E: Public Ethereum ordinary transactions (allow wrapper/multicall). Follow §6.10.3 for initial authentication, specific Accepted-finalized, and RootIdentity, or use a legitimate permanent cache to verify all members. Each legitimate target is a CALL/Asset. If the real Generic fails, it can continue after reaching a final state. If it has reached a final state or is in a legitimate block, it will not be executed. The public does not obtain the Caller permission or operating funds.
 - Two-way: Reject duplicate inputs within a batch, misaligned/reordered/mixed counts; across Epochs, process in true input order; enforce activity locks across entry points, restore context item by item, and ensure mutual exclusion between permanent consumption and payment. Invalid proofs, protocol mismatches, or insufficient outer layers will roll back affected batches; outer-layer failures will revoke all newly added caches/assets/Caller/terminal states/returns for the transaction; independent system transactions must not be forged. The success of a single proof or a range of proofs does not constitute proof that the target has been paid.
 

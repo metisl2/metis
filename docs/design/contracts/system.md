@@ -31,7 +31,7 @@ Inherits the levels of Protocol Invariant, Protocol Semantics, Implementation Ba
 | L1 Settlement | The same physical contract preserves the official Publication minimum registration and continuous immutable acceptance; EIP-4844 KZG and complete aggregate Proof atomic acceptance; two independent authorization sets for operations |
 | Historical Certifications | EIP-4788 + Solidity bounded SSZ Proof checkpoint registration; separate Accepted Finality Guest/Verifier and persistent AcceptedID cache; proof routing written into core implementation code |
 | Bridge Data | Standard ABI Canonical Envelope; Independent Keccak domain; 32-level Epoch IMT, complete Envelope events, RootIdentity cache, strict Account/Storage MPT, continuous RangeProof (same algorithm with k=1), multi-Root/multi-Range ABI |
-| Business Execution | E→M: Exclusive to current Operator; M→E: Public execution; Single permanent Outcome; Actual 1:1 delivery of assets; Generic: Independent CREATE2 Caller, sufficient Gas, zero value, true CALL success status; Shared entry lock |
+| Business Execution | Public E→M and M→E execution; Single permanent Outcome; Actual 1:1 delivery of assets; Generic: Independent CREATE2 Caller, sufficient Gas, zero value, true CALL success status; Shared entry lock |
 | Costs and Lifecycle | Source rate snapshot, precise msg.value and expectedSourceDomain/expectedFeeVersion; E→M unified ledger ETH Wei Earn/Claim; M→E independent METIS Vault; bootstrap-first, target preparation; two-stage permanent decommissioning and true state proof refunds |
 | Old Asset Bridge Continuity | Only for legacy migration; the old bridge must be closed first and all fund transfers must be settled; real L1 assets are moved to Escrow; L2ETH is compatible with the old layout; the original L2StandardBridge is installed at the same location with the LegacyTokenController; the old representation indicates Token Code/Storage/address remain unchanged; a unified mapping and settlement of the new bridge are implemented without introducing the old message protocol. |
 | Acceptance | SC01–SC16; legacy: SC17; main specification T work package and G-A–G-G (legacy: G-H), in conjunction with V/DZ/EX/P2P; activation requires evidence from prototypes, real proofs, both chains’ states, and audits |
@@ -60,7 +60,7 @@ flowchart TD
     H1["L1BridgeHub: send / IMT"] --> ES["L1BridgeEscrow"]
     H1 -->|"Historical MPT + IMT"| D2["L2BridgeDispatcher"]
     O --> D2
-    X["L2ExecutorRegistry"] --> D2
+    X["L2ExecutorRegistry"] -->|"Claim owner"| FL
     D2 --> FL["L2FeeLedger"]
     FL --> ETH["L2ETH"]
     D2 --> A2["L2 Adapter / Reserve / Caller"]
@@ -198,7 +198,7 @@ Independent `MetisOwnable2Step`, only `owner/pendingOwner`; Genesis is a valid n
 
 ### 3.3 L2ExecutorRegistry (P1)
 
-The registry follows the two-step ownership transfer mechanism used by BusinessOwner. `executor()` returns the unique E→M authorization address. It can only be called by the current owner. `setExecutor(address)`; the replacement takes effect immediately, and the cancellation is done by passing zero. For events, `ExecutorChanged(previousExecutor,newExecutor)` records the changes. The Dispatcher authenticates based on the actual caller at the entry point, and the Owner manages the current authorization and all pending ETH after accepting the transfer. SC05/13/14; T03/T17, V13/V21/V75.
+The registry uses BusinessOwner’s two-step ownership transfer. Only the current Owner may call `setExecutor(address)` to rotate the automated signing account or disable it with the zero address. `executor()` and `ExecutorChanged(previousExecutor,newExecutor)` expose this designation. Any address may submit E→M delivery. The current Owner controls the entire outstanding fee balance. SC05/13/14, T03/T17, V13/V21/V75.
 
 ### 3.4 L2Treasury (P1)
 
