@@ -382,34 +382,38 @@ func (q *Queue) RestoreBatch(items []Reservation, next time.Time, nonce uint64) 
 		if len(positions) == 0 {
 			continue
 		}
-		// Due keys sort by time first. Only queue reconstruction needs this scan.
-		prefix := duePrefix(domain)
-		iter, err := q.db.NewIter(&pebble.IterOptions{LowerBound: prefix})
-		if err != nil {
-			return err
-		}
-		defer func() { _ = iter.Close() }()
-		for ok := iter.First(); ok && bytes.HasPrefix(iter.Key(), prefix); ok = iter.Next() {
-			key := iter.Key()
-			if len(key) != len(prefix)+16 {
-				return errors.New("invalid due index")
-			}
-			n := binary.BigEndian.Uint64(key[len(prefix)+8:])
-			if positions[n] {
-				if err := b.Delete(key, nil); err != nil {
-					return err
-				}
-				delete(positions, n)
-				if len(positions) == 0 {
-					break
-				}
-			}
-		}
-		if err := iter.Error(); err != nil {
+		if err := q.deleteDuePositions(b, domain, positions); err != nil {
 			return err
 		}
 	}
 	return writeReservation(b, items, next, nonce, 0)
+}
+
+// Due keys sort by time first. Only queue reconstruction needs this scan.
+func (q *Queue) deleteDuePositions(b *pebble.Batch, domain common.Hash, positions map[uint64]bool) error {
+	prefix := duePrefix(domain)
+	iter, err := q.db.NewIter(&pebble.IterOptions{LowerBound: prefix})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = iter.Close() }()
+	for ok := iter.First(); ok && bytes.HasPrefix(iter.Key(), prefix); ok = iter.Next() {
+		key := iter.Key()
+		if len(key) != len(prefix)+16 {
+			return errors.New("invalid due index")
+		}
+		n := binary.BigEndian.Uint64(key[len(prefix)+8:])
+		if positions[n] {
+			if err := b.Delete(key, nil); err != nil {
+				return err
+			}
+			delete(positions, n)
+			if len(positions) == 0 {
+				break
+			}
+		}
+	}
+	return iter.Error()
 }
 
 // Reserve binds an entire ordinary transaction to its due rows in a single WAL write.
