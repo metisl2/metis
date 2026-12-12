@@ -96,6 +96,7 @@ const replayHash = keccak(
 
 // All signed headers remain servable after pruning witnesses at H2 through H15.
 emit({
+  roleRoutesSSZ: "0x" + Buffer.concat([uintLE(4, 4), uintLE(4, 4), route]).toString("hex"),
   historyPage: {
     start: 1,
     count: 16,

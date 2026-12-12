@@ -3,6 +3,7 @@ package p2p
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
@@ -22,7 +23,7 @@ type HeaderExchange struct {
 	ObserveNext  func(protocol.SignedHeader) error
 	Install      func(context.Context, peer.ID, protocol.SignedHeader, storage.SignedReplay) error
 	Range        func(HeaderRangeRequest) ([]byte, error)
-	Gossip       func(protocol.SignedHeader) pubsub.ValidationResult
+	Gossip       func(protocol.SignedHeader, time.Time) pubsub.ValidationResult
 }
 
 func (s HeaderExchange) SyncPage(ctx context.Context, id peer.ID) error {
@@ -160,7 +161,8 @@ func (s HeaderExchange) ValidateGossip(_ context.Context, from peer.ID, m *pubsu
 	if from == s.Host.ID() {
 		return pubsub.ValidationAccept
 	}
-	return s.Gossip(h)
+	received, _ := m.ValidatorData.(time.Time)
+	return s.Gossip(h, received)
 }
 
 func (m *PublicMesh) PublishHeader(ctx context.Context, header protocol.SignedHeader) error {

@@ -12,7 +12,6 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/libp2p/go-libp2p/core/network"
-	"github.com/libp2p/go-libp2p/core/peer"
 	ma "github.com/multiformats/go-multiaddr"
 
 	"github.com/metisl2/metis/consensus"
@@ -57,6 +56,9 @@ type ArchiveReplay struct {
 }
 
 func RunMember(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config) error {
+	if len(cfg.Gateways) > 0 && (cfg.Role == GatewayRole || cfg.Role == ObserverRole) {
+		return errors.New("only a hidden core can configure a Gateways allowlist")
+	}
 	switch cfg.Role {
 	case ObserverRole:
 		if !cfg.Public {
@@ -65,7 +67,14 @@ func RunMember(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.
 		if err := cfg.validate(); err != nil {
 			return err
 		}
-	case GatewayRole, ValidatorRole, SequencerRole:
+	case GatewayRole:
+		if err := cfg.validateListeners(); err != nil {
+			return err
+		}
+	case ValidatorRole, SequencerRole:
+		if cfg.Listen != "" || cfg.Announce != "" || cfg.TCPListen != "" || cfg.TCPAnnounce != "" {
+			return errors.New("hidden core cannot configure a listener or announce an address")
+		}
 	default:
 		return errors.New("invalid node runtime role")
 	}
@@ -150,6 +159,11 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 		return err
 	}
 	s.handlers(ctx, gateway)
+	if gateway && !cfg.Public {
+		if err := s.startGatewayHistory(ctx, cfg.Seeds); err != nil {
+			return err
+		}
+	}
 	s.servePublicKeys(ctx, s.mesh != nil)
 	s.workers.Go(func() { s.recoverReplayPublicKeys(ctx) })
 	if cfg.Role != ValidatorRole {
@@ -199,30 +213,33 @@ func (s *service) openHost(cfg MemberConfig, dir string) error {
 			return err
 		}
 	}
-	for _, raw := range cfg.Gateways {
-		g, err := peer.AddrInfoFromString(raw)
+	s.gateways, err = peerAddresses(cfg.Gateways)
+	if err != nil {
+		return err
+	}
+	var tcpListen ma.Multiaddr
+	if cfg.TCPListen != "" {
+		tcpListen, err = ma.NewMultiaddr(cfg.TCPListen)
 		if err != nil {
 			return err
 		}
-		s.gateways = append(s.gateways, *g)
+	}
+	var announced []ma.Multiaddr
+	for _, raw := range []string{cfg.Announce, cfg.TCPAnnounce} {
+		if raw == "" {
+			continue
+		}
+		a, err := ma.NewMultiaddr(raw)
+		if err != nil {
+			return err
+		}
+		announced = append(announced, a)
 	}
 	key, err := networkKey(dir, false)
 	if err != nil {
 		return err
 	}
-	if cfg.Role == ObserverRole {
-		var announced []ma.Multiaddr
-		if cfg.Announce != "" {
-			a, err := ma.NewMultiaddr(cfg.Announce)
-			if err != nil {
-				return err
-			}
-			announced = append(announced, a)
-		}
-		s.host, err = p2p.NewPublic(key, s.node.RouteAuthority(), listen, announced...)
-	} else {
-		s.host, err = p2p.New(key, s.node.RouteAuthority(), listen, s.gateways)
-	}
+	s.host, err = p2p.NewHost(key, s.node.RouteAuthority(), listen, tcpListen, s.gateways, cfg.Role == GatewayRole, announced...)
 	if err == nil {
 		s.host.SetTelemetry(s.metrics)
 		s.host.ConfigureWitnessStore(filepath.Join(dir, "witness-transfer"), cfg.ReplayWitnessBytes)
@@ -323,15 +340,18 @@ func (s *service) maintainGateways(ctx context.Context, renew p2p.Reservations, 
 func (s *service) produce(ctx context.Context, auth consensus.RouteAuthority, r protocol.SignedRoute) (retErr error) {
 	ctx, end := telemetry.Start(ctx, "node", "produce")
 	defer func() { end(telemetry.Result(retErr)) }()
+	var prepare sync.WaitGroup
 	var offers []consensus.Offer
 	for idx := range auth.Operators {
 		if idx > 0 {
 			circuit := p2p.AuctionCircuit{
 				Host: s.host, Gateways: s.gateways, Target: idx, Route: r,
 			}
-			offers = append(offers, consensus.Offer{Index: idx, Direct: circuit})
+			prepare.Go(func() { circuit.PrepareBids(ctx) })
+			offers = append(offers, consensus.Offer{Index: idx, Direct: &circuit})
 		}
 	}
+	prepare.Wait()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer s.l1Offer.Store(nil)

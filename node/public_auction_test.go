@@ -284,7 +284,7 @@ func TestPublicAuctionConflict(t *testing.T) {
 			if _, err := validator.SignNotice(t.Context(), &first.Recovery.Notice.Notice); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw}, nil, validator, nil); err == nil || n.Head() != r.Open.Parent {
+			if _, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw}, nil, validator, nil, nil); err == nil || n.Head() != r.Open.Parent {
 				t.Fatal("result ignored validator's durable higher round", err)
 			}
 		})
@@ -298,7 +298,7 @@ func TestPublicAuctionConflict(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw}, nil, validator, nil); !errors.Is(err, consensus.ErrSafetyHalt) || n.Head() != r.Open.Parent {
+			if _, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw}, nil, validator, nil, nil); !errors.Is(err, consensus.ErrSafetyHalt) || n.Head() != r.Open.Parent {
 				t.Fatal("Result ignored a conflicting signed Open", err)
 			}
 			original, err := protocol.MarshalSSZ(&other.Open)
@@ -383,7 +383,7 @@ func TestPublicAuctionConflict(t *testing.T) {
 			if err := n.InstallSignatureRange(t.Context(), profile, testRangeVerifier{j}, &proof, load); err == nil || err.Error() != "pending observed auction" {
 				t.Fatal("proof import failed to check the retained Notice", err)
 			}
-			if _, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw}, nil, nil, nil); !errors.Is(err, consensus.ErrSafetyHalt) || n.Head() != r.Open.Parent {
+			if _, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw}, nil, nil, nil, nil); !errors.Is(err, consensus.ErrSafetyHalt) || n.Head() != r.Open.Parent {
 				t.Fatal("signed import lost a verified Notice across restart", err)
 			}
 		})
@@ -424,13 +424,13 @@ func TestPublicAuctionConflict(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: bad}, nil, signer, observed); err == nil || errors.Is(err, consensus.ErrSafetyHalt) {
+				if _, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: bad}, nil, signer, observed, nil); err == nil || errors.Is(err, consensus.ErrSafetyHalt) {
 					t.Fatal("unauthenticated result accepted as conflict", err)
 				}
 				if got, err := n.VerifyAuctionWitness(t.Context(), raw, witness, nil, &selected); err != nil || got != source.Head() {
 					t.Fatal("result disagreed with original Selection", err)
 				}
-				if _, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw}, nil, signer, observed); !errors.Is(err, consensus.ErrSafetyHalt) {
+				if _, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw}, nil, signer, observed, nil); !errors.Is(err, consensus.ErrSafetyHalt) {
 					t.Fatal("result ignored prior signed authorization", err)
 				}
 				if err := n.Close(); err != nil {

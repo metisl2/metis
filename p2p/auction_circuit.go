@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/network"
@@ -16,13 +18,53 @@ import (
 
 // AuctionCircuit delivers one sequencer's auction messages through its authorized gateways.
 type AuctionCircuit struct {
-	Host     *Host
-	Gateways []peer.AddrInfo
-	Target   uint64
-	Route    protocol.SignedRoute
+	Host      *Host
+	Gateways  []peer.AddrInfo
+	Target    uint64
+	Route     protocol.SignedRoute
+	prepared  [][]protocol.SignedRoute
+	providers map[protocol.Bid]peer.ID
 }
 
-func (d AuctionCircuit) Bid(ctx context.Context, o protocol.Open, sig protocol.NativeSignature, receive func(func() (protocol.SignedBid, error)) error) error {
+// PrepareBids verifies both routes and opens the preferred available Circuit before Open.
+// Circuit establishment stays serialized per target so changing relays cannot
+// interrupt an active Open or its nested witness request.
+func (d *AuctionCircuit) PrepareBids(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, ArchiveLookupTimeout)
+	defer cancel()
+	d.prepared = make([][]protocol.SignedRoute, len(d.Gateways))
+	var wg sync.WaitGroup
+	for i, g := range d.Gateways {
+		if d.Host.Network().Connectedness(g.ID) == network.Connected {
+			wg.Go(func() { d.prepared[i], _ = d.Host.lookupCandidates(ctx, g, d.Target) })
+		}
+	}
+	wg.Wait()
+	for i, g := range d.Gateways {
+		if len(d.prepared[i]) > 0 {
+			if _, err := d.Host.connectCandidates(ctx, g, d.prepared[i], ""); err == nil {
+				break
+			}
+		}
+	}
+}
+
+func (d AuctionCircuit) canBidThrough(i int) bool {
+	return (d.prepared == nil || len(d.prepared[i]) > 0) && d.Host.Network().Connectedness(d.Gateways[i].ID) == network.Connected
+}
+
+// Keep time for the next eligible gateway inside the same signed cutoff.
+func (d AuctionCircuit) gatewayAttempt(ctx context.Context, i int, available func(int) bool) (context.Context, context.CancelFunc) {
+	for j := i + 1; j < len(d.Gateways); j++ {
+		if available(j) {
+			deadline, _ := ctx.Deadline()
+			return context.WithTimeout(ctx, time.Until(deadline)/2)
+		}
+	}
+	return context.WithCancel(ctx)
+}
+
+func (d *AuctionCircuit) Bid(ctx context.Context, o protocol.Open, sig protocol.NativeSignature, receive func(func() (protocol.SignedBid, error)) error) error {
 	ctx, cancel := context.WithDeadline(ctx, time.Unix(int64(o.BidDeadline+1), 0)) // #nosec G115 -- locally signed Open bounds the window
 	defer cancel()
 	body, err := protocol.MarshalSSZ(&protocol.SignedOpen{Open: o, Signature: sig})
@@ -35,34 +77,71 @@ func (d AuctionCircuit) Bid(ctx context.Context, o protocol.Open, sig protocol.N
 	}
 	last := errors.New("no connected gateway")
 	for i, g := range d.Gateways {
-		if d.Host.Network().Connectedness(g.ID) != network.Connected {
+		if !d.canBidThrough(i) {
 			continue
 		}
-		id, err := d.Host.Resolve(ctx, g, d.Target)
-		if err == nil {
-			_, err = d.Host.Exchange(ctx, id, Open, req, func(read func() ([]byte, error)) error {
-				return receive(func() (protocol.SignedBid, error) {
-					var bid protocol.SignedBid
-					raw, err := read()
-					if err != nil {
-						return bid, err
-					}
-					err = Decode(raw, &bid)
-					return bid, err
-				})
-			})
+		attempt, stop := d.gatewayAttempt(ctx, i, d.canBidThrough)
+		err = nil
+		var routes []protocol.SignedRoute
+		if d.prepared == nil {
+			routes, err = d.Host.lookupCandidates(attempt, g, d.Target)
+		} else {
+			routes = d.prepared[i]
 		}
 		if err == nil {
-			if t := d.Host.metrics.Load(); t != nil && i > 0 {
-				t.Fallbacks.WithLabelValues("bid").Inc()
-				telemetry.Log(ctx, slog.LevelInfo, "fallback gateway served auction", "operation", "bid")
-			}
+			err = d.exchangeBids(attempt, g, routes, req, receive)
+		}
+		stop()
+		if err == nil {
+			d.recordFallback(ctx, i, "bid")
 			return nil
 		}
 		last = err
 	}
 	return last
 }
+
+func (d AuctionCircuit) recordFallback(ctx context.Context, gateway int, operation string) {
+	if t := d.Host.metrics.Load(); t != nil && gateway > 0 {
+		t.Fallbacks.WithLabelValues(operation).Inc()
+		telemetry.Log(ctx, slog.LevelInfo, "fallback gateway served auction", "operation", operation)
+	}
+}
+
+func (d *AuctionCircuit) exchangeBids(ctx context.Context, g peer.AddrInfo, routes []protocol.SignedRoute, req []byte, receive func(func() (protocol.SignedBid, error)) error) error {
+	last := errors.New("no reachable bid provider")
+	for attempt := range d.Host.candidateAttempts(ctx, g, routes, "") {
+		if attempt.err != nil {
+			last = attempt.err
+			continue
+		}
+		_, err := d.Host.Exchange(attempt.ctx, attempt.id, Open, req, func(read func() ([]byte, error)) error {
+			var bid protocol.SignedBid
+			err := receive(func() (protocol.SignedBid, error) {
+				raw, err := read()
+				if err == nil {
+					err = Decode(raw, &bid)
+				}
+				return bid, err
+			})
+			if err == nil {
+				if d.providers == nil {
+					d.providers = make(map[protocol.Bid]peer.ID)
+				}
+				if _, ok := d.providers[bid.Bid]; !ok {
+					d.providers[bid.Bid] = attempt.id
+				}
+			}
+			return err
+		})
+		if err == nil {
+			return nil
+		}
+		last = err
+	}
+	return last
+}
+
 func (d AuctionCircuit) PrepareRecovery(ctx context.Context) error {
 	for _, g := range d.Gateways {
 		if d.Host.Network().Connectedness(g.ID) == network.Connected {
@@ -79,28 +158,58 @@ func (d AuctionCircuit) Reveal(ctx context.Context, delivery consensus.DirectDel
 	if err != nil {
 		return nil, err
 	}
+	cutoff := time.Unix(int64(delivery.Deadline+1), 0) // #nosec G115 -- signed reveal cutoff
+	windowCtx, cancel := context.WithDeadline(ctx, cutoff)
+	defer cancel()
+	connected := func(i int) bool { return d.Host.Network().Connectedness(d.Gateways[i].ID) == network.Connected }
 	var last error
 	for i, g := range d.Gateways {
-		if d.Host.Network().Connectedness(g.ID) != network.Connected {
+		if !connected(i) {
 			continue
 		}
-		var window *protocol.CircuitWindow
-		id, err := d.Host.Resolve(ctx, g, d.Target)
-		if err == nil {
-			window, err = d.Host.Deliver(ctx, id, g.ID, req, delivery.Deadline, delivery.Receive)
-		}
-		if journalErr := delivery.RecordExchange(window, err != nil); journalErr != nil {
-			return nil, journalErr
-		}
+		setup, stop := d.gatewayAttempt(windowCtx, i, connected)
+		routes, err := d.Host.lookupCandidates(setup, g, d.Target)
 		if err != nil {
+			stop()
+			if journalErr := delivery.RecordExchange(nil, true); journalErr != nil {
+				return nil, journalErr
+			}
 			last = err
 			continue
 		}
-		if t := d.Host.metrics.Load(); t != nil && i > 0 {
-			t.Fallbacks.WithLabelValues("reveal").Inc()
-			telemetry.Log(ctx, slog.LevelInfo, "fallback gateway served auction", "operation", "reveal")
+		// Prefer the endpoint whose bid was received, even if a new route
+		// was registered before Selection. Resolve again on every recovery.
+		preferred := d.providers[delivery.Record.Winner.Bid]
+		if j := slices.IndexFunc(routes, func(r protocol.SignedRoute) bool { return peer.ID(r.Record.Peer) == preferred }); j > 0 {
+			routes[0], routes[j] = routes[j], routes[0]
 		}
-		return window, nil
+		attempted := false
+		for attempt := range d.Host.candidateAttempts(setup, g, routes, "") {
+			attempted = true
+			var window *protocol.CircuitWindow
+			err := attempt.err
+			if err == nil {
+				window, err = d.Host.Deliver(ctx, attempt.ctx, attempt.id, g.ID, req, delivery.Deadline, delivery.Receive)
+			}
+			if journalErr := delivery.RecordExchange(window, err != nil); journalErr != nil {
+				stop()
+				return nil, journalErr
+			}
+			if err != nil {
+				last = err
+				continue
+			}
+			stop()
+			d.recordFallback(ctx, i, "reveal")
+			return window, nil
+		}
+		stop()
+		if !attempted {
+			last = errors.New("no eligible winner endpoint before reveal cutoff")
+			if err := delivery.RecordExchange(nil, true); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if last == nil {
 		last = errors.New("no connected gateway")

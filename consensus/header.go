@@ -11,12 +11,15 @@ import (
 // ErrInvalidSignedHeader identifies invalid remote data for public peer scoring.
 var ErrInvalidSignedHeader = errors.New("invalid signed header")
 
+// ErrReceiptTime marks an authenticated result outside the live PBTS window.
+var ErrReceiptTime = errors.New("result outside PBTS receipt window")
+
 // CheckReceiptTime applies the live PBTS window before first propagation.
 func CheckReceiptTime(stamped, received uint64) error {
 	const precisionSeconds = 1
 	const maxMessageDelaySeconds = 2
 	if (received < stamped && stamped-received > precisionSeconds) || (received > stamped && received-stamped > maxMessageDelaySeconds+precisionSeconds) {
-		return errors.New("result outside PBTS receipt window")
+		return ErrReceiptTime
 	}
 	return nil
 }

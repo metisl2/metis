@@ -11,6 +11,8 @@ build/metis-node run --history.mode archive --datadir data/archive --network "$S
   --listen "$LISTEN" --announce "$ANNOUNCE" --seed "$SEED"
 ```
 
+For TCP fallback, add `--tcp-listen /ip4/0.0.0.0/tcp/24900` and, behind NAT, `--tcp-announce /dns4/node.example/tcp/24900`. The JSON fields are `TCPListen` and `TCPAnnounce`. Pass both reachable multiaddresses with the same PeerID in repeated `--seed` values. In a core member’s `Gateways` list, use the fixed IP and port for each transport so the authenticated connection matches its address allowlist. Configure two distinct Gateway identities. Keep listener and announcement fields empty on Validator and Sequencer members. A public node advertises only transports it could bind. A dedicated Gateway’s `Seeds` list can include its partner Gateway for history recovery across a Validator rotation.
+
 You can also put the startup options in JSON. For example, save the following as `archive.json`, replace the Genesis path and listen address, and run `build/metis-node run --config archive.json`.
 
 ```json

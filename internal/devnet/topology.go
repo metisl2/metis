@@ -66,6 +66,17 @@ func InitNetwork(root string, base int, public bool) error {
 		}
 	}
 	var topology networkTopology
+	for i, name := range coreMembers[:2] {
+		dir := filepath.Join(root, name)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return err
+		}
+		id, err := noderun.EnsurePeerIdentity(dir)
+		if err != nil {
+			return err
+		}
+		topology.gateways = append(topology.gateways, fmt.Sprintf("/ip4/127.0.0.1/udp/%d/quic-v1/p2p/%s", base+i, id))
+	}
 	for i, name := range members {
 		if err := topology.initMember(filepath.Join(root, name), name, i, base, public); err != nil {
 			return err
@@ -143,10 +154,7 @@ func (t *networkTopology) initMember(dir, name string, i, base int, public bool)
 	switch {
 	case i < 2:
 		c.Listen = fmt.Sprintf("/ip4/127.0.0.1/udp/%d/quic-v1", base+i)
-		if c.Public {
-			c.Seeds = t.gateways
-		}
-		t.gateways = append(t.gateways, c.Listen+"/p2p/"+id.String())
+		c.Seeds = []string{t.gateways[1-i]}
 	case i >= len(coreMembers):
 		c.Observer = true
 		c.History.Mode = noderun.HistoryArchive

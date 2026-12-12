@@ -15,7 +15,7 @@ func TestPrepareObserverAddresses(t *testing.T) {
 	root := t.TempDir()
 	c := Config{
 		History: HistoryConfig{Mode: HistoryArchive}, Listen: "/ip6/::/udp/0/quic-v1",
-		Announce: "/dns4/node.example/udp/4100/quic-v1", AdminPort: 12345,
+		Announce: "/dns4/node.example/udp/4100/quic-v1", TCPListen: "/ip4/127.0.0.1/tcp/0", TCPAnnounce: "/dns4/node.example/tcp/4200", AdminPort: 12345,
 		Network: "../../spec/genesis", Artifacts: "../../contracts/out",
 	}
 	dir := filepath.Join(root, "archive")
@@ -38,11 +38,14 @@ func TestPrepareObserverAddresses(t *testing.T) {
 	}{
 		{"DNSADDR listen", func(c *Config) { c.Listen = "/dnsaddr/node.example/udp/4100/quic-v1" }},
 		{"tcp listen", func(c *Config) { c.Listen = "/ip4/127.0.0.1/tcp/4100" }},
+		{"malformed TCP listener", func(c *Config) { c.TCPListen = c.Listen }},
+		{"missing TCP listener", func(c *Config) { c.TCPListen = "" }},
+		{"wildcard TCP announce", func(c *Config) { c.TCPAnnounce = "/ip4/0.0.0.0/tcp/4100" }},
 		{"tcp announce", func(c *Config) { c.Announce = "/ip4/127.0.0.1/tcp/4100" }},
 		{"wildcard announce", func(c *Config) { c.Announce = "/ip4/0.0.0.0/udp/4100/quic-v1" }},
 		{"ephemeral announce", func(c *Config) { c.Announce = "/ip4/127.0.0.1/udp/0/quic-v1" }},
 		{"identity only seed", func(c *Config) { c.Seeds = []string{"/p2p/" + id.String()} }},
-		{"tcp seed", func(c *Config) { c.Seeds = []string{"/ip4/127.0.0.1/tcp/4100/p2p/" + id.String()} }},
+		{"ephemeral tcp seed", func(c *Config) { c.Seeds = []string{"/ip4/127.0.0.1/tcp/0/p2p/" + id.String()} }},
 		{"duplicate archive", func(c *Config) { c.Archives = []string{id.String(), id.String()} }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

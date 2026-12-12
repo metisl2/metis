@@ -236,16 +236,16 @@ func TestSignedHistoryHalt(t *testing.T) {
 			t.Fatal(err)
 		}
 		header := protocol.SignedHeader{Header: next.Header, Signature: next.Signature}
-		if err := observer.ObserveNextHeader(header); err != nil {
+		if err := observer.ObserveNextHeader(header, nil); err != nil {
 			t.Fatal(err)
 		}
-		if err := observer.ObserveNextHeader(header); err != nil {
+		if err := observer.ObserveNextHeader(header, nil); err != nil {
 			t.Fatal("duplicate header", err)
 		}
 		foreign := header
 		foreign.Header.NetworkID[0] ^= 1
 		foreign.Signature = auctionTestSignature(t, v2, protocol.ResultSigning, &foreign.Header)
-		if err := observer.ObserveNextHeader(foreign); !errors.Is(err, consensus.ErrInvalidSignedHeader) {
+		if err := observer.ObserveNextHeader(foreign, nil); !errors.Is(err, consensus.ErrInvalidSignedHeader) {
 			t.Fatal("foreign network", err)
 		}
 		next.Open.ProtocolProfile[0] ^= 1
@@ -261,7 +261,7 @@ func TestSignedHistoryHalt(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := observer.ObserveNextHeader(header); !errors.Is(err, protocol.ErrInvalidSignatureValues) {
+		if err := observer.ObserveNextHeader(header, nil); !errors.Is(err, protocol.ErrInvalidSignatureValues) {
 			t.Fatalf("unsigned profile change: %v", err)
 		}
 		header.Signature = auctionTestSignature(t, v2, protocol.ResultSigning, &header.Header)
@@ -275,7 +275,7 @@ func TestSignedHistoryHalt(t *testing.T) {
 		if err := fresh.Import(t.Context(), bad); err == nil || err.Error() != "auction Open differs from frozen parent or development profile" {
 			t.Fatal("invalid Open profile", err)
 		}
-		if err := observer.ObserveNextHeader(header); !errors.Is(err, consensus.ErrSafetyHalt) || observer.Head() != next.Open.Parent {
+		if err := observer.ObserveNextHeader(header, nil); !errors.Is(err, consensus.ErrSafetyHalt) || observer.Head() != next.Open.Parent {
 			t.Fatalf("authenticated profile conflict: %v", err)
 		}
 	})
@@ -295,11 +295,11 @@ func TestSignedHistoryHalt(t *testing.T) {
 			if foreignFirst {
 				first, second = foreign, local
 			}
-			err = observer.ObserveNextHeader(first)
+			err = observer.ObserveNextHeader(first, nil)
 			if foreignFirst && !errors.Is(err, consensus.ErrInvalidSignedHeader) || !foreignFirst && err != nil {
 				t.Fatalf("first announcement: %v", err)
 			}
-			if err := observer.ObserveNextHeader(second); !errors.Is(err, consensus.ErrSafetyHalt) || observer.Head() != r.Open.Parent {
+			if err := observer.ObserveNextHeader(second, nil); !errors.Is(err, consensus.ErrSafetyHalt) || observer.Head() != r.Open.Parent {
 				t.Fatalf("conflicting next-height announcements: %v", err)
 			}
 		})

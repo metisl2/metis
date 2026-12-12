@@ -3,6 +3,7 @@ package node
 import (
 	"bytes"
 	"errors"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 
@@ -322,14 +323,32 @@ func (n *Node) checkInstalledHeader(h protocol.SignedHeader, opening *protocol.S
 	return n.haltOnConflict(raw)
 }
 
+// FirstLiveReceipt retains the local arrival of a previously authenticated signed
+// preimage. The coordinator serializes it with header authentication and install.
+func (n *Node) FirstLiveReceipt(height uint64, signed []byte, received time.Time) (time.Time, error) {
+	first, err := storage.FirstLiveReceipt(n.cl, height, signed, received)
+	if err == nil && n.afterSync != nil {
+		n.afterSync("live-receipt")
+	}
+	return first, err
+}
+
 // ObserveNextHeader retains the first authenticated result until its height is
 // installed. Two signed results establish equivocation even if neither body is available.
-func (n *Node) ObserveNextHeader(h protocol.SignedHeader) error {
+func (n *Node) ObserveNextHeader(h protocol.SignedHeader, retainReceipt func() error) error {
 	if n.halted {
 		return consensus.ErrSafetyHalt
 	}
 	if err := n.round().AuthenticateNextHeader(h); err != nil {
 		return err
+	}
+	// Keep authenticated local time durable before publishing the independent
+	// observation key. Recovery may see a receipt without a header, never a
+	// new live observation whose original receipt can be replaced.
+	if retainReceipt != nil && h.Header.ParentID == n.head.BlockID && (n.observed == nil || n.observed.Header == h.Header) {
+		if err := retainReceipt(); err != nil {
+			return err
+		}
 	}
 	if n.observed == nil || n.observed.Header != h.Header {
 		raw, err := protocol.MarshalSSZ(&h)

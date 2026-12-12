@@ -23,6 +23,8 @@ type Config struct {
 	History            HistoryConfig
 	ReplayWitnessBytes uint64 `json:",omitempty"`
 	Listen, Announce   string
+	TCPListen          string `json:",omitempty"`
+	TCPAnnounce        string `json:",omitempty"`
 	Seeds, Archives    []string
 	AdminPort          int
 	Network, Artifacts string
@@ -125,6 +127,34 @@ func (c Config) validate() error {
 	if c.AdminPort < 1 || c.AdminPort > 65535 {
 		return errors.New("invalid admin port")
 	}
+	if err := c.validateListeners(); err != nil {
+		return err
+	}
+	for _, addr := range c.Seeds {
+		info, err := peer.AddrInfoFromString(addr)
+		if err != nil || len(info.Addrs) == 0 {
+			return fmt.Errorf("invalid bootstrap address %q", addr)
+		}
+		transport := info.Addrs[0]
+		// A DNSADDR record may resolve to a complete QUIC endpoint.
+		if !mafmt.Base(ma.P_DNSADDR).Matches(transport) && !dialableQUIC(transport) && !dialableTCP(transport) {
+			return fmt.Errorf("invalid bootstrap address %q", addr)
+		}
+	}
+	if c.Network == "" || c.Artifacts == "" {
+		return errors.New("missing genesis material path")
+	}
+	return nil
+}
+
+var (
+	tcpAddress        = mafmt.And(mafmt.Or(mafmt.IP, mafmt.Base(ma.P_DNS), mafmt.DNS4, mafmt.DNS6), mafmt.Base(ma.P_TCP))
+	tcpListenAddress  = mafmt.Or(tcpAddress, mafmt.And(mafmt.Base(ma.P_IP6ZONE), mafmt.Base(ma.P_IP6), mafmt.Base(ma.P_TCP)))
+	quicAddress       = mafmt.And(mafmt.Or(mafmt.IP, mafmt.Base(ma.P_DNS), mafmt.DNS4, mafmt.DNS6), mafmt.Base(ma.P_UDP), mafmt.Base(ma.P_QUIC_V1))
+	quicListenAddress = mafmt.Or(quicAddress, mafmt.And(mafmt.Base(ma.P_IP6ZONE), mafmt.Base(ma.P_IP6), mafmt.Base(ma.P_UDP), mafmt.Base(ma.P_QUIC_V1)))
+)
+
+func (c Config) validateListeners() error {
 	listen, err := ma.NewMultiaddr(c.Listen)
 	if err != nil || !quicListenAddress.Matches(listen) {
 		return fmt.Errorf("invalid QUIC listen address %q", c.Listen)
@@ -135,27 +165,43 @@ func (c Config) validate() error {
 			return fmt.Errorf("invalid QUIC announce address %q", c.Announce)
 		}
 	}
-	for _, addr := range c.Seeds {
-		info, err := peer.AddrInfoFromString(addr)
-		if err != nil || len(info.Addrs) == 0 {
-			return fmt.Errorf("invalid bootstrap address %q", addr)
-		}
-		transport := info.Addrs[0]
-		// A DNSADDR record may resolve to a complete QUIC endpoint.
-		if !mafmt.Base(ma.P_DNSADDR).Matches(transport) && !dialableQUIC(transport) {
-			return fmt.Errorf("invalid QUIC bootstrap address %q", addr)
+	if c.TCPListen != "" {
+		a, err := ma.NewMultiaddr(c.TCPListen)
+		if err != nil || !tcpListenAddress.Matches(a) {
+			return fmt.Errorf("invalid TCP fallback listener %q", c.TCPListen)
 		}
 	}
-	if c.Network == "" || c.Artifacts == "" {
-		return errors.New("missing genesis material path")
+	if c.TCPAnnounce != "" {
+		a, err := ma.NewMultiaddr(c.TCPAnnounce)
+		if c.TCPListen == "" || err != nil || !dialableTCP(a) {
+			return fmt.Errorf("invalid TCP announcement %q", c.TCPAnnounce)
+		}
 	}
 	return nil
 }
 
-var (
-	quicAddress       = mafmt.And(mafmt.Or(mafmt.IP, mafmt.Base(ma.P_DNS), mafmt.DNS4, mafmt.DNS6), mafmt.Base(ma.P_UDP), mafmt.Base(ma.P_QUIC_V1))
-	quicListenAddress = mafmt.Or(quicAddress, mafmt.And(mafmt.Base(ma.P_IP6ZONE), mafmt.Base(ma.P_IP6), mafmt.Base(ma.P_UDP), mafmt.Base(ma.P_QUIC_V1)))
-)
+func dialableTCP(a ma.Multiaddr) bool {
+	port, err := a.ValueForProtocol(ma.P_TCP)
+	return err == nil && port != "0" && tcpAddress.Matches(a) && !manet.IsIPUnspecified(a)
+}
+
+// Merge transport alternatives without changing the configured relay priority.
+func peerAddresses(raw []string) ([]peer.AddrInfo, error) {
+	var peers []peer.AddrInfo
+	for _, value := range raw {
+		info, err := peer.AddrInfoFromString(value)
+		if err != nil {
+			return nil, err
+		}
+		i := slices.IndexFunc(peers, func(p peer.AddrInfo) bool { return p.ID == info.ID })
+		if i < 0 {
+			peers = append(peers, *info)
+		} else {
+			peers[i].Addrs = append(peers[i].Addrs, info.Addrs...)
+		}
+	}
+	return peers, nil
+}
 
 func dialableQUIC(addr ma.Multiaddr) bool {
 	if !quicAddress.Matches(addr) || manet.IsIPUnspecified(addr) {

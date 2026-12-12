@@ -1,10 +1,12 @@
 package noderun
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	pb "github.com/libp2p/go-libp2p-pubsub/pb"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	metisnode "github.com/metisl2/metis/node"
+	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -32,6 +35,89 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	for _, tc := range []struct {
+		name    string
+		receipt time.Time
+		reason  string
+	}{
+		{"late", time.Unix(int64(second.Header.Time)+4, 123), consensus.ErrReceiptTime.Error()},
+		{"unavailable", time.Time{}, "first receipt unavailable"},
+	} {
+		t.Run(tc.name+" gossip receipt survives replay and restart", func(t *testing.T) {
+			dir := t.TempDir()
+			local := serviceAtDataDir(t, dir, "spec/genesis", "")
+			local.wake = make(chan struct{}, 1)
+			raw, err := protocol.MarshalSSZ(&second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			message := &pubsub.Message{Message: &pb.Message{Data: raw}, ValidatorData: tc.receipt}
+			if got := local.headerExchange().ValidateGossip(t.Context(), b.host.ID(), message); got != pubsub.ValidationIgnore || local.evidence.HeaderHeight != 1 || local.evidence.HeaderParent != second.Header.ParentID || local.evidence.HeaderTiming != tc.reason || local.node.Head().H != 0 {
+				t.Fatal("late header entered live path", got)
+			}
+			select {
+			case <-local.wake:
+			default:
+				t.Fatal("late header did not wake history sync")
+			}
+			if err := local.install(t.Context(), bundle, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := local.node.Close(); err != nil {
+				t.Fatal(err)
+			}
+			restarted := serviceAtDataDir(t, dir, "spec/genesis", "")
+			message.ValidatorData = time.Unix(int64(second.Header.Time), 0)
+			if got := restarted.headerExchange().ValidateGossip(t.Context(), b.host.ID(), message); got != pubsub.ValidationIgnore || restarted.evidence.HeaderTiming != tc.reason || !restarted.evidence.HeaderReceived.Equal(tc.receipt) || restarted.node.Head().H != 1 {
+				t.Fatal("retransmission changed original PBTS observation", got)
+			}
+		})
+	}
+	t.Run("authenticated gossip keeps its early receipt", func(t *testing.T) {
+		local := serviceAtDataDir(t, t.TempDir(), "spec/genesis", "")
+		local.headers = make(chan protocol.SignedHeader, 1)
+		direct := time.Unix(int64(second.Header.Time), 123)
+		early := direct.Add(-2 * time.Second)
+		if got := local.acceptGossipHeader(second, early); got != pubsub.ValidationIgnore {
+			t.Fatal(got)
+		}
+		if err := local.installReceived(t.Context(), bundle, nil, p2p.PublicationArrival{Received: direct}); err != nil || local.node.Head().H != 1 ||
+			!local.evidence.HeaderReceived.Equal(early) || local.evidence.HeaderTiming != consensus.ErrReceiptTime.Error() || len(local.headers) != 0 {
+			t.Fatalf("direct publication replaced the earlier overflow receipt: %+v, %v", local.evidence, err)
+		}
+	})
+	t.Run("invalid gossip before a timely direct publication", func(t *testing.T) {
+		local := serviceAtDataDir(t, t.TempDir(), "spec/genesis", "")
+		local.headers = make(chan protocol.SignedHeader, 1)
+		received := time.Unix(int64(second.Header.Time), 123)
+		invalid := second
+		invalid.Signature = first.Signature
+		if got := local.acceptGossipHeader(invalid, received); got != pubsub.ValidationReject {
+			t.Fatal("invalid overflow was not rejected", got)
+		}
+		if err := local.installReceived(t.Context(), bundle, nil, p2p.PublicationArrival{Received: received}); err != nil || !local.evidence.HeaderReceived.Equal(received) {
+			t.Fatal("direct receipt after invalid gossip", local.evidence, err)
+		}
+		select {
+		case h := <-local.headers:
+			if h.Header != second.Header || !bytes.Equal(h.Signature, second.Signature) {
+				t.Fatal("announced different header")
+			}
+		default:
+			t.Fatal("direct publication was not forwarded")
+		}
+	})
+	t.Run("live publication after historical installation", func(t *testing.T) {
+		local := serviceAtDataDir(t, t.TempDir(), "spec/genesis", "")
+		local.headers = make(chan protocol.SignedHeader, 1)
+		if err := local.install(t.Context(), bundle, nil); err != nil || len(local.headers) != 0 {
+			t.Fatal("historical replay originated gossip", err)
+		}
+		received := time.Unix(int64(second.Header.Time), 123)
+		if err := local.installReceived(t.Context(), bundle, nil, p2p.PublicationArrival{Received: received}); err != nil || len(local.headers) != 1 || !local.evidence.HeaderReceived.Equal(received) {
+			t.Fatal("timely publication did not announce installed head", err)
+		}
+	})
 	for _, path := range []string{"gossip", "import"} {
 		t.Run(path, func(t *testing.T) {
 			dir := t.TempDir()
@@ -46,7 +132,7 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				return local.headerExchange().ValidateGossip(t.Context(), b.host.ID(), &pubsub.Message{Message: &pb.Message{Data: raw}})
+				return local.headerExchange().ValidateGossip(t.Context(), b.host.ID(), &pubsub.Message{Message: &pb.Message{Data: raw}, ValidatorData: time.Unix(int64(h.Header.Time), 0)})
 			}
 			forged := second
 			forged.Signature = first.Signature
@@ -65,7 +151,7 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 			}
 			restart()
 			if path == "gossip" {
-				if send(second) != pubsub.ValidationReject {
+				if send(second) != pubsub.ValidationIgnore {
 					t.Fatal("second signed result accepted")
 				}
 			} else if err := local.install(t.Context(), bundle, nil); !errors.Is(err, consensus.ErrSafetyHalt) {

@@ -18,8 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/metisl2/metis/internal/testkeys"
-
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -32,6 +30,8 @@ import (
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/telemetry"
+	"github.com/metisl2/metis/internal/testkeys"
+	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
@@ -313,7 +313,7 @@ func TestInstalledHeaderAnnouncement(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return local.headerExchange().ValidateGossip(t.Context(), fork.host.ID(), &pubsub.Message{Message: &pb.Message{Data: raw}})
+		return local.headerExchange().ValidateGossip(t.Context(), fork.host.ID(), &pubsub.Message{Message: &pb.Message{Data: raw}, ValidatorData: time.Unix(int64(h.Header.Time), 0)})
 	}
 	if send(h) != pubsub.ValidationAccept {
 		t.Fatal("installed header rejected")
@@ -327,7 +327,7 @@ func TestInstalledHeaderAnnouncement(t *testing.T) {
 	if send(forged) != pubsub.ValidationReject || len(local.node.RouteAuthority().Operators) == 0 {
 		t.Fatal("unauthenticated header altered authority")
 	}
-	if send(other) != pubsub.ValidationReject || len(local.node.RouteAuthority().Operators) != 0 || local.node.Head() != before {
+	if send(other) != pubsub.ValidationIgnore || len(local.node.RouteAuthority().Operators) != 0 || local.node.Head() != before {
 		t.Fatal("authenticated conflict did not halt at installed head")
 	}
 	if send(h) != pubsub.ValidationIgnore {
@@ -685,8 +685,8 @@ func TestActiveObjectsAtInstalledParent(t *testing.T) {
 	}
 }
 
-func TestDelayedNoticeAfterValidatorRotation(t *testing.T) {
-	t.Chdir("../..")
+func validatorRotationRecords(t *testing.T) []hexutil.Bytes {
+	t.Helper()
 	f, err := os.Open("spec/testvectors/requests/TestOperatorRotation.json.gz")
 	if err != nil {
 		t.Fatal(err)
@@ -703,7 +703,106 @@ func TestDelayedNoticeAfterValidatorRotation(t *testing.T) {
 	if err := json.NewDecoder(z).Decode(&fixture); err != nil {
 		t.Fatal(err)
 	}
-	record, err := protocol.DecodeRecord(fixture.Steps[1].Record)
+	records := make([]hexutil.Bytes, len(fixture.Steps))
+	for i, step := range fixture.Steps {
+		records[i] = step.Record
+	}
+	return records
+}
+
+func TestGatewayPullsValidatorRotation(t *testing.T) {
+	t.Chdir("../..")
+	ctx := t.Context()
+	records := validatorRotationRecords(t)
+	source := serviceAtGenesis(t, "spec/genesis", "")
+	for _, raw := range records[:2] {
+		if err := source.node.Import(ctx, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	source.handlers(ctx, true)
+	source.host.Handle(p2p.HeadersByRange, source.headerExchange().ServeRange)
+	for _, mode := range []string{"public", "dedicated"} {
+		t.Run(mode, func(t *testing.T) {
+			// B was stopped before the H2 rotation. Only A serves the missing record.
+			dir := t.TempDir()
+			stopped := serviceAtDataDir(t, dir, "spec/genesis", "")
+			if err := stopped.node.Import(ctx, records[0]); err != nil {
+				t.Fatal(err)
+			}
+			if err := stopped.node.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := stopped.host.Close(); err != nil {
+				t.Fatal(err)
+			}
+			b := serviceAtDataDir(t, dir, "spec/genesis", "")
+			old := b.node.RouteAuthority().Operators[0]
+			b.historyWake = make(chan struct{}, 1)
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			b.handlers(ctx, true)
+			seed, err := peer.AddrInfoToP2pAddrs(&peer.AddrInfo{ID: source.host.ID(), Addrs: source.host.Addrs()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			seeds := []string{seed[0].String()}
+			if mode == "public" {
+				pool, err := txpool.New(b.node.InstalledView, common.Address{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = pool.Close() }()
+				b.pool = pool
+				if err := b.startPublic(ctx, Config{Listen: b.host.Addrs()[0].String(), Seeds: seeds}); err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = b.mesh.Routing.Close() }()
+			} else if err := b.startGatewayHistory(ctx, seeds); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { cancel(); b.workers.Wait() }()
+			select {
+			case <-b.historyWake:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if b.node.Head() != source.node.Head() || b.node.RouteAuthority().Operators[0] == old {
+				t.Fatal("gateway did not install the successor")
+			}
+			successor, err := crypto.ToECDSA(common.LeftPadBytes([]byte{6}, 32))
+			if err != nil {
+				t.Fatal(err)
+			}
+			signer, err := testkeys.Open(t.TempDir(), successor, l1source.Reference{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = signer.Close() }()
+			route, err := source.node.RouteAuthority().Sign(ctx, signer, 0, []byte(source.host.ID()), wallClock{}.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := b.verifyValidator(source.host.ID(), route); err != nil {
+				t.Fatal(err)
+			}
+			r, err := protocol.DecodeRecord(records[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if b.verifyValidator(source.host.ID(), historicalValidatorRoute(t, r.Open, source.host.ID())) == nil {
+				t.Fatal("retired publisher admitted")
+			}
+		})
+	}
+}
+
+func TestDelayedNoticeAfterValidatorRotation(t *testing.T) {
+	t.Chdir("../..")
+	records := validatorRotationRecords(t)
+	record, err := protocol.DecodeRecord(records[1])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -716,8 +815,8 @@ func TestDelayedNoticeAfterValidatorRotation(t *testing.T) {
 	for _, path := range []string{"direct selection", "gateway publication"} {
 		t.Run(path, func(t *testing.T) {
 			s := serviceAtGenesis(t, "spec/genesis", "")
-			for _, step := range fixture.Steps[:2] {
-				if err := s.node.Import(t.Context(), step.Record); err != nil {
+			for _, raw := range records[:2] {
+				if err := s.node.Import(t.Context(), raw); err != nil {
 					t.Fatal(err)
 				}
 			}

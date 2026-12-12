@@ -60,7 +60,7 @@ var ErrInvalidSignedReplay = errors.New("invalid signed replay record")
 // ReplaySigned installs a record by executing it once against the local parent.
 // A non-nil matches function binds the decoded header to the network request
 // before the record can advance the head or serve as conflict evidence.
-func (n *Node) ReplaySigned(ctx context.Context, b storage.SignedReplay, matches func(protocol.ResultHeader) bool, signer *rolesigner.Signer, observed *protocol.PublicAuction) (protocol.SignedHeader, error) {
+func (n *Node) ReplaySigned(ctx context.Context, b storage.SignedReplay, matches func(protocol.ResultHeader) bool, signer *rolesigner.Signer, observed *protocol.PublicAuction, retainReceipt func(protocol.SignedHeader) error) (protocol.SignedHeader, error) {
 	if n.halted {
 		return protocol.SignedHeader{}, consensus.ErrSafetyHalt
 	}
@@ -73,7 +73,11 @@ func (n *Node) ReplaySigned(ctx context.Context, b storage.SignedReplay, matches
 	}
 	signed := protocol.SignedHeader{Header: r.Header, Signature: r.Signature}
 	if r.Header.Height <= n.head.H {
-		return signed, n.checkInstalledRecord(b.Record, r)
+		err := n.checkInstalledRecord(b.Record, r)
+		if err == nil && retainReceipt != nil && r.Header.Height == n.head.H {
+			err = retainReceipt(signed)
+		}
+		return signed, err
 	}
 	if r.Header.Height != n.head.H+1 {
 		return signed, errors.New("nonconsecutive history")
@@ -83,7 +87,13 @@ func (n *Node) ReplaySigned(ctx context.Context, b storage.SignedReplay, matches
 	}
 	defer func() { n.replaySource = nil }()
 	return signed, n.importRecord(ctx, b.Record, r, func(verified *protocol.Record, _ protocol.Head) error {
-		return n.checkReplayAuction(verified, signer, observed)
+		if err := n.checkReplayAuction(verified, signer, observed); err != nil {
+			return err
+		}
+		if retainReceipt != nil {
+			return retainReceipt(signed)
+		}
+		return nil
 	})
 }
 

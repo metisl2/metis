@@ -14,8 +14,9 @@ import (
 
 func TestSignedReplayWireVector(t *testing.T) {
 	v, err := jsonfile.Read[struct {
-		Instance     common.Hash
-		SignedReplay struct {
+		RoleRoutesSSZ hexutil.Bytes
+		Instance      common.Hash
+		SignedReplay  struct {
 			Record, Source, SSZ, PublicationSSZ hexutil.Bytes
 			ContentKind                         uint16
 			ContentHash                         common.Hash
@@ -54,6 +55,10 @@ func TestSignedReplayWireVector(t *testing.T) {
 		t.Fatal("publication differs from the independent SSZ vector", err)
 	}
 
+	routes, err := protocol.MarshalSSZ(&roleRoutes{Routes: []protocol.SignedRoute{publication.Route}})
+	if err != nil || !bytes.Equal(routes, v.RoleRoutesSSZ) {
+		t.Fatal("wrong role route list SSZ", err)
+	}
 	publication.Route.Record.Peer = make([]byte, 64)
 	publication.Route.Signature = make([]byte, 65536)
 	publication.Replay.Record = make([]byte, protocol.MaxRecordBytes)

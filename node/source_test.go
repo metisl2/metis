@@ -291,7 +291,7 @@ func TestSourceInstallRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 		n.afterSync = func(stage string) {
-			if stage == "execution" {
+			if stage == "execution" || (stage == "live-receipt" && os.Getenv(receivedSource) == "gossip") {
 				os.Exit(exitAfterExecution)
 			}
 		}
@@ -305,7 +305,23 @@ func TestSourceInstallRecovery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = n.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw, Source: source}, nil, nil, nil)
+			retain := func(h protocol.SignedHeader) error {
+				signed, err := protocol.MarshalSSZ(&h)
+				if err != nil {
+					return err
+				}
+				_, err = n.FirstLiveReceipt(h.Header.Height, signed, time.Unix(int64(h.Header.Time)+4, 123))
+				return err
+			}
+			if os.Getenv(receivedSource) == "gossip" {
+				record, err := protocol.DecodeRecord(raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				h := protocol.SignedHeader{Header: record.Header, Signature: record.Signature}
+				t.Fatal("failed to interrupt live header observation", n.ObserveNextHeader(h, func() error { return retain(h) }))
+			}
+			_, err = n.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw, Source: source}, nil, nil, nil, retain)
 			t.Fatal("failed to interrupt signed replay", err)
 		}
 		raw, err := os.ReadFile(filepath.Join(dir, "4.ssz"))
@@ -316,25 +332,59 @@ func TestSourceInstallRecovery(t *testing.T) {
 	}
 	dir := archivedSourceDirectory(t)
 	img := testgenesis.ApprovedFrom(t, dir)
-	crashAfterExecution := func(t *testing.T, dbDir string, receive bool) {
+	crash := func(t *testing.T, dbDir, receive string) {
 		t.Helper()
 		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSourceInstallRecovery$")
 		cmd.Env = append(os.Environ(), crashDB+"="+dbDir, "METIS_GENESIS_SOURCE_DIR="+dir)
-		if receive {
-			cmd.Env = append(cmd.Env, receivedSource+"=1")
-		}
+		cmd.Env = append(cmd.Env, receivedSource+"="+receive)
 		output, err := cmd.CombinedOutput()
 		var status *exec.ExitError
 		if !errors.As(err, &status) || status.ExitCode() != exitAfterExecution {
 			t.Fatalf("crash subprocess: %s %v", output, err)
 		}
 	}
+	checkReceipt := func(t *testing.T, n *Node) {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(dir, "1.ssz"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := protocol.DecodeRecord(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		signed, err := protocol.MarshalSSZ(&protocol.SignedHeader{Header: r.Header, Signature: r.Signature})
+		if err != nil {
+			t.Fatal(err)
+		}
+		timely := time.Unix(int64(r.Header.Time), 0)
+		got, err := n.FirstLiveReceipt(1, signed, timely)
+		if err != nil || !got.Equal(timely.Add(4*time.Second+123*time.Nanosecond)) {
+			t.Fatalf("duplicate after restart replaced first late receipt: %v, %v", got, err)
+		}
+	}
+	t.Run("gossip receipt before observation", func(t *testing.T) {
+		dbDir := t.TempDir()
+		if err := installed(t, dbDir, img).Close(); err != nil {
+			t.Fatal(err)
+		}
+		crash(t, dbDir, "gossip")
+		n, err := OpenNode(dbDir, img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = n.Close() }()
+		if n.observed != nil || n.Head().H != 0 {
+			t.Fatal("crash did not precede observation")
+		}
+		checkReceipt(t, n)
+	})
 	t.Run("received source", func(t *testing.T) {
 		dbDir := t.TempDir()
 		if err := installed(t, dbDir, img).Close(); err != nil {
 			t.Fatal(err)
 		}
-		crashAfterExecution(t, dbDir, true)
+		crash(t, dbDir, "publication")
 		n, err := OpenNode(dbDir, img)
 		if err != nil {
 			t.Fatal(err)
@@ -348,6 +398,7 @@ func TestSourceInstallRecovery(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		checkReceipt(t, n)
 		b, err := n.ExportSignedReplay(1)
 		if err != nil {
 			t.Fatal(err)
@@ -421,7 +472,7 @@ func TestSourceInstallRecovery(t *testing.T) {
 			if err = n.Close(); err != nil {
 				t.Fatal(err)
 			}
-			crashAfterExecution(t, dbDir, false)
+			crash(t, dbDir, "")
 			metrics, err := telemetry.New(t.Context(), telemetry.Config{}, "full", io.Discard)
 			if err != nil {
 				t.Fatal(err)
