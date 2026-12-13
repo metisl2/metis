@@ -203,7 +203,12 @@ try {
   for (const file of generatedGenesisFiles(work)) {
     copyFileSync(join(work, file), join(genesis, file));
   }
-  for (const file of ["oversized.json.gz", "wrong-hash.json.gz", "stale-open.json.gz"]) {
+  for (const file of [
+    "oversized.json.gz",
+    "oversized-wrong-hash.json.gz",
+    "wrong-hash.json.gz",
+    "stale-open.json.gz",
+  ]) {
     copyFileSync(join(work, file), join(vectors, "execution-parameters", file));
   }
   copyFileSync(openings, join(vectors, "da/maximum-record-openings.json"));

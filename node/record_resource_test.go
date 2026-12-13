@@ -911,7 +911,16 @@ func TestExecutionBlockSize(t *testing.T) {
 	if err != nil || signed.Body.Predicate != consensus.InvalidExecutionBlockSize || f.n.Head().ExecutionHash != parent.ExecutionHash || f.n.Head().E != parent.E || f.n.Head().ConsensusRoot == parent.ConsensusRoot {
 		t.Fatal("wrong size penalty", err)
 	}
-	exportExecutionPenalty(t, f, cursor, "oversized.json.gz")
+	exportExecutionPenalty(t, f, cursor, "oversized.json.gz", consensus.InvalidExecutionBlockSize, true)
+
+	// Sign the same oversized input on a separate history so neither signer
+	// needs to equivocate. The size fault must still win over the wrong hash.
+	mismatch := newPenaltyHistory(t)
+	if mismatch.n.Head() != parent {
+		t.Fatal("oversized samples must share the same parent")
+	}
+	mismatch.block(attributedOffer(mismatch, raw, common.Hash{1}))
+	exportExecutionPenalty(t, mismatch, cursor, "oversized-wrong-hash.json.gz", consensus.InvalidExecutionBlockSize, false)
 }
 
 func TestExecutionHashArchive(t *testing.T) {
@@ -922,10 +931,10 @@ func TestExecutionHashArchive(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.block(attributedOffer(f, raw, common.Hash{1}))
-	exportExecutionPenalty(t, f, cursor, "wrong-hash.json.gz")
+	exportExecutionPenalty(t, f, cursor, "wrong-hash.json.gz", consensus.InvalidExecutionHash, false)
 }
 
-func exportExecutionPenalty(t *testing.T, f *requestHistory, cursor ArchiveCursor, name string) {
+func exportExecutionPenalty(t *testing.T, f *requestHistory, cursor ArchiveCursor, name string, predicate uint8, hashMatches bool) {
 	t.Helper()
 	head := f.n.Head()
 	bundle, err := f.n.ExportBundle(head.H)
@@ -935,6 +944,9 @@ func exportExecutionPenalty(t *testing.T, f *requestHistory, cursor ArchiveCurso
 	signed, err := protocol.DecodeRecord(bundle.Record)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if signed.Body.Predicate != predicate {
+		t.Fatalf("signed predicate %d, want %d", signed.Body.Predicate, predicate)
 	}
 	if len(bundle.Source) == 0 || signed.Open.PublicationPlan == f.n.source.parentRoot || head.ExecutionHash != cursor.Head.ExecutionHash || head.ExecutionRoot != cursor.Head.ExecutionRoot || head.E != cursor.Head.E {
 		t.Fatal("penalty changed execution or did not exercise an uncommitted source update")
@@ -957,6 +969,35 @@ func exportExecutionPenalty(t *testing.T, f *requestHistory, cursor ArchiveCurso
 	if err != nil || unsigned.Head != head || other == nil || !bytes.Equal(other.Header, opening.Header) || len(other.Requests) != 1 || !bytes.Equal(other.Requests[0], opening.Requests[0]) {
 		t.Fatalf("DA replay differs from signed candidate: %v", err)
 	}
+	if (crypto.Keccak256Hash(opening.Header) == signed.Winner.Bid.ExecutionHash) != hashMatches {
+		t.Fatal("unexpected relationship between signed and reconstructed hashes")
+	}
+	var misclassified hexutil.Bytes
+	if !hashMatches {
+		// Only the judgment changes. Both predicates apply the same discipline.
+		wrong := *signed
+		wrong.Body.Predicate = consensus.InvalidExecutionBlockSize
+		if predicate == consensus.InvalidExecutionBlockSize {
+			wrong.Body.Predicate = consensus.InvalidExecutionHash
+		}
+		wrong.Header.BodyRoot, err = protocol.HashTreeRoot(&wrong.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wrong.Signature = auctionTestSignature(t, f.val, protocol.ResultSigning, &wrong.Header)
+		misclassified, err = protocol.MarshalSSZ(&wrong)
+		if err != nil {
+			t.Fatal(err)
+		}
+		badInput := checkPenaltyCarrier(t, f, requestStep{Record: misclassified, Witness: bundle.Witness})
+		_, _, signedErr := history.AdvanceArchiveCursor(t.Context(), cursor, &wrong, bundle)
+		_, _, unsignedErr := history.AdvanceProvenArchiveCursor(t.Context(), cursor, &badInput, bundle)
+		for _, err := range []error{signedErr, unsignedErr} {
+			if err == nil || err.Error() != "result body differs from replay" {
+				t.Fatalf("predicate %d substituted for %d: %v", wrong.Body.Predicate, predicate, err)
+			}
+		}
+	}
 	if rawdb.ReadCanonicalHash(f.n.el, head.E+1) != (common.Hash{}) || rawdb.HasHeader(f.n.el, crypto.Keccak256Hash(opening.Header), head.E+1) {
 		t.Fatal("penalized block installed")
 	}
@@ -970,7 +1011,8 @@ func exportExecutionPenalty(t *testing.T, f *requestHistory, cursor ArchiveCurso
 		Domain                                   common.Hash
 		Record, Replay, Witness, CandidateHeader hexutil.Bytes
 		Requests                                 []hexutil.Bytes
-	}{cursor.Head, head, f.n.daPrice(), f.n.frozen.OutboxDomain, f.steps[1].Record, replay, bundle.Witness, opening.Header, []hexutil.Bytes{opening.Requests[0]}})
+		Misclassified                            hexutil.Bytes `json:",omitempty"`
+	}{cursor.Head, head, f.n.daPrice(), f.n.frozen.OutboxDomain, f.steps[1].Record, replay, bundle.Witness, opening.Header, []hexutil.Bytes{opening.Requests[0]}, misclassified})
 	if err != nil {
 		t.Fatal(err)
 	}

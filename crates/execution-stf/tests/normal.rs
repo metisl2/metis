@@ -5,7 +5,9 @@ use alloy_rlp::{Header, PayloadView, decode_exact, encode};
 use anyhow::{Result, ensure};
 use archive::Fixture;
 use metis_execution_stf::{Public, normal, replay};
-use metis_protocol::normal::{Input, ReplayRecord};
+use metis_protocol::normal::{
+    INVALID_EXECUTION_BLOCK_SIZE, INVALID_EXECUTION_HASH, Input, ReplayRecord,
+};
 use ssz::Decode;
 use std::{path::Path, process::Command};
 
@@ -32,15 +34,17 @@ fn encode_raw_list(items: &[&[u8]]) -> Vec<u8> {
 
 #[test]
 fn oversized_execution_block() -> Result<()> {
-    check_execution_penalty(
-        "oversized",
-        metis_protocol::normal::INVALID_EXECUTION_BLOCK_SIZE,
-    )
+    check_execution_penalty("oversized", INVALID_EXECUTION_BLOCK_SIZE, true)
+}
+
+#[test]
+fn oversized_wrong_hash_archive() -> Result<()> {
+    check_execution_penalty("oversized-wrong-hash", INVALID_EXECUTION_BLOCK_SIZE, false)
 }
 
 #[test]
 fn wrong_hash_archive() -> Result<()> {
-    check_execution_penalty("wrong-hash", metis_protocol::normal::INVALID_EXECUTION_HASH)
+    check_execution_penalty("wrong-hash", INVALID_EXECUTION_HASH, false)
 }
 
 fn execution_vector(name: &str) -> Result<serde_json::Value> {
@@ -52,7 +56,7 @@ fn execution_vector(name: &str) -> Result<serde_json::Value> {
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
-fn check_execution_penalty(name: &str, predicate: u8) -> Result<()> {
+fn check_execution_penalty(name: &str, predicate: u8, hash_matches: bool) -> Result<()> {
     use metis_protocol::normal::ReplayInputs;
     use ssz::Encode;
     let v = execution_vector(name)?;
@@ -68,7 +72,7 @@ fn check_execution_penalty(name: &str, predicate: u8) -> Result<()> {
     assert_eq!(r.body.predicate, predicate);
     assert_eq!(
         r.winner.bid.execution_hash == alloy_primitives::keccak256(&header).0,
-        predicate == metis_protocol::normal::INVALID_EXECUTION_BLOCK_SIZE
+        hash_matches
     );
     let ctx = || replay::ReplayContext {
         instance: r.header.network_id.into(),
@@ -96,6 +100,34 @@ fn check_execution_penalty(name: &str, predicate: u8) -> Result<()> {
     assert_eq!(unsigned.head, head);
     assert!(unsigned.block.is_none());
     assert!(!unsigned.auth_roots.is_empty());
+    if !hash_matches {
+        let wrong = raw("Misclassified")?;
+        let alternate = ReplayRecord::decode_canonical(&wrong)?;
+        assert_eq!(
+            alternate.body.predicate,
+            if predicate == INVALID_EXECUTION_BLOCK_SIZE {
+                INVALID_EXECUTION_HASH
+            } else {
+                INVALID_EXECUTION_BLOCK_SIZE
+            }
+        );
+        let signed = replay::verify(&parent, ctx(), &wrong, &witness, &header, &requests);
+        let unsigned = replay::verify_unsigned(
+            &parent,
+            ctx(),
+            alternate.replay_inputs(),
+            &witness,
+            &header,
+            &requests,
+        );
+        for err in [signed.err(), unsigned.err()] {
+            assert_eq!(
+                err.expect("misclassified execution accepted").to_string(),
+                "candidate contradicts signed execution judgment",
+                "{name}"
+            );
+        }
+    }
     for (h, reqs) in [(&[][..], requests.as_slice()), (header.as_ref(), &[][..])] {
         assert!(replay::verify(&parent, ctx(), &record, &witness, h, reqs).is_err());
         assert!(
