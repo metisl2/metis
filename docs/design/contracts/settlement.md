@@ -185,7 +185,9 @@ interface IProofVerifier {
 }
 ```
 
-StateProofVerifier[v] verifies the complete aggregation State/DA/History Proof; FinalityProofVerifier[v] verifies the independent specific Accepted Finality Proof. In each actual deployment, the ProgramID/VK, proof system, public values bytes, and canonical backend journal/hash, as well as the real Runtime CodeHash and all security-related verification dependencies, are locked in. The adapter itself and the underlying actual proofing code/route cannot be upgraded arbitrarily, and no external verifier that can be changed arbitrarily is called. The verification entry point is fail closed; the return type/length and success semantics are strict. Controlled external addresses, arbitrary calldata forwarding, or empty verification are not allowed. SP1 + REVM is a selected prototype direction. The actual Groth16 wrapper, version, trusted setup, program/construction hash, real proving cost, and security are frozen according to DA/ZK §9 and §15. It cannot be activated until proven.
+StateProofVerifier[v] verifies the aggregate proof covering State, Signature, DA and History. FinalityProofVerifier[v] independently verifies finality for a specific Accepted record. The external Prover supplies both adapters and their underlying verification implementations. Before production deployment, approve and freeze each route’s proof system and version, program build hash, ProgramID/VK, exact public values encoding, backend journal or hash binding, runtime code hashes and all security-critical dependencies. This includes any proof wrapper and trusted setup the route uses. Require security review, measured proving costs and real L1 proof acceptance under DA/ZK §9 and §15 before activation.
+
+Neither the adapter nor its dependencies may allow arbitrary upgrades, caller-selected verifier addresses, arbitrary calldata forwarding or empty verification. Verification fails closed. Only a successful call returning exactly one 32-byte word equal to 1 counts as success.
 
 ### 7.2 Production Profile Binding
 

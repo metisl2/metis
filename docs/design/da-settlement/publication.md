@@ -268,7 +268,7 @@ Under the assumption of the random oracle, any scalar point has at most ⌈2⁵�
 
 ### 6.2 DA Guest Output
 
-Public network instance, Settlement instance/Profile, Source STF/Codec identity, BatchID, range and parent ID, ReplayCommitment, OpeningDigest. DA Guest does not accept the Host decompression result as a trusted input, and does not omit the unused byte verification. The complete logic flow can be processed in a streaming manner, segmented based on the continuous execution status verified by zkVM; boundary truncation or repeated consumption are not allowed.
+Public network instance, Settlement instance/Profile, Source STF/Codec identity, BatchID, range and parent ID, ReplayCommitment, OpeningDigest. DA Guest does not accept the Host decompression result as a trusted input, and does not omit the unused byte verification. The DA Guest may stream the input in segments. The proof must establish continuous execution across segment boundaries and show that every input byte is consumed exactly once.
 ## 7. DA Tool and Publication Protocol
 
 ### 7.1 Go Services
