@@ -1760,6 +1760,71 @@ func TestRecommittedBeneficiary(t *testing.T) {
 	step.CandidateHeader = material.Candidate.Header
 }
 
+func TestRetainedPenaltyArchive(t *testing.T) {
+	f := newRequestNodes(t, testgenesis.Approved(t))
+	for range 12 {
+		f.normal()
+	}
+	raw, err := protocol.MarshalSSZ(&protocol.Input{BidGwei: 2, Transactions: f.creationTransactions(1, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.block(attributedOffer(f, raw, common.Hash{1}))
+	penalty := f.n.Head()
+	before, err := f.n.History().ExportArchive(t.Context(), penalty.H)
+	if err != nil || before.Candidate == nil || len(before.Candidate.Requests) == 0 {
+		t.Fatal("missing penalty requests", err)
+	}
+	f.block(consensus.Offer{Index: 2, Signer: f.other, Input: protocol.Input{BidGwei: 1}})
+	dir := t.TempDir()
+	n := installed(t, dir, f.n.image)
+	for _, entry := range f.steps[:penalty.H] {
+		if err := n.Import(t.Context(), entry.Record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Export from the published parent while the successor is being installed.
+	view := n.History()
+	done := make(chan error, 1)
+	go func() {
+		n.Coordinator().Lock()
+		defer n.Coordinator().Unlock()
+		done <- n.Import(t.Context(), f.steps[penalty.H].Record)
+	}()
+	during, err := view.ExportArchive(t.Context(), penalty.H)
+	if installErr := <-done; installErr != nil || err != nil || !reflect.DeepEqual(before, during) || n.Head() != f.n.Head() {
+		t.Fatal("archive and successor installation diverged", installErr, err)
+	}
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	n, err = OpenNode(dir, f.n.image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = n.Close() }()
+	// Model the post-rotation reader with a later base and no path state.
+	// TestFinalizedStateRotation exercises the finalized checkpoint publication.
+	view = n.History()
+	backend := *view.installedBackend
+	backend.base = &installedBase{Head: n.Head()}
+	backend.trie, backend.db, backend.stateDB = nil, nil, nil
+	view.installedBackend = &backend
+	after, err := view.ExportArchive(t.Context(), penalty.H)
+	if err != nil || !reflect.DeepEqual(before, after) {
+		t.Fatal("retained penalty depends on reclaimed parent", err)
+	}
+	if n.Head() != f.n.Head() || n.Head().E != penalty.E+1 || rawdb.ReadCanonicalHash(n.el, penalty.E+1) != n.Head().ExecutionHash || rawdb.HasHeader(n.el, crypto.Keccak256Hash(before.Candidate.Header), penalty.E+1) {
+		t.Fatal("penalty candidate entered canonical history")
+	}
+	if err := n.PruneWitnesses(penalty.H, penalty.H); err != nil {
+		t.Fatal(err)
+	}
+	if found, err := n.cl.Has(storage.CandidateKey(penalty.H)); err != nil || found {
+		t.Fatal("candidate outlived its Witness", err)
+	}
+}
+
 func (f *requestHistory) committedCandidate(index uint64, signer *rolesigner.Signer, raw []byte, executionHash common.Hash, witnesses ...protocol.KeyRevealSidecar) consensus.Offer {
 	offer := consensus.Offer{Index: index, Signer: signer}
 	offer.Submit = func(_ context.Context, o protocol.Open, _ protocol.NativeSignature) (protocol.SignedBid, error) {

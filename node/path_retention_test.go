@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -259,6 +260,10 @@ func TestFinalizedStateRotation(t *testing.T) {
 				t.Fatal(err)
 			}
 			latest := n.Head()
+			before, err := n.ExportArchive(t.Context(), latest.H)
+			if err != nil || before.Candidate == nil {
+				t.Fatal("missing tip execution penalty before rotation", err)
+			}
 			historicalAnchor, err := n.Records().InstalledHeadAt(base.Header.Height)
 			if err != nil || historicalAnchor.E >= latest.E || historicalAnchor.H >= latest.H {
 				t.Fatal("historical checkpoint needs an installed execution suffix", err)
@@ -296,6 +301,10 @@ func TestFinalizedStateRotation(t *testing.T) {
 			}
 			if n.Halted() != (stage == "finality-replaced") {
 				t.Fatal("finality conflict did not survive reopening the node")
+			}
+			after, err := n.ExportArchive(t.Context(), latest.H)
+			if err != nil || !reflect.DeepEqual(before, after) {
+				t.Fatal("rotation changed the retained penalty archive", err)
 			}
 			committed := stage == "state-published" || stage == publishedTip
 			anchor := n.StateAnchor()

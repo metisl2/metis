@@ -197,7 +197,11 @@ func HasAuthenticatedReplay(db ethdb.Iteratee) (bool, error) {
 }
 
 func WitnessKey(h uint64) []byte { return binary.BigEndian.AppendUint64([]byte("witness/"), h) }
-func CommitKey(h uint64) []byte  { return binary.BigEndian.AppendUint64([]byte("commit/"), h) }
+
+// CandidateKey shares the Witness lifetime. Its one-byte suffix is distinct
+// from the segment index and the eight-byte part numbers.
+func CandidateKey(h uint64) []byte { return append(WitnessKey(h), 'c') }
+func CommitKey(h uint64) []byte    { return binary.BigEndian.AppendUint64([]byte("commit/"), h) }
 
 func PendingRecord(db ethdb.KeyValueReader) ([]byte, error) {
 	return readOptional(db, []byte(PendingRecordKey))

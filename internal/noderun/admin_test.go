@@ -1,11 +1,16 @@
 package noderun
 
 import (
+	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
+	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -42,5 +47,44 @@ func TestCommittedWaitsForUnsignedHistory(t *testing.T) {
 	}
 	if _, err := n.History().VerifyInstalledRecord(1, raw); err != nil {
 		t.Fatal("cannot authenticate an independent complete archive record", err)
+	}
+}
+
+func TestPenaltyExportDuringCoordination(t *testing.T) {
+	t.Chdir("../..")
+	n, _, err := openNode(t.TempDir(), "spec/genesis")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = n.Close() }()
+	dir := unpackHistory(t, "consensus")
+	if err := n.ReplayDirectory(t.Context(), dir, 5, nil); err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile(filepath.Join(dir, "5.candidate-header.rlp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := service{node: n, mu: n.Coordinator()}
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/archive/5", nil)
+	req.SetPathValue("height", "5")
+	w := httptest.NewRecorder()
+	done := make(chan struct{})
+	s.mu.Lock()
+	go func() {
+		defer close(done)
+		s.exportArchive(w, req)
+	}()
+	select {
+	case <-done:
+		s.mu.Unlock()
+	case <-time.After(5 * time.Second):
+		s.mu.Unlock()
+		<-done
+		t.Fatal("archive request blocked behind coordinator")
+	}
+	var archive metisnode.Archive
+	if err := json.Unmarshal(w.Body.Bytes(), &archive); err != nil || w.Code != http.StatusOK || archive.Candidate == nil || !bytes.Equal(archive.Candidate.Header, want) {
+		t.Fatalf("penalty export status %d: %v", w.Code, err)
 	}
 }

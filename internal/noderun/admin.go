@@ -101,21 +101,7 @@ func (s *service) serveAdmin(ctx context.Context, port int) (func(), error) {
 		_ = json.NewEncoder(w).Encode(n.Head())
 	})
 	mux.HandleFunc("GET /committed/{height}", s.committed)
-	mux.HandleFunc("GET /archive/{height}", func(w http.ResponseWriter, r *http.Request) {
-		height, err := strconv.ParseUint(r.PathValue("height"), 10, 64)
-		if err != nil {
-			http.Error(w, "invalid height", 400)
-			return
-		}
-		s.mu.Lock()
-		archive, err := n.ExportArchive(r.Context(), height)
-		s.mu.Unlock()
-		if err != nil {
-			http.Error(w, err.Error(), 404)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(archive)
-	})
+	mux.HandleFunc("GET /archive/{height}", s.exportArchive)
 	// Bind CLI requests to the directory's peer identity when a local port is reused.
 	s.mu.Lock()
 	s.refreshHistoryRanges()
@@ -182,6 +168,20 @@ func (s *service) nodeStatus(w http.ResponseWriter, _ *http.Request) {
 		Ranges      metisnode.HistoryRanges
 		syncProgress
 	}{s.host.ID(), s.node.Head(), s.node.SourceStatus(), s.node.Head().H, s.node.StateScheme(), s.retention, s.historyStatus, s.node.HistoryRanges(), progress})
+}
+
+func (s *service) exportArchive(w http.ResponseWriter, r *http.Request) {
+	height, err := strconv.ParseUint(r.PathValue("height"), 10, 64)
+	if err != nil {
+		http.Error(w, "invalid height", 400)
+		return
+	}
+	archive, err := s.node.History().ExportArchive(r.Context(), height)
+	if err != nil {
+		http.Error(w, err.Error(), 404)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(archive)
 }
 
 func (s *service) committed(w http.ResponseWriter, r *http.Request) {

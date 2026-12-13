@@ -407,38 +407,61 @@ func (p *Pool) pending(maxBytes, maxCount uint64, db *elstate.StateDB, h *types.
 func (p *Pool) PendingAccount(addr common.Address) (uint64, types.Transactions, types.Transactions, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	n := p.current()
-	p.refresh(n)
-	baseFee := eip1559.CalcBaseFee(n.ExecutionChain().Config(), p.header)
-	db, err := n.ExecutionChain().StateAt(p.header.Root, nil, 0)
+	view, err := p.pendingView()
 	if err != nil {
 		return 0, nil, nil, err
 	}
 	ready, queued := p.pool.ContentFrom(addr)
-	balance := db.GetBalance(addr).ToBig()
+	count, err := view.executablePrefix(addr, ready)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	return view.db.GetNonce(addr) + count, ready[:count], append(ready[count:], queued...), view.db.Error()
+}
+
+type pendingView struct {
+	db              *elstate.StateDB
+	baseFee         *big.Int
+	price, gasLimit uint64
+	policy          protocol.ExecutionParameters
+}
+
+// The caller holds p.mu while using the refreshed pool and its parent state.
+func (p *Pool) pendingView() (pendingView, error) {
+	n := p.current()
+	p.refresh(n)
+	db, err := n.ExecutionChain().StateAt(p.header.Root, nil, 0)
+	if err != nil {
+		return pendingView{}, err
+	}
 	price, err := p.daPrice(n)
 	if err != nil {
-		return 0, nil, nil, err
+		return pendingView{}, err
 	}
-	next, err := n.ExecutionParameters().NextGasLimit(p.header.GasLimit)
+	policy := n.ExecutionParameters()
+	next, err := policy.NextGasLimit(p.header.GasLimit)
 	if err != nil {
-		return 0, nil, nil, err
+		return pendingView{}, err
 	}
-	count := 0
-	for _, tx := range ready {
-		if tx.Gas() > min(next, params.MaxTxTotalGas) || tx.GasFeeCapIntCmp(baseFee) < 0 {
-			break
+	return pendingView{db, eip1559.CalcBaseFee(n.ExecutionChain().Config(), p.header), price, min(next, params.MaxTxTotalGas), policy}, nil
+}
+
+// geth supplies a nonce-contiguous list. The first ineligible entry blocks its suffix.
+func (v pendingView) executablePrefix(addr common.Address, ready types.Transactions) (uint64, error) {
+	balance := v.db.GetBalance(addr).ToBig()
+	for i, tx := range ready {
+		if tx.Gas() > v.gasLimit || tx.GasFeeCapIntCmp(v.baseFee) < 0 {
+			return uint64(i), v.db.Error()
 		}
-		err := reserveTxBudget(tx, balance, price)
+		err := reserveTxBudget(tx, balance, v.price)
 		if errors.Is(err, core.ErrInsufficientFunds) {
-			break
+			return uint64(i), v.db.Error()
 		}
 		if err != nil {
-			return 0, nil, nil, err
+			return 0, err
 		}
-		count++
 	}
-	return db.GetNonce(addr) + uint64(count), ready[:count], append(ready[count:], queued...), db.Error()
+	return uint64(len(ready)), v.db.Error()
 }
 
 // reserveTxBudget consumes one nonce's execution, value and DA reservation.
@@ -534,45 +557,77 @@ func (p *Pool) Inventory(after common.Hash, limit int) []*types.Transaction {
 
 func (p *Pool) Stats() (int, int) { return p.pool.Stats() }
 
+// Capacity separates physical geth occupancy from the Metis executable prefixes.
+type Capacity struct {
+	Policy                               protocol.ExecutionParameters
+	Slots, PendingSlots, ExecutableSlots uint64
+	Pending, Queued, LargestAccount      uint64
+}
+
+func (p *Pool) Capacity() (Capacity, error) {
+	const slotBytes = 32 << 10 // geth legacypool.txSlotSize
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	view, err := p.pendingView()
+	if err != nil {
+		return Capacity{}, err
+	}
+	c := Capacity{Policy: view.policy}
+	pending, queued := p.pool.Content()
+	for addr, list := range pending {
+		count, err := view.executablePrefix(addr, list)
+		if err != nil {
+			return Capacity{}, err
+		}
+		c.Pending += count
+		c.Queued += uint64(len(list)) - count
+		c.LargestAccount = max(c.LargestAccount, count)
+		for i, tx := range list {
+			slots := (tx.Size() + slotBytes - 1) / slotBytes
+			c.PendingSlots += slots
+			if uint64(i) < count {
+				c.ExecutableSlots += slots
+			}
+		}
+	}
+	c.Slots = c.PendingSlots
+	for _, list := range queued {
+		c.Queued += uint64(len(list))
+		for _, tx := range list {
+			c.Slots += (tx.Size() + slotBytes - 1) / slotBytes
+		}
+	}
+	return c, nil
+}
+
 // MonitorCapacity samples the local pool independently of signing and validation.
 func (p *Pool) MonitorCapacity(ctx context.Context) {
-	const slotBytes = 32 << 10 // geth legacypool.txSlotSize
 	const sampleInterval = 15 * time.Second
 	tick := time.NewTicker(sampleInterval)
 	defer tick.Stop()
 	var previous protocol.ExecutionParameters
 	saturated := false
 	for {
-		policy := p.current().ExecutionParameters()
-		pending, queued := p.pool.Content()
-		var executable, waiting, occupied, pendingSlots, largest uint64
-		for _, list := range pending {
-			largest = max(largest, uint64(len(list)))
-			executable += uint64(len(list))
-			for _, tx := range list {
-				pendingSlots += (tx.Size() + slotBytes - 1) / slotBytes
+		c, err := p.Capacity()
+		if err != nil {
+			telemetry.Log(ctx, slog.LevelWarn, "transaction pool capacity unavailable", "error", err)
+			saturated = false
+		} else {
+			full := c.Slots >= p.globalSlots+p.globalQueue || c.PendingSlots >= p.globalSlots
+			// Project the observed slot cost per executable transaction.
+			limit := c.Policy.MaxTransactions
+			insufficient := p.globalSlots < limit || (c.Pending > 0 && float64(p.globalSlots)/float64(limit) < float64(c.ExecutableSlots)/float64(c.Pending))
+			concentrated := c.Pending >= limit && c.LargestAccount > c.Pending/2
+			level := slog.LevelDebug
+			if c.Policy != previous {
+				level = slog.LevelInfo
 			}
-		}
-		occupied = pendingSlots
-		for _, list := range queued {
-			waiting += uint64(len(list))
-			for _, tx := range list {
-				occupied += (tx.Size() + slotBytes - 1) / slotBytes
+			if insufficient || concentrated || (full && saturated) {
+				level = slog.LevelWarn
 			}
+			telemetry.Log(ctx, level, "transaction pool capacity", "slots", c.Slots, "pending_slots", c.PendingSlots, "executable_slots", c.ExecutableSlots, "pending", c.Pending, "queued", c.Queued, "max_transactions", limit, "global_slots", p.globalSlots, "global_queue", p.globalQueue, "insufficient", insufficient, "saturated", full && saturated, "concentrated", concentrated)
+			previous, saturated = c.Policy, full
 		}
-		full := occupied >= p.globalSlots+p.globalQueue || pendingSlots >= p.globalSlots
-		// Project the observed slot cost per transaction, with one slot as the lower bound.
-		insufficient := p.globalSlots < policy.MaxTransactions || (executable > 0 && float64(p.globalSlots)/float64(policy.MaxTransactions) < float64(pendingSlots)/float64(executable))
-		concentrated := executable >= policy.MaxTransactions && largest > executable/2
-		level := slog.LevelDebug
-		if policy != previous {
-			level = slog.LevelInfo
-		}
-		if insufficient || concentrated || (full && saturated) {
-			level = slog.LevelWarn
-		}
-		telemetry.Log(ctx, level, "transaction pool capacity", "slots", occupied, "pending_slots", pendingSlots, "pending", executable, "queued", waiting, "max_transactions", policy.MaxTransactions, "global_slots", p.globalSlots, "global_queue", p.globalQueue, "insufficient", insufficient, "saturated", full && saturated, "concentrated", concentrated)
-		previous, saturated = policy, full
 		select {
 		case <-ctx.Done():
 			return

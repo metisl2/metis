@@ -8,6 +8,7 @@ import (
 	"os"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/rlp"
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/telemetry"
@@ -198,7 +199,7 @@ func (n *Node) ExportSignedReplay(h uint64) (storage.SignedReplay, error) {
 	return storage.SignedReplay{Record: record, Source: source}, err
 }
 
-func (n *Node) ExportBundle(h uint64) (storage.ReplayBundle, error) {
+func (n *History) ExportBundle(h uint64) (storage.ReplayBundle, error) {
 	record, witness, err := n.Export(h)
 	if err != nil {
 		return storage.ReplayBundle{}, err
@@ -274,7 +275,11 @@ type Archive struct {
 	KeyRevealWitnesses []byte `json:",omitempty"`
 }
 
-func (n *Node) ExportArchive(ctx context.Context, h uint64) (Archive, error) {
+// ExportArchive uses only the published CL and EL stores, which survive state rotation.
+func (n *History) ExportArchive(ctx context.Context, h uint64) (Archive, error) {
+	if err := ctx.Err(); err != nil {
+		return Archive{}, err
+	}
 	b, err := n.ExportBundle(h)
 	if err != nil {
 		return Archive{}, err
@@ -297,19 +302,14 @@ func (n *Node) ExportArchive(ctx context.Context, h uint64) (Archive, error) {
 	if protocol.CommitResult(r.Header.Kind) == protocol.Normal {
 		a.Header, a.BAL, err = storage.NewExecution(n.el, n.cl).ReplayMaterial(head.ExecutionHash, head.E, n.head.E)
 	} else if r.Body.Predicate == consensus.InvalidExecutionHash || r.Body.Predicate == consensus.InvalidExecutionBlockSize {
-		history := n.History()
-		parent, err := history.ArchiveCursorAt(ctx, h-1)
+		raw, err := n.cl.Get(storage.CandidateKey(h))
 		if err != nil {
 			return Archive{}, err
 		}
-		next, opening, err := history.AdvanceArchiveCursor(ctx, parent, r, b)
-		if err != nil {
+		a.Candidate = new(consensus.CandidateOpening)
+		if err := rlp.DecodeBytes(raw, a.Candidate); err != nil {
 			return Archive{}, err
 		}
-		if next.Head != head || opening == nil {
-			return Archive{}, errors.New("archive candidate replay differs from installed penalty")
-		}
-		a.Candidate = opening
 	}
 	return a, err
 }

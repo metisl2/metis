@@ -249,9 +249,14 @@ func TestPoolRepricesAtCommonHead(t *testing.T) {
 	defer client.Close()
 	check := func(ready, queued int) {
 		t.Helper()
+		// Sample before RPC or selection can refresh the pool for this head.
+		c, err := p.Capacity()
+		if err != nil || c.Pending != uint64(ready) || c.Queued != uint64(queued) || c.LargestAccount != uint64(ready) || c.ExecutableSlots != uint64(ready) || c.Slots != uint64(ready+queued) || (ready > 0 && c.PendingSlots != 2) {
+			t.Fatalf("capacity for %d/%d: %+v, %v", ready, queued, c, err)
+		}
 		pending := rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber)
 		var next hexutil.Uint64
-		err := client.CallContext(t.Context(), &next, "eth_getTransactionCount", from, pending)
+		err = client.CallContext(t.Context(), &next, "eth_getTransactionCount", from, pending)
 		if err != nil || uint64(next) != f.el().GetNonce(from)+uint64(ready) {
 			t.Fatalf("pending nonce %d for %d eligible entries: %v", next, ready, err)
 		}

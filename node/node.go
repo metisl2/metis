@@ -619,6 +619,20 @@ func (n *Node) archiveTransition(next transition, plan common.Hash, replay *prot
 		if err := storage.ArchiveExecution(rows, c.Block, c.ExecutionRequests, n.daPrice()); err != nil {
 			return err
 		}
+	} else if next.candidate != nil {
+		// Keep the verified penalty opening in the same batch as its Witness.
+		// It never enters the canonical execution database.
+		opening, err := consensus.NewCandidateOpening(next.candidate)
+		if err != nil {
+			return err
+		}
+		raw, err := rlp.EncodeToBytes(opening)
+		if err != nil {
+			return err
+		}
+		if err := rows.Put(storage.CandidateKey(next.head.H), raw); err != nil {
+			return err
+		}
 	}
 	if intent == nil {
 		err = storage.StoreReplay(rows, replay, signed)
@@ -715,7 +729,7 @@ func (n *Node) PruneWitnesses(from, to uint64) error {
 	return storage.PruneWitnesses(n.cl, from, to, nil)
 }
 
-func (n *Node) Export(h uint64) (record, witness []byte, err error) {
+func (n *History) Export(h uint64) (record, witness []byte, err error) {
 	if h == 0 || h > n.head.H {
 		return nil, nil, errors.New("height outside installed history")
 	}

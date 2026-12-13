@@ -948,6 +948,10 @@ func exportExecutionPenalty(t *testing.T, f *requestHistory, cursor ArchiveCurso
 	if err != nil || next.Head != head || opening == nil || len(opening.Requests) != 1 || opening.Requests[0][0] != protocol.OutboxRequestType {
 		t.Fatalf("signed archive did not reconstruct Outbox: %v", err)
 	}
+	archive, err := f.n.History().ExportArchive(t.Context(), head.H)
+	if err != nil || archive.Candidate == nil || !bytes.Equal(archive.Candidate.Header, opening.Header) || len(archive.Candidate.Requests) != 1 || !bytes.Equal(archive.Candidate.Requests[0], opening.Requests[0]) {
+		t.Fatalf("stored candidate differs from signed replay: %v", err)
+	}
 	bundle.Record = nil
 	unsigned, other, err := history.AdvanceProvenArchiveCursor(t.Context(), cursor, &input, bundle)
 	if err != nil || unsigned.Head != head || other == nil || !bytes.Equal(other.Header, opening.Header) || len(other.Requests) != 1 || !bytes.Equal(other.Requests[0], opening.Requests[0]) {

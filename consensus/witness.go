@@ -12,6 +12,7 @@ import (
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/triedb"
 
+	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/state"
@@ -80,6 +81,14 @@ type CandidateOpening struct {
 	Requests [][]byte
 }
 
+func NewCandidateOpening(c *execution.Candidate) (*CandidateOpening, error) {
+	header, err := rlp.EncodeToBytes(c.Block.Header())
+	if err != nil {
+		return nil, err
+	}
+	return &CandidateOpening{Header: header, Requests: c.ExecutionRequests}, nil
+}
+
 // WitnessResult carries the authenticated successor and, for NORMAL, the new
 // origin storage root needed for verifying the next record.
 type WitnessResult struct {
@@ -145,11 +154,10 @@ func (round Round) withWitness(encoded []byte, headers func(ethdb.Database) core
 		result.OriginStorageRoot = next.Candidate.OriginStorageRoot
 		result.Outbox = next.Candidate.Outbox
 	} else if c := next.Candidate; c != nil {
-		header, err := rlp.EncodeToBytes(c.Block.Header())
+		result.Candidate, err = NewCandidateOpening(c)
 		if err != nil {
 			return WitnessResult{}, err
 		}
-		result.Candidate = &CandidateOpening{Header: header, Requests: c.ExecutionRequests}
 	}
 	return result, nil
 }

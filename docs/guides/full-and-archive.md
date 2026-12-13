@@ -118,6 +118,8 @@ The node accepts records starting at the height after the anchor. If installatio
 
 Nodes store execution state in a Path MPT. Rebuild old-format data directories from authenticated history. A Full node can also import an authenticated dual-root snapshot into a new directory.
 
+For execution penalties 2 and 5, `GET /archive/{height}` serves the isolated candidate header and execution requests while the signed record and Witness are retained. Rotating CL/EL state leaves this material available. Witness pruning removes the candidate opening at the same height.
+
 By default, a Full node retains Witness data for the latest 1,024 consensus heights, and state and proofs for the latest 2,048 consensus heights and 1,024 execution heights. FilterMaps indexes roughly 65,536 execution blocks, and transaction hashes are indexed for the entire history by default. Nodes retain raw execution data locally. Log queries outside index coverage scan receipts. Archive and signing nodes retain their complete installed Witness and state history by default.
 
 Use `metis-node run --history.mode full|archive` to select a retention policy. The default is `full`. The `archive` mode retains local Witness and state data. Changing an existing node to archive mode preserves its current coverage and stops further Witness and state pruning. Recover earlier pruned data from authenticated history. Configure Gateway, Validator and Sequencer retention in their member launch files. [Gateway retention](devnet.md#gateway-retention) · [Signing member retention](devnet.md#signing-member-retention)
