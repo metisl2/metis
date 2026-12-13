@@ -805,7 +805,13 @@ fn compare_seeded_fields(
             "Escrow slot {slot}"
         );
     }
-    for (address, expected) in expected["Balances"].as_object().unwrap() {
+    let observed = expected["Balances"].as_object().unwrap();
+    let beneficiary = format!("0x{}", hex::encode(rlp_bytes(header[2])));
+    assert!(
+        observed.contains_key(&beneficiary),
+        "missing payout {beneficiary}"
+    );
+    for (address, expected) in observed {
         let key = bytes(&Value::String(address.clone()));
         if let Some((_, balance)) = balance_changes(&bal, &key).last() {
             balances.insert(key.clone(), *balance);
@@ -1133,6 +1139,7 @@ fn request_histories() {
         ("TestRightToHistoricalReward.json.gz", 9),
         ("TestNativePayments.json.gz", 3),
         ("TestRaisedBidClaim.json.gz", 2),
+        ("TestRecommittedBeneficiary.json.gz", 2),
         ("TestFullPaymentPrefix.json.gz", 5),
         ("TestFullBlockSystemWork.json.gz", 5),
         ("TestMaximumEvidenceRecord.json.gz", 3),

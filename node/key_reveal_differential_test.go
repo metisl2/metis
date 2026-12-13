@@ -37,7 +37,7 @@ func TestSeededKeyRevealDifferential(t *testing.T) {
 	rng := rand.New(rand.NewPCG(seed, 0))
 	f := newRequestHistory(t, testgenesis.Approved(t))
 	hub, escrow, vault := f.n.frozen.Hub, f.n.frozen.Escrow, f.n.frozen.OperationsVault
-	coinbase, refund := common.Address(f.n.native.Members[1].Beneficiary), common.HexToAddress("0xb002")
+	initialPayout, refund := common.Address(f.n.native.Members[1].Beneficiary), common.HexToAddress("0xb002")
 	key := func(index byte) *ecdsa.PrivateKey {
 		t.Helper()
 		k, err := crypto.ToECDSA(common.Hash{31: index}.Bytes())
@@ -50,6 +50,7 @@ func TestSeededKeyRevealDifferential(t *testing.T) {
 	observe := func(reveals []revealFixture, txs ...[]byte) {
 		t.Helper()
 		refs, sidecars := revealInputs(t, f.n.profile.Instance, reveals)
+		coinbase := common.Address(f.n.native.Members[index].Beneficiary)
 		f.block(consensus.Offer{Index: index, Signer: signer, KeyRevealWitnesses: sidecars, Input: protocol.Input{
 			BidGwei: 1, KeyReveals: refs, Transactions: txs,
 		}})
@@ -80,8 +81,11 @@ func TestSeededKeyRevealDifferential(t *testing.T) {
 		}
 		liability := common.Hash{31: 2} // DepositEscrow.escrowLiability.
 		result.Slots[liability] = db.GetState(escrow, liability)
-		for _, address := range []common.Address{escrow, vault, coinbase, refund, fixtureAddress(f.other)} {
+		for _, address := range []common.Address{escrow, vault, initialPayout, coinbase, refund, fixtureAddress(f.other)} {
 			result.Balances[address] = db.GetBalance(address).Bytes32()
+		}
+		if _, ok := result.Balances[f.replica.CurrentHeader().Coinbase]; !ok {
+			t.Fatal("missing header beneficiary balance")
 		}
 		if db.GetBalance(escrow).Cmp(new(uint256.Int).SetBytes(result.Slots[liability].Bytes())) < 0 {
 			t.Fatal("escrow balance below liability")

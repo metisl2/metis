@@ -625,3 +625,99 @@ func TestCommonHeadRPCVisibility(t *testing.T) {
 	}
 
 }
+
+func TestPoolBidCandidateLimits(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		count, want int
+		gas         uint64
+		targetBytes int
+	}{
+		{"transaction count", 1025, 1024, 50_000, 0},
+		{"exact with reveal", 9, 9, 9_000_000, protocol.MaxCandidateBytes},
+		{"one over with reveal", 9, 8, 9_000_000, protocol.MaxCandidateBytes + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRequestNodes(t, testgenesis.Approved(t))
+			input := protocol.Input{BidGwei: 1}
+			if tc.targetBytes != 0 {
+				// At 64 gas per calldata byte the development gas limit binds
+				// before 1 MiB. Give both test nodes the same larger Genesis limit.
+				for _, n := range []*Node{f.n, f.replica} {
+					genesis := n.CurrentHeader()
+					genesis.GasLimit = uint64(tc.count) * tc.gas
+					rawdb.WriteHeader(n.el, genesis)
+					n.head.ExecutionHash = genesis.Hash()
+					rawdb.WriteCanonicalHash(n.el, n.head.ExecutionHash, n.head.E)
+					n.publishInstalledView()
+				}
+				next := sequencerSigner(t, t.TempDir(), 9)
+				defer func() { _ = next.Close() }()
+				f.normal(f.tx(3, f.n.frozen.Hub, 0, "setSequencerKey", uint64(1), f.keyID(next.PublicKey())))
+				reveal := f.reveal(1, fixtureFor(next).key)
+				if added, err := f.admitKeyReveal(reveal); err != nil || !added {
+					t.Fatalf("queue reveal: %v", err)
+				}
+				input.KeyReveals, _ = revealInputs(t, f.n.profile.Instance, []revealFixture{reveal})
+			}
+			pool, err := txpool.New(f.n.InstalledView, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = pool.Close() }()
+			if uint64(tc.count)*tc.gas > f.n.CurrentHeader().GasLimit {
+				t.Fatal("gas would limit selection")
+			}
+			to := common.HexToAddress("0xb001")
+			size, err := protocol.SizeSSZ(&input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range tc.count {
+				nonce := f.nonce[3] + uint64(i)
+				var data []byte
+				if tc.targetBytes != 0 {
+					// Split the payload below geth's per-transaction size cap.
+					data = make([]byte, 116_000)
+				}
+				raw := f.resourceTx(nonce, tc.gas, &to, data)
+				if tc.targetBytes != 0 && i == tc.count-1 {
+					// Include the SSZ transaction offset and the signed envelope.
+					padding := tc.targetBytes - size - 4 - (len(raw) - len(data))
+					raw = f.resourceTx(nonce, tc.gas, &to, make([]byte, padding))
+				}
+				if _, err := pool.Submit(raw); err != nil {
+					t.Fatalf("transaction %d: %v", i, err)
+				}
+				size += 4 + len(raw)
+				input.Transactions = append(input.Transactions, raw)
+			}
+			if tc.targetBytes != 0 && size != tc.targetBytes || tc.targetBytes == 0 && size >= protocol.MaxCandidateBytes {
+				t.Fatalf("unexpected input size %d", size)
+			}
+			if _, ready, _, err := pool.PendingAccount(fixtureAddress(f.other)); err != nil || len(ready) != tc.count {
+				t.Fatalf("ready transactions %d: %v", len(ready), err)
+			}
+			o, sig, err := f.n.auction().SignOpen(t.Context(), &f.clock, f.val, protocol.FirstAttempt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bid, err := f.n.BuildPoolBid(t.Context(), &f.clock, f.seq, pool, o, sig, 1, consensus.PoolBidPrices{EmptyGwei: 1, FundedGwei: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			input.Transactions = input.Transactions[:tc.want]
+			expected, err := protocol.MarshalSSZ(&input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bid.Descriptor != protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, expected) {
+				t.Fatalf("bid commits to %d bytes, want %d with %d transactions", bid.Descriptor.OriginalByteLength, len(expected), tc.want)
+			}
+			if err := f.n.round().Admit(&protocol.Record{Open: o, Winner: bid}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

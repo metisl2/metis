@@ -619,7 +619,7 @@ func TestKeyRevealExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.block(f.committedCandidate(1, f.seq, input))
+	f.block(f.committedCandidate(1, f.seq, input, common.Hash{}))
 	atDeadline := f.replica.Head()
 	record, err := protocol.DecodeRecord(f.steps[3].Record)
 	if err != nil {

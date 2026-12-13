@@ -56,6 +56,9 @@ type requestStep struct {
 	ReleaseCode            []hexutil.Bytes                `json:",omitempty"`
 	RetiredResultSignature hexutil.Bytes                  `json:",omitempty"`
 	RetiredBidSignature    hexutil.Bytes                  `json:",omitempty"`
+	FalseNormal            hexutil.Bytes                  `json:",omitempty"`
+	WrongPayoutHeader      hexutil.Bytes                  `json:",omitempty"`
+	CandidateHeader        hexutil.Bytes                  `json:",omitempty"`
 	FalseKeyRevealPenalty  hexutil.Bytes                  `json:",omitempty"`
 	WrongKeyRevealFault    hexutil.Bytes                  `json:",omitempty"`
 	Record, Header         hexutil.Bytes
@@ -1662,7 +1665,78 @@ func TestRaisedBidClaim(t *testing.T) {
 	}
 }
 
-func (f *requestHistory) committedCandidate(index uint64, signer *rolesigner.Signer, raw []byte, witnesses ...protocol.KeyRevealSidecar) consensus.Offer {
+func TestRecommittedBeneficiary(t *testing.T) {
+	t.Parallel()
+	f := newRequestHistory(t, testgenesis.Approved(t))
+	f.normal()
+	parent := f.n.Head()
+	open, err := f.n.open(f.clock.Now(), protocol.FirstAttempt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := protocol.Input{BidGwei: 1, Transactions: [][]byte{f.tx(3, common.HexToAddress("0xb001"), 1, "")}}
+	raw, err := protocol.MarshalSSZ(&input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := f.n.PreExecuteNormal(t.Context(), &open, 2, &input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Member 1 signs the actual execution result for member 2. Keep the bid,
+	// selection and original input identical for both validator judgments.
+	offer := f.committedCandidate(1, f.seq, raw, other.Execution.Block.Hash())
+	penalty, err := f.n.ProduceAuction(t.Context(), &f.clock, f.val, []consensus.Offer{offer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := protocol.DecodeRecord(penalty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Open != open || r.Header.Kind != uint8(protocol.InvalidPayload) || r.Body.Predicate != consensus.InvalidExecutionHash {
+		t.Fatal("expected an execution hash penalty for the original Open")
+	}
+	actual, err := f.n.PreExecuteNormal(t.Context(), &open, 1, &input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if actual.Execution.Block.Coinbase() == other.Execution.Block.Coinbase() || actual.Execution.Block.Root() == other.Execution.Block.Root() {
+		t.Fatal("distinct tip recipients must produce different execution states")
+	}
+	r.Header.Kind = uint8(protocol.Normal)
+	r.Body.Predicate = 0
+	r.Body.ExecutionHash = other.Execution.Block.Hash()
+	r.Header, err = f.n.round().Finalize(r, actual.Native, other.Execution, r.Body, r.Header.Time)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Signature = auctionTestSignature(t, f.val, protocol.ResultSigning, &r.Header)
+	falseNormal, err := protocol.MarshalSSZ(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.replica.Import(t.Context(), falseNormal); err == nil || err.Error() != "signed candidate violates registered predicate" || f.replica.Head() != parent {
+		t.Fatalf("recommitted NORMAL: %v", err)
+	}
+	f.installRecord(penalty)
+	head := f.replica.Head()
+	if head.H != parent.H+1 || head.E != parent.E || head.ExecutionHash != parent.ExecutionHash || head.ExecutionRoot != parent.ExecutionRoot || !f.replica.native.Members[1].SlashRestricted {
+		t.Fatal("execution hash penalty must discipline member 1 and preserve the EL anchor")
+	}
+	step := &f.steps[1]
+	step.FalseNormal = falseNormal
+	step.WrongPayoutHeader, err = rlp.EncodeToBytes(other.Execution.Block.Header())
+	if err != nil {
+		t.Fatal(err)
+	}
+	step.CandidateHeader, err = rlp.EncodeToBytes(actual.Execution.Block.Header())
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *requestHistory) committedCandidate(index uint64, signer *rolesigner.Signer, raw []byte, executionHash common.Hash, witnesses ...protocol.KeyRevealSidecar) consensus.Offer {
 	offer := consensus.Offer{Index: index, Signer: signer}
 	offer.Submit = func(_ context.Context, o protocol.Open, _ protocol.NativeSignature) (protocol.SignedBid, error) {
 		d := protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, raw)
@@ -1670,7 +1744,7 @@ func (f *requestHistory) committedCandidate(index uint64, signer *rolesigner.Sig
 		if err != nil {
 			return protocol.SignedBid{}, err
 		}
-		b := protocol.Bid{SequencerKeyID: f.n.native.Members[index].Key.KeyID, AuctionID: id, SequencerIndex: index, Amount: 1, Payload: protocol.PayloadCommitment(protocol.Hash(id), d, nil), ExecutionHash: common.Hash{}}
+		b := protocol.Bid{SequencerKeyID: f.n.native.Members[index].Key.KeyID, AuctionID: id, SequencerIndex: index, Amount: 1, Payload: protocol.PayloadCommitment(protocol.Hash(id), d, nil), ExecutionHash: executionHash}
 		sig, err := signer.SignBid(f.t.Context(), &o, &b, raw, &f.clock)
 		return protocol.SignedBid{Bid: b, Signature: sig, Descriptor: d}, err
 	}
@@ -1691,7 +1765,7 @@ func (f *requestHistory) outcome(kind protocol.CommitResult, index uint64, signe
 		}
 	case protocol.InvalidPayload:
 		raw := []byte{0xff}
-		offer = f.committedCandidate(index, signer, raw)
+		offer = f.committedCandidate(index, signer, raw, common.Hash{})
 	}
 	parent := *f.replica.native
 	members := maps.Clone(parent.Members)
@@ -2046,7 +2120,7 @@ func TestUnavailableKeyRevealCannotSettleDelivery(t *testing.T) {
 	substitute.Proof = bytes.Clone(substitute.Proof)
 	substitute.Proof[0] ^= 1
 	for _, sidecars := range [][]protocol.KeyRevealSidecar{nil, {substitute}} {
-		offer := f.committedCandidate(1, f.seq, raw, sidecars...)
+		offer := f.committedCandidate(1, f.seq, raw, common.Hash{}, sidecars...)
 		if _, err := f.n.ProduceAuction(t.Context(), &f.clock, f.val, []consensus.Offer{offer}); !errors.Is(err, protocol.ErrKeyRevealUnavailable) {
 			t.Fatalf("unavailable witness produced a delivery judgment: %v", err)
 		}
@@ -2094,7 +2168,7 @@ func TestInvalidKeyReveal(t *testing.T) {
 	if err != nil || len(raw) != consensus.MaxCandidateBytes {
 		t.Fatalf("maximum candidate size %d: %v", len(raw), err)
 	}
-	f.block(f.committedCandidate(2, f.other, raw, witnesses...))
+	f.block(f.committedCandidate(2, f.other, raw, common.Hash{}, witnesses...))
 	step := f.steps[2]
 	r, err := protocol.DecodeRecord(step.Record)
 	if err != nil {
@@ -2214,7 +2288,7 @@ func TestInvalidKeyReveal(t *testing.T) {
 	}
 	installed := f.replica.Head()
 	activeBond := f.replica.native.Members[1].ActiveGwei
-	f.block(f.committedCandidate(1, f.seq, terminal))
+	f.block(f.committedCandidate(1, f.seq, terminal, common.Hash{}))
 	repeated, err := protocol.DecodeRecord(f.steps[4].Record)
 	if err != nil {
 		t.Fatal(err)
@@ -2413,7 +2487,7 @@ func TestRejectedKeyRevealReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.block(f.committedCandidate(winner, f.other, replayed))
+	f.block(f.committedCandidate(winner, f.other, replayed, common.Hash{}))
 	step := f.steps[2]
 	repeated, err := protocol.DecodeRecord(step.Record)
 	if err != nil {

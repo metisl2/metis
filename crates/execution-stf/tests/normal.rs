@@ -616,7 +616,37 @@ fn request_histories() -> Result<()> {
                 .map(|v| serde_json::from_value::<Vec<Bytes>>(v.clone()))
                 .transpose()?
                 .unwrap_or_default();
-            let (header, requests) = if r.header.kind == 1 {
+            let recommitted = name == "TestRecommittedBeneficiary.json.gz" && r.header.height == 2;
+            let (header, requests) = if recommitted {
+                use ssz::Encode;
+                let parent = range.head().clone();
+                let false_normal = raw("FalseNormal")?;
+                let claimed = ReplayRecord::decode_canonical(&false_normal)?;
+                let wrong = raw("WrongPayoutHeader")?;
+                let wrong_header: alloy_consensus::Header = decode_exact(&wrong)?;
+                let actual = raw("CandidateHeader")?;
+                let actual_header: alloy_consensus::Header = decode_exact(&actual)?;
+                assert_ne!(actual_header.beneficiary, wrong_header.beneficiary);
+                assert_eq!(r.winner.bid.sequencer_index, 1);
+                assert_eq!(claimed.winner.as_ssz_bytes(), r.winner.as_ssz_bytes());
+                assert_eq!(claimed.original_input, r.original_input);
+                assert_eq!(claimed.header.kind, 1);
+                assert_eq!(claimed.header.execution_hash, wrong_header.hash_slow().0);
+                assert_eq!(r.winner.bid.execution_hash, claimed.header.execution_hash);
+                assert_eq!(
+                    range
+                        .advance(&false_normal, &witness, &wrong, &[], &code, None)
+                        .unwrap_err()
+                        .to_string(),
+                    "candidate header environment mismatch"
+                );
+                assert_eq!(range.head(), &parent);
+                assert_eq!(
+                    (r.header.kind, r.body.predicate),
+                    (3, metis_protocol::normal::INVALID_EXECUTION_HASH)
+                );
+                (actual, vec![])
+            } else if r.header.kind == 1 {
                 (
                     raw("Header")?,
                     serde_json::from_value::<Option<Vec<Bytes>>>(step["Requests"].clone())?
@@ -877,6 +907,15 @@ fn request_histories() -> Result<()> {
             let signed = range
                 .advance(&record, &witness, &header, &requests, &code, None)
                 .with_context(|| format!("{} H{}", path.display(), r.header.height))?;
+            if recommitted {
+                let head = range.head();
+                let parent = &r.open.parent;
+                assert!(signed.is_none());
+                assert_eq!(head.h, parent.h + 1);
+                assert_eq!(head.e, parent.e);
+                assert_eq!(head.execution_hash, parent.execution_hash);
+                assert_eq!(head.execution_root, parent.execution_root);
+            }
             if let Some(unsigned) = &mut unsigned {
                 let (result, roots) = unsigned.advance_unsigned(
                     r.replay_inputs(),

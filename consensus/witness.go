@@ -109,7 +109,7 @@ func (round Round) withWitness(encoded []byte, headers func(ethdb.Database) core
 	}
 	hash := parent.ExecutionHash
 	for i, h := range w.EL.Headers {
-		if h == nil || h.Number == nil || uint64(i) > parent.E || !h.Number.IsUint64() || h.Number.Uint64() != parent.E-uint64(i) || h.Hash() != hash {
+		if h == nil || h.MixDigest != (common.Hash{}) || h.Number == nil || uint64(i) > parent.E || !h.Number.IsUint64() || h.Number.Uint64() != parent.E-uint64(i) || h.Hash() != hash {
 			return WitnessResult{}, errors.New("witness header chain mismatch")
 		}
 		hash = h.ParentHash

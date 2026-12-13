@@ -1002,6 +1002,31 @@ func TestBlockHashWitness(t *testing.T) {
 			t.Fatal(err)
 		}
 		history.steps = append(history.steps, requestStep{Record: record, Witness: original, Header: archive.Header, AccessList: archive.BAL, Withdrawals: types.Withdrawals{}})
+		if h == 2 {
+			// No transaction reads Genesis here. Recommit the complete header chain
+			// so only the ancestor's nonzero mix invalidates the witness headers.
+			var bad consensus.Witness
+			if err := rlp.DecodeBytes(original, &bad); err != nil {
+				t.Fatal(err)
+			}
+			ancestor := replica.GetHeaderByNumber(0)
+			ancestor.MixDigest[0] = 1
+			tip := bad.EL.Headers[0]
+			tip.ParentHash = ancestor.Hash()
+			bad.EL.Headers = []*types.Header{tip, ancestor}
+			bad.Parent.ExecutionHash = tip.Hash()
+			raw, err := rlp.EncodeToBytes(&bad)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := protocol.DecodeRecord(record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := replica.replayWitness(t.Context(), r, raw, bad.Parent, replica.source, replica.frozen, replica.source.parent); err == nil || err.Error() != "witness header chain mismatch" {
+				t.Fatalf("nonzero mix on unused ancestor: %v", err)
+			}
+		}
 		if h == 3 {
 			st, err := elstate.New(n.head.ExecutionRoot, n.db)
 			if err != nil {
