@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/metisl2/metis/consensus"
@@ -18,6 +20,47 @@ import (
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
 )
+
+type limitedParentReads struct {
+	core.ChainContext
+	remaining int
+}
+
+func (c *limitedParentReads) CurrentHeader() *types.Header {
+	if c.remaining == 0 {
+		return nil
+	}
+	c.remaining--
+	return c.ChainContext.CurrentHeader()
+}
+
+func TestPreExecuteNormalReusesParent(t *testing.T) {
+	t.Parallel()
+	f := newRequestNodes(t, testgenesis.Approved(t))
+	open, err := f.n.open(f.clock.Now(), protocol.FirstAttempt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := protocol.Input{BidGwei: 1}
+	// The old path dereferenced a third read after two successful checks.
+	for _, reads := range []int{2, 1, 0} {
+		round := f.n.round()
+		round.Chain = &limitedParentReads{ChainContext: round.Chain, remaining: reads}
+		next, err := round.PreExecuteNormal(t.Context(), &open, 1, &input)
+		if reads == 0 {
+			if err == nil || err.Error() != "execution parent unavailable" || next != nil {
+				t.Fatalf("missing execution parent: %v", err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%d available parent reads: %v", reads, err)
+		}
+		if next.Execution.Block.ParentHash() != open.Parent.ExecutionHash {
+			t.Fatal("candidate did not extend the checked parent")
+		}
+	}
+}
 
 type unavailableSource struct{ calls int }
 

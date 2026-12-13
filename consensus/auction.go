@@ -234,7 +234,7 @@ func (n *Auction) SignOpen(ctx context.Context, clock Clock, s *rolesigner.Signe
 		if err = protocol.UnmarshalSSZ(&o, saved); err != nil {
 			return
 		}
-		if err = n.ValidateOpen(o); err != nil {
+		if _, err = n.ValidateOpen(o); err != nil {
 			return
 		}
 

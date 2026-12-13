@@ -99,7 +99,7 @@ func (n *Auction) poolBid(ctx context.Context, clock Clock, s *rolesigner.Signer
 func (n *Auction) buildFreshPoolBid(ctx context.Context, clock Clock, s *rolesigner.Signer, p TransactionSource, r *protocol.AuctionRecord, index uint64, prices PoolBidPrices) (protocol.SignedBid, error) {
 	var zero protocol.SignedBid
 	o := r.Open
-	h, err := n.CandidateHeader(o, index)
+	_, h, err := n.CandidateHeaders(o, index)
 	if err != nil {
 		return zero, err
 	}
@@ -282,7 +282,7 @@ type TransactionSource interface {
 }
 
 func (n *Auction) Transactions(pool TransactionSource, o protocol.Open, index uint64) ([][]byte, error) {
-	h, err := n.CandidateHeader(o, index)
+	_, h, err := n.CandidateHeaders(o, index)
 	if err != nil {
 		return nil, err
 	}

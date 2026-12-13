@@ -165,11 +165,11 @@ func checkNormalEnvironment(t *testing.T, f *requestHistory) {
 	if hashes[0] == hashes[1] {
 		t.Fatal("two distinct payouts produced the same block")
 	}
-	if _, err := f.n.round().CandidateHeader(open, 3); err == nil {
+	if _, _, err := f.n.round().CandidateHeaders(open, 3); err == nil {
 		t.Fatal("unknown sequencer")
 	}
 	// The authenticated parent and member, not the supplied hash, select the payout.
-	correct, err := f.n.round().CandidateHeader(open, 1)
+	_, correct, err := f.n.round().CandidateHeaders(open, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +186,7 @@ func checkNormalEnvironment(t *testing.T, f *requestHistory) {
 	}
 	wrong := open
 	wrong.Parent.ConsensusRoot[0] ^= 1
-	if _, err := f.n.round().CandidateHeader(wrong, 1); err == nil {
+	if _, _, err := f.n.round().CandidateHeaders(wrong, 1); err == nil {
 		t.Fatal("accepted wrong parent root")
 	}
 	a := common.Address(f.n.native.Members[1].Beneficiary)

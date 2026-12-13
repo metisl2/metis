@@ -122,7 +122,7 @@ func stageSourceFixture(t *testing.T, n, replica *Node, h *l1source.History) {
 		if err = replica.StageHistory(&other); err != nil {
 			t.Fatal(err)
 		}
-		if err = replica.round().ValidateOpen(o); err != nil {
+		if _, err = replica.round().ValidateOpen(o); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -802,7 +802,7 @@ func TestGloasInheritOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	open.PublicationPlan = root
-	if err := n.round().ValidateOpen(open); !errors.Is(err, l1source.ErrNotSuccessor) {
+	if _, err := n.round().ValidateOpen(open); !errors.Is(err, l1source.ErrNotSuccessor) {
 		t.Fatal("accepted retained Beacon observation as an UPDATE", err)
 	}
 	t.Run("conflicting inherited sibling after restart", func(t *testing.T) {

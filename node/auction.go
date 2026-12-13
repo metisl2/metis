@@ -196,7 +196,7 @@ func (n *Node) VerifyOpenEnvelope(o *protocol.SignedOpen) error {
 		return consensus.ErrSafetyHalt
 	}
 	round := n.round()
-	if err := round.ValidateOpenEnvelope(o.Open); err != nil {
+	if _, err := round.ValidateOpenEnvelope(o.Open); err != nil {
 		return err
 	}
 	return round.VerifyOpen(o)

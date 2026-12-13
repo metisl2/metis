@@ -111,27 +111,32 @@ func Open(head protocol.Head, validatorKey protocol.KeyRecord, image *genesis.Im
 	return protocol.Open{ValidatorKeyID: validatorKey.KeyID, Instance: image.ConsensusProfile().Instance, ProtocolProfile: proto, ExecutionProfile: exec, Parent: head, Height: head.H + 1, Attempt: attempt, OpenTime: start, ExecutionTime: executionTime, BidDeadline: start + BidWindowSeconds, SelectionDeadline: start + BidWindowSeconds + SelectionWindowSeconds, RevealWindow: revealWindowSeconds, Pacing: 1, PublicationPlan: publication, HeightContext: contextID, MaxCandidateBytes: MaxCandidateBytes}, nil
 }
 
-func (n Round) ValidateOpenEnvelope(o protocol.Open) error {
-	expected, err := Open(n.Head, n.Native.ValidatorKey, n.Image, n.Chain.CurrentHeader(), o.PublicationPlan, o.OpenTime, o.Attempt)
+// ValidateOpenEnvelope returns the execution parent used to reconstruct the Open.
+func (n Round) ValidateOpenEnvelope(o protocol.Open) (*types.Header, error) {
+	parent := n.Chain.CurrentHeader()
+	expected, err := Open(n.Head, n.Native.ValidatorKey, n.Image, parent, o.PublicationPlan, o.OpenTime, o.Attempt)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if expected != o {
-		return errors.New("auction Open differs from frozen parent or development profile")
+		return nil, errors.New("auction Open differs from frozen parent or development profile")
 	}
-	return nil
+	return parent, nil
 }
 
-func (n Round) ValidateOpen(o protocol.Open) error {
-	if err := n.ValidateOpenEnvelope(o); err != nil {
-		return err
+func (n Round) ValidateOpen(o protocol.Open) (*types.Header, error) {
+	parent, err := n.ValidateOpenEnvelope(o)
+	if err != nil {
+		return nil, err
 	}
-	_, err := n.Planned(o.PublicationPlan)
-	return err
+	if _, err := n.Planned(o.PublicationPlan); err != nil {
+		return nil, err
+	}
+	return parent, nil
 }
 
 func (n Round) Admit(r *protocol.Record) error {
-	err := n.ValidateOpen(r.Open)
+	_, err := n.ValidateOpen(r.Open)
 	if err != nil {
 		return err
 	}

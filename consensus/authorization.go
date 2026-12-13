@@ -22,7 +22,7 @@ func (n Round) VerifyPublicAuction(a *protocol.PublicAuction, parent []byte) err
 	if publication != a.Open.PublicationPlan {
 		return errors.New("public Open differs from plan or parent context")
 	}
-	if err := n.ValidateOpenEnvelope(a.Open); err != nil {
+	if _, err := n.ValidateOpenEnvelope(a.Open); err != nil {
 		return err
 	}
 	if err := verifyRoundSignature(n, protocol.OpenSigning, &a.Open, a.OpenSignature, n.Native.ValidatorKey); err != nil {

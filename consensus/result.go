@@ -71,7 +71,7 @@ func (round Round) ReplayAccepted(ctx context.Context, r *protocol.ReplayRecord,
 	if r.Header.Kind == 0 {
 		return VerifiedResult{}, errors.New("unsigned draft result kind")
 	}
-	if err := round.ValidateOpen(r.Open); err != nil {
+	if _, err := round.ValidateOpen(r.Open); err != nil {
 		return VerifiedResult{}, err
 	}
 	auction, err := r.Open.AuctionID()
@@ -204,11 +204,10 @@ func (n Round) PreExecuteNormal(ctx context.Context, o *protocol.Open, index uin
 }
 
 func (n Round) preExecuteNormal(ctx context.Context, o *protocol.Open, index uint64, input *protocol.Input, request state.RequestContext) (*CandidateTransition, error) {
-	h, err := n.CandidateHeader(*o, index)
+	parent, h, err := n.CandidateHeaders(*o, index)
 	if err != nil {
 		return nil, err
 	}
-	parent := n.Chain.CurrentHeader()
 	frozen := n.FrozenExecution()
 	frozen.KeyReveals, frozen.KeyRevealWitnesses = input.KeyReveals, request.KeyRevealWitnesses()
 	native, err := n.beginNormal(&frozen, h, o.Height, index, input.BidGwei, request)
@@ -242,18 +241,19 @@ func (n Round) preExecuteNormal(ctx context.Context, o *protocol.Open, index uin
 	return &CandidateTransition{Native: *native, Execution: c}, nil
 }
 
-// CandidateHeader binds execution to the same parent that authenticated the Open.
-func (n Round) CandidateHeader(o protocol.Open, index uint64) (*types.Header, error) {
-	if err := n.ValidateOpen(o); err != nil {
-		return nil, err
+// CandidateHeaders returns the checked execution parent and its proposed successor.
+func (n Round) CandidateHeaders(o protocol.Open, index uint64) (parent, candidate *types.Header, err error) {
+	parent, err = n.ValidateOpen(o)
+	if err != nil {
+		return nil, nil, err
 	}
 	beneficiary, err := n.Native.SequencerBeneficiary(index, o.OpenTime)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	parent := n.Chain.CurrentHeader()
-	if parent == nil {
-		return nil, errors.New("missing common execution parent")
+	candidate, err = execution.NormalHeader(n.Chain.Config(), parent, protocol.ConsensusHeight(n.Head.H), n.Head.BlockID, o.ExecutionTime, common.Address(beneficiary))
+	if err != nil {
+		return nil, nil, err
 	}
-	return execution.NormalHeader(n.Chain.Config(), parent, protocol.ConsensusHeight(n.Head.H), n.Head.BlockID, o.ExecutionTime, common.Address(beneficiary))
+	return parent, candidate, nil
 }

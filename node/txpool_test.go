@@ -124,7 +124,7 @@ func TestPooledFees(t *testing.T) {
 	if err != nil || len(pending) != len(input.Transactions) {
 		t.Fatalf("pending %d: %v", len(pending), err)
 	}
-	candidateHeader, err := n.round().CandidateHeader(o, 1)
+	_, candidateHeader, err := n.round().CandidateHeaders(o, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
