@@ -151,12 +151,15 @@ struct Model {
     delay: u64,
     timeout: u64,
     da: [u64; 5],
+    execution: [u64; 3],
 }
 impl Model {
-    fn new(m: &Value) -> Self {
+    fn new(m: &Value, profile: &Value) -> Self {
         let e = &m["Economics"];
         let d = &m["DA"];
         Self {
+            execution: ["TargetGasLimit", "MaxTransactions", "MaxCandidateBytes"]
+                .map(|k| profile["ExecutionParameters"][k].as_u64().unwrap()),
             pending: Default::default(),
             activated: Default::default(),
             entities: m["Sequencers"]
@@ -255,6 +258,7 @@ impl Model {
             fields(&[self.slash, self.reward, self.jail, self.delay, self.timeout]),
         );
         tree.put(16, &[], fields(&self.da));
+        tree.put(29, &[], fields(&self.execution));
         for (i, m) in self.entities.iter().enumerate() {
             let key = (i as u64 + 1).to_le_bytes();
             tree.put(
@@ -508,6 +512,14 @@ impl Model {
                     4 if v[0] >= 2 && i64::try_from(v[0]).is_ok() && v[1..] == [0; 4] => {
                         self.timeout = v[0];
                         d.status = 2;
+                    }
+                    5 if v[3..] == [0, 0] && v[..3] != [0; 3] => {
+                        let max = [i64::MAX as u64, 65536, 8388608];
+                        if (0..3).all(|i| v[i] == 0 || (v[i] > self.execution[i] && v[i] <= max[i]))
+                        {
+                            self.execution = std::array::from_fn(|i| self.execution[i].max(v[i]));
+                            d.status = 2
+                        }
                     }
                     _ => {}
                 }
@@ -1144,6 +1156,7 @@ fn request_histories() {
         ("TestFullBlockSystemWork.json.gz", 5),
         ("TestMaximumEvidenceRecord.json.gz", 3),
         ("TestMaximumRecoveryRecords.json.gz", 6),
+        ("TestExecutionGovernance.json.gz", 5),
         ("TestPrincipalMaturityOrder.json.gz", 7),
         ("TestSlashAndRestore.json.gz", 6),
     ];
@@ -1200,7 +1213,8 @@ fn request_histories() {
                 keccak256(&[final_id.as_slice(), &code[stage]].concat()).0
             }
         };
-        let mut model = Model::new(&manifest);
+        let mut model = Model::new(&manifest, &profile);
+        let mut gas_limit = model.execution[0];
         let mut native_parent: Root = bytes(&genesis["ConsensusStateRoot"]).try_into().unwrap();
         assert_eq!(
             native_parent.as_slice(),
@@ -1276,6 +1290,11 @@ fn request_histories() {
             let hdr = bytes(&data["Header"]);
             let header = rlp_list(&hdr);
             assert_eq!(r.open.parent.e, e);
+            assert_eq!(r.open.max_candidate_bytes, model.execution[2]);
+            if r.header.kind == 1 {
+                gas_limit = model.execution[0].min(gas_limit + gas_limit / 1024 - 1)
+            }
+            assert_eq!(decode_exact::<u64>(header[9]).unwrap(), gas_limit);
             if r.header.kind == 1 {
                 assert_eq!(decode_exact::<u64>(header[22]).unwrap(), h);
                 e += 1;
@@ -1305,7 +1324,7 @@ fn request_histories() {
                     m.permitted
                         && !m.exiting
                         && !m.restricted
-                        && (1..=model.max).contains(&bid.amount)
+                        && bid.amount <= model.max
                         && m.active
                             .checked_sub(model.min)
                             .is_some_and(|excess| bid.amount <= excess)
@@ -1394,8 +1413,10 @@ fn request_histories() {
                         r.winner.bid.amount
                     );
                     m.active -= r.winner.bid.amount;
-                    model.claims.entry((1, 0, model.beneficiary)).or_default().0 +=
-                        U256::from(r.winner.bid.amount);
+                    if r.winner.bid.amount != 0 {
+                        model.claims.entry((1, 0, model.beneficiary)).or_default().0 +=
+                            U256::from(r.winner.bid.amount);
+                    }
                     if model.reward > 0 && model.pool >= model.reward {
                         model.pool -= model.reward;
                         model
@@ -2188,7 +2209,9 @@ fn request_histories() {
                     assert_eq!((claim.amount, claim.status), (11, status));
                 }
                 ("TestFullBlockSystemWork.json.gz", 4) => {
-                    let limit = profile["ExecutionGasLimit"].as_u64().unwrap();
+                    let limit = profile["ExecutionParameters"]["TargetGasLimit"]
+                        .as_u64()
+                        .unwrap();
                     assert_eq!(decode_exact::<u64>(header[9]).unwrap(), limit);
                     assert_eq!(decode_exact::<u64>(header[10]).unwrap(), limit);
                     assert_eq!(

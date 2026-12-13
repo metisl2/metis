@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha3"
 	"errors"
 	"io"
 	"slices"
@@ -355,14 +356,17 @@ func TestDedicatedRelays(t *testing.T) {
 			t.Fatal("third endpoint obtained a role slot")
 		}
 	})
-	payload := bytes.Repeat([]byte{23}, 4096)
+	// Keep most of the candidate incompressible so the relay path must
+	// accommodate both the encoded frame and the maximum decoded delivery.
+	delivery := make([]byte, protocol.MaxCandidateDeliveryBytes)
+	copy(delivery, sha3.SumSHAKE256([]byte("delivery"), protocol.MaxCandidateBytes))
 	packet := maximumSelectionPacket()
 	cores[1].ServeSelections(ctx, func(_ context.Context, _ peer.ID, _ protocol.SignedRoute, got *SelectionPacket) (<-chan []byte, error) {
 		if !bytes.Equal(got.Record.Winner.Signature, packet.Record.Winner.Signature) || got.Record.Recovery.RecoveryRound != 1 || !bytes.Equal(got.Plan, packet.Plan) {
 			return nil, errors.New("incomplete selection packet")
 		}
 		ready := make(chan []byte, 1)
-		ready <- payload
+		ready <- delivery
 		return ready, nil
 	})
 	dial := func(t *testing.T, g peer.AddrInfo) {
@@ -382,7 +386,7 @@ func TestDedicatedRelays(t *testing.T) {
 			},
 			RecordExchange: func(*protocol.CircuitWindow, bool) error { return nil },
 		})
-		if err != nil || !bytes.Equal(raw, payload) {
+		if err != nil || !bytes.Equal(raw, delivery) {
 			t.Fatalf("delivery: %v", err)
 		}
 		for _, c := range cores[0].Network().ConnsToPeer(p) {
@@ -417,6 +421,7 @@ func TestDedicatedRelays(t *testing.T) {
 		t.Fatal(err)
 	}
 	dial(t, gs[1])
+	payload := bytes.Repeat([]byte{23}, 4096)
 	auction := common.Hash{3}
 	cores[0].ServeL1Witness(ctx, func(id common.Hash) ([]byte, error) {
 		if id != auction {

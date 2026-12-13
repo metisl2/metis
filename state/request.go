@@ -456,6 +456,24 @@ func (s *BidState) parameters(family uint64, v [5]uint64) bool {
 			return false
 		}
 		s.KeyRevealTimeout = v[0]
+	case 5:
+		next := s.Execution
+		if v[0]|v[1]|v[2] == 0 || v[3]|v[4] != 0 {
+			return false
+		}
+		for i, field := range []*uint64{&next.TargetGasLimit, &next.MaxTransactions, &next.MaxCandidateBytes} {
+			if v[i] == 0 {
+				continue
+			}
+			if v[i] <= *field {
+				return false
+			}
+			*field = v[i]
+		}
+		if next.Validate(s.Execution.TargetGasLimit) != nil {
+			return false
+		}
+		s.Execution = next
 	default:
 		return false
 	}

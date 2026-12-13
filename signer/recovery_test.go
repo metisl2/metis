@@ -40,67 +40,73 @@ type clock uint64
 func (c clock) Now() uint64 { return uint64(c) }
 
 func TestInterruptedBid(t *testing.T) {
-	key, err := crypto.GenerateKey()
-	if err != nil {
-		t.Fatal(err)
+	for _, tc := range []struct {
+		name   string
+		amount uint64
+	}{{"zero", 0}, {"positive", 2}} {
+		t.Run(tc.name, func(t *testing.T) {
+			key, err := crypto.GenerateKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			backend := &interruptedKey{LocalKey: (testkeys.Key{Private: key}).Backend()}
+			dir := t.TempDir()
+			open := func() *signer.Signer {
+				s, err := signer.Open(dir, backend, (testkeys.Key{Private: key}).PublicKey(), l1source.ArchivedFacts{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return s
+			}
+			s := open()
+			o := protocol.Open{ProtocolProfile: testkeys.Profile, Height: 1, Attempt: 1, BidDeadline: 10}
+			b := protocol.Bid{Amount: tc.amount}
+			materials := []byte("original bid input")
+			if _, err := s.SignBid(t.Context(), &o, &b, materials, clock(9)); !errors.Is(err, errLost) {
+				t.Fatal(err)
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			replacement, err := crypto.GenerateKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			other := &interruptedKey{LocalKey: (testkeys.Key{Private: replacement}).Backend()}
+			changed, err := signer.Open(dir, other, (testkeys.Key{Private: replacement}).PublicKey(), l1source.ArchivedFacts{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := changed.SignBid(t.Context(), &o, &b, materials, clock(9)); err == nil || err.Error() != "conflicting durable signing intent" || other.calls != 0 {
+				t.Fatalf("reserved request reissued under a different key: %v", err)
+			}
+			if err := changed.Close(); err != nil {
+				t.Fatal(err)
+			}
+			s = open()
+			defer func() { _ = s.Close() }()
+			conflict := b
+			conflict.SequencerIndex++
+			if _, err := s.SignBid(t.Context(), &o, &conflict, materials, clock(9)); err == nil || err.Error() != "conflicting durable signing intent" {
+				t.Fatalf("conflicting retry: %v", err)
+			}
+			sig, err := s.SignBid(t.Context(), &o, &b, materials, clock(10))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := protocol.VerifySignature(protocol.SignaturePolicyFor(o.ProtocolProfile), protocol.BidSigning, &b, sig, testkeys.Key{Private: key}.PublicKey()); err != nil {
+				t.Fatal(err)
+			}
+			got, err := s.SignBid(t.Context(), &o, &b, []byte("different retransmission materials"), clock(11))
+			if err != nil || !bytes.Equal(got, sig) || backend.calls != 2 {
+				t.Fatalf("saved response differs or backend dispatched again: calls=%d err=%v", backend.calls, err)
+			}
+			_, firstMaterials, err := s.Intent(o.Height, protocol.BidSigning, o.Attempt, b.Amount)
+			if err != nil || string(firstMaterials) != string(materials) {
+				t.Fatalf("retry replaced original recovery materials: %q %v", firstMaterials, err)
+			}
+		})
 	}
-	backend := &interruptedKey{LocalKey: (testkeys.Key{Private: key}).Backend()}
-	dir := t.TempDir()
-	open := func() *signer.Signer {
-		s, err := signer.Open(dir, backend, (testkeys.Key{Private: key}).PublicKey(), l1source.ArchivedFacts{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return s
-	}
-	s := open()
-	o := protocol.Open{ProtocolProfile: testkeys.Profile, Height: 1, Attempt: 1, BidDeadline: 10}
-	b := protocol.Bid{Amount: 2}
-	materials := []byte("original bid input")
-	if _, err := s.SignBid(t.Context(), &o, &b, materials, clock(9)); !errors.Is(err, errLost) {
-		t.Fatal(err)
-	}
-	if err := s.Close(); err != nil {
-		t.Fatal(err)
-	}
-	replacement, err := crypto.GenerateKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	other := &interruptedKey{LocalKey: (testkeys.Key{Private: replacement}).Backend()}
-	changed, err := signer.Open(dir, other, (testkeys.Key{Private: replacement}).PublicKey(), l1source.ArchivedFacts{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := changed.SignBid(t.Context(), &o, &b, materials, clock(9)); err == nil || err.Error() != "conflicting durable signing intent" || other.calls != 0 {
-		t.Fatalf("reserved request reissued under a different key: %v", err)
-	}
-	if err := changed.Close(); err != nil {
-		t.Fatal(err)
-	}
-	s = open()
-	defer func() { _ = s.Close() }()
-	conflict := b
-	conflict.SequencerIndex++
-	if _, err := s.SignBid(t.Context(), &o, &conflict, materials, clock(9)); err == nil || err.Error() != "conflicting durable signing intent" {
-		t.Fatalf("conflicting retry: %v", err)
-	}
-	sig, err := s.SignBid(t.Context(), &o, &b, materials, clock(10))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := protocol.VerifySignature(protocol.SignaturePolicyFor(o.ProtocolProfile), protocol.BidSigning, &b, sig, testkeys.Key{Private: key}.PublicKey()); err != nil {
-		t.Fatal(err)
-	}
-	got, err := s.SignBid(t.Context(), &o, &b, []byte("different retransmission materials"), clock(11))
-	if err != nil || !bytes.Equal(got, sig) || backend.calls != 2 {
-		t.Fatalf("saved response differs or backend dispatched again: calls=%d err=%v", backend.calls, err)
-	}
-	_, firstMaterials, err := s.Intent(o.Height, protocol.BidSigning, o.Attempt, b.Amount)
-	if err != nil || string(firstMaterials) != string(materials) {
-		t.Fatalf("retry replaced original recovery materials: %q %v", firstMaterials, err)
-	}
-
 }
 
 // The operator cannot infer when a remote signing request completed from a late response.
@@ -680,6 +686,14 @@ func TestSafeSignerRejectsUnregisteredPredicate(t *testing.T) {
 	}
 	if body, _, err := s.Intent(r.Open.Height, protocol.ResultSigning); err != nil || body != nil {
 		t.Fatal("unregistered predicate reserved the Result duty", err)
+	}
+	r.Body.Predicate = protocol.InvalidTransactionCountPredicate
+	r.Header.BodyRoot, err = protocol.HashTreeRoot(&r.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sig, err := s.SignResult(t.Context(), r, 0); err == nil || sig != nil {
+		t.Fatal("signed a count fault over malformed SSZ", err)
 	}
 	r.Body.Predicate = protocol.InvalidCandidateSSZPredicate
 	r.Header.BodyRoot, err = protocol.HashTreeRoot(&r.Body)

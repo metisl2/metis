@@ -208,13 +208,13 @@ fn candidate_layout() {
 
 #[test]
 fn candidate_transaction_limit() {
-    for n in [1024u32, 1025] {
+    for n in [65536u32, 65537] {
         let mut raw = hex::decode("010000000000000010000000").unwrap();
         raw.extend((16 + 5 * n).to_le_bytes());
         for i in 0..n {
             raw.extend((4 * n + i).to_le_bytes());
         }
         raw.resize(raw.len() + n as usize, 0);
-        assert_eq!(Input::from_ssz_bytes(&raw).is_ok(), n == 1024);
+        assert_eq!(Input::from_ssz_bytes(&raw).is_ok(), n == 65536);
     }
 }

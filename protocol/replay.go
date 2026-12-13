@@ -14,7 +14,7 @@ type ReplayRecord struct {
 	Open          Open
 	Winner        ReplayBid
 	Selection     Selection
-	OriginalInput []byte `ssz-max:"1048576"`
+	OriginalInput []byte `ssz-max:"8388608"`
 	Body          ResultBody
 	Header        ResultHeader
 }

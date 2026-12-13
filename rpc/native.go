@@ -8,6 +8,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/params"
 
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/genesis"
@@ -318,7 +319,27 @@ func (a *nativeAPI) GetBeneficiaryReward(ctx context.Context, index hexutil.Uint
 	return &BeneficiaryReward{head, (*hexutil.Big)(total), (*hexutil.Big)(reserved), (*hexutil.Big)(new(big.Int).Sub(total, reserved))}, nil
 }
 
+type ExecutionLimits struct {
+	MinGasLimit              hexutil.Uint64 `json:"minGasLimit"`
+	MaxGasLimit              hexutil.Uint64 `json:"maxGasLimit"`
+	GasLimitBoundDivisor     hexutil.Uint64 `json:"gasLimitBoundDivisor"`
+	MinTransactions          hexutil.Uint64 `json:"minTransactions"`
+	MaxEncodedTransactions   hexutil.Uint64 `json:"maxEncodedTransactions"`
+	MinCandidateBytes        hexutil.Uint64 `json:"minCandidateBytes"`
+	MaxEncodedCandidateBytes hexutil.Uint64 `json:"maxEncodedCandidateBytes"`
+	MaxEncodedTxBytes        hexutil.Uint64 `json:"maxEncodedTxBytes"`
+	MaxRlpBlockBytes         hexutil.Uint64 `json:"maxRlpBlockBytes"`
+}
+type ExecutionConfig struct {
+	CurrentGasLimit   hexutil.Uint64  `json:"currentGasLimit"`
+	NextGasLimit      hexutil.Uint64  `json:"nextGasLimit"`
+	TargetGasLimit    hexutil.Uint64  `json:"targetGasLimit"`
+	MaxTransactions   hexutil.Uint64  `json:"maxTransactions"`
+	MaxCandidateBytes hexutil.Uint64  `json:"maxCandidateBytes"`
+	Limits            ExecutionLimits `json:"limits"`
+}
 type NativeConfig struct {
+	Execution                                                     ExecutionConfig `json:"execution"`
 	KeyRevealTimeout                                              hexutil.Uint64
 	Head                                                          protocol.Head
 	ValidatorAlgorithm                                            uint16
@@ -340,7 +361,36 @@ func (a *nativeAPI) GetNativeConfig(height *hexutil.Uint64) (*NativeConfig, erro
 	if err != nil {
 		return nil, err
 	}
-	return &NativeConfig{Head: head, KeyRevealTimeout: hexutil.Uint64(native.KeyRevealTimeout), ValidatorAlgorithm: native.ValidatorKey.Algorithm, ValidatorOperator: key, ValidatorBeneficiary: common.Address(native.Validator),
+	header, err := node.ExecutionChain().InstalledHeader(head.E)
+	if err != nil {
+		return nil, err
+	}
+	if header == nil || header.Hash() != head.ExecutionHash {
+		return nil, execution.HistoryUnavailable("execution header", "E", head.E)
+	}
+	next, err := native.Execution.NextGasLimit(header.GasLimit)
+	if err != nil {
+		return nil, err
+	}
+	policy := ExecutionConfig{
+		CurrentGasLimit:   hexutil.Uint64(header.GasLimit),
+		NextGasLimit:      hexutil.Uint64(next),
+		TargetGasLimit:    hexutil.Uint64(native.Execution.TargetGasLimit),
+		MaxTransactions:   hexutil.Uint64(native.Execution.MaxTransactions),
+		MaxCandidateBytes: hexutil.Uint64(native.Execution.MaxCandidateBytes),
+		Limits: ExecutionLimits{
+			MinGasLimit:              hexutil.Uint64(protocol.MinGasLimit),
+			MaxGasLimit:              hexutil.Uint64(params.MaxGasLimit),
+			GasLimitBoundDivisor:     hexutil.Uint64(params.GasLimitBoundDivisor),
+			MinTransactions:          hexutil.Uint64(protocol.MinTransactions),
+			MaxEncodedTransactions:   hexutil.Uint64(protocol.MaxCandidateTransactions),
+			MinCandidateBytes:        hexutil.Uint64(protocol.MinCandidateBytes),
+			MaxEncodedCandidateBytes: hexutil.Uint64(protocol.MaxCandidateBytes),
+			MaxEncodedTxBytes:        hexutil.Uint64(protocol.MaxEncodedTxBytes),
+			MaxRlpBlockBytes:         hexutil.Uint64(params.MaxBlockSize),
+		},
+	}
+	return &NativeConfig{Execution: policy, Head: head, KeyRevealTimeout: hexutil.Uint64(native.KeyRevealTimeout), ValidatorAlgorithm: native.ValidatorKey.Algorithm, ValidatorOperator: key, ValidatorBeneficiary: common.Address(native.Validator),
 		MemberCount: hexutil.Uint64(len(native.Members)), MinBondGwei: hexutil.Uint64(native.MinBond), MaxBidGwei: hexutil.Uint64(native.MaxBid),
 		FixedRewardGwei: hexutil.Uint64(native.FixedReward), SlashGwei: hexutil.Uint64(native.SlashGwei), JailSeconds: hexutil.Uint64(native.JailSeconds), MaturityDelaySeconds: hexutil.Uint64(native.Delay)}, nil
 }

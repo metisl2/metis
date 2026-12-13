@@ -65,8 +65,8 @@
     "segmentCodecIDs": {"none": 0, "zstd": 1},
     "maxEncodedBytes": 16777216,
     "maxExpandedBytes": 16777216,
-    "maxExpandedSegmentBytes": 4194304,
-    "maxRecordBytes": 2097152,
+    "maxExpandedSegmentBytes": 16777216,
+    "maxRecordBytes": 12582912,
     "maxBlobs": 133
   },
   "proverTask": {
@@ -96,7 +96,7 @@
     "method": "get-replay-records",
     "requestSSZ": ["height:uint64", "parentBlockID:Bytes32", "blockID:Bytes32", "recordHash:Bytes32"],
     "response": "HistoryManifest, kind 3, part 0; retrieve by history-chunk",
-    "maxRecordBytes": 2097152,
+    "maxRecordBytes": 12582912,
     "chunkBytes": 65536
   },
   "signatureSidecar": {

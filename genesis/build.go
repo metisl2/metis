@@ -306,7 +306,20 @@ func (i *Image) BidState() (state.BidState, error) {
 	if common.Hash(tree.Root()) != i.Commitments.ConsensusStateRoot {
 		return state.BidState{}, errors.New("native genesis root mismatch")
 	}
-	s := state.BidState{Tree: *tree, Members: make(map[uint64]state.Member), DA: m.DA, Delay: m.Economics.WithdrawalDelaySeconds, KeyRevealTimeout: m.Economics.KeyRevealTimeout, ValidatorKey: m.Validator.signingKey().Record(protocol.NetworkInstanceID(m.Instance)), MinBond: m.MinBondGwei, MaxBid: m.MaxBidGwei, Validator: state.Address(m.Validator.Beneficiary), FixedReward: m.Economics.FixedRewardGwei, SlashGwei: m.Economics.SlashGwei, JailSeconds: m.Economics.JailSeconds}
+	config := state.NativeConfig{
+		Execution:        development.ExecutionParameters,
+		DA:               m.DA,
+		Delay:            m.Economics.WithdrawalDelaySeconds,
+		KeyRevealTimeout: m.Economics.KeyRevealTimeout,
+		ValidatorKey:     m.Validator.signingKey().Record(protocol.NetworkInstanceID(m.Instance)),
+		MinBond:          m.MinBondGwei,
+		MaxBid:           m.MaxBidGwei,
+		Validator:        state.Address(m.Validator.Beneficiary),
+		FixedReward:      m.Economics.FixedRewardGwei,
+		SlashGwei:        m.Economics.SlashGwei,
+		JailSeconds:      m.Economics.JailSeconds,
+	}
+	s := state.BidState{Tree: *tree, Members: make(map[uint64]state.Member), NativeConfig: config}
 	s.Custody.RewardPoolGwei = m.RewardPoolGwei
 	pending := make(map[uint64]uint64)
 	if m.Migration != nil {
@@ -612,7 +625,7 @@ func (i *Image) installedCustody(cl *pebble.Database) (custody, error) {
 	eligible := false
 	for _, m := range members {
 		total.Add(total, new(big.Int).SetUint64(m.stake.ActiveGwei))
-		if m.identity.Permission && m.stake.EverQualified && m.stake.ActiveGwei > params.MinBondGwei && m.discipline == (discipline{}) {
+		if m.identity.Permission && m.stake.EverQualified && m.stake.ActiveGwei >= params.MinBondGwei && m.discipline == (discipline{}) {
 			eligible = true
 		}
 	}

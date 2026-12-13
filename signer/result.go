@@ -56,6 +56,13 @@ func (s *Signer) prepareResult(slot storage.SigningSlot, header []byte, r *proto
 	if err != nil {
 		return nil, err
 	}
+	statements, err := replay.KeyRevealAuthStatements()
+	if err != nil {
+		return nil, err
+	}
+	if len(statements) != len(r.KeyRevealWitnesses) {
+		return nil, errors.New("candidate witness count differs from result predicate")
+	}
 	if _, input, err := storage.ReceivedDelivery(s.db, height, recovery.RecoveryRound); err != nil {
 		return nil, err
 	} else if input == nil {
@@ -85,13 +92,11 @@ func validateResultBody(r *protocol.Record) error {
 		return err
 	}
 	predicate := r.Body.Predicate
-	registeredFault := predicate == protocol.InvalidCandidateSSZPredicate ||
-		predicate == protocol.InvalidExecutionHashPredicate || predicate == protocol.InvalidKeyRevealPredicate
 	if r.Body.OpenRoot != openRoot || r.Body.SelectionRoot != selection || r.Body.Payload != common.Hash(r.Winner.Bid.Payload) ||
 		h.ExecutionHash != r.Body.ExecutionHash || h.Time <= o.Parent.Time ||
 		h.Kind == uint8(protocol.Normal) && (predicate != 0 || h.Time < o.ExecutionTime) ||
 		h.Kind == uint8(protocol.NoReveal) && predicate != 0 ||
-		h.Kind == uint8(protocol.InvalidPayload) && !registeredFault ||
+		h.Kind == uint8(protocol.InvalidPayload) && !r.Body.InvalidPayloadPredicate() ||
 		h.Kind < uint8(protocol.Normal) || h.Kind > uint8(protocol.InvalidPayload) {
 		return errors.New("result differs from committed auction, kind or time")
 	}

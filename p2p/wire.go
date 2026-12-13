@@ -13,17 +13,17 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"github.com/libp2p/go-libp2p/core/network"
 
+	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
 )
 
 const (
-	controlLimit        = 64 << 10
-	candidateLimit      = 1 << 20
-	historyLimit        = 16 << 20
-	frameHeader         = 10 // SSZ kind:u8, codec:u8, original_length:u32, payload offset:u32
-	requestFrame   byte = 1
-	responseFrame  byte = 2
-	terminalFrame  byte = 3
+	controlLimit       = 64 << 10
+	historyLimit       = 32 << 20
+	frameHeader        = 10 // SSZ kind:u8, codec:u8, original_length:u32, payload offset:u32
+	requestFrame  byte = 1
+	responseFrame byte = 2
+	terminalFrame byte = 3
 )
 
 type method struct {
@@ -48,7 +48,7 @@ var (
 	WitnessPage = method{"witness-page", controlLimit, controlLimit, false, false}
 	Chunk       = method{"history-chunk", controlLimit, chunkBytes, false, true}
 	Publish     = method{"publish", replayPublicationLimit, controlLimit, false, false}
-	Recover     = method{"recover-decision", controlLimit, 2 * candidateLimit, false, true}
+	Recover     = method{"recover-decision", controlLimit, protocol.MaxRecordBytes, false, true}
 )
 
 var SignedReplayManifest = method{"get-signed-replay", controlLimit, controlLimit, false, false}

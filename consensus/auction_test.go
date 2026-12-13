@@ -51,7 +51,7 @@ func TestDirectDecodeOrder(t *testing.T) {
 	if err != nil || len(entries) != 2 || receiptKey(entries[0]) != receiptKey(first) || receiptKey(entries[1]) != receiptKey(second) {
 		t.Fatalf("receipt sequence: %v %v", entries, err)
 	}
-	if winners := freezeBids(entries, func(protocol.SignedBid) bool { return true }); len(winners) != 1 || receiptKey(winners[0]) != receiptKey(first) {
+	if winners := freezeBids(protocol.Open{}, entries, func(protocol.SignedBid) bool { return true }); len(winners) != 1 || receiptKey(winners[0]) != receiptKey(first) {
 		t.Fatal("later equal bid replaced first receipt")
 	}
 }
@@ -251,7 +251,7 @@ func TestBidReceiptOrder(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			laterFinished := make(chan struct{})
-			ordered := freezeBids(tc.entries, func(b protocol.SignedBid) bool {
+			ordered := freezeBids(protocol.Open{}, tc.entries, func(b protocol.SignedBid) bool {
 				// In the first case force the earlier conflicting quote to complete last.
 				if tc.name == "tie after revisions" {
 					switch receiptKey(b) {
@@ -299,7 +299,12 @@ func TestCandidateByteLimit(t *testing.T) {
 	id := common.Hash{1}
 	bid := protocol.Bid{SequencerIndex: 1, Amount: 1, AuctionID: id}
 	for _, size := range []int{protocol.MaxCandidateBytes, protocol.MaxCandidateBytes + 1} {
-		raw, err := protocol.MarshalSSZ(&protocol.Input{BidGwei: 1, Transactions: [][]byte{make([]byte, size-16-4)}})
+		txs := make([][]byte, 8)
+		for i := range txs {
+			txs[i] = make([]byte, protocol.MaxEncodedTxBytes)
+		}
+		txs[0] = txs[0][:protocol.MaxEncodedTxBytes-16-4*len(txs)+size-protocol.MaxCandidateBytes]
+		raw, err := protocol.MarshalSSZ(&protocol.Input{BidGwei: 1, Transactions: txs})
 		if err != nil || len(raw) != size {
 			t.Fatalf("candidate length %d: %v", len(raw), err)
 		}

@@ -127,9 +127,9 @@ func logReplayCapacity(t *testing.T, height uint64, b storage.ReplayBundle) {
 }
 
 func TestReplayBundleCapacity(t *testing.T) {
-	b := storage.ReplayBundle{Record: make([]byte, 2<<20), Witness: make([]byte, storage.WitnessSegmentBytes), Source: make([]byte, 4<<20)}
+	b := storage.ReplayBundle{Record: make([]byte, 12<<20), Witness: make([]byte, storage.WitnessSegmentBytes), Source: make([]byte, 4<<20)}
 	raw, err := protocol.MarshalSSZ(&b)
-	if err != nil || len(raw) != (14<<20)+12 {
+	if err != nil || len(raw) != (24<<20)+12 {
 		t.Fatalf("maximum SSZ bundle: %d %v", len(raw), err)
 	}
 	var decoded storage.ReplayBundle
@@ -139,7 +139,7 @@ func TestReplayBundleCapacity(t *testing.T) {
 
 	signed := storage.SignedReplay{Record: b.Record, Source: b.Source}
 	wire, err := protocol.MarshalSSZ(&signed)
-	if err != nil || len(wire) != (6<<20)+8 {
+	if err != nil || len(wire) != (16<<20)+8 {
 		t.Fatalf("maximum signed replay SSZ: %d %v", len(wire), err)
 	}
 	var signedDecoded storage.SignedReplay

@@ -30,8 +30,8 @@ var TxPool = legacypool.Config{
 	PriceLimit:   1,
 	PriceBump:    10,
 	AccountSlots: 16,
-	GlobalSlots:  5120,
+	GlobalSlots:  16384,
 	AccountQueue: 64,
-	GlobalQueue:  1024,
+	GlobalQueue:  4096,
 	Lifetime:     time.Hour,
 }

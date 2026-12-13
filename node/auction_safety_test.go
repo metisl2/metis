@@ -41,6 +41,13 @@ func TestPreExecuteNormalReusesParent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	round := f.n.round()
+	round.Head.ExecutionRoot[0] ^= 1
+	mismatch := open
+	mismatch.Parent = round.Head
+	if _, err := round.ValidateOpenEnvelope(mismatch); err == nil || err.Error() != "execution parent unavailable" {
+		t.Fatal("accepted a mismatched parent state root", err)
+	}
 	input := protocol.Input{BidGwei: 1}
 	// The old path dereferenced a third read after two successful checks.
 	for _, reads := range []int{2, 1, 0} {

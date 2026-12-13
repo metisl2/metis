@@ -130,7 +130,7 @@ func TestNativeSignaturePolicyVector(t *testing.T) {
 }
 
 func TestReconstructedRecordLimit(t *testing.T) {
-	record := ReplayRecord{OriginalInput: make([]byte, 1<<20)}
+	record := ReplayRecord{OriginalInput: make([]byte, MaxCandidateBytes)}
 	signature := make(NativeSignature, MaxNativeSignatureBytes)
 	sigs := []NativeSignature{signature, signature}
 	keys := make([]SigningKey, BaseReplaySignatureCount)
@@ -145,4 +145,43 @@ func TestReconstructedRecordLimit(t *testing.T) {
 	if _, err := DecodeRecord(make([]byte, MaxRecordBytes+1)); err == nil || err.Error() != "record exceeds development limit" {
 		t.Fatalf("oversized record: %v", err)
 	}
+}
+
+func TestCandidateDeliveryEnvelope(t *testing.T) {
+	d := CandidateDelivery{OriginalInput: make([]byte, MaxCandidateBytes)}
+	for range MaxKeyRevealsPerCandidate {
+		d.KeyRevealWitnesses = append(d.KeyRevealWitnesses, KeyRevealSidecar{PublicKey: make([]byte, MaxKeyPublicBytes), Proof: make([]byte, MaxKeyProofBytes)})
+	}
+	raw, err := MarshalSSZ(&d)
+	if err != nil || len(raw) != MaxCandidateDeliveryBytes {
+		t.Fatal(len(raw), err)
+	}
+	desc := DescribeObject(CandidateObject, NativeSSZ, d.OriginalInput)
+	if _, err := DecodeCandidateDelivery(raw, desc); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeCandidateDelivery(append(raw, 0), desc); err == nil {
+		t.Fatal("accepted oversized delivery")
+	}
+	r := Record{OriginalInput: d.OriginalInput, KeyRevealWitnesses: d.KeyRevealWitnesses, Signature: make(NativeSignature, MaxNativeSignatureBytes)}
+	r.Winner.Signature = r.Signature
+	for range BaseReplaySignatureCount {
+		r.SignerKeys = append(r.SignerKeys, SigningKey{PublicKey: make([]byte, MaxKeyPublicBytes)})
+	}
+	signed, err := MarshalSSZ(&r)
+	if err != nil || len(signed) > MaxRecordBytes {
+		t.Fatal(len(signed), err)
+	}
+	if _, err := DecodeRecord(signed); err != nil {
+		t.Fatal(err)
+	}
+	replay, err := r.ReplayInputs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	unsigned, err := MarshalSSZ(&replay)
+	if err != nil || len(unsigned) > MaxRecordBytes {
+		t.Fatal(len(unsigned), err)
+	}
+	t.Logf("delivery %d signed %d replay %d", len(raw), len(signed), len(unsigned))
 }

@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -438,6 +439,9 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 	}
 	if err = n.publish(next, plan, &replay, r); err != nil {
 		return err
+	}
+	if metrics := telemetry.From(ctx); metrics != nil && r.Header.Kind == uint8(protocol.Normal) {
+		metrics.BidSpent.WithLabelValues(strconv.FormatUint(r.Winner.Bid.SequencerIndex, 10)).Add(float64(r.Winner.Bid.Amount))
 	}
 	telemetry.From(ctx).InstalledHead(ctx, &r.Header, next.head.E, n.source.parentRoot != previousPublication)
 	return nil

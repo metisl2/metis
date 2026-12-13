@@ -16,20 +16,22 @@ import (
 	"github.com/metisl2/metis/storage"
 )
 
-func TestSegmentedReplayTransport(t *testing.T) {
-	newPeer := func() *Host {
-		key, _, err := lpcrypto.GenerateEd25519Key(rand.Reader)
-		if err != nil {
-			t.Fatal(err)
-		}
-		h, err := NewPublic(key, consensus.RouteAuthority{}, ma.StringCast("/ip4/127.0.0.1/udp/0/quic-v1"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = h.Close() })
-		return h
+func newTransportPeer(t *testing.T) *Host {
+	t.Helper()
+	key, _, err := lpcrypto.GenerateEd25519Key(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
 	}
-	server, client := newPeer(), newPeer()
+	h, err := NewPublic(key, consensus.RouteAuthority{}, ma.StringCast("/ip4/127.0.0.1/udp/0/quic-v1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	return h
+}
+
+func TestSegmentedReplayTransport(t *testing.T) {
+	server, client := newTransportPeer(t), newTransportPeer(t)
 	b := storage.ReplayBundle{Record: []byte("signed record"), Source: []byte("source"), Witness: make([]byte, storage.WitnessSegmentBytes+chunkBytes+19)}
 	for i := range b.Witness {
 		b.Witness[i] = byte(i % 251)
@@ -68,7 +70,7 @@ func TestSegmentedReplayTransport(t *testing.T) {
 		t.Fatalf("bad chunk: %v", err)
 	}
 	// Fresh client recreates the transfer state from its durable prefix.
-	restarted := newPeer()
+	restarted := newTransportPeer(t)
 	restarted.ConfigureWitnessStore(dir, uint64(len(b.Witness)))
 	connect(restarted)
 	got, err := restarted.FetchBundle(t.Context(), server.ID(), 1)
@@ -80,7 +82,7 @@ func TestSegmentedReplayTransport(t *testing.T) {
 	if _, err := restarted.FetchBundle(t.Context(), server.ID(), 1); !errors.Is(err, ErrInvalidBundle) {
 		t.Fatalf("expected a staged prefix from the first Archive: %v", err)
 	}
-	second := newPeer()
+	second := newTransportPeer(t)
 	secondArchive := second.ServeHistory(func(uint64) (storage.ReplayBundle, error) { return b, nil })
 	second.Handle(Chunk, func(p peer.ID, raw []byte) ([]byte, error) {
 		var q ChunkRequest
@@ -99,7 +101,7 @@ func TestSegmentedReplayTransport(t *testing.T) {
 		t.Fatal("independent Archive verification reused another Archive's staged bytes")
 	}
 
-	gateway := newPeer()
+	gateway := newTransportPeer(t)
 	for _, source := range []*Host{server, second} {
 		if err := gateway.Connect(t.Context(), peer.AddrInfo{ID: source.ID(), Addrs: source.Addrs()}); err != nil {
 			t.Fatal(err)

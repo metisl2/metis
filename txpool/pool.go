@@ -2,11 +2,14 @@ package txpool
 
 import (
 	"bytes"
+	"container/heap"
 	"context"
 	"errors"
+	"log/slog"
 	"math/big"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/lru"
@@ -17,27 +20,30 @@ import (
 	"github.com/ethereum/go-ethereum/core/txpool/legacypool"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/holiman/uint256"
 
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/internal/gethconfig"
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/state"
 )
 
 // Pool serializes admission and refresh against the installed view.
 type Pool struct {
-	sourceMu    sync.Mutex
-	sources     *lru.Cache[common.Hash, poolSource]
-	mu          sync.Mutex
-	current     func() View
-	pool        *legacypool.LegacyPool
-	parent      protocol.Head
-	header      *types.Header
-	price       *uint64
-	index       uint64
-	Telemetry   *telemetry.Node
-	OnAdmission func(common.Hash)
+	sourceMu                 sync.Mutex
+	sources                  *lru.Cache[common.Hash, poolSource]
+	mu                       sync.Mutex
+	current                  func() View
+	pool                     *legacypool.LegacyPool
+	parent                   protocol.Head
+	header                   *types.Header
+	price                    *uint64
+	index                    uint64
+	globalSlots, globalQueue uint64
+	Telemetry                *telemetry.Node
+	OnAdmission              func(common.Hash)
 }
 
 func (p *Pool) CanEstimateFees() bool { return p.index != 0 }
@@ -45,6 +51,7 @@ func (p *Pool) CanEstimateFees() bool { return p.index != 0 }
 // View supplies execution and fee inputs from a single installed parent.
 type View interface {
 	Head() protocol.Head
+	ExecutionParameters() protocol.ExecutionParameters
 	ExecutionChain() execution.Chain
 	OpenExecutionPublication(*types.Header) (*protocol.SourcePublication, []byte, error)
 	ParentProjection(*types.Header, common.Hash, []byte) ([]byte, error)
@@ -80,7 +87,28 @@ type poolSource struct {
 }
 
 func New[V View](current func() V, index uint64) (*Pool, error) {
+	return NewConfigured(current, index, Limits{})
+}
+
+type Limits struct{ AccountSlots, AccountQueue, GlobalSlots, GlobalQueue, PriceBump uint64 }
+
+func NewConfigured[V View](current func() V, index uint64, limits Limits) (*Pool, error) {
 	cfg := gethconfig.TxPool
+	if limits.AccountSlots != 0 {
+		cfg.AccountSlots = limits.AccountSlots
+	}
+	if limits.AccountQueue != 0 {
+		cfg.AccountQueue = limits.AccountQueue
+	}
+	if limits.GlobalSlots != 0 {
+		cfg.GlobalSlots = limits.GlobalSlots
+	}
+	if limits.GlobalQueue != 0 {
+		cfg.GlobalQueue = limits.GlobalQueue
+	}
+	if limits.PriceBump != 0 {
+		cfg.PriceBump = limits.PriceBump
+	}
 	view := current()
 	read := func() View { return current() }
 	pool := legacypool.New(cfg, poolChain{read})
@@ -89,7 +117,7 @@ func New[V View](current func() V, index uint64) (*Pool, error) {
 		return nil, err
 	}
 	return &Pool{
-		current: read, pool: pool, parent: view.Head(), header: header, index: index,
+		globalSlots: cfg.GlobalSlots, globalQueue: cfg.GlobalQueue, current: read, pool: pool, parent: view.Head(), header: header, index: index,
 		sources: lru.NewCache[common.Hash, poolSource](poolSourceCacheSize),
 	}, nil
 }
@@ -204,6 +232,13 @@ func (p *Pool) Admit(tx *types.Transaction) (common.Hash, error) {
 func (p *Pool) admit(tx *types.Transaction) (common.Hash, error) {
 	view := p.current()
 	p.refresh(view)
+	limit, err := view.ExecutionParameters().AdmissionLimit(p.header.GasLimit)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	if tx.Gas() > limit {
+		return common.Hash{}, core.ErrGasLimitReached
+	}
 	if err := p.pool.ValidateTxBasics(tx); err != nil {
 		return common.Hash{}, err
 	}
@@ -260,44 +295,109 @@ func (p *Pool) Select(parent protocol.Head, header *types.Header, maxBytes uint6
 	if err != nil {
 		return nil, err
 	}
-	return p.pending(maxBytes, db, header, price)
+	policy := view.ExecutionParameters()
+	return p.pending(min(maxBytes, policy.MaxCandidateBytes), policy.MaxTransactions, db, header, price)
 }
-func (p *Pool) pending(maxBytes uint64, db *elstate.StateDB, h *types.Header, price uint64) ([][]byte, error) {
-	pending, _ := p.pool.Pending(txpool.PendingFilter{MinTip: common.U2560, BaseFee: uint256.MustFromBig(h.BaseFee)})
-	addrs := make([]common.Address, 0, len(pending))
-	for a := range pending {
-		addrs = append(addrs, a)
+
+type accountHead struct {
+	tx      *types.Transaction
+	tip     *big.Int
+	balance *big.Int
+	rest    []*txpool.LazyTransaction
+}
+type accountHeap []*accountHead
+
+func (q accountHeap) Len() int { return len(q) }
+func (q accountHeap) Less(i, j int) bool {
+	a, b := q[i], q[j]
+	if cmp := a.tip.Cmp(b.tip); cmp != 0 {
+		return cmp > 0
 	}
-	slices.SortFunc(addrs, func(a, b common.Address) int { return bytes.Compare(a[:], b[:]) })
-	var out [][]byte
-	fixedBytes, err := protocol.SizeSSZ(&protocol.Input{})
+	if a.tx.Size() != b.tx.Size() {
+		return a.tx.Size() < b.tx.Size()
+	}
+	return a.tx.Hash().Cmp(b.tx.Hash()) < 0
+}
+func (q accountHeap) Swap(i, j int) { q[i], q[j] = q[j], q[i] }
+func (q *accountHeap) Push(v any)   { *q = append(*q, v.(*accountHead)) }
+func (q *accountHeap) Pop() any {
+	i := len(*q) - 1
+	item := (*q)[i]
+	(*q)[i] = nil
+	*q = (*q)[:i]
+	return item
+}
+
+func (p *Pool) pending(maxBytes, maxCount uint64, db *elstate.StateDB, h *types.Header, price uint64) ([][]byte, error) {
+	pending, _ := p.pool.Pending(txpool.PendingFilter{MinTip: common.U2560, BaseFee: uint256.MustFromBig(h.BaseFee)})
+	q := make(accountHeap, 0, len(pending))
+	advance := func(a *accountHead) {
+		if len(a.rest) == 0 {
+			return
+		}
+		a.tx, a.rest = a.rest[0].Resolve(), a.rest[1:]
+		if a.tx == nil {
+			return
+		}
+		tip, err := a.tx.EffectiveGasTip(h.BaseFee)
+		if err != nil {
+			return
+		}
+		a.tip = tip
+		heap.Push(&q, a)
+	}
+	for addr, list := range pending {
+		advance(&accountHead{balance: db.GetBalance(addr).ToBig(), rest: list})
+	}
+	fixed, err := protocol.SizeSSZ(&protocol.Input{})
 	if err != nil {
 		return nil, err
 	}
-	usedBytes := uint64(fixedBytes) // #nosec G115 -- SizeSSZ succeeded
+	used := uint64(fixed) // #nosec G115 -- SizeSSZ returned a nonnegative byte count.
 	gasLeft := h.GasLimit
-	for _, from := range addrs {
-		balance := db.GetBalance(from).ToBig()
-		for _, entry := range pending[from] {
-			tx := entry.Resolve()
-			if tx == nil {
-				break
+	// Reserve a full Amsterdam header, empty ommers and maximum withdrawal list.
+	header := types.CopyHeader(h)
+	header.GasUsed = h.GasLimit
+	header.WithdrawalsHash, header.RequestsHash, header.BlockAccessListHash = new(common.Hash), new(common.Hash), new(common.Hash)
+	encoded, err := rlp.EncodeToBytes(header)
+	if err != nil {
+		return nil, err
+	}
+	const withdrawalBytes = 3*9 + common.AddressLength + 1 // three uint64s and an address
+	overhead := uint64(len(encoded)) + 1 + rlp.ListSize(state.PaymentLimit*rlp.ListSize(withdrawalBytes))
+	var txBytes uint64
+	var out [][]byte
+	for q.Len() > 0 && uint64(len(out)) < maxCount {
+		a := heap.Pop(&q).(*accountHead)
+		tx := a.tx
+		size := tx.Size()
+		extent := size
+		if tx.Type() != types.LegacyTxType {
+			extent = rlp.ListSize(size)
+		}
+		if size > protocol.MaxEncodedTxBytes || gasLeft < tx.Gas() || used+size+4 > maxBytes || rlp.ListSize(overhead+rlp.ListSize(txBytes+extent)) > params.MaxBlockSize {
+			continue
+		}
+		if err := reserveTxBudget(tx, a.balance, price); err != nil {
+			if errors.Is(err, core.ErrInsufficientFunds) {
+				continue
 			}
-			err := reserveTxBudget(tx, balance, price)
-			if err != nil && !errors.Is(err, core.ErrInsufficientFunds) {
-				return nil, err
-			}
-			size := tx.Size() + 4 // SSZ variable-element offset
-			if err != nil || gasLeft < tx.Gas() || usedBytes+size > maxBytes || len(out) >= protocol.MaxCandidateTransactions {
-				break
-			}
-			raw, err := tx.MarshalBinary()
-			if err != nil {
-				return nil, err
-			}
-			gasLeft -= tx.Gas()
-			usedBytes += size
-			out = append(out, raw)
+			return nil, err
+		}
+		raw, err := tx.MarshalBinary()
+		if err != nil {
+			return nil, err
+		}
+		gasLeft -= tx.Gas()
+		txBytes += extent
+		used += size + 4
+		out = append(out, raw)
+		advance(a)
+	}
+	if p.Telemetry != nil && len(pending) > 0 && q.Len() == 0 && uint64(len(out)) < maxCount && gasLeft >= params.TxGas {
+		count, _ := p.pool.Stats()
+		if len(out) < count {
+			p.Telemetry.Logger.Warn("selectable transactions exhausted", "gas_left", gasLeft, "selected", len(out), "pending", count)
 		}
 	}
 	return out, db.Error()
@@ -320,9 +420,13 @@ func (p *Pool) PendingAccount(addr common.Address) (uint64, types.Transactions, 
 	if err != nil {
 		return 0, nil, nil, err
 	}
+	next, err := n.ExecutionParameters().NextGasLimit(p.header.GasLimit)
+	if err != nil {
+		return 0, nil, nil, err
+	}
 	count := 0
 	for _, tx := range ready {
-		if tx.GasFeeCapIntCmp(baseFee) < 0 {
+		if tx.Gas() > min(next, params.MaxTxTotalGas) || tx.GasFeeCapIntCmp(baseFee) < 0 {
 			break
 		}
 		err := reserveTxBudget(tx, balance, price)
@@ -372,7 +476,7 @@ func (p *Pool) Estimate(ctx context.Context, from common.Address, raw []byte, no
 	if err != nil {
 		return protocol.Open{}, nil, err
 	}
-	header, err := execution.NormalHeader(view.ExecutionChain().Config(), parent, protocol.ConsensusHeight(o.Parent.H), o.Parent.BlockID, o.ExecutionTime, beneficiary)
+	header, err := execution.NormalHeader(view.ExecutionChain().Config(), parent, protocol.ConsensusHeight(o.Parent.H), o.Parent.BlockID, o.ExecutionTime, beneficiary, view.ExecutionParameters())
 	if err != nil {
 		return protocol.Open{}, nil, err
 	}
@@ -429,3 +533,50 @@ func (p *Pool) Inventory(after common.Hash, limit int) []*types.Transaction {
 }
 
 func (p *Pool) Stats() (int, int) { return p.pool.Stats() }
+
+// MonitorCapacity samples the local pool independently of signing and validation.
+func (p *Pool) MonitorCapacity(ctx context.Context) {
+	const slotBytes = 32 << 10 // geth legacypool.txSlotSize
+	const sampleInterval = 15 * time.Second
+	tick := time.NewTicker(sampleInterval)
+	defer tick.Stop()
+	var previous protocol.ExecutionParameters
+	saturated := false
+	for {
+		policy := p.current().ExecutionParameters()
+		pending, queued := p.pool.Content()
+		var executable, waiting, occupied, pendingSlots, largest uint64
+		for _, list := range pending {
+			largest = max(largest, uint64(len(list)))
+			executable += uint64(len(list))
+			for _, tx := range list {
+				pendingSlots += (tx.Size() + slotBytes - 1) / slotBytes
+			}
+		}
+		occupied = pendingSlots
+		for _, list := range queued {
+			waiting += uint64(len(list))
+			for _, tx := range list {
+				occupied += (tx.Size() + slotBytes - 1) / slotBytes
+			}
+		}
+		full := occupied >= p.globalSlots+p.globalQueue || pendingSlots >= p.globalSlots
+		// Project the observed slot cost per transaction, with one slot as the lower bound.
+		insufficient := p.globalSlots < policy.MaxTransactions || (executable > 0 && float64(p.globalSlots)/float64(policy.MaxTransactions) < float64(pendingSlots)/float64(executable))
+		concentrated := executable >= policy.MaxTransactions && largest > executable/2
+		level := slog.LevelDebug
+		if policy != previous {
+			level = slog.LevelInfo
+		}
+		if insufficient || concentrated || (full && saturated) {
+			level = slog.LevelWarn
+		}
+		telemetry.Log(ctx, level, "transaction pool capacity", "slots", occupied, "pending_slots", pendingSlots, "pending", executable, "queued", waiting, "max_transactions", policy.MaxTransactions, "global_slots", p.globalSlots, "global_queue", p.globalQueue, "insufficient", insufficient, "saturated", full && saturated, "concentrated", concentrated)
+		previous, saturated = policy, full
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}

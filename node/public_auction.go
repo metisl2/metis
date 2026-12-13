@@ -107,7 +107,7 @@ func (n *Node) observeInstalledNotice(a *protocol.PublicAuction, verifyRoute fun
 	}
 	if a.Open != r.Open {
 		parent := n.GetHeader(r.Open.Parent.ExecutionHash, r.Open.Parent.E)
-		open, err := consensus.Open(r.Open.Parent, ref, n.image, parent, a.Open.PublicationPlan, a.Open.OpenTime, a.Open.Attempt)
+		open, err := consensus.Open(r.Open.Parent, ref, n.image, parent, a.Open.PublicationPlan, a.Open.OpenTime, a.Open.Attempt, r.Open.MaxCandidateBytes)
 		if err != nil {
 			return err
 		}
@@ -157,7 +157,7 @@ func (n *Node) observeInstalledNotice(a *protocol.PublicAuction, verifyRoute fun
 	}
 	evidence, err := protocol.MarshalSSZ(&struct {
 		Authorization protocol.DeliveryAuthorization
-		Result        []byte `ssz-max:"2097152"`
+		Result        []byte `ssz-max:"12582912"`
 	}{publicNoticeAuthorization(a), result})
 	if err != nil {
 		return err

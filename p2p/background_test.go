@@ -11,8 +11,11 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	ma "github.com/multiformats/go-multiaddr"
 
+	"github.com/ethereum/go-ethereum/common"
+
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/storage"
 )
 
 func TestBackgroundAdmission(t *testing.T) {
@@ -140,5 +143,38 @@ func TestHistoryAssemblyBudget(t *testing.T) {
 	raw, err := client.FetchHistory(t.Context(), server.ID(), 2)
 	if err != nil || string(raw) != "recovered" || client.BackgroundUsage().ObjectBytes != 0 {
 		t.Fatal("assembly capacity not restored", err)
+	}
+}
+
+func TestHistoryWireLimits(t *testing.T) {
+	var h Host
+	bundle := storage.ReplayBundle{Record: make([]byte, protocol.MaxRecordBytes), Witness: make([]byte, storage.WitnessSegmentBytes), Source: make([]byte, storage.ReplaySourceLimit)}
+	raw, err := protocol.MarshalSSZ(&bundle)
+	if err != nil || len(raw) != 24<<20+12 {
+		t.Fatal(len(raw), err)
+	}
+	obj, err := h.HistoryObject(raw)
+	if err != nil || len(obj.Manifest.Chunks) != 385 || obj.Manifest.validate(replayBundleType) != nil {
+		t.Fatal("inline replay bundle", err)
+	}
+	signed := storage.SignedReplay{Record: bundle.Record, Source: bundle.Source}
+	data, err := protocol.MarshalSSZ(&signed)
+	if err != nil || len(data) != 16<<20+8 {
+		t.Fatal(len(data), err)
+	}
+	if _, err := h.historyObject(append(data, 0), signedReplayType); err == nil {
+		t.Fatal("signed replay over limit")
+	}
+	m := HistoryManifest{Content: ContentRef{Kind: replayBundleType, Version: bundleSSZ, Length: 32 << 20}, Chunks: make([]common.Hash, 512)}
+	if _, err := protocol.MarshalSSZ(&m); err != nil || m.validate(replayBundleType) != nil {
+		t.Fatal("512 chunks", err)
+	}
+	m.Content.Length++
+	if m.validate(replayBundleType) == nil {
+		t.Fatal("excess byte with missing chunk")
+	}
+	m.Chunks = append(m.Chunks, common.Hash{})
+	if _, err := protocol.MarshalSSZ(&m); err == nil || m.validate(replayBundleType) == nil {
+		t.Fatal("513 chunks")
 	}
 }

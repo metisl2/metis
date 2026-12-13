@@ -512,6 +512,23 @@ struct TransactionMeter {
     cumulative_gas_used: u64,
 }
 
+impl TransactionMeter {
+    fn check_reservation(&self, block_limit: u64, gas_limit: u64) -> Result<()> {
+        // Amsterdam caps total gas separately from the EIP-7825 execution budget.
+        ensure!(
+            u32::try_from(gas_limit).is_ok(),
+            "transaction total gas limit exceeded"
+        );
+        let execution = gas_limit.min(revm::primitives::eip7825::TX_GAS_LIMIT_CAP);
+        ensure!(
+            execution <= block_limit - self.execution_gas
+                && gas_limit <= block_limit - self.state_gas,
+            "block gas limit reached"
+        );
+        Ok(())
+    }
+}
+
 fn execute_transaction(
     p: &BlockEnvironment,
     spec_id: SpecId,
@@ -523,14 +540,7 @@ fn execute_transaction(
     let sender = SignerRecoverable::recover_signer(&envelope)?;
     let tx = &envelope;
     let tx_type = tx.ty();
-    let execution_reservation = tx
-        .gas_limit()
-        .min(revm::primitives::eip7825::TX_GAS_LIMIT_CAP);
-    ensure!(
-        execution_reservation <= p.gas_limit - meter.execution_gas
-            && tx.gas_limit() <= p.gas_limit - meter.state_gas,
-        "block gas limit reached"
-    );
+    meter.check_reservation(p.gas_limit, tx.gas_limit())?;
     let tx_hash = keccak256(transaction);
     let da = U256::from(metis_da_fees::meter_envelope(&envelope)?) * U256::from(p.da_price);
     db.adjust_balance(sender, da, false)?;
@@ -958,6 +968,34 @@ mod tests {
         receipt.encode(&mut encoded);
         assert_eq!(encoded.as_slice(), audit.receipt.as_ref());
         assert_eq!(got.results[0].receipt.receipt_hash, keccak256(encoded));
+        Ok(())
+    }
+
+    #[test]
+    fn amsterdam_transaction_limits_above_four_billion_block_gas() -> Result<()> {
+        let block_limit = 5_000_000_000;
+        let mut meter = TransactionMeter {
+            execution_gas: block_limit - 16_777_216,
+            ..Default::default()
+        };
+        meter.check_reservation(block_limit, 4_294_967_295)?;
+        let err = meter
+            .check_reservation(block_limit, 4_294_967_296)
+            .unwrap_err();
+        assert_eq!(err.to_string(), "transaction total gas limit exceeded");
+        meter.execution_gas += 1;
+        let err = meter
+            .check_reservation(block_limit, 4_294_967_295)
+            .unwrap_err();
+        assert_eq!(err.to_string(), "block gas limit reached");
+        meter.execution_gas = 0;
+        meter.state_gas = block_limit - 4_294_967_295;
+        meter.check_reservation(block_limit, 4_294_967_295)?;
+        meter.state_gas += 1;
+        let err = meter
+            .check_reservation(block_limit, 4_294_967_295)
+            .unwrap_err();
+        assert_eq!(err.to_string(), "block gas limit reached");
         Ok(())
     }
 

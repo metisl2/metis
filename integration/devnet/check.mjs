@@ -1,7 +1,15 @@
 // Reproduce the five-process core devnet acceptance from an empty network root.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -26,6 +34,12 @@ async function run(root, port) {
 
   prepareFixture(root, port);
   assert.throws(() => prepareFixture(root, port, true), /devnet mode differs/);
+  // A uses adaptive pricing. B bids zero for empty blocks and 2 Gwei for the
+  // private transaction below. Both must agree on the signed settlement.
+  const configPath = join(root, "sequencer-b", "network.json");
+  const config = JSON.parse(readFileSync(configPath, "utf8"));
+  config.sequencer = { bid: { mode: "fixed", fixed: { empty_gwei: 0, funded_gwei: 2 } } };
+  writeFileSync(configPath, JSON.stringify(config));
   const archive = join(root, "export");
   const failures = [];
   let height, receipt;
@@ -89,10 +103,14 @@ async function run(root, port) {
       "0x6813Eb9362372EEF6200f3b1dbC3f819671cBA69",
       raw,
     );
+    const active = async () =>
+      BigInt((await rpc("sequencer-b", "metis_getSequencer", "0x2")).activeGwei);
+    const before = await active();
     const tx = await rpc("sequencer-b", "eth_sendRawTransaction", raw);
     const readReceipt = (name) => rpc(name, "eth_getTransactionReceipt", tx);
     receipt = await waitFor(() => readReceipt("sequencer-b"), "committed receipt");
     assert.equal(receipt.status, "0x1");
+    assert.equal(before - (await active()), 2n, "fixed bid settles exactly once");
     assert.equal(BigInt(receipt.daGasUsed), 128n);
     assert.equal(receipt.daFee, estimate.daFee);
     assert.equal(

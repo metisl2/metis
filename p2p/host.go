@@ -23,6 +23,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	libprotocol "github.com/libp2p/go-libp2p/core/protocol"
+	rcmgr "github.com/libp2p/go-libp2p/p2p/host/resource-manager"
 	"github.com/libp2p/go-libp2p/p2p/muxer/yamux"
 	"github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/client"
 	"github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/relay"
@@ -163,14 +164,31 @@ func NewHost(key crypto.PrivKey, authority consensus.RouteAuthority, listen, tcp
 			return publicAddresses(local, announced)
 		}))
 	}
-	var err error
+	// A compressed Recover response can reserve nearly 24 MiB for wire and
+	// decoded data. High-priority reservations use at most 80% of each scope.
+	const streamMemory = 32 << 20
+	limits := rcmgr.DefaultLimits
+	libp2p.SetDefaultServiceLimits(&limits)
+	limits.StreamBaseLimit.Memory = streamMemory
+	perPeer := limits.ProtocolPeerBaseLimit
+	perPeer.Memory = streamMemory
+	for _, m := range []method{Recover, Publish, deliveryStream} {
+		limits.AddProtocolPeerLimit(h.IDFor(m), perPeer, limits.ProtocolPeerLimitIncrease)
+	}
+	manager, err := rcmgr.NewResourceManager(rcmgr.NewFixedLimiter(limits.AutoScale()))
+	if err != nil {
+		return nil, err
+	}
+	opts = append(opts, libp2p.ResourceManager(manager))
 	h.Host, err = libp2p.New(opts...)
 	if err != nil {
 		return nil, err
 	}
 	if gateway {
 		res := relay.DefaultResources()
-		res.Limit.Data = 2 * historyLimit
+		// The relay quota covers cumulative circuit traffic across streams.
+		const circuitDataBytes = 64 << 20
+		res.Limit.Data = circuitDataBytes
 		res.MaxReservationsPerIP = maxRegisteredRoutes // development roles share loopback
 		h.relay, err = relay.New(h.Host, relay.WithACL(h), relay.WithResources(res))
 		if err != nil {

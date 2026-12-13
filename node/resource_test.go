@@ -164,7 +164,7 @@ func testOriginRingCandidate(t *testing.T, f *requestHistory, combined bool) {
 	n := f.n
 	img := n.image
 	parent := n.CurrentHeader()
-	h, err := execution.NormalHeader(n.config, parent, protocol.ConsensusHeight(n.head.H), n.head.BlockID, parent.Time+1, common.Address(n.native.Members[1].Beneficiary))
+	h, err := execution.NormalHeader(n.config, parent, protocol.ConsensusHeight(n.head.H), n.head.BlockID, parent.Time+1, common.Address(n.native.Members[1].Beneficiary), n.native.Execution)
 	if err != nil {
 		t.Fatal(err)
 	}

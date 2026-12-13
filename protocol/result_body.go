@@ -19,6 +19,14 @@ type ResultBody struct {
 	Evidence                                        DecisionEvidence
 }
 
+func (b *ResultBody) InvalidPayloadPredicate() bool {
+	switch b.Predicate {
+	case InvalidCandidateSSZPredicate, InvalidExecutionHashPredicate, InvalidKeyRevealPredicate, InvalidTransactionCountPredicate, InvalidExecutionBlockSizePredicate:
+		return true
+	}
+	return false
+}
+
 func (b *ResultBody) KeyRevealFault() (*KeyRevealFaultLocator, error) {
 	switch data := b.Evidence.Data.(type) {
 	case KeyRevealFaultLocator:

@@ -120,6 +120,9 @@ func (s *Snapshot) VerifyOutbox(domain common.Hash, expected protocol.OutboxChec
 	if len(s.Headers) == 0 || s.Headers[0] == nil || s.Headers[0].RequestsHash == nil || *s.Headers[0].RequestsHash != types.CalcRequestsHash(s.OutboxRequests) {
 		return errors.New("snapshot execution requests mismatch")
 	}
+	if err := s.Config.Execution.Validate(s.Headers[0].GasLimit); err != nil {
+		return err
+	}
 	box, err := protocol.OutboxFromRequests(s.OutboxRequests, domain)
 	if err != nil {
 		return err

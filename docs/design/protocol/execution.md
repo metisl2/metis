@@ -10,6 +10,12 @@ Implementation entries: [execution/candidate.go](../../../execution/candidate.go
 
 ### 3.1 Two Synchronization State Transitions in NORMAL
 
+#### Execution resource limits
+
+Authenticate the parent execution header by hash and its state root against the same common head as the native configuration. Let G be that header's GasLimit and T the parent target. Reject unless `30_000_000 <= G <= T <= 2^63-1` and the [other limits](governance.md#execution-parameter-updates) are valid. The unique next NORMAL uses `G + min(T - G, floor(G / 1024) - 1)`. Base Fee derives from the unmodified parent. A CL-only decision keeps the last execution header. The current NORMAL always uses the prior policy, even if it accepts a new target.
+
+The candidate SSZ includes its 16 fixed bytes, four bytes per transaction offset, raw envelopes and 74 bytes per reveal commitment. Static limits are 65,536 transactions, 1 MiB per transaction, 16 commitments and 8 MiB overall. The parent may impose lower count and byte limits. Independently cap the assembled block at 8 MiB of canonical RLP, including the Header, transaction list, empty ommers and withdrawals. Legacy transactions are lists and typed envelopes are RLP strings. BAL, receipts, requests and sidecars are separate. Validate BAL and both Amsterdam gas dimensions using the derived limit. Reject transactions declaring more than 4,294,967,295 total gas. Before each transaction, the remaining execution budget must cover the lesser of its declared gas and 16,777,216, and the remaining state budget must cover its full declared gas. Reserving the sum of all declared gas during candidate selection is a local policy.
+
 On Metis, `block.prevrandao` is always zero. It provides no entropy. Hashing this constant cannot add entropy. Do not use it for randomness or Merge detection. Check any nonzero branch when porting contracts. Keep post-Merge rules active, with zero difficulty and an explicit zero randomness word. Ethereum L1 headers retain their authenticated values.
 
 Use the parent member’s RewardBeneficiary for COINBASE, address warming, priority fees and settled Reveal Tips. The Owner may change this address through ConfigurePayout. Selection and recovery use the authenticated parent of the original Open. A consensus-only outcome leaves the last execution header intact.
@@ -41,7 +47,7 @@ transition = PreExecuteNormal(parentCL, parentEL, open, candidateInput)
 RequireBidSigningGates(open, candidateInput, transition)
 bid = SignBid(open, candidateInput, transition.ExecutionResult)
 // Validator: close all timely complete admission tasks, keep one highest valid
-// bid per SequencerIndex, then sort by (-bidAmountGwei, SequencerIndex), §2.2.
+// bid per SequencerIndex, then sort by (-bidAmountGwei, tieScore, SequencerIndex), §2.2.
 if no valid bid: CloseAttemptSafelyAndRetrySameHeight(); return
 selection = Select(open, frozenBidSet)  // durable intent, valid deadline, unique responsibility
 deliveryAuthorization = OriginalWindowUnderAuthenticatedSourceProfile(selection)
@@ -170,7 +176,7 @@ The current Profile sets Q = 1,000,000. `blobWeight/Q` and `executionWeight/Q` e
 
 #### 3.9.3 Native configuration acceptance, next H activation, and height freezing
 
-Hub Owner refers to the native parameters actually consumed during the CL submission process, as certified by actual EVM queuing: DA pricing, MinBond/bidding economics, fixed rewards, discipline, Duration/principal waiting, etc. The configuration group updates in atomic units based on joint constraints (such as MinBond/MaxSlash, DA weight/rate/upper and lower limits). Each parameter is checked against the complete allowed domain and joint safety constraints during Phase 6 of the CL based on sequential temporary subsequent configurations; the final valid value is used for the next H. No future height or additional protocol governance advance is allowed, and the general governance delay is implemented by the Owner themselves. The current development Profile limits Jail and principal waiting time to 0 to 2⁶³−1 seconds during both Genesis and configuration acceptance, and any violation results in the rejection of the entire update.
+Hub Owner refers to the native parameters actually consumed during the CL submission process, as certified by actual EVM queuing: DA pricing, MinBond/bidding economics, fixed rewards, discipline, principal waiting and [Family 5 execution limits](governance.md#execution-parameter-updates). The configuration group updates in atomic units based on joint constraints (such as MinBond/MaxSlash, DA weight/rate/upper and lower limits). Each parameter is checked against the complete allowed domain and joint safety constraints during Phase 6 of the CL based on sequential temporary subsequent configurations; the final valid value is used for the next H. No future height or additional protocol governance advance is allowed, and the general governance delay is implemented by the Owner themselves. The current development Profile limits Jail and principal waiting time to 0 to 2⁶³−1 seconds during both Genesis and configuration acceptance, and any violation results in the rejection of the entire update.
 
 ```text
 H = parent.H + 1

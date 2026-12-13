@@ -44,7 +44,7 @@ func wei(gwei uint64) *big.Int {
 }
 
 func executionTemplate(m Manifest, o origin) *core.Genesis {
-	return &core.Genesis{Number: m.ExecutionGenesisHeight, Config: development.ExecutionConfig.chainConfig(m.ChainID), Timestamp: o.Timestamp, GasLimit: development.ExecutionGasLimit, Difficulty: new(big.Int)}
+	return &core.Genesis{Number: m.ExecutionGenesisHeight, Config: development.ExecutionConfig.chainConfig(m.ChainID), Timestamp: o.Timestamp, GasLimit: development.ExecutionParameters.TargetGasLimit, Difficulty: new(big.Int)}
 }
 
 func executionGenesis(m Manifest, o origin, artifacts string) (*core.Genesis, error) {
@@ -140,7 +140,7 @@ const nativeTransferSalt = "Metis.NativeTransfer.v1"
 
 func deployNativeTransfer(env runtime.Config, artifacts string, alloc types.GenesisAlloc) error {
 	db := env.State
-	env.GasLimit = development.ExecutionGasLimit
+	env.GasLimit = development.ExecutionParameters.TargetGasLimit
 	var artifact struct {
 		Bytecode, DeployedBytecode struct{ Object hexutil.Bytes }
 	}

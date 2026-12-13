@@ -323,3 +323,28 @@ func TestMaximumRecoveryCarriers(t *testing.T) {
 		t.Logf("codec=%d record=%d segment=%d published=%d openings=%d", c.codec, len(raw), len(sealed), m.EncodedLength, len(blobs))
 	}
 }
+
+func TestUncompressedRecordBudget(t *testing.T) {
+	const dictionaryBytes = dictionaryCountBytes + protocol.MaxKeyRevealsPerCandidate*(dictionaryEntryHeaderBytes+protocol.MaxKeyPublicBytes)
+	var enc segmentEncoder
+	if err := enc.append(make([]byte, protocol.MaxRecordBytes), false); err != nil {
+		t.Fatal(err)
+	}
+	stream, err := enc.seal(nil)
+	if err != nil || binary.LittleEndian.Uint16(stream) != codecNone || len(stream) != 22+4+12<<20 {
+		t.Fatal(len(stream), err)
+	}
+	total := segmentStreamExtentBytes + len(stream) + dictionaryBytes
+	if len(stream)-segmentHeaderSize > MaxSegmentBytes || total > MaxBatchBytes {
+		t.Fatal(total)
+	}
+	if err := visitSegments(stream, MaxBatchBytes-segmentStreamExtentBytes-dictionaryBytes, func(record []byte) error {
+		if len(record) != protocol.MaxRecordBytes {
+			t.Fatal(len(record))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("uncompressed batch with maximum dictionary %d", total)
+}

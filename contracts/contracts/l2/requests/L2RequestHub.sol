@@ -189,8 +189,17 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
     }
 
     /// @notice As Hub owner, queue a parameter group for consensus validation.
-    /// @param family Parameter group identifier.
-    /// @param values Proposed values interpreted according to the group.
+    /// @param family Parameter group identifier (1 through 5).
+    /// @param values Five entries in index order [0] through [4]. Reserved entries shown as 0 must be zero.
+    ///   1. DA pricing [blobWeight, executionWeight, ethToMetisRate, minPrice, maxPrice].
+    ///      Weights (L1 gas per DA gas) and rate (METIS wei per ETH wei) are scaled by 1,000,000.
+    ///      Both price bounds are in METIS wei per DA gas.
+    ///   2. Bond and bidding [minBondGwei, maxBidGwei, slashGwei, 0, 0].
+    ///   3. Rewards and delays [fixedRewardGwei, jailSeconds, withdrawalDelaySeconds, 0, 0].
+    ///   4. Key reveal [timeoutInConsensusHeights, 0, 0, 0, 0].
+    ///   5. Execution [targetGasLimit, maxTransactions, maxCandidateBytes, 0, 0].
+    ///      For family 5 only, zero in entries [0] through [2] leaves that limit unchanged.
+    ///      At least one limit must be specified and every specified limit must strictly increase.
     /// @return sequence Assigned Hub sequence.
     function setParameters(uint64 family, uint64[5] calldata values) external onlyOwner returns (uint64 sequence) {
         Request memory r = prepare(RequestKind.SetParameters, family, msg.sender, address(0), 0);

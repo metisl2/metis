@@ -23,12 +23,12 @@ const ReplaySourceLimit = 4 << 20
 
 // SignedReplay carries the inputs for replay on an installed parent state.
 type SignedReplay struct {
-	Record []byte `ssz-max:"2097152"`
+	Record []byte `ssz-max:"12582912"`
 	Source []byte `ssz-max:"4194304"`
 }
 
 type ReplayBundle struct {
-	Record  []byte `ssz-max:"2097152"`
+	Record  []byte `ssz-max:"12582912"`
 	Witness []byte `ssz-max:"8388608"`
 	Source  []byte `ssz-max:"4194304"`
 }

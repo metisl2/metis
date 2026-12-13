@@ -1,0 +1,72 @@
+{
+  "namespace": 29,
+  "identity": [],
+  "sszFields": [
+    "targetGasLimit:uint64",
+    "maxTransactions:uint64",
+    "maxCandidateBytes:uint64"
+  ],
+  "developmentGenesis": [
+    60000000,
+    4096,
+    1048576
+  ],
+  "minimum": [
+    30000000,
+    1024,
+    1048576
+  ],
+  "maximum": [
+    "9223372036854775807",
+    65536,
+    8388608
+  ],
+  "update": {
+    "family": 5,
+    "values": [
+      "targetGasLimit",
+      "maxTransactions",
+      "maxCandidateBytes",
+      0,
+      0
+    ],
+    "zero": "unchanged",
+    "require": "at least one specified, all specified strictly increasing in request order",
+    "atomic": true,
+    "activation": "H+1"
+  },
+  "normalGasLimit": "G + min(T-G, floor(G/1024)-1)",
+  "maxTransactionTotalGas": 4294967295,
+  "maxTransactionExecutionGas": 16777216,
+  "maxEncodedTxBytes": 1048576,
+  "maxRlpBlockBytes": 8388608,
+  "invalidPayloadInCheckOrder": [
+    {
+      "id": 1,
+      "name": "InvalidCandidateSSZ",
+      "opening": "none"
+    },
+    {
+      "id": 4,
+      "name": "InvalidTransactionCount",
+      "opening": "none"
+    },
+    {
+      "id": 3,
+      "name": "InvalidKeyReveal",
+      "opening": "first fault"
+    },
+    {
+      "id": 5,
+      "name": "InvalidExecutionBlockSize",
+      "opening": "full execution, any signed hash"
+    },
+    {
+      "id": 2,
+      "name": "InvalidExecutionHash",
+      "opening": "full execution, legal size"
+    }
+  ],
+  "minimumBidGwei": 0,
+  "tieScore": "Keccak256(ASCII(METIS_BID_TIE_V1) || ParentBlockID[32] || LE64(H) || LE64(SequencerIndex))"
+}

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"strconv"
 
 	"github.com/ethereum/go-ethereum/common"
 
@@ -95,29 +97,28 @@ func (n *Auction) SignBid(ctx context.Context, clock Clock, sequencer *rolesigne
 			return err
 		}
 	}
-	size, err := protocol.SizeSSZ(&input)
-	if err != nil {
-		return err
-	}
-	if size > MaxCandidateBytes {
-		return errors.New("input exceeds frozen bound")
-	}
-	r.OriginalInput, err = protocol.MarshalSSZ(&input)
-	if err != nil {
-		return err
-	}
-
 	transition, err := n.PreExecuteNormal(ctx, &o, index, &input, witnesses...)
 	if err != nil {
 		return err
 	}
+	return n.signCandidate(ctx, clock, sequencer, r, index, input, witnesses, transition, stored == nil)
+}
+
+func (n *Auction) signCandidate(ctx context.Context, clock Clock, sequencer *rolesigner.Signer, r *protocol.AuctionRecord, index uint64, input protocol.Input, witnesses []protocol.KeyRevealSidecar, transition *CandidateTransition, fresh bool) error {
+	o := r.Open
+	member := n.Native.Members[index]
+	raw, err := protocol.MarshalSSZ(&input)
+	if err != nil {
+		return err
+	}
+	r.OriginalInput = raw
 	auctionID, err := o.AuctionID()
 	if err != nil {
 		return err
 	}
 	r.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, r.OriginalInput)
 	r.Winner.Bid = protocol.Bid{SequencerKeyID: member.Key.KeyID, AuctionID: auctionID, SequencerIndex: index, Amount: input.BidGwei, Payload: protocol.PayloadCommitment(protocol.Hash(auctionID), r.Winner.Descriptor, nil), ExecutionHash: transition.Execution.Block.Hash()}
-	if stored == nil {
+	if fresh {
 		a, err := n.Planned(o.PublicationPlan)
 		if err != nil {
 			return err
@@ -131,7 +132,7 @@ func (n *Auction) SignBid(ctx context.Context, clock Clock, sequencer *rolesigne
 			return err
 		}
 	}
-	original, err = protocol.MarshalSSZ(&protocol.CandidateDelivery{OriginalInput: r.OriginalInput, KeyRevealWitnesses: witnesses})
+	original, err := protocol.MarshalSSZ(&protocol.CandidateDelivery{OriginalInput: r.OriginalInput, KeyRevealWitnesses: witnesses})
 	if err != nil {
 		return err
 	}
@@ -213,7 +214,7 @@ func (n *Auction) freezeAttempt(ctx context.Context, clock Clock, validator *rol
 	if err != nil {
 		return nil, err
 	}
-	ordered := freezeBids(entries, func(entry protocol.SignedBid) bool { return n.ValidateEntry(&o, id, entry) == nil })
+	ordered := freezeBids(o, entries, func(entry protocol.SignedBid) bool { return n.ValidateEntry(&o, id, entry) == nil })
 	if err := clock.WaitUntil(ctx, o.BidDeadline); err != nil {
 		return nil, err
 	}
@@ -222,6 +223,11 @@ func (n *Auction) freezeAttempt(ctx context.Context, clock Clock, validator *rol
 	}
 	w := ordered[0]
 	r.Winner = w
+	if metrics := telemetry.From(ctx); metrics != nil {
+		tie := len(ordered) > 1 && ordered[1].Bid.Amount == w.Bid.Amount
+		metrics.WinningBids.WithLabelValues(strconv.FormatBool(tie), strconv.FormatBool(w.Bid.Amount == n.Native.MaxBid)).Inc()
+		telemetry.Log(ctx, slog.LevelInfo, "winning bid", "height", o.Height, "attempt", attempt, "index", w.Bid.SequencerIndex, "bid_gwei", w.Bid.Amount, "tie", tie)
+	}
 	return services[receiptKey(w)], nil
 }
 
@@ -346,7 +352,7 @@ func (n *Auction) Produce(ctx context.Context, clock Clock, validator *rolesigne
 		r.Header.Kind = uint8(protocol.Normal)
 	}
 	r.Body = body
-	if body.Predicate == InvalidCandidateSSZ {
+	if body.Predicate == InvalidCandidateSSZ || body.Predicate == InvalidTransactionCount {
 		r.KeyRevealWitnesses = nil
 	}
 	if fault, _ := body.KeyRevealFault(); fault != nil {

@@ -13,6 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/eth/gasestimator"
 	"github.com/ethereum/go-ethereum/eth/tracers/logger"
+	"github.com/ethereum/go-ethereum/params"
 )
 
 // Call simulates a read against a disposable state at the selected header.
@@ -124,12 +125,17 @@ func (n Chain) accessListExclusions(h *types.Header, db *state.StateDB, msg *cor
 	return excluded
 }
 
-func (n Chain) EstimateGas(ctx context.Context, h *types.Header, db *state.StateDB, msg *core.Message) (uint64, []byte, error) {
+func (n Chain) EstimateGas(ctx context.Context, h *types.Header, db *state.StateDB, msg *core.Message, admission uint64) (uint64, []byte, error) {
 	if err := validateBlockEnvironment(h); err != nil {
 		return 0, nil, err
 	}
 	// Match geth's standard eth_estimateGas search tolerance.
 	const estimateGasErrorRatio = 0.015
 	opts := gasestimator.Options{Config: n.Config(), Chain: n, Header: h, State: db, ErrorRatio: estimateGasErrorRatio}
-	return gasestimator.Estimate(ctx, msg.SkipNonceCheck().SkipEOACheck().SkipGasLimitCapCheck(), &opts, h.GasLimit)
+	limit := min(h.GasLimit, admission, params.MaxTxTotalGas)
+	gas, revert, err := gasestimator.Estimate(ctx, msg.SkipNonceCheck().SkipEOACheck(), &opts, limit)
+	if err == nil && gas > limit {
+		return 0, nil, core.ErrGasLimitReached
+	}
+	return gas, revert, err
 }

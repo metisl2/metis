@@ -10,7 +10,7 @@ import (
 const (
 	backgroundStreams     = 4
 	backgroundConnections = 3
-	backgroundObjectBytes = 2 * historyLimit
+	backgroundObjectBytes = 64 << 20 // aggregate in-flight history assemblies
 	backgroundBytes       = 4 * (controlLimit + TxResponseLimit)
 )
 

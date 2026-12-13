@@ -164,7 +164,7 @@ func (n Round) BeginNormal(frozen *execution.NormalContext, h *types.Header, hei
 	if err != nil {
 		return nil, err
 	}
-	return n.beginNormal(frozen, h, height, index, bid, request)
+	return n.beginNormal(frozen, h, height, index, &bid, request)
 }
 
 func (n Round) newRequestContext() state.RequestContext {
@@ -177,19 +177,19 @@ func (n Round) keyRequestContext(reveals []protocol.KeyRevealCommitment, witness
 	return request, err
 }
 
-func (n Round) beginNormal(frozen *execution.NormalContext, h *types.Header, height, index, bid uint64, request state.RequestContext) (*state.BidState, error) {
+func (n Round) beginNormal(frozen *execution.NormalContext, h *types.Header, height, index uint64, bid *uint64, request state.RequestContext) (*state.BidState, error) {
 	member, ok := n.Native.Members[index]
 	if !ok || member.Beneficiary == (state.Address{}) || h.Coinbase != common.Address(member.Beneficiary) || h.MixDigest != (common.Hash{}) {
 		return nil, errors.New("NORMAL header differs from parent sequencer beneficiary or zero mix digest")
 	}
 	request.Height, request.ExecutionHeight, request.Time = height, h.Number.Uint64(), h.Time
-	native, withdrawals, err := n.Native.BeginNormal(index, bid, h.Number.Uint64())
+	native, withdrawals, err := n.Native.BeginNormal(index, *bid, h.Number.Uint64())
 	if err != nil {
 		return nil, err
 	}
 	frozen.Withdrawals = withdrawals
 	frozen.Consume = func(requests []protocol.HubRequest) (state.EndBlockResolution, error) {
-		return native.EndNormal(request, index, bid, requests)
+		return native.EndNormal(request, index, *bid, requests)
 	}
 	return &native, nil
 }
@@ -200,19 +200,39 @@ func (n Round) PreExecuteNormal(ctx context.Context, o *protocol.Open, index uin
 	if err != nil {
 		return nil, err
 	}
-	return n.preExecuteNormal(ctx, o, index, input, request)
+	return n.preExecuteNormal(ctx, o, index, input, request, nil)
 }
 
-func (n Round) preExecuteNormal(ctx context.Context, o *protocol.Open, index uint64, input *protocol.Input, request state.RequestContext) (*CandidateTransition, error) {
+func (n Round) preExecuteNormal(ctx context.Context, o *protocol.Open, index uint64, input *protocol.Input, request state.RequestContext, prices *PoolBidPrices) (*CandidateTransition, error) {
+	size, err := protocol.SizeSSZ(input)
+	if err != nil {
+		return nil, err
+	}
+	if uint64(size) > n.Native.Execution.MaxCandidateBytes || uint64(len(input.Transactions)) > n.Native.Execution.MaxTransactions { // #nosec G115 -- SizeSSZ returned a nonnegative byte count.
+		return nil, errors.New("candidate exceeds parent execution limits")
+	}
 	parent, h, err := n.CandidateHeaders(*o, index)
 	if err != nil {
 		return nil, err
 	}
 	frozen := n.FrozenExecution()
 	frozen.KeyReveals, frozen.KeyRevealWitnesses = input.KeyReveals, request.KeyRevealWitnesses()
-	native, err := n.beginNormal(&frozen, h, o.Height, index, input.BidGwei, request)
+	native, err := n.beginNormal(&frozen, h, o.Height, index, &input.BidGwei, request)
 	if err != nil {
 		return nil, err
+	}
+	if prices != nil {
+		frozen.AfterTransactions = func(txs types.Transactions, receipts types.Receipts) error {
+			amount, err := prices.quote(ctx, n.Native, index, h.BaseFee, txs, receipts)
+			if err != nil {
+				return err
+			}
+			if err := n.Native.ValidateBid(index, amount); err != nil {
+				return err
+			}
+			input.BidGwei = amount
+			return nil
+		}
 	}
 	db, err := n.OpenCandidateState(parent.Root)
 	if err != nil {
@@ -227,6 +247,9 @@ func (n Round) preExecuteNormal(ctx context.Context, o *protocol.Open, index uin
 		txs[i] = tx
 	}
 	c, err := execution.ExecuteNormal(ctx, n.Chain, parent, db, h, txs, frozen, n.CollectWitness)
+	if c != nil && err != nil {
+		return &CandidateTransition{Execution: c}, err
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -251,7 +274,7 @@ func (n Round) CandidateHeaders(o protocol.Open, index uint64) (parent, candidat
 	if err != nil {
 		return nil, nil, err
 	}
-	candidate, err = execution.NormalHeader(n.Chain.Config(), parent, protocol.ConsensusHeight(n.Head.H), n.Head.BlockID, o.ExecutionTime, common.Address(beneficiary))
+	candidate, err = execution.NormalHeader(n.Chain.Config(), parent, protocol.ConsensusHeight(n.Head.H), n.Head.BlockID, o.ExecutionTime, common.Address(beneficiary), n.Native.Execution)
 	if err != nil {
 		return nil, nil, err
 	}

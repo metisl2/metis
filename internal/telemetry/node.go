@@ -44,6 +44,7 @@ type Node struct {
 	Installed, Publications, Failures        *prometheus.CounterVec
 	Signed, Delivery, Deadlines, Recovery    *prometheus.CounterVec
 	Reservations, Fallbacks, Payload, Gossip *prometheus.CounterVec
+	BidSpent, WinningBids                    *prometheus.CounterVec
 	Calls, Admissions, Attempts, Dropped     *prometheus.CounterVec
 
 	LastAdvance, RecoveryRound, Usable, InFlight    *prometheus.GaugeVec
@@ -219,6 +220,8 @@ func (n *Node) register(role string) {
 	n.Payload = counter("p2p_payload_bytes_total", "Encoded application payload bytes transferred, excluding frame headers.", "direction")
 	n.Gossip = counter("p2p_gossip_validation_total", "Local gossip validator decisions.", "topic", "decision")
 	n.Calls = counter("rpc_calls_total", "Dispatched JSON-RPC calls including batch items.", "method_group", "result")
+	n.BidSpent = counter("sequencer_bid_spent_gwei_total", "Installed NORMAL bid charges by sequencer.", "index")
+	n.WinningBids = counter("auction_selections_total", "Winning bids by tie and protocol ceiling.", "tie", "max_bid")
 	n.Admissions = counter("txpool_admissions_total", "Transaction pool admission outcomes.", "result")
 	n.Attempts = counter("auction_attempts_total", "New auction open intents.")
 	n.Dropped = counter("tx_announcement_dropped_total", "Pool admissions with a full local announcement queue.")

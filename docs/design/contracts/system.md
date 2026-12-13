@@ -240,7 +240,7 @@ The hard fork does not change the identity of the same Hub instance or the globa
 | Logical Entry | True Source and Authentication | Key Points for CL Acceptance |
 | --- | --- | --- |
 | `appointValidator(beneficiary, keyID, refund, tip)` | Hub Owner, Full Configuration Group | Queues a nonzero KeyID and beneficiary. A change of key requires two-stage activation. |
-| `setParameters(uint64 family, uint64[5] values)` | Hub Owner, atomic parameter set | Valid groups update the successor configuration in request order. The final accepted values apply at H+1. |
+| `setParameters(uint64 family, uint64[5] values)` | Hub Owner, atomic parameter set | Family 5 uses [irreversible execution parameter updates](../protocol/governance.md#execution-parameter-updates) with reserved words 4 and 5 set to zero. The Hub queues the request and native consumption determines acceptance in sequence order. The final accepted values apply at H+1. |
 | `authorizeSequencer(index, approved)` / `restoreSequencer(index)` | Hub Owner | Real entities and disciplinary conditions; Jail/Slash that cannot be released cannot be removed, and exit from revival is not possible |
 | `createSequencer(...)` | Hub consumes the caller’s one-time authorization and locks the Bond and Tip in Escrow and pays the OperationsVault | Only after success will the CL permanent SequencerIndex be allocated; initial Permission = true |
 | `deposit(TopUp, index, refund)` | Hub records the paying caller and consensus enqueue height H and locks the principal in Escrow | The parent state entity exists and is labeled `creationHeight < enqueuedHeight <= H`; it is not EXITING/EXITED; there are no personal investment claims from third parties |

@@ -19,7 +19,7 @@ const (
 	// streams plus their outer extent.
 	MaxBatchBytes   = 16 << 20
 	MaxBatchBlobs   = (MaxBatchBytes + BlobCapacity - 1) / BlobCapacity
-	MaxSegmentBytes = 4 << 20
+	MaxSegmentBytes = 16 << 20
 )
 
 type segmentEncoder struct {

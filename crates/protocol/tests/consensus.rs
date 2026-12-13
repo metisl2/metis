@@ -470,7 +470,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
         assert_eq!(body.open_root, o.tree_hash_root().0);
         let bidder_key = |bid: &Bid, open_time| -> Result<&[u8], &'static str> {
             let member = &members[usize::try_from(bid.sequencer_index).unwrap() - 1];
-            assert!(bid.amount > 0 && bid.amount <= m["MaxBidGwei"].as_u64().unwrap());
+            assert!(bid.amount <= m["MaxBidGwei"].as_u64().unwrap());
             assert!(
                 member.bond >= m["MinBondGwei"].as_u64().unwrap() + bid.amount
                     && !member.restricted
@@ -539,12 +539,14 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
                 let input = Input::from_ssz_bytes(&r.original_input).unwrap();
                 assert_eq!(input.bid_gwei, b.amount);
                 member.bond -= b.amount;
-                validator_claim += b.amount;
-                tree.put(
-                    1,
-                    &bytes(&m["Validator"]["Beneficiary"]),
-                    container(&[validator_claim.tree_hash_root().0, [0; 32]]),
-                );
+                if b.amount > 0 {
+                    validator_claim += b.amount;
+                    tree.put(
+                        1,
+                        &bytes(&m["Validator"]["Beneficiary"]),
+                        container(&[validator_claim.tree_hash_root().0, [0; 32]]),
+                    );
+                }
                 if reward > 0 && pool >= reward {
                     pool -= reward;
                     member.earned += reward;

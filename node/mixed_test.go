@@ -264,7 +264,13 @@ func TestMixedHistory(t *testing.T) {
 	if _, err := n.ProduceAuction(t.Context(), &clock, val, nil); !errors.Is(err, rolesigner.ErrAttemptClosed) || n.head.H != 0 {
 		t.Fatal("empty attempt", err)
 	}
-	r := produce(protocol.Normal, 1, offer(2, 80), offer(1, 40), offer(1, 80), offer(1, 900), offer(1, 10))
+	// The fixed Genesis exercises an 80 Gwei tie. Fresh L1 anchors change
+	// the tie score. Keep member 1 as the payer for the H3 slash boundary.
+	competing := uint64(80)
+	if os.Getenv("METIS_GENESIS_SOURCE_DIR") != "" {
+		competing = 79
+	}
+	r := produce(protocol.Normal, 1, offer(2, competing), offer(1, 40), offer(1, 80), offer(1, 900), offer(1, 10))
 	if r.Open.Attempt != 2 || r.Winner.Bid.Amount != 80 || r.Winner.Bid.SequencerIndex != 1 || n.native.Members[2].ActiveGwei != 21000 {
 		t.Fatal("incorrect frozen bid set")
 	}
@@ -310,7 +316,7 @@ func TestMixedHistory(t *testing.T) {
 		return consensus.Offer{Index: index, Submit: func(_ context.Context, o protocol.Open, _ protocol.NativeSignature) (protocol.SignedBid, error) {
 			const quote = 15
 			if malformed {
-				raw = bytes.Repeat([]byte{0xff}, consensus.MaxCandidateBytes)
+				raw = bytes.Repeat([]byte{0xff}, protocol.MinCandidateBytes)
 			} else {
 				// At 64 gas per calldata byte the block gas ceiling binds before
 				// the SSZ ceiling. Fill four ordinary transactions up to that floor.

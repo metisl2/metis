@@ -17,6 +17,7 @@ import (
 const (
 	chunkBytes         = 64 << 10
 	replayBundleType   = 1
+	replayBundleLimit  = protocol.MaxRecordBytes + storage.WitnessSegmentBytes + storage.ReplaySourceLimit + 3*4
 	bundleSSZ          = 1
 	witnessSegmentType = 2
 	signedReplayType   = 5
@@ -25,11 +26,16 @@ const (
 type HistoryManifest struct {
 	Witness storage.WitnessIndex
 	Content ContentRef
-	Chunks  []common.Hash `ssz-max:"257"`
+	Chunks  []common.Hash `ssz-max:"512"`
 }
 
 func objectLimit(kind uint16) uint64 {
 	switch kind {
+	case canonicalReplayType:
+		return protocol.MaxRecordBytes
+	case witnessSegmentType:
+		return storage.WitnessSegmentBytes
+
 	case signatureArtifactType:
 		return signatureArtifactLimit
 	case signedReplayType:
@@ -289,7 +295,7 @@ func (s *HistoryServer) Chunk(_ peer.ID, raw []byte) ([]byte, error) {
 	if err := Decode(raw, &req); err != nil {
 		return nil, err
 	}
-	kind, limit := uint16(replayBundleType), uint64(historyLimit)
+	kind, limit := uint16(replayBundleType), uint64(replayBundleLimit)
 	if req.Content.Kind == canonicalReplayType && req.Part == 0 {
 		kind, limit = canonicalReplayType, protocol.MaxRecordBytes
 	} else if req.Content.Kind == signatureArtifactType && req.Part == 0 {

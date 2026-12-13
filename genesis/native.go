@@ -128,7 +128,8 @@ var development struct {
 	SystemAddresses         json.RawMessage // Fixed protocol addresses are also published for Rust and JavaScript.
 
 	ProtocolProfileID, ExecutionProfileID, AuthenticationVersion, BlockIDDomain common.Hash
-	ExecutionGasLimit, OriginCapacity                                           uint64
+	ExecutionParameters                                                         protocol.ExecutionParameters
+	OriginCapacity                                                              uint64
 }
 
 func init() {
@@ -172,11 +173,11 @@ func (m Manifest) validateMembers() (*big.Int, error) {
 			return nil, errors.New("invalid sequencer identity")
 		}
 		keys[member.signingKey().ID(protocol.NetworkInstanceID(m.Instance))] = true
-		eligible = eligible || member.BondGwei > m.MinBondGwei
+		eligible = eligible || member.BondGwei >= m.MinBondGwei
 		totalBond.Add(totalBond, new(big.Int).SetUint64(member.BondGwei))
 	}
 	if len(m.Sequencers) > protocol.MaxSequencers || !eligible || m.MinBondGwei == 0 || m.MaxBidGwei == 0 {
-		return nil, errors.New("no positive eligible bid")
+		return nil, errors.New("no eligible bidder or zero maximum bid")
 	}
 	return totalBond, nil
 }
@@ -205,6 +206,9 @@ func (v nativeEntry) put(tree *state.Tree) (Record, error) {
 
 func native(m Manifest, a l1source.Anchor, authority l1source.Authority) ([]Record, common.Hash, error) {
 	var zero common.Hash
+	if err := development.ExecutionParameters.Validate(development.ExecutionParameters.TargetGasLimit); err != nil {
+		return nil, zero, err
+	}
 	totalBond, err := m.validateNativeGenesis()
 	if err != nil {
 		return nil, zero, err
@@ -232,6 +236,7 @@ func native(m Manifest, a l1source.Anchor, authority l1source.Authority) ([]Reco
 		{state.PendingKeySequencesNamespace, nil, new(state.PendingKeySequences)},
 		{state.EconomicsNamespace, nil, &m.Economics},
 		{state.DANamespace, nil, &m.DA},
+		{state.ExecutionNamespace, nil, &development.ExecutionParameters},
 		{initialSupply, nil, &struct{ InitialSupplyGwei uint64 }{m.SupplyGwei}},
 	}
 	registered := map[protocol.Hash]bool{validatorID: true}

@@ -33,6 +33,7 @@ pub mod namespace {
     pub const PENDING_VALIDATOR_KEY: u16 = 26;
     pub const PENDING_KEY_COUNT: u16 = 27;
     pub const PENDING_KEY_SEQUENCES: u16 = 28;
+    pub const EXECUTION: u16 = 29;
     pub const VALIDATOR_BID: u16 = 1;
     pub const SEQUENCER_REWARD: u16 = 2;
     pub const VALIDATOR: u16 = 3;

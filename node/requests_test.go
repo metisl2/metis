@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
@@ -126,42 +127,47 @@ func (f *requestHistory) vector() {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	if dir := os.Getenv("METIS_REQUEST_HISTORY_EXPORT"); dir != "" {
-		if err = os.MkdirAll(dir, 0755); err != nil {
-			f.t.Fatal(err)
+	checkGzipVector(f.t, "METIS_REQUEST_HISTORY_EXPORT", "requests", name, data)
+}
+
+func checkGzipVector(t *testing.T, exportEnv, category, name string, data []byte) {
+	t.Helper()
+	if dir := os.Getenv(exportEnv); dir != "" {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
 		}
 		out, err := os.Create(filepath.Join(dir, name))
 		if err != nil {
-			f.t.Fatal(err)
+			t.Fatal(err)
 		}
 		w := gzip.NewWriter(out)
 		if _, err = w.Write(data); err != nil {
-			f.t.Fatal(err)
+			t.Fatal(err)
 		}
 		if err = w.Close(); err != nil {
-			f.t.Fatal(err)
+			t.Fatal(err)
 		}
 		if err = out.Close(); err != nil {
-			f.t.Fatal(err)
+			t.Fatal(err)
 		}
 		return
 	}
-	in, err := os.Open(filepath.Join("../spec/testvectors/requests", name))
+	in, err := os.Open(filepath.Join("../spec/testvectors", category, name))
 	if err != nil {
-		f.t.Fatal(err)
+		t.Fatal(err)
 	}
 	defer func() {
 		if err := in.Close(); err != nil {
-			f.t.Error(err)
+			t.Error(err)
 		}
 	}()
 	z, err := gzip.NewReader(in)
 	if err != nil {
-		f.t.Fatal(err)
+		t.Fatal(err)
 	}
 	want, err := io.ReadAll(z)
 	if err != nil || !bytes.Equal(want, data) {
-		f.t.Fatal("request vector differs", err)
+		t.Fatal("compressed test vector differs", err)
 	}
 }
 func (f *requestHistory) rpcClient() *rpc.Client {
@@ -991,7 +997,7 @@ func TestOperatorRotation(t *testing.T) {
 		}
 	}
 	f.block(consensus.Offer{Index: 1, Signer: f.seq, Input: protocol.Input{BidGwei: 1}, Submit: func(ctx context.Context, o protocol.Open, sig protocol.NativeSignature) (protocol.SignedBid, error) {
-		return f.n.BuildPoolBid(ctx, &f.clock, f.seq, pool, o, sig, 1, consensus.PoolBidPrices{EmptyGwei: 1, FundedGwei: 2})
+		return f.n.BuildPoolBid(ctx, &f.clock, f.seq, pool, o, sig, 1, consensus.PoolBidPrices{Mode: "fixed", Fixed: consensus.FixedBidPrices{EmptyGwei: 1, FundedGwei: 2}})
 	}})
 	f.replica.afterSync = nil
 	if !checkedUnpublished {
@@ -2163,9 +2169,9 @@ func TestInvalidKeyReveal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	input.Transactions[0] = make([]byte, consensus.MaxCandidateBytes-size)
+	input.Transactions[0] = make([]byte, protocol.MinCandidateBytes-size)
 	raw, err := protocol.MarshalSSZ(&input)
-	if err != nil || len(raw) != consensus.MaxCandidateBytes {
+	if err != nil || len(raw) != protocol.MinCandidateBytes {
 		t.Fatalf("maximum candidate size %d: %v", len(raw), err)
 	}
 	f.block(f.committedCandidate(2, f.other, raw, common.Hash{}, witnesses...))
@@ -2740,4 +2746,109 @@ func TestBusinessRejectedKeyAvailability(t *testing.T) {
 	if dst.Head() != f.replica.Head() || requestAt(t, dst.native, sequence).Status != state.Rejected {
 		t.Fatal("DA changed NORMAL business rejection")
 	}
+}
+
+// TestExecutionGovernance exports the same signed transitions and parent openings to both Rust replayers.
+func TestExecutionGovernance(t *testing.T) {
+	f := newRequestHistory(t, testgenesis.Approved(t))
+	update := func(values [5]uint64) []byte { return f.tx(4, f.n.frozen.Hub, 0, "setParameters", uint64(5), values) }
+	key := state.RewardKey{Kind: state.ValidatorBidClaimable, Beneficiary: f.n.native.Validator}
+	startPool := f.n.native.Custody.RewardPoolGwei
+	admin, err := crypto.ToECDSA(common.LeftPadBytes([]byte{4}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	input0 := protocol.Input{Transactions: [][]byte{
+		f.tx(3, crypto.PubkeyToAddress(admin.PublicKey), 40_000_000, ""),
+		update([5]uint64{90_000_000}), update([5]uint64{0, 8192}), update([5]uint64{120_000_000, 8192, 2 << 20}), update([5]uint64{0, 0, 2 << 20}),
+	}}
+	f.block(consensus.Offer{Index: 1, Signer: f.seq, Input: input0})
+	if _, ok, err := f.n.native.Tree.Get(key); ok || err != nil || f.n.native.Custody.RewardPoolGwei != startPool-f.n.native.FixedReward {
+		t.Fatal("zero bid created credit or skipped reward", err)
+	}
+	for i, want := range []uint8{state.Accepted, state.Accepted, state.Rejected, state.Accepted} {
+		if got := requestAt(t, f.n.native, uint64(i+1)); uint8(got.Status) != want {
+			t.Fatalf("request %d: %+v", i+1, got)
+		}
+	}
+	if f.n.CurrentHeader().GasLimit != 60_000_000 || f.n.native.Execution != (protocol.ExecutionParameters{TargetGasLimit: 90_000_000, MaxTransactions: 8192, MaxCandidateBytes: 2 << 20}) {
+		t.Fatal("non-atomic update or early activation")
+	}
+	parent := f.n.Head()
+	f.block(consensus.Offer{Index: 2, Signer: f.other, Deliver: func(ctx context.Context, s protocol.SignedSelection, _ protocol.DeliveryRecovery) (consensus.Delivery, error) {
+		return consensus.Delivery{WindowClosed: true}, f.clock.WaitUntil(ctx, s.Selection.RevealDeadline)
+	}})
+	if f.n.Head().ExecutionHash != parent.ExecutionHash || f.n.Head().E != parent.E {
+		t.Fatal("CL-only advanced execution")
+	}
+	f.normal(update([5]uint64{200_000_000}))
+	before, ok, err := f.n.native.Tree.Get(key)
+	if err != nil || !ok || f.n.CurrentHeader().GasLimit != 60_058_592 {
+		t.Fatal("first ramp step", err)
+	}
+	f.block(consensus.Offer{Index: 1, Signer: f.seq})
+	after, ok, err := f.n.native.Tree.Get(key)
+	if err != nil || !ok || after != before || f.n.CurrentHeader().GasLimit != 60_117_241 {
+		t.Fatal("zero bid changed existing credit or gas step", err)
+	}
+	recovered := f.interruptInstall(f.n.image, nil)
+	var snap chainsnapshot.Base
+	if err := snap.CaptureNative(*f.replica.native); err != nil {
+		t.Fatal(err)
+	}
+	restore := func() (state.BidState, error) {
+		return snap.NativeState(f.replica.image, f.replica.source.parentRoot, f.replica.head.ConsensusRoot, protocol.OutboxCheckpoint{})
+	}
+	restored, err := restore()
+	if err != nil || restored.Execution != f.n.native.Execution || recovered.native.Execution != f.n.native.Execution {
+		t.Fatal("lost execution policy during recovery", err)
+	}
+	f.replica.native = &restored
+	f.replica.publishInstalledView()
+	snap.Config.Execution.TargetGasLimit++
+	if _, err := restore(); err == nil || !strings.Contains(err.Error(), "snapshot consensus root mismatch") {
+		t.Fatal("snapshot did not authenticate target", err)
+	}
+	client := f.rpcClient()
+	for _, h := range []uint64{1, 2, 3, 4} {
+		var cfg metisrpc.NativeConfig
+		if err := client.CallContext(t.Context(), &cfg, "metis_getNativeConfig", hexutil.Uint64(h)); err != nil {
+			t.Fatal(err)
+		}
+		got := cfg.Execution
+		if got.CurrentGasLimit != []hexutil.Uint64{60_000_000, 60_000_000, 60_058_592, 60_117_241}[h-1] || got.NextGasLimit != []hexutil.Uint64{60_058_592, 60_058_592, 60_117_241, 60_175_948}[h-1] || got.MaxTransactions != 8192 || got.MaxCandidateBytes != 2<<20 || uint64(got.Limits.MaxGasLimit) != params.MaxGasLimit || got.TargetGasLimit != []hexutil.Uint64{90_000_000, 90_000_000, 200_000_000, 200_000_000}[h-1] {
+			t.Fatalf("H%d: %+v", h, got)
+		}
+	}
+	input := protocol.Input{BidGwei: 2, Transactions: make([][]byte, 8193), KeyReveals: []protocol.KeyRevealCommitment{{Sequence: 99}}}
+	raw, err := protocol.MarshalSSZ(&input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent = f.n.Head()
+	f.block(malformedResourceOffer(f, raw))
+	if err := recovered.Import(t.Context(), f.steps[4].Record); err != nil || recovered.Head() != f.n.Head() {
+		t.Fatal("restarted node diverged", err)
+	}
+	r, err := protocol.DecodeRecord(f.steps[4].Record)
+	if err != nil || r.Body.Predicate != consensus.InvalidTransactionCount || len(r.KeyRevealWitnesses) != 0 || parent.ExecutionHash != f.n.Head().ExecutionHash {
+		t.Fatal("count penalty must precede reveal and execution", err)
+	}
+	var witness consensus.Witness
+	if err := rlp.DecodeBytes(f.steps[4].Witness, &witness); err != nil {
+		t.Fatal(err)
+	}
+	var cfg state.NativeConfig
+	if err := rlp.DecodeBytes(witness.NativeValues[0], &cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Execution.TargetGasLimit++
+	witness.NativeValues[0], err = rlp.EncodeToBytes(&cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = witness.NativeParent(f.n.image); err == nil || err.Error() != "native witness root differs" {
+		t.Fatal("unbound target", err)
+	}
+	f.recordKeyRevealAuthRoots()
 }

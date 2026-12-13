@@ -10,6 +10,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/params"
 
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/internal/telemetry"
@@ -55,10 +56,6 @@ func collectDirect(ctx context.Context, clock Clock, s *rolesigner.Signer, offer
 	return intake.entries, ctx.Err()
 }
 
-type PoolBidPrices struct {
-	EmptyGwei, FundedGwei uint64
-}
-
 func (n *Auction) BuildPoolBid(ctx context.Context, clock Clock, s *rolesigner.Signer, p TransactionSource, o protocol.Open, sig protocol.NativeSignature, index uint64, prices PoolBidPrices) (protocol.SignedBid, error) {
 	var zero protocol.SignedBid
 	if n.Halted {
@@ -82,20 +79,40 @@ func (n *Auction) BuildPoolBid(ctx context.Context, clock Clock, s *rolesigner.S
 		if err != nil {
 			return zero, err
 		}
+		body, raw, err := s.Intent(o.Height, protocol.BidSigning, o.Attempt, quote)
+		if err != nil {
+			return zero, err
+		}
+		var bid protocol.Bid
+		if protocol.UnmarshalSSZ(&bid, body) != nil || bid.Amount != quote || bid.SequencerIndex != index {
+			return zero, errors.New("invalid reserved bid")
+		}
+		auctionID, err := o.AuctionID()
+		if err != nil {
+			return zero, err
+		}
+		if bid.AuctionID != auctionID || bid.SequencerKeyID != m.Key.KeyID {
+			return zero, errors.New("reserved bid differs from Open or signer")
+		}
+		var original protocol.CandidateDelivery
+		if err := protocol.UnmarshalSSZ(&original, raw); err != nil {
+			return zero, err
+		}
+		d := protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, original.OriginalInput)
+		if err := n.validateBid(&o, auctionID, bid, d); err != nil {
+			return zero, err
+		}
 		highest, found = max(highest, quote), true
 	}
 	if found {
-		return n.poolBid(ctx, clock, s, &r, index, protocol.Input{BidGwei: highest})
+		if err := n.SignBid(ctx, clock, s, &r, index, protocol.Input{BidGwei: highest}); err != nil {
+			return zero, err
+		}
+		return r.Winner, nil
 	}
 	return n.buildFreshPoolBid(ctx, clock, s, p, &r, index, prices)
 }
 
-func (n *Auction) poolBid(ctx context.Context, clock Clock, s *rolesigner.Signer, r *protocol.AuctionRecord, index uint64, input protocol.Input, witnesses ...protocol.KeyRevealSidecar) (protocol.SignedBid, error) {
-	if err := n.SignBid(ctx, clock, s, r, index, input, witnesses...); err != nil {
-		return protocol.SignedBid{}, err
-	}
-	return r.Winner, nil
-}
 func (n *Auction) buildFreshPoolBid(ctx context.Context, clock Clock, s *rolesigner.Signer, p TransactionSource, r *protocol.AuctionRecord, index uint64, prices PoolBidPrices) (protocol.SignedBid, error) {
 	var zero protocol.SignedBid
 	o := r.Open
@@ -111,20 +128,41 @@ func (n *Auction) buildFreshPoolBid(ctx context.Context, clock Clock, s *rolesig
 	if err != nil {
 		return zero, err
 	}
-	for clock.Now() <= o.BidDeadline {
-		amount := prices.EmptyGwei
-		if len(txs) > 0 {
-			amount = prices.FundedGwei
-		}
-		bid, err := n.poolBid(ctx, clock, s, r, index, protocol.Input{BidGwei: amount, Transactions: txs, KeyReveals: reveals}, witnesses...)
+	request, err := n.keyRequestContext(reveals, witnesses)
+	if err != nil {
+		return zero, err
+	}
+	lenSelected := len(txs)
+	for retries := 0; clock.Now() <= o.BidDeadline; retries++ {
+		input := protocol.Input{Transactions: txs, KeyReveals: reveals}
+		transition, err := n.preExecuteNormal(ctx, &o, index, &input, request, &prices)
 		if err == nil {
-			return bid, nil
+			if clock.Now() > o.BidDeadline {
+				return zero, errors.New("bid build deadline passed")
+			}
+			if err = n.signCandidate(ctx, clock, s, r, index, input, witnesses, transition, true); err != nil {
+				return zero, err
+			}
+			logCandidate(ctx, o.Height, transition.Execution, lenSelected, retries)
+			return r.Winner, nil
+		}
+		if size, ok := errors.AsType[*execution.BlockSizeError](err); ok && len(txs) > 0 {
+			remaining := size.Excess
+			for len(txs) > 0 {
+				last := len(txs) - 1
+				removed := uint64(len(txs[last]))
+				txs = txs[:last]
+				if removed >= remaining {
+					break
+				}
+				remaining -= removed
+			}
+			continue
 		}
 		var invalid *execution.TransactionError
 		if !errors.As(err, &invalid) {
 			return zero, err
 		}
-		// Transactions from each account are contiguous in the pool selection.
 		// Skip this invalid nonce and its successors while preserving other senders.
 		if invalid.Index < 0 || invalid.Index >= len(txs) {
 			return zero, err
@@ -136,6 +174,22 @@ func (n *Auction) buildFreshPoolBid(ctx context.Context, clock Clock, s *rolesig
 	}
 	return zero, errors.New("bid build deadline passed")
 }
+func logCandidate(ctx context.Context, height uint64, c *execution.Candidate, selected, retries int) {
+	if telemetry.From(ctx) == nil {
+		return
+	}
+	txs := c.Block.Transactions()
+	var declared uint64
+	for _, tx := range txs {
+		declared += tx.Gas()
+	}
+	level := slog.LevelInfo
+	if len(txs) < selected && c.Header.GasLimit-c.Header.GasUsed >= params.TxGas {
+		level = slog.LevelWarn
+	}
+	telemetry.Log(ctx, level, "signed candidate", "height", height, "retries", retries, "transactions", len(txs), "declared_gas", declared, "execution_gas", c.ExecutionGas, "state_gas", c.StateGas, "gas_used", c.Header.GasUsed, "gas_remaining", c.Header.GasLimit-c.Header.GasUsed)
+}
+
 func fitKeyReveals(witnesses []protocol.KeyRevealSidecar, maxBytes uint64) ([]protocol.KeyRevealCommitment, []protocol.KeyRevealSidecar, uint64, error) {
 	fixedBytes, err := protocol.SizeSSZ(&protocol.Input{})
 	if err != nil {
@@ -258,23 +312,23 @@ func (in *bidIntake) receive(index uint64, read func() (protocol.SignedBid, erro
 }
 
 func skipAccountSuffix(signer types.Signer, txs [][]byte, index int) ([][]byte, error) {
-	end := index + 1
+	kept := txs[:index]
 
 	account, err := envelopeSender(signer, txs[index])
 	if err != nil {
 		return nil, err
 	}
-	for end < len(txs) {
-		next, err := envelopeSender(signer, txs[end])
+	for _, raw := range txs[index+1:] {
+		next, err := envelopeSender(signer, raw)
 		if err != nil {
 			return nil, err
 		}
 		if next != account {
-			break
+			kept = append(kept, raw)
 		}
-		end++
 	}
-	return slices.Delete(txs, index, end), nil
+	clear(txs[len(kept):])
+	return kept, nil
 }
 
 type TransactionSource interface {

@@ -20,6 +20,9 @@ import (
 	"github.com/metisl2/metis/storage"
 )
 
+const DefaultReplayWitnessBytes = 128 << 20
+const ArchiveReplayWitnessBytes = 256 << 20
+
 type witnessStage struct {
 	mu          sync.Mutex
 	dir         string
@@ -28,7 +31,7 @@ type witnessStage struct {
 }
 
 // ConfigureWitnessStore sets the local staging path and replay memory admission.
-// Zero selects the node's ordinary background object budget.
+// Zero selects the node's full-node replay budget.
 func (h *Host) ConfigureWitnessStore(dir string, replayBytes uint64) {
 	h.witnesses.dir = dir
 	h.witnesses.replayBytes = replayBytes
@@ -43,7 +46,7 @@ type witnessFile struct {
 func (s *witnessStage) open(index storage.WitnessIndex, source peer.ID, relayed bool) (*witnessFile, error) {
 	limit := s.replayBytes
 	if limit == 0 {
-		limit = backgroundObjectBytes
+		limit = DefaultReplayWitnessBytes
 	}
 	if index.Length <= storage.WitnessSegmentBytes || index.Length > limit || index.Length > math.MaxInt {
 		return nil, fmt.Errorf("witness length %d outside local replay budget %d", index.Length, limit)

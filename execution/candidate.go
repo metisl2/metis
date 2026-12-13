@@ -43,9 +43,13 @@ func validateBlockEnvironment(h *types.Header) error {
 }
 
 // NormalHeader freezes the block environment before candidate execution.
-func NormalHeader(config *params.ChainConfig, parent *types.Header, parentHeight protocol.ConsensusHeight, parentID common.Hash, timestamp uint64, beneficiary common.Address) (*types.Header, error) {
+func NormalHeader(config *params.ChainConfig, parent *types.Header, parentHeight protocol.ConsensusHeight, parentID common.Hash, timestamp uint64, beneficiary common.Address, policy protocol.ExecutionParameters) (*types.Header, error) {
 	if parent.MixDigest != (common.Hash{}) || !parent.Number.IsUint64() || timestamp <= parent.Time {
 		return nil, errors.New("invalid execution parent or candidate time")
+	}
+	limit, err := policy.NextGasLimit(parent.GasLimit)
+	if err != nil {
+		return nil, err
 	}
 	heights, err := (protocol.Heights{H: parentHeight, E: protocol.ExecutionHeight(parent.Number.Uint64())}).Next(protocol.Normal)
 	if err != nil {
@@ -60,9 +64,16 @@ func NormalHeader(config *params.ChainConfig, parent *types.Header, parentHeight
 	return &types.Header{
 		ParentHash: parent.Hash(), ParentBeaconRoot: &parentID, Coinbase: beneficiary,
 		Number: number, SlotNumber: &slot, Time: timestamp, MixDigest: common.Hash{},
-		Difficulty: new(big.Int), UncleHash: types.EmptyUncleHash, GasLimit: parent.GasLimit,
+		Difficulty: new(big.Int), UncleHash: types.EmptyUncleHash, GasLimit: limit,
 		BaseFee: eip1559.CalcBaseFee(config, parent), ExcessBlobGas: &excess, BlobGasUsed: new(uint64),
 	}, nil
+}
+
+// BlockSizeError is returned only with a fully reconstructed proposal.
+type BlockSizeError struct{ Excess uint64 }
+
+func (e *BlockSizeError) Error() string {
+	return fmt.Sprintf("execution block exceeds RLP budget by %d bytes", e.Excess)
 }
 
 type Fees struct {
@@ -93,11 +104,12 @@ func MeterDA(tx *types.Transaction) (uint64, error) {
 
 // NormalContext carries the parent-derived inputs for one NORMAL candidate.
 type NormalContext struct {
-	TraceSystemCall  func(SystemCall)
-	Forks            HubForks
-	PenaltyGwei      uint64
-	ExecutionGenesis uint64
-	Withdrawals      types.Withdrawals
+	AfterTransactions func(types.Transactions, types.Receipts) error
+	TraceSystemCall   func(SystemCall)
+	Forks             HubForks
+	PenaltyGwei       uint64
+	ExecutionGenesis  uint64
+	Withdrawals       types.Withdrawals
 	Fees
 	Hub, Escrow, Origin common.Address
 	Outbox              common.Address
@@ -111,17 +123,18 @@ type NormalContext struct {
 }
 
 type Candidate struct {
-	traceSystemCall    func(SystemCall)
-	KeyRevealWitnesses []protocol.KeyRevealSidecar
-	OriginStorageRoot  common.Hash
-	ExecutionRequests  [][]byte
-	Outbox             protocol.OutboxCheckpoint
-	Block              *types.Block
-	Witness            *stateless.Witness
-	State              *state.StateDB
-	Header             *types.Header
-	Receipts           types.Receipts
-	Accesses           *bal.ConstructionBlockAccessList
+	ExecutionGas, StateGas uint64
+	traceSystemCall        func(SystemCall)
+	KeyRevealWitnesses     []protocol.KeyRevealSidecar
+	OriginStorageRoot      common.Hash
+	ExecutionRequests      [][]byte
+	Outbox                 protocol.OutboxCheckpoint
+	Block                  *types.Block
+	Witness                *stateless.Witness
+	State                  *state.StateDB
+	Header                 *types.Header
+	Receipts               types.Receipts
+	Accesses               *bal.ConstructionBlockAccessList
 }
 
 // ExecuteNormal executes the EL side of a NORMAL candidate and its ordered system operations.
@@ -183,6 +196,9 @@ func ExecuteNormal(ctx context.Context, chain core.ChainContext, parent *types.H
 	}
 	candidate.OriginStorageRoot = db.GetStorageRoot(frozen.Origin)
 	candidate.setReceiptBlockHash()
+	if size := candidate.Block.Size(); size > params.MaxBlockSize {
+		return candidate, &BlockSizeError{Excess: size - params.MaxBlockSize}
+	}
 	return candidate, nil
 }
 
@@ -206,6 +222,11 @@ func (candidate *Candidate) executeBlockBody(evm *vm.EVM, txs types.Transactions
 	accesses := candidate.Accesses
 	if err := candidate.applyTransactions(evm, txs, frozen.Fees); err != nil {
 		return nil, nil, err
+	}
+	if frozen.AfterTransactions != nil {
+		if err := frozen.AfterTransactions(txs, candidate.Receipts); err != nil {
+			return nil, nil, err
+		}
 	}
 	post := uint32(len(txs) + 1) // #nosec G115 -- transaction count bounded by block gas limit.
 	withdrawals := frozen.Withdrawals
@@ -372,6 +393,7 @@ func (candidate *Candidate) applyTransactions(evm *vm.EVM, txs types.Transaction
 			return err
 		}
 	}
+	candidate.ExecutionGas, candidate.StateGas = pool.CumulativeExecution(), pool.CumulativeState()
 	candidate.Header.GasUsed = pool.Used()
 	return nil
 }

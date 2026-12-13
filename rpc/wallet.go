@@ -10,6 +10,8 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	gethmath "github.com/ethereum/go-ethereum/common/math"
+	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 
 	"github.com/ethereum/go-ethereum/rpc"
@@ -80,11 +82,26 @@ func (a *ethAPI) EstimateGas(ctx context.Context, args callArgs, ref *rpc.BlockN
 	if err != nil {
 		return 0, err
 	}
+	capGas := h.GasLimit
+	if ref == nil {
+		policy := view.ExecutionParameters()
+		capGas, err = policy.AdmissionLimit(h.GasLimit)
+		if err != nil {
+			return 0, err
+		}
+		next := types.CopyHeader(h)
+		next.GasLimit, err = policy.NextGasLimit(h.GasLimit)
+		if err != nil {
+			return 0, err
+		}
+		next.BaseFee = eip1559.CalcBaseFee(n.Config(), h)
+		h = next
+	}
 	msg, err := args.message(h, n.Config().ChainID)
 	if err != nil {
 		return 0, err
 	}
-	gas, revert, err := n.EstimateGas(ctx, h, db, msg)
+	gas, revert, err := n.EstimateGas(ctx, h, db, msg, capGas)
 	if errors.Is(err, vm.ErrExecutionReverted) {
 		return 0, callRevert{revert}
 	}

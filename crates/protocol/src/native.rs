@@ -102,6 +102,51 @@ struct Custody {
     penalty: u64,
     unpaid: u64,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, RlpDecodable, TreeHash)]
+pub struct ExecutionParameters {
+    pub target_gas_limit: u64,
+    pub max_transactions: u64,
+    pub max_candidate_bytes: u64,
+}
+impl ExecutionParameters {
+    pub fn next_gas_limit(self, parent: u64) -> Result<u64> {
+        ensure!(
+            (30_000_000..=self.target_gas_limit).contains(&parent)
+                && self.target_gas_limit <= i64::MAX as u64
+                && (1024..=65536).contains(&self.max_transactions)
+                && (crate::normal::MIN_CANDIDATE_BYTES..=crate::normal::MAX_CANDIDATE_BYTES)
+                    .contains(&self.max_candidate_bytes),
+            "invalid execution parameters"
+        );
+        Ok(parent + (parent / 1024 - 1).min(self.target_gas_limit - parent))
+    }
+    fn update(&mut self, v: [u64; 5]) -> bool {
+        if v[..3] == [0; 3] || v[3..] != [0; 2] {
+            return false;
+        }
+        let mut next = *self;
+        for (field, value) in [
+            &mut next.target_gas_limit,
+            &mut next.max_transactions,
+            &mut next.max_candidate_bytes,
+        ]
+        .into_iter()
+        .zip(v)
+        {
+            if value != 0 {
+                if value <= *field {
+                    return false;
+                }
+                *field = value;
+            }
+        }
+        if next.next_gas_limit(self.target_gas_limit).is_err() {
+            return false;
+        }
+        *self = next;
+        true
+    }
+}
 #[derive(RlpDecodable)]
 struct Config {
     ledger: Ledger,
@@ -117,6 +162,7 @@ struct Config {
     minimum: u64,
     max_bid: u64,
     beneficiary: [u8; 20],
+    execution: ExecutionParameters,
 }
 
 pub struct NativeParent<'a> {
@@ -183,6 +229,9 @@ impl<'a> NativeParent<'a> {
             config,
             members,
         };
+        state
+            .execution()
+            .next_gas_limit(state.execution().target_gas_limit)?;
         state.commit_table()?;
         ensure!(state.root()? == parent, "native table commitment mismatch");
         Ok(state)
@@ -255,6 +304,7 @@ impl<'a> NativeParent<'a> {
             (namespace::HEAP_SIZE, c.ledger.heap.tree_hash_root()),
             (namespace::HUB_CONSUMPTION, c.consumed.tree_hash_root()),
             (namespace::DA, c.da.tree_hash_root()),
+            (namespace::EXECUTION, c.execution.tree_hash_root()),
         ] {
             put(ns, &[], root.0)?;
         }
@@ -262,6 +312,9 @@ impl<'a> NativeParent<'a> {
     }
     pub fn root(&self) -> Result<Hash> {
         self.frontier.root().map_err(anyhow::Error::msg)
+    }
+    pub fn execution(&self) -> ExecutionParameters {
+        self.config.execution
     }
     pub fn validator(&self) -> &crate::KeyRecord {
         &self.config.validator
@@ -299,7 +352,6 @@ impl<'a> NativeParent<'a> {
                 && !m.discipline.restricted
                 && !m.discipline.exiting
                 && m.discipline.jail_until <= open
-                && b.amount > 0
                 && b.amount <= self.config.max_bid
                 && m.bond
                     .active
@@ -320,12 +372,28 @@ impl<'a> NativeParent<'a> {
         outbox: Option<crate::bridge::Checkpoint>,
     ) -> Result<Effects> {
         self.bidder(&r.winner.bid, r.open.open_time)?;
+        ensure!(
+            r.open.max_candidate_bytes == self.execution().max_candidate_bytes,
+            "Open differs from parent byte limit"
+        );
+        let input =
+            if r.header.kind != 2 && r.body.predicate != crate::normal::INVALID_CANDIDATE_SSZ {
+                use ssz::Decode;
+                let input = crate::normal::Input::from_ssz_bytes(&r.original_input)
+                    .map_err(|_| anyhow::anyhow!("invalid candidate input"))?;
+                ensure!(
+                    (input.transactions.len() as u64 > self.execution().max_transactions)
+                        == (r.body.predicate == crate::normal::INVALID_TRANSACTION_COUNT),
+                    "candidate transaction count contradicts result"
+                );
+                Some(input)
+            } else {
+                None
+            };
         let fault = r.body.key_reveal_fault()?;
         let key_penalty = r.header.kind == 3 && fault.is_some();
         let resolved = if r.header.kind == 1 || key_penalty {
-            use ssz::Decode;
-            let input = crate::normal::Input::from_ssz_bytes(&r.original_input)
-                .map_err(|_| anyhow::anyhow!("invalid candidate input"))?;
+            let input = input.context("missing canonical candidate")?;
             let policy = crate::SignaturePolicy::for_profile(r.open.protocol_profile)?;
             let keys = self.resolve_key_reveals(
                 &input.key_reveals,
@@ -524,5 +592,57 @@ mod tests {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod execution_tests {
+    use super::ExecutionParameters;
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct Update {
+        values: [String; 5],
+        accepted: bool,
+        expected: [String; 3],
+    }
+    #[test]
+    fn execution_parameters() {
+        let parse = |v: String| v.parse::<u64>().unwrap();
+        let mut p = ExecutionParameters {
+            target_gas_limit: 60_000_000,
+            max_transactions: 4096,
+            max_candidate_bytes: 1048576,
+        };
+        let rows: Vec<[String; 3]> = serde_json::from_str(include_str!(
+            "../../../spec/testvectors/execution-parameters/gas-limit.json"
+        ))
+        .unwrap();
+        for row in rows {
+            let [parent, target, expected] = row.map(parse);
+            let policy = ExecutionParameters {
+                target_gas_limit: target,
+                ..p
+            };
+            assert_eq!(
+                policy.next_gas_limit(parent).ok(),
+                (expected != 0).then_some(expected)
+            );
+        }
+        let updates: Vec<Update> = serde_json::from_str(include_str!(
+            "../../../spec/testvectors/execution-parameters/parameter-updates.json"
+        ))
+        .unwrap();
+        for row in updates {
+            assert_eq!(p.update(row.values.map(parse)), row.accepted);
+            assert_eq!(
+                [
+                    p.target_gas_limit,
+                    p.max_transactions,
+                    p.max_candidate_bytes
+                ],
+                row.expected.map(parse)
+            );
+        }
     }
 }

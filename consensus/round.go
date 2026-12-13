@@ -3,6 +3,7 @@ package consensus
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"math"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/core"
 	elstate "github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/holiman/uint256"
 
 	"github.com/metisl2/metis/execution"
@@ -20,16 +22,16 @@ import (
 )
 
 const (
-	MaxCandidateBytes = protocol.MaxCandidateBytes
-
 	BidWindowSeconds       = 2
 	SelectionWindowSeconds = 1
 	revealWindowSeconds    = 2
 )
 const (
-	InvalidCandidateSSZ  = protocol.InvalidCandidateSSZPredicate
-	InvalidExecutionHash = protocol.InvalidExecutionHashPredicate
-	InvalidKeyReveal     = protocol.InvalidKeyRevealPredicate
+	InvalidCandidateSSZ       = protocol.InvalidCandidateSSZPredicate
+	InvalidExecutionHash      = protocol.InvalidExecutionHashPredicate
+	InvalidKeyReveal          = protocol.InvalidKeyRevealPredicate
+	InvalidTransactionCount   = protocol.InvalidTransactionCountPredicate
+	InvalidExecutionBlockSize = protocol.InvalidExecutionBlockSizePredicate
 )
 
 // Round evaluates one auction against its authenticated parent.
@@ -89,11 +91,11 @@ type CandidateTransition struct {
 	Execution *execution.Candidate
 }
 
-func Open(head protocol.Head, validatorKey protocol.KeyRecord, image *genesis.Image, parent *types.Header, publication common.Hash, start, attempt uint64) (protocol.Open, error) {
+func Open(head protocol.Head, validatorKey protocol.KeyRecord, image *genesis.Image, parent *types.Header, publication common.Hash, start, attempt, maxBytes uint64) (protocol.Open, error) {
 	if attempt == 0 || head.H == math.MaxUint64 || start < head.Time || start > math.MaxUint64-8 {
 		return protocol.Open{}, errors.New("invalid Open height or time")
 	}
-	if parent == nil || parent.Time == math.MaxUint64 {
+	if maxBytes < protocol.MinCandidateBytes || maxBytes > protocol.MaxCandidateBytes || parent == nil || parent.Root != head.ExecutionRoot || parent.Hash() != head.ExecutionHash || parent.Time == math.MaxUint64 {
 		return protocol.Open{}, errors.New("execution parent unavailable")
 	}
 	executionTime := max(parent.Time+1, start)
@@ -108,13 +110,19 @@ func Open(head protocol.Head, validatorKey protocol.KeyRecord, image *genesis.Im
 	if err != nil {
 		return protocol.Open{}, err
 	}
-	return protocol.Open{ValidatorKeyID: validatorKey.KeyID, Instance: image.ConsensusProfile().Instance, ProtocolProfile: proto, ExecutionProfile: exec, Parent: head, Height: head.H + 1, Attempt: attempt, OpenTime: start, ExecutionTime: executionTime, BidDeadline: start + BidWindowSeconds, SelectionDeadline: start + BidWindowSeconds + SelectionWindowSeconds, RevealWindow: revealWindowSeconds, Pacing: 1, PublicationPlan: publication, HeightContext: contextID, MaxCandidateBytes: MaxCandidateBytes}, nil
+	return protocol.Open{ValidatorKeyID: validatorKey.KeyID, Instance: image.ConsensusProfile().Instance, ProtocolProfile: proto, ExecutionProfile: exec, Parent: head, Height: head.H + 1, Attempt: attempt, OpenTime: start, ExecutionTime: executionTime, BidDeadline: start + BidWindowSeconds, SelectionDeadline: start + BidWindowSeconds + SelectionWindowSeconds, RevealWindow: revealWindowSeconds, Pacing: 1, PublicationPlan: publication, HeightContext: contextID, MaxCandidateBytes: maxBytes}, nil
 }
 
 // ValidateOpenEnvelope returns the execution parent used to reconstruct the Open.
 func (n Round) ValidateOpenEnvelope(o protocol.Open) (*types.Header, error) {
 	parent := n.Chain.CurrentHeader()
-	expected, err := Open(n.Head, n.Native.ValidatorKey, n.Image, parent, o.PublicationPlan, o.OpenTime, o.Attempt)
+	if parent == nil {
+		return nil, errors.New("execution parent unavailable")
+	}
+	if err := n.Native.Execution.Validate(parent.GasLimit); err != nil {
+		return nil, err
+	}
+	expected, err := Open(n.Head, n.Native.ValidatorKey, n.Image, parent, o.PublicationPlan, o.OpenTime, o.Attempt, n.Native.Execution.MaxCandidateBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -312,6 +320,9 @@ func (n Round) checkReplayCandidate(ctx context.Context, r *protocol.ReplayRecor
 	if !bytes.Equal(raw, r.OriginalInput) {
 		return nil, InvalidCandidateSSZ, nil, nil
 	}
+	if uint64(len(input.Transactions)) > n.Native.Execution.MaxTransactions {
+		return nil, InvalidTransactionCount, nil, nil
+	}
 	var request state.RequestContext
 	if finalized {
 		fault, openErr := r.Body.KeyRevealFault()
@@ -335,7 +346,10 @@ func (n Round) checkReplayCandidate(ctx context.Context, r *protocol.ReplayRecor
 	if input.BidGwei != r.Winner.Bid.Amount {
 		return nil, 0, nil, errors.New("candidate quote differs")
 	}
-	t, err := n.preExecuteNormal(ctx, &r.Open, r.Winner.Bid.SequencerIndex, &input, request)
+	t, err := n.preExecuteNormal(ctx, &r.Open, r.Winner.Bid.SequencerIndex, &input, request, nil)
+	if _, oversized := errors.AsType[*execution.BlockSizeError](err); oversized && t != nil {
+		return t, InvalidExecutionBlockSize, nil, nil
+	}
 	if err != nil {
 		return nil, 0, nil, err
 	}
@@ -364,8 +378,24 @@ func (n Round) finalizeReplay(open *protocol.Open, selected *protocol.Selection,
 	return protocol.ResultHeader{NetworkID: n.Image.ConsensusProfile().Instance, Kind: kind, Height: open.Height, Time: now, ParentID: n.Head.BlockID, ConsensusRoot: common.Hash(native.Tree.Root()), ExecutionHash: hash, BodyRoot: bodyRoot}, nil
 }
 
-func Better(a, b protocol.SignedBid) bool {
-	return a.Bid.Amount > b.Bid.Amount || a.Bid.Amount == b.Bid.Amount && a.Bid.SequencerIndex < b.Bid.SequencerIndex
+func tieScore(parent common.Hash, height, index uint64) common.Hash {
+	var suffix [16]byte
+	binary.LittleEndian.PutUint64(suffix[:], height)
+	binary.LittleEndian.PutUint64(suffix[8:], index)
+	return crypto.Keccak256Hash([]byte("METIS_BID_TIE_V1"), parent[:], suffix[:])
+}
+
+func Better(o protocol.Open, a, b protocol.SignedBid) bool {
+	if a.Bid.Amount != b.Bid.Amount {
+		return a.Bid.Amount > b.Bid.Amount
+	}
+	i, j := a.Bid.SequencerIndex, b.Bid.SequencerIndex
+	return winsTie(i, j, tieScore(o.Parent.BlockID, o.Height, i), tieScore(o.Parent.BlockID, o.Height, j))
+}
+
+func winsTie(i, j uint64, a, b common.Hash) bool {
+	cmp := a.Cmp(b)
+	return cmp < 0 || cmp == 0 && i < j
 }
 
 func RecoveryNotice(r *protocol.Record, round, now uint64) (protocol.RecoveryNotice, error) {

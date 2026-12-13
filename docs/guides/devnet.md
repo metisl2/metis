@@ -31,6 +31,54 @@ The devnet script initializes the network directory with `build/metis-devnet ini
 
 To create a separate devnet, pass a new `--dir` at startup. To run it alongside an existing devnet, select an unused port range with `--base-port` on first startup. Use the same directory to check status, export, restart, or stop.
 
+## Execution limits and Sequencer pricing
+
+Use a fresh directory for this development profile. Stop the previous devnet, keep its data separate, rebuild with `make devnet-fixture-build`, then start with `node tools/devnet/network.mjs start --dir build/execution-devnet`. Recreate snapshots from that network. Every member needs the same new Genesis commitments, including native namespace 29. Old development histories and snapshots lack that leaf.
+
+The following fragment shows the local defaults for a Sequencer's `network.json`. Restart the member after changing the file. For fixed pricing set `mode` to `fixed`. Amounts are whole Gwei. A zero local maximum leaves the protocol maximum in force. An empty block has no ordinary transactions, even when it contains KeyReveals.
+
+```json
+{
+  "sequencer": {
+    "bid": {
+      "mode": "adaptive",
+      "base_bid_gwei": 0,
+      "share_bps": 7000,
+      "min_profit_gwei": 0,
+      "max_bid_gwei": 0,
+      "bond_reserve_gwei": 0,
+      "fixed": { "empty_gwei": 0, "funded_gwei": 2 }
+    }
+  },
+  "TxPool": {
+    "AccountSlots": 16,
+    "AccountQueue": 64,
+    "PriceBump": 10,
+    "GlobalSlots": 16384,
+    "GlobalQueue": 4096
+  }
+}
+```
+
+A node can bid zero at MinBond if otherwise eligible. Fixed and adaptive modes share the same Bond and MaxBid caps. The adaptive mode shares realized priority fees and counts a fully payable fixed reward only toward the profit floor. Check [local diagnostics](node-observability.md#execution-and-bid-diagnostics) before increasing traffic. Pool sizes are local settings. Governance never resizes them or tops up Bond.
+
+### Increase the execution budget
+
+**Accepted increases are irreversible.** First check `metis_getNativeConfig` at the intended consensus height. The Hub Owner can prepare a Family 5 call with the SDK. Supply a configured viem public client and the deployed Hub address for this network.
+
+```ts
+import { encodeExecutionUpdate, encodeSetParameters, getExecutionConfig } from "@metisl2/sdk/execution";
+
+const current = await getExecutionConfig(client);
+const data = encodeSetParameters(...encodeExecutionUpdate({
+  targetGasLimit: 90_000_000n,
+  maxTransactions: 8192n,
+  maxCandidateBytes: 2_097_152n,
+}, current));
+```
+
+Omit any unchanged field. Send the encoded call to L2RequestHub only after checking capacity and proof readiness. Read the queued sequence from the transaction and check `metis_getRequest` by sequence after native consumption. Earlier requests in the same block can change the outcome. A successful transaction alone only confirms submission. Recheck `metis_getNativeConfig` at the acceptance height. Starting from 60,000,000, expect current gas 60,000,000 and next gas 60,058,592. Count and byte limits apply to the next Open. Only NORMAL advances actual gas.
+
 ## Rustack-backed Go Tests
 
 With Docker running, `make test-go` starts an isolated Rustack container for the Go suite and removes it on exit. Use `bash tools/executor/kms.sh` for the focused KMS checks, or `bash tools/executor/kms.sh go test -count=1 ./internal/noderun -run '^TestKMSOperatorNormalReplay$'` to run the operator refusal and replay test alone. Build the Solidity artifacts with `make contracts-build` before running the focused suite.

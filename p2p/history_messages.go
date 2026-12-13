@@ -42,6 +42,9 @@ func (h *Host) fetchBundle(ctx context.Context, id peer.ID, height uint64, call 
 	if err != nil {
 		return b, err
 	}
+	if m.Content.Length > replayBundleLimit {
+		return b, errors.Join(ErrInvalidBundle, errors.New("replay bundle exceeds encoded limit"))
+	}
 	raw, err := h.fetchObject(ctx, id, height, 0, replayBundleType, m, false, call)
 	if err != nil {
 		return b, err

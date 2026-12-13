@@ -35,6 +35,7 @@
     {"id":25,"name":"PendingRotationBySequencer","identity":["index:u64"],"value":"u64","absentUntil":"pending rotation"},
     {"id":26,"name":"PendingValidatorKey","identity":[],"value":"u64","absentUntil":"pending appointment"},
     {"id":27,"name":"PendingKeyCount","identity":[],"value":"u64","genesisValue":0},
-    {"id":28,"name":"PendingKeySequences","identity":[],"value":"Vector[uint64,16]","encoding":"ascending nonzero sequences with zero tail","genesisValue":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}
+    {"id":28,"name":"PendingKeySequences","identity":[],"value":"Vector[uint64,16]","encoding":"ascending nonzero sequences with zero tail","genesisValue":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]},
+    {"id":29,"name":"ExecutionParameters","identity":[],"value":["targetGasLimit:u64","maxTransactions:u64","maxCandidateBytes:u64"]}
   ]
 }

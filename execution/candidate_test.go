@@ -40,7 +40,11 @@ func TestCandidateTransactions(t *testing.T) {
 	coinbase := common.HexToAddress("0x1234")
 
 	parentID := img.Commitments.GenesisBlockID
-	h, err := execution.NormalHeader(bc.Config(), parent, 7, parentID, parent.Time+1, coinbase)
+	native, err := img.BidState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := execution.NormalHeader(bc.Config(), parent, 7, parentID, parent.Time+1, coinbase, native.Execution)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +176,11 @@ func BenchmarkNormalWithoutKeyRequests(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	header, err := execution.NormalHeader(chain.Config(), parent, 0, img.Commitments.GenesisBlockID, parent.Time+1, common.Address{19: 0x42})
+	native, err := img.BidState()
+	if err != nil {
+		b.Fatal(err)
+	}
+	header, err := execution.NormalHeader(chain.Config(), parent, 0, img.Commitments.GenesisBlockID, parent.Time+1, common.Address{19: 0x42}, native.Execution)
 	if err != nil {
 		b.Fatal(err)
 	}

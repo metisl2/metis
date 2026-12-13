@@ -20,7 +20,7 @@
     ]
   ],
   "candidateField": "List[KeyRevealCommitment,16]",
-  "maximumCandidateBytes": 1048576,
+  "maximumCandidateBytes": 8388608,
   "ordering": "strictly increasing sequence",
   "p2p": {
     "prefix": "/metis/<instance>/<consensusGenesis>/<executionGenesis>/dev/1/",
@@ -90,13 +90,15 @@
       "authenticated historical parent, public auction, Selection and applicable delivery window",
       "historical winner signature over Bid and payload commitment",
       "complete candidate matching the signed descriptor",
-      "canonical candidate SSZ"
+      "canonical candidate SSZ within the authenticated parent transaction count"
     ],
     "checkOrder": [
       "signature and complete candidate descriptor verification",
       "canonical SSZ (predicate 1 on failure)",
+      "transaction count against parent policy (predicate 4 on overflow, no sidecars)",
       "parent KeyReveal authentication (predicate 3 requires an established fault)",
       "candidate quote and NORMAL execution",
+      "assembled execution block RLP size (predicate 5 above 8388608 bytes)",
       "execution hash mismatch (predicate 2)"
     ],
     "objectiveErrors": [
@@ -192,7 +194,7 @@
   },
   "candidateDelivery": {
     "encoding": "SSZ",
-    "format": "Container[originalInput:ByteList[1048576],keyRevealWitnesses:List[KeyRevealSidecar,16]]",
+    "format": "Container[originalInput:ByteList[8388608],keyRevealWitnesses:List[KeyRevealSidecar,16]]",
     "maximumBytes": 2229608,
     "signedDescriptor": "originalInput only",
     "receipt": "canonical Candidate and authenticated preimages for each inspected cryptographic check through the first objective fault"

@@ -165,15 +165,27 @@ func TestCandidateLayout(t *testing.T) {
 }
 
 func TestCandidateTransactionLimit(t *testing.T) {
-	for _, n := range []uint32{1024, 1025} {
+	for _, n := range []uint32{65536, 65537} {
 		raw := common.FromHex("010000000000000010000000")
 		raw = binary.LittleEndian.AppendUint32(raw, 16+5*n)
 		for i := range n {
 			raw = binary.LittleEndian.AppendUint32(raw, 4*n+i)
 		}
 		raw = append(raw, make([]byte, n)...)
-		if err := protocol.UnmarshalSSZ(new(protocol.Input), raw); (err == nil) != (n == 1024) {
+		if err := protocol.UnmarshalSSZ(new(protocol.Input), raw); (err == nil) != (n == 65536) {
 			t.Fatalf("%d transactions: %v", n, err)
+		}
+	}
+}
+
+func TestCandidateSingleTransactionBytes(t *testing.T) {
+	for _, n := range []uint32{1<<20 - 1, 1 << 20, 1<<20 + 1} {
+		raw := common.FromHex("010000000000000010000000")
+		raw = binary.LittleEndian.AppendUint32(raw, 20+n)
+		raw = binary.LittleEndian.AppendUint32(raw, 4)
+		raw = append(raw, make([]byte, n)...)
+		if err := protocol.UnmarshalSSZ(new(protocol.Input), raw); (err == nil) != (n <= 1<<20) {
+			t.Fatalf("%d bytes in one transaction: %v", n, err)
 		}
 	}
 }

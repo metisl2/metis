@@ -96,7 +96,7 @@ func (n *Auction) proposal(ctx context.Context, clock Clock, offer Offer, r *pro
 	}
 	return trial.Winner, true, nil
 }
-func freezeBids(entries []protocol.SignedBid, validate func(protocol.SignedBid) bool) []protocol.SignedBid {
+func freezeBids(o protocol.Open, entries []protocol.SignedBid, validate func(protocol.SignedBid) bool) []protocol.SignedBid {
 	valid := make([]bool, len(entries))
 	jobs := make(chan int)
 	var workers sync.WaitGroup
@@ -126,6 +126,6 @@ func freezeBids(entries []protocol.SignedBid, validate func(protocol.SignedBid) 
 	for _, entry := range highest {
 		ordered = append(ordered, entry)
 	}
-	sort.Slice(ordered, func(i, j int) bool { return Better(ordered[i], ordered[j]) })
+	sort.Slice(ordered, func(i, j int) bool { return Better(o, ordered[i], ordered[j]) })
 	return ordered
 }

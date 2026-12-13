@@ -95,9 +95,11 @@ type KeyRevealFaultLocator struct {
 }
 
 const (
-	InvalidCandidateSSZPredicate  uint8 = 1
-	InvalidExecutionHashPredicate uint8 = 2
-	InvalidKeyRevealPredicate     uint8 = 3
+	InvalidCandidateSSZPredicate       uint8 = 1
+	InvalidExecutionHashPredicate      uint8 = 2
+	InvalidKeyRevealPredicate          uint8 = 3
+	InvalidTransactionCountPredicate   uint8 = 4
+	InvalidExecutionBlockSizePredicate uint8 = 5
 )
 
 func (l KeyRevealFaultLocator) Valid() bool {

@@ -201,14 +201,24 @@ func signFixtureNetwork(t *testing.T, m *Manifest) {
 		signFixtureRole(t, m.Instance, uint64(i+1), member.Owner, &member.Role)
 	}
 }
+func TestGenesisAtMinimumBond(t *testing.T) {
+	image, err := Build(writeManifest(t, func(m *Manifest) { setAllBonds(m, m.MinBondGwei) }), authorityPath, evidencePath, "../contracts/out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := image.BidState()
+	if err != nil || s.ValidateBid(1, 0) != nil || s.ValidateBid(1, 1) == nil {
+		t.Fatal("only zero should be eligible", err)
+	}
+}
+
 func TestRejectGenesisInputs(t *testing.T) {
 	badKey := make([]byte, 1951)
 	for _, tc := range []struct {
 		name, want string
 		edit       func(*Manifest)
 	}{
-		{"bond below minimum", "no positive eligible bid", func(m *Manifest) { setAllBonds(m, m.MinBondGwei-1) }},
-		{"no excess", "no positive eligible bid", func(m *Manifest) { setAllBonds(m, m.MinBondGwei) }},
+		{"bond below minimum", "no eligible bidder or zero maximum bid", func(m *Manifest) { setAllBonds(m, m.MinBondGwei-1) }},
 		{"jail duration outside profile", "genesis duration outside profile range", func(m *Manifest) { m.Economics.JailSeconds = state.MaxDurationSeconds + 1 }},
 		{"principal delay outside profile", "genesis duration outside profile range", func(m *Manifest) { m.Economics.WithdrawalDelaySeconds = state.MaxDurationSeconds + 1 }},
 		{"missing operations owner", "missing genesis role", func(m *Manifest) { m.OperationsVaultOwner = common.Address{} }},
@@ -218,7 +228,7 @@ func TestRejectGenesisInputs(t *testing.T) {
 		{"key reveal timeout outside profile", "invalid genesis key reveal fee or timeout", func(m *Manifest) {
 			m.Economics.KeyRevealTimeout = state.MaxKeyRevealTimeout + 1
 		}},
-		{"no positive bid", "no positive eligible bid", func(m *Manifest) { m.MaxBidGwei = 0 }},
+		{"no positive bid", "no eligible bidder or zero maximum bid", func(m *Manifest) { m.MaxBidGwei = 0 }},
 		{"invalid validator", "incorrect native public key length", func(m *Manifest) { m.Validator.Key = badKey }},
 		{"invalid second sequencer key", "incorrect native public key length", func(m *Manifest) { m.Sequencers[1].Key = badKey }},
 		{"duplicate sequencer key", "invalid sequencer identity", func(m *Manifest) {

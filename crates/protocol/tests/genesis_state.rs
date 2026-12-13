@@ -83,7 +83,7 @@ fn verify_records(manifest: &str, commitments: &str, records: &str) {
             5 => &[8, 8, 1],
             6 => &[8, 8],
             7 => &[8; 4],
-            8 => &[8; 3],
+            8 | 29 => &[8; 3],
             10 | 13 | 14 | 17 | 27 => &[8],
             11 => &[8, 1, 1, 1],
             12 => &[20, 8],
@@ -150,6 +150,7 @@ fn verify_records(manifest: &str, commitments: &str, records: &str) {
         assert!(rest.is_empty());
         assert_eq!(cur.as_slice(), expected);
     }
+    assert!(namespaces.remove(&(29, vec![])));
     for ns in 3..=17 {
         if matches!(ns, 4 | 5 | 11 | 12) {
             for index in 1..=manifest["Sequencers"].as_array().unwrap().len() as u64 {

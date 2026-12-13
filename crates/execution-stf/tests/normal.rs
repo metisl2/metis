@@ -31,9 +31,53 @@ fn encode_raw_list(items: &[&[u8]]) -> Vec<u8> {
 }
 
 #[test]
+fn oversized_execution_block() -> Result<()> {
+    // Isolated high-gas parent, pinned by the Go and Rust vector. The winner
+    // actually signed the reconstructed hash, so a hash-only test cannot pass.
+    let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../spec/testvectors/execution-parameters/oversized.json.gz");
+    let output = Command::new("gzip").arg("-dc").arg(file).output()?;
+    ensure!(output.status.success(), "cannot read size fixture");
+    let v: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let parent = common_head(&v["Parent"])?;
+    let head = common_head(&v["Head"])?;
+    let record: Bytes = serde_json::from_value(v["Record"].clone())?;
+    let witness: Bytes = serde_json::from_value(v["Witness"].clone())?;
+    let header: Bytes = serde_json::from_value(v["CandidateHeader"].clone())?;
+    let r = ReplayRecord::decode_canonical(&record)?;
+    assert_eq!(
+        r.body.predicate,
+        metis_protocol::normal::INVALID_EXECUTION_BLOCK_SIZE
+    );
+    assert_eq!(
+        r.winner.bid.execution_hash,
+        alloy_primitives::keccak256(&header).0
+    );
+    let ctx = || replay::ReplayContext {
+        instance: r.header.network_id.into(),
+        chain_id: 761001,
+        execution_genesis: 0,
+        outbox_domain: None,
+        upgrades: [0, 0],
+        release_code: &[],
+        publication_plan: r.open.publication_plan.into(),
+        updated_source: None,
+        projection: None,
+        origin_storage_root: None,
+        da_price: serde_json::from_value(v["Price"].clone()).unwrap(),
+    };
+    let (verified, block) = replay::verify(&parent, ctx(), &record, &witness, &header, &[])?;
+    assert_eq!(verified, head);
+    assert_eq!(verified.execution_hash, parent.execution_hash);
+    assert!(block.is_none());
+    assert!(replay::verify(&parent, ctx(), &record, &witness, &[], &[]).is_err());
+    Ok(())
+}
+
+#[test]
 fn signed_normals() -> Result<()> {
     for (sample, height, public) in [
-        ("wallet-interval", 9, "normal-public.json"),
+        ("wallet-interval", 10, "normal-public.json"),
         ("full-block-interval", 4, "public.json"),
         ("state-block-interval", 4, "public.json"),
     ] {
@@ -580,7 +624,8 @@ fn request_histories() -> Result<()> {
         let expiry = name == "TestKeyRevealExpiry.json.gz";
         let seeded = name == "TestSeededKeyRevealDifferential.json.gz";
         let maximum_expiry = name == "TestMaximumKeyRevealExpiryWork.json.gz";
-        let mut unsigned = (fee_lifecycle
+        let mut unsigned = (name == "TestExecutionGovernance.json.gz"
+            || fee_lifecycle
             || deferred_admission
             || maximum_fee_work
             || fee_repricing

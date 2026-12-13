@@ -3,7 +3,7 @@ use crate::{key_reveal::KeyRevealFaultLocator, payload::ObjectDescriptor};
 use ssz_derive::{Decode, Encode};
 use ssz_types::{
     VariableList,
-    typenum::{U2, U16, U1024, U1048576},
+    typenum::{U2, U16, U65536, U1048576, U8388608},
 };
 use tree_hash_derive::TreeHash;
 
@@ -12,11 +12,16 @@ const NOTICE_LEAD_SECONDS: u64 = 1;
 pub const INVALID_CANDIDATE_SSZ: u8 = 1;
 pub const INVALID_EXECUTION_HASH: u8 = 2;
 pub const INVALID_KEY_REVEAL: u8 = 3;
+pub const INVALID_TRANSACTION_COUNT: u8 = 4;
+pub const INVALID_EXECUTION_BLOCK_SIZE: u8 = 5;
+pub const MIN_CANDIDATE_BYTES: u64 = 1 << 20;
+pub const MAX_CANDIDATE_BYTES: u64 = 8 << 20;
 
 pub use crate::signature::Signature;
 pub(crate) const BASE_REPLAY_SIGNATURE_COUNT: usize = 2;
-pub const MAX_RECORD_BYTES: usize = 2 << 20;
-pub type OriginalBytes = VariableList<u8, U1048576>;
+pub const MAX_RECORD_BYTES: usize = 12 << 20;
+pub type TransactionBytes = VariableList<u8, U1048576>;
+pub type CandidateBytes = VariableList<u8, U8388608>;
 
 #[derive(
     Clone,
@@ -93,7 +98,7 @@ pub struct Open {
 #[derive(Debug, Decode, Encode, TreeHash)]
 pub struct Input {
     pub bid_gwei: u64,
-    pub transactions: VariableList<OriginalBytes, U1024>,
+    pub transactions: VariableList<TransactionBytes, U65536>,
     pub key_reveals: VariableList<crate::key_reveal::KeyRevealCommitment, U16>,
 }
 
@@ -151,7 +156,7 @@ pub struct ReplayRecord {
     pub open: Open,
     pub winner: SignedBid,
     pub selection: Selection,
-    pub original_input: OriginalBytes,
+    pub original_input: CandidateBytes,
     pub body: ResultBody,
     pub header: Header,
     pub signature: Signature,
@@ -255,7 +260,7 @@ pub struct ReplayInputs {
     pub open: Open,
     pub winner: ReplayBid,
     selection: Selection,
-    pub original_input: OriginalBytes,
+    pub original_input: CandidateBytes,
     pub body: ResultBody,
     pub header: Header,
 }
@@ -407,7 +412,9 @@ impl ReplayInputs {
         match (self.header.kind, self.body.predicate) {
             (2, 0) if self.original_input.is_empty() => return Ok(Vec::new()),
             (3, INVALID_CANDIDATE_SSZ) => return Ok(Vec::new()),
-            (1, 0) | (3, INVALID_EXECUTION_HASH | INVALID_KEY_REVEAL) => {}
+            (1, 0)
+            | (3, INVALID_TRANSACTION_COUNT)
+            | (3, INVALID_EXECUTION_HASH | INVALID_EXECUTION_BLOCK_SIZE | INVALID_KEY_REVEAL) => {}
             _ => {
                 return Err(anyhow!(
                     "result differs from key reveal authentication schema"
@@ -420,6 +427,10 @@ impl ReplayInputs {
             input.as_ssz_bytes().as_slice() == &self.original_input[..],
             "noncanonical key reveal authentication candidate"
         );
+        if self.body.predicate == INVALID_TRANSACTION_COUNT {
+            self.body.key_reveal_fault()?;
+            return Ok(Vec::new());
+        }
         let mut count = input.key_reveals.len();
         let mut fault_outcome = KeyRevealOutcome::Valid;
         if let Some(fault) = self.body.key_reveal_fault()? {
@@ -740,7 +751,7 @@ impl ReplayInputs {
                 && o.bid_deadline.checked_add(1) == Some(o.selection_deadline)
                 && o.reveal_window == 2
                 && o.pacing == 1
-                && o.max_candidate_bytes == 1 << 20,
+                && (MIN_CANDIDATE_BYTES..=MAX_CANDIDATE_BYTES).contains(&o.max_candidate_bytes),
             "invalid frozen Open context"
         );
         let body = &self.body;
@@ -843,7 +854,14 @@ impl ReplayInputs {
                     (h.kind, body.predicate, canonical),
                     (1, 0, true)
                         | (3, INVALID_CANDIDATE_SSZ, false)
-                        | (3, INVALID_EXECUTION_HASH | INVALID_KEY_REVEAL, true)
+                        | (
+                            3,
+                            INVALID_EXECUTION_HASH
+                                | INVALID_EXECUTION_BLOCK_SIZE
+                                | INVALID_TRANSACTION_COUNT
+                                | INVALID_KEY_REVEAL,
+                            true
+                        )
                 ),
                 "candidate encoding contradicts signed result"
             );

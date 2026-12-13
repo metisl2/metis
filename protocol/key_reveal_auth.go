@@ -28,7 +28,8 @@ func (r *ReplayRecord) KeyRevealAuthStatements() ([]KeyRevealAuthStatement, erro
 		CommitResult(r.Header.Kind) == InvalidPayload && r.Body.Predicate == InvalidCandidateSSZPredicate:
 		return nil, nil
 	case CommitResult(r.Header.Kind) == Normal && r.Body.Predicate == 0,
-		CommitResult(r.Header.Kind) == InvalidPayload && (r.Body.Predicate == InvalidExecutionHashPredicate || r.Body.Predicate == InvalidKeyRevealPredicate):
+		CommitResult(r.Header.Kind) == InvalidPayload && r.Body.Predicate == InvalidTransactionCountPredicate,
+		CommitResult(r.Header.Kind) == InvalidPayload && (r.Body.Predicate == InvalidExecutionHashPredicate || r.Body.Predicate == InvalidExecutionBlockSizePredicate || r.Body.Predicate == InvalidKeyRevealPredicate):
 	default:
 		return nil, errors.New("result differs from key reveal authentication schema")
 	}
@@ -43,6 +44,9 @@ func (r *ReplayRecord) KeyRevealAuthStatements() ([]KeyRevealAuthStatement, erro
 	fault, err := r.Body.KeyRevealFault()
 	if err != nil {
 		return nil, err
+	}
+	if r.Body.Predicate == InvalidTransactionCountPredicate {
+		return nil, nil
 	}
 	count := len(input.KeyReveals)
 	faultOutcome := KeyRevealValid

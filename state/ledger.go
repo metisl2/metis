@@ -34,6 +34,7 @@ const (
 	PendingValidatorKeyNamespace        uint16 = 26
 	PendingKeyCountNamespace            uint16 = 27
 	PendingKeySequencesNamespace        uint16 = 28
+	ExecutionNamespace                  uint16 = 29
 	MaxPendingPrincipal                        = 1<<31 - 1 // Fixed bound for consensus heap indexes across architectures.
 	PaymentLimit                               = 16
 	MaturityLimit                              = 16
@@ -278,6 +279,9 @@ func (s *BidState) commitConfig() error {
 	}
 	econ := struct{ Slash, Reward, Jail, Delay, KeyRevealTimeout uint64 }{s.SlashGwei, s.FixedReward, s.JailSeconds, s.Delay, s.KeyRevealTimeout}
 	if err := putValue(&s.Tree, EconomicsNamespace, nil, &econ); err != nil {
+		return err
+	}
+	if err := putValue(&s.Tree, ExecutionNamespace, nil, &s.Execution); err != nil {
 		return err
 	}
 	if err := putValue(&s.Tree, DANamespace, nil, &s.DA); err != nil {

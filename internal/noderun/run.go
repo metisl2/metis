@@ -139,6 +139,7 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 	}
 	if s.pool != nil {
 		s.pool.Telemetry = metrics
+		s.workers.Go(func() { s.pool.MonitorCapacity(ctx) })
 	}
 	gateway := cfg.Role == GatewayRole
 	defer func() {
@@ -242,6 +243,9 @@ func (s *service) openHost(cfg MemberConfig, dir string) error {
 	s.host, err = p2p.NewHost(key, s.node.RouteAuthority(), listen, tcpListen, s.gateways, cfg.Role == GatewayRole, announced...)
 	if err == nil {
 		s.host.SetTelemetry(s.metrics)
+		if cfg.ReplayWitnessBytes == 0 && s.retention.Mode == HistoryArchive {
+			cfg.ReplayWitnessBytes = p2p.ArchiveReplayWitnessBytes
+		}
 		s.host.ConfigureWitnessStore(filepath.Join(dir, "witness-transfer"), cfg.ReplayWitnessBytes)
 	}
 	return err
@@ -453,7 +457,7 @@ func (s *service) openRole(ctx context.Context, cfg MemberConfig, dir string, im
 	var err error
 	if cfg.Role == ObserverRole || cfg.Role == GatewayRole {
 		if cfg.Public {
-			s.pool, err = txpool.New(s.node.InstalledView, 0)
+			s.pool, err = txpool.NewConfigured(s.node.InstalledView, 0, cfg.TxPool)
 		}
 		return err
 	}
@@ -467,6 +471,10 @@ func (s *service) openRole(ctx context.Context, cfg MemberConfig, dir string, im
 		}
 		return nil
 	}
-	s.pool, err = txpool.New(s.node.InstalledView, cfg.OperatorIndex)
+	s.prices = consensus.DefaultPoolBidPrices()
+	if cfg.Sequencer.Bid != nil {
+		s.prices = *cfg.Sequencer.Bid
+	}
+	s.pool, err = txpool.NewConfigured(s.node.InstalledView, cfg.OperatorIndex, cfg.TxPool)
 	return err
 }

@@ -11,6 +11,9 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/txpool"
+
 	"github.com/libp2p/go-libp2p/core/peer"
 	ma "github.com/multiformats/go-multiaddr"
 	mafmt "github.com/multiformats/go-multiaddr-fmt"
@@ -18,8 +21,12 @@ import (
 )
 
 type Config struct {
-	SignatureVerifier  string    `json:",omitempty"`
-	RPC                RPCConfig `json:",omitzero"`
+	Sequencer struct {
+		Bid *consensus.PoolBidPrices `json:"bid,omitempty"`
+	} `json:"sequencer,omitzero"`
+	TxPool             txpool.Limits `json:",omitzero"`
+	SignatureVerifier  string        `json:",omitempty"`
+	RPC                RPCConfig     `json:",omitzero"`
 	History            HistoryConfig
 	ReplayWitnessBytes uint64 `json:",omitempty"`
 	Listen, Announce   string
@@ -121,6 +128,11 @@ func (c *Config) resolvePaths() error {
 }
 
 func (c Config) validate() error {
+	if c.Sequencer.Bid != nil {
+		if err := c.Sequencer.Bid.Validate(); err != nil {
+			return err
+		}
+	}
 	if _, err := c.retention(); err != nil {
 		return err
 	}

@@ -16,7 +16,7 @@ const DEVELOPMENT_CODEC_VERSION: u32 = 1;
 const STREAM_EXTENT_BYTES: usize = 4;
 /// Maximum encoded or expanded batch size in bytes.
 pub const MAX_BATCH_BYTES: usize = 16 << 20;
-const MAX_SEGMENT_BYTES: usize = 4 << 20;
+const MAX_SEGMENT_BYTES: usize = 16 << 20;
 const DICTIONARY_COUNT_BYTES: usize = 4;
 const DICTIONARY_ENTRY_HEADER_BYTES: usize = 2 + 32 + 4;
 

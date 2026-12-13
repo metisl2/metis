@@ -3,9 +3,11 @@ package p2p
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha3"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/metisl2/metis/protocol"
 )
@@ -98,7 +100,7 @@ func checkAuctionFrame[T selectionRequest | AuctionEnvelope | protocol.PublicAuc
 func TestFrameBoundaries(t *testing.T) {
 	var out bytes.Buffer
 	raw := bytes.Repeat([]byte("original"), 512)
-	if err := writeFrame(&out, responseFrame, raw, candidateLimit, true); err != nil {
+	if err := writeFrame(&out, responseFrame, raw, protocol.MaxCandidateBytes, true); err != nil {
 		t.Fatal(err)
 	}
 	valid := out.Bytes()
@@ -108,7 +110,7 @@ func TestFrameBoundaries(t *testing.T) {
 		allow bool
 		limit uint32
 	}{
-		{"truncated", valid[:len(valid)-1], true, candidateLimit}, {"compression forbidden", valid, false, candidateLimit}, {"declared original exceeds limit", valid, true, 512}, {"nonminimal prefix", append([]byte{valid[0] | 128, 0}, valid[1:]...), true, candidateLimit}, {"overflow", bytes.Repeat([]byte{255}, 10), true, candidateLimit},
+		{"truncated", valid[:len(valid)-1], true, protocol.MaxCandidateBytes}, {"compression forbidden", valid, false, protocol.MaxCandidateBytes}, {"declared original exceeds limit", valid, true, 512}, {"nonminimal prefix", append([]byte{valid[0] | 128, 0}, valid[1:]...), true, protocol.MaxCandidateBytes}, {"overflow", bytes.Repeat([]byte{255}, 10), true, protocol.MaxCandidateBytes},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := readFrame(bufio.NewReader(bytes.NewReader(tc.data)), responseFrame, tc.limit, tc.allow); err == nil {
@@ -170,5 +172,31 @@ func TestTransactionResponseFrames(t *testing.T) {
 	}
 	if err := writeTransactions(new(bytes.Buffer), make([]byte, TxResponseLimit+1)); err == nil {
 		t.Fatal("oversize response accepted")
+	}
+}
+
+func TestLargeReplayStreams(t *testing.T) {
+	server, client := newTransportPeer(t), newTransportPeer(t)
+	if err := client.Connect(t.Context(), peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	// Exercise both wire buffers on a partially compressible recovery response.
+	record := make([]byte, protocol.MaxRecordBytes)
+	copy(record, sha3.SumSHAKE256([]byte("record"), len(record)-(1<<20)))
+	server.Handle(Recover, func(peer.ID, []byte) ([]byte, error) { return record, nil })
+	got, err := client.Call(t.Context(), server.ID(), Recover, []byte{1})
+	if err != nil || !bytes.Equal(got, record) {
+		t.Errorf("recover: received %d bytes, %v", len(got), err)
+	}
+	publication := make([]byte, replayPublicationLimit)
+	server.Handle(Publish, func(_ peer.ID, raw []byte) ([]byte, error) {
+		if bytes.Equal(raw, publication) {
+			return []byte{1}, nil
+		}
+		return nil, nil
+	})
+	got, err = client.Call(t.Context(), server.ID(), Publish, publication)
+	if err != nil || !bytes.Equal(got, []byte{1}) {
+		t.Errorf("publish: acknowledgement %x, %v", got, err)
 	}
 }

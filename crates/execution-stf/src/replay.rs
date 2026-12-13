@@ -6,9 +6,10 @@ use crate::{
 use alloy_consensus::Header;
 use alloy_eips::eip7685::Requests;
 use alloy_primitives::{B256, Bytes, keccak256};
-use alloy_rlp::{decode_exact, encode};
+use alloy_rlp::{Encodable, decode_exact, encode};
 use anyhow::{Context as _, Result, ensure};
 use metis_protocol::normal::{Bid, ReplayIdentity, ReplayInputs, ReplayRecord, WitnessSections};
+use metis_protocol::normal::{INVALID_EXECUTION_BLOCK_SIZE, INVALID_EXECUTION_HASH};
 
 /// Network inputs come from the authenticated genesis. Source inputs must come
 /// from the parent's authenticated History Facts and L1Origin cursor.
@@ -122,6 +123,7 @@ impl<'a> ReplayWitness<'a> {
         );
         let el = ParentExecution::open(sections.execution, parent.execution_hash.into(), parent.e)?;
         let prev = &el.header;
+        let expected_gas = native.execution().next_gas_limit(prev.gas_limit)?;
         ensure!(
             prev.state_root.0 == parent.execution_root,
             "execution parent root mismatch"
@@ -153,7 +155,10 @@ impl<'a> ReplayWitness<'a> {
                     == head.consensus_root,
                 "CL-only post root mismatch"
             );
-            if record.body.predicate != metis_protocol::normal::INVALID_EXECUTION_HASH {
+            if !matches!(
+                record.body.predicate,
+                INVALID_EXECUTION_HASH | INVALID_EXECUTION_BLOCK_SIZE
+            ) {
                 ensure!(
                     raw_header.is_empty() && requests.is_empty(),
                     "unexpected candidate opening"
@@ -181,7 +186,7 @@ impl<'a> ReplayWitness<'a> {
                     == native.beneficiary(&record.winner.bid, record.open.open_time)?
                 && h.mix_hash == B256::ZERO
                 && h.parent_beacon_block_root == Some(parent.block_id.into())
-                && h.gas_limit == prev.gas_limit
+                && h.gas_limit == expected_gas
                 && h.difficulty.is_zero()
                 && h.nonce.is_zero()
                 && h.extra_data.is_empty()
@@ -251,8 +256,26 @@ impl<'a> ReplayWitness<'a> {
             .map(|tx| Bytes::copy_from_slice(tx))
             .collect::<Vec<_>>();
         let candidate_hash = keccak256(raw_header);
+        let tx_len: usize = txs
+            .iter()
+            .map(|tx| {
+                if tx.first().is_some_and(|b| *b >= 0xc0) {
+                    tx.len()
+                } else {
+                    tx.length()
+                }
+            })
+            .sum();
+        let body_len = raw_header.len()
+            + alloy_rlp::length_of_length(tx_len)
+            + tx_len
+            + 1
+            + effects.withdrawals.length();
+        let oversized = body_len + alloy_rlp::length_of_length(body_len) > 8_388_608;
         ensure!(
-            (candidate_hash.0 == record.winner.bid.execution_hash) == (kind == 1),
+            oversized == (record.body.predicate == INVALID_EXECUTION_BLOCK_SIZE)
+                && (oversized
+                    || (candidate_hash.0 == record.winner.bid.execution_hash) == (kind == 1)),
             "candidate contradicts signed execution judgment"
         );
         let number = h.number;

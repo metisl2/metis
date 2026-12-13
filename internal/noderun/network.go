@@ -47,6 +47,7 @@ func (wallClock) WaitUntil(ctx context.Context, at uint64) error {
 }
 
 type service struct {
+	prices                 consensus.PoolBidPrices
 	signatureMaintenance   sync.Mutex
 	lastSignatureDiskDelta int64
 	lastSignerDiskDelta    int64
@@ -357,8 +358,13 @@ func (s *service) receiveOpen(ctx context.Context, id peer.ID, route protocol.Si
 		return protocol.SignedBid{}, err
 	}
 	ctx, end := telemetry.Start(ctx, "auction", "bid")
-	bid, err := s.node.BuildPoolBid(ctx, wallClock{}, s.signer, s.pool, o.Open, o.Signature, s.index, consensus.PoolBidPrices{EmptyGwei: 1, FundedGwei: 2})
-	end(telemetry.Result(err))
+	bid, err := s.node.BuildPoolBid(ctx, wallClock{}, s.signer, s.pool, o.Open, o.Signature, s.index, s.prices)
+	if err != nil && (errors.Is(ctx.Err(), context.DeadlineExceeded) || (wallClock{}).Now() > o.Open.BidDeadline) {
+		end("timeout")
+		telemetry.Log(ctx, slog.LevelWarn, "bid build timeout", "height", o.Open.Height, "attempt", o.Open.Attempt)
+	} else {
+		end(telemetry.Result(err))
+	}
 	return bid, err
 }
 

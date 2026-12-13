@@ -24,9 +24,9 @@ var (
 func newKeyRequestState(t *testing.T) BidState {
 	t.Helper()
 	s := BidState{
-		KeyRevealTimeout: 256,
-		ValidatorKey:     protocol.KeyRecord{Algorithm: 1, KeyID: [32]byte{1}},
-		Tree:             *New(keyRequestNetwork),
+		Execution: protocol.ExecutionParameters{TargetGasLimit: 60000000, MaxTransactions: 4096, MaxCandidateBytes: 1048576}, KeyRevealTimeout: 256,
+		ValidatorKey: protocol.KeyRecord{Algorithm: 1, KeyID: [32]byte{1}},
+		Tree:         *New(keyRequestNetwork),
 		Members: map[uint64]Member{
 			1: {Key: protocol.KeyRecord{Algorithm: 1, KeyID: [32]byte{2}}, Owner: Address(requestOwner), Permission: true},
 		},

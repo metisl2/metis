@@ -45,6 +45,7 @@ type NativeConfig struct {
 	Custody                             Custody
 	MinBond, MaxBid                     uint64
 	Validator                           Address
+	Execution                           protocol.ExecutionParameters
 }
 type BidState struct {
 	NativeConfig
@@ -92,8 +93,8 @@ func (next *BidState) award(index, amount uint64) error {
 		return err
 	}
 	key := RewardKey{Kind: ValidatorBidClaimable, Beneficiary: next.Validator}
-	if err := next.credit(key, amount); err != nil {
-		return err
+	if amount > 0 {
+		return next.credit(key, amount)
 	}
 	return nil
 }
@@ -104,7 +105,7 @@ func (parent BidState) SequencerBeneficiary(index, openTime uint64) (Address, er
 	if m.JailUntil > openTime {
 		return Address{}, errors.New("sequencer jailed at open")
 	}
-	if err := parent.ValidateBid(index, 1); err != nil {
+	if err := parent.ValidateBid(index, 0); err != nil {
 		return Address{}, err
 	}
 	if m.Beneficiary == (Address{}) || m.Exited {
@@ -115,7 +116,7 @@ func (parent BidState) SequencerBeneficiary(index, openTime uint64) (Address, er
 
 func (parent BidState) ValidateBid(index, amount uint64) error {
 	member, ok := parent.Members[index]
-	if !ok || member.Exiting || member.SlashRestricted || !member.Permission || amount == 0 || amount > parent.MaxBid || member.ActiveGwei < parent.MinBond || amount > member.ActiveGwei-parent.MinBond {
+	if !ok || member.Exiting || member.SlashRestricted || !member.Permission || member.Exited || amount > parent.MaxBid || member.ActiveGwei < parent.MinBond || amount > member.ActiveGwei-parent.MinBond {
 		return errors.New("bid outside parent budget")
 	}
 	return nil
@@ -181,6 +182,9 @@ func (s *BidState) credit(k RewardKey, amount uint64) error {
 
 // RestoreCommitments rebuilds the mutable native leaves on a fresh Genesis tree.
 func (s *BidState) RestoreCommitments() error {
+	if err := s.Execution.Validate(s.Execution.TargetGasLimit); err != nil {
+		return err
+	}
 	if len(s.Members) == 0 || len(s.Members) > protocol.MaxSequencers {
 		return errors.New("invalid native snapshot size")
 	}

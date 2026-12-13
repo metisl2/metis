@@ -14,7 +14,14 @@ import (
 )
 
 func (n *Node) open(start, attempt uint64) (protocol.Open, error) {
-	return consensus.Open(n.head, n.native.ValidatorKey, n.image, n.CurrentHeader(), n.source.parentRoot, start, attempt)
+	parent := n.CurrentHeader()
+	if parent == nil {
+		return protocol.Open{}, errors.New("execution parent unavailable")
+	}
+	if err := n.native.Execution.Validate(parent.GasLimit); err != nil {
+		return protocol.Open{}, err
+	}
+	return consensus.Open(n.head, n.native.ValidatorKey, n.image, parent, n.source.parentRoot, start, attempt, n.native.Execution.MaxCandidateBytes)
 }
 
 func (n *Node) Produce(ctx context.Context, clock consensus.Clock, validator, sequencer *rolesigner.Signer, input protocol.Input, witnesses ...protocol.KeyRevealSidecar) ([]byte, error) {

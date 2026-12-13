@@ -1,8 +1,11 @@
 package state
 
 import (
+	"encoding/json"
 	"errors"
+	"os"
 	"reflect"
+	"strconv"
 	"testing"
 
 	"github.com/metisl2/metis/internal/testkeys"
@@ -81,6 +84,36 @@ func TestRestoreSequencerDuringExit(t *testing.T) {
 		got := next.Members[1]
 		if err != nil || ok == exiting || got.SlashRestricted != exiting || got.Exiting != exiting {
 			t.Fatalf("exiting=%t restored=%t discipline=%+v error=%v", exiting, ok, got.Discipline, err)
+		}
+	}
+}
+
+func TestExecutionParameterUpdates(t *testing.T) {
+	var rows []struct {
+		Values   [5]string
+		Accepted bool
+		Expected [3]string
+	}
+	raw, err := os.ReadFile("../spec/testvectors/execution-parameters/parameter-updates.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		t.Fatal(err)
+	}
+	s := newKeyRequestState(t)
+	for i, row := range rows {
+		var values [5]uint64
+		for j, v := range row.Values {
+			values[j], err = strconv.ParseUint(v, 10, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		got := s.parameters(5, values)
+		p := s.Execution
+		if got != row.Accepted || [3]string{strconv.FormatUint(p.TargetGasLimit, 10), strconv.FormatUint(p.MaxTransactions, 10), strconv.FormatUint(p.MaxCandidateBytes, 10)} != row.Expected {
+			t.Fatalf("update %d: %+v %t", i, p, got)
 		}
 	}
 }

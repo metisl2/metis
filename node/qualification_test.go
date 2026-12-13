@@ -82,6 +82,13 @@ func TestMinBondIntervals(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(dir, filename), raw, 0600); err != nil {
 				t.Fatal(err)
 			}
+			public, err := json.MarshalIndent(p, "", "  ")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(height, 10)+".public.json"), append(public, '\n'), 0600); err != nil {
+				t.Fatal(err)
+			}
 		} else {
 			want, err := os.ReadFile(filepath.Join("../spec/testvectors/minbond-interval", filename))
 			if err != nil {

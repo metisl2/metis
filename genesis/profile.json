@@ -6,7 +6,11 @@
   },
   "AuthenticationVersion": "0x425abacc2f463da983b2586904df67616b80eeea8620a0f3ecdfab11e54dd47c",
   "BlockIDDomain": "0x4d455449535f424c4f434b5f4944000000000000000000000000000000000000",
-  "ExecutionGasLimit": 60000000,
+  "ExecutionParameters": {
+    "TargetGasLimit": 60000000,
+    "MaxTransactions": 4096,
+    "MaxCandidateBytes": 1048576
+  },
   "OriginCapacity": 16,
   "SystemAddresses": {
     "SystemCaller": "0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE",

@@ -720,6 +720,7 @@ impl NativeParent<'_> {
             {
                 self.config.key_reveal_timeout = v[0];
             }
+            5 => return self.config.execution.update(v),
             _ => return false,
         }
         true

@@ -96,15 +96,26 @@ try {
   const openings = join(work, "maximum-record-openings.json");
   const fullBlock = join(work, "full-block-interval");
   mkdirSync(fullBlock);
-  execFileSync("go", ["test", "-count=1", "./node", "-run", "^(" + requests.join("|") + ")$"], {
-    env: {
-      ...env,
-      METIS_REQUEST_HISTORY_EXPORT: join(work, "requests"),
-      METIS_MAX_RECORD_OPENINGS: openings,
-      METIS_FULL_BLOCK_EXPORT: fullBlock,
+  execFileSync(
+    "go",
+    [
+      "test",
+      "-count=1",
+      "./node",
+      "-run",
+      "^(" + [...requests, "TestExecutionBlockSize"].join("|") + ")$",
+    ],
+    {
+      env: {
+        ...env,
+        METIS_REQUEST_HISTORY_EXPORT: join(work, "requests"),
+        METIS_MAX_RECORD_OPENINGS: openings,
+        METIS_EXECUTION_VECTOR_EXPORT: work,
+        METIS_FULL_BLOCK_EXPORT: fullBlock,
+      },
+      stdio: "inherit",
     },
-    stdio: "inherit",
-  });
+  );
   if (rebuild) {
     for (const kind of ["source", "gloas"]) {
       const archive = kind + "-history.tar.gz";
@@ -183,6 +194,10 @@ try {
   for (const file of generatedGenesisFiles(work)) {
     copyFileSync(join(work, file), join(genesis, file));
   }
+  copyFileSync(
+    join(work, "oversized.json.gz"),
+    join(vectors, "execution-parameters/oversized.json.gz"),
+  );
   copyFileSync(openings, join(vectors, "da/maximum-record-openings.json"));
   const fullBlockVectors = join(vectors, "full-block-interval");
   copyFileSync(fullBlockArchive, join(fullBlockVectors, "history.tar.gz"));

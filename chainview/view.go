@@ -53,7 +53,7 @@ func (v *View) PublicKey(key protocol.KeyRecord) ([]byte, error) {
 
 func (v *View) ExecutionChain() execution.Chain { return v.Chain }
 func (v *View) EstimateOpen(parent *types.Header, root common.Hash, now uint64) (protocol.Open, error) {
-	return consensus.Open(v.head, v.native.ValidatorKey, v.image, parent, root, max(now, v.head.Time), protocol.FirstAttempt)
+	return consensus.Open(v.head, v.native.ValidatorKey, v.image, parent, root, max(now, v.head.Time), protocol.FirstAttempt, v.native.Execution.MaxCandidateBytes)
 }
 
 func (v *View) SequencerBeneficiary(index, openTime uint64) (common.Address, error) {
@@ -107,3 +107,5 @@ func (n *View) LedgerStateAt(ctx context.Context, height uint64) (protocol.Head,
 	}
 	return n.backend.ReplayLedger(ctx, target)
 }
+
+func (v *View) ExecutionParameters() protocol.ExecutionParameters { return v.native.Execution }
