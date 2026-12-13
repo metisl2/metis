@@ -15,6 +15,7 @@ import (
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
+	"github.com/metisl2/metis/state"
 )
 
 func TestDirectDecodeOrder(t *testing.T) {
@@ -287,4 +288,31 @@ func validatorSigner(t *testing.T, dir string, b byte) *rolesigner.Signer {
 		t.Fatal(err)
 	}
 	return s
+}
+
+func TestCandidateByteLimit(t *testing.T) {
+	var m state.Member
+	m.Permission, m.ActiveGwei, m.Beneficiary[0] = true, 3, 1
+	r := Round{Native: &state.BidState{Members: map[uint64]state.Member{1: m}}}
+	r.Native.MinBond, r.Native.MaxBid = 1, 2
+	open := protocol.Open{MaxCandidateBytes: protocol.MaxCandidateBytes}
+	id := common.Hash{1}
+	bid := protocol.Bid{SequencerIndex: 1, Amount: 1, AuctionID: id}
+	for _, size := range []int{protocol.MaxCandidateBytes, protocol.MaxCandidateBytes + 1} {
+		raw, err := protocol.MarshalSSZ(&protocol.Input{BidGwei: 1, Transactions: [][]byte{make([]byte, size-16-4)}})
+		if err != nil || len(raw) != size {
+			t.Fatalf("candidate length %d: %v", len(raw), err)
+		}
+		d := protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, raw)
+		bid.Payload = protocol.PayloadCommitment(protocol.Hash(id), d, nil)
+		if err := r.validateBid(&open, id, bid, d); (err == nil) != (size == protocol.MaxCandidateBytes) {
+			t.Fatalf("candidate %d: %v", size, err)
+		}
+		if size == protocol.MaxCandidateBytes {
+			raw[len(raw)-1]++
+			if err := r.validateBid(&open, id, bid, protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, raw)); err == nil {
+				t.Fatal("accepted stale commitment")
+			}
+		}
+	}
 }

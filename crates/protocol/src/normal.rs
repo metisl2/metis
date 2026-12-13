@@ -92,8 +92,6 @@ pub struct Open {
 }
 #[derive(Debug, Decode, Encode, TreeHash)]
 pub struct Input {
-    pub coinbase: [u8; 20],
-    pub random: Root,
     pub bid_gwei: u64,
     pub transactions: VariableList<OriginalBytes, U1024>,
     pub key_reveals: VariableList<crate::key_reveal::KeyRevealCommitment, U16>,

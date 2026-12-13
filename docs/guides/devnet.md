@@ -37,7 +37,7 @@ With Docker running, `make test-go` starts an isolated Rustack container for the
 
 ## Validator and Sequencer Signing Keys
 
-Each core member sets `Algorithm` to `1` and reads its ML-DSA-65 public key from `PublicKey` in `operator.json`. Encode the 1,952-byte key as 0x-prefixed hex. For a local key, set `KeyFile` to the Metis Keystore V1 file and `PasswordFile` to its password file. Relative paths resolve against the member directory. Set `Coinbase` to the execution address used in new bids. For AWS KMS, use `KMSKeyARN` with an immutable `ML_DSA_65` key ARN in place of the two file fields. The node uses the AWS SDK credential chain and compares the backend public key with the configured value before opening the journal. An unresolved KMS signing response stops operator signing. Preserve the journal for recovery.
+Each core member sets `Algorithm` to `1` and reads its ML-DSA-65 public key from `PublicKey` in `operator.json`. Encode the 1,952-byte key as 0x-prefixed hex. For a local key, set `KeyFile` to the Metis Keystore V1 file and `PasswordFile` to its password file. Relative paths resolve against the member directory. Remove `Coinbase` from operator.json. The Owner uses `configurePayout` to set the Sequencer’s RewardBeneficiary. For AWS KMS, use `KMSKeyARN` with an immutable `ML_DSA_65` key ARN in place of the two file fields. The node uses the AWS SDK credential chain and compares the backend public key with the configured value before opening the journal. An unresolved KMS signing response stops operator signing. Preserve the journal for recovery.
 
 Devnet initialization creates `operator.key` and `operator.password` for each fixture operator. The fixture keys are public development inputs. Existing member configurations are preserved on restart. Start a new devnet directory for the KeyReveal fee Profile so both chains initialize the new escrow and pending-request state at Genesis.
 
@@ -134,6 +134,12 @@ Use `metis-node status --datadir DATA` to inspect retention coverage and waiting
 Validator and Sequencer members default to `archive`. To cap the number of stored state Witnesses, stop the member, merge `{"Mode":"full","Witness":1024}` into `History` in its `network.json`, and restart it. Omit `Witness` to use 1,024 heights. Set it to zero to disable automatic eviction. Keep `CLState` and `State` omitted or zero. Signing recovery uses complete CL/EL state and the signer journal, and the node rejects positive state windows for a signing member.
 
 Check `metis_witness_pruned_through_height` on the member's metrics endpoint. The local `/committed/<height>` endpoint still serves retained signed history after the corresponding state Witness has aged out of `/archive/<height>`. Use an Archive with coverage of the height for historical Witness queries. The separate finalized signature-retirement settings continue to govern original signatures and signer duties.
+
+## Contract execution environment
+
+On Metis, `block.prevrandao` always returns zero and provides no entropy. Never use it to generate randomness or detect the Merge. Hashing this constant adds no entropy. Check branches that assume a nonzero value before porting a contract.
+
+For NORMAL blocks, `block.coinbase`, RPC `miner`, address warming and execution tips use the same parent RewardBeneficiary. Several Sequencers can share this address. Use the signed SequencerIndex and its authorized key to identify the producer. Historical calls use the selected header. A candidate estimate uses the configured member index and the current installed parent. A future winner can differ. Crediting fees does not invoke recipient code, but an explicit CALL can.
 
 ## Public RPC
 

@@ -697,7 +697,7 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 	archives[1].host.Handle(p2p.History, archives[1].history.Manifest)
 	archives[1].host.Handle(p2p.WitnessPage, archives[1].history.WitnessPage)
 	archives[1].host.Handle(p2p.Chunk, archives[1].history.Chunk)
-	pool, err := txpool.New(full.node.InstalledView, common.Address{})
+	pool, err := txpool.New(full.node.InstalledView, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

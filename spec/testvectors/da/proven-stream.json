@@ -1,7 +1,7 @@
 {
-  "source": "accepted-range.json",
-  "streamKeccak256": "0xb6fb556e68b8c972f894b382adead72c952fe95903944a2cb8c56dd53021ad51",
-  "encodedBytes": 1296,
-  "expandedBytes": 2106,
-  "recordCount": 2
+  "source": "current-range.json",
+  "encodedBytes": 1282,
+  "expandedBytes": 2054,
+  "recordCount": 2,
+  "streamKeccak256": "0xd0fe3a4b479c4e3c8b51a1865d1929142bfbf53d351f551ed3a5fc95d85b7664"
 }

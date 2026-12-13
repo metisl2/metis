@@ -142,7 +142,7 @@ func TestArchivedBatchGasRollback(t *testing.T) {
 		}
 	}
 	failed := signGas(lo)
-	pool, err := txpool.New(node.InstalledView, common.Address{})
+	pool, err := txpool.New(node.InstalledView, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +150,7 @@ func TestArchivedBatchGasRollback(t *testing.T) {
 	if id, err := pool.Admit(failed); err != nil || id != failed.Hash() {
 		t.Fatal("gas-limited transaction rejected by public pool", err)
 	}
-	selected, err := node.Transactions(pool, rec.Open, common.Address{})
+	selected, err := node.Transactions(pool, rec.Open, 1)
 	if err != nil || len(selected) != 1 || crypto.Keccak256Hash(selected[0]) != failed.Hash() {
 		t.Fatal("gas-limited transaction not selected from pool", err)
 	}
@@ -261,7 +261,7 @@ func TestArchivedBatchGasRollback(t *testing.T) {
 		t.Fatal("missing fee ledger counters in storage layout", deltas)
 	}
 	fee := original[0].DAFee
-	if fee.Sign() <= 0 || signed == input.Coinbase {
+	if fee.Sign() <= 0 || signed == bad.Header.Coinbase {
 		t.Fatal("expected fee-paying operator")
 	}
 	executionFee := new(big.Int).Mul(new(big.Int).SetUint64(bad.Receipts[0].GasUsed), execution.EffectiveGasPrice(bad.Header.BaseFee, tx.GasFeeCap(), tx.GasTipCap()))

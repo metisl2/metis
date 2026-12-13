@@ -559,8 +559,8 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
                     assert_eq!(keccak256(&raw).0, hdr.execution_hash);
                     let header = rlp_list(&raw);
                     assert_eq!(rlp_bytes(header[0]), execution_hash);
-                    assert_eq!(rlp_bytes(header[2]), input.coinbase);
-                    assert_eq!(rlp_bytes(header[13]), input.random);
+                    assert_eq!(rlp_bytes(header[2]), member.beneficiary);
+                    assert_eq!(rlp_bytes(header[13]), [0; 32]);
                     assert_eq!(decode_exact::<u64>(header[8]).unwrap(), e + 1);
                     assert_eq!(decode_exact::<u64>(header[11]).unwrap(), o.execution_time);
                     assert_eq!(rlp_bytes(header[19]), parent);
@@ -696,8 +696,8 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
                             decode_exact::<u64>(candidate[11]).unwrap(),
                             o.execution_time
                         );
-                        assert_eq!(rlp_bytes(candidate[2]), input.coinbase);
-                        assert_eq!(rlp_bytes(candidate[13]), input.random);
+                        assert_eq!(rlp_bytes(candidate[2]), member.beneficiary);
+                        assert_eq!(rlp_bytes(candidate[13]), [0; 32]);
                         let transactions: Vec<&[u8]> =
                             input.transactions.iter().map(|tx| &tx[..]).collect();
                         assert_eq!(

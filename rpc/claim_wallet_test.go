@@ -7,8 +7,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/ethereum/go-ethereum/common"
-
 	"github.com/metisl2/metis/genesis"
 	metisnode "github.com/metisl2/metis/node"
 	metisrpc "github.com/metisl2/metis/rpc"
@@ -63,7 +61,7 @@ func runArchiveCheck(t *testing.T, work, program, script string) {
 		t.Fatal(err)
 	}
 	defer func() { _ = node.Close() }()
-	pool, err := txpool.New(node.InstalledView, common.Address{})
+	pool, err := txpool.New(node.InstalledView, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -56,6 +56,11 @@ func (v *View) EstimateOpen(parent *types.Header, root common.Hash, now uint64) 
 	return consensus.Open(v.head, v.native.ValidatorKey, v.image, parent, root, max(now, v.head.Time), protocol.FirstAttempt)
 }
 
+func (v *View) SequencerBeneficiary(index, openTime uint64) (common.Address, error) {
+	a, err := v.native.SequencerBeneficiary(index, openTime)
+	return common.Address(a), err
+}
+
 func (v *View) EstimateContext() execution.NormalContext {
 	frozen := v.image.FrozenExecution()
 	frozen.PenaltyGwei = v.native.Custody.PendingPenaltyGwei

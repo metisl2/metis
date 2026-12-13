@@ -10,6 +10,8 @@ Implementation entry: [p2p/auction_messages.go](../../../p2p/auction_messages.go
 
 ### 5.1 PayloadInputCommitment and Original Byte Authentication
 
+CandidateInput is the SSZ container `(BidGwei: uint64, Transactions: List[ByteList[1048576], 1024], KeyReveals: List[KeyRevealCommitment, 16])`. Its fixed section holds the little-endian bid followed by offsets at bytes 8 and 12. The first offset is 16 and the second is 16 plus the encoded transaction list length. Bid 1 with empty lists encodes as `0x01000000000000001000000010000000`. The descriptor covers all these bytes. The signature binds the member separately. Rebuild Coinbase from that member in the authenticated Open parent and require zero mixHash, including when evaluating INVALID_EXECUTION_HASH. Never reuse a signed descriptor after changing the bytes.
+
 The winning Bid commits to the original candidate bytes and their descriptor. AuctionID already binds Open, including the frozen publication-plan commitment. The candidate contains signed Ethereum transaction bytes and ordered fixed KeyReveal commitments. Detached KeyReveal public keys and PoPs open those commitments without adding descriptor entries to the Bid. The separate L1 History Witness authenticates the publication facts.
 
 ```text
@@ -277,7 +279,7 @@ The original window and the RevealDeadline for each recovery round are frozen se
 
 ### 7.6 Reveal Delivery and Liability Classification
 
-Selected Sequencer provides direct streaming delivery of the preimage CandidateInput and the necessary Sidecar. First, it checks the corresponding Selection against the bounded descriptor, and verifies the existing signature commitments and precise bytes specified in §5.1 of this document; there is no need for an independent Reveal signature. The precise Anchor of prevRandao, coinbase, transactions, and the public Plan in the selected commitments must not be resampled, replaced, or re-encoded from the actual specification input. The auxiliary History Witness can independently retrieve or authenticate the same facts for replacement (see §5.5 of this document). Only after obtaining the complete preimage will the actual historical decoding, CL/EL independent replay, and objective illegal proof be performed.
+Selected Sequencer provides direct streaming delivery of the preimage CandidateInput and the necessary Sidecar. First, it checks the corresponding Selection against the bounded descriptor, and verifies the existing signature commitments and precise bytes specified in §5.1 of this document; there is no need for an independent Reveal signature. The original transactions, KeyReveal commitments and public Plan in the selected commitments must not be resampled, replaced, or re-encoded from the actual specification input. The auxiliary History Witness can independently retrieve or authenticate the same facts for replacement (see §5.5 of this document). Only after obtaining the complete preimage will the actual historical decoding, CL/EL independent replay, and objective illegal proof be performed.
 
 | Scenario | Processing |
 | --- | --- |
@@ -293,7 +295,7 @@ When no valid recovery authorization is available, the first complete and legiti
 
 ### 7.7 Sequencer Candidate Durable Storage and Cleanup
 
-The sequencer must persistently store its complete replayable preimage, precise Open/Plan, CandidateInput, necessary Sidecar, complete ordered descriptor preimage, ExecutionBlockHash, PayloadInputCommitment, SignedBid, and applicable historical context before issuing the SignedBid. The specification preimage is prepared before signing, and the signing result is persistently saved before transmission. Independent source authentication must be completed; the closure of the availability and authentication facts of the auxiliary History Witness is preserved according to §5.5 of this document, and there is no obligation to solidify its bytes within the candidate signing preimage. Any candidate that has been signed or issued must be restored to its original value; no other candidate can be reconstructed, transactions/coinbase/prevRandao/Sidecar or economic commitments cannot be modified.
+The sequencer must persistently store its complete replayable preimage, precise Open/Plan, CandidateInput, necessary Sidecar, complete ordered descriptor preimage, ExecutionBlockHash, PayloadInputCommitment, SignedBid, and applicable historical context before issuing the SignedBid. The specification preimage is prepared before signing, and the signing result is persistently saved before transmission. Independent source authentication must be completed; the closure of the availability and authentication facts of the auxiliary History Witness is preserved according to §5.5 of this document, and there is no obligation to solidify its bytes within the candidate signing preimage. Any candidate that has been signed or issued must be restored to its original value; no other candidate can be reconstructed, transactions/KeyReveals/Sidecar or economic commitments cannot be modified.
 
 | Candidate Status | Cleanup Rules |
 | --- | --- |

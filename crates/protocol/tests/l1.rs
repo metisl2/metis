@@ -7,6 +7,10 @@ fn fulu_genesis() {
         serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
     let mut e: Value =
         serde_json::from_str(include_str!("../../../spec/genesis/evidence.json")).unwrap();
+    assert_eq!(
+        e["header"]["mixHash"],
+        "0x66f7972da2e498ab188dc89ce137dcb44e450e6f1d2f54ca6851605ce95be8c9"
+    );
     let anchor = authenticate(&auth, &e).unwrap();
     assert_eq!(
         hex::encode(anchor.execution),

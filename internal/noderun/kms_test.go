@@ -41,7 +41,6 @@ func TestKMSOperatorNormalReplay(t *testing.T) {
 		t.Helper()
 		cfg := OperatorConfig{
 			Algorithm: protocol.MLDSA65Algorithm,
-			Coinbase:  common.Address{2, byte(index)},
 		}
 		dir := t.TempDir()
 		if remote {
@@ -93,9 +92,6 @@ func TestKMSOperatorNormalReplay(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = signer.Close() })
-		if signer.Address() != cfg.Coinbase {
-			t.Fatal("coinbase differs from the configured execution address")
-		}
 		authority := service.node.RouteAuthority()
 		peer := []byte(service.host.ID())
 		now := service.node.Head().Time
@@ -112,7 +108,7 @@ func TestKMSOperatorNormalReplay(t *testing.T) {
 	sequencer := open(1, SequencerRole, false)
 	parent := service.node.Head()
 	clock := nativeSigningClock(parent.Time)
-	input := protocol.Input{Coinbase: sequencer.Address(), BidGwei: 30}
+	input := protocol.Input{BidGwei: 30}
 	validator.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
 		if p == protocol.SelectionSigning && stage == "intent" {
 			if _, err := client.DisableKey(t.Context(), &kms.DisableKeyInput{KeyId: &arn}); err != nil {
@@ -210,4 +206,12 @@ func rustackValidatorGenesis(t *testing.T, client *kms.Client, arn string, publi
 		t.Fatal(err)
 	}
 	return network
+}
+
+func TestOperatorRejectsCoinbase(t *testing.T) {
+	for _, raw := range []string{`{"Coinbase":null}`, `{"coinbase":"0x0000000000000000000000000000000000000001"}`} {
+		if err := json.Unmarshal([]byte(raw), new(OperatorConfig)); err == nil {
+			t.Fatal("accepted obsolete payout configuration")
+		}
+	}
 }

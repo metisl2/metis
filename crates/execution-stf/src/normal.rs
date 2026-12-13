@@ -116,6 +116,10 @@ pub(super) fn execute_block(
         h.hash_slow() == execution_hash,
         "execution header hash mismatch"
     );
+    ensure!(
+        h.mix_hash == B256::ZERO && h.difficulty.is_zero(),
+        "invalid Metis execution randomness or difficulty"
+    );
     ensure!(h.parent_hash == parent_hash, "execution parent mismatch");
     ensure!(
         ordered_trie_root_encoded(transactions) == h.transactions_root,
@@ -237,7 +241,7 @@ pub(super) fn execute_block(
         timestamp: U256::from(h.timestamp),
         gas_limit: h.gas_limit,
         basefee: base_fee,
-        prevrandao: Some(h.mix_hash),
+        prevrandao: Some(B256::ZERO),
         slot_num: slot,
         ..Default::default()
     };
@@ -309,7 +313,6 @@ pub(super) fn execute_block(
         coinbase: h.beneficiary,
         treasury,
         operations_vault: profile.addresses["L2OperationsVault"],
-        random: h.mix_hash,
     };
     let mut meter = TransactionMeter::default();
     let mut results = Vec::with_capacity(transactions.len());
@@ -577,7 +580,9 @@ pub(super) fn authenticate_headers(
     headers.sort_unstable_by_key(|h| h.number);
     let header = headers.pop().context("missing execution parent header")?;
     ensure!(
-        header.hash_slow() == parent_hash && header.number == parent_number,
+        header.mix_hash == B256::ZERO
+            && header.hash_slow() == parent_hash
+            && header.number == parent_number,
         "execution parent mismatch"
     );
     let mut ancestors = std::collections::BTreeMap::from([(parent_number, parent_hash)]);
@@ -586,7 +591,9 @@ pub(super) fn authenticate_headers(
     for ancestor in headers.into_iter().rev() {
         number = number.checked_sub(1).context("ancestor before genesis")?;
         ensure!(
-            ancestor.number == number && ancestor.hash_slow() == expected_hash,
+            ancestor.mix_hash == B256::ZERO
+                && ancestor.number == number
+                && ancestor.hash_slow() == expected_hash,
             "ancestor chain mismatch"
         );
         ancestors.insert(number, expected_hash);

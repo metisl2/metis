@@ -37,7 +37,7 @@ func TestSeededKeyRevealDifferential(t *testing.T) {
 	rng := rand.New(rand.NewPCG(seed, 0))
 	f := newRequestHistory(t, testgenesis.Approved(t))
 	hub, escrow, vault := f.n.frozen.Hub, f.n.frozen.Escrow, f.n.frozen.OperationsVault
-	coinbase, refund := common.HexToAddress("0xb001"), common.HexToAddress("0xb002")
+	coinbase, refund := common.Address(f.n.native.Members[1].Beneficiary), common.HexToAddress("0xb002")
 	key := func(index byte) *ecdsa.PrivateKey {
 		t.Helper()
 		k, err := crypto.ToECDSA(common.Hash{31: index}.Bytes())
@@ -47,12 +47,11 @@ func TestSeededKeyRevealDifferential(t *testing.T) {
 		return k
 	}
 	index, signer := uint64(1), f.seq
-	blockCoinbase := coinbase
 	observe := func(reveals []revealFixture, txs ...[]byte) {
 		t.Helper()
 		refs, sidecars := revealInputs(t, f.n.profile.Instance, reveals)
 		f.block(consensus.Offer{Index: index, Signer: signer, KeyRevealWitnesses: sidecars, Input: protocol.Input{
-			BidGwei: 1, Coinbase: blockCoinbase, KeyReveals: refs, Transactions: txs,
+			BidGwei: 1, KeyReveals: refs, Transactions: txs,
 		}})
 		f.captureAccessList()
 		db := f.el()
@@ -81,7 +80,7 @@ func TestSeededKeyRevealDifferential(t *testing.T) {
 		}
 		liability := common.Hash{31: 2} // DepositEscrow.escrowLiability.
 		result.Slots[liability] = db.GetState(escrow, liability)
-		for _, address := range []common.Address{escrow, vault, coinbase, refund, f.other.Address()} {
+		for _, address := range []common.Address{escrow, vault, coinbase, refund, fixtureAddress(f.other)} {
 			result.Balances[address] = db.GetBalance(address).Bytes32()
 		}
 		if db.GetBalance(escrow).Cmp(new(uint256.Int).SetBytes(result.Slots[liability].Bytes())) < 0 {
@@ -138,8 +137,8 @@ func TestSeededKeyRevealDifferential(t *testing.T) {
 	owner := crypto.PubkeyToAddress(key(4).PublicKey)
 	observe(nil, f.tx(3, owner, 40_000_000, ""),
 		f.tx(4, hub, 0, "setParameters", uint64(4), [5]uint64{2}),
-		f.tx(4, hub, 0, "authorizeSequencerCreation", f.other.Address()),
-		f.tx(4, hub, 0, "revokeSequencerCreation", f.other.Address()),
+		f.tx(4, hub, 0, "authorizeSequencerCreation", fixtureAddress(f.other)),
+		f.tx(4, hub, 0, "revokeSequencerCreation", fixtureAddress(f.other)),
 		f.tx(3, hub, 1, "createSequencer", refund, refund, f.keyID(testkeys.PublicKey(key(10)))))
 	if f.replica.native.ConsumedSequence != 1 {
 		t.Fatal("revoked authorization allowed creation")
@@ -169,7 +168,6 @@ func TestSeededKeyRevealDifferential(t *testing.T) {
 
 	f.outcome(protocol.NoReveal, 1, f.seq)
 	index, signer = 2, f.other
-	blockCoinbase = vault
 	tip := big.NewInt(1 + rng.Int64N(127))
 	payment := new(big.Int).Add(f.keyRevealCharge(), tip)
 	observe(nil,
@@ -178,13 +176,12 @@ func TestSeededKeyRevealDifferential(t *testing.T) {
 		f.txWei(4, hub, payment, "appointValidator", refund, f.keyID(testkeys.PublicKey(key(31))), refund, tip),
 		f.txWei(4, hub, payment, "appointValidator", refund, f.n.native.ValidatorKey.KeyID, refund, tip),
 		f.txWei(byte(firstApplicant+applicants[0]), hub, payment, "setSequencerKey", uint64(3), f.keyID(testkeys.PublicKey(key(32))), refund, tip),
-		f.tx(byte(firstApplicant+applicants[0]), hub, 0, "nominateOwner", uint64(3), f.other.Address()))
-	blockCoinbase = coinbase
+		f.tx(byte(firstApplicant+applicants[0]), hub, 0, "nominateOwner", uint64(3), fixtureAddress(f.other)))
 	nomination := f.replica.native.ConsumedSequence
 	observe([]revealFixture{f.reveal(nomination-1, key(32))},
 		f.tx(3, hub, 0, "acceptOwner", uint64(3), nomination))
 	role := f.replica.native.Members[3]
-	if role.Owner != state.Address(f.other.Address()) || role.Key.KeyID != f.keyID(testkeys.PublicKey(key(32))) {
+	if role.Owner != state.Address(fixtureAddress(f.other)) || role.Key.KeyID != f.keyID(testkeys.PublicKey(key(32))) {
 		t.Fatal("same-height Reveal and AcceptOwner did not both apply")
 	}
 	observe(nil, f.tx(4, hub, 0, "setKeyRevealDAFee", new(big.Int)),

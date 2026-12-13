@@ -128,3 +128,52 @@ func TestResultBodyOmitsDAPrice(t *testing.T) {
 		t.Fatal("accepted the legacy priced body")
 	}
 }
+
+func TestCandidateLayout(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		txs    [][]byte
+		txHex  string
+		reveal bool
+	}{
+		{"empty", nil, "", false}, {"one", [][]byte{{1}}, "0400000001", false}, {"two", [][]byte{{1}, {2, 3}}, "0800000009000000010203", false}, {"reveal", nil, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := protocol.Input{BidGwei: 1, Transactions: tc.txs}
+			want := common.FromHex("01000000000000001000000010000000" + tc.txHex)
+			binary.LittleEndian.PutUint32(want[12:], uint32(len(want)))
+			if tc.reveal {
+				in.KeyReveals = []protocol.KeyRevealCommitment{{Sequence: 7, Algorithm: 1}}
+				want = append(want, 7, 0, 0, 0, 0, 0, 0, 0, 1, 0)
+				want = append(want, make([]byte, 64)...)
+			}
+			raw, err := protocol.MarshalSSZ(&in)
+			if err != nil || !bytes.Equal(raw, want) {
+				t.Fatalf("candidate %x: %v", raw, err)
+			}
+			var decoded protocol.Input
+			if err := protocol.UnmarshalSSZ(&decoded, want); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	for _, raw := range []string{"010000000000000010000000100000", "0100000000000000110000001100000000", "0100000000000000100000000f000000"} {
+		if err := protocol.UnmarshalSSZ(new(protocol.Input), common.FromHex(raw)); err == nil {
+			t.Fatalf("accepted %s", raw)
+		}
+	}
+}
+
+func TestCandidateTransactionLimit(t *testing.T) {
+	for _, n := range []uint32{1024, 1025} {
+		raw := common.FromHex("010000000000000010000000")
+		raw = binary.LittleEndian.AppendUint32(raw, 16+5*n)
+		for i := range n {
+			raw = binary.LittleEndian.AppendUint32(raw, 4*n+i)
+		}
+		raw = append(raw, make([]byte, n)...)
+		if err := protocol.UnmarshalSSZ(new(protocol.Input), raw); (err == nil) != (n == 1024) {
+			t.Fatalf("%d transactions: %v", n, err)
+		}
+	}
+}

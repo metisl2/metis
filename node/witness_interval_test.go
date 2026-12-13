@@ -256,7 +256,7 @@ func TestWitnessRPCRetention(t *testing.T) {
 	backend := *view.installedBackend
 	backend.base = &installedBase{Head: view.Head()}
 	view.installedBackend = &backend
-	pool, err := txpool.New(f.replica.InstalledView, common.Address{})
+	pool, err := txpool.New(f.replica.InstalledView, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

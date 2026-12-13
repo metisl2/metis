@@ -68,7 +68,7 @@ func WithOfflineRecords(dir string, image *genesis.Image, read func(chainview.Re
 	if rawdb.ReadHeadBlockHash(execution) != head.ExecutionHash || rawdb.ReadHeadHeaderHash(execution) != head.ExecutionHash {
 		return errors.New("execution installation differs from the published common head")
 	}
-	header := rawdb.ReadHeader(execution, head.ExecutionHash, head.E)
+	header := storage.ReadExecutionHeader(execution, head.ExecutionHash, head.E)
 	if header == nil || header.Root != head.ExecutionRoot {
 		return errors.New("execution header differs from the published common head")
 	}
@@ -77,6 +77,6 @@ func WithOfflineRecords(dir string, image *genesis.Image, read func(chainview.Re
 		if !ok {
 			return nil
 		}
-		return rawdb.ReadHeader(execution, hash, number)
+		return storage.ReadExecutionHeader(execution, hash, number)
 	}))
 }

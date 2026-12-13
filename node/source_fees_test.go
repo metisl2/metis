@@ -68,7 +68,7 @@ func TestSourceUpdateFees(t *testing.T) {
 		}
 	}
 
-	pool, err := txpool.New(signed.InstalledView, common.Address{})
+	pool, err := txpool.New(signed.InstalledView, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

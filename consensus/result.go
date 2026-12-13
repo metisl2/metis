@@ -178,6 +178,10 @@ func (n Round) keyRequestContext(reveals []protocol.KeyRevealCommitment, witness
 }
 
 func (n Round) beginNormal(frozen *execution.NormalContext, h *types.Header, height, index, bid uint64, request state.RequestContext) (*state.BidState, error) {
+	member, ok := n.Native.Members[index]
+	if !ok || member.Beneficiary == (state.Address{}) || h.Coinbase != common.Address(member.Beneficiary) || h.MixDigest != (common.Hash{}) {
+		return nil, errors.New("NORMAL header differs from parent sequencer beneficiary or zero mix digest")
+	}
 	request.Height, request.ExecutionHeight, request.Time = height, h.Number.Uint64(), h.Time
 	native, withdrawals, err := n.Native.BeginNormal(index, bid, h.Number.Uint64())
 	if err != nil {
@@ -200,20 +204,11 @@ func (n Round) PreExecuteNormal(ctx context.Context, o *protocol.Open, index uin
 }
 
 func (n Round) preExecuteNormal(ctx context.Context, o *protocol.Open, index uint64, input *protocol.Input, request state.RequestContext) (*CandidateTransition, error) {
-	if err := n.ValidateOpen(*o); err != nil {
-		return nil, err
-	}
-	if n.Native.Members[index].JailUntil > o.OpenTime {
-		return nil, errors.New("sequencer jailed at open")
-	}
-	parent := n.Chain.CurrentHeader()
-	if parent == nil {
-		return nil, errors.New("missing common execution parent")
-	}
-	h, err := execution.NormalHeader(n.Chain.Config(), parent, protocol.ConsensusHeight(n.Head.H), n.Head.BlockID, o.ExecutionTime, input.Random, input.Coinbase)
+	h, err := n.CandidateHeader(*o, index)
 	if err != nil {
 		return nil, err
 	}
+	parent := n.Chain.CurrentHeader()
 	frozen := n.FrozenExecution()
 	frozen.KeyReveals, frozen.KeyRevealWitnesses = input.KeyReveals, request.KeyRevealWitnesses()
 	native, err := n.beginNormal(&frozen, h, o.Height, index, input.BidGwei, request)
@@ -245,4 +240,20 @@ func (n Round) preExecuteNormal(ctx context.Context, o *protocol.Open, index uin
 		}
 	}
 	return &CandidateTransition{Native: *native, Execution: c}, nil
+}
+
+// CandidateHeader binds execution to the same parent that authenticated the Open.
+func (n Round) CandidateHeader(o protocol.Open, index uint64) (*types.Header, error) {
+	if err := n.ValidateOpen(o); err != nil {
+		return nil, err
+	}
+	beneficiary, err := n.Native.SequencerBeneficiary(index, o.OpenTime)
+	if err != nil {
+		return nil, err
+	}
+	parent := n.Chain.CurrentHeader()
+	if parent == nil {
+		return nil, errors.New("missing common execution parent")
+	}
+	return execution.NormalHeader(n.Chain.Config(), parent, protocol.ConsensusHeight(n.Head.H), n.Head.BlockID, o.ExecutionTime, common.Address(beneficiary))
 }

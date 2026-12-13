@@ -111,7 +111,7 @@ The verifier checks ResultHeader against the ResultBody SSZ root, binds Open and
 
 | Branch | Required recoverable data | Forbidden |
 |---|---|---|
-| NORMAL | Selected Candidate: Input/Reveal, Transaction Order and Original Text, coinbase, prevRandao Original 32 bytes, and committed KeyReveal entries where present | Posterior re-generation of prevRandao, replaced with new quotes/Plan, fictional transactions |
+| NORMAL | Selected Candidate: Input/Reveal, Transaction Order and Original Text, and committed KeyReveal entries where present | Separate Coinbase or PREVRANDAO inputs, substituted quotes or Plan, fictional transactions |
 | NO_REVEAL | Open and Selection preimages, signed DecisionWindowStart and result time, empty OriginalInput, and historical jail parameters | Treating the lack of Witness/IO/shutdown as a penaltyable ruling |
 | INVALID_PAYLOAD | Valid Open/Selection, attributable objective predicate ID, bounded evidence and any required original invalid bytes | Use local exception or unauthenticated limit exceeded to claim illegality |
 

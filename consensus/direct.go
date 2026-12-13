@@ -99,10 +99,7 @@ func (n *Auction) poolBid(ctx context.Context, clock Clock, s *rolesigner.Signer
 func (n *Auction) buildFreshPoolBid(ctx context.Context, clock Clock, s *rolesigner.Signer, p TransactionSource, r *protocol.AuctionRecord, index uint64, prices PoolBidPrices) (protocol.SignedBid, error) {
 	var zero protocol.SignedBid
 	o := r.Open
-	if err := n.ValidateOpen(o); err != nil {
-		return zero, err
-	}
-	h, err := execution.NormalHeader(n.Chain.Config(), n.Chain.CurrentHeader(), protocol.ConsensusHeight(n.Head.H), n.Head.BlockID, o.ExecutionTime, common.Hash{}, s.Address())
+	h, err := n.CandidateHeader(o, index)
 	if err != nil {
 		return zero, err
 	}
@@ -119,7 +116,7 @@ func (n *Auction) buildFreshPoolBid(ctx context.Context, clock Clock, s *rolesig
 		if len(txs) > 0 {
 			amount = prices.FundedGwei
 		}
-		bid, err := n.poolBid(ctx, clock, s, r, index, protocol.Input{Coinbase: s.Address(), BidGwei: amount, Transactions: txs, KeyReveals: reveals}, witnesses...)
+		bid, err := n.poolBid(ctx, clock, s, r, index, protocol.Input{BidGwei: amount, Transactions: txs, KeyReveals: reveals}, witnesses...)
 		if err == nil {
 			return bid, nil
 		}
@@ -284,11 +281,8 @@ type TransactionSource interface {
 	Select(protocol.Head, *types.Header, uint64) ([][]byte, error)
 }
 
-func (n *Auction) Transactions(pool TransactionSource, o protocol.Open, beneficiary common.Address) ([][]byte, error) {
-	if err := n.ValidateOpen(o); err != nil {
-		return nil, err
-	}
-	h, err := execution.NormalHeader(n.Chain.Config(), n.Chain.CurrentHeader(), protocol.ConsensusHeight(n.Head.H), n.Head.BlockID, o.ExecutionTime, common.Hash{}, beneficiary)
+func (n *Auction) Transactions(pool TransactionSource, o protocol.Open, index uint64) ([][]byte, error) {
+	h, err := n.CandidateHeader(o, index)
 	if err != nil {
 		return nil, err
 	}

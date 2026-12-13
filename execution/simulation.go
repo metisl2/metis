@@ -30,6 +30,9 @@ func (n Chain) simulate(ctx context.Context, h *types.Header, db *state.StateDB,
 	if err := context.Cause(ctx); err != nil {
 		return nil, err
 	}
+	if err := validateBlockEnvironment(h); err != nil {
+		return nil, err
+	}
 	block := core.NewEVMBlockContext(h, n, &h.Coinbase)
 	missingBlockHash := trackMissingBlockHash(&block, n.GenesisHeight())
 	if msg.GasPrice.IsZero() {
@@ -122,6 +125,9 @@ func (n Chain) accessListExclusions(h *types.Header, db *state.StateDB, msg *cor
 }
 
 func (n Chain) EstimateGas(ctx context.Context, h *types.Header, db *state.StateDB, msg *core.Message) (uint64, []byte, error) {
+	if err := validateBlockEnvironment(h); err != nil {
+		return 0, nil, err
+	}
 	// Match geth's standard eth_estimateGas search tolerance.
 	const estimateGasErrorRatio = 0.015
 	opts := gasestimator.Options{Config: n.Config(), Chain: n, Header: h, State: db, ErrorRatio: estimateGasErrorRatio}

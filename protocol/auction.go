@@ -24,9 +24,7 @@ type Open struct {
 }
 
 type Input struct {
-	Coinbase common.Address
-	Random   common.Hash
-	BidGwei  uint64
+	BidGwei uint64
 	// Each element is an EIP-2718 signed transaction in canonical binary form.
 	Transactions [][]byte              `ssz-max:"1024,1048576"`
 	KeyReveals   []KeyRevealCommitment `ssz-max:"16"`
@@ -40,6 +38,7 @@ type CandidateDelivery struct {
 }
 
 const MaxCandidateBytes = 1 << 20
+const MaxCandidateTransactions = 1024
 const MaxCandidateDeliveryBytes = MaxCandidateBytes + 2*4 + MaxKeyRevealsPerCandidate*(4+MaxKeyRevealSidecarBytes)
 
 // DecodeCandidateDelivery authenticates the original bytes before opening the

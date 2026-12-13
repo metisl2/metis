@@ -22,7 +22,7 @@ import (
 func TestRPCProofAgainstGenesis(t *testing.T) {
 	_, n := walletNode(t)
 	defer func() { _ = n.Close() }()
-	p, err := txpool.New(n.InstalledView, common.Address{})
+	p, err := txpool.New(n.InstalledView, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

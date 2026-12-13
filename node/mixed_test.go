@@ -315,7 +315,7 @@ func TestMixedHistory(t *testing.T) {
 				// At 64 gas per calldata byte the block gas ceiling binds before
 				// the SSZ ceiling. Fill four ordinary transactions up to that floor.
 				recipient := common.Address{0x42}
-				from := s2.Address()
+				from := fixtureAddress(s2)
 				rules := n.config.Rules(new(big.Int).SetUint64(n.head.E+1), true, o.ExecutionTime)
 				base, err := core.FloorDataGas(rules, from, &recipient, common.U2560, nil, nil)
 				if err != nil {

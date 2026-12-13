@@ -281,6 +281,12 @@ impl<'a> NativeParent<'a> {
         )
     }
     pub fn bidder(&self, b: &Bid, open: u64) -> Result<&crate::KeyRecord> {
+        Ok(&self.bidder_identity(b, open)?.key)
+    }
+    pub fn beneficiary(&self, b: &Bid, open: u64) -> Result<[u8; 20]> {
+        Ok(self.bidder_identity(b, open)?.beneficiary)
+    }
+    fn bidder_identity(&self, b: &Bid, open: u64) -> Result<&Identity> {
         let index = b.sequencer_index.checked_sub(1).context("zero bidder")?;
         let m = self
             .members
@@ -288,6 +294,8 @@ impl<'a> NativeParent<'a> {
             .context("unknown bidder")?;
         ensure!(
             m.identity.permission
+                && m.identity.beneficiary != [0; 20]
+                && !m.discipline.exited
                 && !m.discipline.restricted
                 && !m.discipline.exiting
                 && m.discipline.jail_until <= open
@@ -299,7 +307,7 @@ impl<'a> NativeParent<'a> {
                     .is_some_and(|budget| b.amount <= budget),
             "ineligible bid"
         );
-        Ok(&m.identity.key)
+        Ok(&m.identity)
     }
     /// Apply the authenticated outcome using the prefix reproduced by the EVM and the authenticated source plan.
     pub fn apply(

@@ -85,10 +85,10 @@ try {
   for (const [name, operator] of operators) {
     const directory = join(root, name);
     const path = join(directory, "operator.json");
-    const { Coinbase, KeyFile, PasswordFile } = readJSON(path);
+    const { KeyFile, PasswordFile } = readJSON(path);
     rmSync(join(directory, KeyFile));
     rmSync(join(directory, PasswordFile));
-    writeFileSync(path, JSON.stringify({ ...operator, Coinbase }));
+    writeFileSync(path, JSON.stringify(operator));
   }
 
   for (const name of ["relay-a", "relay-b", "sequencer-a", "sequencer-b", "validator"]) {

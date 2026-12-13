@@ -38,11 +38,15 @@ func TestCandidateTransactions(t *testing.T) {
 	sender := crypto.PubkeyToAddress(key.PublicKey)
 	addr := crypto.CreateAddress(sender, 1)
 	coinbase := common.HexToAddress("0x1234")
-	random := common.HexToHash("0xdecaf")
+
 	parentID := img.Commitments.GenesisBlockID
-	h, err := execution.NormalHeader(bc.Config(), parent, 7, parentID, parent.Time+1, random, coinbase)
+	h, err := execution.NormalHeader(bc.Config(), parent, 7, parentID, parent.Time+1, coinbase)
 	if err != nil {
 		t.Fatal(err)
+	}
+	block := core.NewEVMBlockContext(h, bc, &h.Coinbase)
+	if block.Random == nil || *block.Random != (common.Hash{}) || !bc.Config().Rules(h.Number, block.Random != nil, h.Time).IsMerge {
+		t.Fatal("expected post-Merge zero PREVRANDAO")
 	}
 	if *h.ParentBeaconRoot != parentID || h.ParentHash != img.Commitments.ExecutionBlockHash {
 		t.Fatal("parent identities")
@@ -75,6 +79,13 @@ func TestCandidateTransactions(t *testing.T) {
 	run := func(txs types.Transactions) (*execution.Candidate, error) {
 		return execution.ExecuteNormal(t.Context(), bc, parent, db, h, txs, frozen, true)
 	}
+	for _, mix := range []common.Hash{{0: 1}, {31: 1}, common.BytesToHash(bytes.Repeat([]byte{255}, 32))} {
+		bad := types.CopyHeader(h)
+		bad.MixDigest = mix
+		if _, err := execution.ExecuteNormal(t.Context(), bc, parent, db, bad, txs, frozen, true); err == nil {
+			t.Fatalf("accepted nonzero mix %s", mix)
+		}
+	}
 	c, err := run(txs)
 	if err != nil {
 		t.Fatal(err)
@@ -82,7 +93,7 @@ func TestCandidateTransactions(t *testing.T) {
 	if !bytes.Equal(c.State.GetCode(addr), runtime) || c.State.GetBalance(receiver).Uint64() != 17 || !c.State.GetBalance(addr).IsZero() {
 		t.Fatal("candidate code/value")
 	}
-	for i, want := range []common.Hash{common.BigToHash(big.NewInt(1)), common.BigToHash(big.NewInt(8)), common.BigToHash(new(big.Int).SetUint64(h.Time)), random, common.BytesToHash(coinbase.Bytes())} {
+	for i, want := range []common.Hash{common.BigToHash(big.NewInt(1)), common.BigToHash(big.NewInt(8)), common.BigToHash(new(big.Int).SetUint64(h.Time)), {}, common.BytesToHash(coinbase.Bytes())} {
 		if got := c.State.GetState(addr, common.BigToHash(big.NewInt(int64(i)))); got != want {
 			t.Fatalf("slot %d: %s want %s", i, got, want)
 		}
@@ -161,7 +172,7 @@ func BenchmarkNormalWithoutKeyRequests(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	header, err := execution.NormalHeader(chain.Config(), parent, 0, img.Commitments.GenesisBlockID, parent.Time+1, common.Hash{}, common.Address{19: 0x42})
+	header, err := execution.NormalHeader(chain.Config(), parent, 0, img.Commitments.GenesisBlockID, parent.Time+1, common.Address{19: 0x42})
 	if err != nil {
 		b.Fatal(err)
 	}

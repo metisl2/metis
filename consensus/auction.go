@@ -74,6 +74,10 @@ type Auction struct {
 
 func (n *Auction) SignBid(ctx context.Context, clock Clock, sequencer *rolesigner.Signer, r *protocol.AuctionRecord, index uint64, input protocol.Input, witnesses ...protocol.KeyRevealSidecar) error {
 	o := r.Open
+	member, ok := n.Native.Members[index]
+	if !ok || sequencer == nil || sequencer.Key().Record(protocol.NetworkInstanceID(o.Instance)) != member.Key {
+		return errors.New("wrong sequencer signer")
+	}
 	if err := verifyRoundSignature(n.Round, protocol.OpenSigning, &o, r.OpenSignature, n.Native.ValidatorKey); err != nil {
 		return err
 	}
@@ -112,7 +116,7 @@ func (n *Auction) SignBid(ctx context.Context, clock Clock, sequencer *rolesigne
 		return err
 	}
 	r.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, r.OriginalInput)
-	r.Winner.Bid = protocol.Bid{SequencerKeyID: n.Native.Members[index].Key.KeyID, AuctionID: auctionID, SequencerIndex: index, Amount: input.BidGwei, Payload: protocol.PayloadCommitment(protocol.Hash(auctionID), r.Winner.Descriptor, nil), ExecutionHash: transition.Execution.Block.Hash()}
+	r.Winner.Bid = protocol.Bid{SequencerKeyID: member.Key.KeyID, AuctionID: auctionID, SequencerIndex: index, Amount: input.BidGwei, Payload: protocol.PayloadCommitment(protocol.Hash(auctionID), r.Winner.Descriptor, nil), ExecutionHash: transition.Execution.Block.Hash()}
 	if stored == nil {
 		a, err := n.Planned(o.PublicationPlan)
 		if err != nil {

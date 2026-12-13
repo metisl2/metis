@@ -78,7 +78,7 @@ func TestSnapshotPublicKeyOpenings(t *testing.T) {
 	validator := validatorSigner(t, t.TempDir(), 7)
 	t.Cleanup(func() { _ = validator.Close() })
 	f.normal(f.tx(3, crypto.PubkeyToAddress(admin.PublicKey), 30000000, ""),
-		f.tx(4, f.n.frozen.Hub, 0, "appointValidator", f.other.Address(), f.keyID(validator.PublicKey())))
+		f.tx(4, f.n.frozen.Hub, 0, "appointValidator", fixtureAddress(f.other), f.keyID(validator.PublicKey())))
 	var snapshot chainsnapshot.Snapshot
 	if err := snapshot.CaptureNative(*f.replica.native); err != nil {
 		t.Fatal(err)
@@ -215,7 +215,7 @@ func TestFinalizedSnapshot(t *testing.T) {
 		if err != nil || v.Safe != nil || v.FinalizedID != base.Trust.AcceptedID || v.Finalized == nil || *v.Finalized != base.Head || *v.ExecutionAnchor(false) != base.Head {
 			t.Fatalf("incorrect snapshot finality %+v %v", v, err)
 		}
-		pool, err := txpool.New(n.InstalledView, common.Address{})
+		pool, err := txpool.New(n.InstalledView, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -551,7 +551,7 @@ func TestKeyRevealFeeAtNormalSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	applicant := f.other.Address()
+	applicant := fixtureAddress(f.other)
 	f.normal(f.tx(3, crypto.PubkeyToAddress(ownerKey.PublicKey), 40_000_000, ""),
 		f.tx(4, f.n.frozen.Hub, 0, "authorizeSequencerCreation", applicant))
 

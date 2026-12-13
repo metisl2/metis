@@ -631,10 +631,10 @@ func (i *Image) checkEL(path string, ledger custody, initial bool) error {
 	defer func() { _ = disk.Close() }()
 	hash := rawdb.ReadCanonicalHash(disk, i.Execution.Number)
 	b := rawdb.ReadBlock(disk, hash, i.Execution.Number)
-	if b == nil || (initial && (rawdb.ReadHeadBlockHash(disk) != hash || rawdb.ReadHeadHeaderHash(disk) != hash)) || hash != stored.ExecutionBlockHash || b.Hash() != hash || b.Root() != stored.ExecutionStateRoot {
+	if b == nil || b.MixDigest() != (common.Hash{}) || (initial && (rawdb.ReadHeadBlockHash(disk) != hash || rawdb.ReadHeadHeaderHash(disk) != hash)) || hash != stored.ExecutionBlockHash || b.Hash() != hash || b.Root() != stored.ExecutionStateRoot {
 		return errors.New("EL genesis header mismatch")
 	}
-	if i.Execution.Number > 0 && (rawdb.ReadCanonicalHash(disk, 0) != (common.Hash{}) || rawdb.ReadCanonicalHash(disk, i.Execution.Number-1) != (common.Hash{}) || b.ParentHash() != (common.Hash{}) || b.MixDigest() != (common.Hash{})) {
+	if i.Execution.Number > 0 && (rawdb.ReadCanonicalHash(disk, 0) != (common.Hash{}) || rawdb.ReadCanonicalHash(disk, i.Execution.Number-1) != (common.Hash{}) || b.ParentHash() != (common.Hash{})) {
 		return errors.New("nonzero genesis history boundary differs")
 	}
 	cfg := rawdb.ReadChainConfig(disk, hash)

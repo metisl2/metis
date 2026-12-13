@@ -39,6 +39,7 @@ func TestNonzeroExecutionGenesis(t *testing.T) {
 	}
 	img := testgenesis.FreshPackage(t, path)
 	checkNonzeroLifecycle(t, img, "")
+	checkNormalEnvironment(t, newRequestNodes(t, img))
 }
 
 func TestLegacyMigrationLifecycle(t *testing.T) {
@@ -128,7 +129,7 @@ func checkNonzeroLifecycle(t *testing.T, img *genesis.Image, network string) {
 	}
 	header := n.CurrentHeader()
 	hashAt := core.GetHashFn(header, n)
-	if n.Head() != head || header.ParentHash != origin.Hash() || hashAt(g) != origin.Hash() || hashAt(g-1) != (common.Hash{}) || n.GetHeaderByHash(origin.Hash()).Number.Uint64() != g {
+	if n.Head() != head || header.MixDigest != (common.Hash{}) || header.ParentHash != origin.Hash() || hashAt(g) != origin.Hash() || hashAt(g-1) != (common.Hash{}) || n.GetHeaderByHash(origin.Hash()).Number.Uint64() != g {
 		t.Fatal("restarted history boundary")
 	}
 	db, err := n.ExecutionChain().StateAt(header.Root, header.Number, header.Time)

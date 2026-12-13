@@ -30,9 +30,9 @@ type QueueInterval struct {
 	ChainID, Number, Slot, Timestamp, GasLimit uint64
 	BaseFee                                    *hexutil.Big
 	Coinbase                                   common.Address
-	Random                                     common.Hash
-	Calls                                      []QueueCall
-	Nodes, Codes                               []hexutil.Bytes
+
+	Calls        []QueueCall
+	Nodes, Codes []hexutil.Bytes
 }
 
 // QueueTransition starts the witness after user transactions and withdrawals.
@@ -58,7 +58,7 @@ func QueueTransition(ctx context.Context, chain core.ChainContext, db *state.Sta
 	system := vm.NewEVM(block, fresh, chain.Config(), vm.Config{})
 	defer system.Release()
 	c.State = fresh
-	out := &QueueInterval{Profile: profile, PreRoot: root, ChainID: chain.Config().ChainID.Uint64(), Number: header.Number.Uint64(), Slot: *header.SlotNumber, Timestamp: header.Time, GasLimit: header.GasLimit, BaseFee: (*hexutil.Big)(header.BaseFee), Coinbase: header.Coinbase, Random: header.MixDigest}
+	out := &QueueInterval{Profile: profile, PreRoot: root, ChainID: chain.Config().ChainID.Uint64(), Number: header.Number.Uint64(), Slot: *header.SlotNumber, Timestamp: header.Time, GasLimit: header.GasLimit, BaseFee: (*hexutil.Big)(header.BaseFee), Coinbase: header.Coinbase}
 	capture := func(evm *vm.EVM, addr common.Address, input []byte, post uint32) ([]byte, vm.GasBudget, error) {
 		pre, err := prefixStateRoot(fresh, evm.GetRules(), false)
 		if err != nil {

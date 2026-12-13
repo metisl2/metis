@@ -163,7 +163,7 @@ func (f *requestHistory) vector() {
 }
 func (f *requestHistory) rpcClient() *rpc.Client {
 	f.t.Helper()
-	pool, err := txpool.New(f.replica.InstalledView, f.other.Address())
+	pool, err := txpool.New(f.replica.InstalledView, 2)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -764,8 +764,8 @@ func TestRightToHistoricalReward(t *testing.T) {
 	t.Parallel()
 
 	f := newRequestHistory(t, testgenesis.Approved(t))
-	payout := f.seq.Address()
-	next := f.other.Address()
+	payout := fixtureAddress(f.seq)
+	next := fixtureAddress(f.other)
 	recipient := common.HexToAddress("0xac")
 	hub := f.n.frozen.Hub
 	f.normal(f.tx(3, payout, 30000000, ""), f.tx(3, hub, 0, "configurePayout", uint64(1), next), f.tx(3, hub, 0, "nominateOwner", uint64(1), payout))
@@ -914,7 +914,7 @@ func TestOperatorRotation(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	owner := f.other.Address()
+	owner := fixtureAddress(f.other)
 	newOp := operator.PublicKey()
 	createKey := created.PublicKey()
 	oldValidator, oldOperator := f.val, f.seq
@@ -971,7 +971,7 @@ func TestOperatorRotation(t *testing.T) {
 			t.Fatalf("duplicate key reveal admission: added=%t, err=%v", added, err)
 		}
 	}
-	pool, err := txpool.New(f.n.InstalledView, f.seq.Address())
+	pool, err := txpool.New(f.n.InstalledView, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1067,8 +1067,8 @@ func TestOperatorRotation(t *testing.T) {
 		owner    common.Address
 		members  uint64
 	}{
-		{0, oldValidator.PublicKey(), oldValidator.Address(), 2},
-		{1, oldValidator.PublicKey(), oldValidator.Address(), 2},
+		{0, oldValidator.PublicKey(), fixtureAddress(oldValidator), 2},
+		{1, oldValidator.PublicKey(), fixtureAddress(oldValidator), 2},
 		{2, key, beneficiary, 3},
 	} {
 		var cfg metisrpc.NativeConfig
@@ -1189,7 +1189,7 @@ func TestConsecutiveKeyRotations(t *testing.T) {
 			t.Fatalf("duplicate pending role request %d was admitted", sequence)
 		}
 	}
-	newBeneficiary := f.other.Address()
+	newBeneficiary := fixtureAddress(f.other)
 	f.withReveals(reveals,
 		f.tx(4, f.n.frozen.Hub, 0, "appointValidator", adminAddress, f.keyID(f.val.PublicKey())),
 		f.tx(4, f.n.frozen.Hub, 0, "appointValidator", newBeneficiary, f.keyID(reveals[0].PublicKey)))
@@ -1314,7 +1314,7 @@ func (f *requestHistory) createSequencer(applicant, operator byte, bond uint64) 
 	return [][]byte{
 		f.tx(3, owner, 20_000_000+bond, ""),
 		f.tx(4, f.n.frozen.Hub, 0, "authorizeSequencerCreation", owner),
-		f.tx(applicant, f.n.frozen.Hub, bond, "createSequencer", f.other.Address(), f.other.Address(), f.keyID(testkeys.PublicKey(key))),
+		f.tx(applicant, f.n.frozen.Hub, bond, "createSequencer", fixtureAddress(f.other), fixtureAddress(f.other), f.keyID(testkeys.PublicKey(key))),
 	}
 }
 
@@ -1404,7 +1404,7 @@ func TestPermanentSequencersInvalidPayload(t *testing.T) {
 
 func permanentSequencers(t *testing.T, kind protocol.CommitResult) {
 	f := newRequestHistory(t, testgenesis.Approved(t))
-	sender := f.other.Address()
+	sender := fixtureAddress(f.other)
 	f.normal(f.creationTransactions(16, 1)...)
 	f.withReveals(f.creationReveals(1, 16))
 	if len(f.n.native.Members) != 16 || requestAt(t, f.n.native, 15).Status != state.Rejected {
@@ -1525,7 +1525,7 @@ func TestRequestAuthorityAndExit(t *testing.T) {
 
 	f := newRequestHistory(t, testgenesis.Approved(t))
 	hub := f.n.frozen.Hub
-	owner := f.other.Address()
+	owner := fixtureAddress(f.other)
 	adminKey, err := crypto.ToECDSA(common.LeftPadBytes([]byte{4}, 32))
 	if err != nil {
 		t.Fatal(err)
@@ -1582,15 +1582,15 @@ func TestRaisedBidClaim(t *testing.T) {
 	t.Parallel()
 
 	f := newRequestHistory(t, testgenesis.Approved(t))
-	beneficiary := f.val.Address()
+	beneficiary := fixtureAddress(f.val)
 	txs := [][]byte{
 		f.tx(3, beneficiary, 30_000_000, ""),
 		f.tx(1, f.n.frozen.Hub, 0, "request", protocol.ClaimBid, uint64(0), beneficiary, uint64(11)),
 	}
 	first := protocol.Input{BidGwei: 10, Transactions: txs}
 	raise := protocol.Input{BidGwei: 12, Transactions: txs}
-	// Distinct PREVRANDAO makes reuse of the earlier execution hash observable.
-	raise.Random[0] = 1
+	// An extra transfer makes reuse of the earlier execution hash observable.
+	raise.Transactions = append(raise.Transactions, f.tx(3, beneficiary, 1, ""))
 	open, err := f.n.open(f.clock.Now(), protocol.FirstAttempt)
 	if err != nil {
 		t.Fatal(err)
@@ -1949,14 +1949,14 @@ func TestFinalizedKeyRotationRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.normal(f.tx(3, crypto.PubkeyToAddress(admin.PublicKey), 30000000, ""),
-		f.tx(4, f.n.frozen.Hub, 0, "appointValidator", next.Address(), f.keyID(next.PublicKey())))
+		f.tx(4, f.n.frozen.Hub, 0, "appointValidator", fixtureAddress(next), f.keyID(next.PublicKey())))
 	reveal := f.reveal(1, fixtureFor(next).key)
 	f.withReveals([]revealFixture{reveal})
 	f.val = next
 	f.normal()
 	last := validatorSigner(t, t.TempDir(), 8)
 	t.Cleanup(func() { _ = last.Close() })
-	f.normal(f.tx(4, f.n.frozen.Hub, 0, "appointValidator", last.Address(), f.keyID(last.PublicKey())))
+	f.normal(f.tx(4, f.n.frozen.Hub, 0, "appointValidator", fixtureAddress(last), f.keyID(last.PublicKey())))
 	second := f.reveal(2, fixtureFor(last).key)
 	f.withReveals([]revealFixture{second})
 	f.val = last
@@ -2035,7 +2035,7 @@ func TestUnavailableKeyRevealCannotSettleDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.normal(f.tx(3, crypto.PubkeyToAddress(admin.PublicKey), 30000000, ""),
-		f.tx(4, f.n.frozen.Hub, 0, "appointValidator", f.other.Address(), f.keyID(testkeys.PublicKey(next))))
+		f.tx(4, f.n.frozen.Hub, 0, "appointValidator", fixtureAddress(f.other), f.keyID(testkeys.PublicKey(next))))
 	refs, witnesses := revealInputs(t, f.n.profile.Instance, []revealFixture{f.reveal(1, next)})
 	raw, err := protocol.MarshalSSZ(&protocol.Input{BidGwei: 1, KeyReveals: refs})
 	if err != nil {

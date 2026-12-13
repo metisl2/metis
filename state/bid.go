@@ -98,6 +98,21 @@ func (next *BidState) award(index, amount uint64) error {
 	return nil
 }
 
+// SequencerBeneficiary resolves the payout before any requests at this height.
+func (parent BidState) SequencerBeneficiary(index, openTime uint64) (Address, error) {
+	m := parent.Members[index]
+	if m.JailUntil > openTime {
+		return Address{}, errors.New("sequencer jailed at open")
+	}
+	if err := parent.ValidateBid(index, 1); err != nil {
+		return Address{}, err
+	}
+	if m.Beneficiary == (Address{}) || m.Exited {
+		return Address{}, errors.New("invalid sequencer beneficiary or exited member")
+	}
+	return m.Beneficiary, nil
+}
+
 func (parent BidState) ValidateBid(index, amount uint64) error {
 	member, ok := parent.Members[index]
 	if !ok || member.Exiting || member.SlashRestricted || !member.Permission || amount == 0 || amount > parent.MaxBid || member.ActiveGwei < parent.MinBond || amount > member.ActiveGwei-parent.MinBond {

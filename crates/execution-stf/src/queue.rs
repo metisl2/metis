@@ -20,7 +20,6 @@ struct Queue {
     gas_limit: u64,
     base_fee: U256,
     coinbase: Address,
-    random: B256,
     calls: Vec<Call>,
     nodes: Vec<Bytes>,
     codes: Vec<Bytes>,
@@ -76,7 +75,7 @@ fn maximum_funded_prefix() -> Result<()> {
             timestamp: U256::from(q.timestamp),
             gas_limit: q.gas_limit,
             basefee: q.base_fee.try_into()?,
-            prevrandao: Some(q.random),
+            prevrandao: Some(B256::ZERO),
             slot_num: q.slot,
             ..Default::default()
         };

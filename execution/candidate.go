@@ -34,9 +34,17 @@ var (
 	setOriginSelector           = abimethod.Selector("setOrigin((uint64,uint64,bytes32,bytes32,bytes32,bytes32))")
 )
 
+// A zero difficulty selects geth's post-Merge opcode even when the mix digest is zero.
+func validateBlockEnvironment(h *types.Header) error {
+	if h.MixDigest != (common.Hash{}) || h.Difficulty == nil || h.Difficulty.Sign() != 0 {
+		return errors.New("expected zero mix digest and difficulty for Metis execution")
+	}
+	return nil
+}
+
 // NormalHeader freezes the block environment before candidate execution.
-func NormalHeader(config *params.ChainConfig, parent *types.Header, parentHeight protocol.ConsensusHeight, parentID common.Hash, timestamp uint64, random common.Hash, beneficiary common.Address) (*types.Header, error) {
-	if !parent.Number.IsUint64() || timestamp <= parent.Time {
+func NormalHeader(config *params.ChainConfig, parent *types.Header, parentHeight protocol.ConsensusHeight, parentID common.Hash, timestamp uint64, beneficiary common.Address) (*types.Header, error) {
+	if parent.MixDigest != (common.Hash{}) || !parent.Number.IsUint64() || timestamp <= parent.Time {
 		return nil, errors.New("invalid execution parent or candidate time")
 	}
 	heights, err := (protocol.Heights{H: parentHeight, E: protocol.ExecutionHeight(parent.Number.Uint64())}).Next(protocol.Normal)
@@ -51,7 +59,7 @@ func NormalHeader(config *params.ChainConfig, parent *types.Header, parentHeight
 	excess := eip4844.CalcExcessBlobGas(config, parent, timestamp)
 	return &types.Header{
 		ParentHash: parent.Hash(), ParentBeaconRoot: &parentID, Coinbase: beneficiary,
-		Number: number, SlotNumber: &slot, Time: timestamp, MixDigest: random,
+		Number: number, SlotNumber: &slot, Time: timestamp, MixDigest: common.Hash{},
 		Difficulty: new(big.Int), UncleHash: types.EmptyUncleHash, GasLimit: parent.GasLimit,
 		BaseFee: eip1559.CalcBaseFee(config, parent), ExcessBlobGas: &excess, BlobGasUsed: new(uint64),
 	}, nil
@@ -430,6 +438,12 @@ func BeginNormal(ctx context.Context, chain core.ChainContext, parent, h *types.
 }
 
 func beforeOrigin(ctx context.Context, chain core.ChainContext, parent, h *types.Header, db *state.StateDB, evm *vm.EVM, frozen NormalContext) (*Candidate, error) {
+	if err := validateBlockEnvironment(h); err != nil {
+		return nil, err
+	}
+	if parent.MixDigest != (common.Hash{}) {
+		return nil, errors.New("nonzero Metis parent mix digest")
+	}
 	// Verify the mirror installed by the last NORMAL (or Genesis) against the parent account.
 	if db.GetStorageRoot(frozen.Origin) != frozen.OriginStorageRoot {
 		return nil, errors.New("L1Origin differs from authenticated parent mirror")

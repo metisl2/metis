@@ -73,7 +73,7 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 	before := f.n.head
 	evidence := sha3.SumSHAKE256([]byte("Metis M0.8 maximum candidate"), consensus.MaxCandidateBytes)
 	// An invalid first SSZ offset leaves all original bytes attributable to the signer.
-	const transactionsOffset = common.AddressLength + common.HashLength + 8
+	const transactionsOffset = 8 // BidGwei is the only fixed field before the offsets.
 	copy(evidence[transactionsOffset:transactionsOffset+4], []byte{255, 255, 255, 255})
 	offers = append(offers, malformedResourceOffer(f, evidence))
 	raw, err := f.n.ProduceAuction(t.Context(), &f.clock, f.val, offers)
@@ -453,7 +453,7 @@ func malformedResourceOffer(f *requestHistory, evidence []byte) consensus.Offer 
 func TestTwoBlobFixtureHistory(t *testing.T) {
 	f := newRequestNodes(t, testgenesis.Approved(t))
 	f.normal()
-	to := f.other.Address()
+	to := fixtureAddress(f.other)
 	data := make([]byte, da.BlobCapacity+da.BlobCapacity/2)
 	rules := f.n.config.Rules(new(big.Int).SetUint64(f.n.head.E+1), true, f.n.head.Time+1)
 	gas, err := core.FloorDataGas(rules, to, &to, common.U2560, data, nil)
@@ -495,7 +495,7 @@ func TestSettlementBlobCapacity(t *testing.T) {
 		t.Skip("requires a capacity archive destination")
 	}
 	f := newRequestNodes(t, testgenesis.Approved(t))
-	to := f.other.Address()
+	to := fixtureAddress(f.other)
 	const lengthPrefixBytes = 4
 	encoded := lengthPrefixBytes
 	// Lower the base fee with light blocks. Keep intermediate batch tails away

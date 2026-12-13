@@ -243,7 +243,7 @@ func TestSubmitAndInventory(t *testing.T) {
 	peersAtHeightOne := archivedServices(t, "consensus", "consensus")
 	receiver := peersAtHeightOne[0]
 	sender := peersAtHeightOne[1]
-	pool, err := txpool.New(receiver.node.InstalledView, common.Address{})
+	pool, err := txpool.New(receiver.node.InstalledView, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -338,7 +338,7 @@ func TestInstalledHeaderAnnouncement(t *testing.T) {
 func TestPublicGossipAdmission(t *testing.T) {
 	t.Chdir("../..")
 	s := archivedServices(t, "consensus")[0]
-	pool, err := txpool.New(s.node.InstalledView, common.Address{})
+	pool, err := txpool.New(s.node.InstalledView, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -397,7 +397,7 @@ func TestInventoryBudgetCursor(t *testing.T) {
 	t.Chdir("../..")
 	peersAtHeightOne := archivedServices(t, "consensus", "consensus")
 	local := peersAtHeightOne[0]
-	pool, err := txpool.New(local.node.InstalledView, common.Address{})
+	pool, err := txpool.New(local.node.InstalledView, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -748,7 +748,7 @@ func TestGatewayPullsValidatorRotation(t *testing.T) {
 			}
 			seeds := []string{seed[0].String()}
 			if mode == "public" {
-				pool, err := txpool.New(b.node.InstalledView, common.Address{})
+				pool, err := txpool.New(b.node.InstalledView, 0)
 				if err != nil {
 					t.Fatal(err)
 				}

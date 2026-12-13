@@ -160,7 +160,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = seq.Close() }()
-	pool, err := txpool.New(node.InstalledView, seq.Address())
+	pool, err := txpool.New(node.InstalledView, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -458,7 +458,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 		}
 		newPool := func(t *testing.T) (*txpool.Pool, string) {
 			t.Helper()
-			pool, err := txpool.New(node.InstalledView, seq.Address())
+			pool, err := txpool.New(node.InstalledView, 1)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -698,7 +698,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 			checkFreshMixedReceipt(t, cfg, run.Execution.Receipts[0], raws, receipts[0].Receipt, workerReceipt.Receipt)
 			restartNode = headAfterPublicDelivery(t, img, history, delivery, deliveryInput, receipts[0].Receipt.TxHash)
 		}
-		restartedPool, err := txpool.New(restartNode.InstalledView, seq.Address())
+		restartedPool, err := txpool.New(restartNode.InstalledView, 1)
 		if err != nil {
 			t.Fatal(err)
 		}

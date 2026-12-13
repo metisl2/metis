@@ -61,7 +61,7 @@ func checkOriginReader(t *testing.T, n *Node, s *rolesigner.Signer, nonce uint64
 	if err != nil {
 		t.Fatal(err)
 	}
-	addr := crypto.CreateAddress(s.Address(), nonce)
+	addr := crypto.CreateAddress(fixtureAddress(s), nonce)
 	if got := db.GetState(addr, common.Hash{}); got != expected.State {
 		t.Fatalf("origin reader nonce %d got %s want %s", nonce, got, expected.State)
 	}
@@ -702,13 +702,13 @@ func checkPublicationFees(t *testing.T, n *Node, signer *rolesigner.Signer, pare
 	if want := n.frozenExecution().ParentProjection; err != nil || len(want) == 0 || !bytes.Equal(projection, want) {
 		t.Fatalf("estimated parent projection %x, want %x (%v)", projection, want, err)
 	}
-	pool, err := txpool.New(n.InstalledView, signer.Address())
+	pool, err := txpool.New(n.InstalledView, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = pool.Close() }()
 	now := n.Head().Time + 1
-	from := signer.Address()
+	from := fixtureAddress(signer)
 	raw := originReader(t, n, signer, 0)
 	if _, _, _, err := pool.PendingAccount(from); err != nil {
 		t.Fatal(err)

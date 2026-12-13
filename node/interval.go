@@ -85,7 +85,7 @@ func replayInterval[T any](ctx context.Context, n *Node, b storage.ReplayBundle,
 	parent := n.CurrentHeader()
 	frozen := n.frozenExecution()
 	frozen.KeyRevealWitnesses = r.KeyRevealWitnesses
-	h, err := execution.NormalHeader(n.config, parent, protocol.ConsensusHeight(n.head.H), n.head.BlockID, r.Open.ExecutionTime, input.Random, input.Coinbase)
+	h, err := n.round().CandidateHeader(r.Open, r.Winner.Bid.SequencerIndex)
 	if err != nil {
 		return nil, err
 	}

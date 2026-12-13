@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
-	"crypto/rand"
+
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -144,7 +144,8 @@ func TestRotatedValidatorReference(t *testing.T) {
 
 func workload(t *testing.T, n *Node) protocol.Input {
 	t.Helper()
-	input := protocol.Input{Coinbase: common.HexToAddress("0x10001"), BidGwei: n.native.MaxBid}
+	recipient := common.HexToAddress("0x10001")
+	input := protocol.Input{BidGwei: n.native.MaxBid}
 	if n.head.H != 0 {
 		return input
 	}
@@ -160,7 +161,7 @@ func workload(t *testing.T, n *Node) protocol.Input {
 		to    *common.Address
 		value int64
 		data  []byte
-	}{{&input.Coinbase, 13, nil}, {nil, 0, init}, {&target, 0, nil}, {&target, 29, []byte{1}}} {
+	}{{&recipient, 13, nil}, {nil, 0, init}, {&target, 0, nil}, {&target, 29, []byte{1}}} {
 		signed, err := types.SignNewTx(key, types.LatestSigner(n.config), &types.DynamicFeeTx{ChainID: n.config.ChainID, Nonce: uint64(nonce), GasTipCap: big.NewInt(3), GasFeeCap: big.NewInt(2_000_000_000), Gas: 5_000_000, To: tx.to, Value: big.NewInt(tx.value), Data: tx.data})
 		if err != nil {
 			t.Fatal(err)
@@ -214,9 +215,6 @@ func TestIndependentHistory(t *testing.T) {
 	}
 	for h := uint64(1); h <= 100; h++ {
 		input := workload(t, producer)
-		if export != "" && os.Getenv("METIS_REBUILD_GENESIS_FIXTURES") != "1" {
-			_, _ = rand.Read(input.Random[:])
-		}
 		data, err := producer.Produce(t.Context(), &clock, validator, sequencer, input)
 		if err != nil {
 			t.Fatalf("produce %d: %v", h, err)
@@ -593,7 +591,7 @@ func TestInterruptedCommit(t *testing.T) {
 				}
 				view := n.InstalledView()
 				pinned := func() *chainview.View { return view }
-				pool, err := txpool.New(pinned, common.Address{})
+				pool, err := txpool.New(pinned, 0)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1046,6 +1044,9 @@ func (f *signerFixture) Confirm(ctx context.Context, a l1source.Anchor) error {
 
 var signerFixtures sync.Map
 
+func fixtureAddress(s *rolesigner.Signer) common.Address {
+	return crypto.PubkeyToAddress(fixtureFor(s).key.PublicKey)
+}
 func fixtureFor(s *rolesigner.Signer) *signerFixture {
 	value, _ := signerFixtures.Load(s)
 	return value.(*signerFixture)

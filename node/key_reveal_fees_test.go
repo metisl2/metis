@@ -42,7 +42,7 @@ func TestKeyRevealFeeLifecycle(t *testing.T) {
 	t.Cleanup(func() { _ = nextValidator.Close() })
 	next := fixtureFor(nextValidator).key
 	owner := crypto.PubkeyToAddress(admin.PublicKey)
-	coinbase := common.HexToAddress("0xbeef")
+	coinbase := common.Address(f.n.native.Members[2].Beneficiary)
 	tip, added, rotationTip := big.NewInt(17), big.NewInt(31), big.NewInt(19)
 	rotationCharge := new(big.Int).Add(charge, rotationTip)
 	id := f.keyID(testkeys.PublicKey(next))
@@ -72,7 +72,7 @@ func TestKeyRevealFeeLifecycle(t *testing.T) {
 	}
 	refs, sidecars := revealInputs(t, f.n.profile.Instance, []revealFixture{f.reveal(1, next)})
 	f.block(consensus.Offer{Index: 2, Signer: f.other, KeyRevealWitnesses: sidecars, Input: protocol.Input{
-		BidGwei: 1, Coinbase: coinbase, KeyReveals: refs, Transactions: [][]byte{
+		BidGwei: 1, KeyReveals: refs, Transactions: [][]byte{
 			f.txWei(4, escrow, added, "increaseKeyRevealTip", uint64(1)),
 			f.tx(3, hub, 0, "request", protocol.Exit, uint64(1), common.Address{}, uint64(0)),
 		},
@@ -108,6 +108,10 @@ func TestKeyRevealFeeLifecycle(t *testing.T) {
 	if !db.GetBalance(coinbase).Eq(uint256.MustFromBig(wantCoinbase)) {
 		t.Fatal("wrong reveal Coinbase gross tip")
 	}
+	earned, ok, err := f.replica.native.Tree.Get(state.RewardKey{Kind: state.SequencerRewardClaimable, Index: 2, Beneficiary: state.Address(coinbase)})
+	if err != nil || !ok || earned.Total.Uint64() != 1 {
+		t.Fatalf("expected one Gwei fixed reward in Claimable: %+v, %v", earned, err)
+	}
 	var query metisrpc.Request
 	if err := client.CallContext(t.Context(), &query, "metis_getRequest", "0x2"); err != nil ||
 		query.Head != f.replica.Head() || query.KeyRevealFee == nil ||
@@ -140,10 +144,10 @@ func TestKeyRevealDAFeeBeforeAdmission(t *testing.T) {
 	payment := new(big.Int).Add(charge, tip)
 	var txs [][]byte
 	for range protocol.MaxRequestPrefix {
-		txs = append(txs, f.tx(3, hub, 0, "request", protocol.ClaimBid, uint64(0), f.other.Address(), uint64(1)))
+		txs = append(txs, f.tx(3, hub, 0, "request", protocol.ClaimBid, uint64(0), fixtureAddress(f.other), uint64(1)))
 	}
 	keyID := f.keyID(f.other.PublicKey())
-	refund := f.other.Address()
+	refund := fixtureAddress(f.other)
 	txs = append(txs,
 		f.txWei(3, hub, new(big.Int).Add(payment, big.NewInt(1)), "setSequencerKey", uint64(1), keyID, refund, tip),
 		f.txWei(3, hub, payment, "setSequencerKey", uint64(1), keyID, refund, tip))
@@ -266,7 +270,7 @@ func (f *requestHistory) validatorFeeRefundTransactions() [][]byte {
 	transactions := make([][]byte, protocol.MaxRequestPrefix)
 	for i := range transactions {
 		transactions[i] = f.txWei(4, f.n.frozen.Hub, new(big.Int).Add(f.keyRevealCharge(), big.NewInt(1)),
-			"appointValidator", f.other.Address(), f.n.native.ValidatorKey.KeyID, f.other.Address(), big.NewInt(1))
+			"appointValidator", fixtureAddress(f.other), f.n.native.ValidatorKey.KeyID, fixtureAddress(f.other), big.NewInt(1))
 	}
 	return transactions
 }
@@ -353,12 +357,12 @@ func TestKeyRevealEscrowCoinbase(t *testing.T) {
 	escrow := f.n.frozen.Escrow
 	charge, tip := f.keyRevealCharge(), big.NewInt(99)
 	id := f.keyID(testkeys.PublicKey(operator))
-	f.normal(f.txWei(3, f.n.frozen.Hub, new(big.Int).Add(charge, tip), "setSequencerKey", uint64(1), id, f.seq.Address(), tip))
+	f.normal(f.txWei(3, f.n.frozen.Hub, new(big.Int).Add(charge, tip), "setSequencerKey", uint64(1), id, fixtureAddress(f.seq), tip), f.tx(3, f.n.frozen.Hub, 0, "configurePayout", uint64(1), escrow))
 	vault := f.n.frozen.OperationsVault
 	before := new(uint256.Int).Set(f.el().GetBalance(vault))
 	refs, sidecars := revealInputs(t, f.n.profile.Instance, []revealFixture{f.reveal(1, operator)})
-	f.block(consensus.Offer{Index: 2, Signer: f.other, KeyRevealWitnesses: sidecars, Input: protocol.Input{
-		BidGwei: 1, Coinbase: escrow, KeyReveals: refs,
+	f.block(consensus.Offer{Index: 1, Signer: f.seq, KeyRevealWitnesses: sidecars, Input: protocol.Input{
+		BidGwei: 1, KeyReveals: refs,
 	}})
 	db := f.el()
 	if !db.GetBalance(vault).Eq(before) || db.GetBalance(escrow).ToBig().Cmp(tip) != 0 {
@@ -519,7 +523,7 @@ func TestKeyRevealAutomaticCancellation(t *testing.T) {
 	t.Parallel()
 	f := newRequestHistory(t, testgenesis.Approved(t))
 	hub, escrow := f.n.frozen.Hub, f.n.frozen.Escrow
-	owner, nominee := f.other.Address(), f.seq.Address()
+	owner, nominee := fixtureAddress(f.other), fixtureAddress(f.seq)
 	next, err := crypto.ToECDSA(common.Hash{31: 9}.Bytes())
 	if err != nil {
 		t.Fatal(err)
@@ -573,7 +577,7 @@ func TestKeyRevealExpiry(t *testing.T) {
 	const (
 		rotationSeq       uint64 = 2
 		creationSeq       uint64 = 4
-		refundRotationSeq uint64 = 5
+		refundRotationSeq uint64 = 6
 		rotationTip       int64  = 19
 	)
 	f := newRequestHistory(t, testgenesis.Approved(t))
@@ -590,13 +594,13 @@ func TestKeyRevealExpiry(t *testing.T) {
 	f.normal(f.tx(3, crypto.PubkeyToAddress(ownerKey.PublicKey), 40_000_000, ""),
 		f.tx(3, hub, 0, "setParameters", uint64(4), [5]uint64{1}), // Unauthorized EVM transaction.
 		f.tx(4, hub, 0, "setParameters", uint64(4), [5]uint64{2}),
-		f.txWei(3, hub, new(big.Int).Add(charge, big.NewInt(rotationTip)), "setSequencerKey", uint64(1), f.keyID(testkeys.PublicKey(rotationKey)), f.seq.Address(), big.NewInt(rotationTip)))
+		f.txWei(3, hub, new(big.Int).Add(charge, big.NewInt(rotationTip)), "setSequencerKey", uint64(1), f.keyID(testkeys.PublicKey(rotationKey)), fixtureAddress(f.seq), big.NewInt(rotationTip)))
 	if f.n.native.KeyRevealTimeout != 2 || f.n.native.ConsumedSequence != rotationSeq {
 		t.Fatal("only the Hub owner must be able to queue a timeout change")
 	}
 	update := f.tx(4, hub, 0, "setParameters", uint64(4), [5]uint64{8})
 	create := f.createSequencer(40, 10, 1)
-	f.normal(append(append([][]byte{update}, create...), f.txWei(3, escrow, big.NewInt(31), "increaseKeyRevealTip", creationSeq))...)
+	f.normal(append(append([][]byte{update}, create...), f.txWei(3, escrow, big.NewInt(31), "increaseKeyRevealTip", creationSeq), f.tx(3, common.Address(f.n.native.Members[2].Owner), 40000000, ""), f.tx(9, hub, 0, "configurePayout", uint64(2), f.n.frozen.OperationsVault))...)
 	pending := f.replica.Head()
 	if rec := requestAt(t, f.replica.native, creationSeq); rec.Status != state.PendingKey || rec.PendingSinceH != 2 || rec.ExpiresAtH != 4 ||
 		f.n.native.KeyRevealTimeout != 8 {
@@ -673,7 +677,7 @@ func TestKeyRevealExpiry(t *testing.T) {
 	refs, sidecars := revealInputs(t, f.n.profile.Instance, []revealFixture{f.reveal(rotationSeq, rotationKey)})
 	f.clock += testClock(f.n.native.JailSeconds)
 	f.block(consensus.Offer{Index: 2, Signer: f.other, KeyRevealWitnesses: sidecars, Input: protocol.Input{
-		BidGwei: 1, Coinbase: f.n.frozen.OperationsVault, KeyReveals: refs, Transactions: [][]byte{
+		BidGwei: 1, KeyReveals: refs, Transactions: [][]byte{
 			// Admit and automatically cancel the rotation in the same FIFO prefix.
 			f.txWei(3, hub, new(big.Int).Add(charge, big.NewInt(13)), "setSequencerKey", uint64(1), f.keyID(reveal.PublicKey), common.HexToAddress("0xbeef"), big.NewInt(13)),
 			f.tx(3, hub, 0, "request", protocol.Exit, uint64(1), common.Address{}, uint64(0)),
@@ -683,7 +687,7 @@ func TestKeyRevealExpiry(t *testing.T) {
 		t.Fatalf("the eligible rotation did not activate alongside expiry: %+v", rec)
 	}
 	for i, want := range []uint8{state.Expired, state.Cancelled, state.Accepted} {
-		seq := creationSeq + uint64(i)
+		seq := []uint64{creationSeq, refundRotationSeq, refundRotationSeq + 1}[i]
 		if got := requestAt(t, f.replica.native, seq).Status; got != want {
 			t.Fatalf("request %d status %d, want %d", seq, got, want)
 		}

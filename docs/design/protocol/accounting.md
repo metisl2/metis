@@ -1,5 +1,8 @@
 # Stake, Rewards, and Cross-Domain Funds
 
+For NORMAL at H, priority fees and settled KeyReveal Tips credit the EVM balance of the winning member’s parent RewardBeneficiary. Protocol credits execute no recipient code. An explicit application CALL can execute code. The fixed reward is a separate RewardPool-funded claim indexed by SequencerIndex and historical beneficiary. A payout change accepted at H leaves all three H allocations unchanged. Base fees still go to Treasury, DA fees to OperationsVault and bids to Validator claims.
+
+
 [Native Protocol Specification](README.md) / [Design Audit Index](../README.md)
 
 Track the principal, rewards, and payment queues, and verify the actual fund changes and effective heights on both sides.

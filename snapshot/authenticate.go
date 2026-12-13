@@ -103,7 +103,7 @@ func (s *Snapshot) ExecutionBody(h protocol.Head, genesisHeight uint64) (*types.
 	}
 	hash := h.ExecutionHash
 	for i, header := range s.Headers {
-		if header == nil || header.Number == nil || !header.Number.IsUint64() || header.Number.Uint64() != h.E-uint64(i) || header.Hash() != hash || (i == 0 && header.Root != h.ExecutionRoot) {
+		if header == nil || header.MixDigest != (common.Hash{}) || header.Number == nil || !header.Number.IsUint64() || header.Number.Uint64() != h.E-uint64(i) || header.Hash() != hash || (i == 0 && header.Root != h.ExecutionRoot) {
 			return nil, errors.New("snapshot execution ancestor mismatch")
 		}
 		hash = header.ParentHash

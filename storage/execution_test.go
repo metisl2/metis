@@ -153,3 +153,23 @@ func TestPublishedExecutionRequests(t *testing.T) {
 		t.Fatal("unexpected DA price for empty block", err)
 	}
 }
+
+func TestStoredExecutionEnvironment(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	defer func() { _ = db.Close() }()
+	store := NewExecution(db, db)
+	for _, mix := range []common.Hash{{}, {1}, {31: 1}, common.BytesToHash(bytes.Repeat([]byte{0xff}, 32))} {
+		block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(1), MixDigest: mix})
+		rawdb.WriteBlock(db, block)
+		rawdb.WriteCanonicalHash(db, block.Hash(), 1)
+		header, err := store.CanonicalHeaderByHash(block.Hash(), 1)
+		body := store.CanonicalBlock(1)
+		if mix == (common.Hash{}) {
+			if err != nil || header == nil || body == nil || body.Hash() != block.Hash() {
+				t.Fatalf("valid stored block unavailable: %v", err)
+			}
+		} else if header != nil || !errors.Is(err, ErrHeaderUnavailable) || body != nil {
+			t.Fatalf("accepted stored execution data with mix digest %x", mix)
+		}
+	}
+}

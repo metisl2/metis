@@ -60,7 +60,9 @@ func collectSnapshotSources(s *chainsnapshot.Base, n *History, through uint64) e
 }
 
 func (n *Node) authenticateSnapshot(s *chainsnapshot.Base, trust chainsnapshot.Trust, accepted checkpoint.VerifiedAccepted, indexSources bool) (*installedBase, error) {
-	verified, err := s.Authenticate(n.image, accepted, n.ExecutionChain(), func(hash common.Hash, height uint64) *types.Header { return rawdb.ReadHeader(n.el, hash, height) })
+	verified, err := s.Authenticate(n.image, accepted, n.ExecutionChain(), func(hash common.Hash, height uint64) *types.Header {
+		return storage.ReadExecutionHeader(n.el, hash, height)
+	})
 	if err != nil {
 		return nil, err
 	}

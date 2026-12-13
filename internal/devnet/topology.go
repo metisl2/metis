@@ -98,7 +98,7 @@ func developmentOperator(dir string, index byte) error {
 	if err != nil {
 		return err
 	}
-	cfg := noderun.OperatorConfig{Algorithm: protocol.MLDSA65Algorithm, PublicKey: native.PublicKey().Bytes(), Coinbase: crypto.PubkeyToAddress(op.PublicKey), KeyFile: "operator.key", PasswordFile: "operator.password"}
+	cfg := noderun.OperatorConfig{Algorithm: protocol.MLDSA65Algorithm, PublicKey: native.PublicKey().Bytes(), KeyFile: "operator.key", PasswordFile: "operator.password"}
 	passwordPath := filepath.Join(dir, cfg.PasswordFile)
 	password, err := signing.ReadPasswordFile(passwordPath)
 	if errors.Is(err, os.ErrNotExist) {

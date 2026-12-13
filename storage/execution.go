@@ -50,12 +50,21 @@ func (s Execution) BlockDAPrice(block common.Hash) (uint64, error) {
 	return binary.BigEndian.Uint64(b), nil
 }
 
+// ReadExecutionHeader checks the stored Metis header against its original hash.
+func ReadExecutionHeader(db ethdb.Reader, hash common.Hash, height uint64) *types.Header {
+	h := rawdb.ReadHeader(db, hash, height)
+	if h == nil || h.MixDigest != (common.Hash{}) || h.Hash() != hash {
+		return nil
+	}
+	return h
+}
+
 func (s Execution) CanonicalHeaderByHash(hash common.Hash, published uint64) (*types.Header, error) {
 	height, ok := rawdb.ReadHeaderNumber(s.el, hash)
 	if !ok || height > published || rawdb.ReadCanonicalHash(s.el, height) != hash {
 		return nil, nil
 	}
-	h := rawdb.ReadHeader(s.el, hash, height)
+	h := ReadExecutionHeader(s.el, hash, height)
 	if h == nil {
 		return nil, ErrHeaderUnavailable
 	}
@@ -63,7 +72,11 @@ func (s Execution) CanonicalHeaderByHash(hash common.Hash, published uint64) (*t
 }
 
 func (s Execution) Block(hash common.Hash, height uint64) *types.Block {
-	return rawdb.ReadBlock(s.el, hash, height)
+	b := rawdb.ReadBlock(s.el, hash, height)
+	if b == nil || b.MixDigest() != (common.Hash{}) || b.Hash() != hash {
+		return nil
+	}
+	return b
 }
 
 func (s Execution) CanonicalBlock(height uint64) *types.Block {
@@ -111,7 +124,7 @@ func (s Execution) Transaction(hash common.Hash, published uint64) (*types.Trans
 	if height > published {
 		return nil, nil, 0, nil
 	}
-	header := rawdb.ReadHeader(s.el, block, height)
+	header := ReadExecutionHeader(s.el, block, height)
 	if header == nil {
 		return nil, nil, 0, ErrIndexedTxUnavailable
 	}

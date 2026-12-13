@@ -160,7 +160,7 @@ func (n *History) GetHeader(hash common.Hash, e uint64) *types.Header {
 	if e < n.image.Execution.Number || e > n.head.E {
 		return nil
 	}
-	return rawdb.ReadHeader(n.el, hash, e)
+	return storage.ReadExecutionHeader(n.el, hash, e)
 }
 func (n *History) GetHeaderByNumber(e uint64) *types.Header {
 	if e < n.image.Execution.Number || e > n.head.E {
@@ -530,7 +530,7 @@ func (n *Node) commitExecutionState(c *execution.Candidate) error {
 }
 
 func (n *Node) checkInstalled(h protocol.Head) error {
-	b := rawdb.ReadHeader(n.el, h.ExecutionHash, h.E)
+	b := storage.ReadExecutionHeader(n.el, h.ExecutionHash, h.E)
 	if b == nil || b.Root != h.ExecutionRoot {
 		return errors.New("missing installed execution header")
 	}

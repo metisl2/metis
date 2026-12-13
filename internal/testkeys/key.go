@@ -43,7 +43,7 @@ func (k Key) SignDigest(ctx context.Context, d common.Hash) (protocol.NativeSign
 
 func Open(dir string, key *ecdsa.PrivateKey, source signer.FinalizedSource) (*signer.Signer, error) {
 	fixture := Key{key}
-	return signer.Open(dir, fixture.Backend(), fixture.PublicKey(), fixture.Address(), source)
+	return signer.Open(dir, fixture.Backend(), fixture.PublicKey(), source)
 }
 
 // Sign returns the encoded native signature for fixtures that submit raw PoP

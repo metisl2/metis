@@ -25,7 +25,6 @@ pub struct OriginContext {
     pub gas_limit: u64,
     pub base_fee: U256,
     pub coinbase: Address,
-    pub random: B256,
     pub projection: Bytes,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,7 +86,7 @@ pub fn execute(context: OriginContext, witness: OriginWitness) -> Result<OriginS
         timestamp: U256::from(p.timestamp),
         gas_limit: p.gas_limit,
         basefee: p.base_fee.try_into()?,
-        prevrandao: Some(p.random),
+        prevrandao: Some(B256::ZERO),
         slot_num: p.slot,
         ..Default::default()
     };

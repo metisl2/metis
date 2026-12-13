@@ -1694,7 +1694,7 @@ fn request_histories() {
                     Input::from_ssz_bytes(&r.original_input).unwrap_err(),
                     ssz::DecodeError::InvalidByteLength {
                         len: 1,
-                        expected: 20
+                        expected: 8
                     }
                 );
             }
@@ -1709,7 +1709,7 @@ fn request_histories() {
             }
             if name == "TestMaximumRecoveryRecords.json.gz" && matches!(h, 3 | 4 | 6) {
                 let (kind, size, payload) = match h {
-                    3 => (1, 948209, 936636),
+                    3 => (1, 948157, 936584),
                     4 => (2, 11573, 0),
                     _ => (3, 1060149, 1048576),
                 };
@@ -2116,14 +2116,15 @@ fn request_histories() {
                     let creation = &model.records[3];
                     assert_eq!((creation.pending_since_h, creation.expires_at_h), (2, 4));
                     assert_eq!(creation.status, if h < 5 { 5 } else { 7 });
+                    assert_eq!(model.records[4].status, 2); // ConfigurePayout to OperationsVault
                     if h >= 5 {
-                        assert_eq!(model.records[4].status, 6);
-                        assert_eq!(model.records[5].status, 2);
+                        assert_eq!(model.records[5].status, 6);
+                        assert_eq!(model.records[6].status, 2);
                         assert!(model.pending.is_empty());
                     }
                     if h == 6 {
                         assert_eq!(
-                            model.records[6..]
+                            model.records[7..]
                                 .iter()
                                 .map(|r| r.status)
                                 .collect::<Vec<_>>(),

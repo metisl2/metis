@@ -27,12 +27,12 @@ func TestTreasuryFlowCategories(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.normal(f.tx(3, crypto.PubkeyToAddress(owner.PublicKey), 50_000_000, ""), f.tx(3, treasury, 20, ""),
-		f.tx(3, f.n.frozen.Hub, 0, "request", protocol.WithdrawPrincipal, uint64(1), vault, uint64(7)))
+		f.tx(3, f.n.frozen.Hub, 0, "request", protocol.WithdrawPrincipal, uint64(1), vault, uint64(7)), f.tx(3, f.n.frozen.Hub, 0, "configurePayout", uint64(1), treasury))
 	fund := append(crypto.Keccak256([]byte("fundRewardPool(uint64)"))[:4], common.BigToHash(big.NewInt(3)).Bytes()...)
 	withdraw := append(crypto.Keccak256([]byte("withdraw(address,uint256)"))[:4], common.BytesToHash(vault[:]).Bytes()...)
 	withdraw = append(withdraw, common.BigToHash(big.NewInt(321)).Bytes()...)
 	f.clock += 5
-	f.block(consensus.Offer{Index: 1, Signer: f.seq, Input: protocol.Input{BidGwei: 1, Coinbase: treasury, Transactions: [][]byte{
+	f.block(consensus.Offer{Index: 1, Signer: f.seq, Input: protocol.Input{BidGwei: 1, Transactions: [][]byte{
 		f.signedTx(5, treasury, 0, fund), f.signedTx(5, treasury, 0, withdraw), f.signedTx(3, treasury, 0, withdraw),
 	}}})
 	h := f.replica.CurrentHeader()
@@ -41,7 +41,7 @@ func TestTreasuryFlowCategories(t *testing.T) {
 		t.Fatal(err)
 	}
 	if flows.Treasury.RewardDeposits.Cmp(big.NewInt(3*params.GWei)) != 0 || flows.Treasury.Withdrawals.Cmp(big.NewInt(321)) != 0 || flows.OperationsVault.ExternalIn.Cmp(big.NewInt(321)) != 0 ||
-		flows.Treasury.ExternalIn.Sign() != 0 || requestAt(t, f.replica.native, 2).Status != state.Accepted {
+		flows.Treasury.ExternalIn.Sign() != 0 || requestAt(t, f.replica.native, 3).Status != state.Accepted {
 		t.Fatalf("wrong treasury gross flows: %+v", flows)
 	}
 	receipts, _, err := f.replica.ExecutionChain().BlockReceipts(h)
@@ -71,7 +71,7 @@ func TestTreasuryFlowCategories(t *testing.T) {
 		t.Fatal("principal payment into vault misclassified", paid)
 	}
 	// Read both authorities at each historical hash after the handover is complete.
-	nominee := f.other.Address()
+	nominee := fixtureAddress(f.other)
 	nominate := append(crypto.Keccak256([]byte("transferOwnership(address)"))[:4], common.BytesToHash(nominee[:]).Bytes()...)
 	f.normal(f.signedTx(5, treasury, 0, nominate))
 	proposed := f.n.head.ExecutionHash

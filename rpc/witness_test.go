@@ -9,7 +9,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/stateless"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -89,7 +88,7 @@ func TestArchivedWitnessRPC(t *testing.T) {
 			if err := n.ReplayDirectory(t.Context(), archive.Name(), sample.height, nil); err != nil {
 				t.Fatal(err)
 			}
-			pool, err := txpool.New(n.InstalledView, common.Address{})
+			pool, err := txpool.New(n.InstalledView, 0)
 			if err != nil {
 				t.Fatal(err)
 			}

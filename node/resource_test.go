@@ -164,7 +164,7 @@ func testOriginRingCandidate(t *testing.T, f *requestHistory, combined bool) {
 	n := f.n
 	img := n.image
 	parent := n.CurrentHeader()
-	h, err := execution.NormalHeader(n.config, parent, protocol.ConsensusHeight(n.head.H), n.head.BlockID, parent.Time+1, common.Hash{}, common.Address{})
+	h, err := execution.NormalHeader(n.config, parent, protocol.ConsensusHeight(n.head.H), n.head.BlockID, parent.Time+1, common.Address(n.native.Members[1].Beneficiary))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -704,7 +704,7 @@ func checkStateGasBoundary(t *testing.T, f *requestHistory, open *protocol.Open,
 	}
 	c := run.Execution
 	block := c.Block
-	created := crypto.CreateAddress(f.other.Address(), nonce)
+	created := crypto.CreateAddress(fixtureAddress(f.other), nonce)
 	if c.Receipts[0].Status != types.ReceiptStatusSuccessful || c.State.GetCodeSize(created) != codeBytes ||
 		len(block.Withdrawals()) != state.PaymentLimit || len(run.Native.Members) != protocol.MaxSequencers ||
 		run.Native.Custody.PendingPenaltyGwei != 0 || run.Native.ConsumedSequence != state.PaymentLimit+2*protocol.MaxRequestPrefix {
@@ -741,7 +741,7 @@ func checkStateGasBoundary(t *testing.T, f *requestHistory, open *protocol.Open,
 
 	// The second transaction is a simple self-transfer. Its signed gas
 	// reservation fits execution on both paths and straddles the state limit.
-	self := f.other.Address()
+	self := fixtureAddress(f.other)
 	left := limit - stateGas
 	var valid [][]byte
 	var invalid []byte

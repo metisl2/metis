@@ -98,7 +98,7 @@ func runBridgeLiveStep(t *testing.T) {
 	clock := bridgeClock(max(parent.Time+1, uint64(time.Now().Unix())))
 	sequencer := open(2, seq)
 
-	pool, err := txpool.New(n.InstalledView, sequencer.Address())
+	pool, err := txpool.New(n.InstalledView, 1)
 	if err != nil {
 		t.Fatal(err)
 	}

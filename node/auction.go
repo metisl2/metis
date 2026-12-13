@@ -186,8 +186,8 @@ func (n *Node) SelectedInput(s *rolesigner.Signer, r *protocol.AuctionRecord, pl
 	}
 	return n.auction().SelectedInput(s, r, plan, index)
 }
-func (n *Node) Transactions(pool consensus.TransactionSource, o protocol.Open, beneficiary common.Address) ([][]byte, error) {
-	return n.auction().Transactions(pool, o, beneficiary)
+func (n *Node) Transactions(pool consensus.TransactionSource, o protocol.Open, index uint64) ([][]byte, error) {
+	return n.auction().Transactions(pool, o, index)
 }
 
 // VerifyOpenEnvelope checks the signed auction context before fetching its witness.

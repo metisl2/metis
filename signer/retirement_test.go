@@ -24,7 +24,7 @@ func TestSigningRetirementRestart(t *testing.T) {
 	backend := operator.Backend()
 	dir := t.TempDir()
 	open := func() *signer.Signer {
-		s, err := signer.Open(dir, backend, operator.PublicKey(), common.Address{}, l1source.ArchivedFacts{})
+		s, err := signer.Open(dir, backend, operator.PublicKey(), l1source.ArchivedFacts{})
 		if err != nil {
 			t.Fatal(err)
 		}

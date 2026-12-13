@@ -394,7 +394,14 @@ contract L1SettlementTest is Test {
     }
 
     function testPublishedFuluRangeVector() public {
-        string memory json = vm.readFile("../spec/testvectors/da/accepted-range.json");
+        checkRangeVector(vm.readFile("../spec/testvectors/da/accepted-range.json"));
+    }
+
+    function testCurrentRangeVector() public {
+        checkRangeVector(vm.readFile("../spec/testvectors/da/current-range.json"));
+    }
+
+    function checkRangeVector(string memory json) private {
         BatchManifest memory manifest = abi.decode(vm.parseJsonBytes(json, ".manifest"), (BatchManifest));
         bytes memory publicValues = vm.parseJsonBytes(json, ".publicValues");
         SettlementPublicValues memory v = abi.decode(publicValues, (SettlementPublicValues));

@@ -129,7 +129,7 @@ func TestRetirementCommitBoundaries(t *testing.T) {
 				dir = t.TempDir()
 			}
 			open := func() *Signer {
-				s, err := Open(dir, backend, public, common.Address{}, l1source.ArchivedFacts{})
+				s, err := Open(dir, backend, public, l1source.ArchivedFacts{})
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -2,21 +2,20 @@ package noderun
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"time"
 
-	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
-
-	"github.com/metisl2/metis/protocol"
 
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/signing"
 	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
 )
 
@@ -30,11 +29,25 @@ type OperatorConfig struct {
 	L1HistoryRetention string `json:",omitempty"`
 	Algorithm          uint16
 	PublicKey          hexutil.Bytes
-	Coinbase           common.Address
 	KeyFile            string `json:",omitempty"`
 	PasswordFile       string `json:",omitempty"`
 	KMSKeyARN          string `json:",omitempty"`
 	SignerJournal      string `json:",omitempty"`
+}
+
+func (cfg *OperatorConfig) UnmarshalJSON(data []byte) error {
+	type config OperatorConfig
+	fields := struct {
+		*config
+		Coinbase json.RawMessage
+	}{config: (*config)(cfg)}
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	if fields.Coinbase != nil {
+		return errors.New("remove Coinbase from operator.json: ConfigurePayout controls the sequencer beneficiary")
+	}
+	return nil
 }
 
 func operatorPath(dir, path string) string {
@@ -95,7 +108,7 @@ func (s *service) openSigner(ctx context.Context, dir string, role Role, history
 			return nil, fmt.Errorf("open configured signer journal: %w", err)
 		}
 	}
-	operator, err := rolesigner.Open(journal, s.roleKey, protocol.SigningKey{Algorithm: cfg.Algorithm, PublicKey: cfg.PublicKey}, cfg.Coinbase, source)
+	operator, err := rolesigner.Open(journal, s.roleKey, protocol.SigningKey{Algorithm: cfg.Algorithm, PublicKey: cfg.PublicKey}, source)
 	if err != nil {
 		return nil, err
 	}

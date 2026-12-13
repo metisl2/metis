@@ -174,3 +174,47 @@ fn witness_sections_require_a_complete_four_item_list() {
         );
     }
 }
+
+#[test]
+fn candidate_layout() {
+    for (suffix, count, reveals) in [
+        ("", 0, 0),
+        ("0400000001", 1, 0),
+        ("0800000009000000010203", 2, 0),
+        ("", 0, 1),
+    ] {
+        let mut raw = hex::decode("01000000000000001000000010000000").unwrap();
+        raw.extend(hex::decode(suffix).unwrap());
+        raw[12] = raw.len() as u8;
+        if reveals == 1 {
+            raw.extend(7u64.to_le_bytes());
+            raw.extend(1u16.to_le_bytes());
+            raw.extend([0; 64]);
+        }
+        let input = Input::from_ssz_bytes(&raw).unwrap();
+        assert_eq!(input.bid_gwei, 1);
+        assert_eq!(input.transactions.len(), count);
+        assert_eq!(input.key_reveals.len(), reveals);
+        assert_eq!(input.as_ssz_bytes(), raw);
+    }
+    for bad in [
+        "010000000000000010000000100000",
+        "0100000000000000110000001100000000",
+        "0100000000000000100000000f000000",
+    ] {
+        assert!(Input::from_ssz_bytes(&hex::decode(bad).unwrap()).is_err());
+    }
+}
+
+#[test]
+fn candidate_transaction_limit() {
+    for n in [1024u32, 1025] {
+        let mut raw = hex::decode("010000000000000010000000").unwrap();
+        raw.extend((16 + 5 * n).to_le_bytes());
+        for i in 0..n {
+            raw.extend((4 * n + i).to_le_bytes());
+        }
+        raw.resize(raw.len() + n as usize, 0);
+        assert_eq!(Input::from_ssz_bytes(&raw).is_ok(), n == 1024);
+    }
+}

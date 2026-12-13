@@ -161,6 +161,44 @@ fn check(sample: &str, height: u64, public: &str) -> Result<()> {
     if sample == "wallet-interval" {
         use ssz::Encode;
         let el: alloy_consensus::Header = decode_exact(&header)?;
+        for mix in [
+            B256::with_last_byte(1),
+            {
+                let mut first = B256::ZERO;
+                first[0] = 1;
+                first
+            },
+            B256::repeat_byte(0xff),
+            B256::ZERO,
+        ] {
+            let mut bad = el.clone();
+            if mix == B256::ZERO {
+                bad.beneficiary.0.0[0] ^= 1;
+            } else {
+                bad.mix_hash = mix;
+                let mut authenticated = context();
+                authenticated.execution_hash = bad.hash_slow();
+                assert_eq!(
+                    normal::execute(authenticated, &encode(&bad), &txs, &witness)
+                        .unwrap_err()
+                        .to_string(),
+                    "invalid Metis execution randomness or difficulty"
+                );
+            }
+            assert_eq!(
+                replay::verify(
+                    &parent.head(r.open.parent.e, r.open.parent.execution_root),
+                    joint(),
+                    &record,
+                    &witness,
+                    &encode(&bad),
+                    &requests
+                )
+                .unwrap_err()
+                .to_string(),
+                "candidate header environment mismatch"
+            );
+        }
         let mut wrong_number = el.clone();
         wrong_number.number += 1;
         let mut wrong_root = el;
@@ -810,7 +848,7 @@ fn request_histories() -> Result<()> {
             if expiry && r.header.height == 5 || maximum_expiry && r.header.height == 4 {
                 use metis_protocol::native::KeyRevealFeeAction::{Admit, RefundTip, Settle};
                 let expected: Vec<_> = if expiry {
-                    vec![(4, RefundTip), (2, Settle), (5, Admit), (5, RefundTip)]
+                    vec![(4, RefundTip), (2, Settle), (6, Admit), (6, RefundTip)]
                 } else {
                     (2..=17)
                         .map(|seq| (seq, RefundTip))

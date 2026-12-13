@@ -47,7 +47,6 @@ pub struct BlockEnvironment {
     pub treasury: Address,
     #[serde(rename = "OperationsVault")]
     pub operations_vault: Address,
-    pub random: B256,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -542,7 +541,7 @@ fn execute_transaction(
         timestamp: U256::from(p.timestamp),
         gas_limit: p.gas_limit,
         basefee: p.base_fee,
-        prevrandao: Some(p.random),
+        prevrandao: Some(B256::ZERO),
         slot_num: p.slot,
         ..Default::default()
     };

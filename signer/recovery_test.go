@@ -47,7 +47,7 @@ func TestInterruptedBid(t *testing.T) {
 	backend := &interruptedKey{LocalKey: (testkeys.Key{Private: key}).Backend()}
 	dir := t.TempDir()
 	open := func() *signer.Signer {
-		s, err := signer.Open(dir, backend, (testkeys.Key{Private: key}).PublicKey(), common.Address{}, l1source.ArchivedFacts{})
+		s, err := signer.Open(dir, backend, (testkeys.Key{Private: key}).PublicKey(), l1source.ArchivedFacts{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -68,7 +68,7 @@ func TestInterruptedBid(t *testing.T) {
 		t.Fatal(err)
 	}
 	other := &interruptedKey{LocalKey: (testkeys.Key{Private: replacement}).Backend()}
-	changed, err := signer.Open(dir, other, (testkeys.Key{Private: replacement}).PublicKey(), common.Address{}, l1source.ArchivedFacts{})
+	changed, err := signer.Open(dir, other, (testkeys.Key{Private: replacement}).PublicKey(), l1source.ArchivedFacts{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +133,7 @@ func TestLateSelectionResponse(t *testing.T) {
 	backend.LocalKey = (testkeys.Key{Private: key}).Backend()
 	dir := t.TempDir()
 	open := func() *signer.Signer {
-		s, err := signer.Open(dir, backend, (testkeys.Key{Private: key}).PublicKey(), common.Address{}, l1source.ArchivedFacts{})
+		s, err := signer.Open(dir, backend, (testkeys.Key{Private: key}).PublicKey(), l1source.ArchivedFacts{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -166,7 +166,7 @@ func TestOpenOperatorMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s, err := signer.Open(t.TempDir(), (testkeys.Key{Private: key}).Backend(), (testkeys.Key{Private: other}).PublicKey(), common.Address{}, l1source.ArchivedFacts{}); err == nil {
+	if s, err := signer.Open(t.TempDir(), (testkeys.Key{Private: key}).Backend(), (testkeys.Key{Private: other}).PublicKey(), l1source.ArchivedFacts{}); err == nil {
 		_ = s.Close()
 		t.Fatal("opened mismatched operator")
 	} else if err.Error() != "signing backend does not match operator public key" {
@@ -180,7 +180,7 @@ func TestL1ConflictGuardStopsInFlightAuction(t *testing.T) {
 		t.Fatal(err)
 	}
 	backend := &interruptedKey{LocalKey: (testkeys.Key{Private: key}).Backend(), calls: 1}
-	s, err := signer.Open(t.TempDir(), backend, (testkeys.Key{Private: key}).PublicKey(), common.Address{}, l1source.ArchivedFacts{})
+	s, err := signer.Open(t.TempDir(), backend, (testkeys.Key{Private: key}).PublicKey(), l1source.ArchivedFacts{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -234,7 +234,7 @@ func TestL1ConflictSuppressesSignatureReturnedByBackend(t *testing.T) {
 	r := sealSelectionForResult(t, dir, local, true, nil)
 	halt := false
 	backend := notifyingKey{local.Backend(), func() { halt = true }}
-	s, err := signer.Open(dir, backend, local.PublicKey(), common.Address{}, l1source.ArchivedFacts{})
+	s, err := signer.Open(dir, backend, local.PublicKey(), l1source.ArchivedFacts{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,7 +285,7 @@ func TestRemoteSigningRecovery(t *testing.T) {
 			}
 			backend := &remoteKey{LocalKey: key.Backend()}
 			open := func(k signing.Key) (*signer.Signer, error) {
-				return signer.Open(dir, k, key.PublicKey(), key.Address(), l1source.ArchivedFacts{})
+				return signer.Open(dir, k, key.PublicKey(), l1source.ArchivedFacts{})
 			}
 			s, err := open(backend)
 			if err != nil {
@@ -457,7 +457,7 @@ func TestUnsignedRemoteSelectionClosesAfterDeadline(t *testing.T) {
 			dir := t.TempDir()
 			open := func() *signer.Signer {
 				t.Helper()
-				s, err := signer.Open(dir, backend, key.PublicKey(), key.Address(), l1source.ArchivedFacts{})
+				s, err := signer.Open(dir, backend, key.PublicKey(), l1source.ArchivedFacts{})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -523,7 +523,7 @@ func TestLocalRetryDiscardsRemoteUnsignedProof(t *testing.T) {
 	dir := t.TempDir()
 	open := func(backend signing.Key) *signer.Signer {
 		t.Helper()
-		s, err := signer.Open(dir, backend, key.PublicKey(), key.Address(), l1source.ArchivedFacts{})
+		s, err := signer.Open(dir, backend, key.PublicKey(), l1source.ArchivedFacts{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -573,7 +573,7 @@ func TestCanceledResponsePersistsRemoteSignature(t *testing.T) {
 	dir := t.TempDir()
 	open := func() *signer.Signer {
 		t.Helper()
-		s, err := signer.Open(dir, backend, key.PublicKey(), key.Address(), l1source.ArchivedFacts{})
+		s, err := signer.Open(dir, backend, key.PublicKey(), l1source.ArchivedFacts{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -596,7 +596,7 @@ func TestCanceledResponsePersistsRemoteSignature(t *testing.T) {
 
 func sealSelectionForResult(t *testing.T, dir string, key testkeys.Key, closeWindow bool, candidate []byte) *protocol.Record {
 	t.Helper()
-	s, err := signer.Open(dir, key.Backend(), key.PublicKey(), key.Address(), l1source.ArchivedFacts{})
+	s, err := signer.Open(dir, key.Backend(), key.PublicKey(), l1source.ArchivedFacts{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -657,7 +657,7 @@ func TestSafeSignerRejectsUnregisteredPredicate(t *testing.T) {
 	key := testkeys.Key{Private: private}
 	dir := t.TempDir()
 	r := sealSelectionForResult(t, dir, key, false, []byte{0xff})
-	s, err := signer.Open(dir, key.Backend(), key.PublicKey(), key.Address(), l1source.ArchivedFacts{})
+	s, err := signer.Open(dir, key.Backend(), key.PublicKey(), l1source.ArchivedFacts{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -701,7 +701,7 @@ func TestSafeSignerDecisionWindow(t *testing.T) {
 	r := sealSelectionForResult(t, dir, key, false, nil)
 	open := func() *signer.Signer {
 		t.Helper()
-		s, err := signer.Open(dir, key.Backend(), key.PublicKey(), key.Address(), l1source.ArchivedFacts{})
+		s, err := signer.Open(dir, key.Backend(), key.PublicKey(), l1source.ArchivedFacts{})
 		if err != nil {
 			t.Fatal(err)
 		}

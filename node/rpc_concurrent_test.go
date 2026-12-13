@@ -70,7 +70,7 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 		return n.persistSettlementConflict(raw)
 	}
 
-	p, err := txpool.New(n.InstalledView, common.Address{})
+	p, err := txpool.New(n.InstalledView, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

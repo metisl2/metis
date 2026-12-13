@@ -472,7 +472,7 @@ fn ordered_blob_merkle_root() -> anyhow::Result<()> {
 }
 
 #[test]
-fn accepted_fulu_range_matches_native_blob_and_solidity_record() -> anyhow::Result<()> {
+fn current_range_matches_native_blob_and_solidity_record() -> anyhow::Result<()> {
     use alloy_primitives::B256;
     use alloy_sol_types::SolValue;
     use metis_da_blob::{
@@ -481,7 +481,7 @@ fn accepted_fulu_range_matches_native_blob_and_solidity_record() -> anyhow::Resu
     };
     use metis_protocol::{BlockIDDomain, Hash};
     let vector: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../spec/testvectors/da/accepted-range.json"
+        "../../../spec/testvectors/da/current-range.json"
     ))?;
     let bytes = |key: &str| hex::decode(vector[key].as_str().unwrap().trim_start_matches("0x"));
     let hash = |key: &str| vector[key].as_str().unwrap().parse::<B256>();
@@ -620,9 +620,9 @@ fn proven_replay_stream_rejects_authentication_suffix_and_over_budget() -> anyho
         "../../../spec/testvectors/da/proven-stream.json"
     ))?;
     let fixture: Value = serde_json::from_str(include_str!(
-        "../../../spec/testvectors/da/accepted-range.json"
+        "../../../spec/testvectors/da/current-range.json"
     ))?;
-    assert_eq!(vector["source"], "accepted-range.json");
+    assert_eq!(vector["source"], "current-range.json");
     let raw = hex::decode(fixture["stream"].as_str().unwrap())?;
     let size = usize::try_from(vector["encodedBytes"].as_u64().unwrap())?;
     let expanded = usize::try_from(vector["expandedBytes"].as_u64().unwrap())?;

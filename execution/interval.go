@@ -25,7 +25,7 @@ type IntervalPublic struct {
 	Profile, PreRoot                                                            common.Hash
 	ChainID, Number, Slot, Timestamp, GasLimit, BaseFee, ExcessBlobGas, DAPrice uint64
 	Coinbase, Treasury, OperationsVault                                         common.Address
-	Random, PostRoot                                                            common.Hash
+	PostRoot                                                                    common.Hash
 	Results                                                                     []TransactionResult
 	ExecutionGas, StateGas                                                      uint64
 }
@@ -85,7 +85,6 @@ func TransactionPrefix(ctx context.Context, chain Chain, db *state.StateDB, pare
 		Timestamp: header.Time, GasLimit: header.GasLimit, BaseFee: header.BaseFee.Uint64(),
 		ExcessBlobGas: *header.ExcessBlobGas, DAPrice: frozen.Price.Uint64(),
 		Coinbase: header.Coinbase, Treasury: frozen.Treasury, OperationsVault: frozen.OperationsVault,
-		Random: header.MixDigest,
 	}}
 	if err := out.replayPrefix(ctx, candidate, userEVM, frozen.Fees, headers, missingBlockHash, txs, receipts); err != nil {
 		return nil, err

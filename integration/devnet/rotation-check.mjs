@@ -390,7 +390,6 @@ try {
       KeyFile: keyFile,
       Algorithm: algorithm,
       PublicKey: operator,
-      Coinbase: next.address,
       SignerJournal: successorJournal,
     }),
     { mode: 0o600 },

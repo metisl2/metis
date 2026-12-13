@@ -177,8 +177,9 @@ impl<'a> ReplayWitness<'a> {
                 && (kind != 1 || record.header.time >= h.timestamp)
                 && Some(h.number) == parent.e.checked_add(1)
                 && h.slot_number == Some(record.header.height)
-                && h.beneficiary.0.0 == input.coinbase
-                && h.mix_hash.0 == input.random
+                && h.beneficiary.0.0
+                    == native.beneficiary(&record.winner.bid, record.open.open_time)?
+                && h.mix_hash == B256::ZERO
                 && h.parent_beacon_block_root == Some(parent.block_id.into())
                 && h.gas_limit == prev.gas_limit
                 && h.difficulty.is_zero()

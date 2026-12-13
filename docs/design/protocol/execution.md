@@ -10,14 +10,18 @@ Implementation entries: [execution/candidate.go](../../../execution/candidate.go
 
 ### 3.1 Two Synchronization State Transitions in NORMAL
 
+On Metis, `block.prevrandao` is always zero. It provides no entropy. Hashing this constant cannot add entropy. Do not use it for randomness or Merge detection. Check any nonzero branch when porting contracts. Keep post-Merge rules active, with zero difficulty and an explicit zero randomness word. Ethereum L1 headers retain their authenticated values.
+
+Use the parent member’s RewardBeneficiary for COINBASE, address warming, priority fees and settled Reveal Tips. The Owner may change this address through ConfigurePayout. Selection and recovery use the authenticated parent of the original Open. A consensus-only outcome leaves the last execution header intact.
+
 NORMAL is the CL + EL conversion for the same candidate. The common Head is updated only after legal selection, full verification, signing, and joint installation. The following logical interface defines data ownership and phase boundaries, without fixing the Go API, field width, or serialization format.
 
 | Object | Producer / Freezing Time | Must include or bind | Clearly not included |
 | --- | --- | --- | --- |
 | HeightContext | Validator, H before its first signing on Open | Parent identity, H, valid native parameters/MinBond/native identity and profit beneficiary address, as well as historical profile | Later permissions, formal successor root |
-| BuildContext | Validator, before opening | References in this H context, parent CL/EL, T_open/T_exec, common L1PublicationPlan (Anchor and actual specification input), resources and deadlines, P/Fence | Self AuctionID, Candidate Quotation/Transaction/coinbase/prevRandao, Bid/Selection, Result Signature |
+| BuildContext | Validator, before opening | References in this H context, parent CL/EL, T_open/T_exec, common L1PublicationPlan (Anchor and actual specification input), resources and deadlines, P/Fence | Self AuctionID, Candidate Quotation/Transaction, Bid/Selection, Result Signature |
 | AuctionOpen | Validator | BuildContext, AuctionID, Attempt, Network Domain, and Historical Authorization Signature | Current Bid, Result |
-| CandidateInput | Sequencer, complete pre-execution fixation, commitment at Bid time | Precise Open, Identity/Authorization, Positive Quotation in Gwei, Coinbase, Original Value of prevRandao, Original Transaction Text, Candidate Specification Input, and Sidecar | Current Bid signature, Selection or BidSet, T_cons |
+| CandidateInput | Sequencer, complete pre-execution fixation, commitment at Bid time | BidGwei, original ordered transactions and KeyReveal commitments | Current Bid signature, Selection or BidSet, T_cons |
 | ExecutionResult | Pre-execution/Independent replay | EVM block/Header/Hash, StateRoot, transaction/Receipt/Withdrawal/requests commitments and actual system results | Current consensus result ID/Signature, Posterior T_cons |
 | ConsensusDraft | Same isolation pre-execution | Successor CL service status, common height conversion, candidate Bid/Reward, payment/request/funds, L1Anchor result publication, recovery materials | Formal winner ruling, current result signature, formal installed state |
 | SignedBid | Sequencer | Original candidate input commitments and real ExecutionBlockHash, quotes, identity, public L1PublicationPlan, and applicable historical context | Subsequent Selection, T_cons |
@@ -60,7 +64,7 @@ CommitSignedResult(signedResult, verifiedTransition) -> installedHead
 
 **Differences between Candidate Economics and Formal Settlement.** During the pre-execution phase, there are no Winning Bid or Selection signatures: the economic settlement is simulated as if the candidate is selected and in a NORMAL state, based on the candidate’s known quote, the candidate’s Sequencer role, and the historical beneficiary status derived from the frozen context of this H; fixed rewards follow the parent pool. Selection can only verify the same candidate and already confirmed historical beneficiary statuses; it cannot assign a new beneficiary or change the execution input. In particular, the same block Claim may consume this temporary economic result, and the economic settlement cannot be postponed until after Selection for the first calculation. Independent replay recalculates using the actually selected preimage, and the results must be consistent; if not selected, not verified, or not submitted, no fees are charged, and no revenue is generated. The derived fields of the precise beneficiary status and the commitment path must be frozen by T03/T07/T09 and the historical Profile, without introducing additional free configuration.
 
-**Bid increase and recovery are processed separately.** Each strict bid increase before Selection is a new candidate input, and the full eight-stage process must be re-run to generate a new commitment and sign the Bid. Even if the transaction list remains unchanged, changes in the bid may affect the CL rights, the acceptance of claims in the same block, and the EL result. After Selection, the recovery in §2.9 only reuses the original candidate; re-bidding, selecting prevRandao again, or updating other execution inputs are prohibited. The RecoveryNotice only affects the delivery authorization and the final result verification, and does not enter the pre-execution phase.
+**Bid increase and recovery are processed separately.** Each strict bid increase before Selection is a new candidate input, and the full eight-stage process must be re-run to generate a new commitment and sign the Bid. Even if the transaction list remains unchanged, changes in the bid may affect the CL rights, the acceptance of claims in the same block, and the EL result. After Selection, the recovery in §2.9 only reuses the original candidate; re-bidding or updating other execution inputs are prohibited. The RecoveryNotice only affects the delivery authorization and the final result verification, and does not enter the pre-execution phase.
 
 **Stage Isolation.** The above main process is only applicable to new results without an intention of signing. Any existing or potential signing responsibilities shall first go through the recovery entry point in §8.1, without re-running the assignment or selection process. `ResolveSelectedResponsibility`: Performs the authentication delivery process per §2.3; `VerifyReveal`: A branch for replaying the full preimage; NO_REVEAL: Does not require a fabricated full Reveal; INVALID_PAYLOAD: Must have independent and objective causal evidence. `PrepareAttempt` and `Select`: The signing rollout rules are described in §2.8/§8.1. Candidate pre-execution, independent replay, final seal, signing, and installation cannot be combined into an interface that bypasses the liability check. T_cons and the current consensus signature only belong to the final result and are not part of the candidate execution; NO_REVEAL/INVALID_PAYLOAD: Builds a CL-only draft per §2.6.1. E→M: A normal transaction with no protocol-level Admission, target scheduling, or system receipt.
 
@@ -68,14 +72,14 @@ CommitSignedResult(signedResult, verifiedTransition) -> installedHead
 
 | It must be determined before the Bid. | Source |
 | --- | --- |
-| Block Environment | H/E/Parent CL/EL, standard historical fork, GasLimit, BaseFee, frozen T_exec; candidate coinbase and Sequencer have a fixed CandidateInput.prevRandao (§1.2) before pre-execution |
+| Block Environment | H/E/Parent CL/EL, standard historical fork, GasLimit, BaseFee, frozen T_exec; parent member Coinbase and zero PREVRANDAO (§1.2) |
 | Native Roles/ economies | H HeightContextRef, Parent Native Configuration, MinBond, Bid/Reward Parent Pool, Treasury Pending; Registry and Source Rate are determined by the parent EL and actual transaction order |
 | L1 Services and Pricing | Parent L1Anchor, Current EVM L1Origin, Parent Anchor Historical Costs Field |
 | Public Release | The current L1PublicationPlan/candidate UPDATE Anchor and actual specification inputs are frozen, with independently verified and finalized facts; the auxiliary History Witness can be replaced; the candidate new Anchor only changes the subsequent CL |
 | Regular Transactions | Order, original bytes, source of regular Executor transactions—MPT/IMT Proof calldata, coinbase, DA metrics and balances, standard execution inputs |
 | System Operation | Parent FIFO payment, mature T_exec, independent system CALL, EndBlock request prefix, Outbox checkpoint, cross-domain actual deduction and result synchronization |
 
-Do not allow return: current BidID/signature and its posteriori derived summary, Selection/selected set, RecoveryRound/RecoveryNotice, current BlockID/signature, posteriori T_cons, future DA release/compression/bill/actual submitter, future Accepted/new role, posteriori local time. Legitimate bid increases before Selection must be fully executed according to the new offer; T_exec for selected candidates may be delayed due to downtime, but execution and maturity are determined based on the original values, and no input can be inserted through the recovery window; real signing or final conflict will be stopped. The time range is unique according to §1.2; coinbase is frozen and can differ from the RewardBeneficiary address of CL benefits.
+Do not allow return: current BidID/signature and its posteriori derived summary, Selection/selected set, RecoveryRound/RecoveryNotice, current BlockID/signature, posteriori T_cons, future DA release/compression/bill/actual submitter, future Accepted/new role, posteriori local time. Legitimate bid increases before Selection must be fully executed according to the new offer; T_exec for selected candidates may be delayed due to downtime, but execution and maturity are determined based on the original values, and no input can be inserted through the recovery window; real signing or final conflict will be stopped. The time range is unique according to §1.2; Coinbase is frozen to the parent RewardBeneficiary.
 
 ### 3.3 EVM Compatibility and Costs
 
@@ -245,7 +249,7 @@ This is the unique business timing shared by Sequencer pre-execution, Validator/
 
 | Stage | Call/Convert | Output and Boundaries |
 | --- | --- | --- |
-| 1. Freeze | Deriving from the parent state: native parameters, native identity and beneficiary addresses, parent L1Anchor, DAGasPrice, parent RewardPool, Bid, parent FIFO maximum payment prefix; frozen T_exec, candidate transaction/coinbase, original value of CandidateInput.prevRandao, public L1PublicationPlan | prevRandao is obtained from candidate inputs, not derived from parent states or the public Open; the new Anchor of the current L1PublicationPlan only follows CL; it is derived and applies a common height transformation in an isolated CL, with the parent state remaining unchanged |
+| 1. Freeze | Deriving from the parent state: native parameters, native identity and beneficiary addresses, parent L1Anchor, DAGasPrice, parent RewardPool, Bid, parent FIFO maximum payment prefix; frozen T_exec, candidate transactions, parent member Coinbase, zero mixHash, public L1PublicationPlan | The execution environment follows §1.2; the new Anchor of the current L1PublicationPlan only follows CL; it is derived and applies a common height transformation in an isolated CL, with the parent state remaining unchanged |
 | 2. BeginBlock + Tx | Apply due EL hard-fork transitions (§5.6.2) and standard pre-block processing. Settle parent penalties into Treasury, apply the parent L1Origin when it changes and authenticate the fixed Escrow runtime before user transactions. Execute transactions and deduct their DA fees, with each BaseFeePart credited to Treasury (§3.3). | Transactions see the parent source projection and the frozen ordinary transaction DA price. Subsequent transactions can see previous BaseFee credits. E→M MPT/IMT applies only to ordinary transactions. System resources are accounted for independently. |
 | 3. Withdrawals | In the standard payment phase, Phase 1 parent FIFO prefix, actual EIP-4895, with corresponding CL claims/Custody | No payment is made for new team member items section. |
 | 4. EndBlock export | Export the Hub prefix, applicable Outbox checkpoint and the candidate’s ordered KeyReveal list | Get real EIP-7685 data/commitment; does not consume transaction gas |
@@ -256,7 +260,7 @@ This is the unique business timing shared by Sequencer pre-execution, Validator/
 
 ```text
 // Logical Pseudocode: No specification for Go API or additional state authority
-ctx = FreezeInputs(parent, open, candidateInput) // includes original candidateInput.prevRandao; never resample
+ctx = FreezeInputs(parent, open, sequencerIndex, candidateInput)
 workCL, workEL = ForkCandidate(parentCL, parentEL)
 ApplyHeightTransition(workCL, ctx.derivedHeight)  // §2.6, isolated CL only
 ApplyDueELUpgradesInOrder(workEL, authenticatedParentExecution, ctx) // §5.6.2

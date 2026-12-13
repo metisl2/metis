@@ -453,7 +453,7 @@ func (s *service) openRole(ctx context.Context, cfg MemberConfig, dir string, im
 	var err error
 	if cfg.Role == ObserverRole || cfg.Role == GatewayRole {
 		if cfg.Public {
-			s.pool, err = txpool.New(s.node.InstalledView, common.Address{})
+			s.pool, err = txpool.New(s.node.InstalledView, 0)
 		}
 		return err
 	}
@@ -467,6 +467,6 @@ func (s *service) openRole(ctx context.Context, cfg MemberConfig, dir string, im
 		}
 		return nil
 	}
-	s.pool, err = txpool.New(s.node.InstalledView, s.signer.Address())
+	s.pool, err = txpool.New(s.node.InstalledView, cfg.OperatorIndex)
 	return err
 }

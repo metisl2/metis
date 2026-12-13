@@ -49,7 +49,6 @@ type Signer struct {
 	mu                    sync.Mutex
 	db                    ethdb.KeyValueStore
 	backend               signing.Key
-	coinbase              common.Address
 	pendingRemote         bool
 	publicKey             protocol.SigningKey
 	OnSigningStage        func(protocol.SigningPurpose, string)
@@ -57,7 +56,7 @@ type Signer struct {
 	SigningGuard func() error
 }
 
-func Open(dir string, backend signing.Key, key protocol.SigningKey, coinbase common.Address, source FinalizedSource) (*Signer, error) {
+func Open(dir string, backend signing.Key, key protocol.SigningKey, source FinalizedSource) (*Signer, error) {
 	if source == nil {
 		return nil, errors.New("independent finalized source required")
 	}
@@ -76,7 +75,7 @@ func Open(dir string, backend signing.Key, key protocol.SigningKey, coinbase com
 		}
 		return nil, ErrSigningResponseUnknown
 	}
-	s := &Signer{db: db, backend: backend, coinbase: coinbase, publicKey: key.Clone(), source: source}
+	s := &Signer{db: db, backend: backend, publicKey: key.Clone(), source: source}
 	if err := s.loadRetirement(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -360,8 +359,6 @@ func (s *Signer) expireIntent(ctx context.Context, h uint64, p protocol.SigningP
 func (s *Signer) Intent(h uint64, p protocol.SigningPurpose, scope ...uint64) ([]byte, []byte, error) {
 	return storage.NewSigningSlot(p, h, scope...).ReadIntent(s.db)
 }
-
-func (s *Signer) Address() common.Address { return s.coinbase }
 
 func (s *Signer) PublicKey() []byte { return bytes.Clone(s.publicKey.PublicKey) }
 func (s *Signer) Key() protocol.SigningKey {

@@ -35,12 +35,12 @@ type Pool struct {
 	parent      protocol.Head
 	header      *types.Header
 	price       *uint64
-	beneficiary common.Address
+	index       uint64
 	Telemetry   *telemetry.Node
 	OnAdmission func(common.Hash)
 }
 
-func (p *Pool) CanEstimateFees() bool { return p.beneficiary != (common.Address{}) }
+func (p *Pool) CanEstimateFees() bool { return p.index != 0 }
 
 // View supplies execution and fee inputs from a single installed parent.
 type View interface {
@@ -51,6 +51,7 @@ type View interface {
 	NextDAPrice(*protocol.SourcePublication) uint64
 	EstimateOpen(*types.Header, common.Hash, uint64) (protocol.Open, error)
 	EstimateContext() execution.NormalContext
+	SequencerBeneficiary(index, openTime uint64) (common.Address, error)
 }
 
 type poolChain struct{ current func() View }
@@ -78,7 +79,7 @@ type poolSource struct {
 	projected   bool
 }
 
-func New[V View](current func() V, beneficiary common.Address) (*Pool, error) {
+func New[V View](current func() V, index uint64) (*Pool, error) {
 	cfg := gethconfig.TxPool
 	view := current()
 	read := func() View { return current() }
@@ -88,7 +89,7 @@ func New[V View](current func() V, beneficiary common.Address) (*Pool, error) {
 		return nil, err
 	}
 	return &Pool{
-		current: read, pool: pool, parent: view.Head(), header: header, beneficiary: beneficiary,
+		current: read, pool: pool, parent: view.Head(), header: header, index: index,
 		sources: lru.NewCache[common.Hash, poolSource](poolSourceCacheSize),
 	}, nil
 }
@@ -287,7 +288,7 @@ func (p *Pool) pending(maxBytes uint64, db *elstate.StateDB, h *types.Header, pr
 				return nil, err
 			}
 			size := tx.Size() + 4 // SSZ variable-element offset
-			if err != nil || gasLeft < tx.Gas() || usedBytes+size > maxBytes || len(out) >= 1024 {
+			if err != nil || gasLeft < tx.Gas() || usedBytes+size > maxBytes || len(out) >= protocol.MaxCandidateTransactions {
 				break
 			}
 			raw, err := tx.MarshalBinary()
@@ -367,7 +368,11 @@ func (p *Pool) Estimate(ctx context.Context, from common.Address, raw []byte, no
 	if err != nil {
 		return protocol.Open{}, nil, err
 	}
-	header, err := execution.NormalHeader(view.ExecutionChain().Config(), parent, protocol.ConsensusHeight(o.Parent.H), o.Parent.BlockID, o.ExecutionTime, common.Hash{}, p.beneficiary)
+	beneficiary, err := view.SequencerBeneficiary(p.index, o.OpenTime)
+	if err != nil {
+		return protocol.Open{}, nil, err
+	}
+	header, err := execution.NormalHeader(view.ExecutionChain().Config(), parent, protocol.ConsensusHeight(o.Parent.H), o.Parent.BlockID, o.ExecutionTime, beneficiary)
 	if err != nil {
 		return protocol.Open{}, nil, err
 	}

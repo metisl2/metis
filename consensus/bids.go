@@ -2,7 +2,6 @@ package consensus
 
 import (
 	"context"
-	"errors"
 	"log/slog"
 	"sort"
 	"sync"
@@ -87,11 +86,7 @@ func (n *Auction) proposal(ctx context.Context, clock Clock, offer Offer, r *pro
 		entry, err := offer.Submit(ctx, r.Open, r.OpenSignature)
 		return entry, entry.Bid.SequencerIndex == offer.Index, err
 	}
-	member, ok := n.Native.Members[offer.Index]
-	if !ok || offer.Signer == nil || offer.Signer.Key().Record(protocol.NetworkInstanceID(r.Open.Instance)) != member.Key {
-		return protocol.SignedBid{}, false, errors.New("wrong sequencer signer")
-	}
-	eligible := member.JailUntil <= r.Open.OpenTime && n.Native.ValidateBid(offer.Index, offer.Input.BidGwei) == nil
+	eligible := n.Native.Members[offer.Index].JailUntil <= r.Open.OpenTime && n.Native.ValidateBid(offer.Index, offer.Input.BidGwei) == nil
 	if !eligible {
 		return protocol.SignedBid{}, false, nil
 	}

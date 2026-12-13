@@ -19,9 +19,9 @@ type OriginStatement struct {
 	ChainID, Number, Slot, Timestamp, GasLimit uint64
 	BaseFee                                    *hexutil.Big
 	Coinbase                                   common.Address
-	Random                                     common.Hash
-	Projection                                 hexutil.Bytes
-	PostRoot                                   common.Hash
+
+	Projection hexutil.Bytes
+	PostRoot   common.Hash
 }
 type OriginInterval struct {
 	Public       OriginStatement
@@ -59,7 +59,7 @@ func OriginTransition(ctx context.Context, chain core.ChainContext, db *state.St
 			Profile: profile, PreRoot: root, OriginStorageRoot: originRoot,
 			ChainID: chain.Config().ChainID.Uint64(), Number: header.Number.Uint64(), Slot: *header.SlotNumber,
 			Timestamp: header.Time, GasLimit: header.GasLimit, BaseFee: (*hexutil.Big)(header.BaseFee),
-			Coinbase: header.Coinbase, Random: header.MixDigest, Projection: frozen.ParentProjection, PostRoot: post,
+			Coinbase: header.Coinbase, Projection: frozen.ParentProjection, PostRoot: post,
 		},
 		Nodes: witnessPreimages(witness.State), Codes: witnessPreimages(witness.Codes),
 	}, nil
