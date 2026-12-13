@@ -153,7 +153,7 @@ func runBridgeLiveStep(t *testing.T) {
 	if action == "deliver-l2" || action == "asset-deliver-l2" || action == "asset-retirement-delivery" {
 		checkExecutorDelivery(t, work, server.URL)
 	}
-	a, err := n.ExportArchive(n.Head().H)
+	a, err := n.ExportArchive(t.Context(), n.Head().H)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -997,7 +997,7 @@ func TestBlockHashWitness(t *testing.T) {
 		if result, err := replica.VerifyWitness(t.Context(), record, original); err != nil || result != n.Head() {
 			t.Fatalf("complete witness at %d: %v", h, err)
 		}
-		archive, err := n.ExportArchive(h)
+		archive, err := n.ExportArchive(t.Context(), h)
 		if err != nil {
 			t.Fatal(err)
 		}

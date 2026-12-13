@@ -32,45 +32,129 @@ fn encode_raw_list(items: &[&[u8]]) -> Vec<u8> {
 
 #[test]
 fn oversized_execution_block() -> Result<()> {
-    // Isolated high-gas parent, pinned by the Go and Rust vector. The winner
-    // actually signed the reconstructed hash, so a hash-only test cannot pass.
-    let file = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../spec/testvectors/execution-parameters/oversized.json.gz");
+    check_execution_penalty(
+        "oversized",
+        metis_protocol::normal::INVALID_EXECUTION_BLOCK_SIZE,
+    )
+}
+
+#[test]
+fn wrong_hash_archive() -> Result<()> {
+    check_execution_penalty("wrong-hash", metis_protocol::normal::INVALID_EXECUTION_HASH)
+}
+
+fn execution_vector(name: &str) -> Result<serde_json::Value> {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../spec/testvectors/execution-parameters/{name}.json.gz"
+    ));
     let output = Command::new("gzip").arg("-dc").arg(file).output()?;
-    ensure!(output.status.success(), "cannot read size fixture");
-    let v: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    ensure!(output.status.success(), "cannot read execution fixture");
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+fn check_execution_penalty(name: &str, predicate: u8) -> Result<()> {
+    use metis_protocol::normal::ReplayInputs;
+    use ssz::Encode;
+    let v = execution_vector(name)?;
     let parent = common_head(&v["Parent"])?;
     let head = common_head(&v["Head"])?;
-    let record: Bytes = serde_json::from_value(v["Record"].clone())?;
-    let witness: Bytes = serde_json::from_value(v["Witness"].clone())?;
-    let header: Bytes = serde_json::from_value(v["CandidateHeader"].clone())?;
+    let raw = |field: &str| serde_json::from_value::<Bytes>(v[field].clone());
+    let record = raw("Record")?;
+    let witness = raw("Witness")?;
+    let header = raw("CandidateHeader")?;
+    let requests: Vec<Bytes> = serde_json::from_value(v["Requests"].clone())?;
+    assert_eq!(requests[0][0], metis_protocol::bridge::OUTBOX_REQUEST_TYPE);
     let r = ReplayRecord::decode_canonical(&record)?;
+    assert_eq!(r.body.predicate, predicate);
     assert_eq!(
-        r.body.predicate,
-        metis_protocol::normal::INVALID_EXECUTION_BLOCK_SIZE
-    );
-    assert_eq!(
-        r.winner.bid.execution_hash,
-        alloy_primitives::keccak256(&header).0
+        r.winner.bid.execution_hash == alloy_primitives::keccak256(&header).0,
+        predicate == metis_protocol::normal::INVALID_EXECUTION_BLOCK_SIZE
     );
     let ctx = || replay::ReplayContext {
         instance: r.header.network_id.into(),
         chain_id: 761001,
         execution_genesis: 0,
-        outbox_domain: None,
+        outbox_domain: Some(serde_json::from_value(v["Domain"].clone()).unwrap()),
         upgrades: [0, 0],
         release_code: &[],
         publication_plan: r.open.publication_plan.into(),
-        updated_source: None,
+        updated_source: Some(r.open.publication_plan),
         projection: None,
         origin_storage_root: None,
         da_price: serde_json::from_value(v["Price"].clone()).unwrap(),
     };
-    let (verified, block) = replay::verify(&parent, ctx(), &record, &witness, &header, &[])?;
+    let (verified, block) = replay::verify(&parent, ctx(), &record, &witness, &header, &requests)?;
     assert_eq!(verified, head);
     assert_eq!(verified.execution_hash, parent.execution_hash);
+    assert_eq!(verified.execution_root, parent.execution_root);
+    assert_eq!(verified.e, parent.e);
     assert!(block.is_none());
-    assert!(replay::verify(&parent, ctx(), &record, &witness, &[], &[]).is_err());
+    let da = raw("Replay")?;
+    assert_eq!(da.as_ref(), r.replay_inputs().as_ssz_bytes());
+    let input = ReplayInputs::from_ssz_bytes(&da).unwrap();
+    let unsigned = replay::verify_unsigned(&parent, ctx(), input, &witness, &header, &requests)?;
+    assert_eq!(unsigned.head, head);
+    assert!(unsigned.block.is_none());
+    assert!(!unsigned.auth_roots.is_empty());
+    for (h, reqs) in [(&[][..], requests.as_slice()), (header.as_ref(), &[][..])] {
+        assert!(replay::verify(&parent, ctx(), &record, &witness, h, reqs).is_err());
+        assert!(
+            replay::verify_unsigned(&parent, ctx(), r.replay_inputs(), &witness, h, reqs).is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn signed_open_parent_budget() -> Result<()> {
+    let fixtures = execution_vector("stale-open")?;
+    let samples = fixtures.as_array().unwrap();
+    let expected = [(1, 0), (2, 0), (3, 1), (3, 2), (3, 3), (3, 4), (3, 5)];
+    assert_eq!(samples.len(), expected.len());
+    for (v, kind) in samples.iter().zip(expected) {
+        let record: Bytes = serde_json::from_value(v["Record"].clone())?;
+        let witness: Bytes = serde_json::from_value(v["Witness"].clone())?;
+        let r = ReplayRecord::decode_canonical(&record)?;
+        assert_eq!((r.header.kind, r.body.predicate), kind);
+        let (header, requests) = if r.header.kind == 1 {
+            (
+                serde_json::from_value::<Bytes>(v["Header"].clone())?,
+                serde_json::from_value::<Vec<Bytes>>(v["Requests"].clone())?,
+            )
+        } else {
+            (Bytes::new(), Vec::new())
+        };
+        let ctx = || replay::ReplayContext {
+            instance: r.header.network_id.into(),
+            chain_id: 761001,
+            execution_genesis: 0,
+            outbox_domain: None,
+            upgrades: [0, 0],
+            release_code: &[],
+            publication_plan: r.open.publication_plan.into(),
+            updated_source: None,
+            projection: None,
+            origin_storage_root: None,
+            da_price: 0,
+        };
+        let parent = &r.open.parent;
+        let signed = replay::verify(parent, ctx(), &record, &witness, &header, &requests);
+        let unsigned = replay::verify_unsigned(
+            parent,
+            ctx(),
+            r.replay_inputs(),
+            &witness,
+            &header,
+            &requests,
+        );
+        for err in [signed.err(), unsigned.err()] {
+            assert_eq!(
+                err.expect("stale budget accepted").to_string(),
+                "Open differs from parent byte limit",
+                "{kind:?}"
+            );
+        }
+    }
     Ok(())
 }
 

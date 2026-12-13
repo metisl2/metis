@@ -127,6 +127,74 @@ func TestSnapshotPublicKeyOpenings(t *testing.T) {
 	}
 }
 
+func TestSnapshotExecutionTargetWithoutOutbox(t *testing.T) {
+	img := testgenesis.Approved(t)
+	f := newRequestNodes(t, img)
+	f.normal()
+	dir := t.TempDir()
+	n := installed(t, dir, img)
+	if err := n.Import(t.Context(), f.steps[0].Record); err != nil {
+		t.Fatal(err)
+	}
+	signed, err := n.Records().SignedHeaderAt(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n.frozen.Outbox != (common.Address{}) || n.CurrentHeader().GasLimit != 60_000_000 {
+		t.Fatal("expected 60M without Outbox")
+	}
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := OpenNode(dir, img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = restarted.Close() }()
+	for _, target := range []uint64{30_000_000, 90_000_000} {
+		// Recommit both sides so the only inconsistency is G > T.
+		native := *f.n.native
+		native.Execution.TargetGasLimit = target
+		if err := native.RestoreCommitments(); err != nil {
+			t.Fatal(err)
+		}
+		saved := durableSnapshot{Base: chainsnapshot.Base{Header: signed.Header}}
+		if err := saved.Base.CaptureNative(native); err != nil {
+			t.Fatal(err)
+		}
+		head := f.n.Head()
+		head.ConsensusRoot = common.Hash(native.Tree.Root())
+		saved.Base.Header.ConsensusRoot = head.ConsensusRoot
+		root, err := protocol.HashTreeRoot(&saved.Base.Header)
+		if err != nil {
+			t.Fatal(err)
+		}
+		head.BlockID = common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root), protocol.BlockIDDomain(f.n.profile.BlockDomain)))
+		encoded, err := json.Marshal(saved)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var restored durableSnapshot
+		if err := json.Unmarshal(encoded, &restored); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			node    *Node
+			base    durableSnapshot
+			install bool
+		}{{f.n, saved, true}, {restarted, restored, false}} {
+			got, err := tc.node.authenticateSnapshot(&tc.base.Base, tc.base.Trust, checkpoint.VerifiedAccepted{Head: head}, tc.install)
+			if target < 60_000_000 {
+				if err == nil || err.Error() != "invalid execution parameters or parent gas limit" {
+					t.Fatalf("invalid target, install=%t: %v", tc.install, err)
+				}
+			} else if err != nil || got.Head != head || got.Native.Execution.TargetGasLimit != target {
+				t.Fatalf("mid-ramp restore, install=%t: %v", tc.install, err)
+			}
+		}
+	}
+}
+
 // The gate supplies two independently installed nodes. recovered obtained the
 // official record bytes from Ethereum DA and replayed them from Genesis.
 func TestFinalizedSnapshot(t *testing.T) {

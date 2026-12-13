@@ -108,7 +108,7 @@ func (s *service) serveAdmin(ctx context.Context, port int) (func(), error) {
 			return
 		}
 		s.mu.Lock()
-		archive, err := n.ExportArchive(height)
+		archive, err := n.ExportArchive(r.Context(), height)
 		s.mu.Unlock()
 		if err != nil {
 			http.Error(w, err.Error(), 404)

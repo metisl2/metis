@@ -426,7 +426,7 @@ func checkPoolBidRetry(t *testing.T, n *Node, clock consensus.Clock, validator, 
 	}
 	invalid := o
 	invalid.MaxCandidateBytes--
-	if _, err := n.Transactions(nil, invalid, 1); err == nil || err.Error() != "auction Open differs from frozen parent or development profile" {
+	if _, err := n.Transactions(nil, invalid, 1); err == nil || err.Error() != "Open differs from parent byte limit" {
 		t.Fatalf("invalid Open reached transaction selection: %v", err)
 	}
 	prices := consensus.PoolBidPrices{Mode: "fixed", Fixed: consensus.FixedBidPrices{EmptyGwei: 3, FundedGwei: 4}}

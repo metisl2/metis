@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -1736,10 +1737,27 @@ func TestRecommittedBeneficiary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	step.CandidateHeader, err = rlp.EncodeToBytes(actual.Execution.Block.Header())
+	// Reopen installed history before exporting the disputed execution.
+	dir := t.TempDir()
+	archive := installed(t, dir, f.n.image)
+	for _, entry := range f.steps {
+		if err := archive.Import(t.Context(), entry.Record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := archive.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenNode(dir, f.n.image)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = reopened.Close() }()
+	material, err := reopened.ExportArchive(t.Context(), head.H)
+	if err != nil || material.Candidate == nil || len(material.Header) != 0 || len(material.BAL) != 0 || crypto.Keccak256Hash(material.Candidate.Header) != actual.Execution.Block.Hash() {
+		t.Fatal("missing isolated candidate after restart", err)
+	}
+	step.CandidateHeader = material.Candidate.Header
 }
 
 func (f *requestHistory) committedCandidate(index uint64, signer *rolesigner.Signer, raw []byte, executionHash common.Hash, witnesses ...protocol.KeyRevealSidecar) consensus.Offer {
@@ -2104,6 +2122,44 @@ func TestFinalizedKeyRotationRecovery(t *testing.T) {
 	}
 }
 
+func TestTransactionCountBeforeDeliveryWitnesses(t *testing.T) {
+	for _, count := range []int{4096, 4097} {
+		t.Run(strconv.Itoa(count), func(t *testing.T) {
+			f := newRequestNodes(t, testgenesis.Approved(t))
+			f.normal(f.creationTransactions(1, 1)...)
+			refs, _ := revealInputs(t, f.n.profile.Instance, f.creationReveals(1, 1))
+			raw, err := protocol.MarshalSSZ(&protocol.Input{BidGwei: 1, Transactions: make([][]byte, count), KeyReveals: refs})
+			if err != nil {
+				t.Fatal(err)
+			}
+			parent := f.n.Head()
+			offer := f.committedCandidate(1, f.seq, raw, common.Hash{})
+			signed, err := f.n.ProduceAuction(t.Context(), &f.clock, f.val, []consensus.Offer{offer})
+			_, stored, readErr := f.val.ReceivedDelivery(parent.H+1, 0)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if count == 4096 {
+				if !errors.Is(err, protocol.ErrKeyRevealUnavailable) || stored != nil {
+					t.Fatalf("missing sidecar at limit: stored %t, err %v", stored != nil, err)
+				}
+				return
+			}
+			if err != nil || stored == nil {
+				t.Fatalf("over-count delivery not persisted: %v", err)
+			}
+			r, err := protocol.DecodeRecord(signed)
+			if err != nil || r.Body.Predicate != consensus.InvalidTransactionCount || len(r.KeyRevealWitnesses) != 0 {
+				t.Fatal("wrong penalty for missing sidecar above limit", err)
+			}
+			f.installRecord(signed)
+			if f.n.Head().ExecutionHash != parent.ExecutionHash || requestAt(t, f.n.native, 1).Status != state.PendingKey {
+				t.Fatal("count penalty changed execution or consumed pending request")
+			}
+		})
+	}
+}
+
 func TestUnavailableKeyRevealCannotSettleDelivery(t *testing.T) {
 	f := newRequestNodes(t, testgenesis.Approved(t))
 	next, err := crypto.ToECDSA(common.Hash{31: 9}.Bytes())
@@ -2194,7 +2250,7 @@ func TestInvalidKeyReveal(t *testing.T) {
 	if err != nil || len(f.steps[2].AuthStatementRoots) != protocol.BaseReplaySignatureCount+16 {
 		t.Fatalf("incorrect authentication for predicate 3: %v", err)
 	}
-	archive, err := f.replica.ExportArchive(r.Header.Height)
+	archive, err := f.replica.ExportArchive(t.Context(), r.Header.Height)
 	if err != nil {
 		t.Fatal(err)
 	}

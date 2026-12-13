@@ -50,6 +50,33 @@ pub fn verify(
     Ok((head, block.map(|b| b.public)))
 }
 
+/// Conditional State output. The caller must bind the ordered obligations to
+/// the independently verified signatures before accepting this head.
+pub struct UnsignedResult {
+    pub head: metis_protocol::normal::Head,
+    pub block: Option<super::normal::Public>,
+    pub auth_roots: Vec<[u8; 32]>,
+}
+
+/// Replay DA inputs against a trusted parent and authenticated source context.
+pub fn verify_unsigned(
+    parent: &metis_protocol::normal::Head,
+    context: ReplayContext<'_>,
+    input: ReplayInputs,
+    witness: &[u8],
+    raw_header: &[u8],
+    requests: &[Bytes],
+) -> Result<UnsignedResult> {
+    let replay = ReplayWitness::open(parent, context.instance, witness)?;
+    let (head, block, auth_roots) =
+        replay.verify(parent, context, input, None, raw_header, requests)?;
+    Ok(UnsignedResult {
+        head,
+        block: block.map(|b| b.public),
+        auth_roots,
+    })
+}
+
 struct ReplayWitness<'a> {
     sections: WitnessSections<'a>,
     native: metis_protocol::native::NativeParent<'a>,

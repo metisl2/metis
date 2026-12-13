@@ -74,9 +74,16 @@ func NativeValues(s state.BidState) ([][]byte, error) {
 	return rows, nil
 }
 
+// CandidateOpening proves an execution penalty without publishing a canonical block.
+type CandidateOpening struct {
+	Header   []byte
+	Requests [][]byte
+}
+
 // WitnessResult carries the authenticated successor and, for NORMAL, the new
 // origin storage root needed for verifying the next record.
 type WitnessResult struct {
+	Candidate         *CandidateOpening
 	Outbox            protocol.OutboxCheckpoint
 	Head              protocol.Head
 	OriginStorageRoot common.Hash
@@ -137,6 +144,12 @@ func (round Round) withWitness(encoded []byte, headers func(ethdb.Database) core
 	if result.Head.E != parent.E {
 		result.OriginStorageRoot = next.Candidate.OriginStorageRoot
 		result.Outbox = next.Candidate.Outbox
+	} else if c := next.Candidate; c != nil {
+		header, err := rlp.EncodeToBytes(c.Block.Header())
+		if err != nil {
+			return WitnessResult{}, err
+		}
+		result.Candidate = &CandidateOpening{Header: header, Requests: c.ExecutionRequests}
 	}
 	return result, nil
 }

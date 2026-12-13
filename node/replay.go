@@ -266,6 +266,7 @@ func (n *Node) ExportReplayPart(h, part uint64) (storage.ReplayBundle, storage.W
 
 // Archive includes the execution material used by independent clients.
 type Archive struct {
+	Candidate *consensus.CandidateOpening `json:",omitempty"`
 	storage.ReplayBundle
 	Header, BAL        []byte
 	Head               protocol.Head
@@ -273,7 +274,7 @@ type Archive struct {
 	KeyRevealWitnesses []byte `json:",omitempty"`
 }
 
-func (n *Node) ExportArchive(h uint64) (Archive, error) {
+func (n *Node) ExportArchive(ctx context.Context, h uint64) (Archive, error) {
 	b, err := n.ExportBundle(h)
 	if err != nil {
 		return Archive{}, err
@@ -295,6 +296,20 @@ func (n *Node) ExportArchive(h uint64) (Archive, error) {
 	}
 	if protocol.CommitResult(r.Header.Kind) == protocol.Normal {
 		a.Header, a.BAL, err = storage.NewExecution(n.el, n.cl).ReplayMaterial(head.ExecutionHash, head.E, n.head.E)
+	} else if r.Body.Predicate == consensus.InvalidExecutionHash || r.Body.Predicate == consensus.InvalidExecutionBlockSize {
+		history := n.History()
+		parent, err := history.ArchiveCursorAt(ctx, h-1)
+		if err != nil {
+			return Archive{}, err
+		}
+		next, opening, err := history.AdvanceArchiveCursor(ctx, parent, r, b)
+		if err != nil {
+			return Archive{}, err
+		}
+		if next.Head != head || opening == nil {
+			return Archive{}, errors.New("archive candidate replay differs from installed penalty")
+		}
+		a.Candidate = opening
 	}
 	return a, err
 }

@@ -25,6 +25,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
+	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
 
@@ -32,8 +33,10 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/testgenesis"
+	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -720,7 +723,7 @@ func TestMaximumCountPenalty(t *testing.T) {
 	checkPenaltyCarrier(t, f, step)
 }
 
-func checkPenaltyCarrier(t *testing.T, f *requestHistory, step requestStep) {
+func checkPenaltyCarrier(t *testing.T, f *requestHistory, step requestStep) protocol.ReplayRecord {
 	t.Helper()
 	domain := protocol.BlockIDDomain(f.n.profile.BlockDomain)
 	manifest, blobs, err := da.BuildBatch([][]byte{step.Record}, domain)
@@ -736,6 +739,7 @@ func checkPenaltyCarrier(t *testing.T, f *requestHistory, step requestStep) {
 		t.Fatal(err)
 	}
 	t.Logf("signed %d replay %d witness %d blobs %d", len(step.Record), size, len(step.Witness), len(blobs))
+	return records[0]
 }
 
 type oversizedSelection [][]byte
@@ -756,19 +760,90 @@ func (f *requestHistory) installResourceParent(h *types.Header) {
 		n.head.ConsensusRoot = common.Hash(n.native.Tree.Root())
 		rawdb.WriteHeader(n.el, h)
 		n.head.ExecutionHash = h.Hash()
+		n.head.ExecutionRoot = h.Root
 		rawdb.WriteCanonicalHash(n.el, h.Hash(), n.head.E)
 		n.publishInstalledView()
 	}
 }
 
-func TestExecutionBlockSize(t *testing.T) {
-	f := newRequestNodes(t, testgenesis.Approved(t))
+func newPenaltyHistory(t *testing.T) *requestHistory {
+	t.Helper()
+	dir := archivedSourceDirectory(t)
+	manifest := filepath.Join(dir, "manifest.json")
+	m, err := genesis.ReadManifest(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth, err := jsonfile.Read[l1source.Authority](filepath.Join(dir, "authority.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	route := genesis.BridgeProxy{
+		Proxy:          genesis.BridgeDeployment{Account: common.HexToAddress("0x1234"), CodeHash: common.Hash{1}},
+		Implementation: genesis.BridgeDeployment{Account: common.HexToAddress("0x5678"), CodeHash: common.Hash{2}},
+	}
+	m.GenericBridge = &genesis.GenericBridge{
+		Owner: m.HubOwner, L1METISToken: common.HexToAddress("0x7890"), L1ChainID: auth.Chain.ChainID.Uint64(),
+		Settlement: route, Hub: route, Receiver: route, SettlementInstance: common.Hash{3}, SettlementProfile: common.Hash{4},
+		L1OutboxInstance: common.Hash{5}, L2OutboxInstance: common.Hash{6},
+		EpochCapacity: 300, MaxTargetGas: 100000, MaxDataBytes: 4096, FixedFeeWei: big.NewInt(1),
+	}
+	data, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifest, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	img, err := genesis.Generate(dir, "../contracts/out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newRequestNodes(t, img)
 	h := f.n.CurrentHeader()
 	h.GasLimit = 600_000_000
+	// Pin an isolated parent with GenericOutbox.enabled[domain] at mapping slot zero.
+	// The candidate must execute the real L2Outbox checkpoint call.
+	for _, n := range []*Node{f.n, f.replica} {
+		db, err := n.openExecutionState(n.head.ExecutionRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		domain := n.frozen.OutboxDomain
+		db.SetState(n.frozen.Outbox, crypto.Keccak256Hash(domain[:], make([]byte, 32)), common.BigToHash(big.NewInt(1)))
+		h.Root, err = db.Commit(n.config.Rules(h.Number, true, h.Time), h.Number.Uint64())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := n.trie.Commit(h.Root, false); err != nil {
+			t.Fatal(err)
+		}
+	}
 	f.installResourceParent(h)
+	history, err := jsonfile.Read[l1source.History](filepath.Join(dir, "1.history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := img.Anchor()
+	b, err := history.Successor(img.SourceAuthority(), a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	facts := l1source.ArchivedFacts{a.Finality: a, b.Finality: b}
+	fixtureFor(f.val).source, fixtureFor(f.seq).source = facts, facts
 	f.normal()
+	for _, n := range []*Node{f.n, f.replica} {
+		if err := n.StageHistory(&history); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return f
+}
+
+func TestExecutionBlockSize(t *testing.T) {
+	f := newPenaltyHistory(t)
 	parent := f.n.Head()
-	o, err := f.n.open(f.clock.Now(), protocol.FirstAttempt)
+	o, sig, err := f.n.auction().SignOpen(t.Context(), &f.clock, f.val, protocol.FirstAttempt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -807,11 +882,9 @@ func TestExecutionBlockSize(t *testing.T) {
 	}
 	// A local producer must rebuild and sign only the valid prefix. Use an
 	// independent signer so the attributed offer still signs the entire input.
-	open, sig, err := f.n.auction().SignOpen(t.Context(), &f.clock, f.val, protocol.FirstAttempt)
-	if err != nil {
-		t.Fatal(err)
-	}
+	open := o
 	local := sequencerSigner(t, t.TempDir(), 2)
+	fixtureFor(local).source = fixtureFor(f.seq).source
 	t.Cleanup(func() {
 		if err := local.Close(); err != nil {
 			t.Error(err)
@@ -831,25 +904,194 @@ func TestExecutionBlockSize(t *testing.T) {
 	if _, predicate, err := f.n.round().CheckCandidate(t.Context(), &protocol.Record{Open: open, OriginalInput: want, Winner: bid}); err != nil || predicate != 0 {
 		t.Fatal("rebuilt commitment differs", predicate, err)
 	}
-	price := f.n.daPrice()
+	cursor := f.n.CurrentArchiveCursor()
 	f.block(attributedOffer(f, raw, candidate.Block.Hash()))
 	step := f.steps[1]
 	signed, err := protocol.DecodeRecord(step.Record)
 	if err != nil || signed.Body.Predicate != consensus.InvalidExecutionBlockSize || f.n.Head().ExecutionHash != parent.ExecutionHash || f.n.Head().E != parent.E || f.n.Head().ConsensusRoot == parent.ConsensusRoot {
 		t.Fatal("wrong size penalty", err)
 	}
-	checkPenaltyCarrier(t, f, step)
-	header, err := rlp.EncodeToBytes(candidate.Block.Header())
+	exportExecutionPenalty(t, f, cursor, "oversized.json.gz")
+}
+
+func TestExecutionHashArchive(t *testing.T) {
+	f := newPenaltyHistory(t)
+	cursor := f.n.CurrentArchiveCursor()
+	raw, err := protocol.MarshalSSZ(&protocol.Input{BidGwei: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.block(attributedOffer(f, raw, common.Hash{1}))
+	exportExecutionPenalty(t, f, cursor, "wrong-hash.json.gz")
+}
+
+func exportExecutionPenalty(t *testing.T, f *requestHistory, cursor ArchiveCursor, name string) {
+	t.Helper()
+	head := f.n.Head()
+	bundle, err := f.n.ExportBundle(head.H)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed, err := protocol.DecodeRecord(bundle.Record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bundle.Source) == 0 || signed.Open.PublicationPlan == f.n.source.parentRoot || head.ExecutionHash != cursor.Head.ExecutionHash || head.ExecutionRoot != cursor.Head.ExecutionRoot || head.E != cursor.Head.E {
+		t.Fatal("penalty changed execution or did not exercise an uncommitted source update")
+	}
+	input := checkPenaltyCarrier(t, f, requestStep{Record: bundle.Record, Witness: bundle.Witness})
+	// Open a fresh verifier with no candidate, receipt or execution history.
+	verifier := installed(t, t.TempDir(), f.n.image)
+	defer func() { _ = verifier.Close() }()
+	history := verifier.History()
+	next, opening, err := history.AdvanceArchiveCursor(t.Context(), cursor, signed, bundle)
+	if err != nil || next.Head != head || opening == nil || len(opening.Requests) != 1 || opening.Requests[0][0] != protocol.OutboxRequestType {
+		t.Fatalf("signed archive did not reconstruct Outbox: %v", err)
+	}
+	bundle.Record = nil
+	unsigned, other, err := history.AdvanceProvenArchiveCursor(t.Context(), cursor, &input, bundle)
+	if err != nil || unsigned.Head != head || other == nil || !bytes.Equal(other.Header, opening.Header) || len(other.Requests) != 1 || !bytes.Equal(other.Requests[0], opening.Requests[0]) {
+		t.Fatalf("DA replay differs from signed candidate: %v", err)
+	}
+	if rawdb.ReadCanonicalHash(f.n.el, head.E+1) != (common.Hash{}) || rawdb.HasHeader(f.n.el, crypto.Keccak256Hash(opening.Header), head.E+1) {
+		t.Fatal("penalized block installed")
+	}
+	replay, err := protocol.MarshalSSZ(&input)
 	if err != nil {
 		t.Fatal(err)
 	}
 	data, err := json.Marshal(struct {
-		Parent, Head                     protocol.Head
-		Price                            uint64
-		Record, Witness, CandidateHeader hexutil.Bytes
-	}{parent, f.n.Head(), price, step.Record, step.Witness, header})
+		Parent, Head                             protocol.Head
+		Price                                    uint64
+		Domain                                   common.Hash
+		Record, Replay, Witness, CandidateHeader hexutil.Bytes
+		Requests                                 []hexutil.Bytes
+	}{cursor.Head, head, f.n.daPrice(), f.n.frozen.OutboxDomain, f.steps[1].Record, replay, bundle.Witness, opening.Header, []hexutil.Bytes{opening.Requests[0]}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkGzipVector(t, "METIS_EXECUTION_VECTOR_EXPORT", "execution-parameters", "oversized.json.gz", data)
+	checkGzipVector(t, "METIS_EXECUTION_VECTOR_EXPORT", "execution-parameters", name, data)
+}
+
+func TestSignedOpenParentBudget(t *testing.T) {
+	f := newRequestNodes(t, testgenesis.Approved(t))
+	type sample struct {
+		Record, Witness, Header hexutil.Bytes
+		Requests                []hexutil.Bytes
+	}
+	var vectors []sample
+	for _, tc := range []struct {
+		fixture   string
+		height    int
+		kind      protocol.CommitResult
+		predicate uint8
+	}{
+		{"TestExecutionGovernance", 1, protocol.Normal, 0},
+		{"TestExecutionGovernance", 2, protocol.NoReveal, 0},
+		{"TestPermanentSequencersInvalidPayload", 5, protocol.InvalidPayload, consensus.InvalidCandidateSSZ},
+		{"TestRecommittedBeneficiary", 2, protocol.InvalidPayload, consensus.InvalidExecutionHash},
+		{"TestInvalidKeyReveal", 3, protocol.InvalidPayload, consensus.InvalidKeyReveal},
+		{"TestExecutionGovernance", 5, protocol.InvalidPayload, consensus.InvalidTransactionCount},
+		{"oversized", 2, protocol.InvalidPayload, consensus.InvalidExecutionBlockSize},
+	} {
+		t.Log(tc.fixture, tc.height)
+		dir := os.Getenv("METIS_REQUEST_HISTORY_EXPORT")
+		if dir == "" {
+			dir = "../spec/testvectors/requests"
+		}
+		if tc.predicate == consensus.InvalidExecutionBlockSize {
+			dir = os.Getenv("METIS_EXECUTION_VECTOR_EXPORT")
+			if dir == "" {
+				dir = "../spec/testvectors/execution-parameters"
+			}
+		}
+		file, err := os.Open(filepath.Join(dir, tc.fixture+".json.gz"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader, err := gzip.NewReader(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var v struct {
+			Steps []sample
+			sample
+		}
+		err = json.NewDecoder(reader).Decode(&v)
+		if err := errors.Join(err, reader.Close(), file.Close()); err != nil {
+			t.Fatal(err)
+		}
+		step := v.sample
+		if len(v.Steps) > 0 {
+			step = v.Steps[tc.height-1]
+		}
+		r, err := protocol.DecodeRecord(step.Record)
+		if err != nil || protocol.CommitResult(r.Header.Kind) != tc.kind || r.Body.Predicate != tc.predicate {
+			t.Fatal("wrong source vector", err)
+		}
+		// Keep the candidate within both static and advertised byte limits.
+		if r.Open.MaxCandidateBytes == protocol.MaxCandidateBytes {
+			r.Open.MaxCandidateBytes--
+		} else {
+			r.Open.MaxCandidateBytes++
+		}
+		bid := &r.Winner.Bid
+		bid.AuctionID, err = r.Open.AuctionID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		bid.Payload = protocol.PayloadCommitment(protocol.Hash(bid.AuctionID), r.Winner.Descriptor, nil)
+		signer := f.seq
+		if bid.SequencerIndex == 2 {
+			signer = f.other
+		}
+		r.Winner.Signature = auctionTestSignature(t, signer, protocol.BidSigning, bid)
+		round := f.n.round()
+		round.Head = r.Open.Parent
+		r.Selection, err = round.Selection(r, r.Selection.SignedTime)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Body.OpenRoot, err = protocol.HashTreeRoot(&r.Open)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Body.SelectionRoot, err = r.Selection.SelectionID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Body.Payload = common.Hash(bid.Payload)
+		r.Header.BodyRoot, err = protocol.HashTreeRoot(&r.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Signature = auctionTestSignature(t, f.val, protocol.ResultSigning, &r.Header)
+		step.Record, err = protocol.MarshalSSZ(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		headers := func(disk ethdb.Database) core.ChainContext {
+			return &History{head: round.Head, installedBackend: &installedBackend{image: f.n.image, config: f.n.config, el: disk}}
+		}
+		inputs, err := r.ReplayInputs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, signedErr := round.VerifyWitness(t.Context(), r, step.Witness, headers)
+		_, unsignedErr := round.ReplayProofWitness(t.Context(), &inputs, step.Witness, headers)
+		for _, err := range []error{signedErr, unsignedErr} {
+			if err == nil || err.Error() != "Open differs from parent byte limit" {
+				t.Fatalf("wrong rejection: %v", err)
+			}
+		}
+		if tc.kind != protocol.Normal {
+			step.Header, step.Requests = nil, nil
+		}
+		vectors = append(vectors, step)
+	}
+	data, err := json.Marshal(vectors)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkGzipVector(t, "METIS_EXECUTION_VECTOR_EXPORT", "execution-parameters", "stale-open.json.gz", data)
 }

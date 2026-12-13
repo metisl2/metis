@@ -248,7 +248,7 @@ func TestSourceUpdateFees(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		archive, err := signed.ExportArchive(5)
+		archive, err := signed.ExportArchive(t.Context(), 5)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -55,6 +55,9 @@ func (s *Base) Authenticate(image *genesis.Image, accepted checkpoint.VerifiedAc
 	if block == nil || block.Root != h.ExecutionRoot {
 		return nil, errors.New("snapshot execution header unavailable")
 	}
+	if err := native.Execution.Validate(block.GasLimit); err != nil {
+		return nil, err
+	}
 	origin := image.FrozenExecution().Origin
 	projection, _, err := runtime.Call(origin, latestOriginSelector[:], &runtime.Config{ChainConfig: chain.Config(), State: db.Copy(), Time: block.Time, BlockNumber: block.Number})
 	if err != nil {

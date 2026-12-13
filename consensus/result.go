@@ -246,12 +246,12 @@ func (n Round) preExecuteNormal(ctx context.Context, o *protocol.Open, index uin
 		}
 		txs[i] = tx
 	}
-	c, err := execution.ExecuteNormal(ctx, n.Chain, parent, db, h, txs, frozen, n.CollectWitness)
-	if c != nil && err != nil {
-		return &CandidateTransition{Execution: c}, err
-	}
-	if err != nil {
-		return nil, err
+	c, executionErr := execution.ExecuteNormal(ctx, n.Chain, parent, db, h, txs, frozen, n.CollectWitness)
+	if executionErr != nil {
+		if _, oversized := errors.AsType[*execution.BlockSizeError](executionErr); !oversized || c == nil {
+			return nil, executionErr
+		}
+		// Predicate 5 replays the entire isolated NORMAL, including its native write paths.
 	}
 	if err = native.CommitOutbox(c.Outbox); err != nil {
 		return nil, err
@@ -261,7 +261,7 @@ func (n Round) preExecuteNormal(ctx context.Context, o *protocol.Open, index uin
 			return nil, err
 		}
 	}
-	return &CandidateTransition{Native: *native, Execution: c}, nil
+	return &CandidateTransition{Native: *native, Execution: c}, executionErr
 }
 
 // CandidateHeaders returns the checked execution parent and its proposed successor.

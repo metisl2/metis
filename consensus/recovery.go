@@ -439,16 +439,9 @@ func resumeNotices(ctx context.Context, s *rolesigner.Signer, r *protocol.Auctio
 // Data availability is decided before persisting the receipt. A deterministic
 // fault is attributable, while a missing or substituted preimage stalls it.
 func (n *Auction) verifyDeliveryWitnesses(delivery protocol.CandidateDelivery) error {
-	var input protocol.Input
-	if err := protocol.UnmarshalSSZ(&input, delivery.OriginalInput); err != nil {
-		return nil //nolint:nilerr // Malformed but attributable Candidate bytes prove predicate 1.
-	}
-	raw, err := protocol.MarshalSSZ(&input)
-	if err != nil {
+	input, predicate, err := n.decodeCandidate(delivery.OriginalInput)
+	if err != nil || predicate != 0 {
 		return err
-	}
-	if !bytes.Equal(raw, delivery.OriginalInput) {
-		return nil
 	}
 	_, err = n.keyRequestContext(input.KeyReveals, delivery.KeyRevealWitnesses)
 	if _, ok := errors.AsType[*state.KeyRevealFault](err); ok {

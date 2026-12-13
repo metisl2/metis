@@ -103,7 +103,7 @@ try {
       "-count=1",
       "./node",
       "-run",
-      "^(" + [...requests, "TestExecutionBlockSize"].join("|") + ")$",
+      "^(" + [...requests, "TestExecutionBlockSize", "TestExecutionHashArchive"].join("|") + ")$",
     ],
     {
       env: {
@@ -116,6 +116,15 @@ try {
       stdio: "inherit",
     },
   );
+  // Re-sign only after all underlying request and execution histories exist.
+  execFileSync("go", ["test", "-count=1", "./node", "-run", "^TestSignedOpenParentBudget$"], {
+    env: {
+      ...env,
+      METIS_REQUEST_HISTORY_EXPORT: join(work, "requests"),
+      METIS_EXECUTION_VECTOR_EXPORT: work,
+    },
+    stdio: "inherit",
+  });
   if (rebuild) {
     for (const kind of ["source", "gloas"]) {
       const archive = kind + "-history.tar.gz";
@@ -194,10 +203,9 @@ try {
   for (const file of generatedGenesisFiles(work)) {
     copyFileSync(join(work, file), join(genesis, file));
   }
-  copyFileSync(
-    join(work, "oversized.json.gz"),
-    join(vectors, "execution-parameters/oversized.json.gz"),
-  );
+  for (const file of ["oversized.json.gz", "wrong-hash.json.gz", "stale-open.json.gz"]) {
+    copyFileSync(join(work, file), join(vectors, "execution-parameters", file));
+  }
   copyFileSync(openings, join(vectors, "da/maximum-record-openings.json"));
   const fullBlockVectors = join(vectors, "full-block-interval");
   copyFileSync(fullBlockArchive, join(fullBlockVectors, "history.tar.gz"));

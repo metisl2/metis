@@ -149,7 +149,7 @@ func TestArchivedWitnessRPC(t *testing.T) {
 				t.Fatalf("invalid prefix count: %v", err)
 			}
 			if sample.name != "wallet-interval" {
-				a, err := n.ExportArchive(sample.height)
+				a, err := n.ExportArchive(t.Context(), sample.height)
 				if err != nil {
 					t.Fatal(err)
 				}

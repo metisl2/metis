@@ -126,6 +126,9 @@ func (n Round) ValidateOpenEnvelope(o protocol.Open) (*types.Header, error) {
 	if err != nil {
 		return nil, err
 	}
+	if o.MaxCandidateBytes != expected.MaxCandidateBytes {
+		return nil, errors.New("Open differs from parent byte limit")
+	}
 	if expected != o {
 		return nil, errors.New("auction Open differs from frozen parent or development profile")
 	}
@@ -305,23 +308,32 @@ func (n Round) CheckCandidate(ctx context.Context, r *protocol.Record) (*Candida
 	return transition, predicate, err
 }
 
+// decodeCandidate checks the bound original bytes before any sidecar is needed.
+func (n Round) decodeCandidate(original []byte) (protocol.Input, uint8, error) {
+	var input protocol.Input
+	if protocol.UnmarshalSSZ(&input, original) != nil {
+		return input, InvalidCandidateSSZ, nil //nolint:nilerr // The committed malformed bytes establish predicate 1.
+	}
+	raw, err := protocol.MarshalSSZ(&input)
+	if err != nil {
+		return input, 0, err
+	}
+	if !bytes.Equal(raw, original) {
+		return input, InvalidCandidateSSZ, nil
+	}
+	if uint64(len(input.Transactions)) > n.Native.Execution.MaxTransactions {
+		return input, InvalidTransactionCount, nil
+	}
+	return input, 0, nil
+}
+
 func (n Round) checkReplayCandidate(ctx context.Context, r *protocol.ReplayRecord, witnesses []protocol.KeyRevealSidecar, finalized bool) (*CandidateTransition, uint8, *protocol.KeyRevealFaultLocator, error) {
 	if uint64(len(r.OriginalInput)) != r.Winner.Descriptor.OriginalByteLength || protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, r.OriginalInput) != r.Winner.Descriptor {
 		return nil, 0, nil, errors.New("unattributable reveal bytes")
 	}
-	var input protocol.Input
-	if protocol.UnmarshalSSZ(&input, r.OriginalInput) != nil {
-		return nil, InvalidCandidateSSZ, nil, nil //nolint:nilerr // The committed malformed bytes establish predicate 1.
-	}
-	raw, err := protocol.MarshalSSZ(&input)
-	if err != nil {
-		return nil, 0, nil, err
-	}
-	if !bytes.Equal(raw, r.OriginalInput) {
-		return nil, InvalidCandidateSSZ, nil, nil
-	}
-	if uint64(len(input.Transactions)) > n.Native.Execution.MaxTransactions {
-		return nil, InvalidTransactionCount, nil, nil
+	input, predicate, err := n.decodeCandidate(r.OriginalInput)
+	if err != nil || predicate != 0 {
+		return nil, predicate, nil, err
 	}
 	var request state.RequestContext
 	if finalized {
