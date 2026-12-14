@@ -239,8 +239,8 @@ func TestDedicatedRelays(t *testing.T) {
 			t.Fatal("primary circuit was not established before Open")
 		}
 		receipts := 0
-		err := circuit.Bid(ctx, o, nil, func(provider string, read func() (protocol.SignedBid, error)) error {
-			_, err := read()
+		err := circuit.Bid(ctx, o, nil, func(provider string, read consensus.BidRead) error {
+			_, err := read(routeTime)
 			if err == nil {
 				receipts++
 			}
@@ -254,8 +254,8 @@ func TestDedicatedRelays(t *testing.T) {
 		v, seq := cores[0], cores[1]
 		circuit := AuctionCircuit{Host: v, Gateways: gs, Target: 0, Route: routes[0]}
 		var accepted atomic.Int32
-		closeWindow := circuit.ListenBidUpdates(ctx, protocol.Open{}, func(provider string, read func() (protocol.SignedBid, error)) error {
-			packet, err := read()
+		closeWindow := circuit.ListenBidUpdates(ctx, protocol.Open{BidDeadline: routeTime() + 10}, func(provider string, read consensus.BidRead) error {
+			packet, err := read(routeTime)
 			if err != nil {
 				return err
 			}
@@ -357,9 +357,10 @@ func TestDedicatedRelays(t *testing.T) {
 		})
 		c := AuctionCircuit{Host: cores[0], Gateways: []peer.AddrInfo{g}, Target: 0, Route: routes[0], prepared: [][]protocol.SignedRoute{list}}
 		o := packet.Record.Open
+		o.Parent, o.Instance = auth.Head, auth.Instance
 		o.BidDeadline = routeTime() + 2
-		err = c.Bid(ctx, o, nil, func(provider string, read func() (protocol.SignedBid, error)) error {
-			_, err := read()
+		err = c.Bid(ctx, o, nil, func(provider string, read consensus.BidRead) error {
+			_, err := read(routeTime)
 			return err
 		})
 		if err != nil || unavailable.Load() != 1 {
@@ -373,9 +374,9 @@ func TestDedicatedRelays(t *testing.T) {
 			t.Fatalf("unexpected route order before Bid: %v, %v", current, err)
 		}
 		var source string
-		if err := c.Bid(ctx, o, nil, func(provider string, read func() (protocol.SignedBid, error)) error {
+		if err := c.Bid(ctx, o, nil, func(provider string, read consensus.BidRead) error {
 			source = provider
-			_, err := read()
+			_, err := read(routeTime)
 			return err
 		}); err != nil || unavailable.Load() != 1 {
 			t.Fatalf("new auction did not reach preferred provider: %v", err)

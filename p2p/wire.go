@@ -91,7 +91,7 @@ func readFrame(r *bufio.Reader, kind byte, maximum uint32, compress bool) ([]byt
 	return readScopedFrame(r, kind, maximum, compress, nil)
 }
 func readScopedFrame(r *bufio.Reader, kind byte, maximum uint32, compress bool, scope network.StreamScope) ([]byte, error) {
-	read, err := readObject(r, kind, maximum, compress, scope)
+	read, err := readObject(r, kind, maximum, compress, scope, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -101,11 +101,12 @@ func readScopedFrame(r *bufio.Reader, kind byte, maximum uint32, compress bool, 
 // Return at the complete encoded-object boundary. The receiver timestamps and
 // linearizes arrival before executing the bounded decoder.
 type encodedObject struct {
+	at     uint64
 	empty  bool
 	decode func() ([]byte, error)
 }
 
-func readObject(r *bufio.Reader, kind byte, maximum uint32, compress bool, scope network.StreamScope) (*encodedObject, error) {
+func readObject(r *bufio.Reader, kind byte, maximum uint32, compress bool, scope network.StreamScope, complete func() uint64) (*encodedObject, error) {
 	n, err := frameLength(r, maximum)
 	if err != nil {
 		return nil, err
@@ -132,36 +133,31 @@ func readObject(r *bufio.Reader, kind byte, maximum uint32, compress bool, scope
 		// The stream scope releases its reservations when the request finishes.
 	}
 	payload := make([]byte, n-frameHeader)
-	if obs, ok := scope.(observedScope); ok {
-		err = obs.readPayload(r, kind, payload)
-	} else {
-		_, err = io.ReadFull(r, payload)
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &encodedObject{size == 0, func() ([]byte, error) {
-		return decodePayload(h[1], payload, size, maximum)
-	}}, nil
-}
-
-func (obs observedScope) readPayload(r *bufio.Reader, kind byte, payload []byte) error {
+	obs, observed := scope.(observedScope)
 	reveal := obs.reveal && len(payload) > 0 && (kind == responseFrame || kind == windowClosedFrame)
 	if reveal {
 		if _, err := r.Peek(1); err != nil {
-			return err
+			return nil, err
 		}
 		obs.metrics.Delivery.WithLabelValues("first_byte").Inc()
 	}
 	received, err := io.ReadFull(r, payload)
-	obs.metrics.Payload.WithLabelValues("inbound").Add(float64(received))
+	var at uint64
+	if err == nil && complete != nil {
+		at = complete()
+	}
+	if observed {
+		obs.metrics.Payload.WithLabelValues("inbound").Add(float64(received))
+	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if reveal {
 		obs.metrics.Delivery.WithLabelValues("body_complete").Inc()
 	}
-	return nil
+	return &encodedObject{at: at, empty: size == 0, decode: func() ([]byte, error) {
+		return decodePayload(h[1], payload, size, maximum)
+	}}, nil
 }
 
 type ContentRef struct {

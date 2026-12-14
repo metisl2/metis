@@ -329,7 +329,13 @@ func (h *Host) handleStream(parent context.Context, m method, allowPeer func(pee
 		if release != nil {
 			defer release()
 		}
-		if err = s.SetDeadline(time.Now().Add(10 * time.Second)); err == nil {
+		deadline := time.Now().Add(10 * time.Second)
+		if err = s.SetDeadline(deadline); err == nil && m == BidUpdate {
+			if cutoff, ok := ctx.Deadline(); ok && cutoff.Before(deadline) {
+				err = s.SetReadDeadline(cutoff)
+			}
+		}
+		if err == nil {
 			err = fn(ctx, s)
 		}
 		if err != nil {
@@ -346,9 +352,9 @@ func (h *Host) handleStream(parent context.Context, m method, allowPeer func(pee
 	})
 }
 func (h *Host) Call(ctx context.Context, to peer.ID, m method, body []byte) ([]byte, error) {
-	return h.Exchange(ctx, to, m, body, nil)
+	return h.exchange(ctx, to, m, body, nil)
 }
-func (h *Host) Exchange(ctx context.Context, to peer.ID, m method, body []byte, receive func(func() ([]byte, error)) error) (reply []byte, retErr error) {
+func (h *Host) exchange(ctx context.Context, to peer.ID, m method, body []byte, receive func(*bufio.Reader, network.StreamScope) error) (reply []byte, retErr error) {
 	ctx, finish := h.request(ctx, m, "outbound")
 	defer func() {
 		res := telemetry.Result(retErr)
@@ -388,16 +394,10 @@ func (h *Host) Exchange(ctx context.Context, to peer.ID, m method, body []byte, 
 	var resp []byte
 	if m == TransactionsByHash {
 		resp, err = readTransactions(r, s.Scope())
+	} else if receive != nil {
+		err = receive(r, s.Scope())
 	} else {
-		read, readErr := readObject(r, responseFrame, m.responseLimit, m.compressResponse, s.Scope())
-		if readErr != nil {
-			return nil, readErr
-		}
-		if receive != nil {
-			err = receive(read.decode)
-		} else {
-			resp, err = read.decode()
-		}
+		resp, err = readScopedFrame(r, responseFrame, m.responseLimit, m.compressResponse, s.Scope())
 	}
 	if err != nil {
 		_ = s.Reset()
@@ -485,9 +485,10 @@ func (h *Host) connectCandidates(ctx context.Context, g peer.AddrInfo, routes []
 }
 
 type candidateAttempt struct {
-	ctx context.Context
-	id  peer.ID
-	err error
+	ctx   context.Context
+	id    peer.ID
+	route protocol.RolePeerRecord
+	err   error
 }
 
 // Keep the per-candidate budget alive through the caller's exchange.
@@ -516,7 +517,7 @@ func (h *Host) candidateAttempts(ctx context.Context, g peer.AddrInfo, routes []
 				attempt, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(routes)-i))
 			}
 			id, err := h.dialCircuit(attempt, g, p)
-			more := yield(candidateAttempt{attempt, id, err})
+			more := yield(candidateAttempt{attempt, id, r.Record, err})
 			cancel()
 			if !more {
 				return

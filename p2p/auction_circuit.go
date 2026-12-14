@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"log/slog"
@@ -88,7 +89,7 @@ func (d *AuctionCircuit) Bid(ctx context.Context, o protocol.Open, sig protocol.
 			routes = d.prepared[i]
 		}
 		if err == nil {
-			err = d.exchangeBids(attempt, g, routes, req, receive)
+			err = d.exchangeBids(attempt, g, routes, req, o, receive)
 		}
 		stop()
 		if err == nil {
@@ -107,17 +108,26 @@ func (d AuctionCircuit) recordFallback(ctx context.Context, gateway int, operati
 	}
 }
 
-func (d *AuctionCircuit) exchangeBids(ctx context.Context, g peer.AddrInfo, routes []protocol.SignedRoute, req []byte, receive consensus.BidReceiver) error {
+func (d *AuctionCircuit) exchangeBids(ctx context.Context, g peer.AddrInfo, routes []protocol.SignedRoute, req []byte, o protocol.Open, receive consensus.BidReceiver) error {
 	last := errors.New("no reachable bid provider")
 	for attempt := range d.Host.candidateAttempts(ctx, g, routes, "") {
 		if attempt.err != nil {
 			last = attempt.err
 			continue
 		}
-		_, err := d.Host.Exchange(attempt.ctx, attempt.id, Open, req, func(read func() ([]byte, error)) error {
-			var bid protocol.SignedBid
-			return receive(string(attempt.id), func() (protocol.SignedBid, error) {
-				raw, err := read()
+		_, err := d.Host.exchange(attempt.ctx, attempt.id, Open, req, func(r *bufio.Reader, scope network.StreamScope) error {
+			return receive(string(attempt.id), func(complete func() uint64) (bid protocol.SignedBid, err error) {
+				frame, err := readObject(r, responseFrame, Open.responseLimit, Open.compressResponse, scope, complete)
+				if err != nil {
+					return bid, err
+				}
+				d.Host.lock.RLock()
+				a := d.Host.authority
+				d.Host.lock.RUnlock()
+				if a.Head != o.Parent || a.Instance != o.Instance || !a.AllowsRegisteredRoute(&attempt.route, frame.at) {
+					return bid, errors.New("stale bid response route")
+				}
+				raw, err := frame.decode()
 				if err == nil {
 					err = Decode(raw, &bid)
 				}

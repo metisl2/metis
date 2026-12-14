@@ -4,7 +4,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
-	"sync"
+	"time"
 
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -23,21 +23,18 @@ const (
 // acknowledges a durable receipt only. Validation and selection follow intake.
 func (d *AuctionCircuit) ListenBidUpdates(ctx context.Context, o protocol.Open, receive consensus.BidReceiver) func() {
 	h := d.Host
-	var window sync.RWMutex
-	closed := false
-	h.handleStream(ctx, BidUpdate, nil, func(_ context.Context, s network.Stream) error {
-		frame, err := readObject(bufio.NewReader(s), requestFrame, BidUpdate.requestLimit, false, s.Scope())
-		if err != nil {
-			return err
-		}
+	reads, cancel := context.WithDeadline(ctx, time.Unix(int64(o.BidDeadline+1), 0)) // #nosec G115 -- locally signed Open bounds the window
+	h.handleStream(reads, BidUpdate, nil, func(ctx context.Context, s network.Stream) error {
 		id := s.Conn().RemotePeer()
-		window.RLock()
-		if closed {
-			window.RUnlock()
-			return errors.New("auction closed")
-		}
-		err = receive(string(id), func() (protocol.SignedBid, error) { return h.readBidUpdate(frame, id, o) })
-		window.RUnlock()
+		err := receive(string(id), func(complete func() uint64) (protocol.SignedBid, error) {
+			stop := context.AfterFunc(ctx, func() { _ = s.SetReadDeadline(time.Now()) })
+			frame, err := readObject(bufio.NewReader(s), requestFrame, BidUpdate.requestLimit, false, s.Scope(), complete)
+			stop()
+			if err != nil {
+				return protocol.SignedBid{}, err
+			}
+			return h.readBidUpdate(frame, id, o)
+		})
 		status := bidRecorded
 		if errors.Is(err, rolesigner.ErrProposalLimit) {
 			status = bidLimitReached
@@ -51,9 +48,7 @@ func (d *AuctionCircuit) ListenBidUpdates(ctx context.Context, o protocol.Open, 
 	})
 	return func() {
 		h.RemoveStreamHandler(h.IDFor(BidUpdate))
-		window.Lock()
-		closed = true
-		window.Unlock()
+		cancel()
 	}
 }
 
@@ -75,7 +70,7 @@ func (h *Host) readBidUpdate(frame *encodedObject, id peer.ID, o protocol.Open) 
 	if a.Head != o.Parent || a.Instance != o.Instance {
 		return bid, errors.New("stale auction authority")
 	}
-	if err = a.VerifyRoute(req.Route, []byte(id), routeTime()); err != nil {
+	if err = a.VerifyRoute(req.Route, []byte(id), frame.at); err != nil {
 		return bid, err
 	}
 	if err = Decode(req.Body, &bid); err != nil {

@@ -171,7 +171,7 @@ func (h *Host) Deliver(ctx, setup context.Context, to, via peer.ID, req []byte, 
 func receiveReveals(stream network.Stream, reader *bufio.Reader, receive func(func() ([]byte, error)) error, ready time.Time, deadlineSecond uint64, evidence *protocol.CircuitWindow) error {
 	previous := ready
 	for {
-		read, err := readObject(reader, responseFrame, protocol.MaxCandidateDeliveryBytes, true, stream.Scope())
+		read, err := readObject(reader, responseFrame, protocol.MaxCandidateDeliveryBytes, true, stream.Scope(), nil)
 		if err != nil {
 			return err
 		}
@@ -218,7 +218,7 @@ func closeWindow(stream network.Stream, reader *bufio.Reader, ready, previous ti
 	if err := writeFrame(stream, terminalFrame, nil, 1, false); err != nil {
 		return err
 	}
-	closed, err := readObject(reader, windowClosedFrame, protocol.MaxCandidateDeliveryBytes, true, stream.Scope())
+	closed, err := readObject(reader, windowClosedFrame, protocol.MaxCandidateDeliveryBytes, true, stream.Scope(), nil)
 	if err != nil {
 		return err
 	}

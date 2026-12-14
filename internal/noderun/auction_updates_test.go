@@ -48,9 +48,10 @@ type measuredOffer struct {
 }
 
 func (d *measuredOffer) Bid(ctx context.Context, o protocol.Open, sig protocol.NativeSignature, receive consensus.BidReceiver) error {
-	d.err = d.AuctionCircuit.Bid(ctx, o, sig, func(peer string, read func() (protocol.SignedBid, error)) error {
-		d.arrival = time.Now()
-		if err := receive(peer, read); err != nil {
+	d.err = d.AuctionCircuit.Bid(ctx, o, sig, func(peer string, read consensus.BidRead) error {
+		if err := receive(peer, func(complete func() uint64) (protocol.SignedBid, error) {
+			return read(func() uint64 { at := complete(); d.arrival = time.Now(); return at })
+		}); err != nil {
 			return err
 		}
 		d.durable = time.Now()

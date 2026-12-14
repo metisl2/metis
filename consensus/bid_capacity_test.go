@@ -41,7 +41,7 @@ func TestBidIntakeBindingAndRestart(t *testing.T) {
 	clock := testClock(4)
 	in := bidIntake{auctionID: id, eligible: []uint64{0, 64}, s: s, o: o, clock: &clock, seen: make(map[bidReceiptKey]bool), counts: make(map[uint64]uint64)}
 	submit := func(peer string, b protocol.SignedBid) error {
-		return in.receive(peer, func() (protocol.SignedBid, error) { return b, nil })
+		return in.receive(peer, func(complete func() uint64) (protocol.SignedBid, error) { complete(); return b, nil })
 	}
 	bid := protocol.SignedBid{Bid: protocol.Bid{AuctionID: id, Amount: 12}}
 	for _, other := range []protocol.Open{
@@ -162,7 +162,7 @@ func TestBidUpdateCapacity(t *testing.T) {
 				t.Fatal(err)
 			}
 			send := func(peer string) error {
-				return in.receive(peer, func() (protocol.SignedBid, error) { return bid, nil })
+				return in.receive(peer, func(complete func() uint64) (protocol.SignedBid, error) { complete(); return bid, nil })
 			}
 			if amount == 257 {
 				if !errors.Is(send("peer"), rolesigner.ErrProposalLimit) {
@@ -225,7 +225,8 @@ func (d failedUpdateJournal) Bid(_ context.Context, o protocol.Open, _ protocol.
 		return err
 	}
 	send := func(peer string, amount uint64) error {
-		return receive(peer, func() (protocol.SignedBid, error) {
+		return receive(peer, func(complete func() uint64) (protocol.SignedBid, error) {
+			complete()
 			return protocol.SignedBid{Bid: protocol.Bid{AuctionID: id, Amount: amount}}, nil
 		})
 	}
@@ -237,13 +238,20 @@ func (d failedUpdateJournal) Bid(_ context.Context, o protocol.Open, _ protocol.
 	return err
 }
 
+type cancelWaitClock struct{ testClock }
+
+func (c *cancelWaitClock) WaitUntil(ctx context.Context, _ uint64) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
 func TestAuctionDeadlineRecovery(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	s := validatorSigner(t, t.TempDir(), 1)
 	defer func() { _ = s.Close() }()
 	o := protocol.Open{Height: 1, Attempt: 1, OpenTime: 1, BidDeadline: 3, SelectionDeadline: 4}
-	clock := testClock(o.BidDeadline)
+	clock := cancelWaitClock{testClock(o.BidDeadline)}
 	n := Auction{Native: &state.BidState{Registered: []uint64{0}, Members: map[uint64]state.Member{0: {Permission: true}}}}
 	r := protocol.AuctionRecord{Open: o}
 	entries, err := n.collectDirect(ctx, &clock, s, []Offer{{Direct: failedUpdateJournal{cancel: cancel}}}, &r)

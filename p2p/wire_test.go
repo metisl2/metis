@@ -4,7 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/sha3"
+	"errors"
+	"net"
+	"os"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -198,5 +203,84 @@ func TestLargeReplayStreams(t *testing.T) {
 	got, err = client.Call(t.Context(), server.ID(), Publish, publication)
 	if err != nil || !bytes.Equal(got, []byte{1}) {
 		t.Errorf("publish: acknowledgement %x, %v", got, err)
+	}
+}
+
+func TestBidFrameCutoff(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		kind  byte
+		limit uint32
+	}{
+		{"Open", responseFrame, Open.responseLimit}, {"BidUpdate", requestFrame, BidUpdate.requestLimit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var wire bytes.Buffer
+			payload := []byte{10, 12}
+			if err := writeFrame(&wire, tc.kind, payload, tc.limit, false); err != nil {
+				t.Fatal(err)
+			}
+			for _, mode := range []string{"complete", "late", "incomplete"} {
+				t.Run(mode, func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						r, w := net.Pipe()
+						defer func() { _ = r.Close(); _ = w.Close() }()
+						cutoff := time.Now().Add(time.Second)
+						if mode == "incomplete" {
+							if err := r.SetReadDeadline(cutoff); err != nil {
+								t.Fatal(err)
+							}
+						}
+						complete, release := make(chan struct{}), make(chan struct{})
+						result := make(chan error, 1)
+						go func() {
+							frame, err := readObject(bufio.NewReader(r), tc.kind, tc.limit, false, nil, func() uint64 {
+								at := uint64(time.Now().Unix())
+								close(complete)
+								<-release
+								return at
+							})
+							if err == nil {
+								raw, decodeErr := frame.decode()
+								if decodeErr != nil || !bytes.Equal(raw, payload) || (frame.at < uint64(cutoff.Unix())) != (mode == "complete") {
+									err = errors.New("wrong receipt time or payload")
+								}
+							}
+							result <- err
+						}()
+						data := wire.Bytes()
+						if _, err := w.Write(data[:len(data)-1]); err != nil {
+							t.Fatal(err)
+						}
+						synctest.Wait()
+						select {
+						case <-complete:
+							t.Fatal("partial frame timestamped")
+						default:
+						}
+						if mode == "incomplete" {
+							if err := <-result; !errors.Is(err, os.ErrDeadlineExceeded) {
+								t.Fatal(err)
+							}
+							return
+						}
+						if mode == "late" {
+							time.Sleep(time.Until(cutoff))
+						}
+						if _, err := w.Write(data[len(data)-1:]); err != nil {
+							t.Fatal(err)
+						}
+						<-complete
+						if mode == "complete" {
+							time.Sleep(time.Until(cutoff))
+						}
+						close(release)
+						if err := <-result; err != nil {
+							t.Fatal(err)
+						}
+					})
+				})
+			}
+		})
 	}
 }

@@ -40,7 +40,8 @@ func (d *interruptDirect) Bid(ctx context.Context, o protocol.Open, sig protocol
 	if d.mode == "bid-before" {
 		os.Exit(74)
 	}
-	err := receive("", func() (protocol.SignedBid, error) {
+	err := receive("", func(complete func() uint64) (protocol.SignedBid, error) {
+		complete()
 		return r.Winner, nil
 	})
 	if err == nil && d.mode == "bid-after" {

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -20,11 +21,15 @@ import (
 	"github.com/metisl2/metis/storage"
 )
 
-// BidReceiver takes ownership at the complete frame boundary, before decoding.
-type BidReceiver func(provider string, read func() (protocol.SignedBid, error)) error
+// BidRead calls complete once at the last payload byte, before accounting,
+// decoding or route verification. A failed partial read never calls complete.
+type BidRead func(complete func() uint64) (protocol.SignedBid, error)
+
+// BidReceiver registers the read before the transport can consume the frame.
+type BidReceiver func(provider string, read BidRead) error
 
 // The Validator shares one update stream handler across every eligible route.
-// Closing the listener drains all complete packets already being handed off.
+// The intake seals registration before removing the listener.
 type BidUpdateListener interface {
 	ListenBidUpdates(context.Context, protocol.Open, BidReceiver) (closeWindow func())
 }
@@ -65,9 +70,9 @@ func (n *Auction) collectDirect(ctx context.Context, clock Clock, s *rolesigner.
 		}
 		workers.Go(func() {
 			// A lost connection is a missing response; a journal failure invalidates the intake.
-			err := offer.Direct.Bid(ctx, o, r.OpenSignature, func(provider string, read func() (protocol.SignedBid, error)) error {
-				return intake.receive(provider, func() (protocol.SignedBid, error) {
-					b, err := read()
+			err := offer.Direct.Bid(ctx, o, r.OpenSignature, func(provider string, read BidRead) error {
+				return intake.receive(provider, func(complete func() uint64) (protocol.SignedBid, error) {
+					b, err := read(complete)
 					if err == nil && b.Bid.SequencerIndex != offer.Index {
 						return protocol.SignedBid{}, errors.New("unexpected bidder")
 					}
@@ -79,11 +84,11 @@ func (n *Auction) collectDirect(ctx context.Context, clock Clock, s *rolesigner.
 			}
 		})
 	}
-	workers.Wait()
 	if closeWindow != nil {
 		err = clock.WaitUntil(ctx, o.BidDeadline+1)
-		closeWindow()
+		intake.close(closeWindow)
 	}
+	workers.Wait()
 	if intake.metrics != nil {
 		intake.metrics.BidWork.WithLabelValues("handoffs_peak").Set(float64(intake.peak))
 	}
@@ -276,7 +281,11 @@ type bidIntake struct {
 	eligible      []uint64
 	metrics       *telemetry.Node
 	mu            sync.Mutex
-	queue         []*pendingBid
+	closed        bool
+	reads         sync.WaitGroup
+	received      atomic.Uint64
+	next          uint64
+	ready         map[uint64]*pendingBid
 	counts        map[uint64]uint64
 	clock         Clock
 	s             *rolesigner.Signer
@@ -290,56 +299,92 @@ type bidIntake struct {
 type pendingBid struct {
 	receipt storage.BidReceipt
 	done    chan struct{}
-	ready   bool
 	err     error
 }
 
-// Reserve the receipt order before decoding. The head of each group persists
-// all already-decoded successors, never waiting to fill a batch.
-func (in *bidIntake) receive(provider string, read func() (protocol.SignedBid, error)) error {
+// Registration and closure share one lock. Only the payload read is subject
+// to the wire cutoff. Already complete events keep their original timestamp.
+func (in *bidIntake) close(removeListener func()) {
 	in.mu.Lock()
-	event := &pendingBid{receipt: storage.BidReceipt{At: in.clock.Now(), Peer: []byte(provider)}, done: make(chan struct{})}
-	in.queue = append(in.queue, event)
-	in.pending++
-	in.peak = max(in.peak, in.pending)
+	in.closed = true
 	in.mu.Unlock()
+	removeListener()
+	in.reads.Wait()
+}
 
-	event.receipt.Bid, event.err = read()
+func (in *bidIntake) receive(provider string, read BidRead) error {
 	in.mu.Lock()
-	event.ready = true
-	if in.queue[0] == event {
+	if in.closed {
+		in.mu.Unlock()
+		return errors.New("auction closed")
+	}
+	in.reads.Add(1)
+	in.mu.Unlock()
+	defer in.reads.Done()
+
+	var order, at uint64
+	bid, err := read(func() uint64 {
+		order = in.received.Add(1)
+		at = in.clock.Now()
+		in.mu.Lock()
+		in.pending++
+		in.peak = max(in.peak, in.pending)
+		in.mu.Unlock()
+		return at
+	})
+	if order == 0 {
+		if err == nil {
+			return errors.New("missing complete bid frame")
+		}
+		return err
+	}
+	event := &pendingBid{receipt: storage.BidReceipt{At: at, Peer: []byte(provider), Bid: bid}, done: make(chan struct{}), err: err}
+	in.mu.Lock()
+	if in.ready == nil {
+		in.ready = make(map[uint64]*pendingBid)
+	}
+	in.ready[order] = event
+	head := order == in.next+1
+	in.mu.Unlock()
+	if head {
 		go in.drain()
 	}
-	in.mu.Unlock()
 	<-event.done
 	return event.err
 }
 
-// Keep the current head in the queue during the sync. Exactly one writer owns
-// the journal, deduplication table and counters until the ready prefix ends.
+// Only the next complete frame starts a writer. Hold its position across
+// the sync so successors cannot overtake it or start another writer.
 func (in *bidIntake) drain() {
 	in.mu.Lock()
-	for len(in.queue) > 0 && in.queue[0].ready {
-		n := 1
-		for n < len(in.queue) && n < protocol.MaxSequencers && in.queue[n].ready {
-			n++
+	defer in.mu.Unlock()
+	for {
+		var group []*pendingBid
+		for len(group) < protocol.MaxSequencers {
+			e := in.ready[in.next+uint64(len(group))+1]
+			if e == nil {
+				break
+			}
+			group = append(group, e)
 		}
-		group := in.queue[:n]
+		if len(group) == 0 {
+			return
+		}
 		in.mu.Unlock()
 		if in.storageErr == nil {
 			in.commit(group)
 		}
 		in.mu.Lock()
 		for _, e := range group {
+			in.next++
+			delete(in.ready, in.next)
 			if e.err == nil {
 				e.err = in.storageErr
 			}
 			close(e.done)
 		}
-		in.pending -= n
-		in.queue = in.queue[n:]
+		in.pending -= len(group)
 	}
-	in.mu.Unlock()
 }
 
 func (in *bidIntake) commit(group []*pendingBid) {
