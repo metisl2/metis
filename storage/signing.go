@@ -12,6 +12,8 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
+var ErrInvalidStoredSignature = errors.New("invalid stored signature")
+
 var ErrConflictingSigningIntent = errors.New("conflicting durable signing intent")
 
 const (
@@ -120,7 +122,7 @@ func (s SigningSlot) ReadSignature(db ethdb.KeyValueStore) (*protocol.NativeSign
 		return nil, err
 	}
 	if len(raw) == 0 || len(raw) > protocol.MaxNativeSignatureBytes {
-		return nil, errors.New("invalid stored signature length")
+		return nil, ErrInvalidStoredSignature
 	}
 	if err := db.SyncKeyValue(); err != nil {
 		return nil, err

@@ -149,7 +149,7 @@ func TestLateSelectionResponse(t *testing.T) {
 	sel := protocol.Selection{SignedTime: backend.now}
 	for _, stage := range []string{"initial response", "restart"} {
 		s := open()
-		sig, err := s.SignSelection(t.Context(), &o, &sel, nil, backend)
+		sig, _, err := s.SignSelection(t.Context(), &o, &sel, nil, backend)
 		if err == nil || err.Error() != protocol.SelectionSigning.String()+" signing deadline passed" || len(sig) != 0 {
 			t.Fatalf("%s: accepted late selection: %v", stage, err)
 		}
@@ -208,7 +208,7 @@ func TestL1ConflictGuardStopsInFlightAuction(t *testing.T) {
 			halt = true
 		}
 	}
-	if _, err := s.SignSelection(t.Context(), &open, &protocol.Selection{}, nil, clock(9)); !errors.Is(err, l1source.ErrFinalityConflict) {
+	if _, _, err := s.SignSelection(t.Context(), &open, &protocol.Selection{}, nil, clock(9)); !errors.Is(err, l1source.ErrFinalityConflict) {
 		t.Fatalf("selection after conflict: %v", err)
 	}
 	if _, err := s.SignResult(t.Context(), &protocol.Record{Header: protocol.ResultHeader{Height: open.Height}}, 0); !errors.Is(err, l1source.ErrFinalityConflict) {
@@ -368,7 +368,7 @@ func TestRemoteSigningRecovery(t *testing.T) {
 				}
 				o := protocol.Open{Height: 1, Attempt: 1, ProtocolProfile: testkeys.Profile, SelectionDeadline: 9}
 				// This test only uses logical time. A real deadline is tested separately.
-				if sig, err := s.SignSelection(t.Context(), &o, &protocol.Selection{}, nil, &clock); !errors.Is(err, signer.ErrSigningResponseUnknown) || len(sig) != 0 {
+				if sig, _, err := s.SignSelection(t.Context(), &o, &protocol.Selection{}, nil, &clock); !errors.Is(err, signer.ErrSigningResponseUnknown) || len(sig) != 0 {
 					t.Fatal("late response was not withheld", err)
 				}
 				wantUnresolved = true
@@ -495,7 +495,7 @@ func TestUnsignedRemoteSelectionClosesAfterDeadline(t *testing.T) {
 					return nil
 				}
 			}
-			if _, err := s.SignSelection(ctx, &o, &selection, []byte("selected candidate"), clock(10)); !errors.Is(err, want) {
+			if _, _, err := s.SignSelection(ctx, &o, &selection, []byte("selected candidate"), clock(10)); !errors.Is(err, want) {
 				t.Fatalf("expected a definite unsigned Selection: %v", err)
 			}
 			if err := s.Close(); err != nil {
@@ -506,7 +506,7 @@ func TestUnsignedRemoteSelectionClosesAfterDeadline(t *testing.T) {
 			if _, materials, err := s.Intent(o.Height, protocol.SelectionSigning); err != nil || string(materials) != "selected candidate" {
 				t.Fatal("refusal or cancellation lost the frozen candidate", err)
 			}
-			if _, err := s.SignSelection(t.Context(), &o, &selection, nil, clock(11)); !errors.Is(err, signer.ErrAttemptClosed) {
+			if _, _, err := s.SignSelection(t.Context(), &o, &selection, nil, clock(11)); !errors.Is(err, signer.ErrAttemptClosed) {
 				t.Fatalf("definitely unsigned Selection fenced the height past its deadline: %v", err)
 			}
 			attempt, err := s.ActiveAttempt(o.Height, o.Attempt)
@@ -542,14 +542,14 @@ func TestLocalRetryDiscardsRemoteUnsignedProof(t *testing.T) {
 	o := protocol.Open{Height: 1, Attempt: 1, ProtocolProfile: testkeys.Profile, SelectionDeadline: local.now}
 	sel := protocol.Selection{SignedTime: local.now}
 	s := open(remote)
-	if _, err := s.SignSelection(t.Context(), &o, &sel, nil, clock(o.SelectionDeadline)); !errors.Is(err, signing.ErrSigningRefused) {
+	if _, _, err := s.SignSelection(t.Context(), &o, &sel, nil, clock(o.SelectionDeadline)); !errors.Is(err, signing.ErrSigningRefused) {
 		t.Fatal("expected initial KMS refusal", err)
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
 	s = open(local)
-	if _, err := s.SignSelection(t.Context(), &o, &sel, nil, local); err == nil || errors.Is(err, signer.ErrAttemptClosed) {
+	if _, _, err := s.SignSelection(t.Context(), &o, &sel, nil, local); err == nil || errors.Is(err, signer.ErrAttemptClosed) {
 		t.Fatal("late local signature closed the Attempt", err)
 	}
 	if err := s.Close(); err != nil {
@@ -557,7 +557,7 @@ func TestLocalRetryDiscardsRemoteUnsignedProof(t *testing.T) {
 	}
 	s = open(remote)
 	defer func() { _ = s.Close() }()
-	if _, err := s.SignSelection(t.Context(), &o, &sel, nil, clock(local.now)); err == nil || errors.Is(err, signer.ErrAttemptClosed) || remote.calls != 1 || local.calls != 1 {
+	if _, _, err := s.SignSelection(t.Context(), &o, &sel, nil, clock(local.now)); err == nil || errors.Is(err, signer.ErrAttemptClosed) || remote.calls != 1 || local.calls != 1 {
 		t.Fatal("stale proof allowed closing after local dispatch", err)
 	}
 }
@@ -640,11 +640,11 @@ func sealSelectionForResult(t *testing.T, dir string, key testkeys.Key, closeWin
 	if err != nil {
 		t.Fatal(err)
 	}
-	materials, err := protocol.MarshalSSZ(r)
+	materials, err := protocol.MarshalSSZ(&signer.SelectionMaterials{Record: *r})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.SignSelection(t.Context(), &r.Open, &r.Selection, materials, clock(10)); err != nil {
+	if _, _, err := s.SignSelection(t.Context(), &r.Open, &r.Selection, materials, clock(10)); err != nil {
 		t.Fatal(err)
 	}
 	if closeWindow {

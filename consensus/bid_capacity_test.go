@@ -93,7 +93,7 @@ func TestSelectionAndCloseAreExclusive(t *testing.T) {
 		o := protocol.Open{Height: 1, Attempt: 1, SelectionDeadline: 7, ProtocolProfile: testkeys.Profile}
 		clock := testClock(7)
 		sign := func() error {
-			_, err := s.SignSelection(t.Context(), &o, &protocol.Selection{SignedTime: 7}, []byte{1}, &clock)
+			_, _, err := s.SignSelection(t.Context(), &o, &protocol.Selection{SignedTime: 7}, []byte{1}, &clock)
 			return err
 		}
 		if closeFirst {

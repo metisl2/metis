@@ -85,7 +85,7 @@ func (a RouteAuthority) VerifyRoute(s protocol.SignedRoute, peer []byte, now uin
 	record, _ := a.operator(s.Record.Identity())
 	key, err := record.Resolve(protocol.NetworkInstanceID(a.Instance), a.PublicKey)
 	if err != nil {
-		return err
+		return errors.Join(protocol.ErrPublicKeyUnavailable, err)
 	}
 	if err = a.SignaturePolicy.VerifyDigest(protocol.SignDigest(d), s.Signature, key); err != nil {
 		return errors.New("invalid role routing signature")

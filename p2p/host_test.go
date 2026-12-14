@@ -27,10 +27,12 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/telemetry"
+	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
+	"github.com/metisl2/metis/state"
 )
 
 func TestCoreGatewayEndpoints(t *testing.T) {
@@ -73,22 +75,23 @@ func TestCoreGatewayEndpoints(t *testing.T) {
 func TestDedicatedRelays(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	auth := consensus.RouteAuthority{SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Profile), Sequencers: make(map[uint64]protocol.KeyRecord)}
+	image := testgenesis.Approved(t)
+	native, err := image.BidState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	round := consensus.Round{Image: image, Native: &native}
 	keys := make(map[protocol.KeyRecord][]byte)
-	auth.PublicKey = func(ref protocol.KeyRecord) ([]byte, error) { return keys[ref], nil }
+	round.PublicKey = func(ref protocol.KeyRecord) ([]byte, error) { return keys[ref], nil }
+	auth := round.RouteAuthority(false)
 	var signers []*rolesigner.Signer
 	for i := range 2 {
-		k, err := ethcrypto.GenerateKey()
+		k, err := ethcrypto.ToECDSA(common.LeftPadBytes([]byte{byte(i + 1)}, 32))
 		if err != nil {
 			t.Fatal(err)
 		}
 		key := (testkeys.Key{Private: k}).PublicKey()
 		ref := key.Record(protocol.NetworkInstanceID(auth.Instance))
-		if i == 0 {
-			auth.Validator = ref
-		} else {
-			auth.Sequencers[uint64(i-1)] = ref
-		}
 		keys[ref] = key.PublicKey
 		s, err := testkeys.Open(t.TempDir(), k, l1source.Reference{})
 		if err != nil {
@@ -212,15 +215,15 @@ func TestDedicatedRelays(t *testing.T) {
 		}
 	}
 	tcp := cores[0].Network().ConnsToPeer(gs[1].ID)[0]
-	state := tcp.ConnState()
-	if tcp.RemotePeer() != gs[1].ID || !tcp.RemoteMultiaddr().Equal(gs[1].Addrs[1]) || state.Security != noise.ID || state.StreamMultiplexer != yamux.ID {
-		t.Fatalf("unexpected TCP fallback endpoint or negotiation: %s %s %+v", tcp.RemotePeer(), tcp.RemoteMultiaddr(), state)
+	connState := tcp.ConnState()
+	if tcp.RemotePeer() != gs[1].ID || !tcp.RemoteMultiaddr().Equal(gs[1].Addrs[1]) || connState.Security != noise.ID || connState.StreamMultiplexer != yamux.ID {
+		t.Fatalf("unexpected TCP fallback endpoint or negotiation: %s %s %+v", tcp.RemotePeer(), tcp.RemoteMultiaddr(), connState)
 	}
 	t.Run("slow connected primary", func(t *testing.T) {
 		var calls atomic.Int32
 		release := make(chan struct{})
 		defer close(release)
-		o := protocol.Open{Height: 1, BidDeadline: routeTime() + 2}
+		o := protocol.Open{Instance: auth.Instance, Height: 1, BidDeadline: routeTime() + 2}
 		cores[1].ServeBids(ctx, func(_ context.Context, _ peer.ID, _ protocol.SignedRoute, packet *protocol.SignedOpen) (protocol.SignedBid, error) {
 			if packet.Open != o {
 				return protocol.SignedBid{}, errors.New("changed Open on retry")
@@ -254,7 +257,7 @@ func TestDedicatedRelays(t *testing.T) {
 		v, seq := cores[0], cores[1]
 		circuit := AuctionCircuit{Host: v, Gateways: gs, Target: 0, Route: routes[0]}
 		var accepted atomic.Int32
-		closeWindow := circuit.ListenBidUpdates(ctx, protocol.Open{BidDeadline: routeTime() + 10}, func(provider string, read consensus.BidRead) error {
+		closeWindow := circuit.ListenBidUpdates(ctx, protocol.Open{Instance: auth.Instance, BidDeadline: routeTime() + 10}, func(provider string, read consensus.BidRead) error {
 			packet, err := read(routeTime)
 			if err != nil {
 				return err
@@ -499,17 +502,45 @@ func TestDedicatedRelays(t *testing.T) {
 	if circuit.IsClosed() {
 		t.Fatal("failed witness request closed the active auction circuit")
 	}
-	reduced := auth
-	reduced.Sequencers = nil
-	gateways[1].Update(reduced)
-	if !gateways[1].AllowReserve(cores[0].ID(), nil) {
-		t.Fatal("validator lost access after sequencer revocation")
+	apply := func(height uint64, requests ...protocol.HubRequest) {
+		t.Helper()
+		next, _, err := native.BeginNormal(1, 0, height)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range requests {
+			requests[i].Instance = auth.Instance
+			requests[i].EnqueuedHeight = height
+			requests[i].Sequence = native.ConsumedSequence + uint64(i) + 1
+		}
+		if _, err = next.EndNormal(state.RequestContext{Parent: &native, Instance: auth.Instance, Height: height, ExecutionHeight: height, Time: height}, 1, 0, requests); err != nil {
+			t.Fatal(err)
+		}
+		native = next
+		gateways[1].Update(round.RouteAuthority(false))
+	}
+	admin := common.Address{4}
+	apply(1, protocol.HubRequest{Kind: protocol.RevokeSequencer, Applicant: admin})
+	if native.Members[0].Permission || !native.IsRegistered(0) || native.ValidateBid(0, 0) == nil {
+		t.Fatal("RevokeSequencer must disable bidding while retaining registration")
+	}
+	if !gateways[1].AllowReserve(cores[1].ID(), nil) || !gateways[1].AllowConnect(cores[0].ID(), nil, cores[1].ID()) {
+		t.Fatal("registered sequencer lost relay access")
+	}
+	if id, err := cores[0].Resolve(ctx, gs[1], protocol.SequencerRoute(0)); err != nil || id != cores[1].ID() {
+		t.Fatal("registered route", id, err)
+	}
+	member := native.Members[0]
+	owner := common.Address(member.Owner)
+	apply(2, protocol.HubRequest{Kind: protocol.WithdrawPrincipal, Applicant: owner, Recipient: owner, GweiAmount: member.ActiveGwei}, protocol.HubRequest{Kind: protocol.ForceRemoveSequencer, Applicant: admin})
+	if native.IsRegistered(0) || !gateways[1].AllowReserve(cores[0].ID(), nil) {
+		t.Fatal("unexpected registration after ForceRemoveSequencer")
 	}
 	if gateways[1].AllowReserve(cores[1].ID(), nil) || gateways[1].AllowConnect(cores[0].ID(), nil, cores[1].ID()) {
-		t.Fatal("revoked peer retains access")
+		t.Fatal("removed peer retains access")
 	}
 	if _, err := cores[0].Resolve(ctx, gs[1], protocol.SequencerRoute(0)); err == nil {
-		t.Fatal("revoked route available")
+		t.Fatal("removed route available")
 	}
 	if err := gateways[1].Close(); err != nil {
 		t.Fatal(err)

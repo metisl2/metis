@@ -156,7 +156,8 @@ func TestSigningRetirementRestart(t *testing.T) {
 			return s.SignBid(t.Context(), &r.Open, &protocol.Bid{}, nil, clock(0))
 		}},
 		{"Selection", func() (protocol.NativeSignature, error) {
-			return s.SignSelection(t.Context(), &r.Open, &r.Selection, nil, clock(0))
+			sig, _, err := s.SignSelection(t.Context(), &r.Open, &r.Selection, nil, clock(0))
+			return sig, err
 		}},
 		{"Result", func() (protocol.NativeSignature, error) {
 			return s.SignResult(t.Context(), &protocol.Record{Open: r.Open, Header: r.Header}, 0)

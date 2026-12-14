@@ -51,7 +51,11 @@ type Round struct {
 }
 
 func (n Round) signingKey(record protocol.KeyRecord) (protocol.SigningKey, error) {
-	return record.Resolve(protocol.NetworkInstanceID(n.Image.ConsensusProfile().Instance), n.PublicKey)
+	key, err := record.Resolve(protocol.NetworkInstanceID(n.Image.ConsensusProfile().Instance), n.PublicKey)
+	if err != nil {
+		return key, errors.Join(protocol.ErrPublicKeyUnavailable, err)
+	}
+	return key, nil
 }
 
 func verifyRoundSignature[T any](n Round, purpose protocol.SigningPurpose, value *T, sig protocol.NativeSignature, record protocol.KeyRecord) error {

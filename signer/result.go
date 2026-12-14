@@ -147,15 +147,12 @@ func (s *Signer) completedSelection(height uint64) (*protocol.Record, error) {
 	if body == nil || signed == nil {
 		return nil, errors.New("missing completed Selection signing duty")
 	}
-	r, err := protocol.DecodeRecord(materials)
+	selected, err := DecodeSelectionMaterials(body, materials)
 	if err != nil {
 		return nil, err
 	}
-	exact, err := protocol.MarshalSSZ(&r.Selection)
-	if err != nil {
-		return nil, err
-	}
-	if !bytes.Equal(body, exact) || r.Open.Height != height ||
+	r := &selected.Record
+	if r.Open.Height != height ||
 		r.Open.ValidatorKeyID != s.publicKey.ID(protocol.NetworkInstanceID(r.Open.Instance)) {
 		return nil, errors.New("invalid completed Selection signing duty")
 	}

@@ -92,8 +92,8 @@ func (n *Auction) collectDirect(ctx context.Context, clock Clock, s *rolesigner.
 	if intake.metrics != nil {
 		intake.metrics.BidWork.WithLabelValues("handoffs_peak").Set(float64(intake.peak))
 	}
-	if intake.storageErr != nil {
-		return nil, errors.Join(intake.storageErr, err, s.CloseAttempt(o.Height, o.Attempt))
+	if intake.intakeErr != nil {
+		return nil, errors.Join(intake.intakeErr, err, s.CloseAttempt(o.Height, o.Attempt))
 	}
 	if err != nil {
 		return nil, err
@@ -292,7 +292,7 @@ type bidIntake struct {
 	o             protocol.Open
 	seen          map[rolesigner.BidReceiptKey]bool
 	entries       []protocol.SignedBid
-	storageErr    error
+	intakeErr     error
 	pending, peak int
 }
 
@@ -371,7 +371,7 @@ func (in *bidIntake) drain() {
 			return
 		}
 		in.mu.Unlock()
-		if in.storageErr == nil {
+		if in.intakeErr == nil {
 			in.commit(group)
 		}
 		in.mu.Lock()
@@ -379,7 +379,7 @@ func (in *bidIntake) drain() {
 			in.next++
 			delete(in.ready, in.next)
 			if e.err == nil {
-				e.err = in.storageErr
+				e.err = in.intakeErr
 			}
 			close(e.done)
 		}
@@ -391,6 +391,12 @@ func (in *bidIntake) commit(group []*pendingBid) {
 	receipts := make([]storage.BidReceipt, 0, len(group))
 	for _, event := range group {
 		if event.err != nil {
+			// A timely frame with an unresolved route cannot be discarded
+			// like a bad signature. The journal prefix cannot decide this Open.
+			if errors.Is(event.err, protocol.ErrPublicKeyUnavailable) && event.receipt.At >= in.o.OpenTime && event.receipt.At <= in.o.BidDeadline {
+				in.intakeErr = event.err
+				return
+			}
 			continue
 		}
 		at, e := event.receipt.At, event.receipt.Bid
@@ -422,11 +428,11 @@ func (in *bidIntake) commit(group []*pendingBid) {
 		return
 	}
 	started := time.Now()
-	in.storageErr = in.s.RecordBids(in.o, uint64(len(in.entries)), receipts)
+	in.intakeErr = in.s.RecordBids(in.o, uint64(len(in.entries)), receipts)
 	if in.metrics != nil {
-		in.metrics.AuctionStage.WithLabelValues("bid_persist", telemetry.Result(in.storageErr)).Observe(time.Since(started).Seconds())
+		in.metrics.AuctionStage.WithLabelValues("bid_persist", telemetry.Result(in.intakeErr)).Observe(time.Since(started).Seconds())
 	}
-	if in.storageErr == nil {
+	if in.intakeErr == nil {
 		for _, r := range receipts {
 			in.entries = append(in.entries, r.Bid)
 		}

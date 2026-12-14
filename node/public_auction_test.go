@@ -273,12 +273,12 @@ func TestPublicAuctionConflict(t *testing.T) {
 			defer func() { _ = n.Close() }()
 			draft := *r
 			draft.Signature = nil
-			materials, err := protocol.MarshalSSZ(&draft)
+			materials, err := protocol.MarshalSSZ(&rolesigner.SelectionMaterials{Record: draft})
 			if err != nil {
 				t.Fatal(err)
 			}
 			clock := testClock(r.Selection.SignedTime)
-			if _, err = validator.SignSelection(t.Context(), &r.Open, &r.Selection, materials, &clock); err != nil {
+			if _, _, err = validator.SignSelection(t.Context(), &r.Open, &r.Selection, materials, &clock); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := validator.SignNotice(t.Context(), &first.Recovery.Notice.Notice); err != nil {

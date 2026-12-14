@@ -117,14 +117,15 @@ func TestDirectReceiptRestart(t *testing.T) {
 					t.Fatal("expected three durable bids", err)
 				}
 				slot := storage.NewSigningSlot(protocol.SelectionSigning, 1)
-				_, materials, err := slot.ReadIntent(db)
+				body, materials, err := slot.ReadIntent(db)
 				if err != nil {
 					t.Fatal(err)
 				}
-				savedSelection, err = protocol.DecodeRecord(materials)
+				selected, err := rolesigner.DecodeSelectionMaterials(body, materials)
 				if err != nil {
 					t.Fatal(err)
 				}
+				savedSelection = &selected.Record
 				savedSignature, err = slot.ReadSignature(db)
 				if err != nil || savedSignature == nil {
 					t.Fatal("missing Selection signature", err)
@@ -383,6 +384,7 @@ type handoffCircuit struct {
 	updates           consensus.BidReceiver
 	complete, removed chan struct{}
 	update, expire    bool
+	routeFailure      error
 	bidErr            error
 }
 
@@ -432,6 +434,23 @@ func (d *handoffCircuit) Bid(ctx context.Context, o protocol.Open, sig protocol.
 		if at != o.BidDeadline {
 			return protocol.SignedBid{}, errors.New("lost receipt time")
 		}
+		if d.routeFailure != nil {
+			a := d.n.RouteAuthority()
+			route, err := a.Sign(ctx, d.s, protocol.SequencerRoute(0), []byte("higher"), at)
+			if err != nil {
+				return protocol.SignedBid{}, err
+			}
+			get := a.PublicKey
+			a.PublicKey = func(protocol.KeyRecord) ([]byte, error) {
+				a.PublicKey = get
+				return nil, d.routeFailure
+			}
+			err = a.VerifyRoute(route, []byte("higher"), at)
+			if retry := a.VerifyRoute(route, []byte("higher"), at); retry != nil {
+				return protocol.SignedBid{}, retry
+			}
+			return protocol.SignedBid{}, err
+		}
 		if d.expire {
 			d.testClock = testClock(o.SelectionDeadline + 1)
 		}
@@ -444,12 +463,14 @@ func TestBidHandoffSelection(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		update, expire bool
+		routeFailure   error
 	}{
-		{"first response", false, false}, {"update", true, false}, {"selection expired", true, true},
+		{name: "first response"}, {name: "update", update: true}, {name: "selection expired", update: true, expire: true},
+		{name: "route read failed once", update: true, routeFailure: errors.New("temporary route key read failure")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newRequestNodes(t, img)
-			d := &handoffCircuit{interruptDirect: &interruptDirect{n: f.n, s: f.seq}, testClock: f.clock, complete: make(chan struct{}), removed: make(chan struct{}), update: tc.update, expire: tc.expire}
+			d := &handoffCircuit{interruptDirect: &interruptDirect{n: f.n, s: f.seq}, testClock: f.clock, complete: make(chan struct{}), removed: make(chan struct{}), update: tc.update, expire: tc.expire, routeFailure: tc.routeFailure}
 			signed := 0
 			f.val.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
 				if p == protocol.SelectionSigning && stage == "signed" {
@@ -457,6 +478,19 @@ func TestBidHandoffSelection(t *testing.T) {
 				}
 			}
 			raw, err := f.n.ProduceAuction(t.Context(), d, f.val, []consensus.Offer{{Direct: d}})
+			if tc.routeFailure != nil {
+				if !errors.Is(d.bidErr, tc.routeFailure) || !errors.Is(err, tc.routeFailure) || !errors.Is(err, rolesigner.ErrAttemptClosed) || signed != 0 || len(raw) != 0 || d.used {
+					t.Fatal("selected from an incomplete intake", signed, d.bidErr, err)
+				}
+				height := f.n.Head().H + 1
+				if attempt, err := f.val.ActiveAttempt(height, protocol.FirstAttempt); err != nil || attempt != 2 {
+					t.Fatal("attempt", attempt, err)
+				}
+				if body, _, err := f.val.Intent(height, protocol.SelectionSigning); err != nil || body != nil {
+					t.Fatal("reserved stale selection", err)
+				}
+				return
+			}
 			if d.bidErr != nil {
 				t.Fatal(d.bidErr)
 			}

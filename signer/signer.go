@@ -101,8 +101,35 @@ func (s *Signer) SignBid(ctx context.Context, o *protocol.Open, b *protocol.Bid,
 	return sig, err
 }
 
-func (s *Signer) SignSelection(ctx context.Context, o *protocol.Open, selected *protocol.Selection, materials []byte, clock Clock) (protocol.NativeSignature, error) {
-	sig, _, err := seal(ctx, s, o.Instance, o.ProtocolProfile, o.Parent.BlockID, o.Height, protocol.SelectionSigning, selected, materials, &deadline{clock, o.SelectionDeadline}, func(_ storage.SigningSlot, _ []byte) ([]byte, error) {
+// SelectionMaterials retains local tie observations outside the signed Selection.
+type SelectionMaterials struct {
+	Record    protocol.Record
+	ScoreTie  bool
+	AmountTie bool
+}
+
+// DecodeSelectionMaterials binds the private journal record to the signing preimage.
+func DecodeSelectionMaterials(body, raw []byte) (*SelectionMaterials, error) {
+	if len(raw) > protocol.MaxRecordBytes {
+		return nil, errors.New("oversized Selection materials")
+	}
+	var m SelectionMaterials
+	if err := protocol.UnmarshalSSZ(&m, raw); err != nil {
+		return nil, err
+	}
+	exact, err := protocol.MarshalSSZ(&m)
+	if err != nil || !bytes.Equal(raw, exact) {
+		return nil, errors.New("noncanonical Selection materials")
+	}
+	preimage, err := protocol.MarshalSSZ(&m.Record.Selection)
+	if err != nil || !bytes.Equal(body, preimage) {
+		return nil, storage.ErrConflictingSigningIntent
+	}
+	return &m, nil
+}
+
+func (s *Signer) SignSelection(ctx context.Context, o *protocol.Open, selected *protocol.Selection, materials []byte, clock Clock) (protocol.NativeSignature, bool, error) {
+	return seal(ctx, s, o.Instance, o.ProtocolProfile, o.Parent.BlockID, o.Height, protocol.SelectionSigning, selected, materials, &deadline{clock, o.SelectionDeadline}, func(_ storage.SigningSlot, _ []byte) ([]byte, error) {
 		active, err := storage.ActiveAttempt(s.db, o.Height, protocol.FirstAttempt)
 		if err != nil {
 			return nil, err
@@ -112,7 +139,6 @@ func (s *Signer) SignSelection(ctx context.Context, o *protocol.Open, selected *
 		}
 		return materials, nil
 	})
-	return sig, err
 }
 
 // ResultMaterials are private journal data used to resume the exact Result request.
@@ -200,7 +226,10 @@ func seal[T protocol.Open | protocol.Bid | protocol.Selection | protocol.ResultH
 		return sig, false, err
 	}
 	if stored != nil {
-		return *stored, false, policy.VerifyDigest(d, *stored, s.publicKey)
+		if err := policy.VerifyDigest(d, *stored, s.publicKey); err != nil {
+			return nil, false, errors.Join(storage.ErrInvalidStoredSignature, err)
+		}
+		return *stored, false, nil
 	}
 	signed, err := s.signConsensusDigest(ctx, policy, d, slot, requestID, cutoff, h, p, fresh)
 	if err != nil {

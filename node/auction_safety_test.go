@@ -515,7 +515,7 @@ func TestUnsignedSelectionCutoff(t *testing.T) {
 
 func TestIncompleteBidJournalRecovery(t *testing.T) {
 	img := testgenesis.Approved(t)
-	for _, mode := range []string{"tail", "corrupt SSZ", "missing metadata", "signed", "ineligible", "orphan signature"} {
+	for _, mode := range []string{"tail", "corrupt SSZ", "missing metadata", "signed", "ineligible", "orphan signature", "winner signature", "selection signature", "intent conflict"} {
 		t.Run(mode, func(t *testing.T) {
 			n := installed(t, t.TempDir(), img)
 			dir := t.TempDir()
@@ -527,7 +527,8 @@ func TestIncompleteBidJournalRecovery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if mode == "signed" || mode == "orphan signature" {
+			brokenDuty := mode == "orphan signature" || mode == "winner signature" || mode == "selection signature" || mode == "intent conflict"
+			if mode == "signed" || brokenDuty {
 				const stop = "saved selection"
 				v.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
 					if p == protocol.SelectionSigning && stage == "signature" {
@@ -563,7 +564,7 @@ func TestIncompleteBidJournalRecovery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if mode != "ineligible" {
+			if mode != "ineligible" && !brokenDuty {
 				prefix := "bids/"
 				if mode == "missing metadata" {
 					prefix = "bid-journal/"
@@ -586,11 +587,45 @@ func TestIncompleteBidJournalRecovery(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if mode == "orphan signature" {
-				key := binary.BigEndian.AppendUint64([]byte{byte(protocol.SelectionSigning)}, o.Height)
-				if err := db.Delete(append(key, 0)); err != nil {
-					t.Fatal(err)
+			key := binary.BigEndian.AppendUint64([]byte{byte(protocol.SelectionSigning)}, o.Height)
+			intentKey := append(key, 0)
+			slot := storage.NewSigningSlot(protocol.SelectionSigning, o.Height)
+			switch mode {
+			case "orphan signature":
+				err = db.Delete(intentKey)
+			case "selection signature":
+				sig, readErr := slot.ReadSignature(db)
+				if readErr != nil || sig == nil {
+					t.Fatal("missing signature", readErr)
 				}
+				(*sig)[0] ^= 1
+				err = slot.StoreSignature(db, *sig)
+			case "winner signature", "intent conflict":
+				raw, readErr := db.Get(intentKey)
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				body, materials, readErr := slot.ReadIntent(db)
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				saved, readErr := rolesigner.DecodeSelectionMaterials(body, materials)
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				if mode == "winner signature" {
+					saved.Record.Winner.Signature[0] ^= 1
+				} else {
+					saved.Record.Selection.WinningBid[0] ^= 1
+				}
+				changed, encodeErr := protocol.MarshalSSZ(saved)
+				if encodeErr != nil {
+					t.Fatal(encodeErr)
+				}
+				err = db.Put(intentKey, append(raw[:len(raw)-len(materials)], changed...))
+			}
+			if err != nil {
+				t.Fatal(err)
 			}
 			if err = db.Close(); err != nil {
 				t.Fatal(err)
@@ -606,9 +641,9 @@ func TestIncompleteBidJournalRecovery(t *testing.T) {
 			if readErr != nil {
 				t.Fatal(readErr)
 			}
-			if mode == "orphan signature" {
+			if brokenDuty {
 				if !errors.Is(err, consensus.ErrSelectionRecovery) || !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || attempt != 1 || len(raw) != 0 || n.Head() != o.Parent {
-					t.Fatal("orphaned signature", attempt, err)
+					t.Fatal("unrecoverable duty", attempt, err)
 				}
 				return
 			}
