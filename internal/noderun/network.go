@@ -386,7 +386,7 @@ func (s *service) sendBidUpdates(ctx context.Context, validator peer.ID, open pr
 			return
 		}
 		s.mu.Lock()
-		bid, err := s.node.RaisePoolBid(ctx, wallClock{}, s.signer, open, prior, amount)
+		bid, err := s.node.RaisePoolBid(ctx, wallClock{}, s.signer, open, prior, amount, s.prices)
 		s.mu.Unlock()
 		if err == nil {
 			err = s.host.SendBidUpdate(ctx, s.gateways, validator, *route, bid)

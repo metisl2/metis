@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
 	"github.com/metisl2/metis/storage"
@@ -196,7 +198,7 @@ func (n *Node) BuildPoolBid(ctx context.Context, clock consensus.Clock, s *roles
 
 // RaisePoolBid explicitly reprices the prior signed candidate using the
 // same transaction and reveal bytes. Duplicate Open delivery uses BuildPoolBid.
-func (n *Node) RaisePoolBid(ctx context.Context, clock consensus.Clock, s *rolesigner.Signer, o protocol.SignedOpen, prior protocol.SignedBid, amount uint64) (protocol.SignedBid, error) {
+func (n *Node) RaisePoolBid(ctx context.Context, clock consensus.Clock, s *rolesigner.Signer, o protocol.SignedOpen, prior protocol.SignedBid, amount uint64, prices consensus.PoolBidPrices) (protocol.SignedBid, error) {
 	var zero protocol.SignedBid
 	if err := n.VerifyOpenEnvelope(&o); err != nil {
 		return zero, err
@@ -214,6 +216,15 @@ func (n *Node) RaisePoolBid(ctx context.Context, clock consensus.Clock, s *roles
 	}
 	if amount <= prior.Bid.Amount {
 		return zero, errors.New("bid update must increase amount")
+	}
+	if prices.Mode != "fixed" {
+		return zero, errors.New("bid updates require fixed pricing")
+	}
+	index := prior.Bid.SequencerIndex
+	limit := prices.BidLimitGwei(n.native, index)
+	if amount > limit {
+		telemetry.Log(ctx, slog.LevelInfo, "bid update exceeds local limit", "height", o.Open.Height, "attempt", o.Open.Attempt, "bid_balance_gwei", n.native.Members[index].BidBalanceGwei, "bid_reserve_gwei", prices.BidReserveGwei, "bid_limit_gwei", limit, "requested_gwei", amount, "bid_gwei", prior.Bid.Amount)
+		return zero, errors.New("bid update exceeds local limit")
 	}
 	for quote, err := range s.BidIntentQuotes(o.Open.Height, o.Open.Attempt) {
 		if err != nil {
@@ -241,9 +252,10 @@ func (n *Node) RaisePoolBid(ctx context.Context, clock consensus.Clock, s *roles
 	}
 	input.BidGwei = amount
 	r := protocol.AuctionRecord{Open: o.Open, OpenSignature: o.Signature}
-	if err = a.SignBid(ctx, clock, s, &r, prior.Bid.SequencerIndex, input, delivery.KeyRevealWitnesses...); err != nil {
+	if err = a.SignBid(ctx, clock, s, &r, index, input, delivery.KeyRevealWitnesses...); err != nil {
 		return zero, err
 	}
+	telemetry.Log(ctx, slog.LevelInfo, "signed bid update", "height", o.Open.Height, "attempt", o.Open.Attempt, "bid_balance_gwei", n.native.Members[index].BidBalanceGwei, "bid_reserve_gwei", prices.BidReserveGwei, "bid_limit_gwei", limit, "bid_gwei", r.Winner.Bid.Amount)
 	return r.Winner, nil
 }
 

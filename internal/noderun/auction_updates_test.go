@@ -401,7 +401,7 @@ func TestRelayAuction(t *testing.T) {
 				}
 			}
 			if tc.saturate {
-				checkSaturatedAuction(t, v, observed, raw, err, dir, started, signed)
+				checkSaturatedAuction(t, metrics, v, observed, raw, err, dir, started, signed)
 				return
 			}
 			if err != nil {
@@ -454,27 +454,7 @@ func TestRelayAuction(t *testing.T) {
 			if err != nil || n.Head() != replica.Head() || before.Members[winner.index].BidBalanceGwei-after.Members[winner.index].BidBalanceGwei != 12 || before.Custody.BidBalanceGwei-after.Custody.BidBalanceGwei != 12 {
 				t.Fatal("unexpected settlement", err)
 			}
-			work := func(stage string) int { return int(testutil.ToFloat64(metrics.BidWork.WithLabelValues(stage))) }
-			if work("frozen") != tc.count || work("comparisons") != tc.count-1 || work("admitted") != len(bids) {
-				t.Fatal("wrong freeze counts", work("frozen"), work("comparisons"), work("admitted"))
-			}
-			families, err := metrics.Registry.Gather()
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, family := range families {
-				if family.GetName() != "metis_auction_stage_duration_seconds" {
-					continue
-				}
-				for _, metric := range family.GetMetric() {
-					for _, label := range metric.GetLabel() {
-						if label.GetName() == "stage" && (label.GetValue() == "bid_verify" || label.GetValue() == "freeze") {
-							t.Logf("%s %s", label.GetValue(), time.Duration(metric.GetHistogram().GetSampleSum()*float64(time.Second)))
-						}
-					}
-				}
-			}
-			t.Logf("peak handoffs %d workers %d comparisons %d", work("handoffs_peak"), work("workers"), work("comparisons"))
+			checkAuctionWork(t, metrics, tc.count, len(bids))
 			size, err := storage.DatabaseFileBytes(dir)
 			if err != nil {
 				t.Fatal(err)
@@ -487,12 +467,13 @@ func TestRelayAuction(t *testing.T) {
 // Offer every member the full sequence of 256 amounts under real time. Only
 // completed raises enter the journal. Record actual throughput separately from
 // the all-slots test, which uses a controlled clock.
-func checkSaturatedAuction(t *testing.T, v *rolesigner.Signer, o protocol.Open, raw []byte, result error, dir string, started, signed time.Time) {
+func checkSaturatedAuction(t *testing.T, metrics *telemetry.Node, v *rolesigner.Signer, o protocol.Open, raw []byte, result error, dir string, started, signed time.Time) {
 	t.Helper()
 	bids, err := v.BidReceipts(o)
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkAuctionWork(t, metrics, protocol.MaxSequencers, len(bids))
 	highest := make(map[uint64]uint64)
 	var best uint64
 	for _, entry := range bids {
@@ -526,8 +507,33 @@ func checkSaturatedAuction(t *testing.T, v *rolesigner.Signer, o protocol.Open, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if record.Open != o || record.Header.Kind != uint8(protocol.Normal) || record.Winner.Bid.Amount != best || record.Selection.SignedTime > o.SelectionDeadline || signed.IsZero() {
+	if record.Open != o || record.Header.Kind != uint8(protocol.Normal) || record.Winner.Bid.Amount != best || highest[record.Winner.Bid.SequencerIndex] != best || record.Selection.SignedTime > o.SelectionDeadline || signed.IsZero() {
 		t.Fatal("wrong live saturation outcome")
 	}
-	t.Logf("selection signed %s", signed.Sub(started))
+	t.Logf("selection signed %s, winner %d", signed.Sub(started), record.Winner.Bid.SequencerIndex)
+}
+
+func checkAuctionWork(t *testing.T, metrics *telemetry.Node, count, admitted int) {
+	t.Helper()
+	work := func(stage string) int { return int(testutil.ToFloat64(metrics.BidWork.WithLabelValues(stage))) }
+	if work("frozen") != count || work("comparisons") != count-1 || work("admitted") != admitted {
+		t.Fatal("wrong freeze counts", work("frozen"), work("comparisons"), work("admitted"))
+	}
+	families, err := metrics.Registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, family := range families {
+		if family.GetName() != "metis_auction_stage_duration_seconds" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if label.GetName() == "stage" && (label.GetValue() == "bid_verify" || label.GetValue() == "freeze") {
+					t.Logf("%s %s", label.GetValue(), time.Duration(metric.GetHistogram().GetSampleSum()*float64(time.Second)))
+				}
+			}
+		}
+	}
+	t.Logf("peak handoffs %d workers %d comparisons %d", work("handoffs_peak"), work("workers"), work("comparisons"))
 }

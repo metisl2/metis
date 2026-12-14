@@ -2922,3 +2922,86 @@ func TestExecutionGovernance(t *testing.T) {
 	}
 	f.recordKeyRevealAuthRoots()
 }
+
+func TestBidReserveRaiseAndResume(t *testing.T) {
+	m, err := genesis.ReadManifest("../spec/genesis/manifest.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.LiquidGwei += m.Sequencers[0].BidBalanceGwei - 100
+	m.Sequencers[0].BidBalanceGwei = 100
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "manifest.json")
+	if err = os.WriteFile(file, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	img := testgenesis.FreshPackage(t, file)
+	f := newRequestNodes(t, img)
+	wantBond := f.n.native.Members[0].Bond
+	wantBond.BidBalanceGwei = 30
+	dir := t.TempDir()
+	seq := sequencerSigner(t, dir, 2)
+	defer func() { _ = seq.Close() }()
+	pool, err := txpool.New(f.n.InstalledView, new(uint64(0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pool.Close() }()
+	o, sig, err := f.n.auction().SignOpen(t.Context(), &f.clock, f.val, protocol.FirstAttempt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prices := consensus.PoolBidPrices{Mode: "fixed", MaxBidGwei: 200, BidReserveGwei: 30, Fixed: consensus.FixedBidPrices{EmptyGwei: 10, FundedGwei: 10}}
+	bid, err := f.n.BuildPoolBid(t.Context(), &f.clock, seq, pool, o, sig, 0, prices)
+	if err != nil || bid.Bid.Amount != 10 {
+		t.Fatal("initial", bid.Bid.Amount, err)
+	}
+	open := protocol.SignedOpen{Open: o, Signature: sig}
+	for _, price := range []uint64{50, 70} {
+		bid, err = f.n.RaisePoolBid(t.Context(), &f.clock, seq, open, bid, price, prices)
+		if err != nil || bid.Bid.Amount != price {
+			t.Fatal("raise", price, err)
+		}
+	}
+	seq.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
+		if p == protocol.BidSigning {
+			t.Fatal("over-limit bid reached signer", stage)
+		}
+	}
+	if _, err := f.n.RaisePoolBid(t.Context(), &f.clock, seq, open, bid, 90, prices); err == nil || err.Error() != "bid update exceeds local limit" {
+		t.Fatal("over-limit raise", err)
+	}
+	if intent, _, err := seq.Intent(o.Height, protocol.BidSigning, o.Attempt, 90); err != nil || intent != nil {
+		t.Fatal("unexpected intent", err)
+	}
+	_, original, err := seq.Intent(o.Height, protocol.BidSigning, o.Attempt, 70)
+	if err != nil || len(original) == 0 {
+		t.Fatal(err)
+	}
+	if err := seq.Close(); err != nil {
+		t.Fatal(err)
+	}
+	seq = sequencerSigner(t, dir, 2)
+	prices.BidReserveGwei = 80
+	resumed, err := f.n.BuildPoolBid(t.Context(), &f.clock, seq, nil, o, sig, 0, prices)
+	if err != nil || !reflect.DeepEqual(resumed, bid) {
+		t.Fatal("lost signed quote", err)
+	}
+	_, saved, err := seq.Intent(o.Height, protocol.BidSigning, o.Attempt, 70)
+	if err != nil || !bytes.Equal(saved, original) {
+		t.Fatal("lost delivery", err)
+	}
+	f.block(consensus.Offer{Signer: seq, Input: protocol.Input{BidGwei: 70}})
+	if got := f.replica.native.Members[0]; got.Bond != wantBond || f.el().GetBalance(fixtureAddress(f.val)).CmpUint64(70*params.GWei) != 0 {
+		t.Fatal("incorrect raised settlement", got.Bond, f.el().GetBalance(fixtureAddress(f.val)))
+	}
+	// A different operator policy may authorize 90 on the same parent.
+	other := newRequestNodes(t, img)
+	other.block(consensus.Offer{Signer: other.seq, Input: protocol.Input{BidGwei: 90}})
+	if other.replica.native.Members[0].BidBalanceGwei != 10 {
+		t.Fatal("local reserve changed replay")
+	}
+}

@@ -23,12 +23,13 @@ type FixedBidPrices struct {
 }
 
 type PoolBidPrices struct {
-	Mode          string         `json:"mode"`
-	BaseBidGwei   uint64         `json:"base_bid_gwei"`
-	ShareBPS      uint64         `json:"share_bps"`
-	MinProfitGwei uint64         `json:"min_profit_gwei"`
-	MaxBidGwei    uint64         `json:"max_bid_gwei"`
-	Fixed         FixedBidPrices `json:"fixed"`
+	Mode           string         `json:"mode"`
+	BaseBidGwei    uint64         `json:"base_bid_gwei"`
+	ShareBPS       uint64         `json:"share_bps"`
+	MinProfitGwei  uint64         `json:"min_profit_gwei"`
+	BidReserveGwei uint64         `json:"bid_reserve_gwei"`
+	MaxBidGwei     uint64         `json:"max_bid_gwei"`
+	Fixed          FixedBidPrices `json:"fixed"`
 }
 
 func DefaultPoolBidPrices() PoolBidPrices {
@@ -55,6 +56,16 @@ func (p PoolBidPrices) Validate() error {
 	return nil
 }
 
+// BidLimitGwei applies local policy only to new quotes against this parent.
+func (p PoolBidPrices) BidLimitGwei(parent *state.BidState, index uint64) uint64 {
+	balance := parent.Members[index].BidBalanceGwei
+	limit := min(balance-min(balance, p.BidReserveGwei), parent.MaxBid)
+	if p.MaxBidGwei != 0 {
+		limit = min(limit, p.MaxBidGwei)
+	}
+	return limit
+}
+
 // quote runs once after the last user receipt, before the native award and Hub consumption.
 func (p PoolBidPrices) quote(ctx context.Context, parent *state.BidState, index uint64, baseFee *big.Int, txs types.Transactions, receipts types.Receipts) (uint64, error) {
 	if err := p.Validate(); err != nil {
@@ -79,10 +90,7 @@ func (p PoolBidPrices) quote(ctx context.Context, parent *state.BidState, index 
 		return 0, err
 	}
 	remaining := parent.Members[index].BidBalanceGwei
-	capGwei := min(remaining, parent.MaxBid)
-	if p.MaxBidGwei != 0 {
-		capGwei = min(capGwei, p.MaxBidGwei)
-	}
+	capGwei := p.BidLimitGwei(parent, index)
 	reward := parent.FixedReward
 	if parent.Custody.RewardPoolGwei < reward {
 		reward = 0
@@ -100,6 +108,8 @@ func (p PoolBidPrices) quote(ctx context.Context, parent *state.BidState, index 
 		switch {
 		case remaining == 0:
 			zeroReason = "bid_balance"
+		case remaining <= p.BidReserveGwei:
+			zeroReason = "bid_reserve"
 		case parent.MaxBid == 0:
 			zeroReason = "protocol_cap"
 		case p.Mode == "fixed":
@@ -114,7 +124,7 @@ func (p PoolBidPrices) quote(ctx context.Context, parent *state.BidState, index 
 	if remaining == amount {
 		level = slog.LevelWarn
 	}
-	telemetry.Log(ctx, level, "sequencer quote", "mode", p.Mode, "tips_wei", tips.String(), "reward_gwei", reward, "bid_balance_gwei", remaining, "max_bid_gwei", parent.MaxBid, "local_cap_gwei", p.MaxBidGwei, "bid_gwei", amount, "remaining_gwei", remaining-amount, "zero_reason", zeroReason, "balance_limit", amount == remaining, "protocol_limit", amount == parent.MaxBid, "local_limit", p.MaxBidGwei != 0 && amount == p.MaxBidGwei)
+	telemetry.Log(ctx, level, "sequencer quote", "mode", p.Mode, "tips_wei", tips.String(), "reward_gwei", reward, "bid_balance_gwei", remaining, "bid_reserve_gwei", p.BidReserveGwei, "bid_limit_gwei", capGwei, "max_bid_gwei", parent.MaxBid, "local_cap_gwei", p.MaxBidGwei, "bid_gwei", amount, "remaining_gwei", remaining-amount, "zero_reason", zeroReason, "balance_limit", amount == remaining, "protocol_limit", amount == parent.MaxBid, "local_limit", p.MaxBidGwei != 0 && amount == p.MaxBidGwei)
 	return amount, nil
 }
 

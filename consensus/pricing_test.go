@@ -2,6 +2,7 @@ package consensus
 
 import (
 	"encoding/json"
+	"math"
 	"math/big"
 	"reflect"
 	"testing"
@@ -63,6 +64,10 @@ func TestReceiptPricing(t *testing.T) {
 		if err != nil || got != tc.want {
 			t.Fatalf("%+v: %d %v", tc, got, err)
 		}
+		p.BidReserveGwei = 970
+		if got, err := p.quote(t.Context(), parent, 1, big.NewInt(100), txs, receipts); err != nil || got != min(tc.want, 30) {
+			t.Fatal("reserved quote", got, err)
+		}
 		receipts[0], receipts[1] = receipts[1], receipts[0]
 		if _, err = p.quote(t.Context(), parent, 1, big.NewInt(100), txs, receipts); err == nil {
 			t.Fatal("reordered receipts")
@@ -113,12 +118,35 @@ func TestInterleavedAccountSuffix(t *testing.T) {
 
 func TestBidConfig(t *testing.T) {
 	var cfg PoolBidPrices
-	if err := json.Unmarshal([]byte(`{"fixed":{"funded_gwei":0}}`), &cfg); err != nil || cfg.Mode != "adaptive" || cfg.ShareBPS != 7000 || cfg.Fixed.FundedGwei != 0 {
+	if err := json.Unmarshal([]byte(`{"fixed":{"funded_gwei":0}}`), &cfg); err != nil || cfg.Mode != "adaptive" || cfg.ShareBPS != 7000 || cfg.Fixed.FundedGwei != 0 || cfg.BidReserveGwei != 0 {
 		t.Fatal(cfg, err)
 	}
-	for _, raw := range []string{`{"mode":"other"}`, `{"share_bps":10001}`, `{"base_bid_gwei":-1}`, `{"fixed":{"funded":1}}`} {
+	for _, reserve := range []uint64{0, 30, math.MaxUint64} {
+		raw, err := json.Marshal(map[string]uint64{"bid_reserve_gwei": reserve})
+		if err != nil || json.Unmarshal(raw, &cfg) != nil || cfg.BidReserveGwei != reserve {
+			t.Fatal(reserve, err)
+		}
+	}
+	for _, raw := range []string{`{"bid_reserve_gwei":-1}`, `{"bid_reserve_gwei":18446744073709551616}`, `{"bond_reserve_gwei":0}`, `{"mode":"other"}`, `{"share_bps":10001}`, `{"base_bid_gwei":-1}`, `{"fixed":{"funded":1}}`} {
 		if json.Unmarshal([]byte(raw), &cfg) == nil {
 			t.Fatal(raw)
+		}
+	}
+}
+
+func TestBidReservePricing(t *testing.T) {
+	for _, tc := range []struct{ balance, reserve, maximum, local, want uint64 }{
+		{100, 0, 200, 0, 100}, {100, 30, 200, 0, 70}, {100, 30, 60, 50, 50}, {100, 30, 60, 0, 60},
+		{100, 100, 200, 0, 0}, {100, 101, 200, 0, 0}, {0, 30, 200, 0, 0}, {math.MaxUint64, math.MaxUint64 - 1, 200, 0, 1},
+	} {
+		parent := &state.BidState{Members: map[uint64]state.Member{0: {Permission: true, ActiveGwei: 1000, BidBalanceGwei: tc.balance}}, MinBond: 1000, MaxBid: tc.maximum, FixedReward: 200}
+		parent.Custody.RewardPoolGwei = 200
+		for _, mode := range []string{"fixed", "adaptive"} {
+			p := PoolBidPrices{Mode: mode, Fixed: FixedBidPrices{EmptyGwei: 200}, BaseBidGwei: 200, BidReserveGwei: tc.reserve, MaxBidGwei: tc.local}
+			got, err := p.quote(t.Context(), parent, 0, nil, nil, nil)
+			if err != nil || got != tc.want {
+				t.Fatalf("%s %+v: got %d, %v", mode, tc, got, err)
+			}
 		}
 	}
 }
