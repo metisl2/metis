@@ -102,17 +102,27 @@ func ReadManifest(manifest string) (Manifest, error) {
 	decoder := json.NewDecoder(bytes.NewReader(input))
 	decoder.DisallowUnknownFields()
 	if err = decoder.Decode(&m); err != nil {
+		if invalid, ok := errors.AsType[*json.UnmarshalTypeError](err); ok && invalid.Field == "Economics" {
+			return Manifest{}, fmt.Errorf("invalid Economics.SlashGwei container: %w", err)
+		}
 		return Manifest{}, err
 	}
 	if decoder.Decode(new(json.RawMessage)) != io.EOF {
 		return Manifest{}, errors.New("trailing manifest data")
 	}
 	var required struct {
+		Economics       *struct{ SlashGwei *uint64 }
 		MaxBondBoostBPS *uint64
 		Sequencers      []struct{ BidBalanceGwei *uint64 }
 		Migration       *struct{ Principals []struct{ Entity *uint64 } }
 	}
-	if err = json.Unmarshal(input, &required); err != nil || required.MaxBondBoostBPS == nil {
+	if err = json.Unmarshal(input, &required); err != nil {
+		return Manifest{}, err
+	}
+	if required.Economics == nil || required.Economics.SlashGwei == nil {
+		return Manifest{}, errors.New("missing Economics.SlashGwei")
+	}
+	if required.MaxBondBoostBPS == nil {
 		return Manifest{}, errors.New("missing auction boost")
 	}
 	for _, row := range required.Sequencers {

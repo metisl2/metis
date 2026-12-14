@@ -69,6 +69,7 @@
   ],
   "auction": {
     "group2": ["minBondGwei","maxBidGwei","slashGwei","maxBondGwei","maxBondBoostBPS"],
+    "requiredGenesisFields": ["MinBondGwei","MaxBidGwei","Economics.SlashGwei","MaxBondGwei","MaxBondBoostBPS"],
     "maxBondBoostBPSLimit": 2000,
     "maxRegisteredSequencers": 64,
     "maxProposalChecksPerMember": 256,

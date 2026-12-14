@@ -425,3 +425,95 @@ func TestGenesisAuctionBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestManifestSlashPresence(t *testing.T) {
+	for _, source := range []string{manifestPath, "../spec/testvectors/migration/network/manifest.json"} {
+		t.Run(filepath.Base(filepath.Dir(source)), func(t *testing.T) {
+			original, err := os.ReadFile(source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			base, err := ReadManifest(source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			file := filepath.Join(dir, "manifest.json")
+			const slashField = "Economics.SlashGwei"
+			const invalidBounds = "invalid genesis auction parameters"
+			for _, tc := range []struct{ name, field, value, wantErr string }{
+				{"no economics", "Economics", "", slashField},
+				{"null economics", "Economics", "null", slashField},
+				{"invalid economics", "Economics", "[]", slashField},
+				{"missing", "SlashGwei", "", slashField},
+				{"null", "SlashGwei", "null", slashField},
+				{"negative", "SlashGwei", "-1", slashField},
+				{"string", "SlashGwei", `"1"`, slashField},
+				{"fraction", "SlashGwei", "1.25", slashField},
+				{"overflow", "SlashGwei", "18446744073709551616", slashField},
+				{"zero", "SlashGwei", "0", ""},
+				{"minimum", "SlashGwei", strconv.FormatUint(base.MinBondGwei, 10), ""},
+				{"above minimum", "SlashGwei", strconv.FormatUint(base.MinBondGwei+1, 10), invalidBounds},
+				{"missing minimum", "MinBondGwei", "", invalidBounds},
+				{"missing maximum", "MaxBidGwei", "", invalidBounds},
+				{"missing cap", "MaxBondGwei", "", invalidBounds},
+				{"missing boost", "MaxBondBoostBPS", "", "missing auction boost"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					var manifest, econ map[string]json.RawMessage
+					if err := json.Unmarshal(original, &manifest); err != nil {
+						t.Fatal(err)
+					}
+					target := manifest
+					if tc.field == "SlashGwei" {
+						if err := json.Unmarshal(manifest["Economics"], &econ); err != nil {
+							t.Fatal(err)
+						}
+						target = econ
+					}
+					if tc.value == "" {
+						delete(target, tc.field)
+					} else {
+						target[tc.field] = json.RawMessage(tc.value)
+					}
+					if econ != nil {
+						raw, err := json.Marshal(econ)
+						if err != nil {
+							t.Fatal(err)
+						}
+						manifest["Economics"] = raw
+					}
+					raw, err := json.Marshal(manifest)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err = os.WriteFile(file, raw, 0600); err != nil {
+						t.Fatal(err)
+					}
+					m, err := ReadManifest(file)
+					if tc.wantErr != "" && tc.wantErr != invalidBounds {
+						if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+							t.Fatalf("want %s, got %v", tc.wantErr, err)
+						}
+						for _, build := range []func(string, string) (*Image, error){BuildNetwork, BuildInstalled} {
+							if _, err := build(dir, ""); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+								t.Fatal("build or restart", err)
+							}
+						}
+						return
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					if tc.field == "SlashGwei" && strconv.FormatUint(m.Economics.SlashGwei, 10) != tc.value {
+						t.Fatal("changed slash")
+					}
+					_, err = m.validateNativeGenesis()
+					if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || err.Error() != tc.wantErr) {
+						t.Fatal("auction bounds", err)
+					}
+				})
+			}
+		})
+	}
+}

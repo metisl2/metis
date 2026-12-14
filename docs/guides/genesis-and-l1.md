@@ -2,7 +2,7 @@
 
 The Genesis manifest requires `Economics.KeyRevealTimeout` in consensus heights and `KeyRevealDAFeeWei` as a hexadecimal Wei quantity. The development manifest uses 256 heights and `0x77000` Wei. Set the deployment price explicitly, including `"0x0"` if no DA fee is needed.
 
-Assign Sequencers permanent indices from zero in manifest order. The Validator has no member index. Set `BidBalanceGwei` for every Sequencer, including zero. Budget the sum of bidding balances separately from Bond, unpaid principal and the reward pool. Each initial Bond must meet `MinBondGwei`. Set `MaxBondGwei` strictly above that threshold and specify `MaxBondBoostBPS` in the range 0–2,000. The cap limits the auction boost. An eligible Sequencer with no bidding principal may bid zero.
+Assign Sequencers permanent indices from zero in manifest order. The Validator has no member index. Set `BidBalanceGwei` for every Sequencer, including zero. Budget the sum of bidding balances separately from Bond, unpaid principal and the reward pool. Each initial Bond must meet `MinBondGwei`. Supply a positive `MaxBidGwei`. Set `Economics.SlashGwei` explicitly in both fresh and migration manifests. Use an integer from zero through `MinBondGwei`. To disable the monetary penalty, write `"SlashGwei": 0`. Missing or null values prevent generation and restart. Set `MaxBondGwei` strictly above that threshold and specify `MaxBondBoostBPS` in the range 0–2,000. The cap limits the auction boost. An eligible Sequencer with no bidding principal may bid zero.
 
 ## Build Fresh Genesis Offline
 
