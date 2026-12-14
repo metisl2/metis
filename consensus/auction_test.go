@@ -23,8 +23,13 @@ func TestDirectDecodeOrder(t *testing.T) {
 	defer func() { _ = s.Close() }()
 	clock := testClock(5)
 	o := protocol.Open{Height: 1, Attempt: 1, OpenTime: 1, BidDeadline: 5}
-	intake := bidIntake{eligible: []uint64{1}, s: s, o: o, clock: &clock, seen: make(map[bidReceiptKey]bool), counts: make(map[uint64]uint64)}
-	first := protocol.SignedBid{Bid: protocol.Bid{Amount: 4, SequencerIndex: 1}}
+	reserveTestOpen(t, s, &o)
+	id, err := o.AuctionID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	intake := bidIntake{auctionID: id, eligible: []uint64{1}, s: s, o: o, clock: &clock, seen: make(map[rolesigner.BidReceiptKey]bool), counts: make(map[uint64]uint64)}
+	first := protocol.SignedBid{Bid: protocol.Bid{AuctionID: id, Amount: 4, SequencerIndex: 1}}
 	second := first
 	second.Signature = protocol.NativeSignature{1}
 	firstReading, secondReading := make(chan struct{}), make(chan struct{})
@@ -53,15 +58,15 @@ func TestDirectDecodeOrder(t *testing.T) {
 	}
 	if err := intake.receive("peer", func(complete func() uint64) (protocol.SignedBid, error) {
 		complete()
-		return protocol.SignedBid{Bid: protocol.Bid{Amount: 5, SequencerIndex: 1}}, nil
+		return protocol.SignedBid{Bid: protocol.Bid{AuctionID: id, Amount: 5, SequencerIndex: 1}}, nil
 	}); err == nil {
 		t.Fatal("late bid entered closed intake")
 	}
 	entries, err := s.BidReceipts(o)
-	if err != nil || len(entries) != 2 || receiptKey(entries[0]) != receiptKey(first) || receiptKey(entries[1]) != receiptKey(second) {
+	if err != nil || len(entries) != 2 || rolesigner.ReceiptKey(entries[0]) != rolesigner.ReceiptKey(first) || rolesigner.ReceiptKey(entries[1]) != rolesigner.ReceiptKey(second) {
 		t.Fatalf("receipt sequence: %v %v", entries, err)
 	}
-	if winners := freezeBids(t.Context(), protocol.Open{}, &state.BidState{MaxBondGwei: 1}, entries, func(protocol.SignedBid) bool { return true }); !winners.found || winners.comparisons != 0 || receiptKey(winners.winner) != receiptKey(first) {
+	if winners := freezeBids(t.Context(), protocol.Open{}, &state.BidState{MaxBondGwei: 1}, entries, func(protocol.SignedBid) bool { return true }); !winners.found || winners.comparisons != 0 || rolesigner.ReceiptKey(winners.winner) != rolesigner.ReceiptKey(first) {
 		t.Fatal("later equal bid replaced first receipt")
 	}
 }
@@ -264,16 +269,16 @@ func TestBidReceiptOrder(t *testing.T) {
 			result := freezeBids(t.Context(), protocol.Open{}, &state.BidState{MaxBondGwei: 1}, tc.entries, func(b protocol.SignedBid) bool {
 				// In the first case force the earlier conflicting quote to complete last.
 				if tc.name == "tie after revisions" {
-					switch receiptKey(b) {
-					case receiptKey(raise):
+					switch rolesigner.ReceiptKey(b) {
+					case rolesigner.ReceiptKey(raise):
 						<-laterFinished
-					case receiptKey(samePrice):
+					case rolesigner.ReceiptKey(samePrice):
 						close(laterFinished)
 					}
 				}
-				return receiptKey(b) != receiptKey(invalid)
+				return rolesigner.ReceiptKey(b) != rolesigner.ReceiptKey(invalid)
 			})
-			if !result.found || result.comparisons != len(tc.want)-1 || receiptKey(result.winner) != receiptKey(tc.want[0]) {
+			if !result.found || result.comparisons != len(tc.want)-1 || rolesigner.ReceiptKey(result.winner) != rolesigner.ReceiptKey(tc.want[0]) {
 				t.Fatalf("frozen winner %v, want %v", result, tc.want[0])
 			}
 		})
@@ -339,18 +344,19 @@ func TestBidHandoffDrain(t *testing.T) {
 		count         int
 		want          uint64
 	}{
-		{"first response", false, false, 2, 12}, {"update", false, false, 2, 12}, {"last byte late", true, false, 1, 10}, {"decode failure", false, true, 1, 10},
+		{"on time", false, false, 2, 12}, {"last byte late", true, false, 1, 10}, {"decode failure", false, true, 1, 10},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := validatorSigner(t, t.TempDir(), 1)
 			defer func() { _ = s.Close() }()
 			o := protocol.Open{Height: 1, Attempt: 1, OpenTime: 1, BidDeadline: 5}
+			reserveTestOpen(t, s, &o)
 			id, err := o.AuctionID()
 			if err != nil {
 				t.Fatal(err)
 			}
 			clock := testClock(o.BidDeadline)
-			in := bidIntake{auctionID: id, eligible: []uint64{0}, s: s, o: o, clock: &clock, seen: make(map[bidReceiptKey]bool), counts: make(map[uint64]uint64)}
+			in := bidIntake{auctionID: id, eligible: []uint64{0}, s: s, o: o, clock: &clock, seen: make(map[rolesigner.BidReceiptKey]bool), counts: make(map[uint64]uint64)}
 			bid := func(price uint64) protocol.SignedBid {
 				return protocol.SignedBid{Bid: protocol.Bid{AuctionID: id, Amount: price}}
 			}
@@ -402,5 +408,12 @@ func TestBidHandoffDrain(t *testing.T) {
 				t.Fatal("winner", winner.Bid.Amount, provider, err)
 			}
 		})
+	}
+}
+func reserveTestOpen(t *testing.T, s *rolesigner.Signer, o *protocol.Open) {
+	t.Helper()
+	o.ProtocolProfile = testkeys.Profile
+	if _, err := s.SignOpen(t.Context(), o, nil); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -89,6 +89,13 @@ func (s SigningSlot) Reserve(db ethdb.KeyValueStore, parent, requestID common.Ha
 		if err := b.Put(signingParentKey(height), parent[:]); err != nil {
 			return false, err
 		}
+		// The empty journal exists exactly when a new Open is reserved.
+		// Resuming an intent must never recreate a lost total.
+		if s.key[0] == byte(protocol.OpenSigning) {
+			if err := stageNewBidJournal(db, b, body); err != nil {
+				return false, err
+			}
+		}
 		if recordUnsigned {
 			if err := b.Put(s.unsignedKey(), []byte{}); err != nil {
 				return false, err
@@ -128,8 +135,20 @@ func (s SigningSlot) StoreSignature(db ethdb.KeyValueStore, sig protocol.NativeS
 
 func (s SigningSlot) ReadIntent(db ethdb.KeyValueReader) (body, materials []byte, err error) {
 	raw, err := readOptional(db, s.intentKey())
-	if err != nil || raw == nil {
+	if err != nil {
 		return nil, nil, err
+	}
+	if raw == nil {
+		if s.key[0] == byte(protocol.SelectionSigning) {
+			signed, err := db.Has(s.signatureKey())
+			if err != nil {
+				return nil, nil, err
+			}
+			if signed {
+				return nil, nil, errors.New("selection signature without intent")
+			}
+		}
+		return nil, nil, nil
 	}
 	if len(raw) < common.HashLength+8 {
 		return nil, nil, errors.New("truncated signing intent")
@@ -203,7 +222,7 @@ func (s SigningSlot) CompleteRemoteSigning(db ethdb.KeyValueStore, sig protocol.
 // HasSigningResponsibility checks local duties that a historical proof cannot
 // resolve. Retained bid receipts and delivery decisions also bind the signer.
 func HasSigningResponsibility(db ethdb.KeyValueStore, height uint64) (bool, error) {
-	prefixes := [][]byte{signingParentKey(height), attemptKey(height), preparedKey(height), authorizationPrefix(height), deliveryPrefix(height), binary.BigEndian.AppendUint64([]byte(bidReceiptPrefix), height), binary.BigEndian.AppendUint64([]byte(proposalWorkPrefix), height)}
+	prefixes := [][]byte{signingParentKey(height), attemptKey(height), preparedKey(height), authorizationPrefix(height), deliveryPrefix(height), binary.BigEndian.AppendUint64([]byte(bidReceiptPrefix), height), binary.BigEndian.AppendUint64([]byte(proposalWorkPrefix), height), binary.BigEndian.AppendUint64([]byte(bidJournalPrefix), height)}
 	for _, p := range []string{circuitStartPrefix, circuitJudgmentPrefix, circuitTransmissionPrefix} {
 		prefixes = append(prefixes, append([]byte(p), deliveryPrefix(height)...))
 	}
@@ -253,7 +272,7 @@ func StageRetiredDuties(db ethdb.KeyValueStore, batch ethdb.Batch, r *protocol.R
 	if err := stageCircuitDuties(db, batch, r); err != nil {
 		return err
 	}
-	for _, prefix := range [][]byte{signingParentKey(h), attemptKey(h), preparedKey(h), deliveryPrefix(h), binary.BigEndian.AppendUint64([]byte(proposalWorkPrefix), h)} {
+	for _, prefix := range [][]byte{signingParentKey(h), attemptKey(h), preparedKey(h), deliveryPrefix(h), binary.BigEndian.AppendUint64([]byte(proposalWorkPrefix), h), binary.BigEndian.AppendUint64([]byte(bidJournalPrefix), h)} {
 		if err := visitRetiredRows(db, batch, prefix, nil); err != nil {
 			return err
 		}
@@ -299,7 +318,7 @@ func CheckJournalTip(db ethdb.KeyValueStore, head uint64) error {
 	if head >= ^uint64(0)-1 {
 		return nil
 	}
-	prefixes := [][]byte{[]byte(signingParentPrefix), []byte(attemptPrefix), []byte(preparedPrefix), []byte(receivedPrefix), []byte(authorizationNamespace), []byte(bidReceiptPrefix), []byte(proposalWorkPrefix)}
+	prefixes := [][]byte{[]byte(signingParentPrefix), []byte(attemptPrefix), []byte(preparedPrefix), []byte(receivedPrefix), []byte(authorizationNamespace), []byte(bidReceiptPrefix), []byte(proposalWorkPrefix), []byte(bidJournalPrefix)}
 	for _, p := range []string{circuitStartPrefix, circuitJudgmentPrefix, circuitTransmissionPrefix} {
 		prefixes = append(prefixes, []byte(p+receivedPrefix))
 	}

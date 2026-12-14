@@ -3,7 +3,9 @@ package storage
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethdb"
 
 	"github.com/metisl2/metis/protocol"
@@ -11,6 +13,75 @@ import (
 
 const bidReceiptPrefix = "bids/"
 const proposalWorkPrefix = "bid-work/"
+
+const bidJournalPrefix = "bid-journal/"
+const bidJournalVersion = 1
+
+// BidJournal is local to a signed Open. Its total detects a missing suffix
+// even if every counter for the missing members was also lost.
+type BidJournal struct {
+	Version   uint8
+	AuctionID common.Hash
+	Total     uint64
+}
+
+func auctionKey(namespace string, height, attempt uint64) []byte {
+	key := binary.BigEndian.AppendUint64([]byte(namespace), height)
+	return binary.BigEndian.AppendUint64(key, attempt)
+}
+
+func (j BidJournal) stage(b ethdb.Batch, height, attempt uint64) error {
+	data, err := protocol.MarshalSSZ(&j)
+	if err != nil {
+		return err
+	}
+	return b.Put(auctionKey(bidJournalPrefix, height, attempt), data)
+}
+
+func stageNewBidJournal(db ethdb.KeyValueReader, b ethdb.Batch, body []byte) error {
+	var o protocol.Open
+	if err := protocol.UnmarshalSSZ(&o, body); err != nil {
+		return err
+	}
+	exists, err := db.Has(auctionKey(bidJournalPrefix, o.Height, o.Attempt))
+	if err != nil {
+		return err
+	}
+	if exists {
+		return errors.New("bid journal without Open intent")
+	}
+	id, err := o.AuctionID()
+	if err != nil {
+		return err
+	}
+	j := BidJournal{Version: bidJournalVersion, AuctionID: id}
+	return j.stage(b, o.Height, o.Attempt)
+}
+
+func ReadBidJournal(db ethdb.KeyValueReader, o protocol.Open) (BidJournal, error) {
+	var j BidJournal
+	raw, err := readOptional(db, auctionKey(bidJournalPrefix, o.Height, o.Attempt))
+	if err != nil {
+		return j, err
+	}
+	if raw == nil {
+		return j, errors.New("missing bid journal metadata")
+	}
+	if err = protocol.UnmarshalSSZ(&j, raw); err != nil {
+		return j, fmt.Errorf("invalid bid journal metadata: %w", err)
+	}
+	if j.Version != bidJournalVersion {
+		return j, fmt.Errorf("unsupported bid journal version %d", j.Version)
+	}
+	id, err := o.AuctionID()
+	if err != nil {
+		return j, err
+	}
+	if j.AuctionID != id {
+		return j, errors.New("bid journal auction mismatch")
+	}
+	return j, nil
+}
 
 const attemptPrefix = "attempt/"
 
@@ -53,11 +124,6 @@ func AdvanceAttempt(db ethdb.KeyValueStore, height, next uint64, discardUnsigned
 	return db.SyncKeyValue()
 }
 
-func bidPrefix(height, attempt uint64) []byte {
-	prefix := binary.BigEndian.AppendUint64([]byte(bidReceiptPrefix), height)
-	return binary.BigEndian.AppendUint64(prefix, attempt)
-}
-
 type BidReceipt struct {
 	At   uint64
 	Bid  protocol.SignedBid
@@ -66,7 +132,7 @@ type BidReceipt struct {
 
 // The first complete receipt consumes one unit even when verification fails.
 // Preserve the provider together with the bytes and charge in one sync.
-func StoreBidReceipts(db ethdb.KeyValueStore, height, attempt, sequence uint64, used map[uint64]uint64, receipts []BidReceipt) error {
+func StoreBidReceipts(db ethdb.KeyValueStore, height, attempt uint64, journal BidJournal, used map[uint64]uint64, receipts []BidReceipt) error {
 	b := db.NewBatch()
 	defer b.Close()
 	for i := range receipts {
@@ -74,10 +140,14 @@ func StoreBidReceipts(db ethdb.KeyValueStore, height, attempt, sequence uint64, 
 		if err != nil {
 			return err
 		}
-		key := binary.BigEndian.AppendUint64(bidPrefix(height, attempt), sequence+uint64(i))
+		key := binary.BigEndian.AppendUint64(auctionKey(bidReceiptPrefix, height, attempt), journal.Total+uint64(i))
 		if err = b.Put(key, raw); err != nil {
 			return err
 		}
+	}
+	journal.Total += uint64(len(receipts))
+	if err := journal.stage(b, height, attempt); err != nil {
+		return err
 	}
 	for index, count := range used {
 		if err := b.Put(proposalCountKey(height, attempt, index), binary.BigEndian.AppendUint64(nil, count)); err != nil {
@@ -91,7 +161,7 @@ func StoreBidReceipts(db ethdb.KeyValueStore, height, attempt, sequence uint64, 
 }
 
 func BidReceipts(db ethdb.Iteratee, height, attempt uint64) ([]BidReceipt, error) {
-	prefix := bidPrefix(height, attempt)
+	prefix := auctionKey(bidReceiptPrefix, height, attempt)
 	iter := db.NewIterator(prefix, nil)
 	defer iter.Release()
 	var receipts []BidReceipt
@@ -106,13 +176,33 @@ func BidReceipts(db ethdb.Iteratee, height, attempt uint64) ([]BidReceipt, error
 		}
 		receipts = append(receipts, entry)
 	}
-	return receipts, iter.Error()
+	if err := iter.Error(); err != nil {
+		return nil, err
+	}
+	return receipts, nil
 }
 
 func proposalCountKey(height, attempt, index uint64) []byte {
-	key := binary.BigEndian.AppendUint64([]byte(proposalWorkPrefix), height)
-	key = binary.BigEndian.AppendUint64(key, attempt)
-	return binary.BigEndian.AppendUint64(key, index)
+	return binary.BigEndian.AppendUint64(auctionKey(proposalWorkPrefix, height, attempt), index)
+}
+
+// Scan independently of the receipt rows. A member may have lost every row.
+func ProposalCounts(db ethdb.Iteratee, height, attempt uint64) (map[uint64]uint64, error) {
+	prefix := auctionKey(proposalWorkPrefix, height, attempt)
+	it := db.NewIterator(prefix, nil)
+	defer it.Release()
+	counts := make(map[uint64]uint64)
+	for it.Next() {
+		suffix := it.Key()[len(prefix):]
+		if len(suffix) != 8 || len(it.Value()) != 8 {
+			return nil, errors.New("invalid proposal counter encoding")
+		}
+		counts[binary.BigEndian.Uint64(suffix)] = binary.BigEndian.Uint64(it.Value())
+	}
+	if err := it.Error(); err != nil {
+		return nil, err
+	}
+	return counts, nil
 }
 
 func ProposalCount(db ethdb.KeyValueReader, height, attempt, index uint64) (uint64, error) {

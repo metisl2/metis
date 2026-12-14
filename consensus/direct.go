@@ -38,21 +38,21 @@ type BidUpdateListener interface {
 // signature validation; join all workers before freezing the receipt set.
 func (n *Auction) collectDirect(ctx context.Context, clock Clock, s *rolesigner.Signer, offers []Offer, r *protocol.AuctionRecord) ([]protocol.SignedBid, error) {
 	o := r.Open
-	entries, err := s.BidReceipts(o)
+	active := n.Native.ActiveSequencerIndices(o.OpenTime)
+	entries, err := restoreBids(s, o, active)
 	if err != nil {
 		return nil, err
 	}
 	counts := make(map[uint64]uint64)
-	seen := make(map[bidReceiptKey]bool, len(entries))
+	seen := make(map[rolesigner.BidReceiptKey]bool, len(entries))
 	for _, e := range entries {
-		seen[receiptKey(e)] = true
+		seen[rolesigner.ReceiptKey(e)] = true
 		counts[e.Bid.SequencerIndex]++
 	}
 	auctionID, err := o.AuctionID()
 	if err != nil {
 		return nil, err
 	}
-	active := n.Native.ActiveSequencerIndices(o.OpenTime)
 	intake := bidIntake{auctionID: auctionID, eligible: active, metrics: telemetry.From(ctx), clock: clock, s: s, o: o, seen: seen, entries: entries, counts: counts}
 	var workers sync.WaitGroup
 	for _, offer := range offers {
@@ -290,7 +290,7 @@ type bidIntake struct {
 	clock         Clock
 	s             *rolesigner.Signer
 	o             protocol.Open
-	seen          map[bidReceiptKey]bool
+	seen          map[rolesigner.BidReceiptKey]bool
 	entries       []protocol.SignedBid
 	storageErr    error
 	pending, peak int
@@ -406,7 +406,7 @@ func (in *bidIntake) commit(group []*pendingBid) {
 			event.err = errors.New("bid outside intake window")
 			continue
 		}
-		key := receiptKey(e)
+		key := rolesigner.ReceiptKey(e)
 		if in.seen[key] {
 			continue
 		}

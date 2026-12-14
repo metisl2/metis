@@ -3,9 +3,11 @@ package signer
 import (
 	"bytes"
 	"crypto/mldsa"
+	"encoding/binary"
 	"errors"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -167,7 +169,7 @@ func TestRetirementCommitBoundaries(t *testing.T) {
 			}
 			s := open()
 			defer func() { _ = s.Close() }()
-			rows, err := s.BidReceipts(r.Open)
+			rows, err := storage.BidReceipts(s.db, r.Open.Height, r.Open.Attempt)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -179,7 +181,7 @@ func TestRetirementCommitBoundaries(t *testing.T) {
 				t.Fatal("journal at wrong boundary", s.RetiredThrough())
 			}
 			if s.RetiredThrough() == 0 {
-				if intent == nil || len(rows) != 1 || rows[0].Bid != stale.Bid {
+				if intent == nil || len(rows) != 1 || rows[0].Bid.Bid != stale.Bid {
 					t.Fatal("failed batch lost active duties")
 				}
 				if err := s.ReconcileBatch(1, a, load, verify, true); err != nil {
@@ -258,14 +260,27 @@ func TestReplayDeliveryJudgmentWindow(t *testing.T) {
 func TestReceiptAndBudgetCommitTogether(t *testing.T) {
 	for _, phase := range []string{"before commit", "after commit", "sync", "after sync"} {
 		t.Run(phase, func(t *testing.T) {
-			db := rawdb.NewMemoryDatabase()
-			defer func() { _ = db.Close() }()
-			s := &Signer{db: &retirementFaultDB{KeyValueStore: db, phase: phase}}
+			dir := t.TempDir()
+			db, err := storage.OpenSignerJournal(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
 			o := protocol.Open{Height: 1, Attempt: 1, OpenTime: 2, BidDeadline: 4}
-			packet := protocol.SignedBid{Bid: protocol.Bid{SequencerIndex: 0, Amount: 10}}
+			id := reserveJournal(t, db, o)
+			s := &Signer{db: &retirementFaultDB{KeyValueStore: db, phase: phase}}
+			packet := protocol.SignedBid{Bid: protocol.Bid{AuctionID: id, SequencerIndex: 0, Amount: 10}}
 			if err := s.RecordBid(o, 0, 4, packet, "first"); !errors.Is(err, errRetirementFault) {
 				t.Fatal(err)
 			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db, err = storage.OpenSignerJournal(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			s = &Signer{db: db}
 			want := 1
 			if phase == "before commit" {
 				want = 0
@@ -277,6 +292,145 @@ func TestReceiptAndBudgetCommitTogether(t *testing.T) {
 			count, err := storage.ProposalCount(db, 1, 1, 0)
 			if err != nil || count != uint64(want) {
 				t.Fatal("partial reservation", count, err)
+			}
+		})
+	}
+}
+func reserveJournal(t *testing.T, db ethdb.KeyValueStore, o protocol.Open) common.Hash {
+	t.Helper()
+	raw, err := protocol.MarshalSSZ(&o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot := storage.NewSigningSlot(protocol.OpenSigning, o.Height, o.Attempt)
+	if _, err := slot.Reserve(db, o.Parent.BlockID, common.Hash{}, raw, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	id, err := o.AuctionID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func TestBidJournalCompleteness(t *testing.T) {
+	for _, tc := range []struct{ name, reason string }{
+		{"intact", ""}, {"tail", "total mismatch"}, {"only row", "total mismatch"}, {"tail and budget", "total mismatch"},
+		{"gap", "noncontiguous"}, {"no budget", "missing bid proposal budget"}, {"count", "budget mismatch"},
+		{"orphan budget", "budget mismatch"}, {"bad key", "counter encoding"}, {"duplicate", "duplicate bid receipt"},
+		{"wrong auction", "receipt auction mismatch"}, {"late", "outside attempt"}, {"missing metadata", "missing bid journal metadata"},
+		{"unknown version", "unsupported bid journal version"}, {"wrong metadata", "journal auction mismatch"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			db, err := storage.OpenSignerJournal(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			o := protocol.Open{Height: 1, Attempt: 1, OpenTime: 2, BidDeadline: 4}
+			id := reserveJournal(t, db, o)
+			s := &Signer{db: db}
+			first := protocol.SignedBid{Bid: protocol.Bid{AuctionID: id, Amount: 10}}
+			last := protocol.SignedBid{Bid: protocol.Bid{AuctionID: id, SequencerIndex: 64, Amount: 12}}
+			if rows, err := s.BidReceipts(o); err != nil || len(rows) != 0 {
+				t.Fatal("empty journal", err)
+			}
+			if err := s.RecordBid(o, 1, 2, first, "a"); err == nil {
+				t.Fatal("skipped initial receipt")
+			}
+			if err := s.RecordBid(o, 0, 2, first, "a"); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.RecordBid(o, 0, 3, last, "b"); err == nil {
+				t.Fatal("overwrote receipt")
+			}
+			if tc.name != "only row" {
+				if err := s.RecordBid(o, 1, 4, last, "b"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reserveJournal(t, db, o)
+			key := func(prefix string, parts ...uint64) []byte {
+				k := binary.BigEndian.AppendUint64([]byte(prefix), o.Height)
+				k = binary.BigEndian.AppendUint64(k, o.Attempt)
+				for _, part := range parts {
+					k = binary.BigEndian.AppendUint64(k, part)
+				}
+				return k
+			}
+			row0, row1, budget, meta := key("bids/", 0), key("bids/", 1), key("bid-work/", 64), key("bid-journal/")
+			switch tc.name {
+			case "only row", "gap":
+				err = db.Delete(row0)
+			case "tail":
+				err = db.Delete(row1)
+			case "tail and budget":
+				err = errors.Join(db.Delete(row1), db.Delete(budget))
+			case "no budget":
+				err = db.Delete(budget)
+			case "count":
+				err = db.Put(budget, binary.BigEndian.AppendUint64(nil, 2))
+			case "orphan budget":
+				err = db.Put(key("bid-work/", 99), binary.BigEndian.AppendUint64(nil, 1))
+			case "bad key":
+				err = db.Put(key("bid-work/"), binary.BigEndian.AppendUint64(nil, 1))
+			case "duplicate", "wrong auction", "late":
+				row := storage.BidReceipt{At: 4, Bid: last}
+				switch tc.name {
+				case "duplicate":
+					row.Bid = first
+				case "wrong auction":
+					row.Bid.Bid.AuctionID[0] ^= 1
+				case "late":
+					row.At++
+				}
+				raw, e := protocol.MarshalSSZ(&row)
+				if e != nil {
+					t.Fatal(e)
+				}
+				err = db.Put(row1, raw)
+			case "missing metadata":
+				err = db.Delete(meta)
+			case "unknown version", "wrong metadata":
+				j, e := storage.ReadBidJournal(db, o)
+				if e != nil {
+					t.Fatal(e)
+				}
+				if tc.name == "unknown version" {
+					j.Version++
+				} else {
+					j.AuctionID[0] ^= 1
+				}
+				raw, e := protocol.MarshalSSZ(&j)
+				if e != nil {
+					t.Fatal(e)
+				}
+				err = db.Put(meta, raw)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db, err = storage.OpenSignerJournal(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			s = &Signer{db: db}
+			rows, err := s.BidReceipts(o)
+			if tc.reason != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.reason) || rows != nil {
+					t.Fatal("expected", tc.reason, "got", len(rows), err)
+				}
+				return
+			}
+			if err != nil || len(rows) != 2 || rows[0].Bid != first.Bid || rows[1].Bid != last.Bid {
+				t.Fatal("restored order", err)
+			}
+			if peer, err := s.BidProvider(o, last); err != nil || peer != "b" {
+				t.Fatal("provider", peer, err)
 			}
 		})
 	}

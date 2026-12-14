@@ -182,15 +182,15 @@ func (n *Auction) run(ctx context.Context, clock Clock, validator *rolesigner.Si
 	n.Publish(r)
 	o := r.Open
 	var frozen frozenBids
-	if _, materials, err := validator.Intent(o.Height, protocol.SelectionSigning); err != nil {
-		return 0, err
-	} else if materials != nil {
+	if body, materials, err := validator.Intent(o.Height, protocol.SelectionSigning); err != nil {
+		return 0, errors.Join(rolesigner.ErrSelectionUnresolved, err)
+	} else if body != nil {
 		selected, err := protocol.DecodeRecord(materials)
 		if err != nil {
-			return 0, err
+			return 0, errors.Join(rolesigner.ErrSelectionUnresolved, err)
 		}
 		if selected.Open != r.Open {
-			return 0, errors.New("stored selection differs from signed open")
+			return 0, errors.Join(rolesigner.ErrSelectionUnresolved, errors.New("stored selection differs from signed open"))
 		}
 		r.Record = *selected
 	} else {
@@ -228,7 +228,7 @@ func (n *Auction) run(ctx context.Context, clock Clock, validator *rolesigner.Si
 }
 
 func (n *Auction) freezeAttempt(ctx context.Context, clock Clock, validator *rolesigner.Signer, offers []Offer, r *protocol.AuctionRecord) (*Offer, frozenBids, error) {
-	services := make(map[bidReceiptKey]*Offer)
+	services := make(map[rolesigner.BidReceiptKey]*Offer)
 	o := r.Open
 	attempt := o.Attempt
 	var entries []protocol.SignedBid
@@ -274,7 +274,7 @@ func (n *Auction) freezeAttempt(ctx context.Context, clock Clock, validator *rol
 		return nil, frozenBids{}, validator.CloseAttempt(o.Height, attempt)
 	}
 	r.Winner = result.winner
-	return services[receiptKey(r.Winner)], result, nil
+	return services[rolesigner.ReceiptKey(r.Winner)], result, nil
 }
 
 func (n *Auction) SignOpen(ctx context.Context, clock Clock, s *rolesigner.Signer, attempt uint64) (o protocol.Open, sig protocol.NativeSignature, err error) {

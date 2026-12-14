@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/mldsa"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"testing"
@@ -19,6 +20,7 @@ import (
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
+	"github.com/metisl2/metis/storage"
 )
 
 type limitedParentReads struct {
@@ -160,9 +162,16 @@ func TestInstalledClosedAttemptStopsSigner(t *testing.T) {
 func TestAdmissionBudgetSurvivesSignerRestart(t *testing.T) {
 	dir := t.TempDir()
 	s := validatorSigner(t, dir, 1)
-	o := protocol.Open{Height: 1, Attempt: 1}
+	o := protocol.Open{Height: 1, Attempt: 1, ProtocolProfile: testkeys.Profile}
+	if _, err := s.SignOpen(t.Context(), &o, nil); err != nil {
+		t.Fatal(err)
+	}
+	id, err := o.AuctionID()
+	if err != nil {
+		t.Fatal(err)
+	}
 	record := func(seq, index uint64) error {
-		return s.RecordBid(o, seq, 0, protocol.SignedBid{Bid: protocol.Bid{SequencerIndex: index, Amount: seq + 1}}, "")
+		return s.RecordBid(o, seq, 0, protocol.SignedBid{Bid: protocol.Bid{AuctionID: id, SequencerIndex: index, Amount: seq + 1}}, "")
 	}
 	for i := range rolesigner.MaxProposalChecksPerMember {
 		if err := record(i, 0); err != nil {
@@ -187,7 +196,17 @@ func TestAdmissionBudgetSurvivesSignerRestart(t *testing.T) {
 	if receipts, err := s.BidReceipts(o); err != nil || len(receipts) != 257 {
 		t.Fatalf("missing receipts after restart: %v %d", err, len(receipts))
 	}
+	if !errors.Is(s.CloseAttempt(o.Height, o.Attempt), rolesigner.ErrAttemptClosed) {
+		t.Fatal("close")
+	}
 	o.Attempt++
+	if _, err := s.SignOpen(t.Context(), &o, nil); err != nil {
+		t.Fatal(err)
+	}
+	id, err = o.AuctionID()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := record(0, 0); err != nil {
 		t.Fatal("new attempt inherited work usage", err)
 	}
@@ -491,5 +510,125 @@ func TestUnsignedSelectionCutoff(t *testing.T) {
 	}
 	if r.Open.Attempt != 2 || r.Open.Parent != parent {
 		t.Fatal("did not retry the same parent at attempt 2")
+	}
+}
+
+func TestIncompleteBidJournalRecovery(t *testing.T) {
+	img := testgenesis.Approved(t)
+	for _, mode := range []string{"tail", "missing metadata", "signed", "ineligible", "orphan signature"} {
+		t.Run(mode, func(t *testing.T) {
+			n := installed(t, t.TempDir(), img)
+			dir := t.TempDir()
+			v := validatorSigner(t, dir, 1)
+			s := sequencerSigner(t, t.TempDir(), 2)
+			defer func() { _ = n.Close(); _ = v.Close(); _ = s.Close() }()
+			clock := testClock(n.head.Time)
+			o, sig, err := n.auction().SignOpen(t.Context(), &clock, v, protocol.FirstAttempt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "signed" || mode == "orphan signature" {
+				const stop = "saved selection"
+				v.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
+					if p == protocol.SelectionSigning && stage == "signature" {
+						panic(stop)
+					}
+				}
+				func() {
+					defer func() {
+						if recover() != stop {
+							t.Fatal("no signed selection")
+						}
+					}()
+					_, _ = n.Produce(t.Context(), &clock, v, s, protocol.Input{BidGwei: 12})
+				}()
+			} else {
+				for i, amount := range []uint64{10, 12} {
+					r := protocol.AuctionRecord{Open: o, OpenSignature: sig}
+					if err := n.auction().SignBid(t.Context(), &clock, s, &r, 0, protocol.Input{BidGwei: amount}); err != nil {
+						t.Fatal(err)
+					}
+					if mode == "ineligible" && i == 1 {
+						r.Winner.Bid.SequencerIndex = 64
+					}
+					if err := v.RecordBid(o, uint64(i), o.OpenTime, r.Winner, ""); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if err := v.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db, err := storage.OpenSignerJournal(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode != "ineligible" {
+				prefix := "bids/"
+				if mode == "missing metadata" {
+					prefix = "bid-journal/"
+				}
+				it := db.NewIterator([]byte(prefix), nil)
+				var last []byte
+				for it.Next() {
+					last = bytes.Clone(it.Key())
+				}
+				it.Release()
+				if last == nil {
+					t.Fatal("missing fixture row")
+				}
+				if err = db.Delete(last); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "orphan signature" {
+				key := binary.BigEndian.AppendUint64([]byte{byte(protocol.SelectionSigning)}, o.Height)
+				if err := db.Delete(append(key, 0)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err = db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			v = validatorSigner(t, dir, 1)
+			v.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
+				if p == protocol.SelectionSigning && stage == "signed" {
+					t.Fatal("new selection signature")
+				}
+			}
+			raw, err := n.Produce(t.Context(), &clock, v, s, protocol.Input{BidGwei: 20})
+			attempt, readErr := v.ActiveAttempt(o.Height, protocol.FirstAttempt)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if mode == "orphan signature" {
+				if !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || attempt != 1 || len(raw) != 0 || n.Head() != o.Parent {
+					t.Fatal("orphaned signature", attempt, err)
+				}
+				return
+			}
+			if mode == "signed" {
+				if err != nil || attempt != 1 {
+					t.Fatal("lost signed duty", attempt, err)
+				}
+				r, err := protocol.DecodeRecord(raw)
+				if err != nil || r.Winner.Bid.Amount != 12 || r.Open != o {
+					t.Fatal("changed winner", err)
+				}
+				if err = n.Import(t.Context(), raw); err != nil {
+					t.Fatal(err)
+				}
+				if n.native.Members[0].BidBalanceGwei != 19988 {
+					t.Fatal("incorrect debit")
+				}
+				return
+			}
+			if !errors.Is(err, rolesigner.ErrAttemptClosed) || attempt != 2 || len(raw) != 0 || n.Head() != o.Parent {
+				t.Fatal("unsafe recovery", attempt, err)
+			}
+			if body, _, err := v.Intent(o.Height, protocol.SelectionSigning); err != nil || body != nil {
+				t.Fatal("selection reserved", err)
+			}
+		})
 	}
 }

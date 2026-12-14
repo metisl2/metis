@@ -309,3 +309,112 @@ func deliveryMatchesRecord(input []byte, r *protocol.Record) bool {
 	delivery, err := protocol.DecodeCandidateDelivery(input, r.Winner.Descriptor)
 	return err == nil && bytes.Equal(delivery.OriginalInput, r.OriginalInput)
 }
+
+// The clock crosses the receipt boundary only after the higher offer is
+// complete. The transport withholds its decoder result until listener removal.
+type handoffCircuit struct {
+	*interruptDirect
+	testClock
+	updates           consensus.BidReceiver
+	complete, removed chan struct{}
+	update, expire    bool
+	bidErr            error
+}
+
+func (d *handoffCircuit) ListenBidUpdates(_ context.Context, _ protocol.Open, receive consensus.BidReceiver) func() {
+	d.updates = receive
+	return func() { close(d.removed) }
+}
+
+func (d *handoffCircuit) WaitUntil(ctx context.Context, at uint64) error {
+	<-d.complete
+	return d.testClock.WaitUntil(ctx, at)
+}
+
+func (d *handoffCircuit) Bid(ctx context.Context, o protocol.Open, sig protocol.NativeSignature, first consensus.BidReceiver) (err error) {
+	defer func() {
+		d.bidErr = err
+		if err != nil {
+			select {
+			case <-d.complete:
+			default:
+				close(d.complete)
+			}
+		}
+	}()
+	prior, higher := first, d.updates
+	if !d.update {
+		prior, higher = higher, prior
+	}
+	r := protocol.AuctionRecord{Open: o, OpenSignature: sig}
+	if err = d.n.auction().SignBid(ctx, d, d.s, &r, 0, protocol.Input{BidGwei: 10}); err != nil {
+		return err
+	}
+	if err = prior("lower", func(complete func() uint64) (protocol.SignedBid, error) {
+		complete()
+		return r.Winner, nil
+	}); err != nil {
+		return err
+	}
+	if err = d.n.auction().SignBid(ctx, d, d.s, &r, 0, protocol.Input{BidGwei: 12}); err != nil {
+		return err
+	}
+	d.testClock = testClock(o.BidDeadline)
+	return higher("higher", func(complete func() uint64) (protocol.SignedBid, error) {
+		at := complete()
+		close(d.complete)
+		<-d.removed
+		if at != o.BidDeadline {
+			return protocol.SignedBid{}, errors.New("lost receipt time")
+		}
+		if d.expire {
+			d.testClock = testClock(o.SelectionDeadline + 1)
+		}
+		return r.Winner, nil
+	})
+}
+
+func TestBidHandoffSelection(t *testing.T) {
+	img := testgenesis.Approved(t)
+	for _, tc := range []struct {
+		name           string
+		update, expire bool
+	}{
+		{"first response", false, false}, {"update", true, false}, {"selection expired", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRequestNodes(t, img)
+			d := &handoffCircuit{interruptDirect: &interruptDirect{n: f.n, s: f.seq}, testClock: f.clock, complete: make(chan struct{}), removed: make(chan struct{}), update: tc.update, expire: tc.expire}
+			signed := 0
+			f.val.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
+				if p == protocol.SelectionSigning && stage == "signed" {
+					signed++
+				}
+			}
+			raw, err := f.n.ProduceAuction(t.Context(), d, f.val, []consensus.Offer{{Direct: d}})
+			if d.bidErr != nil {
+				t.Fatal(d.bidErr)
+			}
+			if tc.expire {
+				if !errors.Is(err, rolesigner.ErrAttemptClosed) || signed != 0 || len(raw) != 0 {
+					t.Fatal("signed after deadline", signed, err)
+				}
+				return
+			}
+			if err != nil || signed != 1 || !d.used {
+				t.Fatal("selection or delivery", signed, err)
+			}
+			r, err := protocol.DecodeRecord(raw)
+			if err != nil || r.Winner.Bid.Amount != 12 || r.Selection.SignedTime > r.Open.SelectionDeadline {
+				t.Fatal("unexpected winner", err)
+			}
+			if peer, err := f.val.BidProvider(r.Open, r.Winner); err != nil || peer != "higher" {
+				t.Fatal("provider", peer, err)
+			}
+			f.installRecord(raw)
+			if f.replica.native.Members[0].BidBalanceGwei != 19988 {
+				t.Fatal("wrong winner debit")
+			}
+		})
+	}
+}

@@ -236,7 +236,7 @@ func (s *Signer) persistResponse(policy protocol.SignaturePolicy, digest protoco
 }
 
 // ErrSelectionUnresolved means a prior intent may have produced a signature.
-var ErrSelectionUnresolved = errors.New(protocol.SelectionSigning.String() + " signing deadline passed")
+var ErrSelectionUnresolved = errors.New("unresolved selection signing responsibility")
 
 // ErrSigningResponseUnknown leaves the sealed duty and its pending request intact.
 var ErrSigningResponseUnknown = errors.New("remote signing response unresolved; operator signing stopped")
@@ -365,7 +365,7 @@ func (s *Signer) expireIntent(ctx context.Context, h uint64, p protocol.SigningP
 		return s.advanceAttempt(h, attempt, true)
 	}
 	if p == protocol.SelectionSigning {
-		return ErrSelectionUnresolved
+		return fmt.Errorf("%w: signing deadline passed", ErrSelectionUnresolved)
 	}
 	return fmt.Errorf("%s signing deadline passed", p.String())
 }
@@ -437,6 +437,16 @@ func (s *Signer) RecordBids(o protocol.Open, sequence uint64, receipts []storage
 	if err := s.guardHeight(o.Height); err != nil {
 		return err
 	}
+	j, err := storage.ReadBidJournal(s.db, o)
+	if err != nil {
+		return err
+	}
+	if j.Total != sequence {
+		return fmt.Errorf("bid sequence mismatch: expected %d, got %d", j.Total, sequence)
+	}
+	if j.Total > maxBidReceipts || uint64(len(receipts)) > maxBidReceipts-j.Total {
+		return ErrProposalLimit
+	}
 	counts := make(map[uint64]uint64)
 	for _, r := range receipts {
 		if r.At < o.OpenTime || r.At > o.BidDeadline {
@@ -456,7 +466,7 @@ func (s *Signer) RecordBids(o protocol.Open, sequence uint64, receipts []storage
 		}
 		counts[index] = used + 1
 	}
-	return storage.StoreBidReceipts(s.db, o.Height, o.Attempt, sequence, counts, receipts)
+	return storage.StoreBidReceipts(s.db, o.Height, o.Attempt, j, counts, receipts)
 }
 
 // BidProvider is only a routing hint. The current route must still be verified.
@@ -473,33 +483,67 @@ func (s *Signer) BidProvider(o protocol.Open, winner protocol.SignedBid) (string
 	return "", nil
 }
 
+const MaxProposalChecksPerMember uint64 = 256
+const maxBidReceipts = protocol.MaxSequencers * MaxProposalChecksPerMember
+
+// BidReceiptKey compares the complete original, including an invalid signature.
+type BidReceiptKey struct {
+	bid        protocol.Bid
+	descriptor protocol.ObjectDescriptor
+	signature  string
+}
+
+func ReceiptKey(b protocol.SignedBid) BidReceiptKey {
+	return BidReceiptKey{b.Bid, b.Descriptor, string(b.Signature)}
+}
+
 func (s *Signer) BidReceipts(o protocol.Open) ([]protocol.SignedBid, error) {
-	receipts, err := storage.BidReceipts(s.db, o.Height, o.Attempt)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j, err := storage.ReadBidJournal(s.db, o)
 	if err != nil {
 		return nil, err
 	}
-	counts := make(map[uint64]uint64)
-	entries := make([]protocol.SignedBid, 0, len(receipts))
-	for _, receipt := range receipts {
-		if receipt.At < o.OpenTime || receipt.At > o.BidDeadline {
+	rows, err := storage.BidReceipts(s.db, o.Height, o.Attempt)
+	if err != nil {
+		return nil, err
+	}
+	counts, err := storage.ProposalCounts(s.db, o.Height, o.Attempt)
+	if err != nil {
+		return nil, err
+	}
+	if j.Total > maxBidReceipts || j.Total != uint64(len(rows)) {
+		return nil, fmt.Errorf("bid journal total mismatch: expected %d, got %d", j.Total, len(rows))
+	}
+	seen := make(map[BidReceiptKey]bool, len(rows))
+	entries := make([]protocol.SignedBid, 0, len(rows))
+	used := make(map[uint64]uint64)
+	for _, row := range rows {
+		if row.At < o.OpenTime || row.At > o.BidDeadline {
 			return nil, errors.New("bid receipt outside attempt")
 		}
-		counts[receipt.Bid.Bid.SequencerIndex]++
-		entries = append(entries, receipt.Bid)
+		if row.Bid.Bid.AuctionID != j.AuctionID {
+			return nil, errors.New("bid receipt auction mismatch")
+		}
+		key := ReceiptKey(row.Bid)
+		if seen[key] {
+			return nil, errors.New("duplicate bid receipt")
+		}
+		seen[key] = true
+		used[row.Bid.Bid.SequencerIndex]++
+		entries = append(entries, row.Bid)
 	}
 	for index, n := range counts {
-		used, err := storage.ProposalCount(s.db, o.Height, o.Attempt, index)
-		if err != nil {
-			return nil, err
+		if n == 0 || n > MaxProposalChecksPerMember || n != used[index] {
+			return nil, fmt.Errorf("bid budget mismatch for member %d: expected %d, got %d", index, used[index], n)
 		}
-		if used != n || n > MaxProposalChecksPerMember {
-			return nil, errors.New("inconsistent bid proposal budget")
-		}
+		delete(used, index)
+	}
+	if len(used) != 0 {
+		return nil, errors.New("missing bid proposal budget")
 	}
 	return entries, nil
 }
-
-const MaxProposalChecksPerMember uint64 = 256
 
 func (s *Signer) CheckInstalledDecision(r *protocol.Record) error {
 	s.mu.Lock()

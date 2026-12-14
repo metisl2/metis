@@ -3,8 +3,10 @@ package consensus
 import (
 	"context"
 	"errors"
+	"fmt"
 	"iter"
 	"log/slog"
+	"slices"
 	"sync"
 
 	"github.com/holiman/uint256"
@@ -15,26 +17,33 @@ import (
 	"github.com/metisl2/metis/state"
 )
 
-// Keep the exact signed packet identity for receipt deduplication.
-type bidReceiptKey struct {
-	bid        protocol.Bid
-	descriptor protocol.ObjectDescriptor
-	signature  string
-}
-
-func receiptKey(b protocol.SignedBid) bidReceiptKey {
-	return bidReceiptKey{b.Bid, b.Descriptor, string(b.Signature)}
-}
-
-func (n *Auction) collectBids(ctx context.Context, clock Clock, s *rolesigner.Signer, offers []Offer, r *protocol.AuctionRecord, services map[bidReceiptKey]*Offer) ([]protocol.SignedBid, error) {
-	o := r.Open
+// Only the authenticated parent can establish eligibility for a restored Open.
+func restoreBids(s *rolesigner.Signer, o protocol.Open, active []uint64) ([]protocol.SignedBid, error) {
 	entries, err := s.BidReceipts(o)
+	if err == nil {
+		for _, e := range entries {
+			if _, ok := slices.BinarySearch(active, e.Bid.SequencerIndex); !ok {
+				err = fmt.Errorf("ineligible member %d in bid journal", e.Bid.SequencerIndex)
+				break
+			}
+		}
+	}
+	if err != nil {
+		id, _ := o.AuctionID()
+		return nil, errors.Join(fmt.Errorf("restore bids at height %d attempt %d auction %x: %w", o.Height, o.Attempt, id, err), s.CloseAttempt(o.Height, o.Attempt))
+	}
+	return entries, nil
+}
+
+func (n *Auction) collectBids(ctx context.Context, clock Clock, s *rolesigner.Signer, offers []Offer, r *protocol.AuctionRecord, services map[rolesigner.BidReceiptKey]*Offer) ([]protocol.SignedBid, error) {
+	o := r.Open
+	entries, err := restoreBids(s, o, n.Native.ActiveSequencerIndices(o.OpenTime))
 	if err != nil {
 		return nil, err
 	}
-	seen := make(map[bidReceiptKey]struct{}, len(entries))
+	seen := make(map[rolesigner.BidReceiptKey]struct{}, len(entries))
 	for _, entry := range entries {
-		seen[receiptKey(entry)] = struct{}{}
+		seen[rolesigner.ReceiptKey(entry)] = struct{}{}
 	}
 	id, err := o.AuctionID()
 	if err != nil {
@@ -53,13 +62,13 @@ func (n *Auction) collectBids(ctx context.Context, clock Clock, s *rolesigner.Si
 		if !ok || entry.Bid.AuctionID != id || at < o.OpenTime || at > o.BidDeadline {
 			continue
 		}
-		if _, known := services[receiptKey(entry)]; !known {
-			services[receiptKey(entry)] = &offer
+		if _, known := services[rolesigner.ReceiptKey(entry)]; !known {
+			services[rolesigner.ReceiptKey(entry)] = &offer
 		}
-		if _, duplicate := seen[receiptKey(entry)]; duplicate {
+		if _, duplicate := seen[rolesigner.ReceiptKey(entry)]; duplicate {
 			continue
 		}
-		seen[receiptKey(entry)] = struct{}{}
+		seen[rolesigner.ReceiptKey(entry)] = struct{}{}
 		if err := s.RecordBid(o, uint64(len(entries)), at, entry, ""); err != nil {
 			if errors.Is(err, rolesigner.ErrProposalLimit) {
 				exhausted[offer.Index] = true

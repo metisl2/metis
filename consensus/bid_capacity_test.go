@@ -34,12 +34,13 @@ func TestBidIntakeBindingAndRestart(t *testing.T) {
 	s := validatorSigner(t, dir, 1)
 	defer func() { _ = s.Close() }()
 	o := protocol.Open{Height: 1, Attempt: 1, OpenTime: 2, BidDeadline: 4}
+	reserveTestOpen(t, s, &o)
 	id, err := o.AuctionID()
 	if err != nil {
 		t.Fatal(err)
 	}
 	clock := testClock(4)
-	in := bidIntake{auctionID: id, eligible: []uint64{0, 64}, s: s, o: o, clock: &clock, seen: make(map[bidReceiptKey]bool), counts: make(map[uint64]uint64)}
+	in := bidIntake{auctionID: id, eligible: []uint64{0, 64}, s: s, o: o, clock: &clock, seen: make(map[rolesigner.BidReceiptKey]bool), counts: make(map[uint64]uint64)}
 	submit := func(peer string, b protocol.SignedBid) error {
 		return in.receive(peer, func(complete func() uint64) (protocol.SignedBid, error) { complete(); return b, nil })
 	}
@@ -124,6 +125,7 @@ func TestBidUpdateCapacity(t *testing.T) {
 	s := validatorSigner(t, dir, 1)
 	defer func() { _ = s.Close() }()
 	o := protocol.Open{Height: 1, Attempt: 1, OpenTime: 1, BidDeadline: 3, SelectionDeadline: 4, ProtocolProfile: testkeys.Profile, MaxCandidateBytes: protocol.MaxCandidateBytes}
+	reserveTestOpen(t, s, &o)
 	id, err := o.AuctionID()
 	if err != nil {
 		t.Fatal(err)
@@ -131,7 +133,7 @@ func TestBidUpdateCapacity(t *testing.T) {
 	clock := testClock(3)
 	p := &state.BidState{MinBond: 1, MaxBid: 300, MaxBondGwei: 10, Members: map[uint64]state.Member{}}
 	keys := make(map[uint64]protocol.SigningKey)
-	in := bidIntake{auctionID: id, s: s, o: o, clock: &clock, seen: make(map[bidReceiptKey]bool), counts: make(map[uint64]uint64)}
+	in := bidIntake{auctionID: id, s: s, o: o, clock: &clock, seen: make(map[rolesigner.BidReceiptKey]bool), counts: make(map[uint64]uint64)}
 	begin := time.Now()
 	for i := range 64 {
 		index := uint64(i)
@@ -251,6 +253,7 @@ func TestAuctionDeadlineRecovery(t *testing.T) {
 	s := validatorSigner(t, t.TempDir(), 1)
 	defer func() { _ = s.Close() }()
 	o := protocol.Open{Height: 1, Attempt: 1, OpenTime: 1, BidDeadline: 3, SelectionDeadline: 4}
+	reserveTestOpen(t, s, &o)
 	clock := cancelWaitClock{testClock(o.BidDeadline)}
 	n := Auction{Native: &state.BidState{Registered: []uint64{0}, Members: map[uint64]state.Member{0: {Permission: true}}}}
 	r := protocol.AuctionRecord{Open: o}
