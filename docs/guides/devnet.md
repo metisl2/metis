@@ -31,6 +31,16 @@ The devnet script initializes the network directory with `build/metis-devnet ini
 
 To create a separate devnet, pass a new `--dir` at startup. To run it alongside an existing devnet, select an unused port range with `--base-port` on first startup. Use the same directory to check status, export, restart, or stop.
 
+### Package a replay test vector
+
+From the repository root, pack the exported directory with the output file outside that directory. For the export above, run
+
+```sh
+bash tools/replay/pack.sh build/auction-export build/auction-history.tar.gz
+```
+
+The script preserves paths relative to the export root and writes USTAR without extended attributes, AppleDouble files or `.DS_Store`. After placing a fixture under `spec/testvectors/`, run `go test -count=1 ./tools/replay` to check all `.tar.gz` files recursively. Run `make check-replay` for the metadata check and replay suite.
+
 ## Execution limits and Sequencer pricing
 
 Use a fresh directory for this development profile. Stop the previous devnet, keep its data separate, rebuild with `make devnet-fixture-build`, then start with `node tools/devnet/network.mjs start --dir build/execution-devnet`. Recreate snapshots from that network. Every member needs the same new Genesis commitments, including native namespace 29. Old development histories and snapshots lack that leaf.

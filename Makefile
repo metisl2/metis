@@ -99,6 +99,7 @@ check-blob-solidity: contracts-build
 	forge test --match-contract BatchManifestTest --root contracts
 
 check-replay: contracts-build check-blob-go check-blob-rust
+	go test -count=1 ./tools/replay
 	bash tools/replay/archive.sh normal
 	bash tools/replay/archive.sh consensus
 	bash tools/replay/archive.sh source
