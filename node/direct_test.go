@@ -3,6 +3,7 @@ package node
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"os"
@@ -23,39 +24,51 @@ import (
 )
 
 type interruptDirect struct {
-	n     *Node
-	s     *rolesigner.Signer
-	clock consensus.Clock
-	mode  string
-	used  bool
+	n                  *Node
+	s                  *rolesigner.Signer
+	clock              consensus.Clock
+	mode               string
+	used               bool
+	provider           string
+	selectionSignature protocol.NativeSignature
 }
 
 func (d *interruptDirect) PrepareRecovery(context.Context) error { return nil }
 
 func (d *interruptDirect) Bid(ctx context.Context, o protocol.Open, sig protocol.NativeSignature, receive consensus.BidReceiver) error {
 	r := protocol.AuctionRecord{Open: o, OpenSignature: sig}
-	if err := d.n.auction().SignBid(ctx, d.clock, d.s, &r, 0, protocol.Input{BidGwei: 1}); err != nil {
-		return err
+	amounts := []uint64{1}
+	if d.mode == "signed-gap" {
+		amounts = []uint64{10, 11, 12}
 	}
-	if d.mode == "bid-before" {
-		os.Exit(74)
+	for _, amount := range amounts {
+		if err := d.n.auction().SignBid(ctx, d.clock, d.s, &r, 0, protocol.Input{BidGwei: amount}); err != nil {
+			return err
+		}
+		if d.mode == "bid-before" {
+			os.Exit(74)
+		}
+		if err := receive("bidder", func(complete func() uint64) (protocol.SignedBid, error) {
+			complete()
+			return r.Winner, nil
+		}); err != nil {
+			return err
+		}
+		if d.mode == "bid-after" {
+			os.Exit(74)
+		}
 	}
-	err := receive("", func(complete func() uint64) (protocol.SignedBid, error) {
-		complete()
-		return r.Winner, nil
-	})
-	if err == nil && d.mode == "bid-after" {
-		os.Exit(74)
-	}
-	return err
+	return nil
 }
 func (d *interruptDirect) Reveal(_ context.Context, delivery consensus.DirectDelivery) (*protocol.CircuitWindow, error) {
 	d.used = true
+	d.provider = delivery.Provider
+	d.selectionSignature = delivery.Record.SelectionSignature
 	raw, err := d.n.SelectedInput(d.s, delivery.Record, delivery.Plan, 0)
 	if err != nil {
 		return nil, err
 	}
-	if d.mode == "reveal-before" {
+	if d.mode == "reveal-before" || d.mode == "signed-gap" {
 		os.Exit(74)
 	}
 	err = delivery.Receive(func() ([]byte, error) { return raw, nil })
@@ -67,7 +80,7 @@ func (d *interruptDirect) Reveal(_ context.Context, delivery consensus.DirectDel
 func TestDirectReceiptRestart(t *testing.T) {
 	t.Parallel()
 
-	for _, mode := range []string{"bid-before", "bid-after", "reveal-before", "reveal-after"} {
+	for _, mode := range []string{"bid-before", "bid-after", "reveal-before", "reveal-after", "signed-gap"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			dir := os.Getenv("METIS_RECEIPT_CHILD")
@@ -91,7 +104,43 @@ func TestDirectReceiptRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = n.Close() }()
-			v := validatorSigner(t, filepath.Join(dir, "validator"), 1)
+			validatorDir := filepath.Join(dir, "validator")
+			var savedSelection *protocol.Record
+			var savedSignature *protocol.NativeSignature
+			if !child && mode == "signed-gap" {
+				db, err := storage.OpenSignerJournal(validatorDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rows, err := storage.BidReceipts(db, 1, 1)
+				if err != nil || len(rows) != 3 || rows[2].Bid.Bid.Amount != 12 {
+					t.Fatal("expected three durable bids", err)
+				}
+				slot := storage.NewSigningSlot(protocol.SelectionSigning, 1)
+				_, materials, err := slot.ReadIntent(db)
+				if err != nil {
+					t.Fatal(err)
+				}
+				savedSelection, err = protocol.DecodeRecord(materials)
+				if err != nil {
+					t.Fatal(err)
+				}
+				savedSignature, err = slot.ReadSignature(db)
+				if err != nil || savedSignature == nil {
+					t.Fatal("missing Selection signature", err)
+				}
+				key := []byte("bids/")
+				for _, field := range []uint64{1, 1, 1} { // height, attempt, sequence
+					key = binary.BigEndian.AppendUint64(key, field)
+				}
+				if err := db.Delete(key); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			v := validatorSigner(t, validatorDir, 1)
 			defer func() { _ = v.Close() }()
 			s := sequencerSigner(t, filepath.Join(dir, "sequencer"), 2)
 			defer func() { _ = s.Close() }()
@@ -110,19 +159,35 @@ func TestDirectReceiptRestart(t *testing.T) {
 					t.Fatal(err)
 				}
 				entries, err := v.BidReceipts(o)
-				if err != nil || (len(entries) == 0) != (mode == "bid-before") {
+				if mode == "signed-gap" {
+					if err == nil {
+						t.Fatal("accepted incomplete journal")
+					}
+					v.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
+						if p == protocol.SelectionSigning && stage == "signed" {
+							t.Fatal("signed another Selection")
+						}
+					}
+				} else if err != nil || (len(entries) == 0) != (mode == "bid-before") {
 					t.Fatalf("durable bids %d %v", len(entries), err)
 				}
 				switch mode {
 				case "reveal-after":
 					clock = testClock(o.SelectionDeadline + o.RevealWindow + 20)
-				case "reveal-before":
+				case "reveal-before", "signed-gap":
 					clock = testClock(o.BidDeadline)
 				}
 			}
 			raw, err := n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{{Index: 0, Direct: d}})
 			if err != nil {
 				t.Fatal(err)
+			}
+			if savedSelection != nil {
+				r, err := protocol.DecodeRecord(raw)
+				if err != nil || r.Selection != savedSelection.Selection || d.provider != "" || !bytes.Equal(d.selectionSignature, *savedSignature) ||
+					rolesigner.ReceiptKey(r.Winner) != rolesigner.ReceiptKey(savedSelection.Winner) || r.Winner.Bid.Amount != 12 {
+					t.Fatal("changed signed winner", err)
+				}
 			}
 			if err = n.Import(t.Context(), raw); err != nil {
 				t.Fatal(err)

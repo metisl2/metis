@@ -219,15 +219,24 @@ func ProposalCount(db ethdb.KeyValueReader, height, attempt, index uint64) (uint
 // Receipts in a closed earlier attempt and losing revisions of a current bid
 // create no obligation to deliver the winning candidate.
 func stageAuctionReceipts(db ethdb.KeyValueStore, batch ethdb.Batch, r *protocol.ReplayRecord) error {
+	active, err := ActiveAttempt(db, r.Open.Height, protocol.FirstAttempt)
+	if err != nil {
+		return err
+	}
 	prefix := binary.BigEndian.AppendUint64([]byte(bidReceiptPrefix), r.Open.Height)
 	return visitRetiredRows(db, batch, prefix, func(k, v []byte) error {
 		suffix := k[len(prefix):]
-		if len(suffix) != 16 || len(v) < 8 {
+		if len(suffix) != 16 {
 			return errors.New("invalid bid receipt")
 		}
 		attempt := binary.BigEndian.Uint64(suffix)
 		if attempt > r.Open.Attempt {
 			return errors.New("receipt from an unresolved attempt")
+		}
+		// A later installed Open alone does not establish local closure.
+		// Signing slots and delivery authorizations are checked independently.
+		if attempt >= protocol.FirstAttempt && attempt < active && attempt < r.Open.Attempt {
+			return nil
 		}
 		var receipt BidReceipt
 		if err := protocol.UnmarshalSSZ(&receipt, v); err != nil {

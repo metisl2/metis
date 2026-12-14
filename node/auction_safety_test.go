@@ -515,7 +515,7 @@ func TestUnsignedSelectionCutoff(t *testing.T) {
 
 func TestIncompleteBidJournalRecovery(t *testing.T) {
 	img := testgenesis.Approved(t)
-	for _, mode := range []string{"tail", "missing metadata", "signed", "ineligible", "orphan signature"} {
+	for _, mode := range []string{"tail", "corrupt SSZ", "missing metadata", "signed", "ineligible", "orphan signature"} {
 		t.Run(mode, func(t *testing.T) {
 			n := installed(t, t.TempDir(), img)
 			dir := t.TempDir()
@@ -577,7 +577,12 @@ func TestIncompleteBidJournalRecovery(t *testing.T) {
 				if last == nil {
 					t.Fatal("missing fixture row")
 				}
-				if err = db.Delete(last); err != nil {
+				if mode == "corrupt SSZ" {
+					err = db.Put(last, make([]byte, 8))
+				} else {
+					err = db.Delete(last)
+				}
+				if err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -628,6 +633,22 @@ func TestIncompleteBidJournalRecovery(t *testing.T) {
 			}
 			if body, _, err := v.Intent(o.Height, protocol.SelectionSigning); err != nil || body != nil {
 				t.Fatal("selection reserved", err)
+			}
+			if mode == "corrupt SSZ" {
+				v.OnSigningStage = nil
+				for _, want := range []struct{ height, attempt uint64 }{{o.Height, 2}, {o.Height + 1, 1}} {
+					raw, err := n.Produce(t.Context(), &clock, v, s, protocol.Input{BidGwei: 12})
+					if err != nil {
+						t.Fatalf("produce height %d: %v", want.height, err)
+					}
+					r, err := protocol.DecodeRecord(raw)
+					if err != nil || r.Open.Height != want.height || r.Open.Attempt != want.attempt || protocol.CommitResult(r.Header.Kind) != protocol.Normal {
+						t.Fatal("unexpected recovery result", want, err)
+					}
+					if err := n.Import(t.Context(), raw); err != nil {
+						t.Fatal(err)
+					}
+				}
 			}
 		})
 	}

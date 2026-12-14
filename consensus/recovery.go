@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"math"
 	"slices"
 
@@ -329,7 +330,10 @@ func (n *Auction) receiveDirect(ctx context.Context, clock Clock, s *rolesigner.
 	interrupted := false
 	provider, err := s.BidProvider(r.Open, r.Winner)
 	if err != nil {
-		return deliveryReceipt{}, err
+		// Selection already binds the winner. Resolve its authenticated routes
+		// without a preferred peer when the local receipt journal is unreadable.
+		telemetry.Log(ctx, slog.LevelWarn, "bid provider unavailable", "height", height, "attempt", r.Open.Attempt, "result", telemetry.Result(err))
+		provider = ""
 	}
 	window, exchangeErr := winner.Direct.Reveal(ctx, DirectDelivery{Provider: provider,
 		Record: r, Plan: plan, Deadline: end,
