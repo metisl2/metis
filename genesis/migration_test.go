@@ -21,11 +21,11 @@ import (
 	"github.com/ethereum/go-ethereum/trie"
 	"github.com/ethereum/go-ethereum/triedb"
 	"github.com/holiman/uint256"
-	"github.com/metis-devops/metis-l2state/statefile"
 
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/state"
+	"github.com/metisl2/metis/statefile"
 )
 
 func fixtureInventory(alloc types.GenesisAlloc) (map[common.Address]*migrationAccount, []statefile.Record, statefile.Counts) {

@@ -27,10 +27,10 @@ import (
 	"github.com/ethereum/go-ethereum/trie"
 	"github.com/ethereum/go-ethereum/triedb"
 	"github.com/holiman/uint256"
-	"github.com/metis-devops/metis-l2state/statefile"
 
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/state"
+	"github.com/metisl2/metis/statefile"
 )
 
 var legacyController = common.HexToAddress("0x4200000000000000000000000000000000000010")

@@ -11,7 +11,8 @@ import (
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/trie"
 	"github.com/holiman/uint256"
-	"github.com/metis-devops/metis-l2state/statefile"
+
+	"github.com/metisl2/metis/statefile"
 )
 
 type trieSink struct {

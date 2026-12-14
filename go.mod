@@ -21,7 +21,6 @@ require (
 	github.com/libp2p/go-libp2p v0.52.0
 	github.com/libp2p/go-libp2p-kad-dht v0.43.1
 	github.com/libp2p/go-libp2p-pubsub v0.19.0
-	github.com/metis-devops/metis-l2state v0.0.0-20261125005007-8c4faa6cc955
 	github.com/multiformats/go-multiaddr v0.16.1
 	github.com/multiformats/go-multiaddr-fmt v0.1.0
 	github.com/pk910/dynamic-ssz v1.4.0
