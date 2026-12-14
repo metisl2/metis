@@ -452,6 +452,16 @@ var ErrAttemptClosed = errors.New("attempt closed without selection")
 
 var ErrProposalLimit = errors.New("bid proposal budget exhausted")
 
+// SetBidIntakePending serializes the collection boundary with receipt writes.
+func (s *Signer) SetBidIntakePending(o protocol.Open, pending bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.guardHeight(o.Height); err != nil {
+		return err
+	}
+	return storage.SetBidIntakePending(s.db, o, pending)
+}
+
 // RecordBid charges one distinct, admitted packet. The intake owns deduplication
 // and the receipt sequence across all routes, retries and validation workers.
 func (s *Signer) RecordBid(o protocol.Open, sequence, at uint64, entry protocol.SignedBid, provider string) error {

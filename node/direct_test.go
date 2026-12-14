@@ -180,6 +180,12 @@ func TestDirectReceiptRestart(t *testing.T) {
 				}
 			}
 			raw, err := n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{{Index: 0, Direct: d}})
+			if !child && (mode == "bid-before" || mode == "bid-after") {
+				if !errors.Is(err, rolesigner.ErrAttemptClosed) || len(raw) != 0 || d.used {
+					t.Fatal("reused interrupted intake", err)
+				}
+				raw, err = n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{{Index: 0, Direct: d}})
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -384,6 +390,7 @@ type handoffCircuit struct {
 	updates           consensus.BidReceiver
 	complete, removed chan struct{}
 	update, expire    bool
+	beforeRaise       func()
 	routeFailure      error
 	bidErr            error
 }
@@ -433,6 +440,9 @@ func (d *handoffCircuit) Bid(ctx context.Context, o protocol.Open, sig protocol.
 		<-d.removed
 		if at != o.BidDeadline {
 			return protocol.SignedBid{}, errors.New("lost receipt time")
+		}
+		if d.beforeRaise != nil {
+			d.beforeRaise()
 		}
 		if d.routeFailure != nil {
 			a := d.n.RouteAuthority()
@@ -515,5 +525,70 @@ func TestBidHandoffSelection(t *testing.T) {
 				t.Fatal("wrong winner debit")
 			}
 		})
+	}
+}
+
+// Lose access to the journal after the timely raise is complete. Both its
+// persistence and the subsequent attempt advance must fail before any write.
+func TestBidIntakeClosureFailure(t *testing.T) {
+	img := testgenesis.Approved(t)
+	dir, journal := t.TempDir(), t.TempDir()
+	n := installed(t, dir, img)
+	v := validatorSigner(t, journal, 1)
+	seq := sequencerSigner(t, t.TempDir(), 2)
+	defer func() { _ = seq.Close() }()
+	parent := n.Head()
+	d := &handoffCircuit{interruptDirect: &interruptDirect{n: n, s: seq}, testClock: testClock(parent.Time), complete: make(chan struct{}), removed: make(chan struct{}), update: true}
+	var closeErr error
+	d.beforeRaise = func() { closeErr = v.Close() }
+	raw, err := n.ProduceAuction(t.Context(), d, v, []consensus.Offer{{Direct: d}})
+	if closeErr != nil || d.bidErr == nil || !errors.Is(err, consensus.ErrBidIntakeUnresolved) || len(raw) != 0 || errors.Is(err, rolesigner.ErrAttemptClosed) || !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || n.Head() != parent {
+		t.Errorf("unconfirmed closure: halted=%v close=%v raise=%v production=%v", n.Halted(), closeErr, d.bidErr, err)
+	}
+	v = validatorSigner(t, journal, 1)
+	defer func() { _ = v.Close() }()
+	open, _, err := v.Intent(parent.H+1, protocol.OpenSigning, protocol.FirstAttempt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var o protocol.Open
+	if err := protocol.UnmarshalSSZ(&o, open); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := v.BidReceipts(o); err != nil || len(rows) != 1 || rows[0].Bid.Amount != 10 {
+		t.Fatal("expected intact lower quote", len(rows), err)
+	}
+	if attempt, err := v.ActiveAttempt(o.Height, protocol.FirstAttempt); err != nil || attempt != 1 {
+		t.Fatal("unexpected advance", attempt, err)
+	}
+	clock := testClock(o.SelectionDeadline)
+	if raw, err := n.ProduceAuction(t.Context(), &clock, v, nil); !errors.Is(err, consensus.ErrSafetyHalt) || len(raw) != 0 {
+		t.Error("live retry", err)
+	}
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	n, err = OpenNode(dir, img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = n.Close() }()
+	raw, err = n.ProduceAuction(t.Context(), &clock, v, nil)
+	if !errors.Is(err, rolesigner.ErrAttemptClosed) || len(raw) != 0 || n.Halted() || n.Head() != parent {
+		t.Errorf("restart selected stale prefix: %v", err)
+	}
+	if body, _, err := v.Intent(o.Height, protocol.SelectionSigning); err != nil || body != nil {
+		t.Fatal("selected the lower quote", err)
+	}
+	if attempt, err := v.ActiveAttempt(o.Height, protocol.FirstAttempt); err != nil || attempt != 2 {
+		t.Fatal("unresolved attempt", attempt, err)
+	}
+	raw, err = n.Produce(t.Context(), &clock, v, seq, protocol.Input{BidGwei: 12})
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := protocol.DecodeRecord(raw)
+	if err != nil || record.Open.Attempt != 2 || record.Winner.Bid.Amount != 12 || record.Open.Parent != parent {
+		t.Fatal("wrong replacement decision", err)
 	}
 }

@@ -257,7 +257,7 @@ func TestAuctionDeadlineRecovery(t *testing.T) {
 	clock := cancelWaitClock{testClock(o.BidDeadline)}
 	n := Auction{Native: &state.BidState{Registered: []uint64{0}, Members: map[uint64]state.Member{0: {Permission: true}}}}
 	r := protocol.AuctionRecord{Open: o}
-	entries, err := n.collectDirect(ctx, &clock, s, []Offer{{Direct: failedUpdateJournal{cancel: cancel}}}, &r)
+	entries, err := n.collectAttempt(ctx, &clock, s, []Offer{{Direct: failedUpdateJournal{cancel: cancel}}}, &r, nil)
 	if len(entries) != 0 || !errors.Is(err, context.Canceled) || !errors.Is(err, rolesigner.ErrAttemptClosed) {
 		t.Fatalf("failed intake returned %d entries and %v", len(entries), err)
 	}

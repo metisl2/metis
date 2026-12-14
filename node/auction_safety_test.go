@@ -515,7 +515,7 @@ func TestUnsignedSelectionCutoff(t *testing.T) {
 
 func TestIncompleteBidJournalRecovery(t *testing.T) {
 	img := testgenesis.Approved(t)
-	for _, mode := range []string{"tail", "corrupt SSZ", "missing metadata", "signed", "ineligible", "orphan signature", "winner signature", "selection signature", "intent conflict"} {
+	for _, mode := range []string{"tail", "corrupt SSZ", "missing metadata", "signed", "ineligible", "orphan signature", "winner signature", "selection signature", "open signature", "open commitment", "intent conflict"} {
 		t.Run(mode, func(t *testing.T) {
 			n := installed(t, t.TempDir(), img)
 			dir := t.TempDir()
@@ -527,7 +527,7 @@ func TestIncompleteBidJournalRecovery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			brokenDuty := mode == "orphan signature" || mode == "winner signature" || mode == "selection signature" || mode == "intent conflict"
+			brokenDuty := mode == "orphan signature" || mode == "winner signature" || mode == "selection signature" || mode == "open signature" || mode == "open commitment" || mode == "intent conflict"
 			if mode == "signed" || brokenDuty {
 				const stop = "saved selection"
 				v.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
@@ -593,7 +593,20 @@ func TestIncompleteBidJournalRecovery(t *testing.T) {
 			switch mode {
 			case "orphan signature":
 				err = db.Delete(intentKey)
-			case "selection signature":
+			case "open commitment":
+				key := binary.BigEndian.AppendUint64([]byte{byte(protocol.OpenSigning)}, o.Height)
+				key = binary.BigEndian.AppendUint64(key, o.Attempt)
+				key = append(key, 0)
+				raw, readErr := db.Get(key)
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				raw[0] ^= 1 // request ID, leaving the Open itself intact
+				err = db.Put(key, raw)
+			case "selection signature", "open signature":
+				if mode == "open signature" {
+					slot = storage.NewSigningSlot(protocol.OpenSigning, o.Height, o.Attempt)
+				}
 				sig, readErr := slot.ReadSignature(db)
 				if readErr != nil || sig == nil {
 					t.Fatal("missing signature", readErr)

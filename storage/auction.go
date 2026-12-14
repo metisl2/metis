@@ -20,9 +20,10 @@ const bidJournalVersion = 1
 // BidJournal is local to a signed Open. Its total detects a missing suffix
 // even if every counter for the missing members was also lost.
 type BidJournal struct {
-	Version   uint8
-	AuctionID common.Hash
-	Total     uint64
+	Version       uint8
+	AuctionID     common.Hash
+	Total         uint64
+	IntakePending bool
 }
 
 func auctionKey(namespace string, height, attempt uint64) []byte {
@@ -81,6 +82,24 @@ func ReadBidJournal(db ethdb.KeyValueReader, o protocol.Open) (BidJournal, error
 		return j, errors.New("bid journal auction mismatch")
 	}
 	return j, nil
+}
+
+// SetBidIntakePending synchronizes both boundaries of a collection pass.
+// A second begin means the previous pass never proved its receipts complete.
+func SetBidIntakePending(db ethdb.KeyValueStore, o protocol.Open, pending bool) error {
+	j, err := ReadBidJournal(db, o)
+	if err != nil {
+		return err
+	}
+	if j.IntakePending == pending {
+		return errors.New("unmatched bid intake boundary")
+	}
+	j.IntakePending = pending
+	raw, err := protocol.MarshalSSZ(&j)
+	if err != nil {
+		return err
+	}
+	return putSynced(db, auctionKey(bidJournalPrefix, o.Height, o.Attempt), raw)
 }
 
 const attemptPrefix = "attempt/"

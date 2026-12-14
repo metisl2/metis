@@ -55,7 +55,7 @@ func (n *Node) ProduceAuction(ctx context.Context, clock consensus.Clock, valida
 		return saved, err
 	}
 	raw, err := n.auction().Produce(ctx, clock, validator, offers)
-	if errors.Is(err, consensus.ErrSelectionRecovery) || errors.Is(err, rolesigner.ErrSelectionUnresolved) || errors.Is(err, rolesigner.ErrSigningResponseUnknown) {
+	if errors.Is(err, consensus.ErrBidIntakeUnresolved) || errors.Is(err, consensus.ErrSelectionRecovery) || errors.Is(err, rolesigner.ErrSelectionUnresolved) || errors.Is(err, rolesigner.ErrSigningResponseUnknown) {
 		// The signing journal retains the unresolved responsibility. Stop
 		// live duties without manufacturing conflicting history evidence.
 		n.markHalted()

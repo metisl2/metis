@@ -435,3 +435,53 @@ func TestBidJournalCompleteness(t *testing.T) {
 		})
 	}
 }
+
+func TestBidIntakeFailedBatches(t *testing.T) {
+	dir := t.TempDir()
+	db, err := storage.OpenSignerJournal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := protocol.Open{Height: 1, Attempt: 1, OpenTime: 2, BidDeadline: 4}
+	id := reserveJournal(t, db, o)
+	faults := &retirementFaultDB{KeyValueStore: db}
+	s := &Signer{db: faults}
+	if err := s.SetBidIntakePending(o, true); err != nil {
+		t.Fatal(err)
+	}
+	bid := protocol.SignedBid{Bid: protocol.Bid{AuctionID: id, Amount: 10}}
+	if err := s.RecordBid(o, 0, 3, bid, "first"); err != nil {
+		t.Fatal(err)
+	}
+	faults.phase = "before commit"
+	bid.Bid.Amount = 12
+	if err := s.RecordBid(o, 1, 4, bid, "raise"); !errors.Is(err, errRetirementFault) {
+		t.Fatal("raise did not reach batch write", err)
+	}
+	if err := s.CloseAttempt(1, 1); !errors.Is(err, errRetirementFault) {
+		t.Fatal("closure did not reach batch write", err)
+	}
+	faults.phase = ""
+	if err := s.SetBidIntakePending(o, true); err == nil {
+		t.Fatal("reopened interrupted intake")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = storage.OpenSignerJournal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	s = &Signer{db: db}
+	j, err := storage.ReadBidJournal(db, o)
+	if err != nil || !j.IntakePending || j.Total != 1 {
+		t.Fatal("lost pending state", j, err)
+	}
+	if err := s.SetBidIntakePending(o, true); err == nil {
+		t.Fatal("reopened interrupted intake after restart")
+	}
+	if err := s.CloseAttempt(1, 1); !errors.Is(err, ErrAttemptClosed) {
+		t.Fatal(err)
+	}
+}

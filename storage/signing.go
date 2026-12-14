@@ -147,18 +147,18 @@ func (s SigningSlot) ReadIntent(db ethdb.KeyValueReader) (body, materials []byte
 				return nil, nil, err
 			}
 			if signed {
-				return nil, nil, errors.New("selection signature without intent")
+				return nil, nil, errors.Join(ErrConflictingSigningIntent, errors.New("selection signature without intent"))
 			}
 		}
 		return nil, nil, nil
 	}
 	if len(raw) < common.HashLength+8 {
-		return nil, nil, errors.New("truncated signing intent")
+		return nil, nil, errors.Join(ErrConflictingSigningIntent, errors.New("truncated signing intent"))
 	}
 	raw = raw[common.HashLength:]
 	size := binary.LittleEndian.Uint64(raw)
 	if size > uint64(len(raw))-8 {
-		return nil, nil, errors.New("truncated sealed object")
+		return nil, nil, errors.Join(ErrConflictingSigningIntent, errors.New("truncated sealed object"))
 	}
 	return raw[8 : 8+size], raw[8+size:], nil
 }

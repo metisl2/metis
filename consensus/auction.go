@@ -176,7 +176,7 @@ func (n *Auction) run(ctx context.Context, clock Clock, validator *rolesigner.Si
 	r.Open, r.OpenSignature, err = n.SignOpen(openCtx, clock, validator, attempt)
 	end(telemetry.Result(err))
 	if err != nil {
-		return 0, err
+		return 0, auctionSigningError(err)
 	}
 	telemetry.From(ctx).ObserveOpen(r.Open)
 	telemetry.Auction(ctx, r.Open.Height, r.Open.Attempt)
@@ -185,7 +185,7 @@ func (n *Auction) run(ctx context.Context, clock Clock, validator *rolesigner.Si
 	var scoreTie, amountTie bool
 	body, materials, err := validator.Intent(o.Height, protocol.SelectionSigning)
 	if err != nil {
-		return 0, errors.Join(ErrSelectionRecovery, err)
+		return 0, auctionSigningError(err)
 	} else if body != nil {
 		selected, err := n.recoverSelection(o, body, materials)
 		if err != nil {
@@ -233,14 +233,18 @@ func (n *Auction) run(ctx context.Context, clock Clock, validator *rolesigner.Si
 		telemetry.Log(ctx, slog.LevelInfo, "winning bid", "height", o.Height, "attempt", o.Attempt, "index", w.SequencerIndex, "bid_gwei", w.Amount, "score_tie", scoreTie, "amount_tie", amountTie)
 	}
 	if err != nil {
-		if errors.Is(err, storage.ErrInvalidStoredSignature) || errors.Is(err, storage.ErrConflictingSigningIntent) {
-			return 0, errors.Join(ErrSelectionRecovery, err)
-		}
-		return 0, err
+		return 0, auctionSigningError(err)
 	}
 	r.SelectionSignature = sig
 	n.Publish(r)
 	return n.deliver(ctx, clock, validator, offers, r)
+}
+
+func auctionSigningError(err error) error {
+	if errors.Is(err, storage.ErrInvalidStoredSignature) || errors.Is(err, storage.ErrConflictingSigningIntent) {
+		return errors.Join(ErrSelectionRecovery, err)
+	}
+	return err
 }
 
 // SignOpen has validated the saved Open against the parent and local plan.
@@ -270,13 +274,7 @@ func (n *Auction) freezeAttempt(ctx context.Context, clock Clock, validator *rol
 	services := make(map[rolesigner.BidReceiptKey]*Offer)
 	o := r.Open
 	attempt := o.Attempt
-	var entries []protocol.SignedBid
-	var err error
-	if len(offers) > 0 && offers[0].Direct != nil {
-		entries, err = n.collectDirect(ctx, clock, validator, offers, r)
-	} else {
-		entries, err = n.collectBids(ctx, clock, validator, offers, r, services)
-	}
+	entries, err := n.collectAttempt(ctx, clock, validator, offers, r, services)
 	if err != nil {
 		return nil, frozenBids{}, err
 	}
@@ -322,7 +320,8 @@ func (n *Auction) SignOpen(ctx context.Context, clock Clock, s *rolesigner.Signe
 		return
 	}
 	if saved != nil {
-		if err = protocol.UnmarshalSSZ(&o, saved); err != nil {
+		if err = protocol.UnmarshalSSZ(&o, saved); err != nil || o.Height != n.Head.H+1 || o.Attempt != attempt {
+			err = errors.Join(storage.ErrConflictingSigningIntent, err)
 			return
 		}
 		if _, err = n.ValidateOpen(o); err != nil {
@@ -344,10 +343,11 @@ func (n *Auction) SignOpen(ctx context.Context, clock Clock, s *rolesigner.Signe
 		}
 		var first protocol.Open
 		if err = protocol.UnmarshalSSZ(&first, original); err != nil {
+			err = errors.Join(storage.ErrConflictingSigningIntent, err)
 			return
 		}
 		if first.HeightContext != o.HeightContext {
-			err = errors.New("attempt differs from frozen height context")
+			err = errors.Join(storage.ErrConflictingSigningIntent, errors.New("attempt differs from frozen height context"))
 			return
 		}
 	}

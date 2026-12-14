@@ -17,6 +17,34 @@ import (
 	"github.com/metisl2/metis/state"
 )
 
+// ErrBidIntakeUnresolved stops production when an incomplete intake could
+// not be durably closed. The pending journal blocks reuse after restart.
+var ErrBidIntakeUnresolved = errors.New("cannot confirm closure of incomplete bid intake")
+
+func (n *Auction) collectAttempt(ctx context.Context, clock Clock, s *rolesigner.Signer, offers []Offer, r *protocol.AuctionRecord, services map[rolesigner.BidReceiptKey]*Offer) ([]protocol.SignedBid, error) {
+	o := r.Open
+	var entries []protocol.SignedBid
+	err := s.SetBidIntakePending(o, true)
+	if err == nil {
+		if len(offers) > 0 && offers[0].Direct != nil {
+			entries, err = n.collectDirect(ctx, clock, s, offers, r)
+		} else {
+			entries, err = n.collectBids(ctx, clock, s, offers, r, services)
+		}
+	}
+	if err == nil {
+		err = s.SetBidIntakePending(o, false)
+	}
+	if err != nil {
+		closed := s.CloseAttempt(o.Height, o.Attempt)
+		if !errors.Is(closed, rolesigner.ErrAttemptClosed) {
+			return nil, errors.Join(ErrBidIntakeUnresolved, err, closed)
+		}
+		return nil, errors.Join(err, closed)
+	}
+	return entries, nil
+}
+
 // Only the authenticated parent can establish eligibility for a restored Open.
 func restoreBids(s *rolesigner.Signer, o protocol.Open, active []uint64) ([]protocol.SignedBid, error) {
 	entries, err := s.BidReceipts(o)
@@ -30,7 +58,7 @@ func restoreBids(s *rolesigner.Signer, o protocol.Open, active []uint64) ([]prot
 	}
 	if err != nil {
 		id, _ := o.AuctionID()
-		return nil, errors.Join(fmt.Errorf("restore bids at height %d attempt %d auction %x: %w", o.Height, o.Attempt, id, err), s.CloseAttempt(o.Height, o.Attempt))
+		return nil, fmt.Errorf("restore bids at height %d attempt %d auction %x: %w", o.Height, o.Attempt, id, err)
 	}
 	return entries, nil
 }
@@ -74,7 +102,7 @@ func (n *Auction) collectBids(ctx context.Context, clock Clock, s *rolesigner.Si
 				exhausted[offer.Index] = true
 				continue
 			}
-			return nil, errors.Join(err, s.CloseAttempt(o.Height, o.Attempt))
+			return nil, err
 		}
 		entries = append(entries, entry)
 	}

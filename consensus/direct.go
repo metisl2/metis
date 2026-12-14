@@ -93,7 +93,7 @@ func (n *Auction) collectDirect(ctx context.Context, clock Clock, s *rolesigner.
 		intake.metrics.BidWork.WithLabelValues("handoffs_peak").Set(float64(intake.peak))
 	}
 	if intake.intakeErr != nil {
-		return nil, errors.Join(intake.intakeErr, err, s.CloseAttempt(o.Height, o.Attempt))
+		return nil, errors.Join(intake.intakeErr, err)
 	}
 	if err != nil {
 		return nil, err
