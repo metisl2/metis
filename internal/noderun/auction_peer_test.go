@@ -47,7 +47,7 @@ func TestAuctionPeer(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = n.Close() }()
-	s := &service{node: n, mu: n.Coordinator(), index: cfg.OperatorIndex}
+	s := &service{node: n, mu: n.Coordinator(), role: cfg.Role, index: *cfg.OperatorIndex}
 	s.metrics, err = telemetry.New(ctx, telemetry.Config{}, "sequencer", os.Stderr)
 	if err != nil {
 		t.Fatal(err)
@@ -80,7 +80,7 @@ func TestAuctionPeer(t *testing.T) {
 	var firstOpen sync.Map
 	s.host.ServeBids(ctx, func(ctx context.Context, id peer.ID, route protocol.SignedRoute, packet *protocol.SignedOpen) (protocol.SignedBid, error) {
 		h := packet.Open.Height
-		if !enabled(marker("begin", h)) || (h == 5) != (s.index == 2) {
+		if !enabled(marker("begin", h)) || (h == 5) != (s.index == 1) {
 			return protocol.SignedBid{}, errors.New("test bidder abstained")
 		}
 		if loadProfile {
@@ -113,7 +113,7 @@ func TestAuctionPeer(t *testing.T) {
 		}
 		b.Signature = sig
 		return b, nil
-	})
+	}, nil)
 	s.host.ServeSelections(ctx, func(ctx context.Context, id peer.ID, route protocol.SignedRoute, pkt *p2p.SelectionPacket) (<-chan []byte, error) {
 		r := pkt.Record
 		announcement := r.PublicAuction(pkt.Plan)

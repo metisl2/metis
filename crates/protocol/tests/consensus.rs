@@ -178,7 +178,7 @@ struct Member {
     bond: u64,
     jailed_until: u64,
     restricted: bool,
-    earned: u64,
+    bid_balance: u64,
     key: Vec<u8>,
     beneficiary: Vec<u8>,
 }
@@ -316,12 +316,11 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
             bond: member["BondGwei"].as_u64().unwrap(),
             jailed_until: 0,
             restricted: false,
-            earned: 0,
+            bid_balance: member["BidBalanceGwei"].as_u64().unwrap(),
             key: bytes(&member["Key"]),
             beneficiary: bytes(&member["Beneficiary"]),
         })
         .collect();
-    let mut validator_claim = 0u64;
     let mut pending = 0u64;
     let mut pool = m["RewardPoolGwei"].as_u64().unwrap();
     let econ = &m["Economics"];
@@ -469,10 +468,11 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
         assert_eq!(o.parent.execution_root, execution_root);
         assert_eq!(body.open_root, o.tree_hash_root().0);
         let bidder_key = |bid: &Bid, open_time| -> Result<&[u8], &'static str> {
-            let member = &members[usize::try_from(bid.sequencer_index).unwrap() - 1];
+            let member = &members[usize::try_from(bid.sequencer_index).unwrap()];
             assert!(bid.amount <= m["MaxBidGwei"].as_u64().unwrap());
             assert!(
-                member.bond >= m["MinBondGwei"].as_u64().unwrap() + bid.amount
+                member.bond >= m["MinBondGwei"].as_u64().unwrap()
+                    && member.bid_balance >= bid.amount
                     && !member.restricted
             );
             check_jail(open_time, member.jailed_until)?;
@@ -510,7 +510,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
                 .0,
             hdr.consensus_root
         );
-        if !live && hdr.kind == 1 && members[(b.sequencer_index - 1) as usize].jailed_until != 0 {
+        if !live && hdr.kind == 1 && members[b.sequencer_index as usize].jailed_until != 0 {
             assert_eq!(
                 verify_winner(&r, |bid| bidder_key(bid, o.open_time - 1)),
                 Err("sequencer jailed at open")
@@ -521,7 +521,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
         let selection = r.selection.id();
         assert_eq!(body.selection_root, selection);
         let deadline = verify_decision_window(&r).unwrap();
-        let member = &mut members[(b.sequencer_index - 1) as usize];
+        let member = &mut members[b.sequencer_index as usize];
         let key = b.sequencer_index.to_le_bytes();
         if hdr.kind != 2 {
             assert_eq!(
@@ -538,23 +538,9 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
                 assert_eq!(body.predicate, 0);
                 let input = Input::from_ssz_bytes(&r.original_input).unwrap();
                 assert_eq!(input.bid_gwei, b.amount);
-                member.bond -= b.amount;
-                if b.amount > 0 {
-                    validator_claim += b.amount;
-                    tree.put(
-                        1,
-                        &bytes(&m["Validator"]["Beneficiary"]),
-                        container(&[validator_claim.tree_hash_root().0, [0; 32]]),
-                    );
-                }
+                member.bid_balance -= b.amount;
                 if reward > 0 && pool >= reward {
                     pool -= reward;
-                    member.earned += reward;
-                    tree.put(
-                        2,
-                        &[key.as_slice(), &member.beneficiary].concat(),
-                        container(&[member.earned.tree_hash_root().0, [0; 32]]),
-                    );
                 }
                 if source || snapshot {
                     let raw = read(&format!("{basename}.header.rlp"));
@@ -601,7 +587,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
                             if keccak256(raw).0.as_slice() == expected_transfer {
                                 assert!(h > 2 && !saw_transfer);
                                 assert_eq!(
-                                    r.winner.bid.sequencer_index, 2,
+                                    r.winner.bid.sequencer_index, 1,
                                     "local submitting sequencer won"
                                 );
                                 assert_eq!(metis_protocol::fees::meter(raw).unwrap(), 128);
@@ -673,7 +659,10 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
                         "round-one absence at the closing boundary"
                     );
                 }
-                member.jailed_until = hdr.time + econ["JailSeconds"].as_u64().unwrap();
+                let jail = econ["JailSeconds"].as_u64().unwrap();
+                if jail > 0 {
+                    member.jailed_until = hdr.time + jail;
+                }
             }
             3 => {
                 match body.predicate {
@@ -726,7 +715,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
             container(&[
                 member.bond.tree_hash_root().0,
                 0u64.tree_hash_root().0,
-                true.tree_hash_root().0,
+                member.bid_balance.tree_hash_root().0,
             ]),
         );
         tree.put(
@@ -735,9 +724,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
             container(&[
                 member.jailed_until.tree_hash_root().0,
                 member.restricted.tree_hash_root().0,
-                (member.restricted && member.bond < m["MinBondGwei"].as_u64().unwrap())
-                    .tree_hash_root()
-                    .0,
+                false.tree_hash_root().0,
                 false.tree_hash_root().0,
             ]),
         );
@@ -754,6 +741,12 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
                 pool.tree_hash_root().0,
                 pending.tree_hash_root().0,
                 [0; 32],
+                members
+                    .iter()
+                    .map(|m| m.bid_balance)
+                    .sum::<u64>()
+                    .tree_hash_root()
+                    .0,
             ]),
         );
         assert_eq!(hdr.consensus_root, tree.root());
@@ -792,11 +785,11 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
 #[test]
 fn independent_native_transitions() {
     let final_head = replay_native_history(&[
-        ("1.ssz", 1, 0, 0, 1),
-        ("2.ssz", 2, 0, 1, 2),
-        ("3.ssz", 3, 1, 0, 1),
-        ("4.ssz", 1, 0, 0, 2),
-        ("5.ssz", 3, 2, 0, 2),
+        ("1.ssz", 1, 0, 0, 0),
+        ("2.ssz", 2, 0, 1, 1),
+        ("3.ssz", 3, 1, 0, 0),
+        ("4.ssz", 1, 0, 0, 1),
+        ("5.ssz", 3, 2, 0, 1),
     ]);
     let head: Value = serde_json::from_str(include_str!(
         "../../../spec/testvectors/consensus-head.json"
@@ -826,11 +819,11 @@ fn independent_native_transitions() {
 fn finalized_snapshot_interval() {
     let head = replay_history(
         &[
-            ("1.ssz", 1, 0, 0, 1),
-            ("2.ssz", 2, 0, 1, 2),
-            ("3.ssz", 3, 1, 0, 1),
-            ("4.ssz", 1, 0, 0, 2),
-            ("5.ssz", 3, 2, 0, 2),
+            ("1.ssz", 1, 0, 0, 0),
+            ("2.ssz", 2, 0, 1, 1),
+            ("3.ssz", 3, 1, 0, 0),
+            ("4.ssz", 1, 0, 0, 1),
+            ("5.ssz", 3, 2, 0, 1),
         ],
         false,
         NetworkCase::Snapshot,
@@ -871,7 +864,7 @@ fn recovery_absence_boundaries() {
 
 #[test]
 fn successive_recovery_rounds() {
-    let head = replay_native_history(&[("round-2-normal.ssz", 1, 0, 2, 1)]);
+    let head = replay_native_history(&[("round-2-normal.ssz", 1, 0, 2, 0)]);
     assert_eq!((head.h, head.e), (1, 1));
 }
 
@@ -882,11 +875,11 @@ mod requests;
 fn publication_history() {
     let h = replay_history(
         &[
-            ("1.ssz", 1, 0, 0, 1),
-            ("2.ssz", 2, 0, 1, 2),
-            ("3.ssz", 3, 1, 0, 1),
-            ("4.ssz", 1, 0, 0, 2),
-            ("5.ssz", 3, 2, 0, 2),
+            ("1.ssz", 1, 0, 0, 0),
+            ("2.ssz", 2, 0, 1, 1),
+            ("3.ssz", 3, 1, 0, 0),
+            ("4.ssz", 1, 0, 0, 1),
+            ("5.ssz", 3, 2, 0, 1),
         ],
         true,
         NetworkCase::Fixture,
@@ -1025,11 +1018,11 @@ fn active_auction_history() {
     });
     let head = replay_history(
         &[
-            ("1.ssz", 1, 0, 0, 1),
-            ("2.ssz", 2, 0, 1, 2),
-            ("3.ssz", 1, 0, rounds[0], 1),
-            ("4.ssz", 3, 1, rounds[1], 1),
-            ("5.ssz", 2, 0, rounds[2], 2),
+            ("1.ssz", 1, 0, 0, 0),
+            ("2.ssz", 2, 0, 1, 1),
+            ("3.ssz", 1, 0, rounds[0], 0),
+            ("4.ssz", 3, 1, rounds[1], 0),
+            ("5.ssz", 2, 0, rounds[2], 1),
         ],
         true,
         NetworkCase::Auction,

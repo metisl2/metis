@@ -57,7 +57,7 @@ func (h *Host) keyMaterialPeer(id peer.ID, public, validatorAllowed bool) bool {
 		index, ok := h.active(id)
 		h.lock.RUnlock()
 		if ok {
-			return index != 0 || validatorAllowed
+			return index.Role == protocol.SequencerRole || validatorAllowed
 		}
 	}
 	if public {

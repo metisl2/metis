@@ -32,7 +32,7 @@ import (
 func TestHistoricalCallContext(t *testing.T) {
 	_, n := walletNode(t)
 	defer func() { _ = n.Close() }()
-	p, err := txpool.New(n.InstalledView, 0)
+	p, err := txpool.New(n.InstalledView, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +122,7 @@ func checkNonzeroRPC(t *testing.T, image *genesis.Image) {
 		t.Fatal(err)
 	}
 	defer func() { _ = n.Close() }()
-	p, err := txpool.New(n.InstalledView, 0)
+	p, err := txpool.New(n.InstalledView, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -266,7 +266,7 @@ func TestRegisteredSourcePublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = n.Close() }()
-	pool, err := txpool.New(n.InstalledView, 0)
+	pool, err := txpool.New(n.InstalledView, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -331,7 +331,7 @@ func TestHistoricalAppliedOrigin(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = n.Close() }()
-	pool, err := txpool.New(n.InstalledView, 0)
+	pool, err := txpool.New(n.InstalledView, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

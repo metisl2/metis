@@ -55,15 +55,6 @@ func (s *Signer) RecordCircuitExchange(height, round uint64, window *protocol.Ci
 
 	return storage.RecordCircuitExchange(s.db, height, round, window, interrupted)
 }
-func (s *Signer) StoreBidReceipt(height, attempt, sequence, at uint64, entry protocol.SignedBid) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.guardHeight(height); err != nil {
-		return err
-	}
-
-	return storage.StoreBidReceipt(s.db, height, attempt, sequence, at, entry)
-}
 func (s *Signer) StorePreparedDelivery(height, at uint64, input []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

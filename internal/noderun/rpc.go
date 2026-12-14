@@ -140,7 +140,7 @@ func (s *service) serveRPC(ctx context.Context, dir string, c RPCConfig) (func()
 	var events metisrpc.Subscriptions
 	var endpoints rpcEndpoints
 	apis := metisrpc.APIs(s.node.InstalledView, s.openRPCState, s.pool, wallClock{}, &events)
-	if s.observer || s.index != 0 {
+	if s.observer || s.role == SequencerRole {
 		apis = append(apis, gethrpc.API{Namespace: "metis", Service: keyRevealRPC{s}})
 	}
 	start, err := endpoints.prepare(ctx, dir, c, apis, s.metrics.ObserveHTTP)

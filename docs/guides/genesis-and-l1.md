@@ -2,6 +2,8 @@
 
 The Genesis manifest requires `Economics.KeyRevealTimeout` in consensus heights and `KeyRevealDAFeeWei` as a hexadecimal Wei quantity. The development manifest uses 256 heights and `0x77000` Wei. Set the deployment price explicitly, including `"0x0"` if no DA fee is needed.
 
+Assign Sequencers permanent indices from zero in manifest order. The Validator has no member index. Set `BidBalanceGwei` for every Sequencer, including zero. Budget the sum of bidding balances separately from Bond, unpaid principal and the reward pool. Each initial Bond must meet `MinBondGwei`. Set `MaxBondGwei` strictly above that threshold and specify `MaxBondBoostBPS` in the range 0–2,000. The cap limits the auction boost. An eligible Sequencer with no bidding principal may bid zero.
+
 ## Build Fresh Genesis Offline
 
 A fresh network package contains `manifest.json`, `authority.json`, `evidence.json`, `execution.l2state`, and the approved `commitments.json`. A scheduled Hub upgrade also requires the supplied `0x<code-hash>.bin` files. Distribute these files together.
@@ -46,14 +48,14 @@ go run ./cmd/metis-node genesis authenticate --network "$NETWORK"
 
 ### Initialize native signing roles
 
-Each Genesis operator prepares an ML-DSA-65 key and a proof for the exact network instance, role index, owner and beneficiary. Copy the generated `Algorithm` and `PublicKey` into the role’s `Algorithm` and `Key` fields in the manifest. Set that role's `ProofOfPossession` to the proof. The Validator uses index zero. Sequencer indices start at one and follow manifest order.
+Each Genesis operator prepares an ML-DSA-65 key and a proof for the exact network instance, role, owner and beneficiary. Copy the generated `Algorithm` and `PublicKey` into the role’s `Algorithm` and `Key` fields in the manifest. Set that role's `ProofOfPossession` to the proof. Use `--role validator` without `--index` or `--owner`. For each Sequencer use `--role sequencer` with its nonzero Owner and explicit permanent index. Indices start at zero in manifest order.
 
 ```sh
 make metis-key-build
 build/metis-key generate --algorithm ml-dsa-65 --key-file operator.key --password-file "$password_file"
 build/metis-key native public --instance "$instance" --key-file operator.key --password-file "$password_file" > operator-public.json
-build/metis-key native genesis-proof --instance "$instance" --key-file operator.key --password-file "$password_file" --beneficiary "$validator_beneficiary"
-build/metis-key native genesis-proof --instance "$instance" --key-file sequencer.key --password-file "$sequencer_password_file" --index 1 --owner "$owner" --beneficiary "$sequencer_beneficiary"
+build/metis-key native genesis-proof --role validator --instance "$instance" --key-file operator.key --password-file "$password_file" --beneficiary "$validator_beneficiary"
+build/metis-key native genesis-proof --role sequencer --instance "$instance" --key-file sequencer.key --password-file "$sequencer_password_file" --index 0 --owner "$owner" --beneficiary "$sequencer_beneficiary"
 ```
 
 The standalone generator defaults to Standard and accepts `--light` for the explicit lower-cost profile. Its KeyID identifies a V1 file's key. Read the network-scoped consensus KeyID with `metis-key native public`. For a separately provisioned AWS KMS key of type `ML_DSA_65`, supply `--kms-key-arn "$key_arn"` to `public`, `genesis-proof` and `reveal` in place of the file and password flags. The application needs `kms:GetPublicKey` for identity checks and `kms:Sign` for proofs. Reuse an existing V1 file directly. For a role with a pre-V1 key, prepare a V1 file for the same key using the V1 library, or follow the role rotation procedure to register a new key. Preserve the signing journal. [Metis Keystore V1](../design/keystore-v1.md)
@@ -61,6 +63,8 @@ The standalone generator defaults to Standard and accepts `--light` for the expl
 After Genesis, creation, appointment and rotation use the pending RequestHub sequence and its dedicated proof. [Role rotation procedure](devnet.md#validator-and-sequencer-signing-keys)
 
 ## Publish and install a legacy migration
+
+Check the four [funding classes](../design/protocol/legacy.md) against the approved source debits. Supply an explicit permanent index even for member 0. Each positive BidBalance needs its own allocation. Keep unpaid principal IDs, recipients and maturity times. Exclude historical reward claims and account for every Wei.
 
 After offline finalize, place the frozen `source.l2state`, indexed `baseline.l2state`, sealed `target-state/`, and approved manifest, delta, L1 evidence and commitments in the candidate directory. The network producer runs the first command. Node operators run the remaining commands against the published directory.
 

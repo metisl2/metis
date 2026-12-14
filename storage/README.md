@@ -97,8 +97,8 @@ The CL database also uses the delivery authorization key layout to retain authen
 | --- | --- | --- |
 | `"pending-remote-signing"` | `LE64(slot key length) + slot key without suffix + requestID[32] + optional withheld signature`. Sync before remote dispatch. On success, the same batch writes the slot response and clears this key. A retained entry fences further signing and Attempt closure across operator restart. | [Signing Slot](signing.go) |
 | `"attempt/" + BE64(H)` | `BE64(activeAttempt)`. Persists the current auction round. Advancing through the signing workflow can delete a Selection intent confirmed to be unsigned in the same batch. | [Auction Log](auction.go) |
-| `"bids/" + BE64(H) + BE64(attempt) + BE64(sequence)` | `LE64(receipt time) + SSZ(protocol.SignedBid)`. Iterate by receipt sequence. | [Auction Log](auction.go) |
-| `"bid-work/" + BE64(H) + BE64(attempt) + BE64(memberIndex)` | `BE64(used)`. Restores the used proposal quota after signer restart. | [Auction Log](auction.go) |
+| `"bids/" + BE64(H) + BE64(attempt) + BE64(sequence)` | `SSZ(BidReceipt{At, Bid, Peer})`. Iterate by receipt sequence. | [Auction Log](auction.go) |
+| `"bid-work/" + BE64(H) + BE64(attempt) + BE64(memberIndex)` | `BE64(used)`. Written atomically with each distinct receipt. Restores the used proposal quota after signer restart. | [Auction Log](auction.go) |
 | `"delivery-authorization/" + BE64(H) + BE64(^recoveryRound)` | `SSZ(protocol.DeliveryAuthorization)`. Complementing the uint64 round puts the highest round first in prefix iteration. | [Delivery Authorization](authorization.go) |
 | `"prepared-delivery/" + BE64(H)` | `LE64(local observation time) + original candidate input`. The receiver stages input it already has that has yet to be recorded in an effective delivery round. | [Delivery Log](delivery.go) |
 | `deliveryKey` | `LE64(local observation time) + original input`. An existing key with zero-length input represents a sealed empty window. A missing key means the round left no receipt. | [Delivery Log](delivery.go) |

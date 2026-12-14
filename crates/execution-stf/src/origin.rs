@@ -97,6 +97,11 @@ pub fn execute(context: OriginContext, witness: OriginWitness) -> Result<OriginS
     public.post_root = db.materialize()?.root_hash()?;
     Ok(public)
 }
+
+pub(super) const EXECUTION_BUDGET: u64 = 5_000_000;
+pub(super) const STATE_BUDGET: u64 =
+    SYSTEM_MAX_SSTORES_PER_CALL * eip8037::SSTORE_SET_BYTES * eip8037::CPSB_GLAMSTERDAM;
+
 pub(super) fn system_call(
     spec_id: super::SpecId,
     db: &mut State,
@@ -105,9 +110,6 @@ pub(super) fn system_call(
     target: Address,
     data: Bytes,
 ) -> Result<(u64, i64, Bytes)> {
-    const EXECUTION_BUDGET: u64 = 5_000_000;
-    const STATE_BUDGET: u64 =
-        SYSTEM_MAX_SSTORES_PER_CALL * eip8037::SSTORE_SET_BYTES * eip8037::CPSB_GLAMSTERDAM;
     let tx = TxEnv::builder()
         .caller(SYSTEM_ADDRESS)
         .kind(TxKind::Call(target))

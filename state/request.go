@@ -2,7 +2,10 @@ package state
 
 import (
 	"errors"
+	"maps"
 	"math"
+	"math/big"
+	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
 
@@ -32,9 +35,29 @@ type KeyRevealFeeResolution struct {
 	Action   KeyRevealFeeAction
 }
 
+const MaxIdentityUpdates = PaymentLimit + protocol.MaxRequestPrefix + protocol.MaxKeyRevealsPerCandidate
+
+type IdentityUpdate struct {
+	Index      uint64
+	Owner      common.Address
+	Exiting    bool
+	Nominee    common.Address
+	Nomination uint64
+}
+
+func (m Member) HubIdentity(index uint64) IdentityUpdate {
+	if m.Exited {
+		return IdentityUpdate{Index: index}
+	}
+	return IdentityUpdate{index, common.Address(m.Owner), m.Exiting, common.Address(m.Nominee), m.RequestSequence}
+}
+
 type EndBlockResolution struct {
-	Deposits      []protocol.DepositResolution
-	KeyRevealFees []KeyRevealFeeResolution
+	ConsumedSequence uint64
+	Rewards          Rewards
+	Identities       []IdentityUpdate
+	Deposits         []protocol.DepositResolution
+	KeyRevealFees    []KeyRevealFeeResolution
 }
 
 type RequestContext struct {
@@ -50,19 +73,33 @@ type RequestContext struct {
 // EndNormal follows the EVM withdrawal and export phases. The bid and maturity
 // use the still-frozen parent parameters before any queued update is accepted.
 func (s *BidState) EndNormal(c RequestContext, index, amount uint64, requests []protocol.HubRequest) (EndBlockResolution, error) {
-	if err := s.award(index, amount); err != nil {
+	if err := c.Parent.ValidateBid(index, amount); err != nil {
+		return EndBlockResolution{}, err
+	}
+	rewards, err := s.award(index, amount)
+	if err != nil {
 		return EndBlockResolution{}, err
 	}
 	if err := s.matureParent(c.Time, c.ExecutionHeight); err != nil {
 		return EndBlockResolution{}, err
 	}
-	return s.consumeRequests(c, requests)
+	out, err := s.consumeRequests(c, requests)
+	if err != nil {
+		return EndBlockResolution{}, err
+	}
+	out.Rewards = rewards
+	out.ConsumedSequence = s.ConsumedSequence
+	if err = s.reconcile(c.Parent, &out, requests); err != nil {
+		return EndBlockResolution{}, err
+	}
+	return out, s.Tree.Err()
 }
 func (s *BidState) consumeRequests(c RequestContext, requests []protocol.HubRequest) (EndBlockResolution, error) {
 	if len(requests) > protocol.MaxRequestPrefix {
 		return EndBlockResolution{}, errors.New("oversized Hub prefix")
 	}
-	var handedOver [protocol.MaxSequencers + 1]bool
+	handedOver := make(map[uint64]bool)
+	var proposals []protocol.HubRequest
 	var outcomes EndBlockResolution
 	if err := s.expirePendingKeys(c.Height, &outcomes); err != nil {
 		return EndBlockResolution{}, err
@@ -71,13 +108,36 @@ func (s *BidState) consumeRequests(c RequestContext, requests []protocol.HubRequ
 		return EndBlockResolution{}, err
 	}
 	for _, r := range requests {
-		transferred := r.Entity <= protocol.MaxSequencers && handedOver[r.Entity]
+		if !protocol.ValidRequestKind(r.Kind) {
+			return EndBlockResolution{}, errors.New("unsupported request kind")
+		}
+		if r.Kind == protocol.SetParameters && r.Entity == 2 {
+			proposals = append(proposals, r)
+		}
+		transferred := handedOver[r.Entity]
 		accepted, err := s.consumeRequest(c, r, transferred, &outcomes)
 		if err != nil {
 			return EndBlockResolution{}, err
 		}
 		if accepted && r.Kind == protocol.AcceptOwner {
 			handedOver[r.Entity] = true
+		}
+	}
+	// Test every increase against the final working membership and the same parent threshold.
+	for _, r := range proposals {
+		if r.Values[0] > c.Parent.MinBond && !s.hasRecoverable(r.Values[0], nil) {
+			continue
+		}
+		if !s.parameters(2, r.Values) {
+			continue
+		}
+		rec, ok := s.Request(r.Sequence)
+		if !ok {
+			return EndBlockResolution{}, errors.New("missing governance request")
+		}
+		rec.recordOutcome(c, true)
+		if err := storeItem(&s.Tree, RequestRecordNamespace, r.Sequence, &rec); err != nil {
+			return EndBlockResolution{}, err
 		}
 	}
 	if len(outcomes.KeyRevealFees) > MaxKeyRevealFeeResolutions {
@@ -263,9 +323,9 @@ func (s *BidState) consumeRequest(c RequestContext, r protocol.HubRequest, trans
 		} else {
 			outcomes.resolveKey(r, KeyRevealFeeReject, false)
 		}
-	case r.Kind == protocol.FundRewards || r.Kind == protocol.TopUp:
+	case r.Kind == protocol.FundRewards || r.Kind == protocol.TopUp || r.Kind == protocol.TopUpBid:
 		outcomes.Deposits = append(outcomes.Deposits, protocol.DepositResolution{Request: r, Accepted: accepted})
-	case accepted && (r.Kind == protocol.Exit || r.Kind == protocol.AcceptOwner):
+	case accepted && (r.Kind == protocol.Exit || r.Kind == protocol.ForceRemoveSequencer || r.Kind == protocol.AcceptOwner):
 		sequence, err := s.PendingRotationBySequencer(r.Entity)
 		if err != nil {
 			return false, err
@@ -296,7 +356,7 @@ func (r *RequestRecord) recordOutcome(c RequestContext, accepted bool) {
 		return
 	}
 	switch r.Kind {
-	case protocol.WithdrawPrincipal, protocol.ClaimBid, protocol.ClaimReward:
+	case protocol.WithdrawPrincipal, protocol.WithdrawBidBalance:
 		r.Status = Reserved
 		r.AcceptedHeight, r.AcceptedTime = c.Height, c.Time
 	default:
@@ -305,45 +365,94 @@ func (r *RequestRecord) recordOutcome(c RequestContext, accepted bool) {
 }
 
 func (s *BidState) applyRequest(c RequestContext, r protocol.HubRequest, rec *RequestRecord, transferred bool, key protocol.KeyRecord) (bool, error) {
-	m, exists := s.Members[r.Entity]
-	parent, parentExists := c.Parent.Members[r.Entity]
-	owner := !transferred && parentExists && parent.Owner == Address(r.Applicant) && m.Owner == parent.Owner
 	switch r.Kind {
-	case protocol.FundRewards:
-		if r.Entity != 0 || r.GweiAmount == 0 || r.GweiAmount > math.MaxUint64-s.Custody.RewardPoolGwei {
-			return false, nil
-		}
-		s.Custody.RewardPoolGwei += r.GweiAmount
-		return true, nil
-	case protocol.TopUp:
-		if !parentExists || m.Exiting || m.CreationHeight >= r.EnqueuedHeight || r.GweiAmount == 0 || r.GweiAmount > math.MaxUint64-s.Custody.BondGwei {
-			return false, nil
-		}
-		m.ActiveGwei += r.GweiAmount
-		m.Qualify(c.Parent.MinBond)
-		s.Custody.BondGwei += r.GweiAmount
-	case protocol.CreateSequencer:
-		if !s.canCreateSequencer(r) {
-			return false, nil
-		}
-		r.Entity = uint64(len(s.Members) + 1)
-		rec.Entity = r.Entity
-		m = Member{Key: key, Owner: Address(r.Applicant), Beneficiary: Address(r.Beneficiary), CreationHeight: c.Height, Permission: true, ActiveGwei: r.GweiAmount}
-		m.Qualify(c.Parent.MinBond)
-		s.Custody.BondGwei += r.GweiAmount
-	case protocol.WithdrawPrincipal, protocol.ClaimBid, protocol.ClaimReward:
-		return s.reserveRequest(r, rec, c.Time, c.ExecutionHeight, c.Parent.Delay, c.Parent.MinBond, owner)
 	case protocol.SetParameters:
+		if r.Entity == 2 {
+			return false, nil
+		}
 		return s.parameters(r.Entity, r.Values), nil
 	case protocol.AppointValidator:
 		return s.appointValidator(r.Recipient, key)
-	default:
-		if !exists || !applyRole(c, r, &m, parent, owner, s, key) {
+	case protocol.FundRewards:
+		if r.Entity != 0 || r.Applicant != protocol.TreasuryAddress() || r.Recipient != (common.Address{}) || r.GweiAmount == 0 || r.GweiAmount > math.MaxUint64-s.Custody.RewardPoolGwei {
+			return false, errors.New("invalid reward pool funding or overflow")
+		}
+		s.Custody.RewardPoolGwei += r.GweiAmount
+		return true, nil
+	case protocol.CreateSequencer:
+		return s.activateSequencer(c.Height, r, rec, key)
+	}
+	if r.Kind == protocol.TopUp || r.Kind == protocol.TopUpBid {
+		if r.Applicant == (common.Address{}) || r.Recipient != r.Applicant || r.GweiAmount == 0 {
+			return false, errors.New("invalid member deposit")
+		}
+	}
+	if r.Entity > c.Parent.LastSequencerIndex {
+		return false, nil
+	}
+	m, exists, err := s.loadMember(r.Entity)
+	if err != nil || !exists {
+		return false, err
+	}
+	parent, ok, err := c.Parent.MemberAt(r.Entity)
+	if err != nil || !ok {
+		return false, err
+	}
+	if parent.CreationHeight >= r.EnqueuedHeight {
+		return false, nil
+	}
+	owner := !transferred && parent.Owner == Address(r.Applicant) && m.Owner == parent.Owner
+	switch r.Kind {
+	case protocol.TopUp, protocol.TopUpBid:
+		if !owner || m.Exiting {
 			return false, nil
+		}
+		balance, total := &m.ActiveGwei, &s.Custody.BondGwei
+		if r.Kind == protocol.TopUpBid {
+			balance, total = &m.BidBalanceGwei, &s.Custody.BidBalanceGwei
+		}
+		if r.GweiAmount > math.MaxUint64-*balance || r.GweiAmount > math.MaxUint64-*total {
+			return false, nil
+		}
+		*balance += r.GweiAmount
+		*total += r.GweiAmount
+	case protocol.WithdrawPrincipal, protocol.WithdrawBidBalance:
+		return s.reserveRequest(r, rec, c.Time, c.ExecutionHeight, c.Parent.Delay, owner)
+	default:
+		if !c.Parent.IsRegistered(r.Entity) || !s.IsRegistered(r.Entity) || !applyRole(c, r, &m, parent, owner, s, key) {
+			return false, s.Tree.Err()
 		}
 	}
 	s.Members[r.Entity] = m
 	return true, s.putMember(r.Entity, m)
+}
+
+func (s *BidState) activateSequencer(height uint64, r protocol.HubRequest, rec *RequestRecord, key protocol.KeyRecord) (bool, error) {
+	if !s.canCreateSequencer(r) {
+		return false, s.Tree.Err()
+	}
+	i := s.LastSequencerIndex + 1
+	for _, ns := range []uint16{IdentityNamespace, SequencerBondNamespace, DisciplineNamespace, NominationNamespace} {
+		if s.Tree.leafAt(hash(keyDomain, s.Tree.network[:], le16(ns), indexKey(i))) != nil {
+			return false, errors.New("allocated member path")
+		}
+	}
+	rec.Entity = i
+	m := Member{Key: key, Owner: Address(r.Applicant), Beneficiary: Address(r.Beneficiary), CreationHeight: height, Permission: true, ActiveGwei: r.GweiAmount}
+	s.Custody.BondGwei += r.GweiAmount
+	s.Members[i] = m
+	s.Registered = append(s.Registered, i)
+	s.LastSequencerIndex = i
+	return true, s.putMember(i, m)
+}
+
+func (s *BidState) hasRecoverable(minimum uint64, except *uint64) bool {
+	for _, i := range s.Registered {
+		if (except == nil || i != *except) && s.Members[i].Recoverable(minimum) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *BidState) appointValidator(beneficiary common.Address, key protocol.KeyRecord) (bool, error) {
@@ -351,7 +460,7 @@ func (s *BidState) appointValidator(beneficiary common.Address, key protocol.Key
 		return false, nil
 	}
 	if s.ValidatorKey.KeyID != key.KeyID {
-		if s.keyInUse(key.KeyID, 0) {
+		if s.keyInUse(key.KeyID) {
 			return false, nil
 		}
 		if _, err := s.commitKey(key); err != nil {
@@ -365,14 +474,17 @@ func (s *BidState) appointValidator(beneficiary common.Address, key protocol.Key
 
 func applyRole(c RequestContext, r protocol.HubRequest, m *Member, parent Member, owner bool, s *BidState, key protocol.KeyRecord) bool {
 	switch r.Kind {
-	case protocol.Exit:
-		if !owner || m.Exiting {
+	case protocol.Exit, protocol.ForceRemoveSequencer:
+		if r.Kind == protocol.Exit && !owner || r.Kind == protocol.ForceRemoveSequencer && m.ActiveGwei >= c.Parent.MinBond {
 			return false
 		}
+		pos, _ := slices.BinarySearch(s.Registered, r.Entity)
+		s.Registered = slices.Delete(s.Registered, pos, pos+1)
+		m.Nomination = Nomination{}
 		m.Exiting = true
-		m.Qualify(c.Parent.MinBond)
+		m.Exited = m.settled()
 	case protocol.ApproveSequencer, protocol.RevokeSequencer:
-		if m.Exiting {
+		if r.Kind == protocol.RevokeSequencer && m.Recoverable(c.Parent.MinBond) && !s.hasRecoverable(c.Parent.MinBond, &r.Entity) {
 			return false
 		}
 		m.Permission = r.Kind == protocol.ApproveSequencer
@@ -382,9 +494,10 @@ func applyRole(c RequestContext, r protocol.HubRequest, m *Member, parent Member
 		}
 		m.SlashRestricted = false
 	case protocol.SetSequencerKey:
-		if !owner || m.Exiting || m.Key.KeyID == key.KeyID || s.keyInUse(key.KeyID, r.Entity) {
+		if !owner || m.Exiting || m.Key.KeyID == key.KeyID || s.keyInUse(key.KeyID) {
 			return false
 		}
+		s.Tree.removeTyped(SequencerByKeyNamespace, m.Key.KeyID[:])
 		m.Key = key
 	case protocol.ConfigurePayout:
 		if !owner || m.Exiting || r.Recipient == (common.Address{}) {
@@ -421,16 +534,12 @@ func transferOwner(r protocol.HubRequest, m *Member, parent Member, owner bool) 
 
 // The working role table owns occupied keys. The retained KeyRecords are
 // historical verification material and place no restriction on later reuse.
-func (s *BidState) keyInUse(keyID protocol.Hash, except uint64) bool {
-	if s.ValidatorKey.KeyID == keyID {
+func (s *BidState) keyInUse(id protocol.Hash) bool {
+	if s.ValidatorKey.KeyID == id {
 		return true
 	}
-	for i, m := range s.Members {
-		if i != except && keyID == m.Key.KeyID {
-			return true
-		}
-	}
-	return false
+	_, found := readLedgerValue[uint64](&s.Tree, SequencerByKeyNamespace, id[:])
+	return found
 }
 
 func (s *BidState) parameters(family uint64, v [5]uint64) bool {
@@ -442,10 +551,10 @@ func (s *BidState) parameters(family uint64, v [5]uint64) bool {
 		}
 		s.DA = p
 	case 2:
-		if v[0] == 0 || v[1] == 0 || v[2] > v[0] || v[3] != 0 || v[4] != 0 {
+		if !ValidAuction(v[0], v[1], v[2], v[3], v[4]) {
 			return false
 		}
-		s.MinBond, s.MaxBid, s.SlashGwei = v[0], v[1], v[2]
+		s.MinBond, s.MaxBid, s.SlashGwei, s.MaxBondGwei, s.MaxBondBoostBPS = v[0], v[1], v[2], v[3], v[4]
 	case 3:
 		if v[1] > MaxDurationSeconds || v[2] > MaxDurationSeconds || v[3] != 0 || v[4] != 0 {
 			return false
@@ -478,4 +587,95 @@ func (s *BidState) parameters(family uint64, v [5]uint64) bool {
 		return false
 	}
 	return true
+}
+
+// Reconstruct the five custody components from deposits, new reservations and
+// the parent FIFO. Independently compare member deltas over touched indices.
+func (s *BidState) reconcile(parent *BidState, out *EndBlockResolution, requests []protocol.HubRequest) error {
+	if err := s.validateRegistered(); err != nil {
+		return err
+	}
+	var active, bid, pending, pool big.Int
+	amounts := []*big.Int{&active, &bid, &pending, &pool}
+	add := func(v *big.Int, x uint64) { v.Add(v, new(big.Int).SetUint64(x)) }
+	sub := func(v *big.Int, x uint64) { v.Sub(v, new(big.Int).SetUint64(x)) }
+	for _, d := range out.Deposits {
+		if !d.Accepted {
+			continue
+		}
+		switch d.Request.Kind {
+		case protocol.TopUp, protocol.CreateSequencer:
+			add(&active, d.Request.GweiAmount)
+		case protocol.TopUpBid:
+			add(&bid, d.Request.GweiAmount)
+		case protocol.FundRewards:
+			add(&pool, d.Request.GweiAmount)
+		}
+	}
+	for _, r := range requests {
+		if r.Kind != protocol.WithdrawPrincipal && r.Kind != protocol.WithdrawBidBalance {
+			continue
+		}
+		rec, ok := s.Request(r.Sequence)
+		if !ok {
+			return errors.New("missing withdrawal record")
+		}
+		if rec.Status == Reserved {
+			if r.Kind == protocol.WithdrawPrincipal {
+				sub(&active, r.GweiAmount)
+			} else {
+				sub(&bid, r.GweiAmount)
+			}
+			add(&pending, r.GweiAmount)
+		}
+	}
+	for j := parent.Ledger.Meta.Head; j < s.Ledger.Meta.Head; j++ {
+		seq := readItem[uint64](&parent.Tree, PaymentItemNamespace, j)
+		r, ok := parent.Request(seq)
+		if !ok {
+			return errors.New("missing paid principal")
+		}
+		sub(&pending, r.Amount)
+	}
+	sub(&pool, out.Rewards.PaidFixedRewardGwei)
+	sub(&bid, out.Rewards.BidGwei)
+	prior := parent.Custody
+	final := s.Custody
+	if final.PendingPenaltyGwei != 0 {
+		return errors.New("unreleased penalty")
+	}
+	for j, v := range amounts {
+		add(v, []uint64{prior.BondGwei, prior.BidBalanceGwei, prior.UnpaidPrincipalGwei, prior.RewardPoolGwei}[j])
+		if !v.IsUint64() || v.Uint64() != []uint64{final.BondGwei, final.BidBalanceGwei, final.UnpaidPrincipalGwei, final.RewardPoolGwei}[j] {
+			return errors.New("custody settlement mismatch")
+		}
+	}
+	return s.reconcileMembers(parent, out, amounts[:3])
+}
+
+func (s *BidState) reconcileMembers(parent *BidState, out *EndBlockResolution, totals []*big.Int) error {
+	for _, i := range slices.Sorted(maps.Keys(s.Members)) {
+		m := s.Members[i]
+		old, _, err := parent.MemberAt(i)
+		if err != nil {
+			return err
+		}
+		if m.HubIdentity(i) != old.HubIdentity(i) {
+			out.Identities = append(out.Identities, m.HubIdentity(i))
+		}
+		for j, v := range totals {
+			v.Sub(v, new(big.Int).SetUint64([]uint64{m.ActiveGwei, m.BidBalanceGwei, m.PendingGwei}[j]))
+			v.Add(v, new(big.Int).SetUint64([]uint64{old.ActiveGwei, old.BidBalanceGwei, old.PendingGwei}[j]))
+		}
+	}
+	prior := parent.Custody
+	for j, v := range totals {
+		if !v.IsUint64() || v.Uint64() != []uint64{prior.BondGwei, prior.BidBalanceGwei, prior.UnpaidPrincipalGwei}[j] {
+			return errors.New("member custody mismatch")
+		}
+	}
+	if len(out.Identities) > MaxIdentityUpdates {
+		return errors.New("too many identity updates")
+	}
+	return nil
 }

@@ -36,6 +36,7 @@ import (
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/testgenesis"
+	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
 )
@@ -43,7 +44,7 @@ import (
 func TestMaximumNormalRevealDictionary(t *testing.T) {
 	t.Parallel()
 	f := newRequestNodes(t, testgenesis.Approved(t))
-	f.normal(f.creationTransactions(protocol.MaxKeyRevealsPerCandidate, 1)...)
+	f.normal(f.creationTransactions(protocol.MaxKeyRevealsPerCandidate, f.n.native.MinBond)...)
 	reveals := f.creationReveals(1, protocol.MaxKeyRevealsPerCandidate)
 	f.withReveals(reveals)
 	domain := protocol.BlockIDDomain(f.n.profile.BlockDomain)
@@ -75,7 +76,11 @@ func TestMaximumNormalRevealDictionary(t *testing.T) {
 func TestMaximumEvidenceRecord(t *testing.T) {
 	t.Parallel()
 
-	f := newRequestHistory(t, testgenesis.Approved(t))
+	// Keep 14 authenticated openings in the carrier's public-key dictionary.
+	image, m := auctionGenesis(t, 50)
+	f := newRequestHistory(t, image)
+	f.Manifest = m
+	growSequencers(t, f, m, protocol.MaxSequencers)
 	offers := fullResourceBidSet(t, f)
 	before := f.n.head
 	evidence := sha3.SumSHAKE256([]byte("Metis M0.8 maximum candidate"), protocol.MinCandidateBytes)
@@ -260,15 +265,55 @@ func TestRecordSizeEnvelope(t *testing.T) {
 	}
 }
 
+func auctionGenesis(t *testing.T, count int) (*genesis.Image, *genesis.Manifest) {
+	t.Helper()
+	m, err := jsonfile.Read[genesis.Manifest]("../spec/genesis/manifest.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.MinBondGwei, m.MaxBidGwei, m.Economics.SlashGwei = 100, 200, 1
+	m.MaxBondGwei, m.MaxBondBoostBPS = 1000, 2000
+	for _, member := range m.Sequencers {
+		m.LiquidGwei += member.BondGwei + member.BidBalanceGwei
+	}
+	m.Sequencers = m.Sequencers[:min(count, len(m.Sequencers))]
+	for i := range count {
+		if i >= len(m.Sequencers) {
+			key, err := crypto.ToECDSA(common.Hash{31: byte(100 + i)}.Bytes())
+			if err != nil {
+				t.Fatal(err)
+			}
+			fixture := testkeys.Key{Private: key}
+			pub, owner := fixture.PublicKey(), fixture.Address()
+			digest := protocol.SequencerGenesisProofDigest(protocol.NetworkInstanceID(m.Instance), uint64(i), owner, owner, pub)
+			pop, err := fixture.SignDigest(t.Context(), digest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.Sequencers = append(m.Sequencers, genesis.Member{Owner: owner,
+				Algorithm: pub.Algorithm, Key: pub.PublicKey, ProofOfPossession: hexutil.Bytes(pop), Beneficiary: owner,
+			})
+		}
+		member := &m.Sequencers[i]
+		member.BondGwei, member.BidBalanceGwei = 200, 200
+		m.LiquidGwei -= member.BondGwei + member.BidBalanceGwei
+	}
+	data, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "manifest.json")
+	if err := os.WriteFile(file, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return testgenesis.FreshPackage(t, file), &m
+}
+
 func fullResourceBidSet(t *testing.T, f *requestHistory) []consensus.Offer {
 	t.Helper()
-	setup := f.creationTransactions(protocol.MaxSequencers-2, f.n.native.MinBond+1)
-	var permissions [][]byte
-	offers := []consensus.Offer{{Index: 2, Signer: f.other, Input: protocol.Input{BidGwei: 1}}}
-	for i := 3; i <= protocol.MaxSequencers; i++ {
-		key := byte(i + 7)
-		permissions = append(permissions, f.tx(4, f.n.frozen.Hub, 0, "authorizeSequencer", uint64(i), true))
-		signer := sequencerSigner(t, t.TempDir(), key)
+	offers := []consensus.Offer{{Index: 1, Signer: f.other, Input: protocol.Input{BidGwei: 1}}}
+	for i := 2; i < protocol.MaxSequencers; i++ {
+		signer := sequencerSigner(t, t.TempDir(), byte(100+i))
 		t.Cleanup(func() {
 			if err := signer.Close(); err != nil {
 				t.Error(err)
@@ -276,9 +321,106 @@ func fullResourceBidSet(t *testing.T, f *requestHistory) []consensus.Offer {
 		})
 		offers = append(offers, consensus.Offer{Index: uint64(i), Signer: signer, Input: protocol.Input{BidGwei: 1}})
 	}
-	f.normal(setup...)
-	f.withReveals(f.creationReveals(1, protocol.MaxSequencers-2), permissions...)
 	return offers
+}
+
+// Genesis and dynamic growth exercise the same bidder set. Separate applicant
+// keys pay for creation and later activate a positive bidding budget.
+func TestBatchedSequencerGrowth(t *testing.T) {
+	t.Parallel()
+	img, manifest := auctionGenesis(t, 2)
+	f := newRequestHistory(t, img)
+	f.Manifest = manifest
+	growSequencers(t, f, manifest, 18, 34, 50, 64)
+	offers := append(fullResourceBidSet(t, f), consensus.Offer{Index: 0, Signer: f.seq, Input: protocol.Input{BidGwei: 2}})
+	raw, err := f.n.ProduceAuction(t.Context(), &f.clock, f.val, offers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := protocol.DecodeRecord(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkFullAuctionReceipts(t, f, r)
+	f.installRecord(raw)
+}
+
+func growSequencers(t *testing.T, f *requestHistory, manifest *genesis.Manifest, targets ...int) {
+	t.Helper()
+	hub := f.n.frozen.Hub
+	const bond = 200
+	const applicantSeed = 30
+	const operatorSeed = 100
+	// Two 4M gas calls fit inside each applicant's 12M Gwei allotment at
+	// the development BaseFee. Reserve the creation Bond separately.
+	ownerCall := func(key testkeys.Key, nonce uint64, value *big.Int, method string, args ...any) []byte {
+		t.Helper()
+		data, err := f.hub.Pack(method, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx, err := types.SignNewTx(key.Private, types.LatestSigner(f.n.config), &types.DynamicFeeTx{
+			ChainID: f.n.config.ChainID, Nonce: nonce, GasTipCap: big.NewInt(1), GasFeeCap: big.NewInt(2 * params.GWei),
+			Gas: 4_000_000, To: &hub, Value: value, Data: data,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := tx.MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	key := func(seed int) testkeys.Key {
+		t.Helper()
+		private, err := crypto.ToECDSA(common.Hash{31: byte(seed)}.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return testkeys.Key{Private: private}
+	}
+	start := len(manifest.Sequencers)
+	initial := f.tx(3, manifest.HubOwner, 80_000_000, "")
+	for _, end := range targets {
+		var txs [][]byte
+		if start == len(manifest.Sequencers) {
+			txs = append(txs, initial)
+		}
+		first := f.n.native.ConsumedSequence + 1
+		for i := start; i < end; i++ {
+			payer, operator := key(applicantSeed+i), key(operatorSeed+i)
+			value := new(big.Int).Add(f.keyRevealCharge(), big.NewInt(bond*params.GWei))
+			txs = append(txs, f.tx(3, payer.Address(), 12_000_000+bond, ""),
+				f.tx(4, hub, 0, "authorizeSequencerCreation", payer.Address()),
+				ownerCall(payer, 0, value, "createSequencer", payer.Address(), payer.Address(), f.keyID(operator.PublicKey().PublicKey), uint64(bond), new(big.Int)))
+		}
+		f.normal(txs...)
+		if len(f.n.native.Registered) != start {
+			t.Fatal("admission allocated a member")
+		}
+		var reveals []revealFixture
+		for i := start; i < end; i++ {
+			reveals = append(reveals, f.reveal(first+uint64(i-start), key(operatorSeed+i).Private))
+		}
+		f.withReveals(reveals)
+		if len(f.n.native.Registered) != end {
+			t.Fatal("activation count", len(f.n.native.Registered), end)
+		}
+		for i := uint64(start); i < uint64(end); i++ {
+			if f.n.native.ValidateBid(i, 0) != nil || f.n.native.ValidateBid(i, 1) == nil {
+				t.Fatal("incorrect initial bidding capacity", i)
+			}
+		}
+		start = end
+	}
+	for start := len(manifest.Sequencers); start < protocol.MaxSequencers; start += protocol.MaxRequestPrefix {
+		var txs [][]byte
+		for i := start; i < min(start+protocol.MaxRequestPrefix, protocol.MaxSequencers); i++ {
+			txs = append(txs, ownerCall(key(applicantSeed+i), 1, big.NewInt(2*params.GWei), "topUpBid", uint64(i)))
+		}
+		f.normal(txs...)
+	}
 }
 
 // These fixtures submit the highest bid last, after every other eligible member.
@@ -308,9 +450,36 @@ func checkFullAuctionReceipts(t *testing.T, f *requestHistory, r *protocol.Recor
 
 // Exercise full bid sets, the Amsterdam data floor and a signed recovery notice.
 func TestMaximumRecoveryRecords(t *testing.T) {
-	t.Parallel()
+	maximumRecovery(t, protocol.Normal, protocol.NoReveal, protocol.InvalidPayload)
+}
 
-	f := newRequestHistory(t, testgenesis.Approved(t))
+func TestMaximumRecoveryNormal(t *testing.T)         { maximumRecovery(t, protocol.Normal) }
+func TestMaximumRecoveryNoReveal(t *testing.T)       { maximumRecovery(t, protocol.NoReveal) }
+func TestMaximumRecoveryInvalidPayload(t *testing.T) { maximumRecovery(t, protocol.InvalidPayload) }
+
+func maximumRecovery(t *testing.T, outcomes ...protocol.CommitResult) {
+	t.Helper()
+	t.Parallel()
+	var image *genesis.Image
+	var m *genesis.Manifest
+	if source := os.Getenv("METIS_GENESIS_SOURCE_DIR"); source != "" {
+		manifest, err := genesis.ReadManifest(filepath.Join(source, "manifest.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(manifest.Sequencers) == protocol.MaxSequencers {
+			image, m = testgenesis.Approved(t), &manifest
+		}
+	}
+	if image == nil {
+		image, m = auctionGenesis(t, protocol.MaxSequencers)
+	}
+	f := newRequestHistory(t, image)
+	f.Manifest = m
+	if len(outcomes) > 1 {
+		f.normal()
+		f.normal()
+	}
 	others := fullResourceBidSet(t, f)
 	to := common.HexToAddress("0xabcd")
 	input := protocol.Input{BidGwei: 2}
@@ -343,18 +512,20 @@ func TestMaximumRecoveryRecords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, kind := range []protocol.CommitResult{protocol.Normal, protocol.NoReveal, protocol.InvalidPayload} {
-		winner := consensus.Offer{Index: 1, Signer: f.seq, Input: input}
+	for _, kind := range outcomes {
+		winner := consensus.Offer{Index: 0, Signer: f.seq, Input: input}
 		// Jail the second sequencer on the silent height, leaving the original winner eligible.
 		offers := append([]consensus.Offer(nil), others...)
 		if kind == protocol.NoReveal {
-			offers[0] = consensus.Offer{Index: 1, Signer: f.seq, Input: protocol.Input{BidGwei: 1}}
-			winner = consensus.Offer{Index: 2, Signer: f.other, Input: protocol.Input{BidGwei: 2}}
+			offers[0] = consensus.Offer{Index: 0, Signer: f.seq, Input: protocol.Input{BidGwei: 1}}
+			winner = consensus.Offer{Index: 1, Signer: f.other, Input: protocol.Input{BidGwei: 2}}
 		}
 		if kind == protocol.InvalidPayload {
 			// Advance the parent beyond the second sequencer’s jail before collecting all bids.
-			f.clock += testClock(f.n.native.JailSeconds + 1)
-			f.normal()
+			if len(outcomes) > 1 {
+				f.clock += testClock(f.n.native.JailSeconds + 1)
+				f.normal()
+			}
 			winner = malformedResourceOffer(f, bytes.Repeat([]byte{0xff}, protocol.MinCandidateBytes))
 		}
 		deliver := winner.Deliver
@@ -417,8 +588,7 @@ func TestMaximumRecoveryRecords(t *testing.T) {
 		if err := rlp.DecodeBytes(encoded, &w); err != nil {
 			t.Fatal(err)
 		}
-		// Each member opens four role and economic leaves plus its KeyRecord. The shared openings include the validator KeyRecord and execution parameters.
-		if kind != protocol.Normal && (len(w.Proof.Leaves) != 5*protocol.MaxSequencers+11 || w.EL != nil && len(w.EL.State) != 0) {
+		if len(w.NativeValues) != len(m.Sequencers)+1 || len(w.Proof.Leaves) == 0 || kind != protocol.Normal && w.EL != nil && len(w.EL.State) != 0 {
 			t.Fatalf("unexpected discipline witness: %d leaves", len(w.Proof.Leaves))
 		}
 		t.Logf("kind=%d nativeLeaves=%d bitmapBytes=%d helperBytes=%d witnessRLP=%d", kind, len(w.Proof.Leaves), len(w.Proof.Bitmap), len(w.Proof.Helpers), len(encoded))
@@ -444,13 +614,13 @@ func malformedResourceOffer(f *requestHistory, evidence []byte) consensus.Offer 
 	return attributedOffer(f, evidence, common.Hash{})
 }
 func attributedOffer(f *requestHistory, evidence []byte, hash common.Hash) consensus.Offer {
-	return consensus.Offer{Index: 1, Submit: func(ctx context.Context, o protocol.Open, _ protocol.NativeSignature) (protocol.SignedBid, error) {
+	return consensus.Offer{Index: 0, Submit: func(ctx context.Context, o protocol.Open, _ protocol.NativeSignature) (protocol.SignedBid, error) {
 		id, err := o.AuctionID()
 		if err != nil {
 			return protocol.SignedBid{}, err
 		}
 		d := protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, evidence)
-		b := protocol.Bid{ExecutionHash: hash, SequencerKeyID: f.n.native.Members[1].Key.KeyID, AuctionID: id, SequencerIndex: 1, Amount: 2, Payload: protocol.PayloadCommitment(protocol.Hash(id), d, nil)}
+		b := protocol.Bid{ExecutionHash: hash, SequencerKeyID: f.n.native.Members[0].Key.KeyID, AuctionID: id, SequencerIndex: 0, Amount: 2, Payload: protocol.PayloadCommitment(protocol.Hash(id), d, nil)}
 		sig, err := f.seq.SignBid(ctx, &o, &b, evidence, &f.clock)
 		return protocol.SignedBid{Bid: b, Signature: sig, Descriptor: d}, err
 	}, Deliver: func(context.Context, protocol.SignedSelection, protocol.DeliveryRecovery) (consensus.Delivery, error) {
@@ -861,7 +1031,7 @@ func TestExecutionBlockSize(t *testing.T) {
 			length += want - int(candidate.Block.Size())
 			input.Transactions[last] = f.resourceTx(uint64(last), 9_000_000, &to, make([]byte, length))
 		}
-		tr, err := f.n.PreExecuteNormal(t.Context(), &o, 1, &input)
+		tr, err := f.n.PreExecuteNormal(t.Context(), &o, 0, &input)
 		var oversized *execution.BlockSizeError
 		if tr == nil || (want > params.MaxBlockSize && (!errors.As(err, &oversized) || oversized.Excess != 1)) || (want <= params.MaxBlockSize && err != nil) {
 			t.Fatalf("size %d: %v", want, err)
@@ -876,7 +1046,7 @@ func TestExecutionBlockSize(t *testing.T) {
 	if err != nil || len(raw) > protocol.MaxCandidateBytes {
 		t.Fatal(len(raw), err)
 	}
-	rec := protocol.Record{Open: o, OriginalInput: raw, Winner: protocol.SignedBid{Descriptor: protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, raw), Bid: protocol.Bid{Amount: 2, SequencerIndex: 1}}}
+	rec := protocol.Record{Open: o, OriginalInput: raw, Winner: protocol.SignedBid{Descriptor: protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, raw), Bid: protocol.Bid{Amount: 2, SequencerIndex: 0}}}
 	if _, predicate, err := f.n.round().CheckCandidate(t.Context(), &rec); err != nil || predicate != consensus.InvalidExecutionBlockSize {
 		t.Fatal("size must precede hash", predicate, err)
 	}
@@ -891,7 +1061,7 @@ func TestExecutionBlockSize(t *testing.T) {
 		}
 	})
 	prices := consensus.PoolBidPrices{Mode: "fixed", Fixed: consensus.FixedBidPrices{FundedGwei: 2}}
-	bid, err := f.n.BuildPoolBid(t.Context(), &f.clock, local, oversizedSelection(input.Transactions), open, sig, 1, prices)
+	bid, err := f.n.BuildPoolBid(t.Context(), &f.clock, local, oversizedSelection(input.Transactions), open, sig, 0, prices)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1088,7 +1258,7 @@ func TestSignedOpenParentBudget(t *testing.T) {
 		}
 		bid.Payload = protocol.PayloadCommitment(protocol.Hash(bid.AuctionID), r.Winner.Descriptor, nil)
 		signer := f.seq
-		if bid.SequencerIndex == 2 {
+		if bid.SequencerIndex == 1 {
 			signer = f.other
 		}
 		r.Winner.Signature = auctionTestSignature(t, signer, protocol.BidSigning, bid)

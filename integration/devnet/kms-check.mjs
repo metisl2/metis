@@ -49,7 +49,11 @@ try {
   const manifestPath = join(source, "manifest.json");
   const manifest = readJSON(manifestPath);
   const operators = new Map();
-  for (const [index, name] of ["validator", "sequencer-a", "sequencer-b"].entries()) {
+  for (const [name, role, roleFlags] of [
+    ["validator", manifest.Validator, ["--role", "validator"]],
+    ["sequencer-a", manifest.Sequencers[0], ["--role", "sequencer", "--index", "0"]],
+    ["sequencer-b", manifest.Sequencers[1], ["--role", "sequencer", "--index", "1"]],
+  ]) {
     const arn = run("aws", [
       "--endpoint-url",
       endpoint,
@@ -64,11 +68,10 @@ try {
       "--output",
       "text",
     ]);
-    const role = index === 0 ? manifest.Validator : manifest.Sequencers[index - 1];
     const flags = ["--instance", manifest.Instance, "--kms-key-arn", arn];
     const key = JSON.parse(run("build/metis-key", ["native", "public", ...flags]));
-    const proofFlags = ["--index", String(index), "--beneficiary", role.Beneficiary];
-    if (index !== 0) proofFlags.push("--owner", role.Owner);
+    const proofFlags = [...roleFlags, "--beneficiary", role.Beneficiary];
+    if (role.Owner) proofFlags.push("--owner", role.Owner);
     role.Algorithm = key.Algorithm;
     role.Key = key.PublicKey;
     role.ProofOfPossession = run("build/metis-key", [

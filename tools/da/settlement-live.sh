@@ -37,6 +37,13 @@ if [[ ${1:-} =~ ^(bridge|asset|eth|metis)$ ]]; then
   bash tools/bridge/lifecycle.sh "$work" "$1"
   exit
 fi
+if [[ ${1:-} == maximum-recovery ]]; then
+  # Bind the deployment to the full set of auction signers and their funded
+  # balances before registering the Genesis anchor on the isolated L1.
+  gzip -dc spec/testvectors/requests/TestMaximumRecoveryRecords.json.gz |
+    jq -e '.Manifest | select((.Sequencers | length) == 64)' > "$work/source/manifest.json"
+  go run ./cmd/metis-node genesis generate --network "$work/source" > "$work/source/commitments.json"
+fi
 node tools/da/deploy-local.mjs "$work"
 mkdir "$work/history"
 if [[ ${1:-} == maximum-recovery ]]; then

@@ -61,7 +61,7 @@ func runArchiveCheck(t *testing.T, work, program, script string) {
 		t.Fatal(err)
 	}
 	defer func() { _ = node.Close() }()
-	pool, err := txpool.New(node.InstalledView, 0)
+	pool, err := txpool.New(node.InstalledView, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

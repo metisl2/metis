@@ -41,7 +41,7 @@ func TestKeyRevealProtocolNegotiation(t *testing.T) {
 	if err := client.Connect(t.Context(), peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()}); err != nil {
 		t.Fatal(err)
 	}
-	prefix := fmt.Sprintf("/metis/%x/%x/%x/dev/1/", auth.Instance[:], auth.ConsensusGenesis[:], auth.ExecutionGenesis[:])
+	prefix := fmt.Sprintf("/metis/%x/%x/%x/dev/2/", auth.Instance[:], auth.ConsensusGenesis[:], auth.ExecutionGenesis[:])
 	for _, tc := range []struct {
 		method method
 		wire   string

@@ -85,7 +85,7 @@ func historicalValidatorRoute(t *testing.T, open protocol.Open, id peer.ID) prot
 	t.Helper()
 	now := wallClock{}.Now()
 	route := protocol.RolePeerRecord{
-		Instance: open.Instance, Role: protocol.RouteRole(0), KeyID: open.ValidatorKeyID,
+		Instance: open.Instance, Role: protocol.ValidatorRole, KeyID: open.ValidatorKeyID,
 		Peer: []byte(id), Issued: now, Expires: now + protocol.RouteLifetimeSeconds,
 	}
 	digest, err := route.SigningDigest()
@@ -243,7 +243,7 @@ func TestSubmitAndInventory(t *testing.T) {
 	peersAtHeightOne := archivedServices(t, "consensus", "consensus")
 	receiver := peersAtHeightOne[0]
 	sender := peersAtHeightOne[1]
-	pool, err := txpool.New(receiver.node.InstalledView, 0)
+	pool, err := txpool.New(receiver.node.InstalledView, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -324,10 +324,10 @@ func TestInstalledHeaderAnnouncement(t *testing.T) {
 	}
 	forged := other
 	forged.Signature = h.Signature
-	if send(forged) != pubsub.ValidationReject || len(local.node.RouteAuthority().Operators) == 0 {
+	if send(forged) != pubsub.ValidationReject || len(local.node.RouteAuthority().Sequencers) == 0 {
 		t.Fatal("unauthenticated header altered authority")
 	}
-	if send(other) != pubsub.ValidationIgnore || len(local.node.RouteAuthority().Operators) != 0 || local.node.Head() != before {
+	if send(other) != pubsub.ValidationIgnore || len(local.node.RouteAuthority().Sequencers) != 0 || local.node.Head() != before {
 		t.Fatal("authenticated conflict did not halt at installed head")
 	}
 	if send(h) != pubsub.ValidationIgnore {
@@ -338,7 +338,7 @@ func TestInstalledHeaderAnnouncement(t *testing.T) {
 func TestPublicGossipAdmission(t *testing.T) {
 	t.Chdir("../..")
 	s := archivedServices(t, "consensus")[0]
-	pool, err := txpool.New(s.node.InstalledView, 0)
+	pool, err := txpool.New(s.node.InstalledView, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -397,7 +397,7 @@ func TestInventoryBudgetCursor(t *testing.T) {
 	t.Chdir("../..")
 	peersAtHeightOne := archivedServices(t, "consensus", "consensus")
 	local := peersAtHeightOne[0]
-	pool, err := txpool.New(local.node.InstalledView, 0)
+	pool, err := txpool.New(local.node.InstalledView, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -680,7 +680,7 @@ func TestActiveObjectsAtInstalledParent(t *testing.T) {
 	if err := other.install(t.Context(), storage.SignedReplay{Record: raw}, nil); !errors.Is(err, consensus.ErrSafetyHalt) {
 		t.Fatalf("final record conflicts with cached Notice: %v", err)
 	}
-	if other.node.Head() != parent || len(other.node.RouteAuthority().Operators) != 0 {
+	if other.node.Head() != parent || len(other.node.RouteAuthority().Sequencers) != 0 {
 		t.Fatal("conflicting final record changed the parent or retained route authority")
 	}
 }
@@ -737,7 +737,7 @@ func TestGatewayPullsValidatorRotation(t *testing.T) {
 				t.Fatal(err)
 			}
 			b := serviceAtDataDir(t, dir, "spec/genesis", "")
-			old := b.node.RouteAuthority().Operators[0]
+			old := b.node.RouteAuthority().Validator
 			b.historyWake = make(chan struct{}, 1)
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
@@ -748,7 +748,7 @@ func TestGatewayPullsValidatorRotation(t *testing.T) {
 			}
 			seeds := []string{seed[0].String()}
 			if mode == "public" {
-				pool, err := txpool.New(b.node.InstalledView, 0)
+				pool, err := txpool.New(b.node.InstalledView, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -769,7 +769,7 @@ func TestGatewayPullsValidatorRotation(t *testing.T) {
 			}
 			b.mu.Lock()
 			defer b.mu.Unlock()
-			if b.node.Head() != source.node.Head() || b.node.RouteAuthority().Operators[0] == old {
+			if b.node.Head() != source.node.Head() || b.node.RouteAuthority().Validator == old {
 				t.Fatal("gateway did not install the successor")
 			}
 			successor, err := crypto.ToECDSA(common.LeftPadBytes([]byte{6}, 32))
@@ -781,7 +781,7 @@ func TestGatewayPullsValidatorRotation(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = signer.Close() }()
-			route, err := source.node.RouteAuthority().Sign(ctx, signer, 0, []byte(source.host.ID()), wallClock{}.Now())
+			route, err := source.node.RouteAuthority().Sign(ctx, signer, protocol.ValidatorRoute(), []byte(source.host.ID()), wallClock{}.Now())
 			if err != nil {
 				t.Fatal(err)
 			}

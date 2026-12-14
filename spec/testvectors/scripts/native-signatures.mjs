@@ -19,6 +19,7 @@ const digest = keccak(
   Buffer.concat([
     domain("METIS_GENESIS_ROLE_POP"),
     raw(genesis.Instance),
+    uintLE(1, 1),
     uintLE(0, 8),
     Buffer.alloc(20),
     raw(enrolled.Beneficiary),

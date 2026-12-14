@@ -212,7 +212,7 @@ func TestArchivePruneSignedConflict(t *testing.T) {
 	if _, err := full.replayArchive(t.Context(), fork.host.ID(), full.node.GenesisArchiveCursor(), full.node.Head().H); !errors.Is(err, consensus.ErrSafetyHalt) {
 		t.Fatal("signed conflict failed to halt Full", err)
 	}
-	if _, err := full.node.ExportBundle(1); err != nil || len(full.node.RouteAuthority().Operators) != 0 {
+	if _, err := full.node.ExportBundle(1); err != nil || len(full.node.RouteAuthority().Sequencers) != 0 {
 		t.Fatal("lost witness or retained signing authority", err)
 	}
 }
@@ -590,7 +590,7 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 		}
 		defer func() { _ = signer.Close() }()
 		peerID := []byte(gateway.host.ID())
-		route, err := consensus.SignPeerRecord(t.Context(), signer, auth.Instance, 0, peerID, head.Time)
+		route, err := consensus.SignPeerRecord(t.Context(), signer, auth.Instance, protocol.ValidatorRoute(), peerID, head.Time)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -617,7 +617,7 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 		}
 		defer func() { _ = reopened.Close() }()
 		if reopened.StateAnchor() != selected || reopened.Head() != head ||
-			!maps.Equal(reopened.RouteAuthority().Operators, auth.Operators) {
+			reopened.RouteAuthority().Validator != auth.Validator || !maps.Equal(reopened.RouteAuthority().Sequencers, auth.Sequencers) {
 			t.Fatal("Gateway restart lost its state anchor, Common Head or role authority")
 		}
 		if _, err := reopened.ExportSignedReplay(1); err != nil {
@@ -697,7 +697,7 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 	archives[1].host.Handle(p2p.History, archives[1].history.Manifest)
 	archives[1].host.Handle(p2p.WitnessPage, archives[1].history.WitnessPage)
 	archives[1].host.Handle(p2p.Chunk, archives[1].history.Chunk)
-	pool, err := txpool.New(full.node.InstalledView, 0)
+	pool, err := txpool.New(full.node.InstalledView, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

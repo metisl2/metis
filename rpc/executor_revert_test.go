@@ -142,7 +142,7 @@ func TestArchivedBatchGasRollback(t *testing.T) {
 		}
 	}
 	failed := signGas(lo)
-	pool, err := txpool.New(node.InstalledView, 0)
+	pool, err := txpool.New(node.InstalledView, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

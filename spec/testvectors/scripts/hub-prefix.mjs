@@ -13,14 +13,38 @@ const word = (value) =>
     ? Buffer.from(value, "ascii").toString("hex").padEnd(64, "0")
     : BigInt(value).toString(16).padStart(64, "0");
 const item = "0x" + word("METIS_REQUEST_KEY_REVEAL") + exportedTopUp.slice(66);
-const withKind = (kind) => pack(item.slice(0, 2 + 3 * 64) + word(kind) + item.slice(2 + 4 * 64));
+const withKind = (kind, changes = {}) => {
+  const words = item.slice(2).match(/.{64}/g);
+  words[3] = word(kind);
+  for (const [i, value] of Object.entries(changes)) words[i] = word(value);
+  return pack("0x" + words.join(""));
+};
 const valid = pack(item);
 const cases = [
   ["valid top-up", valid, "", { sequence: 1, kind: 0, amount: 100, values: [0, 0, 0, 0, 0] }],
-  ["removed request kind", withKind(16), "unsupported or noncanonical Hub request"],
+  ...[16, 17].map((kind) => [
+    "new kind " + kind,
+    withKind(kind),
+    "",
+    { sequence: 1, kind, amount: 100, values: [0, 0, 0, 0, 0] },
+  ]),
+  [
+    "force removal",
+    withKind(18, { 6: 0, 7: 0 }),
+    "",
+    { sequence: 1, kind: 18, amount: 0, values: [0, 0, 0, 0, 0] },
+  ],
+  ["funded removal", withKind(18), "unsupported or noncanonical Hub request"],
+  ["diverted deposit", withKind(16, { 6: 1 }), "unsupported or noncanonical Hub request"],
+  ["missing recipient", withKind(17, { 6: 0 }), "unsupported or noncanonical Hub request"],
+  ["zero withdrawal", withKind(2, { 7: 0 }), "unsupported or noncanonical Hub request"],
+  ["invalid Treasury", withKind(1, { 6: 0 }), "unsupported or noncanonical Hub request"],
+  ["unused payload", withKind(0, { 13: 1 }), "unsupported or noncanonical Hub request"],
+  ["removed request kind 3", withKind(3), "unsupported or noncanonical Hub request"],
+  ["removed request kind 4", withKind(4), "unsupported or noncanonical Hub request"],
   ["outer trailing word", valid + "00".repeat(32), "noncanonical Hub prefix"],
   ["inner trailing word", pack(item + "00".repeat(32)), "invalid Hub item length"],
-  ["unknown kind", withKind(17), "unsupported or noncanonical Hub request"],
+  ["unknown kind", withKind(19), "unsupported or noncanonical Hub request"],
   [
     "retired current schema",
     pack("0x" + word("METIS_REQUEST_CURRENT") + item.slice(66)),

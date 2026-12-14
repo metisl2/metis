@@ -37,6 +37,12 @@ func ApprovedFrom(t testing.TB, sourceDir string) *genesis.Image {
 // with compiler artifacts unavailable to the consumer.
 func FreshPackage(t testing.TB, manifest string) *genesis.Image {
 	t.Helper()
+	return FreshPackageFrom(t, manifest, "../spec/genesis", "../contracts/out")
+}
+
+// FreshPackageFrom uses the authority and evidence from an explicit network directory.
+func FreshPackageFrom(t testing.TB, manifest, network, artifacts string) *genesis.Image {
+	t.Helper()
 	dir := filepath.Dir(manifest)
 	dest, err := os.OpenRoot(dir)
 	if err != nil {
@@ -44,7 +50,7 @@ func FreshPackage(t testing.TB, manifest string) *genesis.Image {
 	}
 	defer func() { _ = dest.Close() }()
 	for _, name := range []string{"authority.json", "evidence.json"} {
-		data, err := fs.ReadFile(os.DirFS("../spec/genesis"), name)
+		data, err := fs.ReadFile(os.DirFS(network), name)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -52,7 +58,7 @@ func FreshPackage(t testing.TB, manifest string) *genesis.Image {
 			t.Fatal(err)
 		}
 	}
-	candidate, err := genesis.Generate(dir, "../contracts/out")
+	candidate, err := genesis.Generate(dir, artifacts)
 	if err != nil {
 		t.Fatal(err)
 	}

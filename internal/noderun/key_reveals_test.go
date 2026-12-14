@@ -93,8 +93,8 @@ func TestKeyRevealPropagation(t *testing.T) {
 		}
 		s.host.Update(s.node.RouteAuthority())
 	}
-	register := func(s *service, index uint64, gateway peer.AddrInfo) {
-		key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{byte(index + 1)}, 32))
+	register := func(s *service, role protocol.RouteIdentity, seed byte, gateway peer.AddrInfo) {
+		key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{seed}, 32))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -106,7 +106,7 @@ func TestKeyRevealPropagation(t *testing.T) {
 		s.mu.Lock()
 		auth := s.node.RouteAuthority()
 		s.mu.Unlock()
-		route, err := auth.Sign(ctx, signer, index, []byte(s.host.ID()), wallClock{}.Now())
+		route, err := auth.Sign(ctx, signer, role, []byte(s.host.ID()), wallClock{}.Now())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -167,7 +167,7 @@ func TestKeyRevealPropagation(t *testing.T) {
 	if usage := bad.host.BackgroundUsage(); usage.PeakStreams != 0 {
 		t.Fatalf("unregistered peer reserved background resources: %+v", usage)
 	}
-	register(b, 2, gateways[0])
+	register(b, protocol.SequencerRoute(1), 3, gateways[0])
 	if _, err := b.host.FetchPublicKeys(ctx, gateways[0].ID, []protocol.KeyRecord{keyRef}); err == nil {
 		t.Fatal("accepted a substituted public-key preimage")
 	}
@@ -206,8 +206,8 @@ func TestKeyRevealPropagation(t *testing.T) {
 	}
 	start(good)
 	validator := core()
-	register(validator, 0, gateways[1])
-	validatorRef := good.node.RouteAuthority().Operators[0]
+	register(validator, protocol.ValidatorRoute(), 1, gateways[1])
+	validatorRef := good.node.RouteAuthority().Validator
 	validatorKeys, err := validator.host.FetchPublicKeys(ctx, gateways[1].ID, []protocol.KeyRecord{validatorRef})
 	if err != nil || len(validatorKeys) != 1 || validatorKeys[0].Reference != validatorRef {
 		t.Fatalf("registered Validator failed to retrieve its key from the gateway: %v", err)
@@ -216,7 +216,7 @@ func TestKeyRevealPropagation(t *testing.T) {
 		t.Fatal("registered Validator was admitted to pending reveal inventory")
 	}
 	start(a)
-	register(a, 1, gateways[1])
+	register(a, protocol.SequencerRoute(0), 2, gateways[1])
 	// Isolate live announcements on the first hop. On the second hop the
 	// receiver joins the healthy gateway after admission and uses inventory.
 	a.host.Handle(p2p.KeyRevealInventory, func(peer.ID, []byte) ([]byte, error) { return nil, nil })
@@ -225,7 +225,7 @@ func TestKeyRevealPropagation(t *testing.T) {
 		t.Fatalf("sequencer RPC submission: %v", err)
 	}
 	wait("gateway did not fetch the announced reveal", func() bool { return entry(good) })
-	register(b, 2, gateways[1])
+	register(b, protocol.SequencerRoute(1), 3, gateways[1])
 	wait("late sequencer did not fetch the inventoried reveal", func() bool { return entry(b) })
 	if err := b.host.Network().ClosePeer(gateways[1].ID); err != nil {
 		t.Fatal(err)
@@ -264,7 +264,7 @@ func TestKeyRevealPropagation(t *testing.T) {
 	if err := good.admitKeyReveal(alternate); err != nil {
 		t.Fatalf("distinct valid PoP admission: %v", err)
 	}
-	register(b, 2, gateways[1])
+	register(b, protocol.SequencerRoute(1), 3, gateways[1])
 	wait("reconnected sequencer did not rescan for the missed reveal", func() bool {
 		b.mu.Lock()
 		defer b.mu.Unlock()

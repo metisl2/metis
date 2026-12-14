@@ -103,14 +103,14 @@ async function run(root, port) {
       "0x6813Eb9362372EEF6200f3b1dbC3f819671cBA69",
       raw,
     );
-    const active = async () =>
-      BigInt((await rpc("sequencer-b", "metis_getSequencer", "0x2")).activeGwei);
-    const before = await active();
+    const bidBalance = async () =>
+      BigInt((await rpc("sequencer-b", "metis_getSequencer", "0x1")).bidBalanceGwei);
+    const before = await bidBalance();
     const tx = await rpc("sequencer-b", "eth_sendRawTransaction", raw);
     const readReceipt = (name) => rpc(name, "eth_getTransactionReceipt", tx);
     receipt = await waitFor(() => readReceipt("sequencer-b"), "committed receipt");
     assert.equal(receipt.status, "0x1");
-    assert.equal(before - (await active()), 2n, "fixed bid settles exactly once");
+    assert.equal(before - (await bidBalance()), 2n, "fixed bid settles exactly once");
     assert.equal(BigInt(receipt.daGasUsed), 128n);
     assert.equal(receipt.daFee, estimate.daFee);
     assert.equal(

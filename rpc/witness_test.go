@@ -74,9 +74,9 @@ func TestArchivedWitnessRPC(t *testing.T) {
 		name          string
 		height, count uint64
 	}{
-		{"wallet-interval", 10, 1},
-		{"full-block-interval", 4, 4},
-		{"state-block-interval", 4, 2},
+		{"wallet-interval", 7, 1},
+		{"full-block-interval", 6, 4},
+		{"state-block-interval", 6, 2},
 	} {
 		t.Run(sample.name, func(t *testing.T) {
 			dir := filepath.Join("../spec/testvectors", sample.name)
@@ -88,7 +88,7 @@ func TestArchivedWitnessRPC(t *testing.T) {
 			if err := n.ReplayDirectory(t.Context(), archive.Name(), sample.height, nil); err != nil {
 				t.Fatal(err)
 			}
-			pool, err := txpool.New(n.InstalledView, 0)
+			pool, err := txpool.New(n.InstalledView, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

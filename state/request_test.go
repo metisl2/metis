@@ -40,11 +40,11 @@ func TestDelayedTopUpUsesEnqueueHeight(t *testing.T) {
 		height uint64
 		want   bool
 	}{{3, false}, {4, false}, {5, true}} {
-		m := Member{CreationHeight: 4, ActiveGwei: 10}
-		parent := BidState{Members: map[uint64]Member{3: m}}
-		next := BidState{Tree: *New(protocol.NetworkInstanceID{}), Members: map[uint64]Member{3: m}}
+		m := Member{Owner: Address(requestOwner), CreationHeight: 4, ActiveGwei: 10}
+		parent := BidState{LastSequencerIndex: 3, Members: map[uint64]Member{3: m}}
+		next := BidState{LastSequencerIndex: 3, Tree: *New(protocol.NetworkInstanceID{}), Members: map[uint64]Member{3: m}}
 		next.Custody.BondGwei = m.ActiveGwei
-		r := protocol.HubRequest{Kind: protocol.TopUp, Entity: 3, GweiAmount: 2, EnqueuedHeight: tc.height}
+		r := protocol.HubRequest{Applicant: requestOwner, Recipient: requestOwner, Kind: protocol.TopUp, Entity: 3, GweiAmount: 2, EnqueuedHeight: tc.height}
 		ok, err := next.applyRequest(RequestContext{Parent: &parent, Height: 6}, r, &RequestRecord{}, false, protocol.KeyRecord{})
 		wantBalance := m.ActiveGwei
 		if tc.want {
@@ -78,9 +78,9 @@ func TestDurationParameterBounds(t *testing.T) {
 func TestRestoreSequencerDuringExit(t *testing.T) {
 	for _, exiting := range []bool{false, true} {
 		m := Member{SlashRestricted: true, Exiting: exiting, ActiveGwei: 10}
-		parent := BidState{Members: map[uint64]Member{1: m}}
-		next := BidState{Tree: *New(protocol.NetworkInstanceID{}), Members: map[uint64]Member{1: m}}
-		ok, err := next.applyRequest(RequestContext{Parent: &parent}, protocol.HubRequest{Kind: protocol.RestoreSequencer, Entity: 1}, &RequestRecord{}, false, protocol.KeyRecord{})
+		parent := BidState{Registered: []uint64{1}, LastSequencerIndex: 1, Members: map[uint64]Member{1: m}}
+		next := BidState{Registered: []uint64{1}, LastSequencerIndex: 1, Tree: *New(protocol.NetworkInstanceID{}), Members: map[uint64]Member{1: m}}
+		ok, err := next.applyRequest(RequestContext{Parent: &parent}, protocol.HubRequest{EnqueuedHeight: 1, Kind: protocol.RestoreSequencer, Entity: 1}, &RequestRecord{}, false, protocol.KeyRecord{})
 		got := next.Members[1]
 		if err != nil || ok == exiting || got.SlashRestricted != exiting || got.Exiting != exiting {
 			t.Fatalf("exiting=%t restored=%t discipline=%+v error=%v", exiting, ok, got.Discipline, err)

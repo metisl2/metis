@@ -52,7 +52,14 @@ func (n *Node) ProduceAuction(ctx context.Context, clock consensus.Clock, valida
 	if err != nil || saved != nil {
 		return saved, err
 	}
-	return n.auction().Produce(ctx, clock, validator, offers)
+	raw, err := n.auction().Produce(ctx, clock, validator, offers)
+	if errors.Is(err, rolesigner.ErrSelectionUnresolved) || errors.Is(err, rolesigner.ErrSigningResponseUnknown) {
+		// The signing journal retains the unresolved responsibility. Stop
+		// live duties without manufacturing conflicting history evidence.
+		n.markHalted()
+		return nil, errors.Join(consensus.ErrSafetyHalt, err)
+	}
+	return raw, err
 }
 
 func (n *Node) resumeProduction(ctx context.Context, validator *rolesigner.Signer) ([]byte, error) {
@@ -185,6 +192,59 @@ func (n *Node) BuildPoolBid(ctx context.Context, clock consensus.Clock, s *roles
 	a := n.auction()
 	a.KeyReveals = n.preferredKeyReveals()
 	return a.BuildPoolBid(ctx, clock, s, p, o, sig, index, prices)
+}
+
+// RaisePoolBid explicitly reprices the prior signed candidate using the
+// same transaction and reveal bytes. Duplicate Open delivery uses BuildPoolBid.
+func (n *Node) RaisePoolBid(ctx context.Context, clock consensus.Clock, s *rolesigner.Signer, o protocol.SignedOpen, prior protocol.SignedBid, amount uint64) (protocol.SignedBid, error) {
+	var zero protocol.SignedBid
+	if err := n.VerifyOpenEnvelope(&o); err != nil {
+		return zero, err
+	}
+	if err := n.CheckSigningHistory(s); err != nil {
+		return zero, err
+	}
+	a := n.auction()
+	id, err := o.Open.AuctionID()
+	if err != nil {
+		return zero, err
+	}
+	if err = a.ValidateEntry(&o.Open, id, prior); err != nil {
+		return zero, err
+	}
+	if amount <= prior.Bid.Amount {
+		return zero, errors.New("bid update must increase amount")
+	}
+	for quote, err := range s.BidIntentQuotes(o.Open.Height, o.Open.Attempt) {
+		if err != nil {
+			return zero, err
+		}
+		if quote > prior.Bid.Amount {
+			return zero, errors.New("superseded bid")
+		}
+	}
+	body, raw, err := s.Intent(o.Open.Height, protocol.BidSigning, o.Open.Attempt, prior.Bid.Amount)
+	if err != nil {
+		return zero, err
+	}
+	var saved protocol.Bid
+	if protocol.UnmarshalSSZ(&saved, body) != nil || saved != prior.Bid {
+		return zero, errors.New("missing prior bid intent")
+	}
+	delivery, err := protocol.DecodeCandidateDelivery(raw, prior.Descriptor)
+	if err != nil {
+		return zero, err
+	}
+	var input protocol.Input
+	if err = protocol.UnmarshalSSZ(&input, delivery.OriginalInput); err != nil {
+		return zero, err
+	}
+	input.BidGwei = amount
+	r := protocol.AuctionRecord{Open: o.Open, OpenSignature: o.Signature}
+	if err = a.SignBid(ctx, clock, s, &r, prior.Bid.SequencerIndex, input, delivery.KeyRevealWitnesses...); err != nil {
+		return zero, err
+	}
+	return r.Winner, nil
 }
 
 func (n *Node) SelectedInput(s *rolesigner.Signer, r *protocol.AuctionRecord, plan []byte, index uint64) ([]byte, error) {

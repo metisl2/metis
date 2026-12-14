@@ -81,6 +81,7 @@ test("KeyReveal reads retain the requested height, CommonHead and full-width qua
         ID: keyID,
         Sequence: wireSequence,
         Kind: "0x2",
+        phase: "consumed",
         Status: "0x7",
         pendingSinceH: "0x3",
         expiresAtH: "0x7",
@@ -125,6 +126,7 @@ test("KeyReveal reads retain the requested height, CommonHead and full-width qua
     id: keyID,
     sequence: maxUint64,
     kind: 2n,
+    phase: "consumed",
     status: 7n,
     pendingSinceH: 3n,
     expiresAtH: 7n,
@@ -261,7 +263,7 @@ test("Tip precheck pins fee and deadline reads to the same full-width CommonHead
           assert.equal(sample.status, "0x2");
           return {
             Head: sample.mismatchedRequestHead ? otherHead : head,
-            Sequence: toHex(sequence), Kind: "0xc", Status: "0x5", pendingKeyId: keyID,
+            Sequence: toHex(sequence), Kind: "0xc", phase: "consumed", Status: "0x5", pendingKeyId: keyID,
             pendingSinceH: toHex(height - 1n),
             expiresAtH: sample.deadline === undefined ? undefined : toHex(sample.deadline),
             awaitingExpiryCleanup: sample.cleanup,

@@ -3,18 +3,17 @@
   "schemaVersionU16": 1,
   "valueTypeID": "namespaceU16",
   "keyEncoding": "concatenate identity fields in declaration order using their fixed-width SSZ serialization; a singleton has zero identity bytes",
-  "commitments": "domains, path order, Empty and SMT proof encoding follow rewards.json; value roots use standard SSZ hash_tree_root",
+  "commitments": "domains, path order, Empty and SMT proof encoding follow tree.json; value roots use standard SSZ hash_tree_root",
   "types": {
     "Origin": ["number:u64","timestamp:u64","blockHash:bytes32","stateRoot:bytes32","ethereumNetworkIdentity:bytes32","authenticationVersion:bytes32"]
   },
+  "reservedNamespaces": [1,2,30],
   "namespaces": [
-    {"id":1,"name":"ValidatorBidClaimable","identity":["beneficiary:bytes20"],"value":["totalGwei:u256","reservedGwei:u256"]},
-    {"id":2,"name":"SequencerRewardClaimable","identity":["index:u64","beneficiary:bytes20"],"value":["totalGwei:u256","reservedGwei:u256"]},
     {"id":3,"name":"Validator","identity":[],"value":["keyID:bytes32","beneficiary:bytes20"]},
     {"id":4,"name":"SequencerIdentity","identity":["index:u64"],"value":["keyID:bytes32","owner:bytes20","beneficiary:bytes20","permission:bool","creationHeight:u64"]},
-    {"id":5,"name":"SequencerBond","identity":["index:u64"],"value":["activeGwei:u64","pendingGwei:u64","everQualified:bool"]},
-    {"id":6,"name":"Auction","identity":[],"value":["minBondGwei:u64","maxBidGwei:u64"]},
-    {"id":7,"name":"Custody","identity":[],"value":["bondGwei:u64","rewardPoolGwei:u64","pendingPenaltyGwei:u64","unpaidPrincipalGwei:u64"]},
+    {"id":5,"name":"SequencerBond","identity":["index:u64"],"value":["activeGwei:u64","pendingGwei:u64","bidBalanceGwei:u64"]},
+    {"id":6,"name":"Auction","identity":[],"value":["minBondGwei:u64","maxBidGwei:u64","maxBondGwei:u64","maxBondBoostBPS:u64"]},
+    {"id":7,"name":"Custody","identity":[],"value":["bondGwei:u64","rewardPoolGwei:u64","pendingPenaltyGwei:u64","unpaidPrincipalGwei:u64","bidBalanceGwei:u64"]},
     {"id":8,"name":"PaymentQueueMeta","identity":[],"value":["head:u64","tail:u64","nextWithdrawalIndex:u64"]},
     {"id":9,"name":"L1Anchor","identity":[],"value":["origin:Origin","beaconRoot:bytes32","beaconSlot:u64","baseFee:bytes32","blobFee:bytes32","forkVersion:bytes4"]},
     {"id":10,"name":"LastSequencerIndex","identity":[],"value":["lastIndex:u64"]},
@@ -36,6 +35,8 @@
     {"id":26,"name":"PendingValidatorKey","identity":[],"value":"u64","absentUntil":"pending appointment"},
     {"id":27,"name":"PendingKeyCount","identity":[],"value":"u64","genesisValue":0},
     {"id":28,"name":"PendingKeySequences","identity":[],"value":"Vector[uint64,16]","encoding":"ascending nonzero sequences with zero tail","genesisValue":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]},
-    {"id":29,"name":"ExecutionParameters","identity":[],"value":["targetGasLimit:u64","maxTransactions:u64","maxCandidateBytes:u64"]}
+    {"id":29,"name":"ExecutionParameters","identity":[],"value":["targetGasLimit:u64","maxTransactions:u64","maxCandidateBytes:u64"]},
+    {"id":31,"name":"SequencerByKey","identity":["keyID:bytes32"],"value":"u64","encoding":"present for the occupied KeyID even if the index is zero, including exiting and exited members"},
+    {"id":32,"name":"RegisteredSequencerIndices","identity":[],"value":"List[uint64,64]","encoding":"strictly increasing permanent indices at most LastSequencerIndex, empty list permitted"}
   ]
 }

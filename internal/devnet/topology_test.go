@@ -158,6 +158,23 @@ func TestDevelopmentOperatorPasswordFile(t *testing.T) {
 	}
 }
 
+func TestDevnetRejectsInvalidRoleIndex(t *testing.T) {
+	dir := t.TempDir()
+	for _, config := range []string{
+		`{"Role":"validator","Index":0}`,
+		`{"Role":"validator","Index":64}`,
+		`{"Role":"sequencer"}`,
+		`{"Role":"observer","Public":true,"Index":0}`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, "network.json"), []byte(config), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := Run(t.Context(), dir, "unused", developmentArtifacts, 0, telemetry.Config{}); err == nil || !strings.Contains(err.Error(), "explicit member index") {
+			t.Fatal(config, err)
+		}
+	}
+}
+
 func TestDevnetHistoryModeTopology(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "archive")
@@ -168,7 +185,7 @@ func TestDevnetHistoryModeTopology(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"Role":"archive","Public":true,"Listen":"/ip4/127.0.0.1/udp/0/quic-v1"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := Run(t.Context(), dir, "../../spec/genesis", developmentArtifacts, 0, telemetry.Config{}); err == nil || !strings.Contains(err.Error(), `unknown field "Role"`) {
+	if err := Run(t.Context(), dir, "../../spec/genesis", developmentArtifacts, 0, telemetry.Config{}); err == nil || !strings.Contains(err.Error(), "invalid node runtime role") {
 		t.Fatalf("obsolete observer config must fail before startup: %v", err)
 	}
 	if err := InitNetwork(root, 24900, true); err != nil {
@@ -191,8 +208,11 @@ func TestDevnetHistoryModeTopology(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if c.Observer != tc.observer || memberRole(c) != tc.runtime || c.History.Mode != tc.mode {
-				t.Fatalf("observer=%t role=%s saved mode=%q", c.Observer, memberRole(c), c.History.Mode)
+			if (c.Index != nil) != (tc.runtime == noderun.SequencerRole) || c.Index != nil && *c.Index != 0 {
+				t.Fatal("wrong sequencer identity")
+			}
+			if (c.Role == noderun.ObserverRole) != tc.observer || c.Role != tc.runtime || c.History.Mode != tc.mode {
+				t.Fatalf("observer=%t role=%s saved mode=%q", (c.Role == noderun.ObserverRole), c.Role, c.History.Mode)
 			}
 		})
 	}

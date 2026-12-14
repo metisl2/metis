@@ -40,7 +40,7 @@ func liveSettlementRPC(t *testing.T, s *service, work, dir string) string {
 	if err := s.startL1Settlement(ctx, dir); err != nil {
 		t.Fatal(err)
 	}
-	pool, err := txpool.New(s.node.InstalledView, 0)
+	pool, err := txpool.New(s.node.InstalledView, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

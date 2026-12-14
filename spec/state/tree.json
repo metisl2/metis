@@ -1,0 +1,15 @@
+{
+  "profile": "development",
+  "hash": "Keccak256",
+  "domainEncoding": "ASCII right-padded with zero to 32 bytes",
+  "domains": {"key":"METIS_STATE_KEY","leaf":"METIS_STATE_LEAF","node":"METIS_STATE_NODE","empty":"METIS_STATE_EMPTY"},
+  "stateKey": "hash(key || NetworkInstanceID || LE16(namespace) || SSZ(identity))",
+  "leaf": "hash(leaf || StateKey || LE16(namespace) || LE16(1) || SSZ.hash_tree_root(value))",
+  "emptyLeaf": "hash(empty || NetworkInstanceID)",
+  "branch": "hash(node || left || right)",
+  "path": "256 bits of StateKey most significant first",
+  "frontier": "Strictly ascending StateKey openings. Traverse left before right and emit each maximal unopened child subtree. Supply a helper hash only for a non-default subtree.",
+  "bitmap": "Bit i uses mask 1 << (i mod 8) in byte floor(i/8). Unused bits are zero. Explicit defaults, duplicate keys and trailing data are invalid.",
+  "membership": "Namespace 32 commits the complete ordered List[uint64,64]. Pack four little-endian uint64 per 32-byte chunk, pad to 16 chunks, SHA256 merkleize and mix in the length. Empty, [0] and absent are distinct.",
+  "maxFrontierLeaves": 4096
+}

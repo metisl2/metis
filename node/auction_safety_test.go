@@ -53,7 +53,7 @@ func TestPreExecuteNormalReusesParent(t *testing.T) {
 	for _, reads := range []int{2, 1, 0} {
 		round := f.n.round()
 		round.Chain = &limitedParentReads{ChainContext: round.Chain, remaining: reads}
-		next, err := round.PreExecuteNormal(t.Context(), &open, 1, &input)
+		next, err := round.PreExecuteNormal(t.Context(), &open, 0, &input)
 		if reads == 0 {
 			if err == nil || err.Error() != "execution parent unavailable" || next != nil {
 				t.Fatalf("missing execution parent: %v", err)
@@ -88,14 +88,14 @@ func TestIndependentBidFailure(t *testing.T) {
 	}()
 	outage := new(unavailableSource)
 	fixtureFor(s2).source = outage
-	ordinary := consensus.Offer{Index: 1, Signer: s1, Input: protocol.Input{BidGwei: 20}}
-	failed := consensus.Offer{Index: 2, Signer: s2, Input: protocol.Input{BidGwei: 50}}
+	ordinary := consensus.Offer{Index: 0, Signer: s1, Input: protocol.Input{BidGwei: 20}}
+	failed := consensus.Offer{Index: 1, Signer: s2, Input: protocol.Input{BidGwei: 50}}
 	parent := n.Head()
 	clock := testClock(parent.Time)
 	var invalidChecks int
-	invalidRaise := consensus.Offer{Index: 1, Submit: func(ctx context.Context, o protocol.Open, sig protocol.NativeSignature) (protocol.SignedBid, error) {
+	invalidRaise := consensus.Offer{Index: 0, Submit: func(ctx context.Context, o protocol.Open, sig protocol.NativeSignature) (protocol.SignedBid, error) {
 		r := protocol.AuctionRecord{Open: o, OpenSignature: sig}
-		if err := n.auction().SignBid(ctx, &clock, s1, &r, 1, protocol.Input{BidGwei: 60}); err != nil {
+		if err := n.auction().SignBid(ctx, &clock, s1, &r, 0, protocol.Input{BidGwei: 60}); err != nil {
 			t.Fatal(err)
 		}
 		packet := r.Winner
@@ -123,7 +123,7 @@ func TestIndependentBidFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if outage.calls != 2 || invalidChecks != 2 || r.Winner.Bid.Amount != ordinary.Input.BidGwei || r.Open.Parent != parent || r.Open.Attempt != 2 || r.Winner.Bid.SequencerIndex != 1 {
+	if outage.calls != 2 || invalidChecks != 2 || r.Winner.Bid.Amount != ordinary.Input.BidGwei || r.Open.Parent != parent || r.Open.Attempt != 2 || r.Winner.Bid.SequencerIndex != 0 {
 		t.Fatal("bidder failure affected selection")
 	}
 }
@@ -161,9 +161,11 @@ func TestAdmissionBudgetSurvivesSignerRestart(t *testing.T) {
 	dir := t.TempDir()
 	s := validatorSigner(t, dir, 1)
 	o := protocol.Open{Height: 1, Attempt: 1}
-	for range rolesigner.MaxProposalChecksPerMember {
-		ok, err := s.ReserveProposal(o, 1)
-		if !ok || err != nil {
+	record := func(seq, index uint64) error {
+		return s.RecordBid(o, seq, 0, protocol.SignedBid{Bid: protocol.Bid{SequencerIndex: index, Amount: seq + 1}}, "")
+	}
+	for i := range rolesigner.MaxProposalChecksPerMember {
+		if err := record(i, 0); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -176,14 +178,17 @@ func TestAdmissionBudgetSurvivesSignerRestart(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	if ok, err := s.ReserveProposal(o, 1); ok || err != nil {
+	if err := record(256, 0); !errors.Is(err, rolesigner.ErrProposalLimit) {
 		t.Fatal("budget reset", err)
 	}
-	if ok, err := s.ReserveProposal(o, 2); !ok || err != nil {
+	if err := record(256, 64); err != nil {
 		t.Fatal("charged another member", err)
 	}
+	if receipts, err := s.BidReceipts(o); err != nil || len(receipts) != 257 {
+		t.Fatalf("missing receipts after restart: %v %d", err, len(receipts))
+	}
 	o.Attempt++
-	if ok, err := s.ReserveProposal(o, 1); !ok || err != nil {
+	if err := record(0, 0); err != nil {
 		t.Fatal("new attempt inherited work usage", err)
 	}
 }
@@ -228,7 +233,7 @@ func TestAmbiguousSelectionDeadline(t *testing.T) {
 			}
 			raw, err := n.Produce(t.Context(), &clock, v, s, protocol.Input{BidGwei: 30})
 			if boundary == "signed" {
-				if err == nil || err.Error() != protocol.SelectionSigning.String()+" signing deadline passed" {
+				if !errors.Is(err, rolesigner.ErrSelectionUnresolved) || !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() {
 					t.Fatalf("ambiguous Selection after deadline: %v", err)
 				}
 			} else {

@@ -21,6 +21,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
 	"github.com/ethereum/go-ethereum/trie"
@@ -35,7 +36,7 @@ import (
 	"github.com/metisl2/metis/protocol"
 	metisrpc "github.com/metisl2/metis/rpc"
 	rolesigner "github.com/metisl2/metis/signer"
-	"github.com/metisl2/metis/state"
+
 	"github.com/metisl2/metis/storage"
 	"github.com/metisl2/metis/txpool"
 )
@@ -378,14 +379,13 @@ func TestIndependentHistory(t *testing.T) {
 // The single-bid history charges 200 Gwei and awards 1 Gwei while the pool lasts.
 func checkNormalFunds(t *testing.T, n *Node, h uint64) {
 	t.Helper()
-	claim, found, err := n.native.Tree.Get(state.RewardKey{Kind: state.ValidatorBidClaimable, Beneficiary: n.native.Validator})
-	if err != nil || !found || claim.Total.Uint64() != h*200 || n.native.Members[1].ActiveGwei+claim.Total.Uint64() != 21000 {
+	m := n.native.Members[0]
+	if m.ActiveGwei != 21000 || m.BidBalanceGwei != 20000-h*200 || n.native.Custody.RewardPoolGwei != 32-min(h, uint64(32)) {
 		t.Fatalf("native funds at %d", h)
 	}
-	member := n.native.Members[1]
-	earned, ok, err := n.native.Tree.Get(state.RewardKey{Kind: state.SequencerRewardClaimable, Index: 1, Beneficiary: member.Beneficiary})
-	if err != nil || !ok || earned.Total.Uint64() != min(h, uint64(32)) || n.native.Custody.RewardPoolGwei+earned.Total.Uint64() != 32 {
-		t.Fatalf("reward pool boundary at %d", h)
+	db, err := n.openExecutionState(n.head.ExecutionRoot)
+	if err != nil || db.GetBalance(common.Address(n.native.Validator)).CmpUint64(h*200*params.GWei) != 0 {
+		t.Fatalf("validator payment H%d: %v", h, err)
 	}
 }
 
@@ -591,7 +591,7 @@ func TestInterruptedCommit(t *testing.T) {
 				}
 				view := n.InstalledView()
 				pinned := func() *chainview.View { return view }
-				pool, err := txpool.New(pinned, 0)
+				pool, err := txpool.New(pinned, nil)
 				if err != nil {
 					t.Fatal(err)
 				}

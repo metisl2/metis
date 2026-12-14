@@ -40,13 +40,13 @@ type Pool struct {
 	parent                   protocol.Head
 	header                   *types.Header
 	price                    *uint64
-	index                    uint64
+	index                    *uint64
 	globalSlots, globalQueue uint64
 	Telemetry                *telemetry.Node
 	OnAdmission              func(common.Hash)
 }
 
-func (p *Pool) CanEstimateFees() bool { return p.index != 0 }
+func (p *Pool) CanEstimateFees() bool { return p.index != nil }
 
 // View supplies execution and fee inputs from a single installed parent.
 type View interface {
@@ -86,13 +86,16 @@ type poolSource struct {
 	projected   bool
 }
 
-func New[V View](current func() V, index uint64) (*Pool, error) {
+func New[V View](current func() V, index *uint64) (*Pool, error) {
 	return NewConfigured(current, index, Limits{})
 }
 
 type Limits struct{ AccountSlots, AccountQueue, GlobalSlots, GlobalQueue, PriceBump uint64 }
 
-func NewConfigured[V View](current func() V, index uint64, limits Limits) (*Pool, error) {
+func NewConfigured[V View](current func() V, index *uint64, limits Limits) (*Pool, error) {
+	if index != nil {
+		index = new(*index)
+	}
 	cfg := gethconfig.TxPool
 	if limits.AccountSlots != 0 {
 		cfg.AccountSlots = limits.AccountSlots
@@ -495,7 +498,10 @@ func (p *Pool) Estimate(ctx context.Context, from common.Address, raw []byte, no
 	if err != nil {
 		return protocol.Open{}, nil, err
 	}
-	beneficiary, err := view.SequencerBeneficiary(p.index, o.OpenTime)
+	if p.index == nil {
+		return protocol.Open{}, nil, errors.New("fee estimation requires a sequencer")
+	}
+	beneficiary, err := view.SequencerBeneficiary(*p.index, o.OpenTime)
 	if err != nil {
 		return protocol.Open{}, nil, err
 	}

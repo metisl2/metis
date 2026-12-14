@@ -137,8 +137,8 @@
     "Target": {
       "Nonce": 1,
       "Balance": "0",
-      "CodeHash": "0x13f10f4eb45ba503ef24c36cd9ddcdd2e5fef937c9cc5a44851fd00396df916e",
-      "StorageRoot": "0x99a4d9ce53b5af8bc87955177ac7e09e6262761a9f84462fdb3b2cdcc765562b"
+      "CodeHash": "0x5efbf7e548c399e7420568c9a44cebb0a6f931cbff80a4cd42ef7d6472e7f8ee",
+      "StorageRoot": "0x8c48bd57b14585d7251d5619b0d8dc7d6f9fb6979429b1c3ba7c22f81cc76425"
     },
     "ChangedKeys": [
       {
@@ -146,6 +146,12 @@
         "Source": "0x0000000000000000000000000000000000000000000000000000000000000000",
         "Baseline": "0x0000000000000000000000000000000000000000000000000000000000000000",
         "Target": "0x0000000000000000000000000000000000000000000000000000000000000002"
+      },
+      {
+        "Key": "0x067ef11c6b6e72bed28df18c3c4b2e4babb6f289abc7d1edc03515deafa274ce",
+        "Source": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "Baseline": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "Target": "0x0000000000000000000000006813eb9362372eef6200f3b1dbc3f819671cba69"
       },
       {
         "Key": "0x290decd9548b62a8d60345a988386fc84ba6bc95484008f6362f93160ef3e563",
@@ -172,6 +178,12 @@
         "Target": "0x0000000000000000000000000000000000000000000000000000000000077000"
       },
       {
+        "Key": "0xf5918152dffd4c0c585ca2588ca9b8191bd01a7fbff2737f8e5b9361e056218e",
+        "Source": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "Baseline": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "Target": "0x000000000000000000000001f7edc8fa1ecc32967f827c9043fcae6ba73afa5c"
+      },
+      {
         "Key": "0xf652222313e28459528d920b65115c16c04f3efc82aaedc97be59f3f377c0d3f",
         "Source": "0x0000000000000000000000000000000000000000000000000000000000000000",
         "Baseline": "0x0000000000000000000000000000000000000000000000000000000000000000",
@@ -188,7 +200,7 @@
     "Target": {
       "Nonce": 1,
       "Balance": "0",
-      "CodeHash": "0x5d8cd15f2611d0a184cab2faa2f147ffef03717b5baa6079dff559eb215a7767",
+      "CodeHash": "0x08cafb19aba12a2f690aec6f45dfa7db56ae0bc481d3aa46c4eff91b719ffb2e",
       "StorageRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"
     }
   },
@@ -201,7 +213,7 @@
     "Target": {
       "Nonce": 1,
       "Balance": "0",
-      "CodeHash": "0x730ccfb542538c0c6c02342dd5e443ff3b14d0d7f70b01f74f5856c0e0712add",
+      "CodeHash": "0x18a16fd96882182ab80776aa5e5fef5b1592a291183e956ba6cc2eefbd043144",
       "StorageRoot": "0x3ecb4f96e3702049a688b3ed8c3ae513f837b827d1cf93368d9db0261bc0bd1e"
     },
     "ChangedKeys": [
@@ -542,20 +554,20 @@
     },
     "Target": {
       "Nonce": 0,
-      "Balance": "999998945999999981",
+      "Balance": "999998955999999981",
       "CodeHash": "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470",
       "StorageRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"
     },
     "Funding": [
       {
         "Class": "bond",
-        "Entity": 1,
+        "Entity": 0,
         "Beneficiary": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
         "AmountGwei": 21000
       },
       {
         "Class": "bond",
-        "Entity": 2,
+        "Entity": 1,
         "Beneficiary": "0xf7edc8fa1ecc32967f827c9043fcae6ba73afa5c",
         "AmountGwei": 999
       },
@@ -564,29 +576,18 @@
         "AmountGwei": 32
       },
       {
-        "Class": "sequencer-reward",
-        "Entity": 1,
-        "Beneficiary": "0xf1f6619b38a98d6de0800f1defc0a6399eb6d30c",
-        "AmountGwei": 3
-      },
-      {
         "Class": "unpaid-principal",
-        "Entity": 1,
+        "Entity": 0,
         "Beneficiary": "0xe1ab8145f7e55dc933d51a18c793f901a3a0b276",
         "PrincipalID": "0x08daccf9c25169a314fdb71ac691c7eceb255b88e1f08ad15861cf94e64af251",
         "AmountGwei": 9
       },
       {
         "Class": "unpaid-principal",
-        "Entity": 2,
+        "Entity": 1,
         "Beneficiary": "0xf1f6619b38a98d6de0800f1defc0a6399eb6d30c",
         "PrincipalID": "0x93d7ed66e71927581608039448b1f4c2ab9341e846792eb36bafc7ae3f83e5a8",
         "AmountGwei": 4
-      },
-      {
-        "Class": "validator-bid",
-        "Beneficiary": "0xe1ab8145f7e55dc933d51a18c793f901a3a0b276",
-        "AmountGwei": 7
       }
     ]
   },

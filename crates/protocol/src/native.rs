@@ -6,13 +6,40 @@ use crate::{
 use alloy_primitives::U256;
 use alloy_rlp::{RlpDecodable, decode_exact};
 use anyhow::{Context as _, Result, ensure};
+use metis_native_state::{MAX_BOND_BOOST_BPS, qualification::registered_root};
 use metis_native_state::{MAX_SEQUENCERS, frontier::Frontier, namespace, state_path as path};
+use ssz::Encode;
+use std::collections::{BTreeMap, BTreeSet};
 use tree_hash::TreeHash;
 use tree_hash_derive::TreeHash;
 
 mod ledger;
 mod requests;
+pub const PAYMENT_LIMIT: usize = 16;
+pub const MAX_IDENTITY_UPDATES: usize = PAYMENT_LIMIT
+    + crate::hub::MAX_REQUEST_PREFIX
+    + crate::key_reveal::MAX_KEY_REVEALS_PER_CANDIDATE as usize;
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RolePayments {
+    pub coinbase: [u8; 20],
+    pub fixed_gwei: u64,
+    pub validator: [u8; 20],
+    pub bid_gwei: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdentityUpdate {
+    pub index: u64,
+    pub owner: [u8; 20],
+    pub exiting: bool,
+    pub nominee: [u8; 20],
+    pub nomination: u64,
+}
 pub struct Effects {
+    pub consumed: u64,
+    pub rewards: RolePayments,
+    pub identities: Vec<IdentityUpdate>,
     pub root: Hash,
     pub withdrawals: Vec<alloy_eips::eip4895::Withdrawal>,
     pub deposit_outcomes: Vec<(crate::hub::HubRequest, bool)>,
@@ -36,6 +63,8 @@ pub struct KeyRevealFeeResolution {
 
 #[derive(Default)]
 struct EndBlockResolution {
+    reserved_bond: u128,
+    reserved_bid: u128,
     deposits: Vec<(crate::hub::HubRequest, bool)>,
     key_reveal_fees: Vec<KeyRevealFeeResolution>,
 }
@@ -43,18 +72,18 @@ struct EndBlockResolution {
 type Root = [u8; 32];
 const MIN_KEY_REVEAL_TIMEOUT: u64 = 2;
 const MAX_KEY_REVEAL_TIMEOUT: u64 = i64::MAX as u64;
-#[derive(Clone, Default, RlpDecodable, TreeHash)]
+#[derive(Clone, Default, RlpDecodable, TreeHash, ssz_derive::Encode)]
 struct Discipline {
     jail_until: u64,
     restricted: bool,
     exiting: bool,
     exited: bool,
 }
-#[derive(Clone, RlpDecodable, TreeHash)]
+#[derive(Clone, RlpDecodable, TreeHash, ssz_derive::Encode)]
 struct Bond {
     active: u64,
     pending: u64,
-    qualified: bool,
+    bid_balance: u64,
 }
 #[derive(Clone, RlpDecodable, TreeHash)]
 struct Identity {
@@ -64,7 +93,7 @@ struct Identity {
     permission: bool,
     creation: u64,
 }
-#[derive(Clone, PartialEq, Eq, Default, RlpDecodable, TreeHash)]
+#[derive(Clone, PartialEq, Eq, Default, RlpDecodable, TreeHash, ssz_derive::Encode)]
 struct Nomination {
     nominee: [u8; 20],
     sequence: u64,
@@ -75,6 +104,11 @@ struct Member {
     bond: Bond,
     identity: Identity,
     nomination: Nomination,
+}
+#[derive(RlpDecodable)]
+struct MemberRow {
+    index: u64,
+    member: Member,
 }
 #[derive(RlpDecodable, TreeHash)]
 struct Queue {
@@ -95,12 +129,13 @@ struct Fees {
     minimum: u64,
     maximum: u64,
 }
-#[derive(RlpDecodable, TreeHash)]
+#[derive(Clone, Copy, RlpDecodable, TreeHash)]
 struct Custody {
     bond: u64,
     pool: u64,
     penalty: u64,
     unpaid: u64,
+    bid_balance: u64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, RlpDecodable, TreeHash)]
 pub struct ExecutionParameters {
@@ -163,13 +198,18 @@ struct Config {
     max_bid: u64,
     beneficiary: [u8; 20],
     execution: ExecutionParameters,
+    max_bond: u64,
+    boost_bps: u64,
+    last: u64,
+    registered: Vec<u64>,
 }
 
 pub struct NativeParent<'a> {
     network: NetworkInstanceID,
     frontier: Frontier<'a>,
     config: Config,
-    members: Vec<Member>,
+    members: BTreeMap<u64, Member>,
+    historical: BTreeSet<u64>,
 }
 
 fn container(fields: &[Root]) -> Root {
@@ -213,25 +253,94 @@ impl<'a> NativeParent<'a> {
     ) -> Result<NativeParent<'a>> {
         let mut encoded = witness.native_table;
         let mut rows = alloy_rlp::Header::decode_bytes(&mut encoded, true)?;
-        let config = decode_exact(alloy_rlp::Header::decode_bytes(&mut rows, false)?)?;
-        let mut members = Vec::new();
+        ensure!(encoded.is_empty(), "trailing native table data");
+        let config: Config = decode_exact(alloy_rlp::Header::decode_bytes(&mut rows, false)?)?;
+        registered_root(&config.registered, config.last).map_err(anyhow::Error::msg)?;
+        ensure!(
+            config.jail <= i64::MAX as u64
+                && config.delay <= i64::MAX as u64
+                && valid_auction([
+                    config.minimum,
+                    config.max_bid,
+                    config.slash,
+                    config.max_bond,
+                    config.boost_bps
+                ]),
+            "invalid auction parameters"
+        );
+        let mut members = BTreeMap::new();
+        let mut historical = BTreeSet::new();
+        // Only paid and explicitly targeted historical members can appear
+        // alongside Reg. New creations have no parent row.
+        let row_limit = config.registered.len() + PAYMENT_LIMIT + crate::hub::MAX_REQUEST_PREFIX;
         while !rows.is_empty() {
-            ensure!(members.len() < MAX_SEQUENCERS, "invalid native table size");
-            members.push(decode_exact(alloy_rlp::Header::decode_bytes(
-                &mut rows, false,
-            )?)?);
+            ensure!(
+                members.len() < row_limit,
+                "native member row budget exceeded"
+            );
+            let MemberRow { index, member } =
+                decode_exact(alloy_rlp::Header::decode_bytes(&mut rows, false)?)?;
+            ensure!(
+                index <= config.last
+                    && members
+                        .last_key_value()
+                        .is_none_or(|(&last, _)| last < index),
+                "invalid native member order"
+            );
+            ensure!(
+                member.discipline.exiting == config.registered.binary_search(&index).is_err()
+                    && member.discipline.exited == member.fully_exited()
+                    && member.identity.owner != [0; 20]
+                    && member.identity.beneficiary != [0; 20]
+                    && (member.nomination.nominee == [0; 20]) == (member.nomination.sequence == 0)
+                    && (!member.discipline.exiting || member.nomination.sequence == 0),
+                "invalid member lifecycle"
+            );
+            if member.discipline.exiting {
+                historical.insert(index);
+            }
+            members.insert(index, member);
         }
-        ensure!(!members.is_empty(), "empty native member table");
+        ensure!(
+            config.registered.iter().all(|i| members.contains_key(i)),
+            "missing registered member"
+        );
         let mut state = NativeParent {
             network,
             frontier: Frontier::open(network, parent, witness.native_frontier)
                 .map_err(anyhow::Error::msg)?,
             config,
             members,
+            historical,
         };
         state
             .execution()
             .next_gas_limit(state.execution().target_gas_limit)?;
+        for (&i, m) in &state.members {
+            let id = m.identity.key.key_id;
+            let k = i.to_le_bytes();
+            let role = &m.identity;
+            let mut identity = id.to_vec();
+            identity.extend_from_slice(&role.owner);
+            identity.extend_from_slice(&role.beneficiary);
+            identity.push(u8::from(role.permission));
+            identity.extend_from_slice(&role.creation.to_le_bytes());
+            for (ns, bytes) in [
+                (namespace::IDENTITY, identity),
+                (namespace::BOND, m.bond.as_ssz_bytes()),
+                (namespace::DISCIPLINE, m.discipline.as_ssz_bytes()),
+                (namespace::NOMINATION, m.nomination.as_ssz_bytes()),
+            ] {
+                state
+                    .frontier
+                    .check_preimage(path(network, ns, &k), &bytes)
+                    .map_err(anyhow::Error::msg)?;
+            }
+            ensure!(
+                state.read_value::<u64>(namespace::SEQUENCER_BY_KEY_ID, &id)? == Some(i),
+                "incorrect reverse sequencer key binding"
+            );
+        }
         state.commit_table()?;
         ensure!(state.root()? == parent, "native table commitment mismatch");
         Ok(state)
@@ -242,11 +351,12 @@ impl<'a> NativeParent<'a> {
                 .write(path(self.network, ns, key), ns, Some(value))
                 .map_err(anyhow::Error::msg)
         };
-        for (i, m) in self.members.iter().enumerate() {
-            let k = (i as u64 + 1).to_le_bytes();
+        for (&i, m) in &self.members {
+            let k = i.to_le_bytes();
             let identity = &m.identity;
             let id = identity.key.key_id;
             put(namespace::KEY_RECORD, &id, key_record_root(&identity.key))?;
+            put(namespace::SEQUENCER_BY_KEY_ID, &id, i.tree_hash_root().0)?;
             put(
                 namespace::IDENTITY,
                 &k,
@@ -281,7 +391,12 @@ impl<'a> NativeParent<'a> {
         put(
             namespace::AUCTION,
             &[],
-            container(&[c.minimum.tree_hash_root().0, c.max_bid.tree_hash_root().0]),
+            container(&[
+                c.minimum.tree_hash_root().0,
+                c.max_bid.tree_hash_root().0,
+                c.max_bond.tree_hash_root().0,
+                c.boost_bps.tree_hash_root().0,
+            ]),
         )?;
         put(
             namespace::ECONOMICS,
@@ -294,13 +409,15 @@ impl<'a> NativeParent<'a> {
                 c.key_reveal_timeout.tree_hash_root().0,
             ]),
         )?;
+        put(
+            namespace::REGISTERED,
+            &[],
+            registered_root(&c.registered, c.last).map_err(anyhow::Error::msg)?,
+        )?;
         for (ns, root) in [
             (namespace::CUSTODY, c.custody.tree_hash_root()),
             (namespace::QUEUE, c.ledger.queue.tree_hash_root()),
-            (
-                namespace::LAST_INDEX,
-                (self.members.len() as u64).tree_hash_root(),
-            ),
+            (namespace::LAST_INDEX, c.last.tree_hash_root()),
             (namespace::HEAP_SIZE, c.ledger.heap.tree_hash_root()),
             (namespace::HUB_CONSUMPTION, c.consumed.tree_hash_root()),
             (namespace::DA, c.da.tree_hash_root()),
@@ -340,25 +457,30 @@ impl<'a> NativeParent<'a> {
         Ok(self.bidder_identity(b, open)?.beneficiary)
     }
     fn bidder_identity(&self, b: &Bid, open: u64) -> Result<&Identity> {
-        let index = b.sequencer_index.checked_sub(1).context("zero bidder")?;
-        let m = self
-            .members
-            .get(usize::try_from(index)?)
-            .context("unknown bidder")?;
-        ensure!(
-            m.identity.permission
-                && m.identity.beneficiary != [0; 20]
-                && !m.discipline.exited
-                && !m.discipline.restricted
-                && !m.discipline.exiting
+        let mut eligible = None;
+        for index in &self.config.registered {
+            let m = &self.members[index];
+            if m.recoverable(self.config.minimum)
                 && m.discipline.jail_until <= open
-                && b.amount <= self.config.max_bid
-                && m.bond
-                    .active
-                    .checked_sub(self.config.minimum)
-                    .is_some_and(|budget| b.amount <= budget),
-            "ineligible bid"
+                && *index == b.sequencer_index
+            {
+                eligible = Some(m);
+            }
+        }
+        let m = eligible.context("ineligible bid")?;
+        ensure!(
+            b.amount <= self.config.max_bid && b.amount <= m.bond.bid_balance,
+            "bid exceeds parent budget"
         );
+        // Only a selected Bid is published. Recompute its key without asserting
+        // optimality over bids that are unavailable to independent replay.
+        let _score = weighted_score(
+            b.amount,
+            m.bond.active,
+            self.config.minimum,
+            self.config.max_bond,
+            self.config.boost_bps,
+        )?;
         Ok(&m.identity)
     }
     /// Apply the authenticated outcome using the prefix reproduced by the EVM and the authenticated source plan.
@@ -430,10 +552,10 @@ impl<'a> NativeParent<'a> {
             Vec::new()
         };
         let parents = self.members.clone();
-        for m in &mut self.members {
-            m.qualify(self.config.minimum);
-        }
-        let index = usize::try_from(r.winner.bid.sequencer_index - 1)?;
+        let index = r.winner.bid.sequencer_index;
+        let old_custody = self.config.custody;
+        let mut rewards = RolePayments::default();
+        let mut identities = Vec::new();
         let mut withdrawals = vec![];
         let mut resolutions = EndBlockResolution::default();
         if r.header.kind == 1 {
@@ -444,18 +566,21 @@ impl<'a> NativeParent<'a> {
                 .checked_add(1)
                 .context("execution height overflow")?;
             withdrawals = self.payments(e)?;
-            let winner = &mut self.members[index];
-            winner.bond.active = winner
+            let winner = self
+                .members
+                .get_mut(&index)
+                .context("missing selected member")?;
+            winner.bond.bid_balance = winner
                 .bond
-                .active
+                .bid_balance
                 .checked_sub(r.winner.bid.amount)
-                .context("bid exceeds active bond")?;
+                .context("bid exceeds balance")?;
             let c = &mut self.config;
-            c.custody.bond = c
+            c.custody.bid_balance = c
                 .custody
-                .bond
+                .bid_balance
                 .checked_sub(r.winner.bid.amount)
-                .context("invalid bond custody")?;
+                .context("invalid bid custody")?;
             c.custody.penalty = 0;
             let reward = if c.custody.pool >= c.reward {
                 c.reward
@@ -463,33 +588,26 @@ impl<'a> NativeParent<'a> {
                 0
             };
             c.custody.pool -= reward;
-            let key = [
-                &r.winner.bid.sequencer_index.to_le_bytes()[..],
-                &winner.identity.beneficiary,
-            ]
-            .concat();
-            for (ns, key, amount) in [
-                (
-                    namespace::VALIDATOR_BID,
-                    c.beneficiary.to_vec(),
-                    r.winner.bid.amount,
-                ),
-                (namespace::SEQUENCER_REWARD, key, reward),
-            ] {
-                if amount > 0 {
-                    let (total, reserved) = self.reward(ns, &key)?;
-                    self.set_reward(
-                        ns,
-                        &key,
-                        total
-                            .checked_add(U256::from(amount))
-                            .context("reward overflow")?,
-                        reserved,
-                    )?;
-                }
-            }
+            rewards = RolePayments {
+                coinbase: winner.identity.beneficiary,
+                fixed_gwei: reward,
+                validator: c.beneficiary,
+                bid_gwei: r.winner.bid.amount,
+            };
             self.mature(r.open.execution_time, e)?;
             resolutions = self.consume(&parents, r, e, hub, requests, &resolved)?;
+            ensure!(self.historical.is_empty(), "unused historical member rows");
+            for (&i, m) in &self.members {
+                let after = m.hub_identity(i);
+                if parents.get(&i).map(|p| p.hub_identity(i)) != Some(after) {
+                    identities.push(after);
+                }
+            }
+            ensure!(
+                identities.len() <= MAX_IDENTITY_UPDATES,
+                "too many identity updates"
+            );
+            old_custody.check_normal(&self.config.custody, &resolutions, &withdrawals, rewards)?;
             if let Some(checkpoint) = outbox {
                 commit_outbox(&mut self.frontier, self.network, checkpoint)?;
             }
@@ -508,11 +626,16 @@ impl<'a> NativeParent<'a> {
                 "CL-only result has execution effects"
             );
             let c = &mut self.config;
-            let winner = &mut self.members[index];
+            let winner = self
+                .members
+                .get_mut(&index)
+                .context("missing selected member")?;
             match r.header.kind {
                 2 => {
-                    winner.discipline.jail_until =
-                        r.header.time.checked_add(c.jail).context("jail overflow")?;
+                    if c.jail != 0 {
+                        winner.discipline.jail_until =
+                            r.header.time.checked_add(c.jail).context("jail overflow")?;
+                    }
                 }
                 3 => {
                     winner.bond.active = winner
@@ -531,13 +654,49 @@ impl<'a> NativeParent<'a> {
                         .checked_add(c.slash)
                         .context("penalty overflow")?;
                     winner.discipline.restricted = true;
-                    winner.qualify(c.minimum);
                 }
                 _ => anyhow::bail!("unsupported result kind"),
             }
+            ensure!(
+                old_custody.total() == c.custody.total(),
+                "discipline altered custody"
+            );
+            // A candidate opened for an execution penalty consumes its historical
+            // rows during the isolated NORMAL pass in the execution verifier.
+            if !matches!(
+                r.body.predicate,
+                crate::normal::INVALID_EXECUTION_HASH | crate::normal::INVALID_EXECUTION_BLOCK_SIZE
+            ) {
+                ensure!(self.historical.is_empty(), "unused historical member rows");
+            }
+        }
+        let totals = |members: &BTreeMap<u64, Member>| {
+            members.values().fold([0u128; 3], |[a, b, p], m| {
+                [
+                    a + u128::from(m.bond.active),
+                    b + u128::from(m.bond.bid_balance),
+                    p + u128::from(m.bond.pending),
+                ]
+            })
+        };
+        let old = totals(&parents);
+        let new = totals(&self.members);
+        let c = &self.config.custody;
+        for (i, before, after) in [
+            (0, old_custody.bond, c.bond),
+            (1, old_custody.bid_balance, c.bid_balance),
+            (2, old_custody.unpaid, c.unpaid),
+        ] {
+            ensure!(
+                old[i] + u128::from(after) == new[i] + u128::from(before),
+                "member and custody changes differ"
+            );
         }
         self.commit_table()?;
         Ok(Effects {
+            consumed: self.config.consumed,
+            rewards,
+            identities,
             root: self.root()?,
             withdrawals,
             deposit_outcomes: resolutions.deposits,
@@ -546,15 +705,108 @@ impl<'a> NativeParent<'a> {
     }
 }
 impl Member {
-    fn qualify(&mut self, minimum: u64) {
-        if self.bond.active >= minimum {
-            self.bond.qualified = true;
-        } else if self.bond.qualified {
-            self.discipline.exiting = true;
-        }
-        self.discipline.exited =
-            self.discipline.exiting && self.bond.active == 0 && self.bond.pending == 0;
+    fn fully_exited(&self) -> bool {
+        self.discipline.exiting
+            && self.bond.active == 0
+            && self.bond.pending == 0
+            && self.bond.bid_balance == 0
     }
+    fn recoverable(&self, minimum: u64) -> bool {
+        !self.discipline.exiting
+            && self.identity.permission
+            && !self.discipline.restricted
+            && self.bond.active >= minimum
+    }
+    fn hub_identity(&self, index: u64) -> IdentityUpdate {
+        let deleted = self.discipline.exited;
+        IdentityUpdate {
+            index,
+            owner: if deleted {
+                [0; 20]
+            } else {
+                self.identity.owner
+            },
+            exiting: self.discipline.exiting && !deleted,
+            nominee: self.nomination.nominee,
+            nomination: self.nomination.sequence,
+        }
+    }
+}
+
+impl Custody {
+    fn total(&self) -> u128 {
+        [
+            self.bond,
+            self.bid_balance,
+            self.pool,
+            self.unpaid,
+            self.penalty,
+        ]
+        .into_iter()
+        .map(u128::from)
+        .sum()
+    }
+    fn check_normal(
+        &self,
+        new: &Self,
+        resolutions: &EndBlockResolution,
+        withdrawals: &[alloy_eips::eip4895::Withdrawal],
+        rewards: RolePayments,
+    ) -> Result<()> {
+        use crate::hub::kind;
+        let (mut bond, mut bid, mut pool) = (0u128, 0u128, 0u128);
+        for (r, accepted) in &resolutions.deposits {
+            if *accepted {
+                let value = u128::from(r.amount);
+                match r.kind {
+                    kind::TOP_UP | kind::CREATE_SEQUENCER => bond += value,
+                    kind::TOP_UP_BID => bid += value,
+                    kind::FUND_REWARDS => pool += value,
+                    _ => anyhow::bail!("unexpected deposit kind"),
+                }
+            }
+        }
+        let paid: u128 = withdrawals.iter().map(|w| u128::from(w.amount)).sum();
+        ensure!(
+            u128::from(self.bond) + bond == u128::from(new.bond) + resolutions.reserved_bond
+                && u128::from(self.bid_balance) + bid
+                    == u128::from(new.bid_balance)
+                        + u128::from(rewards.bid_gwei)
+                        + resolutions.reserved_bid
+                && u128::from(self.pool) + pool
+                    == u128::from(new.pool) + u128::from(rewards.fixed_gwei)
+                && new.penalty == 0
+                && u128::from(self.unpaid) + resolutions.reserved_bid + resolutions.reserved_bond
+                    == u128::from(new.unpaid) + paid,
+            "invalid normal custody changes"
+        );
+        Ok(())
+    }
+}
+
+fn valid_auction([minimum, max_bid, slash, max_bond, boost]: [u64; 5]) -> bool {
+    minimum > 0
+        && minimum < max_bond
+        && max_bid > 0
+        && slash <= minimum
+        && boost <= MAX_BOND_BOOST_BPS
+}
+
+pub fn weighted_score(
+    amount: u64,
+    active: u64,
+    minimum: u64,
+    max_bond: u64,
+    boost_bps: u64,
+) -> Result<U256> {
+    ensure!(
+        active >= minimum && minimum != 0 && max_bond > minimum && boost_bps <= MAX_BOND_BOOST_BPS,
+        "invalid weighted bid inputs"
+    );
+    // Two u64 factors and at most 12,000 basis points fit in 142 bits.
+    let span = U256::from(max_bond) - U256::from(minimum);
+    let extra = U256::from(active.min(max_bond)) - U256::from(minimum);
+    Ok(U256::from(amount) * (U256::from(10_000) * span + U256::from(boost_bps) * extra))
 }
 
 #[cfg(test)]
@@ -563,6 +815,218 @@ mod tests {
     use crate::bridge::Checkpoint;
     use alloy_primitives::{B256, hex};
 
+    fn full_block_input() -> Result<(
+        crate::normal::ReplayRecord,
+        alloy_primitives::Bytes,
+        Vec<crate::hub::HubRequest>,
+    )> {
+        use flate2::read::GzDecoder;
+        let raw =
+            include_bytes!("../../../spec/testvectors/requests/TestFullBlockSystemWork.json.gz");
+        let history: serde_json::Value = serde_json::from_reader(GzDecoder::new(&raw[..]))?;
+        let step = &history["Steps"][5];
+        let bytes =
+            |v: &serde_json::Value| serde_json::from_value::<alloy_primitives::Bytes>(v.clone());
+        let record = crate::normal::ReplayRecord::decode_canonical(&bytes(&step["Record"])?)?;
+        let witness = bytes(&step["Witness"])?;
+        let prefix = bytes(&step["Requests"][0])?;
+        assert_eq!(prefix[0], crate::hub::REQUEST_TYPE);
+        Ok((record, witness, crate::hub::decode_prefix(&prefix[1..], 0)?))
+    }
+
+    #[test]
+    fn sparse_member_authentication() -> Result<()> {
+        let (record, witness, _) = full_block_input()?;
+        let network = NetworkInstanceID(Hash(record.open.instance));
+        let parent = Hash(record.open.parent.consensus_root);
+        let sections = WitnessSections::decode(&witness)?;
+        let original: Vec<alloy_primitives::Bytes> = decode_exact(sections.native_table)?;
+        let mut state = NativeParent::open_sections(network, parent, sections)?;
+        assert_eq!(state.config.registered, (0..18).collect::<Vec<_>>());
+        assert_eq!(state.members.len(), 18);
+        let mut zero = record.winner.bid.clone();
+        zero.sequencer_index = 2;
+        zero.amount = 0;
+        // Member 2 withdrew one Gwei below the minimum. Registration was
+        // preserved and restoring that Gwei permits only a zero-price bid.
+        assert!(state.bidder(&zero, record.open.open_time).is_err());
+        state.members.get_mut(&2).unwrap().bond.active += 1;
+        state.bidder(&zero, record.open.open_time)?;
+        zero.amount = 1;
+        assert!(state.bidder(&zero, record.open.open_time).is_err());
+        for case in ["missing", "duplicate", "order", "role"] {
+            let mut rows = original.clone();
+            match case {
+                "missing" => {
+                    rows.remove(1);
+                }
+                "duplicate" => rows.insert(1, rows[1].clone()),
+                "order" => rows.swap(1, 2),
+                _ => {
+                    let mut raw = rows[1].to_vec();
+                    let key = state.members[&0].identity.key.key_id;
+                    let pos = raw.windows(32).position(|bytes| bytes == key).unwrap();
+                    raw[pos] ^= 1;
+                    rows[1] = raw.into();
+                }
+            }
+            let table = alloy_rlp::encode(rows);
+            assert!(
+                NativeParent::open_sections(
+                    network,
+                    parent,
+                    WitnessSections {
+                        native_table: &table,
+                        ..sections
+                    }
+                )
+                .is_err(),
+                "{case}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fifo_rejects_non_principal_at_both_boundaries() -> Result<()> {
+        let (record, witness, _) = full_block_input()?;
+        let mut state = NativeParent::open(
+            NetworkInstanceID(Hash(record.open.instance)),
+            Hash(record.open.parent.consensus_root),
+            &witness,
+        )?;
+        let e = record.open.parent.e + 1;
+        let mut first = state.item::<ledger::Record>(ledger::REQUEST, 17)?;
+        assert_eq!(first.queue_position, state.config.ledger.queue.head);
+        assert_eq!(first.status, ledger::RESERVED);
+        for kind in [
+            3,
+            4,
+            crate::hub::kind::FUND_REWARDS,
+            crate::hub::kind::FORCE_REMOVE_SEQUENCER,
+        ] {
+            first.kind = kind;
+            let err = state.enqueue(&mut first, e).unwrap_err();
+            assert_eq!(err.to_string(), "invalid queued principal");
+            state.save_request(&first)?;
+            let err = state.payments(e).unwrap_err();
+            assert_eq!(err.to_string(), "invalid queued principal");
+            assert_eq!(state.config.ledger.queue.head, first.queue_position);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reward_funding_overflow_aborts_candidate() -> Result<()> {
+        let (record, witness, mut requests) = full_block_input()?;
+        let network = NetworkInstanceID(Hash(record.open.instance));
+        let parent = Hash(record.open.parent.consensus_root);
+        let open = || NativeParent::open(network, parent, &witness);
+        let hub = crate::hub::request_hub_address();
+        let apply = |items: &[crate::hub::HubRequest]| {
+            let mut state = open()?;
+            assert_eq!(state.config.reward, 1);
+            // Synthetic arithmetic boundary. R is removed before any deposits.
+            state.config.custody.pool = u64::MAX - 9;
+            state.apply(
+                &record.replay_inputs(),
+                Some(&record.key_reveal_witnesses),
+                items,
+                hub,
+                None,
+                None,
+            )
+        };
+        requests[0].amount = 10;
+        let effects = apply(&requests[..1])?;
+        assert_eq!(effects.rewards.fixed_gwei, 1);
+        assert!(effects.deposit_outcomes.last().unwrap().1);
+        for (first, second) in [(11, None), (6, Some(5))] {
+            requests[0].amount = first;
+            requests[1].amount = second.unwrap_or(0);
+            let n = if second.is_some() { 2 } else { 1 };
+            let error = apply(&requests[..n])
+                .err()
+                .context("accepted overflowing funding")?;
+            assert_eq!(error.to_string(), "reward pool overflow");
+            assert_eq!(open()?.root()?, parent);
+        }
+        for case in ["payer", "recipient", "entity", "amount"] {
+            let mut forged = requests[0].clone();
+            match case {
+                "payer" => forged.applicant = hub.into(),
+                "recipient" => forged.recipient = forged.applicant,
+                "entity" => forged.entity = 1,
+                _ => forged.amount = 0,
+            }
+            assert_eq!(
+                apply(&[forged])
+                    .err()
+                    .context("accepted forged funding")?
+                    .to_string(),
+                "invalid reward funding"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn weighted_bid_arithmetic() -> Result<()> {
+        for (max, boost, scores) in [
+            (
+                10_000,
+                2_000,
+                [
+                    9_000_000_000u64,
+                    9_212_000_000,
+                    9_310_000_000,
+                    9_720_000_000,
+                ],
+            ),
+            (
+                20_000,
+                2_000,
+                [
+                    19_000_000_000,
+                    19_012_000_000,
+                    18_810_000_000,
+                    18_720_000_000,
+                ],
+            ),
+            (
+                10_000,
+                0,
+                [9_000_000_000, 8_820_000_000, 8_550_000_000, 8_100_000_000],
+            ),
+        ] {
+            for ((active, amount), expected) in [(1000, 100), (3000, 98), (5000, 95), (10000, 90)]
+                .into_iter()
+                .zip(scores)
+            {
+                assert_eq!(
+                    weighted_score(amount, active, 1000, max, boost)?,
+                    U256::from(expected)
+                );
+            }
+        }
+        assert_eq!(
+            weighted_score(90, 20_000, 1000, 10_000, 2000)?,
+            weighted_score(108, 1000, 1000, 10_000, 2000)?
+        );
+        assert!(weighted_score(90, 20_000, 1000, 10_000, 2001).is_err());
+        assert!(weighted_score(1, 1000, 1000, 1000, 0).is_err());
+        assert!(weighted_score(1, 999, 1000, 10000, 0).is_err());
+        let high = weighted_score(u64::MAX, u64::MAX, 1, u64::MAX, 2000)?;
+        assert_eq!(high.bit_len(), 142);
+        let max = num_bigint::BigUint::from(u64::MAX);
+        let oracle = &max * (&max - 1u64) * 12000u64;
+        assert_eq!(high.to_string(), oracle.to_string());
+        assert_eq!(
+            weighted_score(u64::MAX, u64::MAX, 1, 2, 2000)?.to_string(),
+            (max * 12000u64).to_string()
+        );
+        Ok(())
+    }
     #[test]
     fn outbox_state_vectors() -> Result<()> {
         let vector: serde_json::Value =

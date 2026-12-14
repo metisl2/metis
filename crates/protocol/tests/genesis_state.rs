@@ -69,20 +69,67 @@ fn verify_records(manifest: &str, commitments: &str, records: &str) {
     let network = bytes(&manifest["Instance"]);
     let expected = bytes(&commitments["ConsensusStateRoot"]);
     let mut namespaces = std::collections::BTreeSet::new();
+    let members = manifest["Sequencers"].as_array().unwrap();
+    let last = members.len() as u64 - 1;
+    let exit = &manifest["Migration"]["HistoricalExitRefs"];
+    let reg: Vec<_> = (0..=last)
+        .filter(|i| exit.get(i.to_string()).is_none())
+        .collect();
+    assert!(!reg.is_empty() && reg.len() <= 64);
+    let minimum = manifest["MinBondGwei"].as_u64().unwrap();
+    let max_bid = manifest["MaxBidGwei"].as_u64().unwrap();
+    let max_bond = manifest["MaxBondGwei"].as_u64().unwrap();
+    let boost = manifest["MaxBondBoostBPS"].as_u64().unwrap();
+    assert!(
+        minimum > 0
+            && minimum < max_bond
+            && max_bid > 0
+            && boost <= 2000
+            && manifest["Economics"]["SlashGwei"].as_u64().unwrap() <= minimum
+    );
+    assert!(
+        reg.iter()
+            .any(|&i| members[i as usize]["BondGwei"].as_u64().unwrap() >= minimum)
+    );
+    let principal = manifest["Migration"]["Principals"].as_array();
+    let pending: Vec<_> = (0..=last)
+        .map(|i| {
+            principal
+                .into_iter()
+                .flatten()
+                .filter(|p| p["Entity"].as_u64().unwrap() == i)
+                .map(|p| p["AmountGwei"].as_u64().unwrap())
+                .sum::<u64>()
+        })
+        .collect();
+    let words = |values: &[u64]| {
+        values
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>()
+    };
+    let key_id = |role: &Value| {
+        metis_protocol::consensus_key_id(
+            network.as_slice().try_into().unwrap(),
+            role["Algorithm"].as_u64().unwrap().try_into().unwrap(),
+            &bytes(&role["Key"]),
+        )
+    };
     for r in rows {
         let ns = u16::try_from(r["Namespace"].as_u64().unwrap()).unwrap();
         assert!(namespaces.insert((ns, bytes(&r["Key"]))));
         let value = bytes(&r["Value"]);
         let widths: &[usize] = match ns {
-            1 | 2 => &[32, 32],
+            31 => &[8],
+            32 => &[],
             18 => &[32, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 1, 1, 20, 20],
             19 => &[8],
             20 => &[8, 8],
             3 => &[32, 20],
             4 => &[32, 20, 20, 1, 8],
-            5 => &[8, 8, 1],
-            6 => &[8, 8],
-            7 => &[8; 4],
+            5 => &[8; 3],
+            6 => &[8; 4],
+            7 => &[8; 5],
             8 | 29 => &[8; 3],
             10 | 13 | 14 | 17 | 27 => &[8],
             11 => &[8, 1, 1, 1],
@@ -93,7 +140,13 @@ fn verify_records(manifest: &str, commitments: &str, records: &str) {
             28 => &[128],
             _ => panic!("unknown genesis namespace"),
         };
-        let value_root = if ns == 9 {
+        let value_root = if ns == 32 {
+            assert_eq!(value, words(&reg));
+            let mut packed = value.clone();
+            packed.resize(512, 0);
+            let data = merkle(packed.as_chunks::<32>().0.to_vec());
+            merkle(vec![data, container(&words(&[reg.len() as u64]), &[8])])
+        } else if ns == 9 {
             let (origin, tail) = value.split_at(144);
             let origin = container(origin, &[8, 8, 32, 32, 32, 32]);
             container(&[origin.as_slice(), tail].concat(), &[32, 32, 8, 32, 32, 4])
@@ -102,6 +155,103 @@ fn verify_records(manifest: &str, commitments: &str, records: &str) {
         };
         assert_eq!(value_root.as_slice(), bytes(&r["ValueRoot"]));
         let key = bytes(&r["Key"]);
+        match ns {
+            3 => {
+                let validator = &manifest["Validator"];
+                assert_eq!(
+                    value,
+                    [key_id(validator).to_vec(), bytes(&validator["Beneficiary"])].concat()
+                );
+            }
+            4 => {
+                let i = u64::from_le_bytes(key.as_slice().try_into().unwrap());
+                let member = &members[i as usize];
+                assert_eq!(
+                    value,
+                    [
+                        key_id(member).to_vec(),
+                        bytes(&member["Owner"]),
+                        bytes(&member["Beneficiary"]),
+                        vec![1],
+                        words(&[0])
+                    ]
+                    .concat()
+                );
+            }
+            12 => assert_eq!(value, [0; 28]),
+            5 | 11 => {
+                let i = u64::from_le_bytes(key.as_slice().try_into().unwrap());
+                let member = &members[i as usize];
+                let active = member["BondGwei"].as_u64().unwrap();
+                let bid = member["BidBalanceGwei"].as_u64().unwrap();
+                let exiting = !reg.contains(&i);
+                if manifest.get("Migration").is_none() {
+                    assert!(active >= minimum);
+                }
+                if ns == 5 {
+                    assert_eq!(value, words(&[active, pending[i as usize], bid]));
+                } else {
+                    assert_eq!(&value[..9], &[0; 9]);
+                    assert_eq!(value[9] != 0, exiting);
+                    assert_eq!(
+                        value[10] != 0,
+                        exiting && (active | bid | pending[i as usize]) == 0
+                    );
+                }
+            }
+            6 => assert_eq!(value, words(&[minimum, max_bid, max_bond, boost])),
+            7 => {
+                let sum = |k: &str| members.iter().map(|m| m[k].as_u64().unwrap()).sum::<u64>();
+                let custody = [
+                    sum("BondGwei"),
+                    manifest["RewardPoolGwei"].as_u64().unwrap(),
+                    0,
+                    pending.iter().sum(),
+                    sum("BidBalanceGwei"),
+                ];
+                assert_eq!(value, words(&custody));
+                if manifest.get("Migration").is_some() {
+                    assert_eq!(custody.iter().sum::<u64>(), 22_044);
+                    assert_eq!(manifest["LiquidGwei"], 999_998_956);
+                }
+            }
+            10 => assert_eq!(value, last.to_le_bytes()),
+            18 => {
+                let seq = u64::from_le_bytes(key.as_slice().try_into().unwrap());
+                let p = &principal.unwrap()[(seq - 1) as usize];
+                let entity = p["Entity"].as_u64().unwrap();
+                let amount = p["AmountGwei"].as_u64().unwrap();
+                let mature = p["MatureAt"].as_u64().unwrap();
+                // Only the first right is already queued at the migration anchor.
+                let queued = if seq == 1 {
+                    manifest["ExecutionGenesisHeight"].as_u64().unwrap()
+                } else {
+                    0
+                };
+                assert_eq!((entity, amount), [(0, 9), (1, 4)][(seq - 1) as usize]);
+                assert_eq!(
+                    value,
+                    [
+                        bytes(&p["ID"]),
+                        words(&[seq, entity, amount, mature, queued, 0, 0, 0, 0, 0]),
+                        vec![2, 3],
+                        bytes(&p["Applicant"]),
+                        bytes(&p["Recipient"]),
+                    ]
+                    .concat()
+                );
+            }
+            19 => assert_eq!(value, words(&[1])),
+            20 => assert_eq!(
+                value,
+                words(&[principal.unwrap()[1]["MatureAt"].as_u64().unwrap(), 2])
+            ),
+            31 => {
+                let i = u64::from_le_bytes(value.as_slice().try_into().unwrap());
+                assert_eq!(key, key_id(&members[i as usize]));
+            }
+            _ => {}
+        }
         if ns == 22 {
             assert_eq!(key, value[2..]);
         }
@@ -151,9 +301,10 @@ fn verify_records(manifest: &str, commitments: &str, records: &str) {
         assert_eq!(cur.as_slice(), expected);
     }
     assert!(namespaces.remove(&(29, vec![])));
+    assert!(namespaces.remove(&(32, vec![])));
     for ns in 3..=17 {
         if matches!(ns, 4 | 5 | 11 | 12) {
-            for index in 1..=manifest["Sequencers"].as_array().unwrap().len() as u64 {
+            for index in 0..manifest["Sequencers"].as_array().unwrap().len() as u64 {
                 assert!(namespaces.remove(&(ns, index.to_le_bytes().to_vec())));
             }
         } else {
@@ -163,30 +314,15 @@ fn verify_records(manifest: &str, commitments: &str, records: &str) {
     for role in
         std::iter::once(&manifest["Validator"]).chain(manifest["Sequencers"].as_array().unwrap())
     {
-        let id = metis_protocol::consensus_key_id(
-            network.as_slice().try_into().unwrap(),
-            role["Algorithm"].as_u64().unwrap().try_into().unwrap(),
-            &bytes(&role["Key"]),
-        );
+        let id = key_id(role);
         assert!(namespaces.remove(&(22, id.to_vec())));
+        if role != &manifest["Validator"] {
+            assert!(namespaces.remove(&(31, id.to_vec())));
+        }
     }
     assert!(namespaces.remove(&(27, vec![])));
     assert!(namespaces.remove(&(28, vec![])));
     if let Some(m) = manifest.get("Migration") {
-        for claim in m["Claims"].as_array().unwrap() {
-            let kind = claim["Kind"].as_u64().unwrap() as u16;
-            let mut key = if kind == 2 {
-                claim["SequencerIndex"]
-                    .as_u64()
-                    .unwrap()
-                    .to_le_bytes()
-                    .to_vec()
-            } else {
-                vec![]
-            };
-            key.extend(bytes(&claim["Beneficiary"]));
-            assert!(namespaces.remove(&(kind, key)));
-        }
         let principals = m["Principals"].as_array().unwrap();
         for seq in 1..=principals.len() as u64 {
             assert!(namespaces.remove(&(18, seq.to_le_bytes().to_vec())));

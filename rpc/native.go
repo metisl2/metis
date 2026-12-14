@@ -2,6 +2,7 @@ package rpc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math/big"
 
@@ -105,23 +106,33 @@ type Sequencer struct {
 	ActiveGwei         hexutil.Uint64 `json:"activeGwei"`
 	PendingGwei        hexutil.Uint64 `json:"pendingGwei"`
 	JailUntil          hexutil.Uint64 `json:"jailUntil"`
-	EverQualified      bool           `json:"everQualified"`
+	BidBalanceGwei     hexutil.Uint64 `json:"bidBalanceGwei"`
+	Registered         bool           `json:"registered"`
+	SequencerIndex     hexutil.Uint64 `json:"sequencerIndex"`
 	Permission         bool           `json:"permission"`
 	SlashRestricted    bool           `json:"slashRestricted"`
 	Exiting            bool           `json:"exiting"`
 	Exited             bool           `json:"exited"`
 }
 
-func (a *nativeAPI) GetSequencer(index hexutil.Uint64, height *hexutil.Uint64) (*Sequencer, error) {
+func (a *nativeAPI) GetSequencer(ctx context.Context, index hexutil.Uint64, height *hexutil.Uint64) (*Sequencer, error) {
 	node, closeView := a.openState()
 	defer closeView()
 	head, native, err := node.NativeStateAt(heightOrLatest(node, height))
-	if err != nil {
+	if err != nil || uint64(index) > native.LastSequencerIndex {
 		return nil, err
 	}
-	m, ok := native.Members[uint64(index)]
-	if !ok {
-		return nil, nil
+	// Compact role snapshots include every registered member and its rotation
+	// index. Only a retired member can require replay of the historical ledger.
+	if head.H != node.Head().H && !native.IsRegistered(uint64(index)) {
+		head, native, err = node.LedgerStateAt(ctx, head.H)
+		if err != nil {
+			return nil, err
+		}
+	}
+	m, ok, err := native.MemberAt(uint64(index))
+	if !ok || err != nil {
+		return nil, err
 	}
 	key, err := node.PublicKey(m.Key)
 	if err != nil {
@@ -131,10 +142,11 @@ func (a *nativeAPI) GetSequencer(index hexutil.Uint64, height *hexutil.Uint64) (
 	if err != nil {
 		return nil, err
 	}
-	return &Sequencer{Head: head, OperatorAlgorithm: m.Key.Algorithm, Operator: key, Owner: common.Address(m.Owner), Beneficiary: common.Address(m.Beneficiary), Nominee: common.Address(m.Nominee), NominationSequence: hexutil.Uint64(m.RequestSequence), PendingKeySequence: hexutil.Uint64(pending), CreatedAt: hexutil.Uint64(m.CreationHeight), ActiveGwei: hexutil.Uint64(m.ActiveGwei), PendingGwei: hexutil.Uint64(m.PendingGwei), JailUntil: hexutil.Uint64(m.JailUntil), EverQualified: m.EverQualified, Permission: m.Permission, SlashRestricted: m.SlashRestricted, Exiting: m.Exiting, Exited: m.Exited}, nil
+	return &Sequencer{Head: head, OperatorAlgorithm: m.Key.Algorithm, Operator: key, Owner: common.Address(m.Owner), Beneficiary: common.Address(m.Beneficiary), Nominee: common.Address(m.Nominee), NominationSequence: hexutil.Uint64(m.RequestSequence), PendingKeySequence: hexutil.Uint64(pending), CreatedAt: hexutil.Uint64(m.CreationHeight), ActiveGwei: hexutil.Uint64(m.ActiveGwei), PendingGwei: hexutil.Uint64(m.PendingGwei), JailUntil: hexutil.Uint64(m.JailUntil), BidBalanceGwei: hexutil.Uint64(m.BidBalanceGwei), Registered: native.IsRegistered(uint64(index)), SequencerIndex: index, Permission: m.Permission, SlashRestricted: m.SlashRestricted, Exiting: m.Exiting, Exited: m.Exited}, nil
 }
 
 type Custody struct {
+	BidBalanceGwei      hexutil.Uint64 `json:"bidBalanceGwei"`
 	Head                protocol.Head  `json:"head"`
 	BondGwei            hexutil.Uint64 `json:"bondGwei"`
 	RewardPoolGwei      hexutil.Uint64 `json:"rewardPoolGwei"`
@@ -150,7 +162,7 @@ func (a *nativeAPI) GetCustody(height *hexutil.Uint64) (*Custody, error) {
 		return nil, err
 	}
 	c := native.Custody
-	return &Custody{head, hexutil.Uint64(c.BondGwei), hexutil.Uint64(c.RewardPoolGwei), hexutil.Uint64(c.PendingPenaltyGwei), hexutil.Uint64(c.UnpaidPrincipalGwei)}, nil
+	return &Custody{hexutil.Uint64(c.BidBalanceGwei), head, hexutil.Uint64(c.BondGwei), hexutil.Uint64(c.RewardPoolGwei), hexutil.Uint64(c.PendingPenaltyGwei), hexutil.Uint64(c.UnpaidPrincipalGwei)}, nil
 }
 
 func (a *nativeAPI) GetPublishedAnchor(height hexutil.Uint64, executionHash common.Hash) (*protocol.SourcePublication, error) {
@@ -172,17 +184,59 @@ func heightOrLatest(node InstalledView, height *hexutil.Uint64) uint64 {
 }
 
 type Request struct {
-	PendingSinceH                                    hexutil.Uint64 `json:"pendingSinceH,omitempty"`
-	ExpiresAtH                                       hexutil.Uint64 `json:"expiresAtH,omitempty"`
-	AwaitingExpiryCleanup                            bool           `json:"awaitingExpiryCleanup,omitempty"`
-	PendingKeyID                                     *common.Hash   `json:"pendingKeyId,omitempty"`
-	KeyRevealFee                                     *KeyRevealFee  `json:"keyRevealFee,omitempty"`
+	Phase                                            string          `json:"phase"`
+	DepositStatus                                    *hexutil.Uint64 `json:"depositStatus,omitempty"`
+	Original                                         *QueuedRequest  `json:"original,omitempty"`
+	PendingSinceH                                    hexutil.Uint64  `json:"pendingSinceH,omitempty"`
+	ExpiresAtH                                       hexutil.Uint64  `json:"expiresAtH,omitempty"`
+	AwaitingExpiryCleanup                            bool            `json:"awaitingExpiryCleanup,omitempty"`
+	PendingKeyID                                     *common.Hash    `json:"pendingKeyId,omitempty"`
+	KeyRevealFee                                     *KeyRevealFee   `json:"keyRevealFee,omitempty"`
 	Head                                             protocol.Head
 	ID                                               common.Hash
 	Sequence, Entity, AmountGwei, MatureAt, EnqueueE hexutil.Uint64
 	AcceptedHeight, AcceptedTime, QueuePosition      hexutil.Uint64
 	Kind, Status                                     hexutil.Uint64
 	Applicant, Recipient                             common.Address
+}
+
+// QueuedRequest contains original fields that are omitted from CL dispositions.
+type QueuedRequest struct {
+	Schema, Instance common.Hash
+	EnqueuedHeight   hexutil.Uint64
+	Values           [5]hexutil.Uint64
+	Beneficiary      common.Address
+	KeyID            common.Hash
+}
+
+type requestFields Request
+type queuedWire struct {
+	requestFields
+	Status, MatureAt, EnqueueE, AcceptedHeight, AcceptedTime, QueuePosition *hexutil.Uint64
+}
+
+// Unconsumed requests have no CL disposition or queue position. In
+// particular a null position must be distinguished from the first payment.
+func (r *Request) MarshalJSON() ([]byte, error) {
+	if r == nil {
+		return []byte("null"), nil
+	}
+	if r.Phase == "queued" {
+		return json.Marshal(queuedWire{requestFields: requestFields(*r)})
+	}
+	return json.Marshal(requestFields(*r))
+}
+
+func (r *Request) UnmarshalJSON(data []byte) error {
+	var item queuedWire
+	if err := json.Unmarshal(data, &item); err != nil {
+		return err
+	}
+	if item.Phase == "queued" {
+		*r = Request(item.requestFields)
+		return nil
+	}
+	return json.Unmarshal(data, (*requestFields)(r))
 }
 
 func (a *nativeAPI) GetRequest(ctx context.Context, sequence hexutil.Uint64, height *hexutil.Uint64) (*Request, error) {
@@ -192,32 +246,49 @@ func (a *nativeAPI) GetRequest(ctx context.Context, sequence hexutil.Uint64, hei
 	if err != nil {
 		return nil, err
 	}
-	r, ok := native.Request(uint64(sequence))
-	if !ok {
-		return nil, native.Tree.Err()
+	db, err := view.ExecutionChain().StateAtContext(ctx, head.ExecutionRoot, new(big.Int).SetUint64(head.E))
+	if err != nil {
+		return nil, err
 	}
-	var pendingID *common.Hash
+	frozen := view.EstimateContext()
+	allocated, err := execution.OpenRequestQueue(db, frozen, head.H, native.ConsumedSequence)
+	if err != nil || sequence == 0 || uint64(sequence) > allocated {
+		return nil, err
+	}
+	item, err := execution.ReadInstalledRequest(db, frozen, &native, head.H, uint64(sequence))
+	if err != nil {
+		return nil, err
+	}
+	r := item.Record
+	result := &Request{
+		Phase: "consumed", Head: head, ID: r.ID, Sequence: sequence, Kind: hexutil.Uint64(r.Kind), Status: hexutil.Uint64(r.Status),
+		Applicant: common.Address(r.Applicant), Recipient: common.Address(r.Recipient), Entity: hexutil.Uint64(r.Entity), AmountGwei: hexutil.Uint64(r.Amount),
+		MatureAt: hexutil.Uint64(r.MatureAt), EnqueueE: hexutil.Uint64(r.EnqueueE), AcceptedHeight: hexutil.Uint64(r.AcceptedHeight),
+		AcceptedTime: hexutil.Uint64(r.AcceptedTime), QueuePosition: hexutil.Uint64(r.QueuePosition),
+		PendingSinceH: hexutil.Uint64(r.PendingSinceH), ExpiresAtH: hexutil.Uint64(r.ExpiresAtH),
+		AwaitingExpiryCleanup: r.Status == state.PendingKey && head.H >= r.ExpiresAtH,
+	}
+	if q := item.Queued; q != nil {
+		result.Phase = "queued"
+		result.Original = &QueuedRequest{Schema: q.Schema, Instance: q.Instance, EnqueuedHeight: hexutil.Uint64(q.EnqueuedHeight), Beneficiary: q.Beneficiary, KeyID: q.KeyID}
+		for i, v := range q.Values {
+			result.Original.Values[i] = hexutil.Uint64(v)
+		}
+	}
 	if r.Status == state.PendingKey {
 		pending, err := native.PendingKeyRequest(uint64(sequence))
 		if err != nil {
 			return nil, err
 		}
-		id := common.Hash(pending.KeyID)
-		pendingID = &id
+		result.PendingKeyID = new(common.Hash(pending.KeyID))
 	}
-	var fee *KeyRevealFee
-	if (protocol.HubRequest{Kind: r.Kind}).KeyRequest() {
-		fee, err = readKeyRevealFee(ctx, view, head, uint64(sequence))
-		if err != nil {
-			return nil, err
-		}
-		if fee == nil {
-			return nil, errors.New("key request has no authenticated fee record")
-		}
+	if d := item.Deposit; d != nil {
+		result.DepositStatus = new(hexutil.Uint64(d.Status))
 	}
-	return &Request{PendingSinceH: hexutil.Uint64(r.PendingSinceH), ExpiresAtH: hexutil.Uint64(r.ExpiresAtH),
-		AwaitingExpiryCleanup: r.Status == state.PendingKey && head.H >= r.ExpiresAtH, PendingKeyID: pendingID, KeyRevealFee: fee, Head: head, ID: r.ID, Sequence: sequence, Entity: hexutil.Uint64(r.Entity), AmountGwei: hexutil.Uint64(r.Amount), MatureAt: hexutil.Uint64(r.MatureAt), EnqueueE: hexutil.Uint64(r.EnqueueE),
-		AcceptedHeight: hexutil.Uint64(r.AcceptedHeight), AcceptedTime: hexutil.Uint64(r.AcceptedTime), QueuePosition: hexutil.Uint64(r.QueuePosition), Kind: hexutil.Uint64(r.Kind), Status: hexutil.Uint64(r.Status), Applicant: common.Address(r.Applicant), Recipient: common.Address(r.Recipient)}, nil
+	if fee := item.Fee; fee != nil {
+		result.KeyRevealFee = feeResult(head, *fee)
+	}
+	return result, nil
 }
 
 type KeyRevealFee struct {
@@ -238,7 +309,11 @@ func readKeyRevealFee(ctx context.Context, view InstalledView, head protocol.Hea
 	if err != nil || record.Status == execution.KeyRevealFeeMissing {
 		return nil, err
 	}
-	return &KeyRevealFee{head, record.Payer, record.Refund, (*hexutil.Big)(record.TipWei.ToBig()), (*hexutil.Big)(record.RefundableWei.ToBig()), hexutil.Uint64(record.Status)}, nil
+	return feeResult(head, record), nil
+}
+
+func feeResult(head protocol.Head, record execution.KeyRevealFeeRecord) *KeyRevealFee {
+	return &KeyRevealFee{head, record.Payer, record.Refund, (*hexutil.Big)(record.TipWei.ToBig()), (*hexutil.Big)(record.RefundableWei.ToBig()), hexutil.Uint64(record.Status)}
 }
 
 // GetKeyRevealFee can read a queued fee before the request reaches the CL.
@@ -294,31 +369,6 @@ func (a *nativeAPI) GetKeyRevealAdmission(ctx context.Context, applicant common.
 	return &KeyRevealAdmission{head, authorized[31] == 1, hexutil.Uint64(creation), hexutil.Uint64(validator), hexutil.Uint64(count)}, db.Error()
 }
 
-type BeneficiaryReward struct {
-	Head                                   protocol.Head
-	TotalGwei, ReservedGwei, AvailableGwei *hexutil.Big
-}
-
-// Index zero selects validator bids. Positive indices select sequencer rewards.
-func (a *nativeAPI) GetBeneficiaryReward(ctx context.Context, index hexutil.Uint64, beneficiary common.Address, height *hexutil.Uint64) (*BeneficiaryReward, error) {
-	view, closeView := a.openState()
-	defer closeView()
-	head, native, err := view.LedgerStateAt(ctx, heightOrLatest(view, height))
-	if err != nil {
-		return nil, err
-	}
-	kind := state.SequencerRewardClaimable
-	if index == 0 {
-		kind = state.ValidatorBidClaimable
-	}
-	reward, _, err := native.Tree.Get(state.RewardKey{Index: uint64(index), Kind: kind, Beneficiary: state.Address(beneficiary)})
-	if err != nil {
-		return nil, err
-	}
-	total, reserved := reward.Total.ToBig(), reward.Reserved.ToBig()
-	return &BeneficiaryReward{head, (*hexutil.Big)(total), (*hexutil.Big)(reserved), (*hexutil.Big)(new(big.Int).Sub(total, reserved))}, nil
-}
-
 type ExecutionLimits struct {
 	MinGasLimit              hexutil.Uint64 `json:"minGasLimit"`
 	MaxGasLimit              hexutil.Uint64 `json:"maxGasLimit"`
@@ -339,14 +389,27 @@ type ExecutionConfig struct {
 	Limits            ExecutionLimits `json:"limits"`
 }
 type NativeConfig struct {
-	Execution                                                     ExecutionConfig `json:"execution"`
-	KeyRevealTimeout                                              hexutil.Uint64
-	Head                                                          protocol.Head
-	ValidatorAlgorithm                                            uint16
-	ValidatorOperator                                             hexutil.Bytes
-	ValidatorBeneficiary                                          common.Address
-	MemberCount, MinBondGwei, MaxBidGwei                          hexutil.Uint64
-	FixedRewardGwei, SlashGwei, JailSeconds, MaturityDelaySeconds hexutil.Uint64
+	Execution                             ExecutionConfig `json:"execution"`
+	KeyRevealTimeout                      hexutil.Uint64
+	Head                                  protocol.Head
+	ValidatorAlgorithm                    uint16
+	ValidatorOperator                     hexutil.Bytes
+	ValidatorBeneficiary                  common.Address
+	MemberCount                           hexutil.Uint64   `json:"memberCount"`
+	MaxSequencers                         hexutil.Uint64   `json:"maxSequencers"`
+	LastSequencerIndex                    hexutil.Uint64   `json:"lastSequencerIndex"`
+	RegisteredSequencerIndices            []hexutil.Uint64 `json:"registeredSequencerIndices"`
+	ActiveSequencerIndices                []hexutil.Uint64 `json:"activeSequencerIndices"`
+	AuctionHeight                         *hexutil.Uint64  `json:"auctionHeight"`
+	AuctionID                             *common.Hash     `json:"auctionId"`
+	OpenTime                              *hexutil.Uint64  `json:"openTime"`
+	MinBondGwei                           hexutil.Uint64   `json:"minBondGwei"`
+	MaxBidGwei                            hexutil.Uint64   `json:"maxBidGwei"`
+	MaxBondGwei                           hexutil.Uint64   `json:"maxBondGwei"`
+	MaxBondBoostBPS                       hexutil.Uint64   `json:"maxBondBoostBPS"`
+	SlashGwei                             hexutil.Uint64   `json:"slashGwei"`
+	JailSeconds                           hexutil.Uint64   `json:"jailSeconds"`
+	FixedRewardGwei, MaturityDelaySeconds hexutil.Uint64
 }
 
 // GetNativeConfig returns the committed roles and economic parameters governing the successor.
@@ -390,9 +453,43 @@ func (a *nativeAPI) GetNativeConfig(height *hexutil.Uint64) (*NativeConfig, erro
 			MaxRlpBlockBytes:         hexutil.Uint64(params.MaxBlockSize),
 		},
 	}
-	return &NativeConfig{Execution: policy, Head: head, KeyRevealTimeout: hexutil.Uint64(native.KeyRevealTimeout), ValidatorAlgorithm: native.ValidatorKey.Algorithm, ValidatorOperator: key, ValidatorBeneficiary: common.Address(native.Validator),
-		MemberCount: hexutil.Uint64(len(native.Members)), MinBondGwei: hexutil.Uint64(native.MinBond), MaxBidGwei: hexutil.Uint64(native.MaxBid),
-		FixedRewardGwei: hexutil.Uint64(native.FixedReward), SlashGwei: hexutil.Uint64(native.SlashGwei), JailSeconds: hexutil.Uint64(native.JailSeconds), MaturityDelaySeconds: hexutil.Uint64(native.Delay)}, nil
+	result := &NativeConfig{Execution: policy, Head: head, KeyRevealTimeout: hexutil.Uint64(native.KeyRevealTimeout), ValidatorAlgorithm: native.ValidatorKey.Algorithm, ValidatorOperator: key, ValidatorBeneficiary: common.Address(native.Validator),
+		MemberCount: hexutil.Uint64(len(native.Registered)), MaxSequencers: protocol.MaxSequencers,
+		LastSequencerIndex: hexutil.Uint64(native.LastSequencerIndex), RegisteredSequencerIndices: make([]hexutil.Uint64, len(native.Registered)),
+		MinBondGwei: hexutil.Uint64(native.MinBond), MaxBidGwei: hexutil.Uint64(native.MaxBid), MaxBondGwei: hexutil.Uint64(native.MaxBondGwei), MaxBondBoostBPS: hexutil.Uint64(native.MaxBondBoostBPS),
+		FixedRewardGwei: hexutil.Uint64(native.FixedReward), SlashGwei: hexutil.Uint64(native.SlashGwei), JailSeconds: hexutil.Uint64(native.JailSeconds), MaturityDelaySeconds: hexutil.Uint64(native.Delay)}
+	for i, index := range native.Registered {
+		result.RegisteredSequencerIndices[i] = hexutil.Uint64(index)
+	}
+	if head.H > 0 {
+		replay, err := node.InstalledReplay(head.H)
+		if err != nil {
+			return nil, err
+		}
+		parent, prior, err := node.NativeStateAt(head.H - 1)
+		if err != nil {
+			return nil, err
+		}
+		if replay.Open.Height != head.H || replay.Open.Parent != parent || replay.Header.ConsensusRoot != head.ConsensusRoot || replay.Header.ExecutionHash != head.ExecutionHash {
+			return nil, errors.New("installed Open differs from queried history")
+		}
+		id, err := replay.Open.AuctionID()
+		if err != nil {
+			return nil, err
+		}
+		if id != replay.Selection.AuctionID {
+			return nil, errors.New("installed Selection refers to a different Open")
+		}
+		result.AuctionID = &id
+		result.AuctionHeight = new(hexutil.Uint64(head.H))
+		result.OpenTime = new(hexutil.Uint64(replay.Open.OpenTime))
+		active := prior.ActiveSequencerIndices(replay.Open.OpenTime)
+		result.ActiveSequencerIndices = make([]hexutil.Uint64, len(active))
+		for i, index := range active {
+			result.ActiveSequencerIndices[i] = hexutil.Uint64(index)
+		}
+	}
+	return result, nil
 }
 
 func (a *nativeAPI) GetSystemCalls(ctx context.Context, height hexutil.Uint64) (*execution.SystemCalls, error) {

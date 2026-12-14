@@ -111,7 +111,7 @@ func TestLogIndexSnapshotContinuation(t *testing.T) {
 		t.Fatalf("snapshot index omitted the signed transaction's log: %+v (%v)", candidates, err)
 	}
 
-	pool, err := txpool.New(n.InstalledView, 0)
+	pool, err := txpool.New(n.InstalledView, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

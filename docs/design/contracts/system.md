@@ -80,7 +80,7 @@ flowchart TD
     EL["Ordinary DA fee"] --> V
     HUB["L2RequestHub"] <-->|"request_data / sync"| CL
     HUB -->|"lock principal or Tip"| DE["L2DepositEscrow"]
-    T["L2Treasury"] -->|"deposit"| HUB
+    T["L2Treasury"] -->|"fundRewards"| HUB
 ```
 
 The cross-chain connections in the diagram indicate authentication facts and Proof input, but do not represent cross-chain synchronization of Solidity CALL. Both chains share a common business and proof library, but do not share physical storage or unified governance access. The actual address of each contract on L1 originates from the Deployment Manifest; the fixed address and code on L2 are installed via Genesis/hard fork verification. The LegacyTokenController and the existing LegacyStandardERC20 path are only used for `legacy-migrate`; New Bridge does not rely on the old Messenger. For the full physical matrix, see Appendix A; for access permissions, see Appendix B.
@@ -206,10 +206,10 @@ True `address(this).balance` is usable funds, and the balance ledger is not repl
 | Entry | Permissions and Actions |
 | --- | --- |
 | `withdraw(recipient, amountWei)` | Owner; positive number and not exceeding the actual balance, recipient is non-zero and not the same, normal security value CALL, successful and event atomic |
-| `fundRewardPool(amountGwei)` | Owner; a positive integer Gwei is converted to Wei within a bounded range, the actual value uses the fixed RequestHub public deposit entry, and the refund address is fixed as Treasury |
-| `availableBalance()` / `receive()` | Public; Real balance inquiry and actual refunds for normal deposits/refusals of capital contributions |
+| `fundRewardPool(amountGwei)` | The Treasury Owner calls this nonpayable method with a positive uint64 amount in Gwei. Treasury sends exactly that amount from its balance to the Hub’s `fundRewards()` and emits `RewardPoolDeposit` with the returned sequence. The contribution is nonrefundable. |
+| `availableBalance()` / `receive()` | Public balance query and ordinary transfers. Receiving funds creates no Hub request. |
 
-Both funding distribution entry points share re-entry protection, and arbitrary targets, call data, any CL credits, or usage from other pools are not allowed. Failure/rollback operations do not incur fees. Only when the RewardPool is injected with CL will native equity be formed; no additional financial management rights or refund rights are granted. SC04/05, T05/T09/T09D.
+Both Owner operations share a reentrancy guard. A reverted call leaves the Treasury balance and queue unchanged. Ordinary network fees still apply. Only NORMAL consumption increases the reward pool. SC04/05, T05/T09/T09D.
 
 ### 3.5 L2OperationsVault (P1)
 
@@ -223,7 +223,11 @@ Withdrawals work with no Outbox, with sending disabled or paused, and before L1 
 
 ### 4.1 L2RequestHub (P0)
 
-The Hub is the only entry point for ordered requests from EL→CL, holding its own Owner/pendingOwner, unique global request sequence number, and real queue; it does not store the second authoritative copy of ValidatorConfig, SequencerIdentity/Owner, Bond, RewardPool, rewards, discipline, or CL consumption results. The native query is provided by the node authentication RPC. The management entry point performs direct Owner authentication; entity permissions, economics, PoP, acceptance, and historical benefit checks dependent on CL are executed by CL in accordance with sections 5.2 and 4 of the main specification. The success of the source transaction only indicates successful queuing.
+The Hub authenticates direct callers and owns the EL→CL request queue. A successful transaction confirms queue admission. CL determines the business outcome against authenticated parent and working state. All releases preserve storage through slot 8. Slot 9 maps permanent Sequencer indices to packed `(address owner, bool exiting, uint64 lastRequest)`. Slot 10 maps indices to `(address nominee, uint64 nomination)`. Genesis populates admission identities starting at index 0.
+
+All member actions share one outstanding slot per index. The Hub requires a live Owner, the correct direct caller and `lastRequest <= exported`. Acceptance requires the matching nominee and nonzero nomination sequence. Only withdrawals remain available during exit. Successful enqueue stores the sequence before external calls. Export releases the slot even when CL rejects the request. A pending key reveal has an independent lifecycle. CL-only outcomes keep the EL queue unchanged.
+
+At the end of NORMAL, the system calls `syncSequencers((uint64,address,bool,address,uint64)[])` once for any changed identities in strictly increasing index order. It preserves the latest request sequence in surviving identities. Final exit deletes both mappings. A queued tail item remains readable by sequence. The maximum batch has 48 entries and 7,748 calldata bytes. Invalid pairings, nominations during exit, malformed deletions and unsupported lengths abort the candidate.
 
 ```solidity
 uint64 exported;  // last sequence exported
@@ -240,27 +244,28 @@ The hard fork does not change the identity of the same Hub instance or the globa
 | Logical Entry | True Source and Authentication | Key Points for CL Acceptance |
 | --- | --- | --- |
 | `appointValidator(beneficiary, keyID, refund, tip)` | Hub Owner, Full Configuration Group | Queues a nonzero KeyID and beneficiary. A change of key requires two-stage activation. |
-| `setParameters(uint64 family, uint64[5] values)` | Hub Owner, atomic parameter set | Family 5 uses [irreversible execution parameter updates](../protocol/governance.md#execution-parameter-updates) with reserved words 4 and 5 set to zero. The Hub queues the request and native consumption determines acceptance in sequence order. The final accepted values apply at H+1. |
-| `authorizeSequencer(index, approved)` / `restoreSequencer(index)` | Hub Owner | Real entities and disciplinary conditions; Jail/Slash that cannot be released cannot be removed, and exit from revival is not possible |
+| `setParameters(uint64 family, uint64[5] values)` | Hub Owner | Family 2 replaces MinBond, MaxBid, Slash, MaxBond and MaxBondBoostBPS. Family 3 replaces FixedReward, JailSeconds and withdrawal delay with two trailing zero words. Family 5 uses [irreversible execution parameter updates](../protocol/governance.md#execution-parameter-updates). Accepted changes govern H+1. |
+| `authorizeSequencer(index, approved)` / `restoreSequencer(index)` | Hub Owner | Require a registered parent target created before enqueue and still registered when consumed. Revoke protects the last recoverable member, including temporarily jailed members. |
+| `forceRemoveSequencer(uint64)` | Hub Owner | The same target rules apply. A working Bond below parent MinBond permits irreversible exit. No recipient is supplied. Pending rotations cancel and principal remains withdrawable by the member. |
 | `createSequencer(...)` | Hub consumes the caller’s one-time authorization and locks the Bond and Tip in Escrow and pays the OperationsVault | Only after success will the CL permanent SequencerIndex be allocated; initial Permission = true |
-| `deposit(TopUp, index, refund)` | Hub records the paying caller and consensus enqueue height H and locks the principal in Escrow | The parent state entity exists and is labeled `creationHeight < enqueuedHeight <= H`; it is not EXITING/EXITED; there are no personal investment claims from third parties |
+| `topUp(uint64)` / `topUpBid(uint64)` | Sequencer Owner sends positive whole Gwei with exactly 36 bytes of calldata. Both recorded addresses equal the direct payer. | Credit Bond or BidBalance respectively. Recheck parent ownership, handoff, existence, exit and arithmetic. Rejection credits the original payer directly. |
 | `setSequencerKey(index, keyID, refund, tip)` / `configurePayout(index, recipient)` | Record the actual caller | Consumption H Freeze Owner, Temporary State Order, and Legal New Configuration |
 | `nominateOwner(entity, nominee)` / `acceptOwner(entity, nomination)` | Record the actual caller and the required nomination request number. | Parent state: Owner/pendingOwner and order restrictions; new nominations cannot be accepted by H, and old acceptances are rejected after cancellation/removal |
-| `request` with `Exit` or `WithdrawPrincipal` | Record the actual caller, entity, amountGwei, and recipient. | Legal Owner/Balance/Exit Conditions; Time for Principal Reserve and Freezing; Jail/Revocation of Rights Does Not Automatically Cancel Principal Rights |
-| `request` with `ClaimReward` or `ClaimBid` | Record the true history: earningBeneficiary caller, amountGwei, recipient | Only the historical beneficiary may reserve its unclaimed earnings. |
-| `deposit(FundRewards, 0, refund)` | Hub records the paying caller and locks the contribution in Escrow | After acceptance, it cannot be revoked, and no governance rights exist; no compensation for parent pool rewards is provided for this H recharge. |
+| `request` with `Exit`, `WithdrawPrincipal` or `WithdrawBidBalance` | Sequencer Owner | Use a zero recipient and amount for Exit. Withdrawals reserve a positive amount from the specified balance for a nonzero recipient. |
+| `syncSequencers(updates)` | System only | Apply end-of-block admission identities without creating requests. |
+| `fundRewards()` | Only the fixed Treasury may send positive whole Gwei, with exactly four bytes of calldata. | Zero Entity and Recipient. Credit the pool after the current reward decision. Overflow invalidates the candidate. |
 | `dequeue()` | onlySystem; Unique EndBlock Export | Full prefix and authentic canonical bytes; native inspected consumption |
 
-The payer calls the Hub with the actual value and fixed refund recipient. The Hub validates the business fields, records the actual caller and consensus enqueue height H, assigns the sequence and forwards the principal and any Tip to the fixed Escrow. KeyReveal submissions pay the fixed DA fee to the OperationsVault. A failure to lock funds or pay the Vault reverts the request, sequence assignment and any creation authorization consumed by the call. The Hub reads H from the execution environment’s `SLOTNUM`.
+Kinds 3 and 4 are reserved and invalid in both schemas. Kind 0 funds Bond, 1 funds the reward pool, 2 withdraws Bond, 5 exits, 16 funds BidBalance, 17 withdraws BidBalance and 18 requests forced removal. The Hub rejects generic deposit calls. A missing member index is invalid. Zero is a valid explicit member index. The Hub records consensus height from `SLOTNUM`. A failed lock or fixed DA fee transfer rolls back queue allocation, the shared slot and creation authorization.
 
-Each request is bound to the identity of a network/stable Hub instance, the original enqueued RequestSchemaID (including historical entry semantics), a global sequence, opKind, the actual caller, the source enqueued H, and applicable business fields; `requestId` is deterministically derived from the domain, Hub identity, and sequence, without referencing any currently unknown BlockHash. Only typed business entries are provided; no `enqueue(bytes)`, reordering, or forced dequeueing operations are exposed. Enqueued events and sequence numbers can be recorded for verification, but they do not replace the actual queue. Requests with incorrect formats are rejected at the source call; requests with valid formats but insufficient CL conditions are marked as REJECTED, occupying slots and terminating without rolling back any submitted source transactions or fees. Valid management requests are authenticated by the Hub Owner at the time of actual enqueueing, and cannot be revoked retroactively by a new Owner at the time of consumption; for native role requests, the role and sequence status are temporarily frozen by the consuming H. Once the Owner accepts takeover, the previous Owner no longer authorizes subsequent self-management for the same H, and the new Owner can only authorize from the next H; historical earnings remain independent. Global consumed sequence numbers, historical authorizations, and standardized acceptance results are authoritative based on the native status/authorization history, and the Hub does not permanently maintain a mirror of ordinary management request results. SC03, T05/T06/T09/T03; V13/V35/V37–V39/V74.
+The canonical item binds the enqueue-time schema, network instance, global sequence, operation, actual caller, enqueue height and business fields. RequestID authenticates identity independently of the item’s field validation. Hub Owner authorization holds at enqueue. Member actions also require CL ownership and nomination checks at consumption. A successful handoff bars later old-owner actions. The new Owner may act from the next block. The native ledger retains accepted and rejected records. SC03, T05/T06/T09/T03, V13/V35/V37–V39/V74.
 
 ### 4.2 L2DepositEscrow (P1)
 
-Escrow holds principal for initial bonds, top-ups and reward-pool funding and holds KeyReveal Tips separately. Only the fixed Hub can lock funds. Escrow checks each record’s sequence, payer, fixed refund address, exact payment and initial Missing status using its own state. Principal is a positive `uint64` number of Gwei. A creation locks its principal and Tip under the same sequence, with independent status transitions. Each Pending or Refundable record contributes its full Wei value to outstanding liability. The Escrow balance must cover this liability, including before any system resolution or refund.
+Escrow locks exact positive uint64 Gwei amounts by nonzero sequence. It tracks KeyReveal Tips separately. A creation locks principal and Tip under the same sequence with independent status transitions. Pending, MemberPending and Refundable principal and all unsettled Tips contribute to the Wei liability. Escrow must cover the aggregate before resolution or refund.
 
 ```solidity
-enum Status { Missing, Pending, Accepted, Refundable, Refunded }
+enum Status { Missing, Pending, Accepted, Refundable, Refunded, MemberPending }
 struct Deposit {
     address payer;
     address refund;
@@ -272,23 +277,28 @@ mapping(uint64 sequence => Deposit) public deposits;
 
 ```mermaid
 flowchart TD
-    A["real msg.value, exact Gwei"] --> B["Hub enqueue + Escrow lock: Pending"]
-    B --> C["EndBlock actual prefix / CL validation"]
-    C -->|"accepted"| D["CL credit + resolve Accepted + real SubBalance"]
-    C -->|"rejected"| R["no CL credit; resolve Refundable, real balance retained"]
-    R --> F["public claimRefund(sequence) → frozen refundRecipient"]
-    F --> G["Refunded: payment + status atomic"]
+    M["TopUp or TopUpBid"] --> P["MemberPending"]
+    P -->|"accepted"| A["Accepted and debited"]
+    P -->|"rejected"| D["Refunded by EndBlock to payer"]
+    C["Creation Bond"] --> B["Pending"]
+    B -->|"activated"| A
+    B -->|"rejected or expired"| R["Refundable"]
+    R -->|"claimRefund"| F["Refunded to fixed recipient"]
+    T["Treasury funding"] --> W["Pending with zero refund"]
+    W --> A
 ```
 
 | Entry | Permissions and Actions |
 | --- | --- |
-| `lockDeposit(sequence, payer, refund, amountGwei)` | Fixed Hub. Locks exactly the principal in Wei. |
+| `lockDeposit(sequence, payer, refund, amountGwei)` | Fixed Hub. Locks creation principal with a nonzero refund recipient. |
+| `lockMemberDeposit(sequence, payer, amountGwei)` | Fixed Hub. Records MemberPending with payer as the recipient. |
+| `lockRewardFunding(sequence, payer, amountGwei)` | Fixed Hub. Records Pending with zero refund address. |
 | `lockKeyRevealTip(sequence, payer, refund, tip)` | Fixed Hub. Locks exactly the specified Tip in Wei, including a zero Tip. |
-| `resolve(sequence, payer, refund, amount, accepted)` | onlySystem. Matches the pending record's payer, refund recipient and amount. Marks it Accepted or Refundable without a transfer, queue entry or callback. |
+| `resolve(sequence, payer, refund, amount, accepted)` | System only. Validates exact terms and coverage. Releases liability on acceptance or direct member refund. Only a rejected creation remains Refundable. |
 | `claimRefund(sequence)` | Anyone may trigger a Refundable deposit's fixed-recipient payment. On success the status is Refunded. |
 | `deposits(sequence)` | Publicly read the corresponding actual state |
 
-Stage 6 CL initially records `Custody += amountGwei` and increases the corresponding Bond/Pool by the same amount; in Stage 7, the system resolves each deposit against its exact recorded terms. After an Accepted resolution, the STF verifies sufficient escrow balance and executes `StateDB.SubBalance(Escrow, amountGwei * 10^9)` without a second native credit. Rejected requests incur no deduction or credit, with the principal and sole refund right retained; refunds use a standard security value CALL, and failures result in the Escrow status remaining Refundable. Pending/Accepted statuses do not allow refunds, while Refunded statuses are not reused. Forced/unintended transfers do not create principal records and cannot be used to conceal actual custody gaps. There are no withdrawals, sweeps, or Mint/Burn operations; all state transitions and rollbacks are authenticated by joint CL/EL Commit. SC04; T05/T06/T09, V10–V12/V37.
+CL adds accepted amounts to Bond, BidBalance or RewardPool. EL checks the original request, lock type, payer, recipient, amount and coverage before resolution. It debits Escrow on acceptance or direct refund. Direct refunds credit the payer without invoking its code. Only rejected or expired creation principal uses a pull refund. Failed calls leave that refund available. Tips have independent fee status. An ordinary or forced transfer never creates a lock. SC04, T05/T06/T09, V10–V12/V37.
 
 The initial Hub ABI encodes the fields as top-level parameters. The current Hub ABI encodes one static tuple. Both items are 512 bytes with the same field order and distinct bytes32 schema tags, `METIS_REQUEST_INITIAL` and `METIS_REQUEST_KEY_REVEAL`, padded with trailing zeros. In order, the fields are `schema:bytes32`, `instance:bytes32`, `sequence:uint64`, `kind:uint8`, `entity:uint64`, `applicant:address`, `recipient:address`, `gweiAmount:uint64`, `enqueuedHeight:uint64`, `values:uint64[5]`, `beneficiary:address` and `keyID:bytes32`. The request kind ordinal follows [Request.sol](../../../contracts/contracts/l2/requests/Request.sol). Go and Rust verify the schema against the enqueue-height schedule and check canonical item bytes. A nonempty `dequeue()` return is emitted under EIP-7685 type `0x70` as ABI `bytes[]`. An empty export omits this family.
 
@@ -312,13 +322,13 @@ Solidity Hub only sends requests; the actual principal, yields, reserves, maturi
 
 | Stage | System/Contract Interaction and State Boundaries |
 | --- | --- |
-| 1. Freeze | Freeze parent native configuration, L1Anchor/DA prices, identity, parent RewardPool/FIFO, Bid, T_exec, transactions, etc.; isolate workCL/workEL, combined qualification conversion |
+| 1. Freeze | Freeze parent native configuration, L1Anchor/DA prices, identity, parent RewardPool/FIFO, Bid, T_exec, transactions, etc.; isolate workCL/workEL, derive eligibility at the signed Open time |
 | 2. BeginBlock + Tx | Apply due EL hard-fork transitions, run standard pre-block processing, settle parent penalties into Treasury and conditionally apply the parent L1Origin. Authenticate the Escrow runtime before processing ordinary transactions with their DA fee and BaseFeePart. |
 | 3. Withdrawals | Standard EIP-4895 parent FIFO paid-in and CL debt deduction |
-| 4. EndBlock export | Export the bounded consecutive Hub prefix, the applicable L2Outbox checkpoint and the candidate's ordered KeyReveal commitments alongside standard execution requests. |
+| 4. EndBlock export | Export the bounded consecutive Hub prefix. Validate the candidate’s ordered KeyReveal commitments. |
 | 5. Economics + Maturity | Winning mark deduction, parent pool fixed rewards, parent Heap mature prefix entry, combined FIFO |
-| 6. Consume | Expire due parent requests, activate authenticated reveals, then consume the new Hub prefix in sequence. Verify the Outbox checkpoint and derive the successor native state. |
-| 7. SyncFunds | Resolve deposits and debit accepted Bond or Pool principal. Apply the ordered KeyReveal fee resolutions. Admit advances the Tip state. Settle transfers the Tip to the current Coinbase. Refundable Tips remain in the Escrow for the fixed recipient. |
+| 6. Consume | Expire due parent requests, activate authenticated reveals, then consume the new Hub prefix in sequence. Derive the changed Hub identities from the final working state. |
+| 7. SyncFunds | Credit the parent Coinbase with the funded fixed reward and the parent Validator beneficiary with the winning bid. Resolve deposits including direct refunds, then ordered KeyReveal fees and finally changed admission identities. Balance credits invoke no recipient code. Export the Outbox checkpoint after synchronization, then append the KeyReveal commitments to the execution requests. |
 | 8. Publish + FinalizeCandidate | Release the verified new L1Anchor to the subsequent CL, verify actual parent EL projection, funding, and all root/commitments; only candidates, waiting for real results for a joint commit. |
 
 | System Entry | Goal/Permissions | Actual results |
@@ -327,7 +337,8 @@ Solidity Hub only sends requests; the actual principal, yields, reserves, maturi
 | `dequeue()` | L2RequestHub / SYSTEM_ADDRESS | Truly bounded dequeue and return the normalized request |
 | `executionCheckpoint()` | L2Outbox / public read-only query | `(bytes32 sourceDomain, bytes32 root, uint64 globalCount)` |
 | `resolve(uint64,address,address,uint64,bool)` | L2DepositEscrow / SYSTEM_ADDRESS | Real result synchronization, no secondary export |
-| `resolveKeyRevealFee(uint64,uint8)` | L2DepositEscrow / SYSTEM_ADDRESS | Apply Admit, Settle, Reject or RefundTip in the order derived by CL. Return the Wei for native payout or record the amount claimable by the fixed recipient. |
+| `resolveKeyRevealFee(uint64,uint8)` | L2DepositEscrow / SYSTEM_ADDRESS | Apply ordered fee actions. |
+| `syncSequencers((uint64,address,bool,address,uint64)[])` | L2RequestHub / SYSTEM_ADDRESS | Synchronize changed admission identities. |
 
 System: CALL is fixed to directly use CALLER/ORIGIN=SYSTEM_ADDRESS and CALLVALUE/GASPRICE=0, adopting the current block environment; each independent transaction has its own scope for initializing/ending access sets, transient storage, refunds, call identities, etc., without merely resetting the TxContext. Target/selector/real CodeHash, dedicated Gas/bytes/amount/status/provingment budgets are frozen. Ordinary transactions have no right to forge system identities; native balance transfers do not use the system caller as a fund address. Standard upstream system operations inherit independently from historical Forks; the entry point of the inspected system does not consume ordinary tx Gas, has no ordinary Receipt, and does not accept DA. Even after using up all execution Gas, the maximum legal system prefix can still be processed. When Outbox is enabled, a real checkpoint is output every NORMAL (even during suspension/no new messages); when not enabled, it is explicitly absent. Metis exports the Hub prefix, Outbox checkpoint and KeyReveal commitments as distinct EIP-7685 families. Outbox has its own message count. The standard request envelope, ascending type order, omission of empty families and requests_hash rules apply. The EndBlock call of the controlled Generic Profile is fixed to Outbox `executionCheckpoint()`, returning the specification ABI `(bytes32 sourceDomain, bytes32 root, uint64 globalCount)`. Disabling returns results in all zeros and the request is omitted; when enabled, it is encoded in the type `0x71` with the above three characters in sequence, after `0x70` of the Hub and before `0x72` of KeyReveal. See [Message ABI and Hash Domain](messages.md#sc-8).
 

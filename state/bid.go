@@ -1,14 +1,14 @@
 package state
 
 import (
-	"encoding/binary"
 	"errors"
-	"maps"
 	"math"
+	"slices"
+
+	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/protocol"
 
-	"github.com/holiman/uint256"
 	dynssz "github.com/pk910/dynamic-ssz"
 )
 
@@ -21,9 +21,9 @@ const (
 // These values use the canonical SSZ field order in the Genesis profile.
 type Bond struct {
 	ActiveGwei, PendingGwei uint64
-	EverQualified           bool
+	BidBalanceGwei          uint64
 }
-type Custody struct{ BondGwei, RewardPoolGwei, PendingPenaltyGwei, UnpaidPrincipalGwei uint64 }
+type Custody struct{ BondGwei, RewardPoolGwei, PendingPenaltyGwei, UnpaidPrincipalGwei, BidBalanceGwei uint64 }
 
 type Discipline struct {
 	JailUntil                        uint64
@@ -36,16 +36,18 @@ type Member struct {
 	Nomination
 }
 type NativeConfig struct {
-	Ledger                              Ledger
-	ValidatorKey                        protocol.KeyRecord
-	Delay, KeyRevealTimeout             uint64
-	DA                                  protocol.DAParameters
-	ConsumedSequence                    uint64
-	FixedReward, SlashGwei, JailSeconds uint64
-	Custody                             Custody
-	MinBond, MaxBid                     uint64
-	Validator                           Address
-	Execution                           protocol.ExecutionParameters
+	Ledger                                           Ledger
+	ValidatorKey                                     protocol.KeyRecord
+	Delay, KeyRevealTimeout                          uint64
+	DA                                               protocol.DAParameters
+	ConsumedSequence                                 uint64
+	FixedReward, SlashGwei, JailSeconds              uint64
+	Custody                                          Custody
+	MinBond, MaxBid                                  uint64
+	Validator                                        Address
+	Execution                                        protocol.ExecutionParameters
+	MaxBondGwei, MaxBondBoostBPS, LastSequencerIndex uint64
+	Registered                                       []uint64
 }
 type BidState struct {
 	NativeConfig
@@ -56,47 +58,50 @@ type BidState struct {
 
 var nativeCodec = dynssz.NewDynSsz(nil)
 
-// ApplyBid returns the isolated successor. Only the winning transition is installed.
-func (parent BidState) ApplyBid(index, amount uint64) (BidState, error) {
-	if err := parent.ValidateBid(index, amount); err != nil {
-		return BidState{}, err
-	}
-	next, err := parent.beginHeight()
-	if err != nil {
-		return BidState{}, err
-	}
-	err = next.award(index, amount)
-	return next, err
+type Rewards struct {
+	Coinbase, ValidatorBeneficiary common.Address
+	PaidFixedRewardGwei, BidGwei   uint64
 }
 
-func (parent BidState) beginHeight() (BidState, error) {
+func (parent BidState) beginHeight() BidState {
 	next := parent
-	next.Members = maps.Clone(parent.Members)
-	err := next.qualifyMembers()
-	return next, err
+	next.Members = make(map[uint64]Member, len(parent.Registered))
+	for _, i := range parent.Registered {
+		next.Members[i] = parent.Members[i]
+	}
+	next.Registered = slices.Clone(parent.Registered)
+	return next
 }
 
-func (next *BidState) award(index, amount uint64) error {
-	member := next.Members[index]
-	member.ActiveGwei -= amount
-	next.Members[index] = member
-	if next.FixedReward > 0 && next.Custody.RewardPoolGwei >= next.FixedReward {
+func (next *BidState) award(index, amount uint64) (Rewards, error) {
+	m := next.Members[index]
+	if amount > m.BidBalanceGwei || amount > next.Custody.BidBalanceGwei {
+		return Rewards{}, errors.New("insufficient bid balance")
+	}
+	pay := Rewards{Coinbase: common.Address(m.Beneficiary), ValidatorBeneficiary: common.Address(next.Validator), BidGwei: amount}
+	m.BidBalanceGwei -= amount
+	next.Members[index] = m
+	next.Custody.BidBalanceGwei -= amount
+	if next.Custody.RewardPoolGwei >= next.FixedReward {
+		pay.PaidFixedRewardGwei = next.FixedReward
 		next.Custody.RewardPoolGwei -= next.FixedReward
-		key := RewardKey{Kind: SequencerRewardClaimable, Index: index, Beneficiary: member.Beneficiary}
-		if err := next.credit(key, next.FixedReward); err != nil {
-			return err
-		}
 	}
 	next.Custody.PendingPenaltyGwei = 0
-	next.Custody.BondGwei -= amount
-	if err := next.writeBalances(index, member); err != nil {
-		return err
+	return pay, next.writeBalances(index, m)
+}
+
+func (m Member) Recoverable(minimum uint64) bool {
+	return !m.Exiting && !m.Exited && !m.SlashRestricted && m.Permission && m.ActiveGwei >= minimum
+}
+
+func (s BidState) ActiveSequencerIndices(openTime uint64) []uint64 {
+	active := make([]uint64, 0, len(s.Registered))
+	for _, i := range s.Registered {
+		if m := s.Members[i]; m.Recoverable(s.MinBond) && m.JailUntil <= openTime {
+			active = append(active, i)
+		}
 	}
-	key := RewardKey{Kind: ValidatorBidClaimable, Beneficiary: next.Validator}
-	if amount > 0 {
-		return next.credit(key, amount)
-	}
-	return nil
+	return active
 }
 
 // SequencerBeneficiary resolves the payout before any requests at this height.
@@ -116,51 +121,42 @@ func (parent BidState) SequencerBeneficiary(index, openTime uint64) (Address, er
 
 func (parent BidState) ValidateBid(index, amount uint64) error {
 	member, ok := parent.Members[index]
-	if !ok || member.Exiting || member.SlashRestricted || !member.Permission || member.Exited || amount > parent.MaxBid || member.ActiveGwei < parent.MinBond || amount > member.ActiveGwei-parent.MinBond {
+	if !ok || !member.Recoverable(parent.MinBond) || amount > parent.MaxBid || amount > member.BidBalanceGwei {
 		return errors.New("bid outside parent budget")
 	}
 	return nil
 }
 
 func (next *BidState) writeBalances(index uint64, member Member) error {
-	bondRoot, err := nativeCodec.HashTreeRoot(&member.Bond)
-	if err != nil {
+	if err := storeItem(&next.Tree, SequencerBondNamespace, index, &member.Bond); err != nil {
 		return err
 	}
-	custodyRoot, err := nativeCodec.HashTreeRoot(&next.Custody)
-	if err != nil {
-		return err
-	}
-	if _, err = next.Tree.PutTypedValue(SequencerBondNamespace, binary.LittleEndian.AppendUint64(nil, index), bondRoot); err != nil {
-		return err
-	}
-	if _, err = next.Tree.PutTypedValue(CustodyNamespace, nil, custodyRoot); err != nil {
-		return err
-	}
-	return nil
+	return putValue(&next.Tree, CustodyNamespace, nil, &next.Custody)
 }
 
 func (parent BidState) ApplyDiscipline(index, now uint64, kind protocol.CommitResult) (BidState, error) {
-	next, err := parent.beginHeight()
-	if err != nil {
+	if err := parent.ValidateBid(index, 0); err != nil {
 		return BidState{}, err
 	}
+	next := parent.beginHeight()
 	m := next.Members[index]
 	switch kind {
 	case protocol.NoReveal:
 		if now > math.MaxUint64-parent.JailSeconds {
 			return BidState{}, errors.New("jail deadline overflow")
 		}
-		m.JailUntil = now + parent.JailSeconds
+		if parent.JailSeconds > 0 {
+			m.JailUntil = now + parent.JailSeconds
+		}
 	case protocol.InvalidPayload:
-		if m.ActiveGwei < parent.SlashGwei {
+		if m.ActiveGwei < parent.SlashGwei || next.Custody.BondGwei < parent.SlashGwei || next.Custody.PendingPenaltyGwei > math.MaxUint64-parent.SlashGwei {
 			return BidState{}, errors.New("insufficient slash liability")
 		}
 		m.ActiveGwei -= parent.SlashGwei
 		next.Custody.BondGwei -= parent.SlashGwei
 		next.Custody.PendingPenaltyGwei += parent.SlashGwei
 		m.SlashRestricted = true
-		m.Qualify(next.MinBond)
+
 		if err := next.writeBalances(index, m); err != nil {
 			return BidState{}, err
 		}
@@ -168,28 +164,25 @@ func (parent BidState) ApplyDiscipline(index, now uint64, kind protocol.CommitRe
 		return BidState{}, errors.New("invalid discipline outcome")
 	}
 	next.Members[index] = m
-	value, err := nativeCodec.HashTreeRoot(&m.Discipline)
-	if err != nil {
-		return BidState{}, err
-	}
-	_, err = next.Tree.PutTypedValue(DisciplineNamespace, binary.LittleEndian.AppendUint64(nil, index), value)
+	err := storeItem(&next.Tree, DisciplineNamespace, index, &m.Discipline)
 	return next, err
 }
 
-func (s *BidState) credit(k RewardKey, amount uint64) error {
-	return s.Tree.Apply([]Operation{{Key: k, Action: Credit, Amount: *uint256.NewInt(amount)}})
-}
-
-// RestoreCommitments rebuilds the mutable native leaves on a fresh Genesis tree.
 func (s *BidState) RestoreCommitments() error {
 	if err := s.Execution.Validate(s.Execution.TargetGasLimit); err != nil {
 		return err
 	}
-	if len(s.Members) == 0 || len(s.Members) > protocol.MaxSequencers {
-		return errors.New("invalid native snapshot size")
+	if !ValidAuction(s.MinBond, s.MaxBid, s.SlashGwei, s.MaxBondGwei, s.MaxBondBoostBPS) || s.JailSeconds > MaxDurationSeconds || s.Delay > MaxDurationSeconds {
+		return errors.New("invalid native parameters")
 	}
-	for i := uint64(1); i <= uint64(len(s.Members)); i++ {
-		if err := s.putMember(i, s.Members[i]); err != nil {
+	if err := s.validateRegistered(); err != nil {
+		return err
+	}
+	for i, m := range s.Members {
+		if i > s.LastSequencerIndex || m.Owner == (Address{}) || m.Beneficiary == (Address{}) || m.Exited != m.settled() || m.Exiting == s.IsRegistered(i) {
+			return errors.New("inconsistent member")
+		}
+		if err := s.putMember(i, m); err != nil {
 			return err
 		}
 	}

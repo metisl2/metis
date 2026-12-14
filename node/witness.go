@@ -21,11 +21,15 @@ import (
 )
 
 func (n *Node) encodeWitness(el *stateless.Witness, next *state.BidState) ([]byte, error) {
-	rows, err := consensus.NativeValues(*n.native)
+	parent, err := n.native.WitnessParent(next)
 	if err != nil {
 		return nil, err
 	}
-	proof, err := n.native.SnapshotProof(next)
+	rows, err := consensus.NativeValues(parent)
+	if err != nil {
+		return nil, err
+	}
+	proof, err := parent.SnapshotProof(next)
 	if err != nil {
 		return nil, err
 	}
@@ -177,6 +181,10 @@ type nativeSnapshot struct {
 }
 
 func (n *Node) storeNative(s state.BidState) error {
+	s, err := s.WitnessParent(nil)
+	if err != nil {
+		return err
+	}
 	values, err := consensus.NativeValues(s)
 	if err != nil {
 		return err

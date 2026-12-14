@@ -74,8 +74,6 @@ impl Heights {
 
 pub mod execution_config;
 
-pub use metis_native_state::reward_state;
-
 pub use metis_da_fees as fees;
 pub mod hub;
 pub mod key_reveal;

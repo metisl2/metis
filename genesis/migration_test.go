@@ -24,7 +24,7 @@ import (
 
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/l1source"
-	"github.com/metisl2/metis/state"
+
 	"github.com/metisl2/metis/statefile"
 )
 
@@ -123,13 +123,22 @@ func TestFinalizedMigration(t *testing.T) {
 		ChainIDRiskDispositionRef:  "fixture/same-chain-id",
 	}
 	ref.ToolVersion = ref.ToolCommit
-	ref.Claims = []MigrationClaim{{Kind: state.ValidatorBidClaimable, Beneficiary: m.TreasuryOwner, AmountGwei: 7}}
-	ref.Principals = []MigrationPrincipal{{ID: crypto.Keccak256Hash([]byte("historic accepted principal")), Entity: 1, Applicant: legacyHolder, Recipient: m.TreasuryOwner, AmountGwei: 9, MatureAt: ref.SourceFinalTimestamp}}
-	ref.Claims = append(ref.Claims, MigrationClaim{Kind: state.SequencerRewardClaimable, SequencerIndex: 1, Beneficiary: m.FeeLedgerOwner, AmountGwei: 3})
-	ref.Principals = append(ref.Principals, MigrationPrincipal{ID: crypto.Keccak256Hash([]byte("later principal")), Entity: 2, Applicant: legacyHolder, Recipient: m.FeeLedgerOwner, AmountGwei: 4, MatureAt: ref.SourceFinalTimestamp + 3600})
-	m.LiquidGwei -= 23
+	ref.Principals = []MigrationPrincipal{{ID: crypto.Keccak256Hash([]byte("historic accepted principal")), Entity: 0, Applicant: legacyHolder, Recipient: m.TreasuryOwner, AmountGwei: 9, MatureAt: ref.SourceFinalTimestamp}}
+	ref.Principals = append(ref.Principals, MigrationPrincipal{ID: crypto.Keccak256Hash([]byte("later principal")), Entity: 1, Applicant: legacyHolder, Recipient: m.FeeLedgerOwner, AmountGwei: 4, MatureAt: ref.SourceFinalTimestamp + 3600})
+	for j := range m.Sequencers {
+		m.LiquidGwei += m.Sequencers[j].BidBalanceGwei
+		m.Sequencers[j].BidBalanceGwei = 0
+	}
+	var principal uint64
+	for _, p := range ref.Principals {
+		principal += p.AmountGwei
+	}
+	if principal != 13 {
+		t.Fatal(principal)
+	}
+	m.LiquidGwei -= principal
 	m.Migration = &ref
-	ref.HistoricalQualificationRefs = map[uint64]string{2: "fixture/prior-bond-qualification"}
+	ref.HistoricalExitRefs = map[uint64]string{1: "fixture/confirmed-owner-exit"}
 	m.LiquidGwei += m.Sequencers[1].BondGwei - (m.MinBondGwei - 1)
 	m.Sequencers[1].BondGwei = m.MinBondGwei - 1
 	target, err := executionGenesis(m, fresh.origin, "../contracts/out")
@@ -137,7 +146,7 @@ func TestFinalizedMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	l2eth := systemAddresses.L2ETH
-	funding := m.RewardPoolGwei + 23
+	funding := m.RewardPoolGwei + principal
 	for _, s := range m.Sequencers {
 		funding += s.BondGwei
 	}
@@ -273,8 +282,8 @@ func TestFinalizedMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	historical := initial.Members[2]
-	if !historical.EverQualified || !historical.Exiting || historical.Exited || historical.PendingGwei != 4 {
+	historical := initial.Members[1]
+	if initial.LastSequencerIndex != 1 || !slices.Equal(initial.Registered, []uint64{0}) || historical.ActiveGwei != 999 || funding != 22044 || m.LiquidGwei != 999998956 || !historical.Exiting || historical.Exited || historical.PendingGwei != 4 {
 		t.Fatalf("historical bond discipline differs: %+v", historical)
 	}
 	if err := initial.RestoreCommitments(); err != nil || common.Hash(initial.Tree.Root()) != img.Commitments.ConsensusStateRoot {
@@ -442,5 +451,68 @@ func TestWrappedSupplyAudit(t *testing.T) {
 	base[common.HexToHash("0xdead")] = migrationAccount{Balance: *uint256.NewInt(3)}
 	if err := check(); err == nil || !strings.Contains(err.Error(), "native-only holder credit") {
 		t.Fatalf("misdirected native credit: %v", err)
+	}
+}
+
+func TestMigrationPrincipalEntity(t *testing.T) {
+	const source = "../spec/testvectors/migration/network/manifest.json"
+	m, err := ReadManifest(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := m.Migration.Principals[0]
+	if p.Entity != 0 || p.AmountGwei != 9 || len(m.Sequencers) != 2 {
+		t.Fatal(p)
+	}
+	principal, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alloc := fundingAllocation{fundingDestination{"unpaid-principal", 0, p.Recipient, p.ID}, p.AmountGwei}
+	funding, err := json.Marshal(alloc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	field := []byte(`"Entity":0,`)
+	if !bytes.Contains(principal, field) || !bytes.Contains(funding, field) {
+		t.Fatal("member zero omitted")
+	}
+	for _, tc := range []struct{ name, replacement string }{
+		{"zero", `"Entity":0,`}, {"omitted", ""}, {"null", `"Entity":null,`}, {"outside list", `"Entity":2,`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "manifest.json")
+			updated := bytes.Replace(principal, field, []byte(tc.replacement), 1)
+			if err := os.WriteFile(file, bytes.Replace(data, principal, updated, 1), 0600); err != nil {
+				t.Fatal(err)
+			}
+			got, readErr := ReadManifest(file)
+			var a fundingAllocation
+			fundingErr := json.Unmarshal(bytes.Replace(funding, field, []byte(tc.replacement), 1), &a)
+			if tc.name == "omitted" || tc.name == "null" {
+				if readErr == nil || readErr.Error() != "missing principal entity" || fundingErr == nil || fundingErr.Error() != "invalid funding entity" {
+					t.Fatal(readErr, fundingErr)
+				}
+				return
+			}
+			if readErr != nil || fundingErr != nil {
+				t.Fatal(readErr, fundingErr)
+			}
+			_, _, _, byMember, queueErr := got.principalQueues(0)
+			d := migrationDisposition{Funding: []fundingAllocation{a}}
+			before := migrationAccount{Balance: *uint256.NewInt(9000000000)}
+			err := d.chargeFunding(before, migrationAccount{}, m.fundingLiabilities(), new(big.Int))
+			if tc.name == "zero" {
+				if queueErr != nil || byMember[0] != 9 || a != alloc || err != nil {
+					t.Fatal(queueErr, byMember, a, err)
+				}
+			} else if queueErr == nil || queueErr.Error() != "invalid migrated principal identity or amount" || err == nil || err.Error() != "unapproved consensus funding destination" {
+				t.Fatal(queueErr, err)
+			}
+		})
 	}
 }

@@ -35,11 +35,12 @@ type Config struct {
 }
 
 type Node struct {
-	Registry *prometheus.Registry
-	Logger   *slog.Logger
-	tracer   trace.Tracer
-	provider *sdk.TracerProvider
-	remote   atomic.Pointer[RemoteHead]
+	Registry     *prometheus.Registry
+	Logger       *slog.Logger
+	tracer       trace.Tracer
+	provider     *sdk.TracerProvider
+	remote       atomic.Pointer[RemoteHead]
+	availability atomic.Pointer[AuctionAvailability]
 
 	Installed, Publications, Failures        *prometheus.CounterVec
 	Signed, Delivery, Deadlines, Recovery    *prometheus.CounterVec
@@ -47,8 +48,8 @@ type Node struct {
 	BidSpent, WinningBids                    *prometheus.CounterVec
 	Calls, Admissions, Attempts, Dropped     *prometheus.CounterVec
 
-	LastAdvance, RecoveryRound, Usable, InFlight    *prometheus.GaugeVec
-	SyncStage, AuctionStage, P2P, Maintenance, HTTP *prometheus.HistogramVec
+	LastAdvance, RecoveryRound, Usable, InFlight, BidWork *prometheus.GaugeVec
+	SyncStage, AuctionStage, P2P, Maintenance, HTTP       *prometheus.HistogramVec
 }
 
 type RemoteHead struct {
@@ -221,7 +222,7 @@ func (n *Node) register(role string) {
 	n.Gossip = counter("p2p_gossip_validation_total", "Local gossip validator decisions.", "topic", "decision")
 	n.Calls = counter("rpc_calls_total", "Dispatched JSON-RPC calls including batch items.", "method_group", "result")
 	n.BidSpent = counter("sequencer_bid_spent_gwei_total", "Installed NORMAL bid charges by sequencer.", "index")
-	n.WinningBids = counter("auction_selections_total", "Winning bids by tie and protocol ceiling.", "tie", "max_bid")
+	n.WinningBids = counter("auction_selections_total", "Signed selections by score tie, amount tie and bid ceiling.", "score_tie", "amount_tie", "max_bid")
 	n.Admissions = counter("txpool_admissions_total", "Transaction pool admission outcomes.", "result")
 	n.Attempts = counter("auction_attempts_total", "New auction open intents.")
 	n.Dropped = counter("tx_announcement_dropped_total", "Pool admissions with a full local announcement queue.")
@@ -230,6 +231,7 @@ func (n *Node) register(role string) {
 	n.Usable = gauge("relay_usable_gateways", "Gateways reserved and synchronized during the latest maintenance pass.")
 	n.InFlight = gauge("rpc_http_requests_in_flight", "JSON-RPC HTTP requests being processed.")
 	n.SyncStage = hist("sync_stage", "Duration of one synchronization stage.", buckets, "stage", "result")
+	n.BidWork = gauge("auction_bid_work", "Resources used by the latest auction intake and freeze.", "stage")
 	n.AuctionStage = hist("auction_stage", "Duration of one auction stage.", buckets, "stage", "result")
 	n.P2P = hist("p2p_request", "Local application protocol request duration.", buckets, "operation", "direction", "result")
 	n.Maintenance = hist("history_maintenance", "History maintenance pass duration.", append(buckets, 120, 300, 600), "task", "result")

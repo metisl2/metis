@@ -104,7 +104,7 @@ func TestMixedHistory(t *testing.T) {
 	feeHistory := sourceFile != "" || os.Getenv("METIS_MIXED_FEE_FIXTURE") == "1"
 	offer := func(i, amount uint64) consensus.Offer {
 		s := s1
-		if i == 2 {
+		if i == 1 {
 			s = s2
 		}
 		input := protocol.Input{BidGwei: amount}
@@ -264,14 +264,10 @@ func TestMixedHistory(t *testing.T) {
 	if _, err := n.ProduceAuction(t.Context(), &clock, val, nil); !errors.Is(err, rolesigner.ErrAttemptClosed) || n.head.H != 0 {
 		t.Fatal("empty attempt", err)
 	}
-	// The fixed Genesis exercises an 80 Gwei tie. Fresh L1 anchors change
-	// the tie score. Keep member 1 as the payer for the H3 slash boundary.
-	competing := uint64(80)
-	if os.Getenv("METIS_GENESIS_SOURCE_DIR") != "" {
-		competing = 79
-	}
-	r := produce(protocol.Normal, 1, offer(2, competing), offer(1, 40), offer(1, 80), offer(1, 900), offer(1, 10))
-	if r.Open.Attempt != 2 || r.Winner.Bid.Amount != 80 || r.Winner.Bid.SequencerIndex != 1 || n.native.Members[2].ActiveGwei != 21000 {
+	// Keep the first operator as the payer for the H3 slash boundary independently of the parent tie hash.
+	competing := uint64(79)
+	r := produce(protocol.Normal, 0, offer(1, competing), offer(0, 40), offer(0, 80), offer(0, 900), offer(0, 10))
+	if r.Open.Attempt != 2 || r.Winner.Bid.Amount != 80 || r.Winner.Bid.SequencerIndex != 0 || n.native.Members[1].ActiveGwei != 21000 {
 		t.Fatal("incorrect frozen bid set")
 	}
 	if sourceFile != "" {
@@ -282,7 +278,7 @@ func TestMixedHistory(t *testing.T) {
 		}
 	}
 	outage := errors.New("delivery service offline")
-	interrupted := offer(2, 100)
+	interrupted := offer(1, 100)
 	interrupted.Deliver = func(context.Context, protocol.SignedSelection, protocol.DeliveryRecovery) (consensus.Delivery, error) {
 		return consensus.Delivery{}, outage
 	}
@@ -291,25 +287,25 @@ func TestMixedHistory(t *testing.T) {
 		t.Fatalf("delivery outage: %v, head %+v", err, n.Head())
 	}
 	clock += 10
-	silent := offer(2, 100)
+	silent := offer(1, 100)
 	silent.Deliver = func(ctx context.Context, _ protocol.SignedSelection, d protocol.DeliveryRecovery) (consensus.Delivery, error) {
 		if d.RecoveryRound != 1 {
 			t.Fatal("missing recovery round")
 		}
 		return consensus.Delivery{WindowClosed: true}, clock.WaitUntil(ctx, d.Notice.Notice.RevealDeadline)
 	}
-	r = produce(protocol.NoReveal, 2, silent)
+	r = produce(protocol.NoReveal, 1, silent)
 	old := protocol.AuctionRecord{Record: *r, SelectionSignature: auctionTestSignature(t, val, protocol.SelectionSigning, &r.Selection)}
 	old.Body.DecisionWindowStart = old.Selection.SignedTime
 	if err := n.auction().AcceptWindow(s2, &old); !errors.Is(err, consensus.ErrSupersededDelivery) {
 		t.Fatalf("superseded recovery round: %v", err)
 	}
-	if n.native.Members[2].JailUntil != r.Header.Time+n.native.JailSeconds || n.native.Members[2].ActiveGwei != 21000 {
+	if n.native.Members[1].JailUntil != r.Header.Time+n.native.JailSeconds || n.native.Members[1].ActiveGwei != 21000 {
 		t.Fatal("incorrect jail transition")
 	}
 	invalid := func(index uint64, malformed bool) consensus.Offer {
 		s := s1
-		if index == 2 {
+		if index == 1 {
 			s = s2
 		}
 		var raw []byte
@@ -363,29 +359,29 @@ func TestMixedHistory(t *testing.T) {
 			return consensus.Delivery{OriginalInput: raw}, nil
 		}}
 	}
-	r = produce(protocol.InvalidPayload, 1, invalid(1, true))
+	r = produce(protocol.InvalidPayload, 0, invalid(0, true))
 	if err := protocol.UnmarshalSSZ(new(protocol.Input), r.OriginalInput); !errors.Is(err, sszutils.ErrOffset) || uint64(len(r.OriginalInput)) != r.Open.MaxCandidateBytes {
 		t.Fatalf("maximum-size malformed candidate: length %d, error %v", len(r.OriginalInput), err)
 	}
-	if r.Body.Predicate != consensus.InvalidCandidateSSZ || n.native.Custody.PendingPenaltyGwei != 100 || !n.native.Members[1].SlashRestricted {
+	if r.Body.Predicate != consensus.InvalidCandidateSSZ || n.native.Custody.PendingPenaltyGwei != 100 || !n.native.Members[0].SlashRestricted {
 		t.Fatal("incorrect SSZ penalty")
 	}
-	clock = testClock(n.native.Members[2].JailUntil - consensus.BidWindowSeconds)
+	clock = testClock(n.native.Members[1].JailUntil - consensus.BidWindowSeconds)
 	jailedOpen, err := n.open(clock.Now(), protocol.FirstAttempt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := n.PreExecuteNormal(t.Context(), &jailedOpen, 2, &protocol.Input{BidGwei: 5}); err == nil || err.Error() != "sequencer jailed at open" {
+	if _, err := n.PreExecuteNormal(t.Context(), &jailedOpen, 1, &protocol.Input{BidGwei: 5}); err == nil || err.Error() != "sequencer jailed at open" {
 		t.Fatalf("before jail expiry: %v", err)
 	}
-	lastJailed, err := n.open(n.native.Members[2].JailUntil-1, protocol.FirstAttempt)
+	lastJailed, err := n.open(n.native.Members[1].JailUntil-1, protocol.FirstAttempt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = n.PreExecuteNormal(t.Context(), &lastJailed, 2, &protocol.Input{BidGwei: 5}); err == nil || err.Error() != "sequencer jailed at open" {
+	if _, err = n.PreExecuteNormal(t.Context(), &lastJailed, 1, &protocol.Input{BidGwei: 5}); err == nil || err.Error() != "sequencer jailed at open" {
 		t.Fatalf("last jailed second: %v", err)
 	}
-	if _, err := n.ProduceAuction(t.Context(), &clock, val, []consensus.Offer{offer(2, 5)}); !errors.Is(err, rolesigner.ErrAttemptClosed) {
+	if _, err := n.ProduceAuction(t.Context(), &clock, val, []consensus.Offer{offer(1, 5)}); !errors.Is(err, rolesigner.ErrAttemptClosed) {
 		t.Fatal("jailed bid", err)
 	}
 	treasury := func() uint64 {
@@ -397,8 +393,8 @@ func TestMixedHistory(t *testing.T) {
 	}
 	before := treasury()
 	parent := n.head
-	r = produce(protocol.Normal, 2, offer(2, 50))
-	if r.Open.OpenTime != n.native.Members[2].JailUntil {
+	r = produce(protocol.Normal, 1, offer(1, 50))
+	if r.Open.OpenTime != n.native.Members[1].JailUntil {
 		t.Fatal("jail equality boundary")
 	}
 	var gasCharged uint64
@@ -408,7 +404,7 @@ func TestMixedHistory(t *testing.T) {
 	if n.native.Custody.PendingPenaltyGwei != 0 || treasury()-before != 100*params.GWei+gasCharged*n.CurrentHeader().BaseFee.Uint64() || *n.CurrentHeader().ParentBeaconRoot != parent.BlockID {
 		t.Fatalf("pending penalty %d, treasury delta %d, charged gas %d, base fee %s", n.native.Custody.PendingPenaltyGwei, treasury()-before, gasCharged, n.CurrentHeader().BaseFee)
 	}
-	r = produce(protocol.InvalidPayload, 2, invalid(2, false))
+	r = produce(protocol.InvalidPayload, 1, invalid(1, false))
 	if r.Body.Predicate != consensus.InvalidExecutionHash || n.native.Custody.PendingPenaltyGwei != 100 {
 		t.Fatal("incorrect execution hash penalty")
 	}

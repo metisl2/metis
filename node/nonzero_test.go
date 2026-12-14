@@ -79,7 +79,10 @@ func checkNonzeroLifecycle(t *testing.T, img *genesis.Image, network string) {
 	}
 	n.StartLogIndex()
 	for _, kind := range []protocol.CommitResult{protocol.Normal, protocol.NoReveal} {
-		o := consensus.Offer{Index: 1, Signer: s, Input: workload(t, n)}
+		o := consensus.Offer{Index: 0, Signer: s, Input: workload(t, n)}
+		if network != "" {
+			o.Input.BidGwei = 0
+		}
 		if kind == protocol.NoReveal {
 			o.Deliver = func(ctx context.Context, sel protocol.SignedSelection, _ protocol.DeliveryRecovery) (consensus.Delivery, error) {
 				return consensus.Delivery{WindowClosed: true}, clock.WaitUntil(ctx, sel.Selection.RevealDeadline)
@@ -138,13 +141,9 @@ func checkNonzeroLifecycle(t *testing.T, img *genesis.Image, network string) {
 	}
 	if network != "" {
 		recipient := common.HexToAddress("0xe1AB8145F7E55DC933d51a18c793F901A3A0b276")
-		claim, found, err := n.native.Tree.Get(state.RewardKey{Kind: state.ValidatorBidClaimable, Beneficiary: state.Address(recipient)})
-		if err != nil || !found || claim.Total.CmpUint64(7) != 0 {
-			t.Fatalf("historical validator claim differs: %v", err)
-		}
 		withdrawals := n.ExecutionChain().GetBlock(header.Hash(), g+1).Withdrawals()
 		r, ok := n.native.Request(1)
-		if len(withdrawals) != 1 || withdrawals[0].Address != recipient || withdrawals[0].Amount != 9 || !ok || r.Status != state.Paid || n.native.Custody.UnpaidPrincipalGwei != 4 {
+		if len(withdrawals) != 1 || withdrawals[0].Index != 0 || withdrawals[0].Validator != 0 || n.native.Ledger.Meta.NextIndex != 1 || n.native.Ledger.Meta.Head != 1 || withdrawals[0].Address != recipient || withdrawals[0].Amount != 9 || !ok || r.Status != state.Paid || n.native.Custody.UnpaidPrincipalGwei != 4 {
 			t.Fatal("frozen historical principal payment differs")
 		}
 		payer := common.HexToAddress("0x6813Eb9362372EEF6200f3b1dbC3f819671cBA69")

@@ -107,6 +107,26 @@ func ReadManifest(manifest string) (Manifest, error) {
 	if decoder.Decode(new(json.RawMessage)) != io.EOF {
 		return Manifest{}, errors.New("trailing manifest data")
 	}
+	var required struct {
+		MaxBondBoostBPS *uint64
+		Sequencers      []struct{ BidBalanceGwei *uint64 }
+		Migration       *struct{ Principals []struct{ Entity *uint64 } }
+	}
+	if err = json.Unmarshal(input, &required); err != nil || required.MaxBondBoostBPS == nil {
+		return Manifest{}, errors.New("missing auction boost")
+	}
+	for _, row := range required.Sequencers {
+		if row.BidBalanceGwei == nil {
+			return Manifest{}, errors.New("missing sequencer bid balance")
+		}
+	}
+	if required.Migration != nil {
+		for _, row := range required.Migration.Principals {
+			if row.Entity == nil {
+				return Manifest{}, errors.New("missing principal entity")
+			}
+		}
+	}
 	return m, nil
 }
 
@@ -313,11 +333,11 @@ func (i *Image) BidState() (state.BidState, error) {
 		KeyRevealTimeout: m.Economics.KeyRevealTimeout,
 		ValidatorKey:     m.Validator.signingKey().Record(protocol.NetworkInstanceID(m.Instance)),
 		MinBond:          m.MinBondGwei,
-		MaxBid:           m.MaxBidGwei,
-		Validator:        state.Address(m.Validator.Beneficiary),
-		FixedReward:      m.Economics.FixedRewardGwei,
-		SlashGwei:        m.Economics.SlashGwei,
-		JailSeconds:      m.Economics.JailSeconds,
+		MaxBid:           m.MaxBidGwei, MaxBondGwei: m.MaxBondGwei, MaxBondBoostBPS: m.MaxBondBoostBPS, Registered: m.registration(), LastSequencerIndex: uint64(len(m.Sequencers)) - 1,
+		Validator:   state.Address(m.Validator.Beneficiary),
+		FixedReward: m.Economics.FixedRewardGwei,
+		SlashGwei:   m.Economics.SlashGwei,
+		JailSeconds: m.Economics.JailSeconds,
 	}
 	s := state.BidState{Tree: *tree, Members: make(map[uint64]state.Member), NativeConfig: config}
 	s.Custody.RewardPoolGwei = m.RewardPoolGwei
@@ -335,27 +355,17 @@ func (i *Image) BidState() (state.BidState, error) {
 		}
 	}
 	for i, member := range m.Sequencers {
-		entity := uint64(i + 1)
+		entity := uint64(i)
 		s.Members[entity] = m.initialMember(entity, pending[entity])
 		s.Custody.BondGwei += member.BondGwei
+		s.Custody.BidBalanceGwei += member.BidBalanceGwei
 	}
 	return s, nil
 }
 
 func (i *Image) restoreNativeTree(tree *state.Tree) error {
-	m := i.manifest
-	if m.Migration != nil {
-		for _, c := range m.Migration.Claims {
-			if _, err := c.put(tree, m.Instance); err != nil {
-				return err
-			}
-		}
-	}
 	for _, r := range i.Records {
-		if r.Namespace <= uint16(state.SequencerRewardClaimable) {
-			continue
-		}
-		if r.Namespace == state.KeyRecordNamespace || r.Namespace == state.RequestRecordNamespace || r.Namespace == state.PaymentItemNamespace || r.Namespace == state.HeapNodeNamespace || r.Namespace == state.PendingKeyCountNamespace || r.Namespace == state.PendingKeySequencesNamespace {
+		if state.MemberNamespace(r.Namespace) || r.Namespace == state.KeyRecordNamespace || r.Namespace == state.RequestRecordNamespace || r.Namespace == state.PaymentItemNamespace || r.Namespace == state.HeapNodeNamespace || r.Namespace == state.PendingKeyCountNamespace || r.Namespace == state.PendingKeySequencesNamespace {
 			if _, err := tree.PutLedgerValue(r.Namespace, r.Key, protocol.Hash(r.ValueRoot), r.Value); err != nil {
 				return err
 			}
@@ -621,15 +631,18 @@ func (i *Image) installedCustody(cl *pebble.Database) (custody, error) {
 			members[key] = m
 		}
 	}
+	bid, pending := new(big.Int), new(big.Int)
 	total := new(big.Int)
 	eligible := false
 	for _, m := range members {
 		total.Add(total, new(big.Int).SetUint64(m.stake.ActiveGwei))
-		if m.identity.Permission && m.stake.EverQualified && m.stake.ActiveGwei >= params.MinBondGwei && m.discipline == (discipline{}) {
+		bid.Add(bid, new(big.Int).SetUint64(m.stake.BidBalanceGwei))
+		pending.Add(pending, new(big.Int).SetUint64(m.stake.PendingGwei))
+		if m.identity.Permission && m.stake.ActiveGwei >= params.MinBondGwei && m.discipline == (discipline{}) {
 			eligible = true
 		}
 	}
-	if !eligible || params.MaxBidGwei == 0 || total.Cmp(new(big.Int).SetUint64(ledger.BondGwei)) != 0 {
+	if !bid.IsUint64() || !pending.IsUint64() || bid.Uint64() != ledger.BidBalanceGwei || pending.Uint64() != ledger.UnpaidPrincipalGwei || !eligible || params.MaxBidGwei == 0 || total.Cmp(new(big.Int).SetUint64(ledger.BondGwei)) != 0 {
 		return ledger, errors.New("installed sequencer ineligible or custody inconsistent")
 	}
 	return ledger, nil
@@ -701,6 +714,8 @@ func (i *Image) verifyAlloc(db *evmstate.StateDB, ledger custody) error {
 		}
 	}
 	total := new(big.Int).Add(wei(ledger.BondGwei), wei(ledger.RewardPoolGwei))
+	total.Add(total, wei(ledger.BidBalanceGwei))
+	total.Add(total, wei(ledger.UnpaidPrincipalGwei))
 	for addr := range i.executionAccounts() {
 		total.Add(total, db.GetBalance(addr).ToBig())
 	}

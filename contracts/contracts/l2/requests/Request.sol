@@ -6,8 +6,8 @@ enum RequestKind {
     TopUp,
     FundRewards,
     WithdrawPrincipal,
-    ClaimBid,
-    ClaimReward,
+    Reserved3,
+    Reserved4,
     Exit,
     SetParameters,
     AppointValidator,
@@ -18,7 +18,10 @@ enum RequestKind {
     SetSequencerKey,
     NominateOwner,
     AcceptOwner,
-    RestoreSequencer
+    RestoreSequencer,
+    TopUpBid,
+    WithdrawBidBalance,
+    ForceRemoveSequencer
 }
 
 /// @dev The Hub assigns sequence and consensus height at enqueue time. The schema and network instance travel with the request.

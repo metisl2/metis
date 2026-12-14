@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"testing"
 
@@ -13,10 +14,11 @@ import (
 
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/testgenesis"
+	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/state"
 )
 
-func qualificationParents(t testing.TB, visit func(uint64, *Node)) {
+func qualificationParents(t testing.TB, visit func(uint64, uint64, *Node)) {
 	t.Helper()
 	n := installed(t, t.TempDir(), testgenesis.Approved(t))
 	defer func() {
@@ -24,7 +26,11 @@ func qualificationParents(t testing.TB, visit func(uint64, *Node)) {
 			t.Error(err)
 		}
 	}()
-	file, err := os.Open("../spec/testvectors/requests/TestPermanentSequencers.json.gz")
+	dir := os.Getenv("METIS_REQUEST_HISTORY_EXPORT")
+	if dir == "" {
+		dir = "../spec/testvectors/requests"
+	}
+	file, err := os.Open(filepath.Join(dir, "TestPermanentSequencers.json.gz"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +52,7 @@ func qualificationParents(t testing.TB, visit func(uint64, *Node)) {
 	if err := json.NewDecoder(gzipReader).Decode(&vector); err != nil {
 		t.Fatal(err)
 	}
-	if len(vector.Steps) < 6 {
+	if len(vector.Steps) < 7 {
 		t.Fatal("signed history ends before MinBond increase")
 	}
 	for _, step := range vector.Steps[:6] {
@@ -57,20 +63,24 @@ func qualificationParents(t testing.TB, visit func(uint64, *Node)) {
 		if height != 5 && height != 7 {
 			continue
 		}
-		visit(height, n)
+		next, err := protocol.DecodeRecord(vector.Steps[height-1].Record)
+		if err != nil || next.Open.Height != height || next.Open.Parent != n.Head() {
+			t.Fatal("invalid qualification Open", height, err)
+		}
+		visit(height, next.Open.OpenTime, n)
 	}
 }
 
 func TestMinBondIntervals(t *testing.T) {
 	t.Parallel()
 
-	qualificationParents(t, func(height uint64, n *Node) {
-		sample, err := n.native.QualificationInterval()
+	qualificationParents(t, func(height, openTime uint64, n *Node) {
+		sample, err := n.native.QualificationInterval(openTime)
 		if err != nil {
 			t.Fatal(err)
 		}
 		p := sample.Public
-		if p.MemberCount != 16 || p.BondWrites+p.DisciplineWrites != 14 || p.BondWrites != 0 && height != 5 || p.DisciplineWrites != 0 && height != 7 || common.Hash(p.PreRoot) != n.Head().ConsensusRoot {
+		if len(sample.Witness.Registered) != 16 || p.PreRoot != p.PostRoot || height == 5 && len(p.Active) != 16 || height == 7 && len(p.Active) != 2 || common.Hash(p.PreRoot) != n.Head().ConsensusRoot {
 			t.Fatal("wrong signed MinBond transition", p)
 		}
 		raw, err := json.Marshal(sample)
@@ -102,7 +112,7 @@ func TestMinBondIntervals(t *testing.T) {
 }
 
 func BenchmarkQualificationWitness(b *testing.B) {
-	qualificationParents(b, func(height uint64, n *Node) {
+	qualificationParents(b, func(height, openTime uint64, n *Node) {
 		b.Run(strconv.FormatUint(height, 10), func(b *testing.B) {
 			path := filepath.Join("../spec/testvectors/minbond-interval", strconv.FormatUint(height, 10)+".public.json")
 			want, err := jsonfile.Read[state.QualificationStatement](path)
@@ -111,8 +121,8 @@ func BenchmarkQualificationWitness(b *testing.B) {
 			}
 			b.ReportAllocs()
 			for b.Loop() {
-				got, err := n.native.QualificationInterval()
-				if err != nil || got.Public != want {
+				got, err := n.native.QualificationInterval(openTime)
+				if err != nil || !reflect.DeepEqual(got.Public, want) {
 					b.Fatalf("qualification H%d: %v", height, err)
 				}
 			}

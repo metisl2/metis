@@ -146,7 +146,7 @@ func TestRetirementCommitBoundaries(t *testing.T) {
 					t.Fatal(err)
 				}
 				// Both validator intake paths journal packets before freezeBids filters them.
-				if err := s.StoreBidReceipt(a.Through, r.Open.Attempt, 0, r.Open.BidDeadline, stale); err != nil {
+				if err := s.RecordBid(r.Open, 0, r.Open.BidDeadline, stale, ""); err != nil {
 					t.Fatal(err)
 				}
 				s.db = &retirementFaultDB{s.db, phase}
@@ -250,6 +250,33 @@ func TestReplayDeliveryJudgmentWindow(t *testing.T) {
 			}
 			if err := s.checkDelivery(&r, nil); (err == nil) != tc.valid {
 				t.Fatalf("delivery at %d: %v", tc.at, err)
+			}
+		})
+	}
+}
+
+func TestReceiptAndBudgetCommitTogether(t *testing.T) {
+	for _, phase := range []string{"before commit", "after commit", "sync", "after sync"} {
+		t.Run(phase, func(t *testing.T) {
+			db := rawdb.NewMemoryDatabase()
+			defer func() { _ = db.Close() }()
+			s := &Signer{db: &retirementFaultDB{KeyValueStore: db, phase: phase}}
+			o := protocol.Open{Height: 1, Attempt: 1, OpenTime: 2, BidDeadline: 4}
+			packet := protocol.SignedBid{Bid: protocol.Bid{SequencerIndex: 0, Amount: 10}}
+			if err := s.RecordBid(o, 0, 4, packet, "first"); !errors.Is(err, errRetirementFault) {
+				t.Fatal(err)
+			}
+			want := 1
+			if phase == "before commit" {
+				want = 0
+			}
+			rows, err := s.BidReceipts(o)
+			if err != nil || len(rows) != want {
+				t.Fatal("partial receipt", len(rows), err)
+			}
+			count, err := storage.ProposalCount(db, 1, 1, 0)
+			if err != nil || count != uint64(want) {
+				t.Fatal("partial reservation", count, err)
 			}
 		})
 	}

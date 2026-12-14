@@ -2,7 +2,7 @@
 pragma solidity 0.8.39;
 
 import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
-import {L2_OPERATIONS_VAULT, L2_DEPOSIT_ESCROW} from "../system/SystemAddresses.sol";
+import {L2_OPERATIONS_VAULT, L2_DEPOSIT_ESCROW, L2_TREASURY} from "../system/SystemAddresses.sol";
 
 import {SystemAccess} from "../system/SystemAccess.sol";
 import {Request, RequestKind} from "./Request.sol";
@@ -10,6 +10,8 @@ import {Request, RequestKind} from "./Request.sol";
 import {BusinessOwner} from "../../shared/access/BusinessOwner.sol";
 
 interface IRequestEscrow {
+    function lockMemberDeposit(uint64 sequence, address payer, uint64 amountGwei) external payable;
+    function lockRewardFunding(uint64 sequence, address payer, uint64 amountGwei) external payable;
     function lockDeposit(uint64 sequence, address payer, address refund, uint64 amountGwei) external payable;
     function lockKeyRevealTip(uint64 sequence, address payer, address refund, uint256 tip) external payable;
 }
@@ -22,13 +24,15 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
     bytes32 internal constant KEY_REVEAL_REQUEST_SCHEMA = "METIS_REQUEST_KEY_REVEAL";
 
     error ZeroApplicant();
-    error InvalidDepositKind();
-    error InvalidDepositEntity();
+    error InvalidCalldata();
+    error InvalidIdentityUpdate();
+    error UnauthorizedMember();
+    error MemberRequestPending();
+    error UnauthorizedTreasury();
     error ZeroRefundAddress();
     error ZeroDepositAmount();
     error FractionalGweiDeposit();
     error InvalidRequestKind();
-    error InvalidRequestEntity();
     error NonzeroExitRecipient();
     error NonzeroExitAmount();
     error ZeroRequestRecipient();
@@ -95,6 +99,61 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
     /// @notice The fixed KeyReveal DA fee in Wei charged when a request is submitted.
     uint256 public keyRevealDAFee;
 
+    struct SequencerInfo {
+        address owner;
+        bool exiting;
+        uint64 lastRequest;
+    }
+
+    struct PendingOwner {
+        address nominee;
+        uint64 nomination;
+    }
+
+    struct IdentityUpdate {
+        uint64 index;
+        address owner;
+        bool exiting;
+        address nominee;
+        uint64 nomination;
+    }
+
+    /// @notice Admission identities at the last installed NORMAL plus the latest member request sequence.
+    mapping(uint64 => SequencerInfo) public sequencers;
+    /// @notice Accepted nominations, keyed by permanent Sequencer index.
+    mapping(uint64 => PendingOwner) public pendingOwners;
+
+    /// @notice Up to 16 activations, 16 exported requests and 16 final principal payments.
+    uint256 public constant MAX_IDENTITY_UPDATES = 48;
+
+    /// @notice Apply the ordered CL identity changes without consuming or releasing queue slots.
+    // Invalid batches must revert atomically before committing any identity.
+    // forge-lint: disable-next-item(require-revert-in-loop)
+    function syncSequencers(IdentityUpdate[] calldata updates) external onlySystem {
+        require(updates.length > 0 && updates.length <= MAX_IDENTITY_UPDATES, InvalidIdentityUpdate());
+        uint256 offset;
+        assembly ("memory-safe") {
+            offset := updates.offset
+        }
+        require(offset == 68 && msg.data.length == 68 + 160 * updates.length, InvalidCalldata());
+        for (uint256 i; i < updates.length; ++i) {
+            IdentityUpdate calldata u = updates[i];
+            require(i == 0 || updates[i - 1].index < u.index, InvalidIdentityUpdate());
+            require((u.nominee == address(0)) == (u.nomination == 0), InvalidIdentityUpdate());
+            if (u.owner == address(0)) {
+                require(!u.exiting && u.nomination == 0, InvalidIdentityUpdate());
+                delete sequencers[u.index];
+                delete pendingOwners[u.index];
+            } else {
+                require(!u.exiting || u.nomination == 0, InvalidIdentityUpdate());
+                SequencerInfo storage info = sequencers[u.index];
+                info.owner = u.owner;
+                info.exiting = u.exiting;
+                pendingOwners[u.index] = PendingOwner(u.nominee, u.nomination);
+            }
+        }
+    }
+
     /// @notice Set the KeyReveal DA fee for subsequent submissions.
     function setKeyRevealDAFee(uint256 newFee) external onlyOwner {
         uint256 oldFee = keyRevealDAFee;
@@ -120,33 +179,47 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
         emit SequencerCreationAuthorizationChanged(applicant, false);
     }
 
-    /// @notice Queue a bond top-up or reward-pool contribution and lock its principal in Escrow.
-    /// @param kind Top-up or reward-pool funding.
-    /// @param entity Sequencer ID for a top-up, or zero for reward-pool funding.
-    /// @param refund Address entitled to a refund if rejected.
-    /// @return sequence Assigned Hub sequence.
-    function deposit(RequestKind kind, uint64 entity, address refund) external payable returns (uint64 sequence) {
-        require(kind == RequestKind.TopUp || kind == RequestKind.FundRewards, InvalidDepositKind());
-        require((kind == RequestKind.TopUp) == (entity != 0), InvalidDepositEntity());
-        require(refund != address(0), ZeroRefundAddress());
-        require(msg.value > 0, ZeroDepositAmount());
-        require(msg.value % 1 gwei == 0, FractionalGweiDeposit());
-        uint64 amount = SafeCast.toUint64(msg.value / 1 gwei);
-        sequence = enqueue(prepare(kind, entity, msg.sender, refund, amount));
-        // Forward only the caller's payment to the fixed Escrow.
-        // forge-lint: disable-next-line(arbitrary-send-eth)
-        ESCROW.lockDeposit{value: msg.value}(sequence, msg.sender, refund, amount);
+    /// @notice Add whole Gwei to the caller's Sequencer Bond.
+    function topUp(uint64 sequencerIndex) external payable returns (uint64 sequence) {
+        return memberDeposit(RequestKind.TopUp, sequencerIndex);
     }
 
-    /// @notice Queue a principal withdrawal, bid claim, reward claim or sequencer exit as the caller.
-    /// @param kind Withdrawal, bid claim, reward claim or exit.
-    /// @param entity Nonzero entity ID, or zero for a bid claim.
-    /// @param recipient Nonzero payout address for claims or withdrawals, or zero for exit.
-    /// @param amount Positive requested amount in Gwei, or zero for an exit.
-    /// @return Assigned Hub sequence.
+    /// @notice Add whole Gwei to the caller's Sequencer bidding balance.
+    function topUpBid(uint64 sequencerIndex) external payable returns (uint64 sequence) {
+        return memberDeposit(RequestKind.TopUpBid, sequencerIndex);
+    }
+
+    function memberDeposit(RequestKind kind, uint64 index) private returns (uint64 sequence) {
+        require(msg.data.length == 36, InvalidCalldata());
+        uint64 amount = depositGwei();
+        sequence = enqueueMember(prepare(kind, index, msg.sender, msg.sender, amount));
+        // forge-lint: disable-next-line(arbitrary-send-eth)
+        ESCROW.lockMemberDeposit{value: msg.value}(sequence, msg.sender, amount);
+    }
+
+    /// @notice Lock a nonrefundable Treasury contribution for the reward pool.
+    function fundRewards() external payable returns (uint64 sequence) {
+        require(msg.data.length == 4, InvalidCalldata());
+        require(msg.sender == L2_TREASURY, UnauthorizedTreasury());
+        uint64 amount = depositGwei();
+        sequence = enqueue(prepare(RequestKind.FundRewards, 0, msg.sender, address(0), amount));
+        // forge-lint: disable-next-line(arbitrary-send-eth)
+        ESCROW.lockRewardFunding{value: msg.value}(sequence, msg.sender, amount);
+    }
+
+    function depositGwei() private view returns (uint64) {
+        require(msg.value > 0, ZeroDepositAmount());
+        require(msg.value % 1 gwei == 0, FractionalGweiDeposit());
+        return SafeCast.toUint64(msg.value / 1 gwei);
+    }
+
+    /// @notice Withdraw Bond or bidding principal, or exit without withdrawing.
     function request(RequestKind kind, uint64 entity, address recipient, uint64 amount) external returns (uint64) {
-        require(kind >= RequestKind.WithdrawPrincipal && kind <= RequestKind.Exit, InvalidRequestKind());
-        require((kind == RequestKind.ClaimBid) == (entity == 0), InvalidRequestEntity());
+        require(msg.data.length == 132, InvalidCalldata());
+        require(
+            kind == RequestKind.WithdrawPrincipal || kind == RequestKind.WithdrawBidBalance || kind == RequestKind.Exit,
+            InvalidRequestKind()
+        );
         if (kind == RequestKind.Exit) {
             require(recipient == address(0), NonzeroExitRecipient());
             require(amount == 0, NonzeroExitAmount());
@@ -154,18 +227,15 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
             require(recipient != address(0), ZeroRequestRecipient());
             require(amount > 0, ZeroRequestAmount());
         }
-        return enqueue(prepare(kind, entity, msg.sender, recipient, amount));
+        return enqueueMember(prepare(kind, entity, msg.sender, recipient, amount));
     }
 
-    /// @dev Allocate a sequence and bind a pending request to the network, schema and current consensus height.
+    /// @dev Bind a pending request to the network, schema and current consensus height.
     function prepare(RequestKind kind, uint64 entity, address applicant, address recipient, uint64 amount)
         private
+        view
         returns (Request memory r)
     {
-        require(allocated - exported < QUEUE_CAPACITY, RequestQueueFull());
-        // The sequence is recorded in the queued request and returned to the submitter.
-        // forge-lint: disable-next-line(missing-events-arithmetic)
-        r.sequence = ++allocated;
         r.schema = requestSchema();
         r.instance = instance;
         // enqueuedHeight records consensus height H; consensus-only results advance H while block.number stays unchanged.
@@ -177,8 +247,29 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
         r.gweiAmount = amount;
     }
 
+    function enqueueMember(Request memory r) private returns (uint64 sequence) {
+        SequencerInfo storage info = sequencers[r.entity];
+        bool withdrawing = r.kind == RequestKind.WithdrawPrincipal || r.kind == RequestKind.WithdrawBidBalance;
+        require(info.owner != address(0) && (!info.exiting || withdrawing), UnauthorizedMember());
+        if (r.kind == RequestKind.AcceptOwner) {
+            PendingOwner storage pending = pendingOwners[r.entity];
+            require(
+                pending.nominee == msg.sender && pending.nomination != 0 && pending.nomination == r.values[0],
+                UnauthorizedMember()
+            );
+        } else {
+            require(info.owner == msg.sender, UnauthorizedMember());
+        }
+        require(info.lastRequest <= exported, MemberRequestPending());
+        sequence = enqueue(r);
+        info.lastRequest = sequence;
+    }
+
     /// @dev Store the release-specific encoding under the assigned sequence.
     function enqueue(Request memory r) private returns (uint64) {
+        require(allocated - exported < QUEUE_CAPACITY, RequestQueueFull());
+        // forge-lint: disable-next-line(missing-events-arithmetic)
+        r.sequence = ++allocated;
         queue[r.sequence] = encodeRequest(r);
         return r.sequence;
     }
@@ -194,7 +285,7 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
     ///   1. DA pricing [blobWeight, executionWeight, ethToMetisRate, minPrice, maxPrice].
     ///      Weights (L1 gas per DA gas) and rate (METIS wei per ETH wei) are scaled by 1,000,000.
     ///      Both price bounds are in METIS wei per DA gas.
-    ///   2. Bond and bidding [minBondGwei, maxBidGwei, slashGwei, 0, 0].
+    ///   2. Bond and bidding [minBondGwei, maxBidGwei, slashGwei, maxBondGwei, maxBondBoostBPS].
     ///   3. Rewards and delays [fixedRewardGwei, jailSeconds, withdrawalDelaySeconds, 0, 0].
     ///   4. Key reveal [timeoutInConsensusHeights, 0, 0, 0, 0].
     ///   5. Execution [targetGasLimit, maxTransactions, maxCandidateBytes, 0, 0].
@@ -283,7 +374,7 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
         require(msg.value >= daFee && msg.value - daFee == tip, InvalidKeyRevealFeePayment(msg.value, daFee, tip));
         Request memory r = prepare(RequestKind.SetSequencerKey, entity, msg.sender, address(0), 0);
         r.keyID = keyID;
-        sequence = enqueue(r);
+        sequence = enqueueMember(r);
         fundKeyReveal(sequence, refund, daFee, tip);
     }
 
@@ -318,13 +409,19 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
         return enqueue(prepare(RequestKind.RestoreSequencer, entity, msg.sender, address(0), 0));
     }
 
+    /// @notice Ask consensus to remove an undercollateralized Sequencer, preserving both principals.
+    function forceRemoveSequencer(uint64 sequencerIndex) external onlyOwner returns (uint64 sequence) {
+        require(msg.data.length == 36, InvalidCalldata());
+        return enqueue(prepare(RequestKind.ForceRemoveSequencer, sequencerIndex, msg.sender, address(0), 0));
+    }
+
     /// @notice Request a new payout address for the sequencer.
     /// @param entity Sequencer identifier.
     /// @param payout Proposed nonzero payout address.
     /// @return Assigned Hub sequence.
     function configurePayout(uint64 entity, address payout) external returns (uint64) {
         require(payout != address(0), ZeroPayoutAddress());
-        return enqueue(prepare(RequestKind.ConfigurePayout, entity, msg.sender, payout, 0));
+        return enqueueMember(prepare(RequestKind.ConfigurePayout, entity, msg.sender, payout, 0));
     }
 
     /// @notice Queue a sequencer ownership nomination for consensus processing.
@@ -332,7 +429,7 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
     /// @param nominee Proposed successor, or zero to request cancellation of the current nomination.
     /// @return Assigned Hub sequence.
     function nominateOwner(uint64 entity, address nominee) external returns (uint64) {
-        return enqueue(prepare(RequestKind.NominateOwner, entity, msg.sender, nominee, 0));
+        return enqueueMember(prepare(RequestKind.NominateOwner, entity, msg.sender, nominee, 0));
     }
 
     /// @notice Queue acceptance of a sequencer ownership nomination.
@@ -342,7 +439,7 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
     function acceptOwner(uint64 entity, uint64 nomination) external returns (uint64 sequence) {
         Request memory r = prepare(RequestKind.AcceptOwner, entity, msg.sender, address(0), 0);
         r.values[0] = nomination;
-        return enqueue(r);
+        return enqueueMember(r);
     }
 
     /// @notice Export and remove the oldest pending requests. Only the system caller may advance the queue.

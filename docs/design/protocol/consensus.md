@@ -14,17 +14,17 @@ Implementation entry points: [consensus/round.go](../../../consensus/round.go) /
 
 | Result | CL Transition | EL Transition |
 | --- | --- | --- |
-| NORMAL | H+1; Common Qualification Conversion, Winning Bid, Fixed Reward, Request/Payment, Subsequent Native Configuration, L1Anchor Release | E+1; Complete and accurate EVM and system transition |
-| NO_REVEAL | H+1; Inherits the parent's native configuration, with a joint qualification conversion; sets JailUntil = T_cons + parent JailSeconds | None, inherit the execution anchor; no Slash/Bid/Reward/regular requests |
-| INVALID_PAYLOAD | H+1; Inherits the parent's original configuration, with a joint qualification conversion; deducts the full parent SlashGwei from ActiveBond, moves it into pending treasury penalty, and sets slash restriction | None, inherit the execution anchor; no Bid/Reward/regular requests |
-| No valid bid found | Safe close the selected Attempt, same as H retry; no state update | No |
+| NORMAL | H+1. Debit the exact winning bid from its parent BidBalance, reserve payable fixed reward, process requests and principal payments, publish L1Anchor and successor configuration. | E+1. Execute transactions and system calls, then issue direct EndBlock credits to the two parent beneficiaries and pay due principal. |
+| NO_REVEAL | H+1. For positive parent JailSeconds, set JailUntil = checked_add(T_cons, JailSeconds). Zero leaves discipline untouched. | Inherit the execution anchor, with no Bid debit, Slash, reward, request or payment. |
+| INVALID_PAYLOAD | H+1. Debit parent SlashGwei from ActiveBond, increase PendingTreasuryPenalty by the same amount and set SlashRestricted. | Inherit the execution anchor, with no Bid debit, reward, request or payment. |
+| No valid bid | Close an unsigned Attempt and retry the same height. Preserve any signing responsibility. | No change. |
 | SAFETY_HALT | Running/verification safety stop, not a valid block type | No |
 
-All three types of determined results accurately verify the current MinBond-derived economic eligibility and irreversible exit; only NORMAL accepts native configuration requests and writes them into the parent configuration of the next H. Consensus-specific blocks inherit the native configuration and do not execute regular requests, EVM operations, or additional funding actions. Once selected, bidding cannot be reopened, the winner cannot be changed, or cancellation due to timeout is not allowed; when downtime prevents reliable adjudication within the original delivery window, the delivery window can only be explicitly restored for the same selection per §2.9. Unsafe progression is rejected in the absence of necessary prior states, originals, permissions, conflict signatures, or local failures.
+Every determined result verifies eligibility from the same authenticated parent and signed Open. Only NORMAL consumes native requests. Changes to membership, grants, Bond or configuration in H first affect selection at H+1.
 
 ### 2.2 Public Bid, Selection, and Verifiability
 
-The highest valid quote per Sequencer, strict mark-up rules, and Index parity rules apply to all real Hs.
+A member may raise a bid by signing a fully re-executed candidate. The Validator evaluates each member’s highest valid offer with the weighted comparison below.
 
 ```mermaid
 sequenceDiagram
@@ -58,18 +58,27 @@ AuctionID = Keccak256(Domain("METIS_AUCTION_ID") || Open.Instance ||
 
 **Bid accepted.** All conditions must be met simultaneously:
 
-- This H freezes local Permission, parent state real economic qualifications, and non-exit/price restriction; compare with Jail `T_open >= JailUntilTime`, cannot use T_exec or late wall clock.
-- A nonnegative integer Gwei bid from a qualified member, bounded by MaxBid and ActiveBond minus MinBond (§4.2). Current deposits, rewards, and future withdrawals cannot supplement this budget.
+- The member belongs to the eligible set derived in §2.6. A registered identity uses an explicit Sequencer role and its permanent uint64 index, including zero.
+- The amount is an integer Gwei in [0, min(parent.MaxBid, parent.Member[index].BidBalanceGwei)]. Zero remains legal with an empty balance. Neither same-height funding nor any part of ActiveBond enlarges this budget.
 - Signatures, Open/H/Attempt, Input/Output commitments, qualifications, complete required original byte descriptor and phase resource check passed; fully delivered within the BidDeadline; a receipt is considered complete only if a SignedBid is received with its candidate descriptor. A valid Bid only indicates that it can be bid on, and does not prove the legality of Reveal.
 - The Sequencer must have completed public L1PublicationPlan verification, independent Ethereum specification chain validation, and candidate full pre-execution before signing the Bid; these processes can run in parallel, but signing must wait for all of them to succeed.
 
 **Bid Commitment.** `PayloadInputCommitment` binds the exact Open and publication-plan commitment through AuctionID, plus the candidate descriptor. KeyReveal commitments are part of the original candidate bytes. The unique computational relationship between the original byte descriptor and the commitment is described in [P2P Special §5.1](../network/auction.md#51-payloadinputcommitment-and-original-byte-authentication). This is frozen by the source Protocol Profile (T02). The Go consensus, P2P, Replay DA, and Rust STF must use the same rules and are not redefined by the Wire Profile or DA Codec Profile. `ExecutionBlockHash` is bound to the actual pre-execution header (including the parent member’s Coinbase and zero mixHash). Signatures also authenticate the chain domain, parent CL/EL, H/Attempt, Role/Key, quote, parent L1Anchor, transactions, and version. The current new L1PublicationPlan only affects CL publication and does not participate in the hash of the current block EL. E→M MPT/IMT Proof is located in the selected ordinary transaction calldata.
 
-**Valid Bid increase for the same Sequencer.** For each `(AuctionID, SequencerIndex)`, only the highest valid Bid is retained as the final collection item. The complete receipt event is linearized by the same coordinator and assigned a local order; full access validation such as signing/descriptor/criteria can occur concurrently, but state updates are merged in the order of the complete receipt. The order in which Workers complete their tasks does not determine which candidate should be adopted. The first complete valid Bid is established; only after full validation is successful and the bid is significantly higher can an atomic replacement occur. Invalid bid increases cannot cover the original valid item; re-transmission of the same specification text is idempotent; a different candidate at the same price leaves the original in place. A strictly higher valid Bid replaces it. Replacing a Bid does not establish a slashable fault. Increasing the bid affects the CL/EL economics and the result of the same block request, and the Sequencer must use the new bid to complete the full pre-execution described in §3, as well as sign a new candidate commitment and ExecutionBlockHash. It cannot simply modify the bid field or reuse the un recalculated execution hash.
+**Raises and delivery.** The initial Open response and later independent `BidUpdate` requests carry the same complete SignedBid encoding. Validate the sender’s route against the parent, eligible index and Open, then verify the Bid signature independently. The Validator assigns a receipt sequence when the final byte arrives. The update acknowledgment confirms durable recording only. Verification may run concurrently, but merge decisions in receipt order. The first valid offer at a price wins within one index. Replace it only with a strictly higher valid offer. Each raise re-executes the entire candidate and signs its new descriptor and execution hash. Recovery resends the stored highest signed bytes unchanged and retains delivery material for each distinct signed bid that could be selected.
 
-**Deadline and Collection Freeze.** Only candidates that have fully received the SignedBid and its candidate descriptor within the BidDeadline are processed; the access decision for all such candidates must be closed before the freeze, and then the highest valid value from each Sequencer is selected. A Worker’s slower performance cannot be used to ignore its candidate’s selection, nor can a high bid covering additional items obtained after the deadline be considered a complete selection. All processing and selection signing are still subject to the SelectionDeadline; if the candidate cannot be safely closed and no Selection/possible signature exists, the safe close with a retry as per §2.8 is performed, and if there are potential responsibilities, recovery is carried out first. The final collection capacity is calculated based on the number of different SequencerIndex; bid messages and validation work are still subject to the existing byte/CPU/concurrency/queue budgets aggregated by role, and no additional resources are obtained from replacing one item. The original Bid/candidate and delivery materials replaced are saved according to the signing responsibility, recovery reference, and safety cleanup conditions, and are not deleted unconditionally at the moment of replacement.
+**Deadline and freeze.** Receive through the end of the BidDeadline second, including outstanding complete handoffs. Reserve a member’s check and persist the original bytes and receipt facts atomically before dispatch. Count at most 256 distinct proposals per eligible index per Attempt across paths and restarts. A duplicate keeps its first receipt and costs no new check. Reject proposal 257 explicitly. The maximum is 16,384 checks with 64 eligible members. Dispatch fairly across indices using a bounded worker pool. Complete validation before signing, including timely packets finishing verification after the receipt cutoff. Unknown checks or missing journal facts prohibit selection from a subset. Sign only through the end of the SelectionDeadline second. Closing and signing exclude one another. Retry only after confirming no possible Selection responsibility. Recover an existing intent and its original material or enter SAFETY_HALT when its status cannot be resolved.
 
-**Selection.** Sort the highest valid offer from each Sequencer by decreasing amount, increasing tie score and finally increasing SequencerIndex. The score is Ethereum Keccak-256 of `ASCII("METIS_BID_TIE_V1") || ParentBlockID[32] || LE64(H) || LE64(SequencerIndex)`, compared in unsigned byte order. Attempt is excluded, so retries keep the same order. The first item wins. A zero offer participates normally. Retry if no eligible bid is available. The Validator compares all timely eligible offers locally and publishes only the winning SignedBid. Independent replay verifies the winner against the historical parent and signed Selection. Ranking all received bids is the responsibility of the collecting Validator. Unselected bids incur no payment, reward or delivery penalty. A general Bid with multiple signings is not considered a Slash. Selection is bound to the exact Open/AuctionID, winning BidID, L1PublicationPlan, freezing height context, role/credit beneficiary identity, actual signing time, and the original RevealDeadline. It must be signed in by the SelectionDeadline by an active Attempt; in progress/unknown results can be recovered, but no additional signings or data filling occurs. Once the signing responsibility for Selection is established, replacement is not allowed; the originally signed bytes can be replayed, and any selected inputs cannot be changed. The RecoveryNotice under §2.9 only authorizes a new delivery window for this original Selection.
+**Selection.** Freeze one valid bid per participating member. Compute the following comparison key in unsigned 256-bit arithmetic using only parent values and the signed amount `B` in Gwei.
+
+```text
+span = MaxBondGwei - MinBondGwei
+extra = min(ActiveGwei, MaxBondGwei) - MinBondGwei
+WeightedScore = B * (10000 * span + MaxBondBoostBPS * extra)
+TieHash = Keccak256(ASCII("METIS_BID_TIE_V1") || ParentBlockID[32] || LE64(H) || LE64(SequencerIndex))
+```
+
+Prefer the larger WeightedScore, then larger actual B, smaller TieHash in unsigned byte order, then smaller permanent index. One traversal compares k frozen bids exactly max(k − 1, 0) times, at most 63. Do not sort the eligible set or bids. Attempt does not enter TieHash. The winner pays exactly B on NORMAL. No bid means retry, and a zero bid can win. The Validator compares the private receipt set locally. Replay verifies the signed winning offer against the historical parent and Selection. The Selection binds the signed Open and AuctionID, BidID, publication plan, frozen height context, role and payout identity, signing time and original Reveal deadline. A RecoveryNotice only reopens delivery of the original winner’s exact input.
 
 ### 2.3 Original Delivery and Fault Attribution
 
@@ -111,9 +120,9 @@ Predicate 3 advances consensus height and charges the winning Sequencer the slas
 
 ### 2.4 Same Height: Slash, Jail, and anti-duplication
 
-INVALID_PAYLOAD: The same liability H is subject to a full penalty Gwei, which is only deducted once. MinBond must be sufficient to cover the maximum liability at the same height; the PendingTreasuryPenalty is reduced proportionally from the valid Bond, while Custody remains unchanged; if the threshold is not met, the system exits according to §4.2. For continuous limit orders, recovery only takes effect when a legitimate native management request for reentry to the next H is made, and it is not an irreversible exit. Subsequent first NORMAL steps result in a full Treasury settlement (§3.5); no additional penalties are applied, and no historical risk reserves are retained.
+INVALID_PAYLOAD deducts the full frozen SlashGwei once from ActiveBond and adds it to PendingTreasuryPenalty. Total custody stays unchanged. MinBond covers the liability. The next NORMAL pays Treasury. Falling below the threshold changes eligibility without removing the member. Restoring permission after SlashRestricted requires a successful RestoreSequencer request, while restoring Bond requires an independent funding request.
 
-NO_REVEAL: Only Jail, no Slash. After reaching the §2.7 timing threshold, `JailUntilTime = T_cons + frozenJailDuration` is calculated together with the common CL conversion for sealing. Unsealed drafts do not trigger Jail; once sealed, the original T_cons/term/root cannot be modified; Commit does not recalculate later. Subsequent new Attempts will freeze T_open, while old Open will not be unblocked retroactively. If all members are temporarily in Jail, the unselected Attempts can be safely closed, and waiting is required without creating a block to advance H; changing the Validator does not remove Jail.
+NO_REVEAL imposes only Jail. At sealing use the actual T_cons and parent JailSeconds. Reject overflow and preserve the original value when the duration is zero. A later signed Open whose OpenTime equals or exceeds JailUntil restores the time condition without a state write. Only the signed time matters. A new Attempt may admit more members on the same parent, while delivery recovery keeps the original signed Open.
 
 ### 2.5 Production block authentication content and hash no-loop rules
 
@@ -157,30 +166,18 @@ Result conflict detection authenticates signatures with the Validator key from t
 
 ### 2.6 Height Effective, Eligibility Frozen, and Resource Restrictions
 
-The valid native identity and parameters of the current H are taken from the parentCL submitted by the developer. Before the first Open of this H, HeightContext is derived and frozen for durability, and can be reused with H Attempt. During the NORMAL phase, configurations that are valid for 6 are only written as an isolated subsequent state; after a joint Commit, they are available for H+1 (§3.9.3, §5.2). First, MinBond derives the economic eligibility/irreversible exit of all affected entities, and then a Bid is received; only the valid result is written as the formal subsequent Root.
-
-**Common height conversion: All three results use the same implementation.** `DeriveHeightTransition` is a read-only derived version; `ApplyHeightTransition` only modifies the isolated candidate CL, and is not a formal submission. H freezes the context upon its first Open, and is reused in subsequent Attempts. An economic exit derived version cannot be cleared by subsequent deposits, lower thresholds, or retries.
+Freeze the authenticated parent configuration and identities for H. Read the parent’s last allocated index, registered list, auction parameters and discipline configuration. Authenticate every registered member’s identity, Bond, permission, discipline and required key bindings, even for members that cannot bid. The list is strictly ascending and contains at most 64 permanent indices. Indices can be sparse and exceed 63. Registration persists through funding changes, Jail, loss of permission or a raised MinBond. Successful activation appends an index, while exit or forced removal deletes one and preserves its historical records.
 
 ```text
-height = DeriveHeightTransition(parentCL, H, frozenHeightContext)
-// height: frozen parent native configuration + derived bond eligibility/irreversible exits
-// parent root remains unchanged; Bid validation reads derived eligibility
-CanBid = CheckLocalPermission(...) && CheckEconomicEligibility(height, ...)
-         && CheckJailAtOpen(...) && CheckBidBudgetIncludingZero(...)
-
-ApplyHeightTransition(workCL, height):
-    require workCL is isolated candidate derived from the authenticated parent
-    require current height uses the frozen authenticated parent native configuration
-    apply derived EverBondQualified updates and irreversible exit facts
-    // no new requests, payouts, EVM calls or extra penalties
+recoverable(m) = !m.Exiting && !m.Exited && m.Permission && !m.SlashRestricted
+                 && m.ActiveGwei >= parent.MinBondGwei
+eligible(m, open) = recoverable(m) && m.JailUntil <= open.OpenTime
+A = [i for i in parent.RegisteredSequencers if eligible(parent.Member[i], open)]
 ```
 
-NORMAL applies the common transformation in the candidate phase 1 (§3.12.3); NO_REVEAL/INVALID_PAYLOAD apply the same function in their respective isolated CL transformations, and then derive Jail or Slash according to §2.4. Subsequent operations such as Slash, withdrawal, deposit, and actual principal settlement continue to update economic and exit facts in their respective designated locations. No height transformation is applied, and no new exit facts are covered. No Bid, unselected candidates, invalid candidates, or uncompleted Commit do not record a formal parent state; results specific to consensus do not apply any NORMAL phase. The physical order in which precise states are written can vary according to implementation arrangements, but it must result in the same subsequent root and accepted results.
+Opening an auction reads the parent root directly. Every eligible member may bid. A change to MinBond affects future qualification without scanning or rewriting retired members. Historical records touched by requests or payments require their own openings. A failed candidate leaves the parent intact. No opening, retry or verification writes an intermediate root.
 
-**MinBond overall conversion single H resource upper bound.** The MinBond H in effect must cover all affected entities in the common height conversion, including historical Sequencers with no permission and those not participating in a Bid. The initial economic compliance and irreversible exit are effective under the same H, and no part of the identity can be selected or postponed to a subsequent request/height. The examined implementation Profile must freeze the scale of reachable states and parameter constraints, the representation of authentication states, and the conversion scheme, and prove the upper bound of the number of affected entities per H, the actual entity/SMT writes, Witness bytes, Go/Rust execution, and the cost of the complete state proof. The authentication index can only reduce positioning costs; it cannot replace the resource evidence for actual state writes and complete proofs. Unauthenticated local scans or claims of only complexity passing the check are not allowed.
-
-The above upper bound must cover three types of results and combinations of other valid maximum loads for H, and must remain valid during the permitted state growth and MinBond update range; it cannot be estimated solely based on the current Permission set or the current test data volume. The specific boundaries and implementation details are jointly defined by T06/T07/T15/T22, and are included in V09/V56/V71, G-B/G-E/G-G. When the implementation of the worst-case combination for a missing single H and a complete proof evidence are available, the relevant Profile remains at `PendingEvidence`, without altering the semantics of the subsequent H’s effectiveness, first compliance, or irreversible withdrawal.
-
+With eligible members offline, retry the same height. If all recoverable members are jailed, wait for a new signed Open at the first expiry. With no recoverable member, preserve the common head, custody, unpaid principal and signing duties and coordinate network recovery. A queued request cannot take effect until a NORMAL is installed. Monitor these conditions as described in the [node observability guide](../../guides/node-observability.md).
 Before signing the Bid, verify the public L1PublicationPlan, local roles/economic qualifications, all candidate inputs, and resource limits. Coding, signing, proofing, EVM, state access, system operations, and ZK inputs are bounded. The signing/delivery deadlines for each authorized window are hard boundaries; §2.9 only allows explicit authorization for the next recovery window, and the old deadline cannot be modified. VerificationBudget/ConsensusBudget/SchedulerReserve are performance targets, and their sum does not have to equal P; exceeding the verification budget only extends production time, and it cannot be considered illegal.
 
 #### 2.6.1 Implementation Entry for Consensus-Specific Results
@@ -191,9 +188,8 @@ BuildConsensusOnlyDraft(parentCL, selected, verifiedResponsibility):
     require selected is the unique valid Selection
     require verifiedResponsibility binds selected, historical local authorization,
             verified public Open inputs and frozen height context
-    height = DeriveHeightTransition(parentCL, selected.H, frozenHeightContext)
+    require selected.winner in eligibleSet(parentCL, selected.Open)
     workCL = ForkCL(parentCL)
-    ApplyHeightTransition(workCL, height)
     switch verifiedResponsibility.kind:
         INVALID_PAYLOAD:
             ApplySlashOnce(workCL, selected, verifiedResponsibility.objectiveEvidence)
@@ -206,7 +202,7 @@ BuildConsensusOnlyDraft(parentCL, selected, verifiedResponsibility):
     return ConsensusOnlyDraft(workCL, verifiedResponsibility, deferredTimeFields)
 ```
 
-After reaching the assignment threshold in §2.7, NO_REVEAL writes a Jail entry using the original frozen Duration and the actual T_cons value, then seals it; INVALID_PAYLOAD uses the verified CL successor state. Both outcomes inherit from the parent L1Anchor and do not execute the EVM or process payment/regular requests. The actual sealing, signing, installation, and recovery are uniformly handled in §8.1–8.2.
+After reaching the assignment threshold in §2.7, NO_REVEAL with positive JailSeconds writes a Jail entry using the original frozen Duration and the actual T_cons value, then seals it; INVALID_PAYLOAD uses the verified CL successor state. Both outcomes inherit from the parent L1Anchor and do not execute the EVM or process payment/regular requests. The actual sealing, signing, installation, and recovery are uniformly handled in §8.1–8.2.
 
 ### 2.7 Target Cycle, PBTS and Production Result Timing Thresholds
 

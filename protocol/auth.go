@@ -47,7 +47,7 @@ type AuthStatement struct {
 	ParentID, ParentRoot common.Hash
 	Attempt              uint64
 	Purpose              SigningPurpose
-	Entity               uint64 // zero for validator
+	Entity               uint64 // BidSigning carries a permanent index. ResultSigning uses zero padding.
 	KeyID, ObjectID      Hash
 	Digest               SignDigest
 }

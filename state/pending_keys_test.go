@@ -3,7 +3,7 @@ package state
 import (
 	"encoding/binary"
 	"errors"
-	"maps"
+
 	"slices"
 	"strings"
 	"testing"
@@ -24,11 +24,11 @@ var (
 func newKeyRequestState(t *testing.T) BidState {
 	t.Helper()
 	s := BidState{
-		Execution: protocol.ExecutionParameters{TargetGasLimit: 60000000, MaxTransactions: 4096, MaxCandidateBytes: 1048576}, KeyRevealTimeout: 256,
+		MinBond: 1, MaxBondGwei: 10, MaxBid: 100, LastSequencerIndex: 1, Registered: []uint64{1}, Execution: protocol.ExecutionParameters{TargetGasLimit: 60000000, MaxTransactions: 4096, MaxCandidateBytes: 1048576}, KeyRevealTimeout: 256,
 		ValidatorKey: protocol.KeyRecord{Algorithm: 1, KeyID: [32]byte{1}},
 		Tree:         *New(keyRequestNetwork),
 		Members: map[uint64]Member{
-			1: {Key: protocol.KeyRecord{Algorithm: 1, KeyID: [32]byte{2}}, Owner: Address(requestOwner), Permission: true},
+			1: {Key: protocol.KeyRecord{Algorithm: 1, KeyID: [32]byte{2}}, Owner: Address(requestOwner), Beneficiary: Address(requestBeneficiary), Permission: true},
 		},
 	}
 	if err := s.storePendingKeySequences(PendingKeySequences{}, 0); err != nil {
@@ -65,8 +65,7 @@ func consumeKeyRequestBlock(t *testing.T, parent BidState, reveals []protocol.Ke
 	if err := ctx.ApplyFinalizedKeyReveals(reveals, nil); err != nil {
 		t.Fatal(err)
 	}
-	next := parent
-	next.Members = maps.Clone(parent.Members)
+	next := parent.beginHeight()
 	outcomes, err := next.consumeRequests(ctx, requests)
 	if err != nil {
 		t.Fatal(err)
@@ -205,7 +204,7 @@ func TestPendingRotationOwnershipAndExit(t *testing.T) {
 func TestDisciplineDoesNotCancelPendingRotation(t *testing.T) {
 	initial := newKeyRequestState(t)
 	member := initial.Members[1]
-	member.ActiveGwei, member.EverQualified = 15, true
+	member.ActiveGwei, initial.MaxBondGwei = 15, 100
 	initial.Members[1] = member
 	initial.Custody.BondGwei, initial.MinBond, initial.SlashGwei = 15, 10, 7
 	if err := initial.RestoreCommitments(); err != nil {
@@ -214,7 +213,8 @@ func TestDisciplineDoesNotCancelPendingRotation(t *testing.T) {
 	revoke := keyRequest(2, protocol.RevokeSequencer, 0)
 	revoke.Entity, revoke.Applicant = 1, requestAdmin
 	pending, resolution := consumeKeyRequestBlock(t, initial, nil, keyRequest(1, protocol.SetSequencerKey, 3), revoke)
-	if pending.Members[1].Permission || !slices.Equal(resolution.KeyRevealFees, []KeyRevealFeeResolution{{1, KeyRevealFeeAdmit}}) {
+	assertKeyRequestStatus(t, &pending, 2, Rejected)
+	if !pending.Members[1].Permission || !slices.Equal(resolution.KeyRevealFees, []KeyRevealFeeResolution{{1, KeyRevealFeeAdmit}}) {
 		t.Fatal("revocation did not preserve the pending rotation")
 	}
 	for _, kind := range []protocol.CommitResult{protocol.NoReveal, protocol.InvalidPayload} {
@@ -222,7 +222,7 @@ func TestDisciplineDoesNotCancelPendingRotation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if kind == protocol.InvalidPayload && !next.Members[1].Exiting {
+		if kind == protocol.InvalidPayload && (next.Members[1].Exiting || next.Members[1].ActiveGwei != 8 || !next.Members[1].SlashRestricted) {
 			t.Fatal("test did not slash the member below MinBond")
 		}
 		assertKeyRequestStatus(t, &next, 1, PendingKey)
@@ -274,13 +274,13 @@ func TestPendingKeyCapacityAndFeeResolutionLimit(t *testing.T) {
 	}
 	for i := range requests {
 		requests[i] = makeCreation(pending.ConsumedSequence + uint64(i) + 1)
-		want = append(want, KeyRevealFeeResolution{requests[i].Sequence, KeyRevealFeeReject})
+		want = append(want, KeyRevealFeeResolution{requests[i].Sequence, KeyRevealFeeAdmit})
 	}
 	next, resolution := consumeKeyRequestBlock(t, pending, reveals[:], requests[:]...)
-	if len(resolution.KeyRevealFees) != MaxKeyRevealFeeResolutions || !slices.Equal(resolution.KeyRevealFees, want) || len(resolution.Deposits) != MaxKeyRevealFeeResolutions {
+	if len(resolution.KeyRevealFees) != MaxKeyRevealFeeResolutions || !slices.Equal(resolution.KeyRevealFees, want) || len(resolution.Deposits) != protocol.MaxKeyRevealsPerCandidate {
 		t.Fatalf("resolutions of mixed prefix %+v", resolution)
 	}
-	assertPendingKeyCount(t, &next, MaxPendingKeyRequests-protocol.MaxKeyRevealsPerCandidate)
+	assertPendingKeyCount(t, &next, MaxPendingKeyRequests)
 	if _, err := next.AuditLedger(); err != nil {
 		t.Fatal(err)
 	}

@@ -2,6 +2,7 @@ package execution
 
 import (
 	"context"
+	"errors"
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -36,8 +37,12 @@ type QueueInterval struct {
 }
 
 // QueueTransition starts the witness after user transactions and withdrawals.
-// Call roots precede the native debit for accepted deposits.
+// The dequeue post-root precedes rewards. Each resolve post-root precedes
+// the corresponding native debit and any direct refund.
 func QueueTransition(ctx context.Context, chain core.ChainContext, db *state.StateDB, parent, header *types.Header, frozen NormalContext, profile common.Hash, txs types.Transactions) (*QueueInterval, error) {
+	if frozen.AfterTransactions != nil {
+		return nil, errors.New("queue replay requires a finalized bid")
+	}
 	block := core.NewEVMBlockContext(header, chain, &header.Coinbase)
 	evm := vm.NewEVM(block, db, chain.Config(), vm.Config{})
 	defer evm.Release()

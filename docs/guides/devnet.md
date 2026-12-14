@@ -46,7 +46,6 @@ The following fragment shows the local defaults for a Sequencer's `network.json`
       "share_bps": 7000,
       "min_profit_gwei": 0,
       "max_bid_gwei": 0,
-      "bond_reserve_gwei": 0,
       "fixed": { "empty_gwei": 0, "funded_gwei": 2 }
     }
   },
@@ -60,7 +59,9 @@ The following fragment shows the local defaults for a Sequencer's `network.json`
 }
 ```
 
-A node can bid zero at MinBond if otherwise eligible. Fixed and adaptive modes share the same Bond and MaxBid caps. The adaptive mode shares realized priority fees and counts a fully payable fixed reward only toward the profit floor. Check [local diagnostics](node-observability.md#execution-and-bid-diagnostics) before increasing traffic. Pool sizes are local settings. Governance never resizes them or tops up Bond.
+The `Role` field identifies the Validator or Sequencer. Omit the index for the Validator. Sequencer indices start at zero. A registered Sequencer can bid zero at MinBond if otherwise eligible. Fixed and adaptive pricing both cap amounts at the parent BidBalance and MaxBid. Bond affects eligibility and score only. The adaptive mode shares realized priority fees and counts a fully payable fixed reward only toward the profit floor. Check [local diagnostics](node-observability.md#execution-and-bid-diagnostics) before increasing traffic. Pool sizes are local settings. Governance never resizes them or tops up BidBalance.
+
+For an explicit fixed-price raise, set `sequencer.bid.fixed.empty_gwei` and `funded_gwei` to 10 and add `"bid_updates_gwei": [12]` alongside `bid` in `sequencer`. The first response carries 10 Gwei. The Sequencer rebuilds the same transaction set for 12 Gwei and sends the complete signed candidate commitment over `bid-update`. Use up to 255 strictly increasing positive amounts within the local cap. An acknowledgment confirms durable receipt. On restart the signer resumes the highest saved intent for that Open.
 
 ### Increase the execution budget
 
@@ -82,6 +83,34 @@ Omit any unchanged field. Send the encoded call to L2RequestHub only after check
 ## Rustack-backed Go Tests
 
 With Docker running, `make test-go` starts an isolated Rustack container for the Go suite and removes it on exit. Use `bash tools/executor/kms.sh` for the focused KMS checks, or `bash tools/executor/kms.sh go test -count=1 ./internal/noderun -run '^TestKMSOperatorNormalReplay$'` to run the operator refusal and replay test alone. Build the Solidity artifacts with `make contracts-build` before running the focused suite.
+
+## Sequencer funding and governance
+
+Use the permanent Sequencer index, including explicit `0` for the first member. Query `metis_getSequencer` and verify the Owner. The SDK’s `getMemberAdmission` reads `sequencers(index)`, `pendingOwners(index)` and `exported()` at one installed execution block. Wait while `lastRequest > exported`. The Owner and nominee share this slot across action types. Use `prepareMemberRequest` with `nominateOwner` and a zero nominee to cancel a nomination, or specify a new address to replace it. Acceptance requires the latest nomination sequence. Exiting members may only withdraw.
+
+Choose one action per member and wait for export before submitting the next. The Owner sends a positive whole-Gwei value to `topUp(uint64)` for Bond or `topUpBid(uint64)` for BidBalance. Use the Treasury Owner account for the separate, nonrefundable pool operation. It spends Treasury funds and sends no caller value.
+
+```sh
+cast send --rpc-url "$execution_rpc" --account "$owner_account" --value "${amount_gwei}gwei" "$hub" 'topUp(uint64)' "$index"
+cast send --rpc-url "$execution_rpc" --account "$owner_account" --value "${amount_gwei}gwei" "$hub" 'topUpBid(uint64)' "$index"
+cast send --rpc-url "$execution_rpc" --account "$treasury_owner_account" "$treasury" 'fundRewardPool(uint64)' "$amount_gwei"
+```
+
+In `metis_getRequest`, check `phase` first. A queued item has null CL status. A consumed member deposit with `Status = 0x1` and `depositStatus = 0x4` has already returned in full to the original payer. Treasury funding moves from Pending to Accepted. Successful NORMAL blocks also pay the funded fixed reward and actual winning bid directly to the parent beneficiaries.
+
+Check `getSequencerPolicy` for the current withdrawal delay. `prepareMemberRequest` takes `withdrawPrincipal` for Bond or `withdrawBidBalance` for bid funds, a whole-Gwei amount and a nonzero recipient. Both reserve funds at consumption and wait for maturity and FIFO payment. Confirm payment at the recipient’s address. The first member appears as `validatorIndex: "0x0"` on its execution withdrawal.
+
+The Hub Owner can pause permission, restore an eligible member or request irreversible removal of an underbonded member. Review the Owner, active Bond and shortfall. Removal frees a slot and preserves the member’s principal rights. Previews can change before consumption.
+
+Use `getSequencerPolicy` to read both groups and the installed roster. The fixed limit of 64 applies to registered members. Verify both `remainingSlots` and `indexSpaceExhausted` before creation. Use `preparePolicyUpdate` with the Hub Owner account. If MinBond increases, the SDK checks for a recoverable member at the pinned height, counting members in temporary Jail. Consensus checks the final roster again at consumption.
+
+For group 2 submit all five values in order, MinBond, MaxBid, Slash, MaxBond in Gwei and boost in basis points (0–2,000). Group 3 uses FixedReward in Gwei, JailSeconds, withdrawal delay in seconds and two zero words. A 2,000 basis-point boost is 20%. Equal maximum bids favor larger capped Bonds and can concentrate wins. Compare the SDK’s exact bigint scores before rounding for display. With MinBond 1,000 and MaxBid 200, consider indices 0, 2, 17 and 64 with Bonds 1,000, 3,000, 5,000 and 10,000 and bids 100, 98, 95 and 90 Gwei respectively. The winner pays the original bid.
+
+| MaxBond (Gwei) | Boost (bps) | Winner | Validator receives (Gwei) |
+| ---: | ---: | ---: | ---: |
+| 10,000 | 2,000 | 64 | 90 |
+| 20,000 | 2,000 | 2 | 98 |
+| 10,000 | 0 | 0 | 100 |
 
 ## Validator and Sequencer Signing Keys
 
@@ -123,7 +152,7 @@ cast rpc --rpc-url "$reveal_rpc" metis_submitKeyPreimage "$sidecar"
 
 A successful RPC response means the receiving node verified the SSZ Sidecar and persisted its public key. Connected nodes announce its KeyID and exact PoP commitment and fetch missing Sidecars through the configured peers and Gateways. Check `pendingSinceH` and `expiresAtH` in `metis_getRequest`. A reveal can install only before `expiresAtH`. If consensus-only heights reach the deadline, `awaitingExpiryCleanup` is true until a NORMAL installs the Expired status (`0x7`). Check the installed request and role at a subsequent height. Correct and resend any rejected Sidecar submission. Resubmit if every node holding the reveal loses its in-memory queue before inclusion. Funded creation and Validator appointment use the same reveal command after their respective EVM requests. All three request types share 16 `PendingKey` slots. The Hub holds up to 128 requests awaiting export. At that limit, transactions that enqueue requests revert until a NORMAL exports the next prefix. A request rejected at the PendingKey limit makes the Tip and any creation Bond refundable. The Vault retains the DA fee. [Two-stage key activation](../design/protocol/governance.md#two-stage-key-activation)
 
-For funded creation, the Hub Owner grants the intended applicant a one-time authorization. The applicant submits to the Hub and pays the whole-Gwei bond plus the fixed Hub fee and chosen Wei tip. Top-ups and reward-pool funding also use the Hub’s payable `deposit(uint8,uint64,address)`, with a whole-Gwei payment and fixed refund address. Set `applicant_account` to the applicant's funded Foundry account and supply the refund and reward beneficiary addresses.
+For funded creation, the Hub Owner grants the intended applicant a one-time authorization. The applicant submits to the Hub and pays the whole-Gwei bond plus the fixed Hub fee and chosen Wei tip. Check `metis_getNativeConfig` for `minBondGwei` and subtract the length of `registeredSequencerIndices` from the fixed limit of 64. Both admission and activation check available capacity and the minimum Bond. Admission reserves no slot. A failed activation after a valid reveal makes the Bond refundable and pays the reveal Tip to Coinbase. The Vault retains the DA fee. Set `applicant_account` to the applicant's funded Foundry account and supply the refund and reward beneficiary addresses.
 
 ```sh
 cast send --rpc-url "$execution_rpc" --account "$hub_owner_account" "$hub" 'authorizeSequencerCreation(address)' "$applicant"

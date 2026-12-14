@@ -76,6 +76,7 @@ type History struct {
 type installedView = History
 
 type nodeRuntime struct {
+	metrics             *telemetry.Node
 	keyReveals          map[protocol.KeyRevealCommitment]QueuedKeyReveal // protected by coordinator
 	keyRevealCounts     map[uint64]int
 	preferredKeyReveals map[uint64]protocol.KeyRevealCommitment
@@ -121,6 +122,16 @@ func (n *Node) publishInstalledView() {
 	if n.runtime != nil {
 		view := History{installedState: n.installedState, installedBackend: n.installedBackend, sourceStatus: n.SourceStatus(), halted: n.halted}
 		previous := n.runtime.published.Swap(&view)
+		if n.runtime.metrics != nil && (previous == nil || previous.head != view.head) {
+			var jailUntil []uint64
+			for _, index := range view.native.Registered {
+				member := view.native.Members[index]
+				if member.Recoverable(view.native.MinBond) {
+					jailUntil = append(jailUntil, member.JailUntil)
+				}
+			}
+			n.runtime.metrics.ObserveRoster(view.head, len(view.native.Registered), jailUntil)
+		}
 		if n.OnExecutionHead != nil && previous != nil && view.head.E > previous.head.E {
 			n.OnExecutionHead(view.head.E)
 		}
@@ -235,7 +246,7 @@ func loadNodeState(ctx context.Context, image *genesis.Image, cl *pebble.Databas
 	}
 	n := &Node{
 		installedBackend: backend,
-		runtime:          new(nodeRuntime), frozen: frozen, verified: make(map[common.Hash]l1source.Anchor),
+		runtime:          &nodeRuntime{metrics: telemetry.From(ctx)}, frozen: frozen, verified: make(map[common.Hash]l1source.Anchor),
 	}
 	n.settlement = settlementBackend{new(atomic.Pointer[protocol.SettlementView]), n.persistSettlementConflict}
 	n.source = sourceState{image.Anchor(), n.profile.AnchorRoot, n.profile.AnchorRoot}
@@ -302,7 +313,11 @@ func (n *Node) restore(ctx context.Context) error {
 	if root := n.durablePathRoot(); root != n.head.ExecutionRoot {
 		return fmt.Errorf("durable Path state %s differs from common head %s at H%d/E%d", root, n.head.ExecutionRoot, n.head.H, n.head.E)
 	}
-	return nil
+	db, err := n.openExecutionState(n.head.ExecutionRoot)
+	if err != nil {
+		return err
+	}
+	return execution.AuditHub(db, n.frozenExecution(), n.native, n.head.H)
 }
 
 func (n *Node) restorePending(ctx context.Context) error {
@@ -584,7 +599,7 @@ func (n *Node) archiveVaultFlows(rows ethdb.KeyValueWriter, c *execution.Candida
 	if err != nil {
 		return err
 	}
-	flows, err := chainview.ComputeVaultFlows(n.image, before, after, c.Block, c.Receipts, n.daPrice(), n.native.Custody.PendingPenaltyGwei, c.ExecutionRequests)
+	flows, err := chainview.ComputeVaultFlows(n.image, before, after, c.Block, c.Receipts, n.daPrice(), n.native.Custody.PendingPenaltyGwei, c.Rewards, c.ExecutionRequests)
 	if err != nil {
 		return err
 	}
@@ -806,6 +821,7 @@ func (n *History) ReplayLedger(ctx context.Context, target protocol.Head) (proto
 
 func copyNativeRoles(native state.BidState) state.BidState {
 	native.Members = maps.Clone(native.Members)
+	native.Registered = append([]uint64{}, native.Registered...)
 	return native
 }
 

@@ -484,10 +484,10 @@ func TestLosingBidDoesNotChangePublication(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		f.block(consensus.Offer{Index: 2, Signer: f.other, Input: protocol.Input{BidGwei: amount}}, consensus.Offer{Index: 1, Signer: f.seq, Input: protocol.Input{BidGwei: 3}})
+		f.block(consensus.Offer{Index: 1, Signer: f.other, Input: protocol.Input{BidGwei: amount}}, consensus.Offer{Index: 0, Signer: f.seq, Input: protocol.Input{BidGwei: 3}})
 		raw := f.steps[0].Record
 		r, err := protocol.DecodeRecord(raw)
-		if err != nil || r.Winner.Bid.SequencerIndex != 1 || len(snapshot) == 0 {
+		if err != nil || r.Winner.Bid.SequencerIndex != 0 || len(snapshot) == 0 {
 			t.Fatal("missing selected winner", err)
 		}
 		digest, err := protocol.SigningDigest(protocol.SelectionSigning, &r.Selection)

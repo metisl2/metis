@@ -397,14 +397,6 @@ func tieScore(parent common.Hash, height, index uint64) common.Hash {
 	return crypto.Keccak256Hash([]byte("METIS_BID_TIE_V1"), parent[:], suffix[:])
 }
 
-func Better(o protocol.Open, a, b protocol.SignedBid) bool {
-	if a.Bid.Amount != b.Bid.Amount {
-		return a.Bid.Amount > b.Bid.Amount
-	}
-	i, j := a.Bid.SequencerIndex, b.Bid.SequencerIndex
-	return winsTie(i, j, tieScore(o.Parent.BlockID, o.Height, i), tieScore(o.Parent.BlockID, o.Height, j))
-}
-
 func winsTie(i, j uint64, a, b common.Hash) bool {
 	cmp := a.Cmp(b)
 	return cmp < 0 || cmp == 0 && i < j

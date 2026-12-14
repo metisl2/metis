@@ -30,8 +30,7 @@ func (n *Node) RecoveryRecord(req protocol.RecoveryRequest, peer []byte, now uin
 	profile, _ := n.image.ProfilesAt(req.Height)
 	authority := consensus.RouteAuthority{
 		Instance: r.Open.Instance, SignaturePolicy: protocol.SignaturePolicyFor(profile), PublicKey: n.PublicKey,
-		Operators: map[uint64]protocol.KeyRecord{
-			0:                           validator.Record(network),
+		Validator: validator.Record(network), Sequencers: map[uint64]protocol.KeyRecord{
 			r.Winner.Bid.SequencerIndex: bidder.Record(network),
 		},
 	}

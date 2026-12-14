@@ -50,7 +50,7 @@ func TestInterruptedRecovery(t *testing.T) {
 		disconnected := func(context.Context, protocol.SignedSelection, protocol.DeliveryRecovery) (consensus.Delivery, error) {
 			return consensus.Delivery{}, outage
 		}
-		offer := consensus.Offer{Index: 1, Signer: s, Input: protocol.Input{BidGwei: 20}, Deliver: disconnected}
+		offer := consensus.Offer{Index: 0, Signer: s, Input: protocol.Input{BidGwei: 20}, Deliver: disconnected}
 		if !resume {
 			if _, err := n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{offer}); !errors.Is(err, outage) {
 				t.Fatalf("unavailable delivery: %v", err)
@@ -172,19 +172,19 @@ func TestInterruptedConsensusOnlyInstall(t *testing.T) {
 				checkFunds := func() {
 					t.Helper()
 					if height == 2 {
-						if n.native.Members[2].JailUntil != head.Time+n.native.JailSeconds || n.native.Custody != parent.native.Custody || n.native.Members[2].ActiveGwei != parent.native.Members[2].ActiveGwei {
+						if n.native.Members[1].JailUntil != head.Time+n.native.JailSeconds || n.native.Custody != parent.native.Custody || n.native.Members[1].ActiveGwei != parent.native.Members[1].ActiveGwei {
 							t.Fatal("NO_REVEAL jail or funds differ")
 						}
 					} else {
 						want := parent.native.Custody
 						want.BondGwei -= 100
 						want.PendingPenaltyGwei += 100
-						member := uint64(1)
+						member := uint64(0)
 						if height == 5 {
-							member = 2
+							member = 1
 						}
 						m := n.native.Members[member]
-						if n.native.Custody != want || m.ActiveGwei != parent.native.Members[member].ActiveGwei-100 || !m.SlashRestricted {
+						if n.native.Custody != want || m.ActiveGwei != parent.native.Members[member].ActiveGwei-100 || m.BidBalanceGwei != parent.native.Members[member].BidBalanceGwei || !m.SlashRestricted {
 							t.Fatal("INVALID_PAYLOAD penalty differs")
 						}
 					}
@@ -221,7 +221,7 @@ func TestSuccessiveRecoveryRounds(t *testing.T) {
 		}
 	}()
 	clock := testClock(n.head.Time)
-	offer := consensus.Offer{Index: 1, Signer: s, Input: protocol.Input{BidGwei: 10}}
+	offer := consensus.Offer{Index: 0, Signer: s, Input: protocol.Input{BidGwei: 10}}
 	outage := errors.New("service interruption")
 	var rounds []uint64
 	var original protocol.SignedSelection
@@ -417,13 +417,13 @@ func TestBidDeadlineAndAttemptRestart(t *testing.T) {
 		}
 	}()
 	clock := testClock(n.head.Time)
-	ordinary := consensus.Offer{Index: 1, Signer: s, Input: protocol.Input{BidGwei: 10}}
+	ordinary := consensus.Offer{Index: 0, Signer: s, Input: protocol.Input{BidGwei: 10}}
 	var first protocol.Open
 	var oldBid protocol.SignedBid
 	afterSelection := true
-	delayed := consensus.Offer{Index: 1, Submit: func(ctx context.Context, o protocol.Open, sig protocol.NativeSignature) (protocol.SignedBid, error) {
+	delayed := consensus.Offer{Index: 0, Submit: func(ctx context.Context, o protocol.Open, sig protocol.NativeSignature) (protocol.SignedBid, error) {
 		r := protocol.AuctionRecord{Open: o, OpenSignature: sig}
-		if err := n.auction().SignBid(ctx, &clock, s, &r, 1, protocol.Input{BidGwei: 20}); err != nil {
+		if err := n.auction().SignBid(ctx, &clock, s, &r, 0, protocol.Input{BidGwei: 20}); err != nil {
 			t.Fatal(err)
 		}
 		packet := r.Winner
@@ -450,7 +450,7 @@ func TestBidDeadlineAndAttemptRestart(t *testing.T) {
 	}
 	v = validatorSigner(t, dir, 1)
 	afterSelection = false
-	stale := consensus.Offer{Index: 1, Submit: func(_ context.Context, o protocol.Open, _ protocol.NativeSignature) (protocol.SignedBid, error) {
+	stale := consensus.Offer{Index: 0, Submit: func(_ context.Context, o protocol.Open, _ protocol.NativeSignature) (protocol.SignedBid, error) {
 		id, err := o.AuctionID()
 		if err != nil {
 			t.Fatal(err)
@@ -487,7 +487,7 @@ func TestSuccessiveCLOnlyRecoveryRounds(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newRequestNodes(t, img)
-			offer := consensus.Offer{Index: 1, Signer: f.seq, Input: protocol.Input{BidGwei: 2}}
+			offer := consensus.Offer{Index: 0, Signer: f.seq, Input: protocol.Input{BidGwei: 2}}
 			if tc.kind == protocol.InvalidPayload {
 				offer = malformedResourceOffer(f, []byte{0xff})
 			} else {

@@ -7,7 +7,7 @@ import (
 type RolePeerRecord struct {
 	Instance        common.Hash
 	Role            uint8
-	Index           uint64
+	SequencerIndex  uint64
 	KeyID           Hash
 	Peer            []byte `ssz-max:"64"`
 	Issued, Expires uint64
@@ -35,9 +35,19 @@ func (r *RolePeerRecord) SigningDigest() (common.Hash, error) {
 
 const RouteLifetimeSeconds uint64 = 120
 
-func RouteRole(index uint64) uint8 {
-	if index == 0 {
-		return 1
-	}
-	return 2
+const (
+	ValidatorRole uint8 = 1
+	SequencerRole uint8 = 2
+)
+
+// RouteIdentity is also the 9-byte SSZ lookup key. A Validator has zero padding.
+type RouteIdentity struct {
+	Role           uint8
+	SequencerIndex uint64
 }
+
+func ValidatorRoute() RouteIdentity { return RouteIdentity{Role: ValidatorRole} }
+func SequencerRoute(index uint64) RouteIdentity {
+	return RouteIdentity{Role: SequencerRole, SequencerIndex: index}
+}
+func (r RolePeerRecord) Identity() RouteIdentity { return RouteIdentity{r.Role, r.SequencerIndex} }

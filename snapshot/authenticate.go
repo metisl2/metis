@@ -51,6 +51,9 @@ func (s *Base) Authenticate(image *genesis.Image, accepted checkpoint.VerifiedAc
 	if err != nil {
 		return nil, err
 	}
+	if err = execution.AuditHub(db, image.FrozenExecution(), &native, h.H); err != nil {
+		return nil, err
+	}
 	block := header(h.ExecutionHash, h.E)
 	if block == nil || block.Root != h.ExecutionRoot {
 		return nil, errors.New("snapshot execution header unavailable")

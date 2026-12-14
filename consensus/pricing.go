@@ -23,13 +23,12 @@ type FixedBidPrices struct {
 }
 
 type PoolBidPrices struct {
-	Mode            string         `json:"mode"`
-	BaseBidGwei     uint64         `json:"base_bid_gwei"`
-	ShareBPS        uint64         `json:"share_bps"`
-	MinProfitGwei   uint64         `json:"min_profit_gwei"`
-	MaxBidGwei      uint64         `json:"max_bid_gwei"`
-	BondReserveGwei uint64         `json:"bond_reserve_gwei"`
-	Fixed           FixedBidPrices `json:"fixed"`
+	Mode          string         `json:"mode"`
+	BaseBidGwei   uint64         `json:"base_bid_gwei"`
+	ShareBPS      uint64         `json:"share_bps"`
+	MinProfitGwei uint64         `json:"min_profit_gwei"`
+	MaxBidGwei    uint64         `json:"max_bid_gwei"`
+	Fixed         FixedBidPrices `json:"fixed"`
 }
 
 func DefaultPoolBidPrices() PoolBidPrices {
@@ -79,9 +78,8 @@ func (p PoolBidPrices) quote(ctx context.Context, parent *state.BidState, index 
 	if err := parent.ValidateBid(index, 0); err != nil {
 		return 0, err
 	}
-	remaining := parent.Members[index].ActiveGwei - parent.MinBond
-	bond := remaining - min(remaining, p.BondReserveGwei)
-	capGwei := min(bond, parent.MaxBid)
+	remaining := parent.Members[index].BidBalanceGwei
+	capGwei := min(remaining, parent.MaxBid)
 	if p.MaxBidGwei != 0 {
 		capGwei = min(capGwei, p.MaxBidGwei)
 	}
@@ -100,8 +98,8 @@ func (p PoolBidPrices) quote(ctx context.Context, parent *state.BidState, index 
 	zeroReason := ""
 	if amount == 0 {
 		switch {
-		case bond == 0:
-			zeroReason = "bond_reserve"
+		case remaining == 0:
+			zeroReason = "bid_balance"
 		case parent.MaxBid == 0:
 			zeroReason = "protocol_cap"
 		case p.Mode == "fixed":
@@ -113,10 +111,10 @@ func (p PoolBidPrices) quote(ctx context.Context, parent *state.BidState, index 
 		}
 	}
 	level := slog.LevelInfo
-	if bond == amount {
+	if remaining == amount {
 		level = slog.LevelWarn
 	}
-	telemetry.Log(ctx, level, "sequencer quote", "mode", p.Mode, "tips_wei", tips.String(), "reward_gwei", reward, "bond_cap_gwei", bond, "max_bid_gwei", parent.MaxBid, "local_cap_gwei", p.MaxBidGwei, "bid_gwei", amount, "remaining_gwei", remaining-amount, "zero_reason", zeroReason, "bond_limit", amount == bond, "protocol_limit", amount == parent.MaxBid, "local_limit", p.MaxBidGwei != 0 && amount == p.MaxBidGwei)
+	telemetry.Log(ctx, level, "sequencer quote", "mode", p.Mode, "tips_wei", tips.String(), "reward_gwei", reward, "bid_balance_gwei", remaining, "max_bid_gwei", parent.MaxBid, "local_cap_gwei", p.MaxBidGwei, "bid_gwei", amount, "remaining_gwei", remaining-amount, "zero_reason", zeroReason, "balance_limit", amount == remaining, "protocol_limit", amount == parent.MaxBid, "local_limit", p.MaxBidGwei != 0 && amount == p.MaxBidGwei)
 	return amount, nil
 }
 

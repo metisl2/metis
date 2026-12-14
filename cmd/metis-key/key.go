@@ -115,7 +115,7 @@ func (o *nativeKeyOptions) revealCommand() *cobra.Command {
 }
 
 func (o *nativeKeyOptions) genesisProofCommand() *cobra.Command {
-	var owner, beneficiary string
+	var role, owner, beneficiary string
 	var index uint64
 	genesisProof := &cobra.Command{Use: "genesis-proof", Short: "Sign a Genesis role registration", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		instance, err := o.instance()
@@ -125,14 +125,28 @@ func (o *nativeKeyOptions) genesisProofCommand() *cobra.Command {
 		if !common.IsHexAddress(beneficiary) || common.HexToAddress(beneficiary) == (common.Address{}) {
 			return errors.New("expected nonzero genesis beneficiary")
 		}
-		if index > protocol.MaxSequencers || (index == 0 && owner != "") || (index > 0 && (!common.IsHexAddress(owner) || common.HexToAddress(owner) == (common.Address{}))) {
-			return errors.New("genesis validator uses index zero and no owner; sequencers need a registered index and nonzero owner")
+		switch role {
+		case "validator":
+			if cmd.Flags().Changed("index") || cmd.Flags().Changed("owner") {
+				return errors.New("validator cannot have an index or owner")
+			}
+		case "sequencer":
+			if !cmd.Flags().Changed("index") || !common.IsHexAddress(owner) || common.HexToAddress(owner) == (common.Address{}) {
+				return errors.New("sequencer requires an index and nonzero owner")
+			}
+		default:
+			return errors.New("expected role validator or sequencer")
 		}
 		key, pub, err := o.open(cmd.Context())
 		if err != nil {
 			return err
 		}
-		digest := protocol.GenesisProofDigest(instance, index, common.HexToAddress(owner), common.HexToAddress(beneficiary), pub)
+		var digest common.Hash
+		if role == "validator" {
+			digest = protocol.ValidatorGenesisProofDigest(instance, common.HexToAddress(beneficiary), pub)
+		} else {
+			digest = protocol.SequencerGenesisProofDigest(instance, index, common.HexToAddress(owner), common.HexToAddress(beneficiary), pub)
+		}
 		pop, err := key.SignDigest(cmd.Context(), signing.MLDSA65, digest)
 		if err != nil {
 			return err
@@ -140,9 +154,10 @@ func (o *nativeKeyOptions) genesisProofCommand() *cobra.Command {
 		_, err = fmt.Fprintln(cmd.OutOrStdout(), hexutil.Encode(pop[:]))
 		return err
 	}}
-	genesisProof.Flags().Uint64Var(&index, "index", 0, "zero for the validator or the Genesis sequencer index")
+	genesisProof.Flags().StringVar(&role, "role", "", "validator or sequencer")
+	genesisProof.Flags().Uint64Var(&index, "index", 0, "permanent sequencer index, starting at zero")
 	genesisProof.Flags().StringVar(&owner, "owner", "", "Genesis sequencer owner")
 	genesisProof.Flags().StringVar(&beneficiary, "beneficiary", "", "Genesis reward beneficiary")
-	cli.RequireFlags(genesisProof, "beneficiary")
+	cli.RequireFlags(genesisProof, "beneficiary", "role")
 	return genesisProof
 }

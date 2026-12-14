@@ -42,22 +42,38 @@ fn finalized_snapshot_normal() -> anyhow::Result<()> {
         metis_protocol::Hash(parent.consensus_root),
         &witness,
     )?;
+    let da_price = native.price(&source).try_into()?;
+    let penalty_gwei = native.penalty_gwei();
+    let effects = native.apply(
+        &record.replay_inputs(),
+        Some(&record.key_reveal_witnesses),
+        &[],
+        profile.addresses["L2RequestHub"].into_array(),
+        None,
+        None,
+    )?;
+    assert_eq!(effects.root.0, record.header.consensus_root);
+    assert_eq!(effects.rewards.bid_gwei, record.winner.bid.amount);
+    assert!(effects.withdrawals.is_empty());
     let ctx = Context {
         outbox_domain: None,
         parent_hash,
         execution_hash: record.header.execution_hash.into(),
         chain_id: manifest["ChainID"].as_u64().unwrap(),
         execution_genesis: manifest["ExecutionGenesisHeight"].as_u64().unwrap_or(0),
-        da_price: native.price(&source).try_into()?,
+        da_price,
         upgrades: [0, 0],
         release_code: &[],
         projection: None,
         origin_storage_root: None,
-        withdrawals: &[],
+        withdrawals: &effects.withdrawals,
         key_reveal_bytes: &[],
-        deposit_outcomes: &[],
-        key_reveal_fees: &[],
-        penalty_gwei: native.penalty_gwei(),
+        rewards: effects.rewards,
+        consumed: effects.consumed,
+        identities: &effects.identities,
+        deposit_outcomes: &effects.deposit_outcomes,
+        key_reveal_fees: &effects.key_reveal_fees,
+        penalty_gwei,
     };
     let header = fs::read(dir.join("4.header.rlp"))?;
     let public = execute(ctx, &header, &transactions, &witness)?;

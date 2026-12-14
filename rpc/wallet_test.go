@@ -31,7 +31,7 @@ import (
 func TestWalletEstimateAgainstGeth(t *testing.T) {
 	image, n := walletNode(t)
 	defer func() { _ = n.Close() }()
-	p, err := txpool.New(n.InstalledView, 0)
+	p, err := txpool.New(n.InstalledView, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

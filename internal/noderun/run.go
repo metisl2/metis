@@ -41,7 +41,7 @@ type MemberConfig struct {
 	Role          Role
 	Public        bool
 	Gateways      []string
-	OperatorIndex uint64
+	OperatorIndex *uint64
 
 	// FinalizedHistory supplies archived L1 history in order when network.json
 	// supplies no live L1 references.
@@ -56,6 +56,9 @@ type ArchiveReplay struct {
 }
 
 func RunMember(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config) error {
+	if (cfg.Role == SequencerRole) != (cfg.OperatorIndex != nil) {
+		return errors.New("only sequencers must supply an explicit member index")
+	}
 	if len(cfg.Gateways) > 0 && (cfg.Role == GatewayRole || cfg.Role == ObserverRole) {
 		return errors.New("only a hidden core can configure a Gateways allowlist")
 	}
@@ -111,7 +114,7 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 	defer func() { _ = n.Close() }()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	s := &service{dataDir: dir, metrics: metrics, node: n, mu: n.Coordinator(), index: cfg.OperatorIndex, observer: cfg.Role == ObserverRole, archives: archives, image: img, retention: retention, historyWake: make(chan struct{}, 1), signatureWake: make(chan struct{}, 1)}
+	s := &service{dataDir: dir, metrics: metrics, node: n, mu: n.Coordinator(), role: cfg.Role, observer: cfg.Role == ObserverRole, archives: archives, image: img, retention: retention, historyWake: make(chan struct{}, 1), signatureWake: make(chan struct{}, 1)}
 	if cfg.SignatureVerifier != "" {
 		var v *proofverify.SignatureVerifier
 		s.proofConfig, err = jsonfile.Read[proofverify.SignatureConfig](cfg.SignatureVerifier)
@@ -262,10 +265,19 @@ func (s *service) bootstrap(ctx context.Context, sourceDir string, count uint64)
 // The member's peer ID and role index are fixed for the lifetime of this service.
 func (s *service) operatorRoute(ctx context.Context, auth consensus.RouteAuthority, previous protocol.SignedRoute, now uint64) (protocol.SignedRoute, error) {
 	r := &previous.Record
-	if r.Instance == auth.Instance && auth.AllowsRegisteredRoute(r, now) && now-r.Issued < protocol.RouteLifetimeSeconds/2 {
+	var identity protocol.RouteIdentity
+	switch s.role {
+	case ValidatorRole:
+		identity = protocol.ValidatorRoute()
+	case SequencerRole:
+		identity = protocol.SequencerRoute(s.index)
+	default:
+		return protocol.SignedRoute{}, consensus.ErrRouteSignerUnauthorized
+	}
+	if r.Identity() == identity && r.Instance == auth.Instance && auth.AllowsRegisteredRoute(r, now) && now-r.Issued < protocol.RouteLifetimeSeconds/2 {
 		return previous, nil
 	}
-	return auth.Sign(ctx, s.signer, s.index, []byte(s.host.ID()), now)
+	return auth.Sign(ctx, s.signer, identity, []byte(s.host.ID()), now)
 }
 
 func (s *service) operate(ctx context.Context, gateway bool) error {
@@ -295,8 +307,8 @@ func (s *service) operate(ctx context.Context, gateway bool) error {
 		route := r
 		s.roleRoute.Store(&route)
 		available := s.maintainGateways(ctx, renew, r)
-		if available && s.index == 0 {
-			_ = s.produce(ctx, auth, r)
+		if available && s.role == ValidatorRole {
+			_ = s.produce(ctx, r)
 		}
 		select {
 		case <-ctx.Done():
@@ -309,7 +321,7 @@ func (s *service) reconcileRetired(ctx context.Context) {
 	for _, g := range s.gateways {
 		attempt, stop := context.WithTimeout(ctx, 3*time.Second)
 		if s.host.Connect(attempt, g) == nil {
-			_ = s.synchronize(attempt, g, s.index == 0)
+			_ = s.synchronize(attempt, g, s.role == ValidatorRole)
 		}
 		stop()
 	}
@@ -321,7 +333,7 @@ func (s *service) maintainGateways(ctx context.Context, renew p2p.Reservations, 
 		err := renew.Ensure(ctx, s.host, g, r)
 		if err == nil {
 			s.recoverActivePublicKeys(ctx)
-			err = s.synchronize(ctx, g, s.index == 0)
+			err = s.synchronize(ctx, g, s.role == ValidatorRole)
 		} else if ctx.Err() == nil && s.host.Network().Connectedness(g.ID) == network.Connected {
 			// History remains available while the local signing role is catching up.
 			_ = s.synchronize(ctx, g, false)
@@ -341,23 +353,28 @@ func (s *service) maintainGateways(ctx context.Context, renew p2p.Reservations, 
 	}
 	return usable > 0
 }
-func (s *service) produce(ctx context.Context, auth consensus.RouteAuthority, r protocol.SignedRoute) (retErr error) {
+func (s *service) produce(ctx context.Context, r protocol.SignedRoute) (retErr error) {
 	ctx, end := telemetry.Start(ctx, "node", "produce")
 	defer func() { end(telemetry.Result(retErr)) }()
+	// Gateway synchronization can install a new parent and change the roster.
+	s.mu.Lock()
+	auth := s.node.RouteAuthority()
+	s.mu.Unlock()
 	var prepare sync.WaitGroup
 	var offers []consensus.Offer
-	for idx := range auth.Operators {
-		if idx > 0 {
-			circuit := p2p.AuctionCircuit{
-				Host: s.host, Gateways: s.gateways, Target: idx, Route: r,
-			}
-			prepare.Go(func() { circuit.PrepareBids(ctx) })
-			offers = append(offers, consensus.Offer{Index: idx, Direct: &circuit})
+	for idx := range auth.Sequencers {
+		circuit := p2p.AuctionCircuit{
+			Host: s.host, Gateways: s.gateways, Target: idx, Route: r,
 		}
+		prepare.Go(func() { circuit.PrepareBids(ctx) })
+		offers = append(offers, consensus.Offer{Index: idx, Direct: &circuit})
 	}
 	prepare.Wait()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.node.Head() != auth.Head {
+		return errors.New("auction parent changed during route discovery")
+	}
 	defer s.l1Offer.Store(nil)
 	s.node.OnPublicAuction = func(a protocol.PublicAuction) { s.offerAuction(a, r) }
 	height := s.node.Head().H + 1
@@ -457,7 +474,7 @@ func (s *service) openRole(ctx context.Context, cfg MemberConfig, dir string, im
 	var err error
 	if cfg.Role == ObserverRole || cfg.Role == GatewayRole {
 		if cfg.Public {
-			s.pool, err = txpool.NewConfigured(s.node.InstalledView, 0, cfg.TxPool)
+			s.pool, err = txpool.NewConfigured(s.node.InstalledView, nil, cfg.TxPool)
 		}
 		return err
 	}
@@ -471,9 +488,21 @@ func (s *service) openRole(ctx context.Context, cfg MemberConfig, dir string, im
 		}
 		return nil
 	}
+	s.index = *cfg.OperatorIndex
 	s.prices = consensus.DefaultPoolBidPrices()
 	if cfg.Sequencer.Bid != nil {
 		s.prices = *cfg.Sequencer.Bid
+	}
+	s.updates = cfg.Sequencer.BidUpdatesGwei
+	if uint64(len(s.updates)) >= rolesigner.MaxProposalChecksPerMember {
+		return errors.New("too many bid updates")
+	}
+	var prior uint64
+	for _, amount := range s.updates {
+		if amount <= prior || s.prices.Mode != "fixed" || s.prices.MaxBidGwei != 0 && amount > s.prices.MaxBidGwei {
+			return errors.New("bid updates require increasing fixed amounts within the local maximum")
+		}
+		prior = amount
 	}
 	s.pool, err = txpool.NewConfigured(s.node.InstalledView, cfg.OperatorIndex, cfg.TxPool)
 	return err

@@ -13,6 +13,7 @@ import {
     SYSTEM_CALLER,
     L2_OPERATIONS_VAULT,
     L2_DEPOSIT_ESCROW,
+    L2_TREASURY,
     L2_REQUEST_HUB
 } from "../contracts/l2/system/SystemAddresses.sol";
 import {Unauthorized} from "../contracts/l2/system/SystemAccess.sol";
@@ -24,7 +25,7 @@ contract RequestHubTest is Test {
     function setUp() external {
         hub = new L2RequestHub(address(this), bytes32(uint256(1)), 0);
         for (uint64 i; i < hub.QUEUE_CAPACITY() / 2; ++i) {
-            hub.request(RequestKind.ClaimBid, 0, address(this), i + 1);
+            hub.restoreSequencer(i + 1);
         }
     }
 
@@ -32,10 +33,10 @@ contract RequestHubTest is Test {
         uint64 capacity = 128;
         assertEq(hub.QUEUE_CAPACITY(), capacity);
         for (uint64 i = hub.allocated(); i < capacity; ++i) {
-            assertEq(hub.request(RequestKind.ClaimBid, 0, address(this), i + 1), i + 1);
+            assertEq(hub.restoreSequencer(i + 1), i + 1);
         }
         vm.expectRevert(L2RequestHub.RequestQueueFull.selector);
-        hub.request(RequestKind.ClaimBid, 0, address(this), 1);
+        hub.restoreSequencer(1);
         assertEq(hub.allocated(), capacity);
         assertEq(hub.exported(), 0);
         vm.expectRevert(Unauthorized.selector);
@@ -46,10 +47,10 @@ contract RequestHubTest is Test {
         for (uint64 i; i < prefix.length; ++i) {
             Request memory r = abi.decode(prefix[i], (Request));
             assertEq(r.sequence, i + 1);
-            assertEq(r.gweiAmount, i + 1);
+            assertEq(r.entity, i + 1);
             assertEq(r.applicant, address(this));
         }
-        assertEq(hub.request(RequestKind.ClaimBid, 0, address(this), 1), capacity + 1);
+        assertEq(hub.restoreSequencer(1), capacity + 1);
     }
 }
 
@@ -69,9 +70,11 @@ contract DepositRefundTest is Test {
         deployCodeTo("L2DepositEscrow.sol:L2DepositEscrow", L2_DEPOSIT_ESCROW);
         L2DepositEscrow escrow = L2DepositEscrow(L2_DEPOSIT_ESCROW);
         L2RequestHub hub = L2RequestHub(L2_REQUEST_HUB);
-        uint64 sequence = hub.deposit{value: 30 gwei}(RequestKind.TopUp, 3, address(this));
+        hub.authorizeSequencerCreation(address(this));
+        uint64 sequence = hub.createSequencer{value: 30 gwei}(address(this), address(this), keccak256("first"), 30, 0);
         // A second deposit can fund a duplicate transfer if the status check regresses.
-        hub.deposit{value: 30 gwei}(RequestKind.TopUp, 3, makeAddr("second recipient"));
+        hub.authorizeSequencerCreation(address(this));
+        hub.createSequencer{value: 30 gwei}(makeAddr("second recipient"), address(this), keccak256("second"), 30, 0);
         vm.prank(SYSTEM_CALLER);
         escrow.resolve(sequence, address(this), address(this), 30, false);
 
@@ -108,6 +111,294 @@ contract FundedRequestTest is Test {
             "L2RequestHub.sol:L2RequestHub", abi.encode(address(this), bytes32(uint256(1)), uint256(0)), L2_REQUEST_HUB
         );
         deployCodeTo("L2DepositEscrow.sol:L2DepositEscrow", L2_DEPOSIT_ESCROW);
+        L2RequestHub.IdentityUpdate[] memory updates = new L2RequestHub.IdentityUpdate[](2);
+        updates[0] = L2RequestHub.IdentityUpdate(0, address(this), false, address(0), 0);
+        updates[1] = L2RequestHub.IdentityUpdate(1, address(this), false, address(0), 0);
+        vm.prank(SYSTEM_CALLER);
+        hub.syncSequencers(updates);
+    }
+
+    function testMemberRequestSlot() external {
+        address outsider = makeAddr("outsider");
+        vm.deal(outsider, 1 gwei);
+        vm.startPrank(outsider);
+        vm.expectRevert(L2RequestHub.UnauthorizedMember.selector);
+        hub.topUp{value: 1 gwei}(0);
+        vm.expectRevert(L2RequestHub.UnauthorizedMember.selector);
+        hub.topUpBid{value: 1 gwei}(0);
+        vm.expectRevert(L2RequestHub.UnauthorizedMember.selector);
+        hub.configurePayout(1, outsider);
+        vm.expectRevert(L2RequestHub.UnauthorizedMember.selector);
+        hub.request(RequestKind.WithdrawPrincipal, 1, outsider, 1);
+        vm.expectRevert(L2RequestHub.UnauthorizedMember.selector);
+        hub.nominateOwner(0, outsider);
+        vm.expectRevert(L2RequestHub.UnauthorizedMember.selector);
+        hub.setSequencerKey(0, keccak256("key"), outsider, 0);
+        vm.stopPrank();
+
+        assertEq(hub.topUp{value: 2 gwei}(0), 1);
+        vm.expectRevert(L2RequestHub.MemberRequestPending.selector);
+        hub.topUpBid{value: 3 gwei}(0);
+        vm.expectRevert(L2RequestHub.MemberRequestPending.selector);
+        hub.request(RequestKind.Exit, 0, address(0), 0);
+        vm.expectRevert(L2RequestHub.MemberRequestPending.selector);
+        hub.configurePayout(0, outsider);
+        assertEq(hub.topUpBid{value: 3 gwei}(1), 2);
+        assertEq(hub.forceRemoveSequencer(0), 3);
+        assertEq(escrow.escrowLiability(), 5 gwei);
+        vm.prank(SYSTEM_CALLER);
+        bytes[] memory items = hub.dequeue();
+        for (uint64 i; i < 2; ++i) {
+            Request memory r = abi.decode(items[i], (Request));
+            assertEq(r.entity, i);
+            assertEq(r.applicant, address(this));
+            assertEq(r.recipient, address(this));
+            assertEq(uint8(r.kind), i == 0 ? 0 : 16);
+            (address payer, address refund, uint64 amount, L2DepositEscrow.Status status) = escrow.deposits(i + 1);
+            assertEq(amount, 2 + i);
+            assertEq(payer, r.applicant);
+            assertEq(refund, r.recipient);
+            assertEq(uint8(status), 5);
+            vm.prank(SYSTEM_CALLER);
+            escrow.resolve(i + 1, payer, refund, amount, false);
+            (,,, status) = escrow.deposits(i + 1);
+            assertEq(uint8(status), 4);
+            vm.expectRevert(L2DepositEscrow.DepositNotRefundable.selector);
+            escrow.claimRefund(i + 1);
+            vm.prank(SYSTEM_CALLER);
+            vm.expectRevert(L2DepositEscrow.DepositNotPending.selector);
+            escrow.resolve(i + 1, payer, refund, amount, true);
+        }
+        assertEq(escrow.escrowLiability(), 0);
+        assertEq(hub.topUpBid{value: 2 gwei}(0), 4);
+    }
+
+    function testHubExportCursor() external {
+        // Reproduce an installed queue with 88 allocated and 88 exported.
+        vm.store(address(hub), bytes32(uint256(3)), bytes32((uint256(88) << 64) | 88));
+        for (uint64 i; i < 16; ++i) hub.restoreSequencer(0);
+        assertEq(hub.topUp{value: 2 gwei}(0), 105);
+        vm.prank(SYSTEM_CALLER);
+        hub.dequeue();
+        assertEq(hub.exported(), 104);
+        vm.expectRevert(L2RequestHub.MemberRequestPending.selector);
+        hub.request(RequestKind.WithdrawPrincipal, 0, address(this), 1);
+
+        uint256 parent = vm.snapshotState();
+        vm.prank(SYSTEM_CALLER);
+        hub.dequeue();
+        assertTrue(vm.revertToState(parent));
+        assertEq(hub.exported(), 104);
+        vm.expectRevert(L2RequestHub.MemberRequestPending.selector);
+        hub.request(RequestKind.Exit, 0, address(0), 0);
+
+        for (uint256 i; i < 2; ++i) {
+            if (i == 1) assertTrue(vm.revertToState(parent));
+            vm.startPrank(SYSTEM_CALLER);
+            hub.dequeue();
+            escrow.resolve(105, address(this), address(this), 2, i == 0);
+            vm.stopPrank();
+            (,, uint64 last) = hub.sequencers(0);
+            assertEq(last, 105);
+            assertEq(hub.exported(), last);
+            assertEq(hub.request(RequestKind.WithdrawPrincipal, 0, address(this), 1), 106);
+        }
+    }
+
+    function testHubCapacityAndUpgrade() external {
+        bytes memory current = address(hub).code;
+        vm.etch(address(hub), vm.getDeployedCode("HubInitial.sol:HubInitial"));
+        bytes32 original = hub.requestSchema();
+        for (uint64 i; i < 125; ++i) hub.restoreSequencer(0);
+        hub.authorizeSequencerCreation(address(this));
+        hub.createSequencer{value: 2 gwei}(address(this), address(this), keccak256("create"), 2, 0);
+        vm.deal(L2_TREASURY, 3 gwei);
+        vm.prank(L2_TREASURY);
+        hub.fundRewards{value: 3 gwei}();
+        assertEq(hub.topUpBid{value: 5 gwei}(0), 128);
+        hub.authorizeSequencerCreation(address(this));
+        vm.expectRevert(L2RequestHub.RequestQueueFull.selector);
+        hub.createSequencer{value: 2 gwei}(address(this), address(this), keccak256("overflow"), 2, 0);
+        assertTrue(hub.creationAuthorized(address(this)));
+        assertEq(escrow.escrowLiability(), 10 gwei);
+        assertEq(hub.allocated(), 128);
+
+        vm.etch(address(hub), current);
+        assertNotEq(hub.requestSchema(), original);
+        for (uint64 batch; batch < 8; ++batch) {
+            vm.expectRevert(L2RequestHub.MemberRequestPending.selector);
+            hub.request(RequestKind.Exit, 0, address(0), 0);
+            vm.prank(SYSTEM_CALLER);
+            bytes[] memory items = hub.dequeue();
+            assertEq(items.length, 16);
+            for (uint64 i; i < 16; ++i) {
+                Request memory r = abi.decode(items[i], (Request));
+                assertEq(r.sequence, 16 * batch + i + 1);
+                assertEq(r.schema, original);
+            }
+        }
+        assertEq(hub.exported(), 128);
+        assertEq(hub.request(RequestKind.Exit, 0, address(0), 0), 129);
+        vm.prank(SYSTEM_CALLER);
+        bytes[] memory next = hub.dequeue();
+        assertEq(abi.decode(next[0], (Request)).schema, hub.requestSchema());
+    }
+
+    function testNominationAdmission() external {
+        address nominee = makeAddr("nominee");
+        uint64 sequence = hub.nominateOwner(0, nominee);
+        vm.prank(nominee);
+        vm.expectRevert(L2RequestHub.UnauthorizedMember.selector);
+        hub.acceptOwner(0, sequence);
+        vm.prank(SYSTEM_CALLER);
+        hub.dequeue();
+        L2RequestHub.IdentityUpdate[] memory updates = new L2RequestHub.IdentityUpdate[](1);
+        updates[0] = L2RequestHub.IdentityUpdate(0, address(this), false, nominee, sequence);
+        vm.prank(SYSTEM_CALLER);
+        hub.syncSequencers(updates);
+        vm.expectRevert(L2RequestHub.UnauthorizedMember.selector);
+        hub.acceptOwner(0, sequence);
+        vm.startPrank(nominee);
+        vm.expectRevert(L2RequestHub.UnauthorizedMember.selector);
+        hub.acceptOwner(0, sequence + 1);
+        assertEq(hub.acceptOwner(0, sequence), 2);
+        vm.stopPrank();
+        vm.expectRevert(L2RequestHub.MemberRequestPending.selector);
+        hub.nominateOwner(0, address(0));
+        vm.prank(SYSTEM_CALLER);
+        hub.dequeue();
+        updates[0] = L2RequestHub.IdentityUpdate(0, nominee, true, address(0), 0);
+        vm.prank(SYSTEM_CALLER);
+        hub.syncSequencers(updates);
+        vm.expectRevert(L2RequestHub.UnauthorizedMember.selector);
+        hub.request(RequestKind.WithdrawPrincipal, 0, address(this), 1);
+        vm.startPrank(nominee);
+        vm.expectRevert(L2RequestHub.UnauthorizedMember.selector);
+        hub.nominateOwner(0, address(this));
+        vm.expectRevert(L2RequestHub.UnauthorizedMember.selector);
+        hub.request(RequestKind.Exit, 0, address(0), 0);
+        assertEq(hub.request(RequestKind.WithdrawBidBalance, 0, address(this), 1), 3);
+        vm.stopPrank();
+    }
+
+    function testRemovalWithQueuedTail() external {
+        for (uint64 i; i < 15; ++i) hub.restoreSequencer(0);
+        assertEq(hub.forceRemoveSequencer(0), 16);
+        assertEq(hub.topUpBid{value: 2 gwei}(0), 17);
+        vm.startPrank(SYSTEM_CALLER);
+        bytes[] memory batch = hub.dequeue();
+        assertEq(batch.length, 16);
+        Request memory removal = abi.decode(batch[15], (Request));
+        assertEq(uint8(removal.kind), 18);
+        assertEq(removal.applicant, address(this));
+        assertEq(removal.recipient, address(0));
+        assertEq(removal.gweiAmount, 0);
+        L2RequestHub.IdentityUpdate[] memory updates = new L2RequestHub.IdentityUpdate[](1);
+        updates[0] = L2RequestHub.IdentityUpdate(0, address(this), true, address(0), 0);
+        hub.syncSequencers(updates);
+        vm.stopPrank();
+        (,, uint64 last) = hub.sequencers(0);
+        assertEq(last, 17);
+        vm.expectRevert(L2RequestHub.MemberRequestPending.selector);
+        hub.request(RequestKind.WithdrawPrincipal, 0, address(this), 1);
+        updates[0] = L2RequestHub.IdentityUpdate(0, address(0), false, address(0), 0);
+        vm.startPrank(SYSTEM_CALLER);
+        hub.syncSequencers(updates);
+        batch = hub.dequeue();
+        vm.stopPrank();
+        assertEq(batch.length, 1);
+        Request memory tail = abi.decode(batch[0], (Request));
+        assertEq(tail.sequence, 17);
+        assertEq(tail.applicant, address(this));
+        assertEq(tail.recipient, address(this));
+        assertEq(hub.exported(), 17);
+        vm.expectRevert(L2RequestHub.UnauthorizedMember.selector);
+        hub.request(RequestKind.WithdrawBidBalance, 0, address(this), 1);
+    }
+
+    function testRejectRetiredAndMalformedCalls() external {
+        bytes[] memory bad = new bytes[](10);
+        bad[0] = abi.encodeWithSelector(bytes4(0x931bc15d), uint8(0), uint64(0), address(this));
+        bad[1] = abi.encodeWithSignature("topUp(uint64,address)", uint64(0), address(this));
+        bad[2] = abi.encodeWithSignature("topUpBid(uint64,address)", uint64(0), address(this));
+        bad[3] = abi.encodeWithSignature("fundRewards(address)", address(this));
+        bad[4] = abi.encodePacked(hub.topUp.selector);
+        bad[5] = abi.encodePacked(abi.encodeCall(hub.topUp, (0)), hex"00");
+        bad[6] = abi.encodePacked(abi.encodeCall(hub.topUpBid, (1)), hex"00");
+        bad[7] = abi.encodePacked(abi.encodeCall(hub.fundRewards, ()), hex"00");
+        bad[8] = abi.encodePacked(abi.encodeCall(hub.forceRemoveSequencer, (0)), hex"00");
+        bad[9] = abi.encodePacked(
+            abi.encodeCall(hub.request, (RequestKind.WithdrawPrincipal, 0, address(this), 1)), hex"00"
+        );
+        vm.deal(L2_TREASURY, 1 gwei);
+        for (uint256 i; i < bad.length; ++i) {
+            if (i == 7) vm.prank(L2_TREASURY);
+            (bool ok,) = address(hub).call{value: i < 8 ? 1 gwei : 0}(bad[i]);
+            assertFalse(ok);
+        }
+        for (uint8 k; k <= 19; k++) {
+            if (k == 2 || k == 5 || k == 17) continue;
+            (bool ok,) =
+                address(hub).call(abi.encodeWithSelector(hub.request.selector, k, uint64(0), address(this), uint64(1)));
+            assertFalse(ok);
+        }
+        address nonAdmin = makeAddr("member");
+        vm.prank(nonAdmin);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, nonAdmin));
+        hub.forceRemoveSequencer(0);
+        assertEq(hub.allocated(), 0);
+        assertEq(escrow.escrowLiability(), 0);
+    }
+
+    function testHubIdentitySync() external {
+        L2RequestHub.IdentityUpdate[] memory updates = new L2RequestHub.IdentityUpdate[](2);
+        updates[0] = L2RequestHub.IdentityUpdate(64, address(this), false, address(0), 0);
+        vm.expectRevert(Unauthorized.selector);
+        hub.syncSequencers(updates);
+        vm.startPrank(SYSTEM_CALLER);
+        vm.expectRevert(L2RequestHub.InvalidIdentityUpdate.selector);
+        hub.syncSequencers(new L2RequestHub.IdentityUpdate[](0));
+        vm.expectRevert(L2RequestHub.InvalidIdentityUpdate.selector);
+        hub.syncSequencers(new L2RequestHub.IdentityUpdate[](49));
+        for (uint64 i; i < 6; ++i) {
+            updates[1] = L2RequestHub.IdentityUpdate(
+                i < 2 ? 64 - i : 65,
+                i >= 4 ? address(0) : address(this),
+                i >= 3,
+                i == 2 || i == 4 ? address(0) : address(this),
+                i == 4 ? 0 : 1
+            );
+            vm.expectRevert(L2RequestHub.InvalidIdentityUpdate.selector);
+            hub.syncSequencers(updates);
+        }
+        (address owner,,) = hub.sequencers(64);
+        assertEq(owner, address(0));
+        updates[1] = L2RequestHub.IdentityUpdate(type(uint64).max, address(this), false, address(0), 0);
+        bytes memory good = abi.encodeCall(hub.syncSequencers, (updates));
+        (bool ok,) = address(hub).call(bytes.concat(good, hex"00"));
+        assertFalse(ok);
+        good[68] = 0x01;
+        (ok,) = address(hub).call(good);
+        assertFalse(ok);
+        hub.syncSequencers(updates);
+        vm.stopPrank();
+        assertEq(hub.topUp{value: 1 gwei}(64), 1);
+        assertEq(hub.request(RequestKind.WithdrawPrincipal, type(uint64).max, address(this), 1), 2);
+    }
+
+    function testRewardFundingCannotBeRejectedOrClaimed() external {
+        vm.deal(L2_TREASURY, 3 gwei);
+        vm.prank(L2_TREASURY);
+        uint64 seq = hub.fundRewards{value: 3 gwei}();
+        vm.startPrank(SYSTEM_CALLER);
+        vm.expectRevert(L2DepositEscrow.InvalidRewardFunding.selector);
+        escrow.resolve(seq, L2_TREASURY, address(0), 3, false);
+        assertEq(escrow.escrowLiability(), 3 gwei);
+        escrow.resolve(seq, L2_TREASURY, address(0), 3, true);
+        vm.stopPrank();
+        assertEq(escrow.escrowLiability(), 0);
+        vm.expectRevert(L2DepositEscrow.DepositNotRefundable.selector);
+        escrow.claimRefund(seq);
     }
 
     function testOnlyHubMayLockFunds() external {
@@ -115,25 +406,25 @@ contract FundedRequestTest is Test {
         escrow.lockDeposit{value: 1 gwei}(1, address(this), address(this), 1);
         vm.expectRevert(L2DepositEscrow.UnauthorizedHub.selector);
         escrow.lockKeyRevealTip(1, address(this), address(this), 0);
+        vm.expectRevert(L2DepositEscrow.UnauthorizedHub.selector);
+        escrow.lockMemberDeposit{value: 1 gwei}(1, address(this), 1);
+        vm.expectRevert(L2DepositEscrow.UnauthorizedHub.selector);
+        escrow.lockRewardFunding{value: 1 gwei}(1, L2_TREASURY, 1);
         assertEq(hub.allocated(), 0);
         assertEq(escrow.escrowLiability(), 0);
     }
 
     function testInvalidDepositTerms() external {
-        vm.expectRevert(L2RequestHub.InvalidDepositKind.selector);
-        hub.deposit{value: 1 gwei}(RequestKind.CreateSequencer, 1, address(this));
-        vm.expectRevert(L2RequestHub.InvalidDepositEntity.selector);
-        hub.deposit{value: 1 gwei}(RequestKind.TopUp, 0, address(this));
-        vm.expectRevert(L2RequestHub.InvalidDepositEntity.selector);
-        hub.deposit{value: 1 gwei}(RequestKind.FundRewards, 1, address(this));
-        vm.expectRevert(L2RequestHub.ZeroRefundAddress.selector);
-        hub.deposit{value: 1 gwei}(RequestKind.TopUp, 1, address(0));
+        vm.expectRevert(L2RequestHub.UnauthorizedTreasury.selector);
+        hub.fundRewards{value: 1 gwei}();
+        vm.expectRevert(L2RequestHub.UnauthorizedMember.selector);
+        hub.topUp{value: 1 gwei}(2);
         vm.expectRevert(L2RequestHub.ZeroDepositAmount.selector);
-        hub.deposit(RequestKind.TopUp, 1, address(this));
+        hub.topUp(1);
         uint256 excessGwei = uint256(type(uint64).max) + 1;
         vm.deal(address(this), excessGwei * 1 gwei);
         vm.expectRevert(abi.encodeWithSelector(SafeCast.SafeCastOverflowedUintDowncast.selector, uint8(64), excessGwei));
-        hub.deposit{value: excessGwei * 1 gwei}(RequestKind.TopUp, 1, address(this));
+        hub.topUp{value: excessGwei * 1 gwei}(1);
         assertEq(hub.allocated(), 0);
         assertEq(escrow.escrowLiability(), 0);
     }
@@ -181,7 +472,7 @@ contract FundedRequestTest is Test {
 
         uint256 payerBalance = address(this).balance;
         vm.expectRevert(L2DepositEscrow.DepositAlreadyRecorded.selector);
-        hub.deposit{value: 2 gwei}(RequestKind.TopUp, 1, refund);
+        hub.topUp{value: 2 gwei}(1);
         assertEq(hub.allocated(), 0);
         assertEq(hub.exported(), 0);
         assertEq(address(this).balance, payerBalance);
@@ -207,7 +498,7 @@ contract FundedRequestTest is Test {
                     else vm.expectPartialRevert(L2RequestHub.InvalidCreationFeePayment.selector);
                 }
                 if (k == 0) {
-                    hub.deposit{value: amount}(RequestKind.TopUp, 1, address(this));
+                    hub.topUp{value: amount}(1);
                 } else {
                     hub.createSequencer{value: amount}(address(this), address(this), keccak256("key commitment"), 1, 0);
                 }
@@ -219,7 +510,8 @@ contract FundedRequestTest is Test {
 
     function testResolveBindsTermsAndCaller() external {
         address refund = makeAddr("refund");
-        uint64 seq = hub.deposit{value: 1 gwei}(RequestKind.TopUp, 1, refund);
+        hub.authorizeSequencerCreation(address(this));
+        uint64 seq = hub.createSequencer{value: 1 gwei}(refund, address(this), keccak256("key"), 1, 0);
         vm.expectRevert(Unauthorized.selector);
         escrow.resolve(seq, address(this), refund, 1, false);
         vm.startPrank(SYSTEM_CALLER);
@@ -253,8 +545,10 @@ contract FundedRequestTest is Test {
     }
 
     function testRefundCallbackPreservesOtherClaim() external {
-        uint64 first = hub.deposit{value: 2 gwei}(RequestKind.TopUp, 1, address(this));
-        uint64 second = hub.deposit{value: 3 gwei}(RequestKind.TopUp, 1, address(this));
+        hub.authorizeSequencerCreation(address(this));
+        uint64 first = hub.createSequencer{value: 2 gwei}(address(this), address(this), keccak256("key1"), 2, 0);
+        hub.authorizeSequencerCreation(address(this));
+        uint64 second = hub.createSequencer{value: 3 gwei}(address(this), address(this), keccak256("key2"), 3, 0);
         vm.startPrank(SYSTEM_CALLER);
         escrow.resolve(first, address(this), address(this), 2, false);
         escrow.resolve(second, address(this), address(this), 3, false);
@@ -272,7 +566,8 @@ contract FundedRequestTest is Test {
     }
 
     function testTreasuryPaymentErrors() external {
-        L2Treasury treasury = new L2Treasury(address(this));
+        deployCodeTo("L2Treasury.sol:L2Treasury", abi.encode(address(this)), L2_TREASURY);
+        L2Treasury treasury = L2Treasury(payable(L2_TREASURY));
         address payable recipient = payable(makeAddr("recipient"));
         vm.deal(address(treasury), 1 gwei);
 
@@ -303,7 +598,8 @@ contract FundedRequestTest is Test {
     }
 
     function testTreasurySpending() external {
-        L2Treasury treasury = new L2Treasury(address(this));
+        deployCodeTo("L2Treasury.sol:L2Treasury", abi.encode(address(this)), L2_TREASURY);
+        L2Treasury treasury = L2Treasury(payable(L2_TREASURY));
         address payable recipient = payable(makeAddr("recipient"));
         vm.deal(address(treasury), 2 gwei);
         vm.startPrank(recipient);
@@ -320,7 +616,7 @@ contract FundedRequestTest is Test {
         assertEq(address(escrow).balance, 1 gwei);
         (address payer, address refund, uint64 amount, L2DepositEscrow.Status status) = escrow.deposits(1);
         assertEq(payer, address(treasury));
-        assertEq(refund, address(treasury));
+        assertEq(refund, address(0));
         assertEq(amount, 1);
         assertEq(uint8(status), uint8(L2DepositEscrow.Status.Pending));
         vm.prank(SYSTEM_CALLER);
@@ -357,6 +653,11 @@ contract KeyRevealFeeTest is Test {
         vm.deal(applicant, 10 ether);
         vm.deal(sponsor, 1 ether);
         setDAFee(DA_FEE);
+        L2RequestHub.IdentityUpdate[] memory updates = new L2RequestHub.IdentityUpdate[](2);
+        updates[0] = L2RequestHub.IdentityUpdate(0, address(this), false, address(0), 0);
+        updates[1] = L2RequestHub.IdentityUpdate(1, applicant, false, address(0), 0);
+        vm.prank(SYSTEM_CALLER);
+        HUB.syncSequencers(updates);
     }
 
     function setDAFee(uint256 fee) private {
@@ -447,7 +748,7 @@ contract KeyRevealFeeTest is Test {
     function testQueueCapacityDoesNotConsumeCreationAuthorization() external {
         uint64 capacity = HUB.QUEUE_CAPACITY();
         for (uint64 i; i < capacity; ++i) {
-            HUB.request(RequestKind.ClaimBid, 0, address(this), 1);
+            HUB.restoreSequencer(1);
         }
         HUB.authorizeSequencerCreation(applicant);
         vm.expectRevert(L2RequestHub.RequestQueueFull.selector);
@@ -455,7 +756,7 @@ contract KeyRevealFeeTest is Test {
         HUB.createSequencer{value: 1 gwei + DA_FEE}(applicant, beneficiary, KEY_ID, 1, 0);
         vm.expectRevert(L2RequestHub.RequestQueueFull.selector);
         vm.prank(applicant);
-        HUB.deposit{value: 1 gwei}(RequestKind.TopUp, 1, applicant);
+        HUB.topUp{value: 1 gwei}(1);
         assertTrue(HUB.creationAuthorized(applicant));
         assertEq(HUB.allocated(), capacity);
         assertEq(L2_OPERATIONS_VAULT.balance, 0);
@@ -541,7 +842,7 @@ contract KeyRevealFeeTest is Test {
         HUB.authorizeSequencerCreation(applicant);
         vm.startPrank(applicant);
         uint64 sequence = HUB.createSequencer{value: bondWei + initialFee}(beneficiary, beneficiary, KEY_ID, bond, tip);
-        uint64 topUpSequence = HUB.deposit{value: topUpWei}(RequestKind.TopUp, 1, beneficiary);
+        uint64 topUpSequence = HUB.topUp{value: topUpWei}(1);
         vm.stopPrank();
         assertEscrowBalances(bondWei + tip + topUpWei, surplus);
         assertEq(L2_OPERATIONS_VAULT.balance, DA_FEE);
@@ -572,16 +873,18 @@ contract KeyRevealFeeTest is Test {
         assertEq(uint8(status), uint8(acceptBond ? L2DepositEscrow.Status.Accepted : L2DepositEscrow.Status.Refundable));
 
         vm.prank(SYSTEM_CALLER);
-        ESCROW.resolve(topUpSequence, applicant, beneficiary, topUp, acceptTopUp);
-        uint256 heldTopUp = acceptTopUp ? 0 : topUpWei;
-        if (acceptTopUp) vm.deal(L2_DEPOSIT_ESCROW, L2_DEPOSIT_ESCROW.balance - topUpWei);
-        assertEscrowBalances(heldBond + heldFee + heldTopUp, surplus);
+        ESCROW.resolve(topUpSequence, applicant, applicant, topUp, acceptTopUp);
+        vm.deal(L2_DEPOSIT_ESCROW, L2_DEPOSIT_ESCROW.balance - topUpWei);
+        (,,, status) = ESCROW.deposits(topUpSequence);
+        assertEq(uint8(status), uint8(acceptTopUp ? L2DepositEscrow.Status.Accepted : L2DepositEscrow.Status.Refunded));
+        assertEscrowBalances(heldBond + heldFee, surplus);
 
         uint256 before = beneficiary.balance;
         if (!settleFee) ESCROW.claimKeyRevealFeeRefund(sequence);
-        if (!acceptTopUp) ESCROW.claimRefund(topUpSequence);
+        vm.expectRevert(L2DepositEscrow.DepositNotRefundable.selector);
+        ESCROW.claimRefund(topUpSequence);
         if (!acceptBond) ESCROW.claimRefund(sequence);
-        assertEq(beneficiary.balance, before + heldBond + heldFee + heldTopUp);
+        assertEq(beneficiary.balance, before + heldBond + heldFee);
         assertEscrowBalances(0, surplus);
     }
 
@@ -656,7 +959,7 @@ contract KeyRevealFeeTest is Test {
     function testContractPayersCanChooseIndependentRefundAddress() external {
         refundRejected = true;
         uint256 payment = DA_FEE + TIP;
-        uint64 rotation = HUB.setSequencerKey{value: payment}(1, KEY_ID, sponsor, TIP);
+        uint64 rotation = HUB.setSequencerKey{value: payment}(0, KEY_ID, sponsor, TIP);
         uint64 appointment = HUB.appointValidator{value: payment}(beneficiary, KEY_ID, sponsor, TIP);
         assertFee(rotation, address(this), sponsor, TIP, L2DepositEscrow.FeeStatus.PendingAdmission);
         assertFee(appointment, address(this), sponsor, TIP, L2DepositEscrow.FeeStatus.PendingAdmission);
@@ -681,7 +984,7 @@ contract KeyRevealFeeTest is Test {
         vm.prank(sponsor);
         ESCROW.increaseKeyRevealTip{value: 2}(sequence);
         uint256 gross = TIP + 2;
-        HUB.deposit{value: 1 gwei}(RequestKind.TopUp, 1, address(this));
+        HUB.topUp{value: 1 gwei}(0);
         uint256 liability = gross + 1 gwei;
 
         vm.expectRevert(Unauthorized.selector);

@@ -9,6 +9,8 @@ use tree_hash_derive::TreeHash;
 
 type Root = [u8; 32];
 const NOTICE_LEAD_SECONDS: u64 = 1;
+const BID_SIGNING: u8 = 2;
+const BLOCK_SIGNING: u8 = 4;
 pub const INVALID_CANDIDATE_SSZ: u8 = 1;
 pub const INVALID_EXECUTION_HASH: u8 = 2;
 pub const INVALID_KEY_REVEAL: u8 = 3;
@@ -534,7 +536,7 @@ impl ReplayInputs {
         let key = o.validator_key_id;
         let bid = &self.winner.bid;
         add(
-            2,
+            BID_SIGNING,
             b"METIS_BID_SIGN",
             bid.sequencer_index,
             bid.sequencer_key_id,
@@ -543,7 +545,7 @@ impl ReplayInputs {
         );
         let header = self.header.tree_hash_root().0;
         add(
-            4,
+            BLOCK_SIGNING,
             b"METIS_BLOCK_SIGN",
             0,
             key,
@@ -673,11 +675,13 @@ impl ReplayInputs {
             signatures.len() == statements.len() && signer_keys.len() == 2,
             "incomplete raw signatures"
         );
-        for (i, (statement, signature)) in statements.iter().zip(signatures).enumerate() {
-            let (record, signer) = if i == 0 {
-                (key, &signer_keys[0])
-            } else {
-                (validator, &signer_keys[1])
+        for (statement, signature) in statements.iter().zip(signatures) {
+            let (record, signer) = match statement.purpose {
+                BID_SIGNING if statement.entity == self.winner.bid.sequencer_index => {
+                    (key, &signer_keys[0])
+                }
+                BLOCK_SIGNING if statement.entity == 0 => (validator, &signer_keys[1]),
+                _ => anyhow::bail!("invalid signer purpose or identity"),
             };
             ensure!(
                 record.algorithm == signer.algorithm

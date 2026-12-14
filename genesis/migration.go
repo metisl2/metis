@@ -3,8 +3,7 @@ package genesis
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/binary"
+
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -28,8 +27,6 @@ import (
 	"github.com/ethereum/go-ethereum/triedb"
 	"github.com/holiman/uint256"
 
-	"github.com/metisl2/metis/protocol"
-	"github.com/metisl2/metis/state"
 	"github.com/metisl2/metis/statefile"
 )
 
@@ -40,7 +37,7 @@ var wrappedMetis = common.HexToAddress("0xDeadDeAddeAddEAddeadDEaDDEAdDeaDDeAD00
 
 // FinalMigrationManifest binds the audited inputs to this network's separately approved dual Genesis.
 type FinalMigrationManifest struct {
-	HistoricalQualificationRefs                                            map[uint64]string     `json:",omitempty"`
+	HistoricalExitRefs                                                     map[uint64]string     `json:",omitempty"`
 	WrappedSupplyAudit                                                     *WrappedSupplyAudit   `json:",omitempty"`
 	AssetApprovals                                                         []LegacyAssetApproval `json:",omitempty"`
 	SourceFreezeRef, BridgeClosureAcceptanceRef, ChainIDRiskDispositionRef string
@@ -50,10 +47,8 @@ type FinalMigrationManifest struct {
 	WrappedHolders                   []WrappedHolder
 	L2ETHHolders                     []common.Address
 
-	Principals []MigrationPrincipal `json:",omitempty"`
-
-	Claims          []MigrationClaim `json:",omitempty"`
-	PreservedTokens []common.Address `json:",omitempty"`
+	Principals      []MigrationPrincipal `json:",omitempty"`
+	PreservedTokens []common.Address     `json:",omitempty"`
 	ToolVersion     string
 
 	SourceGenesis, SourceBlockHash, LegacySourceRoot, L2StateFinalRoot                    common.Hash
@@ -173,39 +168,6 @@ type MigrationPrincipal struct {
 	Applicant, Recipient         common.Address
 }
 
-// MigrationClaim retains the earning beneficiary and, for sequencer rewards, its stable index.
-type MigrationClaim struct {
-	Kind           state.Kind
-	SequencerIndex uint64
-	Beneficiary    common.Address
-	AmountGwei     uint64
-}
-
-func (c MigrationClaim) put(tree *state.Tree, network common.Hash) (Record, error) {
-	key := state.RewardKey{Kind: c.Kind, Index: c.SequencerIndex, Beneficiary: state.Address(c.Beneficiary)}
-	if c.AmountGwei == 0 || c.Beneficiary == (common.Address{}) {
-		return Record{}, errors.New("invalid migrated claim")
-	}
-	if _, exists, err := tree.Get(key); err != nil || exists {
-		return Record{}, errors.New("invalid or duplicate historical claim identity")
-	}
-	value := state.Reward{Total: *uint256.NewInt(c.AmountGwei)}
-	if err := tree.Put(key, value); err != nil {
-		return Record{}, err
-	}
-	encoded, err := codec.MarshalSSZ(&value)
-	if err != nil {
-		return Record{}, err
-	}
-	var identity []byte
-	if c.Kind == state.SequencerRewardClaimable {
-		identity = binary.LittleEndian.AppendUint64(nil, c.SequencerIndex)
-	}
-	identity = append(identity, c.Beneficiary[:]...)
-	path, err := key.Path(protocol.NetworkInstanceID(network))
-	return Record{Namespace: uint16(c.Kind), Key: identity, Value: encoded, ValueRoot: sha256.Sum256(encoded), Path: common.Hash(path)}, err
-}
-
 type migrationAccount struct {
 	Nonce                 uint64
 	Balance               uint256.Int
@@ -292,20 +254,48 @@ type fundingAllocation struct {
 	AmountGwei uint64
 }
 
+type allocationJSON struct {
+	Class       string
+	Entity      *uint64        `json:",omitempty"`
+	Beneficiary common.Address `json:",omitzero"`
+	PrincipalID common.Hash    `json:",omitzero"`
+	AmountGwei  uint64
+}
+
+func (a fundingAllocation) MarshalJSON() ([]byte, error) {
+	row := allocationJSON{a.Class, &a.Entity, a.Beneficiary, a.PrincipalID, a.AmountGwei}
+	if a.Class == "reward-pool" {
+		row.Entity = nil
+	}
+	return json.Marshal(row)
+}
+func (a *fundingAllocation) UnmarshalJSON(data []byte) error {
+	var row allocationJSON
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&row); err != nil {
+		return err
+	}
+	if (row.Class == "reward-pool") != (row.Entity == nil) {
+		return errors.New("invalid funding entity")
+	}
+	*a = fundingAllocation{Class: row.Class, Beneficiary: row.Beneficiary, PrincipalID: row.PrincipalID, AmountGwei: row.AmountGwei}
+	if row.Entity != nil {
+		a.Entity = *row.Entity
+	}
+	return nil
+}
+
 func (m Manifest) fundingLiabilities() map[fundingDestination]uint64 {
 	liabilities := map[fundingDestination]uint64{{Class: "reward-pool"}: m.RewardPoolGwei}
 	for j, member := range m.Sequencers {
-		liabilities[fundingDestination{Class: "bond", Entity: uint64(j + 1), Beneficiary: member.Owner}] = member.BondGwei
+		if member.BidBalanceGwei > 0 {
+			liabilities[fundingDestination{Class: "bid-balance", Entity: uint64(j), Beneficiary: member.Owner}] = member.BidBalanceGwei
+		}
+		liabilities[fundingDestination{Class: "bond", Entity: uint64(j), Beneficiary: member.Owner}] = member.BondGwei
 	}
 	for _, p := range m.Migration.Principals {
 		liabilities[fundingDestination{Class: "unpaid-principal", Entity: p.Entity, Beneficiary: p.Recipient, PrincipalID: p.ID}] = p.AmountGwei
-	}
-	for _, c := range m.Migration.Claims {
-		class := "validator-bid"
-		if c.Kind == state.SequencerRewardClaimable {
-			class = "sequencer-reward"
-		}
-		liabilities[fundingDestination{Class: class, Entity: c.SequencerIndex, Beneficiary: c.Beneficiary}] = c.AmountGwei
 	}
 	return liabilities
 }
@@ -660,9 +650,6 @@ func (v migrationInventories) checkSupply(m Manifest, total, funded *big.Int) er
 	for _, p := range ref.Principals {
 		custody.Add(custody, wei(p.AmountGwei))
 	}
-	for _, c := range ref.Claims {
-		custody.Add(custody, wei(c.AmountGwei))
-	}
 	for _, token := range ref.PreservedTokens {
 		k := crypto.Keccak256Hash(token[:])
 		a, exists := v.source[k]
@@ -673,6 +660,7 @@ func (v migrationInventories) checkSupply(m Manifest, total, funded *big.Int) er
 
 	for _, member := range m.Sequencers {
 		custody.Add(custody, wei(member.BondGwei))
+		custody.Add(custody, wei(member.BidBalanceGwei))
 	}
 	if custody.Cmp(funded) != 0 || total.Add(total, custody).Cmp(wei(m.SupplyGwei)) != 0 {
 		return errors.New("migration funding or native supply differs")

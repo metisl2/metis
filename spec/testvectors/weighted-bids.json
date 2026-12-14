@@ -1,0 +1,4165 @@
+[
+  {
+    "Name": "weighted",
+    "ParentBlockID": "0x0707070707070707070707070707070707070707070707070707070707070707",
+    "Height": 17,
+    "MinBond": 1000,
+    "MaxBid": 200,
+    "MaxBondGwei": 10000,
+    "MaxBondBoostBPS": 2000,
+    "Bids": [
+      {
+        "Index": 0,
+        "Active": 1000,
+        "BidBalance": 200,
+        "Amount": 100,
+        "Valid": true,
+        "Score": "9000000000",
+        "TieHash": "0x934d5344a23a33d3bc6d990050e70217f1d8643e130d669eec73147f0f3f3268"
+      },
+      {
+        "Index": 2,
+        "Active": 3000,
+        "BidBalance": 200,
+        "Amount": 98,
+        "Valid": true,
+        "Score": "9212000000",
+        "TieHash": "0x457d165261a28bf820eeeeb332952b758ba8a42725a8edfdb30196dc41a1f932"
+      },
+      {
+        "Index": 17,
+        "Active": 5000,
+        "BidBalance": 200,
+        "Amount": 95,
+        "Valid": true,
+        "Score": "9310000000",
+        "TieHash": "0x5a1ddf59eefc463c17ddfa51ead40828fb21d091442f1b819da1c22afad34f15"
+      },
+      {
+        "Index": 64,
+        "Active": 10000,
+        "BidBalance": 200,
+        "Amount": 90,
+        "Valid": true,
+        "Score": "9720000000",
+        "TieHash": "0xe2a16f3db891c0f39390602baf72a503e9b1ccef80afbb2d1042336c513d302f"
+      }
+    ],
+    "Found": true,
+    "Winner": 64,
+    "Paid": 90,
+    "Comparisons": 3,
+    "ScoreCount": 1,
+    "AmountCount": 1
+  },
+  {
+    "Name": "capped",
+    "ParentBlockID": "0x0707070707070707070707070707070707070707070707070707070707070707",
+    "Height": 17,
+    "MinBond": 1000,
+    "MaxBid": 200,
+    "MaxBondGwei": 10000,
+    "MaxBondBoostBPS": 2000,
+    "Bids": [
+      {
+        "Index": 0,
+        "Active": 1000,
+        "BidBalance": 200,
+        "Amount": 100,
+        "Valid": true,
+        "Score": "9000000000",
+        "TieHash": "0x934d5344a23a33d3bc6d990050e70217f1d8643e130d669eec73147f0f3f3268"
+      },
+      {
+        "Index": 2,
+        "Active": 3000,
+        "BidBalance": 200,
+        "Amount": 98,
+        "Valid": true,
+        "Score": "9212000000",
+        "TieHash": "0x457d165261a28bf820eeeeb332952b758ba8a42725a8edfdb30196dc41a1f932"
+      },
+      {
+        "Index": 17,
+        "Active": 5000,
+        "BidBalance": 200,
+        "Amount": 95,
+        "Valid": true,
+        "Score": "9310000000",
+        "TieHash": "0x5a1ddf59eefc463c17ddfa51ead40828fb21d091442f1b819da1c22afad34f15"
+      },
+      {
+        "Index": 64,
+        "Active": 28000,
+        "BidBalance": 200,
+        "Amount": 90,
+        "Valid": true,
+        "Score": "9720000000",
+        "TieHash": "0xe2a16f3db891c0f39390602baf72a503e9b1ccef80afbb2d1042336c513d302f"
+      }
+    ],
+    "Found": true,
+    "Winner": 64,
+    "Paid": 90,
+    "Comparisons": 3,
+    "ScoreCount": 1,
+    "AmountCount": 1
+  },
+  {
+    "Name": "larger cap",
+    "ParentBlockID": "0x0707070707070707070707070707070707070707070707070707070707070707",
+    "Height": 17,
+    "MinBond": 1000,
+    "MaxBid": 200,
+    "MaxBondGwei": 20000,
+    "MaxBondBoostBPS": 2000,
+    "Bids": [
+      {
+        "Index": 0,
+        "Active": 1000,
+        "BidBalance": 200,
+        "Amount": 100,
+        "Valid": true,
+        "Score": "19000000000",
+        "TieHash": "0x934d5344a23a33d3bc6d990050e70217f1d8643e130d669eec73147f0f3f3268"
+      },
+      {
+        "Index": 2,
+        "Active": 3000,
+        "BidBalance": 200,
+        "Amount": 98,
+        "Valid": true,
+        "Score": "19012000000",
+        "TieHash": "0x457d165261a28bf820eeeeb332952b758ba8a42725a8edfdb30196dc41a1f932"
+      },
+      {
+        "Index": 17,
+        "Active": 5000,
+        "BidBalance": 200,
+        "Amount": 95,
+        "Valid": true,
+        "Score": "18810000000",
+        "TieHash": "0x5a1ddf59eefc463c17ddfa51ead40828fb21d091442f1b819da1c22afad34f15"
+      },
+      {
+        "Index": 64,
+        "Active": 10000,
+        "BidBalance": 200,
+        "Amount": 90,
+        "Valid": true,
+        "Score": "18720000000",
+        "TieHash": "0xe2a16f3db891c0f39390602baf72a503e9b1ccef80afbb2d1042336c513d302f"
+      }
+    ],
+    "Found": true,
+    "Winner": 2,
+    "Paid": 98,
+    "Comparisons": 3,
+    "ScoreCount": 1,
+    "AmountCount": 1
+  },
+  {
+    "Name": "disabled boost",
+    "ParentBlockID": "0x0707070707070707070707070707070707070707070707070707070707070707",
+    "Height": 17,
+    "MinBond": 1000,
+    "MaxBid": 200,
+    "MaxBondGwei": 10000,
+    "MaxBondBoostBPS": 0,
+    "Bids": [
+      {
+        "Index": 0,
+        "Active": 1000,
+        "BidBalance": 200,
+        "Amount": 100,
+        "Valid": true,
+        "Score": "9000000000",
+        "TieHash": "0x934d5344a23a33d3bc6d990050e70217f1d8643e130d669eec73147f0f3f3268"
+      },
+      {
+        "Index": 2,
+        "Active": 3000,
+        "BidBalance": 200,
+        "Amount": 98,
+        "Valid": true,
+        "Score": "8820000000",
+        "TieHash": "0x457d165261a28bf820eeeeb332952b758ba8a42725a8edfdb30196dc41a1f932"
+      },
+      {
+        "Index": 17,
+        "Active": 5000,
+        "BidBalance": 200,
+        "Amount": 95,
+        "Valid": true,
+        "Score": "8550000000",
+        "TieHash": "0x5a1ddf59eefc463c17ddfa51ead40828fb21d091442f1b819da1c22afad34f15"
+      },
+      {
+        "Index": 64,
+        "Active": 10000,
+        "BidBalance": 200,
+        "Amount": 90,
+        "Valid": true,
+        "Score": "8100000000",
+        "TieHash": "0xe2a16f3db891c0f39390602baf72a503e9b1ccef80afbb2d1042336c513d302f"
+      }
+    ],
+    "Found": true,
+    "Winner": 0,
+    "Paid": 100,
+    "Comparisons": 3,
+    "ScoreCount": 1,
+    "AmountCount": 1
+  },
+  {
+    "Name": "equal score",
+    "ParentBlockID": "0x0707070707070707070707070707070707070707070707070707070707070707",
+    "Height": 17,
+    "MinBond": 1000,
+    "MaxBid": 200,
+    "MaxBondGwei": 10000,
+    "MaxBondBoostBPS": 2000,
+    "Bids": [
+      {
+        "Index": 0,
+        "Active": 1000,
+        "BidBalance": 200,
+        "Amount": 108,
+        "Valid": true,
+        "Score": "9720000000",
+        "TieHash": "0x934d5344a23a33d3bc6d990050e70217f1d8643e130d669eec73147f0f3f3268"
+      },
+      {
+        "Index": 2,
+        "Active": 3000,
+        "BidBalance": 200,
+        "Amount": 98,
+        "Valid": true,
+        "Score": "9212000000",
+        "TieHash": "0x457d165261a28bf820eeeeb332952b758ba8a42725a8edfdb30196dc41a1f932"
+      },
+      {
+        "Index": 17,
+        "Active": 5000,
+        "BidBalance": 200,
+        "Amount": 95,
+        "Valid": true,
+        "Score": "9310000000",
+        "TieHash": "0x5a1ddf59eefc463c17ddfa51ead40828fb21d091442f1b819da1c22afad34f15"
+      },
+      {
+        "Index": 64,
+        "Active": 10000,
+        "BidBalance": 200,
+        "Amount": 90,
+        "Valid": true,
+        "Score": "9720000000",
+        "TieHash": "0xe2a16f3db891c0f39390602baf72a503e9b1ccef80afbb2d1042336c513d302f"
+      }
+    ],
+    "Found": true,
+    "Winner": 0,
+    "Paid": 108,
+    "Comparisons": 3,
+    "ScoreCount": 2,
+    "AmountCount": 1
+  },
+  {
+    "Name": "hash tie",
+    "ParentBlockID": "0x0707070707070707070707070707070707070707070707070707070707070707",
+    "Height": 17,
+    "MinBond": 1000,
+    "MaxBid": 200,
+    "MaxBondGwei": 10000,
+    "MaxBondBoostBPS": 2000,
+    "Bids": [
+      {
+        "Index": 64,
+        "Active": 20000,
+        "BidBalance": 200,
+        "Amount": 100,
+        "Valid": true,
+        "Score": "10800000000",
+        "TieHash": "0xe2a16f3db891c0f39390602baf72a503e9b1ccef80afbb2d1042336c513d302f"
+      },
+      {
+        "Index": 0,
+        "Active": 10000,
+        "BidBalance": 200,
+        "Amount": 100,
+        "Valid": true,
+        "Score": "10800000000",
+        "TieHash": "0x934d5344a23a33d3bc6d990050e70217f1d8643e130d669eec73147f0f3f3268"
+      }
+    ],
+    "Found": true,
+    "Winner": 0,
+    "Paid": 100,
+    "Comparisons": 1,
+    "ScoreCount": 2,
+    "AmountCount": 2
+  },
+  {
+    "Name": "zero balance",
+    "ParentBlockID": "0x0707070707070707070707070707070707070707070707070707070707070707",
+    "Height": 17,
+    "MinBond": 1000,
+    "MaxBid": 200,
+    "MaxBondGwei": 10000,
+    "MaxBondBoostBPS": 2000,
+    "Bids": [
+      {
+        "Index": 0,
+        "Active": 1500,
+        "BidBalance": 0,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x934d5344a23a33d3bc6d990050e70217f1d8643e130d669eec73147f0f3f3268"
+      }
+    ],
+    "Found": true,
+    "Winner": 0,
+    "Paid": 0,
+    "Comparisons": 0,
+    "ScoreCount": 1,
+    "AmountCount": 1
+  },
+  {
+    "Name": "positive beats zero",
+    "ParentBlockID": "0x0707070707070707070707070707070707070707070707070707070707070707",
+    "Height": 17,
+    "MinBond": 1000,
+    "MaxBid": 200,
+    "MaxBondGwei": 10000,
+    "MaxBondBoostBPS": 2000,
+    "Bids": [
+      {
+        "Index": 64,
+        "Active": 10000,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0xe2a16f3db891c0f39390602baf72a503e9b1ccef80afbb2d1042336c513d302f"
+      },
+      {
+        "Index": 0,
+        "Active": 1000,
+        "BidBalance": 200,
+        "Amount": 1,
+        "Valid": true,
+        "Score": "90000000",
+        "TieHash": "0x934d5344a23a33d3bc6d990050e70217f1d8643e130d669eec73147f0f3f3268"
+      }
+    ],
+    "Found": true,
+    "Winner": 0,
+    "Paid": 1,
+    "Comparisons": 1,
+    "ScoreCount": 1,
+    "AmountCount": 1
+  },
+  {
+    "Name": "no valid bid",
+    "ParentBlockID": "0x0707070707070707070707070707070707070707070707070707070707070707",
+    "Height": 17,
+    "MinBond": 1000,
+    "MaxBid": 200,
+    "MaxBondGwei": 10000,
+    "MaxBondBoostBPS": 2000,
+    "Bids": [
+      {
+        "Index": 0,
+        "Active": 999,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": false,
+        "Score": "",
+        "TieHash": "0x934d5344a23a33d3bc6d990050e70217f1d8643e130d669eec73147f0f3f3268"
+      },
+      {
+        "Index": 1,
+        "Active": 1000,
+        "BidBalance": 201,
+        "Amount": 201,
+        "Valid": false,
+        "Score": "",
+        "TieHash": "0xd549f5c844514ad67be0d7a4940f89ff512133d8927a85a80699ac80f5b910db"
+      },
+      {
+        "Index": 2,
+        "Active": 1000,
+        "BidBalance": 0,
+        "Amount": 1,
+        "Valid": false,
+        "Score": "",
+        "TieHash": "0x457d165261a28bf820eeeeb332952b758ba8a42725a8edfdb30196dc41a1f932"
+      }
+    ],
+    "Found": false,
+    "Winner": 0,
+    "Paid": 0,
+    "Comparisons": 0,
+    "ScoreCount": 0,
+    "AmountCount": 0
+  },
+  {
+    "Name": "empty",
+    "ParentBlockID": "0x0707070707070707070707070707070707070707070707070707070707070707",
+    "Height": 17,
+    "MinBond": 1000,
+    "MaxBid": 200,
+    "MaxBondGwei": 10000,
+    "MaxBondBoostBPS": 2000,
+    "Bids": [],
+    "Found": false,
+    "Winner": 0,
+    "Paid": 0,
+    "Comparisons": 0,
+    "ScoreCount": 0,
+    "AmountCount": 0
+  },
+  {
+    "Name": "discard invalid",
+    "ParentBlockID": "0x0707070707070707070707070707070707070707070707070707070707070707",
+    "Height": 17,
+    "MinBond": 1000,
+    "MaxBid": 200,
+    "MaxBondGwei": 10000,
+    "MaxBondBoostBPS": 2000,
+    "Bids": [
+      {
+        "Index": 64,
+        "Active": 10000,
+        "BidBalance": 89,
+        "Amount": 90,
+        "Valid": false,
+        "Score": "",
+        "TieHash": "0xe2a16f3db891c0f39390602baf72a503e9b1ccef80afbb2d1042336c513d302f"
+      },
+      {
+        "Index": 0,
+        "Active": 1000,
+        "BidBalance": 100,
+        "Amount": 100,
+        "Valid": true,
+        "Score": "9000000000",
+        "TieHash": "0x934d5344a23a33d3bc6d990050e70217f1d8643e130d669eec73147f0f3f3268"
+      }
+    ],
+    "Found": true,
+    "Winner": 0,
+    "Paid": 100,
+    "Comparisons": 0,
+    "ScoreCount": 1,
+    "AmountCount": 1
+  },
+  {
+    "Name": "tiny difference",
+    "ParentBlockID": "0x0707070707070707070707070707070707070707070707070707070707070707",
+    "Height": 17,
+    "MinBond": 1000,
+    "MaxBid": 200,
+    "MaxBondGwei": 10000,
+    "MaxBondBoostBPS": 2000,
+    "Bids": [
+      {
+        "Index": 0,
+        "Active": 1000,
+        "BidBalance": 200,
+        "Amount": 1,
+        "Valid": true,
+        "Score": "90000000",
+        "TieHash": "0x934d5344a23a33d3bc6d990050e70217f1d8643e130d669eec73147f0f3f3268"
+      },
+      {
+        "Index": 2,
+        "Active": 1001,
+        "BidBalance": 200,
+        "Amount": 1,
+        "Valid": true,
+        "Score": "90002000",
+        "TieHash": "0x457d165261a28bf820eeeeb332952b758ba8a42725a8edfdb30196dc41a1f932"
+      }
+    ],
+    "Found": true,
+    "Winner": 2,
+    "Paid": 1,
+    "Comparisons": 1,
+    "ScoreCount": 1,
+    "AmountCount": 1
+  },
+  {
+    "Name": "reset earlier tie",
+    "ParentBlockID": "0x0707070707070707070707070707070707070707070707070707070707070707",
+    "Height": 17,
+    "MinBond": 1000,
+    "MaxBid": 200,
+    "MaxBondGwei": 10000,
+    "MaxBondBoostBPS": 2000,
+    "Bids": [
+      {
+        "Index": 0,
+        "Active": 1000,
+        "BidBalance": 200,
+        "Amount": 50,
+        "Valid": true,
+        "Score": "4500000000",
+        "TieHash": "0x934d5344a23a33d3bc6d990050e70217f1d8643e130d669eec73147f0f3f3268"
+      },
+      {
+        "Index": 2,
+        "Active": 1000,
+        "BidBalance": 200,
+        "Amount": 50,
+        "Valid": true,
+        "Score": "4500000000",
+        "TieHash": "0x457d165261a28bf820eeeeb332952b758ba8a42725a8edfdb30196dc41a1f932"
+      },
+      {
+        "Index": 17,
+        "Active": 1000,
+        "BidBalance": 200,
+        "Amount": 51,
+        "Valid": true,
+        "Score": "4590000000",
+        "TieHash": "0x5a1ddf59eefc463c17ddfa51ead40828fb21d091442f1b819da1c22afad34f15"
+      }
+    ],
+    "Found": true,
+    "Winner": 17,
+    "Paid": 51,
+    "Comparisons": 2,
+    "ScoreCount": 1,
+    "AmountCount": 1
+  },
+  {
+    "Name": "boundary 83",
+    "ParentBlockID": "0x0707070707070707070707070707070707070707070707070707070707070707",
+    "Height": 17,
+    "MinBond": 1000,
+    "MaxBid": 200,
+    "MaxBondGwei": 10000,
+    "MaxBondBoostBPS": 2000,
+    "Bids": [
+      {
+        "Index": 0,
+        "Active": 1000,
+        "BidBalance": 200,
+        "Amount": 100,
+        "Valid": true,
+        "Score": "9000000000",
+        "TieHash": "0x934d5344a23a33d3bc6d990050e70217f1d8643e130d669eec73147f0f3f3268"
+      },
+      {
+        "Index": 64,
+        "Active": 10000,
+        "BidBalance": 200,
+        "Amount": 83,
+        "Valid": true,
+        "Score": "8964000000",
+        "TieHash": "0xe2a16f3db891c0f39390602baf72a503e9b1ccef80afbb2d1042336c513d302f"
+      }
+    ],
+    "Found": true,
+    "Winner": 0,
+    "Paid": 100,
+    "Comparisons": 1,
+    "ScoreCount": 1,
+    "AmountCount": 1
+  },
+  {
+    "Name": "boundary 84",
+    "ParentBlockID": "0x0707070707070707070707070707070707070707070707070707070707070707",
+    "Height": 17,
+    "MinBond": 1000,
+    "MaxBid": 200,
+    "MaxBondGwei": 10000,
+    "MaxBondBoostBPS": 2000,
+    "Bids": [
+      {
+        "Index": 0,
+        "Active": 1000,
+        "BidBalance": 200,
+        "Amount": 100,
+        "Valid": true,
+        "Score": "9000000000",
+        "TieHash": "0x934d5344a23a33d3bc6d990050e70217f1d8643e130d669eec73147f0f3f3268"
+      },
+      {
+        "Index": 64,
+        "Active": 10000,
+        "BidBalance": 200,
+        "Amount": 84,
+        "Valid": true,
+        "Score": "9072000000",
+        "TieHash": "0xe2a16f3db891c0f39390602baf72a503e9b1ccef80afbb2d1042336c513d302f"
+      }
+    ],
+    "Found": true,
+    "Winner": 64,
+    "Paid": 84,
+    "Comparisons": 1,
+    "ScoreCount": 1,
+    "AmountCount": 1
+  },
+  {
+    "Name": "full unique",
+    "ParentBlockID": "0x0707070707070707070707070707070707070707070707070707070707070707",
+    "Height": 17,
+    "MinBond": 1000,
+    "MaxBid": 200,
+    "MaxBondGwei": 10000,
+    "MaxBondBoostBPS": 2000,
+    "Bids": [
+      {
+        "Index": 0,
+        "Active": 1000,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x934d5344a23a33d3bc6d990050e70217f1d8643e130d669eec73147f0f3f3268"
+      },
+      {
+        "Index": 1,
+        "Active": 1001,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000400000",
+        "TieHash": "0xd549f5c844514ad67be0d7a4940f89ff512133d8927a85a80699ac80f5b910db"
+      },
+      {
+        "Index": 2,
+        "Active": 1002,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000800000",
+        "TieHash": "0x457d165261a28bf820eeeeb332952b758ba8a42725a8edfdb30196dc41a1f932"
+      },
+      {
+        "Index": 3,
+        "Active": 1003,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18001200000",
+        "TieHash": "0x97fb0bd99a1a2941f375e7f535f27c5f8e04c0e8a1fc71bdbf514a146b2e0db4"
+      },
+      {
+        "Index": 4,
+        "Active": 1004,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18001600000",
+        "TieHash": "0xbd002f720dd07a649ec978de14cffed6103075ea0f1af8982d3e3627ed06e22f"
+      },
+      {
+        "Index": 5,
+        "Active": 1005,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18002000000",
+        "TieHash": "0xd57c0ad775f77fd7bb2f38d9fcb0bfdedd2435efc2544df34a4a68d9456af27b"
+      },
+      {
+        "Index": 6,
+        "Active": 1006,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18002400000",
+        "TieHash": "0xd7ecea081474c59ebe38e4beb109c8d1b97bad306f79e8b3923d9e762df2cec1"
+      },
+      {
+        "Index": 7,
+        "Active": 1007,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18002800000",
+        "TieHash": "0x4ec96a85d4d8b5ede74397792d81ded9358937b0841b9f32d3797e219bd6b2c1"
+      },
+      {
+        "Index": 8,
+        "Active": 1008,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18003200000",
+        "TieHash": "0x66580f78a5c0731b7a717acd8d174cc3dcc5e20260629dfacda04fc53e154abe"
+      },
+      {
+        "Index": 9,
+        "Active": 1009,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18003600000",
+        "TieHash": "0x43fb241e5d2fc8e9898f7bf8d646014ac96785c15ca2242125f4db752fb211a8"
+      },
+      {
+        "Index": 10,
+        "Active": 1010,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18004000000",
+        "TieHash": "0xde93742080ff564c606188523dcde8cc0e27a60ea6c12cf1f4757f11780de684"
+      },
+      {
+        "Index": 11,
+        "Active": 1011,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18004400000",
+        "TieHash": "0x7a44bbd54b9bc7f40d7ad407422701af7a380a499e3a6634c6ef55272b178ca1"
+      },
+      {
+        "Index": 12,
+        "Active": 1012,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18004800000",
+        "TieHash": "0xd4b1de4abbb0e564915dbfef7f9b34f6b43a6dda27d4b027eec7361b8fa541ab"
+      },
+      {
+        "Index": 13,
+        "Active": 1013,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18005200000",
+        "TieHash": "0x250c90c113d90c3cc42437e45e38390e13624fe88a84080531af38c6f6f248c2"
+      },
+      {
+        "Index": 14,
+        "Active": 1014,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18005600000",
+        "TieHash": "0x728c57d51b45437197ffeb11f2c83a8d85111ae29afef3a4be8815869ebeba1b"
+      },
+      {
+        "Index": 15,
+        "Active": 1015,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18006000000",
+        "TieHash": "0xf95f5ea938d50b0f1804279bfd4888abb2d607ce9c6d237c0bab9a7ef46e0041"
+      },
+      {
+        "Index": 16,
+        "Active": 1016,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18006400000",
+        "TieHash": "0xb1d0671ce82dddf060820f45086003a8d03085242469fa9b65541d4cc09cd569"
+      },
+      {
+        "Index": 17,
+        "Active": 1017,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18006800000",
+        "TieHash": "0x5a1ddf59eefc463c17ddfa51ead40828fb21d091442f1b819da1c22afad34f15"
+      },
+      {
+        "Index": 18,
+        "Active": 1018,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18007200000",
+        "TieHash": "0x40a5d439d940f00c4432139be8abee1a85982aec264e7109f0068f73b60b5fd6"
+      },
+      {
+        "Index": 19,
+        "Active": 1019,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18007600000",
+        "TieHash": "0x10ac040f479de092b744328cf76f670dcead5e25e0efc9ce44e6338426ccae07"
+      },
+      {
+        "Index": 20,
+        "Active": 1020,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18008000000",
+        "TieHash": "0xef269d3bfcfca8fcf6e401bd67b42972a43ff13c00e4658316b625e5e9a10f19"
+      },
+      {
+        "Index": 21,
+        "Active": 1021,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18008400000",
+        "TieHash": "0x4e311127aa718f9846e13d70d71bbbd1001330dbe5869fae3213262088a9501f"
+      },
+      {
+        "Index": 22,
+        "Active": 1022,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18008800000",
+        "TieHash": "0x3f8f688e218ed2726a81ae248d61ee0ce9c893b39c6fcf9e1d26c989b169eb09"
+      },
+      {
+        "Index": 23,
+        "Active": 1023,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18009200000",
+        "TieHash": "0xde993ed4ced0b3407b06c07dd3ad5a3343b883e2dbee70db7a13738b38b76835"
+      },
+      {
+        "Index": 24,
+        "Active": 1024,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18009600000",
+        "TieHash": "0x50ce88b87c76d423e10e0f8fef90c364bc19342fe140a95484d1d3a2d642b862"
+      },
+      {
+        "Index": 25,
+        "Active": 1025,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18010000000",
+        "TieHash": "0xdaa01c0ba0c2a44af1caf674a4302c2f6e4c0e8ae445227c53931a000af0feb2"
+      },
+      {
+        "Index": 26,
+        "Active": 1026,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18010400000",
+        "TieHash": "0x27d1f6bd7bb4c96f6f310035df295c2787a6cadcc57ea5dbe0ac3e59388a8bf1"
+      },
+      {
+        "Index": 27,
+        "Active": 1027,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18010800000",
+        "TieHash": "0x494ee1788183d6aa1441c81f6961af3cdf402805fd9bddafc6957b90a8cd99cc"
+      },
+      {
+        "Index": 28,
+        "Active": 1028,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18011200000",
+        "TieHash": "0x5f7dfd3d69ebfa8d6622a0ec5ee6dc0a1f96b57ec94be70d32bce04ab1607014"
+      },
+      {
+        "Index": 29,
+        "Active": 1029,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18011600000",
+        "TieHash": "0x6ab99ce5732028f0901c1a42e7bc8888c1449b3bbafa57ad956f37f079e44f2e"
+      },
+      {
+        "Index": 30,
+        "Active": 1030,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18012000000",
+        "TieHash": "0x757e25560a0f948b97b2da6631a39c67545058ef669fa31eb8f43d11d5482208"
+      },
+      {
+        "Index": 31,
+        "Active": 1031,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18012400000",
+        "TieHash": "0x3ce81355069eb22691636bbdf89eab517403a516c19a8952de1b640e0232e8b5"
+      },
+      {
+        "Index": 32,
+        "Active": 1032,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18012800000",
+        "TieHash": "0xe31b8d5509625eecd89a84cd3ac9e762f3d60cbd03943f610f9af877088759de"
+      },
+      {
+        "Index": 33,
+        "Active": 1033,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18013200000",
+        "TieHash": "0x60c840117466d6ba8246aa990bc175b99df6a18417bbbcb26de58dd219a4bf69"
+      },
+      {
+        "Index": 34,
+        "Active": 1034,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18013600000",
+        "TieHash": "0x917c7d5a32befbe2206af2b73564773e2647b0013a9ad632950da3c18312e83e"
+      },
+      {
+        "Index": 35,
+        "Active": 1035,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18014000000",
+        "TieHash": "0x719d2dec4b5fa02ce49a2cc2bc368666d11408ec2eb04b9af58dcf38f6a7bb4e"
+      },
+      {
+        "Index": 36,
+        "Active": 1036,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18014400000",
+        "TieHash": "0x212ad35ac80428c91e318dfb3c46d6fd570f07c8baf6acfc86a1ee7b68504699"
+      },
+      {
+        "Index": 37,
+        "Active": 1037,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18014800000",
+        "TieHash": "0x7c1e2a1671702a0beee0a919717d9ce369a76aaab26ec8ebba0752ef5839c5e3"
+      },
+      {
+        "Index": 38,
+        "Active": 1038,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18015200000",
+        "TieHash": "0xfa10cabbc0917dd9df5ce87ccf7e76cdd5c099be91c4899b4c1c594432d5ee81"
+      },
+      {
+        "Index": 39,
+        "Active": 1039,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18015600000",
+        "TieHash": "0xb3548fb803af37bf1b57a3ea5a49709257a8eeb18aabc497b7d1cb273aa9496e"
+      },
+      {
+        "Index": 40,
+        "Active": 1040,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18016000000",
+        "TieHash": "0x51e75670272baa9d4cb15621c773595b1476b66e67852dad79ee5748e0e494a4"
+      },
+      {
+        "Index": 41,
+        "Active": 1041,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18016400000",
+        "TieHash": "0xca0f3d8855af22262420c9b7d9546ab583f7b104571a63c2b6ee52831b2652d4"
+      },
+      {
+        "Index": 42,
+        "Active": 1042,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18016800000",
+        "TieHash": "0x1fdbedf070ee69a6f6967d1b6652cfd1d6fe9c1ec2535501afd1b04d9f7cda11"
+      },
+      {
+        "Index": 43,
+        "Active": 1043,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18017200000",
+        "TieHash": "0xdd8568c38e6dffb6e059843c2f9fcfae1e9fa2b838184a79d3472a0bb19d0a5b"
+      },
+      {
+        "Index": 44,
+        "Active": 1044,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18017600000",
+        "TieHash": "0x8aea0f1ba1d374cb7e75e0f3c13eac93d0473ce955e580f176ba6ce22cda39f8"
+      },
+      {
+        "Index": 45,
+        "Active": 1045,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18018000000",
+        "TieHash": "0x08d8a7c03eb20642dab72f721befb4ada6a55e91107519e8c589ab261bb66385"
+      },
+      {
+        "Index": 46,
+        "Active": 1046,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18018400000",
+        "TieHash": "0xc1ea41e4a55ec3241541955e441b5c2c06929385bb387913d6ecfaf6c82ea15a"
+      },
+      {
+        "Index": 47,
+        "Active": 1047,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18018800000",
+        "TieHash": "0x86aadda1448bcb9afb158354030a0d613da35e6fefa0004d799fd9c210301f60"
+      },
+      {
+        "Index": 48,
+        "Active": 1048,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18019200000",
+        "TieHash": "0xabcb307cc6e782be50ab10d4d4d42fc5fc7ee424037169edd58f41cd68452108"
+      },
+      {
+        "Index": 49,
+        "Active": 1049,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18019600000",
+        "TieHash": "0xa7b487bc664cd46f5ddfb733186fcd015f05675316c01f3b373de7d1494c9f8b"
+      },
+      {
+        "Index": 50,
+        "Active": 1050,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18020000000",
+        "TieHash": "0xb1ba5c399b58d6dcbba7dd59427747b49525999a726d334733f28e5e2001bc17"
+      },
+      {
+        "Index": 51,
+        "Active": 1051,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18020400000",
+        "TieHash": "0xf46fbb0b83f5a8c262444a1db9622ec85bbd747a4894fd2fa3ac906980c0cd9f"
+      },
+      {
+        "Index": 52,
+        "Active": 1052,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18020800000",
+        "TieHash": "0x56178b0a76253953872ae8a04b43b6eabdc54d8d64e0afb652a7c958974befb2"
+      },
+      {
+        "Index": 53,
+        "Active": 1053,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18021200000",
+        "TieHash": "0x8774261adc92bdddca2f28d2eab8dd392dea81b4a6544b6291fc03d67bac0115"
+      },
+      {
+        "Index": 54,
+        "Active": 1054,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18021600000",
+        "TieHash": "0x466abce1655815f2f9db31007e079849f06374c109d9b1c37450638dd067a5d4"
+      },
+      {
+        "Index": 55,
+        "Active": 1055,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18022000000",
+        "TieHash": "0x39ee61f30b2da64198c1ac005425b41bcd8257287ef1137824ff8378b6e62d78"
+      },
+      {
+        "Index": 56,
+        "Active": 1056,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18022400000",
+        "TieHash": "0x18a5f28286a6008c392024af879216a8a1bda6b79f3a02eed6da1cf8a0594474"
+      },
+      {
+        "Index": 57,
+        "Active": 1057,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18022800000",
+        "TieHash": "0x9a2529cdfce1cd7277dfcce87c6adb291e4aca724e53baf0165b6f1ddfba72bb"
+      },
+      {
+        "Index": 58,
+        "Active": 1058,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18023200000",
+        "TieHash": "0xd761f4f88c073c89d0010e80cdab4e8029fed562dc2d542b480d142db3ee8f14"
+      },
+      {
+        "Index": 59,
+        "Active": 1059,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18023600000",
+        "TieHash": "0x70edc14ac21739312f781a1482f8fe32777ae337c98e73fccf20892b449488a1"
+      },
+      {
+        "Index": 60,
+        "Active": 1060,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18024000000",
+        "TieHash": "0x50c7007d722180cde6fd03649ba2c371d126731df0f21964f942aa673246bb8a"
+      },
+      {
+        "Index": 61,
+        "Active": 1061,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18024400000",
+        "TieHash": "0x70783f1b726265b7d0eae53d138b4f4f32449daeb604ab26c41d9824418637da"
+      },
+      {
+        "Index": 62,
+        "Active": 1062,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18024800000",
+        "TieHash": "0x89de87f09f41d92bad96ff9a34f777dacf8d48620f103dba4a54959e47798b6d"
+      },
+      {
+        "Index": 63,
+        "Active": 1063,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18025200000",
+        "TieHash": "0x4195cc1c945414346c12ae98a77852be946156838dc5756811d2af32c842c6dc"
+      }
+    ],
+    "Found": true,
+    "Winner": 63,
+    "Paid": 200,
+    "Comparisons": 63,
+    "ScoreCount": 1,
+    "AmountCount": 1
+  },
+  {
+    "Name": "full capped",
+    "ParentBlockID": "0x0707070707070707070707070707070707070707070707070707070707070707",
+    "Height": 17,
+    "MinBond": 1000,
+    "MaxBid": 200,
+    "MaxBondGwei": 1060,
+    "MaxBondBoostBPS": 2000,
+    "Bids": [
+      {
+        "Index": 0,
+        "Active": 1000,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "120000000",
+        "TieHash": "0x934d5344a23a33d3bc6d990050e70217f1d8643e130d669eec73147f0f3f3268"
+      },
+      {
+        "Index": 1,
+        "Active": 1001,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "120400000",
+        "TieHash": "0xd549f5c844514ad67be0d7a4940f89ff512133d8927a85a80699ac80f5b910db"
+      },
+      {
+        "Index": 2,
+        "Active": 1002,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "120800000",
+        "TieHash": "0x457d165261a28bf820eeeeb332952b758ba8a42725a8edfdb30196dc41a1f932"
+      },
+      {
+        "Index": 3,
+        "Active": 1003,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "121200000",
+        "TieHash": "0x97fb0bd99a1a2941f375e7f535f27c5f8e04c0e8a1fc71bdbf514a146b2e0db4"
+      },
+      {
+        "Index": 4,
+        "Active": 1004,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "121600000",
+        "TieHash": "0xbd002f720dd07a649ec978de14cffed6103075ea0f1af8982d3e3627ed06e22f"
+      },
+      {
+        "Index": 5,
+        "Active": 1005,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "122000000",
+        "TieHash": "0xd57c0ad775f77fd7bb2f38d9fcb0bfdedd2435efc2544df34a4a68d9456af27b"
+      },
+      {
+        "Index": 6,
+        "Active": 1006,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "122400000",
+        "TieHash": "0xd7ecea081474c59ebe38e4beb109c8d1b97bad306f79e8b3923d9e762df2cec1"
+      },
+      {
+        "Index": 7,
+        "Active": 1007,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "122800000",
+        "TieHash": "0x4ec96a85d4d8b5ede74397792d81ded9358937b0841b9f32d3797e219bd6b2c1"
+      },
+      {
+        "Index": 8,
+        "Active": 1008,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "123200000",
+        "TieHash": "0x66580f78a5c0731b7a717acd8d174cc3dcc5e20260629dfacda04fc53e154abe"
+      },
+      {
+        "Index": 9,
+        "Active": 1009,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "123600000",
+        "TieHash": "0x43fb241e5d2fc8e9898f7bf8d646014ac96785c15ca2242125f4db752fb211a8"
+      },
+      {
+        "Index": 10,
+        "Active": 1010,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "124000000",
+        "TieHash": "0xde93742080ff564c606188523dcde8cc0e27a60ea6c12cf1f4757f11780de684"
+      },
+      {
+        "Index": 11,
+        "Active": 1011,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "124400000",
+        "TieHash": "0x7a44bbd54b9bc7f40d7ad407422701af7a380a499e3a6634c6ef55272b178ca1"
+      },
+      {
+        "Index": 12,
+        "Active": 1012,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "124800000",
+        "TieHash": "0xd4b1de4abbb0e564915dbfef7f9b34f6b43a6dda27d4b027eec7361b8fa541ab"
+      },
+      {
+        "Index": 13,
+        "Active": 1013,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "125200000",
+        "TieHash": "0x250c90c113d90c3cc42437e45e38390e13624fe88a84080531af38c6f6f248c2"
+      },
+      {
+        "Index": 14,
+        "Active": 1014,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "125600000",
+        "TieHash": "0x728c57d51b45437197ffeb11f2c83a8d85111ae29afef3a4be8815869ebeba1b"
+      },
+      {
+        "Index": 15,
+        "Active": 1015,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "126000000",
+        "TieHash": "0xf95f5ea938d50b0f1804279bfd4888abb2d607ce9c6d237c0bab9a7ef46e0041"
+      },
+      {
+        "Index": 16,
+        "Active": 1016,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "126400000",
+        "TieHash": "0xb1d0671ce82dddf060820f45086003a8d03085242469fa9b65541d4cc09cd569"
+      },
+      {
+        "Index": 17,
+        "Active": 1017,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "126800000",
+        "TieHash": "0x5a1ddf59eefc463c17ddfa51ead40828fb21d091442f1b819da1c22afad34f15"
+      },
+      {
+        "Index": 18,
+        "Active": 1018,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "127200000",
+        "TieHash": "0x40a5d439d940f00c4432139be8abee1a85982aec264e7109f0068f73b60b5fd6"
+      },
+      {
+        "Index": 19,
+        "Active": 1019,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "127600000",
+        "TieHash": "0x10ac040f479de092b744328cf76f670dcead5e25e0efc9ce44e6338426ccae07"
+      },
+      {
+        "Index": 20,
+        "Active": 1020,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "128000000",
+        "TieHash": "0xef269d3bfcfca8fcf6e401bd67b42972a43ff13c00e4658316b625e5e9a10f19"
+      },
+      {
+        "Index": 21,
+        "Active": 1021,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "128400000",
+        "TieHash": "0x4e311127aa718f9846e13d70d71bbbd1001330dbe5869fae3213262088a9501f"
+      },
+      {
+        "Index": 22,
+        "Active": 1022,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "128800000",
+        "TieHash": "0x3f8f688e218ed2726a81ae248d61ee0ce9c893b39c6fcf9e1d26c989b169eb09"
+      },
+      {
+        "Index": 23,
+        "Active": 1023,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "129200000",
+        "TieHash": "0xde993ed4ced0b3407b06c07dd3ad5a3343b883e2dbee70db7a13738b38b76835"
+      },
+      {
+        "Index": 24,
+        "Active": 1024,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "129600000",
+        "TieHash": "0x50ce88b87c76d423e10e0f8fef90c364bc19342fe140a95484d1d3a2d642b862"
+      },
+      {
+        "Index": 25,
+        "Active": 1025,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "130000000",
+        "TieHash": "0xdaa01c0ba0c2a44af1caf674a4302c2f6e4c0e8ae445227c53931a000af0feb2"
+      },
+      {
+        "Index": 26,
+        "Active": 1026,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "130400000",
+        "TieHash": "0x27d1f6bd7bb4c96f6f310035df295c2787a6cadcc57ea5dbe0ac3e59388a8bf1"
+      },
+      {
+        "Index": 27,
+        "Active": 1027,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "130800000",
+        "TieHash": "0x494ee1788183d6aa1441c81f6961af3cdf402805fd9bddafc6957b90a8cd99cc"
+      },
+      {
+        "Index": 28,
+        "Active": 1028,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "131200000",
+        "TieHash": "0x5f7dfd3d69ebfa8d6622a0ec5ee6dc0a1f96b57ec94be70d32bce04ab1607014"
+      },
+      {
+        "Index": 29,
+        "Active": 1029,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "131600000",
+        "TieHash": "0x6ab99ce5732028f0901c1a42e7bc8888c1449b3bbafa57ad956f37f079e44f2e"
+      },
+      {
+        "Index": 30,
+        "Active": 1030,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "132000000",
+        "TieHash": "0x757e25560a0f948b97b2da6631a39c67545058ef669fa31eb8f43d11d5482208"
+      },
+      {
+        "Index": 31,
+        "Active": 1031,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "132400000",
+        "TieHash": "0x3ce81355069eb22691636bbdf89eab517403a516c19a8952de1b640e0232e8b5"
+      },
+      {
+        "Index": 32,
+        "Active": 1032,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "132800000",
+        "TieHash": "0xe31b8d5509625eecd89a84cd3ac9e762f3d60cbd03943f610f9af877088759de"
+      },
+      {
+        "Index": 33,
+        "Active": 1033,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "133200000",
+        "TieHash": "0x60c840117466d6ba8246aa990bc175b99df6a18417bbbcb26de58dd219a4bf69"
+      },
+      {
+        "Index": 34,
+        "Active": 1034,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "133600000",
+        "TieHash": "0x917c7d5a32befbe2206af2b73564773e2647b0013a9ad632950da3c18312e83e"
+      },
+      {
+        "Index": 35,
+        "Active": 1035,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "134000000",
+        "TieHash": "0x719d2dec4b5fa02ce49a2cc2bc368666d11408ec2eb04b9af58dcf38f6a7bb4e"
+      },
+      {
+        "Index": 36,
+        "Active": 1036,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "134400000",
+        "TieHash": "0x212ad35ac80428c91e318dfb3c46d6fd570f07c8baf6acfc86a1ee7b68504699"
+      },
+      {
+        "Index": 37,
+        "Active": 1037,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "134800000",
+        "TieHash": "0x7c1e2a1671702a0beee0a919717d9ce369a76aaab26ec8ebba0752ef5839c5e3"
+      },
+      {
+        "Index": 38,
+        "Active": 1038,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "135200000",
+        "TieHash": "0xfa10cabbc0917dd9df5ce87ccf7e76cdd5c099be91c4899b4c1c594432d5ee81"
+      },
+      {
+        "Index": 39,
+        "Active": 1039,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "135600000",
+        "TieHash": "0xb3548fb803af37bf1b57a3ea5a49709257a8eeb18aabc497b7d1cb273aa9496e"
+      },
+      {
+        "Index": 40,
+        "Active": 1040,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "136000000",
+        "TieHash": "0x51e75670272baa9d4cb15621c773595b1476b66e67852dad79ee5748e0e494a4"
+      },
+      {
+        "Index": 41,
+        "Active": 1041,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "136400000",
+        "TieHash": "0xca0f3d8855af22262420c9b7d9546ab583f7b104571a63c2b6ee52831b2652d4"
+      },
+      {
+        "Index": 42,
+        "Active": 1042,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "136800000",
+        "TieHash": "0x1fdbedf070ee69a6f6967d1b6652cfd1d6fe9c1ec2535501afd1b04d9f7cda11"
+      },
+      {
+        "Index": 43,
+        "Active": 1043,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "137200000",
+        "TieHash": "0xdd8568c38e6dffb6e059843c2f9fcfae1e9fa2b838184a79d3472a0bb19d0a5b"
+      },
+      {
+        "Index": 44,
+        "Active": 1044,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "137600000",
+        "TieHash": "0x8aea0f1ba1d374cb7e75e0f3c13eac93d0473ce955e580f176ba6ce22cda39f8"
+      },
+      {
+        "Index": 45,
+        "Active": 1045,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "138000000",
+        "TieHash": "0x08d8a7c03eb20642dab72f721befb4ada6a55e91107519e8c589ab261bb66385"
+      },
+      {
+        "Index": 46,
+        "Active": 1046,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "138400000",
+        "TieHash": "0xc1ea41e4a55ec3241541955e441b5c2c06929385bb387913d6ecfaf6c82ea15a"
+      },
+      {
+        "Index": 47,
+        "Active": 1047,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "138800000",
+        "TieHash": "0x86aadda1448bcb9afb158354030a0d613da35e6fefa0004d799fd9c210301f60"
+      },
+      {
+        "Index": 48,
+        "Active": 1048,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "139200000",
+        "TieHash": "0xabcb307cc6e782be50ab10d4d4d42fc5fc7ee424037169edd58f41cd68452108"
+      },
+      {
+        "Index": 49,
+        "Active": 1049,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "139600000",
+        "TieHash": "0xa7b487bc664cd46f5ddfb733186fcd015f05675316c01f3b373de7d1494c9f8b"
+      },
+      {
+        "Index": 50,
+        "Active": 1050,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "140000000",
+        "TieHash": "0xb1ba5c399b58d6dcbba7dd59427747b49525999a726d334733f28e5e2001bc17"
+      },
+      {
+        "Index": 51,
+        "Active": 1051,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "140400000",
+        "TieHash": "0xf46fbb0b83f5a8c262444a1db9622ec85bbd747a4894fd2fa3ac906980c0cd9f"
+      },
+      {
+        "Index": 52,
+        "Active": 1052,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "140800000",
+        "TieHash": "0x56178b0a76253953872ae8a04b43b6eabdc54d8d64e0afb652a7c958974befb2"
+      },
+      {
+        "Index": 53,
+        "Active": 1053,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "141200000",
+        "TieHash": "0x8774261adc92bdddca2f28d2eab8dd392dea81b4a6544b6291fc03d67bac0115"
+      },
+      {
+        "Index": 54,
+        "Active": 1054,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "141600000",
+        "TieHash": "0x466abce1655815f2f9db31007e079849f06374c109d9b1c37450638dd067a5d4"
+      },
+      {
+        "Index": 55,
+        "Active": 1055,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "142000000",
+        "TieHash": "0x39ee61f30b2da64198c1ac005425b41bcd8257287ef1137824ff8378b6e62d78"
+      },
+      {
+        "Index": 56,
+        "Active": 1056,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "142400000",
+        "TieHash": "0x18a5f28286a6008c392024af879216a8a1bda6b79f3a02eed6da1cf8a0594474"
+      },
+      {
+        "Index": 57,
+        "Active": 1057,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "142800000",
+        "TieHash": "0x9a2529cdfce1cd7277dfcce87c6adb291e4aca724e53baf0165b6f1ddfba72bb"
+      },
+      {
+        "Index": 58,
+        "Active": 1058,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "143200000",
+        "TieHash": "0xd761f4f88c073c89d0010e80cdab4e8029fed562dc2d542b480d142db3ee8f14"
+      },
+      {
+        "Index": 59,
+        "Active": 1059,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "143600000",
+        "TieHash": "0x70edc14ac21739312f781a1482f8fe32777ae337c98e73fccf20892b449488a1"
+      },
+      {
+        "Index": 60,
+        "Active": 1060,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "144000000",
+        "TieHash": "0x50c7007d722180cde6fd03649ba2c371d126731df0f21964f942aa673246bb8a"
+      },
+      {
+        "Index": 61,
+        "Active": 1061,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "144000000",
+        "TieHash": "0x70783f1b726265b7d0eae53d138b4f4f32449daeb604ab26c41d9824418637da"
+      },
+      {
+        "Index": 62,
+        "Active": 1062,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "144000000",
+        "TieHash": "0x89de87f09f41d92bad96ff9a34f777dacf8d48620f103dba4a54959e47798b6d"
+      },
+      {
+        "Index": 63,
+        "Active": 1063,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "144000000",
+        "TieHash": "0x4195cc1c945414346c12ae98a77852be946156838dc5756811d2af32c842c6dc"
+      }
+    ],
+    "Found": true,
+    "Winner": 63,
+    "Paid": 200,
+    "Comparisons": 63,
+    "ScoreCount": 4,
+    "AmountCount": 4
+  },
+  {
+    "Name": "full disabled",
+    "ParentBlockID": "0x0707070707070707070707070707070707070707070707070707070707070707",
+    "Height": 17,
+    "MinBond": 1000,
+    "MaxBid": 200,
+    "MaxBondGwei": 10000,
+    "MaxBondBoostBPS": 0,
+    "Bids": [
+      {
+        "Index": 0,
+        "Active": 1000,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x934d5344a23a33d3bc6d990050e70217f1d8643e130d669eec73147f0f3f3268"
+      },
+      {
+        "Index": 1,
+        "Active": 1001,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xd549f5c844514ad67be0d7a4940f89ff512133d8927a85a80699ac80f5b910db"
+      },
+      {
+        "Index": 2,
+        "Active": 1002,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x457d165261a28bf820eeeeb332952b758ba8a42725a8edfdb30196dc41a1f932"
+      },
+      {
+        "Index": 3,
+        "Active": 1003,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x97fb0bd99a1a2941f375e7f535f27c5f8e04c0e8a1fc71bdbf514a146b2e0db4"
+      },
+      {
+        "Index": 4,
+        "Active": 1004,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xbd002f720dd07a649ec978de14cffed6103075ea0f1af8982d3e3627ed06e22f"
+      },
+      {
+        "Index": 5,
+        "Active": 1005,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xd57c0ad775f77fd7bb2f38d9fcb0bfdedd2435efc2544df34a4a68d9456af27b"
+      },
+      {
+        "Index": 6,
+        "Active": 1006,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xd7ecea081474c59ebe38e4beb109c8d1b97bad306f79e8b3923d9e762df2cec1"
+      },
+      {
+        "Index": 7,
+        "Active": 1007,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x4ec96a85d4d8b5ede74397792d81ded9358937b0841b9f32d3797e219bd6b2c1"
+      },
+      {
+        "Index": 8,
+        "Active": 1008,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x66580f78a5c0731b7a717acd8d174cc3dcc5e20260629dfacda04fc53e154abe"
+      },
+      {
+        "Index": 9,
+        "Active": 1009,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x43fb241e5d2fc8e9898f7bf8d646014ac96785c15ca2242125f4db752fb211a8"
+      },
+      {
+        "Index": 10,
+        "Active": 1010,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xde93742080ff564c606188523dcde8cc0e27a60ea6c12cf1f4757f11780de684"
+      },
+      {
+        "Index": 11,
+        "Active": 1011,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x7a44bbd54b9bc7f40d7ad407422701af7a380a499e3a6634c6ef55272b178ca1"
+      },
+      {
+        "Index": 12,
+        "Active": 1012,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xd4b1de4abbb0e564915dbfef7f9b34f6b43a6dda27d4b027eec7361b8fa541ab"
+      },
+      {
+        "Index": 13,
+        "Active": 1013,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x250c90c113d90c3cc42437e45e38390e13624fe88a84080531af38c6f6f248c2"
+      },
+      {
+        "Index": 14,
+        "Active": 1014,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x728c57d51b45437197ffeb11f2c83a8d85111ae29afef3a4be8815869ebeba1b"
+      },
+      {
+        "Index": 15,
+        "Active": 1015,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xf95f5ea938d50b0f1804279bfd4888abb2d607ce9c6d237c0bab9a7ef46e0041"
+      },
+      {
+        "Index": 16,
+        "Active": 1016,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xb1d0671ce82dddf060820f45086003a8d03085242469fa9b65541d4cc09cd569"
+      },
+      {
+        "Index": 17,
+        "Active": 1017,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x5a1ddf59eefc463c17ddfa51ead40828fb21d091442f1b819da1c22afad34f15"
+      },
+      {
+        "Index": 18,
+        "Active": 1018,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x40a5d439d940f00c4432139be8abee1a85982aec264e7109f0068f73b60b5fd6"
+      },
+      {
+        "Index": 19,
+        "Active": 1019,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x10ac040f479de092b744328cf76f670dcead5e25e0efc9ce44e6338426ccae07"
+      },
+      {
+        "Index": 20,
+        "Active": 1020,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xef269d3bfcfca8fcf6e401bd67b42972a43ff13c00e4658316b625e5e9a10f19"
+      },
+      {
+        "Index": 21,
+        "Active": 1021,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x4e311127aa718f9846e13d70d71bbbd1001330dbe5869fae3213262088a9501f"
+      },
+      {
+        "Index": 22,
+        "Active": 1022,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x3f8f688e218ed2726a81ae248d61ee0ce9c893b39c6fcf9e1d26c989b169eb09"
+      },
+      {
+        "Index": 23,
+        "Active": 1023,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xde993ed4ced0b3407b06c07dd3ad5a3343b883e2dbee70db7a13738b38b76835"
+      },
+      {
+        "Index": 24,
+        "Active": 1024,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x50ce88b87c76d423e10e0f8fef90c364bc19342fe140a95484d1d3a2d642b862"
+      },
+      {
+        "Index": 25,
+        "Active": 1025,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xdaa01c0ba0c2a44af1caf674a4302c2f6e4c0e8ae445227c53931a000af0feb2"
+      },
+      {
+        "Index": 26,
+        "Active": 1026,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x27d1f6bd7bb4c96f6f310035df295c2787a6cadcc57ea5dbe0ac3e59388a8bf1"
+      },
+      {
+        "Index": 27,
+        "Active": 1027,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x494ee1788183d6aa1441c81f6961af3cdf402805fd9bddafc6957b90a8cd99cc"
+      },
+      {
+        "Index": 28,
+        "Active": 1028,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x5f7dfd3d69ebfa8d6622a0ec5ee6dc0a1f96b57ec94be70d32bce04ab1607014"
+      },
+      {
+        "Index": 29,
+        "Active": 1029,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x6ab99ce5732028f0901c1a42e7bc8888c1449b3bbafa57ad956f37f079e44f2e"
+      },
+      {
+        "Index": 30,
+        "Active": 1030,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x757e25560a0f948b97b2da6631a39c67545058ef669fa31eb8f43d11d5482208"
+      },
+      {
+        "Index": 31,
+        "Active": 1031,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x3ce81355069eb22691636bbdf89eab517403a516c19a8952de1b640e0232e8b5"
+      },
+      {
+        "Index": 32,
+        "Active": 1032,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xe31b8d5509625eecd89a84cd3ac9e762f3d60cbd03943f610f9af877088759de"
+      },
+      {
+        "Index": 33,
+        "Active": 1033,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x60c840117466d6ba8246aa990bc175b99df6a18417bbbcb26de58dd219a4bf69"
+      },
+      {
+        "Index": 34,
+        "Active": 1034,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x917c7d5a32befbe2206af2b73564773e2647b0013a9ad632950da3c18312e83e"
+      },
+      {
+        "Index": 35,
+        "Active": 1035,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x719d2dec4b5fa02ce49a2cc2bc368666d11408ec2eb04b9af58dcf38f6a7bb4e"
+      },
+      {
+        "Index": 36,
+        "Active": 1036,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x212ad35ac80428c91e318dfb3c46d6fd570f07c8baf6acfc86a1ee7b68504699"
+      },
+      {
+        "Index": 37,
+        "Active": 1037,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x7c1e2a1671702a0beee0a919717d9ce369a76aaab26ec8ebba0752ef5839c5e3"
+      },
+      {
+        "Index": 38,
+        "Active": 1038,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xfa10cabbc0917dd9df5ce87ccf7e76cdd5c099be91c4899b4c1c594432d5ee81"
+      },
+      {
+        "Index": 39,
+        "Active": 1039,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xb3548fb803af37bf1b57a3ea5a49709257a8eeb18aabc497b7d1cb273aa9496e"
+      },
+      {
+        "Index": 40,
+        "Active": 1040,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x51e75670272baa9d4cb15621c773595b1476b66e67852dad79ee5748e0e494a4"
+      },
+      {
+        "Index": 41,
+        "Active": 1041,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xca0f3d8855af22262420c9b7d9546ab583f7b104571a63c2b6ee52831b2652d4"
+      },
+      {
+        "Index": 42,
+        "Active": 1042,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x1fdbedf070ee69a6f6967d1b6652cfd1d6fe9c1ec2535501afd1b04d9f7cda11"
+      },
+      {
+        "Index": 43,
+        "Active": 1043,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xdd8568c38e6dffb6e059843c2f9fcfae1e9fa2b838184a79d3472a0bb19d0a5b"
+      },
+      {
+        "Index": 44,
+        "Active": 1044,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x8aea0f1ba1d374cb7e75e0f3c13eac93d0473ce955e580f176ba6ce22cda39f8"
+      },
+      {
+        "Index": 45,
+        "Active": 1045,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x08d8a7c03eb20642dab72f721befb4ada6a55e91107519e8c589ab261bb66385"
+      },
+      {
+        "Index": 46,
+        "Active": 1046,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xc1ea41e4a55ec3241541955e441b5c2c06929385bb387913d6ecfaf6c82ea15a"
+      },
+      {
+        "Index": 47,
+        "Active": 1047,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x86aadda1448bcb9afb158354030a0d613da35e6fefa0004d799fd9c210301f60"
+      },
+      {
+        "Index": 48,
+        "Active": 1048,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xabcb307cc6e782be50ab10d4d4d42fc5fc7ee424037169edd58f41cd68452108"
+      },
+      {
+        "Index": 49,
+        "Active": 1049,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xa7b487bc664cd46f5ddfb733186fcd015f05675316c01f3b373de7d1494c9f8b"
+      },
+      {
+        "Index": 50,
+        "Active": 1050,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xb1ba5c399b58d6dcbba7dd59427747b49525999a726d334733f28e5e2001bc17"
+      },
+      {
+        "Index": 51,
+        "Active": 1051,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xf46fbb0b83f5a8c262444a1db9622ec85bbd747a4894fd2fa3ac906980c0cd9f"
+      },
+      {
+        "Index": 52,
+        "Active": 1052,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x56178b0a76253953872ae8a04b43b6eabdc54d8d64e0afb652a7c958974befb2"
+      },
+      {
+        "Index": 53,
+        "Active": 1053,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x8774261adc92bdddca2f28d2eab8dd392dea81b4a6544b6291fc03d67bac0115"
+      },
+      {
+        "Index": 54,
+        "Active": 1054,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x466abce1655815f2f9db31007e079849f06374c109d9b1c37450638dd067a5d4"
+      },
+      {
+        "Index": 55,
+        "Active": 1055,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x39ee61f30b2da64198c1ac005425b41bcd8257287ef1137824ff8378b6e62d78"
+      },
+      {
+        "Index": 56,
+        "Active": 1056,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x18a5f28286a6008c392024af879216a8a1bda6b79f3a02eed6da1cf8a0594474"
+      },
+      {
+        "Index": 57,
+        "Active": 1057,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x9a2529cdfce1cd7277dfcce87c6adb291e4aca724e53baf0165b6f1ddfba72bb"
+      },
+      {
+        "Index": 58,
+        "Active": 1058,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xd761f4f88c073c89d0010e80cdab4e8029fed562dc2d542b480d142db3ee8f14"
+      },
+      {
+        "Index": 59,
+        "Active": 1059,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x70edc14ac21739312f781a1482f8fe32777ae337c98e73fccf20892b449488a1"
+      },
+      {
+        "Index": 60,
+        "Active": 1060,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x50c7007d722180cde6fd03649ba2c371d126731df0f21964f942aa673246bb8a"
+      },
+      {
+        "Index": 61,
+        "Active": 1061,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x70783f1b726265b7d0eae53d138b4f4f32449daeb604ab26c41d9824418637da"
+      },
+      {
+        "Index": 62,
+        "Active": 1062,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x89de87f09f41d92bad96ff9a34f777dacf8d48620f103dba4a54959e47798b6d"
+      },
+      {
+        "Index": 63,
+        "Active": 1063,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x4195cc1c945414346c12ae98a77852be946156838dc5756811d2af32c842c6dc"
+      }
+    ],
+    "Found": true,
+    "Winner": 45,
+    "Paid": 200,
+    "Comparisons": 63,
+    "ScoreCount": 64,
+    "AmountCount": 64
+  },
+  {
+    "Name": "full zero",
+    "ParentBlockID": "0x0707070707070707070707070707070707070707070707070707070707070707",
+    "Height": 17,
+    "MinBond": 1000,
+    "MaxBid": 200,
+    "MaxBondGwei": 10000,
+    "MaxBondBoostBPS": 2000,
+    "Bids": [
+      {
+        "Index": 0,
+        "Active": 1000,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x934d5344a23a33d3bc6d990050e70217f1d8643e130d669eec73147f0f3f3268"
+      },
+      {
+        "Index": 1,
+        "Active": 1001,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0xd549f5c844514ad67be0d7a4940f89ff512133d8927a85a80699ac80f5b910db"
+      },
+      {
+        "Index": 2,
+        "Active": 1002,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x457d165261a28bf820eeeeb332952b758ba8a42725a8edfdb30196dc41a1f932"
+      },
+      {
+        "Index": 3,
+        "Active": 1003,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x97fb0bd99a1a2941f375e7f535f27c5f8e04c0e8a1fc71bdbf514a146b2e0db4"
+      },
+      {
+        "Index": 4,
+        "Active": 1004,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0xbd002f720dd07a649ec978de14cffed6103075ea0f1af8982d3e3627ed06e22f"
+      },
+      {
+        "Index": 5,
+        "Active": 1005,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0xd57c0ad775f77fd7bb2f38d9fcb0bfdedd2435efc2544df34a4a68d9456af27b"
+      },
+      {
+        "Index": 6,
+        "Active": 1006,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0xd7ecea081474c59ebe38e4beb109c8d1b97bad306f79e8b3923d9e762df2cec1"
+      },
+      {
+        "Index": 7,
+        "Active": 1007,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x4ec96a85d4d8b5ede74397792d81ded9358937b0841b9f32d3797e219bd6b2c1"
+      },
+      {
+        "Index": 8,
+        "Active": 1008,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x66580f78a5c0731b7a717acd8d174cc3dcc5e20260629dfacda04fc53e154abe"
+      },
+      {
+        "Index": 9,
+        "Active": 1009,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x43fb241e5d2fc8e9898f7bf8d646014ac96785c15ca2242125f4db752fb211a8"
+      },
+      {
+        "Index": 10,
+        "Active": 1010,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0xde93742080ff564c606188523dcde8cc0e27a60ea6c12cf1f4757f11780de684"
+      },
+      {
+        "Index": 11,
+        "Active": 1011,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x7a44bbd54b9bc7f40d7ad407422701af7a380a499e3a6634c6ef55272b178ca1"
+      },
+      {
+        "Index": 12,
+        "Active": 1012,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0xd4b1de4abbb0e564915dbfef7f9b34f6b43a6dda27d4b027eec7361b8fa541ab"
+      },
+      {
+        "Index": 13,
+        "Active": 1013,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x250c90c113d90c3cc42437e45e38390e13624fe88a84080531af38c6f6f248c2"
+      },
+      {
+        "Index": 14,
+        "Active": 1014,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x728c57d51b45437197ffeb11f2c83a8d85111ae29afef3a4be8815869ebeba1b"
+      },
+      {
+        "Index": 15,
+        "Active": 1015,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0xf95f5ea938d50b0f1804279bfd4888abb2d607ce9c6d237c0bab9a7ef46e0041"
+      },
+      {
+        "Index": 16,
+        "Active": 1016,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0xb1d0671ce82dddf060820f45086003a8d03085242469fa9b65541d4cc09cd569"
+      },
+      {
+        "Index": 17,
+        "Active": 1017,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x5a1ddf59eefc463c17ddfa51ead40828fb21d091442f1b819da1c22afad34f15"
+      },
+      {
+        "Index": 18,
+        "Active": 1018,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x40a5d439d940f00c4432139be8abee1a85982aec264e7109f0068f73b60b5fd6"
+      },
+      {
+        "Index": 19,
+        "Active": 1019,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x10ac040f479de092b744328cf76f670dcead5e25e0efc9ce44e6338426ccae07"
+      },
+      {
+        "Index": 20,
+        "Active": 1020,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0xef269d3bfcfca8fcf6e401bd67b42972a43ff13c00e4658316b625e5e9a10f19"
+      },
+      {
+        "Index": 21,
+        "Active": 1021,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x4e311127aa718f9846e13d70d71bbbd1001330dbe5869fae3213262088a9501f"
+      },
+      {
+        "Index": 22,
+        "Active": 1022,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x3f8f688e218ed2726a81ae248d61ee0ce9c893b39c6fcf9e1d26c989b169eb09"
+      },
+      {
+        "Index": 23,
+        "Active": 1023,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0xde993ed4ced0b3407b06c07dd3ad5a3343b883e2dbee70db7a13738b38b76835"
+      },
+      {
+        "Index": 24,
+        "Active": 1024,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x50ce88b87c76d423e10e0f8fef90c364bc19342fe140a95484d1d3a2d642b862"
+      },
+      {
+        "Index": 25,
+        "Active": 1025,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0xdaa01c0ba0c2a44af1caf674a4302c2f6e4c0e8ae445227c53931a000af0feb2"
+      },
+      {
+        "Index": 26,
+        "Active": 1026,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x27d1f6bd7bb4c96f6f310035df295c2787a6cadcc57ea5dbe0ac3e59388a8bf1"
+      },
+      {
+        "Index": 27,
+        "Active": 1027,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x494ee1788183d6aa1441c81f6961af3cdf402805fd9bddafc6957b90a8cd99cc"
+      },
+      {
+        "Index": 28,
+        "Active": 1028,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x5f7dfd3d69ebfa8d6622a0ec5ee6dc0a1f96b57ec94be70d32bce04ab1607014"
+      },
+      {
+        "Index": 29,
+        "Active": 1029,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x6ab99ce5732028f0901c1a42e7bc8888c1449b3bbafa57ad956f37f079e44f2e"
+      },
+      {
+        "Index": 30,
+        "Active": 1030,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x757e25560a0f948b97b2da6631a39c67545058ef669fa31eb8f43d11d5482208"
+      },
+      {
+        "Index": 31,
+        "Active": 1031,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x3ce81355069eb22691636bbdf89eab517403a516c19a8952de1b640e0232e8b5"
+      },
+      {
+        "Index": 32,
+        "Active": 1032,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0xe31b8d5509625eecd89a84cd3ac9e762f3d60cbd03943f610f9af877088759de"
+      },
+      {
+        "Index": 33,
+        "Active": 1033,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x60c840117466d6ba8246aa990bc175b99df6a18417bbbcb26de58dd219a4bf69"
+      },
+      {
+        "Index": 34,
+        "Active": 1034,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x917c7d5a32befbe2206af2b73564773e2647b0013a9ad632950da3c18312e83e"
+      },
+      {
+        "Index": 35,
+        "Active": 1035,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x719d2dec4b5fa02ce49a2cc2bc368666d11408ec2eb04b9af58dcf38f6a7bb4e"
+      },
+      {
+        "Index": 36,
+        "Active": 1036,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x212ad35ac80428c91e318dfb3c46d6fd570f07c8baf6acfc86a1ee7b68504699"
+      },
+      {
+        "Index": 37,
+        "Active": 1037,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x7c1e2a1671702a0beee0a919717d9ce369a76aaab26ec8ebba0752ef5839c5e3"
+      },
+      {
+        "Index": 38,
+        "Active": 1038,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0xfa10cabbc0917dd9df5ce87ccf7e76cdd5c099be91c4899b4c1c594432d5ee81"
+      },
+      {
+        "Index": 39,
+        "Active": 1039,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0xb3548fb803af37bf1b57a3ea5a49709257a8eeb18aabc497b7d1cb273aa9496e"
+      },
+      {
+        "Index": 40,
+        "Active": 1040,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x51e75670272baa9d4cb15621c773595b1476b66e67852dad79ee5748e0e494a4"
+      },
+      {
+        "Index": 41,
+        "Active": 1041,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0xca0f3d8855af22262420c9b7d9546ab583f7b104571a63c2b6ee52831b2652d4"
+      },
+      {
+        "Index": 42,
+        "Active": 1042,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x1fdbedf070ee69a6f6967d1b6652cfd1d6fe9c1ec2535501afd1b04d9f7cda11"
+      },
+      {
+        "Index": 43,
+        "Active": 1043,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0xdd8568c38e6dffb6e059843c2f9fcfae1e9fa2b838184a79d3472a0bb19d0a5b"
+      },
+      {
+        "Index": 44,
+        "Active": 1044,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x8aea0f1ba1d374cb7e75e0f3c13eac93d0473ce955e580f176ba6ce22cda39f8"
+      },
+      {
+        "Index": 45,
+        "Active": 1045,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x08d8a7c03eb20642dab72f721befb4ada6a55e91107519e8c589ab261bb66385"
+      },
+      {
+        "Index": 46,
+        "Active": 1046,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0xc1ea41e4a55ec3241541955e441b5c2c06929385bb387913d6ecfaf6c82ea15a"
+      },
+      {
+        "Index": 47,
+        "Active": 1047,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x86aadda1448bcb9afb158354030a0d613da35e6fefa0004d799fd9c210301f60"
+      },
+      {
+        "Index": 48,
+        "Active": 1048,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0xabcb307cc6e782be50ab10d4d4d42fc5fc7ee424037169edd58f41cd68452108"
+      },
+      {
+        "Index": 49,
+        "Active": 1049,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0xa7b487bc664cd46f5ddfb733186fcd015f05675316c01f3b373de7d1494c9f8b"
+      },
+      {
+        "Index": 50,
+        "Active": 1050,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0xb1ba5c399b58d6dcbba7dd59427747b49525999a726d334733f28e5e2001bc17"
+      },
+      {
+        "Index": 51,
+        "Active": 1051,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0xf46fbb0b83f5a8c262444a1db9622ec85bbd747a4894fd2fa3ac906980c0cd9f"
+      },
+      {
+        "Index": 52,
+        "Active": 1052,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x56178b0a76253953872ae8a04b43b6eabdc54d8d64e0afb652a7c958974befb2"
+      },
+      {
+        "Index": 53,
+        "Active": 1053,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x8774261adc92bdddca2f28d2eab8dd392dea81b4a6544b6291fc03d67bac0115"
+      },
+      {
+        "Index": 54,
+        "Active": 1054,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x466abce1655815f2f9db31007e079849f06374c109d9b1c37450638dd067a5d4"
+      },
+      {
+        "Index": 55,
+        "Active": 1055,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x39ee61f30b2da64198c1ac005425b41bcd8257287ef1137824ff8378b6e62d78"
+      },
+      {
+        "Index": 56,
+        "Active": 1056,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x18a5f28286a6008c392024af879216a8a1bda6b79f3a02eed6da1cf8a0594474"
+      },
+      {
+        "Index": 57,
+        "Active": 1057,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x9a2529cdfce1cd7277dfcce87c6adb291e4aca724e53baf0165b6f1ddfba72bb"
+      },
+      {
+        "Index": 58,
+        "Active": 1058,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0xd761f4f88c073c89d0010e80cdab4e8029fed562dc2d542b480d142db3ee8f14"
+      },
+      {
+        "Index": 59,
+        "Active": 1059,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x70edc14ac21739312f781a1482f8fe32777ae337c98e73fccf20892b449488a1"
+      },
+      {
+        "Index": 60,
+        "Active": 1060,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x50c7007d722180cde6fd03649ba2c371d126731df0f21964f942aa673246bb8a"
+      },
+      {
+        "Index": 61,
+        "Active": 1061,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x70783f1b726265b7d0eae53d138b4f4f32449daeb604ab26c41d9824418637da"
+      },
+      {
+        "Index": 62,
+        "Active": 1062,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x89de87f09f41d92bad96ff9a34f777dacf8d48620f103dba4a54959e47798b6d"
+      },
+      {
+        "Index": 63,
+        "Active": 1063,
+        "BidBalance": 200,
+        "Amount": 0,
+        "Valid": true,
+        "Score": "0",
+        "TieHash": "0x4195cc1c945414346c12ae98a77852be946156838dc5756811d2af32c842c6dc"
+      }
+    ],
+    "Found": true,
+    "Winner": 45,
+    "Paid": 0,
+    "Comparisons": 63,
+    "ScoreCount": 64,
+    "AmountCount": 64
+  },
+  {
+    "Name": "new parent",
+    "ParentBlockID": "0x0808080808080808080808080808080808080808080808080808080808080808",
+    "Height": 17,
+    "MinBond": 1000,
+    "MaxBid": 200,
+    "MaxBondGwei": 10000,
+    "MaxBondBoostBPS": 0,
+    "Bids": [
+      {
+        "Index": 0,
+        "Active": 1000,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x6df230f7027377aec41964f1f0f6a6f565f0005c8d31f0b8cf5d937dccca1081"
+      },
+      {
+        "Index": 1,
+        "Active": 1001,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xb5ad0933ef7ef49959efdd4d4a65f7fd9bb3ffd13b4af4e69cea629867945c38"
+      },
+      {
+        "Index": 2,
+        "Active": 1002,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xa8848b78ff7eb9a35ae00cd4ddfd68ec6a4b7a96df283a496358ef53845de470"
+      },
+      {
+        "Index": 3,
+        "Active": 1003,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xa60a6961f9a0e9a953230414b281ae57d47621028cf9738eedd5db13cdf843d7"
+      },
+      {
+        "Index": 4,
+        "Active": 1004,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x0ffa06eb196c051fcfb02f2f82d70a77cfae779cfc3a517c7b7e980fef30963c"
+      },
+      {
+        "Index": 5,
+        "Active": 1005,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xcf76e2ef761d4245e8177ae2cd5a7b15abe110de84731202b20a151539ba8dd3"
+      },
+      {
+        "Index": 6,
+        "Active": 1006,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xc8f136f228dd2705b1ad289e93865f4a40e9d18cc8554d4a1b4860e04e94ef2f"
+      },
+      {
+        "Index": 7,
+        "Active": 1007,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x1e083695d7b203da08729ec0ff39b397afb75421b8f3fbaf36d726af954b0540"
+      },
+      {
+        "Index": 8,
+        "Active": 1008,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x590d30d1f2b40dbfef6fba4369891060635d86506c38296827920ad8cac6f332"
+      },
+      {
+        "Index": 9,
+        "Active": 1009,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xbb8e0611ac607d44be3b471ca3699bfffe731b34bc7ee387b86a85a1a96cc368"
+      },
+      {
+        "Index": 10,
+        "Active": 1010,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x147c4bc4fff2e50ba51de6c82b1e757f7ff57b037038de6c14afe174dfe67a4d"
+      },
+      {
+        "Index": 11,
+        "Active": 1011,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x301d9d600e17e32c9e4a207403125be2879ab4af8dec0bb4e07f1ba303ff6a33"
+      },
+      {
+        "Index": 12,
+        "Active": 1012,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x9a06b69494c8746999d6ddab97223007a690ef152debaad54b146e0a50532925"
+      },
+      {
+        "Index": 13,
+        "Active": 1013,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x2b99854b6c0f422343c1c517505b596ec004a148f6cfedeb13328a5cb062808d"
+      },
+      {
+        "Index": 14,
+        "Active": 1014,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x52e2c64c45a9fa7cef017ff038e6c26532c83db621112913d085e5579c6f3fbc"
+      },
+      {
+        "Index": 15,
+        "Active": 1015,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x0ebf9395c4824e9f8e182c254f7e0e5552571d0cfd80b7b9bef1fb15492c5a90"
+      },
+      {
+        "Index": 16,
+        "Active": 1016,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xfb4b5cab9a1ec4a68dae121c893fdc3a445fa120e3eb4c8bf33eba0e1904e6aa"
+      },
+      {
+        "Index": 17,
+        "Active": 1017,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xd241378d3b0cd731c3c26a7241f2de017b2d1138e9ba87c1f96d8fc5f1a3eb84"
+      },
+      {
+        "Index": 18,
+        "Active": 1018,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xaa60e5ef02453e7c24e52c78bfc6866f5c1cfa0ad9084bc181dbca0fc8d2996b"
+      },
+      {
+        "Index": 19,
+        "Active": 1019,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x71ca44d14109dbd8d9c6cc94234511bce3c8ea5602780b12ce30fc067c2d0ba0"
+      },
+      {
+        "Index": 20,
+        "Active": 1020,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x1d1120bb1e1103fd8d8bc3b7702cd0f4534a2cd640bcd1c1d1476344573f717e"
+      },
+      {
+        "Index": 21,
+        "Active": 1021,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xc102605667e6d3d9275b41b48e8ca1be247f612706e40c7ba16848a1121d2f09"
+      },
+      {
+        "Index": 22,
+        "Active": 1022,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x82b8aa89a18913116dbde10092a950cb04f32c2f213156ba64c8c3f60d56622b"
+      },
+      {
+        "Index": 23,
+        "Active": 1023,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x52f0c6826e2275b2e5ecbf3d979f2a4522e805fd30fb0d088aea29d23b33cc1e"
+      },
+      {
+        "Index": 24,
+        "Active": 1024,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x68f17d2c16a09a7fce7a05251d987ffa920b7566ba4697ae143d355b06ef70df"
+      },
+      {
+        "Index": 25,
+        "Active": 1025,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x6365039dc3bb1416c1154acae5854e82a3ce7932055dc2f669f62e51c1b9d47c"
+      },
+      {
+        "Index": 26,
+        "Active": 1026,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x09de4b04838213a562b473b5e8bfd897503eca7adc184fb00cb54a6788c8c3e5"
+      },
+      {
+        "Index": 27,
+        "Active": 1027,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x190bdc3105f69f7e8fb30d2037caf50703431ebfee7710f0cb97943e7d5c04e2"
+      },
+      {
+        "Index": 28,
+        "Active": 1028,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x857e67d422eb787f7e0832a525be2fbc6edd9fa791e7317ea2bbb68c69ad2b63"
+      },
+      {
+        "Index": 29,
+        "Active": 1029,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x204171f6c6c95a16c81e0988386355bb3f24702d3ebe5feee86edc283e746ddb"
+      },
+      {
+        "Index": 30,
+        "Active": 1030,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x82bd8663053f78ac1c4bf6276bf770dc7e21052e66f56cc96d2c451072aba14a"
+      },
+      {
+        "Index": 31,
+        "Active": 1031,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xc5edff07bafeb7aeec9a25feb814154914e50ab7b9629c3bb5cb1cc9b9bc9f4d"
+      },
+      {
+        "Index": 32,
+        "Active": 1032,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x07fb81c4d0875efebadf5349408c3ee0382fb0388fb16a586c950c7ae4a83c24"
+      },
+      {
+        "Index": 33,
+        "Active": 1033,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x73102d77992942457b6ba92ff3a98d7b4b92705333409f0a96ae16983d257656"
+      },
+      {
+        "Index": 34,
+        "Active": 1034,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xe4669a39c02def69ee2467b1d49130cb4a2e9604a453776b88e2fee644181432"
+      },
+      {
+        "Index": 35,
+        "Active": 1035,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xf7eb5dc75c8863a982fbd2b052a3a62bcfd6319189b13c2cc3a60a3a668276d3"
+      },
+      {
+        "Index": 36,
+        "Active": 1036,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x9e245b7bd55cfaf7aef5f4530b395d1fe0d33b6aa8f0f68fafc5744d950168a3"
+      },
+      {
+        "Index": 37,
+        "Active": 1037,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xe4579fbab0e9d0d478b638d0cec5cacce7c117d6a6f74a1680f22d5bb1b7850b"
+      },
+      {
+        "Index": 38,
+        "Active": 1038,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x17cc657aff7f95e09764819d73f58ad53dc95a1b1459142c7bf3cc8d2a7eb94d"
+      },
+      {
+        "Index": 39,
+        "Active": 1039,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xf5a04d4f2314291e9e9ef6fb1070d5122755fe1efc5956a90da1898eb47feaf8"
+      },
+      {
+        "Index": 40,
+        "Active": 1040,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xadb0302074b1a624d1d557e0c5ee6aa8d1f7d03aade8fbac743cfcf6b98d208e"
+      },
+      {
+        "Index": 41,
+        "Active": 1041,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x82f6c0329f2c932e7955f5ba5bcde78a6626c25bb4f5bfa12588f0eab02cd954"
+      },
+      {
+        "Index": 42,
+        "Active": 1042,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xc252a40c78dea11830fc111d2749e67703beebdcc7d546b6cc22b9f746f99da5"
+      },
+      {
+        "Index": 43,
+        "Active": 1043,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x1ee9959827b9ca9231109a77e83341cdced1583bc1c55e5653b26019cab3ef97"
+      },
+      {
+        "Index": 44,
+        "Active": 1044,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x168972aef4c480c07bc1fbe8aa427c9981a98f95ab7c968ad597de2fe9834dac"
+      },
+      {
+        "Index": 45,
+        "Active": 1045,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x0298b5ce96cc7c46077054741db03454e9fbe18f995d27895e3858550433971b"
+      },
+      {
+        "Index": 46,
+        "Active": 1046,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xd57e0fd85e672534dd1f14c5075d36eb7b6e4b1dbd4b84a7ab643a5d40ec7abf"
+      },
+      {
+        "Index": 47,
+        "Active": 1047,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x2131cfa5ff634d110040f3997b013cba60e576bc40534819fa6035d8adf5104b"
+      },
+      {
+        "Index": 48,
+        "Active": 1048,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x87b16518eb5b5a05ab1402c9ed9a9409aa3165ebdfb0af52de5d8a3bccc89b3c"
+      },
+      {
+        "Index": 49,
+        "Active": 1049,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x5eb2149e283664b8ff14edd2e432fa210321e87d99309c54a60e4d7133e5a420"
+      },
+      {
+        "Index": 50,
+        "Active": 1050,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x99d71875d461a90b0b0070eb7c8ef44828ca9c536707bcf274dd4b276d81b79e"
+      },
+      {
+        "Index": 51,
+        "Active": 1051,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x72edf4700ce16bb19f987cf75af925d3c0fee56c97467c00178491e33b961eb0"
+      },
+      {
+        "Index": 52,
+        "Active": 1052,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x8c28086ded53fa9f125991321ec20dd938b0d7e65ffa57e3b17642823ab1158c"
+      },
+      {
+        "Index": 53,
+        "Active": 1053,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x4648cb0e4def7da7a78196ed5655693702f96115a1d0e36b8724d3faa1922071"
+      },
+      {
+        "Index": 54,
+        "Active": 1054,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xa5773086f23d351d991d6af3924bb490158d862f44fe07b2d7d6673f63311cd0"
+      },
+      {
+        "Index": 55,
+        "Active": 1055,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x8a6105d7ed548c4d8c7751b1da8906f2ec9dd41bf24db7bb385c047321a5b1f6"
+      },
+      {
+        "Index": 56,
+        "Active": 1056,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x63eccbed737b98b7cae2f4968870b13ead4598b46513a349f85dd44ba7a14728"
+      },
+      {
+        "Index": 57,
+        "Active": 1057,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xb57889612b3d36442981218a2297f4e81f2665d7311078ff92f2ce557837b3e8"
+      },
+      {
+        "Index": 58,
+        "Active": 1058,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x74c176efb87aeb87368f1b4fed843934b0c8709467d9858532565a9808e28776"
+      },
+      {
+        "Index": 59,
+        "Active": 1059,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x365e232acdd1112d37fa33aba1917af57b0571810f6333873468918f41d7a3ce"
+      },
+      {
+        "Index": 60,
+        "Active": 1060,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x4e8610c579bf67f4f0fb467c14cd2c5a6d529dee2b47615b8011e41d9c530db9"
+      },
+      {
+        "Index": 61,
+        "Active": 1061,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x27b8835585873ea82ed3a427fbe52ab39aa80804bf1db81955d38905cda61f07"
+      },
+      {
+        "Index": 62,
+        "Active": 1062,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x533423661ca7785fd77f212d5ff02d3666d3bcb5e175c76ae8ace8dae0aeb82b"
+      },
+      {
+        "Index": 63,
+        "Active": 1063,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x55a1412251610ef65f19461492e5de02611bb1f7b590237ec99fd8d76bfa234d"
+      }
+    ],
+    "Found": true,
+    "Winner": 45,
+    "Paid": 200,
+    "Comparisons": 63,
+    "ScoreCount": 64,
+    "AmountCount": 64
+  },
+  {
+    "Name": "next height",
+    "ParentBlockID": "0x0707070707070707070707070707070707070707070707070707070707070707",
+    "Height": 18,
+    "MinBond": 1000,
+    "MaxBid": 200,
+    "MaxBondGwei": 10000,
+    "MaxBondBoostBPS": 0,
+    "Bids": [
+      {
+        "Index": 0,
+        "Active": 1000,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x717229a61a8ea2e88a05d147983830ea6b09a8ddb75702060c3c1be6caf24501"
+      },
+      {
+        "Index": 1,
+        "Active": 1001,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xb29efce6cf2cdd0801befc4679c8e54da1cbeb5344651501b6afe21047deec7f"
+      },
+      {
+        "Index": 2,
+        "Active": 1002,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xf05db3b10fe4cd7676e6606c9b510cbed87e820ae3d40cded3f1d3227c8e2fde"
+      },
+      {
+        "Index": 3,
+        "Active": 1003,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xac7873ad51e19230ec09bcd616604680fb9c1e63c6cc7d40a094ce7e5e97ab7f"
+      },
+      {
+        "Index": 4,
+        "Active": 1004,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x9fbaf66d75a44202937369addba3e602f568c8868d80cc3d63ee284ce2930c4e"
+      },
+      {
+        "Index": 5,
+        "Active": 1005,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x917aa354715109264f0bb01e798b83187e1fd8339e60fa2d9cf76525e632334e"
+      },
+      {
+        "Index": 6,
+        "Active": 1006,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xa3d798b25a073506bbe34915412221ec38564f1e5bfa70f36184fb6c870f912c"
+      },
+      {
+        "Index": 7,
+        "Active": 1007,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xd0ace0c1ec08dcbbba7e70110e74bd18472a37181ae7bc5bb8973aa6a1969668"
+      },
+      {
+        "Index": 8,
+        "Active": 1008,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x31abf5cc3d15d8d5ca68cf5646efdf1b8f5587f48c049e0dba92e7a247d0d8fa"
+      },
+      {
+        "Index": 9,
+        "Active": 1009,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x2cbd7b533b34e3a73bf210054e59a226addd3cd77ad68bbfd7dc25d21a0feab6"
+      },
+      {
+        "Index": 10,
+        "Active": 1010,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xa4510f596e1d398fcb64ab7f1ed58662a82efa96df7cf9f40240a0d5a95fd25f"
+      },
+      {
+        "Index": 11,
+        "Active": 1011,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x6ef8e27e84015931cda764f85b05413faecaca844271a4b074c9588719d887e3"
+      },
+      {
+        "Index": 12,
+        "Active": 1012,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x77fe903231e489730b9c39dd2751c8e76a3329c51e0264ff9fb72875ba582ef0"
+      },
+      {
+        "Index": 13,
+        "Active": 1013,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x85f36b73d99a3b0142c164e86407b6b0e4fc6488e9517910efa62f57775b32fa"
+      },
+      {
+        "Index": 14,
+        "Active": 1014,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xfceb7efb4792add458790d550c1bfe6e94ac7e4090da47265924e732c7ae1e8a"
+      },
+      {
+        "Index": 15,
+        "Active": 1015,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xb7049fb1eb2f3f87db60778f89ceaac46a08c5370b058fb7bad66aa51edcfae9"
+      },
+      {
+        "Index": 16,
+        "Active": 1016,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xbed3c79974c5a1cc7072604a0565206d568b501fe0e2dd71dcbd9222a5284f49"
+      },
+      {
+        "Index": 17,
+        "Active": 1017,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x326fb75520b3b9de5cbb11ae147c85e018757d297829254b791f59bcb825f082"
+      },
+      {
+        "Index": 18,
+        "Active": 1018,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x54a59a21f50dabf3b3c8d6d2d2254c76de7f1b25f034f97afe21a85c3cd1bd1b"
+      },
+      {
+        "Index": 19,
+        "Active": 1019,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x064e163b328065457190d836582803208932e669b4c319f52b91f70d6934f7fa"
+      },
+      {
+        "Index": 20,
+        "Active": 1020,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x464ede808edb06427b7a551cac86bc3d7367d4da8573aba16783a11adede64e3"
+      },
+      {
+        "Index": 21,
+        "Active": 1021,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x6a38bb767a299bac3240e1cad7a33aa64abc32d1d7606087e38dbddff21a1d9e"
+      },
+      {
+        "Index": 22,
+        "Active": 1022,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xb25327047fe7ac9565ccd70bcc0185acaf14d1347cdb26d816e8c1a87214624d"
+      },
+      {
+        "Index": 23,
+        "Active": 1023,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x1c618560869ab4d695cef57b0813b57e0cc510aa10320555c1144f9bba123ad9"
+      },
+      {
+        "Index": 24,
+        "Active": 1024,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x6fb93fdf7fe5be38dd777934bdcaffd4c7c747afe1d94773294e36dce3e18311"
+      },
+      {
+        "Index": 25,
+        "Active": 1025,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xb8bb7bf28d38bc9cee55c53ccef1e41f3b83aae607f16910d6d7742d1f27b755"
+      },
+      {
+        "Index": 26,
+        "Active": 1026,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xaa30e0ac3de6596ca96f1003f9c586fa766745653f15b0db3cbdbac479752b93"
+      },
+      {
+        "Index": 27,
+        "Active": 1027,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xd5cf02685e97fd489b5aeb498ae8cf6365143b9db5c924d23ceb5bd98593baac"
+      },
+      {
+        "Index": 28,
+        "Active": 1028,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x952310f592dd7934dcd695d57413533a30b2ab4d0460197a4c682088fdf12c2a"
+      },
+      {
+        "Index": 29,
+        "Active": 1029,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xe24e20677201624fae0232dd7f2d6f91dcc784e857cf8400b159d1930d984c38"
+      },
+      {
+        "Index": 30,
+        "Active": 1030,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xfe507f875dce9edcdd41b4a708fb46de7be780ca9f67b94167b66bae5df8989c"
+      },
+      {
+        "Index": 31,
+        "Active": 1031,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x0205c889a4bdccc97be65aeb1d77a90442298d5456a4dc4a91432832dccd5228"
+      },
+      {
+        "Index": 32,
+        "Active": 1032,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x42a672d3672e1e73358afe6e0b08ae476c66c0999a86f9dc3c98fa0e4c3d1dd1"
+      },
+      {
+        "Index": 33,
+        "Active": 1033,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xa730e02d44c77e5dd7edd627df7de246f2a776c9e43acb05258c44566f48c428"
+      },
+      {
+        "Index": 34,
+        "Active": 1034,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x9de4865516e71b563a79afb7de3e94b9f55d30fab2c7799a4673ed5553790169"
+      },
+      {
+        "Index": 35,
+        "Active": 1035,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x8a18b1b0438439d61b636872a11fd42764ce4d8e72bb971d72be7f386035c72f"
+      },
+      {
+        "Index": 36,
+        "Active": 1036,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xee60e92616080c985854d1528d4d7022d230da132b90f8ce6e367da969fb1876"
+      },
+      {
+        "Index": 37,
+        "Active": 1037,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x63d1bce34053652f3b80815a04ee77745405d4fd22ab06ef41da8fa1ed2d2b08"
+      },
+      {
+        "Index": 38,
+        "Active": 1038,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x5b1d13b952185fcd5275753af5cc68cc909772a027b3e4a7e04d04f309cd0436"
+      },
+      {
+        "Index": 39,
+        "Active": 1039,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x4699e7ec8f376911bc13f385319a3e467b46d25d136b072ee2605a7716e46738"
+      },
+      {
+        "Index": 40,
+        "Active": 1040,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xcac3f6a57c68fb74a091ba680522060828a5d2b628d9c250b5f8396e3007c7c7"
+      },
+      {
+        "Index": 41,
+        "Active": 1041,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x84ee9ca2c238536de4599e4fbba71fdea5e013157512da9e420eb560dd0776e7"
+      },
+      {
+        "Index": 42,
+        "Active": 1042,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x6077ccf8b374c00a58b215d570eb50fc057d8daedc88f00a4caf6875fbd060b4"
+      },
+      {
+        "Index": 43,
+        "Active": 1043,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x3cd49416332dd11a00011fea88c5eaf3c139c585ec20eea6690f2b93f6a9d562"
+      },
+      {
+        "Index": 44,
+        "Active": 1044,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xb60c4e26dd275843f66e78c1f52c54bfc6f38cdb5a471929d34896d66ef3d607"
+      },
+      {
+        "Index": 45,
+        "Active": 1045,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xd31b6f322fe3365f054ee6b6c8bb871605bebca7a7f7c2f8fa56afe4f4523dc3"
+      },
+      {
+        "Index": 46,
+        "Active": 1046,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x307be61e03ea0ca2831f65980d1c7d27974c0ec3aaba754522670786f0f09ee6"
+      },
+      {
+        "Index": 47,
+        "Active": 1047,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xedc75e2a76995355715127355dfca19e2b5a3678f693c74b560e5d0968c3682a"
+      },
+      {
+        "Index": 48,
+        "Active": 1048,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x2a05aa8ce881503a4af58740cf38a828c4d0ac3c5357be47137cf177c60a5ecb"
+      },
+      {
+        "Index": 49,
+        "Active": 1049,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x2fbb4423afb9b9398b5cc609671630f79077facac63eef160b5dcba346621095"
+      },
+      {
+        "Index": 50,
+        "Active": 1050,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xceb6de0e984aa78373f5f1cb8a6a74166f16f934ed247534aa9b3927731ca998"
+      },
+      {
+        "Index": 51,
+        "Active": 1051,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xead265c8bc14b088ce41d746c5cf0cadbe7501adc862b4a8535b597aea4a3f76"
+      },
+      {
+        "Index": 52,
+        "Active": 1052,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x31b43a75ea0e21c2a66aca1ed9edab0fd1248060d14f780dac45cd85a228c345"
+      },
+      {
+        "Index": 53,
+        "Active": 1053,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xffbeeeda57efa52e4a5e6adf99bebe57adc28606a40d17f0b98611b40c70cda8"
+      },
+      {
+        "Index": 54,
+        "Active": 1054,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x21f9e2aa2989d8364ecbd6b2ce277ba145014fe006820114032d7b99099d1992"
+      },
+      {
+        "Index": 55,
+        "Active": 1055,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x3a9d0f89d585fa1b7f7e2331cf11836a61b497946d3581e6687b1e766e07c29b"
+      },
+      {
+        "Index": 56,
+        "Active": 1056,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x6ea2ff872073209e18bdbb884271f73070e12964866592dba22b1ee7a5e9cbc4"
+      },
+      {
+        "Index": 57,
+        "Active": 1057,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x4e1ec64bfb7d1a06b637c784834d3f3701299a79e50298d3137347da2f72386d"
+      },
+      {
+        "Index": 58,
+        "Active": 1058,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x8fc88fecc327eb4b9c1b1ce1289c4e5c4d2225e218baeb33a7652ca776b83597"
+      },
+      {
+        "Index": 59,
+        "Active": 1059,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x55cf2522fe69eb46c4ae01dc83a886e9ec5fcc46676203ff9d8ebe13a635b366"
+      },
+      {
+        "Index": 60,
+        "Active": 1060,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xc06f19e87baf9694c5d3e2f536fb814716ba1373bd012a66ff269150e564e182"
+      },
+      {
+        "Index": 61,
+        "Active": 1061,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x82a076702eaebea3f1987cc6d6e72f0592816b8406f9790c4fa3ad7c62ba5183"
+      },
+      {
+        "Index": 62,
+        "Active": 1062,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0xc12726f3d8487c63d9e09bd7c37920a62ef3305da1f918ad66792b331b29c831"
+      },
+      {
+        "Index": 63,
+        "Active": 1063,
+        "BidBalance": 200,
+        "Amount": 200,
+        "Valid": true,
+        "Score": "18000000000",
+        "TieHash": "0x0ac130ecb2494780a7c95815d2f53e36e413efe940906cf242665eb961cc6d94"
+      }
+    ],
+    "Found": true,
+    "Winner": 31,
+    "Paid": 200,
+    "Comparisons": 63,
+    "ScoreCount": 64,
+    "AmountCount": 64
+  }
+]

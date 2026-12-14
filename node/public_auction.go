@@ -100,7 +100,7 @@ func (n *Node) observeInstalledNotice(a *protocol.PublicAuction, verifyRoute fun
 	if verifyRoute != nil {
 		if err := verifyRoute(consensus.RouteAuthority{
 			Instance: r.Open.Instance, SignaturePolicy: policy, PublicKey: n.PublicKey,
-			Operators: map[uint64]protocol.KeyRecord{0: ref},
+			Validator: ref,
 		}); err != nil {
 			return err
 		}

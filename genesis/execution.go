@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/metisl2/metis/execution"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
@@ -118,6 +121,14 @@ func executionGenesis(m Manifest, o origin, artifacts string) (*core.Genesis, er
 	escrow := alloc[a.L2DepositEscrow]
 	if crypto.Keccak256Hash(escrow.Code) != development.DepositEscrowCodeHash {
 		return nil, errors.New("unapproved deposit escrow runtime")
+	}
+	_, _, _, byMember, err := m.principalQueues(o.Timestamp)
+	if err != nil {
+		return nil, err
+	}
+	for j := range m.Sequencers {
+		i := uint64(j)
+		maps.Copy(alloc[a.L2RequestHub].Storage, execution.HubIdentitySlots(m.initialMember(i, byMember[i]).HubIdentity(i)))
 	}
 	if m.Migration != nil && len(m.Migration.Principals) > 0 {
 		// The approved Hub layout packs exported and allocated uint64 counters at slot 3.

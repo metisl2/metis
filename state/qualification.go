@@ -2,7 +2,6 @@ package state
 
 import (
 	"encoding/hex"
-	"errors"
 
 	"github.com/metisl2/metis/protocol"
 )
@@ -10,52 +9,45 @@ import (
 type QualificationMember struct {
 	Bond
 	Discipline
+	Role SequencerRole
 }
 type QualificationStatement struct {
-	Network                                   protocol.NetworkInstanceID
-	PreRoot, PostRoot                         ConsensusStateRoot
-	MemberCount, BondWrites, DisciplineWrites int
+	Network           protocol.NetworkInstanceID
+	PreRoot, PostRoot ConsensusStateRoot
+	OpenTime          uint64
+	Active            []uint64
 }
 type QualificationWitness struct {
-	MinBond, MaxBid uint64
-	Members         []QualificationMember
-	Bitmap, Helpers string
+	MinBond, MaxBid, MaxBondGwei, MaxBondBoostBPS, LastSequencerIndex uint64
+	Registered                                                        []uint64
+	Members                                                           []QualificationMember
+	Bitmap, Helpers                                                   string
 }
 type QualificationInterval struct {
 	Public  QualificationStatement
 	Witness QualificationWitness
 }
 
-// QualificationInterval opens the authenticated member count, threshold and
-// every permanent index. The resulting root precedes any outcome-specific work.
-func (parent BidState) QualificationInterval() (*QualificationInterval, error) {
-	parent.Tree.Track()
-	next, err := parent.beginHeight()
-	if err != nil {
+// QualificationInterval authenticates every registered member without writing the parent.
+func (parent BidState) QualificationInterval(openTime uint64) (*QualificationInterval, error) {
+	if err := parent.validateRegistered(); err != nil {
 		return nil, err
 	}
-	public := QualificationStatement{Network: parent.Tree.network, PreRoot: parent.Tree.Root(), PostRoot: next.Tree.Root(), MemberCount: len(parent.Members)}
-	witness := QualificationWitness{MinBond: parent.MinBond, MaxBid: parent.MaxBid}
+	public := QualificationStatement{parent.Tree.network, parent.Tree.Root(), parent.Tree.Root(), openTime, parent.ActiveSequencerIndices(openTime)}
+	witness := QualificationWitness{MinBond: parent.MinBond, MaxBid: parent.MaxBid, MaxBondGwei: parent.MaxBondGwei, MaxBondBoostBPS: parent.MaxBondBoostBPS, LastSequencerIndex: parent.LastSequencerIndex, Registered: append([]uint64{}, parent.Registered...), Members: []QualificationMember{}}
 	paths := accessSet{}
 	open := func(ns uint16, key []byte) {
 		paths[hash(keyDomain, parent.Tree.network[:], le16(ns), key)] = struct{}{}
 	}
 	open(AuctionNamespace, nil)
 	open(LastIndexNamespace, nil)
-	for i := uint64(1); i <= uint64(len(parent.Members)); i++ {
+	open(RegisteredNamespace, nil)
+	for _, i := range parent.Registered {
 		m := parent.Members[i]
-		witness.Members = append(witness.Members, QualificationMember{m.Bond, m.Discipline})
-		open(SequencerBondNamespace, indexKey(i))
-		open(DisciplineNamespace, indexKey(i))
-		if next.Members[i].Bond != m.Bond {
-			public.BondWrites++
+		witness.Members = append(witness.Members, QualificationMember{m.Bond, m.Discipline, m.Role(m.Key.KeyID)})
+		for _, ns := range []uint16{IdentityNamespace, SequencerBondNamespace, DisciplineNamespace} {
+			open(ns, indexKey(i))
 		}
-		if next.Members[i].Discipline != m.Discipline {
-			public.DisciplineWrites++
-		}
-	}
-	if len(next.Tree.access) != public.BondWrites+public.DisciplineWrites {
-		return nil, errors.New("qualification wrote unrelated paths")
 	}
 	f := parent.Tree.frontier(paths)
 	witness.Bitmap = hex.EncodeToString(f.Bitmap)

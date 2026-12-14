@@ -78,10 +78,17 @@ func ValidatePublicKeyPreimage(network NetworkInstanceID, algorithm uint16, id H
 	return nil
 }
 
-// Index zero denotes the initial validator. Other indices register sequencers.
-func GenesisProofDigest(network NetworkInstanceID, index uint64, owner, beneficiary common.Address, key SigningKey) common.Hash {
+// The Validator has no index or Owner in the shared role preimage.
+func ValidatorGenesisProofDigest(network NetworkInstanceID, beneficiary common.Address, key SigningKey) common.Hash {
+	return genesisProofDigest(network, ValidatorRole, 0, common.Address{}, beneficiary, key)
+}
+func SequencerGenesisProofDigest(network NetworkInstanceID, index uint64, owner, beneficiary common.Address, key SigningKey) common.Hash {
+	return genesisProofDigest(network, SequencerRole, index, owner, beneficiary, key)
+}
+func genesisProofDigest(network NetworkInstanceID, role byte, index uint64, owner, beneficiary common.Address, key SigningKey) common.Hash {
 	id := key.ID(network)
 	b := append([]byte{}, network[:]...)
+	b = append(b, role)
 	b = binary.LittleEndian.AppendUint64(b, index)
 	b = append(b, owner[:]...)
 	b = append(b, beneficiary[:]...)

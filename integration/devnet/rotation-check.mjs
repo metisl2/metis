@@ -9,12 +9,12 @@ import {
   createPublicClient,
   custom,
   decodeEventLog,
-  encodeFunctionData,
   keccak256,
   parseAbi,
   toEventSelector,
   toHex,
 } from "viem";
+import { encodeSetParameters } from "../../sdk/execution.ts";
 import { privateKeyToAccount } from "viem/accounts";
 import {
   getKeyRevealDAFee,
@@ -39,6 +39,7 @@ const {
   L2DepositEscrow: escrow,
   L2OperationsVault: operationsVault,
 } = json("genesis/profile.json").SystemAddresses;
+const admin = privateKeyToAccount(toHex(4, { size: 32 }));
 const owner = privateKeyToAccount(toHex(3, { size: 32 }));
 const newKey = toHex(9, { size: 32 });
 const next = privateKeyToAccount(newKey);
@@ -47,7 +48,7 @@ const rpc = async (name, method, ...params) => {
   if (r.error) throw Error(method + ": " + r.error.message);
   return r.result;
 };
-const role = () => rpc("full", "metis_getSequencer", "0x1");
+const role = () => rpc("full", "metis_getSequencer", "0x0");
 const failures = [];
 try {
   prepareFixture(root, "25600", true);
@@ -91,10 +92,14 @@ try {
   assert.equal(before.owner.toLowerCase(), owner.address.toLowerCase());
   assert.equal(before.operator, manifest.Sequencers[0].Key);
   assert.equal(before.operatorAlgorithm, manifest.Sequencers[0].Algorithm);
-  assert.equal(await rpc("full", "metis_getSequencer", "0x0"), null);
+  assert.equal(await rpc("full", "metis_getSequencer", "0x2"), null);
   const custody = await rpc("full", "metis_getCustody");
   assert.deepEqual(custody.head, before.head);
-  const other = await rpc("full", "metis_getSequencer", "0x2");
+  const other = await rpc("full", "metis_getSequencer", "0x1");
+  assert.equal(
+    BigInt(custody.bidBalanceGwei),
+    BigInt(before.bidBalanceGwei) + BigInt(other.bidBalanceGwei),
+  );
   assert.equal(BigInt(custody.bondGwei), BigInt(before.activeGwei) + BigInt(other.activeGwei));
   const member = join(root, "sequencer-a");
   const configPath = join(member, "operator.json");
@@ -139,15 +144,12 @@ try {
   const refund = next.address;
   const rotation = prepareSequencerKeyRotation(hub, {
     daFeeWei,
-    entity: 1n,
+    entity: 0n,
     keyID,
     refund,
     tipWei,
   });
-  const hubABI = parseAbi([
-    "function BATCH_SIZE() view returns (uint256)",
-    "function request(uint8 kind,uint64 entity,address recipient,uint64 amountGwei) returns (uint64)",
-  ]);
+  const hubABI = parseAbi(["function BATCH_SIZE() view returns (uint256)"]);
   const prefixLength = Number(
     await client.readContract({ address: hub, abi: hubABI, functionName: "BATCH_SIZE" }),
   );
@@ -160,34 +162,65 @@ try {
     maxFeePerGas: 3_000_000_000n,
     maxPriorityFeePerGas: 6n,
   };
-  const rotationNonce = nonce + prefixLength;
+  assert.equal(manifest.HubOwner.toLowerCase(), admin.address.toLowerCase());
+  const funding = await owner.signTransaction({
+    ...transaction,
+    nonce,
+    to: admin.address,
+    value: 120_000_000_000_000_000n,
+  });
+  const fundingHash = await rpc("full", "eth_sendRawTransaction", funding);
+  await start(root, "validator", join(root, "source"), 1);
+  for (const name of ["sequencer-a", "sequencer-b", "full"]) {
+    const funded = await waitFor(
+      () => rpc(name, "eth_getTransactionReceipt", fundingHash),
+      "Hub administrator funded",
+    );
+    assert.equal(funded.status, "0x1");
+  }
+  await stop(root, "validator");
+  const parent = await api(root, "sequencer-a", "/head");
+  const rotationNonce = nonce + 1;
+  const adminNonce = Number(
+    BigInt(await rpc("full", "eth_getTransactionCount", admin.address, "latest")),
+  );
   const tx = await owner.signTransaction({ ...transaction, ...rotation, nonce: rotationNonce });
   const budget = await rpc("sequencer-a", "metis_estimateTransactionFees", owner.address, tx);
-  assert.equal(budget.parentBlockId, before.head.BlockID);
+  assert.equal(budget.parentBlockId, parent.BlockID);
   assert.ok(BigInt(budget.gas) <= gas);
-  const claimBid = encodeFunctionData({
-    abi: hubABI,
-    functionName: "request",
-    args: [3, 0n, owner.address, 1n],
-  });
+  const unchangedPolicy = encodeSetParameters(
+    2n,
+    [
+      manifest.MinBondGwei,
+      manifest.MaxBidGwei,
+      manifest.Economics.SlashGwei,
+      manifest.MaxBondGwei,
+      manifest.MaxBondBoostBPS,
+    ].map(BigInt),
+  );
   const prefixHashes = [];
   for (let i = 0; i < prefixLength; i++) {
-    const raw = await owner.signTransaction({
+    const raw = await admin.signTransaction({
       ...transaction,
+      maxPriorityFeePerGas: 7n,
       to: hub,
-      data: claimBid,
-      nonce: nonce + i,
+      data: unchangedPolicy,
+      nonce: adminNonce + i,
     });
     prefixHashes.push(await rpc("full", "eth_sendRawTransaction", raw));
   }
   const hash = await rpc("full", "eth_sendRawTransaction", tx);
   await waitFor(async () => {
     const next = await Promise.all(
-      ["sequencer-a", "sequencer-b"].map((name) =>
-        rpc(name, "eth_getTransactionCount", owner.address, "pending"),
-      ),
+      ["sequencer-a", "sequencer-b"].map(async (name) => {
+        const pending = (sender) => rpc(name, "eth_getTransactionCount", sender, "pending");
+        return (
+          BigInt(await pending(owner.address)) === BigInt(rotationNonce + 1) &&
+          BigInt(await pending(admin.address)) === BigInt(adminNonce + prefixLength)
+        );
+      }),
     );
-    return next.every((value) => BigInt(value) === BigInt(rotationNonce + 1));
+    return next.every(Boolean);
   }, "both Sequencers have the complete Hub prefix and rotation");
   await start(root, "validator", join(root, "source"), 1);
   const receipt = await waitFor(
@@ -208,7 +241,7 @@ try {
   assert.equal(submittedFee.daFee, daFeeWei);
   assert.equal(submittedFee.tip, tipWei);
   const sequence = toHex(submittedFee.sequence);
-  assert.deepEqual(await rpc("full", "metis_getSequencer", "0x1", "0x1"), before);
+  assert.deepEqual(await rpc("full", "metis_getSequencer", "0x0", "0x1"), before);
   assert.deepEqual(await rpc("full", "metis_getCustody", "0x1"), custody);
   const pending = await waitFor(async () => {
     const r = await rpc("full", "metis_getRequest", sequence);
@@ -253,7 +286,7 @@ try {
   }, "rotated public operator");
   let revealHeight = pending.Head.H + 1;
   while (revealHeight < rotated.head.H) {
-    if ((await rpc("full", "metis_getSequencer", "0x1", toHex(revealHeight))).operator === operator)
+    if ((await rpc("full", "metis_getSequencer", "0x0", toHex(revealHeight))).operator === operator)
       break;
     revealHeight++;
   }
@@ -275,7 +308,10 @@ try {
   };
   assert.equal(await delta(escrow), -tipWei);
   assert.equal(await delta(operationsVault), 0n);
-  assert.equal(await delta(revealBlock.miner), tipWei);
+  const prior = await rpc("full", "metis_getCustody", toHex(revealHeight - 1));
+  const reward = BigInt(manifest.Economics.FixedRewardGwei);
+  const paid = BigInt(prior.rewardPoolGwei) >= reward ? reward : 0n;
+  assert.equal(await delta(revealBlock.miner), tipWei + paid * 1_000_000_000n);
   const { Flows } = await rpc("full", "metis_getFeeVaults", {
     blockHash: revealBlock.hash,
     requireCanonical: true,
@@ -290,6 +326,12 @@ try {
   const submissionHeight = submissionFlows.InstalledAt.H;
   const queued = await rpc("full", "metis_getKeyRevealFee", sequence, toHex(submissionHeight));
   assert.equal(queued.status, "0x1");
+  const queuedRequest = await rpc("full", "metis_getRequest", sequence, toHex(submissionHeight));
+  assert.equal(queuedRequest.phase, "queued");
+  assert.equal(queuedRequest.Status, null);
+  assert.equal(queuedRequest.Entity, "0x0");
+  assert.deepEqual(queuedRequest.keyRevealFee, queued);
+  assert.equal(pending.phase, "consumed");
   const admission = await rpc("full", "metis_getRequest", sequence, pending.pendingSinceH);
   assert.ok(BigInt(receipt.blockNumber) < BigInt(admission.Head.E));
   const admissionFlows = await rpc("full", "metis_getFeeVaults", {
@@ -402,7 +444,7 @@ try {
     const latest = (await api(root, "full", "/head")).E;
     while (cursor < latest) {
       const block = await rpc("full", "eth_getBlockByNumber", toHex(++cursor), false);
-      if (block.miner.toLowerCase() === next.address.toLowerCase()) return block;
+      if (block.miner.toLowerCase() === before.beneficiary.toLowerCase()) return block;
     }
     return false;
   }, "replacement operator produces NORMAL through secondary relay");
@@ -439,7 +481,7 @@ try {
   const finalSource = await rpc("full", "metis_getPublishedAnchor", toHex(h.H), key);
   assert.equal(await rpc("archive-b", "metis_getSignedRecord", toHex(revealHeight)), signed);
   assert.ok(
-    (await rpc("archive-b", "metis_getSequencer", "0x1", toHex(revealHeight))).operator ===
+    (await rpc("archive-b", "metis_getSequencer", "0x0", toHex(revealHeight))).operator ===
       operator,
     "late Archive independently installs the successor key",
   );

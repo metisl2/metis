@@ -21,7 +21,7 @@ import (
 )
 
 // Count the entire authenticated parent inventory independently of the next
-// block's access set. Both archived H4 candidates start at this same parent.
+// block's access set. Both archived H6 candidates start at this same parent.
 func TestSameParentWitnessBound(t *testing.T) {
 	t.Parallel()
 	img := testgenesis.Approved(t)
@@ -36,7 +36,7 @@ func TestSameParentWitnessBound(t *testing.T) {
 		dir := t.TempDir()
 		testarchive.Extract(t, "../spec/testvectors/"+sample+"/history.tar.gz", dir)
 		if len(inputs) == 0 {
-			if err := n.ReplayDirectory(t.Context(), dir, 3, nil); err != nil {
+			if err := n.ReplayDirectory(t.Context(), dir, 5, nil); err != nil {
 				t.Fatal(err)
 			}
 			for h := uint64(1); h <= n.Head().H; h++ {
@@ -57,7 +57,7 @@ func TestSameParentWitnessBound(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		b, err := storage.ReadReplayBundle(root, 4)
+		b, err := storage.ReadReplayBundle(root, 6)
 		_ = root.Close()
 		if err != nil {
 			t.Fatal(err)

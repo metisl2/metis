@@ -67,6 +67,24 @@
       "opening": "full execution, legal size"
     }
   ],
+  "auction": {
+    "group2": ["minBondGwei","maxBidGwei","slashGwei","maxBondGwei","maxBondBoostBPS"],
+    "maxBondBoostBPSLimit": 2000,
+    "maxRegisteredSequencers": 64,
+    "maxProposalChecksPerMember": 256,
+    "budgetGwei": "min(parent.maxBidGwei, parent.member.bidBalanceGwei)",
+    "score": "B * ((maxBondGwei - minBondGwei) * 10000 + (min(activeGwei,maxBondGwei) - minBondGwei) * maxBondBoostBPS)",
+    "ordering": ["score descending","B descending","tieScore ascending","index ascending"]
+  },
+  "endBlock": {
+    "reservedRequestKinds": [3,4],
+    "memberRequestSlotKinds": [0,2,5,11,12,13,14,16,17],
+    "newRequestKinds": {"16":"TopUpBid","17":"WithdrawBidBalance","18":"ForceRemoveSequencer"},
+    "maxIdentityUpdates": 48,
+    "postIndex": "transactionCount + 1",
+    "steps": ["credit fixed reward and winning price","resolve deposits","resolve key reveal fees","sync changed identities in ascending order"],
+    "withdrawals": "parent FIFO principal only, global index starts at zero, validatorIndex is the permanent member index"
+  },
   "minimumBidGwei": 0,
   "tieScore": "Keccak256(ASCII(METIS_BID_TIE_V1) || ParentBlockID[32] || LE64(H) || LE64(SequencerIndex))"
 }

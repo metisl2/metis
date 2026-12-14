@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -13,6 +14,7 @@ import (
 	"github.com/pk910/dynamic-ssz/sszutils"
 
 	"github.com/metisl2/metis/internal/testarchive"
+	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
@@ -21,23 +23,22 @@ import (
 func TestArchiveReplayCapacity(t *testing.T) {
 	t.Chdir("../..")
 	for _, tc := range []struct {
-		name, file string
-		heights    uint64
+		name, file       string
+		heights, gasUsed uint64
 	}{
-		{"full-block", "full-block-interval/history.tar.gz", 4},
-		{"state-block", "state-block-interval/history.tar.gz", 4},
-		{"source", "source-history.tar.gz", 5},
-		{"distributed", "distributed-history.tar.gz", 8},
-		{"recovery", "requests/TestMaximumRecoveryRecords.json.gz", 6},
+		{"full-block", "full-block-interval/history.tar.gz", 6, 60_000_000},
+		{"state-block", "state-block-interval/history.tar.gz", 6, 59_960_700},
+		{"source", "source-history.tar.gz", 5, 0},
+		{"distributed", "distributed-history.tar.gz", 8, 0},
+		{"recovery", "requests/TestMaximumRecoveryRecords.json.gz", 6, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := "spec/testvectors/" + tc.file
-			dir := "spec/genesis"
-			if tc.name != "recovery" {
-				dir = t.TempDir()
-				testarchive.Extract(t, path, dir)
+			dir := t.TempDir()
+			var v struct {
+				Manifest json.RawMessage
+				Steps    []struct{ Record hexutil.Bytes }
 			}
-			archive, full := serviceAtGenesis(t, dir, HistoryArchive), serviceAtGenesis(t, dir, HistoryFull)
 			if tc.name == "recovery" {
 				f, err := os.Open(path)
 				if err != nil {
@@ -49,12 +50,19 @@ func TestArchiveReplayCapacity(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer func() { _ = z.Close() }()
-				var v struct {
-					Steps []struct{ Record hexutil.Bytes }
-				}
 				if err := json.NewDecoder(z).Decode(&v); err != nil {
 					t.Fatal(err)
 				}
+				manifest := filepath.Join(dir, "manifest.json")
+				if err := os.WriteFile(manifest, v.Manifest, 0600); err != nil {
+					t.Fatal(err)
+				}
+				testgenesis.FreshPackageFrom(t, manifest, "spec/genesis", developmentArtifacts)
+			} else {
+				testarchive.Extract(t, path, dir)
+			}
+			archive, full := serviceAtGenesis(t, dir, HistoryArchive), serviceAtGenesis(t, dir, HistoryFull)
+			if tc.name == "recovery" {
 				for _, step := range v.Steps {
 					if err := archive.node.Import(t.Context(), step.Record); err != nil {
 						t.Fatal(err)
@@ -77,6 +85,14 @@ func TestArchiveReplayCapacity(t *testing.T) {
 			}
 			if full.node.Head() != archive.node.Head() {
 				t.Fatal("Full and Archive installed different heads")
+			}
+			// The two interval archives share every height before H6. Check the
+			// distinct execution headers to rule out replaying only their setup.
+			if tc.gasUsed != 0 {
+				header := full.node.CurrentHeader()
+				if full.node.Head().E != 5 || header.GasUsed != tc.gasUsed {
+					t.Fatalf("wrong boundary E%d gas %d", full.node.Head().E, header.GasUsed)
+				}
 			}
 			if full.evidence.FirstSource != id.String() || full.evidence.FirstSourceThrough != tc.heights {
 				t.Fatalf("first source = %s through H%d, want %s through H%d", full.evidence.FirstSource, full.evidence.FirstSourceThrough, id, tc.heights)

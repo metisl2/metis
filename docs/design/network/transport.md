@@ -141,14 +141,17 @@ The DHT is used for peer routing only. V1 excludes DHT value and provider record
 The development Wire implementation derives stream names from the network instance and both Genesis commitments. Hash components below are lowercase hex without the `0x` prefix.
 
 ```text
-prefix = /metis/<NetworkInstanceID>/<CLGenesis>/<ELGenesis>/dev/1
+prefix = /metis/<NetworkInstanceID>/<CLGenesis>/<ELGenesis>/dev/2
 <prefix>/<method>
+<prefix>/bid-update
 <prefix>/public/kad/1.0.0
 <prefix>/public/meshsub/1.1.0
 <prefix>/public/auction/1
 <prefix>/public/block/1
 <prefix>/public/tx/1
 ```
+
+The `bid-update` method uses the uncompressed control framing over an authenticated Validator–Sequencer circuit. Encode an SSZ `RoleRequest` with the Sequencer's SignedRoute and one complete SignedBid in Body, bounded by the same control limit as the Open response. The receiver verifies that the route belongs to the actual sending PeerID and the permanent index in the bid. The response is a single byte followed by Terminal. Byte 1 acknowledges a durable receipt or exact retransmission. Byte 2 rejects the 257th distinct proposal by that member. Other rejected requests fail the stream. An acknowledgment grants no selection or signature validity. A lost response permits retrying the exact signed bytes during the same signed window. The [auction coordinator](auction.md#73-biddeadline-and-freeze-barrier) handles ordering, acknowledgments and deadlines.
 
 Public auction announcements share `auction/1`. The core RolePeerRecord is exchanged through a restricted routing service. The public mesh negotiates only its instance-scoped GossipSub protocol. The underlying libp2p transports retain standard protocols such as Identify, Ping, Noise, QUIC TLS and Yamux. Native messages still require verification against the authenticated network and parent. [Stream names](../../../p2p/host.go) / [Public host and topics](../../../p2p/public.go)
 
@@ -252,8 +255,8 @@ ValidatorOperatorKey -> PeerID[]
 ```text
 RolePeerRecord {
     NetworkInstanceID
-    RoleType
-    SequencerIndex       // Only Sequencer; Validator has no entity ID
+    Role                 // 1 Validator, 2 Sequencer
+    SequencerIndex       // LE64 permanent index, zero padding for Validator
     KeyID
     PeerID
     IssuedAt
@@ -265,6 +268,8 @@ SignedRolePeerRecord = (RolePeerRecord, OperatorSignature)
 Use an independent role route signature domain and a Keccak-256 outer signature digest (if applicable, the standard SSZ ObjectRoot still uses standard SHA-256 Merkleization); The actual signature primitive remains unchanged), verified by record type, network instance, signature algorithm/Key type, and authenticated role status; Do not use the public key provided by the network as the authority for permissions. Restrict the maximum validity period, number of records, and future time deviations. Records allow one role to correspond to multiple PeerID; only network communication is authorized, and multiple instances are not allowed to independently execute the unique signing responsibility of Validator. The validity of time is a local routing policy and does not form a protocol historical time predicate.
 
 For live routes the installed parent determines the next-height Profile and KeyRecord. For decision recovery the authenticated historical parent and the Profile of the selection height determine the key and algorithm. The routing record signs the KeyID and receiver-verified PeerID. The routing records are submitted by the core node to the restricted registration service of the specified Gateway. Authenticated cores can query valid records and corresponding Gateway Reservation/Circuit routes via `GetRolePeerRecords`. The records are refreshed regularly, and the Gateway accepts them only after a match is confirmed between the actual authenticated PeerID and the record, as well as after verifying the authentication CL permissions. The records do not include the core IP/Multiaddr; the routing address is constructed solely from the approved Gateway’s public address, Gateway PeerID, `p2p-circuit`, and target CorePeerID. The availability of the Reservation is a non-authoritative indication, and authentication with the target core is still required when establishing a Circuit. The public DHT/Identify/Peerstore does not contain core direct connection addresses or a directory of core roles. Static Peers refer to fixed Gateway entries, not addresses of other core nodes. The Record does not include block/DA/CL, does not establish a global routing sequence or a consistent revocation state machine. The leakage of Node Key is addressed through local blocking, revocation of relay services, and closing of affected connections, as well as through legal key/role rotation and record expiration handling. V1 does not provide an immediate global revocation guarantee.
+
+The development lookup request contains Role and the LE64 SequencerIndex. Reject unknown roles and nonzero Validator padding. Validator and Sequencer(0) have separate authorization, lookup, provider and relay records. Build the active auction set from the authenticated parent, independent of route availability. Look up candidates by typed identity and expire them against the current operator key. Historical recovery authorizes only the parent Validator and the winning Sequencer under their historical keys, without extending live routing privileges.
 
 The development lookup response is an SSZ container with one field, a list of up to two SignedRolePeerRecords. The Gateway admits two PeerIDs per stable role, including the Validator, and returns connected candidates in descending issue time with PeerID bytes as the tie breaker. Each caller authenticates every candidate against its own installed role state and checks the Circuit on connection. Open and Selection retry the application exchange across eligible candidates within the original signed cutoff. Selection prefers the endpoint that supplied the matching Bid while its route remains authorized. Recovery can obtain the same signed candidate from another authorized endpoint. Witness requests bound to the sender of an Open select that exact PeerID.
 
@@ -281,7 +286,7 @@ OperatorKey is only signed by protected typed entry signing role routing records
 | Bidding Service Access | Local services use native role-based authentication; they accept current valid bids and necessary old responsibility restoration. |
 | New Bid / Consensus Signing | Main Specification §2, §5: Certified frozen role/economy/time rules |
 
-Network connectivity and bidding eligibility are separate. A temporarily jailed Sequencer may connect but cannot bid. An otherwise eligible Sequencer whose active bond equals MinBond may bid zero. Revoked or exited nodes receive no new core bidding Circuit privileges. They can access historical (independent ordinary nodes only via Gateway data boundaries), but core public direct connection is not available. For unresolved old Selection issues, a necessary recovery path for the original historical identity is retained. The new route cannot invalidate old signed responsibilities, nor can it grant new bidding privileges. The route record is only for connection and priority assistance purposes, not a global access credential for all network services.
+Network connectivity and bidding eligibility are separate. A temporarily jailed Sequencer may connect but cannot bid. Registered roles may synchronize and receive announcements during temporary ineligibility. An otherwise eligible Sequencer at MinBond may bid up to the smaller of BidBalance and MaxBid, including zero. Only eligible members at the signed Open may submit bids. Deregistered nodes receive no new core bidding Circuit privileges. They can access historical (independent ordinary nodes only via Gateway data boundaries), but core public direct connection is not available. For unresolved old Selection issues, a necessary recovery path for the original historical identity is retained. The new route cannot invalidate old signed responsibilities, nor can it grant new bidding privileges. The route record is only for connection and priority assistance purposes, not a global access credential for all network services.
 
 The core priority is assigned by the local gateway only after the actual remote PeerID, static or authenticated role routing, and applicable service/bidding context match; role routing shall not replace native object signing. Unpreauthenticated connections/Streams use independent, bounded regular or preauthenticated quotas and cannot occupy core reservations by enabling bidding protocols, declaring priorities, or submitting unverified records. For the Validator logical role of the same network instance and the same stable SequencerIndex, all approved PeerIDs, connections, Streams, and verification tasks are aggregated by role. Key/PeerID rotation and backup paths cannot reuse the full quota; current authorization and old responsibility recovery scopes are verified separately. Specific role quotas remain subject to the protocols, Peer, and overall hardware budgets outlined in §11 of this document.
 

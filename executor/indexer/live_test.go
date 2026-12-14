@@ -42,7 +42,7 @@ func TestInstalledBridgeArchive(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = n.Close() })
-		pool, err := txpool.New(n.InstalledView, 0)
+		pool, err := txpool.New(n.InstalledView, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

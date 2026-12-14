@@ -3,15 +3,18 @@ use alloy_sol_types::{SolValue, sol, sol_data};
 use anyhow::{Result, ensure};
 use std::sync::LazyLock;
 
-static REQUEST_HUB_ADDRESS: LazyLock<[u8; 20]> = LazyLock::new(|| {
+fn system_address(name: &str) -> [u8; 20] {
     let profile: serde_json::Value =
         serde_json::from_str(include_str!("../../../genesis/profile.json"))
             .expect("embedded native profile");
     let hub: alloy_primitives::Address =
-        serde_json::from_value(profile["SystemAddresses"]["L2RequestHub"].clone())
+        serde_json::from_value(profile["SystemAddresses"][name].clone())
             .expect("fixed RequestHub address");
     hub.into_array()
-});
+}
+static REQUEST_HUB_ADDRESS: LazyLock<[u8; 20]> = LazyLock::new(|| system_address("L2RequestHub"));
+pub(crate) static TREASURY_ADDRESS: LazyLock<[u8; 20]> =
+    LazyLock::new(|| system_address("L2Treasury"));
 
 pub(crate) fn request_hub_address() -> [u8; 20] {
     *REQUEST_HUB_ADDRESS
@@ -49,8 +52,6 @@ pub mod kind {
     pub const TOP_UP: u8 = 0;
     pub const FUND_REWARDS: u8 = 1;
     pub const WITHDRAW_PRINCIPAL: u8 = 2;
-    pub const CLAIM_BID: u8 = 3;
-    pub const CLAIM_REWARD: u8 = 4;
     pub const EXIT: u8 = 5;
     pub const SET_PARAMETERS: u8 = 6;
     pub const APPOINT_VALIDATOR: u8 = 7;
@@ -62,8 +63,12 @@ pub mod kind {
     pub const NOMINATE_OWNER: u8 = 13;
     pub const ACCEPT_OWNER: u8 = 14;
     pub const RESTORE_SEQUENCER: u8 = 15;
+    pub const TOP_UP_BID: u8 = 16;
+    pub const WITHDRAW_BID_BALANCE: u8 = 17;
+    pub const FORCE_REMOVE_SEQUENCER: u8 = 18;
+
     pub fn funded(kind: u8) -> bool {
-        matches!(kind, TOP_UP | FUND_REWARDS | CREATE_SEQUENCER)
+        matches!(kind, TOP_UP | TOP_UP_BID | FUND_REWARDS | CREATE_SEQUENCER)
     }
 }
 sol! {
@@ -96,38 +101,70 @@ pub fn decode_prefix(raw: &[u8], current_from: u64) -> Result<Vec<HubRequest>> {
         "noncanonical Hub prefix"
     );
     items
-        .into_iter()
-        .map(|item| {
-            ensure!(item.len() == ITEM_BYTES, "invalid Hub item length");
-            let initial = item.starts_with(INITIAL_SCHEMA);
-            let request = if initial {
-                HubRequest::abi_decode_params_validate(&item)?
-            } else {
-                HubRequest::abi_decode_validate(&item)?
-            };
-            let label = if initial {
-                INITIAL_SCHEMA
-            } else {
-                CURRENT_SCHEMA
-            };
-            let mut schema = [0; 32];
-            schema[..label.len()].copy_from_slice(label);
-            ensure!(
-                request.schema.0 == schema
-                    && initial == (request.enqueued < current_from)
-                    && request.kind <= kind::RESTORE_SEQUENCER,
-                "Hub request schema mismatch"
-            );
-            let canonical = if initial {
-                request.abi_encode_params()
-            } else {
-                request.abi_encode()
-            };
-            ensure!(
-                canonical.as_slice() == item.as_ref(),
-                "noncanonical Hub item"
-            );
-            Ok(request)
-        })
+        .iter()
+        .map(|item| HubRequest::decode_item(item, Some(current_from)))
         .collect()
+}
+
+impl HubRequest {
+    /// Stored PendingKey requests retain their enqueue schema, including across upgrades.
+    pub(crate) fn decode_item(item: &[u8], current_from: Option<u64>) -> Result<Self> {
+        ensure!(item.len() == ITEM_BYTES, "invalid Hub item length");
+        let request = Self::abi_decode_validate(item)?;
+        let initial = item.starts_with(INITIAL_SCHEMA);
+        let label = if initial {
+            INITIAL_SCHEMA
+        } else {
+            CURRENT_SCHEMA
+        };
+        let mut schema = [0; 32];
+        schema[..label.len()].copy_from_slice(label);
+        ensure!(
+            request.schema.0 == schema
+                && current_from.is_none_or(|activation| initial == (request.enqueued < activation)),
+            "Hub request schema mismatch"
+        );
+        ensure!(request.abi_encode() == item, "noncanonical Hub item");
+        request.validate_fields()?;
+        Ok(request)
+    }
+
+    pub(crate) fn validate_fields(&self) -> Result<()> {
+        use kind::*;
+        let reserved = self.values == [0; 5] && self.beneficiary.is_zero() && self.keyID.is_zero();
+        match self.kind {
+            TOP_UP | TOP_UP_BID => ensure!(
+                reserved
+                    && self.applicant == self.recipient
+                    && !self.applicant.is_zero()
+                    && self.amount > 0,
+                "invalid owner deposit"
+            ),
+            FUND_REWARDS => ensure!(
+                reserved
+                    && self.entity == 0
+                    && self.amount > 0
+                    && self.recipient.is_zero()
+                    && self.applicant.into_array() == *TREASURY_ADDRESS,
+                "invalid reward funding"
+            ),
+            WITHDRAW_PRINCIPAL | WITHDRAW_BID_BALANCE => ensure!(
+                reserved
+                    && !self.applicant.is_zero()
+                    && !self.recipient.is_zero()
+                    && self.amount > 0,
+                "invalid withdrawal terms"
+            ),
+            EXIT | FORCE_REMOVE_SEQUENCER => ensure!(
+                reserved
+                    && !self.applicant.is_zero()
+                    && self.recipient.is_zero()
+                    && self.amount == 0,
+                "invalid exit terms"
+            ),
+            SET_PARAMETERS..=RESTORE_SEQUENCER => {}
+            _ => anyhow::bail!("invalid Hub request kind"),
+        }
+        Ok(())
+    }
 }

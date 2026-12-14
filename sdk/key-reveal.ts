@@ -89,7 +89,6 @@ type KeyRequestResult = {
   ID: Hash;
   Sequence: Hex;
   Kind: Hex;
-  Status: Hex;
   Applicant: Address;
   Recipient: Address;
   pendingKeyId?: Hash;
@@ -97,7 +96,7 @@ type KeyRequestResult = {
   expiresAtH?: Hex;
   awaitingExpiryCleanup?: boolean;
   keyRevealFee?: KeyRevealFeeResult;
-};
+} & ({phase:"queued"; Status:null} | {phase:"consumed"; Status:Hex});
 
 type KeyRevealReadSchema =
   | {
@@ -157,7 +156,8 @@ export async function getKeyRequestStatus(client: PublicClient, sequence: bigint
     id: request.ID,
     sequence: BigInt(request.Sequence),
     kind: BigInt(request.Kind),
-    status: BigInt(request.Status),
+    phase: request.phase,
+    status: request.phase === "queued" ? null : BigInt(request.Status),
     applicant: request.Applicant,
     recipient: request.Recipient,
     pendingKeyId: request.pendingKeyId,
@@ -244,7 +244,8 @@ export function prepareSequencerKeyRotation(
   { daFeeWei, tipWei = 0n, keyID, entity, refund }: KeyRevealPayment & { entity: bigint; refund: Address },
 ): KeyRevealTransaction {
   if (refund === zeroAddress) throw Error("nonzero refund required");
-  if (entity <= 0n) throw Error("positive Sequencer index required");
+  if (typeof entity !== "bigint" || entity < 0n || entity > maxUint64)
+    throw Error("explicit uint64 Sequencer index required");
   return {
     to: hub,
     value: keyRevealValue(daFeeWei, keyID, tipWei),

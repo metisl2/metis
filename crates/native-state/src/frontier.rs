@@ -73,6 +73,21 @@ impl<'a> Frontier<'a> {
             .binary_search_by_key(&path, |l| l.path)
             .map_err(|_| "missing native witness path")
     }
+    /// Bind the redundant archive bytes to a typed row whose root is authenticated separately.
+    pub fn check_preimage(&self, path: Root, expected: &[u8]) -> Result<()> {
+        let i = self.index(path)?;
+        if self.leaves[i].before == self.empty[0] || self.preimages[i].as_ref() != expected {
+            return Err("member row differs from native preimage");
+        }
+        Ok(())
+    }
+
+    pub fn require_absent(&self, path: Root) -> Result<()> {
+        if self.leaves[self.index(path)?].after != self.empty[0] {
+            return Err("member path already allocated");
+        }
+        Ok(())
+    }
     /// The decoder must validate the schema and compute the SSZ hash_tree_root of the supplied preimage.
     pub fn read<T>(
         &self,
@@ -124,4 +139,58 @@ fn leaf_hash(path: Root, ns: u16, value: Root) -> Root {
         b"METIS_STATE_LEAF",
         &[&path, &ns.to_le_bytes(), &1u16.to_le_bytes(), &value],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{namespace::SEQUENCER_BY_KEY_ID, state_path};
+    use alloy_rlp::{Encodable, encode_list};
+
+    fn opening(path: Root, before: Root, data: &[u8], bitmap: &[u8]) -> Vec<u8> {
+        let rows = vec![vec![path.as_slice(), before.as_slice(), data]];
+        let proof: [&dyn Encodable; 3] = [&rows, &bitmap, &&[][..]];
+        let mut out = Vec::new();
+        encode_list::<_, dyn Encodable>(&proof, &mut out);
+        out
+    }
+
+    #[test]
+    fn reverse_binding_zero_and_absence_are_distinct() -> Result<()> {
+        let network = NetworkInstanceID(Hash([7; 32]));
+        let path = state_path(network, SEQUENCER_BY_KEY_ID, &[1; 32]);
+        let empty = empty_nodes(network);
+        let parent = Hash(empty[DEPTH]);
+        let missing = opening(path, empty[0], &[], &[0; 32]);
+        let mut frontier = Frontier::open(network, parent, &missing)?;
+        frontier.require_absent(path)?;
+        assert!(frontier.require_absent([1; 32]).is_err());
+        let zero = 0u64.to_le_bytes();
+        frontier.store(path, SEQUENCER_BY_KEY_ID, [0; 32], zero.to_vec())?;
+        assert!(frontier.require_absent(path).is_err());
+        let updated = frontier.root()?;
+        assert_ne!(updated, parent);
+        let leaf = leaf_hash(path, SEQUENCER_BY_KEY_ID, [0; 32]);
+        let present = opening(path, leaf, &zero, &[0; 32]);
+        let authenticated = Frontier::open(network, updated, &present)?;
+        authenticated.check_preimage(path, &zero)?;
+        assert!(authenticated.check_preimage(path, &[1; 8]).is_err());
+        assert_eq!(
+            authenticated.read(path, SEQUENCER_BY_KEY_ID, |bytes| {
+                Ok((u64::from_le_bytes(bytes.try_into().unwrap()), [0; 32]))
+            })?,
+            Some(0)
+        );
+        assert!(
+            authenticated
+                .read(path, SEQUENCER_BY_KEY_ID, |_| Ok(((), [1; 32])))
+                .is_err()
+        );
+        assert!(Frontier::open(network, parent, &present).is_err());
+        assert!(
+            Frontier::open(network, parent, &opening(path, empty[0], &zero, &[0; 32])).is_err()
+        );
+        assert!(Frontier::open(network, parent, &opening(path, empty[0], &[], &[0; 33])).is_err());
+        Ok(())
+    }
 }

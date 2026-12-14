@@ -23,7 +23,11 @@ pub struct NetworkInstanceID(pub Hash);
 
 pub const MAX_PUBLIC_KEY_BYTES: usize = 8192;
 
-pub const MAX_SEQUENCERS: usize = 16;
+pub const MAX_SEQUENCERS: usize = 64;
+pub const MAX_BOND_BOOST_BPS: u64 = 2_000;
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct ConsensusStateRoot(pub Hash);
 
 pub mod namespace {
     pub const KEY_RECORD: u16 = 22;
@@ -34,8 +38,8 @@ pub mod namespace {
     pub const PENDING_KEY_COUNT: u16 = 27;
     pub const PENDING_KEY_SEQUENCES: u16 = 28;
     pub const EXECUTION: u16 = 29;
-    pub const VALIDATOR_BID: u16 = 1;
-    pub const SEQUENCER_REWARD: u16 = 2;
+    pub const SEQUENCER_BY_KEY_ID: u16 = 31;
+    pub const REGISTERED: u16 = 32;
     pub const VALIDATOR: u16 = 3;
     pub const IDENTITY: u16 = 4;
     pub const BOND: u16 = 5;
@@ -59,8 +63,6 @@ pub fn state_path(network: NetworkInstanceID, namespace: u16, key: &[u8]) -> [u8
         &[&network.0.0, &namespace.to_le_bytes(), key],
     )
 }
-
-pub mod reward_state;
 
 pub mod frontier;
 pub mod qualification;

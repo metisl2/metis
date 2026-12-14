@@ -43,15 +43,6 @@ fn signature_batch_and_aggregation() {
     bad_range.start_height = bad_range.end_height + 1;
     assert!(SignaturePublicValues::decode(&bad_range.encode()).is_err());
 
-    let genesis: Value =
-        serde_json::from_str(include_str!("../../../spec/genesis/manifest.json")).unwrap();
-    let validator = key(&genesis["Validator"]);
-    let bidders: Vec<_> = genesis["Sequencers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(key)
-        .collect();
     let profile: Value =
         serde_json::from_str(include_str!("../../../genesis/profile.json")).unwrap();
     let domain = BlockIDDomain(Hash(bytes(&profile["BlockIDDomain"]).try_into().unwrap()));
@@ -64,6 +55,14 @@ fn signature_batch_and_aggregation() {
         .unwrap();
     assert!(history.status.success());
     let history: Value = serde_json::from_slice(&history.stdout).unwrap();
+    let genesis = &history["Manifest"];
+    let validator = key(&genesis["Validator"]);
+    let bidders: Vec<_> = genesis["Sequencers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(key)
+        .collect();
     let steps = history["Steps"].as_array().unwrap();
     let records: Vec<_> = steps
         .iter()
@@ -116,7 +115,7 @@ fn signature_batch_and_aggregation() {
         for record in &records[start..end] {
             let inputs = record.replay_inputs();
             let reveals = record.key_reveal_witnesses.to_vec();
-            let bidder = &bidders[usize::try_from(record.winner.bid.sequencer_index - 1).unwrap()];
+            let bidder = &bidders[usize::try_from(record.winner.bid.sequencer_index).unwrap()];
             let keys = vec![bidder, &validator];
             let signatures: Vec<&[u8]> = vec![&record.winner.signature, &record.signature];
 
@@ -145,24 +144,6 @@ fn signature_batch_and_aggregation() {
                 .push(&inputs, &keys, &wrong_signatures, &reveals)
                 .unwrap_err();
             assert_eq!(err.to_string(), "invalid native signature");
-            if !reveals.is_empty() {
-                let err = verifier.push(&inputs, &keys, &signatures, &[]).unwrap_err();
-                assert_eq!(err.to_string(), "incomplete key reveal witness");
-                let mut substituted = reveals.clone();
-                substituted[0].proof[0] ^= 1;
-                let err = verifier
-                    .push(&inputs, &keys, &signatures, &substituted)
-                    .unwrap_err();
-                assert_eq!(err.to_string(), "key reveal preimage unavailable");
-                if reveals.len() > 1 {
-                    let mut reordered = reveals.clone();
-                    reordered.swap(0, 1);
-                    let err = verifier
-                        .push(&inputs, &keys, &signatures, &reordered)
-                        .unwrap_err();
-                    assert_eq!(err.to_string(), "key reveal preimage unavailable");
-                }
-            }
             wrong_signatures = signatures.clone();
             wrong_signatures.swap(0, signatures.len() - 1);
             let err = verifier
@@ -201,36 +182,49 @@ fn signature_batch_and_aggregation() {
 
 #[test]
 fn exact_negative_key_reveal_witness() {
+    check_reveal_witness("TestInvalidKeyReveal", 3, 16, true);
+}
+
+#[test]
+fn exact_positive_key_reveal_witness() {
+    check_reveal_witness("TestMaximumEvidenceRecord", 2, 14, false);
+}
+
+fn check_reveal_witness(name: &str, height: usize, count: usize, negative: bool) {
     let history = Command::new("gzip")
         .args([
             "-dc",
-            "../../spec/testvectors/requests/TestInvalidKeyReveal.json.gz",
+            &format!("../../spec/testvectors/requests/{name}.json.gz"),
         ])
         .output()
         .unwrap();
     assert!(history.status.success());
     let history: Value = serde_json::from_slice(&history.stdout).unwrap();
-    let step = &history["Steps"][2];
+    let step = &history["Steps"][height - 1];
     let record = ReplayRecord::decode_canonical(&bytes(&step["Record"])).unwrap();
-    let roots: Vec<[u8; 32]> = step["AuthStatementRoots"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| bytes(v).try_into().unwrap())
-        .collect();
     let genesis: Value =
         serde_json::from_str(include_str!("../../../spec/genesis/manifest.json")).unwrap();
+    let genesis = history.get("Manifest").unwrap_or(&genesis);
     let profile: Value =
         serde_json::from_str(include_str!("../../../genesis/profile.json")).unwrap();
     let domain = BlockIDDomain(Hash(bytes(&profile["BlockIDDomain"]).try_into().unwrap()));
     let validator = key(&genesis["Validator"]);
-    let index = usize::try_from(record.winner.bid.sequencer_index - 1).unwrap();
+    let index = usize::try_from(record.winner.bid.sequencer_index).unwrap();
     let winner = key(&genesis["Sequencers"][index]);
     let keys = [&winner, &validator];
     let inputs = record.replay_inputs();
     let reveals = record.key_reveal_witnesses.to_vec();
-    assert_eq!(reveals.len(), 16);
-    assert_eq!(inputs.auth_roots(domain).unwrap(), roots);
+    assert_eq!(reveals.len(), count);
+    let roots = inputs.auth_roots(domain).unwrap();
+    if negative {
+        let expected: Vec<[u8; 32]> = step["AuthStatementRoots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| bytes(v).try_into().unwrap())
+            .collect();
+        assert_eq!(roots, expected);
+    }
 
     let height = record.header.height;
     let network = B256::from(record.open.instance);
@@ -258,26 +252,46 @@ fn exact_negative_key_reveal_witness() {
         .unwrap(),
     };
     let mut verifier = SignatureBatchVerifier::new(expected, signature_profile, domain).unwrap();
-    let wrong_fault = ReplayRecord::decode_canonical(&bytes(&step["WrongKeyRevealFault"])).unwrap();
-    let wrong_inputs = wrong_fault.replay_inputs();
-    let wrong_reveals = &wrong_fault.key_reveal_witnesses[..15];
-    assert_eq!(wrong_reveals.len(), 15);
-    let error = verifier
-        .push(
-            &wrong_inputs,
-            &keys,
-            &[&wrong_fault.winner.signature, &wrong_fault.signature],
-            wrong_reveals,
-        )
-        .unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "key reveal authentication outcome mismatch"
-    );
-
+    if negative {
+        let wrong_fault =
+            ReplayRecord::decode_canonical(&bytes(&step["WrongKeyRevealFault"])).unwrap();
+        let wrong_inputs = wrong_fault.replay_inputs();
+        let wrong_reveals = &wrong_fault.key_reveal_witnesses[..15];
+        assert_eq!(wrong_reveals.len(), 15);
+        let error = verifier
+            .push(
+                &wrong_inputs,
+                &keys,
+                &[&wrong_fault.winner.signature, &wrong_fault.signature],
+                wrong_reveals,
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "key reveal authentication outcome mismatch"
+        );
+    }
     let sigs: [&[u8]; 2] = [&record.winner.signature, &record.signature];
+    for incomplete in [&[][..], &reveals[..count - 1]] {
+        let err = verifier
+            .push(&inputs, &keys, &sigs, incomplete)
+            .unwrap_err();
+        assert_eq!(err.to_string(), "incomplete key reveal witness");
+    }
+    let mut reordered = reveals.clone();
+    reordered.swap(0, 1);
+    let err = verifier
+        .push(&inputs, &keys, &sigs, &reordered)
+        .unwrap_err();
+    assert_eq!(err.to_string(), "key reveal preimage unavailable");
+    let mut duplicate = reveals.clone();
+    duplicate[1] = duplicate[0].clone();
+    let err = verifier
+        .push(&inputs, &keys, &sigs, &duplicate)
+        .unwrap_err();
+    assert_eq!(err.to_string(), "key reveal preimage unavailable");
     let mut unbound_proof = reveals.clone();
-    unbound_proof[15].proof[0] ^= 1;
+    unbound_proof[count - 1].proof[0] ^= 1;
     let error = verifier
         .push(&inputs, &keys, &sigs, &unbound_proof)
         .unwrap_err();

@@ -46,7 +46,7 @@ fn signed_normal_vector() {
         hex::decode(role["Key"].as_str().unwrap().strip_prefix("0x").unwrap()).unwrap()
     };
     let validator = key(&manifest["Validator"]);
-    assert_eq!(record.winner.bid.sequencer_index, 1);
+    assert_eq!(record.winner.bid.sequencer_index, 0);
     for (tag, root, sig, signer) in [
         (
             b"METIS_BLOCK_SIGN".as_slice(),

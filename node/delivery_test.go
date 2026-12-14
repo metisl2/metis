@@ -38,13 +38,13 @@ func TestDeliveryCutoff(t *testing.T) {
 				}
 			}()
 			clock := testClock(n.head.Time)
-			first := consensus.Offer{Index: 1, Signer: s, Input: protocol.Input{BidGwei: 10}, Deliver: func(context.Context, protocol.SignedSelection, protocol.DeliveryRecovery) (consensus.Delivery, error) {
+			first := consensus.Offer{Index: 0, Signer: s, Input: protocol.Input{BidGwei: 10}, Deliver: func(context.Context, protocol.SignedSelection, protocol.DeliveryRecovery) (consensus.Delivery, error) {
 				t.Fatal("delivered superseded bid")
 				return consensus.Delivery{}, nil
 			}}
 			interrupted := errors.New("delivery interrupted")
 			retry := tc.retry
-			winner := consensus.Offer{Index: 1, Signer: s, Input: protocol.Input{BidGwei: 20}, Deliver: func(_ context.Context, sel protocol.SignedSelection, _ protocol.DeliveryRecovery) (consensus.Delivery, error) {
+			winner := consensus.Offer{Index: 0, Signer: s, Input: protocol.Input{BidGwei: 20}, Deliver: func(_ context.Context, sel protocol.SignedSelection, _ protocol.DeliveryRecovery) (consensus.Delivery, error) {
 				if retry {
 					retry = false
 					return consensus.Delivery{}, interrupted
@@ -126,7 +126,7 @@ func TestPreparedDeliveryRestart(t *testing.T) {
 		v, s := validatorSigner(t, filepath.Join(dir, "validator"), 1), sequencerSigner(t, filepath.Join(dir, "sequencer"), 2)
 		clock := interruptDeliveryClock{testClock: testClock(n.head.Time)}
 		outage := errors.New("delivery unavailable")
-		offer := consensus.Offer{Index: 1, Signer: s, Input: protocol.Input{BidGwei: 10}, Deliver: func(context.Context, protocol.SignedSelection, protocol.DeliveryRecovery) (consensus.Delivery, error) {
+		offer := consensus.Offer{Index: 0, Signer: s, Input: protocol.Input{BidGwei: 10}, Deliver: func(context.Context, protocol.SignedSelection, protocol.DeliveryRecovery) (consensus.Delivery, error) {
 			return consensus.Delivery{}, outage
 		}}
 		if _, err := n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{offer}); !errors.Is(err, outage) {
@@ -205,7 +205,7 @@ func TestRecoveryConflictsWithDurableJudgment(t *testing.T) {
 	}()
 	clock := testClock(n.head.Time)
 	outage := errors.New("service unavailable")
-	offer := consensus.Offer{Index: 1, Signer: s, Input: protocol.Input{BidGwei: 10}, Deliver: func(context.Context, protocol.SignedSelection, protocol.DeliveryRecovery) (consensus.Delivery, error) {
+	offer := consensus.Offer{Index: 0, Signer: s, Input: protocol.Input{BidGwei: 10}, Deliver: func(context.Context, protocol.SignedSelection, protocol.DeliveryRecovery) (consensus.Delivery, error) {
 		return consensus.Delivery{}, outage
 	}}
 	if _, err := n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{offer}); !errors.Is(err, outage) {
@@ -254,7 +254,7 @@ func TestDeliveryDecisionClockRollback(t *testing.T) {
 			}()
 			clock := interruptDeliveryClock{testClock: testClock(n.head.Time)}
 			var observed uint64
-			offer := consensus.Offer{Index: 1, Signer: s, Input: protocol.Input{BidGwei: 10}, Deliver: func(_ context.Context, sel protocol.SignedSelection, _ protocol.DeliveryRecovery) (consensus.Delivery, error) {
+			offer := consensus.Offer{Index: 0, Signer: s, Input: protocol.Input{BidGwei: 10}, Deliver: func(_ context.Context, sel protocol.SignedSelection, _ protocol.DeliveryRecovery) (consensus.Delivery, error) {
 				observed = sel.Selection.RevealDeadline + 5
 				clock.testClock = testClock(observed)
 				clock.onWait = func() {
@@ -295,7 +295,7 @@ func TestDeliveryDecisionClockRollback(t *testing.T) {
 			if err = n.Import(t.Context(), data); err != nil {
 				t.Fatal(err)
 			}
-			if n.native.Members[1].JailUntil != healthy.Now()+n.native.JailSeconds {
+			if n.native.Members[0].JailUntil != healthy.Now()+n.native.JailSeconds {
 				t.Fatal("jail ignored final time")
 			}
 		})

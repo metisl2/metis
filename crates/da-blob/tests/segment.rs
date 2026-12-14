@@ -334,7 +334,7 @@ fn maximum_signed_record_matches_geth_openings() -> anyhow::Result<()> {
     let alternate: BatchManifest = serde_json::from_value(vector["ReframedManifest"].clone())?;
     let mut joined = Vec::new();
     joined.extend_from_slice(&0u16.to_le_bytes());
-    joined.extend_from_slice(&3u32.to_le_bytes());
+    joined.extend_from_slice(&4u32.to_le_bytes());
     joined.extend_from_slice(&(raw_bytes as u64).to_le_bytes());
     joined.extend_from_slice(&(raw_bytes as u64).to_le_bytes());
     joined.extend(merged_body);

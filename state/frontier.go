@@ -9,7 +9,7 @@ import (
 )
 
 // Sixteen pushes and sixteen pops visit at most 31 levels each. Even opening
-// both children on every descent, plus FIFO, requests, claims and all sixteen
+// both children on every descent, plus FIFO, requests and all registered
 // members, fits within this native-leaf budget.
 const MaxFrontierLeaves = 4096
 
@@ -28,8 +28,8 @@ type OpenedLeaf struct {
 }
 type accessSet map[protocol.Hash]struct{}
 
-func (t *Tree) EndTrace() { t.access = nil }
-func (t *Tree) Track()    { t.access = make(accessSet) }
+func (t *Tree) EndTrace() { t.access = nil; t.memberReads = nil }
+func (t *Tree) Track()    { t.access = make(accessSet); t.memberReads = make(map[uint64]bool) }
 func (t *Tree) touch(path digest) {
 	if t.access != nil {
 		t.access[path] = struct{}{}
@@ -59,9 +59,6 @@ func (t *Tree) frontier(paths accessSet) Frontier {
 			entry := OpenedLeaf{Path: paths[0], Hash: t.digest(n, 0)}
 			if n != nil {
 				entry.Data = n.data
-				if n.value != nil {
-					entry.Data = n.value.bytes()
-				}
 			}
 			f.Leaves = append(f.Leaves, entry)
 			return
@@ -180,4 +177,48 @@ func (s BidState) SnapshotProof(next *BidState) (Frontier, error) {
 		return Frontier{}, errors.New("native transition exceeds leaf budget")
 	}
 	return s.Tree.frontier(s.Tree.access), nil
+}
+
+// WitnessParent selects the registered set and the historical records read
+// during the candidate, including reads made by a discarded NORMAL trial.
+func (s BidState) WitnessParent(next *BidState) (BidState, error) {
+	rows := make(map[uint64]Member, len(s.Registered))
+	for _, i := range s.Registered {
+		rows[i] = s.Members[i]
+	}
+	if next != nil {
+		for i := range next.Tree.memberReads {
+			if i > s.LastSequencerIndex {
+				continue
+			}
+			m, ok, err := s.MemberAt(i)
+			if err != nil || !ok {
+				return BidState{}, errors.New("missing accessed member")
+			}
+			rows[i] = m
+		}
+	}
+	s.Members = rows
+	return s, nil
+}
+
+// VerifyOpenings checks the authenticated parent after replay. Restoring the
+// role table reconstructs its preimages, so the supplied copies must agree.
+// Dynamic ledger reads independently authenticate their SSZ preimages.
+func (t Tree) VerifyOpenings(proof Frontier) error {
+	if t.Err() != nil {
+		return t.Err()
+	}
+	if len(t.access) != len(proof.Leaves) {
+		return errors.New("native witness path set mismatch")
+	}
+	for _, leaf := range proof.Leaves {
+		if _, ok := t.access[leaf.Path]; !ok {
+			return errors.New("unused native witness path")
+		}
+		if n := t.leafAt(leaf.Path); n != nil && !bytes.Equal(leaf.Data, n.data) {
+			return errors.New("noncanonical native witness preimage")
+		}
+	}
+	return nil
 }

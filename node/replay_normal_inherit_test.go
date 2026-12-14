@@ -102,10 +102,10 @@ func TestReplayNormalInheritFromArchiveParent(t *testing.T) {
 		}
 		prior := n.Head()
 		clock = testClock(max(clock.Now(), prior.Time+1))
-		offer := consensus.Offer{Index: 1, Signer: s1, Input: protocol.Input{BidGwei: 1}}
+		offer := consensus.Offer{Index: 0, Signer: s1, Input: protocol.Input{BidGwei: 1}}
 		if step.kind == protocol.NoReveal {
-			clock = testClock(max(clock.Now(), n.native.Members[2].JailUntil))
-			offer.Index, offer.Signer = 2, s2
+			clock = testClock(max(clock.Now(), n.native.Members[1].JailUntil))
+			offer.Index, offer.Signer = 1, s2
 			offer.Deliver = func(ctx context.Context, sel protocol.SignedSelection, d protocol.DeliveryRecovery) (consensus.Delivery, error) {
 				deadline := sel.Selection.RevealDeadline
 				if d.Notice != nil {

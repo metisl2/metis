@@ -11,7 +11,6 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/kms"
 	kmstypes "github.com/aws/aws-sdk-go-v2/service/kms/types"
-	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/signing"
@@ -37,7 +36,7 @@ func TestKMSOperatorNormalReplay(t *testing.T) {
 	network := rustackValidatorGenesis(t, client, arn, public.Bytes())
 	service := serviceAtGenesis(t, network, "")
 	image := service.image
-	open := func(index uint64, role Role, remote bool) *rolesigner.Signer {
+	open := func(role Role, identity protocol.RouteIdentity, remote bool) *rolesigner.Signer {
 		t.Helper()
 		cfg := OperatorConfig{
 			Algorithm: protocol.MLDSA65Algorithm,
@@ -47,7 +46,7 @@ func TestKMSOperatorNormalReplay(t *testing.T) {
 			cfg.KMSKeyARN, cfg.PublicKey = arn, public.Bytes()
 		} else {
 			var seed [32]byte
-			seed[len(seed)-1] = byte(index + 1)
+			seed[len(seed)-1] = 2 // development sequencer-a fixture key
 			key, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), seed[:])
 			if err != nil {
 				t.Fatal(err)
@@ -95,7 +94,7 @@ func TestKMSOperatorNormalReplay(t *testing.T) {
 		authority := service.node.RouteAuthority()
 		peer := []byte(service.host.ID())
 		now := service.node.Head().Time
-		route, err := authority.Sign(t.Context(), signer, index, peer, now)
+		route, err := authority.Sign(t.Context(), signer, identity, peer, now)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -104,8 +103,8 @@ func TestKMSOperatorNormalReplay(t *testing.T) {
 		}
 		return signer
 	}
-	validator := open(0, ValidatorRole, true)
-	sequencer := open(1, SequencerRole, false)
+	validator := open(ValidatorRole, protocol.ValidatorRoute(), true)
+	sequencer := open(SequencerRole, protocol.SequencerRoute(0), false)
 	parent := service.node.Head()
 	clock := nativeSigningClock(parent.Time)
 	input := protocol.Input{BidGwei: 30}
@@ -178,7 +177,7 @@ func rustackValidatorGenesis(t *testing.T, client *kms.Client, arn string, publi
 	}
 	manifest.Validator.Key = publicKey
 	key := protocol.SigningKey{Algorithm: manifest.Validator.Algorithm, PublicKey: publicKey}
-	digest := protocol.GenesisProofDigest(protocol.NetworkInstanceID(manifest.Instance), 0, common.Address{}, manifest.Validator.Beneficiary, key)
+	digest := protocol.ValidatorGenesisProofDigest(protocol.NetworkInstanceID(manifest.Instance), manifest.Validator.Beneficiary, key)
 	proof, err := client.Sign(t.Context(), &kms.SignInput{
 		KeyId: &arn, Message: digest[:], MessageType: kmstypes.MessageTypeRaw,
 		SigningAlgorithm: kmstypes.SigningAlgorithmSpecMlDsaShake256,

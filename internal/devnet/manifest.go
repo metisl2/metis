@@ -38,26 +38,30 @@ func PrepareManifest(network, template string, chainID uint64) error {
 	}
 	// The devnet owns these deterministic fixture seeds. A different instance
 	// requires new proofs even when all public keys and owners stay the same.
-	for i := 0; i <= len(m.Sequencers); i++ {
-		role := &m.Validator
-		var owner common.Address
-		if i > 0 {
-			member := &m.Sequencers[i-1]
-			role, owner = &member.Role, member.Owner
-		}
+	sign := func(role *genesis.Role, fixtureSeed byte, digest common.Hash) error {
 		var seed [32]byte
-		seed[31] = byte(i + 1)
+		seed[31] = fixtureSeed
 		key, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), seed[:])
 		if err != nil {
 			return err
 		}
 		if !bytes.Equal(role.Key, key.PublicKey().Bytes()) {
-			return fmt.Errorf("devnet recipe needs fixture key for role %d", i)
+			return fmt.Errorf("devnet recipe needs fixture key %d", fixtureSeed)
 		}
-		digest := protocol.GenesisProofDigest(protocol.NetworkInstanceID(m.Instance), uint64(i), owner, role.Beneficiary, protocol.SigningKey{Algorithm: role.Algorithm, PublicKey: role.Key})
 		role.ProofOfPossession, err = key.SignDeterministic(digest[:], nil)
-		if err != nil {
-			return err
+		return err
+	}
+	networkID := protocol.NetworkInstanceID(m.Instance)
+	validator := &m.Validator
+	digest := protocol.ValidatorGenesisProofDigest(networkID, validator.Beneficiary, protocol.SigningKey{Algorithm: validator.Algorithm, PublicKey: validator.Key})
+	if signErr := sign(validator, 1, digest); signErr != nil {
+		return signErr
+	}
+	for i := range m.Sequencers {
+		member := &m.Sequencers[i]
+		digest := protocol.SequencerGenesisProofDigest(networkID, uint64(i), member.Owner, member.Beneficiary, protocol.SigningKey{Algorithm: member.Algorithm, PublicKey: member.Key})
+		if signErr := sign(&member.Role, byte(i+2), digest); signErr != nil {
+			return signErr
 		}
 	}
 	if err == nil {

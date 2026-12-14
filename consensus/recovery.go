@@ -327,7 +327,11 @@ func (n *Auction) receiveDirect(ctx context.Context, clock Clock, s *rolesigner.
 	}
 	var received deliveryReceipt
 	interrupted := false
-	window, exchangeErr := winner.Direct.Reveal(ctx, DirectDelivery{
+	provider, err := s.BidProvider(r.Open, r.Winner)
+	if err != nil {
+		return deliveryReceipt{}, err
+	}
+	window, exchangeErr := winner.Direct.Reveal(ctx, DirectDelivery{Provider: provider,
 		Record: r, Plan: plan, Deadline: end,
 		Receive: func(read func() ([]byte, error)) error {
 			return n.recordDirect(ctx, &received, clock, s, r, serviceStart, start, end, read)

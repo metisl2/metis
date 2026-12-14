@@ -23,7 +23,7 @@
   "maximumCandidateBytes": 8388608,
   "ordering": "strictly increasing sequence",
   "p2p": {
-    "prefix": "/metis/<instance>/<consensusGenesis>/<executionGenesis>/dev/1/",
+    "prefix": "/metis/<instance>/<consensusGenesis>/<executionGenesis>/dev/2/",
     "codec": "NONE",
     "reference": "Container[reveal:KeyRevealCommitment,size:uint32]",
     "size": "byte length of the standalone SSZ KeyRevealSidecar; transport budget only",
@@ -223,9 +223,15 @@
     ],
     "publicKey": "content-addressed off-chain opening"
   },
+  "genesisRoleProof": {
+    "digest": "Keccak256(zeroPad32(ASCII(METIS_GENESIS_ROLE_POP)) || NetworkInstanceID || role:uint8 || LE64(index) || owner:bytes20 || beneficiary:bytes20 || KeyID)",
+    "validator": "role 1, index and owner encoded as zero, neither is an external argument",
+    "sequencer": "role 2, permanent index starting at zero and explicit nonzero owner"
+  },
   "requestLifecycle": {
     "requestSchema": "METIS_REQUEST_KEY_REVEAL",
-    "maximumRequestKind": 15,
+    "maximumRequestKind": 18,
+    "reservedRequestKinds": [3, 4],
     "hubItemBytes": 512,
     "hubQueueCapacity": 128,
     "maximumPending": 16,
@@ -239,7 +245,7 @@
     },
     "initialPendingCount": 0,
     "cancelledRequestStatus": 6,
-    "creation": "the actual payer calls Hub; Hub consumes one owner-granted authorization and locks the Bond and Tip in Escrow and pays the fixed DA fee to L2OperationsVault atomically; activation allocates a permanent index with Permission true",
+    "creation": "the actual payer calls Hub; Hub consumes one owner-granted authorization and locks the Bond and Tip in Escrow and pays the fixed DA fee to L2OperationsVault atomically; admission and activation both check the parent minimum Bond and working capacity. Activation allocates the next permanent index with Permission true and BidBalanceGwei zero",
     "ordering": [
       "authenticate parent reveals",
       "after native maturity, expire due parent PendingKey in ascending sequence",
@@ -250,7 +256,8 @@
     "abandonment": "Withhold the Reveal and wait for expiry. A propagated Reveal remains eligible until its deadline or an earlier terminal transition.",
     "autoCancel": [
       "successful Sequencer ownership acceptance",
-      "successful Sequencer exit"
+      "successful Sequencer exit",
+      "successful ForceRemoveSequencer"
     ],
     "keyUniqueness": "check current keys of the Validator and all assigned Sequencers at admission and activation; there is no pending KeyID reservation",
     "validatorWorkingKey": "accept beneficiary-only update and refund its Tip without replacing the existing pending request or modifying its target beneficiary",
@@ -321,6 +328,16 @@
     "storage": {
       "hubCreationAuthorized": 7,
       "hubKeyRevealDAFee": 8,
+      "hubSequencers": 9,
+      "hubPendingOwners": 10,
+      "depositStatus": {
+        "Missing": 0,
+        "Pending": 1,
+        "Accepted": 2,
+        "Refundable": 3,
+        "Refunded": 4,
+        "MemberPending": 5
+      },
       "bondMapping": 0,
       "feeMapping": 1,
       "escrowLiabilityWei": 2,
@@ -338,11 +355,21 @@
     "hubLayoutID": "0xc29d84d3cb0d11082efb2508e7393b10d81618243e7ab0cb0d68b8b2203d949e",
     "abiTargets": {
       "submissionAuthorizationAndPrice": "L2RequestHub",
+      "fundRewardPool": "L2Treasury",
       "fundLocks": "L2DepositEscrow, callable only by the fixed L2RequestHub address",
       "feeRecordsSettlementTipsAndRefunds": "L2DepositEscrow"
     },
     "abi": {
-      "deposit(uint8,uint64,address)": "0x931bc15d",
+      "forceRemoveSequencer(uint64)": "0xb35ed8f2",
+      "fundRewards()": "0xff18bf0b",
+      "pendingOwners(uint64)": "0xe5df3d71",
+      "sequencers(uint64)": "0x3859e230",
+      "syncSequencers((uint64,address,bool,address,uint64)[])": "0x96f38f05",
+      "topUp(uint64)": "0x699aeb77",
+      "topUpBid(uint64)": "0x422bd408",
+      "lockMemberDeposit(uint64,address,uint64)": "0xb828fe2b",
+      "lockRewardFunding(uint64,address,uint64)": "0x82d9bfac",
+      "fundRewardPool(uint64)": "0xd03ba4d1",
       "lockDeposit(uint64,address,address,uint64)": "0xef83d849",
       "authorizeSequencerCreation(address)": "0x69f826d7",
       "revokeSequencerCreation(address)": "0x008b5fcd",

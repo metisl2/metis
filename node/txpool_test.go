@@ -45,7 +45,7 @@ func TestPooledFees(t *testing.T) {
 	p, err := txpool.New(func() txpool.View {
 		viewReads.Add(1)
 		return n.InstalledView()
-	}, 1)
+	}, new(uint64(0)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +97,7 @@ func TestPooledFees(t *testing.T) {
 		t.Fatalf("fee estimation acquired %d views for source, projection and execution", reads)
 	}
 	// This initcode succeeds only when COINBASE is the local bid beneficiary.
-	beneficiary := common.Address(n.native.Members[1].Beneficiary)
+	beneficiary := common.Address(n.native.Members[0].Beneficiary)
 	code := append([]byte{0x41, 0x73}, beneficiary.Bytes()...)
 	code = append(code, 0x14, 0x60, 0x1d, 0x57, 0x5f, 0x5f, 0xfd, 0x5b, 0x00)
 	create := types.NewTx(&types.DynamicFeeTx{ChainID: n.config.ChainID, Gas: 500000,
@@ -121,11 +121,11 @@ func TestPooledFees(t *testing.T) {
 	if err := client.CallContext(t.Context(), &fields, "eth_getTransactionByHash", firstHash); err != nil || string(fields["blockTimestamp"]) != "null" {
 		t.Fatalf("pending timestamp %s: %v", fields["blockTimestamp"], err)
 	}
-	pending, err := n.Transactions(p, o, 1)
+	pending, err := n.Transactions(p, o, 0)
 	if err != nil || len(pending) != len(input.Transactions) {
 		t.Fatalf("pending %d: %v", len(pending), err)
 	}
-	_, candidateHeader, err := n.round().CandidateHeaders(o, 1)
+	_, candidateHeader, err := n.round().CandidateHeaders(o, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +217,7 @@ func TestPoolRepricesAtCommonHead(t *testing.T) {
 	from := crypto.PubkeyToAddress(key.PublicKey)
 	f.normal(f.tx(3, crypto.PubkeyToAddress(admin.PublicKey), 100000000, ""), f.tx(3, from, 100000000, ""))
 	n := f.n
-	p, err := txpool.New(n.InstalledView, 1)
+	p, err := txpool.New(n.InstalledView, new(uint64(0)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,7 +269,7 @@ func TestPoolRepricesAtCommonHead(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		txs, err := n.Transactions(p, o, 1)
+		txs, err := n.Transactions(p, o, 0)
 		if err != nil || len(txs) != ready {
 			t.Fatalf("selected %d want %d: %v", len(txs), ready, err)
 		}
@@ -326,7 +326,7 @@ func TestPoolRepricesAtCommonHead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	header, err := execution.NormalHeader(n.config, n.CurrentHeader(), protocol.ConsensusHeight(n.head.H), n.head.BlockID, o.ExecutionTime, common.Address(n.native.Members[1].Beneficiary), n.native.Execution)
+	header, err := execution.NormalHeader(n.config, n.CurrentHeader(), protocol.ConsensusHeight(n.head.H), n.head.BlockID, o.ExecutionTime, common.Address(n.native.Members[0].Beneficiary), n.native.Execution)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -371,7 +371,7 @@ func TestPoolRepricesAtCommonHead(t *testing.T) {
 	change(price, 1)
 	check(2, 0)
 	parent := n.head
-	f.outcome(protocol.NoReveal, 2, f.other)
+	f.outcome(protocol.NoReveal, 1, f.other)
 	check(2, 0)
 	if _, ok := p.PooledTransactionAt(crypto.Keccak256Hash(first), n.head); !ok || n.head.H != parent.H+1 || n.head.ExecutionHash != parent.ExecutionHash {
 		t.Fatal("pool did not observe CL-only installation")
@@ -385,7 +385,7 @@ func TestPoolRepricesAtCommonHead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	txs, err := n.Transactions(p, next, 1)
+	txs, err := n.Transactions(p, next, 0)
 	if err != nil || len(txs) != 2 || !bytes.Equal(txs[1], replacement) {
 		t.Fatal("replacement missing after CL-only install", err)
 	}
@@ -431,36 +431,36 @@ func checkPoolBidRetry(t *testing.T, n *Node, clock consensus.Clock, validator, 
 	}
 	invalid := o
 	invalid.MaxCandidateBytes--
-	if _, err := n.Transactions(nil, invalid, 1); err == nil || err.Error() != "Open differs from parent byte limit" {
+	if _, err := n.Transactions(nil, invalid, 0); err == nil || err.Error() != "Open differs from parent byte limit" {
 		t.Fatalf("invalid Open reached transaction selection: %v", err)
 	}
 	prices := consensus.PoolBidPrices{Mode: "fixed", Fixed: consensus.FixedBidPrices{EmptyGwei: 3, FundedGwei: 4}}
-	original, err := n.BuildPoolBid(t.Context(), clock, sequencer, filled, o, sig, 1, prices)
+	original, err := n.BuildPoolBid(t.Context(), clock, sequencer, filled, o, sig, 0, prices)
 	if err != nil || original.Bid.Amount != prices.Fixed.FundedGwei {
 		t.Fatalf("funded bid: %v", err)
 	}
-	empty, err := txpool.New(n.InstalledView, 1)
+	empty, err := txpool.New(n.InstalledView, new(uint64(0)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = empty.Close() }()
-	repeated, err := n.BuildPoolBid(t.Context(), clock, sequencer, empty, o, sig, 1, consensus.PoolBidPrices{Mode: "fixed", Fixed: consensus.FixedBidPrices{EmptyGwei: 1, FundedGwei: 2}})
+	repeated, err := n.BuildPoolBid(t.Context(), clock, sequencer, empty, o, sig, 0, consensus.PoolBidPrices{Mode: "fixed", Fixed: consensus.FixedBidPrices{EmptyGwei: 1, FundedGwei: 2}})
 	if err != nil || !reflect.DeepEqual(repeated, original) {
 		t.Fatalf("changed signed bid after pool loss: %v", err)
 	}
 	// A second revision of the same Open supersedes the first on recovery.
 	record := protocol.AuctionRecord{Open: o, OpenSignature: sig}
 	prices.Fixed.FundedGwei++
-	txs, err := n.Transactions(filled, o, 1)
+	txs, err := n.Transactions(filled, o, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = n.auction().SignBid(t.Context(), clock, sequencer, &record, 1, protocol.Input{BidGwei: prices.Fixed.FundedGwei, Transactions: txs})
+	err = n.auction().SignBid(t.Context(), clock, sequencer, &record, 0, protocol.Input{BidGwei: prices.Fixed.FundedGwei, Transactions: txs})
 	raised := record.Winner
 	if err != nil || raised.Bid.Amount != prices.Fixed.FundedGwei {
 		t.Fatalf("raised bid: %v", err)
 	}
-	recovered, err := n.BuildPoolBid(t.Context(), clock, sequencer, empty, o, sig, 1, prices)
+	recovered, err := n.BuildPoolBid(t.Context(), clock, sequencer, empty, o, sig, 0, prices)
 	if err != nil || !reflect.DeepEqual(recovered, raised) {
 		t.Fatalf("did not recover highest reserved revision: %v", err)
 	}
@@ -473,7 +473,7 @@ func TestCommonHeadRPCVisibility(t *testing.T) {
 
 	n := installed(t, t.TempDir(), testgenesis.Approved(t))
 	defer func() { _ = n.Close() }()
-	p, err := txpool.New(n.InstalledView, 0)
+	p, err := txpool.New(n.InstalledView, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -667,14 +667,14 @@ func TestPoolBidCandidateLimits(t *testing.T) {
 			if tc.targetBytes != 0 {
 				next := sequencerSigner(t, t.TempDir(), 9)
 				defer func() { _ = next.Close() }()
-				f.normal(f.tx(3, f.n.frozen.Hub, 0, "setSequencerKey", uint64(1), f.keyID(next.PublicKey())))
+				f.normal(f.tx(3, f.n.frozen.Hub, 0, "setSequencerKey", uint64(0), f.keyID(next.PublicKey())))
 				reveal := f.reveal(1, fixtureFor(next).key)
 				if added, err := f.admitKeyReveal(reveal); err != nil || !added {
 					t.Fatalf("queue reveal: %v", err)
 				}
 				input.KeyReveals, _ = revealInputs(t, f.n.profile.Instance, []revealFixture{reveal})
 			}
-			pool, err := txpool.New(f.n.InstalledView, 1)
+			pool, err := txpool.New(f.n.InstalledView, new(uint64(0)))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -716,7 +716,7 @@ func TestPoolBidCandidateLimits(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			bid, err := f.n.BuildPoolBid(t.Context(), &f.clock, f.seq, pool, o, sig, 1, consensus.PoolBidPrices{Mode: "fixed", Fixed: consensus.FixedBidPrices{EmptyGwei: 1, FundedGwei: 1}})
+			bid, err := f.n.BuildPoolBid(t.Context(), &f.clock, f.seq, pool, o, sig, 0, consensus.PoolBidPrices{Mode: "fixed", Fixed: consensus.FixedBidPrices{EmptyGwei: 1, FundedGwei: 1}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -741,7 +741,7 @@ func TestAmsterdamTransactionGasLimit(t *testing.T) {
 	h.GasLimit = 5_000_000_000
 	h.BaseFee = big.NewInt(1) // Keep the full gas reservation affordable.
 	f.installResourceParent(h)
-	pool, err := txpool.New(f.n.InstalledView, 1)
+	pool, err := txpool.New(f.n.InstalledView, new(uint64(0)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -762,7 +762,7 @@ func TestAmsterdamTransactionGasLimit(t *testing.T) {
 		}
 		_, admission := pool.Submit(raw)
 		input := protocol.Input{BidGwei: 2, Transactions: [][]byte{raw}}
-		_, executionErr := f.n.PreExecuteNormal(t.Context(), &o, 1, &input)
+		_, executionErr := f.n.PreExecuteNormal(t.Context(), &o, 0, &input)
 		if gas == 1<<32 {
 			if !errors.Is(admission, core.ErrGasLimitReached) || !errors.Is(executionErr, core.ErrGasLimitTooHigh) {
 				t.Fatalf("above total gas cap: admission %v, execution %v", admission, executionErr)
@@ -789,8 +789,8 @@ func TestExecutionGasProjection(t *testing.T) {
 	probe := func(gas int64, beneficiary common.Address) []byte {
 		return append(common.LeftPadBytes(big.NewInt(gas).Bytes(), 32), common.LeftPadBytes(beneficiary.Bytes(), 32)...)
 	}
-	latest := common.Address(f.n.native.Members[1].Beneficiary)
-	member := common.Address(f.n.native.Members[2].Beneficiary)
+	latest := common.Address(f.n.native.Members[0].Beneficiary)
+	member := common.Address(f.n.native.Members[1].Beneficiary)
 	if latest == member {
 		t.Fatal("probe needs two distinct beneficiaries")
 	}
@@ -823,7 +823,7 @@ func TestExecutionGasProjection(t *testing.T) {
 	if err := client.CallContext(t.Context(), &result, "eth_call", args(60_000_000)); err != nil || len(result) != 32 || common.BytesToAddress(result) != f.n.CurrentHeader().Coinbase {
 		t.Fatal("call environment", result, err)
 	}
-	pool, err := txpool.New(f.n.InstalledView, 2)
+	pool, err := txpool.New(f.n.InstalledView, new(uint64(1)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -854,7 +854,7 @@ func TestExecutionGasProjection(t *testing.T) {
 
 func TestAdaptiveBidRecovery(t *testing.T) {
 	f := newRequestNodes(t, testgenesis.Approved(t))
-	pool, err := txpool.New(f.n.InstalledView, 1)
+	pool, err := txpool.New(f.n.InstalledView, new(uint64(0)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -881,7 +881,7 @@ func TestAdaptiveBidRecovery(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		bid, err := f.n.BuildPoolBid(t.Context(), &f.clock, seq, pool, o, sig, 1, consensus.DefaultPoolBidPrices())
+		bid, err := f.n.BuildPoolBid(t.Context(), &f.clock, seq, pool, o, sig, 0, consensus.DefaultPoolBidPrices())
 		if err != nil || (bid.Bid.Amount == 0) != (i == 0) {
 			t.Fatal("adaptive quote", bid.Bid.Amount, err)
 		}
@@ -889,11 +889,11 @@ func TestAdaptiveBidRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 		seq = sequencerSigner(t, dir, 2)
-		recovered, err := f.n.BuildPoolBid(t.Context(), &f.clock, seq, nil, o, sig, 1, consensus.PoolBidPrices{Mode: "invalid"})
+		recovered, err := f.n.BuildPoolBid(t.Context(), &f.clock, seq, nil, o, sig, 0, consensus.PoolBidPrices{Mode: "invalid"})
 		if err != nil || !reflect.DeepEqual(bid, recovered) {
 			t.Fatal("repriced signed input", err)
 		}
-		f.block(consensus.Offer{Signer: seq, Index: 1, Input: protocol.Input{BidGwei: bid.Bid.Amount}})
+		f.block(consensus.Offer{Signer: seq, Index: 0, Input: protocol.Input{BidGwei: bid.Bid.Amount}})
 		if f.replica.Head().ExecutionHash != bid.Bid.ExecutionHash {
 			t.Fatal("replay differs from priced candidate")
 		}
@@ -905,7 +905,7 @@ func TestPoolAccountPriority(t *testing.T) {
 	to := fixtureAddress(f.seq)
 	f.normal(f.tx(3, to, 300_000_000, ""))
 	signer := types.LatestSigner(f.n.config)
-	pool, err := txpool.New(f.n.InstalledView, 1)
+	pool, err := txpool.New(f.n.InstalledView, new(uint64(0)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -931,14 +931,14 @@ func TestPoolAccountPriority(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	selected, err := f.n.Transactions(pool, o, 1)
+	selected, err := f.n.Transactions(pool, o, 0)
 	if err != nil || !reflect.DeepEqual(selected, [][]byte{b1, a1, a2}) {
 		t.Fatal("nonces or effective tip order", err)
 	}
 	// A's highest tip is too large for the remaining gas. B's lower tip still fits.
 	a3 := add(f.other, 3, 30, 59_900_000)
 	b2 := add(f.seq, 1, 1, 50_000)
-	selected, err = f.n.Transactions(pool, o, 1)
+	selected, err = f.n.Transactions(pool, o, 0)
 	if err != nil || !reflect.DeepEqual(selected, [][]byte{b1, a1, a2, b2}) {
 		t.Fatal("blocked account stopped selection", err)
 	}

@@ -35,7 +35,8 @@ func TestFreshMETISBacking(t *testing.T) {
 				t.Fatal(err)
 			}
 			reserve := i.Execution.Alloc[systemAddresses.L2NativeReserve].Balance
-			outside := wei(native.Custody.BondGwei + native.Custody.RewardPoolGwei)
+			outside := new(big.Int).Add(wei(native.Custody.BondGwei), wei(native.Custody.RewardPoolGwei))
+			outside.Add(outside, wei(native.Custody.BidBalanceGwei))
 			for a, account := range i.Execution.Alloc {
 				if a != systemAddresses.L2NativeReserve && account.Balance != nil {
 					outside.Add(outside, account.Balance)

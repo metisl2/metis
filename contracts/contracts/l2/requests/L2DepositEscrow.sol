@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
 
-import {L2_REQUEST_HUB} from "../system/SystemAddresses.sol";
+import {L2_REQUEST_HUB, L2_TREASURY} from "../system/SystemAddresses.sol";
 
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import {SystemAccess} from "../system/SystemAccess.sol";
@@ -14,6 +14,8 @@ contract L2DepositEscrow is ReentrancyGuardTransient, SystemAccess {
     uint8 private constant REFUND_KEY_REVEAL_TIP = 4;
 
     error UnauthorizedHub();
+    error InvalidRewardFunding();
+    error InvalidMemberDeposit();
     error ZeroEscrowSequence();
     error ZeroPayer();
     error ZeroRefundAddress();
@@ -51,7 +53,9 @@ contract L2DepositEscrow is ReentrancyGuardTransient, SystemAccess {
         /// @dev System rejected the request and the recorded recipient may be paid.
         Refundable,
         /// @dev Refund has been paid to the recorded recipient.
-        Refunded
+        Refunded,
+        /// @dev Owner funding released or directly refunded by EndBlock.
+        MemberPending
     }
 
     /// @dev Tracks the payer, fixed refund recipient, whole-Gwei amount and resolution status.
@@ -100,15 +104,31 @@ contract L2DepositEscrow is ReentrancyGuardTransient, SystemAccess {
     /// @param refund Fixed recipient of any refund.
     /// @param amountGwei Principal in whole Gwei.
     function lockDeposit(uint64 sequence, address payer, address refund, uint64 amountGwei) external payable onlyHub {
+        require(refund != address(0), ZeroRefundAddress());
+        lock(sequence, payer, refund, amountGwei, Status.Pending);
+    }
+
+    /// @notice Lock a Member top-up with a direct refund to its payer on rejection.
+    function lockMemberDeposit(uint64 sequence, address payer, uint64 amountGwei) external payable onlyHub {
+        require(msg.data.length == 100, InvalidMemberDeposit());
+        lock(sequence, payer, payer, amountGwei, Status.MemberPending);
+    }
+
+    /// @notice Lock Treasury funding with no refund entitlement.
+    function lockRewardFunding(uint64 sequence, address payer, uint64 amountGwei) external payable onlyHub {
+        require(msg.data.length == 100 && payer == L2_TREASURY, InvalidRewardFunding());
+        lock(sequence, payer, address(0), amountGwei, Status.Pending);
+    }
+
+    function lock(uint64 sequence, address payer, address refund, uint64 amountGwei, Status status) private {
         require(sequence != 0, ZeroEscrowSequence());
         require(payer != address(0), ZeroPayer());
-        require(refund != address(0), ZeroRefundAddress());
         require(amountGwei > 0, ZeroDepositPrincipal());
         require(deposits[sequence].status == Status.Missing, DepositAlreadyRecorded());
         uint256 principalWei = uint256(amountGwei) * 1 gwei;
         require(msg.value == principalWei, InvalidDepositPayment(msg.value, principalWei));
 
-        deposits[sequence] = Deposit(payer, refund, amountGwei, Status.Pending);
+        deposits[sequence] = Deposit(payer, refund, amountGwei, status);
         // This liability is observable through the deposit record.
         // forge-lint: disable-next-line(missing-events-arithmetic)
         escrowLiability += msg.value;
@@ -179,16 +199,22 @@ contract L2DepositEscrow is ReentrancyGuardTransient, SystemAccess {
     /// @param payer Original payer, matching the escrow record.
     /// @param refund Fixed refund recipient, matching the escrow record.
     /// @param amount Original amount in whole Gwei, matching the escrow record.
-    /// @param accepted True marks the deposit Accepted; false makes it eligible for claimRefund.
+    /// @param accepted Rejected creation bonds remain claimable. Member refunds settle directly.
     function resolve(uint64 sequence, address payer, address refund, uint64 amount, bool accepted) external onlySystem {
         Deposit storage held = deposits[sequence];
-        require(held.status == Status.Pending, DepositNotPending());
+        bool member = held.status == Status.MemberPending;
+        require(member || held.status == Status.Pending, DepositNotPending());
         require(held.amount == amount, DepositAmountMismatch());
         require(held.payer == payer, DepositPayerMismatch());
         require(held.refund == refund, DepositRefundAddressMismatch());
         require(address(this).balance >= escrowLiability, EscrowUnderfunded(address(this).balance, escrowLiability));
-        held.status = accepted ? Status.Accepted : Status.Refundable;
-        if (accepted) {
+        if (member) {
+            require(payer != address(0) && payer == refund, InvalidMemberDeposit());
+        } else if (refund == address(0)) {
+            require(payer == L2_TREASURY && accepted, InvalidRewardFunding());
+        }
+        held.status = accepted ? Status.Accepted : (member ? Status.Refunded : Status.Refundable);
+        if (accepted || member) {
             // The system call has no transaction receipt. The record exposes the terminal status.
             // forge-lint: disable-next-line(missing-events-arithmetic)
             escrowLiability -= uint256(amount) * 1 gwei;
@@ -200,7 +226,7 @@ contract L2DepositEscrow is ReentrancyGuardTransient, SystemAccess {
     /// @param sequence Rejected Hub deposit sequence.
     function claimRefund(uint64 sequence) external nonReentrant {
         Deposit storage held = deposits[sequence];
-        require(held.status == Status.Refundable, DepositNotRefundable());
+        require(held.status == Status.Refundable && held.refund != address(0), DepositNotRefundable());
         held.status = Status.Refunded;
         payRefund(held.refund, uint256(held.amount) * 1 gwei);
     }

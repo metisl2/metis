@@ -102,7 +102,16 @@ func (s *Signer) SignBid(ctx context.Context, o *protocol.Open, b *protocol.Bid,
 }
 
 func (s *Signer) SignSelection(ctx context.Context, o *protocol.Open, selected *protocol.Selection, materials []byte, clock Clock) (protocol.NativeSignature, error) {
-	sig, _, err := seal(ctx, s, o.Instance, o.ProtocolProfile, o.Parent.BlockID, o.Height, protocol.SelectionSigning, selected, materials, &deadline{clock, o.SelectionDeadline}, nil)
+	sig, _, err := seal(ctx, s, o.Instance, o.ProtocolProfile, o.Parent.BlockID, o.Height, protocol.SelectionSigning, selected, materials, &deadline{clock, o.SelectionDeadline}, func(_ storage.SigningSlot, _ []byte) ([]byte, error) {
+		active, err := storage.ActiveAttempt(s.db, o.Height, protocol.FirstAttempt)
+		if err != nil {
+			return nil, err
+		}
+		if active != o.Attempt {
+			return nil, errors.New("selection outside active attempt")
+		}
+		return materials, nil
+	})
 	return sig, err
 }
 
@@ -225,6 +234,9 @@ func (s *Signer) persistResponse(policy protocol.SignaturePolicy, digest protoco
 	}
 	return s.clearRemoteSigning(slot, signed, nil)
 }
+
+// ErrSelectionUnresolved means a prior intent may have produced a signature.
+var ErrSelectionUnresolved = errors.New(protocol.SelectionSigning.String() + " signing deadline passed")
 
 // ErrSigningResponseUnknown leaves the sealed duty and its pending request intact.
 var ErrSigningResponseUnknown = errors.New("remote signing response unresolved; operator signing stopped")
@@ -352,6 +364,9 @@ func (s *Signer) expireIntent(ctx context.Context, h uint64, p protocol.SigningP
 		}
 		return s.advanceAttempt(h, attempt, true)
 	}
+	if p == protocol.SelectionSigning {
+		return ErrSelectionUnresolved
+	}
 	return fmt.Errorf("%s signing deadline passed", p.String())
 }
 
@@ -377,6 +392,20 @@ func (s *Signer) CloseAttempt(height, attempt uint64) error {
 	if err := s.guardHeight(height); err != nil {
 		return err
 	}
+	active, err := storage.ActiveAttempt(s.db, height, protocol.FirstAttempt)
+	if err != nil {
+		return err
+	}
+	if active != attempt {
+		return errors.New("closing inactive attempt")
+	}
+	body, _, err := s.Intent(height, protocol.SelectionSigning)
+	if err != nil {
+		return err
+	}
+	if body != nil {
+		return errors.New("selection intent prevents closing attempt")
+	}
 	return s.advanceAttempt(height, attempt, false)
 }
 
@@ -392,21 +421,56 @@ func (s *Signer) advanceAttempt(height, attempt uint64, discardUnsignedSelection
 
 var ErrAttemptClosed = errors.New("attempt closed without selection")
 
-// Charge each member before dispatch, including rejected and interrupted checks.
-func (s *Signer) ReserveProposal(o protocol.Open, index uint64) (bool, error) {
+var ErrProposalLimit = errors.New("bid proposal budget exhausted")
+
+// RecordBid charges one distinct, admitted packet. The intake owns deduplication
+// and the receipt sequence across all routes, retries and validation workers.
+func (s *Signer) RecordBid(o protocol.Open, sequence, at uint64, entry protocol.SignedBid, provider string) error {
+	return s.RecordBids(o, sequence, []storage.BidReceipt{{At: at, Bid: entry, Peer: []byte(provider)}})
+}
+
+// RecordBids persists one contiguous group of distinct originals. The number
+// of peers completing together does not determine the number of disk syncs.
+func (s *Signer) RecordBids(o protocol.Open, sequence uint64, receipts []storage.BidReceipt) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.guardHeight(o.Height); err != nil {
-		return false, err
+		return err
 	}
-	used, err := storage.ProposalCount(s.db, o.Height, o.Attempt, index)
-	if err != nil || used >= MaxProposalChecksPerMember {
-		return false, err
+	counts := make(map[uint64]uint64)
+	for _, r := range receipts {
+		if r.At < o.OpenTime || r.At > o.BidDeadline {
+			return errors.New("bid receipt outside attempt")
+		}
+		index := r.Bid.Bid.SequencerIndex
+		used, ok := counts[index]
+		if !ok {
+			var err error
+			used, err = storage.ProposalCount(s.db, o.Height, o.Attempt, index)
+			if err != nil {
+				return err
+			}
+		}
+		if used >= MaxProposalChecksPerMember {
+			return ErrProposalLimit
+		}
+		counts[index] = used + 1
 	}
-	if err := storage.StoreProposalCount(s.db, o.Height, o.Attempt, index, used+1); err != nil {
-		return false, err
+	return storage.StoreBidReceipts(s.db, o.Height, o.Attempt, sequence, counts, receipts)
+}
+
+// BidProvider is only a routing hint. The current route must still be verified.
+func (s *Signer) BidProvider(o protocol.Open, winner protocol.SignedBid) (string, error) {
+	rows, err := storage.BidReceipts(s.db, o.Height, o.Attempt)
+	if err != nil {
+		return "", err
 	}
-	return true, nil
+	for _, r := range rows {
+		if r.Bid.Bid == winner.Bid && r.Bid.Descriptor == winner.Descriptor && bytes.Equal(r.Bid.Signature, winner.Signature) {
+			return string(r.Peer), nil
+		}
+	}
+	return "", nil
 }
 
 func (s *Signer) BidReceipts(o protocol.Open) ([]protocol.SignedBid, error) {
@@ -414,12 +478,23 @@ func (s *Signer) BidReceipts(o protocol.Open) ([]protocol.SignedBid, error) {
 	if err != nil {
 		return nil, err
 	}
+	counts := make(map[uint64]uint64)
 	entries := make([]protocol.SignedBid, 0, len(receipts))
 	for _, receipt := range receipts {
 		if receipt.At < o.OpenTime || receipt.At > o.BidDeadline {
 			return nil, errors.New("bid receipt outside attempt")
 		}
+		counts[receipt.Bid.Bid.SequencerIndex]++
 		entries = append(entries, receipt.Bid)
+	}
+	for index, n := range counts {
+		used, err := storage.ProposalCount(s.db, o.Height, o.Attempt, index)
+		if err != nil {
+			return nil, err
+		}
+		if used != n || n > MaxProposalChecksPerMember {
+			return nil, errors.New("inconsistent bid proposal budget")
+		}
 	}
 	return entries, nil
 }

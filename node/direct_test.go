@@ -32,15 +32,15 @@ type interruptDirect struct {
 
 func (d *interruptDirect) PrepareRecovery(context.Context) error { return nil }
 
-func (d *interruptDirect) Bid(ctx context.Context, o protocol.Open, sig protocol.NativeSignature, receive func(func() (protocol.SignedBid, error)) error) error {
+func (d *interruptDirect) Bid(ctx context.Context, o protocol.Open, sig protocol.NativeSignature, receive consensus.BidReceiver) error {
 	r := protocol.AuctionRecord{Open: o, OpenSignature: sig}
-	if err := d.n.auction().SignBid(ctx, d.clock, d.s, &r, 1, protocol.Input{BidGwei: 1}); err != nil {
+	if err := d.n.auction().SignBid(ctx, d.clock, d.s, &r, 0, protocol.Input{BidGwei: 1}); err != nil {
 		return err
 	}
 	if d.mode == "bid-before" {
 		os.Exit(74)
 	}
-	err := receive(func() (protocol.SignedBid, error) {
+	err := receive("", func() (protocol.SignedBid, error) {
 		return r.Winner, nil
 	})
 	if err == nil && d.mode == "bid-after" {
@@ -50,7 +50,7 @@ func (d *interruptDirect) Bid(ctx context.Context, o protocol.Open, sig protocol
 }
 func (d *interruptDirect) Reveal(_ context.Context, delivery consensus.DirectDelivery) (*protocol.CircuitWindow, error) {
 	d.used = true
-	raw, err := d.n.SelectedInput(d.s, delivery.Record, delivery.Plan, 1)
+	raw, err := d.n.SelectedInput(d.s, delivery.Record, delivery.Plan, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -119,7 +119,7 @@ func TestDirectReceiptRestart(t *testing.T) {
 					clock = testClock(o.BidDeadline)
 				}
 			}
-			raw, err := n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{{Index: 1, Direct: d}})
+			raw, err := n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{{Index: 0, Direct: d}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -141,7 +141,7 @@ func TestResultAndRecoveryShareSigner(t *testing.T) {
 	defer func() { _ = n.Close(); _ = v.Close(); _ = s.Close() }()
 	clock := testClock(n.Head().Time)
 	entered, resume := make(chan struct{}), make(chan struct{})
-	offer := consensus.Offer{Index: 1, Signer: s, Input: protocol.Input{BidGwei: 2}, Deliver: func(ctx context.Context, sel protocol.SignedSelection, _ protocol.DeliveryRecovery) (consensus.Delivery, error) {
+	offer := consensus.Offer{Index: 0, Signer: s, Input: protocol.Input{BidGwei: 2}, Deliver: func(ctx context.Context, sel protocol.SignedSelection, _ protocol.DeliveryRecovery) (consensus.Delivery, error) {
 		clock = testClock(sel.Selection.RevealDeadline)
 		close(entered)
 		<-resume

@@ -32,7 +32,11 @@ try {
   assert.notEqual(genesis[0].GenesisBlockID, genesis[1].GenesisBlockID);
   const heads = [];
   for (const [i, root] of roots.entries()) {
-    await waitFor(async () => (await api(root, "full", "/head")).H >= 2, "same-network replay");
+    await Promise.all(
+      ["full", "archive"].map((name) =>
+        waitFor(async () => (await api(root, name, "/head")).H >= 2, name + " same-network replay"),
+      ),
+    );
     const full = (await api(root, "full", "/archive/2")).Head;
     assert.deepEqual(full, (await api(root, "archive", "/archive/2")).Head);
     heads.push(full);

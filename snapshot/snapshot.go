@@ -65,14 +65,27 @@ func (s *Base) Accepted(image *genesis.Image, trust Trust) (checkpoint.VerifiedA
 }
 
 func (s *Base) CaptureNative(native state.BidState) error {
+	s.Config = native.NativeConfig
+	s.Members = nil
+	members := make(map[uint64]state.Member)
+	for i := uint64(0); ; i++ {
+		m, ok, err := native.MemberAt(i)
+		if err != nil || !ok {
+			return errors.New("snapshot missing permanent member")
+		}
+		members[i] = m
+		s.Members = append(s.Members, m)
+		if i == native.LastSequencerIndex {
+			break
+		}
+	}
+	native.Members = members
+	if err := native.AuditMembers(); err != nil {
+		return err
+	}
 	rows, err := native.AuditLedger()
 	if err != nil {
 		return err
-	}
-	s.Config = native.NativeConfig
-	s.Members = make([]state.Member, 0, len(native.Members))
-	for i := uint64(1); i <= uint64(len(native.Members)); i++ {
-		s.Members = append(s.Members, native.Members[i])
 	}
 	s.Ledger = rows
 	return nil
@@ -84,11 +97,7 @@ func (s *Base) NativeState(image *genesis.Image, source, root common.Hash, outbo
 		return state.BidState{}, err
 	}
 	native.NativeConfig = s.Config
-	native.Members = make(map[uint64]state.Member, len(s.Members))
-	for i, m := range s.Members {
-		native.Members[uint64(i)+1] = m
-	}
-	if err = native.RestoreCommitments(); err != nil {
+	if err = native.RestoreMembers(s.Members); err != nil {
 		return state.BidState{}, err
 	}
 	if err = image.PublishAnchor(&native, source); err != nil {
@@ -100,7 +109,10 @@ func (s *Base) NativeState(image *genesis.Image, source, root common.Hash, outbo
 	if err := native.RestoreLedger(s.Ledger, state.ConsensusStateRoot(root)); err != nil {
 		return state.BidState{}, err
 	}
-	return native, nil
+	if err = native.AuditMembers(); err != nil {
+		return state.BidState{}, err
+	}
+	return native.WitnessParent(nil)
 }
 
 func (s *Base) VerifyHeader(image *genesis.Image, h protocol.Head) error {

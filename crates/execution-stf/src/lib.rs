@@ -297,6 +297,13 @@ impl State {
                 continue;
             }
             if changed.is_selfdestructed() {
+                // Amsterdam EIP-8246 clears code and keeps all remaining value,
+                // including credits after SELFDESTRUCT. Only zero can be deleted
+                // by the finalized journal, so X in the supply equation is zero.
+                ensure!(
+                    changed.info.balance.is_zero(),
+                    "Amsterdam deleted a funded account"
+                );
                 self.updates.insert(addr, None);
                 continue;
             }

@@ -43,7 +43,7 @@ const { ChainID, LiquidRecipient } = json("spec/genesis/manifest.json");
 const { L2ETH: token, L2OperationsVault: vault } = json("genesis/profile.json").SystemAddresses;
 const runtime = json("contracts/out/L2ETH.sol/L2ETH.json").deployedBytecode.object;
 const account = privateKeyToAccount(toHex(3, { size: 32 }));
-assert.equal(account.address, LiquidRecipient);
+assert.equal(account.address.toLowerCase(), LiquidRecipient.toLowerCase());
 
 // Reconstruct the EIP-7928 RLP from the public JSON fields with viem.
 function encodeAccessList(accounts) {

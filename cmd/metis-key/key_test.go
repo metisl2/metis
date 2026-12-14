@@ -70,10 +70,15 @@ func TestNativeKeyCommands(t *testing.T) {
 				output.Algorithm != pub.Algorithm || output.KeyID != common.Hash(keyID) || !bytes.Equal(output.PublicKey, pub.PublicKey) {
 				t.Fatal("wrong network-scoped identity", err)
 			}
-			proof, err := hexutil.Decode(strings.TrimSpace(string(run("genesis-proof", "--beneficiary", beneficiary.Hex()))))
-			digest := protocol.GenesisProofDigest(protocol.NetworkInstanceID(instance), 0, common.Address{}, beneficiary, pub)
+			proof, err := hexutil.Decode(strings.TrimSpace(string(run("genesis-proof", "--role", "validator", "--beneficiary", beneficiary.Hex()))))
+			digest := protocol.ValidatorGenesisProofDigest(protocol.NetworkInstanceID(instance), beneficiary, pub)
 			if err != nil || mldsa.Verify(publicKey, digest[:], proof, nil) != nil {
 				t.Fatal("invalid Genesis proof", err)
+			}
+			proof, err = hexutil.Decode(strings.TrimSpace(string(run("genesis-proof", "--role", "sequencer", "--index", "0", "--owner", hub.Hex(), "--beneficiary", beneficiary.Hex()))))
+			seq := protocol.SequencerGenesisProofDigest(protocol.NetworkInstanceID(instance), 0, hub, beneficiary, pub)
+			if err != nil || mldsa.Verify(publicKey, seq[:], proof, nil) != nil || mldsa.Verify(publicKey, digest[:], proof, nil) == nil {
+				t.Fatal("member zero proof does not bind sequencer role", err)
 			}
 			data, err := hexutil.Decode(strings.TrimSpace(string(run("reveal", "--hub", hub.Hex(), "--sequence", "42"))))
 			if err != nil {
@@ -93,5 +98,25 @@ func TestNativeKeyCommands(t *testing.T) {
 				t.Fatal("invalid RequestHub opening", err)
 			}
 		})
+	}
+}
+
+func TestGenesisProofRequiresTypedIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--role", "validator", "--index", "0"}, "validator"},
+		{[]string{"--role", "validator", "--index", "64"}, "validator"},
+		{[]string{"--role", "validator", "--owner", common.Address{1}.Hex()}, "validator"},
+		{[]string{"--role", "sequencer", "--owner", common.Address{1}.Hex()}, "index"},
+		{[]string{"--index", "0"}, "role"},
+	} {
+		cmd := nativeKeyCommand()
+		cmd.SilenceUsage, cmd.SilenceErrors = true, true
+		cmd.SetArgs(append([]string{"genesis-proof", "--key-file", "unused", "--password-file", "unused", "--instance", common.Hash{1}.Hex(), "--beneficiary", common.Address{2}.Hex()}, tc.args...))
+		if err := cmd.ExecuteContext(t.Context()); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("args %q: %v", tc.args, err)
+		}
 	}
 }

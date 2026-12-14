@@ -22,7 +22,8 @@ import (
 
 type Config struct {
 	Sequencer struct {
-		Bid *consensus.PoolBidPrices `json:"bid,omitempty"`
+		Bid            *consensus.PoolBidPrices `json:"bid,omitempty"`
+		BidUpdatesGwei []uint64                 `json:"bid_updates_gwei,omitempty"`
 	} `json:"sequencer,omitzero"`
 	TxPool             txpool.Limits `json:",omitzero"`
 	SignatureVerifier  string        `json:",omitempty"`
@@ -42,9 +43,9 @@ type Config struct {
 type MemberFile struct {
 	Config
 	Public   bool
-	Observer bool
+	Role     Role
 	Gateways []string
-	Index    uint64
+	Index    *uint64 `json:",omitempty"`
 }
 
 // ReadConfig decodes the persisted or command-supplied node settings, allowing

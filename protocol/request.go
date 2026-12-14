@@ -11,8 +11,9 @@ import (
 )
 
 const (
-	MaxSequencers    = 16
-	MaxRequestPrefix = 16
+	MaxSequencers        = 64
+	MaxBondBoostBPSLimit = 2000
+	MaxRequestPrefix     = 16
 	// All request fields are static ABI words.
 	HubItemBytes              = 16 * 32
 	MaxHubPrefixBytes         = 64 + MaxRequestPrefix*(64+HubItemBytes)
@@ -24,6 +25,12 @@ const (
 // replace the implementation at this address while request identities hold.
 func RequestHubAddress() common.Address { return requestHubAddress }
 
+func ValidRequestKind(k RequestKind) bool {
+	return k <= WithdrawPrincipal || k >= Exit && k <= ForceRemoveSequencer
+}
+func TreasuryAddress() common.Address { return treasuryAddress }
+
+var treasuryAddress = common.HexToAddress("0x4200000000000000000000000000000000001102")
 var requestHubAddress = common.HexToAddress("0x4200000000000000000000000000000000001100")
 
 type RequestKind = uint8
@@ -32,8 +39,8 @@ const (
 	TopUp RequestKind = iota
 	FundRewards
 	WithdrawPrincipal
-	ClaimBid
-	ClaimReward
+	_
+	_
 	Exit
 	SetParameters
 	AppointValidator
@@ -45,6 +52,9 @@ const (
 	NominateOwner
 	AcceptOwner
 	RestoreSequencer
+	TopUpBid
+	WithdrawBidBalance
+	ForceRemoveSequencer
 )
 
 type HubRequest struct {
@@ -106,7 +116,7 @@ func DecodeRequestPrefix(data []byte, currentSchemaFrom uint64) ([]HubRequest, e
 	}
 	out := make([]HubRequest, len(raw))
 	for i, item := range raw {
-		out[i], err = decodeHubItem(item, currentSchemaFrom)
+		out[i], err = DecodeHubItem(item, currentSchemaFrom)
 		if err != nil {
 			return nil, err
 		}
@@ -123,37 +133,63 @@ type DepositResolution struct {
 	Accepted bool
 }
 
+func (r HubRequest) validFields() bool {
+	if r.Schema != RequestSchema && r.Schema != InitialRequestSchema || !ValidRequestKind(r.Kind) {
+		return false
+	}
+	switch r.Kind {
+	case TopUp, TopUpBid, FundRewards, WithdrawPrincipal, WithdrawBidBalance, Exit, ForceRemoveSequencer:
+		if r.Applicant == (common.Address{}) || r.Values != ([5]uint64{}) || r.Beneficiary != (common.Address{}) || r.KeyID != ([32]byte{}) {
+			return false
+		}
+	}
+	switch r.Kind {
+	case TopUp, TopUpBid:
+		return r.Recipient == r.Applicant && r.GweiAmount > 0
+	case FundRewards:
+		return r.Applicant == treasuryAddress && r.Entity == 0 && r.Recipient == (common.Address{}) && r.GweiAmount > 0
+	case WithdrawPrincipal, WithdrawBidBalance:
+		return r.Recipient != (common.Address{}) && r.GweiAmount > 0
+	case Exit, ForceRemoveSequencer:
+		return r.Recipient == (common.Address{}) && r.GweiAmount == 0
+	}
+	return true
+}
+
 func (r HubRequest) Encode() ([HubItemBytes]byte, error) {
+	if !r.validFields() {
+		return [HubItemBytes]byte{}, errors.New("unsupported or noncanonical Hub request")
+	}
 	raw, err := requestArgs.Pack(r)
 	if err != nil {
 		return [HubItemBytes]byte{}, err
 	}
 	return [HubItemBytes]byte(raw), nil
 }
+
 func DecodeStoredRequest(item [HubItemBytes]byte) (HubRequest, error) {
 	fields, err := requestArgs.Unpack(item[:])
 	if err != nil {
 		return HubRequest{}, err
 	}
-	return *abi.ConvertType(fields[0], new(HubRequest)).(*HubRequest), nil
+	r := *abi.ConvertType(fields[0], new(HubRequest)).(*HubRequest)
+	canonical, err := r.Encode()
+	if err != nil || canonical != item {
+		return HubRequest{}, errors.New("unsupported or noncanonical Hub request")
+	}
+	return r, nil
 }
 
-func decodeHubItem(item []byte, currentSchemaFrom uint64) (HubRequest, error) {
+func DecodeHubItem(item []byte, currentSchemaFrom uint64) (HubRequest, error) {
 	if len(item) != HubItemBytes {
 		return HubRequest{}, errors.New("invalid Hub item length")
 	}
-	initial := bytes.Equal(item[:32], InitialRequestSchema[:])
-	fields, err := requestArgs.Unpack(item)
+	r, err := DecodeStoredRequest([HubItemBytes]byte(item))
 	if err != nil {
 		return HubRequest{}, err
 	}
-	r := abi.ConvertType(fields[0], new(HubRequest)).(*HubRequest)
-	canonical, err := requestArgs.Pack(*r)
-	if err != nil || !bytes.Equal(canonical, item) || (initial && r.Schema != InitialRequestSchema || !initial && r.Schema != RequestSchema) || r.Kind > RestoreSequencer {
-		return HubRequest{}, errors.New("unsupported or noncanonical Hub request")
-	}
-	if initial != (r.EnqueuedHeight < currentSchemaFrom) {
+	if (r.Schema == InitialRequestSchema) != (r.EnqueuedHeight < currentSchemaFrom) {
 		return HubRequest{}, errors.New("request Schema differs from enqueue profile")
 	}
-	return *r, nil
+	return r, nil
 }

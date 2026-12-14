@@ -36,6 +36,7 @@ type Deliver func(context.Context, protocol.SignedSelection, protocol.DeliveryRe
 
 // DirectDelivery supplies the authenticated plan, service window and durable receipt handlers.
 type DirectDelivery struct {
+	Provider       string
 	Record         *protocol.AuctionRecord
 	Plan           []byte
 	Deadline       uint64
@@ -47,7 +48,7 @@ type DirectDelivery struct {
 // completes the durable write before the transport acknowledges the object.
 type DirectOffer interface {
 	PrepareRecovery(context.Context) error
-	Bid(context.Context, protocol.Open, protocol.NativeSignature, func(func() (protocol.SignedBid, error)) error) error
+	Bid(context.Context, protocol.Open, protocol.NativeSignature, BidReceiver) error
 	Reveal(context.Context, DirectDelivery) (*protocol.CircuitWindow, error)
 }
 type Offer struct {
@@ -88,23 +89,47 @@ func (n *Auction) SignBid(ctx context.Context, clock Clock, sequencer *rolesigne
 		return err
 	}
 	if stored != nil {
+		// Recover the exact preimage and sealed response. A retry does not
+		// depend on the transaction pool or another execution of the block.
+		if _, err := n.ValidateOpen(o); err != nil {
+			return err
+		}
 		var delivery protocol.CandidateDelivery
 		if err = protocol.UnmarshalSSZ(&delivery, original); err != nil {
 			return err
 		}
-		witnesses = delivery.KeyRevealWitnesses
-		if err = protocol.UnmarshalSSZ(&input, delivery.OriginalInput); err != nil {
+		b := &r.Winner.Bid
+		if err = protocol.UnmarshalSSZ(b, stored); err != nil {
 			return err
 		}
+		if b.Amount != input.BidGwei || b.SequencerIndex != index {
+			return errors.New("reserved bid differs from amount or bidder")
+		}
+		r.OriginalInput = delivery.OriginalInput
+		r.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, r.OriginalInput)
+		id, err := o.AuctionID()
+		if err != nil {
+			return err
+		}
+		if err = n.validateBid(&o, id, *b, r.Winner.Descriptor); err != nil {
+			return err
+		}
+		if n.PinSource != nil {
+			if err = n.PinSource(o); err != nil {
+				return err
+			}
+		}
+		r.Winner.Signature, err = sequencer.SignBid(ctx, &o, b, original, clock)
+		return err
 	}
 	transition, err := n.PreExecuteNormal(ctx, &o, index, &input, witnesses...)
 	if err != nil {
 		return err
 	}
-	return n.signCandidate(ctx, clock, sequencer, r, index, input, witnesses, transition, stored == nil)
+	return n.signCandidate(ctx, clock, sequencer, r, index, input, witnesses, transition)
 }
 
-func (n *Auction) signCandidate(ctx context.Context, clock Clock, sequencer *rolesigner.Signer, r *protocol.AuctionRecord, index uint64, input protocol.Input, witnesses []protocol.KeyRevealSidecar, transition *CandidateTransition, fresh bool) error {
+func (n *Auction) signCandidate(ctx context.Context, clock Clock, sequencer *rolesigner.Signer, r *protocol.AuctionRecord, index uint64, input protocol.Input, witnesses []protocol.KeyRevealSidecar, transition *CandidateTransition) error {
 	o := r.Open
 	member := n.Native.Members[index]
 	raw, err := protocol.MarshalSSZ(&input)
@@ -118,14 +143,12 @@ func (n *Auction) signCandidate(ctx context.Context, clock Clock, sequencer *rol
 	}
 	r.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, r.OriginalInput)
 	r.Winner.Bid = protocol.Bid{SequencerKeyID: member.Key.KeyID, AuctionID: auctionID, SequencerIndex: index, Amount: input.BidGwei, Payload: protocol.PayloadCommitment(protocol.Hash(auctionID), r.Winner.Descriptor, nil), ExecutionHash: transition.Execution.Block.Hash()}
-	if fresh {
-		a, err := n.Planned(o.PublicationPlan)
-		if err != nil {
-			return err
-		}
-		if err = sequencer.Confirm(ctx, a); err != nil {
-			return err
-		}
+	a, err := n.Planned(o.PublicationPlan)
+	if err != nil {
+		return err
+	}
+	if err = sequencer.Confirm(ctx, a); err != nil {
+		return err
 	}
 	if n.PinSource != nil {
 		if err := n.PinSource(o); err != nil {
@@ -154,9 +177,11 @@ func (n *Auction) run(ctx context.Context, clock Clock, validator *rolesigner.Si
 	if err != nil {
 		return 0, err
 	}
+	telemetry.From(ctx).ObserveOpen(r.Open)
 	telemetry.Auction(ctx, r.Open.Height, r.Open.Attempt)
 	n.Publish(r)
 	o := r.Open
+	var frozen frozenBids
 	if _, materials, err := validator.Intent(o.Height, protocol.SelectionSigning); err != nil {
 		return 0, err
 	} else if materials != nil {
@@ -170,7 +195,8 @@ func (n *Auction) run(ctx context.Context, clock Clock, validator *rolesigner.Si
 		r.Record = *selected
 	} else {
 		bidCtx, finish := telemetry.Start(ctx, "auction", "bid")
-		selectedOffer, err := n.freezeAttempt(bidCtx, clock, validator, offers, r)
+		var selectedOffer *Offer
+		selectedOffer, frozen, err = n.freezeAttempt(bidCtx, clock, validator, offers, r)
 		result := telemetry.Result(err)
 		if errors.Is(err, rolesigner.ErrAttemptClosed) {
 			result = "rejected"
@@ -192,43 +218,63 @@ func (n *Auction) run(ctx context.Context, clock Clock, validator *rolesigner.Si
 	if err != nil {
 		return 0, err
 	}
+	if metrics := telemetry.From(ctx); metrics != nil && frozen.found {
+		w := frozen.winner.Bid
+		metrics.WinningBids.WithLabelValues(strconv.FormatBool(frozen.scoreCount > 1), strconv.FormatBool(frozen.amountCount > 1), strconv.FormatBool(w.Amount == n.Native.MaxBid)).Inc()
+		telemetry.Log(ctx, slog.LevelInfo, "winning bid", "height", o.Height, "attempt", o.Attempt, "index", w.SequencerIndex, "bid_gwei", w.Amount, "score_tie", frozen.scoreCount > 1, "amount_tie", frozen.amountCount > 1)
+	}
 	n.Publish(r)
 	return n.deliver(ctx, clock, validator, offers, r)
 }
 
-func (n *Auction) freezeAttempt(ctx context.Context, clock Clock, validator *rolesigner.Signer, offers []Offer, r *protocol.AuctionRecord) (*Offer, error) {
+func (n *Auction) freezeAttempt(ctx context.Context, clock Clock, validator *rolesigner.Signer, offers []Offer, r *protocol.AuctionRecord) (*Offer, frozenBids, error) {
 	services := make(map[bidReceiptKey]*Offer)
 	o := r.Open
 	attempt := o.Attempt
 	var entries []protocol.SignedBid
 	var err error
 	if len(offers) > 0 && offers[0].Direct != nil {
-		entries, err = collectDirect(ctx, clock, validator, offers, r)
+		entries, err = n.collectDirect(ctx, clock, validator, offers, r)
 	} else {
 		entries, err = n.collectBids(ctx, clock, validator, offers, r, services)
 	}
 	if err != nil {
-		return nil, err
+		return nil, frozenBids{}, err
 	}
 	id, err := o.AuctionID()
 	if err != nil {
-		return nil, err
+		return nil, frozenBids{}, err
 	}
-	ordered := freezeBids(o, entries, func(entry protocol.SignedBid) bool { return n.ValidateEntry(&o, id, entry) == nil })
+	// Resolve every required parent key once. A local read failure leaves
+	// the decision unknown and must never exclude just that bidder.
+	keys := make(map[uint64]protocol.SigningKey)
+	for _, e := range entries {
+		index := e.Bid.SequencerIndex
+		if _, ok := keys[index]; ok {
+			continue
+		}
+		key, err := n.signingKey(n.Native.Members[index].Key)
+		if err != nil {
+			return nil, frozenBids{}, err
+		}
+		keys[index] = key
+	}
+	policy := n.SignaturePolicy()
+	result := freezeBids(ctx, o, n.Native, entries, func(entry protocol.SignedBid) bool {
+		b := entry.Bid
+		return n.validateBid(&o, id, b, entry.Descriptor) == nil && protocol.VerifySignature(policy, protocol.BidSigning, &b, entry.Signature, keys[b.SequencerIndex]) == nil
+	})
 	if err := clock.WaitUntil(ctx, o.BidDeadline); err != nil {
-		return nil, err
+		return nil, frozenBids{}, err
 	}
-	if len(ordered) == 0 || clock.Now() > o.SelectionDeadline {
-		return nil, validator.CloseAttempt(o.Height, attempt)
+	if !result.found && len(n.Native.ActiveSequencerIndices(o.OpenTime)) != 0 {
+		telemetry.Log(ctx, slog.LevelWarn, "no valid bid from eligible sequencers, check connectivity and pricing", "height", o.Height, "attempt", o.Attempt, "parent", o.Parent.BlockID, "open_time", o.OpenTime)
 	}
-	w := ordered[0]
-	r.Winner = w
-	if metrics := telemetry.From(ctx); metrics != nil {
-		tie := len(ordered) > 1 && ordered[1].Bid.Amount == w.Bid.Amount
-		metrics.WinningBids.WithLabelValues(strconv.FormatBool(tie), strconv.FormatBool(w.Bid.Amount == n.Native.MaxBid)).Inc()
-		telemetry.Log(ctx, slog.LevelInfo, "winning bid", "height", o.Height, "attempt", attempt, "index", w.Bid.SequencerIndex, "bid_gwei", w.Bid.Amount, "tie", tie)
+	if !result.found || clock.Now() > o.SelectionDeadline {
+		return nil, frozenBids{}, validator.CloseAttempt(o.Height, attempt)
 	}
-	return services[receiptKey(w)], nil
+	r.Winner = result.winner
+	return services[receiptKey(r.Winner)], result, nil
 }
 
 func (n *Auction) SignOpen(ctx context.Context, clock Clock, s *rolesigner.Signer, attempt uint64) (o protocol.Open, sig protocol.NativeSignature, err error) {

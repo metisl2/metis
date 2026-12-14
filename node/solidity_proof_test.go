@@ -61,7 +61,7 @@ func TestSolidityHistoryProof(t *testing.T) {
 	if err := n.ReplayDirectory(t.Context(), dir, 5, nil); err != nil {
 		t.Fatal(err)
 	}
-	pool, err := txpool.New(n.InstalledView, 0)
+	pool, err := txpool.New(n.InstalledView, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -16,6 +16,10 @@ import (
 
 func TestTieScores(t *testing.T) {
 	o := protocol.Open{Height: 100}
+	better := func(o protocol.Open, a, b protocol.SignedBid) bool {
+		result := freezeBids(t.Context(), o, &state.BidState{MaxBondGwei: 100}, []protocol.SignedBid{a, b}, func(protocol.SignedBid) bool { return true })
+		return result.winner.Bid == a.Bid
+	}
 	a, b := protocol.SignedBid{}, protocol.SignedBid{}
 	a.Bid.SequencerIndex, b.Bid.SequencerIndex = 1, 2
 	for i, expected := range []string{"daae096dc57ff901b9a69a4b9132754bd32712a23fdf70be32789bbf2bd62d45", "468fbc6382d02f16f55924892ccb437f4df069e845c8c4082a4b6ab1ef93502d"} {
@@ -24,7 +28,7 @@ func TestTieScores(t *testing.T) {
 		}
 	}
 	for _, o.Attempt = range []uint64{1, 2, 33} {
-		if !Better(o, b, a) || Better(o, a, b) {
+		if !better(o, b, a) || better(o, a, b) {
 			t.Fatal("tie changed on retry")
 		}
 	}
@@ -33,13 +37,13 @@ func TestTieScores(t *testing.T) {
 		t.Fatal("identical scores must prefer the smaller index")
 	}
 	a.Bid.Amount = 1
-	if !Better(o, a, b) {
+	if !better(o, a, b) {
 		t.Fatal("price must precede score")
 	}
 }
 
 func TestReceiptPricing(t *testing.T) {
-	parent := &state.BidState{Members: map[uint64]state.Member{1: {Permission: true, ActiveGwei: 2000}}}
+	parent := &state.BidState{Members: map[uint64]state.Member{1: {Permission: true, ActiveGwei: 2000, BidBalanceGwei: 1000}}}
 	parent.MinBond, parent.MaxBid, parent.FixedReward = 1000, 200, 10
 	parent.Custody.RewardPoolGwei = 10
 	for _, tc := range []struct{ tips, minimum, reward, cap, want uint64 }{
@@ -64,16 +68,17 @@ func TestReceiptPricing(t *testing.T) {
 			t.Fatal("reordered receipts")
 		}
 	}
-	p := PoolBidPrices{Mode: "fixed", Fixed: FixedBidPrices{EmptyGwei: 100}, BondReserveGwei: 20}
-	for active, want := range map[uint64]uint64{1050: 30, 1000: 0} {
-		parent.Members[1] = state.Member{Permission: true, ActiveGwei: active}
+	p := PoolBidPrices{Mode: "fixed", Fixed: FixedBidPrices{EmptyGwei: 100}}
+	for active, want := range map[uint64]uint64{30: 30, 0: 0} {
+		parent.Members[1] = state.Member{Permission: true, ActiveGwei: 1000, BidBalanceGwei: active}
 		got, err := p.quote(t.Context(), parent, 1, nil, nil, nil)
 		if err != nil || got != want {
 			t.Fatal(active, got, err)
 		}
 	}
-	if parent.ValidateBid(1, 1) == nil {
-		t.Fatal("positive bid at minimum bond")
+	parent.Members[1] = state.Member{Permission: true, ActiveGwei: 1000, BidBalanceGwei: 1}
+	if parent.ValidateBid(1, 1) != nil || parent.ValidateBid(1, 2) == nil {
+		t.Fatal("bid balance at minimum bond")
 	}
 	parent.Members[1] = state.Member{Permission: true, ActiveGwei: 999}
 	if parent.ValidateBid(1, 0) == nil {

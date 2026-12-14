@@ -102,9 +102,9 @@ func pendingKeyIndex(r protocol.HubRequest) (uint16, []byte) {
 }
 
 func (s *BidState) canCreateSequencer(r protocol.HubRequest) bool {
-	return len(s.Members) < protocol.MaxSequencers && !s.keyInUse(r.KeyID, 0) &&
+	return len(s.Registered) < protocol.MaxSequencers && s.LastSequencerIndex < math.MaxUint64 && !s.keyInUse(r.KeyID) &&
 		r.Applicant != (common.Address{}) && r.Recipient != (common.Address{}) && r.Beneficiary != (common.Address{}) &&
-		r.GweiAmount != 0 && r.GweiAmount <= math.MaxUint64-s.Custody.BondGwei
+		r.GweiAmount >= s.MinBond && r.GweiAmount != 0 && r.GweiAmount <= math.MaxUint64-s.Custody.BondGwei
 }
 
 func (s *BidState) stageKeyRequest(c RequestContext, r protocol.HubRequest, rec *RequestRecord, transferred bool) error {
@@ -117,14 +117,23 @@ func (s *BidState) stageKeyRequest(c RequestContext, r protocol.HubRequest, rec 
 			return nil
 		}
 	case protocol.SetSequencerKey:
-		parent, exists := c.Parent.Members[r.Entity]
-		member := s.Members[r.Entity]
-		if !exists || transferred || parent.Owner != Address(r.Applicant) || member.Owner != parent.Owner ||
-			member.Exiting || member.Key.KeyID == r.KeyID || s.keyInUse(r.KeyID, r.Entity) {
+		if r.Entity > c.Parent.LastSequencerIndex {
+			return nil
+		}
+		member, exists, err := s.loadMember(r.Entity)
+		if err != nil {
+			return err
+		}
+		parent, _, err := c.Parent.MemberAt(r.Entity)
+		if err != nil {
+			return err
+		}
+		if !exists || parent.CreationHeight >= r.EnqueuedHeight || transferred || parent.Owner != Address(r.Applicant) || member.Owner != parent.Owner ||
+			member.Exiting || member.Key.KeyID == r.KeyID || s.keyInUse(r.KeyID) {
 			return nil
 		}
 	case protocol.AppointValidator:
-		if r.Recipient == (common.Address{}) || s.keyInUse(r.KeyID, 0) {
+		if r.Recipient == (common.Address{}) || s.keyInUse(r.KeyID) {
 			return nil
 		}
 	}

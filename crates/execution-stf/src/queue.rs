@@ -43,6 +43,18 @@ fn maximum_funded_prefix() -> Result<()> {
     let hub = profile.addresses["L2RequestHub"];
     let escrow = profile.addresses["L2DepositEscrow"];
     let gwei = U256::from(1_000_000_000);
+    let manifest: serde_json::Value =
+        serde_json::from_str(include_str!("../../../spec/genesis/manifest.json"))?;
+    let validator: Address = serde_json::from_value(manifest["Validator"]["Beneficiary"].clone())?;
+    assert_eq!(manifest["Economics"]["FixedRewardGwei"], 1);
+    assert!(manifest["RewardPoolGwei"].as_u64().unwrap() >= 6);
+    assert!(
+        manifest["Sequencers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["BidBalanceGwei"].as_u64().unwrap() >= 6)
+    );
     for (raw, first) in [
         (
             include_str!("../../../spec/testvectors/origin-queue-minbond/4.queue.json"),
@@ -119,7 +131,11 @@ fn maximum_funded_prefix() -> Result<()> {
                 (c.execution_gas, c.state_gas, c.output)
             );
             assert_eq!(db.materialize()?.root_hash()?, c.post_root);
-            if index > 0 {
+            if index == 0 {
+                // The fixed queue fixture bids one Gwei against a funded pool.
+                db.adjust_balance(q.coinbase, gwei, true)?;
+                db.adjust_balance(validator, gwei, true)?;
+            } else {
                 db.adjust_balance(escrow, gwei, false)?;
             }
         }

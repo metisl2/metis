@@ -121,6 +121,7 @@ func (s *service) cacheAuction(ref p2p.AuctionRef, a *protocol.PublicAuction) er
 		}
 		return err
 	}
+	s.metrics.ObserveOpen(a.Open)
 	added, err := s.active.PutVerified(ref, a)
 	if err != nil {
 		return err

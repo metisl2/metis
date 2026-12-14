@@ -5,8 +5,6 @@ use super::{
 };
 use crate::hub::{HubRequest, MAX_REQUEST_PREFIX, kind};
 
-use std::collections::BTreeSet;
-
 use alloy_sol_types::SolValue;
 use ssz_derive::{Decode, Encode};
 
@@ -251,7 +249,7 @@ impl NativeParent<'_> {
             return Ok(None);
         }
         let pending: PendingKeyRecord = self.item(namespace::PENDING_KEY, sequence)?;
-        let r = HubRequest::abi_decode_validate(&pending.request)?;
+        let r = HubRequest::decode_item(&pending.request, None)?;
         ensure!(
             r.sequence == sequence
                 && r.instance.0 == self.network.0.0
@@ -297,18 +295,27 @@ impl NativeParent<'_> {
         Ok(())
     }
 
-    fn key_in_use(&self, key: Root, except: Option<usize>) -> bool {
-        self.config.validator.key_id == key
+    fn key_in_use(&self, key: Root) -> Result<bool> {
+        Ok(self.config.validator.key_id == key
             || self
-                .members
-                .iter()
-                .enumerate()
-                .any(|(i, m)| Some(i) != except && m.identity.key.key_id == key)
+                .read_value::<u64>(namespace::SEQUENCER_BY_KEY_ID, &key)?
+                .is_some())
+    }
+
+    fn can_create(&self, r: &HubRequest) -> Result<bool> {
+        Ok(self.config.registered.len() < MAX_SEQUENCERS
+            && self.config.last < u64::MAX
+            && !self.key_in_use(r.keyID.0)?
+            && r.amount >= self.config.minimum
+            && !r.applicant.is_zero()
+            && !r.recipient.is_zero()
+            && !r.beneficiary.is_zero()
+            && self.config.custody.bond.checked_add(r.amount).is_some())
     }
 
     pub(super) fn consume(
         &mut self,
-        parents: &[Member],
+        parents: &BTreeMap<u64, Member>,
         record: &ReplayInputs,
         e: u64,
         hub: [u8; 20],
@@ -320,6 +327,8 @@ impl NativeParent<'_> {
         let minimum = self.config.minimum;
         let delay = self.config.delay;
         let mut transferred = BTreeSet::new();
+        let parent_last = self.config.last;
+        let mut auction_updates = Vec::new();
         let mut outcomes = EndBlockResolution::default();
         let expires_at_h = height.checked_add(self.config.key_reveal_timeout);
         for sequence in self.pending_sequences()? {
@@ -343,6 +352,7 @@ impl NativeParent<'_> {
             .chain(requests.iter().map(|r| (r, None)))
         {
             let previous = if key.is_none() {
+                r.validate_fields()?;
                 ensure!(
                     self.config.consumed.checked_add(1) == Some(r.sequence)
                         && r.instance.0 == self.network.0.0
@@ -374,17 +384,30 @@ impl NativeParent<'_> {
                 applicant: r.applicant.into_array(),
                 recipient: r.recipient.into_array(),
             };
-            let k = r
-                .entity
-                .checked_sub(1)
-                .and_then(|i| usize::try_from(i).ok());
-            let parent = k.and_then(|i| parents.get(i));
-            let m = k.and_then(|i| self.members.get(i));
+            let target = !matches!(
+                r.kind,
+                kind::APPOINT_VALIDATOR
+                    | kind::SET_PARAMETERS
+                    | kind::FUND_REWARDS
+                    | kind::CREATE_SEQUENCER
+            );
+            let k = r.entity;
+            let parent = if target && k <= parent_last {
+                self.historical.remove(&k);
+                Some(parents.get(&k).context("missing historical member row")?)
+            } else {
+                None
+            };
+            let parent = parent.filter(|p| p.identity.creation < r.enqueued);
+            let m = parent.and_then(|_| self.members.get(&k));
             let owner = parent.zip(m).is_some_and(|(p, m)| {
                 p.identity.owner == rec.applicant
                     && m.identity.owner == p.identity.owner
-                    && !transferred.contains(&r.entity)
+                    && !transferred.contains(&k)
             });
+            let admin_target = parent
+                .zip(m)
+                .is_some_and(|(p, m)| !p.discipline.exiting && !m.discipline.exiting);
             let revealed = key.is_some();
             let key = key.or_else(|| {
                 (r.kind == kind::APPOINT_VALIDATOR && r.keyID.0 == self.config.validator.key_id)
@@ -397,22 +420,20 @@ impl NativeParent<'_> {
             if key.is_none() && charged {
                 ensure!(!r.keyID.is_zero(), "empty Hub key commitment");
                 let admissible = match r.kind {
-                    kind::CREATE_SEQUENCER => {
-                        self.members.len() < MAX_SEQUENCERS
-                            && !r.applicant.is_zero()
-                            && !r.recipient.is_zero()
-                            && !r.beneficiary.is_zero()
-                            && r.amount > 0
-                            && self.config.custody.bond.checked_add(r.amount).is_some()
+                    kind::CREATE_SEQUENCER => self.can_create(r)?,
+                    kind::SET_SEQUENCER_KEY => {
+                        owner
+                            && m.is_some_and(|m| {
+                                !m.discipline.exiting && m.identity.key.key_id != r.keyID.0
+                            })
+                            && !self.key_in_use(r.keyID.0)?
                     }
-                    kind::SET_SEQUENCER_KEY => owner && m.is_some_and(|m| !m.discipline.exiting),
-                    kind::APPOINT_VALIDATOR => !r.recipient.is_zero(),
+                    kind::APPOINT_VALIDATOR => {
+                        !r.recipient.is_zero() && !self.key_in_use(r.keyID.0)?
+                    }
                     _ => unreachable!("charged Hub request kind"),
                 };
-                let admitted = if admissible
-                    && !self.key_in_use(r.keyID.0, None)
-                    && let Some(expires_at_h) = expires_at_h
-                {
+                let admitted = if admissible && let Some(expires_at_h) = expires_at_h {
                     self.stage_key_request(r, &mut rec, height, expires_at_h)?
                 } else {
                     false
@@ -434,48 +455,80 @@ impl NativeParent<'_> {
                 continue;
             }
             let accepted = match r.kind {
-                kind::TOP_UP => {
-                    if let Some(m) = k.and_then(|k| self.members.get_mut(k)).filter(|m| {
-                        parent.is_some()
+                kind::TOP_UP | kind::TOP_UP_BID => {
+                    if let Some(m) = self.members.get_mut(&k).filter(|m| {
+                        owner
                             && !m.discipline.exiting
                             && m.identity.creation < r.enqueued
                             && r.amount > 0
-                            && self.config.custody.bond.checked_add(r.amount).is_some()
                     }) {
-                        m.bond.active += r.amount;
-                        self.config.custody.bond += r.amount;
-                        m.qualify(minimum);
-                        true
+                        let (available, total) = if r.kind == kind::TOP_UP {
+                            (&mut m.bond.active, &mut self.config.custody.bond)
+                        } else {
+                            (
+                                &mut m.bond.bid_balance,
+                                &mut self.config.custody.bid_balance,
+                            )
+                        };
+                        if let (Some(balance), Some(sum)) =
+                            (available.checked_add(r.amount), total.checked_add(r.amount))
+                        {
+                            *available = balance;
+                            *total = sum;
+                            true
+                        } else {
+                            false
+                        }
                     } else {
                         false
                     }
                 }
                 kind::FUND_REWARDS => {
-                    if r.entity == 0
-                        && r.amount > 0
-                        && let Some(pool) = self.config.custody.pool.checked_add(r.amount)
-                    {
-                        self.config.custody.pool = pool;
-                        true
-                    } else {
-                        false
-                    }
+                    self.config.custody.pool = self
+                        .config
+                        .custody
+                        .pool
+                        .checked_add(r.amount)
+                        .context("reward pool overflow")?;
+                    true
                 }
-                kind::WITHDRAW_PRINCIPAL => {
+                kind::WITHDRAW_PRINCIPAL | kind::WITHDRAW_BID_BALANCE => {
+                    let bond = r.kind == kind::WITHDRAW_PRINCIPAL;
                     if owner
                         && r.amount > 0
                         && !r.recipient.is_zero()
-                        && m.is_some_and(|m| m.bond.active >= r.amount)
-                        && time.checked_add(delay).is_some()
+                        && let Some(mature) = time.checked_add(delay)
                         && (delay == 0 || self.config.ledger.heap < i32::MAX as u64)
+                        && self.config.custody.unpaid.checked_add(r.amount).is_some()
+                        && let Some(m) = self.members.get_mut(&k)
+                        && m.bond.pending.checked_add(r.amount).is_some()
+                        && (if bond {
+                            m.bond.active
+                        } else {
+                            m.bond.bid_balance
+                        }) >= r.amount
                     {
-                        let m = &mut self.members[k.unwrap()];
-                        m.bond.active -= r.amount;
+                        let (available, total, reserved) = if bond {
+                            (
+                                &mut m.bond.active,
+                                &mut self.config.custody.bond,
+                                &mut outcomes.reserved_bond,
+                            )
+                        } else {
+                            (
+                                &mut m.bond.bid_balance,
+                                &mut self.config.custody.bid_balance,
+                                &mut outcomes.reserved_bid,
+                            )
+                        };
+                        *available -= r.amount;
+                        *total = total
+                            .checked_sub(r.amount)
+                            .context("insufficient principal custody")?;
+                        *reserved += u128::from(r.amount);
                         m.bond.pending += r.amount;
-                        m.qualify(minimum);
                         self.config.custody.unpaid += r.amount;
-                        self.config.custody.bond -= r.amount;
-                        rec.mature_at = time + delay;
+                        rec.mature_at = mature;
                         if delay > 0 {
                             self.push_maturity(&rec)?;
                         } else {
@@ -486,34 +539,19 @@ impl NativeParent<'_> {
                         false
                     }
                 }
-                kind::CLAIM_BID | kind::CLAIM_REWARD => {
-                    if r.amount > 0
-                        && !r.recipient.is_zero()
-                        && ((r.kind == kind::CLAIM_BID) == (r.entity == 0))
-                    {
-                        let (ns, key) = rec.reward_key();
-                        let (total, reserved) = self.reward(ns, &key)?;
-                        let amount = U256::from(r.amount);
-                        if total - reserved >= amount {
-                            self.set_reward(ns, &key, total, reserved + amount)?;
-                            self.enqueue(&mut rec, e)?;
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
+                kind::SET_PARAMETERS if r.entity == 2 => {
+                    // A raised minimum is evaluated against final registration and
+                    // balances. No member action in this prefix sees a new minimum.
+                    auction_updates.push((rec, r.values));
+                    self.config.consumed = r.sequence;
+                    continue;
                 }
                 kind::SET_PARAMETERS => self.parameters(r.entity, r.values),
                 kind::APPOINT_VALIDATOR => {
                     if !r.recipient.is_zero()
                         && let Some(key) = key.as_ref()
-                        && (!revealed
-                            || !self
-                                .members
-                                .iter()
-                                .any(|m| m.identity.key.key_id == key.key_id))
+                        && (key.key_id == self.config.validator.key_id
+                            || !self.key_in_use(key.key_id)?)
                     {
                         self.config.validator = key.clone();
                         self.config.beneficiary = rec.recipient;
@@ -523,21 +561,30 @@ impl NativeParent<'_> {
                     }
                 }
                 kind::CREATE_SEQUENCER => {
-                    if self.members.len() < MAX_SEQUENCERS
-                        && r.amount > 0
-                        && !r.applicant.is_zero()
-                        && !r.recipient.is_zero()
-                        && !r.beneficiary.is_zero()
-                        && self.config.custody.bond.checked_add(r.amount).is_some()
+                    if self.can_create(r)?
                         && let Some(key) = key.as_ref()
-                        && !self.key_in_use(key.key_id, None)
                     {
-                        let mut m = Member {
+                        let i = self
+                            .config
+                            .last
+                            .checked_add(1)
+                            .context("sequencer index overflow")?;
+                        for ns in [
+                            namespace::BOND,
+                            namespace::IDENTITY,
+                            namespace::DISCIPLINE,
+                            namespace::NOMINATION,
+                        ] {
+                            self.frontier
+                                .require_absent(path(self.network, ns, &i.to_le_bytes()))
+                                .map_err(anyhow::Error::msg)?;
+                        }
+                        let m = Member {
                             discipline: Discipline::default(),
                             bond: Bond {
                                 active: r.amount,
                                 pending: 0,
-                                qualified: false,
+                                bid_balance: 0,
                             },
                             identity: Identity {
                                 key: key.clone(),
@@ -548,9 +595,11 @@ impl NativeParent<'_> {
                             },
                             nomination: Nomination::default(),
                         };
-                        m.qualify(minimum);
-                        self.members.push(m);
-                        rec.entity = self.members.len() as u64;
+                        self.store_value(namespace::SEQUENCER_BY_KEY_ID, &key.key_id, &i)?;
+                        self.members.insert(i, m);
+                        rec.entity = i;
+                        self.config.last = i;
+                        self.config.registered.push(i);
                         self.config.custody.bond += r.amount;
                         true
                     } else {
@@ -558,24 +607,50 @@ impl NativeParent<'_> {
                     }
                 }
                 _ => {
-                    if let Some(k) = k.filter(|k| *k < self.members.len()) {
-                        let new_key = if r.kind == kind::SET_SEQUENCER_KEY {
-                            key.as_ref().filter(|key| {
-                                self.members[k].identity.key.key_id != key.key_id
-                                    && !self.key_in_use(key.key_id, Some(k))
-                            })
+                    if parent.is_some() {
+                        let rotate = if r.kind == kind::SET_SEQUENCER_KEY
+                            && owner
+                            && !self.members[&k].discipline.exiting
+                            && let Some(key) = key.as_ref()
+                            && self.members[&k].identity.key.key_id != key.key_id
+                            && !self.key_in_use(key.key_id)?
+                        {
+                            let ns = namespace::SEQUENCER_BY_KEY_ID;
+                            let old = self.members[&k].identity.key.key_id;
+                            self.frontier
+                                .write(path(self.network, ns, &old), ns, None)
+                                .map_err(anyhow::Error::msg)?;
+                            self.store_value(ns, &key.key_id, &k)?;
+                            Some(key.clone())
                         } else {
                             None
                         };
-                        let m = &mut self.members[k];
+                        let last_recoverable = r.kind == kind::REVOKE_SEQUENCER
+                            && self.members[&k].recoverable(minimum)
+                            && !self
+                                .members
+                                .iter()
+                                .any(|(&i, m)| i != k && m.recoverable(minimum));
+                        let m = self.members.get_mut(&k).context("missing working member")?;
                         match r.kind {
-                            kind::EXIT if owner && !m.discipline.exiting => {
+                            kind::EXIT | kind::FORCE_REMOVE_SEQUENCER
+                                if (r.kind == kind::EXIT && owner && !m.discipline.exiting)
+                                    || (r.kind == kind::FORCE_REMOVE_SEQUENCER
+                                        && admin_target
+                                        && m.bond.active < minimum) =>
+                            {
                                 m.discipline.exiting = true;
-                                m.qualify(minimum);
+                                m.discipline.exited = m.fully_exited();
+                                m.nomination = Nomination::default();
+                                let position =
+                                    self.config.registered.binary_search(&k).map_err(|_| {
+                                        anyhow::anyhow!("missing registered member")
+                                    })?;
+                                self.config.registered.remove(position);
                                 true
                             }
                             kind::APPROVE_SEQUENCER | kind::REVOKE_SEQUENCER
-                                if !m.discipline.exiting =>
+                                if admin_target && !last_recoverable =>
                             {
                                 m.identity.permission = r.kind == kind::APPROVE_SEQUENCER;
                                 true
@@ -586,10 +661,8 @@ impl NativeParent<'_> {
                                 m.identity.beneficiary = rec.recipient;
                                 true
                             }
-                            kind::SET_SEQUENCER_KEY
-                                if owner && !m.discipline.exiting && new_key.is_some() =>
-                            {
-                                m.identity.key = new_key.unwrap().clone();
+                            kind::SET_SEQUENCER_KEY if let Some(new_key) = rotate => {
+                                m.identity.key = new_key;
                                 true
                             }
                             kind::NOMINATE_OWNER if owner && !m.discipline.exiting => {
@@ -617,9 +690,7 @@ impl NativeParent<'_> {
                                 transferred.insert(r.entity);
                                 true
                             }
-                            kind::RESTORE_SEQUENCER
-                                if !m.discipline.exiting && m.discipline.restricted =>
-                            {
+                            kind::RESTORE_SEQUENCER if admin_target && m.discipline.restricted => {
                                 m.discipline.restricted = false;
                                 true
                             }
@@ -631,7 +702,10 @@ impl NativeParent<'_> {
                 }
             };
             if accepted
-                && matches!(r.kind, kind::EXIT | kind::ACCEPT_OWNER)
+                && matches!(
+                    r.kind,
+                    kind::EXIT | kind::ACCEPT_OWNER | kind::FORCE_REMOVE_SEQUENCER
+                )
                 && let Some(sequence) = self.pending_index_sequence(
                     namespace::PENDING_ROTATION_BY_SEQUENCER,
                     &r.entity.to_le_bytes(),
@@ -672,7 +746,7 @@ impl NativeParent<'_> {
                 }
                 rec.status = if matches!(
                     r.kind,
-                    kind::WITHDRAW_PRINCIPAL | kind::CLAIM_BID | kind::CLAIM_REWARD
+                    kind::WITHDRAW_PRINCIPAL | kind::WITHDRAW_BID_BALANCE
                 ) {
                     RESERVED
                 } else {
@@ -687,6 +761,21 @@ impl NativeParent<'_> {
             if !revealed {
                 self.config.consumed = r.sequence;
             }
+        }
+        for (mut rec, values) in auction_updates {
+            if valid_auction(values)
+                && (values[0] <= minimum || self.members.values().any(|m| m.recoverable(values[0])))
+            {
+                [
+                    self.config.minimum,
+                    self.config.max_bid,
+                    self.config.slash,
+                    self.config.max_bond,
+                    self.config.boost_bps,
+                ] = values;
+                rec.status = 2;
+            }
+            self.save_request(&rec)?;
         }
         ensure!(
             outcomes.key_reveal_fees.len() <= MAX_KEY_REVEAL_FEE_RESOLUTIONS,
@@ -704,11 +793,6 @@ impl NativeParent<'_> {
                     minimum: v[3],
                     maximum: v[4],
                 };
-            }
-            2 if v[0] > 0 && v[1] > 0 && v[2] <= v[0] && v[3] == 0 && v[4] == 0 => {
-                self.config.minimum = v[0];
-                self.config.max_bid = v[1];
-                self.config.slash = v[2];
             }
             3 if v[1] <= i64::MAX as u64 && v[2] <= i64::MAX as u64 && v[3] == 0 && v[4] == 0 => {
                 self.config.reward = v[0];

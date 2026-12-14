@@ -47,22 +47,29 @@ Counters accumulate within one process lifetime. Histograms record one completed
 
 | Metric | Type | Meaning |
 | --- | --- | --- |
+| `metis_registered_sequencers` | Gauge | Installed registered list length. At 64 no further activation can fit until an exit frees a slot. |
+| `metis_recoverable_sequencers` | Gauge | Installed members with permission and sufficient active Bond, excluding exit and SlashRestricted. Includes temporary Jail. One warns of the last qualified member. Zero requires network recovery coordination while preserving the head and signing duties. |
+| `metis_eligible_sequencers` | Gauge | Eligible count at the latest verified signed Open on this parent. Absent before Open and after a head change. A positive value without a valid bid calls for checking connectivity and pricing before retry. |
+| `metis_earliest_jail_expiry` | Gauge | Unix second of the earliest outstanding Jail among recoverable members at that Open. Absent when no such deadline exists. If all are jailed, wait for a new signed Open at or after the deadline. |
 | `metis_auction_attempts_total` | Counter | A fresh Validator Open intent was durably reserved. Retransmission of an existing intent contributes zero. |
-| `metis_auction_stage_duration_seconds{stage,result}` | Histogram | Local `open`, `bid`, `selection`, `reveal`, `verify` and `result_sign` operations. Role determines which stages run. Signing stages can include retrieval of existing durable signatures. |
+| `metis_auction_stage_duration_seconds{stage,result}` | Histogram | Local `open`, `bid`, `bid_persist`, `bid_verify`, `freeze`, `selection`, `reveal`, `verify` and `result_sign` operations. Each synchronous group of direct receipts records its persistence duration. Verification and freezing cover the entire set. Role determines which stages run. Signing stages can include retrieval of existing durable signatures. |
 | `metis_auction_delivery_events_total{event}` | Counter | Validator observes `first_byte` of a nonempty Reveal payload, `body_complete`, a successful journal write (`durable`), and `ack_sent`. Sequencer observes `ack_received`. Retransmission contributes new wire observations. |
 | `metis_auction_deadline_misses_total{window}` | Counter | Late Bid signing or intake (`bid`) and late authenticated candidate delivery (`reveal`). A transport timeout alone does not establish a window miss. |
 | `metis_results_signed_total{kind}` | Counter | One per newly persisted Validator result signature. Kinds match the installation counter. Replaying an existing signed intent contributes zero. |
 | `metis_recovery_round` | Gauge | Active Validator recovery round observed during signing or resumption. Removed on installation. |
 | `metis_recovery_events_total{event}` | Counter | Validator observes `round_started`, `notice_signed`, and `preimage_reused`. Sequencer observes `notice_delivered` on accepted recovery delivery requests and `stale_worker_rejected` on superseded delivery authorization. |
 
+The registry and recoverable counts rebuild on startup and refresh after installation. Resolve alerts against the current gauges. The Open log records parent BlockID, height, attempt and signed time. Neither the local clock nor queued funding changes can clear a qualification alert.
+
 ### Execution and bid diagnostics
 
 | Metric | Type | Meaning |
 | --- | --- | --- |
 | `metis_sequencer_bid_spent_gwei_total{index}` | Counter | Gwei charged on installation of each NORMAL, by Sequencer index. Zero bids leave the sum unchanged. |
-| `metis_auction_selections_total{tie,max_bid}` | Counter | Local winning selections, with boolean labels for a tie at the winning amount and a win at the parent protocol ceiling. |
+| `metis_auction_selections_total{score_tie,amount_tie,max_bid}` | Counter | Local signed selections, with boolean labels for equal highest scores, equal winning amounts among the highest scores, and a win at the parent protocol ceiling. |
+| `metis_auction_bid_work{stage}` | Gauge | Latest direct intake peak concurrent handoffs (`handoffs_peak`) and latest completed verification and freeze counts (`admitted`, `workers`, `frozen`, `comparisons`). |
 
-Compare the charged amount with Active Bond, MinBond and the configured reserve. Frequent ceiling hits warrant reviewing the budget before increasing traffic. Check the `transaction pool capacity` logs for occupied slots, executable and queued transactions, concentration and sustained saturation. `slots` and `pending_slots` measure geth storage across the entire pool and its pending lists respectively. `pending` counts each account’s contiguous executable prefix at the current parent, including the next base fee and cumulative execution, value and DA reservations. `queued` includes blocked suffixes. Concentration uses executable counts, and the slot cost estimate uses `executable_slots` divided by `pending` when nonzero. A DA price change can move transactions between these groups without changing physical occupancy. Inspect `signed candidate` for retries, declared gas, actual execution and state gas, and gas left. Correlate discarded candidates with deadline misses. Adjust [local settings](devnet.md#execution-limits-and-sequencer-pricing) separately from governance.
+Compare the charged amount with BidBalance and the parent and local bid ceilings. Active Bond determines eligibility and score. Frequent ceiling hits warrant reviewing the budget before increasing traffic. Check the `transaction pool capacity` logs for occupied slots, executable and queued transactions, concentration and sustained saturation. `slots` and `pending_slots` measure geth storage across the entire pool and its pending lists respectively. `pending` counts each account’s contiguous executable prefix at the current parent, including the next base fee and cumulative execution, value and DA reservations. `queued` includes blocked suffixes. Concentration uses executable counts, and the slot cost estimate uses `executable_slots` divided by `pending` when nonzero. A DA price change can move transactions between these groups without changing physical occupancy. Inspect `signed candidate` for retries, declared gas, actual execution and state gas, and gas left. Correlate discarded candidates with deadline misses. Adjust [local settings](devnet.md#execution-limits-and-sequencer-pricing) separately from governance.
 
 ### Networking and resources
 

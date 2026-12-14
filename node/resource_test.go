@@ -25,6 +25,7 @@ import (
 	"github.com/ethereum/go-ethereum/trie"
 
 	"github.com/metisl2/metis/execution"
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/l1source"
@@ -123,17 +124,37 @@ func TestFullOriginQueueAndMinBond(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, minimum := range []uint64{1, 2} {
+	for _, minimum := range []uint64{150, 100} {
 		t.Run(strconv.FormatUint(minimum, 10), func(t *testing.T) {
-			f := newRequestNodes(t, testgenesis.ApprovedFrom(t, dir))
-			setResourceSource(f, f.n.image.Anchor())
-			f.normal(f.creationTransactions(protocol.MaxSequencers-2, 1)...)
-			f.withReveals(f.creationReveals(1, protocol.MaxSequencers-2))
-			setMin := func(minimum uint64) []byte {
-				return f.tx(4, f.n.frozen.Hub, 0, "setParameters", uint64(2), [5]uint64{minimum, 200, 1})
+			m, err := genesis.ReadManifest(filepath.Join(dir, "manifest.json"))
+			if err != nil {
+				t.Fatal(err)
 			}
-			if minimum == 2 {
-				f.normal(setMin(1))
+			m.MinBondGwei, m.MaxBondGwei, m.Economics.SlashGwei = 100, 1000, 1
+			for i := range m.Sequencers {
+				m.LiquidGwei += m.Sequencers[i].BondGwei - 200
+				m.Sequencers[i].BondGwei = 200
+			}
+			raw, err := json.Marshal(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(filepath.Join(dir, "manifest.json"), raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			image, err := genesis.Generate(dir, "../contracts/out")
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := newRequestNodes(t, image)
+			setResourceSource(f, f.n.image.Anchor())
+			f.normal(f.creationTransactions(14, 100)...)
+			f.withReveals(f.creationReveals(1, 14))
+			setMin := func(minimum uint64) []byte {
+				return f.tx(4, f.n.frozen.Hub, 0, "setParameters", uint64(2), [5]uint64{minimum, 200, 1, 1000, 2000})
+			}
+			if minimum == 100 {
+				f.normal(setMin(150))
 				f.normal()
 			}
 			for _, node := range []*Node{f.n, f.replica} {
@@ -147,9 +168,7 @@ func TestFullOriginQueueAndMinBond(t *testing.T) {
 			}
 			setResourceSource(f, next)
 			requests := [][]byte{setMin(minimum)}
-			for range 2 * protocol.MaxRequestPrefix {
-				requests = append(requests, f.tx(3, f.n.frozen.Hub, 1, "deposit", protocol.FundRewards, uint64(0), common.HexToAddress("0xc0ffee")))
-			}
+			requests = append(requests, f.fundRewards(2*protocol.MaxRequestPrefix, 1, 80_000_000)...)
 			f.normal(requests...)
 			if f.n.native.MinBond != minimum || f.n.source.applied == f.n.source.parentRoot || f.el().GetBalance(f.n.frozen.Escrow).CmpUint64((protocol.MaxRequestPrefix+1)*params.GWei) != 0 {
 				t.Fatal("parent must have the new threshold and 17 unresolved deposits")
@@ -164,7 +183,7 @@ func testOriginRingCandidate(t *testing.T, f *requestHistory, combined bool) {
 	n := f.n
 	img := n.image
 	parent := n.CurrentHeader()
-	h, err := execution.NormalHeader(n.config, parent, protocol.ConsensusHeight(n.head.H), n.head.BlockID, parent.Time+1, common.Address(n.native.Members[1].Beneficiary), n.native.Execution)
+	h, err := execution.NormalHeader(n.config, parent, protocol.ConsensusHeight(n.head.H), n.head.BlockID, parent.Time+1, common.Address(n.native.Members[0].Beneficiary), n.native.Execution)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +238,7 @@ func testOriginRingCandidate(t *testing.T, f *requestHistory, combined bool) {
 	}
 	run := func(txs types.Transactions) (*execution.Candidate, *state.BidState, error) {
 		input := frozen
-		native, err := n.round().BeginNormal(&input, h, n.head.H+1, 1, 1)
+		native, err := n.round().BeginNormal(&input, h, n.head.H+1, 0, 1)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -260,15 +279,15 @@ func testOriginRingCandidate(t *testing.T, f *requestHistory, combined bool) {
 		t.Fatal("full user block changed origin eviction or user gas budget")
 	}
 	if combined {
-		qualification, err := n.native.QualificationInterval()
+		qualification, err := n.native.QualificationInterval(h.Time)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if qualification.Public.MemberCount != protocol.MaxSequencers || qualification.Public.BondWrites+qualification.Public.DisciplineWrites != protocol.MaxSequencers-2 {
+		if qualification.Public.PreRoot != qualification.Public.PostRoot || len(qualification.Witness.Registered) != 16 || len(qualification.Public.Active) != map[uint64]int{4: 2, 6: 16}[n.head.H+1] {
 			t.Fatal("incorrect qualification witness", qualification.Public)
 		}
 		queueContext := frozen
-		if _, err := n.round().BeginNormal(&queueContext, h, n.head.H+1, 1, 1); err != nil {
+		if _, err := n.round().BeginNormal(&queueContext, h, n.head.H+1, 0, 1); err != nil {
 			t.Fatal(err)
 		}
 		queue, err := execution.QueueTransition(t.Context(), n, db.Copy(), parent, h, queueContext, profile, txs)
@@ -282,7 +301,7 @@ func testOriginRingCandidate(t *testing.T, f *requestHistory, combined bool) {
 			name  string
 			value []byte
 		}{
-			{"queue", mustResourceJSON(t, queue)}, {"origin", mustResourceJSON(t, interval)}, {"minbond", mustResourceJSON(t, qualification)},
+			{"queue", mustResourceJSON(t, queue)}, {"origin", mustResourceJSON(t, interval)}, {"qualification", mustResourceJSON(t, qualification)},
 		} {
 			name := strconv.FormatUint(n.head.H+1, 10) + "." + sample.name + ".json"
 			if dir := os.Getenv("METIS_COMBINED_EXPORT"); dir != "" {
@@ -332,9 +351,9 @@ func testOriginRingCandidate(t *testing.T, f *requestHistory, combined bool) {
 		if _, ok := native.Request(native.ConsumedSequence + 1); ok {
 			t.Fatal("seventeenth request consumed")
 		}
-		for index := uint64(3); index <= protocol.MaxSequencers; index++ {
+		for index := uint64(2); index < 16; index++ {
 			before, after := n.native.Members[index], native.Members[index]
-			if before.Exiting || !after.EverQualified || before.EverQualified != (native.MinBond == 2) || after.Exiting != (native.MinBond == 2) {
+			if before.Exiting || after.Exiting || before.Bond != after.Bond {
 				t.Fatal("missing MinBond transition", index)
 			}
 		}
@@ -399,20 +418,19 @@ func setResourceSource(f *requestHistory, a l1source.Anchor) {
 func fullBlockSystemWork(t *testing.T, f *requestHistory, history *l1source.History, stateBound bool) {
 	t.Helper()
 	recipient := common.HexToAddress("0xc0ffee")
+	f.normal(f.creationTransactions(state.PaymentLimit, 1000)...)
+	f.withReveals(f.creationReveals(1, state.PaymentLimit))
 	var txs [][]byte
-	for range state.PaymentLimit {
-		txs = append(txs, f.tx(3, f.n.frozen.Hub, 0, "request", protocol.WithdrawPrincipal, uint64(1), recipient, uint64(1)))
+	for i := range state.PaymentLimit {
+		txs = append(txs, f.tx(byte(40+i), f.n.frozen.Hub, 0, "request", protocol.WithdrawPrincipal, uint64(2+i), recipient, uint64(1)))
 	}
-	txs = append(txs, f.creationTransactions(protocol.MaxRequestPrefix, 1)...)
+	for i := range protocol.MaxRequestPrefix {
+		txs = append(txs, f.createSequencer(byte(60+i), byte(100+i), 1000)...)
+	}
 	f.normal(txs...)
 	f.clock += 5
-
-	// A full block resolves the earlier key commitments and exports another funded prefix.
-	txs = nil
-	for range protocol.MaxRequestPrefix {
-		txs = append(txs, f.tx(3, f.n.frozen.Hub, 1, "deposit", protocol.FundRewards, uint64(0), recipient))
-	}
-	txs = append(txs, f.tx(3, f.n.frozen.Hub, 1, "deposit", protocol.TopUp, uint64(protocol.MaxSequencers+1), recipient))
+	// Three setup blocks have reduced the base fee before this funding batch.
+	txs = f.fundRewards(protocol.MaxRequestPrefix+1, 1, 40_000_000)
 	if history != nil {
 		for _, n := range []*Node{f.n, f.replica} {
 			if err := n.StageHistory(history); err != nil {
@@ -426,23 +444,23 @@ func fullBlockSystemWork(t *testing.T, f *requestHistory, history *l1source.Hist
 		setResourceSource(f, anchor)
 	}
 	f.normal(txs...)
-	f.outcome(protocol.InvalidPayload, 2, f.other)
+	f.outcome(protocol.InvalidPayload, 1, f.other)
 	penalty := f.replica.native.Custody.PendingPenaltyGwei
 	if penalty != f.replica.native.SlashGwei || penalty == 0 {
 		t.Fatal("missing parent penalty")
 	}
-	if f.el().GetBalance(f.n.frozen.Escrow).CmpUint64((2*protocol.MaxRequestPrefix+1)*params.GWei) != 0 {
+	if f.el().GetBalance(f.n.frozen.Escrow).CmpUint64((1001*protocol.MaxRequestPrefix+1)*params.GWei) != 0 {
 		t.Fatal("missing pending deposits before full block")
 	}
 
-	// The consensus-only penalty inherits E and must expose the same Hub queue as H2.
+	// The consensus-only penalty inherits E and must expose the same Hub queue as H4.
 	client := f.rpcClient()
-	for _, height := range []uint64{2, 3} {
+	for _, height := range []uint64{4, 5} {
 		var queue metisrpc.RequestQueue
 		if err := client.CallContext(t.Context(), &queue, "metis_getRequestQueue", hexutil.Uint64(height)); err != nil {
 			t.Fatal(err)
 		}
-		if queue.Head.H != height || queue.Head.E != 2 || queue.Consumed != 2*protocol.MaxRequestPrefix || queue.Exported != queue.Consumed || queue.Allocated-queue.Exported != protocol.MaxRequestPrefix+1 || queue.Hub != f.n.frozen.Hub {
+		if queue.Head.H != height || queue.Head.E != 4 || queue.Consumed != 3*protocol.MaxRequestPrefix || queue.Exported != queue.Consumed || queue.Allocated-queue.Exported != protocol.MaxRequestPrefix+1 || queue.Hub != f.n.frozen.Hub {
 			t.Fatalf("request queue at H%d: %+v", height, queue)
 		}
 	}
@@ -465,7 +483,14 @@ func fullBlockSystemWork(t *testing.T, f *requestHistory, history *l1source.Hist
 	if err != nil {
 		t.Fatal(err)
 	}
-	reveals := f.creationReveals(state.PaymentLimit+1, protocol.MaxRequestPrefix)
+	var reveals []revealFixture
+	for i := range protocol.MaxRequestPrefix {
+		key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{byte(100 + i)}, 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		reveals = append(reveals, f.reveal(uint64(2*state.PaymentLimit+1+i), key))
+	}
 	stateTxs, stateOver := checkStateGasBoundary(t, f, &open, f.nonce[3]-uint64(len(txs)), reveals)
 	if stateBound {
 		exportDir := os.Getenv("METIS_STATE_BLOCK_EXPORT")
@@ -481,7 +506,7 @@ func fullBlockSystemWork(t *testing.T, f *requestHistory, history *l1source.Hist
 	full := txs[last]
 	txs[last] = f.resourceTx(f.nonce[3]-1, gasLimits[last]+1, &blake2F, nil)
 	refs, witnesses := revealInputs(t, f.n.profile.Instance, reveals)
-	if _, err = f.n.PreExecuteNormal(t.Context(), &open, 1, &protocol.Input{BidGwei: 1, Transactions: txs, KeyReveals: refs}, witnesses...); !errors.Is(err, core.ErrGasLimitReached) || f.n.Head() != parent {
+	if _, err = f.n.PreExecuteNormal(t.Context(), &open, 0, &protocol.Input{BidGwei: 1, Transactions: txs, KeyReveals: refs}, witnesses...); !errors.Is(err, core.ErrGasLimitReached) || f.n.Head() != parent {
 		t.Fatalf("execution budget exceeded by one: %v", err)
 	}
 	exportDir := os.Getenv("METIS_FULL_BLOCK_EXPORT")
@@ -553,23 +578,20 @@ func fullBlockSystemWork(t *testing.T, f *requestHistory, history *l1source.Hist
 		t.Fatalf("upstream block gas %d, Metis %d", gasPool.Used(), h.GasUsed)
 	}
 	for i, w := range block.Withdrawals() {
-		if *w != (types.Withdrawal{Index: uint64(i), Validator: 1, Address: recipient, Amount: 1}) || requestAt(t, f.replica.native, uint64(i+1)).Status != state.Paid {
+		if *w != (types.Withdrawal{Index: uint64(i), Validator: uint64(i + 2), Address: recipient, Amount: 1}) || requestAt(t, f.replica.native, uint64(state.PaymentLimit+i+1)).Status != state.Paid {
 			t.Fatalf("FIFO payment %d: %+v", i, w)
 		}
 	}
 	for i := range protocol.MaxRequestPrefix {
 		want := uint8(state.Accepted)
-		if i >= protocol.MaxSequencers-2 {
-			want = state.Rejected
-		}
-		if requestAt(t, f.replica.native, uint64(state.PaymentLimit+i+1)).Status != want || requestAt(t, f.replica.native, uint64(state.PaymentLimit+protocol.MaxRequestPrefix+i+1)).Status != state.Accepted {
+		if requestAt(t, f.replica.native, uint64(2*state.PaymentLimit+i+1)).Status != want || requestAt(t, f.replica.native, uint64(2*state.PaymentLimit+protocol.MaxRequestPrefix+i+1)).Status != state.Accepted {
 			t.Fatalf("wrong outcome for deposit %d", i)
 		}
 	}
 	db := f.el()
 	vaultDelta := new(big.Int).Sub(db.GetBalance(f.n.frozen.OperationsVault).ToBig(), vaultBefore)
 	wantVault := new(big.Int).SetUint64(uint64(len(txs)) * 128 * price)
-	const expectedEscrow = 3 * params.GWei // Two refundable and one still queued.
+	const expectedEscrow = params.GWei // The final contribution is still queued.
 	if db.GetBalance(f.n.frozen.Escrow).CmpUint64(expectedEscrow) != 0 || db.GetBalance(recipient).CmpUint64(state.PaymentLimit*params.GWei) != 0 || vaultDelta.Cmp(wantVault) != 0 {
 		t.Fatal("incorrect escrow, payment or DA balance after full block")
 	}
@@ -585,12 +607,12 @@ func fullBlockSystemWork(t *testing.T, f *requestHistory, history *l1source.Hist
 		}
 	}
 	// The 17th item stays pending until the next NORMAL.
-	lastRequest := uint64(state.PaymentLimit + 2*protocol.MaxRequestPrefix + 1)
+	lastRequest := uint64(2*state.PaymentLimit + 2*protocol.MaxRequestPrefix + 1)
 	if _, ok := recovered.native.Request(lastRequest); ok {
 		t.Fatal("dequeue exceeded system prefix limit")
 	}
 	f.normal()
-	if requestAt(t, f.replica.native, lastRequest).Status != state.Rejected {
+	if requestAt(t, f.replica.native, lastRequest).Status != state.Accepted {
 		t.Fatal("missing deferred item")
 	}
 }
@@ -698,7 +720,7 @@ func checkStateGasBoundary(t *testing.T, f *requestHistory, open *protocol.Open,
 	init := []byte{byte(vm.PUSH2), 0, 0, byte(vm.PUSH0), byte(vm.RETURN)}
 	binary.BigEndian.PutUint16(init[1:3], codeBytes)
 	input := protocol.Input{BidGwei: 1, KeyReveals: refs, Transactions: [][]byte{f.resourceTx(nonce, limit, nil, init)}}
-	run, err := f.n.PreExecuteNormal(t.Context(), open, 1, &input, witnesses...)
+	run, err := f.n.PreExecuteNormal(t.Context(), open, 0, &input, witnesses...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -706,8 +728,8 @@ func checkStateGasBoundary(t *testing.T, f *requestHistory, open *protocol.Open,
 	block := c.Block
 	created := crypto.CreateAddress(fixtureAddress(f.other), nonce)
 	if c.Receipts[0].Status != types.ReceiptStatusSuccessful || c.State.GetCodeSize(created) != codeBytes ||
-		len(block.Withdrawals()) != state.PaymentLimit || len(run.Native.Members) != protocol.MaxSequencers ||
-		run.Native.Custody.PendingPenaltyGwei != 0 || run.Native.ConsumedSequence != state.PaymentLimit+2*protocol.MaxRequestPrefix {
+		len(block.Withdrawals()) != state.PaymentLimit || len(run.Native.Registered) != 2+state.PaymentLimit+protocol.MaxRequestPrefix ||
+		run.Native.Custody.PendingPenaltyGwei != 0 || run.Native.ConsumedSequence != 2*state.PaymentLimit+2*protocol.MaxRequestPrefix {
 		t.Fatal("state-bound candidate did not deploy code and complete system operations")
 	}
 
@@ -734,7 +756,7 @@ func checkStateGasBoundary(t *testing.T, f *requestHistory, open *protocol.Open,
 	}
 	binary.BigEndian.PutUint16(init[1:3], codeBytes+1)
 	larger := protocol.Input{BidGwei: 1, KeyReveals: refs, Transactions: [][]byte{f.resourceTx(nonce, limit, nil, init)}}
-	over, err := f.n.PreExecuteNormal(t.Context(), open, 1, &larger, witnesses...)
+	over, err := f.n.PreExecuteNormal(t.Context(), open, 0, &larger, witnesses...)
 	if err != nil || over.Execution.Receipts[0].Status != types.ReceiptStatusFailed || over.Execution.State.GetCodeSize(created) != 0 {
 		t.Fatalf("one more runtime byte: %v", err)
 	}
@@ -754,7 +776,7 @@ func checkStateGasBoundary(t *testing.T, f *requestHistory, open *protocol.Open,
 		db.SetTxContext(next.Hash(), 1, 2)
 		_, _, upstreamErr := core.ApplyTransaction(t.Context(), evm, pool, db, h, next)
 		combined := protocol.Input{BidGwei: 1, KeyReveals: refs, Transactions: [][]byte{input.Transactions[0], extra}}
-		tr, err := f.n.PreExecuteNormal(t.Context(), open, 1, &combined, witnesses...)
+		tr, err := f.n.PreExecuteNormal(t.Context(), open, 0, &combined, witnesses...)
 		if gas > left {
 			invalid = extra
 			if limit-executionGas < gas || !errors.Is(upstreamErr, core.ErrGasLimitReached) || !errors.Is(err, core.ErrGasLimitReached) || f.n.Head() != parent {

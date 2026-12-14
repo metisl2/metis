@@ -3,8 +3,10 @@ package noderun
 import (
 	"bytes"
 	"io"
+
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -102,7 +104,7 @@ func TestNodeOperationTraces(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = local.signer.Close() }()
-	if err = local.produce(ctx, local.node.RouteAuthority(), protocol.SignedRoute{}); err == nil {
+	if err = local.produce(ctx, protocol.SignedRoute{}); err == nil {
 		t.Fatal("production without source confirmation")
 	}
 	if err = local.synchronize(ctx, info, false); err != nil {
@@ -125,5 +127,63 @@ func TestNodeOperationTraces(t *testing.T) {
 	}
 	if spans["auction.open"].Status.GetCode() != tracepb.Status_STATUS_CODE_ERROR || spans["node.produce"].Status.GetCode() != tracepb.Status_STATUS_CODE_ERROR || spans["sync.install"].Status.GetCode() == tracepb.Status_STATUS_CODE_ERROR {
 		t.Fatal("incorrect stage outcomes")
+	}
+}
+
+func TestSignedOpenJailGauges(t *testing.T) {
+	t.Chdir("../..")
+	s := serviceAtGenesis(t, "spec/genesis", "")
+	var logs bytes.Buffer
+	n, err := telemetry.New(t.Context(), telemetry.Config{}, "relay", &logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.Registry.MustRegister(nodeCollector{s, n})
+	head := s.node.Head()
+	n.ObserveRoster(head, protocol.MaxSequencers, []uint64{5})
+	if !strings.Contains(logs.String(), "sequencer registry full") || !strings.Contains(logs.String(), "last recoverable sequencer") {
+		t.Fatal("missing registry warnings")
+	}
+	logs.Reset()
+	n.ObserveRoster(head, 2, []uint64{5, 10})
+	if !strings.Contains(logs.String(), "sequencer availability updated") {
+		t.Fatal("missing recovery")
+	}
+	check := func(eligible, expiry int) {
+		t.Helper()
+		all, err := n.Registry.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]int{}
+		for _, metric := range all {
+			if metric.GetType().String() == "GAUGE" {
+				got[metric.GetName()] = int(metric.GetMetric()[0].GetGauge().GetValue())
+			}
+		}
+		for name, want := range map[string]int{"registered_sequencers": 2, "recoverable_sequencers": 2, "eligible_sequencers": eligible, "earliest_jail_expiry": expiry} {
+			if value, ok := got["metis_"+name]; ok != (want >= 0) || (ok && value != want) {
+				t.Errorf("%s got %d (available=%t), want %d", name, value, ok, want)
+			}
+		}
+	}
+	check(-1, -1)
+	o := protocol.Open{Parent: head, Height: head.H + 1, Attempt: protocol.FirstAttempt, OpenTime: 4}
+	n.ObserveOpen(o)
+	check(0, 5)
+	o.Attempt++
+	o.OpenTime = 5
+	n.ObserveOpen(o)
+	check(1, 10)
+	o.Attempt++
+	o.OpenTime = 10
+	n.ObserveOpen(o)
+	check(2, -1)
+	o.Attempt--
+	o.OpenTime = 4
+	n.ObserveOpen(o)
+	check(2, -1)
+	if !strings.Contains(logs.String(), "all recoverable sequencers temporarily jailed") {
+		t.Fatal("missing jail alert")
 	}
 }

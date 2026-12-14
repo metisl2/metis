@@ -20,8 +20,6 @@ import (
 var (
 	ownerMethod        = abimethod.New("owner()")
 	pendingOwnerMethod = abimethod.New("pendingOwner()")
-	allocatedMethod    = abimethod.New("allocated()")
-	exportedMethod     = abimethod.New("exported()")
 	latestOriginMethod = abimethod.New("latest()")
 )
 
@@ -136,16 +134,14 @@ func (a *nativeAPI) GetRequestQueue(ctx context.Context, height *hexutil.Uint64)
 	if err != nil {
 		return nil, err
 	}
-	result := RequestQueue{Head: head, Hub: genesis.RequestHubAddress(), Consumed: hexutil.Uint64(native.ConsumedSequence)}
-	for _, field := range []struct {
-		method abimethod.Method
-		dst    *hexutil.Uint64
-	}{{allocatedMethod, &result.Allocated}, {exportedMethod, &result.Exported}} {
-		word, err := registryWord(ctx, chain, h, db, result.Hub, field.method)
-		if err != nil {
-			return nil, err
-		}
-		*field.dst = hexutil.Uint64(word.Big().Uint64())
+	frozen := node.EstimateContext()
+	allocated, err := execution.OpenRequestQueue(db, frozen, head.H, native.ConsumedSequence)
+	if err != nil {
+		return nil, err
+	}
+	result := RequestQueue{
+		Head: head, Hub: frozen.Hub, Allocated: hexutil.Uint64(allocated),
+		Exported: hexutil.Uint64(native.ConsumedSequence), Consumed: hexutil.Uint64(native.ConsumedSequence),
 	}
 	for _, field := range []struct {
 		method abimethod.Method

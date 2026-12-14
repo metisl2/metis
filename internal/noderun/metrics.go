@@ -20,6 +20,10 @@ func boolValue(b bool) float64 {
 }
 
 var (
+	descRegistered                         = prometheus.NewDesc("metis_registered_sequencers", "Sequencers registered at the installed common head.", nil, nil)
+	descRecoverable                        = prometheus.NewDesc("metis_recoverable_sequencers", "Registered sequencers qualified except for temporary jail.", nil, nil)
+	descEligible                           = prometheus.NewDesc("metis_eligible_sequencers", "Sequencers eligible at the latest verified Open on this parent.", nil, nil)
+	descEarliestJailExpiry                 = prometheus.NewDesc("metis_earliest_jail_expiry", "Earliest outstanding jail expiry of recoverable sequencers at Open, in Unix seconds.", nil, nil)
 	descConsensusHeight                    = prometheus.NewDesc("metis_consensus_height", "Installed consensus height H.", nil, nil)
 	descSlotNumber                         = prometheus.NewDesc("metis_slot_number", "Installed protocol slot S.", nil, nil)
 	descExecutionHeight                    = prometheus.NewDesc("metis_execution_height", "Installed execution height E.", nil, nil)
@@ -59,6 +63,10 @@ var (
 )
 
 func (c nodeCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- descRegistered
+	ch <- descRecoverable
+	ch <- descEligible
+	ch <- descEarliestJailExpiry
 	ch <- descConsensusHeight
 	ch <- descSlotNumber
 	ch <- descExecutionHeight
@@ -122,6 +130,16 @@ func (c nodeCollector) Collect(ch chan<- prometheus.Metric) {
 		state = safetyHalt
 	}
 	usage := s.host.BackgroundUsage()
+	if a := c.telemetry.Availability(head); a != nil {
+		ch <- prometheus.MustNewConstMetric(descRegistered, prometheus.GaugeValue, float64(a.Registered))
+		ch <- prometheus.MustNewConstMetric(descRecoverable, prometheus.GaugeValue, float64(a.Recoverable))
+		if a.Attempt > 0 {
+			ch <- prometheus.MustNewConstMetric(descEligible, prometheus.GaugeValue, float64(a.Eligible))
+			if a.EarliestJailExpiry != 0 {
+				ch <- prometheus.MustNewConstMetric(descEarliestJailExpiry, prometheus.GaugeValue, float64(a.EarliestJailExpiry))
+			}
+		}
+	}
 	ch <- prometheus.MustNewConstMetric(descConsensusHeight, prometheus.GaugeValue, float64(head.H))
 	ch <- prometheus.MustNewConstMetric(descSlotNumber, prometheus.GaugeValue, float64(head.H))
 	ch <- prometheus.MustNewConstMetric(descExecutionHeight, prometheus.GaugeValue, float64(head.E))

@@ -5,8 +5,6 @@ import (
 	"errors"
 	"math"
 
-	"github.com/holiman/uint256"
-
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -29,13 +27,8 @@ func (t *Tree) ledgerLeaves(namespace uint16) []LedgerLeaf {
 			return
 		}
 		if d == depth {
-			if n.namespace != 0 && (namespace == 0 || n.namespace == namespace) {
-				var data []byte
-				if n.value != nil {
-					data = n.value.bytes()
-				} else {
-					data = bytes.Clone(n.data)
-				}
+			if n.namespace != 0 && !MemberNamespace(n.namespace) && (namespace == 0 || n.namespace == namespace) {
+				data := bytes.Clone(n.data)
 				rows = append(rows, LedgerLeaf{path, n.namespace, data})
 			}
 			return
@@ -74,7 +67,7 @@ func ledgerValueRoot[T any](data []byte) (digest, error) {
 func (s *BidState) RestoreLedger(rows []LedgerLeaf, finalized ConsensusStateRoot) error {
 	candidate := *s
 	t := &candidate.Tree
-	// A snapshot replaces all dynamic leaves, including claims inherited at Genesis.
+	// A snapshot replaces all dynamic leaves.
 	var removals []change
 	for _, leaf := range t.LedgerLeaves() {
 		removals = append(removals, change{path: leaf.Path})
@@ -88,16 +81,6 @@ func (s *BidState) RestoreLedger(rows []LedgerLeaf, finalized ConsensusStateRoot
 		var root digest
 		var err error
 		switch row.Namespace {
-		case uint16(ValidatorBidClaimable), uint16(SequencerRewardClaimable):
-			if len(row.Data) != rewardValueBytes {
-				return errors.New("invalid snapshot reward size")
-			}
-			v, err := decodeReward(row.Data)
-			if err != nil {
-				return err
-			}
-			changes = append(changes, change{path: row.Path, kind: Kind(row.Namespace), value: &v})
-			continue
 		case KeyRecordNamespace:
 			root, err = ledgerValueRoot[protocol.KeyRecord](row.Data)
 		case PendingKeyNamespace:
@@ -179,13 +162,11 @@ func (s *BidState) checkSnapshotLedger(rows []LedgerLeaf) error {
 	var keyPosition uint64
 	for seq := uint64(1); seq <= requests; seq++ {
 		r, ok := s.Request(seq)
-		if !ok || r.Sequence != seq {
+		if !ok || r.Sequence != seq || !protocol.ValidRequestKind(r.Kind) {
 			return errors.New("missing snapshot request")
 		}
-		isKey := (protocol.HubRequest{Kind: r.Kind}).KeyRequest()
-		if (r.PendingSinceH|r.ExpiresAtH != 0 || r.Status == PendingKey || r.Status == Cancelled || r.Status == Expired) &&
-			(!isKey || !r.hasKeyDeadline()) {
-			return errors.New("invalid snapshot request deadline")
+		if err := r.checkSnapshotKind(); err != nil {
+			return err
 		}
 		switch r.Status {
 		case PendingKey:
@@ -211,35 +192,32 @@ func (s *BidState) checkSnapshotLedger(rows []LedgerLeaf) error {
 	if paid != meta.Head {
 		return errors.New("snapshot payment totals mismatch")
 	}
-	if err := s.checkReservedBalances(pending, rows); err != nil {
+	if err := s.checkReservedBalances(pending); err != nil {
 		return err
 	}
 	return s.checkPaymentQueue(pending)
 }
 
-func (s *BidState) checkReservedBalances(pending map[uint64]RequestRecord, rows []LedgerLeaf) error {
+func (r RequestRecord) checkSnapshotKind() error {
+	if (r.PendingSinceH|r.ExpiresAtH != 0 || r.Status == PendingKey || r.Status == Cancelled || r.Status == Expired) &&
+		(!(protocol.HubRequest{Kind: r.Kind}).KeyRequest() || !r.hasKeyDeadline()) {
+		return errors.New("invalid snapshot request deadline")
+	}
+	if (r.Status == Reserved || r.Status == Paid) && !r.isPrincipal() {
+		return errors.New("invalid snapshot payment request kind")
+	}
+	return nil
+}
+
+func (s *BidState) checkReservedBalances(pending map[uint64]RequestRecord) error {
 	principal := make(map[uint64]uint64)
-	rewards := make(map[digest]uint256.Int)
 	var unpaid uint64
 	for _, r := range pending {
-		switch r.Kind {
-		case protocol.WithdrawPrincipal:
-			if _, ok := s.Members[r.Entity]; !ok || r.Amount > math.MaxUint64-unpaid {
-				return errors.New("invalid snapshot principal reservation")
-			}
-			principal[r.Entity] += r.Amount
-			unpaid += r.Amount
-		case protocol.ClaimReward, protocol.ClaimBid:
-			p, err := r.rewardKey().Path(s.Tree.network)
-			if err != nil {
-				return err
-			}
-			v := rewards[p]
-			v.AddUint64(&v, r.Amount)
-			rewards[p] = v
-		default:
-			return errors.New("invalid snapshot payment request kind")
+		if _, ok := s.Members[r.Entity]; !ok || r.Amount > math.MaxUint64-unpaid {
+			return errors.New("invalid snapshot principal reservation")
 		}
+		principal[r.Entity] += r.Amount
+		unpaid += r.Amount
 	}
 	if unpaid != s.Custody.UnpaidPrincipalGwei {
 		return errors.New("snapshot payment totals mismatch")
@@ -248,21 +226,6 @@ func (s *BidState) checkReservedBalances(pending map[uint64]RequestRecord, rows 
 		if principal[index] != m.PendingGwei {
 			return errors.New("snapshot pending member principal mismatch")
 		}
-	}
-	for _, row := range rows {
-		switch row.Namespace {
-		case uint16(ValidatorBidClaimable), uint16(SequencerRewardClaimable):
-		default:
-			continue
-		}
-		want := rewards[row.Path]
-		if !s.Tree.leafAt(row.Path).value.Reserved.Eq(&want) {
-			return errors.New("snapshot reserved reward mismatch")
-		}
-		delete(rewards, row.Path)
-	}
-	if len(rewards) != 0 {
-		return errors.New("missing reserved snapshot reward")
 	}
 	return nil
 }
@@ -279,13 +242,65 @@ func (s *BidState) checkPaymentQueue(pending map[uint64]RequestRecord) error {
 	h := maturityHeap{s}
 	for i := 0; i < h.Len(); i++ {
 		node := h.node(i)
-		if r, ok := pending[node.Sequence]; !ok || r.Kind != protocol.WithdrawPrincipal || r.MatureAt != node.At || r.EnqueueE != 0 || i > 0 && h.Less(i, (i-1)/2) {
+		if r, ok := pending[node.Sequence]; !ok || r.MatureAt != node.At || r.EnqueueE != 0 || i > 0 && h.Less(i, (i-1)/2) {
 			return errors.New("invalid snapshot maturity heap")
 		}
 		delete(pending, node.Sequence)
 	}
 	if len(pending) != 0 {
 		return errors.New("unreachable snapshot payment")
+	}
+	return s.Tree.Err()
+}
+func MemberNamespace(ns uint16) bool {
+	switch ns {
+	case SequencerByKeyNamespace, IdentityNamespace, SequencerBondNamespace, DisciplineNamespace, NominationNamespace:
+		return true
+	}
+	return false
+}
+
+// RestoreMembers replaces the genesis reverse index before installing the snapshot.
+// A rotated genesis key may have been reassigned to a different member.
+func (s *BidState) RestoreMembers(members []Member) error {
+	if len(members) == 0 || uint64(len(members))-1 != s.LastSequencerIndex {
+		return errors.New("incomplete permanent member history")
+	}
+	for _, m := range s.Members {
+		s.Tree.removeTyped(SequencerByKeyNamespace, m.Key.KeyID[:])
+	}
+	s.Members = make(map[uint64]Member, len(members))
+	for i, m := range members {
+		s.Members[uint64(i)] = m
+	}
+	return s.RestoreCommitments()
+}
+
+// AuditMembers is a full-history check for snapshot export and restore only.
+func (s *BidState) AuditMembers() error {
+	var active, bids uint64
+	for i, m := range s.Members {
+		if m.ActiveGwei > math.MaxUint64-active || m.BidBalanceGwei > math.MaxUint64-bids {
+			return errors.New("snapshot principal overflow")
+		}
+		active += m.ActiveGwei
+		bids += m.BidBalanceGwei
+		index, ok := readLedgerValue[uint64](&s.Tree, SequencerByKeyNamespace, m.Key.KeyID[:])
+		if !ok || index != i || m.Key.KeyID == s.ValidatorKey.KeyID {
+			return errors.New("snapshot member key collision")
+		}
+		if (m.RequestSequence == 0) != (m.Nominee == (Address{})) || m.Exiting && m.RequestSequence != 0 {
+			return errors.New("invalid snapshot nomination")
+		}
+		if m.RequestSequence != 0 {
+			r, ok := s.Request(m.RequestSequence)
+			if !ok || r.Kind != protocol.NominateOwner || r.Status != Accepted || r.Recipient != m.Nominee || r.Entity != i || r.Applicant != m.Owner {
+				return errors.New("invalid snapshot nomination request")
+			}
+		}
+	}
+	if active != s.Custody.BondGwei || bids != s.Custody.BidBalanceGwei {
+		return errors.New("snapshot member totals mismatch")
 	}
 	return s.Tree.Err()
 }

@@ -43,6 +43,7 @@ var (
 	lookup      = method{"lookup", controlLimit, controlLimit, false, false}
 	Status      = method{"status", controlLimit, controlLimit, false, false}
 	Open        = method{"open", controlLimit, controlLimit, false, false}
+	BidUpdate   = method{"bid-update", 8 + signedRouteSSZLimit + controlLimit, 1, false, false}
 	l1Witness   = method{"auction-l1-witness", controlLimit, storage.ReplaySourceLimit, false, true}
 	History     = method{"history", controlLimit, controlLimit, false, false}
 	WitnessPage = method{"witness-page", controlLimit, controlLimit, false, false}

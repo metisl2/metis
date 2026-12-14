@@ -23,26 +23,25 @@ func TestDirectDecodeOrder(t *testing.T) {
 	defer func() { _ = s.Close() }()
 	clock := testClock(5)
 	o := protocol.Open{Height: 1, Attempt: 1, OpenTime: 1, BidDeadline: 5}
-	intake := bidIntake{s: s, o: o, clock: &clock, seen: make(map[bidReceiptKey]bool), tail: make(chan struct{})}
-	close(intake.tail)
+	intake := bidIntake{eligible: []uint64{1}, s: s, o: o, clock: &clock, seen: make(map[bidReceiptKey]bool), counts: make(map[uint64]uint64)}
 	first := protocol.SignedBid{Bid: protocol.Bid{Amount: 4, SequencerIndex: 1}}
 	second := first
 	second.Signature = protocol.NativeSignature{1}
 	firstReading, secondReading := make(chan struct{}), make(chan struct{})
 	results := make(chan error, 2)
 	go func() {
-		results <- intake.receive(1, func() (protocol.SignedBid, error) { close(firstReading); <-secondReading; return first, nil })
+		results <- intake.receive("peer", func() (protocol.SignedBid, error) { close(firstReading); <-secondReading; return first, nil })
 	}()
 	<-firstReading
 	go func() {
-		results <- intake.receive(1, func() (protocol.SignedBid, error) { clock = 6; close(secondReading); return second, nil })
+		results <- intake.receive("peer", func() (protocol.SignedBid, error) { clock = 6; close(secondReading); return second, nil })
 	}()
 	for range 2 {
 		if err := <-results; err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := intake.receive(1, func() (protocol.SignedBid, error) {
+	if err := intake.receive("peer", func() (protocol.SignedBid, error) {
 		return protocol.SignedBid{Bid: protocol.Bid{Amount: 5, SequencerIndex: 1}}, nil
 	}); err == nil {
 		t.Fatal("late bid entered closed intake")
@@ -51,7 +50,7 @@ func TestDirectDecodeOrder(t *testing.T) {
 	if err != nil || len(entries) != 2 || receiptKey(entries[0]) != receiptKey(first) || receiptKey(entries[1]) != receiptKey(second) {
 		t.Fatalf("receipt sequence: %v %v", entries, err)
 	}
-	if winners := freezeBids(protocol.Open{}, entries, func(protocol.SignedBid) bool { return true }); len(winners) != 1 || receiptKey(winners[0]) != receiptKey(first) {
+	if winners := freezeBids(t.Context(), protocol.Open{}, &state.BidState{MaxBondGwei: 1}, entries, func(protocol.SignedBid) bool { return true }); !winners.found || winners.comparisons != 0 || receiptKey(winners.winner) != receiptKey(first) {
 		t.Fatal("later equal bid replaced first receipt")
 	}
 }
@@ -251,7 +250,7 @@ func TestBidReceiptOrder(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			laterFinished := make(chan struct{})
-			ordered := freezeBids(protocol.Open{}, tc.entries, func(b protocol.SignedBid) bool {
+			result := freezeBids(t.Context(), protocol.Open{}, &state.BidState{MaxBondGwei: 1}, tc.entries, func(b protocol.SignedBid) bool {
 				// In the first case force the earlier conflicting quote to complete last.
 				if tc.name == "tie after revisions" {
 					switch receiptKey(b) {
@@ -263,8 +262,8 @@ func TestBidReceiptOrder(t *testing.T) {
 				}
 				return receiptKey(b) != receiptKey(invalid)
 			})
-			if !slices.EqualFunc(ordered, tc.want, func(a, b protocol.SignedBid) bool { return receiptKey(a) == receiptKey(b) }) {
-				t.Fatalf("frozen bids %v, want %v", ordered, tc.want)
+			if !result.found || result.comparisons != len(tc.want)-1 || receiptKey(result.winner) != receiptKey(tc.want[0]) {
+				t.Fatalf("frozen winner %v, want %v", result, tc.want[0])
 			}
 		})
 	}
@@ -292,7 +291,7 @@ func validatorSigner(t *testing.T, dir string, b byte) *rolesigner.Signer {
 
 func TestCandidateByteLimit(t *testing.T) {
 	var m state.Member
-	m.Permission, m.ActiveGwei, m.Beneficiary[0] = true, 3, 1
+	m.Permission, m.ActiveGwei, m.BidBalanceGwei, m.Beneficiary[0] = true, 3, 2, 1
 	r := Round{Native: &state.BidState{Members: map[uint64]state.Member{1: m}}}
 	r.Native.MinBond, r.Native.MaxBid = 1, 2
 	open := protocol.Open{MaxCandidateBytes: protocol.MaxCandidateBytes}

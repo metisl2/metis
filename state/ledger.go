@@ -6,9 +6,11 @@ import (
 	"errors"
 	"math"
 
+	"crypto/sha256"
+	"slices"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/holiman/uint256"
 
 	"github.com/metisl2/metis/protocol"
 )
@@ -35,6 +37,8 @@ const (
 	PendingKeyCountNamespace            uint16 = 27
 	PendingKeySequencesNamespace        uint16 = 28
 	ExecutionNamespace                  uint16 = 29
+	SequencerByKeyNamespace             uint16 = 31
+	RegisteredNamespace                 uint16 = 32
 	MaxPendingPrincipal                        = 1<<31 - 1 // Fixed bound for consensus heap indexes across architectures.
 	PaymentLimit                               = 16
 	MaturityLimit                              = 16
@@ -220,48 +224,96 @@ func (s *BidState) putMember(index uint64, m Member) error {
 		return err
 	}
 	role := m.Role(id)
-	if err := putValue(&s.Tree, IdentityNamespace, k, &role); err != nil {
+	if err := storeLedgerValue(&s.Tree, IdentityNamespace, k, &role); err != nil {
 		return err
 	}
-	if err := putValue(&s.Tree, NominationNamespace, k, &m.Nomination); err != nil {
+	if err := storeLedgerValue(&s.Tree, NominationNamespace, k, &m.Nomination); err != nil {
 		return err
 	}
-	if err := putValue(&s.Tree, DisciplineNamespace, k, &m.Discipline); err != nil {
+	if err := storeLedgerValue(&s.Tree, DisciplineNamespace, k, &m.Discipline); err != nil {
+		return err
+	}
+	if err := storeLedgerValue(&s.Tree, SequencerByKeyNamespace, id[:], &index); err != nil {
 		return err
 	}
 	return s.writeBalances(index, m)
 }
 
-// Qualify applies the bond threshold and irreversible exit rules to a member.
-func (m *Member) Qualify(minimum uint64) {
-	if m.ActiveGwei >= minimum {
-		m.EverQualified = true
-	} else if m.EverQualified {
-		m.Exiting = true
-	}
-	m.Exited = m.Exiting && m.ActiveGwei == 0 && m.PendingGwei == 0
+func (m Member) settled() bool { return m.Exiting && m.Bond == (Bond{}) }
+
+func (s *BidState) IsRegistered(i uint64) bool {
+	_, ok := slices.BinarySearch(s.Registered, i)
+	return ok
 }
-func (s *BidState) qualifyMembers() error {
-	for index, m := range s.Members {
-		prior := m
-		m.Qualify(s.MinBond)
-		if m.Bond == prior.Bond && m.Discipline == prior.Discipline {
-			continue
-		}
-		s.Members[index] = m
-		key := indexKey(index)
-		if m.Bond != prior.Bond {
-			if err := putValue(&s.Tree, SequencerBondNamespace, key, &m.Bond); err != nil {
-				return err
-			}
-		}
-		if m.Discipline != prior.Discipline {
-			if err := putValue(&s.Tree, DisciplineNamespace, key, &m.Discipline); err != nil {
-				return err
-			}
+
+func (s *BidState) validateRegistered() error {
+	if len(s.Registered) > protocol.MaxSequencers {
+		return errors.New("registration limit exceeded")
+	}
+	for j, i := range s.Registered {
+		if _, ok := s.Members[i]; !ok || i > s.LastSequencerIndex || j > 0 && s.Registered[j-1] >= i {
+			return errors.New("invalid registered list")
 		}
 	}
 	return nil
+}
+
+// MemberAt loads retired members on demand from authenticated SSZ preimages.
+func (s *BidState) MemberAt(i uint64) (Member, bool, error) {
+	if i > s.LastSequencerIndex {
+		return Member{}, false, nil
+	}
+	if m, ok := s.Members[i]; ok {
+		return m, true, nil
+	}
+	role := readItem[SequencerRole](&s.Tree, IdentityNamespace, i)
+	key, found := readLedgerValue[protocol.KeyRecord](&s.Tree, KeyRecordNamespace, role.KeyID[:])
+	if !found || key.KeyID != role.KeyID {
+		return Member{}, false, errors.New("missing member key")
+	}
+	m := Member{Identity: Identity{key, role.Owner, role.Beneficiary, role.Permission, role.CreationHeight}, Bond: readItem[Bond](&s.Tree, SequencerBondNamespace, i), Discipline: readItem[Discipline](&s.Tree, DisciplineNamespace, i), Nomination: readItem[Nomination](&s.Tree, NominationNamespace, i)}
+	if !m.Exiting {
+		return Member{}, false, errors.New("unregistered active member")
+	}
+	return m, true, s.Tree.Err()
+}
+
+func (s *BidState) loadMember(i uint64) (Member, bool, error) {
+	if i <= s.LastSequencerIndex && s.Tree.memberReads != nil {
+		s.Tree.memberReads[i] = true
+	}
+	m, ok, err := s.MemberAt(i)
+	if ok && err == nil {
+		s.Members[i] = m
+	}
+	return m, ok, err
+}
+
+// RegisteredRoot packs four LE64 indices per chunk and mixes in the list length.
+func RegisteredRoot(indices []uint64) (protocol.Hash, error) {
+	if len(indices) > protocol.MaxSequencers {
+		return protocol.Hash{}, errors.New("registration limit exceeded")
+	}
+	var buf [protocol.MaxSequencers * 8]byte
+	for j, i := range indices {
+		if j > 0 && indices[j-1] >= i {
+			return protocol.Hash{}, errors.New("unordered registration")
+		}
+		binary.LittleEndian.PutUint64(buf[j*8:], i)
+	}
+	for size := len(buf); size > 32; size /= 2 {
+		for i := 0; i < size; i += 64 {
+			h := sha256.Sum256(buf[i : i+64])
+			copy(buf[i/2:], h[:])
+		}
+	}
+	clear(buf[32:64])
+	binary.LittleEndian.PutUint64(buf[32:], uint64(len(indices)))
+	return sha256.Sum256(buf[:64]), nil
+}
+
+func ValidAuction(minimum, maxBid, slash, cap, boost uint64) bool {
+	return minimum > 0 && maxBid > 0 && slash <= minimum && cap > minimum && boost <= protocol.MaxBondBoostBPSLimit
 }
 
 func (s *BidState) commitConfig() error {
@@ -273,7 +325,7 @@ func (s *BidState) commitConfig() error {
 	if err := putValue(&s.Tree, ValidatorNamespace, nil, &role); err != nil {
 		return err
 	}
-	params := struct{ MinBond, MaxBid uint64 }{s.MinBond, s.MaxBid}
+	params := struct{ MinBond, MaxBid, MaxBondGwei, MaxBondBoostBPS uint64 }{s.MinBond, s.MaxBid, s.MaxBondGwei, s.MaxBondBoostBPS}
 	if err := putValue(&s.Tree, AuctionNamespace, nil, &params); err != nil {
 		return err
 	}
@@ -287,11 +339,25 @@ func (s *BidState) commitConfig() error {
 	if err := putValue(&s.Tree, DANamespace, nil, &s.DA); err != nil {
 		return err
 	}
-	last := uint64(len(s.Members))
-	return putValue(&s.Tree, LastIndexNamespace, nil, &last)
+	if err := putValue(&s.Tree, LastIndexNamespace, nil, &s.LastSequencerIndex); err != nil {
+		return err
+	}
+	root, err := RegisteredRoot(s.Registered)
+	if err != nil {
+		return err
+	}
+	_, err = s.Tree.PutTypedValue(RegisteredNamespace, nil, root)
+	return err
+}
+
+func (r RequestRecord) isPrincipal() bool {
+	return r.Kind == protocol.WithdrawPrincipal || r.Kind == protocol.WithdrawBidBalance
 }
 
 func (s *BidState) appendPayment(rec *RequestRecord, e uint64) error {
+	if !rec.isPrincipal() {
+		return errors.New("invalid principal payment kind")
+	}
 	if s.Ledger.Meta.Tail == math.MaxUint64 {
 		return errors.New("payment queue exhausted")
 	}
@@ -304,63 +370,36 @@ func (s *BidState) appendPayment(rec *RequestRecord, e uint64) error {
 	return nil
 }
 
-func (s *BidState) reserveRequest(r protocol.HubRequest, rec *RequestRecord, time, e, delay, minimum uint64, owner bool) (bool, error) {
-	if rec.Amount == 0 || rec.Recipient == (Address{}) {
+func (s *BidState) reserveRequest(r protocol.HubRequest, rec *RequestRecord, time, e, delay uint64, owner bool) (bool, error) {
+	m := s.Members[r.Entity]
+	amount := rec.Amount
+	if !owner || amount == 0 || rec.Recipient == (Address{}) || time > math.MaxUint64-delay || delay != 0 && s.Ledger.HeapSize >= MaxPendingPrincipal || amount > math.MaxUint64-s.Custody.UnpaidPrincipalGwei || amount > math.MaxUint64-m.PendingGwei {
 		return false, nil
 	}
-	if r.Kind == protocol.WithdrawPrincipal {
-		m := s.Members[r.Entity]
-		if !owner || m.ActiveGwei < rec.Amount || time > math.MaxUint64-delay || delay != 0 && s.Ledger.HeapSize >= MaxPendingPrincipal {
-			return false, nil
-		}
-		m.ActiveGwei -= rec.Amount
-		m.PendingGwei += rec.Amount
-		m.Qualify(minimum)
-		s.Members[r.Entity] = m
-		s.Custody.UnpaidPrincipalGwei += rec.Amount
-		s.Custody.BondGwei -= rec.Amount
-		if err := s.putMember(r.Entity, m); err != nil {
-			return false, err
-		}
-		rec.MatureAt = time + delay
-		if delay != 0 {
-			heap.Push(maturityHeap{s}, maturityNode{rec.MatureAt, r.Sequence})
-			return true, nil
-		}
-	} else {
-		ok, err := s.reserveReward(rec)
-		if !ok || err != nil {
-			return ok, err
-		}
+	balance, total := &m.ActiveGwei, &s.Custody.BondGwei
+	if r.Kind == protocol.WithdrawBidBalance {
+		balance, total = &m.BidBalanceGwei, &s.Custody.BidBalanceGwei
+	}
+	if *balance < amount {
+		return false, nil
+	}
+	if *total < amount {
+		return false, errors.New("principal custody underflow")
+	}
+	*balance -= amount
+	*total -= amount
+	m.PendingGwei += amount
+	s.Custody.UnpaidPrincipalGwei += amount
+	s.Members[r.Entity] = m
+	if err := s.putMember(r.Entity, m); err != nil {
+		return false, err
+	}
+	rec.MatureAt = time + delay
+	if delay != 0 {
+		heap.Push(maturityHeap{s}, maturityNode{rec.MatureAt, r.Sequence})
+		return true, s.Tree.Err()
 	}
 	return true, s.appendPayment(rec, e)
-}
-
-func (s *BidState) reserveReward(rec *RequestRecord) (bool, error) {
-	if rec.Kind == protocol.ClaimBid && rec.Entity != 0 || rec.Kind == protocol.ClaimReward && rec.Entity == 0 {
-		return false, nil
-	}
-	key := rec.rewardKey()
-	v, found, err := s.Tree.Get(key)
-	if err != nil {
-		return false, err
-	}
-	amount := uint256.NewInt(rec.Amount)
-	if !found || new(uint256.Int).Sub(&v.Total, &v.Reserved).Lt(amount) {
-		return false, nil
-	}
-	if err = s.Tree.Apply([]Operation{{Key: key, Action: Reserve, Amount: *amount}}); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-func (r RequestRecord) rewardKey() RewardKey {
-	kind := SequencerRewardClaimable
-	if r.Kind == protocol.ClaimBid {
-		kind = ValidatorBidClaimable
-	}
-	return RewardKey{kind, r.Entity, r.Applicant}
 }
 
 // BeginNormal isolates the shared height transition and freezes the withdrawals
@@ -369,10 +408,7 @@ func (parent BidState) BeginNormal(index, amount, e uint64) (BidState, types.Wit
 	if err := parent.ValidateBid(index, amount); err != nil {
 		return BidState{}, nil, err
 	}
-	next, err := parent.beginHeight()
-	if err != nil {
-		return BidState{}, nil, err
-	}
+	next := parent.beginHeight()
 	withdrawals, err := next.payParent(e)
 	return next, withdrawals, err
 }
@@ -392,16 +428,18 @@ func (s *BidState) payParent(e uint64) (types.Withdrawals, error) {
 			return nil, errors.New("invalid parent payment")
 		}
 		output = append(output, &types.Withdrawal{Index: l.Meta.NextIndex, Validator: r.Entity, Address: common.Address(r.Recipient), Amount: r.Amount})
-		if r.Kind == protocol.WithdrawPrincipal {
-			m := s.Members[r.Entity]
-			m.PendingGwei -= r.Amount
-			m.Qualify(s.MinBond)
-			s.Members[r.Entity] = m
-			s.Custody.UnpaidPrincipalGwei -= r.Amount
-			if err := s.putMember(r.Entity, m); err != nil {
-				return nil, err
-			}
-		} else if err := s.Tree.Apply([]Operation{{Key: r.rewardKey(), Action: Pay, Amount: *uint256.NewInt(r.Amount)}}); err != nil {
+		m, exists, err := s.loadMember(r.Entity)
+		if err != nil {
+			return nil, err
+		}
+		if !exists || !r.isPrincipal() || r.Amount == 0 || m.PendingGwei < r.Amount || s.Custody.UnpaidPrincipalGwei < r.Amount {
+			return nil, errors.New("invalid principal payment")
+		}
+		m.PendingGwei -= r.Amount
+		m.Exited = m.settled()
+		s.Members[r.Entity] = m
+		s.Custody.UnpaidPrincipalGwei -= r.Amount
+		if err := s.putMember(r.Entity, m); err != nil {
 			return nil, err
 		}
 		r.Status = Paid
@@ -423,7 +461,7 @@ func (s *BidState) matureParent(time, e uint64) error {
 		if err := s.Tree.Err(); err != nil {
 			return err
 		}
-		if !ok || r.Status != Reserved || r.MatureAt != x.At {
+		if !ok || r.Sequence != x.Sequence || r.Status != Reserved || r.MatureAt != x.At {
 			return errors.New("invalid maturity record")
 		}
 		if err := s.appendPayment(&r, e); err != nil {

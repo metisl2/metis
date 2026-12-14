@@ -23,6 +23,7 @@ import (
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/l1sync"
 	"github.com/metisl2/metis/internal/noderun"
+	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
@@ -30,10 +31,6 @@ import (
 )
 
 func TestUnsignedReplayWorkspace(t *testing.T) {
-	image, err := genesis.BuildApproved("../../spec/genesis", "../../contracts/out")
-	if err != nil {
-		t.Fatal(err)
-	}
 	f, err := os.Open("../../spec/testvectors/requests/TestMaximumRecoveryRecords.json.gz")
 	if err != nil {
 		t.Fatal(err)
@@ -45,11 +42,18 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 	}
 	defer func() { _ = z.Close() }()
 	var history struct {
-		Steps []struct{ Record hexutil.Bytes }
+		Manifest json.RawMessage
+		Steps    []struct{ Record hexutil.Bytes }
 	}
 	if err := json.NewDecoder(z).Decode(&history); err != nil {
 		t.Fatal(err)
 	}
+	network := t.TempDir()
+	manifestPath := filepath.Join(network, "manifest.json")
+	if err = os.WriteFile(manifestPath, history.Manifest, 0600); err != nil {
+		t.Fatal(err)
+	}
+	image := testgenesis.FreshPackageFrom(t, manifestPath, "../../spec/genesis", "../../contracts/out")
 	source := t.TempDir()
 	if err := image.Install(source); err != nil {
 		t.Fatal(err)
@@ -170,7 +174,7 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	cfg := noderun.Config{Network: "../../spec/genesis", Artifacts: "../../contracts/out", Listen: "/ip4/127.0.0.1/udp/0/quic-v1", AdminPort: 8545}
+	cfg := noderun.Config{Network: network, Artifacts: "../../contracts/out", Listen: "/ip4/127.0.0.1/udp/0/quic-v1", AdminPort: 8545}
 	observer, err := noderun.PrepareObserver(dst, &cfg, false)
 	if err != nil {
 		t.Fatalf("could not start observer from the replay workspace: %v", err)

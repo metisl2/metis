@@ -94,7 +94,7 @@ func TestArchivedOriginEviction(t *testing.T) {
 	}
 	val, seq := open(1, valRef), open(2, seqRef)
 	clock := bridgeClock(max(head.Time+1, uint64(time.Now().Unix())))
-	pool, e := txpool.New(n.InstalledView, 1)
+	pool, e := txpool.New(n.InstalledView, new(uint64(0)))
 	check(e)
 	defer func() { _ = pool.Close() }()
 	serv, e := metisrpc.NewServer(n.InstalledView, pool, &clock)

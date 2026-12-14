@@ -250,7 +250,7 @@ func (s *service) offeredWitness(id common.Hash) ([]byte, error) {
 }
 
 func (s *service) l1SigningIntent(height, attempt uint64) (bool, error) {
-	if s.index == 0 {
+	if s.role == ValidatorRole {
 		active, err := s.signer.ActiveAttempt(height, protocol.FirstAttempt)
 		if err != nil || attempt < active {
 			return false, err

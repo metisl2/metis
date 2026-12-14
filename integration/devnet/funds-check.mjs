@@ -55,8 +55,8 @@ const abi = parseAbi([
 const data = (functionName, ...args) => encodeFunctionData({ abi, functionName, args });
 const account = (id) => privateKeyToAccount(toHex(id, { size: 32 }));
 const [payer, old, nominee, feeOwner] = [3, 6, 7, 8].map(account);
-assert.equal(old.address, manifest.OperationsVaultOwner);
-assert.equal(feeOwner.address, manifest.FeeLedgerOwner);
+assert.equal(old.address.toLowerCase(), manifest.OperationsVaultOwner.toLowerCase());
+assert.equal(feeOwner.address.toLowerCase(), manifest.FeeLedgerOwner.toLowerCase());
 const recipient = "0x000000000000000000000000000000000000abcd";
 const daUnits = (input) => 128n + BigInt((input.length - 2) / 2);
 const nonce = new Map([[payer, 1]]);

@@ -1,4 +1,4 @@
-import { encodeFunctionData, parseAbi, toHex, type Hex, type PublicClient } from "viem";
+import { encodeFunctionData, maxUint64, parseAbi, toHex, type Hex, type PublicClient } from "viem";
 
 const hubABI = parseAbi([
   "function setParameters(uint64 family,uint64[5] values) returns (uint64 sequence)",
@@ -46,6 +46,18 @@ export function encodeSetParameters(
   family: bigint,
   values: readonly [bigint, bigint, bigint, bigint, bigint],
 ) {
+  if (values.length !== 5 || values.some((v) => typeof v !== "bigint" || v < 0n || v > maxUint64))
+    throw new RangeError("Provide five uint64 parameter values");
+  if (family === 2n) {
+    const [minBond, maxBid, slash, maxBond, boostBPS] = values;
+    if (!minBond || !maxBid || slash > minBond || maxBond <= minBond || boostBPS > 2_000n)
+      throw new RangeError("Invalid Bond, bid, slash or boost");
+  }
+  if (family === 3n) {
+    const [, jail, delay, reservedA, reservedB] = values;
+    if (jail >= 1n << 63n || delay >= 1n << 63n || reservedA || reservedB)
+      throw new RangeError("Invalid duration or reserved parameter");
+  }
   return encodeFunctionData({ abi: hubABI, functionName: "setParameters", args: [family, values] });
 }
 

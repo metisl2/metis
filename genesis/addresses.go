@@ -29,7 +29,7 @@ var systemAddresses = struct {
 	L1Origin:               common.HexToAddress("0x4200000000000000000000000000000000001000"),
 	L2RequestHub:           protocol.RequestHubAddress(),
 	L2DepositEscrow:        common.HexToAddress("0x4200000000000000000000000000000000001101"),
-	L2Treasury:             common.HexToAddress("0x4200000000000000000000000000000000001102"),
+	L2Treasury:             protocol.TreasuryAddress(),
 	L2OperationsVault:      common.HexToAddress("0x4200000000000000000000000000000000001103"),
 	L2BridgeDispatcher:     common.HexToAddress("0x4200000000000000000000000000000000002000"),
 	L2Outbox:               common.HexToAddress("0x4200000000000000000000000000000000002001"),

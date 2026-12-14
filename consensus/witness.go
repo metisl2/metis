@@ -3,6 +3,8 @@ package consensus
 import (
 	"context"
 	"errors"
+	"maps"
+	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
@@ -28,27 +30,35 @@ type Witness struct {
 }
 
 func (w *Witness) NativeParent(image *genesis.Image) (state.BidState, error) {
-	s, err := image.BidState()
-	if err != nil {
+	var s state.BidState
+	if len(w.NativeValues) == 0 || len(w.NativeValues) > 1+state.MaxFrontierLeaves {
+		return s, errors.New("missing or excessive native witness values")
+	}
+	if err := rlp.DecodeBytes(w.NativeValues[0], &s.NativeConfig); err != nil {
 		return s, err
 	}
-	if len(w.NativeValues) < 1+len(s.Members) || len(w.NativeValues) > 1+protocol.MaxSequencers {
+	if len(w.NativeValues) < 1+len(s.Registered) {
 		return s, errors.New("missing native witness values")
 	}
-	if err = rlp.DecodeBytes(w.NativeValues[0], &s.NativeConfig); err != nil {
-		return s, err
-	}
-	for i, data := range w.NativeValues[1:] {
-		var member state.Member
-		if err = rlp.DecodeBytes(data, &member); err != nil {
+	s.Members = make(map[uint64]state.Member)
+	var last uint64
+	for j, raw := range w.NativeValues[1:] {
+		var row memberRow
+		if err := rlp.DecodeBytes(raw, &row); err != nil {
 			return s, err
 		}
-		s.Members[uint64(i+1)] = member
+		if j > 0 && row.Index <= last {
+			return s, errors.New("unordered witness members")
+		}
+		last = row.Index
+		s.Members[last] = row.Member
 	}
+	var err error
 	s.Tree, err = state.OpenFrontier(protocol.NetworkInstanceID(image.ConsensusProfile().Instance), state.ConsensusStateRoot(w.Parent.ConsensusRoot), w.Proof)
 	if err != nil {
 		return s, err
 	}
+	s.Tree.Track()
 	if err = s.RestoreCommitments(); err != nil {
 		return s, err
 	}
@@ -58,6 +68,11 @@ func (w *Witness) NativeParent(image *genesis.Image) (state.BidState, error) {
 	return s, nil
 }
 
+type memberRow struct {
+	Index  uint64
+	Member state.Member
+}
+
 func NativeValues(s state.BidState) ([][]byte, error) {
 	rows := make([][]byte, 1, 1+len(s.Members))
 	config, err := rlp.EncodeToBytes(s.NativeConfig)
@@ -65,8 +80,8 @@ func NativeValues(s state.BidState) ([][]byte, error) {
 		return nil, err
 	}
 	rows[0] = config
-	for index := uint64(1); index <= uint64(len(s.Members)); index++ {
-		v, err := rlp.EncodeToBytes(s.Members[index])
+	for _, index := range slices.Sorted(maps.Keys(s.Members)) {
+		v, err := rlp.EncodeToBytes(memberRow{index, s.Members[index]})
 		if err != nil {
 			return nil, err
 		}
@@ -134,7 +149,6 @@ func (round Round) withWitness(encoded []byte, headers func(ethdb.Database) core
 	if err != nil {
 		return WitnessResult{}, err
 	}
-	s.Tree.Track()
 	disk := w.EL.MakeHashDB()
 	defer func() { _ = disk.Close() }()
 	trie := triedb.NewDatabase(disk, triedb.HashDefaults)
@@ -147,6 +161,13 @@ func (round Round) withWitness(encoded []byte, headers func(ethdb.Database) core
 	round.CollectWitness = false
 	next, err := execute(round)
 	if err != nil {
+		return WitnessResult{}, err
+	}
+	expected, err := s.WitnessParent(&next.Native)
+	if err != nil || !maps.Equal(s.Members, expected.Members) {
+		return WitnessResult{}, errors.New("native witness member set mismatch")
+	}
+	if err := s.Tree.VerifyOpenings(w.Proof); err != nil {
 		return WitnessResult{}, err
 	}
 	result := WitnessResult{Head: next.Head}

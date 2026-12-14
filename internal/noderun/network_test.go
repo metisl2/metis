@@ -60,7 +60,7 @@ func TestSyncForkEvidence(t *testing.T) {
 		if err := local.synchronize(t.Context(), info, false); !errors.Is(err, consensus.ErrSafetyHalt) {
 			t.Fatalf("signed fork at overlap (peer ahead=%t): %v", ahead, err)
 		}
-		if len(local.node.RouteAuthority().Operators) != 0 {
+		if len(local.node.RouteAuthority().Sequencers) != 0 {
 			t.Fatal("halted node still authorizes core routes")
 		}
 	}
@@ -219,19 +219,17 @@ func TestCrossNetworkHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	manifest.Instance[0] ^= 1
-	for i := 0; i <= len(manifest.Sequencers); i++ {
-		role := &manifest.Validator
-		var owner common.Address
-		if i > 0 {
-			member := &manifest.Sequencers[i-1]
-			role, owner = &member.Role, member.Owner
-		}
-		key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{byte(i + 1)}, 32))
-		if err != nil {
-			t.Fatal(err)
-		}
-		d := protocol.GenesisProofDigest(protocol.NetworkInstanceID(manifest.Instance), uint64(i), owner, role.Beneficiary, protocol.SigningKey{Algorithm: role.Algorithm, PublicKey: role.Key})
-		role.ProofOfPossession, err = testkeys.Sign(d[:], key)
+	networkID := protocol.NetworkInstanceID(manifest.Instance)
+	validator := &manifest.Validator
+	digest := protocol.ValidatorGenesisProofDigest(networkID, validator.Beneficiary, protocol.SigningKey{Algorithm: validator.Algorithm, PublicKey: validator.Key})
+	validator.ProofOfPossession, err = testkeys.Sign(digest[:], auctionFixtureKey(t, 1).Private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range manifest.Sequencers {
+		member := &manifest.Sequencers[i]
+		digest := protocol.SequencerGenesisProofDigest(networkID, uint64(i), member.Owner, member.Beneficiary, protocol.SigningKey{Algorithm: member.Algorithm, PublicKey: member.Key})
+		member.ProofOfPossession, err = testkeys.Sign(digest[:], auctionFixtureKey(t, byte(i+2)).Private)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -281,7 +279,8 @@ func TestOperatorRouteRenewal(t *testing.T) {
 	t.Cleanup(func() { _ = s.signer.Close() })
 	instance := s.image.ConsensusProfile().Instance
 	auth := consensus.RouteAuthority{Instance: instance, SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Profile),
-		Operators: map[uint64]protocol.KeyRecord{0: s.signer.Key().Record(protocol.NetworkInstanceID(instance))}}
+		Validator: s.signer.Key().Record(protocol.NetworkInstanceID(instance))}
+	s.role = ValidatorRole
 	const issued = 100
 	first, err := s.operatorRoute(t.Context(), auth, protocol.SignedRoute{}, issued)
 	if err != nil {
@@ -301,7 +300,7 @@ func TestOperatorRouteRenewal(t *testing.T) {
 	if err != nil || got.Record.Issued != renewAt {
 		t.Fatalf("route was not renewed: %v", err)
 	}
-	delete(auth.Operators, 0)
+	auth.Validator = protocol.KeyRecord{}
 	if _, err := s.operatorRoute(t.Context(), auth, got, renewAt+1); !errors.Is(err, consensus.ErrRouteSignerUnauthorized) {
 		t.Fatalf("cached route survived revocation: %v", err)
 	}

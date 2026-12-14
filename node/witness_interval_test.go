@@ -28,6 +28,7 @@ import (
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/testgenesis"
+	"github.com/metisl2/metis/protocol"
 	metisrpc "github.com/metisl2/metis/rpc"
 	"github.com/metisl2/metis/storage"
 	"github.com/metisl2/metis/txpool"
@@ -99,7 +100,8 @@ func TestBlockEndWitness(t *testing.T) {
 		t.Helper()
 		parent := f.n.CurrentHeader()
 		parentHead := f.n.Head()
-		frozen := f.n.frozenExecution()
+		round := f.n.round()
+		frozen := round.FrozenExecution()
 		f.normal(txs...)
 		step := &f.steps[len(f.steps)-1]
 		var w consensus.Witness
@@ -116,6 +118,14 @@ func TestBlockEndWitness(t *testing.T) {
 		}
 		h := f.n.CurrentHeader()
 		block := f.n.ExecutionChain().GetBlock(h.Hash(), h.Number.Uint64())
+		signed, err := protocol.DecodeRecord(step.Record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		winner := signed.Winner.Bid
+		if _, err = round.BeginNormal(&frozen, h, signed.Open.Height, winner.SequencerIndex, winner.Amount); err != nil {
+			t.Fatal(err)
+		}
 		_, err = execution.ExecuteNormal(t.Context(), f.n, parent, sparse, h, block.Transactions()[:prefix], frozen, false)
 		if err == nil {
 			t.Fatal("expected witness to miss a prefix-only trie node")
@@ -256,7 +266,7 @@ func TestWitnessRPCRetention(t *testing.T) {
 	backend := *view.installedBackend
 	backend.base = &installedBase{Head: view.Head()}
 	view.installedBackend = &backend
-	pool, err := txpool.New(f.replica.InstalledView, 0)
+	pool, err := txpool.New(f.replica.InstalledView, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

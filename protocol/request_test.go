@@ -56,3 +56,31 @@ func TestHubPrefixVectors(t *testing.T) {
 		})
 	}
 }
+
+func TestStableHubRequestID(t *testing.T) {
+	r := HubRequest{Instance: [32]byte{1}, Sequence: 1, Kind: CreateSequencer, Schema: RequestSchema, EnqueuedHeight: 1}
+	hub := RequestHubAddress()
+	original := r.ID(hub)
+	body, err := r.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Entity = 64
+	changed, err := r.Encode()
+	if err != nil || changed == body || r.ID(hub) != original {
+		t.Fatal("content and identity confused", err)
+	}
+	hub[0] ^= 1
+	if r.ID(hub) == original {
+		t.Fatal("Hub omitted")
+	}
+	r.Instance[0] ^= 1
+	if r.ID(RequestHubAddress()) == original {
+		t.Fatal("instance omitted")
+	}
+	r.Instance[0] ^= 1
+	r.Sequence++
+	if r.ID(RequestHubAddress()) == original {
+		t.Fatal("sequence omitted")
+	}
+}

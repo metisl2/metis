@@ -91,12 +91,12 @@ func stageSourceFixture(t *testing.T, n, replica *Node, h *l1source.History) {
 		t.Fatal(err)
 	}
 	input := &protocol.Input{BidGwei: 1}
-	inherit, err := n.PreExecuteNormal(t.Context(), &o, 1, input)
+	inherit, err := n.PreExecuteNormal(t.Context(), &o, 0, input)
 	if err != nil {
 		t.Fatal(err)
 	}
 	o.PublicationPlan = root
-	update, err := n.PreExecuteNormal(t.Context(), &o, 1, input)
+	update, err := n.PreExecuteNormal(t.Context(), &o, 0, input)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -702,7 +702,7 @@ func checkPublicationFees(t *testing.T, n *Node, signer *rolesigner.Signer, pare
 	if want := n.frozenExecution().ParentProjection; err != nil || len(want) == 0 || !bytes.Equal(projection, want) {
 		t.Fatalf("estimated parent projection %x, want %x (%v)", projection, want, err)
 	}
-	pool, err := txpool.New(n.InstalledView, 1)
+	pool, err := txpool.New(n.InstalledView, new(uint64(0)))
 	if err != nil {
 		t.Fatal(err)
 	}

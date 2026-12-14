@@ -12,6 +12,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/internal/testgenesis"
@@ -72,7 +73,7 @@ func TestTraceBlockHashHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	head := install(raw)
-	pool, err := txpool.New(n.InstalledView, 0)
+	pool, err := txpool.New(n.InstalledView, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +141,7 @@ func checkNormalEnvironment(t *testing.T, f *requestHistory) {
 	parent := f.el()
 	var hashes [2]common.Hash
 	for i := range hashes {
-		index := uint64(i + 1)
+		index := uint64(i)
 		transition, err := f.n.PreExecuteNormal(ctx, &open, index, &input)
 		if err != nil {
 			t.Fatal(err)
@@ -150,11 +151,11 @@ func checkNormalEnvironment(t *testing.T, f *requestHistory) {
 			t.Fatal("wrong execution environment")
 		}
 		// resourceTx pays one Wei per unit of gas from a third account.
-		for _, member := range []uint64{1, 2} {
+		for _, member := range []uint64{0, 1} {
 			payout := common.Address(f.n.native.Members[member].Beneficiary)
 			want := parent.GetBalance(payout).ToBig()
 			if member == index {
-				want.Add(want, new(big.Int).SetUint64(transition.Execution.Receipts[0].GasUsed))
+				want.Add(want, new(big.Int).SetUint64(transition.Execution.Receipts[0].GasUsed+params.GWei))
 			}
 			if got := transition.Execution.State.GetBalance(payout).ToBig(); got.Cmp(want) != 0 {
 				t.Fatalf("bidder %d, payout %d: balance %v, want %v", index, member, got, want)
@@ -169,18 +170,18 @@ func checkNormalEnvironment(t *testing.T, f *requestHistory) {
 		t.Fatal("unknown sequencer")
 	}
 	// The authenticated parent and member, not the supplied hash, select the payout.
-	_, correct, err := f.n.round().CandidateHeaders(open, 1)
+	_, correct, err := f.n.round().CandidateHeaders(open, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, change := range []func(*types.Header){
-		func(h *types.Header) { h.Coinbase = common.Address(f.n.native.Members[2].Beneficiary) },
+		func(h *types.Header) { h.Coinbase = common.Address(f.n.native.Members[1].Beneficiary) },
 		func(h *types.Header) { h.MixDigest[31] = 1 },
 	} {
 		bad := types.CopyHeader(correct)
 		change(bad)
 		frozen := f.n.frozenExecution()
-		if _, err := f.n.round().BeginNormal(&frozen, bad, open.Height, 1, 1); err == nil {
+		if _, err := f.n.round().BeginNormal(&frozen, bad, open.Height, 0, 1); err == nil {
 			t.Fatalf("accepted wrong header %s", bad.Hash())
 		}
 	}
@@ -189,9 +190,9 @@ func checkNormalEnvironment(t *testing.T, f *requestHistory) {
 	if _, _, err := f.n.round().CandidateHeaders(wrong, 1); err == nil {
 		t.Fatal("accepted wrong parent root")
 	}
-	a := common.Address(f.n.native.Members[1].Beneficiary)
-	b := common.Address(f.n.native.Members[2].Beneficiary)
-	pool, err := txpool.New(f.replica.InstalledView, 1)
+	a := common.Address(f.n.native.Members[0].Beneficiary)
+	b := common.Address(f.n.native.Members[1].Beneficiary)
+	pool, err := txpool.New(f.replica.InstalledView, new(uint64(0)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,14 +216,14 @@ func checkNormalEnvironment(t *testing.T, f *requestHistory) {
 		t.Fatal("winner differs from pre-execution")
 	}
 	f.nonce[3]++
-	f.normal(f.tx(3, f.n.frozen.Hub, 0, "configurePayout", uint64(1), b))
+	f.normal(f.tx(3, f.n.frozen.Hub, 0, "configurePayout", uint64(0), b))
 	prior := f.replica.CurrentHeader()
 	estimateFor(b)
 	shared, err := f.n.open(f.clock.Now(), protocol.FirstAttempt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.n.auction().SignBid(ctx, &f.clock, f.other, &protocol.AuctionRecord{Open: shared}, 1, protocol.Input{BidGwei: 1}); err == nil || err.Error() != "wrong sequencer signer" {
+	if err := f.n.auction().SignBid(ctx, &f.clock, f.other, &protocol.AuctionRecord{Open: shared}, 0, protocol.Input{BidGwei: 1}); err == nil || err.Error() != "wrong sequencer signer" {
 		t.Fatalf("shared payout authorized wrong signer: %v", err)
 	}
 	f.normal()
@@ -275,7 +276,7 @@ func TestQueuedPayout(t *testing.T) {
 	t.Parallel()
 	f := newRequestNodes(t, testgenesis.Approved(t))
 	hub := f.n.frozen.Hub
-	a := common.Address(f.n.native.Members[1].Beneficiary)
+	a := common.Address(f.n.native.Members[0].Beneficiary)
 	// The payout contract writes slot zero if the protocol invokes its code.
 	b := crypto.CreateAddress(fixtureAddress(f.other), 0)
 	f.normal(f.resourceTx(0, 500000, nil, common.FromHex("6460015f55005f526005601bf3")))
@@ -283,16 +284,17 @@ func TestQueuedPayout(t *testing.T) {
 	if !bytes.Equal(f.el().GetCode(b), common.FromHex("60015f5500")) {
 		t.Fatal("missing payout contract")
 	}
-	var txs [][]byte
+	admin, _ := crypto.ToECDSA(common.LeftPadBytes([]byte{4}, 32))
+	txs := [][]byte{f.tx(3, crypto.PubkeyToAddress(admin.PublicKey), 40_000_000, "")}
 	for range protocol.MaxRequestPrefix {
-		txs = append(txs, f.tx(3, hub, 0, "request", protocol.ClaimBid, uint64(0), b, uint64(1)))
+		txs = append(txs, f.tx(4, hub, 0, "setParameters", uint64(2), [5]uint64{1000, 200, 100, 10000, 2000}))
 	}
-	f.normal(append(txs, f.tx(3, hub, 0, "configurePayout", uint64(1), b))...)
-	if f.replica.CurrentHeader().Coinbase != a || f.replica.native.ConsumedSequence != protocol.MaxRequestPrefix || common.Address(f.replica.native.Members[1].Beneficiary) != a {
+	f.normal(append(txs, f.tx(3, hub, 0, "configurePayout", uint64(0), b))...)
+	if f.replica.CurrentHeader().Coinbase != a || f.replica.native.ConsumedSequence != protocol.MaxRequestPrefix || common.Address(f.replica.native.Members[0].Beneficiary) != a {
 		t.Fatal("queued payout took effect before consumption")
 	}
 	f.normal()
-	if f.replica.CurrentHeader().Coinbase != a || common.Address(f.replica.native.Members[1].Beneficiary) != b {
+	if f.replica.CurrentHeader().Coinbase != a || common.Address(f.replica.native.Members[0].Beneficiary) != b {
 		t.Fatal("payout must take effect after the consuming block")
 	}
 	dir := t.TempDir()

@@ -2,13 +2,17 @@ package consensus
 
 import (
 	"context"
+	"errors"
+	"iter"
 	"log/slog"
-	"sort"
 	"sync"
+
+	"github.com/holiman/uint256"
 
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
+	"github.com/metisl2/metis/state"
 )
 
 // Keep the exact signed packet identity for receipt deduplication.
@@ -32,17 +36,21 @@ func (n *Auction) collectBids(ctx context.Context, clock Clock, s *rolesigner.Si
 	for _, entry := range entries {
 		seen[receiptKey(entry)] = struct{}{}
 	}
+	id, err := o.AuctionID()
+	if err != nil {
+		return nil, err
+	}
 	exhausted := make(map[uint64]bool)
 	for _, offer := range offers {
 		if clock.Now() > o.BidDeadline {
 			break
 		}
-		entry, ok, err := n.collectProposal(ctx, clock, s, offer, r, exhausted)
+		entry, ok, err := n.collectProposal(ctx, clock, offer, r, exhausted)
 		if err != nil {
 			return nil, err
 		}
 		at := clock.Now()
-		if !ok || at < o.OpenTime || at > o.BidDeadline {
+		if !ok || entry.Bid.AuctionID != id || at < o.OpenTime || at > o.BidDeadline {
 			continue
 		}
 		if _, known := services[receiptKey(entry)]; !known {
@@ -52,8 +60,12 @@ func (n *Auction) collectBids(ctx context.Context, clock Clock, s *rolesigner.Si
 			continue
 		}
 		seen[receiptKey(entry)] = struct{}{}
-		if err := s.StoreBidReceipt(o.Height, o.Attempt, uint64(len(entries)), at, entry); err != nil {
-			return nil, err
+		if err := s.RecordBid(o, uint64(len(entries)), at, entry, ""); err != nil {
+			if errors.Is(err, rolesigner.ErrProposalLimit) {
+				exhausted[offer.Index] = true
+				continue
+			}
+			return nil, errors.Join(err, s.CloseAttempt(o.Height, o.Attempt))
 		}
 		entries = append(entries, entry)
 	}
@@ -61,17 +73,9 @@ func (n *Auction) collectBids(ctx context.Context, clock Clock, s *rolesigner.Si
 }
 
 // A bidder's source or execution failure leaves other members eligible.
-func (n *Auction) collectProposal(ctx context.Context, clock Clock, s *rolesigner.Signer, offer Offer, r *protocol.AuctionRecord, exhausted map[uint64]bool) (protocol.SignedBid, bool, error) {
-	if _, known := n.Native.Members[offer.Index]; !known || exhausted[offer.Index] {
-		return protocol.SignedBid{}, false, nil
-	}
-	allowed, err := s.ReserveProposal(r.Open, offer.Index)
-	if err != nil {
-		return protocol.SignedBid{}, false, err
-	}
-	if !allowed {
-		exhausted[offer.Index] = true
-		return protocol.SignedBid{}, false, nil
+func (n *Auction) collectProposal(ctx context.Context, clock Clock, offer Offer, r *protocol.AuctionRecord, exhausted map[uint64]bool) (protocol.SignedBid, bool, error) {
+	if _, err := n.Native.SequencerBeneficiary(offer.Index, r.Open.OpenTime); err != nil || exhausted[offer.Index] {
+		return protocol.SignedBid{}, false, ctx.Err()
 	}
 	entry, ok, err := n.proposal(ctx, clock, offer, r)
 	if err != nil {
@@ -96,22 +100,78 @@ func (n *Auction) proposal(ctx context.Context, clock Clock, offer Offer, r *pro
 	}
 	return trial.Winner, true, nil
 }
-func freezeBids(o protocol.Open, entries []protocol.SignedBid, validate func(protocol.SignedBid) bool) []protocol.SignedBid {
+
+// The validated price and span are at most 64 bits each. The boost is at
+// most 2000 bps, so even the largest product fits in 142 bits.
+func weightedScore(parent *state.BidState, b protocol.Bid) uint256.Int {
+	var base, extra uint256.Int
+	base.SetUint64(parent.MaxBondGwei - parent.MinBond)
+	base.Mul(&base, uint256.NewInt(basisPoints))
+	extra.SetUint64(min(parent.Members[b.SequencerIndex].ActiveGwei, parent.MaxBondGwei) - parent.MinBond)
+	extra.Mul(&extra, uint256.NewInt(parent.MaxBondBoostBPS))
+	base.Add(&base, &extra)
+	base.Mul(&base, uint256.NewInt(b.Amount))
+	return base
+}
+
+type frozenBids struct {
+	winner                               protocol.SignedBid
+	found                                bool
+	comparisons, scoreCount, amountCount int
+}
+
+// Every member gets its first check before anyone gets a second. Preserve
+// local receipt order within each member, including when resuming a journal.
+func bidChecks(entries []protocol.SignedBid) iter.Seq[int] {
+	return func(yield func(int) bool) {
+		queues := make(map[uint64][]int)
+		var pending []uint64
+		for i, e := range entries {
+			member := e.Bid.SequencerIndex
+			if queues[member] == nil {
+				pending = append(pending, member)
+			}
+			queues[member] = append(queues[member], i)
+		}
+		for len(pending) > 0 {
+			next := pending[:0]
+			for _, member := range pending {
+				q := queues[member]
+				if !yield(q[0]) {
+					return
+				}
+				if len(q) > 1 {
+					queues[member] = q[1:]
+					next = append(next, member)
+				}
+			}
+			pending = next
+		}
+	}
+}
+
+const maxBidVerificationWorkers = 8
+
+func freezeBids(ctx context.Context, o protocol.Open, parent *state.BidState, entries []protocol.SignedBid, validate func(protocol.SignedBid) bool) frozenBids {
+	_, verified := telemetry.Start(ctx, "auction", "bid_verify")
 	valid := make([]bool, len(entries))
 	jobs := make(chan int)
 	var workers sync.WaitGroup
-	for range min(2, len(entries)) {
+	count := min(maxBidVerificationWorkers, len(entries))
+	for range count {
 		workers.Go(func() {
 			for i := range jobs {
 				valid[i] = validate(entries[i])
 			}
 		})
 	}
-	for i := range entries {
+	for i := range bidChecks(entries) {
 		jobs <- i
 	}
 	close(jobs)
 	workers.Wait()
+	verified("ok")
+	_, frozen := telemetry.Start(ctx, "auction", "freeze")
 	highest := make(map[uint64]protocol.SignedBid)
 	for i, entry := range entries {
 		if !valid[i] {
@@ -122,10 +182,44 @@ func freezeBids(o protocol.Open, entries []protocol.SignedBid, validate func(pro
 			highest[entry.Bid.SequencerIndex] = entry
 		}
 	}
-	ordered := make([]protocol.SignedBid, 0, len(highest))
-	for _, entry := range highest {
-		ordered = append(ordered, entry)
+	var result frozenBids
+	var best uint256.Int
+	for i, entry := range highest {
+		score := weightedScore(parent, entry.Bid)
+		if result.found {
+			result.comparisons++
+		}
+		cmp := score.Cmp(&best)
+		if !result.found || cmp > 0 {
+			result.winner, result.found, best = entry, true, score
+			result.scoreCount, result.amountCount = 1, 1
+			continue
+		}
+		if cmp < 0 {
+			continue
+		}
+		result.scoreCount++
+		prior := result.winner.Bid
+		if entry.Bid.Amount > prior.Amount {
+			result.winner = entry
+			result.amountCount = 1
+			continue
+		}
+		if entry.Bid.Amount == prior.Amount {
+			result.amountCount++
+			j := prior.SequencerIndex
+			if winsTie(i, j, tieScore(o.Parent.BlockID, o.Height, i), tieScore(o.Parent.BlockID, o.Height, j)) {
+				result.winner = entry
+			}
+		}
 	}
-	sort.Slice(ordered, func(i, j int) bool { return Better(o, ordered[i], ordered[j]) })
-	return ordered
+	frozen("ok")
+	if metrics := telemetry.From(ctx); metrics != nil {
+		metrics.BidWork.WithLabelValues("admitted").Set(float64(len(entries)))
+		metrics.BidWork.WithLabelValues("workers").Set(float64(count))
+		metrics.BidWork.WithLabelValues("frozen").Set(float64(len(highest)))
+		metrics.BidWork.WithLabelValues("comparisons").Set(float64(result.comparisons))
+		telemetry.Log(ctx, slog.LevelInfo, "bid set frozen", "height", o.Height, "attempt", o.Attempt, "admitted", len(entries), "workers", count, "frozen", len(highest), "comparisons", result.comparisons)
+	}
+	return result
 }

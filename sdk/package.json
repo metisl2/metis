@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./native": "./native.ts",
     "./wallet": "./wallet.ts",
     "./refund": "./refund.ts",
     "./bridge": "./bridge.ts",

@@ -80,6 +80,7 @@ func (n *View) ExecutionRequests(block common.Hash) ([][]byte, error) {
 func (n *View) currentNative() state.BidState {
 	native := *n.native
 	native.Members = maps.Clone(native.Members)
+	native.Registered = append([]uint64{}, native.Registered...)
 	return native
 }
 
@@ -96,7 +97,7 @@ func (n *View) NativeStateAt(height uint64) (protocol.Head, state.BidState, erro
 	return head, native, err
 }
 
-// Historical request and reward leaves can lie outside the compact config snapshot.
+// Historical request and retired member leaves can lie outside the compact config snapshot.
 func (n *View) LedgerStateAt(ctx context.Context, height uint64) (protocol.Head, state.BidState, error) {
 	if height == n.head.H {
 		return n.head, n.currentNative(), nil

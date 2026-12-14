@@ -4,8 +4,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/holiman/uint256"
-
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -15,6 +13,16 @@ func TestSnapshotPaymentConsistency(t *testing.T) {
 		edit         func(*BidState) error
 	}{
 		{"valid", "", func(*BidState) error { return nil }},
+		{"unallocated target rejected", "", func(s *BidState) error {
+			s.ConsumedSequence++
+			r := RequestRecord{Sequence: 4, Entity: 999, Kind: protocol.TopUp, Status: Rejected}
+			return storeItem(&s.Tree, RequestRecordNamespace, 4, &r)
+		}},
+		{"invalid paid kind", "invalid snapshot payment request kind", func(s *BidState) error {
+			s.ConsumedSequence++
+			r := RequestRecord{Sequence: 4, Entity: 1, Kind: protocol.FundRewards, Status: Paid}
+			return storeItem(&s.Tree, RequestRecordNamespace, 4, &r)
+		}},
 		{"duplicate FIFO reference", "FIFO request", func(s *BidState) error {
 			s.Ledger.Meta.Tail++
 			seq := uint64(1)
@@ -70,12 +78,8 @@ func TestSnapshotPaymentConsistency(t *testing.T) {
 				export := s.Tree.LedgerLeaves()
 				export[0].Data[0] ^= 1
 			}
-			// Restore into a tree with a historical claim absent from the snapshot.
 			s.Tree = *New(protocol.NetworkInstanceID{})
-			historical := RewardKey{Kind: ValidatorBidClaimable, Beneficiary: Address{1}}
-			if err := s.Tree.Put(historical, Reward{Total: *uint256.NewInt(7)}); err != nil {
-				t.Fatal(err)
-			}
+			must(t, storeItem(&s.Tree, PaymentItemNamespace, 9, new(uint64(7))))
 			before := s.Tree.Root()
 			err := s.RestoreLedger(rows, root)
 			if err != nil && s.Tree.Root() != before {

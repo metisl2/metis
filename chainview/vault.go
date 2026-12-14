@@ -15,6 +15,7 @@ import (
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/protocol/bridge"
+	nativeState "github.com/metisl2/metis/state"
 	"github.com/metisl2/metis/storage"
 )
 
@@ -88,7 +89,19 @@ func (n *View) VaultFlows(h *types.Header) (*execution.VaultFlows, error) {
 	if h.RequestsHash == nil || types.CalcRequestsHash(requests) != *h.RequestsHash {
 		return nil, errors.New("vault index execution requests differ from the authenticated header")
 	}
-	return ComputeVaultFlows(n.image, before, after, block, receipts, daPrice, native.Custody.PendingPenaltyGwei, requests)
+	record, err := n.InstalledReplay(*h.SlotNumber)
+	if err != nil {
+		return nil, err
+	}
+	bid := record.Winner.Bid
+	if record.Header.Kind != uint8(protocol.Normal) || record.Header.ExecutionHash != h.Hash() || bid.ExecutionHash != h.Hash() || common.Address(native.Members[bid.SequencerIndex].Beneficiary) != h.Coinbase {
+		return nil, errors.New("vault history differs from installed NORMAL")
+	}
+	rewards := nativeState.Rewards{Coinbase: h.Coinbase, ValidatorBeneficiary: common.Address(native.Validator), BidGwei: bid.Amount}
+	if native.Custody.RewardPoolGwei >= native.FixedReward {
+		rewards.PaidFixedRewardGwei = native.FixedReward
+	}
+	return ComputeVaultFlows(n.image, before, after, block, receipts, daPrice, native.Custody.PendingPenaltyGwei, rewards, requests)
 }
 
 func (n *View) genesisFlows(h *types.Header) (*execution.VaultFlows, error) {
@@ -106,7 +119,7 @@ func (n *View) genesisFlows(h *types.Header) (*execution.VaultFlows, error) {
 }
 
 // ComputeVaultFlows reconciles the block's receipts and withdrawals against both state roots.
-func ComputeVaultFlows(image *genesis.Image, before, after *state.StateDB, b *types.Block, receipts types.Receipts, price, penalty uint64, requests [][]byte) (*execution.VaultFlows, error) {
+func ComputeVaultFlows(image *genesis.Image, before, after *state.StateDB, b *types.Block, receipts types.Receipts, price, penalty uint64, rewards nativeState.Rewards, requests [][]byte) (*execution.VaultFlows, error) {
 	h := b.Header()
 	var flows execution.VaultFlows
 	treasury, vault := genesis.FeeVaultAddresses()
@@ -119,6 +132,14 @@ func ComputeVaultFlows(image *genesis.Image, before, after *state.StateDB, b *ty
 	}
 	if err := classifyKeyRevealTips(byAddress[h.Coinbase], after, requests); err != nil {
 		return nil, err
+	}
+	for _, credit := range []struct {
+		addr   common.Address
+		amount uint64
+	}{{rewards.Coinbase, rewards.PaidFixedRewardGwei}, {rewards.ValidatorBeneficiary, rewards.BidGwei}} {
+		if f := byAddress[credit.addr]; f != nil {
+			f.RolePayments.Add(&f.RolePayments, new(big.Int).Mul(new(big.Int).SetUint64(credit.amount), gwei))
+		}
 	}
 	for _, w := range b.Withdrawals() {
 		if f := byAddress[w.Address]; f != nil {

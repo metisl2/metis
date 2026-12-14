@@ -71,7 +71,7 @@ func TestRecoveredSettlementRPC(t *testing.T) {
 	if err := n.PublishSettlement(labels); err != nil {
 		t.Fatal(err)
 	}
-	p, err := txpool.New(n.InstalledView, 0)
+	p, err := txpool.New(n.InstalledView, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +167,7 @@ func TestSettlementExecutionTags(t *testing.T) {
 		heads = append(heads, &h)
 	}
 	heads = append(heads, &protocol.Head{H: 5})
-	pool, err := txpool.New(node.InstalledView, 0)
+	pool, err := txpool.New(node.InstalledView, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

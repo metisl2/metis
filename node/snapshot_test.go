@@ -41,17 +41,17 @@ func TestNativeRoleKeyViews(t *testing.T) {
 	base := &installedBase{Head: protocol.Head{H: 1}, Native: installed}
 	v := &History{installedBackend: &installedBackend{image: img}}
 	round := consensus.Round{Image: img, Native: &installed}
-	check := func(t *testing.T, keys map[uint64]protocol.KeyRecord) {
+	check := func(t *testing.T, keys map[protocol.RouteIdentity]protocol.KeyRecord) {
 		t.Helper()
-		for index, key := range map[uint64]protocol.KeyRecord{0: installed.ValidatorKey, 1: installed.Members[1].Key} {
+		for index, key := range map[protocol.RouteIdentity]protocol.KeyRecord{protocol.ValidatorRoute(): installed.ValidatorKey, protocol.SequencerRoute(0): installed.Members[0].Key} {
 			if keys[index] != key {
-				t.Fatalf("role %d key differs from the installed state", index)
+				t.Fatalf("role %v key differs from the installed state", index)
 			}
 			changed := keys[index]
 			changed.KeyID[0] ^= 1
 			keys[index] = changed
 			if keys[index] == key {
-				t.Fatalf("role %d test key did not change", index)
+				t.Fatalf("role %v test key did not change", index)
 			}
 		}
 	}
@@ -61,12 +61,17 @@ func TestNativeRoleKeyViews(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		check(t, map[uint64]protocol.KeyRecord{0: native.ValidatorKey, 1: native.Members[1].Key})
+		check(t, map[protocol.RouteIdentity]protocol.KeyRecord{protocol.ValidatorRoute(): native.ValidatorKey, protocol.SequencerRoute(0): native.Members[0].Key})
 	}
 	checkNative(protocol.Head{})
 	v.base = base
 	checkNative(base.Head)
-	check(t, round.RouteAuthority(false).Operators)
+	authority := round.RouteAuthority(false)
+	check(t, map[protocol.RouteIdentity]protocol.KeyRecord{protocol.ValidatorRoute(): authority.Validator, protocol.SequencerRoute(0): authority.Sequencers[0]})
+	delete(authority.Sequencers, 0)
+	if round.RouteAuthority(false).Sequencers[0] != installed.Members[0].Key {
+		t.Fatal("route mutation changed parent binding")
+	}
 }
 
 func TestSnapshotPublicKeyOpenings(t *testing.T) {
@@ -283,7 +288,7 @@ func TestFinalizedSnapshot(t *testing.T) {
 		if err != nil || v.Safe != nil || v.FinalizedID != base.Trust.AcceptedID || v.Finalized == nil || *v.Finalized != base.Head || *v.ExecutionAnchor(false) != base.Head {
 			t.Fatalf("incorrect snapshot finality %+v %v", v, err)
 		}
-		pool, err := txpool.New(n.InstalledView, 0)
+		pool, err := txpool.New(n.InstalledView, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
