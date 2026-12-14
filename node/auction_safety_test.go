@@ -602,7 +602,7 @@ func TestIncompleteBidJournalRecovery(t *testing.T) {
 				t.Fatal(readErr)
 			}
 			if mode == "orphan signature" {
-				if !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || attempt != 1 || len(raw) != 0 || n.Head() != o.Parent {
+				if !errors.Is(err, consensus.ErrSelectionRecovery) || !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || attempt != 1 || len(raw) != 0 || n.Head() != o.Parent {
 					t.Fatal("orphaned signature", attempt, err)
 				}
 				return

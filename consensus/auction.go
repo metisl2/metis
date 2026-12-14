@@ -183,14 +183,14 @@ func (n *Auction) run(ctx context.Context, clock Clock, validator *rolesigner.Si
 	o := r.Open
 	var frozen frozenBids
 	if body, materials, err := validator.Intent(o.Height, protocol.SelectionSigning); err != nil {
-		return 0, errors.Join(rolesigner.ErrSelectionUnresolved, err)
+		return 0, errors.Join(ErrSelectionRecovery, err)
 	} else if body != nil {
 		selected, err := protocol.DecodeRecord(materials)
 		if err != nil {
-			return 0, errors.Join(rolesigner.ErrSelectionUnresolved, err)
+			return 0, errors.Join(ErrSelectionRecovery, err)
 		}
 		if selected.Open != r.Open {
-			return 0, errors.Join(rolesigner.ErrSelectionUnresolved, errors.New("stored selection differs from signed open"))
+			return 0, errors.Join(ErrSelectionRecovery, errors.New("stored selection differs from signed open"))
 		}
 		r.Record = *selected
 	} else {
@@ -354,6 +354,9 @@ func (n *Auction) signSelection(ctx context.Context, clock Clock, s *rolesigner.
 	sig, err = s.SignSelection(ctx, &r.Open, &sel, materials, clock)
 	return
 }
+
+// ErrSelectionRecovery prevents a fresh decision when the original duty cannot be reconstructed.
+var ErrSelectionRecovery = errors.New("cannot recover stored selection")
 
 var ErrSafetyHalt = errors.New("safety halt: conflicting authenticated history")
 

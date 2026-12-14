@@ -236,7 +236,7 @@ func (s *Signer) persistResponse(policy protocol.SignaturePolicy, digest protoco
 }
 
 // ErrSelectionUnresolved means a prior intent may have produced a signature.
-var ErrSelectionUnresolved = errors.New("unresolved selection signing responsibility")
+var ErrSelectionUnresolved = errors.New(protocol.SelectionSigning.String() + " signing deadline passed")
 
 // ErrSigningResponseUnknown leaves the sealed duty and its pending request intact.
 var ErrSigningResponseUnknown = errors.New("remote signing response unresolved; operator signing stopped")
@@ -365,7 +365,7 @@ func (s *Signer) expireIntent(ctx context.Context, h uint64, p protocol.SigningP
 		return s.advanceAttempt(h, attempt, true)
 	}
 	if p == protocol.SelectionSigning {
-		return fmt.Errorf("%w: signing deadline passed", ErrSelectionUnresolved)
+		return ErrSelectionUnresolved
 	}
 	return fmt.Errorf("%s signing deadline passed", p.String())
 }
