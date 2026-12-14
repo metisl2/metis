@@ -98,7 +98,7 @@ func TestCandidateTransactions(t *testing.T) {
 			t.Fatal(err)
 		}
 		if candidate.Receipts[0].Status != types.ReceiptStatusSuccessful || candidate.State.GetBalance(created).Uint64() != 17 ||
-			candidate.State.GetNonce(created) != 0 || len(candidate.State.GetCode(created)) != 0 || candidate.VerifiedEVMNativeBurnWei.Sign() != 0 {
+			candidate.State.GetNonce(created) != 0 || len(candidate.State.GetCode(created)) != 0 {
 			t.Fatal("EIP-8246 retained balance or deletion mismatch")
 		}
 	})
@@ -107,7 +107,7 @@ func TestCandidateTransactions(t *testing.T) {
 		// Return ADDRESS SELFDESTRUCT as runtime, then invoke it in a later transaction.
 		deploy := sign(0, nil, common.FromHex("0x6130ff5f526002601ef3"), 19)
 		existing, err := run(types.Transactions{deploy, sign(1, &factory, nil, 0)})
-		if err != nil || existing.Receipts[1].Status != types.ReceiptStatusSuccessful || existing.State.GetBalance(factory).Uint64() != 19 || !bytes.Equal(existing.State.GetCode(factory), common.FromHex("0x30ff")) || existing.VerifiedEVMNativeBurnWei.Sign() != 0 {
+		if err != nil || existing.Receipts[1].Status != types.ReceiptStatusSuccessful || existing.State.GetBalance(factory).Uint64() != 19 || !bytes.Equal(existing.State.GetCode(factory), common.FromHex("0x30ff")) {
 			t.Fatal("pre-existing balance or code changed", err)
 		}
 
@@ -123,7 +123,7 @@ func TestCandidateTransactions(t *testing.T) {
 				status, want = types.ReceiptStatusFailed, 0
 			}
 			result, err := run(types.Transactions{sign(0, nil, code, 26)})
-			if err != nil || result.Receipts[0].Status != status || result.State.GetBalance(child).Uint64() != want || result.State.GetNonce(child) != 0 || result.VerifiedEVMNativeBurnWei.Sign() != 0 {
+			if err != nil || result.Receipts[0].Status != status || result.State.GetBalance(child).Uint64() != want || result.State.GetNonce(child) != 0 {
 				t.Fatal("post-destruction payment or reverted balance", revert, err)
 			}
 		}

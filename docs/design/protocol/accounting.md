@@ -10,7 +10,7 @@
 
 The CL tree owns whole Gwei of active Bond, bidding principal, unpaid principal, the reward pool and pending Treasury penalties. All EL accounts, including DepositEscrow and the bridge reserve, hold actual native wei. Locked deposits are EL funds until acceptance and debit. OperationsVault owns ordinary DA, KeyReveal DA and M→E fees. L1 ETH reserves, L2ETH and FeeLedger rights have separate accounting.
 
-For each NORMAL, let D be principal and pool funding accepted and actually debited from Escrow, P the entire parent penalty, W the paid parent FIFO prefix, R the fixed payout and B the winning SignedBid amount. Q denotes newly reserved principal. All terms except X are in Gwei. Convert to wide integers before summing or multiplying.
+For each NORMAL, let D be principal and pool funding accepted and actually debited from Escrow, P the entire parent penalty, W the paid parent FIFO prefix, R the fixed payout and B the winning SignedBid amount. Q denotes newly reserved principal. D, P, W, R, B, Q and the CL balances are in Gwei. EL and total supply changes are in wei. Convert to wide integers before summing or multiplying.
 
 ```text
 Bond'            = Bond + D_bond - Q_bond
@@ -19,13 +19,13 @@ UnpaidPrincipal' = UnpaidPrincipal + Q_bond + Q_bid - W
 RewardPool'      = RewardPool + D_pool - R
 PendingPenalty'  = 0
 ΔCL              = D - P - W - R - B
-ΔEL_wei          = (P + W + R + B - D) × 10^9 - X
-ΔSupply_wei      = ΔEL_wei + ΔCL × 10^9 = -X
+ΔEL_wei          = (P + W + R + B - D) × 10^9
+ΔSupply_wei      = ΔEL_wei + ΔCL × 10^9 = 0
 ```
 
 Compare the aggregate principal changes with the actual changes to each touched member. At Genesis and snapshot import reconcile all permanent members. Sum EL closing minus opening balances once per changed address. Transfers within EL, priority fees, direct refunds and Tips cancel in that total. Check each payment source and destination separately even if recipients coincide.
 
-X is the verified native value destroyed by execution. The selected Amsterdam rules retain accounts with nonzero balances at deletion, including a newly created contract that self-destructs to itself. For this profile X is zero. Transfers to the zero address and BaseFee paid to Treasury retain their value. A mismatch, incomplete execution evidence or arithmetic failure invalidates the entire candidate.
+Under Amsterdam (EIP-8246), SELFDESTRUCT preserves any remaining balance at transaction finalization, including when a newly created contract self-destructs to its own address. Transfers to the zero address and BaseFee paid to Treasury retain their value. A mismatch, incomplete execution evidence or arithmetic failure invalidates the entire candidate.
 
 ### 4.2 Bond, bidding and registration
 

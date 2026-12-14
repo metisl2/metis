@@ -122,20 +122,19 @@ type NormalContext struct {
 }
 
 type Candidate struct {
-	Rewards                  native.Rewards
-	VerifiedEVMNativeBurnWei big.Int
-	ExecutionGas, StateGas   uint64
-	traceSystemCall          func(SystemCall)
-	KeyRevealWitnesses       []protocol.KeyRevealSidecar
-	OriginStorageRoot        common.Hash
-	ExecutionRequests        [][]byte
-	Outbox                   protocol.OutboxCheckpoint
-	Block                    *types.Block
-	Witness                  *stateless.Witness
-	State                    *state.StateDB
-	Header                   *types.Header
-	Receipts                 types.Receipts
-	Accesses                 *bal.ConstructionBlockAccessList
+	Rewards                native.Rewards
+	ExecutionGas, StateGas uint64
+	traceSystemCall        func(SystemCall)
+	KeyRevealWitnesses     []protocol.KeyRevealSidecar
+	OriginStorageRoot      common.Hash
+	ExecutionRequests      [][]byte
+	Outbox                 protocol.OutboxCheckpoint
+	Block                  *types.Block
+	Witness                *stateless.Witness
+	State                  *state.StateDB
+	Header                 *types.Header
+	Receipts               types.Receipts
+	Accesses               *bal.ConstructionBlockAccessList
 }
 
 // ExecuteNormal executes the EL side of a NORMAL candidate and its ordered system operations.
@@ -241,7 +240,6 @@ func (candidate *Candidate) executeBlockBody(evm *vm.EVM, txs types.Transactions
 	for _, w := range withdrawals {
 		expectedDelta.Add(expectedDelta, new(big.Int).Mul(new(big.Int).SetUint64(w.Amount), big.NewInt(params.GWei)))
 	}
-	expectedDelta.Sub(expectedDelta, &candidate.VerifiedEVMNativeBurnWei)
 	if err := candidate.endBlock(evm, frozen, post, expectedDelta, candidate.systemCall); err != nil {
 		return nil, nil, err
 	}
@@ -356,7 +354,7 @@ func (candidate *Candidate) systemCall(evm *vm.EVM, addr common.Address, data []
 func (candidate *Candidate) checkSupply(parentState *state.StateDB, expected *big.Int) error {
 	// The canonical Amsterdam BAL groups all changes per address. Compare each
 	// terminal balance once against the parent, including deleted accounts.
-	// Expected issuance is penalty + principal + rewards - deposits - burn.
+	// Expected EL balance change is penalties + principal payments + rewards - deposits.
 	delta := new(big.Int)
 	for _, account := range *candidate.Block.AccessList() {
 		if len(account.BalanceChanges) == 0 {
