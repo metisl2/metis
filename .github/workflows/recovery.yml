@@ -2,7 +2,7 @@ name: Recovery Regression
 
 on:
   schedule:
-    - cron: '17 20 * * *'
+    - cron: "17 20 * * *"
   workflow_dispatch:
 
 permissions:
@@ -25,7 +25,8 @@ jobs:
       - uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3
         with:
           cache: true
-          install: false
+          require-lockfile: true
+          save-cache: false
       - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1
         with:
           version: stable
@@ -34,5 +35,15 @@ jobs:
           git cat-file -e HEAD:contracts/soldeer.lock
           make bootstrap-contracts
           git diff --exit-code HEAD -- contracts/soldeer.lock
-      - run: make bootstrap-rust bootstrap-js
+      - run: rustup update stable --no-self-update
+      - name: Restore Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: metis-rust-v1
+          cache-targets: "true"
+          cache-bin: "false"
+          cache-workspace-crates: "false"
+          cache-on-failure: "false"
+          save-if: "false"
+      - run: cargo fetch --locked
       - run: make -k recovery-check
