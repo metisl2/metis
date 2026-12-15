@@ -28,6 +28,11 @@ func requireStreamReset(t *testing.T, client, server *Host, m method, body []byt
 	t.Helper()
 	stream, err := client.NewStream(t.Context(), server.ID(), server.IDFor(m))
 	if err != nil {
+		// Unverified History streams are rejected before reading a frame.
+		// QUIC can deliver that reset before NewStream finishes negotiation.
+		if reset, ok := errors.AsType[*network.StreamError](err); m == History && ok && reset.Remote {
+			return
+		}
 		t.Fatal(err)
 	}
 	defer func() { _ = stream.Close() }()
