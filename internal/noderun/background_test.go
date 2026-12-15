@@ -84,18 +84,19 @@ func TestLoadedGateway(t *testing.T) {
 		clients = append(clients, client)
 		fixture[client.ID()] = true
 	}
-	arrived := make(chan struct{}, 4)
-	hold, release := context.WithCancel(ctx)
-	defer release()
+	barrier := make(chan chan struct{})
 	pause := func(serve func(peer.ID, []byte) ([]byte, error)) func(peer.ID, []byte) ([]byte, error) {
 		return func(id peer.ID, raw []byte) ([]byte, error) {
 			data, err := serve(id, raw)
 			if err == nil && fixture[id] {
 				select {
-				case arrived <- struct{}{}:
-				case <-hold.Done():
+				case release := <-barrier:
+					select {
+					case <-release:
+					case <-ctx.Done():
+					}
+				case <-ctx.Done():
 				}
-				<-hold.Done()
 			}
 			return data, err
 		}
@@ -165,67 +166,99 @@ func TestLoadedGateway(t *testing.T) {
 		}
 		return s.history.Chunk(id, raw)
 	})
-	// Start in the final bidding second of an abstained H3 attempt. Holding
-	// streams from its Open can exhaust their deadlines before the next
-	// attempt installs H3, even when its Bid and Reveal arrive on time.
+	const streamCount = 4
+	calls := make(chan error, streamCount)
+	// Discovery can briefly occupy a stream. Retry only metered rejections.
+	admit := func(release chan struct{}, call func() error) bool {
+		for {
+			rejected := s.host.BackgroundUsage().Rejected
+			go func() { calls <- call() }()
+			select {
+			case barrier <- release:
+				return true
+			case err := <-calls:
+				if err == nil || s.host.BackgroundUsage().Rejected == rejected {
+					t.Fatalf("fixture failed before admission: %v", err)
+				}
+			case <-ctx.Done():
+				return false
+			}
+		}
+	}
+	drain := func(release chan struct{}) {
+		close(release)
+		for range streamCount {
+			if err := <-calls; err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	clock := wallClock{}
+	var after p2p.BackgroundUsage
+	var release chan struct{}
+	firstBatch := true
 	for {
+		// Admit traffic in the final bidding second of an abstained H3 attempt.
 		auction, err := s.active.Observed(3)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if auction != nil && clock.Now() <= auction.Open.BidDeadline {
-			if clock.WaitUntil(ctx, auction.Open.BidDeadline) != nil {
+		if auction == nil || clock.Now() > auction.Open.BidDeadline {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(25 * time.Millisecond):
+				continue
+			}
+		}
+		deadline := auction.Open.BidDeadline
+		if clock.WaitUntil(ctx, deadline) != nil {
+			return
+		}
+		release = make(chan struct{})
+		for i, client := range clients {
+			if !admit(release, func() error {
+				_, err := client.FetchHistory(ctx, s.host.ID(), h)
+				return err
+			}) {
 				return
 			}
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(25 * time.Millisecond):
-		}
-	}
-	// Admit each fixture request at its response barrier. Ordinary discovery may
-	// briefly hold capacity while a fixture peer is still acquiring a stream.
-	calls := make(chan error, 4)
-	for _, client := range clients {
-		for _, call := range []func() error{
-			func() error { _, err := client.FetchHistory(ctx, s.host.ID(), h); return err },
-			func() error { _, err := client.Call(ctx, s.host.ID(), p2p.SubmitTransaction, tx); return err },
-		} {
-			for {
-				rejected := s.host.BackgroundUsage().Rejected
-				go func() { calls <- call() }()
-				select {
-				case <-arrived:
-				case err := <-calls:
-					if err == nil || s.host.BackgroundUsage().Rejected == rejected {
-						t.Fatalf("fixture failed before admission: %v", err)
-					}
-					continue
-				case <-ctx.Done():
-					return
-				}
-				break
+			// Hold the first real stream for 1–2 seconds to force a late batch.
+			if firstBatch && i == 0 && clock.WaitUntil(ctx, clock.Now()+2) != nil {
+				return
+			}
+			if !admit(release, func() error {
+				_, err := client.Call(ctx, s.host.ID(), p2p.SubmitTransaction, tx)
+				return err
+			}) {
+				return
 			}
 		}
-	}
-	before := s.host.BackgroundUsage()
-	if before.Streams != before.StreamLimit {
-		t.Fatal("background streams not saturated", before)
-	}
-	if _, err := clients[0].Call(ctx, s.host.ID(), p2p.History, query); err == nil {
-		t.Fatal("excess history request accepted")
-	}
-	after := s.host.BackgroundUsage()
-	if after.Rejected <= before.Rejected {
-		t.Fatal("excess request not metered")
-	}
-	// Only Opens that start after saturation get a complete test window.
-	firstSecond := uint64(time.Now().Unix() + 1)
-	if err = os.WriteFile(filepath.Join(root, "begin-3"), binary.LittleEndian.AppendUint64(nil, firstSecond), 0600); err != nil {
-		t.Fatal(err)
+		before := s.host.BackgroundUsage()
+		if before.Streams != before.StreamLimit {
+			t.Fatal("background streams not saturated", before)
+		}
+		if _, err := clients[0].Call(ctx, s.host.ID(), p2p.History, query); err == nil {
+			t.Fatal("excess history request accepted")
+		}
+		after = s.host.BackgroundUsage()
+		if after.Rejected <= before.Rejected {
+			t.Fatal("excess request not metered")
+		}
+		// A late batch could hold the first stream through an extra auction.
+		// Drain all four calls before allowing a new batch to use the barrier.
+		if clock.Now() > deadline {
+			drain(release)
+			firstBatch = false
+			continue
+		}
+		if firstBatch {
+			t.Fatal("delayed batch admitted to H3")
+		}
+		if err = os.WriteFile(filepath.Join(root, "begin-3"), binary.LittleEndian.AppendUint64(nil, deadline+1), 0600); err != nil {
+			t.Fatal(err)
+		}
+		break
 	}
 	for {
 		s.mu.Lock()
@@ -242,15 +275,10 @@ func TestLoadedGateway(t *testing.T) {
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
-	if s.host.BackgroundUsage().Streams != before.StreamLimit {
+	if s.host.BackgroundUsage().Streams != after.StreamLimit {
 		t.Fatal("background did not remain saturated")
 	}
-	release()
-	for range 4 {
-		if err := <-calls; err != nil {
-			t.Fatal(err)
-		}
-	}
+	drain(release)
 	report, err := json.Marshal(after)
 	if err != nil {
 		t.Fatal(err)
