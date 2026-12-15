@@ -31,7 +31,7 @@ Run `pnpm install --frozen-lockfile` from the repository root to restore depende
 | `make check-docker` | Check release tag naming and build and test the Node, DA, and Executor container images locally with Docker and jq |
 | `make check-blob` | Build contracts and run the Go, Rust, and Solidity Blob checks |
 | `make check-replay` | Build contracts and run the Go and Rust Blob checks, cross-language claim proofs, six archive replays, interval Witness checks, and queue checks |
-| `make -k recovery-check` | Run the scheduled operator rotation, network isolation, and targeted Go race checks |
+| `make -k recovery-check` | Run the operator rotation, network isolation, and targeted Go race checks |
 
 ## GitHub Actions
 
@@ -65,9 +65,9 @@ Rerun failed jobs to reuse an available Solidity artifact. If the artifact has e
 
 Devnet runs `node-recovery.mjs` as part of `make integration-check`. It verifies a standalone Full restart with the same identity, history source failover, the Common Head and pruning boundary after interruption, and independent Go and Rust replay.
 
-The [Recovery Regression workflow](../.github/workflows/recovery.yml) runs daily at 20:17 UTC on the default branch and supports manual runs. It checks on-chain Sequencer key rotation and backup relay recovery, independent network instances sharing a ChainID, and Go signing, installation, history source, and RPC tests with the race detector. Reproduce it by running the Solidity dependency installation above, then `make bootstrap-rust bootstrap-js && make -k recovery-check`. The individual targets are `check-operator-rotation`, `check-network-isolation`, and `test-go-recovery-race`.
+The [Recovery Regression workflow](../.github/workflows/recovery.yml) runs on pull requests and daily at 20:17 UTC on the default branch and supports manual runs. It checks on-chain Sequencer key rotation and backup relay recovery, independent network instances sharing a ChainID, and Go signing, installation, history source, and RPC tests with the race detector. Reproduce it by running the Solidity dependency installation above, then `make bootstrap-rust bootstrap-js && make -k recovery-check`. The individual targets are `check-operator-rotation`, `check-network-isolation`, and `test-go-recovery-race`.
 
-The [Settlement Regression workflow](../.github/workflows/settlement.yml) runs daily at 21:43 UTC on the default branch. To run both scenarios manually, select **Actions → Settlement Regression → Run workflow**. Each scenario starts a separate minimal-preset Ethereum network. The jobs run independently, even if one fails. Pull requests do not start this workflow.
+The [Settlement Regression workflow](../.github/workflows/settlement.yml) runs on pull requests and daily at 21:43 UTC on the default branch. To run both scenarios manually, select **Actions → Settlement Regression → Run workflow**. Each scenario starts a separate minimal-preset Ethereum network. The jobs run independently, even if one fails.
 
 After installing the locked dependencies above, start Docker with Compose v2 or later and install jq and ripgrep. Run these commands from the repository root. Each scenario must finish successfully and report the listed Rust tests as passed.
 
