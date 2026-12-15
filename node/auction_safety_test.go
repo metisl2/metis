@@ -190,13 +190,13 @@ func TestAdmissionBudgetSurvivesSignerRestart(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	if err := record(256, 0); !errors.Is(err, rolesigner.ErrProposalLimit) {
+	if err := record(rolesigner.MaxProposalChecksPerMember, 0); !errors.Is(err, rolesigner.ErrProposalLimit) {
 		t.Fatal("budget reset", err)
 	}
-	if err := record(256, 64); err != nil {
+	if err := record(rolesigner.MaxProposalChecksPerMember, 64); err != nil {
 		t.Fatal("charged another member", err)
 	}
-	if receipts, err := s.BidReceipts(o); err != nil || len(receipts) != 257 {
+	if receipts, err := s.BidReceipts(o); err != nil || len(receipts) != 5 {
 		t.Fatalf("missing receipts after restart: %v %d", err, len(receipts))
 	}
 	if !errors.Is(s.CloseAttempt(o.Height, o.Attempt), rolesigner.ErrAttemptClosed) {

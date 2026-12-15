@@ -654,7 +654,8 @@ func (s *Signer) BidProvider(o protocol.Open, winner protocol.SignedBid) (string
 	return "", nil
 }
 
-const MaxProposalChecksPerMember uint64 = 256
+// MaxProposalChecksPerMember includes the initial bid and all distinct updates in one attempt.
+const MaxProposalChecksPerMember uint64 = 4
 const maxBidReceipts = protocol.MaxSequencers * MaxProposalChecksPerMember
 
 // BidReceiptKey compares the complete original, including an invalid signature.

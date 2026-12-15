@@ -256,6 +256,7 @@ func TestDedicatedRelays(t *testing.T) {
 	t.Run("BidUpdate route, reconnect and response codes", func(t *testing.T) {
 		v, seq := cores[0], cores[1]
 		circuit := AuctionCircuit{Host: v, Gateways: gs, Target: 0, Route: routes[0]}
+		const rejectedPrice = 13
 		var accepted atomic.Int32
 		closeWindow := circuit.ListenBidUpdates(ctx, protocol.Open{Instance: auth.Instance, BidDeadline: routeTime() + 10}, func(provider string, read consensus.BidRead) error {
 			packet, err := read(routeTime)
@@ -265,7 +266,7 @@ func TestDedicatedRelays(t *testing.T) {
 			if provider != string(seq.ID()) {
 				return errors.New("wrong provider")
 			}
-			if packet.Bid.Amount == 257 {
+			if packet.Bid.Amount == rejectedPrice {
 				return rolesigner.ErrProposalLimit
 			}
 			accepted.Add(1)
@@ -290,7 +291,7 @@ func TestDedicatedRelays(t *testing.T) {
 		if err := send(routes[1], 0, 12); err != nil {
 			t.Fatal("disconnected update", err)
 		}
-		if err := send(routes[1], 0, 257); !errors.Is(err, rolesigner.ErrProposalLimit) {
+		if err := send(routes[1], 0, rejectedPrice); !errors.Is(err, rolesigner.ErrProposalLimit) {
 			t.Fatal("missing budget response", err)
 		}
 		if accepted.Load() != 2 {

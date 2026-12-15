@@ -137,7 +137,7 @@ func TestSelectionAndCloseAreExclusive(t *testing.T) {
 	}
 }
 
-// Independent capacity run. The injected receipt clock exercises all 16,384
+// Independent capacity run. The injected receipt clock exercises all 256
 // journal slots even on disks that cannot sync that many batches in two seconds.
 // It does not measure whether a live auction can admit this load.
 func TestBidUpdateCapacity(t *testing.T) {
@@ -171,7 +171,8 @@ func TestBidUpdateCapacity(t *testing.T) {
 		k := testkeys.Key{Private: key}
 		keys[index] = k.PublicKey()
 		p.Members[index] = state.Member{Permission: true, ActiveGwei: 10, Key: keys[index].Record(protocol.NetworkInstanceID(o.Instance)), BidBalanceGwei: 300}
-		for amount := uint64(1); amount <= 257; amount++ {
+		const firstRejectedAmountGwei = 5
+		for amount := uint64(1); amount <= firstRejectedAmountGwei; amount++ {
 			input, err := protocol.MarshalSSZ(&protocol.Input{BidGwei: amount})
 			if err != nil {
 				t.Fatal(err)
@@ -189,7 +190,7 @@ func TestBidUpdateCapacity(t *testing.T) {
 			send := func(peer string) error {
 				return in.receive(peer, func(complete func() uint64) (protocol.SignedBid, error) { complete(); return bid, nil })
 			}
-			if amount == 257 {
+			if amount == firstRejectedAmountGwei {
 				if !errors.Is(send("peer"), rolesigner.ErrProposalLimit) {
 					t.Fatal("member exceeded budget", index)
 				}
@@ -199,7 +200,7 @@ func TestBidUpdateCapacity(t *testing.T) {
 		}
 	}
 	durable := time.Now()
-	if len(in.entries) != 16384 {
+	if len(in.entries) != 256 {
 		t.Fatal(len(in.entries))
 	}
 	if err = s.Close(); err != nil {
@@ -207,7 +208,7 @@ func TestBidUpdateCapacity(t *testing.T) {
 	}
 	s = validatorSigner(t, dir, 1)
 	bids, err := s.BidReceipts(o)
-	if err != nil || len(bids) != 16384 {
+	if err != nil || len(bids) != 256 {
 		t.Fatal("restart lost receipts", len(bids), err)
 	}
 	round := Round{Native: p}
@@ -222,7 +223,7 @@ func TestBidUpdateCapacity(t *testing.T) {
 		valid.Add(1)
 		return true
 	})
-	if checks.Load() != 16384 || valid.Load() != 16384 || result.comparisons != 63 || result.scoreCount != 64 || result.amountCount != 64 || result.winner.Bid.Amount != 256 {
+	if checks.Load() != 256 || valid.Load() != 256 || result.comparisons != 63 || result.scoreCount != 64 || result.amountCount != 64 || result.winner.Bid.Amount != 4 {
 		t.Fatal("incomplete check set", checks.Load(), valid.Load(), result.comparisons, result.scoreCount, result.amountCount)
 	}
 	size, err := storage.DatabaseFileBytes(dir)

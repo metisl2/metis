@@ -72,7 +72,7 @@
     "requiredGenesisFields": ["MinBondGwei","MaxBidGwei","Economics.SlashGwei","MaxBondGwei","MaxBondBoostBPS"],
     "maxBondBoostBPSLimit": 2000,
     "maxRegisteredSequencers": 64,
-    "maxProposalChecksPerMember": 256,
+    "maxProposalChecksPerMember": 4,
     "budgetGwei": "min(parent.maxBidGwei, parent.member.bidBalanceGwei)",
     "score": "B * ((maxBondGwei - minBondGwei) * 10000 + (min(activeGwei,maxBondGwei) - minBondGwei) * maxBondBoostBPS)",
     "ordering": ["score descending","B descending","tieScore ascending","index ascending"]

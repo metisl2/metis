@@ -483,7 +483,7 @@ func TestRelayAuction(t *testing.T) {
 	}
 }
 
-// Offer every member the full sequence of 256 amounts under real time. Only
+// Offer every member the full sequence of amounts under real time. Only
 // completed raises enter the journal. Record actual throughput separately from
 // the all-slots test, which uses a controlled clock.
 func checkSaturatedAuction(t *testing.T, metrics *telemetry.Node, v *rolesigner.Signer, o protocol.Open, raw []byte, result error, dir string, started, signed time.Time) {
