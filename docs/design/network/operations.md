@@ -286,7 +286,7 @@ This document independently maintains 10 P2P special use cases ranging from V82 
 
 ### V82 | Network instance, Bootstrap, and Kademlia
 
-- Run hosts with the same ChainID and distinct network identities. Verify separate application IDs, DHT prefixes, GossipSub protocols, topics and caches for different NetworkInstanceIDs. Hold NetworkInstanceID fixed and vary each Genesis independently. Reject missing or mismatched Status before request dispatch. Verify concurrent first use, reuse in both directions and fresh admission after reconnect.
+- Run hosts with the same ChainID and distinct network identities. Verify separate application IDs, DHT prefixes, GossipSub protocols, topics and caches for different NetworkInstanceIDs. Hold NetworkInstanceID fixed and vary each Genesis independently. Verify distinct public topics and rejection during DHT and GossipSub negotiation. Reject missing or mismatched Status before request dispatch. Verify concurrent first use in both directions, independent reuse, reverse calls after response or Terminal loss, caller deadline isolation and fresh admission after reconnect.
 - Verify the independent stable inbound entry of Bootstrap, DHT Server/Client/Auto, route refresh, FindPeer, PeerID verification; disable the inbound/outbound exceptions for Value/Provider, and disable access to the public IPFS DHT.
 - Core feature disables DHT/public Gossip, AutoNAT/DCUtR; uses a specified gateway for connection/reservation/Circuit, without relying on public DHT; Bootstrap or DHT failures do not affect historical authority or trigger automatic penalties. `legacy`: isolates old and new networks, and does not read old blocks/indices.
 - **Responsibility:** T01/T13/T23/T24; G-G, and for legacy systems, apply G-H.

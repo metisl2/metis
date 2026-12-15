@@ -149,13 +149,13 @@ Application streams negotiate an exact `/metis/<NetworkInstanceID>/<method>/<ver
 | `public-keys` | `get` |
 | `tx` | `submit`, `announce`, `inventory`, `get` |
 
-DHT and GossipSub use the same NetworkInstanceID under a dedicated public prefix. Peerstores and caches remain instance-local. A topic change also changes its GossipMessageID.
+DHT and GossipSub operate without Status. Their protocol IDs and all public topics bind the complete Status identity in field order. Encode each 32-byte component as 64 lowercase hexadecimal digits without `0x`. Changing either Genesis isolates public discovery and gossip even when the instance and EVM ChainID are reused. Peerstores and caches remain local to that network. The full topic enters GossipMessageID. This isolation does not change the EVM transaction signing domain.
 
 ```text
 /metis/<NetworkInstanceID>/status/1.0.0
 /metis/<NetworkInstanceID>/auction/bid-update/1.0.0
 
-public = /metis/<NetworkInstanceID>/public
+public = /metis/<NetworkInstanceID>/<ConsensusGenesisID>/<ExecutionGenesisHash>/public
 <public>/kad/1.0.0
 <public>/meshsub/1.1.0
 <public>/auction/1
@@ -165,7 +165,7 @@ public = /metis/<NetworkInstanceID>/public
 
 The `auction/bid-update` method uses the uncompressed control framing over an authenticated Validator–Sequencer circuit. Encode an SSZ `RoleRequest` with the Sequencer's SignedRoute and one complete SignedBid in Body, bounded by the same control limit as the Open response. The receiver verifies that the route belongs to the actual sending PeerID and the permanent index in the bid. The response is a single byte followed by Terminal. Byte 1 acknowledges a durable receipt or exact retransmission. Byte 2 rejects the fifth distinct proposal by that member. Other rejected requests fail the stream. An acknowledgment grants no selection or signature validity. A lost response permits retrying the exact signed bytes during the same signed window. The [auction coordinator](auction.md#73-biddeadline-and-freeze-barrier) handles ordering, acknowledgments and deadlines.
 
-Public auction announcements share `auction/1`. The core RolePeerRecord is exchanged through a restricted routing service. The public mesh negotiates only its instance-scoped GossipSub protocol. The underlying libp2p transports retain standard protocols such as Identify, Ping, Noise, QUIC TLS and Yamux. Native messages still require verification against the authenticated network and parent. [Stream names](../../../p2p/host.go) / [Public host and topics](../../../p2p/public.go)
+Public auction announcements share `auction/1`. The core RolePeerRecord is exchanged through a restricted routing service. The public mesh negotiates only the GossipSub protocol under this public prefix. The underlying libp2p transports retain standard protocols such as Identify, Ping, Noise, QUIC TLS and Yamux. Native messages still require verification against the authenticated network and parent. [Stream names](../../../p2p/host.go) / [Public host and topics](../../../p2p/public.go)
 
 ### 2.2 Kademlia DHT
 
@@ -177,7 +177,7 @@ Public auction announcements share `auction/1`. The core RolePeerRecord is excha
 | ADD_PROVIDER / GET_PROVIDERS | Disable |
 | Roles, Sections, Transactions, States, DA | Do not store in DHT; do not establish authority from DHT |
 
-The public host uses Server mode with the instance's public protocol prefix and disables value and provider records. Configure stable, reachable public peers as Bootstrap peers. Hidden Core Nodes publish their routes only through the restricted Gateway service. DHT addresses are dialing hints, and the caller authenticates the target PeerID during connection. [Public DHT implementation](../../../p2p/public.go)
+The public host uses Server mode with the public protocol prefix in §2.1 and disables value and provider records. Configure stable, reachable public peers as Bootstrap peers. Hidden Core Nodes publish their routes only through the restricted Gateway service. DHT addresses are dialing hints, and the caller authenticates the target PeerID during connection. [Public DHT implementation](../../../p2p/public.go)
 
 ### 2.3 Hidden core nodes and dedicated Relay Gateway
 
@@ -334,15 +334,19 @@ The development Host enables QUIC and TCP dialing. A public node or Gateway opts
 
 ### 4.2 Status and Capability Negotiation
 
-On the first application use of a secure libp2p connection, open a dedicated `status` stream on that connection. Both Request and Response carry the same fixed 96-byte SSZ layout with codec NONE. The responder ends the exchange with Terminal.
+Before the first outbound business request on each secure libp2p connection, open a dedicated `status` stream on that connection. Both Request and Response carry the same fixed 96-byte SSZ layout with codec NONE. The responder ends the exchange with Terminal.
 
 ```text
 StatusIdentity = NetworkInstanceID:Bytes32 || ConsensusGenesisID:Bytes32 || ExecutionGenesisHash:Bytes32
 ```
 
-The responder compares all three fields with its local configuration before accepting the connection for application use and sending its own identity. Verification is local to each endpoint. Losing the response leaves the responder’s verified request intact. The initiator requires a matching response and Terminal before sending a business request and can retry Status on the same connection. Missing or malformed frames, mismatches and timeouts fail the exchange. Reject incoming business streams on unverified connections before allocating background capacity or invoking handlers. This applies to registration, lookup, Open, BidUpdate, Selection, history, transaction and key services. Selection starts its delivery evidence only after verification.
+Maintain two independent permissions on each connection. Only a matching inbound Request admits incoming business streams. Publish this permission before sending Response. Only a matching Response followed by Terminal on a locally initiated Status permits outbound business requests. Neither permission implies the other. Both peers can initiate Status concurrently. Losing Response or Terminal leaves inbound admission intact at the responder, which still performs its own Status before sending business requests. A failed exchange grants no new permission to its initiator.
 
-A successful exchange covers both directions on that connection. Concurrent local callers share an in-flight handshake and its result. A later call can retry a failed exchange. If the initiating caller cancels, a waiting caller can proceed under its own deadline. Each new connection, including a replacement Circuit to the same PeerID, starts unverified. Discard verification on disconnect. PeerID, relay reservation and prior Head queries never transfer admission. Host connection establishment, Identify, Kademlia and GossipSub do not require this application handshake.
+Reject incoming business streams without inbound admission before allocating background capacity or invoking handlers. This applies to registration, lookup, Open, BidUpdate, Selection, history, transaction and key services. Concurrent local callers share the outbound exchange. Share protocol failures with current waiters and permit a later retry. If the initiating caller cancels or its own deadline expires, waiting callers may retry within their own budgets, including when the stream reports the timeout first. A service timeout alone does not trigger such a retry.
+
+Each new connection, including a replacement Circuit to the same PeerID, starts with neither permission. Discard both on disconnect. PeerID, relay reservation and prior Head queries never transfer admission. Host connection establishment, Identify, Kademlia and GossipSub do not require this application handshake.
+
+For a known exact protocol, the initiator may send negotiation and the first frame together on the selected connection. Validate negotiation before consuming a reply. Explicitly negotiate unknown protocols and Selection. Start Selection delivery evidence only after outbound Status, protocol selection and approved Circuit checks succeed. Prepare the preferred available bidding or recovery Circuit through outbound Status, and verify the actual connection again on use.
 
 The public identity fields establish network compatibility only. Role checks, route signatures and native consensus verification remain mandatory. The development profile negotiates versions by exact method ID and discovers service support through libp2p. The separate `history/head` method accepts an empty Request and returns the current Head followed by Terminal. Peers can refresh the Head without repeating Status.
 

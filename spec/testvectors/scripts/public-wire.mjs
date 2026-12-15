@@ -18,7 +18,13 @@ const envelope = await signer.signTransaction({
   to: "0x0000000000000000000000000000000000001234",
 });
 const raw = Buffer.from(envelope.slice(2), "hex");
-const topic = "/metis/" + instance.slice(2) + "/public/tx/1";
+const { GenesisBlockID: consensusGenesis, ExecutionBlockHash: executionGenesis } = JSON.parse(
+  readFileSync("spec/genesis/commitments.json"),
+);
+const topic =
+  "/metis/" +
+  [instance, consensusGenesis, executionGenesis].map((x) => x.slice(2)).join("/") +
+  "/public/tx/1";
 const domain = Buffer.alloc(32);
 domain.write("METIS_GOSSIP_MESSAGE");
 const notice = readVector("recovery_notice.json").valid[0].fields;
@@ -113,6 +119,8 @@ emit({
     ssz: "0x" + Buffer.concat([uintLE(1, 1), uintLE(5, 4), uintLE(7, 8)]).toString("hex"),
   },
   instance,
+  consensusGenesis,
+  executionGenesis,
   topic,
   envelope,
   transactionHash: "0x" + keccak(raw),

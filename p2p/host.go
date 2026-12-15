@@ -186,7 +186,7 @@ func NewHost(key crypto.PrivKey, authority consensus.RouteAuthority, listen, tcp
 	if err != nil {
 		return nil, err
 	}
-	h.identities.verified = make(map[string]bool)
+	h.identities.verified = make(map[string]statusDirection)
 	h.identities.pending = make(map[string]*statusAttempt)
 	h.Network().Notify(&network.NotifyBundle{DisconnectedF: func(_ network.Network, c network.Conn) {
 		h.identities.Lock()
@@ -305,7 +305,7 @@ func (h *Host) IDFor(m method) libprotocol.ID {
 }
 
 func (h *Host) publicPrefix() libprotocol.ID {
-	return h.instancePrefix() + "public"
+	return h.instancePrefix() + libprotocol.ID(fmt.Sprintf("%x/%x/public", h.consensusGenesis[:], h.executionGenesis[:]))
 }
 
 func (h *Host) Handle(m method, fn func(peer.ID, []byte) ([]byte, error)) {
@@ -329,7 +329,7 @@ func (h *Host) handleStream(parent context.Context, m method, allowPeer func(pee
 		h.servicing.Add(1)
 		h.lock.Unlock()
 		defer h.servicing.Done()
-		if (m != status && !h.identities.valid(s.Conn())) || !h.allowsStream(s, m, allowPeer) {
+		if (m != status && !h.identities.valid(s.Conn(), inboundVerified)) || !h.allowsStream(s, m, allowPeer) {
 			_ = s.Reset()
 			return
 		}
@@ -552,6 +552,7 @@ func (h *Host) candidateAttempts(ctx context.Context, g peer.AddrInfo, routes []
 }
 
 func (h *Host) dialCircuit(ctx context.Context, g peer.AddrInfo, p peer.ID) (peer.ID, error) {
+	ctx = network.WithAllowLimitedConn(ctx, "role route")
 	addrs, err := peer.AddrInfoToP2pAddrs(&g)
 	if err != nil {
 		return "", err
@@ -562,16 +563,27 @@ func (h *Host) dialCircuit(ctx context.Context, g peer.AddrInfo, p peer.ID) (pee
 	}
 	// libp2p may reuse the old circuit or another cached address. Restrict
 	// this role dial to the verified route, including after relay failover.
+	matches := func(c network.Conn) bool {
+		return slices.ContainsFunc(info.Addrs, func(addr ma.Multiaddr) bool { return addr.Equal(c.RemoteMultiaddr()) })
+	}
 	for _, c := range h.Network().ConnsToPeer(p) {
-		if slices.ContainsFunc(info.Addrs, func(addr ma.Multiaddr) bool { return addr.Equal(c.RemoteMultiaddr()) }) {
-			return p, nil
+		if matches(c) {
+			return p, h.ensureStatus(ctx, c)
 		}
 		if err := c.Close(); err != nil {
 			return "", err
 		}
 	}
 	h.Peerstore().ClearAddrs(p)
-	return p, h.Connect(network.WithAllowLimitedConn(ctx, "role route"), info)
+	if err := h.Connect(ctx, info); err != nil {
+		return p, err
+	}
+	for _, c := range h.Network().ConnsToPeer(p) {
+		if matches(c) {
+			return p, h.ensureStatus(ctx, c)
+		}
+	}
+	return p, network.ErrNoConn
 }
 func (h *Host) registerRoute(p peer.ID, data []byte) ([]byte, error) {
 	var r protocol.SignedRoute

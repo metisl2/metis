@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -97,7 +98,7 @@ func TestConnectionStatus(t *testing.T) {
 		}
 		// Four echoed one-byte requests and one Status payload in each direction.
 		for _, direction := range []string{"inbound", "outbound"} {
-			if got := testutil.ToFloat64(metrics.Payload.WithLabelValues(direction)); got != float64(round*(96+parallel)) {
+			if got := testutil.ToFloat64(metrics.Payload.WithLabelValues(direction)); got != float64(round*(96+parallel)+(round-1)*96) {
 				t.Fatalf("%s payload bytes after round %d: %v", direction, round, got)
 			}
 		}
@@ -119,7 +120,8 @@ func TestConnectionStatus(t *testing.T) {
 		if observed != uint64(round) {
 			t.Fatalf("outbound Status samples %d, want %d", observed, round)
 		}
-		// The first exchange validates both directions.
+		// Reverse traffic needs its own Status, including after reconnect.
+		requireStreamReset(t, server, client, History, nil)
 		if _, err := server.Call(t.Context(), client.ID(), History, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -162,7 +164,7 @@ func TestStatusIdentity(t *testing.T) {
 	var calls atomic.Int32
 	server.Handle(History, func(_ peer.ID, _ []byte) ([]byte, error) { calls.Add(1); return nil, nil })
 	want := fmt.Sprintf("/metis/%x/", auth.Instance[:])
-	if string(server.IDFor(status)) != want+"status/1.0.0" || string(server.publicPrefix()) != want+"public" {
+	if string(server.IDFor(status)) != want+"status/1.0.0" || string(server.publicPrefix()) != fmt.Sprintf("%s%x/%x/public", want, auth.ConsensusGenesis[:], auth.ExecutionGenesis[:]) {
 		t.Fatal("unexpected network namespace", server.IDFor(status), server.publicPrefix())
 	}
 	for _, tc := range []struct {
@@ -178,8 +180,8 @@ func TestStatusIdentity(t *testing.T) {
 			tc.change(&other)
 			client := newNetworkPeer(t, other)
 			same := other.Instance == auth.Instance
-			if (client.IDFor(History) == server.IDFor(History)) != same || (client.publicPrefix() == server.publicPrefix()) != same {
-				t.Fatal("namespace must depend only on NetworkInstanceID")
+			if (client.IDFor(History) == server.IDFor(History)) != same || client.publicPrefix() == server.publicPrefix() {
+				t.Fatal("unexpected application or public namespace")
 			}
 			if err := client.Connect(t.Context(), peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()}); err != nil {
 				t.Fatal(err)
@@ -254,16 +256,20 @@ type stalledStatusConn struct {
 	network.Conn
 	release  chan struct{}
 	attempts atomic.Int32
+	firstErr error
 }
 
 func (*stalledStatusConn) ID() string     { return "test-connection" }
 func (*stalledStatusConn) IsClosed() bool { return false }
 func (c *stalledStatusConn) NewStream(ctx context.Context) (network.Stream, error) {
-	c.attempts.Add(1)
+	attempt := c.attempts.Add(1)
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-c.release:
+		if attempt == 1 && c.firstErr != nil {
+			return nil, c.firstErr
+		}
 		return nil, network.ErrReset
 	}
 }
@@ -314,4 +320,201 @@ func TestStatusCallerCancellation(t *testing.T) {
 			t.Fatalf("waiter lost its own attempt: %v", err)
 		}
 	})
+}
+
+// Discard everything after the chosen complete frame, leaving the Conn alive.
+type truncatedStatus struct {
+	network.Stream
+	remaining int
+}
+
+func (s *truncatedStatus) Write(b []byte) (int, error) {
+	n := min(len(b), s.remaining)
+	if n > 0 {
+		written, err := s.Stream.Write(b[:n])
+		if err != nil {
+			return written, err
+		}
+		s.remaining -= written
+	}
+	return len(b), nil
+}
+
+func TestStatusLostReverseCall(t *testing.T) {
+	for _, lost := range []string{"response", "terminal"} {
+		t.Run(lost, func(t *testing.T) {
+			a, b := newTransportPeer(t), newTransportPeer(t)
+			echo := func(_ peer.ID, body []byte) ([]byte, error) { return body, nil }
+			a.Handle(History, echo)
+			b.Handle(History, echo)
+			var keep bytes.Buffer
+			if lost == "terminal" {
+				if err := writeFrame(&keep, responseFrame, b.identity(), statusBytes, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			b.handleStream(t.Context(), status, nil, func(ctx context.Context, s network.Stream) error {
+				return b.acceptStatus(ctx, &truncatedStatus{s, keep.Len()})
+			})
+			if err := a.Connect(t.Context(), peer.AddrInfo{ID: b.ID(), Addrs: b.Addrs()}); err != nil {
+				t.Fatal(err)
+			}
+			c := a.Network().ConnsToPeer(b.ID())[0]
+			if _, err := a.Call(t.Context(), b.ID(), History, nil); !errors.Is(err, io.EOF) {
+				t.Fatalf("truncated Status: %v", err)
+			}
+			if !b.identities.valid(b.Network().ConnsToPeer(a.ID())[0], inboundVerified) {
+				t.Fatal("valid request lost admission")
+			}
+			for range 2 {
+				got, err := b.Call(t.Context(), a.ID(), History, []byte("reverse"))
+				if err != nil || string(got) != "reverse" || c.IsClosed() {
+					t.Fatalf("reverse on original connection: %q %v", got, err)
+				}
+			}
+			if _, err := a.Call(t.Context(), b.ID(), History, nil); !errors.Is(err, io.EOF) {
+				t.Fatalf("inbound Status authorized outbound call: %v", err)
+			}
+			b.handleStream(t.Context(), status, nil, b.acceptStatus)
+			if _, err := a.Call(t.Context(), b.ID(), History, nil); err != nil || c.IsClosed() {
+				t.Fatalf("retry: %v", err)
+			}
+		})
+	}
+}
+
+func TestSimultaneousBidirectionalStatus(t *testing.T) {
+	a, b := newTransportPeer(t), newTransportPeer(t)
+	if err := a.Connect(t.Context(), peer.AddrInfo{ID: b.ID(), Addrs: b.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), requestTimeout)
+	defer cancel()
+	var both atomic.Int32
+	ready := make(chan struct{})
+	for _, h := range []*Host{a, b} {
+		h.Handle(History, func(peer.ID, []byte) ([]byte, error) { return nil, nil })
+		h.handleStream(ctx, status, nil, func(ctx context.Context, s network.Stream) error {
+			if both.Add(1) == 2 {
+				close(ready)
+			}
+			select {
+			case <-ready:
+				return h.acceptStatus(ctx, s)
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+	}
+	var group errgroup.Group
+	for range 2 {
+		group.Go(func() error { _, err := a.Call(ctx, b.ID(), History, nil); return err })
+		group.Go(func() error { _, err := b.Call(ctx, a.ID(), History, nil); return err })
+	}
+	if err := group.Wait(); err != nil || both.Load() != 2 {
+		t.Fatalf("exchanges=%d: %v", both.Load(), err)
+	}
+}
+
+// Model a transport timer firing before the context timer becomes observable.
+type pendingDeadline struct {
+	context.Context
+	at time.Time
+}
+
+func (c pendingDeadline) Deadline() (time.Time, bool) { return c.at, true }
+
+func TestStatusShortDeadlineLongWaiter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := new(Host)
+		h.identities.pending = make(map[string]*statusAttempt)
+		c := &stalledStatusConn{release: make(chan struct{}), firstErr: os.ErrDeadlineExceeded}
+		short := pendingDeadline{t.Context(), time.Now().Add(time.Second)}
+		first, second := make(chan error, 1), make(chan error, 1)
+		go func() { first <- h.ensureStatus(short, c) }()
+		synctest.Wait()
+		go func() { second <- h.ensureStatus(t.Context(), c) }()
+		synctest.Wait()
+		time.Sleep(time.Until(short.at))
+		close(c.release)
+		if err := <-first; !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatal(err)
+		}
+		if err := <-second; !errors.Is(err, network.ErrReset) || c.attempts.Load() != 2 {
+			t.Fatalf("waiter lost its retry: %v", err)
+		}
+	})
+}
+
+type firstWriteStream struct {
+	network.Stream
+	first []byte
+}
+
+func (s *firstWriteStream) Write(b []byte) (int, error) {
+	if s.first == nil {
+		s.first = bytes.Clone(b)
+	}
+	return s.Stream.Write(b)
+}
+
+func TestKnownProtocolNegotiation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), requestTimeout)
+	defer cancel()
+	a, b := newTransportPeer(t), newTransportPeer(t)
+	for _, m := range []method{Chunk, Open, deliveryStream} {
+		b.Handle(m, func(peer.ID, []byte) ([]byte, error) { return nil, nil })
+	}
+	if err := a.Connect(ctx, peer.AddrInfo{ID: b.ID(), Addrs: b.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	c := a.Network().ConnsToPeer(b.ID())[0]
+	for _, m := range []method{status, Chunk, Open, deliveryStream} {
+		t.Run(m.name, func(t *testing.T) {
+			id := a.IDFor(m)
+			if err := a.Peerstore().AddProtocols(b.ID(), id); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := c.NewStream(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = raw.Reset() }()
+			trace := &firstWriteStream{Stream: raw}
+			stream, err := a.negotiate(ctx, trace, m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m == deliveryStream {
+				if len(trace.first) == 0 {
+					t.Fatal("Selection returned before negotiation")
+				}
+				return
+			}
+			if len(trace.first) != 0 {
+				t.Fatal("waited for negotiation before request")
+			}
+			body := a.identity()
+			var frame bytes.Buffer
+			if err := writeFrame(&frame, requestFrame, body, m.requestLimit, false); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := stream.Write(frame.Bytes()); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Contains(trace.first, []byte(id)) || !bytes.HasSuffix(trace.first, frame.Bytes()) {
+				t.Fatal("first write did not combine negotiation and request")
+			}
+			if m == status {
+				r := bufio.NewReader(stream)
+				reply, err := readFrame(r, responseFrame, statusBytes, false)
+				if err != nil || !bytes.Equal(reply, body) {
+					t.Fatalf("Status response: %x %v", reply, err)
+				}
+				if _, err := readFrame(r, terminalFrame, 0, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
 }

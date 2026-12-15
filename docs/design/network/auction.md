@@ -90,7 +90,7 @@ The Sequencer verifies both parents' context and the target root against the sig
 
 ## 6. GossipSub and Real-time Message Propagation
 
-The transaction and installed block Topics for developing Wire are `public/tx/1` and `public/block/1` respectively, with a common prefix to bind instances, dual Genesis, and Wire versions. For StrictNoSign, the MessageID is padded with zeros on the right to 32 bytes, and Keccak-256 is computed in sequence over `METIS_GOSSIP_MESSAGE`, instance, Topic byte length (uint32 little-endian), Topic UTF-8 bytes, and the complete uncompressed content. [Wire vectors](../../../spec/testvectors/public-wire.json)
+The transaction and installed block Topics for developing Wire are `public/tx/1` and `public/block/1` respectively, under the [instance and dual Genesis namespace](transport.md#21-independent-network-namespace). For StrictNoSign, compute MessageID as Keccak-256 over `METIS_GOSSIP_MESSAGE` right-padded with zeros to 32 bytes, the 32-byte instance, Topic byte length (uint32 little-endian), full Topic UTF-8 bytes, and the complete uncompressed content in that order. [Wire vectors](../../../spec/testvectors/public-wire.json)
 
 ### 6.1 Propagation Matrix
 

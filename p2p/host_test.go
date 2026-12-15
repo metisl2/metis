@@ -238,8 +238,8 @@ func TestDedicatedRelays(t *testing.T) {
 		}, nil)
 		circuit := AuctionCircuit{Host: cores[0], Gateways: gs, Target: 0, Route: routes[0]}
 		circuit.PrepareBids(ctx)
-		if len(cores[0].Network().ConnsToPeer(cores[1].ID())) == 0 {
-			t.Fatal("primary circuit was not established before Open")
+		if conns := cores[0].Network().ConnsToPeer(cores[1].ID()); len(conns) != 1 || !cores[0].identities.valid(conns[0], outboundVerified) {
+			t.Fatal("primary circuit did not complete Status before Open")
 		}
 		receipts := 0
 		err := circuit.Bid(ctx, o, nil, func(provider string, read consensus.BidRead) error {
@@ -251,6 +251,18 @@ func TestDedicatedRelays(t *testing.T) {
 		})
 		if err != nil || receipts != 1 || calls.Load() != 2 || cores[0].Network().Connectedness(gs[0].ID) != network.Connected {
 			t.Fatalf("bid calls=%d receipts=%d err=%v", calls.Load(), receipts, err)
+		}
+	})
+	t.Run("prepare recovery on fresh circuit", func(t *testing.T) {
+		if err := cores[0].Network().ClosePeer(cores[1].ID()); err != nil {
+			t.Fatal(err)
+		}
+		circuit := AuctionCircuit{Host: cores[0], Gateways: gs, Target: 0, Route: routes[0]}
+		if err := circuit.PrepareRecovery(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if conns := cores[0].Network().ConnsToPeer(cores[1].ID()); len(conns) != 1 || !cores[0].identities.valid(conns[0], outboundVerified) {
+			t.Fatal("recovery circuit did not complete Status")
 		}
 	})
 	t.Run("BidUpdate route, reconnect and response codes", func(t *testing.T) {

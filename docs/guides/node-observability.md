@@ -86,7 +86,7 @@ Compare `bid_gwei` with the parent `bid_balance_gwei`, local `bid_reserve_gwei` 
 | Metric | Type | Meaning |
 | --- | --- | --- |
 | `metis_p2p_connected_peers`, `metis_p2p_connections{direction,transport}` | Gauges | Distinct connected peers and open connections. Directions are `inbound` or `outbound`; transports are `quic`, `tcp`, `relay`, `other`. |
-| `metis_p2p_request_duration_seconds{operation,direction,result}` | Histogram | Local Metis stream operation, identified by a fixed wire method. Includes outbound stream establishment and inbound admission/handling. The first business call includes any wait for connection verification. Each actual `status` exchange also has its own duration sample. |
+| `metis_p2p_request_duration_seconds{operation,direction,result}` | Histogram | Local Metis stream operation, identified by a fixed wire method. Includes outbound stream establishment and inbound admission/handling. The first outbound call on each connection includes any remaining wait for Status. Circuit preparation can finish Status before that call. Each actual `status` exchange has its own duration sample. Bidirectional traffic normally produces one exchange per direction. |
 | `metis_p2p_payload_bytes_total{direction}` | Counter | Inbound or outbound encoded application-frame payload bytes, including repeat transfers. Frame headers and transport overhead are excluded. |
 | `metis_p2p_gossip_validation_total{topic,decision}` | Counter | Local `accept`, `ignore`, `reject` results for `tx/1`, `block/1`, `auction/1`. |
 | `metis_p2p_dht_routing_peers` | Gauge | Public DHT routing table size on nodes participating in discovery. |
