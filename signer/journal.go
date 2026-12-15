@@ -37,9 +37,6 @@ func (s *Signer) CloseCircuit(height uint64, facts *protocol.CircuitJudgment, at
 	}
 	return storage.CloseCircuit(s.db, height, facts, at)
 }
-func (s *Signer) HasPreparedDelivery(height uint64) (bool, error) {
-	return storage.HasPreparedDelivery(s.db, height)
-}
 func (s *Signer) PreparedDelivery(height uint64) (uint64, []byte, error) {
 	return storage.PreparedDelivery(s.db, height)
 }

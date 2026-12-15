@@ -273,6 +273,13 @@ func (n *Auction) SelectedInput(s *rolesigner.Signer, r *protocol.AuctionRecord,
 	if err = n.AcceptWindow(s, r); err != nil {
 		return nil, err
 	}
+	delivery, err := protocol.DecodeCandidateDelivery(raw, r.Winner.Descriptor)
+	if err != nil {
+		return nil, err
+	}
+	if err = n.verifyDeliveryWitnesses(delivery); err != nil {
+		return nil, err
+	}
 	return raw, nil
 }
 

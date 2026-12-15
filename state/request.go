@@ -186,7 +186,10 @@ func (c *RequestContext) ApplyFinalizedKeyReveals(reveals []protocol.KeyRevealCo
 }
 
 func (c *RequestContext) resolveKeyReveals(reveals []protocol.KeyRevealCommitment, witnesses []protocol.KeyRevealSidecar, finalized bool, fault *protocol.KeyRevealFaultLocator) error {
-	if len(reveals) > protocol.MaxKeyRevealsPerCandidate || len(witnesses) > len(reveals) {
+	if len(witnesses) > len(reveals) {
+		return protocol.ErrKeyRevealUnavailable
+	}
+	if len(reveals) > protocol.MaxKeyRevealsPerCandidate {
 		return errors.New("key reveal list exceeds candidate limit")
 	}
 	if !c.SignaturePolicy.Known() {

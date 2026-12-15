@@ -1208,3 +1208,147 @@ func TestOrphanNoticeSignatureRecovery(t *testing.T) {
 		t.Error("changed Notice signature", err)
 	}
 }
+
+func TestPreResultWitnessRecovery(t *testing.T) {
+	img := testgenesis.Approved(t)
+	for _, tc := range []struct {
+		damage   string
+		prepared bool
+	}{
+		{"intact", false}, {"missing", false}, {"extra", false}, {"substituted proof", false}, {"candidate bytes", false},
+		{"intact", true}, {"missing", true}, {"candidate bytes", true},
+	} {
+		name := tc.damage
+		if tc.prepared {
+			name = "prepared " + name
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newRequestNodes(t, img)
+			f.normal(f.creationTransactions(1, 1000)...)
+			head := f.n.Head()
+			refs, witnesses := revealInputs(t, f.n.profile.Instance, f.creationReveals(1, 1))
+			vDir, sDir := t.TempDir(), t.TempDir()
+			v, s := validatorSigner(t, vDir, 1), sequencerSigner(t, sDir, 2)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			clock := interruptDeliveryClock{testClock: f.clock}
+			offer := consensus.Offer{Index: 0, Signer: s, Input: protocol.Input{BidGwei: 1, KeyReveals: refs}, KeyRevealWitnesses: witnesses}
+			if tc.prepared {
+				input, err := protocol.MarshalSSZ(&offer.Input)
+				if err != nil {
+					t.Fatal(err)
+				}
+				offer.Deliver = func(_ context.Context, sel protocol.SignedSelection, _ protocol.DeliveryRecovery) (consensus.Delivery, error) {
+					clock.testClock = testClock(sel.Selection.RevealDeadline + 1)
+					return consensus.Delivery{OriginalInput: input, KeyRevealWitnesses: witnesses}, nil
+				}
+			}
+			a := f.n.auction()
+			var selected protocol.AuctionRecord
+			a.Publish = func(r *protocol.AuctionRecord) {
+				if len(r.SelectionSignature) != 0 {
+					selected = *r
+					clock.onWait = cancel // Stop at the execution wait after the receipt is durable.
+				}
+			}
+			_, err := a.Produce(ctx, &clock, v, []consensus.Offer{offer})
+			if tc.prepared {
+				if err == nil || err.Error() != "delivery outside frozen window" {
+					t.Fatal("expected late delivery", err)
+				}
+			} else if !errors.Is(err, context.Canceled) {
+				t.Fatal(err)
+			}
+			f.clock = clock.testClock
+			o := selected.Open
+			plan, err := f.n.PublicPlan(o.PublicationPlan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var raw []byte
+			var receipt []byte
+			if tc.prepared {
+				_, raw, err = v.PreparedDelivery(o.Height)
+				receipt = binary.BigEndian.AppendUint64([]byte("prepared-delivery/"), o.Height)
+			} else {
+				_, raw, err = v.ReceivedDelivery(o.Height, 0)
+				receipt = binary.BigEndian.AppendUint64([]byte("received/"), o.Height)
+				receipt = binary.BigEndian.AppendUint64(append(receipt, byte(protocol.SelectionSigning)), 0)
+			}
+			if err != nil || len(raw) == 0 {
+				t.Fatal("missing receipt", err)
+			}
+			if body, _, err := v.Intent(o.Height, protocol.ResultSigning); err != nil || body != nil {
+				t.Fatal("interrupted after Result reservation", err)
+			}
+			if err := errors.Join(v.Close(), s.Close()); err != nil {
+				t.Fatal(err)
+			}
+
+			// Damage the same envelope independently in both journals, leaving
+			// the signed Bid and the receipt timestamp untouched.
+			d, err := protocol.DecodeCandidateDelivery(raw, selected.Winner.Descriptor)
+			if err != nil || len(d.KeyRevealWitnesses) != 1 {
+				t.Fatal("bad fixture", err)
+			}
+			switch tc.damage {
+			case "extra":
+				d.KeyRevealWitnesses = append(d.KeyRevealWitnesses, d.KeyRevealWitnesses[0])
+			case "missing":
+				d.KeyRevealWitnesses = nil
+			case "substituted proof":
+				d.KeyRevealWitnesses[0].Proof[0] ^= 1
+			case "candidate bytes":
+				d.OriginalInput[0] ^= 1
+			}
+			changed, err := protocol.MarshalSSZ(&d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bid := binary.BigEndian.AppendUint64([]byte{byte(protocol.BidSigning)}, o.Height)
+			bid = binary.BigEndian.AppendUint64(bid, o.Attempt)
+			bid = binary.BigEndian.AppendUint64(bid, selected.Winner.Bid.Amount)
+			for dir, key := range map[string][]byte{sDir: append(bid, 0), vDir: receipt} {
+				db, err := storage.OpenSignerJournal(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				entry, err := db.Get(key)
+				if err != nil || !bytes.HasSuffix(entry, raw) {
+					t.Fatal("wrong journal entry", err)
+				}
+				if err := errors.Join(db.Put(key, append(bytes.TrimSuffix(entry, raw), changed...)), db.Close()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			v, s = validatorSigner(t, vDir, 1), sequencerSigner(t, sDir, 2)
+			defer func() { _ = v.Close(); _ = s.Close() }()
+			got, bidErr := f.n.BuildPoolBid(t.Context(), &f.clock, s, nil, o, selected.OpenSignature, 0, consensus.PoolBidPrices{})
+			input, deliveryErr := f.n.SelectedInput(s, &selected, plan, 0)
+			result, err := f.n.ProduceAuction(t.Context(), &f.clock, v, nil)
+			if tc.damage == "intact" {
+				if bidErr != nil || got.Bid != selected.Winner.Bid || !bytes.Equal(got.Signature, selected.Winner.Signature) || deliveryErr != nil || !bytes.Equal(input, raw) || err != nil {
+					t.Fatal("valid recovery failed", bidErr, deliveryErr, err)
+				}
+				r, err := protocol.DecodeRecord(result)
+				if err != nil || protocol.CommitResult(r.Header.Kind) != protocol.Normal {
+					t.Fatal("expected NORMAL", err)
+				}
+				return
+			}
+			if body, _, err := v.Intent(o.Height, protocol.NoticeSigning, 1); err != nil || body != nil {
+				t.Error("unexpected Notice intent", err)
+			}
+			if bidErr == nil || len(got.Signature) != 0 || deliveryErr == nil || len(input) != 0 {
+				t.Error("reused damaged bid or delivery", bidErr, deliveryErr)
+			}
+			if !errors.Is(err, storage.ErrConflictingSigningIntent) || !errors.Is(err, consensus.ErrSafetyHalt) || !f.n.Halted() || len(result) != 0 || f.n.Head() != head {
+				t.Error("unsafe receipt recovery", err)
+			}
+			if body, _, err := v.Intent(o.Height, protocol.ResultSigning); err != nil || body != nil {
+				t.Error("unexpected Result intent", err)
+			}
+		})
+	}
+}

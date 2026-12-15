@@ -1,9 +1,11 @@
 package storage
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/ethdb"
 
 	"github.com/metisl2/metis/protocol"
 
@@ -29,7 +31,7 @@ func TestDeliveryReceiptEncoding(t *testing.T) {
 				}
 			}
 			at, input, err := ReceivedDelivery(db, 1, 2)
-			if (err != nil) != tc.invalid {
+			if (err != nil) != tc.invalid || errors.Is(err, ErrConflictingSigningIntent) != tc.invalid {
 				t.Fatalf("read: %v", err)
 			}
 			if !tc.invalid && ((input != nil) != (tc.row != nil) || len(input) != 0 || (tc.row != nil && at != 19)) {
@@ -38,7 +40,7 @@ func TestDeliveryReceiptEncoding(t *testing.T) {
 			count := 0
 			for obs, err := range DeliveryHistory(db, 1) {
 				count++
-				if (err != nil) != tc.invalid {
+				if (err != nil) != tc.invalid || errors.Is(err, ErrConflictingSigningIntent) != tc.invalid {
 					t.Fatalf("history: %v", err)
 				}
 				if err == nil && (obs.Round != 2 || obs.At != 19 || obs.Input == nil || len(obs.Input) != 0) {
@@ -49,6 +51,46 @@ func TestDeliveryReceiptEncoding(t *testing.T) {
 				t.Fatalf("history returned %d entries", count)
 			}
 		})
+	}
+}
+
+type unavailableReceipt struct {
+	*memorydb.Database
+	err error
+}
+
+func (r unavailableReceipt) Get([]byte) ([]byte, error) { return nil, r.err }
+
+func TestDeliveryReadRetry(t *testing.T) {
+	for _, prepared := range []bool{false, true} {
+		db := memorydb.New()
+		defer func() { _ = db.Close() }()
+		key := deliveryKey(1, 2)
+		read := func(db ethdb.KeyValueReader) (uint64, []byte, error) {
+			return ReceivedDelivery(db, 1, 2)
+		}
+		if prepared {
+			key = preparedKey(1)
+			read = func(db ethdb.KeyValueReader) (uint64, []byte, error) {
+				return PreparedDelivery(db, 1)
+			}
+		}
+		if err := db.Put(key, []byte{19}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := read(db); !errors.Is(err, ErrConflictingSigningIntent) {
+			t.Fatalf("truncated delivery prepared=%t: %v", prepared, err)
+		}
+		if err := db.Put(key, encodeDelivery(19, []byte{7})); err != nil {
+			t.Fatal(err)
+		}
+		outage := errors.New("read interrupted")
+		if _, _, err := read(unavailableReceipt{db, outage}); !errors.Is(err, outage) || errors.Is(err, ErrConflictingSigningIntent) {
+			t.Fatalf("interrupted read prepared=%t: %v", prepared, err)
+		}
+		if at, raw, err := read(db); err != nil || at != 19 || len(raw) != 1 || raw[0] != 7 {
+			t.Fatalf("retry failed prepared=%t: %v", prepared, err)
+		}
 	}
 }
 

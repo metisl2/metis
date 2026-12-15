@@ -42,7 +42,7 @@ func PreparedDelivery(db ethdb.KeyValueReader, height uint64) (uint64, []byte, e
 		return 0, nil, err
 	}
 	if len(saved) <= 8 {
-		return 0, nil, errors.New("incomplete prepared delivery")
+		return 0, nil, errors.Join(ErrConflictingSigningIntent, errors.New("incomplete prepared delivery"))
 	}
 	return binary.LittleEndian.Uint64(saved), saved[8:], nil
 }
@@ -58,7 +58,7 @@ func ReceivedDelivery(db ethdb.KeyValueReader, height, round uint64) (uint64, []
 
 func decodeDelivery(saved []byte) (uint64, []byte, error) {
 	if len(saved) < 8 {
-		return 0, nil, errors.New("incomplete delivery journal")
+		return 0, nil, errors.Join(ErrConflictingSigningIntent, errors.New("incomplete delivery journal"))
 	}
 	return binary.LittleEndian.Uint64(saved), saved[8:], nil
 }

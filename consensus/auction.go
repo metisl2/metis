@@ -114,6 +114,13 @@ func (n *Auction) SignBid(ctx context.Context, clock Clock, sequencer *rolesigne
 		if err = n.validateBid(&o, id, *b, r.Winner.Descriptor); err != nil {
 			return err
 		}
+		var candidate protocol.Input
+		if err = protocol.UnmarshalSSZ(&candidate, delivery.OriginalInput); err != nil {
+			return err
+		}
+		if _, err = n.keyRequestContext(candidate.KeyReveals, delivery.KeyRevealWitnesses); err != nil {
+			return err
+		}
 		if n.PinSource != nil {
 			if err = n.PinSource(o); err != nil {
 				return err
@@ -389,6 +396,11 @@ func (n *Auction) Produce(ctx context.Context, clock Clock, validator *rolesigne
 	verifyCtx, end := telemetry.Start(ctx, "auction", "verify")
 	native, c, body, err := n.Evaluate(verifyCtx, &r.Record)
 	end(telemetry.Result(err))
+	// Live deliveries must pass the availability check before the receipt
+	// is committed. At evaluation the judgment can no longer be replaced.
+	if errors.Is(err, protocol.ErrKeyRevealUnavailable) {
+		return nil, errors.Join(storage.ErrConflictingSigningIntent, err)
+	}
 	if err != nil {
 		return nil, err
 	}
