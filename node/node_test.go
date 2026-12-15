@@ -555,12 +555,26 @@ func TestInterruptedCommit(t *testing.T) {
 			}
 		}
 		sequencer.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
-			if p == protocol.BidSigning && stage == "signature" && target == "bid" {
+			if p == protocol.BidSigning && stage == "signature" && (target == "bid" || target == "bid-intake") {
 				os.Exit(crashExit)
 			}
 		}
 		clock := testClock(n.head.Time)
 		input := workload(t, n)
+		if target == "bid" {
+			// Crash the Sequencer after sealing its Bid, before the Validator
+			// starts intake. The same Open can still receive the stored bytes.
+			a := n.auction()
+			o, sig, err := a.SignOpen(t.Context(), &clock, validator, protocol.FirstAttempt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := protocol.AuctionRecord{Open: o, OpenSignature: sig}
+			if err := a.SignBid(t.Context(), &clock, sequencer, &r, 0, input); err != nil {
+				t.Fatal(err)
+			}
+			t.Fatal("Bid signature crash point not reached")
+		}
 		data, err := n.Produce(t.Context(), &clock, validator, sequencer, input)
 		if err != nil {
 			t.Fatal(err)
@@ -711,7 +725,7 @@ func TestInterruptedCommit(t *testing.T) {
 			}
 		})
 	}
-	for _, stage := range []string{"opened", "bid", "selected", "intent", "signed", "signature", "prepare", "trie", "execution", "consensus", "published"} {
+	for _, stage := range []string{"opened", "bid", "bid-intake", "selected", "intent", "signed", "signature", "prepare", "trie", "execution", "consensus", "published"} {
 		t.Run(stage, func(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
@@ -777,7 +791,7 @@ func TestInterruptedCommit(t *testing.T) {
 					}
 				}
 				var sealed []byte
-				if stage == "opened" || stage == "bid" || stage == "selected" {
+				if stage == "opened" || stage == "bid" || stage == "bid-intake" || stage == "selected" {
 					seq := sequencerSigner(t, filepath.Join(dir, "sequencer"), 2)
 					defer func() {
 						if err := seq.Close(); err != nil {
@@ -790,7 +804,7 @@ func TestInterruptedCommit(t *testing.T) {
 						resumed += testClock(consensus.BidWindowSeconds)
 						input = protocol.Input{}
 					}
-					if stage == "bid" {
+					if stage == "bid" || stage == "bid-intake" {
 						input.Transactions = nil
 						seq.OnSigningStage = func(p protocol.SigningPurpose, event string) {
 							if p == protocol.BidSigning && event == "signed" {
@@ -801,6 +815,20 @@ func TestInterruptedCommit(t *testing.T) {
 					sealed, err = n.Produce(t.Context(), &resumed, s, seq, input)
 				} else {
 					sealed, err = n.RecoverResult(t.Context(), s)
+				}
+				if stage == "bid-intake" {
+					// Both roles crashed during collection. A durable Sequencer
+					// response cannot establish a complete Validator receipt set.
+					if !errors.Is(err, rolesigner.ErrAttemptClosed) || len(sealed) != 0 || n.Halted() || n.Head().H != 0 {
+						t.Fatal("interrupted intake did not close safely", err)
+					}
+					if attempt, err := s.ActiveAttempt(1, protocol.FirstAttempt); err != nil || attempt != 2 {
+						t.Fatal("wrong successor attempt", attempt, err)
+					}
+					if body, _, err := s.Intent(1, protocol.SelectionSigning); err != nil || body != nil {
+						t.Fatal("reserved Selection from interrupted intake", err)
+					}
+					return
 				}
 				if err != nil || !bytes.Equal(sealed, want) {
 					t.Fatalf("recovered different signed result: %v", err)
