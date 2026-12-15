@@ -1571,3 +1571,105 @@ func TestSealedResultRecoveryJournal(t *testing.T) {
 		})
 	}
 }
+
+func TestSealedDeliveryCorruption(t *testing.T) {
+	img := testgenesis.Approved(t)
+	for _, damage := range []string{"candidate", "malformed envelope", "substituted proof"} {
+		t.Run(damage, func(t *testing.T) {
+			t.Parallel()
+			f := newRequestNodes(t, img)
+			offer := consensus.Offer{Signer: f.seq, Input: protocol.Input{BidGwei: 1}}
+			dir := t.TempDir()
+			v := validatorSigner(t, dir, 1)
+			defer func() { _ = v.Close() }()
+			if damage == "substituted proof" {
+				f.normal(f.creationTransactions(1, 1000)...)
+				offer.Input.KeyReveals, offer.KeyRevealWitnesses = revealInputs(t, f.n.profile.Instance, f.creationReveals(1, 1))
+				raw, err := f.n.ProduceAuction(t.Context(), &f.clock, v, []consensus.Offer{offer})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := f.replica.Import(t.Context(), raw); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				interruptResultReservation(t, f.n, &f.clock, v, offer)
+			}
+			head := f.n.Head()
+			h := head.H + 1
+			header, materials, err := v.Intent(h, protocol.ResultSigning)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sealed, err := rolesigner.DecodeResultMaterials(header, materials)
+			if err != nil || sealed.Record.Header.Kind != uint8(protocol.Normal) {
+				t.Fatal("wrong Result", err)
+			}
+			if err := v.CheckInstalledDecision(&sealed.Record); err != nil {
+				t.Fatal("intact receipt rejected", err)
+			}
+			if damage == "substituted proof" {
+				if err := f.replica.CheckSigningHistory(v); err != nil {
+					t.Fatal("intact witness history rejected", err)
+				}
+			}
+			at, raw, err := v.ReceivedDelivery(h, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			delivery, err := protocol.DecodeCandidateDelivery(raw, sealed.Record.Winner.Descriptor)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch damage {
+			case "candidate":
+				delivery.OriginalInput[0] ^= 1
+			case "substituted proof":
+				delivery.KeyRevealWitnesses[0].Proof[0] ^= 1
+			}
+			changed, err := protocol.MarshalSSZ(&delivery)
+			if err != nil || len(changed) != len(raw) {
+				t.Fatal("changed receipt length", err)
+			}
+			if damage == "malformed envelope" {
+				changed[0] ^= 1
+			}
+			if err := v.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db, err := storage.OpenSignerJournal(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = db.Delete(receivedDeliveryKey(h, 0)); err == nil {
+				err = storage.StoreReceivedDelivery(db, h, 0, at, changed)
+			}
+			if err := errors.Join(err, db.Close()); err != nil {
+				t.Fatal(err)
+			}
+			v = validatorSigner(t, dir, 1)
+			if err := v.CheckInstalledDecision(&sealed.Record); !errors.Is(err, storage.ErrConflictingSigningIntent) {
+				t.Error("incorrect receipt conflict classification", err)
+			}
+			v.OnSigningStage = func(p protocol.SigningPurpose, stage string) { t.Errorf("unexpected %s %s", p, stage) }
+			result, err := f.n.ProduceAuction(t.Context(), &f.clock, v, nil)
+			if !errors.Is(err, storage.ErrConflictingSigningIntent) || !errors.Is(err, consensus.ErrSafetyHalt) || !f.n.Halted() || len(result) != 0 || f.n.Head() != head {
+				t.Error("unsafe recovery", err)
+			}
+			if damage == "candidate" && (err == nil || !strings.Contains(err.Error(), "unattributable delivery")) {
+				t.Error("lost descriptor mismatch", err)
+			}
+			if damage == "substituted proof" {
+				if err := f.replica.CheckSigningHistory(v); !errors.Is(err, storage.ErrConflictingSigningIntent) {
+					t.Error("history accepted changed proof", err)
+				}
+				// Isolate journal retirement from settlement verification.
+				a := rolesigner.SigningRetirement{NetworkInstanceID: sealed.Record.Open.Instance, KeyID: common.Hash(sealed.Record.Open.ValidatorKeyID), Through: h, LastBlockID: f.replica.Head().BlockID, AcceptedID: common.Hash{1}}
+				err := v.ReconcileBatch(1, a, f.replica.signingReplay, func(rolesigner.SigningRetirement) error { return nil }, true)
+				if !errors.Is(err, storage.ErrConflictingSigningIntent) || v.RetiredThrough() != 0 {
+					t.Error("retired damaged receipt", err)
+				}
+			}
+		})
+	}
+}

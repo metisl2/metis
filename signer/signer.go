@@ -747,21 +747,16 @@ func (s *Signer) checkReplayDecision(r *protocol.ReplayRecord, rows ethdb.Batch)
 	if err != nil {
 		return err
 	}
-	// A local Result always requires a delivery receipt. The original
-	// window implies round zero without decoding the candidate again.
-	var required *protocol.DeliveryRecovery
+	// Replay records omit KeyReveal witnesses. A local Result binds both
+	// the authorized window and the required witness prefix in every round.
+	var sealed *ResultMaterials
 	if header != nil {
-		if r.Body.DecisionWindowStart == r.Selection.SignedTime {
-			required = &protocol.DeliveryRecovery{}
-		} else {
-			sealed, err := DecodeResultMaterials(header, materials)
-			if err != nil {
-				return err
-			}
-			required = &sealed.Recovery
+		sealed, err = DecodeResultMaterials(header, materials)
+		if err != nil {
+			return err
 		}
 	}
-	if err := s.checkReplayAuthorization(r, required, nil); err != nil {
+	if err := s.checkReplayAuthorization(r, sealed); err != nil {
 		return err
 	}
 	return s.checkRetiredMaterials(r, rows)
@@ -862,7 +857,7 @@ func (s *Signer) CheckResultAuthorization(r *protocol.Record, isValidator bool, 
 	if isValidator {
 		err = s.checkReplayDecision(&replay, nil)
 	} else {
-		err = s.checkReplayAuthorization(&replay, nil, nil)
+		err = s.checkReplayAuthorization(&replay, nil)
 	}
 	if _, conflict := errors.AsType[decisionConflict](err); !conflict {
 		return err

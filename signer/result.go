@@ -62,7 +62,7 @@ func (s *Signer) prepareResult(slot storage.SigningSlot, header []byte, r *proto
 		if err != nil {
 			return nil, err
 		}
-		if err := s.checkReplayAuthorization(&replay, &sealed.Recovery, r.KeyRevealWitnesses); err != nil {
+		if err := s.checkReplayAuthorization(&replay, sealed); err != nil {
 			return nil, err
 		}
 		return saved, nil
@@ -331,14 +331,18 @@ func (decisionConflict) Unwrap() error { return storage.ErrConflictingSigningInt
 
 // A local sealed Result requires its exact window and receipt, including
 // round zero. Imported decisions without a local duty may lack a receipt.
-func (s *Signer) checkReplayAuthorization(r *protocol.ReplayRecord, required *protocol.DeliveryRecovery, witnesses []protocol.KeyRevealSidecar) error {
+func (s *Signer) checkReplayAuthorization(r *protocol.ReplayRecord, sealed *ResultMaterials) error {
 	h := r.Open.Height
 	round, err := storage.LatestNoticeRound(s.db, h)
 	if err != nil {
 		return err
 	}
 	var notice *protocol.SignedRecoveryNotice
-	if required != nil {
+	var required *protocol.DeliveryRecovery
+	var witnesses []protocol.KeyRevealSidecar
+	if sealed != nil {
+		required = &sealed.Recovery
+		witnesses = sealed.Record.KeyRevealWitnesses
 		if required.RecoveryRound != round || required.WindowStart(r.Selection) != r.Body.DecisionWindowStart {
 			return storage.ErrConflictingSigningIntent
 		}
@@ -438,7 +442,7 @@ func checkDeliveredCandidate(r *protocol.ReplayRecord, observed []byte, witnesse
 	}
 	delivery, err := protocol.DecodeCandidateDelivery(observed, r.Winner.Descriptor)
 	if err != nil {
-		return err
+		return errors.Join(storage.ErrConflictingSigningIntent, err)
 	}
 	if !bytes.Equal(delivery.OriginalInput, r.OriginalInput) {
 		return decisionConflict{errors.New("result differs from durable delivered Candidate")}
