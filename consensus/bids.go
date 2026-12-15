@@ -36,13 +36,17 @@ func (n *Auction) collectAttempt(ctx context.Context, clock Clock, s *rolesigner
 		err = s.SetBidIntakePending(o, false)
 	}
 	if err != nil {
-		closed := s.CloseAttempt(o.Height, o.Attempt)
-		if !errors.Is(closed, rolesigner.ErrAttemptClosed) {
-			return nil, errors.Join(ErrBidIntakeUnresolved, err, closed)
-		}
-		return nil, errors.Join(err, closed)
+		return nil, closeIncompleteAttempt(s, o.Height, o.Attempt, err)
 	}
 	return entries, nil
+}
+
+func closeIncompleteAttempt(s *rolesigner.Signer, height, attempt uint64, cause error) error {
+	closed := s.CloseAttempt(height, attempt)
+	if !errors.Is(closed, rolesigner.ErrAttemptClosed) {
+		return errors.Join(ErrBidIntakeUnresolved, cause, closed)
+	}
+	return errors.Join(cause, closed)
 }
 
 // Only the authenticated parent can establish eligibility for a restored Open.

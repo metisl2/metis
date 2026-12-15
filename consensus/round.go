@@ -97,7 +97,7 @@ type CandidateTransition struct {
 
 func Open(head protocol.Head, validatorKey protocol.KeyRecord, image *genesis.Image, parent *types.Header, publication common.Hash, start, attempt, maxBytes uint64) (protocol.Open, error) {
 	if attempt == 0 || head.H == math.MaxUint64 || start < head.Time || start > math.MaxUint64-8 {
-		return protocol.Open{}, errors.New("invalid Open height or time")
+		return protocol.Open{}, errOpenTime
 	}
 	if maxBytes < protocol.MinCandidateBytes || maxBytes > protocol.MaxCandidateBytes || parent == nil || parent.Root != head.ExecutionRoot || parent.Hash() != head.ExecutionHash || parent.Time == math.MaxUint64 {
 		return protocol.Open{}, errors.New("execution parent unavailable")
@@ -117,6 +117,12 @@ func Open(head protocol.Head, validatorKey protocol.KeyRecord, image *genesis.Im
 	return protocol.Open{ValidatorKeyID: validatorKey.KeyID, Instance: image.ConsensusProfile().Instance, ProtocolProfile: proto, ExecutionProfile: exec, Parent: head, Height: head.H + 1, Attempt: attempt, OpenTime: start, ExecutionTime: executionTime, BidDeadline: start + BidWindowSeconds, SelectionDeadline: start + BidWindowSeconds + SelectionWindowSeconds, RevealWindow: revealWindowSeconds, Pacing: 1, PublicationPlan: publication, HeightContext: contextID, MaxCandidateBytes: maxBytes}, nil
 }
 
+var errOpenMismatch = errors.New("auction Open differs from frozen parent or development profile")
+
+var errOpenByteLimit = errors.New("Open differs from parent byte limit")
+
+var errOpenTime = errors.New("invalid Open height or time")
+
 // ValidateOpenEnvelope returns the execution parent used to reconstruct the Open.
 func (n Round) ValidateOpenEnvelope(o protocol.Open) (*types.Header, error) {
 	parent := n.Chain.CurrentHeader()
@@ -131,10 +137,10 @@ func (n Round) ValidateOpenEnvelope(o protocol.Open) (*types.Header, error) {
 		return nil, err
 	}
 	if o.MaxCandidateBytes != expected.MaxCandidateBytes {
-		return nil, errors.New("Open differs from parent byte limit")
+		return nil, errOpenByteLimit
 	}
 	if expected != o {
-		return nil, errors.New("auction Open differs from frozen parent or development profile")
+		return nil, errOpenMismatch
 	}
 	return parent, nil
 }

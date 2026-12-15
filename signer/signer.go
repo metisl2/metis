@@ -92,7 +92,18 @@ type deadline struct {
 }
 
 func (s *Signer) SignOpen(ctx context.Context, o *protocol.Open, plan []byte) (protocol.NativeSignature, error) {
-	sig, _, err := seal(ctx, s, o.Instance, o.ProtocolProfile, o.Parent.BlockID, o.Height, protocol.OpenSigning, o, plan, nil, nil, o.Attempt)
+	sig, _, err := seal(ctx, s, o.Instance, o.ProtocolProfile, o.Parent.BlockID, o.Height, protocol.OpenSigning, o, plan, nil, func(_ storage.SigningSlot, _ []byte) ([]byte, error) {
+		// Under the same lock as reservation, only replay the Open of an
+		// existing height-wide duty, even for callers outside the coordinator.
+		selected, _, err := s.AuctionDuty(o.Height, o.Attempt)
+		if err != nil {
+			return nil, err
+		}
+		if selected != nil && selected.Record.Open != *o {
+			return nil, storage.ErrConflictingSigningIntent
+		}
+		return plan, nil
+	}, o.Attempt)
 	return sig, err
 }
 
@@ -126,6 +137,49 @@ func DecodeSelectionMaterials(body, raw []byte) (*SelectionMaterials, error) {
 		return nil, storage.ErrConflictingSigningIntent
 	}
 	return &m, nil
+}
+
+// AuctionDuty checks the original Open before any new reservation.
+// The coordinator checks before preparing an Open and seal repeats the check
+// under the signer lock. An unavailable journal remains retryable.
+func (s *Signer) AuctionDuty(height, attempt uint64) (*SelectionMaterials, []byte, error) {
+	body, raw, err := s.Intent(height, protocol.SelectionSigning)
+	if err != nil {
+		return nil, nil, err
+	}
+	if body == nil {
+		return nil, nil, storage.CheckUnsignedOpen(s.db, height, attempt)
+	}
+	selected, err := DecodeSelectionMaterials(body, raw)
+	if err != nil {
+		return nil, nil, errors.Join(storage.ErrConflictingSigningIntent, err)
+	}
+	o := selected.Record.Open
+	active, err := s.ActiveAttempt(height, protocol.FirstAttempt)
+	if err != nil {
+		return nil, nil, err
+	}
+	id, err := o.AuctionID()
+	if err != nil || o.Height != height || o.Attempt != attempt || active != attempt || id != selected.Record.Selection.AuctionID {
+		return nil, nil, storage.ErrConflictingSigningIntent
+	}
+	slot := storage.NewSigningSlot(protocol.OpenSigning, height, attempt)
+	saved, _, err := slot.ReadIntent(s.db)
+	if err != nil {
+		return nil, nil, err
+	}
+	var original protocol.Open
+	if saved == nil || protocol.UnmarshalSSZ(&original, saved) != nil || original != o {
+		return nil, nil, storage.ErrConflictingSigningIntent
+	}
+	signed, err := slot.HasSignature(s.db)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !signed {
+		return nil, nil, storage.ErrInvalidStoredSignature
+	}
+	return selected, raw, nil
 }
 
 func (s *Signer) SignSelection(ctx context.Context, o *protocol.Open, selected *protocol.Selection, materials []byte, clock Clock) (protocol.NativeSignature, bool, error) {

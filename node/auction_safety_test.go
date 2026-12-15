@@ -515,7 +515,7 @@ func TestUnsignedSelectionCutoff(t *testing.T) {
 
 func TestIncompleteBidJournalRecovery(t *testing.T) {
 	img := testgenesis.Approved(t)
-	for _, mode := range []string{"tail", "corrupt SSZ", "missing metadata", "signed", "ineligible", "orphan signature", "winner signature", "selection signature", "open signature", "open commitment", "intent conflict"} {
+	for _, mode := range []string{"tail", "corrupt SSZ", "missing metadata", "signed", "ineligible", "orphan signature", "winner signature", "selection signature", "open signature", "open commitment", "intent conflict", "open envelope corruption", "missing open intent"} {
 		t.Run(mode, func(t *testing.T) {
 			n := installed(t, t.TempDir(), img)
 			dir := t.TempDir()
@@ -528,6 +528,7 @@ func TestIncompleteBidJournalRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			brokenDuty := mode == "orphan signature" || mode == "winner signature" || mode == "selection signature" || mode == "open signature" || mode == "open commitment" || mode == "intent conflict"
+			brokenOpen := mode == "open envelope corruption" || mode == "missing open intent"
 			if mode == "signed" || brokenDuty {
 				const stop = "saved selection"
 				v.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
@@ -564,7 +565,7 @@ func TestIncompleteBidJournalRecovery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if mode != "ineligible" && !brokenDuty {
+			if mode != "ineligible" && !brokenDuty && !brokenOpen {
 				prefix := "bids/"
 				if mode == "missing metadata" {
 					prefix = "bid-journal/"
@@ -593,15 +594,33 @@ func TestIncompleteBidJournalRecovery(t *testing.T) {
 			switch mode {
 			case "orphan signature":
 				err = db.Delete(intentKey)
-			case "open commitment":
+			case "open commitment", "open envelope corruption", "missing open intent":
 				key := binary.BigEndian.AppendUint64([]byte{byte(protocol.OpenSigning)}, o.Height)
 				key = binary.BigEndian.AppendUint64(key, o.Attempt)
 				key = append(key, 0)
+				if mode == "missing open intent" {
+					err = db.Delete(key)
+					break
+				}
 				raw, readErr := db.Get(key)
 				if readErr != nil {
 					t.Fatal(readErr)
 				}
-				raw[0] ^= 1 // request ID, leaving the Open itself intact
+				if mode == "open commitment" {
+					raw[0] ^= 1 // request ID, leaving the Open itself intact
+				} else {
+					original, plan, readErr := storage.NewSigningSlot(protocol.OpenSigning, o.Height, o.Attempt).ReadIntent(db)
+					if readErr != nil {
+						t.Fatal(readErr)
+					}
+					damaged := o
+					damaged.BidDeadline++
+					body, encodeErr := protocol.MarshalSSZ(&damaged)
+					if encodeErr != nil {
+						t.Fatal(encodeErr)
+					}
+					copy(raw[len(raw)-len(plan)-len(original):], body)
+				}
 				err = db.Put(key, raw)
 			case "selection signature", "open signature":
 				if mode == "open signature" {
@@ -654,7 +673,7 @@ func TestIncompleteBidJournalRecovery(t *testing.T) {
 			if readErr != nil {
 				t.Fatal(readErr)
 			}
-			if brokenDuty {
+			if brokenDuty || brokenOpen {
 				if !errors.Is(err, consensus.ErrSelectionRecovery) || !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || attempt != 1 || len(raw) != 0 || n.Head() != o.Parent {
 					t.Fatal("unrecoverable duty", attempt, err)
 				}
@@ -699,5 +718,92 @@ func TestIncompleteBidJournalRecovery(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSelectionRecoveryWithAdvancedAttempt(t *testing.T) {
+	n := installed(t, t.TempDir(), testgenesis.Approved(t))
+	dir := t.TempDir()
+	v := validatorSigner(t, dir, 1)
+	seq := sequencerSigner(t, t.TempDir(), 2)
+	defer func() { _ = n.Close(); _ = seq.Close() }()
+	parent := n.Head()
+	clock := testClock(parent.Time)
+	if _, err := n.ProduceAuction(t.Context(), &clock, v, nil); !errors.Is(err, rolesigner.ErrAttemptClosed) {
+		t.Fatal(err)
+	}
+	var selected protocol.Open
+	const stop = "published selection"
+	n.OnPublicAuction = func(a protocol.PublicAuction) {
+		if a.Winner != nil {
+			selected = a.Open
+			panic(stop)
+		}
+	}
+	func() {
+		defer func() {
+			if recover() != stop || selected.Attempt != 2 {
+				t.Fatal("missing attempt 2 Selection")
+			}
+		}()
+		_, _ = n.Produce(t.Context(), &clock, v, seq, protocol.Input{BidGwei: 12})
+	}()
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := storage.OpenSignerJournal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.AdvanceAttempt(db, selected.Height, 3, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	v = validatorSigner(t, dir, 1)
+	defer func() { _ = v.Close() }()
+	n.OnPublicAuction = func(a protocol.PublicAuction) { t.Errorf("published attempt %d", a.Open.Attempt) }
+	v.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
+		if stage == "signed" {
+			t.Errorf("signed %s", p.String())
+		}
+	}
+	raw, err := n.Produce(t.Context(), &clock, v, seq, protocol.Input{BidGwei: 14})
+	if !errors.Is(err, consensus.ErrSafetyHalt) || !errors.Is(err, consensus.ErrSelectionRecovery) || !n.Halted() || len(raw) != 0 || n.Head() != parent {
+		t.Fatal("unsafe recovery", err)
+	}
+	next := selected
+	next.Attempt = 3
+	if sig, err := v.SignOpen(t.Context(), &next, nil); !errors.Is(err, storage.ErrConflictingSigningIntent) || len(sig) != 0 {
+		t.Errorf("direct Open signed: %v", err)
+	}
+	if body, _, err := v.Intent(selected.Height, protocol.OpenSigning, 3); err != nil || body != nil {
+		t.Fatal("reserved conflicting Open", err)
+	}
+}
+
+func TestOpenRecoveryRetriesMissingParent(t *testing.T) {
+	f := newRequestNodes(t, testgenesis.Approved(t))
+	a := f.n.auction()
+	original, sig, err := a.SignOpen(t.Context(), &f.clock, f.val, protocol.FirstAttempt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain := a.Chain
+	a.Chain = &limitedParentReads{ChainContext: chain}
+	a.Publish = func(*protocol.AuctionRecord) { t.Fatal("published without the execution parent") }
+	if raw, err := a.Produce(t.Context(), &f.clock, f.val, nil); err == nil || err.Error() != "execution parent unavailable" || len(raw) != 0 {
+		t.Fatal("expected retryable parent error", err)
+	}
+	a.Chain = chain
+	f.val.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
+		if stage == "signed" {
+			t.Fatalf("signed %s again", p.String())
+		}
+	}
+	restored, again, err := a.SignOpen(t.Context(), &f.clock, f.val, protocol.FirstAttempt)
+	if err != nil || restored != original || !bytes.Equal(sig, again) {
+		t.Fatal("lost original Open", err)
 	}
 }

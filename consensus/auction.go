@@ -172,6 +172,13 @@ func (n *Auction) run(ctx context.Context, clock Clock, validator *rolesigner.Si
 	if err != nil {
 		return 0, err
 	}
+	selected, materials, err := validator.AuctionDuty(n.Head.H+1, attempt)
+	if errors.Is(err, storage.ErrInterruptedBidIntake) {
+		return 0, closeIncompleteAttempt(validator, n.Head.H+1, attempt, err)
+	}
+	if err != nil {
+		return 0, auctionSigningError(err)
+	}
 	openCtx, end := telemetry.Start(ctx, "auction", "open")
 	r.Open, r.OpenSignature, err = n.SignOpen(openCtx, clock, validator, attempt)
 	end(telemetry.Result(err))
@@ -180,20 +187,16 @@ func (n *Auction) run(ctx context.Context, clock Clock, validator *rolesigner.Si
 	}
 	telemetry.From(ctx).ObserveOpen(r.Open)
 	telemetry.Auction(ctx, r.Open.Height, r.Open.Attempt)
-	n.Publish(r)
 	o := r.Open
 	var scoreTie, amountTie bool
-	body, materials, err := validator.Intent(o.Height, protocol.SelectionSigning)
-	if err != nil {
-		return 0, auctionSigningError(err)
-	} else if body != nil {
-		selected, err := n.recoverSelection(o, body, materials)
-		if err != nil {
+	if selected != nil {
+		if err := n.recoverSelection(o, &selected.Record); err != nil {
 			return 0, err
 		}
 		r.Record = selected.Record
 		scoreTie, amountTie = selected.ScoreTie, selected.AmountTie
 	} else {
+		n.Publish(r)
 		bidCtx, finish := telemetry.Start(ctx, "auction", "bid")
 		selectedOffer, frozen, err := n.freezeAttempt(bidCtx, clock, validator, offers, r)
 		result := telemetry.Result(err)
@@ -249,25 +252,20 @@ func auctionSigningError(err error) error {
 
 // SignOpen has validated the saved Open against the parent and local plan.
 // Check the original winner and signed commitment before resuming the duty.
-func (n *Auction) recoverSelection(o protocol.Open, body, materials []byte) (*rolesigner.SelectionMaterials, error) {
-	selected, err := rolesigner.DecodeSelectionMaterials(body, materials)
-	if err != nil {
-		return nil, errors.Join(ErrSelectionRecovery, err)
-	}
-	r := &selected.Record
+func (n *Auction) recoverSelection(o protocol.Open, r *protocol.Record) error {
 	if r.Open != o {
-		return nil, errors.Join(ErrSelectionRecovery, errors.New("stored selection differs from signed open"))
+		return errors.Join(ErrSelectionRecovery, storage.ErrConflictingSigningIntent)
 	}
 	if err := VerifySelection(o, r.Winner.Bid, r.Selection); err != nil {
-		return nil, errors.Join(ErrSelectionRecovery, err)
+		return errors.Join(ErrSelectionRecovery, err)
 	}
 	if err := n.validateWinner(r); err != nil {
 		if errors.Is(err, protocol.ErrPublicKeyUnavailable) {
-			return nil, err
+			return err
 		}
-		return nil, errors.Join(ErrSelectionRecovery, err)
+		return errors.Join(ErrSelectionRecovery, err)
 	}
-	return selected, nil
+	return nil
 }
 
 func (n *Auction) freezeAttempt(ctx context.Context, clock Clock, validator *rolesigner.Signer, offers []Offer, r *protocol.AuctionRecord) (*Offer, frozenBids, error) {
@@ -325,9 +323,11 @@ func (n *Auction) SignOpen(ctx context.Context, clock Clock, s *rolesigner.Signe
 			return
 		}
 		if _, err = n.ValidateOpen(o); err != nil {
+			if errors.Is(err, errOpenMismatch) || errors.Is(err, errOpenByteLimit) || errors.Is(err, errOpenTime) {
+				err = errors.Join(storage.ErrConflictingSigningIntent, err)
+			}
 			return
 		}
-
 	} else {
 		o, err = n.PrepareOpen(ctx, clock, s, attempt)
 		if err != nil {

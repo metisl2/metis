@@ -573,7 +573,9 @@ func TestBidIntakeClosureFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = n.Close() }()
+	n.OnPublicAuction = func(a protocol.PublicAuction) { t.Fatalf("republished interrupted attempt %d", a.Open.Attempt) }
 	raw, err = n.ProduceAuction(t.Context(), &clock, v, nil)
+	n.OnPublicAuction = nil
 	if !errors.Is(err, rolesigner.ErrAttemptClosed) || len(raw) != 0 || n.Halted() || n.Head() != parent {
 		t.Errorf("restart selected stale prefix: %v", err)
 	}

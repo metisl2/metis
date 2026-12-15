@@ -49,7 +49,7 @@ func stageNewBidJournal(db ethdb.KeyValueReader, b ethdb.Batch, body []byte) err
 		return err
 	}
 	if exists {
-		return errors.New("bid journal without Open intent")
+		return errors.Join(ErrConflictingSigningIntent, errors.New("bid journal without Open intent"))
 	}
 	id, err := o.AuctionID()
 	if err != nil {
@@ -57,6 +57,29 @@ func stageNewBidJournal(db ethdb.KeyValueReader, b ethdb.Batch, body []byte) err
 	}
 	j := BidJournal{Version: bidJournalVersion, AuctionID: id}
 	return j.stage(b, o.Height, o.Attempt)
+}
+
+var ErrInterruptedBidIntake = errors.New("interrupted bid intake")
+
+// CheckUnsignedOpen runs only after excluding a Selection. A journal and
+// its Open intent are created together, before any bid can be received.
+func CheckUnsignedOpen(db ethdb.KeyValueReader, height, attempt uint64) error {
+	raw, err := readOptional(db, auctionKey(bidJournalPrefix, height, attempt))
+	if err != nil || raw == nil {
+		return err
+	}
+	exists, err := db.Has(NewSigningSlot(protocol.OpenSigning, height, attempt).intentKey())
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return ErrConflictingSigningIntent
+	}
+	var j BidJournal
+	if err := protocol.UnmarshalSSZ(&j, raw); err != nil || j.Version != bidJournalVersion || j.IntakePending {
+		return ErrInterruptedBidIntake
+	}
+	return nil
 }
 
 func ReadBidJournal(db ethdb.KeyValueReader, o protocol.Open) (BidJournal, error) {

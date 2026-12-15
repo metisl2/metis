@@ -116,6 +116,10 @@ func (s SigningSlot) Reserve(db ethdb.KeyValueStore, parent, requestID common.Ha
 	return false, db.SyncKeyValue()
 }
 
+func (s SigningSlot) HasSignature(db ethdb.KeyValueReader) (bool, error) {
+	return db.Has(s.signatureKey())
+}
+
 func (s SigningSlot) ReadSignature(db ethdb.KeyValueStore) (*protocol.NativeSignature, error) {
 	raw, err := readOptional(db, s.signatureKey())
 	if err != nil || raw == nil {
@@ -142,7 +146,7 @@ func (s SigningSlot) ReadIntent(db ethdb.KeyValueReader) (body, materials []byte
 	}
 	if raw == nil {
 		if s.key[0] == byte(protocol.SelectionSigning) {
-			signed, err := db.Has(s.signatureKey())
+			signed, err := s.HasSignature(db)
 			if err != nil {
 				return nil, nil, err
 			}
