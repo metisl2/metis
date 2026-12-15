@@ -192,11 +192,7 @@ func applyReplayInput(ctx context.Context, n *metisnode.Node, history string, he
 		if err != nil {
 			return err
 		}
-		equal, err := installed.EqualInputs(input)
-		if err != nil {
-			return err
-		}
-		if !equal {
+		if !installed.EqualInputs(input) {
 			return errors.New("installed record differs from accepted replay inputs")
 		}
 		return nil

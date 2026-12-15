@@ -108,11 +108,7 @@ func readSignedReplay(dir string, height uint64, expected protocol.ReplayRecord)
 	if err != nil {
 		return nil, err
 	}
-	equal, err := inputs.EqualInputs(&expected)
-	if err != nil {
-		return nil, err
-	}
-	if !equal {
+	if !inputs.EqualInputs(&expected) {
 		return nil, errors.New("signed record differs from published replay inputs")
 	}
 	return raw, nil

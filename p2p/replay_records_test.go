@@ -109,8 +109,8 @@ func TestCanonicalReplayTransport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if equal, err := input.EqualInputs(got); !equal || err != nil {
-		t.Fatal("record changed", err)
+	if !input.EqualInputs(got) {
+		t.Fatal("record changed")
 	}
 	if _, err := client.FetchBundle(t.Context(), server.ID(), q.Height); err == nil {
 		t.Fatal("unsigned object served as signed bundle")

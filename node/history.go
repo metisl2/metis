@@ -173,11 +173,7 @@ func (n *History) verifyRecordRepresentation(prior *protocol.ReplayRecord, r *pr
 	if err != nil {
 		return err
 	}
-	equal, err := prior.EqualInputs(&b)
-	if err != nil {
-		return err
-	}
-	if !equal {
+	if !prior.EqualInputs(&b) {
 		return errors.New("record differs from installed or pending history")
 	}
 	// The canonical objects and responsibilities are identical. Independently

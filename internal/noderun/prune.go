@@ -352,8 +352,7 @@ func (s *service) replayProvenArchiveHeight(ctx context.Context, id peer.ID, cur
 	if err != nil {
 		return cur, nil, err
 	}
-	equal, err := local.EqualInputs(r)
-	if err != nil || !equal {
+	if !local.EqualInputs(r) {
 		return cur, nil, errors.New("archive canonical replay differs from installed evidence")
 	}
 	next, _, err := view.AdvanceProvenArchiveCursor(ctx, cur, r, b)
