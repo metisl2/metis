@@ -63,20 +63,22 @@ var ErrInterruptedBidIntake = errors.New("interrupted bid intake")
 
 // CheckUnsignedOpen runs only after excluding a Selection. A journal and
 // its Open intent are created together, before any bid can be received.
-func CheckUnsignedOpen(db ethdb.KeyValueReader, height, attempt uint64) error {
-	raw, err := readOptional(db, auctionKey(bidJournalPrefix, height, attempt))
-	if err != nil || raw == nil {
-		return err
+func CheckUnsignedOpen(db ethdb.KeyValueReader, height, attempt uint64, saved *protocol.Open) error {
+	if saved == nil {
+		exists, err := db.Has(auctionKey(bidJournalPrefix, height, attempt))
+		if err != nil {
+			return err
+		}
+		if exists {
+			return ErrConflictingSigningIntent
+		}
+		return nil
 	}
-	exists, err := db.Has(NewSigningSlot(protocol.OpenSigning, height, attempt).intentKey())
+	j, err := ReadBidJournal(db, *saved)
 	if err != nil {
 		return err
 	}
-	if !exists {
-		return ErrConflictingSigningIntent
-	}
-	var j BidJournal
-	if err := protocol.UnmarshalSSZ(&j, raw); err != nil || j.Version != bidJournalVersion || j.IntakePending {
+	if j.IntakePending {
 		return ErrInterruptedBidIntake
 	}
 	return nil
@@ -89,20 +91,20 @@ func ReadBidJournal(db ethdb.KeyValueReader, o protocol.Open) (BidJournal, error
 		return j, err
 	}
 	if raw == nil {
-		return j, errors.New("missing bid journal metadata")
+		return j, fmt.Errorf("%w: missing bid journal metadata", ErrInterruptedBidIntake)
 	}
 	if err = protocol.UnmarshalSSZ(&j, raw); err != nil {
-		return j, fmt.Errorf("invalid bid journal metadata: %w", err)
+		return j, fmt.Errorf("%w: invalid bid journal metadata: %w", ErrInterruptedBidIntake, err)
 	}
 	if j.Version != bidJournalVersion {
-		return j, fmt.Errorf("unsupported bid journal version %d", j.Version)
+		return j, fmt.Errorf("%w: unsupported bid journal version %d", ErrInterruptedBidIntake, j.Version)
 	}
 	id, err := o.AuctionID()
 	if err != nil {
 		return j, err
 	}
 	if j.AuctionID != id {
-		return j, errors.New("bid journal auction mismatch")
+		return j, fmt.Errorf("%w: bid journal auction mismatch", ErrInterruptedBidIntake)
 	}
 	return j, nil
 }

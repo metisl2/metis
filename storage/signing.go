@@ -140,31 +140,37 @@ func (s SigningSlot) StoreSignature(db ethdb.KeyValueStore, sig protocol.NativeS
 }
 
 func (s SigningSlot) ReadIntent(db ethdb.KeyValueReader) (body, materials []byte, err error) {
+	_, body, materials, err = s.ReadIntentWithID(db)
+	return
+}
+
+func (s SigningSlot) ReadIntentWithID(db ethdb.KeyValueReader) (request common.Hash, body, materials []byte, err error) {
 	raw, err := readOptional(db, s.intentKey())
 	if err != nil {
-		return nil, nil, err
+		return request, nil, nil, err
 	}
 	if raw == nil {
 		if s.key[0] == byte(protocol.SelectionSigning) {
 			signed, err := s.HasSignature(db)
 			if err != nil {
-				return nil, nil, err
+				return request, nil, nil, err
 			}
 			if signed {
-				return nil, nil, errors.Join(ErrConflictingSigningIntent, errors.New("selection signature without intent"))
+				return request, nil, nil, errors.Join(ErrConflictingSigningIntent, errors.New("selection signature without intent"))
 			}
 		}
-		return nil, nil, nil
+		return request, nil, nil, nil
 	}
 	if len(raw) < common.HashLength+8 {
-		return nil, nil, errors.Join(ErrConflictingSigningIntent, errors.New("truncated signing intent"))
+		return request, nil, nil, errors.Join(ErrConflictingSigningIntent, errors.New("truncated signing intent"))
 	}
+	copy(request[:], raw[:common.HashLength])
 	raw = raw[common.HashLength:]
 	size := binary.LittleEndian.Uint64(raw)
 	if size > uint64(len(raw))-8 {
-		return nil, nil, errors.Join(ErrConflictingSigningIntent, errors.New("truncated sealed object"))
+		return request, nil, nil, errors.Join(ErrConflictingSigningIntent, errors.New("truncated sealed object"))
 	}
-	return raw[8 : 8+size], raw[8+size:], nil
+	return request, raw[8 : 8+size], raw[8+size:], nil
 }
 
 // BidIntentQuotes includes reserved revisions even if signing was interrupted.

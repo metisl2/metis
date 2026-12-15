@@ -795,3 +795,66 @@ func TestSafeSignerDecisionWindow(t *testing.T) {
 		t.Fatalf("could not repeat original completed Notice: %v", err)
 	}
 }
+
+func TestSignOpenAttemptLifecycle(t *testing.T) {
+	private, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := testkeys.Key{Private: private}
+	for _, tc := range []struct {
+		name    string
+		advance bool
+		attempt uint64
+		allowed bool
+	}{
+		{"future attempt", false, 2, false},
+		{"closed attempt", true, 1, false},
+		{"confirmed advance", true, 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			s, err := signer.Open(dir, key.Backend(), key.PublicKey(), l1source.ArchivedFacts{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			o := protocol.Open{Height: 1, Attempt: 1, ProtocolProfile: testkeys.Profile}
+			if _, err := s.SignOpen(t.Context(), &o, nil); err != nil {
+				t.Fatal(err)
+			}
+			if tc.advance {
+				if err := s.CloseAttempt(1, 1); !errors.Is(err, signer.ErrAttemptClosed) {
+					t.Fatal(err)
+				}
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			s, err = signer.Open(dir, key.Backend(), key.PublicKey(), l1source.ArchivedFacts{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = s.Close() }()
+			o.Attempt = tc.attempt
+			sig, err := s.SignOpen(t.Context(), &o, nil)
+			if tc.allowed {
+				if err != nil || protocol.VerifySignature(protocol.SignaturePolicyFor(o.ProtocolProfile), protocol.OpenSigning, &o, sig, key.PublicKey()) != nil {
+					t.Fatal("missing valid successor", err)
+				}
+				return
+			}
+			if !errors.Is(err, storage.ErrConflictingSigningIntent) || len(sig) != 0 {
+				t.Fatal("returned inactive Open", err)
+			}
+			if !tc.advance {
+				if body, _, err := s.Intent(1, protocol.OpenSigning, 2); err != nil || body != nil {
+					t.Fatal("reserved future Open", err)
+				}
+				o.Attempt = 1
+				if _, _, err := s.SignSelection(t.Context(), &o, &protocol.Selection{}, nil, clock(0)); err != nil {
+					t.Fatal("active Selection blocked", err)
+				}
+			}
+		})
+	}
+}

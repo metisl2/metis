@@ -172,7 +172,7 @@ func (n *Auction) run(ctx context.Context, clock Clock, validator *rolesigner.Si
 	if err != nil {
 		return 0, err
 	}
-	selected, materials, err := validator.AuctionDuty(n.Head.H+1, attempt)
+	duty, err := validator.AuctionDuty(n.Head.H+1, attempt)
 	if errors.Is(err, storage.ErrInterruptedBidIntake) {
 		return 0, closeIncompleteAttempt(validator, n.Head.H+1, attempt, err)
 	}
@@ -180,7 +180,7 @@ func (n *Auction) run(ctx context.Context, clock Clock, validator *rolesigner.Si
 		return 0, auctionSigningError(err)
 	}
 	openCtx, end := telemetry.Start(ctx, "auction", "open")
-	r.Open, r.OpenSignature, err = n.SignOpen(openCtx, clock, validator, attempt)
+	r.Open, r.OpenSignature, err = n.signOpen(openCtx, clock, validator, attempt, duty.Open)
 	end(telemetry.Result(err))
 	if err != nil {
 		return 0, auctionSigningError(err)
@@ -189,7 +189,8 @@ func (n *Auction) run(ctx context.Context, clock Clock, validator *rolesigner.Si
 	telemetry.Auction(ctx, r.Open.Height, r.Open.Attempt)
 	o := r.Open
 	var scoreTie, amountTie bool
-	if selected != nil {
+	materials := duty.Materials
+	if selected := duty.Selection; selected != nil {
 		if err := n.recoverSelection(o, &selected.Record); err != nil {
 			return 0, err
 		}
@@ -313,15 +314,16 @@ func (n *Auction) freezeAttempt(ctx context.Context, clock Clock, validator *rol
 }
 
 func (n *Auction) SignOpen(ctx context.Context, clock Clock, s *rolesigner.Signer, attempt uint64) (o protocol.Open, sig protocol.NativeSignature, err error) {
-	saved, _, err := s.Intent(n.Head.H+1, protocol.OpenSigning, attempt)
+	duty, err := s.AuctionDuty(n.Head.H+1, attempt)
 	if err != nil {
 		return
 	}
+	return n.signOpen(ctx, clock, s, attempt, duty.Open)
+}
+
+func (n *Auction) signOpen(ctx context.Context, clock Clock, s *rolesigner.Signer, attempt uint64, saved *protocol.Open) (o protocol.Open, sig protocol.NativeSignature, err error) {
 	if saved != nil {
-		if err = protocol.UnmarshalSSZ(&o, saved); err != nil || o.Height != n.Head.H+1 || o.Attempt != attempt {
-			err = errors.Join(storage.ErrConflictingSigningIntent, err)
-			return
-		}
+		o = *saved
 		if _, err = n.ValidateOpen(o); err != nil {
 			if errors.Is(err, errOpenMismatch) || errors.Is(err, errOpenByteLimit) || errors.Is(err, errOpenTime) {
 				err = errors.Join(storage.ErrConflictingSigningIntent, err)

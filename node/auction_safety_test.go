@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -515,7 +516,7 @@ func TestUnsignedSelectionCutoff(t *testing.T) {
 
 func TestIncompleteBidJournalRecovery(t *testing.T) {
 	img := testgenesis.Approved(t)
-	for _, mode := range []string{"tail", "corrupt SSZ", "missing metadata", "signed", "ineligible", "orphan signature", "winner signature", "selection signature", "open signature", "open commitment", "intent conflict", "open envelope corruption", "missing open intent"} {
+	for _, mode := range []string{"tail", "corrupt SSZ", "missing metadata", "wrong journal auction", "signed", "ineligible", "orphan signature", "winner signature", "selection signature", "open signature", "open commitment", "intent conflict", "open envelope corruption", "publication plan corruption", "unsigned plan corruption", "missing open intent"} {
 		t.Run(mode, func(t *testing.T) {
 			n := installed(t, t.TempDir(), img)
 			dir := t.TempDir()
@@ -528,7 +529,8 @@ func TestIncompleteBidJournalRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			brokenDuty := mode == "orphan signature" || mode == "winner signature" || mode == "selection signature" || mode == "open signature" || mode == "open commitment" || mode == "intent conflict"
-			brokenOpen := mode == "open envelope corruption" || mode == "missing open intent"
+			brokenOpen := mode == "open envelope corruption" || mode == "publication plan corruption" || mode == "unsigned plan corruption" || mode == "missing open intent"
+			brokenJournal := mode == "missing metadata" || mode == "wrong journal auction"
 			if mode == "signed" || brokenDuty {
 				const stop = "saved selection"
 				v.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
@@ -567,7 +569,7 @@ func TestIncompleteBidJournalRecovery(t *testing.T) {
 			}
 			if mode != "ineligible" && !brokenDuty && !brokenOpen {
 				prefix := "bids/"
-				if mode == "missing metadata" {
+				if brokenJournal {
 					prefix = "bid-journal/"
 				}
 				it := db.NewIterator([]byte(prefix), nil)
@@ -579,9 +581,21 @@ func TestIncompleteBidJournalRecovery(t *testing.T) {
 				if last == nil {
 					t.Fatal("missing fixture row")
 				}
-				if mode == "corrupt SSZ" {
+				switch mode {
+				case "wrong journal auction":
+					j, readErr := storage.ReadBidJournal(db, o)
+					if readErr != nil {
+						t.Fatal(readErr)
+					}
+					j.AuctionID[0] ^= 1
+					raw, encodeErr := protocol.MarshalSSZ(&j)
+					if encodeErr != nil {
+						t.Fatal(encodeErr)
+					}
+					err = db.Put(last, raw)
+				case "corrupt SSZ":
 					err = db.Put(last, make([]byte, 8))
-				} else {
+				default:
 					err = db.Delete(last)
 				}
 				if err != nil {
@@ -594,7 +608,7 @@ func TestIncompleteBidJournalRecovery(t *testing.T) {
 			switch mode {
 			case "orphan signature":
 				err = db.Delete(intentKey)
-			case "open commitment", "open envelope corruption", "missing open intent":
+			case "open commitment", "open envelope corruption", "publication plan corruption", "unsigned plan corruption", "missing open intent":
 				key := binary.BigEndian.AppendUint64([]byte{byte(protocol.OpenSigning)}, o.Height)
 				key = binary.BigEndian.AppendUint64(key, o.Attempt)
 				key = append(key, 0)
@@ -614,7 +628,11 @@ func TestIncompleteBidJournalRecovery(t *testing.T) {
 						t.Fatal(readErr)
 					}
 					damaged := o
-					damaged.BidDeadline++
+					if mode == "publication plan corruption" || mode == "unsigned plan corruption" {
+						damaged.PublicationPlan[0] ^= 1
+					} else {
+						damaged.BidDeadline++
+					}
 					body, encodeErr := protocol.MarshalSSZ(&damaged)
 					if encodeErr != nil {
 						t.Fatal(encodeErr)
@@ -622,6 +640,10 @@ func TestIncompleteBidJournalRecovery(t *testing.T) {
 					copy(raw[len(raw)-len(plan)-len(original):], body)
 				}
 				err = db.Put(key, raw)
+				if err == nil && mode == "unsigned plan corruption" {
+					key[len(key)-1] = 1 // retain only the reserved Open intent
+					err = db.Delete(key)
+				}
 			case "selection signature", "open signature":
 				if mode == "open signature" {
 					slot = storage.NewSigningSlot(protocol.OpenSigning, o.Height, o.Attempt)
@@ -663,7 +685,13 @@ func TestIncompleteBidJournalRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			v = validatorSigner(t, dir, 1)
+			if brokenJournal || brokenOpen {
+				n.OnPublicAuction = func(a protocol.PublicAuction) { t.Errorf("published unusable Open %d", a.Open.Attempt) }
+			}
 			v.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
+				if (brokenJournal || brokenOpen) && p == protocol.OpenSigning {
+					t.Errorf("entered Open signing stage %s", stage)
+				}
 				if p == protocol.SelectionSigning && stage == "signed" {
 					t.Fatal("new selection signature")
 				}
@@ -797,6 +825,13 @@ func TestOpenRecoveryRetriesMissingParent(t *testing.T) {
 		t.Fatal("expected retryable parent error", err)
 	}
 	a.Chain = chain
+	planned := a.Planned
+	unavailable := errors.New("L1 history temporarily unavailable")
+	a.Planned = func(common.Hash) (l1source.Anchor, error) { return l1source.Anchor{}, unavailable }
+	if raw, err := a.Produce(t.Context(), &f.clock, f.val, nil); !errors.Is(err, unavailable) || errors.Is(err, consensus.ErrSelectionRecovery) || len(raw) != 0 {
+		t.Fatal("expected retryable plan lookup", err)
+	}
+	a.Planned = planned
 	f.val.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
 		if stage == "signed" {
 			t.Fatalf("signed %s again", p.String())
