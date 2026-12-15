@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"math"
 	"os"
 	"strconv"
@@ -159,10 +160,10 @@ func TestResultBodyEqual(t *testing.T) {
 		if !body.Equal(body) {
 			t.Fatal("identical fields compared unequal")
 		}
-		if _, err := body.KeyRevealFault(); err != protocol.ErrKeyRevealFaultLocator {
+		if _, err := body.KeyRevealFault(); !errors.Is(err, protocol.ErrKeyRevealFaultLocator) {
 			t.Fatalf("invalid evidence passed validation: %v", err)
 		}
-		if _, err := body.MarshalSSZ(); err != protocol.ErrKeyRevealFaultLocator {
+		if _, err := body.MarshalSSZ(); !errors.Is(err, protocol.ErrKeyRevealFaultLocator) {
 			t.Fatalf("invalid evidence passed encoding: %v", err)
 		}
 	}

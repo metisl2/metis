@@ -418,12 +418,11 @@ func (s *Signer) checkDelivery(r *protocol.ReplayRecord, local *ResultMaterials)
 			return decisionConflict{errors.New("result conflicts with durable delivery judgment")}
 		}
 		if len(obs.Input) == 0 && len(r.OriginalInput) == 0 {
-			if err := obs.CheckAbsence(s.db, r, recovery, end); err != nil {
-				return err
-			}
-			continue
+			err = obs.CheckAbsence(s.db, r, recovery, end)
+		} else {
+			err = checkDeliveredCandidate(r, obs.Input, local)
 		}
-		if err := checkDeliveredCandidate(r, obs.Input, local); err != nil {
+		if err != nil {
 			return err
 		}
 	}
