@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/rlp"
@@ -389,7 +390,7 @@ func TestImportedHistoryConflictsWithSigner(t *testing.T) {
 	if err = n.Import(t.Context(), fork); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = n.Produce(t.Context(), &clock, signerA, seq, protocol.Input{BidGwei: 1}); err == nil || err.Error() != "installed history conflicts with METIS_SELECTION_SIGN intent at height 1" {
+	if _, err = n.Produce(t.Context(), &clock, signerA, seq, protocol.Input{BidGwei: 1}); !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || !strings.Contains(err.Error(), "installed history conflicts with METIS_SELECTION_SIGN intent at height 1") {
 		t.Fatalf("conflicting installed history: %v", err)
 	}
 	open, _, err := signerA.Intent(2, protocol.OpenSigning, protocol.FirstAttempt)

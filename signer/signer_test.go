@@ -475,7 +475,7 @@ func TestBidIntakeFailedBatches(t *testing.T) {
 	defer func() { _ = db.Close() }()
 	s = &Signer{db: db}
 	j, err := storage.ReadBidJournal(db, o)
-	if err != nil || !j.IntakePending || j.Total != 1 {
+	if err != nil || j.Intake != storage.IntakePending || j.Total != 1 {
 		t.Fatal("lost pending state", j, err)
 	}
 	if err := s.SetBidIntakePending(o, true); err == nil {

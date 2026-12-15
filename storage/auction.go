@@ -17,13 +17,19 @@ const proposalWorkPrefix = "bid-work/"
 const bidJournalPrefix = "bid-journal/"
 const bidJournalVersion = 1
 
+const (
+	IntakeNotStarted uint8 = iota
+	IntakePending
+	IntakeComplete
+)
+
 // BidJournal is local to a signed Open. Its total detects a missing suffix
 // even if every counter for the missing members was also lost.
 type BidJournal struct {
-	Version       uint8
-	AuctionID     common.Hash
-	Total         uint64
-	IntakePending bool
+	Version   uint8
+	AuctionID common.Hash
+	Total     uint64
+	Intake    uint8
 }
 
 func auctionKey(namespace string, height, attempt uint64) []byte {
@@ -61,27 +67,27 @@ func stageNewBidJournal(db ethdb.KeyValueReader, b ethdb.Batch, body []byte) err
 
 var ErrInterruptedBidIntake = errors.New("interrupted bid intake")
 
-// CheckUnsignedOpen runs only after excluding a Selection. A journal and
+// CheckUnsignedOpen reports completed intake only before a Selection exists. A journal and
 // its Open intent are created together, before any bid can be received.
-func CheckUnsignedOpen(db ethdb.KeyValueReader, height, attempt uint64, saved *protocol.Open) error {
+func CheckUnsignedOpen(db ethdb.KeyValueReader, height, attempt uint64, saved *protocol.Open) (bool, error) {
 	if saved == nil {
 		exists, err := db.Has(auctionKey(bidJournalPrefix, height, attempt))
 		if err != nil {
-			return err
+			return false, err
 		}
 		if exists {
-			return ErrConflictingSigningIntent
+			return false, ErrConflictingSigningIntent
 		}
-		return nil
+		return false, nil
 	}
 	j, err := ReadBidJournal(db, *saved)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if j.IntakePending {
-		return ErrInterruptedBidIntake
+	if j.Intake == IntakePending {
+		return false, ErrInterruptedBidIntake
 	}
-	return nil
+	return j.Intake == IntakeComplete, nil
 }
 
 func ReadBidJournal(db ethdb.KeyValueReader, o protocol.Open) (BidJournal, error) {
@@ -95,6 +101,9 @@ func ReadBidJournal(db ethdb.KeyValueReader, o protocol.Open) (BidJournal, error
 	}
 	if err = protocol.UnmarshalSSZ(&j, raw); err != nil {
 		return j, fmt.Errorf("%w: invalid bid journal metadata: %w", ErrInterruptedBidIntake, err)
+	}
+	if j.Intake > IntakeComplete {
+		return j, ErrInterruptedBidIntake
 	}
 	if j.Version != bidJournalVersion {
 		return j, fmt.Errorf("%w: unsupported bid journal version %d", ErrInterruptedBidIntake, j.Version)
@@ -116,10 +125,13 @@ func SetBidIntakePending(db ethdb.KeyValueStore, o protocol.Open, pending bool) 
 	if err != nil {
 		return err
 	}
-	if j.IntakePending == pending {
+	if (j.Intake == IntakePending) == pending {
 		return errors.New("unmatched bid intake boundary")
 	}
-	j.IntakePending = pending
+	j.Intake = IntakeComplete
+	if pending {
+		j.Intake = IntakePending
+	}
 	raw, err := protocol.MarshalSSZ(&j)
 	if err != nil {
 		return err

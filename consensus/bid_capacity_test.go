@@ -91,9 +91,32 @@ func TestSelectionAndCloseAreExclusive(t *testing.T) {
 	for _, closeFirst := range []bool{true, false} {
 		s := validatorSigner(t, t.TempDir(), 1)
 		o := protocol.Open{Height: 1, Attempt: 1, SelectionDeadline: 7, ProtocolProfile: testkeys.Profile}
+		o.ValidatorKeyID = s.Key().ID(protocol.NetworkInstanceID{})
+		if _, err := s.SignOpen(t.Context(), &o, nil); err != nil {
+			t.Fatal(err)
+		}
+		for _, pending := range []bool{true, false} {
+			if err := s.SetBidIntakePending(o, pending); err != nil {
+				t.Fatal(err)
+			}
+		}
+		id, err := o.AuctionID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := protocol.Record{Open: o}
+		r.Winner.Bid.AuctionID = id
+		r.Selection, err = selection(&o, &r.Winner.Bid, 7)
+		if err != nil {
+			t.Fatal(err)
+		}
+		materials, err := protocol.MarshalSSZ(&rolesigner.SelectionMaterials{Record: r})
+		if err != nil {
+			t.Fatal(err)
+		}
 		clock := testClock(7)
 		sign := func() error {
-			_, _, err := s.SignSelection(t.Context(), &o, &protocol.Selection{SignedTime: 7}, []byte{1}, &clock)
+			_, _, err := s.SignSelection(t.Context(), &o, &r.Selection, materials, &clock)
 			return err
 		}
 		if closeFirst {

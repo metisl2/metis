@@ -156,21 +156,6 @@ func (s *Signer) completedSelection(height uint64) (*protocol.Record, error) {
 		r.Open.ValidatorKeyID != s.publicKey.ID(protocol.NetworkInstanceID(r.Open.Instance)) {
 		return nil, errors.New("invalid completed Selection signing duty")
 	}
-	auction, err := r.Open.AuctionID()
-	if err != nil {
-		return nil, err
-	}
-	bid, err := r.Winner.Bid.BidID()
-	if err != nil {
-		return nil, err
-	}
-	if auction != r.Selection.AuctionID || auction != r.Winner.Bid.AuctionID || bid != r.Selection.WinningBid ||
-		r.Selection.SignedTime < r.Open.BidDeadline || r.Selection.SignedTime > r.Open.SelectionDeadline {
-		return nil, errors.New("invalid Selection identity or time")
-	}
-	if _, err := protocol.DecisionDeadline(r.Open, r.Selection, r.Selection.SignedTime); err != nil {
-		return nil, err
-	}
 	return r, nil
 }
 
@@ -280,6 +265,8 @@ func (s *Signer) checkRecoveryHistory(height, round uint64) error {
 }
 
 type decisionConflict struct{ error }
+
+func (decisionConflict) Unwrap() error { return storage.ErrConflictingSigningIntent }
 
 func (s *Signer) checkReplayAuthorization(r *protocol.ReplayRecord) error {
 	h := r.Open.Height

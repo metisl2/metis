@@ -145,11 +145,11 @@ func TestLateSelectionResponse(t *testing.T) {
 		}
 		return s
 	}
-	o := protocol.Open{ProtocolProfile: testkeys.Profile, Height: 1, Attempt: 1, SelectionDeadline: backend.now}
-	sel := protocol.Selection{SignedTime: backend.now}
+	r, materials := prepareSelection(t, dir, testkeys.Key{Private: key}, backend.now)
+	o, sel := r.Open, r.Selection
 	for _, stage := range []string{"initial response", "restart"} {
 		s := open()
-		sig, _, err := s.SignSelection(t.Context(), &o, &sel, nil, backend)
+		sig, _, err := s.SignSelection(t.Context(), &o, &sel, materials, backend)
 		if err == nil || err.Error() != protocol.SelectionSigning.String()+" signing deadline passed" || len(sig) != 0 {
 			t.Fatalf("%s: accepted late selection: %v", stage, err)
 		}
@@ -199,16 +199,15 @@ func TestL1ConflictGuardStopsInFlightAuction(t *testing.T) {
 		}
 		return nil
 	}
-	open := protocol.Open{ProtocolProfile: testkeys.Profile, Height: 1, Attempt: 1, SelectionDeadline: 10}
-	if _, err := s.SignOpen(t.Context(), &open, nil); err != nil {
-		t.Fatal(err)
-	}
+	open := protocol.Open{ProtocolProfile: testkeys.Profile, Height: 1, Attempt: 1, ValidatorKeyID: s.Key().ID(protocol.NetworkInstanceID{}), BidDeadline: 8, SelectionDeadline: 10, RevealWindow: 2}
+	completeIntake(t, s, open)
+	r := selectionRecord(t, open, 9)
 	s.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
 		if p == protocol.SelectionSigning && stage == "intent" {
 			halt = true
 		}
 	}
-	if _, _, err := s.SignSelection(t.Context(), &open, &protocol.Selection{}, nil, clock(9)); !errors.Is(err, l1source.ErrFinalityConflict) {
+	if _, _, err := s.SignSelection(t.Context(), &open, &r.Selection, selectionBytes(t, r), clock(9)); !errors.Is(err, l1source.ErrFinalityConflict) {
 		t.Fatalf("selection after conflict: %v", err)
 	}
 	if _, err := s.SignResult(t.Context(), &protocol.Record{Header: protocol.ResultHeader{Height: open.Height}}, 0); !errors.Is(err, l1source.ErrFinalityConflict) {
@@ -285,8 +284,11 @@ func TestRemoteSigningRecovery(t *testing.T) {
 	for _, name := range []string{"before dispatch", "response lost", "response before fsync", "persisted", "explicit refusal", "late", "safety guard"} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
-			r := &protocol.Record{Header: protocol.ResultHeader{Height: 1, Time: 14}}
-			if name != "late" {
+			var r *protocol.Record
+			var materials []byte
+			if name == "late" {
+				r, materials = prepareSelection(t, dir, key, 9)
+			} else {
 				r = sealSelectionForResult(t, dir, key, true, nil)
 			}
 			backend := &remoteKey{LocalKey: key.Backend()}
@@ -366,9 +368,8 @@ func TestRemoteSigningRecovery(t *testing.T) {
 					first = bytes.Clone(sig)
 					return sig, nil
 				}
-				o := protocol.Open{Height: 1, Attempt: 1, ProtocolProfile: testkeys.Profile, SelectionDeadline: 9}
 				// This test only uses logical time. A real deadline is tested separately.
-				if sig, _, err := s.SignSelection(t.Context(), &o, &protocol.Selection{}, nil, &clock); !errors.Is(err, signer.ErrSigningResponseUnknown) || len(sig) != 0 {
+				if sig, _, err := s.SignSelection(t.Context(), &r.Open, &r.Selection, materials, &clock); !errors.Is(err, signer.ErrSigningResponseUnknown) || len(sig) != 0 {
 					t.Fatal("late response was not withheld", err)
 				}
 				wantUnresolved = true
@@ -469,8 +470,8 @@ func TestUnsignedRemoteSelectionClosesAfterDeadline(t *testing.T) {
 				}
 				return s
 			}
-			o := protocol.Open{Height: 1, Attempt: 1, ProtocolProfile: testkeys.Profile, SelectionDeadline: 10}
-			selection := protocol.Selection{SignedTime: 10}
+			r, frozen := prepareSelection(t, dir, key, 10)
+			o, selection := r.Open, r.Selection
 			s := open()
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -495,7 +496,7 @@ func TestUnsignedRemoteSelectionClosesAfterDeadline(t *testing.T) {
 					return nil
 				}
 			}
-			if _, _, err := s.SignSelection(ctx, &o, &selection, []byte("selected candidate"), clock(10)); !errors.Is(err, want) {
+			if _, _, err := s.SignSelection(ctx, &o, &selection, frozen, clock(10)); !errors.Is(err, want) {
 				t.Fatalf("expected a definite unsigned Selection: %v", err)
 			}
 			if err := s.Close(); err != nil {
@@ -503,7 +504,7 @@ func TestUnsignedRemoteSelectionClosesAfterDeadline(t *testing.T) {
 			}
 			s = open()
 			defer func() { _ = s.Close() }()
-			if _, materials, err := s.Intent(o.Height, protocol.SelectionSigning); err != nil || string(materials) != "selected candidate" {
+			if _, materials, err := s.Intent(o.Height, protocol.SelectionSigning); err != nil || !bytes.Equal(materials, frozen) {
 				t.Fatal("refusal or cancellation lost the frozen candidate", err)
 			}
 			if _, _, err := s.SignSelection(t.Context(), &o, &selection, nil, clock(11)); !errors.Is(err, signer.ErrAttemptClosed) {
@@ -539,10 +540,10 @@ func TestLocalRetryDiscardsRemoteUnsignedProof(t *testing.T) {
 		return nil, signing.ErrSigningRefused
 	}}
 	local := &delayedKey{LocalKey: key.Backend(), now: uint64(time.Now().Add(time.Hour).Unix())}
-	o := protocol.Open{Height: 1, Attempt: 1, ProtocolProfile: testkeys.Profile, SelectionDeadline: local.now}
-	sel := protocol.Selection{SignedTime: local.now}
+	r, materials := prepareSelection(t, dir, key, local.now)
+	o, sel := r.Open, r.Selection
 	s := open(remote)
-	if _, _, err := s.SignSelection(t.Context(), &o, &sel, nil, clock(o.SelectionDeadline)); !errors.Is(err, signing.ErrSigningRefused) {
+	if _, _, err := s.SignSelection(t.Context(), &o, &sel, materials, clock(o.SelectionDeadline)); !errors.Is(err, signing.ErrSigningRefused) {
 		t.Fatal("expected initial KMS refusal", err)
 	}
 	if err := s.Close(); err != nil {
@@ -640,10 +641,8 @@ func sealSelectionForResult(t *testing.T, dir string, key testkeys.Key, closeWin
 	if err != nil {
 		t.Fatal(err)
 	}
-	materials, err := protocol.MarshalSSZ(&signer.SelectionMaterials{Record: *r})
-	if err != nil {
-		t.Fatal(err)
-	}
+	completeIntake(t, s, r.Open)
+	materials := selectionBytes(t, r)
 	if _, _, err := s.SignSelection(t.Context(), &r.Open, &r.Selection, materials, clock(10)); err != nil {
 		t.Fatal(err)
 	}
@@ -818,7 +817,7 @@ func TestSignOpenAttemptLifecycle(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			o := protocol.Open{Height: 1, Attempt: 1, ProtocolProfile: testkeys.Profile}
+			o := protocol.Open{Height: 1, Attempt: 1, ProtocolProfile: testkeys.Profile, ValidatorKeyID: key.PublicKey().ID(protocol.NetworkInstanceID{}), BidDeadline: 8, SelectionDeadline: 10, RevealWindow: 2}
 			if _, err := s.SignOpen(t.Context(), &o, nil); err != nil {
 				t.Fatal(err)
 			}
@@ -851,10 +850,162 @@ func TestSignOpenAttemptLifecycle(t *testing.T) {
 					t.Fatal("reserved future Open", err)
 				}
 				o.Attempt = 1
-				if _, _, err := s.SignSelection(t.Context(), &o, &protocol.Selection{}, nil, clock(0)); err != nil {
+				completeIntake(t, s, o)
+				r := selectionRecord(t, o, 9)
+				if _, _, err := s.SignSelection(t.Context(), &o, &r.Selection, selectionBytes(t, r), clock(9)); err != nil {
 					t.Fatal("active Selection blocked", err)
 				}
 			}
 		})
 	}
+}
+
+func TestSignSelectionBinding(t *testing.T) {
+	private, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"missing Open", "unsigned Open", "never started", "pending", "different Open", "old auction", "foreign bid", "wrong winner", "wrong body", "wrong materials Open", "early selection", "late selection", "invalid window", "missing materials"} {
+		t.Run(mode, func(t *testing.T) {
+			s, err := testkeys.Open(t.TempDir(), private, l1source.ArchivedFacts{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = s.Close() }()
+			o := protocol.Open{Height: 1, Attempt: 1, ProtocolProfile: testkeys.Profile, ValidatorKeyID: s.Key().ID(protocol.NetworkInstanceID{}), BidDeadline: 8, SelectionDeadline: 10, RevealWindow: 2}
+			old, err := o.AuctionID()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "old auction" {
+				if _, err = s.SignOpen(t.Context(), &o, nil); err != nil {
+					t.Fatal(err)
+				}
+				if err = s.CloseAttempt(1, 1); !errors.Is(err, signer.ErrAttemptClosed) {
+					t.Fatal(err)
+				}
+				o.Attempt++
+			}
+			if mode == "unsigned Open" {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				s.OnSigningStage = func(_ protocol.SigningPurpose, stage string) {
+					if stage == "intent" {
+						cancel()
+					}
+				}
+				if _, err = s.SignOpen(ctx, &o, nil); !errors.Is(err, context.Canceled) {
+					t.Fatal("expected interrupted Open", err)
+				}
+			} else if mode != "missing Open" {
+				if _, err = s.SignOpen(t.Context(), &o, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode != "missing Open" && mode != "never started" {
+				if err = s.SetBidIntakePending(o, true); err != nil {
+					t.Fatal(err)
+				}
+				if mode != "pending" {
+					if err = s.SetBidIntakePending(o, false); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if mode == "different Open" {
+				o.SelectionDeadline++
+			}
+			r := selectionRecord(t, o, 9)
+			switch mode {
+			case "old auction":
+				r.Selection.AuctionID = old
+				r.Winner.Bid.AuctionID = old
+				r.Selection.WinningBid, err = r.Winner.Bid.BidID()
+			case "foreign bid":
+				r.Winner.Bid.AuctionID[0] ^= 1
+				r.Selection.WinningBid, err = r.Winner.Bid.BidID()
+			case "wrong winner":
+				r.Selection.WinningBid[0] ^= 1
+			case "wrong materials Open":
+				other := o
+				other.OpenTime++
+				r = selectionRecord(t, other, 9)
+			case "early selection":
+				r = selectionRecord(t, o, o.BidDeadline-1)
+			case "late selection":
+				r = selectionRecord(t, o, o.SelectionDeadline+1)
+			case "invalid window":
+				r.Selection.RevealDeadline++
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw := selectionBytes(t, r)
+			if mode == "missing materials" {
+				raw = nil
+			}
+			if mode == "wrong body" {
+				r.Selection.SignedTime++
+				r.Selection.RevealDeadline++
+			}
+			s.OnSigningStage = func(_ protocol.SigningPurpose, stage string) { t.Errorf("reached %s", stage) }
+			if sig, fresh, err := s.SignSelection(t.Context(), &o, &r.Selection, raw, clock(9)); err == nil || fresh || len(sig) != 0 {
+				t.Fatal("accepted invalid Selection", err)
+			}
+			if body, _, err := s.Intent(1, protocol.SelectionSigning); err != nil || body != nil {
+				t.Fatal("reserved invalid Selection", err)
+			}
+		})
+	}
+}
+
+func selectionRecord(t *testing.T, o protocol.Open, now uint64) *protocol.Record {
+	t.Helper()
+	id, err := o.AuctionID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &protocol.Record{Open: o, Selection: protocol.Selection{AuctionID: id, SignedTime: now, RevealDeadline: now + o.RevealWindow}}
+	r.Winner.Bid.AuctionID = id
+	r.Selection.WinningBid, err = r.Winner.Bid.BidID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func selectionBytes(t *testing.T, r *protocol.Record) []byte {
+	t.Helper()
+	raw, err := protocol.MarshalSSZ(&signer.SelectionMaterials{Record: *r})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func completeIntake(t *testing.T, s *signer.Signer, o protocol.Open) {
+	t.Helper()
+	if _, err := s.SignOpen(t.Context(), &o, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, pending := range []bool{true, false} {
+		if err := s.SetBidIntakePending(o, pending); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func prepareSelection(t *testing.T, dir string, key testkeys.Key, deadline uint64) (*protocol.Record, []byte) {
+	t.Helper()
+	s, err := testkeys.Open(dir, key.Private, l1source.ArchivedFacts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := protocol.Open{Height: 1, Attempt: 1, ProtocolProfile: testkeys.Profile, ValidatorKeyID: key.PublicKey().ID(protocol.NetworkInstanceID{}), BidDeadline: deadline - 1, SelectionDeadline: deadline, RevealWindow: 2}
+	completeIntake(t, s, o)
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := selectionRecord(t, o, deadline)
+	return r, selectionBytes(t, r)
 }

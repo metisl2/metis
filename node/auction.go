@@ -35,7 +35,7 @@ func (n *Node) Produce(ctx context.Context, clock consensus.Clock, validator, se
 	}
 	return nil, errors.New("unknown sequencer signer")
 }
-func (n *Node) ProduceAuction(ctx context.Context, clock consensus.Clock, validator *rolesigner.Signer, offers []consensus.Offer) ([]byte, error) {
+func (n *Node) ProduceAuction(ctx context.Context, clock consensus.Clock, validator *rolesigner.Signer, offers []consensus.Offer) (raw []byte, err error) {
 	if n.halted {
 		return nil, consensus.ErrSafetyHalt
 	}
@@ -44,6 +44,16 @@ func (n *Node) ProduceAuction(ctx context.Context, clock consensus.Clock, valida
 	}
 	validator.Coordinator().Lock()
 	defer validator.Coordinator().Unlock()
+	defer func() {
+		if errors.Is(err, storage.ErrConflictingSigningIntent) || errors.Is(err, storage.ErrInvalidStoredSignature) ||
+			errors.Is(err, consensus.ErrBidIntakeUnresolved) || errors.Is(err, consensus.ErrSelectionRecovery) ||
+			errors.Is(err, rolesigner.ErrSelectionUnresolved) || errors.Is(err, rolesigner.ErrSigningResponseUnknown) {
+			// Preserve the journal and stop live duties without manufacturing
+			// conflicting history evidence.
+			n.markHalted()
+			raw, err = nil, errors.Join(consensus.ErrSafetyHalt, err)
+		}
+	}()
 	if validator.Key().Record(protocol.NetworkInstanceID(n.profile.Instance)) != n.native.ValidatorKey {
 		return nil, errors.New("wrong validator")
 	}
@@ -54,14 +64,7 @@ func (n *Node) ProduceAuction(ctx context.Context, clock consensus.Clock, valida
 	if err != nil || saved != nil {
 		return saved, err
 	}
-	raw, err := n.auction().Produce(ctx, clock, validator, offers)
-	if errors.Is(err, consensus.ErrBidIntakeUnresolved) || errors.Is(err, consensus.ErrSelectionRecovery) || errors.Is(err, rolesigner.ErrSelectionUnresolved) || errors.Is(err, rolesigner.ErrSigningResponseUnknown) {
-		// The signing journal retains the unresolved responsibility. Stop
-		// live duties without manufacturing conflicting history evidence.
-		n.markHalted()
-		return nil, errors.Join(consensus.ErrSafetyHalt, err)
-	}
-	return raw, err
+	return n.auction().Produce(ctx, clock, validator, offers)
 }
 
 func (n *Node) resumeProduction(ctx context.Context, validator *rolesigner.Signer) ([]byte, error) {

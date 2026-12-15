@@ -271,6 +271,14 @@ func TestPublicAuctionConflict(t *testing.T) {
 			defer func() { _ = validator.Close() }()
 			n := installed(t, t.TempDir(), img)
 			defer func() { _ = n.Close() }()
+			if _, err := validator.SignOpen(t.Context(), &r.Open, nil); err != nil {
+				t.Fatal(err)
+			}
+			for _, pending := range []bool{true, false} {
+				if err := validator.SetBidIntakePending(r.Open, pending); err != nil {
+					t.Fatal(err)
+				}
+			}
 			draft := *r
 			draft.Signature = nil
 			materials, err := protocol.MarshalSSZ(&rolesigner.SelectionMaterials{Record: draft})

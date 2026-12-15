@@ -136,15 +136,32 @@ func DecodeSelectionMaterials(body, raw []byte) (*SelectionMaterials, error) {
 	if err != nil || !bytes.Equal(body, preimage) {
 		return nil, storage.ErrConflictingSigningIntent
 	}
+	r := &m.Record
+	auction, err := r.Open.AuctionID()
+	if err != nil {
+		return nil, err
+	}
+	bid, err := r.Winner.Bid.BidID()
+	if err != nil {
+		return nil, err
+	}
+	if auction != r.Selection.AuctionID || auction != r.Winner.Bid.AuctionID || bid != r.Selection.WinningBid ||
+		r.Selection.SignedTime < r.Open.BidDeadline || r.Selection.SignedTime > r.Open.SelectionDeadline {
+		return nil, errors.New("invalid Selection identity or time")
+	}
+	if _, err := protocol.DecisionDeadline(r.Open, r.Selection, r.Selection.SignedTime); err != nil {
+		return nil, err
+	}
 	return &m, nil
 }
 
 // AuctionDuty holds the authenticated local state needed before resolving
 // an Open's external dependencies. An unsealed Open may lack a response.
 type AuctionDuty struct {
-	Open      *protocol.Open
-	Selection *SelectionMaterials
-	Materials []byte
+	Open              *protocol.Open
+	Selection         *SelectionMaterials
+	Materials         []byte
+	readyForSelection bool
 }
 
 // AuctionDuty checks the active slot before preparing or replaying an Open.
@@ -168,7 +185,9 @@ func (s *Signer) AuctionDuty(height, attempt uint64) (AuctionDuty, error) {
 	}
 	duty.Open = open
 	if body == nil {
-		return duty, storage.CheckUnsignedOpen(s.db, height, attempt, open)
+		complete, err := storage.CheckUnsignedOpen(s.db, height, attempt, open)
+		duty.readyForSelection = signed && complete
+		return duty, err
 	}
 	selected, err := DecodeSelectionMaterials(body, raw)
 	if err != nil {
@@ -179,10 +198,6 @@ func (s *Signer) AuctionDuty(height, attempt uint64) (AuctionDuty, error) {
 	}
 	if !signed {
 		return duty, storage.ErrInvalidStoredSignature
-	}
-	id, err := open.AuctionID()
-	if err != nil || id != selected.Record.Selection.AuctionID {
-		return duty, storage.ErrConflictingSigningIntent
 	}
 	duty.Selection, duty.Materials = selected, raw
 	return duty, nil
@@ -223,13 +238,31 @@ func (s *Signer) readOpen(height, attempt uint64) (*protocol.Open, bool, error) 
 }
 
 func (s *Signer) SignSelection(ctx context.Context, o *protocol.Open, selected *protocol.Selection, materials []byte, clock Clock) (protocol.NativeSignature, bool, error) {
-	return seal(ctx, s, o.Instance, o.ProtocolProfile, o.Parent.BlockID, o.Height, protocol.SelectionSigning, selected, materials, &deadline{clock, o.SelectionDeadline}, func(_ storage.SigningSlot, _ []byte) ([]byte, error) {
-		active, err := storage.ActiveAttempt(s.db, o.Height, protocol.FirstAttempt)
+	return seal(ctx, s, o.Instance, o.ProtocolProfile, o.Parent.BlockID, o.Height, protocol.SelectionSigning, selected, materials, &deadline{clock, o.SelectionDeadline}, func(_ storage.SigningSlot, body []byte) ([]byte, error) {
+		duty, err := s.AuctionDuty(o.Height, o.Attempt)
 		if err != nil {
 			return nil, err
 		}
-		if active != o.Attempt {
-			return nil, errors.New("selection outside active attempt")
+		if duty.Open == nil || *duty.Open != *o || o.ValidatorKeyID != s.publicKey.ID(protocol.NetworkInstanceID(o.Instance)) {
+			return nil, storage.ErrConflictingSigningIntent
+		}
+		// A reserved Selection owns this height. Its frozen material takes
+		// precedence over later receipt loss or caller-supplied sidecars.
+		if duty.Selection != nil {
+			if duty.Selection.Record.Selection != *selected {
+				return nil, storage.ErrConflictingSigningIntent
+			}
+			return duty.Materials, nil
+		}
+		if !duty.readyForSelection {
+			return nil, errors.New("selection requires a signed Open and completed bid intake")
+		}
+		m, err := DecodeSelectionMaterials(body, materials)
+		if err != nil {
+			return nil, err
+		}
+		if m.Record.Open != *o {
+			return nil, storage.ErrConflictingSigningIntent
 		}
 		return materials, nil
 	})
