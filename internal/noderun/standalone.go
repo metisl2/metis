@@ -112,6 +112,15 @@ func observerConfig(dir string, requested *Config) (Config, bool, error) {
 			return Config{}, false, err
 		}
 		cfg.RPC = repeated.RPC
+		// network.json omits empty optional lists, so they reload as nil.
+		for _, c := range []*Config{&cfg, &repeated} {
+			if len(c.Sequencer.BidUpdatesGwei) == 0 {
+				c.Sequencer.BidUpdatesGwei = nil
+			}
+			if len(c.History.SignatureArchives) == 0 {
+				c.History.SignatureArchives = nil
+			}
+		}
 		if !reflect.DeepEqual(cfg, repeated) {
 			return Config{}, false, errors.New("startup configuration differs from saved network.json; edit the saved configuration explicitly")
 		}

@@ -69,7 +69,8 @@ func TestRunConfig(t *testing.T) {
 	input := `{
 		"Dir": "file-node", "Network": "approved", "Listen": "/ip4/127.0.0.1/udp/0/quic-v1",
 		"Seeds": ["` + seed(first) + `"], "Archives": ["` + first + `"], "ReplayWitnessBytes": 8192, "L1References": "file-pairs.json",
-		"History": {"Witness": 0, "Logs": 50, "DisableLogs": true}
+		"sequencer": {"bid_updates_gwei": []},
+		"History": {"Witness": 0, "Logs": 50, "DisableLogs": true, "SignatureArchives": []}
 	}`
 	config := filepath.Join(configs, "node.json")
 	if err := os.WriteFile(config, []byte(input), 0600); err != nil {
