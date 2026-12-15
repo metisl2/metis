@@ -437,30 +437,26 @@ func resumeNotices(ctx context.Context, s *rolesigner.Signer, r *protocol.Auctio
 	round := uint64(0)
 	previousEnd := r.Selection.RevealDeadline
 	for round < math.MaxUint64 {
-		saved, _, err := s.Intent(r.Open.Height, protocol.NoticeSigning, round+1)
+		notice, err := s.NoticeIntent(r.Open.Height, round+1)
 		if err != nil {
 			return 0, err
 		}
-		if saved == nil {
+		if notice == nil {
 			break
-		}
-		var notice protocol.RecoveryNotice
-		if err = protocol.UnmarshalSSZ(&notice, saved); err != nil {
-			return 0, err
 		}
 		round++
 		if err := s.CheckRecoveryHistory(r.Open.Height, round); err != nil {
 			return 0, err
 		}
 		want, err := RecoveryNotice(&r.Record, round, notice.NoticeTime)
-		if err != nil || want != notice || notice.NoticeTime <= previousEnd {
-			return 0, errors.New("stored notice differs from selected responsibility")
+		if err != nil || want != *notice || notice.NoticeTime <= previousEnd {
+			return 0, errors.Join(storage.ErrConflictingSigningIntent, errors.New("stored notice differs from selected responsibility"))
 		}
-		sig, err := s.SignNotice(ctx, &notice)
+		sig, err := s.SignNotice(ctx, notice)
 		if err != nil {
 			return 0, err
 		}
-		r.Recovery = protocol.DeliveryRecovery{RecoveryRound: round, Notice: &protocol.SignedRecoveryNotice{Notice: notice, OriginalHeightValidatorSignature: sig[:]}}
+		r.Recovery = protocol.DeliveryRecovery{RecoveryRound: round, Notice: &protocol.SignedRecoveryNotice{Notice: *notice, OriginalHeightValidatorSignature: sig[:]}}
 		previousEnd = notice.RevealDeadline
 	}
 	return round, nil

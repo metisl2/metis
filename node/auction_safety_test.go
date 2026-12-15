@@ -1361,3 +1361,107 @@ func TestPreResultWitnessRecovery(t *testing.T) {
 		})
 	}
 }
+
+func TestCorruptUnsignedNoticeRecovery(t *testing.T) {
+	img := testgenesis.Approved(t)
+	for _, damage := range []string{"malformed", "wrong selection", "wrong auction", "overlap"} {
+		t.Run(damage, func(t *testing.T) {
+			t.Parallel()
+			n := installed(t, t.TempDir(), img)
+			dir := t.TempDir()
+			v, s := validatorSigner(t, dir, 1), sequencerSigner(t, t.TempDir(), 2)
+			defer func() { _ = n.Close(); _ = v.Close(); _ = s.Close() }()
+			head := n.Head()
+			clock := testClock(head.Time)
+			offer := interruptFirstDelivery(t, n, &clock, v, s)
+			round := uint64(1)
+			if damage == "overlap" {
+				round = 2
+				outage := errors.New("first recovery interrupted")
+				offer.Deliver = func(_ context.Context, _ protocol.SignedSelection, d protocol.DeliveryRecovery) (consensus.Delivery, error) {
+					clock = testClock(d.Notice.Notice.RevealDeadline + 1)
+					return consensus.Delivery{}, outage
+				}
+				if _, err := n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{offer}); !errors.Is(err, outage) {
+					t.Fatal(err)
+				}
+			}
+			const stop = "Notice reserved"
+			v.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
+				if p == protocol.NoticeSigning && stage == "intent" {
+					if body, _, err := v.Intent(1, p, round); err == nil && body != nil {
+						panic(stop)
+					}
+				}
+			}
+			func() {
+				defer func() {
+					if recover() != stop {
+						t.Fatal("missed Notice reservation")
+					}
+				}()
+				_, _ = n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{offer})
+			}()
+			duty, err := v.AuctionDuty(1, protocol.FirstAttempt)
+			if err != nil || duty.Selection == nil {
+				t.Fatal(err)
+			}
+			if err := v.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db, err := storage.OpenSignerJournal(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			slot := storage.NewSigningSlot(protocol.NoticeSigning, 1, round)
+			body, _, err := slot.ReadIntent(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var notice protocol.RecoveryNotice
+			if err := protocol.UnmarshalSSZ(&notice, body); err != nil {
+				t.Fatal(err)
+			}
+			switch damage {
+			case "wrong selection":
+				notice.SelectionID[0] ^= 1
+			case "wrong auction":
+				notice.AuctionID[0] ^= 1
+			case "overlap":
+				r := &duty.Selection.Record
+				notice, err = protocol.NewRecoveryNotice(r.Open, r.Selection, round, notice.NoticeTime-1)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			changed, err := protocol.MarshalSSZ(&notice)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if damage == "malformed" {
+				changed = changed[:1]
+			}
+			key := binary.BigEndian.AppendUint64([]byte{byte(protocol.NoticeSigning)}, 1)
+			key = append(binary.BigEndian.AppendUint64(key, round), 0)
+			row, err := db.Get(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			prefix := bytes.TrimSuffix(row, body)
+			binary.LittleEndian.PutUint64(prefix[common.HashLength:], uint64(len(changed)))
+			if err := errors.Join(db.Put(key, append(prefix, changed...)), db.Close()); err != nil {
+				t.Fatal(err)
+			}
+			v = validatorSigner(t, dir, 1)
+			v.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
+				if stage == "signed" {
+					t.Errorf("unexpected signing %s", p)
+				}
+			}
+			result, err := n.ProduceAuction(t.Context(), &clock, v, nil)
+			if !errors.Is(err, storage.ErrConflictingSigningIntent) || !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || len(result) != 0 || n.Head() != head {
+				t.Fatal("unsafe unsigned Notice recovery", err)
+			}
+		})
+	}
+}

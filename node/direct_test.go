@@ -734,17 +734,7 @@ func TestSealedNoRevealMissingNoticeSignature(t *testing.T) {
 			defer func() { _ = n.Close(); _ = s.Close(); _ = v.Close() }()
 			head := n.Head()
 			clock := testClock(head.Time)
-			outage := errors.New("service interrupted")
-			offer := consensus.Offer{Index: 0, Signer: s, Input: protocol.Input{BidGwei: 1}, Deliver: func(ctx context.Context, sel protocol.SignedSelection, recovery protocol.DeliveryRecovery) (consensus.Delivery, error) {
-				if recovery.Notice == nil {
-					clock = testClock(sel.Selection.RevealDeadline + 1)
-					return consensus.Delivery{}, outage
-				}
-				return consensus.Delivery{WindowClosed: true}, clock.WaitUntil(ctx, recovery.Notice.Notice.RevealDeadline)
-			}}
-			if _, err := n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{offer}); !errors.Is(err, outage) {
-				t.Fatal(err)
-			}
+			offer := interruptFirstDelivery(t, n, &clock, v, s)
 			if stage == "intent" {
 				const stop = "Result reserved"
 				v.OnSigningStage = func(p protocol.SigningPurpose, step string) {
@@ -820,5 +810,97 @@ func TestSealedNoRevealMissingNoticeSignature(t *testing.T) {
 				t.Fatal("changed sealed Result", err)
 			}
 		})
+	}
+}
+
+func interruptFirstDelivery(t *testing.T, n *Node, clock *testClock, v, s *rolesigner.Signer) consensus.Offer {
+	t.Helper()
+	outage := errors.New("service interrupted")
+	offer := consensus.Offer{Index: 0, Signer: s, Input: protocol.Input{BidGwei: 1}, Deliver: func(ctx context.Context, sel protocol.SignedSelection, recovery protocol.DeliveryRecovery) (consensus.Delivery, error) {
+		if recovery.Notice == nil {
+			*clock = testClock(sel.Selection.RevealDeadline + 1)
+			return consensus.Delivery{}, outage
+		}
+		return consensus.Delivery{WindowClosed: true}, clock.WaitUntil(ctx, recovery.Notice.Notice.RevealDeadline)
+	}}
+	if _, err := n.ProduceAuction(t.Context(), clock, v, []consensus.Offer{offer}); !errors.Is(err, outage) {
+		t.Fatal(err)
+	}
+	return offer
+}
+
+func TestInstalledNoRevealMissingNoticeSignature(t *testing.T) {
+	img := testgenesis.Approved(t)
+	for _, phase := range []string{"pending", "installed"} {
+		for _, damage := range []string{"missing", "changed"} {
+			t.Run(phase+"/"+damage, func(t *testing.T) {
+				t.Parallel()
+				n := installed(t, t.TempDir(), img)
+				dir := t.TempDir()
+				v, s := validatorSigner(t, dir, 1), sequencerSigner(t, t.TempDir(), 2)
+				defer func() { _ = n.Close(); _ = s.Close(); _ = v.Close() }()
+				clock := testClock(n.Head().Time)
+				offer := interruptFirstDelivery(t, n, &clock, v, s)
+				raw, err := n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{offer})
+				if err != nil {
+					t.Fatal(err)
+				}
+				r, err := protocol.DecodeRecord(raw)
+				if err != nil || r.Header.Kind != uint8(protocol.NoReveal) || r.Body.DecisionWindowStart <= r.Selection.RevealDeadline {
+					t.Fatal("wrong recovery Result", err)
+				}
+				if err := v.CheckInstalledDecision(r); err != nil {
+					t.Fatal("intact decision", err)
+				}
+				if phase == "pending" {
+					if err := n.prepareRecord(raw, r.Open.PublicationPlan, n.Head().ExecutionRoot); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					if err := n.Import(t.Context(), raw); err != nil {
+						t.Fatal(err)
+					}
+					if err := n.CheckSigningHistory(v); err != nil {
+						t.Fatal("intact history", err)
+					}
+				}
+				head := n.Head()
+				if err := v.Close(); err != nil {
+					t.Fatal(err)
+				}
+				db, err := storage.OpenSignerJournal(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				key := binary.BigEndian.AppendUint64([]byte{byte(protocol.NoticeSigning)}, 1)
+				key = append(binary.BigEndian.AppendUint64(key, 1), 1)
+				sig, err := db.Get(key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if damage == "missing" {
+					err = db.Delete(key)
+				} else {
+					sig[0] ^= 1
+					err = db.Put(key, sig)
+				}
+				if err := errors.Join(err, db.Close()); err != nil {
+					t.Fatal(err)
+				}
+				v = validatorSigner(t, dir, 1)
+				if phase == "pending" {
+					err = v.CheckInstalledDecision(r)
+				} else {
+					err = n.CheckSigningHistory(v)
+				}
+				if !errors.Is(err, storage.ErrConflictingSigningIntent) {
+					t.Error("missed Notice conflict", err)
+				}
+				result, err := n.ProduceAuction(t.Context(), &clock, v, nil)
+				if !errors.Is(err, storage.ErrConflictingSigningIntent) || !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || len(result) != 0 || n.Head() != head {
+					t.Fatal("unsafe history recovery", err)
+				}
+			})
+		}
 	}
 }

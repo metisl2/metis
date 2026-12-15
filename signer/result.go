@@ -58,10 +58,10 @@ func (s *Signer) prepareResult(slot storage.SigningSlot, header []byte, r *proto
 		if !bytes.Equal(header, savedHeader) || !bytes.Equal(request, sealedRecord) || sealed.Recovery.RecoveryRound != expectedRound {
 			return nil, storage.ErrConflictingSigningIntent
 		}
+		if err := s.checkSealedNotice(r.Open.Height, sealed.Recovery); err != nil {
+			return nil, err
+		}
 		if r.Header.Kind == uint8(protocol.NoReveal) {
-			if err := s.checkSealedNotice(r.Open.Height, sealed.Recovery); err != nil {
-				return nil, err
-			}
 			replay, err := r.ReplayInputs()
 			if err != nil {
 				return nil, err
@@ -274,24 +274,42 @@ func (s *Signer) checkSealedNotice(height uint64, recovery protocol.DeliveryReco
 	return nil
 }
 
-func (s *Signer) completedNotice(h, round uint64) (*protocol.SignedRecoveryNotice, error) {
-	slot := storage.NewSigningSlot(protocol.NoticeSigning, h, round)
-	raw, _, err := slot.ReadIntent(s.db)
-	if err != nil {
+// NoticeIntent reads the exact reserved preimage, including unsigned duties.
+// Only an absent slot permits the caller to stop scanning recovery rounds.
+func (s *Signer) NoticeIntent(height, round uint64) (*protocol.RecoveryNotice, error) {
+	raw, _, err := s.Intent(height, protocol.NoticeSigning, round)
+	if err != nil || raw == nil {
 		return nil, err
 	}
-	sig, err := slot.ReadSignature(s.db)
-	if err != nil {
-		return nil, err
-	}
-	if raw == nil || sig == nil {
-		return nil, errIncompleteNotice
-	}
-	n := &protocol.SignedRecoveryNotice{OriginalHeightValidatorSignature: *sig}
-	if err := protocol.UnmarshalSSZ(&n.Notice, raw); err != nil {
+	var notice protocol.RecoveryNotice
+	if err := protocol.UnmarshalSSZ(&notice, raw); err != nil {
 		return nil, errors.Join(storage.ErrConflictingSigningIntent, err)
 	}
-	return n, nil
+	if uint64(notice.H) != height || notice.RecoveryRound != round {
+		return nil, errors.Join(storage.ErrConflictingSigningIntent, errors.New("stored Notice differs from signing slot"))
+	}
+	return &notice, nil
+}
+
+func (s *Signer) completedNotice(h, round uint64) (*protocol.SignedRecoveryNotice, error) {
+	notice, err := s.NoticeIntent(h, round)
+	if err != nil {
+		return nil, err
+	}
+	sig, err := storage.NewSigningSlot(protocol.NoticeSigning, h, round).ReadSignature(s.db)
+	if err != nil {
+		return nil, err
+	}
+	if notice == nil || sig == nil {
+		return nil, errIncompleteNotice
+	}
+	// A matching copy in Result materials is not proof of a valid signature.
+	// Callers separately bind this Notice to the original Open and Selection.
+	policy := protocol.SignaturePolicyFor(common.Hash(notice.SourceProtocolProfileID))
+	if err := protocol.VerifySignature(policy, protocol.NoticeSigning, notice, *sig, s.publicKey); err != nil {
+		return nil, errors.Join(storage.ErrConflictingSigningIntent, err)
+	}
+	return &protocol.SignedRecoveryNotice{Notice: *notice, OriginalHeightValidatorSignature: *sig}, nil
 }
 
 func (s *Signer) CheckRecoveryHistory(height, round uint64) error {
@@ -316,23 +334,34 @@ type decisionConflict struct{ error }
 
 func (decisionConflict) Unwrap() error { return storage.ErrConflictingSigningIntent }
 
-func (s *Signer) checkReplayAuthorization(r *protocol.ReplayRecord) error {
+func (s *Signer) checkReplayAuthorization(r *protocol.ReplayRecord, required *protocol.DeliveryRecovery) error {
 	h := r.Open.Height
 	round, err := storage.LatestNoticeRound(s.db, h)
 	if err != nil {
 		return err
 	}
-	if round > 0 {
-		notice, err := s.completedNotice(h, round)
+	var notice *protocol.SignedRecoveryNotice
+	if required != nil {
+		if required.Notice == nil || required.RecoveryRound != round || required.WindowStart(r.Selection) != r.Body.DecisionWindowStart {
+			return storage.ErrConflictingSigningIntent
+		}
+		if err := s.checkSealedNotice(h, *required); err != nil {
+			return err
+		}
+		notice = required.Notice
+	} else if round > 0 {
+		notice, err = s.completedNotice(h, round)
 		if err != nil {
 			return err
 		}
+	}
+	if notice != nil {
 		if want, err := protocol.NewRecoveryNotice(r.Open, r.Selection, round, notice.Notice.NoticeTime); err != nil || notice.Notice != want ||
 			!protocol.CompatibleDecisionWindow(r.Open, notice.Notice.WindowStart, r.Body.DecisionWindowStart) {
 			return decisionConflict{errors.New("installed result conflicts with durable Notice")}
 		}
 	}
-	return s.checkDelivery(r, nil, nil)
+	return s.checkDelivery(r, nil, required)
 }
 
 // A durable receipt closes its round. Inspect local judgments independently of

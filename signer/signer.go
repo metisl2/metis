@@ -737,34 +737,45 @@ func (s *Signer) checkReplayDecision(r *protocol.ReplayRecord, rows ethdb.Batch)
 	if active > r.Open.Attempt {
 		return decisionConflict{errors.New("installed result belongs to a locally closed attempt")}
 	}
-	if err := matchIntent(s, h, protocol.OpenSigning, &r.Open, r.Open.Attempt); err != nil {
+	if _, _, err := matchIntent(s, h, protocol.OpenSigning, &r.Open, r.Open.Attempt); err != nil {
 		return err
 	}
-	if err := matchIntent(s, h, protocol.SelectionSigning, &r.Selection); err != nil {
+	if _, _, err := matchIntent(s, h, protocol.SelectionSigning, &r.Selection); err != nil {
 		return err
 	}
-	if err := matchIntent(s, h, protocol.ResultSigning, &r.Header); err != nil {
+	header, materials, err := matchIntent(s, h, protocol.ResultSigning, &r.Header)
+	if err != nil {
 		return err
 	}
-	if err := s.checkReplayAuthorization(r); err != nil {
+	// Only a locally reserved recovery Result requires a frozen Notice.
+	// Ordinary heights need no additional decoding of the candidate.
+	var required *protocol.DeliveryRecovery
+	if header != nil && r.Body.DecisionWindowStart != r.Selection.SignedTime {
+		sealed, err := DecodeResultMaterials(header, materials)
+		if err != nil {
+			return err
+		}
+		required = &sealed.Recovery
+	}
+	if err := s.checkReplayAuthorization(r, required); err != nil {
 		return err
 	}
 	return s.checkRetiredMaterials(r, rows)
 }
 
-func matchIntent[T any](s *Signer, h uint64, p protocol.SigningPurpose, object *T, scope ...uint64) error {
-	saved, _, err := s.Intent(h, p, scope...)
+func matchIntent[T any](s *Signer, h uint64, p protocol.SigningPurpose, object *T, scope ...uint64) ([]byte, []byte, error) {
+	saved, materials, err := s.Intent(h, p, scope...)
 	if err != nil || saved == nil {
-		return err
+		return nil, nil, err
 	}
 	actual, err := protocol.MarshalSSZ(object)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	if !bytes.Equal(saved, actual) {
-		return decisionConflict{fmt.Errorf("installed history conflicts with %s intent at height %d", p.String(), h)}
+		return nil, nil, decisionConflict{fmt.Errorf("installed history conflicts with %s intent at height %d", p.String(), h)}
 	}
-	return nil
+	return saved, materials, nil
 }
 
 func (s *Signer) CheckHistory(head protocol.Head, blockID func(uint64) (common.Hash, error), record func(uint64) (protocol.ReplayRecord, error), verify func(SigningRetirement) error) (result error) {
@@ -847,7 +858,7 @@ func (s *Signer) CheckResultAuthorization(r *protocol.Record, isValidator bool, 
 	if isValidator {
 		err = s.checkReplayDecision(&replay, nil)
 	} else {
-		err = s.checkReplayAuthorization(&replay)
+		err = s.checkReplayAuthorization(&replay, nil)
 	}
 	if _, conflict := errors.AsType[decisionConflict](err); !conflict {
 		return err

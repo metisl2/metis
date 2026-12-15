@@ -501,7 +501,29 @@ func (d noticeReadFault) Get(key []byte) ([]byte, error) {
 func TestSealedNoticeReadRetry(t *testing.T) {
 	db := rawdb.NewMemoryDatabase()
 	defer func() { _ = db.Close() }()
-	notice := &protocol.SignedRecoveryNotice{Notice: protocol.RecoveryNotice{RecoveryRound: 1}, OriginalHeightValidatorSignature: []byte{7}}
+	raw, err := os.ReadFile("../spec/testvectors/normal.ssz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := protocol.DecodeRecord(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	notice := &protocol.SignedRecoveryNotice{Notice: protocol.RecoveryNotice{
+		H: 1, RecoveryRound: 1, SourceProtocolProfileID: protocol.ProtocolProfileID(record.Open.ProtocolProfile),
+	}}
+	digest, err := protocol.SigningDigest(protocol.NoticeSigning, &notice.Notice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	notice.OriginalHeightValidatorSignature, err = key.SignDeterministic(digest[:], nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	recovery := protocol.DeliveryRecovery{RecoveryRound: 1, Notice: notice}
 	slot := storage.NewSigningSlot(protocol.NoticeSigning, 1, 1)
 	body, err := protocol.MarshalSSZ(&notice.Notice)
@@ -515,7 +537,7 @@ func TestSealedNoticeReadRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	outage := errors.New("interrupted Notice read")
-	s := &Signer{db: noticeReadFault{db, outage}}
+	s := &Signer{db: noticeReadFault{db, outage}, publicKey: protocol.SigningKey{Algorithm: protocol.MLDSA65Algorithm, PublicKey: key.PublicKey().Bytes()}}
 	if err := s.checkSealedNotice(1, recovery); !errors.Is(err, outage) || errors.Is(err, storage.ErrConflictingSigningIntent) {
 		t.Fatal("wrong read failure classification", err)
 	}
@@ -526,5 +548,11 @@ func TestSealedNoticeReadRetry(t *testing.T) {
 	notice.OriginalHeightValidatorSignature[0] ^= 1
 	if err := s.checkSealedNotice(1, recovery); !errors.Is(err, storage.ErrConflictingSigningIntent) {
 		t.Fatal("accepted changed Notice signature", err)
+	}
+	if err := slot.StoreSignature(db, notice.OriginalHeightValidatorSignature); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.checkSealedNotice(1, recovery); !errors.Is(err, storage.ErrConflictingSigningIntent) || !errors.Is(err, protocol.ErrInvalidSignatureValues) {
+		t.Fatal("accepted matching but invalid Notice signatures", err)
 	}
 }
