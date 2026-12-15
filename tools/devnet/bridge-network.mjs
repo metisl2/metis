@@ -57,7 +57,8 @@ const appliedOrigin = (role) =>
   });
 // Status may need a Dispatcher storage opening at an older installed L1 origin.
 const l1 = createPublicClient({ transport: http(action === "status" ? sources.el1 : sources.el0) });
-const l2 = action === "init" ? null : createPublicClient({ transport: http(endpoint("sequencer-a")) });
+const l2 =
+  action === "init" ? null : createPublicClient({ transport: http(endpoint("sequencer-a")) });
 const chain = (id, name, url) =>
   defineChain({
     id,
@@ -300,7 +301,9 @@ if (action === "init") {
 } else if (action === "height") {
   console.log((await api(resolve(work), "validator", "/head")).H);
 } else if (action === "status") {
-  const dispatcher = JSON.parse(readFileSync("contracts/out/L2BridgeDispatcher.sol/L2BridgeDispatcher.json"));
+  const dispatcher = JSON.parse(
+    readFileSync("contracts/out/L2BridgeDispatcher.sol/L2BridgeDispatcher.json"),
+  );
   const settlement = JSON.parse(readFileSync("contracts/out/L1Settlement.sol/L1Settlement.json"));
   const [ethHead, metisHead, accepted, logs, checkpoint] = await Promise.all([
     l1.getBlockNumber(),
@@ -410,7 +413,9 @@ if (action === "init") {
     functionName: "checkpoint",
     blockNumber,
   });
-  const abi = JSON.parse(readFileSync("contracts/out/L2BridgeDispatcher.sol/L2BridgeDispatcher.json")).abi;
+  const abi = JSON.parse(
+    readFileSync("contracts/out/L2BridgeDispatcher.sol/L2BridgeDispatcher.json"),
+  ).abi;
   const refunds =
     head.E > previous.execution
       ? await l2.getContractEvents({

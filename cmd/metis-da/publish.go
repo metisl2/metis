@@ -19,6 +19,7 @@ func publisherCommand() *cobra.Command {
 		if name != "enqueue" {
 			cmd.Flags().StringVar(&permit, "permission", "", "current publication authority")
 			if name == "publish" {
+				cmd.Long = "Publish one frozen Blob position using the configured working account and publication permission. The publisher needs S3 write access to the required archives and read access to the Prepared API for new batches."
 				cli.RequireFlags(cmd, "permission")
 			}
 		}

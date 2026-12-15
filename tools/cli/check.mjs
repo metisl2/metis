@@ -12,6 +12,15 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+const tx = {
+  init: null,
+  status: null,
+  report: null,
+  reconcile: null,
+  rebroadcast: null,
+  replace: null,
+};
+
 const tree = {
   "metis-node": {
     init: null,
@@ -38,7 +47,8 @@ const tree = {
   },
   "metis-da": {
     builder: { run: null, build: null },
-    publisher: { publish: null, status: null },
+    publisher: { publish: null, enqueue: null, run: null },
+    tx,
     archive: { serve: null, "fetch-blob": null },
     inputs: { export: null, pin: null, unpin: null, release: null },
     settlement: {
@@ -53,7 +63,7 @@ const tree = {
     index: { metis: null, ethereum: null },
     publication: { publish: null, rebuild: null },
     proof: { open: null, "verify-registration": null },
-    transactions: null,
+    tx: { ...tx, cancel: null },
     "refund-candidate": null,
     reserve: { list: null, recover: null },
   },
@@ -186,6 +196,15 @@ execute(
 execute("metis-node", ["proof", "import", "c", "j", "a"], /required.*datadir/);
 execute("metis-da", ["builder", "build", "--node", "n"], /unknown flag/);
 execute("metis-da", ["publisher", "publish", "b", "--archive", "a"], /unknown flag/);
+execute(
+  "metis-da",
+  ["publisher", "publish", "b", "--config", "publisher.json", "--index", "0"],
+  /required.*permission/,
+);
+for (const binary of ["metis-da", "metis-executor"]) {
+  execute(binary, ["tx", "status"], /required.*status-file/);
+  execute(binary, ["tx", "report", "--config", "account.json"], /required.*nonce/);
+}
 execute("metis-da", ["archive", "serve", "--network", "n"], /unknown flag/);
 execute(
   "metis-da",
