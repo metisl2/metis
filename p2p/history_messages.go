@@ -168,7 +168,7 @@ func (h *Host) pullHistory(ctx context.Context, id peer.ID, remote protocol.Head
 		local = next
 	}
 	if local.H > remote.H {
-		// A complete proof can extend beyond the peer's earlier status sample.
+		// A complete proof can extend beyond the peer's earlier Head sample.
 		id, err := history.BlockIDAt(remote.H)
 		if err != nil {
 			return err
@@ -183,7 +183,7 @@ func (h *Host) pullHistory(ctx context.Context, id peer.ID, remote protocol.Head
 	return nil
 }
 
-// An unsigned status can prompt an overlap lookup. A conflicting signed
+// An unsigned Head can prompt an overlap lookup. A conflicting signed
 // result at that height can persist a safety halt.
 func (h *Host) checkPeerConflict(ctx context.Context, id peer.ID, height uint64, install func(context.Context, uint64, storage.SignedReplay) error) error {
 	if height > 0 {
@@ -198,11 +198,8 @@ func (h *Host) checkPeerConflict(ctx context.Context, id peer.ID, height uint64,
 	return errors.New("advertised history differs from common head")
 }
 
-func (h *Host) ServeStatus(head func() protocol.Head) {
-	h.Handle(Status, func(_ peer.ID, raw []byte) ([]byte, error) {
-		if len(raw) != 0 {
-			return nil, errors.New("invalid status request")
-		}
+func (h *Host) ServeHead(head func() protocol.Head) {
+	h.Handle(headQuery, func(peer.ID, []byte) ([]byte, error) {
 		current := head()
 		return protocol.MarshalSSZ(&current)
 	})

@@ -14,7 +14,7 @@ const snapshotPageBytes = chunkBytes
 const MaxRecoverySnapshotBytes = 16 << 30
 const snapshotIdentityBytes = 2 * common.HashLength
 
-var recoverySnapshotPage = method{"recovery-snapshot-page", snapshotIdentityBytes + 8, snapshotPageBytes, false, true}
+var recoverySnapshotPage = method{"recovery/snapshot-page", methodV1, snapshotIdentityBytes + 8, snapshotPageBytes, false, true}
 
 func (h *Host) ServeRecoverySnapshots(read func(common.Hash, common.Hash, int64, []byte) (int, error)) {
 	h.Handle(recoverySnapshotPage, func(_ peer.ID, request []byte) ([]byte, error) {

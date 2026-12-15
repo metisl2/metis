@@ -28,7 +28,7 @@ const (
 	challengeBytes         = 16
 )
 
-var deliveryStream = method{"selection", controlLimit, protocol.MaxCandidateDeliveryBytes, false, true}
+var deliveryStream = method{"auction/selection", methodV1, controlLimit, protocol.MaxCandidateDeliveryBytes, false, true}
 
 // The handler authenticates the entire selection before acknowledging readiness.
 // A candidate can become available at any point on the live authorization.
@@ -123,9 +123,9 @@ func answerProbe(s io.Writer, r *bufio.Reader, candidates <-chan []byte) (bool, 
 func (h *Host) Deliver(ctx, setup context.Context, to, via peer.ID, req []byte, deadlineSecond uint64, receive func(func() ([]byte, error)) error) (window *protocol.CircuitWindow, retErr error) {
 	ctx, finish := h.request(ctx, deliveryStream, "outbound")
 	defer func() { finish(telemetry.Result(retErr)) }()
-	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
-	stream, err := h.NewStream(network.WithAllowLimitedConn(setup, "selected delivery"), to, h.IDFor(deliveryStream))
+	stream, err := h.openStream(setup, to, deliveryStream)
 	if err != nil {
 		return nil, err
 	}

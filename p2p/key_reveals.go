@@ -19,9 +19,9 @@ const (
 )
 
 var (
-	AnnounceKeyReveals  = method{"key_reveal/announce", KeyRevealInventoryLimit * keyRevealMetadataBytes, 0, false, false}
-	KeyRevealInventory  = method{"key_reveal/inventory", protocol.KeyRevealCommitmentBytes, KeyRevealInventoryLimit * keyRevealMetadataBytes, false, false}
-	KeyRevealsByRequest = method{"key_reveal/get", KeyRevealPullLimit * keyRevealMetadataBytes, keyRevealResponseBytes, false, false}
+	AnnounceKeyReveals  = method{"key-reveal/announce", methodV1, KeyRevealInventoryLimit * keyRevealMetadataBytes, 0, false, false}
+	KeyRevealInventory  = method{"key-reveal/inventory", methodV1, protocol.KeyRevealCommitmentBytes, KeyRevealInventoryLimit * keyRevealMetadataBytes, false, false}
+	KeyRevealsByRequest = method{"key-reveal/get", methodV1, KeyRevealPullLimit * keyRevealMetadataBytes, keyRevealResponseBytes, false, false}
 )
 
 type KeyRevealAnnouncement struct {
@@ -61,7 +61,7 @@ func (h *Host) keyMaterialPeer(id peer.ID, public, validatorAllowed bool) bool {
 		}
 	}
 	if public {
-		mesh := h.IDFor(method{name: "public"}) + publicMeshProtocol
+		mesh := h.publicPrefix() + publicMeshProtocol
 		supported, err := h.Peerstore().SupportsProtocols(id, mesh)
 		return err == nil && len(supported) != 0
 	}

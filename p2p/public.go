@@ -30,14 +30,14 @@ const (
 )
 
 var (
-	AuctionPublication   = method{"publish-auction", controlLimit, 0, false, false}
-	AuctionInventory     = method{"get-active-auction", controlLimit, controlLimit, false, false}
-	AuctionObject        = method{"get-auction-object", controlLimit, controlLimit, false, false}
-	HeadersByRange       = method{"get-headers-by-range", controlLimit, controlLimit, false, false}
-	SubmitTransaction    = method{"submit-transaction", GossipTxLimit, 0, false, false}
-	AnnounceTransactions = method{"announce-transactions", controlLimit, 0, false, false}
-	TransactionInventory = method{"get-transaction-inventory", controlLimit, controlLimit, false, false}
-	TransactionsByHash   = method{"get-transactions-by-hash", controlLimit, TxResponseLimit, false, true}
+	AuctionPublication   = method{"auction/publish", methodV1, controlLimit, 0, false, false}
+	AuctionInventory     = method{"auction/active", methodV1, controlLimit, controlLimit, false, false}
+	AuctionObject        = method{"auction/object", methodV1, controlLimit, controlLimit, false, false}
+	HeadersByRange       = method{"history/headers-by-range", methodV1, controlLimit, controlLimit, false, false}
+	SubmitTransaction    = method{"tx/submit", methodV1, GossipTxLimit, 0, false, false}
+	AnnounceTransactions = method{"tx/announce", methodV1, controlLimit, 0, false, false}
+	TransactionInventory = method{"tx/inventory", methodV1, controlLimit, controlLimit, false, false}
+	TransactionsByHash   = method{"tx/get", methodV1, controlLimit, TxResponseLimit, false, true}
 )
 
 type PublicMesh struct {
@@ -295,7 +295,7 @@ func publicPeerScore(prefix protocol.ID) pubsub.Option {
 }
 
 func (h *Host) JoinPublic(ctx context.Context, seeds []peer.AddrInfo, tx, block, auction pubsub.ValidatorEx) (*PublicMesh, error) {
-	prefix := h.IDFor(method{name: "public"})
+	prefix := h.publicPrefix()
 	proto := prefix + publicMeshProtocol
 	routing, err := dht.New(routingHost{h.Host, publicStore{h.Peerstore(), proto}}, dht.ProtocolPrefix(prefix), dht.Mode(dht.ModeServer), dht.DisableValues(), dht.DisableProviders(), dht.BootstrapPeers(seeds...))
 	if err != nil {

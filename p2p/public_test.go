@@ -18,6 +18,7 @@ import (
 	lpcrypto "github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
+	libprotocol "github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/libp2p/go-libp2p/p2p/host/peerstore/pstoremem"
 	mocknet "github.com/libp2p/go-libp2p/p2p/net/mock"
 	ma "github.com/multiformats/go-multiaddr"
@@ -218,6 +219,9 @@ func TestPublicGossipIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := Host{instance: v.Instance}
+	if v.Topic != string(h.publicPrefix())+"/"+publicTxTopic || v.Active.Topic != string(h.publicPrefix())+"/"+publicAuctionTopic {
+		t.Fatal("public topics differ from wire vector")
+	}
 	m := pubsubpb.Message{Topic: &v.Topic, Data: common.FromHex(v.Envelope)}
 	id := common.BytesToHash([]byte(h.gossipID(&m)))
 	if id != v.MessageID || id == v.TransactionHash {
@@ -372,6 +376,13 @@ func TestPublicGossipHasNoAuthor(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = mesh.Routing.Close() }()
+	prefix := h.publicPrefix()
+	protocols := h.Mux().Protocols()
+	for _, id := range []libprotocol.ID{prefix + "/kad/1.0.0", prefix + "/meshsub/1.1.0"} {
+		if !slices.Contains(protocols, id) {
+			t.Fatalf("missing public protocol %s in %v", id, protocols)
+		}
+	}
 	sub, err := mesh.Transactions.Subscribe()
 	if err != nil {
 		t.Fatal(err)

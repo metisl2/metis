@@ -26,8 +26,10 @@ const (
 	terminalFrame byte = 3
 )
 
+const methodV1 = "1.0.0"
+
 type method struct {
-	name                              string
+	name, version                     string
 	requestLimit, responseLimit       uint32
 	compressRequest, compressResponse bool
 }
@@ -39,20 +41,21 @@ const replayPublicationLimit = 8 + signedRouteSSZLimit + signedReplayLimit
 const signedRouteSSZLimit = 8 + (32 + 1 + 8 + 32 + 4 + 8 + 8 + 64) + 65536
 
 var (
-	register    = method{"register", controlLimit, controlLimit, false, false}
-	lookup      = method{"lookup", controlLimit, controlLimit, false, false}
-	Status      = method{"status", controlLimit, controlLimit, false, false}
-	Open        = method{"open", controlLimit, controlLimit, false, false}
-	BidUpdate   = method{"bid-update", 8 + signedRouteSSZLimit + controlLimit, 1, false, false}
-	l1Witness   = method{"auction-l1-witness", controlLimit, storage.ReplaySourceLimit, false, true}
-	History     = method{"history", controlLimit, controlLimit, false, false}
-	WitnessPage = method{"witness-page", controlLimit, controlLimit, false, false}
-	Chunk       = method{"history-chunk", controlLimit, chunkBytes, false, true}
-	Publish     = method{"publish", replayPublicationLimit, controlLimit, false, false}
-	Recover     = method{"recover-decision", controlLimit, protocol.MaxRecordBytes, false, true}
+	register    = method{"routing/register", methodV1, controlLimit, controlLimit, false, false}
+	lookup      = method{"routing/lookup", methodV1, controlLimit, controlLimit, false, false}
+	status      = method{"status", methodV1, statusBytes, statusBytes, false, false}
+	headQuery   = method{"history/head", methodV1, 0, controlLimit, false, false}
+	Open        = method{"auction/open", methodV1, controlLimit, controlLimit, false, false}
+	BidUpdate   = method{"auction/bid-update", methodV1, 8 + signedRouteSSZLimit + controlLimit, 1, false, false}
+	l1Witness   = method{"auction/l1-witness", methodV1, controlLimit, storage.ReplaySourceLimit, false, true}
+	History     = method{"history/manifest", methodV1, controlLimit, controlLimit, false, false}
+	WitnessPage = method{"history/witness-page", methodV1, controlLimit, controlLimit, false, false}
+	Chunk       = method{"history/chunk", methodV1, controlLimit, chunkBytes, false, true}
+	Publish     = method{"history/publish", methodV1, replayPublicationLimit, controlLimit, false, false}
+	Recover     = method{"recovery/decision", methodV1, controlLimit, protocol.MaxRecordBytes, false, true}
 )
 
-var SignedReplayManifest = method{"get-signed-replay", controlLimit, controlLimit, false, false}
+var SignedReplayManifest = method{"history/signed-replay", methodV1, controlLimit, controlLimit, false, false}
 
 func writeFrame(w io.Writer, kind byte, raw []byte, maximum uint32, compress bool) error {
 	if uint64(len(raw)) > uint64(maximum) {

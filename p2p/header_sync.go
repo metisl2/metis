@@ -93,7 +93,7 @@ func (s HeaderExchange) importHeader(ctx context.Context, id peer.ID, h protocol
 
 func (h *Host) PeerHead(ctx context.Context, id peer.ID) (protocol.Head, error) {
 	var remote protocol.Head
-	raw, err := h.Call(ctx, id, Status, nil)
+	raw, err := h.Call(ctx, id, headQuery, nil)
 	if err == nil {
 		err = Decode(raw, &remote)
 	}
@@ -108,7 +108,7 @@ type HistoryHead interface {
 	BlockIDAt(uint64) (common.Hash, error)
 }
 
-// SyncHistory reconciles a fetched status with local history. A publisher can
+// SyncHistory reconciles a fetched Head with local history. A publisher can
 // supply signed publications when the peer is behind.
 func (h *Host) SyncHistory(ctx context.Context, id peer.ID, remote protocol.Head, history HistoryHead, tryRange func(uint64) (bool, error), install func(context.Context, uint64, storage.SignedReplay) error, publication func(uint64) (ReplayPublication, error)) error {
 	local := history.Head()

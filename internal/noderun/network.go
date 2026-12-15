@@ -180,7 +180,7 @@ func (s *service) serveArchiveHistory() {
 }
 
 func (s *service) handlers(ctx context.Context, gateway bool) {
-	s.host.ServeStatus(s.commonHead)
+	s.host.ServeHead(s.commonHead)
 	if gateway || s.observer {
 		s.serveArchiveHistory()
 	}

@@ -15,7 +15,7 @@ import (
 const archiveWitnessRelayRequestLimit = 1 + 4 + 256 // SSZ selector, offset and bounded request.
 const archiveWitnessSourceTimeout = 3 * time.Second // Two attempts fit in the caller's stream deadline.
 
-var archiveWitnessRelay = method{"archive-witness-relay", archiveWitnessRelayRequestLimit, chunkBytes, false, true}
+var archiveWitnessRelay = method{"history/archive-witness-relay", methodV1, archiveWitnessRelayRequestLimit, chunkBytes, false, true}
 
 const (
 	relayBundleManifest uint8 = iota + 1

@@ -23,20 +23,21 @@
   "maximumCandidateBytes": 8388608,
   "ordering": "strictly increasing sequence",
   "p2p": {
-    "prefix": "/metis/<instance>/<consensusGenesis>/<executionGenesis>/dev/2/",
+    "connectionStatus": "/metis/<NetworkInstanceID>/status/1.0.0",
+    "statusSSZ": ["NetworkInstanceID:Bytes32", "ConsensusGenesisID:Bytes32", "ExecutionGenesisHash:Bytes32"],
     "codec": "NONE",
     "reference": "Container[reveal:KeyRevealCommitment,size:uint32]",
     "size": "byte length of the standalone SSZ KeyRevealSidecar; transport budget only",
-    "key_reveal/announce": {
+    "/metis/<NetworkInstanceID>/key-reveal/announce/1.0.0": {
       "request": "List[reference,64]",
       "response": "empty"
     },
-    "key_reveal/inventory": {
+    "/metis/<NetworkInstanceID>/key-reveal/inventory/1.0.0": {
       "request": "after:KeyRevealCommitment",
       "response": "List[reference,64]",
       "cursor": "exclusive (sequence, algorithm, KeyID, PoPCommitment), integer order for the first two fields and lexicographic byte order for the last two"
     },
-    "key_reveal/get": {
+    "/metis/<NetworkInstanceID>/key-reveal/get/1.0.0": {
       "request": "List[reference,16]",
       "minimumRequestItems": 1,
       "response": "Container[reveals:List[KeyRevealSidecar,16]]",
@@ -48,7 +49,7 @@
       "responseSSZ": "0x040000000400000001000000000000000100d1ae97022c3eab33feb9674b9682404b5c80b036d7dd3b13fc791511cbbcdcd4714961ea5d54baf9a3fac06c32e7187c83fb64a0c7c34c975e5bd9597cc9cbc95200000054000000aabbcc"
     },
     "retainedSidecarsPerPendingSequence": 4,
-    "get-public-keys": {
+    "/metis/<NetworkInstanceID>/public-keys/get/1.0.0": {
       "request": "List[Container[algorithm:uint16,keyID:Bytes32],15]",
       "minimumRequestItems": 1,
       "response": "Container[keys:List[Container[reference:Container[algorithm:uint16,keyID:Bytes32],publicKey:ByteList[8192]],15]]",

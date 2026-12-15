@@ -557,7 +557,7 @@ func TestDedicatedRelays(t *testing.T) {
 	}
 	closed, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	if _, err := cores[0].Call(closed, cores[1].ID(), Status, nil); err == nil {
+	if _, err := cores[0].Call(closed, cores[1].ID(), headQuery, nil); err == nil {
 		t.Fatal("core reachable with both relays down")
 	}
 }

@@ -90,12 +90,12 @@
     "trust": "local executable digest, program, VK, proof format, network, source and signature profiles; verify exact expected public journal"
   },
   "canonicalRecordTransport": {
-    "discoveryMethod": "get-history-availability",
+    "discoveryMethod": "/metis/<NetworkInstanceID>/history/availability/1.0.0",
     "discoveryRequestSSZ": ["height:uint64", "viewHeight:uint64", "viewBlockID:Bytes32"],
     "discoveryPageSSZ": ["viewHeight:uint64", "viewBlockID:Bytes32", "firstReplay:uint64", "record:ReplayRecordRequest", "hasRawSignatures:bool"],
-    "method": "get-replay-records",
+    "method": "/metis/<NetworkInstanceID>/history/replay-records/1.0.0",
     "requestSSZ": ["height:uint64", "parentBlockID:Bytes32", "blockID:Bytes32", "recordHash:Bytes32"],
-    "response": "HistoryManifest, kind 3, part 0; retrieve by history-chunk",
+    "response": "HistoryManifest, kind 3, part 0; retrieve by /metis/<NetworkInstanceID>/history/chunk/1.0.0",
     "maxRecordBytes": 12582912,
     "chunkBytes": 65536
   },
@@ -148,8 +148,8 @@
   },
   "onlineHistory": {
     "availabilityRange": {"fields": ["Start:uint64", "End:uint64", "ID:Bytes32"], "signatureID": "ArtifactID", "finalizedID": "BatchID", "missing": "zero range", "upperBound": "selected view height"},
-    "signatureOffer": {"method": "get-authentication-evidence", "request": "uint64 height", "responseSSZ": ["Start:uint64", "End:uint64", "ID:Bytes32", "Manifest:HistoryManifest"], "contentKind": 4},
-    "finalizedManifest": {"method": "get-finalized-manifest", "request": "Bytes32 BatchID", "response": "320-byte ABI BatchManifest", "authority": "local verified finalized Accepted record"},
+    "signatureOffer": {"method": "/metis/<NetworkInstanceID>/history/authentication-evidence/1.0.0", "request": "uint64 height", "responseSSZ": ["Start:uint64", "End:uint64", "ID:Bytes32", "Manifest:HistoryManifest"], "contentKind": 4},
+    "finalizedManifest": {"method": "/metis/<NetworkInstanceID>/history/finalized-manifest/1.0.0", "request": "Bytes32 BatchID", "response": "320-byte ABI BatchManifest", "authority": "local verified finalized Accepted record"},
     "developmentAdmission": {"maximumRangeHeights": 1024, "maximumStagedBytes": 536870912, "maximumConcurrentSuffixDownloads": 1},
     "publishBoundary": "verified complete interval, durable evidence and all missing CL/EL successors, single Common Head publication",
     "snapshotOverlap": "reconstruct a Genesis-starting prefix to the exact authenticated snapshot head before suffix publication; require alternate evidence if the range parent is unavailable",

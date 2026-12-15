@@ -13,9 +13,9 @@ import (
 
 const canonicalReplayType = 3
 
-var historyAvailability = method{"get-history-availability", controlLimit, controlLimit, false, false}
+var historyAvailability = method{"history/availability", methodV1, controlLimit, controlLimit, false, false}
 
-var replayRecords = method{"get-replay-records", controlLimit, controlLimit, false, false}
+var replayRecords = method{"history/replay-records", methodV1, controlLimit, controlLimit, false, false}
 
 // ReplayRecordRequest selects a one-height page by its exact endpoints.
 type ReplayRecordRequest struct {

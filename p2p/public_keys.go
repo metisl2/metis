@@ -18,7 +18,7 @@ const (
 	MaxPublicKeyLookupItems = (maxPublicKeyResponseBytes - 4) / (publicKeyReferenceBytes + 8 + protocol.MaxKeyPublicBytes)
 )
 
-var PublicKeysByID = method{"get-public-keys", MaxPublicKeyLookupItems * publicKeyReferenceBytes, maxPublicKeyResponseBytes, false, false}
+var PublicKeysByID = method{"public-keys/get", methodV1, MaxPublicKeyLookupItems * publicKeyReferenceBytes, maxPublicKeyResponseBytes, false, false}
 
 type PublicKeyPreimage struct {
 	Reference protocol.KeyRecord

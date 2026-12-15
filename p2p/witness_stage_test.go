@@ -18,11 +18,16 @@ import (
 
 func newTransportPeer(t *testing.T) *Host {
 	t.Helper()
+	return newNetworkPeer(t, consensus.RouteAuthority{})
+}
+
+func newNetworkPeer(t *testing.T, auth consensus.RouteAuthority) *Host {
+	t.Helper()
 	key, _, err := lpcrypto.GenerateEd25519Key(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h, err := NewPublic(key, consensus.RouteAuthority{}, ma.StringCast("/ip4/127.0.0.1/udp/0/quic-v1"))
+	h, err := NewPublic(key, auth, ma.StringCast("/ip4/127.0.0.1/udp/0/quic-v1"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -136,22 +136,34 @@ The DHT is used for peer routing only. V1 excludes DHT value and provider record
 
 ### 2.1 Independent Network Namespace
 
-`NetworkInstanceID`'s specification text is encoded in the Wire Profile. Each instance isolates the DHT, GossipSub underlying protocol ID, Topic, Metis Application Protocol ID, Status, Peerstore, and network cache. It cannot rely solely on ChainID; the legacy option retains the old ChainID but uses the new independent Genesis and network instances.
+Application streams negotiate an exact `/metis/<NetworkInstanceID>/<method>/<version>` ID. Encode the Metis NetworkInstanceID as 64 lowercase hexadecimal digits without `0x`. EVM ChainID may be shared across instances and never selects the namespace. Each method declares its own version, currently `1.0.0`. There is no fallback to older IDs. A Peerstore protocol match indicates service support only. All business streams require a [verified connection](#42-status-and-capability-negotiation).
 
-The development Wire implementation derives stream names from the network instance and both Genesis commitments. Hash components below are lowercase hex without the `0x` prefix.
+| Namespace | Methods under that namespace |
+| --- | --- |
+| Root | `status` |
+| `routing` | `register`, `lookup` |
+| `auction` | `open`, `bid-update`, `selection`, `l1-witness`, `publish`, `active`, `object` |
+| `history` | `head`, `manifest`, `witness-page`, `chunk`, `publish`, `signed-replay`, `archive-witness-relay`, `authentication-evidence`, `finalized-manifest`, `headers-by-range`, `availability`, `replay-records` |
+| `recovery` | `decision`, `snapshot-page` |
+| `key-reveal` | `announce`, `inventory`, `get` |
+| `public-keys` | `get` |
+| `tx` | `submit`, `announce`, `inventory`, `get` |
+
+DHT and GossipSub use the same NetworkInstanceID under a dedicated public prefix. Peerstores and caches remain instance-local. A topic change also changes its GossipMessageID.
 
 ```text
-prefix = /metis/<NetworkInstanceID>/<CLGenesis>/<ELGenesis>/dev/2
-<prefix>/<method>
-<prefix>/bid-update
-<prefix>/public/kad/1.0.0
-<prefix>/public/meshsub/1.1.0
-<prefix>/public/auction/1
-<prefix>/public/block/1
-<prefix>/public/tx/1
+/metis/<NetworkInstanceID>/status/1.0.0
+/metis/<NetworkInstanceID>/auction/bid-update/1.0.0
+
+public = /metis/<NetworkInstanceID>/public
+<public>/kad/1.0.0
+<public>/meshsub/1.1.0
+<public>/auction/1
+<public>/block/1
+<public>/tx/1
 ```
 
-The `bid-update` method uses the uncompressed control framing over an authenticated Validator–Sequencer circuit. Encode an SSZ `RoleRequest` with the Sequencer's SignedRoute and one complete SignedBid in Body, bounded by the same control limit as the Open response. The receiver verifies that the route belongs to the actual sending PeerID and the permanent index in the bid. The response is a single byte followed by Terminal. Byte 1 acknowledges a durable receipt or exact retransmission. Byte 2 rejects the fifth distinct proposal by that member. Other rejected requests fail the stream. An acknowledgment grants no selection or signature validity. A lost response permits retrying the exact signed bytes during the same signed window. The [auction coordinator](auction.md#73-biddeadline-and-freeze-barrier) handles ordering, acknowledgments and deadlines.
+The `auction/bid-update` method uses the uncompressed control framing over an authenticated Validator–Sequencer circuit. Encode an SSZ `RoleRequest` with the Sequencer's SignedRoute and one complete SignedBid in Body, bounded by the same control limit as the Open response. The receiver verifies that the route belongs to the actual sending PeerID and the permanent index in the bid. The response is a single byte followed by Terminal. Byte 1 acknowledges a durable receipt or exact retransmission. Byte 2 rejects the fifth distinct proposal by that member. Other rejected requests fail the stream. An acknowledgment grants no selection or signature validity. A lost response permits retrying the exact signed bytes during the same signed window. The [auction coordinator](auction.md#73-biddeadline-and-freeze-barrier) handles ordering, acknowledgments and deadlines.
 
 Public auction announcements share `auction/1`. The core RolePeerRecord is exchanged through a restricted routing service. The public mesh negotiates only its instance-scoped GossipSub protocol. The underlying libp2p transports retain standard protocols such as Identify, Ping, Noise, QUIC TLS and Yamux. Native messages still require verification against the authenticated network and parent. [Stream names](../../../p2p/host.go) / [Public host and topics](../../../p2p/public.go)
 
@@ -322,25 +334,21 @@ The development Host enables QUIC and TCP dialing. A public node or Gateway opts
 
 ### 4.2 Status and Capability Negotiation
 
-Metis application layer Status handshake/periodic exchange is used for network instance verification, data acquisition, and scheduling; it is not a prerequisite for connecting via libp2p Host, Identify, or DHT, to avoid a bootstrap loop. Before application services enter their respective services, the applicable instance/Genesis/version must be validated; rejection of Metis application services occurs if the network domain does not match. Logical fields:
+On the first application use of a secure libp2p connection, open a dedicated `status` stream on that connection. Both Request and Response carry the same fixed 96-byte SSZ layout with codec NONE. The responder ends the exchange with Terminal.
 
 ```text
-Status {
-    NetworkInstanceID
-    ConsensusGenesisID
-    ExecutionGenesisHash
-    WireProfileID         // Approved Unified Wire Profile
-    CommittedConsensusHeight
-    CommittedConsensusBlockID
-    LatestExecutionHeight
-    LatestExecutionBlockHash
-    Capabilities          // Actual available historical range, subjects, transactions, and other services
-}
+StatusIdentity = NetworkInstanceID:Bytes32 || ConsensusGenesisID:Bytes32 || ExecutionGenesisHash:Bytes32
 ```
 
-Status uses `ReadCommonHead()` defined in §8.5 of this document to read an immutable snapshot of commonly installed Heads in a single operation; it does not concatenate H/E or anchors from different commit points in stages. Remote Heads, capabilities, history scope, and roles are all unverified statements without independent status validation; CL/EL roots, finality, or signing eligibility cannot be inferred from them. It is not required that the current H, E, or historical Forks of both parties be identical; lagging nodes must be capable of synchronization. Each service’s Protocol ID and capabilities are matched according to the approved Wire Profile; the absence of a service only blocks that service, while real-time bidding must possess complete current protocol capabilities. Periodic status exchanges and retrieval of missing originals do not rely on Gossip retransmissions.
+The responder compares all three fields with its local configuration before accepting the connection for application use and sending its own identity. Verification is local to each endpoint. Losing the response leaves the responder’s verified request intact. The initiator requires a matching response and Terminal before sending a business request and can retry Status on the same connection. Missing or malformed frames, mismatches and timeouts fail the exchange. Reject incoming business streams on unverified connections before allocating background capacity or invoking handlers. This applies to registration, lookup, Open, BidUpdate, Selection, history, transaction and key services. Selection starts its delivery evidence only after verification.
 
-Status may report the service scope of Replay Records, History Witnesses, original Blob/Manifest archives and snapshots under the negotiated Capabilities. The node derives its settlement index from its own L1Settlement evidence and installed history. Peer reports are advisory. Basic Status omits settlement cursors and supplies no authority for competitive access, role ACLs or automatic selection.
+A successful exchange covers both directions on that connection. Concurrent local callers share an in-flight handshake and its result. A later call can retry a failed exchange. If the initiating caller cancels, a waiting caller can proceed under its own deadline. Each new connection, including a replacement Circuit to the same PeerID, starts unverified. Discard verification on disconnect. PeerID, relay reservation and prior Head queries never transfer admission. Host connection establishment, Identify, Kademlia and GossipSub do not require this application handshake.
+
+The public identity fields establish network compatibility only. Role checks, route signatures and native consensus verification remain mandatory. The development profile negotiates versions by exact method ID and discovers service support through libp2p. The separate `history/head` method accepts an empty Request and returns the current Head followed by Terminal. Peers can refresh the Head without repeating Status.
+
+The Head query uses `ReadCommonHead()` defined in §8.5 of this document to read an immutable snapshot of commonly installed Heads in a single operation; it does not concatenate H/E or anchors from different commit points in stages. Remote Heads, capabilities, history scope, and roles are all unverified statements without independent status validation; CL/EL roots, finality, or signing eligibility cannot be inferred from them. It is not required that the current H, E, or historical Forks of both parties be identical; lagging nodes must be capable of synchronization. Each service’s Protocol ID and capabilities are matched according to the approved Wire Profile; the absence of a service only blocks that service, while real-time bidding must possess complete current protocol capabilities. Periodic Head queries and retrieval of missing originals do not rely on Gossip retransmissions.
+
+Capability advertisements may report the service scope of Replay Records, History Witnesses, original Blob/Manifest archives and snapshots under the negotiated Capabilities. The node derives its settlement index from its own L1Settlement evidence and installed history. Peer reports are advisory. The Head query omits settlement cursors and supplies no authority for competitive access, role ACLs or automatic selection.
 
 ### 4.3 Encoding and Frame
 
