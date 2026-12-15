@@ -24,16 +24,13 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 
-	"github.com/metisl2/metis/internal/signing/keystore"
-
 	"github.com/metisl2/metis/executor/indexer"
 	"github.com/metisl2/metis/executor/scheduler"
-	"github.com/metisl2/metis/executor/signer"
-	"github.com/metisl2/metis/executor/txmanager"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/abimethod"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/signing"
+	"github.com/metisl2/metis/internal/signing/keystore"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
@@ -41,6 +38,7 @@ import (
 	"github.com/metisl2/metis/protocol/bridge"
 	metisrpc "github.com/metisl2/metis/rpc"
 	"github.com/metisl2/metis/storage"
+	"github.com/metisl2/metis/txmanager"
 	"github.com/metisl2/metis/txpool"
 )
 
@@ -195,7 +193,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := scheduler.Configuration{MaxRetrySeconds: 60, ReserveDirectory: t.TempDir(), DailyBudgetWei: big.NewInt(2e18), MinBalanceWei: new(big.Int),
-		RPC: http.URL, Journal: t.TempDir(), DispatcherArtifact: filepath.Join(contracts, "L2BridgeDispatcher.sol", "L2BridgeDispatcher.json"),
+		RPC: http.URL, JournalRoot: t.TempDir(), DispatcherArtifact: filepath.Join(contracts, "L2BridgeDispatcher.sol", "L2BridgeDispatcher.json"),
 		Domain:     txmanager.Domain{GenesisHeight: genesisHead.E, Genesis: genesisHead.ExecutionHash, ChainID: img.Execution.Config.ChainID, Sender: sender, FirstNonce: archived.Nonce()},
 		Source:     bridge.SourceDomain{SourceChainId: img.SourceAuthority().Chain.ChainID, SourceNetworkInstanceId: img.SourceAuthority().Genesis, TargetChainId: img.Execution.Config.ChainID, TargetNetworkInstanceId: manifest.Instance, OutboxInstanceId: manifest.GenericBridge.L1OutboxInstance, MessageVersion: 1, CommitmentVersion: 1, Direction: bridge.EthereumToMetis},
 		Dispatcher: addresses.SystemAddresses.L2BridgeDispatcher, FeeLedger: addresses.SystemAddresses.L2FeeLedger,
@@ -256,6 +254,21 @@ func TestSignedBridgeArchive(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := worker{out: io.Discard, diagnostics: io.Discard, cfg: cfg, client: client, method: receiver.Methods[purpose], rangeMethod: receiver.Methods["executeRange"], batchMethod: receiver.Methods["executeMessages"]}
+	initAccount := func(sc scheduler.Configuration) {
+		t.Helper()
+		b, err := json.Marshal(sc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		file := filepath.Join(t.TempDir(), "init.json")
+		if err = os.WriteFile(file, b, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err = Transaction(ctx, io.Discard, file, "", txmanager.Operation{Action: "init"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	initAccount(cfg)
 	var recipient, token common.Address
 	var principal, prior *big.Int
 	balance := func(block common.Hash) *big.Int {
@@ -337,7 +350,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 		faultCfg.RPC = faulty.URL
 		faultFile := write("reserve-config.json", faultCfg)
 		permitFile := write("reserve-permit.json", p)
-		if err = RunTransactions(ctx, io.Discard, io.Discard, faultFile, permitFile, nil, false, false); err != nil {
+		if err = executionLoop(ctx, io.Discard, io.Discard, faultFile, permitFile, time.Second, time.Minute, true); err != nil {
 			t.Fatal(err)
 		}
 		msg, _, err := scheduler.DecodeMessage(cfg.Source, raw, envelope.SourceFee.ServiceGasUnits)
@@ -351,7 +364,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 			t.Fatal("premature reserve recovery", err)
 		}
 		short.Store(false)
-		if err = RunTransactions(ctx, io.Discard, io.Discard, faultFile, permitFile, nil, false, false); err != nil {
+		if err = executionLoop(ctx, io.Discard, io.Discard, faultFile, permitFile, time.Second, time.Minute, true); err != nil {
 			t.Fatal(err)
 		}
 		if pool.PooledTransaction(archived.Hash()) != nil {
@@ -362,22 +375,22 @@ func TestSignedBridgeArchive(t *testing.T) {
 		}
 		limitedPermit := p
 		limitedPermit.CumulativeBudgetWei = big.NewInt(1)
-		if err = RunTransactions(ctx, io.Discard, io.Discard, faultFile, write("cumulative.json", limitedPermit), nil, false, false); err != nil {
+		if err = executionLoop(ctx, io.Discard, io.Discard, faultFile, write("cumulative.json", limitedPermit), time.Second, time.Minute, true); err != nil {
 			t.Fatal(err)
 		}
 	}
 
 	strict := p
 	strict.AcceptUnboundedDA = false
-	if err = RunTransactions(ctx, io.Discard, io.Discard, cfgFileForPolicy, write("strict.json", strict), nil, false, false); err == nil || !strings.Contains(err.Error(), "explicit acceptance") {
+	if err = executionLoop(ctx, io.Discard, io.Discard, cfgFileForPolicy, write("strict.json", strict), time.Second, time.Minute, true); err == nil || !strings.Contains(err.Error(), "explicit acceptance") {
 		t.Fatal("missing DA risk acceptance", err)
 	}
-	if err = RunTransactions(ctx, io.Discard, io.Discard, cfgFileForPolicy, write("limit.json", limited), nil, false, false); err != nil {
+	if err = executionLoop(ctx, io.Discard, io.Discard, cfgFileForPolicy, write("limit.json", limited), time.Second, time.Minute, true); err != nil {
 		t.Fatal(err)
 	}
 	scarceGas := p
 	scarceGas.GasLimit = 21000
-	if err = RunTransactions(ctx, io.Discard, io.Discard, cfgFileForPolicy, write("gas.json", scarceGas), nil, false, false); err != nil {
+	if err = executionLoop(ctx, io.Discard, io.Discard, cfgFileForPolicy, write("gas.json", scarceGas), time.Second, time.Minute, true); err != nil {
 		t.Fatal(err)
 	}
 	if method.Sig == scheduler.ExecuteMessagesSignature {
@@ -404,13 +417,13 @@ func TestSignedBridgeArchive(t *testing.T) {
 	}
 	stale := p
 	stale.Tasks = []scheduler.Task{{AssetServiceGas: envelope.SourceFee.ServiceGasUnits, Call: scheduler.Prepared{To: cfg.Dispatcher, Data: append(method.ID[:4:4], repacked...)}}}
-	if err = RunTransactions(ctx, io.Discard, io.Discard, cfgFileForPolicy, write("stale-origin.json", stale), nil, false, false); err != nil {
+	if err = executionLoop(ctx, io.Discard, io.Discard, cfgFileForPolicy, write("stale-origin.json", stale), time.Second, time.Minute, true); err != nil {
 		t.Fatal(err)
 	}
 	if pool.PooledTransaction(archived.Hash()) != nil {
 		t.Fatal("signed despite insufficient DA budget")
 	}
-	observer, err := txmanager.Open(cfg.Journal, cfg.Domain, metisFeeChain{client}, nil, nil)
+	observer, err := txmanager.Open(cfg.JournalRoot, cfg.Domain, metisFeeChain{client}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -422,7 +435,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	verifyWithdrawn := withdrawDuringArchiveSignature(t, w, p, &archived, signer.Transaction{Key: key})
+	verifyWithdrawn := withdrawDuringArchiveSignature(t, w, p, &archived, signing.Transaction{Key: key})
 	if pool.PooledTransaction(archived.Hash()) != nil {
 		t.Fatal("sent to pool after spending authority changed")
 	}
@@ -482,7 +495,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					sc := cfg
-					sc.Journal = t.TempDir()
+					sc.JournalRoot = t.TempDir()
 					idx := *cfg.Indexed
 					idx.Queue, idx.ScanLimit = t.TempDir(), 1
 					domain := envelope.SourceDomain
@@ -509,7 +522,8 @@ func TestSignedBridgeArchive(t *testing.T) {
 					}
 					first, url := newPool(t)
 					sc.RPC, sc.Indexed = url, nil
-					if err := RunTransactions(ctx, io.Discard, io.Discard, write("prepared.json", sc), write("tasks.json", preparedPermit), nil, false, false); err != nil {
+					initAccount(sc)
+					if err := executionLoop(ctx, io.Discard, io.Discard, write("prepared.json", sc), write("tasks.json", preparedPermit), time.Second, time.Minute, true); err != nil {
 						t.Fatal(err)
 					}
 					if first.PooledTransaction(archived.Hash()) == nil {
@@ -517,7 +531,14 @@ func TestSignedBridgeArchive(t *testing.T) {
 					}
 					empty, url := newPool(t)
 					sc.RPC, sc.Indexed = url, &idx
-					if err := RunTransactions(ctx, io.Discard, io.Discard, write("indexed.json", sc), write("permission.json", p), nil, false, false); err != nil {
+					indexedFile, permitFile := write("indexed.json", sc), write("permission.json", p)
+					if err := executionLoop(ctx, io.Discard, io.Discard, indexedFile, permitFile, time.Second, time.Minute, true); err != nil {
+						t.Fatal(err)
+					}
+					if empty.PooledTransaction(archived.Hash()) != nil {
+						t.Fatal("restoring reservations replayed without automatic rebroadcast permission")
+					}
+					if err := Transaction(ctx, io.Discard, indexedFile, permitFile, txmanager.Operation{Action: "rebroadcast", Apply: true, ID: "replay", Nonce: archived.Nonce(), ExpectedHash: archived.Hash()}); err != nil {
 						t.Fatal(err)
 					}
 					if empty.PooledTransaction(archived.Hash()) == nil {
@@ -532,6 +553,9 @@ func TestSignedBridgeArchive(t *testing.T) {
 					if err != nil || len(rows) != 5 {
 						t.Fatal("missing or duplicate queue rows", rows, err)
 					}
+					if rows[1].At >= rows[2].At {
+						t.Fatal("released messages must be due before the rebroadcast batch", rows)
+					}
 					for i, n := range []uint64{2, 4, 0, 1, 3} {
 						if rows[i].Nonce != n || (rows[i].TransactionNonce != nil) != (i >= 2) {
 							t.Fatal("unexpected reservation after rebroadcast", rows)
@@ -544,7 +568,8 @@ func TestSignedBridgeArchive(t *testing.T) {
 			splitPool, url := newPool(t)
 			sc := cfg
 			sc.RPC = url
-			sc.Journal = t.TempDir()
+			sc.JournalRoot = t.TempDir()
+			initAccount(sc)
 			idx := *cfg.Indexed
 			idx.Queue = t.TempDir()
 			sc.Indexed = &idx
@@ -588,7 +613,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 					for _, scanLimit := range []uint64{2, 1} {
 						idx.ScanLimit = scanLimit
 						idx.Queue = t.TempDir()
-						if err = RunTransactions(ctx, io.Discard, io.Discard, write("capped.json", sc), write("permission.json", capped), nil, false, false); err != nil {
+						if err = executionLoop(ctx, io.Discard, io.Discard, write("capped.json", sc), write("permission.json", capped), time.Second, time.Minute, true); err != nil {
 							t.Fatal(err)
 						}
 						q, err := scheduler.OpenQueue(idx.Queue, cfg.Domain)
@@ -638,7 +663,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 					}
 				}
 			}
-			if err = RunTransactions(ctx, io.Discard, io.Discard, write("split.json", sc), write("permission.json", permit), nil, false, false); err != nil {
+			if err = executionLoop(ctx, io.Discard, io.Discard, write("split.json", sc), write("permission.json", permit), time.Second, time.Minute, true); err != nil {
 				t.Fatal(bound, err)
 			}
 			if checkStop {
@@ -682,7 +707,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 		}
 	}
 	cfgFile, pFile := write("config.json", cfg), write("permission.json", p)
-	if err = RunTransactions(ctx, io.Discard, io.Discard, cfgFile, pFile, nil, false, false); err != nil {
+	if err = executionLoop(ctx, io.Discard, io.Discard, cfgFile, pFile, time.Second, time.Minute, true); err != nil {
 		t.Fatal(err)
 	}
 	var recoveredQueue string
@@ -737,7 +762,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 		idx.NoCodeWaitSeconds = new(uint32)
 		restarted.Indexed, restarted.RPC = &idx, server.URL
 		restartFile := write("restart.json", restarted)
-		if err = RunTransactions(ctx, io.Discard, io.Discard, restartFile, pFile, nil, false, false); err != nil {
+		if err = Transaction(ctx, io.Discard, restartFile, pFile, txmanager.Operation{Action: "rebroadcast", Apply: true, ID: "replay", Nonce: archived.Nonce(), ExpectedHash: archived.Hash()}); err != nil {
 			t.Fatal(err)
 		}
 		if restartedPool.PooledTransaction(archived.Hash()) == nil {
@@ -756,11 +781,11 @@ func TestSignedBridgeArchive(t *testing.T) {
 			bump := p
 			bump.FeeCapWei = new(big.Int).Lsh(p.FeeCapWei, 1)
 			bump.TipCapWei = new(big.Int).Lsh(p.TipCapWei, 1)
-			if err := RunTransactions(ctx, io.Discard, io.Discard, restartFile, write("bump.json", bump), nil, true, false); err != nil {
+			if err := Transaction(ctx, io.Discard, restartFile, write("bump.json", bump), txmanager.Operation{Action: "replace", Apply: true, ID: "bump", Nonce: archived.Nonce(), ExpectedHash: archived.Hash()}); err != nil {
 				t.Fatal(err)
 			}
 			_, pending, _, err := restartedPool.PendingAccount(sender)
-			if err != nil || len(pending) != 1 || pending[0].Nonce() != archived.Nonce() || pending[0].GasFeeCap().Cmp(bump.FeeCapWei) != 0 {
+			if err != nil || len(pending) != 1 || pending[0].Nonce() != archived.Nonce() || pending[0].GasFeeCap().Cmp(bump.FeeCapWei) > 0 || pending[0].GasFeeCap().Cmp(archived.GasFeeCap()) <= 0 || pending[0].GasTipCap().Cmp(archived.GasTipCap()) <= 0 {
 				t.Fatal("expected the authorized same-nonce fee replacement", err)
 			}
 			replaced, err := w.decodeCall(scheduler.Prepared{To: cfg.Dispatcher, Data: pending[0].Data()}, envelope.SourceFee.ServiceGasUnits)
@@ -781,7 +806,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 			idx.Queue, idx.ScanLimit = recoveredQueue, cfg.Indexed.ScanLimit
 			capped := p
 			capped.MaxCalldataBytes = 1
-			if err = RunTransactions(ctx, io.Discard, io.Discard, write("rediscover.json", restarted), write("cap.json", capped), nil, false, false); err != nil {
+			if err = executionLoop(ctx, io.Discard, io.Discard, write("rediscover.json", restarted), write("cap.json", capped), time.Second, time.Minute, true); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -794,7 +819,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 		t.Fatal(err)
 	}
 	verifyWithdrawn(workerReceipt.DAFee)
-	m, err := txmanager.Open(cfg.Journal, cfg.Domain, metisFeeChain{client}, nil, nil)
+	m, err := txmanager.Open(cfg.JournalRoot, cfg.Domain, metisFeeChain{client}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

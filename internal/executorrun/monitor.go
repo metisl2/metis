@@ -1,16 +1,10 @@
 package executorrun
 
 import (
-	"encoding/json"
-	"os"
-	"path/filepath"
 	"time"
 
-	"github.com/ethereum/go-ethereum/common"
-
 	"github.com/metisl2/metis/executor/indexer"
-	"github.com/metisl2/metis/executor/txmanager"
-	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/internal/telemetry"
 )
 
 type proofMonitor struct {
@@ -40,35 +34,5 @@ func (m *proofMonitor) write(c proofConfig, index *indexer.Index, cycleErr error
 	if path == "" {
 		path = c.Database + ".status.json"
 	}
-	return writeStatus(path, m)
-}
-
-type executionMonitor struct {
-	Sender    common.Address             `json:"sender"`
-	Head      *protocol.Head             `json:"head,omitempty"`
-	NextNonce *uint64                    `json:"nextNonce,omitempty"`
-	Exposure  *txmanager.PendingExposure `json:"pendingExposure,omitempty"`
-	UpdatedAt time.Time                  `json:"updatedAt"`
-	LastError string                     `json:"lastError,omitempty"`
-}
-
-func writeStatus[T any](path string, status T) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(dir, ".executor-status-*")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = os.Remove(f.Name()) }()
-	err = json.NewEncoder(f).Encode(status)
-	closeErr := f.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	return os.Rename(f.Name(), path)
+	return telemetry.WriteStatus(path, m)
 }

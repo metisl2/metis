@@ -1,15 +1,18 @@
 package scheduler
 
 import (
+	"errors"
 	"math/big"
+	"os"
+	"os/exec"
 	"slices"
 	"testing"
 	"time"
 
-	"github.com/metisl2/metis/executor/txmanager"
-	"github.com/metisl2/metis/protocol/bridge"
-
 	"github.com/ethereum/go-ethereum/common"
+
+	"github.com/metisl2/metis/protocol/bridge"
+	"github.com/metisl2/metis/txmanager"
 )
 
 func TestWaitingPrefixDoesNotBlockLaterMessages(t *testing.T) {
@@ -167,17 +170,41 @@ func TestRestoreBatchAcrossDiscoveryCursor(t *testing.T) {
 
 func TestRestoreBatchReplacesStaleDomain(t *testing.T) {
 	account := txmanager.Domain{Genesis: common.Hash{1}, ChainID: big.NewInt(1), Sender: common.Address{9}}
-	q, err := OpenQueue(t.TempDir(), account)
+	a, b := common.Hash{1}, common.Hash{2}
+	now := time.Unix(100, 0)
+	later := now.Add(time.Minute)
+	const queuePath = "METIS_TEST_QUEUE_BEFORE_JOURNAL"
+	const reservedExit = 77
+	if dir := os.Getenv(queuePath); dir != "" {
+		q, err := OpenQueue(dir, account)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stale := []Reservation{{Domain: a}, {Domain: a, Due: Due{Nonce: 1}}}
+		if err := q.RestoreBatch(stale, later, 7); err != nil {
+			t.Fatal(err)
+		}
+		if err := q.Reserve(stale, later, 7); err != nil {
+			t.Fatal(err)
+		}
+		os.Exit(reservedExit)
+	}
+	dir := t.TempDir()
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRestoreBatchReplacesStaleDomain$")
+	cmd.Env = append(os.Environ(), queuePath+"="+dir)
+	output, err := cmd.CombinedOutput()
+	var status *exec.ExitError
+	if !errors.As(err, &status) || status.ExitCode() != reservedExit {
+		t.Fatal("missed queue reservation boundary", err, string(output))
+	}
+	q, err := OpenQueue(dir, account)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = q.Close() }()
-	a, b := common.Hash{1}, common.Hash{2}
-	now := time.Unix(100, 0)
-	later := now.Add(time.Minute)
-	stale := []Reservation{{Domain: a}, {Domain: a, Due: Due{Nonce: 1}}}
-	if err := q.RestoreBatch(stale, later, 7); err != nil {
-		t.Fatal(err)
+	stale, err := q.ReservedBatch(7)
+	if err != nil || len(stale) != 2 || stale[0].Due.Nonce != 0 || stale[1].Due.Nonce != 1 {
+		t.Fatal("lost ordered reservation", stale, err)
 	}
 	// A row can be retired independently while the queue has no journal entry.
 	if err := q.Update(a, stale[0].Due, nil, nil, nil); err != nil {

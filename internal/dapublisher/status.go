@@ -2,22 +2,18 @@
 package dapublisher
 
 import (
-	"io"
-
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"slices"
 	"time"
 
+	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/ethdb"
-	"github.com/ethereum/go-ethereum/ethdb/pebble"
 
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/txmanager"
 )
 
 type broadcastObservation struct {
@@ -34,6 +30,8 @@ type inclusionObservation struct {
 }
 
 type publicationObservation struct {
+	Nonce                  *uint64
+	Authorization          common.Hash
 	Target                 da.SettlementTarget
 	Network                common.Hash
 	BatchHashes            []common.Hash `json:",omitempty"`
@@ -51,51 +49,35 @@ type publicationObservation struct {
 	LastCheckedAt          time.Time
 }
 
-func (o *publicationObservation) key() []byte {
-	return fmt.Appendf(nil, "observation/%s/%s/%d", o.BatchID, o.Target.Key(), o.Index)
+func (o *publicationObservation) key() string {
+	return fmt.Sprintf("publication/%s/%s/%s/%d", o.Network, o.Target.Key(), o.BatchID, o.Index)
 }
 
-func (o *publicationObservation) load(db ethdb.KeyValueReader) error {
-	found, err := db.Has(o.key())
-	if err != nil || !found {
-		return err
+func (o *publicationObservation) load(m *txmanager.Manager) error {
+	b, err := m.Task(o.key())
+	if errors.Is(err, pebble.ErrNotFound) {
+		return nil
 	}
-	raw, err := db.Get(o.key())
 	if err != nil {
 		return err
 	}
-	expected := *o
-	if err := json.Unmarshal(raw, o); err != nil {
+	var stored publicationObservation
+	if err = json.Unmarshal(b, &stored); err != nil {
 		return err
 	}
-	if o.Target != expected.Target || o.Network != expected.Network || o.BatchID != expected.BatchID ||
-		o.Index != expected.Index || o.Publisher != expected.Publisher {
-		return errors.New("stored publication task differs from current target")
+	if o.key() != stored.key() || o.Publisher != stored.Publisher {
+		return errors.New("publication task identity mismatch")
 	}
+	*o = stored
 	return nil
 }
 
-func (o *publicationObservation) put(w ethdb.KeyValueWriter) error {
+func (o *publicationObservation) save(m *txmanager.Manager) error {
 	b, err := json.Marshal(o)
 	if err != nil {
 		return err
 	}
-	return w.Put(o.key(), b)
-}
-
-func (o *publicationObservation) save(db ethdb.KeyValueStore) error {
-	if err := o.put(db); err != nil {
-		return err
-	}
-	return db.SyncKeyValue()
-}
-
-func (o *publicationObservation) reportIncluded(store ethdb.KeyValueStore, out io.Writer) error {
-	if err := o.save(store); err != nil {
-		return err
-	}
-	_, err := fmt.Fprintln(out, o.Included.TxHash)
-	return err
+	return m.SaveTask(o.key(), b)
 }
 
 func (o *publicationObservation) reconcile(receipt *types.Receipt) {
@@ -116,39 +98,4 @@ func (o *publicationObservation) reconcile(receipt *types.Receipt) {
 		o.Included = &inclusionObservation{broadcastObservation: broadcastObservation{receipt.TxHash, now},
 			BlockHash: receipt.BlockHash, BlockNumber: receipt.BlockNumber.Uint64(), TransactionIndex: receipt.TransactionIndex}
 	}
-}
-
-func Status(writer io.Writer, dir string, genesis common.Hash, contract common.Address, id common.Hash) error {
-	base := filepath.Join(dir, genesis.Hex(), contract.Hex())
-	accounts, err := os.ReadDir(base)
-	if err != nil {
-		return err
-	}
-	out := json.NewEncoder(writer)
-	for _, account := range accounts {
-		if !account.IsDir() || !common.IsHexAddress(account.Name()) {
-			continue
-		}
-		if err := writeObservations(filepath.Join(base, account.Name()), id, out); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func writeObservations(dir string, id common.Hash, out *json.Encoder) (err error) {
-	db, err := pebble.New(dir, 16, 16, "", true)
-	if err != nil {
-		return fmt.Errorf("open offline journal for %s (this sender’s publish command must have exited): %w", filepath.Base(dir), err)
-	}
-	defer func() { err = errors.Join(err, db.Close()) }()
-	prefix := []byte("observation/" + id.Hex() + "/")
-	it := db.NewIterator(prefix, nil)
-	defer it.Release()
-	for it.Next() {
-		if err := out.Encode(json.RawMessage(it.Value())); err != nil {
-			return err
-		}
-	}
-	return it.Error()
 }

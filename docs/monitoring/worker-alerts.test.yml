@@ -1,0 +1,26 @@
+rule_files: [worker-alerts.yml]
+evaluation_interval: 5s
+tests:
+  - interval: 30s
+    input_series:
+      - series: 'metis_worker_blocked{service="executor",reason="unknown_nonce"}'
+        values: '1 0 0 0'
+      - series: 'metis_worker_balance_warning_native{service="publisher"}'
+        values: '1 1 1 1'
+      - series: 'metis_worker_available_native{service="publisher"}'
+        values: '-1 0 0 1'
+    alert_rule_test:
+      - eval_time: 5s
+        alertname: WorkerFrozen
+        exp_alerts:
+          - exp_labels: {service: executor, reason: unknown_nonce, severity: critical}
+      - eval_time: 30s
+        alertname: WorkerFrozen
+        exp_alerts: []
+      - eval_time: 60s
+        alertname: WorkerBalanceLow
+        exp_alerts:
+          - exp_labels: {service: publisher, severity: warning}
+      - eval_time: 90s
+        alertname: WorkerBalanceLow
+        exp_alerts: []

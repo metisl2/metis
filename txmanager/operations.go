@@ -1,0 +1,430 @@
+package txmanager
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"time"
+
+	"github.com/cockroachdb/pebble/v2"
+	"github.com/ethereum/go-ethereum"
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+)
+
+type Operation struct {
+	RetireUnexposed      bool
+	Action               Action
+	Nonce                uint64
+	ExpectedHash, Intent common.Hash
+	ID                   string
+	Apply                bool
+}
+
+// Preview performs online checks against a read-only journal without a signer.
+func (m *Manager) Preview(ctx context.Context, c Chain, authorize Authorize, v View, i Intent, tx *types.Transaction) (*Reservation, error) {
+	reader := &Manager{readOnly: true, db: m.db, domain: m.domain, chain: c, authorize: authorize}
+	n, err := reader.chainNonce(ctx, v)
+	if err != nil {
+		return nil, err
+	}
+	if n != tx.Nonce() {
+		return nil, ErrBusy
+	}
+	return reader.authorizedReservation(ctx, v, i, tx, nil)
+}
+
+type PublicVersion struct {
+	Gas                                 uint64
+	FeeCapWei, TipCapWei, BlobFeeCapWei string `json:",omitempty"`
+
+	IntentID, Hash, Authorization  common.Hash
+	Purpose                        string
+	SigningAttempts, Attempts      uint64
+	BroadcastAccepted              bool
+	History                        []Attempt
+	AcceptedAt, NextReplay         time.Time
+	Created, LastSeen, UnseenSince time.Time
+	Reservation                    *Reservation
+}
+
+type PublicRecord struct {
+	ID             common.Hash
+	Intent         Intent
+	Versions       []PublicVersion
+	Included       *Inclusion
+	PastInclusions []Inclusion
+}
+
+func (r Record) Public() PublicRecord {
+	out := PublicRecord{ID: r.ID, Intent: r.Intent, Included: r.Included, PastInclusions: r.PastInclusions}
+	for _, v := range r.Versions {
+		pv := PublicVersion{Created: v.Created, LastSeen: v.LastSeen, UnseenSince: v.UnseenSince, IntentID: v.IntentID, Hash: v.Hash, Authorization: v.Authorization, Purpose: v.Purpose, SigningAttempts: v.SigningAttempts, Attempts: v.Attempts, BroadcastAccepted: v.BroadcastAccepted, History: v.History, AcceptedAt: v.AcceptedAt, NextReplay: v.NextReplay, Reservation: v.Reservation}
+		var tx types.Transaction
+		if tx.UnmarshalBinary(v.Unsigned) == nil {
+			pv.Gas = tx.Gas()
+			pv.FeeCapWei = tx.GasFeeCap().String()
+			pv.TipCapWei = tx.GasTipCap().String()
+			if tx.Type() == types.BlobTxType {
+				pv.BlobFeeCapWei = tx.BlobGasFeeCap().String()
+			}
+		}
+		out.Versions = append(out.Versions, pv)
+	}
+	return out
+}
+
+func (v Version) Request() (*types.Transaction, error) {
+	var tx types.Transaction
+	if err := tx.UnmarshalBinary(v.Unsigned); err != nil {
+		return nil, err
+	}
+	if tx.Type() == types.BlobTxType && len(v.Raw) > 0 {
+		var signed types.Transaction
+		if err := signed.UnmarshalBinary(v.Raw); err != nil {
+			return nil, err
+		}
+		txWithSidecar := tx.WithBlobTxSidecar(signed.BlobTxSidecar())
+		return txWithSidecar, nil
+	}
+	return &tx, nil
+}
+
+func (m *Manager) Target(op Operation) (Record, error) {
+	next, err := m.nextNonce()
+	if err != nil {
+		return Record{}, err
+	}
+	if op.Action != ActionReport && next != op.Nonce {
+		return Record{}, errors.New("not the lowest unresolved nonce")
+	}
+	r, err := m.Record(op.Nonce)
+	if op.Action == ActionReconcile && !op.RetireUnexposed && errors.Is(err, pebble.ErrNotFound) {
+		return Record{}, nil
+	}
+	if err != nil {
+		return Record{}, err
+	}
+	if op.Action == ActionReport || op.Action == ActionReconcile && !op.RetireUnexposed {
+		return r, nil
+	}
+	if len(r.Versions) == 0 {
+		return Record{}, errors.New("missing signed request")
+	}
+	last := r.Versions[len(r.Versions)-1]
+	if op.Action == ActionCancel {
+		if op.Intent == (common.Hash{}) || op.Intent != r.ID || r.Intent.Publication != nil {
+			return Record{}, ErrBusy
+		}
+	} else if op.ExpectedHash == (common.Hash{}) || last.Hash != op.ExpectedHash || last.Purpose == CancelPurpose {
+		return Record{}, ErrBusy
+	}
+	return r, nil
+}
+
+type operationEntry struct {
+	Binding   json.RawMessage
+	Started   time.Time
+	Completed *time.Time      `json:",omitempty"`
+	Result    json.RawMessage `json:",omitempty"`
+	Failure   string          `json:",omitempty"`
+}
+
+func (m *Manager) finish(output []byte, actionErr error) error {
+	key := []byte("operation/" + m.OperationID)
+	b, c, e := m.db.Get(key)
+	if e != nil {
+		return e
+	}
+	var entry operationEntry
+	e = json.Unmarshal(b, &entry)
+	_ = c.Close()
+	if e != nil {
+		return e
+	}
+	if entry.Completed != nil {
+		return errors.New("operation already completed")
+	}
+	now := time.Now().UTC()
+	entry.Completed = &now
+	if actionErr != nil {
+		entry.Failure = Reason(actionErr)
+	} else {
+		entry.Result = bytes.TrimSpace(output)
+	}
+	b, e = json.Marshal(entry)
+	if e != nil {
+		return e
+	}
+	return m.db.Set(key, b, pebble.Sync)
+}
+
+// Apply binds the action before any effect and returns the prior result on retry.
+func (m *Manager) Apply(op Operation, auth common.Hash, out io.Writer, run func(io.Writer) error) error {
+	claimed, e := m.Claim(op, auth)
+	if e != nil {
+		return e
+	}
+	if !claimed {
+		b, c, e := m.db.Get([]byte("operation/" + op.ID))
+		if e != nil {
+			return e
+		}
+		defer func() { _ = c.Close() }()
+		var entry operationEntry
+		if e = json.Unmarshal(b, &entry); e != nil {
+			return e
+		}
+		if entry.Completed == nil {
+			return json.NewEncoder(out).Encode(map[string]string{"operationId": op.ID, "state": "pending"})
+		}
+		if entry.Failure != "" {
+			return fmt.Errorf("recorded operation failed: %s", entry.Failure)
+		}
+		return json.NewEncoder(out).Encode(entry.Result)
+	}
+	var buf bytes.Buffer
+	e = run(&buf)
+	if err := m.finish(buf.Bytes(), e); err != nil {
+		return errors.Join(e, err)
+	}
+	if e != nil {
+		return e
+	}
+	_, e = buf.WriteTo(out)
+	return e
+}
+
+// Claim records a manual operation before reconciliation or signing. An
+// interrupted operation remains claimed. A retry can only inspect its record.
+func (m *Manager) Claim(op Operation, auth common.Hash) (bool, error) {
+	if !op.Apply || op.ID == "" {
+		return false, errors.New("apply and operation ID required")
+	}
+	key := []byte("operation/" + op.ID)
+	binding, err := json.Marshal(struct {
+		Operation
+		Authorization common.Hash
+	}{op, auth})
+	if err != nil {
+		return false, err
+	}
+	prior, c, err := m.db.Get(key)
+	if err == nil {
+		defer func() { _ = c.Close() }()
+		var entry operationEntry
+		if err = json.Unmarshal(prior, &entry); err != nil {
+			return false, err
+		}
+		if !bytes.Equal(binding, entry.Binding) {
+			return false, errors.New("operation ID conflict")
+		}
+		return false, nil
+	}
+	if !errors.Is(err, pebble.ErrNotFound) {
+		return false, err
+	}
+	if _, err = m.Target(op); err != nil {
+		return false, err
+	}
+	entry, err := json.Marshal(operationEntry{Binding: binding, Started: time.Now().UTC()})
+	if err != nil {
+		return false, err
+	}
+	if err = m.db.Set(key, entry, pebble.Sync); err != nil {
+		return false, err
+	}
+	m.OperationID = op.ID
+	return true, nil
+}
+
+func (m *Manager) Task(key string) ([]byte, error) {
+	b, c, err := m.db.Get([]byte("task/" + key))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = c.Close() }()
+	return bytes.Clone(b), nil
+}
+
+func (m *Manager) SaveTask(key string, b []byte) error {
+	return m.db.Set([]byte("task/"+key), b, pebble.Sync)
+}
+
+// Track stores a small task reference independently of the signed payloads.
+func (m *Manager) Track(key string, active bool) error {
+	k := []byte("watch/" + key)
+	if !active {
+		return m.db.Delete(k, pebble.Sync)
+	}
+	return m.db.Set(k, nil, pebble.Sync)
+}
+
+func (m *Manager) NextTask(after string) (string, error) {
+	prefix := []byte("watch/")
+	it, err := m.db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: []byte("watch0")})
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = it.Close() }()
+	if !it.SeekGE(append([]byte("watch/"+after), 0)) && !it.First() {
+		return "", it.Error()
+	}
+	return string(it.Key()[len(prefix):]), nil
+}
+
+type Freeze struct {
+	Nonce  uint64
+	Reason string
+	At     time.Time
+	Head   common.Hash
+}
+
+func (m *Manager) Frozen() (*Freeze, error) {
+	v, c, e := m.db.Get([]byte("frozen"))
+	if errors.Is(e, pebble.ErrNotFound) {
+		return nil, nil
+	}
+	if e != nil {
+		return nil, e
+	}
+	defer func() { _ = c.Close() }()
+	var f Freeze
+	if e = json.Unmarshal(v, &f); e != nil {
+		return nil, e
+	}
+	return &f, nil
+}
+
+func (m *Manager) Unsettled() (uint64, bool, error) {
+	it, e := m.db.NewIter(&pebble.IterOptions{LowerBound: []byte("unsettled/"), UpperBound: []byte("unsettled0")})
+	if e != nil {
+		return 0, false, e
+	}
+	defer func() { _ = it.Close() }()
+	if !it.First() {
+		return 0, false, it.Error()
+	}
+	k := it.Key()[len("unsettled/"):]
+	if len(k) != 8 {
+		return 0, false, errors.New("invalid settlement cursor")
+	}
+	return binary.BigEndian.Uint64(k), true, nil
+}
+
+func ReceiptKey(n uint64) string { return fmt.Sprintf("receipt/%d", n) }
+
+func (m *Manager) Settle(n uint64, report []byte) error {
+	b := m.db.NewBatch()
+	defer func() { _ = b.Close() }()
+	if err := b.Set([]byte("task/"+ReceiptKey(n)), report, nil); err != nil {
+		return err
+	}
+	if err := b.Delete(binary.BigEndian.AppendUint64([]byte("unsettled/"), n), nil); err != nil {
+		return err
+	}
+	return b.Commit(pebble.Sync)
+}
+
+func (r Record) checkUnexposed(ctx context.Context, c Chain, carrier common.Hash) error {
+	if r.Intent.Publication == nil || r.Included != nil || len(r.PastInclusions) != 0 || r.HasBroadcastAttempt() {
+		return ErrBusy
+	}
+	for _, v := range r.Versions {
+		if len(v.Raw) == 0 || v.SigningAttempts != 1 || len(v.History) != 0 || !v.LastSeen.IsZero() || !v.AcceptedAt.IsZero() || v.Hash == carrier {
+			return ErrBusy
+		}
+		if _, err := c.TransactionReceipt(ctx, v.Hash); !errors.Is(err, ethereum.NotFound) {
+			if err != nil {
+				return err
+			}
+			return ErrBusy
+		}
+		if _, _, err := c.TransactionByHash(ctx, v.Hash); !errors.Is(err, ethereum.NotFound) {
+			if err != nil {
+				return err
+			}
+			return ErrBusy
+		}
+	}
+	return nil
+}
+
+// RetireUnexposed releases a covered publication only after operator
+// attestation and an independent check of every version and account cursor.
+// The caller supplies the freshly verified carrier and detached task.
+func (m *Manager) RetireUnexposed(ctx context.Context, c Chain, view View, op Operation, carrier common.Hash, key string, task []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !op.RetireUnexposed || op.Action != ActionReconcile || !m.domain.AllowReorg || carrier == (common.Hash{}) || (op.Apply && (m.readOnly || op.ID == "" || op.ID != m.OperationID)) {
+		return ErrBusy
+	}
+	r, err := m.Target(op)
+	if err != nil {
+		return err
+	}
+	if err = r.checkUnexposed(ctx, c, carrier); err != nil {
+		return err
+	}
+	frozen, err := m.Frozen()
+	if err != nil {
+		return err
+	}
+	if frozen != nil {
+		return ErrBusy
+	}
+	it, err := m.db.NewIter(&pebble.IterOptions{LowerBound: nonceKey(op.Nonce), UpperBound: []byte(nonceRecordEnd)})
+	if err != nil {
+		return err
+	}
+	extra := it.Last() && !bytes.Equal(it.Key(), nonceKey(op.Nonce))
+	if err = it.Close(); err != nil {
+		return err
+	}
+	if extra {
+		return ErrBusy
+	}
+	reader := Manager{domain: m.domain, chain: c, db: m.db, readOnly: true}
+	n, err := reader.chainNonce(ctx, view)
+	if err != nil {
+		return err
+	}
+	pending, err := c.PendingNonceAt(ctx, m.domain.Sender)
+	if err != nil {
+		return err
+	}
+	if n != op.Nonce || pending != n {
+		return ErrBusy
+	}
+	if !op.Apply {
+		return nil
+	}
+	audit, err := json.Marshal(struct {
+		OperationID string
+		Carrier     common.Hash
+		Record      PublicRecord
+	}{op.ID, carrier, r.Public()})
+	if err != nil {
+		return err
+	}
+	b := m.db.NewBatch()
+	defer func() { _ = b.Close() }()
+	for _, v := range r.Versions {
+		if err = b.Set(retiredKey(v.Digest), audit, nil); err != nil {
+			return err
+		}
+	}
+	if err = b.Delete(nonceKey(n), nil); err != nil {
+		return err
+	}
+	if err = b.Set([]byte("task/"+key), task, nil); err != nil {
+		return err
+	}
+	return b.Commit(pebble.Sync)
+}
+
+func retiredKey(digest common.Hash) []byte { return append([]byte("retired/"), digest[:]...) }

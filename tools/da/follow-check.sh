@@ -35,4 +35,5 @@ jq -e --slurpfile head "$run/head" '.Manifest.startHeight==1 and .Manifest.endHe
 jq -se --slurpfile online "$run/online.json" '
   length == 1 and (.[0] | {ID, Manifest, BlobVersionedHashes}) == ($online[0] | {ID, Manifest, BlobVersionedHashes})
 ' "$run/offline.json" >/dev/null
-"$METIS_DA_BIN" publisher publish "$id" --archive-config "$METIS_DA_ARCHIVE_CONFIG" --prepared "$api" --el "$(jq -r .el0 "$work/sources.json")" --route "$work/route.json" --network "$work/source" --journal "$work/journal" --key-file "$work/relay.key"
+source tools/da/publisher.sh
+publish_position relay "$id" 0 "$api"

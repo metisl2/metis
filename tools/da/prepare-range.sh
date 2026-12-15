@@ -25,18 +25,14 @@ id=$(jq -ers 'if length == 1 then .[0].ID else error("range preparation requires
 server=$!
 until [[ -s "$work/$name.listen" ]]; do kill -0 "$server"; sleep 0.1; done
 count=$(jq '.BlobVersionedHashes|length' "$work/$name.batch.json")
-pub=("$METIS_DA_BIN" publisher publish "$id" --prepared "http://$(cat "$work/$name.listen")" --key-file "$work/publisher.key" --el "$(jq -er .el0 "$work/sources.json")" --route "$route" --network "$work/source" --journal "$work/journal")
+source tools/da/publisher.sh
+api="http://$(cat "$work/$name.listen")"
 if [[ ${METIS_CHECK_ARCHIVE_GATE:-0} == 1 && $name == fulu ]]; then
   el=$(jq -er .el0 "$work/sources.json")
-  publisher=$(cd tools && node --input-type=module - "../$work/publisher.key" <<'JS'
-import { readFileSync } from "node:fs";
-import { privateKeyToAccount } from "viem/accounts";
-process.stdout.write(privateKeyToAccount("0x" + readFileSync(process.argv[2], "utf8").trim()).address);
-JS
-  )
+  publisher=$(jq -er .Domain.Sender "$work/publisher.account.json")
   nonce=$(cast nonce "$publisher" --block pending --rpc-url "$el")
   jq '. + [.[0] | .Bucket="missing-da-replica"]' "$METIS_DA_ARCHIVE_CONFIG" > "$work/failed-archive.json"
-  if "${pub[@]}" --archive-config "$work/failed-archive.json" > "$work/failed-archive.log" 2>&1; then
+  if METIS_DA_ARCHIVE_CONFIG="$work/failed-archive.json" publish_position publisher "$id" 0 "$api" "$route" > "$work/failed-archive.log" 2>&1; then
     echo "Published with an incomplete required DA replica" >&2
     exit 1
   fi
@@ -44,7 +40,7 @@ JS
   test "$(cast nonce "$publisher" --block pending --rpc-url "$el")" == "$nonce"
 fi
 for ((i=0;i<count;i++)); do
-  "${pub[@]}" --index "$i" --archive-config "$METIS_DA_ARCHIVE_CONFIG"
+  publish_position publisher "$id" "$i" "$api" "$route"
 done
 cleanup; server=
 

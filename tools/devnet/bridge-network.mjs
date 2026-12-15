@@ -57,8 +57,7 @@ const appliedOrigin = (role) =>
   });
 // Status may need a Dispatcher storage opening at an older installed L1 origin.
 const l1 = createPublicClient({ transport: http(action === "status" ? sources.el1 : sources.el0) });
-const l2 =
-  action === "init" ? null : createPublicClient({ transport: http(endpoint("sequencer-a")) });
+const l2 = action === "init" ? null : createPublicClient({ transport: http(endpoint("sequencer-a")) });
 const chain = (id, name, url) =>
   defineChain({
     id,
@@ -221,12 +220,13 @@ if (action === "init") {
     params: [worker, tx],
   });
   const config = "worker.json";
-  const first = existsSync(path(config))
+  const initialize = !existsSync(path(config));
+  const first = !initialize
     ? load(config).Domain.FirstNonce
     : await l2.getTransactionCount({ address: worker });
   save(config, {
     RPC: endpoint("sequencer-a"),
-    Journal: path("worker-nonces"),
+    JournalRoot: path("worker-nonces"),
     DispatcherArtifact: "contracts/out/L2BridgeDispatcher.sol/L2BridgeDispatcher.json",
     Domain: {
       GenesisHeight: m.ExecutionGenesisHeight ?? 0,
@@ -277,9 +277,15 @@ if (action === "init") {
     TipCapWei: 1,
     GasLimit: 8000000,
   });
+  if (initialize) {
+    const result = spawnSync(path("metis-executor"), ["tx", "init", "--config", path(config)], {
+      stdio: "inherit",
+    });
+    assert.equal(result.status, 0);
+  }
   const stores = load("stores.json");
   save("executor.json", {
-    Execution: { Config: path(config), Permission: path("permission.json") },
+    Execution: { Config: path(config) },
     Proof: {
       Database: path("proof-index"),
       Inbox: path("publication-inbox"),
@@ -294,9 +300,7 @@ if (action === "init") {
 } else if (action === "height") {
   console.log((await api(resolve(work), "validator", "/head")).H);
 } else if (action === "status") {
-  const dispatcher = JSON.parse(
-    readFileSync("contracts/out/L2BridgeDispatcher.sol/L2BridgeDispatcher.json"),
-  );
+  const dispatcher = JSON.parse(readFileSync("contracts/out/L2BridgeDispatcher.sol/L2BridgeDispatcher.json"));
   const settlement = JSON.parse(readFileSync("contracts/out/L1Settlement.sol/L1Settlement.json"));
   const [ethHead, metisHead, accepted, logs, checkpoint] = await Promise.all([
     l1.getBlockNumber(),
@@ -368,7 +372,8 @@ if (action === "init") {
       status[key] = {
         updatedAt: monitor.updatedAt,
         error: monitor.lastError,
-        head: monitor.head?.H ?? monitor.metis?.Head.H,
+        head: monitor.metis?.Head.H,
+        executionHeight: monitor.height,
       };
     }
   }
@@ -405,9 +410,7 @@ if (action === "init") {
     functionName: "checkpoint",
     blockNumber,
   });
-  const abi = JSON.parse(
-    readFileSync("contracts/out/L2BridgeDispatcher.sol/L2BridgeDispatcher.json"),
-  ).abi;
+  const abi = JSON.parse(readFileSync("contracts/out/L2BridgeDispatcher.sol/L2BridgeDispatcher.json")).abi;
   const refunds =
     head.E > previous.execution
       ? await l2.getContractEvents({

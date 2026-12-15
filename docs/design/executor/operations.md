@@ -6,6 +6,8 @@ Verify service recovery, publication visibility, and EX-specific acceptance crit
 
 Implementation entry: [cmd/metis-executor](../../../cmd/metis-executor) / [executor/publication](../../../executor/publication) / [sdk/bridgeclient](../../../sdk/bridgeclient). Development evidence: [M7 Certification, Release, and Index Recovery Regression](../../plans/m7.md#authentication-publication-and-index-recovery-regression) / [Remaining M7 Development Acceptance](../../plans/m7.md#remaining-development-acceptance).
 
+See [working accounts](../../guides/working-accounts.md) for the shared CLI, local ownership boundary, recovery policy, monitoring and takeover. Online readers use atomic snapshots. Offline reports open existing journals read-only. Manual changes bind an operation ID to the account, request and authority before any effects.
+
 ## 12. Persistence, Disaster Recovery, and High Availability
 
 ### 12.1 Independent Pebble v2
@@ -89,7 +91,7 @@ T25 provides independent services, shared libraries, client SDKs, public data fo
 | Audit subject | Current implementation |
 | --- | --- |
 | Double-chain scanning, authentication index, and data publishing | [Service Entry](../../../cmd/metis-executor) / [Index](../../../executor/indexer) / [Incremental IMT](../../../executor/imt) / [Publish](../../../executor/publication) |
-| Work account and trading lifecycle | [Scheduling](../../../executor/scheduler) / [Transaction Management](../../../executor/txmanager) / [Signature Backend](../../../executor/signer) |
+| Work account and trading lifecycle | [Scheduling](../../../executor/scheduler) / [Transaction Management](../../../txmanager) / [Signature Backend](../../../internal/signing) |
 | Independent Client | [Go Client](../../../sdk/bridgeclient) / [TypeScript Static Reading](../../../sdk/static-reader.ts) / [Executor Vector](../../../spec/testvectors/executor) |
 
 The Go shared library and business are non-looped, and the DA Tool can reuse txmanager/signer; Go/TS/Solidity share the Golden Vectors, involving historical bridge inputs related to actual STF tests, which are also verified with Rust/ZK. Certain dependencies are locked, including Go, geth, Pebble v2, AWS SDK, object storage clients, TS/Keccak dependencies, as well as build and deployment versions; machine encoding and actual interfaces are based on verified frozen materials, without inventing upstream APIs.

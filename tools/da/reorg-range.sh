@@ -134,7 +134,8 @@ cmp "$work/fulu.inputs.json" "$work/reorg-inputs.json"
 export METIS_L1_SOURCES="$PWD/$work/winning-sources.json"
 jq '.bn0=.bn1 | .el0=.el1' "$work/sources.json" > "$METIS_L1_SOURCES"
 for ((i=0;i<$(jq '.BlobVersionedHashes|length' "$work/fulu.batch.json");i++)); do
-  "$METIS_DA_BIN" publisher publish "$id" --archive-config "$METIS_DA_ARCHIVE_CONFIG" --index "$i" --prepared http://127.0.0.1:0 --key-file "$work/publisher.key" --el "$el1" --route "$route" --network "$work/source" --journal "$work/journal"
+  source tools/da/publisher.sh
+  publish_position publisher "$id" "$i" http://127.0.0.1:0 "$route" "$el1"
 done
 node tools/da/accept-local.mjs "$work" fulu
 jq -e --slurpfile old "$work/orphan.accepted.json" '.acceptedID==$old[0].acceptedID and .blockHash!=$old[0].blockHash' "$work/fulu.accepted.json" >/dev/null

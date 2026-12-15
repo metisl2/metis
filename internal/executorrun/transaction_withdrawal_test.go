@@ -14,7 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/metisl2/metis/executor/scheduler"
-	"github.com/metisl2/metis/executor/txmanager"
+	"github.com/metisl2/metis/txmanager"
 )
 
 type awaitingSignature struct {
@@ -22,8 +22,8 @@ type awaitingSignature struct {
 	onSigned func()
 }
 
-func (s awaitingSignature) SignTx(ctx context.Context, tx *types.Transaction, rules types.Signer) (*types.Transaction, error) {
-	result, err := s.Backend.SignTx(ctx, tx, rules)
+func (s awaitingSignature) SignTransaction(ctx context.Context, req txmanager.SigningRequest) (*types.Transaction, error) {
+	result, err := s.Backend.SignTransaction(ctx, req)
 	if err == nil {
 		s.onSigned()
 	}
@@ -61,7 +61,11 @@ func withdrawDuringArchiveSignature(t *testing.T, w worker, p scheduler.Permissi
 			}
 			write(changed)
 		}}
-		m, err := txmanager.Open(t.TempDir(), w.cfg.Domain, metisFeeChain{w.client}, key, w.spendingQuote)
+		root := t.TempDir()
+		if err := txmanager.Initialize(ctx, root, w.cfg.Domain, w.client, view); err != nil {
+			t.Fatal(err)
+		}
+		m, err := txmanager.Open(root, w.cfg.Domain, metisFeeChain{w.client}, key, w.spendingQuote)
 		if err != nil {
 			t.Fatal(err)
 		}

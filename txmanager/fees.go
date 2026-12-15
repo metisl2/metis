@@ -23,6 +23,8 @@ type DAQuote struct {
 }
 
 type Reservation struct {
+	BlobGas                                         uint64
+	MaxBlobFeeWei                                   *big.Int `json:",omitempty"`
 	ValueWei, MaxExecutionFeeWei, OperatingTotalWei *big.Int
 	DAExposure                                      string
 	DA                                              *DAQuote `json:",omitempty"`
@@ -31,6 +33,11 @@ type Reservation struct {
 func reservation(tx *types.Transaction, q *DAQuote) (*Reservation, error) {
 	exec := new(big.Int).Mul(tx.GasFeeCap(), new(big.Int).SetUint64(tx.Gas()))
 	r := &Reservation{ValueWei: tx.Value(), MaxExecutionFeeWei: exec, OperatingTotalWei: new(big.Int).Add(tx.Value(), exec), DAExposure: NoDA}
+	if tx.Type() == types.BlobTxType {
+		r.BlobGas = tx.BlobGas()
+		r.MaxBlobFeeWei = new(big.Int).Mul(tx.BlobGasFeeCap(), new(big.Int).SetUint64(r.BlobGas))
+		r.OperatingTotalWei.Add(r.OperatingTotalWei, r.MaxBlobFeeWei)
+	}
 	if q != nil {
 		estimated := new(big.Int).Mul(new(big.Int).SetUint64(q.Units), new(big.Int).SetUint64(q.PriceWei))
 		if q.Parent == (common.Hash{}) || q.Profile == (common.Hash{}) || q.EstimateWei == nil || q.EstimateWei.Cmp(estimated) != 0 || q.ReserveWei == nil || q.ReserveWei.Cmp(estimated) < 0 {
@@ -70,6 +77,9 @@ func (r Record) PendingExposure() PendingExposure {
 		out.UnknownSignatures += unknown
 		risk := v.Reservation
 		hard := new(big.Int).Add(risk.ValueWei, risk.MaxExecutionFeeWei)
+		if risk.MaxBlobFeeWei != nil {
+			hard.Add(hard, risk.MaxBlobFeeWei)
+		}
 		if out.MaxSignedFieldsWei.Cmp(hard) < 0 {
 			out.MaxSignedFieldsWei.Set(hard)
 		}
@@ -107,6 +117,7 @@ func (m *Manager) chargeInclusion(ctx context.Context, v Version, i *Inclusion) 
 	}
 	return nil
 }
+
 func overageKey(id common.Hash) []byte { return append([]byte("da-overrun/"), id[:]...) }
 func (m *Manager) checkSpending(id common.Hash) error {
 	prefix := overageKey(id)
@@ -142,12 +153,15 @@ func (m *Manager) AccountExposure() (PendingExposure, error) {
 }
 
 func (m *Manager) eachPending(next uint64, visit func(uint64, Record)) error {
-	it, err := m.db.NewIter(&pebble.IterOptions{LowerBound: nonceKey(next), UpperBound: []byte("nonce0")})
+	it, err := m.db.NewIter(&pebble.IterOptions{LowerBound: nonceKey(next), UpperBound: []byte(nonceRecordEnd)})
 	if err != nil {
 		return err
 	}
 	defer func() { _ = it.Close() }()
 	for it.First(); it.Valid(); it.Next() {
+		if len(it.Key()) != len(nonceRecordPrefix)+8 {
+			return errors.New("invalid nonce record key")
+		}
 		nonce := binary.BigEndian.Uint64(it.Key()[len(nonceRecordPrefix):])
 		r, err := decodeRecord(nonce, it.Value())
 		if err != nil {

@@ -48,18 +48,20 @@ done
 server=$!
 until [[ -s "$work/listen" ]]; do kill -0 "$server"; sleep 0.1; done
 api="http://$(cat "$work/listen")"
-pub=("$METIS_DA_BIN" publisher publish --archive-config "$METIS_DA_ARCHIVE_CONFIG" --prepared "$api" --el "$(jq -r .el0 "$work/sources.json")" --route "$work/route.json" --network "$work/source" --journal "$work/journal")
+source tools/da/publisher.sh
 first=$(jq -r .ID "$work/first.json")
-first_tx=$("${pub[@]}" "$first" --key-file "$work/publisher.key")
-[[ $("${pub[@]}" "$first" --key-file "$work/publisher.key") == "$first_tx" ]]
-bash tools/da/reorg-check.sh "$work" "$first" "$api"
+first_tx=$(publish_position publisher "$first" 0 "$api")
+[[ $(publish_position publisher "$first" 0 "$api") == "$first_tx" ]]
+"${archive_request[@]}" -X PUT "$archive_endpoint/replay-mirror" >/dev/null
+jq '. + [.[0] | .Bucket="replay-mirror"]' "$METIS_DA_ARCHIVE_CONFIG" > "$work/replicas.json"
+METIS_DA_ARCHIVE_CONFIG="$work/replicas.json" bash tools/da/reorg-check.sh "$work" "$first" "$api"
 partial=
 while IFS= read -r batch; do
   id=$(jq -r .ID <<< "$batch")
   count=$(jq '.BlobVersionedHashes|length' <<< "$batch")
   for ((i=count-1;i>=0;i--)); do
-    key="$work/publisher.key"; if (( i % 2 )); then key="$work/relay.key"; fi
-    last=$("${pub[@]}" "$id" --index "$i" --key-file "$key")
+    key=publisher; if (( i % 2 )); then key=relay; fi
+    last=$(publish_position "$key" "$id" "$i" "$api")
     if [[ -z "$partial" && $i -gt 0 ]]; then partial=$last; fi
   done
 done < "$work/tail.jsonl"

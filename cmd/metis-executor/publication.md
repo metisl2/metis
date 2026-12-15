@@ -1,6 +1,6 @@
 # Executor Operations and Recovery
 
-`metis-executor run --config service.json` starts proof publication, transaction execution through E→M worker accounts, or both, depending on the configuration. A Proof-only setup requires no on-chain account. The paths below are relative to the repository root. Replace the RPC endpoints, storage endpoints, and bucket names with approved services. S3 uses the standard AWS SDK credential chain. Both storage endpoints must support conditional creation and ETag CAS.
+`metis-executor run --config service.json --permission run/permission.json` starts proof publication, transaction execution through E→M worker accounts, or both, depending on the configuration. A Proof-only setup requires no on-chain account. The paths below are relative to the repository root. Replace the RPC endpoints, storage endpoints, and bucket names with approved services. S3 uses the standard AWS SDK credential chain. Both storage endpoints must support conditional creation and ETag CAS.
 
 ```json
 {
@@ -21,8 +21,7 @@
     }
   },
   "Execution": {
-    "Config": "run/operator.json",
-    "Permission": "run/permission.json"
+    "Config": "run/operator.json"
   }
 }
 ```

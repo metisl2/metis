@@ -1,4 +1,4 @@
-package txmanager
+package txmanager_test
 
 import (
 	"bytes"
@@ -6,9 +6,9 @@ import (
 	"errors"
 	"math/big"
 	"testing"
+	"time"
 
 	"github.com/cockroachdb/pebble/v2"
-
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -16,8 +16,8 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
 
-	"github.com/metisl2/metis/executor/signer"
 	"github.com/metisl2/metis/internal/signing"
+	. "github.com/metisl2/metis/txmanager"
 )
 
 type lostResponse struct {
@@ -48,12 +48,71 @@ type observedSigner struct {
 	calls   int
 }
 
-func (s *observedSigner) SignTx(ctx context.Context, tx *types.Transaction, signer types.Signer) (*types.Transaction, error) {
+func (s *observedSigner) SignTransaction(ctx context.Context, req SigningRequest) (*types.Transaction, error) {
 	s.calls++
 	if s.onSign != nil {
 		s.onSign()
 	}
-	return s.backend.SignTx(ctx, tx, signer)
+	return s.backend.SignTransaction(ctx, req)
+}
+
+// The installed Metis genesis can be a nonzero execution block. Serve
+// that header independently of the Ethereum instance at height zero.
+type installedChain struct {
+	Chain
+	id      *big.Int
+	pending uint64
+}
+
+func (c *installedChain) PendingNonceAt(context.Context, common.Address) (uint64, error) {
+	return c.pending, nil
+}
+
+func (c installedChain) ChainID(context.Context) (*big.Int, error) { return c.id, nil }
+
+func TestAccountDomainIsolation(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	sender := common.Address{9}
+	node := simulated.NewBackend(types.GenesisAlloc{sender: {Nonce: 7, Balance: big.NewInt(params.Ether)}})
+	defer func() { _ = node.Close() }()
+	client := node.Client().(Chain)
+	node.Commit()
+	for _, tc := range []struct{ height, chainID int64 }{{0, 1337}, {1, 1337}, {1, 42}} {
+		genesis, err := client.HeaderByNumber(ctx, big.NewInt(tc.height))
+		if err != nil {
+			t.Fatal(err)
+		}
+		chain := &installedChain{client, big.NewInt(tc.chainID), 7}
+		d := Domain{GenesisHeight: uint64(tc.height), Genesis: genesis.Hash(), ChainID: chain.id, Sender: sender}
+		if err := Initialize(ctx, root, d, chain, View{genesis}); err != nil {
+			t.Fatal(tc, err)
+		}
+		m, err := Open(root, d, chain, nil, nil)
+		if err != nil {
+			t.Fatal(tc, err)
+		}
+		// Hold all writers concurrently under the same root.
+		t.Cleanup(func() { _ = m.Close() })
+		chain.pending = 8
+		if _, err := m.Reconcile(ctx, View{genesis}); !errors.Is(err, ErrUnattributedPending) {
+			t.Fatal("pending discrepancy ignored", err)
+		}
+		chain.pending = 7
+		if next, err := m.Reconcile(ctx, View{genesis}); err != nil || next != 7 {
+			t.Fatal(tc, next, err)
+		}
+		wrong := d
+		wrong.GenesisHeight++
+		if err := Initialize(ctx, t.TempDir(), wrong, chain, View{genesis}); err == nil {
+			t.Fatal("accepted an incorrect genesis height")
+		}
+		wrong = d
+		wrong.ChainID = big.NewInt(77)
+		if err := Initialize(ctx, t.TempDir(), wrong, chain, View{genesis}); err == nil || err.Error() != "wrong execution chain instance" {
+			t.Fatal("wrong chain accepted", err)
+		}
+	}
 }
 
 func TestJournalOnGeth(t *testing.T) {
@@ -88,17 +147,34 @@ func TestJournalOnGeth(t *testing.T) {
 	genesis := view()
 	d := Domain{Genesis: genesis.Block.Hash(), ChainID: chainID, Sender: sender, AllowReorg: true}
 	dir := t.TempDir()
+	node.Commit()
+	if err := Initialize(ctx, dir, d, client.(Chain), view()); err != nil {
+		t.Fatal(err)
+	}
+	if err := Initialize(ctx, dir, d, client.(Chain), view()); err == nil {
+		t.Fatal("duplicate init")
+	}
+	wrong := d
+	wrong.FirstNonce = 1
+	if bad, e := ReadOnly(dir, wrong); e == nil {
+		_ = bad.Close()
+		t.Fatal("accepted changed FirstNonce")
+	}
 	chain := &lostResponse{Chain: client.(Chain), lose: true}
-	worker := &observedSigner{backend: signer.Transaction{Key: key}}
+	worker := &observedSigner{backend: signing.Transaction{Key: key}}
 	revoked := false
 	policy := func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) {
 		if revoked {
 			return nil, errors.New("revoked")
 		}
-		return nil, nil
+		return testApproval(), nil
 	}
+	active := policy
+	var backend Backend = worker
 	open := func() *Manager {
-		m, err := Open(dir, d, chain, worker, policy)
+		m, err := Open(dir, d, chain, backend, func(c context.Context, v View, i Intent, t *types.Transaction) (*SpendingApproval, error) {
+			return active(c, v, i, t)
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -111,6 +187,14 @@ func TestJournalOnGeth(t *testing.T) {
 		return types.NewTx(&types.DynamicFeeTx{ChainID: chainID, Nonce: n, Gas: 50000, GasFeeCap: big.NewInt(3 * params.GWei), GasTipCap: big.NewInt(params.GWei), To: &recipient, Value: big.NewInt(9)})
 	}
 	first := tx(0, to)
+	active = func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) { return nil, nil }
+	if _, e := m.Submit(ctx, view(), intent, first, false); e == nil || worker.calls != 0 {
+		t.Fatal("empty approval reached signer", e)
+	}
+	if other, e := Open(dir, d, chain, nil, nil); e == nil {
+		_ = other.Close()
+		t.Fatal("duplicate writer")
+	}
 	worker.onSign = func() {
 		r, err := m.Record(0)
 		if err != nil || len(r.Versions) != 1 || len(r.Versions[0].Unsigned) == 0 || len(r.Versions[0].Raw) != 0 || r.Versions[0].SigningAttempts != 1 || r.Versions[0].Reservation == nil || r.Versions[0].Reservation.MaxExecutionFeeWei.Cmp(new(big.Int).Mul(first.GasFeeCap(), new(big.Int).SetUint64(first.Gas()))) != 0 {
@@ -119,12 +203,12 @@ func TestJournalOnGeth(t *testing.T) {
 	}
 	// Permission can lapse between initial assessment and the signer call.
 	checks := 0
-	m.authorize = func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) {
+	active = func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) {
 		checks++
 		if checks == 2 {
 			return nil, errors.New("permission expired")
 		}
-		return nil, nil
+		return testApproval(), nil
 	}
 	if _, err = m.Submit(ctx, view(), intent, first, false); err == nil || worker.calls != 0 {
 		t.Fatal("revoked draft reached signer", err)
@@ -132,7 +216,7 @@ func TestJournalOnGeth(t *testing.T) {
 	if _, err = m.Record(0); !errors.Is(err, pebble.ErrNotFound) {
 		t.Fatal("never-issued request reserved nonce", err)
 	}
-	m.authorize = policy
+	active = policy
 	hash, err := m.Submit(ctx, view(), intent, first, false)
 	if err == nil || hash == (common.Hash{}) {
 		t.Fatal("broadcast response loss", hash, err)
@@ -141,6 +225,9 @@ func TestJournalOnGeth(t *testing.T) {
 	r, err := m.Record(0)
 	if err != nil || len(r.Versions[0].Raw) == 0 || r.Versions[0].Hash != hash {
 		t.Fatal("missing signed version", err)
+	}
+	if _, err := m.Submit(ctx, view(), intent, tx(0, reverter), false); !errors.Is(err, ErrBusy) || worker.calls != 1 {
+		t.Fatal("second target took the pending nonce", err)
 	}
 	original := bytes.Clone(r.Versions[0].Raw)
 	if err = m.Close(); err != nil {
@@ -224,6 +311,18 @@ func TestJournalOnGeth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m = open()
+	pending, err := m.Record(2)
+	if err != nil || len(pending.Versions) != 2 || pending.Versions[1].Hash != cancelHash || pending.Decide(time.Now().Add(time.Hour), Defaults(false), true, true, true) != Wait {
+		t.Fatal("cancellation did not survive restart as manual-only", err)
+	}
+	calls := worker.calls
+	if _, err := m.Submit(ctx, view(), intent, third, false); !errors.Is(err, ErrBusy) || calls != worker.calls {
+		t.Fatal("restarted original spend after cancellation", err)
+	}
 	node.Commit()
 	if next, err := m.Reconcile(ctx, view()); err != nil || next != 3 {
 		t.Fatal(next, err)
@@ -272,7 +371,9 @@ func TestJournalOnGeth(t *testing.T) {
 	// A lost signing response still reserves the original nonce after revocation.
 	// Only the independent cancellation is allowed to request another signature.
 	lost := &interruptedSigner{Backend: worker}
-	m.backend = lost
+	_ = m.Close()
+	backend = lost
+	m = open()
 	if _, err = m.Submit(ctx, view(), intent, tx(3, to), false); err == nil || lost.hash == (common.Hash{}) {
 		t.Fatal("missing interrupted signing request", err)
 	}
@@ -280,12 +381,14 @@ func TestJournalOnGeth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.backend = worker
-	m.authorize = func(_ context.Context, _ View, i Intent, _ *types.Transaction) (*SpendingApproval, error) {
+	_ = m.Close()
+	backend = worker
+	m = open()
+	active = func(_ context.Context, _ View, i Intent, _ *types.Transaction) (*SpendingApproval, error) {
 		if i.Purpose != CancelPurpose || i.Authorization != cancelApproval {
 			return nil, errors.New("original authorization revoked")
 		}
-		return nil, nil
+		return testApproval(), nil
 	}
 	if _, err = m.Cancel(ctx, view(), 3, unresolved.ID, cancelApproval, cap, tip); err != nil {
 		t.Fatal("could not cancel the unresolved signature", err)
@@ -298,7 +401,7 @@ func TestJournalOnGeth(t *testing.T) {
 	if err != nil || len(unresolved.Versions) != 2 || unresolved.Versions[0].SigningAttempts != 1 || len(unresolved.Versions[0].Raw) != 0 || unresolved.Included.Authorization != cancelApproval {
 		t.Fatal("unresolved original or cancellation authority lost", err)
 	}
-	m.authorize = policy
+	active = policy
 	external, err := types.SignTx(tx(4, to), types.LatestSignerForChainID(chainID), fixture)
 	if err != nil {
 		t.Fatal(err)
@@ -306,13 +409,42 @@ func TestJournalOnGeth(t *testing.T) {
 	if err = client.SendTransaction(ctx, external); err != nil {
 		t.Fatal(err)
 	}
+	if _, err = m.Reconcile(ctx, view()); !errors.Is(err, ErrUnattributedPending) {
+		t.Fatal("external pending transaction did not pause spending", err)
+	}
 	node.Commit()
 	if _, err = m.Reconcile(ctx, view()); !errors.Is(err, ErrUnknownNonce) {
 		t.Fatal("advanced over unknown nonce", err)
 	}
+	op := Operation{Action: "reconcile", Nonce: 4, Apply: true, ID: "occupant"}
+	if claimed, e := m.Claim(op, common.Hash{}); e != nil || !claimed {
+		t.Fatal("failed claim", e)
+	}
+	if claimed, e := m.Claim(op, common.Hash{}); e != nil || claimed {
+		t.Fatal("repeated claim", e)
+	}
+	if _, e := m.Claim(op, common.Hash{1}); e == nil {
+		t.Fatal("conflicting claim")
+	}
+	i, e := m.ResolveExternal(ctx, view(), 4, func(r Record, block common.Hash) error { return errors.New("unverified") })
+	if e == nil || i != nil {
+		t.Fatal("unverified external occupant")
+	}
+	i, e = m.ResolveExternal(ctx, view(), 4, func(r Record, block common.Hash) error { return nil })
+	if e != nil || i == nil || !i.External || i.Hash != external.Hash() || i.ExecutionFee.Sign() <= 0 {
+		t.Fatal("external occupant", i, e)
+	}
+	if next, e := m.Reconcile(ctx, view()); e != nil || next != 5 {
+		t.Fatal("external cursor", next, e)
+	}
+	if f, e := m.Frozen(); e != nil || f != nil {
+		t.Fatal("external freeze", f, e)
+	}
 	if err = node.Fork(genesis.Block.Hash()); err != nil {
 		t.Fatal(err)
 	}
+	// Remove the external occupant returned to the pool by the fork.
+	node.Rollback()
 	if next, err := m.Reconcile(ctx, view()); err != nil || next != 0 {
 		t.Fatal("multi-nonce reorganization", next, err)
 	}
@@ -333,3 +465,16 @@ func TestJournalOnGeth(t *testing.T) {
 }
 
 func (s *observedSigner) KeyID() string { return s.backend.KeyID() }
+
+func (s *observedSigner) Address() common.Address { return s.backend.Address() }
+func (l *lostResponse) DACharge(context.Context, common.Hash, common.Hash, *big.Int) (*big.Int, error) {
+	return new(big.Int), nil
+}
+
+func testApproval() *SpendingApproval {
+	return &SpendingApproval{Balance: big.NewInt(params.Ether), Daily: big.NewInt(params.Ether), Cumulative: big.NewInt(params.Ether), MinimumBalance: new(big.Int), DA: &DAQuote{Parent: common.Hash{1}, Profile: common.Hash{1}, EstimateWei: new(big.Int), ReserveWei: new(big.Int), EstimatedNetworkFeeWei: new(big.Int)}}
+}
+
+func (l *lostResponse) BlockByNumber(ctx context.Context, n *big.Int) (*types.Block, error) {
+	return l.Chain.(simulated.Client).BlockByNumber(ctx, n)
+}

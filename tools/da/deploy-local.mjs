@@ -1,4 +1,6 @@
 // Deploy the publication route on the isolated, funded Fulu development chain.
+import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { deployLocal } from "../deployment/l1.mjs";
 import { businessOwner as account, upgradeOwner } from "../bridge/accounts.mjs";
 import { genesisConfig } from "../deployment/genesis.mjs";
@@ -9,6 +11,7 @@ import { join } from "node:path";
 import {
   bytesToHex,
   createPublicClient,
+  createWalletClient,
   defineChain,
   parseEther,
   http,
@@ -39,6 +42,26 @@ const artifact = (name) => json("contracts/out/" + name + ".sol/" + name + ".jso
 const settlement = artifact("L1Settlement");
 verifySettlementLayout(settlement.storageLayout);
 const genesisHash = (await reader.getBlock({ blockNumber: 0n })).hash;
+const wallets = ["publisher", "relay"].map((name) => {
+  const KeystoreFile = join(work, name + ".keystore.json"),
+    PasswordFile = join(work, name + ".password");
+  writeFileSync(PasswordFile, randomBytes(32).toString("hex"), { mode: 0o600, flag: "wx" });
+  const { Address } = JSON.parse(
+    execFileSync("go", [
+      "run",
+      "./cmd/metis-key",
+      "generate",
+      "--algorithm",
+      "secp256k1",
+      "--light",
+      "--key-file",
+      KeystoreFile,
+      "--password-file",
+      PasswordFile,
+    ]),
+  );
+  return { name, KeystoreFile, PasswordFile, Address };
+});
 const dir = join(work, "settlement-deployment");
 const config = genesisConfig(
   "settlement",
@@ -52,7 +75,7 @@ const config = genesisConfig(
     historyInstance: keccak256(stringToHex("Metis.Dev.HistoryRegistry")),
     historyProfile: keccak256(stringToHex("Metis.Dev.HistoryProfile")),
     settlementProfile: keccak256(stringToHex("Metis.ReplayDA.Fulu.Development")),
-    publishers: [account.address, relay.address],
+    publishers: wallets.map((w) => w.Address),
     provers: [relay.address],
     funding: {
       relay: relay.address,
@@ -81,12 +104,53 @@ const { SettlementInstance: instance, SettlementProfile: settlementProfile } = p
 writeFileSync(join(work, "registrar.key"), bytesToHex(registrar.getHdKey().privateKey), {
   mode: 0o600,
 });
-writeFileSync(join(work, "relay.key"), bytesToHex(relay.getHdKey().privateKey).slice(2), {
-  mode: 0o600,
-});
-writeFileSync(join(work, "publisher.key"), bytesToHex(account.getHdKey().privateKey).slice(2), {
-  mode: 0o600,
-});
+const funder = createWalletClient({ account, chain, transport: http(el0) });
+for (const { name, KeystoreFile, PasswordFile, Address } of wallets) {
+  const hash = await funder.sendTransaction({ to: Address, value: parseEther("1") });
+  if ((await reader.waitForTransactionReceipt({ hash })).status !== "success")
+    throw Error("test publisher funding failed");
+  writeFileSync(
+    join(work, name + ".account.json"),
+    stringifyProtocolJSON({
+      Domain: { Genesis: genesisHash, ChainID: chain.id, Sender: Address, AllowReorg: true },
+      KeystoreFile,
+      PasswordFile,
+      RPC: el0,
+      Network: join(work, "source"),
+      Route: join(work, "route.json"),
+      JournalRoot: join(work, "journal"),
+      TaskDirectory: join(work, name + ".tasks"),
+      StatusFile: join(work, name + ".status.json"),
+      DailyBudgetWei: parseEther("1"),
+      MinBalanceWei: 0,
+      Recovery: { BumpCooldown: "1s" },
+    }),
+  );
+}
+writeFileSync(
+  join(work, "publication-permit.json"),
+  stringifyProtocolJSON({
+    Target: {
+      GenesisHash: genesisHash,
+      ChainID: String(chain.id),
+      Address: address,
+      Instance: instance,
+      Profile: settlementProfile,
+    },
+    FirstIndex: 0,
+    LastIndex: 255,
+    Expires: "2100-01-01T00:00:00Z",
+    Authorization: keccak256(stringToHex("dev-publication")),
+    AllowAutoReplace: true,
+    AllowRebroadcast: true,
+    GasLimit: 1000000,
+    TipCapWei: 100000000000n,
+    FeeCapWei: 200000000000n,
+    BlobFeeCapWei: 100000000000n,
+    MaxNetworkFeeWei: parseEther("0.4"),
+    CumulativeBudgetWei: parseEther("1"),
+  }),
+);
 writeFileSync(
   join(work, "route.json"),
   stringifyProtocolJSON({

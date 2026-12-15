@@ -19,7 +19,7 @@ import (
 
 	"github.com/metisl2/metis/executor/indexer"
 	"github.com/metisl2/metis/executor/scheduler"
-	"github.com/metisl2/metis/executor/txmanager"
+	"github.com/metisl2/metis/txmanager"
 )
 
 // Only the same block's Dispatcher view calls and code reads are available.

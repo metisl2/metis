@@ -1,4 +1,4 @@
-package signer
+package signing_test
 
 import (
 	"bytes"
@@ -19,11 +19,13 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws/arn"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/metisl2/metis/internal/signing"
 	"github.com/metisl2/metis/internal/testrustack"
+	"github.com/metisl2/metis/txmanager"
 )
 
 var (
@@ -49,20 +51,21 @@ func TestAWSKMSSigningRoles(t *testing.T) {
 	}
 	t.Setenv("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "true")
 	sender := common.HexToAddress(*liveSender)
-	open := func(profile string) Transaction {
+	open := func(profile string) signing.Transaction {
 		t.Helper()
 		k, err := openProfileKey(t.Context(), profile, *liveKey, sender)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return Transaction{Key: k}
+		return signing.Transaction{Key: k}
 	}
 	signer := open(*allowedProfile)
 	included(t, sender, signer)
+	includedBlob(t, signer)
 	reader := open(*deniedProfile)
 	chain := big.NewInt(1337)
 	tx := types.NewTx(&types.DynamicFeeTx{ChainID: chain, To: &sender, Gas: 21000, GasFeeCap: big.NewInt(1), GasTipCap: big.NewInt(1)})
-	_, err = reader.SignTx(t.Context(), tx, types.LatestSignerForChainID(chain))
+	_, err = reader.SignTransaction(t.Context(), txmanager.SigningRequest{Domain: txmanager.Domain{ChainID: chain, Sender: sender, Genesis: common.Hash{1}}, IntentID: common.Hash{1}, KeyID: reader.KeyID(), Version: 1, Unsigned: tx, Digest: types.LatestSignerForChainID(chain).Hash(tx)})
 	var denied smithy.APIError
 	if !errors.As(err, &denied) || denied.ErrorCode() != "AccessDeniedException" {
 		t.Fatalf("expected KMS Sign access denied, got %v", err)
@@ -148,5 +151,55 @@ func TestKMSRoleProfile(t *testing.T) {
 	key, err := openProfileKey(t.Context(), "operator", keyARN, sender)
 	if api, ok := errors.AsType[smithy.APIError](err); key != nil || !ok || api.ErrorCode() != "AccessDeniedException" {
 		t.Fatalf("expected GetPublicKey access denial with assumed credentials: %v", err)
+	}
+}
+
+// A single journaled attempt must not issue multiple Sign requests behind
+// the coordinator's back, including when the first signature may exist.
+func TestWorkingKMSFailures(t *testing.T) {
+	testrustack.Configure(t)
+	keyARN, sender := testrustack.CreateEthereumKey(t, testrustack.KMS(t, testrustack.Region))
+	chain := big.NewInt(1337)
+	tx := types.NewTx(&types.DynamicFeeTx{ChainID: chain, To: &sender, Gas: 21000, GasFeeCap: big.NewInt(1), GasTipCap: big.NewInt(1)})
+	req := txmanager.SigningRequest{Domain: txmanager.Domain{ChainID: chain, Sender: sender, Genesis: common.Hash{1}}, IntentID: common.Hash{1}, KeyID: keyARN, Version: 1, Unsigned: tx, Digest: types.LatestSignerForChainID(chain).Hash(tx)}
+	for _, tc := range []struct{ name, want string }{
+		{"throttle", "ThrottlingException"},
+		{"lost-response", "context deadline exceeded"},
+		{"wrong-key", "unexpected KMS signing key or algorithm"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			client := smithyhttp.ClientDoFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Header.Get("X-Amz-Target") != "TrentService.Sign" {
+					return http.DefaultClient.Do(r)
+				}
+				calls++
+				if tc.name == "throttle" {
+					return &http.Response{StatusCode: http.StatusBadRequest, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"__type":"ThrottlingException","message":"rate limit"}`))}, nil
+				}
+				res, err := http.DefaultClient.Do(r)
+				if err != nil {
+					return nil, err
+				}
+				body, err := io.ReadAll(res.Body)
+				_ = res.Body.Close()
+				if err != nil || res.StatusCode != http.StatusOK || !bytes.Contains(body, []byte(keyARN)) {
+					t.Fatalf("missing upstream signature: %d %v", res.StatusCode, err)
+				}
+				if tc.name == "lost-response" {
+					return nil, context.DeadlineExceeded
+				}
+				res.Body = io.NopCloser(bytes.NewReader(bytes.Replace(body, []byte(keyARN), []byte(keyARN+"-other"), 1)))
+				return res, nil
+			})
+			key, err := signing.OpenKMS(t.Context(), keyARN, sender, config.WithHTTPClient(client))
+			if err != nil {
+				t.Fatal(err)
+			}
+			signed, err := (signing.Transaction{Key: key}).SignTransaction(t.Context(), req)
+			if signed != nil || err == nil || !strings.Contains(err.Error(), tc.want) || calls != 1 {
+				t.Fatalf("expected exactly one refused signing attempt, calls=%d err=%v", calls, err)
+			}
+		})
 	}
 }

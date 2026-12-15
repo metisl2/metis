@@ -3,6 +3,7 @@ package executorrun
 import (
 	"crypto/rand"
 	"errors"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,11 +17,12 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 
-	"github.com/metisl2/metis/executor/scheduler"
-	"github.com/metisl2/metis/executor/txmanager"
+	"github.com/metisl2/metis/internal/signing"
 	"github.com/metisl2/metis/internal/testrustack"
+	"github.com/metisl2/metis/txmanager"
 )
 
 func TestAWSDefaultCredentials(t *testing.T) {
@@ -92,9 +94,12 @@ func TestAWSDefaultCredentials(t *testing.T) {
 			t.Cleanup(server.Close)
 			t.Setenv("AWS_ENDPOINT_URL_KMS", server.URL)
 			t.Setenv("AWS_REGION", "us-west-2")
-			key := workingKey{cfg: scheduler.Configuration{KMSKeyARN: keyARN, Domain: txmanager.Domain{Sender: sender}}}
-			rules := types.HomesteadSigner{}
-			signed, err := key.SignTx(t.Context(), types.NewTx(&types.LegacyTx{}), rules)
+			key := signing.WorkingKey{Sender: sender, KMSKeyARN: keyARN}
+			chain := big.NewInt(1)
+			rules := types.LatestSignerForChainID(chain)
+			tx := types.NewTx(&types.DynamicFeeTx{ChainID: chain, To: &sender})
+			req := txmanager.SigningRequest{Domain: txmanager.Domain{ChainID: chain, Sender: sender, Genesis: common.Hash{1}}, IntentID: common.Hash{1}, Version: 1, KeyID: keyARN, Unsigned: tx, Digest: rules.Hash(tx)}
+			signed, err := key.SignTransaction(t.Context(), req)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -102,7 +107,7 @@ func TestAWSDefaultCredentials(t *testing.T) {
 				t.Fatalf("KMS transaction sender = %v, error %v", got, err)
 			}
 			deny.Store(true)
-			signed, err = key.SignTx(t.Context(), types.NewTx(&types.LegacyTx{}), rules)
+			signed, err = key.SignTransaction(t.Context(), req)
 			if api, ok := errors.AsType[smithy.APIError](err); signed != nil || !ok ||
 				api.ErrorCode() != "AccessDeniedException" || api.ErrorMessage() != denial {
 				t.Fatalf("worker failed to propagate GetPublicKey access denial: %v", err)

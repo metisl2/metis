@@ -112,7 +112,7 @@ node tools/genesis/register-checkpoint.mjs "$work" settlement-fulu "$((slot+1))"
 node tools/da/accepted-evidence.mjs "$work" fulu enabled --wallet-finality
 step deliver-l1
 project "$(jq -er .block "$work/l1-send.json")"
-step deliver-l2
+bash tools/bridge/joint-spending.sh "$work"
 step claim
 step audit
 settle gloas gloas
@@ -142,6 +142,7 @@ if [[ $mode == asset ]]; then
   bash tools/bridge/snapshot.sh "$work" asset-return
 fi
 if [[ $mode == bridge ]]; then
+  bash tools/bridge/worker-recovery.sh "$work"
   bash tools/bridge/origin-eviction.sh "$work"
   METIS_FROZEN_WORK="$PWD/$work" go test -count=1 ./internal/executorrun -run '^TestFrozenRouteAtFinalizedDeployment$'
 fi

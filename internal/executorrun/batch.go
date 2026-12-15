@@ -12,8 +12,8 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/metisl2/metis/executor/scheduler"
-	"github.com/metisl2/metis/executor/txmanager"
 	"github.com/metisl2/metis/protocol/bridge"
+	"github.com/metisl2/metis/txmanager"
 )
 
 type batchMember struct {
@@ -283,7 +283,7 @@ func (round *scanRound) submitBatch(ctx, check context.Context, p scheduler.Perm
 		ids[i] = m.commit.MessageID
 		marks[i] = scheduler.Reservation{Domain: m.root.SourceDomain, Due: m.item}
 	}
-	tx, err := round.transaction(p, data, ids)
+	tx, err := round.executionTx(ctx, round.manager, round.view, round.nonce, p, data, ids, round.replace)
 	if errors.Is(err, txmanager.ErrBusy) {
 		return false, nil
 	}

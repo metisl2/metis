@@ -9,7 +9,7 @@ export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-e
 unset AWS_SESSION_TOKEN AWS_PROFILE
 mkdir -p "$work/history" "$work/window"
 case "$mode" in
-  executor) "$work/metis-executor" run --interval 3s --config "$work/executor.json"; exit ;;
+  executor) "$work/metis-executor" run --interval 3s --config "$work/executor.json" --permission "$work/permission.json"; exit ;;
 esac
 settle(){
   local name=$1 h part slot agreed=0 end

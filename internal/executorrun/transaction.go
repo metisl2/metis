@@ -12,6 +12,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
@@ -20,18 +21,16 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 
-	"github.com/metisl2/metis/internal/abimethod"
-	"github.com/metisl2/metis/internal/signing"
-
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/executor/scheduler"
-	"github.com/metisl2/metis/executor/signer"
-	"github.com/metisl2/metis/executor/txmanager"
+	"github.com/metisl2/metis/internal/abimethod"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/signing"
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/protocol/bridge"
-
 	metisrpc "github.com/metisl2/metis/rpc"
+	"github.com/metisl2/metis/txmanager"
 )
 
 var (
@@ -49,8 +48,9 @@ const poolTransactionLimit = 128 << 10
 const signatureEncodingGrowth = 2*common.HashLength + 1
 
 type worker struct {
+	recovery                         txmanager.Action
 	manager                          *txmanager.Manager
-	monitor                          *executionMonitor
+	monitor                          *telemetry.Worker
 	cfg                              scheduler.Configuration
 	client                           *ethclient.Client
 	method, rangeMethod, batchMethod abi.Method
@@ -77,7 +77,7 @@ func (w *worker) head(ctx context.Context) (protocol.Head, txmanager.View, error
 }
 
 func (w *worker) readPermit() (scheduler.Permission, error) {
-	p, err := jsonfile.Read[scheduler.Permission](w.permit)
+	p, err := jsonfile.Strict[scheduler.Permission](w.permit)
 	if err != nil {
 		return p, err
 	}
@@ -88,7 +88,7 @@ func (w *worker) readPermit() (scheduler.Permission, error) {
 		return p, errors.New("account and authorization spending limits required")
 	}
 	if p.MaxNetworkFeeWei.Sign() == 0 {
-		return p, errors.New("working account spending budget exhausted")
+		return p, txmanager.ErrBudget
 	}
 	return p, nil
 }
@@ -120,10 +120,14 @@ func (w *worker) authorize(ctx context.Context, view txmanager.View, intent txma
 	_, err := w.spendingQuote(ctx, view, intent, tx)
 	return err
 }
+
 func (w *worker) spendingQuote(ctx context.Context, view txmanager.View, intent txmanager.Intent, tx *types.Transaction) (*txmanager.SpendingApproval, error) {
 	p, err := w.readPermit()
 	if err != nil {
 		return nil, err
+	}
+	if !w.recovery.Permitted(p.AllowRebroadcast, p.AllowAutoReplace) {
+		return nil, errors.New("recovery permission revoked")
 	}
 	if intent.Authorization != p.Authorization || intent.Profile != w.cfg.ProtocolProfile || len(intent.Messages) == 0 || tx.To() == nil || tx.Value().Sign() != 0 || tx.Gas() > p.GasLimit || tx.GasFeeCap().Cmp(p.FeeCapWei) > 0 || tx.GasTipCap().Cmp(p.TipCapWei) > 0 {
 		return nil, errors.New("transaction exceeds operator permission")
@@ -174,6 +178,7 @@ func (w *worker) spendingQuote(ctx context.Context, view txmanager.View, intent 
 	}
 	return w.checkBudget(ctx, head, p, tx)
 }
+
 func (w *worker) permittedMessages(p scheduler.Permission, intent txmanager.Intent, tx *types.Transaction) ([]scheduler.Message, error) {
 	if p.Indexed && len(w.indexedMessages) == len(intent.Messages) && bytes.Equal(w.indexedData, tx.Data()) {
 		for i, m := range w.indexedMessages {
@@ -197,6 +202,7 @@ func (w *worker) permittedMessages(p scheduler.Permission, intent txmanager.Inte
 	}
 	return nil, errors.New("message has no current spending permission")
 }
+
 func (w *worker) decodeCall(call scheduler.Prepared, units uint64) ([]scheduler.Message, error) {
 	if w.batchMethod.Sig == scheduler.ExecuteMessagesSignature && bytes.HasPrefix(call.Data, w.batchMethod.ID) {
 		return scheduler.DecodeBatch(w.batchMethod, w.sources(), w.cfg.Dispatcher, call)
@@ -210,6 +216,7 @@ func (w *worker) decodeCall(call scheduler.Prepared, units uint64) ([]scheduler.
 	}
 	return []scheduler.Message{msg}, nil
 }
+
 func (w *worker) sources() []bridge.SourceDomain {
 	sources := []bridge.SourceDomain{w.cfg.Source}
 	if w.cfg.Indexed != nil {
@@ -217,6 +224,7 @@ func (w *worker) sources() []bridge.SourceDomain {
 	}
 	return sources
 }
+
 func messageIDs(msgs []scheduler.Message) []common.Hash {
 	ids := make([]common.Hash, len(msgs))
 	for i, m := range msgs {
@@ -224,6 +232,7 @@ func messageIDs(msgs []scheduler.Message) []common.Hash {
 	}
 	return ids
 }
+
 func (w *worker) deployment(ctx context.Context, block common.Hash) error {
 	code, err := w.client.CodeAtHash(ctx, w.cfg.Dispatcher, block)
 	if err != nil {
@@ -234,6 +243,7 @@ func (w *worker) deployment(ctx context.Context, block common.Hash) error {
 	}
 	return nil
 }
+
 func (w *worker) messageReady(ctx context.Context, view txmanager.View, msg scheduler.Message) error {
 	block := view.Block.Hash()
 	outcome, err := w.readWord(ctx, w.cfg.Dispatcher, outcomesSelector, msg.ID[:], block)
@@ -330,7 +340,7 @@ func (w *worker) checkBudget(ctx context.Context, head protocol.Head, p schedule
 		return nil, errors.New("simulated DA and signed-field costs do not match required balance")
 	}
 	if required.Cmp(p.MaxNetworkFeeWei) > 0 || balance.Cmp(required) < 0 {
-		return nil, fmt.Errorf("%w: network fee budget or balance insufficient", errWaiting)
+		return nil, fmt.Errorf("%w: %w", errWaiting, txmanager.ErrBudget)
 	}
 	return &txmanager.SpendingApproval{Balance: balance, Daily: w.cfg.DailyBudgetWei, MinimumBalance: w.cfg.MinBalanceWei, Cumulative: p.CumulativeBudgetWei, DA: &txmanager.DAQuote{Parent: head.BlockID, Profile: estimate.Profile, HeightContext: estimate.HeightContext, EstimatedNetworkFeeWei: estimate.Total.ToInt(), Units: uint64(estimate.DAGasUsed), PriceWei: uint64(estimate.DAGasPrice), EstimateWei: estimated, ReserveWei: new(big.Int).Add(estimated, margin)}}, nil
 }
@@ -355,138 +365,160 @@ func (w *worker) retiredBefore(ctx context.Context, block common.Hash, msg sched
 	return msg.SourceNonce < cutoff.Uint64(), nil
 }
 
-// Receipt reconciliation and authorized replay of persisted bytes remain
-// available when the signing backend or its credentials are unavailable.
-type workingKey struct{ cfg scheduler.Configuration }
-
-func (k workingKey) KeyID() string {
-	if k.cfg.KMSKeyARN != "" {
-		return k.cfg.KMSKeyARN
-	}
-	return signing.KeystoreID(k.cfg.Domain.Sender)
-}
-func (k workingKey) SignTx(ctx context.Context, tx *types.Transaction, s types.Signer) (*types.Transaction, error) {
-	if k.cfg.KMSKeyARN != "" {
-		key, err := signing.OpenKMS(ctx, k.cfg.KMSKeyARN, k.cfg.Domain.Sender)
-		if err != nil {
-			return nil, err
-		}
-		return (signer.Transaction{Key: key}).SignTx(ctx, tx, s)
-	}
-	key, err := signing.OpenKeystore(k.cfg.KeystoreFile, k.cfg.PasswordFile, k.cfg.Domain.Sender)
-	if err != nil {
-		return nil, err
-	}
-	return (signer.Transaction{Key: key}).SignTx(ctx, tx, s)
-}
-
-func RunTransactions(ctx context.Context, out, diagnostics io.Writer, cfgFile, permitFile string, report *uint64, replace, cancel bool) (runErr error) {
-	cfg, err := jsonfile.Read[scheduler.Configuration](cfgFile)
-	if err != nil {
-		return err
-	}
-	var status *executionMonitor
-	if report == nil && cfg.Journal != "" {
-		status = &executionMonitor{Sender: cfg.Domain.Sender}
-		defer func() {
-			status.UpdatedAt = time.Now().UTC()
-			if runErr != nil {
-				status.LastError = runErr.Error()
-			}
-			runErr = errors.Join(runErr, writeStatus(cfg.Journal+".status.json", status))
-		}()
-	}
-	w := worker{cfg: cfg, permit: permitFile, monitor: status, out: out, diagnostics: diagnostics}
-	return w.run(ctx, report, replace, cancel)
-}
-
-func (w *worker) run(ctx context.Context, report *uint64, replace, cancel bool) error {
+func (w *worker) open(ctx context.Context) (result error) {
 	cfg := w.cfg
 	if cfg.Domain.AllowReorg || cfg.Source.TargetChainId == nil || cfg.Domain.ChainID == nil || cfg.Source.TargetChainId.Cmp(cfg.Domain.ChainID) != 0 || cfg.ProtocolProfile == (common.Hash{}) || cfg.DispatcherCodeHash == (common.Hash{}) || cfg.FeeLedger == (common.Address{}) || cfg.Dispatcher == (common.Address{}) {
 		return errors.New("invalid Metis execution domain")
 	}
-	c, err := ethclient.DialContext(ctx, cfg.RPC)
+	policy, err := cfg.Recovery.Policy(false)
 	if err != nil {
 		return err
 	}
-	defer c.Close()
-	artifact, err := jsonfile.Read[struct{ ABI json.RawMessage }](cfg.DispatcherArtifact)
+	c, err := policy.Dial(ctx, cfg.RPC)
 	if err != nil {
 		return err
 	}
-	api, err := abi.JSON(bytes.NewReader(artifact.ABI))
-	if err != nil {
+	defer func() {
+		if result != nil {
+			c.Close()
+		}
+	}()
+	w.client = c
+	if err = w.loadMethods(); err != nil {
 		return err
 	}
-	method := api.Methods[purpose]
-	if method.Sig != scheduler.ExecuteSignature {
-		return errors.New("incompatible dispatcher ABI")
-	}
-	w.client, w.method = c, method
-	w.rangeMethod, w.batchMethod = api.Methods["executeRange"], api.Methods["executeMessages"]
 	var backend txmanager.Backend
 	var authorize txmanager.Authorize
-	if report == nil {
-		authorize = w.spendingQuote
-		if cfg.KMSKeyARN != "" && (cfg.KeystoreFile != "" || cfg.PasswordFile != "") || cfg.KMSKeyARN == "" && (cfg.KeystoreFile == "" || cfg.PasswordFile == "") {
-			return errors.New("choose one complete working account backend")
-		}
-		backend = workingKey{cfg}
-	}
-	manager, err := txmanager.Open(cfg.Journal, cfg.Domain, metisFeeChain{c}, backend, authorize)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = manager.Close() }()
-	w.manager = manager
-	err = w.transactions(ctx, manager, report, replace, cancel)
-	if w.monitor != nil {
-		exposure, riskErr := manager.AccountExposure()
-		if riskErr == nil {
-			w.monitor.Exposure = &exposure
-		}
-		err = errors.Join(err, riskErr)
-	}
-	return err
-}
-func (w *worker) transactions(ctx context.Context, manager *txmanager.Manager, report *uint64, replace, cancel bool) error {
-	cfg := w.cfg
-	head, view, err := w.head(ctx)
-	if err != nil {
-		return err
-	}
-	if w.monitor != nil {
-		w.monitor.Head = &head
-	}
-	next, err := manager.Reconcile(ctx, view)
-	if err == nil && w.monitor != nil {
-		w.monitor.NextNonce = &next
-	}
-	if report != nil && (err == nil || errors.Is(err, txmanager.ErrUnknownNonce)) {
-		return errors.Join(w.report(ctx, manager, *report, w.out), err)
-	}
-	if cancel && err == nil {
-		p, err := w.readPermit()
-		if err != nil {
+	if w.permit != "" {
+		key := signing.WorkingKey{Sender: cfg.Domain.Sender, KMSKeyARN: cfg.KMSKeyARN, KeystoreFile: cfg.KeystoreFile, PasswordFile: cfg.PasswordFile}
+		if err = key.Validate(); err != nil {
 			return err
 		}
-		if p.Cancel == nil || p.Cancel.Nonce != next {
-			return errors.New("current nonce requires a matching independent cancel permission")
+		backend = key
+		authorize = w.spendingQuote
+	}
+	manager, err := txmanager.Open(cfg.JournalRoot, cfg.Domain, metisFeeChain{c}, backend, authorize)
+	if err != nil {
+		return err
+	}
+	manager.Policy = policy
+	w.manager = manager
+	return nil
+}
+
+func (w *worker) cycle(ctx context.Context) (result error) {
+	w.recovery = ""
+	defer func() {
+		enabled := false
+		if w.permit != "" {
+			_, e := w.readPermit()
+			enabled = e == nil && w.recovery != txmanager.Wait
 		}
-		hash, err := manager.Cancel(ctx, view, next, p.Cancel.Intent, p.Authorization, p.FeeCapWei, p.TipCapWei)
-		if hash != (common.Hash{}) {
-			_, _ = fmt.Fprintf(w.out, "cancel nonce=%d tx=%s\n", next, hash)
+		result = errors.Join(result, w.monitor.Publish(w.manager, w.cfg.DailyBudgetWei, w.cfg.BalanceWarningWei, nil, enabled, result))
+	}()
+	manager, cfg := w.manager, w.cfg
+	_, view, err := w.head(ctx)
+	if err != nil {
+		return err
+	}
+	next, err := manager.Reconcile(ctx, view)
+	balance, balanceErr := w.client.BalanceAtHash(ctx, cfg.Domain.Sender, view.Block.Hash())
+	w.monitor.Observe(view, next, balance, err)
+	if err == nil && balanceErr != nil {
+		return balanceErr
+	}
+	canObserve := err == nil || errors.Is(err, txmanager.ErrUnknownNonce) || errors.Is(err, txmanager.ErrUnattributedPending)
+	if canObserve {
+		n, due, e := manager.Unsettled()
+		if e != nil {
+			return errors.Join(err, e)
+		}
+		if due {
+			if e = w.settle(ctx, n, io.Discard); e != nil {
+				return errors.Join(err, e)
+			}
+		}
+	}
+	if w.permit == "" {
+		w.recovery = txmanager.Wait
+		if cfg.Indexed != nil && canObserve {
+			return w.scan(ctx, manager, view, next, err, false, time.Now())
 		}
 		return err
 	}
-	if cfg.Indexed != nil && report == nil && (err == nil || errors.Is(err, txmanager.ErrUnknownNonce)) {
+	replace := false
+	if err == nil {
+		if e := w.planRecovery(ctx, view, next); e != nil {
+			return e
+		}
+		replace = w.recovery == txmanager.Replace
+	}
+	if cfg.Indexed != nil && canObserve {
 		return w.scan(ctx, manager, view, next, err, replace, time.Now())
 	}
-	if err != nil {
+	if err != nil || w.recovery == txmanager.Wait {
 		return err
 	}
 	return w.prepared(ctx, manager, view, next, replace)
 }
+
+func (w *worker) planRecovery(ctx context.Context, view txmanager.View, next uint64) error {
+	manager, cfg := w.manager, w.cfg
+	if r, e := manager.Record(next); e == nil {
+		p, e := w.readPermit()
+		if e != nil {
+			w.recovery = txmanager.Wait
+			if cfg.Indexed != nil {
+				return errors.Join(e, w.scan(ctx, manager, view, next, nil, false, time.Now()))
+			}
+			return e
+		}
+		last := r.Versions[len(r.Versions)-1]
+		tx, e := last.Request()
+		if e != nil {
+			return e
+		}
+		w.recovery = r.Decide(time.Now(), manager.Policy, p.AllowRebroadcast, p.AllowAutoReplace, view.Block.BaseFee.Cmp(tx.GasFeeCap()) > 0)
+		if p.Authorization != r.Intent.Authorization {
+			w.recovery = txmanager.Wait
+		}
+	} else if !errors.Is(e, pebble.ErrNotFound) {
+		return e
+	}
+	return nil
+}
+
+func (w *worker) executionTx(ctx context.Context, m *txmanager.Manager, v txmanager.View, n uint64, p scheduler.Permission, data []byte, ids []common.Hash, replace bool) (*types.Transaction, error) {
+	var old *types.Transaction
+	gas := p.GasLimit
+	r, err := m.Record(n)
+	if err == nil {
+		last := r.Versions[len(r.Versions)-1]
+		if !slices.Equal(r.Intent.Messages, ids) || last.Purpose == txmanager.CancelPurpose || r.Intent.Authorization != p.Authorization {
+			return nil, txmanager.ErrBusy
+		}
+		old, err = last.Request()
+		if err != nil {
+			return nil, err
+		}
+		if !replace {
+			return old, nil
+		}
+		gas = old.Gas()
+	} else if !errors.Is(err, pebble.ErrNotFound) {
+		return nil, err
+	}
+	tip, err := w.client.SuggestGasTipCap(ctx)
+	if err != nil {
+		return nil, err
+	}
+	q, err := txmanager.MarketQuote(v.Block.BaseFee, tip, nil, txmanager.Quote{Tip: p.TipCapWei, Fee: p.FeeCapWei}, old, m.Policy.PriceBumpPercent)
+	if err != nil {
+		return nil, err
+	}
+	return types.NewTx(&types.DynamicFeeTx{ChainID: w.cfg.Domain.ChainID, Nonce: n, Gas: gas, GasFeeCap: q.Fee, GasTipCap: q.Tip, To: &w.cfg.Dispatcher, Data: data}), nil
+}
+
 func (w *worker) prepared(ctx context.Context, manager *txmanager.Manager, view txmanager.View, next uint64, replace bool) error {
 	cfg := w.cfg
 	p, err := w.readPermit()
@@ -507,7 +539,13 @@ func (w *worker) prepared(ctx context.Context, manager *txmanager.Manager, view 
 	}
 	slices.SortStableFunc(jobs, func(a, b job) int { return cmp.Compare(a.messages[0].SourceNonce, b.messages[0].SourceNonce) })
 	for _, j := range jobs {
-		tx := types.NewTx(&types.DynamicFeeTx{ChainID: cfg.Domain.ChainID, Nonce: next, Gas: p.GasLimit, GasFeeCap: p.FeeCapWei, GasTipCap: p.TipCapWei, To: &cfg.Dispatcher, Data: j.task.Call.Data})
+		tx, err := w.executionTx(ctx, manager, view, next, p, j.task.Call.Data, messageIDs(j.messages), replace)
+		if errors.Is(err, txmanager.ErrBusy) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
 		intent := txmanager.Intent{Purpose: purpose, Profile: cfg.ProtocolProfile, Authorization: p.Authorization, Messages: messageIDs(j.messages)}
 		hash, err := manager.Submit(ctx, view, intent, tx, replace)
 		if errors.Is(err, errWaiting) || errors.Is(err, txmanager.ErrBudget) || errors.Is(err, txmanager.ErrBusy) {
@@ -541,7 +579,10 @@ func (w *worker) report(ctx context.Context, manager *txmanager.Manager, n uint6
 	if err != nil {
 		return err
 	}
-	return json.NewEncoder(out).Encode(result)
+	return json.NewEncoder(out).Encode(struct {
+		*receiptReport
+		Record txmanager.PublicRecord
+	}{&result, result.Record.Public()})
 }
 
 func (w *worker) receipt(ctx context.Context, manager *txmanager.Manager, n uint64) (receiptReport, error) {
@@ -567,7 +608,12 @@ func (w *worker) receipt(ctx context.Context, manager *txmanager.Manager, n uint
 	if rec.Included.ActualDAWei != nil && r.DAFee.ToInt().Cmp(rec.Included.ActualDAWei) != 0 {
 		return receiptReport{}, errors.New("canonical DA receipt differs from persisted charge")
 	}
-	executed, err := w.executionEvents(&result)
+	var executed map[common.Hash]*big.Int
+	if rec.Included.External {
+		result.EarnedWei = new(big.Int)
+	} else {
+		executed, err = w.executionEvents(&result)
+	}
 	if err != nil {
 		return receiptReport{}, err
 	}
@@ -584,6 +630,7 @@ func (w *worker) receipt(ctx context.Context, manager *txmanager.Manager, n uint
 	}
 	return result, nil
 }
+
 func (w *worker) executionEvents(result *receiptReport) (map[common.Hash]*big.Int, error) {
 	r := result.NetworkReceipt
 	result.EarnedWei = new(big.Int)
@@ -733,4 +780,23 @@ func (c metisFeeChain) DACharge(ctx context.Context, hash, block common.Hash, ex
 
 func permittedCancel(p scheduler.Permission, intent txmanager.Intent, tx *types.Transaction, sender common.Address) bool {
 	return p.Cancel != nil && !p.Indexed && len(p.Tasks) == 0 && p.Cancel.Intent == intent.Cancels && p.Cancel.Nonce == tx.Nonce() && *tx.To() == sender && len(tx.Data()) == 0
+}
+
+func (w *worker) loadMethods() error {
+	cfg := w.cfg
+	artifact, err := jsonfile.Read[struct{ ABI json.RawMessage }](cfg.DispatcherArtifact)
+	if err != nil {
+		return err
+	}
+	api, err := abi.JSON(bytes.NewReader(artifact.ABI))
+	if err != nil {
+		return err
+	}
+	method := api.Methods[purpose]
+	if method.Sig != scheduler.ExecuteSignature {
+		return errors.New("incompatible dispatcher ABI")
+	}
+	w.method = method
+	w.rangeMethod, w.batchMethod = api.Methods["executeRange"], api.Methods["executeMessages"]
+	return nil
 }

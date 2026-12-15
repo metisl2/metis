@@ -8,6 +8,7 @@ import (
 
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/da"
@@ -19,6 +20,7 @@ import (
 )
 
 type CanonicalSettlement struct {
+	ExecutionHead *types.Header
 	checkpoint.AcceptedRoute
 	GenesisHash common.Hash
 	ChainID     string
@@ -104,5 +106,5 @@ func readCanonicalSettlement(ctx context.Context, r route, ref l1source.Referenc
 	if head.H == 0 {
 		head = genesisHead
 	}
-	return CanonicalSettlement{r.AcceptedRoute, r.GenesisHash, chainID.String(), ref.ExecutionURL, head}, nil
+	return CanonicalSettlement{header, r.AcceptedRoute, r.GenesisHash, chainID.String(), ref.ExecutionURL, head}, nil
 }

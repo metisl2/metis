@@ -1,4 +1,4 @@
-package signer
+package signing_test
 
 import (
 	"context"
@@ -13,13 +13,15 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/ethereum/go-ethereum/ethclient/simulated"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/holiman/uint256"
 
-	"github.com/metisl2/metis/executor/txmanager"
 	"github.com/metisl2/metis/internal/signing"
 	"github.com/metisl2/metis/internal/signing/keystore"
 	"github.com/metisl2/metis/internal/testrustack"
+	"github.com/metisl2/metis/txmanager"
 )
 
 func included(t *testing.T, addr common.Address, worker txmanager.Backend) {
@@ -42,11 +44,15 @@ func included(t *testing.T, addr common.Address, worker txmanager.Backend) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := txmanager.Open(t.TempDir(), txmanager.Domain{Genesis: genesis.Hash(), ChainID: chain, Sender: addr}, client.(txmanager.Chain), worker, func(_ context.Context, _ txmanager.View, _ txmanager.Intent, requested *types.Transaction) (*txmanager.SpendingApproval, error) {
+	dir := t.TempDir()
+	if err := txmanager.Initialize(ctx, dir, txmanager.Domain{Genesis: genesis.Hash(), ChainID: chain, Sender: addr}, client.(txmanager.Chain), txmanager.View{Block: genesis}); err != nil {
+		t.Fatal(err)
+	}
+	m, err := txmanager.Open(dir, txmanager.Domain{Genesis: genesis.Hash(), ChainID: chain, Sender: addr}, testChain{client.(txmanager.Chain)}, worker, func(_ context.Context, _ txmanager.View, _ txmanager.Intent, requested *types.Transaction) (*txmanager.SpendingApproval, error) {
 		if requested.Hash() != tx.Hash() {
 			return nil, errors.New("unexpected test transaction")
 		}
-		return nil, nil
+		return &txmanager.SpendingApproval{Balance: big.NewInt(params.Ether), Daily: big.NewInt(params.Ether), Cumulative: big.NewInt(params.Ether), MinimumBalance: new(big.Int), DA: &txmanager.DAQuote{Parent: genesis.Hash(), Profile: common.Hash{1}, EstimateWei: new(big.Int), ReserveWei: new(big.Int), EstimatedNetworkFeeWei: new(big.Int)}}, nil
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -99,7 +105,7 @@ func TestLocalKeystore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	included(t, address, Transaction{Key: key})
+	included(t, address, signing.Transaction{Key: key})
 }
 
 func TestRustackKMS(t *testing.T) {
@@ -114,7 +120,7 @@ func TestRustackKMS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	included(t, addr, Transaction{Key: k})
+	included(t, addr, signing.Transaction{Key: k})
 
 	if _, err = client.DisableKey(ctx, &kms.DisableKeyInput{KeyId: &arn}); err != nil {
 		t.Fatal(err)
@@ -123,5 +129,72 @@ func TestRustackKMS(t *testing.T) {
 	var denied smithy.APIError
 	if !errors.As(err, &denied) || (denied.ErrorCode() != "DisabledException" && denied.ErrorCode() != "KMSInvalidStateException") {
 		t.Fatalf("expected disabled KMS key, got %v", err)
+	}
+}
+
+type testChain struct{ txmanager.Chain }
+
+func (testChain) DACharge(context.Context, common.Hash, common.Hash, *big.Int) (*big.Int, error) {
+	return new(big.Int), nil
+}
+
+func TestRustackKMSBlob(t *testing.T) {
+	testrustack.Configure(t)
+	arn, address := testrustack.CreateEthereumKey(t, testrustack.KMS(t, testrustack.Region))
+	key := signing.WorkingKey{KMSKeyARN: arn, Sender: address}
+	includedBlob(t, key)
+}
+
+func includedBlob(t *testing.T, key txmanager.Backend) {
+	t.Helper()
+	ctx := t.Context()
+	address := key.Address()
+	node := simulated.NewBackend(types.GenesisAlloc{address: {Balance: big.NewInt(params.Ether), Nonce: 4}})
+	defer func() { _ = node.Close() }()
+	client := node.Client()
+	genesis, err := client.HeaderByNumber(ctx, big.NewInt(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	node.Commit()
+	chainID, err := client.ChainID(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var blob kzg4844.Blob
+	commitment, err := kzg4844.BlobToCommitment(&blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proofs, err := kzg4844.ComputeCellProofs(&blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sidecar := types.NewBlobTxSidecar(types.BlobSidecarVersion1, []kzg4844.Blob{blob}, []kzg4844.Commitment{commitment}, proofs[:])
+	tx := types.NewTx(&types.BlobTx{
+		ChainID: uint256.MustFromBig(chainID), Nonce: 4, To: common.Address{4}, Gas: 50000,
+		BlobHashes: sidecar.BlobHashes(), Sidecar: sidecar, BlobFeeCap: uint256.NewInt(params.GWei),
+		GasTipCap: uint256.NewInt(params.GWei), GasFeeCap: uint256.NewInt(3 * params.GWei),
+	})
+	rules := types.LatestSignerForChainID(tx.ChainId())
+	req := txmanager.SigningRequest{Domain: txmanager.Domain{Sender: address, ChainID: tx.ChainId(), Genesis: genesis.Hash()}, IntentID: common.Hash{3}, Nonce: 4, Version: 1, KeyID: key.KeyID(), Digest: rules.Hash(tx), Unsigned: tx}
+	signed, err := key.SignTransaction(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, e := types.Sender(rules, signed); e != nil || got != address || signed.Type() != 3 {
+		t.Fatal(got, e)
+	}
+	if err = client.SendTransaction(ctx, signed); err != nil {
+		t.Fatal(err)
+	}
+	block := node.Commit()
+	receipt, err := client.TransactionReceipt(ctx, signed.Hash())
+	if err != nil || receipt.BlockHash != block || receipt.Status != types.ReceiptStatusSuccessful || receipt.BlobGasUsed != params.BlobTxBlobGasPerBlob {
+		t.Fatal("signed blob was not included", receipt, err)
+	}
+	req.Digest[1] ^= 1
+	if _, err = key.SignTransaction(ctx, req); err == nil {
+		t.Fatal("changed digest accepted")
 	}
 }

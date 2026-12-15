@@ -13,8 +13,8 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
 
-	"github.com/metisl2/metis/executor/txmanager"
 	"github.com/metisl2/metis/protocol/bridge"
+	"github.com/metisl2/metis/txmanager"
 )
 
 // Queue owns a durable discovery cursor and a due-time index for each source
@@ -41,6 +41,7 @@ func OpenQueue(path string, account txmanager.Domain) (*Queue, error) {
 	}
 	return &Queue{db}, nil
 }
+
 func (q *Queue) Close() error { return q.db.Close() }
 
 func millis(t time.Time) uint64 {
@@ -318,6 +319,7 @@ func (q *Queue) Retry(domain common.Hash, old Due, at time.Time) error {
 	}
 	return q.update(domain, old, &at, old.TransactionNonce, nil, NextFailureCount(old.Failures))
 }
+
 func (q *Queue) update(domain common.Hash, old Due, at *time.Time, txNonce *uint64, settled *Settlement, failures uint8) error {
 	b := q.db.NewBatch()
 	defer func() { _ = b.Close() }()
@@ -489,6 +491,7 @@ func (q *Queue) Reserve(items []Reservation, next time.Time, nonce uint64) error
 	defer func() { _ = b.Close() }()
 	return writeReservation(b, items, next, nonce, failures)
 }
+
 func (q *Queue) RetryBatch(nonce uint64, next time.Time) error {
 	items, err := q.ReservedBatch(nonce)
 	if err != nil || len(items) == 0 {
@@ -497,6 +500,7 @@ func (q *Queue) RetryBatch(nonce uint64, next time.Time) error {
 	items[0].Due.Failures = NextFailureCount(items[0].Due.Failures)
 	return q.Reserve(items, next, nonce)
 }
+
 func writeReservation(b *pebble.Batch, items []Reservation, next time.Time, nonce uint64, failures uint8) error {
 	for i, entry := range items {
 		domain, item := entry.Domain, entry.Due

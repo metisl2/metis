@@ -31,6 +31,7 @@ const nativeKMSSignTimeout = 3 * time.Second
 
 // KMS binds the requested signing algorithm to an immutable KMS key.
 type KMS struct {
+	address    common.Address
 	client     *kms.Client
 	keyARN     string
 	publicKey  []byte
@@ -55,9 +56,13 @@ func OpenKMS(ctx context.Context, keyARN string, sender common.Address, options 
 	if err != nil || crypto.PubkeyToAddress(*parsed) != sender {
 		return nil, errors.New("KMS public key does not match configured sender")
 	}
+	key.address = sender
 	key.publicKey = crypto.CompressPubkey(parsed)
 	key.algorithms = algorithms{Secp256k1: func(ctx context.Context, hash common.Hash) ([]byte, error) {
-		signature, err := key.sign(ctx, hash, awsAlgorithm, kmstypes.MessageTypeDigest)
+		// Each Sign request needs its own durable attempt and permission check.
+		signature, err := key.sign(ctx, hash, awsAlgorithm, kmstypes.MessageTypeDigest, func(o *kms.Options) {
+			o.Retryer = aws.NopRetryer{}
+		})
 		if err != nil {
 			return nil, err
 		}

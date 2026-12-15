@@ -12,7 +12,8 @@ Run from the repository root with `curl` and `jq`. The Builder follows a running
 | `NODE_ADMIN` | The [node's loopback URL](full-and-archive.md#check-the-running-node), including `/node/<PeerID>`. |
 | `ROUTE` | The approved settlement route JSON file. Check all bindings against the [settlement export](l1-deployment.md#check-the-settlement-export). Use the corresponding `execution` and `beacon` endpoints. Local scenarios produce `route.json`. |
 | `ARCHIVES` | Path to the [S3 target array](#replay-from-the-s3-archive). Keep the S3 target configuration separate from the deployment route. The Publisher needs read and conditional write access to every required target. |
-| `KEY_FILE` | Private key file for the authorized, funded publication account. Use the hexadecimal key format accepted by the Publisher, without a `0x` prefix. |
+| `publisher.json` | [Working account configuration](working-accounts.md#provisioning) for a dedicated, funded sender. Set `Network`, `Route` and `ArchiveConfig` to the paths in `SOURCE`, `ROUTE` and `ARCHIVES`. |
+| `publication-permit.json` | Separate spending permission for the approved settlement target, Blob indices and fee limits. |
 
 ### Start the Builder
 
@@ -26,7 +27,7 @@ Leave this process running. It prints its listener address. The default is `127.
 
 ### Select a frozen Batch
 
-In the second terminal, set the same `SOURCE` and `ROUTE` and supply `KEY_FILE` and `ARCHIVES`. Use the Builder's listener for `PREPARED`.
+In the second terminal, set `PREPARED` and the publisher's `Prepared` field to the Builder's listener URL.
 
 ```sh
 PREPARED=http://127.0.0.1:8080
@@ -41,24 +42,25 @@ curl -fsS "$PREPARED/batches/$BATCH_ID" | jq '{ID, Manifest, BlobVersionedHashes
 
 ### Publish and verify one position
 
-This example publishes index 0. For additional assigned positions, use their offsets in `BlobVersionedHashes`. Keep the sender journal exclusive and persistent.
+For a new account, verify exclusive control and the absence of untracked pending transactions, then initialize the journal once. Keep the journal across restarts.
 
 ```sh
-build/metis-da publisher publish "$BATCH_ID" --index 0 --prepared "$PREPARED" \
-  --route "$ROUTE" --network "$SOURCE" --key-file "$KEY_FILE" \
-  --journal build/publications --archive-config "$ARCHIVES"
+build/metis-da tx init --config publisher.json
 ```
 
-The Publisher prints the included transaction hash. After the process exits, inspect the closed journal offline.
+Stop the resident Publisher before publishing a single position. This example requests index 0. For other assigned positions, use their offsets in `BlobVersionedHashes`.
 
 ```sh
-build/metis-da publisher status "$BATCH_ID" --journal build/publications \
-  --l1-genesis-hash "$(jq -er '.genesisHash' "$ROUTE")" --contract "$(jq -er '.address' "$ROUTE")"
+build/metis-da publisher publish "$BATCH_ID" --index 0 --config publisher.json --permission publication-permit.json
 ```
 
-Match `BatchID`, `Publisher`, `Index` and `Included.TxHash` to the publication. `LastCheckedAt` dates the observation. Previous inclusions can appear in `PastInclusions` after a reorganization. Check [settlement heads](#settlement-observation) separately for Safe and Finalized status.
+Verify `batchID`, `index` and `carrierTxHash` against the requested position and the canonical Ethereum receipt. Another Publisher can supply the carrier. If `accountPending` is true or the command times out, resume the [resident Publisher](working-accounts.md#normal-operation) with the same journal to track outstanding transactions. Check [settlement heads](#settlement-observation) separately for Safe and Finalized status.
 
-If the response is uncertain, repeat the same publication command with the original journal, account, route, Batch and index. The Publisher checks canonical receipts and matching registry events before deciding whether to replay, replace or allocate another nonce.
+With the writer stopped, inspect a local transaction by its account nonce. For example, for nonce zero run
+
+```sh
+build/metis-da tx report --config publisher.json --nonce 0
+```
 
 ### Read Prepared inputs
 
@@ -89,7 +91,7 @@ metis-da inputs release "$BATCH_ID" --network "$SOURCE" --archive "$ARCHIVE" --d
 The command revalidates both archives through the node's durable finalized pruning checkpoint and compares each Prepared replay with installed history. A different finalized Batch partition may cover the same records. Outstanding pins block release. Other settlement targets retain the Batch, and overlapping Batches retain shared signing objects until their last reference closes. After release, private signature reads return HTTP 410. Replay inputs, signer public keys, manifests and Blobs remain available.
 
 
-The Publisher archives the Manifest and all original Blobs to every configured S3 target before broadcasting. Each `metis-da publisher publish` invocation sends one Blob at the requested index. The contract’s `publishDA` entry point also supports contiguous slices. Each signed transaction carries the frozen Manifest, offset and Merkle range proof. Read `publishedBitmap(BatchID)` at the canonical L1 head to find missing positions. A canonical successful receipt and its Blob hashes locate the carrier even if a different Publisher supplied that position in a larger slice. On reorganization, journaled transactions can restore the lost coverage using the same Manifest and proof.
+The Publisher archives the Manifest and all original Blobs to every configured S3 target before broadcasting. Each `metis-da publisher publish` invocation requests coverage for one Blob at the specified index. The contract’s `publishDA` entry point also supports contiguous slices. Each signed transaction carries the frozen Manifest, offset and Merkle range proof. Read `publishedBitmap(BatchID)` at the canonical L1 head to find missing positions. A canonical successful receipt and its Blob hashes locate the carrier even if a different Publisher supplied that position in a larger slice. On reorganization, journaled transactions can restore the lost coverage using the same Manifest and proof.
 
 On restart, `builder run` checks the configured Metis network against the archive before opening the listener. It selects frozen tasks for the authenticated settlement target. If the target changes, a pending collection can continue at the original deadline when the installed parent and requested range still fit. Otherwise the Builder seals the old target’s durable prefix before collecting for the new target. During a source or route outage it keeps serving frozen batches. A collecting batch with at least one record seals at its original deadline. An empty batch waits for its first record. Before continuing a new batch, the Builder checks the Accepted parent against the installed source again. A conflicting record or route identity stops collection.
 
@@ -110,7 +112,9 @@ docker run -d --name metis-da --network container:metis-node --stop-timeout 20 \
 
 The Builder and Publisher read settlement at the canonical execution hash selected by the configured Ethereum CL/EL pair.
 
-Run a Publisher with `publisher publish` as its container command. With the Builder configuration above, use `--network container:metis-node` and pass `--route /route.json --network /network --prepared http://127.0.0.1:8080` to `publisher publish`. Mount the publication key read-only and put the journal on a persistent volume. Use the `metis-node` image for offline recovery. Run the Accepted evidence utility from the development workspace with `node tools/da/accepted.mjs`. Mount the S3 configuration and pass `--archive-config` to the Publisher and Replay. Use container paths for all mounted inputs and output directories. [Local image builds](../development.md#docker-images)
+For the Publisher, use `--network container:metis-node` and set `Route` to `/route.json`, `Network` to `/network` and `Prepared` to `http://127.0.0.1:8080` in the mounted account configuration. Set `ArchiveConfig` to the mounted S3 configuration path. Mount configuration, permission and local signing files read-only. Keep the journal on a persistent volume. After initialization, use `publisher publish "$BATCH_ID" --index 0 --config /config/publisher.json --permission /config/publication-permit.json` as the container command.
+
+Use the `metis-node` image for offline recovery. Run the Accepted evidence utility from the development workspace with `node tools/da/accepted.mjs`. Pass the mounted S3 configuration to Replay with `--archive-config`. Use container paths for all mounted inputs and output directories. [Local image builds](../development.md#docker-images)
 
 ## Settlement observation
 
@@ -118,7 +122,7 @@ Configure the node with its two L1 reference pairs, the approved settlement rout
 
 ## Replay from the S3 archive
 
-Supply `--archive-config` as a JSON array of S3 targets. Each entry takes `Bucket`, `Region`, and optional `Endpoint` and `Prefix`. Use the normal AWS credential provider chain. The Publisher needs conditional write and read access. Replay needs read access. [Archive configuration schema](../../spec/da-archive.schema.json)
+Use a JSON array of S3 targets for the Publisher’s `ArchiveConfig` and Replay’s `--archive-config`. Each entry takes `Bucket`, `Region`, and optional `Endpoint` and `Prefix`. Use the normal AWS credential provider chain. The Publisher needs conditional write and read access. Replay needs read access. [Archive configuration schema](../../spec/da-archive.schema.json)
 
 ```sh
 metis-da settlement publications collect --network "$SOURCE" --route "$ROUTE" \

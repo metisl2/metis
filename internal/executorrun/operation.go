@@ -1,0 +1,355 @@
+package executorrun
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"slices"
+	"time"
+
+	"github.com/cockroachdb/pebble/v2"
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/params"
+
+	"github.com/metisl2/metis/executor/scheduler"
+	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/protocol/bridge"
+	"github.com/metisl2/metis/txmanager"
+)
+
+func Transaction(ctx context.Context, out io.Writer, file, permit string, op txmanager.Operation) error {
+	svc, err := loadService(file)
+	if err != nil {
+		return err
+	}
+	if svc.Execution == nil || svc.Execution.Config == "" {
+		return errors.New("missing execution account")
+	}
+	cfg, err := jsonfile.Strict[scheduler.Configuration](svc.Execution.Config)
+	if err != nil {
+		return err
+	}
+	if cfg.Domain.AllowReorg {
+		return errors.New("expected irreversible Metis history")
+	}
+	policy, err := cfg.Recovery.Policy(false)
+	if err != nil {
+		return err
+	}
+	w := worker{cfg: cfg, permit: permit, out: out, diagnostics: io.Discard}
+	if op.Action == txmanager.ActionInit {
+		c, err := policy.Dial(ctx, cfg.RPC)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		w.client = c
+		_, v, err := w.head(ctx)
+		if err != nil {
+			return err
+		}
+		return txmanager.Initialize(ctx, cfg.JournalRoot, cfg.Domain, c, v)
+	}
+	if !op.Apply {
+		m, err := txmanager.ReadOnly(cfg.JournalRoot, cfg.Domain)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = m.Close() }()
+		w.manager = m
+		m.Policy = policy
+		if op.Action == txmanager.ActionReport {
+			return w.operationReport(out, op.Nonce)
+		}
+		c, err := policy.Dial(ctx, cfg.RPC)
+		if err != nil {
+			return err
+		}
+		w.client = c
+		if op.Action != txmanager.ActionReconcile {
+			if err = w.loadMethods(); err != nil {
+				c.Close()
+				return err
+			}
+		}
+	} else {
+		if err = w.open(ctx); err != nil {
+			return err
+		}
+		defer func() { _ = w.manager.Close() }()
+	}
+	defer w.client.Close()
+	m := w.manager
+	var p scheduler.Permission
+	if op.Action != txmanager.ActionReconcile {
+		p, err = w.readPermit()
+		if err != nil {
+			return err
+		}
+	}
+	run := func(out io.Writer) error {
+		return w.runOperation(ctx, out, op, p)
+	}
+	if op.Apply {
+		return m.Apply(op, p.Authorization, out, run)
+	}
+	return run(out)
+}
+
+func (w *worker) operationReport(out io.Writer, n uint64) error {
+	m := w.manager
+	b, e := m.Task(txmanager.ReceiptKey(n))
+	if e == nil {
+		_, err := out.Write(b)
+		return err
+	}
+	if !errors.Is(e, pebble.ErrNotFound) {
+		return e
+	}
+	r, e := m.Record(n)
+	if e != nil {
+		return e
+	}
+	return json.NewEncoder(out).Encode(struct {
+		Record            txmanager.PublicRecord
+		PendingSettlement bool
+	}{r.Public(), r.Included != nil})
+}
+
+func (w *worker) runOperation(ctx context.Context, out io.Writer, op txmanager.Operation, p scheduler.Permission) error {
+	m := w.manager
+	r, err := m.Target(op)
+	if err != nil {
+		return err
+	}
+	_, v, err := w.head(ctx)
+	if err != nil {
+		return err
+	}
+
+	if op.Action == txmanager.ActionReconcile {
+		return w.reconcileOperation(ctx, out, op, r, v)
+	}
+	if op.Apply {
+		n, e := m.Reconcile(ctx, v)
+		if e != nil {
+			return e
+		}
+
+		if n != op.Nonce {
+			return txmanager.ErrBusy
+		}
+	}
+	last := r.Versions[len(r.Versions)-1]
+	old, err := last.Request()
+	if err != nil {
+		return err
+	}
+
+	if op.Action == txmanager.ActionCancel {
+		return w.cancelOperation(ctx, out, op, p, r, v, old)
+	}
+	tx := old
+	if op.Action == txmanager.Replace {
+		tx, err = w.repriceOperation(ctx, v, p, r, old)
+		if err != nil {
+			return err
+		}
+	}
+
+	if p.Authorization != r.Intent.Authorization {
+		return txmanager.ErrBusy
+	}
+	if p.Indexed {
+		if err = w.loadIndexedCall(tx); err != nil {
+			return err
+		}
+	}
+	if !op.Apply {
+		risk, e := m.Preview(ctx, metisFeeChain{w.client}, w.spendingQuote, v, r.Intent, tx)
+		if e != nil {
+			return e
+		}
+		return json.NewEncoder(out).Encode(struct {
+			Record         txmanager.PublicRecord
+			FeeWei, TipWei string
+			Reservation    *txmanager.Reservation
+		}{r.Public(), tx.GasFeeCap().String(), tx.GasTipCap().String(), risk})
+	}
+	// A manual send can be the first indexed operation after losing
+	// the queue. Release stale positions now, then defer only the
+	// authenticated batch so it cannot monopolize a narrow scan.
+	if p.Indexed && len(r.Intent.Messages) > 1 {
+		if err = w.reserveManualBatch(ctx, v, r, tx, op.Nonce); err != nil {
+			return err
+		}
+	}
+	hash, err := m.Submit(ctx, v, r.Intent, tx, op.Action == txmanager.Replace)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(map[string]common.Hash{"hash": hash})
+}
+
+func (w *worker) repriceOperation(ctx context.Context, v txmanager.View, p scheduler.Permission, r txmanager.Record, old *types.Transaction) (*types.Transaction, error) {
+	data := old.Data()
+	if !p.Indexed {
+		for _, task := range p.Tasks {
+			messages, e := w.decodeCall(task.Call, task.AssetServiceGas)
+			if e != nil {
+				return nil, e
+			}
+			if slices.Equal(messageIDs(messages), r.Intent.Messages) {
+				data = task.Call.Data
+				break
+			}
+		}
+	}
+	return w.executionTx(ctx, w.manager, v, old.Nonce(), p, data, r.Intent.Messages, true)
+}
+
+func (w *worker) reconcileOperation(ctx context.Context, out io.Writer, op txmanager.Operation, r txmanager.Record, v txmanager.View) error {
+	cfg, m := w.cfg, w.manager
+	if !op.Apply {
+		n, e := w.client.NonceAtHash(ctx, cfg.Domain.Sender, v.Block.Hash())
+		if e != nil {
+			return e
+		}
+		return json.NewEncoder(out).Encode(struct {
+			Nonce  uint64
+			Record txmanager.PublicRecord
+		}{n, r.Public()})
+	}
+
+	n, e := m.Reconcile(ctx, v)
+	if errors.Is(e, txmanager.ErrUnknownNonce) {
+		i, e := m.ResolveExternal(ctx, v, op.Nonce, func(r txmanager.Record, block common.Hash) error {
+			for _, id := range r.Intent.Messages {
+				if _, err := w.readWord(ctx, cfg.Dispatcher, outcomesSelector, id[:], block); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if e != nil {
+			return e
+		}
+		return json.NewEncoder(out).Encode(i)
+	}
+	if e != nil {
+		return e
+	}
+
+	if n > op.Nonce {
+		return w.settle(ctx, op.Nonce, out)
+	}
+	return json.NewEncoder(out).Encode(r.Public())
+}
+
+func (w *worker) cancelOperation(ctx context.Context, out io.Writer, op txmanager.Operation, p scheduler.Permission, r txmanager.Record, v txmanager.View, old *types.Transaction) error {
+	cfg, m := w.cfg, w.manager
+	if p.Cancel == nil || p.Cancel.Nonce != op.Nonce || p.Cancel.Intent != op.Intent || p.Authorization == r.Intent.Authorization {
+		return errors.New("independent cancellation permission required")
+	}
+	tip, e := w.client.SuggestGasTipCap(ctx)
+	if e != nil {
+		return e
+	}
+	q, e := txmanager.MarketQuote(v.Block.BaseFee, tip, nil, txmanager.Quote{Fee: p.FeeCapWei, Tip: p.TipCapWei}, old, m.Policy.PriceBumpPercent)
+	if e != nil {
+		return e
+	}
+	if !op.Apply {
+		cancel := txmanager.Intent{Purpose: txmanager.CancelPurpose, Cancels: r.ID, Authorization: p.Authorization, Profile: r.Intent.Profile, Messages: r.Intent.Messages}
+		candidate := types.NewTx(&types.DynamicFeeTx{ChainID: cfg.Domain.ChainID, Nonce: op.Nonce, Gas: params.TxGas, GasFeeCap: q.Fee, GasTipCap: q.Tip, To: &cfg.Domain.Sender})
+		risk, e := m.Preview(ctx, metisFeeChain{w.client}, w.spendingQuote, v, cancel, candidate)
+		if e != nil {
+			return e
+		}
+		return json.NewEncoder(out).Encode(struct {
+			Record      txmanager.PublicRecord
+			Quote       txmanager.Quote
+			Reservation *txmanager.Reservation
+		}{r.Public(), q, risk})
+	}
+	hash, err := m.Cancel(ctx, v, op.Nonce, op.Intent, p.Authorization, q.Fee, q.Tip)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(map[string]common.Hash{"hash": hash})
+}
+
+func (w *worker) loadIndexedCall(tx *types.Transaction) error {
+	segments, e := w.executionSegments(tx)
+	if e != nil {
+		return e
+	}
+	for _, part := range segments {
+		for _, src := range w.sources() {
+			domain, e := src.Hash()
+			if e != nil {
+				return e
+			}
+			if domain != part.domain {
+				continue
+			}
+			for _, raw := range part.envelopes {
+				env, _, e := bridge.DecodeAppended(src, raw)
+				if e != nil {
+					return e
+				}
+				msg, _, e := scheduler.DecodeMessage(src, raw, env.SourceFee.ServiceGasUnits)
+				if e != nil {
+					return e
+				}
+				w.indexedMessages = append(w.indexedMessages, msg)
+			}
+		}
+	}
+	w.indexedData = tx.Data()
+	return nil
+}
+
+func (w *worker) reserveManualBatch(ctx context.Context, v txmanager.View, r txmanager.Record, tx *types.Transaction, nonce uint64) error {
+	cfg := w.cfg
+	if cfg.Indexed == nil || cfg.Indexed.Queue == "" || cfg.Indexed.RetrySeconds == 0 || cfg.Indexed.RetrySeconds > cfg.MaxRetrySeconds {
+		return errors.New("indexed batch recovery requires a queue and retry interval")
+	}
+	if !slices.Equal(messageIDs(w.indexedMessages), r.Intent.Messages) {
+		return errors.New("indexed batch differs from the frozen intent")
+	}
+	if err := w.authorize(ctx, v, r.Intent, tx); err != nil {
+		return err
+	}
+	marks := make([]scheduler.Reservation, len(w.indexedMessages))
+	for i, msg := range w.indexedMessages {
+		marks[i] = scheduler.Reservation{Domain: msg.SourceDomain, Due: scheduler.Due{Nonce: msg.SourceNonce}}
+	}
+	q, err := scheduler.OpenQueue(cfg.Indexed.Queue, cfg.Domain)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	if err = q.RestoreBatch(marks, now, nonce); err == nil {
+		err = q.Reserve(marks, now.Add(time.Duration(cfg.Indexed.RetrySeconds)*time.Second), nonce)
+	}
+	if err = errors.Join(err, q.Close()); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (w *worker) settle(ctx context.Context, n uint64, out io.Writer) error {
+	var b bytes.Buffer
+	if err := w.report(ctx, w.manager, n, &b); err != nil {
+		return err
+	}
+	if err := w.manager.Settle(n, b.Bytes()); err != nil {
+		return err
+	}
+	_, err := out.Write(b.Bytes())
+	return err
+}

@@ -14,9 +14,9 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/executor/scheduler"
-	"github.com/metisl2/metis/executor/txmanager"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/protocol/bridge"
+	"github.com/metisl2/metis/txmanager"
 )
 
 type reserveRPC struct {
@@ -38,6 +38,7 @@ func (r *reserveRPC) Call(_ context.Context, call struct{ Input hexutil.Bytes },
 	copy(out[44:64], token[:])
 	return out, nil
 }
+
 func (r *reserveRPC) GetStorageAt(_ context.Context, _ common.Address, key common.Hash, block rpc.BlockNumberOrHash) (common.Hash, error) {
 	if block.BlockHash == nil || *block.BlockHash != r.head {
 		return common.Hash{}, errors.New("unpinned cutoff")
@@ -50,6 +51,7 @@ func (r *reserveRPC) GetStorageAt(_ context.Context, _ common.Address, key commo
 	}
 	return common.Hash{}, nil
 }
+
 func (r *reserveRPC) GetBalance(_ context.Context, target common.Address, block rpc.BlockNumberOrHash) (*hexutil.Big, error) {
 	_, reserve := genesis.AssetReserveAddresses()
 	if target != reserve || block.BlockHash == nil || *block.BlockHash != r.head {
@@ -57,6 +59,7 @@ func (r *reserveRPC) GetBalance(_ context.Context, target common.Address, block 
 	}
 	return (*hexutil.Big)(big.NewInt(r.balance)), nil
 }
+
 func TestBatchReserveIsolation(t *testing.T) {
 	view := txmanager.View{Block: &types.Header{Number: big.NewInt(2)}}
 	mint := common.Hash{3}

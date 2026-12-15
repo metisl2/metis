@@ -1,0 +1,549 @@
+package dapublisher
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"time"
+
+	"github.com/cockroachdb/pebble/v2"
+	"github.com/ethereum/go-ethereum/common"
+
+	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/telemetry"
+	"github.com/metisl2/metis/txmanager"
+)
+
+type envelope struct {
+	Task
+	Domain         txmanager.Domain
+	Network, Route string
+}
+
+func Enqueue(out io.Writer, file string, t Task) error {
+	c, err := jsonfile.Strict[Configuration](file)
+	if err != nil {
+		return err
+	}
+	if c.TaskDirectory == "" || c.Domain.Validate() != nil || !c.Domain.AllowReorg || c.Network == "" || c.Route == "" || t.BatchID == (common.Hash{}) || t.Index >= da.MaxBatchBlobs {
+		return errors.New("invalid task configuration")
+	}
+	if err = os.MkdirAll(c.TaskDirectory, 0700); err != nil {
+		return err
+	}
+	e := envelope{t, c.Domain, c.Network, c.Route}
+	path := filepath.Join(c.TaskDirectory, fmt.Sprintf("%s-%d.json", t.BatchID, t.Index))
+	b, err := json.Marshal(e)
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(c.TaskDirectory, ".incoming-")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(f.Name()) }()
+	if _, err = f.Write(b); err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	if err = os.Link(f.Name(), path); errors.Is(err, os.ErrExist) {
+		existing, e := os.ReadFile(path) // #nosec G304 -- configured directory and canonical task name.
+		if e != nil || !bytes.Equal(existing, b) {
+			return errors.New("conflicting queued task")
+		}
+	} else if err != nil {
+		return err
+	}
+	dir, err := os.Open(c.TaskDirectory)
+	if err != nil {
+		return err
+	}
+	if err = errors.Join(dir.Sync(), dir.Close()); err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(struct{ Queued Task }{t})
+}
+
+func (a *account) ingest() error {
+	if err := os.MkdirAll(a.TaskDirectory, 0700); err != nil {
+		return err
+	}
+	dir, err := os.Open(a.TaskDirectory)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Close() }()
+	var permission Permission
+	var waiting error
+	for {
+		names, err := dir.Readdirnames(32)
+		if len(names) == 0 && errors.Is(err, io.EOF) {
+			return waiting
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+		for _, name := range names {
+			if !strings.HasSuffix(name, ".json") {
+				continue
+			}
+
+			err = a.acceptTask(name, &permission)
+			if errors.Is(err, errOutsidePermission) {
+				waiting = err
+				continue
+			}
+			return err
+		}
+	}
+}
+
+var errOutsidePermission = errors.New("publication position outside permission")
+
+func (a *account) acceptTask(name string, permission *Permission) error {
+	path := filepath.Join(a.TaskDirectory, name)
+	e, err := jsonfile.Strict[envelope](path)
+	a.intake = &intake{Task: e.Task, State: "waiting"}
+	if err != nil || !reflect.DeepEqual(e.Domain, a.Domain) || e.Network != a.Network || e.Route != a.Route || e.BatchID == (common.Hash{}) || e.Index >= da.MaxBatchBlobs || name != fmt.Sprintf("%s-%d.json", e.BatchID, e.Index) {
+		a.intake.State = "rejected"
+		if err = os.Rename(path, path+".rejected"); err != nil {
+			return err
+		}
+		return errors.New("rejected publication task")
+	}
+	if a.permit != "" {
+		if permission.FirstIndex == nil {
+			*permission, err = a.permissionFor(nil)
+			if err != nil {
+				return err
+			}
+		}
+		if !permission.covers(e.Index) {
+			return errOutsidePermission
+		}
+	}
+	o := publicationObservation{BatchID: e.BatchID, Index: e.Index, Publisher: a.Domain.Sender, Target: a.view.SettlementTarget, Network: a.view.Network}
+	if err = o.load(a.manager); err != nil {
+		return err
+	}
+	if err = o.save(a.manager); err != nil {
+		return err
+	}
+	if err = a.manager.Track(o.key(), true); err != nil {
+		return err
+	}
+	a.intake.State = "accepted"
+	return os.Remove(path)
+}
+
+func loadAccount(file, permit string) (*account, error) {
+	c, err := jsonfile.Strict[Configuration](file)
+	if err != nil {
+		return nil, err
+	}
+	if c.Network == "" || c.Route == "" {
+		return nil, errors.New("missing approved network or route")
+	}
+	image, err := genesis.BuildInstalled(c.Network, "contracts/out")
+	if err != nil {
+		return nil, err
+	}
+	return &account{Configuration: c, image: image, permit: permit}, nil
+}
+
+func Run(ctx context.Context, out io.Writer, file, permit string, t *Task) error {
+	a, err := loadAccount(file, permit)
+	if err != nil {
+		return err
+	}
+	return a.run(ctx, out, t)
+}
+
+func (a *account) run(ctx context.Context, out io.Writer, t *Task) error {
+	if t == nil && a.TaskDirectory == "" {
+		return errors.New("missing TaskDirectory")
+	}
+	if t != nil {
+		if t.BatchID == (common.Hash{}) || t.Index >= da.MaxBatchBlobs || a.permit == "" {
+			return errors.New("batch and permission required")
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 5*time.Minute)
+		defer cancel()
+	}
+	defer a.close()
+	if err := a.open(ctx, false); err != nil {
+		return err
+	}
+	if a.StatusFile == "" {
+		a.StatusFile = a.JournalRoot + "." + a.Domain.Sender.Hex() + ".status.json"
+	}
+	monitor, err := telemetry.StartWorker(a.MetricsListen, a.StatusFile, "publisher")
+	if err != nil {
+		return err
+	}
+	defer monitor.Close()
+	if t == nil {
+		observer := account{Configuration: a.Configuration, image: a.image, client: a.client}
+		monitor.WatchBalance(ctx, a.manager.Policy, func(ctx context.Context) (*big.Int, error) {
+			if err := observer.sample(ctx); err != nil {
+				return nil, err
+			}
+			return observer.client.BalanceAtHash(ctx, observer.Domain.Sender, observer.view.Head.Hash())
+		})
+	}
+	return a.poll(ctx, out, t, monitor)
+}
+
+func (a *account) poll(ctx context.Context, out io.Writer, t *Task, monitor *telemetry.Worker) error {
+	var after string
+	for {
+		cycle, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		err := a.round(cycle, t, &after, monitor)
+		cancel()
+
+		if e := a.publishStatus(monitor, err); e != nil {
+			return e
+		}
+		if t != nil {
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				_ = json.NewEncoder(out).Encode(map[string]string{"state": "pending"})
+				return context.DeadlineExceeded
+			}
+			if errors.Is(err, errViewChanged) || errors.Is(err, txmanager.ErrNewView) {
+				continue
+			}
+			if err != nil || a.task != nil && a.task.Included != nil {
+				return a.publishResult(out, *t, err)
+			}
+		}
+		delay := a.manager.Policy.PollInterval
+		if t != nil {
+			delay = time.Second
+		}
+		select {
+		case <-ctx.Done():
+			if t != nil {
+				_ = json.NewEncoder(out).Encode(map[string]string{"state": "pending"})
+				return ctx.Err()
+			}
+			return nil
+		case <-time.After(delay):
+		}
+	}
+}
+
+func (a *account) publishStatus(monitor *telemetry.Worker, err error) error {
+	task, e := json.Marshal(struct {
+		*publicationObservation
+		Intake *intake `json:",omitempty"`
+	}{a.task, a.intake})
+	if e != nil {
+		return e
+	}
+	enabled := false
+	if a.permit != "" {
+		_, approvalErr := a.permission()
+		enabled = approvalErr == nil
+	}
+	return monitor.Publish(a.manager, a.DailyBudgetWei, a.BalanceWarningWei, task, enabled, err)
+}
+
+func (a *account) publishResult(out io.Writer, t Task, err error) error {
+	if err != nil {
+		var timeout interface{ Timeout() bool }
+		if errors.As(err, &timeout) && timeout.Timeout() {
+			_ = json.NewEncoder(out).Encode(map[string]string{"state": "pending"})
+		}
+		return err
+	}
+
+	snapshot, e := a.manager.Snapshot(0, nil)
+	if e != nil {
+		return e
+	}
+	return json.NewEncoder(out).Encode(struct {
+		BatchID common.Hash `json:"batchID"`
+		Index   uint32      `json:"index"`
+		Carrier common.Hash `json:"carrierTxHash"`
+		Pending bool        `json:"accountPending"`
+	}{t.BatchID, t.Index, a.task.Included.TxHash, snapshot.Pending != 0 || snapshot.Frozen != nil})
+}
+
+func (a *account) round(ctx context.Context, t *Task, after *string, monitor *telemetry.Worker) error {
+	a.task = nil
+	if err := a.sample(ctx); err != nil {
+		return err
+	}
+	view := txmanager.View{Block: a.view.Head}
+	n, walletErr := a.manager.Reconcile(ctx, view)
+	balance, e := a.client.BalanceAtHash(ctx, a.Domain.Sender, view.Block.Hash())
+	monitor.Observe(view, n, balance, walletErr)
+
+	if t != nil {
+		return a.process(ctx, *t, n, errors.Join(walletErr, e), txmanager.Operation{})
+	}
+	ingestErr := a.ingest()
+	if walletErr == nil {
+		r, err := a.manager.Record(n)
+		if err == nil && r.Intent.Publication != nil {
+			p := r.Intent.Publication
+			if p.Target != a.view.Key() {
+				return txmanager.ErrBusy
+			}
+			t = &Task{p.BatchID, p.Index}
+		} else if err != nil && !errors.Is(err, pebble.ErrNotFound) {
+			return err
+		}
+	}
+	var primaryErr error
+	if t != nil {
+		primaryErr = a.process(ctx, *t, n, e, txmanager.Operation{})
+	}
+	key, err := a.manager.NextTask(*after)
+	if err != nil || key == "" {
+		return errors.Join(primaryErr, walletErr, e, err, ingestErr)
+	}
+	*after = key
+	if a.task != nil && key == a.task.key() {
+		return primaryErr
+	}
+	raw, err := a.manager.Task(key)
+	if err != nil {
+		return errors.Join(primaryErr, err)
+	}
+	var o publicationObservation
+	if err = json.Unmarshal(raw, &o); err != nil {
+		return errors.Join(primaryErr, err)
+	}
+	if o.Target != a.view.SettlementTarget || o.Network != a.view.Network || o.Publisher != a.Domain.Sender || key != o.key() {
+		return errors.Join(primaryErr, txmanager.ErrBusy)
+	}
+	if t != nil {
+		// Rotate through coverage independently of the lowest unresolved nonce.
+		// Only the priority task may sign or broadcast in this round.
+		observer := *a
+		observer.permit = ""
+		return errors.Join(primaryErr, observer.process(ctx, Task{o.BatchID, o.Index}, n, e, txmanager.Operation{}))
+	}
+	t = &Task{o.BatchID, o.Index}
+	return a.process(ctx, *t, n, errors.Join(walletErr, e), txmanager.Operation{})
+}
+
+func Transaction(ctx context.Context, out io.Writer, file, permit string, op txmanager.Operation) error {
+	if !op.Apply && op.Action != txmanager.ActionInit {
+		return previewTransaction(ctx, out, file, permit, op)
+	}
+	a, err := loadAccount(file, permit)
+	if err != nil {
+		return err
+	}
+	defer a.close()
+	if err = a.open(ctx, op.Action == txmanager.ActionInit); err != nil || op.Action == txmanager.ActionInit {
+		return err
+	}
+	if err = a.sample(ctx); err != nil {
+		return err
+	}
+	var auth common.Hash
+	if permit != "" {
+		p, e := jsonfile.Strict[Permission](permit)
+		if e != nil {
+			return e
+		}
+		auth = p.Authorization
+	}
+	return a.manager.Apply(op, auth, out, func(out io.Writer) error {
+		return a.applyTransaction(ctx, out, op)
+	})
+}
+
+func previewTransaction(ctx context.Context, out io.Writer, file, permit string, op txmanager.Operation) error {
+	c, err := jsonfile.Strict[Configuration](file)
+	if err != nil {
+		return err
+	}
+	m, err := txmanager.ReadOnly(c.JournalRoot, c.Domain)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = m.Close() }()
+	r, err := m.Target(op)
+	if err != nil {
+		return err
+	}
+	if op.Action == txmanager.ActionReport {
+		return json.NewEncoder(out).Encode(r.Public())
+	}
+	a, err := loadAccount(file, permit)
+	if err != nil {
+		return err
+	}
+	defer a.close()
+	m.Policy, err = c.Recovery.Policy(true)
+	if err != nil {
+		return err
+	}
+	a.client, err = m.Policy.Dial(ctx, c.RPC)
+	if err != nil {
+		return err
+	}
+	if err = a.sample(ctx); err != nil {
+		return err
+	}
+	if op.RetireUnexposed {
+		a.manager = m
+		defer func() { a.manager = nil }()
+		return a.retire(ctx, out, op, r)
+	}
+	if op.Action == txmanager.ActionReconcile {
+		n, e := a.client.NonceAtHash(ctx, c.Domain.Sender, a.view.Head.Hash())
+		if e != nil {
+			return e
+		}
+		return json.NewEncoder(out).Encode(struct {
+			Nonce  uint64
+			Record txmanager.PublicRecord
+		}{n, r.Public()})
+	}
+	pub := r.Intent.Publication
+	if pub == nil || pub.Target != a.view.Key() || pub.Network != a.view.Network {
+		return txmanager.ErrBusy
+	}
+	a.manager = m
+	defer func() { a.manager = nil }()
+	a.manual = true
+	a.action = op.Action
+	a.task = &publicationObservation{Network: pub.Network, Target: a.view.SettlementTarget, Publisher: c.Domain.Sender, BatchID: pub.BatchID, Index: pub.Index}
+	if err = a.task.load(m); err != nil {
+		return err
+	}
+	if err = a.observe(ctx, a.task); err != nil {
+		return err
+	}
+	p, err := a.permission()
+	if err != nil {
+		return err
+	}
+	old, err := r.Versions[len(r.Versions)-1].Request()
+	if err != nil {
+		return err
+	}
+	tx, err := a.prepare(ctx, op.Nonce, p, old)
+	if err != nil {
+		return err
+	}
+	risk, err := m.Preview(ctx, a.client, a.authorize, txmanager.View{Block: a.view.Head}, r.Intent, tx)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(struct {
+		Record                  txmanager.PublicRecord
+		FeeWei, TipWei, BlobWei string
+		Reservation             *txmanager.Reservation
+		DuplicateSpend          bool
+	}{r.Public(), tx.GasFeeCap().String(), tx.GasTipCap().String(), tx.BlobGasFeeCap().String(), risk, a.task.Included != nil})
+}
+
+func (a *account) applyTransaction(ctx context.Context, out io.Writer, op txmanager.Operation) error {
+	r, err := a.manager.Target(op)
+	if err != nil {
+		return err
+	}
+	if op.RetireUnexposed {
+		return a.retire(ctx, out, op, r)
+	}
+	view := txmanager.View{Block: a.view.Head}
+	n, err := a.manager.Reconcile(ctx, view)
+	if op.Action == txmanager.ActionReconcile {
+		if errors.Is(err, txmanager.ErrUnknownNonce) {
+			i, e := a.manager.ResolveExternal(ctx, view, op.Nonce, func(r txmanager.Record, _ common.Hash) error {
+				return a.observeExternal(ctx, r)
+			})
+			if e != nil {
+				return e
+			}
+			return json.NewEncoder(out).Encode(i)
+		}
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(out).Encode(map[string]uint64{"nextNonce": n})
+	}
+	if err != nil {
+		return err
+	}
+	p := r.Intent.Publication
+	if n != op.Nonce || p == nil || p.Target != a.view.Key() || p.Network != a.view.Network {
+		return txmanager.ErrBusy
+	}
+	if err = a.process(ctx, Task{p.BatchID, p.Index}, n, nil, op); err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(a.task)
+}
+
+func (a *account) observeExternal(ctx context.Context, r txmanager.Record) error {
+	p := r.Intent.Publication
+	if p == nil {
+		return nil
+	}
+	if p.Target != a.view.Key() || p.Network != a.view.Network {
+		return txmanager.ErrBusy
+	}
+	o := publicationObservation{Network: p.Network, Target: a.view.SettlementTarget, Publisher: a.Domain.Sender, BatchID: p.BatchID, Index: p.Index}
+	if e := o.load(a.manager); e != nil {
+		return e
+	}
+	if e := a.observe(ctx, &o); e != nil {
+		return e
+	}
+	return o.save(a.manager)
+}
+
+func (a *account) retire(ctx context.Context, out io.Writer, op txmanager.Operation, r txmanager.Record) error {
+	p := r.Intent.Publication
+	if p == nil || p.Target != a.view.Key() || p.Network != a.view.Network {
+		return txmanager.ErrBusy
+	}
+	o := publicationObservation{BatchID: p.BatchID, Index: p.Index, Publisher: a.Domain.Sender, Network: p.Network, Target: a.view.SettlementTarget}
+	if err := o.load(a.manager); err != nil {
+		return err
+	}
+	if o.Nonce == nil || *o.Nonce != op.Nonce || o.Authorization != r.Intent.Authorization || len(o.BlobHashes) != 1 || o.BlobHashes[0] != p.Commitment {
+		return txmanager.ErrBusy
+	}
+	if err := a.observe(ctx, &o); err != nil {
+		return err
+	}
+	if o.Included == nil {
+		return errors.New("retirement requires verified external coverage")
+	}
+	o.Nonce = nil
+	o.Authorization = common.Hash{}
+	o.SignedVersions = nil
+	task, err := json.Marshal(o)
+	if err != nil {
+		return err
+	}
+	if err = a.manager.RetireUnexposed(ctx, a.client, txmanager.View{Block: a.view.Head}, op, o.Included.TxHash, o.key(), task); err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(struct {
+		Retired bool
+		Carrier common.Hash
+		Record  txmanager.PublicRecord
+	}{op.Apply, o.Included.TxHash, r.Public()})
+}

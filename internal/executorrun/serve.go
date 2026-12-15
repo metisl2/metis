@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,7 +14,6 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble/v2"
-
 	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/executor/indexer"
@@ -21,6 +21,8 @@ import (
 	"github.com/metisl2/metis/executor/scheduler"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/telemetry"
+	"github.com/metisl2/metis/txmanager"
 )
 
 type proofConfig struct {
@@ -71,18 +73,15 @@ func runProofService(ctx context.Context, c proofConfig, interval time.Duration,
 	}
 }
 
-func Run(ctx context.Context, out, diagnostics io.Writer, file string, interval, workTimeout time.Duration, once bool) error {
-	cfg, err := jsonfile.Read[struct {
-		Proof     *proofConfig
-		Execution *struct{ Config, Permission string }
-	}](file)
+func Run(ctx context.Context, out, diagnostics io.Writer, file, permission string, interval, workTimeout time.Duration, once bool) error {
+	cfg, err := loadService(file)
 	if err != nil {
 		return err
 	}
 	if interval <= 0 || workTimeout <= 0 || (cfg.Proof == nil && cfg.Execution == nil) {
 		return errors.New("select at least one service and positive polling and work durations")
 	}
-	if cfg.Execution != nil && (cfg.Execution.Config == "" || cfg.Execution.Permission == "") {
+	if cfg.Execution != nil && cfg.Execution.Config == "" {
 		return errors.New("missing execution configuration or spending permission")
 	}
 	var wg sync.WaitGroup
@@ -98,7 +97,7 @@ func Run(ctx context.Context, out, diagnostics io.Writer, file string, interval,
 	}
 	if cfg.Execution != nil {
 		wg.Go(func() {
-			executionErr = executionLoop(ctx, out, diagnostics, cfg.Execution.Config, cfg.Execution.Permission, interval, workTimeout, once)
+			executionErr = executionLoop(ctx, out, diagnostics, cfg.Execution.Config, permission, interval, workTimeout, once)
 		})
 	}
 	wg.Wait()
@@ -184,20 +183,49 @@ func proofCycle(ctx context.Context, c proofConfig, index *indexer.Index, ledger
 }
 
 func executionLoop(ctx context.Context, out, diagnostics io.Writer, config, permission string, interval, workTimeout time.Duration, once bool) error {
-	settings, err := jsonfile.Read[scheduler.Configuration](config)
+	settings, err := jsonfile.Strict[scheduler.Configuration](config)
 	if err != nil {
 		return err
 	}
-	if !once && interval > time.Duration(settings.MaxRetrySeconds)*time.Second {
-		return errors.New("MaxRetrySeconds must cover the execution scan interval")
+
+	w := worker{cfg: settings, permit: permission, out: out, diagnostics: diagnostics}
+	if err := w.open(ctx); err != nil {
+		return err
+	}
+	defer w.client.Close()
+	defer func() { _ = w.manager.Close() }()
+	path := settings.StatusFile
+	if path == "" {
+		path = settings.JournalRoot + ".status.json"
+	}
+	w.monitor, err = telemetry.StartWorker(settings.MetricsListen, path, "executor")
+	if err != nil {
+		return err
+	}
+	defer w.monitor.Close()
+	if settings.Recovery.PollInterval != "" {
+		interval = w.manager.Policy.PollInterval
+	}
+	if !once {
+		if interval > time.Duration(settings.MaxRetrySeconds)*time.Second {
+			return errors.New("MaxRetrySeconds must cover the execution scan interval")
+		}
+		w.manager.Policy.PollInterval = interval
+		w.monitor.WatchBalance(ctx, w.manager.Policy, func(ctx context.Context) (*big.Int, error) {
+			_, v, e := w.head(ctx)
+			if e != nil {
+				return nil, e
+			}
+			return w.client.BalanceAtHash(ctx, settings.Domain.Sender, v.Block.Hash())
+		})
 	}
 	var failures uint8
 	for ctx.Err() == nil {
 		jobCtx, cancel := context.WithTimeout(ctx, workTimeout)
-		err := RunTransactions(jobCtx, out, diagnostics, config, permission, nil, false, false)
+		err := w.cycle(jobCtx)
 		cancel()
 		if err != nil {
-			log.Printf("execution service: %v", err)
+			log.Printf("execution service: %s", txmanager.Reason(err))
 		}
 		if once {
 			return err
@@ -209,4 +237,21 @@ func executionLoop(ctx context.Context, out, diagnostics io.Writer, config, perm
 		}
 	}
 	return nil
+}
+
+type serviceConfig struct {
+	Proof     *proofConfig
+	Execution *struct{ Config string }
+}
+
+func loadService(file string) (serviceConfig, error) {
+	cfg, err := jsonfile.Read[serviceConfig](file)
+	if err != nil {
+		return cfg, err
+	}
+	if cfg.Execution == nil && cfg.Proof == nil {
+		cfg.Execution = &struct{ Config string }{file}
+		return cfg, nil
+	}
+	return jsonfile.Strict[serviceConfig](file)
 }

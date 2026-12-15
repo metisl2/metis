@@ -21,10 +21,10 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/executor/scheduler"
-	"github.com/metisl2/metis/executor/txmanager"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/abimethod"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/txmanager"
 )
 
 var checkedRouteSelector = abimethod.Selector("checkedRoute((bytes32,uint32,uint8,uint256,address,address))")
@@ -40,12 +40,14 @@ func incidentKey(msg scheduler.Message) []byte {
 	key = append(key, msg.Asset.AssetId[:]...)
 	return binary.BigEndian.AppendUint32(key, msg.Asset.MappingVersion)
 }
+
 func (w *worker) incidents() (*pebble.DB, error) {
 	if w.cfg.ReserveDirectory == "" {
 		return nil, errors.New("missing target reserve incident directory")
 	}
 	return pebble.Open(filepath.Join(w.cfg.ReserveDirectory, w.cfg.Domain.Genesis.Hex(), w.cfg.Dispatcher.Hex()), &pebble.Options{})
 }
+
 func (w *worker) nativeRelease(ctx context.Context, view txmanager.View, msg scheduler.Message) (bool, error) {
 	registry, reserve := genesis.AssetReserveAddresses()
 	// DecodeMessage already verified the canonical static AssetTransfer tuple.
@@ -167,6 +169,7 @@ func withIncidents(file string, action func(*worker, *pebble.DB) error) error {
 	defer func() { _ = db.Close() }()
 	return action(&w, db)
 }
+
 func (w *worker) recoverIncident(ctx context.Context, db *pebble.DB, encodedKey string) error {
 	key, err := hex.DecodeString(encodedKey)
 	if err != nil {
@@ -212,6 +215,7 @@ func (w *worker) recoverIncident(ctx context.Context, db *pebble.DB, encodedKey 
 	}
 	return db.Delete(key, pebble.Sync)
 }
+
 func (w *worker) recoveryHead(ctx context.Context) (txmanager.View, error) {
 	cfg := w.cfg
 	chain, err := w.client.ChainID(ctx)
@@ -239,6 +243,7 @@ func (w *worker) recoveryHead(ctx context.Context) (txmanager.View, error) {
 
 	return view, nil
 }
+
 func (w *worker) remainingPrincipal(ctx context.Context, view txmanager.View, messages []scheduler.Message) (*big.Int, error) {
 	required := new(big.Int)
 	for _, msg := range messages {
@@ -259,6 +264,7 @@ func (w *worker) remainingPrincipal(ctx context.Context, view txmanager.View, me
 	}
 	return required, nil
 }
+
 func (w *worker) releaseRequirements(ctx context.Context, view txmanager.View, messages []scheduler.Message) ([]scheduler.Message, *big.Int, error) {
 	var releases []scheduler.Message
 	required := new(big.Int)

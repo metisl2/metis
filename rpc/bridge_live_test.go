@@ -49,6 +49,7 @@ func TestBridgeLiveStep(t *testing.T) {
 	}
 	runBridgeLiveStep(t)
 }
+
 func runBridgeLiveStep(t *testing.T) {
 	work := os.Getenv("METIS_BRIDGE_RUN")
 	if work == "" {

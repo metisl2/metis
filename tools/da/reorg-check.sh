@@ -15,4 +15,4 @@ until listen=$(sed -n 's/^Listening on //p' "$work/anvil.log") && [[ -n "$listen
 jq -n --arg url "http://$listen" '{el0:$url,el1:$url}' > "$work/sources.json"
 node tools/da/deploy-local.mjs "$work"
 go test -c -o "$work/publish.test" ./internal/dapublisher
-node tools/da/reorg-check.mjs "$work" "$batch" "$api"
+node tools/da/reorg-check.mjs "$work" "$batch" "$api" "$(jq -ers '.[0].ID' "$1/tail.jsonl")"

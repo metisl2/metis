@@ -1,4 +1,4 @@
-package txmanager
+package txmanager_test
 
 import (
 	"bytes"
@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -21,10 +22,9 @@ import (
 	"github.com/ethereum/go-ethereum/node"
 	"github.com/ethereum/go-ethereum/params"
 
-	"github.com/metisl2/metis/internal/signing/keystore"
-
-	"github.com/metisl2/metis/executor/signer"
 	"github.com/metisl2/metis/internal/signing"
+	"github.com/metisl2/metis/internal/signing/keystore"
+	. "github.com/metisl2/metis/txmanager"
 )
 
 const takeoverMode = "METIS_TEST_LOCAL_TAKEOVER"
@@ -36,12 +36,12 @@ type fileSigner struct {
 
 func (s fileSigner) KeyID() string { return signing.KeystoreID(s.sender) }
 
-func (s fileSigner) SignTx(ctx context.Context, tx *types.Transaction, rules types.Signer) (*types.Transaction, error) {
+func (s fileSigner) SignTransaction(ctx context.Context, req SigningRequest) (*types.Transaction, error) {
 	key, err := signing.OpenKeystore(s.file, s.password, s.sender)
 	if err != nil {
 		return nil, err
 	}
-	return (signer.Transaction{Key: key}).SignTx(ctx, tx, rules)
+	return (signing.Transaction{Key: key}).SignTransaction(ctx, req)
 }
 
 type interruptedSigner struct {
@@ -49,8 +49,8 @@ type interruptedSigner struct {
 	hash common.Hash
 }
 
-func (s *interruptedSigner) SignTx(ctx context.Context, tx *types.Transaction, rules types.Signer) (*types.Transaction, error) {
-	signed, err := s.Backend.SignTx(ctx, tx, rules)
+func (s *interruptedSigner) SignTransaction(ctx context.Context, req SigningRequest) (*types.Transaction, error) {
+	signed, err := s.Backend.SignTransaction(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -59,7 +59,7 @@ func (s *interruptedSigner) SignTx(ctx context.Context, tx *types.Transaction, r
 }
 
 func takeoverPolicy(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) {
-	return nil, nil
+	return testApproval(), nil
 }
 
 func TestLocalKeystoreTakeover(t *testing.T) {
@@ -67,7 +67,7 @@ func TestLocalKeystoreTakeover(t *testing.T) {
 		runTakeoverCoordinator(t, mode)
 		return
 	}
-	for _, boundary := range []string{"broadcast", "signature"} {
+	for _, boundary := range []string{"reserved", "signature", "signed", "broadcast"} {
 		t.Run(boundary, func(t *testing.T) { localTakeover(t, boundary) })
 	}
 }
@@ -105,40 +105,43 @@ func localTakeover(t *testing.T, boundary string) {
 		t.Fatal(err)
 	}
 	domain := Domain{Genesis: genesis.Hash(), ChainID: id, Sender: sender, AllowReorg: true}
-	chain := &lostResponse{Chain: backend.Client().(Chain), lose: true}
-	lost := &interruptedSigner{Backend: oldKey}
-	var signing Backend = oldKey
-	if boundary == "signature" {
-		signing = lost
-	}
+	chain := &lostResponse{Chain: backend.Client().(Chain)}
 	dir := filepath.Join(root, "journal")
-	m, err := Open(dir, domain, chain, signing, takeoverPolicy)
+	backend.Commit()
+	if err := Initialize(ctx, dir, domain, backend.Client().(Chain), View{genesis}); err != nil {
+		t.Fatal(err)
+	}
+	m, err := Open(dir, domain, chain, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	to := common.HexToAddress("0x2000")
-	tx := types.NewTx(&types.DynamicFeeTx{ChainID: id, Gas: params.TxGas, GasFeeCap: big.NewInt(3 * params.GWei), GasTipCap: big.NewInt(params.GWei), To: &to, Value: big.NewInt(9)})
-	intent := Intent{Purpose: "execute", Authorization: common.Hash{1}, Profile: common.Hash{2}, Messages: []common.Hash{{3}}}
-	hash, err := m.Submit(ctx, View{genesis}, intent, tx, false)
-	if err == nil {
-		t.Fatal("lost response was not observed")
+	tx, _ := takeoverPayment(id)
+	expected, err := types.SignTx(tx, types.LatestSignerForChainID(id), fixture)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if boundary == "signature" {
-		hash = lost.hash
-	}
-	if hash == (common.Hash{}) {
-		t.Fatal("original signer did not produce a transaction")
-	}
-
+	hash := expected.Hash()
 	child := func(mode string) {
 		t.Helper()
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLocalKeystoreTakeover$")
 		cmd.Env = append(os.Environ(), takeoverMode+"="+mode, "METIS_TEST_TAKEOVER_DIR="+root, "METIS_TEST_TAKEOVER_IPC="+socket, "METIS_TEST_TAKEOVER_SENDER="+sender.Hex())
-		if output, err := cmd.CombinedOutput(); err != nil {
+		output, err := cmd.CombinedOutput()
+		if strings.HasPrefix(mode, "exit-") {
+			var status *exec.ExitError
+			if errors.As(err, &status) && status.ExitCode() == boundaryExit {
+				return
+			}
+			t.Fatalf("missed %s: %s: %v", mode, output, err)
+		}
+		if err != nil {
 			t.Fatalf("takeover %s: %s: %v", mode, output, err)
 		}
 	}
 	child("contend")
+	if err = m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	child("exit-" + boundary)
 	recovered, err := keystore.Load(oldKey.file, []byte("old"))
 	if err != nil {
 		t.Fatal(err)
@@ -152,14 +155,12 @@ func localTakeover(t *testing.T, boundary string) {
 	if err := os.Remove(oldKey.file); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = oldKey.SignTx(ctx, tx, types.LatestSignerForChainID(id)); !errors.Is(err, os.ErrNotExist) {
+	if _, err = oldKey.SignTransaction(ctx, SigningRequest{}); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("old process could still sign", err)
-	}
-	if err = m.Close(); err != nil {
-		t.Fatal(err)
 	}
 	child(boundary)
 	backend.Commit()
+	child("exit-included")
 	m, err = Open(dir, domain, chain, nil, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -176,6 +177,50 @@ func localTakeover(t *testing.T, boundary string) {
 	if err != nil || len(r.Versions) != 1 || r.Included == nil || r.Included.Hash != hash || r.Included.Status != types.ReceiptStatusSuccessful {
 		t.Fatal("takeover changed payment", r, err)
 	}
+	receipt, err := backend.Client().TransactionReceipt(ctx, hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fee := new(big.Int).Mul(receipt.EffectiveGasPrice, new(big.Int).SetUint64(receipt.GasUsed))
+	snap, err := m.Snapshot(0, nil)
+	if err != nil || snap.Counters.Inclusion != 1 || snap.Counters.CanonicalFeeWei.Cmp(fee) != 0 || snap.ReservedWei != "0" {
+		t.Fatal("inclusion was lost or charged twice", snap, err)
+	}
+}
+
+// Exit without Close so recovery must read the durable boundary from the WAL.
+const boundaryExit = 77
+
+type exitingWorker struct {
+	Chain
+	Backend
+	mode string
+}
+
+func (w exitingWorker) SignTransaction(ctx context.Context, req SigningRequest) (*types.Transaction, error) {
+	if w.mode == "exit-reserved" {
+		os.Exit(boundaryExit)
+	}
+	tx, err := w.Backend.SignTransaction(ctx, req)
+	if err == nil && w.mode == "exit-signature" {
+		os.Exit(boundaryExit)
+	}
+	return tx, err
+}
+
+func (w exitingWorker) SendTransaction(ctx context.Context, tx *types.Transaction) error {
+	err := w.Chain.SendTransaction(ctx, tx)
+	if err == nil && w.mode == "exit-broadcast" {
+		os.Exit(boundaryExit)
+	}
+	return err
+}
+
+func takeoverPayment(id *big.Int) (*types.Transaction, Intent) {
+	to := common.HexToAddress("0x2000")
+	tx := types.NewTx(&types.DynamicFeeTx{ChainID: id, Gas: params.TxGas, GasFeeCap: big.NewInt(3 * params.GWei), GasTipCap: big.NewInt(params.GWei), To: &to, Value: big.NewInt(9)})
+	intent := Intent{Purpose: "execute", Authorization: common.Hash{1}, Profile: common.Hash{2}, Messages: []common.Hash{{3}}}
+	return tx, intent
 }
 
 func runTakeoverCoordinator(t *testing.T, mode string) {
@@ -207,6 +252,32 @@ func runTakeoverCoordinator(t *testing.T, mode string) {
 		}
 		return
 	}
+	if strings.HasPrefix(mode, "exit-") {
+		w := exitingWorker{c, fileSigner{filepath.Join(root, "old.json"), filepath.Join(root, "old.password"), domain.Sender}, mode}
+		m, err := Open(dir, domain, &lostResponse{Chain: w}, w, takeoverPolicy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mode == "exit-included" {
+			head, err := c.HeaderByNumber(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if next, err := m.Reconcile(ctx, View{head}); err != nil || next != 1 {
+				t.Fatal(next, err)
+			}
+			os.Exit(boundaryExit)
+		}
+		m.BeforeBroadcast = func(context.Context, View, Intent, *types.Transaction) error {
+			if mode == "exit-signed" {
+				os.Exit(boundaryExit)
+			}
+			return nil
+		}
+		tx, intent := takeoverPayment(id)
+		_, err = m.Submit(ctx, View{genesis}, intent, tx, false)
+		t.Fatal("missed exit boundary", mode, err)
+	}
 	replacement := fileSigner{filepath.Join(root, "new.json"), filepath.Join(root, "new.password"), domain.Sender}
 	if _, err := signing.OpenKeystore(replacement.file, replacement.password, replacement.sender); err != nil {
 		t.Fatal(err)
@@ -222,7 +293,7 @@ func runTakeoverCoordinator(t *testing.T, mode string) {
 		t.Fatal("missing existing nonce", err)
 	}
 	v := before.Versions[0]
-	if v.SigningAttempts != 1 || (mode == "signature") != (len(v.Raw) == 0) {
+	if v.SigningAttempts != 1 || (mode == "signature" || mode == "reserved") != (len(v.Raw) == 0) {
 		t.Fatal("invalid signing boundary", v)
 	}
 	var unsigned types.Transaction
@@ -242,8 +313,8 @@ func runTakeoverCoordinator(t *testing.T, mode string) {
 		t.Fatal("changed intent or signing request", err)
 	}
 	result := after.Versions[0]
-	if mode == "broadcast" {
-		if signing.calls != 0 || !bytes.Equal(result.Raw, v.Raw) || result.Attempts != 2 {
+	if mode == "broadcast" || mode == "signed" {
+		if signing.calls != 0 || !bytes.Equal(result.Raw, v.Raw) || result.Attempts != v.Attempts+1 {
 			t.Fatal("existing signed transaction was not replayed")
 		}
 	} else if signing.calls != 1 || result.SigningAttempts != 2 || result.Attempts != 1 {
@@ -251,10 +322,12 @@ func runTakeoverCoordinator(t *testing.T, mode string) {
 	}
 	exposure := after.PendingExposure()
 	var unknown uint64
-	if mode == "signature" {
+	if mode == "signature" || mode == "reserved" {
 		unknown = 1
 	}
 	if exposure.UnknownSignatures != unknown {
 		t.Fatal("lost signing liability", exposure)
 	}
 }
+
+func (s fileSigner) Address() common.Address { return s.sender }

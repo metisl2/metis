@@ -19,12 +19,12 @@ import (
 	"github.com/metisl2/metis/executor/imt"
 	"github.com/metisl2/metis/executor/indexer"
 	"github.com/metisl2/metis/executor/scheduler"
-	"github.com/metisl2/metis/executor/txmanager"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/abimethod"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol/bridge"
 	metisrpc "github.com/metisl2/metis/rpc"
+	"github.com/metisl2/metis/txmanager"
 )
 
 var (
@@ -110,6 +110,12 @@ func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.
 	}
 	if frozen != nil {
 		return frozen
+	}
+	if w.recovery == txmanager.Wait {
+		if len(round.pending.Intent.Messages) > 1 {
+			_, err = round.restoreBatch()
+		}
+		return err
 	}
 	return round.schedule(ctx, jobs)
 }
@@ -275,8 +281,18 @@ func (round *scanRound) reconcileMessage(ctx context.Context, item *scheduler.Du
 	if err != nil && !errors.Is(err, pebble.ErrNotFound) {
 		return false, err
 	}
-	owned := err == nil && slices.Contains(r.Intent.Messages, commit.MessageID)
-	if !owned {
+	if err == nil && !slices.Contains(r.Intent.Messages, commit.MessageID) {
+		return false, errors.New("queue member differs from nonce journal")
+	}
+	if errors.Is(err, pebble.ErrNotFound) {
+		if *item.TransactionNonce != round.nonce {
+			return false, txmanager.ErrUnknownNonce
+		}
+		if frozen, e := m.Frozen(); e != nil {
+			return false, e
+		} else if frozen != nil {
+			return false, txmanager.ErrUnknownNonce
+		}
 		item.TransactionNonce = nil
 		return false, nil
 	}
@@ -382,6 +398,7 @@ func (round *scanRound) openSegment(ctx context.Context, job candidate, leaves [
 	}
 	return segmentOpening{root, proof, siblings}, nil
 }
+
 func (round *scanRound) calldata(ctx context.Context, job candidate, raws [][]byte, leaves []common.Hash) ([]byte, error) {
 	o, err := round.openSegment(ctx, job, leaves)
 	if err != nil {
@@ -400,33 +417,6 @@ func (round *scanRound) calldata(ctx context.Context, job candidate, raws [][]by
 	}
 	data := append(method.ID[:4:4], args...)
 	return data, nil
-}
-
-func (round *scanRound) transaction(p scheduler.Permission, data []byte, ids []common.Hash) (*types.Transaction, error) {
-	w, nonce, m, replace := round.worker, round.nonce, round.manager, round.replace
-	tx := types.NewTx(&types.DynamicFeeTx{ChainID: w.cfg.Domain.ChainID, Nonce: nonce, Gas: p.GasLimit, GasFeeCap: p.FeeCapWei, GasTipCap: p.TipCapWei, To: &w.cfg.Dispatcher, Data: data})
-	r, recordErr := m.Record(nonce)
-	if recordErr != nil && !errors.Is(recordErr, pebble.ErrNotFound) {
-		return nil, recordErr
-	}
-	if recordErr == nil {
-		if !slices.Equal(r.Intent.Messages, ids) {
-			return nil, txmanager.ErrBusy
-		}
-		// Resume the frozen request even if a newer proof is now available.
-		last := r.Versions[len(r.Versions)-1]
-		prev := new(types.Transaction)
-		if err := prev.UnmarshalBinary(last.Unsigned); err != nil {
-			return nil, err
-		}
-		if last.Purpose == txmanager.CancelPurpose {
-			return nil, txmanager.ErrBusy
-		}
-		if !replace {
-			tx = prev
-		}
-	}
-	return tx, nil
 }
 
 func (round *scanRound) process(ctx context.Context, job candidate) (bool, error) {
@@ -478,7 +468,7 @@ func (round *scanRound) process(ctx context.Context, job candidate) (bool, error
 	if err != nil {
 		return false, err
 	}
-	tx, err := round.transaction(p, data, []common.Hash{commit.MessageID})
+	tx, err := round.executionTx(ctx, round.manager, round.view, round.nonce, p, data, []common.Hash{commit.MessageID}, round.replace)
 	if errors.Is(err, txmanager.ErrBusy) {
 		return false, q.Update(domain, item, &retry, item.TransactionNonce, nil)
 	}
