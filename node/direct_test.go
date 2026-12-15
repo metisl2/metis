@@ -615,7 +615,7 @@ func (d emptyDirect) Reveal(_ context.Context, delivery consensus.DirectDelivery
 
 func TestDirectAbsenceRecovery(t *testing.T) {
 	img := testgenesis.Approved(t)
-	for _, mode := range []string{"intact", "recovery", "missing", "wrong selection", "short window", "missing after signing"} {
+	for _, mode := range []string{"intact", "recovery", "missing", "missing receipt", "wrong selection", "short window", "missing after signing"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			n := installed(t, t.TempDir(), img)
@@ -663,6 +663,8 @@ func TestDirectAbsenceRecovery(t *testing.T) {
 			switch mode {
 			case "missing", "missing after signing":
 				err = db.Delete(key)
+			case "missing receipt":
+				err = db.Delete(bytes.TrimPrefix(key, []byte("circuit/")))
 			case "wrong selection", "short window":
 				if mode == "wrong selection" {
 					facts.Selection[0] ^= 1
@@ -679,7 +681,28 @@ func TestDirectAbsenceRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			v = validatorSigner(t, dir, 1)
-			result, err := n.ProduceAuction(t.Context(), &clock.testClock, v, nil)
+			var offers []consensus.Offer
+			if mode == "missing receipt" {
+				duty, err := v.AuctionDuty(1, protocol.FirstAttempt)
+				if err != nil || duty.Selection == nil {
+					t.Fatal("missing original Selection", err)
+				}
+				selected := &duty.Selection.Record
+				notice, err := protocol.NewRecoveryNotice(selected.Open, selected.Selection, 1, clock.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if sig, err := v.SignNotice(t.Context(), &notice); !errors.Is(err, storage.ErrConflictingSigningIntent) || len(sig) != 0 {
+					t.Fatal("orphan judgment allowed Notice reservation", err)
+				}
+				offers = []consensus.Offer{{Index: 0, Direct: d}}
+			}
+			result, err := n.ProduceAuction(t.Context(), &clock.testClock, v, offers)
+			if mode == "missing receipt" {
+				if body, _, err := v.Intent(1, protocol.NoticeSigning, 1); err != nil || body != nil {
+					t.Error("reopened closed delivery round", err)
+				}
+			}
 			if mode == "intact" || mode == "recovery" {
 				if err != nil {
 					t.Fatal(err)
@@ -695,6 +718,106 @@ func TestDirectAbsenceRecovery(t *testing.T) {
 			}
 			if body, _, err := v.Intent(1, protocol.ResultSigning); err != nil || (body != nil) != signed {
 				t.Fatal("changed Result duty", err)
+			}
+		})
+	}
+}
+
+func TestSealedNoRevealMissingNoticeSignature(t *testing.T) {
+	img := testgenesis.Approved(t)
+	for _, stage := range []string{"intent", "signature", "malformed notice", "missing slot"} {
+		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
+			n := installed(t, t.TempDir(), img)
+			dir := t.TempDir()
+			v, s := validatorSigner(t, dir, 1), sequencerSigner(t, t.TempDir(), 2)
+			defer func() { _ = n.Close(); _ = s.Close(); _ = v.Close() }()
+			head := n.Head()
+			clock := testClock(head.Time)
+			outage := errors.New("service interrupted")
+			offer := consensus.Offer{Index: 0, Signer: s, Input: protocol.Input{BidGwei: 1}, Deliver: func(ctx context.Context, sel protocol.SignedSelection, recovery protocol.DeliveryRecovery) (consensus.Delivery, error) {
+				if recovery.Notice == nil {
+					clock = testClock(sel.Selection.RevealDeadline + 1)
+					return consensus.Delivery{}, outage
+				}
+				return consensus.Delivery{WindowClosed: true}, clock.WaitUntil(ctx, recovery.Notice.Notice.RevealDeadline)
+			}}
+			if _, err := n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{offer}); !errors.Is(err, outage) {
+				t.Fatal(err)
+			}
+			if stage == "intent" {
+				const stop = "Result reserved"
+				v.OnSigningStage = func(p protocol.SigningPurpose, step string) {
+					if p == protocol.ResultSigning && step == "intent" {
+						panic(stop)
+					}
+				}
+				func() {
+					defer func() {
+						if recover() != stop {
+							t.Fatal("did not interrupt Result reservation")
+						}
+					}()
+					_, _ = n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{offer})
+				}()
+			} else if _, err := n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{offer}); err != nil {
+				t.Fatal(err)
+			}
+			header, materials, err := v.Intent(1, protocol.ResultSigning)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sealed, err := rolesigner.DecodeResultMaterials(header, materials)
+			if err != nil || sealed.Record.Header.Kind != uint8(protocol.NoReveal) || sealed.Recovery.RecoveryRound != 1 {
+				t.Fatal("wrong sealed duty", err)
+			}
+			if err := v.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db, err := storage.OpenSignerJournal(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if auth, err := storage.ReadAuthorization(db, 1, 1); err != nil || auth != nil {
+				t.Fatal("unexpected authorization copy", err)
+			}
+			key := binary.BigEndian.AppendUint64([]byte{byte(protocol.NoticeSigning)}, 1)
+			key = binary.BigEndian.AppendUint64(key, 1)
+			if stage == "malformed notice" {
+				key = append(key, 0)
+				row, err := db.Get(key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Keep a well-framed intent whose Notice SSZ is incomplete.
+				binary.LittleEndian.PutUint64(row[32:], 1)
+				if err := db.Put(key, row); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := db.Delete(append(key, 1)); err != nil {
+					t.Fatal(err)
+				}
+				if stage == "missing slot" {
+					if err := db.Delete(append(key, 0)); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			v = validatorSigner(t, dir, 1)
+			v.OnSigningStage = func(p protocol.SigningPurpose, stage string) { t.Errorf("unexpected %s %s", p, stage) }
+			if sig, err := v.SignResult(t.Context(), &sealed.Record, 1); !errors.Is(err, storage.ErrConflictingSigningIntent) || len(sig) != 0 {
+				t.Fatal("signer reused a Result with missing or corrupt Notice", err)
+			}
+			result, err := n.ProduceAuction(t.Context(), &clock, v, nil)
+			if !errors.Is(err, storage.ErrConflictingSigningIntent) || !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || len(result) != 0 || n.Head() != head {
+				t.Fatal("unsafe sealed absence recovery", err)
+			}
+			if h, m, err := v.Intent(1, protocol.ResultSigning); err != nil || !bytes.Equal(h, header) || !bytes.Equal(m, materials) {
+				t.Fatal("changed sealed Result", err)
 			}
 		})
 	}

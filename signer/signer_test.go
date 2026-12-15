@@ -485,3 +485,46 @@ func TestBidIntakeFailedBatches(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+type noticeReadFault struct {
+	ethdb.KeyValueStore
+	err error
+}
+
+func (d noticeReadFault) Get(key []byte) ([]byte, error) {
+	if len(key) != 0 && key[0] == byte(protocol.NoticeSigning) && key[len(key)-1] == 1 {
+		return nil, d.err
+	}
+	return d.KeyValueStore.Get(key)
+}
+
+func TestSealedNoticeReadRetry(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	defer func() { _ = db.Close() }()
+	notice := &protocol.SignedRecoveryNotice{Notice: protocol.RecoveryNotice{RecoveryRound: 1}, OriginalHeightValidatorSignature: []byte{7}}
+	recovery := protocol.DeliveryRecovery{RecoveryRound: 1, Notice: notice}
+	slot := storage.NewSigningSlot(protocol.NoticeSigning, 1, 1)
+	body, err := protocol.MarshalSSZ(&notice.Notice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := slot.Reserve(db, common.Hash{}, common.Hash{}, body, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := slot.StoreSignature(db, notice.OriginalHeightValidatorSignature); err != nil {
+		t.Fatal(err)
+	}
+	outage := errors.New("interrupted Notice read")
+	s := &Signer{db: noticeReadFault{db, outage}}
+	if err := s.checkSealedNotice(1, recovery); !errors.Is(err, outage) || errors.Is(err, storage.ErrConflictingSigningIntent) {
+		t.Fatal("wrong read failure classification", err)
+	}
+	s.db = db
+	if err := s.checkSealedNotice(1, recovery); err != nil {
+		t.Fatal("failed to retry Notice", err)
+	}
+	notice.OriginalHeightValidatorSignature[0] ^= 1
+	if err := s.checkSealedNotice(1, recovery); !errors.Is(err, storage.ErrConflictingSigningIntent) {
+		t.Fatal("accepted changed Notice signature", err)
+	}
+}

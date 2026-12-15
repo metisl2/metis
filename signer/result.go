@@ -59,6 +59,9 @@ func (s *Signer) prepareResult(slot storage.SigningSlot, header []byte, r *proto
 			return nil, storage.ErrConflictingSigningIntent
 		}
 		if r.Header.Kind == uint8(protocol.NoReveal) {
+			if err := s.checkSealedNotice(r.Open.Height, sealed.Recovery); err != nil {
+				return nil, err
+			}
 			replay, err := r.ReplayInputs()
 			if err != nil {
 				return nil, err
@@ -250,6 +253,27 @@ func checkNoticeBinding(r *protocol.Record, n *protocol.RecoveryNotice) error {
 	return nil
 }
 
+var errIncompleteNotice = errors.New("recovery signing responsibility is incomplete")
+
+// An unsigned Notice can normally be resumed. A sealed Result already
+// depends on its exact completed signing duty, even with a cached authorization.
+func (s *Signer) checkSealedNotice(height uint64, recovery protocol.DeliveryRecovery) error {
+	if recovery.Notice == nil {
+		return nil
+	}
+	notice, err := s.completedNotice(height, recovery.RecoveryRound)
+	if errors.Is(err, errIncompleteNotice) {
+		return errors.Join(storage.ErrConflictingSigningIntent, err)
+	}
+	if err != nil {
+		return err
+	}
+	if notice.Notice != recovery.Notice.Notice || !bytes.Equal(notice.OriginalHeightValidatorSignature, recovery.Notice.OriginalHeightValidatorSignature) {
+		return storage.ErrConflictingSigningIntent
+	}
+	return nil
+}
+
 func (s *Signer) completedNotice(h, round uint64) (*protocol.SignedRecoveryNotice, error) {
 	slot := storage.NewSigningSlot(protocol.NoticeSigning, h, round)
 	raw, _, err := slot.ReadIntent(s.db)
@@ -261,11 +285,11 @@ func (s *Signer) completedNotice(h, round uint64) (*protocol.SignedRecoveryNotic
 		return nil, err
 	}
 	if raw == nil || sig == nil {
-		return nil, errors.New("recovery signing responsibility is incomplete")
+		return nil, errIncompleteNotice
 	}
 	n := &protocol.SignedRecoveryNotice{OriginalHeightValidatorSignature: *sig}
 	if err := protocol.UnmarshalSSZ(&n.Notice, raw); err != nil {
-		return nil, err
+		return nil, errors.Join(storage.ErrConflictingSigningIntent, err)
 	}
 	return n, nil
 }
@@ -284,7 +308,6 @@ func (s *Signer) checkRecoveryHistory(height, round uint64) error {
 		if obs.Round < round {
 			return errors.New("recovery intent conflicts with prior delivery judgment")
 		}
-		break
 	}
 	return nil
 }
@@ -323,7 +346,7 @@ func (s *Signer) checkDelivery(r *protocol.ReplayRecord, witnesses []protocol.Ke
 		if required != nil && obs.Round != required.RecoveryRound {
 			return decisionConflict{errors.New("unexpected delivery round")}
 		}
-		recovery, err := s.deliveryRecovery(r, obs.Round)
+		recovery, err := s.deliveryRecovery(r, obs.Round, required)
 		if err != nil {
 			return err
 		}
@@ -357,7 +380,7 @@ func (s *Signer) checkDelivery(r *protocol.ReplayRecord, witnesses []protocol.Ke
 	return nil
 }
 
-func (s *Signer) deliveryRecovery(r *protocol.ReplayRecord, round uint64) (protocol.DeliveryRecovery, error) {
+func (s *Signer) deliveryRecovery(r *protocol.ReplayRecord, round uint64, required *protocol.DeliveryRecovery) (protocol.DeliveryRecovery, error) {
 	if round == 0 {
 		return protocol.DeliveryRecovery{}, nil
 	}
@@ -370,6 +393,11 @@ func (s *Signer) deliveryRecovery(r *protocol.ReplayRecord, round uint64) (proto
 			return protocol.DeliveryRecovery{}, decisionConflict{errors.New("delivery judgment belongs to a different Selection")}
 		}
 		return auth.Recovery, nil
+	}
+	// Both fresh and sealed signing have already read the completed Notice
+	// under this lock. Import still needs to resolve the local duty.
+	if required != nil {
+		return *required, nil
 	}
 	notice, err := s.completedNotice(r.Open.Height, round)
 	if err != nil {

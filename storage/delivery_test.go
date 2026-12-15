@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"errors"
 	"testing"
 
@@ -206,5 +207,54 @@ func TestCircuitAbsenceEvidence(t *testing.T) {
 	}
 	if _, err := ReadCircuitJudgment(db, 1, 0); !errors.Is(err, ErrConflictingSigningIntent) {
 		t.Fatal("malformed Direct judgment", err)
+	}
+}
+
+func TestCircuitReceiptPair(t *testing.T) {
+	for _, missing := range []string{"receipt", "judgment"} {
+		t.Run(missing, func(t *testing.T) {
+			db := memorydb.New()
+			defer func() { _ = db.Close() }()
+			facts := protocol.CircuitJudgment{Auction: common.Hash{1}, Selection: common.Hash{2}}
+			if err := CloseCircuit(db, 1, &facts, 12); err != nil {
+				t.Fatal(err)
+			}
+			receipt := deliveryKey(1, 0)
+			judgment := append([]byte(circuitJudgmentPrefix), receipt...)
+			lost, retained := receipt, judgment
+			if missing == "judgment" {
+				lost, retained = judgment, receipt
+			}
+			original, err := db.Get(retained)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Delete(lost); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := ReceivedDelivery(db, 1, 0); !errors.Is(err, ErrConflictingSigningIntent) {
+				t.Fatal("accepted incomplete pair", err)
+			}
+			var scanErr error
+			for _, err := range DeliveryHistory(db, 1) {
+				scanErr = err
+				break
+			}
+			if !errors.Is(scanErr, ErrConflictingSigningIntent) {
+				t.Fatal("scan missed incomplete pair", scanErr)
+			}
+			if err := StoreReceivedDelivery(db, 1, 0, 12, []byte{1}); !errors.Is(err, ErrConflictingSigningIntent) {
+				t.Fatal("replaced judgment", err)
+			}
+			if err := CloseCircuit(db, 1, &facts, 12); !errors.Is(err, ErrConflictingSigningIntent) {
+				t.Fatal("recreated missing half", err)
+			}
+			if got, err := db.Get(retained); err != nil || !bytes.Equal(got, original) {
+				t.Fatal("lost surviving evidence", err)
+			}
+			if exists, err := db.Has(lost); err != nil || exists {
+				t.Fatal("recreated lost record", err)
+			}
+		})
 	}
 }

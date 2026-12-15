@@ -49,12 +49,34 @@ func PreparedDelivery(db ethdb.KeyValueReader, height uint64) (uint64, []byte, e
 
 // ReceivedDelivery returns nil input for a missing round and an empty slice for a closed empty round.
 func ReceivedDelivery(db ethdb.KeyValueReader, height, round uint64) (uint64, []byte, error) {
-	saved, err := readOptional(db, deliveryKey(height, round))
-	if err != nil || saved == nil {
-		return 0, nil, err
-	}
-	obs, err := decodeDelivery(saved)
+	obs, err := readDelivery(db, deliveryKey(height, round))
 	return obs.At, obs.Input, err
+}
+
+var errCircuitReceipt = errors.Join(ErrConflictingSigningIntent, errors.New("delivery receipt and circuit judgment disagree"))
+
+// CloseCircuit commits the pair atomically. A surviving half must never
+// authorize a replacement judgment, even if no receipt remains to replay.
+func readDelivery(db ethdb.KeyValueReader, key []byte) (DeliveryObservation, error) {
+	var obs DeliveryObservation
+	saved, err := readOptional(db, key)
+	if err != nil {
+		return obs, err
+	}
+	if saved != nil {
+		obs, err = decodeDelivery(saved)
+		if err != nil {
+			return DeliveryObservation{}, err
+		}
+	}
+	closed, err := db.Has(append([]byte(circuitJudgmentPrefix), key...))
+	if err != nil {
+		return DeliveryObservation{}, err
+	}
+	if closed != obs.Direct {
+		return DeliveryObservation{}, errCircuitReceipt
+	}
+	return obs, nil
 }
 
 // A prefix of a candidate must never decode as an absence judgment, even
@@ -90,18 +112,17 @@ func StoreReceivedDelivery(db ethdb.KeyValueStore, height, round, at uint64, inp
 	if len(input) == 0 {
 		kind = localAbsence
 	}
-	encoded := encodeDelivery(at, kind, input)
-	prior, err := readOptional(db, key)
+	prior, err := readDelivery(db, key)
 	if err != nil {
 		return err
 	}
-	if prior != nil {
-		if !bytes.Equal(prior, encoded) {
+	if prior.Input != nil {
+		if prior.Direct || prior.At != at || !bytes.Equal(prior.Input, input) {
 			return errors.New("delivery judgment already committed")
 		}
 		return db.SyncKeyValue()
 	}
-	return putSynced(db, key, encoded)
+	return putSynced(db, key, encodeDelivery(at, kind, input))
 }
 
 func encodeDelivery(at uint64, kind byte, input []byte) []byte {
@@ -125,6 +146,10 @@ func DeliveryHistory(db ethdb.Iteratee, height uint64) iter.Seq2[DeliveryObserva
 		prefix := deliveryPrefix(height)
 		it := db.NewIterator(prefix, nil)
 		defer it.Release()
+		// Both namespaces sort by round. Consume one judgment for each
+		// Direct absence, and reject any unpaired evidence at the end.
+		judgments := db.NewIterator(append([]byte(circuitJudgmentPrefix), prefix...), nil)
+		defer judgments.Release()
 		for it.Next() {
 			key := it.Key()
 			if len(key) != len(prefix)+8 {
@@ -137,11 +162,23 @@ func DeliveryHistory(db ethdb.Iteratee, height uint64) iter.Seq2[DeliveryObserva
 				yield(DeliveryObservation{}, err)
 				return
 			}
+			if obs.Direct && (!judgments.Next() || !bytes.Equal(judgments.Key()[len(circuitJudgmentPrefix):], key)) {
+				if err := judgments.Error(); err != nil {
+					yield(DeliveryObservation{}, err)
+				} else {
+					yield(DeliveryObservation{}, errCircuitReceipt)
+				}
+				return
+			}
 			if !yield(obs, nil) {
 				return
 			}
 		}
 		if err := it.Error(); err != nil {
+			yield(DeliveryObservation{}, err)
+		} else if judgments.Next() {
+			yield(DeliveryObservation{}, errCircuitReceipt)
+		} else if err := judgments.Error(); err != nil {
 			yield(DeliveryObservation{}, err)
 		}
 	}
@@ -178,12 +215,12 @@ func CloseCircuit(db ethdb.KeyValueStore, height uint64, facts *protocol.Circuit
 		return err
 	}
 	key := deliveryKey(height, facts.Recovery.RecoveryRound)
-	prior, err := readOptional(db, key)
+	prior, err := readDelivery(db, key)
 	if err != nil {
 		return err
 	}
-	if prior != nil {
-		if !bytes.Equal(prior, encodeDelivery(at, circuitAbsence, nil)) {
+	if prior.Input != nil {
+		if !prior.Direct || prior.At != at {
 			return errors.New("delivery judgment already committed")
 		}
 		return db.SyncKeyValue()

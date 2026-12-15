@@ -125,8 +125,17 @@ func (n *Node) RecoverResult(ctx context.Context, s *rolesigner.Signer) ([]byte,
 		if err != nil {
 			return nil, err
 		}
+		if body == nil {
+			sealed, _, err := s.Intent(latest.Open.Open.Height, protocol.ResultSigning)
+			if err != nil {
+				return nil, err
+			}
+			if sealed == nil {
+				return nil, errors.New("signer has not reconciled the verified recovery Notice")
+			}
+		}
 		if !bytes.Equal(body, want) {
-			return nil, errors.New("signer has not reconciled the verified recovery Notice")
+			return nil, errors.Join(storage.ErrConflictingSigningIntent, errors.New("stored intent differs from verified recovery Notice"))
 		}
 	}
 	return n.round().RecoverResult(ctx, s)
