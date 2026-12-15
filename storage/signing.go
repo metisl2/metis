@@ -16,6 +16,8 @@ var ErrInvalidStoredSignature = errors.New("invalid stored signature")
 
 var ErrConflictingSigningIntent = errors.New("conflicting durable signing intent")
 
+var errOrphanSignature = errors.Join(ErrConflictingSigningIntent, errors.New("signature without intent"))
+
 const (
 	intentSuffix    byte = 0
 	signatureSuffix byte = 1
@@ -150,15 +152,12 @@ func (s SigningSlot) readRawIntent(db ethdb.KeyValueReader) ([]byte, error) {
 	if err != nil || raw != nil {
 		return raw, err
 	}
-	switch protocol.SigningPurpose(s.key[0]) {
-	case protocol.OpenSigning, protocol.SelectionSigning, protocol.ResultSigning:
-		signed, err := s.HasSignature(db)
-		if err != nil {
-			return nil, err
-		}
-		if signed {
-			return nil, errors.Join(ErrConflictingSigningIntent, errors.New("signature without intent"))
-		}
+	signed, err := s.HasSignature(db)
+	if err != nil {
+		return nil, err
+	}
+	if signed {
+		return nil, errOrphanSignature
 	}
 	return nil, nil
 }
@@ -182,18 +181,35 @@ func (s SigningSlot) ReadIntentWithID(db ethdb.KeyValueReader) (request common.H
 
 // BidIntentQuotes includes reserved revisions even if signing was interrupted.
 func BidIntentQuotes(db ethdb.Iteratee, height, attempt uint64) iter.Seq2[uint64, error] {
+	return signingScopes(db, NewSigningSlot(protocol.BidSigning, height, attempt))
+}
+
+// Bid amounts and Notice rounds sort by big-endian scope, then intent
+// before signature. Never skip a signature whose matching intent was lost.
+func signingScopes(db ethdb.Iteratee, prefix SigningSlot) iter.Seq2[uint64, error] {
 	return func(yield func(uint64, error) bool) {
-		prefix := NewSigningSlot(protocol.BidSigning, height, attempt).key
-		it := db.NewIterator(prefix, nil)
+		it := db.NewIterator(prefix.key, nil)
 		defer it.Release()
+		var reserved uint64
+		var found bool
 		for it.Next() {
-			suffix := it.Key()[len(prefix):]
+			suffix := it.Key()[len(prefix.key):]
 			if len(suffix) != 9 {
-				yield(0, errors.New("invalid bid revision key"))
+				yield(0, errors.Join(ErrConflictingSigningIntent, errors.New("invalid scoped signing key")))
 				return
 			}
-			if suffix[8] == intentSuffix && !yield(binary.BigEndian.Uint64(suffix), nil) {
-				return
+			scope := binary.BigEndian.Uint64(suffix)
+			switch suffix[8] {
+			case intentSuffix:
+				reserved, found = scope, true
+				if !yield(scope, nil) {
+					return
+				}
+			case signatureSuffix:
+				if !found || reserved != scope {
+					yield(0, errOrphanSignature)
+					return
+				}
 			}
 		}
 		if err := it.Error(); err != nil {
@@ -385,18 +401,12 @@ func checkRetiredSlot(db ethdb.KeyValueStore, purpose protocol.SigningPurpose, s
 // LatestNoticeRound returns the highest reserved Notice, including one whose
 // signing response is still outstanding.
 func LatestNoticeRound(db ethdb.Iteratee, height uint64) (uint64, error) {
-	prefix := NewSigningSlot(protocol.NoticeSigning, height).key
-	it := db.NewIterator(prefix, nil)
-	defer it.Release()
 	var round uint64
-	for it.Next() {
-		suffix := it.Key()[len(prefix):]
-		if len(suffix) != 9 {
-			return 0, errors.New("invalid notice journal key")
+	for current, err := range signingScopes(db, NewSigningSlot(protocol.NoticeSigning, height)) {
+		if err != nil {
+			return 0, err
 		}
-		if suffix[8] == intentSuffix {
-			round = binary.BigEndian.Uint64(suffix)
-		}
+		round = current
 	}
-	return round, it.Error()
+	return round, nil
 }

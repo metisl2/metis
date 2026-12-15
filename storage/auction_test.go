@@ -76,16 +76,40 @@ func TestBidJournalLifecycle(t *testing.T) {
 }
 
 func TestOrphanSigningSlot(t *testing.T) {
-	for _, purpose := range []protocol.SigningPurpose{protocol.OpenSigning, protocol.SelectionSigning, protocol.ResultSigning} {
+	for _, purpose := range []protocol.SigningPurpose{protocol.OpenSigning, protocol.BidSigning, protocol.SelectionSigning, protocol.ResultSigning, protocol.NoticeSigning} {
 		t.Run(purpose.String(), func(t *testing.T) {
 			db := rawdb.NewMemoryDatabase()
 			defer func() { _ = db.Close() }()
 			slot := NewSigningSlot(purpose, 1)
-			if purpose == protocol.OpenSigning {
+			switch purpose {
+			case protocol.OpenSigning:
 				slot = NewSigningSlot(purpose, 1, protocol.FirstAttempt)
+			case protocol.BidSigning:
+				// An earlier valid quote must not cover a different amount.
+				prior := NewSigningSlot(purpose, 1, protocol.FirstAttempt, 9)
+				if _, err := prior.Reserve(db, common.Hash{}, common.Hash{2}, []byte{9}, nil, false); err != nil {
+					t.Fatal(err)
+				}
+				slot = NewSigningSlot(purpose, 1, protocol.FirstAttempt, 10)
+			case protocol.NoticeSigning:
+				slot = NewSigningSlot(purpose, 1, 1)
 			}
 			if err := slot.StoreSignature(db, protocol.NativeSignature{1}); err != nil {
 				t.Fatal(err)
+			}
+			if purpose == protocol.BidSigning {
+				var scanErr error
+				for _, err := range BidIntentQuotes(db, 1, protocol.FirstAttempt) {
+					scanErr = err
+				}
+				if !errors.Is(scanErr, ErrConflictingSigningIntent) {
+					t.Error("quote scan missed orphan Bid", scanErr)
+				}
+			}
+			if purpose == protocol.NoticeSigning {
+				if _, err := LatestNoticeRound(db, 1); !errors.Is(err, ErrConflictingSigningIntent) {
+					t.Error("round scan missed orphan Notice", err)
+				}
 			}
 			if _, _, err := slot.ReadIntent(db); !errors.Is(err, ErrConflictingSigningIntent) {
 				t.Fatal("missed orphan signature", err)

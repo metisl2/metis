@@ -19,6 +19,39 @@ type KeyRevealAuthStatement struct {
 	Outcome       KeyRevealOutcome
 }
 
+// CheckKeyRevealWitnessCount returns the obligations for a complete Record.
+// The caller still authenticates each witness against its obligation.
+func (r *ReplayRecord) CheckKeyRevealWitnessCount(count int) ([]KeyRevealAuthStatement, error) {
+	statements, err := r.KeyRevealAuthStatements()
+	if err != nil {
+		return nil, err
+	}
+	if len(statements) != count {
+		return nil, errors.New("signed record contains an incorrect key reveal witness count")
+	}
+	return statements, nil
+}
+
+// VerifyKeyRevealWitnesses authenticates a complete set of stored witnesses,
+// including the declared failure outcome for a penalized reveal.
+func (r *ReplayRecord) VerifyKeyRevealWitnesses(policy SignaturePolicy, network NetworkInstanceID, witnesses []KeyRevealSidecar) error {
+	pops, err := r.CheckKeyRevealWitnessCount(len(witnesses))
+	if err != nil {
+		return err
+	}
+	for i, pop := range pops {
+		ref := KeyRevealCommitment{Sequence: pop.Context.Entity, Algorithm: pop.Algorithm, KeyID: pop.Context.KeyID, PoPCommitment: pop.PoPCommitment}
+		outcome, err := policy.VerifyKeyRevealWitness(network, ref, pop.Context.Digest, &witnesses[i])
+		if err != nil {
+			return err
+		}
+		if outcome != pop.Outcome {
+			return errors.New("key reveal witness differs from committed outcome")
+		}
+	}
+	return nil
+}
+
 // KeyRevealAuthStatements derives the declared signature obligations. The State
 // relation must independently authenticate the request, candidate and first
 // fault against the parent. Only matching preimages can prove these outcomes.

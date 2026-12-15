@@ -208,24 +208,7 @@ func (n *History) verifyRecordRepresentation(prior *protocol.ReplayRecord, r *pr
 			return err
 		}
 	}
-	pops, err := b.KeyRevealAuthStatements()
-	if err != nil {
-		return err
-	}
-	if len(r.KeyRevealWitnesses) != len(pops) {
-		return errors.New("signed record contains an incorrect key reveal witness count")
-	}
-	for i, pop := range pops {
-		ref := protocol.KeyRevealCommitment{Sequence: pop.Context.Entity, Algorithm: pop.Algorithm, KeyID: pop.Context.KeyID, PoPCommitment: pop.PoPCommitment}
-		outcome, err := policy.VerifyKeyRevealWitness(network, ref, pop.Context.Digest, &r.KeyRevealWitnesses[i])
-		if err != nil {
-			return err
-		}
-		if outcome != pop.Outcome {
-			return errors.New("key reveal witness differs from committed outcome")
-		}
-	}
-	return nil
+	return b.VerifyKeyRevealWitnesses(policy, network, r.KeyRevealWitnesses)
 }
 
 func (n *Node) haltOnConflict(incoming []byte) error {

@@ -47,12 +47,8 @@ func (round Round) Verify(ctx context.Context, r *protocol.Record, domain protoc
 	if err != nil {
 		return VerifiedResult{}, err
 	}
-	pops, err := inputs.KeyRevealAuthStatements()
-	if err != nil {
+	if _, err := inputs.CheckKeyRevealWitnessCount(len(r.KeyRevealWitnesses)); err != nil {
 		return VerifiedResult{}, err
-	}
-	if len(pops) != len(r.KeyRevealWitnesses) {
-		return VerifiedResult{}, errors.New("signed record contains an incorrect key reveal witness count")
 	}
 	h, err := round.Finalize(r, native, c, body, r.Header.Time)
 	if err != nil {

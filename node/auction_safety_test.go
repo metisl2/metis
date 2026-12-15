@@ -1005,3 +1005,206 @@ func TestProductionSigningRecovery(t *testing.T) {
 		})
 	}
 }
+
+func TestResultWitnessRecovery(t *testing.T) {
+	img := testgenesis.Approved(t)
+	for _, tc := range []struct {
+		name string
+		kind protocol.CommitResult
+	}{
+		{"NORMAL missing", protocol.Normal},
+		{"NORMAL substituted proof", protocol.Normal},
+		{"NO_REVEAL extra", protocol.NoReveal},
+		{"INVALID_PAYLOAD extra", protocol.InvalidPayload},
+		{"INVALID_PAYLOAD missing fault witness", protocol.InvalidPayload},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newRequestNodes(t, img)
+			f.normal(f.creationTransactions(1, 1000)...)
+			reveals := f.creationReveals(1, 1)
+			invalidProof := tc.name == "INVALID_PAYLOAD missing fault witness"
+			if invalidProof {
+				// Commit the invalid PoP before signing the Bid. Its preimage
+				// is required to authenticate this specific fault.
+				reveals[0].Proof[0] ^= 1
+			}
+			refs, witnesses := revealInputs(t, f.n.profile.Instance, reveals)
+			offer := consensus.Offer{Index: 0, Signer: f.seq, Input: protocol.Input{BidGwei: 1}}
+			switch tc.kind {
+			case protocol.Normal:
+				offer.Input.KeyReveals = refs
+				offer.KeyRevealWitnesses = witnesses
+			case protocol.NoReveal:
+				offer.Deliver = func(ctx context.Context, sel protocol.SignedSelection, _ protocol.DeliveryRecovery) (consensus.Delivery, error) {
+					return consensus.Delivery{WindowClosed: true}, f.clock.WaitUntil(ctx, sel.Selection.RevealDeadline)
+				}
+			case protocol.InvalidPayload:
+				if invalidProof {
+					input, err := protocol.MarshalSSZ(&protocol.Input{BidGwei: 1, KeyReveals: refs})
+					if err != nil {
+						t.Fatal(err)
+					}
+					offer = f.committedCandidate(0, f.seq, input, common.Hash{}, witnesses...)
+				} else {
+					offer = f.committedCandidate(0, f.seq, []byte{0xff}, common.Hash{})
+				}
+			}
+			dir := t.TempDir()
+			v := validatorSigner(t, dir, 1)
+			head := f.n.Head()
+			raw, err := f.n.ProduceAuction(t.Context(), &f.clock, v, []consensus.Offer{offer})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := protocol.DecodeRecord(raw)
+			if err != nil || protocol.CommitResult(r.Header.Kind) != tc.kind {
+				t.Fatal("wrong Result", err)
+			}
+			if restored, err := f.n.ProduceAuction(t.Context(), &f.clock, v, nil); err != nil || !bytes.Equal(restored, raw) {
+				t.Fatal("valid recovery failed", err)
+			}
+			if err := v.Close(); err != nil {
+				t.Fatal(err)
+			}
+			domain := protocol.BlockIDDomain(f.n.profile.BlockDomain)
+			if _, err := f.n.round().Verify(t.Context(), r, domain); err != nil {
+				t.Fatal("valid Result failed verification", err)
+			}
+			if invalidProof && r.Body.Predicate != consensus.InvalidKeyReveal {
+				t.Fatal("expected KeyReveal penalty")
+			}
+			if tc.kind == protocol.Normal || invalidProof {
+				if len(r.KeyRevealWitnesses) != 1 {
+					t.Fatal("missing fixture witness")
+				}
+				if tc.name == "NORMAL substituted proof" {
+					r.KeyRevealWitnesses[0].Proof[0] ^= 1
+				} else {
+					r.KeyRevealWitnesses = nil
+				}
+			} else {
+				if len(r.KeyRevealWitnesses) != 0 {
+					t.Fatal("unexpected fixture witness")
+				}
+				r.KeyRevealWitnesses = witnesses
+			}
+			if _, err := f.n.round().Verify(t.Context(), r, domain); err == nil {
+				t.Fatal("verified inconsistent witnesses")
+			}
+			db, err := storage.OpenSignerJournal(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := binary.BigEndian.AppendUint64([]byte{byte(protocol.ResultSigning)}, r.Header.Height)
+			key = append(key, 0)
+			intent, err := db.Get(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, materials, err := storage.NewSigningSlot(protocol.ResultSigning, r.Header.Height).ReadIntent(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var saved rolesigner.ResultMaterials
+			if err := protocol.UnmarshalSSZ(&saved, materials); err != nil {
+				t.Fatal(err)
+			}
+			saved.Record.KeyRevealWitnesses = r.KeyRevealWitnesses
+			changed, err := protocol.MarshalSSZ(&saved)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(db.Put(key, append(intent[:len(intent)-len(materials)], changed...)), db.Close()); err != nil {
+				t.Fatal(err)
+			}
+			v = validatorSigner(t, dir, 1)
+			defer func() { _ = v.Close() }()
+			v.OnSigningStage = func(p protocol.SigningPurpose, stage string) { t.Errorf("unexpected %s %s", p, stage) }
+			r.Signature = nil
+			if sig, err := v.SignResult(t.Context(), r, saved.Recovery.RecoveryRound); !errors.Is(err, storage.ErrConflictingSigningIntent) || len(sig) != 0 {
+				t.Fatal("signer returned a signature for inconsistent witnesses", err)
+			}
+			recovered, err := f.n.ProduceAuction(t.Context(), &f.clock, v, nil)
+			if !errors.Is(err, storage.ErrConflictingSigningIntent) || !errors.Is(err, consensus.ErrSafetyHalt) || !f.n.Halted() || len(recovered) != 0 || f.n.Head() != head {
+				t.Fatal("bad witness recovery", err)
+			}
+		})
+	}
+}
+
+func TestOrphanNoticeSignatureRecovery(t *testing.T) {
+	n := installed(t, t.TempDir(), testgenesis.Approved(t))
+	dir := t.TempDir()
+	v := validatorSigner(t, dir, 1)
+	s := sequencerSigner(t, t.TempDir(), 2)
+	defer func() { _ = n.Close(); _ = s.Close() }()
+	head := n.Head()
+	clock := testClock(head.Time)
+	outage := errors.New("delivery interrupted")
+	offers := []consensus.Offer{{Index: 0, Signer: s, Input: protocol.Input{BidGwei: 10}, Deliver: func(context.Context, protocol.SignedSelection, protocol.DeliveryRecovery) (consensus.Delivery, error) {
+		return consensus.Delivery{}, outage
+	}}}
+	if _, err := n.ProduceAuction(t.Context(), &clock, v, offers); !errors.Is(err, outage) {
+		t.Fatal(err)
+	}
+	clock += 10
+	const stop = "Notice persisted"
+	v.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
+		if p == protocol.NoticeSigning && stage == "signature" {
+			panic(stop)
+		}
+	}
+	func() {
+		defer func() {
+			if recover() != stop {
+				t.Fatal("did not reach Notice signature")
+			}
+		}()
+		_, _ = n.ProduceAuction(t.Context(), &clock, v, offers)
+	}()
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	h := head.H + 1
+	slot := storage.NewSigningSlot(protocol.NoticeSigning, h, 1)
+	db, err := storage.OpenSignerJournal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := slot.ReadSignature(db)
+	if err != nil || sig == nil {
+		t.Fatal("missing original signature", err)
+	}
+	key := binary.BigEndian.AppendUint64([]byte{byte(protocol.NoticeSigning)}, h)
+	key = binary.BigEndian.AppendUint64(key, 1)
+	key = append(key, 0)
+	if err := errors.Join(db.Delete(key), db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	v = validatorSigner(t, dir, 1)
+	clock += 10
+	v.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
+		if p == protocol.NoticeSigning || stage == "signed" {
+			t.Errorf("unexpected %s %s", p, stage)
+		}
+	}
+	raw, err := n.ProduceAuction(t.Context(), &clock, v, offers)
+	if !errors.Is(err, storage.ErrConflictingSigningIntent) || !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || len(raw) != 0 || n.Head() != head {
+		t.Error("unsafe Notice recovery", err)
+	}
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = storage.OpenSignerJournal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if exists, err := db.Has(key); err != nil || exists {
+		t.Error("recreated Notice intent", err)
+	}
+	if got, err := slot.ReadSignature(db); err != nil || got == nil || !bytes.Equal(*got, *sig) {
+		t.Error("changed Notice signature", err)
+	}
+}

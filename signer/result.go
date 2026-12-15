@@ -25,6 +25,14 @@ func DecodeResultMaterials(header, raw []byte) (*ResultMaterials, error) {
 	if err := validateResultBody(&saved.Record); err != nil {
 		return nil, errors.Join(storage.ErrConflictingSigningIntent, err)
 	}
+	replay, err := saved.Record.ReplayInputs()
+	if err != nil {
+		return nil, errors.Join(storage.ErrConflictingSigningIntent, err)
+	}
+	policy := protocol.SignaturePolicyFor(replay.Open.ProtocolProfile)
+	if err := replay.VerifyKeyRevealWitnesses(policy, protocol.NetworkInstanceID(replay.Open.Instance), saved.Record.KeyRevealWitnesses); err != nil {
+		return nil, errors.Join(storage.ErrConflictingSigningIntent, err)
+	}
 	return &saved, nil
 }
 
@@ -73,12 +81,8 @@ func (s *Signer) prepareResult(slot storage.SigningSlot, header []byte, r *proto
 	if err != nil {
 		return nil, err
 	}
-	statements, err := replay.KeyRevealAuthStatements()
-	if err != nil {
+	if _, err := replay.CheckKeyRevealWitnessCount(len(r.KeyRevealWitnesses)); err != nil {
 		return nil, err
-	}
-	if len(statements) != len(r.KeyRevealWitnesses) {
-		return nil, errors.New("candidate witness count differs from result predicate")
 	}
 	if _, input, err := storage.ReceivedDelivery(s.db, height, recovery.RecoveryRound); err != nil {
 		return nil, err
