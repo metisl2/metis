@@ -39,7 +39,7 @@ The [Check workflow](../.github/workflows/check.yml) runs on pushes to `main`, t
 
 Solidity compiles and tests the contracts and uploads `contracts/out` as `contracts-out`. The Go, JavaScript, Replay, and Devnet jobs download the artifact from that run. They use `make --assume-old=contracts-build` to reuse it. Rust starts independently.
 
-Go checks `go.mod` and `go.sum` with `go mod tidy -diff` before building. The `make test-go` target requires Docker and starts Rustack for the KMS, STS, and S3 tests. It gives each Go test package 45 minutes because the full node suite reopens PathDB and waits for historical state indexing across multiple crash-recovery cases. The Genesis tests check the fixed system addresses across Go, Solidity, and the public profile. Rust and JavaScript use Cargo `--locked` and pnpm `--frozen-lockfile` in their Make targets. Solidity and Recovery require a committed `contracts/soldeer.lock` and check that Soldeer leaves it unchanged during installation.
+Go checks `go.mod` and `go.sum` with `go mod tidy -diff` before building. The `make test-go` target requires Docker and starts Rustack for the KMS, STS, and S3 tests. It gives each Go test package 45 minutes because the full node suite reopens PathDB and waits for historical state indexing across multiple crash-recovery cases. The Genesis tests check the fixed system addresses across Go, Solidity, and the public profile. Rust and JavaScript use Cargo `--locked` and pnpm `--frozen-lockfile` in their Make targets. Solidity, Recovery and Settlement require a committed `contracts/soldeer.lock` and check that Soldeer leaves it unchanged during installation.
 
 Reproduce the Solidity dependency installation from the checkout with:
 
@@ -67,11 +67,20 @@ Devnet runs `node-recovery.mjs` as part of `make integration-check`. It verifies
 
 The [Recovery Regression workflow](../.github/workflows/recovery.yml) runs daily at 20:17 UTC on the default branch and supports manual runs. It checks on-chain Sequencer key rotation and backup relay recovery, independent network instances sharing a ChainID, and Go signing, installation, history source, and RPC tests with the race detector. Reproduce it by running the Solidity dependency installation above, then `make bootstrap-rust bootstrap-js && make -k recovery-check`. The individual targets are `check-operator-rotation`, `check-network-isolation`, and `test-go-recovery-race`.
 
+The [Settlement Regression workflow](../.github/workflows/settlement.yml) runs daily at 21:43 UTC on the default branch. To run both scenarios manually, select **Actions → Settlement Regression → Run workflow**. Each scenario starts a separate minimal-preset Ethereum network. The jobs run independently, even if one fails. Pull requests do not start this workflow.
+
+After installing the locked dependencies above, start Docker with Compose v2 or later and install jq and ripgrep. Run these commands from the repository root. Each scenario must finish successfully and report the listed Rust tests as passed.
+
+| Scenario | Local command | Required Rust tests |
+| --- | --- | --- |
+| Bridge | `make contracts-build && bash tools/da/settlement-live.sh bridge` | `bridge_ranges` |
+| Snapshot | `make contracts-build && bash tools/da/settlement-live.sh snapshot` | `finalized_snapshot_interval`, `snapshot::finalized_snapshot_normal` |
+
 ## Dependency Updates
 
 [Dependabot](../.github/dependabot.yml) checks Go modules, the Cargo and pnpm workspaces, GitHub Actions, the root Dockerfile, and both Layer 1 Compose files for version updates weekly. Related packages share a pull request according to the package-name rules in the configuration. For example, OpenTelemetry modules update together, and AWS SDK modules and Smithy form their own group. Dependencies outside the configured groups receive individual pull requests.
 
-Review these pull requests with the corresponding [Check jobs](#github-actions). When changing a Layer 1 client image, also review the tags in the [Prysm preset](../tools/l1/prysm-preset.sh) and [reorg helper](../tools/da/reorg-range.sh) where applicable. Update Soldeer dependencies through `contracts/foundry.toml` and commit the resulting `contracts/soldeer.lock`.
+Review these pull requests with the corresponding [Check jobs](#github-actions). When changing a Layer 1 client image, also review the tags in the [Prysm images](../tools/l1/prysm-images.sh) and [reorg helper](../tools/da/reorg-range.sh) where applicable. Update Soldeer dependencies through `contracts/foundry.toml` and commit the resulting `contracts/soldeer.lock`.
 
 ## Docker Images
 

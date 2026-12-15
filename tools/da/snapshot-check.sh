@@ -39,7 +39,7 @@ prepare_standalone_node "$node" "$run/unsigned" "$work/source" full >/dev/null
 cmp "$run/snapshot.json" "$run/unsigned-snapshot.json"
 
 # Start through the public node command before reopening the stores for replay.
-"$node" run --datadir "$run/full" > "$run/full.log" 2>&1 &
+"$node" run --ipcdisable --datadir "$run/full" > "$run/full.log" 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
 for ((attempt=0;attempt<100;attempt++)); do
@@ -64,4 +64,4 @@ done
 cp "$result" "$run/accepted.json"
 go run ./cmd/metis-node genesis inspect records --network "$work/source" > "$run/genesis_state.json"
 METIS_MIXED_HISTORY="$run" cargo test --locked -p metis-protocol --test consensus finalized_snapshot_interval -- --ignored
-METIS_MIXED_HISTORY="$run" cargo test --locked -p metis-execution-stf finalized_snapshot_normal -- --ignored
+METIS_MIXED_HISTORY="$run" cargo test --locked -p metis-execution-stf --lib snapshot::finalized_snapshot_normal -- --ignored --exact

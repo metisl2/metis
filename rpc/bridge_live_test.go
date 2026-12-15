@@ -96,7 +96,9 @@ func runBridgeLiveStep(t *testing.T) {
 	}
 	parent := n.Head()
 	clock := bridgeClock(max(parent.Time+1, uint64(time.Now().Unix())))
-	sequencer := open(2, seq)
+	// The development manifest assigns fixture seed i+2 to sequencer i.
+	const sequencerIndex = 0
+	sequencer := open(sequencerIndex+2, seq)
 
 	pool, err := txpool.New(n.InstalledView, new(uint64(0)))
 	if err != nil {
@@ -133,7 +135,7 @@ func runBridgeLiveStep(t *testing.T) {
 			txs = append(txs, tx)
 		}
 	}
-	proposal := consensus.Offer{Index: 1, Signer: sequencer, Input: protocol.Input{BidGwei: 1, Transactions: txs}}
+	proposal := consensus.Offer{Index: sequencerIndex, Signer: sequencer, Input: protocol.Input{BidGwei: 1, Transactions: txs}}
 	if action == "audit" {
 		proposal.Deliver = func(ctx context.Context, selection protocol.SignedSelection, d protocol.DeliveryRecovery) (consensus.Delivery, error) {
 			deadline := selection.Selection.RevealDeadline

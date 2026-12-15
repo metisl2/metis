@@ -1,0 +1,86 @@
+name: Settlement Regression
+
+on:
+  schedule:
+    - cron: "43 21 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  settlement:
+    name: Settlement (${{ matrix.scenario }})
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [bridge, snapshot]
+    env:
+      L1_PRESET: minimal
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: stable
+          check-latest: true
+          cache-dependency-path: go.sum
+      - uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3
+        with:
+          cache: true
+          require-lockfile: true
+          save-cache: false
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1
+        with:
+          version: stable
+      - name: Ensure ripgrep is available
+        run: |
+          if ! command -v rg >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y ripgrep
+          fi
+      - name: Install locked Solidity dependencies
+        run: |
+          git cat-file -e HEAD:contracts/soldeer.lock
+          make bootstrap-contracts
+          git diff --exit-code HEAD -- contracts/soldeer.lock
+      - run: rustup update stable --no-self-update
+      - name: Restore Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: metis-rust-v1
+          cache-targets: "true"
+          cache-bin: "false"
+          cache-workspace-crates: "false"
+          cache-on-failure: "false"
+          save-if: "false"
+      - run: cargo fetch --locked
+      - run: make contracts-build
+      # Genesis starts the fork clock. Keep cold downloads and compilation outside it.
+      - name: Prepare settlement binaries and L1 images
+        run: |
+          go build ./cmd/metis-node ./cmd/metis-da ./cmd/metis-executor ./tools/devnet/command ./tools/devnet/l1-history
+          go test -c -o "$RUNNER_TEMP/" ./node ./rpc
+          preset=$L1_PRESET
+          source tools/l1/prysm-images.sh
+          docker compose -f tools/l1/compose.yaml --profile da pull
+      - name: Run live settlement and verify Rust replay
+        shell: bash
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+        run: |
+          log="$RUNNER_TEMP/settlement.log"
+          bash tools/da/settlement-live.sh "$SCENARIO" | tee "$log"
+          # Cargo succeeds even when a test filter matches nothing.
+          case "$SCENARIO" in
+            bridge)
+              rg -Fxq 'test bridge_ranges ... ok' "$log"
+              ;;
+            snapshot)
+              rg -Fxq 'test finalized_snapshot_interval ... ok' "$log"
+              rg -Fxq 'test snapshot::finalized_snapshot_normal ... ok' "$log"
+              ;;
+          esac
