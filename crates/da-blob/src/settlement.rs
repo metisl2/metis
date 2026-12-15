@@ -1,4 +1,5 @@
 //! Development ABI consumed by the range verifier and by the independent Accepted record verifier.
+use alloy_eips::eip4844::{BYTES_PER_COMMITMENT, BYTES_PER_PROOF};
 use alloy_primitives::{B256, keccak256};
 use alloy_sol_types::{SolValue, sol};
 
@@ -60,12 +61,21 @@ pub fn opening_digest(positions: &[OpeningPosition]) -> B256 {
     keccak256((keccak256(b"METIS_OPENINGS_V1"), positions).abi_encode_params())
 }
 
+const COMMITMENT_OFFSET: usize = 2 * B256::len_bytes();
+const PROOF_OFFSET: usize = COMMITMENT_OFFSET + BYTES_PER_COMMITMENT;
+const OPENING_BYTES: usize = PROOF_OFFSET + BYTES_PER_PROOF;
+
 /// Canonical L1 calldata record for an EIP-4844 point opening.
-pub fn pack_opening(z: B256, y: B256, commitment: &[u8; 48], proof: &[u8; 48]) -> [u8; 160] {
-    let mut opening = [0; 160];
-    opening[..32].copy_from_slice(z.as_slice());
-    opening[32..64].copy_from_slice(y.as_slice());
-    opening[64..112].copy_from_slice(commitment);
-    opening[112..].copy_from_slice(proof);
+pub fn pack_opening(
+    z: B256,
+    y: B256,
+    commitment: &[u8; BYTES_PER_COMMITMENT],
+    proof: &[u8; BYTES_PER_PROOF],
+) -> [u8; OPENING_BYTES] {
+    let mut opening = [0; OPENING_BYTES];
+    opening[..B256::len_bytes()].copy_from_slice(z.as_slice());
+    opening[B256::len_bytes()..COMMITMENT_OFFSET].copy_from_slice(y.as_slice());
+    opening[COMMITMENT_OFFSET..PROOF_OFFSET].copy_from_slice(commitment);
+    opening[PROOF_OFFSET..].copy_from_slice(proof);
     opening
 }

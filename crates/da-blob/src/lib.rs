@@ -1,12 +1,13 @@
 //! Ethereum evaluation-form blob binding for the development DA profile.
+pub use alloy_eips::eip4844::BYTES_PER_BLOB as BLOB_BYTES;
+use alloy_eips::eip4844::{FIELD_ELEMENT_BYTES_USIZE as ELEMENT_BYTES, FIELD_ELEMENTS_PER_BLOB};
 use alloy_primitives::{Keccak256, keccak256};
 use anyhow::{Result, ensure};
 use ark_bls12_381::Fr;
 use ark_ff::{AdditiveGroup, BigInteger, FftField, Field, PrimeField, batch_inversion};
 
-const ELEMENTS: usize = 4096;
-const ELEMENT_BYTES: usize = 32;
-pub const BLOB_BYTES: usize = ELEMENTS * ELEMENT_BYTES;
+const ELEMENTS: usize = FIELD_ELEMENTS_PER_BLOB as usize;
+// Metis reserves the first byte of each field element for canonical packing.
 pub const CAPACITY: usize = ELEMENTS * (ELEMENT_BYTES - 1);
 
 pub struct Position {

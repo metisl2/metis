@@ -42,7 +42,7 @@ fn finalized_snapshot_normal() -> anyhow::Result<()> {
         metis_protocol::Hash(parent.consensus_root),
         &witness,
     )?;
-    let da_price = native.price(&source).try_into()?;
+    let da_price = native.price(&source);
     let penalty_gwei = native.penalty_gwei();
     let effects = native.apply(
         &record.replay_inputs(),

@@ -4,23 +4,23 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-metis-da-fees = { path = "../da-fees" }
-alloy-consensus = { version = "2", features = ["k256"] }
-alloy-eips = { version = "2", features = ["serde"] }
-alloy-primitives = { version = "1", features = ["serde", "rlp"] }
-alloy-rlp = "0.3"
-alloy-sol-types = "1"
-alloy-trie = "0.9"
-anyhow = "1"
-eth_trie = "0.6.1"
-evm2 = { version = "1.0.0", default-features = false, features = ["std", "portable"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+metis-da-fees.workspace = true
+alloy-consensus = { workspace = true, features = ["k256"] }
+alloy-eips = { workspace = true, features = ["serde"] }
+alloy-primitives = { workspace = true, features = ["serde", "rlp"] }
+alloy-rlp.workspace = true
+alloy-sol-types.workspace = true
+alloy-trie = { workspace = true, features = ["std", "ethereum"] }
+anyhow.workspace = true
+eth_trie.workspace = true
+evm2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
-metis-protocol = { path = "../protocol" }
-ethereum_ssz = "0.10.4"
+metis-protocol.workspace = true
+ethereum_ssz.workspace = true
 
 [dev-dependencies]
-flate2 = "1"
-tar = { version = "0.4", default-features = false }
-metis-da-blob = { path = "../da-blob" }
+flate2.workspace = true
+tar.workspace = true
+metis-da-blob.workspace = true

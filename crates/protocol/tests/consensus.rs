@@ -6,7 +6,7 @@ mod funds;
 
 #[path = "support/hash.rs"]
 mod hash;
-use alloy_primitives::hex;
+use alloy_primitives::{U256, hex};
 use alloy_rlp::{Encodable, Header, PayloadView, decode_exact, encode_list};
 use hash::tagged;
 
@@ -362,7 +362,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
     let mut execution_hash: Root = bytes(&genesis["ExecutionBlockHash"]).try_into().unwrap();
     let mut execution_root: Root = bytes(&genesis["ExecutionStateRoot"]).try_into().unwrap();
     let mut e = 0;
-    let mut vault = num_bigint::BigUint::default();
+    let mut vault = U256::ZERO;
     let expected_transfer =
         hex::decode("85f35eb30b6251c0434f75cb7b124facbf0fa93c22c348e123c3de193448a0dc").unwrap();
     let mut saw_transfer = false;
@@ -593,18 +593,15 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
                                 assert_eq!(metis_protocol::fees::meter(raw).unwrap(), 128);
                                 saw_transfer = true;
                             }
-                            vault += num_bigint::BigUint::from(
-                                metis_protocol::fees::meter(raw).unwrap(),
-                            ) * &da_price;
+                            let fee = U256::from(metis_protocol::fees::meter(raw).unwrap())
+                                * U256::from(da_price);
+                            vault = vault.checked_add(fee).unwrap();
                             if case == NetworkCase::Funds {
                                 vault_authority.apply(&profile, raw, &receipts[index], &mut vault);
                             }
                             let change = rlp_list(balances[index]);
                             assert_eq!(decode_exact::<u64>(change[0]).unwrap(), index as u64 + 1);
-                            assert_eq!(
-                                num_bigint::BigUint::from_bytes_be(rlp_bytes(change[1])),
-                                vault
-                            );
+                            assert_eq!(U256::from_be_slice(rlp_bytes(change[1])), vault);
                         }
                     }
                     if !snapshot && (!live || h == 1) {

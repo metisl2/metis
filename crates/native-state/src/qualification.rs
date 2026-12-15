@@ -6,7 +6,7 @@ use crate::{
     state_path,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use tree_hash::{merkle_root, mix_in_length};
 
 type Root = [u8; 32];
 type Result<T> = std::result::Result<T, &'static str>;
@@ -69,22 +69,8 @@ fn chunk(n: u64) -> Root {
     r[..8].copy_from_slice(&n.to_le_bytes());
     r
 }
-fn pair(a: &Root, b: &Root) -> Root {
-    Sha256::new()
-        .chain_update(a)
-        .chain_update(b)
-        .finalize()
-        .into()
-}
-fn merkle<const N: usize>(mut leaves: [Root; N]) -> Root {
-    let mut width = N;
-    while width > 1 {
-        width /= 2;
-        for i in 0..width {
-            leaves[i] = pair(&leaves[2 * i], &leaves[2 * i + 1]);
-        }
-    }
-    leaves[0]
+fn merkle<const N: usize>(leaves: [Root; N]) -> Root {
+    merkle_root(leaves.as_flattened(), N).0
 }
 
 /// SSZ List[uint64, 64]. A present empty list has its own root.
@@ -102,7 +88,8 @@ pub fn registered_root(registered: &[u64], last: u64) -> Result<Root> {
     {
         slot.copy_from_slice(&index.to_le_bytes());
     }
-    Ok(pair(&merkle(chunks), &chunk(registered.len() as u64)))
+    let root = merkle_root(chunks.as_flattened(), chunks.len());
+    Ok(mix_in_length(&root, registered.len()).0)
 }
 impl Member {
     fn identity(&self) -> Root {

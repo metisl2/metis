@@ -1,7 +1,7 @@
 //! Development-profile meter for transactions authenticated by an execution header.
 use alloy_consensus::{Transaction, TxEnvelope};
 use alloy_eips::eip2718::Decodable2718;
-use alloy_primitives::{Address, B256, U256};
+use alloy_primitives::{Address, B256, U256, U512};
 use anyhow::Result;
 
 pub fn meter(raw: &[u8]) -> Result<u64> {
@@ -34,16 +34,21 @@ pub fn meter_envelope(tx: &TxEnvelope) -> Result<u64> {
 }
 
 pub fn price(
-    execution: &num_bigint::BigUint,
-    blob: &num_bigint::BigUint,
+    execution: U256,
+    blob: U256,
     weights: [u64; 2],
     rate: u64,
     minimum: u64,
     maximum: u64,
-) -> num_bigint::BigUint {
-    let weighted = (execution * weights[1] + blob * weights[0]) * rate;
-    let scale = 1_000_000_000_000u64;
-    ((weighted + scale - 1u64) / scale).clamp(minimum.into(), maximum.into())
+) -> u64 {
+    const SCALE: u64 = 1_000_000;
+    // Two 256 × 64 products, their sum and another 64-bit factor fit in 385 bits.
+    let cost = (U512::from(execution) * U512::from(weights[1])
+        + U512::from(blob) * U512::from(weights[0]))
+        * U512::from(rate);
+    cost.div_ceil(U512::from(SCALE * SCALE))
+        .clamp(U512::from(minimum), U512::from(maximum))
+        .to()
 }
 
 #[cfg(test)]
@@ -79,15 +84,27 @@ mod tests {
             let amount = |key: &str| c[key].as_str().unwrap().parse().unwrap();
             assert_eq!(
                 price(
-                    &amount("execution"),
-                    &amount("blob"),
+                    amount("execution"),
+                    amount("blob"),
                     serde_json::from_value(c["weights"].clone()).unwrap(),
                     number("rate"),
                     number("min"),
                     number("max")
                 ),
-                number("price").into()
+                number("price")
             );
+        }
+    }
+
+    #[test]
+    fn wide_price_rounds_once_before_clamping() {
+        for (execution, blob, weights, rate, expected) in [
+            (U256::MAX, U256::MAX, [u64::MAX; 2], u64::MAX, u64::MAX),
+            (U256::MAX, U256::ONE, [1, 0], 1, 1),
+            (U256::from(999_999_999_999u64), U256::ONE, [1, 1], 1, 1),
+            (U256::from(1_000_000_000_000u64), U256::ONE, [1, 1], 1, 2),
+        ] {
+            assert_eq!(price(execution, blob, weights, rate, 0, u64::MAX), expected);
         }
     }
 

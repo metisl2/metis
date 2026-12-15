@@ -514,7 +514,7 @@ impl RangeReplay {
         history: Option<&serde_json::Value>,
     ) -> Result<(Option<super::normal::Public>, Vec<[u8; 32]>)> {
         let replay = ReplayWitness::open(&self.head, self.instance, witness)?;
-        let da_price = replay.native.price(&self.published).try_into()?;
+        let da_price = replay.native.price(&self.published);
         let parent = self.published.value_root(&self.authority, self.version)?;
         let new = history
             .map(|h| metis_protocol::l1::successor(&self.authority, &self.published, h))

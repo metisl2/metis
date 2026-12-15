@@ -1,7 +1,8 @@
-use super::{Header, bytes, decode_exact, keccak256, rlp_bytes, rlp_list};
+use super::{bytes, decode_exact, keccak256, rlp_bytes, rlp_list};
+use alloy_consensus::{Transaction, TxEnvelope, transaction::SignerRecoverable};
+use alloy_eips::eip2718::Decodable2718;
+use alloy_primitives::U256;
 use alloy_sol_types::{SolCall, SolValue, sol};
-use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
-use num_bigint::BigUint;
 use serde_json::Value;
 
 sol! {
@@ -32,45 +33,25 @@ impl Authority {
 
     // Authenticate the caller from the type-2 envelope and apply the expected
     // role and receipt status at this index. The caller authenticates the receipt root.
-    pub fn apply(&mut self, profile: &Value, raw: &[u8], receipt: &[u8], vault: &mut BigUint) {
+    pub fn apply(&mut self, profile: &Value, raw: &[u8], receipt: &[u8], vault: &mut U256) {
         let addresses = &profile["SystemAddresses"];
-        let tx = rlp_list(&raw[1..]);
-        let to = rlp_bytes(tx[5]);
+        let tx = TxEnvelope::decode_2718_exact(raw).unwrap();
+        let Some(recipient) = tx.to() else { return };
+        let to = recipient.as_slice();
         let vault_address = bytes(&addresses["L2OperationsVault"]);
         let ledger = bytes(&addresses["L2FeeLedger"]);
         if to != vault_address && to != ledger {
             return;
         }
-        assert_eq!(raw[0], 2);
-        assert_eq!(receipt[0], 2);
-        let unsigned = &tx[..9];
-        let mut signed = vec![raw[0]];
-        Header {
-            list: true,
-            payload_length: unsigned.iter().map(|field| field.len()).sum(),
-        }
-        .encode(&mut signed);
-        for field in unsigned {
-            signed.extend_from_slice(field);
-        }
-        let digest = keccak256(&signed);
-        let scalar =
-            |i| alloy_primitives::U256::from_be_slice(rlp_bytes(tx[i])).to_be_bytes::<32>();
-        let sig = Signature::from_scalars(scalar(10), scalar(11)).unwrap();
-        let key = VerifyingKey::recover_from_prehash(
-            &digest.0,
-            &sig,
-            RecoveryId::try_from(decode_exact::<u8>(tx[9]).unwrap()).unwrap(),
-        )
-        .unwrap();
-        let signer = keccak256(&key.to_sec1_point(false).as_bytes()[1..]);
-        let sender = &signer.0[12..];
-        let call = rlp_bytes(tx[7]);
+        assert!(tx.is_eip1559());
+        assert_eq!(receipt[0], alloy_eips::eip2718::EIP1559_TX_TYPE_ID);
+        let sender = tx.recover_signer().unwrap();
+        let call = tx.input().as_ref();
         let receipt = rlp_list(&receipt[1..]);
         let status = decode_exact::<u8>(receipt[0]).unwrap();
         if to == vault_address && call.is_empty() {
             assert_eq!(status, 1);
-            *vault += BigUint::from_bytes_be(rlp_bytes(tx[6]));
+            *vault = vault.checked_add(tx.value()).unwrap();
             return;
         }
         let old = self.old.into();
@@ -80,7 +61,7 @@ impl Authority {
             .to_be_bytes::<20>()
             .into();
         let amount = if self.role_call == 5 {
-            alloy_primitives::U256::from_be_slice(&vault.to_bytes_be())
+            *vault
         } else {
             alloy_primitives::U256::from(100)
         };
@@ -112,7 +93,7 @@ impl Authority {
             _ => panic!("unexpected additional funds scenario call"),
         };
         assert_eq!(to, contract);
-        assert_eq!(sender, caller.as_slice());
+        assert_eq!(sender, caller);
         assert_eq!(call, calldata);
         assert_eq!(status, expected_status);
         self.role_call += 1;
@@ -150,7 +131,7 @@ impl Authority {
         assert_eq!(rlp_bytes(topics[1]), caller.abi_encode());
         assert_eq!(rlp_bytes(topics[2]), &call[4..36]);
         assert_eq!(rlp_bytes(event[2]), &call[36..]);
-        *vault -= BigUint::from_bytes_be(&amount.to_be_bytes::<32>());
+        *vault = vault.checked_sub(amount).unwrap();
     }
     pub fn check_final(&self) {
         assert_eq!(self.role_call, 12, "missing signed funds scenario calls");

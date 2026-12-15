@@ -1,13 +1,13 @@
 //! Fulu and Gloas source verification for the development profile. JSON inputs use
 //! Beacon API light-client objects and execution RPC header fields.
 use crate::keccak256;
-use alloy_primitives::{Bytes, hex};
+use alloy_consensus::Header;
+use alloy_primitives::{Bytes, U256, U512, hex};
 use anyhow::{Context, Result, ensure};
 use blst::{
     BLST_ERROR,
     min_pk::{PublicKey, Signature},
 };
-use num_bigint::BigUint;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{cmp::Ordering, fmt};
@@ -162,13 +162,6 @@ fn attest(update: &Value, keys: &Value, domain: Root, size: usize) -> Result<()>
     );
     Ok(())
 }
-fn u256le(n: &BigUint) -> Result<Root> {
-    let mut out = [0; 32];
-    let b = n.to_bytes_le();
-    ensure!(b.len() <= 32, "uint256 overflow");
-    out[..b.len()].copy_from_slice(&b);
-    Ok(out)
-}
 fn executed_hash(header: &Value, wire: &str, historical: &str) -> Result<Root> {
     if wire == GLOAS {
         let hash = fixed(&header["execution_block_hash"])?;
@@ -197,6 +190,11 @@ fn executed_hash(header: &Value, wire: &str, historical: &str) -> Result<Root> {
     let p = &header["execution"];
     let extra = bytes(&p["extra_data"])?;
     ensure!(extra.len() <= 32, "extra_data");
+    let fee = text(&p["base_fee_per_gas"])?;
+    ensure!(
+        !fee.is_empty() && fee.bytes().all(|b| b.is_ascii_digit()),
+        "invalid decimal base fee"
+    );
     let roots = [
         fixed(&p["parent_hash"])?,
         chunks(&fixed::<20>(&p["fee_recipient"])?),
@@ -209,7 +207,7 @@ fn executed_hash(header: &Value, wire: &str, historical: &str) -> Result<Root> {
         word(num(&p["gas_used"])?),
         word(num(&p["timestamp"])?),
         pair(chunks(&extra), word(extra.len() as u64)),
-        u256le(&text(&p["base_fee_per_gas"])?.parse()?)?,
+        U256::from_str_radix(fee, 10)?.to_le_bytes(),
         fixed(&p["block_hash"])?,
         fixed(&p["transactions_root"])?,
         fixed(&p["withdrawals_root"])?,
@@ -224,68 +222,90 @@ fn executed_hash(header: &Value, wire: &str, historical: &str) -> Result<Root> {
     )?;
     fixed(&p["block_hash"])
 }
-fn quantity(v: &Value) -> Result<BigUint> {
-    BigUint::parse_bytes(
-        text(v)?
-            .strip_prefix("0x")
-            .context("quantity prefix")?
-            .as_bytes(),
-        16,
-    )
-    .context("bad quantity")
+fn quantity(v: &Value) -> Result<U256> {
+    let digits = text(v)?.strip_prefix("0x").context("quantity prefix")?;
+    ensure!(
+        !digits.is_empty()
+            && (digits.len() == 1 || !digits.starts_with('0'))
+            && digits.bytes().all(|b| b.is_ascii_hexdigit()),
+        "bad quantity"
+    );
+    Ok(U256::from_str_radix(digits, 16)?)
 }
-fn execution(h: &Value) -> Result<Root> {
-    let fields = [
-        ("parentHash", 32),
-        ("sha3Uncles", 32),
-        ("miner", 20),
-        ("stateRoot", 32),
-        ("transactionsRoot", 32),
-        ("receiptsRoot", 32),
-        ("logsBloom", 256),
-        ("difficulty", 0),
-        ("number", 0),
-        ("gasLimit", 0),
-        ("gasUsed", 0),
-        ("timestamp", 0),
-        ("extraData", -1isize),
-        ("mixHash", 32),
-        ("nonce", 8),
-        ("baseFeePerGas", 0),
-        ("withdrawalsRoot", 32),
-        ("blobGasUsed", 0),
-        ("excessBlobGas", 0),
-        ("parentBeaconBlockRoot", 32),
-        ("requestsHash", 32),
-    ];
+
+struct ExecutionHeader {
+    hash: Root,
+    parent: Root,
+    state: Root,
+    number: u64,
+    time: u64,
+    slot: Option<u64>,
+    base_fee: U256,
+    excess_blob_gas: u64,
+}
+
+fn execution(h: &Value) -> Result<ExecutionHeader> {
     let amsterdam = !h["blockAccessListHash"].is_null();
     ensure!(
         amsterdam == !h["slotNumber"].is_null(),
         "incomplete Amsterdam header"
     );
-    let extra = [("blockAccessListHash", 32), ("slotNumber", 0)];
-    let extra = if amsterdam { &extra[..] } else { &[] };
-    let mut encoded = Vec::with_capacity(fields.len() + extra.len());
-    for (name, width) in fields.into_iter().chain(extra.iter().copied()) {
-        let b = if width == 0 {
-            let n = quantity(&h[name])?;
-            if n == BigUint::default() {
-                Vec::new()
-            } else {
-                n.to_bytes_be()
-            }
+    let base_fee = quantity(&h["baseFeePerGas"])?;
+    let excess_blob_gas = quantity(&h["excessBlobGas"])?.try_into()?;
+    let narrow_fee = u64::try_from(base_fee).ok();
+    let header = Header {
+        parent_hash: fixed::<32>(&h["parentHash"])?.into(),
+        ommers_hash: fixed::<32>(&h["sha3Uncles"])?.into(),
+        beneficiary: fixed::<20>(&h["miner"])?.into(),
+        state_root: fixed::<32>(&h["stateRoot"])?.into(),
+        transactions_root: fixed::<32>(&h["transactionsRoot"])?.into(),
+        receipts_root: fixed::<32>(&h["receiptsRoot"])?.into(),
+        logs_bloom: fixed::<256>(&h["logsBloom"])?.into(),
+        difficulty: quantity(&h["difficulty"])?,
+        number: quantity(&h["number"])?.try_into()?,
+        gas_limit: quantity(&h["gasLimit"])?.try_into()?,
+        gas_used: quantity(&h["gasUsed"])?.try_into()?,
+        timestamp: quantity(&h["timestamp"])?.try_into()?,
+        extra_data: bytes(&h["extraData"])?.into(),
+        mix_hash: fixed::<32>(&h["mixHash"])?.into(),
+        nonce: fixed::<8>(&h["nonce"])?.into(),
+        base_fee_per_gas: Some(narrow_fee.unwrap_or_default()),
+        withdrawals_root: Some(fixed::<32>(&h["withdrawalsRoot"])?.into()),
+        blob_gas_used: Some(quantity(&h["blobGasUsed"])?.try_into()?),
+        excess_blob_gas: Some(excess_blob_gas),
+        parent_beacon_block_root: Some(fixed::<32>(&h["parentBeaconBlockRoot"])?.into()),
+        requests_hash: Some(fixed::<32>(&h["requestsHash"])?.into()),
+        block_access_list_hash: if amsterdam {
+            Some(fixed::<32>(&h["blockAccessListHash"])?.into())
         } else {
-            let b = bytes(&h[name])?;
-            ensure!(
-                width < 0 || b.len() == width as usize,
-                "header field {name}"
-            );
-            b
-        };
-        encoded.push(Bytes::from(b));
-    }
-
-    Ok(keccak256(&alloy_rlp::encode(encoded)).0)
+            None
+        },
+        slot_number: if amsterdam {
+            Some(quantity(&h["slotNumber"])?.try_into()?)
+        } else {
+            None
+        },
+    };
+    let hash = if narrow_fee.is_some() {
+        header.hash_slow().0
+    } else {
+        // Alloy only stores u64 fees. Replace the London placeholder with
+        // the full uint256 while retaining Alloy's fork-dependent field order.
+        const BASE_FEE_INDEX: usize = 15;
+        let mut fields: Vec<Bytes> = alloy_rlp::decode_exact(alloy_rlp::encode(&header))?;
+        fields[BASE_FEE_INDEX] = base_fee.to_be_bytes_trimmed_vec().into();
+        keccak256(&alloy_rlp::encode(fields)).0
+    };
+    Ok(ExecutionHeader {
+        hash,
+        parent: header.parent_hash.0,
+        state: header.state_root.0,
+        number: header.number,
+        time: header.timestamp,
+        slot: header.slot_number,
+        base_fee,
+        excess_blob_gas,
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -297,8 +317,8 @@ pub struct Anchor {
     pub number: u64,
     pub state: Root,
     pub time: u64,
-    pub base_fee: BigUint,
-    pub blob_fee: BigUint,
+    pub base_fee: U256,
+    pub blob_fee: U256,
 }
 // A transition authenticates the next committee from finality in the current period.
 fn verify_committee_slots(
@@ -386,9 +406,9 @@ pub fn authenticate(auth: &Value, e: &Value) -> Result<Anchor> {
         );
         Ok(domain)
     };
+    let genesis_header = execution(&e["executionGenesis"])?;
     ensure!(
-        execution(&e["executionGenesis"])? == fixed::<32>(&auth["genesis"])?
-            && quantity(&e["executionGenesis"]["number"])? == BigUint::default(),
+        genesis_header.hash == fixed::<32>(&auth["genesis"])? && genesis_header.number == 0,
         "execution genesis"
     );
     let boot = &e["bootstrap"]["data"];
@@ -488,10 +508,9 @@ pub fn authenticate(auth: &Value, e: &Value) -> Result<Anchor> {
     let wire = text(&e["light"]["version"])?;
     executed_hash(h, wire, fork_at(observed))?;
     let executed = executed_hash(f, wire, fork_at(slot))?;
-    let el = &e["header"];
-    let hash = execution(el)?;
-    ensure!(hash == executed, "execution block hash");
-    let time: u64 = quantity(&el["timestamp"])?.try_into()?;
+    let el = execution(&e["header"])?;
+    ensure!(el.hash == executed, "execution block hash");
+    let time = el.time;
     let elapsed = time
         .checked_sub(genesis_time)
         .context("execution timestamp")?;
@@ -508,14 +527,10 @@ pub fn authenticate(auth: &Value, e: &Value) -> Result<Anchor> {
     let amsterdam = config["amsterdamTime"].as_u64().is_some_and(|t| t <= time);
     ensure!(
         config["osakaTime"].as_u64().is_some_and(|t| t <= time)
-            && amsterdam == !el["slotNumber"].is_null()
-            && (!amsterdam || quantity(&el["slotNumber"])? == BigUint::from(el_slot)),
+            && el.slot == amsterdam.then_some(el_slot),
         "execution fork"
     );
-    let base_fee = quantity(&el["baseFeePerGas"])?;
-    let blob_fee = blob_base_fee(config, time, quantity(&el["excessBlobGas"])?.try_into()?)?;
-    u256le(&base_fee)?;
-    u256le(&blob_fee)?;
+    let blob_fee = blob_base_fee(config, time, el.excess_blob_gas)?;
     Ok(Anchor {
         finalized,
         fork_version: if fork_at(slot) == GLOAS {
@@ -524,15 +539,15 @@ pub fn authenticate(auth: &Value, e: &Value) -> Result<Anchor> {
             fork
         },
         slot,
-        execution: hash,
-        number: quantity(&el["number"])?.try_into()?,
-        state: fixed(&el["stateRoot"])?,
+        execution: el.hash,
+        number: el.number,
+        state: el.state,
         time,
-        base_fee,
+        base_fee: el.base_fee,
         blob_fee,
     })
 }
-fn blob_base_fee(config: &Value, time: u64, excess: u64) -> Result<BigUint> {
+fn blob_base_fee(config: &Value, time: u64, excess: u64) -> Result<U256> {
     let mut schedule = None;
     for name in ["cancun", "prague", "bpo1", "bpo2", "bpo3", "bpo4", "bpo5"] {
         if config[format!("{name}Time")]
@@ -549,16 +564,24 @@ fn blob_base_fee(config: &Value, time: u64, excess: u64) -> Result<BigUint> {
         .as_u64()
         .context("blob fee fraction")?;
     ensure!(den != 0, "zero fraction");
-    let mut term = BigUint::from(den);
-    let mut sum = BigUint::default();
-    let mut i = 1u64;
-    while term != BigUint::default() {
-        sum += &term;
-        ensure!(sum.bits() <= 320, "blob fee overflow");
-        term = (term * excess) / den / i;
-        i += 1;
+    // The running sum is bounded by a uint256 fee times a uint64
+    // denominator. Multiplying a term by excess needs up to 384 bits.
+    let den = U512::from(den);
+    let mut term = den;
+    let mut sum = U512::ZERO;
+    let mut i = U512::ONE;
+    while !term.is_zero() {
+        sum += term;
+        ensure!(
+            sum.bit_len() <= U256::BITS + u64::BITS as usize,
+            "blob fee overflow"
+        );
+        term = (term * U512::from(excess)) / den / i;
+        i += U512::ONE;
     }
-    Ok(sum / den)
+    let fee = sum / den;
+    ensure!(fee.bit_len() <= U256::BITS, "uint256 overflow");
+    Ok(fee.to())
 }
 
 /// Two authenticated finalized facts cannot belong to the same history.
@@ -602,13 +625,12 @@ pub fn advancing_anchor(auth: &Value, parent: &Anchor, history: &Value) -> Resul
         hash = fixed(&evidence["header"]["parentHash"])?;
     }
     for h in list(&history["Execution"])? {
+        let header = execution(h)?;
         ensure!(
-            number > parent.number
-                && execution(h)? == hash
-                && quantity(&h["number"])? == BigUint::from(number),
+            number > parent.number && header.hash == hash && header.number == number,
             "execution ancestry"
         );
-        hash = fixed(&h["parentHash"])?;
+        hash = header.parent;
         number -= 1;
     }
     ensure!(number == parent.number, "incomplete execution ancestry");
@@ -653,8 +675,8 @@ impl Anchor {
             projection,
             self.finalized,
             word(self.slot),
-            u256le(&self.base_fee)?,
-            u256le(&self.blob_fee)?,
+            self.base_fee.to_le_bytes(),
+            self.blob_fee.to_le_bytes(),
             chunks(&self.fork_version),
         ]))
     }
@@ -682,6 +704,91 @@ mod tests {
             verify_committee_slots(first, 1, first - 1, first + 1, first + 2, first + 3).is_err()
         );
     }
+
+    #[test]
+    fn fulu_base_fee_requires_decimal_digits() -> Result<()> {
+        let evidence: Value =
+            serde_json::from_str(include_str!("../../../spec/genesis/evidence.json"))?;
+        let mut header = evidence["light"]["data"]["finalized_header"].clone();
+        executed_hash(&header, FULU, FULU)?;
+        for bad in ["", "_", "0_0", "0x0"] {
+            header["execution"]["base_fee_per_gas"] = bad.into();
+            assert_eq!(
+                executed_hash(&header, FULU, FULU).unwrap_err().to_string(),
+                "invalid decimal base fee"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn execution_hash_preserves_wide_london_fees() -> Result<()> {
+        // geth v1.17.11 types.Header.Hash on the same source header.
+        let evidence: Value =
+            serde_json::from_str(include_str!("../../../spec/genesis/evidence.json"))?;
+        let mut h = evidence["header"].clone();
+        assert_eq!(execution(&h)?.hash, fixed::<32>(&h["hash"])?);
+        for bad in ["0x00", "0x01"] {
+            h["baseFeePerGas"] = bad.into();
+            assert!(execution(&h).is_err(), "{bad}");
+        }
+        h["baseFeePerGas"] = "0x0".into();
+        assert_eq!(
+            execution(&h)?.hash,
+            hex!("4aab7caa83ce8753beb4d51c70a40f775371154c3f34c7c155c589ea705d6ab3")
+        );
+        h["baseFeePerGas"] = format!("0x{}", "ff".repeat(32)).into();
+        let max_fee = execution(&h)?;
+        assert_eq!(max_fee.base_fee, U256::MAX);
+        assert_eq!(
+            max_fee.hash,
+            hex!("247c34d2ad9645418b6450a75c15277d3ed705bcb534a46d94ebd519d18d749b")
+        );
+        h["baseFeePerGas"] = "0x10000000000000000".into();
+        assert_eq!(
+            execution(&h)?.hash,
+            hex!("bfe77c6c4a7957cde6926159666543677038907d4a4c84ed8774363294cc8a33")
+        );
+        h["slotNumber"] = "0xc".into();
+        assert!(execution(&h).is_err());
+        h["blockAccessListHash"] = format!("0x{}", "00".repeat(32)).into();
+        assert_eq!(
+            execution(&h)?.hash,
+            hex!("29885b41e012333722937f9bb1e07de6944a9e058a67f85cce9db09fd7a5efc5")
+        );
+        h["slotNumber"] = Value::Null;
+        assert!(execution(&h).is_err());
+        for bad in ["0x", "0X12", "0x0x12", "0x-1", "12"] {
+            assert!(quantity(&Value::from(bad)).is_err());
+        }
+        assert!(quantity(&Value::from(format!("0x1{}", "00".repeat(32)))).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn blob_fee_keeps_wide_intermediates() {
+        let config = serde_json::json!({"cancunTime":0,"blobSchedule":{"cancun":{"max":6,"baseFeeUpdateFraction":1}}});
+        // Arbitrary precision integer series, crossing 128 and 256 bits.
+        for (excess, expected) in [
+            (100, "26881063886385033622813949849277693891518911"),
+            (
+                177,
+                "74149706136313717636432824801193834870097785191721245871950585387062543475577",
+            ),
+        ] {
+            assert_eq!(
+                blob_base_fee(&config, 0, excess).unwrap().to_string(),
+                expected
+            );
+        }
+        for (excess, reason) in [(178, "uint256 overflow"), (223, "blob fee overflow")] {
+            assert_eq!(
+                blob_base_fee(&config, 0, excess).unwrap_err().to_string(),
+                reason
+            );
+        }
+    }
+
     #[test]
     fn historical_blob_fee() {
         // Cancun expected values are from geth eip4844.TestCalcBlobFee.
@@ -695,7 +802,7 @@ mod tests {
         ] {
             assert_eq!(
                 blob_base_fee(&config, time, excess).unwrap(),
-                expected.into()
+                U256::from(expected)
             );
         }
     }

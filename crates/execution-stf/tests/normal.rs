@@ -245,7 +245,7 @@ fn check(sample: &str, height: u64, public: &str) -> Result<()> {
         let history = serde_json::from_slice(&read("1.history.json")?)?;
         anchor = metis_protocol::l1::successor(&authority, &anchor, &history)?;
     }
-    let price = native.price(&anchor).try_into()?;
+    let price = native.price(&anchor);
     let penalty = native.penalty_gwei();
     let profile: serde_json::Value =
         serde_json::from_str(include_str!("../../../genesis/profile.json"))?;

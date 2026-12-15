@@ -439,11 +439,11 @@ impl<'a> NativeParent<'a> {
     pub fn penalty_gwei(&self) -> u64 {
         self.config.custody.penalty
     }
-    pub fn price(&self, anchor: &crate::l1::Anchor) -> num_bigint::BigUint {
+    pub fn price(&self, anchor: &crate::l1::Anchor) -> u64 {
         let f = &self.config.da;
         crate::fees::price(
-            &anchor.base_fee,
-            &anchor.blob_fee,
+            anchor.base_fee,
+            anchor.blob_fee,
             [f.blob, f.execution],
             f.rate,
             f.minimum,
@@ -1018,12 +1018,14 @@ mod tests {
         assert!(weighted_score(1, 999, 1000, 10000, 0).is_err());
         let high = weighted_score(u64::MAX, u64::MAX, 1, u64::MAX, 2000)?;
         assert_eq!(high.bit_len(), 142);
-        let max = num_bigint::BigUint::from(u64::MAX);
-        let oracle = &max * (&max - 1u64) * 12000u64;
-        assert_eq!(high.to_string(), oracle.to_string());
+        // Independent decimal products of MAX * (MAX - 1) * 12000 and MAX * 12000.
+        assert_eq!(
+            high.to_string(),
+            "4083388403051261560896412502527674679320000"
+        );
         assert_eq!(
             weighted_score(u64::MAX, u64::MAX, 1, 2, 2000)?.to_string(),
-            (max * 12000u64).to_string()
+            "221360928884514619380000"
         );
         Ok(())
     }
