@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM golang:1.27.4-trixie AS go-build
+FROM golang:1.27.5-trixie AS go-build
 WORKDIR /src
 ENV CGO_ENABLED=1 GOTOOLCHAIN=local
 COPY go.mod go.sum ./
