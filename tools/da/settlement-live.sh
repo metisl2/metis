@@ -2,6 +2,14 @@
 # Accept on both sides of the scheduled Ethereum fork on the same deployment.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+bridge=false
+if [[ ${1:-} =~ ^(bridge|asset|eth|metis|browser-refunds)$ ]]; then
+  bridge=true
+  if ! command -v aws >/dev/null; then
+    echo "Install the AWS CLI (aws) for local bridge delivery before running $1." >&2
+    exit 1
+  fi
+fi
 mkdir -p build
 work=$(mktemp -d build/settlement.XXXXXX)
 if [[ ${1:-} == browser-refunds ]]; then
@@ -32,7 +40,7 @@ fi
 (umask 077; openssl rand -hex 32 > "$work/jwt")
 METIS_REFERENCE_STATE_SCHEME=hash METIS_REFERENCE_GCMODE=archive METIS_L1_DATA="$work" bash tools/l1/up.sh
 bash tools/l1/capture.sh "$work"
-if [[ ${1:-} =~ ^(bridge|asset|eth|metis)$ ]]; then
+if [[ $bridge == true ]]; then
   bash tools/bridge/deploy.sh "$work" "$1"
   bash tools/bridge/lifecycle.sh "$work" "$1"
   exit
