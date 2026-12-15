@@ -7,7 +7,7 @@
   },
   "dependencies": {
     "@metisl2/sdk": "workspace:*",
-    "tar": "^8.0.2",
+    "tar": "^8.1.7",
     "viem": "^2.58.8"
   }
 }
