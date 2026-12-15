@@ -1,14 +1,9 @@
 //! Parent L1Origin system call under the development execution profile.
-use super::{Profile, State};
-use alloy_primitives::{Address, B256, Bytes, TxKind, U256, keccak256};
+use super::{BlockEnv, Profile, State};
+use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use anyhow::{Context as _, Result, ensure};
 use eth_trie::Trie;
-use revm::{
-    Context, ExecuteEvm, MainBuilder, MainContext,
-    context::{BlockEnv, TxEnv},
-    handler::{Handler, MainnetHandler, SYSTEM_ADDRESS, system_call::SYSTEM_MAX_SSTORES_PER_CALL},
-    primitives::eip8037,
-};
+use evm2::evm::SystemTx;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,10 +79,10 @@ pub fn execute(context: OriginContext, witness: OriginWitness) -> Result<OriginS
         number: U256::from(p.number),
         beneficiary: p.coinbase,
         timestamp: U256::from(p.timestamp),
-        gas_limit: p.gas_limit,
-        basefee: p.base_fee.try_into()?,
-        prevrandao: Some(B256::ZERO),
-        slot_num: p.slot,
+        gas_limit: U256::from(p.gas_limit),
+        basefee: U256::from(u64::try_from(p.base_fee)?),
+        prevrandao: U256::ZERO,
+        slot_num: U256::from(p.slot),
         ..Default::default()
     };
     let (regular, state, _) =
@@ -99,8 +94,6 @@ pub fn execute(context: OriginContext, witness: OriginWitness) -> Result<OriginS
 }
 
 pub(super) const EXECUTION_BUDGET: u64 = 5_000_000;
-pub(super) const STATE_BUDGET: u64 =
-    SYSTEM_MAX_SSTORES_PER_CALL * eip8037::SSTORE_SET_BYTES * eip8037::CPSB_GLAMSTERDAM;
 
 pub(super) fn system_call(
     spec_id: super::SpecId,
@@ -110,34 +103,17 @@ pub(super) fn system_call(
     target: Address,
     data: Bytes,
 ) -> Result<(u64, i64, Bytes)> {
-    let tx = TxEnv::builder()
-        .caller(SYSTEM_ADDRESS)
-        .kind(TxKind::Call(target))
-        .data(data)
-        .gas_limit(EXECUTION_BUDGET + STATE_BUDGET)
-        .build()?;
-    let mut evm = Context::mainnet()
-        .modify_cfg_chained(|cfg| {
-            cfg.set_spec_and_mainnet_gas_params(spec_id);
-            cfg.chain_id = chain_id;
-            cfg.tx_gas_limit_cap = Some(EXECUTION_BUDGET);
-        })
-        .with_block(block)
-        .with_tx(tx)
-        .with_db(&mut *db)
-        .build_mainnet();
-    let result = MainnetHandler::<
-        _,
-        revm::context_interface::result::EVMError<super::ErasedError>,
-        _,
-    >::default()
-    .run_system_call(&mut evm)?;
+    // SystemTx adds the Amsterdam state reservoir on top of this execution cap.
+    let tx = SystemTx::new(target, data).with_gas_limit(EXECUTION_BUDGET);
+    let executed = super::evm(db, spec_id, chain_id, block)
+        .system_call(tx)?
+        .detach();
+    let result = executed.result;
     ensure!(result.is_success(), "system call failed");
-    let regular = result.gas().block_regular_gas_used();
-    let state = result.gas().block_state_gas_used().try_into()?;
-    let output = result.into_output().context("missing system call output")?;
-    let changes = evm.finalize();
-    db.commit(changes)?;
+    let regular = result.execution_gas_spent();
+    let state = result.state_gas_spent().try_into()?;
+    let output = result.output;
+    db.commit(executed.pending_state)?;
     Ok((regular, state, output))
 }
 #[cfg(test)]

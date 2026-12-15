@@ -10,13 +10,12 @@ use alloy_rlp::{Encodable, decode_exact, encode};
 use alloy_trie::{EMPTY_ROOT_HASH, KECCAK_EMPTY, TrieAccount};
 use anyhow::{Context as _, Result, ensure};
 use eth_trie::{DB, EthTrie, MemoryDB, Trie};
-use revm::{
-    Context, Database, ExecuteEvm, MainBuilder, MainContext,
+use evm2::{
+    AccountInfo, BaseEvmTypes, Evm, ExecutionConfig, PendingState, Precompiles, SpecId, Version,
     bytecode::Bytecode,
-    context::{BlockEnv, TxEnv},
-    database_interface::ErasedError,
-    primitives::hardfork::SpecId,
-    state::AccountInfo,
+    env::BlockEnvExt as BlockEnv,
+    ethereum::ethereum_tx_registry,
+    evm::{Bal, BlockAccessIndex, Database, Db},
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
@@ -47,6 +46,21 @@ pub struct BlockEnvironment {
     pub treasury: Address,
     #[serde(rename = "OperationsVault")]
     pub operations_vault: Address,
+}
+
+impl BlockEnvironment {
+    fn evm_block(&self) -> BlockEnv {
+        BlockEnv {
+            number: U256::from(self.number),
+            beneficiary: self.coinbase,
+            timestamp: U256::from(self.timestamp),
+            gas_limit: U256::from(self.gas_limit),
+            basefee: U256::from(self.base_fee),
+            prevrandao: U256::ZERO,
+            slot_num: U256::from(self.slot),
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,10 +142,8 @@ struct State {
     codes: BTreeMap<B256, Bytes>,
     ancestors: BTreeMap<u64, B256>,
     genesis_number: u64,
-    access: revm::state::bal::Bal,
-    initial_info: BTreeMap<Address, AccountInfo>,
-    initial_slots: BTreeMap<(Address, U256), U256>,
-    access_index: revm::state::bal::BlockAccessIndex,
+    access: Bal,
+    access_index: BlockAccessIndex,
 }
 impl State {
     fn open(root: B256, witness: Vec<Bytes>, codes: Vec<Bytes>) -> Result<Self> {
@@ -145,8 +157,6 @@ impl State {
             ancestors: BTreeMap::new(),
             genesis_number: 0,
             access: Default::default(),
-            initial_info: Default::default(),
-            initial_slots: Default::default(),
             access_index: Default::default(),
             accounts: EthTrie::from(nodes.clone(), root)?,
             nodes,
@@ -159,8 +169,6 @@ impl State {
 
     fn next_access_index(&mut self) {
         self.access_index.increment();
-        self.initial_info.clear();
-        self.initial_slots.clear();
     }
 
     fn storage_trie(&self, root: B256) -> Result<EthTrie<MemoryDB>> {
@@ -243,16 +251,7 @@ impl State {
         if amount.is_zero() {
             return Ok(());
         }
-        let before = self
-            .initial_info
-            .entry(addr)
-            .or_insert_with(|| AccountInfo {
-                balance: acc.balance,
-                nonce: acc.nonce,
-                code_hash: acc.code_hash,
-                ..Default::default()
-            })
-            .balance;
+        let before = acc.balance;
         acc.balance = if credit {
             acc.balance.checked_add(amount)
         } else {
@@ -263,102 +262,57 @@ impl State {
             .accounts
             .entry(addr)
             .or_default()
+            .account_info
             .balance_update(self.access_index, &before, acc.balance);
         self.put(addr, acc);
         Ok(())
     }
-    fn commit(&mut self, updates: revm::state::EvmState) -> Result<()> {
-        for (addr, changed) in updates {
-            let start = self
-                .initial_info
-                .entry(addr)
-                .or_insert_with(|| changed.original_info());
-            let a = self.access.accounts.entry(addr).or_default();
-            let dead = changed.is_selfdestructed();
-            let empty = AccountInfo::default();
-            let current = if dead { &empty } else { &changed.info };
-            a.account_info.update(self.access_index, start, current);
-            for (slot, value) in &changed.storage {
-                let initial = self
-                    .initial_slots
-                    .entry((addr, *slot))
-                    .or_insert(value.original_value);
-                a.storage.storage.entry(*slot).or_default().update(
-                    self.access_index,
-                    initial,
-                    if dead {
-                        U256::ZERO
-                    } else {
-                        value.present_value
-                    },
-                );
-            }
-            if !changed.is_touched() {
-                continue;
-            }
-            if changed.is_selfdestructed() {
-                // Amsterdam EIP-8246 clears code and keeps all remaining value,
-                // including credits after SELFDESTRUCT. Only zero can be deleted
-                // by the finalized journal, so X in the supply equation is zero.
-                ensure!(
-                    changed.info.balance.is_zero(),
-                    "Amsterdam deleted a funded account"
-                );
+    fn commit(&mut self, updates: PendingState) -> Result<()> {
+        for changed in updates.account_changes().filter(|a| a.is_changed()) {
+            let addr = changed.address;
+            // Amsterdam finalization retains funded SELFDESTRUCT accounts.
+            // Only an absent post-state removes the account.
+            let Some(info) = changed.current else {
                 self.updates.insert(addr, None);
                 continue;
-            }
+            };
             let mut acc = self.account(addr)?.unwrap_or_default();
-            acc.balance = changed.info.balance;
-            acc.nonce = changed.info.nonce;
-            if changed.is_created() {
+            acc.balance = info.balance;
+            acc.nonce = info.nonce;
+            if changed.storage.wiped || changed.created {
                 acc.storage_root = EMPTY_ROOT_HASH;
+                self.updates.remove(&addr);
             }
-            if changed.info.code_hash != acc.code_hash {
-                if changed.info.code_hash != KECCAK_EMPTY {
-                    let code = changed
-                        .info
+            if info.code_hash != acc.code_hash {
+                if info.code_hash != KECCAK_EMPTY {
+                    let code = info
                         .code
                         .as_ref()
                         .context("missing changed code")?
                         .original_bytes();
                     ensure!(
-                        keccak256(&code) == changed.info.code_hash,
+                        keccak256(&code) == info.code_hash,
                         "changed code hash mismatch"
                     );
-                    self.codes.insert(changed.info.code_hash, code);
+                    self.codes.insert(info.code_hash, code);
                 }
-                acc.code_hash = changed.info.code_hash;
+                acc.code_hash = info.code_hash;
             }
-            if changed.is_created() {
-                self.updates.remove(&addr);
-            }
-            if acc.code_hash == KECCAK_EMPTY && acc.nonce == 0 && acc.balance.is_zero() {
-                self.updates.insert(addr, None);
-            } else {
-                let update = self.put(addr, acc);
-                for (&key, slot) in changed.changed_storage_slots() {
-                    update.set_storage(key, slot.original_value, slot.present_value);
-                }
+            let update = self.put(addr, acc);
+            for (&key, slot) in changed.storage.changed_slots() {
+                let original = if changed.storage.wiped {
+                    U256::ZERO
+                } else {
+                    slot.original
+                };
+                update.set_storage(key, original, slot.current);
             }
         }
+        // Include reads as well as writes, alongside native changes at this index.
+        self.access.commit(self.access_index, updates);
         Ok(())
     }
-}
-impl Database for State {
-    type Error = ErasedError;
-    fn basic(&mut self, addr: Address) -> Result<Option<AccountInfo>, Self::Error> {
-        Ok(self
-            .account(addr)
-            .map_err(db_error)?
-            .map(|acc| AccountInfo {
-                balance: acc.balance,
-                nonce: acc.nonce,
-                code_hash: acc.code_hash,
-                code: None,
-                ..Default::default()
-            }))
-    }
-    fn storage(&mut self, addr: Address, slot: U256) -> Result<U256, Self::Error> {
+    fn storage(&mut self, addr: Address, slot: U256) -> Result<U256> {
         if let Some(update) = self.updates.get(&addr) {
             let Some(update) = update else {
                 return Ok(U256::ZERO);
@@ -367,14 +321,22 @@ impl Database for State {
                 return Ok(value.current);
             }
         }
-        let root = self
-            .account(addr)
-            .map_err(db_error)?
-            .unwrap_or_default()
-            .storage_root;
-        self.storage_value(slot, root).map_err(db_error)
+        let root = self.account(addr)?.unwrap_or_default().storage_root;
+        self.storage_value(slot, root)
     }
-    fn code_by_hash(&mut self, hash: B256) -> Result<Bytecode, Self::Error> {
+}
+impl Database for State {
+    type Error = std::io::Error;
+    fn get_account(&mut self, &addr: &Address) -> Result<Option<AccountInfo>, Self::Error> {
+        Ok(self
+            .account(addr)
+            .map_err(std::io::Error::other)?
+            .map(|acc| AccountInfo::new(acc.balance, acc.nonce, acc.code_hash, None)))
+    }
+    fn get_storage(&mut self, addr: &Address, slot: &U256) -> Result<U256, Self::Error> {
+        self.storage(*addr, *slot).map_err(std::io::Error::other)
+    }
+    fn get_code_by_hash(&mut self, &hash: &B256) -> Result<Bytecode, Self::Error> {
         if hash == KECCAK_EMPTY {
             return Ok(Bytecode::default());
         }
@@ -382,10 +344,11 @@ impl Database for State {
             .codes
             .get(&hash)
             .context("missing contract code")
-            .map_err(db_error)?;
-        Bytecode::new_raw_checked(code.clone()).map_err(ErasedError::new)
+            .map_err(std::io::Error::other)?;
+        Bytecode::new_raw_checked(code.clone()).map_err(std::io::Error::other)
     }
-    fn block_hash(&mut self, number: u64) -> Result<B256, Self::Error> {
+    fn get_block_hash(&mut self, number: &U256) -> Result<B256, Self::Error> {
+        let number = u64::try_from(*number).map_err(std::io::Error::other)?;
         if number < self.genesis_number {
             return Ok(B256::ZERO);
         }
@@ -393,11 +356,21 @@ impl Database for State {
             .get(&number)
             .copied()
             .context("missing BLOCKHASH ancestor")
-            .map_err(db_error)
+            .map_err(std::io::Error::other)
     }
 }
-fn db_error(e: anyhow::Error) -> ErasedError {
-    ErasedError::new(std::io::Error::other(e))
+
+fn evm(db: &mut State, spec: SpecId, chain_id: u64, block: BlockEnv) -> Evm<'_, BaseEvmTypes> {
+    let mut version = Version::new(spec);
+    version.chain_id = chain_id;
+    Evm::new_with_execution_config(
+        ExecutionConfig::for_spec_and_version(spec, version),
+        spec,
+        block,
+        ethereum_tx_registry(spec),
+        Db::new(db),
+        Precompiles::base(spec),
+    )
 }
 
 #[derive(Deserialize)]
@@ -526,7 +499,7 @@ impl TransactionMeter {
             u32::try_from(gas_limit).is_ok(),
             "transaction total gas limit exceeded"
         );
-        let execution = gas_limit.min(revm::primitives::eip7825::TX_GAS_LIMIT_CAP);
+        let execution = gas_limit.min(alloy_eips::eip7825::MAX_TX_GAS_LIMIT_OSAKA);
         ensure!(
             execution <= block_limit - self.execution_gas
                 && gas_limit <= block_limit - self.state_gas,
@@ -545,57 +518,29 @@ fn execute_transaction(
 ) -> Result<(Bytes, alloy_primitives::Bloom, TransactionReceipt)> {
     let envelope = TxEnvelope::decode_2718_exact(transaction)?;
     let sender = SignerRecoverable::recover_signer(&envelope)?;
-    let tx = &envelope;
-    let tx_type = tx.ty();
-    meter.check_reservation(p.gas_limit, tx.gas_limit())?;
+    let tx_type = envelope.ty();
+    meter.check_reservation(p.gas_limit, envelope.gas_limit())?;
     let tx_hash = keccak256(transaction);
     let da = U256::from(metis_da_fees::meter_envelope(&envelope)?) * U256::from(p.da_price);
     db.adjust_balance(sender, da, false)?;
     db.adjust_balance(p.operations_vault, da, true)?;
-    let block = BlockEnv {
-        number: U256::from(p.number),
-        beneficiary: p.coinbase,
-        timestamp: U256::from(p.timestamp),
-        gas_limit: p.gas_limit,
-        basefee: p.base_fee,
-        prevrandao: Some(B256::ZERO),
-        slot_num: p.slot,
-        ..Default::default()
-    };
-    let mut user = TxEnv {
-        tx_type,
-        caller: sender,
-        gas_limit: tx.gas_limit(),
-        gas_price: tx.max_fee_per_gas(),
-        kind: tx.kind(),
-        value: tx.value(),
-        data: tx.input().clone(),
-        nonce: tx.nonce(),
-        chain_id: tx.chain_id(),
-        gas_priority_fee: tx.max_priority_fee_per_gas(),
-        access_list: tx.access_list().cloned().unwrap_or_default(),
-        ..Default::default()
-    };
-    if let Some(auth) = tx.authorization_list() {
-        user.set_signed_authorization(auth.to_vec());
-    }
-    let ctx = Context::mainnet()
-        .modify_cfg_chained(|cfg| {
-            cfg.set_spec_and_mainnet_gas_params(spec_id);
-            cfg.chain_id = p.chain_id;
-        })
-        .with_block(block)
-        .with_db(&mut *db);
-    let result = ctx.build_mainnet().transact(user)?;
+    let signed: alloy_consensus::EthereumTxEnvelope<alloy_consensus::TxEip4844> = envelope.into();
+    let user = alloy_consensus::transaction::Recovered::new_unchecked(
+        evm2::ethereum::TxEnvelope::from(signed),
+        sender,
+    );
+    let result = evm(db, spec_id, p.chain_id, p.evm_block())
+        .transact(&user)?
+        .detach();
     let success = result.result.is_success();
     let gas_used = result.result.tx_gas_used();
     meter.execution_gas = meter
         .execution_gas
-        .checked_add(result.result.gas().block_regular_gas_used())
+        .checked_add(result.result.execution_gas_spent())
         .context("execution gas overflow")?;
     meter.state_gas = meter
         .state_gas
-        .checked_add(result.result.gas().block_state_gas_used())
+        .checked_add(result.result.state_gas_spent())
         .context("state gas overflow")?;
     ensure!(
         meter.execution_gas.max(meter.state_gas) <= p.gas_limit,
@@ -609,7 +554,7 @@ fn execute_transaction(
     let receipt = Receipt {
         status: success.into(),
         cumulative_gas_used,
-        logs: result.result.into_logs(),
+        logs: result.result.logs,
     }
     .with_bloom();
     let mut encoded = Vec::new();
@@ -618,7 +563,7 @@ fn execute_transaction(
     }
     receipt.encode(&mut encoded);
     let receipt_hash = keccak256(&encoded);
-    db.commit(result.state)?;
+    db.commit(result.pending_state)?;
     db.adjust_balance(
         p.treasury,
         U256::from(gas_used) * U256::from(p.base_fee),
@@ -661,47 +606,27 @@ mod tests {
 
     #[test]
     fn partial_witness_replaces_leaves_before_pruning() -> Result<()> {
-        use revm::state::{Account, EvmState, EvmStorageSlot};
-
         let db = Arc::new(MemoryDB::new(false));
         let mut storage = EthTrie::new(db.clone());
-        let mut change = Account::default();
-        change.mark_touch();
-        change.info.nonce = 1;
-        for slot in [U256::ZERO, U256::from(1)] {
-            change.storage.insert(slot, EvmStorageSlot::default());
-        }
-        // Assign updates after choosing map order so the old one-pass commit always deletes first.
-        let keys: Vec<_> = change.storage.keys().copied().collect();
-        let old = keccak256(keys[0].to_be_bytes::<32>());
-        let new = keccak256(keys[1].to_be_bytes::<32>());
+        let survivor = Address::repeat_byte(3);
+        let info = AccountInfo::default().with_nonce(1);
+        let mut change = PendingState::default();
+        change.insert_account(survivor, Some(info.clone()), Some(info.clone()));
+        // The cumulative overlay uses BTreeMap. Make a single sorted pass
+        // delete first for both storage and accounts, regardless of EVM map order.
+        let old = keccak256(U256::ZERO.to_be_bytes::<32>());
+        let new = keccak256(U256::from(1).to_be_bytes::<32>());
         let sibling = keccak256(U256::from(2).to_be_bytes::<32>());
-        change.storage.insert(
-            keys[0],
-            EvmStorageSlot::new_changed(U256::from(1), U256::ZERO, Default::default()),
-        );
-        change.storage.insert(
-            keys[1],
-            EvmStorageSlot::new_changed(U256::ZERO, U256::from(1), Default::default()),
-        );
+        change.insert_storage(survivor, U256::ZERO, U256::from(1), U256::ZERO);
+        change.insert_storage(survivor, U256::from(1), U256::ZERO, U256::from(1));
         for key in [old, sibling] {
             storage.insert(key.as_slice(), &encode(U256::from(1)))?;
         }
-        let mut updates = EvmState::default();
-        for byte in [1, 2] {
-            updates.insert(Address::repeat_byte(byte), Account::default());
-        }
-        let addrs: Vec<_> = updates.keys().copied().collect();
-        let [removed, created] = [addrs[0], addrs[1]];
-        let survivor = Address::repeat_byte(3);
-        let mut removed_account = Account::default();
-        removed_account.mark_touch();
-        removed_account.mark_selfdestruct();
-        updates.insert(removed, removed_account);
-        let mut created_account = Account::default();
-        created_account.mark_touch();
-        created_account.info.nonce = 1;
-        updates.insert(created, created_account);
+        let mut updates = PendingState::default();
+        let removed = Address::repeat_byte(1);
+        let created = Address::repeat_byte(2);
+        updates.insert_account(removed, Some(info.clone()), None);
+        updates.insert_account(created, None, Some(info));
         let mut accounts = EthTrie::new(db);
         let mut record = TrieAccount {
             nonce: 1,
@@ -738,7 +663,7 @@ mod tests {
             proof.into_iter().map(Bytes::from).collect(),
             vec![],
         )?;
-        partial.commit([(survivor, change)].into_iter().collect())?;
+        partial.commit(change)?;
         storage.insert(new.as_slice(), &encode(U256::from(1)))?;
         storage.remove(old.as_slice())?;
         record.storage_root = storage.root_hash()?;
@@ -891,7 +816,9 @@ mod tests {
             (keccak256(&runtime), EMPTY_ROOT_HASH, 1)
         );
         assert_eq!(
-            db.code_by_hash(acc.code_hash)?.original_bytes().as_ref(),
+            db.get_code_by_hash(&acc.code_hash)?
+                .original_bytes()
+                .as_ref(),
             runtime
         );
         let mut over = input.witness;

@@ -36,7 +36,7 @@ StateAnchor see §9. Each Task starts from the authentication parent anchor and 
 | L1 Source | The same signed L1Anchor/Plan, UPDATE/INHERIT, historical truth fact requests, and different release times for the parent projection and new Anchor |
 | Bridge (activated) | Actual E→M standard Solidity transactions: MPT/IMT, historical root identity/cache (only for current proof routing during new authentication), dual-chain MappingCommitment, fixed asset disposition caller/real authorization, deterministic principal commitment, caller/real CALL/asset/state/refund/Earn/Claim/Mint; M→E actual source: Lock/Burn/fee/IMT/Outbox checkpoint. Future execution on the L1 destination is not a prerequisite to proving the current source Range |
 
-Cover all enabled standard and custom features. An inactive bridge has no bridge operations to prove. Enabled sources, system contracts, and funds remain in scope. Prove logical atomicity and verify durable commit separately. All actual results must use the native signatures, role rotation, and recovery fields defined in this specification. The source STF code is a separate Rust crate, and differential testing with REVM is performed against the historical geth version; precise implementation does not rely on untested upstream APIs.
+Cover all enabled standard and custom features. An inactive bridge has no bridge operations to prove. Enabled sources, system contracts, and funds remain in scope. Prove logical atomicity and verify durable commit separately. All actual results must use the native signatures, role rotation, and recovery fields defined in this specification. The source STF code is a separate Rust crate, and differential testing with evm2 is performed against the historical geth version; precise implementation does not rely on untested upstream APIs.
 
 ### 8.3 InvalidityPredicate Registry
 
@@ -114,7 +114,7 @@ The verifier receives exactly 864 bytes from `abi.encode(SettlementPublicValues)
 
 ### 9.3 Technology Stack and Host
 
-Metis defines the Witness, STF, public inputs and outputs, task identities, aggregation checks and verifier interfaces. The native Rust execution STF uses REVM. The external Prover selects the proof system and algorithms, the aggregation technique and any zkVM or SDK. A Guest denotes a verification program with the obligations specified here. Recursive aggregation requires the aggregate to verify the approved child proofs and bind their outputs as specified in §9.2.
+Metis defines the Witness, STF, public inputs and outputs, task identities, aggregation checks and verifier interfaces. The native Rust execution STF uses evm2. The external Prover selects the proof system and algorithms, the aggregation technique and any zkVM or SDK. A Guest denotes a verification program with the obligations specified here. Recursive aggregation requires the aggregate to verify the approved child proofs and bind their outputs as specified in §9.2.
 
 Before production deployment, approve and freeze the actual backend and version, reproducible Guest builds, ProgramIDs, verification keys, proof formats, verifier dependencies and runtime code hashes. Include any proof wrapper and trusted setup the backend uses. Approval requires security review, measured proving costs and load tests, and [real-proof acceptance](#external-prover-delivery) on L1.
 

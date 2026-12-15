@@ -1,9 +1,8 @@
 //! Independent differential check of the full FundRewards prefix.
-use super::{Profile, State, origin::system_call};
+use super::{BlockEnv, Profile, State, origin::system_call};
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use anyhow::{Context, Result};
 use eth_trie::Trie;
-use revm::context::BlockEnv;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -85,16 +84,16 @@ fn maximum_funded_prefix() -> Result<()> {
             number: U256::from(q.number),
             beneficiary: q.coinbase,
             timestamp: U256::from(q.timestamp),
-            gas_limit: q.gas_limit,
-            basefee: q.base_fee.try_into()?,
-            prevrandao: Some(B256::ZERO),
-            slot_num: q.slot,
+            gas_limit: U256::from(q.gas_limit),
+            basefee: U256::from(u64::try_from(q.base_fee)?),
+            prevrandao: U256::ZERO,
+            slot_num: U256::from(q.slot),
             ..Default::default()
         };
         let err = system_call(
             spec_id,
             &mut missing,
-            block.clone(),
+            block,
             q.chain_id,
             hub,
             q.calls[0].input.clone(),
@@ -125,7 +124,7 @@ fn maximum_funded_prefix() -> Result<()> {
                 assert_eq!(U256::from_be_slice(&c.input[132..]), U256::from(1));
             }
             let (exec, state, output) =
-                system_call(spec_id, &mut db, block.clone(), q.chain_id, c.to, c.input)?;
+                system_call(spec_id, &mut db, block, q.chain_id, c.to, c.input)?;
             assert_eq!(
                 (exec, state, output),
                 (c.execution_gas, c.state_gas, c.output)

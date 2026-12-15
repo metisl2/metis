@@ -736,7 +736,7 @@ fn balance_changes(bal: &[u8], address: &[u8]) -> Vec<(u64, U256)> {
         .collect()
 }
 
-// The STF separately reconstructs and authenticates this BAL with REVM. Fold
+// The STF separately reconstructs and authenticates this BAL with evm2. Fold
 // final writes across blocks to compare each tracked storage word and balance
 // with the standalone geth reads exported by the producer.
 fn compare_seeded_fields(

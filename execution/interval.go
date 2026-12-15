@@ -53,7 +53,7 @@ type IntervalAudit struct {
 // that root and executes through the same fee and receipt path as the block.
 func TransactionPrefix(ctx context.Context, chain Chain, db *state.StateDB, parent, header *types.Header, frozen NormalContext, profile common.Hash, txs types.Transactions, receipts types.Receipts) (*TransactionInterval, error) {
 	if !header.BaseFee.IsUint64() {
-		return nil, errors.New("interval base fee exceeds REVM block environment")
+		return nil, errors.New("interval base fee exceeds uint64")
 	}
 	db, err := OpenIntervalState(ctx, parent.Root, db)
 	if err != nil {

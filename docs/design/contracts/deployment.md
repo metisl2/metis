@@ -93,7 +93,7 @@ The encoding can operate in parallel according to the frozen logic interface, an
 | Unit / Fuzz | Foundry Forge Units, strict ABI/RLP/SSZ/Proof, boundary integers/empty values/overflow, malicious calls and permissions |
 | Invariant | Consumption, Asset Balance/Supply, Refund Exclusivity, Actual Earn/Claim, Lifecycle, Ring/Queue/IMT, Historical State Protection |
 | Fork | Locks the behavior of the actual historical Ethereum Fork, EIP-4788/4844/6780/7702, real accounts/Storage/agents; applies to legacy real old chain State, fund migration, and historical deployments; future Fork differential |
-| Differential | Solidity/Go/Rust/TS Golden Vectors, real geth/REVM and standard Ethereum execution, as well as Metis differences |
+| Differential | Solidity/Go/Rust/TS Golden Vectors, real geth/evm2 and standard Ethereum execution, as well as Metis differences |
 | Integration | True dual-chain deployment/Genesis, native calls of CL/EL, real Blob/transaction/Receipt/MPT/IMT, self-execution by Executor and clients, rollback/elimination/rotation/upgrade/reorganization |
 | ZK Integration | Realistic complete STF, DA/KZG/History aggregation, and actual L1 Verifier, as well as specific Accepted Finality; maximum resource envelope |
 | Security Audit | Independent auditing, malicious proof, reentrancy, unauthorized identity and fund access, Gas/return data/resource attacks, upgrade and historical recoverability |

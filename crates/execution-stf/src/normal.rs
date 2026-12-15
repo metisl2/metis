@@ -13,7 +13,6 @@ use alloy_eips::{
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_rlp::decode_exact;
 use alloy_sol_types::{SolCall, SolValue, sol};
-use revm::Database;
 use serde::{Deserialize, Serialize};
 sol! {
     struct SequencerUpdate {
@@ -36,7 +35,6 @@ use metis_protocol::native::{
     IdentityUpdate, KeyRevealFeeAction, KeyRevealFeeResolution, MAX_IDENTITY_UPDATES, RolePayments,
 };
 use metis_protocol::normal::{Head, WitnessSections};
-use revm::context::BlockEnv;
 
 const HUB_QUEUE_CAPACITY: u64 = 128;
 const SEQUENCERS_SLOT: u64 = 9;
@@ -225,11 +223,11 @@ pub(super) fn execute_block(
             .find(|code| keccak256(code) == hash)
             .context("missing approved Hub release code")?;
         let a = db.access.accounts.entry(hub).or_default();
-        a.code_update(
+        a.account_info.code_update(
             Default::default(),
-            &profile.hub_hashes[from],
+            &(profile.hub_hashes[from], Default::default()),
             hash,
-            revm::bytecode::Bytecode::new_raw_checked(code.clone())?,
+            evm2::bytecode::Bytecode::new_raw_checked(code.clone())?,
         );
         a.storage.storage.entry(release_slot).or_default().update(
             Default::default(),
@@ -256,67 +254,7 @@ pub(super) fn execute_block(
             .set_storage(layout_slot, old_layout, new_layout);
     }
     let base_fee = h.base_fee_per_gas.context("missing base fee")?;
-    let block = BlockEnv {
-        number: U256::from(h.number),
-        beneficiary: h.beneficiary,
-        timestamp: U256::from(h.timestamp),
-        gas_limit: h.gas_limit,
-        basefee: base_fee,
-        prevrandao: Some(B256::ZERO),
-        slot_num: slot,
-        ..Default::default()
-    };
-    for (addr, value) in [
-        (
-            BEACON_ROOTS_ADDRESS,
-            h.parent_beacon_block_root.context("missing beacon root")?,
-        ),
-        (HISTORY_STORAGE_ADDRESS, parent_hash),
-    ] {
-        db.access.accounts.entry(addr).or_default();
-        if db
-            .account(addr)?
-            .is_some_and(|a| a.code_hash != KECCAK_EMPTY)
-        {
-            system_call(
-                spec_id,
-                &mut db,
-                block.clone(),
-                chain_id,
-                addr,
-                Bytes::copy_from_slice(value.as_slice()),
-            )?;
-        }
-    }
     let treasury = profile.addresses["L2Treasury"];
-    if penalty_gwei != 0 {
-        db.adjust_balance(
-            treasury,
-            U256::from(penalty_gwei) * U256::from(GWEI_TO_WEI),
-            true,
-        )?;
-    }
-    if let Some(projection) = projection {
-        let mut data =
-            keccak256(b"setOrigin((uint64,uint64,bytes32,bytes32,bytes32,bytes32))")[..4].to_vec();
-        data.extend_from_slice(projection);
-        system_call(
-            spec_id,
-            &mut db,
-            block.clone(),
-            chain_id,
-            origin,
-            data.into(),
-        )?;
-    }
-    let escrow = profile.addresses["L2DepositEscrow"];
-    db.access.accounts.entry(escrow).or_default();
-    ensure!(
-        db.account(escrow)?
-            .is_some_and(|account| account.code_hash == profile.deposit_escrow_hash),
-        "unapproved deposit escrow runtime"
-    );
-    ensure!(h.excess_blob_gas == Some(0), "unsupported blob environment");
     let environment = BlockEnvironment {
         profile: if target == 2 {
             profile.id
@@ -335,6 +273,50 @@ pub(super) fn execute_block(
         treasury,
         operations_vault: profile.addresses["L2OperationsVault"],
     };
+    let block = environment.evm_block();
+    for (addr, value) in [
+        (
+            BEACON_ROOTS_ADDRESS,
+            h.parent_beacon_block_root.context("missing beacon root")?,
+        ),
+        (HISTORY_STORAGE_ADDRESS, parent_hash),
+    ] {
+        db.access.accounts.entry(addr).or_default();
+        if db
+            .account(addr)?
+            .is_some_and(|a| a.code_hash != KECCAK_EMPTY)
+        {
+            system_call(
+                spec_id,
+                &mut db,
+                block,
+                chain_id,
+                addr,
+                Bytes::copy_from_slice(value.as_slice()),
+            )?;
+        }
+    }
+    if penalty_gwei != 0 {
+        db.adjust_balance(
+            treasury,
+            U256::from(penalty_gwei) * U256::from(GWEI_TO_WEI),
+            true,
+        )?;
+    }
+    if let Some(projection) = projection {
+        let mut data =
+            keccak256(b"setOrigin((uint64,uint64,bytes32,bytes32,bytes32,bytes32))")[..4].to_vec();
+        data.extend_from_slice(projection);
+        system_call(spec_id, &mut db, block, chain_id, origin, data.into())?;
+    }
+    let escrow = profile.addresses["L2DepositEscrow"];
+    db.access.accounts.entry(escrow).or_default();
+    ensure!(
+        db.account(escrow)?
+            .is_some_and(|account| account.code_hash == profile.deposit_escrow_hash),
+        "unapproved deposit escrow runtime"
+    );
+    ensure!(h.excess_blob_gas == Some(0), "unsupported blob environment");
     let mut meter = TransactionMeter::default();
     let mut results = Vec::with_capacity(transactions.len());
     let mut receipts = Vec::with_capacity(transactions.len());
@@ -363,7 +345,7 @@ pub(super) fn execute_block(
     let (_, _, prefix) = system_call(
         spec_id,
         &mut db,
-        block.clone(),
+        block,
         chain_id,
         profile.addresses["L2RequestHub"],
         Bytes::copy_from_slice(&keccak256(b"dequeue()")[..4]),
@@ -395,7 +377,7 @@ pub(super) fn execute_block(
         let (_, _, output) = system_call(
             spec_id,
             &mut db,
-            block.clone(),
+            block,
             chain_id,
             escrow,
             call.abi_encode().into(),
@@ -411,7 +393,7 @@ pub(super) fn execute_block(
         let (_, _, raw) = system_call(
             spec_id,
             &mut db,
-            block.clone(),
+            block,
             chain_id,
             escrow,
             call.abi_encode().into(),
@@ -449,7 +431,7 @@ pub(super) fn execute_block(
                 U256::from_be_bytes(nomination),
             ));
         }
-        let (_, _, output) = system_call(spec_id, &mut db, block.clone(), chain_id, hub, data)?;
+        let (_, _, output) = system_call(spec_id, &mut db, block, chain_id, hub, data)?;
         ensure!(
             output.is_empty(),
             "unexpected identity synchronization output"
@@ -466,7 +448,7 @@ pub(super) fn execute_block(
         let (_, _, raw) = system_call(
             spec_id,
             &mut db,
-            block.clone(),
+            block,
             chain_id,
             profile.addresses["L2Outbox"],
             Bytes::copy_from_slice(&keccak256(b"executionCheckpoint()")[..4]),
@@ -492,7 +474,9 @@ pub(super) fn execute_block(
     let mut accounts = db.materialize()?;
     let post_root = accounts.root_hash()?;
     ensure!(post_root == h.state_root, "execution root mismatch");
-    let bal = alloy_eips::eip7928::bal::Bal::from(std::mem::take(&mut db.access).into_alloy_bal());
+    let bal = alloy_eips::eip7928::bal::Bal::from(alloy_eips::eip7928::BlockAccessList::from(
+        std::mem::take(&mut db.access),
+    ));
     let mut before = paid + U256::from(penalty_gwei) * U256::from(GWEI_TO_WEI);
     for w in withdrawals {
         before += U256::from(w.amount) * U256::from(GWEI_TO_WEI);
@@ -737,6 +721,7 @@ fn distribute_key_reveal_tip(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::BlockEnv;
     use eth_trie::{EthTrie, MemoryDB};
     use std::sync::Arc;
 
@@ -819,7 +804,12 @@ mod tests {
         )?;
         assert!(output.is_empty());
         assert_eq!((execution, state), (776692, 3133440));
-        let state_budget = i64::try_from(crate::origin::STATE_BUDGET)?;
+        let state_budget = i64::try_from(
+            evm2::Version::base(profile.spec_id()?)
+                .gas_params
+                .get(evm2::version::GasId::SstoreSetState)
+                * evm2::evm::SYSTEM_MAX_SSTORES_PER_CALL,
+        )?;
         let spill = (state - state_budget).max(0) as u64;
         assert_eq!(
             crate::origin::EXECUTION_BUDGET - execution - spill,
@@ -925,29 +915,68 @@ mod tests {
     }
 
     #[test]
+    fn native_and_evm_balance_changes_share_one_access_index() -> Result<()> {
+        use alloy_consensus::{TxLegacy, transaction::Recovered};
+        use alloy_eips::eip7928::{BalanceChange, BlockAccessIndex, BlockAccessList, NonceChange};
+
+        let mut db = role_state()?;
+        let sender = Address::with_last_byte(123);
+        let recipient = Address::with_last_byte(124);
+        db.next_access_index();
+        db.adjust_balance(sender, U256::from(10), false)?;
+        let tx = Recovered::new_unchecked(
+            evm2::ethereum::TxEnvelope::Legacy(TxLegacy {
+                gas_limit: 300_000,
+                to: alloy_primitives::TxKind::Call(recipient),
+                value: U256::from(25),
+                ..Default::default()
+            }),
+            sender,
+        );
+        let executed = crate::evm(&mut db, evm2::SpecId::AMSTERDAM, 1, BlockEnv::default())
+            .transact(&tx)?
+            .detach();
+        assert!(executed.result.is_success());
+        db.commit(executed.pending_state)?;
+        // Restore the sender's pre-index balance. Its nonce write must survive.
+        db.adjust_balance(sender, U256::from(35), true)?;
+        db.adjust_balance(recipient, U256::from(5), true)?;
+        let bal = BlockAccessList::from(db.access);
+        let index = BlockAccessIndex::new(1);
+        let from = bal.iter().find(|a| a.address == sender).unwrap();
+        assert!(from.balance_changes.is_empty());
+        assert_eq!(from.nonce_changes, [NonceChange::new(index, 1)]);
+        let to = bal.iter().find(|a| a.address == recipient).unwrap();
+        assert_eq!(
+            to.balance_changes,
+            [BalanceChange::new(index, U256::from(30))]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn amsterdam_selfdestruct_preserves_value() -> Result<()> {
-        use revm::{
-            Context, ExecuteEvm, MainBuilder, MainContext, context::TxEnv,
-            primitives::hardfork::SpecId,
-        };
+        use alloy_consensus::{TxLegacy, transaction::Recovered};
         let mut db = role_state()?;
         let sender = Address::with_last_byte(123);
         let target = sender.create(0);
         let value = U256::from(1234);
         // The constructor self-destructs to its own address.
-        let tx = TxEnv::builder()
-            .caller(sender)
-            .gas_limit(1_000_000)
-            .value(value)
-            .kind(alloy_primitives::TxKind::Create)
-            .data(Bytes::from_static(&[0x30, 0xff]))
-            .build()?;
-        let ctx = Context::mainnet()
-            .modify_cfg_chained(|cfg| cfg.set_spec_and_mainnet_gas_params(SpecId::AMSTERDAM))
-            .with_db(&mut db);
-        let result = ctx.build_mainnet().transact(tx)?;
+        let tx = Recovered::new_unchecked(
+            evm2::ethereum::TxEnvelope::Legacy(TxLegacy {
+                gas_limit: 1_000_000,
+                value,
+                to: alloy_primitives::TxKind::Create,
+                input: Bytes::from_static(&[0x30, 0xff]),
+                ..Default::default()
+            }),
+            sender,
+        );
+        let result = crate::evm(&mut db, evm2::SpecId::AMSTERDAM, 1, BlockEnv::default())
+            .transact(&tx)?
+            .detach();
         assert!(result.result.is_success());
-        db.commit(result.state)?;
+        db.commit(result.pending_state)?;
         let retained = db.account(target)?.context("funded account disappeared")?;
         assert_eq!(retained.balance, value);
         assert_eq!(retained.code_hash, KECCAK_EMPTY);
