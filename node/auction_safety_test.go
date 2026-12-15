@@ -1273,8 +1273,7 @@ func TestPreResultWitnessRecovery(t *testing.T) {
 				receipt = binary.BigEndian.AppendUint64([]byte("prepared-delivery/"), o.Height)
 			} else {
 				_, raw, err = v.ReceivedDelivery(o.Height, 0)
-				receipt = binary.BigEndian.AppendUint64([]byte("received/"), o.Height)
-				receipt = binary.BigEndian.AppendUint64(append(receipt, byte(protocol.SelectionSigning)), 0)
+				receipt = receivedDeliveryKey(o.Height, 0)
 			}
 			if err != nil || len(raw) == 0 {
 				t.Fatal("missing receipt", err)
@@ -1461,6 +1460,113 @@ func TestCorruptUnsignedNoticeRecovery(t *testing.T) {
 			result, err := n.ProduceAuction(t.Context(), &clock, v, nil)
 			if !errors.Is(err, storage.ErrConflictingSigningIntent) || !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || len(result) != 0 || n.Head() != head {
 				t.Fatal("unsafe unsigned Notice recovery", err)
+			}
+		})
+	}
+}
+
+func TestSealedResultRecoveryJournal(t *testing.T) {
+	img := testgenesis.Approved(t)
+	for _, tc := range []struct {
+		name          string
+		kind          protocol.CommitResult
+		clearRecovery bool
+		intact        bool
+		round         uint64
+	}{
+		{name: "NORMAL original window missing receipt", kind: protocol.Normal, round: 0},
+		{name: "NORMAL intact", kind: protocol.Normal, round: 1, intact: true},
+		{name: "NORMAL cleared recovery", kind: protocol.Normal, round: 1, clearRecovery: true},
+		{name: "NORMAL missing receipt", kind: protocol.Normal, round: 1},
+		{name: "INVALID_PAYLOAD missing receipt", kind: protocol.InvalidPayload, round: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newRequestNodes(t, img)
+			head := f.n.Head()
+			dir := t.TempDir()
+			v := validatorSigner(t, dir, 1)
+			defer func() { _ = v.Close() }()
+			offer := consensus.Offer{Signer: f.seq, Input: protocol.Input{BidGwei: 1}}
+			if tc.kind == protocol.InvalidPayload {
+				offer = f.committedCandidate(0, f.seq, []byte{0xff}, common.Hash{})
+			}
+			if tc.round > 0 {
+				deliver := offer.Deliver
+				outage := errors.New("delivery interrupted")
+				offer.Deliver = func(_ context.Context, sel protocol.SignedSelection, _ protocol.DeliveryRecovery) (consensus.Delivery, error) {
+					f.clock = testClock(sel.Selection.RevealDeadline + 1)
+					return consensus.Delivery{}, outage
+				}
+				if _, err := f.n.ProduceAuction(t.Context(), &f.clock, v, []consensus.Offer{offer}); !errors.Is(err, outage) {
+					t.Fatal(err)
+				}
+				offer.Deliver = deliver
+			}
+			interruptResultReservation(t, f.n, &f.clock, v, offer)
+			header, materials, err := v.Intent(1, protocol.ResultSigning)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sealed, err := rolesigner.DecodeResultMaterials(header, materials)
+			if err != nil || sealed.Recovery.RecoveryRound != tc.round || sealed.Record.Header.Kind != uint8(tc.kind) {
+				t.Fatal("wrong sealed duty", err)
+			}
+			if err := v.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if tc.intact {
+				v = validatorSigner(t, dir, 1)
+				raw, err := f.n.ProduceAuction(t.Context(), &f.clock, v, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r, err := protocol.DecodeRecord(raw)
+				if err != nil || r.Header != sealed.Record.Header {
+					t.Fatal("wrong recovered Result", err)
+				}
+				if err := v.CheckInstalledDecision(r); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			db, err := storage.OpenSignerJournal(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.clearRecovery {
+				key := append(binary.BigEndian.AppendUint64([]byte{byte(protocol.ResultSigning)}, 1), 0)
+				row, err := db.Get(key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sealed.Recovery = protocol.DeliveryRecovery{}
+				changed, err := protocol.MarshalSSZ(sealed)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Put(key, append(row[:len(row)-len(materials)], changed...)); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := db.Delete(receivedDeliveryKey(1, tc.round)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			v = validatorSigner(t, dir, 1)
+			if err := f.val.CheckInstalledDecision(&sealed.Record); err != nil {
+				t.Fatal("unrelated journal rejected import", err)
+			}
+			if err := v.CheckInstalledDecision(&sealed.Record); !errors.Is(err, storage.ErrConflictingSigningIntent) {
+				t.Error("accepted inconsistent local Result history", err)
+			}
+			v.OnSigningStage = func(p protocol.SigningPurpose, stage string) { t.Errorf("unexpected %s %s", p, stage) }
+			raw, err := f.n.ProduceAuction(t.Context(), &f.clock, v, nil)
+			if !errors.Is(err, storage.ErrConflictingSigningIntent) || !errors.Is(err, consensus.ErrSafetyHalt) || !f.n.Halted() || len(raw) != 0 || f.n.Head() != head {
+				t.Fatal("unsafe sealed Result recovery", err)
 			}
 		})
 	}

@@ -353,8 +353,7 @@ func TestTruncatedTimelyDeliveryCannotBecomeNoReveal(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				key := binary.BigEndian.AppendUint64([]byte("received/"), 1)
-				key = binary.BigEndian.AppendUint64(append(key, byte(protocol.SelectionSigning)), 0)
+				key := receivedDeliveryKey(1, 0)
 				row, err := db.Get(key)
 				if err != nil {
 					t.Fatal(err)
@@ -394,4 +393,9 @@ func TestTruncatedTimelyDeliveryCannotBecomeNoReveal(t *testing.T) {
 			}
 		})
 	}
+}
+
+func receivedDeliveryKey(height, round uint64) []byte {
+	key := binary.BigEndian.AppendUint64([]byte("received/"), height)
+	return binary.BigEndian.AppendUint64(append(key, byte(protocol.SelectionSigning)), round)
 }

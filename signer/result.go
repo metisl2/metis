@@ -58,17 +58,12 @@ func (s *Signer) prepareResult(slot storage.SigningSlot, header []byte, r *proto
 		if !bytes.Equal(header, savedHeader) || !bytes.Equal(request, sealedRecord) || sealed.Recovery.RecoveryRound != expectedRound {
 			return nil, storage.ErrConflictingSigningIntent
 		}
-		if err := s.checkSealedNotice(r.Open.Height, sealed.Recovery); err != nil {
+		replay, err := r.ReplayInputs()
+		if err != nil {
 			return nil, err
 		}
-		if r.Header.Kind == uint8(protocol.NoReveal) {
-			replay, err := r.ReplayInputs()
-			if err != nil {
-				return nil, err
-			}
-			if err := s.checkDelivery(&replay, nil, &sealed.Recovery); err != nil {
-				return nil, err
-			}
+		if err := s.checkReplayAuthorization(&replay, &sealed.Recovery, r.KeyRevealWitnesses); err != nil {
+			return nil, err
 		}
 		return saved, nil
 	}
@@ -334,7 +329,9 @@ type decisionConflict struct{ error }
 
 func (decisionConflict) Unwrap() error { return storage.ErrConflictingSigningIntent }
 
-func (s *Signer) checkReplayAuthorization(r *protocol.ReplayRecord, required *protocol.DeliveryRecovery) error {
+// A local sealed Result requires its exact window and receipt, including
+// round zero. Imported decisions without a local duty may lack a receipt.
+func (s *Signer) checkReplayAuthorization(r *protocol.ReplayRecord, required *protocol.DeliveryRecovery, witnesses []protocol.KeyRevealSidecar) error {
 	h := r.Open.Height
 	round, err := storage.LatestNoticeRound(s.db, h)
 	if err != nil {
@@ -342,7 +339,7 @@ func (s *Signer) checkReplayAuthorization(r *protocol.ReplayRecord, required *pr
 	}
 	var notice *protocol.SignedRecoveryNotice
 	if required != nil {
-		if required.Notice == nil || required.RecoveryRound != round || required.WindowStart(r.Selection) != r.Body.DecisionWindowStart {
+		if required.RecoveryRound != round || required.WindowStart(r.Selection) != r.Body.DecisionWindowStart {
 			return storage.ErrConflictingSigningIntent
 		}
 		if err := s.checkSealedNotice(h, *required); err != nil {
@@ -361,7 +358,7 @@ func (s *Signer) checkReplayAuthorization(r *protocol.ReplayRecord, required *pr
 			return decisionConflict{errors.New("installed result conflicts with durable Notice")}
 		}
 	}
-	return s.checkDelivery(r, nil, required)
+	return s.checkDelivery(r, witnesses, required)
 }
 
 // A durable receipt closes its round. Inspect local judgments independently of

@@ -736,20 +736,7 @@ func TestSealedNoRevealMissingNoticeSignature(t *testing.T) {
 			clock := testClock(head.Time)
 			offer := interruptFirstDelivery(t, n, &clock, v, s)
 			if stage == "intent" {
-				const stop = "Result reserved"
-				v.OnSigningStage = func(p protocol.SigningPurpose, step string) {
-					if p == protocol.ResultSigning && step == "intent" {
-						panic(stop)
-					}
-				}
-				func() {
-					defer func() {
-						if recover() != stop {
-							t.Fatal("did not interrupt Result reservation")
-						}
-					}()
-					_, _ = n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{offer})
-				}()
+				interruptResultReservation(t, n, &clock, v, offer)
 			} else if _, err := n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{offer}); err != nil {
 				t.Fatal(err)
 			}
@@ -811,6 +798,22 @@ func TestSealedNoRevealMissingNoticeSignature(t *testing.T) {
 			}
 		})
 	}
+}
+
+func interruptResultReservation(t *testing.T, n *Node, clock *testClock, v *rolesigner.Signer, offer consensus.Offer) {
+	t.Helper()
+	const stop = "Result reserved"
+	v.OnSigningStage = func(p protocol.SigningPurpose, step string) {
+		if p == protocol.ResultSigning && step == "intent" {
+			panic(stop)
+		}
+	}
+	defer func() {
+		if recover() != stop {
+			t.Fatal("did not interrupt Result reservation")
+		}
+	}()
+	_, _ = n.ProduceAuction(t.Context(), clock, v, []consensus.Offer{offer})
 }
 
 func interruptFirstDelivery(t *testing.T, n *Node, clock *testClock, v, s *rolesigner.Signer) consensus.Offer {
