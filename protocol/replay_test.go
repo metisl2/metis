@@ -80,6 +80,11 @@ func TestReplayRecordEqualInputs(t *testing.T) {
 			// Self-comparison distinguishes invalid records from ordinary mismatches.
 			for _, pair := range [][2]*ReplayRecord{{tc.a, tc.b}, {tc.b, tc.a}, {tc.b, tc.b}} {
 				a, b := pair[0], pair[1]
+				left, leftErr := HashTreeRoot(&a.Body)
+				right, rightErr := HashTreeRoot(&b.Body)
+				if leftErr == nil && rightErr == nil && a.Body.Equal(b.Body) != (left == right) {
+					t.Fatal("body comparison differs from canonical root comparison")
+				}
 				want := equalInputsSSZ(a, b)
 				if got := a.EqualInputs(b); got != want {
 					t.Fatalf("EqualInputs = %v, SSZ = %v (same record: %v)", got, want, a == b)

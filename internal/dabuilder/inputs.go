@@ -143,13 +143,8 @@ func rangeFacts(n *metisnode.Node, m da.BatchManifest, records []protocol.Replay
 		if err != nil {
 			return nil, err
 		}
-		expected, err := protocol.MarshalSSZ(&inputs)
-		if err != nil {
-			return nil, err
-		}
-		actual, err := protocol.MarshalSSZ(decoded)
-		if err != nil || !bytes.Equal(expected, actual) {
-			return nil, errors.Join(err, errors.New("replay inputs differ from installed history"))
+		if !inputs.EqualInputs(decoded) {
+			return nil, errors.New("replay inputs differ from installed history")
 		}
 		input, err := n.SourceInput(decoded.Open.PublicationPlan)
 		if err != nil {

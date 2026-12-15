@@ -27,18 +27,19 @@ func (r *ReplayRecord) EqualInputs(other *ReplayRecord) bool {
 		return r == other
 	}
 
-	// KeyRevealFault accepts explicit None, but canonical evidence uses nil.
-	for _, input := range []*ReplayRecord{r, other} {
-		fault, err := input.Body.KeyRevealFault()
-		if err != nil || (fault == nil && input.Body.Evidence.Data != nil) || len(input.OriginalInput) > MaxCandidateBytes {
-			return false
-		}
+	if len(r.OriginalInput) > MaxCandidateBytes || len(other.OriginalInput) > MaxCandidateBytes {
+		return false
 	}
-
-	// Evidence.Data is now either nil or a comparable KeyRevealFaultLocator.
-	return r.Open == other.Open && r.Winner == other.Winner &&
-		r.Selection == other.Selection && r.Header == other.Header &&
-		r.Body == other.Body && bytes.Equal(r.OriginalInput, other.OriginalInput)
+	if r.Open != other.Open || r.Winner != other.Winner || r.Selection != other.Selection ||
+		r.Header != other.Header || !r.Body.Equal(other.Body) {
+		return false
+	}
+	// Identical bodies need only one canonicality check. SSZ encodes None as nil.
+	fault, err := r.Body.KeyRevealFault()
+	if err != nil || (fault == nil && r.Body.Evidence.Data != nil) {
+		return false
+	}
+	return bytes.Equal(r.OriginalInput, other.OriginalInput)
 }
 
 type ReplayBid struct {

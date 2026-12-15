@@ -147,3 +147,46 @@ func TestCompatibleDecisionWindow(t *testing.T) {
 		}
 	}
 }
+
+func TestResultBodyEqual(t *testing.T) {
+	missing := protocol.ResultBody{Predicate: protocol.InvalidKeyRevealPredicate}
+	invalid := protocol.ResultBody{
+		Predicate: protocol.InvalidKeyRevealPredicate,
+		Evidence: protocol.DecisionEvidence{Variant: protocol.KeyRevealFaultEvidenceSelector,
+			Data: protocol.KeyRevealFaultLocator{Index: protocol.MaxKeyRevealsPerCandidate, Stage: protocol.KeyRevealFaultPoP}},
+	}
+	for _, body := range []protocol.ResultBody{missing, invalid} {
+		if !body.Equal(body) {
+			t.Fatal("identical fields compared unequal")
+		}
+		if _, err := body.KeyRevealFault(); err != protocol.ErrKeyRevealFaultLocator {
+			t.Fatalf("invalid evidence passed validation: %v", err)
+		}
+		if _, err := body.MarshalSSZ(); err != protocol.ErrKeyRevealFaultLocator {
+			t.Fatalf("invalid evidence passed encoding: %v", err)
+		}
+	}
+
+	locator := protocol.KeyRevealFaultLocator{Stage: protocol.KeyRevealFaultPoP}
+	fault := protocol.DecisionEvidence{Variant: protocol.KeyRevealFaultEvidenceSelector, Data: locator}
+	unknown := protocol.DecisionEvidence{Data: []byte{1}}
+	for _, tc := range []struct {
+		name        string
+		left, right protocol.DecisionEvidence
+		want        bool
+	}{
+		{"same locator", fault, fault, true},
+		{"different locator", fault, protocol.DecisionEvidence{Variant: fault.Variant, Data: protocol.KeyRevealFaultLocator{Stage: protocol.KeyRevealFaultSequence}}, false},
+		{"different selector", fault, protocol.DecisionEvidence{Data: locator}, false},
+		{"different type", fault, protocol.DecisionEvidence{Variant: fault.Variant, Data: []byte{1}}, false},
+		{"unsupported slices", unknown, protocol.DecisionEvidence{Data: []byte{1}}, false},
+		{"different slices", unknown, protocol.DecisionEvidence{Data: []byte{2}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := protocol.ResultBody{Evidence: tc.left}, protocol.ResultBody{Evidence: tc.right}
+			if a.Equal(b) != tc.want || b.Equal(a) != tc.want {
+				t.Fatalf("expected equality in both directions to be %v", tc.want)
+			}
+		})
+	}
+}

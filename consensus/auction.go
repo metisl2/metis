@@ -480,7 +480,7 @@ func (n Round) RecoverResult(ctx context.Context, s *rolesigner.Signer) ([]byte,
 	if err != nil {
 		return nil, err
 	}
-	if h != r.Header || !SameBody(body, r.Body) {
+	if h != r.Header || !body.Equal(r.Body) {
 		return nil, errors.Join(storage.ErrConflictingSigningIntent, errors.New("sealed result differs from replay"))
 	}
 	r.Signature, err = s.SignResult(ctx, r, intent.Recovery.RecoveryRound)

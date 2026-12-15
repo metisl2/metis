@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"math"
+	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
 
@@ -47,20 +48,21 @@ func (s *Signer) prepareResult(slot storage.SigningSlot, header []byte, r *proto
 		if err != nil {
 			return nil, err
 		}
-		sealedRecord, err := protocol.MarshalSSZ(&sealed.Record)
-		if err != nil {
-			return nil, err
-		}
-		request, err := protocol.MarshalSSZ(r)
-		if err != nil {
-			return nil, err
-		}
-		if !bytes.Equal(header, savedHeader) || !bytes.Equal(request, sealedRecord) || sealed.Recovery.RecoveryRound != expectedRound {
+		frozen := &sealed.Record
+		// A retry must also match the detached materials omitted by ReplayInputs.
+		if !bytes.Equal(header, savedHeader) || sealed.Recovery.RecoveryRound != expectedRound ||
+			!bytes.Equal(r.Signature, frozen.Signature) || !bytes.Equal(r.Winner.Signature, frozen.Winner.Signature) ||
+			!slices.EqualFunc(r.SignerKeys, frozen.SignerKeys, protocol.SigningKey.Equal) ||
+			!slices.EqualFunc(r.KeyRevealWitnesses, frozen.KeyRevealWitnesses, protocol.KeyRevealSidecar.Equal) {
 			return nil, storage.ErrConflictingSigningIntent
 		}
 		replay, err := r.ReplayInputs()
 		if err != nil {
 			return nil, err
+		}
+		prior, err := frozen.ReplayInputs()
+		if err != nil || !prior.EqualInputs(&replay) {
+			return nil, storage.ErrConflictingSigningIntent
 		}
 		if err := s.checkReplayAuthorization(&replay, sealed); err != nil {
 			return nil, err
@@ -495,7 +497,7 @@ func checkDeliveredCandidate(r *protocol.ReplayRecord, observed []byte, local *R
 	}
 	for i, supplied := range witnesses {
 		saved := delivery.KeyRevealWitnesses[i]
-		if saved.Reveal != supplied.Reveal || !bytes.Equal(saved.PublicKey, supplied.PublicKey) || !bytes.Equal(saved.Proof, supplied.Proof) {
+		if !saved.Equal(supplied) {
 			return decisionConflict{errors.New("result differs from durable delivery witness")}
 		}
 	}

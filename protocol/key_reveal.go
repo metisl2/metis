@@ -45,6 +45,10 @@ type KeyRevealSidecar struct {
 	Proof     []byte `ssz-max:"65536"`
 }
 
+func (s KeyRevealSidecar) Equal(other KeyRevealSidecar) bool {
+	return s.Reveal == other.Reveal && bytes.Equal(s.PublicKey, other.PublicKey) && bytes.Equal(s.Proof, other.Proof)
+}
+
 func NewKeyRevealSidecar(network NetworkInstanceID, sequence uint64, algorithm uint16, publicKey, proof []byte) (KeyRevealSidecar, error) {
 	if len(publicKey) > MaxKeyPublicBytes {
 		return KeyRevealSidecar{}, ErrKeyRevealUnavailable

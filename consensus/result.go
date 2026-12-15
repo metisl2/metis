@@ -40,7 +40,7 @@ func (round Round) Verify(ctx context.Context, r *protocol.Record, domain protoc
 	if err != nil {
 		return VerifiedResult{}, err
 	}
-	if !SameBody(body, r.Body) {
+	if !body.Equal(r.Body) {
 		return VerifiedResult{}, errors.New("result body differs from replay")
 	}
 	inputs, err := r.ReplayInputs()
@@ -137,15 +137,6 @@ func (round Round) replayResult(h protocol.ResultHeader, native state.BidState, 
 		e, root = c.Block.NumberU64(), c.Block.Root()
 	}
 	return VerifiedResult{protocol.Head{H: h.Height, E: e, Time: h.Time, BlockID: common.Hash(id), ConsensusRoot: h.ConsensusRoot, ExecutionHash: h.ExecutionHash, ExecutionRoot: root}, native, c}, nil
-}
-
-func SameBody(a, b protocol.ResultBody) bool {
-	x, err := protocol.HashTreeRoot(&a)
-	if err != nil {
-		return false
-	}
-	y, err := protocol.HashTreeRoot(&b)
-	return err == nil && x == y
 }
 
 type VerifiedResult struct {

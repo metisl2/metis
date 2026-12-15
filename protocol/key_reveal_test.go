@@ -205,3 +205,23 @@ func BenchmarkReplayAuthentication(b *testing.B) {
 		})
 	}
 }
+
+func TestKeyRevealSidecarEqual(t *testing.T) {
+	original := KeyRevealSidecar{Reveal: KeyRevealCommitment{Sequence: 1}, PublicKey: []byte{2}, Proof: []byte{3}}
+	for _, tc := range []struct {
+		name  string
+		other KeyRevealSidecar
+		want  bool
+	}{
+		{"same", KeyRevealSidecar{original.Reveal, bytes.Clone(original.PublicKey), bytes.Clone(original.Proof)}, true},
+		{"commitment", KeyRevealSidecar{KeyRevealCommitment{Sequence: 2}, original.PublicKey, original.Proof}, false},
+		{"key", KeyRevealSidecar{original.Reveal, []byte{4}, original.Proof}, false},
+		{"proof", KeyRevealSidecar{original.Reveal, original.PublicKey, []byte{4}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := original.Equal(tc.other); got != tc.want {
+				t.Fatalf("Equal = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

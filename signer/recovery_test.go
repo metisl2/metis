@@ -601,6 +601,46 @@ func TestCanceledResponsePersistsRemoteSignature(t *testing.T) {
 	}
 }
 
+func TestResultRetryRequiresFrozenRecord(t *testing.T) {
+	private, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := testkeys.Key{Private: private}
+	dir := t.TempDir()
+	r := sealSelectionForResult(t, dir, key, true, nil)
+	s, err := signer.Open(dir, key.Backend(), key.PublicKey(), l1source.ArchivedFacts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	signed, err := s.SignResult(t.Context(), r, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*protocol.Record)
+	}{
+		{"candidate", func(v *protocol.Record) { v.OriginalInput = []byte{1} }},
+		{"bid signature", func(v *protocol.Record) { v.Winner.Signature = protocol.NativeSignature{1} }},
+		{"result signature", func(v *protocol.Record) { v.Signature = signed }},
+		{"signer keys", func(v *protocol.Record) { v.SignerKeys = []protocol.SigningKey{key.PublicKey()} }},
+		{"reveal witnesses", func(v *protocol.Record) { v.KeyRevealWitnesses = []protocol.KeyRevealSidecar{{}} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			retry := *r
+			tc.change(&retry)
+			if sig, err := s.SignResult(t.Context(), &retry, 0); !errors.Is(err, storage.ErrConflictingSigningIntent) || len(sig) != 0 {
+				t.Fatalf("changed record returned %d signature bytes, err = %v", len(sig), err)
+			}
+		})
+	}
+	if sig, err := s.SignResult(t.Context(), r, 0); err != nil || !bytes.Equal(sig, signed) {
+		t.Fatalf("exact retry failed to recover the frozen signature: %v", err)
+	}
+}
+
 func sealSelectionForResult(t *testing.T, dir string, key testkeys.Key, closeWindow bool, candidate []byte) *protocol.Record {
 	t.Helper()
 	s, err := signer.Open(dir, key.Backend(), key.PublicKey(), l1source.ArchivedFacts{})
