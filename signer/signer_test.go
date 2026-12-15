@@ -250,7 +250,7 @@ func TestReplayDeliveryJudgmentWindow(t *testing.T) {
 			if err := storage.StoreReceivedDelivery(db, 1, 1, tc.at, receipt); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.checkDelivery(&r, nil); (err == nil) != tc.valid {
+			if err := s.checkDelivery(&r, nil, nil); (err == nil) != tc.valid {
 				t.Fatalf("delivery at %d: %v", tc.at, err)
 			}
 		})

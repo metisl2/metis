@@ -1318,7 +1318,16 @@ func TestPreResultWitnessRecovery(t *testing.T) {
 				if err != nil || !bytes.HasSuffix(entry, raw) {
 					t.Fatal("wrong journal entry", err)
 				}
-				if err := errors.Join(db.Put(key, append(bytes.TrimSuffix(entry, raw), changed...)), db.Close()); err != nil {
+				// Re-encode the receipt length so missing and extra witnesses
+				// reach the commitment checks after decoding the journal.
+				if dir == vDir && !tc.prepared {
+					if err = db.Delete(key); err == nil {
+						err = storage.StoreReceivedDelivery(db, o.Height, 0, binary.LittleEndian.Uint64(entry), changed)
+					}
+				} else {
+					err = db.Put(key, append(bytes.TrimSuffix(entry, raw), changed...))
+				}
+				if err := errors.Join(err, db.Close()); err != nil {
 					t.Fatal(err)
 				}
 			}

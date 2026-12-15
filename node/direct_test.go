@@ -594,3 +594,108 @@ func TestBidIntakeClosureFailure(t *testing.T) {
 		t.Fatal("wrong replacement decision", err)
 	}
 }
+
+type emptyDirect struct {
+	*interruptDirect
+	clock  *interruptDeliveryClock
+	cancel context.CancelFunc
+}
+
+func (d emptyDirect) Reveal(_ context.Context, delivery consensus.DirectDelivery) (*protocol.CircuitWindow, error) {
+	start := delivery.Record.Selection.SignedTime
+	if notice := delivery.Record.Recovery.Notice; notice != nil {
+		start = notice.Notice.NoticeTime
+	}
+	end := delivery.Deadline + 1
+	d.clock.testClock = testClock(end)
+	d.clock.onWait = d.cancel
+	const second = uint64(time.Second)
+	return &protocol.CircuitWindow{Gateway: []byte("gateway"), Winner: []byte("winner"), SentNanos: start * second, ReadyNanos: start * second, ClosedNanos: end * second, ElapsedNanos: (end - start) * second, Probes: 20}, nil
+}
+
+func TestDirectAbsenceRecovery(t *testing.T) {
+	img := testgenesis.Approved(t)
+	for _, mode := range []string{"intact", "recovery", "missing", "wrong selection", "short window", "missing after signing"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			n := installed(t, t.TempDir(), img)
+			dir := t.TempDir()
+			v, s := validatorSigner(t, dir, 1), sequencerSigner(t, t.TempDir(), 2)
+			defer func() { _ = n.Close(); _ = s.Close(); _ = v.Close() }()
+			head := n.Head()
+			clock := interruptDeliveryClock{testClock: testClock(head.Time)}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			d := &emptyDirect{interruptDirect: &interruptDirect{n: n, s: s, clock: &clock}, clock: &clock}
+			signed := mode == "missing after signing"
+			if !signed {
+				d.cancel = cancel
+			}
+			var round uint64
+			if mode == "recovery" {
+				round = 1
+				outage := errors.New("service interrupted")
+				offer := consensus.Offer{Index: 0, Signer: s, Input: protocol.Input{BidGwei: 1}, Deliver: func(_ context.Context, sel protocol.SignedSelection, _ protocol.DeliveryRecovery) (consensus.Delivery, error) {
+					clock.testClock = testClock(sel.Selection.RevealDeadline + 1)
+					return consensus.Delivery{}, outage
+				}}
+				if _, err := n.ProduceAuction(ctx, &clock, v, []consensus.Offer{offer}); !errors.Is(err, outage) {
+					t.Fatal(err)
+				}
+			}
+			_, err := n.ProduceAuction(ctx, &clock, v, []consensus.Offer{{Index: 0, Direct: d}})
+			if signed && err != nil || !signed && !errors.Is(err, context.Canceled) {
+				t.Fatal("unexpected production outcome", err)
+			}
+			if err := v.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db, err := storage.OpenSignerJournal(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			facts, err := storage.ReadCircuitJudgment(db, 1, round)
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := binary.BigEndian.AppendUint64([]byte("circuit/received/"), 1)
+			key = binary.BigEndian.AppendUint64(append(key, byte(protocol.SelectionSigning)), round)
+			switch mode {
+			case "missing", "missing after signing":
+				err = db.Delete(key)
+			case "wrong selection", "short window":
+				if mode == "wrong selection" {
+					facts.Selection[0] ^= 1
+				} else {
+					facts.Window.ElapsedNanos = 0
+				}
+				raw, encodeErr := protocol.MarshalSSZ(&facts)
+				if encodeErr != nil {
+					t.Fatal(encodeErr)
+				}
+				err = db.Put(key, raw)
+			}
+			if err := errors.Join(err, db.Close()); err != nil {
+				t.Fatal(err)
+			}
+			v = validatorSigner(t, dir, 1)
+			result, err := n.ProduceAuction(t.Context(), &clock.testClock, v, nil)
+			if mode == "intact" || mode == "recovery" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				r, err := protocol.DecodeRecord(result)
+				if err != nil || r.Header.Kind != uint8(protocol.NoReveal) {
+					t.Fatal("lost absence judgment", err)
+				}
+				return
+			}
+			if !errors.Is(err, storage.ErrConflictingSigningIntent) || !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || n.Head() != head || len(result) != 0 {
+				t.Fatal("unsafe absence recovery", err)
+			}
+			if body, _, err := v.Intent(1, protocol.ResultSigning); err != nil || (body != nil) != signed {
+				t.Fatal("changed Result duty", err)
+			}
+		})
+	}
+}

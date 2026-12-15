@@ -3,6 +3,7 @@ package node
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"os"
 	"os/exec"
@@ -12,6 +13,7 @@ import (
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/storage"
 )
 
 func TestDeliveryCutoff(t *testing.T) {
@@ -297,6 +299,98 @@ func TestDeliveryDecisionClockRollback(t *testing.T) {
 			}
 			if n.native.Members[0].JailUntil != healthy.Now()+n.native.JailSeconds {
 				t.Fatal("jail ignored final time")
+			}
+		})
+	}
+}
+
+func TestTruncatedTimelyDeliveryCannotBecomeNoReveal(t *testing.T) {
+	img := testgenesis.Approved(t)
+	for _, mode := range []string{"deadline", "truncated", "clock rollback"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			n := installed(t, t.TempDir(), img)
+			dir := t.TempDir()
+			v, s := validatorSigner(t, dir, 1), sequencerSigner(t, t.TempDir(), 2)
+			defer func() { _ = n.Close(); _ = s.Close(); _ = v.Close() }()
+			head := n.Head()
+			clock := interruptDeliveryClock{testClock: testClock(head.Time)}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var deadline uint64
+			input := protocol.Input{BidGwei: 10}
+			raw, err := protocol.MarshalSSZ(&input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			offer := consensus.Offer{Index: 0, Signer: s, Input: input, Deliver: func(_ context.Context, sel protocol.SignedSelection, _ protocol.DeliveryRecovery) (consensus.Delivery, error) {
+				deadline = sel.Selection.RevealDeadline
+				clock.testClock = testClock(deadline)
+				if mode == "clock rollback" {
+					clock.testClock += 8
+				} else {
+					clock.onWait = cancel
+				}
+				return consensus.Delivery{OriginalInput: raw}, nil
+			}}
+			_, err = n.ProduceAuction(ctx, &clock, v, []consensus.Offer{offer})
+			if mode == "clock rollback" {
+				at, saved, readErr := v.PreparedDelivery(1)
+				if err == nil || readErr != nil || at != deadline+8 || len(saved) == 0 {
+					t.Fatal("missing prepared candidate", err, readErr)
+				}
+			} else {
+				at, saved, readErr := v.ReceivedDelivery(1, 0)
+				if !errors.Is(err, context.Canceled) || readErr != nil || at != deadline || len(saved) == 0 {
+					t.Fatal("missing timely candidate", err, readErr)
+				}
+			}
+			if err := v.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "truncated" {
+				db, err := storage.OpenSignerJournal(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				key := binary.BigEndian.AppendUint64([]byte("received/"), 1)
+				key = binary.BigEndian.AppendUint64(append(key, byte(protocol.SelectionSigning)), 0)
+				row, err := db.Get(key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := errors.Join(db.Put(key, row[:8]), db.Close()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			v = validatorSigner(t, dir, 1)
+			now := testClock(deadline + 1)
+			result, err := n.ProduceAuction(t.Context(), &now, v, nil)
+			if mode == "truncated" {
+				if !errors.Is(err, storage.ErrConflictingSigningIntent) || !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || n.Head() != head || len(result) != 0 {
+					t.Errorf("unsafe deadline recovery: %v, result bytes %d", err, len(result))
+				}
+				if intent, _, err := v.Intent(1, protocol.ResultSigning); err != nil || intent != nil {
+					t.Fatal("reserved Result", err)
+				}
+				return
+			}
+			if mode == "clock rollback" {
+				if err == nil || len(result) != 0 || n.Halted() {
+					t.Fatal("expected retryable rollback", err)
+				}
+				if intent, _, err := v.Intent(1, protocol.NoticeSigning, 1); err != nil || intent != nil {
+					t.Fatal("reserved premature Notice", err)
+				}
+				now = testClock(deadline + 8)
+				result, err = n.ProduceAuction(t.Context(), &now, v, nil)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := protocol.DecodeRecord(result)
+			if err != nil || r.Header.Kind != uint8(protocol.Normal) || !bytes.Equal(r.OriginalInput, raw) {
+				t.Fatal("lost candidate", err)
 			}
 		})
 	}

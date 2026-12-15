@@ -56,9 +56,12 @@ func (n *Auction) deliver(ctx context.Context, clock Clock, s *rolesigner.Signer
 	if err != nil {
 		return 0, err
 	}
+	if receipt.prepared && now < receipt.at {
+		return 0, errors.New("clock precedes prepared delivery")
+	}
 	if now > end {
 		round++
-		if err = openRecovery(s, ctx, clock, offers, r, round, end, receipt.prepared); err != nil {
+		if err = openRecovery(s, ctx, clock, offers, r, round, end, receipt); err != nil {
 			return 0, err
 		}
 		start, end, err = n.RevealWindow(r)
@@ -93,8 +96,8 @@ func (n *Auction) publishRecovery(ctx context.Context, r *protocol.AuctionRecord
 	return nil
 }
 
-func openRecovery(s *rolesigner.Signer, ctx context.Context, clock Clock, offers []Offer, r *protocol.AuctionRecord, round, end uint64, prepared bool) error {
-	if !prepared {
+func openRecovery(s *rolesigner.Signer, ctx context.Context, clock Clock, offers []Offer, r *protocol.AuctionRecord, round, end uint64, receipt deliveryReceipt) error {
+	if !receipt.prepared {
 		winner, err := selectedOffer(offers, &r.Winner.Bid)
 		if err != nil {
 			return err
@@ -106,7 +109,7 @@ func openRecovery(s *rolesigner.Signer, ctx context.Context, clock Clock, offers
 		}
 	}
 	now := clock.Now()
-	if now <= end {
+	if now <= end || now < receipt.at {
 		return errors.New("recovery clock moved backwards")
 	}
 	if round == 0 {
@@ -368,7 +371,7 @@ func (n *Auction) receiveDirect(ctx context.Context, clock Clock, s *rolesigner.
 	}
 	at := clock.Now()
 	authorized := deliveryAuthorizedAt(r)
-	if resumed || interrupted || serviceStart != authorized || !coversDeliveryWindow(window, authorized, start, end, at) {
+	if resumed || interrupted || serviceStart != authorized || !window.CoversDeliveryWindow(authorized, start, end, at) {
 		return deliveryReceipt{}, errors.New("incomplete circuit window")
 	}
 	facts := protocol.CircuitJudgment{Auction: r.Selection.AuctionID, Selection: selection, Recovery: recovery, Window: *window}

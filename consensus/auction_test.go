@@ -232,7 +232,7 @@ func TestDeliveryTimingBoundaries(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			window := valid
 			tc.change(&window)
-			if got := coversDeliveryWindow(&window, 10, 11, 13, 14); got != tc.want {
+			if got := window.CoversDeliveryWindow(10, 11, 13, 14); got != tc.want {
 				t.Fatalf("covered %v, want %v", got, tc.want)
 			}
 		})

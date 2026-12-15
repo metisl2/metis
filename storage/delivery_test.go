@@ -19,7 +19,12 @@ func TestDeliveryReceiptEncoding(t *testing.T) {
 		invalid bool
 	}{
 		{"absent", nil, false},
-		{"empty judgment", []byte{19, 0, 0, 0, 0, 0, 0, 0}, false},
+		{"empty judgment", encodeDelivery(19, localAbsence, nil), false},
+		{"timestamp only", []byte{19, 0, 0, 0, 0, 0, 0, 0}, true},
+		{"truncated payload", encodeDelivery(19, candidateReceipt, []byte{1, 2})[:receiptHeaderBytes+1], true},
+		{"empty candidate", encodeDelivery(19, candidateReceipt, nil), true},
+		{"absence with payload", encodeDelivery(19, circuitAbsence, []byte{1}), true},
+		{"unknown kind", encodeDelivery(19, 99, nil), true},
 		{"truncated timestamp", []byte{19}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -81,7 +86,13 @@ func TestDeliveryReadRetry(t *testing.T) {
 		if _, _, err := read(db); !errors.Is(err, ErrConflictingSigningIntent) {
 			t.Fatalf("truncated delivery prepared=%t: %v", prepared, err)
 		}
-		if err := db.Put(key, encodeDelivery(19, []byte{7})); err != nil {
+		var err error
+		if prepared {
+			err = StorePreparedDelivery(db, 1, 19, []byte{7})
+		} else {
+			err = db.Put(key, encodeDelivery(19, candidateReceipt, []byte{7}))
+		}
+		if err != nil {
 			t.Fatal(err)
 		}
 		outage := errors.New("read interrupted")
@@ -161,5 +172,39 @@ func TestRetireCircuitActualNotice(t *testing.T) {
 				t.Fatal("retired a circuit with a conflicting notice")
 			}
 		})
+	}
+}
+
+func TestCircuitAbsenceEvidence(t *testing.T) {
+	db := memorydb.New()
+	defer func() { _ = db.Close() }()
+	var r protocol.ReplayRecord
+	r.Open.Height = 1
+	r.Selection.SignedTime = 10
+	selection, err := r.Selection.SelectionID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovery := protocol.DeliveryRecovery{}
+	if _, err := BeginCircuit(db, 1, r.Selection.AuctionID, selection, recovery, 10); err != nil {
+		t.Fatal(err)
+	}
+	obs := DeliveryObservation{At: 13}
+	if err := obs.CheckAbsence(db, &r, recovery, 12); !errors.Is(err, ErrConflictingSigningIntent) {
+		t.Fatal("retagged Direct receipt accepted as local absence", err)
+	}
+	facts := protocol.CircuitJudgment{Auction: r.Selection.AuctionID, Selection: selection}
+	if err := CloseCircuit(db, 1, &facts, 13); err != nil {
+		t.Fatal(err)
+	}
+	outage := errors.New("read interrupted")
+	if _, err := ReadCircuitJudgment(unavailableReceipt{db, outage}, 1, 0); !errors.Is(err, outage) || errors.Is(err, ErrConflictingSigningIntent) {
+		t.Fatal("transient judgment read classified as corruption", err)
+	}
+	if err := db.Put(append([]byte(circuitJudgmentPrefix), deliveryKey(1, 0)...), []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadCircuitJudgment(db, 1, 0); !errors.Is(err, ErrConflictingSigningIntent) {
+		t.Fatal("malformed Direct judgment", err)
 	}
 }

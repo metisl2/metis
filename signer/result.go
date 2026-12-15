@@ -58,6 +58,15 @@ func (s *Signer) prepareResult(slot storage.SigningSlot, header []byte, r *proto
 		if !bytes.Equal(header, savedHeader) || !bytes.Equal(request, sealedRecord) || sealed.Recovery.RecoveryRound != expectedRound {
 			return nil, storage.ErrConflictingSigningIntent
 		}
+		if r.Header.Kind == uint8(protocol.NoReveal) {
+			replay, err := r.ReplayInputs()
+			if err != nil {
+				return nil, err
+			}
+			if err := s.checkDelivery(&replay, nil, &sealed.Recovery); err != nil {
+				return nil, err
+			}
+		}
 		return saved, nil
 	}
 
@@ -84,12 +93,7 @@ func (s *Signer) prepareResult(slot storage.SigningSlot, header []byte, r *proto
 	if _, err := replay.CheckKeyRevealWitnessCount(len(r.KeyRevealWitnesses)); err != nil {
 		return nil, err
 	}
-	if _, input, err := storage.ReceivedDelivery(s.db, height, recovery.RecoveryRound); err != nil {
-		return nil, err
-	} else if input == nil {
-		return nil, errors.New("missing durable delivery judgment")
-	}
-	if err := s.checkDelivery(&replay, r.KeyRevealWitnesses); err != nil {
+	if err := s.checkDelivery(&replay, r.KeyRevealWitnesses, &recovery); err != nil {
 		return nil, err
 	}
 	return protocol.MarshalSSZ(&ResultMaterials{Recovery: recovery, Record: *r})
@@ -305,20 +309,29 @@ func (s *Signer) checkReplayAuthorization(r *protocol.ReplayRecord) error {
 			return decisionConflict{errors.New("installed result conflicts with durable Notice")}
 		}
 	}
-	return s.checkDelivery(r, nil)
+	return s.checkDelivery(r, nil, nil)
 }
 
 // A durable receipt closes its round. Inspect local judgments independently of
 // how many authorization windows preceded the imported Result.
-func (s *Signer) checkDelivery(r *protocol.ReplayRecord, witnesses []protocol.KeyRevealSidecar) error {
+func (s *Signer) checkDelivery(r *protocol.ReplayRecord, witnesses []protocol.KeyRevealSidecar, required *protocol.DeliveryRecovery) error {
+	found := false
 	for obs, err := range storage.DeliveryHistory(s.db, r.Open.Height) {
 		if err != nil {
 			return err
 		}
-		start, err := s.deliveryWindowStart(r, obs.Round)
+		if required != nil && obs.Round != required.RecoveryRound {
+			return decisionConflict{errors.New("unexpected delivery round")}
+		}
+		recovery, err := s.deliveryRecovery(r, obs.Round)
 		if err != nil {
 			return err
 		}
+		if required != nil && required.Notice != nil && required.Notice.Notice != recovery.Notice.Notice {
+			return decisionConflict{errors.New("delivery differs from reserved Notice")}
+		}
+		found = true
+		start := recovery.WindowStart(r.Selection)
 		end, err := protocol.DecisionDeadline(r.Open, r.Selection, start)
 		if err != nil {
 			return err
@@ -329,34 +342,40 @@ func (s *Signer) checkDelivery(r *protocol.ReplayRecord, witnesses []protocol.Ke
 			return decisionConflict{errors.New("result conflicts with durable delivery judgment")}
 		}
 		if len(obs.Input) == 0 && len(r.OriginalInput) == 0 {
+			if err := obs.CheckAbsence(s.db, r, recovery, end); err != nil {
+				return err
+			}
 			continue
 		}
 		if err := checkDeliveredCandidate(r, obs.Input, witnesses); err != nil {
 			return err
 		}
 	}
+	if required != nil && !found {
+		return decisionConflict{errors.New("missing durable delivery judgment")}
+	}
 	return nil
 }
 
-func (s *Signer) deliveryWindowStart(r *protocol.ReplayRecord, round uint64) (uint64, error) {
+func (s *Signer) deliveryRecovery(r *protocol.ReplayRecord, round uint64) (protocol.DeliveryRecovery, error) {
 	if round == 0 {
-		return r.Selection.SignedTime, nil
+		return protocol.DeliveryRecovery{}, nil
 	}
 	auth, err := storage.ReadAuthorization(s.db, r.Open.Height, round)
 	if err != nil {
-		return 0, err
+		return protocol.DeliveryRecovery{}, err
 	}
 	if auth != nil {
-		if auth.Open.Open != r.Open || auth.Selected.Selection != r.Selection {
-			return 0, decisionConflict{errors.New("delivery judgment belongs to a different Selection")}
+		if auth.Open.Open != r.Open || auth.Selected.Selection != r.Selection || auth.Recovery.RecoveryRound != round {
+			return protocol.DeliveryRecovery{}, decisionConflict{errors.New("delivery judgment belongs to a different Selection")}
 		}
-		return auth.Recovery.WindowStart(r.Selection), nil
+		return auth.Recovery, nil
 	}
 	notice, err := s.completedNotice(r.Open.Height, round)
 	if err != nil {
-		return 0, err
+		return protocol.DeliveryRecovery{}, err
 	}
-	return notice.Notice.WindowStart, nil
+	return protocol.DeliveryRecovery{RecoveryRound: round, Notice: notice}, nil
 }
 
 func checkDeliveredCandidate(r *protocol.ReplayRecord, observed []byte, witnesses []protocol.KeyRevealSidecar) error {

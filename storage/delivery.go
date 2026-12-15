@@ -53,23 +53,44 @@ func ReceivedDelivery(db ethdb.KeyValueReader, height, round uint64) (uint64, []
 	if err != nil || saved == nil {
 		return 0, nil, err
 	}
-	return decodeDelivery(saved)
+	obs, err := decodeDelivery(saved)
+	return obs.At, obs.Input, err
 }
 
-func decodeDelivery(saved []byte) (uint64, []byte, error) {
-	if len(saved) < 8 {
-		return 0, nil, errors.Join(ErrConflictingSigningIntent, errors.New("incomplete delivery journal"))
+// A prefix of a candidate must never decode as an absence judgment, even
+// when delivery and closure are both legal at the same second.
+const (
+	candidateReceipt byte = iota + 1
+	localAbsence
+	circuitAbsence
+	receiptHeaderBytes = 8 + 1 + 8 // observation time, kind, byte count
+)
+
+func decodeDelivery(saved []byte) (DeliveryObservation, error) {
+	var obs DeliveryObservation
+	if len(saved) < receiptHeaderBytes || binary.LittleEndian.Uint64(saved[9:]) != uint64(len(saved[receiptHeaderBytes:])) {
+		return obs, errors.Join(ErrConflictingSigningIntent, errors.New("invalid delivery receipt length"))
 	}
-	return binary.LittleEndian.Uint64(saved), saved[8:], nil
+	kind := saved[8]
+	input := saved[receiptHeaderBytes:]
+	if len(input) != 0 && kind != candidateReceipt || len(input) == 0 && kind != localAbsence && kind != circuitAbsence {
+		return obs, errors.Join(ErrConflictingSigningIntent, errors.New("invalid delivery receipt kind"))
+	}
+	obs.At, obs.Input, obs.Direct = binary.LittleEndian.Uint64(saved), input, kind == circuitAbsence
+	return obs, nil
 }
 
 func StorePreparedDelivery(db ethdb.KeyValueStore, height, at uint64, input []byte) error {
-	return putSynced(db, preparedKey(height), encodeDelivery(at, input))
+	return putSynced(db, preparedKey(height), append(binary.LittleEndian.AppendUint64(nil, at), input...))
 }
 
 func StoreReceivedDelivery(db ethdb.KeyValueStore, height, round, at uint64, input []byte) error {
 	key := deliveryKey(height, round)
-	encoded := encodeDelivery(at, input)
+	kind := candidateReceipt
+	if len(input) == 0 {
+		kind = localAbsence
+	}
+	encoded := encodeDelivery(at, kind, input)
 	prior, err := readOptional(db, key)
 	if err != nil {
 		return err
@@ -83,13 +104,18 @@ func StoreReceivedDelivery(db ethdb.KeyValueStore, height, round, at uint64, inp
 	return putSynced(db, key, encoded)
 }
 
-func encodeDelivery(at uint64, input []byte) []byte {
-	return append(binary.LittleEndian.AppendUint64(nil, at), input...)
+func encodeDelivery(at uint64, kind byte, input []byte) []byte {
+	row := make([]byte, receiptHeaderBytes, receiptHeaderBytes+len(input))
+	binary.LittleEndian.PutUint64(row, at)
+	row[8] = kind
+	binary.LittleEndian.PutUint64(row[9:], uint64(len(input)))
+	return append(row, input...)
 }
 
 type DeliveryObservation struct {
 	Round, At uint64
 	Input     []byte
+	Direct    bool
 }
 
 // DeliveryHistory visits receipts in ascending round order. Input is valid until
@@ -105,9 +131,8 @@ func DeliveryHistory(db ethdb.Iteratee, height uint64) iter.Seq2[DeliveryObserva
 				yield(DeliveryObservation{}, errors.New("invalid delivery journal key"))
 				return
 			}
-			obs := DeliveryObservation{Round: binary.BigEndian.Uint64(key[len(prefix):])}
-			var err error
-			obs.At, obs.Input, err = decodeDelivery(it.Value())
+			obs, err := decodeDelivery(it.Value())
+			obs.Round = binary.BigEndian.Uint64(key[len(prefix):])
 			if err != nil {
 				yield(DeliveryObservation{}, err)
 				return
@@ -158,7 +183,7 @@ func CloseCircuit(db ethdb.KeyValueStore, height uint64, facts *protocol.Circuit
 		return err
 	}
 	if prior != nil {
-		if !bytes.Equal(prior, encodeDelivery(at, nil)) {
+		if !bytes.Equal(prior, encodeDelivery(at, circuitAbsence, nil)) {
 			return errors.New("delivery judgment already committed")
 		}
 		return db.SyncKeyValue()
@@ -168,7 +193,7 @@ func CloseCircuit(db ethdb.KeyValueStore, height uint64, facts *protocol.Circuit
 	if err = batch.Put(append([]byte(circuitJudgmentPrefix), key...), data); err != nil {
 		return err
 	}
-	if err = batch.Put(key, encodeDelivery(at, nil)); err != nil {
+	if err = batch.Put(key, encodeDelivery(at, circuitAbsence, nil)); err != nil {
 		return err
 	}
 	if err = batch.Write(); err != nil {
@@ -179,12 +204,55 @@ func CloseCircuit(db ethdb.KeyValueStore, height uint64, facts *protocol.Circuit
 
 func ReadCircuitJudgment(db ethdb.KeyValueReader, height, round uint64) (protocol.CircuitJudgment, error) {
 	var facts protocol.CircuitJudgment
-	raw, err := db.Get(append([]byte(circuitJudgmentPrefix), deliveryKey(height, round)...))
+	raw, err := readOptional(db, append([]byte(circuitJudgmentPrefix), deliveryKey(height, round)...))
 	if err != nil {
 		return facts, err
 	}
-	err = protocol.UnmarshalSSZ(&facts, raw)
-	return facts, err
+	if raw == nil {
+		return facts, errors.Join(ErrConflictingSigningIntent, errors.New("missing circuit judgment"))
+	}
+	if err := protocol.UnmarshalSSZ(&facts, raw); err != nil {
+		return facts, errors.Join(ErrConflictingSigningIntent, err)
+	}
+	return facts, nil
+}
+
+// CheckAbsence binds Direct evidence to the exact signed responsibility.
+// A local empty receipt cannot bypass a retained Direct service start.
+func (obs DeliveryObservation) CheckAbsence(db ethdb.KeyValueReader, r *protocol.ReplayRecord, recovery protocol.DeliveryRecovery, end uint64) error {
+	key := deliveryKey(r.Open.Height, obs.Round)
+	raw, err := readOptional(db, append([]byte(circuitStartPrefix), key...))
+	if err != nil {
+		return err
+	}
+	if !obs.Direct {
+		if raw != nil {
+			return errors.Join(ErrConflictingSigningIntent, errors.New("local absence conflicts with Direct service"))
+		}
+		return nil
+	}
+	facts, err := ReadCircuitJudgment(db, r.Open.Height, obs.Round)
+	if err != nil {
+		return err
+	}
+	selection, err := r.Selection.SelectionID()
+	if err != nil {
+		return err
+	}
+	authorized := r.Selection.SignedTime
+	if recovery.Notice != nil {
+		authorized = recovery.Notice.Notice.NoticeTime
+	}
+	expected, err := protocol.MarshalSSZ(&circuitStart{r.Selection.AuctionID, selection, facts.Recovery, authorized})
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(raw, expected) || facts.Auction != r.Selection.AuctionID || facts.Selection != selection ||
+		facts.Recovery.RecoveryRound != recovery.RecoveryRound || recovery.Notice != nil && facts.Recovery.Notice.Notice != recovery.Notice.Notice ||
+		!facts.Window.CoversDeliveryWindow(authorized, recovery.WindowStart(r.Selection), end, obs.At) {
+		return errors.Join(ErrConflictingSigningIntent, errors.New("inconsistent Direct absence evidence"))
+	}
+	return nil
 }
 
 // RecordCircuitExchange keeps per-relay facts for the signed responsibility,
