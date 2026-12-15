@@ -41,16 +41,7 @@ func (n *Auction) deliver(ctx context.Context, clock Clock, s *rolesigner.Signer
 	}
 	now := clock.Now()
 	if saved != nil {
-		if at < start || len(saved) > 0 && at > end || len(saved) == 0 && at < end {
-			return 0, errors.Join(storage.ErrConflictingSigningIntent, errors.New("invalid delivery judgment time"))
-		}
-		if now < at {
-			return 0, errors.New("clock precedes saved delivery judgment")
-		}
-		if err := setDeliveredCandidate(r, saved); err != nil {
-			return 0, errors.Join(storage.ErrConflictingSigningIntent, err)
-		}
-		return at, nil
+		return restoreDeliveryJudgment(r, saved, at, start, end, now)
 	}
 	receipt, err := n.preparedDelivery(s, r)
 	if err != nil {
@@ -81,6 +72,19 @@ func (n *Auction) deliver(ctx context.Context, clock Clock, s *rolesigner.Signer
 		t.Recovery.WithLabelValues("preimage_reused").Inc()
 	}
 	return n.receiveDelivery(ctx, clock, s, receipt, r, start, end, round)
+}
+
+func restoreDeliveryJudgment(r *protocol.AuctionRecord, saved []byte, at, start, end, now uint64) (uint64, error) {
+	if at < start || len(saved) > 0 && at > end || len(saved) == 0 && at < end {
+		return 0, errors.Join(storage.ErrConflictingSigningIntent, errors.New("invalid delivery judgment time"))
+	}
+	if now < at {
+		return 0, errors.New("clock precedes saved delivery judgment")
+	}
+	if err := setDeliveredCandidate(r, saved); err != nil {
+		return 0, errors.Join(storage.ErrConflictingSigningIntent, err)
+	}
+	return at, nil
 }
 
 func (n *Auction) publishRecovery(ctx context.Context, r *protocol.AuctionRecord) error {
