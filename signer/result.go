@@ -71,14 +71,8 @@ func (s *Signer) prepareResult(slot storage.SigningSlot, header []byte, r *proto
 	if err := validateResultBody(r); err != nil {
 		return nil, err
 	}
-	height := r.Header.Height
-	selected, err := s.completedSelection(height)
-	if err != nil {
+	if err := s.checkResultSelection(r); err != nil {
 		return nil, err
-	}
-	if selected.Open != r.Open || selected.Selection != r.Selection || selected.Winner.Bid != r.Winner.Bid ||
-		selected.Winner.Descriptor != r.Winner.Descriptor || !bytes.Equal(selected.Winner.Signature, r.Winner.Signature) {
-		return nil, errors.New("result differs from durable Selection or winner")
 	}
 	recovery, err := s.resultRecovery(r, expectedRound)
 	if err != nil {
@@ -158,9 +152,21 @@ func (s *Signer) resultRecovery(r *protocol.Record, expectedRound uint64) (proto
 	return recovery, nil
 }
 
+func (s *Signer) checkResultSelection(r *protocol.Record) error {
+	selected, err := s.completedSelection(r.Header.Height)
+	if err != nil {
+		return err
+	}
+	if selected.Open != r.Open || selected.Selection != r.Selection || selected.Winner.Bid != r.Winner.Bid ||
+		selected.Winner.Descriptor != r.Winner.Descriptor || !bytes.Equal(selected.Winner.Signature, r.Winner.Signature) {
+		return errors.Join(storage.ErrConflictingSigningIntent, errors.New("result differs from durable Selection or winner"))
+	}
+	return nil
+}
+
 func (s *Signer) completedSelection(height uint64) (*protocol.Record, error) {
 	slot := storage.NewSigningSlot(protocol.SelectionSigning, height)
-	body, materials, err := slot.ReadIntent(s.db)
+	request, body, materials, err := slot.ReadIntentWithID(s.db)
 	if err != nil {
 		return nil, err
 	}
@@ -169,16 +175,26 @@ func (s *Signer) completedSelection(height uint64) (*protocol.Record, error) {
 		return nil, err
 	}
 	if body == nil || signed == nil {
-		return nil, errors.New("missing completed Selection signing duty")
+		return nil, storage.ErrConflictingSigningIntent
 	}
 	selected, err := DecodeSelectionMaterials(body, materials)
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(storage.ErrConflictingSigningIntent, err)
 	}
 	r := &selected.Record
-	if r.Open.Height != height ||
-		r.Open.ValidatorKeyID != s.publicKey.ID(protocol.NetworkInstanceID(r.Open.Instance)) {
-		return nil, errors.New("invalid completed Selection signing duty")
+	open, ok, err := s.readOpen(height, r.Open.Attempt)
+	if err != nil {
+		return nil, err
+	}
+	if !ok || *open != r.Open || open.ValidatorKeyID != s.publicKey.ID(protocol.NetworkInstanceID(open.Instance)) {
+		return nil, storage.ErrConflictingSigningIntent
+	}
+	digest, err := protocol.SigningDigest(protocol.SelectionSigning, &r.Selection)
+	if err != nil || request != signingRequestID(open.ValidatorKeyID, digest) {
+		return nil, storage.ErrConflictingSigningIntent
+	}
+	if err := protocol.SignaturePolicyFor(open.ProtocolProfile).VerifyDigest(digest, *signed, s.publicKey); err != nil {
+		return nil, errors.Join(storage.ErrInvalidStoredSignature, err)
 	}
 	return r, nil
 }
@@ -340,6 +356,9 @@ func (s *Signer) checkReplayAuthorization(r *protocol.ReplayRecord, sealed *Resu
 	}
 	var notice *protocol.SignedRecoveryNotice
 	if sealed != nil {
+		if err := s.checkResultSelection(&sealed.Record); err != nil {
+			return err
+		}
 		required := &sealed.Recovery
 		if required.RecoveryRound != round || required.WindowStart(r.Selection) != r.Body.DecisionWindowStart {
 			return storage.ErrConflictingSigningIntent

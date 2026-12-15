@@ -303,6 +303,7 @@ func TestRelayAuction(t *testing.T) {
 			received := make(chan struct{}, tc.count)
 			var wg sync.WaitGroup
 			var winner *service
+			retransmits := make(map[uint64]chan error)
 			for i := range tc.count {
 				index := uint64(i)
 				if i == 63 {
@@ -337,6 +338,11 @@ func TestRelayAuction(t *testing.T) {
 				}
 				s.handlers(ctx, false)
 				if tc.count > 1 && !tc.saturate {
+					var ack chan error
+					if tc.deadline && i%2 == 0 {
+						ack = make(chan error, 1)
+						retransmits[index] = ack
+					}
 					h.ServeBids(ctx, func(ctx context.Context, id peer.ID, route protocol.SignedRoute, o *protocol.SignedOpen) (protocol.SignedBid, error) {
 						bid, err := s.receiveOpen(ctx, id, route, o)
 						if err != nil {
@@ -358,10 +364,8 @@ func TestRelayAuction(t *testing.T) {
 						}
 						return bid, nil
 					}, func(ctx context.Context, id peer.ID, o protocol.SignedOpen, bid protocol.SignedBid) {
-						if tc.deadline && i%2 == 0 {
-							if err := h.SendBidUpdate(ctx, gateways, id, r, bid); err != nil {
-								t.Errorf("duplicate %d: %v", i, err)
-							}
+						if ack != nil {
+							ack <- h.SendBidUpdate(ctx, gateways, id, r, bid)
 						}
 					})
 				}
@@ -413,6 +417,21 @@ func TestRelayAuction(t *testing.T) {
 			}
 			if r.Header.Kind != uint8(protocol.Normal) || r.Winner.Bid.SequencerIndex != winner.index || r.Winner.Bid.Amount != 12 || r.Selection.SignedTime != r.Open.SelectionDeadline {
 				t.Fatalf("kind %d winner %d amount %d selection %d deadline %d", r.Header.Kind, r.Winner.Bid.SequencerIndex, r.Winner.Bid.Amount, r.Selection.SignedTime, r.Open.SelectionDeadline)
+			}
+			if tc.deadline {
+				if len(retransmits) != 32 {
+					t.Fatalf("expected 32 retransmissions, got %d", len(retransmits))
+				}
+				for index, ack := range retransmits {
+					select {
+					case err := <-ack:
+						if err != nil {
+							t.Fatalf("duplicate %d: %v", index, err)
+						}
+					case <-ctx.Done():
+						t.Fatalf("missing duplicate ACK for %d: %v", index, ctx.Err())
+					}
+				}
 			}
 			bids, err := v.BidReceipts(r.Open)
 			if err != nil || len(bids) != max(2, tc.count) || bids[len(bids)-1].Bid != r.Winner.Bid {

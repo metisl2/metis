@@ -15,6 +15,7 @@ import (
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethdb"
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/testgenesis"
@@ -515,9 +516,53 @@ func TestUnsignedSelectionCutoff(t *testing.T) {
 	}
 }
 
+func corruptDutySignature(t *testing.T, db ethdb.KeyValueStore, slot storage.SigningSlot) {
+	t.Helper()
+	sig, err := slot.ReadSignature(db)
+	if err != nil || sig == nil {
+		t.Fatal("missing signature", err)
+	}
+	(*sig)[0] ^= 1
+	if err := slot.StoreSignature(db, *sig); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestIncompleteBidJournalRecovery(t *testing.T) {
 	img := testgenesis.Approved(t)
-	for _, mode := range []string{"tail", "corrupt SSZ", "missing metadata", "wrong journal auction", "signed", "signed without metadata", "ineligible", "orphan signature", "winner signature", "selection signature", "open signature", "open commitment", "intent conflict", "open envelope corruption", "publication plan corruption", "unsigned plan corruption", "missing open intent"} {
+	const (
+		closeAttempt = iota
+		replaySelection
+		halt
+
+		receiptPrefix  = "bids/"
+		metadataPrefix = "bid-journal/"
+	)
+	for _, tc := range []struct {
+		mode               string
+		outcome            int
+		signed, forbidOpen bool
+		journal            string
+	}{
+		{mode: "tail", outcome: closeAttempt, journal: receiptPrefix},
+		{mode: "corrupt SSZ", outcome: closeAttempt, journal: receiptPrefix},
+		{mode: "ineligible", outcome: closeAttempt},
+		{mode: "missing metadata", outcome: closeAttempt, forbidOpen: true, journal: metadataPrefix},
+		{mode: "wrong journal auction", outcome: closeAttempt, forbidOpen: true, journal: metadataPrefix},
+		{mode: "signed", outcome: replaySelection, signed: true, journal: receiptPrefix},
+		{mode: "signed without metadata", outcome: replaySelection, signed: true, journal: metadataPrefix},
+		{mode: "orphan signature", outcome: halt, signed: true},
+		{mode: "winner signature", outcome: halt, signed: true},
+		{mode: "selection signature", outcome: halt, signed: true},
+		{mode: "open signature", outcome: halt, signed: true},
+		{mode: "open commitment", outcome: halt, signed: true},
+		{mode: "intent conflict", outcome: halt, signed: true},
+		{mode: "open envelope corruption", outcome: halt, forbidOpen: true},
+		{mode: "publication plan corruption", outcome: halt, forbidOpen: true},
+		{mode: "unsigned plan corruption", outcome: halt, forbidOpen: true},
+		{mode: "missing open intent", outcome: halt, forbidOpen: true},
+	} {
+		mode := tc.mode
 		t.Run(mode, func(t *testing.T) {
 			n := installed(t, t.TempDir(), img)
 			dir := t.TempDir()
@@ -529,11 +574,7 @@ func TestIncompleteBidJournalRecovery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			brokenDuty := mode == "orphan signature" || mode == "winner signature" || mode == "selection signature" || mode == "open signature" || mode == "open commitment" || mode == "intent conflict"
-			brokenOpen := mode == "open envelope corruption" || mode == "publication plan corruption" || mode == "unsigned plan corruption" || mode == "missing open intent"
-			brokenJournal := mode == "missing metadata" || mode == "wrong journal auction"
-			savedSelection := mode == "signed" || mode == "signed without metadata"
-			if savedSelection || brokenDuty {
+			if tc.signed {
 				const stop = "saved selection"
 				v.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
 					if p == protocol.SelectionSigning && stage == "signature" {
@@ -569,12 +610,8 @@ func TestIncompleteBidJournalRecovery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if mode != "ineligible" && !brokenDuty && !brokenOpen {
-				prefix := "bids/"
-				if brokenJournal || mode == "signed without metadata" {
-					prefix = "bid-journal/"
-				}
-				it := db.NewIterator([]byte(prefix), nil)
+			if tc.journal != "" {
+				it := db.NewIterator([]byte(tc.journal), nil)
 				var last []byte
 				for it.Next() {
 					last = bytes.Clone(it.Key())
@@ -650,12 +687,7 @@ func TestIncompleteBidJournalRecovery(t *testing.T) {
 				if mode == "open signature" {
 					slot = storage.NewSigningSlot(protocol.OpenSigning, o.Height, o.Attempt)
 				}
-				sig, readErr := slot.ReadSignature(db)
-				if readErr != nil || sig == nil {
-					t.Fatal("missing signature", readErr)
-				}
-				(*sig)[0] ^= 1
-				err = slot.StoreSignature(db, *sig)
+				corruptDutySignature(t, db, slot)
 			case "winner signature", "intent conflict":
 				raw, readErr := db.Get(intentKey)
 				if readErr != nil {
@@ -687,11 +719,11 @@ func TestIncompleteBidJournalRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			v = validatorSigner(t, dir, 1)
-			if brokenJournal || brokenOpen {
+			if tc.forbidOpen {
 				n.OnPublicAuction = func(a protocol.PublicAuction) { t.Errorf("published unusable Open %d", a.Open.Attempt) }
 			}
 			v.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
-				if (brokenJournal || brokenOpen) && p == protocol.OpenSigning {
+				if tc.forbidOpen && p == protocol.OpenSigning {
 					t.Errorf("entered Open signing stage %s", stage)
 				}
 				if p == protocol.SelectionSigning && stage == "signed" {
@@ -703,13 +735,13 @@ func TestIncompleteBidJournalRecovery(t *testing.T) {
 			if readErr != nil {
 				t.Fatal(readErr)
 			}
-			if brokenDuty || brokenOpen {
+			switch tc.outcome {
+			case halt:
 				if !errors.Is(err, consensus.ErrSelectionRecovery) || !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || attempt != 1 || len(raw) != 0 || n.Head() != o.Parent {
 					t.Fatal("unrecoverable duty", attempt, err)
 				}
 				return
-			}
-			if savedSelection {
+			case replaySelection:
 				if err != nil || attempt != 1 {
 					t.Fatal("lost signed duty", attempt, err)
 				}
@@ -1480,10 +1512,15 @@ func TestSealedResultRecoveryJournal(t *testing.T) {
 		name          string
 		kind          protocol.CommitResult
 		clearRecovery bool
+		corrupt       protocol.SigningPurpose
+		badRequest    bool
 		intact        bool
 		round         uint64
 	}{
 		{name: "NORMAL original window missing receipt", kind: protocol.Normal, round: 0},
+		{name: "NORMAL invalid Open signature", kind: protocol.Normal, corrupt: protocol.OpenSigning},
+		{name: "NORMAL invalid Selection signature", kind: protocol.Normal, corrupt: protocol.SelectionSigning},
+		{name: "NORMAL conflicting Selection request", kind: protocol.Normal, badRequest: true},
 		{name: "NORMAL intact", kind: protocol.Normal, round: 1, intact: true},
 		{name: "NORMAL cleared recovery", kind: protocol.Normal, round: 1, clearRecovery: true},
 		{name: "NORMAL missing receipt", kind: protocol.Normal, round: 1},
@@ -1543,7 +1580,25 @@ func TestSealedResultRecoveryJournal(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tc.clearRecovery {
+			wantErr := storage.ErrConflictingSigningIntent
+			if tc.corrupt != 0 {
+				slot := storage.NewSigningSlot(tc.corrupt, 1)
+				if tc.corrupt == protocol.OpenSigning {
+					slot = storage.NewSigningSlot(tc.corrupt, 1, sealed.Record.Open.Attempt)
+				}
+				corruptDutySignature(t, db, slot)
+				wantErr = storage.ErrInvalidStoredSignature
+			} else if tc.badRequest {
+				key := append(binary.BigEndian.AppendUint64([]byte{byte(protocol.SelectionSigning)}, 1), 0)
+				row, err := db.Get(key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				row[0] ^= 1
+				if err := db.Put(key, row); err != nil {
+					t.Fatal(err)
+				}
+			} else if tc.clearRecovery {
 				key := append(binary.BigEndian.AppendUint64([]byte{byte(protocol.ResultSigning)}, 1), 0)
 				row, err := db.Get(key)
 				if err != nil {
@@ -1569,12 +1624,12 @@ func TestSealedResultRecoveryJournal(t *testing.T) {
 			if err := f.val.CheckInstalledDecision(&sealed.Record); err != nil {
 				t.Fatal("unrelated journal rejected import", err)
 			}
-			if err := v.CheckInstalledDecision(&sealed.Record); !errors.Is(err, storage.ErrConflictingSigningIntent) {
+			if err := v.CheckInstalledDecision(&sealed.Record); !errors.Is(err, wantErr) {
 				t.Error("accepted inconsistent local Result history", err)
 			}
 			v.OnSigningStage = func(p protocol.SigningPurpose, stage string) { t.Errorf("unexpected %s %s", p, stage) }
 			raw, err := f.n.ProduceAuction(t.Context(), &f.clock, v, nil)
-			if !errors.Is(err, storage.ErrConflictingSigningIntent) || !errors.Is(err, consensus.ErrSafetyHalt) || !f.n.Halted() || len(raw) != 0 || f.n.Head() != head {
+			if !errors.Is(err, wantErr) || !errors.Is(err, consensus.ErrSafetyHalt) || !f.n.Halted() || len(raw) != 0 || f.n.Head() != head {
 				t.Fatal("unsafe sealed Result recovery", err)
 			}
 		})

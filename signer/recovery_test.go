@@ -704,6 +704,41 @@ func TestSafeSignerRejectsUnregisteredPredicate(t *testing.T) {
 	}
 }
 
+func TestInvalidSelectionBeforeReservation(t *testing.T) {
+	private, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := testkeys.Key{Private: private}
+	dir := t.TempDir()
+	r := sealSelectionForResult(t, dir, key, true, nil)
+	db, err := storage.OpenSignerJournal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot := storage.NewSigningSlot(protocol.SelectionSigning, r.Open.Height)
+	sig, err := slot.ReadSignature(db)
+	if err != nil || sig == nil {
+		t.Fatal("missing Selection signature", err)
+	}
+	(*sig)[0] ^= 1
+	if err := errors.Join(slot.StoreSignature(db, *sig), db.Close()); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := signer.Open(dir, key.Backend(), key.PublicKey(), l1source.ArchivedFacts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	if signed, err := s.SignResult(t.Context(), r, 0); !errors.Is(err, storage.ErrInvalidStoredSignature) || signed != nil {
+		t.Fatal("expected rejection of corrupted Selection before Result reservation", err)
+	}
+	if body, _, err := s.Intent(r.Open.Height, protocol.ResultSigning); err != nil || body != nil {
+		t.Fatal("unexpected Result intent", err)
+	}
+}
+
 func TestSafeSignerDecisionWindow(t *testing.T) {
 	private, err := crypto.GenerateKey()
 	if err != nil {

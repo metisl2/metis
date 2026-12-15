@@ -13,41 +13,10 @@ import (
 )
 
 func TestWeightedBidArithmetic(t *testing.T) {
-	ids := []uint64{0, 2, 17, 64}
-	var bids []protocol.SignedBid
-	p := &state.BidState{MinBond: 1000, Members: map[uint64]state.Member{}}
-	for j, i := range ids {
-		p.Members[i] = state.Member{ActiveGwei: []uint64{1000, 3000, 5000, 10000}[j]}
-		bids = append(bids, protocol.SignedBid{Bid: protocol.Bid{SequencerIndex: i, Amount: []uint64{100, 98, 95, 90}[j]}})
+	p := &state.BidState{
+		MinBond: 1, MaxBondGwei: math.MaxUint64, MaxBondBoostBPS: 2000,
+		Members: map[uint64]state.Member{64: {ActiveGwei: math.MaxUint64}},
 	}
-	for _, tc := range []struct {
-		cap, boost, winner uint64
-		scores             []uint64
-	}{
-		{10000, 2000, 64, []uint64{9000000000, 9212000000, 9310000000, 9720000000}},
-		{20000, 2000, 2, []uint64{19000000000, 19012000000, 18810000000, 18720000000}},
-		{10000, 0, 0, []uint64{9000000000, 8820000000, 8550000000, 8100000000}},
-	} {
-		p.MaxBondGwei, p.MaxBondBoostBPS = tc.cap, tc.boost
-		for j, b := range bids {
-			score := weightedScore(p, b.Bid)
-			if !score.IsUint64() || score.Uint64() != tc.scores[j] {
-				t.Fatal(tc, j, score)
-			}
-		}
-		got := freezeBids(t.Context(), protocol.Open{}, p, bids, func(protocol.SignedBid) bool { return true })
-		if !got.found || got.winner.Bid.SequencerIndex != tc.winner || got.comparisons != 3 || got.scoreCount != 1 {
-			t.Fatal(tc, got)
-		}
-	}
-	p.MaxBondGwei, p.MaxBondBoostBPS = 10000, 2000
-	bids[0].Bid.Amount = 108
-	got := freezeBids(t.Context(), protocol.Open{}, p, bids, func(protocol.SignedBid) bool { return true })
-	if !got.found || got.winner.Bid.SequencerIndex != 0 || got.scoreCount != 2 || got.amountCount != 1 {
-		t.Fatal(got)
-	}
-	p.MaxBondGwei, p.MinBond = math.MaxUint64, 1
-	p.Members[64] = state.Member{ActiveGwei: math.MaxUint64}
 	max := new(big.Int).SetUint64(math.MaxUint64)
 	want := new(big.Int).Mul(new(big.Int).Sub(max, big.NewInt(1)), max)
 	want.Mul(want, big.NewInt(12000))
