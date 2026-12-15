@@ -165,6 +165,27 @@ func TestLoadedGateway(t *testing.T) {
 		}
 		return s.history.Chunk(id, raw)
 	})
+	// Start in the final bidding second of an abstained H3 attempt. Holding
+	// streams from its Open can exhaust their deadlines before the next
+	// attempt installs H3, even when its Bid and Reveal arrive on time.
+	clock := wallClock{}
+	for {
+		auction, err := s.active.Observed(3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if auction != nil && clock.Now() <= auction.Open.BidDeadline {
+			if clock.WaitUntil(ctx, auction.Open.BidDeadline) != nil {
+				return
+			}
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
 	// Admit each fixture request at its response barrier. Ordinary discovery may
 	// briefly hold capacity while a fixture peer is still acquiring a stream.
 	calls := make(chan error, 4)

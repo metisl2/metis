@@ -231,7 +231,12 @@ for (const p of children) p.child.kill("SIGTERM");
 for (const result of await Promise.allSettled([
   ...children.map(async (p) => {
     const [code] = await p.exit;
-    if (code !== 0) throw Error(p.name + " exited " + code);
+    if (code !== 0) {
+      const log = readFileSync(join(root, p.name, "node.log"), "utf8");
+      throw Error(
+        p.name + " exited " + code + "\n" + log.trimEnd().split("\n").slice(-12).join("\n"),
+      );
+    }
   }),
   ...ordinary.map((n) => stop(root, n)),
 ]))
