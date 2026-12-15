@@ -1021,9 +1021,15 @@ func TestResultWitnessRecovery(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			f := newRequestNodes(t, img)
-			f.normal(f.creationTransactions(1, 1000)...)
-			reveals := f.creationReveals(1, 1)
 			invalidProof := tc.name == "INVALID_PAYLOAD missing fault witness"
+			count := 1
+			if invalidProof {
+				// The receipt retains both witnesses. Only the first is
+				// needed to establish the fault and recover the Result.
+				count = 2
+			}
+			f.normal(f.creationTransactions(count, 1000)...)
+			reveals := f.creationReveals(1, count)
 			if invalidProof {
 				// Commit the invalid PoP before signing the Bid. Its preimage
 				// is required to authenticate this specific fault.
@@ -1063,6 +1069,9 @@ func TestResultWitnessRecovery(t *testing.T) {
 			}
 			if restored, err := f.n.ProduceAuction(t.Context(), &f.clock, v, nil); err != nil || !bytes.Equal(restored, raw) {
 				t.Fatal("valid recovery failed", err)
+			}
+			if err := v.CheckInstalledDecision(r); err != nil {
+				t.Fatal("valid Result history rejected", err)
 			}
 			if err := v.Close(); err != nil {
 				t.Fatal(err)
@@ -1574,7 +1583,7 @@ func TestSealedResultRecoveryJournal(t *testing.T) {
 
 func TestSealedDeliveryCorruption(t *testing.T) {
 	img := testgenesis.Approved(t)
-	for _, damage := range []string{"candidate", "malformed envelope", "substituted proof"} {
+	for _, damage := range []string{"candidate", "malformed envelope", "substituted proof", "extra witness", "frozen candidate"} {
 		t.Run(damage, func(t *testing.T) {
 			t.Parallel()
 			f := newRequestNodes(t, img)
@@ -1582,9 +1591,13 @@ func TestSealedDeliveryCorruption(t *testing.T) {
 			dir := t.TempDir()
 			v := validatorSigner(t, dir, 1)
 			defer func() { _ = v.Close() }()
-			if damage == "substituted proof" {
+			withWitness := damage == "substituted proof" || damage == "extra witness"
+			installed := withWitness || damage == "frozen candidate"
+			if withWitness {
 				f.normal(f.creationTransactions(1, 1000)...)
 				offer.Input.KeyReveals, offer.KeyRevealWitnesses = revealInputs(t, f.n.profile.Instance, f.creationReveals(1, 1))
+			}
+			if installed {
 				raw, err := f.n.ProduceAuction(t.Context(), &f.clock, v, []consensus.Offer{offer})
 				if err != nil {
 					t.Fatal(err)
@@ -1608,7 +1621,7 @@ func TestSealedDeliveryCorruption(t *testing.T) {
 			if err := v.CheckInstalledDecision(&sealed.Record); err != nil {
 				t.Fatal("intact receipt rejected", err)
 			}
-			if damage == "substituted proof" {
+			if installed {
 				if err := f.replica.CheckSigningHistory(v); err != nil {
 					t.Fatal("intact witness history rejected", err)
 				}
@@ -1617,23 +1630,6 @@ func TestSealedDeliveryCorruption(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			delivery, err := protocol.DecodeCandidateDelivery(raw, sealed.Record.Winner.Descriptor)
-			if err != nil {
-				t.Fatal(err)
-			}
-			switch damage {
-			case "candidate":
-				delivery.OriginalInput[0] ^= 1
-			case "substituted proof":
-				delivery.KeyRevealWitnesses[0].Proof[0] ^= 1
-			}
-			changed, err := protocol.MarshalSSZ(&delivery)
-			if err != nil || len(changed) != len(raw) {
-				t.Fatal("changed receipt length", err)
-			}
-			if damage == "malformed envelope" {
-				changed[0] ^= 1
-			}
 			if err := v.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -1641,10 +1637,60 @@ func TestSealedDeliveryCorruption(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err = db.Delete(receivedDeliveryKey(h, 0)); err == nil {
-				err = storage.StoreReceivedDelivery(db, h, 0, at, changed)
+			if damage == "frozen candidate" {
+				var input protocol.Input
+				if err := protocol.UnmarshalSSZ(&input, sealed.Record.OriginalInput); err != nil {
+					t.Fatal(err)
+				}
+				input.BidGwei++
+				altered := *sealed
+				altered.Record.OriginalInput, err = protocol.MarshalSSZ(&input)
+				if err != nil {
+					t.Fatal(err)
+				}
+				encoded, err := protocol.MarshalSSZ(&altered)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := rolesigner.DecodeResultMaterials(header, encoded); err != nil {
+					t.Fatal("expected independently decodable materials", err)
+				}
+				key := append(binary.BigEndian.AppendUint64([]byte{byte(protocol.ResultSigning)}, h), 0)
+				row, err := db.Get(key)
+				if err != nil || !bytes.HasSuffix(row, materials) {
+					t.Fatal("unexpected intent", err)
+				}
+				if err := db.Put(key, append(bytes.TrimSuffix(row, materials), encoded...)); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				delivery, err := protocol.DecodeCandidateDelivery(raw, sealed.Record.Winner.Descriptor)
+				if err != nil {
+					t.Fatal(err)
+				}
+				switch damage {
+				case "candidate":
+					delivery.OriginalInput[0] ^= 1
+				case "extra witness":
+					delivery.KeyRevealWitnesses = append(delivery.KeyRevealWitnesses, delivery.KeyRevealWitnesses[0])
+				case "substituted proof":
+					delivery.KeyRevealWitnesses[0].Proof[0] ^= 1
+				}
+				changed, err := protocol.MarshalSSZ(&delivery)
+				if err != nil || damage != "extra witness" && len(changed) != len(raw) {
+					t.Fatal("changed receipt length", err)
+				}
+				if damage == "malformed envelope" {
+					changed[0] ^= 1
+				}
+				if err := db.Delete(receivedDeliveryKey(h, 0)); err != nil {
+					t.Fatal(err)
+				}
+				if err := storage.StoreReceivedDelivery(db, h, 0, at, changed); err != nil {
+					t.Fatal(err)
+				}
 			}
-			if err := errors.Join(err, db.Close()); err != nil {
+			if err := db.Close(); err != nil {
 				t.Fatal(err)
 			}
 			v = validatorSigner(t, dir, 1)
@@ -1659,15 +1705,15 @@ func TestSealedDeliveryCorruption(t *testing.T) {
 			if damage == "candidate" && (err == nil || !strings.Contains(err.Error(), "unattributable delivery")) {
 				t.Error("lost descriptor mismatch", err)
 			}
-			if damage == "substituted proof" {
+			if installed {
 				if err := f.replica.CheckSigningHistory(v); !errors.Is(err, storage.ErrConflictingSigningIntent) {
-					t.Error("history accepted changed proof", err)
+					t.Error("history accepted inconsistent journal", err)
 				}
 				// Isolate journal retirement from settlement verification.
 				a := rolesigner.SigningRetirement{NetworkInstanceID: sealed.Record.Open.Instance, KeyID: common.Hash(sealed.Record.Open.ValidatorKeyID), Through: h, LastBlockID: f.replica.Head().BlockID, AcceptedID: common.Hash{1}}
 				err := v.ReconcileBatch(1, a, f.replica.signingReplay, func(rolesigner.SigningRetirement) error { return nil }, true)
 				if !errors.Is(err, storage.ErrConflictingSigningIntent) || v.RetiredThrough() != 0 {
-					t.Error("retired damaged receipt", err)
+					t.Error("retired inconsistent journal", err)
 				}
 			}
 		})

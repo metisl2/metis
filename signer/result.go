@@ -91,10 +91,11 @@ func (s *Signer) prepareResult(slot storage.SigningSlot, header []byte, r *proto
 	if _, err := replay.CheckKeyRevealWitnessCount(len(r.KeyRevealWitnesses)); err != nil {
 		return nil, err
 	}
-	if err := s.checkDelivery(&replay, r.KeyRevealWitnesses, &recovery); err != nil {
+	local := &ResultMaterials{Recovery: recovery, Record: *r}
+	if err := s.checkDelivery(&replay, local); err != nil {
 		return nil, err
 	}
-	return protocol.MarshalSSZ(&ResultMaterials{Recovery: recovery, Record: *r})
+	return protocol.MarshalSSZ(local)
 }
 
 func validateResultBody(r *protocol.Record) error {
@@ -338,11 +339,8 @@ func (s *Signer) checkReplayAuthorization(r *protocol.ReplayRecord, sealed *Resu
 		return err
 	}
 	var notice *protocol.SignedRecoveryNotice
-	var required *protocol.DeliveryRecovery
-	var witnesses []protocol.KeyRevealSidecar
 	if sealed != nil {
-		required = &sealed.Recovery
-		witnesses = sealed.Record.KeyRevealWitnesses
+		required := &sealed.Recovery
 		if required.RecoveryRound != round || required.WindowStart(r.Selection) != r.Body.DecisionWindowStart {
 			return storage.ErrConflictingSigningIntent
 		}
@@ -362,12 +360,16 @@ func (s *Signer) checkReplayAuthorization(r *protocol.ReplayRecord, sealed *Resu
 			return decisionConflict{errors.New("installed result conflicts with durable Notice")}
 		}
 	}
-	return s.checkDelivery(r, witnesses, required)
+	return s.checkDelivery(r, sealed)
 }
 
 // A durable receipt closes its round. Inspect local judgments independently of
 // how many authorization windows preceded the imported Result.
-func (s *Signer) checkDelivery(r *protocol.ReplayRecord, witnesses []protocol.KeyRevealSidecar, required *protocol.DeliveryRecovery) error {
+func (s *Signer) checkDelivery(r *protocol.ReplayRecord, local *ResultMaterials) error {
+	var required *protocol.DeliveryRecovery
+	if local != nil {
+		required = &local.Recovery
+	}
 	found := false
 	for obs, err := range storage.DeliveryHistory(s.db, r.Open.Height) {
 		if err != nil {
@@ -400,7 +402,7 @@ func (s *Signer) checkDelivery(r *protocol.ReplayRecord, witnesses []protocol.Ke
 			}
 			continue
 		}
-		if err := checkDeliveredCandidate(r, obs.Input, witnesses); err != nil {
+		if err := checkDeliveredCandidate(r, obs.Input, local); err != nil {
 			return err
 		}
 	}
@@ -436,7 +438,7 @@ func (s *Signer) deliveryRecovery(r *protocol.ReplayRecord, round uint64, requir
 	return protocol.DeliveryRecovery{RecoveryRound: round, Notice: notice}, nil
 }
 
-func checkDeliveredCandidate(r *protocol.ReplayRecord, observed []byte, witnesses []protocol.KeyRevealSidecar) error {
+func checkDeliveredCandidate(r *protocol.ReplayRecord, observed []byte, local *ResultMaterials) error {
 	if len(observed) == 0 {
 		return decisionConflict{errors.New("result conflicts with empty delivery judgment")}
 	}
@@ -447,7 +449,28 @@ func checkDeliveredCandidate(r *protocol.ReplayRecord, observed []byte, witnesse
 	if !bytes.Equal(delivery.OriginalInput, r.OriginalInput) {
 		return decisionConflict{errors.New("result differs from durable delivered Candidate")}
 	}
-	// The Result may omit witnesses after the established fault locator.
+	if local == nil {
+		return nil
+	}
+	witnesses := local.Record.KeyRevealWitnesses
+	// Only faults before or during KeyReveal authentication can shorten
+	// the witness list retained by the Result.
+	if len(witnesses) < len(delivery.KeyRevealWitnesses) {
+		switch r.Body.Predicate {
+		case protocol.InvalidCandidateSSZPredicate, protocol.InvalidTransactionCountPredicate:
+			// These decisions precede witness processing.
+		case protocol.InvalidKeyRevealPredicate:
+			var input protocol.Input
+			if err := protocol.UnmarshalSSZ(&input, r.OriginalInput); err != nil {
+				return errors.Join(storage.ErrConflictingSigningIntent, err)
+			}
+			if len(delivery.KeyRevealWitnesses) > len(input.KeyReveals) {
+				return decisionConflict{errors.New("delivery witnesses exceed committed reveals")}
+			}
+		default:
+			return decisionConflict{errors.New("unexpected durable delivery witness")}
+		}
+	}
 	if len(witnesses) > len(delivery.KeyRevealWitnesses) {
 		return decisionConflict{errors.New("missing durable delivery witness")}
 	}

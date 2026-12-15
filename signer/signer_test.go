@@ -250,7 +250,7 @@ func TestReplayDeliveryJudgmentWindow(t *testing.T) {
 			if err := storage.StoreReceivedDelivery(db, 1, 1, tc.at, receipt); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.checkDelivery(&r, nil, nil); (err == nil) != tc.valid {
+			if err := s.checkDelivery(&r, nil); (err == nil) != tc.valid {
 				t.Fatalf("delivery at %d: %v", tc.at, err)
 			}
 		})
@@ -554,5 +554,46 @@ func TestSealedNoticeReadRetry(t *testing.T) {
 	}
 	if err := s.checkSealedNotice(1, recovery); !errors.Is(err, storage.ErrConflictingSigningIntent) || !errors.Is(err, protocol.ErrInvalidSignatureValues) {
 		t.Fatal("accepted matching but invalid Notice signatures", err)
+	}
+}
+
+func TestDeliveredWitnessBounds(t *testing.T) {
+	refs := []protocol.KeyRevealCommitment{{Sequence: 1}, {Sequence: 2}}
+	input, err := protocol.MarshalSSZ(&protocol.Input{KeyReveals: refs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	witnesses := []protocol.KeyRevealSidecar{{Reveal: refs[0]}, {Reveal: refs[1]}, {Reveal: refs[1]}}
+	for _, tc := range []struct {
+		name      string
+		predicate uint8
+		count     int
+		valid     bool
+	}{
+		{"first fault retains prefix", protocol.InvalidKeyRevealPredicate, 2, true},
+		{"more than committed reveals", protocol.InvalidKeyRevealPredicate, 3, false},
+		{"execution fault cannot truncate", protocol.InvalidExecutionHashPredicate, 3, false},
+		{"block size fault cannot truncate", protocol.InvalidExecutionBlockSizePredicate, 3, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var r protocol.ReplayRecord
+			r.Header.Kind = uint8(protocol.InvalidPayload)
+			r.Body.Predicate = tc.predicate
+			r.OriginalInput = input
+			r.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, input)
+			retained := witnesses[:2]
+			if tc.predicate == protocol.InvalidKeyRevealPredicate {
+				retained = witnesses[:1]
+			}
+			local := &ResultMaterials{Record: protocol.Record{KeyRevealWitnesses: retained}}
+			raw, err := protocol.MarshalSSZ(&protocol.CandidateDelivery{OriginalInput: input, KeyRevealWitnesses: witnesses[:tc.count]})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = checkDeliveredCandidate(&r, raw, local)
+			if tc.valid && err != nil || !tc.valid && !errors.Is(err, storage.ErrConflictingSigningIntent) {
+				t.Fatal("wrong witness bounds", err)
+			}
+		})
 	}
 }

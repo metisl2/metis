@@ -755,6 +755,13 @@ func (s *Signer) checkReplayDecision(r *protocol.ReplayRecord, rows ethdb.Batch)
 		if err != nil {
 			return err
 		}
+		frozen, err := sealed.Record.ReplayInputs()
+		if err != nil {
+			return errors.Join(storage.ErrConflictingSigningIntent, err)
+		}
+		if equal, err := frozen.EqualInputs(r); err != nil || !equal {
+			return errors.Join(storage.ErrConflictingSigningIntent, errors.New("frozen Result differs from installed replay inputs"), err)
+		}
 	}
 	if err := s.checkReplayAuthorization(r, sealed); err != nil {
 		return err
