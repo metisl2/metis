@@ -854,6 +854,14 @@ func TestProductionSigningRecovery(t *testing.T) {
 		{"temporary read failure", nil},
 		{"parent", storage.ErrConflictingSigningIntent},
 		{"result", storage.ErrInvalidStoredSignature},
+		{"orphan Result", storage.ErrConflictingSigningIntent},
+		{"malformed materials", storage.ErrConflictingSigningIntent},
+		{"header mismatch", storage.ErrConflictingSigningIntent},
+		{"replay mismatch", storage.ErrConflictingSigningIntent},
+		{"decision window", storage.ErrConflictingSigningIntent},
+		{"signer key", storage.ErrConflictingSigningIntent},
+		{"winner signature", storage.ErrConflictingSigningIntent},
+		{"candidate bytes", storage.ErrConflictingSigningIntent},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n := installed(t, t.TempDir(), img)
@@ -868,6 +876,11 @@ func TestProductionSigningRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.cause == nil {
+				round := n.round()
+				round.PublicKey = func(protocol.KeyRecord) ([]byte, error) { return nil, protocol.ErrPublicKeyUnavailable }
+				if raw, err := round.RecoverResult(t.Context(), v); !errors.Is(err, protocol.ErrPublicKeyUnavailable) || errors.Is(err, storage.ErrConflictingSigningIntent) || len(raw) != 0 {
+					t.Fatal("temporary key lookup failure classified as a conflict", err)
+				}
 				unavailable := errors.New("signing guard read unavailable")
 				v.SigningGuard = func() error { return unavailable }
 				if raw, err := n.ProduceAuction(t.Context(), &clock, v, nil); !errors.Is(err, unavailable) || n.Halted() || len(raw) != 0 {
@@ -886,33 +899,107 @@ func TestProductionSigningRecovery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tc.name == "parent" {
+			slot := storage.NewSigningSlot(protocol.ResultSigning, head.H+1)
+			key := binary.BigEndian.AppendUint64([]byte{byte(protocol.ResultSigning)}, head.H+1)
+			intentKey := append(key, 0)
+			switch tc.name {
+			case "parent":
 				parent := head.BlockID
 				parent[0] ^= 1
 				err = db.Put(binary.BigEndian.AppendUint64([]byte("signing-parent/"), head.H+1), parent[:])
-			} else {
-				slot := storage.NewSigningSlot(protocol.ResultSigning, head.H+1)
+			case "result":
 				sig, readErr := slot.ReadSignature(db)
 				if readErr != nil || sig == nil {
 					t.Fatal("missing Result", readErr)
 				}
 				(*sig)[0] ^= 1
 				err = slot.StoreSignature(db, *sig)
+			case "orphan Result":
+				err = db.Delete(intentKey)
+				clock++
+			default:
+				raw, readErr := db.Get(intentKey)
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				sealed, materials, readErr := slot.ReadIntent(db)
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				prefix := raw[:len(raw)-len(materials)]
+				if tc.name == "malformed materials" {
+					materials = []byte{1}
+				} else {
+					var saved rolesigner.ResultMaterials
+					if err := protocol.UnmarshalSSZ(&saved, materials); err != nil {
+						t.Fatal(err)
+					}
+					switch tc.name {
+					case "header mismatch":
+						saved.Record.Header.Time++
+					case "decision window":
+						saved.Record.Body.DecisionWindowStart++
+					case "signer key":
+						saved.Record.SignerKeys[0].PublicKey[0] ^= 1
+					case "winner signature":
+						saved.Record.Winner.Signature[0] ^= 1
+					case "candidate bytes":
+						saved.Record.OriginalInput[0] ^= 1
+					case "replay mismatch":
+						// Keep the sealed header and materials identical so the
+						// disagreement is only visible after executing the record.
+						saved.Record.Header.ConsensusRoot[0] ^= 1
+						header, encodeErr := protocol.MarshalSSZ(&saved.Record.Header)
+						if encodeErr != nil {
+							t.Fatal(encodeErr)
+						}
+						copy(prefix[len(prefix)-len(sealed):], header)
+					}
+					materials, err = protocol.MarshalSSZ(&saved)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				err = db.Put(intentKey, append(prefix, materials...))
 			}
 			if err = errors.Join(err, db.Close()); err != nil {
 				t.Fatal(err)
 			}
 			v = validatorSigner(t, dir, 1)
 			v.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
-				if stage == "signed" {
-					t.Fatalf("new signature %v", p)
+				if stage == "signed" || tc.name == "orphan Result" {
+					t.Errorf("unexpected signing stage %v %s", p, stage)
 				}
 			}
 			raw, err := n.ProduceAuction(t.Context(), &clock, v, nil)
+			if tc.name == "orphan Result" {
+				if closeErr := v.Close(); closeErr != nil {
+					t.Fatal(closeErr)
+				}
+				db, openErr := storage.OpenSignerJournal(dir)
+				if openErr != nil {
+					t.Fatal(openErr)
+				}
+				if exists, readErr := db.Has(intentKey); readErr != nil || exists {
+					t.Error("recreated Result intent", readErr)
+				}
+				sig, readErr := slot.ReadSignature(db)
+				record, decodeErr := protocol.DecodeRecord(original)
+				if readErr != nil || decodeErr != nil || sig == nil || !bytes.Equal(*sig, record.Signature) {
+					t.Error("lost original signature", readErr, decodeErr)
+				}
+				if closeErr := db.Close(); closeErr != nil {
+					t.Fatal(closeErr)
+				}
+				v = validatorSigner(t, dir, 1)
+			}
 			if !errors.Is(err, tc.cause) || !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || len(raw) != 0 || n.Head() != head {
 				t.Fatalf("halted %t, error %v", n.Halted(), err)
 			}
-			if _, err = n.ProduceAuction(t.Context(), &clock, v, nil); err != consensus.ErrSafetyHalt {
+			if tc.name == "replay mismatch" && !strings.Contains(err.Error(), "sealed result differs from replay") {
+				t.Fatal("did not reach replay comparison", err)
+			}
+			if _, err = n.ProduceAuction(t.Context(), &clock, v, nil); !errors.Is(err, consensus.ErrSafetyHalt) || errors.Is(err, tc.cause) {
 				t.Fatal("retried after halt", err)
 			}
 		})

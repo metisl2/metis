@@ -1,7 +1,6 @@
 package consensus
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -447,17 +446,22 @@ func (n Round) RecoverResult(ctx context.Context, s *rolesigner.Signer) ([]byte,
 	if err != nil || sealed == nil {
 		return nil, err
 	}
-	var intent rolesigner.ResultMaterials
-	if err := protocol.UnmarshalSSZ(&intent, materials); err != nil {
+	intent, err := rolesigner.DecodeResultMaterials(sealed, materials)
+	if err != nil {
 		return nil, err
 	}
 	r := &intent.Record
-	header, err := protocol.MarshalSSZ(&r.Header)
-	if err != nil || !bytes.Equal(header, sealed) {
-		return nil, errors.New("signing intent differs from materials")
+	// Replay uses local keys. Check the openings carried in the recovered
+	// record too, before returning bytes to peers or installation.
+	network := protocol.NetworkInstanceID(n.Image.ConsensusProfile().Instance)
+	if err := r.ValidateSignerKeys(network, n.Native.Members[r.Winner.Bid.SequencerIndex].Key, n.Native.ValidatorKey); err != nil {
+		return nil, errors.Join(storage.ErrConflictingSigningIntent, err)
 	}
 	native, c, body, err := n.Evaluate(ctx, r)
 	if err != nil {
+		if _, invalid := errors.AsType[invalidDecision](err); invalid {
+			return nil, errors.Join(storage.ErrConflictingSigningIntent, err)
+		}
 		return nil, err
 	}
 	h, err := n.Finalize(r, native, c, body, r.Header.Time)
@@ -465,7 +469,7 @@ func (n Round) RecoverResult(ctx context.Context, s *rolesigner.Signer) ([]byte,
 		return nil, err
 	}
 	if h != r.Header || !SameBody(body, r.Body) {
-		return nil, errors.New("sealed result differs from replay")
+		return nil, errors.Join(storage.ErrConflictingSigningIntent, errors.New("sealed result differs from replay"))
 	}
 	r.Signature, err = s.SignResult(ctx, r, intent.Recovery.RecoveryRound)
 	if err != nil {

@@ -156,13 +156,23 @@ func (n Round) ValidateOpen(o protocol.Open) (*types.Header, error) {
 	return parent, nil
 }
 
+// invalidDecision identifies inconsistent auction evidence independently
+// of errors reading the parent, public keys or execution state.
+type invalidDecision struct{ error }
+
+func (e invalidDecision) Unwrap() error { return e.error }
+
 func (n Round) Admit(r *protocol.Record) error {
 	_, err := n.ValidateOpen(r.Open)
 	if err != nil {
 		return err
 	}
 
-	return n.validateWinner(r)
+	err = n.validateWinner(r)
+	if err != nil && !errors.Is(err, protocol.ErrPublicKeyUnavailable) {
+		return invalidDecision{err}
+	}
+	return err
 }
 
 func (n Round) validateWinner(r *protocol.Record) error {
@@ -234,7 +244,7 @@ func (n Round) DecisionBody(r *protocol.Record) (protocol.ResultBody, error) {
 		return protocol.ResultBody{}, err
 	}
 	if err = VerifySelection(r.Open, r.Winner.Bid, r.Selection); err != nil {
-		return protocol.ResultBody{}, err
+		return protocol.ResultBody{}, invalidDecision{err}
 	}
 	openRoot, err := protocol.HashTreeRoot(&r.Open)
 	if err != nil {
@@ -276,12 +286,12 @@ func (n Round) Evaluate(ctx context.Context, r *protocol.Record) (state.BidState
 func (n Round) evaluateReplay(ctx context.Context, r *protocol.ReplayRecord, witnesses []protocol.KeyRevealSidecar, start, end uint64, finalized bool) (state.BidState, *execution.Candidate, uint8, *protocol.KeyRevealFaultLocator, error) {
 	var zero state.BidState
 	if r.Header.Time < start {
-		return zero, nil, 0, nil, errors.New("result before authorized window")
+		return zero, nil, 0, nil, invalidDecision{errors.New("result before authorized window")}
 	}
 	kind := protocol.CommitResult(r.Header.Kind)
 	if len(r.OriginalInput) == 0 {
 		if kind != 0 && kind != protocol.NoReveal || r.Header.Time < end {
-			return zero, nil, 0, nil, errors.New("missing timely delivery judgment")
+			return zero, nil, 0, nil, invalidDecision{errors.New("missing timely delivery judgment")}
 		}
 		next, err := n.Native.ApplyDiscipline(r.Winner.Bid.SequencerIndex, r.Header.Time, protocol.NoReveal)
 		return next, nil, 0, nil, err
@@ -292,12 +302,12 @@ func (n Round) evaluateReplay(ctx context.Context, r *protocol.ReplayRecord, wit
 	}
 	if predicate == 0 {
 		if kind != 0 && kind != protocol.Normal {
-			return zero, nil, 0, nil, errors.New("valid candidate claimed invalid")
+			return zero, nil, 0, nil, invalidDecision{errors.New("valid candidate claimed invalid")}
 		}
 		return transition.Native, transition.Execution, 0, nil, nil
 	}
 	if kind != 0 && kind != protocol.InvalidPayload {
-		return zero, nil, 0, nil, errors.New("signed candidate violates registered predicate")
+		return zero, nil, 0, nil, invalidDecision{errors.New("signed candidate violates registered predicate")}
 	}
 	var candidate *execution.Candidate
 	if transition != nil {
@@ -339,7 +349,7 @@ func (n Round) decodeCandidate(original []byte) (protocol.Input, uint8, error) {
 
 func (n Round) checkReplayCandidate(ctx context.Context, r *protocol.ReplayRecord, witnesses []protocol.KeyRevealSidecar, finalized bool) (*CandidateTransition, uint8, *protocol.KeyRevealFaultLocator, error) {
 	if uint64(len(r.OriginalInput)) != r.Winner.Descriptor.OriginalByteLength || protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, r.OriginalInput) != r.Winner.Descriptor {
-		return nil, 0, nil, errors.New("unattributable reveal bytes")
+		return nil, 0, nil, invalidDecision{errors.New("unattributable reveal bytes")}
 	}
 	input, predicate, err := n.decodeCandidate(r.OriginalInput)
 	if err != nil || predicate != 0 {

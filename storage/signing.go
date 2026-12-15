@@ -76,8 +76,7 @@ func (s SigningSlot) Reserve(db ethdb.KeyValueStore, parent, requestID common.Ha
 	intent := binary.LittleEndian.AppendUint64(requestID.Bytes(), uint64(len(body)))
 	intent = append(intent, body...)
 
-	key := s.intentKey()
-	prior, err := readOptional(db, key)
+	prior, err := s.readRawIntent(db)
 	if err != nil {
 		return false, err
 	}
@@ -85,7 +84,7 @@ func (s SigningSlot) Reserve(db ethdb.KeyValueStore, parent, requestID common.Ha
 		value := append(intent, materials...)
 		b := db.NewBatch()
 		defer b.Close()
-		if err := b.Put(key, value); err != nil {
+		if err := b.Put(s.intentKey(), value); err != nil {
 			return false, err
 		}
 		if err := b.Put(signingParentKey(height), parent[:]); err != nil {
@@ -144,22 +143,30 @@ func (s SigningSlot) ReadIntent(db ethdb.KeyValueReader) (body, materials []byte
 	return
 }
 
-func (s SigningSlot) ReadIntentWithID(db ethdb.KeyValueReader) (request common.Hash, body, materials []byte, err error) {
+// A missing intent cannot free a signed duty. Check before both recovery
+// and reservation so neither path can replace the lost preimage.
+func (s SigningSlot) readRawIntent(db ethdb.KeyValueReader) ([]byte, error) {
 	raw, err := readOptional(db, s.intentKey())
-	if err != nil {
-		return request, nil, nil, err
+	if err != nil || raw != nil {
+		return raw, err
 	}
-	if raw == nil {
-		if s.key[0] == byte(protocol.SelectionSigning) {
-			signed, err := s.HasSignature(db)
-			if err != nil {
-				return request, nil, nil, err
-			}
-			if signed {
-				return request, nil, nil, errors.Join(ErrConflictingSigningIntent, errors.New("selection signature without intent"))
-			}
+	switch protocol.SigningPurpose(s.key[0]) {
+	case protocol.OpenSigning, protocol.SelectionSigning, protocol.ResultSigning:
+		signed, err := s.HasSignature(db)
+		if err != nil {
+			return nil, err
 		}
-		return request, nil, nil, nil
+		if signed {
+			return nil, errors.Join(ErrConflictingSigningIntent, errors.New("signature without intent"))
+		}
+	}
+	return nil, nil
+}
+
+func (s SigningSlot) ReadIntentWithID(db ethdb.KeyValueReader) (request common.Hash, body, materials []byte, err error) {
+	raw, err := s.readRawIntent(db)
+	if err != nil || raw == nil {
+		return request, nil, nil, err
 	}
 	if len(raw) < common.HashLength+8 {
 		return request, nil, nil, errors.Join(ErrConflictingSigningIntent, errors.New("truncated signing intent"))

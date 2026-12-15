@@ -1009,3 +1009,52 @@ func prepareSelection(t *testing.T, dir string, key testkeys.Key, deadline uint6
 	r := selectionRecord(t, o, deadline)
 	return r, selectionBytes(t, r)
 }
+
+func TestSelectionSigningTime(t *testing.T) {
+	private, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := testkeys.Open(t.TempDir(), private, l1source.ArchivedFacts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	o := protocol.Open{Height: 1, Attempt: 1, ProtocolProfile: testkeys.Profile, ValidatorKeyID: s.Key().ID(protocol.NetworkInstanceID{}), BidDeadline: 8, SelectionDeadline: 10, RevealWindow: 2}
+	completeIntake(t, s, o)
+	r := selectionRecord(t, o, 9)
+	raw := selectionBytes(t, r)
+	for _, now := range []clock{7, 8} {
+		if sig, fresh, err := s.SignSelection(t.Context(), &o, &r.Selection, raw, now); err == nil || fresh || len(sig) != 0 {
+			t.Errorf("signed at %d: %v", now, err)
+		}
+		if body, _, err := s.Intent(1, protocol.SelectionSigning); err != nil || body != nil {
+			t.Fatal("reserved early Selection", err)
+		}
+	}
+	// Interrupt the first dispatch, then retry after a clock rollback.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s.OnSigningStage = func(_ protocol.SigningPurpose, stage string) {
+		if stage == "intent" {
+			cancel()
+		}
+	}
+	if _, _, err := s.SignSelection(ctx, &o, &r.Selection, raw, clock(9)); !errors.Is(err, context.Canceled) {
+		t.Fatal("failed to interrupt reserved Selection", err)
+	}
+	s.OnSigningStage = nil
+	if sig, fresh, err := s.SignSelection(t.Context(), &o, &r.Selection, nil, clock(8)); err == nil || fresh || len(sig) != 0 {
+		t.Fatal("signed reserved Selection early", err)
+	}
+	sig, fresh, err := s.SignSelection(t.Context(), &o, &r.Selection, nil, clock(9))
+	if err != nil || !fresh || len(sig) == 0 {
+		t.Fatal("did not sign at SignedTime", err)
+	}
+	for _, now := range []clock{7, 11} {
+		again, fresh, err := s.SignSelection(t.Context(), &o, &r.Selection, nil, now)
+		if err != nil || fresh || !bytes.Equal(sig, again) {
+			t.Fatalf("lost signed Selection at %d: %v", now, err)
+		}
+	}
+}

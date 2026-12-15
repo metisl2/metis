@@ -2,8 +2,10 @@ package storage
 
 import (
 	"encoding/binary"
+	"errors"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 
 	"github.com/metisl2/metis/protocol"
@@ -70,5 +72,30 @@ func TestBidJournalLifecycle(t *testing.T) {
 	}
 	if err := CheckJournalTip(db, 0); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestOrphanSigningSlot(t *testing.T) {
+	for _, purpose := range []protocol.SigningPurpose{protocol.OpenSigning, protocol.SelectionSigning, protocol.ResultSigning} {
+		t.Run(purpose.String(), func(t *testing.T) {
+			db := rawdb.NewMemoryDatabase()
+			defer func() { _ = db.Close() }()
+			slot := NewSigningSlot(purpose, 1)
+			if purpose == protocol.OpenSigning {
+				slot = NewSigningSlot(purpose, 1, protocol.FirstAttempt)
+			}
+			if err := slot.StoreSignature(db, protocol.NativeSignature{1}); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := slot.ReadIntent(db); !errors.Is(err, ErrConflictingSigningIntent) {
+				t.Fatal("missed orphan signature", err)
+			}
+			if fresh, err := slot.Reserve(db, common.Hash{}, common.Hash{1}, []byte{1}, nil, false); fresh || !errors.Is(err, ErrConflictingSigningIntent) {
+				t.Fatal("accepted replacement", err)
+			}
+			if exists, err := db.Has(slot.intentKey()); err != nil || exists {
+				t.Fatal("replaced missing intent", err)
+			}
+		})
 	}
 }

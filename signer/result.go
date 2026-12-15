@@ -11,6 +11,23 @@ import (
 	"github.com/metisl2/metis/storage"
 )
 
+// DecodeResultMaterials binds the frozen Result to its signing preimage
+// before any replay that may depend on external state.
+func DecodeResultMaterials(header, raw []byte) (*ResultMaterials, error) {
+	var saved ResultMaterials
+	if err := protocol.UnmarshalSSZ(&saved, raw); err != nil {
+		return nil, errors.Join(storage.ErrConflictingSigningIntent, err)
+	}
+	preimage, err := protocol.MarshalSSZ(&saved.Record.Header)
+	if err != nil || !bytes.Equal(preimage, header) {
+		return nil, errors.Join(storage.ErrConflictingSigningIntent, errors.New("signing intent differs from materials"), err)
+	}
+	if err := validateResultBody(&saved.Record); err != nil {
+		return nil, errors.Join(storage.ErrConflictingSigningIntent, err)
+	}
+	return &saved, nil
+}
+
 // These checks run under the same journal lock as the signing-slot reservation.
 func (s *Signer) prepareResult(slot storage.SigningSlot, header []byte, r *protocol.Record, expectedRound uint64) ([]byte, error) {
 	savedHeader, saved, err := slot.ReadIntent(s.db)
@@ -18,8 +35,8 @@ func (s *Signer) prepareResult(slot storage.SigningSlot, header []byte, r *proto
 		return nil, err
 	}
 	if savedHeader != nil {
-		var sealed ResultMaterials
-		if err := protocol.UnmarshalSSZ(&sealed, saved); err != nil {
+		sealed, err := DecodeResultMaterials(savedHeader, saved)
+		if err != nil {
 			return nil, err
 		}
 		sealedRecord, err := protocol.MarshalSSZ(&sealed.Record)

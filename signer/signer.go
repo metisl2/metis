@@ -208,18 +208,12 @@ func (s *Signer) AuctionDuty(height, attempt uint64) (AuctionDuty, error) {
 func (s *Signer) readOpen(height, attempt uint64) (*protocol.Open, bool, error) {
 	slot := storage.NewSigningSlot(protocol.OpenSigning, height, attempt)
 	request, body, _, err := slot.ReadIntentWithID(s.db)
-	if err != nil {
+	if err != nil || body == nil {
 		return nil, false, err
 	}
 	sig, err := slot.ReadSignature(s.db)
 	if err != nil {
 		return nil, false, err
-	}
-	if body == nil {
-		if sig != nil {
-			return nil, false, storage.ErrConflictingSigningIntent
-		}
-		return nil, false, nil
 	}
 	var o protocol.Open
 	if protocol.UnmarshalSSZ(&o, body) != nil || o.Height != height || o.Attempt != attempt {
@@ -238,13 +232,24 @@ func (s *Signer) readOpen(height, attempt uint64) (*protocol.Open, bool, error) 
 }
 
 func (s *Signer) SignSelection(ctx context.Context, o *protocol.Open, selected *protocol.Selection, materials []byte, clock Clock) (protocol.NativeSignature, bool, error) {
-	return seal(ctx, s, o.Instance, o.ProtocolProfile, o.Parent.BlockID, o.Height, protocol.SelectionSigning, selected, materials, &deadline{clock, o.SelectionDeadline}, func(_ storage.SigningSlot, body []byte) ([]byte, error) {
+	return seal(ctx, s, o.Instance, o.ProtocolProfile, o.Parent.BlockID, o.Height, protocol.SelectionSigning, selected, materials, &deadline{clock, o.SelectionDeadline}, func(slot storage.SigningSlot, body []byte) ([]byte, error) {
 		duty, err := s.AuctionDuty(o.Height, o.Attempt)
 		if err != nil {
 			return nil, err
 		}
 		if duty.Open == nil || *duty.Open != *o || o.ValidatorKeyID != s.publicKey.ID(protocol.NetworkInstanceID(o.Instance)) {
 			return nil, storage.ErrConflictingSigningIntent
+		}
+		// A clock rollback may delay an unsigned retry, but must never
+		// hide a signature already stored for the same Selection.
+		if clock.Now() < selected.SignedTime {
+			signed, err := slot.HasSignature(s.db)
+			if err != nil {
+				return nil, err
+			}
+			if !signed {
+				return nil, errors.New("selection signing time has not arrived")
+			}
 		}
 		// A reserved Selection owns this height. Its frozen material takes
 		// precedence over later receipt loss or caller-supplied sidecars.
