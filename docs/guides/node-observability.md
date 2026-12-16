@@ -93,7 +93,7 @@ Compare `bid_gwei` with the parent `bid_balance_gwei`, local `bid_reserve_gwei` 
 | `metis_p2p_payload_bytes_total{direction}` | Counter | Inbound or outbound encoded application-frame payload bytes, including repeat transfers. Frame headers and transport overhead are excluded. |
 | `metis_p2p_gossip_validation_total{topic,decision}` | Counter | Local `accept`, `ignore`, `reject` results for `tx/1`, `block/1`, `auction/1`. |
 | `metis_p2p_dht_routing_peers` | Gauge | Public DHT routing table size on nodes participating in discovery. |
-| `metis_relay_usable_gateways` | Gauge | Configured Gateways that completed reservation checks and synchronization in the last core-node maintenance pass. |
+| `metis_relay_usable_gateways` | Gauge | For Validators, count of Gateways whose live leased connection passed the fresh Open lease and history check for the current parent at the end of maintenance. A failed download on another path still increments `metis_sync_failures_total`. For Sequencers, count of leased Gateways that completed synchronization in the last pass. |
 | `metis_relay_reservations_total{action,result}` | Counter | Actual `create` and `renew` requests. A cached usable reservation contributes zero. |
 | `metis_relay_fallbacks_total{operation}` | Counter | A `bid` or `reveal` exchange succeeded through a later configured Gateway. |
 | `metis_background_streams`, `metis_background_stream_limit` | Gauges | Active background streams and stream budget. |

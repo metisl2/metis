@@ -16,6 +16,7 @@ import (
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/storage"
 
 	"github.com/metisl2/metis/protocol"
@@ -217,4 +218,62 @@ func TestRecoverPersistedResultWithoutGatewayLease(t *testing.T) {
 	if body, _, err := local.signer.Intent(2, protocol.OpenSigning, protocol.FirstAttempt); err != nil || body != nil {
 		t.Fatal("unexpected fresh Open", err)
 	}
+}
+
+func TestValidatorUsableGatewayPaths(t *testing.T) {
+	local, g, _ := publicationFixture(t)
+	ctx := t.Context()
+	info := local.gateways[0]
+	metrics, err := telemetry.New(ctx, telemetry.Config{}, "validator", io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(metrics.Close)
+	local.metrics = metrics
+	claim := local.node.RouteAuthority()
+	claim.Head.H++
+	other := secondProgressHost(t, local, g, claim)
+	for _, h := range []*p2p.Host{g.host, other} {
+		h.Handle(p2p.SignedReplayManifest, func(peer.ID, []byte) ([]byte, error) { return nil, errors.New("H3 unavailable") })
+	}
+	g.host.Handle(p2p.Publish, func(peer.ID, []byte) ([]byte, error) { return nil, nil })
+	q := newSyncSchedule()
+	check := func(want float64) {
+		t.Helper()
+		if !local.maintainGateways(ctx, q) {
+			t.Fatal("lost reservation")
+		}
+		lease := local.checkGatewayLease(q)
+		if got := testutil.ToFloat64(metrics.Usable.WithLabelValues()); got != want || (lease == nil) != (want == 1) {
+			t.Errorf("usable=%v want=%v lease=%v", got, want, lease)
+		}
+	}
+	check(1)
+	if got := testutil.ToFloat64(metrics.Failures.WithLabelValues("other")); got != 1 {
+		t.Fatalf("failed H3 download count = %v", got)
+	}
+	if local.checkOpenProgress(q) != nil || q.retry() == nil {
+		t.Fatal("expected ready lease and pending download")
+	}
+	other.Update(local.node.RouteAuthority())
+	awaitRemoteHead(t, local.host, info.ID, local.commonHead())
+	lease := local.leasePath(info.ID, local.node.RouteAuthority())
+	g.host.SetStreamHandler("/metis/status/1.0.0", func(st network.Stream) { _ = st.Reset() })
+	for _, p := range local.host.ProgressPaths(info.ID) {
+		if p.Connection == lease {
+			local.host.RequestRefresh(info.ID, p)
+		}
+	}
+	timeout := time.After(3 * time.Second)
+	for len(local.host.ProgressPaths(info.ID)) != 1 {
+		select {
+		case <-local.host.Progress():
+		case <-timeout:
+			t.Fatal("lease did not become stale")
+		}
+	}
+	if local.leasePath(info.ID, local.node.RouteAuthority()) != lease {
+		t.Fatal("reservation disconnected")
+	}
+	check(0)
 }

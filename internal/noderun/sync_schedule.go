@@ -386,6 +386,16 @@ func (s *service) checkOpenProgress(q *syncSchedule) error {
 // Called only for a fresh Open, after the progress gate. Registration,
 // reservation and successful reconciliation must all name the same path.
 func (s *service) checkGatewayLease(q *syncSchedule) error {
+	if s.readyGatewayCount(q) == 0 {
+		return errSyncing
+	}
+	return nil
+}
+
+// Caller holds the coordinator. Evaluate all leases against one parent
+// after synchronization, since a later Gateway can advance the local Head.
+func (s *service) readyGatewayCount(q *syncSchedule) int {
+	count := 0
 	auth := s.node.RouteAuthority()
 	for _, g := range s.gateways {
 		a := q.attempts[g.ID]
@@ -396,10 +406,11 @@ func (s *service) checkGatewayLease(q *syncSchedule) error {
 		for _, p := range s.host.ProgressPaths(g.ID) {
 			if p.Connection == id {
 				if ok, valid := checkedPaths([]p2p.ProgressPath{p}, a.paths, auth.Head, true); ok && valid {
-					return nil
+					count++
+					break
 				}
 			}
 		}
 	}
-	return errSyncing
+	return count
 }

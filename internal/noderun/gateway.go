@@ -119,9 +119,14 @@ func (s *service) maintainGateways(ctx context.Context, q *syncSchedule) bool {
 		s.mu.Unlock()
 		registered = registered || path != ""
 		err := s.scheduledSync(ctx, g, path != "" && s.role == ValidatorRole, q)
-		if err == nil && path != "" {
+		if s.role != ValidatorRole && err == nil && path != "" {
 			usable++
 		}
+	}
+	if s.role == ValidatorRole {
+		s.mu.Lock()
+		usable = s.readyGatewayCount(q)
+		s.mu.Unlock()
 	}
 	s.reportGateways(ctx, usable)
 	return registered
