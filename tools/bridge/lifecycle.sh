@@ -15,10 +15,23 @@ settle(){
   node tools/da/accepted-evidence.mjs "$work" "$fork" "$name" "${3:-}"
 }
 project(){
-  local target=$1 count=0 target_number el exported filename
+  local target=$1 count=0 target_number el exported filename block deadline
   mkdir -p "$work/observations"
   el=$(jq -er .el1 "$work/sources.json")
-  target_number=$(cast rpc --rpc-url "$el" eth_getBlockByHash "$target" false | jq -er .number)
+  # The receipt comes from el0. Its block may still be propagating to el1.
+  deadline=$((SECONDS + 30))
+  while true; do
+    block=$(cast rpc --rpc-url "$el" eth_getBlockByHash "$target" false)
+    if [[ $block != null ]]; then
+      target_number=$(jq -er --arg target "$target" 'select(.hash == $target) | .number' <<< "$block")
+      break
+    fi
+    if (( SECONDS >= deadline )); then
+      echo "Reference EL did not receive bridge block $target within 30 seconds" >&2
+      return 1
+    fi
+    sleep 1
+  done
   target_number=$((target_number))
   if [[ -f "$work/current-origin.json" ]]; then
     count=$(find "$work/observations" -name '*.history.json' | wc -l)
