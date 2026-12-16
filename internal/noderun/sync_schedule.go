@@ -49,7 +49,7 @@ func (p publicationAttempt) due(path p2p.ProgressPath, local protocol.Head) bool
 type syncAttempt struct {
 	publication        publicationAttempt
 	paths              []pathCheck
-	mismatches         []p2p.ProgressPath
+	compared           []p2p.ProgressPath
 	noHeaders, waiting bool
 	overlapOnly        bool
 	target             syncTarget
@@ -239,31 +239,40 @@ func (a syncAttempt) originalSample() p2p.ProgressPath {
 	return p2p.ProgressPath{}
 }
 
-// A history result only covers its original sample. Compare other
-// commitments at the installed height locally, even on a cache hit. A
-// mismatch warrants confirmation on that connection, not a peer-wide pull.
-func (s *service) confirmMismatches(id peer.ID, paths []p2p.ProgressPath, checked p2p.ProgressPath, installed protocol.Head, previous []p2p.ProgressPath) []p2p.ProgressPath {
-	var mismatches []p2p.ProgressPath
+// Installed history is immutable. Cache successful comparisons by exact
+// sample, separately from the connections sharing a download deadline.
+func (a *syncAttempt) comparePaths(paths []p2p.ProgressPath, installed protocol.Head, lookup func(uint64) (protocol.Head, error)) []p2p.ProgressPath {
+	checked := a.originalSample()
+	var compared, mismatches []p2p.ProgressPath
 	for _, path := range paths {
-		if path == checked || path.Head.H > installed.H {
+		if path.Head.H > installed.H || (path == checked && path.Head.H == installed.H) {
+			continue
+		}
+		if slices.Contains(a.compared, path) {
+			compared = append(compared, path)
 			continue
 		}
 		overlap := installed
 		if path.Head.H < installed.H {
-			historical, err := s.InstalledHeadAt(path.Head.H)
+			historical, err := lookup(path.Head.H)
 			if err != nil {
 				continue // Missing local history cannot establish a remote mismatch.
 			}
 			overlap = historical
 		}
+		compared = append(compared, path)
 		if path.Head != overlap {
-			if !slices.Contains(previous, path) {
-				s.host.RequestRefresh(id, path)
-			}
 			mismatches = append(mismatches, path)
 		}
 	}
+	a.compared = compared
 	return mismatches
+}
+
+func (s *service) confirmMismatches(id peer.ID, a *syncAttempt, paths []p2p.ProgressPath, installed protocol.Head) {
+	for _, path := range a.comparePaths(paths, installed, s.InstalledHeadAt) {
+		s.host.RequestRefresh(id, path)
+	}
 }
 
 func (s *service) cachedHistory(id peer.ID, q *syncSchedule, target syncTarget, paths []p2p.ProgressPath, production bool) (bool, error) {
@@ -277,7 +286,7 @@ func (s *service) cachedHistory(id peer.ID, q *syncSchedule, target syncTarget, 
 		if production || done {
 			return false, nil
 		}
-		prior.mismatches = s.confirmMismatches(id, paths, prior.originalSample(), target.local, prior.mismatches)
+		s.confirmMismatches(id, &prior, paths, target.local)
 		q.attempts[id] = prior
 	}
 	if done {

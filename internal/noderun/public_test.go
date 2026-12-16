@@ -1102,15 +1102,19 @@ func TestPublicReplacementDuringBackoff(t *testing.T) {
 }
 
 func TestPublicPreferredPathMismatchDuringBackoff(t *testing.T) {
-	t.Run("switch connection", func(t *testing.T) { preferredMismatch(t, true, true) })
-	t.Run("same connection", func(t *testing.T) { preferredMismatch(t, false, true) })
+	t.Run("switch connection", func(t *testing.T) { preferredMismatch(t, mismatchScenario{public: true, switchPath: true}) })
+	t.Run("same connection", func(t *testing.T) { preferredMismatch(t, mismatchScenario{public: true}) })
 }
 
 func TestCorePreferredPathMismatchDuringBackoff(t *testing.T) {
-	preferredMismatch(t, true, false)
+	preferredMismatch(t, mismatchScenario{switchPath: true})
 }
 
-func preferredMismatch(t *testing.T, switchPath, public bool) {
+type mismatchScenario struct {
+	public, switchPath bool
+}
+
+func preferredMismatch(t *testing.T, scenario mismatchScenario) {
 	t.Helper()
 	t.Chdir("../..")
 	ctx := t.Context()
@@ -1119,7 +1123,7 @@ func preferredMismatch(t *testing.T, switchPath, public bool) {
 	id := source.host.ID()
 	low := source.node.RouteAuthority()
 	high := low
-	if switchPath {
+	if scenario.switchPath {
 		high = local.node.RouteAuthority()
 		high.Head.H++
 		source.host.Update(high)
@@ -1130,16 +1134,16 @@ func preferredMismatch(t *testing.T, switchPath, public bool) {
 	awaitRemoteHead(t, local.host, id, high.Head)
 	other := source.host
 	hosts := []*p2p.Host{source.host}
-	if switchPath {
+	if scenario.switchPath {
 		other = additionalProgressHost(t, local, source, low)
 		hosts = append(hosts, other)
 	}
 	method := p2p.HeadersByRange
-	if !public {
+	if !scenario.public {
 		method = p2p.SignedReplayManifest
 	}
 	syncFailed := func(q *syncSchedule) bool {
-		if public {
+		if scenario.public {
 			return local.syncFrom(ctx, id, q).State == blockedHistory
 		}
 		return local.scheduledSync(ctx, peer.AddrInfo{ID: id}, false, q) != nil
@@ -1157,7 +1161,7 @@ func preferredMismatch(t *testing.T, switchPath, public bool) {
 		t.Fatal("missing initial failure")
 	}
 	a := q.attempts[id]
-	if switchPath {
+	if scenario.switchPath {
 		for _, c := range local.host.Network().ConnsToPeer(id) {
 			if c.ID() == a.target.connection {
 				if err := c.Close(); err != nil {
@@ -1167,14 +1171,7 @@ func preferredMismatch(t *testing.T, switchPath, public bool) {
 		}
 		awaitRemoteHead(t, local.host, id, low.Head)
 	}
-	refresh := make(chan struct{}, 1)
-	other.SetStreamHandler("/metis/status/1.0.0", func(st network.Stream) {
-		select {
-		case refresh <- struct{}{}:
-		default:
-		}
-		_ = st.Reset()
-	})
+	refresh := watchStatusRefresh(other)
 	claim := local.node.RouteAuthority()
 	claim.Head.ExecutionRoot[0] ^= 1
 	other.Update(claim)
@@ -1190,4 +1187,41 @@ func preferredMismatch(t *testing.T, switchPath, public bool) {
 	if local.node.Halted() || local.commonHead().H != 1 {
 		t.Fatal("unverified claim changed installed state")
 	}
+}
+
+func TestHistoricalComparisonCache(t *testing.T) {
+	var a syncAttempt
+	installed := protocol.Head{H: 2}
+	history := protocol.Head{H: 1}
+	path := p2p.ProgressPath{Connection: "secondary", Head: history}
+	reads := 0
+	lookup := func(h uint64) (protocol.Head, error) {
+		reads++
+		if h != history.H {
+			t.Fatalf("unexpected lookup H%d", h)
+		}
+		if reads == 1 {
+			return protocol.Head{}, errors.New("temporarily unavailable")
+		}
+		return history, nil
+	}
+	check := func(wantReads int, want ...p2p.ProgressPath) {
+		t.Helper()
+		got := a.comparePaths([]p2p.ProgressPath{path}, installed, lookup)
+		if reads != wantReads || !slices.Equal(got, want) {
+			t.Fatalf("reads=%d mismatches=%v, want %d and %v", reads, got, wantReads, want)
+		}
+	}
+	check(1)
+	check(2)
+	installed.H++
+	check(2)
+	path.Head.ExecutionRoot[0] ^= 1
+	path.Revision++
+	check(3, path)
+	check(3)
+	path.Revision++
+	check(4, path)
+	path.Connection = "replacement"
+	check(5, path)
 }

@@ -268,7 +268,7 @@ func (s *service) syncFrom(ctx context.Context, id peer.ID, q *syncSchedule) (ou
 	s.mu.Unlock()
 	if wait := s.historyWait(id, target, q); wait.State != "" {
 		if a := q.attempts[id]; !a.noHeaders {
-			a.mismatches = s.confirmMismatches(id, paths, a.originalSample(), target.local, a.mismatches)
+			s.confirmMismatches(id, &a, paths, target.local)
 			q.attempts[id] = a
 		}
 		return wait
@@ -311,16 +311,10 @@ func (s *service) recordPage(ctx context.Context, id peer.ID, q *syncSchedule, t
 	if advanced && err != nil {
 		target.local = installed
 	}
-	// The page validates its own tip. If it passed the sampled height,
-	// compare the original declaration against that installed record too.
-	checked := sample
-	if installed.H > remote.H {
-		checked = p2p.ProgressPath{}
-	}
-	mismatches := s.confirmMismatches(id, s.host.ProgressPaths(id), checked, installed, q.attempts[id].mismatches)
+	previous := q.attempts[id].compared
 	q.record(id, target, err != nil || waiting)
 	a := q.attempts[id]
-	a.mismatches = mismatches
+	a.compared = previous
 	// Only paths present when this request started share its backoff.
 	// Later Status checks must not enroll a replacement connection.
 	if a.next.IsZero() {
@@ -332,6 +326,7 @@ func (s *service) recordPage(ctx context.Context, id peer.ID, q *syncSchedule, t
 			a.paths = append(a.paths, pathCheck{sample: path})
 		}
 	}
+	s.confirmMismatches(id, &a, s.host.ProgressPaths(id), installed)
 	a.waiting = waiting
 	q.attempts[id] = a
 	if needsConfirmation(err, installed, remote) {
