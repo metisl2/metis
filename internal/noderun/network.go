@@ -341,6 +341,12 @@ func (s *service) historyStep(ctx context.Context, g peer.AddrInfo, remote proto
 }
 
 func (s *service) Head() protocol.Head { return s.commonHead() }
+func (s *service) InstalledHeadAt(height uint64) (protocol.Head, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.node.Records().InstalledHeadAt(height)
+}
+
 func (s *service) BlockIDAt(height uint64) (common.Hash, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -239,7 +239,18 @@ func (a syncAttempt) originalSample() p2p.ProgressPath {
 func (s *service) confirmMismatches(id peer.ID, paths []p2p.ProgressPath, checked p2p.ProgressPath, installed protocol.Head, previous []p2p.ProgressPath) []p2p.ProgressPath {
 	var mismatches []p2p.ProgressPath
 	for _, path := range paths {
-		if path != checked && path.Head.H == installed.H && path.Head != installed {
+		if path == checked || path.Head.H > installed.H {
+			continue
+		}
+		overlap := installed
+		if path.Head.H < installed.H {
+			historical, err := s.InstalledHeadAt(path.Head.H)
+			if err != nil {
+				continue // Missing local history cannot establish a remote mismatch.
+			}
+			overlap = historical
+		}
+		if path.Head != overlap {
 			if !slices.Contains(previous, path) {
 				s.host.RequestRefresh(id, path)
 			}
@@ -321,18 +332,6 @@ func (s *service) reconcilePaths(ctx context.Context, g peer.AddrInfo, q *syncSc
 	return s.recordPaths(g.ID, q, target, checks, failure, err)
 }
 
-// A delayed prefix changes neither a completed publication nor the next
-// retry. Check the full installed Head before reusing ACKs.
-func (s *service) acknowledgedPrefix(p publicationAttempt, path p2p.ProgressPath) bool {
-	if path.Connection != p.path.Connection || path.Head.H <= p.path.Head.H || path.Head.H > p.through {
-		return false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	installed, err := s.node.Records().InstalledHeadAt(path.Head.H)
-	return err == nil && installed == path.Head
-}
-
 // Publish only after all claims have been checked for signed conflicts.
 // Retired Validators can still serve catch-up without a production lease.
 func (s *service) publishHistory(ctx context.Context, g peer.AddrInfo, q *syncSchedule) error {
@@ -360,7 +359,8 @@ func (s *service) publishHistory(ctx context.Context, g peer.AddrInfo, q *syncSc
 	if destination != nil {
 		path := destination.sample
 		p := a.publication
-		if s.acknowledgedPrefix(p, path) {
+		// Reconciliation already verified the full installed prefix.
+		if path.Connection == p.path.Connection && path.Head.H > p.path.Head.H && path.Head.H <= p.through {
 			p.path = path
 			a.publication = p
 			q.attempts[g.ID] = a
@@ -398,7 +398,7 @@ func needsConfirmation(err error, installed, reported protocol.Head) bool {
 	if err == nil || p2p.HistoryInterrupted(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, consensus.ErrSafetyHalt) || errors.Is(err, p2p.ErrNoHeaderService) {
 		return false
 	}
-	return errors.Is(err, p2p.ErrInvalidBundle) || errors.Is(err, p2p.ErrInvalidHeaderPage) || errors.Is(err, p2p.ErrMissingHistory) || installed.H == reported.H && installed != reported
+	return errors.Is(err, p2p.ErrHeadMismatch) || errors.Is(err, p2p.ErrInvalidBundle) || errors.Is(err, p2p.ErrInvalidHeaderPage) || errors.Is(err, p2p.ErrMissingHistory) || installed.H == reported.H && installed != reported
 }
 
 // Drop checks for the old gap without advancing publication retries.

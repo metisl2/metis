@@ -112,6 +112,14 @@ type HistoryHead interface {
 	BlockIDAt(uint64) (common.Hash, error)
 }
 
+// ReconciliationHistory also resolves commitments overtaken by a range.
+type ReconciliationHistory interface {
+	HistoryHead
+	InstalledHeadAt(uint64) (protocol.Head, error)
+}
+
+var ErrHeadMismatch = errors.New("peer head disagrees with installed commitments")
+
 // PublicationProgress tracks consecutive Publish acknowledgments on
 // one connection. A failed call leaves the last acknowledged height intact.
 type PublicationProgress struct {
@@ -121,7 +129,7 @@ type PublicationProgress struct {
 
 // SyncHistory advances one range or record, or checks overlap. A publisher can
 // supply signed publications when the peer is behind.
-func (h *Host) SyncHistory(ctx context.Context, id peer.ID, remote protocol.Head, history HistoryHead, tryRange func(uint64) (bool, error), install func(context.Context, uint64, storage.SignedReplay) error, destination *PublicationProgress, publication func(uint64) (ReplayPublication, error)) error {
+func (h *Host) SyncHistory(ctx context.Context, id peer.ID, remote protocol.Head, history ReconciliationHistory, tryRange func(uint64) (bool, error), install func(context.Context, uint64, storage.SignedReplay) error, destination *PublicationProgress, publication func(uint64) (ReplayPublication, error)) error {
 	local := history.Head()
 	if remote.H > local.H {
 		return h.pullHistory(ctx, id, remote, history, tryRange, install)
@@ -133,8 +141,15 @@ func (h *Host) SyncHistory(ctx context.Context, id peer.ID, remote protocol.Head
 	if blockID != remote.BlockID {
 		return h.checkPeerConflict(ctx, id, remote.H, install)
 	}
-	if remote.H == local.H && remote != local {
-		return errors.New("peer head disagrees with installed commitments")
+	overlap := local
+	if remote.H < local.H {
+		overlap, err = history.InstalledHeadAt(remote.H)
+		if err != nil {
+			return err
+		}
+	}
+	if remote != overlap {
+		return ErrHeadMismatch
 	}
 	if destination == nil {
 		return nil

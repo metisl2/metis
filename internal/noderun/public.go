@@ -311,13 +311,23 @@ func (s *service) recordPage(ctx context.Context, id peer.ID, q *syncSchedule, t
 	if advanced && err != nil {
 		target.local = installed
 	}
-	mismatches := s.confirmMismatches(id, s.host.ProgressPaths(id), sample, installed, q.attempts[id].mismatches)
+	// The page validates its own tip. If it passed the sampled height,
+	// compare the original declaration against that installed record too.
+	checked := sample
+	if installed.H > remote.H {
+		checked = p2p.ProgressPath{}
+	}
+	mismatches := s.confirmMismatches(id, s.host.ProgressPaths(id), checked, installed, q.attempts[id].mismatches)
 	q.record(id, target, err != nil || waiting)
 	a := q.attempts[id]
 	a.mismatches = mismatches
 	// Only paths present when this request started share its backoff.
 	// Later Status checks must not enroll a replacement connection.
-	if !a.next.IsZero() {
+	if a.next.IsZero() {
+		// Reuse the exact checked sample on a hit without rereading its
+		// historical record on every unrelated scheduler wakeup.
+		a.paths = []pathCheck{{sample: sample}}
+	} else {
 		for _, path := range paths {
 			a.paths = append(a.paths, pathCheck{sample: path})
 		}
