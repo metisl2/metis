@@ -695,8 +695,9 @@ func TestHistoryConfirmation(t *testing.T) {
 	}
 }
 
-func secondProgressHost(t *testing.T, local, gateway *service, auth consensus.RouteAuthority) *p2p.Host {
+func additionalProgressHost(t *testing.T, local, gateway *service, auth consensus.RouteAuthority) *p2p.Host {
 	t.Helper()
+	want := len(local.host.ProgressPaths(gateway.host.ID())) + 1
 	key := gateway.host.Peerstore().PrivKey(gateway.host.ID())
 	h, err := p2p.New(key, auth, ma.StringCast("/ip4/127.0.0.1/udp/0/quic-v1"), nil)
 	if err != nil {
@@ -707,11 +708,11 @@ func secondProgressHost(t *testing.T, local, gateway *service, auth consensus.Ro
 		t.Fatal(err)
 	}
 	timeout := time.After(3 * time.Second)
-	for len(local.host.ProgressPaths(h.ID())) != 2 {
+	for len(local.host.ProgressPaths(h.ID())) != want {
 		select {
 		case <-local.host.Progress():
 		case <-timeout:
-			t.Fatal("second connection not admitted")
+			t.Fatal("additional connection not admitted")
 		}
 	}
 	return h
@@ -754,7 +755,7 @@ func publicationPaths(t *testing.T, sameHead bool) {
 	if sameHead {
 		first = g.node.RouteAuthority()
 	}
-	primary := secondProgressHost(t, local, g, first)
+	primary := additionalProgressHost(t, local, g, first)
 	if sameHead {
 		var wrong, received atomic.Int32
 		primary.Handle(p2p.Publish, func(peer.ID, []byte) ([]byte, error) { wrong.Add(1); return nil, nil })
@@ -820,10 +821,11 @@ func TestSecondaryPathRetry(t *testing.T) {
 	}
 	claim := g.node.RouteAuthority()
 	claim.Head.BlockID[0] ^= 1
-	backup := secondProgressHost(t, local, g, claim)
+	backup := additionalProgressHost(t, local, g, claim)
 	var calls atomic.Int32
+	unavailable := func(peer.ID, []byte) ([]byte, error) { calls.Add(1); return nil, context.DeadlineExceeded }
 	for _, h := range []*p2p.Host{backup, g.host} {
-		h.Handle(p2p.SignedReplayManifest, func(peer.ID, []byte) ([]byte, error) { calls.Add(1); return nil, context.DeadlineExceeded })
+		h.Handle(p2p.SignedReplayManifest, unavailable)
 	}
 	for attempt := range 2 {
 		before := calls.Load()
@@ -837,6 +839,12 @@ func TestSecondaryPathRetry(t *testing.T) {
 			}
 			<-retry
 		}
+	}
+	third := additionalProgressHost(t, local, g, claim)
+	third.Handle(p2p.SignedReplayManifest, unavailable)
+	before := calls.Load()
+	if err := local.scheduledSync(ctx, info, true, q); err != nil || local.checkOpenProgress(q) != nil || calls.Load()-before != 1 {
+		t.Fatalf("identical secondary claims made %d manifest requests: %v", calls.Load()-before, err)
 	}
 }
 
@@ -931,7 +939,7 @@ func TestFailedHigherPathDoesNotBlockLeasedPublication(t *testing.T) {
 	info := local.gateways[0]
 	claim := local.node.RouteAuthority()
 	claim.Head.H++
-	higher := secondProgressHost(t, local, g, claim)
+	higher := additionalProgressHost(t, local, g, claim)
 	var pulls, published atomic.Int32
 	for _, h := range []*p2p.Host{g.host, higher} {
 		h.Handle(p2p.SignedReplayManifest, func(peer.ID, []byte) ([]byte, error) { pulls.Add(1); return nil, errors.New("H3 unavailable") })
@@ -953,7 +961,7 @@ func TestFailedHigherPathDoesNotBlockLeasedPublication(t *testing.T) {
 func TestSecondaryProgressPreservesPublicationBackoff(t *testing.T) {
 	local, g, first := publicationFixture(t)
 	info := local.gateways[0]
-	secondary := secondProgressHost(t, local, g, g.node.RouteAuthority())
+	secondary := additionalProgressHost(t, local, g, g.node.RouteAuthority())
 	var calls atomic.Int32
 	g.host.Handle(p2p.Publish, func(peer.ID, []byte) ([]byte, error) { calls.Add(1); return nil, errors.New("publish unavailable") })
 	q := newSyncSchedule()
@@ -1007,7 +1015,7 @@ func TestSecondaryProgressPreservesDownloadBackoff(t *testing.T) {
 	info := local.gateways[0]
 	claim := local.node.RouteAuthority()
 	claim.Head.H++
-	higher := secondProgressHost(t, local, g, claim)
+	higher := additionalProgressHost(t, local, g, claim)
 	var pulls, published atomic.Int32
 	for _, h := range []*p2p.Host{g.host, higher} {
 		h.Handle(p2p.SignedReplayManifest, func(peer.ID, []byte) ([]byte, error) { pulls.Add(1); return nil, errors.New("H3 unavailable") })
@@ -1059,7 +1067,7 @@ func secondaryInstall(t *testing.T, deferred bool) {
 	// before the first H4 check or during the resulting backoff.
 	g.host.Update(local.node.RouteAuthority())
 	awaitRemoteHead(t, local.host, info.ID, local.commonHead())
-	higher := secondProgressHost(t, local, g, g.node.RouteAuthority())
+	higher := additionalProgressHost(t, local, g, g.node.RouteAuthority())
 	var h3Calls, h4Calls atomic.Int32
 	for _, h := range []*p2p.Host{higher, g.host} {
 		h.ServeHistoryParts(g.node.ExportReplayPart).ServeSignedReplay(func(height uint64) (storage.SignedReplay, error) {

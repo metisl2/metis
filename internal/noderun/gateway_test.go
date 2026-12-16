@@ -232,7 +232,7 @@ func TestValidatorUsableGatewayPaths(t *testing.T) {
 	local.metrics = metrics
 	claim := local.node.RouteAuthority()
 	claim.Head.H++
-	other := secondProgressHost(t, local, g, claim)
+	other := additionalProgressHost(t, local, g, claim)
 	for _, h := range []*p2p.Host{g.host, other} {
 		h.Handle(p2p.SignedReplayManifest, func(peer.ID, []byte) ([]byte, error) { return nil, errors.New("H3 unavailable") })
 	}

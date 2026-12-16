@@ -256,11 +256,13 @@ func (s *service) reconcilePaths(ctx context.Context, g peer.AddrInfo, q *syncSc
 	if errors.Is(err, consensus.ErrSafetyHalt) || errors.Is(err, errSyncing) || ctx.Err() != nil {
 		return err
 	}
+	results := map[protocol.Head]error{target.remote: err}
 	checks := make([]pathCheck, 0, len(paths))
 	for _, path := range paths {
-		result := err
-		if path.Head != target.remote {
+		result, checked := results[path.Head]
+		if !checked {
 			result = check(path.Head)
+			results[path.Head] = result
 			if errors.Is(result, consensus.ErrSafetyHalt) || errors.Is(result, errSyncing) || ctx.Err() != nil {
 				return result
 			}

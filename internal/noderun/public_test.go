@@ -1040,7 +1040,7 @@ func TestPublicSecondaryCommitmentAfterPage(t *testing.T) {
 	primary := q.attempts[id].target.connection
 	claim := source.node.RouteAuthority()
 	claim.Head.ExecutionRoot[0] ^= 1
-	other := secondProgressHost(t, local, source, claim)
+	other := additionalProgressHost(t, local, source, claim)
 	other.SetStreamHandler("/metis/status/1.0.0", func(st network.Stream) { _ = st.Reset() })
 	if got := local.syncFrom(ctx, id, q); got.State != waitingHeader {
 		t.Fatal(got)
