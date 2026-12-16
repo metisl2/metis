@@ -167,11 +167,14 @@ func (r *AuctionRoutes) Prepare(ctx context.Context, d *AuctionCircuit) {
 	prepare, cancel := context.WithTimeout(ctx, ArchiveLookupTimeout)
 	defer cancel()
 	if !warm {
+		// A slow lookup can outlive preparation. Preserve the verified results
+		// already available for the independently budgeted Open exchange.
+	wait:
 		for _, done := range pending {
 			select {
 			case <-done:
 			case <-prepare.Done():
-				return
+				break wait
 			}
 		}
 		r.mu.Lock()
@@ -186,7 +189,7 @@ func (r *AuctionRoutes) Prepare(ctx context.Context, d *AuctionCircuit) {
 			t.preferred, t.circuit, t.lastSuccess = d.gateway, d.circuit, time.Now()
 		}
 	}
-	if d.prepare(prepare, d.prepared) {
+	if prepare.Err() == nil && d.prepare(prepare, d.prepared) {
 		d.onSuccess()
 	}
 }
@@ -205,5 +208,4 @@ func (d *AuctionCircuit) observePreparation(warm bool) {
 		}
 		n.RoutePreparations.WithLabelValues(label, strconv.Itoa(count)).Inc()
 	}
-
 }

@@ -85,6 +85,46 @@ func testWarmRoutes(t *testing.T, ctx context.Context, cores, gateways []*Host, 
 			t.Fatal("waited for backup")
 		}
 	})
+	t.Run("D1 cold timeout retains completed routes", func(t *testing.T) {
+		var cold AuctionRoutes
+		cold.Roster(auth.Sequencers)
+		defer cold.Close()
+		entered, release := make(chan struct{}), make(chan struct{})
+		defer close(release)
+		backup.Handle(lookup, func(id peer.ID, body []byte) ([]byte, error) {
+			close(entered)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return backup.lookupRoute(id, body)
+		})
+		// A previous lookup is still pending when this preparation starts.
+		cold.mu.Lock()
+		pending := &routeLookup{}
+		cold.targets[0].gateways[backup.ID()] = pending
+		cold.lookup(ctx, v, gs[1], 0, pending)
+		cold.mu.Unlock()
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		d := &AuctionCircuit{Host: v, Gateways: gs, Route: routes[0]}
+		budget, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+		defer cancel()
+		cold.Prepare(budget, d)
+		cold.mu.Lock()
+		ready := len(cold.targets[0].gateways[gs[0].ID].routes)
+		cold.mu.Unlock()
+		if ready == 0 {
+			t.Fatal("primary lookup did not complete")
+		}
+		if err := send(d); err != nil || d.gateway != gs[0].ID {
+			t.Fatal("lost completed primary", err)
+		}
+	})
 	t.Run("D5", func(t *testing.T) {
 		for _, mode := range []string{"error", "empty", "expired"} {
 			l.next = time.Time{}
