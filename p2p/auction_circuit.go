@@ -20,13 +20,14 @@ import (
 
 // AuctionCircuit delivers one sequencer's auction messages through its authorized gateways.
 type AuctionCircuit struct {
-	Host     *Host
-	Gateways []peer.AddrInfo
-	Target   uint64
-	Route    protocol.SignedRoute
-	prepared [][]protocol.SignedRoute
-	gateway  peer.ID
-	circuit  network.Conn
+	Host      *Host
+	Gateways  []peer.AddrInfo
+	Target    uint64
+	Route     protocol.SignedRoute
+	prepared  [][]protocol.SignedRoute
+	gateway   peer.ID
+	circuit   network.Conn
+	onSuccess func()
 }
 
 // PrepareBids verifies both routes and opens the preferred available Circuit before Open.
@@ -156,33 +157,40 @@ func (d *AuctionCircuit) Bid(ctx context.Context, o protocol.Open, sig protocol.
 	if err != nil {
 		return err
 	}
+	round, err := o.AuctionID()
+	if err != nil {
+		return err
+	}
 	last := errors.New("no connected gateway")
 	for i, attempt := range d.attempts(ctx, d.prepared, "") {
 		if attempt.err != nil {
 			last = attempt.err
 			continue
 		}
-		_, err := d.Host.exchange(attempt.ctx, streamTarget{circuit: attempt.conn}, Open, req, func(r *bufio.Reader, scope network.StreamScope) error {
-			return receive(string(attempt.conn.RemotePeer()), func(complete func() uint64) (bid protocol.SignedBid, err error) {
-				frame, err := readObject(r, responseFrame, Open.responseLimit, Open.compressResponse, scope, complete)
-				if err != nil {
-					return bid, err
-				}
-				d.Host.lock.RLock()
-				a := d.Host.authority
-				d.Host.lock.RUnlock()
-				if a.Head != o.Parent || a.Instance != o.Instance || !a.AllowsRegisteredRoute(&attempt.route, frame.at) {
-					return bid, errors.New("stale bid response route")
-				}
-				raw, err := frame.decode()
-				if err == nil {
-					err = Decode(raw, &bid)
-				}
-				return bid, err
-			})
+		if !d.Host.openAuthorized(&o, &attempt.route) {
+			last = errors.New("stale Open route")
+			continue
+		}
+		until, _ := attempt.ctx.Deadline()
+		release, err := d.Host.bindAuction(attempt.ctx, attempt.conn, Open, round, until)
+		if err != nil {
+			last = err
+			continue
+		}
+		// Reserve the signed window before the first Bid can arrive.
+		updates := d.Host.holdUpdates(attempt.conn, round)
+		_, err = d.Host.exchange(attempt.ctx, streamTarget{circuit: attempt.conn}, Open, req, func(r *bufio.Reader, scope network.StreamScope) error {
+			return d.receiveBid(attempt, o, receive, r, scope)
 		})
+		if err != nil && updates != nil {
+			updates()
+		}
+		release()
 		if err == nil {
 			d.gateway, d.circuit = d.Gateways[i].ID, attempt.conn
+			if d.onSuccess != nil {
+				d.onSuccess()
+			}
 			d.recordFallback(ctx, i, "bid")
 			return nil
 		}
@@ -211,7 +219,13 @@ func (d AuctionCircuit) Reveal(ctx context.Context, delivery consensus.DirectDel
 		var window *protocol.CircuitWindow
 		err := attempt.err
 		if err == nil {
-			window, err = d.Host.Deliver(ctx, attempt.ctx, attempt.conn, d.Gateways[i].ID, req, delivery.Deadline, delivery.Receive)
+			until, _ := attempt.ctx.Deadline()
+			var release func()
+			release, err = d.Host.bindAuction(ctx, attempt.conn, deliveryStream, delivery.Record.Selection.AuctionID, until)
+			if err == nil {
+				window, err = d.Host.Deliver(ctx, attempt.ctx, attempt.conn, d.Gateways[i].ID, req, delivery.Deadline, delivery.Receive)
+				release()
+			}
 		}
 		if journalErr := delivery.RecordExchange(window, err != nil); journalErr != nil {
 			return nil, journalErr
@@ -274,16 +288,50 @@ func (h *Host) ServeSelections(ctx context.Context, selected func(context.Contex
 		if err := Decode(data, &req); err != nil {
 			return nil, err
 		}
-		return selected(ctx, id, req.Route, &req.Packet)
+		candidates, err := selected(ctx, id, req.Route, &req.Packet)
+		if err == nil {
+			err = h.acceptOperation(ctx, deliveryStream, req.Packet.Record.Selection.AuctionID, time.Time{})
+		}
+		return candidates, err
 	})
 }
 
 func (h *Host) ServeRecovery(recoverDecision func(peer.ID, protocol.RecoveryRequest) ([]byte, error)) {
-	h.Handle(Recover, func(id peer.ID, raw []byte) ([]byte, error) {
+	h.handle(context.Background(), Recover, func(ctx context.Context, id peer.ID, raw []byte) ([]byte, error) {
 		var q protocol.RecoveryRequest
 		if err := Decode(raw, &q); err != nil {
 			return nil, err
 		}
-		return recoverDecision(id, q)
+		raw, err := recoverDecision(id, q)
+		if err == nil {
+			err = h.acceptOperation(ctx, Recover, q.Auction, time.Time{})
+		}
+		return raw, err
+	})
+}
+
+func (h *Host) openAuthorized(o *protocol.Open, r *protocol.RolePeerRecord) bool {
+	h.lock.RLock()
+	defer h.lock.RUnlock()
+	return h.authority.Head == o.Parent && h.authority.Instance == o.Instance && h.authority.AllowsRegisteredRoute(r, routeTime())
+}
+
+func (d *AuctionCircuit) receiveBid(attempt candidateAttempt, o protocol.Open, receive consensus.BidReceiver, r *bufio.Reader, scope network.StreamScope) error {
+	return receive(string(attempt.conn.RemotePeer()), func(complete func() uint64) (bid protocol.SignedBid, err error) {
+		frame, err := readObject(r, responseFrame, Open.responseLimit, Open.compressResponse, scope, complete)
+		if err != nil {
+			return bid, err
+		}
+		d.Host.lock.RLock()
+		a := d.Host.authority
+		d.Host.lock.RUnlock()
+		if a.Head != o.Parent || a.Instance != o.Instance || !a.AllowsRegisteredRoute(&attempt.route, frame.at) {
+			return bid, errors.New("stale bid response route")
+		}
+		raw, err := frame.decode()
+		if err == nil {
+			err = Decode(raw, &bid)
+		}
+		return bid, err
 	})
 }

@@ -1,0 +1,156 @@
+package p2p
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/libp2p/go-libp2p/core/peer"
+
+	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/protocol"
+)
+
+func testWarmRoutes(t *testing.T, ctx context.Context, cores, gateways []*Host, gs []peer.AddrInfo, routes []protocol.SignedRoute, auth consensus.RouteAuthority) {
+	v, s := cores[0], cores[1]
+	defer func() { _ = v.Network().ClosePeer(s.ID()); _ = s.Network().ClosePeer(v.ID()) }()
+	var cache AuctionRoutes
+	defer cache.Close()
+	cache.Roster(auth.Sequencers)
+	prepare := func() *AuctionCircuit {
+		d := &AuctionCircuit{Host: v, Gateways: gs, Route: routes[0]}
+		cache.Prepare(ctx, d)
+		return d
+	}
+	var opens atomic.Int32
+	s.ServeBids(ctx, func(context.Context, peer.ID, protocol.SignedRoute, *protocol.SignedOpen) (protocol.SignedBid, error) {
+		opens.Add(1)
+		return protocol.SignedBid{}, nil
+	}, nil)
+	send := func(d *AuctionCircuit) error {
+		o := protocol.Open{Instance: auth.Instance, Parent: auth.Head, Height: 1, BidDeadline: routeTime() + 2}
+		return d.Bid(ctx, o, nil, func(_ string, read consensus.BidRead) error { _, err := read(routeTime); return err })
+	}
+	first := prepare()
+	if first.circuit == nil || first.gateway != gs[0].ID || len(first.prepared[1]) == 0 {
+		t.Fatal("cold discovery")
+	}
+	backup := gateways[1]
+	defer backup.Handle(lookup, backup.lookupRoute)
+	l := cache.targets[0].gateways[backup.ID()]
+	t.Run("D1", func(t *testing.T) {
+		entered, release := make(chan struct{}), make(chan struct{})
+		backup.Handle(lookup, func(id peer.ID, body []byte) ([]byte, error) {
+			close(entered)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return backup.lookupRoute(id, body)
+		})
+		l.next = time.Time{}
+		start := time.Now()
+		hot := prepare()
+		select {
+		case <-entered:
+		case <-time.After(time.Second):
+			close(release)
+			t.Fatal("no backup lookup")
+		}
+		err := send(hot)
+		elapsed := time.Since(start)
+		close(release)
+		cache.workers.Wait()
+		if err != nil || hot.circuit != first.circuit || opens.Load() != 1 {
+			t.Fatal("hot path", err)
+		}
+		t.Log("Open before backup release", elapsed)
+		backup.Handle(lookup, func(id peer.ID, body []byte) ([]byte, error) {
+			time.Sleep(500 * time.Millisecond)
+			return backup.lookupRoute(id, body)
+		})
+		l.next = time.Time{}
+		start = time.Now()
+		hot = prepare()
+		if err = send(hot); err != nil {
+			t.Fatal(err)
+		}
+		elapsed = time.Since(start)
+		cache.workers.Wait()
+		t.Log("Open with 500 ms backup", elapsed)
+		if elapsed >= 500*time.Millisecond {
+			t.Fatal("waited for backup")
+		}
+	})
+	t.Run("D5", func(t *testing.T) {
+		for _, mode := range []string{"error", "empty", "expired"} {
+			l.next = time.Time{}
+			if mode == "expired" {
+				l.routes = []protocol.SignedRoute{routes[1]}
+				l.routes[0].Record.Expires = routeTime()
+			}
+			backup.Handle(lookup, func(peer.ID, []byte) ([]byte, error) {
+				if mode == "empty" {
+					return protocol.MarshalSSZ(&roleRoutes{})
+				}
+				return nil, errors.New("unavailable")
+			})
+			hot := prepare()
+			if err := send(hot); err != nil || hot.circuit != first.circuit {
+				t.Fatal(mode, err)
+			}
+			if mode == "expired" && len(hot.prepared[1]) > 0 {
+				t.Fatal("expired fallback")
+			}
+			cache.workers.Wait()
+		}
+		release, err := v.bindAuction(ctx, first.circuit, Open, [32]byte{1}, time.Now().Add(time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		if _, err = v.dialCircuit(ctx, gs[1], s.ID(), nil); err == nil || first.circuit.IsClosed() {
+			t.Fatal("replaced busy circuit")
+		}
+	})
+	t.Run("D2", func(t *testing.T) {
+		backup.Handle(lookup, backup.lookupRoute)
+		l.next = time.Time{}
+		prepare()
+		cache.workers.Wait()
+		if len(l.routes) == 0 {
+			t.Fatal("no backup routes")
+		}
+		if err := v.Network().ClosePeer(gs[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		hot := prepare()
+		if err := send(hot); err != nil || hot.gateway != gs[1].ID || hot.circuit.RemotePeer() != s.ID() || hot.circuit.ID() == first.circuit.ID() {
+			t.Fatal("backup", err)
+		}
+		t.Log(hot.gateway, hot.circuit.RemotePeer(), hot.circuit.ID())
+		if err := (Reservations{}).Ensure(ctx, v, gs[0], routes[0]); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("D3", func(t *testing.T) {
+		hot := prepare()
+		inactive := auth
+		inactive.Sequencers = nil
+		v.Update(inactive)
+		defer v.Update(auth)
+		if err := send(hot); err == nil {
+			t.Fatal("revoked route")
+		}
+	})
+	t.Run("D4", func(t *testing.T) {
+		cache.Roster(nil)
+		cache.Close()
+		if len(cache.targets) != 0 || len(cache.slots) != 0 {
+			t.Fatal("retained work")
+		}
+	})
+}

@@ -38,6 +38,8 @@ var errIdentity = errors.New("network identity mismatch")
 // Host.lock protects the installed snapshot, admission and remote observations.
 // A relay circuit has its own state even when another path reaches the same peer.
 type connectionState struct {
+	uses                       map[*auctionUse]struct{}
+	replacing                  bool
 	ctx                        context.Context
 	cancel                     context.CancelFunc
 	ready, send, refresh       chan struct{}

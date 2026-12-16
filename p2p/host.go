@@ -110,6 +110,8 @@ func (g coreGate) InterceptUpgraded(c network.Conn) (bool, control.DisconnectRea
 
 // Host's relay ACL is derived only from the local node's independently installed head.
 type Host struct {
+	updates                            *updateWindow
+	dialing                            map[peer.ID]chan struct{}
 	metrics                            atomic.Pointer[telemetry.Node]
 	publishing                         sync.Mutex
 	connections                        map[string]*connectionState
@@ -352,6 +354,8 @@ func (h *Host) handleStream(parent context.Context, m method, allowPeer func(pee
 			defer release()
 		}
 		deadline := time.Now().Add(m.inboundTimeout())
+		ctx, finishDuty := inboundDuty(ctx, s.Conn(), m, deadline)
+		defer finishDuty()
 		if err = s.SetDeadline(deadline); err == nil && m == BidUpdate {
 			if cutoff, ok := ctx.Deadline(); ok && cutoff.Before(deadline) {
 				err = s.SetReadDeadline(cutoff)
@@ -538,6 +542,27 @@ func (h *Host) candidateAttempts(ctx context.Context, g peer.AddrInfo, routes []
 }
 
 func (h *Host) dialCircuit(ctx context.Context, g peer.AddrInfo, p peer.ID, preferred network.Conn) (network.Conn, error) {
+	// Serialize replacement decisions for one endpoint, including fallback.
+	for {
+		h.lock.Lock()
+		done := h.dialing[p]
+		if done == nil {
+			if h.dialing == nil {
+				h.dialing = make(map[peer.ID]chan struct{})
+			}
+			done = make(chan struct{})
+			h.dialing[p] = done
+			h.lock.Unlock()
+			defer func() { h.lock.Lock(); delete(h.dialing, p); close(done); h.lock.Unlock() }()
+			break
+		}
+		h.lock.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-done:
+		}
+	}
 	ctx = network.WithAllowLimitedConn(ctx, "role route")
 	addrs, err := peer.AddrInfoToP2pAddrs(&g)
 	if err != nil {
@@ -561,7 +586,20 @@ func (h *Host) dialCircuit(ctx context.Context, g peer.AddrInfo, p peer.ID, pref
 			return c, h.waitReady(ctx, c)
 		}
 	}
-	// Only replace other paths if Connect must actually dial this Gateway.
+	// Reject replacement before closing any connection or clearing addresses.
+	h.lock.Lock()
+	for _, c := range conns {
+		if st := h.connections[c.ID()]; st != nil && len(st.uses) > 0 {
+			h.lock.Unlock()
+			return nil, errors.New("auction circuit in use")
+		}
+	}
+	for _, c := range conns {
+		if st := h.connections[c.ID()]; st != nil {
+			st.replacing = true
+		}
+	}
+	h.lock.Unlock()
 	for _, c := range conns {
 		if err := c.Close(); err != nil {
 			return nil, err

@@ -209,278 +209,345 @@ func sparseAuctionParent(t *testing.T, n *node.Node, replicas []*node.Node, v, s
 	}
 }
 
+type auctionCase struct {
+	name               string
+	count              int
+	deadline, saturate bool
+}
+
+func TestWarmAuctionRoutes(t *testing.T) {
+	t.Chdir("..")
+	t.Run("D1_ten_sequencers", func(t *testing.T) { runRelayAuction(t, auctionCase{count: 10}) })
+}
 func TestRelayAuction(t *testing.T) {
 	t.Chdir("..")
-	for _, tc := range []struct {
-		name               string
-		count              int
-		deadline, saturate bool
-	}{
+	for _, tc := range []auctionCase{
 		{name: "raise", count: 1},
 		{name: "concurrent", count: 64},
 		{name: "deadline", count: 64, deadline: true},
 		{name: "saturate", count: 64, saturate: true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if tc.count == 64 && os.Getenv("METIS_BID_PRESSURE") != "1" {
-				t.Skip("set METIS_BID_PRESSURE=1 for 64 live circuits")
+		t.Run(tc.name, func(t *testing.T) { runRelayAuction(t, tc) })
+	}
+}
+func runRelayAuction(t *testing.T, tc auctionCase) {
+	var warm p2p.AuctionRoutes
+	defer warm.Close()
+	if tc.count == 64 && os.Getenv("METIS_BID_PRESSURE") != "1" {
+		t.Skip("set METIS_BID_PRESSURE=1 for 64 live circuits")
+	}
+	var img *genesis.Image
+	if tc.count == 1 {
+		img = testgenesis.Approved(t)
+	} else {
+		img = auctionImage(t, tc.count, tc.saturate)
+	}
+	n, err := openNodeImage(t.Context(), t.TempDir(), img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = n.Close() })
+	// Share the execution state across peers, with distinct signers,
+	// journals and circuits. The continuous raise run splits the 64
+	// clients into four groups so one coordinator does not serialize
+	// every client’s update against every other client’s first bid.
+	replicaCount := 1
+	if tc.saturate {
+		replicaCount = 4
+	}
+	replicas := make([]*node.Node, replicaCount)
+	for i := range replicas {
+		replica, err := openNodeImage(t.Context(), t.TempDir(), img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = replica.Close() })
+		replicas[i] = replica
+	}
+	anchor := img.Anchor()
+	key := func(seed byte, dir string) *rolesigner.Signer {
+		s, err := testkeys.Open(dir, auctionFixtureKey(t, seed).Private, l1source.ArchivedFacts{anchor.Finality: anchor})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		return s
+	}
+	dir := t.TempDir()
+	v := key(1, dir)
+	if tc.count == 64 {
+		sparseAuctionParent(t, n, replicas, v, key(2, t.TempDir()))
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	a := n.RouteAuthority()
+	newHost := func(listen ma.Multiaddr, gateways []peer.AddrInfo) *p2p.Host {
+		priv, _, err := lpcrypto.GenerateEd25519Key(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := p2p.New(priv, a, listen, gateways)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = h.Close() })
+		return h
+	}
+	var gateways []peer.AddrInfo
+	var relays []*p2p.Host
+	for range 2 {
+		g := newHost(ma.StringCast("/ip4/127.0.0.1/udp/0/quic-v1"), nil)
+		relays = append(relays, g)
+		gateways = append(gateways, peer.AddrInfo{ID: g.ID(), Addrs: g.Addrs()})
+	}
+	core := func(s *rolesigner.Signer, role protocol.RouteIdentity) (*p2p.Host, protocol.SignedRoute) {
+		h := newHost(nil, gateways)
+		route, err := a.Sign(ctx, s, role, []byte(h.ID()), wallClock{}.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = (p2p.Reservations{}).Ensure(ctx, h, gateways[0], route); err != nil {
+			t.Fatal(role, err)
+		}
+		if tc.count == 10 {
+			if err = (p2p.Reservations{}).Ensure(ctx, h, gateways[1], route); err != nil {
+				t.Fatal(err)
 			}
-			var img *genesis.Image
+		}
+		return h, route
+	}
+	vh, route := core(v, protocol.ValidatorRoute())
+	warm.Roster(a.Sequencers)
+	var invited sync.Map
+	offers := make([]consensus.Offer, tc.count)
+	received := make(chan struct{}, tc.count)
+	var wg sync.WaitGroup
+	var winner *service
+	retransmits := make(map[uint64]chan error)
+	for i := range tc.count {
+		index := uint64(i)
+		if i == 63 {
+			index = 64
+		}
+		replica := replicas[i%len(replicas)]
+		signer := key(byte(index+2), t.TempDir())
+		pool, err := txpool.New(replica.InstalledView, &index)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = pool.Close() })
+		h, r := core(signer, protocol.SequencerRoute(index))
+		s := &service{node: replica, mu: replica.Coordinator(), signer: signer, host: h, gateways: gateways, index: index, role: SequencerRole, pool: pool,
+			prices: consensus.PoolBidPrices{Mode: "fixed", Fixed: consensus.FixedBidPrices{EmptyGwei: 10, FundedGwei: 10}}}
+		s.roleRoute.Store(&r)
+		d := &measuredOffer{AuctionCircuit: &p2p.AuctionCircuit{Host: vh, Gateways: gateways, Route: route, Target: index}, notify: received}
+		if i == tc.count-1 {
+			winner = s
+			d.notify = nil
 			if tc.count == 1 {
-				img = testgenesis.Approved(t)
+				s.updates = []uint64{12}
 			} else {
-				img = auctionImage(t, tc.count, tc.saturate)
+				s.prices.Fixed.EmptyGwei = 12
 			}
-			n, err := openNodeImage(t.Context(), t.TempDir(), img)
-			if err != nil {
-				t.Fatal(err)
+		}
+		if tc.saturate {
+			s.prices.Fixed.EmptyGwei = 1
+			for amount := uint64(2); amount <= rolesigner.MaxProposalChecksPerMember; amount++ {
+				s.updates = append(s.updates, amount)
 			}
-			t.Cleanup(func() { _ = n.Close() })
-			// Share the execution state across peers, with distinct signers,
-			// journals and circuits. The continuous raise run splits the 64
-			// clients into four groups so one coordinator does not serialize
-			// every client’s update against every other client’s first bid.
-			replicaCount := 1
-			if tc.saturate {
-				replicaCount = 4
+		}
+		s.handlers(ctx, false)
+		if tc.count > 1 && !tc.saturate {
+			var ack chan error
+			if tc.deadline && i%2 == 0 {
+				ack = make(chan error, 1)
+				retransmits[index] = ack
 			}
-			replicas := make([]*node.Node, replicaCount)
-			for i := range replicas {
-				replica, err := openNodeImage(t.Context(), t.TempDir(), img)
+			h.ServeBids(ctx, func(ctx context.Context, id peer.ID, route protocol.SignedRoute, o *protocol.SignedOpen) (protocol.SignedBid, error) {
+				if tc.count == 10 {
+					invited.Store(index, o.Open)
+				}
+				bid, err := s.receiveOpen(ctx, id, route, o)
 				if err != nil {
-					t.Fatal(err)
+					return bid, err
 				}
-				t.Cleanup(func() { _ = replica.Close() })
-				replicas[i] = replica
-			}
-			anchor := img.Anchor()
-			key := func(seed byte, dir string) *rolesigner.Signer {
-				s, err := testkeys.Open(dir, auctionFixtureKey(t, seed).Private, l1source.ArchivedFacts{anchor.Finality: anchor})
-				if err != nil {
-					t.Fatal(err)
+				if tc.deadline {
+					if err = (wallClock{}).WaitUntil(ctx, o.Open.BidDeadline); err != nil {
+						return bid, err
+					}
 				}
-				t.Cleanup(func() { _ = s.Close() })
-				return s
-			}
-			dir := t.TempDir()
-			v := key(1, dir)
-			if tc.count == 64 {
-				sparseAuctionParent(t, n, replicas, v, key(2, t.TempDir()))
-			}
-			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
-			defer cancel()
-			a := n.RouteAuthority()
-			newHost := func(listen ma.Multiaddr, gateways []peer.AddrInfo) *p2p.Host {
-				priv, _, err := lpcrypto.GenerateEd25519Key(rand.Reader)
-				if err != nil {
-					t.Fatal(err)
-				}
-				h, err := p2p.New(priv, a, listen, gateways)
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = h.Close() })
-				return h
-			}
-			var gateways []peer.AddrInfo
-			for range 2 {
-				g := newHost(ma.StringCast("/ip4/127.0.0.1/udp/0/quic-v1"), nil)
-				gateways = append(gateways, peer.AddrInfo{ID: g.ID(), Addrs: g.Addrs()})
-			}
-			core := func(s *rolesigner.Signer, role protocol.RouteIdentity) (*p2p.Host, protocol.SignedRoute) {
-				h := newHost(nil, gateways)
-				route, err := a.Sign(ctx, s, role, []byte(h.ID()), wallClock{}.Now())
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err = (p2p.Reservations{}).Ensure(ctx, h, gateways[0], route); err != nil {
-					t.Fatal(role, err)
-				}
-				return h, route
-			}
-			vh, route := core(v, protocol.ValidatorRoute())
-			offers := make([]consensus.Offer, tc.count)
-			received := make(chan struct{}, tc.count)
-			var wg sync.WaitGroup
-			var winner *service
-			retransmits := make(map[uint64]chan error)
-			for i := range tc.count {
-				index := uint64(i)
-				if i == 63 {
-					index = 64
-				}
-				replica := replicas[i%len(replicas)]
-				signer := key(byte(index+2), t.TempDir())
-				pool, err := txpool.New(replica.InstalledView, &index)
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = pool.Close() })
-				h, r := core(signer, protocol.SequencerRoute(index))
-				s := &service{node: replica, mu: replica.Coordinator(), signer: signer, host: h, gateways: gateways, index: index, role: SequencerRole, pool: pool,
-					prices: consensus.PoolBidPrices{Mode: "fixed", Fixed: consensus.FixedBidPrices{EmptyGwei: 10, FundedGwei: 10}}}
-				s.roleRoute.Store(&r)
-				d := &measuredOffer{AuctionCircuit: &p2p.AuctionCircuit{Host: vh, Gateways: gateways, Route: route, Target: index}, notify: received}
 				if i == tc.count-1 {
-					winner = s
-					d.notify = nil
-					if tc.count == 1 {
-						s.updates = []uint64{12}
-					} else {
-						s.prices.Fixed.EmptyGwei = 12
+					for range tc.count - 1 {
+						select {
+						case <-received:
+						case <-ctx.Done():
+							return bid, ctx.Err()
+						}
 					}
 				}
-				if tc.saturate {
-					s.prices.Fixed.EmptyGwei = 1
-					for amount := uint64(2); amount <= rolesigner.MaxProposalChecksPerMember; amount++ {
-						s.updates = append(s.updates, amount)
-					}
+				return bid, nil
+			}, func(ctx context.Context, id peer.ID, o protocol.SignedOpen, bid protocol.SignedBid) {
+				if ack != nil {
+					ack <- h.SendBidUpdate(ctx, gateways, id, r, bid)
 				}
-				s.handlers(ctx, false)
-				if tc.count > 1 && !tc.saturate {
-					var ack chan error
-					if tc.deadline && i%2 == 0 {
-						ack = make(chan error, 1)
-						retransmits[index] = ack
-					}
-					h.ServeBids(ctx, func(ctx context.Context, id peer.ID, route protocol.SignedRoute, o *protocol.SignedOpen) (protocol.SignedBid, error) {
-						bid, err := s.receiveOpen(ctx, id, route, o)
-						if err != nil {
-							return bid, err
-						}
-						if tc.deadline {
-							if err = (wallClock{}).WaitUntil(ctx, o.Open.BidDeadline); err != nil {
-								return bid, err
-							}
-						}
-						if i == tc.count-1 {
-							for range tc.count - 1 {
-								select {
-								case <-received:
-								case <-ctx.Done():
-									return bid, ctx.Err()
-								}
-							}
-						}
-						return bid, nil
-					}, func(ctx context.Context, id peer.ID, o protocol.SignedOpen, bid protocol.SignedBid) {
-						if ack != nil {
-							ack <- h.SendBidUpdate(ctx, gateways, id, r, bid)
-						}
-					})
-				}
-				offers[i] = consensus.Offer{Index: index, Direct: d}
-				wg.Go(func() { d.PrepareBids(ctx) })
+			})
+		}
+		offers[i] = consensus.Offer{Index: index, Direct: d}
+		wg.Go(func() {
+			if tc.count == 10 {
+				warm.Prepare(ctx, d.AuctionCircuit)
+				d.AuctionCircuit = &p2p.AuctionCircuit{Host: vh, Gateways: gateways, Route: route, Target: index}
+				warm.Prepare(ctx, d.AuctionCircuit)
+			} else {
+				d.PrepareBids(ctx)
 			}
-			wg.Wait()
-			var signed time.Time
-			v.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
-				if p == protocol.SelectionSigning && stage == "signature" {
-					signed = time.Now()
-				}
-			}
-			metrics, err := telemetry.New(ctx, telemetry.Config{}, "validator", io.Discard)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer metrics.Close()
-			ctx = metrics.Context(ctx)
-			var observed protocol.Open
-			if tc.saturate {
-				n.OnPublicAuction = func(a protocol.PublicAuction) { observed = a.Open }
-			}
-			started := time.Now()
-			raw, err := n.ProduceAuction(ctx, wallClock{}, v, offers)
-			var arrival, durable time.Time
-			for i, offer := range offers {
-				d := offer.Direct.(*measuredOffer)
-				if d.err != nil || d.durable.IsZero() {
-					t.Errorf("member %d missing first bid: %v", i, d.err)
-				}
-				if d.arrival.After(arrival) {
-					arrival = d.arrival
-				}
-				if d.durable.After(durable) {
-					durable = d.durable
-				}
-			}
-			if tc.saturate {
-				checkSaturatedAuction(t, metrics, v, observed, raw, err, dir, started, signed)
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			r, err := protocol.DecodeRecord(raw)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if r.Header.Kind != uint8(protocol.Normal) || r.Winner.Bid.SequencerIndex != winner.index || r.Winner.Bid.Amount != 12 || r.Selection.SignedTime != r.Open.SelectionDeadline {
-				t.Fatalf("kind %d winner %d amount %d selection %d deadline %d", r.Header.Kind, r.Winner.Bid.SequencerIndex, r.Winner.Bid.Amount, r.Selection.SignedTime, r.Open.SelectionDeadline)
-			}
-			if tc.deadline {
-				if len(retransmits) != 32 {
-					t.Fatalf("expected 32 retransmissions, got %d", len(retransmits))
-				}
-				for index, ack := range retransmits {
-					select {
-					case err := <-ack:
-						if err != nil {
-							t.Fatalf("duplicate %d: %v", index, err)
-						}
-					case <-ctx.Done():
-						t.Fatalf("missing duplicate ACK for %d: %v", index, ctx.Err())
-					}
-				}
-			}
-			bids, err := v.BidReceipts(r.Open)
-			if err != nil || len(bids) != max(2, tc.count) || bids[len(bids)-1].Bid != r.Winner.Bid {
-				t.Fatalf("receipts %d: %v", len(bids), err)
-			}
-			for _, b := range bids[:len(bids)-1] {
-				if b.Bid.Amount != 10 {
-					t.Fatal("changed initial price")
-				}
-			}
-			if tc.deadline {
-				for _, o := range offers {
-					if o.Direct.(*measuredOffer).arrival.Unix() != int64(r.Open.BidDeadline) {
-						t.Fatal("bid outside final second")
-					}
-				}
-			}
-			provider, err := v.BidProvider(r.Open, r.Winner)
-			if err != nil || provider != string(winner.host.ID()) {
-				t.Fatal("wrong reveal source", err)
-			}
-			_, input, err := winner.signer.Intent(r.Open.Height, protocol.BidSigning, r.Open.Attempt, uint64(12))
-			if err != nil {
-				t.Fatal(err)
-			}
-			delivery, err := protocol.DecodeCandidateDelivery(input, r.Winner.Descriptor)
-			if err != nil || !bytes.Equal(r.OriginalInput, delivery.OriginalInput) {
-				t.Fatal("wrong reveal", err)
-			}
-			_, before, err := n.InstalledView().NativeStateAt(r.Open.Parent.H)
-			if err != nil {
-				t.Fatal(err)
-			}
-			replica := replicas[0]
-			if err = errors.Join(n.Import(ctx, raw), replica.Import(ctx, raw)); err != nil {
-				t.Fatal(err)
-			}
-			_, after, err := n.InstalledView().NativeStateAt(r.Open.Height)
-			if err != nil || n.Head() != replica.Head() || before.Members[winner.index].BidBalanceGwei-after.Members[winner.index].BidBalanceGwei != 12 || before.Custody.BidBalanceGwei-after.Custody.BidBalanceGwei != 12 {
-				t.Fatal("unexpected settlement", err)
-			}
-			checkAuctionWork(t, metrics, tc.count, len(bids))
-			size, err := storage.DatabaseFileBytes(dir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Logf("first responses %d final arrival %s durable %s selection signed %s journal %d bytes", tc.count, arrival.Sub(started), durable.Sub(started), signed.Sub(started), size)
 		})
 	}
+	wg.Wait()
+	if tc.count == 10 {
+		local := &service{host: vh, node: n, mu: n.Coordinator(), gateways: gateways}
+		q := newSyncSchedule()
+		for _, g := range gateways {
+			if err := local.scheduledSync(ctx, g, true, q); err != nil {
+				t.Fatal(err)
+			}
+		}
+		changed := a
+		changed.Head.H++
+		relays[1].Update(changed)
+		awaitRemoteHead(t, vh, gateways[1].ID, changed.Head)
+		n.BeforeOpen = func() error { return local.checkOpenProgress(q) }
+		_, blocked := n.ProduceAuction(ctx, wallClock{}, v, offers)
+		n.BeforeOpen = nil
+		duty, err := v.AuctionDuty(a.Head.H+1, protocol.FirstAttempt)
+		if !errors.Is(blocked, errSyncing) || err != nil || duty.Open != nil {
+			t.Fatal("warm preparation signed a stale Open", blocked, err)
+		}
+		relays[1].Update(a)
+		vh.RequestRefresh(gateways[1].ID)
+		awaitRemoteHead(t, vh, gateways[1].ID, a.Head)
+		if err = local.scheduledSync(ctx, gateways[1], true, q); err != nil {
+			t.Fatal(err)
+		}
+		if err = local.checkOpenProgress(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var signed time.Time
+	v.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
+		if p == protocol.SelectionSigning && stage == "signature" {
+			signed = time.Now()
+		}
+	}
+	metrics, err := telemetry.New(ctx, telemetry.Config{}, "validator", io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer metrics.Close()
+	ctx = metrics.Context(ctx)
+	var observed protocol.Open
+	if tc.saturate {
+		n.OnPublicAuction = func(a protocol.PublicAuction) { observed = a.Open }
+	}
+	started := time.Now()
+	raw, err := n.ProduceAuction(ctx, wallClock{}, v, offers)
+	var arrival, durable time.Time
+	for i, offer := range offers {
+		d := offer.Direct.(*measuredOffer)
+		if d.err != nil || d.durable.IsZero() {
+			t.Errorf("member %d missing first bid: %v", i, d.err)
+		}
+		if d.arrival.After(arrival) {
+			arrival = d.arrival
+		}
+		if d.durable.After(durable) {
+			durable = d.durable
+		}
+	}
+	if tc.saturate {
+		checkSaturatedAuction(t, metrics, v, observed, raw, err, dir, started, signed)
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := protocol.DecodeRecord(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tc.count == 10 {
+		for idx := range a.Sequencers {
+			got, ok := invited.Load(idx)
+			if !ok || got != r.Open {
+				t.Fatalf("missing or mismatched Open for %d", idx)
+			}
+		}
+		t.Log("all ten permanent indices received the same Open")
+	}
+	if r.Header.Kind != uint8(protocol.Normal) || r.Winner.Bid.SequencerIndex != winner.index || r.Winner.Bid.Amount != 12 || r.Selection.SignedTime != r.Open.SelectionDeadline {
+		t.Fatalf("kind %d winner %d amount %d selection %d deadline %d", r.Header.Kind, r.Winner.Bid.SequencerIndex, r.Winner.Bid.Amount, r.Selection.SignedTime, r.Open.SelectionDeadline)
+	}
+	if tc.deadline {
+		if len(retransmits) != 32 {
+			t.Fatalf("expected 32 retransmissions, got %d", len(retransmits))
+		}
+		for index, ack := range retransmits {
+			select {
+			case err := <-ack:
+				if err != nil {
+					t.Fatalf("duplicate %d: %v", index, err)
+				}
+			case <-ctx.Done():
+				t.Fatalf("missing duplicate ACK for %d: %v", index, ctx.Err())
+			}
+		}
+	}
+	bids, err := v.BidReceipts(r.Open)
+	if err != nil || len(bids) != max(2, tc.count) || bids[len(bids)-1].Bid != r.Winner.Bid {
+		t.Fatalf("receipts %d: %v", len(bids), err)
+	}
+	for _, b := range bids[:len(bids)-1] {
+		if b.Bid.Amount != 10 {
+			t.Fatal("changed initial price")
+		}
+	}
+	if tc.deadline {
+		for _, o := range offers {
+			if o.Direct.(*measuredOffer).arrival.Unix() != int64(r.Open.BidDeadline) {
+				t.Fatal("bid outside final second")
+			}
+		}
+	}
+	provider, err := v.BidProvider(r.Open, r.Winner)
+	if err != nil || provider != string(winner.host.ID()) {
+		t.Fatal("wrong reveal source", err)
+	}
+	_, input, err := winner.signer.Intent(r.Open.Height, protocol.BidSigning, r.Open.Attempt, uint64(12))
+	if err != nil {
+		t.Fatal(err)
+	}
+	delivery, err := protocol.DecodeCandidateDelivery(input, r.Winner.Descriptor)
+	if err != nil || !bytes.Equal(r.OriginalInput, delivery.OriginalInput) {
+		t.Fatal("wrong reveal", err)
+	}
+	_, before, err := n.InstalledView().NativeStateAt(r.Open.Parent.H)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replica := replicas[0]
+	if err = errors.Join(n.Import(ctx, raw), replica.Import(ctx, raw)); err != nil {
+		t.Fatal(err)
+	}
+	_, after, err := n.InstalledView().NativeStateAt(r.Open.Height)
+	if err != nil || n.Head() != replica.Head() || before.Members[winner.index].BidBalanceGwei-after.Members[winner.index].BidBalanceGwei != 12 || before.Custody.BidBalanceGwei-after.Custody.BidBalanceGwei != 12 {
+		t.Fatal("unexpected settlement", err)
+	}
+	checkAuctionWork(t, metrics, tc.count, len(bids))
+	size, err := storage.DatabaseFileBytes(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("first responses %d final arrival %s durable %s selection signed %s journal %d bytes", tc.count, arrival.Sub(started), durable.Sub(started), signed.Sub(started), size)
 }
 
 // Offer every member the full sequence of amounts under real time. Only

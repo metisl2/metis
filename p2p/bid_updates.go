@@ -24,6 +24,10 @@ const (
 func (d *AuctionCircuit) ListenBidUpdates(ctx context.Context, o protocol.Open, receive consensus.BidReceiver) func() {
 	h := d.Host
 	reads, cancel := context.WithDeadline(ctx, time.Unix(int64(o.BidDeadline+1), 0)) // #nosec G115 -- locally signed Open bounds the window
+	round, _ := o.AuctionID()
+	h.lock.Lock()
+	h.updates = &updateWindow{round, reads}
+	h.lock.Unlock()
 	h.handleStream(reads, BidUpdate, nil, func(ctx context.Context, s network.Stream) error {
 		id := s.Conn().RemotePeer()
 		err := receive(string(id), func(complete func() uint64) (protocol.SignedBid, error) {
@@ -48,6 +52,9 @@ func (d *AuctionCircuit) ListenBidUpdates(ctx context.Context, o protocol.Open, 
 	})
 	return func() {
 		h.RemoveStreamHandler(BidUpdate.ID())
+		h.lock.Lock()
+		h.updates = nil
+		h.lock.Unlock()
 		cancel()
 	}
 }

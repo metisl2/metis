@@ -369,6 +369,7 @@ func (s *service) produce(ctx context.Context, r protocol.SignedRoute, q *syncSc
 	s.mu.Unlock()
 	started := time.Now()
 	prepCtx, finish := telemetry.Start(ctx, "auction", "prepare")
+	s.routes.Roster(auth.Sequencers)
 	var prepare sync.WaitGroup
 	var slowest time.Duration
 	var timing sync.Mutex
@@ -379,7 +380,7 @@ func (s *service) produce(ctx context.Context, r protocol.SignedRoute, q *syncSc
 		}
 		prepare.Go(func() {
 			start := time.Now()
-			circuit.PrepareBids(prepCtx)
+			s.routes.Prepare(prepCtx, &circuit)
 			elapsed := time.Since(start)
 			timing.Lock()
 			slowest = max(slowest, elapsed)
@@ -463,6 +464,7 @@ func (s *service) close() {
 	}
 	s.mu.Unlock()
 	s.syncer.workers.Wait()
+	s.routes.Close()
 	_ = s.host.Close()
 	if s.pool != nil {
 		_ = s.pool.Close()

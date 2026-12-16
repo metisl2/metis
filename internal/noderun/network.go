@@ -47,6 +47,7 @@ func (wallClock) WaitUntil(ctx context.Context, at uint64) error {
 }
 
 type service struct {
+	routes                 p2p.AuctionRoutes
 	syncer                 syncCoordinator
 	links                  gatewayMaintenance
 	role                   Role
@@ -408,6 +409,14 @@ func (s *service) receiveOpen(ctx context.Context, id peer.ID, route protocol.Si
 		return protocol.SignedBid{}, err
 	}
 	if err := s.node.VerifyOpenEnvelope(o); err != nil {
+		s.mu.Unlock()
+		return protocol.SignedBid{}, err
+	}
+	round, err := o.Open.AuctionID()
+	if err == nil {
+		err = s.host.AcceptOpen(ctx, round, wallClock{}.EndOfSecond(o.Open.BidDeadline))
+	}
+	if err != nil {
 		s.mu.Unlock()
 		return protocol.SignedBid{}, err
 	}
