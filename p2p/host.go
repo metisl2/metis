@@ -114,6 +114,7 @@ type Host struct {
 	metrics                            atomic.Pointer[telemetry.Node]
 	publishing                         sync.Mutex
 	connections                        map[string]*connectionState
+	replayDownloads                    map[replayRequest]*replayDownload
 	progress                           chan struct{}
 	witnesses                          witnessStage
 	background                         backgroundBudget

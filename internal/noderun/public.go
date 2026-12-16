@@ -258,10 +258,11 @@ func (s *service) syncFrom(ctx context.Context, id peer.ID, q syncSchedule) (out
 		q[id] = syncAttempt{target: target, noHeaders: true}
 		return syncProgress{waitingSource, id, err.Error()}
 	}
-	if err == nil && !advanced && max(remote.H, target.observed) > target.local.H {
+	installed := s.commonHead()
+	if err == nil && !advanced && remote.H > installed.H {
 		err = p2p.ErrMissingHistory
 	}
-	if installed := s.commonHead(); err == nil && installed.H == remote.H {
+	if err == nil && installed.H == remote.H {
 		if installed != remote {
 			err = errors.New("advertised head differs from installed history")
 		} else {
@@ -269,8 +270,16 @@ func (s *service) syncFrom(ctx context.Context, id peer.ID, q syncSchedule) (out
 			target.local = installed
 		}
 	}
-	q.record(id, target, err != nil)
-	if err != nil && !errors.Is(err, consensus.ErrSafetyHalt) {
+	// A signed observation may precede installation at this peer.
+	// Keep probing the missing suffix without blaming an honest source.
+	waiting := err == nil && !advanced && target.observed > target.local.H
+	q.record(id, target, err != nil || waiting)
+	if waiting {
+		a := q[id]
+		a.waiting = true
+		q[id] = a
+	}
+	if err != nil && !errors.Is(err, consensus.ErrSafetyHalt) && !p2p.HistoryInterrupted(err) {
 		s.host.RequestRefresh(id)
 	}
 	if s.metrics != nil && err != nil && !errors.Is(ctx.Err(), context.Canceled) {
@@ -301,7 +310,7 @@ func (s *service) historyWait(id peer.ID, target syncTarget, q syncSchedule) syn
 		delete(q, id)
 	}
 	if due, done := q.due(id, target); !due {
-		if done {
+		if done || q[id].waiting {
 			return syncProgress{waitingHeader, id, ""}
 		}
 		return syncProgress{blockedHistory, id, errRetryPending.Error()}

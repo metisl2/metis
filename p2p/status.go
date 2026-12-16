@@ -38,14 +38,16 @@ var errIdentity = errors.New("network identity mismatch")
 // Host.lock protects the installed snapshot, admission and remote observations.
 // A relay circuit has its own state even when another path reaches the same peer.
 type connectionState struct {
-	ctx                           context.Context
-	cancel                        context.CancelFunc
-	ready, send, refresh          chan struct{}
-	admitted, accepting, stale    bool
-	remote                        protocol.Head
-	generation, refreshGeneration uint64
-	refreshing                    bool
-	confirmed                     time.Time
+	ctx                        context.Context
+	cancel                     context.CancelFunc
+	ready, send, refresh       chan struct{}
+	admitted, accepting, stale bool
+	remote                     protocol.Head
+	// Every Status orders concurrent replies. Only changed contents
+	// distinguish requests for a new Head during an in-flight refresh.
+	generation, headRevision, refreshRevision uint64
+	refreshing                                bool
+	confirmed                                 time.Time
 }
 
 func signal(ch chan struct{}) {
@@ -175,7 +177,7 @@ func (h *Host) cachedProgress(conns []network.Conn) (head protocol.Head, path st
 func (h *Host) RequestRefresh(id peer.ID) {
 	for _, c := range h.Network().ConnsToPeer(id) {
 		h.lock.RLock()
-		if st := h.connections[c.ID()]; st != nil && st.admitted && (!st.refreshing || st.refreshGeneration != st.generation) {
+		if st := h.connections[c.ID()]; st != nil && st.admitted && (!st.refreshing || st.refreshRevision != st.headRevision) {
 			signal(st.refresh)
 		}
 		h.lock.RUnlock()
@@ -282,6 +284,9 @@ func (h *Host) observe(st *connectionState, head protocol.Head, kind observation
 		st.stale = false
 	}
 	if !st.admitted || head != st.remote || fromStatus {
+		if head != st.remote {
+			st.headRevision++
+		}
 		st.remote = head
 		h.metrics.Load().ObserveRemote(head.H, head.E)
 		st.generation++
@@ -362,7 +367,7 @@ func (h *Host) exchangeStatus(ctx context.Context, c network.Conn, st *connectio
 		case <-st.refresh:
 		default:
 		}
-		st.refreshing, st.refreshGeneration = true, gen
+		st.refreshing, st.refreshRevision = true, st.headRevision
 		defer func() {
 			h.lock.Lock()
 			st.refreshing = false

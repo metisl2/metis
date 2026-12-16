@@ -3,6 +3,7 @@ package p2p
 import (
 	"context"
 	"errors"
+	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -16,6 +17,37 @@ const canonicalReplayType = 3
 var historyAvailability = method{"history/availability", methodV1, controlLimit, controlLimit, false, false}
 
 var replayRecords = method{"history/replay-records", methodV1, controlLimit, controlLimit, false, false}
+
+// EvidenceSources keeps auxiliary peers scoped to the services they offer.
+// The selected range provider remains the first candidate during discovery.
+type EvidenceSources struct {
+	Records, Witnesses, Relays, Keys []peer.ID
+}
+
+func (h *Host) EvidenceSources(primary peer.ID) EvidenceSources {
+	var sources EvidenceSources
+	peers := h.Network().Peers()
+	for i, id := range append([]peer.ID{primary}, peers...) {
+		if i > 0 && id == primary {
+			continue
+		}
+		ids, _ := h.Peerstore().GetProtocols(id)
+		has := func(m method) bool { return slices.Contains(ids, m.ID()) }
+		if id == primary || (has(historyAvailability) && has(replayRecords) && has(Chunk)) {
+			sources.Records = append(sources.Records, id)
+		}
+		if id == primary || (has(History) && has(Chunk)) {
+			sources.Witnesses = append(sources.Witnesses, id)
+		}
+		if has(archiveWitnessRelay) {
+			sources.Relays = append(sources.Relays, id)
+		}
+		if id == primary || has(PublicKeysByID) {
+			sources.Keys = append(sources.Keys, id)
+		}
+	}
+	return sources
+}
 
 // ReplayRecordRequest selects a one-height page by its exact endpoints.
 type ReplayRecordRequest struct {

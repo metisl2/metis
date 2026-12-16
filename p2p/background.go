@@ -1,8 +1,11 @@
 package p2p
 
 import (
+	"context"
 	"errors"
 	"sync"
+
+	"github.com/libp2p/go-libp2p/core/network"
 )
 
 // Development profile. Both directions draw from the same per-host pool.
@@ -39,6 +42,12 @@ func (h *Host) BackgroundUsage() BackgroundUsage {
 }
 
 var errBackgroundBusy = errors.New("background service budget exhausted")
+
+// HistoryInterrupted reports local admission pressure or an interrupted
+// stream. Neither contradicts the remote Head. Retry history independently.
+func HistoryInterrupted(err error) bool {
+	return errors.Is(err, errBackgroundBusy) || errors.Is(err, network.ErrReset) || errors.Is(err, context.Canceled)
+}
 
 func (h *Host) admitBackground(id string, m method) (func(), error) {
 	switch m {

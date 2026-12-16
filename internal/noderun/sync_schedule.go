@@ -8,6 +8,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -25,10 +26,10 @@ type syncTarget struct {
 	observed      uint64
 }
 type syncAttempt struct {
-	noHeaders bool
-	target    syncTarget
-	next      time.Time
-	delay     time.Duration
+	noHeaders, waiting bool
+	target             syncTarget
+	next               time.Time
+	delay              time.Duration
 }
 type syncSchedule map[peer.ID]syncAttempt
 
@@ -87,7 +88,7 @@ func (s *service) scheduledSync(ctx context.Context, g peer.AddrInfo, publish bo
 	err = s.syncTarget(ctx, g, remote, publish)
 	if err != nil {
 		q.record(g.ID, target, true)
-		if !errors.Is(err, consensus.ErrSafetyHalt) {
+		if !errors.Is(err, consensus.ErrSafetyHalt) && !p2p.HistoryInterrupted(err) {
 			s.host.RequestRefresh(g.ID)
 		}
 		return err
@@ -113,7 +114,7 @@ func (s *service) scheduledSync(ctx context.Context, g peer.AddrInfo, publish bo
 func (s *service) checkOpenProgress(q syncSchedule) error {
 	ready := false
 	for id, a := range q {
-		if !a.target.publish || !a.next.IsZero() {
+		if !a.target.publish {
 			continue
 		}
 		remote, path := s.host.CachedProgress(id)
@@ -123,7 +124,9 @@ func (s *service) checkOpenProgress(q syncSchedule) error {
 		if path != a.target.connection || (remote != a.target.remote && remote != s.node.Head()) {
 			return errSyncing
 		}
-		if a.target.local == s.node.Head() {
+		// A failed attempt cannot establish readiness. Its retry time
+		// controls scheduling only, never the validity of a changed target.
+		if a.next.IsZero() && a.target.local == s.node.Head() {
 			ready = true
 		}
 	}

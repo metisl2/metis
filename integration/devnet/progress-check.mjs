@@ -1,10 +1,20 @@
-// Sample successful installations on an uninterrupted five-member development network.
+// Sample successful installations on an uninterrupted Core or Public development network.
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { nodes, prepareFixture, start, stop, waitFor } from "../../tools/devnet/network.mjs";
+import {
+  nodes as coreNodes,
+  publicNodes,
+  prepareFixture,
+  start,
+  stop,
+  waitFor,
+  api,
+} from "../../tools/devnet/network.mjs";
 
+const publicNetwork = process.argv.includes("--public");
+const nodes = publicNetwork ? publicNodes : coreNodes;
 const root = mkdtempSync(join(tmpdir(), "metis-progress-"));
 const order = [...nodes.filter((name) => name !== "validator"), "validator"];
 async function statusCounts() {
@@ -28,7 +38,11 @@ async function statusCounts() {
   );
 }
 try {
-  prepareFixture(root, process.argv[2] ?? "27820");
+  prepareFixture(
+    root,
+    process.argv.slice(2).find((arg) => arg !== "--public") ?? "27820",
+    publicNetwork,
+  );
   for (const name of order) await start(root, name);
   const installs = (name) =>
     readFileSync(join(root, name, "node.log"), "utf8")
@@ -43,6 +57,12 @@ try {
     () => nodes.every((name) => installs(name).some(({ h }) => h >= 3)),
     "all members through H3",
   );
+  if (publicNetwork) {
+    await waitFor(
+      async () => (await api(root, "full", "/public")).Mesh >= 2,
+      "Full GossipSub mesh",
+    );
+  }
   const initial = await statusCounts();
   assert.ok(
     initial.some((n) => n > 0),
@@ -82,6 +102,7 @@ try {
     ).length;
   console.log(
     JSON.stringify({
+      publicNetwork,
       initial,
       elapsedMs,
       statusRequests,

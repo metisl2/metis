@@ -24,7 +24,17 @@
     }
   },
   "localScheduling": {
-    "refreshCoalescing": "one in-flight exchange per connection and observation generation",
+    "refreshCoalescing": "one in-flight exchange per connection and complete Head revision, unchanged by a same-Head reverse Status",
+    "freshOpen": "check connection and full Head before ignoring unchanged failed targets, require a reconciled Gateway",
+    "signedReplaySharing": ["peerID", "height"],
+    "replayWait": "independent caller deadlines and source fallback, verify late overlaps",
+    "historyRetryWithoutRefresh": ["observed signed height ahead of honest source", "background admission pressure", "stream reset", "caller cancellation"],
+    "auxiliaryProviders": {
+      "records": ["history/availability", "history/replay-records", "history/chunk"],
+      "witnesses": ["history/manifest", "history/chunk"],
+      "relays": ["history/archive-witness-relay"],
+      "keys": ["public-keys/get"]
+    },
     "openCatchUpShare": {"numerator": 2, "denominator": 3, "of": "remaining Bid window"},
     "gatewayAttempt": "remaining catch-up time divided by remaining configured sources",
     "historyProtocol": "/metis/history/headers-by-range/1.0.0"

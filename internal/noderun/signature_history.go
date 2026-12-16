@@ -104,12 +104,7 @@ func (s *service) syncEvidenceSuffix(ctx context.Context, from peer.ID, parent p
 	if err := os.Remove(file.Name()); err != nil { // #nosec G703 -- unlink the private temporary file just created by this download.
 		return err
 	}
-	peers := []peer.ID{from}
-	for _, id := range s.host.Network().Peers() {
-		if id != from {
-			peers = append(peers, id)
-		}
-	}
+	peers := s.host.EvidenceSources(from)
 	type stagedHeight struct {
 		input  metisnode.EvidenceHeight
 		offset int64
@@ -201,9 +196,9 @@ func (s *service) installDownloadedHistory(ctx context.Context, from peer.ID, pa
 
 // The record and auxiliary material may come from different peers. Header
 // identities select the record; the node verifies the witness against its parent.
-func (s *service) fetchEvidenceHeight(ctx context.Context, peers []peer.ID, h uint64) (metisnode.EvidenceHeight, error) {
+func (s *service) fetchEvidenceHeight(ctx context.Context, peers p2p.EvidenceSources, h uint64) (metisnode.EvidenceHeight, error) {
 	var input metisnode.EvidenceHeight
-	for _, id := range peers {
+	for _, id := range peers.Records {
 		page, err := s.host.HistoryAvailability(ctx, id, p2p.AvailabilityRequest{Height: h})
 		if err != nil || page.Record.Height != h {
 			continue
@@ -217,11 +212,12 @@ func (s *service) fetchEvidenceHeight(ctx context.Context, peers []peer.ID, h ui
 	if input.Record.Header.Height != h {
 		return input, p2p.ErrMissingHistory
 	}
-	for _, fetch := range []func(context.Context, peer.ID, uint64) (storage.ReplayBundle, error){
-		s.host.FetchBundle, s.host.FetchRelayedBundle,
-	} {
-		for _, id := range peers {
-			b, err := fetch(ctx, id, h)
+	for _, source := range []struct {
+		ids   []peer.ID
+		fetch func(context.Context, peer.ID, uint64) (storage.ReplayBundle, error)
+	}{{peers.Witnesses, s.host.FetchBundle}, {peers.Relays, s.host.FetchRelayedBundle}} {
+		for _, id := range source.ids {
+			b, err := source.fetch(ctx, id, h)
 			if err != nil || len(b.Witness) == 0 {
 				continue
 			}
@@ -243,7 +239,7 @@ func (s *service) fetchEvidenceHeight(ctx context.Context, peers []peer.ID, h ui
 	}
 	if protocol.CommitResult(input.Record.Header.Kind) == protocol.Normal {
 		var err error
-		input.Keys, err = s.fetchRangeKeys(ctx, s.node.History(), peers, &input.Record)
+		input.Keys, err = s.fetchRangeKeys(ctx, s.node.History(), peers.Keys, &input.Record)
 		if err != nil {
 			return input, err
 		}

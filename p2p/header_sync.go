@@ -95,7 +95,11 @@ func (s HeaderExchange) importHeader(ctx context.Context, id peer.ID, h protocol
 	if err := s.ObserveNext(h); err != nil {
 		return err
 	}
-	b, err := s.Host.FetchSignedReplay(ctx, id, h.Header.Height)
+	// ObserveNext authenticates a late overlap under the coordinator lock.
+	if h.Header.Height <= s.Head().H {
+		return nil
+	}
+	b, err := s.Host.sharedReplay(ctx, id, h.Header.Height)
 	if err != nil {
 		return err
 	}

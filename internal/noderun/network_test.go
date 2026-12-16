@@ -347,7 +347,10 @@ func (s *service) synchronize(ctx context.Context, g peer.AddrInfo, validator bo
 	return s.scheduledSync(ctx, g, validator, make(syncSchedule))
 }
 
-func TestOpenSlowGatewayBudget(t *testing.T) {
+func TestOpenSlowGatewayBudget(t *testing.T) { testSlowOpen(t, false) }
+func TestDualRelayOpenCatchUp(t *testing.T)  { testSlowOpen(t, true) }
+
+func testSlowOpen(t *testing.T, relayed bool) {
 	t.Chdir("../..")
 	ctx := t.Context()
 	nodes := archivedServices(t, "consensus", "consensus")
@@ -356,16 +359,15 @@ func TestOpenSlowGatewayBudget(t *testing.T) {
 	release, started := make(chan struct{}), make(chan struct{}, 1)
 	defer close(release)
 	first.host.Handle(p2p.SignedReplayManifest, func(peer.ID, []byte) ([]byte, error) {
-		started <- struct{}{}
+		select {
+		case started <- struct{}{}:
+		default:
+		}
 		<-release
 		return nil, errors.New("unavailable")
 	})
 	for _, g := range nodes {
 		info := peer.AddrInfo{ID: g.host.ID(), Addrs: g.host.Addrs()}
-		if err := local.host.Connect(ctx, info); err != nil {
-			t.Fatal(err)
-		}
-		awaitRemoteHead(t, local.host, info.ID, g.commonHead())
 		local.gateways = append(local.gateways, info)
 	}
 	anchor, root := second.node.PublishedL1Anchor()
@@ -391,11 +393,51 @@ func TestOpenSlowGatewayBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := wallClock{}.Now()
-	route, err := auth.Sign(ctx, v, protocol.ValidatorRoute(), []byte(second.host.ID()), now)
+	validator := second.host
+	if relayed {
+		core := func(authority consensus.RouteAuthority) *p2p.Host {
+			key, _, err := lpcrypto.GenerateEd25519Key(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h, err := p2p.New(key, authority, nil, local.gateways)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = h.Close() })
+			return h
+		}
+		validator = core(auth)
+		local.host = core(local.node.RouteAuthority())
+		local.host.ServeBids(ctx, local.receiveOpen, nil)
+	}
+	route, err := auth.Sign(ctx, v, protocol.ValidatorRoute(), []byte(validator.ID()), wallClock{}.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
+	circuit := p2p.AuctionCircuit{Host: validator, Gateways: local.gateways, Route: route, Target: local.index}
+	if relayed {
+		seq, err := auth.Sign(ctx, local.signer, protocol.SequencerRoute(local.index), []byte(local.host.ID()), wallClock{}.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, g := range local.gateways {
+			if err := (p2p.Reservations{}).Ensure(ctx, validator, g, route); err != nil {
+				t.Fatal(err)
+			}
+			if err := (p2p.Reservations{}).Ensure(ctx, local.host, g, seq); err != nil {
+				t.Fatal(err)
+			}
+		}
+		circuit.PrepareBids(ctx)
+	}
+	for _, g := range local.gateways {
+		if err := local.host.Connect(ctx, g); err != nil {
+			t.Fatal(err)
+		}
+		awaitRemoteHead(t, local.host, g.ID, auth.Head)
+	}
+	now := wallClock{}.Now()
 	o, err := consensus.Open(auth.Head, auth.Validator, second.image, second.node.CurrentHeader(), root, now, protocol.FirstAttempt, state.Execution.MaxCandidateBytes)
 	if err != nil {
 		t.Fatal(err)
@@ -408,7 +450,22 @@ func TestOpenSlowGatewayBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bid, err := local.receiveOpen(ctx, second.host.ID(), route, &protocol.SignedOpen{Open: o, Signature: sig})
+	var bid protocol.SignedBid
+	if relayed {
+		err = circuit.Bid(ctx, o, sig, func(provider string, read consensus.BidRead) error {
+			if provider != string(local.host.ID()) {
+				return errors.New("wrong Bid provider")
+			}
+			var readErr error
+			bid, readErr = read(wallClock{}.Now)
+			if readErr != nil {
+				return readErr
+			}
+			return protocol.VerifySignature(auth.SignaturePolicy, protocol.BidSigning, &bid.Bid, bid.Signature, local.signer.Key())
+		})
+	} else {
+		bid, err = local.receiveOpen(ctx, validator.ID(), route, &protocol.SignedOpen{Open: o, Signature: sig})
+	}
 	if err != nil || len(started) != 1 || local.commonHead() != auth.Head || bid.Bid.Amount != 10 || (wallClock{}).Now() > o.BidDeadline {
 		t.Fatalf("first=%d head=%d bid=%d err=%v", len(started), local.commonHead().H, bid.Bid.Amount, err)
 	}

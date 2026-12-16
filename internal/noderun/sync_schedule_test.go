@@ -3,6 +3,8 @@ package noderun
 import (
 	"context"
 	"errors"
+	"io"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -11,6 +13,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/p2p"
@@ -217,5 +220,330 @@ func TestProgressDuringCircuitPreparation(t *testing.T) {
 	duty, err := signer.AuctionDuty(1, protocol.FirstAttempt)
 	if err != nil || duty.Open != nil {
 		t.Fatal("reserved stale Open", err)
+	}
+}
+
+func TestChangedFailedTarget(t *testing.T) {
+	t.Chdir("../..")
+	ctx := t.Context()
+	local := serviceAtGenesis(t, "spec/genesis", "")
+	g := archivedServices(t, "consensus")[0]
+	stable := serviceAtGenesis(t, "spec/genesis", "")
+	q := make(syncSchedule)
+	join := func(s *service) peer.AddrInfo {
+		info := peer.AddrInfo{ID: s.host.ID(), Addrs: s.host.Addrs()}
+		if err := local.host.Connect(ctx, info); err != nil {
+			t.Fatal(err)
+		}
+		awaitRemoteHead(t, local.host, info.ID, s.commonHead())
+		return info
+	}
+	a, b := join(g), join(stable)
+	g.history.ServeSignedReplay(func(uint64) (storage.SignedReplay, error) { return storage.SignedReplay{}, errors.New("transient") })
+	if err := local.scheduledSync(ctx, a, true, q); err == nil {
+		t.Fatal("expected failed page")
+	}
+	if err := local.scheduledSync(ctx, b, true, q); err != nil {
+		t.Fatal(err)
+	}
+	if err := local.checkOpenProgress(q); err != nil {
+		t.Fatalf("unchanged failed source blocked healthy source: %v", err)
+	}
+	failed := q[a.ID]
+	failed.next = time.Now().Add(-time.Second)
+	q[a.ID] = failed
+	if err := local.checkOpenProgress(q); err != nil {
+		t.Fatalf("expired unchanged failure vetoed healthy source: %v", err)
+	}
+	failed.next = time.Now().Add(syncRetryMaxInterval)
+	q[a.ID] = failed
+	changed := g.node.RouteAuthority()
+	changed.Head.ExecutionRoot[0] ^= 1
+	g.host.Update(changed)
+	awaitRemoteHead(t, local.host, a.ID, changed.Head)
+	if !errors.Is(local.checkOpenProgress(q), errSyncing) {
+		t.Fatal("changed commitment inherited a failed attempt")
+	}
+	g.history.ServeSignedReplay(g.node.ExportSignedReplay)
+	if err := g.bootstrap(ctx, unpackHistory(t, "consensus"), 2); err != nil {
+		t.Fatal(err)
+	}
+	awaitRemoteHead(t, local.host, a.ID, g.commonHead())
+	remote, path := local.host.CachedProgress(a.ID)
+	due, _ := q.due(a.ID, syncTarget{connection: path, local: local.commonHead(), remote: remote, publish: true})
+	gate := local.checkOpenProgress(q)
+	err := local.scheduledSync(ctx, a, true, q)
+	t.Logf("new target H%d due=%v, fresh gate=%v, replay H%d err=%v", remote.H, due, gate, local.commonHead().H, err)
+	if err != nil || local.commonHead() != g.commonHead() {
+		t.Fatal("new history unavailable")
+	}
+	if !due || !errors.Is(gate, errSyncing) {
+		t.Error("fresh Open allowed before checking changed failed source")
+	}
+}
+
+func TestEvidenceSourceCapabilities(t *testing.T) {
+	t.Chdir("../..")
+	ctx := t.Context()
+	local := serviceAtGenesis(t, "spec/genesis", HistoryFull)
+	source := serviceAtGenesis(t, "spec/genesis", HistoryArchive)
+	tx := serviceAtGenesis(t, "spec/genesis", "")
+	tx.host.Handle(p2p.TransactionInventory, func(peer.ID, []byte) ([]byte, error) { return nil, nil })
+	for _, s := range []*service{source, tx} {
+		if err := local.host.Connect(ctx, peer.AddrInfo{ID: s.host.ID(), Addrs: s.host.Addrs()}); err != nil {
+			t.Fatal(err)
+		}
+		awaitRemoteHead(t, local.host, s.host.ID(), s.commonHead())
+	}
+	if err := local.host.Peerstore().AddProtocols(tx.host.ID(), p2p.TransactionInventory.ID()); err != nil {
+		t.Fatal(err)
+	}
+	if len(local.historySources([]peer.ID{tx.host.ID()})) != 0 {
+		t.Fatal("expected inventory-only exclusion")
+	}
+	n, err := telemetry.New(ctx, telemetry.Config{}, "observer", io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	local.host.SetTelemetry(n)
+	for range 2 {
+		if err := local.syncEvidenceSuffix(ctx, source.host.ID(), local.commonHead(), 1, 1, nil, nil); !errors.Is(err, p2p.ErrMissingHistory) {
+			t.Fatal(err)
+		}
+	}
+
+	if count := outboundCount(t, n, "history/availability"); count != 2 {
+		t.Fatalf("availability requests %d, want one per attempt", count)
+	}
+	id := tx.host.ID()
+	if err := local.host.Peerstore().AddProtocols(id, p2p.PublicKeysByID.ID()); err != nil {
+		t.Fatal(err)
+	}
+	sources := local.host.EvidenceSources(source.host.ID())
+	if !slices.Contains(sources.Keys, id) || slices.Contains(sources.Records, id) || slices.Contains(sources.Witnesses, id) || slices.Contains(sources.Relays, id) {
+		t.Fatalf("key-only fallback misclassified: %+v", sources)
+	}
+}
+
+func outboundCount(t *testing.T, n *telemetry.Node, method string) uint64 {
+	t.Helper()
+	fs, err := n.Registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var count uint64
+	for _, f := range fs {
+		if f.GetName() != "metis_p2p_request_duration_seconds" {
+			continue
+		}
+		for _, m := range f.Metric {
+			if m.Label[0].GetValue() == "outbound" && m.Label[1].GetValue() == method {
+				count += m.GetHistogram().GetSampleCount()
+			}
+		}
+	}
+	return count
+}
+
+func TestProgressDuringBackoffBeforeOpen(t *testing.T) {
+	t.Chdir("../..")
+	ctx := t.Context()
+	local := serviceAtGenesis(t, "spec/genesis", "")
+	g := archivedServices(t, "consensus")[0]
+	stable := serviceAtGenesis(t, "spec/genesis", "")
+	q := make(syncSchedule)
+	for _, s := range []*service{g, stable} {
+		local.gateways = append(local.gateways, peer.AddrInfo{ID: s.host.ID(), Addrs: s.host.Addrs()})
+	}
+	local.role = ValidatorRole
+	anchor, _ := local.node.PublishedL1Anchor()
+	signer, err := testkeys.Open(t.TempDir(), auctionFixtureKey(t, 1).Private, l1source.ArchivedFacts{anchor.Finality: anchor})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = signer.Close() }()
+	local.signer = signer
+	route, err := local.operatorRoute(ctx, local.node.RouteAuthority(), protocol.SignedRoute{}, wallClock{}.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.history.ServeSignedReplay(func(uint64) (storage.SignedReplay, error) { return storage.SignedReplay{}, errors.New("transient") })
+	if !local.maintainGateways(ctx, p2p.Reservations{}, route, q) || q[g.host.ID()].next.IsZero() || !q[stable.host.ID()].target.publish {
+		t.Fatalf("gateway setup failed %+v", q)
+	}
+	g.history.ServeSignedReplay(g.node.ExportSignedReplay)
+	lookup, release := make(chan struct{}, 1), make(chan struct{})
+	stable.host.SetStreamHandler("/metis/routing/lookup/1.0.0", func(s network.Stream) {
+		select {
+		case lookup <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		_ = s.Reset()
+	})
+	signed := false
+	signer.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
+		if p == protocol.OpenSigning && stage == "signed" {
+			signed = true
+		}
+	}
+	done := make(chan error, 1)
+	go func() { done <- local.produce(ctx, route, q) }()
+	select {
+	case <-lookup:
+	case <-time.After(4 * time.Second):
+		t.Fatal("no lookup")
+	}
+	if err := g.bootstrap(ctx, unpackHistory(t, "consensus"), 2); err != nil {
+		t.Fatal(err)
+	}
+	awaitRemoteHead(t, local.host, g.host.ID(), g.commonHead())
+	close(release)
+	err = <-done
+	t.Logf("H%d locally, H%d already announced, signed Open=%v, produce returned %v", local.commonHead().H, g.commonHead().H, signed, err)
+	if signed || !errors.Is(err, errSyncing) {
+		t.Fatal("signed before rechecking new target")
+	}
+}
+
+func TestOpenCatchUpDuringBackgroundReplay(t *testing.T) {
+	t.Chdir("../..")
+	ctx := t.Context()
+	// Let the local history indexer initialize while building the two archives.
+	local := serviceAtGenesis(t, "spec/genesis", "")
+	gs := archivedServices(t, "consensus", "consensus")
+	slow, fast := gs[0], gs[1]
+	if err := fast.bootstrap(ctx, unpackHistory(t, "consensus"), 2); err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range gs {
+		info := peer.AddrInfo{ID: g.host.ID(), Addrs: g.host.Addrs()}
+		if err := local.host.Connect(ctx, info); err != nil {
+			t.Fatal(err)
+		}
+		awaitRemoteHead(t, local.host, info.ID, g.commonHead())
+		local.gateways = append(local.gateways, info)
+	}
+	// Keep archive export costs outside the two-second request budget.
+	records := make(map[uint64]storage.SignedReplay)
+	for h := uint64(1); h <= 2; h++ {
+		b, err := fast.node.ExportSignedReplay(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		records[h] = b
+	}
+	fast.history.ServeSignedReplay(func(h uint64) (storage.SignedReplay, error) {
+		b, ok := records[h]
+		if !ok {
+			return b, p2p.ErrMissingHistory
+		}
+		return b, nil
+	})
+	// Both paths claim H2. The slow path is already downloading H1.
+	slow.host.Update(fast.node.RouteAuthority())
+	awaitRemoteHead(t, local.host, slow.host.ID(), fast.commonHead())
+	entered, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	slow.history.ServeSignedReplay(func(h uint64) (storage.SignedReplay, error) {
+		if calls.Add(1) == 1 {
+			close(entered)
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return storage.SignedReplay{}, ctx.Err()
+		}
+		return slow.node.ExportSignedReplay(h)
+	})
+	n, err := telemetry.New(ctx, telemetry.Config{}, "sequencer", io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	local.host.SetTelemetry(n)
+	q := make(syncSchedule)
+	done := make(chan error, 1)
+	go func() { done <- local.scheduledSync(ctx, local.gateways[0], false, q) }()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("background did not start")
+	}
+	bid, cancel := context.WithTimeout(ctx, 2*time.Second)
+	err = local.catchUpOpen(bid, fast.commonHead())
+	cancel()
+	close(release)
+	background := <-done
+	if calls.Load() != 1 || outboundCount(t, n, "status") != 0 {
+		t.Fatalf("slow exports=%d, unexpected Status requests=%d", calls.Load(), outboundCount(t, n, "status"))
+	}
+	if err != nil || local.commonHead() != fast.commonHead() || background != nil || q.retry() != nil || outboundCount(t, n, "history/signed-replay") != 3 {
+		t.Fatalf("urgent=%v background=%v head=%d manifests=%d", err, background, local.commonHead().H, outboundCount(t, n, "history/signed-replay"))
+	}
+}
+
+func TestSignedHeaderBeforeAnnouncement(t *testing.T) {
+	t.Chdir("../..")
+	ctx := t.Context()
+	local := serviceAtGenesis(t, "spec/genesis", HistoryFull)
+	behind := serviceAtGenesis(t, "spec/genesis", HistoryArchive)
+	ahead := archivedServices(t, "normal")[0]
+	for _, g := range []*service{behind, ahead} {
+		g.host.Handle(p2p.HeadersByRange, g.headerExchange().ServeRange)
+		if err := local.host.Connect(ctx, peer.AddrInfo{ID: g.host.ID(), Addrs: g.host.Addrs()}); err != nil {
+			t.Fatal(err)
+		}
+		awaitRemoteHead(t, local.host, g.host.ID(), g.commonHead())
+	}
+	n, err := telemetry.New(ctx, telemetry.Config{}, "observer", io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	local.host.SetTelemetry(n)
+	signed, err := ahead.node.Records().SignedHeaderAt(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local.acceptGossipHeader(signed, time.Now())
+	if local.observedHeight.Load() != 1 {
+		t.Fatal("missing verified observation")
+	}
+	q := make(syncSchedule)
+	ids := []peer.ID{behind.host.ID()}
+	r := local.syncSources(ctx, ids, q)
+	if r.State != waitingHeader || q.retry() == nil {
+		t.Fatalf("honest lagging peer: %+v", r)
+	}
+	<-q.retry()
+	if got := local.syncSources(ctx, append(ids, ahead.host.ID()), q); got.State != syncingHistory || local.commonHead() != ahead.commonHead() {
+		t.Fatalf("no failover %+v", got)
+	}
+	if got := outboundCount(t, n, "status"); got != 0 {
+		t.Fatalf("unnecessary refresh %d", got)
+	}
+	if err := local.headerExchange().ObserveNext(signed); err != nil {
+		t.Fatalf("late authenticated overlap: %v", err)
+	}
+	// A real discrepancy still requires confirmation.
+	claimed := ahead.node.RouteAuthority()
+	claimed.Head.H++
+	behind.host.Update(claimed)
+	awaitRemoteHead(t, local.host, behind.host.ID(), claimed.Head)
+	if got := local.syncSources(ctx, ids, q); got.State != blockedHistory {
+		t.Fatalf("unfulfilled declaration: %+v", got)
+	}
+	timeout := time.After(2 * time.Second)
+	for outboundCount(t, n, "status") == 0 {
+		select {
+		case <-timeout:
+			t.Fatal("missing discrepancy refresh")
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 }

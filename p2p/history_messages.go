@@ -147,10 +147,18 @@ func (h *Host) pullHistory(ctx context.Context, id peer.ID, remote protocol.Head
 			local = next
 			continue
 		}
-		b, err := h.FetchSignedReplay(ctx, id, local.H+1)
+		// A concurrent Open or a background import can advance the local
+		// history during evidence lookup. Resume from its verified suffix.
+		if next := history.Head(); next.H > local.H {
+			local = next
+			continue
+		}
+		b, err := h.sharedReplay(ctx, id, local.H+1)
 		if err != nil {
 			return err
 		}
+		// Install also authenticates overlaps. Never skip a late signed
+		// record merely because another source installed that height.
 		if err = install(ctx, local.H+1, b); err != nil {
 			if errors.Is(err, ErrInvalidBundle) {
 				return err
@@ -162,13 +170,13 @@ func (h *Host) pullHistory(ctx context.Context, id peer.ID, remote protocol.Head
 			return err
 		}
 		next := history.Head()
-		if next.H != local.H+1 {
+		if next.H <= local.H {
 			return errors.New("peer returned wrong height")
 		}
 		local = next
 	}
 	if local.H > remote.H {
-		// A complete proof can extend beyond the peer's earlier Head sample.
+		// A concurrent import or complete proof can extend beyond the peer's earlier Head sample.
 		id, err := history.BlockIDAt(remote.H)
 		if err != nil {
 			return err

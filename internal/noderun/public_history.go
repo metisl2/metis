@@ -25,6 +25,9 @@ func (s *service) headerExchange() p2p.HeaderExchange {
 		ObserveNext: func(h protocol.SignedHeader) error {
 			s.mu.Lock()
 			defer s.mu.Unlock()
+			if h.Header.Height <= s.node.Head().H {
+				return s.headerResult(s.node.CheckInstalledHeader(h))
+			}
 			return s.headerResult(s.node.ObserveNextHeader(h, nil))
 		},
 		Range: func(q p2p.HeaderRangeRequest) ([]byte, error) {

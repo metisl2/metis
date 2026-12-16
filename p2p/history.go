@@ -140,7 +140,7 @@ func (h *Host) fetchObject(ctx context.Context, from peer.ID, height, part uint6
 		chunk, err := h.fetchChunk(ctx, from, height, part, uint64(i), m, call)
 		if err != nil && allowFailover && ctx.Err() == nil {
 			for _, alternate := range h.Network().Peers() {
-				if alternate == from {
+				if support, _ := h.Peerstore().FirstSupportedProtocol(alternate, Chunk.ID()); alternate == from || support == "" {
 					continue
 				}
 				chunk, err = h.fetchChunk(ctx, alternate, height, part, uint64(i), m, call)

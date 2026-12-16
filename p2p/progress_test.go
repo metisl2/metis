@@ -21,6 +21,7 @@ import (
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/storage"
 )
 
 func TestStatusWire(t *testing.T) {
@@ -400,5 +401,119 @@ func TestRefreshAfterNewProgress(t *testing.T) {
 	case <-next:
 	case <-time.After(3 * time.Second):
 		t.Fatal("new generation refresh lost")
+	}
+}
+
+func TestReverseStatusDuringRefresh(t *testing.T) {
+	a, b := newTransportPeer(t), newTransportPeer(t)
+	connectStatus(t, a, b)
+	pause, resume, seen := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	b.handleStream(t.Context(), status, nil, func(ctx context.Context, s network.Stream) error {
+		if calls.Add(1) == 1 {
+			close(pause)
+			select {
+			case <-resume:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return b.acceptStatus(ctx, s)
+	})
+	a.handleStream(t.Context(), status, nil, func(ctx context.Context, s network.Stream) error {
+		err := a.acceptStatus(ctx, s)
+		close(seen)
+		return err
+	})
+	a.RequestRefresh(b.ID())
+	select {
+	case <-pause:
+	case <-time.After(time.Second):
+		t.Fatal("not started")
+	}
+	b.RequestRefresh(a.ID())
+	select {
+	case <-seen:
+	case <-time.After(time.Second):
+		t.Fatal("no reverse")
+	}
+	if head, _ := a.CachedProgress(b.ID()); head != b.localStatus().Head {
+		t.Fatal("unexpected head change")
+	}
+	a.RequestRefresh(b.ID())
+	close(resume)
+	time.Sleep(statusRefreshMinInterval + 250*time.Millisecond)
+	if calls.Load() != 1 {
+		t.Errorf("same head caused %d outbound refreshes", calls.Load())
+	}
+}
+
+// Signal when the second caller has joined the existing download.
+type replayWaitContext struct {
+	context.Context
+	joined chan struct{}
+}
+
+func (c replayWaitContext) Done() <-chan struct{} {
+	select {
+	case c.joined <- struct{}{}:
+	default:
+	}
+	return c.Context.Done()
+}
+
+func TestReplayOwnerCancellation(t *testing.T) {
+	client, server := newTransportPeer(t), newTransportPeer(t)
+	connectStatus(t, client, server)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var exports atomic.Int32
+	history := server.ServeHistory(nil)
+	history.ServeSignedReplay(func(h uint64) (storage.SignedReplay, error) {
+		if exports.Add(1) == 1 {
+			close(entered)
+			select {
+			case <-release:
+			case <-t.Context().Done():
+				return storage.SignedReplay{}, t.Context().Err()
+			}
+		}
+		return storage.SignedReplay{Record: []byte("record"), Source: []byte("source")}, nil
+	})
+	first, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	fetch := func(ctx context.Context) <-chan error {
+		done := make(chan error, 1)
+		go func() {
+			b, err := client.sharedReplay(ctx, server.ID(), 1)
+			if err == nil && string(b.Record) != "record" {
+				err = errors.New("missing record")
+			}
+			done <- err
+		}()
+		return done
+	}
+	owner := fetch(first)
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("owner never entered")
+	}
+	ctx, stop := context.WithTimeout(t.Context(), 3*time.Second)
+	defer stop()
+	joined := make(chan struct{}, 1)
+	waiter := fetch(replayWaitContext{ctx, joined})
+	select {
+	case <-joined:
+	case <-ctx.Done():
+		t.Fatal("waiter did not join")
+	}
+	cancel()
+	err := <-owner
+	close(release)
+	if err == nil {
+		t.Fatal("owner unexpectedly succeeded")
+	}
+	if err := <-waiter; err != nil {
+		t.Fatal(err)
 	}
 }
