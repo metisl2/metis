@@ -24,6 +24,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	pb "github.com/libp2p/go-libp2p-pubsub/pb"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
@@ -1015,4 +1016,44 @@ func TestRangeCatchUpDoesNotTriggerInventoryFanout(t *testing.T) {
 		t.Fatal("accepted future auction")
 	}
 	check(2)
+}
+
+func TestPublicSecondaryCommitmentAfterPage(t *testing.T) {
+	t.Chdir("../..")
+	ctx := t.Context()
+	nodes := archivedServices(t, "consensus", "consensus")
+	local, source := nodes[0], nodes[1]
+	id := source.host.ID()
+	var pages atomic.Int32
+	serve := source.headerExchange().ServeRange
+	source.host.Handle(p2p.HeadersByRange, func(id peer.ID, raw []byte) ([]byte, error) {
+		pages.Add(1)
+		return serve(id, raw)
+	})
+	if err := local.host.Connect(ctx, peer.AddrInfo{ID: id, Addrs: source.host.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	q := newSyncSchedule()
+	if got := local.syncFrom(ctx, id, q); got.State != waitingHeader || pages.Load() != 1 {
+		t.Fatal("initial page", got)
+	}
+	primary := q.attempts[id].target.connection
+	claim := source.node.RouteAuthority()
+	claim.Head.ExecutionRoot[0] ^= 1
+	other := secondProgressHost(t, local, source, claim)
+	other.SetStreamHandler("/metis/status/1.0.0", func(st network.Stream) { _ = st.Reset() })
+	if got := local.syncFrom(ctx, id, q); got.State != waitingHeader {
+		t.Fatal(got)
+	}
+	timeout := time.After(3 * time.Second)
+	for len(local.host.ProgressPaths(id)) != 1 {
+		select {
+		case <-local.host.Progress():
+		case <-timeout:
+			t.Fatal("unchecked secondary commitment")
+		}
+	}
+	if _, conn := local.host.CachedProgress(id); conn != primary || pages.Load() != 1 || local.node.Halted() {
+		t.Fatal("healthy path or cached page lost")
+	}
 }

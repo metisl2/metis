@@ -266,6 +266,10 @@ func (s *service) syncFrom(ctx context.Context, id peer.ID, q *syncSchedule) (ou
 	target := syncTarget{connection: sample.Connection, local: s.node.Head(), remote: sample.Head, observed: s.node.ObservedHeight()}
 	s.mu.Unlock()
 	if wait := s.historyWait(id, target, q); wait.State != "" {
+		if a := q.attempts[id]; !a.noHeaders {
+			a.paths = s.publicPathChecks(id, sample, target.local, a.paths)
+			q.attempts[id] = a
+		}
 		return wait
 	}
 	err = s.pullStep(ctx, id, target.local, false, func(work context.Context) error {
@@ -278,6 +282,25 @@ func (s *service) syncFrom(ctx context.Context, id peer.ID, q *syncSchedule) (ou
 		return syncProgress{waitingSource, id, err.Error()}
 	}
 	return s.recordPage(ctx, id, q, target, sample, advanced, err)
+}
+
+// A cached range result only covers the preferred sample. Compare other
+// commitments at the installed height locally, even on a cache hit. A
+// mismatch warrants confirmation on that connection, not a peer-wide pull.
+func (s *service) publicPathChecks(id peer.ID, sample p2p.ProgressPath, installed protocol.Head, previous []pathCheck) []pathCheck {
+	paths := s.host.ProgressPaths(id)
+	checks := make([]pathCheck, 0, len(paths))
+	for _, path := range paths {
+		check := pathCheck{sample: path}
+		if path != sample && path.Head.H == installed.H && path.Head != installed {
+			check.failed = true
+			if !slices.Contains(previous, check) {
+				s.host.RequestRefresh(id, path)
+			}
+		}
+		checks = append(checks, check)
+	}
+	return checks
 }
 
 func (s *service) recordPage(ctx context.Context, id peer.ID, q *syncSchedule, target syncTarget, sample p2p.ProgressPath, advanced bool, err error) syncProgress {
@@ -306,11 +329,10 @@ func (s *service) recordPage(ctx context.Context, id peer.ID, q *syncSchedule, t
 	if advanced && err != nil {
 		target.local = installed
 	}
+	checks := s.publicPathChecks(id, sample, installed, q.attempts[id].paths)
 	q.record(id, target, err != nil || waiting)
 	a := q.attempts[id]
-	for _, path := range s.host.ProgressPaths(id) {
-		a.paths = append(a.paths, pathCheck{sample: path})
-	}
+	a.paths = checks
 	a.waiting = waiting
 	q.attempts[id] = a
 	if needsConfirmation(err, installed, remote) {
