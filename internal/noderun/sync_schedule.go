@@ -27,7 +27,24 @@ type syncTarget struct {
 	publish       bool
 	observed      uint64
 }
+type publicationAttempt struct {
+	path  p2p.ProgressPath
+	local protocol.Head
+	gapRetry
+}
+
+func (p publicationAttempt) due(path p2p.ProgressPath, local protocol.Head) bool {
+	if path != p.path {
+		return true
+	}
+	if !p.next.IsZero() {
+		return !time.Now().Before(p.next)
+	}
+	return p.local != local
+}
+
 type syncAttempt struct {
+	publication        publicationAttempt
 	paths              []pathCheck
 	noHeaders, waiting bool
 	target             syncTarget
@@ -59,16 +76,9 @@ func retryBounds(base time.Duration) (time.Duration, time.Duration) {
 }
 
 // A remote tip is a hint, not the identity of the missing object.
-// Publication advances from the destination's last installed record.
 func (a syncAttempt) sameGap(target syncTarget) bool {
 	old := a.target
 	if old.connection != target.connection && !slices.ContainsFunc(a.paths, func(p pathCheck) bool { return p.sample.Connection == target.connection }) {
-		return false
-	}
-	if old.publish && old.local.H > old.remote.H {
-		return target.publish && target.local.H > target.remote.H && old.remote.H == target.remote.H && old.remote.BlockID == target.remote.BlockID
-	}
-	if target.publish && target.local.H > target.remote.H {
 		return false
 	}
 	return old.local.BlockID == target.local.BlockID && old.local.H == target.local.H && old.publish == target.publish
@@ -88,21 +98,28 @@ func (q *syncSchedule) due(id peer.ID, target syncTarget) (bool, bool) {
 	return !time.Now().Before(a.next), false
 }
 
+func (q *syncSchedule) backoff(previous gapRetry) gapRetry {
+	delay := syncRetryInitialInterval
+	if previous.delay > 0 {
+		delay = min(2*previous.delay, syncRetryMaxInterval)
+	}
+	return gapRetry{delay: delay, next: time.Now().Add(q.sample(delay))}
+}
+
 func (q *syncSchedule) record(id peer.ID, target syncTarget, failed bool) {
+	prev := q.attempts[id]
 	a := syncAttempt{target: target}
+	if target.publish {
+		a.publication = prev.publication
+	}
 	if failed {
-		prev := q.attempts[id]
-		a.delay = syncRetryInitialInterval
-		if prev.delay > 0 && prev.sameGap(target) {
-			if target.publish && time.Now().Before(prev.next) {
-				// A changed declaration required a signing check. Keep the ordinary deadline.
-				a.next, a.delay = prev.next, prev.delay
-				q.attempts[id] = a
-				return
-			}
-			a.delay = min(2*prev.delay, syncRetryMaxInterval)
+		if prev.sameGap(target) {
+			a.gapRetry = prev.gapRetry
 		}
-		a.next = time.Now().Add(q.sample(a.delay))
+		// A changed declaration requires a signing check, not an earlier retry.
+		if !target.publish || !time.Now().Before(a.next) {
+			a.gapRetry = q.backoff(a.gapRetry)
+		}
 	}
 	q.attempts[id] = a
 }
@@ -113,8 +130,10 @@ func (q *syncSchedule) retry() <-chan time.Time {
 	}
 	var next time.Time
 	for _, a := range q.attempts {
-		if !a.next.IsZero() && (next.IsZero() || a.next.Before(next)) {
-			next = a.next
+		for _, deadline := range [...]time.Time{a.next, a.publication.next} {
+			if !deadline.IsZero() && (next.IsZero() || deadline.Before(next)) {
+				next = deadline
+			}
 		}
 	}
 	if next.IsZero() {
@@ -137,6 +156,7 @@ var errRetryPending = errors.New("history retry pending")
 type pathCheck struct {
 	sample p2p.ProgressPath
 	ready  bool
+	failed bool
 }
 
 func checkedPaths(paths []p2p.ProgressPath, checks []pathCheck, local protocol.Head, allowInstalled bool) (bool, bool) {
@@ -157,25 +177,6 @@ func checkedPaths(paths []p2p.ProgressPath, checks []pathCheck, local protocol.H
 	return true, ready
 }
 
-func (s *service) historyTarget(id peer.ID, paths []p2p.ProgressPath, previous string, publish bool) syncTarget {
-	best := preferredPath(paths, previous)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	local := s.node.Head()
-	// Pull the highest claim first. Once caught up, publish from the
-	// leased connection's own height, even if another path is newer.
-	if publish && local.H >= best.Head.H {
-		lease := s.leasePath(id, s.node.RouteAuthority())
-		for _, path := range paths {
-			if path.Connection == lease {
-				best = path
-				break
-			}
-		}
-	}
-	return syncTarget{connection: best.Connection, local: local, remote: best.Head, publish: publish}
-}
-
 func (s *service) scheduledSync(ctx context.Context, g peer.AddrInfo, publish bool, q *syncSchedule) error {
 	if _, _, err := s.host.RemoteProgress(ctx, g.ID); err != nil {
 		delete(q.attempts, g.ID)
@@ -183,11 +184,27 @@ func (s *service) scheduledSync(ctx context.Context, g peer.AddrInfo, publish bo
 	}
 	paths := s.host.ProgressPaths(g.ID)
 	prior := q.attempts[g.ID]
-	target := s.historyTarget(g.ID, paths, prior.target.connection, publish)
+	best := preferredPath(paths, prior.target.connection)
+	target := syncTarget{connection: best.Connection, local: s.commonHead(), remote: best.Head, publish: publish}
 	if target.connection == "" {
 		delete(q.attempts, g.ID)
 		return errSyncing
 	}
+	err := s.reconcilePaths(ctx, g, q, target, paths)
+	if !publish || s.signer == nil || errors.Is(err, consensus.ErrSafetyHalt) || errors.Is(err, errSyncing) || ctx.Err() != nil {
+		return err
+	}
+	// A failed higher claim keeps its own retry, but cannot starve a
+	// different, verified destination on the same peer.
+	if pubErr := s.publishHistory(ctx, g, q); pubErr != nil {
+		return pubErr
+	}
+	return err
+}
+
+func (s *service) reconcilePaths(ctx context.Context, g peer.AddrInfo, q *syncSchedule, target syncTarget, paths []p2p.ProgressPath) error {
+	prior := q.attempts[g.ID]
+	publish := target.publish
 	known, _ := checkedPaths(paths, prior.paths, target.local, false)
 	if due, done := q.due(g.ID, target); !due && (known || (!publish && !done)) {
 		if done {
@@ -198,11 +215,7 @@ func (s *service) scheduledSync(ctx context.Context, g peer.AddrInfo, publish bo
 	if publish && prior.sameGap(target) && time.Now().Before(prior.next) {
 		q.productionChecks++
 	}
-	var destination string
-	if publish && s.signer != nil && target.local.H > target.remote.H {
-		destination = target.connection
-	}
-	err := s.syncTarget(ctx, g, target.remote, destination)
+	err := s.syncTarget(ctx, g, target.remote, "")
 	if errors.Is(err, consensus.ErrSafetyHalt) || errors.Is(err, errSyncing) || ctx.Err() != nil {
 		return err
 	}
@@ -221,10 +234,61 @@ func (s *service) scheduledSync(ctx context.Context, g peer.AddrInfo, publish bo
 		}
 		// Equal claims share overlap checks, never publication acknowledgments.
 		pending = pending || result != nil
-		ready := result == nil && (path.Head == s.commonHead() || path.Connection == destination)
-		checks = append(checks, pathCheck{sample: path, ready: ready})
+		ready := result == nil && path.Head == s.commonHead()
+		checks = append(checks, pathCheck{sample: path, ready: ready, failed: result != nil})
 	}
 	return s.recordPaths(g.ID, q, target, checks, pending, err)
+}
+
+// Publish only after all claims have been checked for signed conflicts.
+// Retired Validators can still serve catch-up without a production lease.
+func (s *service) publishHistory(ctx context.Context, g peer.AddrInfo, q *syncSchedule) error {
+	a := q.attempts[g.ID]
+	s.mu.Lock()
+	auth := s.node.RouteAuthority()
+	id := s.leasePath(g.ID, auth)
+	s.mu.Unlock()
+	if auth.Head != a.target.local {
+		return errSyncing
+	}
+	if id == "" {
+		id = a.target.connection
+	}
+	var destination *pathCheck
+	for i := range a.paths {
+		check := &a.paths[i]
+		if check.sample.Head.H < auth.Head.H {
+			check.ready = false
+			if check.sample.Connection == id && !check.failed {
+				destination = check
+			}
+		}
+	}
+	if destination != nil {
+		path := destination.sample
+		p := a.publication
+		if !p.due(path, auth.Head) {
+			if !p.next.IsZero() {
+				return errRetryPending
+			}
+			destination.ready = true
+			return nil
+		}
+		err := s.syncTarget(ctx, g, path.Head, id)
+		a.publication = publicationAttempt{path: path, local: auth.Head}
+		destination.ready = err == nil
+		if err != nil && !errors.Is(err, consensus.ErrSafetyHalt) && ctx.Err() == nil {
+			if path != p.path {
+				p.gapRetry = gapRetry{}
+			}
+			a.publication.gapRetry = q.backoff(p.gapRetry)
+		}
+		q.attempts[g.ID] = a
+		return err
+	}
+	a.publication = publicationAttempt{}
+	q.attempts[g.ID] = a
+	return nil
 }
 
 // A service timeout says nothing about the reporting connection's Head.

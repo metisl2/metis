@@ -74,7 +74,7 @@ func TestSyncCoordinator(t *testing.T) {
 		h := protocol.Head{H: 105}
 		a := p2p.ProgressPath{Connection: "primary", Head: h}
 		b := p2p.ProgressPath{Connection: "backup", Head: h}
-		checks := []pathCheck{{a, true}, {b, true}}
+		checks := []pathCheck{{sample: a, ready: true}, {sample: b, ready: true}}
 		verify := func(paths []p2p.ProgressPath, want bool) {
 			t.Helper()
 			known, ready := checkedPaths(paths, checks, h, true)
@@ -86,7 +86,7 @@ func TestSyncCoordinator(t *testing.T) {
 		b.Head.ExecutionRoot[0]++
 		b.Revision++
 		verify([]p2p.ProgressPath{a, b}, false)
-		checks[1] = pathCheck{b, false}
+		checks[1] = pathCheck{sample: b, failed: true}
 		verify([]p2p.ProgressPath{a, b}, true)
 		b.Connection = "replacement"
 		verify([]p2p.ProgressPath{a, b}, false)

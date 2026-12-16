@@ -716,7 +716,7 @@ func secondProgressHost(t *testing.T, local, gateway *service, auth consensus.Ro
 func TestFailedPublicationWithSecondaryLease(t *testing.T)         { publicationPaths(t, false) }
 func TestSameHeadPublicationRequiresLeasedConnection(t *testing.T) { publicationPaths(t, true) }
 
-func publicationPaths(t *testing.T, sameHead bool) {
+func publicationFixture(t *testing.T) (*service, *service, consensus.RouteAuthority) {
 	t.Chdir("../..")
 	ctx := t.Context()
 	local := archivedServices(t, "consensus")[0]
@@ -740,6 +740,13 @@ func publicationPaths(t *testing.T, sameHead bool) {
 		t.Fatal(err)
 	}
 	startTestGateways(t, local, route)
+	return local, g, first
+}
+
+func publicationPaths(t *testing.T, sameHead bool) {
+	ctx := t.Context()
+	local, g, first := publicationFixture(t)
+	info, auth := local.gateways[0], local.node.RouteAuthority()
 	if sameHead {
 		first = g.node.RouteAuthority()
 	}
@@ -781,7 +788,7 @@ func publicationPaths(t *testing.T, sameHead bool) {
 	worker := local.links.byPeer[info.ID]
 	held := worker.lease.Swap(nil)
 	q := newSyncSchedule()
-	err = local.scheduledSync(ctx, info, true, q)
+	err := local.scheduledSync(ctx, info, true, q)
 	worker.lease.Store(held)
 	lease := local.leasePath(info.ID, auth)
 	a := q.attempts[info.ID]
@@ -912,5 +919,56 @@ func TestRestartRestoresObservedSyncTarget(t *testing.T) {
 	local.acceptGossipHeader(signed, received)
 	if len(local.wake) != 0 || !local.evidence.HeaderReceived.Equal(received) {
 		t.Fatal("live duplicate lost its independent PBTS receipt or woke the scheduler twice")
+	}
+}
+
+func TestFailedHigherPathDoesNotBlockLeasedPublication(t *testing.T) {
+	local, g, _ := publicationFixture(t)
+	info := local.gateways[0]
+	claim := local.node.RouteAuthority()
+	claim.Head.H++
+	higher := secondProgressHost(t, local, g, claim)
+	var pulls, published atomic.Int32
+	for _, h := range []*p2p.Host{g.host, higher} {
+		h.Handle(p2p.SignedReplayManifest, func(peer.ID, []byte) ([]byte, error) { pulls.Add(1); return nil, errors.New("H3 unavailable") })
+	}
+	g.host.Handle(p2p.Publish, func(peer.ID, []byte) ([]byte, error) { published.Add(1); return nil, nil })
+	q := newSyncSchedule()
+	_ = local.scheduledSync(t.Context(), info, true, q)
+	if pulls.Load() == 0 || published.Load() != 2 || q.retry() == nil || local.checkOpenProgress(q) != nil || local.checkGatewayLease(q) != nil {
+		t.Fatalf("H3 pulls=%d H1-H2 publications=%d lease=%v", pulls.Load(), published.Load(), local.checkGatewayLease(q))
+	}
+	before := pulls.Load()
+	<-q.retry()
+	_ = local.scheduledSync(t.Context(), info, true, q)
+	if pulls.Load() <= before || published.Load() != 2 {
+		t.Fatal("download retry lost or repeated acknowledged publication")
+	}
+}
+
+func TestSecondaryProgressPreservesPublicationBackoff(t *testing.T) {
+	local, g, first := publicationFixture(t)
+	info := local.gateways[0]
+	secondary := secondProgressHost(t, local, g, g.node.RouteAuthority())
+	var calls atomic.Int32
+	g.host.Handle(p2p.Publish, func(peer.ID, []byte) ([]byte, error) { calls.Add(1); return nil, errors.New("publish unavailable") })
+	q := newSyncSchedule()
+	q.sample = func(time.Duration) time.Duration { return syncRetryMaxInterval }
+	if err := local.scheduledSync(t.Context(), info, true, q); err == nil || calls.Load() != 1 || q.retry() == nil {
+		t.Fatal("missing failed publication", err)
+	}
+	secondary.Update(first)
+	awaitRemoteHead(t, local.host, info.ID, first.Head)
+	_ = local.scheduledSync(t.Context(), info, true, q)
+	if calls.Load() != 1 || q.retry() == nil {
+		t.Fatalf("secondary progress triggered %d Publish requests", calls.Load())
+	}
+	if known, _ := checkedPaths(local.host.ProgressPaths(info.ID), q.attempts[info.ID].paths, local.commonHead(), false); !known {
+		t.Fatal("new secondary claim was not checked")
+	}
+	<-q.retry()
+	_ = local.scheduledSync(t.Context(), info, true, q)
+	if calls.Load() != 2 {
+		t.Fatal("lost publication retry", calls.Load())
 	}
 }

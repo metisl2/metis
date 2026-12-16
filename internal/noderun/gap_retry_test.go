@@ -32,15 +32,16 @@ func TestGapRetry(t *testing.T) {
 				t.Fatal("lost retry")
 			}
 			t.Log("fixed retry", a.next)
-			target.publish = true
 			target.local.H, target.remote.H = 120, 100
-			q.record("gateway", target, true)
+			path := p2p.ProgressPath{Connection: target.connection, Head: target.remote}
+			publication := publicationAttempt{path: path, local: target.local, gapRetry: q.backoff(gapRetry{})}
 			target.local.H++
-			if due, _ := q.due("gateway", target); due {
+			if publication.due(path, target.local) {
 				t.Fatal("new local tip advanced publication retry")
 			}
 			target.remote.H++
-			if due, _ := q.due("gateway", target); !due {
+			path.Head = target.remote
+			if !publication.due(path, target.local) {
 				t.Fatal("publication progress ignored")
 			}
 		})
