@@ -309,6 +309,7 @@ func (s *service) operate(ctx context.Context, gateway bool) error {
 		if err != nil {
 			if errors.Is(err, consensus.ErrRouteSignerUnauthorized) {
 				s.roleRoute.Store(nil)
+				s.reportGateways(ctx, 0)
 				s.reconcileRetired(ctx, q)
 			} else if ctx.Err() == nil {
 				telemetry.Log(ctx, slog.LevelWarn, "route signing failed", "result", telemetry.Result(err))

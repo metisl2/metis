@@ -277,3 +277,67 @@ func TestValidatorUsableGatewayPaths(t *testing.T) {
 	}
 	check(0)
 }
+
+func TestRetiredValidatorClearsUsableGateways(t *testing.T) {
+	t.Chdir("../..")
+	ctx := t.Context()
+	local := serviceAtGenesis(t, "spec/genesis", "")
+	g := serviceAtGenesis(t, "spec/genesis", "")
+	records := validatorRotationRecords(t)
+	for _, s := range []*service{local, g} {
+		if err := s.node.Import(ctx, records[0]); err != nil {
+			t.Fatal(err)
+		}
+		s.host.Update(s.node.RouteAuthority())
+	}
+	local.role = ValidatorRole
+	local.gateways = []peer.AddrInfo{{ID: g.host.ID(), Addrs: g.host.Addrs()}}
+	metrics, err := telemetry.New(ctx, telemetry.Config{}, "validator", io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(metrics.Close)
+	local.metrics = metrics
+	local.signer, err = testkeys.Open(t.TempDir(), auctionFixtureKey(t, 1).Private, l1source.ArchivedFacts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = local.signer.Close() })
+	route, err := local.operatorRoute(ctx, local.node.RouteAuthority(), protocol.SignedRoute{}, wallClock{}.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gauge := metrics.Usable.WithLabelValues()
+	t.Run("active", func(t *testing.T) {
+		startTestGateways(t, local, route)
+		if !local.maintainGateways(ctx, local.schedule()) || testutil.ToFloat64(gauge) != 1 {
+			t.Fatal("expected one ready Gateway")
+		}
+	})
+	if err = local.node.Import(ctx, records[1]); err != nil {
+		t.Fatal(err)
+	}
+	local.host.Update(local.node.RouteAuthority())
+	g.historyWake = make(chan struct{}, 1)
+	g.handlers(ctx, true)
+	run, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- local.operate(run, false) }()
+	select {
+	case <-g.historyWake:
+	case <-run.Done():
+		t.Error("retired Validator did not hand off H2")
+	}
+	cancel()
+	if err = <-done; err != nil {
+		t.Fatal(err)
+	}
+	local.workers.Wait()
+	if g.commonHead() != local.commonHead() || local.roleRoute.Load() != nil {
+		t.Fatal("rotation or handoff incomplete")
+	}
+	if got := testutil.ToFloat64(gauge); got != 0 {
+		t.Fatalf("retired Validator retained %v usable Gateways", got)
+	}
+}
