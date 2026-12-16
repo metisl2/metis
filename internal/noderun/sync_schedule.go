@@ -28,8 +28,9 @@ type syncTarget struct {
 	observed      uint64
 }
 type publicationAttempt struct {
-	path  p2p.ProgressPath
-	local protocol.Head
+	path         p2p.ProgressPath
+	local        protocol.Head
+	acknowledged bool
 	gapRetry
 }
 
@@ -37,10 +38,11 @@ func (p publicationAttempt) due(path p2p.ProgressPath, local protocol.Head) bool
 	if path != p.path {
 		return true
 	}
-	if !p.next.IsZero() {
-		return !time.Now().Before(p.next)
+	if p.acknowledged {
+		return p.local != local
 	}
-	return p.local != local
+	// Interrupted attempts have no deadline and are immediately retryable.
+	return !time.Now().Before(p.next)
 }
 
 type syncAttempt struct {
@@ -268,14 +270,14 @@ func (s *service) publishHistory(ctx context.Context, g peer.AddrInfo, q *syncSc
 		path := destination.sample
 		p := a.publication
 		if !p.due(path, auth.Head) {
-			if !p.next.IsZero() {
+			if !p.acknowledged {
 				return errRetryPending
 			}
 			destination.ready = true
 			return nil
 		}
 		err := s.syncTarget(ctx, g, path.Head, id)
-		a.publication = publicationAttempt{path: path, local: auth.Head}
+		a.publication = publicationAttempt{path: path, local: auth.Head, acknowledged: err == nil}
 		destination.ready = err == nil
 		if err != nil && !errors.Is(err, consensus.ErrSafetyHalt) && ctx.Err() == nil {
 			if path != p.path {

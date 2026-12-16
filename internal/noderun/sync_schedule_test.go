@@ -972,3 +972,28 @@ func TestSecondaryProgressPreservesPublicationBackoff(t *testing.T) {
 		t.Fatal("lost publication retry", calls.Load())
 	}
 }
+
+func TestCancelledPublicationDoesNotGrantReadiness(t *testing.T) {
+	local, g, _ := publicationFixture(t)
+	info := local.gateways[0]
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var calls atomic.Int32
+	g.host.Handle(p2p.Publish, func(peer.ID, []byte) ([]byte, error) {
+		if calls.Add(1) == 1 {
+			cancel()
+			return nil, errors.New("interrupted before ACK")
+		}
+		return nil, nil
+	})
+	q := newSyncSchedule()
+	if err := local.scheduledSync(ctx, info, true, q); err == nil || ctx.Err() == nil || calls.Load() != 1 || local.checkGatewayLease(q) == nil {
+		t.Fatal("expected cancelled H1 publication without readiness", err)
+	}
+	if err := local.scheduledSync(t.Context(), info, true, q); err != nil || calls.Load() != 3 || local.checkGatewayLease(q) != nil {
+		t.Fatalf("missing H1 and H2 retry after cancellation: calls=%d lease=%v err=%v", calls.Load(), local.checkGatewayLease(q), err)
+	}
+	if err := local.scheduledSync(t.Context(), info, true, q); err != nil || calls.Load() != 3 {
+		t.Fatal("acknowledged publication repeated", err)
+	}
+}
