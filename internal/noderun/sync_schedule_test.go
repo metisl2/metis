@@ -292,7 +292,7 @@ func progressDuringPreparation(t *testing.T, dual bool) {
 			t.Fatal("independent check", e)
 		}
 		for _, check := range q.attempts[info.ID].paths {
-			if check.success != (check.sample.Connection == primary) {
+			if check.ready != (check.sample.Connection == primary) {
 				t.Fatal(check)
 			}
 		}
@@ -687,6 +687,105 @@ func TestHistoryConfirmation(t *testing.T) {
 	for _, err := range []error{p2p.ErrInvalidBundle, p2p.ErrInvalidHeaderPage, p2p.ErrMissingHistory} {
 		if !needsConfirmation(err, local, protocol.Head{H: 5}) {
 			t.Fatal("missed contradictory claim", err)
+		}
+	}
+}
+
+func secondProgressHost(t *testing.T, local, gateway *service, auth consensus.RouteAuthority) *p2p.Host {
+	t.Helper()
+	key := gateway.host.Peerstore().PrivKey(gateway.host.ID())
+	h, err := p2p.New(key, auth, ma.StringCast("/ip4/127.0.0.1/udp/0/quic-v1"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	if err = h.Connect(t.Context(), peer.AddrInfo{ID: local.host.ID(), Addrs: local.host.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	timeout := time.After(3 * time.Second)
+	for len(local.host.ProgressPaths(h.ID())) != 2 {
+		select {
+		case <-local.host.Progress():
+		case <-timeout:
+			t.Fatal("second connection not admitted")
+		}
+	}
+	return h
+}
+
+func TestFailedPublicationWithSecondaryLease(t *testing.T) {
+	t.Chdir("../..")
+	ctx := t.Context()
+	local := archivedServices(t, "consensus")[0]
+	first := local.node.RouteAuthority()
+	if err := local.bootstrap(ctx, unpackHistory(t, "consensus"), 2); err != nil {
+		t.Fatal(err)
+	}
+	g := serviceAtGenesis(t, "spec/genesis", "")
+	info := peer.AddrInfo{ID: g.host.ID(), Addrs: g.host.Addrs()}
+	local.gateways = []peer.AddrInfo{info}
+	local.role = ValidatorRole
+	signer, err := testkeys.Open(t.TempDir(), auctionFixtureKey(t, 1).Private, l1source.ArchivedFacts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = signer.Close() })
+	local.signer = signer
+	auth := local.node.RouteAuthority()
+	route, err := auth.Sign(ctx, signer, protocol.ValidatorRoute(), []byte(local.host.ID()), wallClock{}.Now()-1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	startTestGateways(t, local, route)
+	primary := secondProgressHost(t, local, g, first)
+	var calls atomic.Int32
+	for _, h := range []*p2p.Host{primary, g.host} {
+		h.Handle(p2p.Publish, func(peer.ID, []byte) ([]byte, error) { calls.Add(1); return nil, errors.New("publication refused") })
+	}
+	q := newSyncSchedule()
+	err = local.scheduledSync(ctx, info, true, q)
+	lease := local.leasePath(info.ID, auth)
+	a := q.attempts[info.ID]
+	if err == nil || calls.Load() == 0 || lease == "" || lease == a.target.connection || a.target.remote.H != 1 || q.retry() == nil {
+		t.Fatalf("publication=%v calls=%d lease=%q target=%+v", err, calls.Load(), lease, a.target)
+	}
+	if progress, registration := local.checkOpenProgress(q), local.checkGatewayLease(q); progress == nil || registration == nil {
+		t.Fatal("H0 overlap authorized Open after failed H2 publication")
+	}
+}
+
+func TestSecondaryPathRetry(t *testing.T) {
+	t.Chdir("../..")
+	ctx := t.Context()
+	nodes := archivedServices(t, "consensus", "consensus")
+	local, g := nodes[0], nodes[1]
+	info := peer.AddrInfo{ID: g.host.ID(), Addrs: g.host.Addrs()}
+	local.gateways = []peer.AddrInfo{info}
+	if err := local.host.Connect(ctx, info); err != nil {
+		t.Fatal(err)
+	}
+	q := newSyncSchedule()
+	if err := local.scheduledSync(ctx, info, true, q); err != nil {
+		t.Fatal(err)
+	}
+	claim := g.node.RouteAuthority()
+	claim.Head.BlockID[0] ^= 1
+	backup := secondProgressHost(t, local, g, claim)
+	var calls atomic.Int32
+	for _, h := range []*p2p.Host{backup, g.host} {
+		h.Handle(p2p.SignedReplayManifest, func(peer.ID, []byte) ([]byte, error) { calls.Add(1); return nil, context.DeadlineExceeded })
+	}
+	for attempt := range 2 {
+		before := calls.Load()
+		if err := local.scheduledSync(ctx, info, true, q); err != nil || local.checkOpenProgress(q) != nil || calls.Load() <= before {
+			t.Fatalf("attempt %d primary=%v manifest calls=%d", attempt, err, calls.Load())
+		}
+		if attempt == 0 {
+			retry := q.retry()
+			if retry == nil {
+				t.Fatal("secondary failure left no retry")
+			}
+			<-retry
 		}
 	}
 }

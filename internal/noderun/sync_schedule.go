@@ -135,8 +135,8 @@ var errSyncing = errors.New("gateway progress changed during synchronization")
 var errRetryPending = errors.New("history retry pending")
 
 type pathCheck struct {
-	sample  p2p.ProgressPath
-	success bool
+	sample p2p.ProgressPath
+	ready  bool
 }
 
 func checkedPaths(paths []p2p.ProgressPath, checks []pathCheck, local protocol.Head, allowInstalled bool) (bool, bool) {
@@ -146,7 +146,7 @@ func checkedPaths(paths []p2p.ProgressPath, checks []pathCheck, local protocol.H
 		for _, check := range checks {
 			if path.Connection == check.sample.Connection && (path == check.sample || (allowInstalled && path.Head == local)) {
 				matched = true
-				ready = ready || check.success
+				ready = ready || check.ready
 				break
 			}
 		}
@@ -184,6 +184,7 @@ func (s *service) scheduledSync(ctx context.Context, g peer.AddrInfo, publish bo
 	if errors.Is(err, consensus.ErrSafetyHalt) || errors.Is(err, errSyncing) || ctx.Err() != nil {
 		return err
 	}
+	pending := false
 	checks := make([]pathCheck, 0, len(paths))
 	for _, path := range paths {
 		result := err
@@ -196,9 +197,14 @@ func (s *service) scheduledSync(ctx context.Context, g peer.AddrInfo, publish bo
 		if needsConfirmation(result, target.local, path.Head) {
 			s.host.RequestRefresh(g.ID, path)
 		}
-		checks = append(checks, pathCheck{path, result == nil})
+		// A lower secondary claim only proved overlap. Only the preferred
+		// claim went through publication when the Validator was ahead.
+		pending = pending || result != nil
+		ready := result == nil && (path.Head == s.commonHead() ||
+			(path.Head == best.Head && publish && s.signer != nil && target.local.H > path.Head.H))
+		checks = append(checks, pathCheck{sample: path, ready: ready})
 	}
-	return s.recordPaths(g.ID, q, target, checks, err)
+	return s.recordPaths(g.ID, q, target, checks, pending, err)
 }
 
 // A service timeout says nothing about the reporting connection's Head.
@@ -209,7 +215,7 @@ func needsConfirmation(err error, installed, reported protocol.Head) bool {
 	return errors.Is(err, p2p.ErrInvalidBundle) || errors.Is(err, p2p.ErrInvalidHeaderPage) || errors.Is(err, p2p.ErrMissingHistory) || installed.H == reported.H && installed != reported
 }
 
-func (s *service) recordPaths(id peer.ID, q *syncSchedule, target syncTarget, checks []pathCheck, err error) error {
+func (s *service) recordPaths(id peer.ID, q *syncSchedule, target syncTarget, checks []pathCheck, pending bool, err error) error {
 	installed := s.commonHead()
 	latest := s.host.ProgressPaths(id)
 	if len(latest) == 0 {
@@ -229,7 +235,7 @@ func (s *service) recordPaths(id peer.ID, q *syncSchedule, target syncTarget, ch
 		}
 		target.local = installed
 	}
-	q.record(id, target, err != nil)
+	q.record(id, target, pending)
 	a := q.attempts[id]
 	a.paths = checks
 	q.attempts[id] = a
