@@ -136,6 +136,57 @@ func testWarmRoutes(t *testing.T, ctx context.Context, cores, gateways []*Host, 
 			t.Fatal(err)
 		}
 	})
+	t.Run("E4 frozen update window", func(t *testing.T) {
+		hot := prepare()
+		o := protocol.Open{Instance: auth.Instance, Parent: auth.Head, Height: 1, BidDeadline: routeTime() + 5}
+		round, err := o.AuctionID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		readBid := func(_ string, read consensus.BidRead) error { _, err := read(routeTime); return err }
+		stop := hot.ListenBidUpdates(ctx, o, readBid)
+		defer stop()
+		if err := hot.Bid(ctx, o, nil, readBid); err != nil {
+			t.Fatal(err)
+		}
+		st := v.track(hot.circuit)
+		v.lock.RLock()
+		epoch, count := st.confirmations, len(st.uses)
+		v.lock.RUnlock()
+		if count != 1 {
+			t.Fatal("missing independent update duty", count)
+		}
+		if err := v.Network().ClosePeer(gs[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		v.refreshFailed(st, epoch)
+		v.refreshFailed(st, epoch)
+		if err := s.SendBidUpdate(ctx, gs, v.ID(), routes[1], protocol.SignedBid{Bid: protocol.Bid{AuctionID: round}}); err != nil {
+			t.Fatal(err)
+		}
+		v.lock.RLock()
+		remaining := len(st.uses)
+		v.lock.RUnlock()
+		if remaining != 1 {
+			t.Fatal("extended or lost frozen window")
+		}
+		if err := v.Network().ClosePeer(gs[1].ID); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-st.ctx.Done():
+		case <-time.After(time.Second):
+			t.Fatal("carrier loss left inner circuit live")
+		}
+		if !v.drainConnection(st) {
+			t.Fatal("lost drain state")
+		}
+		for i := range gs {
+			if err := (Reservations{}).Ensure(ctx, v, gs[i], routes[0]); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
 	t.Run("D3", func(t *testing.T) {
 		hot := prepare()
 		inactive := auth

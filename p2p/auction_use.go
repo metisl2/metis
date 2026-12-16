@@ -26,7 +26,12 @@ func (h *Host) bindAuction(ctx context.Context, c network.Conn, m method, round 
 	}
 	h.lock.Lock()
 	st := h.connections[c.ID()]
-	if h.closing || st == nil || !st.admitted || st.replacing || c.IsClosed() {
+	if st != nil && st.drained != nil && (m == l1Witness || m == BidUpdate) && st.supports(round, m) {
+		// The parent already provides the only allowed lifetime.
+		h.lock.Unlock()
+		return func() {}, nil
+	}
+	if h.closing || st == nil || !st.admitted || st.replacing || st.drained != nil || c.IsClosed() {
 		h.lock.Unlock()
 		return nil, network.ErrNoConn
 	}
@@ -40,6 +45,9 @@ func (h *Host) bindAuction(ctx context.Context, c network.Conn, m method, round 
 	release := sync.OnceFunc(func() {
 		h.lock.Lock()
 		delete(st.uses, use)
+		if st.drained != nil && len(st.uses) == 0 {
+			signal(st.drained)
+		}
 		h.lock.Unlock()
 		cancel()
 	})
@@ -72,6 +80,7 @@ func minTime(a, b time.Time) time.Time {
 
 type openDutyKey struct{}
 type openDuty struct {
+	method  method
 	until   time.Time
 	ctx     context.Context
 	conn    network.Conn
@@ -98,7 +107,7 @@ func (h *Host) holdUpdates(conn network.Conn, round common.Hash) func() {
 func inboundDuty(ctx context.Context, c network.Conn, m method, until time.Time) (context.Context, func()) {
 	switch m {
 	case Open, deliveryStream, Recover, l1Witness, BidUpdate:
-		duty := &openDuty{ctx: ctx, conn: c, until: until}
+		duty := &openDuty{method: m, ctx: ctx, conn: c, until: until}
 		return context.WithValue(ctx, openDutyKey{}, duty), func() {
 			if duty.release != nil {
 				duty.release()
@@ -107,4 +116,40 @@ func inboundDuty(ctx context.Context, c network.Conn, m method, until time.Time)
 	default:
 		return ctx, func() {}
 	}
+}
+
+func (h *Host) waitCircuit(ctx context.Context, c network.Conn) error {
+	if err := h.waitReady(ctx, c); err != nil {
+		return err
+	}
+	if !h.acceptingStream(c, Open) {
+		return network.ErrNoConn
+	}
+	return nil
+}
+
+// Reverse work can consume an existing frozen duty, never extend it.
+func (h *Host) allowedReverse(ctx context.Context, round common.Hash) bool {
+	duty, _ := ctx.Value(openDutyKey{}).(*openDuty)
+	if duty == nil {
+		return false
+	}
+	h.lock.RLock()
+	defer h.lock.RUnlock()
+	st := h.connections[duty.conn.ID()]
+	if st == nil {
+		return false
+	}
+	if st.drained == nil {
+		return true
+	}
+	return st.supports(round, duty.method)
+}
+func (st *connectionState) supports(round common.Hash, m method) bool {
+	for use := range st.uses {
+		if use.round == round && (use.method == Open || m == BidUpdate && use.method == BidUpdate) && time.Now().Before(use.until) {
+			return true
+		}
+	}
+	return false
 }

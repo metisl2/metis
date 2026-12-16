@@ -223,7 +223,7 @@ func (d AuctionCircuit) Reveal(ctx context.Context, delivery consensus.DirectDel
 			var release func()
 			release, err = d.Host.bindAuction(ctx, attempt.conn, deliveryStream, delivery.Record.Selection.AuctionID, until)
 			if err == nil {
-				window, err = d.Host.Deliver(ctx, attempt.ctx, attempt.conn, d.Gateways[i].ID, req, delivery.Deadline, delivery.Receive)
+				window, err = d.Host.Deliver(ctx, attempt.ctx, attempt.conn, d.Gateways[i].ID, req, delivery.Record.Selection.AuctionID, delivery.Deadline, delivery.Receive)
 				release()
 			}
 		}

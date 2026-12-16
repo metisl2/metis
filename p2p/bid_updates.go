@@ -29,6 +29,9 @@ func (d *AuctionCircuit) ListenBidUpdates(ctx context.Context, o protocol.Open, 
 	h.updates = &updateWindow{round, reads}
 	h.lock.Unlock()
 	h.handleStream(reads, BidUpdate, nil, func(ctx context.Context, s network.Stream) error {
+		if !h.allowedReverse(ctx, round) {
+			return network.ErrNoConn
+		}
 		id := s.Conn().RemotePeer()
 		err := receive(string(id), func(complete func() uint64) (protocol.SignedBid, error) {
 			stop := context.AfterFunc(ctx, func() { _ = s.SetReadDeadline(time.Now()) })
@@ -104,6 +107,11 @@ func (h *Host) SendBidUpdate(ctx context.Context, gateways []peer.AddrInfo, vali
 		return err
 	}
 	send := func(c network.Conn) error {
+		release, err := h.bindAuction(ctx, c, BidUpdate, bid.Bid.AuctionID, time.Now().Add(requestTimeout))
+		if err != nil {
+			return err
+		}
+		defer release()
 		result, err := h.exchange(ctx, streamTarget{circuit: c}, BidUpdate, raw, nil)
 		if err != nil {
 			return err

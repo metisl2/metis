@@ -578,12 +578,12 @@ func (h *Host) dialCircuit(ctx context.Context, g peer.AddrInfo, p peer.ID, pref
 		return slices.ContainsFunc(info.Addrs, func(addr ma.Multiaddr) bool { return addr.Equal(c.RemoteMultiaddr()) })
 	}
 	if preferred != nil && preferred.RemotePeer() == p && !preferred.IsClosed() && matches(preferred) {
-		return preferred, h.waitReady(ctx, preferred)
+		return preferred, h.waitCircuit(ctx, preferred)
 	}
 	conns := h.Network().ConnsToPeer(p)
 	for _, c := range conns {
 		if !c.IsClosed() && matches(c) {
-			return c, h.waitReady(ctx, c)
+			return c, h.waitCircuit(ctx, c)
 		}
 	}
 	// Reject replacement before closing any connection or clearing addresses.
@@ -611,7 +611,7 @@ func (h *Host) dialCircuit(ctx context.Context, g peer.AddrInfo, p peer.ID, pref
 	}
 	for _, c := range h.Network().ConnsToPeer(p) {
 		if matches(c) {
-			return c, h.waitReady(ctx, c)
+			return c, h.waitCircuit(ctx, c)
 		}
 	}
 	return nil, network.ErrNoConn
@@ -717,6 +717,9 @@ func (h *Host) serve(ctx context.Context, s network.Stream, m method, fn func(co
 func routeTime() uint64 { return uint64(time.Now().Unix()) } // #nosec G115 -- development routing uses current Unix seconds
 
 func (h *Host) allowsStream(s network.Stream, m method, allowPeer func(peer.ID) bool) bool {
+	if !h.acceptingStream(s.Conn(), m) {
+		return false
+	}
 	if allowPeer != nil && !allowPeer(s.Conn().RemotePeer()) {
 		return false
 	}

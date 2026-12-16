@@ -9,6 +9,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	ma "github.com/multiformats/go-multiaddr"
@@ -120,7 +121,7 @@ func answerProbe(s io.Writer, r *bufio.Reader, candidates <-chan []byte) (bool, 
 	return false, nil
 }
 
-func (h *Host) Deliver(ctx, setup context.Context, conn network.Conn, via peer.ID, req []byte, deadlineSecond uint64, receive func(func() ([]byte, error)) error) (window *protocol.CircuitWindow, retErr error) {
+func (h *Host) Deliver(ctx, setup context.Context, conn network.Conn, via peer.ID, req []byte, round common.Hash, deadlineSecond uint64, receive func(func() ([]byte, error)) error) (window *protocol.CircuitWindow, retErr error) {
 	ctx, finish := h.request(ctx, deliveryStream, "outbound")
 	defer func() { finish(telemetry.Result(retErr)) }()
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
@@ -159,6 +160,11 @@ func (h *Host) Deliver(ctx, setup context.Context, conn network.Conn, via peer.I
 	// Once READY is obtained, keep the continuous service window through
 	// its closing handshake even when setup shared a budget with a standby.
 	deadline, _ = ctx.Deadline()
+	// READY establishes the service window only if setup has not frozen.
+	// If already draining, the original setup reference remains the cap.
+	if release, bindErr := h.bindAuction(ctx, conn, deliveryStream, round, deadline); bindErr == nil {
+		defer release()
+	}
 	if err = stream.SetDeadline(deadline); err != nil {
 		return &evidence, err
 	}

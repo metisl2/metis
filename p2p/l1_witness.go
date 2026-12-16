@@ -3,6 +3,7 @@ package p2p
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/libp2p/go-libp2p/core/network"
@@ -19,7 +20,7 @@ type l1WitnessRequest struct {
 // ServeL1Witness exposes witnesses only to authorized Sequencers on a Core
 // circuit. The caller supplies the proof for the currently offered auction.
 func (h *Host) ServeL1Witness(ctx context.Context, witness func(common.Hash) ([]byte, error)) {
-	h.handle(ctx, l1Witness, func(_ context.Context, id peer.ID, raw []byte) ([]byte, error) {
+	h.handle(ctx, l1Witness, func(ctx context.Context, id peer.ID, raw []byte) ([]byte, error) {
 		var req l1WitnessRequest
 		if err := Decode(raw, &req); err != nil {
 			return nil, err
@@ -33,6 +34,9 @@ func (h *Host) ServeL1Witness(ctx context.Context, witness func(common.Hash) ([]
 		if err != nil {
 			return nil, err
 		}
+		if !h.allowedReverse(ctx, req.Auction) {
+			return nil, network.ErrNoConn
+		}
 		return witness(req.Auction)
 	})
 }
@@ -43,11 +47,19 @@ func (h *Host) FetchL1Witness(ctx context.Context, gateways []peer.AddrInfo, val
 	if err != nil {
 		return nil, err
 	}
+	fetch := func(c network.Conn) ([]byte, error) {
+		release, err := h.bindAuction(ctx, c, l1Witness, id, time.Now().Add(requestTimeout))
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		return h.exchange(ctx, streamTarget{circuit: c}, l1Witness, req, nil)
+	}
 	last := errors.New("no available L1 witness circuit")
 	// The Open already arrived over an authenticated circuit. Reuse it before
 	// resolving another relay so the active Bid stream is not disturbed.
 	if c := h.validatorCircuit(ctx, validator); c != nil {
-		raw, err := h.exchange(ctx, streamTarget{circuit: c}, l1Witness, req, nil)
+		raw, err := fetch(c)
 		if err == nil {
 			return raw, nil
 		}
@@ -72,7 +84,7 @@ func (h *Host) FetchL1Witness(ctx context.Context, gateways []peer.AddrInfo, val
 		}
 		if err == nil {
 			var raw []byte
-			raw, err = h.exchange(ctx, streamTarget{circuit: c}, l1Witness, req, nil)
+			raw, err = fetch(c)
 			if err == nil {
 				return raw, nil
 			}

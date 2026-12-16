@@ -38,6 +38,9 @@ var errIdentity = errors.New("network identity mismatch")
 // Host.lock protects the installed snapshot, admission and remote observations.
 // A relay circuit has its own state even when another path reaches the same peer.
 type connectionState struct {
+	failures                   int
+	confirmations              uint64
+	drained                    chan struct{}
 	uses                       map[*auctionUse]struct{}
 	replacing                  bool
 	ctx                        context.Context
@@ -168,7 +171,7 @@ func (h *Host) cachedProgress(conns []network.Conn) (head protocol.Head, path st
 		}
 		// A dropped announcement on one circuit must not hide progress
 		// on another. Keep the first path on ties to avoid rescheduling.
-		if !st.stale && (path == "" || st.remote.H > head.H) {
+		if st.drained == nil && !st.stale && (path == "" || st.remote.H > head.H) {
 			head, path = st.remote, c.ID()
 		}
 	}
@@ -179,7 +182,7 @@ func (h *Host) cachedProgress(conns []network.Conn) (head protocol.Head, path st
 func (h *Host) RequestRefresh(id peer.ID) {
 	for _, c := range h.Network().ConnsToPeer(id) {
 		h.lock.RLock()
-		if st := h.connections[c.ID()]; st != nil && st.admitted && (!st.refreshing || st.refreshRevision != st.headRevision) {
+		if st := h.connections[c.ID()]; st != nil && st.admitted && st.drained == nil && (!st.refreshing || st.refreshRevision != st.headRevision) {
 			signal(st.refresh)
 		}
 		h.lock.RUnlock()
@@ -210,7 +213,7 @@ func (h *Host) runConnection(c network.Conn, st *connectionState) {
 	timer := time.NewTimer(statusRefreshInterval)
 	defer timer.Stop()
 	var last time.Time
-	var failures int
+
 	urgent := false
 	for {
 		select {
@@ -222,6 +225,7 @@ func (h *Host) runConnection(c network.Conn, st *connectionState) {
 		}
 		h.lock.RLock()
 		due := st.confirmed.Add(statusRefreshInterval)
+		failures := st.failures
 		h.lock.RUnlock()
 		if urgent || failures > 0 {
 			due = last.Add(statusRefreshMinInterval)
@@ -232,25 +236,70 @@ func (h *Host) runConnection(c network.Conn, st *connectionState) {
 		}
 		urgent = false
 		last = time.Now()
+		h.lock.RLock()
+		confirmation := st.confirmations
+		h.lock.RUnlock()
 		ctx, cancel := context.WithTimeout(st.ctx, statusRefreshTimeout)
-		err := h.exchangeStatus(ctx, c, st)
+		err = h.exchangeStatus(ctx, c, st)
 		cancel()
-		if err != nil {
-			failures++
-			if errors.Is(err, errIdentity) || failures >= 2 {
+		if errors.Is(err, errIdentity) {
+			_ = c.Close()
+			return
+		}
+		if err != nil && h.refreshFailed(st, confirmation) {
+			if h.drainConnection(st) {
 				_ = c.Close()
 				return
 			}
-			h.lock.Lock()
-			st.stale = true
-			h.lock.Unlock()
-			signal(h.progress)
 			timer.Reset(time.Until(last.Add(statusRefreshMinInterval)))
-		} else {
-			failures = 0
-			timer.Reset(statusRefreshInterval)
+			continue
+		}
+		timer.Reset(statusRefreshInterval)
+	}
+}
+
+// A reverse Status accepted while our stream was pending supersedes its
+// failure. Progress alone never authenticates another Status exchange.
+func (h *Host) refreshFailed(st *connectionState, confirmed uint64) bool {
+	h.lock.Lock()
+	defer h.lock.Unlock()
+	if st.confirmations != confirmed || st.ctx.Err() != nil {
+		return false
+	}
+	st.stale = true
+	st.failures++
+	if st.failures == 2 {
+		st.drained = make(chan struct{}, 1)
+		if len(st.uses) == 0 {
+			signal(st.drained)
 		}
 	}
+	signal(h.progress)
+	return true
+}
+
+func (h *Host) drainConnection(st *connectionState) bool {
+	h.lock.RLock()
+	drained := st.drained
+	h.lock.RUnlock()
+	if drained == nil {
+		return false
+	}
+	select {
+	case <-st.ctx.Done():
+	case <-drained:
+	}
+	return true
+}
+
+func (h *Host) acceptingStream(c network.Conn, m method) bool {
+	if m == status {
+		return true
+	}
+	h.lock.RLock()
+	defer h.lock.RUnlock()
+	st := h.connections[c.ID()]
+	return st != nil && (st.drained == nil || m == l1Witness || m == BidUpdate)
 }
 
 type observationKind uint8
@@ -265,7 +314,7 @@ func (h *Host) observe(st *connectionState, head protocol.Head, kind observation
 	fromStatus := kind != announcement
 	h.lock.Lock()
 	defer h.lock.Unlock()
-	if st.ctx.Err() != nil {
+	if st.ctx.Err() != nil || st.drained != nil {
 		return
 	}
 	if fromStatus && generation != st.generation && head.H <= st.remote.H && head != st.remote {
@@ -279,6 +328,10 @@ func (h *Host) observe(st *connectionState, head protocol.Head, kind observation
 	}
 	if !fromStatus && head.H == st.remote.H && head != st.remote {
 		signal(st.refresh)
+	}
+	if fromStatus {
+		st.confirmations++
+		st.failures = 0
 	}
 	changed := !st.admitted || st.stale || head != st.remote
 	if !st.admitted || fromStatus || head.H > st.remote.H {
@@ -447,6 +500,9 @@ func (h *Host) sendUpdates(c network.Conn, st *connectionState) {
 			default:
 			}
 		}
+		if !h.acceptingStream(c, headUpdate) {
+			return
+		}
 		next = time.Now().Add(headUpdateMinInterval)
 		h.sendUpdate(st.ctx, c)
 	}
@@ -539,6 +595,12 @@ func (h *Host) openStream(ctx context.Context, to streamTarget, m method) (netwo
 	if err = h.waitReady(ctx, s.Conn()); err != nil {
 		_ = s.Reset()
 		return nil, fmt.Errorf("status handshake: %w", err)
+	}
+	// A pinned Open or Selection already acquired its use before setup.
+	bound := to.circuit != nil && (m == Open || m == deliveryStream)
+	if !bound && !h.acceptingStream(s.Conn(), m) {
+		_ = s.Reset()
+		return nil, network.ErrNoConn
 	}
 	stream, err := h.negotiate(ctx, s, m)
 	if err != nil {
