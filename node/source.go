@@ -314,6 +314,11 @@ func (n *Node) prepareOpen(ctx context.Context, clock consensus.Clock, s *rolesi
 				"candidate_age_seconds", now.Sub(seen).Seconds(), "candidate_maturity_seconds", n.l1AnchorMaturity.Seconds())
 		}
 	}
+	if n.BeforeOpen != nil {
+		if err := n.BeforeOpen(); err != nil {
+			return protocol.Open{}, err
+		}
+	}
 	o, err := n.open(clock.Now(), attempt)
 	o.PublicationPlan = root
 	return o, err

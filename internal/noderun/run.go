@@ -309,7 +309,7 @@ func (s *service) operate(ctx context.Context, gateway bool) error {
 		s.roleRoute.Store(&route)
 		available := s.maintainGateways(ctx, renew, r, q)
 		if available && s.role == ValidatorRole {
-			_ = s.produce(ctx, r)
+			_ = s.produce(ctx, r, q)
 		}
 		select {
 		case <-ctx.Done():
@@ -331,6 +331,7 @@ func (s *service) reconcileRetired(ctx context.Context, q syncSchedule) {
 
 func (s *service) maintainGateways(ctx context.Context, renew p2p.Reservations, r protocol.SignedRoute, q syncSchedule) bool {
 	usable := 0
+	changed := false
 	for _, g := range s.gateways {
 		err := renew.Ensure(ctx, s.host, g, r)
 		if err == nil {
@@ -339,8 +340,14 @@ func (s *service) maintainGateways(ctx context.Context, renew p2p.Reservations, 
 		} else if ctx.Err() == nil && s.host.Network().Connectedness(g.ID) == network.Connected {
 			// History remains available while the local signing role is catching up.
 			_ = s.scheduledSync(ctx, g, false, q)
+		} else {
+			delete(q, g.ID)
 		}
 		if err != nil {
+			if errors.Is(err, errSyncing) {
+				changed = true
+				continue
+			}
 			if !errors.Is(err, errRetryPending) {
 				delete(renew, g.ID)
 			}
@@ -355,9 +362,11 @@ func (s *service) maintainGateways(ctx context.Context, renew p2p.Reservations, 
 		}
 		s.metrics.Usable.WithLabelValues().Set(float64(usable))
 	}
-	return usable > 0
+	// Registered routes may still be needed for an existing duty. The
+	// fresh Open gate below independently requires a reconciled source.
+	return usable > 0 || changed
 }
-func (s *service) produce(ctx context.Context, r protocol.SignedRoute) (retErr error) {
+func (s *service) produce(ctx context.Context, r protocol.SignedRoute, q syncSchedule) (retErr error) {
 	ctx, end := telemetry.Start(ctx, "node", "produce")
 	defer func() { end(telemetry.Result(retErr)) }()
 	// Gateway synchronization can install a new parent and change the roster.
@@ -379,6 +388,8 @@ func (s *service) produce(ctx context.Context, r protocol.SignedRoute) (retErr e
 	if s.node.Head() != auth.Head {
 		return errors.New("auction parent changed during route discovery")
 	}
+	s.node.BeforeOpen = func() error { return s.checkOpenProgress(q) }
+	defer func() { s.node.BeforeOpen = nil }()
 	defer s.l1Offer.Store(nil)
 	s.node.OnPublicAuction = func(a protocol.PublicAuction) { s.offerAuction(a, r) }
 	height := s.node.Head().H + 1
@@ -387,7 +398,7 @@ func (s *service) produce(ctx context.Context, r protocol.SignedRoute) (retErr e
 		if errors.Is(retErr, consensus.ErrSafetyHalt) {
 			s.host.Update(s.node.RouteAuthority())
 		}
-		if retErr != nil && ctx.Err() == nil {
+		if retErr != nil && !errors.Is(retErr, errSyncing) && ctx.Err() == nil {
 			result := telemetry.Result(retErr)
 			if errors.Is(retErr, rolesigner.ErrAttemptClosed) {
 				result = "closed_without_selection"

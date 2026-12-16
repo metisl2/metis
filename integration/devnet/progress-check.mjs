@@ -7,6 +7,26 @@ import { nodes, prepareFixture, start, stop, waitFor } from "../../tools/devnet/
 
 const root = mkdtempSync(join(tmpdir(), "metis-progress-"));
 const order = [...nodes.filter((name) => name !== "validator"), "validator"];
+async function statusCounts() {
+  return Promise.all(
+    nodes.map(async (name) => {
+      const { AdminPort } = JSON.parse(readFileSync(join(root, name, "network.json")));
+      const response = await fetch("http://127.0.0.1:" + AdminPort + "/metrics");
+      assert.ok(response.ok, name);
+      const metrics = await response.text();
+      assert.match(metrics, /^metis_node_info/m);
+      return metrics
+        .split("\n")
+        .filter(
+          (line) =>
+            line.startsWith("metis_p2p_request_duration_seconds_count{") &&
+            line.includes('direction="outbound"') &&
+            line.includes('operation="status"'),
+        )
+        .reduce((sum, line) => sum + Number(line.split(" ").at(-1)), 0);
+    }),
+  );
+}
 try {
   prepareFixture(root, process.argv[2] ?? "27820");
   for (const name of order) await start(root, name);
@@ -19,12 +39,31 @@ try {
           ? [{ at: Date.parse(match[1]), h: Number(match[2]) }]
           : [];
       });
-  for (let height = 3; height <= 23; height++) {
+  await waitFor(
+    () => nodes.every((name) => installs(name).some(({ h }) => h >= 3)),
+    "all members through H3",
+  );
+  const initial = await statusCounts();
+  assert.ok(
+    initial.some((n) => n > 0),
+    "missing outbound Status telemetry",
+  );
+  const startedAt = performance.now();
+  for (let height = 4; height <= 23; height++) {
     await waitFor(() => installs("validator").some(({ h }) => h >= height), "validator H" + height);
   }
   for (const name of nodes) {
     await waitFor(() => installs(name).some(({ h }) => h >= 23), name + " H23");
   }
+  const final = await statusCounts();
+  const elapsedMs = Math.round(performance.now() - startedAt);
+  const statusRequests = Object.fromEntries(nodes.map((name, i) => [name, final[i] - initial[i]]));
+  assert.ok(elapsedMs > 30000);
+  assert.equal(
+    Object.values(statusRequests).reduce((total, n) => total + n, 0),
+    0,
+    "unexpected Status traffic during uninterrupted production: " + JSON.stringify(statusRequests),
+  );
   const samples = installs("validator").slice(0, 21);
   const intervals = samples.slice(1).map(({ at, h }, i) => {
     assert.equal(h, samples[i].h + 1);
@@ -43,6 +82,9 @@ try {
     ).length;
   console.log(
     JSON.stringify({
+      initial,
+      elapsedMs,
+      statusRequests,
       intervalsMs: intervals,
       p50: percentile(0.5),
       p95: percentile(0.95),

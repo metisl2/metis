@@ -852,6 +852,7 @@ func TestOpenRecoveryRetriesMissingParent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	f.n.BeforeOpen = func() error { t.Fatal("recovery consulted fresh Open readiness"); return nil }
 	chain := a.Chain
 	a.Chain = &limitedParentReads{ChainContext: chain}
 	a.Publish = func(*protocol.AuctionRecord) { t.Fatal("published without the execution parent") }

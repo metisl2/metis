@@ -8,11 +8,15 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
+	libprotocol "github.com/libp2p/go-libp2p/core/protocol"
+	multistream "github.com/multiformats/go-multistream"
 
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
 )
+
+var ErrNoHeaderService = errors.New("peer does not serve header ranges")
 
 // HeaderExchange synchronizes signed headers with a locally coordinated history.
 type HeaderExchange struct {
@@ -41,6 +45,10 @@ func (s HeaderExchange) SyncPage(ctx context.Context, id peer.ID) error {
 		}
 	}
 	end(telemetry.Result(err))
+	if errors.Is(err, multistream.ErrNotSupported[libprotocol.ID]{}) {
+		_ = s.Host.Peerstore().RemoveProtocols(id, HeadersByRange.ID())
+		return ErrNoHeaderService
+	}
 	if err != nil {
 		return err
 	}

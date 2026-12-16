@@ -104,7 +104,7 @@ func TestNodeOperationTraces(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = local.signer.Close() }()
-	if err = local.produce(ctx, protocol.SignedRoute{}); err == nil {
+	if err = local.produce(ctx, protocol.SignedRoute{}, make(syncSchedule)); err == nil {
 		t.Fatal("production without source confirmation")
 	}
 	if err = local.synchronize(ctx, info, false); err != nil {

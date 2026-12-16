@@ -467,6 +467,8 @@ func TestPublicInventorySources(t *testing.T) {
 	}
 	defer func() { _ = mesh.Routing.Close() }()
 	local.mesh = mesh
+	seq.host.Handle(p2p.TransactionInventory, func(peer.ID, []byte) ([]byte, error) { return nil, nil })
+	seed.host.Handle(p2p.HeadersByRange, seed.headerExchange().ServeRange)
 	remote := peer.AddrInfo{ID: seq.host.ID(), Addrs: seq.host.Addrs()}
 	if err := local.host.Connect(ctx, remote); err != nil {
 		t.Fatal(err)
@@ -491,6 +493,67 @@ func TestPublicInventorySources(t *testing.T) {
 	sources = local.publicSources(ctx, seeds, "", time.Time{})
 	if !slices.Contains(sources, seq.host.ID()) {
 		t.Fatal("connected transaction source absent from inventory recovery")
+	}
+	awaitRemoteHead(t, local.host, seed.host.ID(), seed.commonHead())
+	awaitRemoteHead(t, local.host, remote.ID, seq.commonHead())
+	metrics, err := telemetry.New(ctx, telemetry.Config{}, "gateway", io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer metrics.Close()
+	local.host.SetTelemetry(metrics)
+	q := make(syncSchedule)
+	history := local.historySources(sources)
+	if slices.Contains(history, remote.ID) || !slices.Contains(history, seed.host.ID()) {
+		t.Fatalf("history peers %v", history)
+	}
+	if r := local.syncSources(ctx, history, q); r.State != waitingHeader || r.Source != seed.host.ID() || q.retry() != nil {
+		t.Fatalf("transaction-only peer affected history: %+v", r)
+	}
+	// A configured peer with incomplete Identify is still eligible for a
+	// first request. Explicit refusal suppresses retry on that connection.
+	if err := local.host.Peerstore().RemoveProtocols(remote.ID, p2p.TransactionInventory.ID()); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(local.historySources(sources), remote.ID) {
+		t.Fatal("lost unclassified source")
+	}
+	for range 2 {
+		if r := local.syncSources(ctx, sources, q); r.State != waitingHeader || !q[remote.ID].noHeaders || q.retry() != nil {
+			t.Fatalf("unsupported source %+v", r)
+		}
+	}
+	// One range per distinct peer, no refresh on unsupported negotiation.
+	families, err := metrics.Registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ranges uint64
+	for _, f := range families {
+		if f.GetName() != "metis_p2p_request_duration_seconds" {
+			continue
+		}
+		for _, sample := range f.Metric {
+			if sample.Label[0].GetValue() != "outbound" {
+				continue
+			}
+			switch sample.Label[1].GetValue() {
+			case "history/headers-by-range":
+				ranges += sample.GetHistogram().GetSampleCount()
+			case "status":
+				t.Fatal("unsupported source triggered Status")
+			}
+		}
+	}
+	if ranges != 2 {
+		t.Fatalf("range calls %d", ranges)
+	}
+	seq.host.Handle(p2p.HeadersByRange, seq.headerExchange().ServeRange)
+	if err := local.host.Peerstore().AddProtocols(remote.ID, p2p.HeadersByRange.ID()); err != nil {
+		t.Fatal(err)
+	}
+	if r := local.syncSources(ctx, []peer.ID{remote.ID}, q); r.State != waitingHeader || q[remote.ID].noHeaders {
+		t.Fatalf("new capability ignored %+v", r)
 	}
 }
 

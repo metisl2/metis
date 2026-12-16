@@ -38,13 +38,14 @@ var errIdentity = errors.New("network identity mismatch")
 // Host.lock protects the installed snapshot, admission and remote observations.
 // A relay circuit has its own state even when another path reaches the same peer.
 type connectionState struct {
-	ctx                        context.Context
-	cancel                     context.CancelFunc
-	ready, send, refresh       chan struct{}
-	admitted, accepting, stale bool
-	remote                     protocol.Head
-	generation                 uint64
-	confirmed                  time.Time
+	ctx                           context.Context
+	cancel                        context.CancelFunc
+	ready, send, refresh          chan struct{}
+	admitted, accepting, stale    bool
+	remote                        protocol.Head
+	generation, refreshGeneration uint64
+	refreshing                    bool
+	confirmed                     time.Time
 }
 
 func signal(ch chan struct{}) {
@@ -130,26 +131,7 @@ func (h *Host) RemoteProgress(ctx context.Context, id peer.ID) (protocol.Head, s
 		if err := ctx.Err(); err != nil {
 			return protocol.Head{}, "", err
 		}
-		pending := -1
-		var head protocol.Head
-		var path string
-		h.lock.RLock()
-		for i, c := range conns {
-			if c.IsClosed() {
-				continue
-			}
-			st := h.connections[c.ID()]
-			if st == nil || !st.admitted {
-				pending = i
-				continue
-			}
-			// A dropped announcement on one circuit must not hide progress
-			// on another. Keep the first path on ties to avoid rescheduling.
-			if !st.stale && (path == "" || st.remote.H > head.H) {
-				head, path = st.remote, c.ID()
-			}
-		}
-		h.lock.RUnlock()
+		head, path, pending := h.cachedProgress(conns)
 		if path != "" {
 			return head, path, nil
 		}
@@ -162,10 +144,38 @@ func (h *Host) RemoteProgress(ctx context.Context, id peer.ID) (protocol.Head, s
 	}
 }
 
+// CachedProgress never waits for admission, including inside a signing window.
+func (h *Host) CachedProgress(id peer.ID) (protocol.Head, string) {
+	head, path, _ := h.cachedProgress(h.Network().ConnsToPeer(id))
+	return head, path
+}
+
+func (h *Host) cachedProgress(conns []network.Conn) (head protocol.Head, path string, pending int) {
+	pending = -1
+	h.lock.RLock()
+	for i, c := range conns {
+		if c.IsClosed() {
+			continue
+		}
+		st := h.connections[c.ID()]
+		if st == nil || !st.admitted {
+			pending = i
+			continue
+		}
+		// A dropped announcement on one circuit must not hide progress
+		// on another. Keep the first path on ties to avoid rescheduling.
+		if !st.stale && (path == "" || st.remote.H > head.H) {
+			head, path = st.remote, c.ID()
+		}
+	}
+	h.lock.RUnlock()
+	return head, path, pending
+}
+
 func (h *Host) RequestRefresh(id peer.ID) {
 	for _, c := range h.Network().ConnsToPeer(id) {
 		h.lock.RLock()
-		if st := h.connections[c.ID()]; st != nil && st.admitted {
+		if st := h.connections[c.ID()]; st != nil && st.admitted && (!st.refreshing || st.refreshGeneration != st.generation) {
 			signal(st.refresh)
 		}
 		h.lock.RUnlock()
@@ -344,9 +354,22 @@ func (h *Host) acceptStatus(_ context.Context, s network.Stream) (err error) {
 func (h *Host) exchangeStatus(ctx context.Context, c network.Conn, st *connectionState) (retErr error) {
 	ctx, finish := h.request(ctx, status, "outbound")
 	defer func() { finish(telemetry.Result(retErr)) }()
-	h.lock.RLock()
+	h.lock.Lock()
 	gen := st.generation
-	h.lock.RUnlock()
+	if st.admitted {
+		// A timer and a business request can become ready together.
+		select {
+		case <-st.refresh:
+		default:
+		}
+		st.refreshing, st.refreshGeneration = true, gen
+		defer func() {
+			h.lock.Lock()
+			st.refreshing = false
+			h.lock.Unlock()
+		}()
+	}
+	h.lock.Unlock()
 	rawStream, err := c.NewStream(ctx)
 	if err != nil {
 		return err

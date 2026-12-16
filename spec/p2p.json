@@ -23,6 +23,12 @@
       "delivery": "latest installed snapshot on every Ready connection, one way"
     }
   },
+  "localScheduling": {
+    "refreshCoalescing": "one in-flight exchange per connection and observation generation",
+    "openCatchUpShare": {"numerator": 2, "denominator": 3, "of": "remaining Bid window"},
+    "gatewayAttempt": "remaining catch-up time divided by remaining configured sources",
+    "historyProtocol": "/metis/history/headers-by-range/1.0.0"
+  },
   "localDefaultsMillis": {
     "statusHandshakeTimeout": 2000,
     "headUpdateMinInterval": 100,

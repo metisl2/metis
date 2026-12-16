@@ -310,19 +310,48 @@ func (s *service) historyPublication(ctx context.Context, height uint64) (p2p.Re
 	return p2p.ReplayPublication{Route: route, Replay: replay}, err
 }
 
+// Prefer peers already advertising the parent. A missing announcement
+// must not exclude a configured Gateway from emergency catch-up.
+func (s *service) openSources(height uint64) []peer.AddrInfo {
+	var ready, other []peer.AddrInfo
+	for _, g := range s.gateways {
+		if head, path := s.host.CachedProgress(g.ID); path != "" && head.H >= height {
+			ready = append(ready, g)
+		} else {
+			other = append(other, g)
+		}
+	}
+	return append(ready, other...)
+}
+
+func (s *service) catchUpOpen(ctx context.Context, parent protocol.Head) error {
+	end, _ := ctx.Deadline()
+	// Keep the last third for Open verification, building and returning the Bid.
+	cutoff := end.Add(-time.Until(end) / 3)
+	sources := s.openSources(parent.H)
+	for i, g := range sources {
+		left := time.Until(cutoff)
+		if left <= 0 || ctx.Err() != nil {
+			break
+		}
+		attempt, cancel := context.WithTimeout(ctx, left/time.Duration(len(sources)-i))
+		err := s.syncTarget(attempt, g, parent, false)
+		cancel()
+		if errors.Is(err, consensus.ErrSafetyHalt) {
+			return err
+		}
+		if s.commonHead().H >= parent.H {
+			return nil
+		}
+	}
+	return p2p.ErrMissingHistory
+}
+
 func (s *service) receiveOpen(ctx context.Context, id peer.ID, route protocol.SignedRoute, o *protocol.SignedOpen) (protocol.SignedBid, error) {
 	ctx, cancel := context.WithDeadline(ctx, (wallClock{}).EndOfSecond(o.Open.BidDeadline))
 	defer cancel()
-	for _, g := range s.gateways {
-		s.mu.Lock()
-		height := s.node.Head().H
-		s.mu.Unlock()
-		if height >= o.Open.Parent.H {
-			break
-		}
-		// Only fetch public history from a configured gateway. Its latest height
-		// can still be behind the Open, so try the other gateway in that case.
-		if err := s.syncTarget(ctx, g, o.Open.Parent, false); errors.Is(err, consensus.ErrSafetyHalt) {
+	if s.commonHead().H < o.Open.Parent.H {
+		if err := s.catchUpOpen(ctx, o.Open.Parent); err != nil {
 			return protocol.SignedBid{}, err
 		}
 	}

@@ -182,7 +182,11 @@ Initialize each connection from [Status](transport.md#42-status-and-capability-n
 
 Reconcile the installed overlap before publishing missing records or fetching the suffix. An inconsistent BlockID can trigger an evidence lookup. A claimed Head cannot cause SafetyHalt. Verify signatures, parent continuity, the replay result and the complete advertised Head at the matching height. A proof that advances past the sample still checks the overlap. Preserve the original SignedHeader receipt time and PBTS rules.
 
+Separate transaction inventory peers from history sources. Prefer configured Archives and keep configured candidates eligible while protocol discovery is incomplete. A connected peer advertising transaction inventory alone cannot supply header ranges. A peer advertising header ranges can participate without offering inventory. An explicit rejection of the header protocol suppresses retries on that connection until capability discovery changes. Do not request Status or report blocked history for that rejection. Preserve retry and failure reporting for supported services with missing or invalid data.
+
 Coalesce identical targets. Try other allowed sources on failure and retain incomplete work if no update follows. Retry after 250 ms, 500 ms, 1 s, 2 s and then 4 s until progress or a changed target. Installation wakes the next page and Validator catch-up publication. Refresh suspicious declarations with the rate limits in §4.2. Gateway reservation, registration and successful history reconciliation remain distinct production prerequisites.
+
+After reconciliation, compare the actual installed Head and the latest cached sample on the admitted connection. Revisit a changed target through verified history. Recheck after Circuit preparation and L1 source confirmation, before constructing a fresh Open. Require a reconciled registered Gateway for the installed parent. A failed source in backoff does not veto another healthy source. This check never changes an existing signing intent or prevents recovery of a saved Open or result.
 
 ### 8.6 There is no network Fork Choice
 

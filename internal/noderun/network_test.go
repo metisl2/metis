@@ -25,6 +25,7 @@ import (
 	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
+	"github.com/metisl2/metis/txpool"
 )
 
 // The two archives contain different signed results for H1 on the same Genesis.
@@ -139,6 +140,10 @@ func TestOpenCatchesUpThroughSecondGateway(t *testing.T) {
 			t.Fatal(err)
 		}
 		local.gateways = append(local.gateways, info)
+	}
+	awaitRemoteHead(t, local.host, second.host.ID(), second.commonHead())
+	if sources := local.openSources(2); sources[0].ID != second.host.ID() || sources[1].ID != first.host.ID() {
+		t.Fatal("did not prefer advertised parent")
 	}
 	open := protocol.SignedOpen{Open: protocol.Open{Parent: second.node.Head(), BidDeadline: (wallClock{}).Now() + consensus.BidWindowSeconds}}
 	if _, err := local.receiveOpen(t.Context(), first.host.ID(), protocol.SignedRoute{}, &open); err == nil {
@@ -340,4 +345,71 @@ func awaitRemoteHead(t *testing.T, h *p2p.Host, id peer.ID, want protocol.Head) 
 
 func (s *service) synchronize(ctx context.Context, g peer.AddrInfo, validator bool) error {
 	return s.scheduledSync(ctx, g, validator, make(syncSchedule))
+}
+
+func TestOpenSlowGatewayBudget(t *testing.T) {
+	t.Chdir("../..")
+	ctx := t.Context()
+	nodes := archivedServices(t, "consensus", "consensus")
+	first, second := nodes[0], nodes[1]
+	local := serviceAtGenesis(t, "spec/genesis", "")
+	release, started := make(chan struct{}), make(chan struct{}, 1)
+	defer close(release)
+	first.host.Handle(p2p.SignedReplayManifest, func(peer.ID, []byte) ([]byte, error) {
+		started <- struct{}{}
+		<-release
+		return nil, errors.New("unavailable")
+	})
+	for _, g := range nodes {
+		info := peer.AddrInfo{ID: g.host.ID(), Addrs: g.host.Addrs()}
+		if err := local.host.Connect(ctx, info); err != nil {
+			t.Fatal(err)
+		}
+		awaitRemoteHead(t, local.host, info.ID, g.commonHead())
+		local.gateways = append(local.gateways, info)
+	}
+	anchor, root := second.node.PublishedL1Anchor()
+	facts := l1source.ArchivedFacts{anchor.Finality: anchor}
+	v, err := testkeys.Open(t.TempDir(), auctionFixtureKey(t, 1).Private, facts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = v.Close() }()
+	local.signer, err = testkeys.Open(t.TempDir(), auctionFixtureKey(t, 2).Private, facts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = local.signer.Close() }()
+	local.pool, err = txpool.New(local.node.InstalledView, &local.index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = local.pool.Close() }()
+	local.prices = consensus.PoolBidPrices{Mode: "fixed", Fixed: consensus.FixedBidPrices{EmptyGwei: 10, FundedGwei: 10}}
+	auth := second.node.RouteAuthority()
+	state, err := second.node.History().NativeAtHead(auth.Head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := wallClock{}.Now()
+	route, err := auth.Sign(ctx, v, protocol.ValidatorRoute(), []byte(second.host.ID()), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := consensus.Open(auth.Head, auth.Validator, second.image, second.node.CurrentHeader(), root, now, protocol.FirstAttempt, state.Execution.MaxCandidateBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := second.node.PublicPlan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := v.SignOpen(ctx, &o, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bid, err := local.receiveOpen(ctx, second.host.ID(), route, &protocol.SignedOpen{Open: o, Signature: sig})
+	if err != nil || len(started) != 1 || local.commonHead() != auth.Head || bid.Bid.Amount != 10 || (wallClock{}).Now() > o.BidDeadline {
+		t.Fatalf("first=%d head=%d bid=%d err=%v", len(started), local.commonHead().H, bid.Bid.Amount, err)
+	}
 }

@@ -25,9 +25,10 @@ type syncTarget struct {
 	observed      uint64
 }
 type syncAttempt struct {
-	target syncTarget
-	next   time.Time
-	delay  time.Duration
+	noHeaders bool
+	target    syncTarget
+	next      time.Time
+	delay     time.Duration
 }
 type syncSchedule map[peer.ID]syncAttempt
 
@@ -67,6 +68,7 @@ func (q syncSchedule) retry() <-chan time.Time {
 	return time.After(time.Until(next))
 }
 
+var errSyncing = errors.New("gateway progress changed during synchronization")
 var errRetryPending = errors.New("history retry pending")
 
 func (s *service) scheduledSync(ctx context.Context, g peer.AddrInfo, publish bool, q syncSchedule) error {
@@ -83,9 +85,50 @@ func (s *service) scheduledSync(ctx context.Context, g peer.AddrInfo, publish bo
 		return errRetryPending
 	}
 	err = s.syncTarget(ctx, g, remote, publish)
-	q.record(g.ID, target, err != nil)
-	if err != nil && !errors.Is(err, consensus.ErrSafetyHalt) {
-		s.host.RequestRefresh(g.ID)
+	if err != nil {
+		q.record(g.ID, target, true)
+		if !errors.Is(err, consensus.ErrSafetyHalt) {
+			s.host.RequestRefresh(g.ID)
+		}
+		return err
 	}
-	return err
+	installed := s.commonHead()
+	latest, path := s.host.CachedProgress(g.ID)
+	if path != conn || (latest != remote && latest != installed) {
+		q.record(g.ID, target, false)
+		return errSyncing
+	}
+	// A publication may have already reached the Gateway, and a pull
+	// may have changed our own Head. Only cache the verified overlap.
+	if installed == latest {
+		target.local, target.remote = installed, latest
+	}
+	q.record(g.ID, target, false)
+	return nil
+}
+
+// Called with the node coordinator held after circuit preparation. A failed
+// source in backoff cannot veto a healthy peer. A changed sample from a
+// reconciled source must go through history before a new attempt.
+func (s *service) checkOpenProgress(q syncSchedule) error {
+	ready := false
+	for id, a := range q {
+		if !a.target.publish || !a.next.IsZero() {
+			continue
+		}
+		remote, path := s.host.CachedProgress(id)
+		if path == "" {
+			continue
+		}
+		if path != a.target.connection || (remote != a.target.remote && remote != s.node.Head()) {
+			return errSyncing
+		}
+		if a.target.local == s.node.Head() {
+			ready = true
+		}
+	}
+	if !ready {
+		return errSyncing
+	}
+	return nil
 }

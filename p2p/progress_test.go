@@ -323,3 +323,82 @@ func TestOverlapHeadCommitments(t *testing.T) {
 		t.Fatalf("same-height page with inconsistent execution root: %v", err)
 	}
 }
+
+func TestRefreshJoinsInFlight(t *testing.T) {
+	a, b := newTransportPeer(t), newTransportPeer(t)
+	c := connectStatus(t, a, b)
+	st := a.track(c)
+	first, release := make(chan struct{}), make(chan struct{})
+	var count atomic.Int32
+	b.handleStream(t.Context(), status, nil, func(ctx context.Context, s network.Stream) error {
+		if count.Add(1) == 1 {
+			close(first)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return b.acceptStatus(ctx, s)
+	})
+	a.RequestRefresh(b.ID())
+	select {
+	case <-first:
+	case <-time.After(time.Second):
+		t.Fatal("no refresh")
+	}
+	for range 20 {
+		a.RequestRefresh(b.ID())
+	}
+	close(release)
+	select {
+	case <-st.ctx.Done():
+		t.Fatal("connection closed")
+	case <-time.After(statusRefreshMinInterval + 250*time.Millisecond):
+	}
+	a.lock.RLock()
+	gen := st.generation
+	a.lock.RUnlock()
+	if count.Load() != 1 || gen != 2 {
+		t.Fatalf("refreshes=%d generation=%d", count.Load(), gen)
+	}
+}
+
+func TestRefreshAfterNewProgress(t *testing.T) {
+	a, b := newTransportPeer(t), newTransportPeer(t)
+	connectStatus(t, a, b)
+	first, release, next := make(chan struct{}), make(chan struct{}), make(chan struct{}, 1)
+	var count atomic.Int32
+	b.handleStream(t.Context(), status, nil, func(ctx context.Context, s network.Stream) error {
+		if count.Add(1) == 1 {
+			close(first)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		} else {
+			select {
+			case next <- struct{}{}:
+			default:
+			}
+		}
+		return b.acceptStatus(ctx, s)
+	})
+	a.RequestRefresh(b.ID())
+	select {
+	case <-first:
+	case <-time.After(time.Second):
+		t.Fatal("no initial refresh")
+	}
+	head := protocol.Head{H: 5}
+	b.Update(consensus.RouteAuthority{Head: head})
+	waitProgress(t, a, b, head, time.Second)
+	a.RequestRefresh(b.ID())
+	close(release)
+	select {
+	case <-next:
+	case <-time.After(3 * time.Second):
+		t.Fatal("new generation refresh lost")
+	}
+}

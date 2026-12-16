@@ -117,8 +117,9 @@ func (s *service) discover(ctx context.Context, seeds []peer.AddrInfo, auctions 
 	}
 	inventory := true
 	for ctx.Err() == nil {
-		sources := s.publicSources(ctx, seeds, preferred, deadline)
+		inventorySources := s.publicSources(ctx, seeds, preferred, deadline)
 		if s.mesh != nil {
+			sources := s.historySources(inventorySources)
 			for id := range q {
 				if !slices.Contains(sources, id) {
 					delete(q, id)
@@ -134,7 +135,7 @@ func (s *service) discover(ctx context.Context, seeds []peer.AddrInfo, auctions 
 			}
 		}
 		if inventory {
-			s.refreshInventories(ctx, sources, cursors, auctions)
+			s.refreshInventories(ctx, inventorySources, cursors, auctions)
 			inventory = false
 		}
 		select {
@@ -183,7 +184,7 @@ choose:
 		case safetyHalt, syncingHistory:
 			result = attempt
 			for _, other := range sources {
-				if other != id {
+				if other != id && !q[other].noHeaders {
 					delete(q, other)
 				}
 			}
@@ -249,13 +250,14 @@ func (s *service) syncFrom(ctx context.Context, id peer.ID, q syncSchedule) (out
 		return syncProgress{waitingSource, id, err.Error()}
 	}
 	target := syncTarget{connection: conn, local: s.commonHead(), remote: remote, observed: s.observedHeight.Load()}
-	if due, done := q.due(id, target); !due {
-		if done {
-			return syncProgress{waitingHeader, id, ""}
-		}
-		return syncProgress{blockedHistory, id, errRetryPending.Error()}
+	if wait := s.historyWait(id, target, q); wait.State != "" {
+		return wait
 	}
 	advanced, err := s.refreshPublicHistory(ctx, id)
+	if errors.Is(err, p2p.ErrNoHeaderService) {
+		q[id] = syncAttempt{target: target, noHeaders: true}
+		return syncProgress{waitingSource, id, err.Error()}
+	}
 	if err == nil && !advanced && max(remote.H, target.observed) > target.local.H {
 		err = p2p.ErrMissingHistory
 	}
@@ -287,6 +289,49 @@ func (s *service) syncFrom(ctx context.Context, id peer.ID, q syncSchedule) (out
 	default:
 		return syncProgress{waitingHeader, id, ""}
 	}
+}
+
+// A negative protocol response applies only to this connection and expires
+// when Identify advertises the service. Do not cache it as a completed page.
+func (s *service) historyWait(id peer.ID, target syncTarget, q syncSchedule) syncProgress {
+	if a := q[id]; a.noHeaders && a.target.connection == target.connection {
+		if supported, _ := s.host.Peerstore().FirstSupportedProtocol(id, p2p.HeadersByRange.ID()); supported == "" {
+			return syncProgress{waitingSource, id, p2p.ErrNoHeaderService.Error()}
+		}
+		delete(q, id)
+	}
+	if due, done := q.due(id, target); !due {
+		if done {
+			return syncProgress{waitingHeader, id, ""}
+		}
+		return syncProgress{blockedHistory, id, errRetryPending.Error()}
+	}
+	return syncProgress{}
+}
+
+// Keep configured and routed candidates while Identify is pending. A
+// transaction-only peer is useful for inventory but cannot serve history.
+func (s *service) historySources(inventory []peer.ID) []peer.ID {
+	// Preserve the initial archive routing wait before considering other peers.
+	if len(inventory) == 0 && len(s.archives) != 0 {
+		return nil
+	}
+	var history []peer.ID
+	for _, id := range inventory {
+		method, _ := s.host.Peerstore().FirstSupportedProtocol(id, p2p.HeadersByRange.ID(), p2p.TransactionInventory.ID())
+		if method != p2p.TransactionInventory.ID() || len(s.host.Network().ConnsToPeer(id)) == 0 {
+			history = append(history, id)
+		}
+	}
+	for _, id := range s.host.Network().Peers() {
+		if slices.Contains(inventory, id) {
+			continue
+		}
+		if method, _ := s.host.Peerstore().FirstSupportedProtocol(id, p2p.HeadersByRange.ID()); method != "" {
+			history = append(history, id)
+		}
+	}
+	return history
 }
 
 func (s *service) publicSources(ctx context.Context, seeds []peer.AddrInfo, preferred peer.ID, discoveryDeadline time.Time) []peer.ID {

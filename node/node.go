@@ -99,6 +99,8 @@ type Node struct {
 	frozen  execution.NormalContext
 	// OnExecutionHead receives newly installed execution heights under the coordinator.
 	OnExecutionHead func(uint64)
+	// BeforeOpen checks live readiness only for a fresh signing attempt.
+	BeforeOpen func() error
 	// OnPublicAuction receives immutable public material after signing.
 	OnPublicAuction func(protocol.PublicAuction)
 	verified        map[common.Hash]l1source.Anchor
