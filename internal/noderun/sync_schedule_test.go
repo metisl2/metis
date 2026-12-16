@@ -1199,3 +1199,48 @@ func TestSlowProductionCheckPreservesDueRetry(t *testing.T) {
 		t.Fatal("ordinary retry did not advance backoff once")
 	}
 }
+
+func TestOverlapFailureDoesNotDelayFirstDownload(t *testing.T) {
+	t.Chdir("../..")
+	ctx := t.Context()
+	local := archivedServices(t, "consensus")[0]
+	claim := local.node.RouteAuthority()
+	claim.Head.ExecutionRoot[0] ^= 1
+	if err := local.bootstrap(ctx, unpackHistory(t, "consensus"), 2); err != nil {
+		t.Fatal(err)
+	}
+	source := serviceAtGenesis(t, "spec/genesis", "")
+	source.host.Update(claim)
+	info := peer.AddrInfo{ID: source.host.ID(), Addrs: source.host.Addrs()}
+	if err := local.host.Connect(ctx, info); err != nil {
+		t.Fatal(err)
+	}
+	awaitRemoteHead(t, local.host, info.ID, claim.Head)
+	other := additionalProgressHost(t, local, source, source.node.RouteAuthority())
+	var requests atomic.Int32
+	for _, h := range []*p2p.Host{source.host, other} {
+		h.Handle(p2p.SignedReplayManifest, func(peer.ID, []byte) ([]byte, error) {
+			requests.Add(1)
+			return nil, errors.New("unavailable")
+		})
+	}
+	q := newSyncSchedule()
+	q.sample = func(time.Duration) time.Duration { return syncRetryMaxInterval }
+	if err := local.scheduledSync(ctx, info, false, q); !errors.Is(err, p2p.ErrHeadMismatch) || requests.Load() != 0 {
+		t.Fatalf("expected only H1 overlap failure: %v", err)
+	}
+	claim = local.node.RouteAuthority()
+	claim.Head.H = 3
+	other.Update(claim)
+	awaitRemoteHead(t, local.host, info.ID, claim.Head)
+	if err := local.scheduledSync(ctx, info, false, q); err == nil || requests.Load() != 1 {
+		t.Fatalf("first H3 requests = %d, err = %v", requests.Load(), err)
+	}
+	retry := q.attempts[info.ID].next
+	claim.Head.H = 4
+	source.host.Update(claim)
+	awaitRemoteHead(t, local.host, info.ID, claim.Head)
+	if err := local.scheduledSync(ctx, info, false, q); !errors.Is(err, errRetryPending) || requests.Load() != 1 || q.attempts[info.ID].next != retry {
+		t.Fatalf("H4 changed pending H3 retry: %d requests, %v", requests.Load(), err)
+	}
+}

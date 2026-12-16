@@ -51,6 +51,7 @@ type syncAttempt struct {
 	paths              []pathCheck
 	mismatches         []p2p.ProgressPath
 	noHeaders, waiting bool
+	overlapOnly        bool
 	target             syncTarget
 	gapRetry
 }
@@ -81,6 +82,11 @@ func retryBounds(base time.Duration) (time.Duration, time.Duration) {
 
 // A remote tip is a hint, not the identity of the missing object.
 func (a syncAttempt) sameGap(target syncTarget) bool {
+	// A failed Core overlap check has never requested the next record.
+	// Public range requests probe that record even with a lagging tip.
+	if a.overlapOnly && target.remote.H > target.local.H {
+		return false
+	}
 	old := a.target
 	if old.connection != target.connection && !slices.ContainsFunc(a.paths, func(p pathCheck) bool { return p.sample.Connection == target.connection }) {
 		return false
@@ -451,6 +457,7 @@ func (s *service) recordPaths(id peer.ID, q *syncSchedule, target syncTarget, ch
 	} else {
 		q.record(id, target, failure != nil)
 		a = q.attempts[id]
+		a.overlapOnly = failure != nil && target.remote.H <= installed.H
 	}
 	a.paths = checks
 	q.attempts[id] = a
