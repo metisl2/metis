@@ -69,6 +69,7 @@ type service struct {
 	roleRoute              atomic.Pointer[protocol.SignedRoute]
 	usableGateways         int
 	lastSyncState          string
+	observedHeight         atomic.Uint64
 	metrics                *telemetry.Node
 	statusMu               sync.RWMutex // protects cached history ranges and sync progress during scrapes
 	ranges                 metisnode.HistoryRanges
@@ -180,7 +181,6 @@ func (s *service) serveArchiveHistory() {
 }
 
 func (s *service) handlers(ctx context.Context, gateway bool) {
-	s.host.ServeHead(s.commonHead)
 	if gateway || s.observer {
 		s.serveArchiveHistory()
 	}
@@ -230,6 +230,7 @@ func (s *service) startGatewayHistory(ctx context.Context, seeds []string) error
 		return err
 	}
 	s.workers.Go(func() {
+		q := make(syncSchedule)
 		tick := time.NewTicker(time.Second)
 		defer tick.Stop()
 		for ctx.Err() == nil {
@@ -238,9 +239,10 @@ func (s *service) startGatewayHistory(ctx context.Context, seeds []string) error
 				err := s.host.Connect(attempt, source)
 				cancel()
 				if err != nil {
+					delete(q, source.ID)
 					continue
 				}
-				if err := s.synchronize(ctx, source, false); errors.Is(err, consensus.ErrSafetyHalt) {
+				if err := s.scheduledSync(ctx, source, false, q); errors.Is(err, consensus.ErrSafetyHalt) {
 					return
 				}
 			}
@@ -248,13 +250,15 @@ func (s *service) startGatewayHistory(ctx context.Context, seeds []string) error
 			case <-ctx.Done():
 				return
 			case <-tick.C:
+			case <-s.host.Progress():
+			case <-q.retry():
 			}
 		}
 	})
 	return nil
 }
 
-func (s *service) synchronize(ctx context.Context, g peer.AddrInfo, validator bool) (retErr error) {
+func (s *service) syncTarget(ctx context.Context, g peer.AddrInfo, remote protocol.Head, validator bool) (retErr error) {
 	ctx, end := telemetry.Start(ctx, "node", "sync")
 	defer func() {
 		end(telemetry.Result(retErr))
@@ -262,10 +266,6 @@ func (s *service) synchronize(ctx context.Context, g peer.AddrInfo, validator bo
 			s.metrics.Failures.WithLabelValues(syncFailure(retErr, len(s.host.Network().ConnsToPeer(g.ID)) != 0)).Inc()
 		}
 	}()
-	remote, err := s.host.PeerHead(ctx, g.ID)
-	if err != nil {
-		return err
-	}
 	var publication func(uint64) (p2p.ReplayPublication, error)
 	if validator && s.signer != nil {
 		publication = func(height uint64) (p2p.ReplayPublication, error) {
@@ -311,6 +311,8 @@ func (s *service) historyPublication(ctx context.Context, height uint64) (p2p.Re
 }
 
 func (s *service) receiveOpen(ctx context.Context, id peer.ID, route protocol.SignedRoute, o *protocol.SignedOpen) (protocol.SignedBid, error) {
+	ctx, cancel := context.WithDeadline(ctx, (wallClock{}).EndOfSecond(o.Open.BidDeadline))
+	defer cancel()
 	for _, g := range s.gateways {
 		s.mu.Lock()
 		height := s.node.Head().H
@@ -320,7 +322,7 @@ func (s *service) receiveOpen(ctx context.Context, id peer.ID, route protocol.Si
 		}
 		// Only fetch public history from a configured gateway. Its latest height
 		// can still be behind the Open, so try the other gateway in that case.
-		if err := s.synchronize(ctx, g, false); errors.Is(err, consensus.ErrSafetyHalt) {
+		if err := s.syncTarget(ctx, g, o.Open.Parent, false); errors.Is(err, consensus.ErrSafetyHalt) {
 			return protocol.SignedBid{}, err
 		}
 	}
@@ -338,8 +340,7 @@ func (s *service) receiveOpen(ctx context.Context, id peer.ID, route protocol.Si
 		s.mu.Unlock()
 		return protocol.SignedBid{}, errors.New("bid window elapsed")
 	}
-	ctx, cancel := context.WithDeadline(ctx, (wallClock{}).EndOfSecond(o.Open.BidDeadline))
-	defer cancel()
+
 	parent, parentRoot := s.node.PublishedL1Anchor()
 	if s.l1Archive != nil && o.Open.PublicationPlan != parentRoot {
 		s.mu.Unlock()

@@ -198,13 +198,6 @@ func (h *Host) checkPeerConflict(ctx context.Context, id peer.ID, height uint64,
 	return errors.New("advertised history differs from common head")
 }
 
-func (h *Host) ServeHead(head func() protocol.Head) {
-	h.Handle(headQuery, func(peer.ID, []byte) ([]byte, error) {
-		current := head()
-		return protocol.MarshalSSZ(&current)
-	})
-}
-
 func (h *Host) ServePublication(ctx context.Context, mesh *PublicMesh, accept func(context.Context, peer.ID, *ReplayPublication, PublicationArrival) error) {
 	h.handle(ctx, Publish, func(ctx context.Context, p peer.ID, raw []byte) ([]byte, error) {
 		var arrival PublicationArrival

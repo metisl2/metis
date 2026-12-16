@@ -749,11 +749,14 @@ func TestPublicMeshSameInstanceDifferentGenesis(t *testing.T) {
 			if x.Transactions.String() == y.Transactions.String() || x.Blocks.String() == y.Blocks.String() || x.Auctions.String() == y.Auctions.String() {
 				t.Fatal("shared topic across Genesis")
 			}
-			if err := a.Connect(ctx, peer.AddrInfo{ID: b.ID(), Addrs: b.Addrs()}); err != nil {
+			// Probe the actual public protocols over a compatible connection so the
+			// foreign application's Status rejection cannot mask a shared namespace.
+			probe := newNetworkPeer(t, other)
+			if err := probe.Connect(ctx, peer.AddrInfo{ID: b.ID(), Addrs: b.Addrs()}); err != nil {
 				t.Fatal(err)
 			}
 			for _, id := range []libprotocol.ID{a.publicPrefix() + "/kad/1.0.0", a.publicPrefix() + publicMeshProtocol} {
-				s, err := a.NewStream(ctx, b.ID(), id)
+				s, err := probe.NewStream(ctx, b.ID(), id)
 				if err == nil {
 					_ = s.Reset()
 					t.Fatalf("negotiated foreign protocol %s", id)

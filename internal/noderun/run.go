@@ -286,6 +286,7 @@ func (s *service) operate(ctx context.Context, gateway bool) error {
 	}
 	var r protocol.SignedRoute
 	renew := p2p.Reservations{}
+	q := make(syncSchedule)
 	for ctx.Err() == nil {
 		s.mu.Lock()
 		auth := s.node.RouteAuthority()
@@ -294,7 +295,7 @@ func (s *service) operate(ctx context.Context, gateway bool) error {
 		r, err = s.operatorRoute(ctx, auth, r, wallClock{}.Now())
 		if err != nil {
 			if errors.Is(err, consensus.ErrRouteSignerUnauthorized) {
-				s.reconcileRetired(ctx)
+				s.reconcileRetired(ctx, q)
 			} else if ctx.Err() == nil {
 				telemetry.Log(ctx, slog.LevelWarn, "route signing failed", "result", telemetry.Result(err))
 			}
@@ -306,40 +307,43 @@ func (s *service) operate(ctx context.Context, gateway bool) error {
 		}
 		route := r
 		s.roleRoute.Store(&route)
-		available := s.maintainGateways(ctx, renew, r)
+		available := s.maintainGateways(ctx, renew, r, q)
 		if available && s.role == ValidatorRole {
 			_ = s.produce(ctx, r)
 		}
 		select {
 		case <-ctx.Done():
 		case <-time.After(250 * time.Millisecond):
+		case <-s.host.Progress():
 		}
 	}
 	return nil
 }
-func (s *service) reconcileRetired(ctx context.Context) {
+func (s *service) reconcileRetired(ctx context.Context, q syncSchedule) {
 	for _, g := range s.gateways {
 		attempt, stop := context.WithTimeout(ctx, 3*time.Second)
 		if s.host.Connect(attempt, g) == nil {
-			_ = s.synchronize(attempt, g, s.role == ValidatorRole)
+			_ = s.scheduledSync(attempt, g, s.role == ValidatorRole, q)
 		}
 		stop()
 	}
 }
 
-func (s *service) maintainGateways(ctx context.Context, renew p2p.Reservations, r protocol.SignedRoute) bool {
+func (s *service) maintainGateways(ctx context.Context, renew p2p.Reservations, r protocol.SignedRoute, q syncSchedule) bool {
 	usable := 0
 	for _, g := range s.gateways {
 		err := renew.Ensure(ctx, s.host, g, r)
 		if err == nil {
 			s.recoverActivePublicKeys(ctx)
-			err = s.synchronize(ctx, g, s.role == ValidatorRole)
+			err = s.scheduledSync(ctx, g, s.role == ValidatorRole, q)
 		} else if ctx.Err() == nil && s.host.Network().Connectedness(g.ID) == network.Connected {
 			// History remains available while the local signing role is catching up.
-			_ = s.synchronize(ctx, g, false)
+			_ = s.scheduledSync(ctx, g, false, q)
 		}
 		if err != nil {
-			delete(renew, g.ID)
+			if !errors.Is(err, errRetryPending) {
+				delete(renew, g.ID)
+			}
 			continue
 		}
 		usable++

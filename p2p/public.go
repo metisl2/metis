@@ -416,7 +416,7 @@ func (m *PublicMesh) ConnectRoutedPeer(ctx context.Context, h *Host, id peer.ID)
 func (m *PublicMesh) InventoryPeers(h *Host) []peer.ID {
 	var sources []peer.ID
 	for _, id := range h.Network().Peers() {
-		proto, err := h.Peerstore().FirstSupportedProtocol(id, h.IDFor(TransactionInventory))
+		proto, err := h.Peerstore().FirstSupportedProtocol(id, TransactionInventory.ID())
 		if err == nil && proto != "" {
 			sources = append(sources, id)
 		}

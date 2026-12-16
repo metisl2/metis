@@ -158,7 +158,7 @@ func (s *service) keyRevealPeers(public bool) []peer.ID {
 		if !s.host.KeyRevealPeer(id, public) {
 			return true
 		}
-		m, err := s.host.Peerstore().FirstSupportedProtocol(id, s.host.IDFor(p2p.KeyRevealInventory))
+		m, err := s.host.Peerstore().FirstSupportedProtocol(id, p2p.KeyRevealInventory.ID())
 		return err != nil || m == ""
 	})
 }

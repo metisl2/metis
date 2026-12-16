@@ -124,11 +124,8 @@ func testAuctionPaths(t *testing.T, ctx context.Context, cores, gateways []*Host
 			if tc.backup {
 				expectedGateway = gs[1].ID
 			}
-			if selected == nil || d.gateway != expectedGateway || !v.identities.valid(selected, outboundVerified) {
+			if selected == nil || d.gateway != expectedGateway || !v.isReady(selected) {
 				t.Fatal("wrong prepared path")
-			}
-			if v.identities.valid(selected, inboundVerified) {
-				t.Fatal("unexpected reverse Status during preparation")
 			}
 			if tc.disconnect {
 				if err := selected.Close(); err != nil {
@@ -143,11 +140,19 @@ func testAuctionPaths(t *testing.T, ctx context.Context, cores, gateways []*Host
 			}
 			o := protocol.Open{Instance: auth.Instance, Parent: auth.Head, Height: 1, BidDeadline: routeTime() + 2}
 			onSelected := func(m method) bool {
-				return slices.ContainsFunc(selected.GetStreams(), func(st network.Stream) bool { return st.Protocol() == v.IDFor(m) })
+				return slices.ContainsFunc(selected.GetStreams(), func(st network.Stream) bool { return st.Protocol() == m.ID() })
 			}
 			receivedUpdate := make(chan error, 1)
 			if tc.dual {
 				preferOtherCircuit(t, ctx, cores, gs[1].ID)
+				// Only the second circuit received the latest announcement.
+				conns := v.Network().ConnsToPeer(s.ID())
+				next := auth.Head
+				next.H++
+				v.observe(v.track(conns[1]), next, announcement, 0)
+				if got, path, err := v.RemoteProgress(ctx, s.ID()); err != nil || got != next || path != conns[1].ID() {
+					t.Fatalf("newer circuit progress hidden: H=%d path=%s err=%v", got.H, path, err)
+				}
 				v.ServeL1Witness(ctx, func(common.Hash) ([]byte, error) {
 					if !onSelected(l1Witness) {
 						return nil, errors.New("witness changed connections")
@@ -199,7 +204,7 @@ func testAuctionPaths(t *testing.T, ctx context.Context, cores, gateways []*Host
 					t.Fatalf("Open calls=%d err=%v", opens.Load(), err)
 				}
 				if tc.disconnect {
-					if d.circuit.ID() == selected.ID() || !v.identities.valid(d.circuit, outboundVerified) {
+					if d.circuit.ID() == selected.ID() || !v.isReady(d.circuit) {
 						t.Fatal("missing fresh verification")
 					}
 					return
@@ -214,8 +219,8 @@ func testAuctionPaths(t *testing.T, ctx context.Context, cores, gateways []*Host
 				case <-ctx.Done():
 					t.Fatal(ctx.Err())
 				}
-				if !v.identities.valid(selected, inboundVerified) {
-					t.Fatal("reverse Status did not use Open circuit")
+				if !v.isReady(selected) {
+					t.Fatal("Open circuit was not ready after the reverse call")
 				}
 			}
 			if tc.recovery || tc.dual {

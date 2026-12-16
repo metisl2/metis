@@ -58,6 +58,9 @@ func (s HeaderExchange) SyncPage(ctx context.Context, id peer.ID) error {
 	if err != nil {
 		return err
 	}
+	if page.Head.H == parent.H && page.Head != parent {
+		return ErrInvalidHeaderPage
+	}
 	if page.Head.H <= parent.H && known == page.Head.BlockID {
 		return nil
 	}
@@ -91,18 +94,6 @@ func (s HeaderExchange) importHeader(ctx context.Context, id peer.ID, h protocol
 	return s.Install(ctx, id, h, b)
 }
 
-func (h *Host) PeerHead(ctx context.Context, id peer.ID) (protocol.Head, error) {
-	var remote protocol.Head
-	raw, err := h.Call(ctx, id, headQuery, nil)
-	if err == nil {
-		err = Decode(raw, &remote)
-	}
-	if err == nil {
-		telemetry.From(ctx).ObserveRemote(remote.H, remote.E)
-	}
-	return remote, err
-}
-
 type HistoryHead interface {
 	Head() protocol.Head
 	BlockIDAt(uint64) (common.Hash, error)
@@ -121,6 +112,9 @@ func (h *Host) SyncHistory(ctx context.Context, id peer.ID, remote protocol.Head
 	}
 	if blockID != remote.BlockID {
 		return h.checkPeerConflict(ctx, id, remote.H, install)
+	}
+	if remote.H == local.H && remote != local {
+		return errors.New("peer head disagrees with installed commitments")
 	}
 	if publication == nil {
 		return nil

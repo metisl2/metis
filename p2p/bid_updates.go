@@ -47,7 +47,7 @@ func (d *AuctionCircuit) ListenBidUpdates(ctx context.Context, o protocol.Open, 
 		return writeFrame(s, terminalFrame, nil, 0, false)
 	})
 	return func() {
-		h.RemoveStreamHandler(h.IDFor(BidUpdate))
+		h.RemoveStreamHandler(BidUpdate.ID())
 		cancel()
 	}
 }

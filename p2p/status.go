@@ -2,13 +2,10 @@ package p2p
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"slices"
-	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -17,66 +14,436 @@ import (
 	multistream "github.com/multiformats/go-multistream"
 
 	"github.com/metisl2/metis/internal/telemetry"
+	"github.com/metisl2/metis/protocol"
 )
-
-const statusBytes = 3 * common.HashLength
-
-type statusDirection uint8
 
 const (
-	inboundVerified statusDirection = 1 << iota
-	outboundVerified
+	headBytes                = 3*8 + 4*common.HashLength
+	statusBytes              = 3*common.HashLength + headBytes
+	statusHandshakeTimeout   = 2 * time.Second
+	statusRefreshInterval    = 12 * time.Second
+	statusRefreshMinInterval = time.Second
+	statusRefreshTimeout     = 2 * time.Second
+	headUpdateMinInterval    = 100 * time.Millisecond
+	headUpdateSendTimeout    = 500 * time.Millisecond
 )
 
-// A PeerID may have several connections, including distinct relay circuits.
-type connectionIdentities struct {
-	sync.Mutex
-	verified map[string]statusDirection
-	pending  map[string]*statusAttempt
+type Status struct {
+	NetworkInstanceID, ConsensusGenesisID, ExecutionGenesisHash common.Hash
+	Head                                                        protocol.Head
 }
 
-type statusAttempt struct {
-	done chan struct{}
-	err  error
+var errIdentity = errors.New("network identity mismatch")
+
+// Host.lock protects the installed snapshot, admission and remote observations.
+// A relay circuit has its own state even when another path reaches the same peer.
+type connectionState struct {
+	ctx                        context.Context
+	cancel                     context.CancelFunc
+	ready, send, refresh       chan struct{}
+	admitted, accepting, stale bool
+	remote                     protocol.Head
+	generation                 uint64
+	confirmed                  time.Time
 }
 
-func (v *connectionIdentities) valid(c network.Conn, direction statusDirection) bool {
-	v.Lock()
-	defer v.Unlock()
-	return v.verified[c.ID()]&direction != 0 && !c.IsClosed()
-}
-
-func (h *Host) identity() []byte {
-	return slices.Concat(h.instance[:], h.consensusGenesis[:], h.executionGenesis[:])
-}
-
-func (h *Host) verifyIdentity(c network.Conn, raw []byte, direction statusDirection) error {
-	if !bytes.Equal(raw, h.identity()) {
-		return errors.New("network identity mismatch")
+func signal(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
 	}
-	v := &h.identities
-	v.Lock()
-	defer v.Unlock()
-	if c.IsClosed() {
+}
+
+func (h *Host) Progress() <-chan struct{} { return h.progress }
+
+func (h *Host) localStatus() Status {
+	h.lock.RLock()
+	defer h.lock.RUnlock()
+	return Status{h.instance, h.consensusGenesis, h.executionGenesis, h.authority.Head}
+}
+
+func (h *Host) startProgress() {
+	h.progress = make(chan struct{}, 1)
+	h.connections = make(map[string]*connectionState)
+	h.handleStream(context.Background(), status, nil, h.acceptStatus)
+	h.handleStream(context.Background(), headUpdate, nil, h.receiveUpdate)
+	h.Network().Notify(&network.NotifyBundle{
+		ConnectedF: func(_ network.Network, c network.Conn) { h.track(c) },
+		DisconnectedF: func(_ network.Network, c network.Conn) {
+			h.lock.Lock()
+			if st := h.connections[c.ID()]; st != nil {
+				delete(h.connections, c.ID())
+				st.cancel()
+				// A rejected dial has no cached progress to invalidate. Waking
+				// discovery here would immediately redial an incompatible seed.
+				if st.admitted {
+					signal(h.progress)
+				}
+			}
+			h.lock.Unlock()
+		},
+	})
+	for _, c := range h.Network().Conns() {
+		h.track(c)
+	}
+}
+
+// The swarm may expose a connection to a stream caller before ConnectedF returns.
+func (h *Host) track(c network.Conn) *connectionState {
+	h.lock.Lock()
+	defer h.lock.Unlock()
+	if h.closing || c.IsClosed() {
+		return nil
+	}
+	if st := h.connections[c.ID()]; st != nil {
+		return st
+	}
+	ctx, cancel := context.WithCancel(network.WithAllowLimitedConn(context.Background(), "connection status"))
+	st := &connectionState{ctx: ctx, cancel: cancel, ready: make(chan struct{}), send: make(chan struct{}, 1), refresh: make(chan struct{}, 1)}
+	h.connections[c.ID()] = st
+	h.servicing.Go(func() { h.runConnection(c, st) })
+	return st
+}
+
+func (h *Host) waitReady(ctx context.Context, c network.Conn) error {
+	st := h.track(c)
+	if st == nil {
 		return network.ErrNoConn
 	}
-	v.verified[c.ID()] |= direction
-	return nil
+	select {
+	case <-st.ready:
+		if st.ctx.Err() != nil || c.IsClosed() {
+			return network.ErrNoConn
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-st.ctx.Done():
+		return network.ErrNoConn
+	}
 }
 
-func (h *Host) acceptStatus(_ context.Context, s network.Stream) error {
-	raw, err := readScopedFrame(bufio.NewReader(s), requestFrame, status.requestLimit, false, s.Scope())
+// RemoteProgress reads the last announcement without opening an application stream.
+func (h *Host) RemoteProgress(ctx context.Context, id peer.ID) (protocol.Head, string, error) {
+	conns := h.Network().ConnsToPeer(id)
+	for {
+		if err := ctx.Err(); err != nil {
+			return protocol.Head{}, "", err
+		}
+		pending := -1
+		var head protocol.Head
+		var path string
+		h.lock.RLock()
+		for i, c := range conns {
+			if c.IsClosed() {
+				continue
+			}
+			st := h.connections[c.ID()]
+			if st == nil || !st.admitted {
+				pending = i
+				continue
+			}
+			// A dropped announcement on one circuit must not hide progress
+			// on another. Keep the first path on ties to avoid rescheduling.
+			if !st.stale && (path == "" || st.remote.H > head.H) {
+				head, path = st.remote, c.ID()
+			}
+		}
+		h.lock.RUnlock()
+		if path != "" {
+			return head, path, nil
+		}
+		if pending < 0 {
+			return protocol.Head{}, "", network.ErrNoConn
+		}
+		if err := h.waitReady(ctx, conns[pending]); err != nil {
+			conns = slices.Delete(conns, pending, pending+1)
+		}
+	}
+}
+
+func (h *Host) RequestRefresh(id peer.ID) {
+	for _, c := range h.Network().ConnsToPeer(id) {
+		h.lock.RLock()
+		if st := h.connections[c.ID()]; st != nil && st.admitted {
+			signal(st.refresh)
+		}
+		h.lock.RUnlock()
+	}
+}
+
+func (h *Host) runConnection(c network.Conn, st *connectionState) {
+	ctx, cancel := context.WithTimeout(st.ctx, statusHandshakeTimeout)
+	var err error
+	if c.Stat().Direction == network.DirOutbound {
+		err = h.exchangeStatus(ctx, c, st)
+	} else {
+		select {
+		case <-st.ready:
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
+	}
+	cancel()
+	if err != nil {
+		_ = c.Close()
+		return
+	}
+	// Keep notification delivery independent of a stalled refresh.
+	done := make(chan struct{})
+	go func() { defer close(done); h.sendUpdates(c, st) }()
+	defer func() { st.cancel(); <-done }()
+	timer := time.NewTimer(statusRefreshInterval)
+	defer timer.Stop()
+	var last time.Time
+	var failures int
+	urgent := false
+	for {
+		select {
+		case <-st.ctx.Done():
+			return
+		case <-st.refresh:
+			urgent = true
+		case <-timer.C:
+		}
+		h.lock.RLock()
+		due := st.confirmed.Add(statusRefreshInterval)
+		h.lock.RUnlock()
+		if urgent || failures > 0 {
+			due = last.Add(statusRefreshMinInterval)
+		}
+		if wait := time.Until(due); wait > 0 {
+			timer.Reset(wait)
+			continue
+		}
+		urgent = false
+		last = time.Now()
+		ctx, cancel := context.WithTimeout(st.ctx, statusRefreshTimeout)
+		err := h.exchangeStatus(ctx, c, st)
+		cancel()
+		if err != nil {
+			failures++
+			if errors.Is(err, errIdentity) || failures >= 2 {
+				_ = c.Close()
+				return
+			}
+			h.lock.Lock()
+			st.stale = true
+			h.lock.Unlock()
+			signal(h.progress)
+			timer.Reset(time.Until(last.Add(statusRefreshMinInterval)))
+		} else {
+			failures = 0
+			timer.Reset(statusRefreshInterval)
+		}
+	}
+}
+
+type observationKind uint8
+
+const (
+	announcement observationKind = iota
+	statusRequest
+	statusReply
+)
+
+func (h *Host) observe(st *connectionState, head protocol.Head, kind observationKind, generation uint64) {
+	fromStatus := kind != announcement
+	h.lock.Lock()
+	defer h.lock.Unlock()
+	if st.ctx.Err() != nil {
+		return
+	}
+	if fromStatus && generation != st.generation && head.H <= st.remote.H && head != st.remote {
+		// A newer stream completed during this exchange.
+		return
+	}
+	// Only a reply to our own fresh query can confirm a rollback.
+	if kind != statusReply && head.H < st.remote.H {
+		signal(st.refresh)
+		return
+	}
+	if !fromStatus && head.H == st.remote.H && head != st.remote {
+		signal(st.refresh)
+	}
+	changed := !st.admitted || st.stale || head != st.remote
+	if !st.admitted || fromStatus || head.H > st.remote.H {
+		st.confirmed = time.Now()
+		st.stale = false
+	}
+	if !st.admitted || head != st.remote || fromStatus {
+		st.remote = head
+		h.metrics.Load().ObserveRemote(head.H, head.E)
+		st.generation++
+		if !st.admitted {
+			st.admitted = true
+			close(st.ready)
+		}
+		if changed {
+			signal(h.progress)
+		}
+	}
+}
+
+func (h *Host) decodeStatus(raw []byte) (Status, error) {
+	var remote Status
+	if err := Decode(raw, &remote); err != nil {
+		return remote, err
+	}
+	if remote.NetworkInstanceID != h.instance || remote.ConsensusGenesisID != h.consensusGenesis || remote.ExecutionGenesisHash != h.executionGenesis {
+		return remote, errIdentity
+	}
+	return remote, nil
+}
+
+func (h *Host) acceptStatus(_ context.Context, s network.Stream) (err error) {
+	c := s.Conn()
+	st := h.track(c)
+	if st == nil {
+		return network.ErrNoConn
+	}
+	h.lock.Lock()
+	initial := !st.admitted
+	if initial && (st.accepting || c.Stat().Direction != network.DirInbound) {
+		h.lock.Unlock()
+		return errors.New("unexpected initial status")
+	}
+	if initial {
+		st.accepting = true
+	}
+	gen := st.generation
+	h.lock.Unlock()
+	defer func() {
+		if err != nil && (initial || errors.Is(err, errIdentity)) {
+			_ = c.Close()
+		}
+	}()
+	raw, err := readScopedFrame(bufio.NewReader(s), requestFrame, statusBytes, false, s.Scope())
 	if err != nil {
 		return err
 	}
-	// Publish the verified state before the peer can open a business stream.
-	if err = h.verifyIdentity(s.Conn(), raw, inboundVerified); err != nil {
+	remote, err := h.decodeStatus(raw)
+	if err != nil {
 		return err
 	}
-	if err = writeFrame(s, responseFrame, h.identity(), status.responseLimit, false); err != nil {
+	local := h.localStatus()
+	body, err := protocol.MarshalSSZ(&local)
+	if err != nil {
 		return err
 	}
-	return writeFrame(s, terminalFrame, nil, 0, false)
+	if err = writeFrame(s, responseFrame, body, statusBytes, false); err != nil {
+		return err
+	}
+	if err = writeFrame(s, terminalFrame, nil, 0, false); err != nil {
+		return err
+	}
+	h.observe(st, remote.Head, statusRequest, gen)
+	return nil
+}
+
+func (h *Host) exchangeStatus(ctx context.Context, c network.Conn, st *connectionState) (retErr error) {
+	ctx, finish := h.request(ctx, status, "outbound")
+	defer func() { finish(telemetry.Result(retErr)) }()
+	h.lock.RLock()
+	gen := st.generation
+	h.lock.RUnlock()
+	rawStream, err := c.NewStream(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rawStream.Close() }()
+	s, err := h.negotiate(ctx, rawStream, status)
+	if err != nil {
+		return err
+	}
+	s = h.observeStream(s, false)
+	stop := context.AfterFunc(ctx, func() { _ = s.Reset() })
+	defer stop()
+	local := h.localStatus()
+	body, err := protocol.MarshalSSZ(&local)
+	if err != nil {
+		return err
+	}
+	if err = writeFrame(s, requestFrame, body, statusBytes, false); err != nil {
+		return err
+	}
+	r := bufio.NewReader(s)
+	raw, err := readScopedFrame(r, responseFrame, statusBytes, false, s.Scope())
+	if err != nil {
+		return err
+	}
+	remote, err := h.decodeStatus(raw)
+	if err != nil {
+		return err
+	}
+	if _, err = readFrame(r, terminalFrame, 0, false); err != nil {
+		return err
+	}
+	h.observe(st, remote.Head, statusReply, gen)
+	return nil
+}
+
+func (h *Host) receiveUpdate(_ context.Context, s network.Stream) error {
+	raw, err := readScopedFrame(bufio.NewReader(s), requestFrame, headBytes, false, s.Scope())
+	if err != nil {
+		return err
+	}
+	var head protocol.Head
+	if err = Decode(raw, &head); err != nil {
+		return err
+	}
+	if st := h.track(s.Conn()); st != nil {
+		h.observe(st, head, announcement, 0)
+	}
+	return nil
+}
+
+func (h *Host) sendUpdates(c network.Conn, st *connectionState) {
+	var next time.Time
+	for {
+		select {
+		case <-st.ctx.Done():
+			return
+		case <-st.send:
+		}
+		if wait := time.Until(next); wait > 0 {
+			select {
+			case <-st.ctx.Done():
+				return
+			case <-time.After(wait):
+			}
+			select {
+			case <-st.send:
+			default:
+			}
+		}
+		next = time.Now().Add(headUpdateMinInterval)
+		h.sendUpdate(st.ctx, c)
+	}
+}
+
+func (h *Host) sendUpdate(parent context.Context, c network.Conn) {
+	ctx, cancel := context.WithTimeout(parent, headUpdateSendTimeout)
+	defer cancel()
+	ctx, finish := h.request(ctx, headUpdate, "outbound")
+	raw, err := c.NewStream(ctx)
+	defer func() { finish(telemetry.Result(err)) }()
+	if err != nil {
+		return
+	}
+	defer func() { _ = raw.Close() }()
+	s, err := h.negotiate(ctx, raw, headUpdate)
+	if err == nil {
+		head := h.localStatus().Head
+		var data []byte
+		data, err = protocol.MarshalSSZ(&head)
+		if err == nil {
+			err = writeFrame(h.observeStream(s, false), requestFrame, data, headBytes, false)
+		}
+	}
+	if err != nil {
+		_ = raw.Reset()
+	}
 }
 
 // Keep connection, scope and reset operations on the selected stream.
@@ -94,7 +461,7 @@ func (h *Host) negotiate(ctx context.Context, s network.Stream, m method) (netwo
 	if err := s.SetDeadline(deadline); err != nil {
 		return nil, err
 	}
-	id := h.IDFor(m)
+	id := m.ID()
 	if err := s.SetProtocol(id); err != nil {
 		return nil, err
 	}
@@ -139,7 +506,7 @@ func (h *Host) openStream(ctx context.Context, to streamTarget, m method) (netwo
 	if err != nil {
 		return nil, err
 	}
-	if err = h.ensureStatus(ctx, s.Conn()); err != nil {
+	if err = h.waitReady(ctx, s.Conn()); err != nil {
 		_ = s.Reset()
 		return nil, fmt.Errorf("status handshake: %w", err)
 	}
@@ -149,81 +516,4 @@ func (h *Host) openStream(ctx context.Context, to streamTarget, m method) (netwo
 		return nil, err
 	}
 	return stream, nil
-}
-
-func (h *Host) ensureStatus(ctx context.Context, c network.Conn) error {
-	v := &h.identities
-	id := c.ID()
-	for {
-		v.Lock()
-		if c.IsClosed() {
-			v.Unlock()
-			return network.ErrNoConn
-		}
-		if v.verified[id]&outboundVerified != 0 {
-			v.Unlock()
-			return nil
-		}
-		if attempt := v.pending[id]; attempt != nil {
-			v.Unlock()
-			select {
-			case <-attempt.done:
-				if attempt.err != nil {
-					return attempt.err
-				}
-				continue
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		}
-		attempt := &statusAttempt{done: make(chan struct{})}
-		v.pending[id] = attempt
-		v.Unlock()
-
-		err := h.exchangeStatus(ctx, c)
-		v.Lock()
-		// A caller with a shorter deadline must not cancel other callers' work.
-		// The transport timer can fire before the context timer.
-		deadline, bounded := ctx.Deadline()
-		timeout, ok := errors.AsType[net.Error](err)
-		callerTimeout := bounded && ok && timeout.Timeout() && !time.Now().Before(deadline)
-		if ctx.Err() == nil && !callerTimeout {
-			attempt.err = err
-		}
-		delete(v.pending, id)
-		close(attempt.done)
-		v.Unlock()
-		return err
-	}
-}
-
-func (h *Host) exchangeStatus(ctx context.Context, c network.Conn) (retErr error) {
-	ctx, finish := h.request(ctx, status, "outbound")
-	defer func() { finish(telemetry.Result(retErr)) }()
-	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
-	defer cancel()
-	rawStream, err := c.NewStream(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = rawStream.Close() }()
-	s, err := h.negotiate(ctx, rawStream, status)
-	if err != nil {
-		return err
-	}
-	s = h.observeStream(s, false)
-	stop := context.AfterFunc(ctx, func() { _ = s.Reset() })
-	defer stop()
-	if err = writeFrame(s, requestFrame, h.identity(), status.requestLimit, false); err != nil {
-		return err
-	}
-	r := bufio.NewReader(s)
-	raw, err := readScopedFrame(r, responseFrame, status.responseLimit, false, s.Scope())
-	if err != nil {
-		return err
-	}
-	if _, err = readFrame(r, terminalFrame, 0, false); err != nil {
-		return err
-	}
-	return h.verifyIdentity(c, raw, outboundVerified)
 }

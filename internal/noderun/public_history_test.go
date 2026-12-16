@@ -159,7 +159,7 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 			}
 			restart()
 			// A persisted halt predates any source contacted after restarting.
-			local.syncSources(t.Context(), []peer.ID{a.host.ID()})
+			local.syncSources(t.Context(), []peer.ID{a.host.ID()}, make(syncSchedule))
 			w := httptest.NewRecorder()
 			local.nodeStatus(w, nil)
 			var status struct {

@@ -288,6 +288,7 @@ func TestProofHistoryPublicKeys(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	source.host.Update(source.node.RouteAuthority())
 	source.handlers(ctx, false)
 	source.host.ServePublicKeys(ctx, true, func(protocol.KeyRecord) ([]byte, error) { return []byte("substituted opening"), nil })
 	keyPeer.host.ServePublicKeys(ctx, true, native.node.History().PublicKey)

@@ -110,10 +110,21 @@ func (s *service) discover(ctx context.Context, seeds []peer.AddrInfo, auctions 
 	cursors := map[peer.ID]common.Hash{}
 	deadline := time.Now().Add(p2p.ArchiveLookupTimeout)
 	var preferred peer.ID
+	var progress <-chan struct{}
+	q := make(syncSchedule)
+	if s.mesh != nil {
+		progress = s.host.Progress()
+	}
+	inventory := true
 	for ctx.Err() == nil {
 		sources := s.publicSources(ctx, seeds, preferred, deadline)
 		if s.mesh != nil {
-			result := s.syncSources(ctx, sources)
+			for id := range q {
+				if !slices.Contains(sources, id) {
+					delete(q, id)
+				}
+			}
+			result := s.syncSources(ctx, sources, q)
 			if result.State == safetyHalt {
 				telemetry.Log(ctx, slog.LevelError, "history synchronization halted")
 				return
@@ -122,12 +133,19 @@ func (s *service) discover(ctx context.Context, seeds []peer.AddrInfo, auctions 
 				preferred = result.Source
 			}
 		}
-		s.refreshInventories(ctx, sources, cursors, auctions)
+		if inventory {
+			s.refreshInventories(ctx, sources, cursors, auctions)
+			inventory = false
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
+			inventory = true
+		case <-progress:
+		case <-q.retry():
 		case <-s.wake:
+			inventory = true
 		}
 	}
 }
@@ -153,17 +171,22 @@ func (s *service) refreshInventories(ctx context.Context, sources []peer.ID, cur
 }
 
 // A responsive peer at the same head can coexist with another peer missing required replay inputs.
-func (s *service) syncSources(ctx context.Context, sources []peer.ID) syncProgress {
+func (s *service) syncSources(ctx context.Context, sources []peer.ID, q syncSchedule) syncProgress {
 	result := syncProgress{State: waitingSource, Reason: "discovering history sources"}
 choose:
 	for _, id := range sources {
 		if ctx.Err() != nil {
 			break
 		}
-		attempt := s.syncFrom(ctx, id)
+		attempt := s.syncFrom(ctx, id, q)
 		switch attempt.State {
 		case safetyHalt, syncingHistory:
 			result = attempt
+			for _, other := range sources {
+				if other != id {
+					delete(q, other)
+				}
+			}
 			break choose
 		case blockedHistory:
 			if result.State != blockedHistory {
@@ -192,7 +215,7 @@ choose:
 	return result
 }
 
-func (s *service) syncFrom(ctx context.Context, id peer.ID) (out syncProgress) {
+func (s *service) syncFrom(ctx context.Context, id peer.ID, q syncSchedule) (out syncProgress) {
 	ctx, end := telemetry.Start(ctx, "node", "sync")
 	defer func() {
 		result := "ok"
@@ -213,13 +236,41 @@ func (s *service) syncFrom(ctx context.Context, id peer.ID) (out syncProgress) {
 	s.mu.Unlock()
 	if slices.Contains(s.archives, id) {
 		if err := s.mesh.ConnectArchive(ctx, s.host, id); err != nil {
+			delete(q, id)
 			if s.metrics != nil && !errors.Is(ctx.Err(), context.Canceled) {
 				s.metrics.Failures.WithLabelValues(syncFailure(err, false)).Inc()
 			}
 			return syncProgress{waitingSource, id, err.Error()}
 		}
 	}
+	remote, conn, err := s.host.RemoteProgress(ctx, id)
+	if err != nil {
+		delete(q, id)
+		return syncProgress{waitingSource, id, err.Error()}
+	}
+	target := syncTarget{connection: conn, local: s.commonHead(), remote: remote, observed: s.observedHeight.Load()}
+	if due, done := q.due(id, target); !due {
+		if done {
+			return syncProgress{waitingHeader, id, ""}
+		}
+		return syncProgress{blockedHistory, id, errRetryPending.Error()}
+	}
 	advanced, err := s.refreshPublicHistory(ctx, id)
+	if err == nil && !advanced && max(remote.H, target.observed) > target.local.H {
+		err = p2p.ErrMissingHistory
+	}
+	if installed := s.commonHead(); err == nil && installed.H == remote.H {
+		if installed != remote {
+			err = errors.New("advertised head differs from installed history")
+		} else {
+			// The page already confirmed this sample. No trailing empty probe.
+			target.local = installed
+		}
+	}
+	q.record(id, target, err != nil)
+	if err != nil && !errors.Is(err, consensus.ErrSafetyHalt) {
+		s.host.RequestRefresh(id)
+	}
 	if s.metrics != nil && err != nil && !errors.Is(ctx.Err(), context.Canceled) {
 		s.metrics.Failures.WithLabelValues(syncFailure(err, len(s.host.Network().ConnsToPeer(id)) != 0)).Inc()
 	}

@@ -81,6 +81,7 @@ func (s *service) acceptGossipHeader(h protocol.SignedHeader, received time.Time
 	case h.Header.Height == height+1:
 		err = s.node.ObserveNextHeader(h, retain)
 		if err == nil {
+			s.observedHeight.Store(h.Header.Height)
 			select {
 			case s.wake <- struct{}{}:
 			default:

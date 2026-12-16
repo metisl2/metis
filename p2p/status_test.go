@@ -7,11 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"strings"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -25,28 +22,11 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
-func requireStreamReset(t *testing.T, client, server *Host, m method, body []byte) {
-	t.Helper()
-	stream, err := client.NewStream(t.Context(), server.ID(), server.IDFor(m))
-	if err != nil {
-		// Unverified History streams are rejected before reading a frame.
-		// QUIC can deliver that reset before NewStream finishes negotiation.
-		if reset, ok := errors.AsType[*network.StreamError](err); m == History && ok && reset.Remote {
-			return
-		}
-		t.Fatal(err)
-	}
-	defer func() { _ = stream.Close() }()
-	if err = stream.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	err = writeFrame(stream, requestFrame, body, controlLimit, false)
-	if err == nil {
-		_, err = readFrame(bufio.NewReader(stream), responseFrame, controlLimit, false)
-	}
-	if !errors.Is(err, network.ErrReset) {
-		t.Fatalf("%s: expected reset, got %v", m.name, err)
-	}
+func (h *Host) isReady(c network.Conn) bool {
+	h.lock.RLock()
+	defer h.lock.RUnlock()
+	st := h.connections[c.ID()]
+	return st != nil && st.admitted && !c.IsClosed()
 }
 
 func TestConnectionStatus(t *testing.T) {
@@ -74,11 +54,6 @@ func TestConnectionStatus(t *testing.T) {
 		if err := client.Connect(t.Context(), addr); err != nil {
 			t.Fatal(err)
 		}
-		// A raw request cannot inherit admission from the peer's previous connection.
-		requireStreamReset(t, client, server, History, nil)
-		if int(requests.Load()) != (round-1)*parallel {
-			t.Fatal("unverified connection reached the handler")
-		}
 		var group errgroup.Group
 		for i := range parallel {
 			group.Go(func() error {
@@ -98,7 +73,7 @@ func TestConnectionStatus(t *testing.T) {
 		}
 		// Four echoed one-byte requests and one Status payload in each direction.
 		for _, direction := range []string{"inbound", "outbound"} {
-			if got := testutil.ToFloat64(metrics.Payload.WithLabelValues(direction)); got != float64(round*(96+parallel)+(round-1)*96) {
+			if got := testutil.ToFloat64(metrics.Payload.WithLabelValues(direction)); got != float64(round*(248+parallel)) {
 				t.Fatalf("%s payload bytes after round %d: %v", direction, round, got)
 			}
 		}
@@ -120,8 +95,6 @@ func TestConnectionStatus(t *testing.T) {
 		if observed != uint64(round) {
 			t.Fatalf("outbound Status samples %d, want %d", observed, round)
 		}
-		// Reverse traffic needs its own Status, including after reconnect.
-		requireStreamReset(t, server, client, History, nil)
 		if _, err := server.Call(t.Context(), client.ID(), History, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -134,38 +107,14 @@ func TestConnectionStatus(t *testing.T) {
 	}
 }
 
-func TestHeadQueryAfterStatus(t *testing.T) {
-	server, client := newTransportPeer(t), newTransportPeer(t)
-	if err := client.Connect(t.Context(), peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()}); err != nil {
-		t.Fatal(err)
-	}
-	var queries atomic.Uint64
-	server.ServeHead(func() protocol.Head { return protocol.Head{H: queries.Add(1)} })
-	if _, err := client.Call(t.Context(), server.ID(), headQuery, []byte{1}); err == nil {
-		t.Fatal("nonempty Head request accepted")
-	}
-	requireStreamReset(t, client, server, headQuery, []byte{1})
-	other := headQuery
-	other.version = "2.0.0"
-	if _, err := client.Call(t.Context(), server.ID(), other, nil); err == nil || !strings.Contains(err.Error(), "protocols not supported") {
-		t.Fatalf("unknown Head version: %v", err)
-	}
-	for _, want := range []uint64{1, 2} {
-		got, err := client.PeerHead(t.Context(), server.ID())
-		if err != nil || got.H != want {
-			t.Fatalf("got height %d, want %d: %v", got.H, want, err)
-		}
-	}
-}
-
 func TestStatusIdentity(t *testing.T) {
 	auth := consensus.RouteAuthority{Instance: common.Hash{1}, ConsensusGenesis: common.Hash{2}, ExecutionGenesis: common.Hash{3}}
 	server := newNetworkPeer(t, auth)
 	var calls atomic.Int32
 	server.Handle(History, func(_ peer.ID, _ []byte) ([]byte, error) { calls.Add(1); return nil, nil })
 	want := fmt.Sprintf("/metis/%x/", auth.Instance[:])
-	if string(server.IDFor(status)) != want+"status/1.0.0" || string(server.publicPrefix()) != fmt.Sprintf("%s%x/%x/public", want, auth.ConsensusGenesis[:], auth.ExecutionGenesis[:]) {
-		t.Fatal("unexpected network namespace", server.IDFor(status), server.publicPrefix())
+	if string(status.ID()) != "/metis/status/1.0.0" || string(server.publicPrefix()) != fmt.Sprintf("%s%x/%x/public", want, auth.ConsensusGenesis[:], auth.ExecutionGenesis[:]) {
+		t.Fatal("unexpected network namespace", status.ID(), server.publicPrefix())
 	}
 	for _, tc := range []struct {
 		name   string
@@ -179,150 +128,20 @@ func TestStatusIdentity(t *testing.T) {
 			other := auth
 			tc.change(&other)
 			client := newNetworkPeer(t, other)
-			same := other.Instance == auth.Instance
-			if (client.IDFor(History) == server.IDFor(History)) != same || client.publicPrefix() == server.publicPrefix() {
-				t.Fatal("unexpected application or public namespace")
+			if client.publicPrefix() == server.publicPrefix() {
+				t.Fatal("shared public namespace")
 			}
 			if err := client.Connect(t.Context(), peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()}); err != nil {
 				t.Fatal(err)
 			}
-			_, err := client.Call(t.Context(), server.ID(), History, nil)
-			if err == nil || !strings.Contains(err.Error(), "status handshake:") || calls.Load() != 0 || server.BackgroundUsage().PeakStreams != 0 {
-				t.Fatalf("cross-network request: %v", err)
-			}
-			if same && !errors.Is(err, network.ErrReset) {
-				t.Fatalf("expected handshake reset: %v", err)
-			}
-			if !same && !strings.Contains(err.Error(), "protocols not supported") {
-				t.Fatalf("expected protocol rejection: %v", err)
+			_, _, err := client.RemoteProgress(t.Context(), server.ID())
+			if err == nil || calls.Load() != 0 || server.BackgroundUsage().PeakStreams != 0 {
+				t.Fatal("foreign network admitted")
 			}
 		})
 	}
 }
 
-func TestWrongStatusResponse(t *testing.T) {
-	auth := consensus.RouteAuthority{Instance: common.Hash{1}, ConsensusGenesis: common.Hash{2}, ExecutionGenesis: common.Hash{3}}
-	server, client := newNetworkPeer(t, auth), newNetworkPeer(t, auth)
-	if err := client.Connect(t.Context(), peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()}); err != nil {
-		t.Fatal(err)
-	}
-	server.handleStream(t.Context(), status, nil, func(_ context.Context, s network.Stream) error {
-		raw, err := readFrame(bufio.NewReader(s), requestFrame, 96, false)
-		if err != nil {
-			return err
-		}
-		want := make([]byte, 96)
-		want[0], want[32], want[64] = 1, 2, 3
-		if !bytes.Equal(raw, want) {
-			return errors.New("wrong Status field order")
-		}
-		raw[95] ^= 1
-		if err = writeFrame(s, responseFrame, raw, 96, false); err != nil {
-			return err
-		}
-		return writeFrame(s, terminalFrame, nil, 0, false)
-	})
-	for range 2 {
-		if _, err := client.Call(t.Context(), server.ID(), SubmitTransaction, nil); err == nil || err.Error() != "status handshake: network identity mismatch" {
-			t.Fatalf("foreign response: %v", err)
-		}
-	}
-}
-
-func TestInvalidStatusRequest(t *testing.T) {
-	server, client := newTransportPeer(t), newTransportPeer(t)
-	if err := client.Connect(t.Context(), peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()}); err != nil {
-		t.Fatal(err)
-	}
-	server.Handle(History, func(peer.ID, []byte) ([]byte, error) { return nil, nil })
-	// Negotiate the local namespace but send a different instance in the body.
-	wrong := make([]byte, 96)
-	wrong[0] = 1
-	for _, tc := range []struct {
-		name string
-		body []byte
-	}{
-		{"foreign instance", wrong}, {"short", make([]byte, 95)}, {"long", make([]byte, 97)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			requireStreamReset(t, client, server, status, tc.body)
-			requireStreamReset(t, client, server, History, nil)
-		})
-	}
-}
-
-// Hold the first Status stream open until every concurrent caller is waiting.
-type stalledStatusConn struct {
-	network.Conn
-	release  chan struct{}
-	attempts atomic.Int32
-	firstErr error
-}
-
-func (*stalledStatusConn) ID() string     { return "test-connection" }
-func (*stalledStatusConn) IsClosed() bool { return false }
-func (c *stalledStatusConn) NewStream(ctx context.Context) (network.Stream, error) {
-	attempt := c.attempts.Add(1)
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-c.release:
-		if attempt == 1 && c.firstErr != nil {
-			return nil, c.firstErr
-		}
-		return nil, network.ErrReset
-	}
-}
-
-func TestConcurrentStatusFailure(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h := new(Host)
-		h.identities.pending = make(map[string]*statusAttempt)
-		c := &stalledStatusConn{release: make(chan struct{})}
-		results := make(chan error, 4)
-		for range cap(results) {
-			go func() { results <- h.ensureStatus(t.Context(), c) }()
-		}
-		synctest.Wait()
-		close(c.release)
-		for range cap(results) {
-			if err := <-results; !errors.Is(err, network.ErrReset) {
-				t.Fatal(err)
-			}
-		}
-		if n := c.attempts.Load(); n != 1 {
-			t.Fatalf("concurrent callers opened %d Status streams, want 1", n)
-		}
-		if err := h.ensureStatus(t.Context(), c); !errors.Is(err, network.ErrReset) || c.attempts.Load() != 2 {
-			t.Fatalf("fresh call did not retry: %v", err)
-		}
-	})
-}
-
-func TestStatusCallerCancellation(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h := new(Host)
-		h.identities.pending = make(map[string]*statusAttempt)
-		c := &stalledStatusConn{release: make(chan struct{})}
-		ctx, cancel := context.WithCancel(t.Context())
-		first, second := make(chan error, 1), make(chan error, 1)
-		go func() { first <- h.ensureStatus(ctx, c) }()
-		synctest.Wait()
-		go func() { second <- h.ensureStatus(t.Context(), c) }()
-		synctest.Wait()
-		cancel()
-		if err := <-first; !errors.Is(err, context.Canceled) {
-			t.Fatal(err)
-		}
-		synctest.Wait()
-		close(c.release)
-		if err := <-second; !errors.Is(err, network.ErrReset) || c.attempts.Load() != 2 {
-			t.Fatalf("waiter lost its own attempt: %v", err)
-		}
-	})
-}
-
-// Discard everything after the chosen complete frame, leaving the Conn alive.
 type truncatedStatus struct {
 	network.Stream
 	remaining int
@@ -338,112 +157,6 @@ func (s *truncatedStatus) Write(b []byte) (int, error) {
 		s.remaining -= written
 	}
 	return len(b), nil
-}
-
-func TestStatusLostReverseCall(t *testing.T) {
-	for _, lost := range []string{"response", "terminal"} {
-		t.Run(lost, func(t *testing.T) {
-			a, b := newTransportPeer(t), newTransportPeer(t)
-			echo := func(_ peer.ID, body []byte) ([]byte, error) { return body, nil }
-			a.Handle(History, echo)
-			b.Handle(History, echo)
-			var keep bytes.Buffer
-			if lost == "terminal" {
-				if err := writeFrame(&keep, responseFrame, b.identity(), statusBytes, false); err != nil {
-					t.Fatal(err)
-				}
-			}
-			b.handleStream(t.Context(), status, nil, func(ctx context.Context, s network.Stream) error {
-				return b.acceptStatus(ctx, &truncatedStatus{s, keep.Len()})
-			})
-			if err := a.Connect(t.Context(), peer.AddrInfo{ID: b.ID(), Addrs: b.Addrs()}); err != nil {
-				t.Fatal(err)
-			}
-			c := a.Network().ConnsToPeer(b.ID())[0]
-			if _, err := a.Call(t.Context(), b.ID(), History, nil); !errors.Is(err, io.EOF) {
-				t.Fatalf("truncated Status: %v", err)
-			}
-			if !b.identities.valid(b.Network().ConnsToPeer(a.ID())[0], inboundVerified) {
-				t.Fatal("valid request lost admission")
-			}
-			for range 2 {
-				got, err := b.Call(t.Context(), a.ID(), History, []byte("reverse"))
-				if err != nil || string(got) != "reverse" || c.IsClosed() {
-					t.Fatalf("reverse on original connection: %q %v", got, err)
-				}
-			}
-			if _, err := a.Call(t.Context(), b.ID(), History, nil); !errors.Is(err, io.EOF) {
-				t.Fatalf("inbound Status authorized outbound call: %v", err)
-			}
-			b.handleStream(t.Context(), status, nil, b.acceptStatus)
-			if _, err := a.Call(t.Context(), b.ID(), History, nil); err != nil || c.IsClosed() {
-				t.Fatalf("retry: %v", err)
-			}
-		})
-	}
-}
-
-func TestSimultaneousBidirectionalStatus(t *testing.T) {
-	a, b := newTransportPeer(t), newTransportPeer(t)
-	if err := a.Connect(t.Context(), peer.AddrInfo{ID: b.ID(), Addrs: b.Addrs()}); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), requestTimeout)
-	defer cancel()
-	var both atomic.Int32
-	ready := make(chan struct{})
-	for _, h := range []*Host{a, b} {
-		h.Handle(History, func(peer.ID, []byte) ([]byte, error) { return nil, nil })
-		h.handleStream(ctx, status, nil, func(ctx context.Context, s network.Stream) error {
-			if both.Add(1) == 2 {
-				close(ready)
-			}
-			select {
-			case <-ready:
-				return h.acceptStatus(ctx, s)
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		})
-	}
-	var group errgroup.Group
-	for range 2 {
-		group.Go(func() error { _, err := a.Call(ctx, b.ID(), History, nil); return err })
-		group.Go(func() error { _, err := b.Call(ctx, a.ID(), History, nil); return err })
-	}
-	if err := group.Wait(); err != nil || both.Load() != 2 {
-		t.Fatalf("exchanges=%d: %v", both.Load(), err)
-	}
-}
-
-// Model a transport timer firing before the context timer becomes observable.
-type pendingDeadline struct {
-	context.Context
-	at time.Time
-}
-
-func (c pendingDeadline) Deadline() (time.Time, bool) { return c.at, true }
-
-func TestStatusShortDeadlineLongWaiter(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h := new(Host)
-		h.identities.pending = make(map[string]*statusAttempt)
-		c := &stalledStatusConn{release: make(chan struct{}), firstErr: os.ErrDeadlineExceeded}
-		short := pendingDeadline{t.Context(), time.Now().Add(time.Second)}
-		first, second := make(chan error, 1), make(chan error, 1)
-		go func() { first <- h.ensureStatus(short, c) }()
-		synctest.Wait()
-		go func() { second <- h.ensureStatus(t.Context(), c) }()
-		synctest.Wait()
-		time.Sleep(time.Until(short.at))
-		close(c.release)
-		if err := <-first; !errors.Is(err, os.ErrDeadlineExceeded) {
-			t.Fatal(err)
-		}
-		if err := <-second; !errors.Is(err, network.ErrReset) || c.attempts.Load() != 2 {
-			t.Fatalf("waiter lost its retry: %v", err)
-		}
-	})
 }
 
 type firstWriteStream struct {
@@ -464,7 +177,7 @@ func TestKnownProtocolNegotiation(t *testing.T) {
 	a, b := newTransportPeer(t), newTransportPeer(t)
 	for _, m := range []method{Chunk, Open, deliveryStream} {
 		// Exercise multistream independently of the core-only Circuit gate.
-		b.SetStreamHandler(b.IDFor(m), func(s network.Stream) {
+		b.SetStreamHandler(m.ID(), func(s network.Stream) {
 			defer func() { _ = s.Close() }()
 			body, err := readFrame(bufio.NewReader(s), requestFrame, m.requestLimit, false)
 			if err == nil {
@@ -476,9 +189,12 @@ func TestKnownProtocolNegotiation(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := a.Network().ConnsToPeer(b.ID())[0]
+	if err := a.waitReady(ctx, c); err != nil {
+		t.Fatal(err)
+	}
 	for _, m := range []method{status, Chunk, Open, deliveryStream} {
 		t.Run(m.name, func(t *testing.T) {
-			id := a.IDFor(m)
+			id := m.ID()
 			if err := a.Peerstore().AddProtocols(b.ID(), id); err != nil {
 				t.Fatal(err)
 			}
@@ -496,7 +212,11 @@ func TestKnownProtocolNegotiation(t *testing.T) {
 			if (len(trace.first) != 0) != explicit {
 				t.Fatalf("negotiation before first write, want %t", explicit)
 			}
-			body := a.identity()
+			local := a.localStatus()
+			body, err := protocol.MarshalSSZ(&local)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if err := writeFrame(stream, requestFrame, body, m.requestLimit, false); err != nil {
 				t.Fatal(err)
 			}
@@ -522,5 +242,241 @@ func TestKnownProtocolNegotiation(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func connectStatus(t *testing.T, a, b *Host) network.Conn {
+	t.Helper()
+	if err := a.Connect(t.Context(), peer.AddrInfo{ID: b.ID(), Addrs: b.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	conns := a.Network().ConnsToPeer(b.ID())
+	if len(conns) != 1 {
+		t.Fatal("missing connection")
+	}
+	if err := a.waitReady(t.Context(), conns[0]); err != nil {
+		t.Fatal(err)
+	}
+	return conns[0]
+}
+
+func waitProgress(t *testing.T, a, b *Host, want protocol.Head, limit time.Duration) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), limit)
+	defer cancel()
+	for {
+		got, _, err := a.RemoteProgress(ctx, b.ID())
+		if err == nil && got == want {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("got %+v err=%v want %+v", got, err, want)
+		case <-a.Progress():
+		}
+	}
+}
+
+func TestStatusLostReverseCall(t *testing.T) {
+	for _, mode := range []string{"response", "terminal", "wrong identity", "short", "timeout"} {
+		t.Run(mode, func(t *testing.T) {
+			a, b := newTransportPeer(t), newTransportPeer(t)
+			started := make(chan *connectionState, 1)
+			b.handleStream(t.Context(), status, nil, func(ctx context.Context, s network.Stream) error {
+				st := b.track(s.Conn())
+				started <- st
+				switch mode {
+				case "timeout":
+					<-st.ctx.Done()
+					return ctx.Err()
+				case "wrong identity", "short":
+					body, err := readFrame(bufio.NewReader(s), requestFrame, statusBytes, false)
+					if err != nil {
+						return err
+					}
+					if mode == "short" {
+						body = body[:247]
+					} else {
+						body[95] ^= 1
+					}
+					if err = writeFrame(s, responseFrame, body, statusBytes, false); err != nil {
+						return err
+					}
+					return writeFrame(s, terminalFrame, nil, 0, false)
+				}
+				n := 0
+				if mode == "terminal" {
+					var frame bytes.Buffer
+					if err := writeFrame(&frame, responseFrame, make([]byte, 248), statusBytes, false); err != nil {
+						return err
+					}
+					n = frame.Len()
+				}
+				return b.acceptStatus(ctx, &truncatedStatus{s, n})
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+			_ = a.Connect(ctx, peer.AddrInfo{ID: b.ID(), Addrs: b.Addrs()})
+			select {
+			case st := <-started:
+				select {
+				case <-ctx.Done():
+					t.Fatal("failed connection survived")
+				case <-st.ctx.Done():
+				}
+			case <-ctx.Done():
+				t.Fatal("no handshake")
+			}
+			if _, _, err := a.RemoteProgress(ctx, b.ID()); err == nil {
+				t.Fatal("bad connection admitted")
+			}
+		})
+	}
+}
+
+func TestStatusCallerCancellation(t *testing.T) {
+	a, b := newTransportPeer(t), newTransportPeer(t)
+	before := make(chan struct{})
+	resume := make(chan struct{})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	b.handleStream(ctx, status, nil, func(ctx context.Context, s network.Stream) error {
+		close(before)
+		select {
+		case <-resume:
+			return b.acceptStatus(ctx, s)
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	var calls atomic.Int32
+	a.Handle(History, func(peer.ID, []byte) ([]byte, error) { calls.Add(1); return nil, nil })
+	if err := a.Connect(ctx, peer.AddrInfo{ID: b.ID(), Addrs: b.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-before:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	c := a.Network().ConnsToPeer(b.ID())[0]
+	deadline, expire := context.WithTimeout(ctx, 10*time.Millisecond)
+	defer expire()
+	if err := a.waitReady(deadline, c); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	short, stop := context.WithCancel(ctx)
+	stop()
+	if err := a.waitReady(short, c); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	// A separately negotiated reverse stream can overtake the Status terminal.
+	s, err := b.NewStream(ctx, a.ID(), History.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	if err = writeFrame(s, requestFrame, nil, controlLimit, false); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 0 || a.BackgroundUsage().PeakStreams != 0 {
+		t.Fatal("early admission")
+	}
+	close(resume)
+	if err = a.waitReady(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = readFrame(bufio.NewReader(s), responseFrame, controlLimit, false); err != nil || calls.Load() != 1 {
+		t.Fatalf("reverse call %v", err)
+	}
+}
+
+func TestHeadUpdateFanout(t *testing.T) {
+	a, b, c := newTransportPeer(t), newTransportPeer(t), newTransportPeer(t)
+	var received atomic.Int32
+	b.handleStream(t.Context(), headUpdate, nil, func(ctx context.Context, s network.Stream) error {
+		received.Add(1)
+		return b.receiveUpdate(ctx, s)
+	})
+	connectStatus(t, a, b)
+	connectStatus(t, c, a)
+	h := protocol.Head{H: 1, E: 1, Time: 99, ConsensusRoot: common.Hash{1}, ExecutionHash: common.Hash{2}, ExecutionRoot: common.Hash{3}}
+	a.Update(consensus.RouteAuthority{Head: h})
+	waitProgress(t, b, a, h, time.Second)
+	waitProgress(t, c, a, h, time.Second)
+	for i := uint64(2); i <= 100; i++ {
+		h.H = i
+		a.Update(consensus.RouteAuthority{Head: h})
+	}
+	waitProgress(t, b, a, h, time.Second)
+	waitProgress(t, c, a, h, time.Second)
+	if n := received.Load(); n != 2 {
+		t.Fatalf("got %d updates", n)
+	}
+	if b.localStatus().Head.H != 0 {
+		t.Fatal("remote state installed")
+	}
+}
+
+func TestStatusSilentRefresh(t *testing.T) {
+	a, b := newTransportPeer(t), newTransportPeer(t)
+	dropped := make(chan struct{}, 1)
+	b.handleStream(t.Context(), headUpdate, nil, func(context.Context, network.Stream) error { signal(dropped); return errors.New("lost update") })
+	connectStatus(t, a, b)
+	h := protocol.Head{H: 100}
+	start := time.Now()
+	a.Update(consensus.RouteAuthority{Head: h})
+	select {
+	case <-dropped:
+	case <-time.After(time.Second):
+		t.Fatal("update missing")
+	}
+	waitProgress(t, b, a, h, statusRefreshInterval+statusRefreshTimeout)
+	if elapsed := time.Since(start); elapsed < statusRefreshInterval-time.Second {
+		t.Fatalf("premature refresh %v", elapsed)
+	}
+}
+
+func TestStatusConcurrentRefresh(t *testing.T) {
+	a, b := newTransportPeer(t), newTransportPeer(t)
+	c := connectStatus(t, a, b)
+	st := a.track(c)
+	started := make(chan struct{})
+	resume := make(chan struct{})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	b.handleStream(ctx, status, nil, func(ctx context.Context, s network.Stream) error {
+		raw, err := readFrame(bufio.NewReader(s), requestFrame, statusBytes, false)
+		if err != nil {
+			return err
+		}
+		close(started)
+		select {
+		case <-resume:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if err = writeFrame(s, responseFrame, raw, statusBytes, false); err != nil {
+			return err
+		}
+		return writeFrame(s, terminalFrame, nil, 0, false)
+	})
+	a.RequestRefresh(b.ID())
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	h := protocol.Head{H: 2}
+	b.Update(consensus.RouteAuthority{Head: h})
+	waitProgress(t, a, b, h, time.Second)
+	close(resume)
+	// Apply the stale response with its original generation deterministically too.
+	a.observe(st, protocol.Head{}, statusReply, 1)
+	if got, _, err := a.RemoteProgress(ctx, b.ID()); err != nil || got != h {
+		t.Fatalf("late status overwrote H2: %v %v", got, err)
 	}
 }

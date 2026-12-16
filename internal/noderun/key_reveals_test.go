@@ -8,7 +8,6 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"os"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -336,7 +335,7 @@ func TestKeyRevealPropagation(t *testing.T) {
 	if err := foreign.Connect(ctx, gateways[1]); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := foreign.FetchKeyRevealInventory(ctx, gateways[1].ID, protocol.KeyRevealCommitment{}); err == nil || !strings.Contains(err.Error(), "protocols not supported") {
-		t.Fatalf("cross-instance inventory must fail protocol negotiation: %v", err)
+	if _, err := foreign.FetchKeyRevealInventory(ctx, gateways[1].ID, protocol.KeyRevealCommitment{}); err == nil {
+		t.Fatalf("cross-instance inventory passed connection admission: %v", err)
 	}
 }

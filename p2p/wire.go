@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -34,6 +35,17 @@ type method struct {
 	compressRequest, compressResponse bool
 }
 
+func (m method) inboundTimeout() time.Duration {
+	switch m {
+	case status:
+		return statusRefreshTimeout
+	case headUpdate:
+		return headUpdateSendTimeout
+	default:
+		return 10 * time.Second
+	}
+}
+
 // Two publication offsets plus the bounded route and signed replay inputs.
 const replayPublicationLimit = 8 + signedRouteSSZLimit + signedReplayLimit
 
@@ -44,7 +56,7 @@ var (
 	register    = method{"routing/register", methodV1, controlLimit, controlLimit, false, false}
 	lookup      = method{"routing/lookup", methodV1, controlLimit, controlLimit, false, false}
 	status      = method{"status", methodV1, statusBytes, statusBytes, false, false}
-	headQuery   = method{"history/head", methodV1, 0, controlLimit, false, false}
+	headUpdate  = method{"head-update", methodV1, headBytes, 0, false, false}
 	Open        = method{"auction/open", methodV1, controlLimit, controlLimit, false, false}
 	BidUpdate   = method{"auction/bid-update", methodV1, 8 + signedRouteSSZLimit + controlLimit, 1, false, false}
 	l1Witness   = method{"auction/l1-witness", methodV1, controlLimit, storage.ReplaySourceLimit, false, true}

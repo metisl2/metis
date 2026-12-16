@@ -1,0 +1,36 @@
+{
+  "method": "/metis/<method>/<version>",
+  "negotiation": "exact",
+  "publicPrefix": "/metis/<NetworkInstanceID>/<ConsensusGenesisID>/<ExecutionGenesisHash>/public",
+  "publicEncoding": "lowercase hex without 0x, 64 digits per component",
+  "admission": "one initial dialer exchange per secure connection, both directions",
+  "identity": ["NetworkInstanceID", "ConsensusGenesisID", "ExecutionGenesisHash"],
+  "ssz": {
+    "Head": ["H:uint64", "E:uint64", "Time:uint64", "BlockID:Bytes32", "ConsensusRoot:Bytes32", "ExecutionHash:Bytes32", "ExecutionRoot:Bytes32"],
+    "Status": ["NetworkInstanceID:Bytes32", "ConsensusGenesisID:Bytes32", "ExecutionGenesisHash:Bytes32", "Head:Head"]
+  },
+  "methods": {
+    "/metis/status/1.0.0": {
+      "codec": "NONE",
+      "frames": ["Request:Status", "Response:Status", "Terminal"],
+      "payloadBytes": 248,
+      "refresh": true
+    },
+    "/metis/head-update/1.0.0": {
+      "codec": "NONE",
+      "frames": ["Request:Head"],
+      "payloadBytes": 152,
+      "delivery": "latest installed snapshot on every Ready connection, one way"
+    }
+  },
+  "localDefaultsMillis": {
+    "statusHandshakeTimeout": 2000,
+    "headUpdateMinInterval": 100,
+    "headUpdateSendTimeout": 500,
+    "statusRefreshInterval": 12000,
+    "statusRefreshTimeout": 2000,
+    "statusRefreshMinInterval": 1000,
+    "syncRetryInitialInterval": 250,
+    "syncRetryMaxInterval": 4000
+  }
+}

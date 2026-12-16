@@ -113,7 +113,8 @@ func (g coreGate) InterceptUpgraded(c network.Conn) (bool, control.DisconnectRea
 type Host struct {
 	metrics                            atomic.Pointer[telemetry.Node]
 	publishing                         sync.Mutex
-	identities                         connectionIdentities
+	connections                        map[string]*connectionState
+	progress                           chan struct{}
 	witnesses                          witnessStage
 	background                         backgroundBudget
 	servicing                          sync.WaitGroup
@@ -175,7 +176,7 @@ func NewHost(key crypto.PrivKey, authority consensus.RouteAuthority, listen, tcp
 	perPeer := limits.ProtocolPeerBaseLimit
 	perPeer.Memory = streamMemory
 	for _, m := range []method{Recover, Publish, deliveryStream} {
-		limits.AddProtocolPeerLimit(h.IDFor(m), perPeer, limits.ProtocolPeerLimitIncrease)
+		limits.AddProtocolPeerLimit(m.ID(), perPeer, limits.ProtocolPeerLimitIncrease)
 	}
 	manager, err := rcmgr.NewResourceManager(rcmgr.NewFixedLimiter(limits.AutoScale()))
 	if err != nil {
@@ -186,14 +187,7 @@ func NewHost(key crypto.PrivKey, authority consensus.RouteAuthority, listen, tcp
 	if err != nil {
 		return nil, err
 	}
-	h.identities.verified = make(map[string]statusDirection)
-	h.identities.pending = make(map[string]*statusAttempt)
-	h.Network().Notify(&network.NotifyBundle{DisconnectedF: func(_ network.Network, c network.Conn) {
-		h.identities.Lock()
-		delete(h.identities.verified, c.ID())
-		h.identities.Unlock()
-	}})
-	h.handleStream(context.Background(), status, nil, h.acceptStatus)
+	h.startProgress()
 	if gateway {
 		res := relay.DefaultResources()
 		// The relay quota covers cumulative circuit traffic across streams.
@@ -240,6 +234,9 @@ func publicAddresses(local, announced []ma.Multiaddr) []ma.Multiaddr {
 func (h *Host) Close() error {
 	h.lock.Lock()
 	h.closing = true
+	for _, st := range h.connections {
+		st.cancel()
+	}
 	h.lock.Unlock()
 	defer func() {
 		h.servicing.Wait()
@@ -260,7 +257,14 @@ func (h *Host) active(p peer.ID) (protocol.RouteIdentity, bool) {
 }
 func (h *Host) Update(a consensus.RouteAuthority) {
 	h.lock.Lock()
+	changed := h.authority.Head != a.Head
 	h.authority = a
+	if changed {
+		for _, state := range h.connections {
+			signal(state.send)
+		}
+		signal(h.progress)
+	}
 	stale := h.pruneRoutes("", routeTime())
 	h.lock.Unlock()
 	for _, c := range stale {
@@ -296,16 +300,12 @@ func (h *Host) AllowConnect(p peer.ID, _ ma.Multiaddr, d peer.ID) bool {
 	return ok && other && a.Role != b.Role
 }
 
-func (h *Host) instancePrefix() libprotocol.ID {
-	return libprotocol.ID(fmt.Sprintf("/metis/%x/", h.instance[:]))
-}
-
-func (h *Host) IDFor(m method) libprotocol.ID {
-	return h.instancePrefix() + libprotocol.ID(m.name+"/"+m.version)
+func (m method) ID() libprotocol.ID {
+	return libprotocol.ID("/metis/" + m.name + "/" + m.version)
 }
 
 func (h *Host) publicPrefix() libprotocol.ID {
-	return h.instancePrefix() + libprotocol.ID(fmt.Sprintf("%x/%x/public", h.consensusGenesis[:], h.executionGenesis[:]))
+	return libprotocol.ID(fmt.Sprintf("/metis/%x/%x/%x/public", h.instance[:], h.consensusGenesis[:], h.executionGenesis[:]))
 }
 
 func (h *Host) Handle(m method, fn func(peer.ID, []byte) ([]byte, error)) {
@@ -315,7 +315,7 @@ func (h *Host) handle(parent context.Context, m method, fn func(context.Context,
 	h.handleStream(parent, m, nil, func(ctx context.Context, s network.Stream) error { return h.serve(ctx, s, m, fn) })
 }
 func (h *Host) handleStream(parent context.Context, m method, allowPeer func(peer.ID) bool, fn func(context.Context, network.Stream) error) {
-	h.SetStreamHandler(h.IDFor(m), func(s network.Stream) {
+	h.SetStreamHandler(m.ID(), func(s network.Stream) {
 		ctx, finish := h.request(parent, m, "inbound")
 		result := "rejected"
 		defer func() { finish(result) }()
@@ -329,7 +329,7 @@ func (h *Host) handleStream(parent context.Context, m method, allowPeer func(pee
 		h.servicing.Add(1)
 		h.lock.Unlock()
 		defer h.servicing.Done()
-		if (m != status && !h.identities.valid(s.Conn(), inboundVerified)) || !h.allowsStream(s, m, allowPeer) {
+		if (m != status && h.waitReady(ctx, s.Conn()) != nil) || !h.allowsStream(s, m, allowPeer) {
 			_ = s.Reset()
 			return
 		}
@@ -348,7 +348,7 @@ func (h *Host) handleStream(parent context.Context, m method, allowPeer func(pee
 		if release != nil {
 			defer release()
 		}
-		deadline := time.Now().Add(10 * time.Second)
+		deadline := time.Now().Add(m.inboundTimeout())
 		if err = s.SetDeadline(deadline); err == nil && m == BidUpdate {
 			if cutoff, ok := ctx.Deadline(); ok && cutoff.Before(deadline) {
 				err = s.SetReadDeadline(cutoff)
@@ -567,12 +567,12 @@ func (h *Host) dialCircuit(ctx context.Context, g peer.AddrInfo, p peer.ID, pref
 		return slices.ContainsFunc(info.Addrs, func(addr ma.Multiaddr) bool { return addr.Equal(c.RemoteMultiaddr()) })
 	}
 	if preferred != nil && preferred.RemotePeer() == p && !preferred.IsClosed() && matches(preferred) {
-		return preferred, h.ensureStatus(ctx, preferred)
+		return preferred, h.waitReady(ctx, preferred)
 	}
 	conns := h.Network().ConnsToPeer(p)
 	for _, c := range conns {
 		if !c.IsClosed() && matches(c) {
-			return c, h.ensureStatus(ctx, c)
+			return c, h.waitReady(ctx, c)
 		}
 	}
 	// Only replace other paths if Connect must actually dial this Gateway.
@@ -587,7 +587,7 @@ func (h *Host) dialCircuit(ctx context.Context, g peer.AddrInfo, p peer.ID, pref
 	}
 	for _, c := range h.Network().ConnsToPeer(p) {
 		if matches(c) {
-			return c, h.ensureStatus(ctx, c)
+			return c, h.waitReady(ctx, c)
 		}
 	}
 	return nil, network.ErrNoConn

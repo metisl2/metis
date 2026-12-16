@@ -239,7 +239,7 @@ func TestDedicatedRelays(t *testing.T) {
 		}, nil)
 		circuit := AuctionCircuit{Host: cores[0], Gateways: gs, Target: 0, Route: routes[0]}
 		circuit.PrepareBids(ctx)
-		if conns := cores[0].Network().ConnsToPeer(cores[1].ID()); len(conns) != 1 || !cores[0].identities.valid(conns[0], outboundVerified) {
+		if conns := cores[0].Network().ConnsToPeer(cores[1].ID()); len(conns) != 1 || !cores[0].isReady(conns[0]) {
 			t.Fatal("primary circuit did not complete Status before Open")
 		}
 		receipts := 0
@@ -262,7 +262,7 @@ func TestDedicatedRelays(t *testing.T) {
 		if err := circuit.PrepareRecovery(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if conns := cores[0].Network().ConnsToPeer(cores[1].ID()); len(conns) != 1 || !cores[0].identities.valid(conns[0], outboundVerified) {
+		if conns := cores[0].Network().ConnsToPeer(cores[1].ID()); len(conns) != 1 || !cores[0].isReady(conns[0]) {
 			t.Fatal("recovery circuit did not complete Status")
 		}
 	})
@@ -582,7 +582,7 @@ func TestDedicatedRelays(t *testing.T) {
 	}
 	closed, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	if _, err := cores[0].Call(closed, cores[1].ID(), headQuery, nil); err == nil {
+	if _, err := cores[0].Call(closed, cores[1].ID(), History, nil); err == nil {
 		t.Fatal("core reachable with both relays down")
 	}
 }

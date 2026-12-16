@@ -36,8 +36,8 @@ func TestKeyRevealProtocolNegotiation(t *testing.T) {
 		{PublicKeysByID, "public-keys/get"},
 	} {
 		t.Run(tc.wire, func(t *testing.T) {
-			want := libprotocol.ID(fmt.Sprintf("/metis/%x/%s/1.0.0", auth.Instance[:], tc.wire))
-			if got := server.IDFor(tc.method); got != want {
+			want := libprotocol.ID(fmt.Sprintf("/metis/%s/1.0.0", tc.wire))
+			if got := tc.method.ID(); got != want {
 				t.Fatalf("method ID %q, want %q", got, want)
 			}
 			if tc.method.compressRequest || tc.method.compressResponse || !keyRevealMethod(tc.method) {

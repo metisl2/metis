@@ -8,8 +8,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -49,6 +49,8 @@ func TestSyncForkEvidence(t *testing.T) {
 			if err := remote.bootstrap(t.Context(), dir, 2); err != nil {
 				t.Fatal(err)
 			}
+			// The advertised target must advance before injecting the wrong-height reply.
+			awaitRemoteHead(t, local.host, info.ID, remote.commonHead())
 			remote.history.ServeSignedReplay(func(uint64) (storage.SignedReplay, error) {
 				return remote.node.ExportSignedReplay(1)
 			})
@@ -138,7 +140,7 @@ func TestOpenCatchesUpThroughSecondGateway(t *testing.T) {
 		}
 		local.gateways = append(local.gateways, info)
 	}
-	open := protocol.SignedOpen{Open: protocol.Open{Parent: second.node.Head()}}
+	open := protocol.SignedOpen{Open: protocol.Open{Parent: second.node.Head(), BidDeadline: (wallClock{}).Now() + consensus.BidWindowSeconds}}
 	if _, err := local.receiveOpen(t.Context(), first.host.ID(), protocol.SignedRoute{}, &open); err == nil {
 		t.Fatal("unsigned Open received a bid")
 	}
@@ -151,12 +153,6 @@ func TestValidatorPublishesPrunedHistory(t *testing.T) {
 	t.Chdir("../..")
 	nodes := archivedServices(t, "consensus", "consensus")
 	validator, gateway := nodes[0], nodes[1]
-	if err := validator.bootstrap(t.Context(), unpackHistory(t, "consensus"), 2); err != nil {
-		t.Fatal(err)
-	}
-	if err := validator.node.PruneWitnesses(1, 2); err != nil {
-		t.Fatal(err)
-	}
 	key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{1}, 32))
 	if err != nil {
 		t.Fatal(err)
@@ -170,6 +166,25 @@ func TestValidatorPublishesPrunedHistory(t *testing.T) {
 	if err := validator.host.Connect(t.Context(), addr); err != nil {
 		t.Fatal(err)
 	}
+	q := make(syncSchedule)
+	if err := validator.scheduledSync(t.Context(), addr, true, q); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-validator.host.Progress():
+	default:
+	}
+	if err := validator.bootstrap(t.Context(), unpackHistory(t, "consensus"), 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := validator.node.PruneWitnesses(1, 2); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-validator.host.Progress():
+	default:
+		t.Fatal("install did not wake publication")
+	}
 	replay, err := validator.node.ExportSignedReplay(2)
 	if err != nil {
 		t.Fatal(err)
@@ -181,7 +196,7 @@ func TestValidatorPublishesPrunedHistory(t *testing.T) {
 	if _, err := validator.host.Call(t.Context(), addr.ID, p2p.Publish, unsignedRoute); err == nil || gateway.commonHead().H != 1 {
 		t.Fatalf("Gateway accepted publication without an authorized route: %v", err)
 	}
-	if err := validator.synchronize(t.Context(), addr, true); err != nil {
+	if err := validator.scheduledSync(t.Context(), addr, true, q); err != nil {
 		t.Fatalf("publish H2 to Gateway at H%d: %v", gateway.commonHead().H, err)
 	}
 	if got, want := gateway.commonHead(), validator.commonHead(); got != want || got.H != 2 {
@@ -260,7 +275,7 @@ func TestCrossNetworkHistory(t *testing.T) {
 	if err := foreign.host.Connect(t.Context(), addr); err != nil {
 		t.Fatal(err)
 	}
-	if err := foreign.synchronize(t.Context(), addr, false); err == nil || !strings.Contains(err.Error(), "protocols not supported") || foreign.node.Head().H != 0 {
+	if err := foreign.synchronize(t.Context(), addr, false); err == nil || foreign.node.Head().H != 0 {
 		t.Fatalf("cross-network history: head %v, error %v", foreign.node.Head(), err)
 	}
 }
@@ -304,4 +319,25 @@ func TestOperatorRouteRenewal(t *testing.T) {
 	if _, err := s.operatorRoute(t.Context(), auth, got, renewAt+1); !errors.Is(err, consensus.ErrRouteSignerUnauthorized) {
 		t.Fatalf("cached route survived revocation: %v", err)
 	}
+}
+
+func awaitRemoteHead(t *testing.T, h *p2p.Host, id peer.ID, want protocol.Head) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	for {
+		got, _, err := h.RemoteProgress(ctx, id)
+		if err == nil && got == want {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("remote progress H=%d want %d: %v", got.H, want.H, err)
+		case <-h.Progress():
+		}
+	}
+}
+
+func (s *service) synchronize(ctx context.Context, g peer.AddrInfo, validator bool) error {
+	return s.scheduledSync(ctx, g, validator, make(syncSchedule))
 }

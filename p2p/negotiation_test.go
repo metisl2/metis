@@ -26,7 +26,7 @@ func BenchmarkStreamNegotiation(b *testing.B) {
 	}
 	h := Host{Host: client}
 	for _, m := range []method{Open, Chunk} {
-		server.SetStreamHandler(h.IDFor(m), func(s network.Stream) {
+		server.SetStreamHandler(m.ID(), func(s network.Stream) {
 			defer func() { _ = s.Close() }()
 			data, err := readFrame(bufio.NewReader(s), requestFrame, controlLimit, false)
 			if err == nil {
@@ -50,7 +50,7 @@ func BenchmarkStreamNegotiation(b *testing.B) {
 	}
 	c := client.Network().ConnsToPeer(server.ID())[0]
 	for _, m := range []method{Open, Chunk} {
-		id := h.IDFor(m)
+		id := m.ID()
 		for _, mode := range []string{"explicit", "known"} {
 			b.Run(m.name+"/"+mode, func(b *testing.B) {
 				for b.Loop() {

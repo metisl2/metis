@@ -13,6 +13,12 @@ node tools/devnet/network.mjs status
 
 Wait for the Validator, both Sequencers and both Relays to report heads. If a member reports `starting or unavailable`, check its startup before using it for an export. Keep the network running for the [transaction example](#send-a-local-transaction).
 
+### Check connection progress
+
+Build and restart all members together when switching to the [connection Status protocol](../design/network/transport.md#42-status-and-capability-negotiation). The old instance-prefixed methods cannot interoperate. Keep existing Genesis and data directories for the same network. No operator timeout settings are required. A different instance or Genesis closes the connection.
+
+For an isolated measurement use `make devnet-fixture-build` and `node integration/devnet/progress-check.mjs`. Supply an unused base port as the optional first argument if 27820 is occupied. The check starts five local members with the source-history fixture, waits for H23 on all five and prints twenty block intervals, nearest-rank percentiles in milliseconds and failed Auction attempts. It stops these members and removes its temporary directory. For an existing deployment compare the [Status and HeadUpdate metrics](node-observability.md#networking-and-resources) with installed heights. An idle connection can refresh after 12 seconds even when there are no new blocks.
+
 ### Exercise member restarts and export history
 
 ```sh
