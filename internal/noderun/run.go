@@ -373,16 +373,29 @@ func (s *service) produce(ctx context.Context, r protocol.SignedRoute, q syncSch
 	s.mu.Lock()
 	auth := s.node.RouteAuthority()
 	s.mu.Unlock()
+	started := time.Now()
+	prepCtx, finish := telemetry.Start(ctx, "auction", "prepare")
 	var prepare sync.WaitGroup
+	var slowest time.Duration
+	var timing sync.Mutex
 	var offers []consensus.Offer
 	for idx := range auth.Sequencers {
 		circuit := p2p.AuctionCircuit{
 			Host: s.host, Gateways: s.gateways, Target: idx, Route: r,
 		}
-		prepare.Go(func() { circuit.PrepareBids(ctx) })
+		prepare.Go(func() {
+			start := time.Now()
+			circuit.PrepareBids(prepCtx)
+			elapsed := time.Since(start)
+			timing.Lock()
+			slowest = max(slowest, elapsed)
+			timing.Unlock()
+		})
 		offers = append(offers, consensus.Offer{Index: idx, Direct: &circuit})
 	}
 	prepare.Wait()
+	finish(telemetry.Result(ctx.Err()))
+	telemetry.Log(ctx, slog.LevelInfo, "auction prepared", "targets", len(offers), "slowest_us", slowest.Microseconds(), "elapsed_us", time.Since(started).Microseconds())
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.node.Head() != auth.Head {
