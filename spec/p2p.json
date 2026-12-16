@@ -28,6 +28,13 @@
     "freshOpen": "check every admitted fresh connection and full Head revision against the installed parent, require a reconciled Gateway",
     "signedReplaySharing": ["peerID", "height"],
     "replayWait": "service-owned step per installed parent, independent waiter deadlines, recheck token and parent before commit, verify late overlaps",
+    "syncRetry": {
+      "download": ["peerID", "service", "parentBlockID", "nextHeight"],
+      "publication": ["gatewayPeerID", "nextPublicationHeight"],
+      "baseMillis": [250, 500, 1000, 2000, 4000],
+      "sample": "uniform once per failure from 0.8 * base to min(1.2 * base, 4000 ms), including 3200-4000 ms at the cap",
+      "productionRecheck": "a changed claim can be checked immediately without advancing the ordinary deadline"
+    },
     "historyRetryWithoutRefresh": ["observed signed height ahead of honest source", "background admission pressure", "stream reset", "caller cancellation"],
     "auxiliaryProviders": {
       "records": ["history/availability", "history/replay-records", "history/chunk"],

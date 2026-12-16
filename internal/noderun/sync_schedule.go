@@ -3,6 +3,8 @@ package noderun
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
+	"slices"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -29,45 +31,104 @@ type syncAttempt struct {
 	paths              []pathCheck
 	noHeaders, waiting bool
 	target             syncTarget
-	next               time.Time
-	delay              time.Duration
+	gapRetry
 }
-type syncSchedule map[peer.ID]syncAttempt
+type gapRetry struct {
+	next  time.Time
+	delay time.Duration
+}
+type syncSchedule struct {
+	attempts         map[peer.ID]syncAttempt
+	timer            *time.Timer
+	productionChecks uint64
+	sample           func(time.Duration) time.Duration
+}
 
-func (q syncSchedule) due(id peer.ID, target syncTarget) (bool, bool) {
-	a, ok := q[id]
-	if !ok || a.target != target {
+func newSyncSchedule() *syncSchedule {
+	return &syncSchedule{
+		attempts: make(map[peer.ID]syncAttempt),
+		sample: func(base time.Duration) time.Duration {
+			lo, hi := retryBounds(base)
+			return lo + rand.N(hi-lo+1) // #nosec G404 -- local scheduling jitter only
+		},
+	}
+}
+
+func retryBounds(base time.Duration) (time.Duration, time.Duration) {
+	return base - base/5, min(base+base/5, syncRetryMaxInterval)
+}
+
+// A remote tip is a hint, not the identity of the missing object.
+// Publication advances from the destination's last installed record.
+func (a syncAttempt) sameGap(target syncTarget) bool {
+	old := a.target
+	if old.connection != target.connection && !slices.ContainsFunc(a.paths, func(p pathCheck) bool { return p.sample.Connection == target.connection }) {
+		return false
+	}
+	if old.publish && old.local.H > old.remote.H {
+		return target.publish && target.local.H > target.remote.H && old.remote.H == target.remote.H && old.remote.BlockID == target.remote.BlockID
+	}
+	if target.publish && target.local.H > target.remote.H {
+		return false
+	}
+	return old.local.BlockID == target.local.BlockID && old.local.H == target.local.H && old.publish == target.publish
+}
+
+func (q *syncSchedule) due(id peer.ID, target syncTarget) (bool, bool) {
+	a, ok := q.attempts[id]
+	if !ok {
 		return true, false
 	}
 	if a.next.IsZero() {
-		return false, true
+		return a.target != target, a.target == target
+	}
+	if !a.sameGap(target) || (target.publish && (target.remote != a.target.remote || target.connection != a.target.connection)) {
+		return true, false
 	}
 	return !time.Now().Before(a.next), false
 }
 
-func (q syncSchedule) record(id peer.ID, target syncTarget, failed bool) {
+func (q *syncSchedule) record(id peer.ID, target syncTarget, failed bool) {
 	a := syncAttempt{target: target}
 	if failed {
+		prev := q.attempts[id]
 		a.delay = syncRetryInitialInterval
-		if prev := q[id]; prev.target == target && prev.delay > 0 {
+		if prev.delay > 0 && prev.sameGap(target) {
+			if target.publish && time.Now().Before(prev.next) {
+				// A changed declaration required a signing check. Keep the ordinary deadline.
+				a.next, a.delay = prev.next, prev.delay
+				q.attempts[id] = a
+				return
+			}
 			a.delay = min(2*prev.delay, syncRetryMaxInterval)
 		}
-		a.next = time.Now().Add(a.delay)
+		a.next = time.Now().Add(q.sample(a.delay))
 	}
-	q[id] = a
+	q.attempts[id] = a
 }
 
-func (q syncSchedule) retry() <-chan time.Time {
+func (q *syncSchedule) retry() <-chan time.Time {
+	if q == nil {
+		return nil
+	}
 	var next time.Time
-	for _, a := range q {
+	for _, a := range q.attempts {
 		if !a.next.IsZero() && (next.IsZero() || a.next.Before(next)) {
 			next = a.next
 		}
 	}
 	if next.IsZero() {
+		if q.timer != nil {
+			q.timer.Stop()
+		}
 		return nil
 	}
-	return time.After(time.Until(next))
+	if q.timer == nil {
+		q.timer = time.NewTimer(time.Until(next))
+	} else {
+		q.timer.Reset(time.Until(next))
+	}
+	return q.timer.C
 }
 
 var errSyncing = errors.New("gateway progress changed during synchronization")
@@ -96,25 +157,28 @@ func checkedPaths(paths []p2p.ProgressPath, checks []pathCheck, local protocol.H
 	return true, ready
 }
 
-func (s *service) scheduledSync(ctx context.Context, g peer.AddrInfo, publish bool, q syncSchedule) error {
+func (s *service) scheduledSync(ctx context.Context, g peer.AddrInfo, publish bool, q *syncSchedule) error {
 	if _, _, err := s.host.RemoteProgress(ctx, g.ID); err != nil {
-		delete(q, g.ID)
+		delete(q.attempts, g.ID)
 		return err
 	}
 	paths := s.host.ProgressPaths(g.ID)
-	prior := q[g.ID]
+	prior := q.attempts[g.ID]
 	best := preferredPath(paths, prior.target.connection)
 	if best.Connection == "" {
-		delete(q, g.ID)
+		delete(q.attempts, g.ID)
 		return errSyncing
 	}
 	target := syncTarget{connection: best.Connection, local: s.commonHead(), remote: best.Head, publish: publish}
 	known, _ := checkedPaths(paths, prior.paths, target.local, false)
-	if due, done := q.due(g.ID, target); !due && known {
+	if due, done := q.due(g.ID, target); !due && (known || (!publish && !done)) {
 		if done {
 			return nil
 		}
 		return errRetryPending
+	}
+	if publish && prior.sameGap(target) && time.Now().Before(prior.next) {
+		q.productionChecks++
 	}
 	err := s.syncTarget(ctx, g, best.Head, publish)
 	if errors.Is(err, consensus.ErrSafetyHalt) || errors.Is(err, errSyncing) || ctx.Err() != nil {
@@ -131,35 +195,53 @@ func (s *service) scheduledSync(ctx context.Context, g peer.AddrInfo, publish bo
 		}
 		checks = append(checks, pathCheck{path, result == nil})
 	}
+	return s.recordPaths(g.ID, q, target, checks, err)
+}
+
+func (s *service) recordPaths(id peer.ID, q *syncSchedule, target syncTarget, checks []pathCheck, err error) error {
 	installed := s.commonHead()
-	latest := s.host.ProgressPaths(g.ID)
-	if ok, _ := checkedPaths(latest, checks, installed, err == nil); !ok || len(latest) == 0 {
+	latest := s.host.ProgressPaths(id)
+	if len(latest) == 0 {
+		delete(q.attempts, id)
 		return errSyncing
 	}
-	if err == nil && preferredPath(latest, best.Connection).Head == installed {
+	current, _ := checkedPaths(latest, checks, installed, err == nil)
+	if !current && err == nil {
+		return errSyncing
+	}
+	if err == nil && preferredPath(latest, target.connection).Head == installed {
 		target.local, target.remote = installed, installed
 	}
-	q.record(g.ID, target, err != nil)
-	a := q[g.ID]
+	if err != nil && installed != target.local {
+		if installed.H >= target.remote.H {
+			return errSyncing
+		}
+		target.local = installed
+	}
+	q.record(id, target, err != nil)
+	a := q.attempts[id]
 	a.paths = checks
-	q[g.ID] = a
+	q.attempts[id] = a
+	if !current {
+		return errSyncing
+	}
 	if err != nil && !p2p.HistoryInterrupted(err) {
-		s.host.RequestRefresh(g.ID)
+		s.host.RequestRefresh(id)
 	}
 	return err
 }
 
 // BeforeOpen runs with the coordinator held. Only a reconciled live path
 // can provide readiness. Every other current claim needs a matching check.
-func (s *service) checkOpenProgress(q syncSchedule) error {
+func (s *service) checkOpenProgress(q *syncSchedule) error {
 	local := s.node.Head()
 	for _, g := range s.gateways {
-		if !q[g.ID].target.publish && len(s.host.ProgressPaths(g.ID)) != 0 {
+		if !q.attempts[g.ID].target.publish && len(s.host.ProgressPaths(g.ID)) != 0 {
 			return errSyncing
 		}
 	}
 	ready := false
-	for id, a := range q {
+	for id, a := range q.attempts {
 		if !a.target.publish {
 			continue
 		}

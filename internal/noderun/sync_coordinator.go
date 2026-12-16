@@ -15,7 +15,7 @@ import (
 // The role loop owns attempts and consumes Host progress. Urgent waiters
 // can join or replace the active step under the node coordinator.
 type syncCoordinator struct {
-	schedule syncSchedule
+	schedule *syncSchedule
 	closed   bool
 	active   *historyStep
 	workers  sync.WaitGroup
@@ -31,9 +31,9 @@ type historyStep struct {
 }
 type stepKey struct{}
 
-func (s *service) schedule() syncSchedule {
+func (s *service) schedule() *syncSchedule {
 	if s.syncer.schedule == nil {
-		s.syncer.schedule = make(syncSchedule)
+		s.syncer.schedule = newSyncSchedule()
 	}
 	return s.syncer.schedule
 }

@@ -111,7 +111,7 @@ func (s *service) discover(ctx context.Context, seeds []peer.AddrInfo, auctions 
 	deadline := time.Now().Add(p2p.ArchiveLookupTimeout)
 	var preferred peer.ID
 	var progress <-chan struct{}
-	var q syncSchedule
+	var q *syncSchedule
 	if s.mesh != nil {
 		q = s.schedule()
 		progress = s.host.Progress()
@@ -121,9 +121,9 @@ func (s *service) discover(ctx context.Context, seeds []peer.AddrInfo, auctions 
 		inventorySources := s.publicSources(ctx, seeds, preferred, deadline)
 		if s.mesh != nil {
 			sources := s.historySources(inventorySources)
-			for id := range q {
+			for id := range q.attempts {
 				if !slices.Contains(sources, id) {
-					delete(q, id)
+					delete(q.attempts, id)
 				}
 			}
 			result := s.syncSources(ctx, sources, q)
@@ -173,7 +173,7 @@ func (s *service) refreshInventories(ctx context.Context, sources []peer.ID, cur
 }
 
 // A responsive peer at the same head can coexist with another peer missing required replay inputs.
-func (s *service) syncSources(ctx context.Context, sources []peer.ID, q syncSchedule) syncProgress {
+func (s *service) syncSources(ctx context.Context, sources []peer.ID, q *syncSchedule) syncProgress {
 	result := syncProgress{State: waitingSource, Reason: "discovering history sources"}
 choose:
 	for _, id := range sources {
@@ -185,8 +185,8 @@ choose:
 		case safetyHalt, syncingHistory:
 			result = attempt
 			for _, other := range sources {
-				if other != id && !q[other].noHeaders {
-					delete(q, other)
+				if other != id && !q.attempts[other].noHeaders {
+					delete(q.attempts, other)
 				}
 			}
 			break choose
@@ -217,7 +217,7 @@ choose:
 	return result
 }
 
-func (s *service) syncFrom(ctx context.Context, id peer.ID, q syncSchedule) (out syncProgress) {
+func (s *service) syncFrom(ctx context.Context, id peer.ID, q *syncSchedule) (out syncProgress) {
 	ctx, end := telemetry.Start(ctx, "node", "sync")
 	defer func() {
 		result := "ok"
@@ -238,7 +238,7 @@ func (s *service) syncFrom(ctx context.Context, id peer.ID, q syncSchedule) (out
 	s.mu.Unlock()
 	if slices.Contains(s.archives, id) {
 		if err := s.mesh.ConnectArchive(ctx, s.host, id); err != nil {
-			delete(q, id)
+			delete(q.attempts, id)
 			if s.metrics != nil && !errors.Is(ctx.Err(), context.Canceled) {
 				s.metrics.Failures.WithLabelValues(syncFailure(err, false)).Inc()
 			}
@@ -247,7 +247,7 @@ func (s *service) syncFrom(ctx context.Context, id peer.ID, q syncSchedule) (out
 	}
 	remote, conn, err := s.host.RemoteProgress(ctx, id)
 	if err != nil {
-		delete(q, id)
+		delete(q.attempts, id)
 		return syncProgress{waitingSource, id, err.Error()}
 	}
 	target := syncTarget{connection: conn, local: s.commonHead(), remote: remote, observed: s.observedHeight.Load()}
@@ -260,9 +260,14 @@ func (s *service) syncFrom(ctx context.Context, id peer.ID, q syncSchedule) (out
 	})
 	advanced := s.commonHead().H > target.local.H
 	if errors.Is(err, p2p.ErrNoHeaderService) {
-		q[id] = syncAttempt{target: target, noHeaders: true}
+		q.attempts[id] = syncAttempt{target: target, noHeaders: true}
 		return syncProgress{waitingSource, id, err.Error()}
 	}
+	return s.recordPage(ctx, id, q, target, advanced, err)
+}
+
+func (s *service) recordPage(ctx context.Context, id peer.ID, q *syncSchedule, target syncTarget, advanced bool, err error) syncProgress {
+	remote := target.remote
 	installed := s.commonHead()
 	if err == nil && !advanced && remote.H > installed.H {
 		err = p2p.ErrMissingHistory
@@ -278,12 +283,19 @@ func (s *service) syncFrom(ctx context.Context, id peer.ID, q syncSchedule) (out
 	// A signed observation may precede installation at this peer.
 	// Keep probing the missing suffix without blaming an honest source.
 	waiting := err == nil && !advanced && target.observed > target.local.H
-	q.record(id, target, err != nil || waiting)
-	if waiting {
-		a := q[id]
-		a.waiting = true
-		q[id] = a
+	if ctx.Err() != nil || errors.Is(err, errSyncing) {
+		return syncProgress{waitingSource, id, "history interrupted"}
 	}
+	if advanced && err != nil {
+		target.local = installed
+	}
+	q.record(id, target, err != nil || waiting)
+	a := q.attempts[id]
+	for _, path := range s.host.ProgressPaths(id) {
+		a.paths = append(a.paths, pathCheck{sample: path})
+	}
+	a.waiting = waiting
+	q.attempts[id] = a
 	if err != nil && !errors.Is(err, consensus.ErrSafetyHalt) && !p2p.HistoryInterrupted(err) {
 		s.host.RequestRefresh(id)
 	}
@@ -307,15 +319,15 @@ func (s *service) syncFrom(ctx context.Context, id peer.ID, q syncSchedule) (out
 
 // A negative protocol response applies only to this connection and expires
 // when Identify advertises the service. Do not cache it as a completed page.
-func (s *service) historyWait(id peer.ID, target syncTarget, q syncSchedule) syncProgress {
-	if a := q[id]; a.noHeaders && a.target.connection == target.connection {
+func (s *service) historyWait(id peer.ID, target syncTarget, q *syncSchedule) syncProgress {
+	if a := q.attempts[id]; a.noHeaders && a.target.connection == target.connection {
 		if supported, _ := s.host.Peerstore().FirstSupportedProtocol(id, p2p.HeadersByRange.ID()); supported == "" {
 			return syncProgress{waitingSource, id, p2p.ErrNoHeaderService.Error()}
 		}
-		delete(q, id)
+		delete(q.attempts, id)
 	}
 	if due, done := q.due(id, target); !due {
-		if done || q[id].waiting {
+		if done || q.attempts[id].waiting {
 			return syncProgress{waitingHeader, id, ""}
 		}
 		return syncProgress{blockedHistory, id, errRetryPending.Error()}

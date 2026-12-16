@@ -240,7 +240,7 @@ func (s *service) startGatewayHistory(ctx context.Context, seeds []string) error
 				err := s.host.Connect(attempt, source)
 				cancel()
 				if err != nil {
-					delete(q, source.ID)
+					delete(q.attempts, source.ID)
 					continue
 				}
 				if err := s.scheduledSync(ctx, source, false, q); errors.Is(err, consensus.ErrSafetyHalt) {

@@ -173,7 +173,7 @@ func TestValidatorPublishesPrunedHistory(t *testing.T) {
 	if err := validator.host.Connect(t.Context(), addr); err != nil {
 		t.Fatal(err)
 	}
-	q := make(syncSchedule)
+	q := newSyncSchedule()
 	if err := validator.scheduledSync(t.Context(), addr, true, q); err != nil {
 		t.Fatal(err)
 	}
@@ -354,7 +354,7 @@ func awaitRemoteHead(t *testing.T, h *p2p.Host, id peer.ID, want protocol.Head) 
 }
 
 func (s *service) synchronize(ctx context.Context, g peer.AddrInfo, validator bool) error {
-	return s.scheduledSync(ctx, g, validator, make(syncSchedule))
+	return s.scheduledSync(ctx, g, validator, newSyncSchedule())
 }
 
 func TestOpenSlowGatewayBudget(t *testing.T) { testSlowOpen(t, false, "") }
@@ -468,7 +468,7 @@ func testSlowOpen(t *testing.T, relayed bool, mode string) {
 	var background chan error
 	if mode != "" {
 		background = make(chan error, 1)
-		go func() { background <- local.scheduledSync(ctx, local.gateways[0], false, make(syncSchedule)) }()
+		go func() { background <- local.scheduledSync(ctx, local.gateways[0], false, newSyncSchedule()) }()
 		select {
 		case <-started:
 			started <- struct{}{}

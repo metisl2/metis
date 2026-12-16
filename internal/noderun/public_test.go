@@ -105,7 +105,7 @@ func TestPublicHistorySources(t *testing.T) {
 	if err := local.host.Connect(t.Context(), peer.AddrInfo{ID: id, Addrs: source.host.Addrs()}); err != nil {
 		t.Fatal(err)
 	}
-	local.syncSources(t.Context(), []peer.ID{id}, make(syncSchedule))
+	local.syncSources(t.Context(), []peer.ID{id}, newSyncSchedule())
 	before := local.node.Head()
 	if before != source.node.Head() || local.evidence.FirstSource != id.String() || local.evidence.FirstSourceThrough != 1 {
 		t.Fatal("Full did not install H1 from the first source")
@@ -134,7 +134,7 @@ func TestPublicHistorySources(t *testing.T) {
 	}
 	check := func() {
 		t.Helper()
-		local.syncSources(t.Context(), []peer.ID{id}, make(syncSchedule))
+		local.syncSources(t.Context(), []peer.ID{id}, newSyncSchedule())
 		checkStatus(blockedHistory, before, id)
 	}
 	metrics, err := telemetry.New(t.Context(), telemetry.Config{}, "full", io.Discard)
@@ -143,7 +143,7 @@ func TestPublicHistorySources(t *testing.T) {
 	}
 	local.metrics = metrics
 	source.host.Handle(p2p.HeadersByRange, func(peer.ID, []byte) ([]byte, error) { return []byte{0}, nil })
-	local.syncSources(metrics.Context(t.Context()), []peer.ID{id}, make(syncSchedule))
+	local.syncSources(metrics.Context(t.Context()), []peer.ID{id}, newSyncSchedule())
 	if testutil.ToFloat64(metrics.Failures.WithLabelValues("invalid_header")) != 1 || testutil.CollectAndCount(metrics.SyncStage) != 1 {
 		t.Fatal("missing malformed header fetch observation")
 	}
@@ -220,7 +220,7 @@ func TestPublicHistorySources(t *testing.T) {
 	if err := local.host.Connect(t.Context(), peer.AddrInfo{ID: good.host.ID(), Addrs: good.host.Addrs()}); err != nil {
 		t.Fatal(err)
 	}
-	local.syncSources(t.Context(), []peer.ID{id, good.host.ID()}, make(syncSchedule))
+	local.syncSources(t.Context(), []peer.ID{id, good.host.ID()}, newSyncSchedule())
 	checkStatus(syncingHistory, good.node.Head(), good.host.ID())
 	if local.evidence.FirstSource != id.String() || local.evidence.FirstSourceThrough != 1 {
 		t.Fatal("fallback at H2 changed the uninterrupted first-source prefix")
@@ -233,7 +233,7 @@ func TestPublicHistorySources(t *testing.T) {
 	if err := local.host.Connect(t.Context(), peer.AddrInfo{ID: fork.host.ID(), Addrs: fork.host.Addrs()}); err != nil {
 		t.Fatal(err)
 	}
-	local.syncSources(t.Context(), []peer.ID{fork.host.ID(), good.host.ID()}, make(syncSchedule))
+	local.syncSources(t.Context(), []peer.ID{fork.host.ID(), good.host.ID()}, newSyncSchedule())
 	checkStatus(safetyHalt, good.node.Head(), fork.host.ID())
 
 }
@@ -502,7 +502,7 @@ func TestPublicInventorySources(t *testing.T) {
 	}
 	defer metrics.Close()
 	local.host.SetTelemetry(metrics)
-	q := make(syncSchedule)
+	q := newSyncSchedule()
 	history := local.historySources(sources)
 	if slices.Contains(history, remote.ID) || !slices.Contains(history, seed.host.ID()) {
 		t.Fatalf("history peers %v", history)
@@ -519,7 +519,7 @@ func TestPublicInventorySources(t *testing.T) {
 		t.Fatal("lost unclassified source")
 	}
 	for range 2 {
-		if r := local.syncSources(ctx, sources, q); r.State != waitingHeader || !q[remote.ID].noHeaders || q.retry() != nil {
+		if r := local.syncSources(ctx, sources, q); r.State != waitingHeader || !q.attempts[remote.ID].noHeaders || q.retry() != nil {
 			t.Fatalf("unsupported source %+v", r)
 		}
 	}
@@ -552,7 +552,7 @@ func TestPublicInventorySources(t *testing.T) {
 	if err := local.host.Peerstore().AddProtocols(remote.ID, p2p.HeadersByRange.ID()); err != nil {
 		t.Fatal(err)
 	}
-	if r := local.syncSources(ctx, []peer.ID{remote.ID}, q); r.State != waitingHeader || q[remote.ID].noHeaders {
+	if r := local.syncSources(ctx, []peer.ID{remote.ID}, q); r.State != waitingHeader || q.attempts[remote.ID].noHeaders {
 		t.Fatalf("new capability ignored %+v", r)
 	}
 }

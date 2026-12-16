@@ -25,7 +25,8 @@ import (
 
 func TestSyncRetrySchedule(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		q := make(syncSchedule)
+		q := newSyncSchedule()
+		q.sample = func(base time.Duration) time.Duration { return base }
 		target := syncTarget{connection: "one"}
 		target.remote.H = 5
 		const id peer.ID = "source"
@@ -49,7 +50,7 @@ func TestSyncRetrySchedule(t *testing.T) {
 			t.Fatal("missed local publication")
 		}
 		q.record(id, target, true)
-		if q[id].delay != 250*time.Millisecond {
+		if q.attempts[id].delay != 250*time.Millisecond {
 			t.Fatal("backoff survived progress")
 		}
 		target.connection = "two"
@@ -94,7 +95,7 @@ func TestProgressRecovery(t *testing.T) {
 		}
 		return serve(id, body)
 	})
-	q := make(syncSchedule)
+	q := newSyncSchedule()
 	ids := []peer.ID{info.ID}
 	if r := local.syncSources(ctx, ids, q); r.State != blockedHistory {
 		t.Fatalf("first attempt %+v", r)
@@ -142,7 +143,7 @@ func TestAdvancingSyncTarget(t *testing.T) {
 		}
 		return g.node.ExportSignedReplay(h)
 	})
-	q := make(syncSchedule)
+	q := newSyncSchedule()
 	done := make(chan error, 1)
 	go func() { done <- local.scheduledSync(ctx, info, true, q) }()
 	select {
@@ -190,7 +191,7 @@ func progressDuringPreparation(t *testing.T, dual bool) {
 	if err := local.host.Connect(ctx, info); err != nil {
 		t.Fatal(err)
 	}
-	q := make(syncSchedule)
+	q := newSyncSchedule()
 	if err := local.scheduledSync(ctx, info, true, q); err != nil {
 		t.Fatal(err)
 	}
@@ -246,9 +247,9 @@ func progressDuringPreparation(t *testing.T, dual bool) {
 		return h
 	}
 	if dual {
-		primary = q[info.ID].target.connection
+		primary = q.attempts[info.ID].target.connection
 		backup = connect()
-		if e := local.scheduledSync(ctx, info, true, q); e != nil || len(q[info.ID].paths) != 2 {
+		if e := local.scheduledSync(ctx, info, true, q); e != nil || len(q.attempts[info.ID].paths) != 2 {
 			t.Fatal("dual path reconciliation", e)
 		}
 	}
@@ -288,7 +289,7 @@ func progressDuringPreparation(t *testing.T, dual bool) {
 		if e := local.scheduledSync(ctx, info, true, q); e != nil || local.node.Halted() || local.checkOpenProgress(q) != nil {
 			t.Fatal("independent check", e)
 		}
-		for _, check := range q[info.ID].paths {
+		for _, check := range q.attempts[info.ID].paths {
 			if check.success != (check.sample.Connection == primary) {
 				t.Fatal(check)
 			}
@@ -314,7 +315,7 @@ func TestChangedFailedTarget(t *testing.T) {
 	local := serviceAtGenesis(t, "spec/genesis", "")
 	g := archivedServices(t, "consensus")[0]
 	stable := serviceAtGenesis(t, "spec/genesis", "")
-	q := make(syncSchedule)
+	q := newSyncSchedule()
 	join := func(s *service) peer.AddrInfo {
 		info := peer.AddrInfo{ID: s.host.ID(), Addrs: s.host.Addrs()}
 		if err := local.host.Connect(ctx, info); err != nil {
@@ -334,20 +335,32 @@ func TestChangedFailedTarget(t *testing.T) {
 	if err := local.checkOpenProgress(q); err != nil {
 		t.Fatalf("unchanged failed source blocked healthy source: %v", err)
 	}
-	failed := q[a.ID]
+	failed := q.attempts[a.ID]
 	failed.next = time.Now().Add(-time.Second)
-	q[a.ID] = failed
+	q.attempts[a.ID] = failed
 	if err := local.checkOpenProgress(q); err != nil {
 		t.Fatalf("expired unchanged failure vetoed healthy source: %v", err)
 	}
 	failed.next = time.Now().Add(syncRetryMaxInterval)
-	q[a.ID] = failed
+	q.attempts[a.ID] = failed
 	changed := g.node.RouteAuthority()
 	changed.Head.ExecutionRoot[0] ^= 1
 	g.host.Update(changed)
 	awaitRemoteHead(t, local.host, a.ID, changed.Head)
 	if !errors.Is(local.checkOpenProgress(q), errSyncing) {
 		t.Fatal("changed commitment inherited a failed attempt")
+	}
+	if err := local.scheduledSync(ctx, a, true, q); err == nil || errors.Is(err, errRetryPending) {
+		t.Fatal("B4 missing independent check", err)
+	}
+	if err := local.checkOpenProgress(q); err != nil {
+		t.Fatal("B4 stable failure vetoed healthy peer", err)
+	}
+	if !q.attempts[a.ID].next.Equal(failed.next) || q.productionChecks != 1 {
+		t.Fatal("B5 ordinary retry moved")
+	}
+	if err := local.scheduledSync(ctx, a, true, q); !errors.Is(err, errRetryPending) || q.productionChecks != 1 {
+		t.Fatal("B5 duplicate request", err)
 	}
 	g.history.ServeSignedReplay(g.node.ExportSignedReplay)
 	if err := g.bootstrap(ctx, unpackHistory(t, "consensus"), 2); err != nil {
@@ -437,7 +450,7 @@ func TestProgressDuringBackoffBeforeOpen(t *testing.T) {
 	local := serviceAtGenesis(t, "spec/genesis", "")
 	g := archivedServices(t, "consensus")[0]
 	stable := serviceAtGenesis(t, "spec/genesis", "")
-	q := make(syncSchedule)
+	q := newSyncSchedule()
 	for _, s := range []*service{g, stable} {
 		local.gateways = append(local.gateways, peer.AddrInfo{ID: s.host.ID(), Addrs: s.host.Addrs()})
 	}
@@ -454,7 +467,7 @@ func TestProgressDuringBackoffBeforeOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	g.history.ServeSignedReplay(func(uint64) (storage.SignedReplay, error) { return storage.SignedReplay{}, errors.New("transient") })
-	if !local.maintainGateways(ctx, p2p.Reservations{}, route, q) || q[g.host.ID()].next.IsZero() || !q[stable.host.ID()].target.publish {
+	if !local.maintainGateways(ctx, p2p.Reservations{}, route, q) || q.attempts[g.host.ID()].next.IsZero() || !q.attempts[stable.host.ID()].target.publish {
 		t.Fatalf("gateway setup failed %+v", q)
 	}
 	g.history.ServeSignedReplay(g.node.ExportSignedReplay)
@@ -554,7 +567,7 @@ func backgroundOverlap(t *testing.T, archive string) {
 	}
 	defer n.Close()
 	local.host.SetTelemetry(n)
-	q := make(syncSchedule)
+	q := newSyncSchedule()
 	done := make(chan error, 1)
 	go func() { done <- local.scheduledSync(ctx, local.gateways[0], false, q) }()
 	select {
@@ -587,6 +600,16 @@ func TestSignedHeaderBeforeAnnouncement(t *testing.T) {
 	local := serviceAtGenesis(t, "spec/genesis", HistoryFull)
 	behind := serviceAtGenesis(t, "spec/genesis", HistoryArchive)
 	ahead := archivedServices(t, "normal")[0]
+	// Finish local PathDB initialization before starting the connections'
+	// silence clocks. A first durable installation can otherwise span 12 s.
+	header := local.node.CurrentHeader()
+	state, err := local.node.ExecutionChain().StateAtContext(ctx, header.Root, header.Number)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = storage.WaitPathHistory(ctx, state.Database().TrieDB()); err != nil {
+		t.Fatal(err)
+	}
 	for _, g := range []*service{behind, ahead} {
 		g.host.Handle(p2p.HeadersByRange, g.headerExchange().ServeRange)
 		if err := local.host.Connect(ctx, peer.AddrInfo{ID: g.host.ID(), Addrs: g.host.Addrs()}); err != nil {
@@ -600,6 +623,7 @@ func TestSignedHeaderBeforeAnnouncement(t *testing.T) {
 	}
 	defer n.Close()
 	local.host.SetTelemetry(n)
+	start := time.Now()
 	signed, err := ahead.node.Records().SignedHeaderAt(1)
 	if err != nil {
 		t.Fatal(err)
@@ -608,16 +632,18 @@ func TestSignedHeaderBeforeAnnouncement(t *testing.T) {
 	if local.observedHeight.Load() != 1 {
 		t.Fatal("missing verified observation")
 	}
-	q := make(syncSchedule)
+	q := newSyncSchedule()
 	ids := []peer.ID{behind.host.ID()}
 	r := local.syncSources(ctx, ids, q)
 	if r.State != waitingHeader || q.retry() == nil {
 		t.Fatalf("honest lagging peer: %+v", r)
 	}
 	<-q.retry()
+	t.Log("before fallback", time.Since(start), outboundCount(t, n, "status"))
 	if got := local.syncSources(ctx, append(ids, ahead.host.ID()), q); got.State != syncingHistory || local.commonHead() != ahead.commonHead() {
 		t.Fatalf("no failover %+v", got)
 	}
+	t.Log("after fallback", time.Since(start))
 	if got := outboundCount(t, n, "status"); got != 0 {
 		t.Fatalf("unnecessary refresh %d", got)
 	}

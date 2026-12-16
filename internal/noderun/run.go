@@ -315,11 +315,12 @@ func (s *service) operate(ctx context.Context, gateway bool) error {
 		case <-ctx.Done():
 		case <-time.After(250 * time.Millisecond):
 		case <-s.host.Progress():
+		case <-q.retry():
 		}
 	}
 	return nil
 }
-func (s *service) reconcileRetired(ctx context.Context, q syncSchedule) {
+func (s *service) reconcileRetired(ctx context.Context, q *syncSchedule) {
 	for _, g := range s.gateways {
 		attempt, stop := context.WithTimeout(ctx, 3*time.Second)
 		if s.host.Connect(attempt, g) == nil {
@@ -329,7 +330,7 @@ func (s *service) reconcileRetired(ctx context.Context, q syncSchedule) {
 	}
 }
 
-func (s *service) maintainGateways(ctx context.Context, renew p2p.Reservations, r protocol.SignedRoute, q syncSchedule) bool {
+func (s *service) maintainGateways(ctx context.Context, renew p2p.Reservations, r protocol.SignedRoute, q *syncSchedule) bool {
 	usable := 0
 	changed := false
 	for _, g := range s.gateways {
@@ -341,7 +342,7 @@ func (s *service) maintainGateways(ctx context.Context, renew p2p.Reservations, 
 			// History remains available while the local signing role is catching up.
 			_ = s.scheduledSync(ctx, g, false, q)
 		} else {
-			delete(q, g.ID)
+			delete(q.attempts, g.ID)
 		}
 		if err != nil {
 			if errors.Is(err, errSyncing) {
@@ -366,7 +367,7 @@ func (s *service) maintainGateways(ctx context.Context, renew p2p.Reservations, 
 	// fresh Open gate below independently requires a reconciled source.
 	return usable > 0 || changed
 }
-func (s *service) produce(ctx context.Context, r protocol.SignedRoute, q syncSchedule) (retErr error) {
+func (s *service) produce(ctx context.Context, r protocol.SignedRoute, q *syncSchedule) (retErr error) {
 	ctx, end := telemetry.Start(ctx, "node", "produce")
 	defer func() { end(telemetry.Result(retErr)) }()
 	// Gateway synchronization can install a new parent and change the roster.
