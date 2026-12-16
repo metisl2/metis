@@ -343,7 +343,7 @@ func TestRetiredValidatorClearsUsableGateways(t *testing.T) {
 }
 
 func TestGatewayInstallInvalidatesEarlierGatewayFailure(t *testing.T) {
-	for _, mode := range []string{"fresh", "backoff"} {
+	for _, mode := range []string{"fresh", "backoff", "conflicting H3"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Chdir("../..")
 			ctx := t.Context()
@@ -369,6 +369,11 @@ func TestGatewayInstallInvalidatesEarlierGatewayFailure(t *testing.T) {
 			route, err := local.operatorRoute(ctx, local.node.RouteAuthority(), protocol.SignedRoute{}, wallClock{}.Now())
 			if err != nil {
 				t.Fatal(err)
+			}
+			if mode == "conflicting H3" {
+				claim := b.node.RouteAuthority()
+				claim.Head.BlockID[0] ^= 1
+				a.host.Update(claim)
 			}
 			var h3, h4 atomic.Int32
 			a.history.ServeSignedReplay(func(height uint64) (storage.SignedReplay, error) {
@@ -417,8 +422,12 @@ func TestGatewayInstallInvalidatesEarlierGatewayFailure(t *testing.T) {
 				t.Fatal("H4 inherited H3 backoff")
 			}
 			local.maintainGateways(ctx, q)
-			if h4.Load() != 1 || q.retry() == nil {
-				t.Fatalf("expected one fresh H4 request and retry, got %d", h4.Load())
+			want3, want4 := int32(1), int32(1)
+			if mode == "conflicting H3" {
+				want3, want4 = 2, 0
+			}
+			if h3.Load() != want3 || h4.Load() != want4 || q.retry() == nil {
+				t.Fatalf("expected one new request and retry, H3=%d H4=%d", h3.Load(), h4.Load())
 			}
 			if signed, err := produce(); !signed {
 				t.Fatal("checked H4 failure blocked healthy lease", err)

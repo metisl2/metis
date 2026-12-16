@@ -83,7 +83,7 @@ func (a syncAttempt) sameGap(target syncTarget) bool {
 	if old.connection != target.connection && !slices.ContainsFunc(a.paths, func(p pathCheck) bool { return p.sample.Connection == target.connection }) {
 		return false
 	}
-	return old.local.BlockID == target.local.BlockID && old.local.H == target.local.H && old.publish == target.publish
+	return old.local.BlockID == target.local.BlockID && old.local.H == target.local.H
 }
 
 func (q *syncSchedule) due(id peer.ID, target syncTarget) (bool, bool) {
@@ -94,7 +94,7 @@ func (q *syncSchedule) due(id peer.ID, target syncTarget) (bool, bool) {
 	if a.next.IsZero() {
 		return a.target != target, a.target == target
 	}
-	if !a.sameGap(target) || (target.publish && (target.remote != a.target.remote || target.connection != a.target.connection)) {
+	if !a.sameGap(target) || a.target.publish != target.publish || (target.publish && (target.remote != a.target.remote || target.connection != a.target.connection)) {
 		return true, false
 	}
 	return !time.Now().Before(a.next), false
@@ -119,7 +119,7 @@ func (q *syncSchedule) record(id peer.ID, target syncTarget, failed bool) {
 			a.gapRetry = prev.gapRetry
 		}
 		// A changed declaration requires a signing check, not an earlier retry.
-		if !target.publish || !time.Now().Before(a.next) {
+		if !time.Now().Before(a.next) {
 			a.gapRetry = q.backoff(a.gapRetry)
 		}
 	}
@@ -222,18 +222,17 @@ type pathFailure struct {
 
 func (s *service) reconcilePaths(ctx context.Context, g peer.AddrInfo, q *syncSchedule, target syncTarget, paths []p2p.ProgressPath) error {
 	prior := q.attempts[g.ID]
-	publish := target.publish
+	// Every admitted Gateway can block a fresh Open, including one
+	// awaiting registration. Only a lease authorizes publication.
+	production := target.publish || s.role == ValidatorRole
 	known, _ := checkedPaths(paths, prior.paths, target.local, false)
-	if due, done := q.due(g.ID, target); !due && (known || (!publish && !done)) {
+	if due, done := q.due(g.ID, target); !due && (known || (!production && !done)) {
 		if done {
 			return nil
 		}
 		return errRetryPending
 	}
-	backoff := publish && prior.sameGap(target) && time.Now().Before(prior.next)
-	if backoff {
-		q.productionChecks++
-	}
+	backoff := production && prior.sameGap(target) && time.Now().Before(prior.next)
 	// Keep the first failed gap. A later path can install its missing
 	// record before this pass finishes, even when the failure was fresh.
 	var failure *pathFailure
@@ -241,6 +240,9 @@ func (s *service) reconcilePaths(ctx context.Context, g peer.AddrInfo, q *syncSc
 		if backoff && prior.target.local == s.commonHead() && prior.failedClaim(paths, head) {
 			failure = &pathFailure{parent: prior.target.local, deferred: true}
 			return errRetryPending
+		}
+		if backoff {
+			q.productionChecks++
 		}
 		result := s.syncTarget(ctx, g, head, "")
 		if result != nil && failure == nil {
@@ -336,11 +338,12 @@ func (q *syncSchedule) rescheduleDownload(id peer.ID) {
 }
 
 // A later Gateway can install the record an earlier Gateway failed to
-// serve. Its unchanged higher claim now requires a different download.
+// serve. Recheck both the remaining suffix and any newly covered
+// overlap unless installation confirmed the exact advertised Head.
 func (q *syncSchedule) invalidateStaleDownloads(installed protocol.Head) {
 	for id, a := range q.attempts {
 		if a.target.local != installed && slices.ContainsFunc(a.paths, func(p pathCheck) bool {
-			return p.failed && p.sample.Head.H > installed.H
+			return p.failed && p.sample.Head.H > a.target.local.H && p.sample.Head != installed
 		}) {
 			q.rescheduleDownload(id)
 		}

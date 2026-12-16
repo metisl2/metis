@@ -327,7 +327,11 @@ func TestChangedFailedTarget(t *testing.T) {
 		return info
 	}
 	a, b := join(g), join(stable)
-	g.history.ServeSignedReplay(func(uint64) (storage.SignedReplay, error) { return storage.SignedReplay{}, errors.New("transient") })
+	var requests atomic.Int32
+	g.history.ServeSignedReplay(func(uint64) (storage.SignedReplay, error) {
+		requests.Add(1)
+		return storage.SignedReplay{}, errors.New("transient")
+	})
 	if err := local.scheduledSync(ctx, a, true, q); err == nil {
 		t.Fatal("expected failed page")
 	}
@@ -358,10 +362,10 @@ func TestChangedFailedTarget(t *testing.T) {
 	if err := local.checkOpenProgress(q); err != nil {
 		t.Fatal("B4 stable failure vetoed healthy peer", err)
 	}
-	if !q.attempts[a.ID].next.Equal(failed.next) || q.productionChecks != 1 {
+	if !q.attempts[a.ID].next.Equal(failed.next) || q.productionChecks != 1 || requests.Load() != 2 {
 		t.Fatal("B5 ordinary retry moved")
 	}
-	if err := local.scheduledSync(ctx, a, true, q); !errors.Is(err, errRetryPending) || q.productionChecks != 1 {
+	if err := local.scheduledSync(ctx, a, true, q); !errors.Is(err, errRetryPending) || q.productionChecks != 1 || requests.Load() != 2 {
 		t.Fatal("B5 duplicate request", err)
 	}
 	g.history.ServeSignedReplay(g.node.ExportSignedReplay)
@@ -1105,5 +1109,44 @@ func secondaryInstall(t *testing.T, deferred bool) {
 	_ = local.scheduledSync(ctx, info, true, q)
 	if h4Calls.Load() != 1 || q.retry() == nil || local.checkOpenProgress(q) != nil || local.checkGatewayLease(q) != nil {
 		t.Fatalf("H4 attempts=%d progress=%v lease=%v", h4Calls.Load(), local.checkOpenProgress(q), local.checkGatewayLease(q))
+	}
+}
+
+func TestUnleasedGatewayProgressDuringBackoff(t *testing.T) {
+	local, stable, _ := publicationFixture(t)
+	stable.host.Update(local.node.RouteAuthority())
+	awaitRemoteHead(t, local.host, stable.host.ID(), local.commonHead())
+	g := serviceAtGenesis(t, "spec/genesis", "")
+	info := peer.AddrInfo{ID: g.host.ID(), Addrs: g.host.Addrs()}
+	local.gateways = append(local.gateways, info)
+	claim := local.node.RouteAuthority()
+	claim.Head.H++
+	g.host.Update(claim)
+	var calls atomic.Int32
+	g.host.Handle(p2p.SignedReplayManifest, func(peer.ID, []byte) ([]byte, error) { calls.Add(1); return nil, errors.New("unavailable") })
+	if err := local.host.Connect(t.Context(), info); err != nil {
+		t.Fatal(err)
+	}
+	awaitRemoteHead(t, local.host, info.ID, claim.Head)
+	q := newSyncSchedule()
+	q.sample = func(time.Duration) time.Duration { return syncRetryMaxInterval }
+	local.maintainGateways(t.Context(), q)
+	next := q.attempts[info.ID].next
+	if calls.Load() != 1 || next.IsZero() || local.checkOpenProgress(q) != nil || local.checkGatewayLease(q) != nil {
+		t.Fatal("missing initial failure or healthy lease")
+	}
+	claim.Head.ExecutionRoot[0] ^= 1
+	g.host.Update(claim)
+	awaitRemoteHead(t, local.host, info.ID, claim.Head)
+	if local.checkOpenProgress(q) == nil {
+		t.Fatal("unchecked claim allowed Open")
+	}
+	local.maintainGateways(t.Context(), q)
+	if calls.Load() != 2 || local.checkOpenProgress(q) != nil || q.attempts[info.ID].next != next {
+		t.Fatalf("changed unleased claim: requests=%d progress=%v", calls.Load(), local.checkOpenProgress(q))
+	}
+	_ = local.scheduledSync(t.Context(), info, true, q)
+	if calls.Load() != 2 || q.attempts[info.ID].next != next {
+		t.Fatal("registration restarted failed download")
 	}
 }
