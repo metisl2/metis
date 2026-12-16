@@ -310,6 +310,15 @@ func TestDedicatedRelays(t *testing.T) {
 	t.Run("warm routes", func(t *testing.T) { testWarmRoutes(t, ctx, cores, gateways, gs, routes, auth) })
 	t.Run("auction paths", func(t *testing.T) { testAuctionPaths(t, ctx, cores, gateways, gs, routes, auth) })
 	t.Run("TestBidUpdateCircuitLossDuringExchange", func(t *testing.T) { testReverseCircuitLoss(t, ctx, cores, gateways, gs, routes[1]) })
+	t.Run("TestWarmRouteEndpointReplacement", func(t *testing.T) {
+		old := create(nil, gs)
+		defer func() { _ = old.Close() }()
+		route, err := auth.Sign(ctx, signers[1], protocol.SequencerRoute(0), []byte(old.ID()), routes[1].Record.Issued-1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		testEndpointReplacement(t, ctx, cores, gateways[0], gs[:1], routes, route, auth)
+	})
 	t.Run("slow connected primary", func(t *testing.T) {
 		var calls atomic.Int32
 		release := make(chan struct{})

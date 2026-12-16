@@ -31,9 +31,9 @@ type auctionTarget struct {
 	lastSuccess time.Time
 }
 type routeLookup struct {
-	routes  []protocol.SignedRoute
-	next    time.Time
-	pending chan struct{}
+	routes          []protocol.SignedRoute
+	completed, next time.Time
+	pending         chan struct{}
 }
 
 // Retain entries only for the same permanent index and signing authority.
@@ -89,9 +89,10 @@ func (r *AuctionRoutes) lookup(ctx context.Context, h *Host, g peer.AddrInfo, id
 		if err == nil {
 			l.routes = routes
 		}
-		l.next = time.Now().Add(time.Second)
+		l.completed = time.Now()
+		l.next = l.completed.Add(time.Second)
 		if err == nil && len(routes) > 0 {
-			l.next = time.Now().Add(time.Duration(protocol.RouteLifetimeSeconds/2) * time.Second)
+			l.next = l.completed.Add(time.Duration(protocol.RouteLifetimeSeconds/2) * time.Second)
 			for _, route := range routes {
 				at := time.Unix(int64(route.Record.Expires), 0).Add(-ArchiveLookupTimeout) // #nosec G115 -- verified live route
 				if at.Before(l.next) {
@@ -144,6 +145,7 @@ func (r *AuctionRoutes) Prepare(ctx context.Context, d *AuctionCircuit) {
 		}
 		t.circuit = nil
 	}
+	snapshotAt := time.Now()
 	warm := t.snapshot(d)
 	var pending []chan struct{}
 	for _, g := range d.Gateways {
@@ -178,19 +180,48 @@ func (r *AuctionRoutes) Prepare(ctx context.Context, d *AuctionCircuit) {
 			}
 		}
 		r.mu.Lock()
+		snapshotAt = time.Now()
 		t.snapshot(d)
 		r.mu.Unlock()
 	}
 	d.observePreparation(warm)
+	r.trackAttempts(d, t, snapshotAt)
+	if prepare.Err() != nil {
+		return
+	}
+	if d.prepare(prepare, d.prepared) {
+		d.onSuccess()
+	} else {
+		d.onExhausted()
+	}
+}
+
+// Preparation and Bid use the same route snapshot. Neither may invalidate
+// a newer discovery result or another round's successful connection.
+func (r *AuctionRoutes) trackAttempts(d *AuctionCircuit, t *auctionTarget, snapshotAt time.Time) {
+	lastUse := snapshotAt
 	d.onSuccess = func() {
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		if r.targets[d.Target] == t {
-			t.preferred, t.circuit, t.lastSuccess = d.gateway, d.circuit, time.Now()
+			lastUse = time.Now()
+			t.preferred, t.circuit, t.lastSuccess = d.gateway, d.circuit, lastUse
 		}
 	}
-	if prepare.Err() == nil && d.prepare(prepare, d.prepared) {
-		d.onSuccess()
+	d.onExhausted = func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.targets[d.Target] != t || t.lastSuccess.After(lastUse) {
+			return
+		}
+		// A warm lookup can finish while dialing the previous snapshot.
+		// Keep its result and let the next Prepare refresh only stale groups.
+		for i, group := range d.prepared {
+			l := t.gateways[d.Gateways[i].ID]
+			if len(group) != 0 && l != nil && !l.completed.After(snapshotAt) {
+				l.next = time.Time{}
+			}
+		}
 	}
 }
 

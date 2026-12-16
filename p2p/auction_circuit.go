@@ -20,14 +20,15 @@ import (
 
 // AuctionCircuit delivers one sequencer's auction messages through its authorized gateways.
 type AuctionCircuit struct {
-	Host      *Host
-	Gateways  []peer.AddrInfo
-	Target    uint64
-	Route     protocol.SignedRoute
-	prepared  [][]protocol.SignedRoute
-	gateway   peer.ID
-	circuit   network.Conn
-	onSuccess func()
+	Host        *Host
+	Gateways    []peer.AddrInfo
+	Target      uint64
+	Route       protocol.SignedRoute
+	prepared    [][]protocol.SignedRoute
+	gateway     peer.ID
+	circuit     network.Conn
+	onSuccess   func()
+	onExhausted func()
 }
 
 // PrepareBids verifies both routes and opens the preferred available Circuit before Open.
@@ -195,6 +196,9 @@ func (d *AuctionCircuit) Bid(ctx context.Context, o protocol.Open, sig protocol.
 			return nil
 		}
 		last = err
+	}
+	if d.onExhausted != nil {
+		d.onExhausted()
 	}
 	return last
 }

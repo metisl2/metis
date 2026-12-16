@@ -254,3 +254,46 @@ func testWarmRoutes(t *testing.T, ctx context.Context, cores, gateways []*Host, 
 		}
 	})
 }
+
+func testEndpointReplacement(t *testing.T, ctx context.Context, cores []*Host, gateway *Host, gs []peer.AddrInfo, routes []protocol.SignedRoute, old protocol.SignedRoute, auth consensus.RouteAuthority) {
+	v, seq := cores[0], cores[1]
+	defer func() { _ = v.Network().ClosePeer(seq.ID()); _ = seq.Network().ClosePeer(v.ID()) }()
+	defer gateway.Handle(lookup, gateway.lookupRoute)
+	var calls atomic.Int32
+	gateway.Handle(lookup, func(id peer.ID, raw []byte) ([]byte, error) {
+		if calls.Add(1) == 1 {
+			return protocol.MarshalSSZ(&roleRoutes{Routes: []protocol.SignedRoute{old}})
+		}
+		return gateway.lookupRoute(id, raw)
+	})
+	var cache AuctionRoutes
+	cache.Roster(auth.Sequencers)
+	defer cache.Close()
+	prepare := func() *AuctionCircuit {
+		d := &AuctionCircuit{Host: v, Gateways: gs, Route: routes[0]}
+		cache.Prepare(ctx, d)
+		cache.workers.Wait()
+		return d
+	}
+	if d := prepare(); d.circuit != nil || len(d.prepared[0]) != 1 || calls.Load() != 1 {
+		t.Fatal("expected only the unreachable signed endpoint")
+	}
+	prepare()
+	if calls.Load() != 2 {
+		t.Fatal("exhausted routes did not trigger discovery")
+	}
+	d := prepare()
+	if d.circuit == nil || d.circuit.RemotePeer() != seq.ID() || calls.Load() != 2 {
+		t.Fatal("replacement not reused or redundant lookup")
+	}
+	seq.ServeBids(ctx, func(context.Context, peer.ID, protocol.SignedRoute, *protocol.SignedOpen) (protocol.SignedBid, error) {
+		return protocol.SignedBid{}, errors.New("signer unavailable")
+	}, nil)
+	o := protocol.Open{Instance: auth.Instance, Parent: auth.Head, Height: 1, BidDeadline: routeTime() + 2}
+	if err := d.Bid(ctx, o, nil, func(_ string, read consensus.BidRead) error { _, err := read(routeTime); return err }); err == nil || d.circuit.IsClosed() || calls.Load() != 2 {
+		t.Fatal("expected Bid failure on a live circuit without inline discovery")
+	}
+	if next := prepare(); calls.Load() != 3 || next.circuit != d.circuit {
+		t.Fatal("expected background discovery without losing the live circuit")
+	}
+}
