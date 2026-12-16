@@ -81,6 +81,8 @@ try {
   }
   const before = {},
     requests = {};
+  const heights = () => Object.fromEntries(nodes.map((name) => [name, installs(name).at(-1).h]));
+  const beforeHeights = heights();
   const initial = await statusCounts(before);
   assert.ok(
     initial.some((n) => n > 0),
@@ -94,6 +96,7 @@ try {
     await waitFor(() => installs(name).some(({ h }) => h >= 23), name + " H23");
   }
   const final = await statusCounts(requests);
+  const afterHeights = heights();
   for (const name of nodes) {
     for (const op of Object.keys(requests[name])) requests[name][op] -= before[name][op];
   }
@@ -106,6 +109,8 @@ try {
     "unexpected Status traffic during uninterrupted production: " + JSON.stringify(statusRequests),
   );
   const samples = installs("validator").slice(0, 21);
+  assert.equal(samples.length, 21, "incomplete H3–H23 installation window");
+  assert.equal(samples[0].h, 3, "missing validator H3");
   const intervals = samples.slice(1).map(({ at, h }, i) => {
     assert.equal(h, samples[i].h + 1);
     return at - samples[i].at;
@@ -147,6 +152,7 @@ try {
       requests,
       initial,
       elapsedMs,
+      counterWindow: { beforeHeights, afterHeights },
       statusRequests,
       intervalsMs: intervals,
       p50: percentile(0.5),
