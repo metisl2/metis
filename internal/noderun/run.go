@@ -297,6 +297,11 @@ func (s *service) operate(ctx context.Context, gateway bool) error {
 	q := s.schedule()
 	for ctx.Err() == nil {
 		s.mu.Lock()
+		if s.role == ValidatorRole {
+			if err := s.restoreResult(ctx); err != nil && ctx.Err() == nil {
+				telemetry.Log(ctx, slog.LevelWarn, "result recovery failed", "result", telemetry.Result(err))
+			}
+		}
 		auth := s.node.RouteAuthority()
 		s.mu.Unlock()
 		var err error
@@ -426,7 +431,24 @@ func (s *service) produce(ctx context.Context, r protocol.SignedRoute, q *syncSc
 	if err != nil {
 		return err
 	}
-	if err = s.node.Import(ctx, raw); err != nil {
+	return s.installResult(ctx, raw)
+}
+
+// Called under the node coordinator before route discovery. Only a signed
+// Result can be recovered locally. Other auction duties still need routes.
+func (s *service) restoreResult(ctx context.Context) error {
+	raw, err := s.node.ResumeSignedResult(ctx, s.signer)
+	if err == nil && raw != nil {
+		err = s.installResult(ctx, raw)
+	}
+	if errors.Is(err, consensus.ErrSafetyHalt) {
+		s.host.Update(s.node.RouteAuthority())
+	}
+	return err
+}
+
+func (s *service) installResult(ctx context.Context, raw []byte) error {
+	if err := s.node.Import(ctx, raw); err != nil {
 		return err
 	}
 	s.signalHistory()

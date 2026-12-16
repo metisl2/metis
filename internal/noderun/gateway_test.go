@@ -1,6 +1,7 @@
 package noderun
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -156,4 +157,64 @@ func TestGatewayLifecycle(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestRecoverPersistedResultWithoutGatewayLease(t *testing.T) {
+	t.Chdir("../..")
+	dir, journal := t.TempDir(), t.TempDir()
+	ctx := t.Context()
+	n, img, err := openNodeWithMaterials(ctx, dir, "spec/genesis", developmentArtifacts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchor := img.Anchor()
+	facts := l1source.ArchivedFacts{anchor.Finality: anchor}
+	v, err := testkeys.Open(journal, auctionFixtureKey(t, 1).Private, facts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq, err := testkeys.Open(t.TempDir(), auctionFixtureKey(t, 2).Private, facts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = seq.Close() }()
+	clock := nativeSigningClock(n.Head().Time)
+	raw, err := n.Produce(ctx, &clock, v, seq, protocol.Input{BidGwei: 30})
+	if err = errors.Join(err, v.Close(), n.Close()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Restart after signing, before Import, with no Gateway available.
+	local := serviceAtDataDir(t, dir, "spec/genesis", "")
+	local.role = ValidatorRole
+	local.signer, err = testkeys.Open(journal, auctionFixtureKey(t, 1).Private, facts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = local.signer.Close() }()
+	if local.commonHead().H != 0 {
+		t.Fatal("already installed")
+	}
+	local.historyWake = make(chan struct{}, 1)
+	run, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- local.operate(run, false) }()
+	select {
+	case <-local.historyWake:
+	case <-time.After(5 * time.Second):
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if local.commonHead().H != 1 {
+		t.Fatal("saved Result not installed without lease")
+	}
+	got, err := local.node.Records().InstalledRecord(1)
+	if err != nil || !bytes.Equal(got, raw) {
+		t.Fatal("did not recover exact signed record", err)
+	}
+	if body, _, err := local.signer.Intent(2, protocol.OpenSigning, protocol.FirstAttempt); err != nil || body != nil {
+		t.Fatal("unexpected fresh Open", err)
+	}
 }

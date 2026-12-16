@@ -35,7 +35,23 @@ func (n *Node) Produce(ctx context.Context, clock consensus.Clock, validator, se
 	}
 	return nil, errors.New("unknown sequencer signer")
 }
-func (n *Node) ProduceAuction(ctx context.Context, clock consensus.Clock, validator *rolesigner.Signer, offers []consensus.Offer) (raw []byte, err error) {
+
+func (n *Node) ProduceAuction(ctx context.Context, clock consensus.Clock, validator *rolesigner.Signer, offers []consensus.Offer) ([]byte, error) {
+	return n.withProductionRecovery(ctx, validator, func() ([]byte, error) {
+		return n.auction().Produce(ctx, clock, validator, offers)
+	})
+}
+
+// ResumeSignedResult recovers a completed signature without initiating a
+// signing request or an auction. The caller imports the returned record.
+func (n *Node) ResumeSignedResult(ctx context.Context, validator *rolesigner.Signer) ([]byte, error) {
+	if signed, err := validator.HasSignedResult(n.head.H + 1); err != nil || !signed {
+		return nil, err
+	}
+	return n.withProductionRecovery(ctx, validator, nil)
+}
+
+func (n *Node) withProductionRecovery(ctx context.Context, validator *rolesigner.Signer, start func() ([]byte, error)) (raw []byte, err error) {
 	if n.halted {
 		return nil, consensus.ErrSafetyHalt
 	}
@@ -61,10 +77,10 @@ func (n *Node) ProduceAuction(ctx context.Context, clock consensus.Clock, valida
 		return nil, err
 	}
 	saved, err := n.resumeProduction(ctx, validator)
-	if err != nil || saved != nil {
+	if err != nil || saved != nil || start == nil {
 		return saved, err
 	}
-	return n.auction().Produce(ctx, clock, validator, offers)
+	return start()
 }
 
 func (n *Node) resumeProduction(ctx context.Context, validator *rolesigner.Signer) ([]byte, error) {

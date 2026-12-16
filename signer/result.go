@@ -12,6 +12,12 @@ import (
 	"github.com/metisl2/metis/storage"
 )
 
+// HasSignedResult reports whether recovery can reuse a stored signature.
+// The recovery path still verifies the journal and the signature itself.
+func (s *Signer) HasSignedResult(height uint64) (bool, error) {
+	return storage.NewSigningSlot(protocol.ResultSigning, height).HasSignature(s.db)
+}
+
 // DecodeResultMaterials binds the frozen Result to its signing preimage
 // before any replay that may depend on external state.
 func DecodeResultMaterials(header, raw []byte) (*ResultMaterials, error) {
