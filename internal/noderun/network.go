@@ -48,6 +48,7 @@ func (wallClock) WaitUntil(ctx context.Context, at uint64) error {
 
 type service struct {
 	syncer                 syncCoordinator
+	links                  gatewayMaintenance
 	role                   Role
 	prices                 consensus.PoolBidPrices
 	updates                []uint64
@@ -263,7 +264,15 @@ func (s *service) syncTarget(ctx context.Context, g peer.AddrInfo, remote protoc
 	return s.reconcile(ctx, g, remote, validator, false)
 }
 
-func (s *service) reconcile(ctx context.Context, g peer.AddrInfo, remote protocol.Head, validator, urgent bool) error {
+func (s *service) reconcile(ctx context.Context, g peer.AddrInfo, remote protocol.Head, validator, urgent bool) (retErr error) {
+	ctx, end := telemetry.Start(ctx, "node", "sync")
+	defer func() {
+		end(telemetry.Result(retErr))
+		if s.metrics != nil && retErr != nil && !errors.Is(retErr, context.Canceled) && !errors.Is(retErr, errSyncing) {
+			s.metrics.Failures.WithLabelValues(syncFailure(retErr, len(s.host.Network().ConnsToPeer(g.ID)) != 0)).Inc()
+		}
+	}()
+
 	for {
 		parent := s.commonHead()
 		if parent.H >= remote.H {
@@ -273,17 +282,8 @@ func (s *service) reconcile(ctx context.Context, g peer.AddrInfo, remote protoco
 			return s.historyStep(work, g, remote, false)
 		})
 		if err != nil {
-			if errors.Is(err, errSyncing) {
-				// A failed emergency switch may leave the original gap open.
-				// Retry with a new token only while this source still claims it.
-				if s.commonHead().H >= remote.H {
-					continue
-				}
-				if !urgent && ctx.Err() == nil {
-					if latest, path := s.host.CachedProgress(g.ID); path != "" && latest == remote {
-						continue
-					}
-				}
+			if errors.Is(err, errSyncing) && s.resumeGap(ctx, g.ID, remote, urgent) {
+				continue
 			}
 			return err
 		}
@@ -296,14 +296,20 @@ func (s *service) reconcile(ctx context.Context, g peer.AddrInfo, remote protoco
 	}
 }
 
-func (s *service) historyStep(ctx context.Context, g peer.AddrInfo, remote protocol.Head, validator bool) (retErr error) {
-	ctx, end := telemetry.Start(ctx, "node", "sync")
-	defer func() {
-		end(telemetry.Result(retErr))
-		if s.metrics != nil && retErr != nil && !errors.Is(retErr, context.Canceled) {
-			s.metrics.Failures.WithLabelValues(syncFailure(retErr, len(s.host.Network().ConnsToPeer(g.ID)) != 0)).Inc()
-		}
-	}()
+// A failed emergency switch can leave the original gap open. Resume
+// under a new token only if the background source still claims it.
+func (s *service) resumeGap(ctx context.Context, id peer.ID, remote protocol.Head, urgent bool) bool {
+	if s.commonHead().H >= remote.H {
+		return true
+	}
+	if urgent || ctx.Err() != nil {
+		return false
+	}
+	latest, path := s.host.CachedProgress(id)
+	return path != "" && latest == remote
+}
+
+func (s *service) historyStep(ctx context.Context, g peer.AddrInfo, remote protocol.Head, validator bool) error {
 	var publication func(uint64) (p2p.ReplayPublication, error)
 	if validator && s.signer != nil {
 		publication = func(height uint64) (p2p.ReplayPublication, error) {

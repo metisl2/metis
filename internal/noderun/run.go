@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/libp2p/go-libp2p/core/network"
 	ma "github.com/multiformats/go-multiaddr"
 
 	"github.com/metisl2/metis/consensus"
@@ -285,7 +284,16 @@ func (s *service) operate(ctx context.Context, gateway bool) error {
 		return s.updateGateway(ctx)
 	}
 	var r protocol.SignedRoute
-	renew := p2p.Reservations{}
+	s.startGateways(ctx)
+	var nextKeys time.Time
+	var lastParent protocol.Head
+	var production <-chan time.Time
+	if s.role == ValidatorRole {
+		tick := time.NewTicker(250 * time.Millisecond)
+		defer tick.Stop()
+		production = tick.C
+	}
+	var keyRetry <-chan time.Time
 	q := s.schedule()
 	for ctx.Err() == nil {
 		s.mu.Lock()
@@ -295,6 +303,7 @@ func (s *service) operate(ctx context.Context, gateway bool) error {
 		r, err = s.operatorRoute(ctx, auth, r, wallClock{}.Now())
 		if err != nil {
 			if errors.Is(err, consensus.ErrRouteSignerUnauthorized) {
+				s.roleRoute.Store(nil)
 				s.reconcileRetired(ctx, q)
 			} else if ctx.Err() == nil {
 				telemetry.Log(ctx, slog.LevelWarn, "route signing failed", "result", telemetry.Result(err))
@@ -305,15 +314,27 @@ func (s *service) operate(ctx context.Context, gateway bool) error {
 			}
 			continue
 		}
-		route := r
-		s.roleRoute.Store(&route)
-		available := s.maintainGateways(ctx, renew, r, q)
+		s.updateLinks(r)
+		if auth.Head != lastParent || (!nextKeys.IsZero() && !time.Now().Before(nextKeys)) {
+			lastParent = auth.Head
+			s.recoverActivePublicKeys(ctx)
+			nextKeys = time.Time{}
+			keyRetry = nil
+			if len(s.node.History().MissingActivePublicKeys()) > 0 {
+				nextKeys = time.Now().Add(keyRevealInventoryInterval)
+				keyRetry = time.After(time.Until(nextKeys))
+			}
+		}
+		available := s.maintainGateways(ctx, q)
 		if available && s.role == ValidatorRole {
 			_ = s.produce(ctx, r, q)
 		}
 		select {
 		case <-ctx.Done():
-		case <-time.After(250 * time.Millisecond):
+		case <-production:
+		case <-keyRetry:
+		case <-time.After(time.Until(time.Unix(int64(r.Record.Issued+protocol.RouteLifetimeSeconds/2), 0))): // #nosec G115 -- local route clock
+		case <-s.links.changed:
 		case <-s.host.Progress():
 		case <-q.retry():
 		}
@@ -330,32 +351,7 @@ func (s *service) reconcileRetired(ctx context.Context, q *syncSchedule) {
 	}
 }
 
-func (s *service) maintainGateways(ctx context.Context, renew p2p.Reservations, r protocol.SignedRoute, q *syncSchedule) bool {
-	usable := 0
-	changed := false
-	for _, g := range s.gateways {
-		err := renew.Ensure(ctx, s.host, g, r)
-		if err == nil {
-			s.recoverActivePublicKeys(ctx)
-			err = s.scheduledSync(ctx, g, s.role == ValidatorRole, q)
-		} else if ctx.Err() == nil && s.host.Network().Connectedness(g.ID) == network.Connected {
-			// History remains available while the local signing role is catching up.
-			_ = s.scheduledSync(ctx, g, false, q)
-		} else {
-			delete(q.attempts, g.ID)
-		}
-		if err != nil {
-			if errors.Is(err, errSyncing) {
-				changed = true
-				continue
-			}
-			if !errors.Is(err, errRetryPending) {
-				delete(renew, g.ID)
-			}
-			continue
-		}
-		usable++
-	}
+func (s *service) reportGateways(ctx context.Context, usable int) {
 	if s.metrics != nil {
 		if usable != s.usableGateways {
 			telemetry.Log(ctx, slog.LevelInfo, "usable gateway count changed", "usable", usable)
@@ -363,9 +359,6 @@ func (s *service) maintainGateways(ctx context.Context, renew p2p.Reservations, 
 		}
 		s.metrics.Usable.WithLabelValues().Set(float64(usable))
 	}
-	// Registered routes may still be needed for an existing duty. The
-	// fresh Open gate below independently requires a reconciled source.
-	return usable > 0 || changed
 }
 func (s *service) produce(ctx context.Context, r protocol.SignedRoute, q *syncSchedule) (retErr error) {
 	ctx, end := telemetry.Start(ctx, "node", "produce")
@@ -402,7 +395,12 @@ func (s *service) produce(ctx context.Context, r protocol.SignedRoute, q *syncSc
 	if s.node.Head() != auth.Head {
 		return errors.New("auction parent changed during route discovery")
 	}
-	s.node.BeforeOpen = func() error { return s.checkOpenProgress(q) }
+	s.node.BeforeOpen = func() error {
+		if err := s.checkOpenProgress(q); err != nil {
+			return err
+		}
+		return s.checkGatewayLease(q)
+	}
 	defer func() { s.node.BeforeOpen = nil }()
 	defer s.l1Offer.Store(nil)
 	s.node.OnPublicAuction = func(a protocol.PublicAuction) { s.offerAuction(a, r) }

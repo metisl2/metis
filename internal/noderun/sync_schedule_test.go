@@ -467,7 +467,8 @@ func TestProgressDuringBackoffBeforeOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	g.history.ServeSignedReplay(func(uint64) (storage.SignedReplay, error) { return storage.SignedReplay{}, errors.New("transient") })
-	if !local.maintainGateways(ctx, p2p.Reservations{}, route, q) || q.attempts[g.host.ID()].next.IsZero() || !q.attempts[stable.host.ID()].target.publish {
+	startTestGateways(t, local, route)
+	if !local.maintainGateways(ctx, q) || q.attempts[g.host.ID()].next.IsZero() || !q.attempts[stable.host.ID()].target.publish {
 		t.Fatalf("gateway setup failed %+v", q)
 	}
 	g.history.ServeSignedReplay(g.node.ExportSignedReplay)
@@ -517,6 +518,7 @@ func backgroundOverlap(t *testing.T, archive string) {
 	// Let the local history indexer initialize while building the two archives.
 	local := serviceAtGenesis(t, "spec/genesis", "")
 	gs := archivedServices(t, archive, "consensus")
+	waitForPathHistory(t, local)
 	slow, fast := gs[0], gs[1]
 	if err := fast.bootstrap(ctx, unpackHistory(t, "consensus"), 2); err != nil {
 		t.Fatal(err)
@@ -600,16 +602,7 @@ func TestSignedHeaderBeforeAnnouncement(t *testing.T) {
 	local := serviceAtGenesis(t, "spec/genesis", HistoryFull)
 	behind := serviceAtGenesis(t, "spec/genesis", HistoryArchive)
 	ahead := archivedServices(t, "normal")[0]
-	// Finish local PathDB initialization before starting the connections'
-	// silence clocks. A first durable installation can otherwise span 12 s.
-	header := local.node.CurrentHeader()
-	state, err := local.node.ExecutionChain().StateAtContext(ctx, header.Root, header.Number)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = storage.WaitPathHistory(ctx, state.Database().TrieDB()); err != nil {
-		t.Fatal(err)
-	}
+	waitForPathHistory(t, local)
 	for _, g := range []*service{behind, ahead} {
 		g.host.Handle(p2p.HeadersByRange, g.headerExchange().ServeRange)
 		if err := local.host.Connect(ctx, peer.AddrInfo{ID: g.host.ID(), Addrs: g.host.Addrs()}); err != nil {
@@ -665,5 +658,19 @@ func TestSignedHeaderBeforeAnnouncement(t *testing.T) {
 			t.Fatal("missing discrepancy refresh")
 		case <-time.After(10 * time.Millisecond):
 		}
+	}
+}
+
+// Finish first-commit PathDB indexing before starting peer silence or Bid clocks.
+func waitForPathHistory(t *testing.T, local *service) {
+	t.Helper()
+	ctx := t.Context()
+	header := local.node.CurrentHeader()
+	state, err := local.node.ExecutionChain().StateAtContext(ctx, header.Root, header.Number)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = storage.WaitPathHistory(ctx, state.Database().TrieDB()); err != nil {
+		t.Fatal(err)
 	}
 }

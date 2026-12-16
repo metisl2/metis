@@ -7,10 +7,13 @@ import (
 	"crypto/sha3"
 	"errors"
 	"io"
+	"runtime"
 	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	relayproto "github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/proto"
 
 	"github.com/ethereum/go-ethereum/common"
 	ethcrypto "github.com/ethereum/go-ethereum/crypto"
@@ -115,6 +118,59 @@ func TestDedicatedRelays(t *testing.T) {
 		}
 		return h
 	}
+	t.Run("C2 reservation stream on two live transports", func(t *testing.T) {
+		listen := ma.StringCast("/ip4/127.0.0.1/udp/0/quic-v1")
+		core, relay := create(listen, nil), create(listen, nil)
+		defer func() { _ = core.Close() }()
+		defer func() { _ = relay.Close() }()
+		g := peer.AddrInfo{ID: relay.ID(), Addrs: relay.Addrs()}
+		r, e := auth.Sign(ctx, signers[0], protocol.ValidatorRoute(), []byte(core.ID()), routeTime())
+		if e != nil {
+			t.Fatal(e)
+		}
+		held := Reservations{}
+		if e = held.Ensure(ctx, core, g, r); e != nil {
+			t.Fatal(e)
+		}
+		l := held[g.ID]
+		backup, e := New(relay.Peerstore().PrivKey(g.ID), auth, listen, nil)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer func() { _ = backup.Close() }()
+		if e = backup.Connect(ctx, peer.AddrInfo{ID: core.ID(), Addrs: core.Addrs()}); e != nil {
+			t.Fatal(e)
+		}
+		deadline, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		for len(core.ProgressPaths(g.ID)) != 2 {
+			select {
+			case <-deadline.Done():
+				t.Fatal("missing secondary connection")
+			case <-core.Progress():
+			}
+		}
+		l.renewAt = time.Now()
+		held[g.ID] = l
+		relay.lock.Lock()
+		done := make(chan error, 1)
+		go func() { done <- held.Ensure(deadline, core, g, r) }()
+		actual := ""
+		for actual == "" && deadline.Err() == nil {
+			for _, c := range core.Network().ConnsToPeer(g.ID) {
+				for _, stream := range c.GetStreams() {
+					if stream.Protocol() == relayproto.ProtoIDv2Hop {
+						actual = c.ID()
+					}
+				}
+			}
+			runtime.Gosched()
+		}
+		relay.lock.Unlock()
+		if e = <-done; e != nil || actual != l.Connection() || len(core.ProgressPaths(g.ID)) != 2 {
+			t.Fatal(actual, l.Connection(), e)
+		}
+	})
 	var gs []peer.AddrInfo
 	var gateways []*Host
 	for i := range 2 {
@@ -207,6 +263,38 @@ func TestDedicatedRelays(t *testing.T) {
 		if testutil.ToFloat64(metrics.Reservations.WithLabelValues("create", "ok")) != 2 {
 			t.Fatal("missing relay reservations")
 		}
+		t.Run("C4 independent expirations", func(t *testing.T) {
+			g := gs[0]
+			l := held[g.ID]
+			now := time.Now()
+			if !l.Valid(auth, now) || !l.renewAt.Before(l.expires) {
+				t.Fatal("reservation TTL")
+			}
+			l.renewAt = now.Add(-time.Second)
+			l.expires = now.Add(time.Second)
+			held[g.ID] = l
+			canceled, stop := context.WithCancel(ctx)
+			stop()
+			if err := held.Ensure(canceled, h, g, r); err == nil {
+				t.Fatal("canceled renewal succeeded")
+			}
+			saved := held[g.ID]
+			if saved.expires != l.expires || !saved.Valid(auth, now) || saved.Valid(auth, l.expires) {
+				t.Fatal("failed renewal extended or revoked capacity")
+			}
+			if err := held.Ensure(ctx, h, g, r); err != nil || !held[g.ID].expires.After(l.expires) {
+				t.Fatal("relay renewal failed", err)
+			}
+			l = held[g.ID]
+			l.route.Record.Expires = routeTime()
+			held[g.ID] = l
+			if l.Valid(auth, time.Now()) {
+				t.Fatal("expired route admitted")
+			}
+			if err := held.Ensure(ctx, h, g, r); err != nil || held[g.ID].expires != l.expires || !held[g.ID].Valid(auth, time.Now()) {
+				t.Fatal("registration changed reservation", err)
+			}
+		})
 	}
 	for i, want := range []string{"quic-v1", "tcp"} {
 		conns := cores[0].Network().ConnsToPeer(gs[i].ID)
@@ -493,7 +581,7 @@ func TestDedicatedRelays(t *testing.T) {
 			if err := core.Network().ClosePeer(g.ID()); err != nil {
 				t.Fatal(err)
 			}
-			if err := core.reserve(ctx, gs[0], routes[i], "renew"); err != nil {
+			if err := (Reservations{}).Ensure(ctx, core, gs[0], routes[i]); err != nil {
 				t.Fatal(err)
 			}
 			conns := core.Network().ConnsToPeer(g.ID())

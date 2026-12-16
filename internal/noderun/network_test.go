@@ -372,6 +372,7 @@ func testSlowOpen(t *testing.T, relayed bool, mode string) {
 	nodes := archivedServices(t, "consensus", "consensus")
 	first, second := nodes[0], nodes[1]
 	local := serviceAtGenesis(t, "spec/genesis", "")
+	waitForPathHistory(t, local)
 	release, started := make(chan struct{}), make(chan struct{}, 1)
 	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()
@@ -539,8 +540,8 @@ func testSlowOpen(t *testing.T, relayed bool, mode string) {
 			}
 			return
 		}
-		if before != auth.Head {
-			t.Fatal("parent unavailable at bid time")
+		if err != nil || before != auth.Head {
+			t.Fatal("parent or bid unavailable at bid time", err)
 		}
 		if e := protocol.VerifySignature(auth.SignaturePolicy, protocol.BidSigning, &bid.Bid, bid.Signature, local.signer.Key()); e != nil {
 			t.Fatal(e)

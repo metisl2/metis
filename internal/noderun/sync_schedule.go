@@ -236,22 +236,19 @@ func (s *service) recordPaths(id peer.ID, q *syncSchedule, target syncTarget, ch
 func (s *service) checkOpenProgress(q *syncSchedule) error {
 	local := s.node.Head()
 	for _, g := range s.gateways {
-		if !q.attempts[g.ID].target.publish && len(s.host.ProgressPaths(g.ID)) != 0 {
+		if _, ok := q.attempts[g.ID]; !ok && len(s.host.ProgressPaths(g.ID)) != 0 {
 			return errSyncing
 		}
 	}
 	ready := false
 	for id, a := range q.attempts {
-		if !a.target.publish {
-			continue
-		}
 		current := s.host.ProgressPaths(id)
 		sameParent := local == a.target.local
 		known, success := checkedPaths(current, a.paths, local, sameParent)
 		if !known {
 			return errSyncing
 		}
-		if success && sameParent {
+		if success && sameParent && a.target.publish {
 			ready = true
 		}
 	}
@@ -259,4 +256,25 @@ func (s *service) checkOpenProgress(q *syncSchedule) error {
 		return errSyncing
 	}
 	return nil
+}
+
+// Called only for a fresh Open, after the progress gate. Registration,
+// reservation and successful reconciliation must all name the same path.
+func (s *service) checkGatewayLease(q *syncSchedule) error {
+	auth := s.node.RouteAuthority()
+	for _, g := range s.gateways {
+		a := q.attempts[g.ID]
+		if !a.target.publish || a.target.local != auth.Head {
+			continue
+		}
+		id := s.leasePath(g.ID, auth)
+		for _, p := range s.host.ProgressPaths(g.ID) {
+			if p.Connection == id {
+				if ok, valid := checkedPaths([]p2p.ProgressPath{p}, a.paths, auth.Head, true); ok && valid {
+					return nil
+				}
+			}
+		}
+	}
+	return errSyncing
 }

@@ -25,7 +25,6 @@ import (
 	libprotocol "github.com/libp2p/go-libp2p/core/protocol"
 	rcmgr "github.com/libp2p/go-libp2p/p2p/host/resource-manager"
 	"github.com/libp2p/go-libp2p/p2p/muxer/yamux"
-	"github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/client"
 	"github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/relay"
 	"github.com/libp2p/go-libp2p/p2p/security/noise"
 	quic "github.com/libp2p/go-libp2p/p2p/transport/quic"
@@ -440,23 +439,6 @@ func (h *Host) exchange(ctx context.Context, to streamTarget, m method, body []b
 	_, err = readFrame(r, terminalFrame, 0, false)
 	return resp, err
 }
-func (h *Host) reserve(ctx context.Context, g peer.AddrInfo, r protocol.SignedRoute, action string) error {
-	if err := h.Connect(ctx, g); err != nil {
-		return err
-	}
-	raw, err := protocol.MarshalSSZ(&r)
-	if err != nil {
-		return err
-	}
-	if _, err = h.Call(ctx, g.ID, register, raw); err != nil {
-		return err
-	}
-	_, err = client.Reserve(ctx, h.Host, g)
-	if t := h.metrics.Load(); t != nil {
-		t.Reservations.WithLabelValues(action, telemetry.Result(err)).Inc()
-	}
-	return err
-}
 
 const routesPerRole = 2
 const maxRegisteredRoutes = routesPerRole * (protocol.MaxSequencers + 1)
@@ -713,35 +695,6 @@ func (h *Host) allowsStream(s network.Stream, m method, allowPeer func(peer.ID) 
 		return false
 	}
 	return true
-}
-
-type reservation struct {
-	renewAt    time.Time
-	connection string
-}
-
-// Reservations tracks a core node's relay reservations on the connections that obtained them.
-type Reservations map[peer.ID]reservation
-
-func (held Reservations) Ensure(ctx context.Context, h *Host, g peer.AddrInfo, route protocol.SignedRoute) error {
-	prev := held[g.ID]
-	if time.Now().Before(prev.renewAt) && slices.ContainsFunc(h.Network().ConnsToPeer(g.ID), func(c network.Conn) bool { return c.ID() == prev.connection }) {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	action := "create"
-	if prev.connection != "" {
-		action = "renew"
-	}
-	err := h.reserve(ctx, g, route, action)
-	if err != nil {
-		return err
-	}
-	if conns := h.Network().ConnsToPeer(g.ID); len(conns) > 0 {
-		held[g.ID] = reservation{time.Now().Add(30 * time.Second), conns[0].ID()}
-	}
-	return nil
 }
 
 func (h *Host) SetTelemetry(n *telemetry.Node) { h.metrics.Store(n) }
