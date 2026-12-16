@@ -24,6 +24,8 @@
     }
   },
   "localScheduling": {
+    "statusSilenceMillis": { "dialer": 12000, "listener": 15000 },
+    "anomalyTarget": ["reportingPeerID", "reportingConnID", "completeHeadRevision"],
     "statusFailures": "first failure excludes stale progress, accepted Status either way resets failures, second failure drains only already bound Auction operations to their original deadlines",
     "refreshCoalescing": "one in-flight exchange per connection and complete Head revision, unchanged by a same-Head reverse Status",
     "freshOpen": "check every admitted fresh connection and full Head revision against the installed parent, require a reconciled Gateway",

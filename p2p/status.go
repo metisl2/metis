@@ -22,6 +22,7 @@ const (
 	statusBytes              = 3*common.HashLength + headBytes
 	statusHandshakeTimeout   = 2 * time.Second
 	statusRefreshInterval    = 12 * time.Second
+	statusListenerInterval   = 15 * time.Second
 	statusRefreshMinInterval = time.Second
 	statusRefreshTimeout     = 2 * time.Second
 	headUpdateMinInterval    = 100 * time.Millisecond
@@ -179,20 +180,49 @@ func (h *Host) cachedProgress(conns []network.Conn) (head protocol.Head, path st
 	return head, path, pending
 }
 
-func (h *Host) RequestRefresh(id peer.ID) {
+// RequestRefresh only confirms the connection and revision that supplied
+// a suspicious declaration, even if the data stream used another path.
+func (h *Host) RequestRefresh(id peer.ID, sample ProgressPath) {
 	for _, c := range h.Network().ConnsToPeer(id) {
+		if c.ID() != sample.Connection || c.IsClosed() {
+			continue
+		}
 		h.lock.RLock()
-		if st := h.connections[c.ID()]; st != nil && st.admitted && st.drained == nil && (!st.refreshing || st.refreshRevision != st.headRevision) {
-			signal(st.refresh)
+		st := h.connections[c.ID()]
+		if st != nil && st.admitted && st.drained == nil && st.headRevision == sample.Revision && st.remote == sample.Head {
+			if st.refreshing && st.refreshRevision == sample.Revision {
+				h.statusTrigger("coalesced")
+			} else {
+				select {
+				case st.refresh <- struct{}{}:
+				default:
+					h.statusTrigger("coalesced")
+				}
+			}
 		}
 		h.lock.RUnlock()
+		return
 	}
+}
+
+func (h *Host) statusTrigger(trigger string) {
+	if n := h.metrics.Load(); n != nil {
+		n.StatusTriggers.WithLabelValues(trigger).Inc()
+	}
+}
+
+func silenceInterval(dir network.Direction) time.Duration {
+	if dir == network.DirInbound {
+		return statusListenerInterval
+	}
+	return statusRefreshInterval
 }
 
 func (h *Host) runConnection(c network.Conn, st *connectionState) {
 	ctx, cancel := context.WithTimeout(st.ctx, statusHandshakeTimeout)
 	var err error
 	if c.Stat().Direction == network.DirOutbound {
+		h.statusTrigger("initial")
 		err = h.exchangeStatus(ctx, c, st)
 	} else {
 		select {
@@ -210,7 +240,8 @@ func (h *Host) runConnection(c network.Conn, st *connectionState) {
 	done := make(chan struct{})
 	go func() { defer close(done); h.sendUpdates(c, st) }()
 	defer func() { st.cancel(); <-done }()
-	timer := time.NewTimer(statusRefreshInterval)
+	silence := silenceInterval(c.Stat().Direction)
+	timer := time.NewTimer(silence)
 	defer timer.Stop()
 	var last time.Time
 
@@ -224,16 +255,13 @@ func (h *Host) runConnection(c network.Conn, st *connectionState) {
 		case <-timer.C:
 		}
 		h.lock.RLock()
-		due := st.confirmed.Add(statusRefreshInterval)
-		failures := st.failures
+		due, trigger := st.refreshDue(last, silence, urgent)
 		h.lock.RUnlock()
-		if urgent || failures > 0 {
-			due = last.Add(statusRefreshMinInterval)
-		}
 		if wait := time.Until(due); wait > 0 {
 			timer.Reset(wait)
 			continue
 		}
+		h.statusTrigger(trigger)
 		urgent = false
 		last = time.Now()
 		h.lock.RLock()
@@ -254,7 +282,7 @@ func (h *Host) runConnection(c network.Conn, st *connectionState) {
 			timer.Reset(time.Until(last.Add(statusRefreshMinInterval)))
 			continue
 		}
-		timer.Reset(statusRefreshInterval)
+		timer.Reset(silence)
 	}
 }
 
@@ -608,4 +636,19 @@ func (h *Host) openStream(ctx context.Context, to streamTarget, m method) (netwo
 		return nil, err
 	}
 	return stream, nil
+}
+
+// Caller holds the Host lock. Recompute at wakeup since either endpoint
+// may have confirmed progress while the timer was armed.
+func (st *connectionState) refreshDue(last time.Time, silence time.Duration, urgent bool) (time.Time, string) {
+	if st.failures > 0 {
+		return last.Add(statusRefreshMinInterval), "retry"
+	}
+	if urgent {
+		return last.Add(statusRefreshMinInterval), "anomaly"
+	}
+	if silence == statusListenerInterval {
+		return st.confirmed.Add(silence), "fallback"
+	}
+	return st.confirmed.Add(silence), "silence"
 }

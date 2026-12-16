@@ -245,12 +245,17 @@ func (s *service) syncFrom(ctx context.Context, id peer.ID, q *syncSchedule) (ou
 			return syncProgress{waitingSource, id, err.Error()}
 		}
 	}
-	remote, conn, err := s.host.RemoteProgress(ctx, id)
+	_, _, err := s.host.RemoteProgress(ctx, id)
 	if err != nil {
 		delete(q.attempts, id)
 		return syncProgress{waitingSource, id, err.Error()}
 	}
-	target := syncTarget{connection: conn, local: s.commonHead(), remote: remote, observed: s.observedHeight.Load()}
+	sample := preferredPath(s.host.ProgressPaths(id), q.attempts[id].target.connection)
+	if sample.Connection == "" {
+		delete(q.attempts, id)
+		return syncProgress{waitingSource, id, "no fresh connection"}
+	}
+	target := syncTarget{connection: sample.Connection, local: s.commonHead(), remote: sample.Head, observed: s.observedHeight.Load()}
 	if wait := s.historyWait(id, target, q); wait.State != "" {
 		return wait
 	}
@@ -263,10 +268,10 @@ func (s *service) syncFrom(ctx context.Context, id peer.ID, q *syncSchedule) (ou
 		q.attempts[id] = syncAttempt{target: target, noHeaders: true}
 		return syncProgress{waitingSource, id, err.Error()}
 	}
-	return s.recordPage(ctx, id, q, target, advanced, err)
+	return s.recordPage(ctx, id, q, target, sample, advanced, err)
 }
 
-func (s *service) recordPage(ctx context.Context, id peer.ID, q *syncSchedule, target syncTarget, advanced bool, err error) syncProgress {
+func (s *service) recordPage(ctx context.Context, id peer.ID, q *syncSchedule, target syncTarget, sample p2p.ProgressPath, advanced bool, err error) syncProgress {
 	remote := target.remote
 	installed := s.commonHead()
 	if err == nil && !advanced && remote.H > installed.H {
@@ -296,8 +301,8 @@ func (s *service) recordPage(ctx context.Context, id peer.ID, q *syncSchedule, t
 	}
 	a.waiting = waiting
 	q.attempts[id] = a
-	if err != nil && !errors.Is(err, consensus.ErrSafetyHalt) && !p2p.HistoryInterrupted(err) {
-		s.host.RequestRefresh(id)
+	if needsConfirmation(err, installed, remote) {
+		s.host.RequestRefresh(id, sample)
 	}
 	if s.metrics != nil && err != nil && !errors.Is(ctx.Err(), context.Canceled) {
 		s.metrics.Failures.WithLabelValues(syncFailure(err, len(s.host.Network().ConnsToPeer(id)) != 0)).Inc()

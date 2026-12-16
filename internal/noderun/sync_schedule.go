@@ -193,9 +193,20 @@ func (s *service) scheduledSync(ctx context.Context, g peer.AddrInfo, publish bo
 				return result
 			}
 		}
+		if needsConfirmation(result, target.local, path.Head) {
+			s.host.RequestRefresh(g.ID, path)
+		}
 		checks = append(checks, pathCheck{path, result == nil})
 	}
 	return s.recordPaths(g.ID, q, target, checks, err)
+}
+
+// A service timeout says nothing about the reporting connection's Head.
+func needsConfirmation(err error, installed, reported protocol.Head) bool {
+	if err == nil || p2p.HistoryInterrupted(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, consensus.ErrSafetyHalt) || errors.Is(err, p2p.ErrNoHeaderService) {
+		return false
+	}
+	return errors.Is(err, p2p.ErrInvalidBundle) || errors.Is(err, p2p.ErrInvalidHeaderPage) || errors.Is(err, p2p.ErrMissingHistory) || installed.H == reported.H && installed != reported
 }
 
 func (s *service) recordPaths(id peer.ID, q *syncSchedule, target syncTarget, checks []pathCheck, err error) error {
@@ -224,9 +235,6 @@ func (s *service) recordPaths(id peer.ID, q *syncSchedule, target syncTarget, ch
 	q.attempts[id] = a
 	if !current {
 		return errSyncing
-	}
-	if err != nil && !p2p.HistoryInterrupted(err) {
-		s.host.RequestRefresh(id)
 	}
 	return err
 }

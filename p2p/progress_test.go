@@ -157,8 +157,9 @@ func TestStatusRefreshFailures(t *testing.T) {
 	st := a.track(c)
 	arrivals := make(chan time.Time, 3)
 	b.handleStream(t.Context(), status, nil, func(context.Context, network.Stream) error { arrivals <- time.Now(); return errors.New("unavailable") })
+	sample := a.ProgressPaths(b.ID())[0]
 	for range 10 {
-		a.RequestRefresh(b.ID())
+		a.RequestRefresh(b.ID(), sample)
 	}
 	select {
 	case <-st.ctx.Done():
@@ -342,14 +343,14 @@ func TestRefreshJoinsInFlight(t *testing.T) {
 		}
 		return b.acceptStatus(ctx, s)
 	})
-	a.RequestRefresh(b.ID())
+	a.RequestRefresh(b.ID(), a.ProgressPaths(b.ID())[0])
 	select {
 	case <-first:
 	case <-time.After(time.Second):
 		t.Fatal("no refresh")
 	}
 	for range 20 {
-		a.RequestRefresh(b.ID())
+		a.RequestRefresh(b.ID(), a.ProgressPaths(b.ID())[0])
 	}
 	close(release)
 	select {
@@ -386,7 +387,7 @@ func TestRefreshAfterNewProgress(t *testing.T) {
 		}
 		return b.acceptStatus(ctx, s)
 	})
-	a.RequestRefresh(b.ID())
+	a.RequestRefresh(b.ID(), a.ProgressPaths(b.ID())[0])
 	select {
 	case <-first:
 	case <-time.After(time.Second):
@@ -395,7 +396,7 @@ func TestRefreshAfterNewProgress(t *testing.T) {
 	head := protocol.Head{H: 5}
 	b.Update(consensus.RouteAuthority{Head: head})
 	waitProgress(t, a, b, head, time.Second)
-	a.RequestRefresh(b.ID())
+	a.RequestRefresh(b.ID(), a.ProgressPaths(b.ID())[0])
 	close(release)
 	select {
 	case <-next:
@@ -425,13 +426,13 @@ func TestReverseStatusDuringRefresh(t *testing.T) {
 		close(seen)
 		return err
 	})
-	a.RequestRefresh(b.ID())
+	a.RequestRefresh(b.ID(), a.ProgressPaths(b.ID())[0])
 	select {
 	case <-pause:
 	case <-time.After(time.Second):
 		t.Fatal("not started")
 	}
-	b.RequestRefresh(a.ID())
+	b.RequestRefresh(a.ID(), b.ProgressPaths(a.ID())[0])
 	select {
 	case <-seen:
 	case <-time.After(time.Second):
@@ -440,7 +441,7 @@ func TestReverseStatusDuringRefresh(t *testing.T) {
 	if head, _ := a.CachedProgress(b.ID()); head != b.localStatus().Head {
 		t.Fatal("unexpected head change")
 	}
-	a.RequestRefresh(b.ID())
+	a.RequestRefresh(b.ID(), a.ProgressPaths(b.ID())[0])
 	close(resume)
 	time.Sleep(statusRefreshMinInterval + 250*time.Millisecond)
 	if calls.Load() != 1 {

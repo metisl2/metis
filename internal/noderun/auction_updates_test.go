@@ -424,7 +424,7 @@ func runRelayAuction(t *testing.T, tc auctionCase) {
 			t.Fatal("warm preparation signed a stale Open", blocked, err)
 		}
 		relays[1].Update(a)
-		vh.RequestRefresh(gateways[1].ID)
+		vh.RequestRefresh(gateways[1].ID, vh.ProgressPaths(gateways[1].ID)[0])
 		awaitRemoteHead(t, vh, gateways[1].ID, a.Head)
 		if err = local.scheduledSync(ctx, gateways[1], true, q); err != nil {
 			t.Fatal(err)

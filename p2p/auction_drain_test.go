@@ -62,7 +62,7 @@ func TestAuctionConnectionDrain(t *testing.T) {
 			t.Fatal(e)
 		}
 		b.handleStream(t.Context(), status, nil, func(context.Context, network.Stream) error { return errors.New("unavailable") })
-		a.RequestRefresh(b.ID())
+		a.RequestRefresh(b.ID(), a.ProgressPaths(b.ID())[0])
 		limit := time.After(2500 * time.Millisecond)
 		for {
 			a.lock.RLock()
@@ -133,7 +133,7 @@ func TestAuctionConnectionDrain(t *testing.T) {
 					b.lock.Lock()
 					b.consensusGenesis[0] ^= 1
 					b.lock.Unlock()
-					b.RequestRefresh(a.ID())
+					b.RequestRefresh(a.ID(), b.ProgressPaths(a.ID())[0])
 				}
 				select {
 				case <-st.ctx.Done():

@@ -464,7 +464,7 @@ func TestStatusConcurrentRefresh(t *testing.T) {
 		}
 		return writeFrame(s, terminalFrame, nil, 0, false)
 	})
-	a.RequestRefresh(b.ID())
+	a.RequestRefresh(b.ID(), a.ProgressPaths(b.ID())[0])
 	select {
 	case <-started:
 	case <-ctx.Done():

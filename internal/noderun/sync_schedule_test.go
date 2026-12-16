@@ -674,3 +674,17 @@ func waitForPathHistory(t *testing.T, local *service) {
 		t.Fatal(err)
 	}
 }
+
+func TestHistoryConfirmation(t *testing.T) {
+	local, reported := protocol.Head{H: 4}, protocol.Head{H: 4, E: 1}
+	for _, err := range []error{nil, context.DeadlineExceeded, context.Canceled, p2p.ErrNoHeaderService, consensus.ErrSafetyHalt} {
+		if needsConfirmation(err, local, reported) {
+			t.Fatal("unexpected refresh", err)
+		}
+	}
+	for _, err := range []error{p2p.ErrInvalidBundle, p2p.ErrInvalidHeaderPage, p2p.ErrMissingHistory} {
+		if !needsConfirmation(err, local, protocol.Head{H: 5}) {
+			t.Fatal("missed contradictory claim", err)
+		}
+	}
+}
