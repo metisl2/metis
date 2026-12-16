@@ -277,6 +277,18 @@ func (s *service) reconcilePaths(ctx context.Context, g peer.AddrInfo, q *syncSc
 	return s.recordPaths(g.ID, q, target, checks, failure, err)
 }
 
+// A delayed prefix changes neither a completed publication nor the next
+// retry. Check the full installed Head before reusing ACKs.
+func (s *service) acknowledgedPrefix(p publicationAttempt, path p2p.ProgressPath) bool {
+	if path.Connection != p.path.Connection || path.Head.H <= p.path.Head.H || path.Head.H > p.through {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	installed, err := s.node.Records().InstalledHeadAt(path.Head.H)
+	return err == nil && installed == path.Head
+}
+
 // Publish only after all claims have been checked for signed conflicts.
 // Retired Validators can still serve catch-up without a production lease.
 func (s *service) publishHistory(ctx context.Context, g peer.AddrInfo, q *syncSchedule) error {
@@ -304,9 +316,7 @@ func (s *service) publishHistory(ctx context.Context, g peer.AddrInfo, q *syncSc
 	if destination != nil {
 		path := destination.sample
 		p := a.publication
-		// A delayed announcement for an already acknowledged prefix
-		// does not change the next failed record on this connection.
-		if !p.acknowledged && path.Connection == p.path.Connection && path.Head.H > p.path.Head.H && path.Head.H <= p.through {
+		if s.acknowledgedPrefix(p, path) {
 			p.path = path
 			a.publication = p
 			q.attempts[g.ID] = a

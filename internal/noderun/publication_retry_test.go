@@ -61,3 +61,49 @@ func TestPartialPublicationRetry(t *testing.T) {
 		})
 	}
 }
+
+func TestDelayedHeadAfterCompletePublication(t *testing.T) {
+	local, g, first := publicationFixture(t)
+	info := local.gateways[0]
+	var calls atomic.Int32
+	g.host.Handle(p2p.Publish, func(peer.ID, []byte) ([]byte, error) {
+		if calls.Add(1) > 2 {
+			return nil, errors.New("unexpected duplicate")
+		}
+		return nil, nil
+	})
+	q := newSyncSchedule()
+	check := func() {
+		t.Helper()
+		err := local.scheduledSync(t.Context(), info, true, q)
+		if err != nil || calls.Load() != 2 || q.retry() != nil || local.checkOpenProgress(q) != nil || local.checkGatewayLease(q) != nil {
+			t.Fatalf("Publish calls=%d lease=%v err=%v", calls.Load(), local.checkGatewayLease(q), err)
+		}
+	}
+	check()
+	g.host.Update(first)
+	awaitRemoteHead(t, local.host, info.ID, first.Head)
+	check()
+}
+
+func TestChangedPrefixDoesNotReusePublication(t *testing.T) {
+	local, g, first := publicationFixture(t)
+	info := local.gateways[0]
+	var calls atomic.Int32
+	g.host.Handle(p2p.Publish, func(peer.ID, []byte) ([]byte, error) {
+		if calls.Add(1) > 2 {
+			return nil, errors.New("new publication refused")
+		}
+		return nil, nil
+	})
+	q := newSyncSchedule()
+	if err := local.scheduledSync(t.Context(), info, true, q); err != nil || local.checkGatewayLease(q) != nil {
+		t.Fatal("initial publication", err)
+	}
+	first.Head.ExecutionRoot[0] ^= 1
+	g.host.Update(first)
+	awaitRemoteHead(t, local.host, info.ID, first.Head)
+	if err := local.scheduledSync(t.Context(), info, true, q); err == nil || local.checkGatewayLease(q) == nil || local.node.Halted() {
+		t.Fatal("inconsistent prefix inherited ACKs or caused halt", err)
+	}
+}

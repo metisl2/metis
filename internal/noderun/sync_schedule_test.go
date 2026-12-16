@@ -1038,12 +1038,12 @@ func TestSecondaryProgressPreservesDownloadBackoff(t *testing.T) {
 		}
 	}
 	_ = local.scheduledSync(t.Context(), info, true, q)
-	if pulls.Load() != 1 || published.Load() != 3 || !q.attempts[info.ID].next.Equal(deadline) || local.checkGatewayLease(q) != nil {
+	if pulls.Load() != 1 || published.Load() != 2 || !q.attempts[info.ID].next.Equal(deadline) || local.checkGatewayLease(q) != nil {
 		t.Fatalf("after secondary advance: pulls=%d publications=%d lease=%v", pulls.Load(), published.Load(), local.checkGatewayLease(q))
 	}
 	<-q.retry()
 	_ = local.scheduledSync(t.Context(), info, true, q)
-	if pulls.Load() != 2 || published.Load() != 3 {
+	if pulls.Load() != 2 || published.Load() != 2 {
 		t.Fatal("lost ordinary H3 retry or repeated H2 publication")
 	}
 }
