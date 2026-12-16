@@ -62,8 +62,10 @@ func TestSyncRetrySchedule(t *testing.T) {
 
 func TestProgressRecovery(t *testing.T) {
 	t.Chdir("../..")
-	source := archivedServices(t, "normal")[0]
 	local := serviceAtGenesis(t, "spec/genesis", HistoryFull)
+	source := archivedServices(t, "normal")[0]
+	// Keep first-commit indexing outside the Status and retry budget.
+	waitForPathHistory(t, local)
 	info := peer.AddrInfo{ID: source.host.ID(), Addrs: source.host.Addrs()}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
