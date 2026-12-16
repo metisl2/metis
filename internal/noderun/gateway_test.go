@@ -341,3 +341,88 @@ func TestRetiredValidatorClearsUsableGateways(t *testing.T) {
 		t.Fatalf("retired Validator retained %v usable Gateways", got)
 	}
 }
+
+func TestGatewayInstallInvalidatesEarlierGatewayFailure(t *testing.T) {
+	for _, mode := range []string{"fresh", "backoff"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Chdir("../..")
+			ctx := t.Context()
+			nodes := archivedServices(t, "consensus", "consensus", "consensus")
+			local, a, b := nodes[0], nodes[1], nodes[2]
+			src := unpackHistory(t, "consensus")
+			for i, height := range []uint64{2, 4, 3} {
+				if err := nodes[i].bootstrap(ctx, src, height); err != nil {
+					t.Fatal(err)
+				}
+			}
+			local.role = ValidatorRole
+			for _, g := range []*service{a, b} {
+				local.gateways = append(local.gateways, peer.AddrInfo{ID: g.host.ID(), Addrs: g.host.Addrs()})
+			}
+			anchor, _ := b.node.PublishedL1Anchor()
+			signer, err := testkeys.Open(t.TempDir(), auctionFixtureKey(t, 1).Private, l1source.ArchivedFacts{anchor.Finality: anchor})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = signer.Close() })
+			local.signer = signer
+			route, err := local.operatorRoute(ctx, local.node.RouteAuthority(), protocol.SignedRoute{}, wallClock{}.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var h3, h4 atomic.Int32
+			a.history.ServeSignedReplay(func(height uint64) (storage.SignedReplay, error) {
+				switch height {
+				case 3:
+					h3.Add(1)
+				case 4:
+					h4.Add(1)
+				}
+				return storage.SignedReplay{}, errors.New("history unavailable")
+			})
+			startTestGateways(t, local, route)
+			q := newSyncSchedule()
+			q.sample = func(time.Duration) time.Duration { return syncRetryMaxInterval }
+			if mode == "backoff" {
+				_ = local.scheduledSync(ctx, local.gateways[0], true, q)
+				if h3.Load() != 1 || q.retry() == nil {
+					t.Fatal("expected pending H3 retry")
+				}
+			}
+			if !local.maintainGateways(ctx, q) || local.commonHead() != b.commonHead() || h3.Load() != 1 || h4.Load() != 0 || local.checkGatewayLease(q) != nil {
+				t.Fatalf("expected H3 from B with unchecked H4 from A: local=%d H3=%d H4=%d", local.commonHead().H, h3.Load(), h4.Load())
+			}
+			produce := func() (bool, error) {
+				run, cancel := context.WithCancel(ctx)
+				defer cancel()
+				var signed atomic.Bool
+				signer.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
+					if p == protocol.OpenSigning && stage == "signature" {
+						signed.Store(true)
+						cancel()
+					}
+				}
+				err := local.produce(run, route, q)
+				return signed.Load(), err
+			}
+			if signed, err := produce(); signed || !errors.Is(err, errSyncing) {
+				t.Fatalf("unchecked H4: signed=%v err=%v", signed, err)
+			}
+			if body, _, err := signer.Intent(4, protocol.OpenSigning, protocol.FirstAttempt); err != nil || body != nil {
+				t.Fatal("unexpected H4 Open intent", err)
+			}
+			select {
+			case <-q.retry():
+			case <-time.After(time.Second):
+				t.Fatal("H4 inherited H3 backoff")
+			}
+			local.maintainGateways(ctx, q)
+			if h4.Load() != 1 || q.retry() == nil {
+				t.Fatalf("expected one fresh H4 request and retry, got %d", h4.Load())
+			}
+			if signed, err := produce(); !signed {
+				t.Fatal("checked H4 failure blocked healthy lease", err)
+			}
+		})
+	}
+}

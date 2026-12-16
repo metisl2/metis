@@ -330,6 +330,23 @@ func needsConfirmation(err error, installed, reported protocol.Head) bool {
 	return errors.Is(err, p2p.ErrInvalidBundle) || errors.Is(err, p2p.ErrInvalidHeaderPage) || errors.Is(err, p2p.ErrMissingHistory) || installed.H == reported.H && installed != reported
 }
 
+// Drop checks for the old gap without advancing publication retries.
+func (q *syncSchedule) rescheduleDownload(id peer.ID) {
+	q.attempts[id] = syncAttempt{publication: q.attempts[id].publication, next: time.Now()}
+}
+
+// A later Gateway can install the record an earlier Gateway failed to
+// serve. Its unchanged higher claim now requires a different download.
+func (q *syncSchedule) invalidateStaleDownloads(installed protocol.Head) {
+	for id, a := range q.attempts {
+		if a.target.local != installed && slices.ContainsFunc(a.paths, func(p pathCheck) bool {
+			return p.failed && p.sample.Head.H > installed.H
+		}) {
+			q.rescheduleDownload(id)
+		}
+	}
+}
+
 func (s *service) recordPaths(id peer.ID, q *syncSchedule, target syncTarget, checks []pathCheck, failure *pathFailure, err error) error {
 	installed := s.commonHead()
 	latest := s.host.ProgressPaths(id)
@@ -338,9 +355,7 @@ func (s *service) recordPaths(id peer.ID, q *syncSchedule, target syncTarget, ch
 		return errSyncing
 	}
 	if failure != nil && failure.parent != installed {
-		// No failure or Open check for the old gap covers the new parent.
-		// Wake the scheduler immediately without resetting publication backoff.
-		q.attempts[id] = syncAttempt{publication: q.attempts[id].publication, next: time.Now()}
+		q.rescheduleDownload(id)
 		return errSyncing
 	}
 	current, _ := checkedPaths(latest, checks, installed, err == nil)
@@ -377,6 +392,7 @@ func (s *service) recordPaths(id peer.ID, q *syncSchedule, target syncTarget, ch
 // can provide readiness. Every other current claim needs a matching check.
 func (s *service) checkOpenProgress(q *syncSchedule) error {
 	local := s.node.Head()
+	q.invalidateStaleDownloads(local)
 	for _, g := range s.gateways {
 		if _, ok := q.attempts[g.ID]; !ok && len(s.host.ProgressPaths(g.ID)) != 0 {
 			return errSyncing

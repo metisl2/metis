@@ -46,6 +46,22 @@ func TestGapRetry(t *testing.T) {
 			}
 		})
 	})
+	t.Run("new parent preserves publication retry", func(t *testing.T) {
+		q := newSyncSchedule()
+		var target syncTarget
+		target.local.H, target.remote.H = 2, 4
+		publication := publicationAttempt{local: target.local, gapRetry: q.backoff(gapRetry{})}
+		q.attempts["peer"] = syncAttempt{
+			target: target, publication: publication, gapRetry: q.backoff(gapRetry{}),
+			paths: []pathCheck{{sample: p2p.ProgressPath{Head: target.remote}, failed: true}},
+		}
+		target.local.H++
+		q.invalidateStaleDownloads(target.local)
+		a := q.attempts["peer"]
+		if a.publication != publication || len(a.paths) != 0 || a.delay != 0 || a.next.IsZero() || time.Now().Before(a.next) {
+			t.Fatal("expected immediate download with unchanged publication deadline")
+		}
+	})
 	t.Run("B2", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			for _, upper := range []bool{true, false} {

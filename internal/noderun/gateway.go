@@ -125,6 +125,7 @@ func (s *service) maintainGateways(ctx context.Context, q *syncSchedule) bool {
 	}
 	if s.role == ValidatorRole {
 		s.mu.Lock()
+		q.invalidateStaleDownloads(s.node.Head())
 		usable = s.readyGatewayCount(q)
 		s.mu.Unlock()
 	}
