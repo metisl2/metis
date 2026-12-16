@@ -1035,3 +1035,75 @@ func TestSecondaryProgressPreservesDownloadBackoff(t *testing.T) {
 		t.Fatal("lost ordinary H3 retry or repeated H2 publication")
 	}
 }
+
+func TestSecondaryInstallResetsDeferredDownload(t *testing.T) { secondaryInstall(t, true) }
+func TestSecondaryInstallResetsFreshFailure(t *testing.T)     { secondaryInstall(t, false) }
+
+func secondaryInstall(t *testing.T, deferred bool) {
+	local, g, _ := publicationFixture(t)
+	ctx := t.Context()
+	info := local.gateways[0]
+	src := unpackHistory(t, "consensus")
+	if err := g.node.ReplayDirectory(ctx, src, 3, nil); err != nil {
+		t.Fatal(err)
+	}
+	h3 := g.node.RouteAuthority()
+	if err := g.node.ReplayDirectory(ctx, src, 4, nil); err != nil {
+		t.Fatal(err)
+	}
+	// The leased connection starts at H2. Its H3 announcement can arrive
+	// before the first H4 check or during the resulting backoff.
+	g.host.Update(local.node.RouteAuthority())
+	awaitRemoteHead(t, local.host, info.ID, local.commonHead())
+	higher := secondProgressHost(t, local, g, g.node.RouteAuthority())
+	var h3Calls, h4Calls atomic.Int32
+	for _, h := range []*p2p.Host{higher, g.host} {
+		h.ServeHistoryParts(g.node.ExportReplayPart).ServeSignedReplay(func(height uint64) (storage.SignedReplay, error) {
+			switch height {
+			case 3:
+				if h3Calls.Add(1) > 1 {
+					return g.node.ExportSignedReplay(height)
+				}
+			case 4:
+				h4Calls.Add(1)
+			}
+			return storage.SignedReplay{}, errors.New("replay unavailable")
+		})
+	}
+	q := newSyncSchedule()
+	q.sample = func(time.Duration) time.Duration { return syncRetryMaxInterval }
+	if deferred {
+		_ = local.scheduledSync(ctx, info, true, q)
+		if h3Calls.Load() != 1 || q.retry() == nil || local.checkGatewayLease(q) != nil {
+			t.Fatal("missing H3 failure or H2 lease")
+		}
+	}
+	g.host.Update(h3)
+	timeout := time.After(3 * time.Second)
+	for !slices.ContainsFunc(local.host.ProgressPaths(info.ID), func(p p2p.ProgressPath) bool { return p.Head == h3.Head }) {
+		select {
+		case <-local.host.Progress():
+		case <-timeout:
+			t.Fatal("missing leased H3")
+		}
+	}
+	err := local.scheduledSync(ctx, info, true, q)
+	if local.commonHead() != h3.Head || h3Calls.Load() != 2 {
+		t.Fatalf("secondary install H%d calls=%d err=%v", local.commonHead().H, h3Calls.Load(), err)
+	}
+	if progress, lease := local.checkOpenProgress(q), local.checkGatewayLease(q); progress == nil || lease == nil || !errors.Is(err, errSyncing) {
+		t.Errorf("unchecked H4 after H3 install: sync=%v progress=%v lease=%v", err, progress, lease)
+	}
+	if next := q.attempts[info.ID].next; next.IsZero() || next.After(time.Now()) {
+		t.Fatal("H4 did not become immediately due")
+	}
+	select {
+	case <-q.retry():
+	case <-time.After(time.Second):
+		t.Fatal("scheduler did not wake for H4")
+	}
+	_ = local.scheduledSync(ctx, info, true, q)
+	if h4Calls.Load() != 1 || q.retry() == nil || local.checkOpenProgress(q) != nil || local.checkGatewayLease(q) != nil {
+		t.Fatalf("H4 attempts=%d progress=%v lease=%v", h4Calls.Load(), local.checkOpenProgress(q), local.checkGatewayLease(q))
+	}
+}

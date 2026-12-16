@@ -215,6 +215,11 @@ func (a syncAttempt) failedClaim(paths []p2p.ProgressPath, head protocol.Head) b
 	return true
 }
 
+type pathFailure struct {
+	parent   protocol.Head
+	deferred bool
+}
+
 func (s *service) reconcilePaths(ctx context.Context, g peer.AddrInfo, q *syncSchedule, target syncTarget, paths []p2p.ProgressPath) error {
 	prior := q.attempts[g.ID]
 	publish := target.publish
@@ -229,13 +234,19 @@ func (s *service) reconcilePaths(ctx context.Context, g peer.AddrInfo, q *syncSc
 	if backoff {
 		q.productionChecks++
 	}
-	deferred := false
+	// Keep the first failed gap. A later path can install its missing
+	// record before this pass finishes, even when the failure was fresh.
+	var failure *pathFailure
 	check := func(head protocol.Head) error {
 		if backoff && prior.target.local == s.commonHead() && prior.failedClaim(paths, head) {
-			deferred = true
+			failure = &pathFailure{parent: prior.target.local, deferred: true}
 			return errRetryPending
 		}
-		return s.syncTarget(ctx, g, head, "")
+		result := s.syncTarget(ctx, g, head, "")
+		if result != nil && failure == nil {
+			failure = &pathFailure{parent: s.commonHead()}
+		}
+		return result
 	}
 	err := check(target.remote)
 	if errors.Is(err, consensus.ErrSafetyHalt) || errors.Is(err, errSyncing) || ctx.Err() != nil {
@@ -257,7 +268,7 @@ func (s *service) reconcilePaths(ctx context.Context, g peer.AddrInfo, q *syncSc
 		ready := result == nil && path.Head == s.commonHead()
 		checks = append(checks, pathCheck{sample: path, ready: ready, failed: result != nil})
 	}
-	return s.recordPaths(g.ID, q, target, checks, deferred, err)
+	return s.recordPaths(g.ID, q, target, checks, failure, err)
 }
 
 // Publish only after all claims have been checked for signed conflicts.
@@ -319,11 +330,17 @@ func needsConfirmation(err error, installed, reported protocol.Head) bool {
 	return errors.Is(err, p2p.ErrInvalidBundle) || errors.Is(err, p2p.ErrInvalidHeaderPage) || errors.Is(err, p2p.ErrMissingHistory) || installed.H == reported.H && installed != reported
 }
 
-func (s *service) recordPaths(id peer.ID, q *syncSchedule, target syncTarget, checks []pathCheck, deferred bool, err error) error {
+func (s *service) recordPaths(id peer.ID, q *syncSchedule, target syncTarget, checks []pathCheck, failure *pathFailure, err error) error {
 	installed := s.commonHead()
 	latest := s.host.ProgressPaths(id)
 	if len(latest) == 0 {
 		delete(q.attempts, id)
+		return errSyncing
+	}
+	if failure != nil && failure.parent != installed {
+		// No failure or Open check for the old gap covers the new parent.
+		// Wake the scheduler immediately without resetting publication backoff.
+		q.attempts[id] = syncAttempt{publication: q.attempts[id].publication, next: time.Now()}
 		return errSyncing
 	}
 	current, _ := checkedPaths(latest, checks, installed, err == nil)
@@ -342,10 +359,10 @@ func (s *service) recordPaths(id peer.ID, q *syncSchedule, target syncTarget, ch
 	// A slow secondary check can finish after the ordinary deadline. Do
 	// not advance that deadline until the deferred request actually runs.
 	a := q.attempts[id]
-	if deferred && installed == a.target.local {
+	if failure != nil && failure.deferred {
 		a.target = target
 	} else {
-		q.record(id, target, slices.ContainsFunc(checks, func(p pathCheck) bool { return p.failed }))
+		q.record(id, target, failure != nil)
 		a = q.attempts[id]
 	}
 	a.paths = checks
