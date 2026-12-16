@@ -49,6 +49,7 @@ func (p publicationAttempt) due(path p2p.ProgressPath, local protocol.Head) bool
 type syncAttempt struct {
 	publication        publicationAttempt
 	paths              []pathCheck
+	mismatches         []p2p.ProgressPath
 	noHeaders, waiting bool
 	target             syncTarget
 	gapRetry

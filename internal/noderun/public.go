@@ -257,7 +257,8 @@ func (s *service) syncFrom(ctx context.Context, id peer.ID, q *syncSchedule) (ou
 		delete(q.attempts, id)
 		return syncProgress{waitingSource, id, err.Error()}
 	}
-	sample := preferredPath(s.host.ProgressPaths(id), q.attempts[id].target.connection)
+	paths := s.host.ProgressPaths(id)
+	sample := preferredPath(paths, q.attempts[id].target.connection)
 	if sample.Connection == "" {
 		delete(q.attempts, id)
 		return syncProgress{waitingSource, id, "no fresh connection"}
@@ -267,7 +268,7 @@ func (s *service) syncFrom(ctx context.Context, id peer.ID, q *syncSchedule) (ou
 	s.mu.Unlock()
 	if wait := s.historyWait(id, target, q); wait.State != "" {
 		if a := q.attempts[id]; !a.noHeaders {
-			a.paths = s.publicPathChecks(id, sample, target.local, a.paths)
+			a.mismatches = s.publicMismatches(id, sample, target.local, a.mismatches)
 			q.attempts[id] = a
 		}
 		return wait
@@ -281,29 +282,26 @@ func (s *service) syncFrom(ctx context.Context, id peer.ID, q *syncSchedule) (ou
 		q.attempts[id] = syncAttempt{target: target, noHeaders: true}
 		return syncProgress{waitingSource, id, err.Error()}
 	}
-	return s.recordPage(ctx, id, q, target, sample, advanced, err)
+	return s.recordPage(ctx, id, q, target, sample, paths, advanced, err)
 }
 
 // A cached range result only covers the preferred sample. Compare other
 // commitments at the installed height locally, even on a cache hit. A
 // mismatch warrants confirmation on that connection, not a peer-wide pull.
-func (s *service) publicPathChecks(id peer.ID, sample p2p.ProgressPath, installed protocol.Head, previous []pathCheck) []pathCheck {
-	paths := s.host.ProgressPaths(id)
-	checks := make([]pathCheck, 0, len(paths))
-	for _, path := range paths {
-		check := pathCheck{sample: path}
+func (s *service) publicMismatches(id peer.ID, sample p2p.ProgressPath, installed protocol.Head, previous []p2p.ProgressPath) []p2p.ProgressPath {
+	var mismatches []p2p.ProgressPath
+	for _, path := range s.host.ProgressPaths(id) {
 		if path != sample && path.Head.H == installed.H && path.Head != installed {
-			check.failed = true
-			if !slices.Contains(previous, check) {
+			if !slices.Contains(previous, path) {
 				s.host.RequestRefresh(id, path)
 			}
+			mismatches = append(mismatches, path)
 		}
-		checks = append(checks, check)
 	}
-	return checks
+	return mismatches
 }
 
-func (s *service) recordPage(ctx context.Context, id peer.ID, q *syncSchedule, target syncTarget, sample p2p.ProgressPath, advanced bool, err error) syncProgress {
+func (s *service) recordPage(ctx context.Context, id peer.ID, q *syncSchedule, target syncTarget, sample p2p.ProgressPath, paths []p2p.ProgressPath, advanced bool, err error) syncProgress {
 	remote := target.remote
 	installed := s.commonHead()
 	if err == nil && !advanced && remote.H > installed.H {
@@ -329,10 +327,17 @@ func (s *service) recordPage(ctx context.Context, id peer.ID, q *syncSchedule, t
 	if advanced && err != nil {
 		target.local = installed
 	}
-	checks := s.publicPathChecks(id, sample, installed, q.attempts[id].paths)
+	mismatches := s.publicMismatches(id, sample, installed, q.attempts[id].mismatches)
 	q.record(id, target, err != nil || waiting)
 	a := q.attempts[id]
-	a.paths = checks
+	a.mismatches = mismatches
+	// Only paths present when this request started share its backoff.
+	// Later Status checks must not enroll a replacement connection.
+	if !a.next.IsZero() {
+		for _, path := range paths {
+			a.paths = append(a.paths, pathCheck{sample: path})
+		}
+	}
 	a.waiting = waiting
 	q.attempts[id] = a
 	if needsConfirmation(err, installed, remote) {

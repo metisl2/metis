@@ -1057,3 +1057,46 @@ func TestPublicSecondaryCommitmentAfterPage(t *testing.T) {
 		t.Fatal("healthy path or cached page lost")
 	}
 }
+
+func TestPublicReplacementDuringBackoff(t *testing.T) {
+	t.Chdir("../..")
+	ctx := t.Context()
+	nodes := archivedServices(t, "consensus", "consensus")
+	local, source := nodes[0], nodes[1]
+	id := source.host.ID()
+	var calls atomic.Int32
+	source.host.Handle(p2p.HeadersByRange, func(peer.ID, []byte) ([]byte, error) {
+		calls.Add(1)
+		return nil, errors.New("range unavailable")
+	})
+	if err := local.host.Connect(ctx, peer.AddrInfo{ID: id, Addrs: source.host.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	q := newSyncSchedule()
+	q.sample = func(time.Duration) time.Duration { return syncRetryMaxInterval }
+	if got := local.syncFrom(ctx, id, q); got.State != blockedHistory || calls.Load() != 1 {
+		t.Fatal("missing initial failure", got)
+	}
+	a := q.attempts[id]
+	replacement := additionalProgressHost(t, local, source, source.node.RouteAuthority())
+	replacement.Handle(p2p.HeadersByRange, func(id peer.ID, raw []byte) ([]byte, error) {
+		calls.Add(1)
+		return source.headerExchange().ServeRange(id, raw)
+	})
+	if got := local.syncFrom(ctx, id, q); got.State != blockedHistory || calls.Load() != 1 || q.attempts[id].next != a.next {
+		t.Fatal("coexisting path disturbed backoff", got)
+	}
+	for _, c := range local.host.Network().ConnsToPeer(id) {
+		if c.ID() == a.target.connection {
+			if err := c.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if len(local.host.ProgressPaths(id)) != 1 || !time.Now().Before(a.next) {
+		t.Fatal("expected replacement before retry deadline")
+	}
+	if got := local.syncFrom(ctx, id, q); got.State != waitingHeader || calls.Load() != 2 || q.retry() != nil {
+		t.Fatalf("replacement requests=%d result=%v", calls.Load()-1, got)
+	}
+}
