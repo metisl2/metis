@@ -17,7 +17,14 @@ const publicNetwork = process.argv.includes("--public");
 const nodes = publicNetwork ? publicNodes : coreNodes;
 const root = mkdtempSync(join(tmpdir(), "metis-progress-"));
 const order = [...nodes.filter((name) => name !== "validator"), "validator"];
-const operations = ["routing/lookup", "routing/register", "auction/open", "history/signed-replay", "history/publish", "head-update"];
+const operations = [
+  "routing/lookup",
+  "routing/register",
+  "auction/open",
+  "history/signed-replay",
+  "history/publish",
+  "head-update",
+];
 async function statusCounts(counts) {
   return Promise.all(
     nodes.map(async (name) => {
@@ -26,22 +33,23 @@ async function statusCounts(counts) {
       assert.ok(response.ok, name);
       const metrics = await response.text();
       assert.match(metrics, /^metis_node_info/m);
-      counts[name] = Object.fromEntries(operations.map((op) => [
-        op,
-        metrics.split("\n").filter((line) =>
-          line.startsWith("metis_p2p_request_duration_seconds_count{") &&
-          line.includes('direction="outbound"') && line.includes('operation="' + op + '"')
-        ).reduce((sum, line) => sum + Number(line.split(" ").at(-1)), 0),
-      ]));
-      return metrics
+      const outbound = metrics
         .split("\n")
         .filter(
           (line) =>
             line.startsWith("metis_p2p_request_duration_seconds_count{") &&
-            line.includes('direction="outbound"') &&
-            line.includes('operation="status"'),
-        )
-        .reduce((sum, line) => sum + Number(line.split(" ").at(-1)), 0);
+            line.includes('direction="outbound"'),
+        );
+      const total = (op, okOnly = false) =>
+        outbound
+          .filter(
+            (line) =>
+              line.includes('operation="' + op + '"') && (!okOnly || line.includes('result="ok"')),
+          )
+          .reduce((sum, line) => sum + Number(line.split(" ").at(-1)), 0);
+      counts[name] = Object.fromEntries(operations.map((op) => [op, total(op)]));
+      counts[name].successfulOpenExchanges = total("auction/open", true);
+      return total("status");
     }),
   );
 }
@@ -71,7 +79,8 @@ try {
       "Full GossipSub mesh",
     );
   }
-  const before = {}, requests = {};
+  const before = {},
+    requests = {};
   const initial = await statusCounts(before);
   assert.ok(
     initial.some((n) => n > 0),
@@ -86,7 +95,7 @@ try {
   }
   const final = await statusCounts(requests);
   for (const name of nodes) {
-    for (const op of operations) requests[name][op] -= before[name][op];
+    for (const op of Object.keys(requests[name])) requests[name][op] -= before[name][op];
   }
   const elapsedMs = Math.round(performance.now() - startedAt);
   const statusRequests = Object.fromEntries(nodes.map((name, i) => [name, final[i] - initial[i]]));
@@ -104,15 +113,24 @@ try {
   const sorted = intervals.toSorted((a, b) => a - b);
   const percentile = (p) => sorted[Math.ceil(p * sorted.length) - 1];
   const log = readFileSync(join(root, "validator", "node.log"), "utf8");
-  const preparation = Array.from(log.matchAll(/msg="auction prepared".*elapsed_us=(\d+)/g), (m) => Number(m[1]));
+  const preparation = Array.from(log.matchAll(/msg="auction prepared".*elapsed_us=(\d+)/g), (m) =>
+    Number(m[1]),
+  );
   assert.ok(preparation.length >= intervals.length, "missing auction preparation samples");
   const coldStartUs = preparation.shift();
   preparation.sort((a, b) => a - b);
   const prepareUs = {
     coldStartUs,
-    slowestTargetUs: Math.max(...Array.from(log.matchAll(/msg="auction prepared".*slowest_us=(\d+)/g), (m) => Number(m[1]))),
+    slowestTargetUs: Math.max(
+      ...Array.from(log.matchAll(/msg="auction prepared".*slowest_us=(\d+)/g), (m) => Number(m[1])),
+    ),
     samples: preparation.length,
-    ...Object.fromEntries([50, 95, 99].map((p) => ["p" + p, preparation[Math.ceil(p * preparation.length / 100) - 1]])),
+    ...Object.fromEntries(
+      [50, 95, 99].map((p) => [
+        "p" + p,
+        preparation[Math.ceil((p * preparation.length) / 100) - 1],
+      ]),
+    ),
   };
   const failures = log
     .split("\n")
@@ -138,6 +156,7 @@ try {
       failedAttempts: failures,
     }),
   );
+  assert.equal(failures, 0, "failed Auction during uninterrupted production");
 } finally {
   for (const name of order.reverse()) await stop(root, name);
   rmSync(root, { recursive: true, force: true });
