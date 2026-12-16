@@ -243,16 +243,27 @@ func (d AuctionCircuit) Reveal(ctx context.Context, delivery consensus.DirectDel
 // Open handlers for the same Validator must not overwrite each other's path.
 type openCircuitKey struct{}
 
-func (h *Host) validatorCircuit(ctx context.Context, validator peer.ID) network.Conn {
-	if c, ok := ctx.Value(openCircuitKey{}).(network.Conn); ok && c.RemotePeer() == validator && c.LocalPeer() == h.ID() && !c.IsClosed() {
-		return c
-	}
-	for _, c := range h.Network().ConnsToPeer(validator) {
-		if !c.IsClosed() && h.gate.circuit(c.RemoteMultiaddr()) {
-			return c
+// Enumerate admitted alternatives only after the Open circuit is lost.
+// Never hold the connection lock across a reverse exchange.
+func (h *Host) validatorCircuits(ctx context.Context, validator peer.ID) iter.Seq[network.Conn] {
+	return func(yield func(network.Conn) bool) {
+		open, _ := ctx.Value(openCircuitKey{}).(network.Conn)
+		if open != nil && open.RemotePeer() == validator && open.LocalPeer() == h.ID() && !open.IsClosed() && !yield(open) {
+			return
+		}
+		for _, c := range h.Network().ConnsToPeer(validator) {
+			if c == open || c.IsClosed() || !h.gate.circuit(c.RemoteMultiaddr()) {
+				continue
+			}
+			h.lock.RLock()
+			st := h.connections[c.ID()]
+			available := st != nil && st.admitted && !st.replacing && st.drained == nil
+			h.lock.RUnlock()
+			if available && !yield(c) {
+				return
+			}
 		}
 	}
-	return nil
 }
 
 func (h *Host) ServeBids(ctx context.Context, bid func(context.Context, peer.ID, protocol.SignedRoute, *protocol.SignedOpen) (protocol.SignedBid, error), afterAck func(context.Context, peer.ID, protocol.SignedOpen, protocol.SignedBid)) {

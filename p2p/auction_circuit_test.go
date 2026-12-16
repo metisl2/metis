@@ -242,3 +242,50 @@ func testAuctionPaths(t *testing.T, ctx context.Context, cores, gateways []*Host
 		})
 	}
 }
+
+func testReverseCircuitLoss(t *testing.T, ctx context.Context, cores, gateways []*Host, gs []peer.AddrInfo, route protocol.SignedRoute) {
+	v, seq := cores[0], cores[1]
+	for _, m := range []method{BidUpdate, l1Witness} {
+		t.Run(m.name, func(t *testing.T) {
+			defer func() { _ = v.Network().ClosePeer(seq.ID()); _ = seq.Network().ClosePeer(v.ID()) }()
+			simultaneousCircuits(t, ctx, cores, gateways, gs)
+			conns := seq.Network().ConnsToPeer(v.ID())
+			if len(conns) != 2 {
+				t.Fatal("missing second circuit")
+			}
+			original, backup := conns[0], conns[1]
+			if !seq.gate.circuit(backup.RemoteMultiaddr()) {
+				original, backup = backup, original
+			}
+			ctx := context.WithValue(ctx, openCircuitKey{}, original)
+			var calls atomic.Int32
+			first := make(chan []byte, 1)
+			v.Handle(m, func(_ peer.ID, raw []byte) ([]byte, error) {
+				if calls.Add(1) == 1 {
+					if !slices.ContainsFunc(original.GetStreams(), func(st network.Stream) bool { return st.Protocol() == m.ID() }) {
+						return nil, errors.New("missed original circuit")
+					}
+					first <- slices.Clone(raw)
+					return nil, original.Close()
+				}
+				if !slices.Equal(raw, <-first) {
+					return nil, errors.New("changed reverse request")
+				}
+				return []byte{bidRecorded}, nil
+			})
+			defer v.RemoveStreamHandler(m.ID())
+			// No discovery fallback. Close the sender after receipt but before ACK.
+			if m == BidUpdate {
+				bid := protocol.SignedBid{Bid: protocol.Bid{Amount: 12}, Signature: protocol.NativeSignature{1, 2, 3}}
+				if err := seq.SendBidUpdate(ctx, nil, v.ID(), route, bid); err != nil {
+					t.Fatal(err)
+				}
+			} else if got, err := seq.FetchL1Witness(ctx, nil, v.ID(), route, common.Hash{1}); err != nil || !slices.Equal(got, []byte{bidRecorded}) {
+				t.Fatalf("witness %x: %v", got, err)
+			}
+			if calls.Load() != 2 || !original.IsClosed() || backup.IsClosed() {
+				t.Fatal("expected one retry on surviving circuit")
+			}
+		})
+	}
+}

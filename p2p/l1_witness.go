@@ -58,13 +58,13 @@ func (h *Host) FetchL1Witness(ctx context.Context, gateways []peer.AddrInfo, val
 	last := errors.New("no available L1 witness circuit")
 	// The Open already arrived over an authenticated circuit. Reuse it before
 	// resolving another relay so the active Bid stream is not disturbed.
-	if c := h.validatorCircuit(ctx, validator); c != nil {
+	for c := range h.validatorCircuits(ctx, validator) {
 		raw, err := fetch(c)
 		if err == nil {
 			return raw, nil
 		}
 		last = err
-		if len(h.Network().ConnsToPeer(validator)) != 0 {
+		if !c.IsClosed() || ctx.Err() != nil {
 			// Resolve may close the existing circuit when switching relays.
 			// Leave a live Open stream intact and let its sender retry.
 			return nil, last

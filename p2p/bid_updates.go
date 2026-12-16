@@ -126,12 +126,12 @@ func (h *Host) SendBidUpdate(ctx context.Context, gateways []peer.AddrInfo, vali
 		}
 		return errors.New("unknown BidUpdate response")
 	}
-	if c := h.validatorCircuit(ctx, validator); c != nil {
+	for c := range h.validatorCircuits(ctx, validator) {
 		err = send(c)
 		if err == nil || errors.Is(err, rolesigner.ErrProposalLimit) {
 			return err
 		}
-		if len(h.Network().ConnsToPeer(validator)) != 0 {
+		if !c.IsClosed() || ctx.Err() != nil {
 			// Avoid replacing a live Open or Reveal circuit.
 			return err
 		}
