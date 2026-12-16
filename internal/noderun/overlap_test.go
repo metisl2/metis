@@ -8,7 +8,9 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 
+	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/p2p"
+	"github.com/metisl2/metis/protocol"
 )
 
 func TestOvertakenHeadCommitment(t *testing.T) {
@@ -91,4 +93,39 @@ func watchStatusRefresh(host *p2p.Host) <-chan struct{} {
 		_ = st.Reset()
 	})
 	return refresh
+}
+
+// Both archives contain a signed H1 from the same Genesis. Check the
+// signature before deciding what an inconsistent page tip means.
+func TestSignedPageOverlap(t *testing.T) {
+	t.Chdir("../..")
+	ctx := t.Context()
+	nodes := archivedServices(t, "consensus", "normal")
+	local, source := nodes[0], nodes[1]
+	claim := local.commonHead()
+	claim.ExecutionRoot[0] ^= 1
+	signed, err := local.node.Records().SignedHeaderAt(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := local.bootstrap(ctx, unpackHistory(t, "consensus"), 2); err != nil {
+		t.Fatal(err)
+	}
+	parent := local.commonHead()
+	info := peer.AddrInfo{ID: source.host.ID(), Addrs: source.host.Addrs()}
+	if err := local.host.Connect(ctx, info); err != nil {
+		t.Fatal(err)
+	}
+	awaitRemoteHead(t, local.host, info.ID, source.commonHead())
+	source.host.Handle(p2p.HeadersByRange, func(peer.ID, []byte) ([]byte, error) {
+		return protocol.MarshalSSZ(&p2p.HeaderPage{First: 1, Head: claim, Headers: []protocol.SignedHeader{signed}})
+	})
+	exchange := local.headerExchange()
+	if err := exchange.SyncPage(ctx, info.ID); !errors.Is(err, p2p.ErrInvalidHeaderPage) || local.node.Halted() || local.commonHead() != parent {
+		t.Fatalf("matching signature with a false page tip: %v", err)
+	}
+	source.host.Handle(p2p.HeadersByRange, source.headerExchange().ServeRange)
+	if err := exchange.SyncPage(ctx, info.ID); !errors.Is(err, consensus.ErrSafetyHalt) || !local.node.Halted() || local.commonHead() != parent {
+		t.Fatalf("conflicting signed H1: %v", err)
+	}
 }
