@@ -255,7 +255,9 @@ func (s *service) syncFrom(ctx context.Context, id peer.ID, q *syncSchedule) (ou
 		delete(q.attempts, id)
 		return syncProgress{waitingSource, id, "no fresh connection"}
 	}
-	target := syncTarget{connection: sample.Connection, local: s.commonHead(), remote: sample.Head, observed: s.observedHeight.Load()}
+	s.mu.Lock()
+	target := syncTarget{connection: sample.Connection, local: s.node.Head(), remote: sample.Head, observed: s.node.ObservedHeight()}
+	s.mu.Unlock()
 	if wait := s.historyWait(id, target, q); wait.State != "" {
 		return wait
 	}
@@ -283,6 +285,9 @@ func (s *service) recordPage(ctx context.Context, id peer.ID, q *syncSchedule, t
 		} else {
 			// The page already confirmed this sample. No trailing empty probe.
 			target.local = installed
+			if target.observed <= installed.H {
+				target.observed = 0
+			}
 		}
 	}
 	// A signed observation may precede installation at this peer.

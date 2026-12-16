@@ -28,7 +28,7 @@ func (s *service) headerExchange() p2p.HeaderExchange {
 			if h.Header.Height <= s.node.Head().H {
 				return s.headerResult(s.node.CheckInstalledHeader(h))
 			}
-			return s.headerResult(s.node.ObserveNextHeader(h, nil))
+			return s.headerResult(s.observeNextHeader(h, nil))
 		},
 		Range: func(q p2p.HeaderRangeRequest) ([]byte, error) {
 			s.mu.Lock()
@@ -36,6 +36,22 @@ func (s *service) headerExchange() p2p.HeaderExchange {
 			return q.EncodePage(s.node.Records())
 		},
 	}
+}
+
+// Caller holds the coordinator. Always authenticate duplicates so live
+// receipts and conflicting signatures retain their independent semantics.
+func (s *service) observeNextHeader(h protocol.SignedHeader, retain func() error) error {
+	previous := s.node.ObservedHeight()
+	if err := s.node.ObserveNextHeader(h, retain); err != nil {
+		return err
+	}
+	if s.node.ObservedHeight() > previous {
+		select {
+		case s.wake <- struct{}{}:
+		default:
+		}
+	}
+	return nil
 }
 
 func (s *service) commonHead() protocol.Head {
@@ -82,14 +98,7 @@ func (s *service) acceptGossipHeader(h protocol.SignedHeader, received time.Time
 			err = retain()
 		}
 	case h.Header.Height == height+1:
-		err = s.node.ObserveNextHeader(h, retain)
-		if err == nil {
-			s.observedHeight.Store(h.Header.Height)
-			select {
-			case s.wake <- struct{}{}:
-			default:
-			}
-		}
+		err = s.observeNextHeader(h, retain)
 	default:
 		return pubsub.ValidationIgnore
 	}

@@ -624,7 +624,7 @@ func TestSignedHeaderBeforeAnnouncement(t *testing.T) {
 		t.Fatal(err)
 	}
 	local.acceptGossipHeader(signed, time.Now())
-	if local.observedHeight.Load() != 1 {
+	if local.node.ObservedHeight() != 1 {
 		t.Fatal("missing verified observation")
 	}
 	q := newSyncSchedule()
@@ -826,5 +826,91 @@ func TestSecondaryPathRetry(t *testing.T) {
 			}
 			<-retry
 		}
+	}
+}
+
+func TestRangeHeaderObservationTriggersSourceFailover(t *testing.T) {
+	t.Chdir("../..")
+	ctx := t.Context()
+	local := serviceAtGenesis(t, "spec/genesis", HistoryFull)
+	waitForPathHistory(t, local)
+	local.wake = make(chan struct{}, 1)
+	nodes := archivedServices(t, "consensus", "consensus")
+	a, b := nodes[0], nodes[1]
+	b.host.Update(local.node.RouteAuthority())
+	b.host.Handle(p2p.HeadersByRange, local.headerExchange().ServeRange)
+	a.host.Handle(p2p.HeadersByRange, a.headerExchange().ServeRange)
+	a.host.Handle(p2p.SignedReplayManifest, func(peer.ID, []byte) ([]byte, error) { return nil, errors.New("replay unavailable") })
+	for _, g := range nodes {
+		if err := local.host.Connect(ctx, peer.AddrInfo{ID: g.host.ID(), Addrs: g.host.Addrs()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	q := newSyncSchedule()
+	if r := local.syncSources(ctx, []peer.ID{b.host.ID()}, q); r.State != waitingHeader || q.retry() != nil {
+		t.Fatal("initial empty page", r)
+	}
+	b.host.Handle(p2p.HeadersByRange, b.headerExchange().ServeRange)
+	if r := local.syncSources(ctx, []peer.ID{a.host.ID()}, q); r.State != blockedHistory || local.commonHead().H != 0 {
+		t.Fatal("expected missing replay", r)
+	}
+	select {
+	case <-local.wake:
+	default:
+		t.Fatal("authenticated range header did not wake other sources")
+	}
+	signed, err := a.node.Records().SignedHeaderAt(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = local.headerExchange().ObserveNext(signed); err != nil {
+		t.Fatal(err)
+	}
+	if len(local.wake) != 0 || !local.evidence.HeaderReceived.IsZero() {
+		t.Fatal("duplicate wake or live receipt from range")
+	}
+	if err = a.host.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if head, conn := local.host.CachedProgress(b.host.ID()); head.H != 0 || conn != q.attempts[b.host.ID()].target.connection {
+		t.Fatal("backup progress changed before failover")
+	}
+	if r := local.syncSources(ctx, []peer.ID{b.host.ID()}, q); r.State != syncingHistory || local.commonHead() != b.commonHead() {
+		t.Fatal("stale announcement blocked failover", r)
+	}
+}
+
+func TestRestartRestoresObservedSyncTarget(t *testing.T) {
+	t.Chdir("../..")
+	ctx := t.Context()
+	dir := t.TempDir()
+	source := archivedServices(t, "consensus")[0]
+	signed, err := source.node.Records().SignedHeaderAt(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, _, err := openNodeWithMaterials(ctx, dir, "spec/genesis", developmentArtifacts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = errors.Join(n.ObserveNextHeader(signed, nil), n.Close()); err != nil {
+		t.Fatal(err)
+	}
+	local := serviceAtDataDir(t, dir, "spec/genesis", HistoryFull)
+	source.host.Update(local.node.RouteAuthority())
+	source.host.Handle(p2p.HeadersByRange, local.headerExchange().ServeRange)
+	id := source.host.ID()
+	if err = local.host.Connect(ctx, peer.AddrInfo{ID: id, Addrs: source.host.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	q := newSyncSchedule()
+	if r := local.syncSources(ctx, []peer.ID{id}, q); r.State != waitingHeader || q.attempts[id].target.observed != 1 || q.retry() == nil {
+		t.Fatal("lost pending H1 after restart", r)
+	}
+	local.wake = make(chan struct{}, 1)
+	received := time.Now()
+	local.acceptGossipHeader(signed, received)
+	if len(local.wake) != 0 || !local.evidence.HeaderReceived.Equal(received) {
+		t.Fatal("live duplicate lost its independent PBTS receipt or woke the scheduler twice")
 	}
 }

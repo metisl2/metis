@@ -312,6 +312,15 @@ func (n *Node) FirstLiveReceipt(height uint64, signed []byte, received time.Time
 	return first, err
 }
 
+// ObservedHeight returns the authenticated, uninstalled successor on this
+// parent. Evidence for a different parent cannot drive catch-up.
+func (n *Node) ObservedHeight() uint64 {
+	if n.observed == nil || n.observed.Header.ParentID != n.head.BlockID || n.observed.Header.Height != n.head.H+1 {
+		return 0
+	}
+	return n.observed.Header.Height
+}
+
 // ObserveNextHeader retains the first authenticated result until its height is
 // installed. Two signed results establish equivocation even if neither body is available.
 func (n *Node) ObserveNextHeader(h protocol.SignedHeader, retainReceipt func() error) error {

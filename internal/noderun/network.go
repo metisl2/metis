@@ -72,7 +72,6 @@ type service struct {
 	roleRoute              atomic.Pointer[protocol.SignedRoute]
 	usableGateways         int
 	lastSyncState          string
-	observedHeight         atomic.Uint64
 	metrics                *telemetry.Node
 	statusMu               sync.RWMutex // protects cached history ranges and sync progress during scrapes
 	ranges                 metisnode.HistoryRanges
