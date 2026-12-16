@@ -276,15 +276,16 @@ func (h *Host) runConnection(c network.Conn, st *connectionState) {
 			_ = c.Close()
 			return
 		}
-		if err != nil && h.refreshFailed(st, confirmation) {
-			if h.drainConnection(st) {
-				_ = c.Close()
-				return
-			}
-			timer.Reset(time.Until(last.Add(statusRefreshMinInterval)))
-			continue
+		if err != nil && h.refreshFailed(st, confirmation) && h.drainConnection(st) {
+			_ = c.Close()
+			return
 		}
-		timer.Reset(silence)
+		// A reverse confirmation can supersede this exchange. Its timestamp
+		// remains the silence origin even when our stream finishes later.
+		h.lock.RLock()
+		due, _ = st.refreshDue(last, silence, false)
+		h.lock.RUnlock()
+		timer.Reset(time.Until(due))
 	}
 }
 
@@ -662,8 +663,12 @@ func (st *connectionState) refreshDue(last time.Time, silence time.Duration, urg
 	if urgent {
 		return last.Add(statusRefreshMinInterval), "anomaly"
 	}
-	if silence == statusListenerInterval {
-		return st.confirmed.Add(silence), "fallback"
+	due := st.confirmed.Add(silence)
+	if earliest := last.Add(statusRefreshMinInterval); due.Before(earliest) {
+		due = earliest
 	}
-	return st.confirmed.Add(silence), "silence"
+	if silence == statusListenerInterval {
+		return due, "fallback"
+	}
+	return due, "silence"
 }

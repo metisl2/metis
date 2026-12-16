@@ -27,6 +27,11 @@ func TestDirectionalRefresh(t *testing.T) {
 			if !time.Now().Equal(dial) || !time.Now().Before(fallback) {
 				t.Fatal("silence order")
 			}
+			// A superseded reply can leave an already overdue silence timer.
+			limited, _ := st.refreshDue(time.Now(), statusRefreshInterval, false)
+			if time.Until(limited) != time.Second {
+				t.Fatal("overdue silence bypassed rate limit")
+			}
 			st.confirmed = time.Now()
 			next, _ := st.refreshDue(time.Time{}, silenceInterval(network.DirInbound), false)
 			urgent, _ := st.refreshDue(time.Now(), silenceInterval(network.DirInbound), true)
@@ -188,5 +193,68 @@ func TestSilentExchangeMinute(t *testing.T) {
 			}
 			return
 		}
+	}
+}
+
+// A failed outbound exchange must not move the silence origin past an
+// accepted reverse Status received while the outbound stream was blocked.
+func TestSilenceAfterReverseConfirmation(t *testing.T) {
+	a, b := newTransportPeer(t), newTransportPeer(t)
+	c := connectStatus(t, a, b)
+	st := a.track(c)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	next := make(chan time.Time, 1)
+	b.handleStream(t.Context(), status, nil, func(ctx context.Context, s network.Stream) error {
+		select {
+		case <-started:
+			next <- time.Now()
+			return b.acceptStatus(ctx, s)
+		default:
+			close(started)
+			select {
+			case <-release:
+				return errors.New("failed after reverse confirmation")
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	})
+	confirmed := make(chan time.Time, 1)
+	a.handleStream(t.Context(), status, nil, func(ctx context.Context, s network.Stream) error {
+		err := a.acceptStatus(ctx, s)
+		if err == nil {
+			a.lock.RLock()
+			at := st.confirmed
+			a.lock.RUnlock()
+			confirmed <- at
+		}
+		return err
+	})
+	a.RequestRefresh(b.ID(), a.ProgressPaths(b.ID())[0])
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("no outbound refresh")
+	}
+	b.RequestRefresh(a.ID(), b.ProgressPaths(a.ID())[0])
+	var at time.Time
+	select {
+	case at = <-confirmed:
+	case <-time.After(time.Second):
+		t.Fatal("no reverse confirmation")
+	}
+	// Keep the first stream pending across one second of the silence interval.
+	time.Sleep(time.Second)
+	close(release)
+	select {
+	case got := <-next:
+		elapsed := got.Sub(at)
+		t.Log("next Dialer refresh after reverse Status", elapsed)
+		if elapsed < 12*time.Second || elapsed >= 13*time.Second {
+			t.Fatal("silence measured from failed exchange", elapsed)
+		}
+	case <-time.After(13 * time.Second):
+		t.Fatal("missing Dialer refresh")
 	}
 }
