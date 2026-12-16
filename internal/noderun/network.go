@@ -261,11 +261,11 @@ func (s *service) startGatewayHistory(ctx context.Context, seeds []string) error
 	return nil
 }
 
-func (s *service) syncTarget(ctx context.Context, g peer.AddrInfo, remote protocol.Head, validator bool) error {
-	return s.reconcile(ctx, g, remote, validator, false)
+func (s *service) syncTarget(ctx context.Context, g peer.AddrInfo, remote protocol.Head, destination string) error {
+	return s.reconcile(ctx, g, remote, destination, false)
 }
 
-func (s *service) reconcile(ctx context.Context, g peer.AddrInfo, remote protocol.Head, validator, urgent bool) (retErr error) {
+func (s *service) reconcile(ctx context.Context, g peer.AddrInfo, remote protocol.Head, destination string, urgent bool) (retErr error) {
 	ctx, end := telemetry.Start(ctx, "node", "sync")
 	defer func() {
 		end(telemetry.Result(retErr))
@@ -277,10 +277,10 @@ func (s *service) reconcile(ctx context.Context, g peer.AddrInfo, remote protoco
 	for {
 		parent := s.commonHead()
 		if parent.H >= remote.H {
-			return s.historyStep(ctx, g, remote, validator)
+			return s.historyStep(ctx, g, remote, destination)
 		}
 		err := s.pullStep(ctx, g.ID, parent, urgent, func(work context.Context) error {
-			return s.historyStep(work, g, remote, false)
+			return s.historyStep(work, g, remote, "")
 		})
 		if err != nil {
 			if errors.Is(err, errSyncing) && s.resumeGap(ctx, g.ID, remote, urgent) {
@@ -293,7 +293,7 @@ func (s *service) reconcile(ctx context.Context, g peer.AddrInfo, remote protoco
 				return errSyncing
 			}
 		}
-		validator = false
+		destination = ""
 	}
 }
 
@@ -310,9 +310,9 @@ func (s *service) resumeGap(ctx context.Context, id peer.ID, remote protocol.Hea
 	return path != "" && latest == remote
 }
 
-func (s *service) historyStep(ctx context.Context, g peer.AddrInfo, remote protocol.Head, validator bool) error {
+func (s *service) historyStep(ctx context.Context, g peer.AddrInfo, remote protocol.Head, destination string) error {
 	var publication func(uint64) (p2p.ReplayPublication, error)
-	if validator && s.signer != nil {
+	if destination != "" {
 		publication = func(height uint64) (p2p.ReplayPublication, error) {
 			return s.historyPublication(ctx, height)
 		}
@@ -337,7 +337,7 @@ func (s *service) historyStep(ctx context.Context, g peer.AddrInfo, remote proto
 			return err
 		}
 		return s.install(ctx, b, func(header protocol.ResultHeader) bool { return header.Height == height })
-	}, publication)
+	}, destination, publication)
 }
 
 func (s *service) Head() protocol.Head { return s.commonHead() }
@@ -383,7 +383,7 @@ func (s *service) catchUpOpen(ctx context.Context, parent protocol.Head) error {
 			break
 		}
 		attempt, cancel := context.WithTimeout(ctx, left/time.Duration(len(sources)-i))
-		err := s.reconcile(attempt, g, parent, false, true)
+		err := s.reconcile(attempt, g, parent, "", true)
 		cancel()
 		if errors.Is(err, consensus.ErrSafetyHalt) {
 			return err

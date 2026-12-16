@@ -7,6 +7,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	libprotocol "github.com/libp2p/go-libp2p/core/protocol"
 	multistream "github.com/multiformats/go-multistream"
@@ -113,7 +114,7 @@ type HistoryHead interface {
 
 // SyncHistory advances one range or record, or checks overlap. A publisher can
 // supply signed publications when the peer is behind.
-func (h *Host) SyncHistory(ctx context.Context, id peer.ID, remote protocol.Head, history HistoryHead, tryRange func(uint64) (bool, error), install func(context.Context, uint64, storage.SignedReplay) error, publication func(uint64) (ReplayPublication, error)) error {
+func (h *Host) SyncHistory(ctx context.Context, id peer.ID, remote protocol.Head, history HistoryHead, tryRange func(uint64) (bool, error), install func(context.Context, uint64, storage.SignedReplay) error, destination string, publication func(uint64) (ReplayPublication, error)) error {
 	local := history.Head()
 	if remote.H > local.H {
 		return h.pullHistory(ctx, id, remote, history, tryRange, install)
@@ -131,6 +132,16 @@ func (h *Host) SyncHistory(ctx context.Context, id peer.ID, remote protocol.Head
 	if publication == nil {
 		return nil
 	}
+	var conn network.Conn
+	for _, c := range h.Network().ConnsToPeer(id) {
+		if c.ID() == destination {
+			conn = c
+			break
+		}
+	}
+	if conn == nil {
+		return network.ErrNoConn
+	}
 	for height := remote.H; height < local.H; height++ {
 		msg, err := publication(height + 1)
 		if err != nil {
@@ -140,7 +151,7 @@ func (h *Host) SyncHistory(ctx context.Context, id peer.ID, remote protocol.Head
 		if err != nil {
 			return err
 		}
-		reply, err := h.Call(ctx, id, Publish, data)
+		reply, err := h.exchange(ctx, streamTarget{circuit: conn}, Publish, data, nil)
 		if err != nil {
 			return err
 		}

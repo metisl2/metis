@@ -115,7 +115,7 @@ func TestProgressRecovery(t *testing.T) {
 	}
 	changed := head
 	changed.ExecutionRoot[0] ^= 1
-	if err := local.syncTarget(ctx, info, changed, false); err == nil || local.node.Halted() || local.commonHead() != head {
+	if err := local.syncTarget(ctx, info, changed, ""); err == nil || local.node.Halted() || local.commonHead() != head {
 		t.Fatal("unverified root accepted or changed installed state", err)
 	}
 	if requests.Load() != 2 {
@@ -713,7 +713,10 @@ func secondProgressHost(t *testing.T, local, gateway *service, auth consensus.Ro
 	return h
 }
 
-func TestFailedPublicationWithSecondaryLease(t *testing.T) {
+func TestFailedPublicationWithSecondaryLease(t *testing.T)         { publicationPaths(t, false) }
+func TestSameHeadPublicationRequiresLeasedConnection(t *testing.T) { publicationPaths(t, true) }
+
+func publicationPaths(t *testing.T, sameHead bool) {
 	t.Chdir("../..")
 	ctx := t.Context()
 	local := archivedServices(t, "consensus")[0]
@@ -737,13 +740,49 @@ func TestFailedPublicationWithSecondaryLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	startTestGateways(t, local, route)
+	if sameHead {
+		first = g.node.RouteAuthority()
+	}
 	primary := secondProgressHost(t, local, g, first)
+	if sameHead {
+		var wrong, received atomic.Int32
+		primary.Handle(p2p.Publish, func(peer.ID, []byte) ([]byte, error) { wrong.Add(1); return nil, nil })
+		g.host.Handle(p2p.Publish, func(peer.ID, []byte) ([]byte, error) { received.Add(1); return nil, nil })
+		q := newSyncSchedule()
+		lease := local.leasePath(info.ID, auth)
+		for _, p := range local.host.ProgressPaths(info.ID) {
+			if p.Connection != lease {
+				q.attempts[info.ID] = syncAttempt{target: syncTarget{connection: p.Connection}}
+			}
+		}
+		if err := local.scheduledSync(ctx, info, true, q); err != nil {
+			t.Fatal(err)
+		}
+		for _, check := range q.attempts[info.ID].paths {
+			if check.ready != (check.sample.Connection == lease) {
+				t.Fatal("publication credit crossed connections")
+			}
+		}
+		if wrong.Load() != 0 || received.Load() != 2 || local.checkGatewayLease(q) != nil {
+			t.Fatalf("unleased=%d leased=%d", wrong.Load(), received.Load())
+		}
+		g.host.Handle(p2p.Publish, func(peer.ID, []byte) ([]byte, error) { return nil, errors.New("lease rejected publication") })
+		q = newSyncSchedule()
+		if local.scheduledSync(ctx, info, true, q) == nil || local.checkGatewayLease(q) == nil || wrong.Load() != 0 {
+			t.Fatal("unleased ACK substituted for leased failure")
+		}
+		return
+	}
 	var calls atomic.Int32
 	for _, h := range []*p2p.Host{primary, g.host} {
 		h.Handle(p2p.Publish, func(peer.ID, []byte) ([]byte, error) { calls.Add(1); return nil, errors.New("publication refused") })
 	}
+	// Renew the secondary lease between the publication check and Open.
+	worker := local.links.byPeer[info.ID]
+	held := worker.lease.Swap(nil)
 	q := newSyncSchedule()
 	err = local.scheduledSync(ctx, info, true, q)
+	worker.lease.Store(held)
 	lease := local.leasePath(info.ID, auth)
 	a := q.attempts[info.ID]
 	if err == nil || calls.Load() == 0 || lease == "" || lease == a.target.connection || a.target.remote.H != 1 || q.retry() == nil {

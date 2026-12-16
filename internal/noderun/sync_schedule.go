@@ -157,6 +157,25 @@ func checkedPaths(paths []p2p.ProgressPath, checks []pathCheck, local protocol.H
 	return true, ready
 }
 
+func (s *service) historyTarget(id peer.ID, paths []p2p.ProgressPath, previous string, publish bool) syncTarget {
+	best := preferredPath(paths, previous)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	local := s.node.Head()
+	// Pull the highest claim first. Once caught up, publish from the
+	// leased connection's own height, even if another path is newer.
+	if publish && local.H >= best.Head.H {
+		lease := s.leasePath(id, s.node.RouteAuthority())
+		for _, path := range paths {
+			if path.Connection == lease {
+				best = path
+				break
+			}
+		}
+	}
+	return syncTarget{connection: best.Connection, local: local, remote: best.Head, publish: publish}
+}
+
 func (s *service) scheduledSync(ctx context.Context, g peer.AddrInfo, publish bool, q *syncSchedule) error {
 	if _, _, err := s.host.RemoteProgress(ctx, g.ID); err != nil {
 		delete(q.attempts, g.ID)
@@ -164,12 +183,11 @@ func (s *service) scheduledSync(ctx context.Context, g peer.AddrInfo, publish bo
 	}
 	paths := s.host.ProgressPaths(g.ID)
 	prior := q.attempts[g.ID]
-	best := preferredPath(paths, prior.target.connection)
-	if best.Connection == "" {
+	target := s.historyTarget(g.ID, paths, prior.target.connection, publish)
+	if target.connection == "" {
 		delete(q.attempts, g.ID)
 		return errSyncing
 	}
-	target := syncTarget{connection: best.Connection, local: s.commonHead(), remote: best.Head, publish: publish}
 	known, _ := checkedPaths(paths, prior.paths, target.local, false)
 	if due, done := q.due(g.ID, target); !due && (known || (!publish && !done)) {
 		if done {
@@ -180,7 +198,11 @@ func (s *service) scheduledSync(ctx context.Context, g peer.AddrInfo, publish bo
 	if publish && prior.sameGap(target) && time.Now().Before(prior.next) {
 		q.productionChecks++
 	}
-	err := s.syncTarget(ctx, g, best.Head, publish)
+	var destination string
+	if publish && s.signer != nil && target.local.H > target.remote.H {
+		destination = target.connection
+	}
+	err := s.syncTarget(ctx, g, target.remote, destination)
 	if errors.Is(err, consensus.ErrSafetyHalt) || errors.Is(err, errSyncing) || ctx.Err() != nil {
 		return err
 	}
@@ -188,8 +210,8 @@ func (s *service) scheduledSync(ctx context.Context, g peer.AddrInfo, publish bo
 	checks := make([]pathCheck, 0, len(paths))
 	for _, path := range paths {
 		result := err
-		if path.Head != best.Head {
-			result = s.syncTarget(ctx, g, path.Head, false)
+		if path.Head != target.remote {
+			result = s.syncTarget(ctx, g, path.Head, "")
 			if errors.Is(result, consensus.ErrSafetyHalt) || errors.Is(result, errSyncing) || ctx.Err() != nil {
 				return result
 			}
@@ -197,11 +219,9 @@ func (s *service) scheduledSync(ctx context.Context, g peer.AddrInfo, publish bo
 		if needsConfirmation(result, target.local, path.Head) {
 			s.host.RequestRefresh(g.ID, path)
 		}
-		// A lower secondary claim only proved overlap. Only the preferred
-		// claim went through publication when the Validator was ahead.
+		// Equal claims share overlap checks, never publication acknowledgments.
 		pending = pending || result != nil
-		ready := result == nil && (path.Head == s.commonHead() ||
-			(path.Head == best.Head && publish && s.signer != nil && target.local.H > path.Head.H))
+		ready := result == nil && (path.Head == s.commonHead() || path.Connection == destination)
 		checks = append(checks, pathCheck{sample: path, ready: ready})
 	}
 	return s.recordPaths(g.ID, q, target, checks, pending, err)
@@ -226,7 +246,7 @@ func (s *service) recordPaths(id peer.ID, q *syncSchedule, target syncTarget, ch
 	if !current && err == nil {
 		return errSyncing
 	}
-	if err == nil && preferredPath(latest, target.connection).Head == installed {
+	if err == nil && slices.ContainsFunc(latest, func(p p2p.ProgressPath) bool { return p.Connection == target.connection && p.Head == installed }) {
 		target.local, target.remote = installed, installed
 	}
 	if err != nil && installed != target.local {
