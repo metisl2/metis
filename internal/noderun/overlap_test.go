@@ -1,6 +1,7 @@
 package noderun
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -29,14 +30,7 @@ func TestOvertakenHeadCommitment(t *testing.T) {
 		t.Fatal(err)
 	}
 	awaitRemoteHead(t, local.host, info.ID, claim.Head)
-	refresh := make(chan struct{}, 1)
-	source.host.SetStreamHandler("/metis/status/1.0.0", func(st network.Stream) {
-		select {
-		case refresh <- struct{}{}:
-		default:
-		}
-		_ = st.Reset()
-	})
+	refresh := watchStatusRefresh(source.host)
 	q := newSyncSchedule()
 	result := local.syncFrom(ctx, info.ID, q)
 	if local.commonHead() != source.commonHead() || local.node.Halted() {
@@ -48,12 +42,53 @@ func TestOvertakenHeadCommitment(t *testing.T) {
 	if err := local.syncTarget(ctx, info, correct, nil); err != nil {
 		t.Error("matching H1 rejected", err)
 	}
-	if err := local.syncTarget(ctx, info, claim.Head, nil); err == nil {
-		t.Error("Core accepted inconsistent H1")
+	if err := local.syncTarget(ctx, info, claim.Head, nil); !errors.Is(err, p2p.ErrHeadMismatch) {
+		t.Errorf("inconsistent H1: %v", err)
 	}
 	select {
 	case <-refresh:
 	case <-time.After(3 * time.Second):
 		t.Fatal("Public missed H1 mismatch after installing H2")
 	}
+}
+
+func TestHistoricalBlockIDConfirmation(t *testing.T) {
+	t.Chdir("../..")
+	ctx := t.Context()
+	nodes := archivedServices(t, "consensus", "consensus")
+	local, source := nodes[0], nodes[1]
+	if err := local.bootstrap(ctx, unpackHistory(t, "consensus"), 2); err != nil {
+		t.Fatal(err)
+	}
+	parent := local.commonHead()
+	claim := source.node.RouteAuthority()
+	claim.Head.BlockID[0] ^= 1
+	source.host.Update(claim)
+	info := peer.AddrInfo{ID: source.host.ID(), Addrs: source.host.Addrs()}
+	if err := local.host.Connect(ctx, info); err != nil {
+		t.Fatal(err)
+	}
+	awaitRemoteHead(t, local.host, info.ID, claim.Head)
+	refresh := watchStatusRefresh(source.host)
+	err := local.scheduledSync(ctx, info, false, newSyncSchedule())
+	if !errors.Is(err, p2p.ErrHeadMismatch) || local.commonHead() != parent || local.node.Halted() {
+		t.Errorf("unsigned H1 mismatch after replay: %v", err)
+	}
+	select {
+	case <-refresh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no confirmation for inconsistent historical BlockID")
+	}
+}
+
+func watchStatusRefresh(host *p2p.Host) <-chan struct{} {
+	refresh := make(chan struct{}, 1)
+	host.SetStreamHandler("/metis/status/1.0.0", func(st network.Stream) {
+		select {
+		case refresh <- struct{}{}:
+		default:
+		}
+		_ = st.Reset()
+	})
+	return refresh
 }

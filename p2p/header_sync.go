@@ -21,14 +21,14 @@ var ErrNoHeaderService = errors.New("peer does not serve header ranges")
 
 // HeaderExchange synchronizes signed headers with a locally coordinated history.
 type HeaderExchange struct {
-	Host         *Host
-	Head         func() protocol.Head
-	BlockIDAt    func(uint64) (common.Hash, error)
-	CheckOverlap func(protocol.SignedHeader) (common.Hash, error)
-	ObserveNext  func(protocol.SignedHeader) error
-	Install      func(context.Context, peer.ID, protocol.SignedHeader, storage.SignedReplay) error
-	Range        func(HeaderRangeRequest) ([]byte, error)
-	Gossip       func(protocol.SignedHeader, time.Time) pubsub.ValidationResult
+	Host            *Host
+	Head            func() protocol.Head
+	InstalledHeadAt func(uint64) (protocol.Head, error)
+	CheckOverlap    func(protocol.SignedHeader) error
+	ObserveNext     func(protocol.SignedHeader) error
+	Install         func(context.Context, peer.ID, protocol.SignedHeader, storage.SignedReplay) error
+	Range           func(HeaderRangeRequest) ([]byte, error)
+	Gossip          func(protocol.SignedHeader, time.Time) pubsub.ValidationResult
 }
 
 func (s HeaderExchange) SyncPage(ctx context.Context, id peer.ID) error {
@@ -56,24 +56,32 @@ func (s HeaderExchange) SyncPage(ctx context.Context, id peer.ID) error {
 
 	telemetry.From(ctx).ObserveRemote(page.Head.H, page.Head.E)
 	overlap := min(parent.H, page.Head.H)
-	var known common.Hash
 	if len(page.Headers) == 1 && overlap > 0 && page.Headers[0].Header.Height == overlap {
-		known, err = s.CheckOverlap(page.Headers[0])
+		// Authenticate signed evidence even if the unsigned tip is inconsistent.
+		if err := s.CheckOverlap(page.Headers[0]); err != nil {
+			return err
+		}
 	} else if len(page.Headers) > 0 {
 		return s.importPage(ctx, id, parent, page)
-	} else {
-		known, err = s.BlockIDAt(overlap)
 	}
-	if err != nil {
-		return err
+	if page.Head.H > parent.H {
+		return ErrMissingHistory
 	}
-	if page.Head.H == parent.H && page.Head != parent {
+	return s.checkPageHead(parent, page.Head)
+}
+
+func (s HeaderExchange) checkPageHead(installed, advertised protocol.Head) error {
+	if advertised.H < installed.H {
+		historical, err := s.InstalledHeadAt(advertised.H)
+		if err != nil {
+			return err
+		}
+		installed = historical
+	}
+	if installed != advertised {
 		return ErrInvalidHeaderPage
 	}
-	if page.Head.H <= parent.H && known == page.Head.BlockID {
-		return nil
-	}
-	return ErrMissingHistory
+	return nil
 }
 
 func (s HeaderExchange) importPage(ctx context.Context, id peer.ID, parent protocol.Head, page HeaderPage) error {
@@ -86,8 +94,8 @@ func (s HeaderExchange) importPage(ctx context.Context, id peer.ID, parent proto
 		}
 	}
 	installed := s.Head()
-	if installed.H == page.Head.H && installed != page.Head {
-		return errors.Join(ErrInvalidHeaderPage, errors.New("advertised head differs from verified range"))
+	if installed.H >= page.Head.H {
+		return s.checkPageHead(installed, page.Head)
 	}
 	return nil
 }

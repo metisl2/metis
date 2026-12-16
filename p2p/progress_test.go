@@ -336,6 +336,7 @@ func TestOverlapHeadCommitments(t *testing.T) {
 	a, b := newTransportPeer(t), newTransportPeer(t)
 	connectStatus(t, a, b)
 	local := a.localStatus().Head
+	historical := local
 	page := HeaderPage{Head: local}
 	page.Head.ExecutionRoot[0] ^= 1
 	b.Handle(HeadersByRange, func(peer.ID, []byte) ([]byte, error) {
@@ -343,10 +344,25 @@ func TestOverlapHeadCommitments(t *testing.T) {
 	})
 	exchange := HeaderExchange{
 		Host: a, Head: func() protocol.Head { return local },
-		BlockIDAt: func(uint64) (common.Hash, error) { return local.BlockID, nil },
+		InstalledHeadAt: func(h uint64) (protocol.Head, error) {
+			if h != historical.H {
+				t.Fatalf("unexpected height %d", h)
+			}
+			return historical, nil
+		},
 	}
 	if err := exchange.SyncPage(t.Context(), b.ID()); !errors.Is(err, ErrInvalidHeaderPage) {
 		t.Fatalf("same-height page with inconsistent execution root: %v", err)
+	}
+	local.H++
+	if err := exchange.SyncPage(t.Context(), b.ID()); !errors.Is(err, ErrInvalidHeaderPage) {
+		t.Errorf("historical page with inconsistent execution root: %v", err)
+	}
+	b.Handle(HeadersByRange, func(peer.ID, []byte) ([]byte, error) {
+		return protocol.MarshalSSZ(&HeaderPage{Head: historical})
+	})
+	if err := exchange.SyncPage(t.Context(), b.ID()); err != nil {
+		t.Fatalf("matching historical page: %v", err)
 	}
 }
 

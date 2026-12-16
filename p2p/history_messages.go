@@ -188,7 +188,7 @@ func (h *Host) checkPeerConflict(ctx context.Context, id peer.ID, height uint64,
 			return err
 		}
 	}
-	return errors.New("advertised history differs from common head")
+	return ErrHeadMismatch
 }
 
 func (h *Host) ServePublication(ctx context.Context, mesh *PublicMesh, accept func(context.Context, peer.ID, *ReplayPublication, PublicationArrival) error) {
