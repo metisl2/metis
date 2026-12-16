@@ -115,7 +115,7 @@ func TestProgressRecovery(t *testing.T) {
 	}
 	changed := head
 	changed.ExecutionRoot[0] ^= 1
-	if err := local.syncTarget(ctx, info, changed, ""); err == nil || local.node.Halted() || local.commonHead() != head {
+	if err := local.syncTarget(ctx, info, changed, nil); err == nil || local.node.Halted() || local.commonHead() != head {
 		t.Fatal("unverified root accepted or changed installed state", err)
 	}
 	if requests.Load() != 2 {

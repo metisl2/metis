@@ -112,9 +112,16 @@ type HistoryHead interface {
 	BlockIDAt(uint64) (common.Hash, error)
 }
 
+// PublicationProgress tracks consecutive Publish acknowledgments on
+// one connection. A failed call leaves the last acknowledged height intact.
+type PublicationProgress struct {
+	Connection string
+	Through    uint64
+}
+
 // SyncHistory advances one range or record, or checks overlap. A publisher can
 // supply signed publications when the peer is behind.
-func (h *Host) SyncHistory(ctx context.Context, id peer.ID, remote protocol.Head, history HistoryHead, tryRange func(uint64) (bool, error), install func(context.Context, uint64, storage.SignedReplay) error, destination string, publication func(uint64) (ReplayPublication, error)) error {
+func (h *Host) SyncHistory(ctx context.Context, id peer.ID, remote protocol.Head, history HistoryHead, tryRange func(uint64) (bool, error), install func(context.Context, uint64, storage.SignedReplay) error, destination *PublicationProgress, publication func(uint64) (ReplayPublication, error)) error {
 	local := history.Head()
 	if remote.H > local.H {
 		return h.pullHistory(ctx, id, remote, history, tryRange, install)
@@ -129,12 +136,12 @@ func (h *Host) SyncHistory(ctx context.Context, id peer.ID, remote protocol.Head
 	if remote.H == local.H && remote != local {
 		return errors.New("peer head disagrees with installed commitments")
 	}
-	if publication == nil {
+	if destination == nil {
 		return nil
 	}
 	var conn network.Conn
 	for _, c := range h.Network().ConnsToPeer(id) {
-		if c.ID() == destination {
+		if c.ID() == destination.Connection {
 			conn = c
 			break
 		}
@@ -142,7 +149,7 @@ func (h *Host) SyncHistory(ctx context.Context, id peer.ID, remote protocol.Head
 	if conn == nil {
 		return network.ErrNoConn
 	}
-	for height := remote.H; height < local.H; height++ {
+	for height := max(remote.H, destination.Through); height < local.H; height++ {
 		msg, err := publication(height + 1)
 		if err != nil {
 			return err
@@ -158,6 +165,7 @@ func (h *Host) SyncHistory(ctx context.Context, id peer.ID, remote protocol.Head
 		if len(reply) != 0 {
 			return errors.New("unexpected publication response")
 		}
+		destination.Through = height + 1
 	}
 	return nil
 }

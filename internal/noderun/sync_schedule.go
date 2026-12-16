@@ -30,6 +30,7 @@ type syncTarget struct {
 type publicationAttempt struct {
 	path         p2p.ProgressPath
 	local        protocol.Head
+	through      uint64
 	acknowledged bool
 	gapRetry
 }
@@ -110,10 +111,7 @@ func (q *syncSchedule) backoff(previous gapRetry) gapRetry {
 
 func (q *syncSchedule) record(id peer.ID, target syncTarget, failed bool) {
 	prev := q.attempts[id]
-	a := syncAttempt{target: target}
-	if target.publish {
-		a.publication = prev.publication
-	}
+	a := syncAttempt{target: target, publication: prev.publication}
 	if failed {
 		if prev.sameGap(target) {
 			a.gapRetry = prev.gapRetry
@@ -132,7 +130,11 @@ func (q *syncSchedule) retry() <-chan time.Time {
 	}
 	var next time.Time
 	for _, a := range q.attempts {
-		for _, deadline := range [...]time.Time{a.next, a.publication.next} {
+		var publication time.Time
+		if a.target.publish {
+			publication = a.publication.next
+		}
+		for _, deadline := range [...]time.Time{a.next, publication} {
 			if !deadline.IsZero() && (next.IsZero() || deadline.Before(next)) {
 				next = deadline
 			}
@@ -244,7 +246,7 @@ func (s *service) reconcilePaths(ctx context.Context, g peer.AddrInfo, q *syncSc
 		if backoff {
 			q.productionChecks++
 		}
-		result := s.syncTarget(ctx, g, head, "")
+		result := s.syncTarget(ctx, g, head, nil)
 		if result != nil && failure == nil {
 			failure = &pathFailure{parent: s.commonHead()}
 		}
@@ -300,6 +302,13 @@ func (s *service) publishHistory(ctx context.Context, g peer.AddrInfo, q *syncSc
 	if destination != nil {
 		path := destination.sample
 		p := a.publication
+		// A delayed announcement for an already acknowledged prefix
+		// does not change the next failed record on this connection.
+		if !p.acknowledged && path.Connection == p.path.Connection && path.Head.H > p.path.Head.H && path.Head.H <= p.through {
+			p.path = path
+			a.publication = p
+			q.attempts[g.ID] = a
+		}
 		if !p.due(path, auth.Head) {
 			if !p.acknowledged {
 				return errRetryPending
@@ -307,11 +316,15 @@ func (s *service) publishHistory(ctx context.Context, g peer.AddrInfo, q *syncSc
 			destination.ready = true
 			return nil
 		}
-		err := s.syncTarget(ctx, g, path.Head, id)
-		a.publication = publicationAttempt{path: path, local: auth.Head, acknowledged: err == nil}
+		progress := p2p.PublicationProgress{Connection: id, Through: path.Head.H}
+		if path == p.path {
+			progress.Through = p.through
+		}
+		err := s.syncTarget(ctx, g, path.Head, &progress)
+		a.publication = publicationAttempt{path: path, local: auth.Head, through: progress.Through, acknowledged: err == nil}
 		destination.ready = err == nil
 		if err != nil && !errors.Is(err, consensus.ErrSafetyHalt) && ctx.Err() == nil {
-			if path != p.path {
+			if path != p.path || progress.Through > p.through {
 				p.gapRetry = gapRetry{}
 			}
 			a.publication.gapRetry = q.backoff(p.gapRetry)
