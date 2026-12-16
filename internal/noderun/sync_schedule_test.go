@@ -997,3 +997,41 @@ func TestCancelledPublicationDoesNotGrantReadiness(t *testing.T) {
 		t.Fatal("acknowledged publication repeated", err)
 	}
 }
+
+func TestSecondaryProgressPreservesDownloadBackoff(t *testing.T) {
+	local, g, first := publicationFixture(t)
+	info := local.gateways[0]
+	claim := local.node.RouteAuthority()
+	claim.Head.H++
+	higher := secondProgressHost(t, local, g, claim)
+	var pulls, published atomic.Int32
+	for _, h := range []*p2p.Host{g.host, higher} {
+		h.Handle(p2p.SignedReplayManifest, func(peer.ID, []byte) ([]byte, error) { pulls.Add(1); return nil, errors.New("H3 unavailable") })
+	}
+	g.host.Handle(p2p.Publish, func(peer.ID, []byte) ([]byte, error) { published.Add(1); return nil, nil })
+	q := newSyncSchedule()
+	q.sample = func(time.Duration) time.Duration { return syncRetryMaxInterval }
+	_ = local.scheduledSync(t.Context(), info, true, q)
+	deadline := q.attempts[info.ID].next
+	if deadline.IsZero() || pulls.Load() != 1 || published.Load() != 2 {
+		t.Fatal("missing initial download or publications")
+	}
+	g.host.Update(first)
+	timeout := time.After(3 * time.Second)
+	for !slices.ContainsFunc(local.host.ProgressPaths(info.ID), func(p p2p.ProgressPath) bool { return p.Head == first.Head }) {
+		select {
+		case <-local.host.Progress():
+		case <-timeout:
+			t.Fatal("missing H1 announcement")
+		}
+	}
+	_ = local.scheduledSync(t.Context(), info, true, q)
+	if pulls.Load() != 1 || published.Load() != 3 || !q.attempts[info.ID].next.Equal(deadline) || local.checkGatewayLease(q) != nil {
+		t.Fatalf("after secondary advance: pulls=%d publications=%d lease=%v", pulls.Load(), published.Load(), local.checkGatewayLease(q))
+	}
+	<-q.retry()
+	_ = local.scheduledSync(t.Context(), info, true, q)
+	if pulls.Load() != 2 || published.Load() != 3 {
+		t.Fatal("lost ordinary H3 retry or repeated H2 publication")
+	}
+}

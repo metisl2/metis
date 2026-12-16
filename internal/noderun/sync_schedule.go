@@ -204,6 +204,17 @@ func (s *service) scheduledSync(ctx context.Context, g peer.AddrInfo, publish bo
 	return err
 }
 
+// Claims sharing a Head can share a download. A new connection or revision
+// still needs a fresh check even if another path already failed at that Head.
+func (a syncAttempt) failedClaim(paths []p2p.ProgressPath, head protocol.Head) bool {
+	for _, path := range paths {
+		if path.Head == head && !slices.Contains(a.paths, pathCheck{sample: path, failed: true}) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *service) reconcilePaths(ctx context.Context, g peer.AddrInfo, q *syncSchedule, target syncTarget, paths []p2p.ProgressPath) error {
 	prior := q.attempts[g.ID]
 	publish := target.publish
@@ -214,32 +225,39 @@ func (s *service) reconcilePaths(ctx context.Context, g peer.AddrInfo, q *syncSc
 		}
 		return errRetryPending
 	}
-	if publish && prior.sameGap(target) && time.Now().Before(prior.next) {
+	backoff := publish && prior.sameGap(target) && time.Now().Before(prior.next)
+	if backoff {
 		q.productionChecks++
 	}
-	err := s.syncTarget(ctx, g, target.remote, "")
+	deferred := false
+	check := func(head protocol.Head) error {
+		if backoff && prior.target.local == s.commonHead() && prior.failedClaim(paths, head) {
+			deferred = true
+			return errRetryPending
+		}
+		return s.syncTarget(ctx, g, head, "")
+	}
+	err := check(target.remote)
 	if errors.Is(err, consensus.ErrSafetyHalt) || errors.Is(err, errSyncing) || ctx.Err() != nil {
 		return err
 	}
-	pending := false
 	checks := make([]pathCheck, 0, len(paths))
 	for _, path := range paths {
 		result := err
 		if path.Head != target.remote {
-			result = s.syncTarget(ctx, g, path.Head, "")
+			result = check(path.Head)
 			if errors.Is(result, consensus.ErrSafetyHalt) || errors.Is(result, errSyncing) || ctx.Err() != nil {
 				return result
 			}
 		}
-		if needsConfirmation(result, target.local, path.Head) {
+		if !errors.Is(result, errRetryPending) && needsConfirmation(result, target.local, path.Head) {
 			s.host.RequestRefresh(g.ID, path)
 		}
 		// Equal claims share overlap checks, never publication acknowledgments.
-		pending = pending || result != nil
 		ready := result == nil && path.Head == s.commonHead()
 		checks = append(checks, pathCheck{sample: path, ready: ready, failed: result != nil})
 	}
-	return s.recordPaths(g.ID, q, target, checks, pending, err)
+	return s.recordPaths(g.ID, q, target, checks, deferred, err)
 }
 
 // Publish only after all claims have been checked for signed conflicts.
@@ -301,7 +319,7 @@ func needsConfirmation(err error, installed, reported protocol.Head) bool {
 	return errors.Is(err, p2p.ErrInvalidBundle) || errors.Is(err, p2p.ErrInvalidHeaderPage) || errors.Is(err, p2p.ErrMissingHistory) || installed.H == reported.H && installed != reported
 }
 
-func (s *service) recordPaths(id peer.ID, q *syncSchedule, target syncTarget, checks []pathCheck, pending bool, err error) error {
+func (s *service) recordPaths(id peer.ID, q *syncSchedule, target syncTarget, checks []pathCheck, deferred bool, err error) error {
 	installed := s.commonHead()
 	latest := s.host.ProgressPaths(id)
 	if len(latest) == 0 {
@@ -321,8 +339,15 @@ func (s *service) recordPaths(id peer.ID, q *syncSchedule, target syncTarget, ch
 		}
 		target.local = installed
 	}
-	q.record(id, target, pending)
+	// A slow secondary check can finish after the ordinary deadline. Do
+	// not advance that deadline until the deferred request actually runs.
 	a := q.attempts[id]
+	if deferred && installed == a.target.local {
+		a.target = target
+	} else {
+		q.record(id, target, slices.ContainsFunc(checks, func(p pathCheck) bool { return p.failed }))
+		a = q.attempts[id]
+	}
 	a.paths = checks
 	q.attempts[id] = a
 	if !current {
