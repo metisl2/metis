@@ -134,7 +134,7 @@ func (q HeaderRangeRequest) EncodePage(node HeaderSource) ([]byte, error) {
 
 func (h *Host) pullHistory(ctx context.Context, id peer.ID, remote protocol.Head, history HistoryHead, tryRange func(uint64) (bool, error), install func(context.Context, uint64, storage.SignedReplay) error) error {
 	local := history.Head()
-	for local.H < remote.H {
+	if local.H < remote.H {
 		advanced, err := tryRange(local.H)
 		if err != nil {
 			return err
@@ -144,14 +144,12 @@ func (h *Host) pullHistory(ctx context.Context, id peer.ID, remote protocol.Head
 			if next.H <= local.H {
 				return errors.New("evidence range made no progress")
 			}
-			local = next
-			continue
+			return nil
 		}
 		// A concurrent Open or a background import can advance the local
 		// history during evidence lookup. Resume from its verified suffix.
 		if next := history.Head(); next.H > local.H {
-			local = next
-			continue
+			return nil
 		}
 		b, err := h.sharedReplay(ctx, id, local.H+1)
 		if err != nil {
@@ -173,20 +171,7 @@ func (h *Host) pullHistory(ctx context.Context, id peer.ID, remote protocol.Head
 		if next.H <= local.H {
 			return errors.New("peer returned wrong height")
 		}
-		local = next
-	}
-	if local.H > remote.H {
-		// A concurrent import or complete proof can extend beyond the peer's earlier Head sample.
-		id, err := history.BlockIDAt(remote.H)
-		if err != nil {
-			return err
-		}
-		if id == remote.BlockID {
-			return nil
-		}
-	}
-	if local != remote {
-		return errors.New("advertised head differs from signed history")
+		return nil
 	}
 	return nil
 }

@@ -25,9 +25,9 @@
   },
   "localScheduling": {
     "refreshCoalescing": "one in-flight exchange per connection and complete Head revision, unchanged by a same-Head reverse Status",
-    "freshOpen": "check connection and full Head before ignoring unchanged failed targets, require a reconciled Gateway",
+    "freshOpen": "check every admitted fresh connection and full Head revision against the installed parent, require a reconciled Gateway",
     "signedReplaySharing": ["peerID", "height"],
-    "replayWait": "independent caller deadlines and source fallback, verify late overlaps",
+    "replayWait": "service-owned step per installed parent, independent waiter deadlines, recheck token and parent before commit, verify late overlaps",
     "historyRetryWithoutRefresh": ["observed signed height ahead of honest source", "background admission pressure", "stream reset", "caller cancellation"],
     "auxiliaryProviders": {
       "records": ["history/availability", "history/replay-records", "history/chunk"],

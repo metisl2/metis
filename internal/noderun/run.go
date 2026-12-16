@@ -286,7 +286,7 @@ func (s *service) operate(ctx context.Context, gateway bool) error {
 	}
 	var r protocol.SignedRoute
 	renew := p2p.Reservations{}
-	q := make(syncSchedule)
+	q := s.schedule()
 	for ctx.Err() == nil {
 		s.mu.Lock()
 		auth := s.node.RouteAuthority()
@@ -457,7 +457,13 @@ func (s *service) close() {
 	}
 	s.mu.Lock()
 	s.stopping = true
+	s.syncer.closed = true
+	if step := s.syncer.active; step != nil {
+		step.cancel()
+		s.syncer.active = nil
+	}
 	s.mu.Unlock()
+	s.syncer.workers.Wait()
 	_ = s.host.Close()
 	if s.pool != nil {
 		_ = s.pool.Close()

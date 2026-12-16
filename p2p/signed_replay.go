@@ -3,7 +3,6 @@ package p2p
 import (
 	"context"
 	"errors"
-	"time"
 
 	"github.com/libp2p/go-libp2p/core/peer"
 
@@ -25,44 +24,53 @@ type replayRequest struct {
 
 type replayDownload struct {
 	done    chan struct{}
-	aborted bool
+	cancel  context.CancelFunc
+	waiters int
 	replay  storage.SignedReplay
 	err     error
 }
 
-// Share only the immutable download, never an installation decision. Each
-// waiter keeps its own budget and can switch Gateways independently.
+// Share only immutable downloads. The Host owns the stream until the last
+// consumer leaves, the request finishes or the Host shuts down.
 func (h *Host) sharedReplay(ctx context.Context, from peer.ID, height uint64) (storage.SignedReplay, error) {
 	key := replayRequest{from, height}
-	for {
-		h.lock.Lock()
-		if active := h.replayDownloads[key]; active != nil {
-			h.lock.Unlock()
-			select {
-			case <-ctx.Done():
-				return storage.SignedReplay{}, ctx.Err()
-			case <-active.done:
-				// A short Open budget cannot cancel a longer background request.
-				if ctx.Err() == nil && active.aborted {
-					continue
-				}
-				return active.replay, active.err
-			}
-		}
+	h.lock.Lock()
+	if h.closing || ctx.Err() != nil {
+		h.lock.Unlock()
+		return storage.SignedReplay{}, context.Canceled
+	}
+	call := h.replayDownloads[key]
+	if call == nil {
 		if h.replayDownloads == nil {
 			h.replayDownloads = make(map[replayRequest]*replayDownload)
 		}
-		call := &replayDownload{done: make(chan struct{})}
+		work, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		call = &replayDownload{done: make(chan struct{}), cancel: cancel}
 		h.replayDownloads[key] = call
-		h.lock.Unlock()
-		call.replay, call.err = h.FetchSignedReplay(ctx, from, height)
-		// The stream deadline may fire before the context timer.
-		deadline, limited := ctx.Deadline()
-		call.aborted = call.err != nil && (ctx.Err() != nil || (limited && !time.Now().Before(deadline)))
+		h.servicing.Go(func() {
+			defer cancel()
+			call.replay, call.err = h.FetchSignedReplay(work, from, height)
+			h.lock.Lock()
+			if h.replayDownloads[key] == call {
+				delete(h.replayDownloads, key)
+			}
+			close(call.done)
+			h.lock.Unlock()
+		})
+	}
+	call.waiters++
+	h.lock.Unlock()
+	select {
+	case <-ctx.Done():
 		h.lock.Lock()
-		delete(h.replayDownloads, key)
-		close(call.done)
+		call.waiters--
+		if call.waiters == 0 && h.replayDownloads[key] == call {
+			delete(h.replayDownloads, key)
+			call.cancel()
+		}
 		h.lock.Unlock()
+		return storage.SignedReplay{}, ctx.Err()
+	case <-call.done:
 		return call.replay, call.err
 	}
 }

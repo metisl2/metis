@@ -12,7 +12,9 @@ import (
 
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	ma "github.com/multiformats/go-multiaddr"
 
+	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
@@ -167,7 +169,10 @@ func TestAdvancingSyncTarget(t *testing.T) {
 	}
 }
 
-func TestProgressDuringCircuitPreparation(t *testing.T) {
+func TestProgressDuringCircuitPreparation(t *testing.T) { progressDuringPreparation(t, false) }
+func TestSecondaryPathBeforeOpen(t *testing.T)          { progressDuringPreparation(t, true) }
+
+func progressDuringPreparation(t *testing.T, dual bool) {
 	t.Chdir("../..")
 	ctx := t.Context()
 	g := archivedServices(t, "consensus")[0]
@@ -193,7 +198,7 @@ func TestProgressDuringCircuitPreparation(t *testing.T) {
 		t.Fatal(err)
 	}
 	lookup, release := make(chan struct{}, 1), make(chan struct{})
-	g.host.SetStreamHandler("/metis/routing/lookup/1.0.0", func(s network.Stream) {
+	blockLookup := func(s network.Stream) {
 		select {
 		case lookup <- struct{}{}:
 		default:
@@ -203,7 +208,50 @@ func TestProgressDuringCircuitPreparation(t *testing.T) {
 		case <-ctx.Done():
 		}
 		_ = s.Reset()
-	})
+	}
+	const method = "/metis/routing/lookup/1.0.0"
+	g.host.SetStreamHandler(method, blockLookup)
+	var backup *p2p.Host
+	var changed protocol.Head
+	var primary string
+	wait := func(pred func([]p2p.ProgressPath) bool) {
+		t.Helper()
+		deadline := time.NewTimer(3 * time.Second)
+		defer deadline.Stop()
+		for {
+			paths := local.host.ProgressPaths(info.ID)
+			if pred(paths) {
+				return
+			}
+			select {
+			case <-local.host.Progress():
+			case <-deadline.C:
+				t.Fatalf("paths: %+v", paths)
+			}
+		}
+	}
+	connect := func() *p2p.Host {
+		// Two transports sharing the test PeerID allow independent announcements.
+		key := g.host.Peerstore().PrivKey(info.ID)
+		h, e := p2p.New(key, local.node.RouteAuthority(), ma.StringCast("/ip4/127.0.0.1/udp/0/quic-v1"), nil)
+		if e != nil {
+			t.Fatal(e)
+		}
+		t.Cleanup(func() { _ = h.Close() })
+		h.SetStreamHandler(method, blockLookup)
+		if e = h.Connect(ctx, peer.AddrInfo{ID: local.host.ID(), Addrs: local.host.Addrs()}); e != nil {
+			t.Fatal(e)
+		}
+		wait(func(paths []p2p.ProgressPath) bool { return len(paths) == 2 })
+		return h
+	}
+	if dual {
+		primary = q[info.ID].target.connection
+		backup = connect()
+		if e := local.scheduledSync(ctx, info, true, q); e != nil || len(q[info.ID].paths) != 2 {
+			t.Fatal("dual path reconciliation", e)
+		}
+	}
 	done := make(chan error, 1)
 	go func() { done <- local.produce(ctx, protocol.SignedRoute{}, q) }()
 	select {
@@ -211,8 +259,23 @@ func TestProgressDuringCircuitPreparation(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("no circuit preparation")
 	}
-	g.host.Update(g.node.RouteAuthority())
-	awaitRemoteHead(t, local.host, info.ID, g.commonHead())
+	if dual {
+		auth := local.node.RouteAuthority()
+		auth.Head.ExecutionRoot[0] ^= 1
+		changed = auth.Head
+		backup.Update(auth)
+		wait(func(paths []p2p.ProgressPath) bool {
+			for _, p := range paths {
+				if p.Connection != primary && p.Head == changed {
+					return true
+				}
+			}
+			return false
+		})
+	} else {
+		g.host.Update(g.node.RouteAuthority())
+		awaitRemoteHead(t, local.host, info.ID, g.commonHead())
+	}
 	close(release)
 	if err := <-done; !errors.Is(err, errSyncing) {
 		t.Fatalf("fresh production: %v", err)
@@ -221,6 +284,28 @@ func TestProgressDuringCircuitPreparation(t *testing.T) {
 	if err != nil || duty.Open != nil {
 		t.Fatal("reserved stale Open", err)
 	}
+	if dual {
+		if e := local.scheduledSync(ctx, info, true, q); e != nil || local.node.Halted() || local.checkOpenProgress(q) != nil {
+			t.Fatal("independent check", e)
+		}
+		for _, check := range q[info.ID].paths {
+			if check.success != (check.sample.Connection == primary) {
+				t.Fatal(check)
+			}
+		}
+		if e := backup.Close(); e != nil {
+			t.Fatal(e)
+		}
+		wait(func(paths []p2p.ProgressPath) bool { return len(paths) == 1 })
+		if e := local.checkOpenProgress(q); e != nil {
+			t.Fatal(e)
+		}
+		connect()
+		if !errors.Is(local.checkOpenProgress(q), errSyncing) {
+			t.Fatal("replacement inherited readiness")
+		}
+	}
+
 }
 
 func TestChangedFailedTarget(t *testing.T) {
@@ -410,12 +495,15 @@ func TestProgressDuringBackoffBeforeOpen(t *testing.T) {
 	}
 }
 
-func TestOpenCatchUpDuringBackgroundReplay(t *testing.T) {
+func TestOpenCatchUpDuringBackgroundReplay(t *testing.T) { backgroundOverlap(t, "consensus") }
+func TestLateReplayConflict(t *testing.T)                { backgroundOverlap(t, "normal") }
+
+func backgroundOverlap(t *testing.T, archive string) {
 	t.Chdir("../..")
 	ctx := t.Context()
 	// Let the local history indexer initialize while building the two archives.
 	local := serviceAtGenesis(t, "spec/genesis", "")
-	gs := archivedServices(t, "consensus", "consensus")
+	gs := archivedServices(t, archive, "consensus")
 	slow, fast := gs[0], gs[1]
 	if err := fast.bootstrap(ctx, unpackHistory(t, "consensus"), 2); err != nil {
 		t.Fatal(err)
@@ -481,6 +569,12 @@ func TestOpenCatchUpDuringBackgroundReplay(t *testing.T) {
 	background := <-done
 	if calls.Load() != 1 || outboundCount(t, n, "status") != 0 {
 		t.Fatalf("slow exports=%d, unexpected Status requests=%d", calls.Load(), outboundCount(t, n, "status"))
+	}
+	if archive == "normal" {
+		if err != nil || !errors.Is(background, consensus.ErrSafetyHalt) || !local.node.Halted() || q.retry() != nil || outboundCount(t, n, "history/signed-replay") != 3 {
+			t.Fatalf("late conflict urgent=%v background=%v halted=%t", err, background, local.node.Halted())
+		}
+		return
 	}
 	if err != nil || local.commonHead() != fast.commonHead() || background != nil || q.retry() != nil || outboundCount(t, n, "history/signed-replay") != 3 {
 		t.Fatalf("urgent=%v background=%v head=%d manifests=%d", err, background, local.commonHead().H, outboundCount(t, n, "history/signed-replay"))

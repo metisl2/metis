@@ -111,7 +111,7 @@ type HistoryHead interface {
 	BlockIDAt(uint64) (common.Hash, error)
 }
 
-// SyncHistory reconciles a fetched Head with local history. A publisher can
+// SyncHistory advances one range or record, or checks overlap. A publisher can
 // supply signed publications when the peer is behind.
 func (h *Host) SyncHistory(ctx context.Context, id peer.ID, remote protocol.Head, history HistoryHead, tryRange func(uint64) (bool, error), install func(context.Context, uint64, storage.SignedReplay) error, publication func(uint64) (ReplayPublication, error)) error {
 	local := history.Head()

@@ -142,8 +142,14 @@ func (s *service) checkLiveHeader(h protocol.SignedHeader, first time.Time) erro
 func (s *service) installPublicHeader(ctx context.Context, id peer.ID, h protocol.SignedHeader, b storage.SignedReplay) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.admitStep(ctx, h.Header.Height); err != nil {
+		return err
+	}
 	err := s.install(ctx, b, func(header protocol.ResultHeader) bool { return header == h.Header })
 	if err == nil {
+		if step, _ := ctx.Value(stepKey{}).(*historyStep); step != nil && s.syncer.active == step {
+			step.parent = s.node.Head()
+		}
 		if s.evidence.HistoryPeer != id.String() {
 			telemetry.Log(ctx, slog.LevelInfo, "history source changed", "height", h.Header.Height)
 		}

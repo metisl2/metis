@@ -235,6 +235,9 @@ func publicAddresses(local, announced []ma.Multiaddr) []ma.Multiaddr {
 func (h *Host) Close() error {
 	h.lock.Lock()
 	h.closing = true
+	for _, call := range h.replayDownloads {
+		call.cancel()
+	}
 	for _, st := range h.connections {
 		st.cancel()
 	}

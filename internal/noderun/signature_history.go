@@ -165,6 +165,9 @@ func (s *service) installDownloadedHistory(ctx context.Context, from peer.ID, pa
 	defer s.stateGeneration.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.admitStep(ctx, parent.H+1); err != nil {
+		return err
+	}
 	if s.node.Head() != parent || s.stopping {
 		return errors.New("signature sync parent or signing role changed")
 	}

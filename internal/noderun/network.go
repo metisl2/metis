@@ -47,6 +47,7 @@ func (wallClock) WaitUntil(ctx context.Context, at uint64) error {
 }
 
 type service struct {
+	syncer                 syncCoordinator
 	role                   Role
 	prices                 consensus.PoolBidPrices
 	updates                []uint64
@@ -230,7 +231,7 @@ func (s *service) startGatewayHistory(ctx context.Context, seeds []string) error
 		return err
 	}
 	s.workers.Go(func() {
-		q := make(syncSchedule)
+		q := s.schedule()
 		tick := time.NewTicker(time.Second)
 		defer tick.Stop()
 		for ctx.Err() == nil {
@@ -258,7 +259,44 @@ func (s *service) startGatewayHistory(ctx context.Context, seeds []string) error
 	return nil
 }
 
-func (s *service) syncTarget(ctx context.Context, g peer.AddrInfo, remote protocol.Head, validator bool) (retErr error) {
+func (s *service) syncTarget(ctx context.Context, g peer.AddrInfo, remote protocol.Head, validator bool) error {
+	return s.reconcile(ctx, g, remote, validator, false)
+}
+
+func (s *service) reconcile(ctx context.Context, g peer.AddrInfo, remote protocol.Head, validator, urgent bool) error {
+	for {
+		parent := s.commonHead()
+		if parent.H >= remote.H {
+			return s.historyStep(ctx, g, remote, validator)
+		}
+		err := s.pullStep(ctx, g.ID, parent, urgent, func(work context.Context) error {
+			return s.historyStep(work, g, remote, false)
+		})
+		if err != nil {
+			if errors.Is(err, errSyncing) {
+				// A failed emergency switch may leave the original gap open.
+				// Retry with a new token only while this source still claims it.
+				if s.commonHead().H >= remote.H {
+					continue
+				}
+				if !urgent && ctx.Err() == nil {
+					if latest, path := s.host.CachedProgress(g.ID); path != "" && latest == remote {
+						continue
+					}
+				}
+			}
+			return err
+		}
+		if !urgent && s.commonHead().H < remote.H {
+			if latest, path := s.host.CachedProgress(g.ID); path == "" || latest != remote {
+				return errSyncing
+			}
+		}
+		validator = false
+	}
+}
+
+func (s *service) historyStep(ctx context.Context, g peer.AddrInfo, remote protocol.Head, validator bool) (retErr error) {
 	ctx, end := telemetry.Start(ctx, "node", "sync")
 	defer func() {
 		end(telemetry.Result(retErr))
@@ -288,6 +326,9 @@ func (s *service) syncTarget(ctx context.Context, g peer.AddrInfo, remote protoc
 	return s.host.SyncHistory(ctx, g.ID, remote, s, tryRange, func(ctx context.Context, height uint64, b storage.SignedReplay) error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if err := s.admitStep(ctx, height); err != nil {
+			return err
+		}
 		return s.install(ctx, b, func(header protocol.ResultHeader) bool { return header.Height == height })
 	}, publication)
 }
@@ -335,7 +376,7 @@ func (s *service) catchUpOpen(ctx context.Context, parent protocol.Head) error {
 			break
 		}
 		attempt, cancel := context.WithTimeout(ctx, left/time.Duration(len(sources)-i))
-		err := s.syncTarget(attempt, g, parent, false)
+		err := s.reconcile(attempt, g, parent, false, true)
 		cancel()
 		if errors.Is(err, consensus.ErrSafetyHalt) {
 			return err

@@ -111,8 +111,9 @@ func (s *service) discover(ctx context.Context, seeds []peer.AddrInfo, auctions 
 	deadline := time.Now().Add(p2p.ArchiveLookupTimeout)
 	var preferred peer.ID
 	var progress <-chan struct{}
-	q := make(syncSchedule)
+	var q syncSchedule
 	if s.mesh != nil {
+		q = s.schedule()
 		progress = s.host.Progress()
 	}
 	inventory := true
@@ -253,7 +254,11 @@ func (s *service) syncFrom(ctx context.Context, id peer.ID, q syncSchedule) (out
 	if wait := s.historyWait(id, target, q); wait.State != "" {
 		return wait
 	}
-	advanced, err := s.refreshPublicHistory(ctx, id)
+	err = s.pullStep(ctx, id, target.local, false, func(work context.Context) error {
+		_, e := s.refreshPublicHistory(work, id)
+		return e
+	})
+	advanced := s.commonHead().H > target.local.H
 	if errors.Is(err, p2p.ErrNoHeaderService) {
 		q[id] = syncAttempt{target: target, noHeaders: true}
 		return syncProgress{waitingSource, id, err.Error()}

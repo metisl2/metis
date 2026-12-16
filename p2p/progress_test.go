@@ -516,4 +516,7 @@ func TestReplayOwnerCancellation(t *testing.T) {
 	if err := <-waiter; err != nil {
 		t.Fatal(err)
 	}
+	if exports.Load() != 1 {
+		t.Fatalf("shared replay exported %d times", exports.Load())
+	}
 }

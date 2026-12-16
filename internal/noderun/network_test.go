@@ -8,6 +8,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -156,7 +158,7 @@ func TestOpenCatchesUpThroughSecondGateway(t *testing.T) {
 
 func TestValidatorPublishesPrunedHistory(t *testing.T) {
 	t.Chdir("../..")
-	nodes := archivedServices(t, "consensus", "consensus")
+	nodes := archivedServices(t, "consensus", "consensus", "consensus")
 	validator, gateway := nodes[0], nodes[1]
 	key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{1}, 32))
 	if err != nil {
@@ -206,6 +208,14 @@ func TestValidatorPublishesPrunedHistory(t *testing.T) {
 	}
 	if got, want := gateway.commonHead(), validator.commonHead(); got != want || got.H != 2 {
 		t.Fatalf("Gateway head = %+v, want %+v", got, want)
+	}
+	other := nodes[2]
+	backup := peer.AddrInfo{ID: other.host.ID(), Addrs: other.host.Addrs()}
+	if err := validator.host.Connect(t.Context(), backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := validator.scheduledSync(t.Context(), backup, true, q); err != nil || other.commonHead() != validator.commonHead() {
+		t.Fatal("A1 second Gateway publication", err)
 	}
 	if has, err := gateway.node.Records().HasWitness(2); err != nil || !has {
 		t.Fatalf("locally generated Gateway witness at H2: %v", err)
@@ -347,25 +357,43 @@ func (s *service) synchronize(ctx context.Context, g peer.AddrInfo, validator bo
 	return s.scheduledSync(ctx, g, validator, make(syncSchedule))
 }
 
-func TestOpenSlowGatewayBudget(t *testing.T) { testSlowOpen(t, false) }
-func TestDualRelayOpenCatchUp(t *testing.T)  { testSlowOpen(t, true) }
+func TestOpenSlowGatewayBudget(t *testing.T) { testSlowOpen(t, false, "") }
+func TestDualRelayOpenCatchUp(t *testing.T)  { testSlowOpen(t, true, "") }
 
-func testSlowOpen(t *testing.T, relayed bool) {
+func TestBackgroundOpenBid(t *testing.T) {
+	for _, mode := range []string{"reuse", "switch", "timeout"} {
+		t.Run("A3_"+mode, func(t *testing.T) { testSlowOpen(t, false, mode) })
+	}
+}
+
+func testSlowOpen(t *testing.T, relayed bool, mode string) {
 	t.Chdir("../..")
 	ctx := t.Context()
 	nodes := archivedServices(t, "consensus", "consensus")
 	first, second := nodes[0], nodes[1]
 	local := serviceAtGenesis(t, "spec/genesis", "")
 	release, started := make(chan struct{}), make(chan struct{}, 1)
-	defer close(release)
-	first.host.Handle(p2p.SignedReplayManifest, func(peer.ID, []byte) ([]byte, error) {
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	var exports atomic.Int32
+	first.history.ServeSignedReplay(func(h uint64) (storage.SignedReplay, error) {
+		exports.Add(1)
 		select {
 		case started <- struct{}{}:
 		default:
 		}
 		<-release
-		return nil, errors.New("unavailable")
+		if mode != "" {
+			return first.node.ExportSignedReplay(h)
+		}
+		return storage.SignedReplay{}, errors.New("unavailable")
 	})
+	if mode == "timeout" {
+		second.history.ServeSignedReplay(func(h uint64) (storage.SignedReplay, error) {
+			<-release
+			return second.node.ExportSignedReplay(h)
+		})
+	}
 	for _, g := range nodes {
 		info := peer.AddrInfo{ID: g.host.ID(), Addrs: g.host.Addrs()}
 		local.gateways = append(local.gateways, info)
@@ -437,6 +465,39 @@ func testSlowOpen(t *testing.T, relayed bool) {
 		}
 		awaitRemoteHead(t, local.host, g.ID, auth.Head)
 	}
+	var background chan error
+	if mode != "" {
+		background = make(chan error, 1)
+		go func() { background <- local.scheduledSync(ctx, local.gateways[0], false, make(syncSchedule)) }()
+		select {
+		case <-started:
+			started <- struct{}{}
+		case <-time.After(3 * time.Second):
+			t.Fatal("no background request")
+		}
+		if mode == "reuse" {
+			go func() {
+				tick := time.NewTicker(time.Millisecond)
+				defer tick.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-release:
+						return
+					case <-tick.C:
+					}
+					local.mu.Lock()
+					joined := local.syncer.active != nil && local.syncer.active.waiters == 2
+					local.mu.Unlock()
+					if joined {
+						unblock()
+						return
+					}
+				}
+			}()
+		}
+	}
 	now := wallClock{}.Now()
 	o, err := consensus.Open(auth.Head, auth.Validator, second.image, second.node.CurrentHeader(), root, now, protocol.FirstAttempt, state.Execution.MaxCandidateBytes)
 	if err != nil {
@@ -465,6 +526,25 @@ func testSlowOpen(t *testing.T, relayed bool) {
 		})
 	} else {
 		bid, err = local.receiveOpen(ctx, validator.ID(), route, &protocol.SignedOpen{Open: o, Signature: sig})
+	}
+	if mode != "" {
+		before := local.commonHead()
+		unblock()
+		if e := <-background; e != nil || exports.Load() != 1 || local.commonHead() != auth.Head {
+			t.Fatal("background", e, exports.Load())
+		}
+		if mode == "timeout" {
+			if err == nil || bid.Bid.Amount != 0 || before.H != 0 {
+				t.Fatal("unexpected Bid or install", err, before.H)
+			}
+			return
+		}
+		if before != auth.Head {
+			t.Fatal("parent unavailable at bid time")
+		}
+		if e := protocol.VerifySignature(auth.SignaturePolicy, protocol.BidSigning, &bid.Bid, bid.Signature, local.signer.Key()); e != nil {
+			t.Fatal(e)
+		}
 	}
 	if err != nil || len(started) != 1 || local.commonHead() != auth.Head || bid.Bid.Amount != 10 || (wallClock{}).Now() > o.BidDeadline {
 		t.Fatalf("first=%d head=%d bid=%d err=%v", len(started), local.commonHead().H, bid.Bid.Amount, err)
