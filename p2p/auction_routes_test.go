@@ -187,6 +187,15 @@ func testWarmRoutes(t *testing.T, ctx context.Context, cores, gateways []*Host, 
 			}
 		}
 	})
+	for _, before := range []bool{true, false} {
+		name := "E4 after READY"
+		if before {
+			name = "E4 before READY"
+		}
+		t.Run(name, func(t *testing.T) {
+			testFrozenSelection(t, ctx, v, s, gs[0], routes[0], before)
+		})
+	}
 	t.Run("D3", func(t *testing.T) {
 		hot := prepare()
 		inactive := auth

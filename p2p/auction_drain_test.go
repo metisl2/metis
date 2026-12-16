@@ -8,6 +8,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/protocol"
@@ -178,4 +179,91 @@ func TestAuctionConnectionDrain(t *testing.T) {
 			})
 		}
 	})
+}
+
+// Freeze the sender at either boundary of a real recovery Selection.
+// A delayed READY cannot move the cutoff captured before the response.
+func testFrozenSelection(t *testing.T, parent context.Context, v, s *Host, g peer.AddrInfo, route protocol.SignedRoute, before bool) {
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	d := AuctionCircuit{Host: v, Gateways: []peer.AddrInfo{g}, Route: route}
+	if err := d.PrepareRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c := d.circuit
+	defer func() { _ = c.Close() }()
+	st := v.track(c)
+	freeze := func() {
+		v.lock.RLock()
+		epoch := st.confirmations
+		v.lock.RUnlock()
+		v.refreshFailed(st, epoch)
+		v.refreshFailed(st, epoch)
+	}
+	packet := maximumSelectionPacket()
+	deadline := routeTime() + 1
+	s.ServeSelections(ctx, func(_ context.Context, _ peer.ID, _ protocol.SignedRoute, p *SelectionPacket) (<-chan []byte, error) {
+		if p.Record.Recovery.RecoveryRound != 1 {
+			return nil, errors.New("not recovery")
+		}
+		if before {
+			freeze()
+		}
+		candidate := make(chan []byte, 1)
+		candidate <- []byte("winner")
+		return candidate, nil
+	})
+	var entries int
+	var recorded *protocol.CircuitWindow
+	delivery := consensus.DirectDelivery{Record: &packet.Record, Plan: packet.Plan, Deadline: deadline,
+		Receive: func(read func() ([]byte, error)) error {
+			raw, err := read()
+			if err != nil || string(raw) != "winner" {
+				return errors.New("missing candidate")
+			}
+			if !before {
+				freeze()
+			}
+			v.lock.RLock()
+			defer v.lock.RUnlock()
+			if st.drained == nil {
+				return errors.New("missing freeze")
+			}
+			var latest time.Time
+			for use := range st.uses {
+				if use.until.After(latest) {
+					latest = use.until
+				}
+			}
+			expected, _ := ctx.Deadline()
+			if before {
+				expected = time.Unix(int64(deadline+1), 0)
+			}
+			if !latest.Equal(expected) {
+				return errors.New("wrong frozen deadline")
+			}
+			return nil
+		},
+		RecordExchange: func(window *protocol.CircuitWindow, failed bool) error {
+			entries++
+			if failed {
+				return errors.New("failed delivery")
+			}
+			recorded = window
+			return nil
+		},
+	}
+	window, err := d.Reveal(ctx, delivery)
+	if err != nil || window == nil || window.ReadyNanos == 0 || recorded != window || entries != 1 {
+		t.Fatal("delivery record", entries, window, err)
+	}
+	v.lock.RLock()
+	remaining := len(st.uses)
+	v.lock.RUnlock()
+	if remaining != 0 {
+		t.Fatal("retained references", remaining)
+	}
+	if err := d.PrepareRecovery(ctx); err == nil {
+		t.Fatal("reused frozen path for new recovery")
+	}
 }

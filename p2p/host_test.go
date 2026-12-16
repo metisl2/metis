@@ -497,6 +497,13 @@ func TestDedicatedRelays(t *testing.T) {
 		if err := registerPeer(standby); err != nil {
 			t.Fatal(err)
 		}
+		var lookups atomic.Int32
+		gateways[0].Handle(lookup, func(id peer.ID, data []byte) ([]byte, error) {
+			lookups.Add(1)
+			return gateways[0].lookupRoute(id, data)
+		})
+		defer gateways[0].Handle(lookup, gateways[0].lookupRoute)
+		var failures []bool
 		deliver := consensus.DirectDelivery{Provider: source, Record: &packet.Record, Plan: packet.Plan, Deadline: routeTime() + 2,
 			Receive: func(read func() ([]byte, error)) error {
 				raw, err := read()
@@ -505,7 +512,13 @@ func TestDedicatedRelays(t *testing.T) {
 				}
 				return err
 			},
-			RecordExchange: func(*protocol.CircuitWindow, bool) error { return nil },
+			RecordExchange: func(w *protocol.CircuitWindow, failed bool) error {
+				failures = append(failures, failed)
+				if w == nil || !bytes.Equal(w.Gateway, []byte(g.ID)) || failed != (w.ReadyNanos == 0) {
+					return errors.New("missing or incorrect delivery evidence")
+				}
+				return nil
+			},
 		}
 		// Recovery may have prepared a different authorized endpoint.
 		// The provider recorded for this Bid must still take precedence.
@@ -516,11 +529,18 @@ func TestDedicatedRelays(t *testing.T) {
 		if _, err := c.Reveal(ctx, deliver); err != nil || wrongWinner.Load() != 0 {
 			t.Fatalf("did not prefer bid provider: %v", err)
 		}
+		if lookups.Load() != 1 || !slices.Equal(failures, []bool{false}) {
+			t.Fatal("selection discovery and attempts", lookups.Load(), failures)
+		}
+		failures = nil
 		// A fresh process has no provider hint and must retry the actual exchange.
 		deliver.Provider = ""
 		fresh := AuctionCircuit{Host: c.Host, Gateways: c.Gateways, Target: c.Target, Route: c.Route}
 		if _, err := fresh.Reveal(ctx, deliver); err != nil || wrongWinner.Load() != 1 {
 			t.Fatalf("recovery did not try both candidates: %v (%d rejected selections)", err, wrongWinner.Load())
+		}
+		if lookups.Load() != 2 || !slices.Equal(failures, []bool{true, false}) {
+			t.Fatal("recovery discovery and attempts", lookups.Load(), failures)
 		}
 		third := create(nil, gs)
 		defer func() { _ = third.Close() }()
