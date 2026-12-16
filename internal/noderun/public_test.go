@@ -1102,11 +1102,15 @@ func TestPublicReplacementDuringBackoff(t *testing.T) {
 }
 
 func TestPublicPreferredPathMismatchDuringBackoff(t *testing.T) {
-	t.Run("switch connection", func(t *testing.T) { preferredMismatch(t, true) })
-	t.Run("same connection", func(t *testing.T) { preferredMismatch(t, false) })
+	t.Run("switch connection", func(t *testing.T) { preferredMismatch(t, true, true) })
+	t.Run("same connection", func(t *testing.T) { preferredMismatch(t, false, true) })
 }
 
-func preferredMismatch(t *testing.T, switchPath bool) {
+func TestCorePreferredPathMismatchDuringBackoff(t *testing.T) {
+	preferredMismatch(t, true, false)
+}
+
+func preferredMismatch(t *testing.T, switchPath, public bool) {
 	t.Helper()
 	t.Chdir("../..")
 	ctx := t.Context()
@@ -1130,17 +1134,27 @@ func preferredMismatch(t *testing.T, switchPath bool) {
 		other = additionalProgressHost(t, local, source, low)
 		hosts = append(hosts, other)
 	}
+	method := p2p.HeadersByRange
+	if !public {
+		method = p2p.SignedReplayManifest
+	}
+	syncFailed := func(q *syncSchedule) bool {
+		if public {
+			return local.syncFrom(ctx, id, q).State == blockedHistory
+		}
+		return local.scheduledSync(ctx, peer.AddrInfo{ID: id}, false, q) != nil
+	}
 	var pages atomic.Int32
 	for _, h := range hosts {
-		h.Handle(p2p.HeadersByRange, func(peer.ID, []byte) ([]byte, error) {
+		h.Handle(method, func(peer.ID, []byte) ([]byte, error) {
 			pages.Add(1)
 			return nil, errors.New("range unavailable")
 		})
 	}
 	q := newSyncSchedule()
 	q.sample = func(time.Duration) time.Duration { return syncRetryMaxInterval }
-	if got := local.syncFrom(ctx, id, q); got.State != blockedHistory || pages.Load() != 1 {
-		t.Fatal("missing initial failure", got)
+	if !syncFailed(q) || pages.Load() != 1 {
+		t.Fatal("missing initial failure")
 	}
 	a := q.attempts[id]
 	if switchPath {
@@ -1165,8 +1179,8 @@ func preferredMismatch(t *testing.T, switchPath bool) {
 	claim.Head.ExecutionRoot[0] ^= 1
 	other.Update(claim)
 	awaitRemoteHead(t, local.host, id, claim.Head)
-	if got := local.syncFrom(ctx, id, q); got.State != blockedHistory || q.attempts[id].next != a.next || pages.Load() != 1 {
-		t.Fatal("preferred path change disturbed range retry", got)
+	if !syncFailed(q) || q.attempts[id].next != a.next || pages.Load() != 1 {
+		t.Fatal("preferred path change disturbed range retry")
 	}
 	select {
 	case <-refresh:

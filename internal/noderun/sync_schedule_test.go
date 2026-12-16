@@ -1158,3 +1158,44 @@ func TestUnleasedGatewayProgressDuringBackoff(t *testing.T) {
 		t.Fatal("registration restarted failed download")
 	}
 }
+
+func TestSlowProductionCheckPreservesDueRetry(t *testing.T) {
+	t.Chdir("../..")
+	ctx := t.Context()
+	local := serviceAtGenesis(t, "spec/genesis", "")
+	g := archivedServices(t, "consensus")[0]
+	info := peer.AddrInfo{ID: g.host.ID(), Addrs: g.host.Addrs()}
+	if err := local.host.Connect(ctx, info); err != nil {
+		t.Fatal(err)
+	}
+	awaitRemoteHead(t, local.host, info.ID, g.commonHead())
+	var requests atomic.Int32
+	release := make(chan time.Time, 1)
+	g.history.ServeSignedReplay(func(uint64) (storage.SignedReplay, error) {
+		if requests.Add(1) == 2 {
+			deadline := <-release
+			<-time.After(time.Until(deadline))
+		}
+		return storage.SignedReplay{}, errors.New("unavailable")
+	})
+	q := newSyncSchedule()
+	q.sample = func(time.Duration) time.Duration { return time.Second }
+	_ = local.scheduledSync(ctx, info, true, q)
+	first := q.attempts[info.ID]
+	claim := g.node.RouteAuthority()
+	claim.Head.H++
+	g.host.Update(claim)
+	awaitRemoteHead(t, local.host, info.ID, claim.Head)
+	release <- first.next
+	if first.next.IsZero() || !time.Now().Before(first.next) {
+		t.Fatal("missing active deadline")
+	}
+	_ = local.scheduledSync(ctx, info, true, q)
+	if a := q.attempts[info.ID]; requests.Load() != 2 || a.gapRetry != first.gapRetry || time.Now().Before(first.next) {
+		t.Fatalf("slow check displaced retry: %v -> %v", first.gapRetry, a.gapRetry)
+	}
+	_ = local.scheduledSync(ctx, info, true, q)
+	if requests.Load() != 3 || q.attempts[info.ID].delay != 2*first.delay {
+		t.Fatal("ordinary retry did not advance backoff once")
+	}
+}

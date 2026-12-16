@@ -223,17 +223,59 @@ type pathFailure struct {
 	deferred bool
 }
 
+// The preferred connection or its revision can change while a retry waits.
+func (a syncAttempt) originalSample() p2p.ProgressPath {
+	for _, path := range a.paths {
+		if path.sample.Connection == a.target.connection {
+			return path.sample
+		}
+	}
+	return p2p.ProgressPath{}
+}
+
+// A history result only covers its original sample. Compare other
+// commitments at the installed height locally, even on a cache hit. A
+// mismatch warrants confirmation on that connection, not a peer-wide pull.
+func (s *service) confirmMismatches(id peer.ID, paths []p2p.ProgressPath, checked p2p.ProgressPath, installed protocol.Head, previous []p2p.ProgressPath) []p2p.ProgressPath {
+	var mismatches []p2p.ProgressPath
+	for _, path := range paths {
+		if path != checked && path.Head.H == installed.H && path.Head != installed {
+			if !slices.Contains(previous, path) {
+				s.host.RequestRefresh(id, path)
+			}
+			mismatches = append(mismatches, path)
+		}
+	}
+	return mismatches
+}
+
+func (s *service) cachedHistory(id peer.ID, q *syncSchedule, target syncTarget, paths []p2p.ProgressPath, production bool) (bool, error) {
+	due, done := q.due(id, target)
+	if due {
+		return false, nil
+	}
+	prior := q.attempts[id]
+	known, _ := checkedPaths(paths, prior.paths, target.local, false)
+	if !known {
+		if production || done {
+			return false, nil
+		}
+		prior.mismatches = s.confirmMismatches(id, paths, prior.originalSample(), target.local, prior.mismatches)
+		q.attempts[id] = prior
+	}
+	if done {
+		return true, nil
+	}
+	return true, errRetryPending
+}
+
 func (s *service) reconcilePaths(ctx context.Context, g peer.AddrInfo, q *syncSchedule, target syncTarget, paths []p2p.ProgressPath) error {
 	prior := q.attempts[g.ID]
 	// Every admitted Gateway can block a fresh Open, including one
 	// awaiting registration. Only a lease authorizes publication.
 	production := target.publish || s.role == ValidatorRole
-	known, _ := checkedPaths(paths, prior.paths, target.local, false)
-	if due, done := q.due(g.ID, target); !due && (known || (!production && !done)) {
-		if done {
-			return nil
-		}
-		return errRetryPending
+	if cached, err := s.cachedHistory(g.ID, q, target, paths, production); cached {
+		return err
 	}
 	backoff := production && prior.sameGap(target) && time.Now().Before(prior.next)
 	// Keep the first failed gap. A later path can install its missing
@@ -249,7 +291,8 @@ func (s *service) reconcilePaths(ctx context.Context, g peer.AddrInfo, q *syncSc
 		}
 		result := s.syncTarget(ctx, g, head, nil)
 		if result != nil && failure == nil {
-			failure = &pathFailure{parent: s.commonHead()}
+			parent := s.commonHead()
+			failure = &pathFailure{parent: parent, deferred: backoff && prior.target.local == parent}
 		}
 		return result
 	}
@@ -400,8 +443,8 @@ func (s *service) recordPaths(id peer.ID, q *syncSchedule, target syncTarget, ch
 		}
 		target.local = installed
 	}
-	// A slow secondary check can finish after the ordinary deadline. Do
-	// not advance that deadline until the deferred request actually runs.
+	// A production check that started during backoff can finish after
+	// the deadline. Only an ordinary attempt may advance that deadline.
 	a := q.attempts[id]
 	if failure != nil && failure.deferred {
 		a.target = target

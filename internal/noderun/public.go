@@ -268,16 +268,7 @@ func (s *service) syncFrom(ctx context.Context, id peer.ID, q *syncSchedule) (ou
 	s.mu.Unlock()
 	if wait := s.historyWait(id, target, q); wait.State != "" {
 		if a := q.attempts[id]; !a.noHeaders {
-			// The current preference can change during backoff. Only the
-			// exact sample used for the last page had its own error check.
-			var checked p2p.ProgressPath
-			for _, path := range a.paths {
-				if path.sample.Connection == a.target.connection {
-					checked = path.sample
-					break
-				}
-			}
-			a.mismatches = s.publicMismatches(id, checked, target.local, a.mismatches)
+			a.mismatches = s.confirmMismatches(id, paths, a.originalSample(), target.local, a.mismatches)
 			q.attempts[id] = a
 		}
 		return wait
@@ -292,22 +283,6 @@ func (s *service) syncFrom(ctx context.Context, id peer.ID, q *syncSchedule) (ou
 		return syncProgress{waitingSource, id, err.Error()}
 	}
 	return s.recordPage(ctx, id, q, target, sample, paths, advanced, err)
-}
-
-// A range result only covers its original sample. Compare other
-// commitments at the installed height locally, even on a cache hit. A
-// mismatch warrants confirmation on that connection, not a peer-wide pull.
-func (s *service) publicMismatches(id peer.ID, checked p2p.ProgressPath, installed protocol.Head, previous []p2p.ProgressPath) []p2p.ProgressPath {
-	var mismatches []p2p.ProgressPath
-	for _, path := range s.host.ProgressPaths(id) {
-		if path != checked && path.Head.H == installed.H && path.Head != installed {
-			if !slices.Contains(previous, path) {
-				s.host.RequestRefresh(id, path)
-			}
-			mismatches = append(mismatches, path)
-		}
-	}
-	return mismatches
 }
 
 func (s *service) recordPage(ctx context.Context, id peer.ID, q *syncSchedule, target syncTarget, sample p2p.ProgressPath, paths []p2p.ProgressPath, advanced bool, err error) syncProgress {
@@ -336,7 +311,7 @@ func (s *service) recordPage(ctx context.Context, id peer.ID, q *syncSchedule, t
 	if advanced && err != nil {
 		target.local = installed
 	}
-	mismatches := s.publicMismatches(id, sample, installed, q.attempts[id].mismatches)
+	mismatches := s.confirmMismatches(id, s.host.ProgressPaths(id), sample, installed, q.attempts[id].mismatches)
 	q.record(id, target, err != nil || waiting)
 	a := q.attempts[id]
 	a.mismatches = mismatches
