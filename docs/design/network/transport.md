@@ -352,6 +352,21 @@ On the second consecutive failure stop selecting the connection for new work. Cl
 
 HeadUpdate carries only the 152-byte Head in one uncompressed Request frame. End the stream after that frame without Response, ACK or Terminal. Notify **every** Ready connection after local installation. Send the first change immediately, then coalesce to the latest installed snapshot with at least 100 ms between send starts on each connection. Bound each write attempt to 500 ms. Drops require no durable queue. A slow writer must not delay installation, SignedHeader or another connection. Do not send idle heartbeats. These timings are local engineering defaults, outside the signed Profile and Auction clocks.
 
+Publish an immutable snapshot only when the installed Head changes.
+Assign a local send generation and lazily encode the snapshot once for
+all recipients. Route-only changes can still close unauthorized paths.
+Signal a broadcaster under the Host lock. It walks an immutable list of
+Ready connections outside that lock. Admission, draining and disconnection
+publish updated membership. Each connection rechecks eligibility and
+loads the latest snapshot before sending.
+
+Both peers remember the generation sampled for their initial Status.
+Add a new Ready connection to the recipient list and compare generations
+under the same lock. If installation overtook the handshake, signal an
+immediate update. Deduplicate by local send generation even when the
+global broadcast also wakes the writer. This value never goes on the
+wire and does not indicate receipt. Status still encodes its own 248 bytes.
+
 For a known exact protocol, the initiator may send negotiation and the first frame together on the selected connection. Validate negotiation before consuming a reply. Explicitly negotiate unknown protocols and Selection. Start Selection delivery evidence only after connection admission, protocol selection and approved Circuit checks succeed. Prepare the preferred available bidding or recovery Circuit through connection admission. Retain the Gateway and the exact connection to the authenticated PeerID. Use that connection for the first exchange while the route remains eligible. Recheck admission on the actual stream. If a peer has several Circuits, open the stream on the selected connection directly. Keep other live paths intact when a matching connection is available. If a replacement is needed, verify its actual Gateway and complete connection admission on the new connection.
 
 A prepared connection grants no role permission. Before Open, check the authenticated candidate against the installed operator key and route lifetime. Recovery preparation and Selection each fetch fresh signed routes. Within a Gateway, prefer the winning Bid provider for Selection, then use the authorized alternatives. An unavailable path does not change the signed cutoff or the requirement to journal failed delivery attempts.

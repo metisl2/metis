@@ -89,11 +89,35 @@ func TestSlowProgressPeer(t *testing.T) {
 	slow := stalledUpdate{c, make(chan struct{}, 1), make(chan struct{}, 1)}
 	st := a.track(c)
 	done := make(chan struct{})
-	go func() { defer close(done); a.sendUpdate(st.ctx, slow) }()
+	snapshot := a.snapshot
+	go func() { defer close(done); a.sendUpdate(st.ctx, slow, snapshot) }()
 	<-slow.entered
 	head := protocol.Head{H: 42}
 	a.Update(consensus.RouteAuthority{Head: head})
 	waitProgress(t, b, a, head, time.Second)
+	// Range transport must also remain independent of the blocked writer.
+	page := HeaderPage{First: head.H, Head: head, Headers: []protocol.SignedHeader{{Header: protocol.ResultHeader{Height: head.H}}}}
+	server := HeaderExchange{Range: func(q HeaderRangeRequest) ([]byte, error) {
+		if q.Start != head.H || q.Limit != 1 {
+			return nil, ErrMissingHistory
+		}
+		return protocol.MarshalSSZ(&page)
+	}}
+	a.Handle(HeadersByRange, server.ServeRange)
+	query, err := protocol.MarshalSSZ(&HeaderRangeRequest{Start: head.H, Limit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := b.Call(t.Context(), a.ID(), HeadersByRange, query)
+	var received HeaderPage
+	if err != nil || Decode(raw, &received) != nil || len(received.Headers) != 1 || received.Headers[0].Header.Height != head.H {
+		t.Fatal("header unavailable", err)
+	}
+	select {
+	case <-done:
+		t.Fatal("header waited for blocked notification")
+	default:
+	}
 	<-done
 	select {
 	case <-slow.expired:

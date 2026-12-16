@@ -24,6 +24,7 @@
     }
   },
   "localScheduling": {
+    "headBroadcast": "one immutable installed snapshot, lazy shared encoding, latest generation per Ready connection including changes since initial Status sampling",
     "statusSilenceMillis": { "dialer": 12000, "listener": 15000 },
     "anomalyTarget": ["reportingPeerID", "reportingConnID", "completeHeadRevision"],
     "statusFailures": "first failure excludes stale progress, accepted Status either way resets failures, second failure drains only already bound Auction operations to their original deadlines",

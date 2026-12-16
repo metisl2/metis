@@ -39,6 +39,7 @@ var errIdentity = errors.New("network identity mismatch")
 // Host.lock protects the installed snapshot, admission and remote observations.
 // A relay circuit has its own state even when another path reaches the same peer.
 type connectionState struct {
+	sentGeneration             uint64
 	failures                   int
 	confirmations              uint64
 	drained                    chan struct{}
@@ -65,14 +66,14 @@ func signal(ch chan struct{}) {
 
 func (h *Host) Progress() <-chan struct{} { return h.progress }
 
-func (h *Host) localStatus() Status {
-	h.lock.RLock()
-	defer h.lock.RUnlock()
-	return Status{h.instance, h.consensusGenesis, h.executionGenesis, h.authority.Head}
-}
+func (h *Host) localStatus() Status { return h.sampleStatus(nil) }
 
 func (h *Host) startProgress() {
 	h.progress = make(chan struct{}, 1)
+	h.snapshot = h.newSnapshot(h.authority.Head, 1)
+	h.broadcast = make(chan struct{}, 1)
+	h.stopBroadcast = make(chan struct{})
+	h.servicing.Go(h.broadcastHeads)
 	h.connections = make(map[string]*connectionState)
 	h.handleStream(context.Background(), status, nil, h.acceptStatus)
 	h.handleStream(context.Background(), headUpdate, nil, h.receiveUpdate)
@@ -82,6 +83,7 @@ func (h *Host) startProgress() {
 			h.lock.Lock()
 			if st := h.connections[c.ID()]; st != nil {
 				delete(h.connections, c.ID())
+				h.removeRecipient(st)
 				st.cancel()
 				// A rejected dial has no cached progress to invalidate. Waking
 				// discovery here would immediately redial an incompatible seed.
@@ -298,6 +300,7 @@ func (h *Host) refreshFailed(st *connectionState, confirmed uint64) bool {
 	st.failures++
 	if st.failures == 2 {
 		st.drained = make(chan struct{}, 1)
+		h.removeRecipient(st)
 		if len(st.uses) == 0 {
 			signal(st.drained)
 		}
@@ -375,6 +378,10 @@ func (h *Host) observe(st *connectionState, head protocol.Head, kind observation
 		st.generation++
 		if !st.admitted {
 			st.admitted = true
+			h.recipients = append(slices.Clip(h.recipients), st)
+			if h.snapshot != nil && st.sentGeneration < h.snapshot.generation {
+				signal(st.send)
+			}
 			close(st.ready)
 		}
 		if changed {
@@ -424,7 +431,7 @@ func (h *Host) acceptStatus(_ context.Context, s network.Stream) (err error) {
 	if err != nil {
 		return err
 	}
-	local := h.localStatus()
+	local := h.sampleStatus(st)
 	body, err := protocol.MarshalSSZ(&local)
 	if err != nil {
 		return err
@@ -470,7 +477,7 @@ func (h *Host) exchangeStatus(ctx context.Context, c network.Conn, st *connectio
 	s = h.observeStream(s, false)
 	stop := context.AfterFunc(ctx, func() { _ = s.Reset() })
 	defer stop()
-	local := h.localStatus()
+	local := h.sampleStatus(st)
 	body, err := protocol.MarshalSSZ(&local)
 	if err != nil {
 		return err
@@ -528,15 +535,24 @@ func (h *Host) sendUpdates(c network.Conn, st *connectionState) {
 			default:
 			}
 		}
-		if !h.acceptingStream(c, headUpdate) {
+		h.lock.Lock()
+		snapshot := h.snapshot
+		if h.connections[c.ID()] != st || st.drained != nil || st.ctx.Err() != nil || c.IsClosed() {
+			h.lock.Unlock()
 			return
 		}
+		if st.sentGeneration >= snapshot.generation {
+			h.lock.Unlock()
+			continue
+		}
+		st.sentGeneration = snapshot.generation
+		h.lock.Unlock()
 		next = time.Now().Add(headUpdateMinInterval)
-		h.sendUpdate(st.ctx, c)
+		h.sendUpdate(st.ctx, c, snapshot)
 	}
 }
 
-func (h *Host) sendUpdate(parent context.Context, c network.Conn) {
+func (h *Host) sendUpdate(parent context.Context, c network.Conn, snapshot *headSnapshot) {
 	ctx, cancel := context.WithTimeout(parent, headUpdateSendTimeout)
 	defer cancel()
 	ctx, finish := h.request(ctx, headUpdate, "outbound")
@@ -548,9 +564,8 @@ func (h *Host) sendUpdate(parent context.Context, c network.Conn) {
 	defer func() { _ = raw.Close() }()
 	s, err := h.negotiate(ctx, raw, headUpdate)
 	if err == nil {
-		head := h.localStatus().Head
 		var data []byte
-		data, err = protocol.MarshalSSZ(&head)
+		data, err = snapshot.encode()
 		if err == nil {
 			err = writeFrame(h.observeStream(s, false), requestFrame, data, headBytes, false)
 		}

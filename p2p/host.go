@@ -110,6 +110,9 @@ func (g coreGate) InterceptUpgraded(c network.Conn) (bool, control.DisconnectRea
 
 // Host's relay ACL is derived only from the local node's independently installed head.
 type Host struct {
+	snapshot                           *headSnapshot
+	recipients                         []*connectionState
+	broadcast, stopBroadcast           chan struct{}
 	updates                            *updateWindow
 	dialing                            map[peer.ID]chan struct{}
 	metrics                            atomic.Pointer[telemetry.Node]
@@ -235,6 +238,9 @@ func publicAddresses(local, announced []ma.Multiaddr) []ma.Multiaddr {
 
 func (h *Host) Close() error {
 	h.lock.Lock()
+	if !h.closing && h.stopBroadcast != nil {
+		close(h.stopBroadcast)
+	}
 	h.closing = true
 	for _, call := range h.replayDownloads {
 		call.cancel()
@@ -265,9 +271,8 @@ func (h *Host) Update(a consensus.RouteAuthority) {
 	changed := h.authority.Head != a.Head
 	h.authority = a
 	if changed {
-		for _, state := range h.connections {
-			signal(state.send)
-		}
+		h.snapshot = h.newSnapshot(a.Head, h.snapshot.generation+1)
+		signal(h.broadcast)
 		signal(h.progress)
 	}
 	stale := h.pruneRoutes("", routeTime())

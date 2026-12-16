@@ -42,11 +42,11 @@ type Node struct {
 	remote       atomic.Pointer[RemoteHead]
 	availability atomic.Pointer[AuctionAvailability]
 
-	Installed, Publications, Failures                                           *prometheus.CounterVec
-	Signed, Delivery, Deadlines, Recovery                                       *prometheus.CounterVec
-	StatusTriggers, RoutePreparations, Reservations, Fallbacks, Payload, Gossip *prometheus.CounterVec
-	BidSpent, WinningBids                                                       *prometheus.CounterVec
-	Calls, Admissions, Attempts, Dropped                                        *prometheus.CounterVec
+	Installed, Publications, Failures                                                          *prometheus.CounterVec
+	Signed, Delivery, Deadlines, Recovery                                                      *prometheus.CounterVec
+	StatusTriggers, HeadEncodings, RoutePreparations, Reservations, Fallbacks, Payload, Gossip *prometheus.CounterVec
+	BidSpent, WinningBids                                                                      *prometheus.CounterVec
+	Calls, Admissions, Attempts, Dropped                                                       *prometheus.CounterVec
 
 	LastAdvance, RecoveryRound, Usable, InFlight, BidWork *prometheus.GaugeVec
 	SyncStage, AuctionStage, P2P, Maintenance, HTTP       *prometheus.HistogramVec
@@ -217,6 +217,7 @@ func (n *Node) register(role string) {
 	n.Deadlines = counter("auction_deadline_misses_total", "Late arrivals or signing operations.", "window")
 	n.Recovery = counter("recovery_events_total", "Observed recovery transitions.", "event")
 	n.StatusTriggers = counter("p2p_status_triggers_total", "Outbound Status starts by trigger and merged anomaly requests.", "trigger")
+	n.HeadEncodings = counter("p2p_head_encodings_total", "Installed snapshots encoded for one-way HeadUpdate delivery.")
 	n.RoutePreparations = counter("auction_route_preparations_total", "Targets prepared for Open by route cache state and number of eligible gateways.", "cache", "gateways")
 	n.Reservations = counter("relay_reservations_total", "Actual relay reservation requests.", "action", "result")
 	n.Fallbacks = counter("relay_fallbacks_total", "Successful operations through a fallback gateway.", "operation")
