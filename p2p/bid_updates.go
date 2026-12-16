@@ -96,8 +96,8 @@ func (h *Host) SendBidUpdate(ctx context.Context, gateways []peer.AddrInfo, vali
 	if err != nil {
 		return err
 	}
-	send := func() error {
-		result, err := h.Call(ctx, validator, BidUpdate, raw)
+	send := func(c network.Conn) error {
+		result, err := h.exchange(ctx, streamTarget{circuit: c}, BidUpdate, raw, nil)
 		if err != nil {
 			return err
 		}
@@ -111,8 +111,8 @@ func (h *Host) SendBidUpdate(ctx context.Context, gateways []peer.AddrInfo, vali
 		}
 		return errors.New("unknown BidUpdate response")
 	}
-	if h.Network().Connectedness(validator) != network.NotConnected {
-		err = send()
+	if c := h.validatorCircuit(ctx, validator); c != nil {
+		err = send(c)
 		if err == nil || errors.Is(err, rolesigner.ErrProposalLimit) {
 			return err
 		}
@@ -126,12 +126,13 @@ func (h *Host) SendBidUpdate(ctx context.Context, gateways []peer.AddrInfo, vali
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		var c network.Conn
 		routes, err := h.lookupCandidates(ctx, g, protocol.ValidatorRoute())
 		if err == nil {
-			_, err = h.connectCandidates(ctx, g, routes, validator)
+			c, err = h.connectCandidates(ctx, g, routes, validator)
 		}
 		if err == nil {
-			err = send()
+			err = send(c)
 		}
 		if err == nil || errors.Is(err, rolesigner.ErrProposalLimit) {
 			return err

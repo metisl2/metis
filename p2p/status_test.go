@@ -463,7 +463,14 @@ func TestKnownProtocolNegotiation(t *testing.T) {
 	defer cancel()
 	a, b := newTransportPeer(t), newTransportPeer(t)
 	for _, m := range []method{Chunk, Open, deliveryStream} {
-		b.Handle(m, func(peer.ID, []byte) ([]byte, error) { return nil, nil })
+		// Exercise multistream independently of the core-only Circuit gate.
+		b.SetStreamHandler(b.IDFor(m), func(s network.Stream) {
+			defer func() { _ = s.Close() }()
+			body, err := readFrame(bufio.NewReader(s), requestFrame, m.requestLimit, false)
+			if err == nil {
+				_ = writeFrame(s, responseFrame, body, m.responseLimit, false)
+			}
+		})
 	}
 	if err := a.Connect(ctx, peer.AddrInfo{ID: b.ID(), Addrs: b.Addrs()}); err != nil {
 		t.Fatal(err)
@@ -485,32 +492,31 @@ func TestKnownProtocolNegotiation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if m == deliveryStream {
-				if len(trace.first) == 0 {
-					t.Fatal("Selection returned before negotiation")
-				}
-				return
-			}
-			if len(trace.first) != 0 {
-				t.Fatal("waited for negotiation before request")
+			explicit := m == deliveryStream
+			if (len(trace.first) != 0) != explicit {
+				t.Fatalf("negotiation before first write, want %t", explicit)
 			}
 			body := a.identity()
-			var frame bytes.Buffer
-			if err := writeFrame(&frame, requestFrame, body, m.requestLimit, false); err != nil {
+			if err := writeFrame(stream, requestFrame, body, m.requestLimit, false); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := stream.Write(frame.Bytes()); err != nil {
-				t.Fatal(err)
+			if !explicit {
+				// writeFrame sends the header and payload separately.
+				var frame bytes.Buffer
+				if err := writeFrame(&frame, requestFrame, body, m.requestLimit, false); err != nil {
+					t.Fatal(err)
+				}
+				header := frame.Bytes()[:frame.Len()-len(body)]
+				if !bytes.Contains(trace.first, []byte(id)) || !bytes.HasSuffix(trace.first, header) {
+					t.Fatal("negotiation did not include request header")
+				}
 			}
-			if !bytes.Contains(trace.first, []byte(id)) || !bytes.HasSuffix(trace.first, frame.Bytes()) {
-				t.Fatal("first write did not combine negotiation and request")
+			r := bufio.NewReader(stream)
+			reply, err := readFrame(r, responseFrame, statusBytes, false)
+			if err != nil || !bytes.Equal(reply, body) {
+				t.Fatalf("response: %x %v", reply, err)
 			}
 			if m == status {
-				r := bufio.NewReader(stream)
-				reply, err := readFrame(r, responseFrame, statusBytes, false)
-				if err != nil || !bytes.Equal(reply, body) {
-					t.Fatalf("Status response: %x %v", reply, err)
-				}
 				if _, err := readFrame(r, terminalFrame, 0, false); err != nil {
 					t.Fatal(err)
 				}

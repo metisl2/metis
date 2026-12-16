@@ -46,8 +46,8 @@ func (h *Host) FetchL1Witness(ctx context.Context, gateways []peer.AddrInfo, val
 	last := errors.New("no available L1 witness circuit")
 	// The Open already arrived over an authenticated circuit. Reuse it before
 	// resolving another relay so the active Bid stream is not disturbed.
-	if h.Network().Connectedness(validator) != network.NotConnected {
-		raw, err := h.Call(ctx, validator, l1Witness, req)
+	if c := h.validatorCircuit(ctx, validator); c != nil {
+		raw, err := h.exchange(ctx, streamTarget{circuit: c}, l1Witness, req, nil)
 		if err == nil {
 			return raw, nil
 		}
@@ -66,13 +66,13 @@ func (h *Host) FetchL1Witness(ctx context.Context, gateways []peer.AddrInfo, val
 			continue
 		}
 		routes, err := h.lookupCandidates(ctx, g, protocol.ValidatorRoute())
-		var p peer.ID
+		var c network.Conn
 		if err == nil {
-			p, err = h.connectCandidates(ctx, g, routes, validator)
+			c, err = h.connectCandidates(ctx, g, routes, validator)
 		}
 		if err == nil {
 			var raw []byte
-			raw, err = h.Call(ctx, p, l1Witness, req)
+			raw, err = h.exchange(ctx, streamTarget{circuit: c}, l1Witness, req, nil)
 			if err == nil {
 				return raw, nil
 			}

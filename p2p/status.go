@@ -115,14 +115,27 @@ func (h *Host) negotiate(ctx context.Context, s network.Stream, m method) (netwo
 	return s, nil
 }
 
-func (h *Host) openStream(ctx context.Context, to peer.ID, m method) (network.Stream, error) {
+// Public services select by peer. A selected Circuit must never be
+// replaced by the swarm's preferred connection to the same peer.
+type streamTarget struct {
+	peer    peer.ID
+	circuit network.Conn
+}
+
+func (h *Host) openStream(ctx context.Context, to streamTarget, m method) (network.Stream, error) {
 	ctx = network.WithAllowLimitedConn(ctx, "approved circuit")
-	if noDial, _ := network.GetNoDial(ctx); !noDial {
-		if err := h.Connect(ctx, peer.AddrInfo{ID: to}); err != nil {
-			return nil, err
+	var s network.Stream
+	var err error
+	if to.circuit != nil {
+		s, err = to.circuit.NewStream(ctx)
+	} else {
+		if noDial, _ := network.GetNoDial(ctx); !noDial {
+			if err := h.Connect(ctx, peer.AddrInfo{ID: to.peer}); err != nil {
+				return nil, err
+			}
 		}
+		s, err = h.Network().NewStream(network.WithNoDial(ctx, "already connected"), to.peer)
 	}
-	s, err := h.Network().NewStream(network.WithNoDial(ctx, "already connected"), to)
 	if err != nil {
 		return nil, err
 	}

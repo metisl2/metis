@@ -374,9 +374,9 @@ func (h *Host) handleStream(parent context.Context, m method, allowPeer func(pee
 const requestTimeout = 8 * time.Second
 
 func (h *Host) Call(ctx context.Context, to peer.ID, m method, body []byte) ([]byte, error) {
-	return h.exchange(ctx, to, m, body, nil)
+	return h.exchange(ctx, streamTarget{peer: to}, m, body, nil)
 }
-func (h *Host) exchange(ctx context.Context, to peer.ID, m method, body []byte, receive func(*bufio.Reader, network.StreamScope) error) (reply []byte, retErr error) {
+func (h *Host) exchange(ctx context.Context, to streamTarget, m method, body []byte, receive func(*bufio.Reader, network.StreamScope) error) (reply []byte, retErr error) {
 	ctx, finish := h.request(ctx, m, "outbound")
 	defer func() {
 		res := telemetry.Result(retErr)
@@ -490,34 +490,34 @@ func (h *Host) lookupCandidates(ctx context.Context, g peer.AddrInfo, index prot
 	return list.Routes, nil
 }
 
-func (h *Host) Resolve(ctx context.Context, g peer.AddrInfo, index protocol.RouteIdentity) (peer.ID, error) {
+func (h *Host) Resolve(ctx context.Context, g peer.AddrInfo, index protocol.RouteIdentity) (network.Conn, error) {
 	routes, err := h.lookupCandidates(ctx, g, index)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	return h.connectCandidates(ctx, g, routes, "")
 }
 
-func (h *Host) connectCandidates(ctx context.Context, g peer.AddrInfo, routes []protocol.SignedRoute, required peer.ID) (peer.ID, error) {
+func (h *Host) connectCandidates(ctx context.Context, g peer.AddrInfo, routes []protocol.SignedRoute, required peer.ID) (network.Conn, error) {
 	last := errors.New("no reachable target route")
-	for attempt := range h.candidateAttempts(ctx, g, routes, required) {
+	for attempt := range h.candidateAttempts(ctx, g, routes, required, nil) {
 		if attempt.err == nil {
-			return attempt.id, nil
+			return attempt.conn, nil
 		}
 		last = attempt.err
 	}
-	return "", last
+	return nil, last
 }
 
 type candidateAttempt struct {
 	ctx   context.Context
-	id    peer.ID
+	conn  network.Conn
 	route protocol.RolePeerRecord
 	err   error
 }
 
 // Keep the per-candidate budget alive through the caller's exchange.
-func (h *Host) candidateAttempts(ctx context.Context, g peer.AddrInfo, routes []protocol.SignedRoute, required peer.ID) iter.Seq[candidateAttempt] {
+func (h *Host) candidateAttempts(ctx context.Context, g peer.AddrInfo, routes []protocol.SignedRoute, required peer.ID, preferred network.Conn) iter.Seq[candidateAttempt] {
 	return func(yield func(candidateAttempt) bool) {
 		for i, r := range routes {
 			p := peer.ID(r.Record.Peer)
@@ -541,8 +541,8 @@ func (h *Host) candidateAttempts(ctx context.Context, g peer.AddrInfo, routes []
 			if deadline, ok := ctx.Deadline(); ok && required == "" && i+1 < len(routes) {
 				attempt, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(routes)-i))
 			}
-			id, err := h.dialCircuit(attempt, g, p)
-			more := yield(candidateAttempt{attempt, id, r.Record, err})
+			conn, err := h.dialCircuit(attempt, g, p, preferred)
+			more := yield(candidateAttempt{attempt, conn, r.Record, err})
 			cancel()
 			if !more {
 				return
@@ -551,11 +551,11 @@ func (h *Host) candidateAttempts(ctx context.Context, g peer.AddrInfo, routes []
 	}
 }
 
-func (h *Host) dialCircuit(ctx context.Context, g peer.AddrInfo, p peer.ID) (peer.ID, error) {
+func (h *Host) dialCircuit(ctx context.Context, g peer.AddrInfo, p peer.ID, preferred network.Conn) (network.Conn, error) {
 	ctx = network.WithAllowLimitedConn(ctx, "role route")
 	addrs, err := peer.AddrInfoToP2pAddrs(&g)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	info := peer.AddrInfo{ID: p}
 	for _, a := range addrs {
@@ -566,24 +566,31 @@ func (h *Host) dialCircuit(ctx context.Context, g peer.AddrInfo, p peer.ID) (pee
 	matches := func(c network.Conn) bool {
 		return slices.ContainsFunc(info.Addrs, func(addr ma.Multiaddr) bool { return addr.Equal(c.RemoteMultiaddr()) })
 	}
-	for _, c := range h.Network().ConnsToPeer(p) {
-		if matches(c) {
-			return p, h.ensureStatus(ctx, c)
+	if preferred != nil && preferred.RemotePeer() == p && !preferred.IsClosed() && matches(preferred) {
+		return preferred, h.ensureStatus(ctx, preferred)
+	}
+	conns := h.Network().ConnsToPeer(p)
+	for _, c := range conns {
+		if !c.IsClosed() && matches(c) {
+			return c, h.ensureStatus(ctx, c)
 		}
+	}
+	// Only replace other paths if Connect must actually dial this Gateway.
+	for _, c := range conns {
 		if err := c.Close(); err != nil {
-			return "", err
+			return nil, err
 		}
 	}
 	h.Peerstore().ClearAddrs(p)
 	if err := h.Connect(ctx, info); err != nil {
-		return p, err
+		return nil, err
 	}
 	for _, c := range h.Network().ConnsToPeer(p) {
 		if matches(c) {
-			return p, h.ensureStatus(ctx, c)
+			return c, h.ensureStatus(ctx, c)
 		}
 	}
-	return p, network.ErrNoConn
+	return nil, network.ErrNoConn
 }
 func (h *Host) registerRoute(p peer.ID, data []byte) ([]byte, error) {
 	var r protocol.SignedRoute

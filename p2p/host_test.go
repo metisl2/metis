@@ -219,6 +219,7 @@ func TestDedicatedRelays(t *testing.T) {
 	if tcp.RemotePeer() != gs[1].ID || !tcp.RemoteMultiaddr().Equal(gs[1].Addrs[1]) || connState.Security != noise.ID || connState.StreamMultiplexer != yamux.ID {
 		t.Fatalf("unexpected TCP fallback endpoint or negotiation: %s %s %+v", tcp.RemotePeer(), tcp.RemoteMultiaddr(), connState)
 	}
+	t.Run("auction paths", func(t *testing.T) { testAuctionPaths(t, ctx, cores, gateways, gs, routes, auth) })
 	t.Run("slow connected primary", func(t *testing.T) {
 		var calls atomic.Int32
 		release := make(chan struct{})
@@ -345,8 +346,8 @@ func TestDedicatedRelays(t *testing.T) {
 			list[0], list[1] = list[1], list[0]
 		}
 		p, err := cores[0].connectCandidates(ctx, g, list, "")
-		if err != nil || p != cores[1].ID() {
-			t.Fatalf("reachable candidate %s: %v", p, err)
+		if err != nil || p.RemotePeer() != cores[1].ID() {
+			t.Fatalf("reachable candidate %v: %v", p, err)
 		}
 		// Both candidates now have a Circuit. The preferred one has no bid.
 		if _, err := client.Reserve(ctx, standby.Host, g); err != nil {
@@ -375,10 +376,16 @@ func TestDedicatedRelays(t *testing.T) {
 		o := packet.Record.Open
 		o.Parent, o.Instance = auth.Head, auth.Instance
 		o.BidDeadline = routeTime() + 2
-		err = c.Bid(ctx, o, nil, func(provider string, read consensus.BidRead) error {
-			_, err := read(routeTime)
-			return err
-		})
+		readBid := func(_ string, read consensus.BidRead) error { _, err := read(routeTime); return err }
+		// The first candidate recovered after preparation. The second
+		// candidate still owns the verified Circuit and should go first.
+		warm := c
+		warm.gateway, warm.circuit = g.ID, p
+		if err := warm.Bid(ctx, o, nil, readBid); err != nil || unavailable.Load() != 0 || warm.circuit.ID() != p.ID() {
+			t.Fatalf("prepared endpoint lost priority: %v, attempts %d", err, unavailable.Load())
+		}
+		// An unprepared caller must still retry a refused application request.
+		err = c.Bid(ctx, o, nil, readBid)
 		if err != nil || unavailable.Load() != 1 {
 			t.Fatalf("connected candidate prevented bid: %v, attempts %d", err, unavailable.Load())
 		}
@@ -410,6 +417,12 @@ func TestDedicatedRelays(t *testing.T) {
 				return err
 			},
 			RecordExchange: func(*protocol.CircuitWindow, bool) error { return nil },
+		}
+		// Recovery may have prepared a different authorized endpoint.
+		// The provider recorded for this Bid must still take precedence.
+		c.circuit, err = cores[0].dialCircuit(ctx, g, standby.ID(), nil)
+		if err != nil {
+			t.Fatal(err)
 		}
 		if _, err := c.Reveal(ctx, deliver); err != nil || wrongWinner.Load() != 0 {
 			t.Fatalf("did not prefer bid provider: %v", err)
@@ -462,7 +475,7 @@ func TestDedicatedRelays(t *testing.T) {
 		if err != nil || !bytes.Equal(raw, delivery) {
 			t.Fatalf("delivery: %v", err)
 		}
-		for _, c := range cores[0].Network().ConnsToPeer(p) {
+		for _, c := range cores[0].Network().ConnsToPeer(p.RemotePeer()) {
 			if !cores[0].gate.circuit(c.RemoteMultiaddr()) {
 				t.Fatal("direct core connection")
 			}
@@ -540,7 +553,7 @@ func TestDedicatedRelays(t *testing.T) {
 	if !gateways[1].AllowReserve(cores[1].ID(), nil) || !gateways[1].AllowConnect(cores[0].ID(), nil, cores[1].ID()) {
 		t.Fatal("registered sequencer lost relay access")
 	}
-	if id, err := cores[0].Resolve(ctx, gs[1], protocol.SequencerRoute(0)); err != nil || id != cores[1].ID() {
+	if id, err := cores[0].Resolve(ctx, gs[1], protocol.SequencerRoute(0)); err != nil || id.RemotePeer() != cores[1].ID() {
 		t.Fatal("registered route", id, err)
 	}
 	member := native.Members[0]
