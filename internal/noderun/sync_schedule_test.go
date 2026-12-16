@@ -841,7 +841,7 @@ func TestRangeHeaderObservationTriggersSourceFailover(t *testing.T) {
 	ctx := t.Context()
 	local := serviceAtGenesis(t, "spec/genesis", HistoryFull)
 	waitForPathHistory(t, local)
-	local.wake = make(chan struct{}, 1)
+	local.headerWake = make(chan struct{}, 1)
 	nodes := archivedServices(t, "consensus", "consensus")
 	a, b := nodes[0], nodes[1]
 	b.host.Update(local.node.RouteAuthority())
@@ -862,7 +862,7 @@ func TestRangeHeaderObservationTriggersSourceFailover(t *testing.T) {
 		t.Fatal("expected missing replay", r)
 	}
 	select {
-	case <-local.wake:
+	case <-local.headerWake:
 	default:
 		t.Fatal("authenticated range header did not wake other sources")
 	}
@@ -873,7 +873,7 @@ func TestRangeHeaderObservationTriggersSourceFailover(t *testing.T) {
 	if err = local.headerExchange().ObserveNext(signed); err != nil {
 		t.Fatal(err)
 	}
-	if len(local.wake) != 0 || !local.evidence.HeaderReceived.IsZero() {
+	if len(local.headerWake) != 0 || !local.evidence.HeaderReceived.IsZero() {
 		t.Fatal("duplicate wake or live receipt from range")
 	}
 	if err = a.host.Close(); err != nil {
@@ -914,10 +914,10 @@ func TestRestartRestoresObservedSyncTarget(t *testing.T) {
 	if r := local.syncSources(ctx, []peer.ID{id}, q); r.State != waitingHeader || q.attempts[id].target.observed != 1 || q.retry() == nil {
 		t.Fatal("lost pending H1 after restart", r)
 	}
-	local.wake = make(chan struct{}, 1)
+	local.headerWake = make(chan struct{}, 1)
 	received := time.Now()
 	local.acceptGossipHeader(signed, received)
-	if len(local.wake) != 0 || !local.evidence.HeaderReceived.Equal(received) {
+	if len(local.headerWake) != 0 || !local.evidence.HeaderReceived.Equal(received) {
 		t.Fatal("live duplicate lost its independent PBTS receipt or woke the scheduler twice")
 	}
 }

@@ -963,3 +963,56 @@ func TestDelayedNoticeGossipAfterResult(t *testing.T) {
 		}
 	}
 }
+
+func TestRangeCatchUpDoesNotTriggerInventoryFanout(t *testing.T) {
+	t.Chdir("../..")
+	ctx := t.Context()
+	local := serviceAtGenesis(t, "spec/genesis", HistoryFull)
+	waitForPathHistory(t, local)
+	local.headerWake = make(chan struct{}, 1)
+	remote := archivedServices(t, "consensus")[0]
+	remote.host.Handle(p2p.HeadersByRange, remote.headerExchange().ServeRange)
+	var tx, auctions atomic.Int32
+	remote.host.Handle(p2p.TransactionInventory, func(peer.ID, []byte) ([]byte, error) {
+		tx.Add(1)
+		return protocol.MarshalSSZ(&p2p.TxInventoryPage{})
+	})
+	remote.host.Handle(p2p.AuctionInventory, func(peer.ID, []byte) ([]byte, error) {
+		auctions.Add(1)
+		return protocol.MarshalSSZ(&p2p.ActiveAuctionInventory{})
+	})
+	id := remote.host.ID()
+	if err := local.host.Connect(ctx, peer.AddrInfo{ID: id, Addrs: remote.host.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	ids := []peer.ID{id}
+	q := newSyncSchedule()
+	if r := local.syncSources(ctx, ids, q); r.State != syncingHistory || local.commonHead() != remote.commonHead() || len(local.headerWake) != 1 {
+		t.Fatal("missing range wake", r)
+	}
+	tick := make(chan time.Time, 1)
+	check := func(want int32) {
+		t.Helper()
+		event, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		if local.waitDiscovery(event, tick, nil, nil) {
+			local.refreshInventories(ctx, ids, map[peer.ID]common.Hash{}, auctionSubscriber{node: local})
+		}
+		if event.Err() != nil || tx.Load() != want || auctions.Load() != want {
+			t.Fatalf("tx=%d auctions=%d want=%d event=%v", tx.Load(), auctions.Load(), want, event.Err())
+		}
+	}
+	check(0)
+	tick <- time.Now()
+	check(1)
+	local.inventoryWake = make(chan struct{}, 1)
+	raw, err := protocol.MarshalSSZ(&p2p.AuctionRef{Height: local.commonHead().H + 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	subscriber := auctionSubscriber{node: local}
+	if subscriber.validate(ctx, id, &pubsub.Message{Message: &pb.Message{Data: raw}}) != pubsub.ValidationIgnore {
+		t.Fatal("accepted future auction")
+	}
+	check(2)
+}

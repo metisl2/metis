@@ -93,7 +93,8 @@ type service struct {
 	workers                sync.WaitGroup
 	events                 chan common.Hash
 	headers                chan protocol.SignedHeader
-	wake                   chan struct{}
+	headerWake             chan struct{}
+	inventoryWake          chan struct{}
 	evidence               publicEvidence
 	mu                     *sync.Mutex
 	node                   *metisnode.Node

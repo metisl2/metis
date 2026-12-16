@@ -32,7 +32,7 @@ func (a auctionSubscriber) validate(ctx context.Context, from peer.ID, msg *pubs
 	if stopped || ref.Height > height || ref.Height < height && ref.Round == 0 {
 		if !stopped && ref.Height > height {
 			select {
-			case s.wake <- struct{}{}:
+			case s.inventoryWake <- struct{}{}:
 			default:
 			}
 		}

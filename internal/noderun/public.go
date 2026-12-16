@@ -38,7 +38,8 @@ func (s *service) startPublic(ctx context.Context, c Config) error {
 		return nil
 	}
 	s.events = make(chan common.Hash, 128)
-	s.wake = make(chan struct{}, 1)
+	s.headerWake = make(chan struct{}, 1)
+	s.inventoryWake = make(chan struct{}, 1)
 	s.pool.OnAdmission = func(h common.Hash) {
 		select {
 		case s.events <- h:
@@ -137,19 +138,25 @@ func (s *service) discover(ctx context.Context, seeds []peer.AddrInfo, auctions 
 		}
 		if inventory {
 			s.refreshInventories(ctx, inventorySources, cursors, auctions)
-			inventory = false
 		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick.C:
-			inventory = true
-		case <-progress:
-		case <-q.retry():
-		case <-s.wake:
-			inventory = true
-		}
+		inventory = s.waitDiscovery(ctx, tick.C, progress, q.retry())
 	}
+}
+
+// Every event resumes history discovery. Only the periodic tick and auction
+// hints request an inventory sweep. Keep both notifications independently buffered.
+func (s *service) waitDiscovery(ctx context.Context, tick <-chan time.Time, progress <-chan struct{}, retry <-chan time.Time) bool {
+	select {
+	case <-ctx.Done():
+	case <-tick:
+		return true
+	case <-progress:
+	case <-retry:
+	case <-s.headerWake:
+	case <-s.inventoryWake:
+		return true
+	}
+	return false
 }
 
 func (s *service) refreshInventories(ctx context.Context, sources []peer.ID, cursors map[peer.ID]common.Hash, auctions auctionSubscriber) {

@@ -47,7 +47,7 @@ func (s *service) observeNextHeader(h protocol.SignedHeader, retain func() error
 	}
 	if s.node.ObservedHeight() > previous {
 		select {
-		case s.wake <- struct{}{}:
+		case s.headerWake <- struct{}{}:
 		default:
 		}
 	}

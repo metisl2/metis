@@ -46,7 +46,7 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 		t.Run(tc.name+" gossip receipt survives replay and restart", func(t *testing.T) {
 			dir := t.TempDir()
 			local := serviceAtDataDir(t, dir, "spec/genesis", "")
-			local.wake = make(chan struct{}, 1)
+			local.headerWake = make(chan struct{}, 1)
 			raw, err := protocol.MarshalSSZ(&second)
 			if err != nil {
 				t.Fatal(err)
@@ -56,7 +56,7 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 				t.Fatal("late header entered live path", got)
 			}
 			select {
-			case <-local.wake:
+			case <-local.headerWake:
 			default:
 				t.Fatal("late header did not wake history sync")
 			}
