@@ -1100,3 +1100,80 @@ func TestPublicReplacementDuringBackoff(t *testing.T) {
 		t.Fatalf("replacement requests=%d result=%v", calls.Load()-1, got)
 	}
 }
+
+func TestPublicPreferredPathMismatchDuringBackoff(t *testing.T) {
+	t.Run("switch connection", func(t *testing.T) { preferredMismatch(t, true) })
+	t.Run("same connection", func(t *testing.T) { preferredMismatch(t, false) })
+}
+
+func preferredMismatch(t *testing.T, switchPath bool) {
+	t.Helper()
+	t.Chdir("../..")
+	ctx := t.Context()
+	local := archivedServices(t, "consensus")[0]
+	source := serviceAtGenesis(t, "spec/genesis", "")
+	id := source.host.ID()
+	low := source.node.RouteAuthority()
+	high := low
+	if switchPath {
+		high = local.node.RouteAuthority()
+		high.Head.H++
+		source.host.Update(high)
+	}
+	if err := local.host.Connect(ctx, peer.AddrInfo{ID: id, Addrs: source.host.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	awaitRemoteHead(t, local.host, id, high.Head)
+	other := source.host
+	hosts := []*p2p.Host{source.host}
+	if switchPath {
+		other = additionalProgressHost(t, local, source, low)
+		hosts = append(hosts, other)
+	}
+	var pages atomic.Int32
+	for _, h := range hosts {
+		h.Handle(p2p.HeadersByRange, func(peer.ID, []byte) ([]byte, error) {
+			pages.Add(1)
+			return nil, errors.New("range unavailable")
+		})
+	}
+	q := newSyncSchedule()
+	q.sample = func(time.Duration) time.Duration { return syncRetryMaxInterval }
+	if got := local.syncFrom(ctx, id, q); got.State != blockedHistory || pages.Load() != 1 {
+		t.Fatal("missing initial failure", got)
+	}
+	a := q.attempts[id]
+	if switchPath {
+		for _, c := range local.host.Network().ConnsToPeer(id) {
+			if c.ID() == a.target.connection {
+				if err := c.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		awaitRemoteHead(t, local.host, id, low.Head)
+	}
+	refresh := make(chan struct{}, 1)
+	other.SetStreamHandler("/metis/status/1.0.0", func(st network.Stream) {
+		select {
+		case refresh <- struct{}{}:
+		default:
+		}
+		_ = st.Reset()
+	})
+	claim := local.node.RouteAuthority()
+	claim.Head.ExecutionRoot[0] ^= 1
+	other.Update(claim)
+	awaitRemoteHead(t, local.host, id, claim.Head)
+	if got := local.syncFrom(ctx, id, q); got.State != blockedHistory || q.attempts[id].next != a.next || pages.Load() != 1 {
+		t.Fatal("preferred path change disturbed range retry", got)
+	}
+	select {
+	case <-refresh:
+	case <-time.After(time.Until(a.next)):
+		t.Fatal("new preferred commitment received no Status check before range retry")
+	}
+	if local.node.Halted() || local.commonHead().H != 1 {
+		t.Fatal("unverified claim changed installed state")
+	}
+}
