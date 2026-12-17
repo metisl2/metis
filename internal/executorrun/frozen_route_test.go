@@ -1,11 +1,14 @@
 package executorrun
 
 import (
+	"context"
 	"encoding/binary"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 
@@ -13,7 +16,26 @@ import (
 	"github.com/metisl2/metis/executor/publication"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/l1source"
 )
+
+// The live reference can temporarily lack quorum even after registration.
+// Retry the same frozen evidence until the route can actually evaluate it.
+func waitForFrozenRoute(ctx context.Context, check publication.RouteCheck, f publication.FrozenEvidence) (*publication.Retirement, error) {
+	ctx, cancel := context.WithTimeout(ctx, registrationWait)
+	defer cancel()
+	for {
+		fact, err := check(ctx, f)
+		if fact != nil || !errors.Is(err, l1source.ErrReferencePending) {
+			return fact, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, errors.Join(ctx.Err(), err)
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
 
 func TestFrozenRouteAtFinalizedDeployment(t *testing.T) {
 	work := os.Getenv("METIS_FROZEN_WORK")
@@ -51,12 +73,12 @@ func TestFrozenRouteAtFinalizedDeployment(t *testing.T) {
 	}
 	f.Snapshot = indexer.Snapshot{Head: post.Head, Checkpoint: post.Outbox}
 	check := frozenRoute(work, image)
-	if fact, err := check(t.Context(), f); fact != nil || err != nil {
+	if fact, err := waitForFrozenRoute(t.Context(), check, f); fact != nil || err != nil {
 		t.Fatal(fact, err)
 	}
 	proofOffset := binary.BigEndian.Uint64(f.Finality[88:96])
 	f.Finality[proofOffset+32] ^= 1
-	if fact, err := check(t.Context(), f); fact != nil || err == nil || !strings.Contains(err.Error(), "exact frozen proof not usable") {
+	if fact, err := waitForFrozenRoute(t.Context(), check, f); fact != nil || err == nil || !strings.Contains(err.Error(), "exact frozen proof not usable") {
 		t.Fatal("unavailable proof must remain retryable", fact, err)
 	}
 }
