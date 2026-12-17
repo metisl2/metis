@@ -75,7 +75,7 @@ func withdrawDuringArchiveSignature(t *testing.T, w worker, p scheduler.Permissi
 		if expired {
 			reason = "expired or invalid operator spending permission"
 		}
-		if err = w.prepared(ctx, m, view, archived.Nonce(), false); err == nil || !strings.Contains(err.Error(), reason) {
+		if err = w.prepared(ctx, m, view, archived.Nonce()); err == nil || !strings.Contains(err.Error(), reason) {
 			t.Fatal("wrong rejection after keystore signed", err)
 		}
 		r, err := m.Record(archived.Nonce())

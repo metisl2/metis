@@ -17,6 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
 
+	"github.com/metisl2/metis/executor/indexer"
 	"github.com/metisl2/metis/executor/scheduler"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol/bridge"
@@ -190,6 +191,57 @@ func TestInterruptedReservationRetryBeforeNonceReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = m.Close() }()
+	t.Run("stale sibling after batch retry", func(t *testing.T) {
+		q, err := scheduler.OpenQueue(t.TempDir(), account)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = q.Close() }()
+		now, domain := time.Unix(100, 0), common.Hash{2}
+		if err = q.Discover(domain, 3, 3, now); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := q.Ready(domain, now, 3)
+		if err != nil || len(rows) != 3 {
+			t.Fatal(rows, err)
+		}
+		batch := []scheduler.Reservation{{Domain: domain, Due: rows[0]}, {Domain: domain, Due: rows[1]}}
+		if err = q.Reserve(batch, now, 7); err != nil {
+			t.Fatal(err)
+		}
+		round := scanRound{worker: &worker{cfg: scheduler.Configuration{Indexed: &scheduler.IndexConfig{RetrySeconds: 1}, MaxRetrySeconds: 4}}, manager: m, queue: q, nonce: 7, now: now}
+		// A failed index read moves both rows. Continue with B from the
+		// original scan, before fetching the new deadlines.
+		if err = round.retryIO(candidate{item: batch[0].Due, root: bridge.RootIdentity{SourceDomain: domain}}); err != nil {
+			t.Fatal(err)
+		}
+		round.index, err = indexer.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = round.index.Close() }()
+		remaining := []candidate{{item: batch[1].Due, root: bridge.RootIdentity{SourceDomain: domain}}, {item: rows[2], root: bridge.RootIdentity{SourceDomain: domain}}}
+		pending, err := round.reconcileDue(ctx, remaining)
+		if err != nil || len(pending) != 1 || pending[0].item.Nonce != 2 {
+			t.Fatal("batch retry did not isolate stale candidates", pending, err)
+		}
+		// Even a late release must leave the new deadlines intact.
+		done, err := round.reconcileMessage(ctx, &batch[1].Due, domain, bridge.Envelope{}, bridge.Commitments{})
+		if err != nil || !done {
+			t.Fatal("stale sibling returned to scheduler", done, err)
+		}
+		held, err := q.ReservedBatch(7)
+		if err != nil || len(held) != 2 || held[0].Due.At != held[1].Due.At || held[1].Due.Failures != 1 {
+			t.Fatal("split reservation", held, err)
+		}
+		if err = q.Reserve([]scheduler.Reservation{{Domain: domain, Due: rows[2]}}, now, 7); err != nil {
+			t.Fatal(err)
+		}
+		rows, err = q.Ready(domain, time.Now().Add(time.Minute), 4)
+		if err != nil || len(rows) != 3 || rows[0].Nonce != 0 || rows[1].Nonce != 1 || rows[0].TransactionNonce != nil || rows[1].TransactionNonce != nil || rows[2].Nonce != 2 || rows[2].TransactionNonce == nil || *rows[2].TransactionNonce != 7 {
+			t.Fatal("duplicate or stale nonce binding after reuse", rows, err)
+		}
+	})
 	dir := t.TempDir()
 	q, err := scheduler.OpenQueue(dir, account)
 	if err != nil {

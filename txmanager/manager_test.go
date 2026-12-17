@@ -513,7 +513,8 @@ func TestUnknownNonceReorg(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	check(err)
 	sender := crypto.PubkeyToAddress(key.PublicKey)
-	node := simulated.NewBackend(types.GenesisAlloc{sender: {Balance: big.NewInt(params.Ether), Nonce: 6}})
+	alloc := types.GenesisAlloc{sender: {Balance: big.NewInt(params.Ether), Nonce: 6}}
+	node := simulated.NewBackend(alloc)
 	defer func() { _ = node.Close() }()
 	client := node.Client()
 	chain := &lostResponse{Chain: client.(Chain)}
@@ -546,7 +547,22 @@ func TestUnknownNonceReorg(t *testing.T) {
 	send(6, common.Address{1})
 	node.Commit()
 	freeze(6)
-	op := Operation{Action: ActionReconcile, Nonce: 6, Apply: true, ID: "resolve"}
+	// The original chain still contains the occupant. A second RPC shares
+	// its finalized genesis but has not imported block 1 or its transaction.
+	lagging := simulated.NewBackend(alloc)
+	defer func() { _ = lagging.Close() }()
+	chain.Chain = lagging.Client().(Chain)
+	op := Operation{Action: ActionReconcile, Nonce: 6, Apply: true, ID: "lagging"}
+	_, err = m.Claim(op, common.Hash{})
+	check(err)
+	if _, e := m.ReconcileOperator(ctx, genesis, op); !errors.Is(e, ErrNewView) {
+		t.Fatal("lagging RPC accepted as evidence of a reorg", e)
+	}
+	if f, e := m.Frozen(); e != nil || f == nil || f.Head != view().Block.Hash() || f.Height != 1 || f.Nonce != 6 {
+		t.Fatal("lost freeze on RPC switch", f, e)
+	}
+	chain.Chain = client.(Chain)
+	op.ID = "resolve"
 	_, err = m.Claim(op, common.Hash{})
 	check(err)
 	_, err = m.ResolveExternal(ctx, view(), 6, func(Record, common.Hash) error { return nil })
@@ -578,6 +594,7 @@ func TestUnknownNonceReorg(t *testing.T) {
 	if f, e := m.Frozen(); e != nil || f == nil {
 		t.Fatal("automatic thaw", f, e)
 	}
+	node.Commit() // The new branch now supplies a different hash at the frozen height.
 	op.ID = "clear"
 	_, err = m.Claim(op, common.Hash{})
 	check(err)

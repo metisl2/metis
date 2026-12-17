@@ -31,6 +31,7 @@ type inclusionObservation struct {
 
 type publicationObservation struct {
 	ProvisionalNonce       *uint64 `json:",omitempty"`
+	PreviousNonce          *uint64 `json:",omitempty"`
 	Nonce                  *uint64
 	Authorization          common.Hash
 	Target                 da.SettlementTarget
@@ -78,8 +79,7 @@ func (o *publicationObservation) load(m *txmanager.Manager) error {
 			return e
 		}
 		if o.matches(r.Intent.Publication) {
-			o.Nonce = n
-			o.versions(r)
+			o.adopt(*n, r)
 		}
 		o.ProvisionalNonce = nil
 	}
@@ -87,7 +87,7 @@ func (o *publicationObservation) load(m *txmanager.Manager) error {
 }
 
 func (o *publicationObservation) matches(p *txmanager.Publication) bool {
-	return p != nil && p.BatchID == o.BatchID && p.Index == o.Index && p.Target == o.Target.Key() && p.Network == o.Network
+	return p != nil && p.BatchID == o.BatchID && p.Index == o.Index && p.Target == o.Target.Key() && p.Network == o.Network && len(o.BlobHashes) == 1 && p.Commitment == o.BlobHashes[0]
 }
 
 func (o *publicationObservation) save(m *txmanager.Manager) error {

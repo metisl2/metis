@@ -120,6 +120,36 @@ func TestRecoveryClock(t *testing.T) {
 	check(200, true, true, Wait)
 }
 
+func TestReplayAfterFeeCap(t *testing.T) {
+	now := time.Unix(1000, 0)
+	p := Defaults(true)
+	accepted := now.Add(-p.StaleAfter)
+	old := types.NewTx(&types.BlobTx{GasTipCap: uint256.NewInt(2), GasFeeCap: uint256.NewInt(8), BlobFeeCap: uint256.NewInt(5)})
+	absent := now.Add(-p.Backoff)
+	for _, tc := range []struct {
+		name       string
+		allow      bool
+		unseen     time.Time
+		attempts   uint64
+		base, blob int64
+		want       bool
+	}{
+		{"at limits", true, absent, 3, 8, 5, true},
+		{"permission withdrawn", false, absent, 1, 8, 5, false},
+		{"pending", true, time.Time{}, 1, 8, 5, false},
+		{"backoff", true, absent.Add(time.Nanosecond), 1, 8, 5, false},
+		{"replay exhausted", true, absent, 4, 8, 5, false},
+		{"execution underpriced", true, absent, 1, 9, 5, false},
+		{"blob underpriced", true, absent, 1, 8, 6, false},
+	} {
+		v := Version{Created: accepted, AcceptedAt: accepted, LastSeen: accepted, UnseenSince: tc.unseen, Attempts: tc.attempts, History: []Attempt{{At: accepted, Result: Accepted}}}
+		r := Record{Versions: []Version{v}}
+		if got := r.ReplayAfterFeeCap(now, p, tc.allow, old, big.NewInt(tc.base), big.NewInt(tc.blob)); got != tc.want {
+			t.Errorf("%s: replay = %t, want %t", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestAccountAndPermissionExposure(t *testing.T) {
 	id, cancel := common.Hash{1}, common.Hash{2}
 	d := Domain{ChainID: big.NewInt(1), Sender: common.Address{1}, Genesis: common.Hash{1}}

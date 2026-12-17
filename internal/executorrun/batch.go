@@ -152,7 +152,7 @@ func (round *scanRound) resumeBatch(ctx context.Context, permit scheduler.Permis
 	}
 	// An exact replay loads the persisted call without regenerating proofs.
 	var data []byte
-	if round.replace {
+	if round.recovery == txmanager.Replace {
 		data, err = round.batchData(ctx, members)
 		if err != nil {
 			return err
@@ -283,7 +283,7 @@ func (round *scanRound) submitBatch(ctx, check context.Context, p scheduler.Perm
 		ids[i] = m.commit.MessageID
 		marks[i] = scheduler.Reservation{Domain: m.root.SourceDomain, Due: m.item}
 	}
-	tx, err := round.executionTx(ctx, round.manager, round.view, round.nonce, p, data, ids, round.replace)
+	tx, err := round.executionTx(ctx, round.manager, round.view, round.nonce, p, data, ids, round.recovery == txmanager.Replace)
 	if errors.Is(err, txmanager.ErrBusy) {
 		return false, nil
 	}
@@ -326,7 +326,7 @@ func (round *scanRound) submitReserved(ctx context.Context, marks []scheduler.Re
 	if err := round.queue.Reserve(marks, revisit, round.nonce); err != nil {
 		return common.Hash{}, err
 	}
-	hash, err := round.manager.Submit(ctx, round.view, intent, tx, round.replace)
+	hash, err := round.manager.Submit(ctx, round.view, intent, tx, round.recovery == txmanager.Replace)
 	if err == nil {
 		round.budgetBlock = nil
 	}

@@ -31,6 +31,7 @@ import (
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/signing"
 	"github.com/metisl2/metis/internal/signing/keystore"
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
@@ -510,6 +511,44 @@ func TestSignedBridgeArchive(t *testing.T) {
 			t.Cleanup(server.Close)
 			return pool, server.URL
 		}
+		t.Run("capped automatic replacement", func(t *testing.T) {
+			sc := cfg
+			sc.Indexed, sc.JournalRoot = nil, t.TempDir()
+			monitor, err := telemetry.StartWorker("", sc.JournalRoot+".status.json", "executor")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer monitor.Close()
+			initAccount(sc)
+			// Start a fresh pool at the same installed parent for each cycle.
+			// After the first send, recover once from prepared calldata and
+			// once from the index with an empty queue.
+			for _, permit := range []scheduler.Permission{preparedPermit, preparedPermit, p} {
+				if permit.Indexed {
+					idx := *cfg.Indexed
+					idx.Queue = t.TempDir()
+					sc.Indexed = &idx
+				}
+				permit.AllowAutoReplace, permit.AllowRebroadcast = true, true
+				file := write("permit.json", permit)
+				pool, url := newPool(t)
+				sc.RPC = url
+				w := worker{cfg: sc, permit: file, monitor: monitor, out: io.Discard, diagnostics: io.Discard}
+				if err := w.open(ctx); err != nil {
+					t.Fatal(err)
+				}
+				policy := &w.manager.Policy
+				policy.Backoff, policy.StaleAfter, policy.BumpCooldown = 0, 0, 0
+				err := w.cycle(ctx)
+				w.client.Close()
+				if err = errors.Join(err, w.manager.Close()); err != nil {
+					t.Fatal(err)
+				}
+				if pool.PooledTransaction(archived.Hash()) == nil {
+					t.Fatal("missing original transaction in empty pool, indexed =", permit.Indexed)
+				}
+			}
+		})
 		if mixed {
 			for _, tc := range []struct {
 				name      string
@@ -859,7 +898,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 	}
 	if cfg.Indexed != nil {
 		future := time.Now().Add(10 * time.Second)
-		if err = w.scan(ctx, m, view, 0, txmanager.ErrUnknownNonce, false, future); !errors.Is(err, txmanager.ErrUnknownNonce) {
+		if err = w.scan(ctx, m, view, 0, txmanager.ErrUnknownNonce, future); !errors.Is(err, txmanager.ErrUnknownNonce) {
 			t.Fatal("expected frozen account, while still reconciling earned fee", err)
 		}
 		d, err := cfg.Source.Hash()
@@ -871,7 +910,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 			idx := *cfg.Indexed
 			idx.Queue = recoveredQueue
 			recovered.cfg.Indexed = &idx
-			if err = recovered.scan(ctx, m, view, 0, txmanager.ErrUnknownNonce, false, future); !errors.Is(err, txmanager.ErrUnknownNonce) {
+			if err = recovered.scan(ctx, m, view, 0, txmanager.ErrUnknownNonce, future); !errors.Is(err, txmanager.ErrUnknownNonce) {
 				t.Fatal("reconcile rediscovered signed intent", err)
 			}
 			q, err := scheduler.OpenQueue(recoveredQueue, cfg.Domain)

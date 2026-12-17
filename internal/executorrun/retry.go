@@ -59,7 +59,11 @@ func (round *scanRound) retryIO(job candidate) error {
 				if !member.Due.ReadyAt(round.now) {
 					return nil
 				}
-				return round.queue.RetryBatch(round.nonce, next)
+				if err := round.queue.RetryBatch(round.nonce, next); err != nil {
+					return err
+				}
+				round.batchRetried = true
+				return nil
 			}
 		}
 	}

@@ -249,18 +249,25 @@ func (r Record) Decide(now time.Time, p Policy, allowReplay, allowReplace, overB
 	if !allowReplay || overBase || v.Attempts > p.MaxRebroadcasts || now.Before(v.NextReplay) {
 		return Wait
 	}
-	// A pool lookup supersedes an ambiguous broadcast response. Replay
-	// only once the transaction has been absent for the full backoff.
-	if !v.LastSeen.IsZero() || last.Result == Accepted {
+	// Both a successful send and a pending pool lookup establish acceptance.
+	// A lost response to a later replay does not erase that observation.
+	if !v.AcceptedAt.IsZero() {
 		if unseen {
 			return Replay
 		}
 		return Wait
 	}
-	if !stale && (last.Result == Unknown || last.Result == Insufficient || unseen && (last.Result == LowNonce || last.Result == HighNonce)) {
+	if last.Result == Unknown || last.Result == Insufficient || unseen && (last.Result == LowNonce || last.Result == HighNonce) {
 		return Replay
 	}
 	return Wait
+}
+
+// ReplayAfterFeeCap applies only when an automatic bump failed at quote
+// time. Reuse the ordinary replay policy before staging any replacement.
+func (r Record) ReplayAfterFeeCap(now time.Time, p Policy, allowReplay bool, old *types.Transaction, base, blob *big.Int) bool {
+	overBase := base.Cmp(old.GasFeeCap()) > 0 || blob != nil && blob.Cmp(old.BlobGasFeeCap()) > 0
+	return r.Decide(now, p, allowReplay, false, overBase) == Replay
 }
 
 func (v Version) pending() bool {

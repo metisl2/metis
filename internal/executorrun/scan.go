@@ -48,24 +48,24 @@ type candidate struct {
 
 type scanRound struct {
 	*worker
-	index      *indexer.Index
-	queue      *scheduler.Queue
-	manager    *txmanager.Manager
-	view       txmanager.View
-	nonce      uint64
-	pending    txmanager.Record
-	streams    map[common.Hash]candidate
-	receipts   map[uint64]receiptReport
-	replace    bool
-	now, retry time.Time
-	number     uint64
-	originID   common.Hash
-	snapshot   indexer.EthereumSnapshot
-	source     *ethclient.Client
-	image      *genesis.Image
+	index        *indexer.Index
+	queue        *scheduler.Queue
+	manager      *txmanager.Manager
+	view         txmanager.View
+	nonce        uint64
+	pending      txmanager.Record
+	streams      map[common.Hash]candidate
+	receipts     map[uint64]receiptReport
+	batchRetried bool
+	now, retry   time.Time
+	number       uint64
+	originID     common.Hash
+	snapshot     indexer.EthereumSnapshot
+	source       *ethclient.Client
+	image        *genesis.Image
 }
 
-func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.View, nonce uint64, frozen error, replace bool, now time.Time) error {
+func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.View, nonce uint64, frozen error, now time.Time) error {
 	cfg := w.cfg.Indexed
 	if cfg.ScanLimit == 0 || w.cfg.MaxRetrySeconds < cfg.RetrySeconds || cfg.RetrySeconds == 0 || cfg.Directory == "" || cfg.Queue == "" {
 		return errors.New("invalid index or scheduling bounds")
@@ -81,7 +81,7 @@ func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.
 	}
 	defer func() { _ = q.Close() }()
 
-	round := scanRound{worker: w, index: x, queue: q, manager: m, view: view, nonce: nonce, receipts: make(map[uint64]receiptReport), replace: replace, now: now, retry: now.Add(time.Duration(cfg.RetrySeconds) * time.Second)}
+	round := scanRound{worker: w, index: x, queue: q, manager: m, view: view, nonce: nonce, receipts: make(map[uint64]receiptReport), now: now, retry: now.Add(time.Duration(cfg.RetrySeconds) * time.Second)}
 	defer func() {
 		if round.source != nil {
 			round.source.Close()
@@ -292,8 +292,12 @@ func (round *scanRound) reconcileMessage(ctx context.Context, item *scheduler.Du
 		} else if frozen != nil {
 			return false, txmanager.ErrUnknownNonce
 		}
-		if err = q.ReleaseUnsigned(domain, *item); err != nil {
+		released, err := q.ReleaseUnsigned(domain, *item)
+		if err != nil {
 			return false, err
+		}
+		if !released {
+			return true, nil
 		}
 		item.TransactionNonce = nil
 		return false, nil
@@ -473,7 +477,7 @@ func (round *scanRound) process(ctx context.Context, job candidate) (bool, error
 	if err != nil {
 		return false, err
 	}
-	tx, err := round.executionTx(ctx, round.manager, round.view, round.nonce, p, data, []common.Hash{commit.MessageID}, round.replace)
+	tx, err := round.executionTx(ctx, round.manager, round.view, round.nonce, p, data, []common.Hash{commit.MessageID}, round.recovery == txmanager.Replace)
 	if errors.Is(err, txmanager.ErrBusy) {
 		return false, q.Update(domain, item, &retry, item.TransactionNonce, nil)
 	}
@@ -572,9 +576,9 @@ func (round *scanRound) reconcileDue(ctx context.Context, jobs []candidate) ([]c
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		// The journal batch owns this nonce. Validate all its positions together
-		// before any stale row can trigger a retry.
-		if n := job.item.TransactionNonce; n != nil && *n == round.nonce && len(round.pending.Intent.Messages) > 1 {
+		// A journal batch is handled as a unit. Retrying an unsigned
+		// batch also invalidates its remaining rows in this snapshot.
+		if n := job.item.TransactionNonce; n != nil && *n == round.nonce && (round.batchRetried || len(round.pending.Intent.Messages) > 1) {
 			continue
 		}
 		if job.item.TransactionNonce != nil || len(round.pending.Intent.Messages) == 1 {

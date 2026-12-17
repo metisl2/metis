@@ -91,6 +91,7 @@ func TestPublicationVector(t *testing.T) {
 type publisherRPC struct {
 	reverted, revoked bool
 	nonce             hexutil.Uint64
+	head              *types.Header
 }
 
 func (publisherRPC) Call(map[string]json.RawMessage, json.RawMessage) hexutil.Bytes {
@@ -117,7 +118,10 @@ func (p publisherRPC) GetTransactionCount(_ common.Address, ref rpc.BlockNumberO
 
 func (publisherRPC) MaxPriorityFeePerGas() hexutil.Uint64 { return 1 }
 func (publisherRPC) BlobBaseFee() hexutil.Uint64          { return 1 }
-func (publisherRPC) GetBlockByNumber(string, bool) *types.Header {
+func (p publisherRPC) GetBlockByNumber(ref string, _ bool) *types.Header {
+	if p.head != nil && (ref == "latest" || ref == hexutil.EncodeBig(p.head.Number)) {
+		return p.head
+	}
 	return &types.Header{Number: big.NewInt(10), Difficulty: new(big.Int), BaseFee: big.NewInt(1)}
 }
 
@@ -166,6 +170,7 @@ type versionReceiptRPC struct {
 	publisherRPC
 	receipts   map[common.Hash]*types.Receipt
 	broadcasts int
+	accept     bool
 	external   *types.Transaction
 	logs       []types.Log
 	profile    common.Hash
@@ -174,6 +179,13 @@ type versionReceiptRPC struct {
 func (p *versionReceiptRPC) SendRawTransaction(raw hexutil.Bytes) (common.Hash, error) {
 	p.raw = raw
 	p.broadcasts++
+	if p.accept {
+		var tx types.Transaction
+		if err := tx.UnmarshalBinary(raw); err != nil {
+			return common.Hash{}, err
+		}
+		return tx.Hash(), nil
+	}
 	return common.Hash{}, errors.New("broadcast response lost")
 }
 
@@ -868,6 +880,20 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		}
 		permit.AllowDuplicateSpend = true
 		approve(t, a, permit)
+		// A preview must recognize a detached but exposed journal entry
+		// under the same duplicate-spend rules as apply.
+		task.Nonce = nil
+		if err = task.save(m); err != nil {
+			t.Fatal(err)
+		}
+		replay := txmanager.Operation{Action: txmanager.Replay, Nonce: nonce, ExpectedHash: original}
+		pending, err := m.Target(replay)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = a.preview(ctx, io.Discard, replay, pending); err != nil || backend.broadcasts != before+1 {
+			t.Fatal("failed detached replay preview", err)
+		}
 		replacement, err := m.Submit(ctx, v, intent, build(5), true)
 		if err == nil || replacement == original || backend.broadcasts != before+2 {
 			t.Fatal("replacement failed after signing", err)
@@ -963,6 +989,169 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		fresh, e := a.manager.Record(nonce)
 		if e != nil || fresh.Intent.Authorization != permit.Authorization || backend.broadcasts != before+1 || *a.task.Nonce != nonce {
 			t.Fatal("renewal failed", err, e)
+		}
+	})
+	t.Run("retire retry then orphan both carriers", func(t *testing.T) {
+		check := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		a, permit := newAccount(t)
+		a.Prepared = servePrepared(t)
+		task := Task{BatchID: id}
+		permit.AllowRebroadcast = true
+		approve(t, a, permit)
+		backend.accept = true
+		defer func() { backend.accept = false }()
+		check(a.process(ctx, task, nonce, nil, txmanager.Operation{}))
+		first, err := a.manager.Record(nonce)
+		check(err)
+		old := first.Versions[0]
+		before := backend.broadcasts
+
+		// Keep the finalized checkpoint at 10 while replacing block 11.
+		head := &types.Header{Number: big.NewInt(11), ParentHash: header.Hash(), Difficulty: new(big.Int), BaseFee: big.NewInt(1)}
+		a.view.Head, backend.head = head, head
+		backend.nonce++
+		backend.receipts[old.Hash] = &types.Receipt{TxHash: old.Hash, Status: types.ReceiptStatusFailed, BlockNumber: head.Number, BlockHash: head.Hash(), Logs: []*types.Log{}, GasUsed: 21000, EffectiveGasPrice: big.NewInt(2), BlobGasUsed: 131072, BlobGasPrice: big.NewInt(1)}
+		defer func() { delete(backend.receipts, old.Hash); backend.nonce = hexutil.Uint64(nonce); backend.head = nil }()
+		next, err := a.manager.Reconcile(ctx, txmanager.View{Block: head})
+		check(err)
+		if next != nonce+1 {
+			t.Fatal("failed receipt did not advance cursor", next)
+		}
+		permit.Authorization = common.Hash{2}
+		approve(t, a, permit)
+		a.manager.BeforeBroadcast = func(context.Context, txmanager.View, txmanager.Intent, *types.Transaction) error {
+			return txmanager.ErrArchive
+		}
+		if err := a.process(ctx, task, next, nil, txmanager.Operation{}); !errors.Is(err, txmanager.ErrArchive) {
+			t.Fatal("retry did not stop at archive", err)
+		}
+		retry, err := a.manager.Record(next)
+		check(err)
+		// A temporary fork can move the observation back to the first
+		// round. Restore the cursor before the next publisher poll.
+		failed := backend.receipts[old.Hash]
+		delete(backend.receipts, old.Hash)
+		backend.nonce--
+		head.Extra = []byte("temporary")
+		rewound, err := a.manager.Reconcile(ctx, txmanager.View{Block: head})
+		check(err)
+		file := a.permit
+		a.permit = ""
+		check(a.process(ctx, task, rewound, nil, txmanager.Operation{}))
+		a.permit = file
+		if a.task.Nonce == nil || *a.task.Nonce != nonce {
+			t.Fatal("temporary fork did not restore the first round")
+		}
+		head.Extra = nil
+		backend.nonce++
+		backend.receipts[old.Hash] = failed
+		next, err = a.manager.Reconcile(ctx, txmanager.View{Block: head})
+		check(err)
+		carrier := entry
+		carrier.BlockHash = head.Hash()
+		peer := backend.receipts[external.Hash()]
+		backend.logs = []types.Log{carrier}
+		backend.receipts[external.Hash()] = &types.Receipt{Status: types.ReceiptStatusSuccessful, TxHash: external.Hash(), BlockHash: head.Hash(), BlockNumber: head.Number, Logs: []*types.Log{&carrier}}
+		defer func() { backend.receipts[external.Hash()] = peer; backend.logs = nil }()
+		op := txmanager.Operation{Action: txmanager.ActionReconcile, Nonce: next, Apply: true, ID: "retire-retry", RetireUnexposed: true, ExpectedHash: retry.Versions[0].Hash}
+		preview := op
+		preview.Apply, preview.ID = false, ""
+		if err := a.preview(ctx, io.Discard, preview, retry); err != nil {
+			t.Fatal("retirement preview after cursor recovery", err)
+		}
+		check(a.manager.Apply(op, common.Hash{}, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, op) }))
+		check(a.manager.Close())
+		a.manager, err = txmanager.Open(a.JournalRoot, domain, client, signer, a.authorize)
+		check(err)
+		previous := publicationObservation{Network: view.Network, Target: view.SettlementTarget, BatchID: id, Publisher: sender}
+		check(previous.load(a.manager))
+		if previous.Nonce == nil || *previous.Nonce != nonce || previous.Authorization != intent.Authorization || !reflect.DeepEqual(previous.SignedVersions, []common.Hash{old.Hash}) {
+			t.Error("retirement discarded the consumed round")
+		}
+
+		backend.logs = nil
+		delete(backend.receipts, old.Hash)
+		delete(backend.receipts, external.Hash())
+		backend.nonce--
+		head.Extra = []byte("alternate")
+		next, err = a.manager.Reconcile(ctx, txmanager.View{Block: head})
+		check(err)
+		if next != nonce {
+			t.Fatal("did not restore old nonce", next)
+		}
+		a.Prepared = ""
+		permit.Authorization = intent.Authorization
+		approve(t, a, permit)
+		op = txmanager.Operation{Action: txmanager.Replay, Apply: true, ID: "replay-prior", Nonce: nonce, ExpectedHash: old.Hash}
+		check(a.manager.Apply(op, permit.Authorization, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, op) }))
+		if backend.broadcasts != before+1 || !bytes.Equal(backend.raw, old.Raw) || a.task.Included != nil {
+			t.Fatal("failed to restore original signed blob")
+		}
+	})
+	t.Run("capped automatic blob replacement", func(t *testing.T) {
+		a, permit := newAccount(t)
+		a.Prepared = servePrepared(t)
+		permit.AllowRebroadcast, permit.AllowAutoReplace = true, true
+		permit.BlobFeeCapWei = big.NewInt(2)
+		approve(t, a, permit)
+		backend.accept = true
+		defer func() { backend.accept = false }()
+		p := &a.manager.Policy
+		p.Backoff, p.StaleAfter, p.BumpCooldown = 0, 0, 0
+		task := Task{BatchID: id}
+		if err := a.process(ctx, task, nonce, nil, txmanager.Operation{}); err != nil {
+			t.Fatal(err)
+		}
+		before, raw := backend.broadcasts, backend.raw
+		if _, err := a.manager.Reconcile(ctx, v); err != nil {
+			t.Fatal(err)
+		}
+		// A detached observation cannot borrow a journal entry for another
+		// commitment. With the original commitment it can recover offline.
+		detached := publicationObservation{Network: view.Network, Target: view.SettlementTarget, Publisher: sender, BatchID: id, BatchHashes: hashes, BlobHashes: []common.Hash{{9}}}
+		a.task = &detached
+		if _, err := a.loadPosition(nonce, nil); err != nil || detached.Nonce != nil {
+			t.Fatal("adopted an unrelated commitment", err)
+		}
+		detached.BlobHashes = hashes
+		if err := detached.save(a.manager); err != nil {
+			t.Fatal(err)
+		}
+		record, err := a.manager.Record(nonce)
+		if err != nil {
+			t.Fatal(err)
+		}
+		op := txmanager.Operation{Action: txmanager.Replace, Nonce: nonce, ExpectedHash: record.Versions[0].Hash}
+		if err = a.preview(ctx, io.Discard, op, record); !errors.Is(err, txmanager.ErrFeeCap) {
+			t.Fatal("manual replacement changed into replay", err)
+		}
+		backend.revoked = true
+		if err := a.process(ctx, task, nonce, nil, txmanager.Operation{}); err == nil || !strings.Contains(err.Error(), "publisher authorization revoked") || backend.broadcasts != before {
+			t.Fatal("replay bypassed simulation", err)
+		}
+		backend.revoked = false
+		a.Prepared = ""
+		// The node accepted the initial broadcast but never reported the
+		// hash in its pool. Lose the first replay response as well.
+		backend.accept = false
+		if err := a.process(ctx, task, nonce, nil, txmanager.Operation{}); err == nil || backend.broadcasts != before+1 || !bytes.Equal(raw, backend.raw) {
+			t.Fatal("expected lost response for the first exact replay", err)
+		}
+		if _, err := a.manager.Reconcile(ctx, v); err != nil {
+			t.Fatal(err)
+		}
+		backend.accept = true
+		if err := a.process(ctx, task, nonce, nil, txmanager.Operation{}); err != nil {
+			t.Fatal("capped replacement blocked replay after response loss", err)
+		}
+		r, err := a.manager.Record(nonce)
+		if err != nil || backend.broadcasts != before+2 || !bytes.Equal(raw, backend.raw) || r.AutoReplacements != 0 || len(r.Versions) != 1 || r.Versions[0].SigningAttempts != 1 || r.Versions[0].Attempts != 3 {
+			t.Fatal("expected two exact replays without signing", err)
 		}
 	})
 }

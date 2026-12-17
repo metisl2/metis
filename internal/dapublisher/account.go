@@ -273,20 +273,39 @@ func (a *account) observe(ctx context.Context, o *publicationObservation) error 
 	return nil
 }
 
-func (a *account) prepare(ctx context.Context, n uint64, p Permission, old *types.Transaction) (*types.Transaction, error) {
+func (a *account) prepare(ctx context.Context, n uint64, p Permission, r txmanager.Record) (*types.Transaction, error) {
 	o := a.task
-	if old != nil && a.action != txmanager.Replace {
-		return old, nil
+	var old *types.Transaction
+	var err error
+	if len(r.Versions) > 0 {
+		old, err = r.Versions[len(r.Versions)-1].Request()
+		if err != nil {
+			return nil, err
+		}
 	}
-	tip, err := a.client.SuggestGasTipCap(ctx)
-	if err != nil {
-		return nil, err
+	if a.manual && a.action != txmanager.Replace {
+		return old, nil
 	}
 	blob, err := a.client.BlobBaseFee(ctx)
 	if err != nil {
 		return nil, err
 	}
+	if old != nil && !a.manual {
+		overBase := a.view.Head.BaseFee.Cmp(old.GasFeeCap()) > 0 || blob.Cmp(old.BlobGasFeeCap()) > 0
+		a.action = r.Decide(time.Now(), a.manager.Policy, p.AllowRebroadcast, p.AllowAutoReplace, overBase)
+		if a.action != txmanager.Replace {
+			return old, nil
+		}
+	}
+	tip, err := a.client.SuggestGasTipCap(ctx)
+	if err != nil {
+		return nil, err
+	}
 	q, err := txmanager.MarketQuote(a.view.Head.BaseFee, tip, blob, txmanager.Quote{Tip: p.TipCapWei, Fee: p.FeeCapWei, Blob: p.BlobFeeCapWei}, old, a.manager.Policy.PriceBumpPercent)
+	if errors.Is(err, txmanager.ErrFeeCap) && !a.manual && a.action == txmanager.Replace && r.ReplayAfterFeeCap(time.Now(), a.manager.Policy, p.AllowRebroadcast, old, a.view.Head.BaseFee, blob) {
+		a.action = txmanager.Replay
+		return old, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -317,7 +336,13 @@ func (a *account) prepare(ctx context.Context, n uint64, p Permission, old *type
 	return types.NewTx(tx), nil
 }
 
-func (o *publicationObservation) versions(r txmanager.Record) {
+func (o *publicationObservation) adopt(n uint64, r txmanager.Record) {
+	// Only a new signing request supersedes a consumed round. A reorg
+	// can temporarily move the active nonce back to an earlier round.
+	if o.ProvisionalNonce != nil && o.Nonce != nil && *o.Nonce < n {
+		o.PreviousNonce = o.Nonce
+	}
+	o.Nonce = &n
 	o.Authorization = r.Intent.Authorization
 	for _, v := range r.Versions {
 		if v.Hash != (common.Hash{}) && !slices.Contains(o.SignedVersions, v.Hash) {
@@ -382,7 +407,7 @@ func (a *account) process(ctx context.Context, t Task, next uint64, walletErr er
 
 func (a *account) loadPosition(next uint64, walletErr error) (r txmanager.Record, err error) {
 	o, m := a.task, a.manager
-	if o.Nonce != nil && *o.Nonce != next && walletErr == nil {
+	if walletErr == nil && (o.Nonce == nil || *o.Nonce != next) {
 		// Several rounds may have been reverted together. Recover the lowest
 		// outstanding round first even if the task last pointed at a later one.
 		prior, e := m.Record(next)
@@ -390,7 +415,8 @@ func (a *account) loadPosition(next uint64, walletErr error) (r txmanager.Record
 			return r, e
 		}
 		if o.matches(prior.Intent.Publication) {
-			o.Nonce = &next
+			o.adopt(next, prior)
+			return prior, nil
 		}
 	}
 	if o.Nonce != nil {
@@ -413,7 +439,7 @@ func (a *account) loadPosition(next uint64, walletErr error) (r txmanager.Record
 				o.Authorization = common.Hash{}
 				return txmanager.Record{}, nil
 			}
-			o.versions(r)
+			o.adopt(*o.Nonce, r)
 		}
 	}
 	return r, nil
@@ -451,7 +477,7 @@ func (a *account) verifyLocalCoverage(ctx context.Context, r txmanager.Record) e
 }
 
 func (a *account) sendPosition(ctx context.Context, next uint64, r txmanager.Record, op txmanager.Operation) error {
-	o, m := a.task, a.manager
+	o := a.task
 	p, err := a.permission()
 	if err != nil {
 		return err
@@ -460,40 +486,25 @@ func (a *account) sendPosition(ctx context.Context, next uint64, r txmanager.Rec
 		if a.manual || (!r.Included.External && r.Included.Status != types.ReceiptStatusFailed) || p.Authorization == r.Intent.Authorization {
 			return errors.New("consumed position requires verified coverage or renewed publication authority")
 		}
-		return a.submitPosition(ctx, next, p, nil)
+		return a.submitPosition(ctx, next, p, txmanager.Record{})
 	}
-	var old *types.Transaction
 	if o.Nonce != nil {
 		if next != *o.Nonce || p.Authorization != r.Intent.Authorization {
 			return txmanager.ErrBusy
 		}
-		v := r.Versions[len(r.Versions)-1]
-		old, err = v.Request()
-		if err != nil {
-			return err
-		}
 		if a.manual {
 			a.action = r.ManualAction(op.Action)
-		} else {
-			blob, e := a.client.BlobBaseFee(ctx)
-			if e != nil {
-				return e
-			}
-			a.action = r.Decide(time.Now(), m.Policy, p.AllowRebroadcast, p.AllowAutoReplace, a.view.Head.BaseFee.Cmp(old.GasFeeCap()) > 0 || blob.Cmp(old.BlobGasFeeCap()) > 0)
-			if a.action == txmanager.Wait {
-				return nil
-			}
 		}
 	} else if a.manual {
 		return txmanager.ErrBusy
 	}
-	return a.submitPosition(ctx, next, p, old)
+	return a.submitPosition(ctx, next, p, r)
 }
 
-func (a *account) submitPosition(ctx context.Context, next uint64, p Permission, old *types.Transaction) error {
+func (a *account) submitPosition(ctx context.Context, next uint64, p Permission, r txmanager.Record) error {
 	o, m := a.task, a.manager
-	tx, err := a.prepare(ctx, next, p, old)
-	if err != nil {
+	tx, err := a.prepare(ctx, next, p, r)
+	if err != nil || a.action == txmanager.Wait {
 		return err
 	}
 	intent := txmanager.Intent{Purpose: publishDAMethod, Profile: o.Target.Profile, Authorization: p.Authorization, Publication: &txmanager.Publication{Network: o.Network, Target: o.Target.Key(), BatchID: o.BatchID, Index: o.Index, Commitment: o.BlobHashes[0]}}
@@ -501,7 +512,7 @@ func (a *account) submitPosition(ctx context.Context, next uint64, p Permission,
 	if err = m.CheckSpend(ctx, v, intent, tx); err != nil {
 		return err
 	}
-	if old == nil {
+	if len(r.Versions) == 0 {
 		if _, e := m.Record(next); e == nil {
 			return txmanager.ErrBusy
 		} else if !errors.Is(e, pebble.ErrNotFound) {
@@ -519,9 +530,8 @@ func (a *account) submitPosition(ctx context.Context, next uint64, p Permission,
 		return err
 	}
 	if e == nil {
+		o.adopt(next, current)
 		o.ProvisionalNonce = nil
-		o.Nonce = &next
-		o.versions(current)
 	}
 	return errors.Join(err, e)
 }

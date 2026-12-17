@@ -50,7 +50,7 @@ Recovery settings use duration strings under `Recovery`. Defaults are shown belo
 | MaxRebroadcasts | 3 | 3 |
 | MaxSignAttempts | 2 | 2 |
 
-A pending hash suppresses automatic replay even if the broadcast RPC lost its response. For an accepted transaction missing from the pool, the worker can replay the signed bytes after backoff. Once the transaction is stale and the bump cooldown has elapsed, an authorized automatic replacement with attempts remaining takes priority. This lets Executor refresh an expired proof even if simulation rejects the original bytes before broadcast.
+A pending hash suppresses automatic replay even if the broadcast RPC lost its response. For an accepted transaction missing from the pool, the worker can replay the signed bytes after backoff. Once the transaction is stale and the bump cooldown has elapsed, an authorized automatic replacement with attempts remaining takes priority. This lets Executor refresh an expired proof even if simulation rejects the original bytes before broadcast. If the automatic quote exceeds a fee cap, the worker can still replay the saved bytes after the pool absence and retry delays. Replay requires permission, remaining attempts, sufficient fee caps and a successful simulation. If a replay loses its response, the worker checks the pool again and honors the next retry deadline. A manual replacement still reports the cap error.
 
 Check snapshot age, last successful reconciliation and balance timestamps independently. Scrape `/metrics` and install the [alert rules](../monitoring/worker-alerts.yml). Monetary metrics use native units. For an exact balance use the wei strings in the snapshot. Allow for the maximum liability at each unresolved nonce, including prior signed versions. A payment to the account helps only after a fresh balance check.
 
@@ -75,7 +75,7 @@ If a manual replacement loses its signing response, the last version in `tx repo
 
 Only Executor accepts cancellation. Authorize it independently. An older transaction can still win. Reconciliation requires no key or spending permission. To apply a reconciliation supply `--apply --operation-id` with a fresh ID. Unknown occupancy requires the consuming transaction, canonical receipt, actual fees and business observations. Keep the account paused if any evidence is unavailable.
 
-After an Ethereum reorg, preview `metis-da tx reconcile` for the lowest unresolved nonce. Compare `Nonce`, `PendingNonce` and the frozen block in `Frozen`. When the unknown occupation has disappeared, apply the same command with a fresh operation ID. The publisher verifies the chain, checks pending transactions and confirms that the recorded head is no longer canonical before clearing `unknown_nonce`. A successful response reports `nextNonce`. A `history_conflict` remains frozen and requires investigation.
+After an Ethereum reorg, preview `metis-da tx reconcile` for the lowest unresolved nonce. Compare `Nonce`, `PendingNonce` and the frozen block in `Frozen`. Wait until the RPC head reaches `Frozen.Height`. A shorter view returns `resample canonical head` and keeps the account frozen. Once the canonical hash at that height differs from `Frozen.Head` and the unknown occupation has disappeared, apply the same command with a fresh operation ID. The publisher verifies the chain, checks pending transactions and confirms that the recorded head is no longer canonical before clearing `unknown_nonce`. A successful response reports `nextNonce`. A `history_conflict` remains frozen and requires investigation.
 
 If an external transaction consumed a Publisher nonce, reconcile it first. For a position still missing on chain, issue a new publication authorization ID and run the publisher against the same journal. It checks coverage again before submitting at the next available nonce.
 
@@ -105,7 +105,7 @@ Use retirement only after another carrier covers the position. Stop the writer, 
 metis-da tx reconcile --config publisher.json --nonce 7 --retire-unexposed --expected-hash "$TX_HASH"
 ```
 
-Check the carrier and all hashes in the preview. Adding `--apply --operation-id "$OP_ID"` attests to custody and records the retirement. The command refuses outstanding signature responses, any broadcast or inclusion, account conflicts and higher occupations. It releases the reservation without advancing the cursor. After a reorg, reuse of the same nonce for the same position requires a different signing digest, for example a fresh fee quote.
+Check the carrier and all hashes in the preview. Adding `--apply --operation-id "$OP_ID"` attests to custody and records the retirement. The command refuses outstanding signature responses, any broadcast or inclusion, account conflicts and higher occupations. It releases the reservation without advancing the cursor. If a reorg removes a previous round’s receipt, inspect the lowest unresolved nonce with `tx report` and use that round’s original authorization for recovery. The retired retry’s authorization cannot replace it. After a reorg, reuse of the same nonce for the same position requires a different signing digest, for example a fresh fee quote.
 
 ### Transfer an account
 

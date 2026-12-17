@@ -452,24 +452,22 @@ func (w *worker) cycle(ctx context.Context) (result error) {
 	if w.permit == "" {
 		w.recovery = txmanager.Wait
 		if cfg.Indexed != nil && canObserve {
-			return w.scan(ctx, manager, view, next, err, false, time.Now())
+			return w.scan(ctx, manager, view, next, err, time.Now())
 		}
 		return err
 	}
-	replace := false
 	if err == nil {
 		if e := w.planRecovery(ctx, view, next); e != nil {
 			return e
 		}
-		replace = w.recovery == txmanager.Replace
 	}
 	if cfg.Indexed != nil && canObserve {
-		return w.scan(ctx, manager, view, next, err, replace, time.Now())
+		return w.scan(ctx, manager, view, next, err, time.Now())
 	}
 	if err != nil || w.recovery == txmanager.Wait {
 		return err
 	}
-	return w.prepared(ctx, manager, view, next, replace)
+	return w.prepared(ctx, manager, view, next)
 }
 
 func (w *worker) planRecovery(ctx context.Context, view txmanager.View, next uint64) error {
@@ -479,7 +477,7 @@ func (w *worker) planRecovery(ctx context.Context, view txmanager.View, next uin
 		if e != nil {
 			w.recovery = txmanager.Wait
 			if cfg.Indexed != nil {
-				return errors.Join(e, w.scan(ctx, manager, view, next, nil, false, time.Now()))
+				return errors.Join(e, w.scan(ctx, manager, view, next, nil, time.Now()))
 			}
 			return e
 		}
@@ -523,13 +521,17 @@ func (w *worker) executionTx(ctx context.Context, m *txmanager.Manager, v txmana
 		return nil, err
 	}
 	q, err := txmanager.MarketQuote(v.Block.BaseFee, tip, nil, txmanager.Quote{Tip: p.TipCapWei, Fee: p.FeeCapWei}, old, m.Policy.PriceBumpPercent)
+	if errors.Is(err, txmanager.ErrFeeCap) && w.recovery == txmanager.Replace && r.ReplayAfterFeeCap(time.Now(), m.Policy, p.AllowRebroadcast, old, v.Block.BaseFee, nil) {
+		w.recovery = txmanager.Replay
+		return old, nil
+	}
 	if err != nil {
 		return nil, err
 	}
 	return types.NewTx(&types.DynamicFeeTx{ChainID: w.cfg.Domain.ChainID, Nonce: n, Gas: gas, GasFeeCap: q.Fee, GasTipCap: q.Tip, To: &w.cfg.Dispatcher, Data: data}), nil
 }
 
-func (w *worker) prepared(ctx context.Context, manager *txmanager.Manager, view txmanager.View, next uint64, replace bool) error {
+func (w *worker) prepared(ctx context.Context, manager *txmanager.Manager, view txmanager.View, next uint64) error {
 	cfg := w.cfg
 	p, err := w.readPermit()
 	if err != nil {
@@ -549,7 +551,7 @@ func (w *worker) prepared(ctx context.Context, manager *txmanager.Manager, view 
 	}
 	slices.SortStableFunc(jobs, func(a, b job) int { return cmp.Compare(a.messages[0].SourceNonce, b.messages[0].SourceNonce) })
 	for _, j := range jobs {
-		tx, err := w.executionTx(ctx, manager, view, next, p, j.task.Call.Data, messageIDs(j.messages), replace)
+		tx, err := w.executionTx(ctx, manager, view, next, p, j.task.Call.Data, messageIDs(j.messages), w.recovery == txmanager.Replace)
 		if errors.Is(err, txmanager.ErrBusy) {
 			continue
 		}
@@ -557,7 +559,7 @@ func (w *worker) prepared(ctx context.Context, manager *txmanager.Manager, view 
 			return err
 		}
 		intent := txmanager.Intent{Purpose: purpose, Profile: cfg.ProtocolProfile, Authorization: p.Authorization, Messages: messageIDs(j.messages)}
-		hash, err := manager.Submit(ctx, view, intent, tx, replace)
+		hash, err := manager.Submit(ctx, view, intent, tx, w.recovery == txmanager.Replace)
 		if err == nil || errors.Is(err, txmanager.ErrBudget) {
 			w.budgetBlock = err
 		}

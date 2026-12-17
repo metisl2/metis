@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -455,6 +456,10 @@ func (a *account) preview(ctx context.Context, out io.Writer, op txmanager.Opera
 	if err := a.task.load(m); err != nil {
 		return err
 	}
+	if !a.task.matches(pub) {
+		return txmanager.ErrBusy
+	}
+	a.task.adopt(op.Nonce, r)
 	if err := a.observe(ctx, a.task); err != nil {
 		return err
 	}
@@ -462,11 +467,7 @@ func (a *account) preview(ctx context.Context, out io.Writer, op txmanager.Opera
 	if err != nil {
 		return err
 	}
-	old, err := r.Versions[len(r.Versions)-1].Request()
-	if err != nil {
-		return err
-	}
-	tx, err := a.prepare(ctx, op.Nonce, p, old)
+	tx, err := a.prepare(ctx, op.Nonce, p, r)
 	if err != nil {
 		return err
 	}
@@ -548,7 +549,9 @@ func (a *account) retire(ctx context.Context, out io.Writer, op txmanager.Operat
 	if err := o.load(a.manager); err != nil {
 		return err
 	}
-	if o.Nonce == nil || *o.Nonce != op.Nonce || o.Authorization != r.Intent.Authorization || len(o.BlobHashes) != 1 || o.BlobHashes[0] != p.Commitment {
+	// Target binds the lowest journal nonce and expected signed hash.
+	// A reorg may have left the observation on a different round.
+	if !o.matches(p) {
 		return txmanager.ErrBusy
 	}
 	if err := a.observe(ctx, &o); err != nil {
@@ -557,9 +560,24 @@ func (a *account) retire(ctx context.Context, out io.Writer, op txmanager.Operat
 	if o.Included == nil {
 		return errors.New("retirement requires verified external coverage")
 	}
+	// Detach only the retired round. Its predecessor still constrains
+	// renewal and can become payable again after a reorg.
+	o.SignedVersions = slices.DeleteFunc(o.SignedVersions, func(hash common.Hash) bool {
+		return slices.ContainsFunc(r.Versions, func(v txmanager.Version) bool { return v.Hash == hash })
+	})
 	o.Nonce = nil
 	o.Authorization = common.Hash{}
-	o.SignedVersions = nil
+	if prior := o.PreviousNonce; prior != nil {
+		record, err := a.manager.Record(*prior)
+		if err != nil {
+			return err
+		}
+		if !o.matches(record.Intent.Publication) {
+			return txmanager.ErrBusy
+		}
+		o.adopt(*prior, record)
+		o.PreviousNonce = nil
+	}
 	task, err := json.Marshal(o)
 	if err != nil {
 		return err

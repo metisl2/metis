@@ -310,24 +310,31 @@ func (q *Queue) queuedNonce(key []byte) (*uint64, error) {
 
 // ReleaseUnsigned detaches a provisional row before a retry can move its
 // due key. The caller checked that the nonce journal has no signing request.
-func (q *Queue) ReleaseUnsigned(domain common.Hash, item Due) error {
+// A false result means the scan no longer owns this due key.
+func (q *Queue) ReleaseUnsigned(domain common.Hash, item Due) (bool, error) {
 	nonce := *item.TransactionNonce
+	key := dueKey(domain, item)
+	held, err := q.heldBy(key, nonce)
+	if err != nil || !held {
+		return false, err
+	}
 	items, err := q.ReservedBatch(nonce)
 	if err != nil {
-		return err
+		return false, err
 	}
 	b := q.db.NewBatch()
 	defer func() { _ = b.Close() }()
-	if err = b.Set(dueKey(domain, item), []byte{item.Failures}, nil); err != nil {
-		return err
+	if err = b.Set(key, []byte{item.Failures}, nil); err != nil {
+		return false, err
 	}
 	if len(items) > 0 {
 		items = slices.DeleteFunc(items, func(r Reservation) bool { return r.Domain == domain && r.Due.Nonce == item.Nonce })
 		if err = storeBatch(b, items); err != nil {
-			return err
+			return false, err
 		}
 	}
-	return b.Commit(pebble.Sync)
+	err = b.Commit(pebble.Sync)
+	return err == nil, err
 }
 
 func (q *Queue) Retry(domain common.Hash, old Due, at time.Time) error {
