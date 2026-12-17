@@ -820,21 +820,23 @@ func (m *Manager) observeEthereumFinality(ctx context.Context, view View) error 
 		height := binary.BigEndian.Uint64(stored)
 		id := common.Hash(stored[8:])
 		_ = c.Close()
-		if final.Number.Uint64() < height {
-			return ErrReorg
-		}
 		if final.Number.Uint64() == height {
 			if final.Hash() != id {
 				return ErrReorg
 			}
 			return nil
 		}
-		prev, err := m.chain.HeaderByNumber(ctx, new(big.Int).SetUint64(height))
+		// A lagging finalized tag cannot revoke the stored checkpoint.
+		// Check the pinned history even when the tag is behind it.
+		present, err := m.contains(ctx, view, Inclusion{Height: height, Block: id})
 		if err != nil {
 			return err
 		}
-		if prev.Hash() != id {
+		if !present {
 			return ErrReorg
+		}
+		if final.Number.Uint64() < height {
+			return ErrNewView
 		}
 	case errors.Is(err, pebble.ErrNotFound):
 	default:
@@ -975,7 +977,7 @@ func (m *Manager) broadcast(ctx context.Context, view View, intent Intent, tx *t
 			return version.Hash, err
 		}
 	}
-	if err = m.recheck(ctx, view, intent, tx, version); err != nil {
+	if _, err = m.recheck(ctx, view, intent, tx, version); err != nil {
 		return version.Hash, err
 	}
 	if err = m.canonical(ctx, view); err != nil {
@@ -1109,7 +1111,7 @@ func (m *Manager) sign(ctx context.Context, view View, n uint64, rec *Record, ve
 	if version.KeyID != m.backend.KeyID() {
 		return errors.New("pending sign request belongs to a different key")
 	}
-	if err := m.recheck(ctx, view, intent, tx, version); err != nil {
+	if _, err := m.recheck(ctx, view, intent, tx, version); err != nil {
 		return err
 	}
 	if err := version.CheckSignLimit(m.Policy); err != nil {
@@ -1155,15 +1157,15 @@ func (m *Manager) sign(ctx context.Context, view View, n uint64, rec *Record, ve
 
 // A new quote cannot silently increase the operational reserve on an already
 // frozen signature. A newly authorized replacement has its own reservation.
-func (m *Manager) recheck(ctx context.Context, view View, intent Intent, tx *types.Transaction, v *Version) error {
+func (m *Manager) recheck(ctx context.Context, view View, intent Intent, tx *types.Transaction, v *Version) (*Reservation, error) {
 	current, err := m.authorizedReservation(ctx, view, intent, tx, v.Reservation.OperatingTotalWei)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if v.Reservation.DAExposure != current.DAExposure || (current.DA != nil && v.Reservation.DA.ReserveWei.Cmp(current.DA.EstimateWei) < 0) {
-		return errors.New("frozen fee reservation insufficient for active signing or broadcast")
+		return nil, errors.New("frozen fee reservation insufficient for active signing or broadcast")
 	}
-	return nil
+	return current, nil
 }
 
 func (m *Manager) nextNonce() (uint64, error) {

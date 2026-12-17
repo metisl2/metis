@@ -19,6 +19,7 @@ const tx = {
   reconcile: null,
   rebroadcast: null,
   replace: null,
+  "resume-signing": null,
 };
 
 const tree = {
@@ -48,7 +49,7 @@ const tree = {
   "metis-da": {
     builder: { run: null, build: null },
     publisher: { publish: null, enqueue: null, run: null },
-    tx: { ...tx, "resume-signing": null },
+    tx,
     archive: { serve: null, "fetch-blob": null },
     inputs: { export: null, pin: null, unpin: null, release: null },
     settlement: {

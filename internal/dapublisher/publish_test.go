@@ -164,6 +164,28 @@ func TestPublicationStatusRetainsReorgObservations(t *testing.T) {
 	}
 }
 
+// An external occupant shares the failed publisher's block. ResolveExternal
+// also needs its full body and the pre-block account nonce.
+type externalBlockChain struct {
+	*ethclient.Client
+	block       *types.Block
+	parentNonce uint64
+}
+
+func (c externalBlockChain) BlockByNumber(_ context.Context, n *big.Int) (*types.Block, error) {
+	if n.Cmp(c.block.Number()) != 0 {
+		return nil, errors.New("unexpected consuming height")
+	}
+	return c.block, nil
+}
+
+func (c externalBlockChain) NonceAtHash(ctx context.Context, sender common.Address, block common.Hash) (uint64, error) {
+	if block == c.block.ParentHash() {
+		return c.parentNonce, nil
+	}
+	return c.Client.NonceAtHash(ctx, sender, block)
+}
+
 type versionReceiptRPC struct {
 	fail common.Hash
 	raw  []byte
@@ -989,6 +1011,108 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		fresh, e := a.manager.Record(nonce)
 		if e != nil || fresh.Intent.Authorization != permit.Authorization || backend.broadcasts != before+1 || *a.task.Nonce != nonce {
 			t.Fatal("renewal failed", err, e)
+		}
+	})
+	t.Run("publication reorg with external nonce gap", func(t *testing.T) {
+		check := func(e error) {
+			t.Helper()
+			if e != nil {
+				t.Fatal(e)
+			}
+		}
+		a, permit := newAccount(t)
+		a.Prepared = servePrepared(t)
+		task := Task{BatchID: id}
+		head := &types.Header{Number: big.NewInt(11), ParentHash: header.Hash(), Difficulty: new(big.Int), BaseFee: big.NewInt(1)}
+		a.view.Head, backend.head, backend.accept = head, head, true
+		defer func() { backend.nonce, backend.head, backend.accept = hexutil.Uint64(nonce), nil, false }()
+		view := txmanager.View{Block: head}
+		step := func(next uint64) {
+			t.Helper()
+			backend.nonce = hexutil.Uint64(next)
+			if got, e := a.manager.Reconcile(ctx, view); e != nil || got != next {
+				t.Fatalf("cursor %d, want %d: %v", got, next, e)
+			}
+		}
+		run := func(next uint64) error { return a.process(ctx, task, next, nil, txmanager.Operation{}) }
+		approve(t, a, permit)
+		check(run(nonce))
+		var first types.Transaction
+		check(first.UnmarshalBinary(backend.raw))
+		gap, later := nonce+1, nonce+2
+		occupant, e := types.SignNewTx(key, types.LatestSignerForChainID(chain), &types.DynamicFeeTx{ChainID: chain, Nonce: gap, To: &sender, Gas: 21000, GasTipCap: big.NewInt(1), GasFeeCap: big.NewInt(2)})
+		check(e)
+		defer func() { delete(backend.receipts, first.Hash()); delete(backend.receipts, occupant.Hash()) }()
+		include := func(tx *types.Transaction, status uint64) {
+			backend.receipts[tx.Hash()] = &types.Receipt{TxHash: tx.Hash(), Status: status, BlockNumber: head.Number, BlockHash: head.Hash(), Logs: []*types.Log{}, GasUsed: 21000, EffectiveGasPrice: big.NewInt(2), BlobGasUsed: tx.BlobGas(), BlobGasPrice: big.NewInt(1)}
+		}
+		resolve := func(opID string) {
+			t.Helper()
+			include(occupant, types.ReceiptStatusSuccessful)
+			backend.nonce = hexutil.Uint64(later)
+			check(a.manager.Close())
+			block := types.NewBlockWithHeader(head).WithBody(types.Body{Transactions: []*types.Transaction{&first, occupant}})
+			a.manager, e = txmanager.Open(a.JournalRoot, domain, externalBlockChain{client, block, nonce}, signer, a.authorize)
+			check(e)
+			if _, err := a.manager.Reconcile(ctx, view); !errors.Is(err, txmanager.ErrUnknownNonce) {
+				t.Fatal("unknown occupant", err)
+			}
+			_, err := a.manager.Claim(txmanager.Operation{Action: txmanager.ActionReconcile, Apply: true, Nonce: gap, ID: opID}, common.Hash{})
+			check(err)
+			_, err = a.manager.ResolveExternal(ctx, view, gap, func(txmanager.Record, common.Hash) error { return nil })
+			check(err)
+			check(a.manager.Close())
+			a.manager, e = txmanager.Open(a.JournalRoot, domain, client, signer, a.authorize)
+			check(e)
+			step(later)
+		}
+		include(&first, types.ReceiptStatusFailed)
+		resolve("external")
+		permit.Authorization = common.Hash{2}
+		approve(t, a, permit)
+		check(run(later))
+		before, raw := backend.broadcasts, backend.raw
+		delete(backend.receipts, first.Hash())
+		delete(backend.receipts, occupant.Hash())
+		head.Extra = []byte("fork")
+		step(nonce)
+		file := a.permit
+		a.permit = ""
+		check(run(nonce))
+		if a.task.Nonce == nil || *a.task.Nonce != nonce {
+			t.Fatal("lost lowest obligation")
+		}
+		a.permit = file
+		head.Extra = []byte("first only")
+		include(&first, types.ReceiptStatusFailed)
+		step(gap)
+		if err := run(gap); !errors.Is(err, txmanager.ErrBusy) || backend.broadcasts != before {
+			t.Fatal("opened another round in the gap", err)
+		}
+		s, e := a.manager.Snapshot(0, nil)
+		check(e)
+		r, e := a.manager.Record(later)
+		check(e)
+		var original types.Transaction
+		check(original.UnmarshalBinary(raw))
+		if s.Pending != 1 || s.NextNonce != gap || s.ReservedWei != original.Cost().String() || !bytes.Equal(r.Versions[0].Raw, raw) {
+			t.Fatal("lost later exposure", s)
+		}
+		// Even a fresh permission must wait for the outstanding round.
+		permit.Authorization = common.Hash{3}
+		approve(t, a, permit)
+		if err := run(gap); !errors.Is(err, txmanager.ErrBusy) || backend.broadcasts != before {
+			t.Fatal("new authority bypassed the gap", err)
+		}
+		permit.Authorization = common.Hash{2}
+		approve(t, a, permit)
+		head.Extra = []byte("both included")
+		include(&first, types.ReceiptStatusFailed)
+		resolve("reinclude")
+		op := txmanager.Operation{Action: txmanager.Replay, Apply: true, ID: "recover-later", Nonce: later, ExpectedHash: r.Versions[0].Hash}
+		check(a.manager.Apply(op, permit.Authorization, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, op) }))
+		if backend.broadcasts != before+1 || !bytes.Equal(backend.raw, raw) {
+			t.Fatal("lost exact replay after closing the gap")
 		}
 	})
 	t.Run("reinclude two failed rounds between polls", func(t *testing.T) {

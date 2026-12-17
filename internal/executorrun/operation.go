@@ -114,10 +114,13 @@ func (w *worker) operationReport(out io.Writer, n uint64) error {
 	if e != nil {
 		return e
 	}
+	version, digest := r.InterruptedCancellation()
 	return json.NewEncoder(out).Encode(struct {
 		Record            txmanager.PublicRecord
 		PendingSettlement bool
-	}{r.Public(), r.Included != nil})
+		SigningVersion    uint64      `json:",omitempty"`
+		SigningDigest     common.Hash `json:",omitzero"`
+	}{r.Public(), r.Included != nil, version, digest})
 }
 
 func (w *worker) runOperation(ctx context.Context, out io.Writer, op txmanager.Operation, p scheduler.Permission) error {
@@ -305,10 +308,10 @@ func (w *worker) cancelOperation(ctx context.Context, out io.Writer, op txmanage
 	if p.Cancel == nil || p.Cancel.Nonce != op.Nonce || p.Cancel.Intent != op.Intent || p.Authorization == r.Intent.Authorization {
 		return errors.New("independent cancellation permission required")
 	}
-	// Target already bound a replay to the signed cancellation. Supplying
-	// its exact fees to Cancel reuses the stored self-transfer and signature.
+	// Target bound the latest cancellation by digest or signed hash.
+	// Reuse the saved fees so Cancel selects that exact request.
 	q := txmanager.Quote{Fee: old.GasFeeCap(), Tip: old.GasTipCap()}
-	if op.Action == txmanager.Replay {
+	if op.Action == txmanager.Replay || op.Action == txmanager.ActionResumeSigning {
 		if p.Authorization != r.Versions[len(r.Versions)-1].Authorization {
 			return txmanager.ErrBusy
 		}

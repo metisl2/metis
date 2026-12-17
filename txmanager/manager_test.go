@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"math/big"
+	"strings"
 	"testing"
 	"time"
 
@@ -507,6 +508,167 @@ func testApproval() *SpendingApproval {
 
 func (l *lostResponse) BlockByNumber(ctx context.Context, n *big.Int) (*types.Block, error) {
 	return l.Chain.(simulated.Client).BlockByNumber(ctx, n)
+}
+
+func TestFrozenReservePreviewTransitions(t *testing.T) {
+	ctx := t.Context()
+	check := func(e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	key, e := crypto.GenerateKey()
+	check(e)
+	backend, e := signing.NewLocalKey(key)
+	check(e)
+	sender := backend.Address()
+	node := simulated.NewBackend(types.GenesisAlloc{sender: {Balance: big.NewInt(params.Ether)}})
+	defer func() { _ = node.Close() }()
+	client := node.Client()
+	chain := &lostResponse{Chain: client.(Chain)}
+	head, e := client.HeaderByNumber(ctx, nil)
+	check(e)
+	v := View{Block: head}
+	id, e := client.ChainID(ctx)
+	check(e)
+	d := Domain{Genesis: head.Hash(), ChainID: id, Sender: sender}
+	node.Commit()
+	v.Block, e = client.HeaderByNumber(ctx, nil)
+	check(e)
+	dir := t.TempDir()
+	check(Initialize(ctx, dir, d, chain, v))
+	price := uint64(100)
+	approve := func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) {
+		q := testApproval()
+		q.DA.Units, q.DA.PriceWei = 1, price
+		q.DA.EstimatedNetworkFeeWei.SetUint64(price + 10)
+		q.DA.EstimateWei.SetUint64(price)
+		q.DA.ReserveWei.SetUint64(price)
+		return q, nil
+	}
+	m, e := Open(dir, d, chain, signing.Transaction{Key: backend}, approve)
+	check(e)
+	defer func() { _ = m.Close() }()
+	intent := Intent{Purpose: "execute", Profile: common.Hash{1}, Authorization: common.Hash{2}, Messages: []common.Hash{{3}}}
+	to := common.Address{4}
+	tx := types.NewTx(&types.DynamicFeeTx{ChainID: id, Gas: 50000, GasTipCap: big.NewInt(params.GWei), GasFeeCap: big.NewInt(3 * params.GWei), To: &to})
+	_, e = m.Submit(ctx, v, intent, tx, false)
+	check(e)
+	r, e := m.Record(0)
+	check(e)
+	cancel := Intent{Purpose: CancelPurpose, Cancels: r.ID, Authorization: common.Hash{5}, Profile: intent.Profile, Messages: intent.Messages}
+	cancelTx := types.NewTx(&types.DynamicFeeTx{ChainID: id, Gas: params.TxGas, GasTipCap: big.NewInt(2 * params.GWei), GasFeeCap: big.NewInt(5 * params.GWei), To: &sender})
+	// A fresh cancellation has its own reserve. Neither it nor the
+	// original execution can increase that reserve during exact replay.
+	for _, step := range []struct {
+		name string
+		i    Intent
+		tx   *types.Transaction
+		cost uint64
+	}{
+		{"execution", intent, tx, 100}, {"cancel", cancel, cancelTx, 120},
+	} {
+		price = step.cost
+		if step.i.Purpose == CancelPurpose {
+			_, e = m.Preview(ctx, chain, approve, v, step.i, step.tx)
+			check(e)
+			_, e = m.Cancel(ctx, v, 0, r.ID, cancel.Authorization, cancelTx.GasFeeCap(), cancelTx.GasTipCap())
+			check(e)
+		}
+		node.Rollback()
+		before, e := m.Record(0)
+		check(e)
+		last := before.Versions[len(before.Versions)-1]
+		op := Operation{Action: Replay, Apply: true, ExpectedHash: last.Hash}
+		if step.i.Purpose == CancelPurpose {
+			op.Intent = r.ID
+		}
+		apply := func(id string) (common.Hash, error) {
+			op.ID = step.name + id
+			claimed, err := m.Claim(op, step.i.Authorization)
+			if err != nil || !claimed {
+				t.Fatal("claim replay", err)
+			}
+			if step.i.Purpose == CancelPurpose {
+				return m.Cancel(ctx, v, 0, r.ID, cancel.Authorization, cancelTx.GasFeeCap(), cancelTx.GasTipCap())
+			}
+			return m.Submit(ctx, v, intent, tx, false)
+		}
+		price += 20
+		_, previewErr := m.Preview(ctx, chain, approve, v, step.i, step.tx)
+		_, applyErr := apply("-above-reserve")
+		if applyErr == nil || !strings.Contains(applyErr.Error(), "frozen fee reservation insufficient") || previewErr == nil || previewErr.Error() != applyErr.Error() {
+			t.Errorf("%s: preview %v, apply %v", step.name, previewErr, applyErr)
+		}
+		price = step.cost
+		_, e = m.Preview(ctx, chain, approve, v, step.i, step.tx)
+		check(e)
+		hash, e := apply("-at-reserve")
+		check(e)
+		after, e := m.Record(0)
+		check(e)
+		if hash != last.Hash || len(after.Versions) != len(before.Versions) || after.Versions[len(after.Versions)-1].Attempts != last.Attempts+1 {
+			t.Fatal("unexpected replay", step.name)
+		}
+	}
+}
+
+func TestFinalizedCheckpointTransitions(t *testing.T) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	sender := common.Address{1}
+	alloc := types.GenesisAlloc{sender: {Nonce: 7, Balance: big.NewInt(params.Ether)}}
+	node := simulated.NewBackend(alloc)
+	defer func() { _ = node.Close() }()
+	client := node.Client()
+	chain := &lostResponse{Chain: client.(Chain)}
+	head := func() *types.Header { h, e := client.HeaderByNumber(ctx, nil); check(e); return h }
+	genesis := head()
+	id, err := client.ChainID(ctx)
+	check(err)
+	d := Domain{Genesis: genesis.Hash(), ChainID: id, Sender: sender, AllowReorg: true}
+	dir := t.TempDir()
+	check(Initialize(ctx, dir, d, chain, View{Block: genesis}))
+	m, err := Open(dir, d, chain, nil, nil)
+	check(err)
+	defer func() { _ = m.Close() }()
+	node.Commit()
+	anchor := head()
+	node.Commit()
+	tip := head()
+	// A slower finalized tag and a shorter latest head must both leave
+	// the persisted checkpoint intact, including across a restart.
+	step := func(name string, view, final *types.Header, want error, conflict bool) {
+		t.Helper()
+		chain.finalOverride = final
+		n, e := m.Reconcile(ctx, View{Block: view})
+		if !errors.Is(e, want) || e == nil && n != 7 {
+			t.Errorf("%s: cursor %d, err %v, want %v", name, n, e, want)
+		}
+		f, e := m.Frozen()
+		check(e)
+		if (f != nil) != conflict || f != nil && f.Reason != "history_conflict" {
+			t.Fatalf("%s: freeze %+v", name, f)
+		}
+	}
+	step("record anchor", tip, anchor, nil, false)
+	step("lagging tag", tip, genesis, ErrNewView, false)
+	step("short view", genesis, genesis, ErrNewView, false)
+	check(m.Close())
+	m, err = Open(dir, d, chain, nil, nil)
+	check(err)
+	step("still lagging", tip, genesis, ErrNewView, false)
+	step("caught up", tip, anchor, nil, false)
+	check(node.Fork(genesis.Hash()))
+	node.Rollback()
+	check(node.AdjustTime(10 * time.Second))
+	step("conflicting history with lagging tag", head(), genesis, ErrReorg, true)
 }
 
 func TestUnknownNonceReorg(t *testing.T) {

@@ -70,17 +70,29 @@ metis-da tx rebroadcast --config publisher.json --nonce 7 --expected-hash "$TX_H
 metis-da tx reconcile --config publisher.json --nonce 7
 ```
 
-For an Indexed Executor replacement, [sync the Ethereum index](bridge-executor.md#index-and-inspect-a-deployment) through the applied L1Origin first. Preview opens the index read-only. The executor rebuilds the proof for the original ordered messages against the pinned head and checks the new call before signing. An exact rebroadcast still uses the saved bytes.
+For an Indexed Executor replacement, [sync the Ethereum index](bridge-executor.md#index-and-inspect-a-deployment) through the applied L1Origin first. Preview opens the index read-only. The executor rebuilds the proof for the original ordered messages against the pinned head and checks the new call before signing. Exact retries for one message or a batch use the saved calldata and proof. They still require current authorization, readiness, successful simulation and sufficient reserves. If the current DA estimate exceeds the signed version's frozen reserve, both preview and apply refuse recovery. Wait for a lower estimate or preview a separately authorized replacement with a new reservation.
 
 If a manual replacement loses its signing response, the last version in `tx report` has signing attempts and a zero transaction hash. Preview `tx replace` again with the immediately preceding signed hash and the original spending authorization. Apply with a **fresh operation ID**. The worker retries the frozen request with the same key, fees and digest within `MaxSignAttempts`. After a signature returns, target the new hash. A rebroadcast cannot authorize a signing retry.
 
 Only Executor accepts cancellation. Authorize it independently. An older transaction can still win. If a signed cancellation disappears from the pool, read the original record ID and the latest cancellation hash from `tx report`. Preview `tx rebroadcast` as shown above with the same cancellation authorization. Check the quoted fees and reservation, then add `--apply --operation-id "$OP_ID"` with a fresh ID. The returned hash must match `$CANCEL_HASH`. The signer is not called again. Automatic recovery never broadcasts a cancellation.
 
+If the cancellation signer lost its response, run the Executor report above. Use `Record.ID`, `SigningVersion` (one-based) and `SigningDigest` from that report and the original independent cancellation permission. Preview the interrupted request at its saved fees.
+
+```sh
+metis-executor tx resume-signing --config operator.json --nonce 7 \
+  --permission cancel.json --intent "$INTENT_ID" \
+  --version "$VERSION" --expected-digest "$DIGEST"
+```
+
+Check the quote, remaining `MaxSignAttempts` and reservation. Append `--apply --operation-id "$OP_ID"` with a fresh ID. Success returns the cancellation hash. If the operation stops again, inspect the latest report. Once signed bytes exist, use `tx rebroadcast` with their hash. Running `tx cancel` again requests a fee bump.
+
 Reconciliation requires no key or spending permission. To apply a reconciliation supply `--apply --operation-id` with a fresh ID. Unknown occupancy requires the consuming transaction, canonical receipt, actual fees and business observations. Keep the account paused if any evidence is unavailable.
 
-If an RPC is behind the last recorded inclusion or reports a nonce below `FirstNonce`, wait for it to catch up or switch to a synchronized endpoint. The worker returns `resample canonical head`, preserves recorded charges and retries without creating a new freeze. Existing freezes still require reconciliation.
+If the RPC head is behind a recorded inclusion, the Ethereum finalized tag is behind the saved checkpoint, or the observed nonce is below `FirstNonce`, wait for it to catch up or switch to a synchronized endpoint. The worker returns `resample canonical head`, preserves recorded charges and retries without creating a new freeze. Existing freezes still require reconciliation.
 
 After an Ethereum reorg, preview `metis-da tx reconcile` for the lowest unresolved nonce. Compare `Nonce`, `PendingNonce` and the frozen block in `Frozen`. Wait until the RPC head reaches `Frozen.Height`. A shorter view returns `resample canonical head` and keeps the account frozen. Once the canonical hash at that height differs from `Frozen.Head` and the unknown occupation has disappeared, apply the same command with a fresh operation ID. The publisher verifies the chain, checks pending transactions and confirms that the recorded head is no longer canonical before clearing `unknown_nonce`. A successful response reports `nextNonce`. A `history_conflict` remains frozen and requires investigation.
+
+A reorg can remove an external transaction and leave a gap below a signed publication. Inspect both nonces with `tx report`. The publisher keeps the higher liability and refuses another round for that position even with fresh authorization. If the external transaction returns, reconcile its canonical inclusion before recovering the higher transaction.
 
 If an external transaction consumed a Publisher nonce, reconcile it first. For a position still missing on chain after external consumption or a failed receipt, issue a new publication authorization ID distinct from the latest consumed round and run the publisher against the same journal. It checks coverage again before submitting at the next available nonce.
 

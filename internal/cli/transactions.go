@@ -18,11 +18,9 @@ type TransactionHandler func(context.Context, io.Writer, string, string, txmanag
 
 func Transactions(executor bool, run TransactionHandler) *cobra.Command {
 	group := Group("tx", "Inspect and recover the working account")
-	names := []txmanager.Action{txmanager.ActionInit, txmanager.ActionStatus, txmanager.ActionReport, txmanager.ActionReconcile, txmanager.Replay, txmanager.Replace}
+	names := []txmanager.Action{txmanager.ActionInit, txmanager.ActionStatus, txmanager.ActionReport, txmanager.ActionReconcile, txmanager.Replay, txmanager.Replace, txmanager.ActionResumeSigning}
 	if executor {
 		names = append(names, txmanager.ActionCancel)
-	} else {
-		names = append(names, txmanager.ActionResumeSigning)
 	}
 	for _, name := range names {
 		group.AddCommand(transactionCommand(name, executor, run))
@@ -67,12 +65,6 @@ func transactionCommand(name txmanager.Action, executor bool, run TransactionHan
 		if name == txmanager.ActionCancel || resume {
 			f.StringVar(&intent, "intent", "", "original intent ID")
 			RequireFlags(cmd, "intent")
-			if resume {
-				f.Uint64Var(&op.Version, "version", 0, "one-based signing version")
-				f.StringVar(&digest, "expected-digest", "", "frozen signing request digest")
-				f.BoolVar(&op.AcknowledgeDuplicate, "ack-duplicate-spend", false, "accept duplicate publication fees after a lost signing response")
-				RequireFlags(cmd, "version", "expected-digest", "ack-duplicate-spend")
-			}
 		} else {
 			f.StringVar(&hash, "expected-hash", "", "latest signed transaction hash")
 			RequireFlags(cmd, "expected-hash")
@@ -81,12 +73,27 @@ func transactionCommand(name txmanager.Action, executor bool, run TransactionHan
 			}
 		}
 	}
+	if resume {
+		f.Uint64Var(&op.Version, "version", 0, "one-based signing version")
+		f.StringVar(&digest, "expected-digest", "", "frozen signing request digest")
+		RequireFlags(cmd, "version", "expected-digest")
+		if executor {
+			cmd.Short = "Retry an interrupted cancellation signature at the saved fees"
+		} else {
+			cmd.Short = "Recover an interrupted publication after competing coverage"
+			f.BoolVar(&op.AcknowledgeDuplicate, "ack-duplicate-spend", false, "accept duplicate publication fees after a lost signing response")
+			RequireFlags(cmd, "ack-duplicate-spend")
+		}
+	}
 	cmd.RunE = WithSignals(func(cmd *cobra.Command, _ []string) error {
 		if spending && permit == "" {
 			return errors.New("spending permission required")
 		}
 		if op.Apply != (op.ID != "") {
 			return errors.New("use --apply and --operation-id together")
+		}
+		if resume && !executor && !op.AcknowledgeDuplicate {
+			return errors.New("publication signing recovery requires duplicate spending acknowledgement")
 		}
 		if err := parseOperationTarget(&op, hash, intent, digest); err != nil {
 			return err
@@ -101,8 +108,8 @@ func parseOperationTarget(op *txmanager.Operation, hash, intent, digest string) 
 		return errors.New("retirement requires an expected hash")
 	}
 	if op.Action == txmanager.ActionResumeSigning {
-		if !op.AcknowledgeDuplicate || op.Version == 0 || intent == "" {
-			return errors.New("signing recovery requires intent, version and duplicate spending acknowledgement")
+		if op.Version == 0 || intent == "" {
+			return errors.New("signing recovery requires intent and version")
 		}
 		if err := op.ExpectedDigest.UnmarshalText([]byte(digest)); err != nil {
 			return err

@@ -476,13 +476,18 @@ func (round *scanRound) process(ctx context.Context, job candidate) (bool, error
 		return false, err
 	}
 
-	data, err := round.calldata(ctx, job, [][]byte{raw}, []common.Hash{commit.Leaf})
-	if errors.Is(err, errWaiting) && !retryableIO(err) {
-		_, _ = fmt.Fprintf(w.diagnostics, "source nonce=%d: %v\n", item.Nonce, err)
-		return false, q.Update(domain, item, &retry, item.TransactionNonce, nil)
-	}
-	if err != nil {
-		return false, err
+	// Exact recovery uses the saved calldata. Only a new request or
+	// replacement needs an opening at the current origin.
+	var data []byte
+	if len(round.pending.Versions) == 0 || round.recovery == txmanager.Replace {
+		data, err = round.calldata(ctx, job, [][]byte{raw}, []common.Hash{commit.Leaf})
+		if errors.Is(err, errWaiting) && !retryableIO(err) {
+			_, _ = fmt.Fprintf(w.diagnostics, "source nonce=%d: %v\n", item.Nonce, err)
+			return false, q.Update(domain, item, &retry, item.TransactionNonce, nil)
+		}
+		if err != nil {
+			return false, err
+		}
 	}
 	tx, err := round.executionTx(ctx, round.manager, round.view, round.nonce, p, data, []common.Hash{commit.MessageID}, round.recovery == txmanager.Replace)
 	if errors.Is(err, txmanager.ErrBusy) {

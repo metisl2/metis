@@ -300,18 +300,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 		prior = balance(node.Head().ExecutionHash)
 	}
 	p := scheduler.Permission{CumulativeBudgetWei: big.NewInt(2e18), AcceptUnboundedDA: true, Authorization: common.HexToHash("0x01"), Expires: time.Now().Add(time.Hour), MaxNetworkFeeWei: big.NewInt(1e18), FeeCapWei: archived.GasFeeCap(), TipCapWei: archived.GasTipCap(), GasLimit: archived.Gas(), Tasks: []scheduler.Task{{AssetServiceGas: envelope.SourceFee.ServiceGasUnits, Call: scheduler.Prepared{To: cfg.Dispatcher, Data: archived.Data()}}}}
-	write := func(file string, v any) string {
-		t.Helper()
-		f := filepath.Join(t.TempDir(), file)
-		data, err := json.Marshal(v)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err = os.WriteFile(f, data, 0600); err != nil {
-			t.Fatal(err)
-		}
-		return f
-	}
+	write := archiveWriter(t)
 	// At the real pre-delivery CommonHead the full gas reservation alone
 	// fits this limit. Adding DA must keep the message unreserved and unsigned.
 	limited := p
@@ -483,6 +472,74 @@ func TestSignedBridgeArchive(t *testing.T) {
 		checkBudgetBlock("authorization_budget")
 		cfg.Indexed.Queue = t.TempDir()
 	}
+	freshPool := func(t *testing.T, denyOpening bool) (*txpool.Pool, string) {
+		t.Helper()
+		pool, err := txpool.New(node.InstalledView, new(uint64(0)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = pool.Close() })
+		rpc, err := metisrpc.NewServer(node.InstalledView, pool, auctionClock(open.OpenTime))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(rpc.Stop)
+		var handler stdhttp.Handler = rpc
+		if denyOpening {
+			handler = stdhttp.HandlerFunc(func(out stdhttp.ResponseWriter, req *stdhttp.Request) {
+				body, e := io.ReadAll(req.Body)
+				if e != nil {
+					t.Error(e)
+					return
+				}
+				if bytes.Contains(body, []byte(hexutil.Encode(authenticatedRootsSelector[:]))) {
+					stdhttp.Error(out, "root opening unavailable", stdhttp.StatusServiceUnavailable)
+					return
+				}
+				req.Body = io.NopCloser(bytes.NewReader(body))
+				rpc.ServeHTTP(out, req)
+			})
+		}
+		server := httptest.NewServer(handler)
+		t.Cleanup(server.Close)
+		return pool, server.URL
+	}
+	if cfg.Indexed != nil && len(raws) == 1 {
+		t.Run("single replay without root opening", func(t *testing.T) {
+			sc := cfg
+			sc.JournalRoot = t.TempDir()
+			idx := *cfg.Indexed
+			idx.Queue = t.TempDir()
+			sc.Indexed = &idx
+			initAccount(sc)
+			permit := p
+			permit.AllowRebroadcast = true
+			file := write("replay.json", permit)
+			monitor, e := telemetry.StartWorker("", sc.JournalRoot+".status.json", "executor")
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer monitor.Close()
+			for _, replay := range []bool{false, true} {
+				empty, url := freshPool(t, replay)
+				sc.RPC = url
+				w := worker{cfg: sc, permit: file, monitor: monitor, out: io.Discard, diagnostics: io.Discard}
+				if e := w.open(ctx); e != nil {
+					t.Fatal(e)
+				}
+				w.manager.Policy.Backoff = 0
+				err := w.cycle(ctx)
+				r, e := w.manager.Record(archived.Nonce())
+				w.client.Close()
+				if err = errors.Join(err, e, w.manager.Close()); err != nil {
+					t.Fatal(err)
+				}
+				if empty.PooledTransaction(archived.Hash()) == nil || len(r.Versions) != 1 || r.Versions[0].SigningAttempts != 1 || replay && r.Versions[0].Attempts != 2 {
+					t.Fatal("missing exact single send, replay", replay, w.recovery)
+				}
+			}
+		})
+	}
 	// An independent public pool must receive the same ordered prefix when a
 	// tighter byte or fee limit excludes the complete original transaction.
 	if cfg.Indexed != nil && len(raws) > 1 {
@@ -495,87 +552,82 @@ func TestSignedBridgeArchive(t *testing.T) {
 		if err = client.Client().CallContext(ctx, &estimate, "metis_estimateTransactionFees", sender, hexutil.Bytes(wire)); err != nil {
 			t.Fatal(err)
 		}
-		newPool := func(t *testing.T) (*txpool.Pool, string) {
-			t.Helper()
-			pool, err := txpool.New(node.InstalledView, new(uint64(0)))
-			if err != nil {
-				t.Fatal(err)
+		newPool := func(t *testing.T) (*txpool.Pool, string) { return freshPool(t, false) }
+		for _, lost := range []bool{false, true} {
+			name := "manual cancellation replay"
+			if lost {
+				name = "lost cancellation signature then replay"
 			}
-			t.Cleanup(func() { _ = pool.Close() })
-			rpc, err := metisrpc.NewServer(node.InstalledView, pool, auctionClock(open.OpenTime))
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(rpc.Stop)
-			server := httptest.NewServer(rpc)
-			t.Cleanup(server.Close)
-			return pool, server.URL
+			t.Run(name, func(t *testing.T) {
+				sc := cfg
+				sc.Indexed, sc.JournalRoot = nil, t.TempDir()
+				first, url := newPool(t)
+				sc.RPC = url
+				initAccount(sc)
+				config := write("original.json", sc)
+				if e := executionLoop(ctx, io.Discard, io.Discard, config, write("original-task.json", preparedPermit), time.Second, time.Minute, true); e != nil {
+					t.Fatal(e)
+				}
+				record := func() txmanager.Record {
+					t.Helper()
+					m, e := txmanager.ReadOnly(sc.JournalRoot, sc.Domain)
+					if e != nil {
+						t.Fatal(e)
+					}
+					r, e := m.Record(archived.Nonce())
+					if e = errors.Join(e, m.Close()); e != nil {
+						t.Fatal(e)
+					}
+					return r
+				}
+				r := record()
+				permit := preparedPermit
+				permit.Tasks = nil
+				permit.Authorization = common.Hash{2}
+				permit.Cancel = &scheduler.Cancellation{Nonce: archived.Nonce(), Intent: r.ID}
+				permit.FeeCapWei = new(big.Int).Lsh(p.FeeCapWei, 1)
+				permit.TipCapWei = new(big.Int).Lsh(p.TipCapWei, 1)
+				op := txmanager.Operation{Action: txmanager.ActionCancel, Nonce: archived.Nonce(), Intent: r.ID, Apply: true, ID: "cancel"}
+				signs := uint64(1)
+				if lost {
+					signs++
+					recoverLostCancellation(t, sc, permit, op, signing.Transaction{Key: key}, first, record)
+				} else if e := Transaction(ctx, io.Discard, config, write("cancel.json", permit), op); e != nil {
+					t.Fatal(e)
+				}
+				cancel := record().Versions[1]
+				tx := first.PooledTransaction(cancel.Hash)
+				if tx == nil {
+					t.Fatal("missing cancellation")
+				}
+				permit.FeeCapWei, permit.TipCapWei = tx.GasFeeCap(), tx.GasTipCap()
+				empty, url := newPool(t)
+				sc.RPC = url
+				config = write("restart.json", sc)
+				file := write("bounded-cancel.json", permit)
+				op = txmanager.Operation{Action: txmanager.Replay, Nonce: archived.Nonce(), ExpectedHash: cancel.Hash}
+				if e := Transaction(ctx, io.Discard, config, file, op); !errors.Is(e, txmanager.ErrBusy) {
+					t.Fatal("missing intent", e)
+				}
+				op.Intent = r.ID
+				wrong := permit
+				wrong.Authorization = common.Hash{3}
+				if e := Transaction(ctx, io.Discard, config, write("wrong.json", wrong), op); e == nil {
+					t.Fatal("changed authority")
+				}
+				if e := Transaction(ctx, io.Discard, config, file, op); e != nil || empty.PooledTransaction(cancel.Hash) != nil {
+					t.Fatal("preview", e)
+				}
+				op.Apply, op.ID = true, "replay-cancel"
+				if e := Transaction(ctx, io.Discard, config, file, op); e != nil {
+					t.Fatal(e)
+				}
+				after := record()
+				if len(after.Versions) != 2 || after.Versions[1].SigningAttempts != signs || after.Versions[1].Attempts != 2 || empty.PooledTransaction(cancel.Hash) == nil {
+					t.Fatal("cancellation was not replayed exactly")
+				}
+			})
 		}
-		t.Run("manual cancellation replay", func(t *testing.T) {
-			sc := cfg
-			sc.Indexed, sc.JournalRoot = nil, t.TempDir()
-			first, url := newPool(t)
-			sc.RPC = url
-			initAccount(sc)
-			config := write("original.json", sc)
-			if e := executionLoop(ctx, io.Discard, io.Discard, config, write("original-task.json", preparedPermit), time.Second, time.Minute, true); e != nil {
-				t.Fatal(e)
-			}
-			record := func() txmanager.Record {
-				t.Helper()
-				m, e := txmanager.ReadOnly(sc.JournalRoot, sc.Domain)
-				if e != nil {
-					t.Fatal(e)
-				}
-				r, e := m.Record(archived.Nonce())
-				if e = errors.Join(e, m.Close()); e != nil {
-					t.Fatal(e)
-				}
-				return r
-			}
-			r := record()
-			permit := preparedPermit
-			permit.Tasks = nil
-			permit.Authorization = common.Hash{2}
-			permit.Cancel = &scheduler.Cancellation{Nonce: archived.Nonce(), Intent: r.ID}
-			permit.FeeCapWei = new(big.Int).Lsh(p.FeeCapWei, 1)
-			permit.TipCapWei = new(big.Int).Lsh(p.TipCapWei, 1)
-			op := txmanager.Operation{Action: txmanager.ActionCancel, Nonce: archived.Nonce(), Intent: r.ID, Apply: true, ID: "cancel"}
-			if e := Transaction(ctx, io.Discard, config, write("cancel.json", permit), op); e != nil {
-				t.Fatal(e)
-			}
-			cancel := record().Versions[1]
-			tx := first.PooledTransaction(cancel.Hash)
-			if tx == nil {
-				t.Fatal("missing cancellation")
-			}
-			permit.FeeCapWei, permit.TipCapWei = tx.GasFeeCap(), tx.GasTipCap()
-			empty, url := newPool(t)
-			sc.RPC = url
-			config = write("restart.json", sc)
-			file := write("bounded-cancel.json", permit)
-			op = txmanager.Operation{Action: txmanager.Replay, Nonce: archived.Nonce(), ExpectedHash: cancel.Hash}
-			if e := Transaction(ctx, io.Discard, config, file, op); !errors.Is(e, txmanager.ErrBusy) {
-				t.Fatal("missing intent", e)
-			}
-			op.Intent = r.ID
-			wrong := permit
-			wrong.Authorization = common.Hash{3}
-			if e := Transaction(ctx, io.Discard, config, write("wrong.json", wrong), op); e == nil {
-				t.Fatal("changed authority")
-			}
-			if e := Transaction(ctx, io.Discard, config, file, op); e != nil || empty.PooledTransaction(cancel.Hash) != nil {
-				t.Fatal("preview", e)
-			}
-			op.Apply, op.ID = true, "replay-cancel"
-			if e := Transaction(ctx, io.Discard, config, file, op); e != nil {
-				t.Fatal(e)
-			}
-			after := record()
-			if len(after.Versions) != 2 || after.Versions[1].SigningAttempts != 1 || after.Versions[1].Attempts != 2 || empty.PooledTransaction(cancel.Hash) == nil {
-				t.Fatal("cancellation was not replayed exactly")
-			}
-		})
 		for _, capKind := range []string{"price", "total"} {
 			t.Run("capped automatic replacement "+capKind, func(t *testing.T) {
 				sc := cfg
@@ -1116,4 +1168,19 @@ func TestSignedBridgeArchive(t *testing.T) {
 		t.Logf("recipient=%s initial=%s final=%s principal=%s", recipient, prior, after, principal)
 	}
 	t.Logf("H%d/E%d tx=%s message=%s outcome=%s batch-earn=%s execution-fee=%s DA-fee=%s", height, view.Block.Number.Uint64(), archived.Hash(), id, result.Outcomes[id], result.EarnedWei, result.Record.Included.ExecutionFee, workerReceipt.DAFee)
+}
+
+func archiveWriter(t *testing.T) func(string, any) string {
+	return func(file string, v any) string {
+		t.Helper()
+		f := filepath.Join(t.TempDir(), file)
+		data, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(f, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
 }

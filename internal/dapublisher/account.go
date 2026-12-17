@@ -429,12 +429,12 @@ func (a *account) loadPosition(next uint64, walletErr error) (r txmanager.Record
 			o.adopt(next, prior)
 			return prior, nil
 		}
-	}
-	// Reconciliation can cross several re-included rounds between polls.
-	// Resolve renewal against the newest round, independently of which
-	// earlier request was last recovered.
-	if walletErr == nil && o.LatestNonce != nil && *o.LatestNonce < next {
-		o.Nonce = o.LatestNonce
+		// Otherwise the newest round controls renewal. It may already
+		// be consumed, or still be pending above an orphaned external
+		// nonce. In the latter case sendPosition must wait for the gap.
+		if o.LatestNonce != nil {
+			o.Nonce = o.LatestNonce
+		}
 	}
 	if o.Nonce != nil {
 		r, err = m.Record(*o.Nonce)

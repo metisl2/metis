@@ -41,6 +41,24 @@ func (m *Manager) Preview(ctx context.Context, c Chain, authorize Authorize, v V
 	if n != tx.Nonce() {
 		return nil, ErrBusy
 	}
+	// The latest signing digest identifies exact retries, even before a
+	// signature exists. Only a new request can take a fresh reservation.
+	r, err := reader.Record(n)
+	if err != nil && !errors.Is(err, pebble.ErrNotFound) {
+		return nil, err
+	}
+	if len(r.Versions) > 0 {
+		last := &r.Versions[len(r.Versions)-1]
+		if types.LatestSignerForChainID(m.domain.ChainID).Hash(tx) == last.Digest {
+			if last.Authorization != i.Authorization || last.Purpose != i.Purpose {
+				return nil, ErrBusy
+			}
+			if err := last.CheckSignLimit(m.Policy); err != nil {
+				return nil, err
+			}
+			return reader.recheck(ctx, v, i, tx, last)
+		}
+	}
 	return reader.authorizedReservation(ctx, v, i, tx, nil)
 }
 
@@ -132,6 +150,30 @@ func (r Record) InterruptedPublication() (uint64, common.Hash) {
 	return uint64(len(r.Versions)), last.Digest
 }
 
+// InterruptedCancellation is exposed only in the local operator report.
+// Once raw bytes exist the operator must target the signed hash instead.
+func (r Record) InterruptedCancellation() (uint64, common.Hash) {
+	if r.Included != nil || len(r.Versions) == 0 {
+		return 0, common.Hash{}
+	}
+	last := r.Versions[len(r.Versions)-1]
+	if last.Purpose != CancelPurpose || len(last.Raw) != 0 {
+		return 0, common.Hash{}
+	}
+	return uint64(len(r.Versions)), last.Digest
+}
+
+func (r Record) matchesSigningTarget(op Operation) bool {
+	var version uint64
+	var digest common.Hash
+	if op.AcknowledgeDuplicate {
+		version, digest = r.InterruptedPublication()
+	} else {
+		version, digest = r.InterruptedCancellation()
+	}
+	return version != 0 && op.Intent == r.ID && op.Version == version && op.ExpectedDigest == digest
+}
+
 func (m *Manager) Target(op Operation) (Record, error) {
 	next, err := m.nextNonce()
 	if err != nil {
@@ -155,8 +197,7 @@ func (m *Manager) Target(op Operation) (Record, error) {
 	}
 	last := r.Versions[len(r.Versions)-1]
 	if op.Action == ActionResumeSigning {
-		version, digest := r.InterruptedPublication()
-		if !op.AcknowledgeDuplicate || version == 0 || op.Intent != r.ID || op.Version != version || op.ExpectedDigest != digest {
+		if !r.matchesSigningTarget(op) {
 			return Record{}, ErrBusy
 		}
 		return r, nil
