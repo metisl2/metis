@@ -418,10 +418,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		active.BatchID = id
 		active.Nonce, active.ProvisionalNonce = &nonce, nil
 		for _, o := range []*publicationObservation{&watched, &active} {
-			if err = o.save(m); err != nil {
-				t.Fatal(err)
-			}
-			if err = m.Track(o.key(), true); err != nil {
+			if err = o.saveTracked(m, true); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -489,6 +486,58 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	if err = o.save(m); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("finalized watch survives intake failure", func(t *testing.T) {
+		check := func(e error) {
+			t.Helper()
+			if e != nil {
+				t.Fatal(e)
+			}
+		}
+		root := t.TempDir()
+		check(txmanager.Initialize(ctx, root, domain, client, v))
+		journal, e := txmanager.Open(root, domain, client, nil, nil)
+		check(e)
+		defer func() { _ = journal.Close() }()
+		waiting := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: view.SettlementTarget, BlobHashes: hashes}
+		check(waiting.saveTracked(journal, true))
+		check(journal.Close())
+		journal, e = txmanager.Open(root, domain, client, nil, nil)
+		check(e)
+		monitor, e := telemetry.StartWorker("", filepath.Join(root, "status.json"), "publisher")
+		check(e)
+		defer monitor.Close()
+		inbox := filepath.Join(root, "inbox")
+		check(os.WriteFile(inbox, []byte("not a directory"), 0600))
+		worker := account{Domain: domain, TaskDirectory: inbox, client: client, view: view, manager: journal}
+		var after string
+		e = worker.round(ctx, nil, &after, monitor)
+		if pathErr, ok := errors.AsType[*os.PathError](e); !ok || pathErr.Path != inbox {
+			t.Errorf("missing inbox failure: %v", e)
+		}
+		check(journal.Close())
+		journal, e = txmanager.Open(root, domain, client, nil, nil)
+		check(e)
+		check(waiting.load(journal))
+		watched, e := journal.NextTask("")
+		check(e)
+		if watched != "" || waiting.Included == nil || waiting.Included.TxHash != external.Hash() || waiting.LastCheckedAt.IsZero() {
+			t.Fatal("lost final observation or retained completed watch", watched, waiting.Included)
+		}
+		// A second task needs Prepared. Both failures must be reported and
+		// the unfinished task must remain in the observation rotation.
+		worker.manager = journal
+		other := publicationObservation{BatchID: common.Hash{5}, Publisher: sender, Network: view.Network, Target: view.SettlementTarget}
+		check(other.saveTracked(journal, true))
+		e = worker.round(ctx, nil, &after, monitor)
+		if pathErr, ok := errors.AsType[*os.PathError](e); !ok || pathErr.Path != inbox || !strings.Contains(e.Error(), "requires a Prepared URL") {
+			t.Fatal("lost combined errors", e)
+		}
+		watched, e = journal.NextTask("")
+		check(e)
+		if watched != other.key() {
+			t.Fatal("lost unfinished task", watched)
+		}
+	})
 	approve := func(t *testing.T, a *account, permit Permission) {
 		t.Helper()
 		data, err := json.Marshal(permit)

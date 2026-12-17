@@ -2,6 +2,7 @@ package executorrun
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"math/big"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient/simulated"
@@ -22,6 +24,7 @@ import (
 	"github.com/metisl2/metis/internal/signing"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol/bridge"
+	metisrpc "github.com/metisl2/metis/rpc"
 	"github.com/metisl2/metis/txmanager"
 )
 
@@ -261,6 +264,48 @@ func TestPreparedOccupiesIndexedReservation(t *testing.T) {
 	if err != nil || next != 8 || r.Included == nil || r.Included.Hash != hash || r.Intent.Messages[0] != intent.Messages[0] {
 		t.Fatal("lost Prepared inclusion", err)
 	}
+	t.Run("unconsumed receipt before next batch", func(t *testing.T) {
+		check := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		msg := scheduler.Message{ID: intent.Messages[0], SourceDomain: domain, MessageType: bridge.GenericCallKind}
+		sibling := msg
+		sibling.SourceNonce, sibling.ID = 1, common.Hash{4}
+		messages := []scheduler.Message{msg, sibling}
+		q, e := scheduler.OpenQueue(t.TempDir(), account)
+		check(e)
+		defer func() { _ = q.Close() }()
+		marks := []scheduler.Reservation{{Domain: domain, Due: scheduler.Due{ProposedMessage: msg.ID}}}
+		check(q.Reserve(marks, now.Add(time.Hour), 7))
+		// No Dispatcher call was made by the Geth transfer. Supply the
+		// Metis receipt fields and a zero outcome in the account report.
+		total := new(big.Int).Add(r.Included.ExecutionFee, big.NewInt(17))
+		saved := receiptReport{Record: r, Outcomes: map[common.Hash]*big.Int{msg.ID: new(big.Int)}, NetworkReceipt: &metisrpc.FeeReceipt{TransactionHash: hash, BlockHash: r.Included.Block, DAFee: (*hexutil.Big)(big.NewInt(17)), TotalNetworkFee: (*hexutil.Big)(total)}}
+		data, e := json.Marshal(saved)
+		check(e)
+		check(m.Settle(7, data))
+		round := scanRound{worker: &worker{}, manager: m, queue: q, nonce: next, now: now, receipts: make(map[uint64]receiptReport)}
+		bad := msg
+		bad.ID = common.Hash{9}
+		if _, e = round.restoreMessages(ctx, []scheduler.Message{bad, sibling}); !errors.Is(e, errQueueProposal) {
+			t.Fatal("displaced mismatched proposal", e)
+		}
+		_, e = round.restoreMessages(ctx, messages)
+		check(e)
+		old, e := q.Settled(hash, msg.ID)
+		check(e)
+		if old.Block != r.Included.Block || old.Outcome != scheduler.Unconsumed || old.ExecutionFeeWei != r.Included.ExecutionFee.String() || old.DAFeeWei != "17" || old.EarnedWei != "0" {
+			t.Fatal("lost network charges", old)
+		}
+		held, e := q.ReservedBatch(next)
+		check(e)
+		if len(held) != 2 || held[0].Due.Nonce != 0 || held[1].Due.Nonce != 1 {
+			t.Fatal("missing next batch", held)
+		}
+	})
 }
 
 func TestInterruptedReservationRetryBeforeNonceReuse(t *testing.T) {

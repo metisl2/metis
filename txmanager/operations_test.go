@@ -10,8 +10,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/cockroachdb/pebble/v2"
+	"github.com/cockroachdb/pebble/v2/vfs"
+	"github.com/cockroachdb/pebble/v2/vfs/errorfs"
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -99,5 +103,61 @@ func TestRetirementAfterExternalReorg(t *testing.T) {
 	r.PastInclusions = append(r.PastInclusions, Inclusion{Hash: local})
 	if err := check(); !errors.Is(err, ErrBusy) {
 		t.Fatal("ignored prior local inclusion", err)
+	}
+}
+
+// Reopen just the synced bytes at each WAL boundary during finalization.
+// A crash must never leave a stale task outside the watch rotation.
+func TestTrackedTaskCrash(t *testing.T) {
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	open := func(fs vfs.FS) *Manager {
+		db, err := pebble.Open("journal", &pebble.Options{FS: fs})
+		check(err)
+		return &Manager{db: db}
+	}
+	fs := vfs.NewCrashableMem()
+	var mu sync.Mutex
+	var cuts []*vfs.MemFS
+	m := open(errorfs.Wrap(fs, errorfs.InjectorFunc(func(op errorfs.Op) error {
+		if (op.Kind == errorfs.OpFileSync || op.Kind == errorfs.OpFileSyncData) && strings.HasSuffix(op.Path, ".log") {
+			mu.Lock()
+			cuts = append(cuts, fs.CrashClone(vfs.CrashCloneCfg{}))
+			mu.Unlock()
+		}
+		return nil
+	})))
+	const key = "publication/position"
+	check(m.SaveTrackedTask(key, []byte("pending"), true))
+	mu.Lock()
+	cuts = nil
+	mu.Unlock()
+	check(m.SaveTrackedTask(key, []byte("final"), false))
+	mu.Lock()
+	snapshots := append(cuts, fs.CrashClone(vfs.CrashCloneCfg{}))
+	cuts = nil
+	mu.Unlock()
+	check(m.Close())
+	if len(snapshots) < 2 {
+		t.Fatal("missed WAL sync")
+	}
+	for i, snapshot := range snapshots {
+		recovered := open(snapshot)
+		task, err := recovered.Task(key)
+		check(err)
+		watch, err := recovered.NextTask("")
+		check(err)
+		check(recovered.Close())
+		if i == len(snapshots)-1 {
+			if string(task) != "final" || watch != "" {
+				t.Fatal("lost final observation", string(task), watch)
+			}
+		} else if string(task) != "pending" || watch != key {
+			t.Fatal("partial finalization", string(task), watch)
+		}
 	}
 }

@@ -1218,6 +1218,75 @@ func TestSignedBridgeArchive(t *testing.T) {
 				})
 			}
 		}
+		if !mixed && len(batch.Ranges) == 2 {
+			t.Run("active batch preserves earlier receipts", func(t *testing.T) {
+				check := func(e error) {
+					t.Helper()
+					if e != nil {
+						t.Fatal(e)
+					}
+				}
+				observer := w
+				idx := *cfg.Indexed
+				idx.Queue, idx.ScanLimit = t.TempDir(), 1
+				observer.cfg.Indexed = &idx
+				observer.manager = m
+				observer.recovery = txmanager.Replay
+				check(observer.settle(ctx, archived.Nonce(), io.Discard))
+				// Recover the first two positions as one request. The third
+				// message has an independent receipt behind an unsigned prefix.
+				prefix := batch
+				prefix.Roots, prefix.Ranges = batch.Roots[:1], batch.Ranges[:1]
+				data, e := method.Inputs.Pack(prefix)
+				check(e)
+				next := archived.Nonce() + 1
+				tx := types.NewTx(&types.DynamicFeeTx{Nonce: next, ChainID: cfg.Domain.ChainID, To: &cfg.Dispatcher, Data: append(method.ID, data...)})
+				wire, e := tx.MarshalBinary()
+				check(e)
+				record, e := m.Record(archived.Nonce())
+				check(e)
+				pending := txmanager.Record{Intent: txmanager.Intent{Messages: record.Intent.Messages[:2]}, Versions: []txmanager.Version{{Unsigned: wire}}}
+				last, lastID, e := bridge.DecodeAppended(cfg.Source, raws[2])
+				check(e)
+				x, e := indexer.Open(idx.Directory)
+				check(e)
+				defer func() { _ = x.Close() }()
+				q, e := scheduler.OpenQueue(idx.Queue, cfg.Domain)
+				check(e)
+				check(q.Discover(d, last.SourceNonce+1, last.SourceNonce+1, future))
+				rows, e := q.Ready(d, future, 8)
+				check(e)
+				// The first binding is not due when recovery takes ownership.
+				later := future.Add(time.Hour)
+				prior := archived.Nonce()
+				check(q.Update(d, rows[envelope.SourceNonce], &later, &prior, nil))
+				check(q.Update(d, rows[last.SourceNonce], &future, &prior, nil))
+				for range 5 {
+					round := scanRound{worker: &observer, index: x, queue: q, manager: m, view: view, nonce: next, pending: pending, now: future, receipts: make(map[uint64]receiptReport), permission: scheduler.Permission{MaxMessages: 1}}
+					check(round.resolveOrigin(ctx))
+					jobs, e := round.due()
+					check(e)
+					jobs, e = round.reconcileDue(ctx, jobs)
+					check(e)
+					check(round.schedule(ctx, jobs))
+				}
+				check(q.Close())
+				q, e = scheduler.OpenQueue(idx.Queue, cfg.Domain)
+				check(e)
+				defer func() { _ = q.Close() }()
+				held, e := q.ReservedBatch(next)
+				check(e)
+				if len(held) != 2 {
+					t.Fatal("lost active batch", held)
+				}
+				for _, id := range []common.Hash{commitments.MessageID, lastID.MessageID} {
+					settled, e := q.Settled(archived.Hash(), id)
+					if e != nil || settled.Block != view.Block.Hash() || settled.Message != id {
+						t.Error("lost old settlement", id, e)
+					}
+				}
+			})
+		}
 		if recoveredQueue != "" {
 			recovered := w
 			idx := *cfg.Indexed

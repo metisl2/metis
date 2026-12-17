@@ -140,10 +140,7 @@ func (a *account) acceptTask(name string, permission *Permission) error {
 	if err = o.load(a.manager); err != nil {
 		return err
 	}
-	if err = o.save(a.manager); err != nil {
-		return err
-	}
-	if err = a.manager.Track(o.key(), true); err != nil {
+	if err = o.saveTracked(a.manager, true); err != nil {
 		return err
 	}
 	a.intake.State = "accepted"
@@ -292,7 +289,7 @@ func (a *account) publishResult(out io.Writer, t Task, err error) error {
 	}{t.BatchID, t.Index, a.task.Included.TxHash, snapshot.Pending != 0 || snapshot.Frozen != nil})
 }
 
-func (a *account) round(ctx context.Context, t *Task, after *string, monitor *telemetry.Worker) error {
+func (a *account) round(ctx context.Context, t *Task, after *string, monitor *telemetry.Worker) (result error) {
 	a.task = nil
 	if err := a.sample(ctx); err != nil {
 		return err
@@ -306,6 +303,7 @@ func (a *account) round(ctx context.Context, t *Task, after *string, monitor *te
 		return a.process(ctx, *t, n, errors.Join(walletErr, e), txmanager.Operation{})
 	}
 	ingestErr := a.ingest()
+	defer func() { result = errors.Join(ingestErr, result) }()
 	if walletErr == nil {
 		r, err := a.manager.Record(n)
 		if err == nil && r.Intent.Publication != nil {
@@ -324,7 +322,7 @@ func (a *account) round(ctx context.Context, t *Task, after *string, monitor *te
 	}
 	key, err := a.manager.NextTask(*after)
 	if err != nil || key == "" {
-		return errors.Join(primaryErr, walletErr, e, err, ingestErr)
+		return errors.Join(primaryErr, walletErr, e, err)
 	}
 	*after = key
 	if a.task != nil && key == a.task.key() {

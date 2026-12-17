@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/protocol/bridge"
@@ -178,7 +179,7 @@ func TestRestoreBatchAcrossDiscoveryCursor(t *testing.T) {
 		{Domain: domain, Due: Due{Nonce: 3}},
 	}
 	later := now.Add(time.Minute)
-	if err := q.RestoreBatch(items, later, 7); err != nil {
+	if err := q.RestoreBatch(items, later, 7, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := q.Close(); err != nil {
@@ -205,8 +206,42 @@ func TestRestoreBatchAcrossDiscoveryCursor(t *testing.T) {
 		{Domain: domain, Due: Due{Nonce: 1}},
 		{Domain: domain, Due: Due{Nonce: 3}},
 	}
-	if err := q.RestoreBatch(again, later, 8); err != nil {
+	// A missing report for the second position must leave both bindings
+	// untouched, including the first position's staged settlement.
+	missing := errors.New("missing account report")
+	resolve := func(i int, old Due) (*Settlement, error) {
+		if *old.TransactionNonce != 7 || old.Nonce != again[i].Due.Nonce {
+			t.Fatal("wrong predecessor", old)
+		}
+		if i == 1 && missing != nil {
+			return nil, missing
+		}
+		return &Settlement{Message: common.Hash{byte(old.Nonce)}, Transaction: common.Hash{7}, Outcome: Unconsumed, ExecutionFeeWei: "15"}, nil
+	}
+	if err := q.RestoreBatch(again, later, 8, resolve); !errors.Is(err, missing) {
 		t.Fatal(err)
+	}
+	if _, err := q.Settled(common.Hash{7}, common.Hash{1}); !errors.Is(err, pebble.ErrNotFound) {
+		t.Fatal("partial settlement", err)
+	}
+	before, err := q.Ready(domain, later, 6)
+	if err != nil || len(before) != 3 {
+		t.Fatal(before, err)
+	}
+	for _, row := range before {
+		if row.TransactionNonce == nil || *row.TransactionNonce != 7 {
+			t.Fatal("partial rebind", row)
+		}
+	}
+	missing = nil
+	if err := q.RestoreBatch(again, later, 8, resolve); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range again {
+		prior, e := q.Settled(common.Hash{7}, common.Hash{byte(row.Due.Nonce)})
+		if e != nil || prior.Outcome != Unconsumed || prior.ExecutionFeeWei != "15" {
+			t.Fatal(prior, e)
+		}
 	}
 	rows, err := q.Ready(domain, later, 6)
 	if err != nil || len(rows) != 3 || rows[2].Nonce != 3 || rows[2].TransactionNonce == nil || *rows[2].TransactionNonce != 8 {
@@ -243,7 +278,7 @@ func TestRestoreBatchReplacesStaleDomain(t *testing.T) {
 			t.Fatal(err)
 		}
 		stale := []Reservation{{Domain: a}, {Domain: a, Due: Due{Nonce: 1}}}
-		if err := q.RestoreBatch(stale, later, 7); err != nil {
+		if err := q.RestoreBatch(stale, later, 7, nil); err != nil {
 			t.Fatal(err)
 		}
 		if err := q.Reserve(stale, later, 7); err != nil {
@@ -273,7 +308,7 @@ func TestRestoreBatchReplacesStaleDomain(t *testing.T) {
 		t.Fatal(err)
 	}
 	current := []Reservation{{Domain: b}, {Domain: b, Due: Due{Nonce: 1}}}
-	if err := q.RestoreBatch(current, now, 7); err != nil {
+	if err := q.RestoreBatch(current, now, 7, nil); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := q.Ready(a, later, 3)
@@ -283,7 +318,7 @@ func TestRestoreBatchReplacesStaleDomain(t *testing.T) {
 	if err := q.RetryBatch(7, later); err != nil {
 		t.Fatal(err)
 	}
-	if err := q.RestoreBatch(current, now, 7); err != nil {
+	if err := q.RestoreBatch(current, now, 7, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, item := range current {
@@ -325,7 +360,19 @@ func TestRestoreBatchChecksLiveRows(t *testing.T) {
 				t.Fatal(err)
 			}
 			restoreAt := later.Add(500 * time.Millisecond)
-			if err := q.RestoreBatch(positions, restoreAt, 7); err != nil {
+			if tc.owner != nil {
+				if err := q.RestoreBatch(positions, restoreAt, 7, nil); !errors.Is(err, txmanager.ErrBusy) {
+					t.Fatal("overwrote later owner", err)
+				}
+				rows, e := q.Ready(domain, start, 2)
+				if e != nil || len(rows) != 2 || rows[tc.member].TransactionNonce == nil || *rows[tc.member].TransactionNonce != other {
+					t.Fatal("changed later reservation", rows, e)
+				}
+				if err := q.Update(domain, rows[tc.member], tc.at, nil, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := q.RestoreBatch(positions, restoreAt, 7, nil); err != nil {
 				t.Fatal(err)
 			}
 			for _, item := range positions {

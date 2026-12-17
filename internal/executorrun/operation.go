@@ -411,18 +411,13 @@ func (w *worker) reserveManualBatch(ctx context.Context, v txmanager.View, r txm
 	if err := w.authorize(ctx, v, r.Intent, tx); err != nil {
 		return err
 	}
-	marks := make([]scheduler.Reservation, len(w.indexedMessages))
-	for i, msg := range w.indexedMessages {
-		marks[i] = scheduler.Reservation{Domain: msg.SourceDomain, Due: scheduler.Due{Nonce: msg.SourceNonce}}
-	}
 	q, err := scheduler.OpenQueue(cfg.Indexed.Queue, cfg.Domain)
 	if err != nil {
 		return err
 	}
 	now := time.Now()
-	if err = w.verifyProposals(q, nil, nonce, marks, r.Intent.Messages); err == nil {
-		err = q.RestoreBatch(marks, now, nonce)
-	}
+	round := scanRound{worker: w, manager: w.manager, queue: q, nonce: nonce, now: now, receipts: make(map[uint64]receiptReport)}
+	marks, err := round.restoreMessages(ctx, w.indexedMessages)
 	if err == nil {
 		err = q.Reserve(marks, now.Add(time.Duration(cfg.Indexed.RetrySeconds)*time.Second), nonce)
 	}

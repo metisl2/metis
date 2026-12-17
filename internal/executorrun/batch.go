@@ -33,7 +33,7 @@ func (round *scanRound) tryBatch(ctx context.Context, jobs []candidate) (bool, e
 	}
 	permit := round.permission
 	if len(frozen) > 1 {
-		reserved, err := round.restoreBatch()
+		reserved, err := round.restoreBatch(ctx)
 		if err != nil {
 			return true, err
 		}
@@ -48,7 +48,7 @@ func (round *scanRound) tryBatch(ctx context.Context, jobs []candidate) (bool, e
 }
 
 // The original request retains the source positions even after a fee bump or cancellation.
-func (round *scanRound) restoreBatch() ([]scheduler.Reservation, error) {
+func (round *scanRound) restoreBatch(ctx context.Context) ([]scheduler.Reservation, error) {
 	if len(round.pending.Versions) == 0 {
 		return nil, errors.New("missing original batch request")
 	}
@@ -61,7 +61,7 @@ func (round *scanRound) restoreBatch() ([]scheduler.Reservation, error) {
 		return nil, err
 	}
 	frozen := round.pending.Intent.Messages
-	rows := make([]scheduler.Reservation, 0, len(frozen))
+	messages := make([]scheduler.Message, 0, len(frozen))
 	for _, part := range parts {
 		stream, ok := round.streams[part.domain]
 		if !ok {
@@ -72,19 +72,40 @@ func (round *scanRound) restoreBatch() ([]scheduler.Reservation, error) {
 			if err != nil {
 				return nil, err
 			}
-			if len(rows) >= len(frozen) || ids.MessageID != frozen[len(rows)] || env.SourceNonce >= stream.root.RootGlobalCount {
+			if len(messages) >= len(frozen) || ids.MessageID != frozen[len(messages)] || env.SourceNonce >= stream.root.RootGlobalCount {
 				return nil, errors.New("journal batch differs from frozen intent or source")
 			}
-			rows = append(rows, scheduler.Reservation{Domain: part.domain, Due: scheduler.Due{Nonce: env.SourceNonce}})
+			messages = append(messages, scheduler.Message{Envelope: env, ID: ids.MessageID})
 		}
 	}
-	if len(rows) != len(frozen) {
+	if len(messages) != len(frozen) {
 		return nil, errors.New("incomplete journal batch")
 	}
-	if err := round.verifyProposals(round.queue, round.index, round.nonce, rows, frozen); err != nil {
+	return round.restoreMessages(ctx, messages)
+}
+
+// Both manual and automatic recovery must settle displaced rows, including
+// rows that have not reached their retry deadline or discovery page.
+func (round *scanRound) restoreMessages(ctx context.Context, messages []scheduler.Message) ([]scheduler.Reservation, error) {
+	rows := make([]scheduler.Reservation, len(messages))
+	for i, msg := range messages {
+		rows[i] = scheduler.Reservation{Domain: msg.SourceDomain, Due: scheduler.Due{Nonce: msg.SourceNonce}}
+	}
+	if err := round.verifyProposals(round.queue, round.index, round.nonce, rows, messageIDs(messages)); err != nil {
 		return nil, err
 	}
-	return rows, round.queue.RestoreBatch(rows, round.now, round.nonce)
+	resolve := func(i int, old scheduler.Due) (*scheduler.Settlement, error) {
+		msg := messages[i]
+		r, err := round.binding(old, msg.ID)
+		if err != nil || r == nil {
+			return nil, err
+		}
+		if r.Included == nil {
+			return nil, txmanager.ErrBusy
+		}
+		return round.messageSettlement(ctx, *old.TransactionNonce, *r, msg.Envelope, msg.ID)
+	}
+	return rows, round.queue.RestoreBatch(rows, round.now, round.nonce, resolve)
 }
 
 func (round *scanRound) planBatch(ctx context.Context, permit scheduler.Permission, jobs []candidate) (bool, error) {

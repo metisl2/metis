@@ -394,15 +394,8 @@ func (q *Queue) update(domain common.Hash, old Due, at *time.Time, txNonce *uint
 	if err := b.Delete(dueKey(domain, old), nil); err != nil {
 		return err
 	}
-	if settled != nil {
-		raw, err := json.Marshal(settled)
-		if err != nil {
-			return err
-		}
-		key := append(append([]byte("receipt/"), settled.Transaction[:]...), settled.Message[:]...)
-		if err = b.Set(key, raw, nil); err != nil {
-			return err
-		}
+	if err := storeSettlement(b, settled); err != nil {
+		return err
 	}
 	if at != nil {
 		d := Due{Nonce: old.Nonce, At: millis(*at)}
@@ -414,6 +407,18 @@ func (q *Queue) update(domain common.Hash, old Due, at *time.Time, txNonce *uint
 		return err
 	}
 	return b.Commit(pebble.Sync)
+}
+
+func storeSettlement(b *pebble.Batch, settled *Settlement) error {
+	if settled == nil {
+		return nil
+	}
+	raw, err := json.Marshal(settled)
+	if err != nil {
+		return err
+	}
+	key := append(append([]byte("receipt/"), settled.Transaction[:]...), settled.Message[:]...)
+	return b.Set(key, raw, nil)
 }
 
 func (q *Queue) Settled(hash, message common.Hash) (Settlement, error) {
@@ -457,9 +462,14 @@ func (q *Queue) matchesBatch(stored, items []Reservation, nonce uint64) (bool, e
 	return true, nil
 }
 
+// ResolvePrior returns the prior transaction's settlement for the selected
+// message index, or nil for a verified proposal that never became its owner.
+type ResolvePrior func(index int, prior Due) (*Settlement, error)
+
 // RestoreBatch preserves the retry deadline only for the journal's ordered
 // positions. A crash before journal submission can leave a different batch at N.
-func (q *Queue) RestoreBatch(items []Reservation, next time.Time, nonce uint64) error {
+// Commit earlier settlements and new bindings together, even for future rows.
+func (q *Queue) RestoreBatch(items []Reservation, next time.Time, nonce uint64, resolve ResolvePrior) error {
 	stored, err := q.ReservedBatch(nonce)
 	if err != nil {
 		return err
@@ -491,7 +501,7 @@ func (q *Queue) RestoreBatch(items []Reservation, next time.Time, nonce uint64) 
 			}
 		}
 		// Earlier restores can already have queued positions beyond the cursor.
-		if err := q.deleteDuePositions(b, domain, positions); err != nil {
+		if err := q.deleteDuePositions(b, domain, positions, nonce, resolve); err != nil {
 			return err
 		}
 	}
@@ -500,16 +510,16 @@ func (q *Queue) RestoreBatch(items []Reservation, next time.Time, nonce uint64) 
 
 // After a crash before signing, a narrower scan can reuse this nonce
 // for just one row. Release the other positions in the same WAL write.
-func (q *Queue) releaseUnselected(b *pebble.Batch, stored, items []Reservation, next time.Time, nonce uint64) (map[common.Hash]map[uint64]bool, error) {
-	byDomain := make(map[common.Hash]map[uint64]bool)
-	for _, item := range items {
+func (q *Queue) releaseUnselected(b *pebble.Batch, stored, items []Reservation, next time.Time, nonce uint64) (map[common.Hash]map[uint64]int, error) {
+	byDomain := make(map[common.Hash]map[uint64]int)
+	for i, item := range items {
 		if byDomain[item.Domain] == nil {
-			byDomain[item.Domain] = make(map[uint64]bool)
+			byDomain[item.Domain] = make(map[uint64]int)
 		}
-		byDomain[item.Domain][item.Due.Nonce] = true
+		byDomain[item.Domain][item.Due.Nonce] = i
 	}
 	for _, old := range stored {
-		if byDomain[old.Domain][old.Due.Nonce] {
+		if _, selected := byDomain[old.Domain][old.Due.Nonce]; selected {
 			continue
 		}
 		if err := q.releaseStale(b, old, next, nonce); err != nil {
@@ -534,7 +544,7 @@ func (q *Queue) releaseStale(b *pebble.Batch, old Reservation, next time.Time, n
 }
 
 // Due keys sort by time first. Only queue reconstruction needs this scan.
-func (q *Queue) deleteDuePositions(b *pebble.Batch, domain common.Hash, positions map[uint64]bool) error {
+func (q *Queue) deleteDuePositions(b *pebble.Batch, domain common.Hash, positions map[uint64]int, nonce uint64, resolve ResolvePrior) error {
 	prefix := duePrefix(domain)
 	iter, err := q.db.NewIter(&pebble.IterOptions{LowerBound: prefix})
 	if err != nil {
@@ -547,10 +557,28 @@ func (q *Queue) deleteDuePositions(b *pebble.Batch, domain common.Hash, position
 			return errors.New("invalid due index")
 		}
 		n := binary.BigEndian.Uint64(key[len(prefix)+8:])
-		if positions[n] {
-			if err := b.Delete(key, nil); err != nil {
+		index, selected := positions[n]
+		if !selected {
+			continue
+		}
+		prior := Due{Nonce: n, At: binary.BigEndian.Uint64(key[len(prefix):])}
+		if err := prior.decodeValue(iter.Value()); err != nil {
+			return err
+		}
+		if owner := prior.TransactionNonce; owner != nil && *owner != nonce {
+			if *owner > nonce || resolve == nil {
+				return txmanager.ErrBusy
+			}
+			settled, err := resolve(index, prior)
+			if err != nil {
 				return err
 			}
+			if err := storeSettlement(b, settled); err != nil {
+				return err
+			}
+		}
+		if err := b.Delete(key, nil); err != nil {
+			return err
 		}
 	}
 	return iter.Error()

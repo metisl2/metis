@@ -136,7 +136,7 @@ func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.
 	}
 	if w.recovery == txmanager.Wait {
 		if len(round.pending.Intent.Messages) > 1 {
-			_, err = round.restoreBatch()
+			_, err = round.restoreBatch(ctx)
 		}
 		return errors.Join(permitErr, err)
 	}
@@ -246,9 +246,10 @@ func (round *scanRound) openEthereum(ctx context.Context) error {
 
 func (round *scanRound) due() ([]candidate, error) {
 	w, cfg, q, now := round.worker, round.cfg.Indexed, round.queue, round.now
-	// Without spending, ready rows remain at the front indefinitely.
-	// Walk the due snapshot across polls so they cannot hide receipts.
-	if !round.observing {
+	// Recovery owns the whole pending batch independently of this page.
+	// Even an active replay can stall on a narrower permit or retry deadline.
+	pageReceipts := round.observing || len(round.pending.Intent.Messages) > 1
+	if !pageReceipts {
 		w.observeAfter = nil
 	}
 	if w.observeAfter == nil {
@@ -297,7 +298,7 @@ func (round *scanRound) due() ([]candidate, error) {
 	})
 	jobs := all[:min(uint64(len(all)), cfg.ScanLimit)]
 	w.observeAfter = nil
-	if round.observing && uint64(len(jobs)) == cfg.ScanLimit {
+	if pageReceipts && uint64(len(jobs)) == cfg.ScanLimit {
 		last := jobs[len(jobs)-1]
 		w.observeAfter = &scheduler.Reservation{Domain: last.root.SourceDomain, Due: last.item}
 	}
@@ -312,32 +313,73 @@ func (round *scanRound) domainRoot(domain common.Hash) (bridge.RootIdentity, err
 	return r, err
 }
 
-func (round *scanRound) reconcileMessage(ctx context.Context, item *scheduler.Due, domain common.Hash, env bridge.Envelope, commit bridge.Commitments) (bool, error) {
-	w, m, q, retry := round.worker, round.manager, round.queue, round.retry
-	if item.TransactionNonce == nil {
-		return false, nil
-	}
+// A nil record means the proposal was never owned by a journal request.
+func (round *scanRound) binding(item scheduler.Due, id common.Hash) (*txmanager.Record, error) {
+	m := round.manager
 	r, err := m.Record(*item.TransactionNonce)
 	if err != nil && !errors.Is(err, pebble.ErrNotFound) {
-		return false, err
+		return nil, err
 	}
 	// Prepared can take the nonce after an interrupted Indexed reservation.
 	// Only detach a different local intent if the saved proposal still
 	// identifies this exact source message.
 	proposed := item.ProposedMessage != (common.Hash{})
-	if proposed && item.ProposedMessage != commit.MessageID {
-		return false, errQueueProposal
+	if proposed && item.ProposedMessage != id {
+		return nil, errQueueProposal
 	}
-	member := slices.Contains(r.Intent.Messages, commit.MessageID)
+	member := slices.Contains(r.Intent.Messages, id)
 	if len(r.Versions) == 0 || proposed && !member {
 		if err != nil && *item.TransactionNonce != round.nonce {
-			return false, txmanager.ErrUnknownNonce
+			return nil, txmanager.ErrUnknownNonce
 		}
 		if frozen, e := m.Frozen(); e != nil {
-			return false, e
+			return nil, e
 		} else if frozen != nil {
-			return false, txmanager.ErrUnknownNonce
+			return nil, txmanager.ErrUnknownNonce
 		}
+		return nil, nil
+	}
+	if !member {
+		return nil, errors.New("queue member differs from nonce journal")
+	}
+	return &r, nil
+}
+
+func (round *scanRound) messageSettlement(ctx context.Context, nonce uint64, r txmanager.Record, env bridge.Envelope, id common.Hash) (*scheduler.Settlement, error) {
+	w, m := round.worker, round.manager
+	var err error
+	result, ok := round.receipts[nonce]
+	if !ok {
+		result, err = w.queueReceipt(ctx, m, nonce, r)
+		if err != nil {
+			return nil, err
+		}
+		round.receipts[nonce] = result
+	}
+	earned := new(big.Int)
+	if amount := result.MessageEarned[id]; amount != nil {
+		earned = amount
+	}
+	if earned.Sign() != 0 && earned.Cmp(env.SourceFee.AmountWei) != 0 {
+		return nil, errors.New("fee ledger accrual differs from authenticated source fee")
+	}
+	outcome, err := scheduler.MessageOutcome(env.MessageType, result.Outcomes[id])
+	if err != nil {
+		return nil, err
+	}
+	return &scheduler.Settlement{Message: id, Transaction: r.Included.Hash, Block: r.Included.Block, Outcome: outcome, ExecutionFeeWei: r.Included.ExecutionFee.String(), DAFeeWei: result.NetworkReceipt.DAFee.ToInt().String(), EarnedWei: earned.String()}, nil
+}
+
+func (round *scanRound) reconcileMessage(ctx context.Context, item *scheduler.Due, domain common.Hash, env bridge.Envelope, commit bridge.Commitments) (bool, error) {
+	w, q, retry := round.worker, round.queue, round.retry
+	if item.TransactionNonce == nil {
+		return false, nil
+	}
+	r, err := round.binding(*item, commit.MessageID)
+	if err != nil {
+		return false, err
+	}
+	if r == nil {
 		released, err := q.ReleaseUnsigned(domain, *item)
 		if err != nil {
 			return false, err
@@ -349,41 +391,21 @@ func (round *scanRound) reconcileMessage(ctx context.Context, item *scheduler.Du
 		item.ProposedMessage = common.Hash{}
 		return false, nil
 	}
-	if !member {
-		return false, errors.New("queue member differs from nonce journal")
-	}
 	if r.Included == nil {
 		return false, nil
 	}
-
-	result, ok := round.receipts[*item.TransactionNonce]
-	if !ok {
-		result, err = w.queueReceipt(ctx, m, *item.TransactionNonce, r)
-		if err != nil {
-			return false, err
-		}
-		round.receipts[*item.TransactionNonce] = result
-	}
-	earned := new(big.Int)
-	if amount := result.MessageEarned[commit.MessageID]; amount != nil {
-		earned = amount
-	}
-	if earned.Sign() != 0 && earned.Cmp(env.SourceFee.AmountWei) != 0 {
-		return false, errors.New("fee ledger accrual differs from authenticated source fee")
-	}
-	outcome, err := scheduler.MessageOutcome(env.MessageType, result.Outcomes[commit.MessageID])
+	settled, err := round.messageSettlement(ctx, *item.TransactionNonce, *r, env, commit.MessageID)
 	if err != nil {
 		return false, err
 	}
-	settled := scheduler.Settlement{Message: commit.MessageID, Transaction: r.Included.Hash, Block: r.Included.Block, Outcome: outcome, ExecutionFeeWei: r.Included.ExecutionFee.String(), DAFeeWei: result.NetworkReceipt.DAFee.ToInt().String(), EarnedWei: earned.String()}
 	var again *time.Time
-	if outcome == scheduler.Unconsumed {
+	if settled.Outcome == scheduler.Unconsumed {
 		again = &retry
 	}
-	if err = q.Update(domain, *item, again, nil, &settled); err != nil {
+	if err = q.Update(domain, *item, again, nil, settled); err != nil {
 		return false, err
 	}
-	_, _ = fmt.Fprintf(w.out, "source nonce=%d outcome=%d earned=%s executionFee=%s daFee=%s\n", item.Nonce, outcome, settled.EarnedWei, settled.ExecutionFeeWei, settled.DAFeeWei)
+	_, _ = fmt.Fprintf(w.out, "source nonce=%d outcome=%d earned=%s executionFee=%s daFee=%s\n", item.Nonce, settled.Outcome, settled.EarnedWei, settled.ExecutionFeeWei, settled.DAFeeWei)
 	return true, nil
 }
 

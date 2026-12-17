@@ -382,13 +382,23 @@ func (m *Manager) SaveTask(key string, b []byte) error {
 	return m.db.Set(taskKey(key), b, pebble.Sync)
 }
 
-// Track stores a small task reference independently of the signed payloads.
-func (m *Manager) Track(key string, active bool) error {
-	k := []byte(watchPrefix + key)
-	if !active {
-		return m.db.Delete(k, pebble.Sync)
+// SaveTrackedTask publishes the observation and its watch membership in
+// one synced write. A stopped watch always has its final observation.
+func (m *Manager) SaveTrackedTask(key string, data []byte, active bool) error {
+	b := m.db.NewBatch()
+	defer func() { _ = b.Close() }()
+	if err := b.Set(taskKey(key), data, nil); err != nil {
+		return err
 	}
-	return m.db.Set(k, nil, pebble.Sync)
+	k := []byte(watchPrefix + key)
+	if active {
+		if err := b.Set(k, nil, nil); err != nil {
+			return err
+		}
+	} else if err := b.Delete(k, nil); err != nil {
+		return err
+	}
+	return b.Commit(pebble.Sync)
 }
 
 func (m *Manager) NextTask(after string) (string, error) {

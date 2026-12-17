@@ -375,13 +375,11 @@ func (a *account) process(ctx context.Context, t Task, next uint64, walletErr er
 	if err = o.load(m); err != nil {
 		return err
 	}
-	if err = o.save(m); err != nil {
+	if err = o.saveTracked(m, true); err != nil {
 		return err
 	}
-	if err = m.Track(o.key(), true); err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, o.save(m)) }()
+	watch := true
+	defer func() { err = errors.Join(err, o.saveTracked(m, watch)) }()
 
 	r, err := a.loadPosition(next, walletErr)
 	if err != nil {
@@ -403,7 +401,7 @@ func (a *account) process(ctx context.Context, t Task, next uint64, walletErr er
 				return e
 			}
 			if final.Number.Uint64() >= o.Included.BlockNumber && (r.Included == nil || final.Number.Uint64() >= r.Included.Height) {
-				return m.Track(o.key(), false)
+				watch = false
 			}
 		}
 		return nil

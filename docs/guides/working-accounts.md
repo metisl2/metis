@@ -20,7 +20,7 @@ metis-executor tx init --config operator.json
 
 ## Normal operation
 
-Run each worker separately. Enqueue only requested positions. Duplicate submissions of the same task are idempotent. Use a dedicated incoming directory. Enqueue confirms a directory write. Check the latest receipt in `task.Intake` for the batch and index. A waiting entry stays queued, an accepted entry is tracked in the journal, and a rejected entry is renamed with a `.rejected` suffix. Inspect rejected entries before resubmitting.
+Run each worker separately. Enqueue only requested positions. Duplicate submissions of the same task are idempotent. Use a dedicated incoming directory. Enqueue confirms a directory write. Check the latest receipt in `task.Intake` for the batch and index. A waiting entry stays queued, an accepted entry is tracked in the journal, and a rejected entry is renamed with a `.rejected` suffix. Inspect rejected entries before resubmitting. If the worker reports an intake error, check the incoming directory and file permissions even if tracked positions are still advancing.
 
 ```sh
 metis-da publisher run --config publisher.json --permission publication-permit.json
@@ -88,7 +88,7 @@ Check the quote, remaining `MaxSignAttempts` and reservation. Append `--apply --
 
 Reconciliation requires no key or spending permission. To apply a reconciliation supply `--apply --operation-id` with a fresh ID. Unknown occupancy requires the consuming transaction, canonical receipt, actual fees and business observations. The coordinator searches backwards from the current head. For a recent occupation, a node with limited state history can suffice. If the transaction predates the available window, switch to an endpoint with the required history and repeat reconciliation. Keep the account paused if any evidence is unavailable.
 
-An Indexed Executor can settle a delayed queue row from the account report saved by the worker. If the report is missing, the RPC must still serve the receipt and Dispatcher state at the inclusion block. Investigate any disagreement between the saved report and journal before resuming.
+An Indexed Executor can settle a delayed queue row from the account report saved by the worker. If the report is missing, the RPC must still serve the receipt and Dispatcher state at the inclusion block. Batch recovery keeps earlier bindings until their receipts can be saved. If historical state is unavailable and no report exists, restore RPC access to the inclusion block and retry. Investigate any disagreement between the saved report and journal before resuming.
 
 If the RPC head is behind a recorded inclusion, the Ethereum finalized tag is behind the saved checkpoint, or the observed nonce is below `FirstNonce`, wait for it to catch up or switch to a synchronized endpoint. The worker returns `resample canonical head`, preserves recorded charges and retries without creating a new freeze. A delayed receipt for a local transaction can resolve an unknown occupation on the original history once the pool checks pass.
 

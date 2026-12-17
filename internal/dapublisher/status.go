@@ -99,6 +99,14 @@ func (o *publicationObservation) save(m *txmanager.Manager) error {
 	return m.SaveTask(o.key(), b)
 }
 
+func (o *publicationObservation) saveTracked(m *txmanager.Manager, active bool) error {
+	b, err := json.Marshal(o)
+	if err != nil {
+		return err
+	}
+	return m.SaveTrackedTask(o.key(), b, active)
+}
+
 func (o *publicationObservation) reconcile(receipt *types.Receipt) {
 	now := time.Now().UTC()
 	o.LastCheckedAt = now
