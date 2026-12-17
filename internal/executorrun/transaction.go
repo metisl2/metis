@@ -48,6 +48,8 @@ const poolTransactionLimit = 128 << 10
 const signatureEncodingGrowth = 2*common.HashLength + 1
 
 type worker struct {
+	preview                          bool
+	budgetBlock                      error
 	recovery                         txmanager.Action
 	manager                          *txmanager.Manager
 	monitor                          *telemetry.Worker
@@ -113,6 +115,7 @@ func (w *worker) authorize(ctx context.Context, view txmanager.View, intent txma
 	if w.manager != nil {
 		err := w.manager.CheckSpend(ctx, view, intent, tx)
 		if errors.Is(err, txmanager.ErrBudget) {
+			w.budgetBlock = err
 			return fmt.Errorf("%w: %w", errWaiting, err)
 		}
 		return err
@@ -408,13 +411,20 @@ func (w *worker) open(ctx context.Context) (result error) {
 
 func (w *worker) cycle(ctx context.Context) (result error) {
 	w.recovery = ""
+	w.budgetBlock = nil
 	defer func() {
 		enabled := false
 		if w.permit != "" {
 			_, e := w.readPermit()
 			enabled = e == nil && w.recovery != txmanager.Wait
 		}
-		result = errors.Join(result, w.monitor.Publish(w.manager, w.cfg.DailyBudgetWei, w.cfg.BalanceWarningWei, nil, enabled, result))
+		// A spending refusal is a normal wait for the scheduler, but operators
+		// must see it when no other eligible transaction could be submitted.
+		status := result
+		if status == nil {
+			status = w.budgetBlock
+		}
+		result = errors.Join(result, w.monitor.Publish(w.manager, w.cfg.DailyBudgetWei, w.cfg.BalanceWarningWei, nil, enabled, status))
 	}()
 	manager, cfg := w.manager, w.cfg
 	_, view, err := w.head(ctx)
@@ -548,6 +558,9 @@ func (w *worker) prepared(ctx context.Context, manager *txmanager.Manager, view 
 		}
 		intent := txmanager.Intent{Purpose: purpose, Profile: cfg.ProtocolProfile, Authorization: p.Authorization, Messages: messageIDs(j.messages)}
 		hash, err := manager.Submit(ctx, view, intent, tx, replace)
+		if err == nil || errors.Is(err, txmanager.ErrBudget) {
+			w.budgetBlock = err
+		}
 		if errors.Is(err, errWaiting) || errors.Is(err, txmanager.ErrBudget) || errors.Is(err, txmanager.ErrBusy) {
 			_, _ = fmt.Fprintf(w.diagnostics, "%s: %v\n", j.messages[0].ID, err)
 			continue

@@ -96,6 +96,12 @@ func TestRecoveryClock(t *testing.T) {
 	check(59, true, true, Wait)
 	check(60, true, true, Replace)
 	check(60, true, false, Wait)
+	v.Attempts = 1
+	v.UnseenSince = now
+	check(59, true, true, Replay)
+	check(60, true, true, Replace)
+	check(60, true, false, Replay)
+	v.UnseenSince = time.Time{}
 	v.History[0].Result = Underpriced
 	check(29, true, true, Wait)
 	check(30, true, true, Replace)

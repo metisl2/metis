@@ -225,7 +225,9 @@ if (action === "init") {
   const first = !initialize
     ? load(config).Domain.FirstNonce
     : await l2.getTransactionCount({ address: worker });
-  save(config, {
+  // Publish worker.json only once its account journal has been initialized.
+  const candidate = initialize ? "worker.init.json" : config;
+  save(candidate, {
     RPC: endpoint("sequencer-a"),
     JournalRoot: path("worker-nonces"),
     DispatcherArtifact: "contracts/out/L2BridgeDispatcher.sol/L2BridgeDispatcher.json",
@@ -279,10 +281,8 @@ if (action === "init") {
     GasLimit: 8000000,
   });
   if (initialize) {
-    const result = spawnSync(path("metis-executor"), ["tx", "init", "--config", path(config)], {
-      stdio: "inherit",
-    });
-    assert.equal(result.status, 0);
+    run(path("metis-executor"), ["tx", "init", "--config", path(candidate)], { stdio: "inherit" });
+    renameSync(path(candidate), path(config));
   }
   const stores = load("stores.json");
   save("executor.json", {

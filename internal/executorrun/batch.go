@@ -327,6 +327,9 @@ func (round *scanRound) submitReserved(ctx context.Context, marks []scheduler.Re
 		return common.Hash{}, err
 	}
 	hash, err := round.manager.Submit(ctx, round.view, intent, tx, round.replace)
+	if err == nil {
+		round.budgetBlock = nil
+	}
 	failures := marks[0].Due.Failures
 	if retryableIO(err) && !errors.Is(ctx.Err(), context.Canceled) {
 		return common.Hash{}, round.queue.RetryBatch(round.nonce, round.ioRetryAt(failures))

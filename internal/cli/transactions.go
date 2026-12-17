@@ -52,24 +52,28 @@ func transactionCommand(name txmanager.Action, cancel bool, run TransactionHandl
 	if name != txmanager.ActionInit && name != txmanager.ActionReport {
 		f.BoolVar(&op.Apply, "apply", false, "apply the operation")
 		f.StringVar(&op.ID, "operation-id", "", "unique operation ID")
-		if name == txmanager.ActionReconcile && !cancel {
-			f.BoolVar(&op.RetireUnexposed, "retire-unexposed", false, "attest that no version left local custody and retire the covered position")
-			f.StringVar(&hash, "expected-hash", "", "current version hash")
-			cmd.MarkFlagsRequiredTogether("retire-unexposed", "expected-hash")
-		}
-		if name != txmanager.ActionReconcile {
-			f.StringVar(&permit, "permission", "", "spending permission")
-			RequireFlags(cmd, "permission")
-			if name == txmanager.ActionCancel {
-				f.StringVar(&intent, "intent", "", "original intent ID")
-				RequireFlags(cmd, "intent")
-			} else {
-				f.StringVar(&hash, "expected-hash", "", "current version hash")
-				RequireFlags(cmd, "expected-hash")
-			}
+	}
+	if name == txmanager.ActionReconcile && !cancel {
+		f.BoolVar(&op.RetireUnexposed, "retire-unexposed", false, "attest that no version left local custody and retire the covered position")
+		f.StringVar(&hash, "expected-hash", "", "current version hash")
+		cmd.MarkFlagsRequiredTogether("retire-unexposed", "expected-hash")
+	}
+	spending := name == txmanager.Replay || name == txmanager.Replace || name == txmanager.ActionCancel
+	if spending {
+		f.StringVar(&permit, "permission", "", "spending permission")
+		RequireFlags(cmd, "permission")
+		if name == txmanager.ActionCancel {
+			f.StringVar(&intent, "intent", "", "original intent ID")
+			RequireFlags(cmd, "intent")
+		} else {
+			f.StringVar(&hash, "expected-hash", "", "latest signed transaction hash")
+			RequireFlags(cmd, "expected-hash")
 		}
 	}
 	cmd.RunE = WithSignals(func(cmd *cobra.Command, _ []string) error {
+		if spending && permit == "" {
+			return errors.New("spending permission required")
+		}
 		if op.Apply != (op.ID != "") {
 			return errors.New("use --apply and --operation-id together")
 		}

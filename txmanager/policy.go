@@ -249,16 +249,18 @@ func (r Record) Decide(now time.Time, p Policy, allowReplay, allowReplace, overB
 	}
 	stale := !v.AcceptedAt.IsZero() && now.Sub(v.AcceptedAt) >= p.StaleAfter
 	unseen := !v.UnseenSince.IsZero() && now.Sub(v.UnseenSince) >= p.Backoff
-	if allowReplay && unseen && !overBase && last.Result == Accepted && v.Attempts <= p.MaxRebroadcasts && !now.Before(v.NextReplay) {
-		return Replay
+	// An evicted transaction can fail preflight indefinitely (e.g. an
+	// expired proof). Such failures never consume a broadcast attempt.
+	if (stale || overBase || last.Result == Underpriced) && allowReplace && r.AutoReplacements < p.MaxAutoReplacements && now.Sub(since) >= p.BumpCooldown {
+		return Replace
 	}
-	if stale || overBase || last.Result == Underpriced {
-		if allowReplace && r.AutoReplacements < p.MaxAutoReplacements && now.Sub(since) >= p.BumpCooldown {
-			return Replace
-		}
+	if !allowReplay || overBase || v.Attempts > p.MaxRebroadcasts || now.Before(v.NextReplay) {
 		return Wait
 	}
-	if allowReplay && (last.Result == Unknown || last.Result == Insufficient || unseen && (last.Result == LowNonce || last.Result == HighNonce)) && v.Attempts <= p.MaxRebroadcasts && !now.Before(v.NextReplay) {
+	if unseen && last.Result == Accepted {
+		return Replay
+	}
+	if !stale && (last.Result == Unknown || last.Result == Insufficient || unseen && (last.Result == LowNonce || last.Result == HighNonce)) {
 		return Replay
 	}
 	return Wait

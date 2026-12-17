@@ -98,6 +98,9 @@ func Run(ctx context.Context, out, diagnostics io.Writer, file, permission strin
 	if cfg.Execution != nil {
 		wg.Go(func() {
 			executionErr = executionLoop(ctx, out, diagnostics, cfg.Execution.Config, permission, interval, workTimeout, once)
+			if executionErr != nil && ctx.Err() == nil && cfg.Proof != nil {
+				_, _ = fmt.Fprintf(diagnostics, "execution service stopped: %s\n", txmanager.Reason(executionErr))
+			}
 		})
 	}
 	wg.Wait()

@@ -39,7 +39,7 @@ func Transaction(ctx context.Context, out io.Writer, file, permit string, op txm
 	if err != nil {
 		return err
 	}
-	w := worker{cfg: cfg, permit: permit, out: out, diagnostics: io.Discard}
+	w := worker{preview: !op.Apply, cfg: cfg, permit: permit, out: out, diagnostics: io.Discard}
 	if op.Action == txmanager.ActionInit {
 		c, err := policy.Dial(ctx, cfg.RPC)
 		if err != nil {
@@ -153,7 +153,8 @@ func (w *worker) runOperation(ctx context.Context, out io.Writer, op txmanager.O
 		return w.cancelOperation(ctx, out, op, p, r, v, old)
 	}
 	tx := old
-	if op.Action == txmanager.Replace {
+	action := r.ManualAction(op.Action)
+	if action == txmanager.Replace {
 		tx, err = w.repriceOperation(ctx, v, p, r, old)
 		if err != nil {
 			return err
@@ -187,7 +188,7 @@ func (w *worker) runOperation(ctx context.Context, out io.Writer, op txmanager.O
 			return err
 		}
 	}
-	hash, err := m.Submit(ctx, v, r.Intent, tx, op.Action == txmanager.Replace)
+	hash, err := m.Submit(ctx, v, r.Intent, tx, action == txmanager.Replace)
 	if err != nil {
 		return err
 	}

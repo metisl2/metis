@@ -19,6 +19,8 @@ func TestWorkingAccountCommands(t *testing.T) {
 			args     []string
 			accepted bool
 		}{
+			{[]string{"replace", "--nonce", "0", "--config", "account", "--permission=", "--expected-hash", common.Hash{1}.Hex(), "--apply", "--operation-id", "r"}, false},
+			{[]string{"rebroadcast", "--nonce", "0", "--config", "account", "--permission=", "--expected-hash", common.Hash{1}.Hex()}, false},
 			{[]string{"init", "--config", "account"}, true},
 			{[]string{"report", "--nonce", "0", "--config", "account"}, true},
 			{[]string{"report", "--nonce", "0", "--config", "account", "--apply"}, false},

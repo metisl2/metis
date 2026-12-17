@@ -316,6 +316,20 @@ func TestSignedBridgeArchive(t *testing.T) {
 	limited := p
 	limited.MaxNetworkFeeWei = new(big.Int).Mul(archived.GasFeeCap(), new(big.Int).SetUint64(archived.Gas()))
 	cfgFileForPolicy := write("config.json", cfg)
+	checkBudgetBlock := func(reason string) {
+		t.Helper()
+		file := cfg.StatusFile
+		if file == "" {
+			file = cfg.JournalRoot + ".status.json"
+		}
+		status, e := jsonfile.Read[struct {
+			CanObserve, CanSend bool
+			LastError           string
+		}](file)
+		if e != nil || !status.CanObserve || status.CanSend || status.LastError != reason {
+			t.Fatalf("expected %s with observation still active, got %+v: %v", reason, status, e)
+		}
+	}
 	if token == addresses.SystemAddresses.L2NativeReserve {
 		// Inject a reserve read fault at the exact parent while preserving real
 		// mapping, dispatcher, authorized calldata, CommonHead and pool behavior.
@@ -373,13 +387,14 @@ func TestSignedBridgeArchive(t *testing.T) {
 		if err = recover(); err != nil {
 			t.Fatal(err)
 		}
-		limitedPermit := p
-		limitedPermit.CumulativeBudgetWei = big.NewInt(1)
-		if err = executionLoop(ctx, io.Discard, io.Discard, faultFile, write("cumulative.json", limitedPermit), time.Second, time.Minute, true); err != nil {
-			t.Fatal(err)
-		}
 	}
 
+	limitedPermit := p
+	limitedPermit.CumulativeBudgetWei = big.NewInt(1)
+	if err = executionLoop(ctx, io.Discard, io.Discard, cfgFileForPolicy, write("cumulative.json", limitedPermit), time.Second, time.Minute, true); err != nil {
+		t.Fatal(err)
+	}
+	checkBudgetBlock("authorization_budget")
 	strict := p
 	strict.AcceptUnboundedDA = false
 	if err = executionLoop(ctx, io.Discard, io.Discard, cfgFileForPolicy, write("strict.json", strict), time.Second, time.Minute, true); err == nil || !strings.Contains(err.Error(), "explicit acceptance") {
@@ -388,6 +403,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 	if err = executionLoop(ctx, io.Discard, io.Discard, cfgFileForPolicy, write("limit.json", limited), time.Second, time.Minute, true); err != nil {
 		t.Fatal(err)
 	}
+	checkBudgetBlock("budget")
 	scarceGas := p
 	scarceGas.GasLimit = 21000
 	if err = executionLoop(ctx, io.Discard, io.Discard, cfgFileForPolicy, write("gas.json", scarceGas), time.Second, time.Minute, true); err != nil {
@@ -456,6 +472,15 @@ func TestSignedBridgeArchive(t *testing.T) {
 			p.MaxMessages = uint64(len(raws))
 		}
 		p.Indexed = true
+		// A rejected indexed scan must remain observable even though it
+		// defers rows and completes the scheduling cycle successfully.
+		blocked := p
+		blocked.CumulativeBudgetWei = new(big.Int)
+		if err = executionLoop(ctx, io.Discard, io.Discard, write("blocked-index.json", cfg), write("blocked-permit.json", blocked), time.Second, time.Minute, true); err != nil {
+			t.Fatal(err)
+		}
+		checkBudgetBlock("authorization_budget")
+		cfg.Indexed.Queue = t.TempDir()
 	}
 	// An independent public pool must receive the same ordered prefix when a
 	// tighter byte or fee limit excludes the complete original transaction.

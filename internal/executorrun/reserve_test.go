@@ -78,6 +78,11 @@ func TestBatchReserveIsolation(t *testing.T) {
 		return scheduler.Message{Payload: payload, ID: common.Hash{id}, Asset: bridge.AssetTransfer{AssetId: asset, MappingVersion: 1, Amount: big.NewInt(amount)}}
 	}
 	first, second, other := message(1, common.Hash{1}, 6), message(2, common.Hash{2}, 6), message(3, mint, 100)
+	w.preview = true
+	if err := w.checkReserves(t.Context(), view, []scheduler.Message{first, second}); !errors.Is(err, errWaiting) {
+		t.Fatal("preview did not report shortfall", err)
+	}
+	w.preview = false
 	if err := w.checkReserves(t.Context(), view, []scheduler.Message{first, first, other}); err != nil {
 		t.Fatal("duplicate or mint charged", err)
 	}
@@ -91,5 +96,9 @@ func TestBatchReserveIsolation(t *testing.T) {
 		if err := w.checkReserves(t.Context(), view, []scheduler.Message{msg}); !errors.Is(err, errWaiting) {
 			t.Fatal("single release bypassed quarantine", err)
 		}
+	}
+	w.preview = true
+	if err := w.checkReserves(t.Context(), view, []scheduler.Message{first}); !errors.Is(err, errWaiting) {
+		t.Fatal("preview ignored existing quarantine", err)
 	}
 }

@@ -409,20 +409,9 @@ func (q *Queue) RestoreBatch(items []Reservation, next time.Time, nonce uint64) 
 	}
 	b := q.db.NewBatch()
 	defer func() { _ = b.Close() }()
-	byDomain := make(map[common.Hash]map[uint64]bool)
-	for _, item := range items {
-		if byDomain[item.Domain] == nil {
-			byDomain[item.Domain] = make(map[uint64]bool)
-		}
-		byDomain[item.Domain][item.Due.Nonce] = true
-	}
-	for _, old := range stored {
-		if byDomain[old.Domain][old.Due.Nonce] {
-			continue
-		}
-		if err := q.releaseStale(b, old, next, nonce); err != nil {
-			return err
-		}
+	byDomain, err := q.releaseUnselected(b, stored, items, next, nonce)
+	if err != nil {
+		return err
 	}
 	for domain, positions := range byDomain {
 		cursor, err := q.discovered(domain)
@@ -442,6 +431,27 @@ func (q *Queue) RestoreBatch(items []Reservation, next time.Time, nonce uint64) 
 		}
 	}
 	return writeReservation(b, items, next, nonce, 0)
+}
+
+// After a crash before signing, a narrower scan can reuse this nonce
+// for just one row. Release the other positions in the same WAL write.
+func (q *Queue) releaseUnselected(b *pebble.Batch, stored, items []Reservation, next time.Time, nonce uint64) (map[common.Hash]map[uint64]bool, error) {
+	byDomain := make(map[common.Hash]map[uint64]bool)
+	for _, item := range items {
+		if byDomain[item.Domain] == nil {
+			byDomain[item.Domain] = make(map[uint64]bool)
+		}
+		byDomain[item.Domain][item.Due.Nonce] = true
+	}
+	for _, old := range stored {
+		if byDomain[old.Domain][old.Due.Nonce] {
+			continue
+		}
+		if err := q.releaseStale(b, old, next, nonce); err != nil {
+			return nil, err
+		}
+	}
+	return byDomain, nil
 }
 
 // Only release a row still held by this reservation. A scan without a
@@ -489,6 +499,15 @@ func (q *Queue) Reserve(items []Reservation, next time.Time, nonce uint64) error
 	}
 	b := q.db.NewBatch()
 	defer func() { _ = b.Close() }()
+	stored, err := q.ReservedBatch(nonce)
+	if err != nil {
+		return err
+	}
+	if len(stored) > 0 {
+		if _, err = q.releaseUnselected(b, stored, items, next, nonce); err != nil {
+			return err
+		}
+	}
 	return writeReservation(b, items, next, nonce, failures)
 }
 

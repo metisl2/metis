@@ -98,6 +98,43 @@ func TestTerminalMessageKind(t *testing.T) {
 	}
 }
 
+func TestReserveSingleAfterInterruptedBatch(t *testing.T) {
+	dir := t.TempDir()
+	account := txmanager.Domain{Genesis: common.Hash{1}, ChainID: big.NewInt(1), Sender: common.Address{9}}
+	domain := common.Hash{2}
+	now := time.Unix(100, 0)
+	q, err := OpenQueue(dir, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := []Reservation{{Domain: domain}, {Domain: domain, Due: Due{Nonce: 1}}}
+	if err = q.Reserve(items, now, 7); err != nil {
+		t.Fatal(err)
+	}
+	if err = q.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// No signing request survived. A one-row scan now selects only the first message.
+	q, err = OpenQueue(dir, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = q.Close() }()
+	rows, err := q.Ready(domain, now, 1)
+	if err != nil || len(rows) != 1 {
+		t.Fatal(rows, err)
+	}
+	rows[0].TransactionNonce = nil
+	if err = q.Reserve([]Reservation{{Domain: domain, Due: rows[0]}}, now, 7); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = q.Ready(domain, now, 2)
+	if err != nil || len(rows) != 2 || rows[0].TransactionNonce == nil || *rows[0].TransactionNonce != 7 || rows[1].TransactionNonce != nil {
+		t.Fatal("unselected message still bound to single transaction", rows, err)
+	}
+}
+
 func TestRestoreBatchAcrossDiscoveryCursor(t *testing.T) {
 	dir := t.TempDir()
 	account := txmanager.Domain{Genesis: common.Hash{1}, ChainID: big.NewInt(1), Sender: common.Address{9}}

@@ -273,7 +273,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	hashes := sidecar.BlobHashes()
-	manifest := da.BatchManifest{EncodedLength: 1, BlobHashesRoot: da.BlobHashRoot(hashes)}
+	manifest := da.BatchManifest{NetworkInstanceID: view.Network, EncodedLength: 1, BlobHashesRoot: da.BlobHashRoot(hashes)}
 	id, err := manifest.ID()
 	if err != nil {
 		t.Fatal(err)
@@ -361,7 +361,9 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		}
 		defer monitor.Close()
 		a := account{Domain: domain, TaskDirectory: t.TempDir(), client: client, view: view, manager: m}
-		watched := publicationObservation{BatchID: common.Hash{8}, Publisher: sender, Target: view.SettlementTarget, Network: view.Network, BlobHashes: hashes}
+		// The worker stopped between saving this position and writing
+		// its signing request. Another position acquired the nonce.
+		watched := publicationObservation{Nonce: &nonce, BatchID: common.Hash{8}, Publisher: sender, Target: view.SettlementTarget, Network: view.Network, BlobHashes: hashes}
 		active := watched
 		active.BatchID = id
 		active.Nonce = &nonce
@@ -379,7 +381,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if err = watched.load(m); err != nil || watched.LastCheckedAt.IsZero() || a.task.BatchID != id || backend.broadcasts != 2 {
+		if err = watched.load(m); err != nil || watched.Nonce != nil || watched.LastCheckedAt.IsZero() || a.task.BatchID != id || backend.broadcasts != 2 {
 			t.Fatal("stalled coverage", err)
 		}
 	})
@@ -545,7 +547,9 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	if err != nil || snap.Counters.CanonicalFeeWei.Int64() != 173072 || snap.Counters.Inclusion != 1 {
 		t.Fatal("external charge attributed to worker", err)
 	}
-	t.Run("manual duplicate spend", func(t *testing.T) {
+	newAccount := func(t *testing.T) (*account, Permission) {
+		t.Helper()
+		backend.logs = nil
 		dir := t.TempDir()
 		nonce = uint64(backend.nonce)
 		if err := txmanager.Initialize(ctx, dir, domain, client, v); err != nil {
@@ -553,25 +557,30 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		}
 		budget := big.NewInt(1000000000)
 		task := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: view.SettlementTarget, Nonce: &nonce, Authorization: intent.Authorization, BlobHashes: hashes, BatchHashes: hashes}
-		a := account{Domain: domain, DailyBudgetWei: budget, MinBalanceWei: new(big.Int), client: client, view: view, task: &task, manual: true, permit: filepath.Join(dir, "permit")}
+		a := account{JournalRoot: dir, Domain: domain, DailyBudgetWei: budget, MinBalanceWei: new(big.Int), client: client, view: view, task: &task, manual: true, permit: filepath.Join(dir, "permit")}
 		permit := Permission{Target: task.Target, FirstIndex: &task.Index, LastIndex: &task.Index, Authorization: intent.Authorization, Expires: time.Now().Add(time.Hour), GasLimit: 60000, FeeCapWei: budget, TipCapWei: budget, BlobFeeCapWei: budget, CumulativeBudgetWei: budget, MaxNetworkFeeWei: budget}
-		approve := func(allow bool) {
-			permit.AllowDuplicateSpend = allow
-			data, err := json.Marshal(permit)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err = os.WriteFile(a.permit, data, 0600); err != nil {
-				t.Fatal(err)
-			}
-		}
 		m, err := txmanager.Open(dir, domain, client, signer, a.authorize)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer func() { _ = m.Close() }()
 		a.manager = m
-		approve(false)
+		t.Cleanup(func() { _ = a.manager.Close() })
+		return &a, permit
+	}
+	approve := func(t *testing.T, a *account, permit Permission) {
+		t.Helper()
+		data, err := json.Marshal(permit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(a.permit, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("manual duplicate spend", func(t *testing.T) {
+		a, permit := newAccount(t)
+		m, task := a.manager, a.task
+		approve(t, a, permit)
 		before := backend.broadcasts
 		original, err := m.Submit(ctx, v, intent, build(2), false)
 		if err == nil || backend.broadcasts != before+1 {
@@ -581,7 +590,8 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if _, err = m.Submit(ctx, v, intent, build(5), true); err == nil || backend.broadcasts != before+1 {
 			t.Fatal("unapproved duplicate spend", err)
 		}
-		approve(true)
+		permit.AllowDuplicateSpend = true
+		approve(t, a, permit)
 		replacement, err := m.Submit(ctx, v, intent, build(5), true)
 		if err == nil || replacement == original || backend.broadcasts != before+2 {
 			t.Fatal("replacement failed after signing", err)
@@ -592,6 +602,101 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		}
 	})
 
+	t.Run("interrupted manual replacement", func(t *testing.T) {
+		a, permit := newAccount(t)
+		approve(t, a, permit)
+		m := a.manager
+		if err := a.task.save(m); err != nil {
+			t.Fatal(err)
+		}
+		original, err := m.Submit(ctx, v, intent, build(2), false)
+		if err == nil || original == (common.Hash{}) {
+			t.Fatal("expected lost broadcast response", err)
+		}
+		op := txmanager.Operation{Action: txmanager.Replace, Nonce: nonce, Apply: true, ExpectedHash: original, ID: "replace"}
+		apply := func() error {
+			return m.Apply(op, permit.Authorization, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, op) })
+		}
+		file := a.permit
+		a.permit = ""
+		if err = a.applyTransaction(ctx, io.Discard, op); err == nil {
+			t.Fatal("manual replace completed as observation only")
+		}
+		a.permit = file
+		if err = os.Rename(password, password+".offline"); err != nil {
+			t.Fatal(err)
+		}
+		err = apply()
+		if e := os.Rename(password+".offline", password); e != nil {
+			t.Fatal(e)
+		}
+		record, e := m.Record(nonce)
+		if err == nil || e != nil || len(record.Versions) != 2 || record.Versions[1].Hash != (common.Hash{}) {
+			t.Fatal("missing interrupted signature", err, e)
+		}
+		frozen := record.Versions[1]
+		if record.Decide(time.Now().Add(time.Hour), m.Policy, true, true, false) != txmanager.Wait {
+			t.Fatal("manual replacement resumed without operator approval")
+		}
+		if err = m.Close(); err != nil {
+			t.Fatal(err)
+		}
+		m, err = txmanager.Open(a.JournalRoot, domain, client, signer, a.authorize)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.manager = m
+		if err = apply(); err == nil {
+			t.Fatal("reused failed operation ID")
+		}
+		op.ID = "resume"
+		op.Action = txmanager.Replay
+		if _, err = m.Target(op); !errors.Is(err, txmanager.ErrBusy) {
+			t.Fatal("replay allowed to sign a replacement", err)
+		}
+		op.Action = txmanager.Replace
+		before := backend.broadcasts
+		err = apply()
+		record, e = m.Record(nonce)
+		if e != nil || len(record.Versions) != 2 || backend.broadcasts != before+1 {
+			t.Fatal("did not resume the frozen request", err, e)
+		}
+		resumed := record.Versions[1]
+		if resumed.Digest != frozen.Digest || resumed.SigningAttempts != 2 || resumed.Hash == (common.Hash{}) {
+			t.Fatal("changed request or missing signature after resume")
+		}
+		if _, err = m.Target(op); !errors.Is(err, txmanager.ErrBusy) {
+			t.Fatal("stale hash matched a completed replacement", err)
+		}
+	})
+	t.Run("external nonce consumed without coverage", func(t *testing.T) {
+		a, permit := newAccount(t)
+		a.manual = false
+		prior := uint64(1)
+		a.task.Nonce = &prior
+		record := txmanager.Record{Intent: intent, Included: &txmanager.Inclusion{External: true, Status: types.ReceiptStatusSuccessful}}
+		before := backend.broadcasts
+		approve(t, a, permit)
+		if err := a.sendPosition(ctx, nonce, record, txmanager.Operation{}); err == nil || backend.broadcasts != before {
+			t.Fatal("spent with previous permission", err)
+		}
+		prepared := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/batches/"+id.Hex()+"/blobs/0" {
+				_, _ = w.Write(blob[:])
+				return
+			}
+			_ = json.NewEncoder(w).Encode(da.Prepared{ID: id, Manifest: manifest, BlobVersionedHashes: hashes})
+		}))
+		defer prepared.Close()
+		a.Prepared = prepared.URL
+		permit.Authorization = common.Hash{2}
+		approve(t, a, permit)
+		err := a.sendPosition(ctx, nonce, record, txmanager.Operation{})
+		fresh, e := a.manager.Record(nonce)
+		if e != nil || fresh.Intent.Authorization != permit.Authorization || backend.broadcasts != before+1 || *a.task.Nonce != nonce {
+			t.Fatal("renewal failed", err, e)
+		}
+	})
 }
 
 func TestCoveredPositionDoesNotReadPreparedBlob(t *testing.T) {

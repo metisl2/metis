@@ -2,6 +2,7 @@ package rpc_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"math/big"
@@ -36,6 +37,30 @@ import (
 	"github.com/metisl2/metis/txpool"
 )
 
+// A live Beacon node can briefly return a finality update without quorum.
+// Wait for usable evidence before checking the exact applied origin.
+func deliverySnapshot(ctx context.Context, x *indexer.Index, img *genesis.Image, reference l1source.Reference, number uint64) (indexer.EthereumSnapshot, error) {
+	snapshot, err := x.EthereumAt(number)
+	if !errors.Is(err, pebble.ErrNotFound) {
+		return snapshot, err
+	}
+	deadline := time.Now().Add(time.Minute)
+	for {
+		_, err = x.SyncEthereum(ctx, img, reference)
+		if err == nil {
+			return x.EthereumAt(number)
+		}
+		if !errors.Is(err, l1source.ErrReferencePending) || time.Now().After(deadline) {
+			return snapshot, err
+		}
+		select {
+		case <-ctx.Done():
+			return snapshot, ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+}
+
 func executorDelivery(t *testing.T, work, url string, n *metisnode.Node, img *genesis.Image, pool *txpool.Pool, reference l1source.Reference) [][]byte {
 	t.Helper()
 	ctx := t.Context()
@@ -58,12 +83,7 @@ func executorDelivery(t *testing.T, work, url string, n *metisnode.Node, img *ge
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot, err := x.EthereumAt(number)
-	if errors.Is(err, pebble.ErrNotFound) {
-		if _, err = x.SyncEthereum(ctx, img, reference); err == nil {
-			snapshot, err = x.EthereumAt(number)
-		}
-	}
+	snapshot, err := deliverySnapshot(ctx, x, img, reference, number)
 	closeErr := x.Close()
 	if err != nil || closeErr != nil || snapshot.Number < number {
 		t.Fatalf("Ethereum index has not covered applied origin %d: %+v %v %v", number, snapshot, err, closeErr)

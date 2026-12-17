@@ -430,7 +430,7 @@ func previewTransaction(ctx context.Context, out io.Writer, file, permit string,
 	a.manager = m
 	defer func() { a.manager = nil }()
 	a.manual = true
-	a.action = op.Action
+	a.action = r.ManualAction(op.Action)
 	a.task = &publicationObservation{Network: pub.Network, Target: a.view.SettlementTarget, Publisher: c.Domain.Sender, BatchID: pub.BatchID, Index: pub.Index}
 	if err = a.task.load(m); err != nil {
 		return err

@@ -365,7 +365,7 @@ func (a *account) process(ctx context.Context, t Task, next uint64, walletErr er
 		}
 		return nil
 	}
-	if a.permit == "" {
+	if !a.manual && a.permit == "" {
 		return nil
 	}
 	return a.sendPosition(ctx, next, r, op)
@@ -394,8 +394,16 @@ func (a *account) loadPosition(t Task, next uint64, walletErr error) (r txmanage
 			return r, err
 		} else {
 			pub := r.Intent.Publication
-			if pub == nil || pub.BatchID != t.BatchID || pub.Index != t.Index || pub.Target != o.Target.Key() || pub.Network != o.Network {
+			if pub == nil {
 				return r, txmanager.ErrBusy
+			}
+			if pub.BatchID != t.BatchID || pub.Index != t.Index || pub.Target != o.Target.Key() || pub.Network != o.Network {
+				// The observation was saved before Submit. If another position
+				// acquired the nonce after a crash, only its journal entry owns
+				// the liability. Never import its versions into this task.
+				o.Nonce = nil
+				o.Authorization = common.Hash{}
+				return txmanager.Record{}, nil
 			}
 			o.versions(r)
 		}
@@ -441,7 +449,7 @@ func (a *account) sendPosition(ctx context.Context, next uint64, r txmanager.Rec
 		return err
 	}
 	if r.Included != nil {
-		if a.manual || r.Included.External || r.Included.Status != types.ReceiptStatusFailed || p.Authorization == r.Intent.Authorization {
+		if a.manual || (!r.Included.External && r.Included.Status != types.ReceiptStatusFailed) || p.Authorization == r.Intent.Authorization {
 			return errors.New("consumed position requires verified coverage or renewed publication authority")
 		}
 		// Keep the prior association until the replacement round passes preflight.
@@ -464,7 +472,7 @@ func (a *account) sendPosition(ctx context.Context, next uint64, r txmanager.Rec
 			return err
 		}
 		if a.manual {
-			a.action = op.Action
+			a.action = r.ManualAction(op.Action)
 		} else {
 			blob, e := a.client.BlobBaseFee(ctx)
 			if e != nil {

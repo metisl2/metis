@@ -94,6 +94,18 @@ func (v Version) Request() (*types.Transaction, error) {
 	return &tx, nil
 }
 
+// ManualAction retries an interrupted manual replacement without repricing
+// the frozen request. Only a new replace operation may authorize another sign.
+func (r Record) ManualAction(action Action) Action {
+	if action == Replace && len(r.Versions) > 1 {
+		last := r.Versions[len(r.Versions)-1]
+		if last.OperationID != "" && len(last.Raw) == 0 && last.Purpose != CancelPurpose {
+			return ResumeReplacement
+		}
+	}
+	return action
+}
+
 func (m *Manager) Target(op Operation) (Record, error) {
 	next, err := m.nextNonce()
 	if err != nil {
@@ -116,6 +128,11 @@ func (m *Manager) Target(op Operation) (Record, error) {
 		return Record{}, errors.New("missing signed request")
 	}
 	last := r.Versions[len(r.Versions)-1]
+	// Until the signature returns, the immediately preceding transaction
+	// is the only signed hash the operator can target.
+	if op.Action == Replace && r.ManualAction(op.Action) == ResumeReplacement {
+		last = r.Versions[len(r.Versions)-2]
+	}
 	if op.Action == ActionCancel {
 		if op.Intent == (common.Hash{}) || op.Intent != r.ID || r.Intent.Publication != nil {
 			return Record{}, ErrBusy

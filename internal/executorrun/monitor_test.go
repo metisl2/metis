@@ -1,9 +1,11 @@
 package executorrun
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,6 +21,18 @@ import (
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/testarchive"
 )
+
+func TestExecutionStartupFailureReported(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "service.json")
+	if err := os.WriteFile(file, []byte(`{"Proof":{},"Execution":{"Config":"missing-worker-config"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var diagnostics bytes.Buffer
+	err := Run(t.Context(), io.Discard, &diagnostics, file, "", time.Second, time.Minute, false)
+	if !errors.Is(err, os.ErrNotExist) || !strings.Contains(diagnostics.String(), "execution service stopped") {
+		t.Fatal(err, diagnostics.String())
+	}
+}
 
 func TestProofMonitorReportsChangedStoreBinding(t *testing.T) {
 	dir := t.TempDir()

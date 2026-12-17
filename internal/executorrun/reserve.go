@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"math/big"
+	"os"
 	"path/filepath"
 
 	"github.com/cockroachdb/pebble/v2"
@@ -45,7 +46,15 @@ func (w *worker) incidents() (*pebble.DB, error) {
 	if w.cfg.ReserveDirectory == "" {
 		return nil, errors.New("missing target reserve incident directory")
 	}
-	return pebble.Open(filepath.Join(w.cfg.ReserveDirectory, w.cfg.Domain.Genesis.Hex(), w.cfg.Dispatcher.Hex()), &pebble.Options{})
+	dir := filepath.Join(w.cfg.ReserveDirectory, w.cfg.Domain.Genesis.Hex(), w.cfg.Dispatcher.Hex())
+	if w.preview {
+		if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+			return nil, nil // No incidents have been recorded for this deployment.
+		} else if err != nil {
+			return nil, err
+		}
+	}
+	return pebble.Open(dir, &pebble.Options{ReadOnly: w.preview})
 }
 
 func (w *worker) nativeRelease(ctx context.Context, view txmanager.View, msg scheduler.Message) (bool, error) {
@@ -91,15 +100,17 @@ func (w *worker) checkReserves(ctx context.Context, view txmanager.View, message
 	if err != nil {
 		return err
 	}
-	defer func() { _ = db.Close() }()
-	for _, msg := range releases {
-		_, closer, err := db.Get(incidentKey(msg))
-		if err == nil {
-			_ = closer.Close()
-			return fmt.Errorf("%w: reserve quarantined for %s version %d", errWaiting, msg.Asset.AssetId, msg.Asset.MappingVersion)
-		}
-		if !errors.Is(err, pebble.ErrNotFound) {
-			return err
+	if db != nil {
+		defer func() { _ = db.Close() }()
+		for _, msg := range releases {
+			_, closer, err := db.Get(incidentKey(msg))
+			if err == nil {
+				_ = closer.Close()
+				return fmt.Errorf("%w: reserve quarantined for %s version %d", errWaiting, msg.Asset.AssetId, msg.Asset.MappingVersion)
+			}
+			if !errors.Is(err, pebble.ErrNotFound) {
+				return err
+			}
 		}
 	}
 	_, reserve := genesis.AssetReserveAddresses()
@@ -109,6 +120,10 @@ func (w *worker) checkReserves(ctx context.Context, view txmanager.View, message
 	}
 	if balance.Cmp(required) >= 0 {
 		return nil
+	}
+	shortfall := fmt.Errorf("%w: insufficient native reserve", errWaiting)
+	if w.preview {
+		return shortfall
 	}
 	event := reserveIncident{view.Block.Hash(), required, balance, releases}
 	raw, err := json.Marshal(event)
@@ -126,7 +141,7 @@ func (w *worker) checkReserves(ctx context.Context, view txmanager.View, message
 		return err
 	}
 	log.Printf("reserve incident block=%s required=%s available=%s messages=%v", event.Block, required, balance, messageIDs(releases))
-	return fmt.Errorf("%w: insufficient native reserve", errWaiting)
+	return shortfall
 }
 
 // ListReserves prints the durable incident records as JSON lines.

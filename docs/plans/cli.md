@@ -52,7 +52,7 @@ The cross-fork development fixture from `bash tools/da/settlement-live.sh safe` 
 
 ### CLI-A09 Publisher
 
-`go test -race -count=1 ./internal/dapublisher -run 'Test(WinningPublicationVersionAfterRestart|RepublishFromJournal|PublicationStatusRetainsReorgObservations)$'` verified the durable transaction versions and offline observations. `bash tools/da/live-check.sh` preserved the transaction on duplicate publication, recovered a lost inclusion after Anvil reorganization, and repriced the transaction without changing its frozen Blob inputs. [M5.1.7 / T14](m5.md#scheduled-source-profiles-and-da-recovery).
+`go test -race -count=1 ./internal/dapublisher -run 'Test(WinningPublicationVersionAfterRestart|PublicationStatusRetainsReorgObservations)$'` verified the durable transaction versions and offline observations. `bash tools/da/live-check.sh` preserved the transaction on duplicate publication, recovered a lost inclusion after Anvil reorganization, and repriced the transaction without changing its frozen Blob inputs. [M5.1.7 / T14](m5.md#scheduled-source-profiles-and-da-recovery).
 
 ### CLI-A10 Keys and Executor
 

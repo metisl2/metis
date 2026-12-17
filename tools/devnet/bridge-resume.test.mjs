@@ -249,3 +249,51 @@ esac
   assert.deepEqual(JSON.parse(readFileSync(join(work, "user-7.inputs.json"))), inputs);
   assert.deepEqual(JSON.parse(readFileSync(join(work, "last-settlement.json"))), pending);
 });
+
+test("retry worker initialization after a failed tx init, then preserve the journal", async (t) => {
+  const work = mkdtempSync(join(tmpdir(), "bridge-init-"));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const rpc = await listen(
+    t,
+    createServer(async (req, res) => {
+      const { id, method } = await json(req);
+      const result = {
+        eth_getTransactionCount: "0x7",
+        eth_getCode: "0x01",
+        metis_estimateTransactionFees: { protocolProfileId: toHex(1, { size: 32 }) },
+      }[method];
+      assert.ok(result, method);
+      res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+    }),
+  );
+  for (const dir of ["source", "sequencer-a"]) mkdirSync(join(work, dir));
+  for (const [name, value] of Object.entries({
+    "bridge.json": {},
+    "route.json": {},
+    "source/manifest.json": { ChainID: 10, GenericBridge: { L1ChainID: 1 } },
+    "source/commitments.json": {},
+    "sources.json": { el0: rpc },
+    "stores.json": [],
+    "sequencer-a/network.json": { RPC: { HTTPPort: Number(new URL(rpc).port) } },
+  }))
+    writeFileSync(join(work, name), JSON.stringify(value));
+  const attempts = join(work, "attempts");
+  writeFileSync(
+    join(work, "metis-executor"),
+    `#!/bin/sh
+[ "$1 $2 $3" = "tx init --config" ] && test -s "$4" || exit 2
+echo init >> "${attempts}"
+test "$(wc -l < "${attempts}")" -eq 2
+`,
+    { mode: 0o700 },
+  );
+  const run = () =>
+    promisify(execFile)(process.execPath, ["tools/devnet/bridge-network.mjs", work, "executor"], {
+      cwd: fileURLToPath(new URL("../..", import.meta.url)),
+    });
+  await assert.rejects(run());
+  await run();
+  await run();
+  assert.equal(readFileSync(attempts, "utf8"), "init\ninit\n");
+  assert.equal(JSON.parse(readFileSync(join(work, "worker.json"))).Domain.FirstNonce, 7);
+});

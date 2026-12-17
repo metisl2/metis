@@ -50,7 +50,11 @@ Recovery settings use duration strings under `Recovery`. Defaults are shown belo
 | MaxRebroadcasts | 3 | 3 |
 | MaxSignAttempts | 2 | 2 |
 
+For an accepted transaction missing from the pool, the worker can replay the signed bytes after backoff. Once the transaction is stale and the bump cooldown has elapsed, an authorized automatic replacement with attempts remaining takes priority. This lets Executor refresh an expired proof even if simulation rejects the original bytes before broadcast.
+
 Check snapshot age, last successful reconciliation and balance timestamps independently. Scrape `/metrics` and install the [alert rules](../monitoring/worker-alerts.yml). Monetary metrics use native units. For an exact balance use the wei strings in the snapshot. Allow for the maximum liability at each unresolved nonce, including prior signed versions. A payment to the account helps only after a fresh balance check.
+
+`WorkerBudgetBlocked` reports a spending refusal even when the remaining daily budget is positive. Check `lastError` for `budget`, `daily_budget`, `authorization_budget` or `balance`. Executor keeps scanning other eligible messages. A successful submission clears the refusal for that cycle.
 
 ## Offline operations and takeover
 
@@ -65,7 +69,11 @@ metis-da tx rebroadcast --config publisher.json --nonce 7 --expected-hash "$TX_H
 metis-da tx reconcile --config publisher.json --nonce 7
 ```
 
+If a manual replacement loses its signing response, the last version in `tx report` has signing attempts and a zero transaction hash. Preview `tx replace` again with the immediately preceding signed hash and the original spending authorization. Apply with a **fresh operation ID**. The worker retries the frozen request with the same key, fees and digest within `MaxSignAttempts`. After a signature returns, target the new hash. A rebroadcast cannot authorize a signing retry.
+
 Only Executor accepts cancellation. Authorize it independently. An older transaction can still win. Reconciliation requires no key or spending permission. To apply a reconciliation supply `--apply --operation-id` with a fresh ID. Unknown occupancy requires the consuming transaction, canonical receipt, actual fees and business observations. Keep the account paused if any evidence is unavailable.
+
+If an external transaction consumed a Publisher nonce, reconcile it first. For a position still missing on chain, issue a new publication authorization ID and run the publisher against the same journal. It checks coverage again before submitting at the next available nonce.
 
 ### Retire an unexposed DA publication
 
