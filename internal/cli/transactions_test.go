@@ -31,6 +31,7 @@ func TestWorkingAccountCommands(t *testing.T) {
 			{[]string{"reconcile", "--nonce", "0", "--config", "account", "--apply", "--operation-id", "a"}, true},
 			{[]string{"reconcile", "--nonce", "0", "--config", "account", "--retire-unexposed"}, false},
 			{[]string{"reconcile", "--nonce", "0", "--config", "account", "--retire-unexposed", "--expected-hash", common.Hash{1}.Hex()}, !executor},
+			{[]string{"rebroadcast", "--nonce", "0", "--config", "account", "--permission", "permit", "--intent", common.Hash{1}.Hex(), "--expected-hash", common.Hash{2}.Hex()}, executor},
 			{[]string{"cancel", "--nonce", "0", "--config", "account", "--permission", "permit", "--intent", common.Hash{1}.Hex()}, executor},
 		} {
 			called := false

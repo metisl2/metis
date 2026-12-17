@@ -170,7 +170,16 @@ func (m *Manager) Target(op Operation) (Record, error) {
 		if op.Intent == (common.Hash{}) || op.Intent != r.ID || r.Intent.Publication != nil {
 			return Record{}, ErrBusy
 		}
-	} else if op.ExpectedHash == (common.Hash{}) || last.Hash != op.ExpectedHash || last.Purpose == CancelPurpose {
+		return r, nil
+	}
+	if op.ExpectedHash == (common.Hash{}) || last.Hash != op.ExpectedHash {
+		return Record{}, ErrBusy
+	}
+	if last.Purpose == CancelPurpose {
+		if op.Action != Replay || op.Intent != r.ID || len(last.Raw) == 0 {
+			return Record{}, ErrBusy
+		}
+	} else if op.Intent != (common.Hash{}) {
 		return Record{}, ErrBusy
 	}
 	return r, nil

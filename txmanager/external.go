@@ -32,10 +32,6 @@ func (m *Manager) ReconcileOperator(ctx context.Context, view View, op Operation
 	if n != op.Nonce || n > f.Nonce {
 		return n, ErrUnknownNonce
 	}
-	// A shorter RPC history cannot distinguish a reorg from sync lag.
-	if view.Block.Number.Uint64() < f.Height {
-		return n, ErrNewView
-	}
 	present, err := m.contains(ctx, view, Inclusion{Height: f.Height, Block: f.Head})
 	if err != nil {
 		return n, err

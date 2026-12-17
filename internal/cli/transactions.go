@@ -76,6 +76,9 @@ func transactionCommand(name txmanager.Action, executor bool, run TransactionHan
 		} else {
 			f.StringVar(&hash, "expected-hash", "", "latest signed transaction hash")
 			RequireFlags(cmd, "expected-hash")
+			if executor && name == txmanager.Replay {
+				f.StringVar(&intent, "intent", "", "original intent ID for a signed cancellation")
+			}
 		}
 	}
 	cmd.RunE = WithSignals(func(cmd *cobra.Command, _ []string) error {

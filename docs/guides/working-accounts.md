@@ -50,7 +50,7 @@ Recovery settings use duration strings under `Recovery`. Defaults are shown belo
 | MaxRebroadcasts | 3 | 3 |
 | MaxSignAttempts | 2 | 2 |
 
-A pending hash suppresses automatic replay even if the broadcast RPC lost its response. For an accepted transaction missing from the pool, the worker can replay the signed bytes after backoff. Once the transaction is stale and the bump cooldown has elapsed, an authorized automatic replacement with attempts remaining takes priority. This lets Executor refresh an expired proof even if simulation rejects the original bytes before broadcast. If the automatic quote exceeds a fee cap, the worker can still replay the saved bytes after the pool absence and retry delays. Replay requires permission, remaining attempts, sufficient fee caps and a successful simulation. If a replay loses its response, the worker checks the pool again and honors the next retry deadline. A manual replacement still reports the cap error.
+A pending hash suppresses automatic replay even if the broadcast RPC lost its response. For an accepted transaction missing from the pool, the worker can replay the signed bytes after backoff. Once the transaction is stale and the bump cooldown has elapsed, an authorized automatic replacement with attempts remaining takes priority. This lets Executor refresh an expired proof even if simulation rejects the original bytes before broadcast. If the automatic quote exceeds a unit price cap or preflight rejects the bump for total fees, budget or retained balance, the worker can still replay the saved bytes after the pool absence and retry delays. Replay requires permission, remaining attempts, sufficient fee caps, a successful simulation and a fresh spending check. This fallback ends when the replacement signing request is journaled. If a replay loses its response, the worker checks the pool again and honors the next retry deadline. A manual replacement still reports the cap error.
 
 Check snapshot age, last successful reconciliation and balance timestamps independently. Scrape `/metrics` and install the [alert rules](../monitoring/worker-alerts.yml). Monetary metrics use native units. For an exact balance use the wei strings in the snapshot. Allow for the maximum liability at each unresolved nonce, including prior signed versions. A payment to the account helps only after a fresh balance check.
 
@@ -65,6 +65,7 @@ metis-executor tx report --config operator.json --nonce 7
 metis-executor tx replace --config operator.json --nonce 7 --expected-hash "$TX_HASH" --permission execute.json
 metis-executor tx replace --config operator.json --nonce 7 --expected-hash "$TX_HASH" --permission execute.json --apply --operation-id "$OP_ID"
 metis-executor tx cancel --config operator.json --nonce 7 --intent "$INTENT_ID" --permission cancel.json
+metis-executor tx rebroadcast --config operator.json --nonce 7 --intent "$INTENT_ID" --expected-hash "$CANCEL_HASH" --permission cancel.json
 metis-da tx rebroadcast --config publisher.json --nonce 7 --expected-hash "$TX_HASH" --permission publication-permit.json
 metis-da tx reconcile --config publisher.json --nonce 7
 ```
@@ -73,11 +74,15 @@ For an Indexed Executor replacement, [sync the Ethereum index](bridge-executor.m
 
 If a manual replacement loses its signing response, the last version in `tx report` has signing attempts and a zero transaction hash. Preview `tx replace` again with the immediately preceding signed hash and the original spending authorization. Apply with a **fresh operation ID**. The worker retries the frozen request with the same key, fees and digest within `MaxSignAttempts`. After a signature returns, target the new hash. A rebroadcast cannot authorize a signing retry.
 
-Only Executor accepts cancellation. Authorize it independently. An older transaction can still win. Reconciliation requires no key or spending permission. To apply a reconciliation supply `--apply --operation-id` with a fresh ID. Unknown occupancy requires the consuming transaction, canonical receipt, actual fees and business observations. Keep the account paused if any evidence is unavailable.
+Only Executor accepts cancellation. Authorize it independently. An older transaction can still win. If a signed cancellation disappears from the pool, read the original record ID and the latest cancellation hash from `tx report`. Preview `tx rebroadcast` as shown above with the same cancellation authorization. Check the quoted fees and reservation, then add `--apply --operation-id "$OP_ID"` with a fresh ID. The returned hash must match `$CANCEL_HASH`. The signer is not called again. Automatic recovery never broadcasts a cancellation.
+
+Reconciliation requires no key or spending permission. To apply a reconciliation supply `--apply --operation-id` with a fresh ID. Unknown occupancy requires the consuming transaction, canonical receipt, actual fees and business observations. Keep the account paused if any evidence is unavailable.
+
+If an RPC is behind the last recorded inclusion or reports a nonce below `FirstNonce`, wait for it to catch up or switch to a synchronized endpoint. The worker returns `resample canonical head`, preserves recorded charges and retries without creating a new freeze. Existing freezes still require reconciliation.
 
 After an Ethereum reorg, preview `metis-da tx reconcile` for the lowest unresolved nonce. Compare `Nonce`, `PendingNonce` and the frozen block in `Frozen`. Wait until the RPC head reaches `Frozen.Height`. A shorter view returns `resample canonical head` and keeps the account frozen. Once the canonical hash at that height differs from `Frozen.Head` and the unknown occupation has disappeared, apply the same command with a fresh operation ID. The publisher verifies the chain, checks pending transactions and confirms that the recorded head is no longer canonical before clearing `unknown_nonce`. A successful response reports `nextNonce`. A `history_conflict` remains frozen and requires investigation.
 
-If an external transaction consumed a Publisher nonce, reconcile it first. For a position still missing on chain, issue a new publication authorization ID and run the publisher against the same journal. It checks coverage again before submitting at the next available nonce.
+If an external transaction consumed a Publisher nonce, reconcile it first. For a position still missing on chain after external consumption or a failed receipt, issue a new publication authorization ID distinct from the latest consumed round and run the publisher against the same journal. It checks coverage again before submitting at the next available nonce.
 
 ### Recover a lost DA signing response after competing coverage
 

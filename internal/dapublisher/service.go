@@ -227,10 +227,10 @@ func (a *account) poll(ctx context.Context, out io.Writer, t *Task, monitor *tel
 				return context.DeadlineExceeded
 			}
 			switch {
-			case errors.Is(err, errViewChanged), errors.Is(err, txmanager.ErrNewView):
+			case errors.Is(err, errViewChanged):
 				continue
-			case errors.Is(err, l1source.ErrReferencePending):
-				// Wait for the CL/EL pair to agree before sampling a fresh view.
+			case errors.Is(err, txmanager.ErrNewView), errors.Is(err, l1source.ErrReferencePending):
+				// Give a lagging RPC time to catch up before resampling.
 			case err != nil || a.task != nil && a.task.Included != nil:
 				return a.publishResult(out, *t, err)
 			}
@@ -565,7 +565,7 @@ func (a *account) retire(ctx context.Context, out io.Writer, op txmanager.Operat
 	o.SignedVersions = slices.DeleteFunc(o.SignedVersions, func(hash common.Hash) bool {
 		return slices.ContainsFunc(r.Versions, func(v txmanager.Version) bool { return v.Hash == hash })
 	})
-	o.Nonce = nil
+	o.Nonce, o.LatestNonce = nil, nil
 	o.Authorization = common.Hash{}
 	if prior := o.PreviousNonce; prior != nil {
 		record, err := a.manager.Record(*prior)

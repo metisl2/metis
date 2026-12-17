@@ -150,7 +150,7 @@ func (w *worker) runOperation(ctx context.Context, out io.Writer, op txmanager.O
 		return err
 	}
 
-	if op.Action == txmanager.ActionCancel {
+	if op.Action == txmanager.ActionCancel || last.Purpose == txmanager.CancelPurpose {
 		return w.cancelOperation(ctx, out, op, p, r, v, old)
 	}
 	if p.Authorization != r.Intent.Authorization || old.To() == nil || *old.To() != w.cfg.Dispatcher {
@@ -305,13 +305,22 @@ func (w *worker) cancelOperation(ctx context.Context, out io.Writer, op txmanage
 	if p.Cancel == nil || p.Cancel.Nonce != op.Nonce || p.Cancel.Intent != op.Intent || p.Authorization == r.Intent.Authorization {
 		return errors.New("independent cancellation permission required")
 	}
-	tip, e := w.client.SuggestGasTipCap(ctx)
-	if e != nil {
-		return e
-	}
-	q, e := txmanager.MarketQuote(v.Block.BaseFee, tip, nil, txmanager.Quote{Fee: p.FeeCapWei, Tip: p.TipCapWei}, old, m.Policy.PriceBumpPercent)
-	if e != nil {
-		return e
+	// Target already bound a replay to the signed cancellation. Supplying
+	// its exact fees to Cancel reuses the stored self-transfer and signature.
+	q := txmanager.Quote{Fee: old.GasFeeCap(), Tip: old.GasTipCap()}
+	if op.Action == txmanager.Replay {
+		if p.Authorization != r.Versions[len(r.Versions)-1].Authorization {
+			return txmanager.ErrBusy
+		}
+	} else {
+		tip, e := w.client.SuggestGasTipCap(ctx)
+		if e != nil {
+			return e
+		}
+		q, e = txmanager.MarketQuote(v.Block.BaseFee, tip, nil, txmanager.Quote{Fee: p.FeeCapWei, Tip: p.TipCapWei}, old, m.Policy.PriceBumpPercent)
+		if e != nil {
+			return e
+		}
 	}
 	if !op.Apply {
 		cancel := txmanager.Intent{Purpose: txmanager.CancelPurpose, Cancels: r.ID, Authorization: p.Authorization, Profile: r.Intent.Profile, Messages: r.Intent.Messages}

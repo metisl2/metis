@@ -365,6 +365,10 @@ func TestJournalOnGeth(t *testing.T) {
 		t.Fatal(err)
 	}
 	node.Rollback()
+	if _, err := m.Reconcile(ctx, view()); !errors.Is(err, ErrNewView) {
+		t.Fatal("short view lost cancellation", err)
+	}
+	node.Commit()
 	if next, err := m.Reconcile(ctx, view()); err != nil || next != 2 {
 		t.Fatal("orphan cancellation retained", next, err)
 	}
@@ -468,6 +472,9 @@ func TestJournalOnGeth(t *testing.T) {
 	}
 	// Remove the external occupant returned to the pool by the fork.
 	node.Rollback()
+	for range i.Height {
+		node.Commit()
+	}
 	if next, err := m.Reconcile(ctx, view()); err != nil || next != 0 {
 		t.Fatal("multi-nonce reorganization", next, err)
 	}
@@ -567,6 +574,44 @@ func TestUnknownNonceReorg(t *testing.T) {
 	check(err)
 	_, err = m.ResolveExternal(ctx, view(), 6, func(Record, common.Hash) error { return nil })
 	check(err)
+	t.Run("resolved external survives RPC lag", func(t *testing.T) {
+		chain.Chain = lagging.Client().(Chain)
+		defer func() { chain.Chain = client.(Chain) }()
+		if _, e := m.Reconcile(ctx, genesis); !errors.Is(e, ErrNewView) {
+			t.Error("short chain released external occupant", e)
+		}
+		r, e := m.Record(6)
+		if e != nil || r.Included == nil || !r.Included.External {
+			t.Fatal("lost external inclusion", e)
+		}
+		s, e := m.Snapshot(0, nil)
+		if e != nil || s.NextNonce != 7 || s.Counters.CanonicalFeeWei.Cmp(r.Included.ExecutionFee) != 0 {
+			t.Fatal("lost cursor or canonical fee", s, e)
+		}
+	})
+	t.Run("lag below initial nonce", func(t *testing.T) {
+		dir := t.TempDir()
+		if e := Initialize(ctx, dir, d, chain, view()); e != nil {
+			t.Fatal(e)
+		}
+		wallet, e := Open(dir, d, chain, nil, nil)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer func() { _ = wallet.Close() }()
+		chain.Chain = lagging.Client().(Chain)
+		_, e = wallet.Reconcile(ctx, genesis)
+		chain.Chain = client.(Chain)
+		if !errors.Is(e, ErrNewView) {
+			t.Error("expected resample", e)
+		}
+		if n, e := wallet.Reconcile(ctx, view()); e != nil || n != 7 {
+			t.Fatal(n, e)
+		}
+		if f, e := wallet.Frozen(); e != nil || f != nil {
+			t.Fatal("lag froze account", f, e)
+		}
+	})
 	send(7, common.Address{1})
 	node.Commit()
 	freeze(7)

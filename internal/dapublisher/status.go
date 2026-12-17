@@ -31,6 +31,7 @@ type inclusionObservation struct {
 
 type publicationObservation struct {
 	ProvisionalNonce       *uint64 `json:",omitempty"`
+	LatestNonce            *uint64 `json:",omitempty"`
 	PreviousNonce          *uint64 `json:",omitempty"`
 	Nonce                  *uint64
 	Authorization          common.Hash

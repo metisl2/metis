@@ -103,6 +103,12 @@ assert.equal(
   await reader.request({ method: "eth_getTransactionReceipt", params: [nextHash] }),
   null,
 );
+// Require a competing block at the recorded height before rolling back fees.
+async function mineThrough(height) {
+  const current = await reader.getBlockNumber({ cacheTime: 0 });
+  for (let i = current; i < height; i++) await reader.request({ method: "evm_mine" });
+}
+await mineThrough(nextReceipt.blockNumber);
 // Ask for the higher nonce first. Both obligations must reappear, and
 // the caller must resolve the lower one before attempting another send.
 const offline = "http://127.0.0.1:0";
@@ -148,6 +154,7 @@ assert.equal(statusOf().reservedWei, "0");
 assert.equal(BigInt(statusOf().dailyRemainingWei), daily - cost(replacement) - cost(nextReplay));
 const originalTx = await reader.getTransaction({ hash });
 assert.equal(await reader.request({ method: "evm_revert", params: [retryBranch] }), true);
+await mineThrough(nextReplay.blockNumber - 1n);
 await reader.request({
   method: "anvil_setNextBlockBaseFeePerGas",
   params: ["0x" + (4n * originalTx.maxFeePerGas).toString(16)],

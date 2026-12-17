@@ -263,8 +263,8 @@ func (r Record) Decide(now time.Time, p Policy, allowReplay, allowReplace, overB
 	return Wait
 }
 
-// ReplayAfterFeeCap applies only when an automatic bump failed at quote
-// time. Reuse the ordinary replay policy before staging any replacement.
+// ReplayAfterFeeCap applies to automatic price or budget refusals before
+// staging a replacement. Reuse the ordinary replay policy for the old bytes.
 func (r Record) ReplayAfterFeeCap(now time.Time, p Policy, allowReplay bool, old *types.Transaction, base, blob *big.Int) bool {
 	overBase := base.Cmp(old.GasFeeCap()) > 0 || blob != nil && blob.Cmp(old.BlobGasFeeCap()) > 0
 	return r.Decide(now, p, allowReplay, false, overBase) == Replay

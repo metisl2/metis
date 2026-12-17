@@ -281,9 +281,15 @@ func (round *scanRound) reconcileMessage(ctx context.Context, item *scheduler.Du
 	if err != nil && !errors.Is(err, pebble.ErrNotFound) {
 		return false, err
 	}
-	// An external-only inclusion consumes the account nonce without ever
-	// binding this provisional row to a local signing request.
-	if len(r.Versions) == 0 {
+	// Prepared can take the nonce after an interrupted Indexed reservation.
+	// Only detach a different local intent if the saved proposal still
+	// identifies this exact source message.
+	proposed := item.ProposedMessage != (common.Hash{})
+	if proposed && item.ProposedMessage != commit.MessageID {
+		return false, errors.New("queue proposal differs from indexed message")
+	}
+	member := slices.Contains(r.Intent.Messages, commit.MessageID)
+	if len(r.Versions) == 0 || proposed && !member {
 		if err != nil && *item.TransactionNonce != round.nonce {
 			return false, txmanager.ErrUnknownNonce
 		}
@@ -300,9 +306,10 @@ func (round *scanRound) reconcileMessage(ctx context.Context, item *scheduler.Du
 			return true, nil
 		}
 		item.TransactionNonce = nil
+		item.ProposedMessage = common.Hash{}
 		return false, nil
 	}
-	if !slices.Contains(r.Intent.Messages, commit.MessageID) {
+	if !member {
 		return false, errors.New("queue member differs from nonce journal")
 	}
 	if r.Included == nil {
@@ -547,7 +554,7 @@ func (round *scanRound) submitMessage(ctx context.Context, item scheduler.Due, s
 	}
 	w.indexedMessages, w.indexedData = []scheduler.Message{msg}, tx.Data()
 	intent := txmanager.Intent{Purpose: purpose, Profile: w.cfg.ProtocolProfile, Authorization: p.Authorization, Messages: []common.Hash{msg.ID}}
-	if err = w.authorize(ctx, view, intent, tx); err != nil {
+	if tx, err = w.authorizeExecution(ctx, view, p, intent, tx); err != nil {
 		if !errors.Is(err, errWaiting) || retryableIO(err) {
 			return false, err
 		}

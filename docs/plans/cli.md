@@ -56,6 +56,8 @@ The cross-fork development fixture from `bash tools/da/settlement-live.sh safe` 
 
 ### CLI-A10 Keys and Executor
 
+`TestWorkingAccountCommands` in `./internal/cli` restricted `tx rebroadcast --intent` to Executor. The [signed bridge replay](m7.md#shared-working-accounts) checked the independent cancellation permission, preview, original hash and signing count.
+
 `go test ./cmd/metis-key ./internal/executorrun` verified Keystore and Native KeyID/PoP operations, historical openings, durable retries and reserve isolation. `bash tools/executor/kms.sh` passed with Rustack for native operators and transaction signers. The Generic bridge fixture completed after resuming the live delivery step. Independent Go and Rust replay reached H14/E13, and finalized DA recovery in `da-recovered.json` matched that head and its Outbox. The worker account observation in `executor-outage-account.json` retained signed fee exposure during the proof source outage. The same fixture passed archived Origin eviction, frozen route re-verification, and live Accepted index intake. Reproduce with `bash tools/da/settlement-live.sh bridge`. [M0.11 / T25](m0.md#keystore-v1), [M7 / EX02–EX13](m7.md#acceptance-evidence).
 
 ### CLI-A11 Engineering integration

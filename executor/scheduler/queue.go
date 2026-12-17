@@ -30,6 +30,9 @@ type Due struct {
 	At       uint64
 	// TransactionNonce remains set until authoritative inclusion is reconciled.
 	TransactionNonce *uint64
+	// ProposedMessage identifies the Indexed row selected before Submit.
+	// The journal determines whether the request actually took ownership.
+	ProposedMessage common.Hash `json:",omitzero"`
 }
 
 func OpenQueue(path string, account txmanager.Domain) (*Queue, error) {
@@ -148,17 +151,8 @@ func (q *Queue) Ready(domain common.Hash, now time.Time, limit uint64) ([]Due, e
 			break
 		}
 		d := Due{Nonce: binary.BigEndian.Uint64(k[len(prefix)+8:]), At: at}
-		value := iter.Value()
-		if len(value) == 1 || len(value) == 9 {
-			d.Failures = value[0]
-			value = value[1:]
-		}
-		if len(value) > 0 {
-			if len(value) != 8 {
-				return nil, errors.New("invalid in-flight nonce")
-			}
-			n := binary.BigEndian.Uint64(value)
-			d.TransactionNonce = &n
+		if err := d.decodeValue(iter.Value()); err != nil {
+			return nil, err
 		}
 		rows = append(rows, d)
 	}
@@ -295,21 +289,52 @@ func NextFailureCount(count uint8) uint8 {
 	return min(count, math.MaxUint8-1) + 1
 }
 
-func (q *Queue) queuedNonce(key []byte) (*uint64, error) {
+// Bound rows carry a retry count, transaction nonce and optionally the
+// message ID proposed before the journal write.
+func (d Due) value() []byte {
+	b := []byte{d.Failures}
+	if d.TransactionNonce != nil {
+		b = binary.BigEndian.AppendUint64(b, *d.TransactionNonce)
+		if d.ProposedMessage != (common.Hash{}) {
+			b = append(b, d.ProposedMessage[:]...)
+		}
+	}
+	return b
+}
+
+func (d *Due) decodeValue(value []byte) error {
+	if len(value) == 9+common.HashLength {
+		copy(d.ProposedMessage[:], value[9:])
+		value = value[:9]
+	}
+	if len(value) == 1 || len(value) == 9 {
+		d.Failures = value[0]
+		value = value[1:]
+	}
+	if len(value) == 0 {
+		return nil
+	}
+	if len(value) != 8 {
+		return errors.New("invalid in-flight nonce")
+	}
+	n := binary.BigEndian.Uint64(value)
+	d.TransactionNonce = &n
+	return nil
+}
+
+func (q *Queue) queued(key []byte) (Due, error) {
 	value, closer, err := q.db.Get(key)
 	if err != nil {
-		return nil, err
+		return Due{}, err
 	}
 	defer func() { _ = closer.Close() }()
-	if len(value) == 8 || len(value) == 9 {
-		nonce := binary.BigEndian.Uint64(value[len(value)-8:])
-		return &nonce, nil
-	}
-	return nil, nil
+	var d Due
+	err = d.decodeValue(value)
+	return d, err
 }
 
 // ReleaseUnsigned detaches a provisional row before a retry can move its
-// due key. The caller checked that the nonce journal has no signing request.
+// due key. The caller checked that the journal has no request for this row.
 // A false result means the scan no longer owns this due key.
 func (q *Queue) ReleaseUnsigned(domain common.Hash, item Due) (bool, error) {
 	nonce := *item.TransactionNonce
@@ -339,14 +364,15 @@ func (q *Queue) ReleaseUnsigned(domain common.Hash, item Due) (bool, error) {
 
 func (q *Queue) Retry(domain common.Hash, old Due, at time.Time) error {
 	// A submission may already have replaced this row with an in-flight reservation.
-	nonce, err := q.queuedNonce(dueKey(domain, old))
+	current, err := q.queued(dueKey(domain, old))
 	if errors.Is(err, pebble.ErrNotFound) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	return q.update(domain, old, &at, nonce, nil, NextFailureCount(old.Failures))
+	old.ProposedMessage = current.ProposedMessage
+	return q.update(domain, old, &at, current.TransactionNonce, nil, NextFailureCount(current.Failures))
 }
 
 func (q *Queue) update(domain common.Hash, old Due, at *time.Time, txNonce *uint64, settled *Settlement, failures uint8) error {
@@ -367,11 +393,8 @@ func (q *Queue) update(domain common.Hash, old Due, at *time.Time, txNonce *uint
 	}
 	if at != nil {
 		d := Due{Nonce: old.Nonce, At: millis(*at)}
-		encoded := []byte{failures}
-		if txNonce != nil {
-			encoded = binary.BigEndian.AppendUint64(encoded, *txNonce)
-		}
-		if err := b.Set(dueKey(domain, d), encoded, nil); err != nil {
+		d.Failures, d.TransactionNonce, d.ProposedMessage = failures, txNonce, old.ProposedMessage
+		if err := b.Set(dueKey(domain, d), d.value(), nil); err != nil {
 			return err
 		}
 	} else if err := b.Delete(noCodeSinceKey(domain, old.Nonce), nil); err != nil {
@@ -397,11 +420,11 @@ type Reservation struct {
 }
 
 func (q *Queue) heldBy(key []byte, nonce uint64) (bool, error) {
-	held, err := q.queuedNonce(key)
+	held, err := q.queued(key)
 	if errors.Is(err, pebble.ErrNotFound) {
 		return false, nil
 	}
-	return held != nil && *held == nonce, err
+	return held.TransactionNonce != nil && *held.TransactionNonce == nonce, err
 }
 
 // An independent scan can move or release a row without changing the batch snapshot.
@@ -559,7 +582,7 @@ func writeReservation(b *pebble.Batch, items []Reservation, next time.Time, nonc
 		item.At = millis(next)
 		item.TransactionNonce = &nonce
 		items[i].Due = item
-		if err := b.Set(dueKey(domain, item), binary.BigEndian.AppendUint64([]byte{failures}, nonce), nil); err != nil {
+		if err := b.Set(dueKey(domain, item), item.value(), nil); err != nil {
 			return err
 		}
 	}

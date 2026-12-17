@@ -19,6 +19,7 @@ import (
 
 	"github.com/metisl2/metis/executor/indexer"
 	"github.com/metisl2/metis/executor/scheduler"
+	"github.com/metisl2/metis/internal/signing"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol/bridge"
 	"github.com/metisl2/metis/txmanager"
@@ -165,6 +166,101 @@ func (c reservationChain) BlockByNumber(ctx context.Context, n *big.Int) (*types
 
 func (reservationChain) DACharge(context.Context, common.Hash, common.Hash, *big.Int) (*big.Int, error) {
 	return big.NewInt(17), nil
+}
+
+func TestPreparedOccupiesIndexedReservation(t *testing.T) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	key, err := crypto.GenerateKey()
+	check(err)
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	node := simulated.NewBackend(types.GenesisAlloc{sender: {Balance: big.NewInt(params.Ether), Nonce: 7}})
+	defer func() { _ = node.Close() }()
+	client := reservationChain{node.Client().(txmanager.Chain)}
+	head, err := client.HeaderByNumber(ctx, nil)
+	check(err)
+	account := txmanager.Domain{Genesis: head.Hash(), ChainID: big.NewInt(1337), Sender: sender}
+	root := t.TempDir()
+	check(txmanager.Initialize(ctx, root, account, client, txmanager.View{Block: head}))
+	now, domain, id := time.Now(), common.Hash{1}, common.Hash{2}
+	indexed, err := txmanager.Open(root, account, client, nil, nil)
+	check(err)
+	tx := types.NewTx(&types.DynamicFeeTx{ChainID: account.ChainID, Nonce: 7, To: &sender, Gas: params.TxGas, GasTipCap: big.NewInt(params.GWei), GasFeeCap: big.NewInt(3 * params.GWei)})
+	// Leave an Indexed reservation on disk, then sign a single different
+	// Prepared message through the same journal with the queue closed.
+	reserve := func() string {
+		dir := t.TempDir()
+		q, e := scheduler.OpenQueue(dir, account)
+		check(e)
+		check(q.Discover(domain, 1, 1, now))
+		rows, e := q.Ready(domain, now, 1)
+		check(e)
+		// An observation-only manager stops Submit before staging a request.
+		round := scanRound{worker: &worker{}, manager: indexed, queue: q, nonce: 7, now: now}
+		intent := txmanager.Intent{Purpose: purpose, Authorization: common.Hash{1}, Profile: common.Hash{1}, Messages: []common.Hash{id}}
+		if _, e = round.submitReserved(ctx, []scheduler.Reservation{{Domain: domain, Due: rows[0]}}, intent, tx); e == nil {
+			t.Fatal("unexpected submission")
+		}
+		check(q.RetryBatch(7, now))
+		check(q.Close())
+		return dir
+	}
+	pending, included := reserve(), reserve()
+	check(indexed.Close())
+	local, err := signing.NewLocalKey(key)
+	check(err)
+	m, err := txmanager.Open(root, account, client, signing.Transaction{Key: local}, func(context.Context, txmanager.View, txmanager.Intent, *types.Transaction) (*txmanager.SpendingApproval, error) {
+		return &txmanager.SpendingApproval{Balance: big.NewInt(params.Ether), Daily: big.NewInt(params.Ether), Cumulative: big.NewInt(params.Ether), MinimumBalance: new(big.Int), DA: &txmanager.DAQuote{Units: 1, PriceWei: 17, Parent: common.Hash{1}, Profile: common.Hash{1}, EstimateWei: big.NewInt(17), ReserveWei: big.NewInt(17), EstimatedNetworkFeeWei: big.NewInt(17)}}, nil
+	})
+	check(err)
+	defer func() { _ = m.Close() }()
+	intent := txmanager.Intent{Purpose: purpose, Authorization: common.Hash{1}, Profile: common.Hash{1}, Messages: []common.Hash{{3}}}
+	hash, err := m.Submit(ctx, txmanager.View{Block: head}, intent, tx, false)
+	check(err)
+	recoverRow := func(dir string, next uint64) {
+		t.Helper()
+		q, e := scheduler.OpenQueue(dir, account)
+		check(e)
+		defer func() { _ = q.Close() }()
+		rows, e := q.Ready(domain, now, 2)
+		check(e)
+		round := scanRound{worker: &worker{}, manager: m, queue: q, nonce: next}
+		bound := rows[0]
+		bound.ProposedMessage = common.Hash{}
+		if _, e := round.reconcileMessage(ctx, &bound, domain, bridge.Envelope{}, bridge.Commitments{MessageID: id}); e == nil {
+			t.Fatal("ignored conflicting journal binding")
+		}
+		if done, e := round.reconcileMessage(ctx, &rows[0], domain, bridge.Envelope{}, bridge.Commitments{MessageID: common.Hash{4}}); e == nil || done {
+			t.Fatal("changed indexed identity")
+		}
+		if done, e := round.reconcileMessage(ctx, &rows[0], domain, bridge.Envelope{}, bridge.Commitments{MessageID: id}); e != nil || done {
+			t.Errorf("cursor %d: stale binding: %v", next, e)
+			return
+		}
+		rows, e = q.Ready(domain, now, 2)
+		if e != nil || len(rows) != 1 || rows[0].TransactionNonce != nil {
+			t.Fatal("not rescheduled", rows, e)
+		}
+		if held, e := q.ReservedBatch(7); e != nil || len(held) != 0 {
+			t.Fatal("stale reservation", held, e)
+		}
+	}
+	recoverRow(pending, 7)
+	node.Commit()
+	head, err = client.HeaderByNumber(ctx, nil)
+	check(err)
+	next, err := m.Reconcile(ctx, txmanager.View{Block: head})
+	check(err)
+	recoverRow(included, next)
+	r, err := m.Record(7)
+	if err != nil || next != 8 || r.Included == nil || r.Included.Hash != hash || r.Intent.Messages[0] != intent.Messages[0] {
+		t.Fatal("lost Prepared inclusion", err)
+	}
 }
 
 func TestInterruptedReservationRetryBeforeNonceReuse(t *testing.T) {

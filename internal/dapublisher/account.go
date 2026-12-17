@@ -187,7 +187,7 @@ func (a *account) authorize(ctx context.Context, v txmanager.View, i txmanager.I
 		return nil, err
 	}
 	o := a.task
-	if i.Authorization != p.Authorization || i.Profile != p.Target.Profile || i.Publication == nil || i.Publication.Target != p.Target.Key() || i.Publication.BatchID != o.BatchID || i.Publication.Index != o.Index || i.Publication.Network != o.Network || tx.Type() != types.BlobTxType || *tx.To() != p.Target.Address || tx.Value().Sign() != 0 || tx.Gas() > p.GasLimit || tx.GasTipCap().Cmp(p.TipCapWei) > 0 || tx.GasFeeCap().Cmp(p.FeeCapWei) > 0 || tx.BlobGasFeeCap().Cmp(p.BlobFeeCapWei) > 0 || tx.Cost().Cmp(p.MaxNetworkFeeWei) > 0 {
+	if i.Authorization != p.Authorization || i.Profile != p.Target.Profile || i.Publication == nil || i.Publication.Target != p.Target.Key() || i.Publication.BatchID != o.BatchID || i.Publication.Index != o.Index || i.Publication.Network != o.Network || tx.Type() != types.BlobTxType || *tx.To() != p.Target.Address || tx.Value().Sign() != 0 || tx.Gas() > p.GasLimit || tx.GasTipCap().Cmp(p.TipCapWei) > 0 || tx.GasFeeCap().Cmp(p.FeeCapWei) > 0 || tx.BlobGasFeeCap().Cmp(p.BlobFeeCapWei) > 0 {
 		return nil, errors.New("publication exceeds permission")
 	}
 	if !a.manual && !a.action.Permitted(p.AllowRebroadcast, p.AllowAutoReplace) {
@@ -235,6 +235,9 @@ func (a *account) authorize(ctx context.Context, v txmanager.View, i txmanager.I
 	_, err = a.client.EstimateGasAtBlockHash(ctx, ethereum.CallMsg{From: a.Domain.Sender, To: tx.To(), Data: tx.Data(), Gas: tx.Gas(), GasTipCap: tx.GasTipCap(), GasFeeCap: tx.GasFeeCap(), BlobGasFeeCap: tx.BlobGasFeeCap(), BlobHashes: tx.BlobHashes()}, head.Hash())
 	if err != nil {
 		return nil, err
+	}
+	if tx.Cost().Cmp(p.MaxNetworkFeeWei) > 0 {
+		return nil, txmanager.ErrBudget
 	}
 	return &txmanager.SpendingApproval{Balance: balance, MinimumBalance: a.MinBalanceWei, Daily: a.DailyBudgetWei, Cumulative: p.CumulativeBudgetWei}, nil
 }
@@ -342,6 +345,14 @@ func (o *publicationObservation) adopt(n uint64, r txmanager.Record) {
 	if o.ProvisionalNonce != nil && o.Nonce != nil && *o.Nonce < n {
 		o.PreviousNonce = o.Nonce
 	}
+	// A recovered lower nonce must not replace the newest request as
+	// the source of the next renewal decision.
+	if o.LatestNonce == nil {
+		o.LatestNonce = o.Nonce
+	}
+	if o.LatestNonce == nil || n > *o.LatestNonce {
+		o.LatestNonce = &n
+	}
 	o.Nonce = &n
 	o.Authorization = r.Intent.Authorization
 	for _, v := range r.Versions {
@@ -418,6 +429,12 @@ func (a *account) loadPosition(next uint64, walletErr error) (r txmanager.Record
 			o.adopt(next, prior)
 			return prior, nil
 		}
+	}
+	// Reconciliation can cross several re-included rounds between polls.
+	// Resolve renewal against the newest round, independently of which
+	// earlier request was last recovered.
+	if walletErr == nil && o.LatestNonce != nil && *o.LatestNonce < next {
+		o.Nonce = o.LatestNonce
 	}
 	if o.Nonce != nil {
 		r, err = m.Record(*o.Nonce)
@@ -501,6 +518,26 @@ func (a *account) sendPosition(ctx context.Context, next uint64, r txmanager.Rec
 	return a.submitPosition(ctx, next, p, r)
 }
 
+func (a *account) checkPositionSpend(ctx context.Context, v txmanager.View, p Permission, r txmanager.Record, intent txmanager.Intent, tx *types.Transaction) (*types.Transaction, error) {
+	err := a.manager.CheckSpend(ctx, v, intent, tx)
+	if a.manual || a.action != txmanager.Replace || !errors.Is(err, txmanager.ErrBudget) {
+		return tx, err
+	}
+	old, e := r.Versions[len(r.Versions)-1].Request()
+	if e != nil {
+		return nil, e
+	}
+	blob, e := a.client.BlobBaseFee(ctx)
+	if e != nil {
+		return nil, e
+	}
+	if !r.ReplayAfterFeeCap(time.Now(), a.manager.Policy, p.AllowRebroadcast, old, v.Block.BaseFee, blob) {
+		return nil, err
+	}
+	a.action = txmanager.Replay
+	return old, a.manager.CheckSpend(ctx, v, intent, old)
+}
+
 func (a *account) submitPosition(ctx context.Context, next uint64, p Permission, r txmanager.Record) error {
 	o, m := a.task, a.manager
 	tx, err := a.prepare(ctx, next, p, r)
@@ -509,7 +546,7 @@ func (a *account) submitPosition(ctx context.Context, next uint64, p Permission,
 	}
 	intent := txmanager.Intent{Purpose: publishDAMethod, Profile: o.Target.Profile, Authorization: p.Authorization, Publication: &txmanager.Publication{Network: o.Network, Target: o.Target.Key(), BatchID: o.BatchID, Index: o.Index, Commitment: o.BlobHashes[0]}}
 	v := txmanager.View{Block: a.view.Head}
-	if err = m.CheckSpend(ctx, v, intent, tx); err != nil {
+	if tx, err = a.checkPositionSpend(ctx, v, p, r, intent, tx); err != nil {
 		return err
 	}
 	if len(r.Versions) == 0 {

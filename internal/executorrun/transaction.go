@@ -531,6 +531,36 @@ func (w *worker) executionTx(ctx context.Context, m *txmanager.Manager, v txmana
 	return types.NewTx(&types.DynamicFeeTx{ChainID: w.cfg.Domain.ChainID, Nonce: n, Gas: gas, GasFeeCap: q.Fee, GasTipCap: q.Tip, To: &w.cfg.Dispatcher, Data: data}), nil
 }
 
+// Only a preflight spending refusal may change an automatic bump into
+// replay. Submit may already have persisted a new signing request.
+func (w *worker) authorizeExecution(ctx context.Context, view txmanager.View, p scheduler.Permission, intent txmanager.Intent, tx *types.Transaction) (*types.Transaction, error) {
+	err := w.authorize(ctx, view, intent, tx)
+	if w.recovery != txmanager.Replace || !errors.Is(err, txmanager.ErrBudget) {
+		return tx, err
+	}
+	r, e := w.manager.Record(tx.Nonce())
+	if e != nil {
+		return nil, e
+	}
+	old, e := r.Versions[len(r.Versions)-1].Request()
+	if e != nil {
+		return nil, e
+	}
+	if !r.ReplayAfterFeeCap(time.Now(), w.manager.Policy, p.AllowRebroadcast, old, view.Block.BaseFee, nil) {
+		return nil, err
+	}
+	if p.Indexed {
+		// The bump may have regenerated proofs at a newer origin.
+		_, messages, e := w.decodeIndexedCall(old, intent.Messages)
+		if e != nil {
+			return nil, e
+		}
+		w.indexedMessages, w.indexedData = messages, old.Data()
+	}
+	w.recovery = txmanager.Replay
+	return old, w.authorize(ctx, view, intent, old)
+}
+
 func (w *worker) prepared(ctx context.Context, manager *txmanager.Manager, view txmanager.View, next uint64) error {
 	cfg := w.cfg
 	p, err := w.readPermit()
@@ -559,7 +589,13 @@ func (w *worker) prepared(ctx context.Context, manager *txmanager.Manager, view 
 			return err
 		}
 		intent := txmanager.Intent{Purpose: purpose, Profile: cfg.ProtocolProfile, Authorization: p.Authorization, Messages: messageIDs(j.messages)}
-		hash, err := manager.Submit(ctx, view, intent, tx, w.recovery == txmanager.Replace)
+		var hash common.Hash
+		if w.recovery == txmanager.Replace {
+			tx, err = w.authorizeExecution(ctx, view, p, intent, tx)
+		}
+		if err == nil {
+			hash, err = manager.Submit(ctx, view, intent, tx, w.recovery == txmanager.Replace)
+		}
 		if err == nil || errors.Is(err, txmanager.ErrBudget) {
 			w.budgetBlock = err
 		}

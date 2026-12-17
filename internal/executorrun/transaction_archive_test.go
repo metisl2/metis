@@ -511,44 +511,117 @@ func TestSignedBridgeArchive(t *testing.T) {
 			t.Cleanup(server.Close)
 			return pool, server.URL
 		}
-		t.Run("capped automatic replacement", func(t *testing.T) {
+		t.Run("manual cancellation replay", func(t *testing.T) {
 			sc := cfg
 			sc.Indexed, sc.JournalRoot = nil, t.TempDir()
-			monitor, err := telemetry.StartWorker("", sc.JournalRoot+".status.json", "executor")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer monitor.Close()
+			first, url := newPool(t)
+			sc.RPC = url
 			initAccount(sc)
-			// Start a fresh pool at the same installed parent for each cycle.
-			// After the first send, recover once from prepared calldata and
-			// once from the index with an empty queue.
-			for _, permit := range []scheduler.Permission{preparedPermit, preparedPermit, p} {
-				if permit.Indexed {
-					idx := *cfg.Indexed
-					idx.Queue = t.TempDir()
-					sc.Indexed = &idx
+			config := write("original.json", sc)
+			if e := executionLoop(ctx, io.Discard, io.Discard, config, write("original-task.json", preparedPermit), time.Second, time.Minute, true); e != nil {
+				t.Fatal(e)
+			}
+			record := func() txmanager.Record {
+				t.Helper()
+				m, e := txmanager.ReadOnly(sc.JournalRoot, sc.Domain)
+				if e != nil {
+					t.Fatal(e)
 				}
-				permit.AllowAutoReplace, permit.AllowRebroadcast = true, true
-				file := write("permit.json", permit)
-				pool, url := newPool(t)
-				sc.RPC = url
-				w := worker{cfg: sc, permit: file, monitor: monitor, out: io.Discard, diagnostics: io.Discard}
-				if err := w.open(ctx); err != nil {
-					t.Fatal(err)
+				r, e := m.Record(archived.Nonce())
+				if e = errors.Join(e, m.Close()); e != nil {
+					t.Fatal(e)
 				}
-				policy := &w.manager.Policy
-				policy.Backoff, policy.StaleAfter, policy.BumpCooldown = 0, 0, 0
-				err := w.cycle(ctx)
-				w.client.Close()
-				if err = errors.Join(err, w.manager.Close()); err != nil {
-					t.Fatal(err)
-				}
-				if pool.PooledTransaction(archived.Hash()) == nil {
-					t.Fatal("missing original transaction in empty pool, indexed =", permit.Indexed)
-				}
+				return r
+			}
+			r := record()
+			permit := preparedPermit
+			permit.Tasks = nil
+			permit.Authorization = common.Hash{2}
+			permit.Cancel = &scheduler.Cancellation{Nonce: archived.Nonce(), Intent: r.ID}
+			permit.FeeCapWei = new(big.Int).Lsh(p.FeeCapWei, 1)
+			permit.TipCapWei = new(big.Int).Lsh(p.TipCapWei, 1)
+			op := txmanager.Operation{Action: txmanager.ActionCancel, Nonce: archived.Nonce(), Intent: r.ID, Apply: true, ID: "cancel"}
+			if e := Transaction(ctx, io.Discard, config, write("cancel.json", permit), op); e != nil {
+				t.Fatal(e)
+			}
+			cancel := record().Versions[1]
+			tx := first.PooledTransaction(cancel.Hash)
+			if tx == nil {
+				t.Fatal("missing cancellation")
+			}
+			permit.FeeCapWei, permit.TipCapWei = tx.GasFeeCap(), tx.GasTipCap()
+			empty, url := newPool(t)
+			sc.RPC = url
+			config = write("restart.json", sc)
+			file := write("bounded-cancel.json", permit)
+			op = txmanager.Operation{Action: txmanager.Replay, Nonce: archived.Nonce(), ExpectedHash: cancel.Hash}
+			if e := Transaction(ctx, io.Discard, config, file, op); !errors.Is(e, txmanager.ErrBusy) {
+				t.Fatal("missing intent", e)
+			}
+			op.Intent = r.ID
+			wrong := permit
+			wrong.Authorization = common.Hash{3}
+			if e := Transaction(ctx, io.Discard, config, write("wrong.json", wrong), op); e == nil {
+				t.Fatal("changed authority")
+			}
+			if e := Transaction(ctx, io.Discard, config, file, op); e != nil || empty.PooledTransaction(cancel.Hash) != nil {
+				t.Fatal("preview", e)
+			}
+			op.Apply, op.ID = true, "replay-cancel"
+			if e := Transaction(ctx, io.Discard, config, file, op); e != nil {
+				t.Fatal(e)
+			}
+			after := record()
+			if len(after.Versions) != 2 || after.Versions[1].SigningAttempts != 1 || after.Versions[1].Attempts != 2 || empty.PooledTransaction(cancel.Hash) == nil {
+				t.Fatal("cancellation was not replayed exactly")
 			}
 		})
+		for _, capKind := range []string{"price", "total"} {
+			t.Run("capped automatic replacement "+capKind, func(t *testing.T) {
+				sc := cfg
+				sc.Indexed, sc.JournalRoot = nil, t.TempDir()
+				monitor, err := telemetry.StartWorker("", sc.JournalRoot+".status.json", "executor")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer monitor.Close()
+				initAccount(sc)
+				// Start a fresh pool at the same installed parent for each cycle.
+				// After the first send, recover once from prepared calldata and
+				// once from the index with an empty queue.
+				for cycle, permit := range []scheduler.Permission{preparedPermit, preparedPermit, p} {
+					if permit.Indexed {
+						idx := *cfg.Indexed
+						idx.Queue = t.TempDir()
+						sc.Indexed = &idx
+					}
+					if cycle > 0 && capKind == "total" {
+						permit.FeeCapWei = new(big.Int).Lsh(p.FeeCapWei, 1)
+						permit.TipCapWei = new(big.Int).Lsh(p.TipCapWei, 1)
+						permit.MaxNetworkFeeWei = estimate.Required.ToInt()
+					}
+					permit.AllowAutoReplace, permit.AllowRebroadcast = true, true
+					file := write("permit.json", permit)
+					pool, url := newPool(t)
+					sc.RPC = url
+					var diag bytes.Buffer
+					w := worker{cfg: sc, permit: file, monitor: monitor, out: io.Discard, diagnostics: &diag}
+					if err := w.open(ctx); err != nil {
+						t.Fatal(err)
+					}
+					policy := &w.manager.Policy
+					policy.Backoff, policy.StaleAfter, policy.BumpCooldown = 0, 0, 0
+					err := w.cycle(ctx)
+					w.client.Close()
+					if err = errors.Join(err, w.manager.Close()); err != nil {
+						t.Fatal(err)
+					}
+					if pool.PooledTransaction(archived.Hash()) == nil {
+						t.Fatal("missing original transaction in empty pool", cycle, w.recovery, diag.String())
+					}
+				}
+			})
+		}
 		if mixed {
 			for _, tc := range []struct {
 				name      string

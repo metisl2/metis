@@ -682,7 +682,8 @@ func (m *Manager) chainNonce(ctx context.Context, view View) (uint64, error) {
 		return 0, err
 	}
 	if observed < m.domain.FirstNonce {
-		return 0, ErrUnknownNonce
+		// No managed nonce has been consumed in this view.
+		return 0, ErrNewView
 	}
 	return observed, nil
 }
@@ -732,14 +733,8 @@ func (m *Manager) rewind(ctx context.Context, view View, observed uint64) (uint6
 
 func (m *Manager) contains(ctx context.Context, view View, included Inclusion) (bool, error) {
 	if included.Height > view.Block.Number.Uint64() {
-		tip, err := m.chain.HeaderByNumber(ctx, nil)
-		if err != nil {
-			return false, err
-		}
-		if tip.Number.Cmp(view.Block.Number) > 0 {
-			return false, errors.New("execution view predates recorded canonical inclusion")
-		}
-		return false, nil
+		// A shorter RPC history cannot distinguish a reorg from sync lag.
+		return false, ErrNewView
 	}
 	h, err := m.chain.HeaderByNumber(ctx, new(big.Int).SetUint64(included.Height))
 	if err != nil {

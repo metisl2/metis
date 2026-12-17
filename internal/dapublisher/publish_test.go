@@ -991,6 +991,69 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			t.Fatal("renewal failed", err, e)
 		}
 	})
+	t.Run("reinclude two failed rounds between polls", func(t *testing.T) {
+		a, permit := newAccount(t)
+		a.Prepared = servePrepared(t)
+		task := Task{BatchID: id}
+		head := &types.Header{Number: big.NewInt(11), ParentHash: header.Hash(), Difficulty: new(big.Int), BaseFee: big.NewInt(1)}
+		a.view.Head, backend.head, backend.accept = head, head, true
+		var failed []*types.Receipt
+		defer func() {
+			for _, receipt := range failed {
+				delete(backend.receipts, receipt.TxHash)
+			}
+			backend.nonce, backend.head, backend.accept = hexutil.Uint64(nonce), nil, false
+		}()
+		reconcile := func(want uint64) {
+			t.Helper()
+			backend.nonce = hexutil.Uint64(want)
+			if next, e := a.manager.Reconcile(ctx, txmanager.View{Block: head}); e != nil || next != want {
+				t.Fatal("cursor", next, e)
+			}
+		}
+		for i := range uint64(2) {
+			permit.Authorization = common.Hash{byte(i + 1)}
+			approve(t, a, permit)
+			if e := a.process(ctx, task, nonce+i, nil, txmanager.Operation{}); e != nil {
+				t.Fatal(e)
+			}
+			r, e := a.manager.Record(nonce + i)
+			if e != nil {
+				t.Fatal(e)
+			}
+			h := r.Versions[0].Hash
+			receipt := &types.Receipt{TxHash: h, Status: types.ReceiptStatusFailed, BlockNumber: head.Number, BlockHash: head.Hash(), Logs: []*types.Log{}, GasUsed: 21000, EffectiveGasPrice: big.NewInt(2), BlobGasUsed: 131072, BlobGasPrice: big.NewInt(1)}
+			backend.receipts[h] = receipt
+			failed = append(failed, receipt)
+			reconcile(nonce + i + 1)
+		}
+		for _, receipt := range failed {
+			delete(backend.receipts, receipt.TxHash)
+		}
+		head.Extra = []byte("alternate")
+		reconcile(nonce)
+		file := a.permit
+		a.permit = ""
+		if e := a.process(ctx, task, nonce, nil, txmanager.Operation{}); e != nil || a.task.Nonce == nil || *a.task.Nonce != nonce {
+			t.Fatal("did not restore first round", e)
+		}
+		head.Extra = nil
+		for _, receipt := range failed {
+			backend.receipts[receipt.TxHash] = receipt
+		}
+		reconcile(nonce + 2)
+		a.permit = file
+		before := backend.broadcasts
+		approve(t, a, permit)
+		if e := a.process(ctx, task, nonce+2, nil, txmanager.Operation{}); e == nil || !strings.Contains(e.Error(), "renewed publication authority") || backend.broadcasts != before {
+			t.Fatal("reused second authorization", e)
+		}
+		permit.Authorization = common.Hash{3}
+		approve(t, a, permit)
+		if e := a.process(ctx, task, nonce+2, nil, txmanager.Operation{}); e != nil || backend.broadcasts != before+1 {
+			t.Fatal("fresh authorization", e)
+		}
+	})
 	t.Run("retire retry then orphan both carriers", func(t *testing.T) {
 		check := func(err error) {
 			t.Helper()
@@ -1091,6 +1154,52 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		check(a.manager.Apply(op, permit.Authorization, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, op) }))
 		if backend.broadcasts != before+1 || !bytes.Equal(backend.raw, old.Raw) || a.task.Included != nil {
 			t.Fatal("failed to restore original signed blob")
+		}
+	})
+	t.Run("automatic blob replacement exceeds spending limits", func(t *testing.T) {
+		a, permit := newAccount(t)
+		a.Prepared = servePrepared(t)
+		permit.AllowRebroadcast, permit.AllowAutoReplace = true, true
+		approve(t, a, permit)
+		backend.accept = true
+		defer func() { backend.accept = false }()
+		p := &a.manager.Policy
+		p.Backoff, p.StaleAfter, p.BumpCooldown = 0, 0, 0
+		task := Task{BatchID: id}
+		send := func() error {
+			if _, e := a.manager.Reconcile(ctx, v); e != nil {
+				return e
+			}
+			return a.process(ctx, task, nonce, nil, txmanager.Operation{})
+		}
+		if err := send(); err != nil {
+			t.Fatal(err)
+		}
+		before, raw := backend.broadcasts, backend.raw
+		var signed types.Transaction
+		if err := signed.UnmarshalBinary(raw); err != nil {
+			t.Fatal(err)
+		}
+		// A replay also has to fit. Neither path can spend one wei more.
+		permit.MaxNetworkFeeWei = new(big.Int).Sub(signed.Cost(), big.NewInt(1))
+		approve(t, a, permit)
+		if err := send(); !errors.Is(err, txmanager.ErrBudget) || backend.broadcasts != before {
+			t.Fatal("over-budget replay", err)
+		}
+		permit.MaxNetworkFeeWei = signed.Cost()
+		approve(t, a, permit)
+		if err := send(); err != nil || backend.broadcasts != before+1 || !bytes.Equal(raw, backend.raw) {
+			t.Fatal("network cap", err)
+		}
+		permit.MaxNetworkFeeWei = permit.FeeCapWei
+		permit.CumulativeBudgetWei = signed.Cost()
+		approve(t, a, permit)
+		if err := send(); err != nil || backend.broadcasts != before+2 || !bytes.Equal(raw, backend.raw) {
+			t.Fatal("cumulative cap", err)
+		}
+		r, err := a.manager.Record(nonce)
+		if err != nil || r.AutoReplacements != 0 || len(r.Versions) != 1 || r.Versions[0].SigningAttempts != 1 {
+			t.Fatal("unexpected replacement", err)
 		}
 	})
 	t.Run("capped automatic blob replacement", func(t *testing.T) {

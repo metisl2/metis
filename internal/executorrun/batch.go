@@ -305,7 +305,7 @@ func (round *scanRound) submitBatch(ctx, check context.Context, p scheduler.Perm
 	}
 	round.indexedMessages, round.indexedData = messages, tx.Data()
 	intent := txmanager.Intent{Purpose: purpose, Profile: round.cfg.ProtocolProfile, Authorization: p.Authorization, Messages: ids}
-	if err = round.authorize(check, round.view, intent, tx); errors.Is(err, errWaiting) && !retryableIO(err) {
+	if tx, err = round.authorizeExecution(check, round.view, p, intent, tx); errors.Is(err, errWaiting) && !retryableIO(err) {
 		return false, nil
 	} else if err != nil {
 		return false, err
@@ -322,6 +322,11 @@ func (round *scanRound) submitReserved(ctx context.Context, marks []scheduler.Re
 	revisit := round.now
 	if marks[0].Due.TransactionNonce != nil {
 		revisit = round.retry
+	}
+	if len(round.pending.Versions) == 0 {
+		for i := range marks {
+			marks[i].Due.ProposedMessage = intent.Messages[i]
+		}
 	}
 	if err := round.queue.Reserve(marks, revisit, round.nonce); err != nil {
 		return common.Hash{}, err
