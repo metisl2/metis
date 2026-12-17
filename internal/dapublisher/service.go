@@ -21,6 +21,7 @@ import (
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/telemetry"
+	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/txmanager"
 )
 
@@ -160,7 +161,9 @@ func loadAccount(file, permit string) (*account, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &account{Configuration: c, image: image, permit: permit}, nil
+	return &account{Configuration: c, permit: permit, readView: func(ctx context.Context) (settlementView, error) {
+		return readSettlementView(ctx, c.Route, image)
+	}}, nil
 }
 
 func Run(ctx context.Context, out io.Writer, file, permit string, t *Task) error {
@@ -196,7 +199,7 @@ func (a *account) run(ctx context.Context, out io.Writer, t *Task) error {
 	}
 	defer monitor.Close()
 	if t == nil {
-		observer := account{Configuration: a.Configuration, image: a.image, client: a.client}
+		observer := account{Configuration: a.Configuration, readView: a.readView, client: a.client}
 		monitor.WatchBalance(ctx, a.manager.Policy, func(ctx context.Context) (*big.Int, error) {
 			if err := observer.sample(ctx); err != nil {
 				return nil, err
@@ -222,10 +225,12 @@ func (a *account) poll(ctx context.Context, out io.Writer, t *Task, monitor *tel
 				_ = json.NewEncoder(out).Encode(map[string]string{"state": "pending"})
 				return context.DeadlineExceeded
 			}
-			if errors.Is(err, errViewChanged) || errors.Is(err, txmanager.ErrNewView) {
+			switch {
+			case errors.Is(err, errViewChanged), errors.Is(err, txmanager.ErrNewView):
 				continue
-			}
-			if err != nil || a.task != nil && a.task.Included != nil {
+			case errors.Is(err, l1source.ErrReferencePending):
+				// Wait for the CL/EL pair to agree before sampling a fresh view.
+			case err != nil || a.task != nil && a.task.Included != nil:
 				return a.publishResult(out, *t, err)
 			}
 		}

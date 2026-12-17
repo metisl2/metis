@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net/http"
@@ -29,6 +30,7 @@ import (
 	"github.com/metisl2/metis/internal/signing"
 	"github.com/metisl2/metis/internal/signing/keystore"
 	"github.com/metisl2/metis/internal/telemetry"
+	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/txmanager"
 )
 
@@ -471,6 +473,16 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			if err := json.Unmarshal(out.Bytes(), &got); err != nil || got.BatchID != id || got.CarrierTxHash != external.Hash() || got.Index == nil || *got.Index != 0 || got.AccountPending == nil || *got.AccountPending != pending || backend.broadcasts != 2 {
 				t.Fatal("incorrect coverage or account state", out.String(), err)
 			}
+		}
+		// The CL head can be available by hash before the EL indexes its height.
+		// Reconfirm coverage without rebroadcasting the signed local version.
+		pending := true
+		a.readView = func(context.Context) (settlementView, error) {
+			if pending {
+				pending = false
+				return settlementView{}, fmt.Errorf("%w: settlement execution height unavailable", l1source.ErrReferencePending)
+			}
+			return view, nil
 		}
 		checkResult(true)
 		record, err := m.Record(nonce)

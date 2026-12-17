@@ -17,7 +17,6 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/metisl2/metis/da"
-	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/dastore"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/signing"
@@ -57,19 +56,19 @@ type intake struct {
 type account struct {
 	intake *intake
 	Configuration
-	image   *genesis.Image
-	permit  string
-	client  *ethclient.Client
-	manager *txmanager.Manager
-	view    settlementView
-	task    *publicationObservation
-	action  txmanager.Action
-	manual  bool
+	readView func(context.Context) (settlementView, error)
+	permit   string
+	client   *ethclient.Client
+	manager  *txmanager.Manager
+	view     settlementView
+	task     *publicationObservation
+	action   txmanager.Action
+	manual   bool
 }
 
 func (a *account) sample(ctx context.Context) error {
-	if a.image != nil {
-		v, err := readSettlementView(ctx, a.Route, a.image)
+	if a.readView != nil {
+		v, err := a.readView(ctx)
 		if err != nil {
 			return err
 		}
@@ -133,8 +132,8 @@ func (a *account) open(ctx context.Context, init bool) error {
 		if err = archivePublication(ctx, archives, tx, a.Prepared, a.task.BatchID, a.task.Index, a.task.BatchHashes); err != nil {
 			return errors.Join(txmanager.ErrArchive, err)
 		}
-		if a.image != nil {
-			latest, e := readSettlementView(ctx, a.Route, a.image)
+		if a.readView != nil {
+			latest, e := a.readView(ctx)
 			if e != nil {
 				return e
 			}
