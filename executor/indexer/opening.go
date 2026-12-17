@@ -165,6 +165,9 @@ func (x *Index) HistoricalEthereumOpening(ctx context.Context, client *ethclient
 	if err != nil {
 		return empty, HubOpening{}, err
 	}
+	if x.readOnly {
+		return identity, o, nil
+	}
 	encoded, err := json.Marshal(o)
 	if err != nil {
 		return empty, HubOpening{}, err

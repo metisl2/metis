@@ -174,7 +174,7 @@ func (round *scanRound) resolveOrigin(ctx context.Context) error {
 	number := uint64(origin.BlockNumber)
 	snapshot, err := x.EthereumAt(number)
 
-	if cfg.Network != "" && errors.Is(err, pebble.ErrNotFound) {
+	if !w.preview && cfg.Network != "" && errors.Is(err, pebble.ErrNotFound) {
 		if err = round.openEthereum(ctx); err != nil {
 			return err
 		}
@@ -281,11 +281,10 @@ func (round *scanRound) reconcileMessage(ctx context.Context, item *scheduler.Du
 	if err != nil && !errors.Is(err, pebble.ErrNotFound) {
 		return false, err
 	}
-	if err == nil && !slices.Contains(r.Intent.Messages, commit.MessageID) {
-		return false, errors.New("queue member differs from nonce journal")
-	}
-	if errors.Is(err, pebble.ErrNotFound) {
-		if *item.TransactionNonce != round.nonce {
+	// An external-only inclusion consumes the account nonce without ever
+	// binding this provisional row to a local signing request.
+	if len(r.Versions) == 0 {
+		if err != nil && *item.TransactionNonce != round.nonce {
 			return false, txmanager.ErrUnknownNonce
 		}
 		if frozen, e := m.Frozen(); e != nil {
@@ -293,8 +292,14 @@ func (round *scanRound) reconcileMessage(ctx context.Context, item *scheduler.Du
 		} else if frozen != nil {
 			return false, txmanager.ErrUnknownNonce
 		}
+		if err = q.ReleaseUnsigned(domain, *item); err != nil {
+			return false, err
+		}
 		item.TransactionNonce = nil
 		return false, nil
+	}
+	if !slices.Contains(r.Intent.Messages, commit.MessageID) {
+		return false, errors.New("queue member differs from nonce journal")
 	}
 	if r.Included == nil {
 		return false, nil

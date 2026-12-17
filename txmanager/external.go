@@ -10,6 +10,41 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 )
 
+// ReconcileOperator permits an explicit Ethereum reconciliation to clear
+// an orphaned unknown occupation. The ordinary observation loop never does.
+func (m *Manager) ReconcileOperator(ctx context.Context, view View, op Operation) (uint64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.domain.AllowReorg || op.Action != ActionReconcile || !op.Apply || op.ID == "" || op.ID != m.OperationID {
+		return 0, ErrBusy
+	}
+	n, err := m.reconcile(ctx, view)
+	if err != nil {
+		return n, err
+	}
+	f, err := m.Frozen()
+	if err != nil || f == nil {
+		return n, err
+	}
+	if f.Reason != reasonUnknownNonce {
+		return n, ErrReorg
+	}
+	if n != op.Nonce || n > f.Nonce {
+		return n, ErrUnknownNonce
+	}
+	present, err := m.contains(ctx, view, Inclusion{Height: f.Height, Block: f.Head})
+	if err != nil {
+		return n, err
+	}
+	if present {
+		return n, ErrUnknownNonce
+	}
+	if err = m.canonical(ctx, view); err != nil {
+		return n, err
+	}
+	return n, m.db.Delete([]byte(freezeKey), pebble.Sync)
+}
+
 // ResolveExternal locates the first canonical block that consumed n. This is
 // an offline operator action, never a shortcut in the automatic send loop.
 func (m *Manager) ResolveExternal(ctx context.Context, v View, n uint64, verify func(Record, common.Hash) error) (*Inclusion, error) {

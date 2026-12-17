@@ -304,6 +304,23 @@ func runTakeoverCoordinator(t *testing.T, mode string) {
 	if next, err := m.Reconcile(ctx, view); err != nil || next != unsigned.Nonce() {
 		t.Fatal("unexpected nonce before takeover", next, err)
 	}
+	if mode == "broadcast" {
+		// The first process died after Geth accepted the payment. Automatic
+		// takeover must not consume a retry while that hash remains pending.
+		hash, e := m.Submit(ctx, view, before.Intent, &unsigned, false)
+		if e != nil || hash != v.Hash {
+			t.Fatal("lost pending payment", e)
+		}
+		pending, e := m.Record(0)
+		if e != nil || pending.Versions[0].LastSeen.IsZero() || pending.Versions[0].Attempts != 1 || signing.calls != 0 {
+			t.Fatal("repeated pending payment during takeover", e)
+		}
+		// An operator may still explicitly replay the stored bytes.
+		op := Operation{Action: Replay, ExpectedHash: v.Hash, Apply: true, ID: "takeover-replay"}
+		if _, e = m.Claim(op, before.Intent.Authorization); e != nil {
+			t.Fatal(e)
+		}
+	}
 	hash, err := m.Submit(ctx, view, before.Intent, &unsigned, false)
 	if err != nil && (mode != "broadcast" || hash != v.Hash || err.Error() != txpool.ErrAlreadyKnown.Error()) {
 		t.Fatal(err)

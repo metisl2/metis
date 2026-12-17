@@ -192,16 +192,17 @@ func Defaults(blob bool) Policy {
 type Action string
 
 const (
-	ActionInit        Action = "init"
-	ActionReport      Action = "report"
-	ActionStatus      Action = "status"
-	ActionReconcile   Action = "reconcile"
-	ActionCancel      Action = CancelPurpose
-	ResumeReplacement Action = "resume_replacement"
-	Wait              Action = "wait"
-	Replay            Action = "rebroadcast"
-	Replace           Action = "replace"
-	Resume            Action = "resume"
+	ActionInit          Action = "init"
+	ActionReport        Action = "report"
+	ActionStatus        Action = "status"
+	ActionReconcile     Action = "reconcile"
+	ActionResumeSigning Action = "resume-signing"
+	ActionCancel        Action = CancelPurpose
+	ResumeReplacement   Action = "resume_replacement"
+	Wait                Action = "wait"
+	Replay              Action = "rebroadcast"
+	Replace             Action = "replace"
+	Resume              Action = "resume"
 )
 
 func (a Action) Permitted(replay, replace bool) bool {
@@ -228,16 +229,7 @@ func (r Record) Decide(now time.Time, p Policy, allowReplay, allowReplace, overB
 		return Wait
 	}
 	if len(v.History) == 0 {
-		if len(v.Raw) == 0 && v.SigningAttempts >= p.MaxSignAttempts {
-			return Wait
-		}
-		if len(r.Versions) == 1 {
-			return Resume
-		}
-		if !allowReplace {
-			return Wait
-		}
-		return ResumeReplacement
+		return v.resumeAction(p, len(r.Versions) == 1, allowReplace)
 	}
 	last := v.History[len(v.History)-1]
 	if now.Before(last.At) || last.Result == Rejected {
@@ -257,11 +249,41 @@ func (r Record) Decide(now time.Time, p Policy, allowReplay, allowReplace, overB
 	if !allowReplay || overBase || v.Attempts > p.MaxRebroadcasts || now.Before(v.NextReplay) {
 		return Wait
 	}
-	if unseen && last.Result == Accepted {
-		return Replay
+	// A pool lookup supersedes an ambiguous broadcast response. Replay
+	// only once the transaction has been absent for the full backoff.
+	if !v.LastSeen.IsZero() || last.Result == Accepted {
+		if unseen {
+			return Replay
+		}
+		return Wait
 	}
 	if !stale && (last.Result == Unknown || last.Result == Insufficient || unseen && (last.Result == LowNonce || last.Result == HighNonce)) {
 		return Replay
 	}
 	return Wait
+}
+
+func (v Version) pending() bool {
+	return !v.LastSeen.IsZero() && v.UnseenSince.IsZero()
+}
+
+// CheckSignLimit permits reuse of saved bytes even after the last signing attempt.
+func (v Version) CheckSignLimit(p Policy) error {
+	if len(v.Raw) == 0 && v.SigningAttempts >= p.MaxSignAttempts {
+		return errors.New("signature attempt limit reached")
+	}
+	return nil
+}
+
+func (v Version) resumeAction(p Policy, initial, allowReplace bool) Action {
+	if v.CheckSignLimit(p) != nil {
+		return Wait
+	}
+	if initial {
+		return Resume
+	}
+	if !allowReplace {
+		return Wait
+	}
+	return ResumeReplacement
 }

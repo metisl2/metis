@@ -208,6 +208,9 @@ func (a *account) authorize(ctx context.Context, v txmanager.View, i txmanager.I
 	if err != nil {
 		return nil, err
 	}
+	if a.action == txmanager.ActionResumeSigning && receipt == nil {
+		return nil, errors.New("signing recovery requires verified external coverage")
+	}
 	if receipt != nil {
 		if !a.manual || !p.AllowDuplicateSpend || o.Nonce == nil || *o.Nonce != tx.Nonce() {
 			return nil, errors.New("position already covered")
@@ -216,7 +219,12 @@ func (a *account) authorize(ctx context.Context, v txmanager.View, i txmanager.I
 		if e != nil {
 			return nil, e
 		}
-		if !r.HasBroadcastAttempt() {
+		if a.action == txmanager.ActionResumeSigning {
+			last := r.Versions[len(r.Versions)-1]
+			if err := last.CheckSignLimit(a.manager.Policy); err != nil {
+				return nil, err
+			}
+		} else if !r.HasBroadcastAttempt() {
 			return nil, errors.New("unexposed version cannot duplicate coverage")
 		}
 	}
@@ -310,6 +318,7 @@ func (a *account) prepare(ctx context.Context, n uint64, p Permission, old *type
 }
 
 func (o *publicationObservation) versions(r txmanager.Record) {
+	o.Authorization = r.Intent.Authorization
 	for _, v := range r.Versions {
 		if v.Hash != (common.Hash{}) && !slices.Contains(o.SignedVersions, v.Hash) {
 			o.SignedVersions = append(o.SignedVersions, v.Hash)
@@ -340,7 +349,7 @@ func (a *account) process(ctx context.Context, t Task, next uint64, walletErr er
 	}
 	defer func() { err = errors.Join(err, o.save(m)) }()
 
-	r, err := a.loadPosition(t, next, walletErr)
+	r, err := a.loadPosition(next, walletErr)
 	if err != nil {
 		return err
 	}
@@ -371,7 +380,7 @@ func (a *account) process(ctx context.Context, t Task, next uint64, walletErr er
 	return a.sendPosition(ctx, next, r, op)
 }
 
-func (a *account) loadPosition(t Task, next uint64, walletErr error) (r txmanager.Record, err error) {
+func (a *account) loadPosition(next uint64, walletErr error) (r txmanager.Record, err error) {
 	o, m := a.task, a.manager
 	if o.Nonce != nil && *o.Nonce != next && walletErr == nil {
 		// Several rounds may have been reverted together. Recover the lowest
@@ -380,8 +389,7 @@ func (a *account) loadPosition(t Task, next uint64, walletErr error) (r txmanage
 		if e != nil && !errors.Is(e, pebble.ErrNotFound) {
 			return r, e
 		}
-		pub := prior.Intent.Publication
-		if pub != nil && pub.BatchID == t.BatchID && pub.Index == t.Index && pub.Target == o.Target.Key() && pub.Network == o.Network {
+		if o.matches(prior.Intent.Publication) {
 			o.Nonce = &next
 		}
 	}
@@ -397,7 +405,7 @@ func (a *account) loadPosition(t Task, next uint64, walletErr error) (r txmanage
 			if pub == nil {
 				return r, txmanager.ErrBusy
 			}
-			if pub.BatchID != t.BatchID || pub.Index != t.Index || pub.Target != o.Target.Key() || pub.Network != o.Network {
+			if !o.matches(pub) {
 				// The observation was saved before Submit. If another position
 				// acquired the nonce after a crash, only its journal entry owns
 				// the liability. Never import its versions into this task.
@@ -452,14 +460,7 @@ func (a *account) sendPosition(ctx context.Context, next uint64, r txmanager.Rec
 		if a.manual || (!r.Included.External && r.Included.Status != types.ReceiptStatusFailed) || p.Authorization == r.Intent.Authorization {
 			return errors.New("consumed position requires verified coverage or renewed publication authority")
 		}
-		// Keep the prior association until the replacement round passes preflight.
-		previous := o.Nonce
-		o.Nonce = nil
-		defer func() {
-			if o.Nonce == nil {
-				o.Nonce = previous
-			}
-		}()
+		return a.submitPosition(ctx, next, p, nil)
 	}
 	var old *types.Transaction
 	if o.Nonce != nil {
@@ -500,25 +501,26 @@ func (a *account) submitPosition(ctx context.Context, next uint64, p Permission,
 	if err = m.CheckSpend(ctx, v, intent, tx); err != nil {
 		return err
 	}
-	if o.Nonce == nil {
+	if old == nil {
 		if _, e := m.Record(next); e == nil {
 			return txmanager.ErrBusy
 		} else if !errors.Is(e, pebble.ErrNotFound) {
 			return e
 		}
-	}
-	o.Nonce = &next
-	o.Authorization = p.Authorization
-	if err = o.save(m); err != nil {
-		return err
+		o.ProvisionalNonce = &next
+		if err = o.save(m); err != nil {
+			return err
+		}
 	}
 	_, err = m.Submit(ctx, v, intent, tx, a.action == txmanager.Replace)
 	current, e := m.Record(next)
 	if errors.Is(e, pebble.ErrNotFound) {
-		o.Nonce = nil
+		o.ProvisionalNonce = nil
 		return err
 	}
 	if e == nil {
+		o.ProvisionalNonce = nil
+		o.Nonce = &next
 		o.versions(current)
 	}
 	return errors.Join(err, e)

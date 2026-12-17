@@ -11,6 +11,10 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethclient/simulated"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/executor/scheduler"
@@ -148,5 +152,151 @@ func TestDurableIORetry(t *testing.T) {
 		if member.Due.Failures != 2 || member.Due.At != frozen[0].Due.At || member.Due.ReadyAt(failureTime) {
 			t.Fatal("partial scan bypassed frozen batch backoff", member)
 		}
+	}
+}
+
+// Geth supplies the real block and receipt. Only the Metis DA fee is synthetic.
+type reservationChain struct{ txmanager.Chain }
+
+func (c reservationChain) BlockByNumber(ctx context.Context, n *big.Int) (*types.Block, error) {
+	return c.Chain.(simulated.Client).BlockByNumber(ctx, n)
+}
+
+func (reservationChain) DACharge(context.Context, common.Hash, common.Hash, *big.Int) (*big.Int, error) {
+	return big.NewInt(17), nil
+}
+
+func TestInterruptedReservationRetryBeforeNonceReuse(t *testing.T) {
+	ctx := t.Context()
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	node := simulated.NewBackend(types.GenesisAlloc{sender: {Balance: big.NewInt(params.Ether), Nonce: 7}})
+	defer func() { _ = node.Close() }()
+	client := reservationChain{node.Client().(txmanager.Chain)}
+	head, err := client.HeaderByNumber(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	account := txmanager.Domain{Genesis: head.Hash(), ChainID: big.NewInt(1337), Sender: sender}
+	root := t.TempDir()
+	if err = txmanager.Initialize(ctx, root, account, client, txmanager.View{Block: head}); err != nil {
+		t.Fatal(err)
+	}
+	m, err := txmanager.Open(root, account, client, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = m.Close() }()
+	dir := t.TempDir()
+	q, err := scheduler.OpenQueue(dir, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now, domain := time.Unix(100, 0), common.Hash{2}
+	if err = q.Discover(domain, 2, 2, now); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := q.Ready(domain, now, 2)
+	if err != nil || len(rows) != 2 {
+		t.Fatal(rows, err)
+	}
+	if err = q.Reserve([]scheduler.Reservation{{Domain: domain, Due: rows[0]}}, now, 7); err != nil {
+		t.Fatal(err)
+	}
+	if err = q.Close(); err != nil {
+		t.Fatal(err)
+	}
+	q, err = scheduler.OpenQueue(dir, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = q.Close() }()
+	rows, err = q.Ready(domain, now, 2)
+	if err != nil || len(rows) != 2 || rows[0].TransactionNonce == nil {
+		t.Fatal(rows, err)
+	}
+	round := scanRound{worker: &worker{cfg: scheduler.Configuration{Indexed: &scheduler.IndexConfig{RetrySeconds: 1}, MaxRetrySeconds: 4}}, manager: m, queue: q, nonce: 7, now: now}
+	// An index read can also fail before the journal check. Move the
+	// reservation and the due row together until ownership is known.
+	if err = round.retryIO(candidate{item: rows[0], root: bridge.RootIdentity{SourceDomain: domain}}); err != nil {
+		t.Fatal(err)
+	}
+	now = time.Now().Add(time.Second)
+	rows, err = q.Ready(domain, now, 2)
+	if err != nil || len(rows) != 2 || rows[1].Nonce != 0 || rows[1].TransactionNonce == nil {
+		t.Fatal("missing retried reservation", rows, err)
+	}
+	rows[0], rows[1] = rows[1], rows[0]
+	if held, e := q.ReservedBatch(7); e != nil || len(held) != 1 || held[0].Due.At != rows[0].At {
+		t.Fatal("stale reservation deadline", e)
+	}
+	if done, e := round.reconcileMessage(ctx, &rows[0], domain, bridge.Envelope{}, bridge.Commitments{}); e != nil || done {
+		t.Fatal(done, e)
+	}
+	if held, e := q.ReservedBatch(7); e != nil || len(held) != 0 {
+		t.Fatal("orphaned batch reservation", held, e)
+	}
+	// A transient RPC failure moves the first row before the second takes nonce 7.
+	later := now.Add(time.Minute)
+	if err = q.Retry(domain, rows[0], later); err != nil {
+		t.Fatal(err)
+	}
+	if err = q.Reserve([]scheduler.Reservation{{Domain: domain, Due: rows[1]}}, now, 7); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = q.Ready(domain, later, 2)
+	if err != nil || len(rows) != 2 || rows[0].Nonce != 1 || rows[0].TransactionNonce == nil || *rows[0].TransactionNonce != 7 || rows[1].Nonce != 0 || rows[1].Failures != 2 || rows[1].TransactionNonce != nil {
+		t.Fatal("retried message inherited another transaction", rows, err)
+	}
+
+	// The second reservation also stops before signing. An external transaction
+	// consumes its nonce before the next scan.
+	tx, err := types.SignNewTx(key, types.LatestSignerForChainID(account.ChainID), &types.DynamicFeeTx{
+		ChainID: account.ChainID, Nonce: 7, To: &sender, Gas: params.TxGas,
+		GasTipCap: big.NewInt(params.GWei), GasFeeCap: big.NewInt(3 * params.GWei),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = client.SendTransaction(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	node.Commit()
+	head, err = client.HeaderByNumber(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view := txmanager.View{Block: head}
+	if _, err = m.Reconcile(ctx, view); !errors.Is(err, txmanager.ErrUnknownNonce) {
+		t.Fatal("expected unknown occupation", err)
+	}
+	reconcile := func() error {
+		_, e := round.reconcileMessage(ctx, &rows[0], domain, bridge.Envelope{}, bridge.Commitments{})
+		return e
+	}
+	if err = reconcile(); !errors.Is(err, txmanager.ErrUnknownNonce) || rows[0].TransactionNonce == nil {
+		t.Fatal("released before reconciliation", err)
+	}
+	op := txmanager.Operation{Action: txmanager.ActionReconcile, Nonce: 7, Apply: true, ID: "external"}
+	if _, err = m.Claim(op, common.Hash{}); err != nil {
+		t.Fatal(err)
+	}
+	inc, err := m.ResolveExternal(ctx, view, 7, func(txmanager.Record, common.Hash) error { return nil })
+	if err != nil || !inc.External || inc.Hash != tx.Hash() {
+		t.Fatal("external consumption", err)
+	}
+	round.nonce, err = m.Reconcile(ctx, view)
+	if err != nil || round.nonce != 8 {
+		t.Fatal("external cursor", err)
+	}
+	if err = reconcile(); err != nil || rows[0].TransactionNonce != nil {
+		t.Fatal("external transaction retained an unsigned reservation", err)
+	}
+	rows, err = q.Ready(domain, later, 2)
+	if err != nil || len(rows) != 2 || rows[0].TransactionNonce != nil || rows[1].TransactionNonce != nil {
+		t.Fatal("incomplete release", rows, err)
 	}
 }

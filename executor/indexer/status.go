@@ -14,7 +14,7 @@ func OpenReadOnly(dir string) (*Index, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Index{db: db}, nil
+	return &Index{db: db, readOnly: true}, nil
 }
 
 type Status struct {

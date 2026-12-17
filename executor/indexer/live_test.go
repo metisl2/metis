@@ -3,6 +3,7 @@ package indexer
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethclient"
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
@@ -178,13 +180,13 @@ func TestEthereumSealedOpening(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	x, err := Open(t.TempDir())
+	dir := t.TempDir()
+	x, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = x.Close() }()
 	s, err := x.SyncEthereum(t.Context(), image, ref)
-	if err != nil {
+	if err = errors.Join(err, x.Close()); err != nil {
 		t.Fatal(err)
 	}
 	if s.Root.EpochCapacity != 1 || s.Root.Epoch < 1 {
@@ -194,10 +196,29 @@ func TestEthereumSealedOpening(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	root, opening, err := x.HistoricalEthereumOpening(t.Context(), client, image, s.Number, s.Root.SourceDomain, 0)
-	client.Close()
+	defer client.Close()
+	preview, err := OpenReadOnly(dir)
 	if err != nil {
 		t.Fatal(err)
+	}
+	want, proof, err := preview.HistoricalEthereumOpening(t.Context(), client, image, s.Number, s.Root.SourceDomain, 0)
+	if err = errors.Join(err, preview.Close()); err != nil {
+		t.Fatal(err)
+	}
+	x, err = Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = x.Close() }()
+	if _, err = x.EthereumOpening(s.Number, s.Root.SourceDomain, 0); !errors.Is(err, pebble.ErrNotFound) {
+		t.Fatal("preview populated the historical proof cache", err)
+	}
+	root, opening, err := x.HistoricalEthereumOpening(t.Context(), client, image, s.Number, s.Root.SourceDomain, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if root != want || !reflect.DeepEqual(opening, proof) {
+		t.Fatal("preview and persisted opening differ")
 	}
 	if root.Epoch != 0 || root.RootGlobalCount != 1 || root.Root == s.Root.Root || len(opening.CountProof) == 0 || len(opening.RootProof) == 0 {
 		t.Fatal(root)

@@ -341,6 +341,7 @@ func openJournal(root string, d Domain, c Chain, backend Backend, authorize Auth
 func (m *Manager) Close() error { return m.db.Close() }
 
 const (
+	freezeKey         = "frozen"
 	nonceRecordPrefix = "nonce/"
 	nonceRecordEnd    = "nonce0"
 )
@@ -419,7 +420,7 @@ func (m *Manager) advanceSpend(b *pebble.Batch, n uint64, r Record, next uint64)
 		return e
 	}
 	if f != nil && f.Reason == reasonUnknownNonce && f.Nonce == n {
-		if err = b.Delete([]byte("frozen"), nil); err != nil {
+		if err = b.Delete([]byte(freezeKey), nil); err != nil {
 			return err
 		}
 	}
@@ -545,13 +546,13 @@ func (m *Manager) freezeConflict(ctx context.Context, view View, result error) e
 		return result
 	}
 	reason := Reason(result)
-	key := []byte("frozen")
+	key := []byte(freezeKey)
 	existing, err := m.Frozen()
 	if err != nil {
 		result = errors.Join(result, err)
 		return result
 	}
-	if existing != nil && (existing.Reason == reasonHistoryConflict || existing.Reason == reason) {
+	if existing != nil && existing.Reason == reasonHistoryConflict {
 		return result
 	}
 	n, e := m.nextNonce()
@@ -559,7 +560,10 @@ func (m *Manager) freezeConflict(ctx context.Context, view View, result error) e
 		result = errors.Join(result, e)
 		return result
 	}
-	b, err := json.Marshal(Freeze{Nonce: n, Reason: reason, At: time.Now().UTC(), Head: view.Block.Hash()})
+	if existing != nil && existing.Reason == reason && existing.Nonce == n {
+		return result
+	}
+	b, err := json.Marshal(Freeze{Nonce: n, Height: view.Block.Number.Uint64(), Reason: reason, At: time.Now().UTC(), Head: view.Block.Hash()})
 	if err == nil {
 		err = m.db.Set(key, b, pebble.Sync)
 	}
@@ -916,6 +920,11 @@ func (m *Manager) submit(ctx context.Context, view View, intent Intent, tx *type
 	}
 	signer := types.LatestSignerForChainID(m.domain.ChainID)
 	version := &rec.Versions[len(rec.Versions)-1]
+	// The pool may have acquired the exact version since the worker
+	// decided to replay it. Honor the newer observation from reconcile.
+	if m.OperationID == "" && version.Attempts > 0 && version.pending() {
+		return version.Hash, nil
+	}
 	if err = m.sign(ctx, view, n, &rec, version, intent, tx, signer); err != nil {
 		return common.Hash{}, err
 	}
@@ -1108,8 +1117,8 @@ func (m *Manager) sign(ctx context.Context, view View, n uint64, rec *Record, ve
 	if err := m.recheck(ctx, view, intent, tx, version); err != nil {
 		return err
 	}
-	if version.SigningAttempts >= m.Policy.MaxSignAttempts {
-		return errors.New("signature attempt limit reached")
+	if err := version.CheckSignLimit(m.Policy); err != nil {
+		return err
 	}
 	if err := m.canonical(ctx, view); err != nil {
 		return err

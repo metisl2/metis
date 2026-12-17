@@ -54,14 +54,12 @@ func (round *scanRound) retryIO(job candidate) error {
 		if err != nil {
 			return err
 		}
-		if len(frozen) > 1 {
-			for _, member := range frozen {
-				if member.Domain == job.root.SourceDomain && member.Due.Nonce == job.item.Nonce {
-					if !member.Due.ReadyAt(round.now) {
-						return nil
-					}
-					return round.queue.RetryBatch(round.nonce, next)
+		for _, member := range frozen {
+			if member.Domain == job.root.SourceDomain && member.Due.Nonce == job.item.Nonce && member.Due.At == job.item.At {
+				if !member.Due.ReadyAt(round.now) {
+					return nil
 				}
+				return round.queue.RetryBatch(round.nonce, next)
 			}
 		}
 	}

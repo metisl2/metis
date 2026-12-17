@@ -21,6 +21,8 @@ func TestWorkingAccountCommands(t *testing.T) {
 		}{
 			{[]string{"replace", "--nonce", "0", "--config", "account", "--permission=", "--expected-hash", common.Hash{1}.Hex(), "--apply", "--operation-id", "r"}, false},
 			{[]string{"rebroadcast", "--nonce", "0", "--config", "account", "--permission=", "--expected-hash", common.Hash{1}.Hex()}, false},
+			{[]string{"resume-signing", "--config", "account", "--nonce", "7", "--permission", "permit", "--intent", common.Hash{1}.Hex(), "--version", "1", "--expected-digest", common.Hash{2}.Hex()}, false},
+			{[]string{"resume-signing", "--config", "account", "--nonce", "7", "--permission", "permit", "--intent", common.Hash{1}.Hex(), "--version", "1", "--expected-digest", common.Hash{2}.Hex(), "--ack-duplicate-spend"}, !executor},
 			{[]string{"init", "--config", "account"}, true},
 			{[]string{"report", "--nonce", "0", "--config", "account"}, true},
 			{[]string{"report", "--nonce", "0", "--config", "account", "--apply"}, false},
@@ -33,6 +35,12 @@ func TestWorkingAccountCommands(t *testing.T) {
 		} {
 			called := false
 			cmd := Transactions(executor, func(_ context.Context, _ io.Writer, _, _ string, op txmanager.Operation) error {
+				if tc.args[0] == "resume-signing" && op != (txmanager.Operation{
+					Action: txmanager.ActionResumeSigning, Nonce: 7, Intent: common.Hash{1}, Version: 1,
+					ExpectedDigest: common.Hash{2}, AcknowledgeDuplicate: true,
+				}) {
+					t.Fatal("wrong signing preview target", op)
+				}
 				called = true
 				return nil
 			})

@@ -30,6 +30,7 @@ type inclusionObservation struct {
 }
 
 type publicationObservation struct {
+	ProvisionalNonce       *uint64 `json:",omitempty"`
 	Nonce                  *uint64
 	Authorization          common.Hash
 	Target                 da.SettlementTarget
@@ -69,7 +70,24 @@ func (o *publicationObservation) load(m *txmanager.Manager) error {
 		return errors.New("publication task identity mismatch")
 	}
 	*o = stored
+	// A crash can leave a proposed nonce without a signing request. Keep
+	// the consumed round until the journal confirms this task owns the new one.
+	if n := o.ProvisionalNonce; n != nil {
+		r, e := m.Record(*n)
+		if e != nil && !errors.Is(e, pebble.ErrNotFound) {
+			return e
+		}
+		if o.matches(r.Intent.Publication) {
+			o.Nonce = n
+			o.versions(r)
+		}
+		o.ProvisionalNonce = nil
+	}
 	return nil
+}
+
+func (o *publicationObservation) matches(p *txmanager.Publication) bool {
+	return p != nil && p.BatchID == o.BatchID && p.Index == o.Index && p.Target == o.Target.Key() && p.Network == o.Network
 }
 
 func (o *publicationObservation) save(m *txmanager.Manager) error {

@@ -37,6 +37,7 @@ type position struct {
 }
 
 type Index struct {
+	readOnly            bool
 	db                  *pebble.DB
 	metisMu, ethereumMu sync.Mutex
 }

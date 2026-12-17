@@ -229,6 +229,13 @@ func TestJournalOnGeth(t *testing.T) {
 	if _, err := m.Submit(ctx, view(), intent, tx(0, reverter), false); !errors.Is(err, ErrBusy) || worker.calls != 1 {
 		t.Fatal("second target took the pending nonce", err)
 	}
+	r, err = m.Record(0)
+	if err != nil || r.Versions[0].LastSeen.IsZero() || r.Versions[0].History[0].Result != Unknown {
+		t.Fatal("missing pool observation after response loss", err)
+	}
+	if action := r.Decide(r.Versions[0].NextReplay, m.Policy, true, true, false); action != Wait {
+		t.Fatal("replayed pending transaction", action)
+	}
 	original := bytes.Clone(r.Versions[0].Raw)
 	if err = m.Close(); err != nil {
 		t.Fatal(err)
@@ -244,6 +251,18 @@ func TestJournalOnGeth(t *testing.T) {
 		t.Fatal("replayed on revoked authorization")
 	}
 	revoked = false
+	// Submit observes the pool again after the worker has planned a replay.
+	if retried, e := m.Submit(ctx, view(), intent, first, false); e != nil || retried != hash {
+		t.Fatal("pending version not recognized at submission", e)
+	}
+	r, err = m.Record(0)
+	if err != nil || r.Versions[0].Attempts != 1 || worker.calls != 1 {
+		t.Fatal("automatic replay consumed another attempt", err)
+	}
+	replay := Operation{Action: Replay, ExpectedHash: hash, Apply: true, ID: "manual-replay"}
+	if _, err = m.Claim(replay, intent.Authorization); err != nil {
+		t.Fatal(err)
+	}
 	// Geth may report already known. Both replies concern identical persisted bytes.
 	if retried, _ := m.Submit(ctx, view(), intent, first, false); retried != hash {
 		t.Fatal("changed hash after restart")
@@ -252,6 +271,10 @@ func TestJournalOnGeth(t *testing.T) {
 	if err != nil || r.Versions[0].Attempts != 2 || worker.calls != 1 || !bytes.Equal(r.Versions[0].Raw, original) {
 		t.Fatal("re-signed or lost original version", err)
 	}
+	if err = m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m = open()
 	// A replacement signature does not revoke an already broadcast version.
 	bump := types.NewTx(&types.DynamicFeeTx{ChainID: chainID, Nonce: first.Nonce(), Gas: first.Gas(), GasFeeCap: big.NewInt(4 * params.GWei), GasTipCap: big.NewInt(2 * params.GWei), To: &to, Value: first.Value()})
 	worker.onSign = func() { revoked = true }
@@ -477,4 +500,100 @@ func testApproval() *SpendingApproval {
 
 func (l *lostResponse) BlockByNumber(ctx context.Context, n *big.Int) (*types.Block, error) {
 	return l.Chain.(simulated.Client).BlockByNumber(ctx, n)
+}
+
+func TestUnknownNonceReorg(t *testing.T) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	key, err := crypto.GenerateKey()
+	check(err)
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	node := simulated.NewBackend(types.GenesisAlloc{sender: {Balance: big.NewInt(params.Ether), Nonce: 6}})
+	defer func() { _ = node.Close() }()
+	client := node.Client()
+	chain := &lostResponse{Chain: client.(Chain)}
+	view := func() View { h, e := client.HeaderByNumber(ctx, nil); check(e); return View{Block: h} }
+	genesis := view()
+	id, err := client.ChainID(ctx)
+	check(err)
+	d := Domain{Genesis: genesis.Block.Hash(), ChainID: id, Sender: sender, AllowReorg: true}
+	dir := t.TempDir()
+	check(Initialize(ctx, dir, d, chain, genesis))
+	m, err := Open(dir, d, chain, nil, nil)
+	check(err)
+	defer func() { _ = m.Close() }()
+	send := func(n uint64, to common.Address) {
+		tx, e := types.SignNewTx(key, types.LatestSignerForChainID(id), &types.DynamicFeeTx{ChainID: id, Nonce: n, To: &to, Gas: 21000, GasTipCap: big.NewInt(params.GWei), GasFeeCap: big.NewInt(3 * params.GWei)})
+		check(e)
+		check(client.SendTransaction(ctx, tx))
+	}
+	freeze := func(want uint64) {
+		t.Helper()
+		at := view()
+		if _, e := m.Reconcile(ctx, at); !errors.Is(e, ErrUnknownNonce) {
+			t.Fatal("missing unknown nonce", e)
+		}
+		f, e := m.Frozen()
+		if e != nil || f == nil || f.Nonce != want || f.Head != at.Block.Hash() || f.Height != at.Block.Number.Uint64() || f.Reason != "unknown_nonce" {
+			t.Fatal("wrong freeze", f, e)
+		}
+	}
+	send(6, common.Address{1})
+	node.Commit()
+	freeze(6)
+	op := Operation{Action: ActionReconcile, Nonce: 6, Apply: true, ID: "resolve"}
+	_, err = m.Claim(op, common.Hash{})
+	check(err)
+	_, err = m.ResolveExternal(ctx, view(), 6, func(Record, common.Hash) error { return nil })
+	check(err)
+	send(7, common.Address{1})
+	node.Commit()
+	freeze(7)
+	check(node.Fork(genesis.Block.Hash()))
+	node.Rollback()
+	send(6, common.Address{2})
+	node.Commit()
+	freeze(6)
+	check(m.Close())
+	m, err = Open(dir, d, chain, nil, nil)
+	check(err)
+	check(node.Fork(genesis.Block.Hash()))
+	node.Rollback()
+	send(6, common.Address{3})
+	op.ID = "orphan"
+	_, err = m.Claim(op, common.Hash{})
+	check(err)
+	if _, e := m.ReconcileOperator(ctx, view(), op); !errors.Is(e, ErrUnattributedPending) {
+		t.Fatal("unattributed pool", e)
+	}
+	node.Rollback()
+	if n, e := m.Reconcile(ctx, view()); e != nil || n != 6 {
+		t.Fatal(n, e)
+	}
+	if f, e := m.Frozen(); e != nil || f == nil {
+		t.Fatal("automatic thaw", f, e)
+	}
+	op.ID = "clear"
+	_, err = m.Claim(op, common.Hash{})
+	check(err)
+	if n, e := m.ReconcileOperator(ctx, view(), op); e != nil || n != 6 {
+		t.Fatal(n, e)
+	}
+	if f, e := m.Frozen(); e != nil || f != nil {
+		t.Fatal("stale freeze", f, e)
+	}
+	chain.finalOverride = types.CopyHeader(genesis.Block)
+	chain.finalOverride.Extra = []byte("changed checkpoint")
+	if _, e := m.Reconcile(ctx, view()); !errors.Is(e, ErrReorg) {
+		t.Fatal(e)
+	}
+	chain.finalOverride = nil
+	if _, e := m.ReconcileOperator(ctx, view(), op); !errors.Is(e, ErrReorg) {
+		t.Fatal("history conflict cleared", e)
+	}
 }

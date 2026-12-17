@@ -14,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/params"
 
+	"github.com/metisl2/metis/executor/indexer"
 	"github.com/metisl2/metis/executor/scheduler"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/protocol/bridge"
@@ -152,22 +153,24 @@ func (w *worker) runOperation(ctx context.Context, out io.Writer, op txmanager.O
 	if op.Action == txmanager.ActionCancel {
 		return w.cancelOperation(ctx, out, op, p, r, v, old)
 	}
-	tx := old
+	if p.Authorization != r.Intent.Authorization || old.To() == nil || *old.To() != w.cfg.Dispatcher {
+		return txmanager.ErrBusy
+	}
 	action := r.ManualAction(op.Action)
+	tx := old
 	if action == txmanager.Replace {
 		tx, err = w.repriceOperation(ctx, v, p, r, old)
 		if err != nil {
 			return err
 		}
 	}
-
-	if p.Authorization != r.Intent.Authorization {
-		return txmanager.ErrBusy
-	}
 	if p.Indexed {
-		if err = w.loadIndexedCall(tx); err != nil {
-			return err
+		// Bind approval to the messages decoded from the final calldata.
+		_, messages, e := w.decodeIndexedCall(tx, r.Intent.Messages)
+		if e != nil {
+			return e
 		}
+		w.indexedMessages, w.indexedData = messages, tx.Data()
 	}
 	if !op.Apply {
 		risk, e := m.Preview(ctx, metisFeeChain{w.client}, w.spendingQuote, v, r.Intent, tx)
@@ -197,7 +200,16 @@ func (w *worker) runOperation(ctx context.Context, out io.Writer, op txmanager.O
 
 func (w *worker) repriceOperation(ctx context.Context, v txmanager.View, p scheduler.Permission, r txmanager.Record, old *types.Transaction) (*types.Transaction, error) {
 	data := old.Data()
-	if !p.Indexed {
+	if p.Indexed {
+		members, _, err := w.decodeIndexedCall(old, r.Intent.Messages)
+		if err != nil {
+			return nil, err
+		}
+		data, err = w.rebuildIndexedCall(ctx, v, members)
+		if err != nil {
+			return nil, err
+		}
+	} else {
 		for _, task := range p.Tasks {
 			messages, e := w.decodeCall(task.Call, task.AssetServiceGas)
 			if e != nil {
@@ -210,6 +222,44 @@ func (w *worker) repriceOperation(ctx context.Context, v txmanager.View, p sched
 		}
 	}
 	return w.executionTx(ctx, w.manager, v, old.Nonce(), p, data, r.Intent.Messages, true)
+}
+
+// Regenerate only the proof material. The signed envelopes supply every
+// member in order, independently of the current queue and scan limit.
+func (w *worker) rebuildIndexedCall(ctx context.Context, v txmanager.View, members []batchMember) ([]byte, error) {
+	cfg := w.cfg.Indexed
+	if cfg == nil || cfg.Directory == "" {
+		return nil, errors.New("indexed replacement requires the Ethereum index")
+	}
+	open := indexer.Open
+	if w.preview {
+		open = indexer.OpenReadOnly
+	}
+	x, err := open(cfg.Directory)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = x.Close() }()
+	round := scanRound{worker: w, index: x, view: v}
+	defer func() {
+		if round.source != nil {
+			round.source.Close()
+		}
+	}()
+	if err = round.resolveOrigin(ctx); err != nil {
+		return nil, err
+	}
+	for i, m := range members {
+		root, e := round.domainRoot(m.root.SourceDomain)
+		if e != nil {
+			return nil, e
+		}
+		if m.item.Nonce >= root.RootGlobalCount {
+			return nil, errWaiting
+		}
+		members[i].root = root
+	}
+	return round.batchData(ctx, members)
 }
 
 func (w *worker) reconcileOperation(ctx context.Context, out io.Writer, op txmanager.Operation, r txmanager.Record, v txmanager.View) error {
@@ -283,44 +333,47 @@ func (w *worker) cancelOperation(ctx context.Context, out io.Writer, op txmanage
 	return json.NewEncoder(out).Encode(map[string]common.Hash{"hash": hash})
 }
 
-func (w *worker) loadIndexedCall(tx *types.Transaction) error {
+func (w *worker) decodeIndexedCall(tx *types.Transaction, expected []common.Hash) ([]batchMember, []scheduler.Message, error) {
+	var members []batchMember
+	var messages []scheduler.Message
 	segments, e := w.executionSegments(tx)
 	if e != nil {
-		return e
+		return nil, nil, e
 	}
 	for _, part := range segments {
 		for _, src := range w.sources() {
 			domain, e := src.Hash()
 			if e != nil {
-				return e
+				return nil, nil, e
 			}
 			if domain != part.domain {
 				continue
 			}
 			for _, raw := range part.envelopes {
-				env, _, e := bridge.DecodeAppended(src, raw)
+				env, commit, e := bridge.DecodeAppended(src, raw)
 				if e != nil {
-					return e
+					return nil, nil, e
 				}
 				msg, _, e := scheduler.DecodeMessage(src, raw, env.SourceFee.ServiceGasUnits)
 				if e != nil {
-					return e
+					return nil, nil, e
 				}
-				w.indexedMessages = append(w.indexedMessages, msg)
+				messages = append(messages, msg)
+				job := candidate{source: src, item: scheduler.Due{Nonce: env.SourceNonce}, root: bridge.RootIdentity{SourceDomain: domain}}
+				members = append(members, batchMember{job, raw, commit})
 			}
 		}
 	}
-	w.indexedData = tx.Data()
-	return nil
+	if !slices.Equal(messageIDs(messages), expected) {
+		return nil, nil, txmanager.ErrBusy
+	}
+	return members, messages, nil
 }
 
 func (w *worker) reserveManualBatch(ctx context.Context, v txmanager.View, r txmanager.Record, tx *types.Transaction, nonce uint64) error {
 	cfg := w.cfg
 	if cfg.Indexed == nil || cfg.Indexed.Queue == "" || cfg.Indexed.RetrySeconds == 0 || cfg.Indexed.RetrySeconds > cfg.MaxRetrySeconds {
 		return errors.New("indexed batch recovery requires a queue and retry interval")
-	}
-	if !slices.Equal(messageIDs(w.indexedMessages), r.Intent.Messages) {
-		return errors.New("indexed batch differs from the frozen intent")
 	}
 	if err := w.authorize(ctx, v, r.Intent, tx); err != nil {
 		return err

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"time"
 
 	"github.com/cockroachdb/pebble/v2"
@@ -23,6 +24,11 @@ type Operation struct {
 	ExpectedHash, Intent common.Hash
 	ID                   string
 	Apply                bool
+
+	// Keep unrelated operation bindings independent of signing recovery.
+	AcknowledgeDuplicate bool        `json:",omitzero"`
+	Version              uint64      `json:",omitzero"`
+	ExpectedDigest       common.Hash `json:",omitzero"`
 }
 
 // Preview performs online checks against a read-only journal without a signer.
@@ -106,6 +112,26 @@ func (r Record) ManualAction(action Action) Action {
 	return action
 }
 
+// InterruptedPublication identifies the original request even when no hash
+// was returned. After a successful retry an archive failure can still leave
+// the signed bytes pending their first broadcast.
+func (r Record) InterruptedPublication() (uint64, common.Hash) {
+	if r.Intent.Publication == nil || r.Included != nil || len(r.Versions) == 0 {
+		return 0, common.Hash{}
+	}
+	last := r.Versions[len(r.Versions)-1]
+	// An earlier version can have a lost response even if the latest
+	// replacement was signed once. Never retire that exposure or recreate
+	// the old version. Target the latest request until its first broadcast.
+	if last.Attempts != 0 {
+		return 0, common.Hash{}
+	}
+	if len(last.Raw) > 0 && (r.HasBroadcastAttempt() || !slices.ContainsFunc(r.Versions, func(v Version) bool { return v.SigningAttempts > 1 })) {
+		return 0, common.Hash{}
+	}
+	return uint64(len(r.Versions)), last.Digest
+}
+
 func (m *Manager) Target(op Operation) (Record, error) {
 	next, err := m.nextNonce()
 	if err != nil {
@@ -128,6 +154,13 @@ func (m *Manager) Target(op Operation) (Record, error) {
 		return Record{}, errors.New("missing signed request")
 	}
 	last := r.Versions[len(r.Versions)-1]
+	if op.Action == ActionResumeSigning {
+		version, digest := r.InterruptedPublication()
+		if !op.AcknowledgeDuplicate || version == 0 || op.Intent != r.ID || op.Version != version || op.ExpectedDigest != digest {
+			return Record{}, ErrBusy
+		}
+		return r, nil
+	}
 	// Until the signature returns, the immediately preceding transaction
 	// is the only signed hash the operator can target.
 	if op.Action == Replace && r.ManualAction(op.Action) == ResumeReplacement {
@@ -295,6 +328,7 @@ func (m *Manager) NextTask(after string) (string, error) {
 }
 
 type Freeze struct {
+	Height uint64
 	Nonce  uint64
 	Reason string
 	At     time.Time
@@ -302,7 +336,7 @@ type Freeze struct {
 }
 
 func (m *Manager) Frozen() (*Freeze, error) {
-	v, c, e := m.db.Get([]byte("frozen"))
+	v, c, e := m.db.Get([]byte(freezeKey))
 	if errors.Is(e, pebble.ErrNotFound) {
 		return nil, nil
 	}

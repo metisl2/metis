@@ -9,7 +9,7 @@ Use the [Executor fields](../../cmd/metis-executor/transactions.md) or [publishe
 - Configure `Domain` with `Genesis`, `GenesisHeight`, `ChainID`, `Sender` and `AllowReorg`. Use height zero and reorg support for Ethereum. Use the installed Metis genesis height and disable reorg support for Metis. `FirstNonce` can assert a nonzero starting nonce. Initialization records the verified value.
 - Set `JournalRoot`, `RPC`, `DailyBudgetWei`, `MinBalanceWei`, `BalanceWarningWei`, `StatusFile` and optionally a loopback `MetricsListen`. Use distinct paths for each service. Provide either `KeystoreFile` with `PasswordFile` or an immutable `KMSKeyARN`. Restrict access to keys, journals and configuration.
 - The publisher also needs `Network` (installed source), `Route`, `ArchiveConfig`, `TaskDirectory` and a `Prepared` base URL for new tasks. Its permission binds `Authorization`, `Expires`, the approved settlement `Target`, inclusive `FirstIndex` and `LastIndex`, `GasLimit`, `FeeCapWei`, `TipCapWei`, `BlobFeeCapWei`, `MaxNetworkFeeWei` and `CumulativeBudgetWei`. See the [development fixture](../../tools/da/deploy-local.mjs) for concrete inputs.
-- Explicitly enable `AllowRebroadcast` and `AllowAutoReplace` as required. Keep `AllowDuplicateSpend` disabled unless approving a manual DA action on an exposed position. Omitting the permission on a resident worker allows observation only.
+- Explicitly enable `AllowRebroadcast` and `AllowAutoReplace` as required. Enable `AllowDuplicateSpend` only for a reviewed manual DA operation on an exposed position or an interrupted signing request. Omitting the permission on a resident worker allows observation only.
 
 Initialize once on an empty account directory after verifying exclusive control and the absence of untracked pending transactions. Initialization compares the canonical and pending nonces. During recovery, `unattributed_pending` pauses sending until the pool and the journal agree. Verify each pending transaction against a journaled broadcast hash. Only canonical receipts advance the cursor. An RPC node cannot rule out privately held signed transactions. Retain the complete journal across restarts. If an existing account loses its journal, stop spending and recover its authoritative copy.
 
@@ -50,7 +50,7 @@ Recovery settings use duration strings under `Recovery`. Defaults are shown belo
 | MaxRebroadcasts | 3 | 3 |
 | MaxSignAttempts | 2 | 2 |
 
-For an accepted transaction missing from the pool, the worker can replay the signed bytes after backoff. Once the transaction is stale and the bump cooldown has elapsed, an authorized automatic replacement with attempts remaining takes priority. This lets Executor refresh an expired proof even if simulation rejects the original bytes before broadcast.
+A pending hash suppresses automatic replay even if the broadcast RPC lost its response. For an accepted transaction missing from the pool, the worker can replay the signed bytes after backoff. Once the transaction is stale and the bump cooldown has elapsed, an authorized automatic replacement with attempts remaining takes priority. This lets Executor refresh an expired proof even if simulation rejects the original bytes before broadcast.
 
 Check snapshot age, last successful reconciliation and balance timestamps independently. Scrape `/metrics` and install the [alert rules](../monitoring/worker-alerts.yml). Monetary metrics use native units. For an exact balance use the wei strings in the snapshot. Allow for the maximum liability at each unresolved nonce, including prior signed versions. A payment to the account helps only after a fresh balance check.
 
@@ -69,11 +69,31 @@ metis-da tx rebroadcast --config publisher.json --nonce 7 --expected-hash "$TX_H
 metis-da tx reconcile --config publisher.json --nonce 7
 ```
 
+For an Indexed Executor replacement, [sync the Ethereum index](bridge-executor.md#index-and-inspect-a-deployment) through the applied L1Origin first. Preview opens the index read-only. The executor rebuilds the proof for the original ordered messages against the pinned head and checks the new call before signing. An exact rebroadcast still uses the saved bytes.
+
 If a manual replacement loses its signing response, the last version in `tx report` has signing attempts and a zero transaction hash. Preview `tx replace` again with the immediately preceding signed hash and the original spending authorization. Apply with a **fresh operation ID**. The worker retries the frozen request with the same key, fees and digest within `MaxSignAttempts`. After a signature returns, target the new hash. A rebroadcast cannot authorize a signing retry.
 
 Only Executor accepts cancellation. Authorize it independently. An older transaction can still win. Reconciliation requires no key or spending permission. To apply a reconciliation supply `--apply --operation-id` with a fresh ID. Unknown occupancy requires the consuming transaction, canonical receipt, actual fees and business observations. Keep the account paused if any evidence is unavailable.
 
+After an Ethereum reorg, preview `metis-da tx reconcile` for the lowest unresolved nonce. Compare `Nonce`, `PendingNonce` and the frozen block in `Frozen`. When the unknown occupation has disappeared, apply the same command with a fresh operation ID. The publisher verifies the chain, checks pending transactions and confirms that the recorded head is no longer canonical before clearing `unknown_nonce`. A successful response reports `nextNonce`. A `history_conflict` remains frozen and requires investigation.
+
 If an external transaction consumed a Publisher nonce, reconcile it first. For a position still missing on chain, issue a new publication authorization ID and run the publisher against the same journal. It checks coverage again before submitting at the next available nonce.
+
+### Recover a lost DA signing response after competing coverage
+
+Use this procedure when another publisher has covered the position and the local signer lost its response before the first broadcast. Confirm that the signing backend could neither publish nor expose the missing signature. Keep the worker stopped if you cannot establish custody. Recovery can pay a second publication fee even when coverage is already complete.
+
+1. Read the local journal with `metis-da tx report --config publisher.json --nonce 7`. Record `ID`, `SigningVersion` (one-based) and `SigningDigest` as `INTENT`, `VERSION` and `DIGEST`. Review the reserved fees. A missing signing recovery target means this command does not apply.
+2. Use the original spending authorization with `AllowDuplicateSpend` enabled. Confirm the key, operation budget, required archives and remaining `MaxSignAttempts`. Preview the exact request.
+
+```sh
+metis-da tx resume-signing --config publisher.json --nonce 7 \
+  --permission publication-permit.json --intent "$INTENT" \
+  --version "$VERSION" --expected-digest "$DIGEST" --ack-duplicate-spend
+```
+
+3. Verify `DuplicateSpend` and the reservation. Append `--apply --operation-id "$OP_ID"` with a fresh ID to authorize the operation. The publisher rechecks coverage and retries the frozen request. If archiving interrupted the operation after signing, repeat with a fresh ID to send the saved bytes. If you already signed a replacement before coverage arrived, use the latest version and digest from a fresh report. Earlier signing attempts still prevent retirement. Once a broadcast attempt is recorded, use hash-based recovery.
+4. Disable duplicate spending again. Check the report for the winning receipt and actual charges. The nonce and maximum exposure stay reserved until canonical consumption.
 
 ### Retire an unexposed DA publication
 

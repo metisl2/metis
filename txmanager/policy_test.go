@@ -84,6 +84,14 @@ func TestRecoveryClock(t *testing.T) {
 	check(10, true, true, Replay)
 	check(200, false, true, Wait)
 	v := &r.Versions[0]
+	v.LastSeen, v.AcceptedAt = now, now
+	check(10, true, true, Wait)
+	check(60, true, true, Replace)
+	check(60, true, false, Wait)
+	v.UnseenSince = now.Add(60 * time.Second)
+	check(61, true, false, Wait)
+	check(70, true, false, Replay)
+	v.LastSeen, v.AcceptedAt, v.UnseenSince = time.Time{}, time.Time{}, time.Time{}
 	v.History[0].Result = Insufficient
 	check(10, true, true, Replay)
 	v.History[0].Result = Rejected

@@ -25,6 +25,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 
+	"github.com/metisl2/metis/executor/indexer"
 	"github.com/metisl2/metis/executor/scheduler"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
@@ -56,6 +57,13 @@ func TestArchivedOriginEviction(t *testing.T) {
 	if mode == "" {
 		t.Skip("requires the Generic source projection and signed continuation archive")
 	}
+	t.Run("prepared", func(t *testing.T) { archivedOriginEviction(t, mode, false) })
+	if mode == "online" {
+		t.Run("indexed", func(t *testing.T) { archivedOriginEviction(t, mode, true) })
+	}
+}
+
+func archivedOriginEviction(t *testing.T, mode string, indexed bool) {
 	work := os.Getenv("METIS_BRIDGE_RUN")
 	ctx := t.Context()
 	check := func(e error) {
@@ -86,10 +94,16 @@ func TestArchivedOriginEviction(t *testing.T) {
 	check(e)
 	valRef, seqRef, e := l1source.ReadReferences(filepath.Join(work, "sources.json"))
 	check(e)
+	// The two runs share source history but can select different valid
+	// origins for delivery at the same Metis height. Keep their blocks apart.
+	chainDir := out
+	if indexed {
+		chainDir = t.TempDir()
+	}
 	open := func(id byte, ref l1source.Reference) *rolesigner.Signer {
 		key, e := crypto.ToECDSA(common.LeftPadBytes([]byte{id}, 32))
 		check(e)
-		s, e := testkeys.Open(filepath.Join(out, "signer-"+strconv.Itoa(int(id))), key, ref)
+		s, e := testkeys.Open(filepath.Join(chainDir, "signer-"+strconv.Itoa(int(id))), key, ref)
 		check(e)
 		t.Cleanup(func() { _ = s.Close() })
 		return s
@@ -123,7 +137,7 @@ func TestArchivedOriginEviction(t *testing.T) {
 		return p
 	}
 	block := func(txs [][]byte) {
-		path := filepath.Join(out, fmt.Sprintf("%d.ssz", n.Head().H+1))
+		path := filepath.Join(chainDir, fmt.Sprintf("%d.ssz", n.Head().H+1))
 		raw, e := os.ReadFile(path)
 		if os.IsNotExist(e) && mode == "online" {
 			raw, e = n.Produce(ctx, &clock, val, seq, protocol.Input{BidGwei: 1, Transactions: txs})
@@ -163,6 +177,7 @@ func TestArchivedOriginEviction(t *testing.T) {
 	cfg.RPC = local.URL
 	cfg.Domain.FirstNonce = nonce
 	cfg.JournalRoot = filepath.Join(run, "journal")
+	originalIndex := cfg.Indexed
 	cfg.Indexed = nil
 	cfg.KeystoreFile = filepath.Join(work, "executor-keystore", "executor-v1.json")
 	cfg.PasswordFile = filepath.Join(work, "executor-keystore", ".password")
@@ -189,6 +204,14 @@ func TestArchivedOriginEviction(t *testing.T) {
 	var previous common.Hash
 	send := func(p evictionProof, wantNonce uint64, bump int64) *types.Transaction {
 		permit.Tasks = []scheduler.Task{{Call: scheduler.Prepared{To: p.To, Data: p.Data}}}
+		if indexed && bump > 1 {
+			// Give the operator no prepared calldata. The expected proof
+			// comes independently from the TypeScript SDK.
+			permit.Indexed, permit.Tasks = true, nil
+			cfg.Indexed = originalIndex
+			cfg.Indexed.Queue = filepath.Join(run, "queue")
+			save("config.json", cfg)
+		}
 		permit.GasLimit = 12000000
 		permit.FeeCapWei = big.NewInt(2000000000 * bump)
 		permit.TipCapWei = big.NewInt(1000000 * bump)
@@ -203,6 +226,11 @@ func TestArchivedOriginEviction(t *testing.T) {
 			check(json.Unmarshal(cli(args...), &preview))
 			if len(preview.Record.Versions) != 1 || preview.Record.Versions[0].Hash != previous || preview.Reservation == nil || pool.PooledTransaction(previous) == nil {
 				t.Fatal("preview changed pending version or omitted reservation")
+			}
+			if indexed {
+				if _, err := os.Stat(cfg.Indexed.Queue); !os.IsNotExist(err) {
+					t.Fatal("preview touched the scheduling queue", err)
+				}
 			}
 			apply := append(args, "--apply", "--operation-id", "proof-replacement")
 			result := cli(apply...)
@@ -335,6 +363,18 @@ func TestArchivedOriginEviction(t *testing.T) {
 	if ok, _ := root(old.Root); ok || outcome(first.Message) != 0 || earned().Cmp(before) != 0 {
 		t.Fatal("stale candidate mutated state")
 	}
+	if indexed {
+		var applied metisrpc.AppliedOrigin
+		check(client.Client().CallContext(ctx, &applied, "metis_getAppliedOrigin"))
+		x, e := indexer.Open(originalIndex.Directory)
+		check(e)
+		_, e = deliverySnapshot(ctx, x, image, seqRef, uint64(applied.BlockNumber))
+		check(errors.Join(e, x.Close()))
+		newProof = proof("indexed", first.Nonce)
+		if newProof.Block != applied.BlockHash || newProof.Ref == old.Ref {
+			t.Fatal("wrong indexed replacement reference")
+		}
+	}
 	replacement := send(newProof, nonce, 2)
 	if pool.PooledTransaction(stale.Hash()) != nil || pool.PooledTransaction(replacement.Hash()) == nil {
 		t.Fatal("shared pool failed same-nonce replacement")
@@ -413,6 +453,9 @@ func TestArchivedOriginEviction(t *testing.T) {
 	record := report.Record
 	if len(record.Versions) != 2 || record.Versions[0].Hash != stale.Hash() || record.Versions[1].Hash != replacement.Hash() || record.Included == nil || record.Included.Hash != replacement.Hash() || record.Included.ExecutionFee.Sign() <= 0 || record.Included.ActualDAWei.Sign() <= 0 || report.EarnedWei.Cmp(fee) != 0 {
 		t.Fatal("replacement journal or fee accounting differs")
+	}
+	if indexed {
+		return
 	}
 	middle := earned()
 	if len(files) < anchor+2*capacity {

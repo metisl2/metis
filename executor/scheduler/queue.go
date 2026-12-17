@@ -8,6 +8,7 @@ import (
 	"math"
 	"math/big"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/cockroachdb/pebble/v2"
@@ -16,6 +17,8 @@ import (
 	"github.com/metisl2/metis/protocol/bridge"
 	"github.com/metisl2/metis/txmanager"
 )
+
+const reservedBatchKey = "reserved-batch"
 
 // Queue owns a durable discovery cursor and a due-time index for each source
 // instance. A waiting message therefore cannot hide a later source nonce.
@@ -305,6 +308,28 @@ func (q *Queue) queuedNonce(key []byte) (*uint64, error) {
 	return nil, nil
 }
 
+// ReleaseUnsigned detaches a provisional row before a retry can move its
+// due key. The caller checked that the nonce journal has no signing request.
+func (q *Queue) ReleaseUnsigned(domain common.Hash, item Due) error {
+	nonce := *item.TransactionNonce
+	items, err := q.ReservedBatch(nonce)
+	if err != nil {
+		return err
+	}
+	b := q.db.NewBatch()
+	defer func() { _ = b.Close() }()
+	if err = b.Set(dueKey(domain, item), []byte{item.Failures}, nil); err != nil {
+		return err
+	}
+	if len(items) > 0 {
+		items = slices.DeleteFunc(items, func(r Reservation) bool { return r.Domain == domain && r.Due.Nonce == item.Nonce })
+		if err = storeBatch(b, items); err != nil {
+			return err
+		}
+	}
+	return b.Commit(pebble.Sync)
+}
+
 func (q *Queue) Retry(domain common.Hash, old Due, at time.Time) error {
 	// A submission may already have replaced this row with an in-flight reservation.
 	nonce, err := q.queuedNonce(dueKey(domain, old))
@@ -314,10 +339,7 @@ func (q *Queue) Retry(domain common.Hash, old Due, at time.Time) error {
 	if err != nil {
 		return err
 	}
-	if nonce != nil {
-		old.TransactionNonce = nonce
-	}
-	return q.update(domain, old, &at, old.TransactionNonce, nil, NextFailureCount(old.Failures))
+	return q.update(domain, old, &at, nonce, nil, NextFailureCount(old.Failures))
 }
 
 func (q *Queue) update(domain common.Hash, old Due, at *time.Time, txNonce *uint64, settled *Settlement, failures uint8) error {
@@ -536,18 +558,26 @@ func writeReservation(b *pebble.Batch, items []Reservation, next time.Time, nonc
 	}
 	// Only one unresolved transaction can be scheduled for this account.
 	// Keep its ordered rows independently of the discovery scan window.
-	raw, err := json.Marshal(items)
-	if err != nil {
-		return err
-	}
-	if err = b.Set([]byte("reserved-batch"), raw, nil); err != nil {
+	if err := storeBatch(b, items); err != nil {
 		return err
 	}
 	return b.Commit(pebble.Sync)
 }
 
+func storeBatch(b *pebble.Batch, items []Reservation) error {
+	key := []byte(reservedBatchKey)
+	if len(items) == 0 {
+		return b.Delete(key, nil)
+	}
+	raw, err := json.Marshal(items)
+	if err != nil {
+		return err
+	}
+	return b.Set(key, raw, nil)
+}
+
 func (q *Queue) ReservedBatch(nonce uint64) ([]Reservation, error) {
-	raw, closer, err := q.db.Get([]byte("reserved-batch"))
+	raw, closer, err := q.db.Get([]byte(reservedBatchKey))
 	if errors.Is(err, pebble.ErrNotFound) {
 		return nil, nil
 	}

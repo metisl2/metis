@@ -390,6 +390,14 @@ func previewTransaction(ctx context.Context, out io.Writer, file, permit string,
 		return err
 	}
 	if op.Action == txmanager.ActionReport {
+		// Only the local DA report identifies an outstanding signing request.
+		if version, digest := r.InterruptedPublication(); version != 0 {
+			return json.NewEncoder(out).Encode(struct {
+				txmanager.PublicRecord
+				SigningVersion uint64
+				SigningDigest  common.Hash
+			}{r.Public(), version, digest})
+		}
 		return json.NewEncoder(out).Encode(r.Public())
 	}
 	a, err := loadAccount(file, permit)
@@ -408,34 +416,46 @@ func previewTransaction(ctx context.Context, out io.Writer, file, permit string,
 	if err = a.sample(ctx); err != nil {
 		return err
 	}
+	a.manager = m
+	defer func() { a.manager = nil }()
+	return a.preview(ctx, out, op, r)
+}
+
+func (a *account) preview(ctx context.Context, out io.Writer, op txmanager.Operation, r txmanager.Record) error {
+	m := a.manager
 	if op.RetireUnexposed {
-		a.manager = m
-		defer func() { a.manager = nil }()
 		return a.retire(ctx, out, op, r)
 	}
 	if op.Action == txmanager.ActionReconcile {
-		n, e := a.client.NonceAtHash(ctx, c.Domain.Sender, a.view.Head.Hash())
+		n, e := a.client.NonceAtHash(ctx, a.Domain.Sender, a.view.Head.Hash())
+		if e != nil {
+			return e
+		}
+		frozen, e := m.Frozen()
+		if e != nil {
+			return e
+		}
+		pending, e := a.client.PendingNonceAt(ctx, a.Domain.Sender)
 		if e != nil {
 			return e
 		}
 		return json.NewEncoder(out).Encode(struct {
-			Nonce  uint64
-			Record txmanager.PublicRecord
-		}{n, r.Public()})
+			Nonce, PendingNonce uint64
+			Frozen              *txmanager.Freeze
+			Record              txmanager.PublicRecord
+		}{n, pending, frozen, r.Public()})
 	}
 	pub := r.Intent.Publication
 	if pub == nil || pub.Target != a.view.Key() || pub.Network != a.view.Network {
 		return txmanager.ErrBusy
 	}
-	a.manager = m
-	defer func() { a.manager = nil }()
 	a.manual = true
 	a.action = r.ManualAction(op.Action)
-	a.task = &publicationObservation{Network: pub.Network, Target: a.view.SettlementTarget, Publisher: c.Domain.Sender, BatchID: pub.BatchID, Index: pub.Index}
-	if err = a.task.load(m); err != nil {
+	a.task = &publicationObservation{Network: pub.Network, Target: a.view.SettlementTarget, Publisher: a.Domain.Sender, BatchID: pub.BatchID, Index: pub.Index}
+	if err := a.task.load(m); err != nil {
 		return err
 	}
-	if err = a.observe(ctx, a.task); err != nil {
+	if err := a.observe(ctx, a.task); err != nil {
 		return err
 	}
 	p, err := a.permission()
@@ -471,8 +491,8 @@ func (a *account) applyTransaction(ctx context.Context, out io.Writer, op txmana
 		return a.retire(ctx, out, op, r)
 	}
 	view := txmanager.View{Block: a.view.Head}
-	n, err := a.manager.Reconcile(ctx, view)
 	if op.Action == txmanager.ActionReconcile {
+		n, err := a.manager.ReconcileOperator(ctx, view, op)
 		if errors.Is(err, txmanager.ErrUnknownNonce) {
 			i, e := a.manager.ResolveExternal(ctx, view, op.Nonce, func(r txmanager.Record, _ common.Hash) error {
 				return a.observeExternal(ctx, r)
@@ -487,6 +507,7 @@ func (a *account) applyTransaction(ctx context.Context, out io.Writer, op txmana
 		}
 		return json.NewEncoder(out).Encode(map[string]uint64{"nextNonce": n})
 	}
+	n, err := a.manager.Reconcile(ctx, view)
 	if err != nil {
 		return err
 	}
