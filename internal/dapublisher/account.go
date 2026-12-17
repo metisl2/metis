@@ -340,17 +340,15 @@ func (a *account) prepare(ctx context.Context, n uint64, p Permission, r txmanag
 }
 
 func (o *publicationObservation) adopt(n uint64, r txmanager.Record) {
-	// Only a new signing request supersedes a consumed round. A reorg
-	// can temporarily move the active nonce back to an earlier round.
-	if o.ProvisionalNonce != nil && o.Nonce != nil && *o.Nonce < n {
-		o.PreviousNonce = o.Nonce
-	}
-	// A recovered lower nonce must not replace the newest request as
-	// the source of the next renewal decision.
+	// The active nonce can move backwards during a reorg. Only a new
+	// journal round extends the renewal history.
 	if o.LatestNonce == nil {
 		o.LatestNonce = o.Nonce
 	}
 	if o.LatestNonce == nil || n > *o.LatestNonce {
+		if o.LatestNonce != nil {
+			o.PreviousNonces = append(o.PreviousNonces, *o.LatestNonce)
+		}
 		o.LatestNonce = &n
 	}
 	o.Nonce = &n

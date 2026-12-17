@@ -1149,6 +1149,8 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		permit.Authorization = common.Hash{2}
 		approve(t, a, permit)
 		check(run(later))
+		originalStats, e := a.manager.Snapshot(0, nil)
+		check(e)
 		before, raw := backend.broadcasts, backend.raw
 		delete(backend.receipts, first.Hash())
 		delete(backend.receipts, occupant.Hash())
@@ -1196,9 +1198,29 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if err := a.process(ctx, Task{BatchID: otherID}, gap, nil, txmanager.Operation{}); !errors.Is(err, txmanager.ErrBusy) || backend.broadcasts != before {
 			t.Fatal("unrelated task filled the gap", err)
 		}
+		// Return to the exact block before testing a distinct inclusion.
+		priorStats, e := a.manager.Snapshot(0, nil)
+		check(e)
+		head.Extra = nil
+		include(&first, types.ReceiptStatusFailed)
+		resolve("original")
+		back, e := a.manager.Snapshot(0, nil)
+		check(e)
+		if back.Counters.Inclusion != priorStats.Counters.Inclusion || back.Counters.NetworkFeeWei.Cmp(&priorStats.Counters.NetworkFeeWei) != 0 || back.Counters.CanonicalFeeWei.Cmp(&originalStats.Counters.CanonicalFeeWei) != 0 {
+			t.Error("same block counted twice", back.Counters, priorStats.Counters)
+		}
+		delete(backend.receipts, occupant.Hash())
+		head.Extra = []byte("first only")
+		include(&first, types.ReceiptStatusFailed)
+		step(gap)
 		head.Extra = []byte("both included")
 		include(&first, types.ReceiptStatusFailed)
 		resolve("reinclude")
+		distinct, e := a.manager.Snapshot(0, nil)
+		check(e)
+		if distinct.Counters.Inclusion != back.Counters.Inclusion+2 {
+			t.Error("distinct block was not counted", distinct.Counters)
+		}
 		op := txmanager.Operation{Action: txmanager.Replay, Apply: true, ID: "recover-later", Nonce: later, ExpectedHash: r.Versions[0].Hash}
 		check(a.manager.Apply(op, permit.Authorization, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, op) }))
 		if backend.broadcasts != before+1 || !bytes.Equal(backend.raw, raw) {
@@ -1309,9 +1331,59 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		}
 		retry, err := a.manager.Record(next)
 		check(err)
+		failed := backend.receipts[old.Hash]
+		// An external occupant consumes the second round. Sign a third
+		// request, then retire it before the occupant is removed.
+		occupant, e := types.SignNewTx(key, types.LatestSignerForChainID(chain), &types.DynamicFeeTx{ChainID: chain, Nonce: next, To: &sender, Gas: 21000, GasTipCap: big.NewInt(1), GasFeeCap: big.NewInt(2)})
+		check(e)
+		head.Extra = []byte("external occupant")
+		failed.BlockHash = head.Hash()
+		backend.nonce++
+		backend.receipts[occupant.Hash()] = &types.Receipt{TxHash: occupant.Hash(), BlockNumber: head.Number, BlockHash: head.Hash(), Logs: []*types.Log{}, GasUsed: 21000, EffectiveGasPrice: big.NewInt(2)}
+		defer func() { delete(backend.receipts, occupant.Hash()) }()
+		block := types.NewBlockWithHeader(head).WithBody(types.Body{Transactions: []*types.Transaction{occupant}})
+		check(a.manager.Close())
+		a.manager, e = txmanager.Open(a.JournalRoot, domain, externalBlockChain{client, block, nonce}, signer, a.authorize)
+		check(e)
+		fork := txmanager.View{Block: head}
+		if _, e = a.manager.Reconcile(ctx, fork); !errors.Is(e, txmanager.ErrUnknownNonce) {
+			t.Fatal(e)
+		}
+		_, e = a.manager.Claim(txmanager.Operation{Action: txmanager.ActionReconcile, Apply: true, Nonce: next, ID: "external-retry"}, common.Hash{})
+		check(e)
+		_, e = a.manager.ResolveExternal(ctx, fork, next, func(txmanager.Record, common.Hash) error { return nil })
+		check(e)
+		permit.Authorization = common.Hash{3}
+		approve(t, a, permit)
+		a.manager.BeforeBroadcast = func(context.Context, txmanager.View, txmanager.Intent, *types.Transaction) error {
+			return txmanager.ErrArchive
+		}
+		if e = a.process(ctx, task, next+1, nil, txmanager.Operation{}); !errors.Is(e, txmanager.ErrArchive) {
+			t.Fatal("third round", e)
+		}
+		third, e := a.manager.Record(next + 1)
+		check(e)
+		carrier := entry
+		carrier.BlockHash = head.Hash()
+		peer := backend.receipts[external.Hash()]
+		backend.logs = []types.Log{carrier}
+		backend.receipts[external.Hash()] = &types.Receipt{Status: types.ReceiptStatusSuccessful, TxHash: external.Hash(), BlockHash: head.Hash(), BlockNumber: head.Number, Logs: []*types.Log{&carrier}}
+		defer func() { backend.receipts[external.Hash()] = peer; backend.logs = nil }()
+		last := txmanager.Operation{Action: txmanager.ActionReconcile, Nonce: next + 1, Apply: true, ID: "retire-third", RetireUnexposed: true, ExpectedHash: third.Versions[0].Hash}
+		check(a.manager.Apply(last, common.Hash{}, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, last) }))
+		delete(backend.receipts, occupant.Hash())
+		head.Extra = nil
+		failed.BlockHash = head.Hash()
+		backend.logs = nil
+		delete(backend.receipts, external.Hash())
+		backend.nonce--
+		next, err = a.manager.Reconcile(ctx, fork)
+		check(err)
+		if next != nonce+1 {
+			t.Fatal("did not restore second round", next)
+		}
 		// A temporary fork can move the observation back to the first
 		// round. Restore the cursor before the next publisher poll.
-		failed := backend.receipts[old.Hash]
 		delete(backend.receipts, old.Hash)
 		backend.nonce--
 		head.Extra = []byte("temporary")
@@ -1329,12 +1401,9 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		backend.receipts[old.Hash] = failed
 		next, err = a.manager.Reconcile(ctx, txmanager.View{Block: head})
 		check(err)
-		carrier := entry
 		carrier.BlockHash = head.Hash()
-		peer := backend.receipts[external.Hash()]
 		backend.logs = []types.Log{carrier}
 		backend.receipts[external.Hash()] = &types.Receipt{Status: types.ReceiptStatusSuccessful, TxHash: external.Hash(), BlockHash: head.Hash(), BlockNumber: head.Number, Logs: []*types.Log{&carrier}}
-		defer func() { backend.receipts[external.Hash()] = peer; backend.logs = nil }()
 		op := txmanager.Operation{Action: txmanager.ActionReconcile, Nonce: next, Apply: true, ID: "retire-retry", RetireUnexposed: true, ExpectedHash: retry.Versions[0].Hash}
 		preview := op
 		preview.Apply, preview.ID = false, ""
@@ -1352,8 +1421,18 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		}
 
 		backend.logs = nil
-		delete(backend.receipts, old.Hash)
 		delete(backend.receipts, external.Hash())
+		// Change the quote so the retired digest cannot mask authorization reuse.
+		head.BaseFee = big.NewInt(2)
+		failed.BlockHash = head.Hash()
+		next, err = a.manager.Reconcile(ctx, fork)
+		check(err)
+		permit.Authorization = intent.Authorization
+		approve(t, a, permit)
+		if e := a.process(ctx, task, next, nil, txmanager.Operation{}); e == nil || !strings.Contains(e.Error(), "renewed publication authority") || backend.broadcasts != before {
+			t.Fatal("reused first authority after two retirements", e)
+		}
+		delete(backend.receipts, old.Hash)
 		backend.nonce--
 		head.Extra = []byte("alternate")
 		next, err = a.manager.Reconcile(ctx, txmanager.View{Block: head})

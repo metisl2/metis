@@ -3,6 +3,7 @@ package txmanager
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/big"
 
 	"github.com/cockroachdb/pebble/v2"
@@ -78,7 +79,7 @@ func (m *Manager) ResolveExternal(ctx context.Context, v View, n uint64, verify 
 		return nil, ErrUnknownNonce
 	}
 
-	block, err := m.consumingBlock(ctx, v, n)
+	block, tx, err := m.consumingBlock(ctx, v, n)
 	if err != nil {
 		return nil, err
 	}
@@ -86,71 +87,92 @@ func (m *Manager) ResolveExternal(ctx context.Context, v View, n uint64, verify 
 	if err != nil && !errors.Is(err, pebble.ErrNotFound) {
 		return nil, err
 	}
+	i, e := m.externalInclusion(ctx, block, tx, r)
+	if e != nil {
+		return nil, e
+	}
+	if e = verify(r, block.Hash()); e != nil {
+		return nil, e
+	}
+	present, e := m.contains(ctx, v, *i)
+	if e != nil {
+		return nil, e
+	}
+	if !present {
+		return nil, ErrNewView
+	}
+	if e = m.canonical(ctx, v); e != nil {
+		return nil, e
+	}
+	r.Included = i
+	advance := n + 1
+	if e = m.save(n, r, &advance); e != nil {
+		return nil, e
+	}
+	return i, nil
+}
+
+func (m *Manager) consumingBlock(ctx context.Context, v View, n uint64) (*types.Block, *types.Transaction, error) {
+	c, ok := m.chain.(interface {
+		BlockByNumber(context.Context, *big.Int) (*types.Block, error)
+	})
+	if !ok {
+		return nil, nil, errors.New("canonical block reader unavailable")
+	}
+	height, historyErr := m.consumingHeight(ctx, v, n)
+	if ctx.Err() != nil {
+		return nil, nil, ctx.Err()
+	}
+	block, err := c.BlockByNumber(ctx, new(big.Int).SetUint64(height))
+	if err != nil {
+		return nil, nil, err
+	}
+	// At the retention boundary the parent state may be unavailable.
+	// The transaction itself must still prove the exact sender and nonce.
 	for _, tx := range block.Transactions() {
 		if tx.Nonce() != n {
 			continue
 		}
 		sender, e := types.Sender(types.LatestSignerForChainID(m.domain.ChainID), tx)
-		if e != nil || sender != m.domain.Sender {
-			continue
+		if e == nil && sender == m.domain.Sender {
+			return block, tx, nil
 		}
-
-		i, e := m.externalInclusion(ctx, block, tx, r)
-		if e != nil {
-			return nil, e
-		}
-		if e = verify(r, block.Hash()); e != nil {
-			return nil, e
-		}
-		present, e := m.contains(ctx, v, *i)
-		if e != nil {
-			return nil, e
-		}
-		if !present {
-			return nil, ErrNewView
-		}
-		if e = m.canonical(ctx, v); e != nil {
-			return nil, e
-		}
-		r.Included = i
-		advance := n + 1
-		if e = m.save(n, r, &advance); e != nil {
-			return nil, e
-		}
-		return i, nil
 	}
-	return nil, ErrUnknownNonce
+	if historyErr != nil {
+		return nil, nil, fmt.Errorf("cannot locate nonce %d before block %d: %w", n, height, historyErr)
+	}
+	return nil, nil, ErrUnknownNonce
 }
 
-func (m *Manager) consumingBlock(ctx context.Context, v View, n uint64) (*types.Block, error) {
-	c, ok := m.chain.(interface {
-		BlockByNumber(context.Context, *big.Int) (*types.Block, error)
-	})
-	if !ok {
-		return nil, errors.New("canonical block reader unavailable")
-	}
+// consumingHeight returns the earliest known height after consumption.
+// The pinned head already has nonce > n. Probe backwards exponentially,
+// then bisect even if the first lower probe crossed the retention cutoff.
+func (m *Manager) consumingHeight(ctx context.Context, v View, n uint64) (uint64, error) {
 	lo, hi := m.domain.GenesisHeight, v.Block.Number.Uint64()
+	step := uint64(1)
+	var unavailable error
 	for lo < hi {
 		mid := lo + (hi-lo)/2
-		h, e := m.chain.HeaderByNumber(ctx, new(big.Int).SetUint64(mid))
-		if e != nil {
-			return nil, e
+		if lo == m.domain.GenesisHeight {
+			mid = hi - min(step, hi-lo)
+			step += min(step, mid-lo)
 		}
-		x, e := m.chain.NonceAtHash(ctx, m.domain.Sender, h.Hash())
-		if e != nil {
-			return nil, e
+		h, err := m.chain.HeaderByNumber(ctx, new(big.Int).SetUint64(mid))
+		var nonce uint64
+		if err == nil {
+			nonce, err = m.chain.NonceAtHash(ctx, m.domain.Sender, h.Hash())
 		}
-		if x > n {
-			hi = mid
-		} else {
+		if ctx.Err() != nil {
+			return hi, ctx.Err()
+		}
+		if err != nil || nonce <= n {
 			lo = mid + 1
+			unavailable = err
+		} else {
+			hi = mid
 		}
 	}
-	block, err := c.BlockByNumber(ctx, new(big.Int).SetUint64(lo))
-	if err != nil {
-		return nil, err
-	}
-	return block, nil
+	return hi, unavailable
 }
 
 func (m *Manager) externalInclusion(ctx context.Context, block *types.Block, tx *types.Transaction, r Record) (*Inclusion, error) {

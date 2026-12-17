@@ -403,7 +403,7 @@ func (m *Manager) save(n uint64, r Record, next *uint64) error {
 			}
 		}
 		if *next == n {
-			if err = m.rewindRecord(b, n, r, v); err != nil {
+			if err = m.rewindRecord(b, n, r); err != nil {
 				return err
 			}
 		}
@@ -446,12 +446,25 @@ func (m *Manager) advanceSpend(b *pebble.Batch, n uint64, r Record, next uint64)
 	return nil
 }
 
-func (m *Manager) rewindRecord(b *pebble.Batch, n uint64, r Record, v []byte) error {
+func orphanKey(i Inclusion) []byte {
+	return append(append([]byte("orphan/"), i.Hash[:]...), i.Block[:]...)
+}
+
+func (m *Manager) rewindRecord(b *pebble.Batch, n uint64, r Record) error {
 	var err error
-	if len(r.Versions) == 0 {
-		if err = b.Set(append([]byte("orphan/"), r.PastInclusions[len(r.PastInclusions)-1].Hash.Bytes()...), v, nil); err != nil {
+	// External history must outlive the active nonce record, including
+	// when a local publication is subsequently retired.
+	if last := len(r.PastInclusions) - 1; last >= 0 && r.PastInclusions[last].External {
+		past := r.PastInclusions[last]
+		data, e := json.Marshal(past)
+		if e != nil {
+			return e
+		}
+		if err = b.Set(orphanKey(past), data, nil); err != nil {
 			return err
 		}
+	}
+	if len(r.Versions) == 0 {
 		if err = b.Delete(nonceKey(n), nil); err != nil {
 			return err
 		}

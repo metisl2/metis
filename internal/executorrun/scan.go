@@ -58,6 +58,7 @@ type scanRound struct {
 	permission   scheduler.Permission
 	streams      map[common.Hash]candidate
 	receipts     map[uint64]receiptReport
+	observing    bool
 	batchRetried bool
 	now, retry   time.Time
 	number       uint64
@@ -121,7 +122,8 @@ func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.
 			return err
 		}
 	}
-	jobs, err := round.due(frozen != nil || w.recovery == txmanager.Wait)
+	round.observing = frozen != nil || w.recovery == txmanager.Wait
+	jobs, err := round.due()
 	if err != nil {
 		return errors.Join(permitErr, err)
 	}
@@ -242,11 +244,11 @@ func (round *scanRound) openEthereum(ctx context.Context) error {
 	return nil
 }
 
-func (round *scanRound) due(observing bool) ([]candidate, error) {
+func (round *scanRound) due() ([]candidate, error) {
 	w, cfg, q, now := round.worker, round.cfg.Indexed, round.queue, round.now
 	// Without spending, ready rows remain at the front indefinitely.
 	// Walk the due snapshot across polls so they cannot hide receipts.
-	if !observing {
+	if !round.observing {
 		w.observeAfter = nil
 	}
 	if w.observeAfter == nil {
@@ -295,7 +297,7 @@ func (round *scanRound) due(observing bool) ([]candidate, error) {
 	})
 	jobs := all[:min(uint64(len(all)), cfg.ScanLimit)]
 	w.observeAfter = nil
-	if observing && uint64(len(jobs)) == cfg.ScanLimit {
+	if round.observing && uint64(len(jobs)) == cfg.ScanLimit {
 		last := jobs[len(jobs)-1]
 		w.observeAfter = &scheduler.Reservation{Domain: last.root.SourceDomain, Due: last.item}
 	}
@@ -356,7 +358,7 @@ func (round *scanRound) reconcileMessage(ctx context.Context, item *scheduler.Du
 
 	result, ok := round.receipts[*item.TransactionNonce]
 	if !ok {
-		result, err = w.receipt(ctx, m, *item.TransactionNonce)
+		result, err = w.queueReceipt(ctx, m, *item.TransactionNonce, r)
 		if err != nil {
 			return false, err
 		}
@@ -608,6 +610,7 @@ func (round *scanRound) submitMessage(ctx context.Context, item scheduler.Due, s
 }
 
 func (round *scanRound) reconcileDue(ctx context.Context, jobs []candidate) ([]candidate, error) {
+	var blocked error
 	pending := jobs[:0]
 	for _, job := range jobs {
 		if err := ctx.Err(); err != nil {
@@ -620,6 +623,12 @@ func (round *scanRound) reconcileDue(ctx context.Context, jobs []candidate) ([]c
 		}
 		if job.item.TransactionNonce != nil || len(round.pending.Intent.Messages) == 1 {
 			done, err := round.reconcileReserved(ctx, &job)
+			// Keep a frozen proposal in place without starving later receipts.
+			// A mismatched proposal or journal identity still stops the scan.
+			if round.observing && errors.Is(err, txmanager.ErrUnknownNonce) {
+				blocked = err
+				continue
+			}
 			if retryableIO(err) && !errors.Is(ctx.Err(), context.Canceled) {
 				if e := round.retryIO(job); e != nil {
 					return nil, e
@@ -635,7 +644,7 @@ func (round *scanRound) reconcileDue(ctx context.Context, jobs []candidate) ([]c
 		}
 		pending = append(pending, job)
 	}
-	return pending, ctx.Err()
+	return pending, errors.Join(blocked, ctx.Err())
 }
 
 func (round *scanRound) reconcileReserved(ctx context.Context, job *candidate) (bool, error) {

@@ -91,6 +91,15 @@ func (m *Manager) countInclusion(c *Counters, n uint64, r Record, rewind bool) e
 				break
 			}
 		}
+		if !seen && i.External {
+			_, closer, err := m.db.Get(orphanKey(*i))
+			if err == nil {
+				return closer.Close()
+			}
+			if !errors.Is(err, pebble.ErrNotFound) {
+				return err
+			}
+		}
 		if !seen {
 			c.Inclusion++
 			c.NetworkFeeWei.Add(&c.NetworkFeeWei, cost)

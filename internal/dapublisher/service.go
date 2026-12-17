@@ -580,16 +580,17 @@ func (a *account) retire(ctx context.Context, out io.Writer, op txmanager.Operat
 	})
 	o.Nonce, o.LatestNonce = nil, nil
 	o.Authorization = common.Hash{}
-	if prior := o.PreviousNonce; prior != nil {
-		record, err := a.manager.Record(*prior)
+	if count := len(o.PreviousNonces); count > 0 {
+		prior := o.PreviousNonces[count-1]
+		record, err := a.manager.Record(prior)
 		if err != nil {
 			return err
 		}
 		if !o.matches(record.Intent.Publication) {
 			return txmanager.ErrBusy
 		}
-		o.adopt(*prior, record)
-		o.PreviousNonce = nil
+		o.PreviousNonces = o.PreviousNonces[:count-1]
+		o.adopt(prior, record)
 	}
 	task, err := json.Marshal(o)
 	if err != nil {

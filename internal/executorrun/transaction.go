@@ -628,6 +628,49 @@ func (w *worker) report(ctx context.Context, manager *txmanager.Manager, n uint6
 	}{&result, result.Record.Public()})
 }
 
+// Account settlement can precede queue recovery by more than the node's
+// retention window. Only an absent report requires historical RPC reads.
+func (w *worker) queueReceipt(ctx context.Context, m *txmanager.Manager, n uint64, rec txmanager.Record) (receiptReport, error) {
+	data, err := m.Task(txmanager.ReceiptKey(n))
+	if errors.Is(err, pebble.ErrNotFound) {
+		return w.receipt(ctx, m, n)
+	}
+	if err != nil {
+		return receiptReport{}, err
+	}
+	return decodeSettlement(data, rec)
+}
+
+func decodeSettlement(data []byte, rec txmanager.Record) (receiptReport, error) {
+	var saved receiptReport
+	if err := json.Unmarshal(data, &saved); err != nil {
+		return receiptReport{}, err
+	}
+	inc := saved.Record.Included
+	if inc == nil || inc.Hash != rec.Included.Hash || inc.Block != rec.Included.Block || saved.Record.ID != rec.ID || !slices.Equal(saved.Record.Intent.Messages, rec.Intent.Messages) {
+		return receiptReport{}, errors.New("settlement differs from nonce journal")
+	}
+	if err := validateNetworkReceipt(rec, saved.NetworkReceipt); err != nil {
+		return receiptReport{}, err
+	}
+	for _, id := range rec.Intent.Messages {
+		if saved.Outcomes[id] == nil {
+			return receiptReport{}, errors.New("settlement missing message outcome")
+		}
+	}
+	return saved, nil
+}
+
+func validateNetworkReceipt(rec txmanager.Record, r *metisrpc.FeeReceipt) error {
+	if r == nil || r.BlockHash != rec.Included.Block || r.TransactionHash != rec.Included.Hash || r.DAFee == nil || r.TotalNetworkFee == nil || new(big.Int).Add(rec.Included.ExecutionFee, r.DAFee.ToInt()).Cmp(r.TotalNetworkFee.ToInt()) != 0 {
+		return errors.New("receipt inclusion or execution/DA fee mismatch")
+	}
+	if rec.Included.ActualDAWei != nil && r.DAFee.ToInt().Cmp(rec.Included.ActualDAWei) != 0 {
+		return errors.New("canonical DA receipt differs from persisted charge")
+	}
+	return nil
+}
+
 func (w *worker) receipt(ctx context.Context, manager *txmanager.Manager, n uint64) (receiptReport, error) {
 	rec, err := manager.Record(n)
 	if err != nil {
@@ -645,11 +688,8 @@ func (w *worker) receipt(ctx context.Context, manager *txmanager.Manager, n uint
 		return receiptReport{}, err
 	}
 	r := result.NetworkReceipt
-	if r == nil || r.BlockHash != rec.Included.Block || r.TransactionHash != rec.Included.Hash || r.DAFee == nil || r.TotalNetworkFee == nil || new(big.Int).Add(rec.Included.ExecutionFee, r.DAFee.ToInt()).Cmp(r.TotalNetworkFee.ToInt()) != 0 {
-		return receiptReport{}, errors.New("receipt inclusion or execution/DA fee mismatch")
-	}
-	if rec.Included.ActualDAWei != nil && r.DAFee.ToInt().Cmp(rec.Included.ActualDAWei) != 0 {
-		return receiptReport{}, errors.New("canonical DA receipt differs from persisted charge")
+	if err := validateNetworkReceipt(rec, r); err != nil {
+		return receiptReport{}, err
 	}
 	var executed map[common.Hash]*big.Int
 	if rec.Included.External {

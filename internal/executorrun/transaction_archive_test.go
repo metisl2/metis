@@ -1112,7 +1112,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 			t.Fatal(err)
 		}
 		if len(raws) > 1 || envelope.MessageType == bridge.AssetTransferKind {
-			for _, mode := range []string{"frozen", "expired"} {
+			for _, mode := range []string{"frozen", "expired", "blocked reservation", "wrong proposal", "pruned state"} {
 				t.Run(mode+" observation past unbound rows", func(t *testing.T) {
 					check := func(e error) {
 						t.Helper()
@@ -1131,6 +1131,29 @@ func TestSignedBridgeArchive(t *testing.T) {
 						permit.Expires = time.Now().Add(-time.Hour)
 						observer.permit = write("expired-observer.json", permit)
 					}
+					if mode == "pruned state" {
+						observer.manager = m
+						check(observer.settle(ctx, archived.Nonce(), io.Discard))
+						pruned := httptest.NewServer(stdhttp.HandlerFunc(func(out stdhttp.ResponseWriter, req *stdhttp.Request) {
+							body, e := io.ReadAll(req.Body)
+							if e != nil {
+								t.Error(e)
+								return
+							}
+							if bytes.Contains(body, []byte(hexutil.Encode(outcomesSelector[:]))) {
+								t.Error("requested pruned Dispatcher state")
+								stdhttp.Error(out, "historical state unavailable", stdhttp.StatusGone)
+								return
+							}
+							req.Body = io.NopCloser(bytes.NewReader(body))
+							server.ServeHTTP(out, req)
+						}))
+						defer pruned.Close()
+						var err error
+						observer.client, err = ethclient.DialContext(ctx, pruned.URL)
+						check(err)
+						defer observer.client.Close()
+					}
 					q, e := scheduler.OpenQueue(idx.Queue, cfg.Domain)
 					check(e)
 					count := max(envelope.SourceNonce+1, 2)
@@ -1138,13 +1161,36 @@ func TestSignedBridgeArchive(t *testing.T) {
 					rows, e := q.Ready(d, future, count)
 					check(e)
 					check(q.Reserve([]scheduler.Reservation{{Domain: d, Due: rows[envelope.SourceNonce]}}, future.Add(time.Second), archived.Nonce()))
+					gap := archived.Nonce() + 1
+					passes := count + 1
+					if mode == "blocked reservation" || mode == "wrong proposal" {
+						passes = 1
+						idx.ScanLimit = 2
+						held := rows[(envelope.SourceNonce+1)%count]
+						x, e := indexer.Open(idx.Directory)
+						check(e)
+						raw, e := x.Envelope(d, held.Nonce)
+						check(e)
+						check(x.Close())
+						_, commit, e := bridge.DecodeAppended(cfg.Source, raw)
+						check(e)
+						held.ProposedMessage = commit.MessageID
+						if mode == "wrong proposal" {
+							held.ProposedMessage[0] ^= 1
+						}
+						check(q.Reserve([]scheduler.Reservation{{Domain: d, Due: held}}, future, gap))
+					}
 					check(q.Close())
-					for i := range count + 1 {
+					for i := range passes {
 						observer.recovery = ""
 						e = observer.scan(ctx, m, view, archived.Nonce()+1, frozen, future.Add(time.Duration(i+2)*time.Second))
 						if mode == "expired" {
 							if e == nil || !strings.Contains(e.Error(), "expired or invalid") {
 								t.Fatal("missing permission warning", e)
+							}
+						} else if mode == "wrong proposal" {
+							if !errors.Is(e, errQueueProposal) {
+								t.Fatal("ignored mismatched proposal", e)
 							}
 						} else if !errors.Is(e, txmanager.ErrUnknownNonce) {
 							t.Fatal(e)
@@ -1153,7 +1199,19 @@ func TestSignedBridgeArchive(t *testing.T) {
 					q, e = scheduler.OpenQueue(idx.Queue, cfg.Domain)
 					check(e)
 					defer func() { _ = q.Close() }()
+					if mode == "blocked reservation" {
+						held, e := q.ReservedBatch(gap)
+						if e != nil || len(held) != 1 || held[0].Due.ProposedMessage == (common.Hash{}) {
+							t.Fatal("released frozen reservation", e)
+						}
+					}
 					settled, e := q.Settled(archived.Hash(), commitments.MessageID)
+					if mode == "wrong proposal" {
+						if !errors.Is(e, pebble.ErrNotFound) {
+							t.Fatal("continued past corrupt proposal", e)
+						}
+						return
+					}
 					if e != nil || settled.Block != view.Block.Hash() || settled.EarnedWei != envelope.SourceFee.AmountWei.String() {
 						t.Fatal("unbound row starved included receipt", settled, e)
 					}
