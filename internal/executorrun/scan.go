@@ -55,6 +55,7 @@ type scanRound struct {
 	view         txmanager.View
 	nonce        uint64
 	pending      txmanager.Record
+	permission   scheduler.Permission
 	streams      map[common.Hash]candidate
 	receipts     map[uint64]receiptReport
 	batchRetried bool
@@ -64,6 +65,18 @@ type scanRound struct {
 	snapshot     indexer.EthereumSnapshot
 	source       *ethclient.Client
 	image        *genesis.Image
+}
+
+// Check the stream permission before pagination even when the account is idle.
+func (w *worker) indexedPermission() (scheduler.Permission, error) {
+	if w.permit == "" {
+		return scheduler.Permission{}, nil
+	}
+	p, err := w.readPermit()
+	if err == nil && (!p.Indexed || len(p.Tasks) != 0) {
+		err = errors.New("indexed submission requires an explicit indexed-stream spending permission")
+	}
+	return p, err
 }
 
 func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.View, nonce uint64, frozen error, now time.Time) error {
@@ -94,20 +107,27 @@ func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.
 	if !round.snapshot.Deployed {
 		return nil
 	}
-	jobs, err := round.due(frozen != nil || w.recovery == txmanager.Wait)
-	if err != nil {
-		return err
-	}
+	var permitErr error
 	if frozen == nil {
 		record, err := m.Record(nonce)
 		if err != nil && !errors.Is(err, pebble.ErrNotFound) {
 			return err
 		}
 		round.pending = record
+		round.permission, permitErr = w.indexedPermission()
+		if permitErr != nil || w.permit == "" {
+			w.recovery = txmanager.Wait
+		} else if err := w.planRecovery(view, record, round.permission); err != nil {
+			return err
+		}
+	}
+	jobs, err := round.due(frozen != nil || w.recovery == txmanager.Wait)
+	if err != nil {
+		return errors.Join(permitErr, err)
 	}
 	jobs, err = round.reconcileDue(ctx, jobs)
 	if err != nil {
-		return err
+		return errors.Join(permitErr, err)
 	}
 	if frozen != nil {
 		return frozen
@@ -116,7 +136,7 @@ func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.
 		if len(round.pending.Intent.Messages) > 1 {
 			_, err = round.restoreBatch()
 		}
-		return err
+		return errors.Join(permitErr, err)
 	}
 	return round.schedule(ctx, jobs)
 }
@@ -482,32 +502,19 @@ func (round *scanRound) process(ctx context.Context, job candidate) (bool, error
 		}
 		return false, nil
 	}
-	p, err := w.readPermit()
-	if err != nil {
-		return false, err
-	}
-	if !p.Indexed || len(p.Tasks) != 0 {
-		return false, errors.New("indexed submission requires an explicit indexed-stream spending permission")
-	}
-
+	p := round.permission
 	if ready, err := round.singleTargetReady(ctx, &job, env, raw, commit.Leaf); !ready || err != nil {
 		return false, err
 	}
 
-	// Exact recovery uses the saved calldata. Only a new request or
-	// replacement needs an opening at the current origin.
-	var data []byte
-	if len(round.pending.Versions) == 0 || round.recovery == txmanager.Replace {
-		data, err = round.calldata(ctx, job, [][]byte{raw}, []common.Hash{commit.Leaf})
-		if errors.Is(err, errWaiting) && !retryableIO(err) {
-			_, _ = fmt.Fprintf(w.diagnostics, "source nonce=%d: %v\n", item.Nonce, err)
-			return false, q.Update(domain, item, &retry, item.TransactionNonce, nil)
-		}
-		if err != nil {
-			return false, err
-		}
+	calldata := func() ([]byte, error) {
+		return round.calldata(ctx, job, [][]byte{raw}, []common.Hash{commit.Leaf})
 	}
-	tx, err := round.executionTx(ctx, round.manager, round.view, round.nonce, p, data, []common.Hash{commit.MessageID}, round.recovery == txmanager.Replace)
+	tx, err := round.executionTx(ctx, round.manager, round.view, round.nonce, p, calldata, []common.Hash{commit.MessageID}, round.recovery == txmanager.Replace)
+	if errors.Is(err, errWaiting) && !retryableIO(err) {
+		_, _ = fmt.Fprintf(w.diagnostics, "source nonce=%d: %v\n", item.Nonce, err)
+		return false, q.Update(domain, item, &retry, item.TransactionNonce, nil)
+	}
 	if errors.Is(err, txmanager.ErrBusy) {
 		return false, q.Update(domain, item, &retry, item.TransactionNonce, nil)
 	}

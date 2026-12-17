@@ -405,11 +405,12 @@ func (m *Manager) NextTask(after string) (string, error) {
 }
 
 type Freeze struct {
-	Height uint64
-	Nonce  uint64
-	Reason string
-	At     time.Time
-	Head   common.Hash
+	RequiresOperator bool `json:",omitempty"`
+	Height           uint64
+	Nonce            uint64
+	Reason           string
+	At               time.Time
+	Head             common.Hash
 }
 
 func (m *Manager) Frozen() (*Freeze, error) {
@@ -459,8 +460,14 @@ func (m *Manager) Settle(n uint64, report []byte) error {
 }
 
 func (r Record) checkUnexposed(ctx context.Context, c Chain, carrier common.Hash) error {
-	if r.Intent.Publication == nil || r.Included != nil || len(r.PastInclusions) != 0 || r.HasBroadcastAttempt() {
+	if r.Intent.Publication == nil || r.Included != nil || r.HasBroadcastAttempt() {
 		return ErrBusy
+	}
+	// A removed external occupant never carried the local signed bytes.
+	for _, past := range r.PastInclusions {
+		if !past.External {
+			return ErrBusy
+		}
 	}
 	for _, v := range r.Versions {
 		if len(v.Raw) == 0 || v.SigningAttempts != 1 || len(v.History) != 0 || !v.LastSeen.IsZero() || !v.AcceptedAt.IsZero() || v.Hash == carrier {

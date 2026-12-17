@@ -572,13 +572,18 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			t.Fatal("old permit accepted after restart", e)
 		}
 	})
+	snap, err := m.Snapshot(1, big.NewInt(1000000))
+	if err != nil || snap.Counters.CanonicalFeeWei.Int64() != 173072 || snap.Counters.Inclusion != 1 {
+		t.Fatal("external charge attributed to worker", err)
+	}
 	t.Run("retire covered signatures", func(t *testing.T) {
 		nonce = 2
 		a.manager = m
 		a.Domain = domain
-		m.BeforeBroadcast = func(context.Context, txmanager.View, txmanager.Intent, *types.Transaction) error {
+		denyBroadcast := func(context.Context, txmanager.View, txmanager.Intent, *types.Transaction) error {
 			return txmanager.ErrArchive
 		}
+		m.BeforeBroadcast = denyBroadcast
 		h, err := m.Submit(ctx, v, intent, build(2), false)
 		if !errors.Is(err, txmanager.ErrArchive) {
 			t.Fatal(err)
@@ -620,9 +625,52 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			return view, nil
 		}
 		checkResult(true)
+		// Resolve a different transaction from this sender, then remove it.
+		// The local Blob signature never left custody.
+		check := func(e error) {
+			t.Helper()
+			if e != nil {
+				t.Fatal(e)
+			}
+		}
+		occupant, e := types.SignNewTx(key, types.LatestSignerForChainID(chain), &types.DynamicFeeTx{ChainID: chain, Nonce: nonce, To: &sender, Gas: 21000, GasTipCap: big.NewInt(1), GasFeeCap: big.NewInt(2)})
+		check(e)
+		head := &types.Header{Number: big.NewInt(11), ParentHash: header.Hash(), Difficulty: new(big.Int), BaseFee: big.NewInt(1)}
+		block := types.NewBlockWithHeader(head).WithBody(types.Body{Transactions: []*types.Transaction{occupant}})
+		backend.head, backend.nonce = head, hexutil.Uint64(nonce+1)
+		backend.receipts[occupant.Hash()] = &types.Receipt{TxHash: occupant.Hash(), BlockNumber: head.Number, BlockHash: head.Hash(), Logs: []*types.Log{}, GasUsed: 21000, EffectiveGasPrice: big.NewInt(2)}
+		check(m.Close())
+		m, e = txmanager.Open(dir, domain, externalBlockChain{client, block, nonce}, nil, nil)
+		check(e)
+		fork := txmanager.View{Block: head}
+		if _, e = m.Reconcile(ctx, fork); !errors.Is(e, txmanager.ErrUnknownNonce) {
+			t.Fatal(e)
+		}
+		_, e = m.Claim(txmanager.Operation{Action: txmanager.ActionReconcile, Apply: true, Nonce: nonce, ID: "occupant"}, common.Hash{})
+		check(e)
+		_, e = m.ResolveExternal(ctx, fork, nonce, func(txmanager.Record, common.Hash) error { return nil })
+		check(e)
+		check(m.Close())
+		m = open()
+		a.manager = m
+		m.BeforeBroadcast = denyBroadcast
+		delete(backend.receipts, occupant.Hash())
+		backend.head, backend.nonce = types.CopyHeader(head), hexutil.Uint64(nonce)
+		backend.head.Extra = []byte{1}
+		_, e = m.Reconcile(ctx, txmanager.View{Block: backend.head})
+		check(e)
+		backend.head = nil
+		snap, e := m.Snapshot(1, big.NewInt(1000000))
+		check(e)
+		if snap.Counters.Inclusion != 2 || snap.Counters.Reorg != 1 || snap.Counters.CanonicalFeeWei.Int64() != 173072 {
+			t.Fatal("incorrect reorg accounting", snap.Counters)
+		}
 		record, err := m.Record(nonce)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if len(record.PastInclusions) != 1 || !record.PastInclusions[0].External || record.PastInclusions[0].Hash != occupant.Hash() {
+			t.Fatal("missing external history")
 		}
 		op := txmanager.Operation{Action: txmanager.ActionReconcile, Nonce: nonce, RetireUnexposed: true, ExpectedHash: h}
 		logs := backend.logs
@@ -675,10 +723,6 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	}
 	if err = a.observe(ctx, &restored); err != nil || restored.Included != nil || len(restored.PastInclusions) != 1 || restored.PastInclusions[0].TxHash != external.Hash() || backend.broadcasts != 2 {
 		t.Fatal("orphaned peer retained", err)
-	}
-	snap, err := m.Snapshot(1, big.NewInt(1000000))
-	if err != nil || snap.Counters.CanonicalFeeWei.Int64() != 173072 || snap.Counters.Inclusion != 1 {
-		t.Fatal("external charge attributed to worker", err)
 	}
 	newAccount := func(t *testing.T) (*account, Permission) {
 		t.Helper()

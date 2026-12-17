@@ -505,40 +505,47 @@ func TestSignedBridgeArchive(t *testing.T) {
 		return pool, server.URL
 	}
 	if cfg.Indexed != nil && len(raws) == 1 {
-		t.Run("single replay without root opening", func(t *testing.T) {
-			sc := cfg
-			sc.JournalRoot = t.TempDir()
-			idx := *cfg.Indexed
-			idx.Queue = t.TempDir()
-			sc.Indexed = &idx
-			initAccount(sc)
-			permit := p
-			permit.AllowRebroadcast = true
-			file := write("replay.json", permit)
-			monitor, e := telemetry.StartWorker("", sc.JournalRoot+".status.json", "executor")
-			if e != nil {
-				t.Fatal(e)
+		for _, replace := range []bool{false, true} {
+			name := "single replay without root opening"
+			if replace {
+				name = "capped single replacement without root opening"
 			}
-			defer monitor.Close()
-			for _, replay := range []bool{false, true} {
-				empty, url := freshPool(t, replay)
-				sc.RPC = url
-				w := worker{cfg: sc, permit: file, monitor: monitor, out: io.Discard, diagnostics: io.Discard}
-				if e := w.open(ctx); e != nil {
+			t.Run(name, func(t *testing.T) {
+				sc := cfg
+				sc.JournalRoot = t.TempDir()
+				idx := *cfg.Indexed
+				idx.Queue = t.TempDir()
+				sc.Indexed = &idx
+				initAccount(sc)
+				permit := p
+				permit.AllowRebroadcast = true
+				permit.AllowAutoReplace = replace
+				file := write("replay.json", permit)
+				monitor, e := telemetry.StartWorker("", sc.JournalRoot+".status.json", "executor")
+				if e != nil {
 					t.Fatal(e)
 				}
-				w.manager.Policy.Backoff = 0
-				err := w.cycle(ctx)
-				r, e := w.manager.Record(archived.Nonce())
-				w.client.Close()
-				if err = errors.Join(err, e, w.manager.Close()); err != nil {
-					t.Fatal(err)
+				defer monitor.Close()
+				for _, replay := range []bool{false, true} {
+					empty, url := freshPool(t, replay)
+					sc.RPC = url
+					w := worker{cfg: sc, permit: file, monitor: monitor, out: io.Discard, diagnostics: io.Discard}
+					if e := w.open(ctx); e != nil {
+						t.Fatal(e)
+					}
+					w.manager.Policy.Backoff, w.manager.Policy.StaleAfter, w.manager.Policy.BumpCooldown = 0, 0, 0
+					err := w.cycle(ctx)
+					r, e := w.manager.Record(archived.Nonce())
+					w.client.Close()
+					if err = errors.Join(err, e, w.manager.Close()); err != nil {
+						t.Fatal(err)
+					}
+					if empty.PooledTransaction(archived.Hash()) == nil || len(r.Versions) != 1 || r.Versions[0].SigningAttempts != 1 || replay && r.Versions[0].Attempts != 2 {
+						t.Fatal("missing exact single send, replay", replay, w.recovery)
+					}
 				}
-				if empty.PooledTransaction(archived.Hash()) == nil || len(r.Versions) != 1 || r.Versions[0].SigningAttempts != 1 || replay && r.Versions[0].Attempts != 2 {
-					t.Fatal("missing exact single send, replay", replay, w.recovery)
-				}
-			}
-		})
+			})
+		}
 	}
 	// An independent public pool must receive the same ordered prefix when a
 	// tighter byte or fee limit excludes the complete original transaction.
@@ -669,7 +676,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 					}
 					permit.AllowAutoReplace, permit.AllowRebroadcast = true, true
 					file := write("permit.json", permit)
-					pool, url := newPool(t)
+					pool, url := freshPool(t, permit.Indexed && capKind == "price")
 					sc.RPC = url
 					var diag bytes.Buffer
 					w := worker{cfg: sc, permit: file, monitor: monitor, out: io.Discard, diagnostics: &diag}
@@ -1105,40 +1112,53 @@ func TestSignedBridgeArchive(t *testing.T) {
 			t.Fatal(err)
 		}
 		if len(raws) > 1 || envelope.MessageType == bridge.AssetTransferKind {
-			t.Run("frozen observation past unbound rows", func(t *testing.T) {
-				check := func(e error) {
-					t.Helper()
-					if e != nil {
-						t.Fatal(e)
+			for _, mode := range []string{"frozen", "expired"} {
+				t.Run(mode+" observation past unbound rows", func(t *testing.T) {
+					check := func(e error) {
+						t.Helper()
+						if e != nil {
+							t.Fatal(e)
+						}
 					}
-				}
-				observer := w
-				idx := *cfg.Indexed
-				idx.Queue, idx.ScanLimit = t.TempDir(), 1
-				observer.cfg.Indexed = &idx
-				observer.recovery = txmanager.Wait
-				q, e := scheduler.OpenQueue(idx.Queue, cfg.Domain)
-				check(e)
-				count := max(envelope.SourceNonce+1, 2)
-				check(q.Discover(d, count, count, future))
-				rows, e := q.Ready(d, future, count)
-				check(e)
-				check(q.Reserve([]scheduler.Reservation{{Domain: d, Due: rows[envelope.SourceNonce]}}, future.Add(time.Second), archived.Nonce()))
-				check(q.Close())
-				for i := range count + 1 {
-					e = observer.scan(ctx, m, view, 0, txmanager.ErrUnknownNonce, future.Add(time.Duration(i+2)*time.Second))
-					if !errors.Is(e, txmanager.ErrUnknownNonce) {
-						t.Fatal(e)
+					observer := w
+					idx := *cfg.Indexed
+					idx.Queue, idx.ScanLimit = t.TempDir(), 1
+					observer.cfg.Indexed = &idx
+					frozen := txmanager.ErrUnknownNonce
+					if mode == "expired" {
+						frozen = nil
+						permit := p
+						permit.Expires = time.Now().Add(-time.Hour)
+						observer.permit = write("expired-observer.json", permit)
 					}
-				}
-				q, e = scheduler.OpenQueue(idx.Queue, cfg.Domain)
-				check(e)
-				defer func() { _ = q.Close() }()
-				settled, e := q.Settled(archived.Hash(), commitments.MessageID)
-				if e != nil || settled.Block != view.Block.Hash() {
-					t.Fatal("unbound row starved included receipt", settled, e)
-				}
-			})
+					q, e := scheduler.OpenQueue(idx.Queue, cfg.Domain)
+					check(e)
+					count := max(envelope.SourceNonce+1, 2)
+					check(q.Discover(d, count, count, future))
+					rows, e := q.Ready(d, future, count)
+					check(e)
+					check(q.Reserve([]scheduler.Reservation{{Domain: d, Due: rows[envelope.SourceNonce]}}, future.Add(time.Second), archived.Nonce()))
+					check(q.Close())
+					for i := range count + 1 {
+						observer.recovery = ""
+						e = observer.scan(ctx, m, view, archived.Nonce()+1, frozen, future.Add(time.Duration(i+2)*time.Second))
+						if mode == "expired" {
+							if e == nil || !strings.Contains(e.Error(), "expired or invalid") {
+								t.Fatal("missing permission warning", e)
+							}
+						} else if !errors.Is(e, txmanager.ErrUnknownNonce) {
+							t.Fatal(e)
+						}
+					}
+					q, e = scheduler.OpenQueue(idx.Queue, cfg.Domain)
+					check(e)
+					defer func() { _ = q.Close() }()
+					settled, e := q.Settled(archived.Hash(), commitments.MessageID)
+					if e != nil || settled.Block != view.Block.Hash() || settled.EarnedWei != envelope.SourceFee.AmountWei.String() {
+						t.Fatal("unbound row starved included receipt", settled, e)
+					}
+				})
+			}
 		}
 		if recoveredQueue != "" {
 			recovered := w

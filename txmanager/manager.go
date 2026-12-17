@@ -550,17 +550,21 @@ func (m *Manager) reconcile(ctx context.Context, view View) (nonce uint64, resul
 		next = advance
 	}
 	n, err := m.reconcilePool(ctx, view, next)
-	if err != nil || !m.domain.AllowReorg || f == nil || f.Reason != reasonUnknownNonce || n <= f.Nonce {
+	if err != nil || !m.domain.AllowReorg || f == nil || f.Reason != reasonUnknownNonce || n <= f.Nonce || f.RequiresOperator {
 		return n, err
 	}
 	// A late receipt on the original chain resolves missing evidence.
 	// Only the operator may acknowledge a change of history.
 	present, err := m.contains(ctx, view, Inclusion{Height: f.Height, Block: f.Head})
-	if err != nil || !present {
+	if err != nil {
 		return n, err
 	}
 	if err = m.canonical(ctx, view); err != nil {
 		return n, err
+	}
+	if !present {
+		f.RequiresOperator = true
+		return n, m.saveFreeze(*f)
 	}
 	return n, m.db.Delete([]byte(freezeKey), pebble.Sync)
 }
@@ -574,7 +578,6 @@ func (m *Manager) freezeConflict(ctx context.Context, view View, result error) e
 		return result
 	}
 	reason := Reason(result)
-	key := []byte(freezeKey)
 	existing, err := m.Frozen()
 	if err != nil {
 		result = errors.Join(result, err)
@@ -588,29 +591,38 @@ func (m *Manager) freezeConflict(ctx context.Context, view View, result error) e
 		result = errors.Join(result, e)
 		return result
 	}
-	if existing != nil && existing.Reason == reason && existing.Nonce == n {
-		// The same nonce can be consumed again on a later fork. Bind
-		// thawing to that occupation, while keeping a stable anchor
-		// when repeated observations still contain the original block.
-		present, err := m.contains(ctx, view, Inclusion{Height: existing.Height, Block: existing.Head})
-		if err != nil {
-			return err
-		}
-		if present {
-			return result
-		}
-		if err := m.canonical(ctx, view); err != nil {
-			return err
+	f := Freeze{Nonce: n, Height: view.Block.Number.Uint64(), Reason: reason, At: time.Now().UTC(), Head: view.Block.Hash()}
+	if existing != nil && existing.Reason == reason {
+		f.RequiresOperator = existing.RequiresOperator
+		// A rewind to a lower unknown nonce already displaced the old history.
+		if n < existing.Nonce {
+			f.RequiresOperator = true
+		} else {
+			present, err := m.contains(ctx, view, Inclusion{Height: existing.Height, Block: existing.Head})
+			if err != nil {
+				return err
+			}
+			if present && n == existing.Nonce {
+				return result
+			}
+			if err := m.canonical(ctx, view); err != nil {
+				return err
+			}
+			f.RequiresOperator = f.RequiresOperator || !present
 		}
 	}
-	b, err := json.Marshal(Freeze{Nonce: n, Height: view.Block.Number.Uint64(), Reason: reason, At: time.Now().UTC(), Head: view.Block.Hash()})
-	if err == nil {
-		err = m.db.Set(key, b, pebble.Sync)
-	}
-	if err != nil {
-		result = errors.Join(result, err)
+	if err := m.saveFreeze(f); err != nil {
+		return errors.Join(result, err)
 	}
 	return result
+}
+
+func (m *Manager) saveFreeze(f Freeze) error {
+	b, err := json.Marshal(f)
+	if err != nil {
+		return err
+	}
+	return m.db.Set([]byte(freezeKey), b, pebble.Sync)
 }
 
 func (m *Manager) reconcilePool(ctx context.Context, view View, next uint64) (uint64, error) {

@@ -38,7 +38,8 @@ func (m *Manager) ReconcileOperator(ctx context.Context, view View, op Operation
 	if err != nil {
 		return n, err
 	}
-	if present {
+	// A refreshed anchor can contain the now-attributed local winner.
+	if present && (!f.RequiresOperator || n <= f.Nonce) {
 		return n, ErrUnknownNonce
 	}
 	if err = m.canonical(ctx, view); err != nil {

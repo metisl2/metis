@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble/v2"
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -671,7 +672,18 @@ func TestFinalizedCheckpointTransitions(t *testing.T) {
 	step("conflicting history with lagging tag", head(), genesis, ErrReorg, true)
 }
 
+type delayedReceipt struct{ Chain }
+
+func (delayedReceipt) TransactionReceipt(context.Context, common.Hash) (*types.Receipt, error) {
+	return nil, ethereum.NotFound
+}
+
 func TestUnknownNonceAcrossSuccessiveForks(t *testing.T) {
+	t.Run("immediate receipt", func(t *testing.T) { testSuccessiveForks(t, false) })
+	t.Run("delayed receipt after restart", func(t *testing.T) { testSuccessiveForks(t, true) })
+}
+
+func testSuccessiveForks(t *testing.T, delay bool) {
 	ctx := t.Context()
 	check := func(err error) {
 		t.Helper()
@@ -753,6 +765,15 @@ func TestUnknownNonceAcrossSuccessiveForks(t *testing.T) {
 		t.Error("short fork accepted local winner", err)
 	}
 	node.Commit()
+	if delay {
+		chain.Chain = delayedReceipt{client.(Chain)}
+		unknown()
+		anchor = view()
+		check(m.Close())
+		chain.Chain = client.(Chain)
+		m, e = Open(dir, d, chain, nil, nil)
+		check(e)
+	}
 	n, e := m.Reconcile(ctx, view())
 	check(e)
 	r, e := m.Record(0)

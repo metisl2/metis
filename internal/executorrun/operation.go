@@ -246,7 +246,7 @@ func (w *worker) repriceOperation(ctx context.Context, v txmanager.View, p sched
 			}
 		}
 	}
-	return w.executionTx(ctx, w.manager, v, old.Nonce(), p, data, r.Intent.Messages, true)
+	return w.executionTx(ctx, w.manager, v, old.Nonce(), p, func() ([]byte, error) { return data, nil }, r.Intent.Messages, true)
 }
 
 // Regenerate only the proof material. The signed envelopes supply every

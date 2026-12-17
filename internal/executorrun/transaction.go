@@ -451,54 +451,32 @@ func (w *worker) cycle(ctx context.Context) (result error) {
 			}
 		}
 	}
-	if w.permit == "" {
-		w.recovery = txmanager.Wait
-		if cfg.Indexed != nil && canObserve {
-			return w.scan(ctx, manager, view, next, err, time.Now())
-		}
-		return err
-	}
-	if err == nil {
-		if e := w.planRecovery(ctx, view, next); e != nil {
-			return e
-		}
-	}
 	if cfg.Indexed != nil && canObserve {
 		return w.scan(ctx, manager, view, next, err, time.Now())
 	}
-	if err != nil || w.recovery == txmanager.Wait {
+	if err != nil || w.permit == "" {
 		return err
 	}
 	return w.prepared(ctx, manager, view, next)
 }
 
-func (w *worker) planRecovery(ctx context.Context, view txmanager.View, next uint64) error {
-	manager, cfg := w.manager, w.cfg
-	if r, e := manager.Record(next); e == nil {
-		p, e := w.readPermit()
-		if e != nil {
-			w.recovery = txmanager.Wait
-			if cfg.Indexed != nil {
-				return errors.Join(e, w.scan(ctx, manager, view, next, nil, time.Now()))
-			}
-			return e
-		}
-		last := r.Versions[len(r.Versions)-1]
-		tx, e := last.Request()
-		if e != nil {
-			return e
-		}
-		w.recovery = r.Decide(time.Now(), manager.Policy, p.AllowRebroadcast, p.AllowAutoReplace, view.Block.BaseFee.Cmp(tx.GasFeeCap()) > 0)
-		if p.Authorization != r.Intent.Authorization {
-			w.recovery = txmanager.Wait
-		}
-	} else if !errors.Is(e, pebble.ErrNotFound) {
+func (w *worker) planRecovery(view txmanager.View, r txmanager.Record, p scheduler.Permission) error {
+	if len(r.Versions) == 0 {
+		return nil
+	}
+	last := r.Versions[len(r.Versions)-1]
+	tx, e := last.Request()
+	if e != nil {
 		return e
+	}
+	w.recovery = r.Decide(time.Now(), w.manager.Policy, p.AllowRebroadcast, p.AllowAutoReplace, view.Block.BaseFee.Cmp(tx.GasFeeCap()) > 0)
+	if p.Authorization != r.Intent.Authorization {
+		w.recovery = txmanager.Wait
 	}
 	return nil
 }
 
-func (w *worker) executionTx(ctx context.Context, m *txmanager.Manager, v txmanager.View, n uint64, p scheduler.Permission, data []byte, ids []common.Hash, replace bool) (*types.Transaction, error) {
+func (w *worker) executionTx(ctx context.Context, m *txmanager.Manager, v txmanager.View, n uint64, p scheduler.Permission, calldata func() ([]byte, error), ids []common.Hash, replace bool) (*types.Transaction, error) {
 	var old *types.Transaction
 	gas := p.GasLimit
 	r, err := m.Record(n)
@@ -527,6 +505,11 @@ func (w *worker) executionTx(ctx context.Context, m *txmanager.Manager, v txmana
 		w.recovery = txmanager.Replay
 		return old, nil
 	}
+	if err != nil {
+		return nil, err
+	}
+	// Only a new transaction or an affordable replacement needs a fresh proof.
+	data, err := calldata()
 	if err != nil {
 		return nil, err
 	}
@@ -569,6 +552,13 @@ func (w *worker) prepared(ctx context.Context, manager *txmanager.Manager, view 
 	if err != nil {
 		return err
 	}
+	r, err := manager.Record(next)
+	if err != nil && !errors.Is(err, pebble.ErrNotFound) {
+		return err
+	}
+	if err = w.planRecovery(view, r, p); err != nil || w.recovery == txmanager.Wait {
+		return err
+	}
 	type job struct {
 		task     scheduler.Task
 		messages []scheduler.Message
@@ -583,7 +573,7 @@ func (w *worker) prepared(ctx context.Context, manager *txmanager.Manager, view 
 	}
 	slices.SortStableFunc(jobs, func(a, b job) int { return cmp.Compare(a.messages[0].SourceNonce, b.messages[0].SourceNonce) })
 	for _, j := range jobs {
-		tx, err := w.executionTx(ctx, manager, view, next, p, j.task.Call.Data, messageIDs(j.messages), w.recovery == txmanager.Replace)
+		tx, err := w.executionTx(ctx, manager, view, next, p, func() ([]byte, error) { return j.task.Call.Data, nil }, messageIDs(j.messages), w.recovery == txmanager.Replace)
 		if errors.Is(err, txmanager.ErrBusy) {
 			continue
 		}

@@ -2,6 +2,7 @@ package txmanager
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -11,7 +12,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 )
 
 func TestManualOperationRecovery(t *testing.T) {
@@ -77,5 +80,24 @@ func TestPublicVersionRedaction(t *testing.T) {
 	}
 	if !bytes.Contains(b, []byte(r.Versions[0].Hash.Hex())) {
 		t.Fatal("missing public hash")
+	}
+}
+
+type absentPublication struct{ feeCut }
+
+func (absentPublication) TransactionByHash(context.Context, common.Hash) (*types.Transaction, bool, error) {
+	return nil, false, ethereum.NotFound
+}
+
+func TestRetirementAfterExternalReorg(t *testing.T) {
+	local := common.Hash{1}
+	r := Record{Intent: Intent{Publication: &Publication{}}, Versions: []Version{{Hash: local, Raw: []byte{1}, SigningAttempts: 1}}, PastInclusions: []Inclusion{{External: true, Hash: common.Hash{2}}}}
+	check := func() error { return r.checkUnexposed(t.Context(), absentPublication{}, common.Hash{3}) }
+	if err := check(); err != nil {
+		t.Fatal(err)
+	}
+	r.PastInclusions = append(r.PastInclusions, Inclusion{Hash: local})
+	if err := check(); !errors.Is(err, ErrBusy) {
+		t.Fatal("ignored prior local inclusion", err)
 	}
 }

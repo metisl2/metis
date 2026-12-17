@@ -31,13 +31,7 @@ func (round *scanRound) tryBatch(ctx context.Context, jobs []candidate) (bool, e
 	if len(frozen) == 1 || len(frozen) == 0 && len(jobs) < 2 {
 		return false, nil
 	}
-	permit, err := round.readPermit()
-	if err != nil {
-		return false, err
-	}
-	if !permit.Indexed || len(permit.Tasks) != 0 {
-		return false, errors.New("indexed batch requires indexed-stream permission")
-	}
+	permit := round.permission
 	if len(frozen) > 1 {
 		reserved, err := round.restoreBatch()
 		if err != nil {
@@ -154,15 +148,7 @@ func (round *scanRound) resumeBatch(ctx context.Context, permit scheduler.Permis
 			return errors.New("reserved queue rows differ from frozen intent")
 		}
 	}
-	// An exact replay loads the persisted call without regenerating proofs.
-	var data []byte
-	if round.recovery == txmanager.Replace {
-		data, err = round.batchData(ctx, members)
-		if err != nil {
-			return err
-		}
-	}
-	_, err = round.submitBatch(ctx, ctx, permit, members, data)
+	_, err = round.submitBatch(ctx, ctx, permit, members, nil)
 	return err
 }
 
@@ -287,7 +273,13 @@ func (round *scanRound) submitBatch(ctx, check context.Context, p scheduler.Perm
 		ids[i] = m.commit.MessageID
 		marks[i] = scheduler.Reservation{Domain: m.root.SourceDomain, Due: m.item}
 	}
-	tx, err := round.executionTx(ctx, round.manager, round.view, round.nonce, p, data, ids, round.recovery == txmanager.Replace)
+	calldata := func() ([]byte, error) {
+		if data != nil {
+			return data, nil
+		}
+		return round.batchData(check, members)
+	}
+	tx, err := round.executionTx(ctx, round.manager, round.view, round.nonce, p, calldata, ids, round.recovery == txmanager.Replace)
 	if errors.Is(err, txmanager.ErrBusy) {
 		return false, nil
 	}
