@@ -131,8 +131,21 @@ func (q *Queue) Discover(domain common.Hash, count, limit uint64, now time.Time)
 }
 
 func (q *Queue) Ready(domain common.Hash, now time.Time, limit uint64) ([]Due, error) {
+	return q.ReadyAfter(domain, now, limit, nil)
+}
+
+// ReadyAfter pages through a fixed observation window in (time, nonce,
+// domain) order without rescheduling messages or changing retry counts.
+func (q *Queue) ReadyAfter(domain common.Hash, now time.Time, limit uint64, after *Reservation) ([]Due, error) {
 	prefix := duePrefix(domain)
-	iter, err := q.db.NewIter(&pebble.IterOptions{LowerBound: prefix})
+	start := prefix
+	if after != nil {
+		start = dueKey(domain, after.Due)
+		if domain.Cmp(after.Domain) <= 0 {
+			start = append(start, 0)
+		}
+	}
+	iter, err := q.db.NewIter(&pebble.IterOptions{LowerBound: start})
 	if err != nil {
 		return nil, err
 	}

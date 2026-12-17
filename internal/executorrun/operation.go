@@ -12,7 +12,6 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/params"
 
 	"github.com/metisl2/metis/executor/indexer"
 	"github.com/metisl2/metis/executor/scheduler"
@@ -55,49 +54,72 @@ func Transaction(ctx context.Context, out io.Writer, file, permit string, op txm
 		return txmanager.Initialize(ctx, cfg.JournalRoot, cfg.Domain, c, v)
 	}
 	if !op.Apply {
-		m, err := txmanager.ReadOnly(cfg.JournalRoot, cfg.Domain)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = m.Close() }()
-		w.manager = m
-		m.Policy = policy
-		if op.Action == txmanager.ActionReport {
-			return w.operationReport(out, op.Nonce)
-		}
-		c, err := policy.Dial(ctx, cfg.RPC)
-		if err != nil {
-			return err
-		}
-		w.client = c
-		if op.Action != txmanager.ActionReconcile {
-			if err = w.loadMethods(); err != nil {
-				c.Close()
-				return err
-			}
-		}
-	} else {
-		if err = w.open(ctx); err != nil {
-			return err
-		}
-		defer func() { _ = w.manager.Close() }()
+		return w.previewOperation(ctx, out, op, policy)
 	}
+	if found, e := w.recordedOperation(op, out); e != nil || found {
+		return e
+	}
+	if err = w.open(ctx); err != nil {
+		return err
+	}
+	defer func() { _ = w.manager.Close() }()
 	defer w.client.Close()
-	m := w.manager
-	var p scheduler.Permission
+	p, err := w.operationPermission(op)
+	if err != nil {
+		return err
+	}
+	return w.manager.Apply(op, p.Authorization, out, func(out io.Writer) error {
+		return w.runOperation(ctx, out, op, p)
+	})
+}
+
+func (w *worker) previewOperation(ctx context.Context, out io.Writer, op txmanager.Operation, policy txmanager.Policy) error {
+	cfg := w.cfg
+	m, err := txmanager.ReadOnly(cfg.JournalRoot, cfg.Domain)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = m.Close() }()
+	w.manager = m
+	m.Policy = policy
+	if op.Action == txmanager.ActionReport {
+		return w.operationReport(out, op.Nonce)
+	}
+	c, err := policy.Dial(ctx, cfg.RPC)
+	if err != nil {
+		return err
+	}
+	w.client = c
+	defer c.Close()
 	if op.Action != txmanager.ActionReconcile {
-		p, err = w.readPermit()
-		if err != nil {
+		if err = w.loadMethods(); err != nil {
 			return err
 		}
 	}
-	run := func(out io.Writer) error {
-		return w.runOperation(ctx, out, op, p)
+	p, err := w.operationPermission(op)
+	if err != nil {
+		return err
 	}
-	if op.Apply {
-		return m.Apply(op, p.Authorization, out, run)
+	return w.runOperation(ctx, out, op, p)
+}
+
+func (w *worker) operationPermission(op txmanager.Operation) (scheduler.Permission, error) {
+	if op.Action == txmanager.ActionReconcile {
+		return scheduler.Permission{}, nil
 	}
-	return run(out)
+	return w.readPermit()
+}
+
+func (w *worker) recordedOperation(op txmanager.Operation, out io.Writer) (bool, error) {
+	var auth common.Hash
+	if op.Action != txmanager.ActionReconcile {
+		p, err := jsonfile.Strict[scheduler.Permission](w.permit)
+		if err != nil {
+			return false, err
+		}
+		auth = p.Authorization
+	}
+	return txmanager.RecordedOperation(w.cfg.JournalRoot, w.cfg.Domain, op, auth, out)
 }
 
 func (w *worker) operationReport(out io.Writer, n uint64) error {
@@ -304,7 +326,7 @@ func (w *worker) reconcileOperation(ctx context.Context, out io.Writer, op txman
 }
 
 func (w *worker) cancelOperation(ctx context.Context, out io.Writer, op txmanager.Operation, p scheduler.Permission, r txmanager.Record, v txmanager.View, old *types.Transaction) error {
-	cfg, m := w.cfg, w.manager
+	m := w.manager
 	if p.Cancel == nil || p.Cancel.Nonce != op.Nonce || p.Cancel.Intent != op.Intent || p.Authorization == r.Intent.Authorization {
 		return errors.New("independent cancellation permission required")
 	}
@@ -326,8 +348,7 @@ func (w *worker) cancelOperation(ctx context.Context, out io.Writer, op txmanage
 		}
 	}
 	if !op.Apply {
-		cancel := txmanager.Intent{Purpose: txmanager.CancelPurpose, Cancels: r.ID, Authorization: p.Authorization, Profile: r.Intent.Profile, Messages: r.Intent.Messages}
-		candidate := types.NewTx(&types.DynamicFeeTx{ChainID: cfg.Domain.ChainID, Nonce: op.Nonce, Gas: params.TxGas, GasFeeCap: q.Fee, GasTipCap: q.Tip, To: &cfg.Domain.Sender})
+		cancel, candidate := m.CancellationRequest(r, op.Nonce, p.Authorization, q)
 		risk, e := m.Preview(ctx, metisFeeChain{w.client}, w.spendingQuote, v, cancel, candidate)
 		if e != nil {
 			return e
@@ -399,7 +420,10 @@ func (w *worker) reserveManualBatch(ctx context.Context, v txmanager.View, r txm
 		return err
 	}
 	now := time.Now()
-	if err = q.RestoreBatch(marks, now, nonce); err == nil {
+	if err = w.verifyProposals(q, nil, nonce, marks, r.Intent.Messages); err == nil {
+		err = q.RestoreBatch(marks, now, nonce)
+	}
+	if err == nil {
 		err = q.Reserve(marks, now.Add(time.Duration(cfg.Indexed.RetrySeconds)*time.Second), nonce)
 	}
 	if err = errors.Join(err, q.Close()); err != nil {

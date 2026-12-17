@@ -235,7 +235,7 @@ type operationEntry struct {
 }
 
 func (m *Manager) finish(output []byte, actionErr error) error {
-	key := []byte("operation/" + m.OperationID)
+	key := operationKey(m.OperationID)
 	b, c, e := m.db.Get(key)
 	if e != nil {
 		return e
@@ -263,6 +263,62 @@ func (m *Manager) finish(output []byte, actionErr error) error {
 	return m.db.Set(key, b, pebble.Sync)
 }
 
+func taskKey(key string) []byte     { return []byte("task/" + key) }
+func unsettledKey(n uint64) []byte  { return binary.BigEndian.AppendUint64([]byte(unsettledPrefix), n) }
+func operationKey(id string) []byte { return []byte("operation/" + id) }
+
+func (entry operationEntry) write(out io.Writer, id string) error {
+	if entry.Completed == nil {
+		return json.NewEncoder(out).Encode(map[string]string{"operationId": id, "state": "pending"})
+	}
+	if entry.Failure != "" {
+		return fmt.Errorf("recorded operation failed: %s", entry.Failure)
+	}
+	return json.NewEncoder(out).Encode(entry.Result)
+}
+
+// For a new operation return its proposed binding without claiming it.
+func (m *Manager) operation(op Operation, auth common.Hash) (operationEntry, bool, error) {
+	binding, err := json.Marshal(struct {
+		Operation
+		Authorization common.Hash
+	}{op, auth})
+	if err != nil {
+		return operationEntry{}, false, err
+	}
+	data, c, err := m.db.Get(operationKey(op.ID))
+	if errors.Is(err, pebble.ErrNotFound) {
+		return operationEntry{Binding: binding}, false, nil
+	}
+	if err != nil {
+		return operationEntry{}, false, err
+	}
+	defer func() { _ = c.Close() }()
+	var entry operationEntry
+	if err = json.Unmarshal(data, &entry); err != nil {
+		return operationEntry{}, false, err
+	}
+	if !bytes.Equal(binding, entry.Binding) {
+		return operationEntry{}, false, errors.New("operation ID conflict")
+	}
+	return entry, true, nil
+}
+
+// RecordedOperation checks the local binding before opening any live dependencies.
+// Apply checks again under the writer lock before starting a new operation.
+func RecordedOperation(root string, d Domain, op Operation, auth common.Hash, out io.Writer) (bool, error) {
+	m, err := openJournal(root, d, nil, nil, nil, true)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = m.Close() }()
+	entry, found, err := m.operation(op, auth)
+	if err != nil || !found {
+		return false, err
+	}
+	return true, entry.write(out, op.ID)
+}
+
 // Apply binds the action before any effect and returns the prior result on retry.
 func (m *Manager) Apply(op Operation, auth common.Hash, out io.Writer, run func(io.Writer) error) error {
 	claimed, e := m.Claim(op, auth)
@@ -270,22 +326,11 @@ func (m *Manager) Apply(op Operation, auth common.Hash, out io.Writer, run func(
 		return e
 	}
 	if !claimed {
-		b, c, e := m.db.Get([]byte("operation/" + op.ID))
-		if e != nil {
-			return e
+		entry, _, err := m.operation(op, auth)
+		if err != nil {
+			return err
 		}
-		defer func() { _ = c.Close() }()
-		var entry operationEntry
-		if e = json.Unmarshal(b, &entry); e != nil {
-			return e
-		}
-		if entry.Completed == nil {
-			return json.NewEncoder(out).Encode(map[string]string{"operationId": op.ID, "state": "pending"})
-		}
-		if entry.Failure != "" {
-			return fmt.Errorf("recorded operation failed: %s", entry.Failure)
-		}
-		return json.NewEncoder(out).Encode(entry.Result)
+		return entry.write(out, op.ID)
 	}
 	var buf bytes.Buffer
 	e = run(&buf)
@@ -305,37 +350,19 @@ func (m *Manager) Claim(op Operation, auth common.Hash) (bool, error) {
 	if !op.Apply || op.ID == "" {
 		return false, errors.New("apply and operation ID required")
 	}
-	key := []byte("operation/" + op.ID)
-	binding, err := json.Marshal(struct {
-		Operation
-		Authorization common.Hash
-	}{op, auth})
-	if err != nil {
-		return false, err
-	}
-	prior, c, err := m.db.Get(key)
-	if err == nil {
-		defer func() { _ = c.Close() }()
-		var entry operationEntry
-		if err = json.Unmarshal(prior, &entry); err != nil {
-			return false, err
-		}
-		if !bytes.Equal(binding, entry.Binding) {
-			return false, errors.New("operation ID conflict")
-		}
-		return false, nil
-	}
-	if !errors.Is(err, pebble.ErrNotFound) {
+	prior, found, err := m.operation(op, auth)
+	if err != nil || found {
 		return false, err
 	}
 	if _, err = m.Target(op); err != nil {
 		return false, err
 	}
-	entry, err := json.Marshal(operationEntry{Binding: binding, Started: time.Now().UTC()})
+	prior.Started = time.Now().UTC()
+	entry, err := json.Marshal(prior)
 	if err != nil {
 		return false, err
 	}
-	if err = m.db.Set(key, entry, pebble.Sync); err != nil {
+	if err = m.db.Set(operationKey(op.ID), entry, pebble.Sync); err != nil {
 		return false, err
 	}
 	m.OperationID = op.ID
@@ -343,7 +370,7 @@ func (m *Manager) Claim(op Operation, auth common.Hash) (bool, error) {
 }
 
 func (m *Manager) Task(key string) ([]byte, error) {
-	b, c, err := m.db.Get([]byte("task/" + key))
+	b, c, err := m.db.Get(taskKey(key))
 	if err != nil {
 		return nil, err
 	}
@@ -352,12 +379,12 @@ func (m *Manager) Task(key string) ([]byte, error) {
 }
 
 func (m *Manager) SaveTask(key string, b []byte) error {
-	return m.db.Set([]byte("task/"+key), b, pebble.Sync)
+	return m.db.Set(taskKey(key), b, pebble.Sync)
 }
 
 // Track stores a small task reference independently of the signed payloads.
 func (m *Manager) Track(key string, active bool) error {
-	k := []byte("watch/" + key)
+	k := []byte(watchPrefix + key)
 	if !active {
 		return m.db.Delete(k, pebble.Sync)
 	}
@@ -365,13 +392,13 @@ func (m *Manager) Track(key string, active bool) error {
 }
 
 func (m *Manager) NextTask(after string) (string, error) {
-	prefix := []byte("watch/")
-	it, err := m.db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: []byte("watch0")})
+	prefix := []byte(watchPrefix)
+	it, err := m.db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: []byte(watchEnd)})
 	if err != nil {
 		return "", err
 	}
 	defer func() { _ = it.Close() }()
-	if !it.SeekGE(append([]byte("watch/"+after), 0)) && !it.First() {
+	if !it.SeekGE(append([]byte(watchPrefix+after), 0)) && !it.First() {
 		return "", it.Error()
 	}
 	return string(it.Key()[len(prefix):]), nil
@@ -402,7 +429,7 @@ func (m *Manager) Frozen() (*Freeze, error) {
 }
 
 func (m *Manager) Unsettled() (uint64, bool, error) {
-	it, e := m.db.NewIter(&pebble.IterOptions{LowerBound: []byte("unsettled/"), UpperBound: []byte("unsettled0")})
+	it, e := m.db.NewIter(&pebble.IterOptions{LowerBound: []byte(unsettledPrefix), UpperBound: []byte(unsettledEnd)})
 	if e != nil {
 		return 0, false, e
 	}
@@ -410,7 +437,7 @@ func (m *Manager) Unsettled() (uint64, bool, error) {
 	if !it.First() {
 		return 0, false, it.Error()
 	}
-	k := it.Key()[len("unsettled/"):]
+	k := it.Key()[len(unsettledPrefix):]
 	if len(k) != 8 {
 		return 0, false, errors.New("invalid settlement cursor")
 	}
@@ -422,10 +449,10 @@ func ReceiptKey(n uint64) string { return fmt.Sprintf("receipt/%d", n) }
 func (m *Manager) Settle(n uint64, report []byte) error {
 	b := m.db.NewBatch()
 	defer func() { _ = b.Close() }()
-	if err := b.Set([]byte("task/"+ReceiptKey(n)), report, nil); err != nil {
+	if err := b.Set(taskKey(ReceiptKey(n)), report, nil); err != nil {
 		return err
 	}
-	if err := b.Delete(binary.BigEndian.AppendUint64([]byte("unsettled/"), n), nil); err != nil {
+	if err := b.Delete(unsettledKey(n), nil); err != nil {
 		return err
 	}
 	return b.Commit(pebble.Sync)
@@ -478,16 +505,8 @@ func (m *Manager) RetireUnexposed(ctx context.Context, c Chain, view View, op Op
 	if frozen != nil {
 		return ErrBusy
 	}
-	it, err := m.db.NewIter(&pebble.IterOptions{LowerBound: nonceKey(op.Nonce), UpperBound: []byte(nonceRecordEnd)})
-	if err != nil {
+	if err := m.requireLastNonce(op.Nonce); err != nil {
 		return err
-	}
-	extra := it.Last() && !bytes.Equal(it.Key(), nonceKey(op.Nonce))
-	if err = it.Close(); err != nil {
-		return err
-	}
-	if extra {
-		return ErrBusy
 	}
 	reader := Manager{domain: m.domain, chain: c, db: m.db, readOnly: true}
 	n, err := reader.chainNonce(ctx, view)
@@ -522,10 +541,25 @@ func (m *Manager) RetireUnexposed(ctx context.Context, c Chain, view View, op Op
 	if err = b.Delete(nonceKey(n), nil); err != nil {
 		return err
 	}
-	if err = b.Set([]byte("task/"+key), task, nil); err != nil {
+	if err = b.Set(taskKey(key), task, nil); err != nil {
 		return err
 	}
 	return b.Commit(pebble.Sync)
 }
 
 func retiredKey(digest common.Hash) []byte { return append([]byte("retired/"), digest[:]...) }
+
+func (m *Manager) requireLastNonce(n uint64) error {
+	it, err := m.db.NewIter(&pebble.IterOptions{LowerBound: nonceKey(n), UpperBound: []byte(nonceRecordEnd)})
+	if err != nil {
+		return err
+	}
+	extra := it.Last() && !bytes.Equal(it.Key(), nonceKey(n))
+	if err = it.Close(); err != nil {
+		return err
+	}
+	if extra {
+		return ErrBusy
+	}
+	return nil
+}

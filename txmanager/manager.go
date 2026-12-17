@@ -344,6 +344,10 @@ const (
 	freezeKey         = "frozen"
 	nonceRecordPrefix = "nonce/"
 	nonceRecordEnd    = "nonce0"
+	unsettledPrefix   = "unsettled/"
+	unsettledEnd      = "unsettled0"
+	watchPrefix       = "watch/"
+	watchEnd          = "watch0"
 )
 
 func nonceKey(n uint64) []byte { return binary.BigEndian.AppendUint64([]byte(nonceRecordPrefix), n) }
@@ -415,17 +419,21 @@ func (m *Manager) save(n uint64, r Record, next *uint64) error {
 
 func (m *Manager) advanceSpend(b *pebble.Batch, n uint64, r Record, next uint64) error {
 	var err error
-	f, e := m.Frozen()
-	if e != nil {
-		return e
-	}
-	if f != nil && f.Reason == reasonUnknownNonce && f.Nonce == n {
-		if err = b.Delete([]byte(freezeKey), nil); err != nil {
-			return err
+	// Ethereum local winners may belong to a different fork. Keep that
+	// freeze until the history and pending checks have both completed.
+	if r.Included.External || !m.domain.AllowReorg {
+		f, e := m.Frozen()
+		if e != nil {
+			return e
+		}
+		if f != nil && f.Reason == reasonUnknownNonce && f.Nonce == n {
+			if err = b.Delete([]byte(freezeKey), nil); err != nil {
+				return err
+			}
 		}
 	}
 	if !m.domain.AllowReorg && len(r.Intent.Messages) > 0 {
-		if err = b.Set(binary.BigEndian.AppendUint64([]byte("unsettled/"), n), r.ID[:], nil); err != nil {
+		if err = b.Set(unsettledKey(n), r.ID[:], nil); err != nil {
 			return err
 		}
 	}
@@ -448,7 +456,7 @@ func (m *Manager) rewindRecord(b *pebble.Batch, n uint64, r Record, v []byte) er
 			return err
 		}
 	}
-	if err = b.Delete(binary.BigEndian.AppendUint64([]byte("unsettled/"), n), nil); err != nil {
+	if err = b.Delete(unsettledKey(n), nil); err != nil {
 		return err
 	}
 	if err = m.rollbackSpend(b, n); err != nil {
@@ -505,6 +513,13 @@ func (m *Manager) reconcile(ctx context.Context, view View) (nonce uint64, resul
 	if err != nil {
 		return 0, err
 	}
+	f, err := m.Frozen()
+	if err != nil {
+		return 0, err
+	}
+	if m.domain.AllowReorg && f != nil && f.Reason == reasonUnknownNonce && observed > f.Nonce && view.Block.Number.Uint64() < f.Height {
+		return next, ErrNewView
+	}
 	const maxReconcile = 64
 	for start := next; next < observed; {
 		if next-start >= maxReconcile {
@@ -534,7 +549,20 @@ func (m *Manager) reconcile(ctx context.Context, view View) (nonce uint64, resul
 		}
 		next = advance
 	}
-	return m.reconcilePool(ctx, view, next)
+	n, err := m.reconcilePool(ctx, view, next)
+	if err != nil || !m.domain.AllowReorg || f == nil || f.Reason != reasonUnknownNonce || n <= f.Nonce {
+		return n, err
+	}
+	// A late receipt on the original chain resolves missing evidence.
+	// Only the operator may acknowledge a change of history.
+	present, err := m.contains(ctx, view, Inclusion{Height: f.Height, Block: f.Head})
+	if err != nil || !present {
+		return n, err
+	}
+	if err = m.canonical(ctx, view); err != nil {
+		return n, err
+	}
+	return n, m.db.Delete([]byte(freezeKey), pebble.Sync)
 }
 
 func (m *Manager) freezeConflict(ctx context.Context, view View, result error) error {
@@ -561,7 +589,19 @@ func (m *Manager) freezeConflict(ctx context.Context, view View, result error) e
 		return result
 	}
 	if existing != nil && existing.Reason == reason && existing.Nonce == n {
-		return result
+		// The same nonce can be consumed again on a later fork. Bind
+		// thawing to that occupation, while keeping a stable anchor
+		// when repeated observations still contain the original block.
+		present, err := m.contains(ctx, view, Inclusion{Height: existing.Height, Block: existing.Head})
+		if err != nil {
+			return err
+		}
+		if present {
+			return result
+		}
+		if err := m.canonical(ctx, view); err != nil {
+			return err
+		}
 	}
 	b, err := json.Marshal(Freeze{Nonce: n, Height: view.Block.Number.Uint64(), Reason: reason, At: time.Now().UTC(), Head: view.Block.Hash()})
 	if err == nil {
@@ -883,9 +923,16 @@ func (m *Manager) Cancel(ctx context.Context, view View, nonce uint64, original,
 	if feeCap == nil || tip == nil || feeCap.Sign() < 0 || tip.Sign() < 0 {
 		return common.Hash{}, errors.New("invalid cancellation fee")
 	}
-	cancel := Intent{Purpose: CancelPurpose, Cancels: original, Authorization: authorization, Profile: rec.Intent.Profile, Messages: rec.Intent.Messages}
-	tx := types.NewTx(&types.DynamicFeeTx{ChainID: m.domain.ChainID, Nonce: nonce, Gas: params.TxGas, GasFeeCap: feeCap, GasTipCap: tip, To: &m.domain.Sender})
+	cancel, tx := m.CancellationRequest(rec, nonce, authorization, Quote{Fee: feeCap, Tip: tip})
 	return m.submit(ctx, view, cancel, tx, true)
+}
+
+// CancellationRequest constructs the same zero-value self-transfer for
+// read-only preflight and submission under the original intent.
+func (m *Manager) CancellationRequest(rec Record, nonce uint64, authorization common.Hash, q Quote) (Intent, *types.Transaction) {
+	cancel := Intent{Purpose: CancelPurpose, Cancels: rec.ID, Authorization: authorization, Profile: rec.Intent.Profile, Messages: rec.Intent.Messages}
+	tx := types.NewTx(&types.DynamicFeeTx{ChainID: m.domain.ChainID, Nonce: nonce, Gas: params.TxGas, GasFeeCap: q.Fee, GasTipCap: q.Tip, To: &m.domain.Sender})
+	return cancel, tx
 }
 
 func (m *Manager) submit(ctx context.Context, view View, intent Intent, tx *types.Transaction, replace bool) (common.Hash, error) {
@@ -1019,6 +1066,11 @@ func (m *Manager) reserve(n uint64, intent Intent, tx *types.Transaction) (Recor
 	}
 	rec, err := m.Record(n)
 	if errors.Is(err, pebble.ErrNotFound) {
+		// Rewinding an external occupant can leave a hole below a
+		// signed request. Only existing obligations can be recovered.
+		if err := m.requireLastNonce(n); err != nil {
+			return Record{}, err
+		}
 		rec = Record{ID: id, Intent: intent}
 	} else if err != nil {
 		return Record{}, err

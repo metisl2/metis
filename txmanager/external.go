@@ -29,7 +29,9 @@ func (m *Manager) ReconcileOperator(ctx context.Context, view View, op Operation
 	if f.Reason != reasonUnknownNonce {
 		return n, ErrReorg
 	}
-	if n != op.Nonce || n > f.Nonce {
+	// The local winner can advance the cursor in this very operation.
+	advanced := op.Nonce == f.Nonce && n > f.Nonce
+	if n != op.Nonce && !advanced {
 		return n, ErrUnknownNonce
 	}
 	present, err := m.contains(ctx, view, Inclusion{Height: f.Height, Block: f.Head})
@@ -67,6 +69,9 @@ func (m *Manager) ResolveExternal(ctx context.Context, v View, n uint64, verify 
 	observed, err := m.chainNonce(ctx, v)
 	if err != nil {
 		return nil, err
+	}
+	if v.Block.Number.Uint64() < f.Height {
+		return nil, ErrNewView
 	}
 	if observed <= n {
 		return nil, ErrUnknownNonce

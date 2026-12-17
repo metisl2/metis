@@ -58,10 +58,7 @@ func dayKey(timestamp uint64) []byte {
 }
 
 func permissionKey(id common.Hash) []byte { return append([]byte("spending/permit/"), id[:]...) }
-func changeSpend(b *pebble.Batch, r pebble.Reader, i *Inclusion, undo bool) error {
-	if i == nil || i.ExecutionFee == nil {
-		return errors.New("missing canonical cost")
-	}
+func (i *Inclusion) networkFee() *big.Int {
 	cost := new(big.Int).Set(i.ExecutionFee)
 	if i.ActualBlobWei != nil {
 		cost.Add(cost, i.ActualBlobWei)
@@ -69,6 +66,14 @@ func changeSpend(b *pebble.Batch, r pebble.Reader, i *Inclusion, undo bool) erro
 	if i.ActualDAWei != nil {
 		cost.Add(cost, i.ActualDAWei)
 	}
+	return cost
+}
+
+func changeSpend(b *pebble.Batch, r pebble.Reader, i *Inclusion, undo bool) error {
+	if i == nil || i.ExecutionFee == nil {
+		return errors.New("missing canonical cost")
+	}
+	cost := i.networkFee()
 	keys := [][]byte{dayKey(i.BlockTime)}
 	if !i.External {
 		keys = append(keys, permissionKey(i.Authorization))

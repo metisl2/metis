@@ -671,6 +671,109 @@ func TestFinalizedCheckpointTransitions(t *testing.T) {
 	step("conflicting history with lagging tag", head(), genesis, ErrReorg, true)
 }
 
+func TestUnknownNonceAcrossSuccessiveForks(t *testing.T) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	key, e := crypto.GenerateKey()
+	check(e)
+	signer, e := signing.NewLocalKey(key)
+	check(e)
+	sender := signer.Address()
+	node := simulated.NewBackend(types.GenesisAlloc{sender: {Balance: big.NewInt(params.Ether)}})
+	defer func() { _ = node.Close() }()
+	client := node.Client()
+	view := func() View { h, e := client.HeaderByNumber(ctx, nil); check(e); return View{h} }
+	genesis := view()
+	id, e := client.ChainID(ctx)
+	check(e)
+	chain := &lostResponse{Chain: client.(Chain)}
+	d := Domain{Genesis: genesis.Block.Hash(), ChainID: id, Sender: sender, AllowReorg: true}
+	dir := t.TempDir()
+	check(Initialize(ctx, dir, d, chain, genesis))
+	m, e := Open(dir, d, chain, signing.Transaction{Key: signer}, func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) {
+		return testApproval(), nil
+	})
+	check(e)
+	defer func() { _ = m.Close() }()
+	call := func(to common.Address) *types.Transaction {
+		return types.NewTx(&types.DynamicFeeTx{ChainID: id, Gas: params.TxGas, GasTipCap: big.NewInt(params.GWei), GasFeeCap: big.NewInt(3 * params.GWei), To: &to})
+	}
+	intent := Intent{Purpose: "execute", Profile: common.Hash{1}, Authorization: common.Hash{2}, Messages: []common.Hash{{3}}}
+	local, e := m.Submit(ctx, genesis, intent, call(common.Address{1}), false)
+	check(e)
+	commit := func(to common.Address) {
+		tx, e := types.SignTx(call(to), types.LatestSignerForChainID(id), key)
+		check(e)
+		check(client.SendTransaction(ctx, tx))
+		node.Commit()
+	}
+	fork := func() {
+		check(node.Fork(genesis.Block.Hash()))
+		node.Rollback()
+	}
+	unknown := func() {
+		t.Helper()
+		if _, err := m.Reconcile(ctx, view()); !errors.Is(err, ErrUnknownNonce) {
+			t.Fatal(err)
+		}
+	}
+	node.Rollback()
+	commit(common.Address{2})
+	unknown()
+	fork()
+	node.Commit()
+	short := view()
+	commit(common.Address{3})
+	unknown()
+	anchor := view()
+	f, e := m.Frozen()
+	check(e)
+	if f == nil || f.Head != anchor.Block.Hash() {
+		t.Error("missing second occupation", f)
+	}
+	// A replica of the second fork still at its empty block cannot
+	// establish that the second occupant has disappeared.
+	chain.Chain = &installedChain{Chain: client.(Chain), id: id}
+	op := Operation{Action: ActionReconcile, Apply: true, ID: "lag"}
+	_, e = m.Claim(op, common.Hash{})
+	check(e)
+	if _, err := m.ReconcileOperator(ctx, short, op); !errors.Is(err, ErrNewView) {
+		t.Error("premature thaw", err)
+	}
+	chain.Chain = client.(Chain)
+	unknown()
+	fork()
+	commit(common.Address{1})
+	if _, err := m.Reconcile(ctx, view()); !errors.Is(err, ErrNewView) {
+		t.Error("short fork accepted local winner", err)
+	}
+	node.Commit()
+	n, e := m.Reconcile(ctx, view())
+	check(e)
+	r, e := m.Record(0)
+	check(e)
+	if n != 1 || r.Included == nil || r.Included.Hash != local {
+		t.Fatal("lost local winner", n)
+	}
+	if f, e := m.Frozen(); e != nil || f == nil || f.Head != anchor.Block.Hash() {
+		t.Fatal("automatic thaw across fork", f, e)
+	}
+	op.ID, op.Nonce = "verify-fork", n
+	_, e = m.Claim(op, common.Hash{})
+	check(e)
+	if got, e := m.ReconcileOperator(ctx, view(), op); e != nil || got != n {
+		t.Fatal(got, e)
+	}
+	if f, e := m.Frozen(); e != nil || f != nil {
+		t.Fatal("did not thaw", f, e)
+	}
+}
+
 func TestUnknownNonceReorg(t *testing.T) {
 	ctx := t.Context()
 	check := func(err error) {

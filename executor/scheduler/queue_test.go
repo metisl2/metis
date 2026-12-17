@@ -80,6 +80,31 @@ func TestWaitingPrefixDoesNotBlockLaterMessages(t *testing.T) {
 	}
 }
 
+func TestObservationCursorAcrossStreams(t *testing.T) {
+	q, err := OpenQueue(t.TempDir(), txmanager.Domain{Genesis: common.Hash{1}, ChainID: big.NewInt(1), Sender: common.Address{2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = q.Close() }()
+	now := time.Unix(100, 0)
+	after := Reservation{Domain: common.Hash{2}, Due: Due{At: 100000, Nonce: 0}}
+	// All three streams have identical due times and source nonces.
+	// Only the last stream still owes position zero on the next page.
+	for _, tc := range []struct {
+		stream byte
+		want   uint64
+	}{{1, 1}, {2, 1}, {3, 0}} {
+		d := common.Hash{tc.stream}
+		if err := q.Discover(d, 2, 2, now); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := q.ReadyAfter(d, now, 1, &after)
+		if err != nil || len(rows) != 1 || rows[0].Nonce != tc.want {
+			t.Fatal(tc, rows, err)
+		}
+	}
+}
+
 func TestTerminalMessageKind(t *testing.T) {
 	for _, tc := range []struct {
 		kind  uint8

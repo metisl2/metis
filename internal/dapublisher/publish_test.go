@@ -499,7 +499,11 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	servePrepared := func(t *testing.T) string {
+	serveBatch := func(t *testing.T, manifest da.BatchManifest) string {
+		id, err := manifest.ID()
+		if err != nil {
+			t.Fatal(err)
+		}
 		prepared := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/batches/"+id.Hex()+"/blobs/0" {
 				_, _ = w.Write(blob[:])
@@ -510,6 +514,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		t.Cleanup(prepared.Close)
 		return prepared.URL
 	}
+	servePrepared := func(t *testing.T) string { return serveBatch(t, manifest) }
 	t.Run("renewal interrupted before signing", func(t *testing.T) {
 		check := func(err error) {
 			t.Helper()
@@ -692,9 +697,38 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 		a.manager = m
-		t.Cleanup(func() { _ = a.manager.Close() })
+		t.Cleanup(func() {
+			if a.manager != nil {
+				_ = a.manager.Close()
+			}
+		})
 		return &a, permit
 	}
+	t.Run("completed reconciliation during outage", func(t *testing.T) {
+		a, _ := newAccount(t)
+		op := txmanager.Operation{Action: txmanager.ActionReconcile, Nonce: nonce, ID: "offline-reconcile", Apply: true}
+		var result bytes.Buffer
+		if err := a.manager.Apply(op, common.Hash{}, &result, func(w io.Writer) error { return a.applyTransaction(ctx, w, op) }); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.manager.Close(); err != nil {
+			t.Fatal(err)
+		}
+		a.manager = nil
+		a.RPC = "http://127.0.0.1:1"
+		file := filepath.Join(a.JournalRoot, "offline.json")
+		data, err := json.Marshal(a.Configuration)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(file, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		var replay bytes.Buffer
+		if err := Transaction(ctx, &replay, file, "", op); err != nil || replay.String() != result.String() {
+			t.Fatal("lost operation without live route", err)
+		}
+	})
 	t.Run("lost signing response with competing coverage", func(t *testing.T) {
 		a, permit := newAccount(t)
 		check := func(err error) {
@@ -1098,6 +1132,9 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if s.Pending != 1 || s.NextNonce != gap || s.ReservedWei != original.Cost().String() || !bytes.Equal(r.Versions[0].Raw, raw) {
 			t.Fatal("lost later exposure", s)
 		}
+		if s.PendingAboveGap != later || !s.Oldest.Equal(r.Versions[0].Created) {
+			t.Error("gap hid oldest liability", s.Oldest)
+		}
 		// Even a fresh permission must wait for the outstanding round.
 		permit.Authorization = common.Hash{3}
 		approve(t, a, permit)
@@ -1106,6 +1143,15 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		}
 		permit.Authorization = common.Hash{2}
 		approve(t, a, permit)
+		// The next task in the watch rotation cannot allocate the hole either.
+		other := manifest
+		other.EncodedLength++
+		otherID, e := other.ID()
+		check(e)
+		a.Prepared = serveBatch(t, other)
+		if err := a.process(ctx, Task{BatchID: otherID}, gap, nil, txmanager.Operation{}); !errors.Is(err, txmanager.ErrBusy) || backend.broadcasts != before {
+			t.Fatal("unrelated task filled the gap", err)
+		}
 		head.Extra = []byte("both included")
 		include(&first, types.ReceiptStatusFailed)
 		resolve("reinclude")

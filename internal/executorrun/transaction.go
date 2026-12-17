@@ -48,6 +48,8 @@ const poolTransactionLimit = 128 << 10
 const signatureEncodingGrowth = 2*common.HashLength + 1
 
 type worker struct {
+	observeAfter                     *scheduler.Reservation
+	observeThrough                   time.Time
 	preview                          bool
 	budgetBlock                      error
 	recovery                         txmanager.Action

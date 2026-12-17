@@ -622,6 +622,21 @@ func TestSignedBridgeArchive(t *testing.T) {
 				if e := Transaction(ctx, io.Discard, config, file, op); e != nil {
 					t.Fatal(e)
 				}
+				// A completed operation is an offline lookup even after expiry.
+				expired := permit
+				expired.Expires = time.Now().Add(-time.Hour)
+				var saved bytes.Buffer
+				expiredFile := write("expired.json", expired)
+				if e := Transaction(ctx, &saved, config, expiredFile, op); e != nil || !strings.Contains(saved.String(), cancel.Hash.Hex()) {
+					t.Error("lost completed operation after expiry", saved.String(), e)
+				}
+				if e := Transaction(ctx, io.Discard, config, write("changed.json", wrong), op); e == nil || !strings.Contains(e.Error(), "operation ID conflict") {
+					t.Error("changed binding", e)
+				}
+				op.ID = "fresh-after-expiry"
+				if e := Transaction(ctx, io.Discard, config, expiredFile, op); e == nil || !strings.Contains(e.Error(), "expired or invalid") {
+					t.Fatal("expired permission accepted for new operation", e)
+				}
 				after := record()
 				if len(after.Versions) != 2 || after.Versions[1].SigningAttempts != signs || after.Versions[1].Attempts != 2 || empty.PooledTransaction(cancel.Hash) == nil {
 					t.Fatal("cancellation was not replayed exactly")
@@ -901,6 +916,65 @@ func TestSignedBridgeArchive(t *testing.T) {
 	}
 	var recoveredQueue string
 	if cfg.Indexed != nil && len(raws) > 1 {
+		t.Run("changed proposal before batch recovery", func(t *testing.T) {
+			check := func(e error) {
+				t.Helper()
+				if e != nil {
+					t.Fatal(e)
+				}
+			}
+			sc := cfg
+			idx := *cfg.Indexed
+			idx.Queue = t.TempDir()
+			sc.Indexed = &idx
+			q, e := scheduler.OpenQueue(idx.Queue, sc.Domain)
+			check(e)
+			now := time.Now()
+			domain := envelope.SourceDomain
+			check(q.Discover(domain, 1, 1, now))
+			rows, e := q.Ready(domain, now, 1)
+			check(e)
+			// A queue restored from the wrong snapshot proposes a different
+			// message at position zero. Neither recovery path may detach it.
+			x, e := indexer.OpenReadOnly(idx.Directory)
+			check(e)
+			indexed, e := x.Envelope(domain, 0)
+			check(errors.Join(e, x.Close()))
+			_, original, e := bridge.DecodeAppended(sc.Source, indexed)
+			check(e)
+			rows[0].ProposedMessage = original.MessageID
+			rows[0].ProposedMessage[0] ^= 1
+			check(q.Reserve([]scheduler.Reservation{{Domain: domain, Due: rows[0]}}, now.Add(time.Hour), archived.Nonce()))
+			check(q.Close())
+			file := write("drift.json", sc)
+			err := executionLoop(ctx, io.Discard, io.Discard, file, pFile, time.Second, time.Minute, true)
+			if err == nil || !strings.Contains(err.Error(), "queue proposal differs") {
+				t.Error("automatic restore ignored changed proposal", err)
+			}
+			op := txmanager.Operation{Action: txmanager.Replay, Nonce: archived.Nonce(), ExpectedHash: archived.Hash(), ID: "drift", Apply: true}
+			if err := Transaction(ctx, io.Discard, file, pFile, op); err == nil || !strings.Contains(err.Error(), "queue proposal differs") {
+				t.Error("manual restore ignored changed proposal", err)
+			}
+			q, e = scheduler.OpenQueue(idx.Queue, sc.Domain)
+			check(e)
+			held, e := q.ReservedBatch(archived.Nonce())
+			if e != nil || len(held) != 1 || held[0].Due.ProposedMessage != rows[0].ProposedMessage {
+				t.Fatal("changed reservation", e)
+			}
+			// Restore the matching snapshot. A valid stale proposal must
+			// allow the journal batch to take over without a new signature.
+			held[0].Due.ProposedMessage = original.MessageID
+			check(q.Reserve(held, now.Add(time.Hour), archived.Nonce()))
+			check(q.Close())
+			check(executionLoop(ctx, io.Discard, io.Discard, file, pFile, time.Second, time.Minute, true))
+			q, e = scheduler.OpenQueue(idx.Queue, sc.Domain)
+			check(e)
+			held, e = q.ReservedBatch(archived.Nonce())
+			check(errors.Join(e, q.Close()))
+			if len(held) != len(raws) {
+				t.Fatal("failed to restore signed batch", len(held))
+			}
+		})
 		restartNode := node
 		if mixed && workerIndex == 1 {
 			fresh := deliveryInput
@@ -1029,6 +1103,42 @@ func TestSignedBridgeArchive(t *testing.T) {
 		d, err := cfg.Source.Hash()
 		if err != nil {
 			t.Fatal(err)
+		}
+		if len(raws) > 1 || envelope.MessageType == bridge.AssetTransferKind {
+			t.Run("frozen observation past unbound rows", func(t *testing.T) {
+				check := func(e error) {
+					t.Helper()
+					if e != nil {
+						t.Fatal(e)
+					}
+				}
+				observer := w
+				idx := *cfg.Indexed
+				idx.Queue, idx.ScanLimit = t.TempDir(), 1
+				observer.cfg.Indexed = &idx
+				observer.recovery = txmanager.Wait
+				q, e := scheduler.OpenQueue(idx.Queue, cfg.Domain)
+				check(e)
+				count := max(envelope.SourceNonce+1, 2)
+				check(q.Discover(d, count, count, future))
+				rows, e := q.Ready(d, future, count)
+				check(e)
+				check(q.Reserve([]scheduler.Reservation{{Domain: d, Due: rows[envelope.SourceNonce]}}, future.Add(time.Second), archived.Nonce()))
+				check(q.Close())
+				for i := range count + 1 {
+					e = observer.scan(ctx, m, view, 0, txmanager.ErrUnknownNonce, future.Add(time.Duration(i+2)*time.Second))
+					if !errors.Is(e, txmanager.ErrUnknownNonce) {
+						t.Fatal(e)
+					}
+				}
+				q, e = scheduler.OpenQueue(idx.Queue, cfg.Domain)
+				check(e)
+				defer func() { _ = q.Close() }()
+				settled, e := q.Settled(archived.Hash(), commitments.MessageID)
+				if e != nil || settled.Block != view.Block.Hash() {
+					t.Fatal("unbound row starved included receipt", settled, e)
+				}
+			})
 		}
 		if recoveredQueue != "" {
 			recovered := w

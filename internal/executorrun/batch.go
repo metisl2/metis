@@ -11,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 
+	"github.com/metisl2/metis/executor/indexer"
 	"github.com/metisl2/metis/executor/scheduler"
 	"github.com/metisl2/metis/protocol/bridge"
 	"github.com/metisl2/metis/txmanager"
@@ -85,6 +86,9 @@ func (round *scanRound) restoreBatch() ([]scheduler.Reservation, error) {
 	}
 	if len(rows) != len(frozen) {
 		return nil, errors.New("incomplete journal batch")
+	}
+	if err := round.verifyProposals(round.queue, round.index, round.nonce, rows, frozen); err != nil {
+		return nil, err
 	}
 	return rows, round.queue.RestoreBatch(rows, round.now, round.nonce)
 }
@@ -317,11 +321,77 @@ func (round *scanRound) submitBatch(ctx, check context.Context, p scheduler.Perm
 	return err == nil, err
 }
 
+// A Prepared transaction may take over an interrupted Indexed reservation.
+// Match retained positions against the authenticated call. Before releasing
+// other positions, verify their proposals against the local source index.
+func (w *worker) verifyProposals(q *scheduler.Queue, x *indexer.Index, nonce uint64, rows []scheduler.Reservation, ids []common.Hash) error {
+	stored, err := q.ReservedBatch(nonce)
+	if err != nil {
+		return err
+	}
+	for _, old := range stored {
+		proposal := old.Due.ProposedMessage
+		if proposal == (common.Hash{}) {
+			continue
+		}
+		i := slices.IndexFunc(rows, func(row scheduler.Reservation) bool {
+			return row.Domain == old.Domain && row.Due.Nonce == old.Due.Nonce
+		})
+		if i >= 0 {
+			if proposal != ids[i] {
+				return errQueueProposal
+			}
+			continue
+		}
+		if x == nil {
+			x, err = indexer.OpenReadOnly(w.cfg.Indexed.Directory)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = x.Close() }()
+		}
+		if err = w.verifyIndexedProposal(x, old); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *worker) verifyIndexedProposal(x *indexer.Index, old scheduler.Reservation) error {
+	for _, src := range w.sources() {
+		d, err := src.Hash()
+		if err != nil {
+			return err
+		}
+		if d != old.Domain {
+			continue
+		}
+		raw, err := x.Envelope(d, old.Due.Nonce)
+		if err != nil {
+			return err
+		}
+		env, id, err := bridge.DecodeAppended(src, raw)
+		if err != nil {
+			return err
+		}
+		if env.SourceNonce != old.Due.Nonce || id.MessageID != old.Due.ProposedMessage {
+			return errQueueProposal
+		}
+		return nil
+	}
+	return errors.New("reserved source domain unavailable")
+}
+
 // Bind the selected queue rows to the nonce before an uncertain signing or broadcast response.
 func (round *scanRound) submitReserved(ctx context.Context, marks []scheduler.Reservation, intent txmanager.Intent, tx *types.Transaction) (common.Hash, error) {
 	revisit := round.now
 	if marks[0].Due.TransactionNonce != nil {
 		revisit = round.retry
+	}
+	if len(round.pending.Intent.Messages) <= 1 {
+		if err := round.verifyProposals(round.queue, round.index, round.nonce, marks, intent.Messages); err != nil {
+			return common.Hash{}, err
+		}
 	}
 	if len(round.pending.Versions) == 0 {
 		for i := range marks {

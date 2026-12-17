@@ -143,7 +143,7 @@ func (w *Worker) Publish(m *txmanager.Manager, daily, warning *big.Int, task jso
 		w.state.LastError = snapshot.Frozen.Reason
 	}
 	w.state.CanObserve = time.Since(w.state.LastReconcile) < 3*m.Policy.PollInterval
-	w.state.CanSend = enabled && w.state.CanObserve && w.state.LastError == ""
+	w.state.CanSend = enabled && w.state.CanObserve && snapshot.PendingAboveGap == 0 && w.state.LastError == ""
 	current := w.state
 	w.published.Store(&current)
 	return WriteStatus(w.path, current)

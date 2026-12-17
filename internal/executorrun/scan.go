@@ -28,6 +28,7 @@ import (
 )
 
 var (
+	errQueueProposal           = errors.New("queue proposal differs from indexed message")
 	latestOriginSelector       = abimethod.Selector("latest()")
 	authenticatedRootsSelector = abimethod.Selector("authenticatedRoots(bytes32)")
 )
@@ -93,7 +94,7 @@ func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.
 	if !round.snapshot.Deployed {
 		return nil
 	}
-	jobs, err := round.due()
+	jobs, err := round.due(frozen != nil || w.recovery == txmanager.Wait)
 	if err != nil {
 		return err
 	}
@@ -221,9 +222,17 @@ func (round *scanRound) openEthereum(ctx context.Context) error {
 	return nil
 }
 
-func (round *scanRound) due() ([]candidate, error) {
+func (round *scanRound) due(observing bool) ([]candidate, error) {
 	w, cfg, q, now := round.worker, round.cfg.Indexed, round.queue, round.now
-	sources := append([]bridge.SourceDomain{w.cfg.Source}, cfg.AdditionalSources...)
+	// Without spending, ready rows remain at the front indefinitely.
+	// Walk the due snapshot across polls so they cannot hide receipts.
+	if !observing {
+		w.observeAfter = nil
+	}
+	if w.observeAfter == nil {
+		w.observeThrough = now
+	}
+	sources := w.sources()
 	var all []candidate
 	round.streams = make(map[common.Hash]candidate)
 	seen := map[common.Hash]bool{}
@@ -247,7 +256,7 @@ func (round *scanRound) due() ([]candidate, error) {
 		if err = q.Discover(domain, root.RootGlobalCount, cfg.ScanLimit, now); err != nil {
 			return nil, err
 		}
-		rows, err := q.Ready(domain, now, cfg.ScanLimit)
+		rows, err := q.ReadyAfter(domain, w.observeThrough, cfg.ScanLimit, w.observeAfter)
 		if err != nil {
 			return nil, err
 		}
@@ -259,9 +268,18 @@ func (round *scanRound) due() ([]candidate, error) {
 		if order := cmp.Compare(a.item.At, b.item.At); order != 0 {
 			return order
 		}
-		return cmp.Compare(a.item.Nonce, b.item.Nonce)
+		if order := cmp.Compare(a.item.Nonce, b.item.Nonce); order != 0 {
+			return order
+		}
+		return a.root.SourceDomain.Cmp(b.root.SourceDomain)
 	})
-	return all[:min(uint64(len(all)), cfg.ScanLimit)], nil
+	jobs := all[:min(uint64(len(all)), cfg.ScanLimit)]
+	w.observeAfter = nil
+	if observing && uint64(len(jobs)) == cfg.ScanLimit {
+		last := jobs[len(jobs)-1]
+		w.observeAfter = &scheduler.Reservation{Domain: last.root.SourceDomain, Due: last.item}
+	}
+	return jobs, nil
 }
 
 func (round *scanRound) domainRoot(domain common.Hash) (bridge.RootIdentity, error) {
@@ -286,7 +304,7 @@ func (round *scanRound) reconcileMessage(ctx context.Context, item *scheduler.Du
 	// identifies this exact source message.
 	proposed := item.ProposedMessage != (common.Hash{})
 	if proposed && item.ProposedMessage != commit.MessageID {
-		return false, errors.New("queue proposal differs from indexed message")
+		return false, errQueueProposal
 	}
 	member := slices.Contains(r.Intent.Messages, commit.MessageID)
 	if len(r.Versions) == 0 || proposed && !member {

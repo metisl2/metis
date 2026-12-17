@@ -79,13 +79,7 @@ func (m *Manager) countInclusion(c *Counters, n uint64, r Record, rewind bool) e
 			i = old.Included
 		}
 	}
-	cost := new(big.Int).Set(i.ExecutionFee)
-	if i.ActualDAWei != nil {
-		cost.Add(cost, i.ActualDAWei)
-	}
-	if i.ActualBlobWei != nil {
-		cost.Add(cost, i.ActualBlobWei)
-	}
+	cost := i.networkFee()
 	if rewind {
 		c.CanonicalFeeWei.Sub(&c.CanonicalFeeWei, cost)
 	} else {
@@ -115,6 +109,7 @@ type Snapshot struct {
 	NextNonce         uint64         `json:"nextNonce"`
 	Pending           uint64         `json:"pendingNonces"`
 	Oldest            time.Time      `json:"oldest"`
+	PendingAboveGap   uint64         `json:"pendingAboveGap,omitempty"`
 	PendingRecord     *PublicRecord  `json:"pending,omitempty"`
 	ReservedWei       string         `json:"reservedWei"`
 	DailyRemainingWei string         `json:"dailyRemainingWei,omitempty"`
@@ -139,6 +134,10 @@ func (m *Manager) Snapshot(day uint64, daily *big.Int) (Snapshot, error) {
 		if nonce == n && len(r.Versions) > 0 {
 			pub := r.Public()
 			s.PendingRecord = &pub
+		} else if s.Pending == 0 && nonce > n {
+			s.PendingAboveGap = nonce
+		}
+		if len(r.Versions) > 0 && (s.Oldest.IsZero() || r.Versions[0].Created.Before(s.Oldest)) {
 			s.Oldest = r.Versions[0].Created
 		}
 		s.Pending++

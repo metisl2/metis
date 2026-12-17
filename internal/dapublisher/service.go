@@ -155,6 +155,10 @@ func loadAccount(file, permit string) (*account, error) {
 	if err != nil {
 		return nil, err
 	}
+	return configuredAccount(c, permit)
+}
+
+func configuredAccount(c Configuration, permit string) (*account, error) {
 	if c.Network == "" || c.Route == "" {
 		return nil, errors.New("missing approved network or route")
 	}
@@ -352,15 +356,8 @@ func Transaction(ctx context.Context, out io.Writer, file, permit string, op txm
 	if !op.Apply && op.Action != txmanager.ActionInit {
 		return previewTransaction(ctx, out, file, permit, op)
 	}
-	a, err := loadAccount(file, permit)
+	c, err := jsonfile.Strict[Configuration](file)
 	if err != nil {
-		return err
-	}
-	defer a.close()
-	if err = a.open(ctx, op.Action == txmanager.ActionInit); err != nil || op.Action == txmanager.ActionInit {
-		return err
-	}
-	if err = a.sample(ctx); err != nil {
 		return err
 	}
 	var auth common.Hash
@@ -370,6 +367,22 @@ func Transaction(ctx context.Context, out io.Writer, file, permit string, op txm
 			return e
 		}
 		auth = p.Authorization
+	}
+	if op.Apply {
+		if found, e := txmanager.RecordedOperation(c.JournalRoot, c.Domain, op, auth, out); e != nil || found {
+			return e
+		}
+	}
+	a, err := configuredAccount(c, permit)
+	if err != nil {
+		return err
+	}
+	defer a.close()
+	if err = a.open(ctx, op.Action == txmanager.ActionInit); err != nil || op.Action == txmanager.ActionInit {
+		return err
+	}
+	if err = a.sample(ctx); err != nil {
+		return err
 	}
 	return a.manager.Apply(op, auth, out, func(out io.Writer) error {
 		return a.applyTransaction(ctx, out, op)
@@ -401,7 +414,7 @@ func previewTransaction(ctx context.Context, out io.Writer, file, permit string,
 		}
 		return json.NewEncoder(out).Encode(r.Public())
 	}
-	a, err := loadAccount(file, permit)
+	a, err := configuredAccount(c, permit)
 	if err != nil {
 		return err
 	}
