@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/kms"
 	"github.com/aws/smithy-go"
@@ -52,7 +53,7 @@ func included(t *testing.T, addr common.Address, worker txmanager.Backend) {
 		if requested.Hash() != tx.Hash() {
 			return nil, errors.New("unexpected test transaction")
 		}
-		return &txmanager.SpendingApproval{Balance: big.NewInt(params.Ether), Daily: big.NewInt(params.Ether), Cumulative: big.NewInt(params.Ether), MinimumBalance: new(big.Int), DA: &txmanager.DAQuote{Parent: genesis.Hash(), Profile: common.Hash{1}, EstimateWei: new(big.Int), ReserveWei: new(big.Int), EstimatedNetworkFeeWei: new(big.Int)}}, nil
+		return transferApproval(genesis.Hash(), time.Now().Add(time.Hour)), nil
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -81,6 +82,14 @@ func included(t *testing.T, addr common.Address, worker txmanager.Backend) {
 	b, err := client.BalanceAt(ctx, to, block.Number())
 	if err != nil || b.Cmp(tx.Value()) != 0 {
 		t.Fatalf("recipient balance %v: %v", b, err)
+	}
+}
+
+func transferApproval(parent common.Hash, expires time.Time) *txmanager.SpendingApproval {
+	return &txmanager.SpendingApproval{
+		Expires: expires, Balance: big.NewInt(params.Ether), Daily: big.NewInt(params.Ether),
+		Cumulative: big.NewInt(params.Ether), MinimumBalance: new(big.Int),
+		DA: &txmanager.DAQuote{Parent: parent, Profile: common.Hash{1}, EstimateWei: new(big.Int), ReserveWei: new(big.Int), EstimatedNetworkFeeWei: new(big.Int)},
 	}
 }
 

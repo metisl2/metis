@@ -218,7 +218,7 @@ func TestPreparedOccupiesIndexedReservation(t *testing.T) {
 	local, err := signing.NewLocalKey(key)
 	check(err)
 	m, err := txmanager.Open(root, account, client, signing.Transaction{Key: local}, func(context.Context, txmanager.View, txmanager.Intent, *types.Transaction) (*txmanager.SpendingApproval, error) {
-		return &txmanager.SpendingApproval{Balance: big.NewInt(params.Ether), Daily: big.NewInt(params.Ether), Cumulative: big.NewInt(params.Ether), MinimumBalance: new(big.Int), DA: &txmanager.DAQuote{Units: 1, PriceWei: 17, Parent: common.Hash{1}, Profile: common.Hash{1}, EstimateWei: big.NewInt(17), ReserveWei: big.NewInt(17), EstimatedNetworkFeeWei: big.NewInt(17)}}, nil
+		return &txmanager.SpendingApproval{Expires: time.Now().Add(time.Hour), Balance: big.NewInt(params.Ether), Daily: big.NewInt(params.Ether), Cumulative: big.NewInt(params.Ether), MinimumBalance: new(big.Int), DA: &txmanager.DAQuote{Units: 1, PriceWei: 17, Parent: common.Hash{1}, Profile: common.Hash{1}, EstimateWei: big.NewInt(17), ReserveWei: big.NewInt(17), EstimatedNetworkFeeWei: big.NewInt(17)}}, nil
 	})
 	check(err)
 	defer func() { _ = m.Close() }()

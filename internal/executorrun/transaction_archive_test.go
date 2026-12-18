@@ -472,7 +472,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 		checkBudgetBlock("authorization_budget")
 		cfg.Indexed.Queue = t.TempDir()
 	}
-	freshPool := func(t *testing.T, denyOpening bool) (*txpool.Pool, string) {
+	freshPool := func(t *testing.T, denyOpening bool, funds *big.Int) (*txpool.Pool, string) {
 		t.Helper()
 		pool, err := txpool.New(node.InstalledView, new(uint64(0)))
 		if err != nil {
@@ -485,14 +485,46 @@ func TestSignedBridgeArchive(t *testing.T) {
 		}
 		t.Cleanup(rpc.Stop)
 		var handler stdhttp.Handler = rpc
-		if denyOpening {
+		if denyOpening || funds != nil {
 			handler = stdhttp.HandlerFunc(func(out stdhttp.ResponseWriter, req *stdhttp.Request) {
 				body, e := io.ReadAll(req.Body)
 				if e != nil {
 					t.Error(e)
 					return
 				}
-				if bytes.Contains(body, []byte(hexutil.Encode(authenticatedRootsSelector[:]))) {
+				if funds != nil {
+					var call struct {
+						Method string
+						ID     json.RawMessage
+						Params []json.RawMessage
+					}
+					if e = json.Unmarshal(body, &call); e != nil {
+						t.Error(e)
+						return
+					}
+					var target common.Address
+					if call.Method == "eth_getBalance" && json.Unmarshal(call.Params[0], &target) == nil && target == sender {
+						out.Header().Set("Content-Type", "application/json")
+						_, _ = fmt.Fprintf(out, `{"jsonrpc":"2.0","id":%s,"result":%q}`, call.ID, hexutil.EncodeBig(funds))
+						return
+					}
+					if call.Method == "metis_estimateTransactionFees" {
+						var raw hexutil.Bytes
+						var tx types.Transaction
+						if json.Unmarshal(call.Params[1], &raw) != nil || tx.UnmarshalBinary(raw) != nil {
+							t.Error("invalid estimate request")
+							return
+						}
+						// The prospective NORMAL charges DA before Geth limits gas.
+						if tx.Cost().Cmp(funds) >= 0 {
+							t.Error("unaffordable replacement reached the estimator")
+							out.Header().Set("Content-Type", "application/json")
+							_, _ = fmt.Fprintf(out, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"gas required exceeds allowance"}}`, call.ID)
+							return
+						}
+					}
+				}
+				if denyOpening && bytes.Contains(body, []byte(hexutil.Encode(authenticatedRootsSelector[:]))) {
 					stdhttp.Error(out, "root opening unavailable", stdhttp.StatusServiceUnavailable)
 					return
 				}
@@ -527,7 +559,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 				}
 				defer monitor.Close()
 				for _, replay := range []bool{false, true} {
-					empty, url := freshPool(t, replay)
+					empty, url := freshPool(t, replay, nil)
 					sc.RPC = url
 					w := worker{cfg: sc, permit: file, monitor: monitor, out: io.Discard, diagnostics: io.Discard}
 					if e := w.open(ctx); e != nil {
@@ -559,7 +591,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 		if err = client.Client().CallContext(ctx, &estimate, "metis_estimateTransactionFees", sender, hexutil.Bytes(wire)); err != nil {
 			t.Fatal(err)
 		}
-		newPool := func(t *testing.T) (*txpool.Pool, string) { return freshPool(t, false) }
+		newPool := func(t *testing.T) (*txpool.Pool, string) { return freshPool(t, false, nil) }
 		for _, lost := range []bool{false, true} {
 			name := "manual cancellation replay"
 			if lost {
@@ -650,7 +682,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 				}
 			})
 		}
-		for _, capKind := range []string{"price", "total"} {
+		for _, capKind := range []string{"price", "total", "balance", "balance after DA"} {
 			t.Run("capped automatic replacement "+capKind, func(t *testing.T) {
 				sc := cfg
 				sc.Indexed, sc.JournalRoot = nil, t.TempDir()
@@ -669,14 +701,25 @@ func TestSignedBridgeArchive(t *testing.T) {
 						idx.Queue = t.TempDir()
 						sc.Indexed = &idx
 					}
-					if cycle > 0 && capKind == "total" {
+					var funds *big.Int
+					if cycle > 0 && capKind != "price" {
 						permit.FeeCapWei = new(big.Int).Lsh(p.FeeCapWei, 1)
 						permit.TipCapWei = new(big.Int).Lsh(p.TipCapWei, 1)
-						permit.MaxNetworkFeeWei = estimate.Required.ToInt()
+						switch capKind {
+						case "balance":
+							funds = estimate.Required.ToInt()
+						case "balance after DA":
+							// Exactly cover the doubled execution cap, with nothing left for DA.
+							funds = new(big.Int).Lsh(archived.Cost(), 1)
+							bump := uint64(100)
+							sc.Recovery.PriceBumpPercent = &bump
+						default:
+							permit.MaxNetworkFeeWei = estimate.Required.ToInt()
+						}
 					}
 					permit.AllowAutoReplace, permit.AllowRebroadcast = true, true
 					file := write("permit.json", permit)
-					pool, url := freshPool(t, permit.Indexed && capKind == "price")
+					pool, url := freshPool(t, permit.Indexed && capKind == "price", funds)
 					sc.RPC = url
 					var diag bytes.Buffer
 					w := worker{cfg: sc, permit: file, monitor: monitor, out: io.Discard, diagnostics: &diag}

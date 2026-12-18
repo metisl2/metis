@@ -301,38 +301,28 @@ func (p frozenPosition) publicationAtHead(ctx context.Context, client *ethclient
 	return head.Number, values[0].(*big.Int).Bit(int(p.index)) == 1, nil
 }
 
-func archivePublication(ctx context.Context, archives dastore.Archives, tx *types.Transaction, prepared string, id common.Hash, index uint32, hashes []common.Hash) error {
-	m, sidecar, err := frozenPublication(tx, id, index, hashes)
+func (a *account) archivePublication(ctx context.Context, archives dastore.Archives, tx *types.Transaction) error {
+	o := a.task
+	m, sidecar, err := frozenPublication(tx, o.BatchID, o.Index, o.BatchHashes)
 	if err != nil {
 		return err
 	}
-	blobs := make([]kzg4844.Blob, len(hashes))
-	base := strings.TrimRight(prepared, "/") + "/batches/" + id.Hex()
-	for i, hash := range hashes {
-		var sourceErr error
-		switch {
-		case i == int(index):
-			blobs[i], sourceErr = dastore.DecodeBlob(sidecar.Blobs[0][:], hash)
-			if sourceErr != nil {
-				return fmt.Errorf("signed Batch %s Blob %d: %w", id, i, sourceErr)
-			}
-		case prepared != "":
-			var data []byte
-			data, sourceErr = preparedapi.ReadObject(ctx, fmt.Sprintf("%s/blobs/%d", base, i), len(blobs[i]))
-			if sourceErr == nil {
-				blobs[i], sourceErr = dastore.DecodeBlob(data, hash)
-			}
-		default:
-			sourceErr = preparedapi.ErrNotAvailable
-		}
-		if sourceErr != nil {
-			blobs[i], err = archives.ReadBlob(ctx, m, id, i, hash)
-			if err != nil {
-				return errors.Join(sourceErr, err)
-			}
-		}
+	signed := sidecar.Blobs[0][:]
+	if _, err = dastore.DecodeBlob(signed, o.BatchHashes[o.Index]); err != nil {
+		return fmt.Errorf("signed Batch %s Blob %d: %w", o.BatchID, o.Index, err)
 	}
-	return archives.Archive(ctx, m, id, blobs)
+	base := strings.TrimRight(a.Prepared, "/") + "/batches/" + o.BatchID.Hex()
+	return archives.Archive(ctx, m, o.BatchID, o.BatchHashes, func(i int) ([]byte, error) {
+		if i == int(o.Index) {
+			return signed, nil
+		}
+		if a.Prepared == "" {
+			return nil, preparedapi.ErrNotAvailable
+		}
+		read, cancel := context.WithTimeout(ctx, a.manager.Policy.RPCTimeout)
+		defer cancel()
+		return preparedapi.ReadObject(read, fmt.Sprintf("%s/blobs/%d", base, i), len(signed))
+	})
 }
 
 const publishDAMethod = "publishDA"

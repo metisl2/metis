@@ -35,3 +35,24 @@ tests:
       - eval_time: 90s
         alertname: WorkerBalanceLow
         exp_alerts: []
+  - interval: 30s
+    input_series:
+      - series: 'metis_worker_balance_last_success_timestamp_seconds{service="publisher"}'
+        values: '0 0 0 0 120'
+      - series: 'metis_worker_balance_interval_seconds{service="publisher"}'
+        values: '30 30 30 30 30'
+      - series: 'metis_worker_last_reconcile_success_timestamp_seconds{service="publisher"}'
+        values: '0 30 60 90 120'
+      - series: 'metis_worker_poll_seconds{service="publisher"}'
+        values: '12 12 12 12 12'
+    alert_rule_test:
+      - eval_time: 90s
+        alertname: WorkerObservationLost
+        exp_alerts: []
+      - eval_time: 95s
+        alertname: WorkerObservationLost
+        exp_alerts:
+          - exp_labels: {service: publisher, severity: critical}
+      - eval_time: 120s
+        alertname: WorkerObservationLost
+        exp_alerts: []

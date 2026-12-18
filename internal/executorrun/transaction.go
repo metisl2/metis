@@ -295,27 +295,32 @@ func (w *worker) messageReady(ctx context.Context, view txmanager.View, msg sche
 	return nil
 }
 
+func checkFunds(required, balance, limit *big.Int) error {
+	if required.Cmp(limit) > 0 {
+		return fmt.Errorf("%w: %w", errWaiting, txmanager.ErrBudget)
+	}
+	if balance.Cmp(required) < 0 {
+		return fmt.Errorf("%w: %w", errWaiting, txmanager.ErrBalance)
+	}
+	return nil
+}
+
+// NORMAL deducts DA before estimating gas. Check the installed parent's
+// next price so that a shortfall cannot masquerade as a failed call.
+func (w *worker) nextDAFee(ctx context.Context, head protocol.Head, units uint64) (*big.Int, error) {
+	var config protocol.DAFeeConfig
+	if err := w.client.Client().CallContext(ctx, &config, "metis_getDAFeeConfig", hexutil.Uint64(head.H)); err != nil {
+		return nil, err
+	}
+	if config.Source.Head != head || config.ProtocolProfile != w.cfg.ProtocolProfile {
+		return nil, errors.New("DA quote used a different parent or profile")
+	}
+	return execution.DAFee(units, config.PriceWei), nil
+}
+
 func (w *worker) checkBudget(ctx context.Context, head protocol.Head, p scheduler.Permission, tx *types.Transaction) (*txmanager.SpendingApproval, error) {
 	if tx.Size()+signatureEncodingGrowth > poolTransactionLimit {
 		return nil, fmt.Errorf("%w: transaction exceeds public pool byte limit", errWaiting)
-	}
-	raw, err := tx.MarshalBinary()
-	if err != nil {
-		return nil, err
-	}
-	var estimate metisrpc.FeeEstimate
-	err = w.client.Client().CallContext(ctx, &estimate, "metis_estimateTransactionFees", w.cfg.Domain.Sender, hexutil.Bytes(raw))
-	if err != nil {
-		if retryableIO(err) {
-			return nil, err
-		}
-		return nil, fmt.Errorf("%w: prospective NORMAL simulation: %w", errWaiting, err)
-	}
-	if estimate.DAFee == nil || estimate.Total == nil || estimate.Required == nil || estimate.Parent != head.BlockID || estimate.Profile != w.cfg.ProtocolProfile {
-		return nil, errors.New("fee simulation used a different parent or profile")
-	}
-	if uint64(estimate.Gas) > tx.Gas() {
-		return nil, fmt.Errorf("%w: required gas exceeds transaction limit", errWaiting)
 	}
 	balance, err := w.client.BalanceAtHash(ctx, w.cfg.Domain.Sender, head.ExecutionHash)
 	if err != nil {
@@ -335,19 +340,50 @@ func (w *worker) checkBudget(ctx context.Context, head protocol.Head, p schedule
 	if err != nil {
 		return nil, err
 	}
+	cost := tx.Cost()
+	minimum := new(big.Int).Add(cost, margin)
+	if err := checkFunds(minimum, balance, p.MaxNetworkFeeWei); err != nil {
+		return nil, err
+	}
+	if w.recovery == txmanager.Replace && p.AllowRebroadcast {
+		fee, err := w.nextDAFee(ctx, head, units)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkFunds(new(big.Int).Add(minimum, fee), balance, p.MaxNetworkFeeWei); err != nil {
+			return nil, err
+		}
+	}
+	raw, err := tx.MarshalBinary()
+	if err != nil {
+		return nil, err
+	}
+	var estimate metisrpc.FeeEstimate
+	err = w.client.Client().CallContext(ctx, &estimate, "metis_estimateTransactionFees", w.cfg.Domain.Sender, hexutil.Bytes(raw))
+	if err != nil {
+		if retryableIO(err) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: prospective NORMAL simulation: %w", errWaiting, err)
+	}
+	if estimate.DAFee == nil || estimate.Total == nil || estimate.Required == nil || estimate.Parent != head.BlockID || estimate.Profile != w.cfg.ProtocolProfile {
+		return nil, errors.New("fee simulation used a different parent or profile")
+	}
+	if uint64(estimate.Gas) > tx.Gas() {
+		return nil, fmt.Errorf("%w: required gas exceeds transaction limit", errWaiting)
+	}
 	if uint64(estimate.DAGasUsed) != units {
 		return nil, errors.New("fee quote differs from transaction DA meter")
 	}
 	estimated := estimate.DAFee.ToInt()
-	required := new(big.Int).Add(estimate.Required.ToInt(), margin)
-	verifiedRequired := new(big.Int).Add(tx.Cost(), estimated)
+	verifiedRequired := new(big.Int).Add(cost, estimated)
 	if verifiedRequired.Cmp(estimate.Required.ToInt()) != 0 {
 		return nil, errors.New("simulated DA and signed-field costs do not match required balance")
 	}
-	if required.Cmp(p.MaxNetworkFeeWei) > 0 || balance.Cmp(required) < 0 {
-		return nil, fmt.Errorf("%w: %w", errWaiting, txmanager.ErrBudget)
+	if err := checkFunds(new(big.Int).Add(minimum, estimated), balance, p.MaxNetworkFeeWei); err != nil {
+		return nil, err
 	}
-	return &txmanager.SpendingApproval{Balance: balance, Daily: w.cfg.DailyBudgetWei, MinimumBalance: w.cfg.MinBalanceWei, Cumulative: p.CumulativeBudgetWei, DA: &txmanager.DAQuote{Parent: head.BlockID, Profile: estimate.Profile, HeightContext: estimate.HeightContext, EstimatedNetworkFeeWei: estimate.Total.ToInt(), Units: uint64(estimate.DAGasUsed), PriceWei: uint64(estimate.DAGasPrice), EstimateWei: estimated, ReserveWei: new(big.Int).Add(estimated, margin)}}, nil
+	return &txmanager.SpendingApproval{Expires: p.Expires, Balance: balance, Daily: w.cfg.DailyBudgetWei, MinimumBalance: w.cfg.MinBalanceWei, Cumulative: p.CumulativeBudgetWei, DA: &txmanager.DAQuote{Parent: head.BlockID, Profile: estimate.Profile, HeightContext: estimate.HeightContext, EstimatedNetworkFeeWei: estimate.Total.ToInt(), Units: uint64(estimate.DAGasUsed), PriceWei: uint64(estimate.DAGasPrice), EstimateWei: estimated, ReserveWei: new(big.Int).Add(estimated, margin)}}, nil
 }
 
 // The approved dispatcher stores retired[domain][asset][version] as an
@@ -435,7 +471,7 @@ func (w *worker) cycle(ctx context.Context) (result error) {
 	}
 	next, err := manager.Reconcile(ctx, view)
 	balance, balanceErr := w.client.BalanceAtHash(ctx, cfg.Domain.Sender, view.Block.Hash())
-	w.monitor.Observe(view, next, balance, err)
+	w.monitor.Observe(view, next, err, balance, balanceErr)
 	if err == nil && balanceErr != nil {
 		return balanceErr
 	}

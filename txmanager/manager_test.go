@@ -25,6 +25,7 @@ import (
 type lostResponse struct {
 	Chain
 	lose          bool
+	sendDeadline  time.Time
 	finalOverride *types.Header
 }
 
@@ -36,6 +37,7 @@ func (l *lostResponse) HeaderByNumber(ctx context.Context, n *big.Int) (*types.H
 }
 
 func (l *lostResponse) SendTransaction(ctx context.Context, tx *types.Transaction) error {
+	l.sendDeadline, _ = ctx.Deadline()
 	err := l.Chain.SendTransaction(ctx, tx)
 	if err == nil && l.lose {
 		l.lose = false
@@ -165,11 +167,14 @@ func TestJournalOnGeth(t *testing.T) {
 	chain := &lostResponse{Chain: client.(Chain), lose: true}
 	worker := &observedSigner{backend: signing.Transaction{Key: key}}
 	revoked := false
+	expires := time.Now().Add(time.Hour)
 	policy := func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) {
 		if revoked {
 			return nil, errors.New("revoked")
 		}
-		return testApproval(), nil
+		q := testApproval()
+		q.Expires = expires
+		return q, nil
 	}
 	active := policy
 	var backend Backend = worker
@@ -218,10 +223,30 @@ func TestJournalOnGeth(t *testing.T) {
 	if _, err = m.Record(0); !errors.Is(err, pebble.ErrNotFound) {
 		t.Fatal("never-issued request reserved nonce", err)
 	}
+	// A permit read before the last RPC can be expired by the time its
+	// successful simulation returns. Preserve the signature without exposure.
+	active = func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) {
+		q := testApproval()
+		if worker.calls > 0 {
+			q.Expires = time.Now().Add(-time.Second)
+		}
+		return q, nil
+	}
+	saved, err := m.Submit(ctx, view(), intent, first, false)
+	if err == nil || saved == (common.Hash{}) || !chain.lose {
+		t.Fatal("expired approval reached broadcast", err)
+	}
+	unexposed, err := m.Record(0)
+	if err != nil || unexposed.Versions[0].Attempts != 0 || unexposed.Versions[0].Hash != saved {
+		t.Fatal("expected unexposed signature", err)
+	}
 	active = policy
 	hash, err := m.Submit(ctx, view(), intent, first, false)
-	if err == nil || hash == (common.Hash{}) {
+	if err == nil || hash != saved || worker.calls != 1 {
 		t.Fatal("broadcast response loss", hash, err)
+	}
+	if !chain.sendDeadline.Equal(expires) {
+		t.Fatal("broadcast did not inherit permission expiry", chain.sendDeadline)
 	}
 	worker.onSign = nil
 	r, err := m.Record(0)
@@ -284,7 +309,17 @@ func TestJournalOnGeth(t *testing.T) {
 		t.Fatal("revoked in-flight replacement broadcast")
 	}
 	worker.onSign = nil
-	node.Commit()
+	// The original wins while the signed replacement is waiting on external
+	// work. Reconcile the receipt without exposing the replacement.
+	revoked = false
+	m.BeforeBroadcast = func(context.Context, *types.Transaction) (View, error) {
+		node.Commit()
+		return view(), nil
+	}
+	if _, err = m.Submit(ctx, view(), intent, bump, true); !errors.Is(err, ErrNewView) {
+		t.Fatal("consumed nonce reached broadcast", err)
+	}
+	m.BeforeBroadcast = nil
 	if next, err := m.Reconcile(ctx, view()); err != nil || next != 1 {
 		t.Fatal("nonce after inclusion", next, err)
 	}
@@ -295,7 +330,6 @@ func TestJournalOnGeth(t *testing.T) {
 	if err != nil || be != nil || len(r.Versions) != 2 || r.Versions[1].Attempts != 0 || r.Included.Hash != hash || r.Included.Authorization != intent.Authorization || r.Included.Status != 1 || balance.Cmp(want) != 0 {
 		t.Fatal("canonical receipt/gas accounting", err, be)
 	}
-	revoked = false
 	worker.onSign = func() { revoked = true }
 	second := tx(1, reverter)
 	if _, err = m.Submit(ctx, view(), intent, second, false); err == nil {
@@ -504,7 +538,7 @@ func (l *lostResponse) DACharge(context.Context, common.Hash, common.Hash, *big.
 }
 
 func testApproval() *SpendingApproval {
-	return &SpendingApproval{Balance: big.NewInt(params.Ether), Daily: big.NewInt(params.Ether), Cumulative: big.NewInt(params.Ether), MinimumBalance: new(big.Int), DA: &DAQuote{Parent: common.Hash{1}, Profile: common.Hash{1}, EstimateWei: new(big.Int), ReserveWei: new(big.Int), EstimatedNetworkFeeWei: new(big.Int)}}
+	return &SpendingApproval{Expires: time.Now().Add(time.Hour), Balance: big.NewInt(params.Ether), Daily: big.NewInt(params.Ether), Cumulative: big.NewInt(params.Ether), MinimumBalance: new(big.Int), DA: &DAQuote{Parent: common.Hash{1}, Profile: common.Hash{1}, EstimateWei: new(big.Int), ReserveWei: new(big.Int), EstimatedNetworkFeeWei: new(big.Int)}}
 }
 
 func (l *lostResponse) BlockByNumber(ctx context.Context, n *big.Int) (*types.Block, error) {

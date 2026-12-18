@@ -270,8 +270,8 @@ func (r Record) ReplayAfterFeeCap(now time.Time, p Policy, allowReplay bool, old
 	return r.Decide(now, p, allowReplay, false, overBase) == Replay
 }
 
-func (v Version) pending() bool {
-	return !v.LastSeen.IsZero() && v.UnseenSince.IsZero()
+func (v Version) suppressReplay(operationID string) bool {
+	return operationID == "" && v.Attempts > 0 && !v.LastSeen.IsZero() && v.UnseenSince.IsZero()
 }
 
 // CheckSignLimit permits reuse of saved bytes even after the last signing attempt.

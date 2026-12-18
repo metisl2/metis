@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"time"
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
@@ -14,6 +15,8 @@ import (
 )
 
 type SpendingApproval struct {
+	// Expires bounds this approval only. Signed versions remain liabilities.
+	Expires                                    time.Time
 	DA                                         *DAQuote
 	Balance, Daily, MinimumBalance, Cumulative *big.Int
 }

@@ -56,10 +56,12 @@ func (m *Manager) Preview(ctx context.Context, c Chain, authorize Authorize, v V
 			if err := last.CheckSignLimit(m.Policy); err != nil {
 				return nil, err
 			}
-			return reader.recheck(ctx, v, i, tx, last)
+			a, err := reader.recheck(ctx, v, i, tx, last)
+			return a.Reservation, err
 		}
 	}
-	return reader.authorizedReservation(ctx, v, i, tx, nil)
+	a, err := reader.authorizedReservation(ctx, v, i, tx, nil)
+	return a.Reservation, err
 }
 
 type PublicVersion struct {

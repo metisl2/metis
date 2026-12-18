@@ -108,17 +108,17 @@ func (w *Worker) Close() {
 	}
 }
 
-func (w *Worker) Observe(view txmanager.View, n uint64, balance *big.Int, err error) {
+func (w *Worker) Observe(view txmanager.View, n uint64, reconcileErr error, balance *big.Int, balanceErr error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	now := time.Now().UTC()
 	w.state.Height = view.Block.Number.Uint64()
 	w.day = view.Block.Time
-	if balance != nil {
+	if balanceErr == nil && balance != nil {
 		w.state.BalanceWei = balance.String()
 		w.state.LastBalance = now
 	}
-	if err == nil {
+	if reconcileErr == nil {
 		w.state.LastReconcile = now
 		w.state.NextNonce = n
 	}

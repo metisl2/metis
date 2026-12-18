@@ -13,6 +13,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/ethereum/go-ethereum/core/types"
+
 	"github.com/metisl2/metis/txmanager"
 )
 
@@ -91,5 +93,28 @@ func TestBalanceWatchWhileReconciliationStalls(t *testing.T) {
 			t.Fatal("balance did not recover")
 		}
 		w.Close()
+	})
+}
+
+func TestFailedBalanceReadPreservesLastSuccess(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := txmanager.Defaults(true)
+		w := new(Worker)
+		view := txmanager.View{Block: &types.Header{Number: big.NewInt(12)}}
+		failure := errors.New("RPC unavailable")
+		w.Observe(view, 1, failure, big.NewInt(42), nil)
+		last := time.Now().UTC()
+		for range 4 {
+			time.Sleep(p.BalanceInterval)
+			// ethclient returns a non-nil zero together with the RPC error.
+			w.Observe(view, 2, nil, new(big.Int), failure)
+		}
+		if w.state.BalanceWei != "42" || !w.state.LastBalance.Equal(last) || time.Since(w.state.LastBalance) <= 3*p.BalanceInterval || !w.state.LastReconcile.Equal(time.Now()) || w.state.NextNonce != 2 {
+			t.Fatal("balance outage masked or reconciliation stalled", w.state)
+		}
+		w.Observe(view, 3, failure, new(big.Int), nil)
+		if w.state.BalanceWei != "0" || !w.state.LastBalance.Equal(time.Now()) || w.state.NextNonce != 2 {
+			t.Fatal("successful zero balance lost", w.state)
+		}
 	})
 }

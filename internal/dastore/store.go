@@ -137,7 +137,9 @@ func (s Store) immutable(ctx context.Context, key string, data []byte) error {
 	return nil
 }
 
-func (a Archives) Archive(ctx context.Context, m da.BatchManifest, id common.Hash, blobs []kzg4844.Blob) error {
+// Archive verifies each required replica and fills gaps from a verified copy
+// or the supplied source. Publish manifests only after all Blobs are durable.
+func (a Archives) Archive(ctx context.Context, m da.BatchManifest, id common.Hash, hashes []common.Hash, load func(int) ([]byte, error)) error {
 	if len(a) == 0 {
 		return errors.New("at least one S3 DA archive is required")
 	}
@@ -145,15 +147,53 @@ func (a Archives) Archive(ctx context.Context, m da.BatchManifest, id common.Has
 	if err != nil {
 		return err
 	}
-	for _, store := range a {
-		for i := range blobs {
-			key := BlobKey(m.NetworkInstanceID, id, i)
-			if err := store.immutable(ctx, key, blobs[i][:]); err != nil {
-				return fmt.Errorf("archive %s, Batch %s Blob %d: %w", store.target.Bucket, id, i, err)
-			}
+	for i, hash := range hashes {
+		key := BlobKey(m.NetworkInstanceID, id, i)
+		if err := a.archiveBlob(ctx, key, hash, func() ([]byte, error) { return load(i) }); err != nil {
+			return fmt.Errorf("archive Batch %s Blob %d: %w", id, i, err)
 		}
+	}
+	for _, store := range a {
 		if err := store.immutable(ctx, ManifestKey(m.NetworkInstanceID, id), manifest); err != nil {
 			return fmt.Errorf("archive %s, Batch %s Manifest: %w", store.target.Bucket, id, err)
+		}
+	}
+	return nil
+}
+
+func (a Archives) archiveBlob(ctx context.Context, key string, hash common.Hash, load func() ([]byte, error)) error {
+	var source []byte
+	var missing Archives
+	var failures []error
+	for _, store := range a {
+		data, err := store.read(ctx, key, len(kzg4844.Blob{}))
+		if err != nil {
+			missing = append(missing, store)
+			failures = append(failures, fmt.Errorf("archive %s: %w", store.target.Bucket, err))
+			continue
+		}
+		if source == nil {
+			if _, err = DecodeBlob(data, hash); err != nil {
+				return fmt.Errorf("archive %s, immutable object %s: %w", store.target.Bucket, key, err)
+			}
+			source = data
+		} else if !bytes.Equal(source, data) {
+			return fmt.Errorf("archive %s, immutable object %s differs", store.target.Bucket, key)
+		}
+	}
+	if source == nil {
+		data, err := load()
+		if err != nil {
+			return errors.Join(append(failures, err)...)
+		}
+		if _, err = DecodeBlob(data, hash); err != nil {
+			return err
+		}
+		source = data
+	}
+	for _, store := range missing {
+		if err := store.immutable(ctx, key, source); err != nil {
+			return fmt.Errorf("archive %s: %w", store.target.Bucket, err)
 		}
 	}
 	return nil

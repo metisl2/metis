@@ -268,11 +268,11 @@ func runTakeoverCoordinator(t *testing.T, mode string) {
 			}
 			os.Exit(boundaryExit)
 		}
-		m.BeforeBroadcast = func(context.Context, View, Intent, *types.Transaction) error {
+		m.BeforeBroadcast = func(context.Context, *types.Transaction) (View, error) {
 			if mode == "exit-signed" {
 				os.Exit(boundaryExit)
 			}
-			return nil
+			return View{genesis}, nil
 		}
 		tx, intent := takeoverPayment(id)
 		_, err = m.Submit(ctx, View{genesis}, intent, tx, false)

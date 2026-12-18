@@ -121,12 +121,14 @@ type Record struct {
 }
 
 type Manager struct {
-	readOnly        bool
-	sending         bool
-	signSeconds     float64
-	signErrors      uint64
-	Policy          Policy
-	BeforeBroadcast func(context.Context, View, Intent, *types.Transaction) error
+	readOnly    bool
+	sending     bool
+	signSeconds float64
+	signErrors  uint64
+	Policy      Policy
+	// BeforeBroadcast completes external publication work and returns the
+	// authenticated view against which the saved version must be reconciled.
+	BeforeBroadcast func(context.Context, *types.Transaction) (View, error)
 	OperationID     string
 	mu              sync.Mutex
 	db              *pebble.DB
@@ -976,7 +978,7 @@ func (m *Manager) submit(ctx context.Context, view View, intent Intent, tx *type
 	if err = m.validateRequest(n, intent, tx); err != nil {
 		return common.Hash{}, err
 	}
-	risk, err := m.authorizedReservation(ctx, view, intent, tx, nil)
+	approval, err := m.authorizedReservation(ctx, view, intent, tx, nil)
 	if err != nil {
 		return common.Hash{}, err
 	}
@@ -984,14 +986,14 @@ func (m *Manager) submit(ctx context.Context, view View, intent Intent, tx *type
 	if err != nil {
 		return common.Hash{}, err
 	}
-	if err = m.stage(&rec, intent, tx, replace, risk); err != nil {
+	if err = m.stage(&rec, intent, tx, replace, approval.Reservation); err != nil {
 		return common.Hash{}, err
 	}
 	signer := types.LatestSignerForChainID(m.domain.ChainID)
 	version := &rec.Versions[len(rec.Versions)-1]
 	// The pool may have acquired the exact version since the worker
 	// decided to replay it. Honor the newer observation from reconcile.
-	if m.OperationID == "" && version.Attempts > 0 && version.pending() {
+	if version.suppressReplay(m.OperationID) {
 		return version.Hash, nil
 	}
 	if err = m.sign(ctx, view, n, &rec, version, intent, tx, signer); err != nil {
@@ -1045,13 +1047,33 @@ func (m *Manager) broadcast(ctx context.Context, view View, intent Intent, tx *t
 		return version.Hash, errors.New("wrong persisted sender")
 	}
 	if m.BeforeBroadcast != nil {
-		if err = m.BeforeBroadcast(ctx, view, intent, &signed); err != nil {
+		view, err = m.BeforeBroadcast(ctx, &signed)
+		if err != nil {
 			return version.Hash, err
 		}
+		next, err := m.reconcile(ctx, view)
+		if err != nil {
+			return version.Hash, err
+		}
+		if next != n {
+			return version.Hash, ErrNewView
+		}
+		// Reconciliation may have updated pool observations for any version.
+		rec, err = m.Record(n)
+		if err != nil {
+			return version.Hash, err
+		}
+		version = &rec.Versions[len(rec.Versions)-1]
+		if version.suppressReplay(m.OperationID) {
+			return version.Hash, nil
+		}
 	}
-	if _, err = m.recheck(ctx, view, intent, tx, version); err != nil {
+	approval, err := m.recheck(ctx, view, intent, tx, version)
+	if err != nil {
 		return version.Hash, err
 	}
+	ctx, cancel := context.WithDeadline(ctx, approval.expires)
+	defer cancel()
 	if err = m.canonical(ctx, view); err != nil {
 		return version.Hash, err
 	}
@@ -1065,6 +1087,9 @@ func (m *Manager) broadcast(ctx context.Context, view View, intent Intent, tx *t
 	err = m.save(n, rec, nil)
 	m.sending = false
 	if err != nil {
+		return version.Hash, err
+	}
+	if err := ctx.Err(); err != nil {
 		return version.Hash, err
 	}
 	result := classify(m.chain.SendTransaction(ctx, &signed))
@@ -1188,17 +1213,23 @@ func (m *Manager) sign(ctx context.Context, view View, n uint64, rec *Record, ve
 	if version.KeyID != m.backend.KeyID() {
 		return errors.New("pending sign request belongs to a different key")
 	}
-	if _, err := m.recheck(ctx, view, intent, tx, version); err != nil {
+	approval, err := m.recheck(ctx, view, intent, tx, version)
+	if err != nil {
 		return err
 	}
 	if err := version.CheckSignLimit(m.Policy); err != nil {
 		return err
 	}
+	ctx, cancel := context.WithDeadline(ctx, approval.expires)
+	defer cancel()
 	if err := m.canonical(ctx, view); err != nil {
 		return err
 	}
 	version.SigningAttempts++
 	if err := m.save(n, *rec, nil); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	started := time.Now()
@@ -1232,15 +1263,21 @@ func (m *Manager) sign(ctx context.Context, view View, n uint64, rec *Record, ve
 	return m.save(n, *rec, nil)
 }
 
+// Only the reservation is durable. Each action needs a fresh permission.
+type approvedSpend struct {
+	*Reservation
+	expires time.Time
+}
+
 // A new quote cannot silently increase the operational reserve on an already
 // frozen signature. A newly authorized replacement has its own reservation.
-func (m *Manager) recheck(ctx context.Context, view View, intent Intent, tx *types.Transaction, v *Version) (*Reservation, error) {
+func (m *Manager) recheck(ctx context.Context, view View, intent Intent, tx *types.Transaction, v *Version) (approvedSpend, error) {
 	current, err := m.authorizedReservation(ctx, view, intent, tx, v.Reservation.OperatingTotalWei)
 	if err != nil {
-		return nil, err
+		return approvedSpend{}, err
 	}
 	if v.Reservation.DAExposure != current.DAExposure || (current.DA != nil && v.Reservation.DA.ReserveWei.Cmp(current.DA.EstimateWei) < 0) {
-		return nil, errors.New("frozen fee reservation insufficient for active signing or broadcast")
+		return approvedSpend{}, errors.New("frozen fee reservation insufficient for active signing or broadcast")
 	}
 	return current, nil
 }
@@ -1259,35 +1296,38 @@ func (m *Manager) nextNonce() (uint64, error) {
 	return next, nil
 }
 
-func (m *Manager) authorizedReservation(ctx context.Context, view View, intent Intent, tx *types.Transaction, frozen *big.Int) (*Reservation, error) {
+func (m *Manager) authorizedReservation(ctx context.Context, view View, intent Intent, tx *types.Transaction, frozen *big.Int) (approvedSpend, error) {
 	if f, e := m.Frozen(); e != nil {
-		return nil, e
+		return approvedSpend{}, e
 	} else if f != nil {
-		return nil, ErrBusy
+		return approvedSpend{}, ErrBusy
 	}
 	if m.authorize == nil {
-		return nil, errors.New("observation only")
+		return approvedSpend{}, errors.New("observation only")
 	}
 	if err := m.checkSpending(intent.Authorization); err != nil {
-		return nil, err
+		return approvedSpend{}, err
 	}
 	q, err := m.authorize(ctx, view, intent, tx)
 	if err != nil {
-		return nil, err
+		return approvedSpend{}, err
 	}
 	if q == nil || (tx.Type() == types.DynamicFeeTxType) != (q.DA != nil) {
-		return nil, errors.New("missing approval or wrong fee evidence")
+		return approvedSpend{}, errors.New("missing approval or wrong fee evidence")
 	}
 	risk, err := reservation(tx, q.DA)
 	if err != nil {
-		return nil, err
+		return approvedSpend{}, err
 	}
 	total := risk.OperatingTotalWei
 	if frozen != nil && frozen.Cmp(total) > 0 {
 		total = frozen
 	}
 	if err = m.authorizeSpend(ctx, view, intent.Authorization, tx.Nonce(), total, q); err != nil {
-		return nil, err
+		return approvedSpend{}, err
 	}
-	return risk, nil
+	if !time.Now().Before(q.Expires) {
+		return approvedSpend{}, errors.New("spending permission expired")
+	}
+	return approvedSpend{risk, q.Expires}, nil
 }

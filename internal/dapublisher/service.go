@@ -297,7 +297,7 @@ func (a *account) round(ctx context.Context, t *Task, after *string, monitor *te
 	view := txmanager.View{Block: a.view.Head}
 	n, walletErr := a.manager.Reconcile(ctx, view)
 	balance, e := a.client.BalanceAtHash(ctx, a.Domain.Sender, view.Block.Hash())
-	monitor.Observe(view, n, balance, walletErr)
+	monitor.Observe(view, n, walletErr, balance, e)
 
 	if t != nil {
 		return a.process(ctx, *t, n, errors.Join(walletErr, e), txmanager.Operation{})

@@ -121,29 +121,29 @@ func (a *account) open(ctx context.Context, init bool) error {
 	}
 	a.manager = m
 	m.Policy = policy
-	m.BeforeBroadcast = func(ctx context.Context, _ txmanager.View, _ txmanager.Intent, tx *types.Transaction) error {
-		archives, err := dastore.Open(ctx, a.ArchiveConfig)
-		if err != nil {
-			return errors.Join(txmanager.ErrArchive, err)
-		}
-		if len(archives) == 0 {
-			return txmanager.ErrArchive
-		}
-		if err = archivePublication(ctx, archives, tx, a.Prepared, a.task.BatchID, a.task.Index, a.task.BatchHashes); err != nil {
-			return errors.Join(txmanager.ErrArchive, err)
-		}
-		if a.readView != nil {
-			latest, e := a.readView(ctx)
-			if e != nil {
-				return e
-			}
-			if latest.Head.Hash() != a.view.Head.Hash() || latest.SettlementTarget != a.view.SettlementTarget {
-				return errViewChanged
-			}
-		}
-		return nil
-	}
+	m.BeforeBroadcast = a.archiveAndResample
 	return nil
+}
+
+func (a *account) archiveAndResample(ctx context.Context, tx *types.Transaction) (txmanager.View, error) {
+	archives, err := dastore.Open(ctx, a.ArchiveConfig)
+	if err == nil {
+		err = a.archivePublication(ctx, archives, tx)
+	}
+	if err != nil {
+		return txmanager.View{}, errors.Join(txmanager.ErrArchive, err)
+	}
+
+	// The remaining observation work in this round still uses its original
+	// nonce and head. Authenticate a separate view for this send.
+	latest := *a
+	if err = latest.sample(ctx); err != nil {
+		return txmanager.View{}, err
+	}
+	if latest.view.SettlementTarget != a.task.Target || latest.view.Network != a.task.Network {
+		return txmanager.View{}, errViewChanged
+	}
+	return txmanager.View{Block: latest.view.Head}, nil
 }
 
 func (a *account) close() {
@@ -203,43 +203,68 @@ func (a *account) authorize(ctx context.Context, v txmanager.View, i txmanager.I
 	if head.Hash() != v.Block.Hash() {
 		return nil, errViewChanged
 	}
-	position := frozenPosition{p.Target.Address, o.BatchID, o.Index, o.BlobHashes}
-	receipt, _, err := position.findRegistration(ctx, a.client, head)
-	if err != nil {
+	if err := a.checkCoverage(ctx, head, p, tx.Nonce()); err != nil {
 		return nil, err
 	}
-	if a.action == txmanager.ActionResumeSigning && receipt == nil {
-		return nil, errors.New("signing recovery requires verified external coverage")
-	}
-	if receipt != nil {
-		if !a.manual || !p.AllowDuplicateSpend || o.Nonce == nil || *o.Nonce != tx.Nonce() {
-			return nil, errors.New("position already covered")
+	if !a.manual && a.action == txmanager.Replay && head.Hash() != a.view.Head.Hash() {
+		blob, err := a.client.BlobBaseFee(ctx)
+		if err != nil {
+			return nil, err
 		}
-		r, e := a.manager.Record(tx.Nonce())
-		if e != nil {
-			return nil, e
-		}
-		if a.action == txmanager.ActionResumeSigning {
-			last := r.Versions[len(r.Versions)-1]
-			if err := last.CheckSignLimit(a.manager.Policy); err != nil {
-				return nil, err
-			}
-		} else if !r.HasBroadcastAttempt() {
-			return nil, errors.New("unexposed version cannot duplicate coverage")
+		if head.BaseFee.Cmp(tx.GasFeeCap()) > 0 || blob.Cmp(tx.BlobGasFeeCap()) > 0 {
+			return nil, txmanager.ErrFeeCap
 		}
 	}
 	balance, err := a.client.BalanceAtHash(ctx, a.Domain.Sender, head.Hash())
 	if err != nil {
 		return nil, err
 	}
+	cost := tx.Cost()
+	if cost.Cmp(p.MaxNetworkFeeWei) > 0 {
+		return nil, txmanager.ErrBudget
+	}
+	if balance.Cmp(cost) < 0 {
+		return nil, txmanager.ErrBalance
+	}
 	_, err = a.client.EstimateGasAtBlockHash(ctx, ethereum.CallMsg{From: a.Domain.Sender, To: tx.To(), Data: tx.Data(), Gas: tx.Gas(), GasTipCap: tx.GasTipCap(), GasFeeCap: tx.GasFeeCap(), BlobGasFeeCap: tx.BlobGasFeeCap(), BlobHashes: tx.BlobHashes()}, head.Hash())
 	if err != nil {
 		return nil, err
 	}
-	if tx.Cost().Cmp(p.MaxNetworkFeeWei) > 0 {
-		return nil, txmanager.ErrBudget
+	return &txmanager.SpendingApproval{Expires: p.Expires, Balance: balance, MinimumBalance: a.MinBalanceWei, Daily: a.DailyBudgetWei, Cumulative: p.CumulativeBudgetWei}, nil
+}
+
+func (a *account) checkCoverage(ctx context.Context, head *types.Header, p Permission, nonce uint64) error {
+	o := a.task
+	position := frozenPosition{p.Target.Address, o.BatchID, o.Index, o.BlobHashes}
+	receipt, _, err := position.findRegistration(ctx, a.client, head)
+	if err != nil {
+		return err
 	}
-	return &txmanager.SpendingApproval{Balance: balance, MinimumBalance: a.MinBalanceWei, Daily: a.DailyBudgetWei, Cumulative: p.CumulativeBudgetWei}, nil
+	if receipt == nil {
+		if a.action == txmanager.ActionResumeSigning {
+			return errors.New("signing recovery requires verified external coverage")
+		}
+		return nil
+	}
+	if !a.manual {
+		// A peer can win while we archive. Let the next observation report
+		// the verified carrier while retaining the local nonce liability.
+		return errViewChanged
+	}
+	if !p.AllowDuplicateSpend || o.Nonce == nil || *o.Nonce != nonce {
+		return errors.New("position already covered")
+	}
+	r, err := a.manager.Record(nonce)
+	if err != nil {
+		return err
+	}
+	if a.action == txmanager.ActionResumeSigning {
+		return r.Versions[len(r.Versions)-1].CheckSignLimit(a.manager.Policy)
+	}
+	if !r.HasBroadcastAttempt() {
+		return errors.New("unexposed version cannot duplicate coverage")
+	}
+	return nil
 }
 
 func (a *account) observe(ctx context.Context, o *publicationObservation) error {
@@ -247,12 +272,13 @@ func (a *account) observe(ctx context.Context, o *publicationObservation) error 
 		if a.Prepared == "" {
 			return errors.New("new publication requires a Prepared URL")
 		}
+		read := ctx
 		if a.manager != nil {
 			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(ctx, a.manager.Policy.RPCTimeout)
+			read, cancel = context.WithTimeout(ctx, a.manager.Policy.RPCTimeout)
 			defer cancel()
 		}
-		prepared, err := readPreparedManifest(ctx, strings.TrimRight(a.Prepared, "/")+"/batches/"+o.BatchID.Hex(), o.BatchID, o.Index, o.Network)
+		prepared, err := readPreparedManifest(read, strings.TrimRight(a.Prepared, "/")+"/batches/"+o.BatchID.Hex(), o.BatchID, o.Index, o.Network)
 		if err != nil {
 			return err
 		}

@@ -14,7 +14,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws/arn"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -22,6 +24,8 @@ import (
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/ethclient/simulated"
+	"github.com/ethereum/go-ethereum/params"
 
 	"github.com/metisl2/metis/internal/signing"
 	"github.com/metisl2/metis/internal/testrustack"
@@ -201,5 +205,70 @@ func TestWorkingKMSFailures(t *testing.T) {
 				t.Fatalf("expected exactly one refused signing attempt, calls=%d err=%v", calls, err)
 			}
 		})
+	}
+}
+
+func TestWorkingKMSPermissionExpiresDuringOpen(t *testing.T) {
+	endpoint := testrustack.Configure(t)
+	arn, sender := testrustack.CreateEthereumKey(t, testrustack.KMS(t, testrustack.Region))
+	key := signing.WorkingKey{KMSKeyARN: arn, Sender: sender}
+	var reads, signs atomic.Int32
+	proxy := testrustack.Observe(t, endpoint, func(r *http.Request) {
+		if r.Header.Get("X-Amz-Target") == "TrentService.Sign" {
+			signs.Add(1)
+		}
+	})
+	proxy.ModifyResponse = func(r *http.Response) error {
+		if r.Request.Header.Get("X-Amz-Target") == "TrentService.GetPublicKey" && reads.Add(1) == 1 {
+			// Hold the first successful key lookup past the permit deadline.
+			select {
+			case <-r.Request.Context().Done():
+			case <-time.After(2 * time.Second):
+			}
+		}
+		return nil
+	}
+	server := httptest.NewServer(proxy)
+	defer server.Close()
+	t.Setenv("AWS_ENDPOINT_URL_KMS", server.URL)
+	ctx := t.Context()
+	node := simulated.NewBackend(types.GenesisAlloc{sender: {Balance: big.NewInt(params.Ether)}})
+	defer func() { _ = node.Close() }()
+	client := node.Client()
+	head, err := client.HeaderByNumber(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := client.ChainID(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view := txmanager.View{Block: head}
+	domain := txmanager.Domain{Genesis: head.Hash(), ChainID: id, Sender: sender}
+	dir := t.TempDir()
+	chain := testChain{client.(txmanager.Chain)}
+	if err = txmanager.Initialize(ctx, dir, domain, chain, view); err != nil {
+		t.Fatal(err)
+	}
+	expires := time.Now().Add(time.Second)
+	m, err := txmanager.Open(dir, domain, chain, key, func(context.Context, txmanager.View, txmanager.Intent, *types.Transaction) (*txmanager.SpendingApproval, error) {
+		return transferApproval(head.Hash(), expires), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = m.Close() }()
+	tx := types.NewTx(&types.DynamicFeeTx{ChainID: id, To: &sender, Gas: params.TxGas, GasTipCap: big.NewInt(params.GWei), GasFeeCap: big.NewInt(2 * params.GWei)})
+	intent := txmanager.Intent{Purpose: "test-transfer", Profile: common.Hash{1}, Authorization: common.Hash{2}, Messages: []common.Hash{{3}}}
+	if _, err = m.Submit(ctx, view, intent, tx, false); !errors.Is(err, context.DeadlineExceeded) || reads.Load() != 1 || signs.Load() != 0 {
+		t.Fatal("expired permission during KMS initialization", reads.Load(), signs.Load(), err)
+	}
+	r, err := m.Record(0)
+	if err != nil || len(r.Versions) != 1 || r.Versions[0].Attempts != 0 || r.PendingExposure().UnknownSignatures != 1 {
+		t.Fatal("lost signing liability or exposed transaction", err)
+	}
+	expires = time.Now().Add(time.Hour)
+	if _, err = m.Submit(ctx, view, intent, tx, false); err != nil || signs.Load() != 1 {
+		t.Fatal("authorized retry", err, signs.Load())
 	}
 }
