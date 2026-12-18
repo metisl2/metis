@@ -239,11 +239,27 @@ func (a *account) findRegistration(ctx context.Context, o *publicationObservatio
 		return nil, err
 	}
 	event := contract.Events["DAPublished"]
+	startVersion := s.NextVersion
 	receipt, lookupErr := a.knownRegistration(ctx, o, p, event, head.Number, s)
 	if receipt != nil || ctx.Err() != nil {
 		return receipt, errors.Join(lookupErr, ctx.Err())
 	}
-	receipt, err = a.searchRegistration(ctx, o, p, event, s)
+	checkedReceipts := startVersion != s.NextVersion
+	if retry := s.Retry; retry != nil {
+		// Do not spend the candidate's fresh window fetching the same
+		// log page again. NextLog already points past this candidate.
+		receipt, err = p.carrierReceipt(ctx, a.client, event, retry.TxHash, retry.BlockHash, s.Next)
+		if receipt != nil {
+			return receipt, nil
+		}
+		s.Retry = nil
+		checkedReceipts = true
+		lookupErr = errors.Join(lookupErr, err)
+		if ctx.Err() != nil {
+			return nil, errors.Join(lookupErr, ctx.Err())
+		}
+	}
+	receipt, err = a.searchRegistration(ctx, o, p, event, s, checkedReceipts)
 	if err != nil {
 		return nil, errors.Join(lookupErr, err)
 	}
@@ -310,7 +326,7 @@ func (a *account) resumeSearch(ctx context.Context, o *publicationObservation, h
 
 // Search newest first. Geth can enforce a smaller rpc.rangelimit than
 // the normal log window. Retry the same upper bound with a shorter page.
-func (a *account) searchRegistration(ctx context.Context, o *publicationObservation, p frozenPosition, event abi.Event, s *carrierSearch) (*types.Receipt, error) {
+func (a *account) searchRegistration(ctx context.Context, o *publicationObservation, p frozenPosition, event abi.Event, s *carrierSearch, checkedReceipts bool) (*types.Receipt, error) {
 	start := a.view.FromBlock
 	query := ethereum.FilterQuery{Addresses: []common.Address{p.registry}, Topics: [][]common.Hash{{event.ID}, {p.batch}}}
 	var lookupErr error
@@ -322,11 +338,14 @@ func (a *account) searchRegistration(ctx context.Context, o *publicationObservat
 		if err != nil {
 			if first < last && strings.Contains(strings.ToLower(err.Error()), "block range") {
 				s.Window = (last - first + 1) / 2
-				s.NextLog, s.FullBudget = 0, false
+				s.NextLog = 0
 				continue
 			}
-			// A logs outage must not mask a newly available local receipt.
-			s.NextVersion = 0
+			// Give a page cut short by receipt checks a full round. If
+			// that also fails, revisit local evidence during the outage.
+			if !checkedReceipts || !errors.Is(err, context.DeadlineExceeded) {
+				s.NextVersion = 0
+			}
 			return nil, errors.Join(lookupErr, err)
 		}
 		receipt, err := p.searchPage(ctx, a.client, event, s, logs)
@@ -336,7 +355,7 @@ func (a *account) searchRegistration(ctx context.Context, o *publicationObservat
 		if err != nil {
 			lookupErr = errors.Join(lookupErr, err)
 		}
-		if ctx.Err() != nil || s.FullBudget {
+		if ctx.Err() != nil || s.Retry != nil {
 			return nil, errors.Join(lookupErr, ctx.Err())
 		}
 		if first == start {
@@ -350,13 +369,10 @@ func (a *account) searchRegistration(ctx context.Context, o *publicationObservat
 	return nil, errors.Join(lookupErr, errors.New("registered publication has no canonical carrier receipt"))
 }
 
-// Try overlapping carriers quickly first. If none succeeds, revisit the
-// first shortened timeout with the entire next round. In that slower pass,
-// only advance past a timed-out candidate if it was first in its round.
+// Leave time for overlapping carriers. Save the first timeout for a
+// full-window retry while continuing to look for a faster proof.
 func (p frozenPosition) searchPage(ctx context.Context, client *ethclient.Client, event abi.Event, s *carrierSearch, logs []types.Log) (*types.Receipt, error) {
 	var lookupErr error
-	retry := -1
-	first := true
 	for i, entry := range logs {
 		if ctx.Err() != nil {
 			break
@@ -371,7 +387,7 @@ func (p frozenPosition) searchPage(ctx context.Context, client *ethclient.Client
 		}
 		lookup := ctx
 		var cancel context.CancelFunc
-		if deadline, ok := ctx.Deadline(); ok && !s.FullBudget {
+		if deadline, ok := ctx.Deadline(); ok && i+1 < len(logs) {
 			lookup, cancel = context.WithTimeout(ctx, time.Until(deadline)/2)
 		}
 		receipt, err := p.carrierReceipt(lookup, client, event, entry.TxHash, entry.BlockHash, s.Next)
@@ -382,16 +398,12 @@ func (p frozenPosition) searchPage(ctx context.Context, client *ethclient.Client
 			return receipt, nil
 		}
 		lookupErr = errors.Join(lookupErr, err)
-		if errors.Is(err, context.DeadlineExceeded) && retry < 0 && (!s.FullBudget || !first) {
-			retry = i
+		if s.Retry == nil {
+			s.NextLog = i + 1
+			if errors.Is(err, context.DeadlineExceeded) {
+				s.Retry = &carrierCandidate{TxHash: entry.TxHash, BlockHash: entry.BlockHash}
+			}
 		}
-		first = false
-		s.NextLog = i + 1
-	}
-	if retry >= 0 {
-		s.NextLog, s.FullBudget = retry, true
-	} else if ctx.Err() == nil {
-		s.FullBudget = false
 	}
 	return nil, lookupErr
 }

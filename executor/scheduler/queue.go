@@ -415,20 +415,30 @@ func (q *Queue) update(domain common.Hash, old Due, at *time.Time, txNonce *uint
 	return b.Commit(pebble.Sync)
 }
 
+func spendingDomain(domain common.Hash) []byte {
+	return append([]byte(spendingPrefix), domain[:]...)
+}
+
 func spendingKey(domain common.Hash, nonce uint64) []byte {
-	return binary.BigEndian.AppendUint64(append([]byte(spendingPrefix), domain[:]...), nonce)
+	return binary.BigEndian.AppendUint64(spendingDomain(domain), nonce)
 }
 
 // UnreservedBlock reports an outstanding spending wait without scanning
 // future due rows. Each source position can be rescheduled independently.
-func (q *Queue) UnreservedBlock() (string, error) {
-	iter, err := q.db.NewIter(&pebble.IterOptions{LowerBound: []byte(spendingPrefix)})
+func (q *Queue) UnreservedBlock(domains []common.Hash) (string, error) {
+	iter, err := q.db.NewIter(nil)
 	if err != nil {
 		return "", err
 	}
 	defer func() { _ = iter.Close() }()
-	if iter.First() && bytes.HasPrefix(iter.Key(), []byte(spendingPrefix)) {
-		return string(iter.Value()), iter.Error()
+	for _, domain := range domains {
+		prefix := spendingDomain(domain)
+		if iter.SeekGE(prefix) && bytes.HasPrefix(iter.Key(), prefix) {
+			return string(iter.Value()), iter.Error()
+		}
+		if err := iter.Error(); err != nil {
+			return "", err
+		}
 	}
 	return "", iter.Error()
 }
@@ -508,10 +518,10 @@ func (q *Queue) Settled(hash, message common.Hash) (Settlement, error) {
 type Reservation struct {
 	// The first row carries the spending refusal for the whole nonce.
 	BlockedReason string `json:",omitempty"`
-	// PendingOperation identifies the manual attempt that can clear this refusal.
-	PendingOperation string `json:",omitempty"`
-	Domain           common.Hash
-	Due              Due
+	// BlockedAfter counts journaled broadcast attempts at the refusal.
+	BlockedAfter int `json:",omitempty"`
+	Domain       common.Hash
+	Due          Due
 }
 
 func (q *Queue) heldBy(key []byte, nonce uint64) (bool, error) {
@@ -681,18 +691,13 @@ func (q *Queue) Reserve(items []Reservation, next time.Time, nonce uint64) error
 	return writeReservation(b, items, next, nonce, failures)
 }
 
-// SetPendingOperation records the manual operation allowed to clear a
-// refusal. Passing an empty ID acknowledges acceptance. Neither change
-// moves the due index or resets the I/O failure count.
-func (q *Queue) SetPendingOperation(nonce uint64, id string) error {
+// ClearSpendingBlock preserves the scheduling deadline and I/O backoff.
+func (q *Queue) ClearSpendingBlock(nonce uint64) error {
 	items, err := q.ReservedBatch(nonce)
 	if err != nil || len(items) == 0 {
 		return err
 	}
-	items[0].PendingOperation = id
-	if id == "" {
-		items[0].BlockedReason = ""
-	}
+	items[0].BlockedReason, items[0].BlockedAfter = "", 0
 	b := q.db.NewBatch()
 	defer func() { _ = b.Close() }()
 	if err := storeBatch(b, items); err != nil {

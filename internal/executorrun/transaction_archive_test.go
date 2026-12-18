@@ -474,10 +474,39 @@ func TestSignedBridgeArchive(t *testing.T) {
 				}
 				checkSpendingBlock(t, cfg, "authorization_budget")
 			}
+			// Resolve the active source waits but leave an inactive stream
+			// deferred in the same account queue.
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			q, err := scheduler.OpenQueue(cfg.Indexed.Queue, cfg.Domain)
+			check(err)
+			future := time.Now().Add(time.Hour)
+			domain, err := cfg.Source.Hash()
+			check(err)
+			queued, err := q.Ready(domain, future, cfg.Indexed.ScanLimit)
+			check(err)
+			for _, row := range queued {
+				check(q.Update(domain, row, &future, nil, nil))
+			}
+			check(q.DeferSpending([]scheduler.Reservation{{Domain: common.Hash{99}}}, future, "daily_budget"))
+			check(q.Close())
+			check(executionLoop(ctx, io.Discard, io.Discard, blockedCfg, blockedPermit, time.Second, time.Minute, true))
+			status, err := jsonfile.Read[struct {
+				LastError string
+				CanSend   bool
+			}](cfg.JournalRoot + ".status.json")
+			check(err)
+			if status.LastError != "" || !status.CanSend {
+				t.Fatal("inactive source still blocks worker", status)
+			}
 		})
 		cfg.Indexed.Queue = t.TempDir()
 	}
-	poolWithSendHook := func(t *testing.T, denyOpening bool, funds *big.Int, onSend func() bool) (*txpool.Pool, string) {
+	poolWithRPCHook := func(t *testing.T, denyOpening bool, funds *big.Int, fault func([]byte) (bool, bool)) (*txpool.Pool, string) {
 		t.Helper()
 		pool, err := txpool.New(node.InstalledView, new(uint64(0)))
 		if err != nil {
@@ -490,7 +519,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 		}
 		t.Cleanup(rpc.Stop)
 		var handler stdhttp.Handler = rpc
-		if denyOpening || funds != nil || onSend != nil {
+		if denyOpening || funds != nil || fault != nil {
 			handler = stdhttp.HandlerFunc(func(out stdhttp.ResponseWriter, req *stdhttp.Request) {
 				body, e := io.ReadAll(req.Body)
 				if e != nil {
@@ -534,10 +563,14 @@ func TestSignedBridgeArchive(t *testing.T) {
 					return
 				}
 				req.Body = io.NopCloser(bytes.NewReader(body))
-				if onSend != nil && bytes.Contains(body, []byte("eth_sendRawTransaction")) && onSend() {
-					rpc.ServeHTTP(httptest.NewRecorder(), req)
-					stdhttp.Error(out, "lost send response", stdhttp.StatusServiceUnavailable)
-					return
+				if fault != nil {
+					if fail, forward := fault(body); fail {
+						if forward {
+							rpc.ServeHTTP(httptest.NewRecorder(), req)
+						}
+						stdhttp.Error(out, "RPC unavailable", stdhttp.StatusServiceUnavailable)
+						return
+					}
 				}
 				rpc.ServeHTTP(out, req)
 			})
@@ -547,7 +580,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 		return pool, server.URL
 	}
 	freshPool := func(t *testing.T, denyOpening bool, funds *big.Int) (*txpool.Pool, string) {
-		return poolWithSendHook(t, denyOpening, funds, nil)
+		return poolWithRPCHook(t, denyOpening, funds, nil)
 	}
 	if cfg.Indexed != nil && (method.Sig == scheduler.ExecuteSignature || !mixed && len(batch.Ranges) == 2) {
 		// Use the single asset proof, or the last Generic range (nonce 3)
@@ -639,7 +672,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 	}
 	if cfg.Indexed != nil && len(raws) == 1 {
 		if envelope.MessageType == bridge.AssetTransferKind {
-			for _, mode := range []string{"replacement", "replay", "manual", "lost replacement", "budgets"} {
+			for _, mode := range []string{"replacement", "replay", "manual", "lost replacement", "second replacement fails", "submit outage", "budgets"} {
 				t.Run("capped single preserves queue progress/"+mode, func(t *testing.T) {
 					check := func(err error) {
 						t.Helper()
@@ -670,13 +703,24 @@ func TestSignedBridgeArchive(t *testing.T) {
 					check(q.RetryBatch(archived.Nonce(), now.Add(time.Second)))
 					check(q.Close())
 					var empty *txpool.Pool
+					var failReconcile atomic.Bool
+					var sends atomic.Int32
 					if mode != "replacement" {
 						if first.PooledTransaction(archived.Hash()) == nil {
 							t.Fatal("missing initial send")
 						}
 						w.client.Close()
 						check(w.manager.Close())
-						empty, url = poolWithSendHook(t, false, nil, func() bool {
+						empty, url = poolWithRPCHook(t, false, nil, func(body []byte) (bool, bool) {
+							if bytes.Contains(body, []byte("eth_chainId")) && failReconcile.Swap(false) {
+								return true, false
+							}
+							if !bytes.Contains(body, []byte("eth_sendRawTransaction")) {
+								return false, false
+							}
+							if mode == "second replacement fails" && sends.Add(1) == 2 {
+								return true, false
+							}
 							if mode == "manual" {
 								// Queue persistence and close must finish before sending.
 								q, err := scheduler.OpenQueue(idx.Queue, sc.Domain)
@@ -686,7 +730,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 									t.Error(err)
 								}
 							}
-							return mode == "lost replacement"
+							return mode == "lost replacement", true
 						})
 						w.cfg.RPC = url
 						permit.AllowRebroadcast, permit.AllowAutoReplace = true, false
@@ -733,18 +777,41 @@ func TestSignedBridgeArchive(t *testing.T) {
 						retry := now.Add(6 * time.Second)
 						expected := archived.Hash()
 						switch mode {
-						case "manual", "lost replacement":
+						case "submit outage":
+							failReconcile.Store(true)
+							check(w.scan(ctx, w.manager, view, archived.Nonce(), nil, nil, retry))
+							if failReconcile.Load() || empty.PooledTransaction(expected) != nil {
+								t.Fatal("missing submit outage")
+							}
+							check(w.cycle(ctx))
+							checkSpendingBlock(t, sc, "fee_cap")
+							check(w.scan(ctx, w.manager, view, archived.Nonce(), nil, nil, retry.Add(time.Minute)))
+						case "manual", "lost replacement", "second replacement fails":
 							check(w.manager.Close())
 							w.client.Close()
 							op := txmanager.Operation{Action: txmanager.Replay, Nonce: archived.Nonce(), ExpectedHash: archived.Hash(), Apply: true, ID: "recover-capped"}
 							file := write("manual.json", w.cfg)
-							if mode == "lost replacement" {
+							if mode != "manual" {
 								op.Action = txmanager.Replace
 								permit.FeeCapWei = new(big.Int).Lsh(p.FeeCapWei, 1)
 								permit.TipCapWei = new(big.Int).Lsh(p.TipCapWei, 1)
 								w.permit = write("bumped.json", permit)
+								if mode == "second replacement fails" {
+									var result bytes.Buffer
+									check(Transaction(ctx, &result, file, w.permit, op))
+									var accepted struct{ Hash common.Hash }
+									check(json.Unmarshal(result.Bytes(), &accepted))
+									expected = accepted.Hash
+									op.ID, op.ExpectedHash = "second-bump", expected
+									permit.FeeCapWei = new(big.Int).Lsh(p.FeeCapWei, 2)
+									permit.TipCapWei = new(big.Int).Lsh(p.TipCapWei, 2)
+									w.permit = write("second-bump.json", permit)
+								}
 								if err := Transaction(ctx, io.Discard, file, w.permit, op); err == nil {
-									t.Fatal("missing lost response")
+									t.Fatal("missing failed response")
+								}
+								if mode == "second replacement fails" && sends.Load() != 2 {
+									t.Fatal("second replacement did not reach node")
 								}
 							} else {
 								for range 2 {

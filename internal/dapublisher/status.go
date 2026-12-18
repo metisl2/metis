@@ -29,6 +29,12 @@ type inclusionObservation struct {
 	NoLongerObservedAt *time.Time `json:",omitempty"`
 }
 
+// A candidate is a lookup hint. Its receipt and Blob evidence must
+// still be verified at the next observation.
+type carrierCandidate struct {
+	TxHash, BlockHash common.Hash
+}
+
 // A descending search can outlive the observation deadline. The initial
 // head authenticates the history already searched when the next round starts.
 type carrierSearch struct {
@@ -38,7 +44,7 @@ type carrierSearch struct {
 	Window       uint64
 	NextVersion  int
 	NextLog      int
-	FullBudget   bool
+	Retry        *carrierCandidate `json:",omitempty"`
 }
 
 type publicationObservation struct {

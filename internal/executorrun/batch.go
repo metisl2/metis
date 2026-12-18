@@ -23,14 +23,29 @@ type batchMember struct {
 	serviceGas uint64
 }
 
-// A previous acceptance of the same hash cannot clear a newer refusal.
-// A lost manual send response can be confirmed by a later pool sighting.
-func acceptedManualAttempt(v txmanager.Version, id string) bool {
-	if id == "" || len(v.History) == 0 {
-		return false
+// Indexed versions and their broadcast histories are append-only. A later
+// failed operation must not hide an accepted attempt on an earlier version.
+func broadcastCount(r txmanager.Record) int {
+	n := 0
+	for _, v := range r.Versions {
+		n += len(v.History)
 	}
-	last := v.History[len(v.History)-1]
-	return last.OperationID == id && (last.Result == txmanager.Accepted || !v.LastSeen.Before(last.At))
+	return n
+}
+
+func acceptedAfter(r txmanager.Record, skip int) bool {
+	for _, v := range r.Versions {
+		for _, attempt := range v.History {
+			if skip > 0 {
+				skip--
+				continue
+			}
+			if attempt.Result == txmanager.Accepted || !v.LastSeen.Before(attempt.At) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (round *scanRound) recoverPending(ctx context.Context) error {
@@ -38,16 +53,15 @@ func (round *scanRound) recoverPending(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	versions := round.pending.Versions
-	if acceptedManualAttempt(versions[len(versions)-1], reserved[0].PendingOperation) {
-		if err := round.queue.SetPendingOperation(round.nonce, ""); err != nil {
+	if reserved[0].BlockedReason != "" && acceptedAfter(round.pending, reserved[0].BlockedAfter) {
+		if err := round.queue.ClearSpendingBlock(round.nonce); err != nil {
 			return err
 		}
-		reserved[0].BlockedReason, reserved[0].PendingOperation = "", ""
+		reserved[0].BlockedReason, reserved[0].BlockedAfter = "", 0
 	}
+	round.budgetBlock = reserved[0].BlockedReason
 	limit := round.permission.MaxMessages
 	if round.observing || !reserved[0].Due.ReadyAt(round.now) || (limit != 0 && uint64(len(reserved)) > limit) {
-		round.budgetBlock = reserved[0].BlockedReason
 		return nil
 	}
 	err = round.resumeBatch(ctx, reserved)
@@ -58,13 +72,14 @@ func (round *scanRound) recoverPending(ctx context.Context) error {
 		// Persist the refusal and retry deadline together. A spending wait
 		// is reported through telemetry without failing the scheduler.
 		round.budgetBlock = txmanager.Reason(err)
-		reserved[0].BlockedReason, reserved[0].PendingOperation = round.budgetBlock, ""
+		reserved[0].BlockedReason, reserved[0].BlockedAfter = round.budgetBlock, broadcastCount(round.pending)
 		if errors.Is(err, errWaiting) {
 			err = nil
 		}
 		return errors.Join(err, round.queue.Reserve(reserved, round.retry, round.nonce))
 	case errors.Is(err, errWaiting):
-		reserved[0].BlockedReason, reserved[0].PendingOperation = "", ""
+		round.budgetBlock = ""
+		reserved[0].BlockedReason, reserved[0].BlockedAfter = "", 0
 		return round.queue.Reserve(reserved, round.retry, round.nonce)
 	default:
 		return err
@@ -163,7 +178,7 @@ func (round *scanRound) planBatch(ctx context.Context, jobs []candidate) (bool, 
 		if data == nil {
 			return false, nil
 		}
-		sent, err := round.submitBatch(ctx, check, members[:width], data)
+		sent, err := round.submitBatch(ctx, check, members[:width], data, nil)
 		if err != nil || sent {
 			return sent, err
 		}
@@ -191,7 +206,7 @@ func (round *scanRound) resumeBatch(ctx context.Context, reserved []scheduler.Re
 			return errors.New("reserved queue rows differ from frozen intent")
 		}
 	}
-	_, err = round.submitBatch(ctx, ctx, members, nil)
+	_, err = round.submitBatch(ctx, ctx, members, nil, reserved)
 	return err
 }
 
@@ -309,12 +324,16 @@ func (round *scanRound) buildSegment(ctx context.Context, members []batchMember)
 	return root, part, nil
 }
 
-func (round *scanRound) submitBatch(ctx, check context.Context, members []batchMember, data []byte) (bool, error) {
-	ids := make([]common.Hash, len(members))
-	marks := make([]scheduler.Reservation, len(members))
-	for i, m := range members {
-		ids[i] = m.commit.MessageID
-		marks[i] = scheduler.Reservation{Domain: m.root.SourceDomain, Due: m.item}
+func (round *scanRound) submitBatch(ctx, check context.Context, members []batchMember, data []byte, marks []scheduler.Reservation) (bool, error) {
+	// Resume with the exact reservation, including any spending wait.
+	ids := round.pending.Intent.Messages
+	if marks == nil {
+		ids = make([]common.Hash, len(members))
+		marks = make([]scheduler.Reservation, len(members))
+		for i, m := range members {
+			ids[i] = m.commit.MessageID
+			marks[i] = scheduler.Reservation{Domain: m.root.SourceDomain, Due: m.item}
+		}
 	}
 	intent := txmanager.Intent{Purpose: purpose, Profile: round.cfg.ProtocolProfile, Authorization: round.permission.Authorization, Messages: ids}
 	tx, err := round.prepareExecution(ctx, check, members, data, intent)
@@ -463,7 +482,8 @@ func (round *scanRound) submitReserved(ctx context.Context, marks []scheduler.Re
 	if retryableIO(err) && !errors.Is(ctx.Err(), context.Canceled) {
 		return common.Hash{}, round.queue.RetryBatch(round.nonce, round.ioRetryAt(failures))
 	}
-	if err == nil && failures > 0 {
+	if err == nil && (failures > 0 || marks[0].BlockedReason != "") {
+		marks[0].BlockedReason, marks[0].BlockedAfter = "", 0
 		for i := range marks {
 			marks[i].Due.Failures = 0
 		}

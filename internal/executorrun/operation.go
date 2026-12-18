@@ -445,14 +445,8 @@ func (w *worker) bindManualMessages(ctx context.Context, q *scheduler.Queue, non
 		return err
 	}
 	retry := now.Add(time.Duration(w.cfg.Indexed.RetrySeconds) * time.Second)
-	if marks[0].BlockedReason != "" {
-		marks[0].PendingOperation = w.manager.OperationID
-	}
 	if marks[0].Due.ReadyAt(retry) {
 		return q.Reserve(marks, retry, nonce)
-	}
-	if marks[0].PendingOperation != "" {
-		return q.SetPendingOperation(nonce, marks[0].PendingOperation)
 	}
 	return nil
 }

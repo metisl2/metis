@@ -248,7 +248,7 @@ func (a *account) checkCoverage(ctx context.Context, head *types.Header, p Permi
 		return err
 	}
 	if receipt == nil {
-		if a.action == txmanager.ActionResumeSigning {
+		if a.action == txmanager.ActionResumeSigning && !a.signatureOnly {
 			return errors.New("signing recovery requires verified external coverage")
 		}
 		return nil
@@ -324,17 +324,18 @@ func (a *account) observe(ctx context.Context, o *publicationObservation) error 
 	return nil
 }
 
-// A lost response leaves no signed predecessor for a fee bump. Only this
-// exact retry may stop after signing, before simulation and broadcast.
-func (a *account) signatureOnlyRecovery(ctx context.Context, last txmanager.Version, tx *types.Transaction) (bool, error) {
-	if a.action != txmanager.ActionResumeSigning || len(last.Raw) != 0 || last.SigningAttempts == 0 {
-		return false, nil
+// A lost response leaves no signed predecessor for a fee bump. Retry
+// only the frozen digest, then let a later round price any replacement.
+func (a *account) planRecovery(p Permission, r txmanager.Record, old *types.Transaction, blob *big.Int) {
+	overBase := a.view.Head.BaseFee.Cmp(old.GasFeeCap()) > 0 || blob.Cmp(old.BlobGasFeeCap()) > 0
+	if !a.manual {
+		a.action = r.Decide(time.Now(), a.manager.Policy, p.AllowRebroadcast, p.AllowAutoReplace, overBase)
 	}
-	blob, err := a.client.BlobBaseFee(ctx)
-	if err != nil {
-		return false, err
+	switch a.action {
+	case txmanager.ActionResumeSigning, txmanager.Resume, txmanager.ResumeReplacement:
+		last := r.Versions[len(r.Versions)-1]
+		a.signatureOnly = overBase && len(last.Raw) == 0 && last.SigningAttempts > 0
 	}
-	return a.view.Head.BaseFee.Cmp(tx.GasFeeCap()) > 0 || blob.Cmp(tx.BlobGasFeeCap()) > 0, nil
 }
 
 func (a *account) prepare(ctx context.Context, n uint64, p Permission, r txmanager.Record) (*types.Transaction, error) {
@@ -348,18 +349,16 @@ func (a *account) prepare(ctx context.Context, n uint64, p Permission, r txmanag
 		if err != nil {
 			return nil, err
 		}
-		if a.manual && a.action != txmanager.Replace {
-			a.signatureOnly, err = a.signatureOnlyRecovery(ctx, last, old)
-			return old, err
+		if a.manual && a.action != txmanager.Replace && len(last.Raw) != 0 {
+			return old, nil
 		}
 	}
 	blob, err := a.client.BlobBaseFee(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if old != nil && !a.manual {
-		overBase := a.view.Head.BaseFee.Cmp(old.GasFeeCap()) > 0 || blob.Cmp(old.BlobGasFeeCap()) > 0
-		a.action = r.Decide(time.Now(), a.manager.Policy, p.AllowRebroadcast, p.AllowAutoReplace, overBase)
+	if old != nil {
+		a.planRecovery(p, r, old, blob)
 		if a.action != txmanager.Replace {
 			return old, nil
 		}

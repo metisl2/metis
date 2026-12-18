@@ -107,13 +107,19 @@ func TestUnreservedSpendingWait(t *testing.T) {
 	if err := q.Update(domain, rows[0], nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if reason, err := q.UnreservedBlock(); err != nil || reason != "fee_cap" {
+	if reason, err := q.UnreservedBlock([]common.Hash{{1}, {3}}); err != nil || reason != "" {
+		t.Fatal("disabled source reported", reason, err)
+	}
+	if reason, err := q.UnreservedBlock([]common.Hash{{1}, domain}); err != nil || reason != "fee_cap" {
+		t.Fatal("re-enabled source lost its wait", reason, err)
+	}
+	if reason, err := q.UnreservedBlock([]common.Hash{domain}); err != nil || reason != "fee_cap" {
 		t.Fatal("terminal row cleared another wait", reason, err)
 	}
 	if err := q.Reserve([]Reservation{{Domain: domain, Due: rows[1]}}, later, 7); err != nil {
 		t.Fatal(err)
 	}
-	if reason, err := q.UnreservedBlock(); err != nil || reason != "" {
+	if reason, err := q.UnreservedBlock([]common.Hash{domain}); err != nil || reason != "" {
 		t.Fatal("refusal survived reservation", reason, err)
 	}
 }

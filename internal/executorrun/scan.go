@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"slices"
 	"time"
@@ -147,7 +148,7 @@ func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.
 	if err := round.schedule(ctx, jobs); err != nil || len(round.pending.Intent.Messages) != 0 || round.submitted {
 		return errors.Join(permitErr, err)
 	}
-	w.budgetBlock, err = q.UnreservedBlock()
+	w.budgetBlock, err = q.UnreservedBlock(slices.SortedFunc(maps.Keys(round.streams), common.Hash.Cmp))
 	return errors.Join(permitErr, err)
 }
 
@@ -599,7 +600,7 @@ func (round *scanRound) process(ctx context.Context, job candidate) (bool, error
 	}
 
 	member := batchMember{job, raw, commit, env.SourceFee.ServiceGasUnits}
-	return round.submitBatch(ctx, ctx, []batchMember{member}, nil)
+	return round.submitBatch(ctx, ctx, []batchMember{member}, nil, nil)
 }
 
 // singleTargetReady applies the local wait policy before preparing a transaction.

@@ -942,7 +942,7 @@ func (m *Manager) Submit(ctx context.Context, view View, intent Intent, tx *type
 func (m *Manager) RecoverPublicationSignature(ctx context.Context, view View, nonce uint64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.backend == nil || m.OperationID == "" {
+	if m.backend == nil {
 		return ErrBusy
 	}
 	next, err := m.reconcile(ctx, view)
@@ -960,7 +960,8 @@ func (m *Manager) RecoverPublicationSignature(ctx context.Context, view View, no
 		return ErrBusy
 	}
 	last := &r.Versions[len(r.Versions)-1]
-	if len(last.Raw) != 0 || last.SigningAttempts == 0 {
+	// A manually staged version still requires explicit operator recovery.
+	if len(last.Raw) != 0 || last.SigningAttempts == 0 || (last.OperationID != "" && m.OperationID == "") {
 		return ErrBusy
 	}
 	tx, err := last.Request()

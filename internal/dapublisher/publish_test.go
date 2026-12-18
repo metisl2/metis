@@ -1182,6 +1182,55 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			return m.Apply(op, permit.Authorization, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, op) })
 		}
 		bump := txmanager.Operation{Action: txmanager.Replace, Nonce: nonce, ExpectedHash: lost.hash, Apply: true, ID: "reprice"}
+		if !covered && earlyRise {
+			backend.blobBase = 9
+			defer func() { backend.blobBase = 0; backend.accept = false }()
+			permit.AllowDuplicateSpend, permit.AllowAutoReplace = false, true
+			approve(t, a, permit)
+			original, err := m.Record(nonce)
+			if err != nil {
+				t.Fatal(err)
+			}
+			op := txmanager.Operation{Action: txmanager.ActionResumeSigning, Nonce: nonce, Intent: original.ID, Version: 1, ExpectedDigest: lost.digest, AcknowledgeDuplicate: true}
+			var out bytes.Buffer
+			if err := a.preview(ctx, &out, op, original); err != nil || !bytes.Contains(out.Bytes(), []byte(`"SignatureOnly":true`)) || !bytes.Contains(out.Bytes(), []byte(`"DuplicateSpend":false`)) {
+				t.Fatal("missing uncovered recovery preview", err)
+			}
+			m.Policy.BumpCooldown = 0
+			resume := func() error { return a.process(ctx, Task{BatchID: id}, nonce, nil, txmanager.Operation{}) }
+			limit := permit.CumulativeBudgetWei
+			permit.CumulativeBudgetWei = big.NewInt(1)
+			approve(t, a, permit)
+			if err := resume(); !errors.Is(err, txmanager.ErrCumulative) {
+				t.Fatal("automatic recovery bypassed budget", err)
+			}
+			permit.CumulativeBudgetWei = limit
+			approve(t, a, permit)
+			if err := resume(); err != nil {
+				t.Fatal("uncovered signing recovery", err)
+			}
+			r, err := m.Record(nonce)
+			if err != nil || len(r.Versions) != 1 || r.Versions[0].Hash != lost.hash || r.Versions[0].Digest != lost.digest || r.Versions[0].SigningAttempts != 2 || r.HasBroadcastAttempt() || backend.broadcasts != before {
+				t.Fatal("expected exact signature without send", err)
+			}
+			permit.AllowAutoReplace = false
+			approve(t, a, permit)
+			if err := resume(); err != nil || backend.broadcasts != before {
+				t.Fatal("bump without permission", err)
+			}
+			permit.AllowAutoReplace = true
+			approve(t, a, permit)
+			m.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) { return v, nil }
+			backend.accept = true
+			if err := resume(); err != nil {
+				t.Fatal("uncovered replacement", err)
+			}
+			r, err = m.Record(nonce)
+			if err != nil || len(r.Versions) != 2 || r.AutoReplacements != 1 || r.Versions[0].Hash != lost.hash || r.Versions[0].Attempts != 0 || backend.broadcasts != before+1 || !bytes.Equal(backend.raw, r.Versions[1].Raw) {
+				t.Fatal("expected only automatic replacement on wire", err)
+			}
+			return
+		}
 		if covered {
 			backend.logs = []types.Log{entry}
 			defer func() { backend.blobBase = 0 }()
@@ -1290,6 +1339,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	}
 	t.Run("lost response followed by unbroadcast replacement", func(t *testing.T) { replaceAfterSigningLoss(t, false, false) })
 	t.Run("reprice recovered signature after competing coverage", func(t *testing.T) { replaceAfterSigningLoss(t, true, false) })
+	t.Run("uncovered price rise before signing recovery", func(t *testing.T) { replaceAfterSigningLoss(t, false, true) })
 	t.Run("price rise before signing recovery", func(t *testing.T) { replaceAfterSigningLoss(t, true, true) })
 	t.Run("manual duplicate spend", func(t *testing.T) {
 		a, permit := newAccount(t)
@@ -2248,6 +2298,82 @@ func TestCoveredPositionDoesNotReadPreparedBlob(t *testing.T) {
 		if err := a.observe(t.Context(), &fresh); err == nil || !strings.Contains(err.Error(), "incomplete lookup") || fresh.Included != nil {
 			t.Fatal("lost peer lookup failure", err)
 		}
+	})
+	t.Run("slow local miss before logs", func(t *testing.T) {
+		position := observation
+		position.Included = nil
+		position.SignedVersions = []common.Hash{{45}}
+		var misses, pages atomic.Int32
+		var slowPeer atomic.Bool
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			body, err := io.ReadAll(req.Body)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			var delay time.Duration
+			switch {
+			case bytes.Contains(body, []byte("eth_getTransactionReceipt")) && bytes.Contains(body, []byte(common.Hash{45}.Hex())):
+				misses.Add(1)
+				delay = 650 * time.Millisecond
+			case bytes.Contains(body, []byte("eth_getLogs")):
+				pages.Add(1)
+				delay = 550 * time.Millisecond
+			case slowPeer.Load() && bytes.Contains(body, []byte("eth_getTransactionReceipt")):
+				delay = 650 * time.Millisecond
+			}
+			if delay > 0 {
+				select {
+				case <-req.Context().Done():
+					return
+				case <-time.After(delay):
+				}
+			}
+			req.Body = io.NopCloser(bytes.NewReader(body))
+			rpcServer.ServeHTTP(w, req)
+		}))
+		defer server.Close()
+		worker := a
+		worker.view.Head = head
+		worker.view.FromBlock = head.Number.Uint64()
+		client, err := ethclient.DialContext(t.Context(), server.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		worker.client = client
+		observe := func() error {
+			ctx, stop := context.WithTimeout(t.Context(), time.Second)
+			defer stop()
+			return worker.observe(ctx, &position)
+		}
+		if err := observe(); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal("missing log timeout", err)
+		}
+		raw, err := json.Marshal(position)
+		if err != nil {
+			t.Fatal(err)
+		}
+		position = publicationObservation{}
+		if err = json.Unmarshal(raw, &position); err != nil {
+			t.Fatal(err)
+		}
+		if err := observe(); err != nil || position.Included == nil || position.Included.TxHash != carrier.Hash() || misses.Load() != 1 {
+			t.Fatal("local miss starved logs", misses.Load(), err)
+		}
+		// Reverse the order. Re-fetching the log page before each slow
+		// peer receipt would leave it less than half of every round.
+		slowPeer.Store(true)
+		position = observation
+		position.Included = nil
+		if err := observe(); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal("missing peer timeout", err)
+		}
+		before := pages.Load()
+		if err := observe(); err != nil || position.Included == nil || position.Included.TxHash != carrier.Hash() || pages.Load() != before {
+			t.Fatal("log page starved peer", err)
+		}
+
 	})
 	t.Run("stalled peer receipt", func(t *testing.T) {
 		stalled := log
