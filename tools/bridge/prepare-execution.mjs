@@ -66,15 +66,6 @@ if (cached) {
     args: [BigInt(reference)],
   });
   assert.equal(id, evidenceID);
-  assert.equal(
-    await l1.readContract({
-      address: cfg.finality,
-      abi: abi("L1AcceptedFinalityVerifier"),
-      functionName: "isAcceptedFinalized",
-      args: [id],
-    }),
-    true,
-  );
   accepted = record.postAnchor.outbox;
   assert(accepted.present);
   blockHash = record.postAnchor.executionBlockHash;

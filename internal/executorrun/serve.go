@@ -22,6 +22,7 @@ import (
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/telemetry"
+	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/txmanager"
 )
 
@@ -52,25 +53,101 @@ func runProofService(ctx context.Context, c proofConfig, interval time.Duration,
 		return errors.Join(err, monitor.write(c, index, err))
 	}
 	defer func() { _ = ledger.Close() }()
+	// The inbox-only service has no live Dispatcher worker. Its primary
+	// sync validates the source and bridge profile at the Genesis head.
+	if _, ok := image.AcceptedRoute(); c.EvidenceWork != "" && !ok {
+		err := errors.New("missing Genesis bridge profile")
+		return errors.Join(err, monitor.write(c, index, err))
+	}
 	if err = publication.EnsureStagingDir(c.Inbox); err != nil {
 		return err
 	}
 
-	for {
-		err = proofCycle(ctx, c, index, ledger, image, stores, &monitor)
-		err = errors.Join(err, monitor.write(c, index, err))
-		if once {
-			return err
-		}
-		if err != nil {
-			log.Printf("proof service: %v", err)
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-time.After(interval):
-		}
+	return runPublication(ctx, c, index, ledger, image, stores, &monitor, interval, once)
+}
+
+// Sync, live discovery and archival have separate retry schedules. An archive
+// repair or an unavailable L1 must not monopolize the other workers.
+func runPublication(ctx context.Context, c proofConfig, index *indexer.Index, ledger *pebble.DB, image *genesis.Image, stores [2]publication.Store, monitor *proofMonitor, interval time.Duration, once bool) error {
+	jobs := []func(context.Context) error{
+		func(ctx context.Context) error {
+			ctx, cancel := context.WithTimeout(ctx, c.workTimeout)
+			defer cancel()
+			if err := checkConflict(ledger); err != nil {
+				return err
+			}
+			return syncProofIndex(ctx, c, index, image)
+		},
 	}
+	if c.EvidenceWork != "" {
+		jobs = append(jobs, func(ctx context.Context) error {
+			ctx, cancel := context.WithTimeout(ctx, c.workTimeout)
+			defer cancel()
+			return liveCycle(ctx, c, image, index, ledger, stores)
+		})
+	}
+	jobs = append(jobs, func(ctx context.Context) error {
+		return archiveCycle(ctx, c, index, ledger, image, stores)
+	})
+	var mu sync.Mutex
+	failures := make([]error, len(jobs))
+	run := func(i int) error {
+		err := jobs[i](ctx)
+		mu.Lock()
+		defer mu.Unlock()
+		if i == 0 && err == nil {
+			monitor.synced()
+		}
+		failures[i] = err
+		return errors.Join(err, monitor.write(c, index, errors.Join(failures...)))
+	}
+	if once {
+		var errs []error
+		for i := range jobs {
+			err := run(i)
+			errs = append(errs, err)
+			if errors.Is(err, l1source.ErrFinalityConflict) {
+				break
+			}
+		}
+		return errors.Join(errs...)
+	}
+	var wg sync.WaitGroup
+	for i := range jobs {
+		wg.Go(func() {
+			for ctx.Err() == nil {
+				if err := run(i); err != nil {
+					log.Printf("proof service: %v", err)
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(interval):
+				}
+			}
+		})
+	}
+	wg.Wait()
+	return nil
+}
+
+var conflictKey = []byte("native-conflict")
+
+func stopPublication(db *pebble.DB, evidence string, cause error) error {
+	err := fmt.Errorf("%s: %w", evidence, cause)
+	return errors.Join(err, db.Set(conflictKey, []byte(err.Error()), pebble.Sync))
+}
+
+func checkConflict(db *pebble.DB) error {
+	detail, closer, err := db.Get(conflictKey)
+	if errors.Is(err, pebble.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = closer.Close() }()
+	return fmt.Errorf("%w: %s", l1source.ErrFinalityConflict, detail)
 }
 
 func Run(ctx context.Context, out, diagnostics io.Writer, file, permission string, interval, workTimeout time.Duration, once bool) error {
@@ -155,28 +232,28 @@ func intakeTasks(c proofConfig, ledger *pebble.DB, now time.Time) error {
 	return errors.Join(failures...)
 }
 
-func proofCycle(ctx context.Context, c proofConfig, index *indexer.Index, ledger *pebble.DB, image *genesis.Image, stores [2]publication.Store, monitor *proofMonitor) error {
-	// A lagging node must not prevent publication from an already installed height.
+func archiveCycle(ctx context.Context, c proofConfig, index *indexer.Index, ledger *pebble.DB, image *genesis.Image, stores [2]publication.Store) error {
 	var failures []error
-	syncCtx, stop := context.WithTimeout(ctx, c.workTimeout)
-	syncErr := syncProofIndex(syncCtx, c, index, image)
-	stop()
-	if syncErr != nil {
-		failures = append(failures, syncErr)
-	} else {
-		monitor.synced()
+	if err := checkConflict(ledger); err != nil {
+		return err
 	}
 	if c.EvidenceWork != "" {
 		if err := stageDemands(ctx, c, image, index, ledger); err != nil {
+			if errors.Is(err, l1source.ErrFinalityConflict) {
+				return err
+			}
 			failures = append(failures, err)
 		}
 	}
 	now := time.Now()
-	failures = append(failures, intakeTasks(c, ledger, now))
+	failures = append(failures, promoteLive(ledger), intakeTasks(c, ledger, now))
 	err := publication.Drain(ctx, ledger, now, func(ctx context.Context, t publication.Task) error {
 		jobCtx, cancel := context.WithTimeout(ctx, c.workTimeout)
 		defer cancel()
 		if err := publication.Publish(jobCtx, index, t.Height, t.Stage, t.Manifest, ledger, stores, false, frozenRoute(c.routeWork(), image)); err != nil {
+			if errors.Is(err, l1source.ErrFinalityConflict) {
+				return stopPublication(ledger, t.Manifest.RootRef.Hex(), err)
+			}
 			return err
 		}
 		log.Printf("published RootRef %s at H%d", t.Manifest.RootRef, t.Height)

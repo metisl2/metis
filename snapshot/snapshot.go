@@ -53,8 +53,17 @@ func (s *Base) Accepted(image *genesis.Image, trust Trust) (checkpoint.VerifiedA
 	if trust.Route.Network != image.ConsensusProfile().Instance || s.Registration.Network != image.SourceAuthority().Genesis {
 		return checkpoint.VerifiedAccepted{}, errors.New("snapshot network or settlement instance mismatch")
 	}
+	if route, ok := image.AcceptedRoute(); ok && route != trust.Route {
+		return checkpoint.VerifiedAccepted{}, errors.New("unapproved snapshot settlement")
+	}
 	auth := image.SourceAuthority()
-	anchor, err := s.Registration.Anchor(trust.RegisteredID, auth.GloasEpoch, auth.Preset)
+	var anchor checkpoint.Anchor
+	var err error
+	if registry, ok := image.RegistryRoute(); ok {
+		anchor, err = registry.Anchor(s.Registration, trust.RegisteredID, auth)
+	} else {
+		anchor, err = s.Registration.Anchor(trust.RegisteredID, auth.GloasEpoch, auth.Preset)
+	}
 	if err != nil {
 		return checkpoint.VerifiedAccepted{}, err
 	}

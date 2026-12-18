@@ -954,7 +954,7 @@ func newPenaltyHistory(t *testing.T) *requestHistory {
 	}
 	m.GenericBridge = &genesis.GenericBridge{
 		Owner: m.HubOwner, L1METISToken: common.HexToAddress("0x7890"), L1ChainID: auth.Chain.ChainID.Uint64(),
-		Settlement: route, Hub: route, Receiver: route, SettlementInstance: common.Hash{3}, SettlementProfile: common.Hash{4},
+		Settlement: route, Hub: route, Receiver: route, HistoryRegistry: route, HistoryInstance: common.Hash{7}, HistoryProfile: common.Hash{8}, SettlementInstance: common.Hash{3}, SettlementProfile: common.Hash{4},
 		L1OutboxInstance: common.Hash{5}, L2OutboxInstance: common.Hash{6},
 		EpochCapacity: 300, MaxTargetGas: 100000, MaxDataBytes: 4096, FixedFeeWei: big.NewInt(1),
 	}

@@ -18,6 +18,7 @@ import (
 )
 
 type Proof struct {
+	StartNonce      uint64 `json:",string"`
 	Identity        bridge.RootIdentity
 	Evidence        common.Hash
 	Envelopes       []hexutil.Bytes
@@ -37,6 +38,7 @@ func BuildRange(ctx context.Context, client *http.Client, origin *url.URL, domai
 	return openEnvelopes(ctx, client, origin, domain, p, nonce, width, &maxEnvelopeBytes)
 }
 
+var errRootCoverage = errors.New("range or source differs from RootIdentity")
 var errCatalogRoot = errors.New("entry belongs to another root")
 var errEnvelopeBudget = errors.New("envelope budget exhausted")
 
@@ -76,9 +78,9 @@ func readRoot(ctx context.Context, client *http.Client, origin *url.URL, domain 
 		return p, err
 	}
 	if id != rootID || r.SourceDomain != source || r.OutboxInstanceId != domain.OutboxInstanceId || r.CommitmentVersion != 1 || domain.CommitmentVersion != r.CommitmentVersion || nonce < r.EpochStartNonce || nonce >= r.RootGlobalCount || width > r.RootGlobalCount-nonce {
-		return p, errors.New("range or source differs from RootIdentity")
+		return p, errRootCoverage
 	}
-	p.Identity = r
+	p.StartNonce, p.Identity = nonce, r
 	return p, nil
 }
 
@@ -88,14 +90,20 @@ func openEnvelopes(ctx context.Context, client *http.Client, origin *url.URL, do
 	tree := imt.TreeID(r)
 	var leaves []common.Hash
 	for i := range width {
-		key := fmt.Sprintf("v1/trees/%s/epochs/%d/messages/%d", tree, r.Epoch, start+i)
-		if *remaining <= 0 {
-			return p, errEnvelopeBudget
-		}
-		raw, err := readObject(ctx, client, origin, key, *remaining)
-		*remaining -= int64(len(raw))
-		if err != nil {
-			return p, err
+		var raw hexutil.Bytes
+		if i < uint64(len(p.Envelopes)) {
+			raw = p.Envelopes[i]
+		} else {
+			if *remaining <= 0 {
+				return p, errEnvelopeBudget
+			}
+			key := fmt.Sprintf("v1/trees/%s/epochs/%d/messages/%d", tree, r.Epoch, start+i)
+			var err error
+			raw, err = readObject(ctx, client, origin, key, *remaining)
+			*remaining -= int64(len(raw))
+			if err != nil {
+				return p, err
+			}
 		}
 		env, c, err := bridge.DecodeAppended(domain, raw)
 		if err != nil {
@@ -104,13 +112,15 @@ func openEnvelopes(ctx context.Context, client *http.Client, origin *url.URL, do
 		if env.SourceNonce != nonce+i {
 			return p, errors.New("unexpected Envelope nonce")
 		}
-		p.Envelopes = append(p.Envelopes, raw)
+		if i == uint64(len(p.Envelopes)) {
+			p.Envelopes = append(p.Envelopes, raw)
+		}
 		p.MessageIDs = append(p.MessageIDs, c.MessageID)
 		leaves = append(leaves, c.Leaf)
 	}
 	aux, err := imt.StaticProof(ctx, client, origin, imt.TileSpace{Profile: imt.TileProfileID, Tree: tree, Epoch: r.Epoch}, r.Root, common.Hash{}, r.EpochCount, start, leaves)
 	if err != nil {
-		return Proof{}, err
+		return p, err
 	}
 	p.Aux = aux
 	return p, nil

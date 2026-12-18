@@ -3,7 +3,7 @@
 // configuration and the approved Metis Genesis.
 import { parseProtocolJSON } from "./protocol-json.mjs";
 import { blobHashRoot, publicationCarrier, blobPositions, earlierLog } from "./blob-coverage.mjs";
-import { checkpointRecoveryCommand } from "../go-command.mjs";
+import { goCommand } from "../go-command.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
@@ -534,41 +534,24 @@ async function publishHeads(view, derived) {
   const known = new Map(finalizedRecords.map((r) => [r.ID, r]));
   if (options.evidence && existsSync(options.evidence)) {
     const dir = options.evidence;
-    const regAbi = JSON.parse(
-      readFileSync("contracts/out/HistoryRegistry.sol/HistoryRegistry.json"),
-    ).abi;
-    const registry = await atHead("historyRegistry");
-    for (const file of readdirSync(dir).filter((n) => n.endsWith(".result.json"))) {
+    for (const file of readdirSync(dir).filter((n) => n.endsWith(".evidence.json"))) {
       try {
-        const { acceptedID: id, checkpoint } = JSON.parse(readFileSync(join(dir, file)));
+        const [id, checkpoint] = file.split(".");
         if (known.get(id)?.RegisteredID) continue;
-        assert.equal(
-          await client.readContract({
-            abi: regAbi,
-            address: registry,
-            functionName: "registered",
-            args: [checkpoint],
-            blockNumber: canonical.number,
-          }),
-          true,
-        );
         const verify = spawnSync(
-          ...checkpointRecoveryCommand([
-            "verify-accepted",
-            "--registration",
-            join(dir, checkpoint + ".registration.json"),
-            "--checkpoint-id",
-            checkpoint,
-            "--preset",
-            authority.preset ?? "mainnet",
-            "--gloas-epoch",
-            authority.gloasEpoch,
+          ...goCommand(process.env.METIS_DA_BIN, "./cmd/metis-da", [
+            "settlement",
+            "verify-registration",
+            "--network",
+            genesisDir,
             "--route",
             routeFile,
+            "--evidence",
+            dir,
+            "--checkpoint-id",
+            checkpoint,
             "--accepted-id",
             id,
-            "--accepted-evidence",
-            join(dir, id + "." + checkpoint + ".evidence.json"),
           ]),
           { encoding: "utf8" },
         );
@@ -576,7 +559,7 @@ async function publishHeads(view, derived) {
         const h = JSON.parse(verify.stdout, (_, v, c) =>
           typeof v === "number" ? BigInt(c.source) : v,
         );
-        const { Outbox, ...head } = h;
+        const { Outbox, BatchID: _batchID, ...head } = h;
         const record = { ID: id, RegisteredID: checkpoint, Head: head, Outbox };
         const previous = known.get(id);
         if (previous) Object.assign(previous, record);
@@ -587,7 +570,12 @@ async function publishHeads(view, derived) {
       }
     }
   }
+  const seenHeights = new Map();
   for (const r of finalizedRecords) {
+    const key = String(r.Head.H);
+    if (seenHeights.has(key))
+      assert.equal(seenHeights.get(key), r.ID, "conflicting finalized records");
+    seenHeights.set(key, r.ID);
     if (!finalized || r.Head.H > finalized.H) {
       finalized = r.Head;
       finalizedID = r.ID;

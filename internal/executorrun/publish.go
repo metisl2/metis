@@ -9,6 +9,7 @@ import (
 
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/l1source"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -56,6 +57,9 @@ func (r replicas) open(ctx context.Context, db string) ([2]publication.Store, *p
 			err = errors.New("publication ledger belongs to different stores")
 		}
 	}
+	if err == nil {
+		err = checkConflict(ledger)
+	}
 	if err != nil {
 		_ = ledger.Close()
 		return stores, nil, err
@@ -87,8 +91,11 @@ func Publish(ctx context.Context, db, stage, manifest, region, work, network, co
 		return err
 	}
 	t := publication.Task{Manifest: m, Stage: stage, Height: height}
-	return publication.RunTask(ctx, ledger, t, func(ctx context.Context, t publication.Task) error {
+	err = publication.RunTask(ctx, ledger, t, func(ctx context.Context, t publication.Task) error {
 		return publication.Publish(ctx, idx, t.Height, t.Stage, t.Manifest, ledger, stores, repair, frozenRoute(work, image))
 	})
-
+	if errors.Is(err, l1source.ErrFinalityConflict) {
+		return stopPublication(ledger, m.RootRef.Hex(), err)
+	}
+	return err
 }

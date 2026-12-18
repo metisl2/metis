@@ -203,7 +203,7 @@ func (i *Image) loadExecution(directory, artifacts, packageDir string, installed
 	var err error
 	if m.Migration == nil && packageDir != "" {
 		i.Execution = executionTemplate(m, i.origin)
-		i.fresh, err = openFresh(filepath.Join(packageDir, executionDump), i.Execution)
+		i.fresh, err = openFresh(filepath.Join(packageDir, executionDump), i.Execution, m.GenericBridge)
 		if err != nil {
 			return nil, err
 		}
@@ -836,6 +836,11 @@ func (i *Image) checkContracts(cfg *runtime.Config) error {
 
 	if b := m.GenericBridge; b != nil {
 		a := systemAddresses
+		if i.fresh == nil {
+			if err := b.checkReceiver(func(slot common.Hash) common.Hash { return cfg.State.GetState(a.L2Outbox, slot) }); err != nil {
+				return err
+			}
+		}
 		domain, err := b.domain(m, o, bridge.EthereumToMetis).Hash()
 		if err != nil {
 			return err

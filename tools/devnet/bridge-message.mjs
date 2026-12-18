@@ -70,7 +70,6 @@ export async function messageStatus(id, pair, l1, l2, acceptedExecution) {
           targetDispatcher: to.dispatcher,
           sourceOutbox: from.outbox,
           settlement: pair.proof.settlement,
-          finality: pair.proof.finality,
           l1Origin: pair.l1Origin,
           sourceFromBlock: BigInt(from.fromBlock),
           targetFromBlock: BigInt(to.fromBlock),

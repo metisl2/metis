@@ -29,7 +29,7 @@ Inherits the levels of Protocol Invariant, Protocol Semantics, Implementation Ba
 | Storage | For cross-chain authentication fields, explicitly define namespaces, slots, and versions; other internal states use a compatible Solidity layout; deployment and historical proof explanations are bound to the actual CodeHash. |
 | Core System | L1Origin Single-portion Ring History, RequestHub Unique Mapping FIFO, DepositEscrow Real Trust and Refund Mechanism, Treasury and OperationsVault real balances, independent Fee Ledger |
 | L1 Settlement | The same physical contract preserves the official Publication minimum registration and continuous immutable acceptance; EIP-4844 KZG and complete aggregate Proof atomic acceptance; two independent authorization sets for operations |
-| Historical Certifications | EIP-4788 + Solidity bounded SSZ Proof checkpoint registration; separate Accepted Finality Guest/Verifier and persistent AcceptedID cache; proof routing written into core implementation code |
+| Historical authentication | EIP-4788 and fork-specific SSZ at the Registry proxy. Verify each finalized Accepted record independently from authenticated Ethereum history. |
 | Bridge Data | Standard ABI Canonical Envelope; Independent Keccak domain; 32-level Epoch IMT, complete Envelope events, RootIdentity cache, strict Account/Storage MPT, continuous RangeProof (same algorithm with k=1), multi-Root/multi-Range ABI |
 | Business Execution | Public E→M and M→E execution; Single permanent Outcome; Actual 1:1 delivery of assets; Generic: Independent CREATE2 Caller, sufficient Gas, zero value, true CALL success status; Shared entry lock |
 | Costs and Lifecycle | Source rate snapshot, precise msg.value and expectedSourceDomain/expectedFeeVersion; E→M unified ledger ETH Wei Earn/Claim; M→E shared OperationsVault; bootstrap-first, target preparation; two-stage permanent decommissioning and true state proof refunds |
@@ -43,7 +43,7 @@ Inherits the levels of Protocol Invariant, Protocol Semantics, Implementation Ba
 | CL Native Consensus SMT | Native Validator/Sequencer, Parent Native Configuration, Bond/Reward/Bid, Jail/Slash/Exit, Custody, MaturityHeap/FIFO, Unique L1Anchor, L2 Outbox checkpoint | Solidity only provides genuine native request sources, fund escrow, and general source projections; it does not replicate native qualifications/economic ledgers |
 | Metis EVM MPT | Actual Balance/Code/Storage, L1Origin, Hub, Escrow, Bridge Service/State/Refund, FeeLedger, Vault, Outbox | Only legitimate NORMAL conversions modify EL; full ZK covers all actually enabled services. |
 | Ethereum History | Truly finalized Beacon/Execution history and historical contract storage | EIP-4788 and Authentication History/Accepted Proof; L2 services utilize the applied L1Origin |
-| L1Settlement | Official Publication, the only accepted cursor and immutable historical accepted state | Settlement does not attest to its own finality. Spending actual L1 assets requires independent authentication that the specific Accepted record has finalized. |
+| L1Settlement | Official publication and complete Accepted records | Ethereum effects may follow acceptance immediately and share its reorg risk. Node finality requires native evidence. |
 | Source: Outbox | Actual locked capital/lock fees or destruction related to global nonce and Epoch IMT | Root authentication does not represent consumption, payment, or current mutable permissions |
 | Executor/SDK/P2P/DA Archive | Off-chain indexing, preimage, authentication materials, Tiles, tasks, network and recovery | Only for auxiliary data retrieval and construction; no on-chain privileges, no new DA, Root, or Finality authority |
 
@@ -69,10 +69,8 @@ flowchart TD
     LC --> LT["LegacyStandardERC20 (existing)"]
     CL -->|"Complete Replay / ZK"| S["L1Settlement"]
     HR["L1HistoryRegistry: EIP-4788"] --> S
-    HR --> F["L1AcceptedFinalityVerifier"]
-    S --> F
     S --> D1["L1BridgeDispatcher"]
-    F --> D1
+    S --> D1
     D1 --> ES
     D1 --> A1["L1 Adapter / Caller"]
     H2 --> V["L2OperationsVault"]
@@ -89,7 +87,7 @@ The cross-chain connections in the diagram indicate authentication facts and Pro
 
 | Security Level | Physical Implementation Rules |
 | --- | --- |
-| P0: Protocol Consensus Trust Boundary | L1Origin, L2RequestHub, L1Settlement, HistoryRegistry, Accepted Finality, and Approved Verifier/Routing. Native Source, Request ordering, Official DA/Acceptance of Proof, and Root/Message Identity rules are activated only according to the checked protocol version. |
+| P0: Protocol Consensus Trust Boundary | L1Origin, L2RequestHub, L1Settlement, HistoryRegistry, and Approved Verifier/Routing. Native Source, Request ordering, Official DA/Acceptance of Proof, and Root/Message Identity rules are activated only according to the checked protocol version. |
 | P1: Funds and Irreversible Consumption | Two Source Bridges, Dispatcher, Escrow/Reserve, Asset Registry/Adapter, Factory, L2ETH/FeeLedger, Applicable LegacyTokenController, DepositEscrow, Treasury, L2OperationsVault. Protect all funds and historical claims, paid amounts, identities, and final state |
 | P2: General non-privileged operation | Auxiliary functions that do not hold funds or alter trust boundaries; ordinary parameter management is limited to defined business domains. When co-located with the core system, it follows the highest level of protection. |
 | P3: Immutable Auxiliary | NativeTransfer, historical GenericCaller, and other immutable/dynamic code; historical identities and derived capabilities can still be verified |

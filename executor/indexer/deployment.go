@@ -38,6 +38,9 @@ func (x *Index) ApproveUpgrade(image *genesis.Image, u DeploymentUpgrade) error 
 	route := hub
 	if u.Proxy != hub.Proxy.Account {
 		route = receiver
+		if image.ReceiverAt(u.BlockNumber).Implementation != (genesis.BridgeDeployment{Account: u.Implementation, CodeHash: u.NewCodeHash}) {
+			return errors.New("receiver implementation not authorized at this L1 height")
+		}
 	}
 	if u.Proxy != route.Proxy.Account || u.Implementation == (common.Address{}) || u.NewCodeHash == (common.Hash{}) || u.BlockHash == (common.Hash{}) || u.TransactionHash == (common.Hash{}) || u.BlockNumber <= image.Anchor().Number {
 		return errors.New("invalid bridge deployment approval")

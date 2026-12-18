@@ -6,15 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/executor/publication"
 	"github.com/metisl2/metis/genesis"
-	"github.com/metisl2/metis/internal/abimethod"
-	"github.com/metisl2/metis/internal/jsonfile"
-	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol/bridge"
 )
 
@@ -25,79 +24,56 @@ func (c proofConfig) routeWork() string {
 	return filepath.Dir(c.Network)
 }
 
-func frozenRoute(work string, image *genesis.Image) publication.RouteCheck {
-	return func(ctx context.Context, f publication.FrozenEvidence) (*publication.Retirement, error) {
-		a, err := f.Authentication()
-		if err != nil {
-			return nil, err
-		}
-		d := readyEvidence{AcceptedID: a.Accepted, Checkpoint: a.Checkpoint, Height: a.Height}
-		post, err := verifyDemandPostAnchor(work, image, d)
-		if err != nil {
-			return nil, err
-		}
-		if err := f.Snapshot.MatchAccepted(post); err != nil {
-			return nil, errors.Join(l1source.ErrFinalityConflict, err)
-		}
-		approved, _ := image.AcceptedRoute()
-		if !bytes.Equal(post.RecordABI(approved.SettlementProfile), f.Record) {
-			return nil, errors.New("frozen record differs from AcceptedID")
-		}
-		root, err := bridge.DecodeRootIdentity(f.Root)
-		if err != nil {
-			return nil, err
-		}
-		r, err := jsonfile.Read[publicationRoute](filepath.Join(work, "route.json"))
-		if err != nil {
-			return nil, err
-		}
-		cut, err := r.registeredAnchor(ctx, a.Checkpoint, image.SourceAuthority(), 0)
-		if err != nil {
-			return nil, err
-		}
-		client, err := rpc.DialContext(ctx, r.Execution)
-		if err != nil {
-			return nil, err
-		}
-		defer client.Close()
-		dispatcher, _ := image.RefundDispatchers()
-		at := contractView{client, cut.Execution}
-		if err := at.verifyBindings(ctx, r, approved.Address, dispatcher.Proxy.Account); err != nil {
-			return nil, err
-		}
-		if err := at.verifyFinality(ctx, r.FinalityVerifier, approved, a); err != nil {
-			return nil, err
-		}
-		historical := root.SourceDomain != post.Outbox.Identity || root.RootGlobalCount != post.Outbox.Count
-		if historical || len(a.Opening.Account) != 0 || len(a.Opening.Count) != 0 || len(a.Opening.Root) != 0 {
-			outbox, code, err := at.outbox(ctx, dispatcher.Proxy.Account)
-			if err != nil {
-				return nil, err
-			}
-			_, err = verifyOutboxOpening(post.ExecutionRoot, outbox, code, root, a.Opening)
-			return nil, err
-		}
-		return nil, nil
+// The checkpoint is a witness for archival eligibility, not part of a RootRef.
+func nativeRecord(work string, image *genesis.Image, id common.Hash) (checkpoint.VerifiedAccepted, error) {
+	dir := filepath.Join(work, "accepted-finality")
+	names, err := filepath.Glob(filepath.Join(dir, id.Hex()+".*.evidence.json"))
+	if err != nil {
+		return checkpoint.VerifiedAccepted{}, err
 	}
+	var faults []error
+	for _, name := range names {
+		var cp common.Hash
+		if err := cp.UnmarshalText([]byte(strings.Split(filepath.Base(name), ".")[1])); err != nil {
+			continue
+		}
+		post, err := l1sync.NativeAccepted(filepath.Join(work, "route.json"), dir, image, id, cp)
+		if err == nil {
+			return post, nil
+		}
+		faults = append(faults, err)
+	}
+	return checkpoint.VerifiedAccepted{}, errors.Join(append(faults, fmt.Errorf("missing authenticated Accepted evidence for %s", id))...)
 }
 
-func (v contractView) verifyBindings(ctx context.Context, r publicationRoute, settlement, dispatcher common.Address) error {
-	for _, check := range []struct {
-		contract, expected common.Address
-		method             abimethod.Method
-	}{
-		{dispatcher, r.Finality, finalityMethod},
-		{r.Finality, settlement, settlementMethod},
-		{r.Finality, r.FinalityVerifier, verifierMethod},
-		{settlement, r.Registry, historyRegistryMethod},
-	} {
-		raw, err := v.call(ctx, check.contract, check.method, nil)
+func frozenRoute(work string, image *genesis.Image) publication.RouteCheck {
+	return func(ctx context.Context, f publication.FrozenEvidence) error {
+		post, err := nativeRecord(work, image, f.Proof.AcceptedID)
 		if err != nil {
 			return err
 		}
-		if check.expected == (common.Address{}) || !bytes.Equal(raw, common.LeftPadBytes(check.expected[:], common.HashLength)) {
-			return fmt.Errorf("frozen route differs at %s", check.method.Signature)
+		if post.H != f.Snapshot.Head.H {
+			return errors.New("staged height differs from verified Accepted")
 		}
+		if err = f.Snapshot.MatchFinalized(post); err != nil {
+			return err
+		}
+		return verifyFrozen(image, post, f)
 	}
-	return nil
+}
+
+func verifyFrozen(image *genesis.Image, post checkpoint.VerifiedAccepted, f publication.FrozenEvidence) error {
+	p := f.Proof
+	if p.Height != post.H {
+		return errors.New("frozen proof differs from Accepted height")
+	}
+	approved, _ := image.AcceptedRoute()
+	if err := post.CheckID(approved, p.AcceptedID); err != nil {
+		return err
+	}
+	if !bytes.Equal(post.RecordABI(approved.SettlementProfile), f.Record) {
+		return errors.New("frozen record differs from AcceptedID")
+	}
+	opening := bridge.OutboxOpening{Account: p.OutboxAccount, Count: p.Tree.Count, Root: p.Tree.Root}
+	return image.VerifyAcceptedRoot(post, f.Root, opening)
 }

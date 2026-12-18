@@ -104,7 +104,7 @@ const external = {
     backendJournalSchema: id("journal schema"),
   },
 };
-const history = getContractAddress({ from: deployer, nonce: BigInt(external.nonce) });
+const history = getContractAddress({ from: deployer, nonce: BigInt(external.nonce) + 1n });
 external.settlementProfile = productionProfile(external, history).profile;
 const adapter = JSON.parse(
   readFileSync("contracts/out/ProfiledVerifierFixture.sol/ProfiledVerifierFixture.json"),
@@ -128,7 +128,6 @@ const deployAdapter = async (profile) => {
   return { address, codeHash: keccak256(await client.getCode({ address })) };
 };
 external.rangeVerifier = await deployAdapter(external.settlementProfile);
-external.finalityVerifier = await deployAdapter(external.settlementProfile);
 const wrongProfileVerifier = await deployAdapter(config.settlementProfile);
 await assert.rejects(
   plan("missing-program", { ...external, settlementProgram: undefined }),
@@ -139,14 +138,7 @@ await assert.rejects(
   /Foundry settlement failed/,
 );
 await assert.rejects(
-  plan("development-finality", {
-    ...external,
-    finalityVerifier: fixture.contracts.FinalityVerifier,
-  }),
-  /Foundry settlement failed/,
-);
-await assert.rejects(
-  plan("wrong-finality-profile", { ...external, finalityVerifier: wrongProfileVerifier }),
+  plan("wrong-range-profile", { ...external, rangeVerifier: wrongProfileVerifier }),
   /Foundry settlement failed/,
 );
 for (const [name, overrides] of Object.entries({
@@ -224,7 +216,24 @@ await assert.rejects(run("export", join(work, "external"), { url }), /pending ow
 assert(!existsSync(record("external")));
 await transfer(zeroAddress);
 const verified = await run("export", join(work, "external"), { url, file: journal });
-assert(verified.contracts.RangeVerifier.reused && verified.contracts.FinalityVerifier.reused);
+assert(verified.contracts.RangeVerifier.reused);
+for (const [base, deployed, offset] of [
+  [0, fixture, 4],
+  [external.nonce, verified, 3],
+]) {
+  const { HistoryRegistryImplementation, HistoryRegistry, Settlement } = deployed.contracts;
+  for (const [entry, position] of [
+    [HistoryRegistryImplementation, 0],
+    [HistoryRegistry, 1],
+    [Settlement, offset],
+  ]) {
+    assert.equal(
+      entry.address.toLowerCase(),
+      getContractAddress({ from: deployer, nonce: BigInt(base + position) }).toLowerCase(),
+    );
+  }
+  assert.equal(HistoryRegistry.adminOwner.toLowerCase(), upgradeOwner.toLowerCase());
+}
 assert.deepEqual(await run("export", join(work, "external"), { url }), verified);
 const productionPlanPath = join(work, "external", "plan.json");
 const productionPlan = readFileSync(productionPlanPath);
@@ -248,7 +257,7 @@ const bridge = {
   l2OutboxInstance,
   genesisHeight: 0,
   settlementDirectory: join(work, "development"),
-  finality: fixture.contracts.AcceptedFinality.address,
+  settlement: fixture.contracts.Settlement.address,
   epochCapacity: 3,
   maxTargetGas: 160000,
   maxDataBytes: 4096,
@@ -289,7 +298,7 @@ const full = {
   development: false,
   nonce: await nonce(),
   settlementDirectory: join(work, "external"),
-  finality: verified.contracts.AcceptedFinality.address,
+  settlement: verified.contracts.Settlement.address,
   metis: suite.contracts.METIS,
 };
 await assert.rejects(
@@ -298,7 +307,7 @@ await assert.rejects(
     {
       ...full,
       settlementDirectory: join(work, "development"),
-      finality: fixture.contracts.AcceptedFinality.address,
+      settlement: fixture.contracts.Settlement.address,
     },
     "bridge",
   ),
@@ -389,7 +398,12 @@ try {
   assert.equal(await nonce(), completedNonce);
   assert.equal(await client.getBalance({ address: owner }), balanceBefore + 19n);
   const recovered = JSON.parse(readFileSync(record("recovery")));
-  assert.equal(recovered.contracts.HistoryRegistry.transactionHash, first);
+  assert.equal(recovered.contracts.HistoryRegistryImplementation.transactionHash, first);
+  assert.notEqual(recovered.contracts.HistoryRegistry.transactionHash, first);
+  assert.equal(
+    recovered.contracts.HistoryRegistry.implementation.toLowerCase(),
+    recovered.contracts.HistoryRegistryImplementation.address.toLowerCase(),
+  );
 } finally {
   proxy.close();
 }

@@ -1,0 +1,146 @@
+package l1sync
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/ethereum/go-ethereum/rpc"
+
+	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/l1source/checkpoint"
+)
+
+type registryEvidence struct {
+	Finality l1source.Evidence
+	Registry checkpoint.RegistryOpening
+}
+
+func registryProof(ctx context.Context, client *rpc.Client, hash common.Hash, r checkpoint.RegistryRoute, key common.Hash) (checkpoint.RegistryOpening, error) {
+	var p checkpoint.RegistryOpening
+	at := rpc.BlockNumberOrHashWithHash(hash, true)
+	err := request(ctx, func(ctx context.Context) error {
+		if err := client.CallContext(ctx, &p.Proxy, "eth_getProof", r.Registry, []common.Hash{checkpoint.ImplementationSlot, key}, at); err != nil {
+			return err
+		}
+		return client.CallContext(ctx, &p.Implementation, "eth_getProof", r.RegistryImplementation, []common.Hash{}, at)
+	})
+	return p, err
+}
+
+// CollectRegistry pins both account proofs to one authenticated execution state.
+// A mined transaction alone never completes this operation.
+func CollectRegistry(parent context.Context, path, dir string, image *genesis.Image, id common.Hash, wait time.Duration) error {
+	r, err := readRoute(path, image)
+	if err != nil {
+		return err
+	}
+	endpoints, err := jsonfile.Read[struct{ Beacon, Execution string }](path)
+	if err != nil {
+		return err
+	}
+	ref := l1source.Reference{BeaconURL: endpoints.Beacon, ExecutionURL: endpoints.Execution}
+	ctx, cancel := context.WithTimeout(parent, wait)
+	defer cancel()
+	el, err := openExecution(ctx, ref)
+	if err != nil {
+		return err
+	}
+	defer el.Close()
+	key := checkpoint.RegistrationSlot(id)
+	for {
+		h, a, err := ref.FinalizedEvidence(ctx, image.SourceAuthority())
+		if err != nil && !errors.Is(err, l1source.ErrReferencePending) {
+			return err
+		}
+		if err == nil && a.Number >= r.FromBlock {
+			found, err := collectRegistration(ctx, el, r, a, h.Evidence, key, filepath.Join(dir, id.Hex()+".registry.json"))
+			if err != nil || found {
+				return err
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return errors.Join(ctx.Err(), l1source.ErrReferencePending)
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+// NativeAccepted authenticates a retained endpoint without relying on RPC,
+// a wallet submission, an installed L2 tip or a task status.
+func NativeAccepted(path, dir string, image *genesis.Image, id, cp common.Hash) (checkpoint.VerifiedAccepted, error) {
+	var empty checkpoint.VerifiedAccepted
+	r, err := readRoute(path, image)
+	if err != nil {
+		return empty, err
+	}
+	index, err := readNativeOpening(dir, id, cp)
+	if err != nil {
+		return empty, err
+	}
+	_, target, err := index.verify(image.SourceAuthority(), r)
+	return target, err
+}
+
+func readNativeOpening(dir string, id, cp common.Hash) (publicationIndex, error) {
+	var empty publicationIndex
+	reg, err := jsonfile.Read[registryEvidence](filepath.Join(dir, cp.Hex()+".registry.json"))
+	if err != nil {
+		return empty, err
+	}
+	index := publicationIndex{Finality: reg.Finality, Registry: reg.Registry, AcceptedID: id, RegisteredID: cp}
+	index.Registration, err = jsonfile.Read[checkpoint.Registration](filepath.Join(dir, cp.Hex()+".registration.json"))
+	if err != nil {
+		return empty, err
+	}
+	index.Target, err = jsonfile.Read[checkpoint.AcceptedEvidence](filepath.Join(dir, id.Hex()+"."+cp.Hex()+".evidence.json"))
+	if err != nil {
+		return empty, err
+	}
+	return index, nil
+}
+
+func collectRegistration(ctx context.Context, el *ethclient.Client, r route, a l1source.Anchor, evidence l1source.Evidence, key common.Hash, dest string) (bool, error) {
+	historical := r.At(a.Number)
+	p, err := registryProof(ctx, el.Client(), a.Execution, historical, key)
+	if err != nil {
+		return false, err
+	}
+	ok, err := historical.Verify(a.State, key, p)
+	if err != nil || !ok {
+		return false, err
+	}
+	binding, err := call(ctx, el, r, a.Execution, historyRegistryMethod)
+	if err != nil {
+		return false, err
+	}
+	if len(binding) != common.HashLength || common.Hash(binding) != common.BytesToHash(r.Registry[:]) {
+		return false, errors.New("unapproved settlement registry binding")
+	}
+	return true, storeRegistration(dest, registryEvidence{evidence, p})
+}
+
+func storeRegistration(dest string, proof registryEvidence) error {
+	raw, err := json.Marshal(proof)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(dest), ".registry-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	_, err = tmp.Write(raw)
+	if err = errors.Join(err, tmp.Sync(), tmp.Close()); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), dest)
+}

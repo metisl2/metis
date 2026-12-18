@@ -53,6 +53,7 @@ const tree = {
     archive: { serve: null, "fetch-blob": null },
     inputs: { export: null, pin: null, unpin: null, release: null },
     settlement: {
+      "verify-registration": null,
       publications: { collect: null, verify: null },
       checkpoint: { build: null, verify: null, "verify-accepted": null, "verify-block": null },
     },
@@ -63,7 +64,7 @@ const tree = {
     status: null,
     index: { metis: null, ethereum: null },
     publication: { publish: null, rebuild: null },
-    proof: { open: null, "verify-registration": null },
+    proof: { open: null },
     tx: { ...tx, cancel: null },
     "refund-candidate": null,
     reserve: { list: null, recover: null },
@@ -188,6 +189,25 @@ for (const mode of ["safe", "finalized"]) {
 }
 execute("metis-node", ["history", "prune-signatures", "--from", "1"], /unknown flag/);
 execute("metis-node", ["history", "prune-signatures", "--datadir="], /--datadir is required/);
+execute(
+  "metis-executor",
+  [
+    "proof",
+    "open",
+    "--network",
+    "n",
+    "--route=",
+    "--origin",
+    "http://localhost",
+    "--ref",
+    "r",
+    "--source-domain",
+    "domain",
+    "--nonce",
+    "0",
+  ],
+  /network and route must both be nonempty/,
+);
 execute("metis-node", ["proof", "verify", "c", "j", "a", "--network", "n"], /must all be set/);
 execute(
   "metis-node",
@@ -213,6 +233,11 @@ execute(
   /nonempty .*--datadir/,
 );
 execute("metis-key", ["native", "public", "--instance", "n"], /at least one of the flags/);
+execute(
+  "metis-da",
+  ["settlement", "verify-registration", "--work", "absent"],
+  /required.*accepted-id.*checkpoint-id/,
+);
 execute("metis-executor", ["index", "ethereum", "--through", "1"], /unknown flag/);
 const finalizedHelp = execute("metis-node", ["replay", "finalized", "--help"]);
 assert.match(finalizedHelp, /at least one of --archive-config and --l1-references/);

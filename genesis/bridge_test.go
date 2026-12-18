@@ -31,7 +31,8 @@ func TestGenericBridgeGenesis(t *testing.T) {
 	}
 	bridge := &GenericBridge{
 		L1METISToken: common.HexToAddress("0x7890"), L1ChainID: authority.Chain.ChainID.Uint64(),
-		Settlement: route, Hub: route, Receiver: route, SettlementInstance: common.HexToHash("0x44"), SettlementProfile: common.HexToHash("0x55"),
+		ReceiverUpgrade: BridgeUpgrade{ActivationBlock: 100, Implementation: BridgeDeployment{common.Address{3}, common.Hash{5}}},
+		Settlement:      route, Hub: route, Receiver: route, HistoryRegistry: route, HistoryInstance: common.Hash{7}, HistoryProfile: common.Hash{8}, SettlementInstance: common.HexToHash("0x44"), SettlementProfile: common.HexToHash("0x55"),
 		L1OutboxInstance: common.HexToHash("0x66"), L2OutboxInstance: common.HexToHash("0x77"),
 		EpochCapacity: 300, MaxTargetGas: 100000, MaxDataBytes: 4096, FixedFeeWei: new(big.Int).Lsh(big.NewInt(1), 200),
 	}
@@ -67,24 +68,36 @@ func TestGenericBridgeGenesis(t *testing.T) {
 		t.Fatal("missing EndBlock domain")
 	}
 
-	// An operator can pair the approved EL dump with a different fee schedule.
-	// The installed Outbox must agree with the published manifest.
-	manifest := i.manifest
-	manifest.GenericBridge.FixedFeeWei = big.NewInt(14)
-	for name, value := range map[string]any{"manifest.json": manifest, "commitments.json": i.Commitments} {
-		raw, err := json.Marshal(value)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(network, name), raw, 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	mixed, err := BuildApproved(network, "")
-	if err == nil {
-		err = mixed.Install(t.TempDir())
-	}
-	if err == nil || !strings.Contains(err.Error(), "baseFee() differs") {
-		t.Fatalf("accepted mismatched bridge fee or failed for another reason: %v", err)
+	// Approval and the installed EL dump must describe the same L1 route.
+	for _, test := range []struct {
+		name, message string
+		mutate        func(*GenericBridge)
+	}{
+		{"fee", "baseFee() differs", func(b *GenericBridge) { b.FixedFeeWei = big.NewInt(14) }},
+		{"activation", "receiver schedule differs", func(b *GenericBridge) { b.ReceiverUpgrade.ActivationBlock++ }},
+		{"implementation", "receiver schedule differs", func(b *GenericBridge) { b.Receiver.Implementation.CodeHash[0] ^= 1 }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			manifest := i.manifest
+			b := *manifest.GenericBridge
+			test.mutate(&b)
+			manifest.GenericBridge = &b
+			for name, value := range map[string]any{"manifest.json": manifest, "commitments.json": i.Commitments} {
+				raw, err := json.Marshal(value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(network, name), raw, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mixed, err := BuildApproved(network, "")
+			if err == nil && test.name == "fee" {
+				err = mixed.Install(t.TempDir())
+			}
+			if err == nil || !strings.Contains(err.Error(), test.message) {
+				t.Fatalf("approved a mismatched bridge or failed for another reason: %v", err)
+			}
+		})
 	}
 }

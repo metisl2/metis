@@ -4,15 +4,7 @@ import { parseProtocolJSON, stringifyProtocolJSON } from "./protocol-json.mjs";
 import { checkpointRecoveryCommand } from "../go-command.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import {
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-  existsSync,
-} from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -182,32 +174,19 @@ export async function requestAcceptedFinalityEvidence(
         { encoding: "utf8" },
       ),
     );
-    if (!existsSync(target)) renameSync(candidate, target);
+    renameSync(candidate, target);
     renameSync(inputReg, regPath);
   } finally {
     rmSync(staging, { recursive: true, force: true });
   }
-  const publicValues = finalityValues(route, checkpoint, id);
-  const result = {
-    acceptedID: id,
-    checkpoint,
-    verified,
-    publicValues,
-    proof: keccak256(publicValues),
-  };
-  write(target.replace(".evidence.json", ".result.json"), result);
-  return result;
-}
-export function finalityValues(route, checkpoint, acceptedID) {
-  return encodeAbiParameters(
-    parseAbiParameters("bytes32,address,bytes32,bytes32,bytes32,bytes32"),
-    [route.network, route.address, route.instance, route.settlementProfile, checkpoint, acceptedID],
-  );
+  return { acceptedID: id, checkpoint, verified };
 }
 export function getAcceptedFinalityEvidence(dir, id, checkpoint) {
   const p = file(dir, id, checkpoint);
   return {
-    ...json(p.replace(".evidence.json", ".result.json")),
+    acceptedID: id,
+    checkpoint,
+    registry: json(join(dir, checkpoint + ".registry.json")),
     registration: json(join(dir, checkpoint + ".registration.json")),
     evidence: json(p),
   };

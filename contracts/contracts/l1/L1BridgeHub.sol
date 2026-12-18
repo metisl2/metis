@@ -11,7 +11,7 @@ import {BridgeCodec as B} from "../shared/bridge/BridgeCodec.sol";
 import {EpochIMT} from "../shared/proofs/EpochIMT.sol";
 import {HistoricalDeployment} from "../shared/proofs/HistoricalDeployment.sol";
 import {StateProof} from "../shared/proofs/StateProof.sol";
-import {L1AcceptedFinalityVerifier} from "./L1AcceptedFinalityVerifier.sol";
+import {L1Settlement} from "./L1Settlement.sol";
 import {AcceptedRecord} from "./SettlementRange.sol";
 import {L1BridgeEscrow} from "./L1BridgeEscrow.sol";
 
@@ -22,8 +22,8 @@ contract L1BridgeHub is GenericOutbox, Ownable2StepUpgradeable {
     AssetMappingRegistry private immutable assetRegistry;
     /// @notice Ethereum custody contract for source-side principal and ETH service fees.
     L1BridgeEscrow public immutable escrow;
-    /// @notice Authenticator used to accept finalized Metis receiver state.
-    L1AcceptedFinalityVerifier public immutable finality;
+    /// @notice Settlement proxy used to authenticate Metis receiver state.
+    L1Settlement public immutable settlement;
     /// @notice Approved Metis Dispatcher account used for receive-preparation proofs.
     address public immutable receiver;
     /// @notice Approved code hash of the Metis receiver.
@@ -33,16 +33,16 @@ contract L1BridgeHub is GenericOutbox, Ownable2StepUpgradeable {
     bytes32 private transient feeMessage;
     uint256 private transient feeAmount;
     bool private transient lockingFee;
-    /// @notice Records the source domain and finalized Accepted ID that enabled Generic sending.
+    /// @notice Records the source domain and Accepted ID that enabled Generic sending.
     /// @param sourceDomain Domain enabled for Generic sending.
-    /// @param acceptedID Finalized Accepted ID proving receiver preparation.
+    /// @param acceptedID Accepted ID proving receiver preparation.
     event SendEnabled(bytes32 indexed sourceDomain, bytes32 indexed acceptedID);
 
     /// @dev Bridge dependencies, bootstrap height and Generic message limits for the implementation.
     struct Config {
         AssetMappingRegistry registry;
         L1BridgeEscrow escrow;
-        L1AcceptedFinalityVerifier finality;
+        L1Settlement settlement;
         address receiver;
         uint64 genesisExecutionHeight;
         uint64 maxTargetGas;
@@ -51,20 +51,19 @@ contract L1BridgeHub is GenericOutbox, Ownable2StepUpgradeable {
 
     /// @notice Bind the implementation to the Ethereum-to-Metis route and optional Outbox successor.
     /// @param descriptor Initially deployed source domain descriptor.
-    /// @param cfg Registry, escrow, finality, receiver and source limits.
+    /// @param cfg Registry, escrow, settlement, receiver and source limits.
     /// @param transition Optional execution-height successor schedule.
     constructor(B.SourceDomain memory descriptor, Config memory cfg, InstanceTransition memory transition)
         GenericOutbox(descriptor, cfg.maxTargetGas, cfg.maxDataBytes, transition)
     {
         require(
             descriptor.direction == B.Direction.EthereumToMetis && address(cfg.escrow) != address(0)
-                && cfg.receiver != address(0)
-                && cfg.finality.settlement().network() == descriptor.targetNetworkInstanceId,
+                && cfg.receiver != address(0) && cfg.settlement.network() == descriptor.targetNetworkInstanceId,
             InvalidSend()
         );
         assetRegistry = cfg.registry;
         escrow = cfg.escrow;
-        finality = cfg.finality;
+        settlement = cfg.settlement;
         receiver = cfg.receiver;
         genesisExecutionHeight = cfg.genesisExecutionHeight;
         _disableInitializers();
@@ -114,7 +113,7 @@ contract L1BridgeHub is GenericOutbox, Ownable2StepUpgradeable {
     /// @notice As owner, enable Generic sending after proving that the Metis receiver prepared the domain.
     /// @param domain Source domain to enable.
     /// @param height Accepted consensus endpoint used for the proof.
-    /// @param accepted Finalized Accepted ID at that endpoint.
+    /// @param accepted Accepted ID at that endpoint.
     /// @param accountProof Metis receiver account proof.
     /// @param preparedProof Proof of the receiver's Generic preparation slot.
     function enableSending(
@@ -136,7 +135,7 @@ contract L1BridgeHub is GenericOutbox, Ownable2StepUpgradeable {
     /// @param asset Asset identifier.
     /// @param version Mapping version.
     /// @param height Accepted consensus endpoint used for the proof.
-    /// @param accepted Finalized Accepted ID at that endpoint.
+    /// @param accepted Accepted ID at that endpoint.
     /// @param accountProof Metis receiver account proof.
     /// @param preparedProof Proof of the receiver's asset preparation slot.
     function enableAssetSending(
@@ -154,9 +153,9 @@ contract L1BridgeHub is GenericOutbox, Ownable2StepUpgradeable {
         _enableAsset(domain, asset, version, bytes32(commitment));
     }
 
-    /// @notice Open the approved Metis receiver account under a finalized post-genesis Accepted anchor.
+    /// @notice Open the approved Metis receiver account under a post-genesis Accepted anchor.
     /// @param height Accepted consensus endpoint.
-    /// @param accepted Expected finalized Accepted ID.
+    /// @param accepted Expected Accepted ID.
     /// @param accountProof Receiver account opening under the Accepted execution state root.
     /// @return Authenticated receiver storage root.
     function remoteReceiverStorageRoot(uint64 height, bytes32 accepted, bytes[] calldata accountProof)
@@ -164,12 +163,8 @@ contract L1BridgeHub is GenericOutbox, Ownable2StepUpgradeable {
         view
         returns (bytes32)
     {
-        (AcceptedRecord memory record, bytes32 id) = finality.settlement().readAcceptedRecord(height);
-        require(
-            id == accepted && finality.isAcceptedFinalized(id)
-                && record.postAnchor.executionHeight > genesisExecutionHeight,
-            InvalidSend()
-        );
+        (AcceptedRecord memory record, bytes32 id) = settlement.readAcceptedRecord(height);
+        require(id == accepted && record.postAnchor.executionHeight > genesisExecutionHeight, InvalidSend());
         return HistoricalDeployment.storageRoot(
             HistoricalDeployment.Deployment(receiver, receiverCodeHash),
             record.postAnchor.executionStateRoot,

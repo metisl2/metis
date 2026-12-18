@@ -15,7 +15,6 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient"
-	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/da"
@@ -67,7 +66,7 @@ type publicationIndex struct {
 	Finality                 l1source.Evidence
 	RegisteredID, AcceptedID common.Hash
 	Registration             checkpoint.Registration
-	Registry                 checkpoint.AccountOpening
+	Registry                 checkpoint.RegistryOpening
 	Target                   checkpoint.AcceptedEvidence
 	Ranges                   []publicationRange
 }
@@ -123,20 +122,19 @@ func acceptedRange(event abi.Event, log types.Log) (start, end uint64, parent, p
 	return
 }
 
-func (index publicationIndex) verify(image *genesis.Image, r route) (l1source.Anchor, checkpoint.VerifiedAccepted, error) {
-	auth := image.SourceAuthority()
+func (index publicationIndex) verify(auth l1source.Authority, r route) (l1source.Anchor, checkpoint.VerifiedAccepted, error) {
 	final, err := l1source.Authenticate(auth, index.Finality)
 	if err != nil {
 		return final, checkpoint.VerifiedAccepted{}, err
 	}
-	ok, err := verifyRegistryOpening(final.State, r, checkpoint.RegistrationSlot(index.RegisteredID), index.Registry)
+	if final.Number < r.FromBlock {
+		return final, checkpoint.VerifiedAccepted{}, errors.New("registration predates deployment")
+	}
+	ok, err := r.At(final.Number).Verify(final.State, checkpoint.RegistrationSlot(index.RegisteredID), index.Registry)
 	if err != nil || !ok {
 		return final, checkpoint.VerifiedAccepted{}, errors.Join(err, errors.New("missing authenticated HistoryRegistry registration"))
 	}
-	if index.Registration.Network != auth.Genesis {
-		return final, checkpoint.VerifiedAccepted{}, errors.New("wrong L1 registration network")
-	}
-	anchor, err := index.Registration.Anchor(index.RegisteredID, auth.GloasEpoch, auth.Preset)
+	anchor, err := r.Anchor(index.Registration, index.RegisteredID, auth)
 	if err != nil {
 		return final, checkpoint.VerifiedAccepted{}, err
 	}
@@ -184,14 +182,11 @@ func CollectPublications(ctx context.Context, image *genesis.Image, routeFile, r
 	if err != nil {
 		return err
 	}
-	err = request(ctx, func(ctx context.Context) error {
-		return el.Client().CallContext(ctx, &index.Registry, "eth_getProof", r.Registry,
-			[]common.Hash{checkpoint.RegistrationSlot(registered)}, rpc.BlockNumberOrHashWithHash(final.Execution, true))
-	})
+	index.Registry, err = registryProof(ctx, el.Client(), final.Execution, r.At(final.Number), checkpoint.RegistrationSlot(registered))
 	if err != nil {
 		return err
 	}
-	_, target, err := index.verify(image, r)
+	_, target, err := index.verify(image.SourceAuthority(), r)
 	if err != nil {
 		return err
 	}
@@ -458,7 +453,7 @@ func verifyPublishedHistory(ctx context.Context, image *genesis.Image, routeFile
 	if err != nil {
 		return nil, err
 	}
-	final, target, err := index.verify(image, r)
+	final, target, err := index.verify(image.SourceAuthority(), r)
 	if err != nil {
 		return nil, err
 	}

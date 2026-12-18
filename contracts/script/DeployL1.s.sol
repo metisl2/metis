@@ -12,7 +12,6 @@ import {AssetMappingRegistry} from "../contracts/shared/bridge/AssetMappingRegis
 import {L1BridgeHub} from "../contracts/l1/L1BridgeHub.sol";
 import {L1BridgeEscrow} from "../contracts/l1/L1BridgeEscrow.sol";
 import {L1BridgeDispatcher} from "../contracts/l1/L1BridgeDispatcher.sol";
-import {L1AcceptedFinalityVerifier} from "../contracts/l1/L1AcceptedFinalityVerifier.sol";
 import {L1Settlement} from "../contracts/l1/L1Settlement.sol";
 import {
     SettlementProgram,
@@ -104,8 +103,8 @@ contract DeployL1 is Script {
     }
 
     function settlement() external stage {
-        address history = deploy(
-            "HistoryRegistry",
+        address historyImpl = deploy(
+            "HistoryRegistryImplementation",
             "HistoryRegistry",
             abi.encode(
                 configHash(".genesisHash"),
@@ -115,6 +114,7 @@ contract DeployL1 is Script {
                 configUint64(".slotsPerEpoch")
             )
         );
+        address history = proxy("HistoryRegistry", historyImpl, abi.encodeWithSignature("historyProfile()"));
         address range = development
             ? deploy("RangeVerifier", "DevelopmentProofFixtures", "")
             : externalContract("RangeVerifier", ".rangeVerifier");
@@ -143,7 +143,7 @@ contract DeployL1 is Script {
             )
         );
         // Development deploys a fresh range verifier. Production reuses the approved adapter.
-        address expectedProxy = predicted(development ? 3 : 2);
+        address expectedProxy = predicted(development ? 4 : 3);
         bytes32 instance = settlementInstanceID(block.chainid, configHash(".genesisHash"), expectedProxy);
         bytes32[] memory anchor = vm.parseJsonBytes32Array(cfg, ".anchor");
         uint256[] memory starts = vm.parseJsonUintArray(cfg, ".profileStarts");
@@ -169,10 +169,6 @@ contract DeployL1 is Script {
             )
         );
         require(target == expectedProxy, "settlement proxy address");
-        address verifier = development
-            ? deploy("FinalityVerifier", "DevelopmentProofFixtures", "")
-            : externalContract("FinalityVerifier", ".finalityVerifier");
-        deploy("AcceptedFinality", "L1AcceptedFinalityVerifier", abi.encode(target, verifier));
         address[] memory publishers = vm.parseJsonAddressArray(cfg, ".publishers");
         address[] memory provers = vm.parseJsonAddressArray(cfg, ".provers");
         for (uint256 i; i < publishers.length; ++i) {
@@ -208,7 +204,7 @@ contract DeployL1 is Script {
     }
 
     function bridge() external stage {
-        address finality = configAddress(".finality");
+        L1Settlement target = L1Settlement(configAddress(".settlement"));
         B.SourceDomain memory e2m = B.SourceDomain(
             block.chainid,
             configHash(".genesisHash"),
@@ -245,7 +241,7 @@ contract DeployL1 is Script {
                 L1BridgeHub.Config(
                     AssetMappingRegistry(registry),
                     L1BridgeEscrow(payable(escrow)),
-                    L1AcceptedFinalityVerifier(finality),
+                    target,
                     L2_BRIDGE_DISPATCHER,
                     configUint64(".genesisHeight"),
                     configUint64(".maxTargetGas"),
@@ -281,7 +277,7 @@ contract DeployL1 is Script {
                 m2e,
                 capacity,
                 factory,
-                finality,
+                target,
                 configUint64(".genesisHeight"),
                 registry,
                 hub,

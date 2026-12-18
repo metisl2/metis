@@ -22,31 +22,31 @@ import {GenericCallerFactory} from "../shared/bridge/GenericCallerFactory.sol";
 import {HistoricalDeployment} from "../shared/proofs/HistoricalDeployment.sol";
 import {OutboxStorage} from "../shared/proofs/OutboxStorage.sol";
 import {AcceptedRecord, OutboxCheckpoint} from "./SettlementRange.sol";
-import {L1AcceptedFinalityVerifier} from "./L1AcceptedFinalityVerifier.sol";
+import {L1Settlement} from "./L1Settlement.sol";
 
-/// @notice Delivers Metis-to-Ethereum messages against finalized Outbox commitments and pays authenticated refunds.
+/// @notice Delivers Metis-to-Ethereum messages against accepted Outbox commitments and pays authenticated refunds.
 contract L1BridgeDispatcher is GenericDelivery, Ownable2StepUpgradeable {
     AssetMappingRegistry private immutable assetRegistry;
     L1BridgeHub private immutable localHub;
     L1BridgeEscrow private immutable escrow;
-    /// @notice Authenticator for Accepted records used by this dispatcher.
-    L1AcceptedFinalityVerifier public immutable finality;
+    /// @notice Settlement proxy storing the Accepted records used by this dispatcher.
+    L1Settlement public immutable settlement;
     /// @notice Metis genesis execution height excluded from receive preparation.
     uint64 public immutable genesisExecutionHeight;
     /// @notice Approved historical Metis Outbox account.
     address public immutable outbox;
     /// @notice Approved code hash for historical Outbox account proofs.
     bytes32 public outboxCodeHash;
-    /// @notice Records the domain and finalized Accepted ID used to prepare Generic receiving.
+    /// @notice Records the domain and Accepted ID used to prepare Generic receiving.
     /// @param sourceDomain Domain prepared for Generic receiving.
-    /// @param acceptedID Finalized post-genesis Accepted record used for preparation.
+    /// @param acceptedID Post-genesis Accepted record used for preparation.
     event ReceivePrepared(bytes32 indexed sourceDomain, bytes32 indexed acceptedID);
 
     /// @notice Bind the implementation to the Metis-to-Ethereum route, proof sources and custody contracts.
     /// @param source Initially deployed source domain descriptor.
     /// @param capacity Maximum leaves per source epoch.
     /// @param factory Source-scoped Caller factory.
-    /// @param finality_ Accepted finality authenticator.
+    /// @param settlement_ Approved Settlement proxy.
     /// @param genesisE Metis genesis execution height.
     /// @param registry Local asset mapping registry.
     /// @param hub Local source Hub used to authenticate refunds and identify escrow.
@@ -56,7 +56,7 @@ contract L1BridgeDispatcher is GenericDelivery, Ownable2StepUpgradeable {
         B.SourceDomain memory source,
         uint64 capacity,
         GenericCallerFactory factory,
-        L1AcceptedFinalityVerifier finality_,
+        L1Settlement settlement_,
         uint64 genesisE,
         AssetMappingRegistry registry,
         L1BridgeHub hub,
@@ -65,10 +65,10 @@ contract L1BridgeDispatcher is GenericDelivery, Ownable2StepUpgradeable {
     ) GenericDelivery(source, capacity, factory, transition) {
         require(
             source.direction == B.Direction.MetisToEthereum && source.targetChainId == block.chainid
-                && finality_.settlement().network() == source.sourceNetworkInstanceId && historicalOutbox != address(0),
+                && settlement_.network() == source.sourceNetworkInstanceId && historicalOutbox != address(0),
             InvalidDelivery()
         );
-        finality = finality_;
+        settlement = settlement_;
         genesisExecutionHeight = genesisE;
         assetRegistry = registry;
         localHub = hub;
@@ -95,40 +95,40 @@ contract L1BridgeDispatcher is GenericDelivery, Ownable2StepUpgradeable {
         revert OwnableInvalidOwner(address(0));
     }
 
-    /// @dev Load the Accepted record at the given height and check its identifier and finality.
-    function _finalized(uint64 height, bytes32 id) private view returns (AcceptedRecord memory record) {
+    /// @dev Load the Accepted record at the given height and check its identifier.
+    function _accepted(uint64 height, bytes32 id) private view returns (AcceptedRecord memory record) {
         bytes32 actual;
-        (record, actual) = finality.settlement().readAcceptedRecord(height);
-        require(id == actual && finality.isAcceptedFinalized(actual), InvalidDelivery());
+        (record, actual) = settlement.readAcceptedRecord(height);
+        require(id == actual, InvalidDelivery());
     }
 
-    /// @notice As owner, permanently prepare a source domain for Generic receiving using finalized post-genesis
+    /// @notice As owner, permanently prepare a source domain for Generic receiving using post-genesis
     ///         settlement evidence.
     /// @param domain Source domain to prepare.
     /// @param height Accepted consensus endpoint.
-    /// @param id Finalized Accepted ID at that endpoint.
+    /// @param id Accepted ID at that endpoint.
     function enableReceiving(bytes32 domain, uint64 height, bytes32 id) external onlyOwner {
         require(
-            !receivePrepared(domain) && _finalized(height, id).postAnchor.executionHeight > genesisExecutionHeight,
+            !receivePrepared(domain) && _accepted(height, id).postAnchor.executionHeight > genesisExecutionHeight,
             InvalidDelivery()
         );
         _prepare(domain);
         emit ReceivePrepared(domain, id);
     }
 
-    /// @notice As owner, prepare a registered asset mapping for receiving using finalized post-genesis settlement
+    /// @notice As owner, prepare a registered asset mapping for receiving using post-genesis settlement
     ///         evidence.
     /// @param domain Source domain to prepare.
     /// @param asset Asset identifier.
     /// @param version Mapping version.
     /// @param height Accepted consensus endpoint.
-    /// @param id Finalized Accepted ID at that endpoint.
+    /// @param id Accepted ID at that endpoint.
     function prepareAsset(bytes32 domain, bytes32 asset, uint32 version, uint64 height, bytes32 id)
         external
         nonReentrant
         onlyOwner
     {
-        require(_finalized(height, id).postAnchor.executionHeight > genesisExecutionHeight, InvalidDelivery());
+        require(_accepted(height, id).postAnchor.executionHeight > genesisExecutionHeight, InvalidDelivery());
         _prepareAsset(domain, asset, version);
     }
 
@@ -139,7 +139,7 @@ contract L1BridgeDispatcher is GenericDelivery, Ownable2StepUpgradeable {
         emit DeliveryPaused(paused);
     }
 
-    /// @dev Finalized Accepted reference and, when needed, historical Outbox account and tree proofs.
+    /// @dev Accepted reference and, when needed, historical Outbox account and tree proofs.
     struct RootProof {
         uint64 height;
         bytes32 acceptedID;
@@ -219,12 +219,15 @@ contract L1BridgeDispatcher is GenericDelivery, Ownable2StepUpgradeable {
         _authenticate(input.identity, proof);
     }
 
+    /// @notice Exact first proof, including internal and batch calls that only reach waiting.
+    event FirstRootProof(bytes32 indexed identity, bytes32 indexed digest, bytes proof);
+
     /// @dev Authenticate a root from the Accepted checkpoint or from an allowed historical Outbox opening, then cache
     ///      it.
     function _authenticate(RootIdentity calldata r, RootProof calldata proof) private {
         bytes32 key = _identity(r);
         if (!authenticatedRoots[key].authenticated) {
-            AcceptedRecord memory record = _finalized(proof.height, proof.acceptedID);
+            AcceptedRecord memory record = _accepted(proof.height, proof.acceptedID);
             OutboxCheckpoint memory c = record.postAnchor.outbox;
             require(c.present, InvalidDelivery());
             bool current = c.identity == r.sourceDomain;
@@ -245,14 +248,17 @@ contract L1BridgeDispatcher is GenericDelivery, Ownable2StepUpgradeable {
                 );
                 OutboxStorage.verify(storageRoot, r, proof.tree);
             }
-            _certify(key, keccak256(abi.encode(proof)));
+            bytes memory encoded = abi.encode(proof);
+            bytes32 digest = keccak256(encoded);
+            _certify(key, digest);
+            emit FirstRootProof(key, digest, encoded);
         }
     }
 
-    /// @notice As owner, set the retirement cutoff from a finalized source closure.
+    /// @notice As owner, set the retirement cutoff from a proven source closure.
     /// @param b Claimed source closure boundary.
     /// @param height Accepted consensus endpoint.
-    /// @param accepted Finalized Accepted ID at that endpoint.
+    /// @param accepted Accepted ID at that endpoint.
     /// @param sourceAccount Proof of the historical Metis Outbox account.
     /// @param closed Proof of the Outbox's committed closure boundary.
     function retireAssetReceiving(
@@ -262,7 +268,7 @@ contract L1BridgeDispatcher is GenericDelivery, Ownable2StepUpgradeable {
         bytes[] calldata sourceAccount,
         bytes[] calldata closed
     ) external nonReentrant onlyOwner {
-        bytes32 state = _finalized(height, accepted).postAnchor.executionStateRoot;
+        bytes32 state = _accepted(height, accepted).postAnchor.executionStateRoot;
         bytes32 root = HistoricalDeployment.storageRoot(
             HistoricalDeployment.Deployment(outbox, outboxCodeHash), state, sourceAccount
         );
@@ -275,7 +281,7 @@ contract L1BridgeDispatcher is GenericDelivery, Ownable2StepUpgradeable {
     /// @param raw Canonical original Ethereum-to-Metis asset envelope.
     /// @param entitlement Refund entitlement recorded by the Metis dispatcher.
     /// @param height Accepted consensus endpoint.
-    /// @param accepted Finalized Accepted ID at that endpoint.
+    /// @param accepted Accepted ID at that endpoint.
     /// @param receiverAccount Proof of the Metis receiver account.
     /// @param proof Entitlement and permanent outcome storage proofs.
     function refund(

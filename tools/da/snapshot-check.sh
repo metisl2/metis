@@ -10,7 +10,8 @@ prepare_standalone_node "$node" "$run/archive" "$work/source" full >/dev/null
 accepted=$(jq -er .acceptedID "$work/fulu.accepted.json")
 dir="$work/accepted-finality"
 checkpoint=$(jq -er .id "$work/window/settlement-gloas.json")
-result="$dir/$accepted.$checkpoint.result.json"
+result="$run/native.json"
+go run ./cmd/metis-da settlement verify-registration --work "$work" --accepted-id "$accepted" --checkpoint-id "$checkpoint" | jq '{verified:.}' > "$result"
 trust=(--route "$work/route.json" --accepted-id "$accepted" --checkpoint-id "$checkpoint")
 export_args=(snapshot --datadir "$run/archive" export "${trust[@]}" --registration "$dir/$checkpoint.registration.json" --accepted-evidence "$dir/$accepted.$checkpoint.evidence.json")
 if "$node" "${export_args[@]}" "$run/incomplete.json" 2>"$run/missing-history.txt"; then

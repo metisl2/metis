@@ -7,12 +7,7 @@ source tools/da/archive-fixture.sh "$work"
 accepted=$(jq -er .acceptedID "$work/$name.accepted.json")
 through=$(jq -er .height "$work/$name.accepted.json")
 proofs="$work/accepted-finality"
-if [[ -f "$proofs/$accepted.authentication.json" ]]; then
-  checkpoint=$(jq -er .checkpoint "$proofs/$accepted.authentication.json")
-else
-  candidate=$(find "$proofs" -name "$accepted.*.result.json" | sort | head -1)
-  checkpoint=$(jq -er .checkpoint "$candidate")
-fi
+checkpoint=$(node --input-type=module -e 'import {verifiedCheckpoint} from "./tools/da/native.mjs";console.log(verifiedCheckpoint(...process.argv.slice(1)))' "$work" "$accepted")
 go build -o "$work/" ./cmd/metis-node ./cmd/metis-da
 publications=("$work/metis-da" settlement publications)
 source_flags=(--network "$work/source" --route "$work/route.json" --accepted-id "$accepted")

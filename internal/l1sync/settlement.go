@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 
@@ -17,9 +16,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient"
-	"github.com/ethereum/go-ethereum/rpc"
 
-	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol"
@@ -46,7 +43,7 @@ type finalizedRecord struct {
 
 type finalityProof struct {
 	L1       l1source.Anchor
-	Registry checkpoint.AccountOpening
+	Registry checkpoint.RegistryOpening
 	Metadata checkpoint.Registration
 	Accepted checkpoint.AcceptedEvidence
 }
@@ -67,14 +64,14 @@ func (s *Sync) PollSettlement(ctx context.Context) error {
 		return err
 	}
 	defer el.Close()
-	finalErr := s.pollFinality(ctx, el, anchor)
+	finalErr := s.pollFinality(ctx, anchor)
 	if s.node.History().Halted() {
 		return finalErr
 	}
 	return errors.Join(finalErr, s.pollAccepted(ctx, el, anchor))
 }
 
-func (s *Sync) pollFinality(ctx context.Context, el *ethclient.Client, anchor l1source.Anchor) error {
+func (s *Sync) pollFinality(ctx context.Context, anchor l1source.Anchor) error {
 	if s.evidence == "" || anchor.Number < s.route.FromBlock {
 		return s.publishFinalized()
 	}
@@ -87,7 +84,7 @@ func (s *Sync) pollFinality(ctx context.Context, el *ethclient.Client, anchor l1
 		if entry.IsDir() {
 			continue
 		}
-		if err := s.processEvidence(ctx, el, anchor, entry.Name()); err != nil {
+		if err := s.processEvidence(anchor, entry.Name()); err != nil {
 			if s.node.History().Halted() || ctx.Err() != nil {
 				return err
 			}
@@ -99,7 +96,7 @@ func (s *Sync) pollFinality(ctx context.Context, el *ethclient.Client, anchor l1
 	return errors.Join(rejected, s.publishFinalized())
 }
 
-func (s *Sync) processEvidence(ctx context.Context, el *ethclient.Client, anchor l1source.Anchor, file string) error {
+func (s *Sync) processEvidence(anchor l1source.Anchor, file string) error {
 	pieces := strings.Split(file, ".")
 	if len(pieces) != 4 || pieces[2] != "evidence" || pieces[3] != "json" {
 		return nil
@@ -114,76 +111,48 @@ func (s *Sync) processEvidence(ctx context.Context, el *ethclient.Client, anchor
 	if known, err := s.db.Has(finalityProofKey(id, registered)); err != nil || known {
 		return err
 	}
-	record, proof, err := s.verifyFinalized(ctx, el, anchor, id, registered, file)
+	index, err := readNativeOpening(s.evidence, id, registered)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	final, accepted, err := index.verify(s.authority, s.route)
 	if err != nil {
 		return fmt.Errorf("accepted record %s: %w", id, err)
 	}
-	if proof == nil {
+	// Do not advance beyond the node's independently authenticated L1 view.
+	if final.Number > anchor.Number {
 		return nil
 	}
-	return s.retainFinalized(record, *proof)
-}
-
-func (s *Sync) verifyFinalized(ctx context.Context, el *ethclient.Client, tip l1source.Anchor, id, registered common.Hash, file string) (finalizedRecord, *finalityProof, error) {
-	var result finalizedRecord
-	key := checkpoint.RegistrationSlot(registered)
-	var proof checkpoint.AccountOpening
-	err := request(ctx, func(ctx context.Context) error {
-		return el.Client().CallContext(ctx, &proof, "eth_getProof", s.route.Registry, []common.Hash{key}, rpc.BlockNumberOrHashWithHash(tip.Execution, true))
-	})
-	if err != nil {
-		return result, nil, err
-	}
-	registeredOnL1, err := verifyRegistryOpening(tip.State, s.route, key, proof)
-	if err != nil || !registeredOnL1 {
-		return result, nil, err
-	}
-	reg, err := jsonfile.Read[checkpoint.Registration](filepath.Join(s.evidence, registered.Hex()+".registration.json"))
-	if err != nil {
-		return result, nil, err
-	}
-	if reg.Network != s.authority.Genesis {
-		return result, nil, errors.New("registered checkpoint belongs to a different Ethereum genesis")
-	}
-	checkpointAnchor, err := reg.Anchor(registered, s.authority.GloasEpoch, s.authority.Preset)
-	if err != nil {
-		return result, nil, err
-	}
-	evidence, err := jsonfile.Read[checkpoint.AcceptedEvidence](filepath.Join(s.evidence, file))
-	if err != nil {
-		return result, nil, err
-	}
-	accepted, err := checkpointAnchor.VerifyAccepted(s.route.AcceptedRoute, id, evidence)
-	if err != nil {
-		return result, nil, err
-	}
-	return finalizedRecord{
+	record := finalizedRecord{
 		Range:        protocol.FinalizedRange{ID: id, BatchID: accepted.BatchID, RegisteredID: registered, Head: accepted.Head, Outbox: &accepted.Outbox},
-		Registration: l1Point{tip.Number, tip.Execution}, BeaconSlot: reg.Slot,
-	}, &finalityProof{tip, proof, reg, evidence}, nil
+		Registration: l1Point{final.Number, final.Execution}, BeaconSlot: index.Registration.Slot,
+	}
+	return s.retainFinalized(anchor, record, finalityProof{final, index.Registry, index.Registration, index.Target})
 }
 
-func verifyRegistryOpening(root common.Hash, r route, key common.Hash, proof checkpoint.AccountOpening) (bool, error) {
-	account, err := proof.Open(root, r.Registry)
-	if err != nil {
-		return false, err
-	}
-	if account == nil || account.CodeHash != r.RegistryCodeHash {
-		return false, errors.New("finalized HistoryRegistry code differs")
-	}
-	return account.Words[key] == word(1), nil
-}
-
-func (s *Sync) retainFinalized(r finalizedRecord, proof finalityProof) error {
+func (s *Sync) retainFinalized(anchor l1source.Anchor, r finalizedRecord, proof finalityProof) error {
 	h := r.Range.Head.H
 	old, known := s.finalized[h]
-	conflict := known && old.Range.ID != r.Range.ID
-	promote := !known || !conflict && old.BeaconSlot < r.BeaconSlot
+	l1Conflict := proof.L1.Number == anchor.Number && proof.L1.Execution != anchor.Execution
+	conflict := l1Conflict || known && old.Range.ID != r.Range.ID
+	promote := !conflict && (!known || old.BeaconSlot < r.BeaconSlot)
 	updates := s.db.NewBatch()
 	defer updates.Close()
 	var conflictEvidence []byte
 	if conflict {
-		evidence, err := json.Marshal([2]finalizedRecord{old, r})
+		var evidence []byte
+		var err error
+		if l1Conflict {
+			evidence, err = json.Marshal(struct {
+				Node, Registry l1source.Anchor
+				Record         finalizedRecord
+			}{anchor, proof.L1, r})
+		} else {
+			evidence, err = json.Marshal([2]finalizedRecord{old, r})
+		}
 		if err != nil {
 			return err
 		}
@@ -215,7 +184,7 @@ func (s *Sync) retainFinalized(r finalizedRecord, proof finalityProof) error {
 		return err
 	}
 	if conflict {
-		return s.node.HaltSettlement(conflictEvidence)
+		return errors.Join(l1source.ErrFinalityConflict, s.node.HaltSettlement(conflictEvidence))
 	}
 	if promote {
 		s.finalized[h] = r

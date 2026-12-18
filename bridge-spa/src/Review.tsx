@@ -1,3 +1,4 @@
+import type { RefundAnchor } from "@metisl2/sdk/refund";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { formatEther, isAddressEqual, type Address, type EIP1193Provider, type Hash } from "viem";
 import { ArrowUpRight, LoaderCircle } from "lucide-react";
@@ -12,6 +13,7 @@ import { description, type Translate } from "./shared";
 export type Step = {
   transaction: BridgeTx;
   approvalFor?: BridgeTx;
+  refundAnchor?: RefundAnchor;
   action: string;
   summary: ReactNode;
 };

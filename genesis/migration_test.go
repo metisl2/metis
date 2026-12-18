@@ -94,7 +94,7 @@ func TestFinalizedMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.GenericBridge = &GenericBridge{Owner: m.HubOwner, L1METISToken: common.HexToAddress("0x7890"), L1ChainID: authority.Chain.ChainID.Uint64(), Settlement: route, Hub: route, Receiver: route, SettlementInstance: common.HexToHash("0x44"), SettlementProfile: common.HexToHash("0x55"), L1OutboxInstance: common.HexToHash("0x66"), L2OutboxInstance: common.HexToHash("0x77"), EpochCapacity: 300, MaxTargetGas: 100000, MaxDataBytes: 4096, FixedFeeWei: big.NewInt(13)}
+	m.GenericBridge = &GenericBridge{Owner: m.HubOwner, L1METISToken: common.HexToAddress("0x7890"), L1ChainID: authority.Chain.ChainID.Uint64(), Settlement: route, Hub: route, Receiver: route, HistoryRegistry: route, HistoryInstance: common.Hash{7}, HistoryProfile: common.Hash{8}, SettlementInstance: common.HexToHash("0x44"), SettlementProfile: common.HexToHash("0x55"), L1OutboxInstance: common.HexToHash("0x66"), L2OutboxInstance: common.HexToHash("0x77"), EpochCapacity: 300, MaxTargetGas: 100000, MaxDataBytes: 4096, FixedFeeWei: big.NewInt(13)}
 	dir := t.TempDir()
 	write := func(name string, v any) []byte {
 		t.Helper()

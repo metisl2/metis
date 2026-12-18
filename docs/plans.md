@@ -13,7 +13,7 @@ This index tracks code deliverables, dependencies, and development acceptance. F
 | [M4 Core Chain and Distributed Network](plans/m4.md) | Devnet, real L1 sources, P2P, catch-up, public RPC, and fees | [P2P runtime](plans/m4.md#p2p-runtime-optimization), [Hoodi cross-fork acceptance](plans/m4.md#m41-hoodi) | [Acceptance](plans/m4.md#acceptance-evidence) |
 | [M5 DA / ZK / Ethereum Settlement](plans/m5.md) | [Publisher account](plans/m5.md#publisher-working-account), Replay DA, proof delivery interface, settlement, finality, and dual-root recovery | [Real-proof joint acceptance](plans/m5.md#m53-real-proof), [Real Proven Replay proof integration](plans/m5.md#m53-proven-replay), [KeyReveal proof and availability](plans/m5.md#m53-keyreveal-proof), [Production Blob coverage and proofs](plans/m5.md#m53-blob-coverage-proof), [KeyReveal fee proof and joint acceptance](plans/m5.md#m53-keyreveal-fee-proof), [KeyReveal development performance](plans/m5.md#m53-keyreveal-performance) | [Acceptance](plans/m5.md#acceptance-evidence) |
 | [M6 Bidirectional Bridge and Assets](plans/m6.md) | Contracts on both chains, [ERC20 registration and upgrades](plans/m6.md#standard-erc20-registration-and-upgrades), historical proofs, fees, and refunds | [Real-proof bridge joint acceptance](plans/m6.md#m6-real-proof) | [Acceptance](plans/m6.md#acceptance-evidence) |
-| [M7 Executor and Proof Data Service](plans/m7.md) | Indexing, publication, [worker account scheduling](plans/m7.md#shared-working-accounts), Go and TypeScript SDKs, browser bridge and persistent bridge devnet | [Permanent route invalidation](plans/m7.md#m75-permanent-invalidation) | [Acceptance](plans/m7.md#acceptance-evidence) |
+| [M7 Executor and Proof Data Service](plans/m7.md) | Indexing, publication, [worker account scheduling](plans/m7.md#shared-working-accounts), Go and TypeScript SDKs, browser bridge and persistent bridge devnet | — | [Acceptance](plans/m7.md#acceptance-evidence) |
 | [M9 Legacy Technical Work Packages](plans/m9.md) | Legacy import, compatibility, controlled rehearsal, and fund verification | — | [Acceptance](plans/m9.md#acceptance-evidence) |
 
 Target-network work is tracked by the [M8 release gates](release.md#release-gates). Formal legacy actions are tracked by the [cutover gates](legacy-cutover.md#before-the-formal-cutover).
@@ -50,7 +50,7 @@ Historical DA fee evidence follows [joint publication and WAL recovery](plans/m2
 | Rust Native STF / External Prover Interface | M0 | M1–M5, M6 bridge extension | Shared Profile and Golden Vectors, authenticated Witness, native Replay, and StateAnchor |
 | L1 History / DA | M0 | M4–M5, M6/M7 | L1PublicationPlan, History Witness, ReplayRecord, Batch/Accepted, and record-specific Finality |
 | Bridge Contracts | M0 prototype, parallel implementation from M1 | M6–M7 | Envelope, IMT/MPT, historical Layout, RootIdentity, full Receipt, fees, and terminal states |
-| Executor / SDK | M0 prototype, parallel implementation from M1 | M7 | Authenticated reads, complete Envelope, Accepted Finality Evidence, Tile, and ordinary transactions |
+| Executor / SDK | M0 prototype, parallel implementation from M1 | M7 | Authenticated reads, complete Envelope, canonical records and native evidence, Tile, and ordinary transactions |
 | Development verification | M0 | All development stages | Reproducible builds, fault injection, resource tests, and machine-readable specifications |
 | Legacy | M0 nonzero-height prototype, parallel from M1 | M9 where applicable | l2state, migration Manifest, compatibility Layout, dual roots, and differential fund checks |
 
@@ -66,7 +66,7 @@ Historical DA fee evidence follows [joint publication and WAL recovery](plans/m2
 | ReplayRecord / Witness Export / StateAnchor | T12/T14/T15 | External Prover, DA, Sync | Canonical original bytes, complete authenticated reads, semantics for missing evidence, and history retention responsibilities |
 | Manifest / PublicValues / Accepted | T14/T15/T16/T17F | Solidity, DA, Tracker, Executor | Compact Manifest ABI, ordered Blob Merkle root, authenticated coverage bitmap, Batch-local A, standard KZG, authenticated L1 history and the specific AcceptedID |
 | Envelope / RootIdentity / Layout | T17/T18 | Solidity, Go, Rust, TS, Executor | Source domain, nonce, Fee, historical deployment and storage slots, IMT, and full event preimages |
-| `GetAcceptedFinalityEvidence` / authenticated historical reads | T17F/T12/T20 | Executor/SDK, Bridge | Specific record, actual proof and historical route, pinned state root, and missing-evidence classification |
+| `NativeAccepted` / authenticated historical reads | T17F/T12/T20 | Executor/SDK, Bridge | Specific record, actual proof and historical route, pinned state root, and missing-evidence classification |
 
 Logical interfaces support parallel development. The owning specifications and machine-readable Profiles freeze exact encodings, dependencies, and resource bounds. Joint acceptance runs close gaps at the interfaces.
 

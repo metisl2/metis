@@ -159,7 +159,7 @@ type freshState struct {
 	roots    map[common.Address]common.Hash
 }
 
-func openFresh(path string, el *core.Genesis) (*freshState, error) {
+func openFresh(path string, el *core.Genesis, bridge *GenericBridge) (*freshState, error) {
 	f, err := os.Open(path) // #nosec G304 -- selected network package.
 	if err != nil {
 		return nil, err
@@ -180,6 +180,7 @@ func openFresh(path string, el *core.Genesis) (*freshState, error) {
 	fresh := &freshState{path: path, block: types.NewBlockWithHeader(head).WithBody(*template.Body()), accounts: make(types.GenesisAlloc), roots: make(map[common.Address]common.Hash)}
 	hashes := map[common.Address]common.Hash{}
 	codes := map[common.Hash][]byte{}
+	outbox := make(map[common.Hash]common.Hash)
 	var addr common.Address
 	for {
 		rec, err := r.Next()
@@ -195,6 +196,10 @@ func openFresh(path string, el *core.Genesis) (*freshState, error) {
 			addr = a.Address
 			fresh.accounts[addr] = types.Account{Nonce: a.Nonce, Balance: a.Balance}
 			hashes[addr] = a.CodeHash
+		case statefile.StorageEntry:
+			if addr == systemAddresses.L2Outbox {
+				outbox[common.Hash(rec.Storage.Key)] = rec.Storage.Value
+			}
 		case statefile.AccountEnd:
 			fresh.roots[addr] = rec.StorageRoot
 		case statefile.CodeEntry:
@@ -203,6 +208,13 @@ func openFresh(path string, el *core.Genesis) (*freshState, error) {
 	}
 	if _, err = r.Result(); err != nil {
 		return nil, err
+	}
+	if bridge != nil {
+		if err := bridge.checkReceiver(func(slot common.Hash) common.Hash {
+			return outbox[crypto.Keccak256Hash(slot[:])]
+		}); err != nil {
+			return nil, err
+		}
 	}
 	for addr, h := range hashes {
 		a := fresh.accounts[addr]

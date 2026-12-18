@@ -26,7 +26,7 @@ func daCommand() *cobra.Command {
 		cli.Group("inputs", "Manage Range Proof inputs and retention duties", rangeCommand(), inputPinCommand("pin", true), inputPinCommand("unpin", false), releaseInputsCommand()),
 		cli.Group("settlement", "Collect and verify settlement evidence",
 			cli.Group("publications", "Manage authenticated publication evidence", publicationsCommand(true), publicationsCommand(false)),
-			checkpointCommand()))
+			checkpointCommand(), registrationCommand()))
 }
 
 func builderBuildCommand() *cobra.Command {

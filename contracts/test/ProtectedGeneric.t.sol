@@ -15,7 +15,7 @@ import {L1BridgeDispatcher} from "../contracts/l1/L1BridgeDispatcher.sol";
 import {AcceptedRecord, OutboxCheckpoint} from "../contracts/l1/SettlementRange.sol";
 import {BridgedERC20} from "../contracts/l2/assets/BridgedERC20.sol";
 
-/// @dev Exercise public wallet execution through the L1 proxy against a finalized checkpoint fixture.
+/// @dev Exercise public wallet execution through the L1 proxy against a specific Accepted fixture.
 contract ProtectedGenericTest is SignedTransaction {
     L1BridgeDispatcher private dispatcher;
     BridgedERC20 private token;
@@ -93,21 +93,37 @@ contract ProtectedGenericTest is SignedTransaction {
         proof.acceptedID = keccak256(abi.encode(record));
     }
 
-    function settlement() external view returns (address) {
-        return address(this);
-    }
-
     function network() external view returns (bytes32) {
         return descriptor.sourceNetworkInstanceId;
-    }
-
-    function isAcceptedFinalized(bytes32 accepted) external view returns (bool) {
-        return accepted == proof.acceptedID;
     }
 
     function readAcceptedRecord(uint64 height) external view returns (AcceptedRecord memory, bytes32) {
         require(height == proof.height);
         return (record, proof.acceptedID);
+    }
+
+    function testExactAcceptedAndFirstProof() external {
+        assertEq(address(dispatcher.settlement()), address(this));
+        L1BridgeDispatcher.RootProof memory other = proof;
+        other.acceptedID ^= bytes32(uint256(1));
+        vm.expectRevert(GenericDelivery.InvalidDelivery.selector);
+        dispatcher.execute(root, other, raw, aux);
+        bytes32 key = keccak256(abi.encode(keccak256("METIS_ROOT_IDENTITY_V1"), root));
+        (bool cached,) = dispatcher.authenticatedRoots(key);
+        assertFalse(cached);
+        dispatcher.pauseDelivery(true);
+        proof.outboxAccount.push(hex"1234");
+        dispatcher.execute(root, proof, raw, aux);
+        (bool authenticated, bytes32 first) = dispatcher.authenticatedRoots(key);
+        assertTrue(authenticated);
+        assertEq(first, keccak256(abi.encode(proof)));
+        assertEq(uint8(dispatcher.outcomes(id)), uint8(Outcome.None));
+        dispatcher.pauseDelivery(false);
+        vm.etch(address(token), hex"5f5f5260205ff3");
+        dispatcher.execute(root, other, raw, aux);
+        (, bytes32 retained) = dispatcher.authenticatedRoots(key);
+        assertEq(retained, first);
+        assertEq(uint8(dispatcher.outcomes(id)), uint8(Outcome.Succeeded));
     }
 
     function testProtectedBudgetAndReplay() external {

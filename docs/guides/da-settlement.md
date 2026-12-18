@@ -184,3 +184,18 @@ node tools/da/check-proof-delivery.mjs build/metis-node build/metis-da \
 ```
 
 The check recomputes the signature journal from installed history, invokes the locally pinned verifier, verifies L1 finality and the official publication prefix, matches the signature range to the published Manifest and compares the aggregate bytes with the direct acceptance transaction. Its output includes the public ArtifactID, BatchID, AcceptedID and transaction hash. Use an approved production route and verifier for release evidence. The recursive child-program and VK negative fixtures belong to the external Guest delivery.
+
+## Native registration evidence
+
+These commands target the local Ethereum devnet (chain ID 754157) with the development HistoryRegistry instance and Fulu/Gloas history profile. From the repository root run `make contracts-build`. Set `WORK` to the deployment directory containing the approved network in `source/`, `route.json`, `sources.json` with both CL/EL pairs, the funded registrar's `registrar.key` and the persistent `window/` journal. The account must match `route.registrar`. Keep these inputs private.
+
+Use `node tools/genesis/register-checkpoint.mjs "$WORK" follow` for continuous maintenance. For one-shot collection, stop the worker using that journal first. Set `ACCEPTED_ID` to the exact ID emitted by Settlement. Omitting that argument processes all discovered endpoints and reports incomplete work if a later checkpoint is still needed. Retry with the same journal.
+
+```sh
+node tools/genesis/register-checkpoint.mjs "$WORK" consume-accepted "$ACCEPTED_ID"
+CP=$(jq -er .checkpoint.id "$WORK/window/accepted-$ACCEPTED_ID.json")
+go run ./cmd/metis-da settlement verify-registration --work "$WORK" \
+  --checkpoint-id "$CP" --accepted-id "$ACCEPTED_ID"
+```
+
+Compare H, E, BlockID, both state roots, execution hash and Outbox with the installed endpoint. Retain `accepted-finality/$CP.registration.json`, `$CP.registry.json` and `$ACCEPTED_ID.$CP.evidence.json` together with the approved inputs. These contain the registration preimage, authenticated finalized Ethereum state and proxy proofs, historical SSZ and Settlement openings. Use the same verification command offline. A checkpoint may cover several records. Keep a separate opening for each one. For online backing or solvency checks the collector selects the earliest authenticated execution block covering the record. Preserve `native-backing.json` alongside `native-backing.openings.json`. Offline checks use the recorded checkpoint so later registrations cannot change the state against which the account proofs open. Re-run collection after interruption and check the registration account nonce and canonical inclusion before retrying a transaction. Preserve conflicting authenticated IDs and stop affected operations.

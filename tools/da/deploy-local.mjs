@@ -96,9 +96,7 @@ const {
 ]);
 const { address, blockNumber, codeHash: proxyCodeHash } = c.Settlement;
 const registry = c.HistoryRegistry.address,
-  rangeVerifier = c.RangeVerifier.address,
-  finality = c.AcceptedFinality.address,
-  finalityVerifier = c.FinalityVerifier.address;
+  rangeVerifier = c.RangeVerifier.address;
 const implementation = c.SettlementImplementation.address;
 const { SettlementInstance: instance, SettlementProfile: settlementProfile } = plan.genesisBindings;
 writeFileSync(join(work, "registrar.key"), bytesToHex(registrar.getHdKey().privateKey), {
@@ -167,8 +165,15 @@ writeFileSync(
     registrar: registrar.address,
     registrationBudgetWei: String(registrationBudget),
     rangeVerifier,
-    finality,
-    finalityVerifier,
+    registryImplementation: c.HistoryRegistryImplementation.address,
+    registryImplementationCodeHash: c.HistoryRegistryImplementation.codeHash,
+    registryUpgrade: manifest.GenericBridge?.RegistryUpgrade && {
+      activationBlock: manifest.GenericBridge.RegistryUpgrade.ActivationBlock,
+      implementation: manifest.GenericBridge.RegistryUpgrade.Implementation.Account,
+      codeHash: manifest.GenericBridge.RegistryUpgrade.Implementation.CodeHash,
+    },
+    historyProfile: config.historyProfile,
+    historyInstance: config.historyInstance,
     implementation,
     instance,
     network,

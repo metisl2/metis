@@ -3,6 +3,7 @@ package indexer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -11,6 +12,7 @@ import (
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol"
 	metisrpc "github.com/metisl2/metis/rpc"
@@ -23,6 +25,15 @@ func (s Snapshot) MatchAccepted(a checkpoint.VerifiedAccepted) error {
 	h.Time = 0
 	if h != a.Head || s.Checkpoint != a.Outbox {
 		return errors.New("indexed history differs from verified Accepted postAnchor")
+	}
+	return nil
+}
+
+// MatchFinalized is only for independently verified native evidence. A
+// tentative L1 branch may disagree with the index without freezing archival.
+func (s Snapshot) MatchFinalized(a checkpoint.VerifiedAccepted) error {
+	if err := s.MatchAccepted(a); err != nil {
+		return fmt.Errorf("%w at H%d (indexed %s, Accepted %s): %w", l1source.ErrFinalityConflict, a.H, s.Head.BlockID, a.BlockID, err)
 	}
 	return nil
 }
@@ -60,7 +71,7 @@ func acceptedHeaders(ctx context.Context, archive *gethrpc.Client, image *genesi
 		id = hdr.ParentID
 	}
 	if id != base.BlockID {
-		return nil, errors.New("verified Accepted ancestry conflicts with installed history")
+		return nil, fmt.Errorf("%w at H%d: verified Accepted parent %s, installed %s", l1source.ErrFinalityConflict, base.H, id, base.BlockID)
 	}
 	return reverse, nil
 }
@@ -79,7 +90,7 @@ func (x *Index) SyncAccepted(ctx context.Context, image *genesis.Image, archive 
 		if err != nil {
 			return s, err
 		}
-		return s, s.MatchAccepted(target)
+		return s, s.MatchFinalized(target)
 	}
 	if archive == nil {
 		return p.Snapshot, errors.New("verified Archive required above primary CommonHead")
@@ -132,7 +143,7 @@ func (x *Index) applyAcceptedRange(ctx context.Context, image *genesis.Image, ar
 			return Snapshot{}, err
 		}
 	}
-	return p.Snapshot, p.MatchAccepted(target)
+	return p.Snapshot, p.MatchFinalized(target)
 }
 
 // Intermediate ResultHeaders commit to the execution hash. Recover the rest

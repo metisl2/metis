@@ -1,3 +1,4 @@
+import { verifiedCheckpoint, nativeAccepted } from "../da/native.mjs";
 import { checkpointRecoveryCommand } from "../go-command.mjs";
 import { bridgeSourceDomain, bridgeTreeSlot } from "@metisl2/sdk/bridge";
 import { implementationSlot } from "../da/accepted-layout.mjs";
@@ -57,7 +58,11 @@ const at = (name, label) => {
   return slot(BigInt(v.slot));
 };
 const { acceptedID } = load(path("asset-bootstrap.accepted.json"));
-const { checkpoint } = load(path("accepted-finality", acceptedID + ".authentication.json"));
+const checkpoint =
+  endpoint === "--offline"
+    ? load(path("native-backing.json")).checkpoint
+    : verifiedCheckpoint(work, acceptedID);
+if (endpoint === "--offline") nativeAccepted(work, acceptedID, checkpoint);
 const ev = path("accepted-finality", acceptedID + "." + checkpoint + ".evidence.json");
 const l1Hash = keccak256(load(ev).History.ExecutionRLP);
 const { Post } = load(path("asset-bootstrap.inputs.json"));

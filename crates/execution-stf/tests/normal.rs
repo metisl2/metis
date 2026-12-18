@@ -2206,29 +2206,27 @@ fn bridge_ranges() -> Result<()> {
         auth,
         &proof,
     )?;
-    let mut generic = vec![("fulu", None), ("enabled", Some(1)), ("gloas", Some(1))];
-    if dir.join("static-history.accepted.json").is_file() {
-        generic.push(("static-history", Some(2)));
-    }
+    let generic = [
+        ("fulu", None),
+        ("enabled", Some(1)),
+        ("alternate", Some(1)),
+        ("gloas", Some(1)),
+        ("static-history", Some(2)),
+    ];
+    // ERC20 closes the primary and sends once from the successor. Native
+    // routes retain the original domain through the reverse refund.
+    let returned = if activation == 0 { 2 } else { 1 };
     let asset = [
         ("asset-bootstrap", None),
         ("asset-enabled", Some(0)),
         ("asset-minted", Some(0)),
-        ("asset-return", Some(1)),
+        ("asset-return", Some(returned)),
+        ("asset-refunded", Some(returned)),
     ];
-    let native = [
-        ("asset-bootstrap", None),
-        ("asset-enabled", Some(0)),
-        ("asset-minted", Some(0)),
-        ("asset-return", Some(2)),
-        ("asset-refunded", Some(2)),
-    ];
-    let batches = if dir.join("asset-refunded.accepted.json").is_file() {
-        native.as_slice()
-    } else if dir.join("asset-result.json").is_file() {
-        asset.as_slice()
+    let batches = if dir.join("asset-result.json").is_file() {
+        &asset
     } else {
-        generic.as_slice()
+        &generic
     };
     for &(name, count) in batches {
         let accepted = json(&format!("{name}.accepted.json"))?;

@@ -23,7 +23,7 @@ func executorCommand() *cobra.Command {
 		serveCommand(), statusCommand(), transactionCommand(), refundCandidateCommand(), reserveCommand(),
 		cli.Group("index", "Index verified cross-chain messages", metisIndexCommand(), ethereumIndexCommand()),
 		cli.Group("publication", "Publish proofs or rebuild publication indexes", publishCommand(), rebuildCommand()),
-		cli.Group("proof", "Inspect historical openings or verify checkpoint registration", proofCommand(), registrationCommand()))
+		cli.Group("proof", "Inspect historical openings", proofCommand()))
 	for _, group := range root.Commands() {
 		for _, command := range group.Commands() {
 			command.RunE = cli.WithSignals(command.RunE)

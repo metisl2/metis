@@ -89,7 +89,6 @@ const (
 	rootObjectPath     = "v1/roots/%s/root.bin"
 	rootRefObjectPath  = "v1/rootrefs/%s.bin"
 	evidenceObjectPath = "v1/root-evidence/%s/%s.bin"
-	finalityObjectPath = "v1/finality/%s/%s.bin"
 	acceptedObjectPath = "v1/accepted/%s/record.bin"
 )
 
@@ -166,9 +165,7 @@ func catalogDirs(m Manifest) [2]string {
 
 // Discover exposes already replicated dependencies. Only append operations
 // update history. An older task can fill history without replacing latest.
-func (s Store) Discover(ctx context.Context, m Manifest) error { return s.discover(ctx, m, true) }
-
-func (s Store) discover(ctx context.Context, m Manifest, preferred bool) error {
+func (s Store) Discover(ctx context.Context, m Manifest) error {
 	epoch := fmt.Sprintf("v1/trees/%s/epochs/%d", m.Tree.Hex(), m.Epoch)
 	if err := s.Immutable(ctx, fmt.Sprintf("%s/counts/%d", epoch, m.Count), m.RootIdentity[:]); err != nil {
 		return err
@@ -177,9 +174,6 @@ func (s Store) discover(ctx context.Context, m Manifest, preferred bool) error {
 		if err := s.catalog(ctx, dir, m.RootRef); err != nil {
 			return err
 		}
-	}
-	if !preferred {
-		return nil
 	}
 	return s.prefer(ctx, epoch, m)
 }
@@ -267,4 +261,45 @@ func (s Store) appendApplied(ctx context.Context, dir, begin string, at *common.
 		return false, errors.New("catalog lost append anchor")
 	}
 	return false, nil
+}
+
+func livePath(m Manifest) string {
+	return fmt.Sprintf("v1/trees/%s/epochs/%d/live.json", m.Tree, m.Epoch)
+}
+
+// SetLive retries version races only after rechecking both pointer identity
+// and canonicality. A delayed withdrawal must not erase a replacement.
+func (s Store) SetLive(ctx context.Context, expected Manifest, next *Manifest, canonical func() error) error {
+	return s.setLive(ctx, expected, next, next == nil, canonical)
+}
+
+// ReplaceLive rolls back the displaced reference only, even across CAS retries.
+func (s Store) ReplaceLive(ctx context.Context, expected Manifest, next *Manifest, canonical func() error) error {
+	return s.setLive(ctx, expected, next, true, canonical)
+}
+
+func (s Store) setLive(ctx context.Context, expected Manifest, next *Manifest, conditional bool, canonical func() error) error {
+	return s.update(ctx, livePath(expected), func(raw []byte) ([]byte, error) {
+		var prior *Manifest
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &prior); err != nil {
+				return nil, err
+			}
+		}
+		if conditional && (prior == nil || prior.RootRef != expected.RootRef) {
+			return nil, nil
+		}
+		if prior != nil && next != nil {
+			if prior.Tree != next.Tree || prior.Epoch != next.Epoch || prior.Count == next.Count && prior.RootIdentity != next.RootIdentity {
+				return nil, errors.New("conflicting live root")
+			}
+			if *prior == *next {
+				return nil, nil
+			}
+		}
+		if err := canonical(); err != nil {
+			return nil, err
+		}
+		return json.Marshal(next)
+	})
 }

@@ -1,3 +1,4 @@
+import { settlementRecord } from "@metisl2/sdk/static-execution";
 import { test, expect, type Page } from "@playwright/test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -41,10 +42,6 @@ const localMake = (target: string, args: string[] = []) =>
 const registry = parseAbi([
   "struct Route {bytes32 commitment; address token; address adapter; uint64 serviceGasUnits; uint8 directions; address l1Escrow; uint8 assetType;}",
   "function route(bytes32 asset,uint32 version) view returns (Route)",
-]);
-const finality = parseAbi([
-  "function authenticateAcceptedFinality(bytes32 acceptedID,bytes32 checkpoint,bytes proof)",
-  "function isAcceptedFinalized(bytes32 acceptedID) view returns (bool)",
 ]);
 const receiver = parseAbi([
   "function outcomes(bytes32) view returns (uint8)",
@@ -410,39 +407,12 @@ test("browser transfers all fresh assets and generic calls through the persisten
     await page.getByRole("navigation").getByRole("button", { name: "Activity" }).click();
     await expect(page.locator("section.card button.history-link")).toHaveCount(entries.length);
   });
-  let authenticated = 0,
-    executed = 0;
+  let executed = 0;
   for (const entry of withdrawals)
     await test.step("execute " + entry.message.messageID, async () => {
       await openMessage(page, entry);
-      const authenticate = page.getByRole("button", { name: "Authenticate finality", exact: true });
       const execute = page.getByRole("button", { name: "Execute on Ethereum", exact: true });
-      await expect(authenticate.or(execute)).toBeVisible({ timeout: 12 * 60_000 });
-      if (await authenticate.isVisible()) {
-        await authenticate.click();
-        const tx = await confirm(page, sent);
-        expect(tx.to).toBe(getAddress(p.proof.finality));
-        const call = decodeFunctionData({ abi: finality, data: tx.data });
-        expect(call.functionName).toBe("authenticateAcceptedFinality");
-        const receipt = await l1.waitForTransactionReceipt({ hash: tx.hash });
-        expect(receipt.status).toBe("success");
-        const registered = (blockNumber: bigint) =>
-          l1.readContract({
-            address: p.proof.finality,
-            abi: finality,
-            functionName: "isAcceptedFinalized",
-            args: [call.args[0]],
-            blockNumber,
-          });
-        expect(await registered(receipt.blockNumber - 1n)).toBe(false);
-        expect(await registered(receipt.blockNumber)).toBe(true);
-        if (!authenticated) {
-          await page.reload();
-          await connect(page);
-          await expect(page.getByText(entry.message.messageID, { exact: true })).toBeVisible();
-        }
-        authenticated++;
-      }
+      await expect(execute).toBeVisible({ timeout: 12 * 60_000 });
       await execute.click();
       const tx = await confirm(page, sent);
       expect(tx.to).toBe(getAddress(p.l1.dispatcher));
@@ -455,33 +425,32 @@ test("browser transfers all fresh assets and generic calls through the persisten
       expect((await l1.getTransaction({ hash: tx.hash })).gas).toBe(tx.gas);
       const [identity, opening, canonical] = relay.args as [
         RootIdentity,
-        { acceptedID: Hash },
+        { acceptedID: Hash; height: bigint },
         Hash,
         Hash[],
       ];
       expect(canonical).toBe(entry.message.envelope);
       const rootIdentity = bridgeRootIdentityID(identity);
-      const catalog = await fetch(
-        proofOrigin +
-          "/v1/trees/" +
-          bridgeTreeID(identity) +
-          "/epochs/" +
-          identity.epoch +
-          "/latest.json",
+      const base =
+        proofOrigin + "/v1/trees/" + bridgeTreeID(identity) + "/epochs/" + identity.epoch + "/";
+      const candidates = await Promise.all(
+        ["latest", "live"].map(async (name) => {
+          const response = await fetch(base + name + ".json");
+          return response.ok ? await response.json() : null;
+        }),
       );
-      expect(catalog.ok).toBe(true);
-      const published = (await catalog.json()) as { rootRef: Hash; rootIdentity: Hash };
-      expect(published.rootIdentity).toBe(rootIdentity);
-      if (opening.acceptedID !== zeroHash)
-        expect(
-          await l1.readContract({
-            address: p.proof.finality,
-            abi: finality,
-            functionName: "isAcceptedFinalized",
-            args: [opening.acceptedID],
-            blockNumber: receipt.blockNumber,
-          }),
-        ).toBe(true);
+      const published = candidates.find((candidate) => candidate?.rootIdentity === rootIdentity);
+      expect(published).toBeTruthy();
+      if (opening.acceptedID !== zeroHash) {
+        const [, id] = await l1.readContract({
+          address: p.proof.settlement,
+          abi: settlementRecord,
+          functionName: "readAcceptedRecord",
+          args: [opening.height],
+          blockNumber: receipt.blockNumber,
+        });
+        expect(id).toBe(opening.acceptedID);
+      }
       proofCoverage.push({
         messageID: entry.message.messageID,
         transaction: tx.hash,
@@ -504,7 +473,7 @@ test("browser transfers all fresh assets and generic calls through the persisten
       await expect(execute).toBeHidden();
       executed++;
     });
-  expect(authenticated).toBeGreaterThan(0);
+
   expect(executed).toBe(4);
   for (const [i, a] of assets.entries())
     expect(await balance(l1, a.ethereum.assetType === 2, a.ethereum.token, beneficiary)).toBe(
@@ -551,7 +520,6 @@ test("browser transfers all fresh assets and generic calls through the persisten
     metisGenesisHash: p.l2.genesisHash,
     account: account.address,
     beneficiary,
-    authenticated,
     executed,
     receipts,
     proofCoverage,

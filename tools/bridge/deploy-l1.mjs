@@ -4,7 +4,15 @@ import { deployLocal } from "../deployment/l1.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { createPublicClient, defineChain, bytesToHex, http, parseGwei } from "viem";
+import {
+  createWalletClient,
+  keccak256,
+  createPublicClient,
+  defineChain,
+  bytesToHex,
+  http,
+  parseGwei,
+} from "viem";
 import { businessOwner as account, upgradeOwner } from "./accounts.mjs";
 import { bridgeSourceDomain } from "@metisl2/sdk/bridge";
 import { parseProtocolJSON } from "../da/protocol-json.mjs";
@@ -97,6 +105,19 @@ const {
   DevelopmentERC20: asset,
   METIS: metis,
 } = c;
+if (b.ReceiverUpgrade?.ActivationBlock) {
+  const next = b.ReceiverUpgrade.Implementation;
+  if (!(await reader.getCode({ address: next.Account }))) {
+    const wallet = createWalletClient({ account, chain, transport: http(el0) });
+    const hash = await wallet.sendTransaction({
+      data: readFileSync(join(work, "receiver-init.hex"), "utf8"),
+    });
+    const receipt = await reader.waitForTransactionReceipt({ hash, pollingInterval: 500 });
+    assert.equal(receipt.status, "success");
+    assert.equal(receipt.contractAddress.toLowerCase(), next.Account.toLowerCase());
+  }
+  assert.equal(keccak256(await reader.getCode({ address: next.Account })), next.CodeHash);
+}
 const nativeTransfer = c.NativeTransfer.address;
 const funding =
   kind === "metis" ? await reader.getBlock({ blockNumber: BigInt(deploymentBlock) }) : undefined;
@@ -117,7 +138,8 @@ console.log(
     l1Escrow: escrow.address,
     l1Factory: factory.address,
     settlement: route.address,
-    finality: route.finality,
+    Settlement: b.Settlement,
+    ReceiverUpgrade: b.ReceiverUpgrade,
     epochCapacity: b.EpochCapacity,
     outboxInstances: { e2m: instances(e2m, b.L1Transition), m2e: instances(m2e, b.L2Transition) },
     l1OutboxInstance: b.L1OutboxInstance,

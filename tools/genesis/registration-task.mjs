@@ -1,6 +1,14 @@
 // Resume the exact signed transaction before selecting another finalized checkpoint.
 import assert from "node:assert/strict";
-import { closeSync, fsyncSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  fsyncSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { keccak256 } from "viem";
@@ -129,6 +137,7 @@ export async function discoverAcceptedDemands(directory, reader, finalized, sett
       const existing = readTask(path);
       const demand = acceptedDemand(existing, {
         network: route.genesisHash,
+        metisNetwork: route.network,
         registry: route.registry,
         settlement: route.address,
         instance: route.instance,
@@ -147,6 +156,51 @@ export async function discoverAcceptedDemands(directory, reader, finalized, sett
     saveTask(cursorPath, { number: String(end), hash: block.hash });
     from = end + 1n;
   }
+}
+
+// A checkpoint may be valid but still precede the requested record. Keep
+// that endpoint pending while continuing with independently verifiable jobs.
+export async function collectAcceptedDemands(directory, route, collectEndpoint) {
+  const verifiedByHeight = new Map();
+  const pending = new Map();
+  const files = readdirSync(directory)
+    .filter((name) => /^accepted-0x[\da-f]{64}\.json$/i.test(name))
+    .sort();
+  for (const file of files) {
+    const path = join(directory, file);
+    let demand;
+    try {
+      demand = readTask(path);
+      if (
+        demand.network !== route.genesisHash ||
+        demand.registry !== route.registry ||
+        demand.metisNetwork !== route.network ||
+        demand.settlement !== route.address ||
+        demand.instance !== route.instance
+      )
+        continue;
+      if (!(await collectEndpoint(path, demand))) {
+        pending.set(file, null);
+        continue;
+      }
+    } catch (error) {
+      pending.set(file, error);
+      continue;
+    }
+    const old = verifiedByHeight.get(demand.height);
+    if (old && old !== demand.acceptedID) {
+      saveTask(
+        join(
+          directory,
+          "conflict-" + route.network + "-" + route.instance + "-" + demand.height + ".json",
+        ),
+        [old, demand.acceptedID],
+      );
+      throw Error("conflicting verified Accepted records at H" + demand.height);
+    }
+    verifiedByHeight.set(demand.height, demand.acceptedID);
+  }
+  return pending;
 }
 
 export function verifyDemandResult(demand, result) {

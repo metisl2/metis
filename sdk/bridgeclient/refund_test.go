@@ -1,0 +1,134 @@
+package bridgeclient
+
+import (
+	"bytes"
+	"math/big"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/ethereum/go-ethereum/rpc"
+
+	"github.com/metisl2/metis/executor/indexer"
+	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/l1sync"
+	metisnode "github.com/metisl2/metis/node"
+	metisrpc "github.com/metisl2/metis/rpc"
+	"github.com/metisl2/metis/txpool"
+)
+
+// Rebuild the actual refund sent on Ethereum from the independent replay.
+// Compare all calldata bytes, including the historical MPT nodes.
+func TestArchivedEthereumRefund(t *testing.T) {
+	work := os.Getenv("METIS_BRIDGE_RUN")
+	if work == "" {
+		t.Skip("requires the archived asset run and its Ethereum EL")
+	}
+	ctx := t.Context()
+	sources, err := jsonfile.Read[struct{ EL1 string }](filepath.Join(work, "sources.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := jsonfile.Read[struct {
+		MessageID, Original common.Hash
+		Recipient           common.Address
+		Amount              string
+	}](filepath.Join(work, "refund-wallet-result.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	el, err := ethclient.DialContext(ctx, sources.EL1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer el.Close()
+	original, _, err := el.TransactionByHash(ctx, receipt.Original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	included, err := el.TransactionReceipt(ctx, receipt.Original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	image, err := genesis.BuildApproved(filepath.Join(work, "source"), "../../contracts/out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	index, err := indexer.OpenReadOnly(filepath.Join(work, "refund-index"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = index.Close() }()
+	candidate, err := index.RefundCandidate(receipt.MessageID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := metisnode.OpenNode(filepath.Join(work, "independent"), image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = n.Close() }()
+	pool, err := txpool.New(n.InstalledView, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pool.Close() }()
+	server, err := metisrpc.NewServer(n.InstalledView, pool, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Stop()
+	l2 := ethclient.NewClient(rpc.DialInProc(server))
+	defer l2.Close()
+	at := func(number *big.Int) *ExecutionView {
+		h, err := el.HeaderByNumber(ctx, number)
+		if err != nil {
+			t.Fatal(err)
+		}
+		route, _ := image.AcceptedRoute()
+		cut := l1sync.CanonicalSettlement{AcceptedRoute: route, ExecutionHead: h}
+		if err := cut.VerifyDispatcher(ctx, el, image, h.Number.Uint64(), h.Hash()); err != nil {
+			t.Fatal(err)
+		}
+		return &ExecutionView{image, cut, el, image.ReceiverAt(h.Number.Uint64()).Proxy.Account}
+	}
+	before := at(new(big.Int).Sub(included.BlockNumber, big.NewInt(1)))
+	type endpoint struct {
+		Height     uint64
+		AcceptedID common.Hash
+	}
+	early, err := jsonfile.Read[endpoint](filepath.Join(work, "asset-minted.accepted.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted, err := jsonfile.Read[endpoint](filepath.Join(work, "asset-return.accepted.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := func(v *ExecutionView, a endpoint) (Refund, error) {
+		return v.PrepareRefund(ctx, l2, a.Height, a.AcceptedID, receipt.MessageID, candidate)
+	}
+	if _, err := build(before, early); err == nil || !strings.Contains(err.Error(), "precedes") {
+		t.Fatal("accepted a refund before entitlement", err)
+	}
+	wrong := accepted
+	wrong.AcceptedID[0] ^= 1
+	if _, err := build(before, wrong); err == nil || !strings.Contains(err.Error(), "replaced") {
+		t.Fatal("accepted a replaced endpoint", err)
+	}
+	plan, err := build(before, accepted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Amount.String() != receipt.Amount || plan.Recipient != receipt.Recipient || plan.To != *original.To() || !bytes.Equal(plan.Data, original.Data()) {
+		t.Fatal("reconstructed refund differs from payment", receipt.Original)
+	}
+	if _, err := build(at(included.BlockNumber), accepted); err == nil || !strings.Contains(err.Error(), "simulate Ethereum refund") {
+		t.Fatal("allowed a second payment", err)
+	}
+	t.Logf("payment %s, Accepted H%d, %s to %s", receipt.Original, accepted.Height, plan.Amount, plan.Recipient)
+}

@@ -49,6 +49,10 @@ func TestProofMonitorReportsChangedStoreBinding(t *testing.T) {
 	if err = ledger.Close(); err != nil {
 		t.Fatal(err)
 	}
+	c.EvidenceWork = dir
+	if err := runProofService(t.Context(), c, time.Second, true); err == nil || !strings.Contains(err.Error(), "missing Genesis bridge profile") {
+		t.Fatalf("proof worker started without a bridge: %v", err)
+	}
 	c.Stores.Endpoints[0] = "http://different-origin"
 	err = runProofService(t.Context(), c, time.Second, true)
 	if err == nil || !strings.Contains(err.Error(), "publication ledger belongs to different stores") {
@@ -133,8 +137,42 @@ func TestStalledPrimaryDoesNotSuppressPublicationIntake(t *testing.T) {
 	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
 	defer stop()
 	m := proofMonitor{}
-	err = proofCycle(ctx, c, x, ledger, nil, [2]publication.Store{}, &m)
+	err = runPublication(ctx, c, x, ledger, nil, [2]publication.Store{}, &m, time.Second, true)
 	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "publication intake queued.json") || ctx.Err() != nil || m.LastSuccessfulSync != nil {
 		t.Fatalf("stalled source suppressed intake or advanced success time: %v", err)
+	}
+
+	// In continuous mode the archive worker must keep polling even while
+	// the primary request is still outstanding.
+	c.workTimeout = time.Minute
+	c.StatusFile = filepath.Join(dir, "continuous.json")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	done := make(chan error, 1)
+	go func() {
+		done <- runPublication(ctx, c, x, ledger, nil, [2]publication.Store{}, &proofMonitor{}, 10*time.Millisecond, false)
+	}()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	for _, name := range []string{"queued.json", "second.json"} {
+		if name == "second.json" {
+			if err := os.Rename(filepath.Join(c.Inbox, "queued.json"), filepath.Join(c.Inbox, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for {
+			status, err := jsonfile.Read[proofMonitor](c.StatusFile)
+			if err == nil && strings.Contains(status.LastError, "publication intake "+name) {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("stalled source blocked %s: %s, %v", name, status.LastError, err)
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
 	}
 }

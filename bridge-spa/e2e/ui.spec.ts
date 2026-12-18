@@ -50,7 +50,14 @@ const config = {
     settlementProfile: h(6),
     registry: addr(7),
     settlement: addr(8),
-    finality: addr(9),
+    receiver: {
+      Proxy: { Account: addr(4), CodeHash: h(1) },
+      Implementation: { Account: addr(5), CodeHash: h(2) },
+    },
+    settlementDeployment: {
+      Proxy: { Account: addr(6), CodeHash: h(3) },
+      Implementation: { Account: addr(7), CodeHash: h(4) },
+    },
   },
 };
 for (const width of [1280, 390]) {
@@ -147,7 +154,11 @@ test("built app recovers both messages, isolates deployments and supports inject
     }));
     const results: Record<string, unknown> = {
       eth_chainId: toHex(chain),
-      eth_getBlockByNumber: { number: "0x0", hash: h(chain), transactions: [] },
+      eth_getBlockByNumber: {
+        number: "0x0",
+        hash: params?.[0] === "0x1" ? h(71) : h(chain),
+        transactions: [],
+      },
       eth_getTransactionReceipt: {
         status: "0x1",
         logs,
@@ -258,7 +269,12 @@ test("re-quotes Generic on changed tariff, verifies wallet genesis, then saves t
         result = toHex(chain);
         break;
       case "eth_getBlockByNumber":
-        result = { number: "0x0", hash: h(chain), transactions: [], baseFeePerGas: "0x1" };
+        result = {
+          number: "0x0",
+          hash: params[0] === "0x2" ? h(71) : h(chain),
+          transactions: [],
+          baseFeePerGas: "0x1",
+        };
         break;
       case "eth_maxPriorityFeePerGas":
         result = "0x1";
@@ -493,223 +509,298 @@ test("ABI lookup uses the destination chain and a late response cannot replace m
   await expect(page.getByRole("combobox", { name: /Function/ })).toHaveCount(0);
 });
 
-test("refund confirmation simulates the reviewed opening after a newer Accepted appears", async ({
-  page,
-}) => {
-  const v = vectors[0],
-    source = h(72),
-    account = addr(12);
-  const postType = "(uint64,bytes32,bytes32,uint64,bytes32,bytes32,(bool,bytes32,bytes32,uint64))";
-  const post = [40n, h(0), h(0), 29n, h(29), h(30), [false, h(0), h(0), 0n]] as const;
-  const entitlementType = "(bytes32,bytes32,bytes32,uint32,uint256,address,bytes32,bytes32)";
-  const entitlement = [
-    v.sourceDomain,
-    v.messageID,
-    v.message.assetId,
-    v.message.mappingVersion,
-    BigInt(v.message.amount),
-    v.message.refundRecipient,
-    h(15),
-    h(16),
-  ] as const;
-  const log = {
-    address: addr(1),
-    blockNumber: "0x1",
-    blockHash: h(13),
-    transactionHash: source,
-    logIndex: "0x0",
-    transactionIndex: "0x0",
-    removed: false,
-    topics: encodeEventTopics({
-      abi: [messageAppended],
-      args: {
-        messageID: v.messageID,
-        sourceDomain: v.sourceDomain,
-        sourceNonce: BigInt(v.message.sourceNonce),
-      },
-    }),
-    data: encodeAbiParameters(parseAbiParameters("bytes"), [v.canonical]),
-  };
-  const receipt = {
-    status: "0x1",
-    logs: [log],
-    transactionHash: source,
-    blockHash: log.blockHash,
-    blockNumber: log.blockNumber,
-    transactionIndex: "0x0",
-    from: account,
-    to: addr(1),
-    type: "0x2",
-    cumulativeGasUsed: "0x1",
-    gasUsed: "0x1",
-    effectiveGasPrice: "0x1",
-    logsBloom: "0x",
-  };
-  let accepted = h(50);
-  let refunded = false;
-  const simulations: string[] = [];
-  await page.route("**/bridge-config.json", (route) =>
-    route.fulfill({ json: { pairs: [config] } }),
-  );
-  await page.route("**/rpc/*", async (route) => {
-    const { method, params, id } = route.request().postDataJSON();
-    const chain = Number(route.request().url().split("/").pop());
-    let result;
-    switch (method) {
-      case "eth_chainId":
-        result = toHex(chain);
-        break;
-      case "eth_getTransactionByHash":
-        result = null;
-        break;
-      case "eth_getTransactionReceipt":
-        if (params[0] === h(74)) refunded = true;
-        result =
-          params[0] === source
-            ? receipt
-            : {
-                ...receipt,
-                transactionHash: params[0],
-                logs: [],
-                status: params[0] === h(74) ? "0x1" : "0x0",
-              };
-        break;
-      case "eth_blockNumber":
-        result = "0x2a";
-        break;
-      case "eth_getBlockByNumber":
-        result = {
-          number: "0x2a",
-          hash: params[0] === "0x0" ? h(chain) : h(42),
-          transactions: [],
-          baseFeePerGas: "0x1",
-        };
-        break;
-      case "eth_getBlockByHash":
-        result = { number: "0x1d", hash: h(29), stateRoot: h(30), transactions: [] };
-        break;
-      case "eth_getLogs": {
-        const filter = params[0];
-        if (filter.address === config.proof.settlement) {
-          const acceptedTopic = toEventSelector(
-            "RangeAccepted(uint64,uint64,bytes32,bytes32," + postType + "," + postType + ")",
-          );
-          expect(filter.topics[0]).toBe(acceptedTopic);
-          result = [
-            {
-              ...log,
-              address: filter.address,
-              topics: [acceptedTopic, accepted, h(42)],
-              data: encodeAbiParameters(
-                parseAbiParameters("uint64,uint64," + postType + "," + postType),
-                [38n, 40n, post, post],
-              ),
-            },
-          ];
-        } else if (chain === config.l2.chainId)
-          result = [
-            {
-              ...log,
-              address: config.l2.dispatcher,
-              topics: [filter.topics[0], v.messageID],
-              data: encodeAbiParameters(parseAbiParameters(entitlementType), [entitlement]),
-            },
-          ];
-        else result = [log];
-        break;
-      }
-      case "eth_getProof":
-        result = {
-          address: params[0],
-          accountProof: ["0x12"],
-          nonce: "0x0",
-          balance: "0x0",
-          storageHash: h(30),
-          codeHash: h(31),
-          storageProof: params[1].map((key: string) => ({ key, value: "0x1", proof: ["0x34"] })),
-        };
-        break;
-      case "eth_maxPriorityFeePerGas":
-      case "eth_getTransactionCount":
-        result = "0x1";
-        break;
-      case "eth_estimateGas":
-        result = "0x12345";
-        break;
-      case "eth_call": {
-        const data = params[0].data as string;
-        if (data.startsWith(toFunctionSelector("outcomes(bytes32)"))) result = h(3);
-        else if (data.startsWith(toFunctionSelector("refundPaid(bytes32)")))
-          result = h(refunded ? 1 : 0);
-        else if (data.startsWith(toFunctionSelector("isAcceptedFinalized(bytes32)"))) result = h(1);
-        else if (data.startsWith(toFunctionSelector("readAcceptedRecord(uint64)")))
-          result = encodeAbiParameters(
-            parseAbiParameters("(bytes32,bytes32," + postType + "),bytes32"),
-            [[h(0), h(0), post], accepted],
-          );
-        else {
-          simulations.push(data);
-          result = "0x";
-        }
-        break;
-      }
-      default:
-        throw Error("unexpected RPC method " + method);
-    }
-    return route.fulfill({ json: { jsonrpc: "2.0", id, result } });
-  });
-  await page.addInitScript(
-    ({ account, genesis, tx, retry }) => {
-      const provider = {
-        request: async ({ method, params }: { method: string; params?: { data: string }[] }) => {
-          if (method === "eth_accounts" || method === "eth_requestAccounts") return [account];
-          if (method === "eth_chainId") return "0x1";
-          if (method === "eth_getBlockByNumber")
-            return { number: "0x0", hash: genesis, transactions: [] };
-          if (method === "eth_sendTransaction") {
-            const next = sessionStorage.getItem("signedRefund") ? retry : tx;
-            sessionStorage.setItem("signedRefund", params![0].data);
-            return next;
-          }
-          throw Error(method);
-        },
+for (const replaced of [true, false])
+  test(
+    replaced
+      ? "refund rechecks the same height and requires review after replacement"
+      : "refund keeps the reviewed canonical record as the tip advances",
+    async ({ page }) => {
+      const v = vectors[0],
+        source = h(72),
+        account = addr(12);
+      const postType =
+        "(uint64,bytes32,bytes32,uint64,bytes32,bytes32,(bool,bytes32,bytes32,uint64))";
+      const post = [40n, h(0), h(0), 29n, h(29), h(30), [false, h(0), h(0), 0n]] as const;
+      const entitlementType = "(bytes32,bytes32,bytes32,uint32,uint256,address,bytes32,bytes32)";
+      const entitlement = [
+        v.sourceDomain,
+        v.messageID,
+        v.message.assetId,
+        v.message.mappingVersion,
+        BigInt(v.message.amount),
+        v.message.refundRecipient,
+        h(15),
+        h(16),
+      ] as const;
+      const log = {
+        address: addr(1),
+        blockNumber: "0x1",
+        blockHash: h(13),
+        transactionHash: source,
+        logIndex: "0x0",
+        transactionIndex: "0x0",
+        removed: false,
+        topics: encodeEventTopics({
+          abi: [messageAppended],
+          args: {
+            messageID: v.messageID,
+            sourceDomain: v.sourceDomain,
+            sourceNonce: BigInt(v.message.sourceNonce),
+          },
+        }),
+        data: encodeAbiParameters(parseAbiParameters("bytes"), [v.canonical]),
       };
-      window.addEventListener("eip6963:requestProvider", () =>
-        window.dispatchEvent(
-          new CustomEvent("eip6963:announceProvider", {
-            detail: { info: { uuid: "refund", name: "Refund wallet" }, provider },
-          }),
-        ),
+      const receipt = {
+        status: "0x1",
+        logs: [log],
+        transactionHash: source,
+        blockHash: log.blockHash,
+        blockNumber: log.blockNumber,
+        transactionIndex: "0x0",
+        from: account,
+        to: addr(1),
+        type: "0x2",
+        cumulativeGasUsed: "0x1",
+        gasUsed: "0x1",
+        effectiveGasPrice: "0x1",
+        logsBloom: "0x",
+      };
+      let accepted = h(50),
+        latest = 40;
+      let refunded = false,
+        orphaned = false,
+        settled = false;
+      const simulations: string[] = [];
+      await page.route("**/bridge-config.json", (route) =>
+        route.fulfill({ json: { pairs: [config] } }),
       );
+      await page.route("**/rpc/*", async (route) => {
+        const { method, params, id } = route.request().postDataJSON();
+        const chain = Number(route.request().url().split("/").pop());
+        let result;
+        switch (method) {
+          case "eth_chainId":
+            result = toHex(chain);
+            break;
+          case "eth_getTransactionByHash":
+            result = null;
+            break;
+          case "eth_getTransactionReceipt":
+            if ([h(73), h(74)].includes(params[0]) && orphaned) {
+              result = null;
+              break;
+            }
+            result =
+              params[0] === source
+                ? receipt
+                : {
+                    ...receipt,
+                    transactionHash: params[0],
+                    logs: [],
+                    blockHash: h(42),
+                    blockNumber: "0x2",
+                    status: params[0] === h(74) ? "0x1" : "0x0",
+                  };
+            break;
+          case "eth_blockNumber":
+            result = "0x2a";
+            break;
+          case "eth_getBlockByNumber":
+            result = {
+              number: "0x2a",
+              hash:
+                params[0] === "0x0"
+                  ? h(chain)
+                  : params[0] === "0x1"
+                    ? h(13)
+                    : params[0] === "finalized"
+                      ? h(44)
+                      : h(42),
+              transactions: [],
+              baseFeePerGas: "0x1",
+            };
+            break;
+          case "eth_getBlockByHash":
+            result = { number: "0x1d", hash: h(29), stateRoot: h(30), transactions: [] };
+            break;
+          case "eth_getLogs": {
+            const filter = params[0];
+            if (filter.address === config.proof.settlement) {
+              const acceptedTopic = toEventSelector(
+                "RangeAccepted(uint64,uint64,bytes32,bytes32," + postType + "," + postType + ")",
+              );
+              expect(filter.topics[0]).toBe(acceptedTopic);
+              result = [
+                {
+                  ...log,
+                  address: filter.address,
+                  topics: [acceptedTopic, accepted, h(42)],
+                  data: encodeAbiParameters(
+                    parseAbiParameters("uint64,uint64," + postType + "," + postType),
+                    [38n, 40n, post, post],
+                  ),
+                },
+              ];
+            } else if (chain === config.l2.chainId)
+              result = [
+                {
+                  ...log,
+                  address: config.l2.dispatcher,
+                  topics: [filter.topics[0], v.messageID],
+                  data: encodeAbiParameters(parseAbiParameters(entitlementType), [entitlement]),
+                },
+              ];
+            else result = [log];
+            break;
+          }
+          case "eth_getProof":
+            result = {
+              address: params[0],
+              accountProof: ["0x12"],
+              nonce: "0x0",
+              balance: "0x0",
+              storageHash: h(30),
+              codeHash: h(31),
+              storageProof: params[1].map((key: string) => ({
+                key,
+                value: "0x1",
+                proof: ["0x34"],
+              })),
+            };
+            break;
+          case "eth_maxPriorityFeePerGas":
+          case "eth_getTransactionCount":
+            result = "0x1";
+            break;
+          case "eth_estimateGas":
+            result = "0x12345";
+            break;
+          case "eth_call": {
+            const data = params[0].data as string;
+            if (data.startsWith(toFunctionSelector("outcomes(bytes32)"))) result = h(3);
+            else if (data.startsWith(toFunctionSelector("refundPaid(bytes32)")))
+              result = h((params[1]?.blockHash === h(44) ? settled : refunded) ? 1 : 0);
+            else if (data.startsWith(toFunctionSelector("latestAcceptedHeight()")))
+              result = h(latest);
+            else if (data.startsWith(toFunctionSelector("readAcceptedRecord(uint64)")))
+              result = encodeAbiParameters(
+                parseAbiParameters("(bytes32,bytes32," + postType + "),bytes32"),
+                [
+                  [h(0), h(0), [BigInt("0x" + data.slice(10)), ...post.slice(1)]],
+                  BigInt("0x" + data.slice(10)) === 40n ? accepted : h(52),
+                ],
+              );
+            else {
+              simulations.push(data);
+              result = "0x";
+            }
+            break;
+          }
+          default:
+            throw Error("unexpected RPC method " + method);
+        }
+        return route.fulfill({ json: { jsonrpc: "2.0", id, result } });
+      });
+      await page.addInitScript(
+        ({ account, genesis, tx, retry }) => {
+          const provider = {
+            request: async ({
+              method,
+              params,
+            }: {
+              method: string;
+              params?: { data: string }[];
+            }) => {
+              if (method === "eth_accounts" || method === "eth_requestAccounts") return [account];
+              if (method === "eth_chainId") return "0x1";
+              if (method === "eth_getBlockByNumber")
+                return { number: "0x0", hash: genesis, transactions: [] };
+              if (method === "eth_sendTransaction") {
+                const next = sessionStorage.getItem("signedRefund") ? retry : tx;
+                sessionStorage.setItem("signedRefund", params![0].data);
+                return next;
+              }
+              throw Error(method);
+            },
+          };
+          window.addEventListener("eip6963:requestProvider", () =>
+            window.dispatchEvent(
+              new CustomEvent("eip6963:announceProvider", {
+                detail: { info: { uuid: "refund", name: "Refund wallet" }, provider },
+              }),
+            ),
+          );
+        },
+        { account, genesis: h(1), tx: h(73), retry: h(74) },
+      );
+      await page.goto("/");
+      await page.locator("header").getByRole("button", { name: "Connect wallet" }).click();
+      await page.getByRole("button", { name: "Refund wallet" }).click();
+      await page.getByRole("button", { name: "Activity", exact: true }).click();
+      await page.getByLabel("Source transaction hash").fill(source);
+      await page.getByRole("button", { name: "Import", exact: true }).click();
+      await expect(page.getByText("Asset delivery failed permanently")).toBeVisible();
+      await expect(page.getByText("Finalized", { exact: false })).toBeVisible();
+      await page.getByRole("button", { name: "Refund principal" }).click();
+      const confirm = page.getByRole("button", { name: "Confirm in wallet" });
+      await expect(confirm).toBeEnabled();
+      const reviewed = simulations.at(-1);
+      expect(reviewed).toContain(accepted.slice(2));
+      if (!replaced) {
+        latest = 41;
+        await confirm.click();
+        await expect
+          .poll(() => page.evaluate(() => sessionStorage.getItem("signedRefund")))
+          .toBe(reviewed);
+        return;
+      }
+      accepted = h(51);
+      simulations.length = 0;
+      await confirm.click();
+      await expect(page.getByText("Quote changed. Review the updated transaction.")).toBeVisible();
+      expect(await page.evaluate(() => sessionStorage.getItem("signedRefund"))).toBeNull();
+      const replacement = simulations.at(-1);
+      expect(replacement).toContain(accepted.slice(2));
+      expect(simulations).not.toContain(reviewed);
+      await confirm.click();
+      await expect
+        .poll(() => page.evaluate(() => sessionStorage.getItem("signedRefund")))
+        .toBe(replacement);
+      await expect(page.getByText("Reverted transaction", { exact: true })).toBeVisible();
+      await page.reload();
+      await expect(page.getByText("Reverted transaction", { exact: true })).toBeVisible();
+      await expect(page.getByText(h(73), { exact: true })).toBeVisible();
+      await page.locator("header").getByRole("button", { name: "Connect wallet" }).click();
+      await page.getByRole("button", { name: "Refund wallet" }).click();
+      await page.getByRole("button", { name: "Refund principal" }).click();
+      await page.getByRole("button", { name: "Confirm in wallet" }).click();
+      const paid = page.getByText("Principal refunded", { exact: true });
+      const refresh = page.getByRole("button", { name: "Refresh", exact: true });
+      await expect(page.getByText("Included transaction", { exact: true })).toBeVisible();
+      await expect(paid).toBeHidden();
+      await expect(page.getByRole("button", { name: "Refund principal" })).toBeVisible();
+      // A successful receipt without a paid bit cannot settle this message.
+      refunded = true;
+      await refresh.click();
+      await expect(paid).toBeVisible();
+      await expect(page.getByText("Finality unconfirmed")).toBeVisible();
+      refunded = false;
+      orphaned = true;
+      await refresh.click();
+      await expect(page.getByText("Transaction no longer canonical").first()).toBeVisible();
+      await expect(page.getByRole("button", { name: "Refund principal" })).toBeVisible();
+      await expect(paid).toBeHidden();
+      // Another party pays on the canonical branch. The wallet never resubmits.
+      refunded = true;
+      settled = true;
+      await refresh.click();
+      await expect(paid).toBeVisible();
+      await expect(page.getByText(h(44), { exact: true })).toBeVisible();
+      await expect(page.getByText(h(74), { exact: true })).toBeVisible();
+      expect(await page.evaluate(() => sessionStorage.getItem("signedRefund"))).toBe(replacement);
+      await expect(page.getByText(h(73), { exact: true })).toBeHidden();
+      await page.getByText(/Previous transaction/).click();
+      await expect(page.getByText(h(73), { exact: true })).toBeVisible();
+      await expect(page.getByText("Transaction no longer canonical")).toHaveCount(2);
     },
-    { account, genesis: h(1), tx: h(73), retry: h(74) },
   );
-  await page.goto("/");
-  await page.locator("header").getByRole("button", { name: "Connect wallet" }).click();
-  await page.getByRole("button", { name: "Refund wallet" }).click();
-  await page.getByRole("button", { name: "Activity", exact: true }).click();
-  await page.getByLabel("Source transaction hash").fill(source);
-  await page.getByRole("button", { name: "Import", exact: true }).click();
-  await page.getByRole("button", { name: "Refund principal" }).click();
-  const confirm = page.getByRole("button", { name: "Confirm in wallet" });
-  await expect(confirm).toBeEnabled();
-  const reviewed = simulations.at(-1);
-  expect(reviewed).toContain(accepted.slice(2));
-  accepted = h(51);
-  simulations.length = 0;
-  await confirm.click();
-  await expect
-    .poll(() => page.evaluate(() => sessionStorage.getItem("signedRefund")))
-    .toBe(reviewed);
-  expect(simulations).toContain(reviewed);
-  await expect(page.getByText("Reverted transaction", { exact: true })).toBeVisible();
-  await page.reload();
-  await expect(page.getByText("Reverted transaction", { exact: true })).toBeVisible();
-  await expect(page.getByText(h(73), { exact: true })).toBeVisible();
-  await page.locator("header").getByRole("button", { name: "Connect wallet" }).click();
-  await page.getByRole("button", { name: "Refund wallet" }).click();
-  await page.getByRole("button", { name: "Refund principal" }).click();
-  await page.getByRole("button", { name: "Confirm in wallet" }).click();
-  await expect(page.getByText("Principal refunded", { exact: true })).toBeVisible();
-  await expect(page.getByText(h(73), { exact: true })).toBeHidden();
-});

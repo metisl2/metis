@@ -14,6 +14,8 @@ import (
 	"github.com/metisl2/metis/executor/indexer"
 )
 
+var ErrNoCompleted = errors.New("no retained completed publications to rebuild")
+
 // Rebuild restores only the object coverage counters; it never rewinds queued
 // responsibilities or removes remote objects. A crash can underestimate
 // coverage, so a later ordinary publication rechecks the missing prefix.
@@ -66,7 +68,7 @@ func completedTasks(ledger *pebble.DB) ([]Task, error) {
 		return nil, err
 	}
 	if len(tasks) == 0 {
-		return nil, errors.New("no retained completed publications to rebuild")
+		return nil, ErrNoCompleted
 	}
 	slices.SortStableFunc(tasks, func(a, b Task) int {
 		if a.Manifest.Count < b.Manifest.Count {
@@ -83,11 +85,6 @@ func completedTasks(ledger *pebble.DB) ([]Task, error) {
 // RunTask also freezes a one-shot invocation before it can expose the RootRef.
 // After a process exit the regular service may resume its exact dependencies.
 func RunTask(ctx context.Context, db *pebble.DB, t Task, publish func(context.Context, Task) error) error {
-	if _, ended, err := taskValue[retiredTask](db, supersededKey(t)); err != nil {
-		return err
-	} else if ended {
-		return errors.New("exact publication was retired before exposure")
-	}
 	if prior, ok, err := taskValue[Task](db, jobKey(t)); err != nil {
 		return err
 	} else if ok {
@@ -96,19 +93,18 @@ func RunTask(ctx context.Context, db *pebble.DB, t Task, publish func(context.Co
 		}
 		t = prior
 	}
-	raw, err := freezeOneShot(db, t)
+	raw, err := freezeReference(db, t)
 	if err != nil {
 		return err
 	}
 	err = publish(ctx, t)
-	ended, retired := errors.AsType[*superseded](err)
-	if err != nil && !retired {
+	if err != nil {
 		return err
 	}
-	return errors.Join(err, finishTask(db, t, raw, ended))
+	return finishTask(db, t, raw)
 }
 
-func freezeOneShot(db *pebble.DB, t Task) ([]byte, error) {
+func freezeReference(db *pebble.DB, t Task) ([]byte, error) {
 	key := collectKey(t)
 	c, collecting, err := taskValue[candidate](db, key)
 	if err != nil {

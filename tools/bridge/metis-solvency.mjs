@@ -1,3 +1,4 @@
+import { verifiedCheckpoint, nativeAccepted } from "../da/native.mjs";
 // Reconstruct a fresh-domain accounting cut from finalized Ethereum and installed Metis history.
 import { checkpointRecoveryCommand } from "../go-command.mjs";
 import assert from "node:assert/strict";
@@ -30,6 +31,7 @@ import {
   bridgeSourceDomain,
   bridgeTreeSlot,
 } from "@metisl2/sdk/bridge";
+import { receiverAt } from "@metisl2/sdk/static-execution";
 import { outboxRootSlot } from "@metisl2/sdk/outbox-opening";
 import { implementationSlot } from "../da/accepted-layout.mjs";
 import { parseProtocolJSON } from "../da/protocol-json.mjs";
@@ -65,27 +67,14 @@ const { acceptedID } = read(file(name + ".accepted.json"));
 const { checkpoint } =
   endpoint === "--offline"
     ? read(file(name + ".solvency-openings.json"))
-    : read(file("accepted-finality", acceptedID + ".authentication.json"));
+    : { checkpoint: verifiedCheckpoint(work, acceptedID) };
 if (endpoint === "--offline") {
   assert.equal(
     checkpoint,
     registeredID,
     "independently registered checkpoint required for offline cut",
   );
-} else {
-  const receipt = parseProtocolJSON(
-    execFileSync("go", [
-      "run",
-      "./cmd/metis-executor",
-      "proof",
-      "verify-registration",
-      "--work",
-      work,
-      "--checkpoint-id",
-      checkpoint,
-    ]),
-  );
-  assert.equal(receipt.Checkpoint, checkpoint);
+  nativeAccepted(work, acceptedID, checkpoint);
 }
 const reg = file("accepted-finality", checkpoint + ".registration.json");
 const evidence = file("accepted-finality", acceptedID + "." + checkpoint + ".evidence.json");
@@ -142,8 +131,9 @@ const need = (addr, key) => {
   if (!slots.has(addr)) slots.set(addr, new Set());
   slots.get(addr).add(key);
 };
+const receiver = receiverAt(b.Receiver, b.ReceiverUpgrade, l1Height);
 const start = b.Hub.Implementation.Account,
-  receiverImpl = b.Receiver.Implementation.Account;
+  receiverImpl = receiver.Implementation.Account;
 for (const p of [b.Hub.Proxy.Account, b.Receiver.Proxy.Account]) need(p, implementationSlot);
 slots.set(start, new Set());
 slots.set(receiverImpl, new Set());
@@ -347,7 +337,7 @@ for (const { start, length } of refs[0]) {
   proxyCode.set(hexToBytes(admin), start);
 }
 assert.equal(addr(verified.L1, escrow).CodeHash, keccak256(proxyCode), "unexpected custody proxy");
-for (const deployment of [b.Hub, b.Receiver]) {
+for (const deployment of [b.Hub, receiver]) {
   assert.equal(addr(verified.L1, deployment.Proxy.Account).CodeHash, deployment.Proxy.CodeHash);
   assert.equal(
     addr(verified.L1, deployment.Implementation.Account).CodeHash,

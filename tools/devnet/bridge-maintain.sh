@@ -47,11 +47,7 @@ settle(){
   fi
   slot=$(jq -er '.slot|tonumber' "$work/$name.accepted.json")
   node tools/genesis/register-checkpoint.mjs "$work" settlement-gloas "$((slot+4))"
-  if [[ "$name" == user-* ]] && ! jq -e .refund "$work/pending-settlement.json" >/dev/null; then
-    node tools/da/accepted-evidence.mjs "$work" gloas "$name" --wallet-finality
-  else
-    node tools/da/accepted-evidence.mjs "$work" gloas "$name"
-  fi
+  node tools/da/accepted-evidence.mjs "$work" gloas "$name"
   touch "$work/$name.complete"
 }
 case "$mode" in
@@ -83,10 +79,7 @@ case "$mode" in
       name="user-$height"
       echo "$height" > "$work/$name.target"
       settle "$name"
-      if jq -e .publish "$work/pending-settlement.json" >/dev/null; then
-        accepted=$(jq -er .acceptedID "$work/$name.accepted.json")
-        node tools/genesis/register-checkpoint.mjs "$work" supply-executor "$accepted"
-      fi
+      node tools/genesis/register-checkpoint.mjs "$work" consume-accepted
       mv "$work/pending-settlement.json" "$work/last-settlement.json"
     }
     # Run one durable work item in a new shell so errexit propagates through every nested command.

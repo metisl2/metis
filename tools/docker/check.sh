@@ -121,8 +121,8 @@ case "$target" in
       url="http://$(docker port "$container" 8080/tcp)/batches"
       deadline=$((SECONDS + 30))
       until result=$(curl -fsS --max-time 2 "$url" 2>/dev/null); do
-        [[ $(docker inspect --format '{{.State.Running}}' "$container") == true ]]
-        (( SECONDS < deadline ))
+        [[ $(docker inspect --format '{{.State.Running}}' "$container") == true ]] || exit 1
+        (( SECONDS < deadline )) || exit 1
         sleep 0.2
       done
       jq -e 'has("IDs") and (.IDs | length == 0)' <<< "$result" >/dev/null
@@ -138,14 +138,14 @@ case "$target" in
     code=0
     result=$("${replay[@]}" verify-accepted "${cpflags[@]}" --route /missing-route.json --accepted-id "${cpflags[1]}" --accepted-evidence /vector/historical-opening.json 2>&1) || code=$?
     [[ $code == 1 && $result == *"open /missing-route.json: no such file"* ]]
+    code=0
+    result=$(docker run --rm --network none "${network[@]}" "$image" settlement verify-registration \
+      --network /network --work /vector --checkpoint-id "${cpflags[1]}" --accepted-id "${cpflags[1]}" 2>&1) || code=$?
+    [[ $code == 1 && $result == *"open /vector/route.json: no such file"* ]]
     ;;
   metis-executor)
     docker run --rm --network none "$image" run --help >/dev/null
-    vector=$root/spec/testvectors/checkpoint-history/window
-    code=0
-    result=$(docker run --rm --network none --mount "type=bind,src=$vector,dst=/vector,readonly" "$image" \
-      proof verify-registration --work /vector --checkpoint-id "$(jq -er .historicalID "$vector/result.json")" 2>&1) || code=$?
-    [[ $code == 1 && $result == *"open /vector/route.json: no such file"* ]]
+    docker run --rm --network none "$image" proof open --help >/dev/null
     volume=$(docker volume create)
     data=(--mount "type=volume,src=$volume,dst=/data")
     cat > "$scratch/service.json" <<'EOF'
@@ -157,12 +157,12 @@ EOF
       --mount "type=bind,src=$scratch/service.json,dst=/service.json,readonly" "$image" \
       run --config /service.json --interval 1m)
     deadline=$((SECONDS + 30))
-    until docker cp "$container:/data/status.json" "$scratch/status.json" >/dev/null 2>&1; do
-      [[ $(docker inspect --format '{{.State.Running}}' "$container") == true ]]
-      (( SECONDS < deadline ))
+    until docker cp "$container:/data/status.json" "$scratch/status.json" >/dev/null 2>&1 &&
+      jq -e '(.lastError // "") | contains("connection refused")' "$scratch/status.json" >/dev/null; do
+      [[ $(docker inspect --format '{{.State.Running}}' "$container") == true ]] || exit 1
+      (( SECONDS < deadline )) || exit 1
       sleep 0.2
     done
-    jq -e '.lastError | contains("connection refused")' "$scratch/status.json" >/dev/null
     stop_container
     ;;
   *)

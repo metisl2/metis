@@ -2,7 +2,6 @@ package publication
 
 import (
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +9,8 @@ import (
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
+
+	"github.com/metisl2/metis/l1source"
 )
 
 // Task is a frozen reference to durable staging bytes from the finality producer.
@@ -18,12 +19,6 @@ type Task struct {
 	Height     uint64   `json:"height,string"`
 	Stage      string   `json:"stage"`
 	FinalEpoch bool     `json:"finalEpoch"`
-}
-
-type retiredTask struct {
-	ReferencesAbsent [2]bool
-	Task             Task
-	Retirement       Retirement
 }
 
 type candidate struct {
@@ -58,9 +53,6 @@ func Observe(db *pebble.DB, t Task, now time.Time, collect time.Duration) error 
 	if collect < 0 || t.Manifest.Count == 0 || t.Stage == "" {
 		return errors.New("incomplete publication task")
 	}
-	if _, ok, err := taskValue[retiredTask](db, supersededKey(t)); err != nil || ok {
-		return err
-	}
 	if _, ok, err := taskValue[Task](db, completedKey(t)); err != nil || ok {
 		return err
 	}
@@ -78,6 +70,19 @@ func Observe(db *pebble.DB, t Task, now time.Time, collect time.Duration) error 
 		return err
 	}
 	return b.Commit(pebble.Sync)
+}
+
+// Promote freezes an already exposed reference independently of newer
+// candidates. Only an identical collection entry is superseded.
+func Promote(db *pebble.DB, t Task) error {
+	if _, ok, err := taskValue[Task](db, completedKey(t)); err != nil || ok {
+		return err
+	}
+	if _, ok, err := taskValue[Task](db, jobKey(t)); err != nil || ok {
+		return err
+	}
+	_, err := freezeReference(db, t)
+	return err
 }
 
 // Drain processes only active candidates and unfinished jobs. Completion is
@@ -102,12 +107,14 @@ func Drain(ctx context.Context, db *pebble.DB, now time.Time, publish func(conte
 			return err
 		}
 		result := publish(ctx, t)
-		ended, retired := errors.AsType[*superseded](result)
-		if result != nil && !retired {
+		if result != nil {
 			faults = append(faults, fmt.Errorf("%s: %w", t.Manifest.RootRef, result))
+			if errors.Is(result, l1source.ErrFinalityConflict) {
+				return errors.Join(faults...)
+			}
 			continue
 		}
-		err = finishTask(db, t, jobs.Value(), ended)
+		err = finishTask(db, t, jobs.Value())
 		if err != nil {
 			return err
 		}
@@ -214,24 +221,10 @@ func StagedEpochsKey(domain common.Hash) []byte {
 	return append([]byte("staged-epochs/"), domain[:]...)
 }
 
-func finishTask(db *pebble.DB, t Task, raw []byte, ended *superseded) error {
+func finishTask(db *pebble.DB, t Task, raw []byte) error {
 	b := db.NewBatch()
 	defer func() { _ = b.Close() }()
 	key := completedKey(t)
-	if ended != nil {
-		key = supersededKey(t)
-		var err error
-		raw, err = json.Marshal(retiredTask{Task: t, Retirement: ended.Fact, ReferencesAbsent: [2]bool{true, true}})
-		if err != nil {
-			return err
-		}
-		if t.FinalEpoch {
-			if err = retryFinalEpoch(db, b, ended.Domain, t.Manifest.Epoch); err != nil {
-				return err
-			}
-		}
-
-	}
 	if err := b.Set(key, raw, nil); err != nil {
 		return err
 	}
@@ -239,23 +232,4 @@ func finishTask(db *pebble.DB, t Task, raw []byte, ended *superseded) error {
 		return err
 	}
 	return b.Commit(pebble.Sync)
-}
-
-func retryFinalEpoch(db *pebble.DB, b *pebble.Batch, domain common.Hash, epoch uint64) error {
-	key := StagedEpochsKey(domain)
-	data, c, err := db.Get(key)
-	if errors.Is(err, pebble.ErrNotFound) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	defer func() { _ = c.Close() }()
-	if len(data) != 8 {
-		return errors.New("invalid staged Epoch cursor")
-	}
-	if binary.BigEndian.Uint64(data) <= epoch {
-		return nil
-	}
-	return b.Set(key, binary.BigEndian.AppendUint64(nil, epoch), nil)
 }

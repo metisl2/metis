@@ -7,6 +7,7 @@ import { keccak256 } from "viem";
 import {
   acceptedDemand,
   discoverAcceptedDemands,
+  collectAcceptedDemands,
   verifyDemandResult,
   readTask,
   saveTask,
@@ -248,7 +249,7 @@ test("a repeated finalized scan preserves work and a precise evidence result is 
     warningSlots: 8n,
   };
   assert.deepEqual(registrationBacklog(backlog).pending, ["accepted"]);
-  backlog.demands[0].completed = { blockHash: "finalized" };
+  backlog.demands[0].completed = { checkpoint: "verified", height: "2" };
   assert.deepEqual(registrationBacklog(backlog).pending, []);
 });
 
@@ -257,6 +258,7 @@ test("a crash between a finalized event and its scan cursor resumes the same Acc
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const route = {
     genesisHash: "genesis",
+    network: "metis",
     registry: "registry",
     address: "settlement",
     fromBlock: 1,
@@ -310,5 +312,45 @@ test("a crash between a finalized event and its scan cursor resumes the same Acc
     finalized,
     {},
     route,
+  );
+});
+
+test("one-shot discovery keeps a lagging checkpoint pending and detects only verified conflicts", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "metis-demand-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const route = {
+    genesisHash: "eth",
+    network: "metis",
+    registry: "registry",
+    address: "settlement",
+    instance: "one",
+  };
+  const files = ["1", "2"].map((digit) => {
+    const acceptedID = "0x" + digit.repeat(64);
+    const file = "accepted-" + acceptedID + ".json";
+    saveTask(join(dir, file), {
+      acceptedID,
+      network: "eth",
+      metisNetwork: "metis",
+      registry: "registry",
+      settlement: "settlement",
+      instance: "one",
+      height: "10",
+    });
+    return file;
+  });
+  const pending = await collectAcceptedDemands(
+    dir,
+    route,
+    async (path) => path === join(dir, files[1]),
+  );
+  assert.deepEqual([...pending], [[files[0], null]]);
+  await assert.rejects(
+    collectAcceptedDemands(dir, route, async () => true),
+    /conflicting verified Accepted records at H10/,
+  );
+  assert.deepEqual(
+    readTask(join(dir, "conflict-metis-one-10.json")),
+    files.map((name) => readTask(join(dir, name)).acceptedID),
   );
 });

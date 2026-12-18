@@ -24,13 +24,12 @@ Prepare the approved fresh Genesis directory as described in [Genesis and Local 
     "backendJournalSchema": "<bytes32>"
   },
   "rangeVerifier": {"address": "<address>", "codeHash": "<approved runtime keccak256>"},
-  "finalityVerifier": {"address": "<address>", "codeHash": "<approved runtime keccak256>"},
   "publishers": ["<DA publisher>"],
   "provers": ["<prover>"]
 }
 ```
 
-The Profile commits to the approved program, source schedule and exact HistoryRegistry deployment, including its Ethereum genesis hash. The HistoryRegistry is the first CREATE from the configured deployer nonce, so release engineering can derive its address before building the adapters. Use the [canonical Profile encoding](../design/contracts/settlement.md#72-production-profile-binding) to prepare the Profile and pin the reviewed adapter runtimes. Both adapters expose `profileID()`. A change to the HistoryRegistry address or parameters, source schedule, program or journal requires recalculating the Profile and approving matching adapters. The external production delivery and real proof gate precede target deployment. [Production gates](../release.md#release-gates)
+The Profile commits to the approved program, source schedule, HistoryRegistry proxy and Ethereum genesis hash. For a starting deployer nonce `n`, predict the Registry implementation at `n` and the proxy at `n + 1`. Use the proxy in the [canonical Profile encoding](../design/contracts/settlement.md#72-production-profile-binding). Pin the reviewed Range adapter and check its `profileID()`. Recompute the Profile and approve a matching adapter if the proxy, its configuration, source schedule, program or journal changes. The external production delivery and [real proof gate](../release.md#release-gates) precede target deployment.
 
 Use `cast nonce "$DEPLOYER" --block pending --rpc-url "$L1_RPC_URL"` for the starting nonce. The tool derives the chain identity, settlement anchor, DA source profile schedule and configured Outbox domains from the Genesis package. It checks the reconstructed commitments against the approved file. A bridgeless Genesis supports settlement alone.
 
@@ -41,7 +40,11 @@ jq '{contracts, genesisBindings, ownerActions}' build/deployment/settlement/plan
 node tools/deployment/l1.mjs broadcast build/deployment/settlement --account metis-deployer
 ```
 
-When a separate business owner grants the DA roles, the plan lists each destination and exact calldata in `ownerActions`. After the deployment transactions have mined, execute these calls through that owner's governance mechanism, then run `export`. Export checks every configured grant, the implementation and both owners together at the recorded authorization block. A pending ownership transfer blocks export. The settlement stage verifies HistoryRegistry, the proof verifier bindings, the settlement implementation and transparent proxy, the accepted-finality verifier and their governance.
+When a separate business owner grants the DA roles, the plan lists each destination and exact calldata in `ownerActions`. After the deployment transactions have mined, execute these calls through that owner's governance mechanism, then run `export`. Export checks every configured grant, the implementation and both owners together at the recorded authorization block. A pending ownership transfer blocks export. The settlement stage verifies HistoryRegistry, the Range verifier, both transparent proxies, their implementations and administration.
+
+Reserve the deployer nonce for the Registry implementation, followed by the Registry proxy. The development fixture consumes the next nonce. With an external approved Range verifier, Settlement implementation and proxy follow immediately. Each proxy creates its own ProxyAdmin. Check the admin slots and owners, Registry immutable getters, implementation hashes and proxy storage at export. Regenerate Genesis, source routes and wallet configuration from this plan.
+
+For a coordinated Dispatcher change, set `GenericBridge.ReceiverUpgrade.ActivationBlock` and the approved `Implementation.Account` and `Implementation.CodeHash` in Genesis. Preserve the initial `Receiver`. Compare the implementation slot and code at the last old and first new Ethereum blocks. L2 uses the applied origin number to select the approved code. The original implementation is valid below the boundary and the successor from that block onward. An early or late switch leaves an interval where the actual implementation differs from the approved one. Proofs at those origins fail. Reopen a persistent entitlement under a matching Applied L1Origin. An off-chain change record alone cannot authorize a new implementation. Verify pending messages, liabilities and both refund directions before release.
 
 ### Check the settlement export
 
@@ -61,7 +64,11 @@ The exporter writes `addresses.json`. If submission stopped partway through, [re
 | `genesisHash`, `network` | Corresponding fields in `addresses.json`. |
 | `address`, `proxyCodeHash`, `fromBlock` | `contracts.Settlement` in `addresses.json`. Use its `address`, `codeHash` and decimal string `blockNumber`. |
 | `implementation`, `implementationCodeHash` | `contracts.SettlementImplementation.address` and `.codeHash` in the same record. |
-| `registry`, `registryCodeHash` | `contracts.HistoryRegistry.address` and `.codeHash` for registration history. |
+| `registry`, `registryCodeHash` | `contracts.HistoryRegistry.address` and `.codeHash` of the proxy. |
+| `registryImplementation`, `registryImplementationCodeHash` | `contracts.HistoryRegistryImplementation.address` and `.codeHash` for the initial implementation. |
+| `historyInstance`, `historyProfile` | `genesisBindings.HistoryInstance` and `genesisBindings.HistoryProfile` in `plan.json`. |
+| `registryUpgrade` | For an approved switch, copy `activationBlock`, `implementation` and `codeHash` from the Genesis Registry upgrade or the approved historical deployment schedule. Select the implementation using the block of the registration opening. |
+| `rangeVerifier` | `contracts.RangeVerifier.address`. |
 | `instance`, `settlementProfile` | `genesisBindings.SettlementInstance` and `genesisBindings.SettlementProfile` in `plan.json`. |
 | `outboxDomain`, `successorOutboxDomain`, `outboxActivationE` | The matching `plan.json` config fields derived from the approved Genesis. Preserve the activation height as an integer. |
 | `execution`, `beacon` | Operator-supplied EL and CL endpoints for this Ethereum network. |
@@ -70,7 +77,7 @@ The [local DA deployment](../../tools/da/deploy-local.mjs) shows how the scenari
 
 ## Bridge and Genesis bindings
 
-A fresh Genesis with a bridge pins the settlement, Hub, Dispatcher and METIS identities. To prepare a new instance with these circular dependencies:
+A fresh Genesis with a bridge pins the Settlement, HistoryRegistry, Hub, Dispatcher and METIS identities. To prepare a new instance with these circular dependencies:
 
 1. Start a disposable `anvil --fork-url "$L1_RPC_URL" --fork-block-number "$BLOCK" --chain-id "$L1_CHAIN_ID"` at the deployment starting state. Point `L1_RPC_URL` to this fork. Prepare a candidate manifest containing the intended GenericBridge parameters and the same L2 chain ID and network instance as the preliminary fresh package. Add `candidateManifest` pointing to it in both stage settings. This rehearsal can use the preliminary L2 runtime hashes because the final L2 hashes are initializer storage on L1.
 2. Plan and broadcast settlement on the fork. Execute any separate owner grants there. Set `settlementDirectory` to the verified fork deployment and use the ensuing deployer nonce for the bridge plan. Preserve the same order of transactions by that deployer on the target. The bridge plan only needs simulation to produce its Genesis bindings.
@@ -134,5 +141,5 @@ To recover an interrupted local deployment, rerun the same local entry point wit
 
    In that same checkout, use `standardTokenDeployment(assetId, underlying, name, symbol, decimals)` from [the deployment tool](../../tools/bridge/standard-token.mjs). It returns the factory, calldata and predicted L2 address. Any funded L2 account may submit that calldata to the factory with zero value. An existing deployment at the predicted address can be reused. Check its code, immutable underlying, precision and display metadata. The first accepted address permanently identifies the standard representation.
 3. Prepare the same complete `ERC20Mapping` for both Registry owners. Review the L1 precision against the L2 constructor parameters and simulate `register(mapping)` on both chains from their respective owners before signing. Each owner submits its local transaction. Compare the returned `route(assetId, version).commitment` from both registries and read `standardRepresentation(assetId)` on L2. Record the deployment address and both registration receipts.
-4. For deposits, have the L2 Dispatcher owner call `prepareAsset`, then the L1 Hub owner call `enableAssetSending` with the specific Accepted-finalized opening. For withdrawals, have the L1 Dispatcher owner prepare, then the L2 Outbox owner enable with the applied L1Origin and historical proxy/storage openings. See the [two-direction DUSD rehearsal](../../tools/bridge/asset-step.mjs).
+4. For deposits, have the L2 Dispatcher owner call `prepareAsset`, then the L1 Hub owner call `enableAssetSending` with the exact Accepted record and L2 readiness opening after the network launch gate. For withdrawals, have the L1 Dispatcher owner prepare, then the L2 Outbox owner enable with the applied L1Origin and historical proxy/storage openings. See the [two-direction DUSD rehearsal](../../tools/bridge/asset-step.mjs).
 5. For a later ordinary version, reuse the bound L2 address, submit the revised descriptor and repeat preparation and activation. Verify the replacement withdrawal route is enabled before closing the old one. Keep original envelopes and historical proofs for in-flight delivery and refunds. Each approved historical representation must retain its own eligible redemption path.

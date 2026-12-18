@@ -8,6 +8,8 @@ import (
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
+
+	"github.com/metisl2/metis/l1source"
 )
 
 func TestFrozenPublicationRecovery(t *testing.T) {
@@ -56,6 +58,14 @@ func TestFrozenPublicationRecovery(t *testing.T) {
 	other.FinalEpoch = true
 	if err := Observe(db, other, start, time.Minute); err != nil {
 		t.Fatal(err)
+	}
+	calls := 0
+	err := Drain(t.Context(), db, start.Add(time.Minute), func(context.Context, Task) error {
+		calls++
+		return l1source.ErrFinalityConflict
+	})
+	if !errors.Is(err, l1source.ErrFinalityConflict) || calls != 1 {
+		t.Fatal("continued publication after finality conflict", calls, err)
 	}
 	if err := Drain(t.Context(), db, start.Add(time.Minute), run); err == nil {
 		t.Fatal("lost failed task")
@@ -124,29 +134,6 @@ func TestOneShotPublicationFreezesBeforeFirstWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, ok, err := taskValue[Task](db, completedKey(task)); err != nil || !ok {
-		t.Fatal(err)
-	}
-}
-
-func TestOneShotRetirementConsumesCollectedCandidate(t *testing.T) {
-	db, err := pebble.Open(t.TempDir(), &pebble.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = db.Close() }()
-	now := time.Unix(1, 0)
-	task := Task{Manifest: Manifest{RootRef: common.Hash{4}, Count: 5}, Height: 9, Stage: "frozen"}
-	if err = Observe(db, task, now, time.Minute); err != nil {
-		t.Fatal(err)
-	}
-	retired := &superseded{Fact: Retirement{RootRef: task.Manifest.RootRef}}
-	if err = RunTask(t.Context(), db, task, func(context.Context, Task) error { return retired }); !errors.Is(err, retired) {
-		t.Fatal(err)
-	}
-	if err = Drain(t.Context(), db, now.Add(time.Minute), func(context.Context, Task) error {
-		t.Fatal("retired one-shot task was revived from collection")
-		return nil
-	}); err != nil {
 		t.Fatal(err)
 	}
 }

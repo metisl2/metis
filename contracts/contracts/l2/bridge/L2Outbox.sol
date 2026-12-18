@@ -32,6 +32,14 @@ contract L2Outbox is GenericOutbox, BusinessOwner {
 
     AcceptedStorage.Route private settlement;
     HistoricalDeployment.Proxy private receiver;
+
+    /// @dev Optional successor fixed at Genesis. The activation coordinate belongs to Ethereum.
+    struct ReceiverUpgrade {
+        uint64 activationBlock;
+        HistoricalDeployment.Deployment implementation;
+    }
+    ReceiverUpgrade private receiverUpgrade;
+
     /// @notice Metis genesis execution height excluded from bootstrap evidence.
     uint64 public immutable genesisExecutionHeight;
     /// @notice Records the source domain, Accepted ID and L1 origin used to enable Generic sending.
@@ -55,6 +63,7 @@ contract L2Outbox is GenericOutbox, BusinessOwner {
     /// @param cfg Source limits, tree capacity, genesis height and fixed fee in wei.
     /// @param route Approved Ethereum settlement deployment and identity.
     /// @param target Approved Ethereum Dispatcher proxy and implementation.
+    /// @param upgrade Approved implementation change of the same Dispatcher proxy.
     /// @param transition Optional execution-height successor schedule.
     constructor(
         address admin,
@@ -62,6 +71,7 @@ contract L2Outbox is GenericOutbox, BusinessOwner {
         Config memory cfg,
         AcceptedStorage.Route memory route,
         HistoricalDeployment.Proxy memory target,
+        ReceiverUpgrade memory upgrade,
         InstanceTransition memory transition
     ) GenericOutbox(descriptor, cfg.maxTargetGas, cfg.maxDataBytes, transition) BusinessOwner(admin) {
         require(
@@ -73,6 +83,14 @@ contract L2Outbox is GenericOutbox, BusinessOwner {
         );
         settlement = route;
         receiver = target;
+        bool scheduled = upgrade.activationBlock != 0;
+        require(
+            scheduled == (upgrade.implementation.account != address(0))
+                && scheduled == (upgrade.implementation.codeHash != 0)
+                && upgrade.implementation.account != target.implementation.account,
+            InvalidSend()
+        );
+        receiverUpgrade = upgrade;
         genesisExecutionHeight = cfg.genesisE;
         _initializeTrees(cfg.capacity);
         _setFee(cfg.fixedFee, 0, 0);
@@ -100,9 +118,9 @@ contract L2Outbox is GenericOutbox, BusinessOwner {
         ReceiveProof calldata proof
     ) external onlyOwner {
         require(record.postAnchor.executionHeight > genesisExecutionHeight, InvalidSend());
-        bytes32 root = L1Origin(L1_ORIGIN).getStateRoot(originIdentity);
-        AcceptedStorage.verify(root, settlement, record, id, bootstrap);
-        bytes32 storageRoot = HistoricalDeployment.proxyStorageRoot(receiver, root, proof.deployment);
+        L1Origin.Origin memory origin = L1Origin(L1_ORIGIN).getOrigin(originIdentity);
+        AcceptedStorage.verify(origin.stateRoot, settlement, record, id, bootstrap);
+        bytes32 storageRoot = _receiverRoot(origin, proof.deployment);
         (, uint256 ready) = StateProof.storageSlot(storageRoot, genericPreparationSlot(domain), proof.prepared);
         require(ready == 1, InvalidSend());
         _enableGeneric(domain);
@@ -129,9 +147,9 @@ contract L2Outbox is GenericOutbox, BusinessOwner {
         ReceiveProof calldata proof
     ) external nonReentrant onlyOwner {
         require(record.postAnchor.executionHeight > genesisExecutionHeight, InvalidSend());
-        bytes32 root = L1Origin(L1_ORIGIN).getStateRoot(originIdentity);
-        AcceptedStorage.verify(root, settlement, record, id, bootstrap);
-        bytes32 storageRoot = HistoricalDeployment.proxyStorageRoot(receiver, root, proof.deployment);
+        L1Origin.Origin memory origin = L1Origin(L1_ORIGIN).getOrigin(originIdentity);
+        AcceptedStorage.verify(origin.stateRoot, settlement, record, id, bootstrap);
+        bytes32 storageRoot = _receiverRoot(origin, proof.deployment);
         (, uint256 commitment) =
             StateProof.storageSlot(storageRoot, assetPreparationSlot(domain, asset, version), proof.prepared);
         _enableAsset(domain, asset, version, bytes32(commitment));
@@ -183,7 +201,20 @@ contract L2Outbox is GenericOutbox, BusinessOwner {
         view
         returns (bytes32)
     {
-        return HistoricalDeployment.proxyStorageRoot(receiver, L1Origin(L1_ORIGIN).getStateRoot(origin), proof);
+        return _receiverRoot(L1Origin(L1_ORIGIN).getOrigin(origin), proof);
+    }
+
+    /// @dev The applied origin authenticates both the version selector and the state root.
+    function _receiverRoot(L1Origin.Origin memory origin, HistoricalDeployment.ProxyProof calldata proof)
+        private
+        view
+        returns (bytes32)
+    {
+        HistoricalDeployment.Proxy memory route = receiver;
+        if (receiverUpgrade.activationBlock != 0 && origin.blockNumber >= receiverUpgrade.activationBlock) {
+            route.implementation = receiverUpgrade.implementation;
+        }
+        return HistoricalDeployment.proxyStorageRoot(route, origin.stateRoot, proof);
     }
 
     /// @dev Return the fixed Metis asset registry.
@@ -221,8 +252,9 @@ contract LegacyL2Outbox is L2Outbox, LegacyDisposition {
         Config memory cfg,
         AcceptedStorage.Route memory route,
         HistoricalDeployment.Proxy memory target,
+        ReceiverUpgrade memory upgrade,
         InstanceTransition memory transition
-    ) L2Outbox(admin, descriptor, cfg, route, target, transition) {}
+    ) L2Outbox(admin, descriptor, cfg, route, target, upgrade, transition) {}
 
     function _takePrincipal(AssetDisposition memory ctx) internal override {
         if (!_beginLegacy(ctx, activeAssetDisposition)) {

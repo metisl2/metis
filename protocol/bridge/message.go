@@ -247,10 +247,12 @@ type RootIdentity struct {
 }
 
 var rootTag = crypto.Keccak256Hash([]byte("METIS_ROOT_IDENTITY_V1"))
-var rootArgs = abi.Arguments{word, {Type: abiType("tuple",
+var rootFields = []abi.ArgumentMarshaling{
 	field("sourceDomain", "bytes32"), field("outboxInstanceId", "bytes32"), field("commitmentVersion", "uint32"),
 	field("epochCapacity", "uint64"), field("epoch", "uint64"), field("epochStartNonce", "uint64"),
-	field("epochCount", "uint64"), field("rootGlobalCount", "uint64"), field("root", "bytes32"))}}
+	field("epochCount", "uint64"), field("rootGlobalCount", "uint64"), field("root", "bytes32"),
+}
+var rootArgs = abi.Arguments{word, {Type: abiType("tuple", rootFields...)}}
 
 func (r RootIdentity) ID() (common.Hash, error) {
 	raw, err := rootArgs.Pack(rootTag, r)

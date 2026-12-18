@@ -4,7 +4,15 @@ cd "$(dirname "$0")/../.."
 work=${METIS_BRIDGE_WORK:-build/bridge-devnet}
 port=25110
 site=http://127.0.0.1:$port
+# The Docker project selects the persistent L1 volumes for this Genesis.
 project=${COMPOSE_PROJECT_NAME:-metis-bridge-devnet-live}
+if [[ -s "$work/compose-project" ]]; then
+  project=$(<"$work/compose-project")
+  if [[ -n ${COMPOSE_PROJECT_NAME:-} && $COMPOSE_PROJECT_NAME != "$project" ]]; then
+    echo "Use Docker Compose project $project for $work" >&2
+    exit 1
+  fi
+fi
 export COMPOSE_PROJECT_NAME="$project" METIS_L1_DATA="$PWD/$work" METIS_L1_SOURCES="$PWD/$work/sources.json"
 export METIS_REFERENCE_STATE_SCHEME=hash METIS_REFERENCE_GCMODE=archive
 export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1
@@ -47,6 +55,7 @@ case "${1:-}" in
   *) echo 'usage: bridge.sh up|status|fund ADDRESS|down' >&2; exit 2 ;;
 esac
 mkdir -p "$work" "$work/site" "$work/window"
+if [[ ! -s "$work/compose-project" ]]; then printf '%s\n' "$project" > "$work/compose-project"; fi
 if [[ ! -f "$work/network/consensus/genesis.ssz" ]]; then
   generator=${ETHGEN:-.local/bin/ethgen}
   if [[ ! -x "$generator" && -z ${ETHGEN:-} ]]; then

@@ -18,20 +18,52 @@ type InstanceTransition struct {
 
 // GenericBridge binds both historical source routes for a fresh bridge development network.
 type GenericBridge struct {
-	L1Transition, L2Transition                InstanceTransition
-	Owner, L1METISToken                       common.Address
-	L1ChainID                                 uint64
-	Settlement, Hub, Receiver                 BridgeProxy
-	SettlementInstance, SettlementProfile     common.Hash
-	L1OutboxInstance, L2OutboxInstance        common.Hash
-	EpochCapacity, MaxTargetGas, MaxDataBytes uint64
-	FixedFeeWei                               *big.Int
+	L1Transition, L2Transition                 InstanceTransition
+	Owner, L1METISToken                        common.Address
+	L1ChainID                                  uint64
+	Settlement, Hub, Receiver, HistoryRegistry BridgeProxy
+	HistoryInstance, HistoryProfile            common.Hash
+	ReceiverUpgrade                            BridgeUpgrade
+	RegistryUpgrade                            BridgeUpgrade `json:",omitzero"`
+	SettlementInstance, SettlementProfile      common.Hash
+	L1OutboxInstance, L2OutboxInstance         common.Hash
+	EpochCapacity, MaxTargetGas, MaxDataBytes  uint64
+	FixedFeeWei                                *big.Int
 }
 type BridgeDeployment struct {
 	Account  common.Address
 	CodeHash common.Hash
 }
 type BridgeProxy struct{ Proxy, Implementation BridgeDeployment }
+type BridgeUpgrade struct {
+	ActivationBlock uint64
+	Implementation  BridgeDeployment
+}
+
+func (u BridgeUpgrade) validFor(current BridgeProxy) bool {
+	return u == (BridgeUpgrade{}) || u.ActivationBlock != 0 &&
+		u.Implementation.Account != (common.Address{}) && u.Implementation.Account != current.Implementation.Account &&
+		u.Implementation.CodeHash != (common.Hash{})
+}
+
+// L2Outbox stores receiver (slots 15–18) followed by receiverUpgrade
+// (19–21). Verify the same schedule clients use for historical L1 proofs.
+func (b GenericBridge) checkReceiver(read func(common.Hash) common.Hash) error {
+	const receiverSlot = 15
+	u := b.ReceiverUpgrade
+	for offset, expected := range [...]common.Hash{
+		common.BytesToHash(b.Receiver.Proxy.Account[:]), b.Receiver.Proxy.CodeHash,
+		common.BytesToHash(b.Receiver.Implementation.Account[:]), b.Receiver.Implementation.CodeHash,
+		common.BigToHash(new(big.Int).SetUint64(u.ActivationBlock)),
+		common.BytesToHash(u.Implementation.Account[:]), u.Implementation.CodeHash,
+	} {
+		if read(common.BigToHash(big.NewInt(int64(receiverSlot+offset)))) != expected {
+			return errors.New("L2Outbox receiver schedule differs from manifest")
+		}
+	}
+	return nil
+}
+
 type bridgeSettlement struct {
 	Deployment                 BridgeProxy
 	Network, Instance, Profile common.Hash
@@ -71,7 +103,7 @@ func (b GenericBridge) deployments(m Manifest, o origin) []deployment {
 		{"L2NativeReserve", a.L2NativeReserve, nil},
 		{"GenericCallerFactory", a.L2CallerFactory, []any{a.L2BridgeDispatcher}},
 		{dispatcher, a.L2BridgeDispatcher, []any{b.Owner, b.domain(m, o, bridge.EthereumToMetis), m.ExecutionGenesisHeight, route, b.Hub, b.EpochCapacity, b.L1Transition}},
-		{outbox, a.L2Outbox, []any{b.Owner, b.domain(m, o, bridge.MetisToEthereum), cfg, route, b.Receiver, b.L2Transition}},
+		{outbox, a.L2Outbox, []any{b.Owner, b.domain(m, o, bridge.MetisToEthereum), cfg, route, b.Receiver, b.ReceiverUpgrade, b.L2Transition}},
 	}
 }
 
@@ -79,7 +111,16 @@ func (b GenericBridge) validate(m Manifest) error {
 	if b.L1METISToken == (common.Address{}) || b.Owner == (common.Address{}) || b.FixedFeeWei == nil || b.FixedFeeWei.Sign() < 0 || b.FixedFeeWei.BitLen() > 256 || b.L1OutboxInstance == (common.Hash{}) || b.L2OutboxInstance == (common.Hash{}) {
 		return errors.New("invalid Generic bridge manifest")
 	}
-	for _, route := range []BridgeProxy{b.Settlement, b.Hub, b.Receiver} {
+	if b.HistoryProfile == (common.Hash{}) || b.HistoryInstance == (common.Hash{}) {
+		return errors.New("missing history registry identity")
+	}
+	if !b.RegistryUpgrade.validFor(b.HistoryRegistry) {
+		return errors.New("invalid HistoryRegistry upgrade")
+	}
+	if !b.ReceiverUpgrade.validFor(b.Receiver) {
+		return errors.New("invalid Ethereum Dispatcher upgrade")
+	}
+	for _, route := range []BridgeProxy{b.Settlement, b.Hub, b.Receiver, b.HistoryRegistry} {
 		for _, d := range []BridgeDeployment{route.Proxy, route.Implementation} {
 			if d.Account == (common.Address{}) || d.CodeHash == (common.Hash{}) {
 				return errors.New("missing historical bridge deployment")

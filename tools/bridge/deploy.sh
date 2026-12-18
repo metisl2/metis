@@ -30,6 +30,12 @@ if ! jq -e '.GenericBridge.Settlement.Proxy.Account and .GenericBridge.Hub.Proxy
   cp "$work/source/"{authority,evidence}.json "$approved/"
   jq --slurpfile settlement "$probe/settlement-deployment/plan.json" --slurpfile bridge "$probe/bridge-deployment/plan.json" \
     '.GenericBridge += ($settlement[0].genesisBindings + $bridge[0].genesisBindings)' "$probe/profile.json" > "$approved/manifest.json"
+  if [[ ${2:-} == asset || ${2:-} == eth ]]; then
+    node tools/bridge/upgrade-proxy.mjs "$probe" prepare
+    cp "$probe/receiver-init.hex" "$work/receiver-init.hex"
+    jq --slurpfile upgrade "$probe/receiver-upgrade.json" '.GenericBridge.ReceiverUpgrade=$upgrade[0]' "$approved/manifest.json" > "$approved/updated.json"
+    mv "$approved/updated.json" "$approved/manifest.json"
+  fi
   "${genesis[@]}" generate --network "$approved" > "$approved/commitments.json"
   mv "$work/source" "$probe/previous-source"
   if ! mv "$approved" "$work/source"; then

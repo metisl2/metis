@@ -64,7 +64,8 @@ peer_route() {
   done
 }
 peer_route add
-bash tools/da/prepare-range.sh "$work" fulu 2
+# During the partition the publisher and its CL/EL view must use the same branch.
+METIS_DA_ROUTE="$work/minority.json" bash tools/da/prepare-range.sh "$work" fulu 2
 node tools/da/accept-local.mjs "$work" fulu
 cp "$work/fulu.accepted.json" "$work/orphan.accepted.json"
 orphan=$(jq -r .blockHash "$work/orphan.accepted.json")
@@ -158,7 +159,7 @@ METIS_ACCEPTED_ARCHIVE="$PWD/$work" go test -count=1 ./l1source/checkpoint -run 
 # A missing witness only withholds that candidate. Previously authenticated
 # finality survives even when the evidence service is unavailable.
 mkdir -p "$work/incomplete"
-jq '{acceptedID,checkpoint}' "$work/accepted-finality/"*.result.json > "$work/incomplete/pending.result.json"
+cp "$work/accepted-finality/"*.evidence.json "$work/incomplete/"
 for index in "$work/missing-index" "$work/observer"; do
   node tools/da/derive.mjs "$route" "$work/source" "$index" "$work/history" --records "$work/history" --evidence "$work/incomplete" > "$work/missing.da.json"
   jq -e '.VerifiedReplay.H==2 and .Accepted.H==2' "$index/settlement-heads.json" >/dev/null

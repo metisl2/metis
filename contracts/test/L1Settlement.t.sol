@@ -12,7 +12,6 @@ import {BatchManifest, batchId} from "../contracts/l1/BatchManifest.sol";
 
 import {blobRoot, BLOB_LEAF, InvalidBlobRangeProof} from "../contracts/l1/BlobCoverage.sol";
 import {HistoryRegistry} from "../contracts/l1/HistoryRegistry.sol";
-import {MockProofVerifier} from "../contracts/dev/l1/MockProofVerifier.sol";
 import {
     SettlementPublicValues,
     StateAnchor,
@@ -21,7 +20,6 @@ import {
 } from "../contracts/l1/SettlementRange.sol";
 import {DevelopmentProofFixtures} from "../contracts/dev/l1/DevelopmentProofFixtures.sol";
 import {InvalidOpening, openingHashes, verifyOpenings, acceptedID} from "../contracts/l1/SettlementRange.sol";
-import {L1AcceptedFinalityVerifier} from "../contracts/l1/L1AcceptedFinalityVerifier.sol";
 
 /// @dev Wrapper for checking the immediate publisher and actual blob transaction context.
 contract PublicationForwarder {
@@ -42,7 +40,7 @@ contract PublicationForwarder {
     }
 }
 
-/// @dev Checks publication coverage, range acceptance, Outbox cutover and specific Accepted finality.
+/// @dev Checks publication coverage, range acceptance, Outbox cutover and record identity.
 contract L1SettlementTest is Test {
     L1Settlement registry;
     uint64 constant TWO_BLOB_MIN_BYTES = 4096 * 31 + 1;
@@ -708,9 +706,6 @@ contract L1SettlementTest is Test {
         verifier.pin(abi.encode(first.v), hex"aa");
         registry.acceptRange(first.m, first.o, first.v.historyCheckpointID, first.v.post, hex"aa");
         (AcceptedRecord memory original, bytes32 id) = registry.readAcceptedRecord(1);
-        MockProofVerifier finalityVerifier =
-            new MockProofVerifier(abi.encode(NETWORK, address(registry), INSTANCE, PROFILE, PROFILE, id), hex"bb");
-        L1AcceptedFinalityVerifier cache = new L1AcceptedFinalityVerifier(registry, finalityVerifier);
         Range memory pending = rangeFixture();
         verifier.pin(abi.encode(pending.v), hex"aa");
 
@@ -728,13 +723,11 @@ contract L1SettlementTest is Test {
         assertEq(retainedID, id);
         assertEq(registry.settlementInstance(), INSTANCE);
         assertEq(registry.publishedBitmap(first.v.batch), 1);
-        cache.authenticateAcceptedFinality(id, PROFILE, hex"bb");
-        assertTrue(cache.isAcceptedFinalized(id));
         registry.acceptRange(pending.m, pending.o, pending.v.historyCheckpointID, pending.v.post, hex"aa");
         assertEq(registry.latestAcceptedHeight(), 2);
     }
 
-    function testRangeAtomicityAndSpecificFinality() public {
+    function testRangeAtomicityAndDistinctAcceptedIDs() public {
         Range memory r = rangeFixture();
         reject(r, L1Settlement.Unauthorized.selector);
         registry.setProver(address(this), true);
@@ -796,21 +789,7 @@ contract L1SettlementTest is Test {
         (, bytes32 second) = registry.readAcceptedRecord(2);
         assertEq(first, again);
         assertNotEq(first, second);
-        MockProofVerifier verifier =
-            new MockProofVerifier(abi.encode(NETWORK, address(registry), INSTANCE, PROFILE, PROFILE, first), hex"bb");
-        L1AcceptedFinalityVerifier cache = new L1AcceptedFinalityVerifier(registry, verifier);
-        vm.expectRevert(L1AcceptedFinalityVerifier.InvalidEvidence.selector);
-        cache.authenticateAcceptedFinality(second, PROFILE, hex"bb");
-        assertFalse(cache.isAcceptedFinalized(second));
-        bytes memory query = abi.encodeCall(
-            verifier.verify, (abi.encode(NETWORK, address(registry), INSTANCE, PROFILE, PROFILE, second), hex"bb")
-        );
-        vm.mockCall(address(verifier), query, abi.encode(true, true));
-        vm.expectRevert(L1AcceptedFinalityVerifier.InvalidEvidence.selector);
-        cache.authenticateAcceptedFinality(second, PROFILE, hex"bb");
-        assertFalse(cache.isAcceptedFinalized(second));
-        cache.authenticateAcceptedFinality(first, PROFILE, hex"bb");
-        cache.authenticateAcceptedFinality(first, PROFILE, hex"bb");
-        assertTrue(cache.isAcceptedFinalized(first));
+        vm.expectRevert(L1Settlement.InvalidRange.selector);
+        registry.readAcceptedRecord(0);
     }
 }

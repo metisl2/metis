@@ -1,4 +1,4 @@
-package executorrun
+package bridge
 
 import (
 	"bytes"
@@ -10,9 +10,6 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/trie"
-
-	"github.com/metisl2/metis/executor/publication"
-	"github.com/metisl2/metis/protocol/bridge"
 )
 
 // These bounds match the secure path and maximum node extent in StateProof.sol.
@@ -77,7 +74,9 @@ func openOutboxWord(storage, slot common.Hash, nodes [][]byte) (common.Hash, err
 	return common.BytesToHash(v), nil
 }
 
-func verifyOutboxOpening(state common.Hash, outbox common.Address, code common.Hash, id bridge.RootIdentity, opening publication.OutboxOpening) (uint64, error) {
+type OutboxOpening struct{ Account, Count, Root [][]byte }
+
+func VerifyOutboxOpening(state common.Hash, outbox common.Address, code common.Hash, id RootIdentity, opening OutboxOpening) (uint64, error) {
 	raw, err := openOrderedTrie(state, outbox[:], opening.Account)
 	if err != nil {
 		return 0, err
@@ -89,7 +88,7 @@ func verifyOutboxOpening(state common.Hash, outbox common.Address, code common.H
 	if !bytes.Equal(account.CodeHash, code[:]) {
 		return 0, errors.New("historical Outbox account code differs")
 	}
-	tree := bridge.OutboxTreeSlot(id.SourceDomain)
+	tree := OutboxTreeSlot(id.SourceDomain)
 	packed, err := openOutboxWord(account.Root, tree, opening.Count)
 	if err != nil {
 		return 0, err
@@ -100,7 +99,7 @@ func verifyOutboxOpening(state common.Hash, outbox common.Address, code common.H
 	if capacity != id.EpochCapacity || count < id.RootGlobalCount || (sealed && id.EpochCount != capacity) {
 		return 0, errors.New("historical Outbox count differs")
 	}
-	root, err := openOutboxWord(account.Root, bridge.OutboxRootSlot(tree, id.Epoch, sealed), opening.Root)
+	root, err := openOutboxWord(account.Root, OutboxRootSlot(tree, id.Epoch, sealed), opening.Root)
 	if err == nil && root != id.Root {
 		err = errors.New("historical Outbox root differs")
 	}

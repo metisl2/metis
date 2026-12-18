@@ -3,6 +3,7 @@ package checkpoint
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -22,15 +23,13 @@ func TestAcceptedEvidenceIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	results, err := filepath.Glob(filepath.Join(dir, "accepted-finality", "*.result.json"))
+	results, err := filepath.Glob(filepath.Join(dir, "accepted-finality", "*.evidence.json"))
 	if err != nil || len(results) == 0 {
 		t.Fatal("no accepted evidence", err)
 	}
 	for _, p := range results {
-		r, err := jsonfile.Read[struct{ AcceptedID, Checkpoint common.Hash }](p)
-		if err != nil {
-			t.Fatal(err)
-		}
+		names := strings.Split(filepath.Base(p), ".")
+		r := struct{ AcceptedID, Checkpoint common.Hash }{common.HexToHash(names[0]), common.HexToHash(names[1])}
 		prefix := filepath.Join(dir, "accepted-finality")
 		registration, err := jsonfile.Read[Registration](filepath.Join(prefix, r.Checkpoint.Hex()+".registration.json"))
 		if err != nil {

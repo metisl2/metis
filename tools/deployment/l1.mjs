@@ -21,6 +21,7 @@ import {
   encodeAbiParameters,
   encodeFunctionData,
   getAddress,
+  getContractAddress,
   http,
   keccak256,
   parseAbi,
@@ -101,6 +102,7 @@ export function productionProfile(c, history) {
 
 const proxies = {
   Settlement: "L1Settlement",
+  HistoryRegistry: "HistoryRegistry",
   Hub: "L1BridgeHub",
   Dispatcher: "L1BridgeDispatcher",
   Escrow: "L1BridgeEscrow",
@@ -163,7 +165,16 @@ async function state(client, plan, contracts, blockNumber, verifyGrants = true) 
           (await client.getStorageAt({ address: item.address, slot: key, blockNumber })).slice(-40),
       );
     const implementation = await slot(implementationSlot);
-    const admin = await slot(adminSlot);
+    // This OZ proxy creates its own ProxyAdmin before any other CREATE.
+    const admin = getContractAddress({ from: item.address, nonce: 1n });
+    const { immutableReferences } = json(
+      "contracts/out/TransparentUpgradeableProxy.sol/TransparentUpgradeableProxy.default.json",
+    ).deployedBytecode;
+    const refs = Object.values(immutableReferences).flat();
+    assert(refs.length, "missing proxy runtime admin");
+    for (const { start, length } of refs)
+      equal(BigInt(slice(code, start, start + length)), BigInt(admin), name + " runtime admin");
+    equal(await slot(adminSlot), admin, name + " admin slot");
     const owner = await client.readContract({
       blockNumber,
       address: admin,
@@ -172,7 +183,7 @@ async function state(client, plan, contracts, blockNumber, verifyGrants = true) 
     });
     equal(implementation, contracts[name + "Implementation"].address, name + " implementation");
     equal(owner, c.upgradeOwner, name + " upgrade owner");
-    if (name !== "Escrow") {
+    if (name !== "Escrow" && name !== "HistoryRegistry") {
       equal(await read(name, proxies[name], "owner"), c.owner, name + " business owner");
       equal(await read(name, proxies[name], "pendingOwner"), zeroAddress, name + " pending owner");
     }
@@ -215,31 +226,17 @@ async function state(client, plan, contracts, blockNumber, verifyGrants = true) 
         [c.profileStarts[i], c.profiles[i]],
         [BigInt(i)],
       );
-    await check(
-      "AcceptedFinality",
-      "L1AcceptedFinalityVerifier",
-      "settlement",
-      contracts.Settlement.address,
-    );
-    await check(
-      "AcceptedFinality",
-      "L1AcceptedFinalityVerifier",
-      "verifier",
-      contracts.FinalityVerifier.address,
-    );
     if (!c.development) {
       const { profile, commitment } = productionProfile(c, contracts.HistoryRegistry.address);
       equal(c.settlementProfile, profile, "configured production profile");
       await check("Settlement", "L1Settlement", "settlementProgram", commitment);
-      for (const name of ["RangeVerifier", "FinalityVerifier"]) {
-        const actual = await client.readContract({
-          blockNumber,
-          address: contracts[name].address,
-          abi: parseAbi(["function profileID() view returns (bytes32)"]),
-          functionName: "profileID",
-        });
-        equal(actual, profile, name + " profile");
-      }
+      const actual = await client.readContract({
+        blockNumber,
+        address: contracts.RangeVerifier.address,
+        abi: parseAbi(["function profileID() view returns (bytes32)"]),
+        functionName: "profileID",
+      });
+      equal(actual, profile, "RangeVerifier profile");
     }
     if (!verifyGrants) return;
     for (const [list, fn, setter] of [
@@ -278,10 +275,10 @@ async function state(client, plan, contracts, blockNumber, verifyGrants = true) 
       ["Dispatcher", "L1BridgeDispatcher", "genesisExecutionHeight", c.genesisHeight],
       ["Hub", "L1BridgeHub", "sendEnabled", false],
       ["Hub", "L1BridgeHub", "escrow", contracts.Escrow.address],
-      ["Hub", "L1BridgeHub", "finality", c.finality],
+      ["Hub", "L1BridgeHub", "settlement", c.settlement],
       ["Hub", "L1BridgeHub", "receiverCodeHash", c.receiverCodeHash],
       ["Dispatcher", "L1BridgeDispatcher", "outboxCodeHash", c.outboxCodeHash],
-      ["Dispatcher", "L1BridgeDispatcher", "finality", c.finality],
+      ["Dispatcher", "L1BridgeDispatcher", "settlement", c.settlement],
       ["Dispatcher", "L1BridgeDispatcher", "callerFactory", contracts.CallerFactory.address],
       ["CallerFactory", "GenericCallerFactory", "dispatcher", contracts.Dispatcher.address],
       ["Escrow", "L1BridgeEscrow", "hub", contracts.Hub.address],
@@ -382,7 +379,7 @@ export async function run(action, dir, { stage, config, url, signing = [], file 
     assert.equal(prior.network, c.network);
 
     if (action !== "export") await state(client, earlier, prior.contracts);
-    assert.equal(addr(c.finality), addr(prior.contracts.AcceptedFinality.address));
+    assert.equal(addr(c.settlement), addr(prior.contracts.Settlement.address));
     assert.equal(c.outboxDomain, earlier.config.outboxDomain);
     assert.equal(c.successorOutboxDomain, earlier.config.successorOutboxDomain);
     assert.deepEqual(
@@ -447,6 +444,9 @@ export async function run(action, dir, { stage, config, url, signing = [], file 
         stage === "settlement"
           ? {
               Settlement: proxy("Settlement"),
+              HistoryRegistry: proxy("HistoryRegistry"),
+              HistoryInstance: c.historyInstance,
+              HistoryProfile: c.historyProfile,
               SettlementInstance: settlementInstance(c, plan.contracts.Settlement.address),
               SettlementProfile: c.settlementProfile,
             }

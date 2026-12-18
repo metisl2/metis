@@ -22,12 +22,8 @@ func TestStageRootVector(t *testing.T) {
 		t.Fatal(err)
 	}
 	v, err := jsonfile.Read[struct {
-		Accepted            checkpoint.VerifiedAccepted
-		Profile, AcceptedID common.Hash
-		Finality            struct {
-			Checkpoint          common.Hash
-			PublicValues, Proof hexutil.Bytes
-		}
+		Accepted             checkpoint.VerifiedAccepted
+		Profile, AcceptedID  common.Hash
 		Account, Count, Root []hexutil.Bytes
 		Manifest             Manifest
 		Objects              map[string]hexutil.Bytes
@@ -42,9 +38,8 @@ func TestStageRootVector(t *testing.T) {
 		}
 		return out
 	}
-	a := Authentication{Height: v.Accepted.H, Accepted: v.AcceptedID, Checkpoint: v.Finality.Checkpoint,
-		PublicValues: v.Finality.PublicValues, Proof: v.Finality.Proof,
-		Opening: OutboxOpening{nodes(v.Account), nodes(v.Count), nodes(v.Root)}}
+	a := Authentication{Height: v.Accepted.H, Accepted: v.AcceptedID,
+		Opening: bridge.OutboxOpening{Account: nodes(v.Account), Count: nodes(v.Count), Root: nodes(v.Root)}}
 	path := t.TempDir()
 	stage := filepath.Join(path, "objects")
 	manifest := filepath.Join(stage, "manifests", v.Manifest.RootRef.Hex()+".json")
@@ -84,7 +79,7 @@ func TestStageRootVector(t *testing.T) {
 	}
 	// A provider can regenerate a proof for the same Accepted record and checkpoint.
 	// Both immutable RootRefs may be staged before the consumer reaches the Inbox.
-	a.Proof = append(bytes.Clone(a.Proof), 2)
+	a.Opening.Account = append(a.Opening.Account, []byte{2})
 	if err := a.Stage(root.Identity, record, stage, inbox, true); err != nil {
 		t.Fatalf("replacement proof could not stage its own RootRef: %v", err)
 	}

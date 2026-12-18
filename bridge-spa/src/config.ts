@@ -6,6 +6,8 @@ const address = z
   .refine(isAddress)
   .transform((value) => getAddress(value));
 const hash = z.custom<Hash>((value) => typeof value === "string" && isHash(value));
+const deployment = z.object({ Account: address, CodeHash: hash });
+const proxy = z.object({ Proxy: deployment, Implementation: deployment });
 const endpoint = z
   .string()
   .min(1)
@@ -58,7 +60,11 @@ const pair = z
       settlementProfile: hash,
       registry: address,
       settlement: address,
-      finality: address,
+      receiver: proxy,
+      settlementDeployment: proxy,
+      receiverUpgrade: z
+        .object({ ActivationBlock: z.number().int(), Implementation: deployment })
+        .optional(),
       transition: z
         .object({
           primary: hash,

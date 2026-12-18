@@ -59,13 +59,6 @@ const messageTopic = toEventSelector("MessageAppended(bytes32,bytes32,uint64,byt
 const entitlementTopic = toEventSelector(
   "RefundEntitlementCreated(bytes32," + entitlementType + ")",
 );
-const rangeTopic = toEventSelector(
-  "RangeAccepted(uint64,uint64,bytes32,bytes32," + postType + "," + postType + ")",
-);
-const rangeData = encodeAbiParameters(
-  parseAbiParameters("uint64,uint64," + postType + "," + postType),
-  [38n, 40n, post, post],
-);
 const implementationSlot = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
 
 for (const direction of ["e2m", "m2e"] as const) {
@@ -116,12 +109,7 @@ for (const direction of ["e2m", "m2e"] as const) {
                     },
                   ];
                 }
-                assert.equal(params[0].topics[0], rangeTopic);
-                return [accepted, later].map((id) => ({
-                  address: zeroAddress,
-                  topics: [rangeTopic, id, zeroHash],
-                  data: rangeData,
-                }));
+                throw Error("unexpected log discovery");
               }
               assert.equal(method, "eth_call");
               assert.deepEqual(params[1], { blockHash: headHash, requireCanonical: true });
@@ -129,8 +117,8 @@ for (const direction of ["e2m", "m2e"] as const) {
               switch (data.slice(0, 10)) {
                 case getFunctionSelector("refundPaid(bytes32)"):
                   return word(paid ? 1 : 0);
-                case getFunctionSelector("isAcceptedFinalized(bytes32)"):
-                  return word(data.endsWith(accepted.slice(2)) ? 1 : 0);
+                case getFunctionSelector("latestAcceptedHeight()"):
+                  return word(40);
                 case getFunctionSelector("readAcceptedRecord(uint64)"):
                   return encodeAbiParameters(
                     parseAbiParameters("(bytes32,bytes32," + postType + "),bytes32"),
@@ -218,7 +206,6 @@ for (const direction of ["e2m", "m2e"] as const) {
         sourceDispatcher: sourceAccount,
         targetDispatcher: targetAccount,
         settlement: zeroAddress,
-        finality: zeroAddress,
         l1Origin: zeroAddress,
         sourceFromBlock: 0n,
         targetFromBlock: 0n,
@@ -249,7 +236,7 @@ for (const direction of ["e2m", "m2e"] as const) {
       if (inbound)
         await assert.rejects(
           () => prepareRefund(route, v.messageID, { height: 41n, acceptedID: later }),
-          /finality missing/,
+          /differs from refund anchor/,
         );
       simulationFails = true;
       await assert.rejects(build, /invalid source principal/);

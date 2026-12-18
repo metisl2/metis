@@ -1,6 +1,6 @@
 // Freeze an active, sealed or closed Outbox epoch under an authenticated Accepted record.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+
 import {
   closeSync,
   fsyncSync,
@@ -16,9 +16,9 @@ import { createPublicClient, http, hexToBytes, zeroHash } from "viem";
 import { bridgeTreeSlot } from "@metisl2/sdk/bridge";
 import { verifyOutboxOpening, outboxRootSlot } from "@metisl2/sdk/outbox-opening";
 import { staticRootObjects } from "@metisl2/sdk/static-execution";
-import { checkpointRecoveryCommand, goCommand } from "../go-command.mjs";
+import { nativeAccepted } from "../da/native.mjs";
 import { saveTask } from "../genesis/registration-task.mjs";
-import { finalityValues } from "../da/accepted.mjs";
+
 import { parseProtocolJSON } from "../da/protocol-json.mjs";
 const [work, name, checkpoint, stage, manifest, instanceID, epochArgument, l2RPC, archiveRPC] =
   process.argv.slice(2);
@@ -30,49 +30,13 @@ const load = (p) => parseProtocolJSON(readFileSync(join(work, p)));
 const abi = (name) =>
   JSON.parse(readFileSync("contracts/out/" + name + ".sol/" + name + ".json")).abi;
 const route = load("route.json"),
-  bridge = load("bridge.json"),
-  auth = load("source/authority.json");
+  bridge = load("bridge.json");
 const acceptedID = /^0x[0-9a-f]{64}$/.test(name) ? name : load(name + ".accepted.json").acceptedID;
-const evidenceDir = join(work, "accepted-finality");
-const prefix = join(evidenceDir, acceptedID + "." + checkpoint);
-const verified = parseProtocolJSON(
-  execFileSync(
-    ...checkpointRecoveryCommand([
-      "verify-accepted",
-      "--registration",
-      join(evidenceDir, checkpoint + ".registration.json"),
-      "--checkpoint-id",
-      checkpoint,
-      "--preset",
-      auth.preset ?? "mainnet",
-      "--gloas-epoch",
-      String(auth.gloasEpoch),
-      "--route",
-      join(work, "route.json"),
-      "--accepted-id",
-      acceptedID,
-      "--accepted-evidence",
-      prefix + ".evidence.json",
-    ]),
-  ),
-);
+const verified = nativeAccepted(work, acceptedID, checkpoint);
 const height = verified.H;
 const l1 = createPublicClient({ transport: http(route.execution) });
 const read = (address, contract, functionName, args) =>
   l1.readContract({ address, abi: abi(contract), functionName, args });
-const registered = parseProtocolJSON(
-  execFileSync(
-    ...goCommand(process.env.METIS_EXECUTOR_BIN, "./cmd/metis-executor", [
-      "proof",
-      "verify-registration",
-      "--work",
-      work,
-      "--checkpoint-id",
-      checkpoint,
-    ]),
-  ),
-);
-assert.equal(registered.Checkpoint, checkpoint);
 const [record, id] = await read(route.address, "L1Settlement", "readAcceptedRecord", [
   BigInt(height),
 ]);
@@ -184,21 +148,11 @@ if (!active || sealed)
     opening.tree.count,
     opening.tree.root,
   );
-const result = parseProtocolJSON(readFileSync(prefix + ".result.json"));
-assert.equal(result.publicValues, finalityValues(route, checkpoint, acceptedID));
-assert.equal(
-  await read(route.finalityVerifier, "IProofVerifier", "verify", [
-    result.publicValues,
-    result.proof,
-  ]),
-  true,
-);
-const staged = staticRootObjects(
-  identity,
-  opening,
-  [record.batchID, record.settlementProfileID, post],
-  { checkpoint, publicValues: result.publicValues, proof: result.proof },
-);
+const staged = staticRootObjects(identity, opening, [
+  record.batchID,
+  record.settlementProfileID,
+  post,
+]);
 for (const [key, raw] of Object.entries(staged.objects)) {
   const path = join(stage, key);
   mkdirSync(dirname(path), { recursive: true });

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -18,10 +19,13 @@ import (
 )
 
 func proofCommand() *cobra.Command {
-	var origin, domainFile, id string
+	var origin, domainFile, id, route, network, artifacts string
 	var nonce, width uint64
 	var budget int64
 	cmd := &cobra.Command{Use: "open", Short: "Open a historical range using static HTTP objects", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+		if cmd.Flags().Changed("route") && (route == "" || network == "") {
+			return errors.New("network and route must both be nonempty")
+		}
 		origin, err := url.Parse(origin)
 		if err != nil {
 			return err
@@ -43,9 +47,32 @@ func proofCommand() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		return json.NewEncoder(cmd.OutOrStdout()).Encode(proof)
+		if route == "" {
+			return json.NewEncoder(cmd.OutOrStdout()).Encode(proof)
+		}
+		image, err := genesis.BuildApproved(network, artifacts)
+		if err != nil {
+			return err
+		}
+		view, err := bridgeclient.OpenExecutionView(ctx, image, route)
+		if err != nil {
+			return err
+		}
+		defer view.Close()
+		tx, err := view.Prepare(ctx, http.DefaultClient, origin, proof)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(cmd.OutOrStdout()).Encode(struct {
+			bridgeclient.Proof
+			Transaction bridgeclient.Transaction
+		}{proof, tx})
 	}}
 	f := cmd.Flags()
+	f.StringVar(&network, "network", "", "Approved Metis network")
+	f.StringVar(&artifacts, "contracts", "contracts/out", "Contract build artifacts")
+	f.StringVar(&route, "route", "", "Verify Ethereum and build direct execution calldata")
+	cmd.MarkFlagsRequiredTogether("network", "route")
 	f.StringVar(&origin, "origin", "", "Static object HTTP base")
 	f.StringVar(&domainFile, "source-domain", "", "Approved source descriptor JSON")
 	f.StringVar(&id, "ref", "", "Immutable RootRefID")

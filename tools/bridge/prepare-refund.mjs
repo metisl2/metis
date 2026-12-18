@@ -1,4 +1,4 @@
-// Build a permissionless source refund using the specific target finality opening.
+// Build a permissionless source refund using the selected Accepted record or Applied L1Origin.
 import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createPublicClient, http, isHash } from "viem";
@@ -49,7 +49,6 @@ const plan = await prepareRefund(
     targetDispatcher: inbound ? system.L2BridgeDispatcher : cfg.l1Dispatcher,
     sourceOutbox: inbound ? cfg.l1Hub : system.L2Outbox,
     settlement: cfg.settlement,
-    finality: cfg.finality,
     l1Origin: system.L1Origin,
     sourceFromBlock: BigInt((inbound ? cfg.l1HubFromBlock : cfg.l2GenesisBlock) ?? 0),
     targetFromBlock: BigInt((inbound ? cfg.l2GenesisBlock : cfg.l1DispatcherFromBlock) ?? 0),
@@ -59,8 +58,15 @@ const plan = await prepareRefund(
   candidate,
 );
 if (plan.status === "eligible") {
-  const { transaction, ...result } = plan;
+  const { transaction, status, messageID, recipient } = plan;
   console.log(
-    JSON.stringify({ ...result, amount: String(plan.amount), ...transaction, value: "0x0" }),
+    JSON.stringify({
+      status,
+      messageID,
+      recipient,
+      amount: String(plan.amount),
+      ...transaction,
+      value: "0x0",
+    }),
   );
 } else console.log(JSON.stringify(plan));

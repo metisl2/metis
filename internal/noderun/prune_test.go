@@ -516,6 +516,7 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 		archive.retention.FinalityEvidence = t.TempDir()
 		for _, name := range []string{
 			trust.RegisteredID.Hex() + ".registration.json",
+			trust.RegisteredID.Hex() + ".registry.json",
 			tail.AcceptedID.Hex() + "." + trust.RegisteredID.Hex() + ".evidence.json",
 		} {
 			raw, err := os.ReadFile(filepath.Join(full.retention.FinalityEvidence, name))

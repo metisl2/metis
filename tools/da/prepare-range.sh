@@ -10,7 +10,7 @@ resume=false
 for flag in "$@"; do [[ $flag != --next ]] || resume=true; done
 go build -o "$METIS_DA_BIN" ./cmd/metis-da
 common=(--archive "$work/archive" --network "$work/source" --datadir "$work/producer")
-route="$work/route.json"
+route=${METIS_DA_ROUTE:-$work/route.json}
 server=
 cleanup(){ if [[ -n "$server" ]]; then kill "$server"; wait "$server" || true; fi; }
 trap cleanup EXIT
@@ -27,12 +27,13 @@ until [[ -s "$work/$name.listen" ]]; do kill -0 "$server"; sleep 0.1; done
 count=$(jq '.BlobVersionedHashes|length' "$work/$name.batch.json")
 source tools/da/publisher.sh
 api="http://$(cat "$work/$name.listen")"
+# The broadcaster's port can change when the persistent EL pair restarts.
+el=$(jq -er .el0 "$work/sources.json")
 if [[ ${METIS_CHECK_ARCHIVE_GATE:-0} == 1 && $name == fulu ]]; then
-  el=$(jq -er .el0 "$work/sources.json")
   publisher=$(jq -er .Domain.Sender "$work/publisher.account.json")
   nonce=$(cast nonce "$publisher" --block pending --rpc-url "$el")
   jq '. + [.[0] | .Bucket="missing-da-replica"]' "$METIS_DA_ARCHIVE_CONFIG" > "$work/failed-archive.json"
-  if METIS_DA_ARCHIVE_CONFIG="$work/failed-archive.json" publish_position publisher "$id" 0 "$api" "$route" > "$work/failed-archive.log" 2>&1; then
+  if METIS_DA_ARCHIVE_CONFIG="$work/failed-archive.json" publish_position publisher "$id" 0 "$api" "$route" "$el" > "$work/failed-archive.log" 2>&1; then
     echo "Published with an incomplete required DA replica" >&2
     exit 1
   fi
@@ -41,7 +42,7 @@ if [[ ${METIS_CHECK_ARCHIVE_GATE:-0} == 1 && $name == fulu ]]; then
   test "$(cast nonce "$publisher" --block pending --rpc-url "$el")" == "$nonce"
 fi
 for ((i=0;i<count;i++)); do
-  publish_position publisher "$id" "$i" "$api" "$route"
+  publish_position publisher "$id" "$i" "$api" "$route" "$el"
 done
 cleanup; server=
 

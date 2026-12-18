@@ -12,7 +12,7 @@ settle(){
   node tools/da/accept-local.mjs "$work" "$name" "$fork"
   slot=$(jq -er '.slot|tonumber' "$work/$name.accepted.json")
   node tools/genesis/register-checkpoint.mjs "$work" "settlement-$fork" "$((slot+4))"
-  node tools/da/accepted-evidence.mjs "$work" "$fork" "$name" "${3:-}"
+  node tools/da/accepted-evidence.mjs "$work" "$fork" "$name"
 }
 project(){
   local target=$1 count=0 target_number el exported filename block deadline remaining
@@ -79,6 +79,7 @@ if [[ $mode =~ ^(asset|eth|metis)$ ]]; then
   step asset-deliver-l2
   settle asset-minted gloas
   step asset-burn
+  if [[ $mode == asset || $mode == eth ]]; then node tools/bridge/upgrade-proxy.mjs "$work"; fi
   step asset-retire
   if [[ $mode == asset ]]; then
     activation=$(jq -er .GenericBridge.L2Transition.ActivationBlock "$work/source/manifest.json")
@@ -86,18 +87,16 @@ if [[ $mode =~ ^(asset|eth|metis)$ ]]; then
     while (( $(jq -er .E "$work/head.json") < activation )); do step; done
     step asset-successor-burn
   fi
-  settle asset-return gloas --finalized-fixture
-  if [[ $mode == asset ]]; then node tools/bridge/upgrade-proxy.mjs "$work"; fi
+  settle asset-return gloas
   step asset-release
+  if [[ $mode == asset ]]; then bash tools/bridge/reorg.sh "$work" asset-return; fi
   last=asset-return
-  if [[ $mode != asset ]]; then
-    project "$(jq -er .block "$work/asset-l1-terminal.json")"
-    step asset-refund-l2
-    settle asset-refunded gloas
-    step asset-audit
-    last=asset-refunded
-    count=2
-  fi
+  project "$(jq -er .block "$work/asset-l1-terminal.json")"
+  step asset-refund-l2
+  settle asset-refunded gloas
+  step asset-audit
+  last=asset-refunded
+  if [[ $mode != asset ]]; then count=2; fi
   snapshot=asset-minted
 else
 step
@@ -105,19 +104,25 @@ settle fulu fulu
 node tools/bridge/enable-l1-receive.mjs "$work"
 project "$(jq -er .block "$work/l1-receive.json")"
 step activate
-settle enabled fulu --wallet-finality
+settle enabled fulu
 cp "$work/window/settlement-fulu.json" "$work/static-first-registration.json"
 slot=$(jq -er '.registration.Slot' "$work/static-first-registration.json")
 node tools/genesis/register-checkpoint.mjs "$work" settlement-fulu "$((slot+1))"
-node tools/da/accepted-evidence.mjs "$work" fulu enabled --wallet-finality
+node tools/da/accepted-evidence.mjs "$work" fulu enabled
+# Different checkpoints for the same record have identical static bytes.
+# Produce a second Accepted endpoint with the same Outbox for the alternative.
+step
+settle alternate gloas
+cp "$work/window/settlement-gloas.json" "$work/static-alternate-registration.json"
 step deliver-l1
+bash tools/bridge/reorg.sh "$work" alternate
 project "$(jq -er .block "$work/l1-send.json")"
 bash tools/bridge/joint-spending.sh "$work"
 step claim
 step audit
 settle gloas gloas
 step extend-outbox
-settle static-history gloas --finalized-fixture
+settle static-history gloas
 step static-history-audit
 last=static-history
 count=2
@@ -127,6 +132,7 @@ if [[ $mode == bridge ]]; then
   go test -count=1 ./rpc -run '^TestArchived(FeeClaimWallet|BatchGasRollback|ProofDuringBudgetPause)$'
 else
   go test -count=1 ./rpc -run '^TestArchivedRefundWallet$'
+  go test -count=1 ./sdk/bridgeclient -run '^TestArchivedEthereumRefund$'
 fi
 cargo test --locked -p metis-execution-stf --test normal bridge_ranges -- --ignored
 bash tools/da/replay-finalized.sh "$work" "$last" "$work/da-recovered" > "$work/da-recovered.json"
@@ -149,6 +155,10 @@ fi
 if [[ ${METIS_BRIDGE_MIXED:-} == 1 || $mode == metis ]]; then
   METIS_EXECUTOR_INDEX="$work/executor-ethereum" METIS_EXECUTOR_ARCHIVE="$work" go test -count=1 ./internal/executorrun -run '^TestSignedBridgeArchive$'
 fi
-if [[ $mode == bridge || $mode == metis ]]; then
+if [[ $mode == bridge || $mode == metis || $mode == asset ]]; then
+  if [[ $mode == asset ]]; then
+    source tools/executor/static-stores.sh
+    trap m7_stop_stores EXIT
+  fi
   METIS_INDEX_ACCEPTED="$PWD/$work" METIS_INDEX_LIVE_DEMAND=1 go test -count=1 ./internal/executorrun -run '^TestAcceptedAbovePrimary$'
 fi

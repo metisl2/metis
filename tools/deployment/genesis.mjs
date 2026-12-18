@@ -75,13 +75,22 @@ export function genesisConfig(stage, settings, local) {
   common.profileStarts = schedule.map((p) => p.start);
   common.profiles = schedule.map((p) => p.profile);
   if (stage === "settlement") {
+    if (b?.Settlement) {
+      assert.equal(b.HistoryInstance, settings.historyInstance, "Genesis history instance");
+      assert.equal(b.HistoryProfile, settings.historyProfile, "Genesis history profile");
+    }
     return {
       ...common,
       slotsPerEpoch: beaconPreset(local && !local.beacon ? undefined : authority.preset)
         .slotsPerEpoch,
       gloasEpoch: local && !local.beacon ? 2n ** 64n - 1n : authority.gloasEpoch,
       approved: b?.Settlement
-        ? { Settlement: b.Settlement.Proxy, SettlementImplementation: b.Settlement.Implementation }
+        ? {
+            Settlement: b.Settlement.Proxy,
+            SettlementImplementation: b.Settlement.Implementation,
+            HistoryRegistry: b.HistoryRegistry.Proxy,
+            HistoryRegistryImplementation: b.HistoryRegistry.Implementation,
+          }
         : {},
       approvedSettlementInstance: b?.SettlementInstance,
       approvedSettlementProfile: b?.SettlementProfile,
@@ -100,6 +109,8 @@ export function genesisConfig(stage, settings, local) {
   const prior = json(join(settings.settlementDirectory, "addresses.json"));
   if (b.Settlement) {
     for (const [name, binding] of [
+      ["HistoryRegistry", b.HistoryRegistry.Proxy],
+      ["HistoryRegistryImplementation", b.HistoryRegistry.Implementation],
       ["Settlement", b.Settlement.Proxy],
       ["SettlementImplementation", b.Settlement.Implementation],
     ]) {
@@ -109,7 +120,7 @@ export function genesisConfig(stage, settings, local) {
   }
   return {
     ...common,
-    finality: prior.contracts.AcceptedFinality.address,
+    settlement: prior.contracts.Settlement.address,
     l2ChainId: m.ChainID,
     genesisHeight: m.ExecutionGenesisHeight ?? 0,
     l1OutboxInstance: b.L1OutboxInstance,

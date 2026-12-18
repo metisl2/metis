@@ -2,38 +2,43 @@ package executorrun
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/common/hexutil"
-	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
 
+	"github.com/metisl2/metis/executor/imt"
 	"github.com/metisl2/metis/executor/indexer"
 	"github.com/metisl2/metis/executor/publication"
 	"github.com/metisl2/metis/genesis"
-	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol/bridge"
 )
+
+func nativeHeightKey(h uint64) []byte { return []byte(fmt.Sprintf("native-height/%020d", h)) }
 
 type readyEvidence struct {
 	AcceptedID, Checkpoint common.Hash
 	Height                 uint64 `json:"height,string"`
 }
 
-// Consume only pending T21 notifications. A durable cursor per source domain
-// visits every still-required closed epoch when an Accepted spans several epochs.
+// The file names locate candidates only. Authenticate each pair independently,
+// then stage in endpoint order, including endpoints with no new messages.
 func stageDemands(ctx context.Context, c proofConfig, image *genesis.Image, index *indexer.Index, ledger *pebble.DB) error {
-	dir := filepath.Join(c.EvidenceWork, "executor-demands")
+	dir := filepath.Join(c.EvidenceWork, "accepted-finality")
 	files, err := os.ReadDir(dir)
 	if os.IsNotExist(err) {
 		return nil
@@ -41,118 +46,139 @@ func stageDemands(ctx context.Context, c proofConfig, image *genesis.Image, inde
 	if err != nil {
 		return err
 	}
+	type candidate struct {
+		d    readyEvidence
+		post checkpoint.VerifiedAccepted
+		key  []byte
+	}
+	var pending []candidate
 	var failures []error
 	for _, f := range files {
-		if f.IsDir() || !strings.HasSuffix(f.Name(), ".json") {
+		if f.IsDir() || !strings.HasSuffix(f.Name(), ".evidence.json") {
 			continue
 		}
-		path := filepath.Join(dir, f.Name())
-		d, err := jsonfile.Read[readyEvidence](path)
-		if err == nil && f.Name() != d.AcceptedID.Hex()+"."+d.Checkpoint.Hex()+".json" {
-			err = errors.New("invalid finality notification identity")
+		parts := strings.Split(f.Name(), ".")
+		var d readyEvidence
+		if len(parts) != 4 || d.AcceptedID.UnmarshalText([]byte(parts[0])) != nil || d.Checkpoint.UnmarshalText([]byte(parts[1])) != nil {
+			continue
 		}
-		if err == nil {
-			jobCtx, cancel := context.WithTimeout(ctx, c.workTimeout)
-			err = stageDemand(jobCtx, c, image, index, ledger, d)
-			cancel()
+		key := []byte("native-staged/" + f.Name())
+		if _, closer, e := ledger.Get(key); e == nil {
+			_ = closer.Close()
+			continue
+		} else if !errors.Is(e, pebble.ErrNotFound) {
+			return e
 		}
+		post, e := verifyDemandPostAnchor(c.EvidenceWork, image, d)
+		if e != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", f.Name(), e))
+			continue
+		}
+		d.Height = post.H
+		heightKey := nativeHeightKey(post.H)
+		old, closer, e := ledger.Get(heightKey)
+		if e == nil {
+			conflict := !bytes.Equal(old, d.AcceptedID[:])
+			_ = closer.Close()
+			if conflict {
+				return stopPublication(ledger, string(key), fmt.Errorf("%w at H%d: different AcceptedIDs", l1source.ErrFinalityConflict, post.H))
+			}
+		} else if !errors.Is(e, pebble.ErrNotFound) {
+			return e
+		} else if e = ledger.Set(heightKey, d.AcceptedID[:], pebble.Sync); e != nil {
+			return e
+		}
+		pending = append(pending, candidate{d, post, key})
+	}
+	slices.SortFunc(pending, func(a, b candidate) int { return cmp.Compare(a.post.H, b.post.H) })
+	for _, job := range pending {
+		jobCtx, cancel := context.WithTimeout(ctx, c.workTimeout)
+		_, err := demandSnapshot(jobCtx, c, image, index, job.post)
 		if err == nil {
-			err = os.Remove(path)
+			err = stageEndpoint(jobCtx, c, image, index, ledger, job.d, job.post, false)
+		}
+		cancel()
+		if errors.Is(err, l1source.ErrFinalityConflict) {
+			return stopPublication(ledger, string(job.key), err)
 		}
 		if err != nil {
-			failures = append(failures, fmt.Errorf("T21 %s: %w", f.Name(), err))
+			failures = append(failures, err)
+			continue
+		}
+		if err = ledger.Set(job.key, job.d.AcceptedID[:], pebble.Sync); err != nil {
+			return err
 		}
 	}
 	return errors.Join(failures...)
 }
-func stageDemand(ctx context.Context, c proofConfig, image *genesis.Image, index *indexer.Index, ledger *pebble.DB, d readyEvidence) error {
-	post, err := verifyDemandPostAnchor(c.EvidenceWork, image, d)
+
+func promotionKey(ref common.Hash) []byte { return []byte("promote/" + ref.Hex()) }
+
+// A previous endpoint may already have staged this sealed epoch. Preserve
+// each published RootRef as a separate job when native evidence arrives,
+// even if the live PUT result was unknown. Publish reopens that evidence.
+func promoteLive(db *pebble.DB) error {
+	it, err := db.NewIter(&pebble.IterOptions{LowerBound: []byte("promote/"), UpperBound: []byte("promote0")})
 	if err != nil {
 		return err
 	}
-	route, err := jsonfile.Read[publicationRoute](filepath.Join(c.EvidenceWork, "route.json"))
-	if err != nil {
-		return err
-	}
-	if _, err := route.registeredAnchor(ctx, d.Checkpoint, image.SourceAuthority(), registrationWait); err != nil {
-		return err
-	}
-	s, err := demandSnapshot(ctx, c, image, index, post)
-	if err != nil {
-		return err
-	}
-	active, _, ok := image.OutboxProfile(s.Head.E)
-	if !ok || !s.Checkpoint.Present {
-		return nil
-	}
-	domains := []bridge.SourceDomain{active}
-	initial, _, ok := image.OutboxProfile(0)
-	if ok && initial.OutboxInstanceId != active.OutboxInstanceId {
-		domains = append(domains, initial)
-	}
-	approved, _ := image.AcceptedRoute()
-	dispatcher, _ := image.RefundDispatchers()
-	client, err := ethclient.DialContext(ctx, route.Execution)
-	if err != nil {
-		return err
-	}
-	defer client.Close()
-	bundle := demandBundle{
-		notification: d, accepted: post, route: route, approved: approved, dispatcher: dispatcher.Proxy.Account, client: client,
-	}
-	for _, domain := range domains {
-		if err := stageEpochs(ctx, c, index, ledger, &bundle, domain, domain.OutboxInstanceId == active.OutboxInstanceId); err != nil {
+	defer func() { _ = it.Close() }()
+	for it.First(); it.Valid(); it.Next() {
+		var intent liveIntent
+		if err := json.Unmarshal(it.Value(), &intent); err != nil {
+			return err
+		}
+		id, closer, err := db.Get(nativeHeightKey(intent.Task.Height))
+		if errors.Is(err, pebble.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		match := bytes.Equal(id, intent.Accepted[:])
+		_ = closer.Close()
+		if !match {
+			continue
+		}
+		if err := publication.Promote(db, intent.Task); err != nil {
+			return err
+		}
+		if err := db.Delete(it.Key(), pebble.Sync); err != nil {
 			return err
 		}
 	}
-	return nil
+	return it.Error()
+}
+
+func stageEndpoint(ctx context.Context, c proofConfig, image *genesis.Image, index *indexer.Index, ledger *pebble.DB, d readyEvidence, post checkpoint.VerifiedAccepted, live bool) error {
+	active, _, ok := image.OutboxProfile(post.E)
+	if !ok || !post.Outbox.Present {
+		return nil
+	}
+	domains := []bridge.SourceDomain{active}
+	if initial, _, ok := image.OutboxProfile(0); ok && initial.OutboxInstanceId != active.OutboxInstanceId {
+		domains = append(domains, initial)
+	}
+	approved, _ := image.AcceptedRoute()
+	outbox := image.FrozenExecution().Outbox
+	b := demandBundle{notification: d, accepted: post, auth: publication.Authentication{Height: post.H, Accepted: d.AcceptedID}, record: post.RecordABI(approved.SettlementProfile), outbox: outbox, outboxCode: image.CodeHashes()[outbox], live: live}
+	var failures []error
+	for _, domain := range domains {
+		if err := stageEpochs(ctx, c, index, ledger, &b, domain, domain.OutboxInstanceId == active.OutboxInstanceId); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
 }
 
 type demandBundle struct {
 	notification readyEvidence
 	accepted     checkpoint.VerifiedAccepted
-	route        publicationRoute
-	approved     checkpoint.AcceptedRoute
-	dispatcher   common.Address
-	client       *ethclient.Client
-
-	l1         contractView
-	auth       publication.Authentication
-	record     []byte
-	outbox     common.Address
-	outboxCode common.Hash
-}
-
-func (b *demandBundle) prepare(ctx context.Context, work string) error {
-	if b.record != nil {
-		return nil
-	}
-	header, err := b.client.HeaderByNumber(ctx, nil)
-	if err != nil {
-		return err
-	}
-	b.l1 = contractView{b.client.Client(), header.Hash()}
-	d := b.notification
-	height := common.LeftPadBytes(binary.BigEndian.AppendUint64(nil, d.Height), common.HashLength)
-	raw, err := b.l1.call(ctx, b.approved.Address, readAcceptedRecordMethod, height)
-	if err != nil {
-		return err
-	}
-	record := b.accepted.RecordABI(b.approved.SettlementProfile)
-	if !bytes.Equal(raw, append(bytes.Clone(record), d.AcceptedID[:]...)) {
-		return errors.New("live settlement record differs from authenticated Accepted")
-	}
-	result, err := jsonfile.Read[struct{ PublicValues, Proof hexutil.Bytes }](filepath.Join(work, "accepted-finality", d.AcceptedID.Hex()+"."+d.Checkpoint.Hex()+".result.json"))
-	if err != nil {
-		return err
-	}
-	b.auth = publication.Authentication{Height: d.Height, Accepted: d.AcceptedID, Checkpoint: d.Checkpoint,
-		PublicValues: result.PublicValues, Proof: result.Proof}
-	if err := b.l1.verifyFinality(ctx, b.route.FinalityVerifier, b.approved, b.auth); err != nil {
-		return err
-	}
-	b.record = record
-	return nil
+	auth         publication.Authentication
+	record       []byte
+	outbox       common.Address
+	outboxCode   common.Hash
+	live         bool
 }
 
 func epochCursor(ledger *pebble.DB, key []byte) (uint64, error) {
@@ -178,12 +204,15 @@ func stageEpochs(ctx context.Context, c proofConfig, index *indexer.Index, ledge
 	}
 	d := b.notification
 	key := publication.StagedEpochsKey(id)
+	if b.live {
+		key = []byte("live-staged/" + d.AcceptedID.Hex() + "/" + id.Hex())
+	}
 	next, err := epochCursor(ledger, key)
 	if err != nil {
 		return err
 	}
 	last, _, err := index.DomainAt(id, d.Height)
-	if errors.Is(err, pebble.ErrNotFound) {
+	if errors.Is(err, pebble.ErrNotFound) && (!active || b.accepted.Outbox.Count == 0) {
 		return nil
 	}
 	if err != nil {
@@ -192,13 +221,17 @@ func stageEpochs(ctx context.Context, c proofConfig, index *indexer.Index, ledge
 	if active && (last.RootGlobalCount != b.accepted.Outbox.Count || last.Root != b.accepted.Outbox.Root) {
 		return errors.New("indexed epoch tip differs from Accepted Outbox")
 	}
+	if b.live {
+		covered, err := epochCursor(ledger, liveCoverageKey(imt.TreeID(last)))
+		if err != nil {
+			return err
+		}
+		next = max(next, covered)
+	}
 	stage := filepath.Join(c.EvidenceWork, "executor-objects")
 	for epoch := next; epoch <= last.Epoch; epoch++ {
 		r, _, err := index.EpochAt(id, epoch, d.Height)
 		if err != nil {
-			return err
-		}
-		if err := b.prepare(ctx, c.EvidenceWork); err != nil {
 			return err
 		}
 		a := b.auth
@@ -213,7 +246,7 @@ func stageEpochs(ctx context.Context, c proofConfig, index *indexer.Index, ledge
 		if err := a.Stage(r, b.record, stage, c.Inbox, final); err != nil {
 			return err
 		}
-		if !final {
+		if !final && !b.live {
 			break
 		}
 		if err = ledger.Set(key, binary.BigEndian.AppendUint64(nil, epoch+1), pebble.Sync); err != nil {
@@ -223,14 +256,7 @@ func stageEpochs(ctx context.Context, c proofConfig, index *indexer.Index, ledge
 	return nil
 }
 
-func (b *demandBundle) openHistorical(ctx context.Context, c proofConfig, root bridge.RootIdentity, count uint64, sealed bool) (publication.OutboxOpening, error) {
-	if b.outbox == (common.Address{}) {
-		var err error
-		b.outbox, b.outboxCode, err = b.l1.outbox(ctx, b.dispatcher)
-		if err != nil {
-			return publication.OutboxOpening{}, err
-		}
-	}
+func (b *demandBundle) openHistorical(ctx context.Context, c proofConfig, root bridge.RootIdentity, count uint64, sealed bool) (bridge.OutboxOpening, error) {
 	keys := [2]common.Hash{bridge.OutboxTreeSlot(root.SourceDomain)}
 	keys[1] = bridge.OutboxRootSlot(keys[0], root.Epoch, sealed)
 	at := rpc.BlockNumberOrHashWithHash(b.accepted.ExecutionHash, true)
@@ -242,7 +268,7 @@ func (b *demandBundle) openHistorical(ctx context.Context, c proofConfig, root b
 		opening, err := loadOutboxOpening(ctx, endpoint, b.outbox, keys, at)
 		if err == nil {
 			var opened uint64
-			opened, err = verifyOutboxOpening(b.accepted.ExecutionRoot, b.outbox, b.outboxCode, root, opening)
+			opened, err = bridge.VerifyOutboxOpening(b.accepted.ExecutionRoot, b.outbox, b.outboxCode, root, opening)
 			if err == nil && opened == count {
 				return opening, nil
 			}
@@ -252,45 +278,37 @@ func (b *demandBundle) openHistorical(ctx context.Context, c proofConfig, root b
 		}
 		failures = append(failures, err)
 	}
-	return publication.OutboxOpening{}, fmt.Errorf("historical Outbox opening unavailable: %w", errors.Join(append(failures, errors.New("no authenticated source opening"))...))
+	return bridge.OutboxOpening{}, fmt.Errorf("historical Outbox opening unavailable: %w", errors.Join(append(failures, errors.New("no authenticated source opening"))...))
 }
 
-func loadOutboxOpening(ctx context.Context, endpoint string, outbox common.Address, keys [2]common.Hash, at rpc.BlockNumberOrHash) (publication.OutboxOpening, error) {
+func loadOutboxOpening(ctx context.Context, endpoint string, outbox common.Address, keys [2]common.Hash, at rpc.BlockNumberOrHash) (bridge.OutboxOpening, error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	el, err := rpc.DialContext(ctx, endpoint)
 	if err != nil {
-		return publication.OutboxOpening{}, err
+		return bridge.OutboxOpening{}, err
 	}
 	defer el.Close()
 	var proof checkpoint.AccountOpening
 	if err := el.CallContext(ctx, &proof, "eth_getProof", outbox, keys, at); err != nil {
-		return publication.OutboxOpening{}, err
+		return bridge.OutboxOpening{}, err
 	}
-	opening := publication.OutboxOpening{Account: proofBytes(proof.AccountProof)}
+	opening := bridge.OutboxOpening{Account: bridge.ABIByteSlices(proof.AccountProof)}
 	for _, word := range proof.StorageProof {
 		switch word.Key {
 		case keys[0]:
-			opening.Count = proofBytes(word.Proof)
+			opening.Count = bridge.ABIByteSlices(word.Proof)
 		case keys[1]:
-			opening.Root = proofBytes(word.Proof)
+			opening.Root = bridge.ABIByteSlices(word.Proof)
 		}
 	}
 	return opening, nil
 }
 
-func proofBytes(nodes []hexutil.Bytes) [][]byte {
-	out := make([][]byte, len(nodes))
-	for i, n := range nodes {
-		out[i] = n
-	}
-	return out
-}
-
 func demandSnapshot(ctx context.Context, c proofConfig, image *genesis.Image, index *indexer.Index, accepted checkpoint.VerifiedAccepted) (indexer.Snapshot, error) {
 	s, err := index.At(accepted.H)
 	if err == nil {
-		return s, s.MatchAccepted(accepted)
+		return s, s.MatchFinalized(accepted)
 	}
 	if !errors.Is(err, pebble.ErrNotFound) {
 		return s, err
@@ -307,27 +325,9 @@ func demandSnapshot(ctx context.Context, c proofConfig, image *genesis.Image, in
 }
 
 func verifyDemandPostAnchor(work string, image *genesis.Image, d readyEvidence) (checkpoint.VerifiedAccepted, error) {
-	var empty checkpoint.VerifiedAccepted
-	route, ok := image.AcceptedRoute()
-	if !ok {
-		return empty, errors.New("no approved Genesis settlement route")
+	post, err := l1sync.NativeAccepted(filepath.Join(work, "route.json"), filepath.Join(work, "accepted-finality"), image, d.AcceptedID, d.Checkpoint)
+	if err == nil && d.Height != 0 && post.H != d.Height {
+		return post, errors.New("endpoint height differs from Accepted")
 	}
-	dir := filepath.Join(work, "accepted-finality")
-	reg, err := jsonfile.Read[checkpoint.Registration](filepath.Join(dir, d.Checkpoint.Hex()+".registration.json"))
-	if err != nil {
-		return empty, err
-	}
-	auth := image.SourceAuthority()
-	anchor, err := reg.Anchor(d.Checkpoint, auth.GloasEpoch, auth.Preset)
-	if err != nil {
-		return empty, err
-	}
-	proof, err := jsonfile.Read[checkpoint.AcceptedEvidence](filepath.Join(dir, d.AcceptedID.Hex()+"."+d.Checkpoint.Hex()+".evidence.json"))
-	if err != nil {
-		return empty, err
-	}
-	if proof.Height != d.Height {
-		return empty, errors.New("notification height differs from Accepted evidence")
-	}
-	return anchor.VerifyAccepted(route, d.AcceptedID, proof)
+	return post, err
 }

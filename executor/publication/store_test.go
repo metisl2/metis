@@ -169,9 +169,7 @@ func TestS3ConditionalDiscovery(t *testing.T) {
 	}
 }
 
-// A synthetic authority exercises irreversible retirement, which the fresh
-// deployment cannot issue. Object visibility comes from two actual S3 servers.
-func TestS3FrozenRouteReconciliation(t *testing.T) {
+func TestS3LiveDiscovery(t *testing.T) {
 	origin, mirror := os.Getenv("M7_ORIGIN"), os.Getenv("M7_MIRROR")
 	if origin == "" || mirror == "" {
 		t.Skip("requires both S3 origins")
@@ -195,109 +193,57 @@ func TestS3FrozenRouteReconciliation(t *testing.T) {
 		t.Fatal(err)
 	}
 	seed := crypto.Keccak256Hash(crypto.FromECDSAPub(&key.PublicKey))
-	tasks := make([]Task, 5)
-	raw := func(m Manifest) []byte {
-		return bytes.Join([][]byte{m.RootIdentity[:], m.Profile[:], m.Evidence[:]}, nil)
-	}
-	now := time.Now()
-	for i := range tasks {
-		tree := crypto.Keccak256Hash(seed[:], []byte{byte(i)})
-		m := Manifest{Tree: tree, RootIdentity: tree, Profile: seed, Evidence: tree, Count: 1}
-		m.RootRef = tagged("ROOT_REF", raw(m))
-		tasks[i] = Task{Manifest: m, Stage: "verified", FinalEpoch: true}
-		if err = Observe(db, tasks[i], now, 0); err != nil {
+	a := Manifest{Tree: seed, Count: 150, RootIdentity: seed, RootRef: common.Hash{1}}
+	b := a
+	b.Count = 100
+	b.RootIdentity = common.Hash{2}
+	b.RootRef = common.Hash{3}
+	c := b
+	c.RootRef = common.Hash{4}
+	for _, s := range stores {
+		for _, m := range []*Manifest{&a, &b, &c} {
+			if err := s.SetLive(ctx, *m, m, func() error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.SetLive(ctx, b, nil, func() error { return nil }); err != nil {
 			t.Fatal(err)
 		}
-	}
-	// The second PUT lost its response after the mirror made the reference public.
-	m := tasks[1].Manifest
-	refKey := func(m Manifest) string { return "v1/rootrefs/" + m.RootRef.Hex() + ".bin" }
-	if err = stores[1].Immutable(ctx, refKey(m), raw(m)); err != nil {
-		t.Fatal(err)
-	}
-	// Loss of a formerly public object and an index cannot erase the original membership marker.
-	orphan := tasks[4].Manifest
-	if err = stores[0].Immutable(ctx, catalogDirs(orphan)[0]+"/members/"+orphan.RootRef.Hex(), orphan.RootRef[:]); err != nil {
-		t.Fatal(err)
-	}
-	// An earlier unresolved write of the third reference might still commit.
-	if err = db.Set(stageVisibilityKey(tasks[2].Manifest), []byte("attempt"), pebble.Sync); err != nil {
-		t.Fatal(err)
-	}
-	if err = db.Set(StagedEpochsKey(seed), binary.BigEndian.AppendUint64(nil, 3), pebble.Sync); err != nil {
-		t.Fatal(err)
-	}
-	usable := false
-	pub := func(ctx context.Context, t Task) error {
-		m := t.Manifest
-		check := func(context.Context, FrozenEvidence) (*Retirement, error) {
-			if t == tasks[3] {
-				if !usable {
-					return nil, errors.New("verifier temporary rejection")
-				}
-				return nil, nil
+		raw, _, err := s.read(ctx, livePath(c), metadataLimit)
+		var got Manifest
+		if err != nil || json.Unmarshal(raw, &got) != nil || got != c {
+			t.Fatal("stale withdrawal replaced a newer pointer", err)
+		}
+		// Replace a displaced endpoint with the surviving lower count. Repeat
+		// the old request after a new publication to exercise the CAS guard.
+		if err := s.SetLive(ctx, a, &a, func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.ReplaceLive(ctx, a, &b, func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.ReplaceLive(ctx, a, &c, func() error { t.Fatal("obsolete rollback"); return nil }); err != nil {
+			t.Fatal(err)
+		}
+		raw, _, err = s.read(ctx, livePath(b), metadataLimit)
+		if err != nil || json.Unmarshal(raw, &got) != nil || got != b {
+			t.Fatal("lower reference not restored", err)
+		}
+		if err = s.SetLive(ctx, b, nil, func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		raw, _, err = s.read(ctx, livePath(c), metadataLimit)
+		if err != nil || string(raw) != "null" {
+			t.Fatal("failed withdrawal", err)
+		}
+		for _, key := range []string{catalogDirs(c)[0] + "/index.json", catalogDirs(c)[1] + "/index.json", fmt.Sprintf("v1/trees/%s/epochs/0/latest.json", seed), fmt.Sprintf("v1/trees/%s/epochs/0/counts/100", seed)} {
+			if _, _, err = s.read(ctx, key, metadataLimit); !code(err, "NoSuchKey", "NotFound") {
+				t.Fatal("live publication contaminated archive", err)
 			}
-			return &Retirement{RootRef: m.RootRef, Reason: "fixture irreversible revocation", FinalizedBlock: seed, Proof: []byte("authenticated test fixture")}, nil
 		}
-		return publishReference(ctx, FrozenEvidence{Manifest: m, Root: seed[:]}, raw(m), db, stores, false, check)
-	}
-	if err = Drain(ctx, db, now, pub); err == nil || !strings.Contains(err.Error(), "unresolved earlier") || !strings.Contains(err.Error(), "temporary rejection") {
-		t.Fatal(err)
-	}
-	ended, ok, err := taskValue[retiredTask](db, supersededKey(tasks[0]))
-	if err != nil || !ok || ended.Task != tasks[0] || len(ended.Retirement.Proof) == 0 {
-		t.Fatal(ended, err)
-	}
-	for _, i := range []int{0, 2, 3} {
-		if _, done, err := taskValue[Task](db, completedKey(tasks[i])); err != nil || done {
-			t.Fatal("false completion", i, err)
-		}
-	}
-	for _, s := range stores {
-		data, _, err := s.read(ctx, refKey(m), 96)
-		if err != nil || !bytes.Equal(data, raw(m)) {
-			t.Fatal("missing historical replica", err)
-		}
-		dir := catalogDirs(m)[1]
-		present, err := s.catalogContains(ctx, dir, m.RootRef)
-		if err != nil || !present {
-			t.Fatal("lost public history", err)
-		}
-		if _, _, err = s.read(ctx, strings.TrimSuffix(dir, "/roots")+"/latest.json", metadataLimit); !code(err, "NoSuchKey", "NotFound") {
-			t.Fatal("ineligible RootRef promoted", err)
-		}
-	}
-	for _, s := range stores {
-		visible, err := s.catalogContains(ctx, catalogDirs(orphan)[0], orphan.RootRef)
-		if err != nil || !visible {
-			t.Fatal("orphaned historical catalog was not repaired", err)
-		}
-	}
-	cursor, close, err := db.Get(StagedEpochsKey(seed))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if binary.BigEndian.Uint64(cursor) != tasks[0].Manifest.Epoch {
-		t.Fatal("missing final epoch was skipped")
-	}
-	_ = close.Close()
-	usable = true
-	if err = Drain(ctx, db, now, pub); err == nil || !strings.Contains(err.Error(), "unresolved earlier") {
-		t.Fatal(err)
-	}
-	if _, done, err := taskValue[Task](db, completedKey(tasks[3])); err != nil || !done {
-		t.Fatal("temporary denial became permanent", err)
-	}
-	if err = Observe(db, tasks[0], now, 0); err != nil {
-		t.Fatal(err)
-	}
-	if _, active, err := taskValue[Task](db, jobKey(tasks[0])); err != nil || active {
-		t.Fatal("revived retired job", err)
 	}
 }
 
-// The frozen verifier can reject an internally consistent stage. Its record key
-// must still be available for the genuine Accepted record on each replica.
 func TestS3RejectedStageLeavesAcceptedKeyAvailable(t *testing.T) {
 	work := os.Getenv("METIS_EXECUTOR_ARCHIVE")
 	if work == "" || os.Getenv("M7_ORIGIN") == "" || os.Getenv("M7_MIRROR") == "" {
@@ -338,9 +284,9 @@ func TestS3RejectedStageLeavesAcceptedKeyAvailable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	recordKey := "v1/accepted/" + common.Hash(evidence[32:64]).Hex() + "/record.bin"
+	recordKey := "v1/accepted/" + common.Hash(evidence[64:96]).Hex() + "/record.bin"
 	deny := errors.New("frozen Accepted binding rejected")
-	err = Publish(t.Context(), idx, binary.BigEndian.Uint64(evidence[24:32]), stage, m, db, stores, false, func(context.Context, FrozenEvidence) (*Retirement, error) { return nil, deny })
+	err = Publish(t.Context(), idx, binary.BigEndian.Uint64(evidence[56:64]), stage, m, db, stores, false, func(context.Context, FrozenEvidence) error { return deny })
 	if !errors.Is(err, deny) {
 		t.Fatal(err)
 	}
@@ -373,10 +319,10 @@ func TestS3RejectedStageLeavesAcceptedKeyAvailable(t *testing.T) {
 	// Lose the route after both replicas receive the authenticated dependencies.
 	refKey := fmt.Sprintf("v1/rootrefs/%s.bin", m.RootRef)
 	checks := 0
-	err = Publish(t.Context(), idx, binary.BigEndian.Uint64(evidence[24:32]), stage, m, db, stores, false, func(context.Context, FrozenEvidence) (*Retirement, error) {
+	err = Publish(t.Context(), idx, binary.BigEndian.Uint64(evidence[56:64]), stage, m, db, stores, false, func(context.Context, FrozenEvidence) error {
 		checks++
 		if checks == 1 {
-			return nil, nil
+			return nil
 		}
 		for _, store := range stores {
 			for _, key := range []string{recordKey, messageKey, tileKey} {
@@ -385,7 +331,7 @@ func TestS3RejectedStageLeavesAcceptedKeyAvailable(t *testing.T) {
 				}
 			}
 		}
-		return nil, deny
+		return deny
 	})
 	if !errors.Is(err, deny) || checks != 2 {
 		t.Fatalf("final route recheck: calls=%d err=%v", checks, err)

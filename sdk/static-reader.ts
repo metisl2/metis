@@ -3,6 +3,7 @@ export class StaticReader {
   private requests: number;
   private bytes: number;
   private readonly signal: AbortSignal;
+  private readonly envelopes = new Map<string, Uint8Array>();
 
   constructor(limits: { requests?: number; bytes?: number; signal?: AbortSignal } = {}) {
     this.requests = limits.requests ?? 4096;
@@ -11,6 +12,24 @@ export class StaticReader {
     for (const value of [this.requests, this.bytes]) {
       if (!Number.isSafeInteger(value) || value < 1) throw Error("invalid static read budget");
     }
+  }
+
+  // The same immutable position can be covered by several roots. Each
+  // candidate still checks the source identity and its own membership proof.
+  async envelope(
+    origin: URL,
+    path: string,
+    limit: number,
+    validate: (raw: Uint8Array) => void,
+  ): Promise<Uint8Array> {
+    this.signal.throwIfAborted();
+    const key = origin.href + "/" + path;
+    const cached = this.envelopes.get(key);
+    const bytes = cached ?? (await this.read(origin, path, limit));
+    if (bytes.length > limit) throw Error("oversized static object");
+    validate(bytes);
+    if (!cached) this.envelopes.set(key, bytes);
+    return bytes;
   }
 
   async read(origin: URL, path: string, limit: number): Promise<Uint8Array> {

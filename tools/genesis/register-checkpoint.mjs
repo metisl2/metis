@@ -1,8 +1,10 @@
 import { checkpointRecoveryCommand } from "../go-command.mjs";
+import { nativeAccepted } from "../da/native.mjs";
 import { verifyRangeHistory } from "../da/range-history.mjs";
 import { parseProtocolJSON } from "../da/protocol-json.mjs";
 import {
   discoverAcceptedDemands,
+  collectAcceptedDemands,
   verifyDemandResult,
   readTask,
   saveTask,
@@ -13,7 +15,7 @@ import {
 } from "./registration-task.mjs";
 import { historicalBoundary } from "../l1/preset.mjs";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -35,8 +37,7 @@ import { mnemonicToAccount, privateKeyToAccount } from "viem/accounts";
 const [work, mode] = process.argv.slice(2);
 const follow = mode === "follow";
 const audit = mode === "audit";
-const supply = mode === "supply-executor";
-const consume = mode === "consume-accepted" || supply;
+const consume = mode === "consume-accepted";
 const settlementRun =
   audit || follow || consume || mode === "settlement-fulu" || mode === "settlement-gloas";
 const route = settlementRun && JSON.parse(readFileSync(join(work, "route.json")));
@@ -71,6 +72,7 @@ if (settlementRun && !audit)
   assert.equal(account.address, route.registrar, "incorrect registration account");
 const wallet = createWalletClient({ account, chain, transport: http(el0) });
 const network = (await reader.getBlock({ blockNumber: 0n })).hash;
+if (settlementRun) assert.equal(network, route.genesisHash, "wrong Ethereum genesis");
 const instance = settlementRun
   ? keccak256(stringToHex("Metis.Dev.HistoryRegistry"))
   : keccak256(stringToHex("Metis.HistoryRegistry.Devnet"));
@@ -122,9 +124,14 @@ const knownAddress = settlementRun
   : resume
     ? json("baseline").registry
     : readTask(deploymentPath)?.address;
-const address =
-  knownAddress ??
-  (
+let address = knownAddress;
+if (!address) {
+  const proxy = JSON.parse(
+    readFileSync(
+      "contracts/out/TransparentUpgradeableProxy.sol/TransparentUpgradeableProxy.default.json",
+    ),
+  );
+  const implementation = (
     await mined(
       await wallet.deployContract({
         abi: artifact.abi,
@@ -139,7 +146,24 @@ const address =
       }),
     )
   ).contractAddress;
-if (!knownAddress) saveTask(deploymentPath, { address });
+  const admin = mnemonicToAccount("test test test test test test test test test test test junk", {
+    addressIndex: 2,
+  }).address;
+  address = (
+    await mined(
+      await wallet.deployContract({
+        abi: proxy.abi,
+        bytecode: proxy.bytecode.object,
+        args: [
+          implementation,
+          admin,
+          encodeFunctionData({ abi: artifact.abi, functionName: "historyProfile" }),
+        ],
+      }),
+    )
+  ).contractAddress;
+  saveTask(deploymentPath, { address, implementation });
+}
 const contract = { address, abi: artifact.abi };
 function header(h) {
   return {
@@ -486,119 +510,62 @@ async function consumeAccepted() {
   };
   await discoverAcceptedDemands(directory, reader, finalized, settlement, route);
   await auditRegistrations();
-  const finality = {
-    address: route.finality,
-    abi: JSON.parse(
-      readFileSync("contracts/out/L1AcceptedFinalityVerifier.sol/L1AcceptedFinalityVerifier.json"),
-    ).abi,
-    functionName: "isAcceptedFinalized",
-  };
-  for (const file of readdirSync(directory).filter(
-    (f) => f.startsWith("accepted-") && f.endsWith(".json"),
-  )) {
-    const path = join(directory, file),
-      demand = readTask(path);
-    if (
-      demand.network !== network ||
-      demand.settlement !== route.address ||
-      (supply ? demand.executorSupplied : demand.completed)
-    )
-      continue;
-    const check = { ...finality, args: [demand.acceptedID] };
-    let checkpoint = demand.checkpoint;
-    if (
-      !checkpoint ||
-      !(await reader.readContract({
-        ...contract,
-        functionName: "registered",
-        args: [checkpoint.id],
-      }))
-    ) {
-      const slot = (BigInt(demand.requestedAt) - genesisTime) / slotSeconds;
-      checkpoint = await register(null, BigInt(demand.nextSlot ?? slot + 4n));
-      demand.checkpoint = checkpoint;
-      saveTask(path, demand);
-    }
-    const resultPath = join(
-      work,
-      "accepted-finality",
-      demand.acceptedID + "." + checkpoint.id + ".result.json",
-    );
-    const prefix = join(work, "accepted-finality", demand.acceptedID + "." + checkpoint.id);
-    const evidencePath = prefix + ".evidence.json";
-    const registrationPath = join(work, "accepted-finality", checkpoint.id + ".registration.json");
-    const first = readTask(
-      join(work, "accepted-finality", demand.acceptedID + ".authentication.json"),
-    );
-    const inclusion = first && (await receipt(first.transactionHash));
-    if (
-      ![resultPath, evidencePath, registrationPath].every(existsSync) ||
-      (!supply &&
-        (!inclusion ||
-          inclusion.blockHash !== first.blockHash ||
-          !(await reader.readContract(check))))
-    ) {
-      try {
-        execFileSync(
-          process.execPath,
-          [
-            "tools/da/accepted-evidence.mjs",
-            work,
-            "accepted-demand",
-            demand.acceptedID,
-            ...(supply ? ["--wallet-finality"] : []),
-          ],
-          { stdio: "inherit" },
-        );
-      } catch (error) {
-        if (error.status !== 75) throw error;
-        demand.nextSlot = String(BigInt(checkpoint.registration.Slot) + 1n);
-        demand.checkpoint = null;
-        saveTask(path, demand);
-        continue;
-      }
-    }
-    const result = parseProtocolJSON(readFileSync(resultPath));
-    verifyDemandResult(demand, result);
-    if (supply || (await reader.readContract({ ...check, blockNumber: finalized.number }))) {
-      const verified = parseProtocolJSON(
-        execFileSync(
-          ...checkpointRecoveryCommand([
-            "verify-accepted",
-            "--registration",
-            registrationPath,
-            "--checkpoint-id",
-            checkpoint.id,
-            "--preset",
-            spec.PRESET_BASE,
-            "--gloas-epoch",
-            spec.GLOAS_FORK_EPOCH,
-            "--route",
-            join(work, "route.json"),
-            "--accepted-id",
-            demand.acceptedID,
-            "--accepted-evidence",
-            evidencePath,
-          ]),
-          { encoding: "utf8" },
-        ),
-      );
-      verifyDemandResult(demand, { ...result, verified });
-      if (supply) {
-        const inbox = join(work, "executor-demands");
-        mkdirSync(inbox, { recursive: true });
-        saveTask(join(inbox, demand.acceptedID + "." + checkpoint.id + ".json"), {
-          acceptedID: demand.acceptedID,
-          height: String(demand.height),
-          checkpoint: checkpoint.id,
-        });
-        demand.executorSupplied = checkpoint.id;
-      } else {
-        demand.completed = { blockNumber: String(finalized.number), blockHash: finalized.hash };
-      }
+  const pending = await collectAcceptedDemands(directory, route, collectEndpoint);
+  for (const [file, error] of pending) if (error) console.error(file, error);
+  return pending;
+}
+
+async function collectEndpoint(path, demand) {
+  if (demand.completed) {
+    try {
+      const verified = nativeAccepted(work, demand.acceptedID, demand.checkpoint.id);
+      verifyDemandResult(demand, {
+        acceptedID: demand.acceptedID,
+        checkpoint: demand.checkpoint.id,
+        verified,
+      });
+      return true;
+    } catch {
+      delete demand.completed;
       saveTask(path, demand);
     }
   }
+  let checkpoint = demand.checkpoint;
+  if (
+    !checkpoint ||
+    !(await reader.readContract({
+      ...contract,
+      functionName: "registered",
+      args: [checkpoint.id],
+    }))
+  ) {
+    const slot = (BigInt(demand.requestedAt) - genesisTime) / slotSeconds;
+    checkpoint = await register(null, BigInt(demand.nextSlot ?? slot + 4n));
+    demand.checkpoint = checkpoint;
+    saveTask(path, demand);
+  }
+  try {
+    execFileSync(
+      process.execPath,
+      ["tools/da/accepted-evidence.mjs", work, "accepted-demand", demand.acceptedID],
+      { stdio: "inherit" },
+    );
+  } catch (error) {
+    if (error.status !== 75) throw error;
+    demand.nextSlot = String(BigInt(checkpoint.registration.Slot) + 1n);
+    demand.checkpoint = null;
+    saveTask(path, demand);
+    return false;
+  }
+  const verified = nativeAccepted(work, demand.acceptedID, checkpoint.id);
+  verifyDemandResult(demand, {
+    acceptedID: demand.acceptedID,
+    checkpoint: checkpoint.id,
+    verified,
+  });
+  demand.completed = { checkpoint: checkpoint.id, height: demand.height };
+  saveTask(path, demand);
+  return true;
 }
 if (audit) {
   await auditRegistrations();
@@ -607,15 +574,16 @@ if (audit) {
   if (expected) assert.match(expected, /^0x[0-9a-fA-F]{64}$/);
   const deadline = Date.now() + 900000;
   for (;;) {
-    await consumeAccepted();
+    const pending = await consumeAccepted();
     await auditRegistrations();
-    if (
-      !expected ||
-      readTask(join(directory, "accepted-" + expected + ".json"))?.[
-        supply ? "executorSupplied" : "completed"
-      ]
-    )
-      break;
+    if (!expected && pending.size)
+      throw new AggregateError(
+        Array.from(pending, ([file, error]) => error ?? Error(file + " awaits a later checkpoint")),
+        "native evidence collection incomplete",
+      );
+    const failure = pending.get("accepted-" + expected + ".json");
+    if (failure) throw failure;
+    if (!expected || readTask(join(directory, "accepted-" + expected + ".json"))?.completed) break;
     if (Date.now() >= deadline) throw Error("accepted finality demand pending: " + expected);
     await delay(1500);
   }

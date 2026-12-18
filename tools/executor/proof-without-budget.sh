@@ -14,11 +14,8 @@ dir=$(mktemp -d "$work/budget-pause.XXXXXX")
 mkdir "$dir/inbox"
 ref=$(jq -er .rootRef "$work/static-history-manifest.json")
 height=$(jq -er .height "$work/static-history.accepted.json")
-# The archived proof can exist before its registry transaction is Beacon-finalized.
 accepted=$(jq -er .acceptedID "$work/static-history.accepted.json")
-evidence=$(jq -er .evidence "$work/static-history-manifest.json")
-checkpoint=0x$(od -An -N32 -v -tx1 "$work/static-stage/v1/finality/$accepted/$evidence.bin" | tr -d '[:space:]')
-go run ./cmd/metis-executor proof verify-registration --work "$work" --checkpoint-id "$checkpoint" >/dev/null
+node --input-type=module -e 'import {verifiedCheckpoint} from "./tools/da/native.mjs";verifiedCheckpoint(...process.argv.slice(1))' "$work" "$accepted"
 jq -n --slurpfile m "$work/static-history-manifest.json" --arg h "$height" --arg stage "$work/static-stage" \
   '{manifest:$m[0],height:$h,stage:$stage}' > "$dir/inbox/$ref.json"
 sender=$(jq -er .Domain.Sender "$work/executor-config.json")

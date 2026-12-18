@@ -99,7 +99,9 @@ console.log(
             settlementProfile: route.settlementProfile,
             registry: route.registry,
             settlement: route.address,
-            finality: route.finality,
+            receiver: bridge.Receiver,
+            settlementDeployment: bridge.Settlement,
+            receiverUpgrade: bridge.ReceiverUpgrade,
             ...(bridge.L2Transition && {
               transition: {
                 primary: suite.outboxInstances.m2e[0].domain,

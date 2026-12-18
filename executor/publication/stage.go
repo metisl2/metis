@@ -9,40 +9,17 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/metisl2/metis/executor/imt"
 	"github.com/metisl2/metis/protocol/bridge"
 )
 
-func abiField(name string) abi.Argument {
-	t, err := abi.NewType(name, "", nil)
-	if err != nil {
-		panic(err)
-	}
-	return abi.Argument{Type: t}
-}
-
-var (
-	bytes32ABI    = abiField("bytes32")
-	bytesABI      = abiField("bytes")
-	bytesArrayABI = abiField("bytes[]")
-	evidenceABI   = abi.Arguments{abiField("uint64"), bytes32ABI, bytes32ABI, bytes32ABI, bytesArrayABI, bytesArrayABI, bytesArrayABI}
-	finalityABI   = abi.Arguments{bytes32ABI, bytesABI, bytesABI}
-)
-
 // Authentication carries the evidence used by the contract for a specific root.
 type Authentication struct {
-	Height               uint64
-	Accepted, Checkpoint common.Hash
-	PublicValues, Proof  []byte
-	Opening              OutboxOpening
-}
-
-type OutboxOpening struct {
-	Account, Count, Root [][]byte
+	Height   uint64
+	Accepted common.Hash
+	Opening  bridge.OutboxOpening
 }
 
 func (a Authentication) objects(r bridge.RootIdentity, record []byte) (Manifest, map[string][]byte, error) {
@@ -54,12 +31,7 @@ func (a Authentication) objects(r bridge.RootIdentity, record []byte) (Manifest,
 	if err != nil {
 		return Manifest{}, nil, err
 	}
-	finality, err := finalityABI.Pack(a.Checkpoint, a.PublicValues, a.Proof)
-	if err != nil {
-		return Manifest{}, nil, err
-	}
-	evidence, err := evidenceABI.Pack(a.Height, a.Accepted, crypto.Keccak256Hash(finality), crypto.Keccak256Hash(record),
-		a.Opening.Account, a.Opening.Count, a.Opening.Root)
+	evidence, err := (bridge.RootProof{Height: a.Height, AcceptedID: a.Accepted, OutboxAccount: a.Opening.Account, Tree: bridge.TreeProof{Count: a.Opening.Count, Root: a.Opening.Root}}).EncodeABI()
 	if err != nil {
 		return Manifest{}, nil, err
 	}
@@ -69,11 +41,10 @@ func (a Authentication) objects(r bridge.RootIdentity, record []byte) (Manifest,
 	ref := m.refBytes()
 	m.RootRef = tagged("ROOT_REF", ref)
 	return m, map[string][]byte{
-		fmt.Sprintf(rootObjectPath, rootID):             root,
-		fmt.Sprintf(rootRefObjectPath, m.RootRef):       ref,
-		fmt.Sprintf(evidenceObjectPath, rootID, id):     evidence,
-		fmt.Sprintf(finalityObjectPath, a.Accepted, id): finality,
-		fmt.Sprintf(acceptedObjectPath, a.Accepted):     record,
+		fmt.Sprintf(rootObjectPath, rootID):         root,
+		fmt.Sprintf(rootRefObjectPath, m.RootRef):   ref,
+		fmt.Sprintf(evidenceObjectPath, rootID, id): evidence,
+		fmt.Sprintf(acceptedObjectPath, a.Accepted): record,
 	}, nil
 }
 
@@ -174,36 +145,4 @@ func syncStageDir(dir string) error {
 		return err
 	}
 	return errors.Join(f.Sync(), f.Close())
-}
-
-// Authentication decodes the canonical frozen evidence and finality ABI.
-func (f FrozenEvidence) Authentication() (Authentication, error) {
-	e, err := unpackExact(evidenceABI, f.Evidence)
-	if err != nil {
-		return Authentication{}, fmt.Errorf("frozen RootEvidence: %w", err)
-	}
-	finality, err := unpackExact(finalityABI, f.Finality)
-	if err != nil {
-		return Authentication{}, fmt.Errorf("frozen finality: %w", err)
-	}
-	if common.Hash(e[1].([32]byte)) != f.Accepted || e[0].(uint64) != f.Snapshot.Head.H {
-		return Authentication{}, errors.New("frozen evidence differs from Accepted snapshot")
-	}
-	return Authentication{
-		Height: e[0].(uint64), Accepted: f.Accepted, Checkpoint: finality[0].([32]byte),
-		PublicValues: finality[1].([]byte), Proof: finality[2].([]byte),
-		Opening: OutboxOpening{e[4].([][]byte), e[5].([][]byte), e[6].([][]byte)},
-	}, nil
-}
-
-func unpackExact(args abi.Arguments, raw []byte) ([]any, error) {
-	values, err := args.Unpack(raw)
-	if err != nil {
-		return nil, err
-	}
-	encoded, err := args.Pack(values...)
-	if err == nil && !bytes.Equal(encoded, raw) {
-		err = errors.New("noncanonical frozen ABI")
-	}
-	return values, err
 }

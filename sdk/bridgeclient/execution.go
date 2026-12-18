@@ -1,0 +1,135 @@
+package bridgeclient
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/ethereum/go-ethereum/rpc"
+
+	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/protocol/bridge"
+)
+
+// ExecutionView pins all candidates in a discovery attempt to one CL/EL view.
+type ExecutionView struct {
+	image      *genesis.Image
+	cut        l1sync.CanonicalSettlement
+	el         *ethclient.Client
+	dispatcher common.Address
+}
+
+type Transaction struct {
+	To        common.Address
+	Data      hexutil.Bytes
+	BlockHash common.Hash
+}
+
+func (v *ExecutionView) Close() { v.el.Close() }
+
+func (v *ExecutionView) call(ctx context.Context, to common.Address, data []byte) ([]byte, error) {
+	var result hexutil.Bytes
+	at := rpc.BlockNumberOrHashWithHash(v.cut.ExecutionHead.Hash(), true)
+	err := v.el.Client().CallContext(ctx, &result, "eth_call", map[string]any{"to": to, "data": hexutil.Bytes(data)}, at)
+	return result, err
+}
+
+// OpenExecutionView checks the approved deployment before consulting cache values.
+// Close the view after building a plan. Reopen it for a new signing attempt.
+func OpenExecutionView(ctx context.Context, image *genesis.Image, route string) (*ExecutionView, error) {
+	_, ok := image.RegistryRoute()
+	if !ok {
+		return nil, errors.New("no approved bridge")
+	}
+	cut, err := l1sync.ReadCanonicalSettlement(ctx, route, image)
+	if err != nil {
+		return nil, err
+	}
+	el, err := ethclient.DialContext(ctx, cut.Execution)
+	if err != nil {
+		return nil, err
+	}
+	receiver := image.ReceiverAt(cut.ExecutionHead.Number.Uint64())
+	v := &ExecutionView{image, cut, el, receiver.Proxy.Account}
+	if err := cut.VerifyDispatcher(ctx, el, image, cut.ExecutionHead.Number.Uint64(), cut.ExecutionHead.Hash()); err != nil {
+		el.Close()
+		return nil, err
+	}
+	return v, nil
+}
+
+// Prepare checks a BuildRange or DiscoverRange result against the target and
+// returns the direct call. A cache hit requires no evidence server.
+func (v *ExecutionView) Prepare(ctx context.Context, client *http.Client, origin *url.URL, p Proof) (Transaction, error) {
+	proof, err := v.opening(ctx, client, origin, p)
+	if err != nil {
+		return Transaction{}, err
+	}
+	data, err := proof.ExecutionCalldata(p.Identity, p.Envelopes, p.Aux)
+	if err != nil {
+		return Transaction{}, err
+	}
+	return v.transaction(ctx, data)
+}
+
+func (v *ExecutionView) transaction(ctx context.Context, data []byte) (Transaction, error) {
+	if err := v.cut.Canonical(ctx, v.el); err != nil {
+		return Transaction{}, err
+	}
+	return Transaction{To: v.dispatcher, Data: data, BlockHash: v.cut.ExecutionHead.Hash()}, nil
+}
+
+func (v *ExecutionView) opening(ctx context.Context, client *http.Client, origin *url.URL, p Proof) (bridge.RootProof, error) {
+	var proof bridge.RootProof
+	root, err := p.Identity.ID()
+	if err != nil {
+		return proof, err
+	}
+	cache, err := v.call(ctx, v.dispatcher, append(crypto.Keccak256([]byte("authenticatedRoots(bytes32)"))[:4], root[:]...))
+	if err != nil {
+		return proof, err
+	}
+	if len(cache) != 64 || !bytes.Equal(cache[:31], make([]byte, 31)) || cache[31] > 1 {
+		return proof, errors.New("invalid Dispatcher cache")
+	}
+	if cache[31] == 0 {
+		raw, err := readObject(ctx, client, origin, fmt.Sprintf("v1/root-evidence/%s/%s.bin", root, p.Evidence), 1<<20)
+		if err != nil {
+			return proof, err
+		}
+		if crypto.Keccak256Hash(crypto.Keccak256([]byte("METIS_ROOT_EVIDENCE_V1")), crypto.Keccak256(raw)) != p.Evidence {
+			return proof, errors.New("RootEvidence identity mismatch")
+		}
+		proof, err = bridge.DecodeRootProof(raw)
+		if err != nil {
+			return proof, err
+		}
+		post, id, err := v.cut.Record(ctx, v.el, proof.Height)
+		if err != nil {
+			return proof, err
+		}
+		if id != proof.AcceptedID {
+			return proof, errors.New("accepted endpoint replaced")
+		}
+		record, err := readObject(ctx, client, origin, "v1/accepted/"+id.Hex()+"/record.bin", 384)
+		if err != nil {
+			return proof, err
+		}
+		if !bytes.Equal(record, post.RecordABI(v.cut.SettlementProfile)) {
+			return proof, errors.New("accepted record differs from Settlement")
+		}
+		opening := bridge.OutboxOpening{Account: proof.OutboxAccount, Count: proof.Tree.Count, Root: proof.Tree.Root}
+		if err = v.image.VerifyAcceptedRoot(post, p.Identity, opening); err != nil {
+			return proof, err
+		}
+	}
+	return proof, nil
+}

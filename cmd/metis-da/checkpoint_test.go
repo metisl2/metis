@@ -9,6 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/l1sync"
+
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/internal/jsonfile"
@@ -53,18 +56,25 @@ func TestReplayCheckpointAcceptedOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	proofs := filepath.Join(dir, "accepted-finality")
-	results, err := filepath.Glob(filepath.Join(proofs, "*.result.json"))
+	results, err := filepath.Glob(filepath.Join(proofs, "*.evidence.json"))
 	if err != nil || len(results) == 0 {
 		t.Fatal("no accepted evidence", err)
 	}
 	for _, file := range results {
-		want, err := jsonfile.Read[struct {
+		names := strings.Split(filepath.Base(file), ".")
+		want := struct {
 			AcceptedID, Checkpoint common.Hash
 			Verified               checkpointAcceptedOutput
-		}](file)
+		}{AcceptedID: common.HexToHash(names[0]), Checkpoint: common.HexToHash(names[1])}
+		image, err := genesis.BuildApproved(filepath.Join(dir, "source"), "../../contracts/out")
 		if err != nil {
 			t.Fatal(err)
 		}
+		record, err := l1sync.NativeAccepted(filepath.Join(dir, "route.json"), proofs, image, want.AcceptedID, want.Checkpoint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want.Verified = checkpointAcceptedOutput{record.Head, record.Outbox}
 		var out bytes.Buffer
 		cmd := daCommand()
 		cmd.SetOut(&out)

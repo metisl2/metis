@@ -1,8 +1,13 @@
 package executorrun
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -12,11 +17,14 @@ import (
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/executor/indexer"
+	"github.com/metisl2/metis/executor/publication"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	metisnode "github.com/metisl2/metis/node"
 	metisrpc "github.com/metisl2/metis/rpc"
@@ -66,12 +74,21 @@ func TestAcceptedAbovePrimary(t *testing.T) {
 	if _, err = verifyDemandPostAnchor(work, image, bad); err == nil {
 		t.Fatal("accepted wrong notification height")
 	}
-	start := func(dir string) (*gethrpc.Client, string) {
+	var lagHead uint64
+	if target.H > 20 {
+		lagHead = target.H - 20
+	}
+	start := func(dir string, through uint64) (*gethrpc.Client, string) {
 		n, err := metisnode.OpenNode(dir, image)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = n.Close() })
+		if through > 0 {
+			if err = n.ReplayDirectory(t.Context(), filepath.Join(work, "history"), through, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
 		pool, err := txpool.New(n.InstalledView, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -92,23 +109,26 @@ func TestAcceptedAbovePrimary(t *testing.T) {
 	if err = image.Install(base); err != nil {
 		t.Fatal(err)
 	}
-	primary, primaryURL := start(base)
-	archive, archiveURL := start(filepath.Join(work, "producer"))
+	primary, primaryURL := start(base, lagHead)
+	archive, archiveURL := start(filepath.Join(work, "producer"), 0)
 	x, err := indexer.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = x.Close() }()
 	initial, err := x.Sync(t.Context(), image, primary, archive)
-	if err != nil || initial.Head.H != 0 {
+	if err != nil || initial.Head.H != lagHead {
 		t.Fatal(initial.Head.H, err)
+	}
+	if ready, err := installedForLive(x, target); err != nil || ready {
+		t.Fatal("live Accepted crossed uninstalled history", ready, err)
 	}
 	wrong := target
 	wrong.BlockID[0] ^= 1
-	if _, err = x.SyncAccepted(t.Context(), image, archive, wrong); err == nil {
-		t.Fatal("accepted wrong ancestry")
+	if _, err = x.SyncAccepted(t.Context(), image, archive, wrong); err == nil || errors.Is(err, l1source.ErrFinalityConflict) {
+		t.Fatal("unauthenticated ancestry must fail without freezing publication", err)
 	}
-	if _, err = x.At(1); !errors.Is(err, pebble.ErrNotFound) {
+	if _, err = x.At(lagHead + 1); !errors.Is(err, pebble.ErrNotFound) {
 		t.Fatal("unverified archive mutated cursor", err)
 	}
 	wrong = target
@@ -120,6 +140,15 @@ func TestAcceptedAbovePrimary(t *testing.T) {
 	if err != nil || got.MatchAccepted(target) != nil {
 		t.Fatal(got, err)
 	}
+	if ready, err := installedForLive(x, target); err != nil || !ready {
+		t.Fatal("verified Archive prefix did not make the endpoint eligible", err)
+	}
+	if ready, e := installedForLive(x, wrong); ready || e == nil || errors.Is(e, l1source.ErrFinalityConflict) {
+		t.Errorf("live mismatch must wait without halting native publication: %t %v", ready, e)
+	}
+	if _, e := demandSnapshot(t.Context(), proofConfig{}, image, x, wrong); !errors.Is(e, l1source.ErrFinalityConflict) {
+		t.Errorf("native mismatch did not stop publication: %v", e)
+	}
 	if _, err = x.Envelope(target.Outbox.Identity, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +159,7 @@ func TestAcceptedAbovePrimary(t *testing.T) {
 	if os.Getenv("METIS_INDEX_LIVE_DEMAND") == "1" {
 		exerciseLiveDemand(t, work, image, d, primary, primaryURL, archiveURL)
 	}
-	t.Logf("primary H0, verified Accepted %s H%d/E%d, root %s, count %d", d.AcceptedID, target.H, target.E, target.Outbox.Root, target.Outbox.Count)
+	t.Logf("primary H%d, verified Accepted %s H%d/E%d, root %s, count %d", lagHead, d.AcceptedID, target.H, target.E, target.Outbox.Root, target.Outbox.Count)
 }
 
 func exerciseLiveDemand(t *testing.T, work string, image *genesis.Image, d readyEvidence, primary *gethrpc.Client, primaryURL, archiveURL string) {
@@ -160,31 +189,190 @@ func exerciseLiveDemand(t *testing.T, work string, image *genesis.Image, d ready
 		t.Fatal(err)
 	}
 	defer func() { _ = ledger.Close() }()
-	demands := filepath.Join(dir, "executor-demands")
-	if err := os.Mkdir(demands, 0700); err != nil {
-		t.Fatal(err)
-	}
-	notification := filepath.Join(demands, d.AcceptedID.Hex()+"."+d.Checkpoint.Hex()+".json")
-	raw, err := json.Marshal(d)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = os.WriteFile(notification, raw, 0600); err != nil {
-		t.Fatal(err)
-	}
 	if err = stageDemands(t.Context(), c, image, idx, ledger); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(notification); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("notification stayed pending after the durable Inbox handoff", err)
+	if _, err := os.Stat(filepath.Join(dir, "accepted-finality", d.AcceptedID.Hex()+"."+d.Checkpoint.Hex()+".evidence.json")); err != nil {
+		t.Fatal(err)
 	}
 	tasks, err := os.ReadDir(c.Inbox)
 	if err != nil {
 		t.Fatal(err)
 	}
 	at, err := idx.At(d.Height)
-	if err != nil || uint64(len(tasks)) != at.Root.Epoch+1 {
+	if err != nil || uint64(len(tasks)) < at.Root.Epoch+1 {
 		t.Fatal("staging did not deliver all authenticated epochs", tasks, at, err)
 	}
+	if os.Getenv("M7_ORIGIN") != "" {
+		verifyFirstProofReplicas(t, abs, image, idx, c, d)
+	}
 	t.Logf("registered checkpoint %s, staged %d epoch(s) via lagging primary and Archive", d.Checkpoint, len(tasks))
+}
+
+// The closed instance was authenticated at asset-return. The later refund
+// endpoint can authenticate that exact root with a different account opening.
+func verifyFirstProofReplicas(t *testing.T, work string, image *genesis.Image, idx *indexer.Index, c proofConfig, d readyEvidence) {
+	t.Helper()
+	ctx := t.Context()
+	bucket := os.Getenv("M7_BUCKET")
+	r := replicas{Region: "us-east-1", Endpoints: [2]string{os.Getenv("M7_ORIGIN"), os.Getenv("M7_MIRROR")}, Buckets: [2]string{bucket, bucket}}
+	scratch := t.TempDir()
+	stores, db, err := r.open(ctx, filepath.Join(scratch, "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	c.EvidenceWork = scratch
+	if err = os.Symlink(filepath.Join(work, "route.json"), filepath.Join(scratch, "route.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err = liveCycle(ctx, c, image, idx, db, stores); err != nil {
+		t.Fatal(err)
+	}
+	paths, err := filepath.Glob(filepath.Join(scratch, "executor-live", d.AcceptedID.Hex(), "*.json"))
+	if err != nil || len(paths) != 2 {
+		t.Fatal("expected live tasks for both instances", paths, err)
+	}
+	for _, path := range paths {
+		task, err := jsonfile.Read[publication.Task](path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		verifyLivePromotion(t, work, image, idx, db, stores, r, scratch, task)
+	}
+}
+
+func verifyLivePromotion(t *testing.T, work string, image *genesis.Image, idx *indexer.Index, db *pebble.DB, stores [2]publication.Store, r replicas, scratch string, task publication.Task) {
+	t.Helper()
+	ctx := t.Context()
+	m := task.Manifest
+	firstDir := filepath.Join(work, "static-stage", "v1", "root-evidence", m.RootIdentity.Hex())
+	names, err := os.ReadDir(firstDir)
+	if err != nil || len(names) != 1 || names[0].Name() == m.Evidence.Hex()+".bin" {
+		t.Fatal("need a distinct first opening", names, err)
+	}
+	first, err := os.ReadFile(filepath.Join(firstDir, names[0].Name()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := crypto.Keccak256Hash(first)
+	get := func(i int, path string, want int) []byte {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.Endpoints[i]+"/"+r.Buckets[i]+"/v1/"+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode != want {
+			t.Fatal(path, resp.Status, err)
+		}
+		return body
+	}
+	epoch := fmt.Sprintf("trees/%s/epochs/%d/", m.Tree, m.Epoch)
+	publish := func(dir string) error {
+		return publication.Publish(ctx, idx, task.Height, task.Stage, m, db, stores, false, frozenRoute(dir, image))
+	}
+	if err = publish(scratch); err == nil || !strings.Contains(err.Error(), "missing authenticated Accepted evidence") {
+		t.Fatal("missing history allowed publication", err)
+	}
+	for i := range stores {
+		get(i, epoch+"latest.json", http.StatusNotFound)
+		var live publication.Manifest
+		if err = json.Unmarshal(get(i, epoch+"live.json", 200), &live); err != nil || live != m {
+			t.Fatal(live, err)
+		}
+	}
+	// Historical publication needs the approved deployment and native files,
+	// even after both online endpoints have been decommissioned.
+	offline := t.TempDir()
+	route, err := jsonfile.Read[map[string]json.RawMessage](filepath.Join(work, "route.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(route, "beacon")
+	delete(route, "execution")
+	raw, err := json.Marshal(route)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(offline, "route.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Symlink(filepath.Join(work, "accepted-finality"), filepath.Join(offline, "accepted-finality")); err != nil {
+		t.Fatal(err)
+	}
+	if err = publish(offline); err != nil {
+		t.Fatal(err)
+	}
+	for i := range stores {
+		var latest publication.Manifest
+		if err = json.Unmarshal(get(i, epoch+"latest.json", 200), &latest); err != nil || latest != m {
+			t.Fatal(latest, err)
+		}
+		if !bytes.Equal(get(i, "first-proofs/"+digest.Hex()+".bin", 200), first) {
+			t.Fatal("lost first proof bytes")
+		}
+	}
+	t.Logf("both replicas retain first digest %s after archiving %s for root %s", digest, m.RootRef, m.RootIdentity)
+}
+
+func TestNativePublicationRestart(t *testing.T) {
+	dir := t.TempDir()
+	open := func() *pebble.DB {
+		db, err := pebble.Open(dir, &pebble.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+	db := open()
+	defer func() { _ = db.Close() }()
+	now := time.Unix(100, 0)
+	a := publication.Task{Height: 10, Stage: "objects", FinalEpoch: true, Manifest: publication.Manifest{Count: 1, RootIdentity: common.Hash{1}, RootRef: common.Hash{2}}}
+	b := a
+	b.Height, b.Manifest.RootRef = 11, common.Hash{3}
+	if err := publication.Observe(db, a, now, 0); err != nil {
+		t.Fatal(err)
+	}
+	intent := liveIntent{Task: b, Accepted: common.Hash{4}}
+	if err := intent.save(db); err != nil {
+		t.Fatal(err)
+	}
+	drain := func(want publication.Task) {
+		t.Helper()
+		if err := promoteLive(db); err != nil {
+			t.Fatal(err)
+		}
+		var published []publication.Task
+		if err := publication.Drain(t.Context(), db, now, func(_ context.Context, task publication.Task) error {
+			published = append(published, task)
+			return nil
+		}); err != nil || len(published) != 1 || published[0] != want {
+			t.Fatal("unexpected archive tasks", published, err)
+		}
+	}
+	drain(a)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = open()
+	if err := db.Set(nativeHeightKey(b.Height), intent.Accepted[:], pebble.Sync); err != nil {
+		t.Fatal(err)
+	}
+	drain(b)
+	if err := stopPublication(db, "verified-pair", l1source.ErrFinalityConflict); !errors.Is(err, l1source.ErrFinalityConflict) {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = open()
+	err := archiveCycle(t.Context(), proofConfig{}, nil, db, nil, [2]publication.Store{})
+	if !errors.Is(err, l1source.ErrFinalityConflict) || !strings.Contains(err.Error(), "verified-pair") {
+		t.Fatal("lost conflict evidence across restart", err)
+	}
 }

@@ -14,6 +14,7 @@ import {
   http,
   decodeFunctionData,
   parseEther,
+  keccak256,
 } from "viem";
 import { generatePrivateKey, privateKeyToAccount, mnemonicToAccount } from "viem/accounts";
 import { bridgeTreeID, staticExecution } from "@metisl2/sdk/static-execution";
@@ -47,7 +48,9 @@ const config = {
   chainId: m.L1ChainID,
   genesisHash: route.genesisHash,
   dispatcher: suite.l1Dispatcher,
-  finality: route.finality,
+  receiver: m.Receiver,
+  settlementDeployment: m.Settlement,
+  receiverUpgrade: m.ReceiverUpgrade,
   registry: route.registry,
   settlement: route.address,
   network: route.network,
@@ -117,6 +120,10 @@ async function compareGo(base, outbox, ref, tx, nonce = 0, width = 1) {
           "open",
           "--origin",
           base,
+          "--route",
+          file("route.json"),
+          "--network",
+          file("source"),
           "--source-domain",
           file(path),
           "--ref",
@@ -138,6 +145,8 @@ async function compareGo(base, outbox, ref, tx, nonce = 0, width = 1) {
   } = decodeFunctionData({ abi, data: tx.data });
   assert.equal(identity.sourceDomain, outbox.domain);
   const canonicals = width === 1 ? [raw] : raw;
+  assert.equal(go.Transaction.To.toLowerCase(), tx.to.toLowerCase());
+  assert.equal(go.Transaction.Data, tx.data);
   assert.deepEqual(go.Envelopes, canonicals);
   assert.deepEqual(go.Aux, aux);
   assert.deepEqual(go.MessageIDs, canonicals.map(bridgeMessageID));
@@ -187,7 +196,7 @@ if (range === "static-history") {
   const messageID = await compareGo(mirror, instance, fallback.rootRef, tx);
   for (const [object, reason] of [
     [`v1/rootrefs/${latest.rootRef}.bin`, /RootRef identity mismatch/],
-    [`v1/accepted/${acceptedID}/record.bin`, /AcceptedRecord digest mismatch/],
+    [`v1/accepted/${acceptedID}/record.bin`, /AcceptedRecord identity mismatch/],
   ]) {
     await withObjectFault(
       mirror,
@@ -303,23 +312,33 @@ assert.equal(first.rootRef, alt.rootRef);
 const funding = await fundWallet();
 assert.deepEqual(
   first.transactions.map((t) => t.to.toLowerCase()),
-  [route.finality, suite.l1Dispatcher].map((x) => x.toLowerCase()),
+  [suite.l1Dispatcher].map((x) => x.toLowerCase()),
 );
-const [auth, deliver] = first.transactions;
+const [deliver] = first.transactions;
 const messageID = await compareGo(mirror, instance, first.rootRef, deliver);
-const authentication = await send(auth);
-const result = load("accepted-finality/" + acceptedID + "." + checkpoint + ".result.json");
-save("accepted-finality/" + acceptedID + ".authentication.json", {
-  acceptedID,
-  checkpoint,
-  publicValues: result.publicValues,
-  proof: result.proof,
-  transactionHash: authentication.transactionHash,
-  blockHash: authentication.blockHash,
+const execution = await send(deliver);
+const { abi } = JSON.parse(
+  readFileSync("contracts/out/L1BridgeDispatcher.sol/L1BridgeDispatcher.json"),
+);
+const events = await l1.getContractEvents({
+  address: suite.l1Dispatcher,
+  abi,
+  eventName: "FirstRootProof",
+  blockHash: execution.blockHash,
+  strict: true,
 });
-const afterFinality = await plan(mirror);
-assert.deepEqual(afterFinality.transactions, [deliver]);
-const execution = await send(afterFinality.transactions[0]);
+assert.equal(events.length, 1);
+const { identity, digest, proof } = events[0].args;
+assert.equal(identity, alt.rootIdentity);
+assert.equal(keccak256(proof), digest);
+const stored = await l1.readContract({
+  address: suite.l1Dispatcher,
+  abi,
+  functionName: "authenticatedRoots",
+  args: [identity],
+});
+assert.deepEqual(stored, [true, digest]);
+assert.equal(proof, "0x" + readFileSync(file("static-stage/" + missing(alt))).toString("hex"));
 const cached = await plan(origin);
 assert.equal(cached.rootRef, preferred.rootRef);
 assert.equal(cached.transactions.length, 1);
@@ -334,7 +353,7 @@ save("static-wallet-result.json", {
   tree,
   acceptedID,
   checkpoint,
-  authentication: authentication.transactionHash,
+  firstEvidenceRef: digest,
   execution: execution.transactionHash,
   cached: replay.transactionHash,
 });

@@ -15,11 +15,11 @@ Development entry: [protocol/bridge](../../../protocol/bridge) / [contracts/cont
 | Stage | E→M (Ethereum → Metis) | M→E (Metis → Ethereum) |
 | --- | --- | --- |
 | Source sending | L1 Hub Atomic Lock Capital / Lock ETH Fees / Additional IMT | L2 Outbox Regular Transactions: Lock/Burn; Fixed METIS Fees: OperationsVault; Additional IMT |
-| Root Authentication | L1 Finality/Header→CL L1Anchor→Next NORMAL L1Origin→Solidity Full History MPT/IMT | NORMAL EndBlock checkpoint→Sequential DA/ZK/Accepted→Ethereum Finality; Historical Independent Verification |
+| Root Authentication | L1 Finality/Header→CL L1Anchor→Next NORMAL L1Origin→Solidity Full History MPT/IMT | NORMAL EndBlock checkpoint → DA and full Range Proof → exact Accepted record or protected root cache → IMT membership |
 | Executor | Any L2 submitter | Ethereum Public Third-Party/Users |
-| Execution Method | Metis standard transactions, Solidity verification and operations, standard Gas/Receipt/DA | Ethereum standard transaction, Solidity verification: specific Accepted-finalized and member Proof |
+| Execution Method | Metis standard transactions, Solidity verification and operations, standard Gas/Receipt/DA | Ethereum standard transaction, Solidity verification: specific Accepted and member Proof |
 | Costs | The first legal final state full amount of ETH Wei is recorded in the Executor unified ledger; subsequently, Owner Claim → L2ETH | Real-time transmission will incur actual charges; OperationsVault Owner manages and operates the Vault; Public target executors pay for L1 Gas. |
-| Refund | Target FAILED_FINAL/RefundEntitlement After being processed by Metis Accepted-finalized, L1 source bridge payment | Target L1 FAILED_FINAL/RefundEntitlement After obtaining the verified L1 status certificate by Metis source bridge payment |
+| Refund | Ethereum pays against an Accepted state proving Metis failure and entitlement | Metis pays against an Applied L1Origin proving Ethereum failure and entitlement |
 
 ```mermaid
 sequenceDiagram
@@ -142,7 +142,7 @@ The StateRoot of L1Origin only provides a general basis for authenticating histo
 
 ### 6.4 Source authentication, normal transaction execution, and final settlement
 
-E→M’s Earn/Claim/Mint mechanisms do not wait for the L2 execution block to be Accepted-finalized; the legal soft state can be used for subsequent L2 normal transactions. For L1’s actual ETH/ERC20/METIS unlocking, E→M principal refunds, and M→E public target execution, the specific target or source Metis state must be Accepted-finalized. The bridge Receipt/Event/source root cannot replace the permanent final state in protected Storage, RefundEntitlement, and the actual payment state. Complete recoverable information includes Envelope, RootIdentity/Proof, real standard transactions/Receipt/Gas, Caller/target results, assets and rewards; the M→E EndBlock only verifies the current root/count, while sealed history serves as additional proof. The source sending of M→E is locked or destroyed only after success, with actual fees and additional items added, and a failure at the outer layer triggers a rollback.
+E→M Earn, Claim and Mint are available in the resulting L2 state. Ethereum release of ETH, ERC20 or METIS, E→M principal refunds and M→E public execution use the exact Accepted record on the current branch. Ethereum rollback can remove the record, cache, payment and outcome together or remove delivery while retaining acceptance. Receipts alone prove no terminal business effect. An outer revert undoes all nested effects. Preserve Envelope, RootIdentity, proof preimages, transactions, gas, Caller results, liabilities and fees.
 
 ### 6.5 E→M General transaction execution and unique consumption
 
@@ -206,7 +206,7 @@ Before processing each message, check for suspension, decommissioning, and mutua
 | Two-stage permanent decommissioning has taken effect; no actual delivery has occurred yet | `FAILED_FINAL`, Unique Refund Benefits, Consumption, Full Fees; Comply with the security requirements inherent in this entry point |
 | Illegal source, unauthorized access, insufficient external resources, Caller/Adapter error | Roll back the affected protocol batch; cannot disguise it as a legitimate target, failure |
 
-First complete the relevant proofs before providing services; the required Gas, returned bytes, and batch ledger work for target execution and result registration must be bounded and actually preserved. Batch shared standard transaction access sets or transient storage, etc., do not create system transactions for each message. The Earn entry point of `L2FeeLedger` only accepts certified Dispatcher real state accumulation and is based on the final submission of the same transaction; ordinary Owner/Executor cannot write profits independently. The above pseudocode is not fixed to Solidity ABI/exceptional implementations; specific lock storage, Gas envelope, and rollback evidence are frozen by T17/T19/T19G. M→E corresponds to the same public execution path for reuse of the same consumption/context protection and failure categories, but follows §6.10.3 for the first authentication of specific Accepted-finalized or reuse of its legal root cache, with no L2 fee accrual (§6.11.3).
+First complete the relevant proofs before providing services; the required Gas, returned bytes, and batch ledger work for target execution and result registration must be bounded and actually preserved. Batch shared standard transaction access sets or transient storage, etc., do not create system transactions for each message. The Earn entry point of `L2FeeLedger` only accepts certified Dispatcher real state accumulation and is based on the final submission of the same transaction; ordinary Owner/Executor cannot write profits independently. The above pseudocode is not fixed to Solidity ABI/exceptional implementations; specific lock storage, Gas envelope, and rollback evidence are frozen by T17/T19/T19G. M→E corresponds to the same public execution path for reuse of the same consumption/context protection and failure categories, but follows §6.10.3 for the first authentication of specific Accepted or reuse of its legal root cache, with no L2 fee accrual (§6.11.3).
 
 `NormalDeliveryAllowed` Check the current general delivery conditions according to §5.5.3; review the facts of irreversible shutdown, original responsibilities, and termination entry points, as well as the inherent safety conditions, and do not use the suspension of general delivery as a basis for rejection. Historical refunds are determined independently according to §6.7.
 
@@ -270,7 +270,7 @@ The only business predicate that allows the formation of an asset is the **two-s
 ```mermaid
 flowchart TD
     A["Source-side inspected Owner endpoint: Stop new transmissions in this mapping direction"] --> B["Realization Finalization: closeSourceNonce Exclusive Boundary"]
-    B --> C["Target verification source disabled + Finality: permanently disable undelivered directions"]
+    B --> C["Prove the source boundary against Accepted or Applied L1Origin"]
     C --> D["Verify historical messages item by item: nonce < closeSourceNonce"]
     D --> E{"Undelivered/unpaid, and safety conditions are met?"}
     E -->|Yes| F["FAILED_FINAL + consumed + RefundEntitlement"]
@@ -295,7 +295,7 @@ The source principal liability is determined in accordance with §17.2 of the Sm
 
 | Direction | Refund Verification and Payment |
 | --- | --- |
-| E→M | For the specific Metis Accepted-finalized EVMStateRoot, the target bridge historical Account/Storage Proof→irreversible FAILED_FINAL + RefundEntitlement; the L1 source bridge verifies the true original Lock/recipient/unpaid items, which must be returned to Escrow. |
+| E→M | For the specific Metis Accepted EVMStateRoot, the target bridge historical Account/Storage Proof→irreversible FAILED_FINAL + RefundEntitlement; the L1 source bridge verifies the true original Lock/recipient/unpaid items, which must be returned to Escrow. |
 | M→E | L1Origin applies Ethereum finalized StateRoot → L1 target bridge Account/Storage Proof (including historical implementation/layout) → irreversible FAILED_FINAL + RefundEntitlement; L2 source bridge verifies the original Lock/Burn before unlocking/returning/restoring the assets. |
 
 A target failure must be a permanent state for a successful submission; a rollback CALL is not a refund proof. Actual refund balance, rights deduction, permanent paid atomic; rights are retained in case of failure. Historical irreversible proof can be reused, but the current unpaid amount in the source must be checked. The source message/cursor cannot be rebuilt.
@@ -338,7 +338,7 @@ claimETH(recipient, amountWei):
     // atomic debit + exact Mint; any failure reverts
 ```
 
-Once earned, it can be claimed immediately. For subsequent ordinary Owner transactions, the claimable range is flexible (default: full amount). The payment address is specified by the legal Owner. It is not until the "Accepted-finalized" phase to be considered complete. Changing keys or revoking rights does not affect the remaining balance to be claimed; after the Owner accepts the transfer, they take over all remaining balances. L2FeeLedger is physically and economically isolated from the operations vault. `L2ETH` is exclusive, and `mintL1BridgeFee` only allows actual protected `L2FeeLedger` debt deduction calls. The Dispatcher can only update FeeLedger through the real final state Earn, and cannot bypass debt deduction to directly charge service fees. The permissions for exclusive Mint and ordinary Bridge Mint cannot be exchanged. Neither Executor, DA, nor Prover have the right to freely Mint. The cumulative Claim ≤ the initial final state Earn. The cumulative fees for Mint and actual Claims match exactly, and double claiming is not allowed. L1 ETH actual asset reserves are distributed according to unearned/earned, unMinted/minted/ordinary principal and in-transit repayments. L2 soft-state Claims do not grant the right to receive actual L1 ETH in advance.
+Once earned, it can be claimed immediately. For subsequent ordinary Owner transactions, the claimable range is flexible (default: full amount). The payment address is specified by the legal Owner. It is not until the "Accepted" phase to be considered complete. Changing keys or revoking rights does not affect the remaining balance to be claimed; after the Owner accepts the transfer, they take over all remaining balances. L2FeeLedger is physically and economically isolated from the operations vault. `L2ETH` is exclusive, and `mintL1BridgeFee` only allows actual protected `L2FeeLedger` debt deduction calls. The Dispatcher can only update FeeLedger through the real final state Earn, and cannot bypass debt deduction to directly charge service fees. The permissions for exclusive Mint and ordinary Bridge Mint cannot be exchanged. Neither Executor, DA, nor Prover have the right to freely Mint. The cumulative Claim ≤ the initial final state Earn. The cumulative fees for Mint and actual Claims match exactly, and double claiming is not allowed. L1 ETH actual asset reserves are distributed according to unearned/earned, unMinted/minted/ordinary principal and in-transit repayments. L2 soft-state Claims do not grant the right to receive actual L1 ETH in advance.
 
 #### 6.8.2 M→E METIS Service Fees and Operating Funds
 
@@ -373,9 +373,8 @@ RootIdentity = (SourceDomain, OutboxInstance, CommitmentVersion,
 RootIdentityID = Keccak256(abi.encode(DOMAIN_ROOT_IDENTITY, RootIdentity))
 AuthenticationEvidence_E2M = (AnchorRef, OutboxAddress, historical code/implementation,
                               AccountProof, StorageProof, applicable historical profile)
-AuthenticationEvidence_M2E = (AcceptedRef, FinalityEvidenceRef,
-                              authenticated checkpoint or historical Account/Storage Proof,
-                              applicable historical profile)
+AuthenticationEvidence_M2E = (acceptedHeight, acceptedID,
+                              outboxAccountProof, countProof, rootProof)
 EpochStartNonce = Epoch * EpochCapacity
 RootGlobalCount = EpochStartNonce + EpochCount
 ```
@@ -406,12 +405,12 @@ Fresh Genesis fixes an initial instance and an optional successor for each direc
 
 | Root | E→M Solidity | M→E Solidity |
 | --- | --- | --- |
-| Current Epoch | L1Origin has applied StateRoot → Historical Outbox AccountProof/Code/Implementation/StorageRoot → Current root/count StorageProof | Specified the accepted-finalized authentication Outbox checkpoint current root/count |
+| Current Epoch | L1Origin has applied StateRoot → Historical Outbox AccountProof/Code/Implementation/StorageRoot → Current root/count StorageProof | Specified the Accepted authentication Outbox checkpoint current root/count |
 | Save as Epoch | Currently available: L1Origin StateRoot → Complete historical Account/Storage MPT → sealedEpochRoots and standard sealing count | AcceptedEVMStateRoot → Outbox history Account/Code/Implementation/StorageProof → sealedEpochRoots and specification sealing count |
-| Shut down the instance finally, Epoch | The final root/count of the old instance and historical identity are available under the current L1 authentication status. | Specific Accepted-finalized EVM Root/authentication checkpoint: final root/count of old instances and historical identity |
-| Verified RootIdentity | In protected EVM Storage, the previously strictly certified complete immutable root identity is preserved. | Same unchangeable root identity that has been specifically accepted-finalized certified. |
+| Shut down the instance finally, Epoch | The final root/count of the old instance and historical identity are available under the current L1 authentication status. | Specific Accepted EVM Root/authentication checkpoint: final root/count of old instances and historical identity |
+| Verified RootIdentity | Match the exact protected cache identity and historical domain. | Same. On a reorg read the cache on the replacement branch. |
 
-The initial authentication must fully verify the binding between the evidence and RootIdentity; the agent CodeHash cannot replace the historical implementation address/CodeHash with the actual Storage Layout authentication. Agents that cannot authenticate the historical implementation and layout cannot be considered as active authoritative sources. Rejection of incorrect domains/instants/code/versions/K/Count/Epoch/Anchor/StorageRoot, cross-anchor concatenation, administrator setRoot, caller self-reporting, and cases where the block has not applied a candidate Anchor. A valid RootIdentity can be cached permanently and reused across different valid Anchors; the cache only authenticates immutable roots and counts, without indicating current pauses, reserves, Executors, consumption, current decommissioning status, or unassigned state. For M→E initial authentication, it must prove a specific Accepted-finalized status; the cache retains its traceable authentication identity. When a valid complete RootIdentity is encountered later, there is no need for re-submission or verification of the same historical Finality/MPT evidence. The preimage of the initial authentication must be recoverable over a long period; the cache includes actual transactions in the chain, and changes in Metis state are included in the complete ZK, without consumption or revenue generation.
+The initial authentication must fully verify the binding between the evidence and RootIdentity; the agent CodeHash cannot replace the historical implementation address/CodeHash with the actual Storage Layout authentication. Agents that cannot authenticate the historical implementation and layout cannot be considered as active authoritative sources. Rejection of incorrect domains/instants/code/versions/K/Count/Epoch/Anchor/StorageRoot, cross-anchor concatenation, administrator setRoot, caller self-reporting, and cases where the block has not applied a candidate Anchor. A valid RootIdentity can be cached permanently and reused across different valid Anchors; the cache only authenticates immutable roots and counts, without indicating current pauses, reserves, Executors, consumption, current decommissioning status, or unassigned state. For M→E initial authentication, it must prove a specific Accepted status; the cache retains its traceable authentication identity. When a valid complete RootIdentity is encountered later, there is no need for re-submission or verification of the same historical Accepted/MPT evidence. The preimage of the initial authentication must be recoverable over a long period; the cache includes actual transactions in the chain, and changes in Metis state are included in the complete ZK, without consumption or revenue generation.
 
 ```text
 AuthenticateRoot(direction, rootIdentity, evidence):
@@ -420,7 +419,7 @@ AuthenticateRoot(direction, rootIdentity, evidence):
         reuse certified identity
     else:
         require approved evidence verification route enabled
-        if direction == M2E: verify concrete Accepted-finalized
+        if direction == M2E: verify concrete Accepted
         else: verify applied L1Origin identity
         verify historical root authentication against rootIdentity
         cache authenticated rootIdentity
@@ -461,7 +460,7 @@ Auxiliary positions are derived uniquely from (d,s,k), in ascending order of bot
 #### 6.11.3 Two-way Solidity batch execution per message
 
 - E→M: Any address may submit an ordinary delivery transaction. First, follow §6.10.3 for a complete source/RangeProof/single-leaf verification, then check the final state/settlement/decommissioning/waiting/complete resources one by one in the verified order, and apply §6.5–6.8; the total ETH Wei income from all new legal final states is accumulated in a unified ledger; the execution order follows §6.5.4.
-- M→E: Public Ethereum ordinary transactions (allow wrapper/multicall). Follow §6.10.3 for initial authentication, specific Accepted-finalized, and RootIdentity, or use a legitimate permanent cache to verify all members. Each legitimate target is a CALL/Asset. If the real Generic fails, it can continue after reaching a final state. If it has reached a final state or is in a legitimate block, it will not be executed. The public does not obtain the Caller permission or operating funds.
+- M→E: Public Ethereum ordinary transactions (allow wrapper/multicall). Follow §6.10.3 for initial authentication, specific Accepted, and RootIdentity, or use a legitimate permanent cache to verify all members. Each legitimate target is a CALL/Asset. If the real Generic fails, it can continue after reaching a final state. If it has reached a final state or is in a legitimate block, it will not be executed. The public does not obtain the Caller permission or operating funds.
 - Two-way: Reject duplicate inputs within a batch, misaligned/reordered/mixed counts; across Epochs, process in true input order; enforce activity locks across entry points, restore context item by item, and ensure mutual exclusion between permanent consumption and payment. Invalid proofs, protocol mismatches, or insufficient outer layers will roll back affected batches; outer-layer failures will revoke all newly added caches/assets/Caller/terminal states/returns for the transaction; independent system transactions must not be forged. The success of a single proof or a range of proofs does not constitute proof that the target has been paid.
 
 #### 6.11.4 Acceptance Scope
@@ -472,7 +471,7 @@ k=1/0, Alignment/Non-alignment, Left/Right boundaries, First/last leaf, Auxiliar
 
 The under-the-floor project is defined as [Executor specification](../executor/README.md). The unified Go program operates independently in two directions: E→M for active execution; M→E for active indexing, building, and publishing Proof materials, with the public client either executing independently or optionally authorizing submission (disabled by default). Both directions reuse incremental IMT, Proof Builder, Batch Builder, and TxManager/Signer for implementation, as well as independent accounts, Nonces, tasks, budget, and recovery. The E→M index is based on the real Ethereum Finalized, while the M→E index is based on the CommonHead from the verified common commit. It uses protected nodes/archive interfaces and does not directly access node CL/EL DB. It includes independent Pebble v2 durable records without adding protocol-level message-based cursors.
 
-M→E adopts Immutable Tiles + Incremental Updates + Client-side Proof Construction: Fixed Keccak nodes at h=8, Level 0/8/16/24, independent width addressing for Raw Binary and Partial Tiles, permanent object storage + CDN; new authentic RootRef is published in Epoch format, and is made public only after the specific Accepted-finalized and complete materials are available; historical snapshots and closed instances must have a recoverable last root. RootIdentity is separate from the evidence; RootRef/TileProfile are off-chain objects; Go/TS SDK dynamically assembles the original §6.11 Proof based on the specified RootRef, without changing on-chain IMT, ABI semantics, message identity, paid or complete ZK. The Accepted Finality Proof reuses DA/ZK, with active preparation and on-chain authentication as needed. CDN/object services do not replace the true historical authority; invalid old paths can recover legitimate historical messages according to §6.10.3.
+M→E uses one set of immutable Envelopes, tiles at levels 0/8/16/24, RootRefs, records and proofs. A revocable `live.json` and a permanent `latest.json` share those bytes. See [Executor root selection](../executor/indexing.md#develop-static-object-encoding). Preserve all public preimages even after reorg or route retirement. The Dispatcher emits the complete first proof with its digest on cache insertion. A subsequent proof of the same identity can be archived independently. Clients verify the target and membership before each execution.
 
 E→M Scheduler skips WAITING, performs real-time settlement for each message, and uses Gas/DA drivers for batch processing; the dual-chain TxManager first performs a durable signature before broadcasting, with each account being processed individually without being included in the transaction. Processing includes replacement/Reorg/cancellation. Supports Local Keystore and AWS KMS. Single-instance signing, with optional hot standby; Owner permissions are isolated. Provides a index for bidirectional refunds, and Proof/submissions can be done as needed. Claim only includes queries/settlement and unSigned constructions. No automatic cross-chain reimbursement, independent charging contracts, or permission changes. T25 and EX01–EX16 comply with §5.5.3/§10.4 for joint acceptance; service downtime does not interrupt legal NORMAL, and no refunds or mandatory inclusion are generated.
 

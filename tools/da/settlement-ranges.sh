@@ -29,7 +29,7 @@ node tools/genesis/register-checkpoint.mjs "$work" consume-accepted "$accepted"
 for name in fulu gloas; do
   id=$(jq -er .acceptedID "$work/$name.accepted.json")
   node tools/genesis/register-checkpoint.mjs "$work" consume-accepted "$id"
-  jq -e --arg id "$id" '.acceptedID==$id and .checkpoint.id!=null and .completed.blockHash!=null' "$work/window/accepted-$id.json" >/dev/null
+  jq -e --arg id "$id" '.acceptedID==$id and .checkpoint.id!=null and .completed.checkpoint==.checkpoint.id and .completed.height==.height' "$work/window/accepted-$id.json" >/dev/null
 done
 jq -e .checkpoint "$work/window/accepted-$accepted.json" > "$work/window/settlement-gloas.json"
 registrar=$(jq -er .registrar "$route")

@@ -41,7 +41,15 @@ import {HistoricalDeployment} from "../contracts/shared/proofs/HistoricalDeploym
 /// @dev Bypass only the remote bootstrap proof to exercise production sending and collection.
 contract OperationsSource is L2Outbox {
     constructor(B.SourceDomain memory d, AcceptedStorage.Route memory route)
-        L2Outbox(msg.sender, d, Config(100000, 4096, 3, 0, 13), route, route.deployment, InstanceTransition(0, 0, 0))
+        L2Outbox(
+            msg.sender,
+            d,
+            Config(100000, 4096, 3, 0, 13),
+            route,
+            route.deployment,
+            ReceiverUpgrade(0, HistoricalDeployment.Deployment(address(0), 0)),
+            InstanceTransition(0, 0, 0)
+        )
     {}
 
     function enableNative(bytes32 asset, bytes32 commitment) external {

@@ -5,7 +5,6 @@ import {TransparentUpgradeableProxy} from "@openzeppelin/contracts/proxy/transpa
 import {ProfiledVerifierFixture} from "./ProfiledVerifierFixture.sol";
 import {Test} from "forge-std/Test.sol";
 import {HistoryRegistry} from "../contracts/l1/HistoryRegistry.sol";
-import {L1AcceptedFinalityVerifier} from "../contracts/l1/L1AcceptedFinalityVerifier.sol";
 import {L1Settlement} from "../contracts/l1/L1Settlement.sol";
 import {
     SettlementProgram,
@@ -78,11 +77,6 @@ contract SettlementProfileTest is Test {
         assertEq(second.settlementInstance(), other);
         assertNotEq(other, instance);
 
-        ProfiledVerifierFixture wrong = new ProfiledVerifierFixture(profile ^ bytes32(uint256(1)));
-        vm.expectRevert(L1AcceptedFinalityVerifier.InvalidEvidence.selector);
-        new L1AcceptedFinalityVerifier(first, wrong);
-        ProfiledVerifierFixture matching = new ProfiledVerifierFixture(profile);
-        L1AcceptedFinalityVerifier finality = new L1AcceptedFinalityVerifier(first, matching);
-        assertEq(address(finality.verifier()), address(matching));
+        assertEq(first.historyRegistry().historyProfile(), HistoryRegistry(registry).historyProfile());
     }
 }

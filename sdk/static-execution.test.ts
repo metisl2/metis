@@ -8,7 +8,6 @@ import {
   custom,
   decodeAbiParameters,
   stringToHex,
-  sliceHex,
   encodeAbiParameters,
   getFunctionSelector,
   hexToBytes,
@@ -27,7 +26,45 @@ import {
   discoverStaticExecution,
   staticExecution,
   staticRootObjects,
+  rootProofCodec,
+  receiverAt,
 } from "./static-execution.ts";
+
+test("solvency and execution select the Genesis receiver at the same L1 boundary", () => {
+  const deployment = { Account: zeroAddress, CodeHash: zeroHash };
+  const receiver = { Proxy: deployment, Implementation: deployment };
+  const upgrade = {
+    ActivationBlock: 364,
+    Implementation: { ...deployment, CodeHash: keccak256("0x01") },
+  };
+  assert.deepEqual(receiverAt(receiver, upgrade, 363n), receiver);
+  assert.deepEqual(receiverAt(receiver, upgrade, 364n), {
+    Proxy: receiver.Proxy,
+    Implementation: upgrade.Implementation,
+  });
+  assert.deepEqual(receiverAt(receiver, { ...upgrade, ActivationBlock: 0 }, 600n), receiver);
+});
+
+test("RootProof is one dynamic tuple, including the outer offset", () => {
+  const vectors = JSON.parse(
+    readFileSync(new URL("../spec/testvectors/executor/root-proof.json", import.meta.url), "utf8"),
+  );
+  for (const v of vectors) {
+    const raw = encodeAbiParameters(rootProofCodec, [{ ...v, height: BigInt(v.height) }]);
+    assert.equal(raw, v.encoded);
+    assert.equal(keccak256(raw), v.digest);
+    assert.equal(
+      keccak256(
+        encodeAbiParameters(parseAbiParameters("bytes32,bytes32"), [
+          keccak256(stringToHex("METIS_ROOT_EVIDENCE_V1")),
+          v.digest,
+        ]),
+      ),
+      v.evidenceID,
+    );
+  }
+  assert.equal(hexToBytes(vectors[0].encoded).length, 320);
+});
 
 test("staged RootRef matches the shared byte vector", () => {
   const read = (name: string) =>
@@ -46,7 +83,6 @@ test("staged RootRef matches the shared byte vector", () => {
     };
     acceptedID: Hash;
     profile: Hash;
-    finality: { checkpoint: Hash; publicValues: Hex; proof: Hex };
     account: Hex[];
     count: Hex[];
     root: Hex[];
@@ -79,19 +115,24 @@ test("staged RootRef matches the shared byte vector", () => {
       tree: { count: v.count, root: v.root },
     },
     [a.BatchID, v.profile, post],
-    v.finality,
   );
   assert.deepEqual(result, { manifest: v.manifest, objects: v.objects });
 });
 
 test("static wallet discovery and execution", async (t) => {
-  const v: { tree: Hash; first: Hash; next: Hash; nextRoot: Hash; objects: Record<string, Hash> } =
-    JSON.parse(
-      readFileSync(
-        new URL("../spec/testvectors/executor/static-discovery.json", import.meta.url),
-        "utf8",
-      ),
-    );
+  const v: {
+    tree: Hash;
+    first: Hash;
+    next: Hash;
+    nextRoot: Hash;
+    objects: Record<string, Hash>;
+    batch: { acceptedID: Hash; first: Hex; cached: Hex };
+  } = JSON.parse(
+    readFileSync(
+      new URL("../spec/testvectors/executor/static-discovery.json", import.meta.url),
+      "utf8",
+    ),
+  );
   const objects = new Map<string, Uint8Array>(
     Object.entries(v.objects).map(([p, raw]) => [p, hexToBytes(raw)]),
   );
@@ -106,7 +147,17 @@ test("static wallet discovery and execution", async (t) => {
   objects.set(dir + "/latest.json", json({ rootRef: v.next, rootIdentity: v.nextRoot }));
   objects.delete("v1/rootrefs/" + v.next + ".bin");
   catalog("v1/root-evidence/" + v.nextRoot, v.first);
+  let envelopeReads = 0;
+  let corruptNextEnvelope = false;
   const server = createServer((req, res) => {
+    if (req.url === "/" + dir + "/messages/0") {
+      envelopeReads++;
+      if (corruptNextEnvelope) {
+        corruptNextEnvelope = false;
+        res.end("partial");
+        return;
+      }
+    }
     const body = objects.get(req.url!.slice(1));
     if (!body) res.writeHead(404);
     res.end(body);
@@ -121,7 +172,14 @@ test("static wallet discovery and execution", async (t) => {
     chainId: 1,
     genesisHash: v.tree,
     dispatcher: zeroAddress,
-    finality: zeroAddress,
+    receiver: {
+      Proxy: { Account: zeroAddress, CodeHash: keccak256("0x01") },
+      Implementation: { Account: zeroAddress, CodeHash: keccak256("0x01") },
+    },
+    settlementDeployment: {
+      Proxy: { Account: zeroAddress, CodeHash: keccak256("0x01") },
+      Implementation: { Account: zeroAddress, CodeHash: keccak256("0x01") },
+    },
     registry: zeroAddress,
     settlement: zeroAddress,
     network: zeroHash,
@@ -129,7 +187,7 @@ test("static wallet discovery and execution", async (t) => {
     settlementProfile: zeroHash,
   };
   let cold = false;
-  const finalized = new Set<Hash>();
+
   const settlementReplies = new Map<bigint, Hash>();
   let settlementReads = 0;
   const client = createPublicClient({
@@ -137,10 +195,25 @@ test("static wallet discovery and execution", async (t) => {
       request: async ({ method, params }) => {
         if (method === "eth_chainId") return toHex(1);
         if (method === "eth_getBlockByNumber") {
-          assert.equal(params[0], "0x0");
-          return { hash: v.tree };
+          return { hash: v.tree, number: "0x1" };
         }
+        assert.deepEqual(params[1 + (method === "eth_getStorageAt" ? 1 : 0)], {
+          blockHash: v.tree,
+          requireCanonical: true,
+        });
+        if (method === "eth_getStorageAt") return zeroHash;
+        if (method === "eth_getCode") return "0x01";
         assert.equal(method, "eth_call");
+        if (
+          [
+            "settlement()",
+            "historyRegistry()",
+            "network()",
+            "settlementInstance()",
+            "settlementProfile()",
+          ].some((fn) => params[0].data.startsWith(getFunctionSelector(fn)))
+        )
+          return zeroHash;
         if (params[0].data.startsWith(getFunctionSelector("authenticatedRoots(bytes32)")))
           return encodeAbiParameters(parseAbiParameters("bool,bytes32"), [!cold, zeroHash]);
         if (cold) {
@@ -148,17 +221,6 @@ test("static wallet discovery and execution", async (t) => {
             settlementReads++;
             return settlementReplies.get(BigInt("0x" + params[0].data.slice(10)));
           }
-          if (params[0].data.startsWith(getFunctionSelector("registered(bytes32)")))
-            return toHex(1, { size: 32 });
-          if (
-            params[0].data.startsWith(
-              getFunctionSelector("authenticateAcceptedFinality(bytes32,bytes32,bytes)"),
-            )
-          )
-            return "0x";
-          if (params[0].data.startsWith(getFunctionSelector("isAcceptedFinalized(bytes32)")))
-            return toHex(finalized.has(sliceHex(params[0].data, 4)) ? 1 : 0, { size: 32 });
-          return toHex(0, { size: 32 }); // route addresses
         }
         return "0x";
       },
@@ -227,6 +289,7 @@ test("static wallet discovery and execution", async (t) => {
     ]);
     assert.deepEqual(batch.rootRefs, [v.next, v.next]);
     assert.equal(batch.transactions.length, 1);
+    assert.equal(batch.transactions[0].data, v.batch.cached);
     await assert.rejects(
       () =>
         discoverStaticBatch(origin, client, config, [
@@ -239,7 +302,7 @@ test("static wallet discovery and execution", async (t) => {
   await t.test(
     "cold wallet checks the installed Accepted and only funds the selected root opening",
     async () => {
-      // A valid static record and finality material can arrive before the target RPC has installed it.
+      // A valid static record can arrive before the target RPC has installed it.
       cold = true;
       const [identity] = decodeAbiParameters(
         [rootIdentityType],
@@ -279,21 +342,6 @@ test("static wallet discovery and execution", async (t) => {
           identity,
           { height, acceptedID, outboxAccount: [], tree: { count: [], root: [] } },
           [zeroHash, config.settlementProfile, post],
-          {
-            checkpoint: zeroHash,
-            publicValues: encodeAbiParameters(
-              parseAbiParameters("bytes32,address,bytes32,bytes32,bytes32,bytes32"),
-              [
-                config.network,
-                config.settlement,
-                config.instance,
-                config.settlementProfile,
-                zeroHash,
-                acceptedID,
-              ],
-            ),
-            proof: "0x",
-          },
         );
         for (const [key, value] of Object.entries(staged.objects))
           objects.set(key, hexToBytes(value));
@@ -315,23 +363,38 @@ test("static wallet discovery and execution", async (t) => {
       assert.equal(settlementReads, 1);
       settlementReplies.set(2n, first.recordReply(first.acceptedID));
       const firstUse = await staticExecution(origin, client, config, wanted, first.ref);
-      assert.equal(firstUse.length, 2);
-      assert.equal(
-        firstUse[0].data.slice(0, 10),
-        getFunctionSelector("authenticateAcceptedFinality(bytes32,bytes32,bytes)"),
-      );
+      assert.equal(firstUse.length, 1);
       const second = stage(3n);
       settlementReplies.set(3n, second.recordReply(second.acceptedID));
+      const livePath = dir + "/live.json",
+        permanentPath = dir + "/latest.json";
+      objects.set(livePath, json({ rootRef: second.ref, rootIdentity: v.nextRoot }));
+      objects.delete(permanentPath);
+      assert.equal(
+        (await discoverStaticExecution(origin, client, config, wanted)).rootRef,
+        second.ref,
+      );
+      objects.set(permanentPath, json({ rootRef: first.ref, rootIdentity: v.nextRoot }));
+      assert.equal(
+        (await discoverStaticExecution(origin, client, config, wanted)).rootRef,
+        first.ref,
+      );
+      settlementReplies.set(2n, first.recordReply(zeroHash));
+      assert.equal(
+        (await discoverStaticExecution(origin, client, config, wanted)).rootRef,
+        second.ref,
+      );
+      objects.set(livePath, json(null));
+      await assert.rejects(() => discoverStaticExecution(origin, client, config, wanted));
+      objects.delete(livePath);
+      settlementReplies.set(2n, first.recordReply(first.acceptedID));
       const sharedRoot = await discoverStaticBatch(origin, client, config, [
         { ...wanted, rootRef: first.ref },
         { ...wanted, nonce: 1n, rootRef: second.ref },
       ]);
-      assert.equal(sharedRoot.transactions.length, 2);
-      assert.deepEqual(sharedRoot.transactions[0], firstUse[0]);
-
-      // Both IDs have finality. Only the older evidence can be read at its claimed settlement height.
-      finalized.add(first.acceptedID);
-      finalized.add(second.acceptedID);
+      assert.equal(sharedRoot.transactions.length, 1);
+      assert.equal(first.acceptedID, v.batch.acceptedID);
+      assert.equal(sharedRoot.transactions[0].data, v.batch.first);
       settlementReplies.set(3n, second.recordReply(zeroHash));
       const protectedRequest = {
         ...wanted,
@@ -340,10 +403,16 @@ test("static wallet discovery and execution", async (t) => {
       };
       objects.set(dir + "/latest.json", json({ rootRef: second.ref, rootIdentity: v.nextRoot }));
       catalog("v1/root-evidence/" + v.nextRoot, first.ref);
+      envelopeReads = 0;
       const fallback = await discoverStaticExecution(origin, client, config, protectedRequest);
+      assert.equal(envelopeReads, 1);
       assert.equal(fallback.rootRef, first.ref);
       assert.equal(fallback.transactions.length, 1);
-      assert.equal(fallback.transactions[0].data.slice(10), firstUse[1].data.slice(10));
+      assert.equal(fallback.transactions[0].data.slice(10), firstUse[0].data.slice(10));
+      corruptNextEnvelope = true;
+      const retry = await discoverStaticExecution(origin, client, config, protectedRequest);
+      assert.equal(retry.rootRef, first.ref);
+      assert.equal(envelopeReads, 3);
     },
   );
 });

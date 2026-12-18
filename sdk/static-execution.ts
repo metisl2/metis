@@ -55,10 +55,9 @@ export function bridgeTreeID(
 }
 const rootCodec = [rootIdentityType] as const;
 const refCodec = parseAbiParameters("bytes32 rootIdentity,bytes32 profile,bytes32 evidence");
-const evidenceCodec = parseAbiParameters(
-  "uint64 height,bytes32 acceptedID,bytes32 finalityDigest,bytes32 recordDigest,bytes[] account,bytes[] counts,bytes[] roots",
+export const rootProofCodec = parseAbiParameters(
+  "(uint64 height,bytes32 acceptedID,bytes[] outboxAccount,(bytes[] count,bytes[] root) tree)",
 );
-const finalityCodec = parseAbiParameters("bytes32 checkpoint,bytes publicValues,bytes proof");
 const recordCodec = parseAbiParameters(
   "bytes32 batchID,bytes32 settlementProfileID,(uint64 consensusHeight,bytes32 consensusBlockID,bytes32 consensusStateRoot,uint64 executionHeight,bytes32 executionBlockHash,bytes32 executionStateRoot,(bool present,bytes32 identity,bytes32 root,uint64 count) outbox) postAnchor",
 );
@@ -86,10 +85,9 @@ const contracts = parseAbi([
   "function executeGenericOrRevert(RootIdentity r,RootProof proof,bytes canonical,bytes32[] aux)",
   "function executeRange(RootIdentity r,RootProof proof,bytes[] canonicals,bytes32[] aux)",
   "function authenticatedRoots(bytes32) view returns (bool,bytes32)",
-  "function isAcceptedFinalized(bytes32) view returns (bool)",
-  "function authenticateAcceptedFinality(bytes32 acceptedID,bytes32 checkpoint,bytes proof)",
-  "function registered(bytes32) view returns (bool)",
-  "function finality() view returns (address)",
+  "function network() view returns (bytes32)",
+  "function settlementInstance() view returns (bytes32)",
+  "function settlementProfile() view returns (bytes32)",
   "function settlement() view returns (address)",
   "function historyRegistry() view returns (address)",
   "function outbox() view returns (address)",
@@ -97,36 +95,17 @@ const contracts = parseAbi([
 ]);
 type RecordData = ReturnType<typeof decodeRecord>;
 const decodeRecord = (raw: Hex) => decodeAbiParameters(recordCodec, raw);
-type FinalityData = { checkpoint: Hash; publicValues: Hex; proof: Hex };
 type Opening = {
   height: bigint;
   acceptedID: Hash;
   outboxAccount: readonly Hex[];
   tree: { count: readonly Hex[]; root: readonly Hex[] };
 };
-export function staticRootObjects(
-  identity: RootIdentity,
-  proof: Opening,
-  record: RecordData,
-  finality: FinalityData,
-) {
+export function staticRootObjects(identity: RootIdentity, proof: Opening, record: RecordData) {
   const rootIdentity = bridgeRootIdentityID(identity);
   const tree = bridgeTreeID(identity);
   const recordBytes = encodeAbiParameters(recordCodec, record);
-  const finalityBytes = encodeAbiParameters(finalityCodec, [
-    finality.checkpoint,
-    finality.publicValues,
-    finality.proof,
-  ]);
-  const evidenceBytes = encodeAbiParameters(evidenceCodec, [
-    proof.height,
-    proof.acceptedID,
-    keccak256(finalityBytes),
-    keccak256(recordBytes),
-    proof.outboxAccount,
-    proof.tree.count,
-    proof.tree.root,
-  ]);
+  const evidenceBytes = encodeAbiParameters(rootProofCodec, [proof]);
   const evidence = tagged("ROOT_EVIDENCE", evidenceBytes);
   const refBytes = encodeAbiParameters(refCodec, [rootIdentity, tileProfile, evidence]);
   const rootRef = tagged("ROOT_REF", refBytes);
@@ -144,15 +123,18 @@ export function staticRootObjects(
       [`v1/roots/${rootIdentity}/root.bin`]: encodeAbiParameters(rootCodec, [identity]),
       [`v1/rootrefs/${rootRef}.bin`]: refBytes,
       [`v1/root-evidence/${rootIdentity}/${evidence}.bin`]: evidenceBytes,
-      [`v1/finality/${proof.acceptedID}/${evidence}.bin`]: finalityBytes,
       [`v1/accepted/${proof.acceptedID}/record.bin`]: recordBytes,
     },
   };
 }
+type Deployment = { Account: Address; CodeHash: Hash };
+type Proxy = { Proxy: Deployment; Implementation: Deployment };
 export type StaticExecutionRoute = {
   dispatcher: Address;
   transition?: { primary: Hash; successor: Hash; activationBlock: string };
-  finality: Address;
+  receiver: Proxy;
+  settlementDeployment: Proxy;
+  receiverUpgrade?: { ActivationBlock: number | bigint; Implementation: Deployment };
   registry: Address;
   settlement: Address;
   network: Hash;
@@ -161,6 +143,89 @@ export type StaticExecutionRoute = {
   chainId: number;
   genesisHash: Hash;
 };
+export const implementationSlot =
+  "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
+// The boundary is inclusive in L1 execution block numbers. Solvency
+// snapshots and execution must select the same implementation at the cut.
+export function receiverAt(
+  receiver: Proxy,
+  upgrade: StaticExecutionRoute["receiverUpgrade"],
+  number: bigint,
+): Proxy {
+  if (!upgrade || !upgrade.ActivationBlock || number < BigInt(upgrade.ActivationBlock))
+    return receiver;
+  return { ...receiver, Implementation: upgrade.Implementation };
+}
+
+async function checkRoute(
+  client: PublicClient,
+  route: StaticExecutionRoute,
+  blockHash: Hash,
+  number: bigint,
+) {
+  const fixed = { blockHash, requireCanonical: true } as const;
+  const receiver = receiverAt(route.receiver, route.receiverUpgrade, number);
+  async function proxy(address: Address, approved: Proxy) {
+    if (address.toLowerCase() !== approved.Proxy.Account.toLowerCase())
+      throw Error("unapproved proxy");
+    const [code, slot, impl] = await Promise.all([
+      client.getCode({ address, ...fixed }),
+      client.getStorageAt({ address, slot: implementationSlot, ...fixed }),
+      client.getCode({ address: approved.Implementation.Account, ...fixed }),
+    ]);
+    if (
+      !code ||
+      !impl ||
+      keccak256(code) !== approved.Proxy.CodeHash ||
+      keccak256(impl) !== approved.Implementation.CodeHash ||
+      slot !== toHex(BigInt(approved.Implementation.Account), { size: 32 })
+    )
+      throw Error("unapproved proxy or implementation");
+  }
+  const [settlement, registry, network, instance, profile] = await Promise.all([
+    client.readContract({
+      address: route.dispatcher,
+      abi: contracts,
+      functionName: "settlement",
+      ...fixed,
+    }),
+    client.readContract({
+      address: route.settlement,
+      abi: contracts,
+      functionName: "historyRegistry",
+      ...fixed,
+    }),
+    client.readContract({
+      address: route.settlement,
+      abi: contracts,
+      functionName: "network",
+      ...fixed,
+    }),
+    client.readContract({
+      address: route.settlement,
+      abi: contracts,
+      functionName: "settlementInstance",
+      ...fixed,
+    }),
+    client.readContract({
+      address: route.settlement,
+      abi: contracts,
+      functionName: "settlementProfile",
+      ...fixed,
+    }),
+    proxy(route.dispatcher, receiver),
+    proxy(route.settlement, route.settlementDeployment),
+  ]);
+  if (
+    settlement.toLowerCase() !== route.settlement.toLowerCase() ||
+    registry.toLowerCase() !== route.registry.toLowerCase() ||
+    network !== route.network ||
+    instance !== route.instance ||
+    profile !== route.settlementProfile
+  )
+    throw Error("target deployment differs from wallet configuration");
+  return fixed;
+}
 type Tx = { to: Address; data: Hex; value: bigint };
 export type MessageRange = {
   tree: Hash;
@@ -171,6 +236,7 @@ export type MessageRange = {
 };
 
 class CatalogRootMismatch extends Error {}
+class OutsideRootRange extends Error {}
 
 export async function staticExecution(
   origin: URL,
@@ -180,6 +246,7 @@ export async function staticExecution(
   rootRef: Hash,
   expectedRoot?: Hash,
   reader = new StaticReader(),
+  view?: { hash: Hash; number: bigint },
 ): Promise<Tx[]> {
   const [chainId, genesis] = await Promise.all([
     client.getChainId(),
@@ -210,9 +277,10 @@ export async function staticExecution(
     index < 0n ||
     index >= r.epochCount
   )
-    throw Error("requested message outside authenticated root identity");
+    throw new OutsideRootRange("requested message outside authenticated root identity");
   const width = wanted.width ?? 1n;
-  if (width < 1n || width > r.epochCount - index) throw Error("range outside authenticated epoch");
+  if (width < 1n || width > r.epochCount - index)
+    throw new OutsideRootRange("range outside authenticated epoch");
   if (wanted.expectedMessageID !== undefined && width !== 1n)
     throw Error("receipt must identify a single message");
   if (wanted.requireGenericSuccess && width !== 1n)
@@ -220,21 +288,22 @@ export async function staticExecution(
   const canonicals: Hex[] = [];
   let remaining = 2 * 1024 * 1024;
   for (let offset = 0n; offset < width; offset++) {
-    const canonical = await binary(
-      `v1/trees/${tree}/epochs/${r.epoch}/messages/${index + offset}`,
-      remaining,
-    );
-    const [sourceDomain, sourceNonce, , kind] = bridgeEnvelope(canonical);
-    if (wanted.requireGenericSuccess && kind !== genericKind)
-      throw Error("protected delivery requires a Generic envelope");
-    if (sourceDomain !== r.sourceDomain || sourceNonce !== wanted.nonce + offset)
-      throw Error("Envelope differs from requested source position");
-    if (
-      wanted.expectedMessageID !== undefined &&
-      bridgeMessageID(canonical) !== wanted.expectedMessageID
-    )
-      throw Error("published message differs from source receipt");
-    remaining -= (canonical.length - 2) / 2;
+    const path = `v1/trees/${tree}/epochs/${r.epoch}/messages/${index + offset}`;
+    const raw = await reader.envelope(origin, path, remaining, (bytes) => {
+      const canonical = toHex(bytes);
+      const [sourceDomain, sourceNonce, , kind] = bridgeEnvelope(canonical);
+      if (wanted.requireGenericSuccess && kind !== genericKind)
+        throw Error("protected delivery requires a Generic envelope");
+      if (sourceDomain !== r.sourceDomain || sourceNonce !== wanted.nonce + offset)
+        throw Error("Envelope differs from requested source position");
+      if (
+        wanted.expectedMessageID !== undefined &&
+        bridgeMessageID(canonical) !== wanted.expectedMessageID
+      )
+        throw Error("published message differs from source receipt");
+    });
+    const canonical = toHex(raw);
+    remaining -= raw.length;
     canonicals.push(canonical);
   }
   const aux = await staticRangeProof(
@@ -247,7 +316,10 @@ export async function staticExecution(
     canonicals.map(bridgeLeaf),
     reader,
   );
+  const head = view ?? (await client.getBlock({ blockTag: "latest" }));
+  const fixed = await checkRoute(client, route, head.hash, head.number);
   const [cached] = await client.readContract({
+    ...fixed,
     address: route.dispatcher,
     abi: contracts,
     functionName: "authenticatedRoots",
@@ -261,28 +333,20 @@ export async function staticExecution(
   };
   const txs: Tx[] = [];
   if (!cached) {
-    const [finality, settlement, registry] = await Promise.all([
-      client.readContract({ address: route.dispatcher, abi: contracts, functionName: "finality" }),
-      client.readContract({ address: route.finality, abi: contracts, functionName: "settlement" }),
-      client.readContract({
-        address: route.settlement,
-        abi: contracts,
-        functionName: "historyRegistry",
-      }),
-    ]);
-    if (
-      finality.toLowerCase() !== route.finality.toLowerCase() ||
-      settlement.toLowerCase() !== route.settlement.toLowerCase() ||
-      registry.toLowerCase() !== route.registry.toLowerCase()
-    )
-      throw Error("target certification route differs from wallet configuration");
     const blob = await binary(`v1/root-evidence/${rootID}/${evidenceID}.bin`);
     if (tagged("ROOT_EVIDENCE", blob) !== evidenceID)
       throw Error("root evidence identity mismatch");
-    const [height, acceptedID, finalityDigest, recordDigest, account, counts, roots] =
-      decodeAbiParameters(evidenceCodec, blob);
-    const record = await binary(`v1/accepted/${acceptedID}/record.bin`);
-    if (keccak256(record) !== recordDigest) throw Error("AcceptedRecord digest mismatch");
+    const [opening] = decodeAbiParameters(rootProofCodec, blob);
+    if (encodeAbiParameters(rootProofCodec, [opening]) !== blob)
+      throw Error("noncanonical RootProof");
+    const {
+      height,
+      acceptedID,
+      outboxAccount: account,
+      tree: { count: counts, root: roots },
+    } = opening;
+    const record = await binary(`v1/accepted/${acceptedID}/record.bin`, 384);
+    if (record.length !== 770) throw Error("invalid AcceptedRecord length");
     const [batch, profileID, post] = decodeRecord(record);
     const acceptedCodec = [
       ...parseAbiParameters("bytes32,bytes32,bytes32,bytes32,bytes32"),
@@ -321,11 +385,17 @@ export async function staticExecution(
         throw Error("unconfigured historical Outbox instance");
       }
       const [outbox, codeHash] = await Promise.all([
-        client.readContract({ address: route.dispatcher, abi: contracts, functionName: "outbox" }),
+        client.readContract({
+          ...fixed,
+          address: route.dispatcher,
+          abi: contracts,
+          functionName: "outbox",
+        }),
         client.readContract({
           address: route.dispatcher,
           abi: contracts,
           functionName: "outboxCodeHash",
+          ...fixed,
         }),
       ]);
       await verifyOutboxOpening(
@@ -338,55 +408,14 @@ export async function staticExecution(
         roots,
       );
     }
-    // The finality verifier can accept an ID before the Dispatcher can read it at this height.
     const [, installedID] = await client.readContract({
       address: route.settlement,
       abi: settlementRecord,
       functionName: "readAcceptedRecord",
       args: [height],
+      ...fixed,
     });
     if (installedID !== acceptedID) throw Error("AcceptedRecord differs from target settlement");
-    if (
-      !(await client.readContract({
-        address: route.finality,
-        abi: contracts,
-        functionName: "isAcceptedFinalized",
-        args: [acceptedID],
-      }))
-    ) {
-      const final = await binary(`v1/finality/${acceptedID}/${evidenceID}.bin`);
-      if (keccak256(final) !== finalityDigest) throw Error("finality evidence digest mismatch");
-      const [checkpoint, publicValues, bytes] = decodeAbiParameters(finalityCodec, final);
-      const expected = encodeAbiParameters(
-        parseAbiParameters("bytes32,address,bytes32,bytes32,bytes32,bytes32"),
-        [route.network, route.settlement, route.instance, profileID, checkpoint, acceptedID],
-      );
-      if (
-        publicValues !== expected ||
-        !(await client.readContract({
-          address: route.registry,
-          abi: contracts,
-          functionName: "registered",
-          args: [checkpoint],
-        }))
-      )
-        throw Error("unregistered checkpoint or incorrect finality public values");
-      await client.simulateContract({
-        address: route.finality,
-        abi: contracts,
-        functionName: "authenticateAcceptedFinality",
-        args: [acceptedID, checkpoint, bytes],
-      });
-      txs.push({
-        to: route.finality,
-        data: encodeFunctionData({
-          abi: contracts,
-          functionName: "authenticateAcceptedFinality",
-          args: [acceptedID, checkpoint, bytes],
-        }),
-        value: 0n,
-      });
-    }
     proof = { height, acceptedID, outboxAccount: account, tree: { count: counts, root: roots } };
   }
   const data =
@@ -402,26 +431,28 @@ export async function staticExecution(
           args: [r, proof, canonicals, aux],
         });
   // The wallet simulates protected business execution with the actual payer and fee terms.
-  if (txs.length === 0 && !wanted.requireGenericSuccess)
-    await client.call({ to: route.dispatcher, data });
+  if (!wanted.requireGenericSuccess) await client.call({ to: route.dispatcher, data, ...fixed });
   txs.push({ to: route.dispatcher, data, value: 0n });
   return txs;
 }
 
-/** Try preferred evidence, other attestations for its root, then older covering roots. */
+/** Try permanent and live references, evidence for those roots, then other covering roots. */
 export async function discoverStaticExecution(
   origin: URL,
   client: PublicClient,
   route: StaticExecutionRoute,
   wanted: MessageRange & { requireGenericSuccess?: boolean },
   reader = new StaticReader(),
+  view?: { hash: Hash; number: bigint },
 ) {
   if (!isHash(wanted.tree) || wanted.epoch < 0n || wanted.nonce < 0n)
     throw Error("invalid message locator");
   const base = `v1/trees/${wanted.tree}/epochs/${wanted.epoch}`;
   const json = async (path: string) =>
     JSON.parse(new TextDecoder().decode(await reader.read(origin, path, 65536)));
+  const head = view ?? (await client.getBlock({ blockTag: "latest" }));
   const tried = new Set<Hash>();
+  const uncovered = new Set<Hash>();
   let last: unknown;
   const attempt = async (id: unknown, expectedRoot?: Hash) => {
     if (typeof id !== "string" || !isHash(id) || tried.has(id)) return;
@@ -437,10 +468,12 @@ export async function discoverStaticExecution(
           id,
           expectedRoot,
           reader,
+          head,
         ),
       };
     } catch (error) {
       if (error instanceof CatalogRootMismatch) tried.delete(id);
+      if (error instanceof OutsideRootRange && expectedRoot) uncovered.add(expectedRoot);
       last = error;
     }
   };
@@ -458,18 +491,28 @@ export async function discoverStaticExecution(
       page = entry.previous;
     }
   }
-  try {
-    const preferred = await json(base + "/latest.json");
-    const result = await attempt(preferred.rootRef, preferred.rootIdentity);
-    if (result) return result;
-    if (isHash(preferred.rootIdentity)) {
-      for await (const ref of history("v1/root-evidence/" + preferred.rootIdentity)) {
-        const alternative = await attempt(ref, preferred.rootIdentity);
-        if (alternative) return alternative;
-      }
+  const roots = new Set<Hash>();
+  for (const file of ["latest.json", "live.json"]) {
+    try {
+      const preferred = await json(base + "/" + file);
+      if (!preferred || !isHash(preferred.rootIdentity)) continue;
+      roots.add(preferred.rootIdentity);
+      const result = await attempt(preferred.rootRef, preferred.rootIdentity);
+      if (result) return result;
+    } catch (error) {
+      last = error;
     }
-  } catch (error) {
-    last = error;
+  }
+  for (const root of roots) {
+    if (uncovered.has(root)) continue;
+    try {
+      for await (const ref of history("v1/root-evidence/" + root)) {
+        const result = await attempt(ref, root);
+        if (result) return result;
+      }
+    } catch (error) {
+      last = error;
+    }
   }
   for await (const ref of history(base + "/roots")) {
     const result = await attempt(ref);
@@ -500,12 +543,13 @@ export async function discoverStaticBatch(
   }[] = [];
   const seen = new Map<Hash, number>();
   const positions = new Map<Hash, Set<bigint>>();
-  const dependencies = new Map<Hash, Tx>();
+  const head = await client.getBlock({ blockTag: "latest" });
+  const fixed = { blockHash: head.hash, requireCanonical: true } as const;
   const refs: Hash[] = [];
   for (const request of wanted) {
     const plan =
       request.rootRef === undefined
-        ? await discoverStaticExecution(origin, client, route, request, reader)
+        ? await discoverStaticExecution(origin, client, route, request, reader, head)
         : {
             rootRef: request.rootRef,
             transactions: await staticExecution(
@@ -516,6 +560,7 @@ export async function discoverStaticBatch(
               request.rootRef,
               undefined,
               reader,
+              head,
             ),
           };
     refs.push(plan.rootRef);
@@ -530,19 +575,8 @@ export async function discoverStaticBatch(
       rootIndex = roots.length;
       seen.set(id, rootIndex);
       const evidence =
-        opening.acceptedID === zeroHash
-          ? "0x"
-          : encodeAbiParameters(
-              parseAbiParameters(
-                "(uint64 height,bytes32 acceptedID,bytes[] outboxAccount,(bytes[] count,bytes[] root) tree)",
-              ),
-              [opening],
-            );
+        opening.acceptedID === zeroHash ? "0x" : encodeAbiParameters(rootProofCodec, [opening]);
       roots.push({ identity, authenticationEvidence: evidence });
-      // Only this opening is included in the Dispatcher call for the shared root.
-      const prerequisite = plan.transactions.at(-2);
-      if (prerequisite && !dependencies.has(opening.acceptedID))
-        dependencies.set(opening.acceptedID, prerequisite);
     }
     const envelopes = typeof raw === "string" ? [raw] : raw;
     const nonces = positions.get(identity.sourceDomain) ?? new Set<bigint>();
@@ -559,9 +593,9 @@ export async function discoverStaticBatch(
     functionName: "executeMessages",
     args: [{ roots, ranges }],
   });
-  if (!dependencies.size) await client.call({ to: route.dispatcher, data });
+  await client.call({ to: route.dispatcher, data, ...fixed });
   return {
     rootRefs: refs,
-    transactions: [...dependencies.values(), { to: route.dispatcher, data, value: 0n }],
+    transactions: [{ to: route.dispatcher, data, value: 0n }],
   };
 }

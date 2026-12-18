@@ -43,6 +43,7 @@ func TestDiscoverRange(t *testing.T) {
 	tests := []struct {
 		name             string
 		latest, root     hash
+		live, liveRoot   hash
 		same, history    []hash
 		usable, expected hash
 		nonce, width     uint64
@@ -50,16 +51,21 @@ func TestDiscoverRange(t *testing.T) {
 		corruptSame      bool
 		wantError        string
 	}{
-		{"preferred single", v.First, v.FirstRoot, nil, nil, v.First, v.First, 0, 1, 1, false, ""},
-		{"preferred contiguous pair", v.Next, v.NextRoot, nil, nil, v.Next, v.Next, 0, 2, 1, false, ""},
-		{"same root alternate evidence", v.First, v.FirstRoot, []hash{v.First, v.Alternate}, nil, v.Alternate, v.Alternate, 0, 1, 2, false, ""},
-		{"older covering root", v.Next, v.NextRoot, nil, []hash{v.Next, v.First}, v.First, v.First, 0, 1, 2, false, ""},
-		{"misplaced same-root entry retried in epoch history", v.Next, v.NextRoot, []hash{v.First}, []hash{v.First}, v.First, v.First, 0, 1, 2, false, ""},
-		{"different root in evidence catalog", v.Next, v.NextRoot, []hash{v.First}, nil, v.First, zero, 0, 1, 1, false, "route unavailable"},
-		{"catalog page modified", v.First, v.FirstRoot, []hash{v.Alternate}, nil, v.Alternate, zero, 0, 1, 1, true, "route unavailable"},
-		{"shared catalog page budget", v.First, v.FirstRoot, []hash{v.First}, []hash{v.Alternate}, v.Alternate, zero, 0, 1, 1, false, "route unavailable"},
-		{"historical count excludes second message", v.Next, v.NextRoot, nil, []hash{v.First}, v.First, zero, 1, 1, 1, false, "range or source differs"},
-		{"missing preferred reference", zero, zero, nil, []hash{v.Next}, v.Next, v.Next, 1, 1, 1, false, ""},
+		{"live coverage only", zero, zero, v.First, v.FirstRoot, nil, nil, v.First, v.First, 0, 1, 1, false, ""},
+		{"live extends permanent coverage", v.First, v.FirstRoot, v.Next, v.NextRoot, nil, nil, v.Next, v.Next, 1, 1, 1, false, ""},
+		{"shared preferred root preserves history budget", v.Next, v.NextRoot, v.Next, v.NextRoot, []hash{v.Next}, []hash{v.First}, v.First, v.First, 0, 1, 2, false, ""},
+		{"uncovered root preserves history budget", v.First, v.FirstRoot, zero, zero, []hash{v.First}, []hash{v.Next}, v.Next, v.Next, 1, 1, 1, false, ""},
+		{"missing partial tile preserves Envelope budget", v.Next, v.NextRoot, v.First, v.FirstRoot, nil, nil, v.First, v.First, 0, 1, 1, false, ""},
+		{"preferred single", v.First, v.FirstRoot, zero, zero, nil, nil, v.First, v.First, 0, 1, 1, false, ""},
+		{"preferred contiguous pair", v.Next, v.NextRoot, zero, zero, nil, nil, v.Next, v.Next, 0, 2, 1, false, ""},
+		{"same root alternate evidence", v.First, v.FirstRoot, zero, zero, []hash{v.First, v.Alternate}, nil, v.Alternate, v.Alternate, 0, 1, 2, false, ""},
+		{"older covering root", v.Next, v.NextRoot, zero, zero, nil, []hash{v.Next, v.First}, v.First, v.First, 0, 1, 2, false, ""},
+		{"misplaced same-root entry retried in epoch history", v.Next, v.NextRoot, zero, zero, []hash{v.First}, []hash{v.First}, v.First, v.First, 0, 1, 2, false, ""},
+		{"different root in evidence catalog", v.Next, v.NextRoot, zero, zero, []hash{v.First}, nil, v.First, zero, 0, 1, 1, false, "route unavailable"},
+		{"catalog page modified", v.First, v.FirstRoot, zero, zero, []hash{v.Alternate}, nil, v.Alternate, zero, 0, 1, 1, true, "route unavailable"},
+		{"shared catalog page budget", v.First, v.FirstRoot, zero, zero, []hash{v.First}, []hash{v.Alternate}, v.Alternate, zero, 0, 1, 1, false, "route unavailable"},
+		{"historical count excludes second message", v.Next, v.NextRoot, zero, zero, nil, []hash{v.First}, v.First, zero, 1, 1, 1, false, "range or source differs"},
+		{"missing preferred reference", zero, zero, zero, zero, nil, []hash{v.Next}, v.Next, v.Next, 1, 1, 1, false, ""},
 	}
 	t.Run("misfiled tree consumes no envelope budget", func(t *testing.T) {
 		otherTree := crypto.Keccak256Hash([]byte("another configured tree"))
@@ -106,6 +112,9 @@ func TestDiscoverRange(t *testing.T) {
 			if tc.latest != zero {
 				objects[dir+"/latest.json"] = asJSON(map[string]hash{"rootRef": tc.latest, "rootIdentity": tc.root})
 			}
+			if tc.live != zero {
+				objects[dir+"/live.json"] = asJSON(map[string]hash{"rootRef": tc.live, "rootIdentity": tc.liveRoot})
+			}
 			catalog := func(path string, refs []hash, corrupt bool) {
 				var head hash
 				for _, ref := range slices.Backward(refs) {
@@ -128,6 +137,15 @@ func TestDiscoverRange(t *testing.T) {
 			}
 			catalog("v1/root-evidence/"+tc.root.Hex(), tc.same, tc.corruptSame)
 			catalog(dir+"/roots", tc.history, false)
+			budget := int64(1 << 20)
+			if tc.name == "missing partial tile preserves Envelope budget" {
+				budget = int64(len(objects[dir+"/messages/0"]))
+				for key := range objects {
+					if strings.HasSuffix(key, ".p/2") {
+						delete(objects, key)
+					}
+				}
+			}
 			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				b, ok := objects[strings.TrimPrefix(r.URL.Path, "/bucket/")]
 				if !ok {
@@ -142,7 +160,7 @@ func TestDiscoverRange(t *testing.T) {
 				t.Fatal(err)
 			}
 			attempts := map[hash]int{}
-			ref, proof, err := bridgeclient.DiscoverRange(t.Context(), s.Client(), origin, v.Source, v.Tree, 0, tc.nonce, tc.width, 1<<20, tc.pages, func(_ context.Context, ref hash, _ bridgeclient.Proof) error {
+			ref, proof, err := bridgeclient.DiscoverRange(t.Context(), s.Client(), origin, v.Source, v.Tree, 0, tc.nonce, tc.width, budget, tc.pages, func(_ context.Context, ref hash, _ bridgeclient.Proof) error {
 				attempts[ref]++
 				if ref != tc.usable {
 					return errors.New("route unavailable")
@@ -151,7 +169,17 @@ func TestDiscoverRange(t *testing.T) {
 			})
 			if tc.name == "same root alternate evidence" {
 				one := int64(len(objects[dir+"/messages/0"]))
-				_, _, budgetErr := bridgeclient.DiscoverRange(t.Context(), s.Client(), origin, v.Source, v.Tree, 0, 0, 1, one, tc.pages, func(context.Context, hash, bridgeclient.Proof) error {
+				alt, _, budgetErr := bridgeclient.DiscoverRange(t.Context(), s.Client(), origin, v.Source, v.Tree, 0, 0, 1, one, tc.pages, func(_ context.Context, ref hash, _ bridgeclient.Proof) error {
+					if ref == v.Alternate {
+						return nil
+					}
+					return errors.New("route unavailable")
+				})
+				if budgetErr != nil || alt != v.Alternate {
+					t.Fatal("alternative evidence downloaded the same Envelope twice", alt, budgetErr)
+				}
+				// A partial response consumes its bytes, even if no proof can be built.
+				_, _, budgetErr = bridgeclient.DiscoverRange(t.Context(), s.Client(), origin, v.Source, v.Tree, 0, 0, 1, one-1, tc.pages, func(context.Context, hash, bridgeclient.Proof) error {
 					return errors.New("route unavailable")
 				})
 				if budgetErr == nil || !strings.Contains(budgetErr.Error(), "envelope budget exhausted") {

@@ -102,7 +102,7 @@ export async function assetStep({
     const { l2RPC } = load(file("wallet-route.json"));
     execFileSync("go", ["run", "./cmd/metis-executor", "index", "metis", "--rpc", l2RPC, ...flags]);
     const upgrades =
-      kind === "asset"
+      kind === "asset" || kind === "eth"
         ? ["dispatcher-upgrade.json"]
             .map(file)
             .filter((name) => existsSync(name))
@@ -542,12 +542,10 @@ export async function assetStep({
       await sign(
         3,
         token,
-        calldata("BridgedERC20", "approve", [a.L2Outbox, returned + (native ? pendingReturn : 0n)]),
+        calldata("BridgedERC20", "approve", [a.L2Outbox, returned + pendingReturn]),
       );
     }
-    for (const amount of native
-      ? [returned, pendingReturn]
-      : [switched ? returned - 1n : returned]) {
+    for (const amount of [switched ? returned - 1n : returned, pendingReturn]) {
       const tx = cli(
         "prepare-send",
         "m2e",
@@ -556,12 +554,11 @@ export async function assetStep({
         "1",
         String(amount),
         native ? l1Recipient : address,
-        native ? l2Refund : m.LiquidRecipient,
+        l2Refund,
       );
       await sign(3, tx.to, tx.data, BigInt(tx.value));
     }
-    if (native)
-      await sign(3, a.L2Outbox, calldata("L2Outbox", "closeAssetSending", [outbound, asset, 1, 2]));
+    await sign(3, a.L2Outbox, calldata("L2Outbox", "closeAssetSending", [outbound, asset, 1, 2]));
   } else if (action === "asset-successor-burn") {
     assert.equal(outbound, cfg.outboxInstances.m2e[1].domain);
     const tx = cli("prepare-send", "m2e", "asset", asset, "2", "1", address, m.LiquidRecipient);
@@ -661,29 +658,36 @@ export async function assetStep({
     if (native) {
       assert.equal(await readL1Token(l1Recipient), BigInt(baseline.initialL1Recipient) + returned);
       assert.equal(await readL1Token(l1Refund), BigInt(baseline.initialL1Refund) + pending);
-      const [
-        {
-          args: { boundary },
-        },
-      ] = await events(l2, "L2Outbox", a.L2Outbox, "AssetSendingClosed");
-      assert.equal(boundary.closeSourceNonce, 2n);
-      const key = assetSlot("ASSET_CLOSURE_SLOT", outbound, asset);
-      const p = await opening(l2, a.L2Outbox, [key], record.postAnchor.executionBlockHash);
-      await sendL1("L1BridgeDispatcher", cfg.l1Dispatcher, "retireAssetReceiving", [
-        boundary,
-        height,
-        id,
-        p.accountProof,
-        entry(p, key).proof,
-      ]);
-      const tx = cli("prepare-execution", "m2e", "1", String(height), id);
-      const terminal = await txL1(tx);
-      await txL1(tx);
-      save("asset-l1-terminal.json", { block: terminal.blockHash });
     } else {
       assert.equal(await readL1Token(address), BigInt(baseline.before) - outstanding);
-      assert.equal(await read(l2, "BridgedERC20", token, "totalSupply"), outstanding);
+      assert.equal(
+        await read(l2, "BridgedERC20", token, "totalSupply"),
+        outstanding - pendingReturn,
+      );
     }
+    const original = cfg.outboxInstances.m2e[0];
+    const [
+      {
+        args: { boundary },
+      },
+    ] = await events(l2, "L2Outbox", a.L2Outbox, "AssetSendingClosed");
+    assert.equal(boundary.closeSourceNonce, 2n);
+    const key = assetSlot("ASSET_CLOSURE_SLOT", original.domain, asset);
+    const p = await opening(l2, a.L2Outbox, [key], record.postAnchor.executionBlockHash);
+    await sendL1("L1BridgeDispatcher", cfg.l1Dispatcher, "retireAssetReceiving", [
+      boundary,
+      height,
+      id,
+      p.accountProof,
+      entry(p, key).proof,
+    ]);
+    const tx = cli("prepare-execution", "m2e", original.id + "/1", String(height), id);
+    const terminal = await txL1(tx);
+    await txL1(tx);
+    save("asset-l1-terminal.json", {
+      block: terminal.blockHash,
+      transaction: terminal.transactionHash,
+    });
     save("asset-result.json", {
       kind,
       acceptedID: id,
@@ -704,6 +708,19 @@ export async function assetStep({
     const msgs = await events(l2, "L2Outbox", a.L2Outbox, "MessageAppended");
     const msg = msgs.find(({ args }) => args.messageID === entitlement.messageID);
     assert.equal(msg.args.sourceNonce, 1n);
+    if (m.GenericBridge.ReceiverUpgrade?.ActivationBlock) {
+      const approved = m.GenericBridge.ReceiverUpgrade;
+      assert(BigInt(origin.blockNumber) >= BigInt(approved.ActivationBlock));
+      const implementation = await l1.getStorageAt({
+        address: cfg.l1Dispatcher,
+        slot: implementationSlot,
+        blockNumber: BigInt(origin.blockNumber),
+      });
+      assert.equal(
+        implementation.slice(-40).toLowerCase(),
+        approved.Implementation.Account.slice(2).toLowerCase(),
+      );
+    }
     const refund = cli("prepare-refund", "m2e", entitlement.messageID, originID, refundIndex());
     assert.equal(refund.status, "eligible");
     assert.equal(refund.recipient.toLowerCase(), entitlement.refundRecipient.toLowerCase());
@@ -728,7 +745,13 @@ export async function assetStep({
     assert.equal(await read(l2, "L2FeeLedger", a.L2FeeLedger, "claimableETHWei"), earned);
     const beforeClaim = await read(l2, "L2BridgeETH", a.L2ETH, "balanceOf", [m.FeeLedgerOwner]);
     await sign(8, a.L2FeeLedger, calldata("L2FeeLedger", "claimAllETH", [m.FeeLedgerOwner]));
-    save("asset-refund-l2.json", { messageID: entitlement.messageID, earned, beforeClaim });
+    save("asset-refund-l2.json", {
+      messageID: entitlement.messageID,
+      originID,
+      originBlock: origin.blockNumber,
+      earned,
+      beforeClaim,
+    });
   } else if (action === "asset-audit") {
     const { id } = await accepted("asset-refunded");
     const { messageID, earned, beforeClaim } = load(file("asset-refund-l2.json"));
@@ -759,29 +782,31 @@ export async function assetStep({
         BigInt(base.initialSupply) + outstanding + (eth ? BigInt(earned) : 0n),
       );
     const sealedRoots = [];
-    assert.equal(m.GenericBridge.EpochCapacity, 1);
-    for (const [src, dst, outbox, dispatcher, domain, instance, srcABI, dstABI] of [
-      [
-        l1,
-        l2,
-        cfg.l1Hub,
-        a.L2BridgeDispatcher,
-        source,
-        cfg.l1OutboxInstance,
-        "L1BridgeHub",
-        "L2BridgeDispatcher",
-      ],
-      [
-        l2,
-        l1,
-        a.L2Outbox,
-        cfg.l1Dispatcher,
-        outbound,
-        cfg.l2OutboxInstance,
-        "L2Outbox",
-        "L1BridgeDispatcher",
-      ],
-    ]) {
+    if (native) assert.equal(m.GenericBridge.EpochCapacity, 1);
+    for (const [src, dst, outbox, dispatcher, domain, instance, srcABI, dstABI] of native
+      ? [
+          [
+            l1,
+            l2,
+            cfg.l1Hub,
+            a.L2BridgeDispatcher,
+            source,
+            cfg.l1OutboxInstance,
+            "L1BridgeHub",
+            "L2BridgeDispatcher",
+          ],
+          [
+            l2,
+            l1,
+            a.L2Outbox,
+            cfg.l1Dispatcher,
+            outbound,
+            cfg.l2OutboxInstance,
+            "L2Outbox",
+            "L1BridgeDispatcher",
+          ],
+        ]
+      : []) {
       const root = await read(src, srcABI, outbox, "sealedRoot", [domain, 0n]);
       const identity = bridgeRootIdentityID({
         sourceDomain: domain,

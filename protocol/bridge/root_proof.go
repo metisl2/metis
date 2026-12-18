@@ -1,0 +1,85 @@
+package bridge
+
+import (
+	"bytes"
+	"errors"
+
+	"github.com/ethereum/go-ethereum/accounts/abi"
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+)
+
+// RootProof is the single dynamic tuple supplied to L1BridgeDispatcher.
+type RootProof struct {
+	Height        uint64
+	AcceptedID    common.Hash
+	OutboxAccount [][]byte
+	Tree          TreeProof
+}
+type TreeProof struct{ Count, Root [][]byte }
+
+var rootProofABI = abi.Arguments{{Type: abiType("tuple",
+	field("height", "uint64"), field("acceptedID", "bytes32"), field("outboxAccount", "bytes[]"),
+	abi.ArgumentMarshaling{Name: "tree", Type: "tuple", Components: []abi.ArgumentMarshaling{{Name: "count", Type: "bytes[]"}, {Name: "root", Type: "bytes[]"}}},
+)}}
+
+func (p RootProof) EncodeABI() ([]byte, error) { return rootProofABI.Pack(p) }
+func DecodeRootProof(raw []byte) (RootProof, error) {
+	values, err := rootProofABI.Unpack(raw)
+	if err != nil {
+		return RootProof{}, err
+	}
+	p := *abi.ConvertType(values[0], new(RootProof)).(*RootProof)
+	canonical, err := p.EncodeABI()
+	if err != nil || !bytes.Equal(raw, canonical) {
+		return RootProof{}, errors.New("noncanonical RootProof")
+	}
+	return p, nil
+}
+
+// ExecuteMessagesMethod is shared by both Dispatchers. The bytes for a
+// previously uncached root depend on the direction of the message.
+func ExecuteMessagesMethod() abi.Method {
+	roots := abi.ArgumentMarshaling{Name: "roots", Type: "tuple[]", Components: []abi.ArgumentMarshaling{
+		{Name: "identity", Type: "tuple", Components: rootFields},
+		field("authenticationEvidence", "bytes"),
+	}}
+	ranges := abi.ArgumentMarshaling{Name: "ranges", Type: "tuple[]", Components: []abi.ArgumentMarshaling{
+		field("rootIndex", "uint32"), field("startNonce", "uint64"), field("envelopes", "bytes[]"), field("auxiliaryHashes", "bytes32[]"),
+	}}
+	args := abi.Arguments{{Type: abiType("tuple", roots, ranges)}}
+	return abi.NewMethod("executeMessages", "executeMessages", abi.Function, "nonpayable", false, false, args, nil)
+}
+
+// ABIByteSlices adapts RPC hex values to the concrete bytes[] type
+// required by the ABI encoder without copying the backing data.
+func ABIByteSlices(values []hexutil.Bytes) [][]byte {
+	out := make([][]byte, len(values))
+	for i, b := range values {
+		out[i] = b
+	}
+	return out
+}
+
+// ExecutionCalldata builds the direct Ethereum Dispatcher entry point.
+func (p RootProof) ExecutionCalldata(root RootIdentity, envelopes []hexutil.Bytes, aux []common.Hash) ([]byte, error) {
+	if len(envelopes) == 0 {
+		return nil, errors.New("empty message range")
+	}
+	args := abi.Arguments{rootArgs[1], rootProofABI[0], {Type: abiType("bytes[]")}, {Type: abiType("bytes32[]")}}
+	name := "executeRange"
+	var raw []byte
+	var err error
+	if len(envelopes) == 1 {
+		name = "execute"
+		args[2] = rawBytes
+		raw, err = args.Pack(root, p, []byte(envelopes[0]), aux)
+	} else {
+		raw, err = args.Pack(root, p, ABIByteSlices(envelopes), aux)
+	}
+	if err != nil {
+		return nil, err
+	}
+	method := abi.NewMethod(name, name, abi.Function, "nonpayable", false, false, args, nil)
+	return append(method.ID, raw...), nil
+}

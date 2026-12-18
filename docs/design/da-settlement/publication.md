@@ -72,9 +72,7 @@ flowchart TD
     HP --> G
     SG --> G
     G -->|acceptRange: Proof + Openings| S
-    S --> F[L1AcceptedFinalityVerifier]
-    R --> F
-    F --> B[Bridge consumers]
+    S --> B[ Ethereum bridge consumers ]
     S --> T[FinalityTracker]
     A --> RR[Offline metis-node replay]
     S -->|authenticated publications and Accepted evidence| RR
@@ -90,9 +88,9 @@ DA Tool is a standalone Go process that can reside at the same address as the Fu
 | Prover / L1 Authorized Prover | Generate proof and submit; formal acceptRange requires current independent authorization, and any entity can perform local computation verification |
 | L1Settlement Owner | Two-stage ownership transfer; manage two authorization sets separately. No root modification or bypass of verification is allowed. |
 | Protocol Upgrade Authority | Protected version activation, Verifier routing and emergency deactivation; not obtained due to business Owner identity |
-| History Registry / Accepted Finality Certification Submitter | Anybody can submit strictly valid historical fact certifications; T17F provides the certification and interface, while T21 is responsible for the actual operation of HistoryRegistry registration, accounts/budgets, alerts, and recovery (§10.4); no new Metis Accepted is created. |
+| Registry submitter | Anyone can register a valid checkpoint through the proxy. T21 maintains evidence for independent consumers. |
 | L2 OperationsVault Owner / Executor | Each independently manages the operation pool and bridge ETH claims in accordance with the main specifications; L1 permissions are not automatically granted. |
-| Executor Service (Under Chain) | Independent request/obtain the original Accepted Finality output and authentication history; proactive preparation of M→E Proof data with on-chain authentication as needed, ordinary transactions for E→M; no formal DA/Settlement permissions |
+| Executor | Builds live proofs from canonical Ethereum and installed Metis history. Archives independently verified finalized endpoints. |
 
 Funding and DA Meter are governed by main specifications §3.7–3.11, §4.9: Billing is independent of actual compression, publishing costs, and Batch retries; cost of off-chain proving is not automatically included in DA fees; errors or repeated Publications do not incur additional user fees. DA and M→E service fees are priced independently and share L2OperationsVault, and bridge capital cannot be used for operations.
 ## 3. Canonical Replay Record
