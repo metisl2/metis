@@ -236,7 +236,7 @@ func (w *worker) repriceOperation(ctx context.Context, v txmanager.View, p sched
 		}
 	} else {
 		for _, task := range p.Tasks {
-			messages, e := w.decodeCall(task.Call, task.AssetServiceGas)
+			messages, e := w.decodeCall(w.cfg.Source, task.Call, task.AssetServiceGas)
 			if e != nil {
 				return nil, e
 			}
@@ -393,7 +393,7 @@ func (w *worker) decodeIndexedCall(tx *types.Transaction, expected []common.Hash
 				}
 				messages = append(messages, msg)
 				job := candidate{source: src, item: scheduler.Due{Nonce: env.SourceNonce}, root: bridge.RootIdentity{SourceDomain: domain}}
-				members = append(members, batchMember{job, raw, commit})
+				members = append(members, batchMember{job, raw, commit, env.SourceFee.ServiceGasUnits})
 			}
 		}
 	}

@@ -536,47 +536,170 @@ func TestSignedBridgeArchive(t *testing.T) {
 		t.Cleanup(server.Close)
 		return pool, server.URL
 	}
-	if cfg.Indexed != nil && len(raws) == 1 {
-		if envelope.MessageType == bridge.AssetTransferKind {
-			t.Run("capped single preserves queue progress", func(t *testing.T) {
+	if cfg.Indexed != nil && (method.Sig == scheduler.ExecuteSignature || !mixed && len(batch.Ranges) == 2) {
+		// Use the single asset proof, or the last Generic range (nonce 3)
+		// beyond the first discovery page. Both batch selectors accept one leaf.
+		for _, selector := range []string{"executeRange", "executeMessages"} {
+			t.Run("prepared single "+selector, func(t *testing.T) {
 				check := func(err error) {
 					t.Helper()
 					if err != nil {
 						t.Fatal(err)
 					}
 				}
-				sc, idx, permit := cfg, *cfg.Indexed, p
-				sc.JournalRoot, idx.Queue, idx.ScanLimit = t.TempDir(), t.TempDir(), 1
-				sc.Indexed = &idx
-				initAccount(sc)
-				permit.AllowAutoReplace, permit.AllowRebroadcast = true, false
-				_, sc.RPC = freshPool(t, false, nil)
-				w := worker{cfg: sc, permit: write("capped.json", permit), out: io.Discard, diagnostics: io.Discard}
-				check(w.open(ctx))
-				defer w.client.Close()
-				defer func() { _ = w.manager.Close() }()
-				_, view, err := w.head(ctx)
-				check(err)
-				w.manager.Policy.StaleAfter, w.manager.Policy.BumpCooldown = 0, 0
-				now := time.Now()
-				check(w.scan(ctx, w.manager, view, archived.Nonce(), nil, nil, now))
-				if err = w.scan(ctx, w.manager, view, archived.Nonce(), nil, nil, now.Add(time.Second)); !errors.Is(err, txmanager.ErrFeeCap) {
-					t.Fatal("missing replacement ceiling", err)
+				var root scheduler.RootInput
+				var part scheduler.MessageRange
+				var proof originProof
+				if len(batch.Ranges) == 2 {
+					root, part = batch.Roots[1], batch.Ranges[1]
+					part.RootIndex = 0
+					if len(root.AuthenticationEvidence) != 0 {
+						values, err := w.method.Inputs[1:2].Unpack(root.AuthenticationEvidence)
+						check(err)
+						proof = *abi.ConvertType(values[0], new(originProof)).(*originProof)
+					}
+				} else {
+					args, err := method.Inputs.Unpack(archived.Data()[4:])
+					check(err)
+					root.Identity = *abi.ConvertType(args[0], new(bridge.RootIdentity)).(*bridge.RootIdentity)
+					proof = *abi.ConvertType(args[1], new(originProof)).(*originProof)
+					if proof.OriginIdentity != (common.Hash{}) {
+						root.AuthenticationEvidence, err = w.method.Inputs[1:2].Pack(proof)
+						check(err)
+					}
+					part = scheduler.MessageRange{StartNonce: envelope.SourceNonce, Envelopes: raws, AuxiliaryHashes: args[3].([][32]byte)}
 				}
+				method := receiver.Methods[selector]
+				var data []byte
+				var err error
+				if selector == "executeRange" {
+					data, err = method.Inputs.Pack(root.Identity, proof, part.Envelopes, part.AuxiliaryHashes)
+				} else {
+					data, err = method.Inputs.Pack(scheduler.ExecutionBatch{Roots: []scheduler.RootInput{root}, Ranges: []scheduler.MessageRange{part}})
+				}
+				check(err)
+				task := preparedPermit
+				task.Tasks = []scheduler.Task{{Call: scheduler.Prepared{To: cfg.Dispatcher, Data: append(method.ID, data...)}}}
+				sc, idx, permit := cfg, *cfg.Indexed, p
+				sc.JournalRoot, sc.Indexed = t.TempDir(), nil
+				idx.Queue, idx.ScanLimit = t.TempDir(), 1
+				initAccount(sc)
+				first, url := freshPool(t, false, nil)
+				sc.RPC = url
+				var diag bytes.Buffer
+				signer := worker{cfg: sc, permit: write("single-task.json", task), out: io.Discard, diagnostics: &diag}
+				check(signer.open(ctx))
+				signer.manager.Policy.Backoff = 0
+				_, view, err := signer.head(ctx)
+				check(err)
+				err = signer.prepared(ctx, signer.manager, view, archived.Nonce())
+				signer.client.Close()
+				check(errors.Join(err, signer.manager.Close()))
+				_, signed, _, err := first.PendingAccount(sender)
+				if err != nil || len(signed) != 1 {
+					t.Fatal("missing Prepared single", err, diag.String())
+				}
+				empty, url := freshPool(t, true, nil)
+				sc.RPC, sc.Indexed, permit.AllowRebroadcast = url, &idx, true
+				replay := worker{cfg: sc, permit: write("single-index.json", permit), out: io.Discard, diagnostics: io.Discard}
+				check(replay.open(ctx))
+				defer replay.client.Close()
+				defer func() { _ = replay.manager.Close() }()
+				replay.manager.Policy.Backoff = 0
+				n, err := replay.manager.Reconcile(ctx, view)
+				check(err)
+				check(replay.scan(ctx, replay.manager, view, n, nil, nil, time.Now()))
 				q, err := scheduler.OpenQueue(idx.Queue, sc.Domain)
 				check(err)
 				defer func() { _ = q.Close() }()
-				rows, err := q.Ready(envelope.SourceDomain, now.Add(time.Second), 1)
-				check(err)
-				if len(rows) != 1 || rows[0].Nonce != 1 {
-					t.Fatal("capped message blocked next row", rows)
+				held, err := q.ReservedBatch(n)
+				if err != nil || len(held) != 1 || held[0].Due.Nonce != part.StartNonce || held[0].Domain != root.Identity.SourceDomain {
+					t.Fatal("lost journal position", part.StartNonce, held, err)
 				}
-				rows, err = q.Ready(envelope.SourceDomain, now.Add(time.Minute), 2)
+				r, err := replay.manager.Record(n)
 				check(err)
-				if len(rows) != 2 || rows[1].Nonce != 0 || rows[1].TransactionNonce == nil || *rows[1].TransactionNonce != archived.Nonce() || rows[1].ProposedMessage != commitments.MessageID {
-					t.Fatal("capped message lost its binding", rows)
+				if empty.PooledTransaction(signed[0].Hash()) == nil || len(r.Versions) != 1 || r.Versions[0].SigningAttempts != 1 || r.Versions[0].Attempts != 2 {
+					t.Fatal("missing exact replay", replay.recovery)
 				}
 			})
+		}
+	}
+	if cfg.Indexed != nil && len(raws) == 1 {
+		if envelope.MessageType == bridge.AssetTransferKind {
+			for _, mode := range []string{"replacement", "replay"} {
+				t.Run("capped single preserves queue progress/"+mode, func(t *testing.T) {
+					check := func(err error) {
+						t.Helper()
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+					sc, idx, permit := cfg, *cfg.Indexed, p
+					sc.JournalRoot, idx.Queue, idx.ScanLimit = t.TempDir(), t.TempDir(), 1
+					sc.Indexed = &idx
+					initAccount(sc)
+					permit.AllowAutoReplace, permit.AllowRebroadcast = true, false
+					first, url := freshPool(t, false, nil)
+					sc.RPC = url
+					w := worker{cfg: sc, permit: write("capped.json", permit), out: io.Discard, diagnostics: io.Discard}
+					check(w.open(ctx))
+					defer w.client.Close()
+					defer func() { _ = w.manager.Close() }()
+					_, view, err := w.head(ctx)
+					check(err)
+					w.manager.Policy.Backoff, w.manager.Policy.StaleAfter, w.manager.Policy.BumpCooldown = 0, 0, 0
+					now := time.Now()
+					check(w.scan(ctx, w.manager, view, archived.Nonce(), nil, nil, now))
+					// Carry an outstanding I/O failure through the price refusal
+					// and a subsequent observation-only restart.
+					q, err := scheduler.OpenQueue(idx.Queue, sc.Domain)
+					check(err)
+					check(q.RetryBatch(archived.Nonce(), now.Add(time.Second)))
+					check(q.Close())
+					if mode == "replay" {
+						if first.PooledTransaction(archived.Hash()) == nil {
+							t.Fatal("missing initial send")
+						}
+						w.client.Close()
+						check(w.manager.Close())
+						empty, url := freshPool(t, false, nil)
+						w.cfg.RPC = url
+						permit.AllowRebroadcast, permit.AllowAutoReplace = true, false
+						permit.FeeCapWei = new(big.Int).Sub(p.FeeCapWei, big.NewInt(1))
+						w.permit = write("narrow.json", permit)
+						check(w.open(ctx))
+						defer w.client.Close()
+						w.manager.Policy.Backoff = 0
+						_, err = w.manager.Reconcile(ctx, view)
+						check(err)
+						defer func() {
+							if empty.PooledTransaction(archived.Hash()) != nil {
+								t.Error("replayed above the current fee limit")
+							}
+						}()
+					}
+					if err = w.scan(ctx, w.manager, view, archived.Nonce(), nil, nil, now.Add(time.Second)); !errors.Is(err, txmanager.ErrFeeCap) {
+						t.Fatal("missing fee ceiling", err)
+					}
+					outage := errors.New("balance unavailable")
+					if err = w.scan(ctx, w.manager, view, archived.Nonce(), nil, outage, now.Add(2*time.Second)); !errors.Is(err, outage) {
+						t.Fatal("missing balance error", err)
+					}
+					q, err = scheduler.OpenQueue(idx.Queue, sc.Domain)
+					check(err)
+					defer func() { _ = q.Close() }()
+					rows, err := q.Ready(envelope.SourceDomain, now.Add(time.Second), 1)
+					check(err)
+					if len(rows) != 1 || rows[0].Nonce != 1 {
+						t.Fatal("capped message blocked next row", rows)
+					}
+					rows, err = q.Ready(envelope.SourceDomain, now.Add(time.Minute), 2)
+					check(err)
+					if len(rows) != 2 || rows[1].Nonce != 0 || rows[1].Failures != 1 || rows[1].At != uint64(now.Add(6*time.Second).UnixMilli()) || rows[1].TransactionNonce == nil || *rows[1].TransactionNonce != archived.Nonce() || rows[1].ProposedMessage != commitments.MessageID {
+						t.Fatal("capped message lost its binding", rows)
+					}
+				})
+			}
 		}
 		for _, replace := range []bool{false, true} {
 			name := "single replay without root opening"
@@ -984,7 +1107,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 			if err != nil || len(ready) != 1 {
 				t.Fatal("wrong number of submissions after splitting", bound, err)
 			}
-			messages, err := w.decodeCall(scheduler.Prepared{To: cfg.Dispatcher, Data: ready[0].Data()}, envelope.SourceFee.ServiceGasUnits)
+			messages, err := w.decodeCall(w.cfg.Source, scheduler.Prepared{To: cfg.Dispatcher, Data: ready[0].Data()}, envelope.SourceFee.ServiceGasUnits)
 			want := 1
 			if method.Sig == scheduler.ExecuteMessagesSignature {
 				want = 2
@@ -1006,6 +1129,43 @@ func TestSignedBridgeArchive(t *testing.T) {
 		t.Fatal(err)
 	}
 	var recoveredQueues []string
+	if cfg.Indexed != nil && len(raws) == 1 && envelope.MessageType == bridge.AssetTransferKind {
+		// Put the signed asset behind the other asset, then include it
+		// before the next scan. Check its full receipt with the other queues.
+		idx, permit := *cfg.Indexed, p
+		idx.Queue, idx.ScanLimit = t.TempDir(), 1
+		recoveredQueues = append(recoveredQueues, idx.Queue)
+		t.Run("active single outside scan page", func(t *testing.T) {
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			now := time.Now()
+			q, err := scheduler.OpenQueue(idx.Queue, cfg.Domain)
+			check(err)
+			check(q.Discover(envelope.SourceDomain, 2, 2, now.Add(-time.Minute)))
+			rows, err := q.Ready(envelope.SourceDomain, now, 2)
+			check(err)
+			check(q.Update(envelope.SourceDomain, rows[0], &now, nil, nil))
+			check(q.Close())
+			permit.AllowAutoReplace, permit.AllowRebroadcast = true, false
+			active := worker{cfg: cfg, permit: write("active.json", permit), out: io.Discard, diagnostics: io.Discard}
+			active.cfg.Indexed = &idx
+			check(active.open(ctx))
+			defer active.client.Close()
+			defer func() { _ = active.manager.Close() }()
+			active.manager.Policy.StaleAfter, active.manager.Policy.BumpCooldown = 0, 0
+			_, view, err := active.head(ctx)
+			check(err)
+			n, err := active.manager.Reconcile(ctx, view)
+			check(err)
+			if err = active.scan(ctx, active.manager, view, n, nil, nil, now); !errors.Is(err, txmanager.ErrFeeCap) {
+				t.Fatal("missing replacement ceiling outside scan page", err)
+			}
+		})
+	}
 	if cfg.Indexed != nil && len(raws) > 1 {
 		t.Run("changed proposal before batch recovery", func(t *testing.T) {
 			check := func(e error) {
@@ -1156,7 +1316,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 			if err != nil || len(pending) != 1 || pending[0].Nonce() != archived.Nonce() || pending[0].GasFeeCap().Cmp(bump.FeeCapWei) > 0 || pending[0].GasFeeCap().Cmp(archived.GasFeeCap()) <= 0 || pending[0].GasTipCap().Cmp(archived.GasTipCap()) <= 0 {
 				t.Fatal("expected the authorized same-nonce fee replacement", err)
 			}
-			replaced, err := w.decodeCall(scheduler.Prepared{To: cfg.Dispatcher, Data: pending[0].Data()}, envelope.SourceFee.ServiceGasUnits)
+			replaced, err := w.decodeCall(w.cfg.Source, scheduler.Prepared{To: cfg.Dispatcher, Data: pending[0].Data()}, envelope.SourceFee.ServiceGasUnits)
 			if err != nil || len(replaced) != len(raws) {
 				t.Fatal("replacement did not preserve the complete batch", err)
 			}
@@ -1476,7 +1636,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 					t.Fatal("wrong batch retry", rows)
 				}
 			})
-			t.Run("active batch preserves earlier receipts", func(t *testing.T) {
+			checkActive := func(t *testing.T, single bool) {
 				check := func(e error) {
 					t.Helper()
 					if e != nil {
@@ -1490,19 +1650,23 @@ func TestSignedBridgeArchive(t *testing.T) {
 				observer.manager = m
 				observer.recovery = txmanager.Replay
 				check(observer.settle(ctx, archived.Nonce(), io.Discard))
-				// Recover the first two positions as one request. The third
-				// message has an independent receipt behind an unsigned prefix.
-				prefix := batch
-				prefix.Roots, prefix.Ranges = batch.Roots[:1], batch.Ranges[:1]
-				data, e := method.Inputs.Pack(prefix)
+				record, e := m.Record(archived.Nonce())
+				check(e)
+				frozen := record.Intent.Messages[:2]
+				request := scheduler.ExecutionBatch{Roots: batch.Roots[:1], Ranges: batch.Ranges[:1]}
+				if single {
+					frozen = record.Intent.Messages[2:]
+					part := batch.Ranges[1]
+					part.RootIndex = 0
+					request = scheduler.ExecutionBatch{Roots: batch.Roots[1:], Ranges: []scheduler.MessageRange{part}}
+				}
+				data, e := method.Inputs.Pack(request)
 				check(e)
 				next := archived.Nonce() + 1
 				tx := types.NewTx(&types.DynamicFeeTx{Nonce: next, ChainID: cfg.Domain.ChainID, To: &cfg.Dispatcher, Data: append(method.ID, data...)})
 				wire, e := tx.MarshalBinary()
 				check(e)
-				record, e := m.Record(archived.Nonce())
-				check(e)
-				pending := txmanager.Record{Intent: txmanager.Intent{Messages: record.Intent.Messages[:2]}, Versions: []txmanager.Version{{Unsigned: wire}}}
+				pending := txmanager.Record{Intent: txmanager.Intent{Messages: frozen}, Versions: []txmanager.Version{{Unsigned: wire}}}
 				last, lastID, e := bridge.DecodeAppended(cfg.Source, raws[2])
 				check(e)
 				x, e := indexer.Open(idx.Directory)
@@ -1513,11 +1677,20 @@ func TestSignedBridgeArchive(t *testing.T) {
 				check(q.Discover(d, last.SourceNonce+1, last.SourceNonce+1, future))
 				rows, e := q.Ready(d, future, 8)
 				check(e)
-				// The first binding is not due when recovery takes ownership.
 				later := future.Add(time.Hour)
 				prior := archived.Nonce()
-				check(q.Update(d, rows[envelope.SourceNonce], &later, &prior, nil))
-				check(q.Update(d, rows[last.SourceNonce], &future, &prior, nil))
+				want := []common.Hash{commitments.MessageID}
+				if single {
+					// During a single-message retry delay, page past unbound
+					// position 0 to settle the earlier receipt at position 1.
+					check(q.Reserve([]scheduler.Reservation{{Domain: d, Due: rows[last.SourceNonce]}}, later, next))
+					check(q.Update(d, rows[envelope.SourceNonce], &future, &prior, nil))
+				} else {
+					// The first binding is not due when recovery takes ownership.
+					check(q.Update(d, rows[envelope.SourceNonce], &later, &prior, nil))
+					check(q.Update(d, rows[last.SourceNonce], &future, &prior, nil))
+					want = append(want, lastID.MessageID)
+				}
 				for range 5 {
 					round := scanRound{worker: &observer, index: x, queue: q, manager: m, view: view, nonce: next, pending: pending, now: future, receipts: make(map[uint64]receiptReport), permission: scheduler.Permission{MaxMessages: 1}}
 					check(round.resolveOrigin(ctx))
@@ -1533,16 +1706,18 @@ func TestSignedBridgeArchive(t *testing.T) {
 				defer func() { _ = q.Close() }()
 				held, e := q.ReservedBatch(next)
 				check(e)
-				if len(held) != 2 {
-					t.Fatal("lost active batch", held)
+				if len(held) != len(frozen) || single && held[0].Due.At != uint64(later.UnixMilli()) {
+					t.Fatal("lost pending reservation or retry deadline", held)
 				}
-				for _, id := range []common.Hash{commitments.MessageID, lastID.MessageID} {
+				for _, id := range want {
 					settled, e := q.Settled(archived.Hash(), id)
 					if e != nil || settled.Block != view.Block.Hash() || settled.Message != id {
 						t.Error("lost old settlement", id, e)
 					}
 				}
-			})
+			}
+			t.Run("active batch preserves earlier receipts", func(t *testing.T) { checkActive(t, false) })
+			t.Run("active single preserves earlier receipts", func(t *testing.T) { checkActive(t, true) })
 		}
 		for _, recoveredQueue := range recoveredQueues {
 			recovered := w

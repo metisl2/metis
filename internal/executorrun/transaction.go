@@ -134,8 +134,11 @@ func (w *worker) spendingQuote(ctx context.Context, view txmanager.View, intent 
 	if !w.recovery.Permitted(p.AllowRebroadcast, p.AllowAutoReplace) {
 		return nil, errors.New("recovery permission revoked")
 	}
-	if intent.Authorization != p.Authorization || intent.Profile != w.cfg.ProtocolProfile || len(intent.Messages) == 0 || tx.To() == nil || tx.Value().Sign() != 0 || tx.Gas() > p.GasLimit || tx.GasFeeCap().Cmp(p.FeeCapWei) > 0 || tx.GasTipCap().Cmp(p.TipCapWei) > 0 {
+	if intent.Authorization != p.Authorization || intent.Profile != w.cfg.ProtocolProfile || len(intent.Messages) == 0 || tx.To() == nil || tx.Value().Sign() != 0 {
 		return nil, errors.New("transaction exceeds operator permission")
+	}
+	if tx.Gas() > p.GasLimit || tx.GasFeeCap().Cmp(p.FeeCapWei) > 0 || tx.GasTipCap().Cmp(p.TipCapWei) > 0 {
+		return nil, txmanager.ErrFeeCap
 	}
 	head, current, err := w.head(ctx)
 	if err != nil {
@@ -197,7 +200,7 @@ func (w *worker) permittedMessages(p scheduler.Permission, intent txmanager.Inte
 		if !bytes.Equal(operation.Call.Data, tx.Data()) {
 			continue
 		}
-		messages, err := w.decodeCall(operation.Call, operation.AssetServiceGas)
+		messages, err := w.decodeCall(w.cfg.Source, operation.Call, operation.AssetServiceGas)
 		if err != nil {
 			return nil, err
 		}
@@ -208,14 +211,14 @@ func (w *worker) permittedMessages(p scheduler.Permission, intent txmanager.Inte
 	return nil, errors.New("message has no current spending permission")
 }
 
-func (w *worker) decodeCall(call scheduler.Prepared, units uint64) ([]scheduler.Message, error) {
+func (w *worker) decodeCall(source bridge.SourceDomain, call scheduler.Prepared, units uint64) ([]scheduler.Message, error) {
 	if w.batchMethod.Sig == scheduler.ExecuteMessagesSignature && bytes.HasPrefix(call.Data, w.batchMethod.ID) {
 		return scheduler.DecodeBatch(w.batchMethod, w.sources(), w.cfg.Dispatcher, call)
 	}
 	if w.rangeMethod.Sig != "" && bytes.HasPrefix(call.Data, w.rangeMethod.ID) {
-		return scheduler.DecodeRange(w.rangeMethod, w.cfg.Source, w.cfg.Dispatcher, call)
+		return scheduler.DecodeRange(w.rangeMethod, source, w.cfg.Dispatcher, call)
 	}
-	msg, err := scheduler.Decode(w.method, w.cfg.Source, w.cfg.Dispatcher, call, units)
+	msg, err := scheduler.Decode(w.method, source, w.cfg.Dispatcher, call, units)
 	if err != nil {
 		return nil, err
 	}
@@ -600,7 +603,7 @@ func (w *worker) prepared(ctx context.Context, manager *txmanager.Manager, view 
 	}
 	var jobs []job
 	for _, operation := range p.Tasks {
-		msg, err := w.decodeCall(operation.Call, operation.AssetServiceGas)
+		msg, err := w.decodeCall(w.cfg.Source, operation.Call, operation.AssetServiceGas)
 		if err != nil {
 			return err
 		}
