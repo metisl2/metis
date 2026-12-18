@@ -957,6 +957,35 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		})
 		return &a, permit
 	}
+	checkRoundStatus := func(t *testing.T, a *account, want string) {
+		t.Helper()
+		path := filepath.Join(a.JournalRoot, "status.json")
+		monitor, err := telemetry.StartWorker("", path, "publisher")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer monitor.Close()
+		before := backend.broadcasts
+		var after string
+		err = a.round(ctx, &Task{BatchID: id}, &after, monitor)
+		if e := a.publishStatus(monitor, err); e != nil {
+			t.Fatal(e)
+		}
+		status, e := jsonfile.Read[struct {
+			CanSend, CanObserve bool
+			LastError           string
+		}](path)
+		if e != nil || !status.CanObserve || status.CanSend != (want == "") || status.LastError != want || backend.broadcasts != before {
+			t.Errorf("expected status %q without broadcasting, got %+v, round %v, read %v", want, status, err, e)
+		}
+		if want != "" {
+			out := httptest.NewRecorder()
+			monitor.ServeHTTP(out, httptest.NewRequest("GET", "/metrics", nil))
+			if !strings.Contains(out.Body.String(), fmt.Sprintf("metis_worker_blocked{service=%q,reason=%q} 1", "publisher", want)) {
+				t.Errorf("missing blocked metric for %q", want)
+			}
+		}
+	}
 	t.Run("finalize peer during balance outage", func(t *testing.T) {
 		worker, permit := newAccount(t)
 		approve(t, worker, permit)
@@ -989,6 +1018,59 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		}
 		if err := waiting.load(worker.manager); err != nil || waiting.Nonce != nil || waiting.Included == nil || waiting.Included.TxHash != external.Hash() {
 			t.Fatal("lost peer coverage", err)
+		}
+	})
+	t.Run("watch retirement checkpoints finality before restart", func(t *testing.T) {
+		a, _ := newAccount(t)
+		defer func() { backend.head, backend.reorgAtFinal, backend.logs = nil, nil, nil }()
+		backend.head = &types.Header{ParentHash: header.Hash(), Number: big.NewInt(11), Difficulty: new(big.Int), BaseFee: big.NewInt(1)}
+		a.view.Head = backend.head
+		tip := txmanager.View{Block: backend.head}
+		next, err := a.manager.Reconcile(ctx, tip) // finalized at 10
+		if err != nil {
+			t.Fatal(err)
+		}
+		peer := backend.receipts[external.Hash()]
+		defer func() { backend.receipts[external.Hash()] = peer }()
+		carrier := entry
+		carrier.BlockNumber, carrier.BlockHash = 11, backend.head.Hash()
+		backend.logs = []types.Log{carrier}
+		backend.receipts[external.Hash()] = &types.Receipt{TxHash: external.Hash(), Status: types.ReceiptStatusSuccessful, BlockNumber: backend.head.Number, BlockHash: carrier.BlockHash, Logs: []*types.Log{&carrier}}
+		waiting := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: view.SettlementTarget, BlobHashes: hashes}
+		if err := waiting.saveTracked(a.manager, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.process(ctx, Task{BatchID: id}, next, nil, txmanager.Operation{}); err != nil {
+			t.Fatal(err)
+		}
+		if key, err := a.manager.NextTask(""); err != nil || key != waiting.key() || a.task.Included == nil {
+			t.Fatal("lost watch before carrier finality", key, err)
+		}
+		backend.reorgAtFinal = backend.head // finalized advances to 11 during observation
+		if err := a.process(ctx, Task{BatchID: id}, next, nil, txmanager.Operation{}); err != nil {
+			t.Fatal(err)
+		}
+		if key, err := a.manager.NextTask(""); err != nil || key != "" || a.task.Included == nil {
+			t.Fatal("finalized carrier still watched", key, err)
+		}
+		if err := a.manager.Close(); err != nil {
+			t.Fatal(err)
+		}
+		a.manager, err = txmanager.Open(a.JournalRoot, domain, client, signer, a.authorize)
+		if err != nil {
+			t.Fatal(err)
+		}
+		backend.reorgAtFinal = nil
+		if _, err := a.manager.Reconcile(ctx, tip); !errors.Is(err, txmanager.ErrNewView) {
+			t.Error("accepted lagging finalized tag after watch retirement", err)
+		}
+		backend.head = types.CopyHeader(backend.head)
+		backend.head.Extra = []byte("conflicting finalized block")
+		if _, err := a.manager.Reconcile(ctx, txmanager.View{Block: backend.head}); !errors.Is(err, txmanager.ErrReorg) {
+			t.Error("missed finalized fork after watch retirement", err)
+		}
+		if f, err := a.manager.Frozen(); err != nil || f == nil || f.Reason != "history_conflict" {
+			t.Fatal("missing finality freeze", f, err)
 		}
 	})
 	t.Run("peer reorg during finality check", func(t *testing.T) {
@@ -1129,27 +1211,10 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		t.Run("exhausted signing status", func(t *testing.T) {
 			m.Policy.MaxSignAttempts = 1
 			defer func() { m.Policy.MaxSignAttempts = 2 }()
-			path := filepath.Join(a.JournalRoot, "status.json")
-			monitor, err := telemetry.StartWorker("", path, "publisher")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer monitor.Close()
-			var after string
-			err = a.round(ctx, &Task{BatchID: id}, &after, monitor)
-			if e := a.publishStatus(monitor, err); e != nil {
-				t.Fatal(e)
-			}
-			status, e := jsonfile.Read[struct {
-				CanSend, CanObserve bool
-				LastError           string
-			}](path)
-			if e != nil || !status.CanObserve || status.CanSend || status.LastError != "sign_attempts_exhausted" || backend.broadcasts != before {
-				t.Fatal("incorrect status at attempt limit", status, err, e)
-			}
+			checkRoundStatus(t, a, "sign_attempts_exhausted")
 		})
 		backend.logs = []types.Log{entry}
-		check(a.process(ctx, Task{BatchID: id}, nonce, nil, txmanager.Operation{}))
+		checkRoundStatus(t, a, "operator_recovery_required")
 		r, e := m.Record(nonce)
 		check(e)
 		exposure := r.PendingExposure().OperatingTotalWei
@@ -1324,8 +1389,8 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			}
 			permit.AllowAutoReplace = false
 			approve(t, a, permit)
-			if err := resume(); err != nil || backend.broadcasts != before {
-				t.Fatal("bump without permission", err)
+			if err := resume(); !errors.Is(err, txmanager.ErrFeeCap) || backend.broadcasts != before {
+				t.Fatal("expected fee block without bump permission", err)
 			}
 			permit.AllowAutoReplace = true
 			approve(t, a, permit)
@@ -1790,7 +1855,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			t.Fatal("fresh authorization", e)
 		}
 	})
-	t.Run("retire retry then orphan both carriers", func(t *testing.T) {
+	testFailedRound := func(t *testing.T, finalizeFork bool) {
 		check := func(err error) {
 			t.Helper()
 			if err != nil {
@@ -1821,7 +1886,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if next != nonce+1 {
 			t.Fatal("failed receipt did not advance cursor", next)
 		}
-		t.Run("local inclusion reorg during finality check", func(t *testing.T) {
+		if finalizeFork {
 			// The peer carrier at 10 survives while the failed local
 			// transaction at 11 disappears before the finalized read.
 			defer func() { backend.head, backend.reorgAtFinal, backend.logs = head, nil, nil }()
@@ -1833,7 +1898,8 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			if !errors.Is(err, errViewChanged) || e != nil || key != a.task.key() || a.task.Included == nil || a.task.Included.TxHash != external.Hash() {
 				t.Fatal("lost watch after local reorg", key, err, e)
 			}
-		})
+			return
+		}
 		permit.Authorization = common.Hash{2}
 		approve(t, a, permit)
 		a.manager.BeforeBroadcast = denyBroadcast
@@ -1957,7 +2023,10 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if backend.broadcasts != before+1 || !bytes.Equal(backend.raw, old.Raw) || a.task.Included != nil {
 			t.Fatal("failed to restore original signed blob")
 		}
-	})
+	}
+	// The finalized fork and the reversible branches require separate journals.
+	t.Run("local inclusion reorg during finality check", func(t *testing.T) { testFailedRound(t, true) })
+	t.Run("retire retry then orphan both carriers", func(t *testing.T) { testFailedRound(t, false) })
 	t.Run("coverage on a different target", func(t *testing.T) {
 		a, permit := newAccount(t)
 		approve(t, a, permit)
@@ -2013,6 +2082,13 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		}
 		defer conn.Close()
 		a.client = ethclient.NewClient(conn)
+		if err := a.manager.Close(); err != nil {
+			t.Fatal(err)
+		}
+		a.manager, err = txmanager.Open(a.JournalRoot, domain, a.client, signer, a.authorize)
+		if err != nil {
+			t.Fatal(err)
+		}
 		backend.logs = []types.Log{entry}
 		if err := a.round(ctx, nil, &after, monitor); !errors.Is(err, txmanager.ErrBusy) {
 			t.Fatal("missing cross-target send restriction", err)
@@ -2055,6 +2131,32 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			if txmanager.Reason(err) != "fee_cap" || backend.broadcasts != before {
 				t.Errorf("%s limit did not block recovery with fee_cap: %v", limit, err)
 			}
+		}
+	})
+	t.Run("fee block after archive failure", func(t *testing.T) {
+		a, permit := newAccount(t)
+		approve(t, a, permit)
+		a.manager.BeforeBroadcast = denyBroadcast
+		if err := a.task.save(a.manager); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.manager.Submit(ctx, v, intent, build(2), false); !errors.Is(err, txmanager.ErrArchive) {
+			t.Fatal(err)
+		}
+		defer func() { backend.head, backend.blobBase = nil, 0 }()
+		backend.blobBase = 3
+		checkRoundStatus(t, a, "fee_cap")
+		permit.AllowAutoReplace = true
+		approve(t, a, permit)
+		a.manager.Policy.BumpCooldown = time.Hour
+		checkRoundStatus(t, a, "") // A replacement is possible after cooldown.
+		backend.blobBase = 1
+		backend.head = &types.Header{ParentHash: header.Hash(), Number: big.NewInt(11), Difficulty: new(big.Int), BaseFee: big.NewInt(3)}
+		a.manager.Policy.MaxAutoReplacements = 0
+		checkRoundStatus(t, a, "fee_cap")
+		r, err := a.manager.Record(nonce)
+		if err != nil || r.HasBroadcastAttempt() || len(r.Versions) != 1 || len(r.Versions[0].Raw) == 0 {
+			t.Fatal("fee wait changed the unbroadcast signature", err)
 		}
 	})
 	t.Run("fee rise before first broadcast", func(t *testing.T) {

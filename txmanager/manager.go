@@ -748,7 +748,7 @@ func (m *Manager) chainNonce(ctx context.Context, view View) (uint64, error) {
 		return 0, err
 	}
 	if m.domain.AllowReorg {
-		if err = m.observeEthereumFinality(ctx, view); err != nil {
+		if _, err = m.observeEthereumFinality(ctx, view); err != nil {
 			return 0, err
 		}
 	}
@@ -792,6 +792,9 @@ func (m *Manager) rewind(ctx context.Context, view View, observed uint64) (uint6
 		}
 		if !m.domain.AllowReorg {
 			return 0, ErrReorg
+		}
+		if m.readOnly {
+			return 0, errors.New("prior inclusion changed, reconcile the account before preview")
 		}
 		if err = m.canonical(ctx, view); err != nil {
 			return 0, err
@@ -874,13 +877,35 @@ func (m *Manager) findInclusion(ctx context.Context, view View, versions []Versi
 	return nil, incomplete
 }
 
-// The Ethereum adapter supplies an authenticated finalized head. A rollback
-// across that anchor freezes the domain even if no monitored nonce changed.
-func (m *Manager) observeEthereumFinality(ctx context.Context, view View) error {
+// CheckpointEthereumFinality returns a durable finalized height for retiring
+// publication watches. The tag may have advanced since nonce reconciliation.
+func (m *Manager) CheckpointEthereumFinality(ctx context.Context, view View) (uint64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.readOnly || !m.domain.AllowReorg {
+		return 0, errors.New("finality checkpoint requires a writable Ethereum account")
+	}
+	if err := m.canonical(ctx, view); err != nil {
+		return 0, err
+	}
+	height, err := m.observeEthereumFinality(ctx, view)
+	return height, m.freezeConflict(ctx, view, err)
+}
+
+func (m *Manager) observeEthereumFinality(ctx context.Context, view View) (uint64, error) {
 	final, err := m.chain.HeaderByNumber(ctx, big.NewInt(int64(gethrpc.FinalizedBlockNumber)))
 	if err != nil {
-		return err
+		return 0, err
 	}
+	if err := m.checkpoint(ctx, view, final); err != nil {
+		return 0, err
+	}
+	return final.Number.Uint64(), nil
+}
+
+// The Ethereum adapter supplies an authenticated finalized head. A rollback
+// across that anchor freezes the domain even if no monitored nonce changed.
+func (m *Manager) checkpoint(ctx context.Context, view View, final *types.Header) error {
 	if final.Number.Cmp(view.Block.Number) > 0 {
 		return ErrNewView
 	}

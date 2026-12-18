@@ -13,7 +13,6 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient"
-	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/holiman/uint256"
 
 	"github.com/metisl2/metis/da"
@@ -334,16 +333,21 @@ func (a *account) observe(ctx context.Context, o *publicationObservation) error 
 
 // A lost response leaves no signed predecessor for a fee bump. Retry
 // only the frozen digest, then let a later round price any replacement.
-func (a *account) planRecovery(p Permission, r txmanager.Record, old *types.Transaction, blob *big.Int) {
+func (a *account) planRecovery(p Permission, r txmanager.Record, old *types.Transaction, blob *big.Int) error {
 	overBase := a.view.Head.BaseFee.Cmp(old.GasFeeCap()) > 0 || blob.Cmp(old.BlobGasFeeCap()) > 0
+	last := r.Versions[len(r.Versions)-1]
 	if !a.manual {
-		a.action = r.Decide(time.Now(), a.manager.Policy, p.AllowRebroadcast, p.AllowAutoReplace, overBase)
+		policy := a.manager.Policy
+		a.action = r.Decide(time.Now(), policy, p.AllowRebroadcast, p.AllowAutoReplace, overBase)
+		if a.action == txmanager.Wait && overBase && len(last.Raw) != 0 && len(last.History) == 0 && !r.CanAutoReplace(policy, p.AllowAutoReplace) {
+			return txmanager.ErrFeeCap
+		}
 	}
 	switch a.action {
 	case txmanager.ActionResumeSigning, txmanager.Resume, txmanager.ResumeReplacement:
-		last := r.Versions[len(r.Versions)-1]
 		a.signatureOnly = overBase && len(last.Raw) == 0 && last.SigningAttempts > 0
 	}
+	return nil
 }
 
 func (a *account) prepare(ctx context.Context, n uint64, p Permission, r txmanager.Record) (*types.Transaction, error) {
@@ -366,7 +370,9 @@ func (a *account) prepare(ctx context.Context, n uint64, p Permission, r txmanag
 		return nil, err
 	}
 	if old != nil {
-		a.planRecovery(p, r, old, blob)
+		if err := a.planRecovery(p, r, old, blob); err != nil {
+			return nil, err
+		}
 		if a.action != txmanager.Replace {
 			return old, nil
 		}
@@ -474,6 +480,12 @@ func (a *account) process(ctx context.Context, t Task, next uint64, reconcileErr
 	}
 	if o.Included != nil && !a.manual {
 		if o.Nonce != nil && r.Included == nil {
+			// Peer coverage stops automatic signing and sending. An unexposed
+			// nonce cannot clear by waiting for a local receipt.
+			if !r.HasBroadcastAttempt() {
+				last := r.Versions[len(r.Versions)-1]
+				o.operatorRecoveryRequired = last.CheckSignLimit(m.Policy) == nil
+			}
 			return nil
 		}
 		if a.rotating {
@@ -494,12 +506,11 @@ func (a *account) process(ctx context.Context, t Task, next uint64, reconcileErr
 // Finality may have advanced on a different branch since observe. Retire
 // the watch only if both the carrier and any local charge survived.
 func (a *account) finalizedCoverage(ctx context.Context, local *txmanager.Inclusion) (bool, error) {
-	final, err := a.client.HeaderByNumber(ctx, big.NewInt(int64(rpc.FinalizedBlockNumber)))
+	height, err := a.manager.CheckpointEthereumFinality(ctx, txmanager.View{Block: a.view.Head})
 	if err != nil {
 		return false, err
 	}
 	carrier := a.task.Included
-	height := final.Number.Uint64()
 	if height < carrier.BlockNumber || local != nil && height < local.Height {
 		return false, nil
 	}

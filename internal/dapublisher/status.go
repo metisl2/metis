@@ -69,6 +69,9 @@ type publicationObservation struct {
 	Included               *inclusionObservation
 	PastInclusions         []inclusionObservation
 	LastCheckedAt          time.Time
+
+	// Derived from this round's coverage and local nonce, never journaled.
+	operatorRecoveryRequired bool
 }
 
 func (o *publicationObservation) key() string {

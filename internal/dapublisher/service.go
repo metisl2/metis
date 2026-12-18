@@ -263,7 +263,11 @@ func (a *account) publishStatus(monitor *telemetry.Worker, err error) error {
 		_, approvalErr := a.permission()
 		enabled = approvalErr == nil
 	}
-	return monitor.Publish(a.manager, a.DailyBudgetWei, a.BalanceWarningWei, task, enabled, txmanager.Reason(err))
+	reason := txmanager.Reason(err)
+	if reason == "" && a.task != nil && a.task.operatorRecoveryRequired {
+		reason = "operator_recovery_required"
+	}
+	return monitor.Publish(a.manager, a.DailyBudgetWei, a.BalanceWarningWei, task, enabled, reason)
 }
 
 func (a *account) publishResult(out io.Writer, t Task, err error) error {

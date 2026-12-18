@@ -639,6 +639,90 @@ func TestPreviewPendingAttribution(t *testing.T) {
 	}
 }
 
+func TestPreviewAfterEthereumReorg(t *testing.T) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	key, err := crypto.GenerateKey()
+	check(err)
+	local, err := signing.NewLocalKey(key)
+	check(err)
+	sender := local.Address()
+	node := simulated.NewBackend(types.GenesisAlloc{sender: {Nonce: 7, Balance: big.NewInt(params.Ether)}})
+	defer func() { _ = node.Close() }()
+	chain := &lostResponse{Chain: node.Client().(Chain)}
+	view := func() View { h, e := chain.HeaderByNumber(ctx, nil); check(e); return View{Block: h} }
+	genesis := view()
+	chain.finalOverride = genesis.Block
+	id, err := chain.ChainID(ctx)
+	check(err)
+	d := Domain{Genesis: genesis.Block.Hash(), ChainID: id, Sender: sender, AllowReorg: true}
+	dir := t.TempDir()
+	check(Initialize(ctx, dir, d, chain, genesis))
+	approve := func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) {
+		return testApproval(), nil
+	}
+	signer := signing.Transaction{Key: local}
+	m, err := Open(dir, d, chain, signer, approve)
+	check(err)
+	intent := Intent{Purpose: "execute", Profile: common.Hash{1}, Authorization: common.Hash{2}, Messages: []common.Hash{{3}}}
+	call := func(n uint64, to common.Address) *types.Transaction {
+		return types.NewTx(&types.DynamicFeeTx{ChainID: id, Nonce: n, Gas: params.TxGas, GasTipCap: big.NewInt(params.GWei), GasFeeCap: big.NewInt(3 * params.GWei), To: &to})
+	}
+	_, err = m.Submit(ctx, genesis, intent, call(7, sender), false)
+	check(err)
+	node.Commit()
+	original := view()
+	_, err = m.Reconcile(ctx, original)
+	check(err)
+	intent.Messages = []common.Hash{{4}}
+	pending := call(8, sender)
+	m.BeforeBroadcast = func(context.Context, *types.Transaction) (View, error) { return View{}, ErrArchive }
+	if _, err = m.Submit(ctx, original, intent, pending, false); !errors.Is(err, ErrArchive) {
+		t.Fatal(err)
+	}
+	check(m.Close())
+	reader, err := ReadOnly(dir, d)
+	check(err)
+	preview := func() error {
+		_, err := reader.Preview(ctx, chain, approve, signer.KeyID(), view(), intent, pending)
+		return err
+	}
+	check(preview())
+
+	// Both the canonical and pending nonce are still eight on the new branch.
+	check(node.Fork(genesis.Block.Hash()))
+	node.Rollback()
+	other, err := types.SignTx(call(7, common.Address{1}), types.LatestSignerForChainID(id), key)
+	check(err)
+	check(chain.SendTransaction(ctx, other))
+	node.Commit()
+	if n, err := chain.PendingNonceAt(ctx, sender); err != nil || n != 8 {
+		t.Fatal("unexpected pending nonce", n, err)
+	}
+	if err := preview(); err == nil || !strings.Contains(err.Error(), "reconcile") {
+		t.Errorf("preview did not require reconciliation after reorg: %v", err)
+	}
+	check(reader.Close())
+	m, err = Open(dir, d, chain, signer, approve)
+	check(err)
+	defer func() { _ = m.Close() }()
+	prior, err := m.Record(7)
+	check(err)
+	snapshot, err := m.Snapshot(0, nil)
+	check(err)
+	if prior.Included == nil || prior.Included.Block != original.Block.Hash() || len(prior.PastInclusions) != 0 || snapshot.NextNonce != 8 || snapshot.Frozen != nil {
+		t.Fatal("preview changed the journal")
+	}
+	if _, err := m.Reconcile(ctx, view()); !errors.Is(err, ErrUnknownNonce) {
+		t.Fatal("expected an external occupant", err)
+	}
+}
+
 func TestFrozenReservePreviewTransitions(t *testing.T) {
 	ctx := t.Context()
 	check := func(e error) {

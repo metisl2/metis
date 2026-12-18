@@ -41,6 +41,17 @@ func (m *Manager) Preview(ctx context.Context, c Chain, authorize Authorize, key
 	if n != tx.Nonce() {
 		return nil, ErrBusy
 	}
+	// A different branch may consume the same nonces at different costs.
+	// The read-only rewind stops at the first displaced inclusion.
+	if reader.domain.AllowReorg {
+		next, err := reader.rewind(ctx, v, n)
+		if err != nil {
+			return nil, err
+		}
+		if next != n {
+			return nil, errors.New("reconcile the account before preview")
+		}
+	}
 	if _, err := reader.reconcilePool(ctx, v, n); err != nil {
 		return nil, err
 	}
