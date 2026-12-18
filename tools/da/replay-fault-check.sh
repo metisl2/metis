@@ -12,7 +12,7 @@ run=$(mktemp -d "$work/replay-fault.XXXXXX")
 go build -o "$run/" ./cmd/metis-node ./cmd/metis-da
 common=(--network "$work/source" --route "$work/route.json" --accepted-id "$accepted" --through "$through")
 cp -R "$evidence" "$run/corrupt"
-publication=$(jq -er '.Ranges[0].Register.blockNumber' "$evidence/publications.json")
+publication=$(jq -er '.Ranges[0].Members[0].Register.blockNumber' "$evidence/publications.json")
 receipt="$run/corrupt/$((publication)).block.json"
 jq '.Receipts[0].cumulativeGasUsed = "0x1"' "$receipt" > "$receipt.tmp"
 mv "$receipt.tmp" "$receipt"

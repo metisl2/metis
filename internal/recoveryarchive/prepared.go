@@ -44,7 +44,7 @@ func ReleasePrepared(ctx context.Context, img *genesis.Image, n *node.Node, a *d
 			pair[i].Root = filepath.Join(filepath.Dir(archives), pair[i].Root)
 		}
 	}
-	covered, err := da.VerifyRecoveryPair(pair, f, func(a da.RecoveryArchive) (da.BatchManifest, error) {
+	covered, err := da.VerifyRecoveryPair(pair, f, func(a da.RecoveryArchive) (da.SettledManifests, error) {
 		return Verify(ctx, img, route, a.Root, f)
 	})
 	if err != nil {

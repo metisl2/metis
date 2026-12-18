@@ -477,7 +477,7 @@ fn current_range_matches_native_blob_and_solidity_record() -> anyhow::Result<()>
     use alloy_sol_types::SolValue;
     use metis_da_blob::{
         manifest::BatchManifest,
-        settlement::{OpeningPosition, SettlementPublicValues, opening_digest, pack_opening},
+        settlement::{SettlementPublicValues, batch_commitment},
     };
     use metis_protocol::{BlockIDDomain, Hash};
     let vector: serde_json::Value = serde_json::from_str(include_str!(
@@ -489,7 +489,10 @@ fn current_range_matches_native_blob_and_solidity_record() -> anyhow::Result<()>
     let raw = bytes("publicValues")?;
     let values = SettlementPublicValues::abi_decode_validate(&raw)?;
     assert_eq!(values.abi_encode(), raw);
-    assert_eq!(values.batch, manifest.id());
+    // The public values carry the commitment to the one settled Batch, not
+    // its ID.
+    assert_eq!(manifest.id(), hash("batchID")?);
+    assert_eq!(Some(values.batch), batch_commitment(&[manifest.id()]));
     assert_eq!(values.replay, manifest.replayCommitment);
     let mut blob = [0u8; BLOB_BYTES];
     for (src, word) in bytes("stream")?
@@ -500,7 +503,7 @@ fn current_range_matches_native_blob_and_solidity_record() -> anyhow::Result<()>
     }
     let hashes: Vec<B256> = serde_json::from_value(vector["blobVersionedHashes"].clone())?;
     let results = manifest.bind_replay(
-        values.batch,
+        manifest.id(),
         values.instance,
         BlockIDDomain(Hash(hash("blockDomain")?.0)),
         (&hashes, &[blob]),
@@ -516,25 +519,14 @@ fn current_range_matches_native_blob_and_solidity_record() -> anyhow::Result<()>
             .trim_start_matches("0x"),
     )?;
     let proof = hex::decode(opening["Proof"].as_str().unwrap().trim_start_matches("0x"))?;
-    let packed = pack_opening(
-        z,
-        y,
-        commitment.as_slice().try_into()?,
-        proof.as_slice().try_into()?,
+    assert_eq!(
+        [&z[..], &y[..], &commitment, &proof].concat(),
+        bytes("packedOpenings")?
     );
-    assert_eq!(packed.as_slice(), bytes("packedOpenings")?);
     assert_eq!(
         [&hashes[0][..], &z[..], &y[..], &commitment, &proof].concat(),
         bytes("pointEvaluationInput")?,
     );
-    let digest = opening_digest(&[OpeningPosition {
-        index: 0,
-        versionedHash: hashes[0],
-        z,
-        y,
-    }]);
-    assert_eq!(digest, hash("openingDigest")?);
-    assert_eq!(digest, values.openings);
     assert_eq!(values.accepted_id(), hash("acceptedID")?);
     Ok(())
 }

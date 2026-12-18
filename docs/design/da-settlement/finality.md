@@ -31,29 +31,35 @@ The deployed configuration binds the GenesisAnchor and SettlementInstanceID. Gen
 ### 11.2 Acceptance Algorithm
 
 ```text
-acceptRange(manifest, packedOpenings, historyCheckpointID, post, proof):
+acceptRange(claim, proof):
     require authorizedProvers[msg.sender]
-    compute BatchID from the Manifest
-    validate Manifest and derive positive Blob count N
-    require publishedBitmap[BatchID] == (1 << N) - 1
-    require manifest.start_height == latestAcceptedHeight + 1 (checked)
     parent = currentAnchor()
-    require manifest.parent_block_id == parent.consensus_block_id
-    require manifest.end_height == post.consensus_height
-    require manifest.last_block_id == post.consensus_block_id
+    post = claim.post
+    require post.consensus_height > parent.consensus_height
     require valid H/E bounds, CL-only inheritance and Outbox transition
-    require approved HistoryRegistry authenticates exact historyCheckpointID
-    require exactly 160 * N opening bytes
-    derive ordered versioned hashes from commitments and check blobHashesRoot
-    verify every KZG Opening and compute OpeningDigest (§6)
-    construct PublicValues using configuration, Manifest, OpeningDigest, checkpoint, parent and post
-    require approved verifier returns exact ABI true over the canonical PublicValues
-    store immutable AcceptedRecord at manifest.end_height
+    require approved HistoryRegistry authenticates exact claim.historyCheckpointID
+    config = the proof configuration, which must be set
+    require claim.batches names 1 to 64 Batches
+    require post.consensus_height - parent.consensus_height <= 1024
+    require publishedBitmap[id] != 0 for every id in claim.batches
+    batch = Keccak256(DOMAIN ‖ number of IDs ‖ claim.batches) (the commitment below)
+    construct ProofValues from own network, instance, profile and address, batch and the rest of the
+        claim, config's rollup configuration hash and child program key commitments, parent and post
+    require the Ziren verifier accepts the proof under config.aggregationVkey over the exact ProofValues
+    store immutable AcceptedRecord(batch, profile, post) at post.consensus_height
     advance latestAcceptedHeight atomically
-    emit RangeAccepted(start, end, AcceptedID, BatchID, parentAnchor, postAnchor)
+    emit RangeAccepted(parent.H + 1, post.H, AcceptedID, batch, claim.batches, parentAnchor, postAnchor)
 ```
 
-Any failure will trigger a rollback of the entire call, with no PendingAccepted, challenge period, or manual approval. The verification entry prevents external calls from re-entering and errors; Verifier routing is used for controlled verification calls. The system must not show a semi-accepted state before or after a unique atomic commit. Multiple authorizations exist; only a complete Batch that meets the current cursor and parent anchor can succeed at the same time. Duplicate acceptations, jumps, partial Batches, and cross-Batch aggregate acceptations are all rejected. The competitive release does not equal the fork selection rules. If an accepted H causes the local Batch prefix to expire, the remaining unaccepted history that has not been covered by a valid continuous task will be replanned according to §7.1.2, without retaining the old Batch acceptance. The authorization Prover can use the historical registrations of other authorization DA Publishers without additional DA rights. The proof calculator can be different from the submitter.
+One call accepts one or more complete contiguous Batches. `claim.batches` lists their BatchIDs in height order. The contract commits to the list as `Keccak256(DOMAIN ‖ n ‖ id_0 ‖ … ‖ id_{n-1})`, with `DOMAIN` the Keccak-256 of `METIS_BATCHES_V2` and the number `n` of the IDs as a 32-byte word. The number and the fixed width of the IDs make the encoding injective: two lists have the same commitment only if they are the same list. The commitment to one Batch is therefore not its BatchID, and no value stands in a list for the Batches it commits to. `claim.replay` commits to the ordered ReplayCommitments by a fold: the first value, then `Keccak256(abi.encode(DOMAIN, previous, next))` for each further Batch, with `DOMAIN` the Keccak-256 of `METIS_REPLAYS_V1`; for one Batch it is its ReplayCommitment. Interior Batch endpoints have no Accepted record.
+
+The Accepted record carries the commitment only. `RangeAccepted` carries the commitment and names the Batches, so a reader takes them from the event and checks that they have the commitment. The list is the only one with that commitment, whatever is registered: this follows from the encoding and needs no lookup. The contract also requires every listed ID to be a registered Batch, one with a nonzero `publishedBitmap`, so that a reader can resolve each of them. A list of Batches that are not completely published or not contiguous has no proof.
+
+One settlement names at most 64 Batches (`MAX_SETTLED_BATCHES`) and advances at most 1,024 consensus heights (`MAX_SETTLED_HEIGHTS`). These are the limits within which a node recovers a settlement as one range: its Manifests fit the bounded reply that carries them to a peer, and its heights fit one signature synchronization.
+
+The contract does not receive the Manifests or KZG openings. The approved proof takes over these checks for every Batch of the claim: the Manifest against the network, codec, limits and source Profile schedule; contiguity from the parent anchor to the post-anchor through each `parentBlockID` and `lastBlockID`; every Blob against the position-bound root its BatchID commits to; and complete publication. For publication it reads `publishedBitmap[BatchID]` in the Settlement's own storage under the execution state root of the history checkpoint's Ethereum block and requires `(1 << N) - 1`. A bit is never cleared, so what the proof read still holds at acceptance. The transaction grows by one word for each Batch, and not with their Blobs.
+
+Any failure will trigger a rollback of the entire call, with no PendingAccepted, challenge period, or manual approval. The verification entry prevents external calls from re-entering and errors; Verifier routing is used for controlled verification calls. The system must not show a semi-accepted state before or after a unique atomic commit. Multiple authorizations exist; only a complete Batch that meets the current cursor and parent anchor can succeed at the same time. Duplicate acceptations, jumps and partial Batches are all rejected. Several complete contiguous Batches can be accepted in one call. The competitive release does not equal the fork selection rules. If an accepted H causes the local Batch prefix to expire, the remaining unaccepted history that has not been covered by a valid continuous task will be replanned according to §7.1.2, without retaining the old Batch acceptance. The authorization Prover can use the historical registrations of other authorization DA Publishers without additional DA rights. The proof calculator can be different from the submitter.
 
 Acceptance can occur before Ethereum marks its transaction Safe or finalized. If the necessary checkpoint registration, approval routing, or historical evidence for State/History Proof is missing, acceptRange must be rejected; legitimate L2 production and DA releases that do not rely on the missing items can continue. The L1 reorganization allows for the revocation of unfinalized Publication/Accepted items. Nodes and operators will rebuild the index based on the actual L1, without rolling back the authenticated history or Signer of the L2. An invalid L1 or proof cannot be bypassed through the owner's permissions.
 

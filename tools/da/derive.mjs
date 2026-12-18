@@ -2,6 +2,7 @@
 // Fulu CL/EL pair. The only shared inputs with a publisher are the deployment
 // configuration and the approved Metis Genesis.
 import { parseProtocolJSON } from "./protocol-json.mjs";
+import { batchCommitment } from "./batch-commitment.mjs";
 import { blobHashRoot, publicationCarrier, blobPositions, earlierLog } from "./blob-coverage.mjs";
 import { checkpointRecoveryCommand } from "../go-command.mjs";
 import assert from "node:assert/strict";
@@ -268,8 +269,13 @@ async function derive(view) {
       workIndices.set(row.ID, row.BlobVersionedHashes);
     }
   }
-  const acceptedLogs = await client.getLogs({ ...query, event: event("RangeAccepted") });
-  const accepted = new Map(acceptedLogs.map((log) => [log.args.batch, log]));
+  // The acceptance of each settled Batch. RangeAccepted names the Batches beside the commitment to their IDs,
+  // which names none of them: the IDs must have the commitment.
+  const accepted = new Map();
+  for (const log of await client.getLogs({ ...query, event: event("RangeAccepted") })) {
+    assert.equal(batchCommitment(log.args.batches), log.args.batchCommitment);
+    for (const id of log.args.batches) accepted.set(id, log);
+  }
   const registered = await client.getLogs({ ...query, event: event("BatchRegistered") });
   const published = await client.getLogs({ ...query, event: event("DAPublished") });
   const batches = new Map();

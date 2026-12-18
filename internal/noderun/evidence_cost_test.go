@@ -148,7 +148,8 @@ func serveCostManifest(t *testing.T, sender *service, raw [][]byte, start, end i
 	if err != nil {
 		t.Fatal(err)
 	}
-	batch, err := m.ID()
+	// The Accepted record carries the commitment to the settled Batches, not a Batch's ID.
+	batch, err := da.SettledManifests{m}.ID()
 	if err != nil {
 		t.Fatal(err)
 	}

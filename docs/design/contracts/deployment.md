@@ -364,7 +364,7 @@ The interfaces in the document are logical ABIs; binding is generated from froze
 | Withdrawal / RewardPoolDeposit | An ordinary Treasury or Vault withdrawal, or the sequence and amount of a Treasury funding request. CL credits the pool when it consumes the request. |
 | DAPublisherUpdated / ProverUpdated | Independent actual authorization changes |
 | BatchRegistered / DAPublished | First canonical Manifest, then each successful Blob offset and count. The type-3 transaction provides the ordered versioned hashes. |
-| RangeAccepted | Actual range/AcceptedID/BatchID/Authentication anchor |
+| RangeAccepted | Actual range/AcceptedID/Batch commitment/ordered BatchIDs/Authentication anchor |
 | CheckpointRegistered / AcceptedFinalized | Specific immutable authentication facts and necessary historical evidence locations |
 | AssetMappingRegistered | Immutable mapping version full identity/actual configuration and MappingCommitment |
 | FeeConfigUpdated | Actual SourceDomain/instances, Monotonous FeeVersion, Current Rate |

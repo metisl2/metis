@@ -978,7 +978,7 @@ func TestPreparedSignatureRetirement(t *testing.T) {
 	if duplicate.ID != first.ID || longer.ID == first.ID {
 		t.Fatal("fixture task identities")
 	}
-	coverage := RecoveryCoverage{manifest: longer.Manifest, accepted: common.Hash{7}, domains: [2]string{"a", "b"}}
+	coverage := RecoveryCoverage{manifests: SettledManifests{longer.Manifest}, accepted: common.Hash{7}, domains: [2]string{"a", "b"}}
 	release := func(p Prepared, target SettlementTarget) error {
 		return a.ReleasePreparedSignatures(t.Context(), p.ID, target, coverage, installed)
 	}

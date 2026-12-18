@@ -29,7 +29,7 @@ fn finalized_snapshot_normal() -> anyhow::Result<()> {
     let parent: Head = alloy_rlp::decode_exact(WitnessSections::decode(&witness)?.head)?;
     assert_eq!(parent.h, 3);
     assert_eq!(parent.execution_root, parent_root.0);
-    let authority = json("authority.json")?;
+    let authority = serde_json::from_value(json("authority.json")?)?;
     let source = metis_protocol::l1::authenticate(&authority, &json("evidence.json")?)?;
     let profile: crate::Profile =
         serde_json::from_str(include_str!("../../../genesis/profile.json"))?;

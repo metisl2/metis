@@ -56,7 +56,7 @@ for (const name of names) {
   assert.equal(receipt.status, "0x1");
   writeFileSync(join(work, name + ".receipt.json"), JSON.stringify(receipt) + "\n");
   const publications = new Map();
-  for (const entry of [range.Register, ...range.Blobs]) {
+  for (const entry of range.Members.flatMap((member) => [member.Register, ...member.Blobs])) {
     if (publications.has(entry.transactionHash)) continue;
     const published = json(join(evidence, BigInt(entry.blockNumber) + ".block.json"));
     const index = Number(BigInt(entry.transactionIndex));

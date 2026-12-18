@@ -60,18 +60,18 @@ func (s *service) maintainSignatures(ctx context.Context, manual bool) (bool, er
 	if err != nil || target.Head.H == 0 {
 		return false, err
 	}
-	coverage, err := da.VerifyRecoveryPair(pair, target, func(a da.RecoveryArchive) (da.BatchManifest, error) {
+	coverage, err := da.VerifyRecoveryPair(pair, target, func(a da.RecoveryArchive) (da.SettledManifests, error) {
 		return recoveryarchive.Verify(ctx, s.image, s.retention.SettlementRoute, a.Root, target)
 	})
 	if err != nil {
 		return false, err
 	}
-	m, _, _ := coverage.Batch()
+	settled, _, _ := coverage.Settlement()
 	s.lastSignatureAudit = time.Now()
 	if audit {
 		return false, nil
 	}
-	if m.StartHeight == 0 || m.StartHeight-1 != through {
+	if settled.First().StartHeight-1 != through {
 		return false, errors.New("gap in recoverable Batch coverage")
 	}
 	return s.reclaimSignatures(ctx, view, p, coverage)
@@ -104,10 +104,12 @@ func (s *service) signatureTarget(view *node.History, p node.SignatureProgress, 
 }
 
 func (s *service) reclaimSignatures(ctx context.Context, view *node.History, p node.SignatureProgress, coverage da.RecoveryCoverage) (bool, error) {
-	m, _, _ := coverage.Batch()
+	settled, _, _ := coverage.Settlement()
+	// The heights of the settlement are attached and reclaimed together.
+	m := da.BatchManifest{StartHeight: settled.First().StartHeight, EndHeight: settled.Last().EndHeight}
 	// State rotation and history exports use the same lock ordering as witness GC.
 	s.stateGeneration.RLock()
-	attach, err := s.node.PrepareFinalizedHistory(ctx, m)
+	attach, err := s.node.PrepareFinalizedHistory(ctx, settled)
 	if err != nil {
 		s.stateGeneration.RUnlock()
 		return false, err

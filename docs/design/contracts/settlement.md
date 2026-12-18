@@ -11,7 +11,7 @@ Implementation entry: [contracts/contracts/l1/L1Settlement.sol](../../../contrac
 
 ### 5.1 L1Settlement (P0) Unique Physical Authority
 
-A single Transparent Proxy instance handles official DA registration, acceptance of one complete Batch per call, and immutable Accepted history. Ownership transfers in two steps. The Owner manages two independent address sets through `setDAPublisher(address,bool)` and `setProver(address,bool)`. Each call checks Owner authorization directly, emits its own event, and forbids authorizing the zero address. `publishDA` and `acceptRange` directly verify the actual `msg.sender`, and the authorized wrapper is itself the authorized principal; for ordinary computation/verification Proof, anyone can perform it, but only an authorized Prover can call the official `acceptRange` entry point. L2 roles, historical authentication submitters, and Executors do not automatically possess membership in either set. Revocation does not delete existing legal Publication/Accepted. An ordinary Owner cannot change the verification program, Accepted Cursor, root, or historical routing.
+A single Transparent Proxy instance handles official DA registration, acceptance of one or more complete contiguous Batches per call, and immutable Accepted history. Ownership transfers in two steps. The Owner manages two independent address sets through `setDAPublisher(address,bool)` and `setProver(address,bool)`. Each call checks Owner authorization directly, emits its own event, and forbids authorizing the zero address. `publishDA` and `acceptRange` directly verify the actual `msg.sender`, and the authorized wrapper is itself the authorized principal; for ordinary computation/verification Proof, anyone can perform it, but only an authorized Prover can call the official `acceptRange` entry point. L2 roles, historical authentication submitters, and Executors do not automatically possess membership in either set. Revocation does not delete existing legal Publication/Accepted. An ordinary Owner cannot change the verification program, Accepted Cursor, root, or historical routing.
 
 ```solidity
 mapping(address => bool) authorizedDAPublishers;
@@ -86,37 +86,49 @@ Keccak256(abi.encode(Keccak256("METIS_ACCEPTED_V1"), NetworkInstanceID, Settleme
                      batchID, settlementProfileID, postAnchor))
 ```
 
-SettlementPublicValues binds network/settlement instance/Profile, BatchID, ReplayCommitment, OpeningDigest, historyCheckpointID, and the complete parentAnchor/postAnchor (DA/ZK §9.2). It does not bind to future submitters or list versions. The verifier receives a static ABI tuple of 27 words (864 bytes). The contract constructs these values before verifying the proof, and the record becomes immutable only after all verifications succeed.
+SettlementPublicValues binds network/settlement instance/Profile, the Batch commitment, the replay commitment, historyCheckpointID, and the complete parentAnchor/postAnchor (DA/ZK §9.2). It does not bind to future submitters or list versions. The contract constructs these values before verifying the proof, and the record becomes immutable only after all verifications succeed.
 
 ```solidity
-function acceptRange(
-    BatchManifest calldata manifest, bytes calldata packedOpenings, bytes32 historyCheckpointID,
-    StateAnchor calldata post, bytes calldata proof
-) external;
+struct SettlementClaim {
+    bytes32[] batches;           // BatchIDs in height order, at least one
+    bytes32 replay;              // ReplayCommitment, or the fold of the ordered ReplayCommitments
+    bytes32 historyCheckpointID;
+    StateAnchor post;
+}
+function acceptRange(SettlementClaim calldata claim, bytes calldata proof) external;
+function proofPublicValues(SettlementClaim calldata claim) external view returns (bytes memory);
 ```
 
 ```text
-acceptRange:
+acceptRange(claim, proof):
     require authorizedProvers[msg.sender]
-    recompute BatchID from the Manifest
-    validate Manifest and derive its positive Blob count N
-    require publishedBitmap[BatchID] == (1 << N) - 1
-    require manifest.startHeight == latestAcceptedHeight + 1 (checked)
-    read parentAnchor from currentAnchor()
-    require manifest.parentBlockID == parent.consensusBlockID
-    require manifest.endHeight == postAnchor.H && manifest.lastBlockID == postAnchor.BlockID
-    check H/E bounds, CL-only inheritance and the Outbox transition
-    require fixed HistoryRegistry has exact authenticated historyCheckpointID
-    require exactly 160 * N opening bytes and rebuild blobHashesRoot from the commitments
-    verify every actual KZG Opening and canonical OpeningDigest
-    construct the canonical PublicValues from configuration, Manifest, verified openings,
-        checkpoint ID, current parent and proposed post-anchor
-    require exactly an ABI true from the fixed aggregation verifier
-    store AcceptedRecord; advance latestAcceptedHeight atomically
-    emit RangeAccepted(startHeight,endHeight,AcceptedID,BatchID,parentAnchor,postAnchor)
+    parent = currentAnchor()
+    post = claim.post
+    require post.consensus_height > parent.consensus_height
+    require valid H/E bounds, CL-only inheritance and Outbox transition
+    require approved HistoryRegistry authenticates exact claim.historyCheckpointID
+    config = the proof configuration, which must be set
+    require claim.batches names 1 to 64 Batches
+    require post.consensus_height - parent.consensus_height <= 1024
+    require publishedBitmap[id] != 0 for every id in claim.batches
+    batch = Keccak256(DOMAIN ‖ number of IDs ‖ claim.batches) (the commitment below)
+    construct ProofValues from own network, instance, profile and address, batch and the rest of the
+        claim, config's rollup configuration hash and child program key commitments, parent and post
+    require the Ziren verifier accepts the proof under config.aggregationVkey over the exact ProofValues
+    store immutable AcceptedRecord(batch, profile, post) at post.consensus_height
+    advance latestAcceptedHeight atomically
+    emit RangeAccepted(parent.H + 1, post.H, AcceptedID, batch, claim.batches, parentAnchor, postAnchor)
 ```
 
-The acceptance event identifies the Batch and both anchors. The preceding successful publication logs and their authenticated Blob transactions provide position coverage for independent replay. Each opening contributes the exact 192-byte EIP-4844 point-evaluation input, including the derived versioned hash. The precompile must return the canonical field element count and BLS scalar modulus. The OpeningDigest and the approved Guest bind the same position, Blob hash and evaluations to the exact full Blob witness through [DA/ZK §6.1](../da-settlement/publication.md#61-security-relationships).
+One call accepts one or more complete contiguous Batches. `claim.batches` lists their BatchIDs in height order. The contract commits to the list as `Keccak256(DOMAIN ‖ n ‖ id_0 ‖ … ‖ id_{n-1})`, with `DOMAIN` the Keccak-256 of `METIS_BATCHES_V2` and the number `n` of the IDs as a 32-byte word. The number and the fixed width of the IDs make the encoding injective: two lists have the same commitment only if they are the same list. The commitment to one Batch is therefore not its BatchID, and no value stands in a list for the Batches it commits to. `claim.replay` commits to the ordered ReplayCommitments by a fold: the first value, then `Keccak256(abi.encode(DOMAIN, previous, next))` for each further Batch, with `DOMAIN` the Keccak-256 of `METIS_REPLAYS_V1`; for one Batch it is its ReplayCommitment. Interior Batch endpoints have no Accepted record.
+
+The Accepted record carries the commitment only. `RangeAccepted` carries the commitment and names the Batches, so a reader takes them from the event and checks that they have the commitment. The list is the only one with that commitment, whatever is registered: this follows from the encoding and needs no lookup. The contract also requires every listed ID to be a registered Batch, one with a nonzero `publishedBitmap`, so that a reader can resolve each of them. A list of Batches that are not completely published or not contiguous has no proof.
+
+One settlement names at most 64 Batches (`MAX_SETTLED_BATCHES`) and advances at most 1,024 consensus heights (`MAX_SETTLED_HEIGHTS`). These are the limits within which a node recovers a settlement as one range: its Manifests fit the bounded reply that carries them to a peer, and its heights fit one signature synchronization.
+
+The contract does not receive the Manifests or KZG openings. The approved proof takes over these checks for every Batch of the claim: the Manifest against the network, codec, limits and source Profile schedule; contiguity from the parent anchor to the post-anchor through each `parentBlockID` and `lastBlockID`; every Blob against the position-bound root its BatchID commits to; and complete publication. For publication it reads `publishedBitmap[BatchID]` in the Settlement's own storage under the execution state root of the history checkpoint's Ethereum block and requires `(1 << N) - 1`. A bit is never cleared, so what the proof read still holds at acceptance. The transaction grows by one word for each Batch, and not with their Blobs.
+
+The acceptance event carries the Batch commitment and both anchors. The preceding registration logs supply the member Manifests, whose BatchIDs must have the event's commitment, and the publication logs and their authenticated Blob transactions provide position coverage for independent replay. `proofPublicValues` returns the exact bytes the proof of the next settlement must commit for a claim.
 
 The Verifier uses controlled `STATICCALL` / equivalent read-only verification to strictly check the actual returns; unknown/disabled routes, exceptions, incorrect PublicValues, and failures are all rejected. A full acceptRange rollback occurs, with no partial acceptance or manual approval; only complete continuous Batches can be accepted. Pure consensus Batches can be legally advanced to H while E does not increase; precise conversion and Outbox inheritance are based on a complete proof authentication. Multiple Prover competitors only allow the success of a verifiable parent anchor and cursor validators, and cannot capture the suffix of an old Batch. The Accepted transaction can precede the Ethereum Safe and finalized views; unfinalized L1 Reorg can revert actual records, and the already authenticated Metis history cannot be rewritten based on this. Rejection occurs if the necessary History checkpoint/route/proof is missing; only the exclusive materials for Executor are missing, which does not block other legal paths. SC07, T15/T16; DZ03/07/09/12/13, V16–V20/V73.
 <a id="sc-6"></a>
@@ -187,6 +199,8 @@ interface IProofVerifier {
 
 StateProofVerifier[v] verifies the aggregate proof covering State, Signature, DA and History. FinalityProofVerifier[v] independently verifies finality for a specific Accepted record. The external Prover supplies both adapters and their underlying verification implementations. Before production deployment, approve and freeze each route’s proof system and version, program build hash, ProgramID/VK, exact public values encoding, backend journal or hash binding, runtime code hashes and all security-critical dependencies. This includes any proof wrapper and trusted setup the route uses. Require security review, measured proving costs and real L1 proof acceptance under DA/ZK §9 and §15 before activation.
 
+For the range proof, the verifier and the program keys are the Settlement's [proof configuration](#72-production-profile-binding), which only the protected upgrade path sets.
+
 Neither the adapter nor its dependencies may allow arbitrary upgrades, caller-selected verifier addresses, arbitrary calldata forwarding or empty verification. Verification fails closed. Only a successful call returning exactly one 32-byte word equal to 1 counts as success.
 
 ### 7.2 Production Profile Binding
@@ -210,9 +224,38 @@ FreshSettlementInstanceID = keccak256(abi.encode(D("METIS_SETTLEMENT_INSTANCE_V1
     uint256(ethereumChainID), ethereumGenesisHash, address(settlementProxy)))
 ```
 
+**Proof configuration.** The Settlement keeps the Ziren verifier of its range proofs and the programs in its own storage as one proof configuration. The verifier is not fixed in the implementation, so a new verifier does not need a new implementation; `rangeVerifier()` returns the one of the configuration:
+
+```solidity
+struct ProofConfig {
+    address verifier;                 // Ziren verifier acceptRange calls, a contract
+    bytes32 aggregationVkey;          // Ziren key of the aggregation program
+    bytes32 rangeVkeyCommitment;      // range program the aggregation program verifies
+    bytes32 daVkeyCommitment;         // DA program
+    bytes32 signatureVkeyCommitment;  // Signature program
+    bytes32 rollupConfigHash;         // network configuration the range program replays under
+}
+function setProgramKeys(address verifier, bytes32 aggregationVkey, bytes32 rangeVkeyCommitment, bytes32 daVkeyCommitment, bytes32 signatureVkeyCommitment) external;
+function setProofConfig(ProofConfig calldata config) external;
+function withdrawProofConfig() external;
+function proofConfig() external view returns (ProofConfig memory);
+```
+
+`acceptRange` has the configuration's verifier verify the proof under the configuration's `aggregationVkey`, over the Settlement's public values extended with the Settlement's address and the configuration's rollup configuration hash and child key commitments (`SettlementProofValues`). A proof that read another contract's storage, verified other child programs or replayed under another configuration commits other bytes. The initializer sets the genesis configuration.
+
+For the production profile, `Program` commits to that genesis configuration and the verifier: `aggregationProgramID` is its aggregation key, `childProgramsCommitment = keccak256(abi.encode(D("METIS_ZIREN_CHILD_PROGRAMS_V1"), rangeVkeyCommitment, daVkeyCommitment, signatureVkeyCommitment, rollupConfigHash))`, `verificationKeyCommitment` is the `VERIFIER_HASH` of the Ziren verifier and `backendJournalSchema = D("METIS_ZIREN_SETTLEMENT_PROOF_VALUES_V1")`. The implementation holds the commitment as `settlementProgram`, and a production initializer requires the genesis configuration and the verifier to produce it. The verifier's address is not committed, its key hash is. The profile therefore identifies the programs and the verifier the Settlement started with. A configuration set later, with the same verifier or another, changes neither `settlementProgram` nor `settlementProfile`.
+
+**Program upgrade.** The configuration is in storage because a Ziren upgrade gives every program a new key, and can bring a new verifier, and happens more often than the Settlement changes. `setProgramKeys`, `setProofConfig` and `withdrawProofConfig` accept only the proxy's ERC-1967 admin as caller. The admin is the ProxyAdmin, which calls only through `upgradeAndCall`, so the upgrade owner sets the new keys, and the new verifier if there is one, by calling `upgradeAndCall(proxy, currentImplementation, setProgramKeys(...))`. The business Owner cannot set or withdraw the configuration.
+
+A program upgrade and a change of the network configuration are separate calls. `rollupConfigHash` commits to the execution profile, the Hub upgrade heights, the Outbox schedule and the L1 authority, and a new Ziren or program version changes none of them. The L1 authority enters it as `l1AuthorityHash(L1Authority)`: the ABI encoding of the fields of `authority.json` that the range program reads, so the file's other fields, its key order and its spacing do not change the hash. `setProgramKeys` therefore takes the verifier and the four keys only and keeps the hash in place, so a program upgrade cannot change the network configuration by mistake. A new program version alone passes the verifier in place. `setProofConfig` sets all six values and is the only call that changes the hash: it is for a change of the network configuration and for setting a configuration after a withdrawal.
+
+Setting the configuration, its verifier included, changes no implementation address or code, no profile and no Accepted record, and leaves registered Batches and `publishedBitmap` in place. A node that authenticates the Settlement's history by the code of its proxy and implementation therefore reads the blocks before and after the change under one route. The verifier that replaces the one in place is as trusted as an implementation: only the upgrade path sets it, and it is reviewed like one. `L1AcceptedFinalityVerifier`, its verifier and the bridges, which are bound to the Settlement's implementation and profile, are untouched, and a Batch published before the change settles after it.
+
+There is one configuration and no overlap. `setProgramKeys` and `setProofConfig` require every value nonzero and the verifier to be a contract, and replace the configuration in the same transaction: a proof in flight under the replaced one no longer settles, and its range is proven again under the new one. `withdrawProofConfig` clears the configuration, for example for a faulty program; it then reads as all zero and `acceptRange` rejects every range until `setProofConfig` sets one. `setProgramKeys` is rejected while it is withdrawn, since there is no hash to keep. A configuration that was replaced or withdrawn is not accepted again unless the upgrade path sets it again.
+
 The program fields are nonzero. The external release fixes the serialization used for the aggregation ProgramID, the commitment to the ordered child program and VK selection rules, the final verification key commitment, and the identifier of the canonical backend journal/hash schema. `METIS_SETTLEMENT_PUBLIC_VALUES_V1` identifies the existing fixed Solidity public-value layout. The [Proven Replay Manifest](../da-settlement/proven-replay.md#publication-and-proof-inputs) uses codec 1 and the existing BatchID domain. Production approval requires the aggregate program to authenticate the off-chain Signature Proof. The HistoryRegistry network is the Ethereum genesis hash and the Settlement network is the Metis NetworkInstanceID. H selects the source STF Profile and E selects the Outbox domain.
 
-In a production initializer the contract derives the schedule commitment from the input schedule and reads the HistoryRegistry parameters from the fixed route. It compares the result to the selected Settlement Profile and the range adapter's `profileID()`. The deployment plan checks the Ethereum chain and genesis, pins both external adapter runtime hashes and verifies the deployed configuration at export. The finality contract constructor also requires its adapter to declare the same profile. The adapter metadata is a consistency check. Production acceptance must verify that the audited immutable adapter and Guest enforce these exact program, schedule, HistoryRegistry and journal bindings, including the selected source Profile for every signed Open. The [configuration vector](../../../spec/testvectors/da/settlement-profile.json) fixes the encoding with test inputs. Approval of an actual Profile ID requires the external artifacts and joint verification.
+In a production initializer the contract derives the schedule commitment from the input schedule and reads the HistoryRegistry parameters from the fixed route. It compares the result to the selected Settlement Profile, and requires `settlementProgram` to equal the commitment of the genesis proof configuration and the `VERIFIER_HASH` of its verifier. The deployment plan checks the Ethereum chain and genesis, pins the runtime hashes of the range verifier and the finality adapter and verifies the deployed configuration at export. The finality contract constructor requires its adapter to declare the same profile. The adapter metadata is a consistency check. Production acceptance must verify that the audited verifier, finality adapter and Guest enforce these exact program, schedule, HistoryRegistry and journal bindings, including the selected source Profile for every signed Open. The [configuration vector](../../../spec/testvectors/da/settlement-profile.json) fixes the encoding with test inputs. Approval of an actual Profile ID requires the external artifacts and joint verification.
 
 ### 7.3 Routing, History, and Permissions
 

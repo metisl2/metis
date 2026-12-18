@@ -136,7 +136,7 @@ func TestCurrentReplayRange(t *testing.T) {
 	}
 	// Keep the fixture verifier context. Derive both state anchors from signed Opens.
 	word := func(i int) common.Hash { return common.Hash(old.PublicValues[32*i : 32*(i+1)]) }
-	instance, profile, checkpoint := word(1), word(2), word(6)
+	instance, profile, checkpoint := word(1), word(2), word(5)
 	pos := Position{Network: protocol.NetworkInstanceID(m.NetworkInstanceID), Settlement: instance, Batch: id}
 	c, proof, claim, err := pos.Opening(&blobs[0])
 	if err != nil {
@@ -149,8 +149,14 @@ func TestCurrentReplayRange(t *testing.T) {
 		return bytes.Join([][]byte{new(big.Int).SetUint64(h.H).FillBytes(make([]byte, 32)), h.BlockID[:], h.ConsensusRoot[:], new(big.Int).SetUint64(h.E).FillBytes(make([]byte, 32)), h.ExecutionHash[:], h.ExecutionRoot[:], make([]byte, 4*32)}, nil)
 	}
 	post := anchor(heads[2])
-	public := bytes.Join([][]byte{m.NetworkInstanceID[:], instance[:], profile[:], id[:], m.ReplayCommitment[:], digest[:], checkpoint[:], anchor(heads[0]), post}, nil)
-	accepted := crypto.Keccak256Hash(crypto.Keccak256([]byte("METIS_ACCEPTED_V1")), m.NetworkInstanceID[:], instance[:], id[:], profile[:], post)
+	// The public values and the Accepted record carry the commitment to the
+	// one settled Batch, not its ID, and no opening digest.
+	batch, ok := BatchCommitment([]common.Hash{id})
+	if !ok {
+		t.Fatal("no batch commitment")
+	}
+	public := bytes.Join([][]byte{m.NetworkInstanceID[:], instance[:], profile[:], batch[:], m.ReplayCommitment[:], checkpoint[:], anchor(heads[0]), post}, nil)
+	accepted := crypto.Keccak256Hash(crypto.Keccak256([]byte("METIS_ACCEPTED_V1")), m.NetworkInstanceID[:], instance[:], batch[:], profile[:], post)
 	const source = "current-range.json"
 	type opening struct {
 		Z, Y       common.Hash

@@ -121,11 +121,11 @@ func (n *Node) checkRetainedRange(height uint64, id common.Hash, finalized bool)
 			if err := json.Unmarshal(raw, &f); err != nil {
 				return err
 			}
-			batch, err := f.Manifest.ID()
-			if err != nil || batch != f.Record.BatchID || f.Record.ID != id || f.Record.RegisteredID == (common.Hash{}) || f.Route == (common.Hash{}) {
-				return errors.New("retained finalized evidence mismatch")
+			first, last, err := f.span()
+			if err != nil || f.Record.ID != id || f.Record.RegisteredID == (common.Hash{}) || f.Route == (common.Hash{}) {
+				return errors.Join(err, errors.New("retained finalized evidence mismatch"))
 			}
-			r.start, r.end = f.Manifest.StartHeight, f.Manifest.EndHeight
+			r.start, r.end = first.StartHeight, last.EndHeight
 		} else {
 			raw, err := n.cl.Get(signatureArtifactKey(id))
 			if err != nil {

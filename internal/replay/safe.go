@@ -10,7 +10,7 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
-func Safe(ctx context.Context, image *genesis.Image, history string, batches []l1sync.BatchPublication, sources BlobSources) (_ protocol.Head, err error) {
+func Safe(ctx context.Context, image *genesis.Image, history string, settlements []l1sync.SettlementPublication, sources BlobSources) (_ protocol.Head, err error) {
 	// There is no destination, replay cursor or node to publish from this view.
 	dir, err := os.MkdirTemp("", "metis-safe-replay-*")
 	if err != nil {
@@ -22,8 +22,8 @@ func Safe(ctx context.Context, image *genesis.Image, history string, batches []l
 		return protocol.Head{}, err
 	}
 	defer func() { err = errors.Join(err, stage.close()) }()
-	for _, batch := range batches {
-		if _, gap := replayBatch(ctx, image, stage.node, history, batch, sources); gap != nil {
+	for _, settlement := range settlements {
+		if _, gap := replaySettlement(ctx, image, stage.node, history, settlement, sources); gap != nil {
 			return protocol.Head{}, gap
 		}
 	}

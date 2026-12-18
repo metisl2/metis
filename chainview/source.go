@@ -25,20 +25,26 @@ func (n *View) installedPublication(height uint64) (*protocol.SourcePublication,
 	if height > n.Head().H {
 		return nil, nil
 	}
+	source, _, err := n.installedSource(height)
+	return source, err
+}
+
+// installedSource opens the publication installed at a published height and its SSZ input.
+func (n *View) installedSource(height uint64) (*protocol.SourcePublication, []byte, error) {
 	head, err := n.InstalledHeadAt(height)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	block := n.GetHeader(head.ExecutionHash, head.E)
 	if block == nil {
-		return nil, errors.New("missing installed execution header")
+		return nil, nil, errors.New("missing installed execution header")
 	}
-	source, _, err := n.OpenExecutionPublication(block)
+	source, raw, err := n.OpenExecutionPublication(block)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	source.Head = head
-	return source, nil
+	return source, raw, nil
 }
 
 func (n *View) OpenExecutionPublication(block *types.Header) (*protocol.SourcePublication, []byte, error) {

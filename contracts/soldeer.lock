@@ -17,3 +17,9 @@ name = "openzeppelin-contracts-upgradeable"
 version = "5.7.0"
 git = "https://github.com/OpenZeppelin/openzeppelin-contracts-upgradeable.git"
 rev = "14f52c54d3a1eefbda3d4071efba24d3c1e07e8a"
+
+[[dependencies]]
+name = "zkm-contracts"
+version = "2.1.0-rc.1"
+git = "https://github.com/ProjectZKM/zkm-contracts"
+rev = "a939b965ea4da3251685307c734cae123d19ccf7"

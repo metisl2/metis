@@ -315,13 +315,13 @@ func (s *service) replayProvenArchiveHeight(ctx context.Context, id peer.ID, cur
 		return cur, nil, err
 	}
 	var proof *protocol.ProofArtifact
-	var m da.BatchManifest
+	var m da.SettledManifests
 	if page.FinalizedRange.Start != 0 {
 		m, err = s.host.FetchFinalizedManifest(ctx, id, page.FinalizedRange.ID)
 		if err != nil {
 			return cur, nil, err
 		}
-		if m.StartHeight > h || m.EndHeight < h {
+		if m.First().StartHeight > h || m.Last().EndHeight < h {
 			return cur, nil, errors.New("archive manifest excludes replay height")
 		}
 	} else {

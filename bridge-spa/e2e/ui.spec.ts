@@ -592,7 +592,7 @@ test("refund confirmation simulates the reviewed opening after a newer Accepted 
         const filter = params[0];
         if (filter.address === config.proof.settlement) {
           const acceptedTopic = toEventSelector(
-            "RangeAccepted(uint64,uint64,bytes32,bytes32," + postType + "," + postType + ")",
+            "RangeAccepted(uint64,uint64,bytes32,bytes32,bytes32[]," + postType + "," + postType + ")",
           );
           expect(filter.topics[0]).toBe(acceptedTopic);
           result = [
@@ -601,8 +601,8 @@ test("refund confirmation simulates the reviewed opening after a newer Accepted 
               address: filter.address,
               topics: [acceptedTopic, accepted, h(42)],
               data: encodeAbiParameters(
-                parseAbiParameters("uint64,uint64," + postType + "," + postType),
-                [38n, 40n, post, post],
+                parseAbiParameters("uint64,uint64,bytes32[]," + postType + "," + postType),
+                [38n, 40n, [], post, post],
               ),
             },
           ];

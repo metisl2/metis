@@ -17,11 +17,12 @@ Prepare the approved fresh Genesis directory as described in [Genesis and Local 
   "historyInstance": "<bytes32>",
   "historyProfile": "<bytes32>",
   "settlementProfile": "<approved production Profile ID>",
-  "settlementProgram": {
-    "aggregationProgramID": "<bytes32>",
-    "childProgramsCommitment": "<bytes32>",
-    "verificationKeyCommitment": "<bytes32>",
-    "backendJournalSchema": "<bytes32>"
+  "proofConfig": {
+    "aggregationVkey": "<bytes32>",
+    "rangeVkeyCommitment": "<bytes32>",
+    "daVkeyCommitment": "<bytes32>",
+    "signatureVkeyCommitment": "<bytes32>",
+    "rollupConfigHash": "<bytes32>"
   },
   "rangeVerifier": {"address": "<address>", "codeHash": "<approved runtime keccak256>"},
   "finalityVerifier": {"address": "<address>", "codeHash": "<approved runtime keccak256>"},
@@ -30,7 +31,7 @@ Prepare the approved fresh Genesis directory as described in [Genesis and Local 
 }
 ```
 
-The Profile commits to the approved program, source schedule and exact HistoryRegistry deployment, including its Ethereum genesis hash. The HistoryRegistry is the first CREATE from the configured deployer nonce, so release engineering can derive its address before building the adapters. Use the [canonical Profile encoding](../design/contracts/settlement.md#72-production-profile-binding) to prepare the Profile and pin the reviewed adapter runtimes. Both adapters expose `profileID()`. A change to the HistoryRegistry address or parameters, source schedule, program or journal requires recalculating the Profile and approving matching adapters. The external production delivery and real proof gate precede target deployment. [Production gates](../release.md#release-gates)
+`proofConfig` is the proof configuration the Settlement is initialized with: the Ziren key of the aggregation program, the commitments to the range, DA and Signature program keys and the rollup configuration hash. `rangeVerifier` is the Ziren verifier, which the deployment puts into that configuration. The Profile commits to that configuration and the verifier's `VERIFIER_HASH`, the source schedule and the exact HistoryRegistry deployment, including its Ethereum genesis hash. The HistoryRegistry is the first CREATE from the configured deployer nonce, so release engineering can derive its address before building the finality adapter. Use the [canonical Profile encoding](../design/contracts/settlement.md#72-production-profile-binding) to prepare the Profile and pin the reviewed verifier and adapter runtimes. The finality adapter exposes `profileID()`. A change to the HistoryRegistry address or parameters, source schedule, genesis proof configuration or verifier requires recalculating the Profile and approving a matching finality adapter. Program keys and a verifier set after deployment, through `upgradeAndCall` with the current implementation and `setProgramKeys` as data, change neither the Profile nor the implementation, and keep the rollup configuration hash. `setProofConfig` as data replaces the hash as well. The external production delivery and real proof gate precede target deployment. [Production gates](../release.md#release-gates)
 
 Use `cast nonce "$DEPLOYER" --block pending --rpc-url "$L1_RPC_URL"` for the starting nonce. The tool derives the chain identity, settlement anchor, DA source profile schedule and configured Outbox domains from the Genesis package. It checks the reconstructed commitments against the approved file. A bridgeless Genesis supports settlement alone.
 
@@ -67,6 +68,27 @@ The exporter writes `addresses.json`. If submission stopped partway through, [re
 | `execution`, `beacon` | Operator-supplied EL and CL endpoints for this Ethereum network. |
 
 The [local DA deployment](../../tools/da/deploy-local.mjs) shows how the scenario assembles its route. Use the approved Profile and addresses for your deployment.
+
+## Proof configuration
+
+After deployment the proof configuration changes through `upgradeAndCall` on the proxy admin, with the implementation in place. `SetProofConfig.s.sol` checks a new configuration against the deployed Settlement and prints that call. It broadcasts nothing; the upgrade owner sends the call.
+
+```sh
+cd contracts
+METIS_PROOF_CONFIG="$(cat proof-config.json)" METIS_SETTLEMENT="$SETTLEMENT" \
+  forge script script/SetProofConfig.s.sol --rpc-url "$L1_RPC_URL"
+```
+
+The configuration is set with the verifier in place. A withdrawn configuration has none, so setting one again needs `METIS_RANGE_VERIFIER`. For a new Ziren verifier, give its address in `METIS_RANGE_VERIFIER`: the call then sets the verifier together with the keys, and the implementation stays. The script only requires the address to hold code, so review the verifier and its runtime hash as for a deployment.
+
+`proof-config.json` is the document the prover prints for its programs and the network's Genesis files: the program keys and rollup configuration hash of the `ProofConfig`, and the rollup configuration field by field. It names no verifier. The script:
+
+1. hashes the rollup configuration with `rollupConfigHash` and requires the hash of the document;
+2. requires the fields that are on L1 to be the ones of the document: the network instance, the Outbox domains and activation height of the Settlement, the chain ID of the L1, and the Ethereum genesis hash, Gloas epoch and Beacon preset of the HistoryRegistry;
+3. picks `setProgramKeys` when the Settlement holds that hash already and `setProofConfig` otherwise;
+4. runs the call as the owner of the proxy admin and requires the Settlement to hold the configuration afterwards.
+
+L1 holds nothing to check the other fields against: the execution chain ID and profile, the Hub upgrade heights, the execution Genesis height and the rest of the L1 authority. Review them in the document.
 
 ## Bridge and Genesis bindings
 
