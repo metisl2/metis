@@ -304,23 +304,22 @@ func (a *account) round(parent context.Context, t *Task, after *string, monitor 
 	}
 	ingestErr := a.ingest()
 	defer func() { result = errors.Join(ingestErr, result) }()
+	var primaryErr error
+	var occupied bool
 	if walletErr == nil {
 		r, err := a.manager.Record(n)
 		if err == nil && r.Intent.Publication != nil {
+			occupied = true
 			p := r.Intent.Publication
 			if p.Target != a.view.Key() {
-				// Another route owns this nonce. Keep observing this route.
-				walletErr = txmanager.ErrBusy
+				// A different target blocks spending, not finality checks.
+				primaryErr = txmanager.ErrBusy
 			} else {
-				t = &Task{p.BatchID, p.Index}
+				primaryErr = a.process(ctx, Task{p.BatchID, p.Index}, n, e, txmanager.Operation{})
 			}
 		} else if err != nil && !errors.Is(err, pebble.ErrNotFound) {
 			return err
 		}
-	}
-	var primaryErr error
-	if t != nil {
-		primaryErr = a.process(ctx, *t, n, e, txmanager.Operation{})
 	}
 	key, err := a.manager.NextTask(*after)
 	if err != nil || key == "" {
@@ -341,7 +340,7 @@ func (a *account) round(parent context.Context, t *Task, after *string, monitor 
 	if o.Target != a.view.SettlementTarget || o.Network != a.view.Network || o.Publisher != a.Domain.Sender || key != o.key() {
 		return errors.Join(primaryErr, txmanager.ErrBusy)
 	}
-	if t != nil {
+	if occupied {
 		// Rotate through coverage independently of the lowest unresolved nonce.
 		// Only the priority task may sign or broadcast in this round.
 		// Give the rotating task a fresh budget even if archival used the
@@ -350,7 +349,11 @@ func (a *account) round(parent context.Context, t *Task, after *string, monitor 
 		defer stop()
 		observer := *a
 		observer.permit = ""
-		return errors.Join(primaryErr, observer.process(observe, Task{o.BatchID, o.Index}, n, e, txmanager.Operation{}))
+		err = observer.process(observe, Task{o.BatchID, o.Index}, n, e, txmanager.Operation{})
+		if a.task == nil {
+			a.task = observer.task
+		}
+		return errors.Join(primaryErr, err)
 	}
 	t = &Task{o.BatchID, o.Index}
 	return a.process(ctx, *t, n, errors.Join(walletErr, e), txmanager.Operation{})

@@ -92,6 +92,10 @@ func TestRecoveryClock(t *testing.T) {
 	check(61, true, false, Wait)
 	check(70, true, false, Replay)
 	v.LastSeen, v.AcceptedAt, v.UnseenSince = time.Time{}, time.Time{}, time.Time{}
+	v.History[0].Result = classify(errors.New("transaction gas price below minimum: gas tip cap 1, minimum needed 2"))
+	check(29, true, true, Wait)
+	check(30, true, true, Replace)
+	check(30, true, false, Wait)
 	v.History[0].Result = Insufficient
 	check(10, true, true, Replay)
 	v.History[0].Result = Rejected
@@ -197,6 +201,8 @@ func TestBroadcastClassification(t *testing.T) {
 		result  Result
 	}{
 		{"already known", Accepted}, {"replacement transaction underpriced", Underpriced},
+		{"transaction gas price below minimum: gas tip cap 1, minimum needed 2", Underpriced},
+		{"transaction gas price below minimum: blob fee cap 0, minimum needed 1", Underpriced},
 		{"nonce too low: address 0x1", LowNonce}, {"nonce too high", HighNonce},
 		{"insufficient funds for gas * price + value: have 1", Insufficient},
 		{"intrinsic gas too low: have 0", Rejected}, {"unknown upstream: nonce too low", Unknown}, {"503 Service Unavailable", Unknown},

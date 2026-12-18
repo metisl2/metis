@@ -156,6 +156,7 @@ func classify(err error) Result {
 		code Result
 	}{
 		{txpool.ErrAlreadyKnown, Accepted}, {txpool.ErrUnderpriced, Underpriced}, {txpool.ErrReplaceUnderpriced, Underpriced},
+		{txpool.ErrTxGasPriceTooLow, Underpriced},
 		{core.ErrNonceTooLow, LowNonce}, {core.ErrNonceTooHigh, HighNonce}, {core.ErrInsufficientFunds, Insufficient},
 		{core.ErrFeeCapTooLow, Underpriced}, {core.ErrBlobFeeCapTooLow, Underpriced}, {core.ErrIntrinsicGas, Rejected},
 	} {

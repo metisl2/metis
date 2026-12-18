@@ -1526,7 +1526,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		defer func() { backend.profile = common.Hash{}; backend.logs = nil }()
 		a.view.Profile[0] ^= 1
 		backend.profile = a.view.Profile
-		backend.logs = []types.Log{entry}
+		backend.logs = nil
 		a.TaskDirectory = t.TempDir()
 		monitor, err := telemetry.StartWorker("", filepath.Join(a.JournalRoot, "status.json"), "publisher")
 		if err != nil {
@@ -1538,11 +1538,21 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 		var after string
+		if err := a.round(ctx, nil, &after, monitor); !errors.Is(err, txmanager.ErrBusy) || backend.broadcasts != before {
+			t.Fatal("uncovered target attempted to spend", err)
+		}
+		if key, err := a.manager.NextTask(""); err != nil || key != watched.key() {
+			t.Fatal("uncovered position dropped from watch", key, err)
+		}
+		backend.logs = []types.Log{entry}
 		if err := a.round(ctx, nil, &after, monitor); !errors.Is(err, txmanager.ErrBusy) {
 			t.Fatal("missing cross-target send restriction", err)
 		}
 		if err := watched.load(a.manager); err != nil || watched.Included == nil || watched.Included.TxHash != external.Hash() || watched.Nonce != nil || backend.broadcasts != before {
 			t.Fatal("missing independent coverage or borrowed occupation", err)
+		}
+		if key, err := a.manager.NextTask(""); err != nil || key != "" {
+			t.Fatal("finalized peer coverage still watched", key, err)
 		}
 	})
 	t.Run("fee rise before first broadcast", func(t *testing.T) {

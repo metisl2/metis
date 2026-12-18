@@ -80,7 +80,10 @@ func (w *worker) indexedPermission() (scheduler.Permission, error) {
 	return p, err
 }
 
-func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.View, nonce uint64, frozen error, now time.Time) error {
+func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.View, nonce uint64, blocked error, now time.Time) (result error) {
+	if blocked != nil {
+		defer func() { result = errors.Join(blocked, result) }()
+	}
 	cfg := w.cfg.Indexed
 	if cfg.ScanLimit == 0 || w.cfg.MaxRetrySeconds < cfg.RetrySeconds || cfg.RetrySeconds == 0 || cfg.Directory == "" || cfg.Queue == "" {
 		return errors.New("invalid index or scheduling bounds")
@@ -109,7 +112,7 @@ func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.
 		return nil
 	}
 	var permitErr error
-	if frozen == nil {
+	if blocked == nil {
 		record, err := m.Record(nonce)
 		if err != nil && !errors.Is(err, pebble.ErrNotFound) {
 			return err
@@ -122,7 +125,7 @@ func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.
 			return err
 		}
 	}
-	round.observing = frozen != nil || w.recovery == txmanager.Wait
+	round.observing = blocked != nil || w.recovery == txmanager.Wait
 	jobs, err := round.due()
 	if err != nil {
 		return errors.Join(permitErr, err)
@@ -131,8 +134,8 @@ func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.
 	if err != nil {
 		return errors.Join(permitErr, err)
 	}
-	if frozen != nil {
-		return frozen
+	if blocked != nil {
+		return nil
 	}
 	if w.recovery == txmanager.Wait {
 		if len(round.pending.Intent.Messages) > 1 {
@@ -541,6 +544,10 @@ func (round *scanRound) process(ctx context.Context, job candidate) (bool, error
 	}
 	if errors.Is(err, txmanager.ErrBusy) {
 		return false, q.Update(domain, item, &retry, item.TransactionNonce, nil)
+	}
+	if errors.Is(err, txmanager.ErrFeeCap) {
+		// Preserve the nonce binding and let later receipts reach the next page.
+		return false, errors.Join(err, q.Update(domain, item, &retry, item.TransactionNonce, nil))
 	}
 	if err != nil {
 		return false, err

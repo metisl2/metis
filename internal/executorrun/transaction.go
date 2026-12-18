@@ -472,26 +472,25 @@ func (w *worker) cycle(ctx context.Context) (result error) {
 	next, err := manager.Reconcile(ctx, view)
 	balance, balanceErr := w.client.BalanceAtHash(ctx, cfg.Domain.Sender, view.Block.Hash())
 	w.monitor.Observe(view, next, err, balance, balanceErr)
-	if err == nil && balanceErr != nil {
-		return balanceErr
+	// Balance is required for spending, but not for settling an inclusion.
+	blocked := errors.Join(err, balanceErr)
+	if err != nil && !errors.Is(err, txmanager.ErrUnknownNonce) && !errors.Is(err, txmanager.ErrUnattributedPending) {
+		return blocked
 	}
-	canObserve := err == nil || errors.Is(err, txmanager.ErrUnknownNonce) || errors.Is(err, txmanager.ErrUnattributedPending)
-	if canObserve {
-		n, due, e := manager.Unsettled()
-		if e != nil {
-			return errors.Join(err, e)
+	n, due, err := manager.Unsettled()
+	if err != nil {
+		return errors.Join(blocked, err)
+	}
+	if due {
+		if err = w.settle(ctx, n, io.Discard); err != nil {
+			return errors.Join(blocked, err)
 		}
-		if due {
-			if e = w.settle(ctx, n, io.Discard); e != nil {
-				return errors.Join(err, e)
-			}
-		}
 	}
-	if cfg.Indexed != nil && canObserve {
-		return w.scan(ctx, manager, view, next, err, time.Now())
+	if cfg.Indexed != nil {
+		return w.scan(ctx, manager, view, next, blocked, time.Now())
 	}
-	if err != nil || w.permit == "" {
-		return err
+	if blocked != nil || w.permit == "" {
+		return blocked
 	}
 	return w.prepared(ctx, manager, view, next)
 }
