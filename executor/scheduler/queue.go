@@ -624,6 +624,11 @@ func (q *Queue) releaseStale(b *pebble.Batch, old Reservation, next time.Time, n
 	if err != nil || !held {
 		return err
 	}
+	// A failed submission can leave a queue proposal without a journal
+	// request. Detach it in place so nonce reuse cannot reset I/O backoff.
+	if old.Due.Failures != 0 {
+		return b.Set(key, []byte{old.Due.Failures}, nil)
+	}
 	if err := b.Delete(key, nil); err != nil {
 		return err
 	}

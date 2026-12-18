@@ -119,6 +119,7 @@ type Snapshot struct {
 	Pending           uint64         `json:"pendingNonces"`
 	Oldest            time.Time      `json:"oldest"`
 	PendingAboveGap   uint64         `json:"pendingAboveGap,omitempty"`
+	SignLimitError    error          `json:"-"`
 	PendingRecord     *PublicRecord  `json:"pending,omitempty"`
 	ReservedWei       string         `json:"reservedWei"`
 	DailyRemainingWei string         `json:"dailyRemainingWei,omitempty"`
@@ -143,6 +144,11 @@ func (m *Manager) Snapshot(day uint64, daily *big.Int) (Snapshot, error) {
 		if nonce == n && len(r.Versions) > 0 {
 			pub := r.Public()
 			s.PendingRecord = &pub
+			// Peer coverage can stop publication retries while the local
+			// account is still blocked by an unsigned request.
+			if r.Intent.Publication != nil {
+				s.SignLimitError = r.Versions[len(r.Versions)-1].CheckSignLimit(m.Policy)
+			}
 		} else if s.Pending == 0 && nonce > n {
 			s.PendingAboveGap = nonce
 		}

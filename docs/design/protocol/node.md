@@ -261,6 +261,8 @@ For unknown or unindexed transactions, `eth_getTransactionReceipt` returns null.
 | metis_getFeeVaults | Treasury and OperationsVault, their BalanceWei, Owner and PendingOwner fields, Flows, BlockHash, InstalledAt, CommonHead, Safe, Accepted and Finalized at the selected execution block (§4.9). |
 | Role and Permission Query | Specified authentication block: actual CL native configuration, permanent identities, nominations and principal, as well as EL OperationsVault Owner/pendingOwner, Fee Ledger owner/pendingOwner, source rate, request queue, and actual processing results; unsubmitted candidates are not considered in the formal status |
 
+`metis_getDAFeeConfig(H)` derives the next candidate's quote from the installed state at H. It returns `Charged` only for a NORMAL whose parent is in the installed history. At a snapshot anchor, `Charged` is null even for a NORMAL. This does not establish a zero historical charge. Reads below the snapshot remain unavailable. Errors reading an in-range parent still fail the query.
+
 Estimates include the paid expectation, execution fee cap budget, and current DA quote; if the context changes, the old quote is replaced and re-allocated. No commitment regarding future DA cap; no reference to real-time external exchange rates, future parameters, cost reports, or user exemption indicators. The source bridge service fees are handled separately, and the L1 original text cannot replace the standard rawtx.
 
 #### 8.5.7 Wallet fee compatibility statement (not release lock)

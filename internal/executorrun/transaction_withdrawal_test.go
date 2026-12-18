@@ -189,6 +189,17 @@ func recoverLostCancellation(t *testing.T, sc scheduler.Configuration, permit sc
 	if e := Transaction(ctx, io.Discard, config, write("wrong.json", wrong), resume); !errors.Is(e, txmanager.ErrBusy) {
 		t.Fatal("changed cancellation permission", e)
 	}
+	other := sc
+	other.KeystoreFile, other.PasswordFile = "", ""
+	other.KMSKeyARN = "arn:aws:kms:us-east-1:111122223333:key/other"
+	otherConfig := write("other-key.json", other)
+	for _, apply := range []bool{false, true} {
+		mismatch := resume
+		mismatch.Apply, mismatch.ID = apply, "recover-cancel"
+		if e := Transaction(ctx, io.Discard, otherConfig, file, mismatch); e == nil || !strings.Contains(e.Error(), "different key") {
+			t.Fatal("expected a local key mismatch before claiming the operation", apply, e)
+		}
+	}
 	limited := sc
 	limited.Recovery.MaxSignAttempts = new(uint64(1))
 	if e := Transaction(ctx, io.Discard, write("limited.json", limited), file, resume); e == nil || !strings.Contains(e.Error(), "signature attempt limit") {

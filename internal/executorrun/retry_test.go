@@ -386,8 +386,13 @@ func TestInterruptedReservationRetryBeforeNonceReuse(t *testing.T) {
 			t.Fatal(err)
 		}
 		rows, err = q.Ready(domain, time.Now().Add(time.Minute), 4)
-		if err != nil || len(rows) != 3 || rows[0].Nonce != 0 || rows[1].Nonce != 1 || rows[0].TransactionNonce != nil || rows[1].TransactionNonce != nil || rows[2].Nonce != 2 || rows[2].TransactionNonce == nil || *rows[2].TransactionNonce != 7 {
+		if err != nil || len(rows) != 3 || rows[0].Nonce != 2 || rows[0].TransactionNonce == nil || *rows[0].TransactionNonce != 7 {
 			t.Fatal("duplicate or stale nonce binding after reuse", rows, err)
+		}
+		for i, row := range rows[1:] {
+			if row.Nonce != held[i].Due.Nonce || row.At != held[i].Due.At || row.Failures != 1 || row.TransactionNonce != nil {
+				t.Fatal("nonce reuse changed the displaced batch retry", row)
+			}
 		}
 	})
 	dir := t.TempDir()

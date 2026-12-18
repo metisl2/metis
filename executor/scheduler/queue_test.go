@@ -308,6 +308,46 @@ func TestRestoreBatchAcrossDiscoveryCursor(t *testing.T) {
 	}
 }
 
+func TestNonceReusePreservesUnsignedBackoff(t *testing.T) {
+	account := txmanager.Domain{Genesis: common.Hash{1}, ChainID: big.NewInt(1), Sender: common.Address{9}}
+	domain := common.Hash{1}
+	now := time.Unix(100, 0)
+	later := now.Add(time.Minute)
+	for _, mode := range []string{"reserve", "restore"} {
+		t.Run(mode, func(t *testing.T) {
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			dir := t.TempDir()
+			q, err := OpenQueue(dir, account)
+			check(err)
+			first := []Reservation{{Domain: domain, Due: Due{ProposedMessage: common.Hash{1}}}}
+			check(q.Reserve(first, now, 7))
+			check(q.RetryBatch(7, later))
+			// No signing request was created. Another message now owns nonce 7.
+			other := []Reservation{{Domain: domain, Due: Due{Nonce: 1}}}
+			if mode == "reserve" {
+				check(q.Reserve(other, now, 7))
+			} else {
+				check(q.RestoreBatch(other, now, 7, nil))
+			}
+			check(q.Close())
+			q, err = OpenQueue(dir, account)
+			check(err)
+			defer func() { _ = q.Close() }()
+			rows, err := q.Ready(domain, later, 3)
+			check(err)
+			if len(rows) != 2 || rows[0].Nonce != 1 || rows[0].TransactionNonce == nil || *rows[0].TransactionNonce != 7 ||
+				rows[1].Nonce != 0 || rows[1].At != millis(later) || rows[1].Failures != 1 || rows[1].TransactionNonce != nil || rows[1].ProposedMessage != (common.Hash{}) {
+				t.Fatal("displaced proposal lost backoff or retained its binding", rows)
+			}
+		})
+	}
+}
+
 func TestRestoreBatchReplacesStaleDomain(t *testing.T) {
 	account := txmanager.Domain{Genesis: common.Hash{1}, ChainID: big.NewInt(1), Sender: common.Address{9}}
 	a, b := common.Hash{1}, common.Hash{2}

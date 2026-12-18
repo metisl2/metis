@@ -32,7 +32,7 @@ type Operation struct {
 }
 
 // Preview performs online checks against a read-only journal without a signer.
-func (m *Manager) Preview(ctx context.Context, c Chain, authorize Authorize, v View, i Intent, tx *types.Transaction) (*Reservation, error) {
+func (m *Manager) Preview(ctx context.Context, c Chain, authorize Authorize, keyID string, v View, i Intent, tx *types.Transaction) (*Reservation, error) {
 	reader := &Manager{readOnly: true, db: m.db, domain: m.domain, chain: c, authorize: authorize}
 	n, err := reader.chainNonce(ctx, v)
 	if err != nil {
@@ -55,6 +55,9 @@ func (m *Manager) Preview(ctx context.Context, c Chain, authorize Authorize, v V
 		if types.LatestSignerForChainID(m.domain.ChainID).Hash(tx) == last.Digest {
 			if last.Authorization != i.Authorization || last.Purpose != i.Purpose {
 				return nil, ErrBusy
+			}
+			if err := last.checkSigningKey(keyID); err != nil {
+				return nil, err
 			}
 			if err := last.CheckSignLimit(m.Policy); err != nil {
 				return nil, err
@@ -367,8 +370,14 @@ func (m *Manager) Claim(op Operation, auth common.Hash) (bool, error) {
 	if err != nil || found {
 		return false, err
 	}
-	if _, err = m.Target(op); err != nil {
+	r, err := m.Target(op)
+	if err != nil {
 		return false, err
+	}
+	if m.backend != nil && (op.Action == ActionResumeSigning || r.ManualAction(op.Action) == ResumeReplacement) {
+		if err := r.Versions[len(r.Versions)-1].checkSigningKey(m.backend.KeyID()); err != nil {
+			return false, err
+		}
 	}
 	prior.Started = time.Now().UTC()
 	entry, err := json.Marshal(prior)

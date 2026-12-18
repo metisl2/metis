@@ -144,6 +144,8 @@ func (w *Worker) Publish(m *txmanager.Manager, daily, warning *big.Int, task jso
 	}
 	if snapshot.Frozen != nil {
 		w.state.LastError = snapshot.Frozen.Reason
+	} else if reason == "" {
+		w.state.LastError = txmanager.Reason(snapshot.SignLimitError)
 	}
 	w.state.CanObserve = time.Since(w.state.LastReconcile) < 3*m.Policy.PollInterval
 	w.state.CanSend = enabled && w.state.CanObserve && snapshot.PendingAboveGap == 0 && w.state.LastError == ""

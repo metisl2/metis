@@ -45,7 +45,7 @@ type DAQuote struct {
 
 type DAFeeConfig struct {
 	DAQuote
-	// Charged is the quote used by the NORMAL installed at the queried height.
+	// Charged is present only for a NORMAL with an installed parent.
 	Charged          *DAQuote
 	SourceLagSeconds uint64
 }

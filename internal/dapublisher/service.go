@@ -500,7 +500,7 @@ func (a *account) preview(ctx context.Context, out io.Writer, op txmanager.Opera
 	if err != nil {
 		return err
 	}
-	risk, err := m.Preview(ctx, a.client, a.authorize, txmanager.View{Block: a.view.Head}, r.Intent, tx)
+	risk, err := m.Preview(ctx, a.client, a.authorize, a.workingKey().KeyID(), txmanager.View{Block: a.view.Head}, r.Intent, tx)
 	if err != nil {
 		return err
 	}

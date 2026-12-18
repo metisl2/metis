@@ -86,9 +86,10 @@ func (n *View) DAFeeConfig(height uint64) (*protocol.DAFeeConfig, error) {
 	source := &next.Source
 	result := &protocol.DAFeeConfig{DAQuote: *next, SourceLagSeconds: source.Head.Time - min(source.Head.Time, source.ExecutionTime)}
 	// CL-only heights inherit the last execution header and incur no charge.
-	// The slot binds that distinction even at the first retained CL height.
+	// At a snapshot anchor the parent needed to prove the charge is
+	// outside installed history. The next quote still uses the anchor.
 	header := n.GetHeader(source.Head.ExecutionHash, source.Head.E)
-	if header.SlotNumber != nil && *header.SlotNumber == height && height > 0 {
+	if header.SlotNumber != nil && *header.SlotNumber == height && height > n.HistoryBaseHeight() {
 		charged, err := n.NextDAQuote(height - 1)
 		if err != nil {
 			return nil, err

@@ -90,6 +90,10 @@ func (a *account) sample(ctx context.Context) error {
 	return err
 }
 
+func (a *account) workingKey() signing.WorkingKey {
+	return signing.WorkingKey{Sender: a.Domain.Sender, KeystoreFile: a.KeystoreFile, PasswordFile: a.PasswordFile, KMSKeyARN: a.KMSKeyARN}
+}
+
 func (a *account) open(ctx context.Context, init bool) error {
 	if a.Domain.Validate() != nil || !a.Domain.AllowReorg || a.Domain.GenesisHeight != 0 || a.JournalRoot == "" || a.RPC == "" {
 		return errors.New("invalid Ethereum account configuration")
@@ -111,7 +115,7 @@ func (a *account) open(ctx context.Context, init bool) error {
 	var key txmanager.Backend
 	var authorize txmanager.Authorize
 	if a.permit != "" {
-		k := signing.WorkingKey{Sender: a.Domain.Sender, KeystoreFile: a.KeystoreFile, PasswordFile: a.PasswordFile, KMSKeyARN: a.KMSKeyARN}
+		k := a.workingKey()
 		if err = k.Validate(); err != nil {
 			return err
 		}

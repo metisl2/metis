@@ -1252,8 +1252,8 @@ func (m *Manager) sign(ctx context.Context, view View, n uint64, rec *Record, ve
 	if len(version.Raw) != 0 {
 		return nil
 	}
-	if version.KeyID != m.backend.KeyID() {
-		return errors.New("pending sign request belongs to a different key")
+	if err := version.checkSigningKey(m.backend.KeyID()); err != nil {
+		return err
 	}
 	approval, err := m.recheck(ctx, view, intent, tx, version)
 	if err != nil {
@@ -1262,14 +1262,14 @@ func (m *Manager) sign(ctx context.Context, view View, n uint64, rec *Record, ve
 	if err := version.CheckSignLimit(m.Policy); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithDeadline(ctx, approval.expires)
-	defer cancel()
 	backend := m.backend
 	var opening time.Duration
 	if opener, ok := backend.(signerOpener); ok {
+		openCtx, cancel := context.WithDeadline(ctx, approval.expires)
 		started := time.Now()
-		backend, err = opener.OpenSigner(ctx)
+		backend, err = opener.OpenSigner(openCtx)
 		opening = time.Since(started)
+		cancel()
 		if err == nil && (backend.KeyID() != version.KeyID || backend.Address() != m.domain.Sender) {
 			err = errors.New("opened signer differs from requested key")
 		}
@@ -1278,7 +1278,15 @@ func (m *Manager) sign(ctx context.Context, view View, n uint64, rec *Record, ve
 			m.signErrors++
 			return err
 		}
+		// Opening credentials can outlive a permission change. Recheck
+		// the frozen request before binding the nonce and use the new expiry.
+		approval, err = m.recheck(ctx, view, intent, tx, version)
+		if err != nil {
+			return err
+		}
 	}
+	ctx, cancel := context.WithDeadline(ctx, approval.expires)
+	defer cancel()
 	if err := m.canonical(ctx, view); err != nil {
 		return err
 	}

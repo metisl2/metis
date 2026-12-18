@@ -216,7 +216,7 @@ func (w *worker) runOperation(ctx context.Context, out io.Writer, op txmanager.O
 		w.indexedMessages, w.indexedData = messages, tx.Data()
 	}
 	if !op.Apply {
-		risk, e := m.Preview(ctx, metisFeeChain{w.client}, w.spendingQuote, v, r.Intent, tx)
+		risk, e := m.Preview(ctx, metisFeeChain{w.client}, w.spendingQuote, w.workingKey().KeyID(), v, r.Intent, tx)
 		if e != nil {
 			return e
 		}
@@ -364,7 +364,7 @@ func (w *worker) cancelOperation(ctx context.Context, out io.Writer, op txmanage
 	}
 	if !op.Apply {
 		cancel, candidate := m.CancellationRequest(r, op.Nonce, p.Authorization, q)
-		risk, e := m.Preview(ctx, metisFeeChain{w.client}, w.spendingQuote, v, cancel, candidate)
+		risk, e := m.Preview(ctx, metisFeeChain{w.client}, w.spendingQuote, w.workingKey().KeyID(), v, cancel, candidate)
 		if e != nil {
 			return e
 		}

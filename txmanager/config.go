@@ -67,6 +67,8 @@ func Reason(err error) string {
 	switch {
 	case err == nil:
 		return ""
+	case errors.Is(err, ErrSignAttemptsExhausted):
+		return "sign_attempts_exhausted"
 	case errors.Is(err, ErrArchive):
 		return "archive"
 	case errors.Is(err, ErrUnattributedPending):

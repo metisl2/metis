@@ -414,9 +414,9 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	intent := txmanager.Intent{Purpose: publishDAMethod, Authorization: common.Hash{1}, Profile: view.Profile, Publication: &txmanager.Publication{Network: view.Network, Target: view.Key(), BatchID: id, Commitment: hashes[0]}}
-	approved := true
+	var revoked atomic.Bool
 	authorize := func(context.Context, txmanager.View, txmanager.Intent, *types.Transaction) (*txmanager.SpendingApproval, error) {
-		if !approved {
+		if revoked.Load() {
 			return nil, errors.New("revoked")
 		}
 		return &txmanager.SpendingApproval{Expires: time.Now().Add(time.Hour), Daily: big.NewInt(1e9), Cumulative: big.NewInt(1e9), Balance: big.NewInt(1e9), MinimumBalance: new(big.Int)}, nil
@@ -463,9 +463,13 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			journal.BeforeBroadcast = denyBroadcast
 			return journal
 		}
+		var revokeOnLookup atomic.Bool
 		var signs atomic.Int32
 		var active atomic.Pointer[txmanager.Manager]
 		proxy := httptest.NewServer(testrustack.Observe(t, endpoint, func(req *http.Request) {
+			if req.Header.Get("X-Amz-Target") == "TrentService.GetPublicKey" && revokeOnLookup.Swap(false) {
+				revoked.Store(true)
+			}
 			if req.Header.Get("X-Amz-Target") == "TrentService.Sign" {
 				signs.Add(1)
 				record, err := active.Load().Record(nonce)
@@ -489,6 +493,13 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		fixed := open(correct)
 		defer func() { _ = fixed.Close() }()
 		active.Store(fixed)
+		revokeOnLookup.Store(true)
+		_, err = fixed.Submit(ctx, v, intent, first, false)
+		_, lookup = fixed.Record(nonce)
+		revoked.Store(false)
+		if err == nil || !strings.Contains(err.Error(), "revoked") || signs.Load() != 0 || !errors.Is(lookup, pebble.ErrNotFound) {
+			t.Fatal("revocation during GetPublicKey failed to stop signing", err, signs.Load(), lookup)
+		}
 		hash, err := fixed.Submit(ctx, v, intent, first, false)
 		if !errors.Is(err, txmanager.ErrArchive) || hash == (common.Hash{}) || signs.Load() != 1 {
 			t.Fatal("corrected KMS key could not sign at original nonce", err, signs.Load())
@@ -511,11 +522,11 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	if e != nil || !reflect.DeepEqual(old.BlobTxSidecar(), sidecar) {
 		t.Fatal("sidecar unavailable", e)
 	}
-	approved = false
+	revoked.Store(true)
 	if _, e = m.Submit(ctx, v, intent, old, false); e == nil || backend.broadcasts != 0 {
 		t.Fatal("revoked replay")
 	}
-	approved = true
+	revoked.Store(false)
 	if got, e := m.Submit(ctx, v, intent, old, false); e == nil || got != hash || !bytes.Equal(backend.raw, r.Versions[0].Raw) {
 		t.Fatal("lost reply or changed replay", e)
 	}
@@ -1115,6 +1126,28 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		m, e := txmanager.Open(a.JournalRoot, domain, client, signer, a.authorize)
 		check(e)
 		a.manager = m
+		t.Run("exhausted signing status", func(t *testing.T) {
+			m.Policy.MaxSignAttempts = 1
+			defer func() { m.Policy.MaxSignAttempts = 2 }()
+			path := filepath.Join(a.JournalRoot, "status.json")
+			monitor, err := telemetry.StartWorker("", path, "publisher")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer monitor.Close()
+			var after string
+			err = a.round(ctx, &Task{BatchID: id}, &after, monitor)
+			if e := a.publishStatus(monitor, err); e != nil {
+				t.Fatal(e)
+			}
+			status, e := jsonfile.Read[struct {
+				CanSend, CanObserve bool
+				LastError           string
+			}](path)
+			if e != nil || !status.CanObserve || status.CanSend || status.LastError != "sign_attempts_exhausted" || backend.broadcasts != before {
+				t.Fatal("incorrect status at attempt limit", status, err, e)
+			}
+		})
 		backend.logs = []types.Log{entry}
 		check(a.process(ctx, Task{BatchID: id}, nonce, nil, txmanager.Operation{}))
 		r, e := m.Record(nonce)
@@ -1168,6 +1201,12 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		out.Reset()
 		preview := op
 		preview.ID, preview.Apply = "", false
+		const differentKey = "arn:aws:kms:us-east-1:111122223333:key/other"
+		a.KMSKeyARN = differentKey
+		if err := a.preview(ctx, io.Discard, preview, r); err == nil || !strings.Contains(err.Error(), "different key") {
+			t.Error("preview accepted a different signing key", err)
+		}
+		a.KMSKeyARN = ""
 		check(a.preview(ctx, &out, preview, r))
 		var quote struct {
 			DuplicateSpend bool
@@ -1180,6 +1219,18 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		m.BeforeBroadcast = denyBroadcast
 		if err := apply("recover"); !errors.Is(err, txmanager.ErrArchive) {
 			t.Fatal("archive check bypassed", err)
+		}
+		// The final allowed attempt returned a signature. Completing the
+		// archive now uses saved bytes, independent of the configured key.
+		signed, e := m.Target(preview)
+		check(e)
+		a.KMSKeyARN = differentKey
+		check(a.preview(ctx, io.Discard, preview, signed))
+		a.KMSKeyARN = ""
+		snapshot, e := m.Snapshot(0, nil)
+		check(e)
+		if snapshot.SignLimitError != nil {
+			t.Fatal("saved signature still blocked by the attempt limit")
 		}
 		m.BeforeBroadcast = nil
 		if err := apply("recover"); err == nil || backend.broadcasts != before {

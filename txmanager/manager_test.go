@@ -48,13 +48,25 @@ func (l *lostResponse) SendTransaction(ctx context.Context, tx *types.Transactio
 }
 
 type observedSigner struct {
-	backend Backend
-	onSign  func()
-	calls   int
+	backend  Backend
+	onSign   func()
+	calls    int
+	deadline time.Time
+}
+
+type openingSigner struct {
+	Backend
+	onOpen func()
+}
+
+func (s openingSigner) OpenSigner(context.Context) (Backend, error) {
+	s.onOpen()
+	return s.Backend, nil
 }
 
 func (s *observedSigner) SignTransaction(ctx context.Context, req SigningRequest) (*types.Transaction, error) {
 	s.calls++
+	s.deadline, _ = ctx.Deadline()
 	if s.onSign != nil {
 		s.onSign()
 	}
@@ -178,7 +190,8 @@ func TestJournalOnGeth(t *testing.T) {
 		return q, nil
 	}
 	active := policy
-	var backend Backend = worker
+	shorter := expires.Add(-30 * time.Minute)
+	var backend Backend = openingSigner{worker, func() { expires = shorter }}
 	open := func() *Manager {
 		m, err := Open(dir, d, chain, backend, func(c context.Context, v View, i Intent, t *types.Transaction) (*SpendingApproval, error) {
 			return active(c, v, i, t)
@@ -228,6 +241,7 @@ func TestJournalOnGeth(t *testing.T) {
 	// successful simulation returns. Preserve the signature without exposure.
 	active = func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) {
 		q := testApproval()
+		q.Expires = expires
 		if worker.calls > 0 {
 			q.Expires = time.Now().Add(-time.Second)
 		}
@@ -236,6 +250,9 @@ func TestJournalOnGeth(t *testing.T) {
 	saved, err := m.Submit(ctx, view(), intent, first, false)
 	if err == nil || saved == (common.Hash{}) || !chain.lose {
 		t.Fatal("expired approval reached broadcast", err)
+	}
+	if !worker.deadline.Equal(shorter) {
+		t.Fatal("signing ignored the deadline shortened during key lookup", worker.deadline)
 	}
 	unexposed, err := m.Record(0)
 	if err != nil || unexposed.Versions[0].Attempts != 0 || unexposed.Versions[0].Hash != saved {
@@ -587,7 +604,7 @@ func TestPreviewPendingAttribution(t *testing.T) {
 	check(m.Close())
 	reader, err := ReadOnly(dir, d)
 	check(err)
-	_, err = reader.Preview(ctx, chain, approve, v, intent, tx)
+	_, err = reader.Preview(ctx, chain, approve, signer.KeyID(), v, intent, tx)
 	check(err)
 	// Replace the pool entry outside the journal. The canonical nonce
 	// stays at seven and the pending nonce stays at eight.
@@ -599,7 +616,7 @@ func TestPreviewPendingAttribution(t *testing.T) {
 		t.Fatal("unexpected pending nonce", n, err)
 	}
 	for _, candidate := range []*types.Transaction{tx, other} {
-		if _, err := reader.Preview(ctx, chain, approve, v, intent, candidate); !errors.Is(err, ErrUnattributedPending) {
+		if _, err := reader.Preview(ctx, chain, approve, signer.KeyID(), v, intent, candidate); !errors.Is(err, ErrUnattributedPending) {
 			t.Error("preview accepted an unrelated pool occupant", err)
 		}
 	}
@@ -683,7 +700,7 @@ func TestFrozenReservePreviewTransitions(t *testing.T) {
 	} {
 		price = step.cost
 		if step.i.Purpose == CancelPurpose {
-			_, e = m.Preview(ctx, chain, approve, v, step.i, step.tx)
+			_, e = m.Preview(ctx, chain, approve, backend.KeyID(), v, step.i, step.tx)
 			check(e)
 			_, e = m.Cancel(ctx, v, 0, r.ID, cancel.Authorization, cancelTx.GasFeeCap(), cancelTx.GasTipCap())
 			check(e)
@@ -708,13 +725,13 @@ func TestFrozenReservePreviewTransitions(t *testing.T) {
 			return m.Submit(ctx, v, intent, tx, false)
 		}
 		price += 20
-		_, previewErr := m.Preview(ctx, chain, approve, v, step.i, step.tx)
+		_, previewErr := m.Preview(ctx, chain, approve, backend.KeyID(), v, step.i, step.tx)
 		_, applyErr := apply("-above-reserve")
 		if applyErr == nil || !strings.Contains(applyErr.Error(), "frozen fee reservation insufficient") || previewErr == nil || previewErr.Error() != applyErr.Error() {
 			t.Errorf("%s: preview %v, apply %v", step.name, previewErr, applyErr)
 		}
 		price = step.cost
-		_, e = m.Preview(ctx, chain, approve, v, step.i, step.tx)
+		_, e = m.Preview(ctx, chain, approve, backend.KeyID(), v, step.i, step.tx)
 		check(e)
 		hash, e := apply("-at-reserve")
 		check(e)

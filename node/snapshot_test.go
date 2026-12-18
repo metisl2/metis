@@ -645,6 +645,10 @@ func TestKeyRevealFeeAtNormalSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	before, err := n.InstalledView().DAFeeConfig(head.H)
+	if err != nil || before.Charged == nil {
+		t.Fatal("missing NORMAL charge before snapshot", err)
+	}
 	n.useBase(base)
 	n.historyBase = base
 	n.publishInstalledView()
@@ -652,6 +656,11 @@ func TestKeyRevealFeeAtNormalSnapshot(t *testing.T) {
 		t.Fatal("snapshot must hide pre-anchor history")
 	}
 	client := f.rpcClient()
+	var config protocol.DAFeeConfig
+	if err := client.CallContext(t.Context(), &config, "metis_getDAFeeConfig", hexutil.Uint64(head.H)); err != nil ||
+		config.Source.Head != head || config.ProtocolProfile != before.ProtocolProfile || config.PriceWei != before.PriceWei || config.Charged != nil {
+		t.Fatal("snapshot lost next DA quote or reported an unverifiable charge", err, config)
+	}
 	getter, err := f.hub.Pack("keyRevealDAFee")
 	if err != nil {
 		t.Fatal(err)

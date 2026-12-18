@@ -284,10 +284,21 @@ func (v Version) suppressReplay(operationID string) bool {
 	return operationID == "" && v.Attempts > 0 && !v.LastSeen.IsZero() && v.UnseenSince.IsZero()
 }
 
+// An exact retry remains bound to the key that may have signed it.
+// Replaying stored bytes does not use the configured signer.
+func (v Version) checkSigningKey(keyID string) error {
+	if len(v.Raw) == 0 && v.KeyID != keyID {
+		return errors.New("pending sign request belongs to a different key")
+	}
+	return nil
+}
+
+var ErrSignAttemptsExhausted = errors.New("signature attempt limit reached")
+
 // CheckSignLimit permits reuse of saved bytes even after the last signing attempt.
 func (v Version) CheckSignLimit(p Policy) error {
 	if len(v.Raw) == 0 && v.SigningAttempts >= p.MaxSignAttempts {
-		return errors.New("signature attempt limit reached")
+		return ErrSignAttemptsExhausted
 	}
 	return nil
 }

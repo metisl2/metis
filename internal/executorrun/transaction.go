@@ -407,6 +407,10 @@ func (w *worker) retiredBefore(ctx context.Context, block common.Hash, msg sched
 	return msg.SourceNonce < cutoff.Uint64(), nil
 }
 
+func (w *worker) workingKey() signing.WorkingKey {
+	return signing.WorkingKey{Sender: w.cfg.Domain.Sender, KMSKeyARN: w.cfg.KMSKeyARN, KeystoreFile: w.cfg.KeystoreFile, PasswordFile: w.cfg.PasswordFile}
+}
+
 func (w *worker) open(ctx context.Context) (result error) {
 	cfg := w.cfg
 	if cfg.Domain.AllowReorg || cfg.Source.TargetChainId == nil || cfg.Domain.ChainID == nil || cfg.Source.TargetChainId.Cmp(cfg.Domain.ChainID) != 0 || cfg.ProtocolProfile == (common.Hash{}) || cfg.DispatcherCodeHash == (common.Hash{}) || cfg.FeeLedger == (common.Address{}) || cfg.Dispatcher == (common.Address{}) {
@@ -432,7 +436,7 @@ func (w *worker) open(ctx context.Context) (result error) {
 	var backend txmanager.Backend
 	var authorize txmanager.Authorize
 	if w.permit != "" {
-		key := signing.WorkingKey{Sender: cfg.Domain.Sender, KMSKeyARN: cfg.KMSKeyARN, KeystoreFile: cfg.KeystoreFile, PasswordFile: cfg.PasswordFile}
+		key := w.workingKey()
 		if err = key.Validate(); err != nil {
 			return err
 		}
