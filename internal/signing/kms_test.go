@@ -18,7 +18,7 @@ import (
 
 func TestKMSResponseBeforeRequestWriteCompletes(t *testing.T) {
 	var body io.ReadCloser
-	client := newKMSClient(aws.Config{
+	client := kms.NewFromConfig(aws.Config{
 		Region:      "us-east-1",
 		Credentials: aws.AnonymousCredentials{},
 		HTTPClient: smithyhttp.ClientDoFunc(func(r *http.Request) (*http.Response, error) {

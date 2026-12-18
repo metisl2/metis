@@ -8,7 +8,6 @@ import (
 	"encoding/asn1"
 	"errors"
 	"fmt"
-	"io"
 	"math/big"
 	"net/http"
 	"slices"
@@ -146,7 +145,7 @@ func openKMS(ctx context.Context, keyARN string, spec kmstypes.KeySpec, alg kmst
 	if err != nil {
 		return nil, nil, err
 	}
-	client := newKMSClient(cfg)
+	client := kms.NewFromConfig(cfg)
 	pub, err := client.GetPublicKey(ctx, &kms.GetPublicKeyInput{KeyId: aws.String(keyARN)})
 	if err != nil {
 		return nil, nil, err
@@ -156,22 +155,6 @@ func openKMS(ctx context.Context, keyARN string, spec kmstypes.KeySpec, alg kmst
 		return nil, nil, errors.New("KMS key metadata differs from signing profile")
 	}
 	return &KMS{client: client, keyARN: keyARN}, pub.PublicKey, nil
-}
-
-func newKMSClient(cfg aws.Config) *kms.Client {
-	return kms.NewFromConfig(cfg, func(o *kms.Options) {
-		client := o.HTTPClient
-		o.HTTPClient = smithyhttp.ClientDoFunc(func(r *http.Request) (*http.Response, error) {
-			// Smithy closes the request body when response headers arrive.
-			// Its closed WriteTo returns io.EOF, which net/http treats as a
-			// write failure if it is still checking for excess request bytes.
-			// Expose only Read and Close so io.Copy handles EOF normally.
-			if r.Body != nil && r.Body != http.NoBody {
-				r.Body = struct{ io.ReadCloser }{r.Body}
-			}
-			return client.Do(r)
-		})
-	})
 }
 
 func (k *KMS) SupportedAlgorithms() []Algorithm { return k.algorithms.supported() }
