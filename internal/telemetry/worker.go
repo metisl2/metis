@@ -82,8 +82,11 @@ func (w *Worker) WatchBalance(ctx context.Context, p txmanager.Policy, read func
 				w.mu.Lock()
 				w.state.BalanceWei = balance.String()
 				w.state.LastBalance = time.Now().UTC()
-				if !w.state.UpdatedAt.IsZero() {
-					current := w.state
+				// Observe may already have staged a new head and nonce.
+				// Only Publish can pair those with a fresh journal snapshot.
+				if published := w.published.Load(); published != nil {
+					current := *published
+					current.BalanceWei, current.LastBalance = w.state.BalanceWei, w.state.LastBalance
 					if time.Since(current.LastReconcile) >= 3*p.PollInterval {
 						current.CanObserve = false
 						current.CanSend = false

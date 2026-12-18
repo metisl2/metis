@@ -391,22 +391,38 @@ func (q *Queue) Retry(domain common.Hash, old Due, at time.Time) error {
 func (q *Queue) update(domain common.Hash, old Due, at *time.Time, txNonce *uint64, settled *Settlement, failures uint8) error {
 	b := q.db.NewBatch()
 	defer func() { _ = b.Close() }()
-	if err := b.Delete(dueKey(domain, old), nil); err != nil {
-		return err
-	}
 	if err := storeSettlement(b, settled); err != nil {
 		return err
 	}
-	if at != nil {
-		d := Due{Nonce: old.Nonce, At: millis(*at)}
-		d.Failures, d.TransactionNonce, d.ProposedMessage = failures, txNonce, old.ProposedMessage
-		if err := b.Set(dueKey(domain, d), d.value(), nil); err != nil {
-			return err
-		}
-	} else if err := b.Delete(noCodeSinceKey(domain, old.Nonce), nil); err != nil {
+	old.Failures, old.TransactionNonce = failures, txNonce
+	if err := updateDue(b, domain, old, at); err != nil {
 		return err
 	}
 	return b.Commit(pebble.Sync)
+}
+
+// Defer moves a selection to one retry deadline without reserving a nonce
+// or changing any existing ownership or I/O failure counts.
+func (q *Queue) Defer(items []Reservation, next time.Time) error {
+	b := q.db.NewBatch()
+	defer func() { _ = b.Close() }()
+	for _, item := range items {
+		if err := updateDue(b, item.Domain, item.Due, &next); err != nil {
+			return err
+		}
+	}
+	return b.Commit(pebble.Sync)
+}
+
+func updateDue(b *pebble.Batch, domain common.Hash, item Due, at *time.Time) error {
+	if err := b.Delete(dueKey(domain, item), nil); err != nil {
+		return err
+	}
+	if at == nil {
+		return b.Delete(noCodeSinceKey(domain, item.Nonce), nil)
+	}
+	item.At = millis(*at)
+	return b.Set(dueKey(domain, item), item.value(), nil)
 }
 
 func storeSettlement(b *pebble.Batch, settled *Settlement) error {

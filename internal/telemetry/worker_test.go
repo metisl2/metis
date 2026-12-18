@@ -66,7 +66,11 @@ func TestBalanceWatchWhileReconciliationStalls(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "worker.json")
 	synctest.Test(t, func(t *testing.T) {
 		p := txmanager.Defaults(false)
-		w := &Worker{path: path, state: workerState{UpdatedAt: time.Now(), LastReconcile: time.Now(), CanObserve: true, CanSend: true}}
+		previous := workerState{UpdatedAt: time.Now().UTC(), LastReconcile: time.Now().UTC(), Height: 12, CanObserve: true, CanSend: true}
+		previous.NextNonce, previous.Pending, previous.ReservedWei = 7, 1, "42"
+		w := &Worker{path: path, state: previous}
+		w.published.Store(&previous)
+		defer w.Close()
 		calls := 0
 		w.WatchBalance(t.Context(), p, func(context.Context) (*big.Int, error) {
 			calls++
@@ -76,11 +80,28 @@ func TestBalanceWatchWhileReconciliationStalls(t *testing.T) {
 			return big.NewInt(int64(calls)), nil
 		})
 		synctest.Wait()
-		time.Sleep(p.BalanceInterval)
+		// The next cycle reconciles just before the balance tick, then
+		// stalls before publishing the new journal snapshot.
+		time.Sleep(p.BalanceInterval - time.Second)
+		w.Observe(txmanager.View{Block: &types.Header{Number: big.NewInt(13)}}, 8, nil, nil, nil)
+		time.Sleep(time.Second)
 		synctest.Wait()
 		first := w.published.Load()
 		if first == nil || first.CanObserve || first.CanSend || first.BalanceWei != "1" {
 			t.Fatal("stale reconciliation", first)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var disk workerState
+		if err = json.Unmarshal(raw, &disk); err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range []*workerState{first, &disk} {
+			if s.Height != 12 || s.NextNonce != 7 || s.ReservedWei != "42" || s.Pending != 1 || !s.LastReconcile.Equal(previous.LastReconcile) || !s.UpdatedAt.Equal(previous.UpdatedAt) || !s.LastBalance.Equal(time.Now()) {
+				t.Fatal("balance refresh mixed worker cycles", s)
+			}
 		}
 		time.Sleep(p.BalanceInterval)
 		synctest.Wait()
@@ -92,7 +113,6 @@ func TestBalanceWatchWhileReconciliationStalls(t *testing.T) {
 		if w.published.Load().BalanceWei != "3" {
 			t.Fatal("balance did not recover")
 		}
-		w.Close()
 	})
 }
 

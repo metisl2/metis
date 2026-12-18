@@ -80,8 +80,8 @@ func (w *worker) indexedPermission() (scheduler.Permission, error) {
 	return p, err
 }
 
-func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.View, nonce uint64, blocked error, now time.Time) (result error) {
-	if blocked != nil {
+func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.View, nonce uint64, reconcileErr, balanceErr error, now time.Time) (result error) {
+	if blocked := errors.Join(reconcileErr, balanceErr); blocked != nil {
 		defer func() { result = errors.Join(blocked, result) }()
 	}
 	cfg := w.cfg.Indexed
@@ -112,20 +112,22 @@ func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.
 		return nil
 	}
 	var permitErr error
-	if blocked == nil {
+	if reconcileErr == nil {
 		record, err := m.Record(nonce)
 		if err != nil && !errors.Is(err, pebble.ErrNotFound) {
 			return err
 		}
 		round.pending = record
-		round.permission, permitErr = w.indexedPermission()
-		if permitErr != nil || w.permit == "" {
+		if balanceErr == nil {
+			round.permission, permitErr = w.indexedPermission()
+		}
+		if balanceErr != nil || permitErr != nil || w.permit == "" {
 			w.recovery = txmanager.Wait
 		} else if err := w.planRecovery(view, record, round.permission); err != nil {
 			return err
 		}
 	}
-	round.observing = blocked != nil || w.recovery == txmanager.Wait
+	round.observing = reconcileErr != nil || w.recovery == txmanager.Wait
 	jobs, err := round.due()
 	if err != nil {
 		return errors.Join(permitErr, err)
@@ -134,11 +136,10 @@ func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.
 	if err != nil {
 		return errors.Join(permitErr, err)
 	}
-	if blocked != nil {
-		return nil
-	}
-	if w.recovery == txmanager.Wait {
-		if len(round.pending.Intent.Messages) > 1 {
+	if round.observing {
+		// A trusted pending nonce can be included before the next scan.
+		// Restore all positions from the request, even beyond this page.
+		if len(round.pending.Intent.Messages) > 0 {
 			_, err = round.restoreBatch(ctx)
 		}
 		return errors.Join(permitErr, err)
@@ -650,7 +651,9 @@ func (round *scanRound) reconcileDue(ctx context.Context, jobs []candidate) ([]c
 		if n := job.item.TransactionNonce; n != nil && *n == round.nonce && (round.batchRetried || len(round.pending.Intent.Messages) > 1) {
 			continue
 		}
-		if job.item.TransactionNonce != nil || len(round.pending.Intent.Messages) == 1 {
+		// Observation restores the entire request after this page, including
+		// unbound single messages. Active singles need their binding here.
+		if job.item.TransactionNonce != nil || !round.observing && len(round.pending.Intent.Messages) == 1 {
 			done, err := round.reconcileReserved(ctx, &job)
 			// Keep a frozen proposal in place without starving later receipts.
 			// A mismatched proposal or journal identity still stops the scan.

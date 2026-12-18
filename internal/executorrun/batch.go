@@ -301,6 +301,10 @@ func (round *scanRound) submitBatch(ctx, check context.Context, p scheduler.Perm
 		return round.batchData(check, members)
 	}
 	tx, err := round.executionTx(ctx, round.manager, round.view, round.nonce, p, calldata, ids, round.recovery == txmanager.Replace)
+	if errors.Is(err, txmanager.ErrFeeCap) && len(round.pending.Versions) == 0 {
+		// A new batch has no journal owner to drive receipt pagination.
+		return false, errors.Join(err, round.queue.Defer(marks, round.retry))
+	}
 	if errors.Is(err, txmanager.ErrBusy) {
 		return false, nil
 	}

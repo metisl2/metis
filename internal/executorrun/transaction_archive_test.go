@@ -559,8 +559,8 @@ func TestSignedBridgeArchive(t *testing.T) {
 				check(err)
 				w.manager.Policy.StaleAfter, w.manager.Policy.BumpCooldown = 0, 0
 				now := time.Now()
-				check(w.scan(ctx, w.manager, view, archived.Nonce(), nil, now))
-				if err = w.scan(ctx, w.manager, view, archived.Nonce(), nil, now.Add(time.Second)); !errors.Is(err, txmanager.ErrFeeCap) {
+				check(w.scan(ctx, w.manager, view, archived.Nonce(), nil, nil, now))
+				if err = w.scan(ctx, w.manager, view, archived.Nonce(), nil, nil, now.Add(time.Second)); !errors.Is(err, txmanager.ErrFeeCap) {
 					t.Fatal("missing replacement ceiling", err)
 				}
 				q, err := scheduler.OpenQueue(idx.Queue, sc.Domain)
@@ -1183,11 +1183,67 @@ func TestSignedBridgeArchive(t *testing.T) {
 	if actual == nil {
 		t.Fatal("ordinary RPC did not admit the signed historical transaction")
 	}
+	// Start Indexed observation with no queue before inclusion. The balance
+	// RPC stays unavailable across both scans and the intervening restart.
+	outage := cfg
+	scanOutage := func(t *testing.T, included bool) {
+		t.Helper()
+		// Exclude the fixture's later manual duplicate from the account
+		// nonce so reconciliation succeeds independently of the balance RPC.
+		fault := httptest.NewServer(stdhttp.HandlerFunc(func(out stdhttp.ResponseWriter, req *stdhttp.Request) {
+			body, err := io.ReadAll(req.Body)
+			var call struct {
+				Method string
+				ID     json.RawMessage
+			}
+			if err != nil || json.Unmarshal(body, &call) != nil {
+				t.Error("invalid RPC request")
+				return
+			}
+			switch {
+			case included && call.Method == "eth_getTransactionCount":
+				out.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(out, `{"jsonrpc":"2.0","id":%s,"result":%q}`, call.ID, hexutil.EncodeUint64(archived.Nonce()+1))
+			case call.Method == "eth_getBalance":
+				stdhttp.Error(out, "balance unavailable", stdhttp.StatusServiceUnavailable)
+			default:
+				if call.Method == "eth_sendRawTransaction" || call.Method == "eth_maxPriorityFeePerGas" {
+					t.Error("attempted submission during balance outage", call.Method)
+				}
+				req.Body = io.NopCloser(bytes.NewReader(body))
+				server.ServeHTTP(out, req)
+			}
+		}))
+		defer fault.Close()
+		outage.RPC = fault.URL
+		err := executionLoop(ctx, io.Discard, io.Discard, write("outage.json", outage), pFile, time.Second, time.Minute, true)
+		if err == nil || !strings.Contains(err.Error(), "balance unavailable") {
+			t.Fatal("missing balance error", err)
+		}
+		checkSpendingBlock(outage, "unavailable")
+	}
+	if cfg.Indexed != nil {
+		first, url := freshPool(t, false, nil)
+		outage.Indexed, outage.JournalRoot, outage.RPC = nil, t.TempDir(), url
+		initAccount(outage)
+		if err := executionLoop(ctx, io.Discard, io.Discard, write("outage-prepared.json", outage), write("outage-task.json", preparedPermit), time.Second, time.Minute, true); err != nil {
+			t.Fatal(err)
+		}
+		if first.PooledTransaction(archived.Hash()) == nil {
+			t.Fatal("missing Prepared transaction before balance outage")
+		}
+		idx := *cfg.Indexed
+		idx.Queue, idx.ScanLimit = t.TempDir(), 1
+		outage.Indexed = &idx
+		scanOutage(t, false)
+	}
 	if err = node.ReplayDirectory(ctx, history, height, nil); err != nil {
 		t.Fatal(err)
 	}
 	verifyWithdrawn(workerReceipt.DAFee)
 	if cfg.Indexed != nil {
+		outage.Indexed.ScanLimit = cfg.Indexed.ScanLimit
+		scanOutage(t, true)
 		t.Run("balance outage still settles receipts", func(t *testing.T) {
 			check := func(err error) {
 				t.Helper()
@@ -1195,64 +1251,26 @@ func TestSignedBridgeArchive(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			// Exclude the fixture's later manual duplicate from the account
-			// nonce so reconciliation succeeds independently of the balance RPC.
-			fault := httptest.NewServer(stdhttp.HandlerFunc(func(out stdhttp.ResponseWriter, req *stdhttp.Request) {
-				body, err := io.ReadAll(req.Body)
-				var call struct {
-					Method string
-					ID     json.RawMessage
-				}
-				if err != nil || json.Unmarshal(body, &call) != nil {
-					t.Error("invalid RPC request")
-					return
-				}
-				switch call.Method {
-				case "eth_getTransactionCount":
-					out.Header().Set("Content-Type", "application/json")
-					_, _ = fmt.Fprintf(out, `{"jsonrpc":"2.0","id":%s,"result":%q}`, call.ID, hexutil.EncodeUint64(archived.Nonce()+1))
-				case "eth_getBalance":
-					stdhttp.Error(out, "balance unavailable", stdhttp.StatusServiceUnavailable)
-				default:
-					if call.Method == "eth_sendRawTransaction" || call.Method == "eth_maxPriorityFeePerGas" {
-						t.Error("attempted submission during balance outage", call.Method)
-					}
-					req.Body = io.NopCloser(bytes.NewReader(body))
-					server.ServeHTTP(out, req)
-				}
-			}))
-			defer fault.Close()
-			sc, idx := cfg, *cfg.Indexed
-			// Keep the original journal unsettled for the duplicate and freeze cases.
-			sc.JournalRoot = t.TempDir()
-			check(os.CopyFS(sc.JournalRoot, os.DirFS(cfg.JournalRoot)))
-			sc.RPC, idx.Queue = fault.URL, t.TempDir()
-			sc.Indexed = &idx
-			q, err := scheduler.OpenQueue(idx.Queue, cfg.Domain)
-			check(err)
-			d := envelope.SourceDomain
-			now := time.Now()
-			check(q.Discover(d, envelope.SourceNonce+1, idx.ScanLimit, now))
-			rows, err := q.Ready(d, now, idx.ScanLimit)
-			check(err)
-			check(q.Reserve([]scheduler.Reservation{{Domain: d, Due: rows[envelope.SourceNonce]}}, now, archived.Nonce()))
-			check(q.Close())
-			err = executionLoop(ctx, io.Discard, io.Discard, write("outage.json", sc), pFile, time.Second, time.Minute, true)
-			if err == nil || !strings.Contains(err.Error(), "balance unavailable") {
-				t.Fatal("missing balance error", err)
-			}
-			checkSpendingBlock(sc, "unavailable")
-			journal, err := txmanager.ReadOnly(sc.JournalRoot, sc.Domain)
+			journal, err := txmanager.ReadOnly(outage.JournalRoot, outage.Domain)
 			check(err)
 			defer func() { _ = journal.Close() }()
 			_, err = journal.Task(txmanager.ReceiptKey(archived.Nonce()))
 			check(err)
-			q, err = scheduler.OpenQueue(idx.Queue, cfg.Domain)
+			q, err := scheduler.OpenQueue(outage.Indexed.Queue, cfg.Domain)
 			check(err)
 			defer func() { _ = q.Close() }()
-			settled, err := q.Settled(archived.Hash(), commitments.MessageID)
-			if err != nil || settled.Block != workerReceipt.Receipt.BlockHash || settled.EarnedWei != envelope.SourceFee.AmountWei.String() {
-				t.Fatal("missing indexed receipt", settled, err)
+			executionFee := new(big.Int).Sub(workerReceipt.TotalNetworkFee, workerReceipt.DAFee)
+			for i, raw := range raws {
+				env, id, err := bridge.DecodeAppended(cfg.Source, raw)
+				check(err)
+				earned := env.SourceFee.AmountWei.String()
+				if workerIndex == 1 && i == 0 {
+					earned = "0" // The public delivery earned the asset fee.
+				}
+				settled, err := q.Settled(archived.Hash(), id.MessageID)
+				if err != nil || settled.Block != workerReceipt.Receipt.BlockHash || settled.ExecutionFeeWei != executionFee.String() || settled.DAFeeWei != workerReceipt.DAFee.String() || settled.EarnedWei != earned {
+					t.Fatal("missing indexed receipt", env.SourceNonce, settled, err)
+				}
 			}
 		})
 	}
@@ -1271,7 +1289,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 	}
 	if cfg.Indexed != nil {
 		future := time.Now().Add(10 * time.Second)
-		if err = w.scan(ctx, m, view, 0, txmanager.ErrUnknownNonce, future); !errors.Is(err, txmanager.ErrUnknownNonce) {
+		if err = w.scan(ctx, m, view, 0, txmanager.ErrUnknownNonce, nil, future); !errors.Is(err, txmanager.ErrUnknownNonce) {
 			t.Fatal("expected frozen account, while still reconciling earned fee", err)
 		}
 		d, err := cfg.Source.Hash()
@@ -1350,7 +1368,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 					check(q.Close())
 					for i := range passes {
 						observer.recovery = ""
-						e = observer.scan(ctx, m, view, archived.Nonce()+1, frozen, future.Add(time.Duration(i+2)*time.Second))
+						e = observer.scan(ctx, m, view, archived.Nonce()+1, frozen, nil, future.Add(time.Duration(i+2)*time.Second))
 						if mode == "expired" {
 							if e == nil || !strings.Contains(e.Error(), "expired or invalid") {
 								t.Fatal("missing permission warning", e)
@@ -1386,6 +1404,78 @@ func TestSignedBridgeArchive(t *testing.T) {
 			}
 		}
 		if !mixed && len(batch.Ranges) == 2 {
+			t.Run("capped new batch preserves later receipt", func(t *testing.T) {
+				check := func(err error) {
+					t.Helper()
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				// Reopen the reconciled journal without the manual duplicate.
+				journal, err := txmanager.ReadOnly(outage.JournalRoot, outage.Domain)
+				check(err)
+				defer func() { _ = journal.Close() }()
+				observer := w
+				observer.manager = journal
+				last, lastID, err := bridge.DecodeAppended(cfg.Source, raws[2])
+				check(err)
+				idx, permit := *cfg.Indexed, p
+				idx.Queue, idx.ScanLimit = t.TempDir(), 2
+				observer.cfg.Indexed = &idx
+				permit.FeeCapWei, permit.TipCapWei = big.NewInt(1), big.NewInt(1)
+				observer.permit = write("batch-cap.json", permit)
+				q, err := scheduler.OpenQueue(idx.Queue, cfg.Domain)
+				check(err)
+				check(q.Discover(d, 4, 4, future))
+				rows, err := q.Ready(d, future, 4)
+				check(err)
+				later := future.Add(time.Hour)
+				check(q.Update(d, rows[0], &later, nil, nil))
+				prior := archived.Nonce()
+				check(q.Update(d, rows[last.SourceNonce], &future, &prior, nil))
+				check(q.Close())
+				// Model the first two messages as still executable. The third
+				// retains its real inclusion and durable account report.
+				ready := httptest.NewServer(stdhttp.HandlerFunc(func(out stdhttp.ResponseWriter, req *stdhttp.Request) {
+					body, err := io.ReadAll(req.Body)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					if bytes.Contains(body, []byte(hexutil.Encode(outcomesSelector[:]))) {
+						var call struct{ ID json.RawMessage }
+						if err := json.Unmarshal(body, &call); err != nil {
+							t.Error(err)
+							return
+						}
+						out.Header().Set("Content-Type", "application/json")
+						_, _ = fmt.Fprintf(out, `{"jsonrpc":"2.0","id":%s,"result":%q}`, call.ID, common.Hash{}.Hex())
+						return
+					}
+					req.Body = io.NopCloser(bytes.NewReader(body))
+					server.ServeHTTP(out, req)
+				}))
+				defer ready.Close()
+				observer.client, err = ethclient.DialContext(ctx, ready.URL)
+				check(err)
+				defer observer.client.Close()
+				if err = observer.scan(ctx, journal, view, prior+1, nil, nil, future); !errors.Is(err, txmanager.ErrFeeCap) {
+					t.Fatal("missing batch fee alert", err)
+				}
+				check(observer.scan(ctx, journal, view, prior+1, nil, nil, future.Add(time.Second)))
+				q, err = scheduler.OpenQueue(idx.Queue, cfg.Domain)
+				check(err)
+				defer func() { _ = q.Close() }()
+				settled, err := q.Settled(archived.Hash(), lastID.MessageID)
+				if err != nil || settled.Block != view.Block.Hash() || settled.EarnedWei != last.SourceFee.AmountWei.String() {
+					t.Fatal("capped batch starved receipt", settled, err)
+				}
+				rows, err = q.Ready(d, future.Add(time.Duration(idx.RetrySeconds)*time.Second), 4)
+				check(err)
+				if len(rows) != 2 || rows[0].Nonce != 1 || rows[1].Nonce != 2 || rows[0].At != rows[1].At || rows[0].TransactionNonce != nil || rows[1].TransactionNonce != nil {
+					t.Fatal("wrong batch retry", rows)
+				}
+			})
 			t.Run("active batch preserves earlier receipts", func(t *testing.T) {
 				check := func(e error) {
 					t.Helper()
@@ -1459,7 +1549,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 			idx := *cfg.Indexed
 			idx.Queue = recoveredQueue
 			recovered.cfg.Indexed = &idx
-			if err = recovered.scan(ctx, m, view, 0, txmanager.ErrUnknownNonce, future); !errors.Is(err, txmanager.ErrUnknownNonce) {
+			if err = recovered.scan(ctx, m, view, 0, txmanager.ErrUnknownNonce, nil, future); !errors.Is(err, txmanager.ErrUnknownNonce) {
 				t.Fatal("reconcile rediscovered signed intent", err)
 			}
 			q, err := scheduler.OpenQueue(recoveredQueue, cfg.Domain)

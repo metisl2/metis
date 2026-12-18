@@ -713,7 +713,9 @@ func (m *Manager) observeVersions(ctx context.Context, view View, n uint64, r Re
 		}
 		changed = true
 	}
-	if changed {
+	// Preview checks the same pending hashes without persisting sightings
+	// or starting an absence timer for automatic replay.
+	if changed && !m.readOnly {
 		if err := m.canonical(ctx, view); err != nil {
 			return false, err
 		}

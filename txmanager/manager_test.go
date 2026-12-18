@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"math/big"
 	"strings"
 	"testing"
@@ -543,6 +544,82 @@ func testApproval() *SpendingApproval {
 
 func (l *lostResponse) BlockByNumber(ctx context.Context, n *big.Int) (*types.Block, error) {
 	return l.Chain.(simulated.Client).BlockByNumber(ctx, n)
+}
+
+func TestPreviewPendingAttribution(t *testing.T) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	key, err := crypto.GenerateKey()
+	check(err)
+	local, err := signing.NewLocalKey(key)
+	check(err)
+	sender := local.Address()
+	node := simulated.NewBackend(types.GenesisAlloc{sender: {Nonce: 7, Balance: big.NewInt(params.Ether)}})
+	defer func() { _ = node.Close() }()
+	chain := &lostResponse{Chain: node.Client().(Chain)}
+	head, err := chain.HeaderByNumber(ctx, nil)
+	check(err)
+	v := View{Block: head}
+	id, err := chain.ChainID(ctx)
+	check(err)
+	d := Domain{Genesis: head.Hash(), ChainID: id, Sender: sender, FirstNonce: 7}
+	// Geth needs a non-genesis block to finish its transaction index.
+	node.Commit()
+	v.Block, err = chain.HeaderByNumber(ctx, nil)
+	check(err)
+	dir := t.TempDir()
+	check(Initialize(ctx, dir, d, chain, v))
+	approve := func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) {
+		return testApproval(), nil
+	}
+	signer := signing.Transaction{Key: local}
+	m, err := Open(dir, d, chain, signer, approve)
+	check(err)
+	intent := Intent{Purpose: "execute", Profile: common.Hash{1}, Authorization: common.Hash{2}, Messages: []common.Hash{{3}}}
+	tx := types.NewTx(&types.DynamicFeeTx{ChainID: id, Nonce: 7, Gas: params.TxGas, GasTipCap: big.NewInt(params.GWei), GasFeeCap: big.NewInt(3 * params.GWei), To: &sender})
+	hash, err := m.Submit(ctx, v, intent, tx, false)
+	check(err)
+	check(m.Close())
+	reader, err := ReadOnly(dir, d)
+	check(err)
+	_, err = reader.Preview(ctx, chain, approve, v, intent, tx)
+	check(err)
+	// Replace the pool entry outside the journal. The canonical nonce
+	// stays at seven and the pending nonce stays at eight.
+	other := types.NewTx(&types.DynamicFeeTx{ChainID: id, Nonce: 7, Gas: params.TxGas, GasTipCap: big.NewInt(2 * params.GWei), GasFeeCap: big.NewInt(6 * params.GWei), To: &sender})
+	external, err := types.SignTx(other, types.LatestSignerForChainID(id), key)
+	check(err)
+	check(chain.SendTransaction(ctx, external))
+	if n, err := chain.PendingNonceAt(ctx, sender); err != nil || n != 8 {
+		t.Fatal("unexpected pending nonce", n, err)
+	}
+	for _, candidate := range []*types.Transaction{tx, other} {
+		if _, err := reader.Preview(ctx, chain, approve, v, intent, candidate); !errors.Is(err, ErrUnattributedPending) {
+			t.Error("preview accepted an unrelated pool occupant", err)
+		}
+	}
+	check(reader.Close())
+	m, err = Open(dir, d, chain, signer, approve)
+	check(err)
+	defer func() { _ = m.Close() }()
+	r, err := m.Record(7)
+	check(err)
+	if !r.Versions[0].LastSeen.IsZero() || !r.Versions[0].UnseenSince.IsZero() {
+		t.Fatal("preview persisted pool observations")
+	}
+	op := Operation{Action: Replay, Nonce: 7, ID: "busy", Apply: true, ExpectedHash: hash}
+	err = m.Apply(op, intent.Authorization, io.Discard, func(io.Writer) error {
+		_, err := m.Submit(ctx, v, intent, tx, false)
+		return err
+	})
+	if !errors.Is(err, ErrUnattributedPending) {
+		t.Fatal("apply did not reject the unrelated occupant", err)
+	}
 }
 
 func TestFrozenReservePreviewTransitions(t *testing.T) {

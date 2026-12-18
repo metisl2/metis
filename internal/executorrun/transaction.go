@@ -469,12 +469,12 @@ func (w *worker) cycle(ctx context.Context) (result error) {
 	if err != nil {
 		return err
 	}
-	next, err := manager.Reconcile(ctx, view)
+	next, reconcileErr := manager.Reconcile(ctx, view)
 	balance, balanceErr := w.client.BalanceAtHash(ctx, cfg.Domain.Sender, view.Block.Hash())
-	w.monitor.Observe(view, next, err, balance, balanceErr)
+	w.monitor.Observe(view, next, reconcileErr, balance, balanceErr)
 	// Balance is required for spending, but not for settling an inclusion.
-	blocked := errors.Join(err, balanceErr)
-	if err != nil && !errors.Is(err, txmanager.ErrUnknownNonce) && !errors.Is(err, txmanager.ErrUnattributedPending) {
+	blocked := errors.Join(reconcileErr, balanceErr)
+	if reconcileErr != nil && !errors.Is(reconcileErr, txmanager.ErrUnknownNonce) && !errors.Is(reconcileErr, txmanager.ErrUnattributedPending) {
 		return blocked
 	}
 	n, due, err := manager.Unsettled()
@@ -487,7 +487,7 @@ func (w *worker) cycle(ctx context.Context) (result error) {
 		}
 	}
 	if cfg.Indexed != nil {
-		return w.scan(ctx, manager, view, next, blocked, time.Now())
+		return w.scan(ctx, manager, view, next, reconcileErr, balanceErr, time.Now())
 	}
 	if blocked != nil || w.permit == "" {
 		return blocked

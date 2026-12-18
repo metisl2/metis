@@ -41,6 +41,9 @@ func (m *Manager) Preview(ctx context.Context, c Chain, authorize Authorize, v V
 	if n != tx.Nonce() {
 		return nil, ErrBusy
 	}
+	if _, err := reader.reconcilePool(ctx, v, n); err != nil {
+		return nil, err
+	}
 	// The latest signing digest identifies exact retries, even before a
 	// signature exists. Only a new request can take a fresh reservation.
 	r, err := reader.Record(n)
