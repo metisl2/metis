@@ -196,15 +196,16 @@ type rpcTransport func(*http.Request) (*http.Response, error)
 func (f rpcTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 type versionReceiptRPC struct {
-	balanceErr    error
-	priorHead     *types.Header
-	reorgAtFinal  *types.Header
-	stopAfterPage bool
-	logEnds       []uint64
-	logLimit      uint64
-	logCalls      int
-	fail          common.Hash
-	raw           []byte
+	balanceErr     error
+	priorHead      *types.Header
+	reorgAtFinal   *types.Header
+	reorgAtPending *types.Header
+	stopAfterPage  bool
+	logEnds        []uint64
+	logLimit       uint64
+	logCalls       int
+	fail           common.Hash
+	raw            []byte
 	publisherRPC
 	receipts   map[common.Hash]*types.Receipt
 	broadcasts int
@@ -247,6 +248,13 @@ func (p *versionReceiptRPC) GetTransactionByHash(hash common.Hash) (json.RawMess
 		return json.Marshal(result)
 	}
 	return json.RawMessage("null"), nil
+}
+
+func (p *versionReceiptRPC) GetTransactionCount(sender common.Address, ref rpc.BlockNumberOrHash) (hexutil.Uint64, error) {
+	if p.reorgAtPending != nil && ref.BlockNumber != nil && *ref.BlockNumber == rpc.PendingBlockNumber {
+		p.head = p.reorgAtPending
+	}
+	return p.publisherRPC.GetTransactionCount(sender, ref)
 }
 
 func (p *versionReceiptRPC) GetBlockByNumber(ref string, full bool) *types.Header {
@@ -431,9 +439,10 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	m := open()
 	defer func() { _ = m.Close() }()
 	nonce := uint64(1)
-	build := func(price uint64) *types.Transaction {
-		return types.NewTx(&types.BlobTx{ChainID: uint256.MustFromBig(chain), Nonce: nonce, Data: call, GasTipCap: uint256.NewInt(price), GasFeeCap: uint256.NewInt(price), Gas: 60000, To: to, Value: new(uint256.Int), BlobFeeCap: uint256.NewInt(price), BlobHashes: hashes, Sidecar: sidecar})
+	priced := func(fee, tip, blobFee uint64) *types.Transaction {
+		return types.NewTx(&types.BlobTx{ChainID: uint256.MustFromBig(chain), Nonce: nonce, Data: call, GasTipCap: uint256.NewInt(tip), GasFeeCap: uint256.NewInt(fee), Gas: 60000, To: to, Value: new(uint256.Int), BlobFeeCap: uint256.NewInt(blobFee), BlobHashes: hashes, Sidecar: sidecar})
 	}
+	build := func(price uint64) *types.Transaction { return priced(price, price, price) }
 	first := build(2)
 	malformed := *sidecar
 	malformed.Proofs = malformed.Proofs[:1]
@@ -793,7 +802,8 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		a.manager = m
 		a.Domain = domain
 		m.BeforeBroadcast = denyBroadcast
-		h, err := m.Submit(ctx, v, intent, build(2), false)
+		retired := priced(6, 2, 4)
+		h, err := m.Submit(ctx, v, intent, retired, false)
 		if !errors.Is(err, txmanager.ErrArchive) {
 			t.Fatal(err)
 		}
@@ -912,11 +922,20 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if snap, err := m.Snapshot(0, nil); err != nil || snap.Pending != 0 || snap.NextNonce != nonce {
 			t.Fatal("lost cursor", err)
 		}
-		if _, err = m.Submit(ctx, v, intent, build(2), false); err == nil || errors.Is(err, txmanager.ErrArchive) {
+		if _, err = m.Submit(ctx, v, intent, retired, false); err == nil || errors.Is(err, txmanager.ErrArchive) {
 			t.Fatal("retired signing request reused", err)
 		}
-		if nextHash, err := m.Submit(ctx, v, intent, build(4), false); !errors.Is(err, txmanager.ErrArchive) || nextHash == h {
+		if nextHash, err := m.Submit(ctx, v, intent, priced(3, 1, 2), false); !errors.Is(err, txmanager.ErrArchive) || nextHash == h {
 			t.Fatal("new occupation blocked", err)
+		}
+		// A 100% bump of all three caps would recreate the retired digest.
+		_, previewErr := m.Preview(ctx, client, authorize, signer.KeyID(), v, intent, retired)
+		_, submitErr := m.Submit(ctx, v, intent, retired, true)
+		if submitErr == nil || !strings.Contains(submitErr.Error(), "retired") || previewErr == nil || previewErr.Error() != submitErr.Error() {
+			t.Fatal("retired replacement digest", previewErr, submitErr)
+		}
+		if _, err := m.Preview(ctx, client, authorize, signer.KeyID(), v, intent, priced(7, 2, 4)); err != nil {
+			t.Fatal("different replacement digest blocked", err)
 		}
 		if _, err = m.Target(op); !errors.Is(err, txmanager.ErrBusy) {
 			t.Fatal("stale hash matched", err)
@@ -1018,6 +1037,41 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		}
 		if err := waiting.load(worker.manager); err != nil || waiting.Nonce != nil || waiting.Included == nil || waiting.Included.TxHash != external.Hash() {
 			t.Fatal("lost peer coverage", err)
+		}
+	})
+	t.Run("cached finalized tag conflicts with carrier branch", func(t *testing.T) {
+		a, _ := newAccount(t)
+		if _, err := a.manager.Reconcile(ctx, v); err != nil {
+			t.Fatal(err)
+		}
+		// The finalized tag stays at the original block 10 while latest
+		// and the numbered block both move to a fork with peer coverage.
+		peer := backend.receipts[external.Hash()]
+		defer func() { backend.head, backend.logs, backend.receipts[external.Hash()] = nil, nil, peer }()
+		backend.head = types.CopyHeader(header)
+		backend.head.Extra = []byte("fork with peer coverage")
+		carrier := entry
+		carrier.BlockHash = backend.head.Hash()
+		backend.logs = []types.Log{carrier}
+		backend.receipts[external.Hash()] = &types.Receipt{TxHash: external.Hash(), Status: types.ReceiptStatusSuccessful, BlockNumber: header.Number, BlockHash: carrier.BlockHash, Logs: []*types.Log{&carrier}}
+		waiting := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: view.SettlementTarget, BlobHashes: hashes}
+		if err := waiting.saveTracked(a.manager, true); err != nil {
+			t.Fatal(err)
+		}
+		monitor, err := telemetry.StartWorker("", filepath.Join(a.JournalRoot, "status.json"), "publisher")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer monitor.Close()
+		var after string
+		if err := a.round(ctx, &Task{BatchID: id}, &after, monitor); !errors.Is(err, txmanager.ErrReorg) {
+			t.Error("accepted stale finalized tag", err)
+		}
+		if key, err := a.manager.NextTask(""); err != nil || key != waiting.key() {
+			t.Error("retired watch on conflicting branch", key, err)
+		}
+		if f, err := a.manager.Frozen(); err != nil || f == nil || f.Reason != "history_conflict" {
+			t.Fatal("missing finality freeze", f, err)
 		}
 	})
 	t.Run("watch retirement checkpoints finality before restart", func(t *testing.T) {
@@ -1554,6 +1608,41 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		}
 	})
 
+	t.Run("manual replacement blocked before broadcast", func(t *testing.T) {
+		a, permit := newAccount(t)
+		permit.AllowAutoReplace = true
+		approve(t, a, permit)
+		if err := a.task.save(a.manager); err != nil {
+			t.Fatal(err)
+		}
+		original, err := a.manager.Submit(ctx, v, intent, build(2), false)
+		if err == nil || original == (common.Hash{}) {
+			t.Fatal("expected an earlier broadcast attempt", err)
+		}
+		a.manager.BeforeBroadcast = denyBroadcast
+		op := txmanager.Operation{Action: txmanager.Replace, Nonce: nonce, ExpectedHash: original, Apply: true, ID: "archive-failed"}
+		err = a.manager.Apply(op, permit.Authorization, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, op) })
+		if !errors.Is(err, txmanager.ErrArchive) {
+			t.Fatal("replacement did not stop at archive", err)
+		}
+		if err := a.manager.Close(); err != nil {
+			t.Fatal(err)
+		}
+		a.manager, err = txmanager.Open(a.JournalRoot, domain, client, signer, a.authorize)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.manager.Policy.BumpCooldown = 0
+		defer func() { backend.blobBase = 0 }()
+		backend.blobBase = 9
+		checkRoundStatus(t, a, "operator_recovery_required")
+		backend.blobBase = 1
+		checkRoundStatus(t, a, "operator_recovery_required")
+		r, err := a.manager.Record(nonce)
+		if err != nil || len(r.Versions) != 2 || len(r.Versions[1].Raw) == 0 || r.Versions[1].Attempts != 0 || r.AutoReplacements != 0 || r.CanAutoReplace(a.manager.Policy, true) {
+			t.Fatal("automatic recovery changed manual replacement", err)
+		}
+	})
 	t.Run("interrupted manual replacement", func(t *testing.T) {
 		a, permit := newAccount(t)
 		approve(t, a, permit)
@@ -1909,6 +1998,47 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		retry, err := a.manager.Record(next)
 		check(err)
 		failed := backend.receipts[old.Hash]
+		t.Run("retirement requires canonical prior inclusion", func(t *testing.T) {
+			branch := types.CopyHeader(head)
+			branch.Extra = []byte("different occupant at prior nonce")
+			backend.logs = []types.Log{entry}
+			defer func() {
+				backend.head, a.view.Head, backend.reorgAtPending, backend.logs = head, head, nil, nil
+				backend.receipts[old.Hash] = failed
+			}()
+			op := txmanager.Operation{Action: txmanager.ActionReconcile, Nonce: next, RetireUnexposed: true, ExpectedHash: retry.Versions[0].Hash}
+			apply := func(id string) error {
+				op.ID, op.Apply = id, true
+				return a.manager.Apply(op, common.Hash{}, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, op) })
+			}
+			before, err := a.manager.Task(a.task.key())
+			if err != nil {
+				t.Fatal(err)
+			}
+			delete(backend.receipts, old.Hash)
+			backend.head, a.view.Head = branch, branch
+			if err := a.preview(ctx, io.Discard, op, retry); err == nil || !strings.Contains(err.Error(), "reconcile") {
+				t.Error("retirement preview missed displaced inclusion", err)
+			}
+			if err := apply("displaced-prior"); err == nil || !strings.Contains(err.Error(), "reconcile") {
+				t.Fatal("retirement removed a reservation on stale history", err)
+			}
+			// The original history is restored, then changes during the
+			// pending nonce lookup after the previous inclusion was checked.
+			backend.head, a.view.Head, backend.receipts[old.Hash] = head, head, failed
+			backend.reorgAtPending = branch
+			if err := apply("reorg-at-pending"); !errors.Is(err, txmanager.ErrNewView) {
+				t.Fatal("retired after pinned head changed", err)
+			}
+			after, err := a.manager.Task(a.task.key())
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatal("failed retirement detached the task", err)
+			}
+			snapshot, err := a.manager.Snapshot(0, nil)
+			if err != nil || snapshot.NextNonce != next || snapshot.ReservedWei != retry.PendingExposure().OperatingTotalWei.String() || snapshot.Frozen != nil {
+				t.Fatal("failed retirement changed account liability", err)
+			}
+		})
 		// An external occupant consumes the second round. Sign a third
 		// request, then retire it before the occupant is removed.
 		occupant, e := types.SignNewTx(key, types.LatestSignerForChainID(chain), &types.DynamicFeeTx{ChainID: chain, Nonce: next, To: &sender, Gas: 21000, GasTipCap: big.NewInt(1), GasFeeCap: big.NewInt(2)})

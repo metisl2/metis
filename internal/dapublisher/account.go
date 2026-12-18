@@ -478,16 +478,17 @@ func (a *account) process(ctx context.Context, t Task, next uint64, reconcileErr
 	if err = a.verifyLocalCoverage(observe, r); err != nil {
 		return err
 	}
-	if o.Included != nil && !a.manual {
-		if o.Nonce != nil && r.Included == nil {
-			// Peer coverage stops automatic signing and sending. An unexposed
-			// nonce cannot clear by waiting for a local receipt.
-			if !r.HasBroadcastAttempt() {
-				last := r.Versions[len(r.Versions)-1]
-				o.operatorRecoveryRequired = last.CheckSignLimit(m.Policy) == nil
-			}
+	if !a.manual && o.Nonce != nil && r.Included == nil {
+		last := r.Versions[len(r.Versions)-1]
+		// An interrupted manual version needs a fresh operator command
+		// even when an older version has already been broadcast.
+		manualPending := last.OperationID != "" && len(last.History) == 0
+		if manualPending || o.Included != nil {
+			o.operatorRecoveryRequired = (manualPending || !r.HasBroadcastAttempt()) && last.CheckSignLimit(m.Policy) == nil
 			return nil
 		}
+	}
+	if o.Included != nil && !a.manual {
 		if a.rotating {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithTimeout(ctx, m.Policy.RPCTimeout)

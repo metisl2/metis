@@ -794,7 +794,7 @@ func (m *Manager) rewind(ctx context.Context, view View, observed uint64) (uint6
 			return 0, ErrReorg
 		}
 		if m.readOnly {
-			return 0, errors.New("prior inclusion changed, reconcile the account before preview")
+			return 0, errors.New("prior inclusion changed, reconcile the account before proceeding")
 		}
 		if err = m.canonical(ctx, view); err != nil {
 			return 0, err
@@ -920,14 +920,11 @@ func (m *Manager) checkpoint(ctx context.Context, view View, final *types.Header
 		height := binary.BigEndian.Uint64(stored)
 		id := common.Hash(stored[8:])
 		_ = c.Close()
-		if final.Number.Uint64() == height {
-			if final.Hash() != id {
-				return ErrReorg
-			}
-			return nil
+		if final.Number.Uint64() == height && final.Hash() != id {
+			return ErrReorg
 		}
-		// A lagging finalized tag cannot revoke the stored checkpoint.
-		// Check the pinned history even when the tag is behind it.
+		// The tag may still be cached on an old branch. Check the numbered
+		// history even when the tag exactly matches the checkpoint.
 		present, err := m.contains(ctx, view, Inclusion{Height: height, Block: id})
 		if err != nil {
 			return err
@@ -937,6 +934,9 @@ func (m *Manager) checkpoint(ctx context.Context, view View, final *types.Header
 		}
 		if final.Number.Uint64() < height {
 			return ErrNewView
+		}
+		if final.Number.Uint64() == height {
+			return nil
 		}
 	case errors.Is(err, pebble.ErrNotFound):
 	default:
@@ -1217,12 +1217,28 @@ func (m *Manager) validateReplacement(last Version, intent Intent, tx *types.Tra
 	return nil
 }
 
+// A deterministic signer would recreate the retired version hash, allowing
+// an old operator command to match a new occupation of the same nonce.
+func (m *Manager) checkRetiredDigest(tx *types.Transaction, digest common.Hash) error {
+	if tx.Type() != types.BlobTxType {
+		return nil
+	}
+	_, closer, err := m.db.Get(retiredKey(digest))
+	if errors.Is(err, pebble.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_ = closer.Close()
+	return errors.New("publication request retired, different fee quote required")
+}
+
 func (m *Manager) stage(rec *Record, intent Intent, tx *types.Transaction, replace bool, risk *Reservation) error {
 	unsigned, err := tx.MarshalBinary()
 	if err != nil {
 		return err
 	}
-	signer := types.LatestSignerForChainID(m.domain.ChainID)
 	if len(rec.Versions) > 0 {
 		last := rec.Versions[len(rec.Versions)-1]
 		if last.Purpose == CancelPurpose && intent.Purpose != CancelPurpose {
@@ -1245,17 +1261,9 @@ func (m *Manager) stage(rec *Record, intent Intent, tx *types.Transaction, repla
 			return err
 		}
 	}
-	if tx.Type() == types.BlobTxType {
-		// A deterministic signer would recreate the retired version hash,
-		// allowing an old operator command to match a new occupation.
-		_, closer, e := m.db.Get(retiredKey(signer.Hash(tx)))
-		if e == nil {
-			_ = closer.Close()
-			return errors.New("publication request retired, different fee quote required")
-		}
-		if !errors.Is(e, pebble.ErrNotFound) {
-			return e
-		}
+	digest := types.LatestSignerForChainID(m.domain.ChainID).Hash(tx)
+	if err := m.checkRetiredDigest(tx, digest); err != nil {
+		return err
 	}
 	unsigned, err = tx.MarshalBinary()
 	if err != nil {
@@ -1268,7 +1276,7 @@ func (m *Manager) stage(rec *Record, intent Intent, tx *types.Transaction, repla
 	if len(rec.Versions) > 0 && m.OperationID == "" && intent.Purpose != CancelPurpose {
 		rec.AutoReplacements++
 	}
-	rec.Versions = append(rec.Versions, Version{Created: time.Now().UTC(), IntentID: id, OperationID: m.OperationID, Reservation: risk, Purpose: intent.Purpose, Authorization: intent.Authorization, KeyID: m.backend.KeyID(), Unsigned: unsigned, Digest: signer.Hash(tx)})
+	rec.Versions = append(rec.Versions, Version{Created: time.Now().UTC(), IntentID: id, OperationID: m.OperationID, Reservation: risk, Purpose: intent.Purpose, Authorization: intent.Authorization, KeyID: m.backend.KeyID(), Unsigned: unsigned, Digest: digest})
 	// sign commits this version together with its first signing attempt.
 	return nil
 }

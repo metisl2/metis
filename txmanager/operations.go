@@ -31,26 +31,34 @@ type Operation struct {
 	ExpectedDigest       common.Hash `json:",omitzero"`
 }
 
-// Preview performs online checks against a read-only journal without a signer.
-func (m *Manager) Preview(ctx context.Context, c Chain, authorize Authorize, keyID string, v View, i Intent, tx *types.Transaction) (*Reservation, error) {
-	reader := &Manager{readOnly: true, db: m.db, domain: m.domain, chain: c, authorize: authorize}
+// Spending previews and retirement both depend on the previous inclusion.
+// A fork can preserve the account nonce while changing its occupant or cost.
+func (reader *Manager) checkOperationNonce(ctx context.Context, v View, expected uint64) error {
 	n, err := reader.chainNonce(ctx, v)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if n != tx.Nonce() {
-		return nil, ErrBusy
+	if n != expected {
+		return ErrBusy
 	}
-	// A different branch may consume the same nonces at different costs.
-	// The read-only rewind stops at the first displaced inclusion.
 	if reader.domain.AllowReorg {
 		next, err := reader.rewind(ctx, v, n)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if next != n {
-			return nil, errors.New("reconcile the account before preview")
+			return errors.New("reconcile the account before proceeding")
 		}
+	}
+	return nil
+}
+
+// Preview performs online checks against a read-only journal without a signer.
+func (m *Manager) Preview(ctx context.Context, c Chain, authorize Authorize, keyID string, v View, i Intent, tx *types.Transaction) (*Reservation, error) {
+	reader := &Manager{readOnly: true, db: m.db, domain: m.domain, chain: c, authorize: authorize}
+	n := tx.Nonce()
+	if err := reader.checkOperationNonce(ctx, v, n); err != nil {
+		return nil, err
 	}
 	if _, err := reader.reconcilePool(ctx, v, n); err != nil {
 		return nil, err
@@ -61,9 +69,10 @@ func (m *Manager) Preview(ctx context.Context, c Chain, authorize Authorize, key
 	if err != nil && !errors.Is(err, pebble.ErrNotFound) {
 		return nil, err
 	}
+	digest := types.LatestSignerForChainID(m.domain.ChainID).Hash(tx)
 	if len(r.Versions) > 0 {
 		last := &r.Versions[len(r.Versions)-1]
-		if types.LatestSignerForChainID(m.domain.ChainID).Hash(tx) == last.Digest {
+		if digest == last.Digest {
 			if last.Authorization != i.Authorization || last.Purpose != i.Purpose {
 				return nil, ErrBusy
 			}
@@ -76,6 +85,9 @@ func (m *Manager) Preview(ctx context.Context, c Chain, authorize Authorize, key
 			a, err := reader.recheck(ctx, v, i, tx, last)
 			return a.Reservation, err
 		}
+	}
+	if err := reader.checkRetiredDigest(tx, digest); err != nil {
+		return nil, err
 	}
 	a, err := reader.authorizedReservation(ctx, v, i, tx, nil)
 	return a.Reservation, err
@@ -580,19 +592,18 @@ func (m *Manager) RetireUnexposed(ctx context.Context, c Chain, view View, op Op
 		return err
 	}
 	reader := Manager{domain: m.domain, chain: c, db: m.db, readOnly: true}
-	n, err := reader.chainNonce(ctx, view)
-	if err != nil {
+	if err := reader.checkOperationNonce(ctx, view, op.Nonce); err != nil {
 		return err
 	}
 	pending, err := c.PendingNonceAt(ctx, m.domain.Sender)
 	if err != nil {
 		return err
 	}
-	if n != op.Nonce || pending != n {
+	if pending != op.Nonce {
 		return ErrBusy
 	}
 	if !op.Apply {
-		return nil
+		return reader.canonical(ctx, view)
 	}
 	audit, err := json.Marshal(struct {
 		OperationID string
@@ -609,10 +620,13 @@ func (m *Manager) RetireUnexposed(ctx context.Context, c Chain, view View, op Op
 			return err
 		}
 	}
-	if err = b.Delete(nonceKey(n), nil); err != nil {
+	if err = b.Delete(nonceKey(op.Nonce), nil); err != nil {
 		return err
 	}
 	if err = b.Set(taskKey(key), task, nil); err != nil {
+		return err
+	}
+	if err := reader.canonical(ctx, view); err != nil {
 		return err
 	}
 	return b.Commit(pebble.Sync)

@@ -221,17 +221,26 @@ func (r Record) HasBroadcastAttempt() bool {
 	return slices.ContainsFunc(r.Versions, func(v Version) bool { return v.Attempts > 0 })
 }
 
-// CanAutoReplace checks permission and remaining attempts independently of cooldown.
+func (r Record) allowsAutomaticRecovery() bool {
+	if r.Included != nil || len(r.Versions) == 0 {
+		return false
+	}
+	last := &r.Versions[len(r.Versions)-1]
+	return last.Purpose != CancelPurpose && last.OperationID == ""
+}
+
+// CanAutoReplace checks version eligibility, permission and remaining attempts
+// independently of cooldown.
 func (r Record) CanAutoReplace(p Policy, allowed bool) bool {
-	return allowed && r.AutoReplacements < p.MaxAutoReplacements
+	return allowed && r.AutoReplacements < p.MaxAutoReplacements && r.allowsAutomaticRecovery()
 }
 
 func (r Record) Decide(now time.Time, p Policy, allowReplay, allowReplace, overBase bool) Action {
-	if r.Included != nil || len(r.Versions) == 0 {
+	if !r.allowsAutomaticRecovery() {
 		return Wait
 	}
 	v := r.Versions[len(r.Versions)-1]
-	if v.Purpose == CancelPurpose || v.OperationID != "" || now.Before(v.Created) {
+	if now.Before(v.Created) {
 		return Wait
 	}
 	canReplace := r.CanAutoReplace(p, allowReplace)
