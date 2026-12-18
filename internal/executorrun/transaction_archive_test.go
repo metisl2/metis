@@ -551,7 +551,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 						}
 						// The prospective NORMAL charges DA before Geth limits gas.
 						if tx.Cost().Cmp(funds) >= 0 {
-							t.Error("unaffordable replacement reached the estimator")
+							t.Error("unaffordable transaction reached the estimator")
 							out.Header().Set("Content-Type", "application/json")
 							_, _ = fmt.Fprintf(out, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"gas required exceeds allowance"}}`, call.ID)
 							return
@@ -581,6 +581,49 @@ func TestSignedBridgeArchive(t *testing.T) {
 	}
 	freshPool := func(t *testing.T, denyOpening bool, funds *big.Int) (*txpool.Pool, string) {
 		return poolWithRPCHook(t, denyOpening, funds, nil)
+	}
+	if cfg.Indexed != nil {
+		for _, mode := range []string{"first send", "exact replay"} {
+			t.Run("balance after DA/"+mode, func(t *testing.T) {
+				sc, idx, permit := cfg, *cfg.Indexed, p
+				sc.JournalRoot, idx.Queue = t.TempDir(), t.TempDir()
+				sc.Indexed = &idx
+				initAccount(sc)
+				permit.AllowRebroadcast = true
+				file := write("balance-permit.json", permit)
+				monitor, err := telemetry.StartWorker("", sc.JournalRoot+".status.json", "executor")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer monitor.Close()
+				run := func(funds *big.Int) *txpool.Pool {
+					pool, url := freshPool(t, false, funds)
+					sc.RPC = url
+					w := worker{cfg: sc, permit: file, monitor: monitor, out: io.Discard, diagnostics: io.Discard}
+					if err := w.open(ctx); err != nil {
+						t.Fatal(err)
+					}
+					w.manager.Policy.Backoff = 0
+					err := w.cycle(ctx)
+					w.client.Close()
+					if err = errors.Join(err, w.manager.Close()); err != nil {
+						t.Fatal(err)
+					}
+					return pool
+				}
+				if mode == "exact replay" && run(nil).PooledTransaction(archived.Hash()) == nil {
+					t.Fatal("missing original send")
+				}
+				// Execution fits exactly. The DA shortfall must survive a restart
+				// while the queue is waiting for its next retry.
+				for range 2 {
+					if run(archived.Cost()).PooledTransaction(archived.Hash()) != nil {
+						t.Fatal("submitted without DA funds")
+					}
+					checkSpendingBlock(t, sc, "balance")
+				}
+			})
+		}
 	}
 	if cfg.Indexed != nil && (method.Sig == scheduler.ExecuteSignature || !mixed && len(batch.Ranges) == 2) {
 		// Use the single asset proof, or the last Generic range (nonce 3)

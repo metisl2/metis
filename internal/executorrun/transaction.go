@@ -348,14 +348,12 @@ func (w *worker) checkBudget(ctx context.Context, head protocol.Head, p schedule
 	if err := checkFunds(minimum, balance, p.MaxNetworkFeeWei); err != nil {
 		return nil, err
 	}
-	if w.recovery == txmanager.Replace && p.AllowRebroadcast {
-		fee, err := w.nextDAFee(ctx, head, units)
-		if err != nil {
-			return nil, err
-		}
-		if err := checkFunds(new(big.Int).Add(minimum, fee), balance, p.MaxNetworkFeeWei); err != nil {
-			return nil, err
-		}
+	fee, err := w.nextDAFee(ctx, head, units)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkFunds(new(big.Int).Add(minimum, fee), balance, p.MaxNetworkFeeWei); err != nil {
+		return nil, err
 	}
 	raw, err := tx.MarshalBinary()
 	if err != nil {

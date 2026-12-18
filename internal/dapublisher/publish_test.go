@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -34,6 +35,7 @@ import (
 	"github.com/metisl2/metis/internal/signing"
 	"github.com/metisl2/metis/internal/signing/keystore"
 	"github.com/metisl2/metis/internal/telemetry"
+	"github.com/metisl2/metis/internal/testrustack"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/txmanager"
 )
@@ -188,6 +190,10 @@ func (c externalBlockChain) NonceAtHash(ctx context.Context, sender common.Addre
 	}
 	return c.Client.NonceAtHash(ctx, sender, block)
 }
+
+type rpcTransport func(*http.Request) (*http.Response, error)
+
+func (f rpcTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 type versionReceiptRPC struct {
 	balanceErr    error
@@ -409,13 +415,14 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	}
 	intent := txmanager.Intent{Purpose: publishDAMethod, Authorization: common.Hash{1}, Profile: view.Profile, Publication: &txmanager.Publication{Network: view.Network, Target: view.Key(), BatchID: id, Commitment: hashes[0]}}
 	approved := true
+	authorize := func(context.Context, txmanager.View, txmanager.Intent, *types.Transaction) (*txmanager.SpendingApproval, error) {
+		if !approved {
+			return nil, errors.New("revoked")
+		}
+		return &txmanager.SpendingApproval{Expires: time.Now().Add(time.Hour), Daily: big.NewInt(1e9), Cumulative: big.NewInt(1e9), Balance: big.NewInt(1e9), MinimumBalance: new(big.Int)}, nil
+	}
 	open := func() *txmanager.Manager {
-		m, e := txmanager.Open(dir, domain, client, signer, func(context.Context, txmanager.View, txmanager.Intent, *types.Transaction) (*txmanager.SpendingApproval, error) {
-			if !approved {
-				return nil, errors.New("revoked")
-			}
-			return &txmanager.SpendingApproval{Expires: time.Now().Add(time.Hour), Daily: big.NewInt(1e9), Cumulative: big.NewInt(1e9), Balance: big.NewInt(1e9), MinimumBalance: new(big.Int)}, nil
-		})
+		m, e := txmanager.Open(dir, domain, client, signer, authorize)
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -436,6 +443,57 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	denyBroadcast := func(context.Context, *types.Transaction) (txmanager.View, error) {
 		return txmanager.View{}, txmanager.ErrArchive
 	}
+	t.Run("correct KMS ARN after restart", func(t *testing.T) {
+		endpoint := testrustack.Configure(t)
+		kms := testrustack.KMS(t, testrustack.Region)
+		correct, address := testrustack.CreateEthereumKey(t, kms)
+		wrong, _ := testrustack.CreateEthereumKey(t, kms)
+		d := domain
+		d.Sender = address
+		root := t.TempDir()
+		if err := txmanager.Initialize(ctx, root, d, client, v); err != nil {
+			t.Fatal(err)
+		}
+		open := func(arn string) *txmanager.Manager {
+			key := signing.WorkingKey{Sender: address, KMSKeyARN: arn}
+			journal, err := txmanager.Open(root, d, client, key, authorize)
+			if err != nil {
+				t.Fatal(err)
+			}
+			journal.BeforeBroadcast = denyBroadcast
+			return journal
+		}
+		var signs atomic.Int32
+		var active atomic.Pointer[txmanager.Manager]
+		proxy := httptest.NewServer(testrustack.Observe(t, endpoint, func(req *http.Request) {
+			if req.Header.Get("X-Amz-Target") == "TrentService.Sign" {
+				signs.Add(1)
+				record, err := active.Load().Record(nonce)
+				if err != nil || len(record.Versions) != 1 || record.Versions[0].KeyID != correct || record.Versions[0].SigningAttempts != 1 || len(record.Versions[0].Raw) != 0 {
+					t.Error("Sign without a durable request for the correct key", err)
+				}
+			}
+		}))
+		defer proxy.Close()
+		t.Setenv("AWS_ENDPOINT_URL_KMS", proxy.URL)
+		bad := open(wrong)
+		active.Store(bad)
+		_, err := bad.Submit(ctx, v, intent, first, false)
+		_, lookup := bad.Record(nonce)
+		if e := bad.Close(); e != nil {
+			t.Fatal(e)
+		}
+		if err == nil || !strings.Contains(err.Error(), "does not match configured sender") || signs.Load() != 0 || !errors.Is(lookup, pebble.ErrNotFound) {
+			t.Fatal("wrong KMS key reserved the nonce or reached Sign", err, signs.Load(), lookup)
+		}
+		fixed := open(correct)
+		defer func() { _ = fixed.Close() }()
+		active.Store(fixed)
+		hash, err := fixed.Submit(ctx, v, intent, first, false)
+		if !errors.Is(err, txmanager.ErrArchive) || hash == (common.Hash{}) || signs.Load() != 1 {
+			t.Fatal("corrected KMS key could not sign at original nonce", err, signs.Load())
+		}
+	})
 	m.BeforeBroadcast = denyBroadcast
 	hash, e := m.Submit(ctx, v, intent, first, false)
 	if e == nil || backend.broadcasts != 0 || hash == (common.Hash{}) {
@@ -1409,7 +1467,22 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			t.Fatal(e)
 		}
 		record, e := m.Record(nonce)
-		if err == nil || e != nil || len(record.Versions) != 2 || record.Versions[1].Hash != (common.Hash{}) {
+		if !errors.Is(err, os.ErrNotExist) || e != nil || len(record.Versions) != 1 {
+			t.Fatal("failed key lookup staged a replacement", err, e)
+		}
+		if err = m.Close(); err != nil {
+			t.Fatal(err)
+		}
+		lost := &lostPublicationSignature{Backend: signer}
+		m, err = txmanager.Open(a.JournalRoot, domain, client, lost, a.authorize)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.manager = m
+		op.ID = "lost-replacement"
+		err = apply()
+		record, e = m.Record(nonce)
+		if err == nil || lost.hash == (common.Hash{}) || e != nil || len(record.Versions) != 2 || record.Versions[1].Hash != (common.Hash{}) {
 			t.Fatal("missing interrupted signature", err, e)
 		}
 		frozen := record.Versions[1]
@@ -1863,15 +1936,74 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if key, err := a.manager.NextTask(""); err != nil || key != watched.key() {
 			t.Fatal("uncovered position dropped from watch", key, err)
 		}
+		// Observe deadlines at the outgoing RPC boundary without delaying
+		// the provider or depending on scheduler timing.
+		var carrierDeadline, finalDeadline time.Time
+		transport := rpcTransport(func(req *http.Request) (*http.Response, error) {
+			body, err := io.ReadAll(req.Body)
+			if err != nil {
+				return nil, err
+			}
+			_ = req.Body.Close()
+			req.Body = io.NopCloser(bytes.NewReader(body))
+			if bytes.Contains(body, []byte("eth_getTransactionReceipt")) {
+				carrierDeadline, _ = req.Context().Deadline()
+			}
+			if bytes.Contains(body, []byte(`"finalized"`)) {
+				finalDeadline, _ = req.Context().Deadline()
+			}
+			res := httptest.NewRecorder()
+			server.ServeHTTP(res, req)
+			return res.Result(), nil
+		})
+		conn, err := rpc.DialOptions(ctx, "http://publisher.test", rpc.WithHTTPClient(&http.Client{Transport: transport}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		a.client = ethclient.NewClient(conn)
 		backend.logs = []types.Log{entry}
 		if err := a.round(ctx, nil, &after, monitor); !errors.Is(err, txmanager.ErrBusy) {
 			t.Fatal("missing cross-target send restriction", err)
+		}
+		if carrierDeadline.IsZero() || !finalDeadline.After(carrierDeadline) {
+			t.Fatal("carrier and finality need independent bounded RPC windows", carrierDeadline, finalDeadline)
 		}
 		if err := watched.load(a.manager); err != nil || watched.Included == nil || watched.Included.TxHash != external.Hash() || watched.Nonce != nil || backend.broadcasts != before {
 			t.Fatal("missing independent coverage or borrowed occupation", err)
 		}
 		if key, err := a.manager.NextTask(""); err != nil || key != "" {
 			t.Fatal("finalized peer coverage still watched", key, err)
+		}
+	})
+	t.Run("tightened limits after archive failure", func(t *testing.T) {
+		a, permit := newAccount(t)
+		approve(t, a, permit)
+		a.manager.BeforeBroadcast = denyBroadcast
+		if err := a.task.save(a.manager); err != nil {
+			t.Fatal(err)
+		}
+		before := backend.broadcasts
+		if _, err := a.manager.Submit(ctx, v, intent, build(2), false); !errors.Is(err, txmanager.ErrArchive) {
+			t.Fatal(err)
+		}
+		for _, limit := range []string{"gas", "fee", "tip", "blob"} {
+			p := permit
+			switch limit {
+			case "gas":
+				p.GasLimit--
+			case "fee":
+				p.FeeCapWei = big.NewInt(1)
+			case "tip":
+				p.TipCapWei = big.NewInt(1)
+			case "blob":
+				p.BlobFeeCapWei = big.NewInt(1)
+			}
+			approve(t, a, p)
+			err := a.process(ctx, Task{BatchID: id}, nonce, nil, txmanager.Operation{})
+			if txmanager.Reason(err) != "fee_cap" || backend.broadcasts != before {
+				t.Errorf("%s limit did not block recovery with fee_cap: %v", limit, err)
+			}
 		}
 	})
 	t.Run("fee rise before first broadcast", func(t *testing.T) {

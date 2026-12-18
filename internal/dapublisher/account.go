@@ -66,6 +66,7 @@ type account struct {
 	manual               bool
 	acknowledgeDuplicate bool
 	signatureOnly        bool
+	rotating             bool
 }
 
 func (a *account) sample(ctx context.Context) error {
@@ -189,8 +190,11 @@ func (a *account) authorize(ctx context.Context, v txmanager.View, i txmanager.I
 		return nil, err
 	}
 	o := a.task
-	if i.Authorization != p.Authorization || i.Profile != p.Target.Profile || i.Publication == nil || i.Publication.Target != p.Target.Key() || i.Publication.BatchID != o.BatchID || i.Publication.Index != o.Index || i.Publication.Network != o.Network || tx.Type() != types.BlobTxType || *tx.To() != p.Target.Address || tx.Value().Sign() != 0 || tx.Gas() > p.GasLimit || tx.GasTipCap().Cmp(p.TipCapWei) > 0 || tx.GasFeeCap().Cmp(p.FeeCapWei) > 0 || tx.BlobGasFeeCap().Cmp(p.BlobFeeCapWei) > 0 {
+	if i.Authorization != p.Authorization || i.Profile != p.Target.Profile || i.Publication == nil || i.Publication.Target != p.Target.Key() || i.Publication.BatchID != o.BatchID || i.Publication.Index != o.Index || i.Publication.Network != o.Network || tx.Type() != types.BlobTxType || *tx.To() != p.Target.Address || tx.Value().Sign() != 0 {
 		return nil, errors.New("publication exceeds permission")
+	}
+	if tx.Gas() > p.GasLimit || tx.GasTipCap().Cmp(p.TipCapWei) > 0 || tx.GasFeeCap().Cmp(p.FeeCapWei) > 0 || tx.BlobGasFeeCap().Cmp(p.BlobFeeCapWei) > 0 {
+		return nil, txmanager.ErrFeeCap
 	}
 	if !a.manual && !a.action.Permitted(p.AllowRebroadcast, p.AllowAutoReplace) {
 		return nil, errors.New("publication recovery permission revoked")
@@ -449,18 +453,29 @@ func (a *account) process(ctx context.Context, t Task, next uint64, reconcileErr
 	if err != nil {
 		return err
 	}
-	if err = a.observe(ctx, o); err != nil {
+	observe := ctx
+	if a.rotating {
+		var cancel context.CancelFunc
+		observe, cancel = context.WithTimeout(ctx, m.Policy.RPCTimeout)
+		defer cancel()
+	}
+	if err = a.observe(observe, o); err != nil {
 		return errors.Join(reconcileErr, err)
 	}
 	if reconcileErr != nil {
 		return reconcileErr
 	}
-	if err = a.verifyLocalCoverage(ctx, r); err != nil {
+	if err = a.verifyLocalCoverage(observe, r); err != nil {
 		return err
 	}
 	if o.Included != nil && !a.manual {
 		if o.Nonce != nil && r.Included == nil {
 			return nil
+		}
+		if a.rotating {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, m.Policy.RPCTimeout)
+			defer cancel()
 		}
 		final, err := a.finalizedCoverage(ctx, r.Included)
 		watch = !final

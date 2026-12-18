@@ -74,13 +74,15 @@ SignedVersion = (SigningRequest, exact signed rawtx, TxHash, fees, gasLimit,
 Compute IntentID as Keccak-256 of RLP `[tag, genesisExecutionBlockHash, chainID, sender, nonce, purpose, profile, authorization, to, value, identity]`. For `METIS_EXECUTOR_TX_INTENT_V1`, identity is the ordered list of MessageIDs. For `METIS_CANCEL_TX_INTENT_V1`, identity is the original IntentID. For `METIS_DA_TX_INTENT_V1`, identity is `[network, targetKey, batchID, index, versionedHash]` using the settlement target key from `da.SettlementTarget.Key`. Embed each identity as its RLP item. Gas prices, gas limits and replaceable proofs belong to the signed version. Verify every signed field, digest, recovered sender and sidecar before persisting a broadcastable version. Cancellation requires independent permission for a zero-value self-transfer. Owner operations stay outside the working key interface.
 
 ```text
-PersistIntent + reserve nonce atomically and durably
-    -> persist exact SigningRequest before signer call
+Open and verify the working key under the spending deadline
+    -> persist Intent, nonce reservation, exact SigningRequest and first attempt atomically
     -> sign (sign-only backend)
     -> verify result; persist exact SignedVersion with sync
     -> broadcast persisted bytes; persist attempt / response
     -> reconcile from authenticated chain view
 ```
+
+A failed key lookup consumes no signing attempt. A recorded request remains bound to its original key. Persist each retry before dispatch. Exact replay of signed bytes requires no key lookup.
 
 There are no distributed transactions in signing, network, or on-chain execution. The signer must not broadcast on its own. If the signature response is lost and confirmed by a controlled boundary as not being persisted, exposed, or broadcasted, the same durable request can be re-signed; the same signature bytes are not guaranteed. Persisted, broadcasted, or potentially broadcasted versions must be recovered from the Journal to obtain the exact rawtx, without guessing the TxHash through re-signing. For unknown broadcast responses, they are treated as potentially sent, and the original value is retained. It is not allowed to determine whether the transaction has been included or the business is completed based on timeout, `already known`, `nonce too low`, or `pending nonce`.
 

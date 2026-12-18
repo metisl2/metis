@@ -76,7 +76,9 @@ func (k WorkingKey) Validate() error {
 	return nil
 }
 
-func (k WorkingKey) SignTransaction(ctx context.Context, r txmanager.SigningRequest) (*types.Transaction, error) {
+// OpenSigner verifies the configured identity without dispatching a signature.
+// The coordinator uses this signer only for the current attempt.
+func (k WorkingKey) OpenSigner(ctx context.Context) (txmanager.Backend, error) {
 	if err := k.Validate(); err != nil {
 		return nil, err
 	}
@@ -87,6 +89,14 @@ func (k WorkingKey) SignTransaction(ctx context.Context, r txmanager.SigningRequ
 	} else {
 		t.Key, err = OpenKeystore(k.KeystoreFile, k.PasswordFile, k.Sender)
 	}
+	if err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
+func (k WorkingKey) SignTransaction(ctx context.Context, r txmanager.SigningRequest) (*types.Transaction, error) {
+	t, err := k.OpenSigner(ctx)
 	if err != nil {
 		return nil, err
 	}

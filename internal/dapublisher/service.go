@@ -309,6 +309,7 @@ func (a *account) round(parent context.Context, t *Task, after *string, monitor 
 		}
 		observer := *a
 		observer.permit = ""
+		observer.rotating = observeOnly
 		err := observer.process(ctx, task, n, reconcileErr, txmanager.Operation{})
 		if a.task == nil {
 			a.task = observer.task
@@ -359,11 +360,9 @@ func (a *account) round(parent context.Context, t *Task, after *string, monitor 
 	if occupied {
 		// Rotate through coverage independently of the lowest unresolved nonce.
 		// Only the priority task may sign or broadcast in this round.
-		// Give the rotating task a fresh budget even if archival used the
-		// whole send window. Shutdown still cancels both operations.
-		observe, stop := context.WithTimeout(parent, a.manager.Policy.RPCTimeout)
-		defer stop()
-		return errors.Join(primaryErr, process(observe, Task{o.BatchID, o.Index}, true))
+		// Coverage and finality each get a fresh RPC window even after
+		// the send deadline expires. Shutdown still cancels both.
+		return errors.Join(primaryErr, process(parent, Task{o.BatchID, o.Index}, true))
 	}
 	return process(ctx, Task{o.BatchID, o.Index}, false)
 }

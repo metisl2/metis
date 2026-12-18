@@ -22,6 +22,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient/simulated"
@@ -263,9 +264,8 @@ func TestWorkingKMSPermissionExpiresDuringOpen(t *testing.T) {
 	if _, err = m.Submit(ctx, view, intent, tx, false); !errors.Is(err, context.DeadlineExceeded) || reads.Load() != 1 || signs.Load() != 0 {
 		t.Fatal("expired permission during KMS initialization", reads.Load(), signs.Load(), err)
 	}
-	r, err := m.Record(0)
-	if err != nil || len(r.Versions) != 1 || r.Versions[0].Attempts != 0 || r.PendingExposure().UnknownSignatures != 1 {
-		t.Fatal("lost signing liability or exposed transaction", err)
+	if _, err := m.Record(0); !errors.Is(err, pebble.ErrNotFound) {
+		t.Fatal("public key timeout reserved a signing attempt", err)
 	}
 	expires = time.Now().Add(time.Hour)
 	if _, err = m.Submit(ctx, view, intent, tx, false); err != nil || signs.Load() != 1 {

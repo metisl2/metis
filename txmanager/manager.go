@@ -78,6 +78,12 @@ type Backend interface {
 	SignTransaction(context.Context, SigningRequest) (*types.Transaction, error)
 }
 
+// A lazy backend authenticates its key before the journal binds a nonce
+// to it. Opening the signer must never request a signature.
+type signerOpener interface {
+	OpenSigner(context.Context) (Backend, error)
+}
+
 // Authorize rechecks spending permission, destination/selector, frozen
 // message membership, limits and balance before each signature and broadcast.
 type Authorize func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error)
@@ -1258,6 +1264,21 @@ func (m *Manager) sign(ctx context.Context, view View, n uint64, rec *Record, ve
 	}
 	ctx, cancel := context.WithDeadline(ctx, approval.expires)
 	defer cancel()
+	backend := m.backend
+	var opening time.Duration
+	if opener, ok := backend.(signerOpener); ok {
+		started := time.Now()
+		backend, err = opener.OpenSigner(ctx)
+		opening = time.Since(started)
+		if err == nil && (backend.KeyID() != version.KeyID || backend.Address() != m.domain.Sender) {
+			err = errors.New("opened signer differs from requested key")
+		}
+		if err != nil {
+			m.signSeconds = opening.Seconds()
+			m.signErrors++
+			return err
+		}
+	}
 	if err := m.canonical(ctx, view); err != nil {
 		return err
 	}
@@ -1269,8 +1290,8 @@ func (m *Manager) sign(ctx context.Context, view View, n uint64, rec *Record, ve
 		return err
 	}
 	started := time.Now()
-	signed, err := m.backend.SignTransaction(ctx, SigningRequest{Domain: m.domain, Nonce: n, IntentID: version.IntentID, Version: uint64(len(rec.Versions)), Unsigned: tx, KeyID: version.KeyID, Digest: version.Digest})
-	m.signSeconds = time.Since(started).Seconds()
+	signed, err := backend.SignTransaction(ctx, SigningRequest{Domain: m.domain, Nonce: n, IntentID: version.IntentID, Version: uint64(len(rec.Versions)), Unsigned: tx, KeyID: version.KeyID, Digest: version.Digest})
+	m.signSeconds = (opening + time.Since(started)).Seconds()
 	if err != nil {
 		m.signErrors++
 		return err
