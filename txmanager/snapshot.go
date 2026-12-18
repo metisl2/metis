@@ -36,7 +36,7 @@ func (m *Manager) count(b *pebble.Batch, r Record, next *uint64, n uint64) error
 		return err
 	}
 	if next != nil {
-		if err = m.countInclusion(&c, n, r, *next == n); err != nil {
+		if err = m.countInclusion(&c, r, *next == n); err != nil {
 			return err
 		}
 	} else if len(r.Versions) > 0 {
@@ -65,48 +65,33 @@ func (m *Manager) count(b *pebble.Batch, r Record, next *uint64, n uint64) error
 	return b.Set([]byte("counters"), data, nil)
 }
 
-func (m *Manager) countInclusion(c *Counters, n uint64, r Record, rewind bool) error {
+func (m *Manager) countInclusion(c *Counters, r Record, rewind bool) error {
 	i := r.Included
-	if rewind {
-		c.Reorg++
-		if len(r.PastInclusions) > 0 {
-			i = &r.PastInclusions[len(r.PastInclusions)-1]
-		} else {
-			old, e := m.Record(n)
-			if e != nil {
-				return e
-			}
-			i = old.Included
-		}
-	}
 	cost := i.networkFee()
 	if rewind {
+		c.Reorg++
 		c.CanonicalFeeWei.Sub(&c.CanonicalFeeWei, cost)
-	} else {
-		c.CanonicalFeeWei.Add(&c.CanonicalFeeWei, cost)
-		seen := false
-		for _, past := range r.PastInclusions {
-			if past.Block == i.Block && past.Hash == i.Hash {
-				seen = true
-				break
-			}
+		return nil
+	}
+	c.CanonicalFeeWei.Add(&c.CanonicalFeeWei, cost)
+	for _, past := range r.PastInclusions {
+		if past.Block == i.Block && past.Hash == i.Hash {
+			return nil
 		}
-		if !seen && i.External {
-			_, closer, err := m.db.Get(orphanKey(*i))
-			if err == nil {
-				return closer.Close()
-			}
-			if !errors.Is(err, pebble.ErrNotFound) {
-				return err
-			}
+	}
+	if i.External {
+		_, closer, err := m.db.Get(orphanKey(*i))
+		if err == nil {
+			return closer.Close()
 		}
-		if !seen {
-			c.Inclusion++
-			c.NetworkFeeWei.Add(&c.NetworkFeeWei, cost)
-			if i.DAOverReserveWei != nil && i.DAOverReserveWei.Sign() > 0 {
-				c.DAOverrun++
-			}
+		if !errors.Is(err, pebble.ErrNotFound) {
+			return err
 		}
+	}
+	c.Inclusion++
+	c.NetworkFeeWei.Add(&c.NetworkFeeWei, cost)
+	if i.DAOverReserveWei != nil && i.DAOverReserveWei.Sign() > 0 {
+		c.DAOverrun++
 	}
 	return nil
 }
@@ -141,7 +126,7 @@ func (m *Manager) Snapshot(day uint64, daily *big.Int) (Snapshot, error) {
 	s.NextNonce = n
 	amount := new(big.Int)
 	err = m.eachPending(n, func(nonce uint64, r Record) {
-		if nonce == n && len(r.Versions) > 0 {
+		if nonce == n {
 			pub := r.Public()
 			s.PendingRecord = &pub
 			// Peer coverage can stop publication retries while the local
@@ -152,7 +137,7 @@ func (m *Manager) Snapshot(day uint64, daily *big.Int) (Snapshot, error) {
 		} else if s.Pending == 0 && nonce > n {
 			s.PendingAboveGap = nonce
 		}
-		if len(r.Versions) > 0 && (s.Oldest.IsZero() || r.Versions[0].Created.Before(s.Oldest)) {
+		if s.Oldest.IsZero() || r.Versions[0].Created.Before(s.Oldest) {
 			s.Oldest = r.Versions[0].Created
 		}
 		s.Pending++

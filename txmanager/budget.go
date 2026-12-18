@@ -101,21 +101,6 @@ func changeSpend(b *pebble.Batch, r pebble.Reader, i *Inclusion, undo bool) erro
 	return nil
 }
 
-func (m *Manager) rollbackSpend(b *pebble.Batch, n uint64) error {
-	through, err := m.accountedThrough()
-	if err != nil || through <= n {
-		return err
-	}
-	old, err := m.Record(n)
-	if err != nil {
-		return err
-	}
-	if err = changeSpend(b, m.db, old.Included, true); err != nil {
-		return err
-	}
-	return b.Set(spendCursor, binary.BigEndian.AppendUint64(nil, n), nil)
-}
-
 func (m *Manager) authorizeSpend(ctx context.Context, view View, id common.Hash, nonce uint64, candidate *big.Int, p *SpendingApproval) error {
 	for _, v := range []*big.Int{p.Balance, p.Daily, p.MinimumBalance, p.Cumulative} {
 		if v == nil || v.Sign() < 0 {

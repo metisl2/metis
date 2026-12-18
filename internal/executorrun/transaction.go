@@ -114,15 +114,11 @@ var errTerminal = fmt.Errorf("%w: message already terminal", errWaiting)
 var errNoExecutableTarget = fmt.Errorf("%w: target code unavailable", errWaiting)
 
 func (w *worker) authorize(ctx context.Context, view txmanager.View, intent txmanager.Intent, tx *types.Transaction) error {
-	if w.manager != nil {
-		err := w.manager.CheckSpend(ctx, view, intent, tx)
-		if errors.Is(err, txmanager.ErrBudget) {
-			w.budgetBlock = txmanager.Reason(err)
-			return fmt.Errorf("%w: %w", errWaiting, err)
-		}
-		return err
+	err := w.manager.CheckSpend(ctx, view, intent, tx)
+	if errors.Is(err, txmanager.ErrBudget) {
+		w.budgetBlock = txmanager.Reason(err)
+		return fmt.Errorf("%w: %w", errWaiting, err)
 	}
-	_, err := w.spendingQuote(ctx, view, intent, tx)
 	return err
 }
 

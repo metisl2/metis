@@ -108,7 +108,6 @@ func TestDAExposureAndReceiptAcrossVersions(t *testing.T) {
 	if err = m.checkSpending(common.Hash{5}); err != nil {
 		t.Fatal("independent authorization", err)
 	}
-	rec.Included = nil
 	if err = m.save(nonce, rec, &nonce); err != nil {
 		t.Fatal(err)
 	}
@@ -118,6 +117,21 @@ func TestDAExposureAndReceiptAcrossVersions(t *testing.T) {
 	restored, err := m.AccountExposure()
 	if err != nil || restored.OperatingTotalWei.Cmp(risk.OperatingTotalWei) != 0 {
 		t.Fatal("reorg lost signed liability", restored, err)
+	}
+	// The same block can become canonical again. Restore its charge
+	// without counting another inclusion or another overrun.
+	pending, err := m.Record(nonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending.Included = rec.Included
+	if err = m.save(nonce, pending, &advance); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := m.Snapshot(0, nil)
+	c := snapshot.Counters
+	if err != nil || c.Inclusion != 1 || c.Reorg != 1 || c.DAOverrun != 1 || c.NetworkFeeWei.Cmp(big.NewInt(25)) != 0 || c.CanonicalFeeWei.Cmp(big.NewInt(25)) != 0 {
+		t.Fatal("reinstated receipt", c, err)
 	}
 	for _, tc := range []struct {
 		name, version string
@@ -196,7 +210,6 @@ func TestSpendingLimitsAcrossReconciliation(t *testing.T) {
 	check("authorization survives midnight", 1, id, 30, 44, 100, 0, 30, false)
 	check("new authorization", 1, other, 30, 30, 100, 0, 30, true)
 	next = 0
-	r.Included = nil
 	if err := m.save(0, r, &next); err != nil {
 		t.Fatal(err)
 	}

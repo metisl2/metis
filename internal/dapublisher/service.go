@@ -437,7 +437,6 @@ func previewTransaction(ctx context.Context, out io.Writer, file, permit string,
 	if err != nil {
 		return err
 	}
-	defer a.close()
 	m.Policy, err = c.Recovery.Policy(true)
 	if err != nil {
 		return err
@@ -446,11 +445,11 @@ func previewTransaction(ctx context.Context, out io.Writer, file, permit string,
 	if err != nil {
 		return err
 	}
+	defer a.client.Close()
 	if err = a.sample(ctx); err != nil {
 		return err
 	}
 	a.manager = m
-	defer func() { a.manager = nil }()
 	return a.preview(ctx, out, op, r)
 }
 

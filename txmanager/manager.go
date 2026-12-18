@@ -215,12 +215,18 @@ func createJournal(root string, d Domain) (err error) {
 	if err = b.Set([]byte("domain"), header, nil); err != nil {
 		return err
 	}
-	for _, k := range [][]byte{[]byte("next"), spendCursor} {
-		if err = b.Set(k, binary.BigEndian.AppendUint64(nil, d.FirstNonce), nil); err != nil {
-			return err
-		}
+	if err = setCursors(b, d.FirstNonce); err != nil {
+		return err
 	}
 	return b.Commit(pebble.Sync)
+}
+
+func setCursors(b *pebble.Batch, next uint64) error {
+	value := binary.BigEndian.AppendUint64(nil, next)
+	if err := b.Set([]byte("next"), value, nil); err != nil {
+		return err
+	}
+	return b.Set(spendCursor, value, nil)
 }
 
 func Open(root string, d Domain, c Chain, backend Backend, authorize Authorize) (*Manager, error) {
@@ -381,57 +387,62 @@ func decodeRecord(nonce uint64, raw []byte) (Record, error) {
 		if version.Reservation == nil {
 			return Record{}, fmt.Errorf("nonce %d version %d: missing fee reservation", nonce, i+1)
 		}
-	}
-	for _, v := range r.Versions {
-		risk := v.Reservation
-		if risk.OperatingTotalWei == nil || risk.OperatingTotalWei.Sign() < 0 {
+		total := version.Reservation.OperatingTotalWei
+		if total == nil || total.Sign() < 0 {
 			return Record{}, errors.New("invalid fee reservation")
 		}
 	}
 	return r, nil
 }
 
+// A cursor change applies or reverts r.Included. Use that same receipt for
+// counters, spending and history before persisting the resulting record.
 func (m *Manager) save(n uint64, r Record, next *uint64) error {
-	v, err := json.Marshal(r)
-	if err != nil {
-		return err
-	}
 	b := m.db.NewBatch()
 	defer func() { _ = b.Close() }()
-	if err = m.count(b, r, next, n); err != nil {
-		return err
-	}
-	if err = b.Set(nonceKey(n), v, nil); err != nil {
-		return err
-	}
+	rewind := next != nil && *next == n
 	if next != nil {
-		if *next > n {
-			if err = m.advanceSpend(b, n, r, *next); err != nil {
-				return err
-			}
-		}
-		if *next == n {
-			if err = m.rewindRecord(b, n, r); err != nil {
-				return err
-			}
-		}
-		if err = updateOverage(b, n, r, *next == n); err != nil {
+		if err := changeSpend(b, m.db, r.Included, rewind); err != nil {
 			return err
 		}
-		if err = b.Set([]byte("next"), binary.BigEndian.AppendUint64(nil, *next), nil); err != nil {
+		if err := setCursors(b, *next); err != nil {
+			return err
+		}
+	}
+	if err := m.count(b, r, next, n); err != nil {
+		return err
+	}
+	if rewind {
+		if err := rewindRecord(b, n, &r); err != nil {
+			return err
+		}
+	} else if next != nil {
+		if err := m.advanceRecord(b, n, r); err != nil {
+			return err
+		}
+	}
+	if rewind && len(r.Versions) == 0 {
+		if err := b.Delete(nonceKey(n), nil); err != nil {
+			return err
+		}
+	} else {
+		v, err := json.Marshal(r)
+		if err != nil {
+			return err
+		}
+		if err = b.Set(nonceKey(n), v, nil); err != nil {
 			return err
 		}
 	}
 	return b.Commit(pebble.Sync)
 }
 
-func (m *Manager) advanceSpend(b *pebble.Batch, n uint64, r Record, next uint64) error {
-	var err error
+func (m *Manager) advanceRecord(b *pebble.Batch, n uint64, r Record) error {
 	// Local winners must also pass pending attribution before thawing.
 	if r.Included.External {
-		f, e := m.Frozen()
-		if e != nil {
-			return e
+		f, err := m.Frozen()
+		if err != nil {
+			return err
 		}
 		if f != nil && f.Reason == reasonUnknownNonce && f.Nonce == n {
 			if err = b.Delete([]byte(freezeKey), nil); err != nil {
@@ -439,16 +450,13 @@ func (m *Manager) advanceSpend(b *pebble.Batch, n uint64, r Record, next uint64)
 			}
 		}
 	}
-	if !m.domain.AllowReorg && len(r.Intent.Messages) > 0 {
-		if err = b.Set(unsettledKey(n), r.ID[:], nil); err != nil {
+	if i := r.Included; i.DAOverReserveWei != nil && i.DAOverReserveWei.Sign() > 0 {
+		if err := b.Set(binary.BigEndian.AppendUint64(overageKey(i.Authorization), n), i.Hash[:], nil); err != nil {
 			return err
 		}
 	}
-	if err = changeSpend(b, m.db, r.Included, false); err != nil {
-		return err
-	}
-	if err = b.Set(spendCursor, binary.BigEndian.AppendUint64(nil, next), nil); err != nil {
-		return err
+	if !m.domain.AllowReorg && len(r.Intent.Messages) > 0 {
+		return b.Set(unsettledKey(n), r.ID[:], nil)
 	}
 	return nil
 }
@@ -457,46 +465,23 @@ func orphanKey(i Inclusion) []byte {
 	return append(append([]byte("orphan/"), i.Hash[:]...), i.Block[:]...)
 }
 
-func (m *Manager) rewindRecord(b *pebble.Batch, n uint64, r Record) error {
-	var err error
+func rewindRecord(b *pebble.Batch, n uint64, r *Record) error {
+	past := *r.Included
+	r.PastInclusions = append(r.PastInclusions, past)
+	r.Included = nil
 	// External history must outlive the active nonce record, including
 	// when a local publication is subsequently retired.
-	if last := len(r.PastInclusions) - 1; last >= 0 && r.PastInclusions[last].External {
-		past := r.PastInclusions[last]
-		data, e := json.Marshal(past)
-		if e != nil {
-			return e
+	if past.External {
+		data, err := json.Marshal(past)
+		if err != nil {
+			return err
 		}
 		if err = b.Set(orphanKey(past), data, nil); err != nil {
 			return err
 		}
 	}
-	if len(r.Versions) == 0 {
-		if err = b.Delete(nonceKey(n), nil); err != nil {
-			return err
-		}
-	}
-	if err = b.Delete(unsettledKey(n), nil); err != nil {
-		return err
-	}
-	if err = m.rollbackSpend(b, n); err != nil {
-		return err
-	}
-	return nil
-}
-
-func updateOverage(b *pebble.Batch, n uint64, r Record, rewind bool) error {
-	if r.Included != nil && r.Included.DAOverReserveWei != nil && r.Included.DAOverReserveWei.Sign() > 0 {
-		i := r.Included
-		if err := b.Set(binary.BigEndian.AppendUint64(overageKey(i.Authorization), n), i.Hash[:], nil); err != nil {
-			return err
-		}
-	} else if rewind {
-		for _, v := range r.Versions {
-			if err := b.Delete(binary.BigEndian.AppendUint64(overageKey(v.Authorization), n), nil); err != nil {
-				return err
-			}
-		}
+	if past.DAOverReserveWei != nil && past.DAOverReserveWei.Sign() > 0 {
+		return b.Delete(binary.BigEndian.AppendUint64(overageKey(past.Authorization), n), nil)
 	}
 	return nil
 }
@@ -821,8 +806,6 @@ func (m *Manager) rewind(ctx context.Context, view View, observed uint64) (uint6
 		if err = m.canonical(ctx, view); err != nil {
 			return 0, err
 		}
-		r.PastInclusions = append(r.PastInclusions, *r.Included)
-		r.Included = nil
 		if err = m.save(n, r, &n); err != nil {
 			return 0, err
 		}
@@ -1266,17 +1249,17 @@ func (m *Manager) stage(rec *Record, intent Intent, tx *types.Transaction, repla
 		if last.Purpose == CancelPurpose && intent.Purpose != CancelPurpose {
 			return ErrBusy
 		}
+		candidate := unsigned
 		if tx.Type() == types.BlobTxType && len(last.Raw) > 0 {
-			unsigned, err = tx.WithoutBlobTxSidecar().MarshalBinary()
+			candidate, err = tx.WithoutBlobTxSidecar().MarshalBinary()
 			if err != nil {
 				return err
 			}
 		}
-		if bytes.Equal(last.Unsigned, unsigned) && (last.Purpose != intent.Purpose || last.Authorization != intent.Authorization) {
-			return errors.New("signed version has a different spending authorization")
-		}
-
-		if bytes.Equal(last.Unsigned, unsigned) {
+		if bytes.Equal(last.Unsigned, candidate) {
+			if last.Purpose != intent.Purpose || last.Authorization != intent.Authorization {
+				return errors.New("signed version has a different spending authorization")
+			}
 			return nil
 		}
 		if err = m.validateReplacement(last, intent, tx, replace); err != nil {
@@ -1285,10 +1268,6 @@ func (m *Manager) stage(rec *Record, intent Intent, tx *types.Transaction, repla
 	}
 	digest := types.LatestSignerForChainID(m.domain.ChainID).Hash(tx)
 	if err := m.checkRetiredDigest(tx, digest); err != nil {
-		return err
-	}
-	unsigned, err = tx.MarshalBinary()
-	if err != nil {
 		return err
 	}
 	id, err := m.domain.IntentID(tx.Nonce(), intent, tx)
