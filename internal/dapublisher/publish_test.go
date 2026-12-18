@@ -980,7 +980,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		}
 		if want != "" {
 			out := httptest.NewRecorder()
-			monitor.ServeHTTP(out, httptest.NewRequest("GET", "/metrics", nil))
+			monitor.ServeHTTP(out, httptest.NewRequestWithContext(t.Context(), "GET", "/metrics", nil))
 			if !strings.Contains(out.Body.String(), fmt.Sprintf("metis_worker_blocked{service=%q,reason=%q} 1", "publisher", want)) {
 				t.Errorf("missing blocked metric for %q", want)
 			}
