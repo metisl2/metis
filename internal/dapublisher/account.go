@@ -270,6 +270,17 @@ func (a *account) checkCoverage(ctx context.Context, head *types.Header, p Permi
 	return nil
 }
 
+func (a *account) checkCanonical(ctx context.Context, height uint64, hash common.Hash) error {
+	h, err := a.client.HeaderByNumber(ctx, new(big.Int).SetUint64(height))
+	if err != nil {
+		return err
+	}
+	if h.Hash() != hash {
+		return errViewChanged
+	}
+	return nil
+}
+
 func (a *account) observe(ctx context.Context, o *publicationObservation) error {
 	if len(o.BlobHashes) == 0 {
 		if a.Prepared == "" {
@@ -294,12 +305,8 @@ func (a *account) observe(ctx context.Context, o *publicationObservation) error 
 	if err != nil {
 		return err
 	}
-	h, err := a.client.HeaderByNumber(ctx, a.view.Head.Number)
-	if err != nil {
+	if err := a.checkCanonical(ctx, a.view.Head.Number.Uint64(), a.view.Head.Hash()); err != nil {
 		return err
-	}
-	if h.Hash() != a.view.Head.Hash() {
-		return errViewChanged
 	}
 	o.reconcile(receipt)
 	return nil
@@ -424,21 +431,43 @@ func (a *account) process(ctx context.Context, t Task, next uint64, walletErr er
 		return err
 	}
 	if o.Included != nil && !a.manual {
-		if o.Nonce == nil || r.Included != nil {
-			final, e := a.client.HeaderByNumber(ctx, big.NewInt(int64(rpc.FinalizedBlockNumber)))
-			if e != nil {
-				return e
-			}
-			if final.Number.Uint64() >= o.Included.BlockNumber && (r.Included == nil || final.Number.Uint64() >= r.Included.Height) {
-				watch = false
-			}
+		if o.Nonce != nil && r.Included == nil {
+			return nil
 		}
-		return nil
+		final, err := a.finalizedCoverage(ctx, r.Included)
+		watch = !final
+		return err
 	}
 	if !a.manual && a.permit == "" {
 		return nil
 	}
 	return a.sendPosition(ctx, next, r, op)
+}
+
+// Finality may have advanced on a different branch since observe. Retire
+// the watch only if both the carrier and any local charge survived.
+func (a *account) finalizedCoverage(ctx context.Context, local *txmanager.Inclusion) (bool, error) {
+	final, err := a.client.HeaderByNumber(ctx, big.NewInt(int64(rpc.FinalizedBlockNumber)))
+	if err != nil {
+		return false, err
+	}
+	carrier := a.task.Included
+	height := final.Number.Uint64()
+	if height < carrier.BlockNumber || local != nil && height < local.Height {
+		return false, nil
+	}
+	if err := a.checkCanonical(ctx, carrier.BlockNumber, carrier.BlockHash); err != nil {
+		if errors.Is(err, errViewChanged) {
+			a.task.reconcile(nil)
+		}
+		return false, err
+	}
+	if local != nil && local.Block != carrier.BlockHash {
+		if err := a.checkCanonical(ctx, local.Height, local.Block); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 func (a *account) loadPosition(next uint64, walletErr error) (r txmanager.Record, err error) {

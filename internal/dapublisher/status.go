@@ -29,10 +29,20 @@ type inclusionObservation struct {
 	NoLongerObservedAt *time.Time `json:",omitempty"`
 }
 
+// A descending search can outlive the observation deadline. The initial
+// head authenticates the history already searched when the next round starts.
+type carrierSearch struct {
+	AnchorHeight uint64
+	AnchorHash   common.Hash
+	Next         uint64
+	Window       uint64
+}
+
 type publicationObservation struct {
-	ProvisionalNonce       *uint64  `json:",omitempty"`
-	LatestNonce            *uint64  `json:",omitempty"`
-	PreviousNonces         []uint64 `json:",omitempty"`
+	Search                 *carrierSearch `json:",omitempty"`
+	ProvisionalNonce       *uint64        `json:",omitempty"`
+	LatestNonce            *uint64        `json:",omitempty"`
+	PreviousNonces         []uint64       `json:",omitempty"`
 	Nonce                  *uint64
 	Authorization          common.Hash
 	Target                 da.SettlementTarget
@@ -108,6 +118,8 @@ func (o *publicationObservation) saveTracked(m *txmanager.Manager, active bool) 
 }
 
 func (o *publicationObservation) reconcile(receipt *types.Receipt) {
+	// Only a completed observation can discard the search after a match.
+	o.Search = nil
 	now := time.Now().UTC()
 	o.LastCheckedAt = now
 	if o.Included != nil {

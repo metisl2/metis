@@ -190,10 +190,14 @@ func (c externalBlockChain) NonceAtHash(ctx context.Context, sender common.Addre
 }
 
 type versionReceiptRPC struct {
-	logLimit uint64
-	logCalls int
-	fail     common.Hash
-	raw      []byte
+	priorHead     *types.Header
+	reorgAtFinal  *types.Header
+	stopAfterPage bool
+	logEnds       []uint64
+	logLimit      uint64
+	logCalls      int
+	fail          common.Hash
+	raw           []byte
 	publisherRPC
 	receipts   map[common.Hash]*types.Receipt
 	broadcasts int
@@ -238,6 +242,17 @@ func (p *versionReceiptRPC) GetTransactionByHash(hash common.Hash) (json.RawMess
 	return json.RawMessage("null"), nil
 }
 
+func (p *versionReceiptRPC) GetBlockByNumber(ref string, full bool) *types.Header {
+	if p.priorHead != nil && ref == hexutil.EncodeBig(p.priorHead.Number) {
+		return p.priorHead
+	}
+	if ref == "finalized" && p.reorgAtFinal != nil {
+		p.head = p.reorgAtFinal
+		return p.head
+	}
+	return p.publisherRPC.GetBlockByNumber(ref, full)
+}
+
 func (p *versionReceiptRPC) GetLogs(query struct{ FromBlock, ToBlock hexutil.Uint64 }) ([]types.Log, error) {
 	if p.logLimit != 0 {
 		p.logCalls++
@@ -247,6 +262,10 @@ func (p *versionReceiptRPC) GetLogs(query struct{ FromBlock, ToBlock hexutil.Uin
 		}
 		if last-first > p.logLimit {
 			return nil, fmt.Errorf("exceed maximum block range %d", p.logLimit)
+		}
+		p.logEnds = append(p.logEnds, last)
+		if p.stopAfterPage && len(p.logEnds) > 1 {
+			return nil, context.DeadlineExceeded
 		}
 		if first > 10 || last < 10 {
 			return []types.Log{}, nil
@@ -865,6 +884,73 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		})
 		return &a, permit
 	}
+	t.Run("peer reorg during finality check", func(t *testing.T) {
+		worker, _ := newAccount(t)
+		defer func() { backend.head, backend.reorgAtFinal, backend.logs = nil, nil, nil }()
+		backend.logs = []types.Log{entry}
+		waiting := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: view.SettlementTarget, BlobHashes: hashes}
+		if err := waiting.saveTracked(worker.manager, true); err != nil {
+			t.Fatal(err)
+		}
+		branch := types.CopyHeader(header)
+		branch.Extra = []byte("new canonical branch")
+		backend.reorgAtFinal = branch
+		err := worker.process(ctx, Task{BatchID: id}, nonce, nil, txmanager.Operation{})
+		watched, e := worker.manager.NextTask("")
+		if !errors.Is(err, errViewChanged) || e != nil || watched != waiting.key() {
+			t.Fatal("retired peer coverage from the old branch", watched, err, e)
+		}
+		if err := waiting.load(worker.manager); err != nil || waiting.Included != nil || len(waiting.PastInclusions) != 1 {
+			t.Fatal("retained removed carrier", err)
+		}
+	})
+	t.Run("resume peer search after restart", func(t *testing.T) {
+		check := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		worker, _ := newAccount(t)
+		defer func() {
+			backend.head, backend.priorHead, backend.logs = nil, nil, nil
+			backend.stopAfterPage, backend.logLimit = false, 0
+		}()
+		waiting := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: view.SettlementTarget, BlobHashes: hashes}
+		check(waiting.saveTracked(worker.manager, true))
+		backend.logs = []types.Log{entry}
+		backend.head = types.CopyHeader(header)
+		backend.head.Number = big.NewInt(17)
+		backend.stopAfterPage, backend.logLimit = true, 2
+		search := func() error {
+			backend.logEnds = nil
+			worker.view.Head, worker.view.FromBlock = backend.head, 8
+			return worker.process(ctx, Task{BatchID: id}, nonce, nil, txmanager.Operation{})
+		}
+		for pass, want := range []uint64{17, 17, 15} {
+			switch pass {
+			case 1: // Replacing the anchor invalidates prior pages.
+				backend.head.Extra = []byte("replacement branch")
+			case 2: // Extending the new branch preserves the cursor.
+				backend.priorHead = backend.head
+				backend.head = &types.Header{ParentHash: backend.priorHead.Hash(), Number: big.NewInt(18), Difficulty: new(big.Int)}
+			}
+			err := search()
+			if err == nil || !strings.Contains(err.Error(), "deadline exceeded") || len(backend.logEnds) != 2 || backend.logEnds[0] != want {
+				t.Fatal("wrong search page after restart", pass, backend.logEnds, err)
+			}
+			check(worker.manager.Close())
+			worker.manager, err = txmanager.Open(worker.JournalRoot, domain, client, nil, nil)
+			check(err)
+		}
+		backend.stopAfterPage = false
+		check(search())
+		check(waiting.load(worker.manager))
+		key, err := worker.manager.NextTask("")
+		if err != nil || key != "" || waiting.Included == nil || waiting.Included.TxHash != external.Hash() || waiting.Search != nil || len(backend.logEnds) == 0 || backend.logEnds[0] != 13 {
+			t.Fatal("did not finish peer search", key, backend.logEnds, err)
+		}
+	})
 	t.Run("completed reconciliation during outage", func(t *testing.T) {
 		a, _ := newAccount(t)
 		op := txmanager.Operation{Action: txmanager.ActionReconcile, Nonce: nonce, ID: "offline-reconcile", Apply: true}
@@ -1434,6 +1520,19 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if next != nonce+1 {
 			t.Fatal("failed receipt did not advance cursor", next)
 		}
+		t.Run("local inclusion reorg during finality check", func(t *testing.T) {
+			// The peer carrier at 10 survives while the failed local
+			// transaction at 11 disappears before the finalized read.
+			defer func() { backend.head, backend.reorgAtFinal, backend.logs = head, nil, nil }()
+			backend.logs = []types.Log{entry}
+			backend.reorgAtFinal = types.CopyHeader(head)
+			backend.reorgAtFinal.Extra = []byte("orphaned local receipt")
+			err := a.process(ctx, task, next, nil, txmanager.Operation{})
+			key, e := a.manager.NextTask("")
+			if !errors.Is(err, errViewChanged) || e != nil || key != a.task.key() || a.task.Included == nil || a.task.Included.TxHash != external.Hash() {
+				t.Fatal("lost watch after local reorg", key, err, e)
+			}
+		})
 		permit.Authorization = common.Hash{2}
 		approve(t, a, permit)
 		a.manager.BeforeBroadcast = denyBroadcast
@@ -2006,6 +2105,23 @@ func TestCoveredPositionDoesNotReadPreparedBlob(t *testing.T) {
 	if err = a.observe(t.Context(), &observation); err != nil || backend.logCalls != calls || observation.Included == nil {
 		t.Fatal("rescanned known carrier", err, backend.logCalls)
 	}
+	t.Run("overlapping peer carriers", func(t *testing.T) {
+		defer func() { backend.fail, backend.logs = common.Hash{}, []types.Log{log} }()
+		unavailable := log
+		unavailable.TxHash = common.Hash{41}
+		backend.fail = unavailable.TxHash
+		backend.logs = []types.Log{unavailable, log}
+		fresh := observation
+		fresh.Included = nil
+		if err := a.observe(t.Context(), &fresh); err != nil || fresh.Included == nil || fresh.Included.TxHash != carrier.Hash() {
+			t.Fatal("first lookup hid complete peer evidence", err)
+		}
+		backend.logs = []types.Log{unavailable}
+		fresh.Included = nil
+		if err := a.observe(t.Context(), &fresh); err == nil || !strings.Contains(err.Error(), "incomplete lookup") || fresh.Included != nil {
+			t.Fatal("lost peer lookup failure", err)
+		}
+	})
 	// A reorg removes the carrier even if the bitmap stays set.
 	backend.receipts[carrier.Hash()].BlockHash = common.Hash{99}
 	if err = a.observe(t.Context(), &observation); err == nil || backend.logCalls == calls {

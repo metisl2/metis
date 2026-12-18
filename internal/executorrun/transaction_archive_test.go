@@ -1297,6 +1297,41 @@ func TestSignedBridgeArchive(t *testing.T) {
 		}
 		idx.NoCodeWaitSeconds = new(uint32)
 		restarted.Indexed, restarted.RPC = &idx, server.URL
+		t.Run("indexed replay preflight", func(t *testing.T) {
+			op := txmanager.Operation{Action: txmanager.Replay, Nonce: archived.Nonce(), ExpectedHash: archived.Hash()}
+			queue := filepath.Join(t.TempDir(), "new-queue")
+			for _, tc := range []struct {
+				queue string
+				retry uint32
+			}{{"", idx.RetrySeconds}, {queue, 0}, {queue, cfg.MaxRetrySeconds + 1}} {
+				sc, schedule := restarted, idx
+				schedule.Queue, schedule.RetrySeconds = tc.queue, tc.retry
+				sc.Indexed = &schedule
+				file := write("invalid.json", sc)
+				for _, apply := range []bool{false, true} {
+					request := op
+					if apply {
+						request.Apply, request.ID = true, "invalid-replay"
+					}
+					if err := Transaction(ctx, io.Discard, file, pFile, request); err == nil || !strings.Contains(err.Error(), "indexed recovery requires") {
+						t.Errorf("queue=%q retry=%d apply=%t: %v", tc.queue, tc.retry, apply, err)
+					}
+					if apply {
+						if found, err := txmanager.RecordedOperation(sc.JournalRoot, sc.Domain, request, p.Authorization, io.Discard); found || err != nil {
+							t.Fatal("configuration failure claimed operation ID", found, err)
+						}
+					}
+				}
+			}
+			sc, schedule := restarted, idx
+			schedule.Queue, sc.Indexed = queue, &schedule
+			if err := Transaction(ctx, io.Discard, write("preview.json", sc), pFile, op); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(queue); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("preview touched queue", err)
+			}
+		})
 		restartFile := write("restart.json", restarted)
 		if err = Transaction(ctx, io.Discard, restartFile, pFile, txmanager.Operation{Action: "rebroadcast", Apply: true, ID: "replay", Nonce: archived.Nonce(), ExpectedHash: archived.Hash()}); err != nil {
 			t.Fatal(err)
@@ -1491,7 +1526,11 @@ func TestSignedBridgeArchive(t *testing.T) {
 			t.Fatal(err)
 		}
 		if len(raws) > 1 || envelope.MessageType == bridge.AssetTransferKind {
-			for _, mode := range []string{"frozen", "expired", "blocked reservation", "wrong proposal", "pruned state"} {
+			modes := []string{"frozen", "expired", "blocked reservation", "wrong proposal", "pruned state"}
+			if len(raws) == 1 {
+				modes = append(modes, "displaced reservation")
+			}
+			for _, mode := range modes {
 				t.Run(mode+" observation past unbound rows", func(t *testing.T) {
 					check := func(e error) {
 						t.Helper()
@@ -1539,12 +1578,19 @@ func TestSignedBridgeArchive(t *testing.T) {
 					check(q.Discover(d, count, count, future))
 					rows, e := q.Ready(d, future, count)
 					check(e)
-					check(q.Reserve([]scheduler.Reservation{{Domain: d, Due: rows[envelope.SourceNonce]}}, future.Add(time.Second), archived.Nonce()))
+					if mode != "displaced reservation" {
+						check(q.Reserve([]scheduler.Reservation{{Domain: d, Due: rows[envelope.SourceNonce]}}, future.Add(time.Second), archived.Nonce()))
+					}
 					gap := archived.Nonce() + 1
 					passes := count + 1
-					if mode == "blocked reservation" || mode == "wrong proposal" {
+					if mode == "blocked reservation" || mode == "wrong proposal" || mode == "displaced reservation" {
 						passes = 1
 						idx.ScanLimit = 2
+						if mode == "displaced reservation" {
+							// Prepared consumed the proposed nonce with a different
+							// message before Indexed could create a signing request.
+							gap, idx.ScanLimit = archived.Nonce(), count+1
+						}
 						held := rows[(envelope.SourceNonce+1)%count]
 						x, e := indexer.Open(idx.Directory)
 						check(e)
@@ -1578,7 +1624,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 					q, e = scheduler.OpenQueue(idx.Queue, cfg.Domain)
 					check(e)
 					defer func() { _ = q.Close() }()
-					if mode == "blocked reservation" {
+					if mode == "blocked reservation" || mode == "displaced reservation" {
 						held, e := q.ReservedBatch(gap)
 						if e != nil || len(held) != 1 || held[0].Due.ProposedMessage == (common.Hash{}) {
 							t.Fatal("released frozen reservation", e)

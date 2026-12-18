@@ -107,7 +107,21 @@ func (w *worker) operationPermission(op txmanager.Operation) (scheduler.Permissi
 	if op.Action == txmanager.ActionReconcile {
 		return scheduler.Permission{}, nil
 	}
-	return w.readPermit()
+	p, err := w.readPermit()
+	// Cancellation replay names the original intent and needs no queue.
+	// Check delivery settings before Apply can claim an operation ID.
+	if err == nil && p.Indexed && (op.Action == txmanager.Replace || op.Action == txmanager.Replay && op.Intent == (common.Hash{})) {
+		err = w.validateIndexedQueue()
+	}
+	return p, err
+}
+
+func (w *worker) validateIndexedQueue() error {
+	cfg := w.cfg.Indexed
+	if cfg == nil || cfg.Queue == "" || cfg.RetrySeconds == 0 || cfg.RetrySeconds > w.cfg.MaxRetrySeconds {
+		return errors.New("indexed recovery requires a queue and retry interval")
+	}
+	return nil
 }
 
 func (w *worker) recordedOperation(op txmanager.Operation, out io.Writer) (bool, error) {
@@ -409,9 +423,6 @@ func (w *worker) decodeIndexedCall(tx *types.Transaction, expected []common.Hash
 
 func (w *worker) reserveManualMessages(ctx context.Context, v txmanager.View, r txmanager.Record, tx *types.Transaction, nonce uint64) error {
 	cfg := w.cfg
-	if cfg.Indexed == nil || cfg.Indexed.Queue == "" || cfg.Indexed.RetrySeconds == 0 || cfg.Indexed.RetrySeconds > cfg.MaxRetrySeconds {
-		return errors.New("indexed recovery requires a queue and retry interval")
-	}
 	if err := w.authorize(ctx, v, r.Intent, tx); err != nil {
 		return err
 	}

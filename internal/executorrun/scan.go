@@ -83,8 +83,11 @@ func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.
 	if blocked := errors.Join(reconcileErr, balanceErr); blocked != nil {
 		defer func() { result = errors.Join(blocked, result) }()
 	}
+	if err := w.validateIndexedQueue(); err != nil {
+		return err
+	}
 	cfg := w.cfg.Indexed
-	if cfg.ScanLimit == 0 || w.cfg.MaxRetrySeconds < cfg.RetrySeconds || cfg.RetrySeconds == 0 || cfg.Directory == "" || cfg.Queue == "" {
+	if cfg.ScanLimit == 0 || cfg.Directory == "" {
 		return errors.New("invalid index or scheduling bounds")
 	}
 	x, err := indexer.Open(cfg.Directory)
@@ -131,12 +134,14 @@ func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.
 	if err != nil {
 		return errors.Join(permitErr, err)
 	}
-	jobs, err = round.reconcileDue(ctx, jobs)
-	if err != nil {
-		return errors.Join(permitErr, err)
+	jobs, dueErr := round.reconcileDue(ctx, jobs)
+	// Frozen reservations stay in place while the independent account
+	// cursor advances. Identity conflicts must stop both paths.
+	if dueErr != nil && (!round.observing || !errors.Is(dueErr, txmanager.ErrUnknownNonce)) {
+		return errors.Join(permitErr, dueErr)
 	}
-	if err := round.importSettlements(ctx); err != nil {
-		return errors.Join(permitErr, err)
+	if err := round.importSettlements(ctx); err != nil || dueErr != nil {
+		return errors.Join(permitErr, dueErr, err)
 	}
 	return errors.Join(permitErr, round.schedule(ctx, jobs))
 }

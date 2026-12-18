@@ -229,10 +229,11 @@ func (a *account) findRegistration(ctx context.Context, o *publicationObservatio
 	if err != nil {
 		return nil, err
 	}
-	number, registered, err := p.publicationAtHead(ctx, a.client, contract, head)
+	registered, err := p.publicationAtHead(ctx, a.client, contract, head)
 	if err != nil || !registered {
 		return nil, err
 	}
+	number := head.Number
 	event := contract.Events["DAPublished"]
 	// Every signed version belongs to this exact one-Blob position. Its
 	// transaction hash already commits to the frozen Blob hash.
@@ -258,28 +259,51 @@ func (a *account) findRegistration(ctx context.Context, o *publicationObservatio
 		}
 		lookupErr = errors.Join(lookupErr, err)
 	}
-	receipt, err := p.searchRegistration(ctx, a.client, event, a.view.FromBlock, number.Uint64())
+	receipt, err := a.searchRegistration(ctx, o, p, event, head)
 	if err != nil {
 		return nil, errors.Join(lookupErr, err)
 	}
 	return receipt, nil
 }
 
+// Reuse completed pages across head advances only while the original
+// sampled head is still canonical. RPC failures leave the cursor intact.
+func (a *account) resumeSearch(ctx context.Context, o *publicationObservation, head *types.Header) (*carrierSearch, error) {
+	height := head.Number.Uint64()
+	if s := o.Search; s != nil && s.AnchorHeight <= height {
+		err := a.checkCanonical(ctx, s.AnchorHeight, s.AnchorHash)
+		if err == nil {
+			return s, nil
+		}
+		if !errors.Is(err, errViewChanged) {
+			return nil, err
+		}
+	}
+	o.Search = &carrierSearch{AnchorHeight: height, AnchorHash: head.Hash(), Next: height, Window: l1sync.LogWindow}
+	return o.Search, nil
+}
+
 // Search newest first. Geth can enforce a smaller rpc.rangelimit than
 // the normal log window. Retry the same upper bound with a shorter page.
-func (p frozenPosition) searchRegistration(ctx context.Context, client *ethclient.Client, event abi.Event, start, last uint64) (*types.Receipt, error) {
+func (a *account) searchRegistration(ctx context.Context, o *publicationObservation, p frozenPosition, event abi.Event, head *types.Header) (*types.Receipt, error) {
+	s, err := a.resumeSearch(ctx, o, head)
+	if err != nil {
+		return nil, err
+	}
+	start := a.view.FromBlock
 	query := ethereum.FilterQuery{Addresses: []common.Address{p.registry}, Topics: [][]common.Hash{{event.ID}, {p.batch}}}
-	window := uint64(l1sync.LogWindow)
-	for last >= start {
-		first := last - min(window-1, last-start)
+	var lookupErr error
+	for s.Next >= start {
+		last := s.Next
+		first := last - min(s.Window-1, last-start)
 		query.FromBlock, query.ToBlock = new(big.Int).SetUint64(first), new(big.Int).SetUint64(last)
-		logs, err := client.FilterLogs(ctx, query)
+		logs, err := a.client.FilterLogs(ctx, query)
 		if err != nil {
 			if first < last && strings.Contains(strings.ToLower(err.Error()), "block range") {
-				window = (last - first + 1) / 2
+				s.Window = (last - first + 1) / 2
 				continue
 			}
-			return nil, err
+			return nil, errors.Join(lookupErr, err)
 		}
 		for _, entry := range logs {
 			if entry.Removed {
@@ -292,17 +316,29 @@ func (p frozenPosition) searchRegistration(ctx context.Context, client *ethclien
 			if !covered {
 				continue
 			}
-			receipt, err := p.carrierReceipt(ctx, client, event, entry.TxHash, entry.BlockHash, last)
-			if err != nil || receipt != nil {
-				return receipt, err
+			receipt, err := p.carrierReceipt(ctx, a.client, event, entry.TxHash, entry.BlockHash, last)
+			if err != nil {
+				lookupErr = errors.Join(lookupErr, err)
+				continue
 			}
+			if receipt != nil {
+				return receipt, nil
+			}
+		}
+		// process saves the last complete page with the watch even when
+		// the next RPC exceeds this round's deadline.
+		if err := ctx.Err(); err != nil {
+			return nil, errors.Join(lookupErr, err)
 		}
 		if first == start {
 			break
 		}
-		last = first - 1
+		s.Next = first - 1
 	}
-	return nil, errors.New("registered publication has no canonical carrier receipt")
+	// A complete pass without proof must revisit missing receipts and
+	// any duplicate publications mined since the search began.
+	o.Search = nil
+	return nil, errors.Join(lookupErr, errors.New("registered publication has no canonical carrier receipt"))
 }
 
 func (p frozenPosition) carrierReceipt(ctx context.Context, client *ethclient.Client, event abi.Event, hash, block common.Hash, through uint64) (*types.Receipt, error) {
@@ -327,27 +363,20 @@ func (p frozenPosition) carrierReceipt(ctx context.Context, client *ethclient.Cl
 	return receipt, nil
 }
 
-func (p frozenPosition) publicationAtHead(ctx context.Context, client *ethclient.Client, contract abi.ABI, head *types.Header) (*big.Int, bool, error) {
-	if head == nil {
-		var err error
-		head, err = client.HeaderByNumber(ctx, nil)
-		if err != nil {
-			return nil, false, err
-		}
-	}
+func (p frozenPosition) publicationAtHead(ctx context.Context, client *ethclient.Client, contract abi.ABI, head *types.Header) (bool, error) {
 	query, err := contract.Pack("publishedBitmap", p.batch)
 	if err != nil {
-		return nil, false, err
+		return false, err
 	}
 	raw, err := client.CallContractAtHash(ctx, ethereum.CallMsg{To: &p.registry, Data: query}, head.Hash())
 	if err != nil {
-		return nil, false, err
+		return false, err
 	}
 	values, err := contract.Unpack("publishedBitmap", raw)
 	if err != nil {
-		return nil, false, err
+		return false, err
 	}
-	return head.Number, values[0].(*big.Int).Bit(int(p.index)) == 1, nil
+	return values[0].(*big.Int).Bit(int(p.index)) == 1, nil
 }
 
 func (a *account) archivePublication(ctx context.Context, archives dastore.Archives, tx *types.Transaction) error {
