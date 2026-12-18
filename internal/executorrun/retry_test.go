@@ -408,6 +408,8 @@ func TestInterruptedReservationRetryBeforeNonceReuse(t *testing.T) {
 	if err != nil || len(rows) != 2 {
 		t.Fatal(rows, err)
 	}
+	commit := bridge.Commitments{MessageID: common.Hash{3}}
+	rows[0].ProposedMessage = commit.MessageID
 	if err = q.Reserve([]scheduler.Reservation{{Domain: domain, Due: rows[0]}}, now, 7); err != nil {
 		t.Fatal(err)
 	}
@@ -424,6 +426,19 @@ func TestInterruptedReservationRetryBeforeNonceReuse(t *testing.T) {
 		t.Fatal(rows, err)
 	}
 	round := scanRound{worker: &worker{cfg: scheduler.Configuration{Indexed: &scheduler.IndexConfig{RetrySeconds: 1}, MaxRetrySeconds: 4}}, manager: m, queue: q, nonce: 7, now: now}
+	// A pending discrepancy has no durable freeze. Observation must leave
+	// the proposed row intact even when the index read needs a retry.
+	round.nonceBlocked = true
+	if err = round.retryIO(candidate{item: rows[0], root: bridge.RootIdentity{SourceDomain: domain}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = round.reconcileMessage(ctx, &rows[0], domain, bridge.Envelope{}, commit); err != nil {
+		t.Fatal(err)
+	}
+	if held, e := q.ReservedBatch(7); e != nil || len(held) != 1 || held[0].Due.At != rows[0].At || held[0].Due.Failures != 0 || held[0].Due.ProposedMessage != commit.MessageID {
+		t.Fatal("changed unsigned reservation during blocked observation", held, e)
+	}
+	round.nonceBlocked = false
 	// An index read can also fail before the journal check. Move the
 	// reservation and the due row together until ownership is known.
 	if err = round.retryIO(candidate{item: rows[0], root: bridge.RootIdentity{SourceDomain: domain}}); err != nil {
@@ -438,7 +453,7 @@ func TestInterruptedReservationRetryBeforeNonceReuse(t *testing.T) {
 	if held, e := q.ReservedBatch(7); e != nil || len(held) != 1 || held[0].Due.At != rows[0].At {
 		t.Fatal("stale reservation deadline", e)
 	}
-	if done, e := round.reconcileMessage(ctx, &rows[0], domain, bridge.Envelope{}, bridge.Commitments{}); e != nil || done {
+	if done, e := round.reconcileMessage(ctx, &rows[0], domain, bridge.Envelope{}, commit); e != nil || done {
 		t.Fatal(done, e)
 	}
 	if held, e := q.ReservedBatch(7); e != nil || len(held) != 0 {

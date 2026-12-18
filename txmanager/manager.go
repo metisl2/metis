@@ -427,9 +427,8 @@ func (m *Manager) save(n uint64, r Record, next *uint64) error {
 
 func (m *Manager) advanceSpend(b *pebble.Batch, n uint64, r Record, next uint64) error {
 	var err error
-	// Ethereum local winners may belong to a different fork. Keep that
-	// freeze until the history and pending checks have both completed.
-	if r.Included.External || !m.domain.AllowReorg {
+	// Local winners must also pass pending attribution before thawing.
+	if r.Included.External {
 		f, e := m.Frozen()
 		if e != nil {
 			return e
@@ -532,13 +531,18 @@ func (m *Manager) reconcile(ctx context.Context, view View) (nonce uint64, resul
 	if err != nil {
 		return 0, err
 	}
-	next, err := m.rewind(ctx, view, observed)
-	if err != nil {
-		return next, err
-	}
 	f, err := m.Frozen()
 	if err != nil {
 		return 0, err
+	}
+	if !m.domain.AllowReorg && f != nil && f.Reason == reasonUnknownNonce {
+		if err := m.checkFrozenHead(ctx, view, f); err != nil {
+			return f.Nonce, err
+		}
+	}
+	next, err := m.rewind(ctx, view, observed)
+	if err != nil {
+		return next, err
 	}
 	if m.domain.AllowReorg && f != nil && f.Reason == reasonUnknownNonce && observed > f.Nonce && view.Block.Number.Uint64() < f.Height {
 		return next, ErrNewView
@@ -573,8 +577,11 @@ func (m *Manager) reconcile(ctx context.Context, view View) (nonce uint64, resul
 		next = advance
 	}
 	n, err := m.reconcilePool(ctx, view, next)
-	if err != nil || !m.domain.AllowReorg || f == nil || f.Reason != reasonUnknownNonce || n <= f.Nonce || f.RequiresOperator {
+	if err != nil || f == nil || f.Reason != reasonUnknownNonce || n <= f.Nonce || f.RequiresOperator {
 		return n, err
+	}
+	if !m.domain.AllowReorg {
+		return n, m.db.Delete([]byte(freezeKey), pebble.Sync)
 	}
 	// A late receipt on the original chain resolves missing evidence.
 	// Only the operator may acknowledge a change of history.
@@ -590,6 +597,19 @@ func (m *Manager) reconcile(ctx context.Context, view View) (nonce uint64, resul
 		return n, m.saveFreeze(*f)
 	}
 	return n, m.db.Delete([]byte(freezeKey), pebble.Sync)
+}
+
+// A Metis CommonHead is irreversible even when the account has no earlier
+// inclusion, or the delayed receipt is in a shared prefix of both histories.
+func (m *Manager) checkFrozenHead(ctx context.Context, view View, f *Freeze) error {
+	present, err := m.contains(ctx, view, Inclusion{Height: f.Height, Block: f.Head})
+	if err != nil {
+		return err
+	}
+	if !present {
+		return ErrReorg
+	}
+	return nil
 }
 
 func (m *Manager) freezeConflict(ctx context.Context, view View, result error) error {

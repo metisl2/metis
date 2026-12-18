@@ -958,6 +958,133 @@ func TestResolveExternalFinalityConflict(t *testing.T) {
 	}
 }
 
+func TestMetisUnknownNonceHistory(t *testing.T) {
+	for _, mode := range []string{"original history", "conflicting history", "external resolution"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			key, err := crypto.GenerateKey()
+			check(err)
+			signer, err := signing.NewLocalKey(key)
+			check(err)
+			sender := signer.Address()
+			node := simulated.NewBackend(types.GenesisAlloc{sender: {Balance: big.NewInt(params.Ether)}})
+			defer func() { _ = node.Close() }()
+			client := node.Client().(Chain)
+			chain := &lostResponse{Chain: client}
+			head := func() View {
+				h, err := client.HeaderByNumber(ctx, nil)
+				check(err)
+				return View{h}
+			}
+			genesis := head()
+			id, err := client.ChainID(ctx)
+			check(err)
+			d := Domain{Genesis: genesis.Block.Hash(), ChainID: id, Sender: sender}
+			dir := t.TempDir()
+			check(Initialize(ctx, dir, d, chain, genesis))
+			backend := &observedSigner{backend: signing.Transaction{Key: signer}}
+			open := func() *Manager {
+				t.Helper()
+				m, err := Open(dir, d, chain, backend, func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) {
+					return testApproval(), nil
+				})
+				check(err)
+				return m
+			}
+			m := open()
+			defer func() { _ = m.Close() }()
+			tx := types.NewTx(&types.DynamicFeeTx{ChainID: id, Gas: params.TxGas, GasTipCap: big.NewInt(params.GWei), GasFeeCap: big.NewInt(3 * params.GWei), To: &sender})
+			intent := Intent{Purpose: "execute", Profile: common.Hash{1}, Authorization: common.Hash{2}, Messages: []common.Hash{{3}}}
+			local, err := m.Submit(ctx, genesis, intent, tx, false)
+			check(err)
+			if mode == "external resolution" {
+				node.Rollback()
+				other, err := types.SignNewTx(key, types.LatestSignerForChainID(id), &types.DynamicFeeTx{ChainID: id, Gas: params.TxGas, GasTipCap: tx.GasTipCap(), GasFeeCap: tx.GasFeeCap(), To: &common.Address{1}})
+				check(err)
+				check(client.SendTransaction(ctx, other))
+			}
+			node.Commit()
+			included := head()
+			node.Commit()
+			anchor := head()
+			chain.Chain = delayedReceipt{client}
+			if _, err := m.Reconcile(ctx, anchor); !errors.Is(err, ErrUnknownNonce) {
+				t.Fatal("missing freeze", err)
+			}
+			check(m.Close())
+			chain.Chain = client
+			m = open()
+			assertFrozen := func(reason string, view View) {
+				t.Helper()
+				f, err := m.Frozen()
+				if err != nil || f == nil || f.Reason != reason || f.Head != view.Block.Hash() || f.Height != view.Block.Number.Uint64() {
+					t.Fatal("unexpected freeze", f, err)
+				}
+			}
+			if mode == "original history" {
+				if _, err := m.Reconcile(ctx, included); !errors.Is(err, ErrNewView) {
+					t.Fatal("short view resolved freeze", err)
+				}
+				assertFrozen("unknown_nonce", anchor)
+				chain.Chain = &installedChain{client, id, 2}
+				if _, err := m.Reconcile(ctx, anchor); !errors.Is(err, ErrUnattributedPending) {
+					t.Fatal("unattributed pending nonce", err)
+				}
+				assertFrozen("unknown_nonce", anchor)
+				chain.Chain = client
+				n, err := m.Reconcile(ctx, anchor)
+				check(err)
+				r, err := m.Record(0)
+				check(err)
+				if f, err := m.Frozen(); err != nil || f != nil || n != 1 || r.Included == nil || r.Included.Hash != local {
+					t.Fatal("late receipt did not restore account", n, f, err)
+				}
+				return
+			}
+			// Keep the receipt canonical but replace the later frozen CommonHead.
+			check(node.Fork(included.Block.Hash()))
+			check(node.AdjustTime(10 * time.Second))
+			node.Commit()
+			view := head()
+			if mode == "external resolution" {
+				_, err = m.Claim(Operation{Action: ActionReconcile, Apply: true, ID: "resolve"}, common.Hash{})
+				check(err)
+				_, err = m.ResolveExternal(ctx, view, 0, func(Record, common.Hash) error {
+					t.Fatal("verified occupant on conflicting history")
+					return nil
+				})
+			} else {
+				_, err = m.Reconcile(ctx, view)
+			}
+			if !errors.Is(err, ErrReorg) {
+				t.Fatal("missed irreversible conflict", err)
+			}
+			check(m.Close())
+			m = open()
+			assertFrozen("history_conflict", view)
+			r, err := m.Record(0)
+			check(err)
+			if r.Included != nil {
+				t.Fatal("advanced past conflicting history")
+			}
+			if mode == "conflicting history" {
+				// A late local receipt can restore accounting but never signing.
+				next := types.NewTx(&types.DynamicFeeTx{ChainID: id, Nonce: 1, Gas: params.TxGas, GasTipCap: tx.GasTipCap(), GasFeeCap: tx.GasFeeCap(), To: &sender})
+				if _, err := m.Submit(ctx, view, intent, next, false); err == nil || backend.calls != 1 {
+					t.Fatal("signed through irreversible conflict", err, backend.calls)
+				}
+				assertFrozen("history_conflict", view)
+			}
+		})
+	}
+}
+
 func TestUnknownNonceAcrossSuccessiveForks(t *testing.T) {
 	t.Run("immediate receipt", func(t *testing.T) { testSuccessiveForks(t, false) })
 	t.Run("delayed receipt after restart", func(t *testing.T) { testSuccessiveForks(t, true) })

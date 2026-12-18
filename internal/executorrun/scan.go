@@ -457,6 +457,11 @@ func (round *scanRound) reconcileMessage(ctx context.Context, item *scheduler.Du
 		return false, err
 	}
 	if r == nil {
+		// An unattributed pending nonce pauses the round without writing a
+		// freeze. Keep the verified proposal until reconciliation succeeds.
+		if round.nonceBlocked && *item.TransactionNonce == round.nonce {
+			return true, nil
+		}
 		released, err := q.ReleaseUnsigned(domain, *item)
 		if err != nil {
 			return false, err

@@ -21,6 +21,7 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -128,7 +129,7 @@ func (p publisherRPC) GetBlockByNumber(ref string, _ bool) *types.Header {
 	if p.head != nil && (ref == "latest" || ref == hexutil.EncodeBig(p.head.Number)) {
 		return p.head
 	}
-	return &types.Header{Number: big.NewInt(10), Difficulty: new(big.Int), BaseFee: big.NewInt(1)}
+	return &types.Header{Number: big.NewInt(10), GasLimit: 30_000_000, Difficulty: new(big.Int), BaseFee: big.NewInt(1)}
 }
 
 func (p publisherRPC) EstimateGas(_ map[string]json.RawMessage, ref rpc.BlockNumberOrHash) (hexutil.Uint64, error) {
@@ -380,7 +381,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	if err = txmanager.Initialize(ctx, dir, domain, client, v); err != nil {
 		t.Fatal(err)
 	}
-	view := settlementView{Head: header, Network: common.Hash{17}}
+	view := settlementView{Chain: params.AllDevChainProtocolChanges, Head: header, Network: common.Hash{17}}
 	view.Address, view.ChainID, view.GenesisHash = to, chain.String(), header.Hash()
 	view.Instance, view.Profile = common.Hash{17}, common.Hash{17}
 	if _, err = view.verifySigningEndpoint(ctx, client); err != nil {
@@ -859,7 +860,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		}
 		occupant, e := types.SignNewTx(key, types.LatestSignerForChainID(chain), &types.DynamicFeeTx{ChainID: chain, Nonce: nonce, To: &sender, Gas: 21000, GasTipCap: big.NewInt(1), GasFeeCap: big.NewInt(2)})
 		check(e)
-		head := &types.Header{Number: big.NewInt(11), ParentHash: header.Hash(), Difficulty: new(big.Int), BaseFee: big.NewInt(1)}
+		head := &types.Header{Number: big.NewInt(11), GasLimit: header.GasLimit, ParentHash: header.Hash(), Difficulty: new(big.Int), BaseFee: big.NewInt(1)}
 		block := types.NewBlockWithHeader(head).WithBody(types.Body{Transactions: []*types.Transaction{occupant}})
 		backend.head, backend.nonce = head, hexutil.Uint64(nonce+1)
 		backend.receipts[occupant.Hash()] = &types.Receipt{TxHash: occupant.Hash(), BlockNumber: head.Number, BlockHash: head.Hash(), Logs: []*types.Log{}, GasUsed: 21000, EffectiveGasPrice: big.NewInt(2)}
@@ -981,6 +982,68 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		})
 		return &a, permit
 	}
+	t.Run("publication gas limits", func(t *testing.T) {
+		prepared := servePrepared(t)
+		t.Run("block limit falls before broadcast", func(t *testing.T) {
+			a, p := newAccount(t)
+			a.manual, a.task.Nonce, a.Prepared = false, nil, prepared
+			cfg := *a.view.Chain
+			cfg.AmsterdamTime = new(uint64)
+			a.view.Chain = &cfg
+			p.GasLimit = header.GasLimit
+			approve(t, a, p)
+			before := backend.broadcasts
+			defer func() { backend.head = nil }()
+			a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
+				backend.head = &types.Header{ParentHash: header.Hash(), Number: big.NewInt(11), GasLimit: header.GasLimit - 1, Difficulty: new(big.Int), BaseFee: big.NewInt(1)}
+				return txmanager.View{Block: backend.head}, nil
+			}
+			err := a.sendPosition(ctx, nonce, txmanager.Record{}, txmanager.Operation{})
+			if !errors.Is(err, txpool.ErrGasLimit) || backend.broadcasts != before {
+				t.Fatal("broadcast above the new block limit", err)
+			}
+			r, err := a.manager.Record(nonce)
+			if err != nil || len(r.Versions) != 1 || len(r.Versions[0].Raw) == 0 || r.HasBroadcastAttempt() {
+				t.Fatal("lost or exposed the signed publication", err)
+			}
+		})
+		for _, tc := range []struct {
+			name      string
+			gas       uint64
+			amsterdam bool
+			rejection string
+		}{
+			{"below intrinsic", params.TxGas - 1, false, core.ErrIntrinsicGas.Error()},
+			{"below estimate", 49_999, false, "estimated gas 50000 exceeds publication gas limit 49999"},
+			{"exact estimate", 50_000, false, ""},
+			{"Osaka cap", params.MaxTxGas, false, ""},
+			{"above Osaka cap", params.MaxTxGas + 1, false, core.ErrGasLimitTooHigh.Error()},
+			{"Amsterdam block limit", header.GasLimit, true, ""},
+			{"above block limit", header.GasLimit + 1, true, txpool.ErrGasLimit.Error()},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				a, p := newAccount(t)
+				a.manual, a.task.Nonce, a.Prepared = false, nil, prepared
+				if tc.amsterdam {
+					cfg := *a.view.Chain
+					cfg.AmsterdamTime = new(uint64)
+					a.view.Chain = &cfg
+				}
+				p.GasLimit = tc.gas
+				approve(t, a, p)
+				a.manager.BeforeBroadcast = denyBroadcast
+				err := a.sendPosition(ctx, nonce, txmanager.Record{}, txmanager.Operation{})
+				r, lookup := a.manager.Record(nonce)
+				if tc.rejection == "" {
+					if !errors.Is(err, txmanager.ErrArchive) || lookup != nil || len(r.Versions) != 1 || len(r.Versions[0].Raw) == 0 {
+						t.Fatal("expected signed publication before archive", err, lookup)
+					}
+				} else if err == nil || !strings.Contains(err.Error(), tc.rejection) || !errors.Is(lookup, pebble.ErrNotFound) || a.task.Nonce != nil || a.task.ProvisionalNonce != nil {
+					t.Fatal("invalid gas must be rejected before reservation", err, lookup)
+				}
+			})
+		}
+	})
 	checkRoundStatus := func(t *testing.T, a *account, want string) {
 		t.Helper()
 		path := filepath.Join(a.JournalRoot, "status.json")
@@ -1143,7 +1206,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	t.Run("watch retirement checkpoints finality before restart", func(t *testing.T) {
 		a, _ := newAccount(t)
 		defer func() { backend.head, backend.reorgAtFinal, backend.logs = nil, nil, nil }()
-		backend.head = &types.Header{ParentHash: header.Hash(), Number: big.NewInt(11), Difficulty: new(big.Int), BaseFee: big.NewInt(1)}
+		backend.head = &types.Header{ParentHash: header.Hash(), Number: big.NewInt(11), GasLimit: header.GasLimit, Difficulty: new(big.Int), BaseFee: big.NewInt(1)}
 		a.view.Head = backend.head
 		tip := txmanager.View{Block: backend.head}
 		next, err := a.manager.Reconcile(ctx, tip) // finalized at 10
@@ -1885,7 +1948,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		a, permit := newAccount(t)
 		a.Prepared = servePrepared(t)
 		task := Task{BatchID: id}
-		head := &types.Header{Number: big.NewInt(11), ParentHash: header.Hash(), Difficulty: new(big.Int), BaseFee: big.NewInt(1)}
+		head := &types.Header{Number: big.NewInt(11), GasLimit: header.GasLimit, ParentHash: header.Hash(), Difficulty: new(big.Int), BaseFee: big.NewInt(1)}
 		a.view.Head, backend.head, backend.accept = head, head, true
 		defer func() { backend.nonce, backend.head, backend.accept = hexutil.Uint64(nonce), nil, false }()
 		view := txmanager.View{Block: head}
@@ -2015,7 +2078,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		a, permit := newAccount(t)
 		a.Prepared = servePrepared(t)
 		task := Task{BatchID: id}
-		head := &types.Header{Number: big.NewInt(11), ParentHash: header.Hash(), Difficulty: new(big.Int), BaseFee: big.NewInt(1)}
+		head := &types.Header{Number: big.NewInt(11), GasLimit: header.GasLimit, ParentHash: header.Hash(), Difficulty: new(big.Int), BaseFee: big.NewInt(1)}
 		a.view.Head, backend.head, backend.accept = head, head, true
 		var failed []*types.Receipt
 		defer func() {
@@ -2095,7 +2158,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		before := backend.broadcasts
 
 		// Keep the finalized checkpoint at 10 while replacing block 11.
-		head := &types.Header{Number: big.NewInt(11), ParentHash: header.Hash(), Difficulty: new(big.Int), BaseFee: big.NewInt(1)}
+		head := &types.Header{Number: big.NewInt(11), GasLimit: header.GasLimit, ParentHash: header.Hash(), Difficulty: new(big.Int), BaseFee: big.NewInt(1)}
 		a.view.Head, backend.head = head, head
 		backend.nonce++
 		backend.receipts[old.Hash] = &types.Receipt{TxHash: old.Hash, Status: types.ReceiptStatusFailed, BlockNumber: head.Number, BlockHash: head.Hash(), Logs: []*types.Log{}, GasUsed: 21000, EffectiveGasPrice: big.NewInt(2), BlobGasUsed: 131072, BlobGasPrice: big.NewInt(1)}
@@ -2411,7 +2474,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		a.manager.Policy.BumpCooldown = time.Hour
 		checkRoundStatus(t, a, "") // A replacement is possible after cooldown.
 		backend.blobBase = 1
-		backend.head = &types.Header{ParentHash: header.Hash(), Number: big.NewInt(11), Difficulty: new(big.Int), BaseFee: big.NewInt(3)}
+		backend.head = &types.Header{ParentHash: header.Hash(), Number: big.NewInt(11), GasLimit: header.GasLimit, Difficulty: new(big.Int), BaseFee: big.NewInt(3)}
 		a.manager.Policy.MaxAutoReplacements = 0
 		checkRoundStatus(t, a, "fee_cap")
 		r, err := a.manager.Record(nonce)
@@ -2429,7 +2492,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		backend.accept = true
 		defer func() { backend.head = nil; backend.blobBase = 0; backend.accept = false }()
 		a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
-			backend.head = &types.Header{ParentHash: header.Hash(), Number: big.NewInt(11), Difficulty: new(big.Int), BaseFee: big.NewInt(4)}
+			backend.head = &types.Header{ParentHash: header.Hash(), Number: big.NewInt(11), GasLimit: header.GasLimit, Difficulty: new(big.Int), BaseFee: big.NewInt(4)}
 			backend.blobBase = 3
 			return txmanager.View{Block: backend.head}, nil
 		}
@@ -2471,7 +2534,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		defer func() { backend.head = nil; backend.logs = nil; backend.receipts[external.Hash()] = peer }()
 		before := backend.broadcasts
 		a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
-			head := &types.Header{ParentHash: header.Hash(), Number: big.NewInt(11), Difficulty: new(big.Int), BaseFee: big.NewInt(1)}
+			head := &types.Header{ParentHash: header.Hash(), Number: big.NewInt(11), GasLimit: header.GasLimit, Difficulty: new(big.Int), BaseFee: big.NewInt(1)}
 			backend.head = head
 			log := entry
 			log.BlockHash = head.Hash()
@@ -2602,7 +2665,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		backend.accept = true
 		defer func() { backend.head = nil; backend.accept = false }()
 		latest := view
-		latest.Head = &types.Header{ParentHash: header.Hash(), Number: big.NewInt(11), Difficulty: new(big.Int), BaseFee: big.NewInt(2)}
+		latest.Head = &types.Header{ParentHash: header.Hash(), Number: big.NewInt(11), GasLimit: header.GasLimit, Difficulty: new(big.Int), BaseFee: big.NewInt(2)}
 		a.readView = func(context.Context) (settlementView, error) {
 			if manifests.Load() != 2 {
 				t.Fatal("unverified replicas")
@@ -2725,7 +2788,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			t.Run(tc.name+" fee rises during archive", func(t *testing.T) {
 				defer func() { backend.head = nil; backend.blobBase = 0; a.manager.BeforeBroadcast = nil }()
 				a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
-					backend.head = &types.Header{ParentHash: header.Hash(), Number: big.NewInt(11), Difficulty: new(big.Int), BaseFee: big.NewInt(tc.base)}
+					backend.head = &types.Header{ParentHash: header.Hash(), Number: big.NewInt(11), GasLimit: header.GasLimit, Difficulty: new(big.Int), BaseFee: big.NewInt(tc.base)}
 					backend.blobBase = tc.blob
 					return txmanager.View{Block: backend.head}, nil
 				}
@@ -3039,7 +3102,7 @@ func TestPublishDevelopmentEL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	view := settlementView{Network: route.Network}
+	view := settlementView{Network: route.Network, Chain: params.AllDevChainProtocolChanges}
 	view.Address, view.ChainID, view.GenesisHash = route.Address, "754157", route.GenesisHash
 	view.Instance, view.Profile = route.Instance, route.SettlementProfile
 	cfg, err := jsonfile.Strict[Configuration](os.Getenv("METIS_DA_ANVIL_CONFIG"))

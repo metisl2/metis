@@ -11,7 +11,7 @@ Use the [Executor fields](../../cmd/metis-executor/transactions.md) or [publishe
 - The publisher also needs `Network` (installed source), `Route`, `ArchiveConfig`, `TaskDirectory` and a `Prepared` base URL for new tasks. Its permission binds `Authorization`, `Expires`, the approved settlement `Target`, inclusive `FirstIndex` and `LastIndex`, `GasLimit`, `FeeCapWei`, `TipCapWei`, `BlobFeeCapWei`, `MaxNetworkFeeWei` and `CumulativeBudgetWei`. See the [development fixture](../../tools/da/deploy-local.mjs) for concrete inputs.
 - Explicitly enable `AllowRebroadcast` and `AllowAutoReplace` as required. Enable `AllowDuplicateSpend` only for a reviewed manual DA operation on an exposed position or an interrupted signing request. Omitting the permission on a resident worker allows observation only.
 
-Initialize once on an empty account directory after verifying exclusive control and the absence of untracked pending transactions. Initialization compares the canonical and pending nonces. During recovery, `unattributed_pending` pauses sending until the pool and the journal agree. Verify each pending transaction against a journaled broadcast hash. Only canonical receipts advance the cursor. An RPC node cannot rule out privately held signed transactions. Retain the complete journal across restarts. If an existing account loses its journal, stop spending and recover its authoritative copy.
+Initialize once on an empty account directory after verifying exclusive control and the absence of untracked pending transactions. Initialization compares the canonical and pending nonces. During recovery, `unattributed_pending` pauses sending until the pool and the journal agree. Indexed Executor retains the queue bindings and retry deadlines for the unresolved nonce while importing earlier receipts. Verify each pending transaction against a journaled broadcast hash. Only canonical receipts advance the cursor. An RPC node cannot rule out privately held signed transactions. Retain the complete journal across restarts. If an existing account loses its journal, stop spending and recover its authoritative copy.
 
 ```sh
 metis-da tx init --config publisher.json
@@ -49,6 +49,8 @@ Recovery settings use duration strings under `Recovery`. Defaults are shown belo
 | MaxAutoReplacements | 3 | 2 |
 | MaxRebroadcasts | 3 | 3 |
 | MaxSignAttempts | 2 | 2 |
+
+Set the publisher's `GasLimit` to cover the execution estimate and intrinsic gas, including the calldata floor. It must fit both the active Ethereum fork and the current block. If this check fails before the first signing request, correct the permission and retry with the same journal. Check `tx report` first if signing may have started. Blob replacements retain the signed gas limit. If the block limit falls below the signed limit during archival, the publisher keeps the signed transaction without broadcasting it. Retry when the block limit permits it.
 
 For a new publication, the publisher reads the Prepared manifest and selected Blob within one `RPCTimeout`. After signing, it verifies the saved sidecar and checks every required archive before each send. It repairs missing copies from another verified replica or the signed sidecar. If no copy exists for another Blob, it reads that Blob from Prepared with a separate `RPCTimeout`. The publisher then samples the approved route again and checks the account and position at that head. Normal head advancement during archival does not require another signature. After checking the first Blob, the publisher verifies up to eight positions concurrently. The rotating task gets one `RPCTimeout` to verify coverage and a fresh `RPCTimeout` to check finality and canonical blocks. Both windows are independent of the two-minute send deadline. A pending nonce on another settlement target blocks sending while the current target continues to track coverage.
 
@@ -107,6 +109,8 @@ metis-executor tx resume-signing --config operator.json --nonce 7 \
 ```
 
 Check the quote, remaining `MaxSignAttempts` and reservation. Append `--apply --operation-id "$OP_ID"` with a fresh ID. Success returns the cancellation hash. If the operation stops again, inspect the latest report. Once signed bytes exist, use `tx rebroadcast` with their hash. Running `tx cancel` again requests a fee bump.
+
+For a Metis `unknown_nonce` freeze, use an endpoint that has reached the recorded Common Head. The block hash at the frozen height must still match. A delayed local receipt can clear the freeze once pending transactions are accounted for. If the hash differs, the worker records `history_conflict` and keeps signing disabled across restarts. Preserve the journal and investigate the conflicting histories before resuming operations.
 
 Reconciliation requires no key or spending permission. To apply a reconciliation supply `--apply --operation-id` with a fresh ID. Unknown occupancy requires the consuming transaction, canonical receipt, actual fees and business observations. The coordinator searches backwards from the current head. For a recent occupation, a node with limited state history can suffice. If the transaction predates the available window, switch to an endpoint with the required history and repeat reconciliation. Keep the account paused if any evidence is unavailable.
 

@@ -72,7 +72,11 @@ func (m *Manager) ResolveExternal(ctx context.Context, v View, n uint64, verify 
 	if err != nil {
 		return nil, m.freezeConflict(ctx, v, err)
 	}
-	if v.Block.Number.Uint64() < f.Height {
+	if !m.domain.AllowReorg {
+		if err := m.checkFrozenHead(ctx, v, f); err != nil {
+			return nil, m.freezeConflict(ctx, v, err)
+		}
+	} else if v.Block.Number.Uint64() < f.Height {
 		return nil, ErrNewView
 	}
 	if observed <= n {

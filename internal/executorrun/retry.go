@@ -50,6 +50,9 @@ func (round *scanRound) retryIO(job candidate) error {
 	// A frozen batch replays as a unit, even when the scan window only
 	// returned one of its rows. Keep its replay deadline and due keys together.
 	if job.item.TransactionNonce != nil && *job.item.TransactionNonce == round.nonce {
+		if round.nonceBlocked {
+			return nil // Observation must preserve the unresolved nonce's deadline.
+		}
 		frozen, err := round.queue.ReservedBatch(round.nonce)
 		if err != nil {
 			return err

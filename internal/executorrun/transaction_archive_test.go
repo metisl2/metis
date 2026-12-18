@@ -2216,15 +2216,10 @@ func TestSignedBridgeArchive(t *testing.T) {
 			quote = r.Versions[0].Reservation.DA
 			// Use a distinct gas limit so the fixture's included duplicate cannot match.
 			tx := types.NewTx(&types.DynamicFeeTx{ChainID: cfg.Domain.ChainID, Nonce: next, To: archived.To(), Data: archived.Data(), Gas: archived.Gas() + 1, GasTipCap: archived.GasTipCap(), GasFeeCap: archived.GasFeeCap()})
-			_, err = m.Submit(ctx, view, r.Intent, tx, false)
-			check(err)
-			chain.pending++
 			now := time.Now()
 			later := now.Add(time.Hour)
-			for _, blocked := range []error{txmanager.ErrUnattributedPending, txmanager.ErrUnknownNonce} {
-				if errors.Is(blocked, txmanager.ErrUnknownNonce) {
-					chain.canonical++
-				}
+			checkBlocked := func(blocked error, due time.Time) {
+				t.Helper()
 				idx.Queue = t.TempDir()
 				q, err := scheduler.OpenQueue(idx.Queue, cfg.Domain)
 				check(err)
@@ -2239,12 +2234,14 @@ func TestSignedBridgeArchive(t *testing.T) {
 						proposal[0] ^= 1
 					}
 					held[0].Due.ProposedMessage = proposal
-					check(q.Reserve(held, later, next))
+					check(q.Reserve(held, due, next))
 					check(q.Close())
 					n, err := m.Reconcile(ctx, view)
 					if !errors.Is(err, blocked) || n != next {
 						t.Fatal("wrong reconciliation result", n, err)
 					}
+					// Restart the scan at the first due row after correcting the proposal.
+					observer.observeAfter = nil
 					err = observer.scan(ctx, m, view, n, err, nil, now)
 					if !errors.Is(err, blocked) || errors.Is(err, errQueueProposal) != conflict {
 						t.Errorf("conflict=%t, scan returned %v", conflict, err)
@@ -2263,12 +2260,22 @@ func TestSignedBridgeArchive(t *testing.T) {
 					}
 					held, err = q.ReservedBatch(next)
 					check(err)
-					if len(held) != 1 || held[0].Due.At != uint64(later.UnixMilli()) || held[0].Due.ProposedMessage != proposal {
+					if len(held) != 1 || held[0].Due.At != uint64(due.UnixMilli()) || held[0].Due.ProposedMessage != proposal {
 						t.Fatal("observation changed the pending reservation", held)
 					}
 				}
 				check(q.Close())
 			}
+			// Crash after Reserve, before the journal owns the nonce.
+			chain.pending++
+			checkBlocked(txmanager.ErrUnattributedPending, now.Add(-time.Second))
+			chain.pending = next
+			_, err = m.Submit(ctx, view, r.Intent, tx, false)
+			check(err)
+			chain.pending++
+			checkBlocked(txmanager.ErrUnattributedPending, later)
+			chain.canonical++
+			checkBlocked(txmanager.ErrUnknownNonce, later)
 		})
 		for _, recoveredQueue := range recoveredQueues {
 			recovered := w

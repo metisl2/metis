@@ -3,6 +3,7 @@ package dapublisher
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/big"
 	"slices"
 	"strings"
@@ -11,6 +12,8 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/holiman/uint256"
@@ -239,13 +242,42 @@ func (a *account) authorize(ctx context.Context, v txmanager.View, i txmanager.I
 	if balance.Cmp(cost) < 0 {
 		return nil, txmanager.ErrBalance
 	}
-	if !a.signatureOnly {
-		_, err = a.client.EstimateGasAtBlockHash(ctx, ethereum.CallMsg{From: a.Domain.Sender, To: tx.To(), Data: tx.Data(), Gas: tx.Gas(), GasTipCap: tx.GasTipCap(), GasFeeCap: tx.GasFeeCap(), BlobGasFeeCap: tx.BlobGasFeeCap(), BlobHashes: tx.BlobHashes()}, head.Hash())
-		if err != nil {
-			return nil, err
-		}
+	if err := a.checkPublicationGas(ctx, head, tx); err != nil {
+		return nil, err
 	}
 	return &txmanager.SpendingApproval{Expires: p.Expires, Balance: balance, MinimumBalance: a.MinBalanceWei, Daily: a.DailyBudgetWei, Cumulative: p.CumulativeBudgetWei}, nil
+}
+
+func (a *account) checkPublicationGas(ctx context.Context, head *types.Header, tx *types.Transaction) error {
+	// Estimation can clamp the gas allowance without rejecting the supplied
+	// limit. Blob replacements must retain this exact signed limit.
+	rules := a.view.Chain.Rules(head.Number, head.Difficulty.Sign() == 0, head.Time)
+	if err := core.CheckGasLimitCap(tx.Gas(), rules); err != nil {
+		return err
+	}
+	if tx.Gas() > head.GasLimit {
+		return txpool.ErrGasLimit
+	}
+	// The publication permission already requires zero value.
+	if _, _, err := core.CheckIntrinsicGas(tx.Data(), tx.AccessList(), nil, a.Domain.Sender, tx.To(), common.U2560, tx.Gas(), rules, false); err != nil {
+		return err
+	}
+	if a.signatureOnly {
+		// A lost response can be recovered above the frozen fee caps.
+		// Sending still requires simulation at the signed fees.
+		return nil
+	}
+	gas, err := a.client.EstimateGasAtBlockHash(ctx, ethereum.CallMsg{
+		From: a.Domain.Sender, To: tx.To(), Data: tx.Data(), Gas: tx.Gas(), AccessList: tx.AccessList(),
+		GasTipCap: tx.GasTipCap(), GasFeeCap: tx.GasFeeCap(), BlobGasFeeCap: tx.BlobGasFeeCap(), BlobHashes: tx.BlobHashes(),
+	}, head.Hash())
+	if err != nil {
+		return err
+	}
+	if gas > tx.Gas() {
+		return fmt.Errorf("estimated gas %d exceeds publication gas limit %d", gas, tx.Gas())
+	}
+	return nil
 }
 
 func (a *account) checkCoverage(ctx context.Context, head *types.Header, p Permission, nonce uint64) error {
