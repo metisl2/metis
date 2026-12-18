@@ -37,7 +37,8 @@ func abiArgs(names ...string) abi.Arguments {
 	return args
 }
 
-const l1LogWindow = 2048
+// LogWindow bounds settlement log queries in blocks.
+const LogWindow = 2048
 
 type batch struct {
 	id       common.Hash

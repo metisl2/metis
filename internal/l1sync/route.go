@@ -217,7 +217,7 @@ func (r route) proofs(ctx context.Context, el *ethclient.Client, at common.Hash,
 // authenticates the Manifest's start height. Logs only locate its preimage.
 func (r route) batchStart(ctx context.Context, el *ethclient.Client, at l1Point, id common.Hash, end uint64) (uint64, error) {
 	for last := at.Number; last >= r.FromBlock; {
-		first := last - min(l1LogWindow-1, last-r.FromBlock)
+		first := last - min(LogWindow-1, last-r.FromBlock)
 		query := ethereum.FilterQuery{
 			FromBlock: new(big.Int).SetUint64(first), ToBlock: new(big.Int).SetUint64(last),
 			Addresses: []common.Address{r.Address}, Topics: [][]common.Hash{{batchRegistered}, {id}},

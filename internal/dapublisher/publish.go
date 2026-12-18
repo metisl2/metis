@@ -22,6 +22,7 @@ import (
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/dastore"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/l1sync"
 	preparedapi "github.com/metisl2/metis/internal/prepared"
 	"github.com/metisl2/metis/l1source/checkpoint"
 )
@@ -222,60 +223,108 @@ func canonicalReceipt(ctx context.Context, client *ethclient.Client, hash common
 	return receipt, nil
 }
 
-func (p frozenPosition) findRegistration(ctx context.Context, client *ethclient.Client, head *types.Header) (*types.Receipt, *types.Transaction, error) {
-	// A different authorized publisher (or an older local journal) can
-	// already have registered this exact frozen position.
+func (a *account) findRegistration(ctx context.Context, o *publicationObservation, head *types.Header) (*types.Receipt, error) {
+	p := frozenPosition{o.Target.Address, o.BatchID, o.Index, o.BlobHashes}
 	contract, err := registryABI()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
+	}
+	number, registered, err := p.publicationAtHead(ctx, a.client, contract, head)
+	if err != nil || !registered {
+		return nil, err
 	}
 	event := contract.Events["DAPublished"]
-	number, registered, err := p.publicationAtHead(ctx, client, contract, head)
-	if err != nil || !registered {
-		return nil, nil, err
+	// Every signed version belongs to this exact one-Blob position. Its
+	// transaction hash already commits to the frozen Blob hash.
+	var lookupErr error
+	for _, hash := range o.SignedVersions {
+		receipt, err := canonicalReceipt(ctx, a.client, hash)
+		if err != nil {
+			// A different version can still supply complete positive evidence.
+			lookupErr = err
+			continue
+		}
+		if receipt != nil && receipt.BlockNumber.Cmp(number) <= 0 {
+			ok, err := p.registeredReceipt(event, receipt, o.BlobHashes)
+			if err != nil || ok {
+				return receipt, err
+			}
+		}
 	}
-	logs, err := client.FilterLogs(ctx, ethereum.FilterQuery{Addresses: []common.Address{p.registry}, ToBlock: number, Topics: [][]common.Hash{{event.ID}, {p.batch}}})
+	if known := o.Included; known != nil && !slices.Contains(o.SignedVersions, known.TxHash) {
+		receipt, err := p.carrierReceipt(ctx, a.client, event, known.TxHash, known.BlockHash, number.Uint64())
+		if receipt != nil {
+			return receipt, nil
+		}
+		lookupErr = errors.Join(lookupErr, err)
+	}
+	receipt, err := p.searchRegistration(ctx, a.client, event, a.view.FromBlock, number.Uint64())
 	if err != nil {
-		return nil, nil, err
+		return nil, errors.Join(lookupErr, err)
 	}
-	for _, entry := range logs {
-		if entry.Removed {
-			continue
-		}
-		// BatchID searches return all slices. Avoid looking up unrelated carriers.
-		_, _, covered, err := p.publicationIndex(event, &entry)
+	return receipt, nil
+}
+
+// Search newest first. Geth can enforce a smaller rpc.rangelimit than
+// the normal log window. Retry the same upper bound with a shorter page.
+func (p frozenPosition) searchRegistration(ctx context.Context, client *ethclient.Client, event abi.Event, start, last uint64) (*types.Receipt, error) {
+	query := ethereum.FilterQuery{Addresses: []common.Address{p.registry}, Topics: [][]common.Hash{{event.ID}, {p.batch}}}
+	window := uint64(l1sync.LogWindow)
+	for last >= start {
+		first := last - min(window-1, last-start)
+		query.FromBlock, query.ToBlock = new(big.Int).SetUint64(first), new(big.Int).SetUint64(last)
+		logs, err := client.FilterLogs(ctx, query)
 		if err != nil {
-			return nil, nil, err
+			if first < last && strings.Contains(strings.ToLower(err.Error()), "block range") {
+				window = (last - first + 1) / 2
+				continue
+			}
+			return nil, err
 		}
-		if !covered {
-			continue
+		for _, entry := range logs {
+			if entry.Removed {
+				continue
+			}
+			_, _, covered, err := p.publicationIndex(event, &entry)
+			if err != nil {
+				return nil, err
+			}
+			if !covered {
+				continue
+			}
+			receipt, err := p.carrierReceipt(ctx, client, event, entry.TxHash, entry.BlockHash, last)
+			if err != nil || receipt != nil {
+				return receipt, err
+			}
 		}
-		receipt, err := canonicalReceipt(ctx, client, entry.TxHash)
-		if err != nil {
-			return nil, nil, err
+		if first == start {
+			break
 		}
-		if receipt == nil || receipt.BlockNumber.Cmp(number) > 0 || receipt.BlockHash != entry.BlockHash {
-			continue
-		}
-		carrier, pending, err := client.TransactionByHash(ctx, entry.TxHash)
-		if errors.Is(err, ethereum.NotFound) {
-			continue
-		}
-		if err != nil {
-			return nil, nil, err
-		}
-		if pending || carrier.Hash() != entry.TxHash || carrier.Type() != types.BlobTxType {
-			continue
-		}
-		ok, err := p.registeredReceipt(event, receipt, carrier.BlobHashes())
-		if err != nil {
-			return nil, nil, err
-		}
-		if ok {
-			return receipt, carrier, nil
-		}
+		last = first - 1
 	}
-	return nil, nil, errors.New("registered publication has no canonical carrier receipt")
+	return nil, errors.New("registered publication has no canonical carrier receipt")
+}
+
+func (p frozenPosition) carrierReceipt(ctx context.Context, client *ethclient.Client, event abi.Event, hash, block common.Hash, through uint64) (*types.Receipt, error) {
+	receipt, err := canonicalReceipt(ctx, client, hash)
+	if err != nil || receipt == nil || receipt.BlockNumber.Uint64() > through || receipt.BlockHash != block {
+		return nil, err
+	}
+	carrier, pending, err := client.TransactionByHash(ctx, hash)
+	if errors.Is(err, ethereum.NotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if pending || carrier.Hash() != hash || carrier.Type() != types.BlobTxType {
+		return nil, nil
+	}
+	ok, err := p.registeredReceipt(event, receipt, carrier.BlobHashes())
+	if err != nil || !ok {
+		return nil, err
+	}
+	return receipt, nil
 }
 
 func (p frozenPosition) publicationAtHead(ctx context.Context, client *ethclient.Client, contract abi.ABI, head *types.Header) (*big.Int, bool, error) {

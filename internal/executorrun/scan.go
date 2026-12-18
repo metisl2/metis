@@ -135,6 +135,9 @@ func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.
 	if err != nil {
 		return errors.Join(permitErr, err)
 	}
+	if err := round.importSettlements(ctx); err != nil {
+		return errors.Join(permitErr, err)
+	}
 	return errors.Join(permitErr, round.schedule(ctx, jobs))
 }
 
@@ -348,6 +351,56 @@ func (round *scanRound) binding(item scheduler.Due, id common.Hash) (*txmanager.
 		return nil, errors.New("queue member differs from nonce journal")
 	}
 	return &r, nil
+}
+
+// Inclusion can precede the very first successful Indexed scan. Replay
+// saved reports in account order even when no due row ever held the nonce.
+// Only Indexed Metis accounts (no reorgs) use this monotonic cursor.
+func (round *scanRound) importSettlements(ctx context.Context) error {
+	first, end, err := round.manager.SettlementRange()
+	if err != nil {
+		return err
+	}
+	cursor, err := round.queue.SettlementCursor()
+	if err != nil {
+		return err
+	}
+	start := max(cursor, first)
+	next := start
+	var results []scheduler.Settlement
+	for ; next < end && next-start < round.cfg.Indexed.ScanLimit; next++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		r, err := round.manager.Record(next)
+		if err != nil {
+			return err
+		}
+		if len(r.Intent.Messages) == 0 {
+			continue // An external occupant with no local request.
+		}
+		// Even a cancellation or external winner settles the original messages.
+		original, err := r.Versions[0].Request()
+		if err != nil {
+			return err
+		}
+		_, messages, err := round.decodeIndexedCall(original, r.Intent.Messages)
+		if err != nil {
+			return err
+		}
+		for _, msg := range messages {
+			settled, err := round.messageSettlement(ctx, next, r, msg.Envelope, msg.ID)
+			if err != nil {
+				return err
+			}
+			results = append(results, *settled)
+		}
+		delete(round.receipts, next)
+	}
+	if next == start {
+		return nil
+	}
+	return round.queue.ImportSettlements(next, results)
 }
 
 func (round *scanRound) messageSettlement(ctx context.Context, nonce uint64, r txmanager.Record, env bridge.Envelope, id common.Hash) (*scheduler.Settlement, error) {

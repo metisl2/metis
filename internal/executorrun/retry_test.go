@@ -1,6 +1,7 @@
 package executorrun
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -264,6 +265,12 @@ func TestPreparedOccupiesIndexedReservation(t *testing.T) {
 	if err != nil || next != 8 || r.Included == nil || r.Included.Hash != hash || r.Intent.Messages[0] != intent.Messages[0] {
 		t.Fatal("lost Prepared inclusion", err)
 	}
+	if pending, err := m.PendingSettlement(7); err != nil || !pending {
+		t.Fatal("missing application settlement", pending, err)
+	}
+	if first, end, err := m.SettlementRange(); err != nil || first != 7 || end != 7 {
+		t.Fatal("included unsettled nonce in queue replay", first, end, err)
+	}
 	t.Run("unconsumed receipt before next batch", func(t *testing.T) {
 		check := func(err error) {
 			t.Helper()
@@ -480,6 +487,17 @@ func TestInterruptedReservationRetryBeforeNonceReuse(t *testing.T) {
 	inc, err := m.ResolveExternal(ctx, view, 7, func(txmanager.Record, common.Hash) error { return nil })
 	if err != nil || !inc.External || inc.Hash != tx.Hash() {
 		t.Fatal("external consumption", err)
+	}
+	var out bytes.Buffer
+	if err = (&worker{manager: m}).operationReport(&out, 7); err != nil {
+		t.Fatal(err)
+	}
+	var report struct {
+		PendingSettlement bool
+		Record            txmanager.PublicRecord
+	}
+	if err = json.Unmarshal(out.Bytes(), &report); err != nil || report.PendingSettlement || report.Record.Included == nil || report.Record.Included.Hash != tx.Hash() {
+		t.Fatal("external nonce incorrectly needs settlement", report, err)
 	}
 	round.nonce, err = m.Reconcile(ctx, view)
 	if err != nil || round.nonce != 8 {

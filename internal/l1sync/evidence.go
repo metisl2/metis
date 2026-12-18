@@ -275,7 +275,7 @@ type publicationLogs struct {
 func readPublicationLogs(ctx context.Context, el *ethclient.Client, event abi.Event, r route, through uint64) (publicationLogs, error) {
 	index := publicationLogs{make(map[uint64]types.Log), make(map[common.Hash]types.Log), make(map[common.Hash][]types.Log)}
 	for first := r.FromBlock; first <= through; {
-		last := first + min(l1LogWindow-1, through-first)
+		last := first + min(LogWindow-1, through-first)
 		query := ethereum.FilterQuery{FromBlock: new(big.Int).SetUint64(first), ToBlock: new(big.Int).SetUint64(last), Addresses: []common.Address{r.Address}, Topics: [][]common.Hash{{event.ID, batchRegistered, daPublished}}}
 		var logs []types.Log
 		err := request(ctx, func(ctx context.Context) error {

@@ -11,6 +11,8 @@ tests:
         values: '-1 0 0 1'
       - series: 'metis_worker_blocked{service="executor",reason="authorization_budget"}'
         values: '1 0 0 0'
+      - series: 'metis_worker_blocked{service="executor",reason="fee_cap"}'
+        values: '0 1 1 0'
       - series: 'metis_worker_budget_remaining_native{service="executor"}'
         values: '1 1 1 1'
     alert_rule_test:
@@ -19,6 +21,10 @@ tests:
         exp_alerts:
           - exp_labels: {service: executor, reason: authorization_budget, severity: warning}
       - eval_time: 30s
+        alertname: WorkerBudgetBlocked
+        exp_alerts:
+          - exp_labels: {service: executor, reason: fee_cap, severity: warning}
+      - eval_time: 90s
         alertname: WorkerBudgetBlocked
         exp_alerts: []
       - eval_time: 5s

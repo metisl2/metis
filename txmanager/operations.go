@@ -444,6 +444,27 @@ func (m *Manager) Frozen() (*Freeze, error) {
 	return &f, nil
 }
 
+// SettlementRange returns the half-open prefix of consumed account nonces
+// for which no application settlement is outstanding.
+func (m *Manager) SettlementRange() (first, end uint64, err error) {
+	end, pending, err := m.Unsettled()
+	if err == nil && !pending {
+		end, err = m.nextNonce()
+	}
+	return m.domain.FirstNonce, end, err
+}
+
+func (m *Manager) PendingSettlement(n uint64) (bool, error) {
+	_, closer, err := m.db.Get(unsettledKey(n))
+	if errors.Is(err, pebble.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, closer.Close()
+}
+
 func (m *Manager) Unsettled() (uint64, bool, error) {
 	it, e := m.db.NewIter(&pebble.IterOptions{LowerBound: []byte(unsettledPrefix), UpperBound: []byte(unsettledEnd)})
 	if e != nil {

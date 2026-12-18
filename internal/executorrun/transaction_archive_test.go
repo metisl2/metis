@@ -306,7 +306,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 	limited := p
 	limited.MaxNetworkFeeWei = new(big.Int).Mul(archived.GasFeeCap(), new(big.Int).SetUint64(archived.Gas()))
 	cfgFileForPolicy := write("config.json", cfg)
-	checkSpendingBlock := func(cfg scheduler.Configuration, reason string) {
+	checkSpendingBlock := func(t *testing.T, cfg scheduler.Configuration, reason string) {
 		t.Helper()
 		file := cfg.StatusFile
 		if file == "" {
@@ -384,7 +384,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 	if err = executionLoop(ctx, io.Discard, io.Discard, cfgFileForPolicy, write("cumulative.json", limitedPermit), time.Second, time.Minute, true); err != nil {
 		t.Fatal(err)
 	}
-	checkSpendingBlock(cfg, "authorization_budget")
+	checkSpendingBlock(t, cfg, "authorization_budget")
 	strict := p
 	strict.AcceptUnboundedDA = false
 	if err = executionLoop(ctx, io.Discard, io.Discard, cfgFileForPolicy, write("strict.json", strict), time.Second, time.Minute, true); err == nil || !strings.Contains(err.Error(), "explicit acceptance") {
@@ -393,7 +393,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 	if err = executionLoop(ctx, io.Discard, io.Discard, cfgFileForPolicy, write("limit.json", limited), time.Second, time.Minute, true); err != nil {
 		t.Fatal(err)
 	}
-	checkSpendingBlock(cfg, "budget")
+	checkSpendingBlock(t, cfg, "budget")
 	scarceGas := p
 	scarceGas.GasLimit = 21000
 	if err = executionLoop(ctx, io.Discard, io.Discard, cfgFileForPolicy, write("gas.json", scarceGas), time.Second, time.Minute, true); err != nil {
@@ -469,7 +469,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 		if err = executionLoop(ctx, io.Discard, io.Discard, write("blocked-index.json", cfg), write("blocked-permit.json", blocked), time.Second, time.Minute, true); err != nil {
 			t.Fatal(err)
 		}
-		checkSpendingBlock(cfg, "authorization_budget")
+		checkSpendingBlock(t, cfg, "authorization_budget")
 		cfg.Indexed.Queue = t.TempDir()
 	}
 	freshPool := func(t *testing.T, denyOpening bool, funds *big.Int) (*txpool.Pool, string) {
@@ -648,7 +648,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 					_, view, err := w.head(ctx)
 					check(err)
 					w.manager.Policy.Backoff, w.manager.Policy.StaleAfter, w.manager.Policy.BumpCooldown = 0, 0, 0
-					now := time.Now()
+					now := time.Now().Add(time.Minute)
 					check(w.scan(ctx, w.manager, view, archived.Nonce(), nil, nil, now))
 					// Carry an outstanding I/O failure through the price refusal
 					// and a subsequent observation-only restart.
@@ -656,13 +656,14 @@ func TestSignedBridgeArchive(t *testing.T) {
 					check(err)
 					check(q.RetryBatch(archived.Nonce(), now.Add(time.Second)))
 					check(q.Close())
+					var empty *txpool.Pool
 					if mode == "replay" {
 						if first.PooledTransaction(archived.Hash()) == nil {
 							t.Fatal("missing initial send")
 						}
 						w.client.Close()
 						check(w.manager.Close())
-						empty, url := freshPool(t, false, nil)
+						empty, url = freshPool(t, false, nil)
 						w.cfg.RPC = url
 						permit.AllowRebroadcast, permit.AllowAutoReplace = true, false
 						permit.FeeCapWei = new(big.Int).Sub(p.FeeCapWei, big.NewInt(1))
@@ -672,22 +673,22 @@ func TestSignedBridgeArchive(t *testing.T) {
 						w.manager.Policy.Backoff = 0
 						_, err = w.manager.Reconcile(ctx, view)
 						check(err)
-						defer func() {
-							if empty.PooledTransaction(archived.Hash()) != nil {
-								t.Error("replayed above the current fee limit")
-							}
-						}()
 					}
 					if err = w.scan(ctx, w.manager, view, archived.Nonce(), nil, nil, now.Add(time.Second)); !errors.Is(err, txmanager.ErrFeeCap) {
 						t.Fatal("missing fee ceiling", err)
 					}
+					monitor, err := telemetry.StartWorker("", sc.JournalRoot+".status.json", "executor")
+					check(err)
+					defer monitor.Close()
+					w.monitor = monitor
+					check(w.cycle(ctx))
+					checkSpendingBlock(t, sc, "fee_cap")
 					outage := errors.New("balance unavailable")
 					if err = w.scan(ctx, w.manager, view, archived.Nonce(), nil, outage, now.Add(2*time.Second)); !errors.Is(err, outage) {
 						t.Fatal("missing balance error", err)
 					}
 					q, err = scheduler.OpenQueue(idx.Queue, sc.Domain)
 					check(err)
-					defer func() { _ = q.Close() }()
 					rows, err := q.Ready(envelope.SourceDomain, now.Add(time.Second), 1)
 					check(err)
 					if len(rows) != 1 || rows[0].Nonce != 1 {
@@ -697,6 +698,20 @@ func TestSignedBridgeArchive(t *testing.T) {
 					check(err)
 					if len(rows) != 2 || rows[1].Nonce != 0 || rows[1].Failures != 1 || rows[1].At != uint64(now.Add(6*time.Second).UnixMilli()) || rows[1].TransactionNonce == nil || *rows[1].TransactionNonce != archived.Nonce() || rows[1].ProposedMessage != commitments.MessageID {
 						t.Fatal("capped message lost its binding", rows)
+					}
+					check(q.Close())
+					if mode == "replay" {
+						if empty.PooledTransaction(archived.Hash()) != nil {
+							t.Fatal("replayed above the current fee limit")
+						}
+						permit.FeeCapWei = p.FeeCapWei
+						w.permit = write("restored.json", permit)
+						check(w.scan(ctx, w.manager, view, archived.Nonce(), nil, nil, now.Add(6*time.Second)))
+						check(w.cycle(ctx))
+						status, err := jsonfile.Read[struct{ LastError string }](sc.JournalRoot + ".status.json")
+						if err != nil || status.LastError != "" || empty.PooledTransaction(archived.Hash()) == nil {
+							t.Fatal("fee block after authorized replay", status, err)
+						}
 					}
 				})
 			}
@@ -1134,8 +1149,8 @@ func TestSignedBridgeArchive(t *testing.T) {
 		// before the next scan. Check its full receipt with the other queues.
 		idx, permit := *cfg.Indexed, p
 		idx.Queue, idx.ScanLimit = t.TempDir(), 1
-		recoveredQueues = append(recoveredQueues, idx.Queue)
 		t.Run("active single outside scan page", func(t *testing.T) {
+			recoveredQueues = append(recoveredQueues, idx.Queue)
 			check := func(err error) {
 				t.Helper()
 				if err != nil {
@@ -1346,7 +1361,8 @@ func TestSignedBridgeArchive(t *testing.T) {
 	// Start Indexed observation with no queue before inclusion. The balance
 	// RPC stays unavailable across both scans and the intervening restart.
 	outage := cfg
-	scanOutage := func(t *testing.T, included bool) {
+	missedQueue := t.TempDir()
+	scanOutage := func(t *testing.T, included, failOrigin bool) {
 		t.Helper()
 		// Exclude the fixture's later manual duplicate from the account
 		// nonce so reconciliation succeeds independently of the balance RPC.
@@ -1361,6 +1377,8 @@ func TestSignedBridgeArchive(t *testing.T) {
 				return
 			}
 			switch {
+			case failOrigin && call.Method == "metis_getAppliedOrigin":
+				stdhttp.Error(out, "origin unavailable", stdhttp.StatusServiceUnavailable)
 			case included && call.Method == "eth_getTransactionCount":
 				out.Header().Set("Content-Type", "application/json")
 				_, _ = fmt.Fprintf(out, `{"jsonrpc":"2.0","id":%s,"result":%q}`, call.ID, hexutil.EncodeUint64(archived.Nonce()+1))
@@ -1380,7 +1398,10 @@ func TestSignedBridgeArchive(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "balance unavailable") {
 			t.Fatal("missing balance error", err)
 		}
-		checkSpendingBlock(outage, "unavailable")
+		if failOrigin && !strings.Contains(err.Error(), "origin unavailable") {
+			t.Fatal("expected origin failure", err)
+		}
+		checkSpendingBlock(t, outage, "unavailable")
 	}
 	if cfg.Indexed != nil {
 		first, url := freshPool(t, false, nil)
@@ -1395,7 +1416,11 @@ func TestSignedBridgeArchive(t *testing.T) {
 		idx := *cfg.Indexed
 		idx.Queue, idx.ScanLimit = t.TempDir(), 1
 		outage.Indexed = &idx
-		scanOutage(t, false)
+		queue := idx.Queue
+		idx.Queue = missedQueue
+		scanOutage(t, false, true)
+		idx.Queue = queue
+		scanOutage(t, false, false)
 	}
 	if err = node.ReplayDirectory(ctx, history, height, nil); err != nil {
 		t.Fatal(err)
@@ -1403,8 +1428,8 @@ func TestSignedBridgeArchive(t *testing.T) {
 	verifyWithdrawn(workerReceipt.DAFee)
 	if cfg.Indexed != nil {
 		outage.Indexed.ScanLimit = cfg.Indexed.ScanLimit
-		scanOutage(t, true)
-		t.Run("balance outage still settles receipts", func(t *testing.T) {
+		scanOutage(t, true, false)
+		checkQueue := func(t *testing.T) {
 			check := func(err error) {
 				t.Helper()
 				if err != nil {
@@ -1419,6 +1444,9 @@ func TestSignedBridgeArchive(t *testing.T) {
 			q, err := scheduler.OpenQueue(outage.Indexed.Queue, cfg.Domain)
 			check(err)
 			defer func() { _ = q.Close() }()
+			if next, err := q.SettlementCursor(); err != nil || next != archived.Nonce()+1 {
+				t.Fatal("incomplete account receipt import", next, err)
+			}
 			executionFee := new(big.Int).Sub(workerReceipt.TotalNetworkFee, workerReceipt.DAFee)
 			for i, raw := range raws {
 				env, id, err := bridge.DecodeAppended(cfg.Source, raw)
@@ -1432,6 +1460,12 @@ func TestSignedBridgeArchive(t *testing.T) {
 					t.Fatal("missing indexed receipt", env.SourceNonce, settled, err)
 				}
 			}
+		}
+		t.Run("balance outage still settles receipts", checkQueue)
+		t.Run("first origin failure before inclusion", func(t *testing.T) {
+			outage.Indexed.Queue, outage.Indexed.ScanLimit = missedQueue, 1
+			scanOutage(t, true, false)
+			checkQueue(t)
 		})
 	}
 	m, err := txmanager.Open(cfg.JournalRoot, cfg.Domain, metisFeeChain{client}, nil, nil)

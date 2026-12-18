@@ -13,7 +13,7 @@ groups:
         expr: metis_worker_budget_remaining_native <= 0
         labels: {severity: warning}
       - alert: WorkerBudgetBlocked
-        expr: metis_worker_blocked{reason=~"budget|authorization_budget|daily_budget|balance"} == 1
+        expr: metis_worker_blocked{reason=~"budget|authorization_budget|daily_budget|balance|fee_cap"} == 1
         labels: {severity: warning}
       - alert: WorkerPending
         expr: metis_worker_pending_age_seconds > metis_worker_stale_after_seconds

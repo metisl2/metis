@@ -19,6 +19,7 @@ import (
 )
 
 const reservedBatchKey = "reserved-batch"
+const settlementCursorKey = "settlement-cursor"
 
 // Queue owns a durable discovery cursor and a due-time index for each source
 // instance. A waiting message therefore cannot hide a later source nonce.
@@ -79,7 +80,11 @@ func earlyKey(domain common.Hash, nonce uint64) []byte {
 }
 
 func (q *Queue) discovered(domain common.Hash) (uint64, error) {
-	v, c, err := q.db.Get(cursorKey(domain))
+	return q.cursor(cursorKey(domain))
+}
+
+func (q *Queue) cursor(key []byte) (uint64, error) {
+	v, c, err := q.db.Get(key)
 	if errors.Is(err, pebble.ErrNotFound) {
 		return 0, nil
 	}
@@ -88,7 +93,7 @@ func (q *Queue) discovered(domain common.Hash) (uint64, error) {
 	}
 	defer func() { _ = c.Close() }()
 	if len(v) != 8 {
-		return 0, errors.New("invalid discovery cursor")
+		return 0, errors.New("invalid queue cursor")
 	}
 	return binary.BigEndian.Uint64(v), nil
 }
@@ -437,6 +442,28 @@ func storeSettlement(b *pebble.Batch, settled *Settlement) error {
 	return b.Set(key, raw, nil)
 }
 
+// SettlementCursor is independent of discovery and the current pending
+// nonce. A new queue can replay every durable account receipt.
+func (q *Queue) SettlementCursor() (uint64, error) {
+	return q.cursor([]byte(settlementCursorKey))
+}
+
+// ImportSettlements publishes a complete prefix of account reports without
+// changing live reservations or the retry state of unconsumed messages.
+func (q *Queue) ImportSettlements(next uint64, settlements []Settlement) error {
+	b := q.db.NewBatch()
+	defer func() { _ = b.Close() }()
+	for i := range settlements {
+		if err := storeSettlement(b, &settlements[i]); err != nil {
+			return err
+		}
+	}
+	if err := b.Set([]byte(settlementCursorKey), binary.BigEndian.AppendUint64(nil, next), nil); err != nil {
+		return err
+	}
+	return b.Commit(pebble.Sync)
+}
+
 func (q *Queue) Settled(hash, message common.Hash) (Settlement, error) {
 	v, c, err := q.db.Get(append(append([]byte("receipt/"), hash[:]...), message[:]...))
 	if err != nil {
@@ -449,8 +476,9 @@ func (q *Queue) Settled(hash, message common.Hash) (Settlement, error) {
 }
 
 type Reservation struct {
-	Domain common.Hash
-	Due    Due
+	FeeCapped bool `json:",omitzero"`
+	Domain    common.Hash
+	Due       Due
 }
 
 func (q *Queue) heldBy(key []byte, nonce uint64) (bool, error) {

@@ -239,8 +239,7 @@ func (a *account) authorize(ctx context.Context, v txmanager.View, i txmanager.I
 
 func (a *account) checkCoverage(ctx context.Context, head *types.Header, p Permission, nonce uint64) error {
 	o := a.task
-	position := frozenPosition{p.Target.Address, o.BatchID, o.Index, o.BlobHashes}
-	receipt, _, err := position.findRegistration(ctx, a.client, head)
+	receipt, err := a.findRegistration(ctx, o, head)
 	if err != nil {
 		return err
 	}
@@ -291,7 +290,7 @@ func (a *account) observe(ctx context.Context, o *publicationObservation) error 
 		o.PreparedAt = prepared.PreparedAt
 		o.BlobHashes = o.BatchHashes[o.Index : o.Index+1]
 	}
-	receipt, _, err := (frozenPosition{o.Target.Address, o.BatchID, o.Index, o.BlobHashes}).findRegistration(ctx, a.client, a.view.Head)
+	receipt, err := a.findRegistration(ctx, o, a.view.Head)
 	if err != nil {
 		return err
 	}

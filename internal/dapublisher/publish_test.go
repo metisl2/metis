@@ -190,8 +190,10 @@ func (c externalBlockChain) NonceAtHash(ctx context.Context, sender common.Addre
 }
 
 type versionReceiptRPC struct {
-	fail common.Hash
-	raw  []byte
+	logLimit uint64
+	logCalls int
+	fail     common.Hash
+	raw      []byte
 	publisherRPC
 	receipts   map[common.Hash]*types.Receipt
 	broadcasts int
@@ -236,7 +238,22 @@ func (p *versionReceiptRPC) GetTransactionByHash(hash common.Hash) (json.RawMess
 	return json.RawMessage("null"), nil
 }
 
-func (p *versionReceiptRPC) GetLogs(map[string]json.RawMessage) []types.Log { return p.logs }
+func (p *versionReceiptRPC) GetLogs(query struct{ FromBlock, ToBlock hexutil.Uint64 }) ([]types.Log, error) {
+	if p.logLimit != 0 {
+		p.logCalls++
+		first, last := uint64(query.FromBlock), uint64(query.ToBlock)
+		if first < 8 {
+			return nil, errors.New("query before registry deployment")
+		}
+		if last-first > p.logLimit {
+			return nil, fmt.Errorf("exceed maximum block range %d", p.logLimit)
+		}
+		if first > 10 || last < 10 {
+			return []types.Log{}, nil
+		}
+	}
+	return p.logs, nil
+}
 func (p *versionReceiptRPC) GetTransactionReceipt(h common.Hash) (json.RawMessage, error) {
 	if h == p.fail {
 		return nil, errors.New("incomplete lookup")
@@ -508,6 +525,32 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	backend.receipts[external.Hash()] = &types.Receipt{Status: types.ReceiptStatusSuccessful, TxHash: external.Hash(), BlockHash: header.Hash(), BlockNumber: header.Number, Logs: []*types.Log{&entry}}
 	o := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: view.SettlementTarget, BlobHashes: hashes}
 	a := account{client: client, view: view}
+	t.Run("journal carrier without log search", func(t *testing.T) {
+		saved := backend.receipts[hash]
+		newer := r.Versions[1].Hash
+		defer func() {
+			backend.receipts[hash], backend.logLimit, backend.fail = saved, 0, newer
+			delete(backend.receipts, newer)
+		}()
+		backend.logLimit = 1
+		local := entry
+		local.Data, err = event.Inputs.NonIndexed().Pack(uint32(0), uint32(1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, winner := range []common.Hash{hash, newer} {
+			if winner == newer {
+				backend.fail = hash
+			}
+			local.TxHash = winner
+			backend.receipts[winner] = &types.Receipt{Status: types.ReceiptStatusSuccessful, TxHash: winner, BlockHash: header.Hash(), BlockNumber: header.Number, Logs: []*types.Log{&local}}
+			observed := o
+			observed.adopt(nonce, r)
+			if err := a.observe(ctx, &observed); err != nil || observed.Included == nil || observed.Included.TxHash != winner || backend.logCalls != 0 {
+				t.Fatal("failed to use signed version", winner, observed.Included, backend.logCalls, err)
+			}
+		}
+	})
 	if err = a.observe(ctx, &o); err != nil || o.Included == nil || o.Included.TxHash != external.Hash() {
 		t.Fatal("missing competing carrier", err)
 	}
@@ -1925,7 +1968,7 @@ func TestCoveredPositionDoesNotReadPreparedBlob(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	backend := &versionReceiptRPC{external: carrier}
+	backend := &versionReceiptRPC{external: carrier, logLimit: 2}
 	head := backend.GetBlockByNumber("latest", false)
 	log := types.Log{Address: to, Topics: []common.Hash{event.ID, batchID}, TxHash: carrier.Hash(), BlockHash: head.Hash(), Data: data}
 	backend.logs = []types.Log{log}
@@ -1949,10 +1992,24 @@ func TestCoveredPositionDoesNotReadPreparedBlob(t *testing.T) {
 	}))
 	defer prepared.Close()
 	observation := publicationObservation{BatchID: batchID, Target: da.SettlementTarget{Address: to}}
-	a := account{client: client, view: settlementView{Head: head}, Prepared: prepared.URL}
+	backend.head = types.CopyHeader(head)
+	backend.head.Number = big.NewInt(17)
+	a := account{client: client, view: settlementView{Head: backend.head, FromBlock: 8}, Prepared: prepared.URL}
 	err = a.observe(t.Context(), &observation)
 	if err != nil || observation.Included == nil || observation.Included.TxHash != carrier.Hash() {
 		t.Fatalf("expected existing carrier without signing: %v, %+v", err, observation.Included)
+	}
+	calls := backend.logCalls
+	if calls < 2 {
+		t.Fatal("carrier behind first log page not searched")
+	}
+	if err = a.observe(t.Context(), &observation); err != nil || backend.logCalls != calls || observation.Included == nil {
+		t.Fatal("rescanned known carrier", err, backend.logCalls)
+	}
+	// A reorg removes the carrier even if the bitmap stays set.
+	backend.receipts[carrier.Hash()].BlockHash = common.Hash{99}
+	if err = a.observe(t.Context(), &observation); err == nil || backend.logCalls == calls {
+		t.Fatal("stale carrier accepted", err)
 	}
 }
 

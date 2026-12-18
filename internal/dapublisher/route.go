@@ -13,7 +13,8 @@ import (
 )
 
 type settlementView struct {
-	Head *types.Header
+	Head      *types.Header
+	FromBlock uint64
 	da.SettlementTarget
 	Network                               common.Hash
 	Execution                             string
@@ -27,7 +28,7 @@ func readSettlementView(ctx context.Context, route string, img *genesis.Image) (
 		return settlementView{}, err
 	}
 	return settlementView{
-		Head: cut.ExecutionHead, SettlementTarget: cut.Target(),
+		Head: cut.ExecutionHead, FromBlock: cut.FromBlock, SettlementTarget: cut.Target(),
 		Network: cut.Network, Execution: cut.Execution, Implementation: cut.Implementation,
 		ProxyCodeHash: cut.ProxyCodeHash, ImplementationCodeHash: cut.ImplementationCodeHash,
 	}, nil

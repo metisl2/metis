@@ -26,6 +26,7 @@ type CanonicalSettlement struct {
 	ChainID     string
 	Execution   string
 	Head        protocol.Head
+	FromBlock   uint64
 }
 
 func (c CanonicalSettlement) Target() da.SettlementTarget {
@@ -106,5 +107,5 @@ func readCanonicalSettlement(ctx context.Context, r route, ref l1source.Referenc
 	if head.H == 0 {
 		head = genesisHead
 	}
-	return CanonicalSettlement{header, r.AcceptedRoute, r.GenesisHash, chainID.String(), ref.ExecutionURL, head}, nil
+	return CanonicalSettlement{header, r.AcceptedRoute, r.GenesisHash, chainID.String(), ref.ExecutionURL, head, r.FromBlock}, nil
 }

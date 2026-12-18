@@ -25,10 +25,14 @@ type batchMember struct {
 
 func (round *scanRound) recoverPending(ctx context.Context) error {
 	reserved, err := round.restoreBatch(ctx)
-	if err != nil || round.observing || !reserved[0].Due.ReadyAt(round.now) {
+	if err != nil {
 		return err
 	}
-	if limit := round.permission.MaxMessages; limit != 0 && uint64(len(reserved)) > limit {
+	limit := round.permission.MaxMessages
+	if round.observing || !reserved[0].Due.ReadyAt(round.now) || (limit != 0 && uint64(len(reserved)) > limit) {
+		if reserved[0].FeeCapped {
+			round.budgetBlock = txmanager.ErrFeeCap
+		}
 		return nil
 	}
 	err = round.resumeBatch(ctx, reserved)
@@ -37,8 +41,10 @@ func (round *scanRound) recoverPending(ctx context.Context) error {
 		return round.queue.RetryBatch(round.nonce, round.ioRetryAt(reserved[0].Due.Failures))
 	case errors.Is(err, txmanager.ErrFeeCap):
 		// Keep the cap alert and move the due keys with the reservation.
+		reserved[0].FeeCapped = true
 		return errors.Join(err, round.queue.Reserve(reserved, round.retry, round.nonce))
 	case errors.Is(err, errWaiting):
+		reserved[0].FeeCapped = false
 		return round.queue.Reserve(reserved, round.retry, round.nonce)
 	default:
 		return err

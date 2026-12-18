@@ -136,13 +136,17 @@ func (w *worker) operationReport(out io.Writer, n uint64) error {
 	if e != nil {
 		return e
 	}
+	pending, err := m.PendingSettlement(n)
+	if err != nil {
+		return err
+	}
 	version, digest := r.InterruptedCancellation()
 	return json.NewEncoder(out).Encode(struct {
 		Record            txmanager.PublicRecord
 		PendingSettlement bool
 		SigningVersion    uint64      `json:",omitempty"`
 		SigningDigest     common.Hash `json:",omitzero"`
-	}{r.Public(), r.Included != nil, version, digest})
+	}{r.Public(), pending, version, digest})
 }
 
 func (w *worker) runOperation(ctx context.Context, out io.Writer, op txmanager.Operation, p scheduler.Permission) error {
