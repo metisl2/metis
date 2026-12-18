@@ -1712,6 +1712,76 @@ func TestSignedBridgeArchive(t *testing.T) {
 			checkReceipts(t, outage.Indexed.Queue)
 		}
 		t.Run("balance outage still settles receipts", checkQueue)
+		t.Run("reuse nonce after removing additional source", func(t *testing.T) {
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			observer := w
+			observer.cfg = outage
+			idx := *outage.Indexed
+			idx.Queue = t.TempDir()
+			observer.cfg.Indexed = &idx
+			observer.cfg.Source.OutboxInstanceId[0] ^= 1
+			active, err := observer.cfg.Source.Hash()
+			check(err)
+			disabled := envelope.SourceDomain
+			now := time.Now()
+			later := now.Add(time.Hour)
+			next := archived.Nonce() + 1
+			q, err := scheduler.OpenQueue(idx.Queue, outage.Domain)
+			check(err)
+			check(q.Discover(disabled, envelope.SourceNonce+1, envelope.SourceNonce+1, now))
+			rows, err := q.Ready(disabled, now, envelope.SourceNonce+1)
+			check(err)
+			old := rows[envelope.SourceNonce]
+			old.ProposedMessage = commitments.MessageID
+			old.ProposedMessage[0] ^= 1
+			check(q.Reserve([]scheduler.Reservation{{Domain: disabled, Due: old}}, now, next))
+			check(q.RetryBatch(next, later))
+			check(q.Close())
+
+			// Restart without the old source. The observation-only coordinator
+			// stops just after the new reservation, before signing.
+			idx.AdditionalSources = nil
+			journal, err := txmanager.ReadOnly(outage.JournalRoot, outage.Domain)
+			check(err)
+			defer func() { _ = journal.Close() }()
+			q, err = scheduler.OpenQueue(idx.Queue, outage.Domain)
+			check(err)
+			defer func() { _ = q.Close() }()
+			check(q.Discover(active, 1, 1, now))
+			rows, err = q.Ready(active, now, 1)
+			check(err)
+			round := scanRound{worker: &observer, manager: journal, queue: q, nonce: next, now: now}
+			marks := []scheduler.Reservation{{Domain: active, Due: rows[0]}}
+			intent := txmanager.Intent{Purpose: purpose, Messages: []common.Hash{{1}}}
+			tx := types.NewTx(&types.DynamicFeeTx{Nonce: next})
+			if _, err := round.submitReserved(ctx, marks, intent, tx); !errors.Is(err, errQueueProposal) {
+				t.Fatal("ignored changed proposal from disabled source", err)
+			}
+			held, err := q.ReservedBatch(next)
+			if err != nil || len(held) != 1 || held[0].Due.ProposedMessage != old.ProposedMessage {
+				t.Fatal("released mismatched proposal", held, err)
+			}
+			held[0].Due.ProposedMessage = commitments.MessageID
+			check(q.Reserve(held, later, next))
+			if _, err := round.submitReserved(ctx, marks, intent, tx); err == nil || !strings.Contains(err.Error(), "observation-only") {
+				t.Fatal("failed to reach coordinator", err)
+			}
+			held, err = q.ReservedBatch(next)
+			if err != nil || len(held) != 1 || held[0].Domain != active || held[0].Due.ProposedMessage != intent.Messages[0] {
+				t.Fatal("nonce not transferred", held, err)
+			}
+			rows, err = q.Ready(disabled, later, envelope.SourceNonce+1)
+			check(err)
+			retry := rows[len(rows)-1]
+			if retry.Nonce != old.Nonce || retry.TransactionNonce != nil || retry.ProposedMessage != (common.Hash{}) || retry.At != uint64(later.UnixMilli()) || retry.Failures != 1 {
+				t.Fatal("lost disabled source retry", retry)
+			}
+		})
 		t.Run("rebuild after removing additional source", func(t *testing.T) {
 			check := func(err error) {
 				t.Helper()
@@ -2029,14 +2099,36 @@ func TestSignedBridgeArchive(t *testing.T) {
 					check(q.Update(d, rows[last.SourceNonce], &future, &prior, nil))
 					want = append(want, lastID.MessageID)
 				}
-				for range 5 {
+				schedule := func() error {
 					round := scanRound{worker: &observer, index: x, queue: q, manager: m, view: view, nonce: next, pending: pending, now: future, receipts: make(map[uint64]receiptReport), permission: scheduler.Permission{MaxMessages: 1}}
 					check(round.resolveOrigin(ctx))
 					jobs, e := round.due()
 					check(e)
-					jobs, e = round.reconcileDue(ctx, jobs)
+					return round.schedule(ctx, jobs)
+				}
+				if single {
+					// A future row for the pending nonce is outside this scan page.
+					held, e := q.ReservedBatch(next)
 					check(e)
-					check(round.schedule(ctx, jobs))
+					held[0].Due.ProposedMessage = commitments.MessageID
+					check(q.Reserve(held, later, next))
+					if err := schedule(); !errors.Is(err, errQueueProposal) {
+						t.Fatal("ignored conflicting pending proposal", err)
+					}
+					if cursor, e := q.SettlementCursor(); e != nil || cursor != 0 {
+						t.Error("import cursor advanced despite conflict", cursor, e)
+					}
+					if _, e := q.Settled(archived.Hash(), lastID.MessageID); !errors.Is(e, pebble.ErrNotFound) {
+						t.Error("imported receipt despite conflict", e)
+					}
+					held[0].Due.ProposedMessage = lastID.MessageID
+					check(q.Reserve(held, later, next))
+				}
+				for range 5 {
+					check(schedule())
+				}
+				if cursor, e := q.SettlementCursor(); e != nil || cursor != next {
+					t.Fatal("did not import after validating pending proposal", cursor, e)
 				}
 				check(q.Close())
 				q, e = scheduler.OpenQueue(idx.Queue, cfg.Domain)

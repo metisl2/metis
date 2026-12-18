@@ -70,7 +70,7 @@ func (m *Manager) ResolveExternal(ctx context.Context, v View, n uint64, verify 
 	}
 	observed, err := m.chainNonce(ctx, v)
 	if err != nil {
-		return nil, err
+		return nil, m.freezeConflict(ctx, v, err)
 	}
 	if v.Block.Number.Uint64() < f.Height {
 		return nil, ErrNewView

@@ -136,15 +136,6 @@ func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.
 	if err != nil {
 		return errors.Join(permitErr, err)
 	}
-	jobs, dueErr := round.reconcileDue(ctx, jobs)
-	// Frozen reservations stay in place while the independent account
-	// cursor advances. Identity conflicts must stop both paths.
-	if dueErr != nil && (!round.observing || !errors.Is(dueErr, txmanager.ErrUnknownNonce)) {
-		return errors.Join(permitErr, dueErr)
-	}
-	if err := round.importSettlements(ctx); err != nil || dueErr != nil {
-		return errors.Join(permitErr, dueErr, err)
-	}
 	if err := round.schedule(ctx, jobs); err != nil || len(round.pending.Intent.Messages) != 0 || round.submitted {
 		return errors.Join(permitErr, err)
 	}
@@ -153,10 +144,26 @@ func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.
 }
 
 func (round *scanRound) schedule(ctx context.Context, jobs []candidate) error {
-	// A trusted pending request can land before the next discovery page.
-	// Recover all of its positions before deciding whether to send.
+	jobs, dueErr := round.reconcileDue(ctx, jobs)
+	// Frozen reservations stay in place while independent receipts import.
+	if dueErr != nil && (!round.observing || !errors.Is(dueErr, txmanager.ErrUnknownNonce)) {
+		return dueErr
+	}
+	// The pending batch can extend beyond this discovery page. Check its
+	// entire identity before advancing the independent settlement cursor.
+	var reserved []scheduler.Reservation
 	if len(round.pending.Intent.Messages) != 0 {
-		return round.recoverPending(ctx)
+		var err error
+		reserved, err = round.restoreBatch(ctx)
+		if err != nil {
+			return errors.Join(dueErr, err)
+		}
+	}
+	if err := round.importSettlements(ctx); err != nil || dueErr != nil {
+		return errors.Join(dueErr, err)
+	}
+	if len(reserved) != 0 {
+		return round.recoverPending(ctx, reserved)
 	}
 	if round.observing {
 		return nil
@@ -395,7 +402,7 @@ func (round *scanRound) importSettlements(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		envelopes, err := round.settlementEnvelopes(original, r.Intent.Messages)
+		envelopes, err := round.recordedEnvelopes(original, r.Intent.Messages)
 		if err != nil {
 			return err
 		}

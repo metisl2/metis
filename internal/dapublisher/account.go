@@ -480,7 +480,7 @@ func (a *account) process(ctx context.Context, t Task, next uint64, reconcileErr
 	}
 	if !a.manual && o.Nonce != nil && r.Included == nil {
 		last := r.Versions[len(r.Versions)-1]
-		manualRecovery := r.ManualRecoveryRequired()
+		manualRecovery := r.ManualRecoveryRequired(time.Now(), m.Policy)
 		if manualRecovery || o.Included != nil {
 			o.operatorRecoveryRequired = (manualRecovery || !r.HasBroadcastAttempt()) && last.CheckSignLimit(m.Policy) == nil
 			return nil

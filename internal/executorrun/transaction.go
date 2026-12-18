@@ -796,7 +796,7 @@ func (w *worker) allocateEarned(result *receiptReport, executed map[common.Hash]
 		return err
 	}
 	messages := result.Record.Intent.Messages
-	envelopes, err := w.settlementEnvelopes(included, messages)
+	envelopes, err := w.recordedEnvelopes(included, messages)
 	if err != nil {
 		return err
 	}
@@ -815,9 +815,9 @@ func (w *worker) allocateEarned(result *receiptReport, executed map[common.Hash]
 	return nil
 }
 
-// Historical settlement follows the ordered journal intent even after an
+// Queue recovery and settlement follow the ordered journal intent even after an
 // operator removes a source from the active scheduling configuration.
-func (w *worker) settlementEnvelopes(tx *types.Transaction, expected []common.Hash) ([]bridge.Envelope, error) {
+func (w *worker) recordedEnvelopes(tx *types.Transaction, expected []common.Hash) ([]bridge.Envelope, error) {
 	parts, err := w.executionSegments(tx)
 	if err != nil {
 		return nil, err

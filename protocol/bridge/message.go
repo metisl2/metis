@@ -136,9 +136,9 @@ func DecodeAppended(d SourceDomain, raw []byte) (Envelope, Commitments, error) {
 	return e, ids, err
 }
 
-// DecodeRecordedDelivery checks a historical Ethereum-to-Metis envelope
-// against its signed root's domain and the journaled MessageID. It supplies
-// settlement data only. New deliveries still require an authorized source.
+// DecodeRecordedDelivery checks an Ethereum-to-Metis envelope against a
+// recorded domain and MessageID for queue recovery or settlement. Sending
+// still requires an authorized source.
 func DecodeRecordedDelivery(domain, messageID common.Hash, raw []byte) (Envelope, error) {
 	e, err := decodeDomainEnvelope(domain, raw)
 	if err != nil {
@@ -149,7 +149,7 @@ func DecodeRecordedDelivery(domain, messageID common.Hash, raw []byte) (Envelope
 		return Envelope{}, err
 	}
 	if ids.MessageID != messageID {
-		return Envelope{}, errors.New("delivery differs from journaled message ID")
+		return Envelope{}, errors.New("delivery differs from recorded message ID")
 	}
 	return e, nil
 }

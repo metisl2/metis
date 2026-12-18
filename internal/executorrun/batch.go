@@ -48,10 +48,14 @@ func acceptedAfter(r txmanager.Record, skip int) bool {
 	return false
 }
 
-func (round *scanRound) recoverPending(ctx context.Context) error {
-	reserved, err := round.restoreBatch(ctx)
-	if err != nil {
-		return err
+func (round *scanRound) recoverPending(ctx context.Context, reserved []scheduler.Reservation) error {
+	// Restoring a journal binding and importing receipts do not grant
+	// permission to send from a disabled or unavailable source.
+	for _, row := range reserved {
+		stream, ok := round.streams[row.Domain]
+		if !ok || row.Due.Nonce >= stream.root.RootGlobalCount {
+			return errors.New("frozen batch source unavailable")
+		}
 	}
 	if reserved[0].BlockedReason != "" && acceptedAfter(round.pending, reserved[0].BlockedAfter) {
 		if err := round.queue.ClearSpendingBlock(round.nonce); err != nil {
@@ -64,7 +68,7 @@ func (round *scanRound) recoverPending(ctx context.Context) error {
 	if round.observing || !reserved[0].Due.ReadyAt(round.now) || (limit != 0 && uint64(len(reserved)) > limit) {
 		return nil
 	}
-	err = round.resumeBatch(ctx, reserved)
+	err := round.resumeBatch(ctx, reserved)
 	switch {
 	case retryableIO(err) && !errors.Is(ctx.Err(), context.Canceled):
 		return round.queue.RetryBatch(round.nonce, round.ioRetryAt(reserved[0].Due.Failures))
@@ -95,30 +99,14 @@ func (round *scanRound) restoreBatch(ctx context.Context) ([]scheduler.Reservati
 	if err != nil {
 		return nil, err
 	}
-	parts, err := round.executionSegments(tx)
+	frozen := round.pending.Intent.Messages
+	envelopes, err := round.recordedEnvelopes(tx, frozen)
 	if err != nil {
 		return nil, err
 	}
-	frozen := round.pending.Intent.Messages
-	messages := make([]scheduler.Message, 0, len(frozen))
-	for _, part := range parts {
-		stream, ok := round.streams[part.domain]
-		if !ok {
-			return nil, errors.New("frozen batch source unavailable")
-		}
-		for _, raw := range part.envelopes {
-			env, ids, err := bridge.DecodeAppended(stream.source, raw)
-			if err != nil {
-				return nil, err
-			}
-			if len(messages) >= len(frozen) || ids.MessageID != frozen[len(messages)] || env.SourceNonce >= stream.root.RootGlobalCount {
-				return nil, errors.New("journal batch differs from frozen intent or source")
-			}
-			messages = append(messages, scheduler.Message{Envelope: env, ID: ids.MessageID})
-		}
-	}
-	if len(messages) != len(frozen) {
-		return nil, errors.New("incomplete journal batch")
+	messages := make([]scheduler.Message, len(envelopes))
+	for i, env := range envelopes {
+		messages[i] = scheduler.Message{Envelope: env, ID: frozen[i]}
 	}
 	return round.restoreMessages(ctx, messages)
 }
@@ -424,36 +412,26 @@ func (w *worker) verifyProposals(q *scheduler.Queue, x *indexer.Index, nonce uin
 			}
 			defer func() { _ = x.Close() }()
 		}
-		if err = w.verifyIndexedProposal(x, old); err != nil {
+		if err = verifyIndexedProposal(x, old); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (w *worker) verifyIndexedProposal(x *indexer.Index, old scheduler.Reservation) error {
-	for _, src := range w.sources() {
-		d, err := src.Hash()
-		if err != nil {
-			return err
-		}
-		if d != old.Domain {
-			continue
-		}
-		raw, err := x.Envelope(d, old.Due.Nonce)
-		if err != nil {
-			return err
-		}
-		env, id, err := bridge.DecodeAppended(src, raw)
-		if err != nil {
-			return err
-		}
-		if env.SourceNonce != old.Due.Nonce || id.MessageID != old.Due.ProposedMessage {
-			return errQueueProposal
-		}
-		return nil
+func verifyIndexedProposal(x *indexer.Index, old scheduler.Reservation) error {
+	raw, err := x.Envelope(old.Domain, old.Due.Nonce)
+	if err != nil {
+		return err
 	}
-	return errors.New("reserved source domain unavailable")
+	env, err := bridge.DecodeRecordedDelivery(old.Domain, old.Due.ProposedMessage, raw)
+	if err != nil {
+		return errors.Join(errQueueProposal, err)
+	}
+	if env.SourceNonce != old.Due.Nonce {
+		return errQueueProposal
+	}
+	return nil
 }
 
 // Bind the selected queue rows to the nonce before an uncertain signing or broadcast response.

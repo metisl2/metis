@@ -890,6 +890,74 @@ func (delayedReceipt) TransactionReceipt(context.Context, common.Hash) (*types.R
 	return nil, ethereum.NotFound
 }
 
+func TestResolveExternalFinalityConflict(t *testing.T) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	key, err := crypto.GenerateKey()
+	check(err)
+	signer, err := signing.NewLocalKey(key)
+	check(err)
+	sender := signer.Address()
+	node := simulated.NewBackend(types.GenesisAlloc{sender: {Balance: big.NewInt(params.Ether)}})
+	defer func() { _ = node.Close() }()
+	client := node.Client()
+	genesis, err := client.HeaderByNumber(ctx, nil)
+	check(err)
+	id, err := client.ChainID(ctx)
+	check(err)
+	d := Domain{Genesis: genesis.Hash(), ChainID: id, Sender: sender, AllowReorg: true}
+	dir := t.TempDir()
+	chain := &lostResponse{Chain: client.(Chain), finalOverride: genesis}
+	check(Initialize(ctx, dir, d, chain, View{genesis}))
+	m, err := Open(dir, d, chain, signing.Transaction{Key: signer}, func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) {
+		return testApproval(), nil
+	})
+	check(err)
+	defer func() { _ = m.Close() }()
+	tx := types.NewTx(&types.DynamicFeeTx{ChainID: id, Gas: params.TxGas, GasTipCap: big.NewInt(params.GWei), GasFeeCap: big.NewInt(3 * params.GWei), To: &sender})
+	intent := Intent{Purpose: "execute", Profile: common.Hash{1}, Authorization: common.Hash{2}, Messages: []common.Hash{{3}}}
+	local, err := m.Submit(ctx, View{genesis}, intent, tx, false)
+	check(err)
+	node.Commit()
+	head, err := client.HeaderByNumber(ctx, nil)
+	check(err)
+	op := Operation{Action: ActionReconcile, Apply: true, ID: "resolve"}
+	_, err = m.Claim(op, common.Hash{})
+	check(err)
+	chain.Chain = delayedReceipt{client.(Chain)}
+	if _, err = m.ReconcileOperator(ctx, View{head}, op); !errors.Is(err, ErrUnknownNonce) {
+		t.Fatal("missing unknown nonce", err)
+	}
+	chain.finalOverride = types.CopyHeader(genesis)
+	chain.finalOverride.Extra = []byte("conflicting finalized tag")
+	if _, err = m.ResolveExternal(ctx, View{head}, 0, func(Record, common.Hash) error {
+		t.Fatal("verified occupant on conflicting history")
+		return nil
+	}); !errors.Is(err, ErrReorg) {
+		t.Fatal("missed finality conflict", err)
+	}
+	check(m.Close())
+	// The RPC recovers and supplies a valid local receipt after restart.
+	chain.Chain, chain.finalOverride = client.(Chain), genesis
+	m, err = Open(dir, d, chain, nil, nil)
+	check(err)
+	n, err := m.Reconcile(ctx, View{head})
+	check(err)
+	r, err := m.Record(0)
+	check(err)
+	if n != 1 || r.Included == nil || r.Included.Hash != local {
+		t.Fatal("lost local inclusion", n)
+	}
+	if f, err := m.Frozen(); err != nil || f == nil || f.Reason != "history_conflict" || f.Head != head.Hash() {
+		t.Fatal("late receipt cleared finality conflict", f, err)
+	}
+}
+
 func TestUnknownNonceAcrossSuccessiveForks(t *testing.T) {
 	t.Run("immediate receipt", func(t *testing.T) { testSuccessiveForks(t, false) })
 	t.Run("delayed receipt after restart", func(t *testing.T) { testSuccessiveForks(t, true) })

@@ -221,9 +221,9 @@ func (r Record) HasBroadcastAttempt() bool {
 	return slices.ContainsFunc(r.Versions, func(v Version) bool { return v.Attempts > 0 })
 }
 
-// ManualRecoveryRequired reports an interrupted manual version or a
-// definitive rejection with no version currently observed in the pool.
-func (r Record) ManualRecoveryRequired() bool {
+// ManualRecoveryRequired reports interrupted manual work, a definitive
+// rejection or a stale accepted version that has disappeared from the pool.
+func (r Record) ManualRecoveryRequired(now time.Time, p Policy) bool {
 	if r.Included != nil || len(r.Versions) == 0 {
 		return false
 	}
@@ -234,11 +234,14 @@ func (r Record) ManualRecoveryRequired() bool {
 	if len(last.History) == 0 {
 		return true
 	}
+	if slices.ContainsFunc(r.Versions, Version.pending) {
+		return false
+	}
 	switch last.History[len(last.History)-1].Result {
 	case Rejected, Underpriced, LowNonce, HighNonce, Insufficient:
-		return !slices.ContainsFunc(r.Versions, Version.pending)
+		return true
 	default:
-		return false
+		return last.stale(now, p) && last.unseenAfterBackoff(now, p)
 	}
 }
 
@@ -284,8 +287,8 @@ func (r Record) Decide(now time.Time, p Policy, allowReplay, allowReplace, overB
 	if len(r.Versions) == 1 {
 		since = v.History[0].At
 	}
-	stale := !v.AcceptedAt.IsZero() && now.Sub(v.AcceptedAt) >= p.StaleAfter
-	unseen := !v.UnseenSince.IsZero() && now.Sub(v.UnseenSince) >= p.Backoff
+	stale := v.stale(now, p)
+	unseen := v.unseenAfterBackoff(now, p)
 	// An evicted transaction can fail preflight indefinitely (e.g. an
 	// expired proof). Such failures never consume a broadcast attempt.
 	if (stale || overBase || last.Result == Underpriced) && canReplace && now.Sub(since) >= p.BumpCooldown {
@@ -313,6 +316,14 @@ func (r Record) Decide(now time.Time, p Policy, allowReplay, allowReplace, overB
 func (r Record) ReplayAfterFeeCap(now time.Time, p Policy, allowReplay bool, old *types.Transaction, base, blob *big.Int) bool {
 	overBase := base.Cmp(old.GasFeeCap()) > 0 || blob != nil && blob.Cmp(old.BlobGasFeeCap()) > 0
 	return r.Decide(now, p, allowReplay, false, overBase) == Replay
+}
+
+func (v Version) stale(now time.Time, p Policy) bool {
+	return !v.AcceptedAt.IsZero() && now.Sub(v.AcceptedAt) >= p.StaleAfter
+}
+
+func (v Version) unseenAfterBackoff(now time.Time, p Policy) bool {
+	return !v.UnseenSince.IsZero() && now.Sub(v.UnseenSince) >= p.Backoff
 }
 
 func (v Version) pending() bool {
