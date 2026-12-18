@@ -124,6 +124,29 @@ func TestRecoveryClock(t *testing.T) {
 	check(200, true, true, Wait)
 }
 
+func TestUnknownManualBroadcastClock(t *testing.T) {
+	p := Defaults(true)
+	now := time.Unix(1000, 0)
+	first := now.Add(-p.StaleAfter)
+	r := Record{Versions: []Version{{
+		OperationID: "manual", Created: first, Attempts: 2, UnseenSince: first,
+		History: []Attempt{{At: first, Result: Unknown}, {At: now, Result: Unknown}},
+	}}}
+	if r.ManualRecoveryRequired(now.Add(p.StaleAfter-time.Second), p) {
+		t.Fatal("alert used the first attempt instead of the latest one")
+	}
+	due := now.Add(p.StaleAfter)
+	if !r.ManualRecoveryRequired(due, p) || r.Decide(due, p, true, true, true) != Wait {
+		t.Fatal("missing manual recovery or allowed automatic spending")
+	}
+	// A pool sighting after a lost response starts the acceptance clock.
+	v := &r.Versions[0]
+	v.AcceptedAt, v.LastSeen, v.UnseenSince = due, due, due.Add(time.Second)
+	if r.ManualRecoveryRequired(due.Add(p.Backoff+time.Second), p) || !r.ManualRecoveryRequired(due.Add(p.StaleAfter), p) {
+		t.Fatal("alert did not follow observed acceptance")
+	}
+}
+
 func TestReplayAfterFeeCap(t *testing.T) {
 	now := time.Unix(1000, 0)
 	p := Defaults(true)

@@ -118,7 +118,9 @@ func (round *scanRound) restoreMessages(ctx context.Context, messages []schedule
 	for i, msg := range messages {
 		rows[i] = scheduler.Reservation{Domain: msg.SourceDomain, Due: scheduler.Due{Nonce: msg.SourceNonce}}
 	}
-	if err := round.verifyProposals(round.queue, round.index, round.nonce, rows, messageIDs(messages)); err != nil {
+	// Until nonce ownership is reconciled, check every proposal but leave
+	// all bindings and retry deadlines untouched.
+	if err := round.verifyProposals(round.queue, round.index, round.nonce, rows, messageIDs(messages)); err != nil || round.nonceBlocked {
 		return nil, err
 	}
 	resolve := func(i int, old scheduler.Due) (*scheduler.Settlement, error) {

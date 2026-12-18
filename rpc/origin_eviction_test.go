@@ -215,21 +215,31 @@ func archivedOriginEviction(t *testing.T, mode string, indexed bool) {
 		permit.GasLimit = 12000000
 		permit.FeeCapWei = big.NewInt(2000000000 * bump)
 		permit.TipCapWei = big.NewInt(1000000 * bump)
-		save("permission.json", permit)
 		if bump > 1 {
 			args := []string{"tx", "replace", "--permission", filepath.Join(run, "permission.json"), "--nonce", strconv.FormatUint(wantNonce, 10), "--expected-hash", previous.Hex()}
-			var preview struct {
-				Record         txmanager.PublicRecord
-				FeeWei, TipWei string
-				Reservation    *txmanager.Reservation
-			}
-			check(json.Unmarshal(cli(args...), &preview))
-			if len(preview.Record.Versions) != 1 || preview.Record.Versions[0].Hash != previous || preview.Reservation == nil || pool.PooledTransaction(previous) == nil {
-				t.Fatal("preview changed pending version or omitted reservation")
-			}
-			if indexed {
-				if _, err := os.Stat(cfg.Indexed.Queue); !os.IsNotExist(err) {
-					t.Fatal("preview touched the scheduling queue", err)
+			// Preview a larger gas allowance for the rebuilt proof, then
+			// preview and apply the limit in the signed continuation.
+			for _, gas := range []uint64{permit.GasLimit + 1_000_000, permit.GasLimit} {
+				candidate := permit
+				candidate.GasLimit = gas
+				save("permission.json", candidate)
+				var preview struct {
+					Record         txmanager.PublicRecord
+					FeeWei, TipWei string
+					Reservation    *txmanager.Reservation
+				}
+				check(json.Unmarshal(cli(args...), &preview))
+				if len(preview.Record.Versions) != 1 || preview.Record.Versions[0].Hash != previous || preview.Reservation == nil || pool.PooledTransaction(previous) == nil {
+					t.Fatal("preview changed pending version or omitted reservation")
+				}
+				fee, ok := new(big.Int).SetString(preview.FeeWei, 10)
+				if !ok || preview.Reservation.MaxExecutionFeeWei.Cmp(new(big.Int).Mul(fee, new(big.Int).SetUint64(gas))) != 0 {
+					t.Fatal("wrong gas reservation after origin eviction", gas)
+				}
+				if indexed {
+					if _, err := os.Stat(cfg.Indexed.Queue); !os.IsNotExist(err) {
+						t.Fatal("preview touched the scheduling queue")
+					}
 				}
 			}
 			apply := append(args, "--apply", "--operation-id", "proof-replacement")
@@ -238,6 +248,7 @@ func archivedOriginEviction(t *testing.T, mode string, indexed bool) {
 				t.Fatal("repeated operation lost result")
 			}
 		} else {
+			save("permission.json", permit)
 			cli("run", "--once", "--permission", filepath.Join(run, "permission.json"))
 		}
 		_, pending, _, e := pool.PendingAccount(cfg.Domain.Sender)

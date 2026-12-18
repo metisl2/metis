@@ -59,6 +59,7 @@ type scanRound struct {
 	streams      map[common.Hash]candidate
 	receipts     map[uint64]receiptReport
 	observing    bool
+	nonceBlocked bool
 	batchRetried bool
 	submitted    bool
 	now, retry   time.Time
@@ -115,23 +116,23 @@ func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.
 	if !round.snapshot.Deployed {
 		return nil
 	}
+	round.pending, err = m.Record(nonce)
+	if err != nil && !errors.Is(err, pebble.ErrNotFound) {
+		return err
+	}
 	var permitErr error
-	if reconcileErr == nil {
-		record, err := m.Record(nonce)
-		if err != nil && !errors.Is(err, pebble.ErrNotFound) {
-			return err
-		}
-		round.pending = record
+	round.nonceBlocked = reconcileErr != nil
+	if !round.nonceBlocked {
 		if balanceErr == nil {
 			round.permission, permitErr = w.indexedPermission()
 		}
 		if balanceErr != nil || permitErr != nil || w.permit == "" {
 			w.recovery = txmanager.Wait
-		} else if err := w.planRecovery(view, record, round.permission); err != nil {
+		} else if err := w.planRecovery(view, round.pending, round.permission); err != nil {
 			return err
 		}
 	}
-	round.observing = reconcileErr != nil || w.recovery == txmanager.Wait
+	round.observing = round.nonceBlocked || w.recovery == txmanager.Wait
 	jobs, err := round.due()
 	if err != nil {
 		return errors.Join(permitErr, err)

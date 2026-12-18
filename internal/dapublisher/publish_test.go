@@ -1674,7 +1674,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		}
 	})
 
-	checkManualReplacement := func(t *testing.T, reject bool) {
+	checkManualReplacement := func(t *testing.T, result txmanager.Result) {
 		a, permit := newAccount(t)
 		permit.AllowAutoReplace = true
 		approve(t, a, permit)
@@ -1691,14 +1691,15 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if err := old.UnmarshalBinary(backend.raw); err != nil {
 			t.Fatal(err)
 		}
-		if reject {
+		backend.accept = result == txmanager.Accepted
+		if result == txmanager.Underpriced {
 			backend.sendErr = txpool.ErrReplaceUnderpriced
 		}
 		op := txmanager.Operation{Action: txmanager.Replace, Nonce: nonce, ExpectedHash: original, Apply: true, ID: "manual"}
 		err = a.manager.Apply(op, permit.Authorization, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, op) })
-		if reject {
-			if err == nil || !strings.Contains(err.Error(), "underpriced") {
-				t.Fatal("expected replacement rejection", err)
+		if result != txmanager.Accepted {
+			if err == nil || !strings.Contains(err.Error(), string(result)) {
+				t.Fatal("unexpected broadcast result", err)
 			}
 		} else if err != nil {
 			t.Fatal(err)
@@ -1710,7 +1711,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !reject {
+		if result == txmanager.Accepted {
 			var replacement types.Transaction
 			if err := replacement.UnmarshalBinary(backend.raw); err != nil {
 				t.Fatal(err)
@@ -1718,6 +1719,8 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			backend.pending = &replacement
 			checkRoundStatus(t, a, "")
 			backend.pending = nil
+		}
+		if result != txmanager.Underpriced {
 			checkRoundStatus(t, a, "")
 			a.manager.Policy.Backoff = 0
 			checkRoundStatus(t, a, "")
@@ -1732,8 +1735,9 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		backend.pending = nil
 		checkRoundStatus(t, a, "operator_recovery_required")
 	}
-	t.Run("rejected manual replacement", func(t *testing.T) { checkManualReplacement(t, true) })
-	t.Run("evicted manual replacement", func(t *testing.T) { checkManualReplacement(t, false) })
+	t.Run("rejected manual replacement", func(t *testing.T) { checkManualReplacement(t, txmanager.Underpriced) })
+	t.Run("evicted manual replacement", func(t *testing.T) { checkManualReplacement(t, txmanager.Accepted) })
+	t.Run("unknown manual replacement", func(t *testing.T) { checkManualReplacement(t, txmanager.Unknown) })
 	t.Run("manual replacement blocked before broadcast", func(t *testing.T) {
 		a, permit := newAccount(t)
 		permit.AllowAutoReplace = true

@@ -518,6 +518,8 @@ func (m *Manager) canonical(ctx context.Context, view View) error {
 
 // Reconcile returns the lowest unresolved nonce. Every consumed nonce must
 // have a matching persisted version and a receipt in the pinned history.
+// ErrUnknownNonce and ErrUnattributedPending return the journal cursor for
+// observation only. Neither error permits submitting at that nonce.
 func (m *Manager) Reconcile(ctx context.Context, view View) (uint64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -532,7 +534,7 @@ func (m *Manager) reconcile(ctx context.Context, view View) (nonce uint64, resul
 	}
 	next, err := m.rewind(ctx, view, observed)
 	if err != nil {
-		return 0, err
+		return next, err
 	}
 	f, err := m.Frozen()
 	if err != nil {
@@ -549,7 +551,7 @@ func (m *Manager) reconcile(ctx context.Context, view View) (nonce uint64, resul
 
 		r, err := m.Record(next)
 		if errors.Is(err, pebble.ErrNotFound) {
-			return 0, ErrUnknownNonce
+			return next, ErrUnknownNonce
 		}
 		if err != nil {
 			return 0, err
@@ -559,7 +561,7 @@ func (m *Manager) reconcile(ctx context.Context, view View) (nonce uint64, resul
 			return 0, err
 		}
 		if r.Included == nil {
-			return 0, fmt.Errorf("%w: %d", ErrUnknownNonce, next)
+			return next, fmt.Errorf("%w: %d", ErrUnknownNonce, next)
 		}
 		if err = m.canonical(ctx, view); err != nil {
 			return 0, err
@@ -786,7 +788,7 @@ func (m *Manager) rewind(ctx context.Context, view View, observed uint64) (uint6
 		}
 		if present {
 			if observed < next {
-				return 0, ErrUnknownNonce
+				return next, ErrUnknownNonce
 			}
 			break
 		}

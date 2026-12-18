@@ -222,7 +222,7 @@ func (r Record) HasBroadcastAttempt() bool {
 }
 
 // ManualRecoveryRequired reports interrupted manual work, a definitive
-// rejection or a stale accepted version that has disappeared from the pool.
+// rejection or a stale manual broadcast absent from the pool.
 func (r Record) ManualRecoveryRequired(now time.Time, p Policy) bool {
 	if r.Included != nil || len(r.Versions) == 0 {
 		return false
@@ -237,12 +237,18 @@ func (r Record) ManualRecoveryRequired(now time.Time, p Policy) bool {
 	if slices.ContainsFunc(r.Versions, Version.pending) {
 		return false
 	}
-	switch last.History[len(last.History)-1].Result {
+	attempt := last.History[len(last.History)-1]
+	switch attempt.Result {
 	case Rejected, Underpriced, LowNonce, HighNonce, Insufficient:
 		return true
-	default:
-		return last.stale(now, p) && last.unseenAfterBackoff(now, p)
+	case Unknown:
+		// A lost response may leave no acceptance timestamp. A later
+		// pool sighting establishes acceptance even for this attempt.
+		if last.AcceptedAt.IsZero() {
+			return now.Sub(attempt.At) >= p.StaleAfter && last.unseenAfterBackoff(now, p)
+		}
 	}
+	return last.stale(now, p) && last.unseenAfterBackoff(now, p)
 }
 
 func (r Record) allowsAutomaticRecovery() bool {

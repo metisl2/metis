@@ -2,6 +2,7 @@ package executorrun
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,6 +52,21 @@ var (
 type auctionClock uint64
 
 func (c auctionClock) Now() uint64 { return uint64(c) }
+
+type unattributedChain struct {
+	metisFeeChain
+	canonical, pending uint64
+}
+
+func (c *unattributedChain) NonceAtHash(context.Context, common.Address, common.Hash) (uint64, error) {
+	return c.canonical, nil
+}
+
+func (c *unattributedChain) PendingNonceAt(context.Context, common.Address) (uint64, error) {
+	return c.pending, nil
+}
+
+func (*unattributedChain) SendTransaction(context.Context, *types.Transaction) error { return nil }
 
 // TestSignedBridgeArchive exercises the spending entry point using an actual
 // signed bridge archive. Recreate the first delivery transaction with
@@ -922,12 +938,15 @@ func TestSignedBridgeArchive(t *testing.T) {
 				})
 			}
 		}
-		for _, replace := range []bool{false, true} {
-			name := "single replay without root opening"
-			if replace {
-				name = "capped single replacement without root opening"
-			}
-			t.Run(name, func(t *testing.T) {
+		for _, tc := range []struct {
+			name               string
+			replace, raiseCaps bool
+		}{
+			{"single replay without root opening", false, false},
+			{"capped single replacement without root opening", true, false},
+			{"automatic replacement with more gas", true, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
 				sc := cfg
 				sc.JournalRoot = t.TempDir()
 				idx := *cfg.Indexed
@@ -936,15 +955,22 @@ func TestSignedBridgeArchive(t *testing.T) {
 				initAccount(sc)
 				permit := p
 				permit.AllowRebroadcast = true
-				permit.AllowAutoReplace = replace
-				file := write("replay.json", permit)
+				permit.AllowAutoReplace = tc.replace
 				monitor, e := telemetry.StartWorker("", sc.JournalRoot+".status.json", "executor")
 				if e != nil {
 					t.Fatal(e)
 				}
 				defer monitor.Close()
-				for _, replay := range []bool{false, true} {
-					empty, url := freshPool(t, replay, nil)
+				for _, restart := range []bool{false, true} {
+					if restart {
+						permit.GasLimit += 1_000_000
+						if tc.raiseCaps {
+							permit.FeeCapWei = new(big.Int).Lsh(p.FeeCapWei, 1)
+							permit.TipCapWei = new(big.Int).Lsh(p.TipCapWei, 1)
+						}
+					}
+					file := write("replay.json", permit)
+					empty, url := freshPool(t, restart && !tc.raiseCaps, nil)
 					sc.RPC = url
 					w := worker{cfg: sc, permit: file, monitor: monitor, out: io.Discard, diagnostics: io.Discard}
 					if e := w.open(ctx); e != nil {
@@ -957,8 +983,17 @@ func TestSignedBridgeArchive(t *testing.T) {
 					if err = errors.Join(err, e, w.manager.Close()); err != nil {
 						t.Fatal(err)
 					}
-					if empty.PooledTransaction(archived.Hash()) == nil || len(r.Versions) != 1 || r.Versions[0].SigningAttempts != 1 || replay && r.Versions[0].Attempts != 2 {
-						t.Fatal("missing exact single send, replay", replay, w.recovery)
+					if restart && tc.raiseCaps {
+						if len(r.Versions) != 2 || r.Versions[0].Hash != archived.Hash() {
+							t.Fatal("missing automatic replacement", w.recovery)
+						}
+						v := r.Versions[1]
+						tx := empty.PooledTransaction(v.Hash)
+						if tx == nil || tx.Gas() != permit.GasLimit || v.Reservation.MaxExecutionFeeWei.Cmp(tx.Cost()) != 0 {
+							t.Fatal("wrong automatic replacement gas or reservation")
+						}
+					} else if empty.PooledTransaction(archived.Hash()) == nil || len(r.Versions) != 1 || r.Versions[0].SigningAttempts != 1 || restart && r.Versions[0].Attempts != 2 {
+						t.Fatal("missing exact single send, replay", restart, w.recovery)
 					}
 				}
 			})
@@ -1563,13 +1598,14 @@ func TestSignedBridgeArchive(t *testing.T) {
 		}
 		if restartNode != node || len(raws) == 1 {
 			bump := p
+			bump.GasLimit += 1_000_000
 			bump.FeeCapWei = new(big.Int).Lsh(p.FeeCapWei, 1)
 			bump.TipCapWei = new(big.Int).Lsh(p.TipCapWei, 1)
 			if err := Transaction(ctx, io.Discard, restartFile, write("bump.json", bump), txmanager.Operation{Action: "replace", Apply: true, ID: "bump", Nonce: archived.Nonce(), ExpectedHash: archived.Hash()}); err != nil {
 				t.Fatal(err)
 			}
 			_, pending, _, err := restartedPool.PendingAccount(sender)
-			if err != nil || len(pending) != 1 || pending[0].Nonce() != archived.Nonce() || pending[0].GasFeeCap().Cmp(bump.FeeCapWei) > 0 || pending[0].GasFeeCap().Cmp(archived.GasFeeCap()) <= 0 || pending[0].GasTipCap().Cmp(archived.GasTipCap()) <= 0 {
+			if err != nil || len(pending) != 1 || pending[0].Nonce() != archived.Nonce() || pending[0].Gas() != bump.GasLimit || pending[0].GasFeeCap().Cmp(bump.FeeCapWei) > 0 || pending[0].GasFeeCap().Cmp(archived.GasFeeCap()) <= 0 || pending[0].GasTipCap().Cmp(archived.GasTipCap()) <= 0 {
 				t.Fatal("expected the authorized same-nonce fee replacement", err)
 			}
 			replaced, err := w.decodeCall(w.cfg.Source, scheduler.Prepared{To: cfg.Dispatcher, Data: pending[0].Data()}, envelope.SourceFee.ServiceGasUnits)
@@ -1841,12 +1877,13 @@ func TestSignedBridgeArchive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = m.Reconcile(ctx, view); !errors.Is(err, txmanager.ErrUnknownNonce) {
-		t.Fatalf("manually submitted duplicate must freeze new signing: %v", err)
+	cursor, reconcileErr := m.Reconcile(ctx, view)
+	if !errors.Is(reconcileErr, txmanager.ErrUnknownNonce) || cursor != archived.Nonce()+1 {
+		t.Fatalf("manually submitted duplicate must freeze new signing at the journal cursor: %d, %v", cursor, reconcileErr)
 	}
 	if cfg.Indexed != nil {
 		future := time.Now().Add(10 * time.Second)
-		if err = w.scan(ctx, m, view, 0, txmanager.ErrUnknownNonce, nil, future); !errors.Is(err, txmanager.ErrUnknownNonce) {
+		if err = w.scan(ctx, m, view, cursor, reconcileErr, nil, future); !errors.Is(err, txmanager.ErrUnknownNonce) {
 			t.Fatal("expected frozen account, while still reconciling earned fee", err)
 		}
 		d, err := cfg.Source.Hash()
@@ -2149,12 +2186,96 @@ func TestSignedBridgeArchive(t *testing.T) {
 			t.Run("active batch preserves earlier receipts", func(t *testing.T) { checkActive(t, false) })
 			t.Run("active single preserves earlier receipts", func(t *testing.T) { checkActive(t, true) })
 		}
+		t.Run("nonce conflict during queue backoff", func(t *testing.T) {
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			observer := w
+			idx := *cfg.Indexed
+			idx.ScanLimit = 1
+			observer.cfg.Indexed = &idx
+			// Keep the archived settlement and stage another signed request at
+			// the next nonce. Simulate approval and pool loss after broadcasting.
+			next := archived.Nonce() + 1
+			chain := &unattributedChain{metisFeeChain{client}, next, next}
+			var quote *txmanager.DAQuote
+			authorize := func(context.Context, txmanager.View, txmanager.Intent, *types.Transaction) (*txmanager.SpendingApproval, error) {
+				return &txmanager.SpendingApproval{
+					Expires: p.Expires, Balance: p.CumulativeBudgetWei, Daily: cfg.DailyBudgetWei,
+					Cumulative: p.CumulativeBudgetWei, MinimumBalance: cfg.MinBalanceWei, DA: quote,
+				}, nil
+			}
+			m, err := txmanager.Open(outage.JournalRoot, cfg.Domain, chain, observer.workingKey(), authorize)
+			check(err)
+			defer func() { _ = m.Close() }()
+			r, err := m.Record(archived.Nonce())
+			check(err)
+			quote = r.Versions[0].Reservation.DA
+			// Use a distinct gas limit so the fixture's included duplicate cannot match.
+			tx := types.NewTx(&types.DynamicFeeTx{ChainID: cfg.Domain.ChainID, Nonce: next, To: archived.To(), Data: archived.Data(), Gas: archived.Gas() + 1, GasTipCap: archived.GasTipCap(), GasFeeCap: archived.GasFeeCap()})
+			_, err = m.Submit(ctx, view, r.Intent, tx, false)
+			check(err)
+			chain.pending++
+			now := time.Now()
+			later := now.Add(time.Hour)
+			for _, blocked := range []error{txmanager.ErrUnattributedPending, txmanager.ErrUnknownNonce} {
+				if errors.Is(blocked, txmanager.ErrUnknownNonce) {
+					chain.canonical++
+				}
+				idx.Queue = t.TempDir()
+				q, err := scheduler.OpenQueue(idx.Queue, cfg.Domain)
+				check(err)
+				d, count := envelope.SourceDomain, envelope.SourceNonce+1
+				check(q.Discover(d, count, count, now))
+				rows, err := q.Ready(d, now, count)
+				check(err)
+				held := []scheduler.Reservation{{Domain: d, Due: rows[envelope.SourceNonce]}}
+				for _, conflict := range []bool{true, false} {
+					proposal := commitments.MessageID
+					if conflict {
+						proposal[0] ^= 1
+					}
+					held[0].Due.ProposedMessage = proposal
+					check(q.Reserve(held, later, next))
+					check(q.Close())
+					n, err := m.Reconcile(ctx, view)
+					if !errors.Is(err, blocked) || n != next {
+						t.Fatal("wrong reconciliation result", n, err)
+					}
+					err = observer.scan(ctx, m, view, n, err, nil, now)
+					if !errors.Is(err, blocked) || errors.Is(err, errQueueProposal) != conflict {
+						t.Errorf("conflict=%t, scan returned %v", conflict, err)
+					}
+					q, err = scheduler.OpenQueue(idx.Queue, cfg.Domain)
+					check(err)
+					cursor, err := q.SettlementCursor()
+					check(err)
+					_, err = q.Settled(archived.Hash(), commitments.MessageID)
+					if conflict {
+						if cursor != 0 || !errors.Is(err, pebble.ErrNotFound) {
+							t.Fatal("imported despite conflict", cursor, err)
+						}
+					} else if cursor != next || err != nil {
+						t.Fatal("missing historical settlement", cursor, err)
+					}
+					held, err = q.ReservedBatch(next)
+					check(err)
+					if len(held) != 1 || held[0].Due.At != uint64(later.UnixMilli()) || held[0].Due.ProposedMessage != proposal {
+						t.Fatal("observation changed the pending reservation", held)
+					}
+				}
+				check(q.Close())
+			}
+		})
 		for _, recoveredQueue := range recoveredQueues {
 			recovered := w
 			idx := *cfg.Indexed
 			idx.Queue = recoveredQueue
 			recovered.cfg.Indexed = &idx
-			if err = recovered.scan(ctx, m, view, 0, txmanager.ErrUnknownNonce, nil, future); !errors.Is(err, txmanager.ErrUnknownNonce) {
+			if err = recovered.scan(ctx, m, view, cursor, reconcileErr, nil, future); !errors.Is(err, txmanager.ErrUnknownNonce) {
 				t.Fatal("reconcile rediscovered signed intent", err)
 			}
 			q, err := scheduler.OpenQueue(recoveredQueue, cfg.Domain)

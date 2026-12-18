@@ -518,7 +518,6 @@ func (w *worker) planRecovery(view txmanager.View, r txmanager.Record, p schedul
 
 func (w *worker) executionTx(ctx context.Context, m *txmanager.Manager, v txmanager.View, n uint64, p scheduler.Permission, calldata func() ([]byte, error), ids []common.Hash, replace bool) (*types.Transaction, error) {
 	var old *types.Transaction
-	gas := p.GasLimit
 	r, err := m.Record(n)
 	if err == nil {
 		last := r.Versions[len(r.Versions)-1]
@@ -532,7 +531,6 @@ func (w *worker) executionTx(ctx context.Context, m *txmanager.Manager, v txmana
 		if !replace {
 			return old, nil
 		}
-		gas = old.Gas()
 	} else if !errors.Is(err, pebble.ErrNotFound) {
 		return nil, err
 	}
@@ -553,7 +551,7 @@ func (w *worker) executionTx(ctx context.Context, m *txmanager.Manager, v txmana
 	if err != nil {
 		return nil, err
 	}
-	return types.NewTx(&types.DynamicFeeTx{ChainID: w.cfg.Domain.ChainID, Nonce: n, Gas: gas, GasFeeCap: q.Fee, GasTipCap: q.Tip, To: &w.cfg.Dispatcher, Data: data}), nil
+	return types.NewTx(&types.DynamicFeeTx{ChainID: w.cfg.Domain.ChainID, Nonce: n, Gas: p.GasLimit, GasFeeCap: q.Fee, GasTipCap: q.Tip, To: &w.cfg.Dispatcher, Data: data}), nil
 }
 
 // Only a preflight spending refusal may change an automatic bump into
