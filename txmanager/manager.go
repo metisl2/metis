@@ -937,6 +937,39 @@ func (m *Manager) Submit(ctx context.Context, view View, intent Intent, tx *type
 	return m.submit(ctx, view, intent, tx, replace)
 }
 
+// RecoverPublicationSignature retries a lost signing response at the exact
+// journaled price. It never enters the archive or broadcast path.
+func (m *Manager) RecoverPublicationSignature(ctx context.Context, view View, nonce uint64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.backend == nil || m.OperationID == "" {
+		return ErrBusy
+	}
+	next, err := m.reconcile(ctx, view)
+	if err != nil {
+		return err
+	}
+	if next != nonce {
+		return ErrBusy
+	}
+	r, err := m.Record(nonce)
+	if err != nil {
+		return err
+	}
+	if version, _ := r.InterruptedPublication(); version == 0 {
+		return ErrBusy
+	}
+	last := &r.Versions[len(r.Versions)-1]
+	if len(last.Raw) != 0 || last.SigningAttempts == 0 {
+		return ErrBusy
+	}
+	tx, err := last.Request()
+	if err != nil {
+		return err
+	}
+	return m.sign(ctx, view, nonce, &r, last, r.Intent, tx, types.LatestSignerForChainID(m.domain.ChainID))
+}
+
 // Cancel retains all signed versions and the original intent. The only cancellation
 // transaction is a zero-value self-transfer at the same unresolved nonce.
 func (m *Manager) Cancel(ctx context.Context, view View, nonce uint64, original, authorization common.Hash, feeCap, tip *big.Int) (common.Hash, error) {

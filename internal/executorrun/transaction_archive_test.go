@@ -466,13 +466,18 @@ func TestSignedBridgeArchive(t *testing.T) {
 		// defers rows and completes the scheduling cycle successfully.
 		blocked := p
 		blocked.CumulativeBudgetWei = new(big.Int)
-		if err = executionLoop(ctx, io.Discard, io.Discard, write("blocked-index.json", cfg), write("blocked-permit.json", blocked), time.Second, time.Minute, true); err != nil {
-			t.Fatal(err)
-		}
-		checkSpendingBlock(t, cfg, "authorization_budget")
+		blockedCfg, blockedPermit := write("blocked-index.json", cfg), write("blocked-permit.json", blocked)
+		t.Run("unreserved spending wait", func(t *testing.T) {
+			for range 2 {
+				if err := executionLoop(ctx, io.Discard, io.Discard, blockedCfg, blockedPermit, time.Second, time.Minute, true); err != nil {
+					t.Fatal(err)
+				}
+				checkSpendingBlock(t, cfg, "authorization_budget")
+			}
+		})
 		cfg.Indexed.Queue = t.TempDir()
 	}
-	freshPool := func(t *testing.T, denyOpening bool, funds *big.Int) (*txpool.Pool, string) {
+	poolWithSendHook := func(t *testing.T, denyOpening bool, funds *big.Int, onSend func() bool) (*txpool.Pool, string) {
 		t.Helper()
 		pool, err := txpool.New(node.InstalledView, new(uint64(0)))
 		if err != nil {
@@ -485,7 +490,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 		}
 		t.Cleanup(rpc.Stop)
 		var handler stdhttp.Handler = rpc
-		if denyOpening || funds != nil {
+		if denyOpening || funds != nil || onSend != nil {
 			handler = stdhttp.HandlerFunc(func(out stdhttp.ResponseWriter, req *stdhttp.Request) {
 				body, e := io.ReadAll(req.Body)
 				if e != nil {
@@ -529,12 +534,20 @@ func TestSignedBridgeArchive(t *testing.T) {
 					return
 				}
 				req.Body = io.NopCloser(bytes.NewReader(body))
+				if onSend != nil && bytes.Contains(body, []byte("eth_sendRawTransaction")) && onSend() {
+					rpc.ServeHTTP(httptest.NewRecorder(), req)
+					stdhttp.Error(out, "lost send response", stdhttp.StatusServiceUnavailable)
+					return
+				}
 				rpc.ServeHTTP(out, req)
 			})
 		}
 		server := httptest.NewServer(handler)
 		t.Cleanup(server.Close)
 		return pool, server.URL
+	}
+	freshPool := func(t *testing.T, denyOpening bool, funds *big.Int) (*txpool.Pool, string) {
+		return poolWithSendHook(t, denyOpening, funds, nil)
 	}
 	if cfg.Indexed != nil && (method.Sig == scheduler.ExecuteSignature || !mixed && len(batch.Ranges) == 2) {
 		// Use the single asset proof, or the last Generic range (nonce 3)
@@ -626,7 +639,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 	}
 	if cfg.Indexed != nil && len(raws) == 1 {
 		if envelope.MessageType == bridge.AssetTransferKind {
-			for _, mode := range []string{"replacement", "replay", "manual", "budgets"} {
+			for _, mode := range []string{"replacement", "replay", "manual", "lost replacement", "budgets"} {
 				t.Run("capped single preserves queue progress/"+mode, func(t *testing.T) {
 					check := func(err error) {
 						t.Helper()
@@ -663,7 +676,18 @@ func TestSignedBridgeArchive(t *testing.T) {
 						}
 						w.client.Close()
 						check(w.manager.Close())
-						empty, url = freshPool(t, false, nil)
+						empty, url = poolWithSendHook(t, false, nil, func() bool {
+							if mode == "manual" {
+								// Queue persistence and close must finish before sending.
+								q, err := scheduler.OpenQueue(idx.Queue, sc.Domain)
+								if err != nil {
+									t.Error("queue still open at broadcast", err)
+								} else if err = q.Close(); err != nil {
+									t.Error(err)
+								}
+							}
+							return mode == "lost replacement"
+						})
 						w.cfg.RPC = url
 						permit.AllowRebroadcast, permit.AllowAutoReplace = true, false
 						permit.FeeCapWei = new(big.Int).Sub(p.FeeCapWei, big.NewInt(1))
@@ -707,12 +731,30 @@ func TestSignedBridgeArchive(t *testing.T) {
 						permit.FeeCapWei = p.FeeCapWei
 						w.permit = write("restored.json", permit)
 						retry := now.Add(6 * time.Second)
+						expected := archived.Hash()
 						switch mode {
-						case "manual":
+						case "manual", "lost replacement":
 							check(w.manager.Close())
 							w.client.Close()
 							op := txmanager.Operation{Action: txmanager.Replay, Nonce: archived.Nonce(), ExpectedHash: archived.Hash(), Apply: true, ID: "recover-capped"}
-							check(Transaction(ctx, io.Discard, write("manual.json", w.cfg), w.permit, op))
+							file := write("manual.json", w.cfg)
+							if mode == "lost replacement" {
+								op.Action = txmanager.Replace
+								permit.FeeCapWei = new(big.Int).Lsh(p.FeeCapWei, 1)
+								permit.TipCapWei = new(big.Int).Lsh(p.TipCapWei, 1)
+								w.permit = write("bumped.json", permit)
+								if err := Transaction(ctx, io.Discard, file, w.permit, op); err == nil {
+									t.Fatal("missing lost response")
+								}
+							} else {
+								for range 2 {
+									var result bytes.Buffer
+									check(Transaction(ctx, &result, file, w.permit, op))
+									if !strings.Contains(result.String(), expected.Hex()) {
+										t.Fatal("missing accepted hash", result.String())
+									}
+								}
+							}
 							q, err := scheduler.OpenQueue(idx.Queue, sc.Domain)
 							check(err)
 							held, err := q.ReservedBatch(archived.Nonce())
@@ -722,6 +764,17 @@ func TestSignedBridgeArchive(t *testing.T) {
 							}
 							check(w.open(ctx))
 							defer w.client.Close()
+							if mode == "lost replacement" {
+								r, err := w.manager.Record(archived.Nonce())
+								check(err)
+								if len(r.Versions) != 2 {
+									t.Fatal("missing signed replacement")
+								}
+								expected = r.Versions[1].Hash
+								if empty.PooledTransaction(expected) == nil {
+									t.Fatal("replacement not accepted")
+								}
+							}
 						case "budgets":
 							for _, reason := range []string{"daily_budget", "authorization_budget", "balance", "budget"} {
 								limited := permit
@@ -752,7 +805,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 						}
 						check(w.cycle(ctx))
 						status, err := jsonfile.Read[struct{ LastError string }](sc.JournalRoot + ".status.json")
-						if err != nil || status.LastError != "" || empty.PooledTransaction(archived.Hash()) == nil {
+						if err != nil || status.LastError != "" || empty.PooledTransaction(expected) == nil {
 							t.Fatal("fee block after authorized replay", status, err)
 						}
 					}

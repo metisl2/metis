@@ -20,6 +20,7 @@ import (
 
 const reservedBatchKey = "reserved-batch"
 const settlementCursorKey = "settlement-cursor"
+const spendingPrefix = "spending/"
 
 // Queue owns a durable discovery cursor and a due-time index for each source
 // instance. A waiting message therefore cannot hide a later source nonce.
@@ -211,6 +212,9 @@ func (q *Queue) ObserveNoCode(domain common.Hash, due Due, message, block common
 	}
 	batch := q.db.NewBatch()
 	defer func() { _ = batch.Close() }()
+	if err := batch.Delete(spendingKey(domain, due.Nonce), nil); err != nil {
+		return nil, err
+	}
 	if err := batch.Delete(dueKey(domain, due), nil); err != nil {
 		return nil, err
 	}
@@ -399,6 +403,11 @@ func (q *Queue) update(domain common.Hash, old Due, at *time.Time, txNonce *uint
 	if err := storeSettlement(b, settled); err != nil {
 		return err
 	}
+	if failures == 0 {
+		if err := b.Delete(spendingKey(domain, old.Nonce), nil); err != nil {
+			return err
+		}
+	}
 	old.Failures, old.TransactionNonce = failures, txNonce
 	if err := updateDue(b, domain, old, at); err != nil {
 		return err
@@ -406,12 +415,33 @@ func (q *Queue) update(domain common.Hash, old Due, at *time.Time, txNonce *uint
 	return b.Commit(pebble.Sync)
 }
 
-// Defer moves a selection to one retry deadline without reserving a nonce
-// or changing any existing ownership or I/O failure counts.
-func (q *Queue) Defer(items []Reservation, next time.Time) error {
+func spendingKey(domain common.Hash, nonce uint64) []byte {
+	return binary.BigEndian.AppendUint64(append([]byte(spendingPrefix), domain[:]...), nonce)
+}
+
+// UnreservedBlock reports an outstanding spending wait without scanning
+// future due rows. Each source position can be rescheduled independently.
+func (q *Queue) UnreservedBlock() (string, error) {
+	iter, err := q.db.NewIter(&pebble.IterOptions{LowerBound: []byte(spendingPrefix)})
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = iter.Close() }()
+	if iter.First() && bytes.HasPrefix(iter.Key(), []byte(spendingPrefix)) {
+		return string(iter.Value()), iter.Error()
+	}
+	return "", iter.Error()
+}
+
+// DeferSpending moves the selected rows and records their refusal in the
+// same write, without reserving a transaction nonce.
+func (q *Queue) DeferSpending(items []Reservation, next time.Time, reason string) error {
 	b := q.db.NewBatch()
 	defer func() { _ = b.Close() }()
 	for _, item := range items {
+		if err := b.Set(spendingKey(item.Domain, item.Due.Nonce), []byte(reason), nil); err != nil {
+			return err
+		}
 		if err := updateDue(b, item.Domain, item.Due, &next); err != nil {
 			return err
 		}
@@ -478,8 +508,10 @@ func (q *Queue) Settled(hash, message common.Hash) (Settlement, error) {
 type Reservation struct {
 	// The first row carries the spending refusal for the whole nonce.
 	BlockedReason string `json:",omitempty"`
-	Domain        common.Hash
-	Due           Due
+	// PendingOperation identifies the manual attempt that can clear this refusal.
+	PendingOperation string `json:",omitempty"`
+	Domain           common.Hash
+	Due              Due
 }
 
 func (q *Queue) heldBy(key []byte, nonce uint64) (bool, error) {
@@ -649,14 +681,18 @@ func (q *Queue) Reserve(items []Reservation, next time.Time, nonce uint64) error
 	return writeReservation(b, items, next, nonce, failures)
 }
 
-// ClearSpendingBlock keeps the due index and any I/O backoff intact
-// after a successful manual submission.
-func (q *Queue) ClearSpendingBlock(nonce uint64) error {
+// SetPendingOperation records the manual operation allowed to clear a
+// refusal. Passing an empty ID acknowledges acceptance. Neither change
+// moves the due index or resets the I/O failure count.
+func (q *Queue) SetPendingOperation(nonce uint64, id string) error {
 	items, err := q.ReservedBatch(nonce)
 	if err != nil || len(items) == 0 {
 		return err
 	}
-	items[0].BlockedReason = ""
+	items[0].PendingOperation = id
+	if id == "" {
+		items[0].BlockedReason = ""
+	}
 	b := q.db.NewBatch()
 	defer func() { _ = b.Close() }()
 	if err := storeBatch(b, items); err != nil {
@@ -677,6 +713,9 @@ func (q *Queue) RetryBatch(nonce uint64, next time.Time) error {
 func writeReservation(b *pebble.Batch, items []Reservation, next time.Time, nonce uint64, failures uint8) error {
 	for i, entry := range items {
 		domain, item := entry.Domain, entry.Due
+		if err := b.Delete(spendingKey(domain, item.Nonce), nil); err != nil {
+			return err
+		}
 		if err := b.Delete(dueKey(domain, item), nil); err != nil {
 			return err
 		}

@@ -1149,7 +1149,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			t.Fatal("lost canonical charge or blocked next nonce", next)
 		}
 	})
-	replaceAfterSigningLoss := func(t *testing.T, covered bool) {
+	replaceAfterSigningLoss := func(t *testing.T, covered, earlyRise bool) {
 		a, permit := newAccount(t)
 		permit.AllowDuplicateSpend = true
 		approve(t, a, permit)
@@ -1190,7 +1190,30 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 			recover := txmanager.Operation{Action: txmanager.ActionResumeSigning, Nonce: nonce, Intent: r.ID, Version: 1, ExpectedDigest: lost.digest, AcknowledgeDuplicate: true, Apply: true, ID: "recover"}
-			if err := apply(recover); !errors.Is(err, txmanager.ErrArchive) {
+			if earlyRise {
+				backend.blobBase = 9
+				m.BeforeBroadcast = nil
+				preview := recover
+				preview.ID, preview.Apply = "", false
+				var out bytes.Buffer
+				if err := a.preview(ctx, &out, preview, r); err != nil || !bytes.Contains(out.Bytes(), []byte(`"SignatureOnly":true`)) {
+					t.Fatal("missing signature-only preview", err)
+				}
+				limit := permit.CumulativeBudgetWei
+				permit.CumulativeBudgetWei = big.NewInt(1)
+				approve(t, a, permit)
+				denied := recover
+				denied.ID = "denied-recovery"
+				if err := apply(denied); !errors.Is(err, txmanager.ErrCumulative) {
+					t.Fatal("signature recovery bypassed budget", err)
+				}
+				permit.CumulativeBudgetWei = limit
+				approve(t, a, permit)
+				out.Reset()
+				if err := m.Apply(recover, permit.Authorization, &out, func(out io.Writer) error { return a.applyTransaction(ctx, out, recover) }); err != nil || !bytes.Contains(out.Bytes(), []byte(`"SignatureOnly":true`)) || !bytes.Contains(out.Bytes(), []byte(lost.hash.Hex())) || backend.broadcasts != before {
+					t.Fatal("expected saved original signature without broadcast", err, out.String())
+				}
+			} else if err := apply(recover); !errors.Is(err, txmanager.ErrArchive) {
 				t.Fatal("missing archive outage after signing recovery", err)
 			}
 			backend.blobBase = 9
@@ -1265,8 +1288,9 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			t.Fatal("expected lost reply for exact saved replacement", err)
 		}
 	}
-	t.Run("lost response followed by unbroadcast replacement", func(t *testing.T) { replaceAfterSigningLoss(t, false) })
-	t.Run("reprice recovered signature after competing coverage", func(t *testing.T) { replaceAfterSigningLoss(t, true) })
+	t.Run("lost response followed by unbroadcast replacement", func(t *testing.T) { replaceAfterSigningLoss(t, false, false) })
+	t.Run("reprice recovered signature after competing coverage", func(t *testing.T) { replaceAfterSigningLoss(t, true, false) })
+	t.Run("price rise before signing recovery", func(t *testing.T) { replaceAfterSigningLoss(t, true, true) })
 	t.Run("manual duplicate spend", func(t *testing.T) {
 		a, permit := newAccount(t)
 		m, task := a.manager, a.task
@@ -2231,6 +2255,7 @@ func TestCoveredPositionDoesNotReadPreparedBlob(t *testing.T) {
 		backend.logs = []types.Log{stalled, log}
 		defer func() { backend.logs = []types.Log{log} }()
 		var attempts atomic.Int32
+		var slow atomic.Bool
 		interrupted, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -2245,6 +2270,13 @@ func TestCoveredPositionDoesNotReadPreparedBlob(t *testing.T) {
 				}
 				<-req.Context().Done()
 				return
+			}
+			if slow.Load() && bytes.Contains(body, []byte("eth_getTransactionReceipt")) && bytes.Contains(body, []byte(carrier.Hash().Hex())) {
+				select {
+				case <-req.Context().Done():
+					return
+				case <-time.After(650 * time.Millisecond):
+				}
 			}
 			req.Body = io.NopCloser(bytes.NewReader(body))
 			rpcServer.ServeHTTP(w, req)
@@ -2283,6 +2315,34 @@ func TestCoveredPositionDoesNotReadPreparedBlob(t *testing.T) {
 				if err := worker.observe(ctx, &tc.position); err != nil || tc.position.Included == nil || tc.position.Included.TxHash != carrier.Hash() || attempts.Load()-before != tc.want {
 					t.Fatal("stalled candidate blocked peer", attempts.Load(), err)
 				}
+			})
+		}
+		for _, local := range []bool{false, true} {
+			t.Run(fmt.Sprintf("slow proof after stalled local=%t", local), func(t *testing.T) {
+				slow.Store(true)
+				position := observation
+				position.Included = nil
+				if local {
+					position.SignedVersions = []common.Hash{stalled.TxHash}
+					backend.logs = []types.Log{log}
+				}
+				for range 3 {
+					ctx, stop := context.WithTimeout(t.Context(), time.Second)
+					err := worker.observe(ctx, &position)
+					stop()
+					if err == nil && position.Included != nil && position.Included.TxHash == carrier.Hash() {
+						return
+					}
+					raw, err := json.Marshal(position)
+					if err != nil {
+						t.Fatal(err)
+					}
+					position = publicationObservation{}
+					if err := json.Unmarshal(raw, &position); err != nil {
+						t.Fatal(err)
+					}
+				}
+				t.Fatal("valid carrier never received a full round")
 			})
 		}
 	})

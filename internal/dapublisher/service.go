@@ -510,7 +510,8 @@ func (a *account) preview(ctx context.Context, out io.Writer, op txmanager.Opera
 		FeeWei, TipWei, BlobWei string
 		Reservation             *txmanager.Reservation
 		DuplicateSpend          bool
-	}{r.Public(), tx.GasFeeCap().String(), tx.GasTipCap().String(), tx.BlobGasFeeCap().String(), risk, a.task.Included != nil})
+		SignatureOnly           bool `json:",omitempty"`
+	}{r.Public(), tx.GasFeeCap().String(), tx.GasTipCap().String(), tx.BlobGasFeeCap().String(), risk, a.task.Included != nil, a.signatureOnly})
 }
 
 func (a *account) applyTransaction(ctx context.Context, out io.Writer, op txmanager.Operation) error {
@@ -549,7 +550,10 @@ func (a *account) applyTransaction(ctx context.Context, out io.Writer, op txmana
 	if err = a.process(ctx, Task{p.BatchID, p.Index}, n, nil, op); err != nil {
 		return err
 	}
-	return json.NewEncoder(out).Encode(a.task)
+	return json.NewEncoder(out).Encode(struct {
+		*publicationObservation
+		SignatureOnly bool `json:",omitempty"`
+	}{a.task, a.signatureOnly})
 }
 
 func (a *account) observeExternal(ctx context.Context, r txmanager.Record) error {

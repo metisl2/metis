@@ -81,6 +81,43 @@ func TestWaitingPrefixDoesNotBlockLaterMessages(t *testing.T) {
 	}
 }
 
+func TestUnreservedSpendingWait(t *testing.T) {
+	q, err := OpenQueue(t.TempDir(), txmanager.Domain{Genesis: common.Hash{1}, ChainID: big.NewInt(1), Sender: common.Address{9}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = q.Close() }()
+	domain := common.Hash{2}
+	now := time.Unix(100, 0)
+	if err := q.Discover(domain, 2, 2, now); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := q.Ready(domain, now, 2)
+	if err != nil || len(rows) != 2 {
+		t.Fatal(rows, err)
+	}
+	later := now.Add(time.Minute)
+	if err := q.DeferSpending([]Reservation{{Domain: domain, Due: rows[0]}, {Domain: domain, Due: rows[1]}}, later, "fee_cap"); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = q.Ready(domain, later, 2)
+	if err != nil || len(rows) != 2 || rows[0].TransactionNonce != nil || rows[1].TransactionNonce != nil {
+		t.Fatal(rows, err)
+	}
+	if err := q.Update(domain, rows[0], nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if reason, err := q.UnreservedBlock(); err != nil || reason != "fee_cap" {
+		t.Fatal("terminal row cleared another wait", reason, err)
+	}
+	if err := q.Reserve([]Reservation{{Domain: domain, Due: rows[1]}}, later, 7); err != nil {
+		t.Fatal(err)
+	}
+	if reason, err := q.UnreservedBlock(); err != nil || reason != "" {
+		t.Fatal("refusal survived reservation", reason, err)
+	}
+}
+
 func TestObservationCursorAcrossStreams(t *testing.T) {
 	q, err := OpenQueue(t.TempDir(), txmanager.Domain{Genesis: common.Hash{1}, ChainID: big.NewInt(1), Sender: common.Address{2}})
 	if err != nil {

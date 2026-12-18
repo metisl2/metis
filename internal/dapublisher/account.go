@@ -65,6 +65,7 @@ type account struct {
 	action               txmanager.Action
 	manual               bool
 	acknowledgeDuplicate bool
+	signatureOnly        bool
 }
 
 func (a *account) sample(ctx context.Context) error {
@@ -231,9 +232,11 @@ func (a *account) authorize(ctx context.Context, v txmanager.View, i txmanager.I
 	if balance.Cmp(cost) < 0 {
 		return nil, txmanager.ErrBalance
 	}
-	_, err = a.client.EstimateGasAtBlockHash(ctx, ethereum.CallMsg{From: a.Domain.Sender, To: tx.To(), Data: tx.Data(), Gas: tx.Gas(), GasTipCap: tx.GasTipCap(), GasFeeCap: tx.GasFeeCap(), BlobGasFeeCap: tx.BlobGasFeeCap(), BlobHashes: tx.BlobHashes()}, head.Hash())
-	if err != nil {
-		return nil, err
+	if !a.signatureOnly {
+		_, err = a.client.EstimateGasAtBlockHash(ctx, ethereum.CallMsg{From: a.Domain.Sender, To: tx.To(), Data: tx.Data(), Gas: tx.Gas(), GasTipCap: tx.GasTipCap(), GasFeeCap: tx.GasFeeCap(), BlobGasFeeCap: tx.BlobGasFeeCap(), BlobHashes: tx.BlobHashes()}, head.Hash())
+		if err != nil {
+			return nil, err
+		}
 	}
 	return &txmanager.SpendingApproval{Expires: p.Expires, Balance: balance, MinimumBalance: a.MinBalanceWei, Daily: a.DailyBudgetWei, Cumulative: p.CumulativeBudgetWei}, nil
 }
@@ -321,18 +324,34 @@ func (a *account) observe(ctx context.Context, o *publicationObservation) error 
 	return nil
 }
 
+// A lost response leaves no signed predecessor for a fee bump. Only this
+// exact retry may stop after signing, before simulation and broadcast.
+func (a *account) signatureOnlyRecovery(ctx context.Context, last txmanager.Version, tx *types.Transaction) (bool, error) {
+	if a.action != txmanager.ActionResumeSigning || len(last.Raw) != 0 || last.SigningAttempts == 0 {
+		return false, nil
+	}
+	blob, err := a.client.BlobBaseFee(ctx)
+	if err != nil {
+		return false, err
+	}
+	return a.view.Head.BaseFee.Cmp(tx.GasFeeCap()) > 0 || blob.Cmp(tx.BlobGasFeeCap()) > 0, nil
+}
+
 func (a *account) prepare(ctx context.Context, n uint64, p Permission, r txmanager.Record) (*types.Transaction, error) {
 	o := a.task
+	a.signatureOnly = false
 	var old *types.Transaction
 	var err error
 	if len(r.Versions) > 0 {
-		old, err = r.Versions[len(r.Versions)-1].Request()
+		last := r.Versions[len(r.Versions)-1]
+		old, err = last.Request()
 		if err != nil {
 			return nil, err
 		}
-	}
-	if a.manual && a.action != txmanager.Replace {
-		return old, nil
+		if a.manual && a.action != txmanager.Replace {
+			a.signatureOnly, err = a.signatureOnlyRecovery(ctx, last, old)
+			return old, err
+		}
 	}
 	blob, err := a.client.BlobBaseFee(ctx)
 	if err != nil {
@@ -624,7 +643,11 @@ func (a *account) submitPosition(ctx context.Context, next uint64, p Permission,
 			return err
 		}
 	}
-	_, err = m.Submit(ctx, v, intent, tx, a.action == txmanager.Replace)
+	if a.signatureOnly {
+		err = m.RecoverPublicationSignature(ctx, v, next)
+	} else {
+		_, err = m.Submit(ctx, v, intent, tx, a.action == txmanager.Replace)
+	}
 	current, e := m.Record(next)
 	if errors.Is(e, pebble.ErrNotFound) {
 		o.ProvisionalNonce = nil

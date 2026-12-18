@@ -234,37 +234,61 @@ func (a *account) findRegistration(ctx context.Context, o *publicationObservatio
 	if err != nil || !registered {
 		return nil, err
 	}
-	number := head.Number
+	s, err := a.resumeSearch(ctx, o, head)
+	if err != nil {
+		return nil, err
+	}
 	event := contract.Events["DAPublished"]
-	// Every signed version belongs to this exact one-Blob position. Its
-	// transaction hash already commits to the frozen Blob hash.
-	var lookupErr error
-	for _, hash := range o.SignedVersions {
-		receipt, err := canonicalReceipt(ctx, a.client, hash)
-		if err != nil {
-			// A different version can still supply complete positive evidence.
-			lookupErr = err
-			continue
-		}
-		if receipt != nil && receipt.BlockNumber.Cmp(number) <= 0 {
-			ok, err := p.registeredReceipt(event, receipt, o.BlobHashes)
-			if err != nil || ok {
-				return receipt, err
-			}
-		}
+	receipt, lookupErr := a.knownRegistration(ctx, o, p, event, head.Number, s)
+	if receipt != nil || ctx.Err() != nil {
+		return receipt, errors.Join(lookupErr, ctx.Err())
 	}
-	if known := o.Included; known != nil && !slices.Contains(o.SignedVersions, known.TxHash) {
-		receipt, err := p.carrierReceipt(ctx, a.client, event, known.TxHash, known.BlockHash, number.Uint64())
-		if receipt != nil {
-			return receipt, nil
-		}
-		lookupErr = errors.Join(lookupErr, err)
-	}
-	receipt, err := a.searchRegistration(ctx, o, p, event, head)
+	receipt, err = a.searchRegistration(ctx, o, p, event, s)
 	if err != nil {
 		return nil, errors.Join(lookupErr, err)
 	}
 	return receipt, nil
+}
+
+// Give each known hash a turn before historical logs. If a lookup exhausts
+// a fresh round, resume after it. A later hash that got only the tail of a
+// round can retry first on the next one.
+func (a *account) knownRegistration(ctx context.Context, o *publicationObservation, p frozenPosition, event abi.Event, number *big.Int, s *carrierSearch) (*types.Receipt, error) {
+	count := len(o.SignedVersions)
+	if known := o.Included; known != nil && !slices.Contains(o.SignedVersions, known.TxHash) {
+		count++
+	}
+	var lookupErr error
+	start := s.NextVersion
+	for i := start; i < count; i++ {
+		var receipt *types.Receipt
+		var err error
+		if i < len(o.SignedVersions) {
+			// The local signature already commits to the frozen Blob.
+			receipt, err = canonicalReceipt(ctx, a.client, o.SignedVersions[i])
+			if receipt != nil && err == nil && receipt.BlockNumber.Cmp(number) <= 0 {
+				ok, e := p.registeredReceipt(event, receipt, o.BlobHashes)
+				if e != nil || ok {
+					return receipt, e
+				}
+			}
+		} else {
+			known := o.Included
+			receipt, err = p.carrierReceipt(ctx, a.client, event, known.TxHash, known.BlockHash, number.Uint64())
+			if receipt != nil {
+				return receipt, nil
+			}
+		}
+		lookupErr = errors.Join(lookupErr, err)
+		if ctx.Err() != nil && i != start {
+			break
+		}
+		s.NextVersion = i + 1
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, lookupErr
 }
 
 // Reuse completed pages across head advances only while the original
@@ -286,11 +310,7 @@ func (a *account) resumeSearch(ctx context.Context, o *publicationObservation, h
 
 // Search newest first. Geth can enforce a smaller rpc.rangelimit than
 // the normal log window. Retry the same upper bound with a shorter page.
-func (a *account) searchRegistration(ctx context.Context, o *publicationObservation, p frozenPosition, event abi.Event, head *types.Header) (*types.Receipt, error) {
-	s, err := a.resumeSearch(ctx, o, head)
-	if err != nil {
-		return nil, err
-	}
+func (a *account) searchRegistration(ctx context.Context, o *publicationObservation, p frozenPosition, event abi.Event, s *carrierSearch) (*types.Receipt, error) {
 	start := a.view.FromBlock
 	query := ethereum.FilterQuery{Addresses: []common.Address{p.registry}, Topics: [][]common.Hash{{event.ID}, {p.batch}}}
 	var lookupErr error
@@ -302,9 +322,11 @@ func (a *account) searchRegistration(ctx context.Context, o *publicationObservat
 		if err != nil {
 			if first < last && strings.Contains(strings.ToLower(err.Error()), "block range") {
 				s.Window = (last - first + 1) / 2
-				s.NextLog = 0
+				s.NextLog, s.FullBudget = 0, false
 				continue
 			}
+			// A logs outage must not mask a newly available local receipt.
+			s.NextVersion = 0
 			return nil, errors.Join(lookupErr, err)
 		}
 		receipt, err := p.searchPage(ctx, a.client, event, s, logs)
@@ -314,7 +336,7 @@ func (a *account) searchRegistration(ctx context.Context, o *publicationObservat
 		if err != nil {
 			lookupErr = errors.Join(lookupErr, err)
 		}
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || s.FullBudget {
 			return nil, errors.Join(lookupErr, ctx.Err())
 		}
 		if first == start {
@@ -328,11 +350,13 @@ func (a *account) searchRegistration(ctx context.Context, o *publicationObservat
 	return nil, errors.Join(lookupErr, errors.New("registered publication has no canonical carrier receipt"))
 }
 
-// The page boundaries and log order are stable under the search anchor.
-// If the round ends during a lookup, give the next candidate the first
-// turn on restart. A full pass without proof retries skipped candidates.
+// Try overlapping carriers quickly first. If none succeeds, revisit the
+// first shortened timeout with the entire next round. In that slower pass,
+// only advance past a timed-out candidate if it was first in its round.
 func (p frozenPosition) searchPage(ctx context.Context, client *ethclient.Client, event abi.Event, s *carrierSearch, logs []types.Log) (*types.Receipt, error) {
 	var lookupErr error
+	retry := -1
+	first := true
 	for i, entry := range logs {
 		if ctx.Err() != nil {
 			break
@@ -341,30 +365,38 @@ func (p frozenPosition) searchPage(ctx context.Context, client *ethclient.Client
 			continue
 		}
 		_, _, covered, err := p.publicationIndex(event, &entry)
-		if err != nil {
+		if err != nil || !covered {
 			lookupErr = errors.Join(lookupErr, err)
 			continue
 		}
-		if !covered {
-			continue
+		lookup := ctx
+		var cancel context.CancelFunc
+		if deadline, ok := ctx.Deadline(); ok && !s.FullBudget {
+			lookup, cancel = context.WithTimeout(ctx, time.Until(deadline)/2)
 		}
-		receipt, err := p.carrierReceipt(ctx, client, event, entry.TxHash, entry.BlockHash, s.Next)
+		receipt, err := p.carrierReceipt(lookup, client, event, entry.TxHash, entry.BlockHash, s.Next)
+		if cancel != nil {
+			cancel()
+		}
 		if receipt != nil {
 			return receipt, nil
 		}
-		s.NextLog = i + 1
 		lookupErr = errors.Join(lookupErr, err)
+		if errors.Is(err, context.DeadlineExceeded) && retry < 0 && (!s.FullBudget || !first) {
+			retry = i
+		}
+		first = false
+		s.NextLog = i + 1
+	}
+	if retry >= 0 {
+		s.NextLog, s.FullBudget = retry, true
+	} else if ctx.Err() == nil {
+		s.FullBudget = false
 	}
 	return nil, lookupErr
 }
 
 func (p frozenPosition) carrierReceipt(ctx context.Context, client *ethclient.Client, event abi.Event, hash, block common.Hash, through uint64) (*types.Receipt, error) {
-	// Leave time for another carrier and the canonical head check.
-	if deadline, ok := ctx.Deadline(); ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, time.Until(deadline)/2)
-		defer cancel()
-	}
 	receipt, err := canonicalReceipt(ctx, client, hash)
 	if err != nil || receipt == nil || receipt.BlockNumber.Uint64() > through || receipt.BlockHash != block {
 		return nil, err

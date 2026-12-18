@@ -59,6 +59,7 @@ type scanRound struct {
 	receipts     map[uint64]receiptReport
 	observing    bool
 	batchRetried bool
+	submitted    bool
 	now, retry   time.Time
 	number       uint64
 	originID     common.Hash
@@ -143,7 +144,11 @@ func (w *worker) scan(ctx context.Context, m *txmanager.Manager, view txmanager.
 	if err := round.importSettlements(ctx); err != nil || dueErr != nil {
 		return errors.Join(permitErr, dueErr, err)
 	}
-	return errors.Join(permitErr, round.schedule(ctx, jobs))
+	if err := round.schedule(ctx, jobs); err != nil || len(round.pending.Intent.Messages) != 0 || round.submitted {
+		return errors.Join(permitErr, err)
+	}
+	w.budgetBlock, err = q.UnreservedBlock()
+	return errors.Join(permitErr, err)
 }
 
 func (round *scanRound) schedule(ctx context.Context, jobs []candidate) error {

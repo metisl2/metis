@@ -420,7 +420,7 @@ func (w *worker) decodeIndexedCall(tx *types.Transaction, expected []common.Hash
 
 // A manual send can be the first Indexed operation after losing the
 // queue. Persist all bindings before submission, even if the reply is lost.
-func (w *worker) submitManualMessages(ctx context.Context, v txmanager.View, r txmanager.Record, tx *types.Transaction, replace bool) (hash common.Hash, err error) {
+func (w *worker) submitManualMessages(ctx context.Context, v txmanager.View, r txmanager.Record, tx *types.Transaction, replace bool) (common.Hash, error) {
 	cfg := w.cfg
 	if err := w.authorize(ctx, v, r.Intent, tx); err != nil {
 		return common.Hash{}, err
@@ -429,24 +429,32 @@ func (w *worker) submitManualMessages(ctx context.Context, v txmanager.View, r t
 	if err != nil {
 		return common.Hash{}, err
 	}
-	defer func() { err = errors.Join(err, q.Close()) }()
-	now, nonce := time.Now(), tx.Nonce()
+	err = w.bindManualMessages(ctx, q, tx.Nonce())
+	if err = errors.Join(err, q.Close()); err != nil {
+		return common.Hash{}, err
+	}
+	// Only the journal owns the result once a send may have occurred.
+	return w.manager.Submit(ctx, v, r.Intent, tx, replace)
+}
+
+func (w *worker) bindManualMessages(ctx context.Context, q *scheduler.Queue, nonce uint64) error {
+	now := time.Now()
 	round := scanRound{worker: w, manager: w.manager, queue: q, nonce: nonce, now: now, receipts: make(map[uint64]receiptReport)}
 	marks, err := round.restoreMessages(ctx, w.indexedMessages)
 	if err != nil {
-		return common.Hash{}, err
+		return err
 	}
-	retry := now.Add(time.Duration(cfg.Indexed.RetrySeconds) * time.Second)
+	retry := now.Add(time.Duration(w.cfg.Indexed.RetrySeconds) * time.Second)
+	if marks[0].BlockedReason != "" {
+		marks[0].PendingOperation = w.manager.OperationID
+	}
 	if marks[0].Due.ReadyAt(retry) {
-		if err := q.Reserve(marks, retry, nonce); err != nil {
-			return common.Hash{}, err
-		}
+		return q.Reserve(marks, retry, nonce)
 	}
-	hash, err = w.manager.Submit(ctx, v, r.Intent, tx, replace)
-	if err == nil && marks[0].BlockedReason != "" {
-		err = q.ClearSpendingBlock(nonce)
+	if marks[0].PendingOperation != "" {
+		return q.SetPendingOperation(nonce, marks[0].PendingOperation)
 	}
-	return hash, err
+	return nil
 }
 
 func (w *worker) settle(ctx context.Context, n uint64, out io.Writer) error {

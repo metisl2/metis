@@ -23,10 +23,27 @@ type batchMember struct {
 	serviceGas uint64
 }
 
+// A previous acceptance of the same hash cannot clear a newer refusal.
+// A lost manual send response can be confirmed by a later pool sighting.
+func acceptedManualAttempt(v txmanager.Version, id string) bool {
+	if id == "" || len(v.History) == 0 {
+		return false
+	}
+	last := v.History[len(v.History)-1]
+	return last.OperationID == id && (last.Result == txmanager.Accepted || !v.LastSeen.Before(last.At))
+}
+
 func (round *scanRound) recoverPending(ctx context.Context) error {
 	reserved, err := round.restoreBatch(ctx)
 	if err != nil {
 		return err
+	}
+	versions := round.pending.Versions
+	if acceptedManualAttempt(versions[len(versions)-1], reserved[0].PendingOperation) {
+		if err := round.queue.SetPendingOperation(round.nonce, ""); err != nil {
+			return err
+		}
+		reserved[0].BlockedReason, reserved[0].PendingOperation = "", ""
 	}
 	limit := round.permission.MaxMessages
 	if round.observing || !reserved[0].Due.ReadyAt(round.now) || (limit != 0 && uint64(len(reserved)) > limit) {
@@ -41,13 +58,13 @@ func (round *scanRound) recoverPending(ctx context.Context) error {
 		// Persist the refusal and retry deadline together. A spending wait
 		// is reported through telemetry without failing the scheduler.
 		round.budgetBlock = txmanager.Reason(err)
-		reserved[0].BlockedReason = round.budgetBlock
+		reserved[0].BlockedReason, reserved[0].PendingOperation = round.budgetBlock, ""
 		if errors.Is(err, errWaiting) {
 			err = nil
 		}
 		return errors.Join(err, round.queue.Reserve(reserved, round.retry, round.nonce))
 	case errors.Is(err, errWaiting):
-		reserved[0].BlockedReason = ""
+		reserved[0].BlockedReason, reserved[0].PendingOperation = "", ""
 		return round.queue.Reserve(reserved, round.retry, round.nonce)
 	default:
 		return err
@@ -308,7 +325,7 @@ func (round *scanRound) submitBatch(ctx, check context.Context, members []batchM
 			return false, err
 		}
 		if errors.Is(err, txmanager.ErrFeeCap) {
-			return false, errors.Join(err, round.queue.Defer(marks, round.retry))
+			return false, errors.Join(err, round.queue.DeferSpending(marks, round.retry, txmanager.Reason(err)))
 		}
 		if !errors.Is(err, errWaiting) && !errors.Is(err, txmanager.ErrBusy) {
 			return false, err
@@ -316,6 +333,9 @@ func (round *scanRound) submitBatch(ctx, check context.Context, members []batchM
 		if len(marks) == 1 {
 			item := marks[0]
 			_, _ = fmt.Fprintf(round.diagnostics, "source nonce=%d: %v\n", item.Due.Nonce, err)
+			if errors.Is(err, txmanager.ErrBudget) {
+				return false, round.queue.DeferSpending(marks, round.retry, txmanager.Reason(err))
+			}
 			return false, round.queue.Update(item.Domain, item.Due, &round.retry, nil, nil)
 		}
 		return false, nil
@@ -437,6 +457,7 @@ func (round *scanRound) submitReserved(ctx context.Context, marks []scheduler.Re
 	hash, err := round.manager.Submit(ctx, round.view, intent, tx, round.recovery == txmanager.Replace)
 	if err == nil {
 		round.budgetBlock = ""
+		round.submitted = true
 	}
 	failures := marks[0].Due.Failures
 	if retryableIO(err) && !errors.Is(ctx.Err(), context.Canceled) {
