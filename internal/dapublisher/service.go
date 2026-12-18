@@ -215,9 +215,7 @@ func (a *account) run(ctx context.Context, out io.Writer, t *Task) error {
 func (a *account) poll(ctx context.Context, out io.Writer, t *Task, monitor *telemetry.Worker) error {
 	var after string
 	for {
-		cycle, cancel := context.WithTimeout(ctx, 2*time.Minute)
-		err := a.round(cycle, t, &after, monitor)
-		cancel()
+		err := a.round(ctx, t, &after, monitor)
 
 		if e := a.publishStatus(monitor, err); e != nil {
 			return e
@@ -289,7 +287,9 @@ func (a *account) publishResult(out io.Writer, t Task, err error) error {
 	}{t.BatchID, t.Index, a.task.Included.TxHash, snapshot.Pending != 0 || snapshot.Frozen != nil})
 }
 
-func (a *account) round(ctx context.Context, t *Task, after *string, monitor *telemetry.Worker) (result error) {
+func (a *account) round(parent context.Context, t *Task, after *string, monitor *telemetry.Worker) (result error) {
+	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
+	defer cancel()
 	a.task = nil
 	if err := a.sample(ctx); err != nil {
 		return err
@@ -309,9 +309,11 @@ func (a *account) round(ctx context.Context, t *Task, after *string, monitor *te
 		if err == nil && r.Intent.Publication != nil {
 			p := r.Intent.Publication
 			if p.Target != a.view.Key() {
-				return txmanager.ErrBusy
+				// Another route owns this nonce. Keep observing this route.
+				walletErr = txmanager.ErrBusy
+			} else {
+				t = &Task{p.BatchID, p.Index}
 			}
-			t = &Task{p.BatchID, p.Index}
 		} else if err != nil && !errors.Is(err, pebble.ErrNotFound) {
 			return err
 		}
@@ -342,9 +344,13 @@ func (a *account) round(ctx context.Context, t *Task, after *string, monitor *te
 	if t != nil {
 		// Rotate through coverage independently of the lowest unresolved nonce.
 		// Only the priority task may sign or broadcast in this round.
+		// Give the rotating task a fresh budget even if archival used the
+		// whole send window. Shutdown still cancels both operations.
+		observe, stop := context.WithTimeout(parent, a.manager.Policy.RPCTimeout)
+		defer stop()
 		observer := *a
 		observer.permit = ""
-		return errors.Join(primaryErr, observer.process(ctx, Task{o.BatchID, o.Index}, n, e, txmanager.Operation{}))
+		return errors.Join(primaryErr, observer.process(observe, Task{o.BatchID, o.Index}, n, e, txmanager.Operation{}))
 	}
 	t = &Task{o.BatchID, o.Index}
 	return a.process(ctx, *t, n, errors.Join(walletErr, e), txmanager.Operation{})

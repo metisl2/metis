@@ -211,8 +211,8 @@ func (w *worker) runOperation(ctx context.Context, out io.Writer, op txmanager.O
 	// A manual send can be the first indexed operation after losing
 	// the queue. Release stale positions now, then defer only the
 	// authenticated batch so it cannot monopolize a narrow scan.
-	if p.Indexed && len(r.Intent.Messages) > 1 {
-		if err = w.reserveManualBatch(ctx, v, r, tx, op.Nonce); err != nil {
+	if p.Indexed {
+		if err = w.reserveManualMessages(ctx, v, r, tx, op.Nonce); err != nil {
 			return err
 		}
 	}
@@ -403,10 +403,10 @@ func (w *worker) decodeIndexedCall(tx *types.Transaction, expected []common.Hash
 	return members, messages, nil
 }
 
-func (w *worker) reserveManualBatch(ctx context.Context, v txmanager.View, r txmanager.Record, tx *types.Transaction, nonce uint64) error {
+func (w *worker) reserveManualMessages(ctx context.Context, v txmanager.View, r txmanager.Record, tx *types.Transaction, nonce uint64) error {
 	cfg := w.cfg
 	if cfg.Indexed == nil || cfg.Indexed.Queue == "" || cfg.Indexed.RetrySeconds == 0 || cfg.Indexed.RetrySeconds > cfg.MaxRetrySeconds {
-		return errors.New("indexed batch recovery requires a queue and retry interval")
+		return errors.New("indexed recovery requires a queue and retry interval")
 	}
 	if err := w.authorize(ctx, v, r.Intent, tx); err != nil {
 		return err

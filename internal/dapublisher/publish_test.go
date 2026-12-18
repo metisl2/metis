@@ -1515,6 +1515,75 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			t.Fatal("failed to restore original signed blob")
 		}
 	})
+	t.Run("coverage on a different target", func(t *testing.T) {
+		a, permit := newAccount(t)
+		approve(t, a, permit)
+		a.manager.BeforeBroadcast = denyBroadcast
+		before := backend.broadcasts
+		if _, err := a.manager.Submit(ctx, v, intent, build(2), false); !errors.Is(err, txmanager.ErrArchive) {
+			t.Fatal(err)
+		}
+		defer func() { backend.profile = common.Hash{}; backend.logs = nil }()
+		a.view.Profile[0] ^= 1
+		backend.profile = a.view.Profile
+		backend.logs = []types.Log{entry}
+		a.TaskDirectory = t.TempDir()
+		monitor, err := telemetry.StartWorker("", filepath.Join(a.JournalRoot, "status.json"), "publisher")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer monitor.Close()
+		watched := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: a.view.SettlementTarget, BlobHashes: hashes, BatchHashes: hashes}
+		if err := watched.saveTracked(a.manager, true); err != nil {
+			t.Fatal(err)
+		}
+		var after string
+		if err := a.round(ctx, nil, &after, monitor); !errors.Is(err, txmanager.ErrBusy) {
+			t.Fatal("missing cross-target send restriction", err)
+		}
+		if err := watched.load(a.manager); err != nil || watched.Included == nil || watched.Included.TxHash != external.Hash() || watched.Nonce != nil || backend.broadcasts != before {
+			t.Fatal("missing independent coverage or borrowed occupation", err)
+		}
+	})
+	t.Run("fee rise before first broadcast", func(t *testing.T) {
+		a, permit := newAccount(t)
+		a.Prepared = servePrepared(t)
+		permit.AllowAutoReplace = true
+		approve(t, a, permit)
+		a.manager.Policy.BumpCooldown = 0
+		before := backend.broadcasts
+		backend.accept = true
+		defer func() { backend.head = nil; backend.blobBase = 0; backend.accept = false }()
+		a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
+			backend.head = &types.Header{ParentHash: header.Hash(), Number: big.NewInt(11), Difficulty: new(big.Int), BaseFee: big.NewInt(4)}
+			backend.blobBase = 3
+			return txmanager.View{Block: backend.head}, nil
+		}
+		task := Task{BatchID: id}
+		if err := a.process(ctx, task, nonce, nil, txmanager.Operation{}); !errors.Is(err, txmanager.ErrFeeCap) || !errors.Is(err, errViewChanged) || backend.broadcasts != before {
+			t.Fatal("expected replanning before initial broadcast", err)
+		}
+		original, err := a.manager.Record(nonce)
+		if err != nil || len(original.Versions) != 1 || len(original.Versions[0].Raw) == 0 || original.HasBroadcastAttempt() {
+			t.Fatal("missing unbroadcast version", err)
+		}
+		a.view.Head = backend.head
+		a.Prepared = ""
+		permit.MaxNetworkFeeWei = original.PendingExposure().OperatingTotalWei
+		approve(t, a, permit)
+		if err := a.process(ctx, task, nonce, nil, txmanager.Operation{}); !errors.Is(err, txmanager.ErrBudget) || backend.broadcasts != before {
+			t.Fatal("over-budget initial replacement", err)
+		}
+		permit.MaxNetworkFeeWei = permit.CumulativeBudgetWei
+		approve(t, a, permit)
+		if err := a.process(ctx, task, nonce, nil, txmanager.Operation{}); err != nil {
+			t.Fatal(err)
+		}
+		r, err := a.manager.Record(nonce)
+		if err != nil || len(r.Versions) != 2 || r.AutoReplacements != 1 || !bytes.Equal(r.Versions[0].Raw, original.Versions[0].Raw) || r.Versions[0].Attempts != 0 || r.Versions[1].Attempts != 1 || !bytes.Equal(backend.raw, r.Versions[1].Raw) || backend.broadcasts != before+1 {
+			t.Fatal("did not preserve and replace unbroadcast signature", err)
+		}
+	})
 	t.Run("competing coverage during archive", func(t *testing.T) {
 		a, permit := newAccount(t)
 		a.Prepared = servePrepared(t)
@@ -1611,7 +1680,20 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		}
 		var missing atomic.Bool
 		missing.Store(true)
+		// Require two concurrent reads without depending on machine speed.
+		var arrivals atomic.Int32
+		both := make(chan struct{})
 		storage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if missing.Load() && (strings.HasSuffix(r.URL.Path, "/blobs/1") || strings.HasSuffix(r.URL.Path, "/blobs/2")) {
+				if arrivals.Add(1) == 2 {
+					close(both)
+				}
+				select {
+				case <-both:
+				case <-r.Context().Done():
+					return
+				}
+			}
 			switch {
 			case r.Method == http.MethodPut:
 				if strings.Contains(r.URL.Path, "/blobs/") {

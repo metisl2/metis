@@ -964,7 +964,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 	if err = executionLoop(ctx, io.Discard, io.Discard, cfgFile, pFile, time.Second, time.Minute, true); err != nil {
 		t.Fatal(err)
 	}
-	var recoveredQueue string
+	var recoveredQueues []string
 	if cfg.Indexed != nil && len(raws) > 1 {
 		t.Run("changed proposal before batch recovery", func(t *testing.T) {
 			check := func(e error) {
@@ -1025,6 +1025,8 @@ func TestSignedBridgeArchive(t *testing.T) {
 				t.Fatal("failed to restore signed batch", len(held))
 			}
 		})
+	}
+	if cfg.Indexed != nil {
 		restartNode := node
 		if mixed && workerIndex == 1 {
 			fresh := deliveryInput
@@ -1069,7 +1071,12 @@ func TestSignedBridgeArchive(t *testing.T) {
 		restarted := cfg
 		idx := *cfg.Indexed
 		idx.ScanLimit = 1
-		if restartNode != node {
+		if len(raws) == 1 {
+			// Lose the entire queue before manual replay. Install the archived
+			// delivery before the worker gets a chance to rediscover the message.
+			idx.Queue = t.TempDir()
+			recoveredQueues = append(recoveredQueues, idx.Queue)
+		} else if restartNode != node {
 			idx.Queue = t.TempDir()
 		}
 		idx.NoCodeWaitSeconds = new(uint32)
@@ -1091,6 +1098,13 @@ func TestSignedBridgeArchive(t *testing.T) {
 			if err = errors.Join(err, q.Close()); err != nil {
 				t.Fatal(err)
 			}
+		}
+		if len(raws) == 1 {
+			idx.Queue = t.TempDir()
+			recoveredQueues = append(recoveredQueues, idx.Queue)
+			restartFile = write("restart-bump.json", restarted)
+		}
+		if restartNode != node || len(raws) == 1 {
 			bump := p
 			bump.FeeCapWei = new(big.Int).Lsh(p.FeeCapWei, 1)
 			bump.TipCapWei = new(big.Int).Lsh(p.TipCapWei, 1)
@@ -1114,9 +1128,9 @@ func TestSignedBridgeArchive(t *testing.T) {
 		}
 		// The journal can also outlive the queue, as when enabling indexed scheduling
 		// after a prepared submission. Disallow new submissions during rediscovery.
-		if envelope.MessageType == bridge.GenericCallKind && !mixed {
-			recoveredQueue = t.TempDir()
-			idx.Queue, idx.ScanLimit = recoveredQueue, cfg.Indexed.ScanLimit
+		if len(raws) > 1 && envelope.MessageType == bridge.GenericCallKind && !mixed {
+			idx.Queue, idx.ScanLimit = t.TempDir(), cfg.Indexed.ScanLimit
+			recoveredQueues = append(recoveredQueues, idx.Queue)
 			capped := p
 			capped.MaxCalldataBytes = 1
 			if err = executionLoop(ctx, io.Discard, io.Discard, write("rediscover.json", restarted), write("cap.json", capped), time.Second, time.Minute, true); err != nil {
@@ -1330,7 +1344,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 				}
 			})
 		}
-		if recoveredQueue != "" {
+		for _, recoveredQueue := range recoveredQueues {
 			recovered := w
 			idx := *cfg.Indexed
 			idx.Queue = recoveredQueue
@@ -1346,6 +1360,10 @@ func TestSignedBridgeArchive(t *testing.T) {
 			_ = q.Close()
 			if err != nil || settled.Outcome != scheduler.Succeeded || settled.EarnedWei != envelope.SourceFee.AmountWei.String() {
 				t.Fatal("missing receipt for rediscovered signed message", settled, err)
+			}
+			executionFee := new(big.Int).Sub(workerReceipt.TotalNetworkFee, workerReceipt.DAFee)
+			if settled.Block != workerReceipt.Receipt.BlockHash || settled.ExecutionFeeWei != executionFee.String() || settled.DAFeeWei != workerReceipt.DAFee.String() {
+				t.Fatal("recovered message fees differ from the signed archive", settled)
 			}
 		}
 

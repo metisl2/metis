@@ -223,3 +223,34 @@ func TestInterruptedReplacement(t *testing.T) {
 		}
 	}
 }
+
+func TestUnbroadcastFeeIncrease(t *testing.T) {
+	now := time.Unix(1000, 0)
+	for _, blob := range []bool{false, true} {
+		p := Defaults(blob)
+		r := Record{Versions: []Version{{Created: now, SigningAttempts: 1}}}
+		decide := func(at time.Time, allowed bool) Action { return r.Decide(at, p, true, allowed, true) }
+		due := now.Add(p.BumpCooldown)
+		if decide(due, true) != Resume {
+			t.Fatal("unknown signing result must resume the exact request")
+		}
+		r.Versions[0].Raw = []byte{1}
+		if decide(now, true) != Wait || decide(due, false) != Wait || decide(due, true) != Replace {
+			t.Fatal("signed first send ignored cooldown or replacement permission", blob)
+		}
+		r.Versions = append(r.Versions, Version{Created: due, SigningAttempts: 1})
+		due = due.Add(p.BumpCooldown)
+		if decide(due, true) != ResumeReplacement || decide(due, false) != Wait {
+			t.Fatal("unknown replacement must keep its original authorization")
+		}
+		r.Versions[1].Raw = []byte{2}
+		r.AutoReplacements = 1
+		if decide(due, true) != Replace {
+			t.Fatal("signed replacement stuck before first broadcast")
+		}
+		r.AutoReplacements = p.MaxAutoReplacements
+		if decide(due, true) != Wait || r.Decide(due, p, true, true, false) != ResumeReplacement {
+			t.Fatal("replacement limit or falling fee ignored")
+		}
+	}
+}

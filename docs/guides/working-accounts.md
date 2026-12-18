@@ -50,11 +50,13 @@ Recovery settings use duration strings under `Recovery`. Defaults are shown belo
 | MaxRebroadcasts | 3 | 3 |
 | MaxSignAttempts | 2 | 2 |
 
-For a new publication, the publisher reads the Prepared manifest and selected Blob within one `RPCTimeout`. After signing, it verifies the saved sidecar and checks every required archive before each send. It repairs missing copies from another verified replica or the signed sidecar. If no copy exists for another Blob, it reads that Blob from Prepared with a separate `RPCTimeout`. The publisher then samples the approved route again and checks the account and position at that head. Normal head advancement during archival does not require another signature.
+For a new publication, the publisher reads the Prepared manifest and selected Blob within one `RPCTimeout`. After signing, it verifies the saved sidecar and checks every required archive before each send. It repairs missing copies from another verified replica or the signed sidecar. If no copy exists for another Blob, it reads that Blob from Prepared with a separate `RPCTimeout`. The publisher then samples the approved route again and checks the account and position at that head. Normal head advancement during archival does not require another signature. After checking the first Blob, the publisher verifies up to eight positions concurrently. The two-minute send window and the rotating coverage check have separate deadlines. A pending nonce on another settlement target blocks sending while the current target continues to track coverage.
 
 `Expires` sets the deadline for KMS initialization, signing and broadcast. Local keystore decryption can finish later, but signing still requires a valid deadline. If a request times out, inspect the journal before retrying. An outstanding attempt can still represent a signature or transaction in flight.
 
 When both automatic replacement and replay are enabled, allow Executor to call `metis_getDAFeeConfig` on its RPC endpoint. It uses the current parent and Profile to check the proposed execution and DA costs before simulation.
+
+If fees rise above the signed caps before the first send, a worker with `AllowAutoReplace` can raise fees after `BumpCooldown` from version creation, subject to budget and `MaxAutoReplacements`. With an unknown signing result, the worker must recover the original request first.
 
 A pending hash suppresses automatic replay even if the broadcast RPC lost its response. For an accepted transaction missing from the pool, the worker can replay the signed bytes after backoff. Once the transaction is stale and the bump cooldown has elapsed, an authorized automatic replacement with attempts remaining takes priority. This lets Executor refresh an expired proof even if simulation rejects the original bytes before broadcast. If the automatic quote exceeds a unit price cap or preflight rejects the bump for total fees, budget or retained balance, the worker can still replay the saved bytes after the pool absence and retry delays. Replay requires permission, remaining attempts, sufficient fee caps, a successful simulation and a fresh spending check. This fallback ends when the replacement signing request is journaled. If a replay loses its response, the worker checks the pool again and honors the next retry deadline. A manual replacement still reports the cap error.
 
@@ -75,6 +77,8 @@ metis-executor tx rebroadcast --config operator.json --nonce 7 --intent "$INTENT
 metis-da tx rebroadcast --config publisher.json --nonce 7 --expected-hash "$TX_HASH" --permission publication-permit.json
 metis-da tx reconcile --config publisher.json --nonce 7
 ```
+
+For manual Indexed replay or replacement, configure a writable `Indexed.Queue` and a valid `Indexed.RetrySeconds`. Applying the operation restores the nonce binding before sending, even for one message in an empty queue. Preview leaves the queue unchanged.
 
 For an Indexed Executor replacement, [sync the Ethereum index](bridge-executor.md#index-and-inspect-a-deployment) through the applied L1Origin first. Preview opens the index read-only. The executor rebuilds the proof for the original ordered messages against the pinned head and checks the new call before signing. Exact retries for one message or a batch use the saved calldata and proof. They still require current authorization, readiness, successful simulation and sufficient reserves. If the current DA estimate exceeds the signed version's frozen reserve, both preview and apply refuse recovery. Wait for a lower estimate or preview a separately authorized replacement with a new reservation.
 

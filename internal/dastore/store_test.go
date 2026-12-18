@@ -2,7 +2,7 @@ package dastore
 
 import (
 	"bytes"
-
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -95,7 +95,7 @@ func TestArchiveRequiresEveryReplica(t *testing.T) {
 		o.BaseEndpoint = &server.URL
 	})
 	set := Archives{{client, Target{Bucket: "first"}}, {client, Target{Bucket: "second"}}}
-	load := func(i int) ([]byte, error) { return blobs[i][:], nil }
+	load := func(_ context.Context, i int) ([]byte, error) { return blobs[i][:], nil }
 	if err := set.Archive(t.Context(), m, id, hashes, load); err == nil || !strings.Contains(err.Error(), "second") || !strings.Contains(err.Error(), "Blob 1") {
 		t.Fatal("required replica failure must block the Batch", err)
 	}
@@ -106,8 +106,8 @@ func TestArchiveRequiresEveryReplica(t *testing.T) {
 	if committed {
 		t.Fatal("manifest written to incomplete replica")
 	}
-	load = func(i int) ([]byte, error) {
-		t.Fatalf("retry ignored existing replica of Blob %d", i)
+	load = func(_ context.Context, i int) ([]byte, error) {
+		t.Errorf("retry ignored existing replica of Blob %d", i)
 		return nil, nil
 	}
 	if err := set.Archive(t.Context(), m, id, hashes, load); err != nil {

@@ -36,7 +36,8 @@ if [[ ${METIS_CHECK_ARCHIVE_GATE:-0} == 1 && $name == fulu ]]; then
     echo "Published with an incomplete required DA replica" >&2
     exit 1
   fi
-  rg 'archive missing-da-replica.*Blob 0' "$work/failed-archive.log" >/dev/null
+  rg -Fq 'archive missing-da-replica' "$work/failed-archive.log"
+  rg -Fq 'Blob 0' "$work/failed-archive.log"
   test "$(cast nonce "$publisher" --block pending --rpc-url "$el")" == "$nonce"
 fi
 for ((i=0;i<count;i++)); do

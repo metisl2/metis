@@ -206,12 +206,16 @@ func (a *account) authorize(ctx context.Context, v txmanager.View, i txmanager.I
 	if err := a.checkCoverage(ctx, head, p, tx.Nonce()); err != nil {
 		return nil, err
 	}
-	if !a.manual && a.action == txmanager.Replay && head.Hash() != a.view.Head.Hash() {
+	if !a.manual && head.Hash() != a.view.Head.Hash() {
 		blob, err := a.client.BlobBaseFee(ctx)
 		if err != nil {
 			return nil, err
 		}
 		if head.BaseFee.Cmp(tx.GasFeeCap()) > 0 || blob.Cmp(tx.BlobGasFeeCap()) > 0 {
+			// Let a single-position publisher replan at the new prices too.
+			if p.AllowAutoReplace {
+				return nil, errors.Join(errViewChanged, txmanager.ErrFeeCap)
+			}
 			return nil, txmanager.ErrFeeCap
 		}
 	}

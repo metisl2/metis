@@ -312,7 +312,7 @@ func (a *account) archivePublication(ctx context.Context, archives dastore.Archi
 		return fmt.Errorf("signed Batch %s Blob %d: %w", o.BatchID, o.Index, err)
 	}
 	base := strings.TrimRight(a.Prepared, "/") + "/batches/" + o.BatchID.Hex()
-	return archives.Archive(ctx, m, o.BatchID, o.BatchHashes, func(i int) ([]byte, error) {
+	return archives.Archive(ctx, m, o.BatchID, o.BatchHashes, func(ctx context.Context, i int) ([]byte, error) {
 		if i == int(o.Index) {
 			return signed, nil
 		}

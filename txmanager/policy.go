@@ -228,7 +228,16 @@ func (r Record) Decide(now time.Time, p Policy, allowReplay, allowReplace, overB
 	if v.Purpose == CancelPurpose || v.OperationID != "" || now.Before(v.Created) {
 		return Wait
 	}
+	canReplace := allowReplace && r.AutoReplacements < p.MaxAutoReplacements
 	if len(v.History) == 0 {
+		// An outstanding signing request must keep its digest. Once the
+		// signature is durable, a fee rise can block even the first send.
+		if len(v.Raw) != 0 && overBase {
+			if canReplace && now.Sub(v.Created) >= p.BumpCooldown {
+				return Replace
+			}
+			return Wait
+		}
 		return v.resumeAction(p, len(r.Versions) == 1, allowReplace)
 	}
 	last := v.History[len(v.History)-1]
@@ -243,7 +252,7 @@ func (r Record) Decide(now time.Time, p Policy, allowReplay, allowReplace, overB
 	unseen := !v.UnseenSince.IsZero() && now.Sub(v.UnseenSince) >= p.Backoff
 	// An evicted transaction can fail preflight indefinitely (e.g. an
 	// expired proof). Such failures never consume a broadcast attempt.
-	if (stale || overBase || last.Result == Underpriced) && allowReplace && r.AutoReplacements < p.MaxAutoReplacements && now.Sub(since) >= p.BumpCooldown {
+	if (stale || overBase || last.Result == Underpriced) && canReplace && now.Sub(since) >= p.BumpCooldown {
 		return Replace
 	}
 	if !allowReplay || overBase || v.Attempts > p.MaxRebroadcasts || now.Before(v.NextReplay) {
