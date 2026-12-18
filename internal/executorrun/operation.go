@@ -226,15 +226,12 @@ func (w *worker) runOperation(ctx context.Context, out io.Writer, op txmanager.O
 			Reservation    *txmanager.Reservation
 		}{r.Public(), tx.GasFeeCap().String(), tx.GasTipCap().String(), risk})
 	}
-	// A manual send can be the first indexed operation after losing
-	// the queue. Release stale positions now, then defer only the
-	// authenticated batch so it cannot monopolize a narrow scan.
+	var hash common.Hash
 	if p.Indexed {
-		if err = w.reserveManualMessages(ctx, v, r, tx, op.Nonce); err != nil {
-			return err
-		}
+		hash, err = w.submitManualMessages(ctx, v, r, tx, action == txmanager.Replace)
+	} else {
+		hash, err = m.Submit(ctx, v, r.Intent, tx, action == txmanager.Replace)
 	}
-	hash, err := m.Submit(ctx, v, r.Intent, tx, action == txmanager.Replace)
 	if err != nil {
 		return err
 	}
@@ -421,25 +418,35 @@ func (w *worker) decodeIndexedCall(tx *types.Transaction, expected []common.Hash
 	return members, messages, nil
 }
 
-func (w *worker) reserveManualMessages(ctx context.Context, v txmanager.View, r txmanager.Record, tx *types.Transaction, nonce uint64) error {
+// A manual send can be the first Indexed operation after losing the
+// queue. Persist all bindings before submission, even if the reply is lost.
+func (w *worker) submitManualMessages(ctx context.Context, v txmanager.View, r txmanager.Record, tx *types.Transaction, replace bool) (hash common.Hash, err error) {
 	cfg := w.cfg
 	if err := w.authorize(ctx, v, r.Intent, tx); err != nil {
-		return err
+		return common.Hash{}, err
 	}
 	q, err := scheduler.OpenQueue(cfg.Indexed.Queue, cfg.Domain)
 	if err != nil {
-		return err
+		return common.Hash{}, err
 	}
-	now := time.Now()
+	defer func() { err = errors.Join(err, q.Close()) }()
+	now, nonce := time.Now(), tx.Nonce()
 	round := scanRound{worker: w, manager: w.manager, queue: q, nonce: nonce, now: now, receipts: make(map[uint64]receiptReport)}
 	marks, err := round.restoreMessages(ctx, w.indexedMessages)
-	if err == nil {
-		err = q.Reserve(marks, now.Add(time.Duration(cfg.Indexed.RetrySeconds)*time.Second), nonce)
+	if err != nil {
+		return common.Hash{}, err
 	}
-	if err = errors.Join(err, q.Close()); err != nil {
-		return err
+	retry := now.Add(time.Duration(cfg.Indexed.RetrySeconds) * time.Second)
+	if marks[0].Due.ReadyAt(retry) {
+		if err := q.Reserve(marks, retry, nonce); err != nil {
+			return common.Hash{}, err
+		}
 	}
-	return nil
+	hash, err = w.manager.Submit(ctx, v, r.Intent, tx, replace)
+	if err == nil && marks[0].BlockedReason != "" {
+		err = q.ClearSpendingBlock(nonce)
+	}
+	return hash, err
 }
 
 func (w *worker) settle(ctx context.Context, n uint64, out io.Writer) error {

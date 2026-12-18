@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	ethereum "github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/accounts/abi"
@@ -301,39 +302,25 @@ func (a *account) searchRegistration(ctx context.Context, o *publicationObservat
 		if err != nil {
 			if first < last && strings.Contains(strings.ToLower(err.Error()), "block range") {
 				s.Window = (last - first + 1) / 2
+				s.NextLog = 0
 				continue
 			}
 			return nil, errors.Join(lookupErr, err)
 		}
-		for _, entry := range logs {
-			if entry.Removed {
-				continue
-			}
-			_, _, covered, err := p.publicationIndex(event, &entry)
-			if err != nil {
-				return nil, err
-			}
-			if !covered {
-				continue
-			}
-			receipt, err := p.carrierReceipt(ctx, a.client, event, entry.TxHash, entry.BlockHash, last)
-			if err != nil {
-				lookupErr = errors.Join(lookupErr, err)
-				continue
-			}
-			if receipt != nil {
-				return receipt, nil
-			}
+		receipt, err := p.searchPage(ctx, a.client, event, s, logs)
+		if receipt != nil {
+			return receipt, nil
 		}
-		// process saves the last complete page with the watch even when
-		// the next RPC exceeds this round's deadline.
-		if err := ctx.Err(); err != nil {
-			return nil, errors.Join(lookupErr, err)
+		if err != nil {
+			lookupErr = errors.Join(lookupErr, err)
+		}
+		if ctx.Err() != nil {
+			return nil, errors.Join(lookupErr, ctx.Err())
 		}
 		if first == start {
 			break
 		}
-		s.Next = first - 1
+		s.Next, s.NextLog = first-1, 0
 	}
 	// A complete pass without proof must revisit missing receipts and
 	// any duplicate publications mined since the search began.
@@ -341,7 +328,43 @@ func (a *account) searchRegistration(ctx context.Context, o *publicationObservat
 	return nil, errors.Join(lookupErr, errors.New("registered publication has no canonical carrier receipt"))
 }
 
+// The page boundaries and log order are stable under the search anchor.
+// If the round ends during a lookup, give the next candidate the first
+// turn on restart. A full pass without proof retries skipped candidates.
+func (p frozenPosition) searchPage(ctx context.Context, client *ethclient.Client, event abi.Event, s *carrierSearch, logs []types.Log) (*types.Receipt, error) {
+	var lookupErr error
+	for i, entry := range logs {
+		if ctx.Err() != nil {
+			break
+		}
+		if i < s.NextLog || entry.Removed {
+			continue
+		}
+		_, _, covered, err := p.publicationIndex(event, &entry)
+		if err != nil {
+			lookupErr = errors.Join(lookupErr, err)
+			continue
+		}
+		if !covered {
+			continue
+		}
+		receipt, err := p.carrierReceipt(ctx, client, event, entry.TxHash, entry.BlockHash, s.Next)
+		if receipt != nil {
+			return receipt, nil
+		}
+		s.NextLog = i + 1
+		lookupErr = errors.Join(lookupErr, err)
+	}
+	return nil, lookupErr
+}
+
 func (p frozenPosition) carrierReceipt(ctx context.Context, client *ethclient.Client, event abi.Event, hash, block common.Hash, through uint64) (*types.Receipt, error) {
+	// Leave time for another carrier and the canonical head check.
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Until(deadline)/2)
+		defer cancel()
+	}
 	receipt, err := canonicalReceipt(ctx, client, hash)
 	if err != nil || receipt == nil || receipt.BlockNumber.Uint64() > through || receipt.BlockHash != block {
 		return nil, err

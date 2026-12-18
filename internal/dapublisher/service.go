@@ -263,7 +263,7 @@ func (a *account) publishStatus(monitor *telemetry.Worker, err error) error {
 		_, approvalErr := a.permission()
 		enabled = approvalErr == nil
 	}
-	return monitor.Publish(a.manager, a.DailyBudgetWei, a.BalanceWarningWei, task, enabled, err)
+	return monitor.Publish(a.manager, a.DailyBudgetWei, a.BalanceWarningWei, task, enabled, txmanager.Reason(err))
 }
 
 func (a *account) publishResult(out io.Writer, t Task, err error) error {
@@ -295,18 +295,34 @@ func (a *account) round(parent context.Context, t *Task, after *string, monitor 
 		return err
 	}
 	view := txmanager.View{Block: a.view.Head}
-	n, walletErr := a.manager.Reconcile(ctx, view)
-	balance, e := a.client.BalanceAtHash(ctx, a.Domain.Sender, view.Block.Hash())
-	monitor.Observe(view, n, walletErr, balance, e)
-
+	n, reconcileErr := a.manager.Reconcile(ctx, view)
+	balance, balanceErr := a.client.BalanceAtHash(ctx, a.Domain.Sender, view.Block.Hash())
+	monitor.Observe(view, n, reconcileErr, balance, balanceErr)
+	if balanceErr != nil {
+		defer func() { result = errors.Join(balanceErr, result) }()
+	}
+	// A balance outage disables spending but leaves the reconciled nonce
+	// and the independent finality check available to every observer.
+	process := func(ctx context.Context, task Task, observeOnly bool) error {
+		if !observeOnly && balanceErr == nil {
+			return a.process(ctx, task, n, reconcileErr, txmanager.Operation{})
+		}
+		observer := *a
+		observer.permit = ""
+		err := observer.process(ctx, task, n, reconcileErr, txmanager.Operation{})
+		if a.task == nil {
+			a.task = observer.task
+		}
+		return err
+	}
 	if t != nil {
-		return a.process(ctx, *t, n, errors.Join(walletErr, e), txmanager.Operation{})
+		return process(ctx, *t, false)
 	}
 	ingestErr := a.ingest()
 	defer func() { result = errors.Join(ingestErr, result) }()
 	var primaryErr error
 	var occupied bool
-	if walletErr == nil {
+	if reconcileErr == nil {
 		r, err := a.manager.Record(n)
 		if err == nil && r.Intent.Publication != nil {
 			occupied = true
@@ -315,7 +331,7 @@ func (a *account) round(parent context.Context, t *Task, after *string, monitor 
 				// A different target blocks spending, not finality checks.
 				primaryErr = txmanager.ErrBusy
 			} else {
-				primaryErr = a.process(ctx, Task{p.BatchID, p.Index}, n, e, txmanager.Operation{})
+				primaryErr = process(ctx, Task{p.BatchID, p.Index}, false)
 			}
 		} else if err != nil && !errors.Is(err, pebble.ErrNotFound) {
 			return err
@@ -323,7 +339,7 @@ func (a *account) round(parent context.Context, t *Task, after *string, monitor 
 	}
 	key, err := a.manager.NextTask(*after)
 	if err != nil || key == "" {
-		return errors.Join(primaryErr, walletErr, e, err)
+		return errors.Join(primaryErr, reconcileErr, err)
 	}
 	*after = key
 	if a.task != nil && key == a.task.key() {
@@ -347,16 +363,9 @@ func (a *account) round(parent context.Context, t *Task, after *string, monitor 
 		// whole send window. Shutdown still cancels both operations.
 		observe, stop := context.WithTimeout(parent, a.manager.Policy.RPCTimeout)
 		defer stop()
-		observer := *a
-		observer.permit = ""
-		err = observer.process(observe, Task{o.BatchID, o.Index}, n, e, txmanager.Operation{})
-		if a.task == nil {
-			a.task = observer.task
-		}
-		return errors.Join(primaryErr, err)
+		return errors.Join(primaryErr, process(observe, Task{o.BatchID, o.Index}, true))
 	}
-	t = &Task{o.BatchID, o.Index}
-	return a.process(ctx, *t, n, errors.Join(walletErr, e), txmanager.Operation{})
+	return process(ctx, Task{o.BatchID, o.Index}, false)
 }
 
 func Transaction(ctx context.Context, out io.Writer, file, permit string, op txmanager.Operation) error {
@@ -471,6 +480,7 @@ func (a *account) preview(ctx context.Context, out io.Writer, op txmanager.Opera
 		return txmanager.ErrBusy
 	}
 	a.manual = true
+	a.acknowledgeDuplicate = op.AcknowledgeDuplicate
 	a.action = r.ManualAction(op.Action)
 	a.task = &publicationObservation{Network: pub.Network, Target: a.view.SettlementTarget, Publisher: a.Domain.Sender, BatchID: pub.BatchID, Index: pub.Index}
 	if err := a.task.load(m); err != nil {

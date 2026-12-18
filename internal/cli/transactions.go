@@ -73,6 +73,9 @@ func transactionCommand(name txmanager.Action, executor bool, run TransactionHan
 			}
 		}
 	}
+	if !executor && (resume || name == txmanager.Replace) {
+		f.BoolVar(&op.AcknowledgeDuplicate, "ack-duplicate-spend", false, "accept duplicate publication fees after a lost signing response")
+	}
 	if resume {
 		f.Uint64Var(&op.Version, "version", 0, "one-based signing version")
 		f.StringVar(&digest, "expected-digest", "", "frozen signing request digest")
@@ -81,7 +84,6 @@ func transactionCommand(name txmanager.Action, executor bool, run TransactionHan
 			cmd.Short = "Retry an interrupted cancellation signature at the saved fees"
 		} else {
 			cmd.Short = "Recover an interrupted publication after competing coverage"
-			f.BoolVar(&op.AcknowledgeDuplicate, "ack-duplicate-spend", false, "accept duplicate publication fees after a lost signing response")
 			RequireFlags(cmd, "ack-duplicate-spend")
 		}
 	}
@@ -92,10 +94,7 @@ func transactionCommand(name txmanager.Action, executor bool, run TransactionHan
 		if op.Apply != (op.ID != "") {
 			return errors.New("use --apply and --operation-id together")
 		}
-		if resume && !executor && !op.AcknowledgeDuplicate {
-			return errors.New("publication signing recovery requires duplicate spending acknowledgement")
-		}
-		if err := parseOperationTarget(&op, hash, intent, digest); err != nil {
+		if err := parseOperationTarget(&op, executor, hash, intent, digest); err != nil {
 			return err
 		}
 		return WorkerError(run(cmd.Context(), cmd.OutOrStdout(), *cfg, permit, op))
@@ -103,11 +102,14 @@ func transactionCommand(name txmanager.Action, executor bool, run TransactionHan
 	return cmd
 }
 
-func parseOperationTarget(op *txmanager.Operation, hash, intent, digest string) error {
+func parseOperationTarget(op *txmanager.Operation, executor bool, hash, intent, digest string) error {
 	if op.Action == txmanager.ActionReconcile && op.RetireUnexposed != (hash != "") {
 		return errors.New("retirement requires an expected hash")
 	}
 	if op.Action == txmanager.ActionResumeSigning {
+		if !executor && !op.AcknowledgeDuplicate {
+			return errors.New("publication signing recovery requires duplicate spending acknowledgement")
+		}
 		if op.Version == 0 || intent == "" {
 			return errors.New("signing recovery requires intent and version")
 		}

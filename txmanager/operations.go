@@ -135,6 +135,14 @@ func (r Record) ManualAction(action Action) Action {
 	return action
 }
 
+// RecoveredPublicationSignature identifies a lost signing response followed
+// by a saved signature. Such a nonce cannot be retired as unexposed.
+func (r Record) RecoveredPublicationSignature() bool {
+	return r.Intent.Publication != nil && slices.ContainsFunc(r.Versions, func(v Version) bool {
+		return v.SigningAttempts > 1 && len(v.Raw) > 0
+	})
+}
+
 // InterruptedPublication identifies the original request even when no hash
 // was returned. After a successful retry an archive failure can still leave
 // the signed bytes pending their first broadcast.
@@ -149,7 +157,7 @@ func (r Record) InterruptedPublication() (uint64, common.Hash) {
 	if last.Attempts != 0 {
 		return 0, common.Hash{}
 	}
-	if len(last.Raw) > 0 && (r.HasBroadcastAttempt() || !slices.ContainsFunc(r.Versions, func(v Version) bool { return v.SigningAttempts > 1 })) {
+	if len(last.Raw) > 0 && (r.HasBroadcastAttempt() || !r.RecoveredPublicationSignature()) {
 		return 0, common.Hash{}
 	}
 	return uint64(len(r.Versions)), last.Digest

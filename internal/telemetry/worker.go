@@ -127,7 +127,7 @@ func (w *Worker) Observe(view txmanager.View, n uint64, reconcileErr error, bala
 	}
 }
 
-func (w *Worker) Publish(m *txmanager.Manager, daily, warning *big.Int, task json.RawMessage, enabled bool, cycleErr error) error {
+func (w *Worker) Publish(m *txmanager.Manager, daily, warning *big.Int, task json.RawMessage, enabled bool, reason string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	snapshot, e := m.Snapshot(w.day, daily)
@@ -136,7 +136,7 @@ func (w *Worker) Publish(m *txmanager.Manager, daily, warning *big.Int, task jso
 	}
 	w.state.Snapshot = snapshot
 	w.state.UpdatedAt = time.Now().UTC()
-	w.state.LastError = txmanager.Reason(cycleErr)
+	w.state.LastError = reason
 	w.state.Task = task
 	w.state.Policy = m.Policy
 	if warning != nil {

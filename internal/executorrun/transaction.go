@@ -51,7 +51,7 @@ type worker struct {
 	observeAfter                     *scheduler.Reservation
 	observeThrough                   time.Time
 	preview                          bool
-	budgetBlock                      error
+	budgetBlock                      string
 	recovery                         txmanager.Action
 	manager                          *txmanager.Manager
 	monitor                          *telemetry.Worker
@@ -117,7 +117,7 @@ func (w *worker) authorize(ctx context.Context, view txmanager.View, intent txma
 	if w.manager != nil {
 		err := w.manager.CheckSpend(ctx, view, intent, tx)
 		if errors.Is(err, txmanager.ErrBudget) {
-			w.budgetBlock = err
+			w.budgetBlock = txmanager.Reason(err)
 			return fmt.Errorf("%w: %w", errWaiting, err)
 		}
 		return err
@@ -452,7 +452,7 @@ func (w *worker) open(ctx context.Context) (result error) {
 
 func (w *worker) cycle(ctx context.Context) (result error) {
 	w.recovery = ""
-	w.budgetBlock = nil
+	w.budgetBlock = ""
 	defer func() {
 		enabled := false
 		if w.permit != "" {
@@ -461,8 +461,8 @@ func (w *worker) cycle(ctx context.Context) (result error) {
 		}
 		// A spending refusal is a normal wait for the scheduler, but operators
 		// must see it when no other eligible transaction could be submitted.
-		status := result
-		if status == nil {
+		status := txmanager.Reason(result)
+		if status == "" {
 			status = w.budgetBlock
 		}
 		result = errors.Join(result, w.monitor.Publish(w.manager, w.cfg.DailyBudgetWei, w.cfg.BalanceWarningWei, nil, enabled, status))
@@ -627,7 +627,7 @@ func (w *worker) prepared(ctx context.Context, manager *txmanager.Manager, view 
 			hash, err = manager.Submit(ctx, view, intent, tx, w.recovery == txmanager.Replace)
 		}
 		if err == nil || errors.Is(err, txmanager.ErrBudget) {
-			w.budgetBlock = err
+			w.budgetBlock = txmanager.Reason(err)
 		}
 		if errors.Is(err, errWaiting) || errors.Is(err, txmanager.ErrBudget) || errors.Is(err, txmanager.ErrBusy) {
 			_, _ = fmt.Fprintf(w.diagnostics, "%s: %v\n", j.messages[0].ID, err)

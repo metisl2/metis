@@ -36,6 +36,7 @@ type carrierSearch struct {
 	AnchorHash   common.Hash
 	Next         uint64
 	Window       uint64
+	NextLog      int
 }
 
 type publicationObservation struct {

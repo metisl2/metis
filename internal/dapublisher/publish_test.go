@@ -190,6 +190,7 @@ func (c externalBlockChain) NonceAtHash(ctx context.Context, sender common.Addre
 }
 
 type versionReceiptRPC struct {
+	balanceErr    error
 	priorHead     *types.Header
 	reorgAtFinal  *types.Header
 	stopAfterPage bool
@@ -296,23 +297,26 @@ func (p *versionReceiptRPC) Call(call struct{ Input hexutil.Bytes }, _ json.RawM
 func (p *versionReceiptRPC) BlobBaseFee() hexutil.Uint64 { return max(1, p.blobBase) }
 
 func (p *versionReceiptRPC) EstimateGas(call map[string]json.RawMessage, ref rpc.BlockNumberOrHash) (hexutil.Uint64, error) {
-	if p.balance != 0 {
+	if p.balance != 0 || p.blobBase != 0 {
 		var cap hexutil.Uint64
 		if err := json.Unmarshal(call["maxFeePerBlobGas"], &cap); err != nil {
 			return 0, err
 		}
-		if cap*params.BlobTxBlobGasPerBlob >= p.balance {
+		if cap < p.blobBase {
+			return 0, errors.New("blob fee cap below base fee")
+		}
+		if p.balance != 0 && cap*params.BlobTxBlobGasPerBlob >= p.balance {
 			return 0, errors.New("insufficient funds for gas * price + value")
 		}
 	}
 	return p.publisherRPC.EstimateGas(call, ref)
 }
 
-func (p *versionReceiptRPC) GetBalance(common.Address, rpc.BlockNumberOrHash) hexutil.Uint64 {
+func (p *versionReceiptRPC) GetBalance(common.Address, rpc.BlockNumberOrHash) (hexutil.Uint64, error) {
 	if p.balance != 0 {
-		return p.balance
+		return p.balance, p.balanceErr
 	}
-	return 1000000000
+	return 1000000000, p.balanceErr
 }
 
 func (*versionReceiptRPC) ChainId() hexutil.Uint64 { return 777 }
@@ -884,6 +888,40 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		})
 		return &a, permit
 	}
+	t.Run("finalize peer during balance outage", func(t *testing.T) {
+		worker, permit := newAccount(t)
+		approve(t, worker, permit)
+		worker.TaskDirectory = t.TempDir()
+		monitor, err := telemetry.StartWorker("", filepath.Join(worker.JournalRoot, "status.json"), "publisher")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer monitor.Close()
+		backend.balanceErr = errors.New("balance unavailable")
+		defer func() { backend.balanceErr, backend.logs = nil, nil }()
+		waiting := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: view.SettlementTarget, BlobHashes: hashes, BatchHashes: hashes}
+		if err := waiting.saveTracked(worker.manager, true); err != nil {
+			t.Fatal(err)
+		}
+		var after string
+		before := backend.broadcasts
+		for _, covered := range []bool{false, true} {
+			if covered {
+				backend.logs = []types.Log{entry}
+			}
+			err := worker.round(ctx, nil, &after, monitor)
+			if err == nil || !strings.Contains(err.Error(), "balance unavailable") || backend.broadcasts != before {
+				t.Fatal("balance outage did not block spending", err)
+			}
+			key, err := worker.manager.NextTask("")
+			if err != nil || (key == "") != covered {
+				t.Fatal("incorrect watch during balance outage", key, covered, err)
+			}
+		}
+		if err := waiting.load(worker.manager); err != nil || waiting.Nonce != nil || waiting.Included == nil || waiting.Included.TxHash != external.Hash() {
+			t.Fatal("lost peer coverage", err)
+		}
+	})
 	t.Run("peer reorg during finality check", func(t *testing.T) {
 		worker, _ := newAccount(t)
 		defer func() { backend.head, backend.reorgAtFinal, backend.logs = nil, nil, nil }()
@@ -1111,7 +1149,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			t.Fatal("lost canonical charge or blocked next nonce", next)
 		}
 	})
-	t.Run("lost response followed by unbroadcast replacement", func(t *testing.T) {
+	replaceAfterSigningLoss := func(t *testing.T, covered bool) {
 		a, permit := newAccount(t)
 		permit.AllowDuplicateSpend = true
 		approve(t, a, permit)
@@ -1140,18 +1178,81 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		}
 		a.manager = m
 		m.BeforeBroadcast = denyBroadcast
-		if _, err = m.Submit(ctx, v, intent, build(2), false); !errors.Is(err, txmanager.ErrArchive) {
-			t.Fatal("missing archive outage", err)
-		}
 		apply := func(op txmanager.Operation) error {
 			return m.Apply(op, permit.Authorization, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, op) })
 		}
-		if err = apply(txmanager.Operation{Action: txmanager.Replace, Nonce: nonce, ExpectedHash: lost.hash, Apply: true, ID: "reprice"}); !errors.Is(err, txmanager.ErrArchive) {
-			t.Fatal("replacement did not reach archive", err)
+		bump := txmanager.Operation{Action: txmanager.Replace, Nonce: nonce, ExpectedHash: lost.hash, Apply: true, ID: "reprice"}
+		if covered {
+			backend.logs = []types.Log{entry}
+			defer func() { backend.blobBase = 0 }()
+			r, err := m.Record(nonce)
+			if err != nil {
+				t.Fatal(err)
+			}
+			recover := txmanager.Operation{Action: txmanager.ActionResumeSigning, Nonce: nonce, Intent: r.ID, Version: 1, ExpectedDigest: lost.digest, AcknowledgeDuplicate: true, Apply: true, ID: "recover"}
+			if err := apply(recover); !errors.Is(err, txmanager.ErrArchive) {
+				t.Fatal("missing archive outage after signing recovery", err)
+			}
+			backend.blobBase = 9
+			recover.ID = "old-prices"
+			if err := apply(recover); err == nil || !strings.Contains(err.Error(), "blob fee cap below base fee") {
+				t.Fatal("stale prices passed simulation", err)
+			}
+			r, err = m.Record(nonce)
+			if err != nil {
+				t.Fatal(err)
+			}
+			preview := bump
+			preview.ID, preview.Apply = "", false
+			if err := a.preview(ctx, io.Discard, preview, r); err == nil || !strings.Contains(err.Error(), "--ack-duplicate-spend") {
+				t.Fatal("missing explicit duplicate spend acknowledgement", err)
+			}
+			preview.AcknowledgeDuplicate, bump.AcknowledgeDuplicate = true, true
+			permit.AllowDuplicateSpend = false
+			approve(t, a, permit)
+			if err := a.preview(ctx, io.Discard, preview, r); err == nil {
+				t.Fatal("bypassed duplicate spending permission")
+			}
+			permit.AllowDuplicateSpend = true
+			limit := permit.CumulativeBudgetWei
+			permit.CumulativeBudgetWei = r.PendingExposure().OperatingTotalWei
+			approve(t, a, permit)
+			denied := bump
+			denied.ID = "over-budget"
+			if err := apply(denied); !errors.Is(err, txmanager.ErrCumulative) {
+				t.Fatal("expected cumulative budget refusal", err)
+			}
+			permit.CumulativeBudgetWei = limit
+			approve(t, a, permit)
+			var out bytes.Buffer
+			if err := a.preview(ctx, &out, preview, r); err != nil || !bytes.Contains(out.Bytes(), []byte(`"DuplicateSpend":true`)) {
+				t.Fatal("missing duplicate price preview", err)
+			}
+			backend.accept = true
+			defer func() { backend.accept = false }()
+			m.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
+				return v, nil
+			}
+		} else if _, err = m.Submit(ctx, v, intent, build(2), false); !errors.Is(err, txmanager.ErrArchive) {
+			t.Fatal("missing archive outage", err)
+		}
+		err = apply(bump)
+		if covered && err != nil || !covered && !errors.Is(err, txmanager.ErrArchive) {
+			t.Fatal("unexpected replacement result", err)
 		}
 		r, err := m.Record(nonce)
-		if err != nil || len(r.Versions) != 2 || r.Versions[0].SigningAttempts != 2 || r.Versions[1].SigningAttempts != 1 || r.HasBroadcastAttempt() {
+		if err != nil || len(r.Versions) != 2 || r.Versions[0].SigningAttempts != 2 || r.Versions[1].SigningAttempts != 1 || r.HasBroadcastAttempt() != covered {
 			t.Fatal("unexpected exposure", err)
+		}
+		if covered {
+			repriced, err := r.Versions[1].Request()
+			if err != nil || repriced.BlobGasFeeCap().Uint64() < 9 || r.Versions[0].Hash != lost.hash || r.PendingExposure().OperatingTotalWei.Cmp(repriced.Cost()) != 0 {
+				t.Fatal("did not retain original signature and maximum liability", err)
+			}
+			if backend.broadcasts != before+1 || !bytes.Equal(backend.raw, r.Versions[1].Raw) || r.Versions[0].Attempts != 0 {
+				t.Fatal("expected only the approved replacement to be sent")
+			}
+			return
 		}
 		backend.logs = []types.Log{entry}
 		m.BeforeBroadcast = nil
@@ -1163,7 +1264,9 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if err == nil || backend.broadcasts != before+1 || !bytes.Equal(backend.raw, r.Versions[1].Raw) {
 			t.Fatal("expected lost reply for exact saved replacement", err)
 		}
-	})
+	}
+	t.Run("lost response followed by unbroadcast replacement", func(t *testing.T) { replaceAfterSigningLoss(t, false) })
+	t.Run("reprice recovered signature after competing coverage", func(t *testing.T) { replaceAfterSigningLoss(t, true) })
 	t.Run("manual duplicate spend", func(t *testing.T) {
 		a, permit := newAccount(t)
 		m, task := a.manager, a.task
@@ -2120,6 +2223,67 @@ func TestCoveredPositionDoesNotReadPreparedBlob(t *testing.T) {
 		fresh.Included = nil
 		if err := a.observe(t.Context(), &fresh); err == nil || !strings.Contains(err.Error(), "incomplete lookup") || fresh.Included != nil {
 			t.Fatal("lost peer lookup failure", err)
+		}
+	})
+	t.Run("stalled peer receipt", func(t *testing.T) {
+		stalled := log
+		stalled.TxHash = common.Hash{42}
+		backend.logs = []types.Log{stalled, log}
+		defer func() { backend.logs = []types.Log{log} }()
+		var attempts atomic.Int32
+		interrupted, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			body, err := io.ReadAll(req.Body)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if bytes.Contains(body, []byte("eth_getTransactionReceipt")) && bytes.Contains(body, []byte(stalled.TxHash.Hex())) {
+				if attempts.Add(1) == 1 {
+					cancel() // End the first round during this candidate.
+				}
+				<-req.Context().Done()
+				return
+			}
+			req.Body = io.NopCloser(bytes.NewReader(body))
+			rpcServer.ServeHTTP(w, req)
+		}))
+		defer server.Close()
+		worker := a
+		client, err := ethclient.DialContext(t.Context(), server.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		worker.client = client
+		fresh := observation
+		fresh.Included = nil
+		if err := worker.observe(interrupted, &fresh); !errors.Is(err, context.Canceled) || attempts.Load() != 1 {
+			t.Fatal("missing interruption", err)
+		}
+		raw, err := json.Marshal(fresh)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var restored publicationObservation
+		if err := json.Unmarshal(raw, &restored); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name     string
+			position publicationObservation
+			want     int32
+		}{{"resume within page", restored, 0}, {"independent timeout", observation, 1}} {
+			t.Run(tc.name, func(t *testing.T) {
+				before := attempts.Load()
+				tc.position.Included = nil
+				ctx, stop := context.WithTimeout(t.Context(), 2*time.Second)
+				defer stop()
+				if err := worker.observe(ctx, &tc.position); err != nil || tc.position.Included == nil || tc.position.Included.TxHash != carrier.Hash() || attempts.Load()-before != tc.want {
+					t.Fatal("stalled candidate blocked peer", attempts.Load(), err)
+				}
+			})
 		}
 	})
 	// A reorg removes the carrier even if the bitmap stays set.

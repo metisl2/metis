@@ -56,14 +56,15 @@ type intake struct {
 type account struct {
 	intake *intake
 	Configuration
-	readView func(context.Context) (settlementView, error)
-	permit   string
-	client   *ethclient.Client
-	manager  *txmanager.Manager
-	view     settlementView
-	task     *publicationObservation
-	action   txmanager.Action
-	manual   bool
+	readView             func(context.Context) (settlementView, error)
+	permit               string
+	client               *ethclient.Client
+	manager              *txmanager.Manager
+	view                 settlementView
+	task                 *publicationObservation
+	action               txmanager.Action
+	manual               bool
+	acknowledgeDuplicate bool
 }
 
 func (a *account) sample(ctx context.Context) error {
@@ -264,10 +265,18 @@ func (a *account) checkCoverage(ctx context.Context, head *types.Header, p Permi
 	if a.action == txmanager.ActionResumeSigning {
 		return r.Versions[len(r.Versions)-1].CheckSignLimit(a.manager.Policy)
 	}
-	if !r.HasBroadcastAttempt() {
-		return errors.New("unexposed version cannot duplicate coverage")
+	if r.HasBroadcastAttempt() {
+		return nil
 	}
-	return nil
+	// Repeated signing precludes retirement. The operator can explicitly
+	// fund a bump or finish that same bump after another lost response.
+	if (a.action == txmanager.Replace || a.action == txmanager.ResumeReplacement) && r.RecoveredPublicationSignature() {
+		if !a.acknowledgeDuplicate {
+			return errors.New("replacing a recovered publication requires --ack-duplicate-spend")
+		}
+		return nil
+	}
+	return errors.New("unexposed version cannot duplicate coverage")
 }
 
 func (a *account) checkCanonical(ctx context.Context, height uint64, hash common.Hash) error {
@@ -402,11 +411,12 @@ func (o *publicationObservation) adopt(n uint64, r txmanager.Record) {
 	}
 }
 
-func (a *account) process(ctx context.Context, t Task, next uint64, walletErr error, op txmanager.Operation) (err error) {
+func (a *account) process(ctx context.Context, t Task, next uint64, reconcileErr error, op txmanager.Operation) (err error) {
 	o := &publicationObservation{BatchID: t.BatchID, Index: t.Index, Publisher: a.Domain.Sender, Network: a.view.Network, Target: a.view.SettlementTarget}
 	a.task = o
 	a.action = ""
 	a.manual = op.Action != ""
+	a.acknowledgeDuplicate = op.AcknowledgeDuplicate
 	m := a.manager
 	if err = o.load(m); err != nil {
 		return err
@@ -417,15 +427,15 @@ func (a *account) process(ctx context.Context, t Task, next uint64, walletErr er
 	watch := true
 	defer func() { err = errors.Join(err, o.saveTracked(m, watch)) }()
 
-	r, err := a.loadPosition(next, walletErr)
+	r, err := a.loadPosition(next, reconcileErr)
 	if err != nil {
 		return err
 	}
 	if err = a.observe(ctx, o); err != nil {
-		return errors.Join(walletErr, err)
+		return errors.Join(reconcileErr, err)
 	}
-	if walletErr != nil {
-		return walletErr
+	if reconcileErr != nil {
+		return reconcileErr
 	}
 	if err = a.verifyLocalCoverage(ctx, r); err != nil {
 		return err
@@ -470,9 +480,9 @@ func (a *account) finalizedCoverage(ctx context.Context, local *txmanager.Inclus
 	return true, nil
 }
 
-func (a *account) loadPosition(next uint64, walletErr error) (r txmanager.Record, err error) {
+func (a *account) loadPosition(next uint64, reconcileErr error) (r txmanager.Record, err error) {
 	o, m := a.task, a.manager
-	if walletErr == nil && (o.Nonce == nil || *o.Nonce != next) {
+	if reconcileErr == nil && (o.Nonce == nil || *o.Nonce != next) {
 		// Several rounds may have been reverted together. Recover the lowest
 		// outstanding round first even if the task last pointed at a later one.
 		prior, e := m.Record(next)

@@ -30,21 +30,24 @@ func (round *scanRound) recoverPending(ctx context.Context) error {
 	}
 	limit := round.permission.MaxMessages
 	if round.observing || !reserved[0].Due.ReadyAt(round.now) || (limit != 0 && uint64(len(reserved)) > limit) {
-		if reserved[0].FeeCapped {
-			round.budgetBlock = txmanager.ErrFeeCap
-		}
+		round.budgetBlock = reserved[0].BlockedReason
 		return nil
 	}
 	err = round.resumeBatch(ctx, reserved)
 	switch {
 	case retryableIO(err) && !errors.Is(ctx.Err(), context.Canceled):
 		return round.queue.RetryBatch(round.nonce, round.ioRetryAt(reserved[0].Due.Failures))
-	case errors.Is(err, txmanager.ErrFeeCap):
-		// Keep the cap alert and move the due keys with the reservation.
-		reserved[0].FeeCapped = true
+	case errors.Is(err, txmanager.ErrFeeCap), errors.Is(err, txmanager.ErrBudget):
+		// Persist the refusal and retry deadline together. A spending wait
+		// is reported through telemetry without failing the scheduler.
+		round.budgetBlock = txmanager.Reason(err)
+		reserved[0].BlockedReason = round.budgetBlock
+		if errors.Is(err, errWaiting) {
+			err = nil
+		}
 		return errors.Join(err, round.queue.Reserve(reserved, round.retry, round.nonce))
 	case errors.Is(err, errWaiting):
-		reserved[0].FeeCapped = false
+		reserved[0].BlockedReason = ""
 		return round.queue.Reserve(reserved, round.retry, round.nonce)
 	default:
 		return err
@@ -433,7 +436,7 @@ func (round *scanRound) submitReserved(ctx context.Context, marks []scheduler.Re
 	}
 	hash, err := round.manager.Submit(ctx, round.view, intent, tx, round.recovery == txmanager.Replace)
 	if err == nil {
-		round.budgetBlock = nil
+		round.budgetBlock = ""
 	}
 	failures := marks[0].Due.Failures
 	if retryableIO(err) && !errors.Is(ctx.Err(), context.Canceled) {

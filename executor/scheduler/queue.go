@@ -476,9 +476,10 @@ func (q *Queue) Settled(hash, message common.Hash) (Settlement, error) {
 }
 
 type Reservation struct {
-	FeeCapped bool `json:",omitzero"`
-	Domain    common.Hash
-	Due       Due
+	// The first row carries the spending refusal for the whole nonce.
+	BlockedReason string `json:",omitempty"`
+	Domain        common.Hash
+	Due           Due
 }
 
 func (q *Queue) heldBy(key []byte, nonce uint64) (bool, error) {
@@ -646,6 +647,22 @@ func (q *Queue) Reserve(items []Reservation, next time.Time, nonce uint64) error
 		}
 	}
 	return writeReservation(b, items, next, nonce, failures)
+}
+
+// ClearSpendingBlock keeps the due index and any I/O backoff intact
+// after a successful manual submission.
+func (q *Queue) ClearSpendingBlock(nonce uint64) error {
+	items, err := q.ReservedBatch(nonce)
+	if err != nil || len(items) == 0 {
+		return err
+	}
+	items[0].BlockedReason = ""
+	b := q.db.NewBatch()
+	defer func() { _ = b.Close() }()
+	if err := storeBatch(b, items); err != nil {
+		return err
+	}
+	return b.Commit(pebble.Sync)
 }
 
 func (q *Queue) RetryBatch(nonce uint64, next time.Time) error {

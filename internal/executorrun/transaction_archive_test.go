@@ -626,7 +626,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 	}
 	if cfg.Indexed != nil && len(raws) == 1 {
 		if envelope.MessageType == bridge.AssetTransferKind {
-			for _, mode := range []string{"replacement", "replay"} {
+			for _, mode := range []string{"replacement", "replay", "manual", "budgets"} {
 				t.Run("capped single preserves queue progress/"+mode, func(t *testing.T) {
 					check := func(err error) {
 						t.Helper()
@@ -657,7 +657,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 					check(q.RetryBatch(archived.Nonce(), now.Add(time.Second)))
 					check(q.Close())
 					var empty *txpool.Pool
-					if mode == "replay" {
+					if mode != "replacement" {
 						if first.PooledTransaction(archived.Hash()) == nil {
 							t.Fatal("missing initial send")
 						}
@@ -700,13 +700,56 @@ func TestSignedBridgeArchive(t *testing.T) {
 						t.Fatal("capped message lost its binding", rows)
 					}
 					check(q.Close())
-					if mode == "replay" {
+					if mode != "replacement" {
 						if empty.PooledTransaction(archived.Hash()) != nil {
 							t.Fatal("replayed above the current fee limit")
 						}
 						permit.FeeCapWei = p.FeeCapWei
 						w.permit = write("restored.json", permit)
-						check(w.scan(ctx, w.manager, view, archived.Nonce(), nil, nil, now.Add(6*time.Second)))
+						retry := now.Add(6 * time.Second)
+						switch mode {
+						case "manual":
+							check(w.manager.Close())
+							w.client.Close()
+							op := txmanager.Operation{Action: txmanager.Replay, Nonce: archived.Nonce(), ExpectedHash: archived.Hash(), Apply: true, ID: "recover-capped"}
+							check(Transaction(ctx, io.Discard, write("manual.json", w.cfg), w.permit, op))
+							q, err := scheduler.OpenQueue(idx.Queue, sc.Domain)
+							check(err)
+							held, err := q.ReservedBatch(archived.Nonce())
+							check(errors.Join(err, q.Close()))
+							if len(held) != 1 || held[0].Due.At != uint64(retry.UnixMilli()) || held[0].Due.Failures != 1 || held[0].Due.ProposedMessage != commitments.MessageID {
+								t.Fatal("manual replay changed pending binding or deadline", held)
+							}
+							check(w.open(ctx))
+							defer w.client.Close()
+						case "budgets":
+							for _, reason := range []string{"daily_budget", "authorization_budget", "balance", "budget"} {
+								limited := permit
+								w.cfg.DailyBudgetWei, w.cfg.MinBalanceWei = sc.DailyBudgetWei, sc.MinBalanceWei
+								switch reason {
+								case "daily_budget":
+									w.cfg.DailyBudgetWei = big.NewInt(1)
+								case "authorization_budget":
+									limited.CumulativeBudgetWei = big.NewInt(1)
+								case "balance":
+									w.cfg.MinBalanceWei = new(big.Int).Lsh(big.NewInt(1), 200)
+								case "budget":
+									limited.MaxNetworkFeeWei = big.NewInt(1)
+								}
+								w.permit = write("limited.json", limited)
+								check(w.scan(ctx, w.manager, view, archived.Nonce(), nil, nil, retry))
+								check(w.cycle(ctx))
+								checkSpendingBlock(t, sc, reason)
+								if empty.PooledTransaction(archived.Hash()) != nil {
+									t.Fatal("submitted during budget refusal", reason)
+								}
+								retry = retry.Add(time.Duration(idx.RetrySeconds) * time.Second)
+							}
+							w.permit = write("renewed.json", permit)
+							check(w.scan(ctx, w.manager, view, archived.Nonce(), nil, nil, retry))
+						default:
+							check(w.scan(ctx, w.manager, view, archived.Nonce(), nil, nil, retry))
+						}
 						check(w.cycle(ctx))
 						status, err := jsonfile.Read[struct{ LastError string }](sc.JournalRoot + ".status.json")
 						if err != nil || status.LastError != "" || empty.PooledTransaction(archived.Hash()) == nil {
