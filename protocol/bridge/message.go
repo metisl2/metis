@@ -108,6 +108,10 @@ func decodeEnvelope(d SourceDomain, raw []byte) (Envelope, error) {
 	if err != nil {
 		return Envelope{}, err
 	}
+	return decodeDomainEnvelope(domain, raw)
+}
+
+func decodeDomainEnvelope(domain common.Hash, raw []byte) (Envelope, error) {
 	values, err := messageArgs.Unpack(raw)
 	if err != nil {
 		return Envelope{}, err
@@ -128,13 +132,37 @@ func DecodeAppended(d SourceDomain, raw []byte) (Envelope, Commitments, error) {
 	if err != nil {
 		return Envelope{}, Commitments{}, err
 	}
-	var ids Commitments
-	if e.MessageType == AssetTransferKind {
-		_, ids, err = e.openAsset(d.Direction, raw, e.SourceFee.ServiceGasUnits)
-	} else {
-		_, ids, err = e.openGeneric(d.Direction, raw)
-	}
+	ids, err := e.appendedCommitments(d.Direction, raw)
 	return e, ids, err
+}
+
+// DecodeRecordedDelivery checks a historical Ethereum-to-Metis envelope
+// against its signed root's domain and the journaled MessageID. It supplies
+// settlement data only. New deliveries still require an authorized source.
+func DecodeRecordedDelivery(domain, messageID common.Hash, raw []byte) (Envelope, error) {
+	e, err := decodeDomainEnvelope(domain, raw)
+	if err != nil {
+		return Envelope{}, err
+	}
+	ids, err := e.appendedCommitments(EthereumToMetis, raw)
+	if err != nil {
+		return Envelope{}, err
+	}
+	if ids.MessageID != messageID {
+		return Envelope{}, errors.New("delivery differs from journaled message ID")
+	}
+	return e, nil
+}
+
+func (e Envelope) appendedCommitments(direction uint8, raw []byte) (Commitments, error) {
+	var ids Commitments
+	var err error
+	if e.MessageType == AssetTransferKind {
+		_, ids, err = e.openAsset(direction, raw, e.SourceFee.ServiceGasUnits)
+	} else {
+		_, ids, err = e.openGeneric(direction, raw)
+	}
+	return ids, err
 }
 
 // DecodeGeneric authenticates the encoding and domain. Source inclusion is verified by the caller.

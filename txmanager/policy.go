@@ -221,6 +221,27 @@ func (r Record) HasBroadcastAttempt() bool {
 	return slices.ContainsFunc(r.Versions, func(v Version) bool { return v.Attempts > 0 })
 }
 
+// ManualRecoveryRequired reports an interrupted manual version or a
+// definitive rejection with no version currently observed in the pool.
+func (r Record) ManualRecoveryRequired() bool {
+	if r.Included != nil || len(r.Versions) == 0 {
+		return false
+	}
+	last := r.Versions[len(r.Versions)-1]
+	if last.OperationID == "" {
+		return false
+	}
+	if len(last.History) == 0 {
+		return true
+	}
+	switch last.History[len(last.History)-1].Result {
+	case Rejected, Underpriced, LowNonce, HighNonce, Insufficient:
+		return !slices.ContainsFunc(r.Versions, Version.pending)
+	default:
+		return false
+	}
+}
+
 func (r Record) allowsAutomaticRecovery() bool {
 	if r.Included != nil || len(r.Versions) == 0 {
 		return false
@@ -294,8 +315,12 @@ func (r Record) ReplayAfterFeeCap(now time.Time, p Policy, allowReplay bool, old
 	return r.Decide(now, p, allowReplay, false, overBase) == Replay
 }
 
+func (v Version) pending() bool {
+	return !v.LastSeen.IsZero() && v.UnseenSince.IsZero()
+}
+
 func (v Version) suppressReplay(operationID string) bool {
-	return operationID == "" && v.Attempts > 0 && !v.LastSeen.IsZero() && v.UnseenSince.IsZero()
+	return operationID == "" && v.Attempts > 0 && v.pending()
 }
 
 // An exact retry remains bound to the key that may have signed it.

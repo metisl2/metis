@@ -593,6 +593,11 @@ func (m *Manager) RetireUnexposed(ctx context.Context, c Chain, view View, op Op
 	}
 	reader := Manager{domain: m.domain, chain: c, db: m.db, readOnly: true}
 	if err := reader.checkOperationNonce(ctx, view, op.Nonce); err != nil {
+		// Retirement never rewinds the ledger. An applying writer must
+		// still remember an irreversible conflict across restarts.
+		if op.Apply && errors.Is(err, ErrReorg) {
+			return m.freezeConflict(ctx, view, err)
+		}
 		return err
 	}
 	pending, err := c.PendingNonceAt(ctx, m.domain.Sender)

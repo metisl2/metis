@@ -395,12 +395,12 @@ func (round *scanRound) importSettlements(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		_, messages, err := round.decodeIndexedCall(original, r.Intent.Messages)
+		envelopes, err := round.settlementEnvelopes(original, r.Intent.Messages)
 		if err != nil {
 			return err
 		}
-		for _, msg := range messages {
-			settled, err := round.messageSettlement(ctx, next, r, msg.Envelope, msg.ID)
+		for i, env := range envelopes {
+			settled, err := round.messageSettlement(ctx, next, r, env, r.Intent.Messages[i])
 			if err != nil {
 				return err
 			}

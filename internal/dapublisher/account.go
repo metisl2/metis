@@ -480,11 +480,9 @@ func (a *account) process(ctx context.Context, t Task, next uint64, reconcileErr
 	}
 	if !a.manual && o.Nonce != nil && r.Included == nil {
 		last := r.Versions[len(r.Versions)-1]
-		// An interrupted manual version needs a fresh operator command
-		// even when an older version has already been broadcast.
-		manualPending := last.OperationID != "" && len(last.History) == 0
-		if manualPending || o.Included != nil {
-			o.operatorRecoveryRequired = (manualPending || !r.HasBroadcastAttempt()) && last.CheckSignLimit(m.Policy) == nil
+		manualRecovery := r.ManualRecoveryRequired()
+		if manualRecovery || o.Included != nil {
+			o.operatorRecoveryRequired = (manualRecovery || !r.HasBroadcastAttempt()) && last.CheckSignLimit(m.Policy) == nil
 			return nil
 		}
 	}

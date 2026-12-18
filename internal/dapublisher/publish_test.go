@@ -21,6 +21,7 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
@@ -212,6 +213,7 @@ type versionReceiptRPC struct {
 	balance    hexutil.Uint64
 	blobBase   hexutil.Uint64
 	accept     bool
+	sendErr    error
 	external   *types.Transaction
 	pending    *types.Transaction
 	logs       []types.Log
@@ -221,6 +223,9 @@ type versionReceiptRPC struct {
 func (p *versionReceiptRPC) SendRawTransaction(raw hexutil.Bytes) (common.Hash, error) {
 	p.raw = raw
 	p.broadcasts++
+	if p.sendErr != nil {
+		return common.Hash{}, p.sendErr
+	}
 	if p.accept {
 		var tx types.Transaction
 		if err := tx.UnmarshalBinary(raw); err != nil {
@@ -1039,6 +1044,67 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			t.Fatal("lost peer coverage", err)
 		}
 	})
+	t.Run("retirement persists finality conflict", func(t *testing.T) {
+		check := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		a, permit := newAccount(t)
+		approve(t, a, permit)
+		a.manager.BeforeBroadcast = denyBroadcast
+		hash, err := a.manager.Submit(ctx, v, intent, build(2), false)
+		if !errors.Is(err, txmanager.ErrArchive) {
+			t.Fatal(err)
+		}
+		r, err := a.manager.Record(nonce)
+		check(err)
+		a.task.adopt(nonce, r)
+		check(a.task.saveTracked(a.manager, true))
+		task, err := a.manager.Task(a.task.key())
+		check(err)
+		peer := backend.receipts[external.Hash()]
+		defer func() { backend.head, backend.logs, backend.receipts[external.Hash()] = nil, nil, peer }()
+		backend.head = types.CopyHeader(header)
+		backend.head.Extra = []byte("conflict during retirement")
+		a.view.Head = backend.head
+		carrier := entry
+		carrier.BlockHash = backend.head.Hash()
+		backend.logs = []types.Log{carrier}
+		backend.receipts[external.Hash()] = &types.Receipt{TxHash: external.Hash(), Status: types.ReceiptStatusSuccessful, BlockNumber: header.Number, BlockHash: carrier.BlockHash, Logs: []*types.Log{&carrier}}
+		op := txmanager.Operation{Action: txmanager.ActionReconcile, RetireUnexposed: true, Nonce: nonce, ExpectedHash: hash}
+		if err := a.preview(ctx, io.Discard, op, r); !errors.Is(err, txmanager.ErrReorg) {
+			t.Fatal("preview missed finality conflict", err)
+		}
+		if f, err := a.manager.Frozen(); err != nil || f != nil {
+			t.Fatal("preview wrote a freeze", f, err)
+		}
+		op.ID, op.Apply = "retire-conflict", true
+		err = a.manager.Apply(op, common.Hash{}, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, op) })
+		if !errors.Is(err, txmanager.ErrReorg) {
+			t.Fatal("apply missed finality conflict", err)
+		}
+		check(a.manager.Close())
+		backend.head, backend.logs, a.view.Head = nil, nil, header
+		a.manager, err = txmanager.Open(a.JournalRoot, domain, client, signer, a.authorize)
+		check(err)
+		_, err = a.manager.Reconcile(ctx, v)
+		check(err)
+		s, err := a.manager.Snapshot(0, nil)
+		check(err)
+		after, err := a.manager.Task(a.task.key())
+		check(err)
+		if !bytes.Equal(task, after) || s.NextNonce != nonce || s.ReservedWei != r.PendingExposure().OperatingTotalWei.String() {
+			t.Fatal("conflict released the task or reservation")
+		}
+		if s.Frozen == nil || s.Frozen.Reason != "history_conflict" || s.Frozen.Head != carrier.BlockHash {
+			t.Fatal("forgot retirement conflict on restart", s.Frozen)
+		}
+		if _, err := a.manager.Submit(ctx, v, intent, build(5), true); err == nil || !strings.Contains(err.Error(), "account frozen") {
+			t.Fatal("signed after finality conflict", err)
+		}
+	})
 	t.Run("cached finalized tag conflicts with carrier branch", func(t *testing.T) {
 		a, _ := newAccount(t)
 		if _, err := a.manager.Reconcile(ctx, v); err != nil {
@@ -1608,6 +1674,44 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		}
 	})
 
+	t.Run("rejected manual replacement", func(t *testing.T) {
+		a, permit := newAccount(t)
+		permit.AllowAutoReplace = true
+		approve(t, a, permit)
+		if err := a.task.save(a.manager); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { backend.accept, backend.sendErr, backend.pending = false, nil, nil }()
+		backend.accept = true
+		original, err := a.manager.Submit(ctx, v, intent, build(2), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var old types.Transaction
+		if err := old.UnmarshalBinary(backend.raw); err != nil {
+			t.Fatal(err)
+		}
+		backend.sendErr = txpool.ErrReplaceUnderpriced
+		op := txmanager.Operation{Action: txmanager.Replace, Nonce: nonce, ExpectedHash: original, Apply: true, ID: "rejected"}
+		err = a.manager.Apply(op, permit.Authorization, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, op) })
+		if err == nil || !strings.Contains(err.Error(), "underpriced") {
+			t.Fatal("expected replacement rejection", err)
+		}
+		if err := a.manager.Close(); err != nil {
+			t.Fatal(err)
+		}
+		a.manager, err = txmanager.Open(a.JournalRoot, domain, client, signer, a.authorize)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// An earlier acceptance is historical. Only a live pool entry can
+		// account for the nonce after the replacement was refused.
+		checkRoundStatus(t, a, "operator_recovery_required")
+		backend.pending = &old
+		checkRoundStatus(t, a, "")
+		backend.pending = nil
+		checkRoundStatus(t, a, "operator_recovery_required")
+	})
 	t.Run("manual replacement blocked before broadcast", func(t *testing.T) {
 		a, permit := newAccount(t)
 		permit.AllowAutoReplace = true

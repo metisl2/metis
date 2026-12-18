@@ -795,40 +795,50 @@ func (w *worker) allocateEarned(result *receiptReport, executed map[common.Hash]
 	if err != nil {
 		return err
 	}
-	parts, err := w.executionSegments(included)
+	messages := result.Record.Intent.Messages
+	envelopes, err := w.settlementEnvelopes(included, messages)
 	if err != nil {
 		return err
 	}
-	domains := map[common.Hash]bridge.SourceDomain{}
-	for _, d := range w.sources() {
-		id, err := d.Hash()
-		if err != nil {
-			return err
-		}
-		domains[id] = d
-	}
 	result.MessageEarned = make(map[common.Hash]*big.Int)
 	total := new(big.Int)
-	for _, part := range parts {
-		domain, ok := domains[part.domain]
-		if !ok {
-			return errors.New("unapproved included message domain")
-		}
-		for _, raw := range part.envelopes {
-			env, ids, err := bridge.DecodeAppended(domain, raw)
-			if err != nil {
-				return err
-			}
-			if executed[ids.MessageID] != nil {
-				result.MessageEarned[ids.MessageID] = env.SourceFee.AmountWei
-				total.Add(total, env.SourceFee.AmountWei)
-			}
+	for i, env := range envelopes {
+		id := messages[i]
+		if executed[id] != nil {
+			result.MessageEarned[id] = env.SourceFee.AmountWei
+			total.Add(total, env.SourceFee.AmountWei)
 		}
 	}
 	if len(result.MessageEarned) != len(executed) || total.Cmp(result.EarnedWei) != 0 {
 		return errors.New("fee ledger accrual differs from actual executed envelopes")
 	}
 	return nil
+}
+
+// Historical settlement follows the ordered journal intent even after an
+// operator removes a source from the active scheduling configuration.
+func (w *worker) settlementEnvelopes(tx *types.Transaction, expected []common.Hash) ([]bridge.Envelope, error) {
+	parts, err := w.executionSegments(tx)
+	if err != nil {
+		return nil, err
+	}
+	envelopes := make([]bridge.Envelope, 0, len(expected))
+	for _, part := range parts {
+		for _, raw := range part.envelopes {
+			if len(envelopes) >= len(expected) {
+				return nil, errors.New("extra envelope in journaled delivery")
+			}
+			env, err := bridge.DecodeRecordedDelivery(part.domain, expected[len(envelopes)], raw)
+			if err != nil {
+				return nil, err
+			}
+			envelopes = append(envelopes, env)
+		}
+	}
+	if len(envelopes) != len(expected) {
+		return nil, errors.New("incomplete journaled delivery")
+	}
+	return envelopes, nil
 }
 
 type executionSegment struct {

@@ -10,6 +10,29 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 )
 
+func checkRecordedDelivery(t *testing.T, direction uint8, env Envelope, id common.Hash, raw []byte) {
+	t.Helper()
+	got, err := DecodeRecordedDelivery(env.SourceDomain, id, raw)
+	if direction != EthereumToMetis {
+		if err == nil {
+			t.Fatal("accepted reverse delivery for Metis settlement")
+		}
+		return
+	}
+	if err != nil || got.MessageType != env.MessageType || got.SourceFee.AmountWei.Cmp(env.SourceFee.AmountWei) != 0 {
+		t.Fatal("lost settlement type or source fee", err)
+	}
+	other := env.SourceDomain
+	other[0] ^= 1
+	if _, err := DecodeRecordedDelivery(other, id, raw); err == nil {
+		t.Fatal("accepted envelope from a different root domain")
+	}
+	id[0] ^= 1
+	if _, err := DecodeRecordedDelivery(env.SourceDomain, id, raw); err == nil {
+		t.Fatal("accepted a different journaled message")
+	}
+}
+
 func TestGenericVectors(t *testing.T) {
 	var cases []struct {
 		Canonical hexutil.Bytes
@@ -31,6 +54,7 @@ func TestGenericVectors(t *testing.T) {
 		if err != nil || ids != v.Commitments || e.SourceNonce != 7 || c.TargetGasLimit != 65537 {
 			t.Fatalf("direction %d: %+v %v", i, ids, err)
 		}
+		checkRecordedDelivery(t, d.Direction, e, v.MessageID, v.Canonical)
 		if _, _, _, err = DecodeGeneric(d, append(v.Canonical, 0)); err == nil {
 			t.Fatal("accepted trailing bytes")
 		}
@@ -62,6 +86,7 @@ func TestAssetVectors(t *testing.T) {
 		if err != nil || ids != v.Commitments || a.MappingVersion != 3 || a.Amount.String() != "79228162514264337593543950337" || a.Direction != d.Direction {
 			t.Fatalf("direction %d: %+v %v", i, ids, err)
 		}
+		checkRecordedDelivery(t, d.Direction, e, v.MessageID, v.Canonical)
 		if _, _, _, err := DecodeGeneric(d, v.Canonical); err == nil {
 			t.Fatal("asset accepted as a generic call")
 		}

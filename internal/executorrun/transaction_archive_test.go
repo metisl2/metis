@@ -1670,19 +1670,14 @@ func TestSignedBridgeArchive(t *testing.T) {
 	if cfg.Indexed != nil {
 		outage.Indexed.ScanLimit = cfg.Indexed.ScanLimit
 		scanOutage(t, true, false)
-		checkQueue := func(t *testing.T) {
+		checkReceipts := func(t *testing.T, dir string) {
 			check := func(err error) {
 				t.Helper()
 				if err != nil {
 					t.Fatal(err)
 				}
 			}
-			journal, err := txmanager.ReadOnly(outage.JournalRoot, outage.Domain)
-			check(err)
-			defer func() { _ = journal.Close() }()
-			_, err = journal.Task(txmanager.ReceiptKey(archived.Nonce()))
-			check(err)
-			q, err := scheduler.OpenQueue(outage.Indexed.Queue, cfg.Domain)
+			q, err := scheduler.OpenQueue(dir, cfg.Domain)
 			check(err)
 			defer func() { _ = q.Close() }()
 			if next, err := q.SettlementCursor(); err != nil || next != archived.Nonce()+1 {
@@ -1702,7 +1697,64 @@ func TestSignedBridgeArchive(t *testing.T) {
 				}
 			}
 		}
+		checkQueue := func(t *testing.T) {
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			journal, err := txmanager.ReadOnly(outage.JournalRoot, outage.Domain)
+			check(err)
+			defer func() { _ = journal.Close() }()
+			_, err = journal.Task(txmanager.ReceiptKey(archived.Nonce()))
+			check(err)
+			checkReceipts(t, outage.Indexed.Queue)
+		}
 		t.Run("balance outage still settles receipts", checkQueue)
+		t.Run("rebuild after removing additional source", func(t *testing.T) {
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			observer := w
+			observer.cfg, observer.permit = outage, ""
+			idx := *outage.Indexed
+			observer.cfg.Indexed = &idx
+			observer.cfg.Source.OutboxInstanceId[0] ^= 1
+			idx.AdditionalSources = []bridge.SourceDomain{cfg.Source}
+			idx.ScanLimit = 1
+			journal, err := txmanager.ReadOnly(outage.JournalRoot, outage.Domain)
+			check(err)
+			defer func() { _ = journal.Close() }()
+			observer.manager = journal
+			_, pinned, err := observer.head(ctx)
+			check(err)
+			record, err := journal.Record(archived.Nonce())
+			check(err)
+			_, _, err = observer.decodeIndexedCall(&archived, record.Intent.Messages)
+			check(err)
+			rebuild := func() {
+				t.Helper()
+				idx.Queue = t.TempDir()
+				check(observer.scan(ctx, journal, pinned, archived.Nonce()+1, nil, nil, time.Now()))
+				checkReceipts(t, idx.Queue)
+			}
+			rebuild()
+			// A new queue must import the same signed batch without granting
+			// the removed stream permission to replay its old transaction.
+			idx.AdditionalSources = nil
+			observer.permit = pFile
+			if _, _, err := observer.decodeIndexedCall(&archived, record.Intent.Messages); !errors.Is(err, txmanager.ErrBusy) {
+				t.Fatal("disabled source still eligible for delivery", err)
+			}
+			if _, err := observer.receipt(ctx, journal, archived.Nonce()); err != nil {
+				t.Error("could not allocate earned fees for the disabled source", err)
+			}
+			rebuild()
+		})
 		t.Run("first origin failure before inclusion", func(t *testing.T) {
 			outage.Indexed.Queue, outage.Indexed.ScanLimit = missedQueue, 1
 			scanOutage(t, true, false)
