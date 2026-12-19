@@ -291,8 +291,8 @@ importers:
         specifier: workspace:*
         version: link:../sdk
       tar:
-        specifier: ^8.0.2
-        version: 8.0.2
+        specifier: ^8.1.7
+        version: 8.1.7
       viem:
         specifier: ^2.58.8
         version: 2.58.8
@@ -1254,8 +1254,8 @@ packages:
     resolution: {integrity: sha512-NHFiWnAbMJxNNpBwiO7jJVGDuqMxT9/oV8v57RR+fgBQShkJil5inGD8/xWy0hjLyHQyX1tu27QANhlz3KBqCg==}
     engines: {node: '>=6'}
 
-  tar@8.0.2:
-    resolution: {integrity: sha512-1keL/dBVXwzliTinVjILeV/qZ2K3NNVFpg4JM1h3REOUJFamSLZmzVbCJXS6mF91//NwSaCbQ0gqmNwzE+ExCA==}
+  tar@8.1.7:
+    resolution: {integrity: sha512-3UV/00hTZUoslA2syKZQlFlQwxNwy40Qcy3YCKBV3dOCkhbseSsF3GtTRXoFAoJXFtfm7QrBM0nkfj0CQED+AQ==}
     engines: {node: '>=22'}
 
   tinyglobby@0.2.17:
@@ -2018,7 +2018,7 @@ snapshots:
 
   tapable@2.3.4: {}
 
-  tar@8.0.2: {}
+  tar@8.1.7: {}
 
   tinyglobby@0.2.17:
     dependencies:
