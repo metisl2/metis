@@ -126,7 +126,7 @@ func (r *Reader) Next() (rec Record, err error) {
 	_, _ = r.digest.Write(p)
 	rec, err = decodeRecord(k, p)
 	if err == nil {
-		err = r.state.accept(rec)
+		err = r.state.accept(&rec)
 	}
 	return rec, err
 }

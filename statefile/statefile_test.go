@@ -3,9 +3,11 @@ package statefile
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"math/big"
+	"slices"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -16,7 +18,7 @@ import (
 	"github.com/holiman/uint256"
 )
 
-func sample(t testing.TB, compression string) []byte {
+func sampleHeader(t testing.TB) FileHeader {
 	t.Helper()
 	header := &types.Header{Number: big.NewInt(7), Difficulty: new(big.Int), Root: types.EmptyRootHash, GasLimit: 8000000}
 	raw, err := rlp.EncodeToBytes(header)
@@ -24,8 +26,14 @@ func sample(t testing.TB, compression string) []byte {
 		t.Fatal(err)
 	}
 	m := Metadata{ToolVersion: "test", IndexVersion: 1, Genesis: common.HexToHash("0x01"), IndexHeadNumber: 7, IndexHeadHash: crypto.Keccak256Hash(raw), IndexDigest: common.HexToHash("0x02")}
+	return FileHeader{HeaderRLP: raw, Header: header, Metadata: m}
+}
+
+func sample(t testing.TB, compression string) []byte {
+	t.Helper()
+	h := sampleHeader(t)
 	var out bytes.Buffer
-	w, err := NewWriter(context.Background(), &out, raw, m, compression)
+	w, err := NewWriter(context.Background(), &out, h.HeaderRLP, h.Metadata, compression)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +60,7 @@ func sample(t testing.TB, compression string) []byte {
 	}
 	final := accounts.Hash()
 	counts := Counts{1, 1, 1, 1}
-	summary := Summary{SourceRoot: header.Root, ConvertedStateRoot: final, FinalStateRoot: final, Counts: counts, ConvertedCounts: counts, Conversion: Conversion{OriginalSupply: "9", BalanceSum: "9", MigratedNative: "9", RemainingSupply: "0", SelfBalance: "0"}}
+	summary := Summary{SourceRoot: h.Header.Root, ConvertedStateRoot: final, FinalStateRoot: final, Counts: counts, ConvertedCounts: counts, Conversion: Conversion{OriginalSupply: "9", BalanceSum: "9", MigratedNative: "9", RemainingSupply: "0", SelfBalance: "0"}}
 	if err := w.Close(summary); err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +138,7 @@ func TestSemanticRejection(t *testing.T) {
 		v := newValidator()
 		var err error
 		for _, r := range records {
-			err = v.accept(r)
+			err = v.accept(&r)
 			if err != nil {
 				break
 			}
@@ -142,10 +150,10 @@ func TestSemanticRejection(t *testing.T) {
 }
 func TestMissingCode(t *testing.T) {
 	v := newValidator()
-	if err := v.accept(Record{Kind: AccountStart, Account: Account{CodeHash: crypto.Keccak256Hash([]byte{1}), Balance: new(big.Int)}}); err != nil {
+	if err := v.accept(&Record{Kind: AccountStart, Account: Account{CodeHash: crypto.Keccak256Hash([]byte{1}), Balance: new(big.Int)}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := v.accept(Record{Kind: AccountEnd, StorageRoot: types.EmptyRootHash}); err != nil {
+	if err := v.accept(&Record{Kind: AccountEnd, StorageRoot: types.EmptyRootHash}); err != nil {
 		t.Fatal(err)
 	}
 	if err := v.finish(Summary{}, common.Hash{}); err == nil {
@@ -174,4 +182,116 @@ func FuzzRecord(f *testing.F) {
 		}
 		_, _ = decodeRecord(Kind(k), b)
 	})
+}
+
+// The validator keeps one storage trie for the whole stream. Accounts with
+// large, small and no storage, in any sequence, must each get the root of a
+// trie built for that account alone.
+func TestStorageRootsAcrossAccounts(t *testing.T) {
+	h := sampleHeader(t)
+	type account struct {
+		hash    common.Hash
+		address common.Address
+		slots   int
+	}
+	var list []account
+	for n, slots := range []int{300, 0, 1, 0, 0, 2000, 3, 0, 129} {
+		address := common.BigToAddress(big.NewInt(int64(n + 1)))
+		list = append(list, account{crypto.Keccak256Hash(address[:]), address, slots})
+	}
+	slices.SortFunc(list, func(a, b account) int { return bytes.Compare(a.hash[:], b.hash[:]) })
+	for _, compression := range []string{CompressionNone, CompressionZstd} {
+		var out bytes.Buffer
+		w, err := NewWriter(t.Context(), &out, h.HeaderRLP, h.Metadata, compression)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Abort()
+		accounts := trie.NewStackTrie(nil)
+		var total uint64
+		for _, a := range list {
+			if err := w.WriteRecord(Record{Kind: AccountStart, Account: Account{Address: a.address, CodeHash: types.EmptyCodeHash, Balance: new(big.Int)}}); err != nil {
+				t.Fatal(err)
+			}
+			keys := make([]common.Hash, a.slots)
+			for i := range keys {
+				keys[i] = crypto.Keccak256Hash(a.address[:], big.NewInt(int64(i)).Bytes())
+			}
+			slices.SortFunc(keys, func(x, y common.Hash) int { return bytes.Compare(x[:], y[:]) })
+			storage := trie.NewStackTrie(nil) // the independent oracle: one trie per account
+			value := common.BigToHash(big.NewInt(int64(a.slots)))
+			blob, _ := rlp.EncodeToBytes(bytes.TrimLeft(value[:], "\x00"))
+			for _, key := range keys {
+				if err := storage.Update(key[:], blob); err != nil {
+					t.Fatal(err)
+				}
+				if err := w.WriteRecord(Record{Kind: StorageEntry, Storage: Storage{Key: StorageKeyHash(key), Value: value}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			root := storage.Hash()
+			if err := w.WriteRecord(Record{Kind: AccountEnd, StorageRoot: root, StorageCount: uint64(a.slots)}); err != nil {
+				t.Fatalf("account with %d slots: %v", a.slots, err)
+			}
+			encoded, _ := rlp.EncodeToBytes(&types.StateAccount{Balance: new(uint256.Int), Root: root, CodeHash: types.EmptyCodeHash[:]})
+			if err := accounts.Update(a.hash[:], encoded); err != nil {
+				t.Fatal(err)
+			}
+			total += uint64(a.slots)
+		}
+		final := accounts.Hash()
+		counts := Counts{Accounts: uint64(len(list)), StorageSlots: total}
+		summary := Summary{SourceRoot: h.Header.Root, ConvertedStateRoot: final, FinalStateRoot: final, Counts: counts, ConvertedCounts: counts,
+			Conversion: Conversion{OriginalSupply: "0", BalanceSum: "0", MigratedNative: "0", RemainingSupply: "0", SelfBalance: "0"}}
+		if err := w.Close(summary); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := Verify(t.Context(), bytes.NewReader(out.Bytes())); err != nil || got != summary {
+			t.Fatalf("%s: %v", compression, err)
+		}
+	}
+}
+
+// A record handed to WriteRecord must stay on the caller's stack: one heap
+// copy of the 544-byte record per storage word would be the largest
+// allocation of an export. Whatever the storage trie itself allocates per
+// update is the reference; the Writer may not add an allocation per record.
+func TestWriteRecordKeepsRecordsOffTheHeap(t *testing.T) {
+	h := sampleHeader(t)
+	const slots, batch = 4096, 64
+	keys := make([]common.Hash, slots)
+	for i := range keys {
+		binary.BigEndian.PutUint64(keys[i][:8], uint64(i+1)<<32)
+	}
+	value := common.HexToHash("0x17")
+	perRecord := func(write func(common.Hash) error) float64 {
+		next := 0
+		return testing.AllocsPerRun(slots/batch-1, func() {
+			for range batch {
+				if err := write(keys[next]); err != nil {
+					t.Fatal(err)
+				}
+				next++
+			}
+		}) / batch
+	}
+	reference := trie.NewStackTrie(nil)
+	blob, _ := rlp.EncodeToBytes(bytes.TrimLeft(value[:], "\x00"))
+	trieOnly := perRecord(func(key common.Hash) error { return reference.Update(key[:], blob) })
+	for _, compression := range []string{CompressionNone, CompressionZstd} {
+		w, err := NewWriter(t.Context(), io.Discard, h.HeaderRLP, h.Metadata, compression)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Abort()
+		if err := w.WriteRecord(Record{Kind: AccountStart, Account: Account{Address: common.HexToAddress("0x01"), CodeHash: types.EmptyCodeHash, Balance: new(big.Int)}}); err != nil {
+			t.Fatal(err)
+		}
+		got := perRecord(func(key common.Hash) error {
+			return w.WriteRecord(Record{Kind: StorageEntry, Storage: Storage{Key: StorageKeyHash(key), Value: value}})
+		})
+		if got > trieOnly+0.5 {
+			t.Fatalf("%s: %.2f allocations per storage record, %.2f of them in the trie", compression, got, trieOnly)
+		}
+	}
 }

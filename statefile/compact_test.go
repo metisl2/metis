@@ -20,7 +20,7 @@ import (
 
 func compactRoundTrip(t *testing.T, record Record) []byte {
 	t.Helper()
-	p, err := encodeRecord(record, new([maxFixedPayload]byte))
+	p, err := encodeRecord(&record, new([maxFixedPayload]byte))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func TestCompactRejectsMalformedPayloads(t *testing.T) {
 		{Kind: AccountStart, Account: Account{CodeHash: types.EmptyCodeHash, Balance: new(big.Int).Lsh(big.NewInt(1), 256)}},
 		{Kind: AccountStart, Account: Account{Balance: new(big.Int)}},
 	} {
-		if _, err := encodeRecord(r, new([maxFixedPayload]byte)); err == nil {
+		if _, err := encodeRecord(&r, new([maxFixedPayload]byte)); err == nil {
 			t.Fatal("accepted invalid writer fields")
 		}
 	}

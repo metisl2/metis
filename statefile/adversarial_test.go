@@ -22,11 +22,11 @@ func uncheckedFile(t *testing.T, h FileHeader, records []Record, summary Summary
 	}
 	defer w.Abort()
 	for _, r := range records {
-		p, err := encodeRecord(r, new([maxFixedPayload]byte))
+		p, err := encodeRecord(&r, new([maxFixedPayload]byte))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := w.write(r.Kind, p, true); err != nil {
+		if err := w.writeParts(r.Kind, true, p); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -35,7 +35,7 @@ func uncheckedFile(t *testing.T, h FileHeader, records []Record, summary Summary
 		t.Fatal(err)
 	}
 	_, _ = w.digest.Write(p)
-	if err := w.write(Footer, append(p, w.digest.Sum(nil)...), false); err != nil {
+	if err := w.writeParts(Footer, false, append(p, w.digest.Sum(nil)...)); err != nil {
 		t.Fatal(err)
 	}
 	if err := w.blocks.close(); err != nil {

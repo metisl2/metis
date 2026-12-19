@@ -84,35 +84,72 @@ func (w *Writer) WriteRecord(r Record) error {
 		w.err = err
 		return err
 	}
-	p, err := encodeRecord(r, &w.payload)
-	if err == nil {
-		err = w.state.accept(r)
-	}
-	if err == nil {
-		err = w.write(r.Kind, p, true)
+	var err error
+	if r.Kind == CodeEntry {
+		err = w.writeCode(&r)
+	} else {
+		var p []byte
+		p, err = encodeRecord(&r, &w.payload)
+		if err == nil {
+			err = w.state.accept(&r)
+		}
+		if err == nil {
+			err = w.writeParts(r.Kind, true, p)
+		}
 	}
 	w.err = err
 	return err
 }
-func (w *Writer) write(k Kind, p []byte, hashed bool) error {
+
+// writeCode streams the hash and the bytecode as one payload without first
+// joining them in a second buffer.
+func (w *Writer) writeCode(r *Record) error {
+	if len(r.Code) == 0 || len(r.Code) > MaxCodeSize {
+		return errors.New("invalid code length")
+	}
+	if err := w.state.accept(r); err != nil {
+		return err
+	}
+	// The hash is framed from the writer's scratch, not from the record: a
+	// slice of the record handed to the digest would move every record passed
+	// to WriteRecord onto the heap.
+	hash := append(w.payload[:0], r.CodeHash[:]...)
+	return w.writeParts(CodeEntry, true, hash, r.Code)
+}
+
+// writeParts frames the concatenation of parts as one record payload.
+func (w *Writer) writeParts(k Kind, hashed bool, parts ...[]byte) error {
+	size := 0
+	for _, p := range parts {
+		size += len(p)
+	}
 	h := w.recordHeader[:]
 	h[0] = byte(k)
-	n := binary.PutUvarint(h[1:], uint64(len(p)))
-	h = h[:1+n]
-	for _, b := range [][]byte{h[:], p} {
-		if hashed {
-			_, _ = w.digest.Write(b)
+	n := binary.PutUvarint(h[1:], uint64(size))
+	if err := w.emit(h[:1+n], hashed); err != nil {
+		return err
+	}
+	for _, p := range parts {
+		if err := w.emit(p, hashed); err != nil {
+			return err
 		}
-		for len(b) > 0 {
-			if err := w.ctx.Err(); err != nil {
-				return err
-			}
-			n := min(len(b), blockSize)
-			if err := writeAll(w.blocks, b[:n]); err != nil {
-				return err
-			}
-			b = b[n:]
+	}
+	return nil
+}
+
+func (w *Writer) emit(b []byte, hashed bool) error {
+	if hashed {
+		_, _ = w.digest.Write(b)
+	}
+	for len(b) > 0 {
+		if err := w.ctx.Err(); err != nil {
+			return err
 		}
+		n := min(len(b), blockSize)
+		if err := writeAll(w.blocks, b[:n]); err != nil {
+			return err
+		}
+		b = b[n:]
 	}
 	return nil
 }
@@ -147,7 +184,7 @@ func (w *Writer) Close(summary Summary) error {
 	}
 	_, _ = w.digest.Write(p)
 	p = append(p, w.digest.Sum(nil)...)
-	if err := w.write(Footer, p, false); err != nil {
+	if err := w.writeParts(Footer, false, p); err != nil {
 		return err
 	}
 	return w.blocks.close()

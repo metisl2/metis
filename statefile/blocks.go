@@ -12,11 +12,12 @@ import (
 const blockSize = 256 << 10
 
 // Independently framed blocks bound decompression memory and make trailing
-// frames unambiguous. The final block is always short (unless empty).
+// frames unambiguous. Only the final block may be short.
 type blockWriter struct {
 	out     io.Writer
 	encoder *zstd.Encoder
 	buf     []byte
+	packed  []byte // reused compressed frame
 	err     error
 }
 
@@ -62,7 +63,8 @@ func (w *blockWriter) flush() error {
 	}
 	data := w.buf
 	if w.encoder != nil {
-		data = w.encoder.EncodeAll(w.buf, nil)
+		w.packed = w.encoder.EncodeAll(w.buf, w.packed[:0])
+		data = w.packed
 	}
 	var h [8]byte
 	binary.BigEndian.PutUint32(h[:4], uint32(len(w.buf))) // #nosec G115 -- Write flushes at 256 KiB.
@@ -87,7 +89,7 @@ func (w *blockWriter) close() error {
 	return writeAll(w.out, make([]byte, 8))
 }
 func (w *blockWriter) abort() {
-	w.buf = nil
+	w.buf, w.packed = nil, nil
 	if w.encoder != nil {
 		encoder := w.encoder
 		w.encoder = nil
@@ -95,12 +97,15 @@ func (w *blockWriter) abort() {
 	}
 }
 
+// A block is fully consumed before the next one is read, so the stored,
+// decoded and recompressed bytes each reuse one buffer for the whole file.
 type blockReader struct {
-	in           io.Reader
-	decoder      *zstd.Decoder
-	encoder      *zstd.Encoder
-	buf          []byte
-	ended, short bool
+	in                    io.Reader
+	decoder               *zstd.Decoder
+	encoder               *zstd.Encoder
+	buf                   []byte
+	data, decoded, packed []byte
+	ended, short          bool
 }
 
 func newBlockReader(in io.Reader, compressed bool) (*blockReader, error) {
@@ -154,16 +159,29 @@ func (r *blockReader) next() error {
 		return errors.New("invalid block lengths or ordering")
 	}
 	r.short = raw < blockSize
-	data := make([]byte, encoded)
+	if cap(r.data) < int(encoded) {
+		r.data = make([]byte, encoded)
+	}
+	data := r.data[:encoded]
 	if _, err := io.ReadFull(r.in, data); err != nil {
 		return err
 	}
 	if r.decoder != nil {
-		decoded, err := r.decoder.DecodeAll(data, make([]byte, 0, raw))
+		if cap(r.decoded) < int(raw) {
+			// Only the final block is short, so a full block's buffer serves
+			// every later block, and a file of one short block stays small.
+			r.decoded = make([]byte, 0, raw)
+		}
+		// The capacity is the decoder's output limit: exactly the declared size.
+		decoded, err := r.decoder.DecodeAll(data, r.decoded[:0:raw])
 		if err != nil {
 			return err
 		}
-		if len(decoded) != int(raw) || !bytes.Equal(r.encoder.EncodeAll(decoded, nil), data) {
+		if len(decoded) != int(raw) {
+			return errors.New("noncanonical compressed block")
+		}
+		r.packed = r.encoder.EncodeAll(decoded, r.packed[:0])
+		if !bytes.Equal(r.packed, data) {
 			return errors.New("noncanonical compressed block")
 		}
 		r.buf = decoded
@@ -182,7 +200,7 @@ func (r *blockReader) close() {
 	}
 	encoder := r.encoder
 	r.encoder = nil
-	r.buf = nil
+	r.buf, r.data, r.decoded, r.packed = nil, nil, nil, nil
 	if encoder != nil {
 		_ = encoder.Close()
 	}

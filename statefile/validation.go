@@ -16,10 +16,22 @@ import (
 	"github.com/metisl2/metis/statefile/internal/storageword"
 )
 
+// validator rebuilds roots from records in order. The open account's scalars
+// are held by value, and one storage trie is reset for every account that has
+// storage, so an account without storage allocates nothing here.
 type validator struct {
-	accounts                            *trie.StackTrie
-	storage                             *trie.StackTrie
-	current                             *Account
+	accounts *trie.StackTrie
+	storage  *trie.StackTrie
+	// The address is hashed from, and into, memory the validator owns. Handing
+	// a slice of the caller's record to the hasher would force every record
+	// passed to Writer onto the heap.
+	keccak                              crypto.KeccakState
+	address                             common.Address
+	hashed                              common.Hash
+	open                                bool
+	nonce                               uint64
+	balance                             uint256.Int
+	codeHash                            common.Hash
 	lastAccount, lastSlot               common.Hash
 	haveAccount, haveSlot, codesStarted bool
 	slots                               uint64
@@ -28,15 +40,17 @@ type validator struct {
 }
 
 func newValidator() *validator {
-	return &validator{accounts: trie.NewStackTrie(nil), refs: make(map[common.Hash]bool)}
+	return &validator{accounts: trie.NewStackTrie(nil), keccak: crypto.NewKeccakState(), refs: make(map[common.Hash]bool)}
 }
 
-func (v *validator) accept(r Record) error {
+// accept checks stream semantics after the reader or writer has validated
+// the record's field widths, signs and lengths.
+func (v *validator) accept(r *Record) error {
 	switch r.Kind {
 	case AccountStart:
-		return v.start(r)
+		return v.start(&r.Account)
 	case StorageEntry:
-		return v.slot(r.Storage)
+		return v.slot(&r.Storage)
 	case AccountEnd:
 		return v.end(r)
 	case CodeEntry:
@@ -45,21 +59,21 @@ func (v *validator) accept(r Record) error {
 		return errors.New("invalid state record")
 	}
 }
-func (v *validator) start(r Record) error {
-	if v.current != nil || v.codesStarted {
+func (v *validator) start(a *Account) error {
+	if v.open || v.codesStarted {
 		return errors.New("account out of sequence")
 	}
-	a := r.Account
-	if a.Balance == nil || a.Balance.Sign() < 0 || a.Balance.BitLen() > 256 || a.CodeHash == (common.Hash{}) {
-		return errors.New("invalid account fields")
-	}
-	h := crypto.Keccak256Hash(a.Address[:])
+	v.address = a.Address
+	v.keccak.Reset()
+	_, _ = v.keccak.Write(v.address[:])
+	_, _ = v.keccak.Read(v.hashed[:])
+	h := v.hashed
 	if v.haveAccount && bytes.Compare(h[:], v.lastAccount[:]) <= 0 {
 		return errors.New("duplicate or unordered account")
 	}
+	v.balance.SetFromBig(a.Balance) // Both codecs enforce a nonnegative uint256.
 	v.lastAccount, v.haveAccount = h, true
-	a.Balance = new(big.Int).Set(a.Balance)
-	v.current, v.storage, v.haveSlot, v.slots = &a, trie.NewStackTrie(nil), false, 0
+	v.open, v.nonce, v.codeHash, v.haveSlot, v.slots = true, a.Nonce, a.CodeHash, false, 0
 	if a.CodeHash != types.EmptyCodeHash {
 		v.refs[a.CodeHash] = false
 	}
@@ -67,8 +81,8 @@ func (v *validator) start(r Record) error {
 	return nil
 }
 
-func (v *validator) slot(s Storage) error {
-	if v.current == nil {
+func (v *validator) slot(s *Storage) error {
+	if !v.open {
 		return errors.New("storage outside account")
 	}
 	h := common.Hash(s.Key)
@@ -76,6 +90,13 @@ func (v *validator) slot(s Storage) error {
 		return errors.New("zero, duplicate or unordered storage")
 	}
 	v.lastSlot, v.haveSlot = h, true
+	if v.slots == 0 {
+		if v.storage == nil {
+			v.storage = trie.NewStackTrie(nil)
+		} else {
+			v.storage.Reset()
+		}
+	}
 	if err := storageword.Update(v.storage, h, s.Value); err != nil {
 		return err
 	}
@@ -84,36 +105,34 @@ func (v *validator) slot(s Storage) error {
 	return nil
 }
 
-func (v *validator) end(r Record) error {
-	if v.current == nil {
+func (v *validator) end(r *Record) error {
+	if !v.open {
 		return errors.New("account end without start")
 	}
-	root := v.storage.Hash()
+	root := types.EmptyRootHash
+	if v.slots != 0 {
+		root = v.storage.Hash()
+	}
 	if root != r.StorageRoot || v.slots != r.StorageCount {
 		return errors.New("storage root or count mismatch")
 	}
-	balance, overflow := uint256.FromBig(v.current.Balance)
-	if overflow {
-		return errors.New("balance overflow")
-	}
-	blob, err := rlp.EncodeToBytes(&types.StateAccount{Nonce: v.current.Nonce, Balance: balance, Root: root, CodeHash: v.current.CodeHash.Bytes()})
+	blob, err := rlp.EncodeToBytes(&types.StateAccount{Nonce: v.nonce, Balance: &v.balance, Root: root, CodeHash: v.codeHash[:]})
 	if err != nil {
 		return err
 	}
 	if err := v.accounts.Update(v.lastAccount[:], blob); err != nil {
 		return err
 	}
-	v.current = nil
-	v.storage = nil
+	v.open = false
 	return nil
 }
 
-func (v *validator) code(r Record) error {
-	if v.current != nil {
+func (v *validator) code(r *Record) error {
+	if v.open {
 		return errors.New("code inside account")
 	}
 	v.codesStarted = true
-	if len(r.Code) == 0 || len(r.Code) > MaxCodeSize || crypto.Keccak256Hash(r.Code) != r.CodeHash {
+	if crypto.Keccak256Hash(r.Code) != r.CodeHash {
 		return errors.New("invalid code hash or length")
 	}
 	present, referenced := v.refs[r.CodeHash]
@@ -130,7 +149,7 @@ func (v *validator) code(r Record) error {
 }
 
 func (v *validator) finish(s Summary, source common.Hash) error {
-	if v.current != nil {
+	if v.open {
 		return errors.New("unfinished account")
 	}
 	for h, present := range v.refs {

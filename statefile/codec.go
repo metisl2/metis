@@ -95,11 +95,11 @@ func takeCompactUint64(p *[]byte) (uint64, error) {
 	return n, err
 }
 
-func encodeRecord(r Record, scratch *[maxFixedPayload]byte) ([]byte, error) {
+func encodeRecord(r *Record, scratch *[maxFixedPayload]byte) ([]byte, error) {
 	p := scratch[:0]
 	switch r.Kind {
 	case AccountStart:
-		a := r.Account
+		a := &r.Account
 		if a.Balance == nil || a.Balance.Sign() < 0 || a.Balance.BitLen() > 256 || a.CodeHash == (common.Hash{}) {
 			return nil, errors.New("invalid account fields")
 		}

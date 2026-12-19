@@ -1,9 +1,12 @@
 # Statefile binary format v1
 
 Metis maintains the public Go package `github.com/metisl2/metis/statefile`
-for fresh execution dumps and offline migration files. The implementation and
-frozen samples originate from `metis-l2state` commit `8c4faa6cc955`.
-The migration tool owns event indexing and state conversion.
+for fresh execution dumps and offline migration files. The original codec and
+frozen samples come from `metis-l2state` commit `8c4faa6cc955`. The streaming
+and validation optimizations come from
+[`b9ca129eb598`](https://github.com/metis-devops/metis-l2state/commit/b9ca129eb5988ac6529ab3ed2c95d42e9a14c9bb).
+The migration tool owns event indexing and state conversion. Existing migration
+manifests retain the version and commit of the tool that produced their files.
 
 Fixed-width lengths and compact scalar payloads are big endian. Record payload
 lengths use unsigned LEB128 as specified below. Hashes and addresses are raw
@@ -122,12 +125,27 @@ For migration, ConvertedStateRoot/counts are provenance, not independently
 reconstructible from final state after an alloc overlay. For dump, they must
 equal the independently verified final root/counts.
 
+## Streaming and record ownership
+
+The writer emits the hash and bytecode of a `CodeEntry` separately under one
+record header. They contribute to the checksum in the same order even when
+the payload spans blocks. The reader reuses block buffers, but each record
+returned by `Next` owns its data. Callers can keep records across subsequent
+reads. Read through EOF before using `Result` to confirm the verified summary.
+
+The validator resets its storage trie on the first slot of each new account.
+An account with no slots uses `EmptyRootHash` regardless of the previous
+account's storage.
+
 ## Frozen corpus
 
 Run `go test -count=1 ./statefile/...` from the repository root.
 `TestFrozenFormat` verifies [uncompressed](testdata/v1-none.bin) and
 [Zstd](testdata/v1-zstd.bin) files and compares the Writer output byte for
-byte. Separate tests cover multiple code records and nonadjacent duplicates.
+byte. `TestCodeOrderAndNonAdjacentDuplicates` compares streamed and contiguous
+code payloads across blocks for both codecs and checks code order and duplicate
+rejection. `TestStorageRootsAcrossAccounts` compares the reused trie against a
+fresh geth trie for each account.
 
 Intentional candidate generation uses
 `L2STATE_FORMAT_CANDIDATE=/new/directory go test ./statefile -run TestFormatCandidate`.
