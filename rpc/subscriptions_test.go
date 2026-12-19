@@ -25,6 +25,7 @@ import (
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/execution"
+	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/storage"
 )
 
@@ -315,7 +316,7 @@ func TestLogFiltersAgainstGeth(t *testing.T) {
 	}
 	// Metis can start above zero. Its permanent execution history begins at Genesis.
 	nonzero := &subscriptionAPI{read: func() InstalledView {
-		return logRPCView{chain: execution.NewChain(history, storage.NewExecution(history.db, nil), nil, 41)}
+		return logRPCView{chain: execution.NewChain(history, storage.NewExecution(history.db, nil), nil, 41, testkeys.Schedule)}
 	}, events: &events}
 	if err := srv.RegisterName("eth", nonzero); err != nil {
 		t.Fatal(err)

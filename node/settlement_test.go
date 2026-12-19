@@ -91,7 +91,7 @@ func TestSettlementViewMatchesInstalledLineage(t *testing.T) {
 	future := protocol.Head{H: 5}
 	id := common.Hash{1}
 	localFinalized := protocol.FinalizedRange{ID: common.Hash{5}, Head: heads[1]}
-	view := protocol.SettlementView{Network: n.profile.Instance, Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{2}, SafeView: common.Hash{3}, CanonicalView: common.Hash{4}, Safe: &heads[2], SafeID: common.Hash{6}, Accepted: &future, AcceptedID: id, Finalized: &future, FinalizedID: id, FinalizedRecords: []protocol.FinalizedRange{{ID: id, Head: future}, localFinalized}}
+	view := protocol.SettlementView{Network: n.image.NetworkInstanceID(), Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{2}, SafeView: common.Hash{3}, CanonicalView: common.Hash{4}, Safe: &heads[2], SafeID: common.Hash{6}, Accepted: &future, AcceptedID: id, Finalized: &future, FinalizedID: id, FinalizedRecords: []protocol.FinalizedRange{{ID: id, Head: future}, localFinalized}}
 	write := func() {
 		t.Helper()
 		if err := n.PublishSettlement(view); err != nil {
@@ -156,7 +156,7 @@ func TestSnapshotHistoricalAcceptedIDConflict(t *testing.T) {
 		t.Fatalf("snapshot must only establish its own finalized anchor: %+v, %v", fromSnapshot, err)
 	}
 	other := common.Hash{4}
-	view := protocol.SettlementView{Network: n.profile.Instance, Genesis: n.image.Commitments.GenesisBlockID, Instance: base.Trust.Route.Instance, CanonicalView: common.Hash{1}, SafeView: common.Hash{2}, Finalized: &tip, FinalizedID: common.Hash{5}, FinalizedRecords: []protocol.FinalizedRange{{ID: other, Head: base.Head}}}
+	view := protocol.SettlementView{Network: n.image.NetworkInstanceID(), Genesis: n.image.Commitments.GenesisBlockID, Instance: base.Trust.Route.Instance, CanonicalView: common.Hash{1}, SafeView: common.Hash{2}, Finalized: &tip, FinalizedID: common.Hash{5}, FinalizedRecords: []protocol.FinalizedRange{{ID: other, Head: base.Head}}}
 	raw, err := json.Marshal(view)
 	if err != nil {
 		t.Fatal(err)
@@ -183,7 +183,7 @@ func TestFinalizedOutboxMatchesInstalledRequests(t *testing.T) {
 	n.outboxDomain = common.Hash{9}
 	h := n.Head()
 	id := common.Hash{1}
-	v := protocol.SettlementView{Network: n.profile.Instance, Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{2}, CanonicalView: common.Hash{3}, SafeView: common.Hash{4}, Finalized: &h, FinalizedID: id}
+	v := protocol.SettlementView{Network: n.image.NetworkInstanceID(), Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{2}, CanonicalView: common.Hash{3}, SafeView: common.Hash{4}, Finalized: &h, FinalizedID: id}
 	for _, tc := range []struct {
 		name      string
 		records   []protocol.FinalizedRange
@@ -233,7 +233,7 @@ func TestSettlementIgnoresExternalView(t *testing.T) {
 	defer func() { _ = n.Close() }()
 	h := n.Head()
 	forged := protocol.SettlementView{
-		Network: n.profile.Instance, Genesis: h.BlockID, Instance: common.Hash{2},
+		Network: n.image.NetworkInstanceID(), Genesis: h.BlockID, Instance: common.Hash{2},
 		Finalized: &h, FinalizedID: common.Hash{3}, SafeView: common.Hash{4}, CanonicalView: common.Hash{5},
 	}
 	raw, err := json.Marshal(forged)

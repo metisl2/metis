@@ -49,7 +49,7 @@ func TestSeededKeyRevealDifferential(t *testing.T) {
 	index, signer := uint64(0), f.seq
 	observe := func(reveals []revealFixture, txs ...[]byte) {
 		t.Helper()
-		refs, sidecars := revealInputs(t, f.n.profile.Instance, reveals)
+		refs, sidecars := revealInputs(t, f.n.image.NetworkInstanceID(), reveals)
 		coinbase := common.Address(f.n.native.Members[index].Beneficiary)
 		f.block(consensus.Offer{Index: index, Signer: signer, KeyRevealWitnesses: sidecars, Input: protocol.Input{
 			BidGwei: 1, KeyReveals: refs, Transactions: txs,

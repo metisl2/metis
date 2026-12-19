@@ -24,18 +24,18 @@ enum RequestKind {
     ForceRemoveSequencer
 }
 
-/// @dev The Hub assigns sequence and consensus height at enqueue time. The schema and network instance travel with the request.
+/// @dev The Hub assigns the sequence, consensus height and execution time. Execution time selects the original encoding.
 ///      The kind determines how to interpret entity, recipient and values. gweiAmount is in whole Gwei of native METIS.
 struct Request {
-    bytes32 schema;
+    uint64 enqueuedExecutionTime;
     bytes32 instance;
     uint64 sequence;
+    uint64 enqueuedHeight;
     RequestKind kind;
     uint64 entity;
     address applicant;
     address recipient;
     uint64 gweiAmount;
-    uint64 enqueuedHeight;
     uint64[5] values;
     address beneficiary;
     bytes32 keyID;

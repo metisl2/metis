@@ -29,7 +29,7 @@ type RouteAuthority struct {
 
 // RouteAuthority derives live transport rights from the installed member state.
 func (n Round) RouteAuthority(halted bool) RouteAuthority {
-	a := RouteAuthority{ConsensusGenesis: n.Image.Commitments.GenesisBlockID, ExecutionGenesis: n.Image.Commitments.ExecutionBlockHash, Instance: n.Image.ConsensusProfile().Instance, Head: n.Head, SignaturePolicy: n.SignaturePolicy()}
+	a := RouteAuthority{ConsensusGenesis: n.Image.Commitments.GenesisBlockID, ExecutionGenesis: n.Image.Commitments.ExecutionBlockHash, Instance: n.Image.NetworkInstanceID(), Head: n.Head, SignaturePolicy: protocol.ImplementedAlgorithms()}
 	if halted {
 		return a
 	}

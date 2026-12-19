@@ -10,6 +10,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
 
+	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/storage"
 )
 
@@ -50,11 +51,11 @@ func TestGasPricePinnedFallback(t *testing.T) {
 	}
 
 	store := storage.NewExecution(db, db)
-	old := NewChain(gasPriceHeaders{head: oldHead}, store, nil, 0)
-	newer := NewChain(gasPriceHeaders{head: newHead}, store, nil, 0)
+	old := NewChain(gasPriceHeaders{head: oldHead}, store, nil, 0, testkeys.Schedule)
+	newer := NewChain(gasPriceHeaders{head: newHead}, store, nil, 0, testkeys.Schedule)
 	oldPrice := new(big.Int).Add(oldHead.BaseFee, big.NewInt(1_000_000))
 	newPrice := new(big.Int).Add(newHead.BaseFee, tip)
-	forward := NewChain(gasPriceHeaders{head: last}, store, nil, 0)
+	forward := NewChain(gasPriceHeaders{head: last}, store, nil, 0, testkeys.Schedule)
 	forwardPrice := new(big.Int).Add(last.BaseFee, tip)
 	for _, warm := range []bool{false, true} {
 		name := "cold"

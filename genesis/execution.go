@@ -47,7 +47,7 @@ func wei(gwei uint64) *big.Int {
 }
 
 func executionTemplate(m Manifest, o origin) *core.Genesis {
-	return &core.Genesis{Number: m.ExecutionGenesisHeight, Config: development.ExecutionConfig.chainConfig(m.ChainID), Timestamp: o.Timestamp, GasLimit: development.ExecutionParameters.TargetGasLimit, Difficulty: new(big.Int)}
+	return &core.Genesis{Number: m.ExecutionGenesisHeight, Config: initialExecutionConfig.chainConfig(m.ChainID), Timestamp: o.Timestamp, GasLimit: initialExecutionParameters.TargetGasLimit, Difficulty: new(big.Int)}
 }
 
 func executionGenesis(m Manifest, o origin, artifacts string) (*core.Genesis, error) {
@@ -57,7 +57,7 @@ func executionGenesis(m Manifest, o origin, artifacts string) (*core.Genesis, er
 		return nil, err
 	}
 	a := systemAddresses
-	// These are the Ethereum system contracts used by the registered L2 profile.
+	// These are the Ethereum system contracts used by the registered L2 version.
 	alloc := types.GenesisAlloc{
 		params.BeaconRootsAddress:          {Nonce: 1, Code: params.BeaconRootsCode, Balance: common.Big0},
 		params.HistoryStorageAddress:       {Nonce: 1, Code: params.HistoryStorageCode, Balance: common.Big0},
@@ -111,11 +111,11 @@ func executionGenesis(m Manifest, o origin, artifacts string) (*core.Genesis, er
 	if err := constructAlloc(env, artifacts, alloc, specs, precompiles); err != nil {
 		return nil, err
 	}
-	if crypto.Keccak256Hash(alloc[a.L2OperationsVault].Code) != development.OperationsVaultCodeHash {
+	if crypto.Keccak256Hash(alloc[a.L2OperationsVault].Code) != operationsVaultCodeHash {
 		return nil, errors.New("unapproved operations vault runtime")
 	}
 	escrow := alloc[a.L2DepositEscrow]
-	if crypto.Keccak256Hash(escrow.Code) != development.DepositEscrowCodeHash {
+	if crypto.Keccak256Hash(escrow.Code) != v1.DepositEscrowCodeHash {
 		return nil, errors.New("unapproved deposit escrow runtime")
 	}
 	_, _, _, byMember, err := m.principalQueues(o.Timestamp)
@@ -147,7 +147,7 @@ const nativeTransferSalt = "Metis.NativeTransfer.v1"
 
 func deployNativeTransfer(env runtime.Config, artifacts string, alloc types.GenesisAlloc) error {
 	db := env.State
-	env.GasLimit = development.ExecutionParameters.TargetGasLimit
+	env.GasLimit = initialExecutionParameters.TargetGasLimit
 	var artifact struct {
 		Bytecode, DeployedBytecode struct{ Object hexutil.Bytes }
 	}

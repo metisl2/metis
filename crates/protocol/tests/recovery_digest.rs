@@ -1,14 +1,10 @@
 use alloy_primitives::hex;
-use metis_protocol::{
-    Hash, RecoveryNoticeIDDomain, RecoveryNoticeSigningDomain, SignedRecoveryNotice,
-};
+use metis_protocol::{Hash, SignedRecoveryNotice};
 use serde::Deserialize;
 use ssz::Decode;
 
 #[derive(Deserialize)]
 struct Vectors {
-    id_domain: String,
-    signing_domain: String,
     cases: Vec<Case>,
 }
 
@@ -27,20 +23,13 @@ fn unsigned_notice_digests() {
     ))
     .unwrap();
     let domain = |s: &str| Hash(hex::decode(s).unwrap().try_into().unwrap());
-    let id_domain = RecoveryNoticeIDDomain(domain(&vectors.id_domain));
-    let signing_domain = RecoveryNoticeSigningDomain(domain(&vectors.signing_domain));
     for case in vectors.cases {
         let signed =
             SignedRecoveryNotice::from_ssz_bytes(&hex::decode(case.signed_ssz).unwrap()).unwrap();
         let notice = signed.notice();
+        assert_eq!(notice.id().0, domain(&case.notice_id), "{}", case.name);
         assert_eq!(
-            notice.id(id_domain).0,
-            domain(&case.notice_id),
-            "{}",
-            case.name
-        );
-        assert_eq!(
-            notice.sign_digest(signing_domain).0,
+            notice.sign_digest().0,
             domain(&case.sign_digest),
             "{}",
             case.name

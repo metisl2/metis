@@ -185,7 +185,7 @@ test("recover the exact activation receipt after inclusion without submitting ag
     "bridge.json": {
       l1Dispatcher: receiver,
       l1HubFromBlock: "7",
-      outboxInstances: { m2e: { domain } },
+      outboxInstances: { m2e: { domain, bridgeVersion: 1 } },
     },
     "asset-bootstrap.accepted.json": { height: 24, acceptedID },
     "sources.json": { el0: eth },
@@ -260,7 +260,7 @@ test("retry worker initialization after a failed tx init, then preserve the jour
       const result = {
         eth_getTransactionCount: "0x7",
         eth_getCode: "0x01",
-        metis_estimateTransactionFees: { protocolProfileId: toHex(1, { size: 32 }) },
+        metis_estimateTransactionFees: { protocolVersion: "0x1" },
       }[method];
       assert.ok(result, method);
       res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
@@ -270,7 +270,14 @@ test("retry worker initialization after a failed tx init, then preserve the jour
   for (const [name, value] of Object.entries({
     "bridge.json": {},
     "route.json": {},
-    "source/manifest.json": { ChainID: 10, GenericBridge: { L1ChainID: 1 } },
+    "source/manifest.json": {
+      ChainID: 10,
+      GenericBridge: {
+        L1ChainID: 1,
+        L1BridgeVersion: 1,
+        L1OutboxInstanceID: toHex(5, { size: 32 }),
+      },
+    },
     "source/commitments.json": {},
     "sources.json": { el0: rpc },
     "stores.json": [],
@@ -295,5 +302,9 @@ test "$(wc -l < "${attempts}")" -eq 2
   await run();
   await run();
   assert.equal(readFileSync(attempts, "utf8"), "init\ninit\n");
-  assert.equal(JSON.parse(readFileSync(join(work, "worker.json"))).Domain.FirstNonce, 7);
+  const config = JSON.parse(readFileSync(join(work, "worker.json")));
+  assert.equal(config.Domain.FirstNonce, 7);
+  assert.equal(config.ProtocolVersion, 1);
+  assert.equal(config.Source.BridgeVersion, 1);
+  assert.equal(config.Source.OutboxInstanceId, toHex(5, { size: 32 }));
 });

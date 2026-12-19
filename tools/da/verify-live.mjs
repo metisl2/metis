@@ -68,8 +68,8 @@ do {
 assert.deepEqual(view?.heights, expected);
 assert.deepEqual(view.verifiedReplay, expected.at(-1));
 assert.deepEqual(view.unavailable, []);
-const wrongRoute = join(work, "wrong-profile.json");
-writeFileSync(wrongRoute, JSON.stringify({ ...route, settlementProfile: "0x" + "00".repeat(32) }));
+const wrongRoute = join(work, "wrong-instance.json");
+writeFileSync(wrongRoute, JSON.stringify({ ...route, instance: "0x" + "00".repeat(32) }));
 assert.throws(
   () =>
     execFileSync(
@@ -77,7 +77,7 @@ assert.throws(
       ["tools/da/derive.mjs", wrongRoute, join(work, "source"), "--anchor"],
       { stdio: "pipe" },
     ),
-  (err) => err.stderr.toString().includes("unexpected settlement profile"),
+  (err) => err.stderr.toString().includes("unexpected settlement instance"),
 );
 const genesisView = derive((await node.getBlock({ blockNumber: BigInt(route.fromBlock) })).hash);
 assert.deepEqual(genesisView.heights, []);

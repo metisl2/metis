@@ -23,8 +23,7 @@ import (
 
 type commitSource struct {
 	url      string
-	domain   protocol.BlockIDDomain
-	profiles da.ProfilesAt
+	schedule protocol.Schedule
 }
 
 func (s commitSource) read(ctx context.Context, height uint64) (protocol.Head, []byte, error) {
@@ -72,7 +71,7 @@ func (s commitSource) readCommit(ctx context.Context, height uint64, headerOnly 
 		if el.Number == nil || !el.Number.IsUint64() || el.Hash() != h.ExecutionHash {
 			return protocol.Head{}, nil, errors.New("invalid committed execution header")
 		}
-		expected := protocol.Head{H: h.Height, E: el.Number.Uint64(), Time: h.Time, BlockID: common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root), s.domain)), ConsensusRoot: h.ConsensusRoot, ExecutionHash: h.ExecutionHash, ExecutionRoot: el.Root}
+		expected := protocol.Head{H: h.Height, E: el.Number.Uint64(), Time: h.Time, BlockID: common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root))), ConsensusRoot: h.ConsensusRoot, ExecutionHash: h.ExecutionHash, ExecutionRoot: el.Root}
 		if entry.Head != expected {
 			return protocol.Head{}, nil, errors.New("record differs from installed source commit")
 		}
@@ -127,7 +126,7 @@ func Run(parent context.Context, dir, source, node, route, addr, proverTokenFile
 	if err != nil {
 		return err
 	}
-	src := commitSource{url: node, domain: protocol.BlockIDDomain(img.ConsensusProfile().BlockDomain), profiles: img.ProfilesAt}
+	src := commitSource{url: node, schedule: img.Schedule}
 	a, err := da.OpenArchive(dir, false)
 	if err != nil {
 		return err
@@ -137,7 +136,7 @@ func Run(parent context.Context, dir, source, node, route, addr, proverTokenFile
 	if err != nil {
 		return err
 	}
-	if configured.Network != img.ConsensusProfile().Instance || configured.Instance == (common.Hash{}) {
+	if configured.Network != img.NetworkInstanceID() || configured.Instance == (common.Hash{}) {
 		return errors.New("unexpected settlement deployment")
 	}
 	if _, err = a.BoundTo(configured.Network); err != nil {
@@ -181,7 +180,7 @@ func (s commitSource) followCollections(ctx context.Context, a *da.Archive, img 
 			var err error
 			target, accepted, err = routeHead(check)
 			if err == nil {
-				head, err = a.CoveredHead(accepted, target, s.domain, s.installed(check))
+				head, err = a.CoveredHead(accepted, target, s.schedule, s.installed(check))
 			}
 			return err
 		}); err != nil {
@@ -196,7 +195,7 @@ func (s commitSource) followCollections(ctx context.Context, a *da.Archive, img 
 
 func (s commitSource) awaitUpstream(ctx context.Context, a *da.Archive, probe func(context.Context) error) error {
 	for ctx.Err() == nil {
-		deadline, err := a.SealExpiredCollection(ctx, s.domain, s.profiles)
+		deadline, err := a.SealExpiredCollection(ctx, s.schedule)
 		if err != nil {
 			return err
 		}
@@ -247,7 +246,7 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 		return raw, err
 	}
 	policy := da.CollectionPolicy{Through: math.MaxUint64, MaxWait: duration, Compress: true, ReadInstalled: probe}
-	_, err := a.Collect(collecting, head, target, src.domain, policy, src.next, src.profiles)
+	_, err := a.Collect(collecting, head, target, src.schedule, policy, src.next)
 	stop(nil)
 	<-watched
 	cause := context.Cause(collecting)

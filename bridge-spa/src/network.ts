@@ -127,7 +127,7 @@ export async function withdrawal(p: Pair, r: Route, m: WalletMessage) {
         sourceDomain: m.sourceDomain,
         outboxInstanceId: instance.id,
         epochCapacity: capacity,
-        commitmentVersion: 1,
+        bridgeVersion: instance.bridgeVersion,
       }),
       nonce: m.sourceNonce,
       epoch: m.sourceNonce / capacity,

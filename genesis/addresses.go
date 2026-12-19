@@ -7,9 +7,8 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
-// These addresses are fixed by the execution protocol. SystemAddresses.sol
-// and the public profile carry the same bindings for Solidity, Rust and JavaScript.
-var systemAddresses = struct {
+// Addresses holds the fixed system caller and L2 predeploy bindings.
+type Addresses struct {
 	SystemCaller           common.Address
 	L2ETH                  common.Address
 	L1Origin               common.Address
@@ -23,7 +22,9 @@ var systemAddresses = struct {
 	L2AssetAdapterRegistry common.Address
 	L2CallerFactory        common.Address
 	L2FeeLedger            common.Address
-}{
+}
+
+var systemAddresses = Addresses{
 	SystemCaller:           params.SystemAddress,
 	L2ETH:                  common.HexToAddress("0x420000000000000000000000000000000000000A"),
 	L1Origin:               common.HexToAddress("0x4200000000000000000000000000000000001000"),
@@ -38,6 +39,9 @@ var systemAddresses = struct {
 	L2CallerFactory:        common.HexToAddress("0x4200000000000000000000000000000000002200"),
 	L2FeeLedger:            common.HexToAddress("0x4200000000000000000000000000000000002300"),
 }
+
+// SystemAddresses returns a copy of the protocol bindings.
+func SystemAddresses() Addresses { return systemAddresses }
 
 // FeeVaultAddresses identifies the treasury and operations vault.
 func FeeVaultAddresses() (treasury, vault common.Address) {

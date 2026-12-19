@@ -245,7 +245,7 @@ func checkNonzeroRPC(t *testing.T, image *genesis.Image) {
 			}
 			continue
 		}
-		if cfg == nil || cfg.Source.Head != n.Head() || cfg.Source.BaseFee.Cmp(image.Anchor().BaseFee) != 0 || cfg.Source.BlobBaseFee.Cmp(image.Anchor().BlobFee) != 0 || cfg.PriceWei != image.FrozenExecution().Price.Uint64() {
+		if cfg == nil || cfg.Source.Head != n.Head() || cfg.Source.BaseFee.Cmp(image.Anchor().BaseFee) != 0 || cfg.Source.BlobBaseFee.Cmp(image.Anchor().BlobFee) != 0 || cfg.PriceWei == nil || *cfg.PriceWei != image.FrozenExecution().Price.Uint64() {
 			t.Fatal("incorrect genesis DA fee config")
 		}
 	}
@@ -286,7 +286,7 @@ func TestRegisteredSourcePublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	anchor, err := registration.Anchor(result.HistoricalID, 6, "mainnet")
+	anchor, err := registration.Anchor(result.HistoricalID, checkpoint.HistoryV1, checkpoint.ApprovedRules(image.SourceAuthority()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -302,7 +302,7 @@ func TestRegisteredSourcePublication(t *testing.T) {
 	if err := client.CallContext(t.Context(), &pub, "metis_getPublishedAnchor", "0x0", h.Hash()); err != nil {
 		t.Fatal(err)
 	}
-	if pub == nil || pub.Head != n.Head() || pub.ExecutionHash != h.Hash() || pub.ExecutionNumber != h.Number.Uint64() || pub.StateRoot != h.Root || pub.ExecutionTime != h.Time || pub.BeaconSlot != uint64(proof.Block.Slot) {
+	if pub == nil || pub.Head != n.Head() || pub.ExecutionHash != h.Hash() || pub.ExecutionNumber != h.Number.Uint64() || pub.StateRoot != h.Root || pub.L1ExecutionTime != h.Time || pub.BeaconSlot != uint64(proof.Block.Slot) {
 		t.Fatalf("publication does not match recovered history: %+v", pub)
 	}
 }
@@ -387,7 +387,7 @@ func TestHistoricalAppliedOrigin(t *testing.T) {
 		if err := client.Call(&published, "metis_getPublishedAnchor", hexutil.EncodeUint64(uint64(pubH)), applied.BlockHash); err != nil {
 			t.Fatal(err)
 		}
-		if published == nil || published.StateRoot != applied.StateRoot || published.ExecutionTime != uint64(applied.Timestamp) {
+		if published == nil || published.StateRoot != applied.StateRoot || published.L1ExecutionTime != uint64(applied.Timestamp) {
 			t.Fatal("projection differs from authenticated source", height)
 		}
 	}

@@ -21,8 +21,9 @@ const emptyCarrierOverhead = segmentStreamExtentBytes + dictionaryCountBytes
 type PublicKeyDictionary map[protocol.Hash]protocol.SigningKey
 
 // additions checks the current record before reserving any space in the Batch.
-// The caller commits these entries only if the replay record also fits.
-func (d PublicKeyDictionary) additions(r *protocol.Record, replay *protocol.ReplayRecord) (PublicKeyDictionary, int, error) {
+// The caller selects enrollment under the scheduled Open and commits the
+// entries only if the replay record also fits.
+func (d PublicKeyDictionary) additions(r *protocol.Record, replay *protocol.ReplayRecord, enrollment protocol.SignaturePolicy) (PublicKeyDictionary, int, error) {
 	if protocol.CommitResult(replay.Header.Kind) != protocol.Normal {
 		return nil, 0, nil
 	}
@@ -33,14 +34,13 @@ func (d PublicKeyDictionary) additions(r *protocol.Record, replay *protocol.Repl
 	if len(obligations) != len(r.KeyRevealWitnesses) {
 		return nil, 0, errors.Join(protocol.ErrPublicKeyUnavailable, errors.New("incomplete NORMAL public key openings"))
 	}
-	policy := protocol.SignaturePolicyFor(replay.Open.ProtocolProfile)
 	var added PublicKeyDictionary
 	size := 0
 	for i, obligation := range obligations {
 		ref := obligation.Context.KeyID
 		key := protocol.SigningKey{Algorithm: obligation.Algorithm, PublicKey: r.KeyRevealWitnesses[i].PublicKey}
-		if !policy.Allows(key.Algorithm) {
-			return nil, 0, errors.New("public key algorithm outside source profile")
+		if !enrollment.Allows(key.Algorithm) {
+			return nil, 0, errors.New("public key algorithm outside enrollment policy")
 		}
 		prior, ok := d[ref]
 		if !ok {
@@ -52,7 +52,7 @@ func (d PublicKeyDictionary) additions(r *protocol.Record, replay *protocol.Repl
 			}
 			continue
 		}
-		if err := protocol.ValidatePublicKeyPreimage(protocol.NetworkInstanceID(replay.Open.Instance), key.Algorithm, ref, key.PublicKey); err != nil {
+		if err := protocol.ValidatePublicKeyPreimage(protocol.NetworkInstanceID(replay.Open.NetworkInstanceID), key.Algorithm, ref, key.PublicKey); err != nil {
 			return nil, 0, err
 		}
 		if added == nil {
@@ -108,7 +108,7 @@ func decodeDictionary(raw []byte) (PublicKeyDictionary, error) {
 	return keys, nil
 }
 
-func (keys PublicKeyDictionary) checkRecord(record *protocol.ReplayRecord, seen map[protocol.Hash]bool) error {
+func (keys PublicKeyDictionary) checkRecord(record *protocol.ReplayRecord, seen map[protocol.Hash]bool, enrollment protocol.SignaturePolicy) error {
 	if protocol.CommitResult(record.Header.Kind) != protocol.Normal {
 		return nil
 	}
@@ -117,15 +117,14 @@ func (keys PublicKeyDictionary) checkRecord(record *protocol.ReplayRecord, seen 
 	if err != nil {
 		return err
 	}
-	policy := protocol.SignaturePolicyFor(record.Open.ProtocolProfile)
 	for _, o := range obligations {
 		id := o.Context.KeyID
 		key, ok := keys[id]
-		if !ok || key.Algorithm != o.Algorithm || !policy.Allows(o.Algorithm) {
+		if !ok || key.Algorithm != o.Algorithm || !enrollment.Allows(o.Algorithm) {
 			return errors.New("missing or ineligible dictionary key")
 		}
 		if !seen[id] {
-			if err := protocol.ValidatePublicKeyPreimage(protocol.NetworkInstanceID(record.Open.Instance), key.Algorithm, id, key.PublicKey); err != nil {
+			if err := protocol.ValidatePublicKeyPreimage(protocol.NetworkInstanceID(record.Open.NetworkInstanceID), key.Algorithm, id, key.PublicKey); err != nil {
 				return err
 			}
 			seen[id] = true

@@ -6,6 +6,8 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/metisl2/metis/protocol"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core"
@@ -22,7 +24,8 @@ var ErrInvalidTransactionPrefix = errors.New("invalid transaction prefix length"
 
 // IntervalPublic is independently reproduced by the Rust STF and geth.
 type IntervalPublic struct {
-	Profile, PreRoot                                                            common.Hash
+	ProtocolVersion                                                             protocol.ProtocolVersion
+	PreRoot                                                                     common.Hash
 	ChainID, Number, Slot, Timestamp, GasLimit, BaseFee, ExcessBlobGas, DAPrice uint64
 	Coinbase, Treasury, OperationsVault                                         common.Address
 	PostRoot                                                                    common.Hash
@@ -51,7 +54,7 @@ type IntervalAudit struct {
 // TransactionPrefix materializes the post-BeginNormal state inside the
 // request's disposable witness database. It collects trie nodes relative to
 // that root and executes through the same fee and receipt path as the block.
-func TransactionPrefix(ctx context.Context, chain Chain, db *state.StateDB, parent, header *types.Header, frozen NormalContext, profile common.Hash, txs types.Transactions, receipts types.Receipts) (*TransactionInterval, error) {
+func TransactionPrefix(ctx context.Context, chain Chain, db *state.StateDB, parent, header *types.Header, frozen NormalContext, txs types.Transactions, receipts types.Receipts) (*TransactionInterval, error) {
 	if !header.BaseFee.IsUint64() {
 		return nil, errors.New("interval base fee exceeds uint64")
 	}
@@ -80,7 +83,7 @@ func TransactionPrefix(ctx context.Context, chain Chain, db *state.StateDB, pare
 	defer context.AfterFunc(ctx, userEVM.Cancel)()
 	candidate.State = fresh
 	out := &TransactionInterval{Public: IntervalPublic{
-		Profile: profile, PreRoot: root,
+		ProtocolVersion: frozen.Schedule.VersionAt(header.Time), PreRoot: root,
 		ChainID: chain.Config().ChainID.Uint64(), Number: header.Number.Uint64(), Slot: *header.SlotNumber,
 		Timestamp: header.Time, GasLimit: header.GasLimit, BaseFee: header.BaseFee.Uint64(),
 		ExcessBlobGas: *header.ExcessBlobGas, DAPrice: frozen.Price.Uint64(),

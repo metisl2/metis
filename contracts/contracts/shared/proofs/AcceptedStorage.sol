@@ -7,24 +7,22 @@ import {StateProof} from "./StateProof.sol";
 
 /// @notice Historical L1Settlement layout used for bootstrap under an applied L1Origin.
 library AcceptedStorage {
-    // The genesis source-profile schedule uses slot 8 with out-of-line elements.
+    // Historical openings use identity and record storage only. The schedule and proof routes may grow.
     uint256 internal constant NETWORK_SLOT = 5;
     uint256 internal constant INSTANCE_SLOT = 6;
-    uint256 internal constant PROFILE_SLOT = 7;
     uint256 internal constant ACCEPTED_RECORDS_SLOT = 12;
 
-    /// @dev Approved historical settlement proxy and implementation, bound to network, instance and profile.
+    /// @dev Settlement proxy bound to its network and instance. Each record carries its own proof configuration.
     struct Route {
-        DeploymentProof.Proxy deployment;
+        DeploymentProof.Deployment deployment;
         bytes32 network;
         bytes32 instance;
-        bytes32 profile;
     }
 
     /// @dev Settlement deployment proof and ordered storage openings for configuration and Accepted record fields.
     struct Proof {
-        DeploymentProof.ProxyProof deployment;
-        bytes[][3] config;
+        bytes[] account;
+        bytes[][2] config;
         bytes[][12] record;
     }
 
@@ -41,16 +39,11 @@ library AcceptedStorage {
         bytes32 id,
         Proof calldata proof
     ) internal pure {
-        bytes32 storageRoot = DeploymentProof.proxyStorageRoot(route.deployment, stateRoot, proof.deployment);
+        bytes32 storageRoot = DeploymentProof.storageRoot(route.deployment, stateRoot, proof.account);
         requireWord(storageRoot, bytes32(NETWORK_SLOT), route.network, proof.config[0]);
         requireWord(storageRoot, bytes32(INSTANCE_SLOT), route.instance, proof.config[1]);
-        requireWord(storageRoot, bytes32(PROFILE_SLOT), route.profile, proof.config[2]);
         uint64 height = record.postAnchor.consensusHeight;
-        require(
-            height != 0 && record.settlementProfileID == route.profile
-                && acceptedID(route.network, route.instance, record) == id,
-            StateProof.InvalidProof()
-        );
+        require(height != 0 && acceptedID(route.network, route.instance, record) == id, StateProof.InvalidProof());
         bytes32[12] memory words = abi.decode(abi.encode(record), (bytes32[12]));
         uint256 base = uint256(keccak256(abi.encode(height, ACCEPTED_RECORDS_SLOT)));
         for (uint256 i; i < words.length; ++i) {

@@ -16,9 +16,9 @@ import (
 	"github.com/metisl2/metis/protocol/bridge"
 )
 
-const ExecuteSignature = "execute((bytes32,bytes32,uint32,uint64,uint64,uint64,uint64,uint64,bytes32),(bytes32,(bytes[],bytes[],bytes[]),(bytes[],bytes[])),bytes,bytes32[])"
+const ExecuteSignature = "execute((bytes32,bytes32,uint32,uint64,uint64,uint64,uint64,uint64,bytes32),(bytes32,bytes[],(bytes[],bytes[])),bytes,bytes32[])"
 
-const ExecuteRangeSignature = "executeRange((bytes32,bytes32,uint32,uint64,uint64,uint64,uint64,uint64,bytes32),(bytes32,(bytes[],bytes[],bytes[]),(bytes[],bytes[])),bytes[],bytes32[])"
+const ExecuteRangeSignature = "executeRange((bytes32,bytes32,uint32,uint64,uint64,uint64,uint64,uint64,bytes32),(bytes32,bytes[],(bytes[],bytes[])),bytes[],bytes32[])"
 
 type Prepared struct {
 	To    common.Address
@@ -47,8 +47,8 @@ func Decode(method abi.Method, domain bridge.SourceDomain, dispatcher common.Add
 	if err != nil || !bytes.Equal(canonical, call.Data[len(method.ID):]) {
 		return Message{}, errors.New("noncanonical dispatcher calldata")
 	}
-	root := abi.ConvertType(args[0], new(bridge.RootIdentity)).(*bridge.RootIdentity)
-	if err := validateRoot(*root, domain); err != nil {
+	root := abi.ConvertType(args[0], new(bridge.RootTuple)).(*bridge.RootTuple).Identity()
+	if err := validateRoot(root, domain); err != nil {
 		return Message{}, err
 	}
 	raw := args[2].([]byte)
@@ -99,8 +99,8 @@ func DecodeRange(method abi.Method, domain bridge.SourceDomain, dispatcher commo
 	if err != nil || !bytes.Equal(canonical, input) {
 		return nil, errors.New("noncanonical dispatcher range")
 	}
-	root := abi.ConvertType(args[0], new(bridge.RootIdentity)).(*bridge.RootIdentity)
-	return decodeRange(*root, domain, args[2].([][]byte), args[3].([][32]byte))
+	root := abi.ConvertType(args[0], new(bridge.RootTuple)).(*bridge.RootTuple).Identity()
+	return decodeRange(root, domain, args[2].([][]byte), args[3].([][32]byte))
 }
 func decodeRange(root bridge.RootIdentity, domain bridge.SourceDomain, raws [][]byte, nodes [][32]byte) ([]Message, error) {
 	if domain.Direction != bridge.EthereumToMetis {
@@ -143,9 +143,8 @@ func validateRoot(root bridge.RootIdentity, domain bridge.SourceDomain) error {
 	if err != nil {
 		return err
 	}
-	if root.SourceDomain != domainID || root.OutboxInstanceId != domain.OutboxInstanceId || root.CommitmentVersion != domain.CommitmentVersion || root.EpochCapacity == 0 || root.EpochCapacity > 1<<imt.Depth || root.EpochCount == 0 || root.EpochCount > root.EpochCapacity || root.Epoch > math.MaxUint64/root.EpochCapacity || root.EpochStartNonce != root.Epoch*root.EpochCapacity || root.EpochCount > math.MaxUint64-root.EpochStartNonce || root.RootGlobalCount != root.EpochStartNonce+root.EpochCount {
-		return errors.New("wrong source instance or epoch")
+	if root.SourceDomain != domainID || root.OutboxInstanceId != domain.OutboxInstanceId || root.BridgeVersion != domain.BridgeVersion {
+		return errors.New("wrong source instance")
 	}
-
-	return nil
+	return root.Validate()
 }

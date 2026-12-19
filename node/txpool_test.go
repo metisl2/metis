@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"math/big"
 	"reflect"
 	"strconv"
@@ -90,7 +91,7 @@ func TestPooledFees(t *testing.T) {
 	var estimate metisrpc.FeeEstimate
 	beforeEstimate := viewReads.Load()
 	err = client.CallContext(t.Context(), &estimate, "metis_estimateTransactionFees", from, hexutil.Bytes(input.Transactions[0]))
-	if err != nil || estimate.DAGasUsed != 128 || estimate.HeightContext != o.HeightContext || estimate.Parent != o.Parent.BlockID || uint64(estimate.Height) != o.Height || estimate.Profile != o.ProtocolProfile {
+	if err != nil || estimate.DAGasUsed != 128 || uint64(estimate.ExecutionTime) != o.ExecutionTime || estimate.Parent != o.Parent.BlockID || uint64(estimate.Height) != o.Height || uint64(estimate.ProtocolVersion) != uint64(o.ProtocolVersion) {
 		t.Fatalf("estimate %+v: %v", estimate, err)
 	}
 	if reads := viewReads.Load() - beforeEstimate; reads != 1 {
@@ -202,10 +203,26 @@ func TestPooledFees(t *testing.T) {
 	}
 }
 
+// Only the fixed envelope charge changes. V1 and V2 share the fork,
+// parent balances, DA price and transaction encoding.
+func meterSchedule(t *testing.T, start, activation uint64) protocol.Schedule {
+	t.Helper()
+	v2 := protocol.V1Rules()
+	v2.DAEnvelopeUnits++
+	plan, err := protocol.NewSchedule(1, start, []protocol.ProtocolUpgrade{{Timestamp: activation, Version: 2}},
+		protocol.RuleTransition{From: 1, To: 2, Rules: v2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return plan
+}
+
 func TestPoolRepricesAtCommonHead(t *testing.T) {
 	t.Parallel()
-
-	f := newRequestHistory(t, testgenesis.Approved(t))
+	img := testgenesis.Approved(t)
+	const activation = math.MaxUint64 - 100
+	img.Schedule = meterSchedule(t, img.Execution.Timestamp, activation)
+	f := newRequestHistory(t, img)
 	key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{5}, 32))
 	if err != nil {
 		t.Fatal(err)
@@ -304,6 +321,26 @@ func TestPoolRepricesAtCommonHead(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(2, 0)
+	// V1 fits exactly. A V2 retry keeps only nonce zero. Selecting it
+	// must neither discard the suffix nor affect a subsequent V1 estimate.
+	for _, tc := range []struct {
+		stamp, units uint64
+		count        int
+	}{{activation - 1, 128, 2}, {activation, 129, 1}, {activation - 1, 128, 2}} {
+		open, estimate, err := p.Estimate(t.Context(), from, first, tc.stamp)
+		if err != nil || open.ExecutionTime != tc.stamp || estimate.DAGasUsed != tc.units || estimate.DAGasPrice != price || estimate.DAFee.Uint64() != tc.units*price {
+			t.Fatalf("incorrect DA estimate at %d: %+v %v", tc.stamp, estimate, err)
+		}
+		header, err := execution.NormalHeader(n.config, n.CurrentHeader(), protocol.ConsensusHeight(n.head.H), n.head.BlockID, tc.stamp, common.Address(n.native.Members[0].Beneficiary), n.native.Execution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		selected, err := p.Select(n.head, header, protocol.MaxCandidateBytes)
+		if err != nil || len(selected) != tc.count || !bytes.Equal(selected[0], first) {
+			t.Fatalf("same parent T=%d: %d transactions: %v", tc.stamp, len(selected), err)
+		}
+	}
+	check(2, 0)
 	// Increase both caps and reduce value by the execution reservation delta.
 	higher := new(big.Int).Mul(feeCap, big.NewInt(2))
 	replacementValue := new(big.Int).Sub(value, new(big.Int).Mul(feeCap, big.NewInt(gas)))
@@ -361,7 +398,7 @@ func TestPoolRepricesAtCommonHead(t *testing.T) {
 		if err := client.CallContext(t.Context(), &quote, "metis_getDAFeeConfig", hexutil.Uint64(n.head.H)); err != nil {
 			t.Fatal(err)
 		}
-		if quote.Charged == nil || quote.Charged.PriceWei != prev || quote.Charged.Source.Head.H+1 != n.head.H || quote.Source.Head != n.head || quote.PriceWei != next || quote.Parameters.Minimum != next {
+		if quote.Charged == nil || quote.Charged.PriceWei == nil || *quote.Charged.PriceWei != prev || quote.Charged.Source.Head.H+1 != n.head.H || quote.Source.Head != n.head || quote.PriceWei == nil || *quote.PriceWei != next || quote.Parameters.Minimum != next {
 			t.Fatal("RPC mixed charged and successor configuration", quote)
 		}
 
@@ -377,7 +414,7 @@ func TestPoolRepricesAtCommonHead(t *testing.T) {
 		t.Fatal("pool did not observe CL-only installation")
 	}
 	var inherited protocol.DAFeeConfig
-	if err := client.CallContext(t.Context(), &inherited, "metis_getDAFeeConfig"); err != nil || inherited.Charged != nil || inherited.PriceWei != price || inherited.Source.Head != n.head {
+	if err := client.CallContext(t.Context(), &inherited, "metis_getDAFeeConfig"); err != nil || inherited.Charged != nil || inherited.PriceWei == nil || *inherited.PriceWei != price || inherited.Source.Head != n.head {
 		t.Fatal("consensus-only height reported an execution charge", inherited, err)
 	}
 
@@ -672,7 +709,7 @@ func TestPoolBidCandidateLimits(t *testing.T) {
 				if added, err := f.admitKeyReveal(reveal); err != nil || !added {
 					t.Fatalf("queue reveal: %v", err)
 				}
-				input.KeyReveals, _ = revealInputs(t, f.n.profile.Instance, []revealFixture{reveal})
+				input.KeyReveals, _ = revealInputs(t, f.n.image.NetworkInstanceID(), []revealFixture{reveal})
 			}
 			pool, err := txpool.New(f.n.InstalledView, new(uint64(0)))
 			if err != nil {

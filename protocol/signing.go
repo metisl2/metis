@@ -73,7 +73,7 @@ func SigningDigest[T any](p SigningPurpose, value *T) (SignDigest, error) {
 	if err != nil {
 		return SignDigest{}, err
 	}
-	return DeriveSignDigest(HeaderRoot(r), BlockSigningDomain(objectDomain(p.String()))), nil
+	return signingDigest(HeaderRoot(r), p), nil
 }
 
 func VerifySignature[T any](policy SignaturePolicy, p SigningPurpose, value *T, sig NativeSignature, key SigningKey) error {

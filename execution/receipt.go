@@ -43,11 +43,11 @@ func (c Chain) TransactionReceipt(hash common.Hash) (*TransactionReceipt, error)
 		BlockHash: h.Hash(), BlockNumber: h.Number.Uint64(), BlockTime: h.Time, BaseFee: h.BaseFee,
 		Tx: tx, TxIndex: uint(record.TxIndex), GasUsed: record.GasUsed, LogIndex: record.FirstLogIndex,
 	})
-	return pricedReceipt(signer, tx, receipt, price)
+	return pricedReceipt(signer, tx, receipt, price, c.schedule.RulesAt(h.Time).DAEnvelopeUnits)
 }
 
-func pricedReceipt(signer types.Signer, tx *types.Transaction, receipt *types.Receipt, price uint64) (*TransactionReceipt, error) {
-	units, err := MeterDA(tx)
+func pricedReceipt(signer types.Signer, tx *types.Transaction, receipt *types.Receipt, price uint64, envelopeUnits uint32) (*TransactionReceipt, error) {
+	units, err := MeterDA(tx, envelopeUnits)
 	if err != nil {
 		return nil, err
 	}
@@ -105,8 +105,9 @@ func (c Chain) BlockFeeReceipts(h *types.Header) ([]*TransactionReceipt, error) 
 		return nil, err
 	}
 	signer := types.MakeSigner(c.Config(), h.Number, h.Time)
+	units := c.schedule.RulesAt(h.Time).DAEnvelopeUnits
 	for i, receipt := range receipts {
-		output[i], err = pricedReceipt(signer, txs[i], receipt, price)
+		output[i], err = pricedReceipt(signer, txs[i], receipt, price, units)
 		if err != nil {
 			return nil, err
 		}

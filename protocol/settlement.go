@@ -12,11 +12,12 @@ type SettlementView struct {
 }
 
 type FinalizedRange struct {
-	ID           common.Hash
-	BatchID      common.Hash `json:",omitzero"`
-	RegisteredID common.Hash `json:",omitzero"`
-	Head         Head
-	Outbox       *OutboxCheckpoint `json:",omitempty"`
+	ID              common.Hash
+	BatchCommitment common.Hash    `json:",omitzero"`
+	RegisteredID    common.Hash    `json:",omitzero"`
+	HistoryVersion  HistoryVersion `json:",omitzero"` // Authenticated checkpointVersions[RegisteredID].
+	Head            Head
+	Outbox          *OutboxCheckpoint `json:",omitempty"`
 }
 
 // ExecutionAnchor selects a locally installed ancestor from the verified view.

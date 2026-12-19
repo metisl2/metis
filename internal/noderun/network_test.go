@@ -307,8 +307,8 @@ func TestOperatorRouteRenewal(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = s.signer.Close() })
-	instance := s.image.ConsensusProfile().Instance
-	auth := consensus.RouteAuthority{Instance: instance, SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Profile),
+	instance := s.image.NetworkInstanceID()
+	auth := consensus.RouteAuthority{Instance: instance, SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Version),
 		Validator: s.signer.Key().Record(protocol.NetworkInstanceID(instance))}
 	s.role = ValidatorRole
 	const issued = 100

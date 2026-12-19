@@ -195,7 +195,7 @@ func (i *Image) openFresh(path string) (*freshState, error) {
 	if _, err = r.Result(); err != nil {
 		return nil, err
 	}
-	if hashes[systemAddresses.L2RequestHub] != development.HubCodeHash {
+	if hashes[systemAddresses.L2RequestHub] != v1.HubCodeHash {
 		return nil, errors.New("unapproved Hub runtime")
 	}
 	for addr, h := range hashes {

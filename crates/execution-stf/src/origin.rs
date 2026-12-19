@@ -1,5 +1,5 @@
-//! Parent L1Origin system call under the development execution profile.
-use super::{BlockEnv, Profile, State};
+//! Parent L1Origin system call for an authenticated execution interval.
+use super::{BlockEnv, ProtocolVersion, State, spec_id};
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use anyhow::{Context as _, Result, ensure};
 use eth_trie::Trie;
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 pub struct OriginContext {
-    pub profile: B256,
+    pub protocol_version: ProtocolVersion,
     pub pre_root: B256,
     pub origin_storage_root: B256,
     #[serde(rename = "ChainID")]
@@ -44,14 +44,33 @@ pub struct OriginInterval {
     #[serde(flatten)]
     pub witness: OriginWitness,
 }
-pub fn execute(context: OriginContext, witness: OriginWitness) -> Result<OriginStatement> {
-    let profile: Profile = serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
-    let spec_id = profile.spec_id()?;
+/// The caller authenticates the network, execution timestamp, pre-root and
+/// parent projection against the NORMAL Open and historical execution header.
+pub fn execute(
+    network_instance_id: B256,
+    context: OriginContext,
+    witness: OriginWitness,
+) -> Result<OriginStatement> {
+    execute_with_schedule(
+        metis_protocol::ReplaySchedule::client(network_instance_id),
+        context,
+        witness,
+    )
+}
+
+/// The State task supplies the same verified network and prefix used by NORMAL.
+pub fn execute_with_schedule(
+    schedule: metis_protocol::ReplaySchedule<'_>,
+    context: OriginContext,
+    witness: OriginWitness,
+) -> Result<OriginStatement> {
+    let rules = schedule.open_rules(context.timestamp)?;
     ensure!(
-        context.profile == profile.id,
-        "unsupported execution profile"
+        context.protocol_version == rules.protocol_version,
+        "unexpected Origin protocol version"
     );
-    let origin = profile.addresses["L1Origin"];
+    let spec_id = spec_id(rules)?;
+    let origin = metis_protocol::addresses::L1_ORIGIN;
     let mut db = State::open(context.pre_root, witness.nodes, witness.codes)?;
     let acc = db.account(origin)?.context("missing L1Origin")?;
     ensure!(
@@ -119,6 +138,13 @@ pub(super) fn system_call(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn network() -> B256 {
+        serde_json::from_str::<crate::replay::GenesisIdentity>(include_str!(
+            "../../../spec/genesis/manifest.json"
+        ))
+        .unwrap()
+        .instance
+    }
     #[test]
     fn eviction_with_max_requests_and_minbond() -> Result<()> {
         for raw in [
@@ -128,7 +154,7 @@ mod tests {
             let sample: OriginInterval = serde_json::from_str(raw)?;
             let p = sample.public;
             assert_eq!((p.execution_gas, p.state_gas), (92_749, 97_920));
-            assert_eq!(execute(p.context.clone(), sample.witness)?, p);
+            assert_eq!(execute(network(), p.context.clone(), sample.witness)?, p);
         }
         Ok(())
     }
@@ -154,14 +180,20 @@ mod tests {
             let expected = sample.public;
             let ctx = expected.context.clone();
             assert_eq!(ctx.pre_root != expected.post_root, updated);
-            assert_eq!(execute(ctx.clone(), sample.witness.clone())?, expected);
+            assert_eq!(
+                execute(network(), ctx.clone(), sample.witness.clone())?,
+                expected
+            );
+            let mut wrong = ctx.clone();
+            wrong.protocol_version = ProtocolVersion(2);
+            assert!(execute(network(), wrong, sample.witness.clone()).is_err());
             let mut wrong = ctx.clone();
             wrong.origin_storage_root = B256::ZERO;
-            assert!(execute(wrong, sample.witness.clone()).is_err());
+            assert!(execute(network(), wrong, sample.witness.clone()).is_err());
             if updated {
                 let mut missing = sample.witness;
                 missing.codes.clear();
-                assert!(execute(ctx, missing).is_err());
+                assert!(execute(network(), ctx, missing).is_err());
             }
         }
         Ok(())

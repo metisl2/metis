@@ -2,9 +2,11 @@
 mod archive;
 use alloy_primitives::{B256, Bytes};
 use alloy_rlp::{Header, PayloadView, decode_exact, encode};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use archive::Fixture;
+use metis_da_blob::settlement::SettlementRoute;
 use metis_execution_stf::{Public, normal, replay};
+use metis_protocol::l1::history::{HistoryFact, HistoryFacts};
 use metis_protocol::normal::{
     INVALID_EXECUTION_BLOCK_SIZE, INVALID_EXECUTION_HASH, Input, ReplayRecord,
 };
@@ -75,7 +77,7 @@ fn check_execution_penalty(name: &str, predicate: u8, hash_matches: bool) -> Res
         hash_matches
     );
     let ctx = || replay::ReplayContext {
-        instance: r.header.network_id.into(),
+        schedule: metis_protocol::ReplaySchedule::client(r.header.network_instance_id.into()),
         chain_id: 761001,
         execution_genesis: 0,
         outbox_domain: Some(serde_json::from_value(v["Domain"].clone()).unwrap()),
@@ -155,7 +157,7 @@ fn signed_open_parent_budget() -> Result<()> {
             (Bytes::new(), Vec::new())
         };
         let ctx = || replay::ReplayContext {
-            instance: r.header.network_id.into(),
+            schedule: metis_protocol::ReplaySchedule::client(r.header.network_instance_id.into()),
             chain_id: 761001,
             execution_genesis: 0,
             outbox_domain: None,
@@ -189,7 +191,7 @@ fn signed_open_parent_budget() -> Result<()> {
 #[test]
 fn signed_normals() -> Result<()> {
     for (sample, height, public) in [
-        ("wallet-interval", 9, "normal-public.json"),
+        ("wallet-interval", 8, "normal-public.json"),
         ("full-block-interval", 6, "public.json"),
         ("state-block-interval", 6, "public.json"),
     ] {
@@ -230,7 +232,7 @@ fn check(sample: &str, height: u64, public: &str) -> Result<()> {
     };
     let witness = read(&format!("{height}.witness.rlp"))?;
     let native = metis_protocol::native::NativeParent::open(
-        metis_protocol::NetworkInstanceID(metis_protocol::Hash(r.header.network_id)),
+        metis_protocol::NetworkInstanceID(metis_protocol::Hash(r.header.network_instance_id)),
         metis_protocol::Hash(parent.header.consensus_root),
         &witness,
     )?;
@@ -243,10 +245,7 @@ fn check(sample: &str, height: u64, public: &str) -> Result<()> {
     }
     let price = native.price(&anchor);
     let penalty = native.penalty_gwei();
-    let profile: serde_json::Value =
-        serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
-    let hub: alloy_primitives::Address =
-        serde_json::from_value(profile["SystemAddresses"]["L2RequestHub"].clone())?;
+    let hub = metis_protocol::addresses::L2_REQUEST_HUB;
     let mut items = Vec::new();
     let reveal_bytes = input.key_reveal_request_bytes();
     for prefix in &requests {
@@ -274,6 +273,7 @@ fn check(sample: &str, height: u64, public: &str) -> Result<()> {
     assert_eq!(effects.root.0, r.header.consensus_root);
     assert_eq!(effects.withdrawals, withdrawals);
     let context = || normal::Context {
+        schedule: metis_protocol::ReplaySchedule::client(r.header.network_instance_id.into()),
         outbox_domain: None,
         parent_hash: parent.header.execution_hash.into(),
         execution_hash: r.header.execution_hash.into(),
@@ -293,7 +293,7 @@ fn check(sample: &str, height: u64, public: &str) -> Result<()> {
     };
     let joint = || replay::ReplayContext {
         outbox_domain: None,
-        instance: r.header.network_id.into(),
+        schedule: metis_protocol::ReplaySchedule::client(r.header.network_instance_id.into()),
         chain_id: 761001,
         execution_genesis: 0,
         publication_plan: r.open.publication_plan.into(),
@@ -388,6 +388,9 @@ fn check(sample: &str, height: u64, public: &str) -> Result<()> {
         );
         let mut wrong = ReplayRecord::from_ssz_bytes(&record).unwrap();
         wrong.open.open_time = u64::MAX - 7;
+        wrong.open.execution_time = wrong.open.open_time;
+        wrong.header.execution_time = wrong.open.execution_time;
+        wrong.header.time = u64::MAX;
         wrong.open.bid_deadline = wrong.open.open_time + 2;
         wrong.open.selection_deadline = wrong.open.bid_deadline + 1;
         assert_eq!(
@@ -539,7 +542,7 @@ fn check_key_reveal_evidence(
     check_key_reveal_openings(
         range,
         record,
-        r.header.network_id,
+        r.header.network_instance_id,
         last.sequence,
         witness,
         true,
@@ -575,13 +578,10 @@ fn check_key_reveal_classifier(r: &ReplayRecord, input: Input, witness: &[u8]) -
         normal::DecisionEvidence,
     };
     use ssz::Encode;
-    let profile: serde_json::Value =
-        serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
-    let hub: alloy_primitives::Address =
-        serde_json::from_value(profile["SystemAddresses"]["L2RequestHub"].clone())?;
+    let hub = metis_protocol::addresses::L2_REQUEST_HUB;
     let apply = |record: &ReplayRecord| {
         NativeParent::open(
-            NetworkInstanceID(Hash(r.header.network_id)),
+            NetworkInstanceID(Hash(r.header.network_instance_id)),
             Hash(r.open.parent.consensus_root),
             witness,
         )?
@@ -756,6 +756,16 @@ fn request_histories() -> Result<()> {
             || expiry
             || maximum_expiry
             || seeded;
+        let plan = metis_protocol::Schedule::new(identity.protocol_version, head.time, vec![])?;
+        let config: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../spec/testvectors/da/settlement-config.json"
+        ))?;
+        let schedule = metis_protocol::ReplaySchedule::from_witness(
+            identity.instance,
+            identity.protocol_version,
+            serde_json::from_value(config["prefixes"][0]["scheduleCommitment"].clone())?,
+            &plan,
+        )?;
         let mut unsigned = replay::RangeReplay::from_genesis(
             head.clone(),
             identity,
@@ -837,7 +847,7 @@ fn request_histories() -> Result<()> {
                 check_key_reveal_openings(
                     &mut range,
                     &record,
-                    r.header.network_id,
+                    r.header.network_instance_id,
                     input.key_reveals[0].sequence,
                     &witness,
                     false,
@@ -936,7 +946,9 @@ fn request_histories() -> Result<()> {
                     pre_root: interval.public.environment.pre_root,
                     genesis_number: execution_genesis,
                     parent_hash: r.open.parent.execution_hash.into(),
-                    execution_profile: r.open.execution_profile.into(),
+                    protocol_version: r.open.protocol_version,
+                    network_instance_id: r.open.network_instance_id.into(),
+                    execution_time: r.open.execution_time,
                 };
                 let environment = &interval.public.environment;
                 assert_eq!(
@@ -952,6 +964,12 @@ fn request_histories() -> Result<()> {
                         "expected missing ancestor: {error:#}"
                     );
                 }
+                let mut early = anchor();
+                early.execution_time -= 1;
+                assert!(execute(early, environment.clone(), interval.witness.clone()).is_err());
+                let mut version = anchor();
+                version.protocol_version = metis_protocol::ProtocolVersion(2);
+                assert!(execute(version, environment.clone(), interval.witness.clone()).is_err());
                 let mut wrong = anchor();
                 wrong.parent_hash = B256::ZERO;
                 assert_eq!(
@@ -964,17 +982,20 @@ fn request_histories() -> Result<()> {
             if fee_lifecycle && r.header.height == 1 {
                 use metis_protocol::{Hash, NetworkInstanceID, hub, native::NativeParent};
                 let parent = NativeParent::open(
-                    NetworkInstanceID(Hash(r.open.instance)),
+                    NetworkInstanceID(Hash(r.open.network_instance_id)),
                     Hash(r.open.parent.consensus_root),
                     &witness,
                 )?;
-                let prefix = hub::decode_prefix(&requests[0][1..])?;
+                let mut prefix = hub::decode_prefix(&requests[0][1..])?;
                 let mut overflow = r.replay_inputs();
                 overflow.header.height = u64::MAX;
-                let profile: serde_json::Value =
-                    serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
-                let hub_address: alloy_primitives::Address =
-                    serde_json::from_value(profile["SystemAddresses"]["L2RequestHub"].clone())?;
+                // Preserve the same-block enqueue relation when moving this
+                // admission to the height where its expiry would overflow.
+                for request in &mut prefix {
+                    assert_eq!(request.enqueuedHeight, r.header.height);
+                    request.enqueuedHeight = overflow.header.height;
+                }
+                let hub_address = metis_protocol::addresses::L2_REQUEST_HUB;
                 let effects = parent.apply(
                     &overflow,
                     None,
@@ -1016,7 +1037,7 @@ fn request_histories() -> Result<()> {
                 check_key_reveal_openings(
                     &mut range,
                     &record,
-                    r.header.network_id,
+                    r.header.network_instance_id,
                     4,
                     &witness,
                     true,
@@ -1076,8 +1097,9 @@ fn request_histories() -> Result<()> {
                     ),
                     (31, key.as_slice(), "native preimage commitment mismatch"),
                 ] {
-                    let bad = changed_opening(&witness, r.header.network_id, ns, key, false)?
-                        .context("missing historical preimage")?;
+                    let bad =
+                        changed_opening(&witness, r.header.network_instance_id, ns, key, false)?
+                            .context("missing historical preimage")?;
                     let err = range
                         .advance(&record, &bad, &header, &requests, None)
                         .unwrap_err();
@@ -1198,6 +1220,7 @@ fn request_histories() -> Result<()> {
                 let check = |rewards| {
                     normal::execute(
                         normal::Context {
+                            schedule,
                             outbox_domain: None,
                             parent_hash: r.open.parent.execution_hash.into(),
                             execution_hash: r.header.execution_hash.into(),
@@ -1241,8 +1264,14 @@ fn request_histories() -> Result<()> {
                 assert_eq!(head.execution_hash, parent.execution_hash);
                 assert_eq!(head.execution_root, parent.execution_root);
             }
-            let (result, roots) =
-                unsigned.advance_unsigned(r.replay_inputs(), &witness, &header, &requests, None)?;
+            let (result, roots) = unsigned.advance_unsigned(
+                schedule,
+                r.replay_inputs(),
+                &witness,
+                &header,
+                &requests,
+                None,
+            )?;
             assert_eq!(result, signed);
             assert_eq!(unsigned.head(), range.head());
             if check_go_auth_roots {
@@ -1332,12 +1361,9 @@ fn native_effects(
     requests: &[Bytes],
 ) -> Result<metis_protocol::native::Effects> {
     use metis_protocol::{Hash, NetworkInstanceID, hub, native::NativeParent};
-    let profile: serde_json::Value =
-        serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
-    let hub: alloy_primitives::Address =
-        serde_json::from_value(profile["SystemAddresses"]["L2RequestHub"].clone())?;
+    let hub = metis_protocol::addresses::L2_REQUEST_HUB;
     let parent = NativeParent::open(
-        NetworkInstanceID(Hash(r.open.instance)),
+        NetworkInstanceID(Hash(r.open.network_instance_id)),
         Hash(r.open.parent.consensus_root),
         witness,
     )?;
@@ -1409,7 +1435,7 @@ fn check_pending_index_and_count_openings(
         let path = alloy_primitives::keccak256(
             [
                 domain.as_slice(),
-                &r.header.network_id,
+                &r.header.network_instance_id,
                 &namespace.to_le_bytes(),
                 key,
             ]
@@ -1481,16 +1507,34 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
     let initial = metis_protocol::l1::authenticate(&authority, &evidence)?;
     let identity: replay::GenesisIdentity =
         serde_json::from_str(include_str!("../../../spec/genesis/manifest.json"))?;
-    let mut range = replay::RangeReplay::from_genesis(
-        genesis_head(&history["Genesis"], initial.time)?,
-        identity,
-        None,
-        authority,
-        &evidence,
+    let state: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/da/state-shards.json"
+    ))?;
+    let plan = metis_protocol::Schedule::new(identity.protocol_version, initial.time, vec![])?;
+    let schedule = metis_protocol::ReplaySchedule::from_witness(
+        journal.network_instance_id,
+        journal.protocol_version,
+        serde_json::from_value(state["schedule"].clone())?,
+        &plan,
     )?;
+    let start = |expected| {
+        replay::RangeReplay::from_witness_genesis(
+            schedule,
+            expected,
+            genesis_head(&history["Genesis"], initial.time)?,
+            identity,
+            None,
+            authority.clone(),
+            &evidence,
+        )
+    };
+    let mut wrong_parent = journal.parent_block_id;
+    wrong_parent[0] ^= 1;
+    assert!(start(wrong_parent).is_err());
+    let mut range = start(journal.parent_block_id)?;
     let mut auth = initial_auth_list_commitment(
         journal.network_instance_id,
-        journal.source_profile_id,
+        journal.protocol_version,
         journal.start_height,
         journal.end_height,
         journal.parent_block_id,
@@ -1514,7 +1558,7 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
             let parent = range.head().clone();
             assert_eq!(
                 range
-                    .advance_unsigned(wrong, &witness, &header, &requests, None)
+                    .advance_unsigned(schedule, wrong, &witness, &header, &requests, None)
                     .unwrap_err()
                     .to_string(),
                 "bid KeyID differs from parent binding"
@@ -1527,7 +1571,7 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
             too_early.header.time = r.body.decision_window_start + r.open.reveal_window - 1;
             assert_eq!(
                 range
-                    .advance_unsigned(too_early, &witness, &header, &requests, None)
+                    .advance_unsigned(schedule, too_early, &witness, &header, &requests, None)
                     .unwrap_err()
                     .to_string(),
                 "result before authorized window"
@@ -1537,7 +1581,7 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
             illegal_window.header.body_root = illegal_window.body.root();
             assert_eq!(
                 range
-                    .advance_unsigned(illegal_window, &witness, &header, &requests, None)
+                    .advance_unsigned(schedule, illegal_window, &witness, &header, &requests, None)
                     .unwrap_err()
                     .to_string(),
                 "invalid recovery window"
@@ -1545,7 +1589,8 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
             assert_eq!(range.head(), &parent);
         }
         let input = ReplayInputs::from_ssz_bytes(&r.replay_inputs().as_ssz_bytes()).unwrap();
-        let (_, roots) = range.advance_unsigned(input, &witness, &header, &requests, None)?;
+        let (_, roots) =
+            range.advance_unsigned(schedule, input, &witness, &header, &requests, None)?;
         let expected: Vec<B256> = serde_json::from_value(step["AuthStatementRoots"].clone())?;
         assert!(roots.iter().copied().map(B256::from).eq(expected));
         if let Some(next) = steps.get(i + 1) {
@@ -1563,26 +1608,263 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
     Ok(())
 }
 
-fn check_acceptance_receipt(
+struct PublishedRange {
+    public: metis_da_blob::settlement::SettlementPublicValues,
+    manifests: Vec<metis_da_blob::manifest::BatchManifest>,
+    hashes: Vec<Vec<B256>>,
+}
+
+/// Each registration wraps one canonical 256-byte Manifest in ABI bytes.
+/// publishDA inlines its eight words. acceptRange only sends the ordered
+/// IDs, packed range, replay, checkpoint and post anchor alongside P and proof.
+fn check_settlement_calldata(
     fixture: &Fixture,
     name: &str,
     accepted: &serde_json::Value,
+    public: metis_da_blob::settlement::SettlementPublicValues,
+    data: &serde_json::Value,
+) -> Result<PublishedRange> {
+    use alloy_eips::eip4844::DATA_GAS_PER_BLOB;
+    use alloy_sol_types::{SolCall, SolValue};
+    use metis_da_blob::{manifest::BatchManifest, settlement::acceptRangeCall};
+    let json = |suffix: &str| -> Result<serde_json::Value> {
+        Ok(serde_json::from_slice(
+            &fixture.read(&format!("{name}.{suffix}.json"))?,
+        )?)
+    };
+    let calls = json("calldata")?;
+    let cost = json("cost")?;
+    let bytes = |v: &serde_json::Value| serde_json::from_value::<Bytes>(v.clone());
+    let hash = |v: &serde_json::Value| serde_json::from_value::<B256>(v.clone());
+    let prepared = data["Prepared"].as_array().unwrap();
+    let registrations = calls["registrations"].as_array().unwrap();
+    assert_eq!(registrations.len(), prepared.len());
+    let mut manifests = Vec::new();
+    let mut hashes = Vec::new();
+    let mut words = Vec::new();
+    for (item, raw) in prepared.iter().zip(registrations) {
+        let registration = bytes(raw)?;
+        assert_eq!(registration.len(), 320);
+        let encoded = Bytes::abi_decode_validate(&registration)?;
+        assert_eq!(encoded.len(), 256);
+        assert_eq!(registration.as_ref(), encoded.abi_encode());
+        let m = BatchManifest::decode(&encoded)?;
+        assert_eq!(m, serde_json::from_value(item["Manifest"].clone())?);
+        assert_eq!(m.id(), hash(&item["ID"])?);
+        let ordered: Vec<B256> = serde_json::from_value(item["BlobVersionedHashes"].clone())?;
+        m.verify_blob_hashes(&ordered)?;
+        words.push(<[B256; 8]>::abi_decode_validate(&encoded)?);
+        hashes.push(ordered);
+        manifests.push(m);
+    }
+    let claim = public.claim(&manifests)?;
+    assert_eq!(public.batchCommitment, hash(&data["BatchCommitment"])?);
+    assert_eq!(public.replayCommitment, hash(&data["ReplayCommitment"])?);
+    assert_eq!(
+        public.rangePublicationCommitment,
+        hash(&data["RangePublicationCommitment"])?
+    );
+    assert_eq!(claim.range, hash(&data["Range"])?);
+    assert_eq!(claim.range, hash(&accepted["range"])?);
+    assert_eq!(
+        claim.batches,
+        serde_json::from_value::<Vec<B256>>(accepted["batches"].clone())?
+    );
+    assert_eq!(public.batchCommitment, hash(&accepted["batchCommitment"])?);
+    assert_eq!(
+        public.replayCommitment,
+        hash(&accepted["replayCommitment"])?
+    );
+    assert_eq!(
+        public.rangePublicationCommitment,
+        hash(&accepted["rangePublicationCommitment"])?
+    );
+    assert_eq!(cost["acceptedID"], accepted["acceptedID"]);
+    assert_eq!(cost["acceptanceGas"], accepted["gasUsed"]);
+    assert_eq!(
+        accepted["blobCount"],
+        hashes.iter().map(Vec::len).sum::<usize>()
+    );
+    let publications = calls["publications"].as_array().unwrap();
+    let prices = cost["publications"].as_array().unwrap();
+    assert_eq!(publications.len(), prices.len());
+    let mut published_bytes = 0;
+    // The archive records actual Blob gas for each publication. Cross-check
+    // the offsets and spans independently of the masks derived by the Guest.
+    let mut coverage: Vec<_> = hashes.iter().map(|h| vec![false; h.len()]).collect();
+    let mut total_blob_gas = 0;
+    for (call, price) in publications.iter().zip(prices) {
+        assert_eq!(call["hash"], price["hash"]);
+        let input = bytes(&call["input"])?;
+        let (selector, args) = input.split_at(4);
+        assert_eq!(selector, [0xd1, 0x95, 0x1e, 0xe2]); // publishDA
+        let (published, offset, proof) =
+            <([B256; 8], u32, Vec<B256>)>::abi_decode_params_validate(args)?;
+        let index = words
+            .iter()
+            .position(|expected| *expected == published)
+            .context("publication outside accepted list")?;
+        let gas = price["blobGas"]
+            .as_u64()
+            .context("missing publication Blob gas")?;
+        assert!(gas > 0 && gas.is_multiple_of(DATA_GAS_PER_BLOB));
+        let start = usize::try_from(offset)?;
+        let count = usize::try_from(gas / DATA_GAS_PER_BLOB)?;
+        coverage[index][start..start + count].fill(true);
+        total_blob_gas += gas;
+        assert_eq!(input.len(), 4 + 32 * (11 + proof.len()));
+        assert_eq!(args, (published, offset, proof).abi_encode_params());
+        assert_eq!(price["calldataBytes"], input.len());
+        published_bytes += input.len();
+    }
+    assert!(coverage.iter().flatten().all(|&covered| covered));
+    assert_eq!(cost["blobGas"], total_blob_gas);
+    assert_eq!(cost["publicationCalldataBytes"], published_bytes);
+    // Both controlled chains use the development verifier's 32-byte proof.
+    let proof = bytes(&accepted["proof"])?;
+    assert_eq!(
+        proof.as_ref(),
+        alloy_primitives::keccak256(public.abi_encode()).as_slice()
+    );
+    assert_eq!(accepted["proofBytes"], proof.len());
+    let input = bytes(&calls["acceptance"])?;
+    assert_eq!(
+        input.len(),
+        4 + 32 * (19 + manifests.len() + proof.len().div_ceil(32))
+    );
+    assert_eq!(cost["acceptanceCalldataBytes"], input.len());
+    assert_eq!(accepted["calldataBytes"], input.len());
+    let expected = acceptRangeCall {
+        proofConfigHash: public.proofConfigHash,
+        claim,
+        proof,
+    };
+    assert_eq!(input.as_ref(), expected.abi_encode());
+    Ok(PublishedRange {
+        public,
+        manifests,
+        hashes,
+    })
+}
+
+fn check_replayed_facts(range: &mut replay::RangeReplay, data: &serde_json::Value) -> Result<()> {
+    let facts: Vec<HistoryFact> = serde_json::from_value(data["Facts"].clone())?;
+    assert!(range.take_history_facts().iter().eq(facts));
+    Ok(())
+}
+
+fn archived_route(
+    packed: serde_json::Value,
+    authority: &serde_json::Value,
+    network: B256,
+) -> Result<(SettlementRoute, u64)> {
+    let route: SettlementRoute = serde_json::from_value(packed)?;
+    assert_eq!(route.network, network);
+    assert_eq!(
+        route.history.genesis_hash,
+        serde_json::from_value::<B256>(authority["genesis"].clone())?
+    );
+    Ok((
+        route,
+        authority["chain"]["chainId"]
+            .as_u64()
+            .context("missing Ethereum chain ID")?,
+    ))
+}
+
+/// Check the archived preimage against both the deployment and the exact ID
+/// in the accepted journal. Registration on L1 is checked by the live run.
+fn check_registered_checkpoint(
+    route: &SettlementRoute,
+    chain_id: u64,
     public: &metis_da_blob::settlement::SettlementPublicValues,
+    accepted: &serde_json::Value,
+    data: &serde_json::Value,
 ) -> Result<()> {
+    let hash = |v: &serde_json::Value| serde_json::from_value::<B256>(v.clone());
+    let target = &data["Target"];
+    assert_eq!(target["ChainID"], chain_id.to_string());
+    assert_eq!(hash(&target["GenesisHash"])?, route.history.genesis_hash);
+    assert_eq!(hash(&target["Instance"])?, route.instance);
+    assert_eq!(
+        serde_json::from_value::<alloy_primitives::Address>(target["Address"].clone())?,
+        route.address
+    );
+    assert_eq!(hash(&accepted["proofConfigHash"])?, public.proofConfigHash);
+    assert_eq!(hash(&accepted["checkpoint"])?, public.historyCheckpointID);
+    assert_ne!(public.historyCheckpointID, B256::ZERO);
+    let checkpoint = serde_json::from_value(accepted["historyCheckpoint"].clone())?;
+    let registered_version = serde_json::from_value(accepted["registeredHistoryVersion"].clone())?;
+    route.verify_checkpoint(public, &checkpoint, registered_version)?;
+    let mut facts = HistoryFacts::default();
+    facts.extend(serde_json::from_value::<Vec<HistoryFact>>(
+        data["Facts"].clone(),
+    )?)?;
+    checkpoint.check_coverage(&facts)
+}
+
+fn check_accepted_range(
+    fixture: &Fixture,
+    name: &str,
+    data: &serde_json::Value,
+    initial: &metis_protocol::l1::Anchor,
+    route: &SettlementRoute,
+    chain_id: u64,
+    plan: &metis_protocol::Schedule,
+) -> Result<PublishedRange> {
     use alloy_sol_types::{SolEvent, SolValue};
-    use metis_da_blob::settlement::RangeAccepted;
+    use metis_da_blob::settlement::{RangeAccepted, SettlementPublicValues};
+    let accepted: serde_json::Value =
+        serde_json::from_slice(&fixture.read(&format!("{name}.accepted.json"))?)?;
+    let bytes: Bytes = serde_json::from_value(accepted["publicValues"].clone())?;
+    let public = SettlementPublicValues::decode(&bytes)?;
+    let hash = |v: &serde_json::Value| serde_json::from_value::<B256>(v.clone());
+    // Both chains ran with the Genesis version and no activations. Check
+    // the exact fourth ABI word independently of the Solidity encoder,
+    // the Rust decoder and the proof bytes retained in the archive.
+    let config: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/da/settlement-config.json"
+    ))?;
+    let v1 = &config["prefixes"][0];
+    assert_eq!(v1["protocolVersion"], plan.initial_version().0);
+    let expected = hash(&v1["scheduleCommitment"])?;
+    assert_eq!(&bytes[96..128], expected.as_slice());
+    assert_eq!(public.scheduleCommitment, expected);
+    // Both capacity fixtures exclusively inherit the independently
+    // authenticated Ethereum Genesis anchor. No UPDATE contributes a fact.
+    let facts: Vec<HistoryFact> = serde_json::from_value(data["Facts"].clone())?;
+    assert_eq!(facts, [HistoryFact::from(initial)]);
+    assert_eq!(public.accepted_id(), hash(&accepted["acceptedID"])?);
+    check_registered_checkpoint(route, chain_id, &public, &accepted, data)?;
     let receipt: serde_json::Value =
         serde_json::from_slice(&fixture.read(&format!("{name}.receipt.json"))?)?;
     assert_eq!(receipt["status"], "0x1");
+    let gas = receipt["gasUsed"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("0x")
+        .unwrap();
+    assert_eq!(u64::from_str_radix(gas, 16)?, accepted["gasUsed"]);
     for field in ["transactionHash", "blockHash"] {
         assert_eq!(receipt[field], accepted[field]);
     }
+    let published = check_settlement_calldata(fixture, name, &accepted, public, data)?;
+    let public = &published.public;
+    public.statement(
+        hash(&accepted["proofConfigHash"])?,
+        plan,
+        &published.manifests,
+    )?;
     let mut matches = 0;
     for log in receipt["logs"].as_array().unwrap() {
         let topics: Vec<B256> = serde_json::from_value(log["topics"].clone())?;
         if topics.first() != Some(&RangeAccepted::SIGNATURE_HASH) {
             continue;
         }
+        assert_eq!(
+            serde_json::from_value::<alloy_primitives::Address>(log["address"].clone())?,
+            route.address
+        );
         let data: Bytes = serde_json::from_value(log["data"].clone())?;
         let event = RangeAccepted::decode_raw_log_validate(topics, &data)?;
         assert_eq!(
@@ -1593,26 +1875,29 @@ fn check_acceptance_receipt(
             )
         );
         assert_eq!(
-            (event.batch, event.accepted),
-            (public.batch, public.accepted_id())
+            (event.batchCommitment, event.acceptedID),
+            (public.batchCommitment, public.accepted_id())
         );
+        assert!(
+            event
+                .batches
+                .into_iter()
+                .eq(published.manifests.iter().map(|m| m.id()))
+        );
+        assert_eq!(event.proofConfigHash, public.proofConfigHash);
         assert_eq!(event.parent.abi_encode(), public.parent.abi_encode());
         assert_eq!(event.post.abi_encode(), public.post.abi_encode());
         matches += 1;
     }
     assert_eq!(matches, 1);
-    Ok(())
+    Ok(published)
 }
 
 /// Recover unsigned carriers and compare them to the exact signed records from each accepted L1 range.
 #[test]
 fn maximum_recovery_settlement() -> Result<()> {
     use alloy_sol_types::SolValue;
-    use metis_da_blob::{
-        manifest::{BatchManifest, MAX_BATCH_BYTES},
-        settlement::{OpeningPosition, SettlementPublicValues, opening_digest},
-    };
-    use metis_protocol::{BlockIDDomain, Hash};
+    use metis_da_blob::manifest::MAX_BATCH_BYTES;
     use ssz::Encode;
     let archive = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../spec/testvectors/settlement-capacity/maximum-recovery-history.tar.gz");
@@ -1627,13 +1912,13 @@ fn maximum_recovery_settlement() -> Result<()> {
     let authority = json("source/authority.json")?;
     let evidence = json("source/evidence.json")?;
     let initial = metis_protocol::l1::authenticate(&authority, &evidence)?;
-    let manifest = json("source/manifest.json")?;
-    let profile: serde_json::Value =
-        serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
-    let domain: B256 = serde_json::from_value(profile["BlockIDDomain"].clone())?;
+    let identity: replay::GenesisIdentity = serde_json::from_value(json("source/manifest.json")?)?;
+    let (route, chain_id) =
+        archived_route(json("history-route.json")?, &authority, identity.instance)?;
+    let plan = metis_protocol::Schedule::new(identity.protocol_version, initial.time, vec![])?;
     let mut range = replay::RangeReplay::from_genesis(
         genesis_head(&history["Genesis"], initial.time)?,
-        serde_json::from_value(manifest)?,
+        identity,
         None,
         authority,
         &evidence,
@@ -1645,22 +1930,28 @@ fn maximum_recovery_settlement() -> Result<()> {
         } else {
             format!("parent-{}", range.head().h)
         };
-        let accepted = json(&format!("{name}.accepted.json"))?;
-        let bytes: Bytes = serde_json::from_value(accepted["publicValues"].clone())?;
-        let public = SettlementPublicValues::abi_decode_validate(&bytes)?;
-        check_acceptance_receipt(&fixture, &name, &accepted, &public)?;
+        let data = json(&format!("{name}.inputs.json"))?;
+        let PublishedRange {
+            public,
+            manifests,
+            hashes,
+        } = check_accepted_range(&fixture, &name, &data, &initial, &route, chain_id, &plan)?;
+        let [batch] = manifests.as_slice() else {
+            anyhow::bail!("expected single recovery batch")
+        };
         let prepared = json(&format!("{name}.batch.json"))?;
-        let batch: BatchManifest = serde_json::from_value(prepared["Manifest"].clone())?;
-        let hashes: Vec<B256> = serde_json::from_value(prepared["BlobVersionedHashes"].clone())?;
+        assert_eq!(prepared, data["Prepared"][0]);
         assert_eq!(
             range_anchor(&range).abi_encode(),
             public.parent.abi_encode()
         );
         assert_eq!(
-            (batch.startHeight, batch.endHeight),
+            (batch.start_height, batch.end_height),
             (range.head().h + 1, public.post.consensusHeight)
         );
-        assert_eq!(batch.replayCommitment, public.replay);
+        assert_eq!(batch.replay_commitment, public.replayCommitment);
+        assert_eq!(batch.network_instance_id, public.network);
+        assert_eq!(range.head(), &common_head(&data["Parent"])?);
         ensure!(
             public.post.consensusHeight > range.head().h
                 && public.post.consensusHeight <= if final_batch { 6 } else { 5 },
@@ -1669,11 +1960,11 @@ fn maximum_recovery_settlement() -> Result<()> {
         let carriers = fixture.read(&format!("{name}.blobs"))?;
         let (blobs, tail) = carriers.as_chunks::<{ metis_da_blob::BLOB_BYTES }>();
         ensure!(tail.is_empty(), "incomplete blob");
-        let openings = batch.bind_replay(
-            public.batch,
-            public.instance,
-            BlockIDDomain(Hash(domain.0)),
-            (&hashes, blobs),
+        let schedule = public.witness_schedule(identity.protocol_version, &plan)?;
+        let statement = batch.bind_replay_with(
+            schedule,
+            batch.id(),
+            (&hashes[0], blobs),
             MAX_BATCH_BYTES,
             |inputs| {
                 use metis_protocol::normal::ReplayRecord;
@@ -1693,156 +1984,125 @@ fn maximum_recovery_settlement() -> Result<()> {
                     (Bytes::new(), vec![])
                 };
                 if final_batch {
-                    assert_eq!((h, signed.header.kind, original.len()), (6, 3, 1_060_149));
+                    assert_eq!((h, signed.header.kind, original.len()), (6, 3, 1_060_065));
                 }
                 range.advance(&original, &witness, &header, &requests, None)?;
                 Ok(())
             },
         )?;
-        let positions = hashes
-            .iter()
-            .zip(openings)
-            .enumerate()
-            .map(|(i, (hash, (z, y)))| -> Result<_> {
-                Ok(OpeningPosition {
-                    index: i.try_into()?,
-                    versionedHash: *hash,
-                    z,
-                    y,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        assert_eq!(opening_digest(&positions), public.openings);
-        assert_eq!(
-            public.accepted_id(),
-            serde_json::from_value::<B256>(accepted["acceptedID"].clone())?
-        );
+        assert_eq!(range.head(), &common_head(&data["Post"])?);
+        assert_eq!(statement, batch.statement());
+        check_replayed_facts(&mut range, &data)?;
         assert_eq!(range_anchor(&range).abi_encode(), public.post.abi_encode());
     }
     Ok(())
 }
 
-/// Exercise the same external replay interface on every opening in the live Batch.
+/// Replay the 133-Blob Batch and its successor under a single L1 acceptance.
 #[test]
 fn capacity_batch() -> Result<()> {
-    use alloy_sol_types::SolValue;
-    use metis_da_blob::{
-        manifest::{BatchManifest, ReplayAccumulator},
-        settlement::{OpeningPosition, SettlementPublicValues, opening_digest},
-    };
-    use metis_protocol::{BlockIDDomain, Hash};
     let work = std::env::var_os("METIS_CAPACITY_RUN").map(std::path::PathBuf::from);
     let archive = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../spec/testvectors/settlement-capacity/history.tar.gz");
-    let history = Fixture::open(archive, work)?;
+    check_capacity(Fixture::open(archive, work)?, &[("capacity", &[133, 1])])
+}
+
+/// Independently verify the two transactions in a separate single-Batch run.
+/// This branch cannot satisfy the mandatory two-Batch archive regression.
+#[test]
+#[ignore = "requires a live 133-Blob single-Batch run and its separately accepted successor"]
+fn capacity_single_batch() -> Result<()> {
+    let dir = std::env::var_os("METIS_CAPACITY_RUN").context("missing METIS_CAPACITY_RUN")?;
+    check_capacity(
+        Fixture::Directory(dir.into()),
+        &[("gloas", &[133]), ("tail", &[1])],
+    )
+}
+
+fn check_capacity(history: Fixture, ranges: &[(&str, &[usize])]) -> Result<()> {
+    use alloy_sol_types::SolValue;
+    use metis_da_blob::manifest::ReplayAccumulator;
     let read = |path: &str| history.read(path);
     let json =
         |path: &str| -> Result<serde_json::Value> { Ok(serde_json::from_slice(&read(path)?)?) };
-    let manifest = json("source/manifest.json")?;
-    let profile: serde_json::Value =
-        serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
-    let domain: B256 = serde_json::from_value(profile["BlockIDDomain"].clone())?;
+    let identity: replay::GenesisIdentity = serde_json::from_value(json("source/manifest.json")?)?;
+    let authority = json("source/authority.json")?;
+    let evidence = json("source/evidence.json")?;
+    let initial = metis_protocol::l1::authenticate(&authority, &evidence)?;
+    let (route, chain_id) =
+        archived_route(json("history-route.json")?, &authority, identity.instance)?;
+    let plan = metis_protocol::Schedule::new(identity.protocol_version, initial.time, vec![])?;
     let mut range = replay::RangeReplay::from_genesis(
-        common_head(&json("gloas.inputs.json")?["Parent"])?,
-        serde_json::from_value(manifest)?,
+        common_head(&json(&format!("{}.inputs.json", ranges[0].0))?["Parent"])?,
+        identity,
         None,
-        json("source/authority.json")?,
-        &json("source/evidence.json")?,
+        authority,
+        &evidence,
     )?;
-    for name in ["gloas", "tail"] {
+    for &(name, expected_counts) in ranges {
         let data = json(&format!("{name}.inputs.json"))?;
-        let m: BatchManifest = serde_json::from_value(data["Prepared"]["Manifest"].clone())?;
-        let accepted = json(&format!("{name}.accepted.json"))?;
-        let bytes: Bytes = serde_json::from_value(accepted["publicValues"].clone())?;
-        let public = SettlementPublicValues::abi_decode_validate(&bytes)?;
-        check_acceptance_receipt(&history, name, &accepted, &public)?;
-        let mut accum = ReplayAccumulator::new(&m, BlockIDDomain(Hash(domain.0)))?;
+        let PublishedRange {
+            public,
+            manifests,
+            hashes,
+        } = check_accepted_range(&history, name, &data, &initial, &route, chain_id, &plan)?;
+        assert_eq!(range.head(), &common_head(&data["Parent"])?);
         assert_eq!(
             range_anchor(&range).abi_encode(),
             public.parent.abi_encode()
         );
-        for h in m.startHeight..=m.endHeight {
-            let raw = read(&format!("history/{h}.ssz"))?;
-            accum.push(&raw)?;
-        }
-        let replay = accum.finish()?;
-        assert_eq!(
-            (public.batch, public.replay, public.network, public.profile),
-            (
-                m.id(),
-                replay,
-                m.networkInstanceId,
-                serde_json::from_value::<B256>(data["Target"]["Profile"].clone())?
-            )
+        assert!(
+            hashes
+                .iter()
+                .map(Vec::len)
+                .eq(expected_counts.iter().copied())
         );
-        let hashes: Vec<B256> =
-            serde_json::from_value(data["Prepared"]["BlobVersionedHashes"].clone())?;
-        assert_eq!(
-            hashes.len(),
-            if name == "gloas" {
-                metis_da_blob::manifest::MAX_BATCH_BYTES.div_ceil(metis_da_blob::CAPACITY)
-            } else {
-                1
-            }
-        );
-        assert_eq!(m.startHeight, range.head().h + 1);
-        let openings = data["Openings"].as_array().unwrap();
-        assert_eq!(openings.len(), hashes.len());
-        let positions = openings
-            .iter()
-            .zip(&hashes)
-            .enumerate()
-            .map(|(i, (o, hash))| -> Result<_> {
-                Ok(OpeningPosition {
-                    index: i.try_into()?,
-                    versionedHash: *hash,
-                    z: serde_json::from_value(o["Z"].clone())?,
-                    y: serde_json::from_value(o["Y"].clone())?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
         let carriers = read(&format!("{name}.blobs"))?;
-        let (blobs, tail) = carriers.as_chunks::<{ metis_da_blob::BLOB_BYTES }>();
+        let (mut blobs, tail) = carriers.as_chunks::<{ metis_da_blob::BLOB_BYTES }>();
         ensure!(tail.is_empty(), "incomplete blob");
-        let recovered = m.bind_replay(
-            public.batch,
-            public.instance,
-            BlockIDDomain(Hash(domain.0)),
-            (&hashes, blobs),
-            metis_da_blob::manifest::MAX_BATCH_BYTES,
-            |record| {
-                use metis_protocol::normal::ReplayRecord;
-                use ssz::Encode;
-                let h = record.header.height;
-                let raw = read(&format!("history/{h}.ssz"))?;
-                let signed = ReplayRecord::decode_canonical(&raw)?;
-                assert_eq!(record.as_ssz_bytes(), signed.replay_inputs().as_ssz_bytes());
-                range
-                    .advance(
-                        &raw,
-                        &read(&format!("history/{h}.witness.rlp"))?,
-                        &read(&format!("history/{h}.header.rlp"))?,
-                        &[],
-                        None,
-                    )
-                    .map(|_| ())
-            },
-        )?;
+        let schedule = public.witness_schedule(identity.protocol_version, &plan)?;
+        for (m, ordered) in manifests.iter().zip(hashes) {
+            assert_eq!(m.start_height, range.head().h + 1);
+            let mut accum = ReplayAccumulator::new(m)?;
+            for h in m.start_height..=m.end_height {
+                accum.push(&read(&format!("history/{h}.ssz"))?)?;
+            }
+            assert_eq!(accum.finish()?, m.replay_commitment);
+            let (current, rest) = blobs
+                .split_at_checked(ordered.len())
+                .context("missing batch blobs")?;
+            blobs = rest;
+            let recovered = m.bind_replay_with(
+                schedule,
+                m.id(),
+                (&ordered, current),
+                metis_da_blob::manifest::MAX_BATCH_BYTES,
+                |record| {
+                    use metis_protocol::normal::ReplayRecord;
+                    use ssz::Encode;
+                    let h = record.header.height;
+                    let raw = read(&format!("history/{h}.ssz"))?;
+                    let signed = ReplayRecord::decode_canonical(&raw)?;
+                    assert_eq!(record.as_ssz_bytes(), signed.replay_inputs().as_ssz_bytes());
+                    range
+                        .advance(
+                            &raw,
+                            &read(&format!("history/{h}.witness.rlp"))?,
+                            &read(&format!("history/{h}.header.rlp"))?,
+                            &[],
+                            None,
+                        )
+                        .map(|_| ())
+                },
+            )?;
+            assert_eq!(recovered, m.statement());
+            assert_eq!(range.head().h, m.end_height);
+            assert_eq!(range.head().block_id, m.last_block_id.0);
+        }
+        assert!(blobs.is_empty());
         assert_eq!(range.head(), &common_head(&data["Post"])?);
         assert_eq!(range_anchor(&range).abi_encode(), public.post.abi_encode());
-        assert_eq!(
-            recovered,
-            positions.iter().map(|p| (p.z, p.y)).collect::<Vec<_>>()
-        );
-        assert_eq!(opening_digest(&positions), public.openings);
-        assert_eq!(
-            public.historyCheckpointID,
-            serde_json::from_value::<B256>(accepted["checkpoint"].clone())?
-        );
-        assert_eq!(
-            public.accepted_id(),
-            serde_json::from_value::<B256>(accepted["acceptedID"].clone())?
-        );
+        check_replayed_facts(&mut range, &data)?;
     }
     Ok(())
 }
@@ -1923,14 +2183,13 @@ fn source_replay(sample: &str, fees: Option<&serde_json::Value>) -> Result<()> {
     };
     let mut range = start()?;
     let mut unsigned = start()?;
+    let mut published = initial;
+    let mut pending = None;
     let mut vault_balance = None;
     let bytes = |v: &serde_json::Value, key: &str| -> Result<Bytes> {
         Ok(serde_json::from_value(v[key].clone())?)
     };
-    let profile: serde_json::Value =
-        serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
-    let vault: alloy_primitives::Address =
-        serde_json::from_value(profile["SystemAddresses"]["L2OperationsVault"].clone())?;
+    let vault = metis_protocol::addresses::L2_OPERATIONS_VAULT;
     for h in 1..=5 {
         let successor = fees.filter(|_| h == 5);
         let raw = match successor {
@@ -1967,10 +2226,37 @@ fn source_replay(sample: &str, fees: Option<&serde_json::Value>) -> Result<()> {
             _ => r.replay_inputs(),
         };
         let public = range.advance(&raw, &witness, &header, &[], source.as_ref())?;
-        let (recovered, _) =
-            unsigned.advance_unsigned(inputs, &witness, &header, &[], source.as_ref())?;
+        let (recovered, _) = unsigned.advance_unsigned(
+            metis_protocol::ReplaySchedule::client(r.open.network_instance_id.into()),
+            inputs,
+            &witness,
+            &header,
+            &[],
+            source.as_ref(),
+        )?;
         assert_eq!(public, recovered);
         assert_eq!(unsigned.head(), range.head());
+        if let Some(source) = &source {
+            pending = Some(metis_protocol::l1::successor(
+                &authority, &published, source,
+            )?);
+        }
+        let mut expected = vec![HistoryFact::from(&published)];
+        if let Some(update) = &pending {
+            expected.push(HistoryFact::from(update));
+        }
+        let used = range.take_history_facts();
+        assert_eq!(used, unsigned.take_history_facts());
+        assert_eq!(
+            used.iter().collect::<Vec<_>>(),
+            expected,
+            "facts at {sample} H{h}"
+        );
+        if public.is_some()
+            && let Some(update) = pending.take()
+        {
+            published = update;
+        }
         assert_eq!(
             public.is_some(),
             h == 1 || h == 4 || successor.is_some(),
@@ -2009,7 +2295,13 @@ fn source_replay(sample: &str, fees: Option<&serde_json::Value>) -> Result<()> {
                 assert_eq!(output.results.len(), 1);
                 assert!(output.results[0].success);
                 let input = Input::from_ssz_bytes(&r.original_input).expect("NORMAL candidate");
-                assert_eq!(metis_da_fees::meter(&input.transactions[0])?, 174);
+                assert_eq!(
+                    metis_da_fees::meter(
+                        &input.transactions[0],
+                        r.open.protocol_version.rules()?.da_envelope_units
+                    )?,
+                    174
+                );
                 use alloy_consensus::{Transaction, TxEnvelope};
                 use alloy_eips::eip2718::Decodable2718;
                 let tx = TxEnvelope::decode_2718_exact(&input.transactions[0])?;
@@ -2119,7 +2411,7 @@ fn range_anchor(range: &replay::RangeReplay) -> metis_da_blob::settlement::State
 #[test]
 #[ignore = "requires the controlled bridge archive with finalized settlement ranges"]
 fn bridge_ranges() -> Result<()> {
-    use alloy_primitives::{U256, keccak256};
+    use alloy_primitives::U256;
     use alloy_sol_types::SolValue;
     use metis_da_blob::settlement::SettlementPublicValues;
     use metis_protocol::bridge::SourceDomain;
@@ -2134,17 +2426,31 @@ fn bridge_ranges() -> Result<()> {
     let instance = serde_json::from_value(m["Instance"].clone())?;
     let chain = m["ChainID"].as_u64().unwrap();
     let b = &m["GenericBridge"];
+    // Genesis binds proxy and Registry identity. A checkpoint's version
+    // comes from checkpointVersions[id] at registration, independently.
+    let (route, chain_id) = archived_route(json("route.json")?, &auth, instance)?;
+    let address =
+        |v: &serde_json::Value| serde_json::from_value::<alloy_primitives::Address>(v.clone());
+    let hash = |v: &serde_json::Value| serde_json::from_value::<B256>(v.clone());
+    assert_eq!(b["L1ChainID"], chain_id);
+    assert_eq!(route.history.history_instance, hash(&b["HistoryInstance"])?);
+    assert_eq!(route.instance, hash(&b["SettlementInstance"])?);
+    assert_eq!(route.address, address(&b["Settlement"]["Account"])?);
+    assert_eq!(route.registry, address(&b["HistoryRegistry"]["Account"])?);
+    assert_eq!(
+        route.registry_code_hash,
+        hash(&b["HistoryRegistry"]["CodeHash"])?
+    );
     let source = SourceDomain {
         sourceChainId: U256::from(chain),
         sourceNetworkInstanceId: instance,
         targetChainId: U256::from(b["L1ChainID"].as_u64().unwrap()),
         targetNetworkInstanceId: serde_json::from_value(auth["genesis"].clone())?,
-        outboxInstanceId: serde_json::from_value(b["L2OutboxInstance"].clone())?,
-        messageVersion: 1,
-        commitmentVersion: 1,
+        outboxInstanceId: serde_json::from_value(b["L2OutboxInstanceID"].clone())?,
+        bridgeVersion: serde_json::from_value(b["L2BridgeVersion"].clone())?,
         direction: 1,
     };
-    let domain = keccak256((keccak256(b"METIS_SOURCE_DOMAIN_V1"), source).abi_encode_params());
+    let domain = source.hash()?;
     let mut range = replay::RangeReplay::from_genesis(
         genesis_head(&json("source/commitments.json")?, initial.time)?,
         serde_json::from_value(m)?,
@@ -2177,7 +2483,16 @@ fn bridge_ranges() -> Result<()> {
     for &(name, count) in batches {
         let accepted = json(&format!("{name}.accepted.json"))?;
         let pv: Bytes = serde_json::from_value(accepted["publicValues"].clone())?;
-        let public = SettlementPublicValues::abi_decode_validate(&pv)?;
+        let public = SettlementPublicValues::decode(&pv)?;
+        let inputs = json(&format!("{name}.inputs.json"))?;
+        check_registered_checkpoint(&route, chain_id, &public, &accepted, &inputs)?;
+        let manifests: Vec<_> = inputs["Prepared"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|batch| serde_json::from_value(batch["Manifest"].clone()))
+            .collect::<Result<_, _>>()?;
+        public.claim(&manifests)?;
         assert_eq!(
             range_anchor(&range).abi_encode(),
             public.parent.abi_encode()
@@ -2205,10 +2520,8 @@ fn bridge_ranges() -> Result<()> {
                 assert_eq!(range.outbox(), parent);
             }
         }
-        assert_eq!(
-            range.head(),
-            &common_head(&json(&format!("{name}.inputs.json"))?["Post"])?
-        );
+        assert_eq!(range.head(), &common_head(&inputs["Post"])?);
+        check_replayed_facts(&mut range, &inputs)?;
         assert_eq!(range_anchor(&range).abi_encode(), public.post.abi_encode());
         assert_eq!(
             range.outbox().map(|c| (c.identity, c.count)),

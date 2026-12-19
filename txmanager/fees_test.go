@@ -57,7 +57,7 @@ func TestDAExposureAndReceiptAcrossVersions(t *testing.T) {
 	version := func(n uint64, cap int64, price uint64, margin int64) Version {
 		tx := types.NewTx(&types.DynamicFeeTx{ChainID: domain.ChainID, Nonce: n, Gas: 10, GasFeeCap: big.NewInt(cap), Value: big.NewInt(3)})
 		estimated := new(big.Int).SetUint64(price * 2)
-		q := &DAQuote{Parent: common.Hash{1}, Profile: common.Hash{2}, Units: 2, PriceWei: price, EstimateWei: estimated, EstimatedNetworkFeeWei: new(big.Int).Add(estimated, big.NewInt(10)), ReserveWei: new(big.Int).Add(estimated, big.NewInt(margin))}
+		q := &DAQuote{ExecutionTime: 1, Parent: common.Hash{1}, ProtocolVersion: 1, Units: 2, PriceWei: price, EstimateWei: estimated, EstimatedNetworkFeeWei: new(big.Int).Add(estimated, big.NewInt(10)), ReserveWei: new(big.Int).Add(estimated, big.NewInt(margin))}
 		risk, err := reservation(tx, q)
 		if err != nil {
 			t.Fatal(err)

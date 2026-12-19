@@ -7,8 +7,6 @@ import (
 	"io"
 	"os"
 
-	"github.com/ethereum/go-ethereum/common"
-
 	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
@@ -20,11 +18,11 @@ import (
 // SignatureFiles verifies the external artifact against the independently
 // selected journal. With an installed node it also binds the journal to history.
 func SignatureFiles(ctx context.Context, configPath, journalPath, artifactPath, dir, network string, retain bool) (string, error) {
-	config, err := jsonfile.Read[SignatureConfig](configPath)
+	config, err := jsonfile.Read[SignatureRoutes](configPath)
 	if err != nil {
 		return "", err
 	}
-	verifier, err := NewSignatureVerifier(config)
+	verifier, err := config.Open()
 	if err != nil {
 		return "", err
 	}
@@ -37,7 +35,7 @@ func SignatureFiles(ctx context.Context, configPath, journalPath, artifactPath, 
 	if err != nil {
 		return "", err
 	}
-	raw, err := readProofInput(artifactPath, protocol.SignatureProofArtifactOverhead+int64(config.MaxProofBytes))
+	raw, err := readProofInput(artifactPath, protocol.SignatureProofArtifactOverhead+int64(config.MaxProofBytes()))
 	if err != nil {
 		return "", err
 	}
@@ -53,7 +51,7 @@ func SignatureFiles(ctx context.Context, configPath, journalPath, artifactPath, 
 		return "", errors.New("artifact differs from requested journal")
 	}
 	if dir != "" {
-		err = checkInstalledJournal(ctx, dir, network, config.SignatureProfileID, journal, verifier, &artifact, retain)
+		err = checkInstalledJournal(ctx, dir, network, journal, verifier, &artifact, retain)
 	} else {
 		err = verifier.Verify(ctx, journal, &artifact)
 	}
@@ -64,7 +62,7 @@ func SignatureFiles(ctx context.Context, configPath, journalPath, artifactPath, 
 	return id.Hex(), err
 }
 
-func checkInstalledJournal(ctx context.Context, dir, network string, signatureProfile common.Hash, journal protocol.SignaturePublicValues, verifier protocol.SignatureProofVerifier, artifact *protocol.ProofArtifact, retain bool) error {
+func checkInstalledJournal(ctx context.Context, dir, network string, journal protocol.SignaturePublicValues, verifier protocol.SignatureProofVerifier, artifact *protocol.ProofArtifact, retain bool) error {
 	img, err := genesis.BuildApproved(network, "contracts/out")
 	if err != nil {
 		return err
@@ -75,10 +73,10 @@ func checkInstalledJournal(ctx context.Context, dir, network string, signaturePr
 			return err
 		}
 		defer func() { _ = n.Close() }()
-		return n.InstallSignatureRange(ctx, signatureProfile, verifier, artifact, nil)
+		return n.InstallSignatureRange(ctx, verifier, artifact, nil)
 	}
 	return node.WithOfflineRecords(dir, img, func(records chainview.Records) error {
-		installed, err := da.InstalledSignatureJournal(ctx, journal.StartHeight, journal.EndHeight, signatureProfile, protocol.BlockIDDomain(img.ConsensusProfile().BlockDomain), img.ProfilesAt, records)
+		installed, err := da.InstalledSignatureJournal(ctx, journal.StartHeight, journal.EndHeight, journal.SignatureProofVersion, img.Schedule, records)
 		if err != nil {
 			return err
 		}
@@ -90,7 +88,7 @@ func checkInstalledJournal(ctx context.Context, dir, network string, signaturePr
 }
 
 func readProofInput(path string, limit int64) ([]byte, error) {
-	f, err := os.Open(path) // #nosec G304 -- local audit input selected by the operator.
+	f, err := os.Open(path) // #nosec G304 G703 -- the local operator supplies the complete JOURNAL and ARTIFACT paths on the CLI.
 	if err != nil {
 		return nil, err
 	}

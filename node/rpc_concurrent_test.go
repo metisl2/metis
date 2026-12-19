@@ -536,7 +536,7 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 	wrong := first
 	wrong.ExecutionRoot[0] ^= 1
 	settlement := protocol.SettlementView{
-		Network: n.profile.Instance, Genesis: genesis.BlockID, Instance: common.Hash{1},
+		Network: n.image.NetworkInstanceID(), Genesis: genesis.BlockID, Instance: common.Hash{1},
 		CanonicalView: common.Hash{2}, SafeView: common.Hash{3}, Safe: &first, SafeID: common.Hash{5},
 		Finalized: &first, FinalizedID: common.Hash{4},
 	}

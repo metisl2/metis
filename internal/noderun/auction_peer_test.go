@@ -17,7 +17,6 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/libp2p/go-libp2p/core/peer"
-	dynssz "github.com/pk910/dynamic-ssz"
 
 	"github.com/metisl2/metis/internal/signing"
 	"github.com/metisl2/metis/internal/telemetry"
@@ -47,7 +46,7 @@ func TestAuctionPeer(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = n.Close() }()
-	s := &service{node: n, mu: n.Coordinator(), role: cfg.Role, index: *cfg.OperatorIndex}
+	s := &service{node: n, image: img, mu: n.Coordinator(), role: cfg.Role, index: *cfg.OperatorIndex}
 	s.metrics, err = telemetry.New(ctx, telemetry.Config{}, "sequencer", os.Stderr)
 	if err != nil {
 		t.Fatal(err)
@@ -100,13 +99,10 @@ func TestAuctionPeer(t *testing.T) {
 		}
 		b.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, bytes.Repeat([]byte{0xff}, int(packet.Open.MaxCandidateBytes)))
 		b.Bid.Payload = protocol.PayloadCommitment(protocol.Hash(b.Bid.AuctionID), b.Descriptor, nil)
-		root, err := dynssz.NewDynSsz(nil).HashTreeRoot(&b.Bid)
+		digest, err := protocol.SigningDigest(protocol.BidSigning, &b.Bid)
 		if err != nil {
 			return protocol.SignedBid{}, err
 		}
-		var domain protocol.BlockSigningDomain
-		copy(domain[:], "METIS_BID_SIGN")
-		digest := protocol.DeriveSignDigest(protocol.HeaderRoot(root), domain)
 		sig, err := s.roleKey.SignDigest(ctx, signing.MLDSA65, common.Hash(digest))
 		if err != nil {
 			return protocol.SignedBid{}, err

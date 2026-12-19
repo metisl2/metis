@@ -1,16 +1,21 @@
 package proofverify
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/l1sync"
 	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 )
@@ -41,14 +46,39 @@ func TestSignatureFilesVerifyAndImport(t *testing.T) {
 	if err := n.Close(); err != nil {
 		t.Fatal(err)
 	}
-	manifest, _, err := da.BuildBatch([][]byte{raw}, protocol.BlockIDDomain(image.ConsensusProfile().BlockDomain))
+	manifest, _, err := da.BuildBatch([][]byte{raw}, image.Schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
-	source, _ := image.ProfilesAt(manifest.StartHeight)
-	profile, program, key, format := common.Hash{1}, common.Hash{2}, common.Hash{3}, common.Hash{4}
+	source := image.Schedule.VersionAt(manifest.StartExecutionTime)
+	cfgPath, journalPath, artifactPath, id := pinnedSignatureFiles(t, manifest, source)
+
+	for _, install := range []bool{false, true} {
+		got, err := SignatureFiles(t.Context(), cfgPath, journalPath, artifactPath, disk, network, install)
+		if err != nil || got != id.Hex() {
+			t.Fatalf("install=%v: artifact %s, error %v", install, got, err)
+		}
+		reopened, err := node.OpenNode(disk, image)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proof, err := reopened.History().SignatureEvidence(wantHead.H)
+		if err != nil || (proof != nil) != install || reopened.Head() != wantHead {
+			t.Fatalf("install=%v: unexpected proof presence or changed head: %v", install, err)
+		}
+		if err := reopened.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// pinnedSignatureFiles creates a test verifier which accepts only the exact
+// supplied SSZ artifact. This exercises delivery and routing, not a zk proof.
+func pinnedSignatureFiles(t *testing.T, manifest da.BatchManifest, source protocol.ProtocolVersion) (string, string, string, common.Hash) {
+	t.Helper()
+	proofVersion, program, key, format := protocol.SignatureProofVersion(1), common.Hash{2}, common.Hash{3}, common.Hash{4}
 	journal := protocol.SignaturePublicValues{
-		NetworkInstanceID: manifest.NetworkInstanceID, SourceProfileID: source, SignatureProfileID: profile,
+		NetworkInstanceID: manifest.NetworkInstanceID, ProtocolVersion: source, SignatureProofVersion: proofVersion,
 		StartHeight: manifest.StartHeight, EndHeight: manifest.EndHeight, ParentBlockID: manifest.ParentBlockID,
 		LastBlockID: manifest.LastBlockID, AuthListCommitment: manifest.AuthListCommitment,
 	}
@@ -72,8 +102,10 @@ func TestSignatureFilesVerifyAndImport(t *testing.T) {
 	}
 	body := []byte("#!/bin/sh\ncd \"${0%/*}\" && /usr/bin/cmp - artifact && /bin/cat response\n")
 	cfg := SignatureConfig{Executable: write("verifier", body, 0700), ExecutableSHA256: sha256.Sum256(body), NetworkInstanceID: manifest.NetworkInstanceID,
-		SourceProfileID: source, SignatureProfileID: profile, ProgramID: program, VerifyingKeyID: key, FormatID: format, MaxProofBytes: 32, MaxConcurrent: 1, TimeoutMillis: 1000}
-	config, err := json.Marshal(cfg)
+		ProtocolVersion: source, SignatureProofVersion: proofVersion, ProgramID: program, VerifyingKeyID: key, FormatID: format, MaxProofBytes: 32, MaxConcurrent: 1, TimeoutMillis: 1000}
+	other := cfg
+	other.ProgramID[0]++
+	config, err := json.Marshal(SignatureRoutes{other, cfg})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,22 +113,61 @@ func TestSignatureFilesVerifyAndImport(t *testing.T) {
 	cfgPath := write("config", config, 0600)
 	journalPath := write("journal", journal.Bytes(), 0600)
 	artifactPath := write("artifact", artifactBytes, 0600)
+	return cfgPath, journalPath, artifactPath, id
+}
 
-	for _, install := range []bool{false, true} {
-		got, err := SignatureFiles(t.Context(), cfgPath, journalPath, artifactPath, disk, network, install)
-		if err != nil || got != id.Hex() {
-			t.Fatalf("install=%v: artifact %s, error %v", install, got, err)
+// TestFinalizedMultiBatchDelivery uses the two actual publications, their
+// finalized receipt and a replayed node from settlement-live capacity-range.
+// A pinned signature fixture checks routing against the submitted development
+// aggregate. Neither artifact is a production proof.
+func TestFinalizedMultiBatchDelivery(t *testing.T) {
+	work := os.Getenv("METIS_SETTLEMENTS_FIXTURE")
+	if work == "" {
+		t.Skip("requires a capacity-range settlement-live run")
+	}
+	t.Chdir("../..")
+	path := func(name string) string { return filepath.Join(work, name) }
+	pub, err := jsonfile.Read[l1sync.SettlementPublication](path("capacity.verified-publication.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := jsonfile.Read[struct {
+		AcceptedID, BatchCommitment, TransactionHash common.Hash
+		Proof                                        hexutil.Bytes
+	}](path("capacity.accepted.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pub.Batches) != 2 || pub.AcceptedID != receipt.AcceptedID || pub.Accepted.BatchCommitment != receipt.BatchCommitment || len(receipt.Proof) == 0 {
+		t.Fatal("expected the two-Batch acceptance and its aggregate proof")
+	}
+	aggregate := filepath.Join(t.TempDir(), "aggregate")
+	for i, b := range pub.Batches {
+		cfg, journal, artifact, id := pinnedSignatureFiles(t, b.Manifest, protocol.ProtocolV1)
+		check := func(proof []byte) ([]byte, error) {
+			t.Helper()
+			if err := os.WriteFile(aggregate, proof, 0600); err != nil {
+				t.Fatal(err)
+			}
+			return exec.CommandContext(t.Context(), "node", "tools/da/check-proof-delivery.mjs", path("metis-node"), path("metis-da"), cfg, journal, artifact, aggregate, path("source"), path("independent"), path("route.json"), path("publication-evidence-capacity"), receipt.AcceptedID.Hex()).CombinedOutput()
 		}
-		reopened, err := node.OpenNode(disk, image)
+		out, err := check(receipt.Proof)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("batch %d: %v: %s", i, err, out)
 		}
-		proof, err := reopened.History().SignatureEvidence(wantHead.H)
-		if err != nil || (proof != nil) != install || reopened.Head() != wantHead {
-			t.Fatalf("install=%v: unexpected proof presence or changed head: %v", install, err)
+		var got struct{ ArtifactID, BatchID, BatchCommitment, AcceptedID, TransactionHash common.Hash }
+		if err := json.Unmarshal(out, &got); err != nil {
+			t.Fatalf("batch %d: %v: %s", i, err, out)
 		}
-		if err := reopened.Close(); err != nil {
-			t.Fatal(err)
+		if got.ArtifactID != id || got.BatchID != b.BatchID || got.BatchCommitment != receipt.BatchCommitment || got.AcceptedID != receipt.AcceptedID || got.TransactionHash != receipt.TransactionHash {
+			t.Fatalf("batch %d: wrong delivery %+v", i, got)
+		}
+		if i == 0 {
+			wrong := bytes.Clone(receipt.Proof)
+			wrong[0] ^= 1
+			if out, err := check(wrong); err == nil || !bytes.Contains(out, []byte("delivered aggregate differs from finalized acceptRange calldata")) {
+				t.Fatalf("expected aggregate mismatch for the internal endpoint: %v: %s", err, out)
+			}
 		}
 	}
 }

@@ -1,15 +1,14 @@
-//! Development-profile meter for transactions authenticated by an execution header.
+//! DA meter for transactions authenticated by an execution header.
 use alloy_consensus::{Transaction, TxEnvelope};
 use alloy_eips::eip2718::Decodable2718;
 use alloy_primitives::{Address, B256, U256, U512};
 use anyhow::Result;
 
-pub fn meter(raw: &[u8]) -> Result<u64> {
-    meter_envelope(&TxEnvelope::decode_2718_exact(raw)?)
+pub fn meter(raw: &[u8], envelope_units: u32) -> Result<u64> {
+    meter_envelope(&TxEnvelope::decode_2718_exact(raw)?, envelope_units)
 }
 
-pub fn meter_envelope(tx: &TxEnvelope) -> Result<u64> {
-    const ENVELOPE_UNITS: u64 = 128;
+pub fn meter_envelope(tx: &TxEnvelope, envelope_units: u32) -> Result<u64> {
     const ADDRESS_UNITS: u64 = Address::len_bytes() as u64;
     const STORAGE_KEY_UNITS: u64 = B256::len_bytes() as u64;
     const AUTHORIZATION_UNITS: u64 = U256::BYTES as u64 + ADDRESS_UNITS + 8 + 65;
@@ -21,7 +20,7 @@ pub fn meter_envelope(tx: &TxEnvelope) -> Result<u64> {
         | TxEnvelope::Eip7702(_) => {}
         _ => anyhow::bail!("unsupported transaction type"),
     }
-    let mut units = ENVELOPE_UNITS + tx.input().len() as u64;
+    let mut units = u64::from(envelope_units) + tx.input().len() as u64;
     if let Some(list) = tx.access_list() {
         for entry in &list.0 {
             units += ADDRESS_UNITS + STORAGE_KEY_UNITS * entry.storage_keys.len() as u64;
@@ -59,6 +58,8 @@ mod tests {
     use alloy_primitives::{Signature, hex};
     use serde_json::Value;
 
+    const V1_ENVELOPE_UNITS: u32 = 128;
+
     #[test]
     fn fee_vectors() {
         let vectors: Value =
@@ -66,15 +67,22 @@ mod tests {
         for c in vectors["meter"].as_array().unwrap() {
             let raw =
                 hex::decode(c["envelope"].as_str().unwrap().strip_prefix("0x").unwrap()).unwrap();
-            assert_eq!(meter(&raw).unwrap(), c["units"].as_u64().unwrap());
-            let envelope = TxEnvelope::decode_2718_exact(&raw).unwrap();
             assert_eq!(
-                meter_envelope(&envelope).unwrap(),
+                meter(&raw, V1_ENVELOPE_UNITS).unwrap(),
                 c["units"].as_u64().unwrap()
             );
-            assert!(meter(&raw[..raw.len() - 1]).is_err(), "{}", c["name"]);
+            let envelope = TxEnvelope::decode_2718_exact(&raw).unwrap();
+            assert_eq!(
+                meter_envelope(&envelope, V1_ENVELOPE_UNITS).unwrap(),
+                c["units"].as_u64().unwrap()
+            );
             assert!(
-                meter(&[raw.as_slice(), &[0x80]].concat()).is_err(),
+                meter(&raw[..raw.len() - 1], V1_ENVELOPE_UNITS).is_err(),
+                "{}",
+                c["name"]
+            );
+            assert!(
+                meter(&[raw.as_slice(), &[0x80]].concat(), V1_ENVELOPE_UNITS).is_err(),
                 "{}",
                 c["name"]
             );
@@ -113,11 +121,15 @@ mod tests {
         let signature = Signature::new(U256::from(1), U256::from(1), false);
         let tx = TxEnvelope::Eip4844(Signed::new_unhashed(TxEip4844::default().into(), signature));
         assert_eq!(
-            meter(&tx.encoded_2718()).unwrap_err().to_string(),
+            meter(&tx.encoded_2718(), V1_ENVELOPE_UNITS)
+                .unwrap_err()
+                .to_string(),
             "unsupported transaction type"
         );
         assert_eq!(
-            meter_envelope(&tx).unwrap_err().to_string(),
+            meter_envelope(&tx, V1_ENVELOPE_UNITS)
+                .unwrap_err()
+                .to_string(),
             "unsupported transaction type"
         );
     }

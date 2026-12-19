@@ -1,4 +1,4 @@
-//! Canonical replay containers for the development consensus profile.
+//! Canonical replay containers for the native consensus protocol.
 use crate::{key_reveal::KeyRevealFaultLocator, payload::ObjectDescriptor};
 use ssz_derive::{Decode, Encode};
 use ssz_types::{
@@ -81,9 +81,8 @@ impl<'a> WitnessSections<'a> {
 #[derive(Clone, Debug, Decode, Encode, TreeHash)]
 pub struct Open {
     pub validator_key_id: Root,
-    pub instance: Root,
-    pub protocol_profile: Root,
-    pub execution_profile: Root,
+    pub network_instance_id: Root,
+    pub protocol_version: crate::ProtocolVersion,
     pub parent: Head,
     pub height: u64,
     pub attempt: u64,
@@ -94,7 +93,6 @@ pub struct Open {
     pub reveal_window: u64,
     pub pacing: u64,
     pub publication_plan: Root,
-    pub height_context: Root,
     pub max_candidate_bytes: u64,
 }
 #[derive(Debug, Decode, Encode, TreeHash)]
@@ -138,10 +136,11 @@ pub struct ResultBody {
 }
 #[derive(Clone, Debug, Decode, Encode, TreeHash)]
 pub struct Header {
-    pub network_id: Root,
+    pub network_instance_id: Root,
     pub kind: u8,
     pub height: u64,
     pub time: u64,
+    pub execution_time: u64,
     pub parent_id: Root,
     pub consensus_root: Root,
     pub execution_hash: Root,
@@ -267,16 +266,14 @@ pub struct ReplayInputs {
     pub header: Header,
 }
 
-pub struct ReplayIdentity {
-    pub instance: Root,
-    pub protocol_profile: Root,
-    pub execution_profile: Root,
+pub struct ReplayIdentity<'a> {
+    pub schedule: crate::ReplaySchedule<'a>,
+    pub parent_execution_time: u64,
 }
 
 #[derive(TreeHash)]
 pub(crate) struct AuthStatement {
     instance: Root,
-    profile: Root,
     height: u64,
     parent_id: Root,
     parent_root: Root,
@@ -324,7 +321,68 @@ impl KeyRevealAuthStatement {
     }
 }
 
+/// Derive the execution timestamp from the authenticated last EL header.
+/// Intervening CL-only results never advance this cursor.
+pub fn execution_time(parent_el_time: u64, open_time: u64) -> anyhow::Result<u64> {
+    let next = parent_el_time
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("execution timestamp overflow"))?;
+    Ok(next.max(open_time))
+}
+
 impl ReplayInputs {
+    /// The smallest replay has empty OriginalInput and no fault locator.
+    /// Include the two variable offsets and the None selector in ResultBody.
+    pub fn minimum_ssz_bytes() -> usize {
+        use ssz::Encode;
+        let body = ResultBody {
+            open_root: [0; 32],
+            selection_root: [0; 32],
+            payload: [0; 32],
+            execution_hash: [0; 32],
+            predicate: 0,
+            decision_window_start: 0,
+            evidence: DecisionEvidence::None([]),
+        };
+        Open::ssz_fixed_len()
+            + ReplayBid::ssz_fixed_len()
+            + Selection::ssz_fixed_len()
+            + CandidateBytes::ssz_fixed_len()
+            + ResultBody::ssz_fixed_len()
+            + Header::ssz_fixed_len()
+            + body.ssz_bytes_len()
+    }
+
+    /// Standalone native verification uses the registered client release.
+    pub fn verify_execution_time(&self) -> anyhow::Result<()> {
+        self.verify_scheduled_time(crate::ReplaySchedule::client(
+            self.open.network_instance_id.into(),
+        ))
+    }
+
+    /// State replay also authenticates the parent's execution timestamp.
+    pub fn verify_scheduled_time(&self, schedule: crate::ReplaySchedule<'_>) -> anyhow::Result<()> {
+        let o = &self.open;
+        let h = &self.header;
+        let rules = schedule.open_rules(o.execution_time)?;
+        // Even a zero-time Genesis requires T_exec >= parentEL.timestamp + 1.
+        anyhow::ensure!(
+            o.network_instance_id == schedule.network().0
+                && o.execution_time > 0
+                && o.protocol_version == rules.protocol_version
+                && h.execution_time == o.execution_time
+                && h.time >= h.execution_time
+                && o.open_time >= o.parent.time
+                && h.time > o.parent.time
+                && o.open_time <= o.execution_time
+                && o.open_time
+                    .checked_add(1)
+                    .is_some_and(|max| o.execution_time <= max),
+            "invalid execution time or protocol version"
+        );
+        Ok(())
+    }
+
     pub fn verify_body_commitments(&self) -> anyhow::Result<()> {
         use anyhow::ensure;
         use tree_hash::TreeHash;
@@ -375,10 +433,10 @@ impl ReplayInputs {
         Ok(record)
     }
 
-    pub fn auth_roots(&self, domain: crate::BlockIDDomain) -> anyhow::Result<Vec<Root>> {
+    pub fn auth_roots(&self) -> anyhow::Result<Vec<Root>> {
         use tree_hash::TreeHash;
         let mut roots: Vec<_> = self
-            .auth_statements(domain)?
+            .auth_statements()?
             .iter()
             .map(|statement| statement.tree_hash_root().0)
             .collect();
@@ -465,7 +523,7 @@ impl ReplayInputs {
             "unattributable key reveal authentication candidate"
         );
         let open = &self.open;
-        let hub = crate::hub::request_hub_address();
+        let hub = crate::addresses::L2_REQUEST_HUB.into_array();
         Ok(input.key_reveals[..count]
             .iter()
             .enumerate()
@@ -476,8 +534,7 @@ impl ReplayInputs {
                     KeyRevealOutcome::Valid
                 };
                 let context = AuthStatement {
-                    instance: open.instance,
-                    profile: open.protocol_profile,
+                    instance: open.network_instance_id,
                     height: open.height,
                     parent_id: open.parent.block_id,
                     parent_root: open.parent.consensus_root,
@@ -487,7 +544,7 @@ impl ReplayInputs {
                     key_id: entry.key_id,
                     object_id: bid.payload,
                     digest: crate::hub::request_pop_digest(
-                        open.instance,
+                        open.network_instance_id,
                         hub,
                         entry.sequence,
                         entry.key_id,
@@ -495,7 +552,11 @@ impl ReplayInputs {
                 };
                 KeyRevealAuthStatement {
                     context,
-                    request_id: crate::hub::request_id(open.instance, hub, entry.sequence),
+                    request_id: crate::hub::request_id(
+                        open.network_instance_id,
+                        hub,
+                        entry.sequence,
+                    ),
                     algorithm: entry.algorithm,
                     pop_commitment: entry.pop_commitment,
                     outcome: outcome as u8,
@@ -504,24 +565,19 @@ impl ReplayInputs {
             .collect())
     }
 
-    pub(crate) fn auth_statements(
-        &self,
-        domain: crate::BlockIDDomain,
-    ) -> anyhow::Result<Vec<AuthStatement>> {
-        use crate::{BlockSigningDomain, Hash, HeaderRoot, derive_block_id, derive_sign_digest};
+    pub(crate) fn auth_statements(&self) -> anyhow::Result<Vec<AuthStatement>> {
+        use crate::{Hash, HeaderRoot, derive_block_id};
         use tree_hash::TreeHash;
         let o = &self.open;
         let mut statements = Vec::with_capacity(BASE_REPLAY_SIGNATURE_COUNT);
         let mut add = |purpose, tag: &[u8], entity, key_id, object_id, root| {
-            let digest = derive_sign_digest(
-                HeaderRoot(Hash(root)),
-                BlockSigningDomain(Hash(crate::payload::domain(tag))),
+            let digest = crate::identity::hash_root_with_domain(
+                Hash(root),
+                Hash(crate::payload::domain(tag)),
             )
-            .0
             .0;
             statements.push(AuthStatement {
-                instance: o.instance,
-                profile: o.protocol_profile,
+                instance: o.network_instance_id,
                 height: o.height,
                 parent_id: o.parent.block_id,
                 parent_root: o.parent.consensus_root,
@@ -549,7 +605,7 @@ impl ReplayInputs {
             b"METIS_BLOCK_SIGN",
             0,
             key,
-            derive_block_id(HeaderRoot(Hash(header)), domain).0.0,
+            derive_block_id(HeaderRoot(Hash(header))).0.0,
             header,
         );
         Ok(statements)
@@ -611,17 +667,15 @@ impl ReplayRecord {
         &self,
         parent: &Head,
         instance: Root,
-        protocol: Root,
-        execution: Root,
+        parent_execution_time: u64,
         validator: &crate::KeyRecord,
         bidder: impl Fn(&Bid) -> anyhow::Result<&'a crate::KeyRecord>,
     ) -> anyhow::Result<()> {
         self.replay_inputs().authenticate_signed(
             parent,
             ReplayIdentity {
-                instance,
-                protocol_profile: protocol,
-                execution_profile: execution,
+                schedule: crate::ReplaySchedule::client(instance.into()),
+                parent_execution_time,
             },
             validator,
             bidder,
@@ -633,19 +687,14 @@ impl ReplayRecord {
 
 impl Header {
     pub fn head(&self, e: u64, execution_root: Root) -> Head {
-        use crate::{BlockIDDomain, Hash, HeaderRoot, derive_block_id};
+        use crate::{Hash, HeaderRoot, derive_block_id};
         use tree_hash::TreeHash;
         let h = self;
         Head {
             h: h.height,
             e,
             time: h.time,
-            block_id: derive_block_id(
-                HeaderRoot(Hash(h.tree_hash_root().0)),
-                BlockIDDomain(Hash(crate::payload::domain(b"METIS_BLOCK_ID"))),
-            )
-            .0
-            .0,
+            block_id: derive_block_id(HeaderRoot(Hash(h.tree_hash_root().0))).0.0,
             consensus_root: h.consensus_root,
             execution_hash: h.execution_hash,
             execution_root,
@@ -659,18 +708,16 @@ impl ReplayInputs {
     pub fn authenticate_signed<'a>(
         &self,
         parent: &Head,
-        identity: ReplayIdentity,
+        identity: ReplayIdentity<'_>,
         validator: &crate::KeyRecord,
         bidder: impl Fn(&Bid) -> anyhow::Result<&'a crate::KeyRecord>,
         signatures: &[&[u8]],
         signer_keys: &[crate::SigningKey],
     ) -> anyhow::Result<()> {
         use anyhow::ensure;
-        let policy = crate::SignaturePolicy::for_profile(identity.protocol_profile)?;
         let key = self.authenticate_roles(parent, identity, validator, bidder)?;
-        let statements = self.auth_statements(crate::BlockIDDomain(crate::Hash(
-            crate::payload::domain(b"METIS_BLOCK_ID"),
-        )))?;
+        let policy = crate::SignaturePolicy::signing(self.open.protocol_version)?;
+        let statements = self.auth_statements()?;
         ensure!(
             signatures.len() == statements.len() && signer_keys.len() == 2,
             "incomplete raw signatures"
@@ -685,7 +732,7 @@ impl ReplayInputs {
             };
             ensure!(
                 record.algorithm == signer.algorithm
-                    && record.key_id == signer.id(self.open.instance),
+                    && record.key_id == signer.id(self.open.network_instance_id),
                 "public key differs from authenticated role"
             );
             ensure!(
@@ -697,15 +744,14 @@ impl ReplayInputs {
     }
 
     /// Check structure and historical role bindings before deriving State obligations.
-    /// The caller supplies the authenticated common parent, native roles and scheduled profiles.
+    /// The caller supplies the authenticated common parent, actual parent EL timestamp and native roles.
     pub fn authenticate_roles<'a>(
         &self,
         parent: &Head,
         ReplayIdentity {
-            instance,
-            protocol_profile: protocol,
-            execution_profile: execution,
-        }: ReplayIdentity,
+            schedule,
+            parent_execution_time,
+        }: ReplayIdentity<'_>,
         validator: &crate::KeyRecord,
         bidder: impl Fn(&Bid) -> anyhow::Result<&'a crate::KeyRecord>,
     ) -> anyhow::Result<&'a crate::KeyRecord> {
@@ -724,31 +770,24 @@ impl ReplayInputs {
             h.height == height && self.open.height == height && h.time > parent.time,
             "signed height or time mismatch"
         );
+        let instance = schedule.network().0;
         ensure!(
-            h.network_id == instance
-                && self.open.instance == instance
-                && self.open.protocol_profile == protocol
-                && self.open.execution_profile == execution,
-            "signed instance or profile mismatch"
+            h.network_instance_id == instance && self.open.network_instance_id == instance,
+            "signed instance mismatch"
         );
         let o = &self.open;
+        self.verify_scheduled_time(schedule)?;
         ensure!(
-            validator.key_id == o.validator_key_id
-                && crate::SignaturePolicy::for_profile(protocol)?.allows(validator.algorithm),
+            execution_time(parent_execution_time, o.open_time)? == o.execution_time,
+            "invalid frozen execution time"
+        );
+        let policy = crate::SignaturePolicy::signing(o.protocol_version)?;
+        ensure!(
+            validator.key_id == o.validator_key_id && policy.allows(validator.algorithm),
             "validator KeyID differs from parent binding"
         );
-        let context = crate::keccak256(
-            &[
-                &crate::payload::domain(b"METIS_HEIGHT_CONTEXT")[..],
-                &ssz::Encode::as_ssz_bytes(parent),
-                &protocol,
-                &execution,
-            ]
-            .concat(),
-        );
         ensure!(
-            o.height_context == context.0
-                && o.attempt > 0
+            o.attempt > 0
                 && o.open_time >= parent.time
                 && o.open_time.checked_add(8).is_some()
                 && o.open_time.checked_add(2) == Some(o.bid_deadline)
@@ -814,8 +853,7 @@ impl ReplayInputs {
         );
         let key = bidder(bid)?;
         ensure!(
-            key.key_id == bid.sequencer_key_id
-                && crate::SignaturePolicy::for_profile(protocol)?.allows(key.algorithm),
+            key.key_id == bid.sequencer_key_id && policy.allows(key.algorithm),
             "bid KeyID differs from parent binding"
         );
         let selection_id = self.selection.id();
@@ -922,6 +960,44 @@ mod tests {
                 expected.as_ref().map_err(|e| e.to_string())
             );
         }
+    }
+
+    #[test]
+    fn validate_open_and_result_times() -> anyhow::Result<()> {
+        let signed =
+            ReplayRecord::decode_canonical(include_bytes!("../../../spec/testvectors/normal.ssz"))?;
+        signed.replay_inputs().verify_execution_time()?;
+        for case in [
+            "zero", "early", "parent", "version", "header", "late", "overflow",
+        ] {
+            let mut input = signed.replay_inputs();
+            match case {
+                "zero" => {
+                    input.open.parent.time = 0;
+                    input.open.open_time = 0;
+                    input.open.execution_time = 0;
+                    input.header.execution_time = 0;
+                    input.header.time = 1;
+                }
+                "early" => input.header.time = input.open.execution_time - 1,
+                "parent" => input.open.parent.time = input.open.open_time + 1,
+                "version" => input.open.protocol_version = crate::ProtocolVersion(2),
+                "header" => input.header.execution_time += 1,
+                "late" => {
+                    input.open.execution_time = input.open.open_time + 2;
+                    input.header.execution_time = input.open.execution_time;
+                    input.header.time = input.open.execution_time;
+                }
+                _ => {
+                    input.open.open_time = u64::MAX;
+                    input.open.execution_time = u64::MAX;
+                    input.header.execution_time = u64::MAX;
+                    input.header.time = u64::MAX;
+                }
+            }
+            assert!(input.verify_execution_time().is_err(), "{case}");
+        }
+        Ok(())
     }
 
     #[test]

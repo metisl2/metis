@@ -27,13 +27,14 @@ type PublishedHeaders interface {
 // Chain adapts published headers and execution history to geth's pool and EVM.
 type Chain struct {
 	PublishedHeaders
-	store   storage.Execution
-	stateAt func(context.Context, common.Hash) (*state.StateDB, error)
-	genesis uint64
+	store    storage.Execution
+	stateAt  func(context.Context, common.Hash) (*state.StateDB, error)
+	genesis  uint64
+	schedule protocol.Schedule
 }
 
-func NewChain(headers PublishedHeaders, store storage.Execution, stateAt func(context.Context, common.Hash) (*state.StateDB, error), genesis uint64) Chain {
-	return Chain{headers, store, stateAt, genesis}
+func NewChain(headers PublishedHeaders, store storage.Execution, stateAt func(context.Context, common.Hash) (*state.StateDB, error), genesis uint64, schedule protocol.Schedule) Chain {
+	return Chain{headers, store, stateAt, genesis, schedule}
 }
 func (c Chain) GenesisHeight() uint64 { return c.genesis }
 

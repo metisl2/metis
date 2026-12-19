@@ -323,7 +323,7 @@ func TestDedicatedRelays(t *testing.T) {
 		var calls atomic.Int32
 		release := make(chan struct{})
 		defer close(release)
-		o := protocol.Open{Instance: auth.Instance, Height: 1, BidDeadline: routeTime() + 2}
+		o := protocol.Open{NetworkInstanceID: auth.Instance, Height: 1, BidDeadline: routeTime() + 2}
 		cores[1].ServeBids(ctx, func(_ context.Context, _ peer.ID, _ protocol.SignedRoute, packet *protocol.SignedOpen) (protocol.SignedBid, error) {
 			if packet.Open != o {
 				return protocol.SignedBid{}, errors.New("changed Open on retry")
@@ -370,7 +370,7 @@ func TestDedicatedRelays(t *testing.T) {
 		circuit := AuctionCircuit{Host: v, Gateways: gs, Target: 0, Route: routes[0]}
 		const rejectedPrice = 13
 		var accepted atomic.Int32
-		closeWindow := circuit.ListenBidUpdates(ctx, protocol.Open{Instance: auth.Instance, BidDeadline: routeTime() + 10}, func(provider string, read consensus.BidRead) error {
+		closeWindow := circuit.ListenBidUpdates(ctx, protocol.Open{NetworkInstanceID: auth.Instance, BidDeadline: routeTime() + 10}, func(provider string, read consensus.BidRead) error {
 			packet, err := read(routeTime)
 			if err != nil {
 				return err
@@ -473,7 +473,7 @@ func TestDedicatedRelays(t *testing.T) {
 		})
 		c := AuctionCircuit{Host: cores[0], Gateways: []peer.AddrInfo{g}, Target: 0, Route: routes[0], prepared: [][]protocol.SignedRoute{list}}
 		o := packet.Record.Open
-		o.Parent, o.Instance = auth.Head, auth.Instance
+		o.Parent, o.NetworkInstanceID = auth.Head, auth.Instance
 		o.BidDeadline = routeTime() + 2
 		readBid := func(_ string, read consensus.BidRead) error { _, err := read(routeTime); return err }
 		// The first candidate recovered after preparation. The second

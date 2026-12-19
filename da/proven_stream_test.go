@@ -12,7 +12,6 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
-	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/protocol"
@@ -30,9 +29,8 @@ func TestProvenReplayStream(t *testing.T) {
 		t.Fatal(err)
 	}
 	source, err := jsonfile.Read[struct {
-		Manifest    hexutil.Bytes
-		Stream      hexutil.Bytes
-		BlockDomain common.Hash
+		Manifest hexutil.Bytes
+		Stream   hexutil.Bytes
 	}](filepath.Join(vectors, vector.Source))
 	if err != nil {
 		t.Fatal(err)
@@ -46,17 +44,26 @@ func TestProvenReplayStream(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	replay, err := DecodeProvenReplay(stream)
+	replay, err := DecodeProvenReplay(stream, v1Schedule)
 	if err != nil || len(replay) != vector.RecordCount {
 		t.Fatalf("unsigned stream decode: %v", err)
 	}
-	domain := protocol.BlockIDDomain(source.BlockDomain)
-	if err := m.VerifyReplayCommitments(replay, domain, nil); err != nil {
+	if err := m.VerifyReplayCommitments(replay, v1Schedule); err != nil {
 		t.Fatal(err)
+	}
+	// The two V1 Opens agree with each other. Only the second conflicts
+	// with this schedule, even when V2 permits exactly the same algorithms.
+	changed, err := protocol.NewSchedule(1, 0, []protocol.ProtocolUpgrade{{Timestamp: m.EndExecutionTime, Version: 2}},
+		protocol.RuleTransition{From: 1, To: 2, Rules: protocol.V1Rules()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeProvenReplay(stream, changed); err == nil {
+		t.Fatal("decoded a V1 Open at the V2 boundary")
 	}
 	wrong := m
 	wrong.AuthListCommitment[0] ^= 1
-	if err := wrong.VerifyReplayCommitments(replay, domain, nil); err == nil {
+	if err := wrong.VerifyReplayCommitments(replay, v1Schedule); err == nil {
 		t.Fatal("accepted an unrelated obligation list")
 	}
 	extended := append(bytes.Clone(stream), 1)
@@ -70,29 +77,24 @@ func TestProvenReplayStream(t *testing.T) {
 		nil, make([]byte, 4), stream[:len(stream)-1], extended, framedProof,
 		append(bytes.Clone(stream), 0), overBudget,
 	} {
-		if _, err := DecodeProvenReplay(malformed); err == nil {
+		if _, err := DecodeProvenReplay(malformed, v1Schedule); err == nil {
 			t.Fatal("accepted malformed unsigned stream of length", len(malformed))
 		}
 	}
 }
 
 // Rebuild a development settlement example from the signed H1–H2 history.
-// The published Fulu range remains byte-for-byte historical evidence.
 func TestCurrentReplayRange(t *testing.T) {
-	const dir = "../spec/testvectors/da/"
-	old, err := jsonfile.Read[struct {
-		BlockDomain          common.Hash
-		Stream, PublicValues hexutil.Bytes
-	}](dir + "accepted-range.json")
+	prior, err := os.ReadFile("testdata/prior-candidate-stream.bin")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := DecodeProvenReplay(old.Stream); err == nil {
+	if _, err := DecodeProvenReplay(prior, v1Schedule); err == nil {
 		t.Fatal("accepted prior candidate layout")
 	}
 	records, heads := mixedRecords(t)
 	wires := [][]byte{records[1], records[2]}
-	base, err := replayManifest(wires, protocol.BlockIDDomain(old.BlockDomain), nil)
+	base, err := replayManifest(wires, v1Schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,42 +136,39 @@ func TestCurrentReplayRange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Keep the fixture verifier context. Derive both state anchors from signed Opens.
-	word := func(i int) common.Hash { return common.Hash(old.PublicValues[32*i : 32*(i+1)]) }
-	instance, profile, checkpoint := word(1), word(2), word(6)
-	pos := Position{Network: protocol.NetworkInstanceID(m.NetworkInstanceID), Settlement: instance, Batch: id}
-	c, proof, claim, err := pos.Opening(&blobs[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	z, y := common.Hash(pos.Challenge(&blobs[0], hashes[0])), common.Hash(claim)
-	packed := PackOpening(z, y, c, proof)
-	digest := crypto.Keccak256Hash(crypto.Keccak256([]byte("METIS_OPENINGS_V1")), common.LeftPadBytes([]byte{64}, 32), common.LeftPadBytes([]byte{1}, 32), make([]byte, 32), hashes[0][:], z[:], y[:])
+	// Use the independent settlement-config.json V1 and history-checkpoint.json
+	// commitments for this synthetic journal. The fourth word covers the V1 prefix,
+	// abi.encode(domain, uint32(1), (uint64,uint32)[]).
+	instance := common.HexToHash("0x70c4ddd634bfd7a55fb9a5189ed2ad0992ac24b03060279c1621f48440e1d508")
+	proofConfigHash := common.HexToHash("0xd6c75ceda28d17313fba0081020f917a89a05faea32e7e55cc16bc87cd62c6e8")
+	schedule := crypto.Keccak256Hash(crypto.Keccak256([]byte("METIS_SOURCE_PROFILE_SCHEDULE_V1")),
+		common.LeftPadBytes([]byte{1}, 32), common.LeftPadBytes([]byte{96}, 32), make([]byte, 32))
+	checkpoint := common.HexToHash("0x2e7ccdc71a4cdb755c784de8e211eb6cf5eb1cbcf2073c6b3bf51f634495997e")
+	// Independently encode a one-element list and the canonical dynamic
+	// bitmap array. The array offset is three words, then length and value.
+	one := common.LeftPadBytes([]byte{1}, 32)
+	batches := crypto.Keccak256Hash(crypto.Keccak256([]byte("METIS_BATCHES_V2")), one, id[:])
+	span := common.BytesToHash(manifest[96:128])
+	publication := crypto.Keccak256Hash(crypto.Keccak256([]byte("METIS_RANGE_PUBLICATION_V1")), span[:], common.LeftPadBytes([]byte{96}, 32), one, one)
 	anchor := func(h protocol.Head) []byte {
 		return bytes.Join([][]byte{new(big.Int).SetUint64(h.H).FillBytes(make([]byte, 32)), h.BlockID[:], h.ConsensusRoot[:], new(big.Int).SetUint64(h.E).FillBytes(make([]byte, 32)), h.ExecutionHash[:], h.ExecutionRoot[:], make([]byte, 4*32)}, nil)
 	}
 	post := anchor(heads[2])
-	public := bytes.Join([][]byte{m.NetworkInstanceID[:], instance[:], profile[:], id[:], m.ReplayCommitment[:], digest[:], checkpoint[:], anchor(heads[0]), post}, nil)
-	accepted := crypto.Keccak256Hash(crypto.Keccak256([]byte("METIS_ACCEPTED_V1")), m.NetworkInstanceID[:], instance[:], id[:], profile[:], post)
+	public := bytes.Join([][]byte{m.NetworkInstanceID[:], instance[:], proofConfigHash[:], schedule[:], batches[:], m.ReplayCommitment[:], publication[:], checkpoint[:], anchor(heads[0]), post}, nil)
+	accepted := crypto.Keccak256Hash(crypto.Keccak256([]byte("METIS_ACCEPTED_V1")), m.NetworkInstanceID[:], instance[:], batches[:], proofConfigHash[:], post)
 	const source = "current-range.json"
-	type opening struct {
-		Z, Y       common.Hash
-		Commitment kzg4844.Commitment
-		Proof      kzg4844.Proof
-	}
 	rangeVector := struct {
-		BlockDomain common.Hash   `json:"blockDomain"`
-		Manifest    hexutil.Bytes `json:"manifest"`
-		Stream      hexutil.Bytes `json:"stream"`
-		BatchID     common.Hash   `json:"batchID"`
-		Hashes      []common.Hash `json:"blobVersionedHashes"`
-		Opening     opening       `json:"opening"`
-		Packed      hexutil.Bytes `json:"packedOpenings"`
-		Evaluation  hexutil.Bytes `json:"pointEvaluationInput"`
-		Digest      common.Hash   `json:"openingDigest"`
-		Public      hexutil.Bytes `json:"publicValues"`
-		Accepted    common.Hash   `json:"acceptedID"`
-	}{old.BlockDomain, manifest, stream, id, hashes, opening{z, y, c, proof}, packed[:], bytes.Join([][]byte{hashes[0][:], packed[:]}, nil), digest, public, accepted}
+		Manifest        hexutil.Bytes `json:"manifest"`
+		Stream          hexutil.Bytes `json:"stream"`
+		BatchID         common.Hash   `json:"batchID"`
+		Hashes          []common.Hash `json:"blobVersionedHashes"`
+		BatchCommitment common.Hash   `json:"batchCommitment"`
+		Replay          common.Hash   `json:"replayCommitment"`
+		Range           common.Hash   `json:"range"`
+		Publication     common.Hash   `json:"rangePublicationCommitment"`
+		Public          hexutil.Bytes `json:"publicValues"`
+		Accepted        common.Hash   `json:"acceptedID"`
+	}{manifest, stream, id, hashes, batches, m.ReplayCommitment, span, publication, public, accepted}
 	streamVector := struct {
 		Source   string      `json:"source"`
 		Encoded  int         `json:"encodedBytes"`

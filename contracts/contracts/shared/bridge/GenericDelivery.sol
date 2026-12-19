@@ -54,7 +54,7 @@ abstract contract GenericDelivery is IGenericDispatcher, ReentrancyGuardTransien
     struct RootIdentity {
         bytes32 sourceDomain;
         bytes32 outboxInstanceId;
-        uint32 commitmentVersion;
+        uint32 bridgeVersion;
         uint64 epochCapacity;
         uint64 epoch;
         uint64 epochStartNonce;
@@ -96,7 +96,7 @@ abstract contract GenericDelivery is IGenericDispatcher, ReentrancyGuardTransien
     bytes32 public immutable sourceDomain;
     bytes32 internal immutable sourceInstance;
     B.Direction internal immutable sourceDirection;
-    uint32 internal immutable sourceCommitmentVersion;
+    uint32 internal immutable sourceBridgeVersion;
     /// @notice Source epoch capacity in leaves.
     uint64 public immutable epochCapacity;
     /// @notice Factory used to derive or deploy each source-scoped Caller.
@@ -139,7 +139,7 @@ abstract contract GenericDelivery is IGenericDispatcher, ReentrancyGuardTransien
         sourceDomain = B.domain(source);
         sourceInstance = source.outboxInstanceId;
         sourceDirection = source.direction;
-        sourceCommitmentVersion = source.commitmentVersion;
+        sourceBridgeVersion = source.bridgeVersion;
         epochCapacity = capacity;
         callerFactory = factory;
     }
@@ -164,10 +164,12 @@ abstract contract GenericDelivery is IGenericDispatcher, ReentrancyGuardTransien
     }
 
     /// @dev Validate the root tuple against the configured source and epoch geometry, then derive its identifier.
+    // An invalid root invalidates the entire batch, including cached entries.
+    // forge-lint: disable-next-item(require-revert-in-loop)
     function _identity(RootIdentity calldata r) internal view returns (bytes32) {
         require(
             r.sourceDomain == sourceDomain && r.outboxInstanceId == sourceInstance
-                && r.commitmentVersion == sourceCommitmentVersion && r.epochCapacity == epochCapacity
+                && r.bridgeVersion == sourceBridgeVersion && r.epochCapacity == epochCapacity
                 && r.epochStartNonce == r.epoch * r.epochCapacity && r.epochCount > 0 && r.epochCount <= r.epochCapacity
                 && r.rootGlobalCount == r.epochStartNonce + r.epochCount,
             InvalidDelivery()

@@ -30,7 +30,7 @@ contract L2Outbox is GenericOutbox, BusinessOwner {
     event BridgeFeeCollected(bytes32 indexed messageId, uint256 amountWei);
 
     AcceptedStorage.Route private settlement;
-    DeploymentProof.Proxy private receiver;
+    DeploymentProof.Deployment private receiver;
 
     /// @notice Metis genesis execution height excluded from bootstrap evidence.
     uint64 public immutable genesisExecutionHeight;
@@ -54,19 +54,18 @@ contract L2Outbox is GenericOutbox, BusinessOwner {
     /// @param descriptor Fixed source domain descriptor.
     /// @param cfg Source limits, tree capacity, genesis height and fixed fee in wei.
     /// @param route Approved Ethereum settlement deployment and identity.
-    /// @param target Approved Ethereum Dispatcher proxy and implementation.
+    /// @param target Approved Ethereum Dispatcher proxy.
     constructor(
         address admin,
         B.SourceDomain memory descriptor,
         Config memory cfg,
         AcceptedStorage.Route memory route,
-        DeploymentProof.Proxy memory target
+        DeploymentProof.Deployment memory target
     ) GenericOutbox(descriptor, cfg.maxTargetGas, cfg.maxDataBytes) BusinessOwner(admin) {
         require(
             descriptor.direction == B.Direction.MetisToEthereum && route.network == descriptor.sourceNetworkInstanceId
-                && route.instance != 0 && route.profile != 0 && target.proxy.account != address(0)
-                && target.implementation.account != address(0) && target.proxy.codeHash != 0
-                && target.implementation.codeHash != 0,
+                && route.instance != 0 && route.deployment.account != address(0) && route.deployment.codeHash != 0
+                && target.account != address(0) && target.codeHash != 0,
             InvalidSend()
         );
         settlement = route;
@@ -78,7 +77,7 @@ contract L2Outbox is GenericOutbox, BusinessOwner {
 
     /// @dev Proof of the receiver deployment and its Generic or asset preparation slot.
     struct ReceiveProof {
-        DeploymentProof.ProxyProof deployment;
+        bytes[] account;
         bytes[] prepared;
     }
 
@@ -88,12 +87,12 @@ contract L2Outbox is GenericOutbox, BusinessOwner {
         bytes32 id,
         AcceptedRecord calldata record,
         AcceptedStorage.Proof calldata bootstrap,
-        DeploymentProof.ProxyProof calldata deployment
+        bytes[] calldata account
     ) private view returns (bytes32) {
         require(record.postAnchor.executionHeight > genesisExecutionHeight, InvalidSend());
         bytes32 stateRoot = L1Origin(L1_ORIGIN).getStateRoot(originIdentity);
         AcceptedStorage.verify(stateRoot, settlement, record, id, bootstrap);
-        return DeploymentProof.proxyStorageRoot(receiver, stateRoot, deployment);
+        return DeploymentProof.storageRoot(receiver, stateRoot, account);
     }
 
     /// @notice As owner, enable Generic sending using proven Ethereum receive preparation and post-genesis settlement.
@@ -111,7 +110,7 @@ contract L2Outbox is GenericOutbox, BusinessOwner {
         AcceptedStorage.Proof calldata bootstrap,
         ReceiveProof calldata proof
     ) external onlyOwner {
-        bytes32 storageRoot = _receiverStorageRoot(originIdentity, id, record, bootstrap, proof.deployment);
+        bytes32 storageRoot = _receiverStorageRoot(originIdentity, id, record, bootstrap, proof.account);
         (, uint256 ready) = StateProof.storageSlot(storageRoot, genericPreparationSlot(domain), proof.prepared);
         require(ready == 1, InvalidSend());
         _enableGeneric(domain);
@@ -137,7 +136,7 @@ contract L2Outbox is GenericOutbox, BusinessOwner {
         AcceptedStorage.Proof calldata bootstrap,
         ReceiveProof calldata proof
     ) external nonReentrant onlyOwner {
-        bytes32 storageRoot = _receiverStorageRoot(originIdentity, id, record, bootstrap, proof.deployment);
+        bytes32 storageRoot = _receiverStorageRoot(originIdentity, id, record, bootstrap, proof.account);
         (, uint256 commitment) =
             StateProof.storageSlot(storageRoot, assetPreparationSlot(domain, asset, version), proof.prepared);
         _enableAsset(domain, asset, version, bytes32(commitment));
@@ -182,14 +181,10 @@ contract L2Outbox is GenericOutbox, BusinessOwner {
 
     /// @notice Open the approved Ethereum Dispatcher proxy under an applied L1 origin.
     /// @param origin Retained L1 origin identity.
-    /// @param proof Receiver proxy account, implementation slot and implementation account proofs.
+    /// @param proof Receiver proxy account proof.
     /// @return Authenticated receiver storage root.
-    function remoteReceiverStorageRoot(bytes32 origin, DeploymentProof.ProxyProof calldata proof)
-        external
-        view
-        returns (bytes32)
-    {
-        return DeploymentProof.proxyStorageRoot(receiver, L1Origin(L1_ORIGIN).getStateRoot(origin), proof);
+    function remoteReceiverStorageRoot(bytes32 origin, bytes[] calldata proof) external view returns (bytes32) {
+        return DeploymentProof.storageRoot(receiver, L1Origin(L1_ORIGIN).getStateRoot(origin), proof);
     }
 
     /// @dev Return the fixed Metis asset registry.
@@ -226,7 +221,7 @@ contract LegacyL2Outbox is L2Outbox, LegacyDisposition {
         B.SourceDomain memory descriptor,
         Config memory cfg,
         AcceptedStorage.Route memory route,
-        DeploymentProof.Proxy memory target
+        DeploymentProof.Deployment memory target
     ) L2Outbox(admin, descriptor, cfg, route, target) {}
 
     function _takePrincipal(AssetDisposition memory ctx) internal override {

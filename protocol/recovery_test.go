@@ -95,20 +95,6 @@ func TestRecoveryNoticeDigests(t *testing.T) {
 	if err := json.Unmarshal(data, &vectors); err != nil {
 		t.Fatal(err)
 	}
-	parseDomain := func(s string) protocol.Hash {
-		t.Helper()
-		b, err := hex.DecodeString(s)
-		if err != nil {
-			t.Fatal(err)
-		}
-		h, err := protocol.HashFromBytes(b)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return h
-	}
-	idDomain := protocol.RecoveryNoticeIDDomain(parseDomain(vectors.IDDomain))
-	signingDomain := protocol.RecoveryNoticeSigningDomain(parseDomain(vectors.SigningDomain))
 	codec := dynssz.NewDynSsz(nil)
 	for _, v := range vectors.Cases {
 		t.Run(v.Name, func(t *testing.T) {
@@ -120,14 +106,14 @@ func TestRecoveryNoticeDigests(t *testing.T) {
 			if err := codec.UnmarshalSSZ(&signed, raw); err != nil {
 				t.Fatal(err)
 			}
-			id, err := signed.Notice.ID(idDomain)
+			id, err := signed.Notice.ID()
 			if err != nil {
 				t.Fatal(err)
 			}
 			if hex.EncodeToString(id[:]) != v.NoticeID {
 				t.Errorf("notice ID: got %x, want %s", id, v.NoticeID)
 			}
-			digest, err := signed.Notice.SignDigest(signingDomain)
+			digest, err := signed.Notice.SignDigest()
 			if err != nil {
 				t.Fatal(err)
 			}

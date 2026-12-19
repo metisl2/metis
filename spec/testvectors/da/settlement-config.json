@@ -1,0 +1,68 @@
+{
+  "network": "0x1111111111111111111111111111111111111111111111111111111111111111",
+  "genesisHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+  "history": "0xabababababababababababababababababababab",
+  "historyInstance": "0x3333333333333333333333333333333333333333333333333333333333333333",
+  "gloasEpoch": 100,
+  "slotsPerEpoch": 8,
+  "settlementProgram": {
+    "aggregationProgramID": "0x7777777777777777777777777777777777777777777777777777777777777777",
+    "childProgramsCommitment": "0x8888888888888888888888888888888888888888888888888888888888888888",
+    "verificationKeyCommitment": "0x9999999999999999999999999999999999999999999999999999999999999999",
+    "backendJournalSchema": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "historyVersion": 1,
+  "initialProtocolVersion": 1,
+  "upgradeTimestamps": [
+    1000,
+    1100
+  ],
+  "upgradeVersions": [
+    2,
+    3
+  ],
+  "settlementProgramCommitment": "0xf1b270e74f8a2c1b4020c9ef8573c3af8e203e082570981f139c9ed8db21302d",
+  "prefixes": [
+    {
+      "protocolVersion": 1,
+      "scheduleCommitment": "0x49f8a64d1995017ec614590e9eb557a662d9ef7ee44b1a093f189ad08e2fcc9e",
+      "proofConfigHash": "0xd6c75ceda28d17313fba0081020f917a89a05faea32e7e55cc16bc87cd62c6e8"
+    },
+    {
+      "protocolVersion": 2,
+      "scheduleCommitment": "0xb9112c9aa7b06c9531fc4bb7e32c30710778d7f57d1b675f7088f036bd4c4744",
+      "proofConfigHash": "0x64894a193e14f7df93c83aaf619d76867bf341f70ed3093c507f46c4731236f9"
+    },
+    {
+      "protocolVersion": 3,
+      "scheduleCommitment": "0x28882a1ccc01fdc47f6680d98e150c5245b2710b7e34de7767151a75a2b48256",
+      "proofConfigHash": "0x132489ac606d971cbff50fa1aeb89fc5fbc4eaedec450fa0a61ee4494bfd1ef7"
+    }
+  ],
+  "candidate": {
+    "timestamp": 1001,
+    "protocolVersion": 2,
+    "scheduleCommitment": "0xf4239b3847c136e80010dae057d4c98ecadf0f7a35a307ec6912df3366e33293",
+    "proofConfigHash": "0x64894a193e14f7df93c83aaf619d76867bf341f70ed3093c507f46c4731236f9"
+  },
+  "historyUpgrade": {
+    "historyVersion": 2,
+    "prefixes": [
+      {
+        "protocolVersion": 1,
+        "scheduleCommitment": "0x49f8a64d1995017ec614590e9eb557a662d9ef7ee44b1a093f189ad08e2fcc9e",
+        "proofConfigHash": "0x36cc0805ca90eb2cdce31106223f845787d73a4d6f0d5073fcdcabc75f640a5c"
+      },
+      {
+        "protocolVersion": 2,
+        "scheduleCommitment": "0xb9112c9aa7b06c9531fc4bb7e32c30710778d7f57d1b675f7088f036bd4c4744",
+        "proofConfigHash": "0x9470f7044faf70d3db6881c6ee3971355700107dd46abc992b6790e6e6fa39a2"
+      },
+      {
+        "protocolVersion": 3,
+        "scheduleCommitment": "0x28882a1ccc01fdc47f6680d98e150c5245b2710b7e34de7767151a75a2b48256",
+        "proofConfigHash": "0x695b73bff0ed9d8a2abfd16968a8311c50336df47ad10dc0009b676068bea15c"
+      }
+    ]
+  }
+}

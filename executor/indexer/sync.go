@@ -124,7 +124,7 @@ func (x *Index) metisStart(ctx context.Context, image *genesis.Image, heads *com
 		return position{}, errors.New("source differs from approved Genesis")
 	}
 	if _, _, ok := image.OutboxProfile(); !ok {
-		return position{}, errors.New("missing Genesis bridge profile")
+		return position{}, errors.New("missing Genesis bridge configuration")
 	}
 	p, err := x.cursor()
 	if errors.Is(err, pebble.ErrNotFound) {
@@ -164,7 +164,7 @@ type metisOutbox struct {
 	outbox, dispatcher common.Address
 }
 
-func metisProfile(image *genesis.Image) metisOutbox {
+func metisSource(image *genesis.Image) metisOutbox {
 	frozen := image.FrozenExecution()
 	_, dispatcher := image.RefundDispatchers()
 	domain, capacity, _ := image.OutboxProfile()
@@ -184,11 +184,11 @@ func (x *Index) Sync(ctx context.Context, image *genesis.Image, source, archive 
 	if err != nil {
 		return p.Snapshot, err
 	}
-	profile := metisProfile(image)
+	outbox := metisSource(image)
 	for p.Head.H < tip.H {
 		n := hexutil.Uint64(p.Head.H + 1)
 		err = heads.install(ctx, n, func(b *metisrpc.OutboxBlock) error {
-			return x.apply(p, b, profile, nil)
+			return x.apply(p, b, outbox, nil)
 		})
 		if err != nil {
 			return p.Snapshot, err

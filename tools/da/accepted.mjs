@@ -1,5 +1,7 @@
 // Permissionless evidence reader for an approved development Settlement deployment.
-import { acceptedSlots, implementationSlot } from "./accepted-layout.mjs";
+import { checkHistoryCheckpoint, checkpointRuleFlags } from "../genesis/checkpoint.mjs";
+import { batchCommitment } from "@metisl2/sdk/settlement";
+import { acceptedSlots } from "./accepted-layout.mjs";
 import { parseProtocolJSON, stringifyProtocolJSON } from "./protocol-json.mjs";
 import { checkpointRecoveryCommand } from "../go-command.mjs";
 import assert from "node:assert/strict";
@@ -39,7 +41,7 @@ export async function readAcceptedRecord(route, id, blockHash) {
   const logs = await client.getContractEvents({
     ...contract,
     eventName: "RangeAccepted",
-    args: { accepted: id },
+    args: { acceptedID: id },
     fromBlock: BigInt(route.fromBlock),
     toBlock: block.number,
     strict: true,
@@ -65,6 +67,9 @@ export async function readAcceptedRecord(route, id, blockHash) {
     data,
   });
   assert.equal(stored, id);
+  assert.equal(batchCommitment(logs[0].args.batches), record.batchCommitment);
+  assert.equal(logs[0].args.batchCommitment, record.batchCommitment);
+  assert.equal(record.proofConfigHash, logs[0].args.proofConfigHash);
   const anchorType = contract.abi.find((f) => f.name === "currentAnchor").outputs[0];
   const actual = keccak256(
     encodeAbiParameters(
@@ -73,8 +78,8 @@ export async function readAcceptedRecord(route, id, blockHash) {
         keccak256(stringToHex("METIS_ACCEPTED_V1")),
         route.network,
         route.instance,
-        record.batchID,
-        record.settlementProfileID,
+        record.batchCommitment,
+        record.proofConfigHash,
         record.postAnchor,
       ],
     ),
@@ -90,21 +95,22 @@ export async function requestAcceptedFinalityEvidence(
   id,
   checkpoint,
   registration,
-  epoch,
+  auth,
   history,
   blockHash,
 ) {
   const route = json(routePath);
   const client = createPublicClient({ transport: http(route.execution) });
+  const rules = checkHistoryCheckpoint({ id: checkpoint, registration }, route, auth);
   const { record } = await readAcceptedRecord(route, id, blockHash);
   assert.equal(
     await client.readContract({
       address: route.registry,
       abi: abi("HistoryRegistry"),
-      functionName: "registered",
+      functionName: "checkpointVersions",
       args: [checkpoint],
     }),
-    true,
+    rules.version,
   );
   assert.equal(
     (
@@ -116,32 +122,16 @@ export async function requestAcceptedFinalityEvidence(
     ).toLowerCase(),
     route.registry.toLowerCase(),
   );
-  assert.equal(
-    await client.readContract({
-      address: route.registry,
-      abi: abi("HistoryRegistry"),
-      functionName: "gloasEpoch",
-    }),
-    BigInt(epoch),
-  );
-  const slotsPerEpoch = await client.readContract({
-    address: route.registry,
-    abi: abi("HistoryRegistry"),
-    functionName: "slotsPerEpoch",
-  });
   const height = record.postAnchor.consensusHeight;
   const positions = acceptedSlots(height);
-  const slots = [implementationSlot, ...positions.config, ...positions.record];
+  const slots = [...positions.config, ...positions.record];
   const getProof = (address, slots) =>
     client.request({
       method: "eth_getProof",
       params: [address, slots, { blockHash, requireCanonical: true }],
     });
-  const [Proxy, Implementation] = await Promise.all([
-    getProof(route.address, slots),
-    getProof(route.implementation, []),
-  ]);
-  const evidence = { History: history, Height: height, Proxy, Implementation };
+  const Proxy = await getProof(route.address, slots);
+  const evidence = { History: history, Height: height, Proxy };
   const target = file(dir, id, checkpoint);
   mkdirSync(dir, { recursive: true });
   const regPath = join(dir, checkpoint + ".registration.json");
@@ -160,10 +150,7 @@ export async function requestAcceptedFinalityEvidence(
           inputReg,
           "--checkpoint-id",
           checkpoint,
-          "--preset",
-          slotsPerEpoch === 8n ? "minimal" : "mainnet",
-          "--gloas-epoch",
-          String(epoch),
+          ...checkpointRuleFlags(rules),
           "--route",
           routePath,
           "--accepted-id",
@@ -201,13 +188,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     result = await requestAcceptedFinalityEvidence(
       ...args.slice(0, 4),
       json(args[4]),
-      args[5],
+      json(args[5]),
       json(args[6]),
       args[7],
     );
   else
     throw Error(
-      "read ROUTE ID BLOCK_HASH | request ROUTE DIR ID CHECKPOINT REGISTRATION GLOAS_EPOCH HISTORY BLOCK_HASH | get DIR ID CHECKPOINT",
+      "read ROUTE ID BLOCK_HASH | request ROUTE DIR ID CHECKPOINT REGISTRATION AUTHORITY HISTORY BLOCK_HASH | get DIR ID CHECKPOINT",
     );
   console.log(stringifyProtocolJSON(result));
 }

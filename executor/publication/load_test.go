@@ -56,7 +56,7 @@ func TestIncrementalReplicas(t *testing.T) {
 	}
 	for _, base := range []uint64{1 << 16, 1 << 20} {
 		e, _ := imt.NewEpoch(base+imt.TileCapacity, common.Hash{})
-		space := imt.TileSpace{Profile: imt.TileProfileID, Tree: crypto.Keccak256Hash([]byte(fmt.Sprintf("M7 load %d", base)))}
+		space := imt.TileSpace{TileFormatVersion: imt.TileFormatV1, Tree: crypto.Keccak256Hash([]byte(fmt.Sprintf("M7 load %d", base)))}
 		appendLeaf := func(n uint64) {
 			var h common.Hash
 			binary.BigEndian.PutUint64(h[24:], n+1)

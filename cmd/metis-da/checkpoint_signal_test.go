@@ -19,7 +19,8 @@ func TestReplayCheckpointSIGTERM(t *testing.T) {
 	const fifoEnv = "METIS_TEST_CHECKPOINT_REGISTRATION_FIFO"
 	if fifo := os.Getenv(fifoEnv); fifo != "" {
 		os.Args = []string{"metis-da", "settlement", "checkpoint", "verify",
-			"--checkpoint-id", "0x8ea980082377d7d66540e78760cc69faf5ad9af3d0d99fb36c9afd1a1d48bdd3",
+			"--checkpoint-id", "0xd6190ee1415d645652a87c931cc4aabf22d0c017abff4273314a96a2b0c0c6f0",
+			"--ethereum-genesis-hash", archiveCheckpointNetwork, "--history-version", "1",
 			"--gloas-epoch", "6", "--registration", fifo, "unused.json",
 		}
 		main()

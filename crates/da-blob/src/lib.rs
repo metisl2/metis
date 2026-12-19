@@ -1,127 +1,73 @@
-//! Ethereum evaluation-form blob binding for the development DA profile.
+//! Canonical Ethereum blobs bound to the V1 DA stream.
 pub use alloy_eips::eip4844::BYTES_PER_BLOB as BLOB_BYTES;
 use alloy_eips::eip4844::{FIELD_ELEMENT_BYTES_USIZE as ELEMENT_BYTES, FIELD_ELEMENTS_PER_BLOB};
-use alloy_primitives::{Keccak256, keccak256};
+use alloy_primitives::{B256, Keccak256};
 use anyhow::{Result, ensure};
-use ark_bls12_381::Fr;
-use ark_ff::{AdditiveGroup, BigInteger, FftField, Field, PrimeField, batch_inversion};
 
 const ELEMENTS: usize = FIELD_ELEMENTS_PER_BLOB as usize;
 // Metis reserves the first byte of each field element for canonical packing.
 pub const CAPACITY: usize = ELEMENTS * (ELEMENT_BYTES - 1);
 
-pub struct Position {
-    pub network: [u8; 32],
-    pub settlement: [u8; 32],
-    pub batch: [u8; 32],
-    pub index: u32,
+/// Recompute the commitment to all 4,096 Ethereum field elements with the
+/// standard trusted setup. The Host cannot substitute either the commitment
+/// or the trusted setup. EIP-4844 replaces byte 0 of SHA-256 with 0x01.
+pub fn blob_versioned_hash(blob: &[u8; BLOB_BYTES]) -> Result<B256> {
+    use alloy_eips::eip4844::{AsCkzg, Blob, env_settings::EnvKzgSettings, kzg_to_versioned_hash};
+    let encoded: &Blob = blob.as_slice().try_into()?;
+    let settings = EnvKzgSettings::Default;
+    let commitment = settings.get().blob_to_kzg_commitment(encoded.as_ckzg())?;
+    Ok(kzg_to_versioned_hash(commitment.to_bytes().as_ref()))
 }
 
-pub struct BoundBlob {
-    pub point: [u8; 32],
-    pub claim: [u8; 32],
-    pub payload: Vec<u8>,
-}
-
-impl Position {
-    /// The caller supplies the authenticated Manifest position and encoded byte count.
-    pub fn bind(
-        &self,
-        blob: &[u8; BLOB_BYTES],
-        versioned_hash: [u8; 32],
-        used: usize,
-    ) -> Result<BoundBlob> {
+/// Only canonical 31-byte field payloads are valid. The unused suffix of
+/// the final Blob must be entirely zero, including every unused element.
+fn unpack_blob(blob: &[u8; BLOB_BYTES], expected: B256, used: usize) -> Result<Vec<u8>> {
+    ensure!(
+        (1..=CAPACITY).contains(&used),
+        "invalid blob payload length"
+    );
+    let mut payload = Vec::with_capacity(used);
+    for element in blob.as_chunks::<ELEMENT_BYTES>().0 {
+        let n = (used - payload.len()).min(ELEMENT_BYTES - 1);
         ensure!(
-            (1..=CAPACITY).contains(&used),
-            "invalid blob payload length"
+            element[0] == 0 && element[1 + n..].iter().all(|&b| b == 0),
+            "invalid blob element or padding"
         );
-        let mut transcript = Keccak256::new();
-        transcript.update(keccak256(b"METIS_KZG_BINDING_V1"));
-        transcript.update(self.network);
-        transcript.update(self.settlement);
-        transcript.update(self.batch);
-        transcript.update(self.index.to_be_bytes());
-        transcript.update(versioned_hash);
-        transcript.update(keccak256(blob));
-        let mut wide = [0; 64];
-        for (counter, half) in wide.as_chunks_mut::<32>().0.iter_mut().enumerate() {
-            let mut tagged = transcript.clone();
-            tagged.update([counter as u8]);
-            tagged.finalize_into_array(half);
-        }
-        let point = Fr::from_be_bytes_mod_order(&wide);
-        let mut values = Vec::with_capacity(ELEMENTS);
-        let mut payload = Vec::with_capacity(used);
-        for element in blob.as_chunks::<ELEMENT_BYTES>().0 {
-            let n = (used - payload.len()).min(ELEMENT_BYTES - 1);
-            ensure!(
-                element[0] == 0 && element[1 + n..].iter().all(|&b| b == 0),
-                "invalid blob element or padding"
-            );
-            values.push(Fr::from_be_bytes_mod_order(element));
-            payload.extend_from_slice(&element[1..1 + n]);
-        }
-        Ok(BoundBlob {
-            point: encode(point),
-            claim: encode(evaluate(&values, point)),
-            payload,
-        })
+        payload.extend_from_slice(&element[1..1 + n]);
     }
-}
-
-fn encode(value: Fr) -> [u8; 32] {
-    value
-        .into_bigint()
-        .to_bytes_be()
-        .try_into()
-        .expect("BLS scalar width")
-}
-
-// Barycentric evaluation in Ethereum's bit-reversed order.
-fn evaluate(values: &[Fr], point: Fr) -> Fr {
-    let omega = Fr::get_root_of_unity(ELEMENTS as u64).expect("4096th root of unity");
-    let mut roots = vec![Fr::ZERO; ELEMENTS];
-    let mut root = Fr::ONE;
-    for i in 0..ELEMENTS {
-        let index = i.reverse_bits() >> (usize::BITS - ELEMENTS.ilog2());
-        if point == root {
-            return values[index];
-        }
-        roots[index] = root;
-        root *= omega;
-    }
-    let mut denominators: Vec<_> = roots.iter().map(|&r| point - r).collect();
-    batch_inversion(&mut denominators);
-    let sum: Fr = values
-        .iter()
-        .zip(roots)
-        .zip(denominators)
-        .map(|((&v, r), inv)| v * r * inv)
-        .sum();
-    sum * (point.pow([ELEMENTS as u64]) - Fr::ONE) / Fr::from(ELEMENTS as u64)
+    ensure!(
+        blob_versioned_hash(blob)? == expected,
+        "Blob KZG commitment differs from versioned hash"
+    );
+    Ok(payload)
 }
 
 pub const SEGMENT_CONTEXT_BYTES: usize = 136;
 
 /// Public context for a single-blob segment: network, settlement, BatchID,
-/// position, versioned hash and encoded length. Outputs append z/y and the record stream digest.
-pub fn segment_public_values(context: &[u8], blob: &[u8; BLOB_BYTES]) -> Result<Vec<u8>> {
+/// position, versioned hash and encoded length. Append the record stream digest.
+pub fn segment_public_values(
+    schedule: metis_protocol::ReplaySchedule<'_>,
+    context: &[u8],
+    manifest: &manifest::BatchManifest,
+    blob: &[u8; BLOB_BYTES],
+) -> Result<Vec<u8>> {
     ensure!(
         context.len() == SEGMENT_CONTEXT_BYTES,
-        "invalid opening context"
+        "invalid segment context"
     );
-    let pos = Position {
-        network: context[..32].try_into()?,
-        settlement: context[32..64].try_into()?,
-        batch: context[64..96].try_into()?,
-        index: u32::from_be_bytes(context[96..100].try_into()?),
-    };
+    ensure!(
+        context[..32] == schedule.network().0 && context[96..100] == [0; 4],
+        "unexpected segment network or position"
+    );
     let encoded_len = u32::from_be_bytes(context[132..].try_into()?) as usize;
-    let bound = pos.bind(blob, context[100..132].try_into()?, encoded_len)?;
-    let header = bound
-        .payload
-        .get(..26)
-        .ok_or_else(|| anyhow::anyhow!("short segment header"))?;
+    ensure!(
+        encoded_len >= 26 && u64::try_from(encoded_len)? == manifest.encoded_length,
+        "unexpected segment extent"
+    );
+    // The entire segment header fits in the payload of the first field.
+    // bind_replay_with authenticates this same Blob and all remaining data.
+    let header = &blob[1..27];
     let segment_bytes = u32::from_le_bytes(header[..4].try_into()?);
     let frame_bytes = u64::from_le_bytes(header[18..26].try_into()?);
     ensure!(
@@ -130,15 +76,22 @@ pub fn segment_public_values(context: &[u8], blob: &[u8; BLOB_BYTES]) -> Result<
     );
     use ssz::Encode;
     let mut records = Keccak256::new();
-    manifest::visit_proven_stream(&bound.payload, manifest::MAX_BATCH_BYTES, |record| {
-        let raw = record.as_ssz_bytes();
-        records.update(u32::try_from(raw.len())?.to_le_bytes());
-        records.update(raw);
-        Ok(())
-    })?;
+    manifest.bind_replay_with(
+        schedule,
+        B256::from_slice(&context[64..96]),
+        (
+            &[B256::from_slice(&context[100..132])],
+            std::slice::from_ref(blob),
+        ),
+        manifest::MAX_BATCH_BYTES,
+        |record| {
+            let raw = record.as_ssz_bytes();
+            records.update(u32::try_from(raw.len())?.to_le_bytes());
+            records.update(raw);
+            Ok(())
+        },
+    )?;
     let mut public = context.to_vec();
-    public.extend_from_slice(&bound.point);
-    public.extend_from_slice(&bound.claim);
     public.extend_from_slice(records.finalize().as_slice());
     Ok(public)
 }
@@ -229,29 +182,66 @@ mod tests {
             "../../../spec/testvectors/da/blob-position.json"
         ))
         .unwrap();
-        let hash = |name: &str| -> [u8; 32] {
-            hex::decode(vector[name].as_str().unwrap().strip_prefix("0x").unwrap())
-                .unwrap()
-                .try_into()
-                .unwrap()
-        };
-        let pos = Position {
-            network: hash("network"),
-            settlement: hash("settlement"),
-            batch: hash("batch"),
-            index: vector["index"].as_u64().unwrap() as u32,
-        };
+        let hash: B256 = serde_json::from_value(vector["versionedHash"].clone()).unwrap();
         let mut blob = [0; BLOB_BYTES];
         blob[127] = 7;
-        let bound = pos.bind(&blob, hash("versionedHash"), 124).unwrap();
-        assert_eq!(bound.point, hash("z"));
-        assert_eq!(bound.claim, hash("y"));
-        assert_eq!(bound.payload[123], 7);
-        assert!(pos.bind(&blob, hash("versionedHash"), 123).is_err());
-        let mut values = vec![Fr::ZERO; ELEMENTS];
-        values[3] = Fr::from(7);
-        let omega = Fr::get_root_of_unity(ELEMENTS as u64).unwrap();
-        assert_eq!(evaluate(&values, omega.pow([3072])), Fr::from(7));
+        assert_eq!(blob_versioned_hash(&blob).unwrap(), hash);
+        assert_eq!(
+            alloy_primitives::keccak256(blob.as_slice()),
+            serde_json::from_value::<B256>(vector["digest"].clone()).unwrap()
+        );
+        assert_eq!(unpack_blob(&blob, hash, 124).unwrap()[123], 7);
+        assert!(unpack_blob(&blob, hash, 123).is_err());
+        // Corrupting a used payload byte must fail even when padding is canonical.
+        blob[127] ^= 1;
+        assert!(unpack_blob(&blob, hash, 124).is_err());
+        // A valid KZG commitment to an invalid field encoding is insufficient.
+        blob[0] = 1;
+        assert!(unpack_blob(&blob, blob_versioned_hash(&blob).unwrap(), 124).is_err());
+    }
+
+    #[test]
+    fn single_blob_can_expand_beyond_blob_capacity() -> anyhow::Result<()> {
+        use metis_protocol::normal::ReplayRecord;
+        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+        use ssz::{Decode, Encode};
+        let signed =
+            ReplayRecord::from_ssz_bytes(include_bytes!("../../../spec/testvectors/normal.ssz"))
+                .unwrap();
+        let record = signed.replay_inputs().as_ssz_bytes();
+        let framed = [&u32::try_from(record.len())?.to_le_bytes()[..], &record].concat();
+        let count = CAPACITY / framed.len() + 1;
+        let raw = framed.repeat(count);
+        let compressed = compress_to_vec(raw.as_slice(), CompressionLevel::Fastest);
+        let mut segments = Vec::new();
+        segments.extend(1u16.to_le_bytes());
+        segments.extend(u32::try_from(count)?.to_le_bytes());
+        segments.extend(u64::try_from(raw.len())?.to_le_bytes());
+        segments.extend(u64::try_from(compressed.len())?.to_le_bytes());
+        segments.extend(compressed);
+        let stream = manifest::encode_proven_stream(&segments, &Default::default())?;
+        assert!(raw.len() > CAPACITY && stream.len() <= CAPACITY);
+        let mut blob = [0; BLOB_BYTES];
+        for (field, bytes) in blob
+            .as_chunks_mut::<32>()
+            .0
+            .iter_mut()
+            .zip(stream.chunks(31))
+        {
+            field[1..1 + bytes.len()].copy_from_slice(bytes);
+        }
+        // Duplicate records exercise decompression only. They cannot form a
+        // consecutive Batch, so test the authenticated carrier before its fold.
+        let payload = unpack_blob(&blob, blob_versioned_hash(&blob)?, stream.len())?;
+        let mut records = Keccak256::new();
+        manifest::visit_proven_stream(&payload, manifest::MAX_BATCH_BYTES, |record| {
+            let bytes = record.as_ssz_bytes();
+            records.update(u32::try_from(bytes.len())?.to_le_bytes());
+            records.update(bytes);
+            Ok(())
+        })?;
+        assert_eq!(records.finalize(), alloy_primitives::keccak256(raw));
+        Ok(())
     }
 
     #[test]

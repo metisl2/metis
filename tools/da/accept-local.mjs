@@ -1,3 +1,9 @@
+import {
+  batchCommitment,
+  replayCommitment,
+  rangePublicationCommitment,
+} from "@metisl2/sdk/settlement";
+import { batchID, encodeManifest, packedManifest } from "./manifest.mjs";
 import { beaconPreset } from "../l1/preset.mjs";
 // Pin a native replay result on the isolated development verifier, then submit as the separate Prover.
 import { parseProtocolJSON, stringifyProtocolJSON } from "./protocol-json.mjs";
@@ -6,6 +12,7 @@ import { verifyRangeHistory } from "./range-history.mjs";
 import { saveTask } from "../genesis/registration-task.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import {
   createPublicClient,
@@ -19,10 +26,16 @@ import {
   parseEventLogs,
   stringToHex,
   size,
-  concatHex,
 } from "viem";
 import { mnemonicToAccount } from "viem/accounts";
-const [work, name, fork = name, resume] = process.argv.slice(2);
+import { parseArgs } from "node:util";
+const {
+  positionals: [work, name, fork = name],
+  values: { resume, "proof-config-hash": selectedConfig },
+} = parseArgs({
+  allowPositionals: true,
+  options: { resume: { type: "boolean" }, "proof-config-hash": { type: "string" } },
+});
 const json = (p) => parseProtocolJSON(readFileSync(p));
 const load = (p) => json(join(work, p));
 const { el0 } = json(process.env.METIS_L1_SOURCES ?? join(work, "sources.json"));
@@ -41,14 +54,69 @@ const account = (i) =>
   });
 const abi = (n) => json("contracts/out/" + n + ".sol/" + n + ".json").abi;
 const settlement = { address: route.address, abi: abi("L1Settlement") };
-const { Target, Prepared, Parent, Post, ParentOutbox, PostOutbox, Openings, PackedOpenings } = load(
-  name + ".inputs.json",
+const inputs = load(name + ".inputs.json");
+const { Target, Prepared, Parent, Post, ParentOutbox, PostOutbox } = inputs;
+const m = Prepared[0].Manifest;
+const last = Prepared.at(-1).Manifest;
+const batches = Prepared.map(({ ID }) => ID);
+const bitmaps = Prepared.map(({ ID, Manifest, BlobVersionedHashes }, i) => {
+  assert.equal(batchID(encodeManifest(Manifest)), ID);
+  assert.equal(Manifest.networkInstanceId, route.network);
+  assert.equal(blobHashRoot(BlobVersionedHashes), Manifest.blobHashesRoot);
+  if (i !== 0) {
+    const prev = Prepared[i - 1].Manifest;
+    assert.equal(BigInt(Manifest.startHeight), BigInt(prev.endHeight) + 1n);
+    assert.equal(Manifest.parentBlockId, prev.lastBlockId);
+    assert.ok(Manifest.startExecutionTime >= prev.endExecutionTime);
+  }
+  return (1n << BigInt(BlobVersionedHashes.length)) - 1n;
+});
+const range = packedManifest({
+  ...m,
+  endHeight: last.endHeight,
+  endExecutionTime: last.endExecutionTime,
+}).range;
+assert.equal(inputs.Range, range);
+assert.equal(inputs.BatchCommitment, batchCommitment(batches));
+assert.equal(
+  inputs.ReplayCommitment,
+  replayCommitment(Prepared.map((p) => p.Manifest.replayCommitment)),
 );
-const m = Prepared.Manifest;
-const hashes = Prepared.BlobVersionedHashes;
-assert.equal(blobHashRoot(hashes), m.blobHashesRoot);
+assert.equal(inputs.RangePublicationCommitment, rangePublicationCommitment(range, bitmaps));
+const blobCount = Prepared.reduce((sum, p) => sum + p.BlobVersionedHashes.length, 0);
+// Recompute the Blob commitments and decode the actual bytes independently
+// of the exporter. The local fixture below only substitutes for a proof.
+const verified = JSON.parse(
+  execFileSync(
+    "cargo",
+    [
+      "run",
+      "--locked",
+      "--quiet",
+      "-p",
+      "metis-da-blob",
+      "--bin",
+      "verify-da",
+      "--",
+      join(work, name + ".inputs.json"),
+      join(work, name + ".blobs"),
+    ],
+    { encoding: "utf8" },
+  ),
+);
+assert.deepEqual(verified, {
+  network: route.network,
+  batches,
+  range,
+  blobCount,
+  batchCommitment: inputs.BatchCommitment,
+  replayCommitment: inputs.ReplayCommitment,
+  rangePublicationCommitment: inputs.RangePublicationCommitment,
+});
+assert.equal(Parent.BlockID, m.parentBlockId);
+assert.equal(Post.BlockID, last.lastBlockId);
 assert.equal(Target.Instance, route.instance);
-assert.equal(Target.Profile, route.settlementProfile);
+assert.equal(m.networkInstanceId, route.network);
 assert.equal(Target.Address.toLowerCase(), route.address.toLowerCase());
 assert.equal(Target.GenesisHash, route.genesisHash);
 assert.equal(Number(Target.ChainID), chain.id);
@@ -64,52 +132,81 @@ const anchor = (h, outbox) => ({
 const read = (functionName, args = []) =>
   reader.readContract({ ...settlement, functionName, args });
 const registration = load(
-  resume === "--resume" ? name + ".checkpoint.json" : "window/settlement-" + fork + ".json",
+  resume ? name + ".checkpoint.json" : "window/settlement-" + fork + ".json",
 );
-await verifyRangeHistory(work, name, load(name + ".inputs.json").Facts, registration);
+await verifyRangeHistory(work, name, inputs.Facts, registration);
 const checkpoint = registration.id;
-const positions = Openings.map(({ Z, Y }, i) => [i, hashes[i], Z, Y]);
 const domain = (s) => keccak256(stringToHex(s));
+// Use the historical version selected by both real endpoints. The contract reconstructs the
+// same 896 bytes internally, independently of the caller and of the current L1 timestamp.
+const version = await read("versionAt", [m.startExecutionTime]);
+assert.equal(version, await read("versionAt", [last.endExecutionTime]));
+const registeredHistoryVersion = await reader.readContract({
+  address: route.registry,
+  abi: abi("HistoryRegistry"),
+  functionName: "checkpointVersions",
+  args: [checkpoint],
+});
+assert.equal(registeredHistoryVersion, registration.registration.HistoryVersion);
+const previous = resume
+  ? await reader.getContractEvents({
+      ...settlement,
+      eventName: "RangeAccepted",
+      args: { batchCommitment: inputs.BatchCommitment },
+      fromBlock: BigInt(route.fromBlock),
+      strict: true,
+    })
+  : [];
+assert(previous.length <= 1);
+// A restart after inclusion must recover the actual historical key even if
+// governance has since disabled it. New proofs always need a live approval.
+const proofConfigHash =
+  previous[0]?.args.proofConfigHash ??
+  selectedConfig ??
+  load("settlement-deployment/plan.json").config.proofConfigHash;
+const [verifier, protocolVersion, historyVersion, enabled] = await read("proofConfigs", [
+  proofConfigHash,
+]);
+assert.equal(protocolVersion, version);
+assert.equal(historyVersion, registeredHistoryVersion);
+if (!previous.length) assert.equal(enabled, true);
+for (const [index, id] of batches.entries())
+  assert.equal(await read("publishedBitmap", [id]), bitmaps[index]);
+const scheduleCommitment = await read("scheduleCommitments", [version]);
 const values = {
   network: m.networkInstanceId,
   instance: route.instance,
-  profile: Target.Profile,
-  batch: Prepared.ID,
-  replay: m.replayCommitment,
-  openings: keccak256(
-    encodeAbiParameters(parseAbiParameters("bytes32,(uint32,bytes32,bytes32,bytes32)[]"), [
-      domain("METIS_OPENINGS_V1"),
-      positions,
-    ]),
-  ),
+  proofConfigHash,
+  scheduleCommitment,
+  batchCommitment: inputs.BatchCommitment,
+  replayCommitment: inputs.ReplayCommitment,
+  rangePublicationCommitment: inputs.RangePublicationCommitment,
   historyCheckpointID: checkpoint,
   parent: anchor(Parent, ParentOutbox),
   post: anchor(Post, PostOutbox),
 };
-const previous =
-  resume === "--resume"
-    ? await reader.getContractEvents({
-        ...settlement,
-        eventName: "RangeAccepted",
-        args: { batch: Prepared.ID },
-        fromBlock: BigInt(route.fromBlock),
-        strict: true,
-      })
-    : [];
-assert(previous.length <= 1);
 if (!previous.length) assert.deepEqual(await read("currentAnchor"), values.parent);
 const types = settlement.abi.find((v) => v.name === "acceptRange").inputs;
+const postType = types[1].components.find((c) => c.name === "post");
 const valuesType = {
   type: "tuple",
   components: [
-    ...["network", "instance", "profile", "batch", "replay", "openings", "historyCheckpointID"].map(
-      (name) => ({ type: "bytes32", name }),
-    ),
-    { ...types[3], name: "parent" },
-    types[3],
+    ...[
+      "network",
+      "instance",
+      "proofConfigHash",
+      "scheduleCommitment",
+      "batchCommitment",
+      "replayCommitment",
+      "rangePublicationCommitment",
+      "historyCheckpointID",
+    ].map((name) => ({ type: "bytes32", name })),
+    { ...postType, name: "parent" },
+    postType,
   ],
 };
 const publicValues = encodeAbiParameters([valuesType], [values]);
+assert.equal(size(publicValues), 896);
 const proof = keccak256(publicValues);
 async function send(contract, signer, functionName, args) {
   const hash = await wallet.writeContract({
@@ -127,20 +224,18 @@ async function send(contract, signer, functionName, args) {
   return receipt;
 }
 if (!previous.length)
-  await send({ address: route.rangeVerifier, abi: abi("DevelopmentProofFixtures") }, 0, "pin", [
+  await send({ address: verifier, abi: abi("DevelopmentProofFixtures") }, 0, "pin", [
     publicValues,
     proof,
   ]);
-const packedOpenings = concatHex(
-  Openings.flatMap(({ Z, Y, Commitment, Proof }) => {
-    assert.equal(size(Commitment), 48);
-    assert.equal(size(Proof), 48);
-    return [Z, Y, Commitment, Proof];
-  }),
-);
-assert.equal(packedOpenings, PackedOpenings);
-assert.equal(await read("publishedBitmap", [Prepared.ID]), (1n << BigInt(hashes.length)) - 1n);
-const args = [m, packedOpenings, checkpoint, values.post, proof];
+const claim = {
+  batches,
+  range,
+  replayCommitment: inputs.ReplayCommitment,
+  historyCheckpointID: checkpoint,
+  post: values.post,
+};
+const args = [proofConfigHash, claim, proof];
 const receipt = previous.length
   ? await reader.getTransactionReceipt({ hash: previous[0].transactionHash })
   : await send(settlement, 1, "acceptRange", args);
@@ -153,28 +248,38 @@ const [acceptance] = parseEventLogs({
 assert.deepEqual(acceptance.args.parent, values.parent);
 assert.deepEqual(acceptance.args.post, values.post);
 const included = await reader.getTransaction({ hash: receipt.transactionHash });
-if (previous.length) {
-  assert.equal(
-    included.input,
-    encodeFunctionData({ abi: settlement.abi, functionName: "acceptRange", args }),
-  );
+assert.equal(
+  included.input,
+  encodeFunctionData({ abi: settlement.abi, functionName: "acceptRange", args }),
+);
+assert.equal(size(included.input), 4 + 32 * (19 + batches.length + Math.ceil(size(proof) / 32)));
+assert.deepEqual(acceptance.args.batches, batches);
+assert.equal(acceptance.args.batchCommitment, inputs.BatchCommitment);
+assert.equal(acceptance.args.start, BigInt(m.startHeight));
+assert.equal(acceptance.args.end, BigInt(last.endHeight));
+for (const part of Prepared.slice(0, -1)) {
+  await assert.rejects(read("readAcceptedRecord", [part.Manifest.endHeight]), /InvalidRange/);
 }
-const [record, id] = await read("readAcceptedRecord", [m.endHeight]);
+const [record, id] = await read("readAcceptedRecord", [last.endHeight]);
 assert.deepEqual(record.postAnchor, values.post);
+assert.equal(record.proofConfigHash, proofConfigHash);
+assert.equal(acceptance.args.proofConfigHash, proofConfigHash);
+assert.equal(record.batchCommitment, inputs.BatchCommitment);
 const acceptedID = keccak256(
   encodeAbiParameters(
-    [...parseAbiParameters("bytes32,bytes32,bytes32,bytes32,bytes32"), types[3]],
+    [...parseAbiParameters("bytes32,bytes32,bytes32,bytes32,bytes32"), postType],
     [
       domain("METIS_ACCEPTED_V1"),
       values.network,
       values.instance,
-      Prepared.ID,
-      values.profile,
+      inputs.BatchCommitment,
+      record.proofConfigHash,
       values.post,
     ],
   ),
 );
 assert.equal(id, acceptedID);
+assert.equal(acceptance.args.acceptedID, acceptedID);
 const block = await reader.getBlock({ blockHash: receipt.blockHash });
 const authority = load("source/authority.json");
 const slot =
@@ -187,9 +292,12 @@ saveTask(
   join(work, name + ".accepted.json"),
   {
     acceptedID,
+    proofConfigHash,
     publicValues,
     proof,
     checkpoint,
+    historyCheckpoint: registration.registration,
+    registeredHistoryVersion,
     blockHash: block.hash,
     transactionHash: receipt.transactionHash,
     nonce: included.nonce,
@@ -197,9 +305,14 @@ saveTask(
     proofBytes: size(proof),
     gasUsed: receipt.gasUsed,
     blockGasLimit: block.gasLimit,
-    openingCount: Openings.length,
+    batches,
+    blobCount,
+    range,
+    batchCommitment: inputs.BatchCommitment,
+    replayCommitment: inputs.ReplayCommitment,
+    rangePublicationCommitment: inputs.RangePublicationCommitment,
     slot: String(slot),
-    height: m.endHeight,
+    height: last.endHeight,
   },
   stringifyProtocolJSON,
 );

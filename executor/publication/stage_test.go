@@ -23,7 +23,7 @@ func TestStageRootVector(t *testing.T) {
 	}
 	v, err := jsonfile.Read[struct {
 		Accepted             checkpoint.VerifiedAccepted
-		Profile, AcceptedID  common.Hash
+		AcceptedID           common.Hash
 		Account, Count, Root []hexutil.Bytes
 		Manifest             Manifest
 		Objects              map[string]hexutil.Bytes
@@ -44,7 +44,7 @@ func TestStageRootVector(t *testing.T) {
 	stage := filepath.Join(path, "objects")
 	manifest := filepath.Join(stage, "manifests", v.Manifest.RootRef.Hex()+".json")
 	inbox := filepath.Join(path, "inbox")
-	record := v.Accepted.RecordABI(v.Profile)
+	record := v.Accepted.RecordABI()
 	// Interrupt at the Inbox handoff after the immutable objects and manifest.
 	if err := os.WriteFile(inbox, nil, 0600); err != nil {
 		t.Fatal(err)
@@ -66,6 +66,12 @@ func TestStageRootVector(t *testing.T) {
 	m, err := jsonfile.Read[Manifest](manifest)
 	if err != nil || m != v.Manifest {
 		t.Fatalf("staged manifest = %+v, %v", m, err)
+	}
+	alternate := m
+	alternate.TileFormatVersion++
+	ref := alternate.refBytes()
+	if tagged("ROOT_REF", ref) == m.RootRef || !bytes.Equal(ref[:32], m.RootIdentity[:]) || !bytes.Equal(ref[64:], m.Evidence[:]) || alternate.Tree != m.Tree {
+		t.Fatal("tile format must isolate RootRefs and retain the on-chain identity")
 	}
 	for key, expected := range v.Objects {
 		raw, err := os.ReadFile(filepath.Join(stage, key))

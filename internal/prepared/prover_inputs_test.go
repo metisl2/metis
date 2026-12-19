@@ -11,10 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ethereum/go-ethereum/common"
-
 	"github.com/metisl2/metis/da"
-	"github.com/metisl2/metis/internal/jsonfile"
+
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -27,7 +25,7 @@ func TestPreparedProverInputs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f, err := jsonfile.Read[struct{ BlockDomain common.Hash }]("../../spec/testvectors/da/segment/manifest.json")
+	schedule, err := protocol.NewSchedule(protocol.ProtocolV1, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,7 +34,7 @@ func TestPreparedProverInputs(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = a.Close() }()
-	p, err := a.Collect(t.Context(), record.Open.Parent, da.SettlementTarget{}, protocol.BlockIDDomain(f.BlockDomain), da.CollectionPolicy{Through: 1, MaxWait: time.Minute}, func(context.Context, uint64) ([]byte, error) { return raw, nil })
+	p, err := a.Collect(t.Context(), record.Open.Parent, da.SettlementTarget{}, schedule, da.CollectionPolicy{Through: 1, MaxWait: time.Minute}, func(context.Context, uint64) ([]byte, error) { return raw, nil })
 	if err != nil {
 		t.Fatal(err)
 	}

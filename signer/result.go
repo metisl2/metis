@@ -36,8 +36,8 @@ func DecodeResultMaterials(header, raw []byte) (*ResultMaterials, error) {
 	if err != nil {
 		return nil, errors.Join(storage.ErrConflictingSigningIntent, err)
 	}
-	policy := protocol.SignaturePolicyFor(replay.Open.ProtocolProfile)
-	if err := replay.VerifyKeyRevealWitnesses(policy, protocol.NetworkInstanceID(replay.Open.Instance), saved.Record.KeyRevealWitnesses); err != nil {
+	policy := protocol.ImplementedAlgorithms()
+	if err := replay.VerifyKeyRevealWitnesses(policy, protocol.NetworkInstanceID(replay.Open.NetworkInstanceID), saved.Record.KeyRevealWitnesses); err != nil {
 		return nil, errors.Join(storage.ErrConflictingSigningIntent, err)
 	}
 	return &saved, nil
@@ -106,7 +106,7 @@ func validateResultBody(r *protocol.Record) error {
 	if err != nil {
 		return err
 	}
-	if h.NetworkID != o.Instance || h.Height != o.Height || h.ParentID != o.Parent.BlockID || root != h.BodyRoot || len(r.Signature) != 0 {
+	if h.ExecutionTime != o.ExecutionTime || h.Time < h.ExecutionTime || h.NetworkInstanceID != o.NetworkInstanceID || h.Height != o.Height || h.ParentID != o.Parent.BlockID || root != h.BodyRoot || len(r.Signature) != 0 {
 		return errors.New("result differs from signing context or BodyRoot")
 	}
 	openRoot, err := protocol.HashTreeRoot(&r.Open)
@@ -120,7 +120,7 @@ func validateResultBody(r *protocol.Record) error {
 	predicate := r.Body.Predicate
 	if r.Body.OpenRoot != openRoot || r.Body.SelectionRoot != selection || r.Body.Payload != common.Hash(r.Winner.Bid.Payload) ||
 		h.ExecutionHash != r.Body.ExecutionHash || h.Time <= o.Parent.Time ||
-		h.Kind == uint8(protocol.Normal) && (predicate != 0 || h.Time < o.ExecutionTime) ||
+		h.Kind == uint8(protocol.Normal) && predicate != 0 ||
 		h.Kind == uint8(protocol.NoReveal) && predicate != 0 ||
 		h.Kind == uint8(protocol.InvalidPayload) && !r.Body.InvalidPayloadPredicate() ||
 		h.Kind < uint8(protocol.Normal) || h.Kind > uint8(protocol.InvalidPayload) {
@@ -194,14 +194,14 @@ func (s *Signer) completedSelection(height uint64) (*protocol.Record, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !ok || *open != r.Open || open.ValidatorKeyID != s.publicKey.ID(protocol.NetworkInstanceID(open.Instance)) {
+	if !ok || *open != r.Open || open.ValidatorKeyID != s.publicKey.ID(protocol.NetworkInstanceID(open.NetworkInstanceID)) {
 		return nil, storage.ErrConflictingSigningIntent
 	}
 	digest, err := protocol.SigningDigest(protocol.SelectionSigning, &r.Selection)
 	if err != nil || request != signingRequestID(open.ValidatorKeyID, digest) {
 		return nil, storage.ErrConflictingSigningIntent
 	}
-	if err := protocol.SignaturePolicyFor(open.ProtocolProfile).VerifyDigest(digest, *signed, s.publicKey); err != nil {
+	if err := s.schedule.Rules(open.ProtocolVersion).Signing.VerifyDigest(digest, *signed, s.publicKey); err != nil {
 		return nil, errors.Join(storage.ErrInvalidStoredSignature, err)
 	}
 	return r, nil
@@ -277,11 +277,11 @@ var errIncompleteNotice = errors.New("recovery signing responsibility is incompl
 
 // An unsigned Notice can normally be resumed. A sealed Result already
 // depends on its exact completed signing duty, even with a cached authorization.
-func (s *Signer) checkSealedNotice(height uint64, recovery protocol.DeliveryRecovery) error {
+func (s *Signer) checkSealedNotice(height uint64, version protocol.ProtocolVersion, recovery protocol.DeliveryRecovery) error {
 	if recovery.Notice == nil {
 		return nil
 	}
-	notice, err := s.completedNotice(height, recovery.RecoveryRound)
+	notice, err := s.verifyStoredNotice(height, recovery.RecoveryRound, version)
 	if errors.Is(err, errIncompleteNotice) {
 		return errors.Join(storage.ErrConflictingSigningIntent, err)
 	}
@@ -312,6 +312,21 @@ func (s *Signer) NoticeIntent(height, round uint64) (*protocol.RecoveryNotice, e
 }
 
 func (s *Signer) completedNotice(h, round uint64) (*protocol.SignedRecoveryNotice, error) {
+	selected, err := s.completedSelection(h)
+	if err != nil {
+		return nil, err
+	}
+	notice, err := s.verifyStoredNotice(h, round, selected.Open.ProtocolVersion)
+	if err != nil {
+		return nil, err
+	}
+	if err = checkNoticeBinding(selected, &notice.Notice); err != nil {
+		return nil, err
+	}
+	return notice, nil
+}
+
+func (s *Signer) verifyStoredNotice(h, round uint64, version protocol.ProtocolVersion) (*protocol.SignedRecoveryNotice, error) {
 	notice, err := s.NoticeIntent(h, round)
 	if err != nil {
 		return nil, err
@@ -325,7 +340,7 @@ func (s *Signer) completedNotice(h, round uint64) (*protocol.SignedRecoveryNotic
 	}
 	// A matching copy in Result materials is not proof of a valid signature.
 	// Callers separately bind this Notice to the original Open and Selection.
-	policy := protocol.SignaturePolicyFor(common.Hash(notice.SourceProtocolProfileID))
+	policy := s.schedule.Rules(version).Signing
 	if err := protocol.VerifySignature(policy, protocol.NoticeSigning, notice, *sig, s.publicKey); err != nil {
 		return nil, errors.Join(storage.ErrConflictingSigningIntent, err)
 	}
@@ -371,7 +386,7 @@ func (s *Signer) checkReplayAuthorization(r *protocol.ReplayRecord, sealed *Resu
 		if required.RecoveryRound != round || required.WindowStart(r.Selection) != r.Body.DecisionWindowStart {
 			return storage.ErrConflictingSigningIntent
 		}
-		if err := s.checkSealedNotice(h, *required); err != nil {
+		if err := s.checkSealedNotice(h, r.Open.ProtocolVersion, *required); err != nil {
 			return err
 		}
 		notice = required.Notice

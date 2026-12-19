@@ -2,7 +2,11 @@
 
 Article numbers are sequential within this specification.
 
-The definition of the joint transformation of consensus and execution, role permissions, funding, and cross-component agreements under the native protocol. Production activation is verified based on the applicable Activated Profile and the [independent release access control](verification.md#104-independent-publishing-access-control). [Design audit index](../README.md) / [Specification Responsibilities](../protocol/architecture.md#04-implementation-and-document-boundaries).
+The definition of the joint transformation of consensus and execution, role permissions, funding, and cross-component agreements under the native protocol. Production activation is verified based on the [protocol rules for the authenticated execution time](versions.md) and the [independent release access control](verification.md#104-independent-publishing-access-control). [Design audit index](../README.md) / [Specification Responsibilities](../protocol/architecture.md#04-implementation-and-document-boundaries).
+
+## [Protocol versions and historical execution](versions.md)
+
+Follow the approved Genesis, signed execution time, per-Attempt rules, historical authorization and ordered EL transitions.
 
 ## [Architecture and Trust Boundaries](architecture.md)
 
@@ -19,7 +23,7 @@ The definition of the joint transformation of consensus and execution, role perm
 
 ## [Rights, Rewards, and Cross-domain Funds](accounting.md)
 
-- [4. Consensus State, Bonds, Rewards and Cross-domain Funds](accounting.md#4-consensus-state-bonds-rewards-and-cross-domain-funds)
+- [4. Consensus state, principal and rewards](accounting.md#4-consensus-state-principal-and-rewards)
 
 ## [Characters, Genesis and Upgrades](governance.md)
 

@@ -203,7 +203,7 @@ func TestJournalOnGeth(t *testing.T) {
 	}
 	m := open()
 	defer func() { _ = m.Close() }()
-	intent := Intent{Purpose: "execute", Authorization: common.HexToHash("0x01"), Profile: common.HexToHash("0x03"), Messages: []common.Hash{common.HexToHash("0x02")}}
+	intent := Intent{Purpose: "execute", Authorization: common.HexToHash("0x01"), ProtocolVersion: 1, Messages: []common.Hash{common.HexToHash("0x02")}}
 	tx := func(n uint64, recipient common.Address) *types.Transaction {
 		return types.NewTx(&types.DynamicFeeTx{ChainID: chainID, Nonce: n, Gas: 50000, GasFeeCap: big.NewInt(3 * params.GWei), GasTipCap: big.NewInt(params.GWei), To: &recipient, Value: big.NewInt(9)})
 	}
@@ -556,7 +556,7 @@ func (l *lostResponse) DACharge(context.Context, common.Hash, common.Hash, *big.
 }
 
 func testApproval() *SpendingApproval {
-	return &SpendingApproval{Expires: time.Now().Add(time.Hour), Balance: big.NewInt(params.Ether), Daily: big.NewInt(params.Ether), Cumulative: big.NewInt(params.Ether), MinimumBalance: new(big.Int), DA: &DAQuote{Parent: common.Hash{1}, Profile: common.Hash{1}, EstimateWei: new(big.Int), ReserveWei: new(big.Int), EstimatedNetworkFeeWei: new(big.Int)}}
+	return &SpendingApproval{Expires: time.Now().Add(time.Hour), Balance: big.NewInt(params.Ether), Daily: big.NewInt(params.Ether), Cumulative: big.NewInt(params.Ether), MinimumBalance: new(big.Int), DA: &DAQuote{ExecutionTime: 1, Parent: common.Hash{1}, ProtocolVersion: 1, EstimateWei: new(big.Int), ReserveWei: new(big.Int), EstimatedNetworkFeeWei: new(big.Int)}}
 }
 
 func (l *lostResponse) BlockByNumber(ctx context.Context, n *big.Int) (*types.Block, error) {
@@ -597,7 +597,7 @@ func TestPreviewPendingAttribution(t *testing.T) {
 	signer := signing.Transaction{Key: local}
 	m, err := Open(dir, d, chain, signer, approve)
 	check(err)
-	intent := Intent{Purpose: "execute", Profile: common.Hash{1}, Authorization: common.Hash{2}, Messages: []common.Hash{{3}}}
+	intent := Intent{Purpose: "execute", ProtocolVersion: 1, Authorization: common.Hash{2}, Messages: []common.Hash{{3}}}
 	tx := types.NewTx(&types.DynamicFeeTx{ChainID: id, Nonce: 7, Gas: params.TxGas, GasTipCap: big.NewInt(params.GWei), GasFeeCap: big.NewInt(3 * params.GWei), To: &sender})
 	hash, err := m.Submit(ctx, v, intent, tx, false)
 	check(err)
@@ -669,7 +669,7 @@ func TestPreviewAfterEthereumReorg(t *testing.T) {
 	signer := signing.Transaction{Key: local}
 	m, err := Open(dir, d, chain, signer, approve)
 	check(err)
-	intent := Intent{Purpose: "execute", Profile: common.Hash{1}, Authorization: common.Hash{2}, Messages: []common.Hash{{3}}}
+	intent := Intent{Purpose: "execute", ProtocolVersion: 1, Authorization: common.Hash{2}, Messages: []common.Hash{{3}}}
 	call := func(n uint64, to common.Address) *types.Transaction {
 		return types.NewTx(&types.DynamicFeeTx{ChainID: id, Nonce: n, Gas: params.TxGas, GasTipCap: big.NewInt(params.GWei), GasFeeCap: big.NewInt(3 * params.GWei), To: &to})
 	}
@@ -763,14 +763,14 @@ func TestFrozenReservePreviewTransitions(t *testing.T) {
 	m, e := Open(dir, d, chain, signing.Transaction{Key: backend}, approve)
 	check(e)
 	defer func() { _ = m.Close() }()
-	intent := Intent{Purpose: "execute", Profile: common.Hash{1}, Authorization: common.Hash{2}, Messages: []common.Hash{{3}}}
+	intent := Intent{Purpose: "execute", ProtocolVersion: 1, Authorization: common.Hash{2}, Messages: []common.Hash{{3}}}
 	to := common.Address{4}
 	tx := types.NewTx(&types.DynamicFeeTx{ChainID: id, Gas: 50000, GasTipCap: big.NewInt(params.GWei), GasFeeCap: big.NewInt(3 * params.GWei), To: &to})
 	_, e = m.Submit(ctx, v, intent, tx, false)
 	check(e)
 	r, e := m.Record(0)
 	check(e)
-	cancel := Intent{Purpose: CancelPurpose, Cancels: r.ID, Authorization: common.Hash{5}, Profile: intent.Profile, Messages: intent.Messages}
+	cancel := Intent{Purpose: CancelPurpose, Cancels: r.ID, Authorization: common.Hash{5}, ProtocolVersion: intent.ProtocolVersion, Messages: intent.Messages}
 	cancelTx := types.NewTx(&types.DynamicFeeTx{ChainID: id, Gas: params.TxGas, GasTipCap: big.NewInt(2 * params.GWei), GasFeeCap: big.NewInt(5 * params.GWei), To: &sender})
 	// A fresh cancellation has its own reserve. Neither it nor the
 	// original execution can increase that reserve during exact replay.
@@ -920,7 +920,7 @@ func TestResolveExternalFinalityConflict(t *testing.T) {
 	check(err)
 	defer func() { _ = m.Close() }()
 	tx := types.NewTx(&types.DynamicFeeTx{ChainID: id, Gas: params.TxGas, GasTipCap: big.NewInt(params.GWei), GasFeeCap: big.NewInt(3 * params.GWei), To: &sender})
-	intent := Intent{Purpose: "execute", Profile: common.Hash{1}, Authorization: common.Hash{2}, Messages: []common.Hash{{3}}}
+	intent := Intent{Purpose: "execute", ProtocolVersion: 1, Authorization: common.Hash{2}, Messages: []common.Hash{{3}}}
 	local, err := m.Submit(ctx, View{genesis}, intent, tx, false)
 	check(err)
 	node.Commit()
@@ -1000,7 +1000,7 @@ func TestMetisUnknownNonceHistory(t *testing.T) {
 			m := open()
 			defer func() { _ = m.Close() }()
 			tx := types.NewTx(&types.DynamicFeeTx{ChainID: id, Gas: params.TxGas, GasTipCap: big.NewInt(params.GWei), GasFeeCap: big.NewInt(3 * params.GWei), To: &sender})
-			intent := Intent{Purpose: "execute", Profile: common.Hash{1}, Authorization: common.Hash{2}, Messages: []common.Hash{{3}}}
+			intent := Intent{Purpose: "execute", ProtocolVersion: 1, Authorization: common.Hash{2}, Messages: []common.Hash{{3}}}
 			local, err := m.Submit(ctx, genesis, intent, tx, false)
 			check(err)
 			if mode == "external resolution" {
@@ -1122,7 +1122,7 @@ func testSuccessiveForks(t *testing.T, delay bool) {
 	call := func(to common.Address) *types.Transaction {
 		return types.NewTx(&types.DynamicFeeTx{ChainID: id, Gas: params.TxGas, GasTipCap: big.NewInt(params.GWei), GasFeeCap: big.NewInt(3 * params.GWei), To: &to})
 	}
-	intent := Intent{Purpose: "execute", Profile: common.Hash{1}, Authorization: common.Hash{2}, Messages: []common.Hash{{3}}}
+	intent := Intent{Purpose: "execute", ProtocolVersion: 1, Authorization: common.Hash{2}, Messages: []common.Hash{{3}}}
 	local, e := m.Submit(ctx, genesis, intent, call(common.Address{1}), false)
 	check(e)
 	commit := func(to common.Address) {

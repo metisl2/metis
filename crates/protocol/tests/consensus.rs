@@ -13,7 +13,7 @@ use hash::tagged;
 #[path = "support/signature.rs"]
 mod signing;
 use metis_protocol::{
-    BlockIDDomain, Hash, HeaderRoot, derive_block_id, keccak256,
+    Hash, HeaderRoot, ProtocolVersion, addresses, derive_block_id, keccak256,
     normal::{Bid, Head, Input, ReplayRecord},
     payload::{ObjectDescriptor, payload_commitment},
 };
@@ -109,22 +109,11 @@ fn vector(name: &str) -> Vec<u8> {
     HISTORY.read(name).unwrap()
 }
 // Check the frozen development Open against the last committed CL and EL times.
-fn verify_open_context(
-    r: &ReplayRecord,
-    profile: &Value,
-    plan_root: Root,
-    parent_time: u64,
-    execution_time: u64,
-) {
+fn verify_open_context(r: &ReplayRecord, plan_root: Root, parent_time: u64, execution_time: u64) {
     let o = &r.open;
-    assert_eq!(
-        o.protocol_profile.as_slice(),
-        bytes(&profile["ProtocolProfileID"])
-    );
-    assert_eq!(
-        o.execution_profile.as_slice(),
-        bytes(&profile["ExecutionProfileID"])
-    );
+    assert_eq!(o.protocol_version, ProtocolVersion::V1);
+    assert_eq!(r.header.execution_time, o.execution_time);
+    assert!(r.header.time >= r.header.execution_time);
     assert_eq!(o.publication_plan, plan_root);
     assert_eq!(o.parent.time, parent_time);
     assert!(o.open_time >= parent_time && o.attempt > 0);
@@ -134,18 +123,7 @@ fn verify_open_context(
     assert_eq!(o.reveal_window, 2);
     assert_eq!(o.pacing, 1);
     assert_eq!(o.max_candidate_bytes, 1 << 20);
-    assert_eq!(
-        o.height_context,
-        tagged(
-            b"METIS_HEIGHT_CONTEXT",
-            &[
-                &o.parent.as_ssz_bytes(),
-                &o.protocol_profile,
-                &o.execution_profile
-            ]
-        )
-    );
-    assert_eq!(r.header.network_id, o.instance);
+    assert_eq!(r.header.network_instance_id, o.network_instance_id);
 }
 fn verify_decision_window(r: &ReplayRecord) -> Result<u64, &'static str> {
     let start = r.body.decision_window_start;
@@ -203,7 +181,7 @@ fn verify_winner<'a>(
     let auction = tagged(
         b"METIS_AUCTION_ID",
         &[
-            &o.instance,
+            &o.network_instance_id,
             &o.height.to_le_bytes(),
             &o.parent.block_id,
             &o.attempt.to_le_bytes(),
@@ -333,11 +311,8 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
         tree.root().as_slice(),
         bytes(&genesis["ConsensusStateRoot"])
     );
-    let profile: Value =
-        serde_json::from_str(include_str!("../../../genesis/profile.json")).unwrap();
-    let domain = BlockIDDomain(Hash(bytes(&profile["BlockIDDomain"]).try_into().unwrap()));
     let anchor = rows.iter().find(|row| row["Namespace"] == 9).unwrap();
-    let version = bytes(&profile["AuthenticationVersion"]).try_into().unwrap();
+    let version = ProtocolVersion::V1.rules().unwrap().auth_version.0;
     let mut published = initial.value_root(&authority, version).unwrap();
     assert_eq!(published.as_slice(), bytes(&anchor["ValueRoot"]));
     let successor = source.then(|| {
@@ -455,14 +430,14 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
         let plan = planned
             .map(|a| a.value_root(&authority, version).unwrap())
             .unwrap_or(published);
-        verify_open_context(&r, &profile, plan, parent_time, execution_time);
+        verify_open_context(&r, plan, parent_time, execution_time);
         assert_eq!(o.parent.h, h - 1);
         assert_eq!(o.parent.block_id, parent);
         assert_eq!(hdr.parent_id, parent);
         assert_eq!(o.parent.consensus_root, tree.root());
         assert_eq!(o.height, h);
         assert_eq!(hdr.height, h);
-        assert_eq!(o.instance.as_slice(), network);
+        assert_eq!(o.network_instance_id.as_slice(), network);
         assert_eq!(o.parent.e, e);
         assert_eq!(o.parent.execution_hash, execution_hash);
         assert_eq!(o.parent.execution_root, execution_root);
@@ -489,8 +464,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
                 execution_root,
             },
             network.as_slice().try_into().unwrap(),
-            bytes(&profile["ProtocolProfileID"]).try_into().unwrap(),
-            bytes(&profile["ExecutionProfileID"]).try_into().unwrap(),
+            execution_time,
             native.validator(),
             |bid| native.bidder(bid, o.open_time),
         )
@@ -575,7 +549,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
                         Vec::new()
                     };
                     if live && !transactions.is_empty() {
-                        let vault_address = bytes(&profile["SystemAddresses"]["L2OperationsVault"]);
+                        let vault_address = addresses::L2_OPERATIONS_VAULT.as_slice();
                         let rows = rlp_list(&bal);
                         let row = rows
                             .into_iter()
@@ -583,21 +557,22 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
                             .find(|r| rlp_bytes(r[0]) == vault_address)
                             .unwrap();
                         let balances = rlp_list(row[3]);
+                        let envelope_units = o.protocol_version.rules().unwrap().da_envelope_units;
                         for (index, raw) in transactions.iter().enumerate() {
+                            let units = metis_protocol::fees::meter(raw, envelope_units).unwrap();
                             if keccak256(raw).0.as_slice() == expected_transfer {
                                 assert!(h > 2 && !saw_transfer);
                                 assert_eq!(
                                     r.winner.bid.sequencer_index, 1,
                                     "local submitting sequencer won"
                                 );
-                                assert_eq!(metis_protocol::fees::meter(raw).unwrap(), 128);
+                                assert_eq!(units, 128);
                                 saw_transfer = true;
                             }
-                            let fee = U256::from(metis_protocol::fees::meter(raw).unwrap())
-                                * U256::from(da_price);
+                            let fee = U256::from(units) * U256::from(da_price);
                             vault = vault.checked_add(fee).unwrap();
                             if case == NetworkCase::Funds {
-                                vault_authority.apply(&profile, raw, &receipts[index], &mut vault);
+                                vault_authority.apply(raw, &receipts[index], &mut vault);
                             }
                             let change = rlp_list(balances[index]);
                             assert_eq!(decode_exact::<u64>(change[0]).unwrap(), index as u64 + 1);
@@ -756,7 +731,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
             &r.signature,
             &validator,
         );
-        parent = derive_block_id(HeaderRoot(Hash(hdr.tree_hash_root().0)), domain)
+        parent = derive_block_id(HeaderRoot(Hash(hdr.tree_hash_root().0)))
             .0
             .0;
         parent_time = hdr.time;

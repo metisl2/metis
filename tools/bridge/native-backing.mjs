@@ -1,7 +1,7 @@
 import { verifiedCheckpoint, nativeAccepted } from "../da/native.mjs";
+import { historyRules, checkpointRuleFlags } from "../genesis/checkpoint.mjs";
 import { checkpointRecoveryCommand } from "../go-command.mjs";
 import { bridgeSourceDomain, bridgeTreeSlot } from "@metisl2/sdk/bridge";
-import { implementationSlot } from "../da/accepted-layout.mjs";
 // Authenticate the initial native-asset backing before either endpoint prepares a mapping.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -28,7 +28,7 @@ const load = (file) => parseProtocolJSON(readFileSync(file));
 const save = (name, value) => writeFileSync(path(name), JSON.stringify(value));
 const cfg = load(path("bridge.json")),
   m = load(path("source/manifest.json")),
-  a = load("genesis/profile.json").SystemAddresses;
+  a = load("spec/protocol/v1.json").SystemAddresses;
 const approved = load(path("source/commitments.json"));
 const hashes = parseProtocolJSON(
   execFileSync("go", [
@@ -76,9 +76,8 @@ const treeKey = bridgeTreeSlot(
     sourceNetworkInstanceId: authority.genesis,
     targetChainId: BigInt(m.ChainID),
     targetNetworkInstanceId: m.Instance,
-    outboxInstanceId: b.L1OutboxInstance,
-    messageVersion: 1,
-    commitmentVersion: 1,
+    outboxInstanceId: b.L1OutboxInstanceID,
+    bridgeVersion: b.L1BridgeVersion,
     direction: 0,
   }),
 );
@@ -109,8 +108,7 @@ const onL1 = [
   [factory, []],
   [cfg.nativeTransfer, []],
   [cfg.l1Escrow, [escrowFee]],
-  [m.GenericBridge.Hub.Proxy.Account, [treeKey, implementationSlot]],
-  [m.GenericBridge.Hub.Implementation.Account, []],
+  [b.Hub.Account, [treeKey]],
   [m.GenericBridge.L1METISToken, [tokenSupply, balance]],
 ];
 const onL2 = [
@@ -129,12 +127,7 @@ if (endpoint !== "--offline") {
     approved.ExecutionBlockHash,
   );
   const [L1, L2] = await Promise.all([request(l1, l1Hash, onL1), request(l2, l2Hash, onL2)]);
-  const HubImplementation = m.GenericBridge.Hub.Implementation.Account;
-  const HubCode = await l1.request({
-    method: "eth_getCode",
-    params: [HubImplementation, { blockHash: l1Hash, requireCanonical: true }],
-  });
-  save(filename, { L1, L2, HubImplementation, HubCode });
+  save(filename, { L1, L2 });
 }
 const cut = parseProtocolJSON(
   execFileSync(
@@ -144,10 +137,13 @@ const cut = parseProtocolJSON(
       checkpoint,
       "--registration",
       path("accepted-finality", checkpoint + ".registration.json"),
-      "--preset",
-      authority.preset ?? "mainnet",
-      "--gloas-epoch",
-      String(authority.gloasEpoch),
+      ...checkpointRuleFlags(
+        historyRules(
+          authority,
+          authority.genesis,
+          load(path("accepted-finality", checkpoint + ".registration.json")).HistoryVersion,
+        ),
+      ),
       "--accounts",
       path(filename),
       "--route",
@@ -166,18 +162,11 @@ for (const [address] of onL2)
   assert.equal(byAddress(cut.L2, address).CodeHash, byAddress(hashes, address));
 for (const address of [factory, cfg.nativeTransfer])
   assert.equal(byAddress(cut.L1, address).CodeHash, byAddress(hashes, address));
-const hub = byAddress(cut.L1, m.GenericBridge.Hub.Proxy.Account);
-assert.equal(hub.CodeHash, m.GenericBridge.Hub.Proxy.CodeHash);
-assert.equal(
-  BigInt(hub.Words[implementationSlot]),
-  BigInt(m.GenericBridge.Hub.Implementation.Account),
-);
-assert.equal(
-  byAddress(cut.L1, m.GenericBridge.Hub.Implementation.Account).CodeHash,
-  m.GenericBridge.Hub.Implementation.CodeHash,
-);
-assert.equal(BigInt(cut.Escrow), BigInt(cfg.l1Escrow), "historical Hub custody differs");
-const escrow = byAddress(cut.L1, cfg.l1Escrow);
+const hub = byAddress(cut.L1, b.Hub.Account);
+assert.equal(hub.CodeHash, b.Hub.CodeHash);
+assert.equal(BigInt(b.Escrow.Account), BigInt(cfg.l1Escrow), "historical custody differs");
+const escrow = byAddress(cut.L1, b.Escrow.Account);
+assert.equal(escrow.CodeHash, b.Escrow.CodeHash);
 const uint = (acct, key) => BigInt(acct.Words[key]);
 const tree = uint(hub, treeKey);
 assert.equal(BigInt.asUintN(64, tree), BigInt(b.EpochCapacity), "L1 Outbox capacity");

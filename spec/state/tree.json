@@ -1,5 +1,5 @@
 {
-  "profile": "development",
+  "protocolVersion": 1,
   "hash": "Keccak256",
   "domainEncoding": "ASCII right-padded with zero to 32 bytes",
   "domains": {"key":"METIS_STATE_KEY","leaf":"METIS_STATE_LEAF","node":"METIS_STATE_NODE","empty":"METIS_STATE_EMPTY"},

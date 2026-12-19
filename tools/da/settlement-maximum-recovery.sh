@@ -9,7 +9,7 @@ for h in {1..6}; do
   jq -er --argjson h "$h" '.Steps[$h-1].Witness | ltrimstr("0x")' "$work/maximum.json" | xxd -r -p > "$work/history/$h.witness.rlp"
   jq -er --argjson h "$h" '.Steps[$h-1].Record | ltrimstr("0x")' "$work/maximum.json" | xxd -r -p > "$work/history/$h.ssz"
 done
-test "$(wc -c < "$work/history/6.ssz")" -eq 1060149
+test "$(wc -c < "$work/history/6.ssz")" -eq 1060065
 go run ./cmd/metis-node replay signed --network "$work/source" --datadir "$work/producer" --records "$work/history" --through 6 > "$work/head.json"
 node tools/genesis/register-checkpoint.mjs "$work" settlement-gloas
 parent_height=0

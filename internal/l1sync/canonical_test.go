@@ -28,12 +28,15 @@ func TestCanonicalSettlement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// SettlementPublicValues provides the network, route, BatchID and parent/post anchors.
-	var facts [27]common.Hash
+	// SettlementPublicValues provides the network, route, BatchCommitment and parent/post anchors.
+	var facts [28]common.Hash
+	if len(vector.PublicValues) != len(facts)*common.HashLength {
+		t.Fatalf("unexpected SettlementPublicValues length %d", len(vector.PublicValues))
+	}
 	for i := range facts {
 		facts[i] = common.Hash(vector.PublicValues[i*32 : (i+1)*32])
 	}
-	parent, post := facts[7:17], facts[17:]
+	parent, post := facts[8:18], facts[18:]
 	head := func(anchor []common.Hash) protocol.Head {
 		return protocol.Head{H: anchor[0].Big().Uint64(), E: anchor[3].Big().Uint64(),
 			BlockID: anchor[1], ConsensusRoot: anchor[2], ExecutionHash: anchor[4], ExecutionRoot: anchor[5]}
@@ -46,10 +49,10 @@ func TestCanonicalSettlement(t *testing.T) {
 		return raw
 	}
 	r := route{}
-	r.Network, r.Instance, r.SettlementProfile = facts[0], facts[1], facts[2]
-	r.Address, r.Implementation = common.Address{1}, common.Address{2}
-	proxy, impl := hexutil.Bytes{5}, hexutil.Bytes{7}
-	r.ProxyCodeHash, r.ImplementationCodeHash = crypto.Keccak256Hash(proxy), crypto.Keccak256Hash(impl)
+	r.Network, r.Instance = facts[0], facts[1]
+	r.Address = common.Address{1}
+	proxy := hexutil.Bytes{5}
+	r.ProxyCodeHash = crypto.Keccak256Hash(proxy)
 	g := &types.Header{Number: big.NewInt(0), Difficulty: new(big.Int)}
 	h := &types.Header{Number: big.NewInt(1), Difficulty: new(big.Int), ParentHash: g.Hash()}
 	replacement := types.CopyHeader(h)
@@ -59,10 +62,10 @@ func TestCanonicalSettlement(t *testing.T) {
 	auth := l1source.Authority{Genesis: g.Hash(), GloasEpoch: 2, Preset: l1source.Minimal, Chain: &params.ChainConfig{ChainID: big.NewInt(chainID)}}
 	auth.BeaconGenesis.Time, auth.BeaconGenesis.Validators = 10, common.Hash{42}
 	for _, c := range []struct {
-		name, fork, missingMethod                          string
-		genesis, reorg, wrongChain, wrongCode, wrongRecord bool
-		deploymentPending                                  bool
-		wantError                                          string
+		name, fork, missingMethod                                       string
+		genesis, reorg, wrongChain, wrongCode, wrongRecord, wrongConfig bool
+		deploymentPending                                               bool
+		wantError                                                       string
 	}{
 		{name: "Genesis", fork: "fulu", genesis: true},
 		{name: "Fulu Accepted", fork: "fulu"},
@@ -72,7 +75,8 @@ func TestCanonicalSettlement(t *testing.T) {
 		{name: "execution height temporarily missing", fork: "gloas", missingMethod: "eth_getBlockByNumber", wantError: "execution height unavailable"},
 		{name: "deployment not yet visible", fork: "gloas", deploymentPending: true, wantError: "settlement deployment is ahead"},
 		{name: "wrong chain", fork: "fulu", wrongChain: true, wantError: "chain ID"},
-		{name: "wrong implementation", fork: "fulu", wrongCode: true, wantError: "route code"},
+		{name: "wrong proxy runtime", fork: "fulu", wrongCode: true, wantError: "route code"},
+		{name: "substituted proof configuration", fork: "fulu", wrongConfig: true, wantError: "identity mismatch"},
 		{name: "wrong AcceptedID", fork: "fulu", wrongRecord: true, wantError: "identity mismatch"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -87,7 +91,6 @@ func TestCanonicalSettlement(t *testing.T) {
 			p := testL1Pair{chain: []*types.Header{g, h}, fork: replacement, version: c.fork, beaconHash: h.Hash(), beaconSlot: slot}
 			required := rpc.BlockNumberOrHashWithHash(h.Hash(), true)
 			p.rpcReply = func(req testRPCRequest) (any, bool) {
-				param := 1
 				if req.Method == c.missingMethod && (req.Method == "eth_getBlockByHash" || string(req.Params[0]) == `"0x1"`) {
 					return nil, true
 				}
@@ -97,15 +100,13 @@ func TestCanonicalSettlement(t *testing.T) {
 						return "0x1", true
 					}
 					return hexutil.EncodeUint64(chainID), true
-				case "eth_getStorageAt":
-					param = 2
 				case "eth_getCode", "eth_call":
 				default:
 					return nil, false
 				}
 				var at rpc.BlockNumberOrHash
-				if err := json.Unmarshal(req.Params[param], &at); err != nil || at.BlockHash == nil || *at.BlockHash != *required.BlockHash || !at.RequireCanonical {
-					t.Errorf("%s not pinned to the actual canonical execution block: %s (%v)", req.Method, req.Params[param], err)
+				if err := json.Unmarshal(req.Params[1], &at); err != nil || at.BlockHash == nil || *at.BlockHash != *required.BlockHash || !at.RequireCanonical {
+					t.Errorf("%s not pinned to the actual canonical execution block: %s (%v)", req.Method, req.Params[1], err)
 				}
 				switch req.Method {
 				case "eth_getCode":
@@ -114,15 +115,13 @@ func TestCanonicalSettlement(t *testing.T) {
 					}
 					var addr common.Address
 					_ = json.Unmarshal(req.Params[0], &addr)
-					if addr == r.Address {
-						return proxy, true
+					if addr != r.Address {
+						t.Errorf("queried unexpected account %s", addr)
 					}
 					if c.wrongCode {
-						return proxy, true
+						return hexutil.Bytes{7}, true
 					}
-					return impl, true
-				case "eth_getStorageAt":
-					return encode(common.BytesToHash(r.Implementation[:])), true
+					return proxy, true
 				}
 				var input struct{ Data hexutil.Bytes }
 				_ = json.Unmarshal(req.Params[0], &input)
@@ -134,8 +133,6 @@ func TestCanonicalSettlement(t *testing.T) {
 					return encode(r.Network), true
 				case matches("settlementInstance()"):
 					return encode(r.Instance), true
-				case matches("settlementProfile()"):
-					return encode(r.SettlementProfile), true
 				case matches("genesisAnchor()"):
 					return encode(parent[1], parent[2], parent[4], parent[5]), true
 				case matches("latestAcceptedHeight()"):
@@ -151,7 +148,11 @@ func TestCanonicalSettlement(t *testing.T) {
 					if c.wrongRecord {
 						id[0] ^= 1
 					}
-					return encode(append(append([]common.Hash{facts[3], facts[2]}, post...), id)...), true
+					config := facts[2]
+					if c.wrongConfig {
+						config[0] ^= 1
+					}
+					return encode(append(append([]common.Hash{facts[4], config}, post...), id)...), true
 				}
 				t.Errorf("unexpected settlement call %x", input.Data)
 				return nil, true
@@ -168,6 +169,9 @@ func TestCanonicalSettlement(t *testing.T) {
 			want := head(post)
 			if c.genesis {
 				want = head(parent)
+			}
+			if err == nil && !c.genesis && got.Accepted.ProofConfigHash != facts[2] {
+				t.Fatal("lost Accepted proof configuration", got.Accepted.ProofConfigHash)
 			}
 			if err != nil || got.Head != want {
 				t.Fatalf("canonical anchor = %+v, %v; want %+v", got.Head, err, want)

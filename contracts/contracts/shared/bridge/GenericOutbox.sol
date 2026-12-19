@@ -94,7 +94,7 @@ abstract contract GenericOutbox is ReentrancyGuardTransient, AssetEndpoint {
         require(
             descriptor.sourceChainId == block.chainid && descriptor.outboxInstanceId != 0
                 && descriptor.sourceNetworkInstanceId != 0 && descriptor.targetNetworkInstanceId != 0
-                && descriptor.messageVersion != 0 && descriptor.commitmentVersion != 0 && maxTargetGas_ != 0,
+                && maxTargetGas_ != 0,
             InvalidSend()
         );
         sourceDomain = B.domain(descriptor);

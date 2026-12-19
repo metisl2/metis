@@ -412,7 +412,7 @@ func TestBidHandoffDrain(t *testing.T) {
 }
 func reserveTestOpen(t *testing.T, s *rolesigner.Signer, o *protocol.Open) {
 	t.Helper()
-	o.ProtocolProfile = testkeys.Profile
+	o.ProtocolVersion = testkeys.Version
 	if _, err := s.SignOpen(t.Context(), o, nil); err != nil {
 		t.Fatal(err)
 	}

@@ -14,8 +14,9 @@ import (
 	"github.com/metisl2/metis/signer"
 )
 
-// Profile is the default development profile used by isolated signer tests.
-var Profile = common.HexToHash("0x3e937178a79a42f11312565f714873e01f733957c69c80e55d618b05cc60f6aa")
+const Version = protocol.ProtocolV1
+
+var Schedule, _ = protocol.NewSchedule(Version, 0, nil)
 
 type Key struct{ Private *ecdsa.PrivateKey }
 
@@ -43,7 +44,7 @@ func (k Key) SignDigest(ctx context.Context, d common.Hash) (protocol.NativeSign
 
 func Open(dir string, key *ecdsa.PrivateKey, source signer.FinalizedSource) (*signer.Signer, error) {
 	fixture := Key{key}
-	return signer.Open(dir, fixture.Backend(), fixture.PublicKey(), source)
+	return signer.Open(dir, fixture.Backend(), fixture.PublicKey(), source, Schedule)
 }
 
 // Sign returns the encoded native signature for fixtures that submit raw PoP

@@ -292,7 +292,7 @@ func TestSuccessiveRecoveryRounds(t *testing.T) {
 		if final.Recovery.Notice == nil {
 			t.Fatal("missing final live Notice")
 		}
-		if err := n.ObserveInstalledNotice(&final); err != nil || n.Halted() {
+		if err := n.ObserveInstalledAuction(&final); err != nil || n.Halted() {
 			t.Fatalf("duplicate final Notice conflicted with Result: %v", err)
 		}
 	}
@@ -319,7 +319,7 @@ func TestSuccessiveRecoveryRounds(t *testing.T) {
 				t.Fatal(err)
 			}
 			if !firstBeforeResult {
-				if err := replica.ObserveInstalledNotice(&first); err != nil {
+				if err := replica.ObserveInstalledAuction(&first); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -331,7 +331,7 @@ func TestSuccessiveRecoveryRounds(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = replica.Close() }()
-			if err := replica.ObserveInstalledNotice(&alternate); !errors.Is(err, consensus.ErrSafetyHalt) || !replica.Halted() {
+			if err := replica.ObserveInstalledAuction(&alternate); !errors.Is(err, consensus.ErrSafetyHalt) || !replica.Halted() {
 				t.Fatalf("same-round equivocation after Result (first observed before Result: %t): %v", firstBeforeResult, err)
 			}
 		}
@@ -354,7 +354,7 @@ func TestSuccessiveRecoveryRounds(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := n.ObserveInstalledNotice(&alternate); !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() {
+	if err := n.ObserveInstalledAuction(&alternate); !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() {
 		t.Fatal("locally signed first Notice was lost at installation", err)
 	}
 }
@@ -390,7 +390,8 @@ func TestImportedHistoryConflictsWithSigner(t *testing.T) {
 	if err = n.Import(t.Context(), fork); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = n.Produce(t.Context(), &clock, signerA, seq, protocol.Input{BidGwei: 1}); !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || !strings.Contains(err.Error(), "installed history conflicts with METIS_SELECTION_SIGN intent at height 1") {
+	if _, err = n.Produce(t.Context(), &clock, signerA, seq, protocol.Input{BidGwei: 1}); !errors.Is(err, consensus.ErrSafetyHalt) ||
+		errors.Is(err, consensus.ErrSelectionRecovery) || !n.Halted() || !strings.Contains(err.Error(), "installed history conflicts with METIS_SELECTION_SIGN intent at height 1") {
 		t.Fatalf("conflicting installed history: %v", err)
 	}
 	open, _, err := signerA.Intent(2, protocol.OpenSigning, protocol.FirstAttempt)
@@ -456,7 +457,7 @@ func TestBidDeadlineAndAttemptRestart(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if id == oldBid.Bid.AuctionID || o.HeightContext != first.HeightContext || o.Parent != first.Parent {
+		if id == oldBid.Bid.AuctionID || o.Parent != first.Parent {
 			t.Fatal("retry did not preserve the height context and start a distinct auction")
 		}
 		if err := n.round().ValidateEntry(&o, id, oldBid); err == nil || err.Error() != "bid commitment mismatch" {
@@ -528,7 +529,7 @@ func TestSuccessiveCLOnlyRecoveryRounds(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			unsignedResult, err := f.replica.round().ReplayAccepted(t.Context(), &unsigned, protocol.BlockIDDomain(f.replica.profile.BlockDomain))
+			unsignedResult, err := f.replica.round().ReplayAccepted(t.Context(), &unsigned)
 			if err != nil {
 				t.Fatal(err)
 			}

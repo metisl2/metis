@@ -18,15 +18,14 @@ library BridgeCodec {
         GenericCall
     }
 
-    /// @dev Identifies a source Outbox instance, network pair, direction and format versions.
+    /// @dev Identifies a source Outbox instance, network pair, direction and bridge version.
     struct SourceDomain {
         uint256 sourceChainId;
         bytes32 sourceNetworkInstanceId;
         uint256 targetChainId;
         bytes32 targetNetworkInstanceId;
         bytes32 outboxInstanceId;
-        uint32 messageVersion;
-        uint32 commitmentVersion;
+        uint32 bridgeVersion;
         Direction direction;
     }
 
@@ -72,7 +71,10 @@ library BridgeCodec {
     bytes32 internal constant DOMAIN_SOURCE_KEY = keccak256("METIS_SOURCE_KEY_V1");
 
     /// @dev Hash the source descriptor under the source-domain tag.
+    // Any unsupported descriptor invalidates the entire batch.
+    // forge-lint: disable-next-item(require-revert-in-loop)
     function domain(SourceDomain memory descriptor) internal pure returns (bytes32) {
+        require(descriptor.bridgeVersion == 1, InvalidEnvelope());
         return keccak256(abi.encode(DOMAIN_SOURCE_DOMAIN, descriptor));
     }
 

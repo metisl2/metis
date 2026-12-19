@@ -4,11 +4,15 @@ import (
 	"compress/gzip"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 
@@ -21,16 +25,19 @@ import (
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/l1sync"
 	"github.com/metisl2/metis/internal/noderun"
 	"github.com/metisl2/metis/internal/testgenesis"
+	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
 )
 
-func TestUnsignedReplayWorkspace(t *testing.T) {
+func signedRecoveryHistory(t *testing.T) (*genesis.Image, *node.Node, [][]byte, string) {
+	t.Helper()
 	f, err := os.Open("../../spec/testvectors/requests/TestMaximumRecoveryRecords.json.gz")
 	if err != nil {
 		t.Fatal(err)
@@ -62,7 +69,7 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = signed.Close() }()
+	t.Cleanup(func() { _ = signed.Close() })
 	records := make([][]byte, len(history.Steps))
 	for i, step := range history.Steps {
 		records[i] = step.Record
@@ -70,12 +77,16 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	domain := protocol.BlockIDDomain(image.ConsensusProfile().BlockDomain)
-	manifest, blobs, err := da.BuildBatch(records, domain)
+	return image, signed, records, network
+}
+func TestUnsignedReplayWorkspace(t *testing.T) {
+	image, signed, records, network := signedRecoveryHistory(t)
+	schedule := image.Schedule
+	manifest, blobs, err := da.BuildBatch(records, schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
-	inputs, err := da.RecoverBatch(manifest, blobs, domain, image.ProfilesAt)
+	inputs, err := da.RecoverBatch(manifest, blobs, schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,8 +100,13 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	batch := l1sync.BatchPublication{Manifest: manifest, Accepted: checkpoint.VerifiedAccepted{BatchID: id, Head: post, Outbox: outbox}, ID: common.Hash{1}}
-	if err := Finalized(t.Context(), io.Discard, image, dst, "", "", false, []l1sync.BatchPublication{batch}, BlobSources{}); err == nil {
+	commitment, _ := da.BatchCommitment([]common.Hash{id})
+	batch := l1sync.SettlementPublication{
+		AcceptedID: common.Hash{1},
+		Accepted:   checkpoint.VerifiedAccepted{BatchCommitment: commitment, Head: post, Outbox: outbox},
+		Batches:    []l1sync.BatchPublication{{BatchID: id, Manifest: manifest}},
+	}
+	if err := Finalized(t.Context(), io.Discard, image, dst, "", "", false, []l1sync.SettlementPublication{batch}, BlobSources{}); err == nil {
 		t.Fatal("accepted an unauthenticated publication value")
 	}
 
@@ -112,7 +128,7 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 				t.Fatal(err)
 			}
 			path := filepath.Join(stage.dir, "genesis", replayCheckpointFile)
-			if left, through, err := resumeReplay(stage.node, path, []l1sync.BatchPublication{batch}, false); err != nil || len(left) != 1 || through != 0 {
+			if left, through, err := resumeReplay(stage.node, path, []l1sync.SettlementPublication{batch}, false); err != nil || len(left) != 1 || through != 0 {
 				t.Fatalf("signed prefix could not resume from Genesis: %d, %v", through, err)
 			}
 			other := inputs[0]
@@ -164,7 +180,7 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 			t.Fatal(err)
 		}
 		path := filepath.Join(stage.dir, "genesis", replayCheckpointFile)
-		if err := saveReplayCheckpoint(filepath.Dir(path), path, replayCheckpoint{batch.ID, post}); err != nil {
+		if err := saveReplayCheckpoint(filepath.Dir(path), path, replayCheckpoint{batch.AcceptedID, post}); err != nil {
 			t.Fatal(err)
 		}
 		if err := stage.publish(t.Context()); err != nil {
@@ -188,7 +204,7 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 	}
 	defer func() { _ = stage.close() }()
 	at := filepath.Join(stage.dir, "genesis", replayCheckpointFile)
-	if left, through, err := resumeReplay(stage.node, at, []l1sync.BatchPublication{batch}, false); err != nil || len(left) != 0 || through != post.H {
+	if left, through, err := resumeReplay(stage.node, at, []l1sync.SettlementPublication{batch}, false); err != nil || len(left) != 0 || through != post.H {
 		t.Fatalf("replay marker differs after restart: %d, %v", through, err)
 	}
 	for i := range inputs {
@@ -206,6 +222,176 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 		if err := stage.node.Import(t.Context(), records[i]); err != nil {
 			t.Fatalf("matching peer record rejected at H%d: %v", i+1, err)
 		}
+	}
+}
+
+// A settlement of three Batches has one Accepted endpoint, at the end of the
+// last Batch. The replay must bind the Batches before it and must not record
+// any of their ends as a verified endpoint.
+func TestReplaySettlementOfSeveralBatches(t *testing.T) {
+	image, signed, records, _ := signedRecoveryHistory(t)
+	if len(records) != 6 {
+		t.Fatalf("test history has %d records", len(records))
+	}
+	// H1 is settled alone. H2, H3-H4 and H5-H6 are settled together.
+	authority := image.SourceAuthority()
+	if authority.SlotSeconds == 0 {
+		t.Fatal("test network has no slot time")
+	}
+	schedule := image.Schedule
+	var batches []l1sync.BatchPublication
+	served := make(map[string][]hexutil.Bytes)
+	for i, bounds := range [][2]int{{0, 1}, {1, 2}, {2, 4}, {4, 6}} {
+		manifest, blobs, err := da.BuildBatch(records[bounds[0]:bounds[1]], schedule)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := manifest.ID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		hashes, err := da.BlobHashes(blobs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Each Batch has its own Beacon slot, so a Batch can only be
+		// recovered from its own publication.
+		slot := uint64(i + 1)
+		locations := make([][]l1sync.BeaconBlobLocation, len(blobs))
+		path := fmt.Sprintf("/eth/v1/beacon/blobs/%d", slot)
+		for j := range blobs {
+			locations[j] = []l1sync.BeaconBlobLocation{{Timestamp: authority.BeaconGenesis.Time + slot*authority.SlotSeconds, Index: j}}
+			served[path] = append(served[path], blobs[j][:])
+		}
+		batches = append(batches, l1sync.BatchPublication{BatchID: id, Manifest: manifest, BlobVersionedHashes: hashes, BeaconBlobs: locations})
+	}
+	var withheld atomic.Value
+	withheld.Store("")
+	beacon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		blobs, ok := served[r.URL.Path]
+		if !ok || withheld.Load() == r.URL.Path {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string][]hexutil.Bytes{"data": blobs})
+	}))
+	defer beacon.Close()
+	sources := BlobSources{Beacon: []l1source.Reference{{BeaconURL: beacon.URL}}}
+	installed := func(h uint64) protocol.Head {
+		t.Helper()
+		head, err := signed.Records().InstalledHeadAt(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return head
+	}
+	accepted := func(h uint64, batch common.Hash) checkpoint.VerifiedAccepted {
+		t.Helper()
+		head := installed(h)
+		outbox, err := signed.InstalledOutbox(head)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return checkpoint.VerifiedAccepted{BatchCommitment: batch, Head: head, Outbox: outbox}
+	}
+	one, _ := da.BatchCommitment([]common.Hash{batches[0].BatchID})
+	many, _ := da.BatchCommitment([]common.Hash{batches[1].BatchID, batches[2].BatchID, batches[3].BatchID})
+	first := l1sync.SettlementPublication{AcceptedID: common.Hash{1}, Accepted: accepted(1, one), Batches: batches[:1]}
+	// The Batch commitment of several Batches is a fold that names no Batch.
+	second := l1sync.SettlementPublication{AcceptedID: common.Hash{2}, Accepted: accepted(6, many), Batches: batches[1:]}
+	settlements := []l1sync.SettlementPublication{first, second}
+
+	stage, err := newReplayWorkspace(t.Context(), t.TempDir(), image, false, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stage.close() }()
+	n := stage.node
+	cursor := filepath.Join(stage.dir, "genesis", replayCheckpointFile)
+	// The cursor must stay at the first settlement until the second one is
+	// completely replayed and matches its Accepted endpoint.
+	wantCursorAtFirst := func() {
+		t.Helper()
+		saved, err := jsonfile.Read[replayCheckpoint](cursor)
+		if err != nil || saved != (replayCheckpoint{first.AcceptedID, installed(1)}) {
+			t.Fatalf("cursor left the last settlement boundary: %+v, %v", saved, err)
+		}
+		left, through, err := resumeReplay(n, cursor, settlements, false)
+		if err != nil || len(left) != 1 || left[0].AcceptedID != second.AcceptedID || through != 1 {
+			t.Fatalf("resume does not restart the unfinished settlement: %d left, H%d, %v", len(left), through, err)
+		}
+	}
+	if head, gap := replayToCheckpoint(t.Context(), image, n, "", cursor, first, sources); gap != nil || head != installed(1) {
+		t.Fatalf("single-Batch settlement: %v", gap)
+	}
+	wantCursorAtFirst()
+
+	// The run stops after two of the three Batches.
+	withheld.Store("/eth/v1/beacon/blobs/4")
+	_, gap := replayToCheckpoint(t.Context(), image, n, "", cursor, second, sources)
+	if gap == nil || gap.BatchID != batches[3].BatchID || gap.BlobIndex == nil || n.Head() != installed(4) {
+		t.Fatalf("expected a gap at the last Batch's own Blob with H4 installed: %v, H%d", gap, n.Head().H)
+	}
+	withheld.Store("")
+	wantCursorAtFirst()
+	// A cursor at the end of a Batch inside the settlement is not an Accepted
+	// endpoint, whatever AcceptedID it claims.
+	interior := filepath.Join(t.TempDir(), replayCheckpointFile)
+	if err := saveReplayCheckpoint(filepath.Dir(interior), interior, replayCheckpoint{second.AcceptedID, installed(4)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := resumeReplay(n, interior, settlements, false); err == nil {
+		t.Fatal("resumed from the end of an interior Batch")
+	}
+
+	with := func(change func(*l1sync.SettlementPublication)) l1sync.SettlementPublication {
+		changed := second
+		changed.Batches = append([]l1sync.BatchPublication(nil), second.Batches...)
+		change(&changed)
+		return changed
+	}
+	for _, test := range []struct {
+		name       string
+		settlement l1sync.SettlementPublication
+		batch      common.Hash
+		reason     string
+	}{
+		{"no Batch", with(func(s *l1sync.SettlementPublication) { s.Batches = nil }), common.Hash{}, "settlement names no Batch"},
+		{"reordered", with(func(s *l1sync.SettlementPublication) { s.Batches[1], s.Batches[2] = s.Batches[2], s.Batches[1] }),
+			batches[3].BatchID, "settlement Batches are not contiguous"},
+		{"missing interior Batch", with(func(s *l1sync.SettlementPublication) { s.Batches = []l1sync.BatchPublication{batches[1], batches[3]} }),
+			batches[3].BatchID, "settlement Batches are not contiguous"},
+		{"interior Manifest names another last block", with(func(s *l1sync.SettlementPublication) { s.Batches[1].Manifest.LastBlockID[0] ^= 1 }),
+			batches[3].BatchID, "settlement Batches are not contiguous"},
+		{"interior Batches linked on another block", with(func(s *l1sync.SettlementPublication) {
+			s.Batches[1].Manifest.LastBlockID[0] ^= 1
+			s.Batches[2].Manifest.ParentBlockID[0] ^= 1
+		}), batches[2].BatchID, ""},
+		{"missing last Batch", with(func(s *l1sync.SettlementPublication) { s.Batches = s.Batches[:2] }),
+			batches[2].BatchID, "last Batch does not end at the Accepted height"},
+		{"commitment differs from Accepted", with(func(s *l1sync.SettlementPublication) { s.Accepted.BatchCommitment[0] ^= 1 }), batches[3].BatchID, "Batch commitment"},
+		{"endpoint differs from Accepted", with(func(s *l1sync.SettlementPublication) { s.Accepted.ExecutionRoot[0] ^= 1 }),
+			batches[3].BatchID, "replayed endpoint differs from Accepted"},
+		{"Outbox differs from Accepted", with(func(s *l1sync.SettlementPublication) { s.Accepted.Outbox.Count++ }),
+			batches[3].BatchID, "replayed endpoint differs from Accepted"},
+	} {
+		_, gap := replayToCheckpoint(t.Context(), image, n, "", cursor, test.settlement, sources)
+		if gap == nil || gap.BatchID != test.batch || !strings.Contains(gap.Reason, test.reason) {
+			t.Fatalf("%s: %v", test.name, gap)
+		}
+		wantCursorAtFirst()
+	}
+
+	head, gap := replayToCheckpoint(t.Context(), image, n, "", cursor, second, sources)
+	if gap != nil || head != installed(6) || n.Head() != signed.Head() {
+		t.Fatalf("three-Batch settlement: %v", gap)
+	}
+	saved, err := jsonfile.Read[replayCheckpoint](cursor)
+	if err != nil || saved != (replayCheckpoint{second.AcceptedID, installed(6)}) {
+		t.Fatalf("cursor after the settlement: %+v, %v", saved, err)
+	}
+	if left, through, err := resumeReplay(n, cursor, settlements, false); err != nil || len(left) != 0 || through != 6 {
+		t.Fatalf("resume at the settlement boundary: %d left, H%d, %v", len(left), through, err)
 	}
 }
 

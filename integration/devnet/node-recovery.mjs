@@ -230,11 +230,11 @@ try {
     metis_consensus_height: expected.H,
     metis_slot_number: expected.H,
     metis_execution_height: expected.E,
-    metis_l1_published_timestamp_seconds: recovered.L1Source.ExecutionTime,
+    metis_l1_published_timestamp_seconds: recovered.L1Source.L1ExecutionTime,
     metis_l1_published_slot: recovered.L1Source.BeaconSlot,
     metis_l1_lag_at_common_head_seconds: Math.max(
       0,
-      expected.Time - recovered.L1Source.ExecutionTime,
+      expected.Time - recovered.L1Source.L1ExecutionTime,
     ),
   }))
     assert.equal(

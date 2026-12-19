@@ -99,7 +99,7 @@ type ArchiveCursor struct {
 }
 
 func (n *History) GenesisArchiveCursor() ArchiveCursor {
-	return ArchiveCursor{n.Records().GenesisHead(), n.image.Anchor(), n.profile.AnchorRoot, n.image.FrozenExecution().OriginStorageRoot}
+	return ArchiveCursor{n.Records().GenesisHead(), n.image.Anchor(), n.image.GenesisAnchorRoot(), n.image.FrozenExecution().OriginStorageRoot}
 }
 
 // CurrentArchiveCursor returns the verified inputs at the current recovery head.
@@ -151,8 +151,8 @@ func (n *History) advanceArchiveCursor(cur ArchiveCursor, plan common.Hash, b st
 		if err != nil {
 			return cur, nil, err
 		}
-		root, err := n.image.AnchorRoot(anchor)
-		if err != nil || root != plan {
+		anchor, err = n.image.ResolveOrigin(anchor, plan)
+		if err != nil {
 			return cur, nil, errors.New("archive source differs from signed publication plan")
 		}
 	} else if len(b.Source) != 0 {

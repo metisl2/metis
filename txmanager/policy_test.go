@@ -21,11 +21,14 @@ func TestIntentVectors(t *testing.T) {
 		to   common.Address
 		want string
 	}{
-		{Intent{Purpose: "execute", Messages: []common.Hash{h(6), h(5)}}, a(8), "0x2bbcc556fc8844be9e425eae3d112a9fa8d6bca1da5807a175c727acf58ae846"},
-		{Intent{Purpose: "publishDA", Publication: &Publication{Network: h(6), Target: "target", BatchID: h(5), Index: 1, Commitment: h(9)}}, a(8), "0x8e354eb9fd5d791a7ec97bc8a4b404025b4c592464f72e8825ad9475f9c7e6d7"},
-		{Intent{Purpose: CancelPurpose, Cancels: h(7)}, a(2), "0x923e563f0349f9fbe28b13e520e83483eedf27777a99ac0d953fc2704ad2b781"},
+		{Intent{Purpose: "execute", Messages: []common.Hash{h(6), h(5)}}, a(8), "0xb260a82e6f76a020e0a9fd2f5202e8bc96cee87ab7c23172b60f079588227a47"},
+		{Intent{Purpose: "publishDA", Publication: &Publication{Network: h(6), Target: "target", BatchID: h(5), Index: 1, Commitment: h(9)}}, a(8), "0x33d8c15c4874f5cbebc83a9148c183852665bfbaa7440667e85c206a915f3ee9"},
+		{Intent{Purpose: CancelPurpose, Cancels: h(7)}, a(2), "0xff40b7ae91bc19d21117adda4f2d5b7d33a160c375e181f6490bf9e295197b62"},
 	} {
-		tc.i.Profile, tc.i.Authorization = h(3), h(4)
+		tc.i.Authorization = h(4)
+		if tc.i.Publication == nil {
+			tc.i.ProtocolVersion = 1
+		}
 		tx := types.NewTx(&types.DynamicFeeTx{To: &tc.to})
 		id, e := d.IntentID(7, tc.i, tx)
 		if e != nil || id.Hex() != tc.want {

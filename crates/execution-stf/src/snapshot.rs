@@ -31,14 +31,15 @@ fn finalized_snapshot_normal() -> anyhow::Result<()> {
     assert_eq!(parent.execution_root, parent_root.0);
     let authority = json("authority.json")?;
     let source = metis_protocol::l1::authenticate(&authority, &json("evidence.json")?)?;
-    let profile: crate::Profile =
-        serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
+    let identity: crate::replay::GenesisIdentity = serde_json::from_value(manifest.clone())?;
+    let rules = identity.protocol_version.rules()?;
+    record.replay_inputs().verify_execution_time()?;
     assert_eq!(
         record.open.publication_plan,
-        source.value_root(&authority, profile.auth_version.0)?
+        source.value_root(&authority, rules.auth_version.0)?
     );
     let native = metis_protocol::native::NativeParent::open(
-        metis_protocol::NetworkInstanceID(metis_protocol::Hash(record.header.network_id)),
+        metis_protocol::NetworkInstanceID(metis_protocol::Hash(record.header.network_instance_id)),
         metis_protocol::Hash(parent.consensus_root),
         &witness,
     )?;
@@ -48,7 +49,7 @@ fn finalized_snapshot_normal() -> anyhow::Result<()> {
         &record.replay_inputs(),
         Some(&record.key_reveal_witnesses),
         &[],
-        profile.addresses["L2RequestHub"].into_array(),
+        metis_protocol::addresses::L2_REQUEST_HUB.into_array(),
         None,
         None,
     )?;
@@ -56,6 +57,7 @@ fn finalized_snapshot_normal() -> anyhow::Result<()> {
     assert_eq!(effects.rewards.bid_gwei, record.winner.bid.amount);
     assert!(effects.withdrawals.is_empty());
     let ctx = Context {
+        schedule: metis_protocol::ReplaySchedule::client(identity.instance),
         outbox_domain: None,
         parent_hash,
         execution_hash: record.header.execution_hash.into(),

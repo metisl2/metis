@@ -3,24 +3,69 @@ import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { create } from "tar";
+import {
+  decodeEventLog,
+  decodeFunctionData,
+  encodeAbiParameters,
+  keccak256,
+  size,
+  sliceHex,
+  toFunctionSelector,
+} from "viem";
+import { checkHistoryCheckpoint, historyRules } from "../genesis/checkpoint.mjs";
+import { batchCommitment } from "@metisl2/sdk/settlement";
+import { batchID, encodeManifest } from "./manifest.mjs";
 import { parseProtocolJSON, stringifyProtocolJSON } from "./protocol-json.mjs";
 
 const [work, mode] = process.argv.slice(2);
 const json = (file) => parseProtocolJSON(readFileSync(join(work, file)));
-assert.ok(mode === "capacity" || mode === "maximum-recovery");
-const capacity = mode === "capacity";
-const last = capacity ? "tail" : "maximum";
+const multi = mode === "capacity-range";
+const capacity = mode === "capacity" || multi;
+assert.ok(capacity || mode === "maximum-recovery");
+const last = multi ? "capacity" : capacity ? "tail" : "maximum";
 const report = capacity ? "da-recovered.json" : "recovered.json";
 const finalized = json(report);
 const tail = json(last + ".accepted.json");
 assert.equal(finalized.Gap ?? null, null);
 assert.equal(finalized.TargetAcceptedID, tail.acceptedID);
 assert.equal(finalized.VerifiedThrough, tail.height);
-const files = [report];
+const abi = JSON.parse(
+  readFileSync("contracts/out/L1Settlement.sol/L1Settlement.json", "utf8"),
+).abi;
+const selector = (name) =>
+  toFunctionSelector(abi.find((item) => item.type === "function" && item.name === name));
+const publishDA = selector("publishDA");
+const acceptRange = selector("acceptRange");
+// Retain public deployment bindings without packaging private endpoints,
+// signing material or the later checkpoint used to prove finality.
+const auth = json("source/authority.json");
+const deployment = json("settlement-deployment/addresses.json");
+const { config, genesisBindings } = json("settlement-deployment/plan.json");
+const route = {
+  address: deployment.contracts.Settlement.address,
+  network: deployment.network,
+  instance: genesisBindings.SettlementInstance,
+  registry: deployment.contracts.HistoryRegistry.address,
+  registryCodeHash: deployment.contracts.HistoryRegistry.codeHash,
+  historyInstance: config.historyInstance,
+  genesisHash: deployment.genesisHash,
+};
+// These approval checks concern the deployment only. Each range below
+// selects its own rules by the proven checkpoint version.
+const initial = historyRules(auth, route.genesisHash, config.historyVersion);
+assert.equal(initial.gloasEpoch, BigInt(config.gloasEpoch));
+assert.equal(initial.slotsPerEpoch, config.slotsPerEpoch);
+const live = json("route.json");
+for (const field of ["address", "registry"])
+  assert.equal(route[field].toLowerCase(), live[field].toLowerCase());
+for (const field of ["network", "instance", "registryCodeHash", "historyInstance", "genesisHash"])
+  assert.equal(route[field], live[field]);
+writeFileSync(join(work, "history-route.json"), stringifyProtocolJSON(route) + "\n");
+const files = [report, "history-route.json"];
 const names = [];
 if (capacity) {
   assert.equal(json("gloas.batch.json").BlobVersionedHashes.length, 133);
-  names.push("gloas");
+  if (!multi) names.push("gloas");
   for (let h = 1; h <= tail.height; h++) {
     for (const suffix of ["ssz", "witness.rlp", "header.rlp"]) files.push(`history/${h}.${suffix}`);
   }
@@ -41,7 +86,8 @@ const evidence = "publication-evidence-" + last;
 const ranges = json(join(evidence, "publications.json")).Ranges;
 assert.equal(names.length, ranges.length);
 for (const name of names) {
-  files.push(name + (capacity ? ".inputs.json" : ".batch.json"), name + ".blobs");
+  files.push(name + ".inputs.json", name + ".blobs");
+  if (!capacity) files.push(name + ".batch.json");
   const accepted = json(name + ".accepted.json");
   const range = ranges.find(({ Accept }) => Accept.topics[1] === accepted.acceptedID);
   assert.ok(range);
@@ -55,25 +101,90 @@ for (const name of names) {
   assert.equal(receipt.blockHash, accepted.blockHash);
   assert.equal(receipt.status, "0x1");
   writeFileSync(join(work, name + ".receipt.json"), JSON.stringify(receipt) + "\n");
+  // The settlement claim references the ordered publication IDs only.
+  // Each publishDA call separately carries its eight inline Manifest words.
+  const { Prepared, BatchCommitment, ReplayCommitment, RangePublicationCommitment, Range } = json(
+    name + ".inputs.json",
+  );
+  const ids = Prepared.map((p) => p.ID);
+  assert.equal(batchCommitment(ids), BatchCommitment);
+  assert.equal(log.topics[2], BatchCommitment);
+  const event = decodeEventLog({ abi, topics: log.topics, data: log.data });
+  assert.equal(event.eventName, "RangeAccepted");
+  assert.deepEqual(event.args.batches, ids);
+  assert.equal(event.args.proofConfigHash, accepted.proofConfigHash);
+  assert.equal(size(accepted.publicValues), 896);
+  assert.equal(sliceHex(accepted.publicValues, 64, 96), accepted.proofConfigHash);
+  assert.equal(sliceHex(accepted.publicValues, 128, 160), BatchCommitment);
+  assert.equal(sliceHex(accepted.publicValues, 160, 192), ReplayCommitment);
+  assert.equal(sliceHex(accepted.publicValues, 192, 224), RangePublicationCommitment);
+  assert.equal(sliceHex(accepted.publicValues, 0, 32), route.network);
+  assert.equal(sliceHex(accepted.publicValues, 32, 64), route.instance);
+  assert.equal(sliceHex(accepted.publicValues, 224, 256), accepted.checkpoint);
+  const rules = checkHistoryCheckpoint(
+    { id: accepted.checkpoint, registration: accepted.historyCheckpoint },
+    route,
+    auth,
+  );
+  assert.equal(accepted.registeredHistoryVersion, rules.version);
+  assert.equal(keccak256(accepted.publicValues), accepted.proof);
+  assert.equal(sliceHex(acceptance.input, 0, 4), acceptRange);
+  const {
+    args: [configHash, claim, proof],
+  } = decodeFunctionData({ abi, data: acceptance.input });
+  assert.equal(configHash, accepted.proofConfigHash);
+  assert.equal(proof, accepted.proof);
+  assert.deepEqual(claim, {
+    batches: ids,
+    range: Range,
+    replayCommitment: ReplayCommitment,
+    historyCheckpointID: accepted.checkpoint,
+    post: event.args.post,
+  });
+  assert.equal(
+    accepted.blobCount,
+    Prepared.reduce((n, p) => n + p.BlobVersionedHashes.length, 0),
+  );
+  assert.equal(accepted.proofBytes, size(accepted.proof));
+  assert.equal(accepted.calldataBytes, size(acceptance.input));
+  assert.equal(
+    accepted.calldataBytes,
+    4 + 32 * (19 + ids.length + Math.ceil(accepted.proofBytes / 32)),
+  );
+  assert.equal(range.Batches.length, ids.length);
+  const calls = {
+    registrations: range.Batches.map((b) => b.Register.data),
+    acceptance: acceptance.input,
+    publications: [],
+  };
   const publications = new Map();
-  for (const entry of [range.Register, ...range.Blobs]) {
-    if (publications.has(entry.transactionHash)) continue;
-    const published = json(join(evidence, BigInt(entry.blockNumber) + ".block.json"));
-    const index = Number(BigInt(entry.transactionIndex));
-    const transaction = published.Transactions[index],
-      paid = published.Receipts[index];
-    assert.equal(transaction.hash, entry.transactionHash);
-    assert.equal(paid.transactionHash, entry.transactionHash);
-    assert.equal(paid.status, "0x1");
-    publications.set(transaction.hash, {
-      hash: transaction.hash,
-      calldataBytes: (transaction.input.length - 2) / 2,
-      gas: BigInt(paid.gasUsed),
-      blobGas: BigInt(paid.blobGasUsed ?? 0),
-      feeWei:
-        BigInt(paid.gasUsed) * BigInt(paid.effectiveGasPrice) +
-        BigInt(paid.blobGasUsed ?? 0) * BigInt(paid.blobGasPrice ?? 0),
-    });
+  for (const [i, { Register, Blobs }] of range.Batches.entries()) {
+    const manifest = encodeManifest(Prepared[i].Manifest);
+    assert.equal(batchID(manifest), ids[i]);
+    assert.equal(Register.topics[1], ids[i]);
+    assert.equal(Register.data, encodeAbiParameters([{ type: "bytes" }], [manifest]));
+    for (const entry of [Register, ...Blobs]) {
+      if (publications.has(entry.transactionHash)) continue;
+      const published = json(join(evidence, BigInt(entry.blockNumber) + ".block.json"));
+      const index = Number(BigInt(entry.transactionIndex));
+      const transaction = published.Transactions[index],
+        paid = published.Receipts[index];
+      assert.equal(transaction.hash, entry.transactionHash);
+      assert.equal(paid.transactionHash, entry.transactionHash);
+      assert.equal(paid.status, "0x1");
+      assert.equal(sliceHex(transaction.input, 0, 4), publishDA);
+      assert.equal(sliceHex(transaction.input, 4, 260), manifest);
+      calls.publications.push({ hash: transaction.hash, input: transaction.input });
+      publications.set(transaction.hash, {
+        hash: transaction.hash,
+        calldataBytes: (transaction.input.length - 2) / 2,
+        gas: BigInt(paid.gasUsed),
+        blobGas: BigInt(paid.blobGasUsed ?? 0),
+        feeWei:
+          BigInt(paid.gasUsed) * BigInt(paid.effectiveGasPrice) +
+          BigInt(paid.blobGasUsed ?? 0) * BigInt(paid.blobGasPrice ?? 0),
+      });
+    }
   }
   const prices = Array.from(publications.values());
   const acceptanceFeeWei = BigInt(receipt.gasUsed) * BigInt(receipt.effectiveGasPrice);
@@ -89,7 +200,13 @@ for (const name of names) {
     publicationAndAcceptanceFeeWei: prices.reduce((sum, p) => sum + p.feeWei, acceptanceFeeWei),
   };
   writeFileSync(join(work, name + ".cost.json"), stringifyProtocolJSON(cost) + "\n");
-  files.push(name + ".accepted.json", name + ".receipt.json", name + ".cost.json");
+  writeFileSync(join(work, name + ".calldata.json"), JSON.stringify(calls) + "\n");
+  files.push(
+    name + ".accepted.json",
+    name + ".receipt.json",
+    name + ".cost.json",
+    name + ".calldata.json",
+  );
 }
 for (const file of ["manifest", "authority", "commitments", "evidence"])
   files.push("source/" + file + ".json");

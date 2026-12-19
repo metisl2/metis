@@ -1,0 +1,354 @@
+//! Wiring of independently verified child statements. The Manifests and
+//! anchors are from the signed backlog history. The proof routes and State
+//! outputs here model the boundary after proof verification.
+use alloy_primitives::{Address, B256, U256, hex, keccak256};
+use alloy_sol_types::SolValue;
+use anyhow::Result;
+use metis_da_blob::{
+    manifest::BatchManifest,
+    settlement::{
+        ApprovedProgram, HistoryCheckpoint, HistoryRoute, HistoryWitness, ProofConfig,
+        RangeCommitments, SettlementApproval, SettlementPublicValues, SettlementRoute,
+        aggregation::{SettlementBatch, SettlementProofs, SettlementTask},
+        range_publication_commitment,
+    },
+};
+use metis_protocol::{
+    DACodecVersion, HistoryVersion, ProtocolUpgrade, ProtocolVersion, Schedule,
+    SignatureProofVersion,
+    l1::history::{HistoryFact, HistoryFacts},
+    proof_artifact::{
+        DATA_AVAILABILITY, Dependency, HISTORY, PUBLIC_SIGNATURE_RANGE, ProgramRoute,
+        SETTLEMENT_AGGREGATION, STATE, StateStatement, TaskInputs, initial_replay_commitment,
+    },
+    signature_batch::{SignaturePublicValues, initial_auth_list_commitment},
+};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+fn bind_children(task: &mut SettlementTask, children: &[SettlementTask]) -> Result<()> {
+    task.inputs.dependencies = children
+        .iter()
+        .map(|c| {
+            Ok(Dependency {
+                route: c.route,
+                task: c.inputs.task_id(c.kind, &c.route)?.0,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?
+        .try_into()
+        .unwrap();
+    Ok(())
+}
+
+#[test]
+fn settlement_joins_distinct_children_and_one_history() -> Result<()> {
+    let backlog: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/da/backlog-ranges.json"
+    ))?;
+    let range: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/da/current-range.json"
+    ))?;
+    let config: ProofConfig = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/da/settlement-config.json"
+    ))?;
+    let registration: HistoryCheckpoint = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/checkpoint-history/window/historical-registration.json"
+    ))?;
+    let facts: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/da/history-facts.json"
+    ))?;
+    let manifests = backlog["Ranges"].as_array().unwrap()[..2]
+        .iter()
+        .map(|v| BatchManifest::decode(&hex::decode(v["Manifest"].as_str().unwrap())?))
+        .collect::<Result<Vec<_>>>()?;
+    let commitments = RangeCommitments::from_manifests(&manifests)?;
+    let version = ProtocolVersion::V1;
+    let h1 = HistoryVersion::V1;
+    let plan = Schedule::new(version, 0, vec![])?;
+    let mut public =
+        SettlementPublicValues::decode(&hex::decode(range["publicValues"].as_str().unwrap())?)?;
+    let mut post = Vec::new();
+    for item in &backlog["Ranges"].as_array().unwrap()[..2] {
+        let p = &item["Post"];
+        public.post.consensusHeight = p["H"].as_u64().unwrap();
+        public.post.executionHeight = p["E"].as_u64().unwrap();
+        public.post.consensusBlockID = serde_json::from_value(p["BlockID"].clone())?;
+        public.post.consensusStateRoot = serde_json::from_value(p["ConsensusRoot"].clone())?;
+        public.post.executionBlockHash = serde_json::from_value(p["ExecutionHash"].clone())?;
+        public.post.executionStateRoot = serde_json::from_value(p["ExecutionRoot"].clone())?;
+        post.push(keccak256(public.post.abi_encode()));
+    }
+    public.historyCheckpointID = registration.id()?;
+    public.proofConfigHash = config.hash(version, DACodecVersion::V1)?;
+    public.batchCommitment = commitments.batch_commitment;
+    public.replayCommitment = commitments.replay_commitment;
+    public.rangePublicationCommitment = commitments.range_publication_commitment;
+    let parent = keccak256(public.parent.abi_encode());
+    let route = SettlementRoute {
+        address: Address::repeat_byte(2),
+        network: public.network,
+        instance: public.instance,
+        registry: Address::repeat_byte(3),
+        registry_code_hash: B256::repeat_byte(4),
+        history: HistoryRoute {
+            genesis_hash: registration.network,
+            history_instance: registration.instance,
+        },
+    };
+    let witness = HistoryWitness {
+        registry: route.registry,
+        registration,
+    };
+    let approved = ApprovedProgram {
+        verifier: Address::repeat_byte(5),
+        protocol_version: version,
+        enabled: true,
+        aggregation: ProgramRoute {
+            program_id: config.settlement_program.aggregationProgramID.0,
+            verifying_key_id: config.settlement_program.verificationKeyCommitment.0,
+            format_id: config.settlement_program.backendJournalSchema.0,
+        },
+        children: [STATE, DATA_AVAILABILITY, PUBLIC_SIGNATURE_RANGE, HISTORY]
+            .into_iter()
+            .map(|k| {
+                (
+                    k,
+                    ProgramRoute {
+                        program_id: [k; 32],
+                        verifying_key_id: [10 + k; 32],
+                        format_id: [20 + k; 32],
+                    },
+                )
+            })
+            .collect(),
+        config,
+    };
+    let inputs =
+        |first: &BatchManifest, last: &BatchManifest, id: B256, anchor: B256, statement: B256| {
+            TaskInputs {
+                network: public.network.0,
+                settlement: public.instance.0,
+                protocol_version: version,
+                start_height: first.start_height,
+                end_height: last.end_height,
+                parent_block_id: first.parent_block_id.0,
+                last_block_id: last.last_block_id.0,
+                parent_anchor: anchor.0,
+                batch_ref: id.0,
+                history_checkpoint: public.historyCheckpointID.0,
+                statement: statement.0,
+                dependencies: Default::default(),
+            }
+        };
+    let mut children = Vec::new();
+    let mut batches = Vec::new();
+    let mut anchor = parent;
+    let mut union = HistoryFacts::default();
+    for (index, m) in manifests.iter().enumerate() {
+        let mut opened = HistoryFacts::default();
+        opened.extend(serde_json::from_value::<Vec<HistoryFact>>(
+            facts["Batches"][index]["Facts"].clone(),
+        )?)?;
+        union.extend(opened.iter())?;
+        let state = StateStatement {
+            post_anchor: post[index].0,
+            accumulator_in: initial_auth_list_commitment(
+                public.network,
+                version,
+                m.start_height,
+                m.end_height,
+                m.parent_block_id,
+            )
+            .0,
+            accumulator_out: m.auth_list_commitment.0,
+            replay_in: initial_replay_commitment(
+                public.network,
+                m.start_height,
+                m.end_height,
+                m.parent_block_id,
+            )
+            .0,
+            replay_out: m.replay_commitment.0,
+            records: [0x11; 32],
+            requests: [0x12; 32],
+            authentication: opened
+                .commitment(public.network, route.history.genesis_hash)?
+                .0,
+            schedule: public.scheduleCommitment.0,
+        };
+        let signature = SignaturePublicValues {
+            network_instance_id: public.network,
+            protocol_version: version,
+            signature_proof_version: SignatureProofVersion::V1,
+            start_height: m.start_height,
+            end_height: m.end_height,
+            parent_block_id: m.parent_block_id,
+            last_block_id: m.last_block_id,
+            auth_list_commitment: m.auth_list_commitment,
+        };
+        for (kind, digest) in [
+            (STATE, state.commitment()?),
+            (DATA_AVAILABILITY, m.statement().commitment()?),
+            (PUBLIC_SIGNATURE_RANGE, signature.context_id()),
+        ] {
+            children.push(SettlementTask {
+                kind,
+                route: approved.children[&kind],
+                inputs: inputs(
+                    m,
+                    m,
+                    m.id(),
+                    if kind == STATE { anchor } else { B256::ZERO },
+                    digest,
+                ),
+            });
+        }
+        anchor = post[index];
+        batches.push(SettlementBatch {
+            manifest: m.clone(),
+            state,
+            facts: opened,
+        });
+    }
+    let history = route
+        .verify_checkpoint(&public, &witness.registration, h1)?
+        .statement(union.commitment(public.network, route.history.genesis_hash)?);
+    let shared = |digest| {
+        inputs(
+            &manifests[0],
+            &manifests[1],
+            public.batchCommitment,
+            parent,
+            digest,
+        )
+    };
+    children.push(SettlementTask {
+        kind: HISTORY,
+        route: approved.children[&HISTORY],
+        inputs: shared(history.commitment()?),
+    });
+    let mut task = SettlementTask {
+        kind: SETTLEMENT_AGGREGATION,
+        route: approved.aggregation,
+        inputs: shared(
+            public
+                .statement(public.proofConfigHash, &plan, &manifests)?
+                .commitment()?,
+        ),
+    };
+    let programs = BTreeMap::from([(public.proofConfigHash, approved)]);
+    let check =
+        |plan: &Schedule, public: &_, task: &_, children: &[_], batches: &[_], history: &_| {
+            SettlementApproval {
+                schedule: plan,
+                route: &route,
+                programs: &programs,
+            }
+            .check_settlement(
+                task,
+                SettlementProofs {
+                    public,
+                    registered_version: h1,
+                    witness: &witness,
+                    history,
+                    batches,
+                    children,
+                },
+            )
+        };
+    bind_children(&mut task, &children)?;
+    check(&plan, &public, &task, &children, &batches, &history)?;
+    let boundary = |timestamp| {
+        Schedule::new(
+            version,
+            0,
+            vec![ProtocolUpgrade {
+                timestamp,
+                version: ProtocolVersion(2),
+            }],
+        )
+    };
+    let end = manifests[1].end_execution_time;
+    check(
+        &boundary(end + 1)?,
+        &public,
+        &task,
+        &children,
+        &batches,
+        &history,
+    )?;
+    assert!(
+        check(
+            &boundary(end)?,
+            &public,
+            &task,
+            &children,
+            &batches,
+            &history
+        )
+        .is_err()
+    );
+    let mut incomplete = public.clone();
+    incomplete.rangePublicationCommitment =
+        range_publication_commitment(commitments.range, &[U256::ONE, U256::ZERO]);
+    assert!(incomplete.claim(&manifests).is_err());
+    for wrong in [
+        vec![manifests[0].clone()],
+        vec![manifests[0].clone(); 2],
+        vec![manifests[1].clone(), manifests[0].clone()],
+    ] {
+        assert!(public.claim(&wrong).is_err());
+    }
+    assert!(check(&plan, &public, &task, &children[..6], &batches, &history).is_err());
+
+    // Recompute dependencies even for the malformed children. Rejection
+    // must depend on the semantic mismatch, not stale TaskIDs alone.
+    for index in [1, 2, 3, 4, 5, 6] {
+        children[index].inputs.statement[0] ^= 1;
+        bind_children(&mut task, &children)?;
+        assert!(check(&plan, &public, &task, &children, &batches, &history).is_err());
+        children[index].inputs.statement[0] ^= 1;
+    }
+    for case in [
+        "parent",
+        "prefix",
+        "vk",
+        "checkpoint",
+        "state",
+        "union",
+        "order",
+        "batch",
+    ] {
+        let mut children = children.clone();
+        let mut batches = batches.clone();
+        match case {
+            "parent" => children[3].inputs.parent_anchor[0] ^= 1,
+            "prefix" => {
+                batches[0].state.schedule[0] ^= 1;
+                children[0].inputs.statement = batches[0].state.commitment()?.0;
+            }
+            "vk" => children[2].route.verifying_key_id[0] ^= 1,
+            "checkpoint" => children[4].inputs.history_checkpoint[0] ^= 1,
+            "state" => {
+                batches[0].state.authentication[0] ^= 1;
+                children[0].inputs.statement = batches[0].state.commitment()?.0;
+            }
+            "union" => {
+                batches[0].facts = batches[1].facts.clone();
+                batches[0].state.authentication = batches[1].state.authentication;
+                children[0].inputs.statement = batches[0].state.commitment()?.0;
+            }
+            "order" => children.swap(1, 4),
+            "batch" => children[6].inputs.batch_ref = manifests[0].id().0,
+            _ => unreachable!(),
+        }
+        bind_children(&mut task, &children)?;
+        assert!(
+            check(&plan, &public, &task, &children, &batches, &history).is_err(),
+            "{case}"
+        );
+    }
+    bind_children(&mut task, &children)?;
+    check(&plan, &public, &task, &children, &batches, &history)
+}

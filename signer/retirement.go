@@ -173,7 +173,7 @@ func (s *Signer) reconcileDuties(start uint64, a SigningRetirement, load func(ui
 		if err != nil {
 			return err
 		}
-		if r.Header.Height != h || r.Open.Instance != a.NetworkInstanceID {
+		if r.Header.Height != h || r.Open.NetworkInstanceID != a.NetworkInstanceID {
 			return errors.New("wrong signer replay history")
 		}
 		if err := s.checkReplayDecision(&r, rows); err != nil {
@@ -196,8 +196,11 @@ func (s *Signer) checkRetirementIntent(r *protocol.ReplayRecord, selection commo
 			return err
 		}
 		digest, err = protocol.SigningDigest(p, &open)
-		if len(scope) != 1 || open.Attempt != scope[0] || open.Attempt > r.Open.Attempt || open.Parent != r.Open.Parent || open.Instance != r.Open.Instance || open.Height != r.Open.Height {
+		if len(scope) != 1 || open.Attempt != scope[0] || open.Attempt > r.Open.Attempt || open.Parent != r.Open.Parent || open.NetworkInstanceID != r.Open.NetworkInstanceID || open.Height != r.Open.Height {
 			return errors.New("unresolved open attempt")
+		}
+		if err := s.schedule.CheckOpen(&open); err != nil {
+			return errors.Join(storage.ErrConflictingSigningIntent, err)
 		}
 	case protocol.BidSigning:
 		var bid protocol.Bid
@@ -205,8 +208,8 @@ func (s *Signer) checkRetirementIntent(r *protocol.ReplayRecord, selection commo
 			return err
 		}
 		digest, err = protocol.SigningDigest(p, &bid)
-		if len(scope) != 2 || scope[0] > r.Open.Attempt || bid.Amount != scope[1] || bid.SequencerKeyID != s.publicKey.ID(protocol.NetworkInstanceID(r.Open.Instance)) || scope[0] == r.Open.Attempt && bid.AuctionID != r.Selection.AuctionID {
-			return errors.New("unresolved bid revision")
+		if err := s.checkRetiringBid(r, scope, bid); err != nil {
+			return err
 		}
 	case protocol.NoticeSigning:
 		var n protocol.RecoveryNotice
@@ -230,9 +233,31 @@ func (s *Signer) checkRetirementIntent(r *protocol.ReplayRecord, selection commo
 	if err != nil {
 		return err
 	}
-	key := s.publicKey.ID(protocol.NetworkInstanceID(r.Open.Instance))
+	key := s.publicKey.ID(protocol.NetworkInstanceID(r.Open.NetworkInstanceID))
 	if signingRequestID(key, digest) != request {
 		return errors.New("signer intent belongs to another network or key")
+	}
+	return nil
+}
+
+// A superseded Attempt has its own AuctionID. Match each quote to the
+// retained Open before retiring it under the installed result at this height.
+func (s *Signer) checkRetiringBid(r *protocol.ReplayRecord, scope []uint64, bid protocol.Bid) error {
+	if len(scope) != 2 || scope[0] > r.Open.Attempt || bid.Amount != scope[1] || bid.SequencerKeyID != s.publicKey.ID(protocol.NetworkInstanceID(r.Open.NetworkInstanceID)) || scope[0] == r.Open.Attempt && bid.AuctionID != r.Selection.AuctionID {
+		return errors.New("unresolved bid revision")
+	}
+	saved, err := storage.ReadBidOpen(s.db, r.Open.Height, scope[0])
+	if err != nil {
+		return err
+	}
+	if saved == nil || saved.Open.Parent != r.Open.Parent || saved.Open.NetworkInstanceID != r.Open.NetworkInstanceID {
+		return storage.ErrConflictingSigningIntent
+	}
+	if err := s.schedule.CheckOpen(&saved.Open); err != nil {
+		return errors.Join(storage.ErrConflictingSigningIntent, err)
+	}
+	if id, err := saved.Open.AuctionID(); err != nil || id != bid.AuctionID {
+		return errors.Join(storage.ErrConflictingSigningIntent, err)
 	}
 	return nil
 }

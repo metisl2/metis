@@ -41,6 +41,11 @@ contract SourceFixture is GenericOutbox {
         _enableGeneric(domain);
     }
 
+    /// @dev Reapply the original quote so the price is unchanged but the version advances.
+    function refreshFee() external {
+        _setFee(10, 2, 3);
+    }
+
     function _collectFee(bytes32, uint256 fee) internal override {
         locked += fee;
     }
@@ -113,7 +118,6 @@ contract GenericDeliveryTest is SignedTransaction {
             bytes32(uint256(3)),
             outbox,
             1,
-            1,
             B.Direction.EthereumToMetis
         );
         source = SourceFixture(deployCode("GenericDelivery.t.sol:SourceFixture", abi.encode(d, budget)));
@@ -138,7 +142,6 @@ contract GenericDeliveryTest is SignedTransaction {
                 bytes32(uint256(3)),
                 outbox,
                 1,
-                1,
                 B.Direction(direction)
             );
             SourceFixture sender =
@@ -158,6 +161,23 @@ contract GenericDeliveryTest is SignedTransaction {
         }
     }
 
+    function testStaleQuoteDoesNotAppendOrLock() external {
+        (domain, fee, version,,) = source.quoteGenericFee(target, "", budget);
+        source.refreshFee();
+        vm.expectRevert(GenericOutbox.InvalidSend.selector);
+        source.sendGeneric{value: fee}(target, "", budget, domain, version);
+        (, uint64 count) = source.checkpoint();
+        assertEq(count, 0);
+        assertEq(source.locked(), 0);
+        (, uint256 currentFee, uint64 currentVersion,,) = source.quoteGenericFee(target, "", budget);
+        assertEq(currentFee, fee);
+        assertEq(currentVersion, version + 1);
+        source.sendGeneric{value: fee}(target, "", budget, domain, currentVersion);
+        (, count) = source.checkpoint();
+        assertEq(count, 1);
+        assertEq(source.locked(), fee);
+    }
+
     function testEarlierRootAndFixedSourceIdentity() external {
         vm.etch(target, hex"00");
         (domain, fee, version, size,) = source.quoteGenericFee(target, "", budget);
@@ -172,7 +192,17 @@ contract GenericDeliveryTest is SignedTransaction {
         );
         (bytes32 oldRoot,) = source.checkpoint();
         vm.roll(block.number + 1);
-        bytes32 foreign = keccak256("foreign domain");
+        bytes32 foreign = B.domain(
+            B.SourceDomain(
+                block.chainid,
+                bytes32(uint256(2)),
+                block.chainid,
+                bytes32(uint256(3)),
+                bytes32(uint256(9)),
+                1,
+                B.Direction.EthereumToMetis
+            )
+        );
         vm.expectRevert(GenericOutbox.InvalidSend.selector);
         source.sendGeneric{value: fee}(target, "", budget, foreign, version);
         bytes32 nextID = source.sendGeneric{value: fee}(target, "", budget, domain, version);

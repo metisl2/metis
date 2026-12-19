@@ -44,7 +44,19 @@ func BatchInputs(method abi.Method, data []byte) (ExecutionBatch, error) {
 	if err != nil || !bytes.Equal(canonical, wire) {
 		return ExecutionBatch{}, errors.New("noncanonical execution batch")
 	}
-	return *abi.ConvertType(args[0], new(ExecutionBatch)).(*ExecutionBatch), nil
+	type batchTuple struct {
+		Roots []struct {
+			Identity               bridge.RootTuple
+			AuthenticationEvidence []byte
+		}
+		Ranges []MessageRange
+	}
+	decoded := abi.ConvertType(args[0], new(batchTuple)).(*batchTuple)
+	batch := ExecutionBatch{Roots: make([]RootInput, len(decoded.Roots)), Ranges: decoded.Ranges}
+	for i, root := range decoded.Roots {
+		batch.Roots[i] = RootInput{root.Identity.Identity(), root.AuthenticationEvidence}
+	}
+	return batch, nil
 }
 
 // DecodeBatch binds each segment to an independently approved source and root,

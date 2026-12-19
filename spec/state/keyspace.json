@@ -1,7 +1,6 @@
 {
-  "profile": "fresh-genesis development",
-  "schemaVersionU16": 1,
-  "valueTypeID": "namespaceU16",
+  "protocolVersion": 1,
+  "leafTypeEncoding": "LE16(namespace) || LE16(1)",
   "keyEncoding": "concatenate identity fields in declaration order using their fixed-width SSZ serialization; a singleton has zero identity bytes",
   "commitments": "domains, path order, Empty and SMT proof encoding follow tree.json; value roots use standard SSZ hash_tree_root",
   "types": {

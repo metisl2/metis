@@ -48,7 +48,7 @@ func (n *History) SettlementView() (protocol.SettlementView, error) {
 
 func (n *History) projectSettlement(view protocol.SettlementView) (protocol.SettlementView, error) {
 	var empty protocol.SettlementView
-	if view.Network != n.profile.Instance || view.Genesis != n.image.Commitments.GenesisBlockID || view.Instance == (common.Hash{}) {
+	if view.Network != n.image.NetworkInstanceID() || view.Genesis != n.image.Commitments.GenesisBlockID || view.Instance == (common.Hash{}) {
 		return empty, errors.New("wrong settlement view identity")
 	}
 	if (view.Finalized != nil) != (view.FinalizedID != (common.Hash{})) || (view.Accepted != nil) != (view.AcceptedID != (common.Hash{})) || (view.Safe != nil) != (view.SafeID != (common.Hash{})) {

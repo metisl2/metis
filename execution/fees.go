@@ -32,10 +32,6 @@ func (n Chain) EstimateFees(ctx context.Context, parent, header *types.Header, f
 	if tx.Gas() > admission {
 		return nil, core.ErrGasLimitReached
 	}
-	units, err := MeterDA(tx)
-	if err != nil {
-		return nil, err
-	}
 	db, err := n.StateAt(parent.Root, parent.Number, parent.Time)
 	if err != nil {
 		return nil, err
@@ -47,7 +43,12 @@ func (n Chain) EstimateFees(ctx context.Context, parent, header *types.Header, f
 	}
 	evm := vm.NewEVM(core.NewEVMBlockContext(header, n, &header.Coinbase), db, n.Config(), vm.Config{})
 	defer evm.Release()
-	if _, err = BeginNormal(ctx, n, parent, header, db, evm, frozen); err != nil {
+	candidate, err := BeginNormal(ctx, n, parent, header, db, evm, frozen)
+	if err != nil {
+		return nil, err
+	}
+	units, err := MeterDA(tx, candidate.daEnvelopeUnits)
+	if err != nil {
 		return nil, err
 	}
 	price := frozen.Price.Uint64()

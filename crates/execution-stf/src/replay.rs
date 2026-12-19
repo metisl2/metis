@@ -1,6 +1,6 @@
 //! Joint replay of a native height with its authenticated state Witnesses.
 use crate::{
-    Profile,
+    ProtocolVersion, Schedule,
     normal::{Context, ExecutedBlock, ParentExecution, execute_block},
 };
 use alloy_consensus::Header;
@@ -8,6 +8,8 @@ use alloy_eips::eip7685::Requests;
 use alloy_primitives::{B256, Bytes, keccak256};
 use alloy_rlp::{Encodable, decode_exact, encode};
 use anyhow::{Context as _, Result, ensure};
+use metis_protocol::ReplaySchedule;
+use metis_protocol::l1::history::{HistoryFact, HistoryFacts};
 use metis_protocol::normal::{Bid, ReplayIdentity, ReplayInputs, ReplayRecord, WitnessSections};
 use metis_protocol::normal::{INVALID_EXECUTION_BLOCK_SIZE, INVALID_EXECUTION_HASH};
 
@@ -15,7 +17,7 @@ use metis_protocol::normal::{INVALID_EXECUTION_BLOCK_SIZE, INVALID_EXECUTION_HAS
 /// from the parent's authenticated History Facts and L1Origin cursor.
 pub struct ReplayContext<'a> {
     pub outbox_domain: Option<B256>,
-    pub instance: B256,
+    pub schedule: ReplaySchedule<'a>,
     pub chain_id: u64,
     pub execution_genesis: u64,
     pub publication_plan: B256,
@@ -36,7 +38,7 @@ pub fn verify(
     requests: &[Bytes],
 ) -> Result<(metis_protocol::normal::Head, Option<super::normal::Public>)> {
     let signed = ReplayRecord::decode_canonical(raw_record)?;
-    let replay = ReplayWitness::open(parent, context.instance, witness)?;
+    let replay = ReplayWitness::open(parent, context.schedule, witness)?;
     let (head, block, _) = replay.verify(
         parent,
         context,
@@ -65,7 +67,7 @@ pub fn verify_unsigned(
     raw_header: &[u8],
     requests: &[Bytes],
 ) -> Result<UnsignedResult> {
-    let replay = ReplayWitness::open(parent, context.instance, witness)?;
+    let replay = ReplayWitness::open(parent, context.schedule, witness)?;
     let (head, block, auth_roots) =
         replay.verify(parent, context, input, None, raw_header, requests)?;
     Ok(UnsignedResult {
@@ -83,7 +85,7 @@ struct ReplayWitness<'a> {
 impl<'a> ReplayWitness<'a> {
     fn open(
         parent: &metis_protocol::normal::Head,
-        instance: B256,
+        schedule: ReplaySchedule<'a>,
         witness: &'a [u8],
     ) -> Result<Self> {
         let sections = WitnessSections::decode(witness)?;
@@ -92,7 +94,7 @@ impl<'a> ReplayWitness<'a> {
             "Witness common head mismatch"
         );
         let native = metis_protocol::native::NativeParent::open_sections(
-            metis_protocol::NetworkInstanceID(metis_protocol::Hash(instance.0)),
+            schedule,
             metis_protocol::Hash(parent.consensus_root),
             sections,
         )?;
@@ -101,7 +103,7 @@ impl<'a> ReplayWitness<'a> {
     fn verify(
         self,
         parent: &metis_protocol::normal::Head,
-        context: ReplayContext<'_>,
+        context: ReplayContext<'a>,
         mut record: ReplayInputs,
         signed: Option<&ReplayRecord>,
         raw_header: &[u8],
@@ -111,17 +113,21 @@ impl<'a> ReplayWitness<'a> {
         Option<ExecutedBlock>,
         Vec<[u8; 32]>,
     )> {
-        use metis_protocol::{Hash, NetworkInstanceID, native::NativeParent, normal::Input};
+        use metis_protocol::{Hash, native::NativeParent, normal::Input};
         use ssz::Decode;
         let Self {
             sections,
             mut native,
         } = self;
-        let profile: Profile = serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
+        let el = ParentExecution::open(sections.execution, parent.execution_hash.into(), parent.e)?;
+        let prev = &el.header;
+        ensure!(
+            prev.state_root.0 == parent.execution_root,
+            "execution parent root mismatch"
+        );
         let identity = ReplayIdentity {
-            instance: context.instance.0,
-            protocol_profile: profile.protocol.0,
-            execution_profile: profile.id.0,
+            schedule: context.schedule,
+            parent_execution_time: prev.timestamp,
         };
         let bidder = |bid: &Bid| native.bidder(bid, record.open.open_time);
         let auth = if let Some(signed) = signed {
@@ -136,31 +142,16 @@ impl<'a> ReplayWitness<'a> {
             Vec::new()
         } else {
             record.authenticate_roles(parent, identity, native.validator(), bidder)?;
-            record.auth_roots(metis_protocol::BlockIDDomain(Hash(
-                profile.block_id_domain.0,
-            )))?
+            record.auth_roots()?
         };
         ensure!(
             record.open.publication_plan == context.publication_plan.0,
             "signed source context mismatch"
         );
-        let el = ParentExecution::open(sections.execution, parent.execution_hash.into(), parent.e)?;
-        let prev = &el.header;
+        record.open.protocol_version.rules()?;
         let expected_gas = native.execution().next_gas_limit(prev.gas_limit)?;
-        ensure!(
-            prev.state_root.0 == parent.execution_root,
-            "execution parent root mismatch"
-        );
-        ensure!(
-            Some(record.open.execution_time)
-                == prev
-                    .timestamp
-                    .checked_add(1)
-                    .map(|time| time.max(record.open.open_time)),
-            "invalid frozen execution time"
-        );
         let mut head = record.header.head(parent.e, parent.execution_root);
-        let hub = profile.addresses["L2RequestHub"].0.0;
+        let hub = metis_protocol::addresses::L2_REQUEST_HUB.into_array();
         let kind = record.header.kind;
         let reveal_witnesses = signed.map(|record| &record.key_reveal_witnesses[..]);
         let witness_count_matches = match reveal_witnesses {
@@ -190,7 +181,7 @@ impl<'a> ReplayWitness<'a> {
                 return Ok((head, None, auth));
             }
             native = NativeParent::open_sections(
-                NetworkInstanceID(Hash(context.instance.0)),
+                context.schedule,
                 Hash(parent.consensus_root),
                 sections,
             )?;
@@ -239,7 +230,7 @@ impl<'a> ReplayWitness<'a> {
             prev = Some(ty);
             match ty {
                 metis_protocol::hub::REQUEST_TYPE => {
-                    items = metis_protocol::hub::decode_prefix(data)?
+                    items = metis_protocol::hub::decode_prefix_with(data, |_| context.schedule)?
                 }
                 metis_protocol::bridge::OUTBOX_REQUEST_TYPE => {
                     checkpoint = metis_protocol::bridge::checkpoint(
@@ -264,7 +255,7 @@ impl<'a> ReplayWitness<'a> {
             &record,
             reveal_witnesses,
             &items,
-            profile.addresses["L2RequestHub"].0.0,
+            hub,
             context.updated_source,
             checkpoint,
         )?;
@@ -304,6 +295,7 @@ impl<'a> ReplayWitness<'a> {
         let number = h.number;
         let result = execute_block(
             Context {
+                schedule: context.schedule,
                 outbox_domain: context.outbox_domain,
                 parent_hash: parent.execution_hash.into(),
                 execution_hash: candidate_hash,
@@ -340,8 +332,7 @@ pub struct GenesisIdentity {
     pub instance: B256,
     #[serde(rename = "ChainID")]
     pub chain_id: u64,
-    #[serde(rename = "ExecutionProfileID")]
-    pub execution_profile: B256,
+    pub protocol_version: ProtocolVersion,
 }
 
 /// Source and common-head cursor for sequential replay from an approved Genesis.
@@ -354,15 +345,54 @@ pub struct RangeReplay {
     execution_genesis: u64,
     authority: serde_json::Value,
     published: metis_protocol::l1::Anchor,
+    history_facts: HistoryFacts,
     pending: Option<metis_protocol::l1::Anchor>,
     applied: [u8; 32],
     origin_storage_root: Option<B256>,
-    version: [u8; 32],
+    published_auth_version: [u8; 32],
     ethereum_genesis: B256,
 }
 
 impl RangeReplay {
     pub fn from_genesis(
+        head: metis_protocol::normal::Head,
+        identity: GenesisIdentity,
+        outbox_domain: Option<B256>,
+        authority: serde_json::Value,
+        evidence: &serde_json::Value,
+    ) -> Result<Self> {
+        Schedule::for_genesis(
+            identity.instance,
+            head.block_id.into(),
+            identity.protocol_version,
+            head.time,
+        )?;
+        Self::open_genesis(head, identity, outbox_domain, authority, evidence)
+    }
+
+    /// The Guest obtains the Genesis BlockID independently from its approved
+    /// parent context and verifies the Witness prefix against journal word
+    /// four. This path requires no compiled network activation dates.
+    pub fn from_witness_genesis(
+        schedule: ReplaySchedule<'_>,
+        expected_block: B256,
+        head: metis_protocol::normal::Head,
+        identity: GenesisIdentity,
+        outbox_domain: Option<B256>,
+        authority: serde_json::Value,
+        evidence: &serde_json::Value,
+    ) -> Result<Self> {
+        ensure!(
+            schedule.network() == identity.instance
+                && expected_block.0 == head.block_id
+                && schedule.plan().initial_version() == identity.protocol_version
+                && schedule.plan().version_at(head.time) == identity.protocol_version,
+            "unexpected Genesis identity or schedule"
+        );
+        Self::open_genesis(head, identity, outbox_domain, authority, evidence)
+    }
+
+    fn open_genesis(
         head: metis_protocol::normal::Head,
         identity: GenesisIdentity,
         outbox_domain: Option<B256>,
@@ -377,26 +407,21 @@ impl RangeReplay {
                 && identity.chain_id != 0,
             "invalid Genesis cursor"
         );
-        let profile: Profile = serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
-        use metis_protocol::{BlockIDDomain, Hash, execution_config::GenesisHeader};
-        ensure!(
-            identity.execution_profile == profile.id,
-            "unsupported Genesis execution profile"
-        );
+        use metis_protocol::execution_config::GenesisHeader;
+        let rules = identity.protocol_version.rules()?;
         let header = GenesisHeader {
-            instance: identity.instance.0,
-            protocol_profile: profile.protocol.0,
-            execution_profile: profile.id.0,
+            network_instance_id: identity.instance.0,
+            protocol_version: identity.protocol_version,
             h: head.h,
             e: head.e,
             chain_id: identity.chain_id,
             consensus_state_root: head.consensus_root,
             execution_block_hash: head.execution_hash,
-            execution_config_root: profile.execution_config.root(),
+            execution_config_root: rules.execution_config.root(),
         };
-        let block = header.block_id(BlockIDDomain(Hash(profile.block_id_domain.0)));
+        let block = header.block_id();
         ensure!(block.0.0 == head.block_id, "invalid Genesis BlockID");
-        let version = profile.auth_version.0;
+        let version = rules.auth_version.0;
         let applied = published.value_root(&authority, version)?;
         let ethereum_genesis = serde_json::from_value(authority["genesis"].clone())?;
         Ok(Self {
@@ -408,13 +433,20 @@ impl RangeReplay {
             chain_id: identity.chain_id,
             authority,
             published,
+            history_facts: HistoryFacts::default(),
             pending: None,
             applied,
             origin_storage_root: None,
-            version,
+            published_auth_version: version,
             ethereum_genesis,
         })
     }
+    /// Drain at each State proof boundary. The next replayed record
+    /// contributes its own inherited parent, even without a new UPDATE.
+    pub fn take_history_facts(&mut self) -> HistoryFacts {
+        std::mem::take(&mut self.history_facts)
+    }
+
     pub fn outbox(&self) -> Option<metis_protocol::bridge::Checkpoint> {
         self.outbox
     }
@@ -434,6 +466,7 @@ impl RangeReplay {
     ) -> Result<Option<super::normal::Public>> {
         let signed = ReplayRecord::decode_canonical(raw)?;
         let (public, _) = self.advance_inputs(
+            ReplaySchedule::client(self.instance),
             signed.replay_inputs(),
             Some(&signed),
             witness,
@@ -449,18 +482,20 @@ impl RangeReplay {
     /// to the DA and independently verified Signature journals.
     pub fn advance_unsigned(
         &mut self,
+        schedule: ReplaySchedule<'_>,
         input: ReplayInputs,
         witness: &[u8],
         header: &[u8],
         requests: &[Bytes],
         history: Option<&serde_json::Value>,
     ) -> Result<(Option<super::normal::Public>, Vec<[u8; 32]>)> {
-        self.advance_inputs(input, None, witness, header, requests, history)
+        self.advance_inputs(schedule, input, None, witness, header, requests, history)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn advance_inputs(
         &mut self,
+        schedule: ReplaySchedule<'_>,
         input: ReplayInputs,
         signed: Option<&ReplayRecord>,
         witness: &[u8],
@@ -468,23 +503,38 @@ impl RangeReplay {
         requests: &[Bytes],
         history: Option<&serde_json::Value>,
     ) -> Result<(Option<super::normal::Public>, Vec<[u8; 32]>)> {
-        let replay = ReplayWitness::open(&self.head, self.instance, witness)?;
+        ensure!(
+            schedule.network() == self.instance,
+            "unexpected replay schedule network"
+        );
+        let replay = ReplayWitness::open(&self.head, schedule, witness)?;
         let da_price = replay.native.price(&self.published);
-        let parent = self.published.value_root(&self.authority, self.version)?;
+        let parent = self
+            .published
+            .value_root(&self.authority, self.published_auth_version)?;
         let new = history
             .map(|h| metis_protocol::l1::successor(&self.authority, &self.published, h))
             .transpose()?;
         let plan = input.open.publication_plan;
-        if new.is_some() || plan != parent {
+        // A cached successor authenticates Ethereum facts. Its L2 identity
+        // belongs to the actual attempt that publishes those facts.
+        let update_auth_version = schedule
+            .open_rules(input.open.execution_time)?
+            .auth_version
+            .0;
+        let update = if new.is_some() || plan != parent {
             let successor = new
                 .as_ref()
                 .or(self.pending.as_ref())
                 .context("missing authenticated publication")?;
             ensure!(
-                successor.value_root(&self.authority, self.version)? == plan,
+                successor.value_root(&self.authority, update_auth_version)? == plan,
                 "publication root mismatch"
             );
-        }
+            Some(HistoryFact::from(successor))
+        } else {
+            None
+        };
         let mut projection = [0u8; 192];
         projection[24..32].copy_from_slice(&self.published.number.to_be_bytes());
         projection[56..64].copy_from_slice(&self.published.time.to_be_bytes());
@@ -492,7 +542,7 @@ impl RangeReplay {
             self.published.execution,
             self.published.state,
             self.ethereum_genesis.0,
-            self.version,
+            self.published_auth_version,
         ]) {
             word.copy_from_slice(&value);
         }
@@ -500,7 +550,7 @@ impl RangeReplay {
             &self.head,
             ReplayContext {
                 outbox_domain: self.outbox_domain,
-                instance: self.instance,
+                schedule,
                 chain_id: self.chain_id,
                 execution_genesis: self.execution_genesis,
                 publication_plan: plan.into(),
@@ -514,6 +564,13 @@ impl RangeReplay {
             header,
             requests,
         )?;
+        // The publication plan was consumed even for a CL-only outcome.
+        // Record it before a successful NORMAL can replace the parent.
+        self.history_facts
+            .insert(HistoryFact::from(&self.published))?;
+        if let Some(fact) = update {
+            self.history_facts.insert(fact)?;
+        }
         if let Some(next) = new {
             self.pending = Some(next);
         }
@@ -523,6 +580,7 @@ impl RangeReplay {
             self.applied = parent;
             if plan != parent {
                 self.published = self.pending.take().context("missing verified successor")?;
+                self.published_auth_version = update_auth_version;
             }
         }
         self.head = head;

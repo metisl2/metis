@@ -74,8 +74,8 @@
     "maximumPayloadBytes": 1184,
     "omitWhenEmpty": true
   },
-  "signatureRegistry": "../../protocol/signature-policy.json",
-  "algorithmEligibility": "source Protocol Profile at the height containing the reveal",
+  "signatureRegistry": "../protocol/signatures.json",
+  "algorithmEligibility": "versions[Open.ProtocolVersion].enrollmentAlgorithms at the including Open.ExecutionTime",
   "unknownAlgorithm": "reject activation",
   "keyIDExample": {
     "network": "0x0000000000000000000000000000000000000000000000000000000000000001",
@@ -107,7 +107,7 @@
       "sequence beyond authenticated parent consumption cursor",
       "authenticated request status other than PendingKey, or a PendingKey whose ExpiresAtH is at or before the candidate height",
       "KeyID differs from the immutable request",
-      "algorithm ineligible under historical profile",
+      "algorithm ineligible for enrollment at the consuming Open execution time",
       "matching public-key bytes fail algorithm-specific encoding",
       "matching PoP bytes fail verification under valid matching key"
     ],
@@ -230,7 +230,7 @@
     "sequencer": "role 2, permanent index starting at zero and explicit nonzero owner"
   },
   "requestLifecycle": {
-    "requestSchema": "METIS_REQUEST_KEY_REVEAL",
+    "requestABI": "uint64 enqueuedExecutionTime, bytes32 instance, uint64 sequence, uint64 enqueuedHeight, uint8 kind, uint64 entity, address applicant, address recipient, uint64 gweiAmount, uint64[5] values, address beneficiary, bytes32 keyID",
     "maximumRequestKind": 18,
     "reservedRequestKinds": [3, 4],
     "hubItemBytes": 512,
@@ -332,11 +332,10 @@
       "hubInstance": 2,
       "hubCursors": 3,
       "hubQueue": 4,
-      "hubLayoutID": 5,
-      "hubCreationAuthorized": 6,
-      "hubKeyRevealDAFee": 7,
-      "hubSequencers": 8,
-      "hubPendingOwners": 9,
+      "hubCreationAuthorized": 5,
+      "hubKeyRevealDAFee": 6,
+      "hubSequencers": 7,
+      "hubPendingOwners": 8,
       "depositStatus": {
         "Missing": 0,
         "Pending": 1,
@@ -359,7 +358,6 @@
         }
       }
     },
-    "hubLayoutID": "0xc29d84d3cb0d11082efb2508e7393b10d81618243e7ab0cb0d68b8b2203d949e",
     "abiTargets": {
       "submissionAuthorizationAndPrice": "L2RequestHub",
       "fundRewardPool": "L2Treasury",

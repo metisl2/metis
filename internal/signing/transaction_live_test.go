@@ -260,7 +260,7 @@ func TestWorkingKMSPermissionExpiresDuringOpen(t *testing.T) {
 	}
 	defer func() { _ = m.Close() }()
 	tx := types.NewTx(&types.DynamicFeeTx{ChainID: id, To: &sender, Gas: params.TxGas, GasTipCap: big.NewInt(params.GWei), GasFeeCap: big.NewInt(2 * params.GWei)})
-	intent := txmanager.Intent{Purpose: "test-transfer", Profile: common.Hash{1}, Authorization: common.Hash{2}, Messages: []common.Hash{{3}}}
+	intent := txmanager.Intent{Purpose: "test-transfer", ProtocolVersion: 1, Authorization: common.Hash{2}, Messages: []common.Hash{{3}}}
 	if _, err = m.Submit(ctx, view, intent, tx, false); !errors.Is(err, context.DeadlineExceeded) || reads.Load() != 1 || signs.Load() != 0 {
 		t.Fatal("expired permission during KMS initialization", reads.Load(), signs.Load(), err)
 	}

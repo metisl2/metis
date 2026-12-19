@@ -92,12 +92,7 @@ func executorDelivery(t *testing.T, work, url string, n *metisnode.Node, img *ge
 	if err != nil {
 		t.Fatal(err)
 	}
-	addresses, err := jsonfile.Read[struct {
-		SystemAddresses struct{ L2BridgeDispatcher, L2FeeLedger common.Address }
-	}]("../genesis/profile.json")
-	if err != nil {
-		t.Fatal(err)
-	}
+	addresses := genesis.SystemAddresses()
 	retired := os.Getenv("METIS_BRIDGE_STEP") == "asset-retirement-delivery"
 	prefix := "executor-"
 	keyNumber := byte(9)
@@ -129,8 +124,8 @@ func executorDelivery(t *testing.T, work, url string, n *metisnode.Node, img *ge
 	if err != nil {
 		t.Fatal(err)
 	}
-	profile, _ := img.ProfilesAt(n.Head().H + 1)
-	dispatcher := addresses.SystemAddresses.L2BridgeDispatcher
+	version := manifest.ProtocolVersion
+	dispatcher := addresses.L2BridgeDispatcher
 	code, err := client.CodeAtHash(ctx, dispatcher, n.Head().ExecutionHash)
 	if err != nil {
 		t.Fatal(err)
@@ -138,7 +133,7 @@ func executorDelivery(t *testing.T, work, url string, n *metisnode.Node, img *ge
 	cfg := scheduler.Configuration{MaxRetrySeconds: 60, ReserveDirectory: filepath.Join(work, "reserve-incidents"), DailyBudgetWei: big.NewInt(2e18), MinBalanceWei: new(big.Int),
 		RPC: url, JournalRoot: filepath.Join(work, prefix+"nonce"), DispatcherArtifact: "contracts/out/L2BridgeDispatcher.sol/L2BridgeDispatcher.json",
 		Domain: txmanager.Domain{GenesisHeight: manifest.ExecutionGenesisHeight, Genesis: img.Commitments.ExecutionBlockHash, ChainID: img.Execution.Config.ChainID, Sender: sender, FirstNonce: first},
-		Source: domain, Dispatcher: dispatcher, FeeLedger: addresses.SystemAddresses.L2FeeLedger, DispatcherCodeHash: crypto.Keccak256Hash(code), ProtocolProfile: profile,
+		Source: domain, Dispatcher: dispatcher, FeeLedger: addresses.L2FeeLedger, DispatcherCodeHash: crypto.Keccak256Hash(code), ProtocolVersion: version,
 		KeystoreFile: keyFile, PasswordFile: password, Indexed: &scheduler.IndexConfig{Network: filepath.Join(work, "source"), Contracts: "contracts/out", EthereumRPC: reference.ExecutionURL, BeaconURL: reference.BeaconURL, Directory: indexDir, Queue: filepath.Join(work, "executor-schedule"), ScanLimit: 8, RetrySeconds: 1},
 	}
 	permit := scheduler.Permission{CumulativeBudgetWei: big.NewInt(2e18), AcceptUnboundedDA: true, Indexed: true, Authorization: common.HexToHash("0x01"), Expires: time.Now().Add(time.Hour), MaxNetworkFeeWei: big.NewInt(1e18), FeeCapWei: big.NewInt(2000000000), TipCapWei: big.NewInt(1), GasLimit: 8000000}
@@ -440,19 +435,14 @@ func checkRetiredPrincipal(t *testing.T, work string, c *ethclient.Client, cfg s
 	if err != nil {
 		t.Fatal(err)
 	}
-	profile, err := jsonfile.Read[struct {
-		SystemAddresses struct{ L2NativeReserve common.Address }
-	}]("../genesis/profile.json")
-	if err != nil {
-		t.Fatal(err)
-	}
+	addresses := genesis.SystemAddresses()
 	header, err := c.HeaderByHash(t.Context(), r.Included.Block)
 	if err != nil {
 		t.Fatal(err)
 	}
 	balance := func(hash common.Hash) *big.Int {
 		t.Helper()
-		if info.Token == profile.SystemAddresses.L2NativeReserve {
+		if info.Token == addresses.L2NativeReserve {
 			b, err := c.BalanceAtHash(t.Context(), asset.Recipient, hash)
 			if err != nil {
 				t.Fatal(err)

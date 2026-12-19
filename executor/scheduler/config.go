@@ -6,6 +6,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 
+	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/protocol/bridge"
 	"github.com/metisl2/metis/txmanager"
 )
@@ -21,7 +22,8 @@ type Configuration struct {
 	Domain                                txmanager.Domain
 	Source                                bridge.SourceDomain
 	Dispatcher, FeeLedger                 common.Address
-	DispatcherCodeHash, ProtocolProfile   common.Hash
+	DispatcherCodeHash                    common.Hash
+	ProtocolVersion                       protocol.ProtocolVersion
 	KeystoreFile, PasswordFile, KMSKeyARN string
 	Indexed                               *IndexConfig
 }

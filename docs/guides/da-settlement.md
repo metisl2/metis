@@ -15,6 +15,10 @@ Run from the repository root with `curl` and `jq`. The Builder follows a running
 | `publisher.json` | [Working account configuration](working-accounts.md#provisioning) for a dedicated, funded sender. Set `Network`, `Route` and `ArchiveConfig` to the paths in `SOURCE`, `ROUTE` and `ARCHIVES`. |
 | `publication-permit.json` | Separate spending permission for the approved settlement target, Blob indices and fee limits. |
 
+Match the Settlement and HistoryRegistry proxy addresses and runtime CodeHashes, Metis network, SettlementInstanceID, history instance, history version and Ethereum chain to the approved deployment. Keep the initial implementations, their code hashes, ProxyAdmin and upgrade owner in the deployment audit. A compatible implementation upgrade preserves the route. The approved governance controls implementation code, dependencies, permissions, storage layout and historical semantics. Historical proofs authenticate the selected proxy state only. Stop on an incompatible layout or rule change until a formal protocol upgrade is approved.
+
+In the permission’s `Target`, supply `ChainID` as a decimal string, `GenesisHash` as the Ethereum genesis hash, `Address` as the Settlement proxy and `Instance` as SettlementInstanceID. The Publisher checks the signing endpoint’s chain and canonical block, proxy code, network and instance. The intent binds the authorization, network, destination, BatchID, index and Blob commitment.
+
 ### Start the Builder
 
 ```sh
@@ -66,7 +70,26 @@ build/metis-da tx report --config publisher.json --nonce 0
 
 `GET /batches/{id}` returns the Manifest and ordered hash index. `GET /batches/{id}/blobs/{index}` returns the raw Blob.
 
-The deployment obtains its source height table with `go run ./cmd/metis-node genesis inspect source-profiles --network "$SOURCE"`. A network with one Profile has one row beginning at H1. A scheduled activation starts a new batch. The Publisher journal retains the ordered hash index and every signed transaction for a BatchID, offset and settlement target.
+Check the approved [protocol schedule](genesis-and-l1.md#check-the-protocol-schedule) with `metis-node genesis inspect protocol-schedule --network "$SOURCE"`. The Builder checks the actual `ExecutionTime` of each Open and result, including CL-only records. The first record using a new version starts a new Batch. The [256-byte ABI Manifest](../design/da-settlement/publication.md#51-manifest) uses eight words. Number words from zero. In word 1, require 20 zero bytes, then read the 4-byte codec and 8-byte length. Read word 3 as four unsigned 8-byte integers in order, first the start and end heights, then the start and end execution times. All integers are big-endian. Use the exact bytes from `BatchRegistered` to recompute the BatchID before storing the manifest. Verify its `startExecutionTime` and `endExecutionTime` against the records. The Publisher retains the ordered hash index and every signed transaction for the BatchID, offset and settlement target. When a later upgrade is appended, keep the same Prepared archive, task selection and sender journal. Recheck the parent and canonical coverage before retrying. Preserve the original bytes and authorization constraints.
+
+Before delivering a proof, compare **both** execution times of every Batch with the full approved plan. Check `checkpointVersions(checkpointID)` on the fixed Registry. Stop on zero or a mismatch with the eight-word preimage. Read `proofConfigs(P)` on Settlement using the approved ProofConfigHash. Require its enabled flag, protocol and history versions, verifier, program and VK to match. Several programs can be live for the same versions. If governance disabled P, keep the old evidence and reprove outstanding work using an enabled program. Historical verification always uses the recorded P.
+
+Keep the approved Ethereum genesis, fork and preset rules with each Guest release. A Registry upgrade preserves old entries. Compare `scheduleCommitments(version)` with the prefix through that version. V1 uses its initial version and an empty list. V2 includes its activation. A later V3 leaves both prefixes unchanged.
+
+### Prepare one settlement range
+
+Supply 1–64 complete Prepared BatchIDs in execution order from a closed node and its Prepared archive. The following example joins two contiguous Batches. Use a single ID for a singleton. The command emits the verified inputs on stdout and writes the full Blobs in Manifest order separately.
+
+```sh
+metis-da inputs export "$FIRST_BATCH_ID" "$SECOND_BATCH_ID" \
+  --archive "$PREPARED" --datadir "$CLOSED_NODE" --network "$SOURCE" --route "$ROUTE" \
+  --blobs range.blobs > range.inputs.json
+cargo run --locked --quiet -p metis-da-blob --bin verify-da -- range.inputs.json range.blobs
+```
+
+Check the ordered list, packed range, Blob count, BatchCommitment, folded replay and RangePublicationCommitment. The second command checks complete KZG commitments natively. Obtain the approved proof for the same data, State and signatures and one registered checkpoint covering all required facts. The 896-byte public values bind P at [64,96), prefix at [96,128), list, replay and publication at [128,224), checkpoint at [224,256), then parent and post. Compare every `publishedBitmap(id)` to the full mask derived from that Batch’s Blob count. Wait on missing positions. Recheck the live parent, approval, authorization and coverage immediately before submitting `acceptRange(P, (ids, range, replay, checkpoint, post), proof)`.
+
+Expect one `RangeAccepted` with the exact ordered IDs, their commitment and P. Only the last height opens a record. Keep every individual BatchID for archive lookup. Store the consecutive 256-byte Manifests under `<BatchCommitment>.manifest.abi` for finalized synchronization. Missing data in either recovery domain blocks signature release for the range.
 
 For external signature workers, pass `--prover-token-file FILE` to `builder run` or `archive serve`. Configure a private bearer token containing at least 32 non-whitespace bytes. Bind the listener to loopback and use authenticated TLS termination or a protected tunnel for remote access. The worker discovers durable batches from `GET /batches`. With the bearer credential it reads `GET /prover/batches/{BatchID}/heights/{H}/{part}`. The three SSZ parts are `replay`, `signature` and `signer-keys`. HTTP byte ranges support resumption. Verify the signature sidecar's RecordHash against the complete canonical replay bytes, and authenticate the two role openings against the historical parent state. The [external prover interface](../../prover/tasks.go) defines the logical task and artifact operations; the Prepared HTTP service currently exposes frozen input reads.
 
@@ -132,7 +155,7 @@ metis-node replay finalized --network "$SOURCE" --route "$ROUTE" --accepted-id "
   --l1-evidence "$PUBLICATIONS" --history "$HISTORY" --datadir "$DESTINATION" --archive-config "$ARCHIVES"
 ```
 
-Keep the finalized publication evidence and History Witnesses with the published data. The second command reads the evidence from disk and fetches unsigned Blobs from the configured S3 archives. It restores the finalized commitment state and EL history using the exact Accepted evidence and DA. Replay obtains Genesis keys from the approved Genesis and recovers every NORMAL reveal opening from its Batch dictionary, including business rejections. It verifies each opening against the network, source Profile and KeyID before installing the recovered workspace. Original PoP witnesses are unnecessary for this path. Export a snapshot from an Archive with the complete authenticated public-key set. Supply `--snapshot-datadir` to start from a closed snapshot node directory whose specific AcceptedID belongs to the same verified prefix. Use `--resume` to extend an existing offline replay workspace, including one with a signed prefix from `metis-node replay signed --batch`. Finalized replay verifies the overlapping inputs before advancing the DA cursor. A failed invocation leaves the prior complete checkpoint available. An authenticated conflict persists a safety halt. The reported gap identifies the missing or invalid input. Start the recovered node with `metis-node run --datadir "$DESTINATION" --network "$SOURCE"`. Query installed unsigned inputs with `metis_getReplayRecord`. `metis_getSignedRecord` requires an original signed record.
+Keep the finalized publication evidence and History Witnesses with the published data. The second command reads the evidence from disk and fetches unsigned Blobs from the configured S3 archives. It restores the finalized commitment state and EL history using the exact Accepted evidence and DA. Replay obtains Genesis keys from the approved Genesis and recovers every NORMAL reveal opening from its Batch dictionary, including business rejections. It verifies each opening against the network, the rules at the original execution time and the registered KeyID before installing the recovered workspace. Original PoP witnesses are unnecessary for this path. Export a snapshot from an Archive with the complete authenticated public-key set. Supply `--snapshot-datadir` to start from a closed snapshot node directory whose specific AcceptedID belongs to the same verified prefix. Use `--resume` to extend an existing offline replay workspace, including one with a signed prefix from `metis-node replay signed --batch`. Finalized replay verifies the overlapping inputs before advancing the DA cursor. A failed invocation leaves the prior complete checkpoint available. An authenticated conflict persists a safety halt. The reported gap identifies the missing or invalid input. Start the recovered node with `metis-node run --datadir "$DESTINATION" --network "$SOURCE"`. Query installed unsigned inputs with `metis_getReplayRecord`. `metis_getSignedRecord` requires an original signed record.
 
 For an unsettled Batch, put the Manifest in `manifest.json` and the Blobs in `0.blob`, `1.blob`, and so on in `DIRECTORY`. If available, include the ordered versioned hashes as a JSON array in `blob-hashes.json`. Run `metis-node replay signed --batch DIRECTORY --network SOURCE --datadir DESTINATION --records SIGNED_ARCHIVE --history HISTORY`. Independently retained `H.ssz` files supply the original signatures. The importer matches their unsigned inputs to the carrier, verifies the full native transition and installs the Batch together. Missing signatures return `SIGNATURE_AUTH_PENDING`. For a numbered signed archive with execution Witnesses, run `metis-node replay signed --network SOURCE --datadir DESTINATION --records SIGNED_ARCHIVE --through H`. Set `--history HISTORY` if L1 History Witnesses are kept separately. Use `--resume` explicitly to validate and continue an installed prefix or append another Batch.
 
@@ -149,7 +172,29 @@ The command verifies the selected acceptance in the common Safe view of the conf
 
 ## Audit a public signature proof
 
-Use the local approval configuration for the external verifier. Supply the independently expected binary journal and the SSZ artifact delivered by the prover. To compare the journal with locally installed history as well, add `--datadir CLOSED_NODE --network APPROVED_GENESIS`. The command reconstructs the complete range against the installed endpoints and historical profile schedule before invoking the verifier.
+Set `VERIFIER_CONFIG` to a local JSON file containing a nonempty array of approved routes, even for a single verifier. For each route supply an absolute executable path and replace each placeholder with the approved nonzero 32-byte value in `0x` hex. Confirm the executable's SHA-256 independently. The resource limits below are examples. `MaxProofBytes` may be at most 16 MiB.
+
+```json
+[
+  {
+    "Executable": "/opt/metis/bin/verify-signature",
+    "ExecutableSHA256": "<approved SHA-256>",
+    "NetworkInstanceID": "<approved instance>",
+    "ProtocolVersion": 1,
+    "SignatureProofVersion": 1,
+    "ProgramID": "<approved program>",
+    "VerifyingKeyID": "<approved key>",
+    "FormatID": "<approved format>",
+    "MaxProofBytes": 1048576,
+    "MaxConcurrent": 2,
+    "TimeoutMillis": 30000
+  }
+]
+```
+
+Both versions are uint32 JSON numbers. This release supports `(1, 1)`. To approve another program, append its complete entry. The combination of network, both versions, program, verifying key and format must be unique. Keep the routes needed to verify historical proofs. An unapproved combination fails verification.
+
+Supply an independently expected 152-byte binary journal and the public SSZ artifact delivered by the prover. To check against installed history, add `--datadir CLOSED_NODE --network APPROVED_GENESIS` together. The command reconstructs the complete range using the approved schedule and the original execution times before invoking the verifier.
 
 ```sh
 metis-node proof verify "$VERIFIER_CONFIG" "$EXPECTED_JOURNAL" "$PROOF_ARTIFACT"
@@ -166,7 +211,7 @@ metis-node proof import --datadir "$DATADIR" --network "$NETWORK" \
   "$VERIFIER_CONFIG" "$EXPECTED_JOURNAL" "$PROOF_ARTIFACT"
 ```
 
-Restart the archive node. Peers can now retrieve its proof, canonical records, public keys and retained witnesses. A node using finalized evidence obtains its checkpoint through its configured Settlement route and L1 verifier. To serve the matching manifest before the first online install, place the 320-byte ABI encoding in `History.FinalityEvidence/<BatchID>.manifest.abi`, using the 0x-prefixed hex BatchID. A node that installs the finalized range retains and serves this manifest. Missing witness or key material can come from another connected peer. An unavailable standalone verifier leaves native and independently finalized synchronization available.
+Restart the archive node. Peers can now retrieve its proof, canonical records, public keys and retained witnesses. A node using finalized evidence obtains its checkpoint through its configured Settlement route and L1 verifier. To serve a finalized range before the first online install, use the indexed, 0x-prefixed `BatchCommitment` from `RangeAccepted` as the filename stem under `History.FinalityEvidence`. For the ordered IDs in the event, concatenate the corresponding binary 256-byte `manifest.abi` objects with no length header, separator or outer ABI array. Verify that `<BatchCommitment>.manifest.abi` has `256 × n` bytes and that the computed list commitment matches the record, including when n is one. The installed node retains and serves this entire sequence. Missing witness or key material can come from another connected peer. An unavailable standalone verifier leaves native and independently finalized synchronization available.
 
 ## Development replay before acceptance
 
@@ -174,7 +219,7 @@ Run `node tools/da/derive.mjs ROUTE SOURCE DATADIR`. The tool reconstructs the o
 
 ### Checking a proof delivery
 
-For a public Signature Proof covering one complete finalized Batch, run the read-only joint check from the repository root. Supply the approved signature verifier configuration, its exact 208-byte journal, the public SSZ artifact, and the raw aggregate proof submitted to `L1Settlement.acceptRange`. Use a closed node with the range installed and the authenticated publication archive for that AcceptedID.
+For a public Signature Proof covering one complete finalized Batch, run the read-only joint check from the repository root. Supply the approved signature verifier configuration, its exact 152-byte journal, the public SSZ artifact, and the raw aggregate proof submitted to `L1Settlement.acceptRange`. Use a closed node with the range installed and the authenticated publication archive for that AcceptedID.
 
 ```sh
 make build-go
@@ -183,11 +228,11 @@ node tools/da/check-proof-delivery.mjs build/metis-node build/metis-da \
   "$NETWORK" "$DATADIR" "$ROUTE" "$L1_EVIDENCE" "$ACCEPTED_ID"
 ```
 
-The check recomputes the signature journal from installed history, invokes the locally pinned verifier, verifies L1 finality and the official publication prefix, matches the signature range to the published Manifest and compares the aggregate bytes with the direct acceptance transaction. Its output includes the public ArtifactID, BatchID, AcceptedID and transaction hash. Use an approved production route and verifier for release evidence. The recursive child-program and VK negative fixtures belong to the external Guest delivery.
+The check recomputes the signature journal from installed history, invokes the locally pinned verifier, verifies L1 finality and the official publication prefix, matches the signature range to one complete Manifest from the authenticated ordered list and compares the aggregate bytes with the direct acceptance transaction. Its output includes the public ArtifactID, both verified versions, BatchID, BatchCommitment, AcceptedID and transaction hash. Repeat for each Batch using the same aggregate and AcceptedID, including when its internal height has no record. Use an approved production route and verifier for release evidence. The recursive child-program and VK negative fixtures belong to the external Guest delivery.
 
 ## Native registration evidence
 
-These commands target the local Ethereum devnet (chain ID 754157) with the development HistoryRegistry instance and Fulu/Gloas history profile. From the repository root run `make contracts-build`. Set `WORK` to the deployment directory containing the approved network in `source/`, `route.json`, `sources.json` with both CL/EL pairs, the funded registrar's `registrar.key` and the persistent `window/` journal. The account must match `route.registrar`. Keep these inputs private.
+These commands target the local Ethereum devnet (chain ID 754157) with the development HistoryRegistry instance and `HistoryVersion` 1 for Fulu/Gloas. From the repository root run `make contracts-build`. Set `WORK` to the deployment directory containing the approved network in `source/`, `route.json`, `sources.json` with both CL/EL pairs, the funded registrar's `registrar.key` and the persistent `window/` journal. The account must match `route.registrar`. Keep these inputs private.
 
 Use `node tools/genesis/register-checkpoint.mjs "$WORK" follow` for continuous maintenance. For one-shot collection, stop the worker using that journal first. Set `ACCEPTED_ID` to the exact ID emitted by Settlement. Omitting that argument processes all discovered endpoints and reports incomplete work if a later checkpoint is still needed. Retry with the same journal.
 
@@ -198,4 +243,8 @@ go run ./cmd/metis-da settlement verify-registration --work "$WORK" \
   --checkpoint-id "$CP" --accepted-id "$ACCEPTED_ID"
 ```
 
-Compare H, E, BlockID, both state roots, execution hash and Outbox with the installed endpoint. Retain `accepted-finality/$CP.registration.json`, `$CP.registry.json` and `$ACCEPTED_ID.$CP.evidence.json` together with the approved inputs. These contain the registration preimage, authenticated finalized Ethereum state and proxy proofs, historical SSZ and Settlement openings. Use the same verification command offline. A checkpoint may cover several records. Keep a separate opening for each one. For online backing or solvency checks the collector selects the earliest authenticated execution block covering the record. Preserve `native-backing.json` alongside `native-backing.openings.json`. Offline checks use the recorded checkpoint so later registrations cannot change the state against which the account proofs open. Re-run collection after interruption and check the registration account nonce and canonical inclusion before retrying a transaction. Preserve conflicting authenticated IDs and stop affected operations.
+Compare H, E, BlockID, both state roots, execution hash and Outbox with the installed endpoint. Recompute `BatchCommitment` from the ordered IDs and match it and `ProofConfigHash` to the specific `RangeAccepted` event. The command authenticates the Registry proxy and registration, then the historical Settlement proxy, network, instance and all twelve record words. It recomputes the requested AcceptedID with the proof hash stored in that record. A missing or substituted proof hash fails verification even if a newer version is active.
+
+Keep access to a Beacon archive that serves the checkpoint state at its registered slot. A provider may prune the lookup by state root first. On first use, the collector reads `/eth/v2/debug/beacon/states/{slot}` and checks the decoded SSZ state against the registered root before caching `accepted-finality/$CP.checkpoint.ssz`. Keep this file to open additional records after pruning. A missing state needs an archive with the same history. On a root mismatch check the network, checkpoint, rules and provider before retrying.
+
+Retain `accepted-finality/$CP.registration.json`, `$CP.registry.json` and `$ACCEPTED_ID.$CP.evidence.json` together with the approved inputs. These contain the registration preimage, authenticated finalized Ethereum state and proxy proofs, historical SSZ and Settlement openings. Use the same verification command offline. A checkpoint may cover several records. Keep a separate opening for each one. For online backing or solvency checks the collector selects the earliest authenticated execution block covering the record. Preserve `native-backing.json` alongside `native-backing.openings.json`. Offline checks use the recorded checkpoint so later registrations cannot change the state against which the account proofs open. Re-run collection after interruption and check the registration account nonce and canonical inclusion before retrying a transaction. Preserve conflicting authenticated IDs and stop affected operations.

@@ -50,7 +50,7 @@ func TestProofMonitorReportsChangedStoreBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.EvidenceWork = dir
-	if err := runProofService(t.Context(), c, time.Second, true); err == nil || !strings.Contains(err.Error(), "missing Genesis bridge profile") {
+	if err := runProofService(t.Context(), c, time.Second, true); err == nil || !strings.Contains(err.Error(), "missing Genesis bridge configuration") {
 		t.Fatalf("proof worker started without a bridge: %v", err)
 	}
 	c.Stores.Endpoints[0] = "http://different-origin"

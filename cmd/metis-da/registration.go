@@ -14,7 +14,7 @@ import (
 
 const registrationWait = 2 * time.Minute
 
-// Verify the approved registry's registered[id] (mapping at slot zero) in an
+// Verify the approved Registry's checkpointVersions[id] (slot zero) in an
 // authenticated execution state. A newly mined registration may still be pending.
 func registrationCommand() *cobra.Command {
 	var work, network, route, dir string

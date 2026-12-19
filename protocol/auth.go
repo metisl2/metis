@@ -42,7 +42,7 @@ type SignatureSidecar struct {
 
 // AuthStatement is derived in source order from one canonical height.
 type AuthStatement struct {
-	Instance, Profile    common.Hash
+	Instance             common.Hash
 	Height               uint64
 	ParentID, ParentRoot common.Hash
 	Attempt              uint64
@@ -52,14 +52,14 @@ type AuthStatement struct {
 	Digest               SignDigest
 }
 
-func (r *ReplayRecord) AuthStatements(domain BlockIDDomain) ([]AuthStatement, error) {
+func (r *ReplayRecord) AuthStatements() ([]AuthStatement, error) {
 	o := &r.Open
-	base := AuthStatement{Instance: o.Instance, Profile: o.ProtocolProfile, Height: o.Height, ParentID: o.Parent.BlockID, ParentRoot: o.Parent.ConsensusRoot, Attempt: o.Attempt, KeyID: o.ValidatorKeyID}
+	base := AuthStatement{Instance: o.NetworkInstanceID, Height: o.Height, ParentID: o.Parent.BlockID, ParentRoot: o.Parent.ConsensusRoot, Attempt: o.Attempt, KeyID: o.ValidatorKeyID}
 	list := make([]AuthStatement, 0, BaseReplaySignatureCount)
 	add := func(p SigningPurpose, entity uint64, key, id Hash, root common.Hash) {
 		statement := base
 		statement.Purpose, statement.Entity, statement.KeyID, statement.ObjectID = p, entity, key, id
-		statement.Digest = DeriveSignDigest(HeaderRoot(root), BlockSigningDomain(objectDomain(p.String())))
+		statement.Digest = signingDigest(HeaderRoot(root), p)
 		list = append(list, statement)
 	}
 	b := &r.Winner.Bid
@@ -72,7 +72,7 @@ func (r *ReplayRecord) AuthStatements(domain BlockIDDomain) ([]AuthStatement, er
 	if err != nil {
 		return nil, err
 	}
-	add(ResultSigning, 0, o.ValidatorKeyID, Hash(DeriveBlockID(HeaderRoot(root), domain)), root)
+	add(ResultSigning, 0, o.ValidatorKeyID, Hash(DeriveBlockID(HeaderRoot(root))), root)
 	return list, nil
 }
 

@@ -219,7 +219,7 @@ func (w exitingWorker) SendTransaction(ctx context.Context, tx *types.Transactio
 func takeoverPayment(id *big.Int) (*types.Transaction, Intent) {
 	to := common.HexToAddress("0x2000")
 	tx := types.NewTx(&types.DynamicFeeTx{ChainID: id, Gas: params.TxGas, GasFeeCap: big.NewInt(3 * params.GWei), GasTipCap: big.NewInt(params.GWei), To: &to, Value: big.NewInt(9)})
-	intent := Intent{Purpose: "execute", Authorization: common.Hash{1}, Profile: common.Hash{2}, Messages: []common.Hash{{3}}}
+	intent := Intent{Purpose: "execute", Authorization: common.Hash{1}, ProtocolVersion: 1, Messages: []common.Hash{{3}}}
 	return tx, intent
 }
 

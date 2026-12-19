@@ -196,7 +196,7 @@ func (a *account) authorize(ctx context.Context, v txmanager.View, i txmanager.I
 		return nil, err
 	}
 	o := a.task
-	if i.Authorization != p.Authorization || i.Profile != p.Target.Profile || i.Publication == nil || i.Publication.Target != p.Target.Key() || i.Publication.BatchID != o.BatchID || i.Publication.Index != o.Index || i.Publication.Network != o.Network || tx.Type() != types.BlobTxType || *tx.To() != p.Target.Address || tx.Value().Sign() != 0 {
+	if i.Authorization != p.Authorization || i.Publication == nil || i.Publication.Target != p.Target.Key() || i.Publication.BatchID != o.BatchID || i.Publication.Index != o.Index || i.Publication.Network != o.Network || tx.Type() != types.BlobTxType || *tx.To() != p.Target.Address || tx.Value().Sign() != 0 {
 		return nil, errors.New("publication exceeds permission")
 	}
 	if tx.Gas() > p.GasLimit || tx.GasTipCap().Cmp(p.TipCapWei) > 0 || tx.GasFeeCap().Cmp(p.FeeCapWei) > 0 || tx.BlobGasFeeCap().Cmp(p.BlobFeeCapWei) > 0 {
@@ -687,7 +687,7 @@ func (a *account) submitPosition(ctx context.Context, next uint64, p Permission,
 	if err != nil || a.action == txmanager.Wait {
 		return err
 	}
-	intent := txmanager.Intent{Purpose: publishDAMethod, Profile: o.Target.Profile, Authorization: p.Authorization, Publication: &txmanager.Publication{Network: o.Network, Target: o.Target.Key(), BatchID: o.BatchID, Index: o.Index, Commitment: o.BlobHashes[0]}}
+	intent := txmanager.Intent{Purpose: publishDAMethod, Authorization: p.Authorization, Publication: &txmanager.Publication{Network: o.Network, Target: o.Target.Key(), BatchID: o.BatchID, Index: o.Index, Commitment: o.BlobHashes[0]}}
 	v := txmanager.View{Block: a.view.Head}
 	if tx, err = a.checkPositionSpend(ctx, v, p, r, intent, tx); err != nil {
 		return err

@@ -325,7 +325,7 @@ func (round *scanRound) submitBatch(ctx, check context.Context, members []batchM
 			marks[i] = scheduler.Reservation{Domain: m.root.SourceDomain, Due: m.item}
 		}
 	}
-	intent := txmanager.Intent{Purpose: purpose, Profile: round.cfg.ProtocolProfile, Authorization: round.permission.Authorization, Messages: ids}
+	intent := txmanager.Intent{Purpose: purpose, ProtocolVersion: round.cfg.ProtocolVersion, Authorization: round.permission.Authorization, Messages: ids}
 	tx, err := round.prepareExecution(ctx, check, members, data, intent)
 	if err != nil {
 		// Recovery moves the entire reservation together. A speculative

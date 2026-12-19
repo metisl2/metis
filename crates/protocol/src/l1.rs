@@ -1,4 +1,4 @@
-//! Fulu and Gloas source verification for the development profile. JSON inputs use
+//! Fulu and Gloas source verification for V1. JSON inputs use
 //! Beacon API light-client objects and execution RPC header fields.
 use crate::keccak256;
 use alloy_consensus::Header;
@@ -12,17 +12,22 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{cmp::Ordering, fmt};
 
+pub mod history;
+
 struct Preset {
+    historical_slots: u64,
     slots_per_epoch: u64,
     epochs_per_period: u64,
     committee_size: usize,
 }
 const MAINNET: Preset = Preset {
+    historical_slots: 8192,
     slots_per_epoch: 32,
     epochs_per_period: 256,
     committee_size: 512,
 };
 const MINIMAL: Preset = Preset {
+    historical_slots: 64,
     slots_per_epoch: 8,
     epochs_per_period: 8,
     committee_size: 32,
@@ -30,7 +35,7 @@ const MINIMAL: Preset = Preset {
 const FINALIZED_ROOT_GINDEX: usize = 169;
 const CURRENT_COMMITTEE_GINDEX: usize = 86;
 const NEXT_COMMITTEE_GINDEX: usize = 87;
-const PAYLOAD_GINDEX: usize = 25;
+const PAYLOAD_GINDEX: u64 = 25;
 const GLOAS: &str = "gloas";
 const GLOAS_FINALIZED_ROOT: usize = 735;
 const GLOAS_NEXT_COMMITTEE: usize = 2946;
@@ -90,10 +95,10 @@ fn state_branch(leaf: Root, proof: &Value, index: usize, root: Root) -> Result<(
             "invalid state branch padding"
         );
     }
-    branch(leaf, siblings, index, root)
+    branch(leaf, siblings, index as u64, root)
 }
 
-fn branch(mut leaf: Root, proof: &[Value], mut index: usize, root: Root) -> Result<()> {
+fn branch(mut leaf: Root, proof: &[Value], mut index: u64, root: Root) -> Result<()> {
     for sibling in proof {
         ensure!(index > 1, "long branch");
         let other = fixed(sibling)?;

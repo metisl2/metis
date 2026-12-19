@@ -34,7 +34,7 @@ var (
 
 type originProof struct {
 	OriginIdentity common.Hash
-	Deployment     struct{ ProxyAccount, ImplementationSlot, ImplementationAccount [][]byte }
+	Account        [][]byte
 	Tree           struct{ Count, Root [][]byte }
 }
 
@@ -528,9 +528,7 @@ func (round *scanRound) rootAuthority(ctx context.Context, root bridge.RootIdent
 			return originProof{}, fmt.Errorf("%w: historical root evidence: %w", errWaiting, err)
 		}
 		proof.OriginIdentity = id
-		proof.Deployment.ProxyAccount = opening.ProxyAccount
-		proof.Deployment.ImplementationSlot = opening.ImplementationSlot
-		proof.Deployment.ImplementationAccount = opening.ImplementationAccount
+		proof.Account = opening.Account
 		proof.Tree.Count = opening.CountProof
 		proof.Tree.Root = opening.RootProof
 	}

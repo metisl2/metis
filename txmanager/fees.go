@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"math/big"
 
+	"github.com/metisl2/metis/protocol"
+
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -17,7 +19,9 @@ const UnboundedDA = "UNBOUNDED_BY_SIGNED_TX"
 const NoDA = "NO_ADDITIONAL_DA_FEE"
 
 type DAQuote struct {
-	Parent, Profile, HeightContext                  common.Hash
+	Parent                                          common.Hash
+	ProtocolVersion                                 protocol.ProtocolVersion
+	ExecutionTime                                   uint64
 	Units, PriceWei                                 uint64
 	EstimateWei, ReserveWei, EstimatedNetworkFeeWei *big.Int
 }
@@ -40,7 +44,7 @@ func reservation(tx *types.Transaction, q *DAQuote) (*Reservation, error) {
 	}
 	if q != nil {
 		estimated := new(big.Int).Mul(new(big.Int).SetUint64(q.Units), new(big.Int).SetUint64(q.PriceWei))
-		if q.Parent == (common.Hash{}) || q.Profile == (common.Hash{}) || q.EstimateWei == nil || q.EstimateWei.Cmp(estimated) != 0 || q.ReserveWei == nil || q.ReserveWei.Cmp(estimated) < 0 {
+		if q.Parent == (common.Hash{}) || q.ProtocolVersion == 0 || q.ExecutionTime == 0 || q.EstimateWei == nil || q.EstimateWei.Cmp(estimated) != 0 || q.ReserveWei == nil || q.ReserveWei.Cmp(estimated) < 0 {
 			return nil, errors.New("invalid DA fee reservation")
 		}
 		if q.EstimatedNetworkFeeWei == nil || q.EstimatedNetworkFeeWei.Cmp(estimated) < 0 || q.EstimatedNetworkFeeWei.Cmp(new(big.Int).Add(exec, estimated)) > 0 {

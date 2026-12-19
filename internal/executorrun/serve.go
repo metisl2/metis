@@ -54,9 +54,9 @@ func runProofService(ctx context.Context, c proofConfig, interval time.Duration,
 	}
 	defer func() { _ = ledger.Close() }()
 	// The inbox-only service has no live Dispatcher worker. Its primary
-	// sync validates the source and bridge profile at the Genesis head.
+	// sync validates the source and bridge configuration at the Genesis head.
 	if _, ok := image.AcceptedRoute(); c.EvidenceWork != "" && !ok {
-		err := errors.New("missing Genesis bridge profile")
+		err := errors.New("missing Genesis bridge configuration")
 		return errors.Join(err, monitor.write(c, index, err))
 	}
 	if err = publication.EnsureStagingDir(c.Inbox); err != nil {
@@ -304,6 +304,11 @@ func executionLoop(ctx context.Context, out, diagnostics io.Writer, config, perm
 		jobCtx, cancel := context.WithTimeout(ctx, workTimeout)
 		err := w.cycle(jobCtx)
 		cancel()
+		// A stop signal can interrupt an RPC midway through the poll.
+		// Keep one-shot failures and per-cycle timeouts visible.
+		if !once && ctx.Err() == context.Canceled && errors.Is(err, context.Canceled) {
+			return nil
+		}
 		if err != nil {
 			log.Printf("execution service: %s", txmanager.Reason(err))
 		}

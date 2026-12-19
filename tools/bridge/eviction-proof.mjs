@@ -15,7 +15,7 @@ const route = {
 };
 const client = createPublicClient({ transport: http(rpc) });
 const originCall = {
-  address: read("genesis/profile.json").SystemAddresses.L1Origin,
+  address: read("spec/protocol/v1.json").SystemAddresses.L1Origin,
   abi: abi("L1Origin"),
 };
 const origin = await client.readContract({ ...originCall, functionName: "latest" });

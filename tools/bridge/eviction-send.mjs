@@ -24,7 +24,7 @@ const chain = defineChain({
 });
 const l1 = createPublicClient({ chain, transport: http(sources.el1) });
 const wallet = createWalletClient({ chain, transport: http(sources.el0), account: businessOwner });
-const target = read("genesis/profile.json").SystemAddresses.L1Origin;
+const target = read("spec/protocol/v1.json").SystemAddresses.L1Origin;
 const data = encodeFunctionData({
   abi: read("contracts/out/L1Origin.sol/L1Origin.json").abi,
   functionName: "latest",

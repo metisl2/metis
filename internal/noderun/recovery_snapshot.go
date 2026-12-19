@@ -77,7 +77,7 @@ func (s *service) ensureRecoverySnapshot(ctx context.Context, view *metisnode.Hi
 	if err != nil {
 		return evidenceReadError(err)
 	}
-	trust := chainsnapshot.Trust{Route: route, AcceptedID: finalized.ID, RegisteredID: finalized.RegisteredID}
+	trust := chainsnapshot.Trust{Route: route, AcceptedID: finalized.ID, RegisteredID: finalized.RegisteredID, HistoryVersion: finalized.HistoryVersion}
 	snap, err := view.ExportSnapshot(ctx, trust, reg, proof)
 	if err != nil {
 		return err
@@ -184,7 +184,7 @@ func (s *service) restoreArchiveHeight(ctx context.Context, archive peer.ID, n *
 		if err := json.Unmarshal(bundle.Source, &source); err != nil {
 			return err
 		}
-		if err := n.StageHistory(&source); err != nil {
+		if err := n.StageReplayHistory(&source, &r.Open); err != nil {
 			return err
 		}
 	}

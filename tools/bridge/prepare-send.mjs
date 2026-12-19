@@ -1,6 +1,7 @@
 // Quote the source contract and freeze its domain and tariff in one unsigned transaction.
 import { readFileSync } from "node:fs";
 import { createPublicClient, http, toHex } from "viem";
+import { bridgeVersionV1 } from "@metisl2/sdk/bridge";
 import { prepareAssetSend, prepareGenericSend } from "@metisl2/sdk/wallet";
 
 const [routeFile, direction, ...params] = process.argv.slice(2);
@@ -10,9 +11,11 @@ if (!routeFile || !["e2m", "m2e"].includes(direction) || params.length !== (asse
     "usage: node tools/bridge/prepare-send.mjs ROUTE e2m|m2e TARGET DATA TARGET_GAS | asset ID VERSION AMOUNT RECIPIENT REFUND_RECIPIENT",
   );
 const cfg = JSON.parse(readFileSync(routeFile));
+const instance = cfg.outboxInstances[direction];
+if (instance.bridgeVersion !== bridgeVersionV1) throw Error("unsupported bridge version");
 const inbound = direction === "e2m";
 const { SystemAddresses: system } = JSON.parse(
-  readFileSync(new URL("../../genesis/profile.json", import.meta.url)),
+  readFileSync(new URL("../../spec/protocol/v1.json", import.meta.url)),
 );
 const outbox = inbound ? cfg.l1Hub : system.L2Outbox;
 const client = createPublicClient({ transport: http(inbound ? cfg.l1RPC : cfg.l2RPC) });
@@ -34,6 +37,6 @@ const { domain, transaction } = asset
       data: params[1],
       targetGasLimit: BigInt(params[2]),
     });
-if (cfg.outboxInstances[direction].domain !== domain)
+if (instance.domain !== domain)
   throw Error("quoted source domain differs from approved deployment");
 console.log(JSON.stringify({ ...transaction, value: toHex(transaction.value) }));

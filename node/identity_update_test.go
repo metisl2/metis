@@ -104,7 +104,7 @@ func TestIdentityUpdateLimit(t *testing.T) {
 	if syncs != 1 {
 		t.Fatal("expected one synchronization", syncs)
 	}
-	if err := execution.AuditHub(f.el(), f.replica.frozen, ledger, 5); err != nil {
+	if err := execution.AuditHub(f.el(), f.replica.frozen, ledger, 5, f.replica.CurrentHeader().Time); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -139,7 +139,7 @@ func TestRemovalWithQueuedTail(t *testing.T) {
 	if err != nil || !ok || !member.Exited || f.replica.native.ConsumedSequence != 18 {
 		t.Fatal("exit did not settle in prefix", member, err)
 	}
-	if err := execution.AuditHub(db, f.replica.frozen, f.replica.native, 5); err != nil {
+	if err := execution.AuditHub(db, f.replica.frozen, f.replica.native, 5, f.replica.CurrentHeader().Time); err != nil {
 		t.Fatal(err)
 	}
 	if identity, last, err := execution.ReadHubIdentity(db, hub, 0); err != nil || identity.Owner != (common.Address{}) || last != 0 {
@@ -153,7 +153,7 @@ func TestRemovalWithQueuedTail(t *testing.T) {
 	if f.el().GetBalance(owner).Uint64() != before+3*params.GWei || requestAt(t, f.replica.native, 19).Status != state.Rejected {
 		t.Fatal("retired payer did not receive direct refund")
 	}
-	if err := execution.AuditHub(f.el(), f.replica.frozen, f.replica.native, 6); err != nil {
+	if err := execution.AuditHub(f.el(), f.replica.frozen, f.replica.native, 6, f.replica.CurrentHeader().Time); err != nil {
 		t.Fatal(err)
 	}
 	normal(f.tx(3, f.n.frozen.Escrow, 0, "claimRefund", uint64(19)))

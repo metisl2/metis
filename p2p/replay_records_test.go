@@ -61,8 +61,7 @@ func TestCanonicalReplayTransport(t *testing.T) {
 		t.Fatal(err)
 	}
 	fixture, err := jsonfile.Read[struct {
-		BlockDomain common.Hash
-		Manifest    struct{ LastBlockID common.Hash }
+		Manifest struct{ LastBlockID common.Hash }
 	}]("../spec/testvectors/da/segment/manifest.json")
 	if err != nil {
 		t.Fatal(err)
@@ -74,7 +73,7 @@ func TestCanonicalReplayTransport(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		h, err := NewPublic(key, consensus.RouteAuthority{Instance: input.Header.NetworkID}, ma.StringCast("/ip4/127.0.0.1/udp/0/quic-v1"))
+		h, err := NewPublic(key, consensus.RouteAuthority{Instance: input.Header.NetworkInstanceID}, ma.StringCast("/ip4/127.0.0.1/udp/0/quic-v1"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -105,7 +104,7 @@ func TestCanonicalReplayTransport(t *testing.T) {
 	if _, err := client.HistoryAvailability(t.Context(), server.ID(), AvailabilityRequest{Height: q.Height, ViewHeight: hint.ViewHeight, ViewBlockID: common.Hash{9}}); err == nil {
 		t.Fatal("served a changed view")
 	}
-	got, err := client.FetchReplayRecord(t.Context(), server.ID(), q, protocol.BlockIDDomain(fixture.BlockDomain))
+	got, err := client.FetchReplayRecord(t.Context(), server.ID(), q)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +115,7 @@ func TestCanonicalReplayTransport(t *testing.T) {
 		t.Fatal("unsigned object served as signed bundle")
 	}
 	q.Parent[0] ^= 1
-	if _, err := client.FetchReplayRecord(t.Context(), server.ID(), q, protocol.BlockIDDomain(fixture.BlockDomain)); err == nil {
+	if _, err := client.FetchReplayRecord(t.Context(), server.ID(), q); err == nil {
 		t.Fatal("accepted unrelated parent")
 	}
 
@@ -130,7 +129,7 @@ func TestCanonicalReplayTransport(t *testing.T) {
 
 func TestSignatureProofChunkFailover(t *testing.T) {
 	id := common.Hash{1}
-	j := protocol.SignaturePublicValues{NetworkInstanceID: id, SourceProfileID: id, SignatureProfileID: id, StartHeight: 1, EndHeight: 1, ParentBlockID: id, LastBlockID: id, AuthListCommitment: id}
+	j := protocol.SignaturePublicValues{NetworkInstanceID: id, ProtocolVersion: 1, SignatureProofVersion: 1, StartHeight: 1, EndHeight: 1, ParentBlockID: id, LastBlockID: id, AuthListCommitment: id}
 	a := &protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: id, VerifyingKeyID: id, FormatID: id, PublicValues: j.Bytes(), Proof: make([]byte, chunkBytes+1)}
 	var hosts [3]*Host
 	for i := range hosts {

@@ -10,8 +10,6 @@ alloy-rlp = "0.3"
 alloy-sol-types = "1"
 alloy-trie = { version = "0.9", default-features = false }
 anyhow = "1"
-ark-bls12-381 = { version = "0.6", default-features = false, features = ["scalar_field"] }
-ark-ff = { version = "0.6", default-features = false }
 blst = "0.3.17"
 eth_trie = "0.6.1"
 ethereum_ssz = "0.10.4"

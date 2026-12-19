@@ -21,7 +21,7 @@ const (
 	KeyRevealRequestType byte = 0x72
 )
 
-// RequestHubAddress is fixed by the native protocol profiles. A future hard
+// RequestHubAddress is fixed by the native protocol versions. A future hard
 // fork must preserve this address and the identities of pending requests.
 func RequestHubAddress() common.Address { return requestHubAddress }
 
@@ -58,15 +58,16 @@ const (
 )
 
 type HubRequest struct {
-	Schema, Instance           [32]byte
-	Sequence                   uint64
-	Kind                       RequestKind
-	Entity                     uint64
-	Applicant, Recipient       common.Address
-	GweiAmount, EnqueuedHeight uint64
-	Values                     [5]uint64
-	Beneficiary                common.Address
-	KeyID                      [32]byte
+	EnqueuedExecutionTime    uint64
+	Instance                 [32]byte
+	Sequence, EnqueuedHeight uint64
+	Kind                     RequestKind
+	Entity                   uint64
+	Applicant, Recipient     common.Address
+	GweiAmount               uint64
+	Values                   [5]uint64
+	Beneficiary              common.Address
+	KeyID                    [32]byte
 }
 
 func (r HubRequest) ID(hub common.Address) common.Hash {
@@ -76,14 +77,12 @@ func (r HubRequest) ID(hub common.Address) common.Hash {
 	return crypto.Keccak256Hash(domain[:], r.Instance[:], hub[:], sequence[:])
 }
 
-var RequestSchema = func() (schema [32]byte) { copy(schema[:], "METIS_REQUEST_KEY_REVEAL"); return }()
-
 var prefixArgs = abi.Arguments{{Type: abiType("bytes[]", nil)}}
 var requestArgs = abi.Arguments{{Type: abiType("tuple", []abi.ArgumentMarshaling{
-	{Name: "schema", Type: "bytes32"}, {Name: "instance", Type: "bytes32"},
-	{Name: "sequence", Type: "uint64"}, {Name: "kind", Type: "uint8"}, {Name: "entity", Type: "uint64"},
+	{Name: "enqueuedExecutionTime", Type: "uint64"}, {Name: "instance", Type: "bytes32"},
+	{Name: "sequence", Type: "uint64"}, {Name: "enqueuedHeight", Type: "uint64"}, {Name: "kind", Type: "uint8"}, {Name: "entity", Type: "uint64"},
 	{Name: "applicant", Type: "address"}, {Name: "recipient", Type: "address"}, {Name: "gweiAmount", Type: "uint64"},
-	{Name: "enqueuedHeight", Type: "uint64"}, {Name: "values", Type: "uint64[5]"}, {Name: "beneficiary", Type: "address"}, {Name: "keyID", Type: "bytes32"},
+	{Name: "values", Type: "uint64[5]"}, {Name: "beneficiary", Type: "address"}, {Name: "keyID", Type: "bytes32"},
 })}}
 
 func abiType(name string, fields []abi.ArgumentMarshaling) abi.Type {
@@ -95,7 +94,7 @@ func abiType(name string, fields []abi.ArgumentMarshaling) abi.Type {
 }
 
 // DecodeRequestPrefix validates the ABI framing, including offsets and padding.
-func DecodeRequestPrefix(data []byte) ([]HubRequest, error) {
+func (s Schedule) DecodeRequestPrefix(data []byte) ([]HubRequest, error) {
 	if len(data) > MaxHubPrefixBytes {
 		return nil, errors.New("hub output exceeds byte budget")
 	}
@@ -113,7 +112,7 @@ func DecodeRequestPrefix(data []byte) ([]HubRequest, error) {
 	}
 	out := make([]HubRequest, len(raw))
 	for i, item := range raw {
-		out[i], err = DecodeHubItem(item)
+		out[i], err = s.DecodeHubItem(item)
 		if err != nil {
 			return nil, err
 		}
@@ -131,7 +130,7 @@ type DepositResolution struct {
 }
 
 func (r HubRequest) validFields() bool {
-	if r.Schema != RequestSchema || !ValidRequestKind(r.Kind) {
+	if r.EnqueuedExecutionTime == 0 || !ValidRequestKind(r.Kind) {
 		return false
 	}
 	switch r.Kind {
@@ -164,7 +163,10 @@ func (r HubRequest) Encode() ([HubItemBytes]byte, error) {
 	return [HubItemBytes]byte(raw), nil
 }
 
-func DecodeStoredRequest(item [HubItemBytes]byte) (HubRequest, error) {
+func decodeStoredRequest(item [HubItemBytes]byte) (HubRequest, error) {
+	if !bytes.Equal(item[:24], make([]byte, 24)) {
+		return HubRequest{}, errors.New("unsupported or noncanonical Hub request")
+	}
 	fields, err := requestArgs.Unpack(item[:])
 	if err != nil {
 		return HubRequest{}, err
@@ -177,9 +179,14 @@ func DecodeStoredRequest(item [HubItemBytes]byte) (HubRequest, error) {
 	return r, nil
 }
 
-func DecodeHubItem(item []byte) (HubRequest, error) {
+func (s Schedule) DecodeHubItem(item []byte) (HubRequest, error) {
 	if len(item) != HubItemBytes {
 		return HubRequest{}, errors.New("invalid Hub item length")
 	}
-	return DecodeStoredRequest([HubItemBytes]byte(item))
+	// The first ABI word is the stable dispatch prefix for every Hub
+	// encoding. Reject an unavailable historical version before decoding.
+	if _, err := s.RequireVersion(binary.BigEndian.Uint64(item[24:32])); err != nil {
+		return HubRequest{}, err
+	}
+	return decodeStoredRequest([HubItemBytes]byte(item))
 }

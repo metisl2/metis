@@ -30,14 +30,14 @@ func Build(ctx context.Context, out io.Writer, db, dir, source, settlement strin
 			return err
 		}
 		defer func() { _ = a.Close() }()
-		domain := protocol.BlockIDDomain(img.ConsensusProfile().BlockDomain)
+		schedule := img.Schedule
 		target, anchor, err := settlementRoute(ctx, settlement, img, a, records.InstalledHeadAt)
 		if err != nil {
 			return err
 		}
 		parent := anchor
 		if !next {
-			parent, err = a.CoveredHead(anchor, target, domain, records.InstalledHeadAt)
+			parent, err = a.CoveredHead(anchor, target, schedule, records.InstalledHeadAt)
 			if err != nil {
 				return err
 			}
@@ -48,7 +48,7 @@ func Build(ctx context.Context, out io.Writer, db, dir, source, settlement strin
 		readInstalled := func(_ context.Context, h uint64) ([]byte, error) { return records.InstalledRecord(h) }
 		policy := da.CollectionPolicy{Through: through, MaxWait: duration, Compress: compress, ReadInstalled: readInstalled}
 		for parent.H < through {
-			p, err := a.Collect(ctx, parent, target, domain, policy, readInstalled, img.ProfilesAt)
+			p, err := a.Collect(ctx, parent, target, schedule, policy, readInstalled)
 			if err != nil {
 				return err
 			}

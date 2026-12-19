@@ -1,4 +1,5 @@
 import { saveTask, waitForRegistration } from "../genesis/registration-task.mjs";
+import { checkHistoryCheckpoint, checkpointRuleFlags } from "../genesis/checkpoint.mjs";
 import { checkpointRecoveryCommand } from "../go-command.mjs";
 import { historicalBoundary } from "../l1/preset.mjs";
 // Archive and re-verify both historical records under the same registered checkpoint.
@@ -6,7 +7,7 @@ import { parseProtocolJSON, stringifyProtocolJSON } from "./protocol-json.mjs";
 import { requestAcceptedFinalityEvidence } from "./accepted.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, renameSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { createPublicClient, defineChain, http } from "viem";
 import { nativeAccepted } from "./native.mjs";
@@ -30,6 +31,7 @@ if (demand) {
 const { id, registration } =
   demand?.checkpoint ??
   load("window/settlement-" + (mode === "reorg" || mode === "fulu" ? "fulu" : "gloas") + ".json");
+const rules = checkHistoryCheckpoint({ id, registration }, route, auth);
 const dir = "accepted-finality";
 mkdirSync(path(dir), { recursive: true });
 save(dir + "/" + id + ".registration.json", registration);
@@ -42,21 +44,18 @@ const chain = defineChain({
 const client = createPublicClient({ chain, transport: http(el1) });
 const abi = (name) =>
   JSON.parse(readFileSync("contracts/out/" + name + ".sol/" + name + ".json")).abi;
-await waitForRegistration(client, { address: route.registry, abi: abi("HistoryRegistry") }, id);
+await waitForRegistration(
+  client,
+  { address: route.registry, abi: abi("HistoryRegistry") },
+  id,
+  registration.HistoryVersion,
+);
 async function beacon(endpoint, ssz = false) {
   const res = await fetch(new URL(endpoint, bn1), {
     headers: { accept: ssz ? "application/octet-stream" : "application/json" },
   });
   if (!res.ok) throw Error(endpoint + ": " + res.status);
   return ssz ? Buffer.from(await res.arrayBuffer()) : (await res.json()).data;
-}
-const state = dir + "/" + id + ".checkpoint.ssz";
-// Reuse the registered state for later openings after the Beacon node prunes it.
-if (!existsSync(path(state))) {
-  const raw = await beacon("/eth/v2/debug/beacon/states/" + registration.StateRoot, true);
-  const temporary = path(state) + "." + process.pid + ".tmp";
-  writeFileSync(temporary, raw);
-  renameSync(temporary, path(state));
 }
 const cli = (cmd, ...args) =>
   execFileSync(
@@ -66,10 +65,7 @@ const cli = (cmd, ...args) =>
       id,
       "--registration",
       path(dir + "/" + id + ".registration.json"),
-      "--preset",
-      auth.preset ?? "mainnet",
-      "--gloas-epoch",
-      auth.gloasEpoch,
+      ...checkpointRuleFlags(rules),
       ...args,
     ]),
     { encoding: "utf8" },
@@ -98,26 +94,45 @@ if (demand && BigInt(el.number) < BigInt(demand.blockNumber)) process.exit(75);
 save(dir + "/execution.json", el);
 writeFileSync(path(dir + "/target.ssz"), await beacon("/eth/v2/beacon/blocks/" + slot, true));
 const periodArgs = [];
-const end = historicalBoundary(auth.preset, registration.Slot, slot);
+const end = historicalBoundary(rules.preset, registration.Slot, slot);
 if (end !== null) {
   const periodFile = path(dir + "/period.state.ssz");
   writeFileSync(periodFile, await beacon("/eth/v2/debug/beacon/states/" + end, true));
   periodArgs.push("--period", periodFile);
 }
-const history = parseProtocolJSON(
-  cli(
-    "build",
-    "--state",
-    path(state),
-    "--slot",
-    String(slot),
-    "--block",
-    path(dir + "/target.ssz"),
-    "--execution",
-    path(dir + "/execution.json"),
-    ...periodArgs,
-  ),
-);
+// Older finalized states can still be served by slot after the Beacon
+// node drops its root index. The slot only locates bytes. Anchor.Build
+// checks their SSZ root against this exact registration before caching.
+const state = path(dir + "/" + id + ".checkpoint.ssz");
+const buildHistory = (file) =>
+  parseProtocolJSON(
+    cli(
+      "build",
+      "--state",
+      file,
+      "--slot",
+      String(slot),
+      "--block",
+      path(dir + "/target.ssz"),
+      "--execution",
+      path(dir + "/execution.json"),
+      ...periodArgs,
+    ),
+  );
+async function openHistory() {
+  if (existsSync(state)) return buildHistory(state);
+  const raw = await beacon("/eth/v2/debug/beacon/states/" + registration.Slot, true);
+  const temporary = state + "." + process.pid + ".tmp";
+  try {
+    writeFileSync(temporary, raw);
+    const opening = buildHistory(temporary);
+    renameSync(temporary, state);
+    return opening;
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+}
+const history = await openHistory();
 for (const name of selected ? [selected] : mode === "reorg" ? ["fulu"] : ["fulu", "gloas"]) {
   const { acceptedID, height } = demand ?? load(name + ".accepted.json");
   const { verified } = await requestAcceptedFinalityEvidence(
@@ -126,7 +141,7 @@ for (const name of selected ? [selected] : mode === "reorg" ? ["fulu"] : ["fulu"
     acceptedID,
     id,
     registration,
-    auth.gloasEpoch,
+    auth,
     history,
     blockHash,
   );
@@ -134,7 +149,9 @@ for (const name of selected ? [selected] : mode === "reorg" ? ["fulu"] : ["fulu"
   assert.equal(BigInt(native.H), BigInt(height));
   assert.equal(native.BlockID, verified.BlockID);
   if (!demand) {
-    const { Post: post, PostOutbox } = load(name + ".inputs.json");
+    const { Post: post, PostOutbox, BatchCommitment } = load(name + ".inputs.json");
+    assert.equal(verified.BatchCommitment, BatchCommitment);
+    assert.equal(verified.ProofConfigHash, load(name + ".accepted.json").proofConfigHash);
     assert.deepEqual(verified.Outbox, PostOutbox);
     for (const k of ["H", "E", "BlockID", "ConsensusRoot", "ExecutionHash", "ExecutionRoot"])
       assert.equal(verified[k], post[k]);

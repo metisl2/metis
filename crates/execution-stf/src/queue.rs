@@ -1,5 +1,5 @@
 //! Independent differential check of the full FundRewards prefix.
-use super::{BlockEnv, Profile, State, origin::system_call};
+use super::{BlockEnv, ProtocolVersion, State, origin::system_call, spec_id};
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use anyhow::{Context, Result};
 use eth_trie::Trie;
@@ -8,7 +8,7 @@ use serde::Deserialize;
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct Queue {
-    profile: B256,
+    protocol_version: ProtocolVersion,
     pre_root: B256,
     post_root: B256,
     #[serde(rename = "ChainID")]
@@ -37,10 +37,6 @@ struct Call {
 
 #[test]
 fn maximum_funded_prefix() -> Result<()> {
-    let profile: Profile = serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
-    let spec_id = profile.spec_id()?;
-    let hub = profile.addresses["L2RequestHub"];
-    let escrow = profile.addresses["L2DepositEscrow"];
     let gwei = U256::from(1_000_000_000);
     let manifest: serde_json::Value =
         serde_json::from_str(include_str!("../../../spec/genesis/manifest.json"))?;
@@ -65,7 +61,12 @@ fn maximum_funded_prefix() -> Result<()> {
         ),
     ] {
         let q: Queue = serde_json::from_str(raw)?;
-        assert_eq!(q.profile, profile.id);
+        let instance: B256 = serde_json::from_value(manifest["Instance"].clone())?;
+        let rules = metis_protocol::Schedule::for_instance(instance).rules_at(q.timestamp)?;
+        assert_eq!(q.protocol_version, rules.protocol_version);
+        let spec_id = spec_id(rules)?;
+        let hub = metis_protocol::addresses::L2_REQUEST_HUB;
+        let escrow = metis_protocol::addresses::L2_DEPOSIT_ESCROW;
         let mut db = State::open(q.pre_root, q.nodes.clone(), q.codes.clone())?;
         let hub_storage = db.account(hub)?.context("missing Hub")?.storage_root;
         let node_count = q.nodes.len();

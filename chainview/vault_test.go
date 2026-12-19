@@ -18,7 +18,7 @@ import (
 
 func TestOperationsVaultReceipts(t *testing.T) {
 	hash := func(n int64) common.Hash { return common.BigToHash(big.NewInt(n)) }
-	d := bridge.SourceDomain{SourceChainId: big.NewInt(1), TargetChainId: big.NewInt(3), SourceNetworkInstanceId: hash(2), TargetNetworkInstanceId: hash(4), OutboxInstanceId: hash(5), MessageVersion: 1, CommitmentVersion: 1, Direction: bridge.MetisToEthereum}
+	d := bridge.SourceDomain{SourceChainId: big.NewInt(1), TargetChainId: big.NewInt(3), SourceNetworkInstanceId: hash(2), TargetNetworkInstanceId: hash(4), OutboxInstanceId: hash(5), BridgeVersion: 1, Direction: bridge.MetisToEthereum}
 	outbox := genesis.OutboxAddress()
 	dataType, err := abi.NewType("bytes", "", nil)
 	if err != nil {
@@ -87,7 +87,7 @@ func TestOperationsVaultReceipts(t *testing.T) {
 			h := &types.Header{BaseFee: big.NewInt(2), Coinbase: vault}
 			tx := types.NewTx(&types.LegacyTx{GasPrice: big.NewInt(5)})
 			var flows execution.VaultFlows
-			err := classifyVaultReceipts(d, true, &flows, h, types.Transactions{tx}, types.Receipts{r}, 7)
+			err := classifyVaultReceipts(d, true, &flows, h, types.Transactions{tx}, types.Receipts{r}, 7, 128)
 			if (err != nil) != tc.invalid {
 				t.Fatalf("classification: %v", err)
 			}

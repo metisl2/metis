@@ -264,7 +264,7 @@ func TestReplayDirectoryRequiresNextHeight(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, published := n.PublishedL1Anchor()
-	if exists, err := n.cl.Has(storage.SourceWitnessKey(n.profile.AnchorRoot, published)); err != nil || exists {
+	if exists, err := n.cl.Has(storage.SourceWitnessKey(n.image.GenesisAnchorRoot(), published)); err != nil || exists {
 		t.Fatalf("Replay kept a second durable staged witness: %v", err)
 	}
 	if bundle, err := n.ExportBundle(1); err != nil || len(bundle.Source) == 0 {
@@ -553,7 +553,7 @@ func TestSourceInstallRecovery(t *testing.T) {
 			expected = img.Anchor()
 		}
 		cfg, err := n.InstalledView().DAFeeConfig(h)
-		if err != nil || cfg == nil || cfg.Source.Head.H != h || cfg.Source.ExecutionHash != expected.Execution || cfg.Source.BaseFee.Cmp(expected.BaseFee) != 0 || cfg.Source.BlobBaseFee.Cmp(expected.BlobFee) != 0 || cfg.PriceWei != cfg.Parameters.Price(expected.BaseFee, expected.BlobFee) {
+		if err != nil || cfg == nil || cfg.Source.Head.H != h || cfg.Source.ExecutionHash != expected.Execution || cfg.Source.BaseFee.Cmp(expected.BaseFee) != 0 || cfg.Source.BlobBaseFee.Cmp(expected.BlobFee) != 0 || cfg.PriceWei == nil || *cfg.PriceWei != cfg.Parameters.Price(expected.BaseFee, expected.BlobFee) {
 			t.Fatalf("fee config at H%d: %+v, %v", h, cfg, err)
 		}
 	}

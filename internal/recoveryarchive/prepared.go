@@ -22,7 +22,7 @@ func ReleasePrepared(ctx context.Context, img *genesis.Image, n *node.Node, a *d
 		return err
 	}
 	dest, err := jsonfile.Read[checkpoint.AcceptedRoute](route)
-	if err != nil || dest.Instance != instance || dest.Network != img.ConsensusProfile().Instance {
+	if err != nil || dest.Instance != instance || dest.Network != img.NetworkInstanceID() {
 		return errors.Join(err, errors.New("release checkpoint belongs to a different settlement route"))
 	}
 	p, err := a.Get(id)
@@ -44,13 +44,13 @@ func ReleasePrepared(ctx context.Context, img *genesis.Image, n *node.Node, a *d
 			pair[i].Root = filepath.Join(filepath.Dir(archives), pair[i].Root)
 		}
 	}
-	covered, err := da.VerifyRecoveryPair(pair, f, func(a da.RecoveryArchive) (da.BatchManifest, error) {
+	covered, err := da.VerifyRecoveryPair(pair, f, func(a da.RecoveryArchive) (da.SettledManifests, error) {
 		return Verify(ctx, img, route, a.Root, f)
 	})
 	if err != nil {
 		return err
 	}
 	authority := img.SourceAuthority()
-	target := da.SettlementTarget{ChainID: authority.Chain.ChainID.String(), GenesisHash: authority.Genesis, Address: dest.Address, Instance: dest.Instance, Profile: dest.SettlementProfile}
+	target := da.SettlementTarget{ChainID: authority.Chain.ChainID.String(), GenesisHash: authority.Genesis, Address: dest.Address, Instance: dest.Instance}
 	return a.ReleasePreparedSignatures(ctx, id, target, covered, n.Records().InstalledReplay)
 }

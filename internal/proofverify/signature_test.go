@@ -63,7 +63,7 @@ func TestSignatureVerifierBoundary(t *testing.T) {
 			if err := os.WriteFile(path, exe, 0700); err != nil {
 				t.Fatal(err)
 			}
-			c := SignatureConfig{Executable: path, ExecutableSHA256: sha256.Sum256(exe), NetworkInstanceID: journal.NetworkInstanceID, SourceProfileID: journal.SourceProfileID, SignatureProfileID: journal.SignatureProfileID, ProgramID: a.ProgramID, VerifyingKeyID: a.VerifyingKeyID, FormatID: a.FormatID, MaxProofBytes: 32, MaxConcurrent: 1, TimeoutMillis: 1000}
+			c := SignatureConfig{Executable: path, ExecutableSHA256: sha256.Sum256(exe), NetworkInstanceID: journal.NetworkInstanceID, ProtocolVersion: journal.ProtocolVersion, SignatureProofVersion: journal.SignatureProofVersion, ProgramID: a.ProgramID, VerifyingKeyID: a.VerifyingKeyID, FormatID: a.FormatID, MaxProofBytes: 32, MaxConcurrent: 1, TimeoutMillis: 1000}
 			v, err := NewSignatureVerifier(c)
 			if err != nil {
 				t.Fatal(err)
@@ -85,7 +85,7 @@ func TestSignatureVerifierBoundary(t *testing.T) {
 					change func(*protocol.SignaturePublicValues, *protocol.ProofArtifact)
 					want   string
 				}{
-					{"profile", func(j *protocol.SignaturePublicValues, _ *protocol.ProofArtifact) { j.SignatureProfileID[0] ^= 1 }, "outside local verifier profile"},
+					{"proof version", func(j *protocol.SignaturePublicValues, _ *protocol.ProofArtifact) { j.SignatureProofVersion++ }, "outside local verifier route"},
 					{"public values", func(j *protocol.SignaturePublicValues, _ *protocol.ProofArtifact) { j.AuthListCommitment[0] ^= 1 }, "differs from expected signature statement"},
 					{"program", func(_ *protocol.SignaturePublicValues, a *protocol.ProofArtifact) { a.ProgramID[0] ^= 1 }, "differs from expected signature statement"},
 					{"verifying key", func(_ *protocol.SignaturePublicValues, a *protocol.ProofArtifact) { a.VerifyingKeyID[0] ^= 1 }, "differs from expected signature statement"},

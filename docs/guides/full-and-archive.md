@@ -4,7 +4,7 @@
 
 Run `make metis-node-build`. For a fresh network, distribute `build/metis-node` and the complete approved network directory to each operator. Include `execution.l2state`. For a legacy migration, also distribute the matching `contracts/out/` and select it with `--artifacts`. Point `--network` at the approved network directory on first startup. For a legacy migration, first install the verified migration Genesis offline. The node checks the Genesis materials and local databases on restart. [Genesis package contents](genesis-and-l1.md)
 
-Set `SOURCE` to the approved directory above. For each node choose its own data directory, listener and admin port. The examples below run the Archive and Full processes in separate terminals.
+Set `SOURCE` to the approved directory above. [Check the protocol schedule](genesis-and-l1.md#check-the-protocol-schedule) before initial startup and when upgrading the node. To verify standalone signature proofs, set `SignatureVerifier` to the path of the [approved verifier array](da-settlement.md#audit-a-public-signature-proof). For each node choose its own data directory, listener and admin port. The examples below run the Archive and Full processes in separate terminals.
 
 Start each Archive node in its own data directory. Set `LISTEN` to the local QUIC listen multiaddr and `ANNOUNCE` to a QUIC multiaddr that other nodes can dial. Set `SEED` to a public node address on the same network, including `/p2p/<PeerID>`. Pass `--seed` more than once to provide multiple addresses. To join an existing loopback devnet, first start a public node on the Gateway's host, using the Gateway's loopback address as its seed. Give other machines the public node's reachable advertised address.
 
@@ -112,14 +112,14 @@ Use [Docker Images](../development.md#docker-images) to build a local image and 
 
 ## Start a Node from a Finalized Snapshot
 
-Stop the exporting node. Export requires enough local history and execution state to reconstruct the requested finalized checkpoint. Import into a new directory before its first `run`. Set `Dir` to `data/full` in `full.json`, and supply the approved network path, listen address, and history sources as for a regular node. On both sides, use the locally approved Settlement route, the independently verified HistoryRegistry registration ID, and the selected AcceptedID.
+Stop the exporting node. Export requires enough local history and execution state to reconstruct the requested finalized checkpoint. Import into a new directory before its first `run`. Set `Dir` to `data/full` in `full.json`, and supply the approved network path, listen address, and history sources as for a regular node. On both sides, use the locally approved Settlement route, the independently verified HistoryRegistry registration ID, its nonzero `checkpointVersions[id]` value as `HISTORY_VERSION` and the selected AcceptedID. Verify the mapping against an authenticated Registry state before export and import. A newer implementation’s current history version can differ.
 
 ```sh
 build/metis-node snapshot --datadir data/archive export checkpoint.json \
-  --route "$ROUTE" --checkpoint-id "$CHECKPOINT_ID" --accepted-id "$ACCEPTED_ID" \
+  --route "$ROUTE" --checkpoint-id "$CHECKPOINT_ID" --history-version "$HISTORY_VERSION" --accepted-id "$ACCEPTED_ID" \
   --registration "$REGISTRATION" --accepted-evidence "$ACCEPTED_EVIDENCE"
 build/metis-node snapshot import checkpoint.json --config full.json \
-  --route "$ROUTE" --checkpoint-id "$CHECKPOINT_ID" --accepted-id "$ACCEPTED_ID"
+  --route "$ROUTE" --checkpoint-id "$CHECKPOINT_ID" --history-version "$HISTORY_VERSION" --accepted-id "$ACCEPTED_ID"
 build/metis-node run --datadir data/full
 ```
 
@@ -151,7 +151,7 @@ After deploying to independent hosts, record the on-site results in [Cross-Host 
 
 ### Finalized signature retention
 
-Full, Archive and signing nodes keep original signatures for at least the last 1,024 locally installed consensus heights by default. Set `History.SignatureHistory` or `--history.signatures` to change this minimum. A zero minimum still requires a complete finalized Batch, local duty reconciliation and two successful archive recoveries.
+Full, Archive and signing nodes keep original signatures for at least the last 1,024 locally installed consensus heights by default. Set `History.SignatureHistory` or `--history.signatures` to change this minimum. A zero minimum still requires the complete finalized settlement range, local duty reconciliation and two successful archive recoveries.
 
 On a production network, enable reclamation only after the [production release gates](../release.md#release-gates) pass. Configure the Settlement route and finality tracker, then add two durable mounts to the node configuration. Operators must place these on independent failure domains and retain both copies for the history they cover.
 
@@ -169,7 +169,7 @@ On a production network, enable reclamation only after the [production release g
 
 Each root uses the Publisher's object names `<NetworkInstanceID>/<BatchID>/manifest.abi` and `<NetworkInstanceID>/<BatchID>/blobs/<index>`. IDs include the `0x` prefix. Place the complete output of `metis-da settlement publications collect` in `finality/`, or in `finality/<AcceptedID>/` for per-target evidence. Place required source transitions in `history/<H>.history.json`. Each mount must be able to restore from Genesis through the target, with the approved Genesis and Settlement route as trusted inputs. Budget temporary disk and time for a fresh replay of the complete prefix on each mount.
 
-Maintenance advances one complete Batch at a time. To run the same check manually, use `metis-node history prune-signatures --datadir DATA`. The response includes the durable height, AcceptedID, domains, reclaimed sidecar count and logical bytes. Query `GET /signature-coverage/<BatchID>` on the admin endpoint for the durable height interval, AcceptedID and two domains verified when that Batch was reclaimed. Current mount health comes from fresh recovery. When caught up, maintenance rechecks the pruned prefix hourly. Repair a failed mount and repeat the check. Monitor `metis_signature_pruned_through_height`, `metis_signature_prune_lag_heights`, `metis_signature_released_bytes_total` and `metis_signature_compaction_disk_delta_bytes`. Compare the CL watermark with `metis_signer_retired_through_height` on signing nodes. The CL delta includes concurrent writes. `metis_signer_compaction_disk_delta_bytes` reports the corresponding file-size change for the separate Signer Journal compaction. A proof-only height contributes zero removed sidecars.
+Maintenance advances one whole Accepted range at a time. Missing even one Blob of its last Batch in either domain keeps all signatures in the range and the previous cursor. To run the same check manually, use `metis-node history prune-signatures --datadir DATA`. The response includes the durable height, AcceptedID, domains, reclaimed sidecar count and logical bytes. Read the indexed `BatchCommitment` from the matching `RangeAccepted` event. Query `GET /signature-coverage/<BatchCommitment>` on the admin endpoint using the 0x-prefixed hash. The receipt covers the whole interval and identifies the AcceptedID and both verified domains. An individual BatchID has no receipt, even for a singleton. Current mount health comes from fresh recovery. When caught up, maintenance rechecks the pruned prefix hourly. Repair a failed mount and repeat the check. Monitor `metis_signature_pruned_through_height`, `metis_signature_prune_lag_heights`, `metis_signature_released_bytes_total` and `metis_signature_compaction_disk_delta_bytes`. Compare the CL watermark with `metis_signer_retired_through_height` on signing nodes. The CL delta includes concurrent writes. `metis_signer_compaction_disk_delta_bytes` reports the corresponding file-size change for the separate Signer Journal compaction. A proof-only height contributes zero removed sidecars.
 
 A custodian that needs this node's original material reserves its range through the loopback admin API using `PUT /signature-pins/<owner>/<from>/<to>` with a unique 32-byte owner ID. A successful response means the entire native range is locally available and durably pinned. Release the pin with `DELETE /signature-pins/<owner>` only after fulfilling the duty or verifying the durable handoff. Pins survive restarts. Prepared Submitter batches hold their own content-addressed inputs. Preserve both originals independently whenever a penalty needs two signatures.
 

@@ -58,7 +58,7 @@ func OpenExecutionView(ctx context.Context, image *genesis.Image, route string) 
 		return nil, err
 	}
 	receiver, _ := image.RefundDispatchers()
-	v := &ExecutionView{image, cut, el, receiver.Proxy.Account}
+	v := &ExecutionView{image, cut, el, receiver.Account}
 	if err := cut.VerifyDispatcher(ctx, el, image, cut.ExecutionHead.Hash()); err != nil {
 		el.Close()
 		return nil, err
@@ -89,6 +89,9 @@ func (v *ExecutionView) transaction(ctx context.Context, data []byte) (Transacti
 
 func (v *ExecutionView) opening(ctx context.Context, client *http.Client, origin *url.URL, p Proof) (bridge.RootProof, error) {
 	var proof bridge.RootProof
+	if err := v.image.CheckOutboxIdentity(p.Identity); err != nil {
+		return proof, err
+	}
 	root, err := p.Identity.ID()
 	if err != nil {
 		return proof, err
@@ -124,7 +127,7 @@ func (v *ExecutionView) opening(ctx context.Context, client *http.Client, origin
 		if err != nil {
 			return proof, err
 		}
-		if !bytes.Equal(record, post.RecordABI(v.cut.SettlementProfile)) {
+		if !bytes.Equal(record, post.RecordABI()) {
 			return proof, errors.New("accepted record differs from Settlement")
 		}
 		opening := bridge.OutboxOpening{Account: proof.OutboxAccount, Count: proof.Tree.Count, Root: proof.Tree.Root}

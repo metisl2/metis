@@ -1,18 +1,18 @@
-//! Manifest identity, ordered blob evaluations and batch-local canonical replay.
-use super::{BLOB_BYTES, CAPACITY, Position, decode_segment};
-use alloy_primitives::{B256, Keccak256, keccak256};
-use alloy_sol_types::{SolValue, sol};
+//! Manifest identity, ordered Blob KZG commitments and batch-local canonical replay.
+use super::{BLOB_BYTES, CAPACITY, decode_segment, unpack_blob};
+use alloy_primitives::{B256, Keccak256, aliases::U96, keccak256};
+use alloy_sol_types::SolValue;
 use anyhow::{Result, anyhow, ensure};
 use metis_protocol::{
-    BlockIDDomain, Hash, HeaderRoot, derive_block_id,
+    DACodecVersion, Hash, HeaderRoot, ProtocolVersion, ReplaySchedule, derive_block_id,
     normal::{ReplayInputs, ReplayRecord},
+    proof_artifact::initial_replay_commitment,
     signature_batch::{append_auth_height, initial_auth_list_commitment},
 };
 use ssz::{Decode, Encode};
 use std::collections::{BTreeMap, BTreeSet};
 use tree_hash::TreeHash;
 
-const DEVELOPMENT_CODEC_VERSION: u32 = 1;
 const STREAM_EXTENT_BYTES: usize = 4;
 /// Maximum encoded or expanded batch size in bytes.
 pub const MAX_BATCH_BYTES: usize = 16 << 20;
@@ -23,29 +23,39 @@ const DICTIONARY_ENTRY_HEADER_BYTES: usize = 2 + 32 + 4;
 /// Batch-local canonical public keys indexed by their network-scoped KeyIDs.
 pub type PublicKeyDictionary<'a> = BTreeMap<[u8; 32], (u16, &'a [u8])>;
 
-sol! {
-    #[derive(Debug, serde::Deserialize)]
-    struct BatchManifest {
-        /// Identity of the Metis network whose records are carried.
-        bytes32 networkInstanceId;
-        /// Codec version for decoding the batch stream.
-        uint32 daCodecVersion;
-        /// Commitment to the ordered historical signature obligations.
-        bytes32 authListCommitment;
-        /// First consensus height in the batch, inclusive.
-        uint64 startHeight;
-        /// Last consensus height in the batch, inclusive.
-        uint64 endHeight;
-        /// Consensus BlockID at the height immediately before the batch.
-        bytes32 parentBlockId;
-        /// Consensus BlockID at the last height in the batch.
-        bytes32 lastBlockId;
-        /// Rolling commitment to the ordered canonical unsigned replay inputs.
-        bytes32 replayCommitment;
-        /// Length of the encoded batch stream in bytes before Blob padding.
-        uint64 encodedLength;
-        /// Position-bound Merkle root of the ordered Blob versioned hashes.
-        bytes32 blobHashesRoot;
+/// Semantic fields retained by replay, JSON archives and statement checks.
+/// Only the Solidity ABI and BatchID use the packed words below.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BatchManifest {
+    pub network_instance_id: B256,
+    pub da_codec_version: DACodecVersion,
+    pub auth_list_commitment: B256,
+    pub start_height: u64,
+    pub end_height: u64,
+    pub start_execution_time: u64,
+    pub end_execution_time: u64,
+    pub parent_block_id: B256,
+    pub last_block_id: B256,
+    pub replay_commitment: B256,
+    pub encoded_length: u64,
+    pub blob_hashes_root: B256,
+}
+
+mod wire {
+    alloy_sol_types::sol! {
+        struct Manifest {
+            bytes32 networkInstanceId;
+            // 20 zero bytes, BE32(DA codec version), BE64(stream byte length).
+            uint96 codecAndLength;
+            bytes32 authListCommitment;
+            // BE64 for each inclusive height, then each endpoint Open execution time.
+            bytes32 range;
+            bytes32 parentBlockId;
+            bytes32 lastBlockId;
+            bytes32 replayCommitment;
+            bytes32 blobHashesRoot;
+        }
     }
 }
 
@@ -77,62 +87,167 @@ pub fn blob_hash_root(hashes: &[B256]) -> B256 {
     )
 }
 
+/// The Manifest and the SettlementClaim use the same four consecutive
+/// big-endian uint64 fields, with no additional alignment or padding.
+pub fn range_word(first: &BatchManifest, last: &BatchManifest) -> B256 {
+    let mut range = B256::ZERO;
+    for (slot, value) in range.0.as_chunks_mut::<8>().0.iter_mut().zip([
+        first.start_height,
+        last.end_height,
+        first.start_execution_time,
+        last.end_execution_time,
+    ]) {
+        *slot = value.to_be_bytes();
+    }
+    range
+}
+
 impl BatchManifest {
-    pub fn verify_blob_hashes(&self, hashes: &[B256]) -> Result<()> {
-        let length = usize::try_from(self.encodedLength)?;
+    fn packed(&self) -> wire::Manifest {
+        wire::Manifest {
+            networkInstanceId: self.network_instance_id,
+            codecAndLength: (U96::from(self.da_codec_version.0) << 64)
+                | U96::from(self.encoded_length),
+            authListCommitment: self.auth_list_commitment,
+            range: range_word(self, self),
+            parentBlockId: self.parent_block_id,
+            lastBlockId: self.last_block_id,
+            replayCommitment: self.replay_commitment,
+            blobHashesRoot: self.blob_hashes_root,
+        }
+    }
+
+    pub fn abi_encode(&self) -> Vec<u8> {
+        self.packed().abi_encode()
+    }
+
+    /// Check canonical width and uint96 padding before unpacking. Replay
+    /// separately authenticates the expected BatchID, codec, range and length.
+    pub fn decode(raw: &[u8]) -> Result<Self> {
         ensure!(
-            (1..=MAX_BATCH_BYTES).contains(&length)
-                && hashes.len() == length.div_ceil(CAPACITY)
+            Some(raw.len()) == <wire::Manifest as alloy_sol_types::SolType>::ENCODED_SIZE,
+            "invalid BatchManifest length"
+        );
+        let m = wire::Manifest::abi_decode_validate(raw)?;
+        let codec = m.codecAndLength.to_be_bytes::<12>();
+        let range = m.range.0.as_chunks::<8>().0;
+        Ok(Self {
+            network_instance_id: m.networkInstanceId,
+            da_codec_version: DACodecVersion(u32::from_be_bytes(codec[..4].try_into()?)),
+            auth_list_commitment: m.authListCommitment,
+            start_height: u64::from_be_bytes(range[0]),
+            end_height: u64::from_be_bytes(range[1]),
+            start_execution_time: u64::from_be_bytes(range[2]),
+            end_execution_time: u64::from_be_bytes(range[3]),
+            parent_block_id: m.parentBlockId,
+            last_block_id: m.lastBlockId,
+            replay_commitment: m.replayCommitment,
+            encoded_length: u64::from_be_bytes(codec[4..].try_into()?),
+            blob_hashes_root: m.blobHashesRoot,
+        })
+    }
+
+    pub(crate) fn check_range(&self) -> Result<()> {
+        // Bound the declared span by the expanded stream, independently
+        // of local signature download limits. Every record has a LE32 extent.
+        let budget = MAX_BATCH_BYTES - STREAM_EXTENT_BYTES - DICTIONARY_COUNT_BYTES;
+        let max_heights = budget / (size_of::<u32>() + ReplayInputs::minimum_ssz_bytes());
+        ensure!(
+            self.da_codec_version == DACodecVersion::V1
+                && self.start_height > 0
+                && self.end_height >= self.start_height
+                && self.end_height - self.start_height < max_heights as u64
+                && self.start_execution_time > 0
+                && self.start_execution_time <= self.end_execution_time
+                && (self.start_height != self.end_height
+                    || self.start_execution_time == self.end_execution_time),
+            "invalid batch range or codec"
+        );
+        Ok(())
+    }
+
+    pub fn blob_count(&self) -> Result<usize> {
+        let length = usize::try_from(self.encoded_length)?;
+        ensure!(
+            (1..=MAX_BATCH_BYTES).contains(&length),
+            "invalid Batch length"
+        );
+        Ok(length.div_ceil(CAPACITY))
+    }
+
+    pub fn verify_blob_hashes(&self, hashes: &[B256]) -> Result<()> {
+        ensure!(
+            hashes.len() == self.blob_count()?
                 && hashes.iter().all(|hash| hash[0] == 1)
-                && blob_hash_root(hashes) == self.blobHashesRoot,
+                && blob_hash_root(hashes) == self.blob_hashes_root,
             "ordered Blob hashes differ from Manifest"
         );
         Ok(())
     }
 
     pub fn id(&self) -> B256 {
-        keccak256((keccak256(b"METIS_BATCH_V1"), self.clone()).abi_encode_params())
+        keccak256((keccak256(b"METIS_BATCH_V1"), self.packed()).abi_encode_params())
     }
 
-    /// Bind the unsigned inputs and commitment to the expected Manifest. Verify
-    /// the returned (z,y) against the Ethereum KZG commitments before use.
+    /// Expected public output of the DA relation. The Guest must also
+    /// authenticate every full Blob and reconstruct the two record folds.
+    pub fn statement(&self) -> metis_protocol::proof_artifact::AvailabilityStatement {
+        metis_protocol::proof_artifact::AvailabilityStatement {
+            da_codec_version: self.da_codec_version,
+            batch_id: self.id().0,
+            replay_commitment: self.replay_commitment.0,
+            auth_list_commitment: self.auth_list_commitment.0,
+            blob_hashes_root: self.blob_hashes_root.0,
+        }
+    }
+
+    /// Authenticate every complete Blob and replay the unsigned records.
+    /// The ordered, position-bound hash tree is committed by the BatchID.
     pub fn bind_replay(
         &self,
         expected_id: B256,
-        settlement_instance: B256,
-        block_domain: BlockIDDomain,
         carriers: (&[B256], &[[u8; BLOB_BYTES]]),
         max_raw_bytes: usize,
-        mut visit: impl FnMut(ReplayInputs) -> Result<()>,
-    ) -> Result<Vec<(B256, B256)>> {
-        ensure!(
-            self.id() == expected_id && self.daCodecVersion == DEVELOPMENT_CODEC_VERSION,
-            "unexpected batch or codec"
-        );
+        visit: impl FnMut(ReplayInputs) -> Result<()>,
+    ) -> Result<metis_protocol::proof_artifact::AvailabilityStatement> {
+        self.bind_replay_with(
+            ReplaySchedule::client(self.network_instance_id),
+            expected_id,
+            carriers,
+            max_raw_bytes,
+            visit,
+        )
+    }
+
+    /// Guest entry point. Pass the same journal-authenticated Witness
+    /// prefix to DA, State and signature verification.
+    pub fn bind_replay_with(
+        &self,
+        schedule: ReplaySchedule<'_>,
+        expected_id: B256,
+        carriers: (&[B256], &[[u8; BLOB_BYTES]]),
+        max_raw_bytes: usize,
+        visit: impl FnMut(ReplayInputs) -> Result<()>,
+    ) -> Result<metis_protocol::proof_artifact::AvailabilityStatement> {
+        ensure!(self.id() == expected_id, "unexpected batch");
         let (hashes, blobs) = carriers;
         self.verify_blob_hashes(hashes)?;
         ensure!(blobs.len() == hashes.len(), "invalid carrier length");
-        let mut replay = ReplayAccumulator::new(self, block_domain)?;
-        let length = usize::try_from(self.encodedLength)?;
+        let mut replay = ReplayAccumulator::with_schedule(self, schedule)?;
+        let length = usize::try_from(self.encoded_length)?;
         let mut stream = Vec::with_capacity(length);
-        let mut openings = Vec::with_capacity(blobs.len());
-        for (idx, (blob, hash)) in blobs.iter().zip(hashes).enumerate() {
-            let pos = Position {
-                network: self.networkInstanceId.0,
-                settlement: settlement_instance.0,
-                batch: expected_id.0,
-                index: idx.try_into()?,
-            };
-            let bound = pos.bind(blob, hash.0, (length - stream.len()).min(CAPACITY))?;
-            openings.push((bound.point.into(), bound.claim.into()));
-            stream.extend(bound.payload);
+        for (blob, hash) in blobs.iter().zip(hashes) {
+            let used = (length - stream.len()).min(CAPACITY);
+            stream.extend(unpack_blob(blob, *hash, used)?);
         }
-        visit_proven_stream(&stream, max_raw_bytes, |inputs| {
-            replay.push_replay(&inputs)?;
-            visit(inputs)
-        })?;
+        visit_stream(
+            &stream,
+            max_raw_bytes,
+            |inputs| replay.push_replay(inputs).map(|_| ()),
+            visit,
+        )?;
         replay.finish()?;
-        Ok(openings)
+        Ok(self.statement())
     }
 }
 
@@ -175,6 +290,22 @@ pub fn encode_proven_stream(segments: &[u8], keys: &PublicKeyDictionary<'_>) -> 
 pub fn visit_proven_stream(
     stream: &[u8],
     max_expanded_bytes: usize,
+    visit: impl FnMut(ReplayInputs) -> Result<()>,
+) -> Result<PublicKeyDictionary<'_>> {
+    visit_stream(
+        stream,
+        max_expanded_bytes,
+        ReplayInputs::verify_execution_time,
+        visit,
+    )
+}
+
+// Verify the Open under the client or Witness schedule before selecting
+// enrollment rules. Expose the record only after checking its dictionary.
+pub(super) fn visit_stream(
+    stream: &[u8],
+    max_expanded_bytes: usize,
+    mut verify_record: impl FnMut(&ReplayInputs) -> Result<()>,
     mut visit: impl FnMut(ReplayInputs) -> Result<()>,
 ) -> Result<PublicKeyDictionary<'_>> {
     ensure!(
@@ -225,15 +356,16 @@ pub fn visit_proven_stream(
     let mut source = None;
     visit_replay_segments(segments, budget, |inputs: ReplayInputs| {
         let identity = (
-            inputs.open.instance,
-            inputs.open.protocol_profile,
-            inputs.open.execution_profile,
+            inputs.open.network_instance_id,
+            inputs.open.protocol_version,
         );
         ensure!(
             source.get_or_insert(identity) == &identity,
-            "mixed dictionary source profile"
+            "mixed dictionary source network or version"
         );
+        verify_record(&inputs)?;
         if inputs.header.kind == 1 {
+            let policy = metis_protocol::SignaturePolicy::enrollment(inputs.open.protocol_version)?;
             for (expected_algorithm, id) in inputs.normal_reveal_keys()? {
                 let &(algorithm, key) = keys
                     .get(&id)
@@ -242,12 +374,15 @@ pub fn visit_proven_stream(
                     algorithm == expected_algorithm,
                     "dictionary algorithm differs"
                 );
-                let policy =
-                    metis_protocol::SignaturePolicy::for_profile(inputs.open.protocol_profile)?;
-                ensure!(policy.allows(algorithm), "algorithm outside source profile");
+                ensure!(policy.allows(algorithm), "ineligible key algorithm");
                 if seen.insert(id) {
                     ensure!(
-                        policy.validate_public_key(inputs.open.instance, algorithm, id, key),
+                        policy.validate_public_key(
+                            inputs.open.network_instance_id,
+                            algorithm,
+                            id,
+                            key
+                        ),
                         "invalid dictionary public key"
                     );
                 }
@@ -301,44 +436,68 @@ fn visit_replay_segments(
 
 /// Per-record state shared by carrier recovery and consumers of canonical replay bytes.
 pub struct ReplayAccumulator<'a> {
+    schedule: ReplaySchedule<'a>,
     manifest: &'a BatchManifest,
-    domain: BlockIDDomain,
+    version: ProtocolVersion,
     digest: B256,
     parent: B256,
     auth: B256,
     count: u64,
-    profiles: Option<([u8; 32], [u8; 32])>,
+    parent_time: Option<u64>,
     record_domain: B256,
     step_domain: B256,
 }
 
 impl<'a> ReplayAccumulator<'a> {
-    pub fn new(manifest: &'a BatchManifest, domain: BlockIDDomain) -> Result<Self> {
-        ensure!(
-            manifest.startHeight > 0 && manifest.endHeight >= manifest.startHeight,
-            "invalid batch range"
-        );
-        let mut initial = Keccak256::new();
-        initial.update(keccak256(b"METIS_REPLAY_INIT_V1"));
-        initial.update(manifest.networkInstanceId);
-        initial.update(manifest.startHeight.to_be_bytes());
-        initial.update(manifest.endHeight.to_be_bytes());
-        initial.update(manifest.parentBlockId);
-
-        Ok(Self {
-            auth: B256::ZERO,
+    pub fn new(manifest: &'a BatchManifest) -> Result<Self> {
+        Self::with_schedule(
             manifest,
-            domain,
-            digest: initial.finalize(),
-            parent: manifest.parentBlockId,
+            ReplaySchedule::client(manifest.network_instance_id),
+        )
+    }
+
+    pub fn with_schedule(
+        manifest: &'a BatchManifest,
+        schedule: ReplaySchedule<'a>,
+    ) -> Result<Self> {
+        ensure!(
+            schedule.network() == manifest.network_instance_id,
+            "schedule network differs from manifest"
+        );
+        manifest.check_range()?;
+        let version = schedule
+            .open_rules(manifest.start_execution_time)?
+            .protocol_version;
+        ensure!(
+            version == schedule.plan().version_at(manifest.end_execution_time),
+            "batch crosses protocol versions"
+        );
+        Ok(Self {
+            schedule,
+            auth: initial_auth_list_commitment(
+                manifest.network_instance_id,
+                version,
+                manifest.start_height,
+                manifest.end_height,
+                manifest.parent_block_id,
+            ),
+            manifest,
+            version,
+            digest: initial_replay_commitment(
+                manifest.network_instance_id,
+                manifest.start_height,
+                manifest.end_height,
+                manifest.parent_block_id,
+            ),
+            parent: manifest.parent_block_id,
             count: 0,
-            profiles: None,
+            parent_time: None,
             record_domain: keccak256(b"METIS_REPLAY_RECORD_V1"),
             step_domain: keccak256(b"METIS_REPLAY_STEP_V1"),
         })
     }
 
-    /// Advance only after encoding, height, profile and parent checks have succeeded.
+    /// Advance only after encoding, height, version and parent checks have succeeded.
     pub fn push(&mut self, bytes: &[u8]) -> Result<B256> {
         let r = ReplayRecord::decode_canonical(bytes)?;
         self.push_replay(&r.replay_inputs())
@@ -361,23 +520,28 @@ impl<'a> ReplayAccumulator<'a> {
         let h = &r.header;
         let height = self
             .manifest
-            .startHeight
+            .start_height
             .checked_add(self.count)
             .ok_or_else(|| anyhow!("height overflow"))?;
         ensure!(
-            height <= self.manifest.endHeight
+            height <= self.manifest.end_height
                 && h.height == height
-                && h.network_id == self.manifest.networkInstanceId.0
+                && h.network_instance_id == self.manifest.network_instance_id.0
                 && h.parent_id == self.parent.0,
             "record outside manifest history"
         );
-        let profiles = (r.open.protocol_profile, r.open.execution_profile);
+        r.verify_scheduled_time(self.schedule)?;
         ensure!(
-            self.profiles.is_none_or(|p| p == profiles)
+            self.version == r.open.protocol_version
+                && self.parent_time.is_none_or(|t| t == r.open.parent.time)
+                && (self.count > 0 || h.execution_time == self.manifest.start_execution_time)
+                && h.execution_time <= self.manifest.end_execution_time
+                && (height < self.manifest.end_height
+                    || h.execution_time == self.manifest.end_execution_time)
                 && r.open.height == height
-                && r.open.instance == h.network_id
+                && r.open.network_instance_id == h.network_instance_id
                 && r.open.parent.block_id == h.parent_id,
-            "record context differs from batch profile or header"
+            "record context differs from batch time, version or header"
         );
         let mut record = Keccak256::new();
         record.update(self.record_domain);
@@ -390,26 +554,10 @@ impl<'a> ReplayAccumulator<'a> {
         step.update(self.step_domain);
         step.update(self.digest);
         step.update(record.finalize());
-        let roots = r.auth_roots(self.domain)?;
-        let initial_auth = if self.profiles.is_some() {
-            self.auth
-        } else {
-            initial_auth_list_commitment(
-                self.manifest.networkInstanceId,
-                r.open.protocol_profile.into(),
-                self.manifest.startHeight,
-                self.manifest.endHeight,
-                self.manifest.parentBlockId,
-            )
-        };
-        self.auth = append_auth_height(initial_auth, height, &roots)?;
+        self.auth = append_auth_height(self.auth, height, &r.auth_roots()?)?;
         self.digest = step.finalize();
-        self.profiles = Some(profiles);
-        self.parent = B256::from(
-            derive_block_id(HeaderRoot(Hash(h.tree_hash_root().0)), self.domain)
-                .0
-                .0,
-        );
+        self.parent_time = Some(h.time);
+        self.parent = B256::from(derive_block_id(HeaderRoot(Hash(h.tree_hash_root().0))).0.0);
         self.count += 1;
 
         Ok(())
@@ -417,10 +565,10 @@ impl<'a> ReplayAccumulator<'a> {
 
     pub fn finish(self) -> Result<B256> {
         ensure!(
-            self.count == self.manifest.endHeight - self.manifest.startHeight + 1
-                && self.parent == self.manifest.lastBlockId
-                && self.auth == self.manifest.authListCommitment
-                && self.digest == self.manifest.replayCommitment,
+            self.count == self.manifest.end_height - self.manifest.start_height + 1
+                && self.parent == self.manifest.last_block_id
+                && self.auth == self.manifest.auth_list_commitment
+                && self.digest == self.manifest.replay_commitment,
             "batch replay commitment or terminal identity mismatch"
         );
         Ok(self.digest)

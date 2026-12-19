@@ -115,10 +115,10 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 	defer cancel()
 	s := &service{dataDir: dir, metrics: metrics, node: n, mu: n.Coordinator(), role: cfg.Role, observer: cfg.Role == ObserverRole, archives: archives, image: img, retention: retention, historyWake: make(chan struct{}, 1), signatureWake: make(chan struct{}, 1)}
 	if cfg.SignatureVerifier != "" {
-		var v *proofverify.SignatureVerifier
-		s.proofConfig, err = jsonfile.Read[proofverify.SignatureConfig](cfg.SignatureVerifier)
+		var v proofverify.Verifiers
+		s.proofConfig, err = jsonfile.Read[proofverify.SignatureRoutes](cfg.SignatureVerifier)
 		if err == nil {
-			v, err = proofverify.NewSignatureVerifier(s.proofConfig)
+			v, err = s.proofConfig.Open()
 		}
 		if err != nil {
 			telemetry.Log(ctx, slog.LevelWarn, "signature verifier unavailable", "error", err)

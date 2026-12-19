@@ -6,7 +6,6 @@ import {
   encodeEventTopics,
   parseAbiParameters,
   slice,
-  toEventSelector,
   toFunctionSelector,
   toHex,
 } from "viem";
@@ -23,7 +22,7 @@ const vectors = ["asset", "generic"].map(
       ),
     )[0],
 );
-const instance = { id: h(5), domain: vectors[0].sourceDomain, capacity: 128 };
+const instance = { id: h(5), domain: vectors[0].sourceDomain, bridgeVersion: 1, capacity: 128 };
 const network = (id: number, name: string) => ({
   chainId: id,
   name,
@@ -47,17 +46,10 @@ const config = {
   proof: {
     network: h(4),
     instance: h(5),
-    settlementProfile: h(6),
     registry: addr(7),
     settlement: addr(8),
-    receiver: {
-      Proxy: { Account: addr(4), CodeHash: h(1) },
-      Implementation: { Account: addr(5), CodeHash: h(2) },
-    },
-    settlementDeployment: {
-      Proxy: { Account: addr(6), CodeHash: h(3) },
-      Implementation: { Account: addr(7), CodeHash: h(4) },
-    },
+    receiver: { Account: addr(4), CodeHash: h(1) },
+    settlementDeployment: { Account: addr(6), CodeHash: h(3) },
   },
 };
 for (const width of [1280, 390]) {
@@ -625,23 +617,10 @@ for (const replaced of [true, false])
             break;
           case "eth_getLogs": {
             const filter = params[0];
-            if (filter.address === config.proof.settlement) {
-              const acceptedTopic = toEventSelector(
-                "RangeAccepted(uint64,uint64,bytes32,bytes32," + postType + "," + postType + ")",
-              );
-              expect(filter.topics[0]).toBe(acceptedTopic);
-              result = [
-                {
-                  ...log,
-                  address: filter.address,
-                  topics: [acceptedTopic, accepted, h(42)],
-                  data: encodeAbiParameters(
-                    parseAbiParameters("uint64,uint64," + postType + "," + postType),
-                    [38n, 40n, post, post],
-                  ),
-                },
-              ];
-            } else if (chain === config.l2.chainId)
+            // Refunds authenticate readAcceptedRecord at the selected height.
+            // A RangeAccepted log cannot substitute for that record.
+            expect(filter.address).not.toBe(config.proof.settlement);
+            if (chain === config.l2.chainId)
               result = [
                 {
                   ...log,
@@ -686,7 +665,7 @@ for (const replaced of [true, false])
               result = encodeAbiParameters(
                 parseAbiParameters("(bytes32,bytes32," + postType + "),bytes32"),
                 [
-                  [h(0), h(0), [BigInt("0x" + data.slice(10)), ...post.slice(1)]],
+                  [h(42), h(6), [BigInt("0x" + data.slice(10)), ...post.slice(1)]],
                   BigInt("0x" + data.slice(10)) === 40n ? accepted : h(52),
                 ],
               );

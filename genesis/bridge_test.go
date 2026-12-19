@@ -28,14 +28,11 @@ func TestGenericBridgeGenesis(t *testing.T) {
 	}
 	// The routes are deployment identities supplied by the genesis ceremony.
 	// Initial installation does not require either remote business to be enabled.
-	route := BridgeProxy{
-		Proxy:          BridgeDeployment{common.HexToAddress("0x1234"), common.HexToHash("0x1111")},
-		Implementation: BridgeDeployment{common.HexToAddress("0x5678"), common.HexToHash("0x2222")},
-	}
+	route := BridgeDeployment{common.HexToAddress("0x1234"), common.HexToHash("0x1111")}
 	bridge := &GenericBridge{
 		L1METISToken: common.HexToAddress("0x7890"), L1ChainID: authority.Chain.ChainID.Uint64(),
-		Settlement: route, Hub: route, Receiver: route, HistoryRegistry: route, HistoryInstance: common.Hash{7}, HistoryProfile: common.Hash{8}, SettlementInstance: common.HexToHash("0x44"), SettlementProfile: common.HexToHash("0x55"),
-		L1OutboxInstance: common.HexToHash("0x66"), L2OutboxInstance: common.HexToHash("0x77"),
+		Settlement: route, Hub: route, Receiver: route, Escrow: route, HistoryRegistry: route, HistoryInstance: common.Hash{7}, HistoryVersion: 1, SettlementInstance: common.HexToHash("0x44"),
+		L1BridgeVersion: 1, L2BridgeVersion: 1, L1OutboxInstanceID: common.HexToHash("0x66"), L2OutboxInstanceID: common.HexToHash("0x77"),
 		EpochCapacity: 300, MaxTargetGas: 100000, MaxDataBytes: 4096, FixedFeeWei: new(big.Int).Lsh(big.NewInt(1), 200),
 	}
 	path := writeManifest(t, func(m *Manifest) {
@@ -78,16 +75,17 @@ func TestGenericBridgeGenesis(t *testing.T) {
 		mutate        func(*GenericBridge)
 	}{
 		{"fee", "baseFee() differs", func(b *GenericBridge) { b.FixedFeeWei = big.NewInt(14) }},
-		{"proxy address", "receiver differs", func(b *GenericBridge) { b.Receiver.Proxy.Account[0] ^= 1 }},
-		{"proxy code", "receiver differs", func(b *GenericBridge) { b.Receiver.Proxy.CodeHash[0] ^= 1 }},
-		{"implementation address", "receiver differs", func(b *GenericBridge) { b.Receiver.Implementation.Account[0] ^= 1 }},
-		{"implementation", "receiver differs", func(b *GenericBridge) { b.Receiver.Implementation.CodeHash[0] ^= 1 }},
-		{"source Hub", "source Hub differs", func(b *GenericBridge) { b.Hub.Implementation.CodeHash[0] ^= 1 }},
-		{"settlement", "settlement differs", func(b *GenericBridge) { b.Settlement.Proxy.Account[0] ^= 1 }},
-		{"settlement profile", "settlement differs", func(b *GenericBridge) { b.SettlementProfile[0] ^= 1 }},
-		{"inbound domain", "sourceDomain() differs", func(b *GenericBridge) { b.L1OutboxInstance[0] ^= 1 }},
-		{"outbound domain", "Outbox tree differs", func(b *GenericBridge) { b.L2OutboxInstance[0] ^= 1 }},
-		{"missing capacity and unknown tree", "invalid bridge epoch capacity", func(b *GenericBridge) { b.EpochCapacity = 0; b.L2OutboxInstance[0] ^= 1 }},
+		{"proxy address", "receiver differs", func(b *GenericBridge) { b.Receiver.Account[0] ^= 1 }},
+		{"proxy code", "receiver differs", func(b *GenericBridge) { b.Receiver.CodeHash[0] ^= 1 }},
+		{"source Hub", "source Hub differs", func(b *GenericBridge) { b.Hub.CodeHash[0] ^= 1 }},
+		{"settlement", "settlement differs", func(b *GenericBridge) { b.Settlement.Account[0] ^= 1 }},
+		{"settlement instance", "settlement differs", func(b *GenericBridge) { b.SettlementInstance[0] ^= 1 }},
+		{"missing inbound version", "unsupported bridge version", func(b *GenericBridge) { b.L1BridgeVersion = 0 }},
+		{"unknown outbound version", "unsupported bridge version", func(b *GenericBridge) { b.L2BridgeVersion = 2 }},
+		{"unknown history version", "invalid history registry identity", func(b *GenericBridge) { b.HistoryVersion = 2 }},
+		{"inbound domain", "sourceDomain() differs", func(b *GenericBridge) { b.L1OutboxInstanceID[0] ^= 1 }},
+		{"outbound domain", "Outbox tree differs", func(b *GenericBridge) { b.L2OutboxInstanceID[0] ^= 1 }},
+		{"missing capacity and unknown tree", "invalid bridge epoch capacity", func(b *GenericBridge) { b.EpochCapacity = 0; b.L2OutboxInstanceID[0] ^= 1 }},
 		{"capacity", "Outbox tree differs", func(b *GenericBridge) { b.EpochCapacity++ }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -115,12 +113,39 @@ func TestGenericBridgeGenesis(t *testing.T) {
 	}
 }
 
+func TestBridgeVersionsPerDirection(t *testing.T) {
+	m := Manifest{ChainID: 3, Instance: common.Hash{4}}
+	o := origin{EthereumNetworkIdentity: common.Hash{2}}
+	route := GenericBridge{
+		L1ChainID: 1, L1OutboxInstanceID: common.Hash{5}, L2OutboxInstanceID: common.Hash{6},
+		L1BridgeVersion: 1, L2BridgeVersion: 1,
+	}
+	for _, dir := range []uint8{bridge.EthereumToMetis, bridge.MetisToEthereum} {
+		want, err := route.domain(m, o, dir).Hash()
+		if err != nil {
+			t.Fatal(err)
+		}
+		other := route
+		if dir == bridge.EthereumToMetis {
+			other.L2BridgeVersion = 2
+		} else {
+			other.L1BridgeVersion = 2
+		}
+		if got, err := other.domain(m, o, dir).Hash(); err != nil || got != want {
+			t.Fatalf("opposite upgrade changed direction %d: %s %v", dir, got, err)
+		}
+		if _, err := other.domain(m, o, 1-dir).Hash(); err == nil {
+			t.Fatal("unsupported direction borrowed the other version")
+		}
+	}
+}
+
 func checkAcceptedOutbox(t *testing.T, image *Image) {
 	t.Helper()
 	b := image.manifest.GenericBridge
 	domain := image.FrozenExecution().OutboxDomain
 	root := bridge.RootIdentity{
-		SourceDomain: domain, OutboxInstanceId: b.L2OutboxInstance, CommitmentVersion: 1,
+		SourceDomain: domain, OutboxInstanceId: b.L2OutboxInstanceID, BridgeVersion: 1,
 		EpochCapacity: b.EpochCapacity, Epoch: 1, EpochStartNonce: b.EpochCapacity,
 		EpochCount: 1, RootGlobalCount: b.EpochCapacity + 1, Root: common.Hash{1},
 	}
@@ -132,9 +157,12 @@ func checkAcceptedOutbox(t *testing.T, image *Image) {
 	}
 	for _, change := range []func(*bridge.RootIdentity){
 		func(r *bridge.RootIdentity) { r.SourceDomain[0] ^= 1 },
-		func(r *bridge.RootIdentity) { r.OutboxInstanceId = b.L1OutboxInstance },
-		func(r *bridge.RootIdentity) { r.CommitmentVersion++ },
+		func(r *bridge.RootIdentity) { r.OutboxInstanceId = b.L1OutboxInstanceID },
+		func(r *bridge.RootIdentity) { r.BridgeVersion++ },
 		func(r *bridge.RootIdentity) { r.EpochCapacity++ },
+		func(r *bridge.RootIdentity) { r.Epoch++ },
+		func(r *bridge.RootIdentity) { r.EpochCount++ },
+		func(r *bridge.RootIdentity) { r.EpochStartNonce++ },
 		func(r *bridge.RootIdentity) { r.Root[0] ^= 1 },
 	} {
 		other := root

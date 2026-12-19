@@ -114,7 +114,7 @@ func TestPublicHeaderValidationLifecycle(t *testing.T) {
 				t.Error(err)
 				return pubsub.ValidationIgnore
 			}
-			if err := protocol.VerifySignature(protocol.SignaturePolicyFor(testkeys.Profile), protocol.ResultSigning, &got.Header, got.Signature, key.PublicKey()); err != nil {
+			if err := protocol.VerifySignature(protocol.SignaturePolicyFor(testkeys.Version), protocol.ResultSigning, &got.Header, got.Signature, key.PublicKey()); err != nil {
 				t.Error(err)
 				return pubsub.ValidationReject
 			}

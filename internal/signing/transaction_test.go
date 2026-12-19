@@ -59,7 +59,7 @@ func included(t *testing.T, addr common.Address, worker txmanager.Backend) {
 		t.Fatal(err)
 	}
 	defer func() { _ = m.Close() }()
-	intent := txmanager.Intent{Purpose: "test-transfer", Profile: common.HexToHash("0x1"), Authorization: common.HexToHash("0x2"), Messages: []common.Hash{common.HexToHash("0x3")}}
+	intent := txmanager.Intent{Purpose: "test-transfer", ProtocolVersion: 1, Authorization: common.HexToHash("0x2"), Messages: []common.Hash{common.HexToHash("0x3")}}
 	hash, err := m.Submit(ctx, txmanager.View{Block: genesis}, intent, tx, false)
 	if err != nil {
 		t.Fatal(err)
@@ -89,7 +89,7 @@ func transferApproval(parent common.Hash, expires time.Time) *txmanager.Spending
 	return &txmanager.SpendingApproval{
 		Expires: expires, Balance: big.NewInt(params.Ether), Daily: big.NewInt(params.Ether),
 		Cumulative: big.NewInt(params.Ether), MinimumBalance: new(big.Int),
-		DA: &txmanager.DAQuote{Parent: parent, Profile: common.Hash{1}, EstimateWei: new(big.Int), ReserveWei: new(big.Int), EstimatedNetworkFeeWei: new(big.Int)},
+		DA: &txmanager.DAQuote{Parent: parent, ExecutionTime: 1, ProtocolVersion: 1, EstimateWei: new(big.Int), ReserveWei: new(big.Int), EstimatedNetworkFeeWei: new(big.Int)},
 	}
 }
 

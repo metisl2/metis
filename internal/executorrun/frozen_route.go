@@ -71,7 +71,7 @@ func verifyFrozen(image *genesis.Image, post checkpoint.VerifiedAccepted, f publ
 	if err := post.CheckID(approved, p.AcceptedID); err != nil {
 		return err
 	}
-	if !bytes.Equal(post.RecordABI(approved.SettlementProfile), f.Record) {
+	if !bytes.Equal(post.RecordABI(), f.Record) {
 		return errors.New("frozen record differs from AcceptedID")
 	}
 	opening := bridge.OutboxOpening{Account: p.OutboxAccount, Count: p.Tree.Count, Root: p.Tree.Root}

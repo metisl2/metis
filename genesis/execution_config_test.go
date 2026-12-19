@@ -2,6 +2,7 @@ package genesis
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"reflect"
 	"testing"
@@ -26,7 +27,7 @@ func TestExecutionConfigurationCommitment(t *testing.T) {
 		t.Fatal(err)
 	}
 	img := image(t, manifestPath)
-	config := development.ExecutionConfig
+	config := initialExecutionConfig
 	if !reflect.DeepEqual(img.Execution.Config, &vector.ChainConfig) {
 		t.Fatalf("execution configuration differs from locked baseline: %v", img.Execution.Config)
 	}
@@ -79,16 +80,16 @@ func TestExecutionConfigurationCommitment(t *testing.T) {
 	}
 }
 
-func TestUnsupportedExecutionProfile(t *testing.T) {
-	for name, id := range map[string]common.Hash{"missing": {}, "unknown": {1}} {
+func TestUnsupportedInitialVersion(t *testing.T) {
+	for name, id := range map[string]protocol.ProtocolVersion{"missing": 0, "zero": 0, "unknown": 2} {
 		t.Run(name, func(t *testing.T) {
-			manifest := writeManifest(t, func(m *Manifest) { m.ExecutionProfileID = id })
+			manifest := writeManifest(t, func(m *Manifest) { m.ProtocolVersion = id })
 			if name == "missing" {
 				fields, err := jsonfile.Read[map[string]json.RawMessage](manifest)
 				if err != nil {
 					t.Fatal(err)
 				}
-				delete(fields, "ExecutionProfileID")
+				delete(fields, "ProtocolVersion")
 				raw, err := json.Marshal(fields)
 				if err != nil {
 					t.Fatal(err)
@@ -97,7 +98,7 @@ func TestUnsupportedExecutionProfile(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if _, err := Build(manifest, authorityPath, evidencePath, "../contracts/out"); err == nil || err.Error() != "unsupported execution profile "+id.Hex() {
+			if _, err := Build(manifest, authorityPath, evidencePath, "../contracts/out"); err == nil || err.Error() != fmt.Sprintf("unsupported initial protocol version %d", id) {
 				t.Fatalf("unexpected validation: %v", err)
 			}
 		})

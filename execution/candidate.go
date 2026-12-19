@@ -81,9 +81,8 @@ type Fees struct {
 }
 
 // MeterDA counts fixed envelope units and variable bytes independently of fees and signature.
-func MeterDA(tx *types.Transaction) (uint64, error) {
+func MeterDA(tx *types.Transaction, envelopeUnits uint32) (uint64, error) {
 	const (
-		envelopeUnits      = 128
 		accessAddressUnits = common.AddressLength
 		storageKeyUnits    = common.HashLength
 		authorizationUnits = 32 + common.AddressLength + 8 + 65
@@ -93,7 +92,7 @@ func MeterDA(tx *types.Transaction) (uint64, error) {
 	default:
 		return 0, errors.New("unsupported transaction type")
 	}
-	units := uint64(envelopeUnits + len(tx.Data()))
+	units := uint64(envelopeUnits) + uint64(len(tx.Data()))
 	for _, entry := range tx.AccessList() {
 		units += uint64(accessAddressUnits + storageKeyUnits*len(entry.StorageKeys))
 	}
@@ -103,9 +102,9 @@ func MeterDA(tx *types.Transaction) (uint64, error) {
 
 // NormalContext carries the parent-derived inputs for one NORMAL candidate.
 type NormalContext struct {
+	Release
 	AfterTransactions func(types.Transactions, types.Receipts) error
 	TraceSystemCall   func(SystemCall)
-	HubCodeHash       common.Hash
 	PenaltyGwei       uint64
 	ExecutionGenesis  uint64
 	Withdrawals       types.Withdrawals
@@ -114,7 +113,6 @@ type NormalContext struct {
 	Outbox              common.Address
 	OutboxDomain        common.Hash
 	Consume             func([]protocol.HubRequest) (native.EndBlockResolution, error)
-	EscrowCodeHash      common.Hash
 	KeyReveals          []protocol.KeyRevealCommitment
 	KeyRevealWitnesses  []protocol.KeyRevealSidecar
 	OriginStorageRoot   common.Hash
@@ -122,6 +120,7 @@ type NormalContext struct {
 }
 
 type Candidate struct {
+	daEnvelopeUnits        uint32
 	Rewards                native.Rewards
 	ExecutionGas, StateGas uint64
 	traceSystemCall        func(SystemCall)
@@ -293,9 +292,15 @@ func (candidate *Candidate) endBlock(evm *vm.EVM, frozen NormalContext, post uin
 	if err != nil {
 		return fmt.Errorf("export Hub prefix: %w", err)
 	}
-	requests, err := protocol.DecodeRequestPrefix(prefix)
+	requests, err := frozen.Schedule.DecodeRequestPrefix(prefix)
 	if err != nil {
 		return err
+	}
+	for _, r := range requests {
+		if r.EnqueuedHeight > evm.Context.SlotNum || r.EnqueuedExecutionTime > evm.Context.Time ||
+			(r.EnqueuedHeight == evm.Context.SlotNum) != (r.EnqueuedExecutionTime == evm.Context.Time) {
+			return errors.New("hub enqueue time differs from execution context")
+		}
 	}
 	if frozen.Consume == nil {
 		return errors.New("missing native Hub consumer")
@@ -391,7 +396,7 @@ func (candidate *Candidate) applyTransaction(evm *vm.EVM, signer types.Signer, t
 	if err != nil {
 		return nil, &TransactionError{index, err}
 	}
-	units, err := MeterDA(tx)
+	units, err := MeterDA(tx, candidate.daEnvelopeUnits)
 	if err != nil {
 		return nil, &TransactionError{index, err}
 	}
@@ -435,21 +440,20 @@ func BeginNormal(ctx context.Context, chain core.ChainContext, parent, h *types.
 	if _, err := candidate.applyOrigin(evm, frozen); err != nil {
 		return nil, err
 	}
-	// Authenticate the fixed runtime independently of whether this block resolves a fee.
-	rules := evm.GetRules()
-	db.SetTxContext(common.Hash{}, 0, 0)
-	db.Prepare(rules, params.SystemAddress, h.Coinbase, &frozen.Escrow, nil, nil)
-	if db.GetCodeHash(frozen.Escrow) != frozen.EscrowCodeHash {
-		return nil, errors.New("unapproved deposit escrow runtime")
-	}
-	candidate.Accesses.Merge(db.Finalise(rules))
 	return candidate, db.Error()
 }
 
 func beforeOrigin(ctx context.Context, chain core.ChainContext, parent, h *types.Header, db *state.StateDB, evm *vm.EVM, frozen NormalContext) (*Candidate, error) {
+	if h.ParentHash != parent.Hash() || h.Number.Uint64() != parent.Number.Uint64()+1 {
+		return nil, errors.New("inconsistent execution parent")
+	}
+	upgrades, err := frozen.ExecutionUpgrades(chain.Config(), parent, h.Time)
+	if err != nil {
+		return nil, err
+	}
 	// EIP-8246 preserves even a newly created, self-destructed account's
 	// remaining balance at finalisation. Only zero-balance accounts disappear.
-	// This profile therefore has no native burn. Never infer it from the BAL.
+	// V1 therefore has no native burn. Never infer it from the BAL.
 	if !evm.GetRules().IsAmsterdam {
 		return nil, errors.New("unsupported native burn rules")
 	}
@@ -465,12 +469,15 @@ func beforeOrigin(ctx context.Context, chain core.ChainContext, parent, h *types
 	}
 	db.Prepare(evm.GetRules(), params.SystemAddress, h.Coinbase, &frozen.Hub, nil, nil)
 	db.SetTxContext(common.Hash{}, 0, 0)
-	if err := frozen.verifyHub(db); err != nil {
+	if err := frozen.verifyRequestContracts(db, parent.Time); err != nil {
 		return nil, err
 	}
-	hubAccess := db.Finalise(evm.GetRules())
+	candidate := &Candidate{daEnvelopeUnits: frozen.Schedule.RulesAt(h.Time).DAEnvelopeUnits, traceSystemCall: frozen.TraceSystemCall, State: db, Header: h, Accesses: db.Finalise(evm.GetRules()), Witness: db.Witness()}
+	if err := candidate.upgradePredeploys(evm, frozen, upgrades); err != nil {
+		return nil, err
+	}
 	accesses := core.PreExecution(ctx, h.ParentBeaconRoot, parent, chain.Config(), evm, h.Number, h.Time)
-	accesses.Merge(hubAccess)
+	accesses.Merge(candidate.Accesses)
 	penalty := new(uint256.Int).Mul(uint256.NewInt(frozen.PenaltyGwei), uint256.NewInt(params.GWei))
 	if !penalty.IsZero() {
 		db.Prepare(evm.GetRules(), common.Address{}, common.Address{}, nil, nil, nil)
@@ -478,7 +485,7 @@ func beforeOrigin(ctx context.Context, chain core.ChainContext, parent, h *types
 		db.AddBalance(frozen.Treasury, penalty, tracing.BalanceChangeTransfer)
 		accesses.Merge(db.Finalise(evm.GetRules()))
 	}
-	candidate := &Candidate{traceSystemCall: frozen.TraceSystemCall, State: db, Header: h, Accesses: accesses, Witness: db.Witness()}
+	candidate.Accesses = accesses
 	return candidate, nil
 }
 

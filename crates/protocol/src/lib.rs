@@ -1,6 +1,8 @@
 //! Native Metis protocol types and height transitions.
 
+pub mod addresses;
 pub mod proof_artifact;
+pub use proof_artifact::ReplaySchedule;
 mod signature;
 pub mod signature_batch;
 
@@ -10,23 +12,22 @@ pub use signature::{
 
 mod block;
 pub mod bridge;
-pub use block::{
-    BlockID, BlockIDDomain, BlockSigningDomain, HeaderRoot, SignDigest, derive_block_id,
-    derive_sign_digest,
-};
+pub use block::{BlockID, HeaderRoot, SignDigest, derive_block_id, derive_sign_digest};
 
 mod signed_recovery;
 pub use signed_recovery::{MAX_RECOVERY_SIGNATURE_BYTES, SignedRecoveryNotice};
 
 mod recovery;
-pub use recovery::{
-    RecoveryNotice, RecoveryNoticeID, RecoveryNoticeIDDomain, RecoveryNoticeSigningDomain,
+pub use recovery::{RecoveryNotice, RecoveryNoticeID};
+
+mod schedule;
+pub use schedule::{
+    BridgeVersion, DACodecVersion, HistoryVersion, ProtocolRules, ProtocolUpgrade, ProtocolVersion,
+    Schedule, SignatureProofVersion, TileFormatVersion,
 };
 
 mod identity;
-pub use identity::{
-    ExecutionProfileID, Hash, NetworkInstanceID, Profile, ProtocolProfileID, keccak256,
-};
+pub use identity::{Hash, NetworkInstanceID, keccak256};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConsensusHeight(pub u64);

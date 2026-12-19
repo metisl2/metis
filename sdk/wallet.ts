@@ -5,6 +5,8 @@ import {
   encodeFunctionData,
   erc20Abi,
   isAddressEqual,
+  isHash,
+  maxUint64,
   keccak256,
   parseAbi,
   parseAbiItem,
@@ -281,6 +283,10 @@ type MetisFees = [
     Method: "metis_estimateTransactionFees";
     Parameters: [Address, Hex];
     ReturnType: {
+      parentBlockId: Hash;
+      height: Hex;
+      executionTime: Hex;
+      protocolVersion: Hex;
       gas: Hex;
       daFee: Hex;
       executionFeeBudget: Hex;
@@ -304,7 +310,7 @@ export async function estimateWalletTransaction(
   };
   if (!onMetis) {
     await client.call({ ...tx, account, ...priced });
-    return { ...priced, execution: gas * priced.maxFeePerGas, da: 0n };
+    return { ...priced, execution: gas * priced.maxFeePerGas, da: 0n, metis: undefined };
   }
   // The sequencer decodes the full typed envelope, including its three signature fields.
   const nonce = await client.getTransactionCount({ address: account, blockTag: "pending" });
@@ -316,11 +322,32 @@ export async function estimateWalletTransaction(
     method: "metis_estimateTransactionFees",
     params: [account, raw],
   });
+  const metis = {
+    parentBlockId: quote.parentBlockId,
+    height: BigInt(quote.height),
+    executionTime: BigInt(quote.executionTime),
+    protocolVersion: BigInt(quote.protocolVersion),
+  };
+  if (
+    !isHash(metis.parentBlockId) ||
+    metis.parentBlockId === zeroHash ||
+    metis.height <= 0n ||
+    metis.height > maxUint64 ||
+    metis.executionTime <= 0n ||
+    metis.executionTime > maxUint64 ||
+    metis.protocolVersion !== 1n
+  )
+    throw Error("unsupported Metis fee estimate context");
   const requiredGas = BigInt(quote.gas);
+  const limit = requiredGas > gas ? requiredGas : gas;
+  const execution = limit * priced.maxFeePerGas;
+  if (execution !== BigInt(quote.executionFeeBudget))
+    throw Error("inconsistent Metis execution fee budget");
   return {
     ...priced,
-    gas: requiredGas > gas ? requiredGas : gas,
-    execution: BigInt(quote.executionFeeBudget),
+    metis,
+    gas: limit,
+    execution,
     da: BigInt(quote.daFee),
   };
 }

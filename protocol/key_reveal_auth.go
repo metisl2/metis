@@ -107,7 +107,7 @@ func (r *ReplayRecord) KeyRevealAuthStatements() ([]KeyRevealAuthStatement, erro
 	}
 	o := &r.Open
 	context := AuthStatement{
-		Instance: o.Instance, Profile: o.ProtocolProfile, Height: o.Height,
+		Instance: o.NetworkInstanceID, Height: o.Height,
 		ParentID: o.Parent.BlockID, ParentRoot: o.Parent.ConsensusRoot, Attempt: o.Attempt,
 		Purpose: KeyRevealPoPSigning, ObjectID: bid.Payload,
 	}
@@ -117,7 +117,7 @@ func (r *ReplayRecord) KeyRevealAuthStatements() ([]KeyRevealAuthStatement, erro
 		if i == count-1 {
 			outcome = faultOutcome
 		}
-		request := HubRequest{Instance: o.Instance, Sequence: entry.Sequence, KeyID: entry.KeyID}
+		request := HubRequest{Instance: o.NetworkInstanceID, Sequence: entry.Sequence, KeyID: entry.KeyID}
 		context.Entity, context.KeyID = entry.Sequence, entry.KeyID
 		context.Digest = SignDigest(request.ProofDigest(RequestHubAddress()))
 		list = append(list, KeyRevealAuthStatement{

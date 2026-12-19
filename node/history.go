@@ -42,6 +42,12 @@ func (n *Node) CheckSigningHistory(s *rolesigner.Signer) error {
 }
 
 func (n *Node) signingReplay(h uint64) (protocol.ReplayRecord, error) {
+	return n.authenticatedReplay(h, false)
+}
+
+// Offline Accepted recovery can establish historical identity for conflict
+// detection. It does not authorize resumption of a local signing journal.
+func (n *Node) authenticatedReplay(h uint64, allowOffline bool) (protocol.ReplayRecord, error) {
 	var r protocol.ReplayRecord
 	data, err := n.Records().InstalledRecord(h)
 	if err == nil {
@@ -87,11 +93,19 @@ func (n *Node) signingReplay(h uint64) (protocol.ReplayRecord, error) {
 		err = protocol.UnmarshalSSZ(&r, raw)
 		return r, err
 	}
-	return r, errors.New("missing authenticated online history for signer")
+	if !allowOffline {
+		return r, errors.New("missing authenticated online history for signer")
+	}
+	ref, err := n.cl.Get(storage.AuthenticatedReplayKey(h))
+	if err != nil || !bytes.Equal(ref, digest[:]) {
+		return r, errors.Join(err, errors.New("invalid Accepted replay identity"))
+	}
+	err = protocol.UnmarshalSSZ(&r, raw)
+	return r, err
 }
 
 func (n *Node) verifySigningRetirement(a rolesigner.SigningRetirement) error {
-	if n.halted || a.NetworkInstanceID != n.profile.Instance || a.Through > n.head.H {
+	if n.halted || a.NetworkInstanceID != n.image.NetworkInstanceID() || a.Through > n.head.H {
 		return errors.New("signer retirement outside installed history")
 	}
 	installed, err := n.Records().InstalledHeadAt(a.Through)
@@ -178,11 +192,11 @@ func (n *History) verifyRecordRepresentation(prior *protocol.ReplayRecord, r *pr
 	}
 	// The canonical objects and responsibilities are identical. Independently
 	// authenticate each replacement representation against its historical role.
-	statements, err := b.AuthStatements(protocol.BlockIDDomain(n.profile.BlockDomain))
+	statements, err := b.AuthStatements()
 	if err != nil {
 		return err
 	}
-	network := protocol.NetworkInstanceID(n.profile.Instance)
+	network := protocol.NetworkInstanceID(n.image.NetworkInstanceID())
 	if len(r.SignerKeys) != protocol.ArchiveSignerKeyCount {
 		return errors.New("incomplete signer public key openings")
 	}
@@ -190,21 +204,27 @@ func (n *History) verifyRecordRepresentation(prior *protocol.ReplayRecord, r *pr
 	if len(sigs) != len(statements) {
 		return errors.New("incomplete raw signatures")
 	}
-	profile, _ := n.image.ProfilesAt(prior.Header.Height)
-	policy := protocol.SignaturePolicyFor(profile)
+	version, err := n.image.Schedule.RequireVersion(prior.Header.ExecutionTime)
+	if err != nil {
+		return err
+	}
+	if version != r.Open.ProtocolVersion || prior.Header.ExecutionTime != r.Open.ExecutionTime {
+		return errors.New("historical protocol version or execution time differs")
+	}
+	policy := n.image.Schedule.Rules(version).Signing
 	for i, statement := range statements {
 		key := r.SignerKeys[1]
 		if statement.Purpose == protocol.BidSigning {
 			key = r.SignerKeys[0]
 		}
-		if statement.Profile != profile || key.ID(network) != statement.KeyID {
+		if key.ID(network) != statement.KeyID {
 			return errors.New("authentication statement differs from historical role")
 		}
 		if err := policy.VerifyDigest(statement.Digest, sigs[i], key); err != nil {
 			return err
 		}
 	}
-	return b.VerifyKeyRevealWitnesses(policy, network, r.KeyRevealWitnesses)
+	return b.VerifyKeyRevealWitnesses(n.image.Schedule.Rules(version).Enrollment, network, r.KeyRevealWitnesses)
 }
 
 func (n *Node) haltOnConflict(incoming []byte) error {
@@ -229,18 +249,25 @@ func (n *Node) headerConflict(prior protocol.ResultHeader, incoming protocol.Sig
 	if err != nil {
 		return false, err
 	}
-	network := protocol.NetworkInstanceID(n.profile.Instance)
-	profile, _ := n.image.ProfilesAt(prior.Height)
+	network := protocol.NetworkInstanceID(n.image.NetworkInstanceID())
+
 	var validator protocol.KeyRecord
 	if n.base != nil && parent.H < n.base.Head.H {
-		installed, err := n.signingReplay(prior.Height)
+		installed, err := n.authenticatedReplay(prior.Height, true)
 		if err != nil {
 			return false, err
 		}
 		if installed.Header != prior {
 			return false, errors.New("historical header differs from authenticated replay")
 		}
-		validator = protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, KeyID: installed.Open.ValidatorKeyID}
+		if opening != nil && opening.ID(network) == installed.Open.ValidatorKeyID {
+			return consensus.HeaderConflict(prior, incoming, *opening, n.image.Schedule)
+		}
+		key, err := protocol.ResolveHistoricalKey(network, installed.Open.ValidatorKeyID, n.PublicKey)
+		if err != nil {
+			return false, err
+		}
+		return consensus.HeaderConflict(prior, incoming, key, n.image.Schedule)
 	} else {
 		native, err := n.NativeAtHead(parent)
 		if err != nil {
@@ -249,13 +276,13 @@ func (n *Node) headerConflict(prior protocol.ResultHeader, incoming protocol.Sig
 		validator = native.ValidatorKey
 	}
 	if opening != nil && opening.Record(network) == validator {
-		return consensus.HeaderConflict(prior, incoming, *opening, profile)
+		return consensus.HeaderConflict(prior, incoming, *opening, n.image.Schedule)
 	}
 	key, err := validator.Resolve(network, n.PublicKey)
 	if err != nil {
 		return false, err
 	}
-	return consensus.HeaderConflict(prior, incoming, key, profile)
+	return consensus.HeaderConflict(prior, incoming, key, n.image.Schedule)
 }
 
 // CheckInstalledHeader persists authenticated evidence of a second signed result.
@@ -344,6 +371,12 @@ func (n *Node) ObserveNextHeader(h protocol.SignedHeader, retainReceipt func() e
 			return err
 		}
 		if n.observed != nil {
+			// A release can change the rules at the cached execution time.
+			// Recheck before using the old observation as evidence. Unavailable
+			// rules must leave the installed prefix readable and the cache intact.
+			if err := n.round().AuthenticateNextHeader(*n.observed); err != nil {
+				return err
+			}
 			return n.haltOnConflict(raw)
 		}
 		if err := storage.StoreObservedHeader(n.cl, raw); err != nil {

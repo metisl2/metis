@@ -17,8 +17,6 @@ import (
 	"github.com/metisl2/metis/internal/jsonfile"
 )
 
-var hubQueueCapacitySelector = abimethod.Selector("QUEUE_CAPACITY()")
-
 func freshNetwork(t *testing.T, manifest string) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -178,10 +176,19 @@ func TestPackagedHubCapacity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := common.Hash{31: 128}
-	result, _, err := runtime.Execute(packaged.fresh.accounts[systemAddresses.L2RequestHub].Code, hubQueueCapacitySelector[:], nil)
-	if err != nil || !bytes.Equal(result, want[:]) {
-		t.Fatalf("packaged Hub returned queue capacity 0x%x: %v", result, err)
+	for _, check := range []struct {
+		addr     common.Address
+		selector [4]byte
+		want     byte
+	}{
+		{systemAddresses.L2RequestHub, abimethod.Selector("QUEUE_CAPACITY()"), 128},
+		{systemAddresses.L1Origin, abimethod.Selector("CAPACITY()"), 16},
+	} {
+		want := common.Hash{31: check.want}
+		result, _, err := runtime.Execute(packaged.fresh.accounts[check.addr].Code, check.selector[:], nil)
+		if err != nil || !bytes.Equal(result, want[:]) {
+			t.Fatalf("packaged %s returned capacity 0x%x: %v", check.addr, result, err)
+		}
 	}
 }
 

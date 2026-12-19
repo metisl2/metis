@@ -10,7 +10,7 @@ import (
 
 func TestRouteAuthorityHistoricalParties(t *testing.T) {
 	v, zero, winner, replacement := validatorSigner(t, t.TempDir(), 1), validatorSigner(t, t.TempDir(), 2), validatorSigner(t, t.TempDir(), 3), validatorSigner(t, t.TempDir(), 4)
-	a := RouteAuthority{SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Profile), Sequencers: map[uint64]protocol.KeyRecord{}}
+	a := RouteAuthority{SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Version), Sequencers: map[uint64]protocol.KeyRecord{}}
 	keys := map[protocol.KeyRecord][]byte{}
 	a.PublicKey = func(k protocol.KeyRecord) ([]byte, error) { return keys[k], nil }
 	for _, s := range []*rolesigner.Signer{v, zero, winner, replacement} {

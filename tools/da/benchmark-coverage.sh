@@ -20,14 +20,13 @@ import sys
 path = Path(sys.argv[1])
 text = path.read_text()
 range_check = '        authenticateBlobRange(manifest.blobHashesRoot, total, offset, count, rangeProof);'
-root_check = 'blobRoot(hashes) != manifest.blobHashesRoot'
-assert text.count(range_check) == 1 and text.count(root_check) == 1
+assert text.count(range_check) == 1
 path.write_text(text.replace(range_check, '''        if (rangeProof.length != total || keccak256(abi.encode(rangeProof)) != manifest.blobHashesRoot) {
             revert InvalidPublication();
         }
         for (uint256 i; i < count; ++i) {
             if (blobhash(i) != rangeProof[uint256(offset) + i]) revert InvalidPublication();
-        }''').replace(root_check, 'keccak256(abi.encode(hashes)) != manifest.blobHashesRoot'))
+        }'''))
 PY
 
 forge build --root contracts
@@ -55,6 +54,9 @@ until listen=$(sed -n 's/^Listening on //p' "$work/anvil.log") && [[ -n "$listen
   kill -0 "$pid"
   sleep 0.1
 done
-go run ./tools/da/benchcoverage "http://$listen" old "$work/old/contracts/out" | tee "$work/old.txt"
-go run ./tools/da/benchcoverage "http://$listen" flat "$work/flat/contracts/out" | tee "$work/flat.txt"
-go run ./tools/da/benchcoverage "http://$listen" merkle contracts/out | tee "$work/merkle.txt"
+mkdir "$work/history"
+tar -xzf spec/testvectors/normal-history.tar.gz -C "$work/history"
+go run ./tools/da/benchcoverage "http://$listen" old "$work/old/contracts/out" "$work" | tee "$work/old.txt"
+go run ./tools/da/benchcoverage "http://$listen" flat "$work/flat/contracts/out" "$work" | tee "$work/flat.txt"
+go run ./tools/da/benchcoverage "http://$listen" merkle contracts/out "$work" | tee "$work/merkle.txt"
+echo "Publication and acceptance evidence in $work"

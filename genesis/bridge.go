@@ -8,27 +8,33 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/vm/runtime"
 
+	"github.com/metisl2/metis/l1source/checkpoint"
+	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/protocol/bridge"
 )
 
 // GenericBridge binds both historical source routes for a fresh bridge development network.
 type GenericBridge struct {
-	Owner, L1METISToken                        common.Address
-	L1ChainID                                  uint64
-	Settlement, Hub, Receiver, HistoryRegistry BridgeProxy
-	HistoryInstance, HistoryProfile            common.Hash
-	SettlementInstance, SettlementProfile      common.Hash
-	L1OutboxInstance, L2OutboxInstance         common.Hash
-	EpochCapacity, MaxTargetGas, MaxDataBytes  uint64
-	FixedFeeWei                                *big.Int
+	Owner, L1METISToken                                common.Address
+	L1ChainID                                          uint64
+	Settlement, Hub, Receiver, Escrow, HistoryRegistry BridgeDeployment
+	HistoryInstance                                    common.Hash
+	HistoryVersion                                     protocol.HistoryVersion // Initial deployment approval only.
+	L1BridgeVersion, L2BridgeVersion                   protocol.BridgeVersion
+	SettlementInstance                                 common.Hash
+	L1OutboxInstanceID, L2OutboxInstanceID             common.Hash
+	EpochCapacity, MaxTargetGas, MaxDataBytes          uint64
+	FixedFeeWei                                        *big.Int
 }
+
+// BridgeDeployment pins the permanent proxy and its runtime. Governance
+// is responsible for compatible implementations at each historical root.
 type BridgeDeployment struct {
 	Account  common.Address
 	CodeHash common.Hash
 }
-type BridgeProxy struct{ Proxy, Implementation BridgeDeployment }
 
-// checkBridgeBindings matches the private DeploymentProof.Proxy and
+// checkBridgeBindings matches the private proxy deployment and
 // AcceptedStorage.Route words on both sides of the bridge to the manifest.
 func (i *Image) checkBridgeBindings(dispatcher []byte, read func(common.Address, common.Hash) common.Hash) error {
 	b := i.manifest.GenericBridge
@@ -36,12 +42,11 @@ func (i *Image) checkBridgeBindings(dispatcher []byte, read func(common.Address,
 	const (
 		outboxSettlement     = 8
 		dispatcherSettlement = 11
-		routeWords           = 7
+		routeWords           = 4
 	)
-	matchesProxy := func(addr common.Address, start byte, route BridgeProxy) bool {
+	matchesProxy := func(addr common.Address, start byte, route BridgeDeployment) bool {
 		for offset, expected := range [...]common.Hash{
-			common.BytesToHash(route.Proxy.Account[:]), route.Proxy.CodeHash,
-			common.BytesToHash(route.Implementation.Account[:]), route.Implementation.CodeHash,
+			common.BytesToHash(route.Account[:]), route.CodeHash,
 		} {
 			if read(addr, common.Hash{31: start + byte(offset)}) != expected {
 				return false
@@ -57,9 +62,8 @@ func (i *Image) checkBridgeBindings(dispatcher []byte, read func(common.Address,
 	}
 	matchesSettlement := func(addr common.Address, start byte) bool {
 		return matchesProxy(addr, start, b.Settlement) &&
-			read(addr, common.Hash{31: start + 4}) == i.manifest.Instance &&
-			read(addr, common.Hash{31: start + 5}) == b.SettlementInstance &&
-			read(addr, common.Hash{31: start + 6}) == b.SettlementProfile
+			read(addr, common.Hash{31: start + 2}) == i.manifest.Instance &&
+			read(addr, common.Hash{31: start + 3}) == b.SettlementInstance
 	}
 	if !matchesSettlement(a.L2Outbox, outboxSettlement) || !matchesSettlement(a.L2BridgeDispatcher, dispatcherSettlement) {
 		return errors.New("bridge settlement differs from manifest")
@@ -89,27 +93,28 @@ func (i *Image) checkBridgeBindings(dispatcher []byte, read func(common.Address,
 }
 
 type bridgeSettlement struct {
-	Deployment                 BridgeProxy
-	Network, Instance, Profile common.Hash
+	Deployment        BridgeDeployment
+	Network, Instance common.Hash
 }
 
 func (b GenericBridge) domain(m Manifest, o origin, direction uint8) bridge.SourceDomain {
 	d := bridge.SourceDomain{
 		SourceChainId: new(big.Int).SetUint64(b.L1ChainID), SourceNetworkInstanceId: o.EthereumNetworkIdentity,
 		TargetChainId: new(big.Int).SetUint64(m.ChainID), TargetNetworkInstanceId: m.Instance,
-		OutboxInstanceId: b.L1OutboxInstance, MessageVersion: 1, CommitmentVersion: 1, Direction: direction,
+		OutboxInstanceId: b.L1OutboxInstanceID, BridgeVersion: b.L1BridgeVersion, Direction: direction,
 	}
 	if direction == bridge.MetisToEthereum {
 		d.SourceChainId, d.TargetChainId = d.TargetChainId, d.SourceChainId
 		d.SourceNetworkInstanceId, d.TargetNetworkInstanceId = d.TargetNetworkInstanceId, d.SourceNetworkInstanceId
-		d.OutboxInstanceId = b.L2OutboxInstance
+		d.OutboxInstanceId = b.L2OutboxInstanceID
+		d.BridgeVersion = b.L2BridgeVersion
 	}
 	return d
 }
 
 func (b GenericBridge) deployments(m Manifest, o origin) []deployment {
 	a := systemAddresses
-	route := bridgeSettlement{b.Settlement, m.Instance, b.SettlementInstance, b.SettlementProfile}
+	route := bridgeSettlement{b.Settlement, m.Instance, b.SettlementInstance}
 	cfg := struct {
 		MaxTargetGas, MaxDataBytes, Capacity, GenesisE uint64
 		FixedFee                                       *big.Int
@@ -132,20 +137,26 @@ func (b GenericBridge) deployments(m Manifest, o origin) []deployment {
 }
 
 func (b GenericBridge) validate() error {
-	if b.L1METISToken == (common.Address{}) || b.Owner == (common.Address{}) || b.FixedFeeWei == nil || b.FixedFeeWei.Sign() < 0 || b.FixedFeeWei.BitLen() > 256 || b.L1OutboxInstance == (common.Hash{}) || b.L2OutboxInstance == (common.Hash{}) {
+	if b.L1METISToken == (common.Address{}) || b.Owner == (common.Address{}) || b.FixedFeeWei == nil || b.FixedFeeWei.Sign() < 0 || b.FixedFeeWei.BitLen() > 256 || b.L1OutboxInstanceID == (common.Hash{}) || b.L2OutboxInstanceID == (common.Hash{}) {
 		return errors.New("invalid Generic bridge manifest")
+	}
+	if b.L1BridgeVersion != bridge.Version1 || b.L2BridgeVersion != bridge.Version1 {
+		return errors.New("unsupported bridge version")
 	}
 	if b.EpochCapacity == 0 || b.EpochCapacity > 1<<32 {
 		return errors.New("invalid bridge epoch capacity")
 	}
-	if b.HistoryProfile == (common.Hash{}) || b.HistoryInstance == (common.Hash{}) {
-		return errors.New("missing history registry identity")
+	if b.SettlementInstance == (common.Hash{}) {
+		return errors.New("invalid settlement instance")
 	}
-	for _, route := range []BridgeProxy{b.Settlement, b.Hub, b.Receiver, b.HistoryRegistry} {
-		for _, d := range []BridgeDeployment{route.Proxy, route.Implementation} {
-			if d.Account == (common.Address{}) || d.CodeHash == (common.Hash{}) {
-				return errors.New("missing historical bridge deployment")
-			}
+	// The development Genesis approves H1 at deployment. Runtime checkpoints
+	// use the version proven at checkpointVersions[id] on the approved proxy.
+	if b.HistoryVersion != checkpoint.HistoryV1 || b.HistoryInstance == (common.Hash{}) {
+		return errors.New("invalid history registry identity")
+	}
+	for _, d := range []BridgeDeployment{b.Settlement, b.Hub, b.Receiver, b.Escrow, b.HistoryRegistry} {
+		if d.Account == (common.Address{}) || d.CodeHash == (common.Hash{}) {
+			return errors.New("missing historical bridge deployment")
 		}
 	}
 	return nil

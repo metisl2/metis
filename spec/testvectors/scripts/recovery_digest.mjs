@@ -5,8 +5,10 @@ import { emit, keccak, readVector, uintLE } from "./reference.mjs";
 
 const base = readVector("recovery_notice.json").valid[0].fields;
 const sequences = readVector("signed_recovery_notice.json").valid;
-const idDomain = Buffer.from(Array.from({ length: 32 }, (_, i) => 0x80 + i));
-const signingDomain = Buffer.from(Array.from({ length: 32 }, (_, i) => 0xa0 + i));
+const idDomain = Buffer.alloc(32);
+idDomain.write("METIS_RECOVERY_NOTICE_ID");
+const signingDomain = Buffer.alloc(32);
+signingDomain.write("METIS_RECOVERY_NOTICE_SIGN");
 function vector(name, fields, signature) {
   const { root, ssz } = encodeNotice(fields);
   function digest(domain) {

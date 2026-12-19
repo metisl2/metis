@@ -24,7 +24,7 @@ func TestPrebuiltTilePrefixesAcrossCommits(t *testing.T) {
 		t.Fatal(err)
 	}
 	envelope := values[0].([]byte)
-	root := bridge.RootIdentity{SourceDomain: f.id, OutboxInstanceId: f.domain.OutboxInstanceId, CommitmentVersion: 1, EpochCapacity: 600}
+	root := bridge.RootIdentity{SourceDomain: f.id, OutboxInstanceId: f.domain.OutboxInstanceId, BridgeVersion: 1, EpochCapacity: 600}
 	epoch, err := imt.NewEpoch(root.EpochCapacity, common.Hash{})
 	if err != nil {
 		t.Fatal(err)

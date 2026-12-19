@@ -1,15 +1,13 @@
 //! Consensus encoding for the registered Metis execution configuration.
 
-use crate::{BlockID, BlockIDDomain, Hash, HeaderRoot, derive_block_id};
-use serde::Deserialize;
+use crate::{BlockID, Hash, HeaderRoot, ProtocolVersion, derive_block_id};
 use tree_hash::TreeHash;
 use tree_hash_derive::TreeHash;
 
-#[derive(TreeHash)]
+#[derive(TreeHash, ssz_derive::Encode, ssz_derive::Decode)]
 pub struct GenesisHeader {
-    pub instance: [u8; 32],
-    pub protocol_profile: [u8; 32],
-    pub execution_profile: [u8; 32],
+    pub network_instance_id: [u8; 32],
+    pub protocol_version: ProtocolVersion,
     pub h: u64,
     pub e: u64,
     pub chain_id: u64,
@@ -19,13 +17,12 @@ pub struct GenesisHeader {
 }
 
 impl GenesisHeader {
-    pub fn block_id(&self, domain: BlockIDDomain) -> BlockID {
-        derive_block_id(HeaderRoot(Hash(self.tree_hash_root().0)), domain)
+    pub fn block_id(&self) -> BlockID {
+        derive_block_id(HeaderRoot(Hash(self.tree_hash_root().0)))
     }
 }
 
-#[derive(Deserialize, TreeHash)]
-#[serde(from = "ExecutionSettings")]
+#[derive(Clone, TreeHash)]
 pub struct ExecutionConfig {
     terminal_total_difficulty: u64,
     fork_blocks: ForkBlocks,
@@ -33,77 +30,74 @@ pub struct ExecutionConfig {
     blob_schedule: BlobSchedule,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase", deny_unknown_fields)]
-struct ExecutionSettings {
-    genesis_fork: GenesisFork,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum GenesisFork {
-    Amsterdam,
-}
-
-impl From<ExecutionSettings> for ExecutionConfig {
-    fn from(settings: ExecutionSettings) -> Self {
+impl ExecutionConfig {
+    pub(crate) const fn amsterdam() -> Self {
+        let disabled = ForkActivation {
+            enabled: false,
+            activation: 0,
+        };
         let at_genesis = ForkActivation {
             enabled: true,
             activation: 0,
         };
-        match settings.genesis_fork {
-            GenesisFork::Amsterdam => Self {
-                terminal_total_difficulty: 0,
-                fork_blocks: ForkBlocks {
-                    homestead: at_genesis,
-                    eip150: at_genesis,
-                    eip155: at_genesis,
-                    eip158: at_genesis,
-                    byzantium: at_genesis,
-                    constantinople: at_genesis,
-                    petersburg: at_genesis,
-                    istanbul: at_genesis,
-                    muir_glacier: at_genesis,
-                    berlin: at_genesis,
-                    london: at_genesis,
-                    arrow_glacier: at_genesis,
-                    gray_glacier: at_genesis,
-                    ..Default::default()
+        Self {
+            terminal_total_difficulty: 0,
+            fork_blocks: ForkBlocks {
+                homestead: at_genesis,
+                eip150: at_genesis,
+                eip155: at_genesis,
+                eip158: at_genesis,
+                byzantium: at_genesis,
+                constantinople: at_genesis,
+                petersburg: at_genesis,
+                istanbul: at_genesis,
+                muir_glacier: at_genesis,
+                berlin: at_genesis,
+                london: at_genesis,
+                arrow_glacier: at_genesis,
+                gray_glacier: at_genesis,
+                dao: disabled,
+                merge_netsplit: disabled,
+            },
+            fork_times: ForkTimes {
+                shanghai: at_genesis,
+                cancun: at_genesis,
+                prague: at_genesis,
+                osaka: at_genesis,
+                amsterdam: at_genesis,
+                bpo1: disabled,
+                bpo2: disabled,
+                bpo3: disabled,
+                bpo4: disabled,
+                bpo5: disabled,
+                bogota: disabled,
+                ubt: disabled,
+            },
+            // Cancun is the required older geth entry. Amsterdam inherits
+            // Prague with the L2 BPO forks disabled.
+            blob_schedule: BlobSchedule {
+                cancun: BlobParameters {
+                    target: 3,
+                    max: 6,
+                    update_fraction: 3_338_477,
                 },
-                fork_times: ForkTimes {
-                    shanghai: at_genesis,
-                    cancun: at_genesis,
-                    prague: at_genesis,
-                    osaka: at_genesis,
-                    amsterdam: at_genesis,
-                    ..Default::default()
-                },
-                // Cancun is the required older geth entry. Amsterdam inherits
-                // Prague with the L2 BPO forks disabled.
-                blob_schedule: BlobSchedule {
-                    cancun: BlobParameters {
-                        target: 3,
-                        max: 6,
-                        update_fraction: 3_338_477,
-                    },
-                    prague: BlobParameters {
-                        target: 6,
-                        max: 9,
-                        update_fraction: 5_007_716,
-                    },
+                prague: BlobParameters {
+                    target: 6,
+                    max: 9,
+                    update_fraction: 5_007_716,
                 },
             },
         }
     }
 }
 
-#[derive(Clone, Copy, Default, TreeHash)]
+#[derive(Clone, Copy, TreeHash)]
 struct ForkActivation {
     enabled: bool,
     activation: u64,
 }
 
-#[derive(Default, TreeHash)]
+#[derive(Clone, TreeHash)]
 struct ForkBlocks {
     homestead: ForkActivation,
     dao: ForkActivation,
@@ -122,7 +116,7 @@ struct ForkBlocks {
     merge_netsplit: ForkActivation,
 }
 
-#[derive(Default, TreeHash)]
+#[derive(Clone, TreeHash)]
 struct ForkTimes {
     shanghai: ForkActivation,
     cancun: ForkActivation,
@@ -138,13 +132,13 @@ struct ForkTimes {
     ubt: ForkActivation,
 }
 
-#[derive(TreeHash)]
+#[derive(Clone, TreeHash)]
 struct BlobSchedule {
     cancun: BlobParameters,
     prague: BlobParameters,
 }
 
-#[derive(TreeHash)]
+#[derive(Clone, TreeHash)]
 struct BlobParameters {
     target: u64,
     max: u64,
@@ -172,8 +166,6 @@ mod tests {
 
     #[test]
     fn execution_configuration_commitment() {
-        let profile: Value =
-            serde_json::from_str(include_str!("../../../genesis/profile.json")).unwrap();
         let manifest: Value =
             serde_json::from_str(include_str!("../../../spec/genesis/manifest.json")).unwrap();
         let commitments: Value =
@@ -183,17 +175,14 @@ mod tests {
         ))
         .unwrap();
         let hash = |v: &Value| serde_json::from_value::<Hash256>(v.clone()).unwrap();
-        assert_eq!(
-            manifest["ExecutionProfileID"],
-            profile["ExecutionProfileID"]
-        );
-        let domain = BlockIDDomain(Hash(hash(&profile["BlockIDDomain"]).0));
+        assert_eq!(manifest["ProtocolVersion"], ProtocolVersion::V1.0);
+        let version: ProtocolVersion =
+            serde_json::from_value(manifest["ProtocolVersion"].clone()).unwrap();
         let compute = |config: &ExecutionConfig| {
             let root = config.tree_hash_root();
             let fields = [
                 hash(&manifest["Instance"]),
-                hash(&profile["ProtocolProfileID"]),
-                hash(&manifest["ExecutionProfileID"]),
+                version.0.tree_hash_root(),
                 Hash256::ZERO,
                 Hash256::ZERO,
                 manifest["ChainID"].as_u64().unwrap().tree_hash_root(),
@@ -203,13 +192,24 @@ mod tests {
             ];
             let bytes: Vec<_> = fields.iter().flat_map(|v| v.0).collect();
             let header = tree_hash::merkle_root(&bytes, fields.len());
+            let genesis = GenesisHeader {
+                network_instance_id: fields[0].0,
+                protocol_version: version,
+                h: 0,
+                e: 0,
+                chain_id: manifest["ChainID"].as_u64().unwrap(),
+                consensus_state_root: fields[5].0,
+                execution_block_hash: fields[6].0,
+                execution_config_root: root.0,
+            };
+            assert_eq!(ssz::Encode::as_ssz_bytes(&genesis).len(), 156);
+            assert_eq!(genesis.tree_hash_root(), header);
             (
                 root,
-                Hash256::from(derive_block_id(HeaderRoot(Hash(header.0)), domain).0.0),
+                Hash256::from(derive_block_id(HeaderRoot(Hash(header.0))).0.0),
             )
         };
-        let mut config: ExecutionConfig =
-            serde_json::from_value(profile["ExecutionConfig"].clone()).unwrap();
+        let mut config = version.rules().unwrap().execution_config.clone();
         let (root, block) = compute(&config);
         assert_eq!(root, hash(&vector["ExecutionConfigRoot"]));
         assert_eq!(block, hash(&vector["GenesisBlockID"]));

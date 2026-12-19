@@ -45,7 +45,7 @@ func BenchmarkReplayDictionary(b *testing.B) {
 				if err != nil {
 					b.Fatal(err)
 				}
-				added, _, err := keys.additions(r, &replay)
+				added, _, err := keys.additions(r, &replay, v1Schedule.Rules(1).Enrollment)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -72,7 +72,7 @@ func BenchmarkReplayDictionary(b *testing.B) {
 				b.Fatal(err)
 			}
 			for b.Loop() {
-				records, got, err := decodeProvenReplay(framed)
+				records, got, err := decodeProvenReplay(framed, v1Schedule)
 				if err != nil || len(got) != 14 || len(records) != len(hist.Steps) {
 					b.Fatal("decoded wrong corpus", err)
 				}

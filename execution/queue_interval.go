@@ -27,7 +27,8 @@ type QueueCall struct {
 }
 
 type QueueInterval struct {
-	Profile, PreRoot, PostRoot                 common.Hash
+	ProtocolVersion                            protocol.ProtocolVersion
+	PreRoot, PostRoot                          common.Hash
 	ChainID, Number, Slot, Timestamp, GasLimit uint64
 	BaseFee                                    *hexutil.Big
 	Coinbase                                   common.Address
@@ -39,7 +40,7 @@ type QueueInterval struct {
 // QueueTransition starts the witness after user transactions and withdrawals.
 // The dequeue post-root precedes rewards. Each resolve post-root precedes
 // the corresponding native debit and any direct refund.
-func QueueTransition(ctx context.Context, chain core.ChainContext, db *state.StateDB, parent, header *types.Header, frozen NormalContext, profile common.Hash, txs types.Transactions) (*QueueInterval, error) {
+func QueueTransition(ctx context.Context, chain core.ChainContext, db *state.StateDB, parent, header *types.Header, frozen NormalContext, txs types.Transactions) (*QueueInterval, error) {
 	if frozen.AfterTransactions != nil {
 		return nil, errors.New("queue replay requires a finalized bid")
 	}
@@ -63,7 +64,7 @@ func QueueTransition(ctx context.Context, chain core.ChainContext, db *state.Sta
 	system := vm.NewEVM(block, fresh, chain.Config(), vm.Config{})
 	defer system.Release()
 	c.State = fresh
-	out := &QueueInterval{Profile: profile, PreRoot: root, ChainID: chain.Config().ChainID.Uint64(), Number: header.Number.Uint64(), Slot: *header.SlotNumber, Timestamp: header.Time, GasLimit: header.GasLimit, BaseFee: (*hexutil.Big)(header.BaseFee), Coinbase: header.Coinbase}
+	out := &QueueInterval{ProtocolVersion: frozen.Schedule.VersionAt(header.Time), PreRoot: root, ChainID: chain.Config().ChainID.Uint64(), Number: header.Number.Uint64(), Slot: *header.SlotNumber, Timestamp: header.Time, GasLimit: header.GasLimit, BaseFee: (*hexutil.Big)(header.BaseFee), Coinbase: header.Coinbase}
 	capture := func(evm *vm.EVM, addr common.Address, input []byte, post uint32) ([]byte, vm.GasBudget, error) {
 		pre, err := prefixStateRoot(fresh, evm.GetRules(), false)
 		if err != nil {

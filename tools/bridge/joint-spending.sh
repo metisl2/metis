@@ -3,6 +3,9 @@
 # public Metis pool receives the live signed delivery on the same deployment.
 set -euo pipefail
 work=$1
+# The Hub upgrade and preceding Settlement and Registry upgrades are now
+# finalized and included in the applied L1 origin.
+METIS_PROXY_UPGRADE_DIR="$PWD/$work" go test -count=1 -v -run '^TestProxyUpgradeHistory$' ./internal/l1sync | tee "$work/proxy-upgrade-history.log"
 run=$(mktemp -d "$work/joint.XXXXXX")
 source tools/da/archive-fixture.sh "$work"
 bin="$work/metis-da"

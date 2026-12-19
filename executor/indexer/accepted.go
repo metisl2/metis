@@ -40,21 +40,24 @@ func (s Snapshot) MatchFinalized(a checkpoint.VerifiedAccepted) error {
 // Their SSZ commitments authenticate intermediate heads the primary does not yet know.
 func acceptedHeaders(ctx context.Context, archive *gethrpc.Client, image *genesis.Image, base protocol.Head, target checkpoint.VerifiedAccepted) ([]protocol.Head, error) {
 	var reverse []protocol.Head
-	blockDomain := protocol.BlockIDDomain(image.ConsensusProfile().BlockDomain)
 	id := target.BlockID
+	instance := image.NetworkInstanceID()
 	for n := target.H; n > base.H; n-- {
 		var hdr *protocol.ResultHeader
 		if err := archive.CallContext(ctx, &hdr, "metis_getOutboxHistoryHeader", hexutil.Uint64(n)); err != nil {
 			return nil, err
 		}
-		if hdr == nil || hdr.Height != n {
+		if hdr == nil || hdr.Height != n || hdr.NetworkInstanceID != instance || hdr.Time < hdr.ExecutionTime {
 			return nil, errors.New("incomplete Accepted consensus ancestry")
+		}
+		if _, err := image.Schedule.RequireVersion(hdr.ExecutionTime); err != nil {
+			return nil, err
 		}
 		r, err := protocol.HashTreeRoot(hdr)
 		if err != nil {
 			return nil, err
 		}
-		if common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(r), blockDomain)) != id {
+		if common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(r))) != id {
 			return nil, errors.New("wrong header in Accepted consensus ancestry")
 		}
 		h := protocol.Head{H: n, BlockID: id, ConsensusRoot: hdr.ConsensusRoot, ExecutionHash: hdr.ExecutionHash}
@@ -111,7 +114,7 @@ func (x *Index) SyncAccepted(ctx context.Context, image *genesis.Image, archive 
 }
 
 func (x *Index) applyAcceptedRange(ctx context.Context, image *genesis.Image, archive *gethrpc.Client, p position, heads []protocol.Head, target checkpoint.VerifiedAccepted) (Snapshot, error) {
-	profile := metisProfile(image)
+	source := metisSource(image)
 	for i, h := range slices.Backward(heads) {
 		b, err := readOutboxBlock(ctx, archive, hexutil.Uint64(h.H))
 		if err != nil {
@@ -130,7 +133,7 @@ func (x *Index) applyAcceptedRange(ctx context.Context, image *genesis.Image, ar
 		if observed != h {
 			return p.Snapshot, errors.New("archive block differs from authenticated ancestry")
 		}
-		if err = x.apply(p, b, profile, expected); err != nil {
+		if err = x.apply(p, b, source, expected); err != nil {
 			return p.Snapshot, err
 		}
 		p, err = x.cursor()

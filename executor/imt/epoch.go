@@ -24,7 +24,7 @@ type Epoch struct {
 	nodes           [Depth / TileHeight][]common.Hash
 }
 
-// NewEpoch takes the immutable capacity and empty leaf of the commitment profile.
+// NewEpoch takes the immutable capacity and empty leaf of the bridge instance.
 func NewEpoch(capacity uint64, empty common.Hash) (*Epoch, error) {
 	if capacity == 0 || capacity > 1<<Depth {
 		return nil, errors.New("invalid epoch capacity")
@@ -72,7 +72,7 @@ func (e *Epoch) Root() common.Hash {
 	return e.frontier.root(e.count, &e.empty)
 }
 
-// Root returns the profile's padded root from a durable frontier.
+// Root returns the padded root from a durable frontier.
 func (f *Frontier) Root(count uint64, emptyLeaf common.Hash) common.Hash {
 	var empty [Depth + 1]common.Hash
 	empty[0] = emptyLeaf

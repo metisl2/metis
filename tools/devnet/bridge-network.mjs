@@ -49,7 +49,9 @@ const route = load("route.json"),
   genesis = load("source/commitments.json");
 const sequencers = ["sequencer-a", "sequencer-b"];
 const roles = ["validator", ...sequencers];
-const system = JSON.parse(readFileSync("genesis/profile.json")).SystemAddresses;
+const { SystemAddresses: system, ProtocolVersion } = JSON.parse(
+  readFileSync("spec/protocol/v1.json"),
+);
 const endpoint = (name) => "http://127.0.0.1:" + load(name + "/network.json").RPC.HTTPPort;
 const appliedOrigin = (role) =>
   createPublicClient({ transport: http(endpoint(role), { retryCount: 0 }) }).request({
@@ -220,6 +222,11 @@ if (action === "init") {
     method: "metis_estimateTransactionFees",
     params: [worker, tx],
   });
+  assert.equal(
+    BigInt(estimate.protocolVersion),
+    BigInt(ProtocolVersion),
+    "estimate outside approved protocol version",
+  );
   const config = "worker.json";
   const initialize = !existsSync(path(config));
   const first = !initialize
@@ -243,15 +250,14 @@ if (action === "init") {
       TargetChainId: m.ChainID,
       SourceNetworkInstanceId: route.genesisHash,
       TargetNetworkInstanceId: m.Instance,
-      OutboxInstanceId: m.GenericBridge.L1OutboxInstance,
-      MessageVersion: 1,
-      CommitmentVersion: 1,
+      OutboxInstanceId: m.GenericBridge.L1OutboxInstanceID,
+      BridgeVersion: m.GenericBridge.L1BridgeVersion,
       Direction: 0,
     },
     Dispatcher: system.L2BridgeDispatcher,
     DispatcherCodeHash: keccak256(await l2.getCode({ address: system.L2BridgeDispatcher })),
     FeeLedger: system.L2FeeLedger,
-    ProtocolProfile: estimate.protocolProfileId,
+    ProtocolVersion,
     KeystoreFile: path(keyFile),
     PasswordFile: path("operator.password"),
     MinBalanceWei: 0,
@@ -346,7 +352,7 @@ if (action === "init") {
     const tree = bridgeTreeID({
       sourceDomain: instance.domain,
       outboxInstanceId: instance.id,
-      commitmentVersion: 1,
+      bridgeVersion: instance.bridgeVersion,
       epochCapacity: capacity,
     });
     const origin = load("stores.json")[0];

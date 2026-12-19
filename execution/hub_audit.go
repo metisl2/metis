@@ -23,13 +23,12 @@ type InstalledRequest struct {
 }
 
 // OpenRequestQueue authenticates the Hub and Escrow before interpreting their storage.
-func OpenRequestQueue(db *state.StateDB, frozen NormalContext, height, consumed uint64) (uint64, error) {
-	hubErr := frozen.verifyHub(db)
-	escrowHash := db.GetCodeHash(frozen.Escrow)
+func OpenRequestQueue(db *state.StateDB, frozen NormalContext, height, executionTime, consumed uint64) (uint64, error) {
+	runtimeErr := frozen.verifyRequestContracts(db, executionTime)
 	if err := db.Error(); err != nil {
 		return 0, err
 	}
-	if hubErr != nil || escrowHash != frozen.EscrowCodeHash {
+	if runtimeErr != nil {
 		return 0, &MissingHistory{Kind: "Hub or Escrow layout", Unit: "H", Height: height}
 	}
 	exported, allocated, err := ReadHubCursors(db, frozen.Hub)
@@ -50,7 +49,7 @@ func ReadInstalledRequest(db *state.StateDB, frozen NormalContext, s *native.Bid
 	}
 	var result InstalledRequest
 	if sequence > s.ConsumedSequence {
-		r, err := ReadQueuedRequest(db, frozen.Hub, sequence)
+		r, err := ReadQueuedRequest(db, frozen.Hub, sequence, frozen.Schedule)
 		if err != nil {
 			return nil, err
 		}
@@ -153,8 +152,8 @@ func (item InstalledRequest) matchesFee(fee KeyRevealFeeRecord) bool {
 
 // AuditHub checks the complete installed snapshot. Normal execution only opens
 // the affected queue entries and identities.
-func AuditHub(db *state.StateDB, frozen NormalContext, s *native.BidState, height uint64) error {
-	allocated, err := OpenRequestQueue(db, frozen, height, s.ConsumedSequence)
+func AuditHub(db *state.StateDB, frozen NormalContext, s *native.BidState, height, executionTime uint64) error {
+	allocated, err := OpenRequestQueue(db, frozen, height, executionTime, s.ConsumedSequence)
 	if err != nil {
 		return err
 	}

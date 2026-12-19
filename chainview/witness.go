@@ -67,6 +67,5 @@ func (n *View) TransactionPrefixWitness(ctx context.Context, h *types.Header, co
 	if err != nil {
 		return nil, err
 	}
-	_, profile := n.image.ProfilesAt(*h.SlotNumber)
-	return execution.TransactionPrefix(ctx, chain, db, parent, h, frozen, profile, txs[:count], receipts[:count])
+	return execution.TransactionPrefix(ctx, chain, db, parent, h, frozen, txs[:count], receipts[:count])
 }

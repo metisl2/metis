@@ -21,7 +21,8 @@ func TestKeyRevealCommitment(t *testing.T) {
 	}
 	var signatures struct {
 		ProofOfPossession struct {
-			Profile, Digest  common.Hash
+			ProtocolVersion  ProtocolVersion
+			Digest           common.Hash
 			Algorithm        uint16
 			PublicKey, Proof hexutil.Bytes
 		}
@@ -94,9 +95,9 @@ func TestKeyRevealCommitment(t *testing.T) {
 	if _, err := KeyRevealPoPCommitment(make([]byte, MaxKeyProofBytes+1)); !errors.Is(err, ErrKeyRevealUnavailable) {
 		t.Fatalf("oversized PoP: %v", err)
 	}
-	policy := SignaturePolicyFor(proof.Profile)
-	if _, err := SignaturePolicyFor(common.Hash{}).VerifyKeyRevealWitness(network, reveal, SignDigest(proof.Digest), &sidecar); !errors.Is(err, ErrUnknownSignatureProfile) {
-		t.Fatalf("unknown source profile: %v", err)
+	policy := SignaturePolicyFor(proof.ProtocolVersion)
+	if _, err := SignaturePolicyFor(0).VerifyKeyRevealWitness(network, reveal, SignDigest(proof.Digest), &sidecar); !errors.Is(err, ErrUnknownProtocolVersion) {
+		t.Fatalf("unknown protocol version: %v", err)
 	}
 	disabled := reveal
 	disabled.Algorithm++
@@ -150,7 +151,8 @@ func BenchmarkReplayAuthentication(b *testing.B) {
 	var vector struct {
 		KeyRecord         struct{ Network common.Hash }
 		ProofOfPossession struct {
-			Profile, Digest  common.Hash
+			ProtocolVersion  ProtocolVersion
+			Digest           common.Hash
 			Algorithm        uint16
 			PublicKey, Proof hexutil.Bytes
 		}
@@ -163,7 +165,7 @@ func BenchmarkReplayAuthentication(b *testing.B) {
 		b.Fatal(err)
 	}
 	v := vector.ProofOfPossession
-	policy := SignaturePolicyFor(v.Profile)
+	policy := SignaturePolicyFor(v.ProtocolVersion)
 	key := SigningKey{Algorithm: v.Algorithm, PublicKey: v.PublicKey}
 	digest := SignDigest(v.Digest)
 	for _, size := range []int{1, 16} {

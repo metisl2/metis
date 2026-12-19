@@ -8,13 +8,16 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/state"
 	"github.com/metisl2/metis/storage"
 )
 
@@ -29,6 +32,93 @@ func (v testRangeVerifier) Verify(_ context.Context, j protocol.SignaturePublicV
 	return nil
 }
 
+func TestScheduledRevealRecovery(t *testing.T) {
+	t.Parallel()
+	img := testgenesis.Approved(t)
+	start := img.Execution.Timestamp
+	activation := start + 100
+	schedule := func(enrollment protocol.SignaturePolicy) protocol.Schedule {
+		t.Helper()
+		rules := protocol.V1Rules()
+		rules.Enrollment = enrollment
+		plan, err := protocol.NewSchedule(1, start, []protocol.ProtocolUpgrade{{Timestamp: activation, Version: 2}},
+			protocol.RuleTransition{From: 1, To: 2, Rules: rules})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return plan
+	}
+	img.Schedule = schedule(protocol.V1Rules().Enrollment)
+	f := newRequestNodes(t, img)
+	// Both requests enter under V1. Their V2 PoPs open the same public key.
+	// The duplicate loses at business settlement, after enrollment validation.
+	f.normal(append(f.creationTransactions(1, 1000), f.createSequencer(41, 10, 1000)...)...)
+	parent := f.n.Head()
+	key, err := crypto.ToECDSA(common.Hash{31: 10}.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.clock = testClock(activation)
+	f.withReveals([]revealFixture{f.reveal(1, key), f.reveal(2, key)})
+	if requestAt(t, f.n.native, 1).Status != state.Accepted || requestAt(t, f.n.native, 2).Status != state.Rejected {
+		t.Fatal("expected one accepted and one rejected creation")
+	}
+	raw := f.steps[1].Record
+	m, blobs, err := da.BuildBatch([][]byte{raw}, img.Schedule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := da.OpenArchive(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+	prepared, err := a.Collect(t.Context(), parent, da.SettlementTarget{}, img.Schedule,
+		da.CollectionPolicy{Through: parent.H + 1, MaxWait: time.Minute},
+		func(_ context.Context, h uint64) ([]byte, error) { return f.n.Records().InstalledRecord(h) })
+	if err != nil || prepared.Manifest != m {
+		t.Fatal("collector and batch builder disagree", err)
+	}
+	records, keys, err := da.RecoverBatchWithKeys(m, blobs, nil, img.Schedule)
+	if err != nil || len(records) != 1 || records[0].Open.ProtocolVersion != 2 || len(keys) != 1 {
+		t.Fatal("wrong V2 dictionary", err)
+	}
+	input := EvidenceHeight{Record: records[0], Keys: keys}
+	if err := f.replica.checkRangeKeys(&EvidenceHeight{Record: records[0]}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Keep the same signing rules, activation and version, but retire new bindings.
+	retired := *img
+	retired.Schedule = schedule(protocol.NoNewBindings())
+	if _, _, err := da.BuildBatch([][]byte{raw}, retired.Schedule); err == nil {
+		t.Fatal("built a batch with a retired enrollment algorithm")
+	}
+	if _, _, err := da.RecoverBatchWithKeys(m, blobs, nil, retired.Schedule); err == nil {
+		t.Fatal("recovered a batch with a retired enrollment algorithm")
+	}
+	dst := installed(t, t.TempDir(), &retired)
+	defer func() { _ = dst.Close() }()
+	for _, source := range []string{"peer", "range", "store"} {
+		t.Run(source, func(t *testing.T) {
+			staged := make(map[protocol.Hash]protocol.SigningKey)
+			if source == "range" {
+				staged = keys
+			}
+			if source == "store" {
+				for id, k := range keys {
+					if err := dst.RetainPublicKey(protocol.KeyRecord{KeyID: id, Algorithm: k.Algorithm}, k.PublicKey); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if err := dst.checkRangeKeys(&input, staged); !errors.Is(err, protocol.ErrUnsupportedSignatureAlgorithm) {
+				t.Fatal("accepted retired reveal or misclassified it as missing", err)
+			}
+		})
+	}
+}
+
 func TestSignatureRangeAtomicRecovery(t *testing.T) {
 	src := archivedSourceDirectory(t)
 	img := testgenesis.ApprovedFrom(t, src)
@@ -37,12 +127,12 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 	if err := native.ReplayDirectory(t.Context(), src, 3, nil); err != nil {
 		t.Fatal(err)
 	}
-	profile := common.HexToHash("0x55")
-	j, err := da.InstalledSignatureJournal(t.Context(), 1, 3, profile, protocol.BlockIDDomain(img.ConsensusProfile().BlockDomain), img.ProfilesAt, native.Records())
+	routeID := common.HexToHash("0x55")
+	j, err := da.InstalledSignatureJournal(t.Context(), 1, 3, 1, img.Schedule, native.Records())
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: profile, VerifyingKeyID: profile, FormatID: profile, PublicValues: j.Bytes(), Proof: []byte{1}}
+	a := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: routeID, VerifyingKeyID: routeID, FormatID: routeID, PublicValues: j.Bytes(), Proof: []byte{1}}
 	load := func(h uint64) (EvidenceHeight, error) {
 		r, err := native.Records().InstalledReplay(h)
 		if err != nil {
@@ -72,12 +162,12 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 			return input, err
 		}
 		withhold = true
-		if err := n.InstallSignatureRange(t.Context(), profile, testRangeVerifier{j}, &a, read); err == nil || n.Head() != parent {
+		if err := n.InstallSignatureRange(t.Context(), testRangeVerifier{j}, &a, read); err == nil || n.Head() != parent {
 			t.Fatal("installed truncated prefix across checkpoint", err)
 		}
 		withhold = false
 		heights = nil
-		if err := n.InstallSignatureRange(t.Context(), profile, testRangeVerifier{j}, &a, read); err != nil || n.Head() != native.Head() || !slices.Equal(heights, []uint64{1, 2, 3}) {
+		if err := n.InstallSignatureRange(t.Context(), testRangeVerifier{j}, &a, read); err != nil || n.Head() != native.Head() || !slices.Equal(heights, []uint64{1, 2, 3}) {
 			t.Fatal("failed to reconstruct complete checkpoint prefix", heights, err)
 		}
 	})
@@ -89,20 +179,20 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 				_ = n.Close()
 			}
 		}()
-		if err := n.InstallSignatureRange(t.Context(), profile, testRangeVerifier{j}, &a, load); err != nil {
+		if err := n.InstallSignatureRange(t.Context(), testRangeVerifier{j}, &a, load); err != nil {
 			t.Fatal(err)
 		}
 		oldID, err := a.ID()
 		if err != nil {
 			t.Fatal(err)
 		}
-		subJournal, err := da.InstalledSignatureJournal(t.Context(), 2, 3, profile, protocol.BlockIDDomain(img.ConsensusProfile().BlockDomain), img.ProfilesAt, native.Records())
+		subJournal, err := da.InstalledSignatureJournal(t.Context(), 2, 3, 1, img.Schedule, native.Records())
 		if err != nil {
 			t.Fatal(err)
 		}
 		subProof := a
 		subProof.PublicValues = subJournal.Bytes()
-		if err := n.InstallSignatureRange(t.Context(), profile, testRangeVerifier{subJournal}, &subProof, nil); err != nil {
+		if err := n.InstallSignatureRange(t.Context(), testRangeVerifier{subJournal}, &subProof, nil); err != nil {
 			t.Fatal(err)
 		}
 		subID, err := subProof.ID()
@@ -117,7 +207,7 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 		}
 		replacement := a
 		replacement.Proof = []byte{1, 1}
-		if err := n.InstallSignatureRange(t.Context(), profile, testRangeVerifier{j}, &replacement, nil); err != nil {
+		if err := n.InstallSignatureRange(t.Context(), testRangeVerifier{j}, &replacement, nil); err != nil {
 			t.Fatal(err)
 		}
 		for _, old := range []common.Hash{oldID, subID} {
@@ -149,11 +239,12 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 			}
 			signed = append(signed, raw)
 		}
-		m, _, err := da.BuildBatch(signed, protocol.BlockIDDomain(img.ConsensusProfile().BlockDomain))
+		m, _, err := da.BuildBatch(signed, img.Schedule)
 		if err != nil {
 			t.Fatal(err)
 		}
-		batch, err := m.ID()
+		// The Accepted record carries the commitment to the settled Batches, not a Batch's ID.
+		batch, err := da.SettledManifests{m}.ID()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -162,11 +253,11 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		final := protocol.FinalizedRange{ID: common.Hash{7}, RegisteredID: common.Hash{8}, BatchID: batch, Head: head, Outbox: &box}
+		final := protocol.FinalizedRange{ID: common.Hash{7}, RegisteredID: common.Hash{8}, BatchCommitment: batch, Head: head, Outbox: &box}
 		if err := n.PublishSettlement(protocol.SettlementView{Network: j.NetworkInstanceID, Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{9}, Finalized: &head, FinalizedID: final.ID, FinalizedRecords: []protocol.FinalizedRange{final}}); err != nil {
 			t.Fatal(err)
 		}
-		if err := n.InstallFinalizedRange(t.Context(), m, nil); err != nil {
+		if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil); err != nil {
 			t.Fatal(err)
 		}
 		replaced, err := replacement.ID()
@@ -207,7 +298,7 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				if err := n.InstallSignatureRange(t.Context(), profile, testRangeVerifier{j}, &a, load); err != nil {
+				if err := n.InstallSignatureRange(t.Context(), testRangeVerifier{j}, &a, load); err != nil {
 					t.Fatal(err)
 				}
 				if err := n.Close(); err != nil {
@@ -267,7 +358,7 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 			parent := n.Head()
 			bad := a
 			bad.Proof = []byte{2}
-			if err := n.InstallSignatureRange(t.Context(), profile, testRangeVerifier{j}, &bad, load); err == nil || n.Head() != parent {
+			if err := n.InstallSignatureRange(t.Context(), testRangeVerifier{j}, &bad, load); err == nil || n.Head() != parent {
 				t.Fatal("invalid proof advanced history")
 			}
 			corrupt := func(h uint64) (EvidenceHeight, error) {
@@ -277,7 +368,7 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 				}
 				return v, err
 			}
-			if err := n.InstallSignatureRange(t.Context(), profile, testRangeVerifier{j}, &a, corrupt); err == nil || n.Head() != parent {
+			if err := n.InstallSignatureRange(t.Context(), testRangeVerifier{j}, &a, corrupt); err == nil || n.Head() != parent {
 				t.Fatal("incomplete suffix advanced history")
 			}
 			stopped := false
@@ -298,7 +389,7 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 						stopped = true
 					}
 				}()
-				if err := n.InstallSignatureRange(t.Context(), profile, testRangeVerifier{j}, &a, load); err != nil {
+				if err := n.InstallSignatureRange(t.Context(), testRangeVerifier{j}, &a, load); err != nil {
 					t.Fatal(err)
 				}
 			}()

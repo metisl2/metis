@@ -15,6 +15,7 @@ import (
 	"github.com/metisl2/metis/internal/noderun"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	metisnode "github.com/metisl2/metis/node"
+	"github.com/metisl2/metis/protocol"
 	chainsnapshot "github.com/metisl2/metis/snapshot"
 )
 
@@ -26,10 +27,12 @@ func snapshotCommand() *cobra.Command {
 	dir := nodeDirFlag(cmd.PersistentFlags())
 	var route, registration, evidence string
 	var accepted, registered common.Hash
+	var version uint32
 	cmd.PersistentFlags().StringVar(&route, "route", "", "locally approved settlement route JSON")
 	cmd.PersistentFlags().TextVar(&accepted, "accepted-id", common.Hash{}, "selected finalized AcceptedID")
 	cmd.PersistentFlags().TextVar(&registered, "checkpoint-id", common.Hash{}, "independently authenticated registry checkpoint ID")
-	for _, name := range []string{"route", "accepted-id", "checkpoint-id"} {
+	cmd.PersistentFlags().Uint32Var(&version, "history-version", 0, "authenticated HistoryRegistry.checkpointVersions[id]")
+	for _, name := range []string{"route", "accepted-id", "checkpoint-id", "history-version"} {
 		_ = cmd.MarkPersistentFlagRequired(name)
 	}
 	export := &cobra.Command{Use: "export SNAPSHOT.json", Args: cobra.ExactArgs(1), Short: "Export finalized state from an offline node with the required history"}
@@ -40,7 +43,7 @@ func snapshotCommand() *cobra.Command {
 	imp := &cobra.Command{Use: "import SNAPSHOT.json", Args: cobra.ExactArgs(1), Short: "Install a finalized snapshot into a fresh node"}
 	readTrust := func() (chainsnapshot.Trust, error) {
 		r, err := jsonfile.Read[checkpoint.AcceptedRoute](route)
-		return chainsnapshot.Trust{Route: r, RegisteredID: registered, AcceptedID: accepted}, err
+		return chainsnapshot.Trust{Route: r, RegisteredID: registered, HistoryVersion: protocol.HistoryVersion(version), AcceptedID: accepted}, err
 	}
 	export.PreRunE = requireNodeDir(dir)
 	export.RunE = cli.WithSignals(func(c *cobra.Command, args []string) error {

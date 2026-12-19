@@ -2236,8 +2236,6 @@ dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
  "anyhow",
- "ark-bls12-381",
- "ark-ff 0.6.0",
  "ethereum_ssz",
  "metis-protocol",
  "ruzstd",

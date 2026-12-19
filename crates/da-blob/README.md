@@ -1,9 +1,20 @@
 # `metis-da-blob`
 
-Processes Ethereum Blobs carrying Canonical Replay Records under the development Profile. Given a frozen Batch Manifest and Blobs in position order, this crate recovers the Record byte stream, verifies the order within the batch and the Replay Commitment, and computes the `(z, y)` values for Ethereum KZG Opening verification for each Blob.
+This crate authenticates complete Ethereum Blobs, recovers DA codec V1 Canonical Replay Records and verifies ordered range commitments for one to 64 Batches.
 
-- `Position::bind` computes the Opening evaluation point and value from the Blob bytes and checks the field element layout and padding. `decode_segment` decodes NONE or Zstd Segments within resource limits. [Blob Binding and Segment Decoding](src/lib.rs)
-- `BatchManifest::bind_replay` checks the BatchID, ordered versioned-hash index against the Manifest’s Blob Merkle root, carrier length, record continuity, ReplayCommitment and AuthListCommitment. Callers verify each returned KZG evaluation claim against the versioned hash at the corresponding position. [Manifest and ReplayAccumulator](src/manifest.rs)
-- `settlement` defines the development settlement `StateAnchor`, `SettlementPublicValues`, `AcceptedID`, and Opening digest for range settlement and independent Accepted record verification. [Settlement ABI](src/settlement.rs)
+- [Blob authentication](src/lib.rs) recomputes the Ethereum KZG commitment to all 4,096 field elements with the standard trusted setup. It checks the resulting versioned hash at the assigned position, the reserved high byte of each element and all unused bytes. `decode_segment` decodes NONE or Zstd Segments within resource limits.
+- [Batch replay](src/manifest.rs) checks BatchID, the ordered versioned hashes against the Manifest’s Merkle root, the exact byte extent, record continuity, execution times and versions, ReplayCommitment and AuthListCommitment. The native `BatchManifest::bind_replay` uses the client schedule. A Guest passes the prefix verified by `SettlementPublicValues::witness_schedule` to `bind_replay_with`, `segment_public_values` or `pair::public_values`.
+- [Settlement encoding](src/settlement.rs) binds the selected ProofConfigHash, schedule prefix, BatchCommitment, ordered replay fold and range publication commitment in words three through seven of the 896-byte journal. The 384-byte AcceptedRecord retains BatchCommitment, the actual ProofConfigHash and the post anchor for historical AcceptedID verification.
+- [Aggregation](src/settlement/aggregation.rs) checks one ordered State, DA and Signature triple per Batch followed by one shared History proof over the union of the State facts. Authenticate each child proof and its program route before relying on its public fields. The caller supplies the trusted deployment, approved program table, protocol schedule and registered checkpoint version.
 
-Run `cargo test --locked -p metis-da-blob` from the repository root to check Segment public values, batch recovery, and settlement encoding against shared vectors. [DA / ZK Specification](../../docs/design/da-settlement/README.md) / [Shared DA Vectors](../../spec/testvectors/da)
+`BatchManifest` keeps the codec, stream length, heights and execution times separate. In its 256-byte ABI, bytes `[32,52)` are zero, `[52,56)` hold the big-endian uint32 codec and `[56,64)` hold the big-endian uint64 length. Bytes `[96,128)` contain four big-endian uint64 values in order, first height, last height, first Open execution time and last Open execution time. BatchID hashes the exact ABI bytes under `METIS_BATCH_V1`. The [boundary vectors](../../spec/testvectors/da/manifest-abi.json) cover integer widths, padding and field order.
+
+## Reproduction
+
+Run `cargo test --locked -p metis-da-blob` from the repository root to check the [shared DA vectors](../../spec/testvectors/da). For a development settlement export, run the following command with its JSON inputs and the concatenated full Blobs in Batch and position order.
+
+```sh
+cargo run --locked -p metis-da-blob --bin verify-da -- name.inputs.json name.blobs
+```
+
+Compare the emitted JSON with the approved network, ordered publication bitmaps and settlement journal. Missing or extra bytes, inconsistent endpoints, incorrect KZG commitments and mismatched folds fail the command. This native check covers DA inputs. The [proof specification](../../docs/design/da-settlement/proof.md) describes the additional State, Signature, History and production proof requirements.

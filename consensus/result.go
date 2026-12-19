@@ -12,13 +12,13 @@ import (
 	"github.com/metisl2/metis/state"
 )
 
-func (round Round) Verify(ctx context.Context, r *protocol.Record, domain protocol.BlockIDDomain) (VerifiedResult, error) {
+func (round Round) Verify(ctx context.Context, r *protocol.Record) (VerifiedResult, error) {
 	if r.Header.Kind == 0 {
 		return VerifiedResult{}, errors.New("unsigned draft result kind")
 	}
 	parentKey := round.Native.ValidatorKey
 	bidderKey := round.Native.Members[r.Winner.Bid.SequencerIndex].Key
-	if err := r.ValidateSignerKeys(protocol.NetworkInstanceID(round.Image.ConsensusProfile().Instance), bidderKey, parentKey); err != nil {
+	if err := r.ValidateSignerKeys(protocol.NetworkInstanceID(round.Image.NetworkInstanceID()), bidderKey, parentKey); err != nil {
 		return VerifiedResult{}, err
 	}
 	// A complete signed carrier supplies its own role openings. Live auction
@@ -33,7 +33,7 @@ func (round Round) Verify(ctx context.Context, r *protocol.Record, domain protoc
 			return nil, protocol.ErrPublicKeyUnavailable
 		}
 	}
-	if err := verifyRoundSignature(round, protocol.ResultSigning, &r.Header, r.Signature, round.Native.ValidatorKey); err != nil {
+	if err := verifyRoundSignature(round, r.Open.ExecutionTime, protocol.ResultSigning, &r.Header, r.Signature, round.Native.ValidatorKey); err != nil {
 		return VerifiedResult{}, err
 	}
 	native, c, body, err := round.Evaluate(ctx, r)
@@ -58,12 +58,12 @@ func (round Round) Verify(ctx context.Context, r *protocol.Record, domain protoc
 		return VerifiedResult{}, errors.New("result header differs from replay")
 	}
 
-	return round.replayResult(h, native, c, domain)
+	return round.replayResult(h, native, c)
 }
 
 // ReplayAccepted applies the deterministic relation. The caller must obtain
 // signature authentication from the specific verified Accepted publication.
-func (round Round) ReplayAccepted(ctx context.Context, r *protocol.ReplayRecord, domain protocol.BlockIDDomain) (VerifiedResult, error) {
+func (round Round) ReplayAccepted(ctx context.Context, r *protocol.ReplayRecord) (VerifiedResult, error) {
 	if r.Header.Kind == 0 {
 		return VerifiedResult{}, errors.New("unsigned draft result kind")
 	}
@@ -123,15 +123,15 @@ func (round Round) ReplayAccepted(ctx context.Context, r *protocol.ReplayRecord,
 	if err != nil || header != r.Header {
 		return VerifiedResult{}, errors.Join(err, errors.New("result header differs from replay"))
 	}
-	return round.replayResult(header, native, candidate, domain)
+	return round.replayResult(header, native, candidate)
 }
 
-func (round Round) replayResult(h protocol.ResultHeader, native state.BidState, c *execution.Candidate, domain protocol.BlockIDDomain) (VerifiedResult, error) {
+func (round Round) replayResult(h protocol.ResultHeader, native state.BidState, c *execution.Candidate) (VerifiedResult, error) {
 	headerRoot, err := protocol.HashTreeRoot(&h)
 	if err != nil {
 		return VerifiedResult{}, err
 	}
-	id := protocol.DeriveBlockID(protocol.HeaderRoot(headerRoot), domain)
+	id := protocol.DeriveBlockID(protocol.HeaderRoot(headerRoot))
 	e, root := round.Head.E, round.Head.ExecutionRoot
 	if protocol.CommitResult(h.Kind) == protocol.Normal {
 		e, root = c.Block.NumberU64(), c.Block.Root()
@@ -147,19 +147,19 @@ type VerifiedResult struct {
 
 // Begin the native transition and connect its request consumer to the same EL candidate.
 func (n Round) BeginNormal(frozen *execution.NormalContext, h *types.Header, height, index, bid uint64) (*state.BidState, error) {
-	request, err := n.keyRequestContext(frozen.KeyReveals, frozen.KeyRevealWitnesses)
+	request, err := n.keyRequestContext(h.Time, frozen.KeyReveals, frozen.KeyRevealWitnesses)
 	if err != nil {
 		return nil, err
 	}
 	return n.beginNormal(frozen, h, height, index, &bid, request)
 }
 
-func (n Round) newRequestContext() state.RequestContext {
-	return state.RequestContext{SignaturePolicy: n.SignaturePolicy(), Instance: n.Image.ConsensusProfile().Instance, Hub: n.Frozen.Hub, Parent: n.Native, Height: n.Head.H + 1}
+func (n Round) newRequestContext(executionTime uint64) state.RequestContext {
+	return state.RequestContext{SignaturePolicy: n.Image.Schedule.RulesAt(executionTime).Enrollment, Instance: n.Image.NetworkInstanceID(), Hub: n.Frozen.Hub, Parent: n.Native, Height: n.Head.H + 1}
 }
 
-func (n Round) keyRequestContext(reveals []protocol.KeyRevealCommitment, witnesses []protocol.KeyRevealSidecar) (state.RequestContext, error) {
-	request := n.newRequestContext()
+func (n Round) keyRequestContext(executionTime uint64, reveals []protocol.KeyRevealCommitment, witnesses []protocol.KeyRevealSidecar) (state.RequestContext, error) {
+	request := n.newRequestContext(executionTime)
 	err := request.AuthenticateKeyRevealCommitments(reveals, witnesses)
 	return request, err
 }
@@ -183,7 +183,7 @@ func (n Round) beginNormal(frozen *execution.NormalContext, h *types.Header, hei
 
 // PreExecuteNormal builds an isolated successor against this round's authenticated parent.
 func (n Round) PreExecuteNormal(ctx context.Context, o *protocol.Open, index uint64, input *protocol.Input, witnesses ...protocol.KeyRevealSidecar) (*CandidateTransition, error) {
-	request, err := n.keyRequestContext(input.KeyReveals, witnesses)
+	request, err := n.keyRequestContext(o.ExecutionTime, input.KeyReveals, witnesses)
 	if err != nil {
 		return nil, err
 	}

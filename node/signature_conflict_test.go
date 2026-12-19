@@ -37,12 +37,12 @@ func TestOverlappingSignatureConflict(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		m, err := da.SummarizeReplayRange(1, 1, func(uint64) (protocol.ReplayRecord, error) { return r, nil }, protocol.BlockIDDomain(img.ConsensusProfile().BlockDomain), img.ProfilesAt)
+		m, err := da.SummarizeReplayRange(1, 1, func(uint64) (protocol.ReplayRecord, error) { return r, nil }, img.Schedule)
 		if err != nil {
 			t.Fatal(err)
 		}
-		j := protocol.SignaturePublicValues{NetworkInstanceID: m.NetworkInstanceID, SourceProfileID: r.Open.ProtocolProfile, SignatureProfileID: common.Hash{5}, StartHeight: 1, EndHeight: 1, ParentBlockID: m.ParentBlockID, LastBlockID: m.LastBlockID, AuthListCommitment: m.AuthListCommitment}
-		a := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: j.SignatureProfileID, VerifyingKeyID: j.SignatureProfileID, FormatID: j.SignatureProfileID, PublicValues: j.Bytes(), Proof: []byte{1}}
+		j := protocol.SignaturePublicValues{NetworkInstanceID: m.NetworkInstanceID, ProtocolVersion: r.Open.ProtocolVersion, SignatureProofVersion: 1, StartHeight: 1, EndHeight: 1, ParentBlockID: m.ParentBlockID, LastBlockID: m.LastBlockID, AuthListCommitment: m.AuthListCommitment}
+		a := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: common.Hash{1}, VerifyingKeyID: common.Hash{2}, FormatID: common.Hash{3}, PublicValues: j.Bytes(), Proof: []byte{1}}
 		return r, j, a
 	}
 	for _, installedAs := range []string{"native", "proof"} {
@@ -56,7 +56,7 @@ func TestOverlappingSignatureConflict(t *testing.T) {
 			}()
 			r, j, prior := artifact(original)
 			if installedAs == "proof" {
-				err := n.InstallSignatureRange(t.Context(), j.SignatureProfileID, testRangeVerifier{j}, &prior, func(h uint64) (EvidenceHeight, error) {
+				err := n.InstallSignatureRange(t.Context(), testRangeVerifier{j}, &prior, func(h uint64) (EvidenceHeight, error) {
 					b, err := native.ExportBundle(h)
 					return EvidenceHeight{Record: r, Witness: b.Witness, Source: b.Source}, err
 				})
@@ -74,7 +74,7 @@ func TestOverlappingSignatureConflict(t *testing.T) {
 				if !valid {
 					a.Proof = []byte{2}
 				}
-				return n.CheckSignatureConflict(t.Context(), j.SignatureProfileID, testRangeVerifier{j}, &a, []protocol.ReplayRecord{r})
+				return n.CheckSignatureConflict(t.Context(), testRangeVerifier{j}, &a, []protocol.ReplayRecord{r})
 			}
 			if err := offer(r, true); err != nil || n.Halted() {
 				t.Fatal("identical history halted", err)

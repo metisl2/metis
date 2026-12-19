@@ -156,7 +156,7 @@ func stageEndpoint(ctx context.Context, c proofConfig, image *genesis.Image, ind
 		return nil
 	}
 	outbox := genesis.OutboxAddress()
-	b := demandBundle{notification: d, accepted: post, auth: publication.Authentication{Height: post.H, Accepted: d.AcceptedID}, record: post.RecordABI(approved.SettlementProfile), outbox: outbox, outboxCode: image.CodeHashes()[outbox], live: live}
+	b := demandBundle{notification: d, accepted: post, auth: publication.Authentication{Height: post.H, Accepted: d.AcceptedID}, record: post.RecordABI(), outbox: outbox, outboxCode: image.CodeHashes()[outbox], live: live}
 	return stageEpochs(ctx, c, index, ledger, &b, approved.OutboxDomain)
 }
 

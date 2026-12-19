@@ -1,6 +1,6 @@
 # Genesis and Local Ethereum L1
 
-The Genesis manifest requires `Economics.KeyRevealTimeout` in consensus heights and `KeyRevealDAFeeWei` as a hexadecimal Wei quantity. The development manifest uses 256 heights and `0x77000` Wei. Set the deployment price explicitly, including `"0x0"` if no DA fee is needed.
+Set `ProtocolVersion` to the numeric initial version (`1` for this release) in the fresh or migration manifest. The Genesis manifest requires `Economics.KeyRevealTimeout` in consensus heights and `KeyRevealDAFeeWei` as a hexadecimal Wei quantity. The development manifest uses 256 heights and `0x77000` Wei. Set the deployment price explicitly, including `"0x0"` if no DA fee is needed.
 
 Assign Sequencers permanent indices from zero in manifest order. The Validator has no member index. Set `BidBalanceGwei` for every Sequencer, including zero. Budget the sum of bidding balances separately from Bond, unpaid principal and the reward pool. Each initial Bond must meet `MinBondGwei`. Supply a positive `MaxBidGwei`. Set `Economics.SlashGwei` explicitly in both fresh and migration manifests. Use an integer from zero through `MinBondGwei`. To disable the monetary penalty, write `"SlashGwei": 0`. Missing or null values prevent generation and restart. Set `MaxBondGwei` strictly above that threshold and specify `MaxBondBoostBPS` in the range 0–2,000. The cap limits the auction boost. An eligible Sequencer with no bidding principal may bid zero.
 
@@ -10,7 +10,7 @@ For a new network, [reproduce the Genesis package](#build-fresh-genesis-offline)
 
 A fresh network package contains `manifest.json`, `authority.json`, `evidence.json`, `execution.l2state`, and the approved `commitments.json`. The Hub runtime comes from the execution dump. An obsolete activation field fails manifest decoding. Distribute these files together.
 
-Build the Solidity artifacts from the source revision matching the node binary with the locked dependencies. Copy the compiler output to the Genesis producer. The producer can run the node binary in a directory containing only the precompiled artifacts and the network inputs. From the repository root, reproduce the approved development package in a separate directory.
+Use the node binary and Solidity sources from the same approved revision. V1 rules are compiled into the client. When preparing a release, [check the exported rules and compiled runtime hashes](../development.md#export-and-verify-v1-rules) before distributing the artifacts. Build the Solidity artifacts with the locked dependencies. Copy the compiler output to the Genesis producer. The producer can run the node binary in a directory containing only the precompiled artifacts and the network inputs. From the repository root, reproduce the approved development package in a separate directory.
 
 ```sh
 make contracts-build
@@ -41,6 +41,29 @@ metis-node genesis build --network NETWORK
 metis-node init --network NETWORK --datadir DATA
 metis-node db verify --network NETWORK --datadir DATA
 ```
+
+### Check the protocol schedule
+
+Before deployment or restart, inspect the schedule in the exact client binary that will run. Set `SOURCE` to the approved network directory.
+
+```sh
+metis-node genesis inspect protocol-schedule --network "$SOURCE"
+```
+
+The development package prints `{"initialProtocolVersion":1,"upgrades":[]}`. Each approved upgrade has a `timestamp` in Unix seconds as a decimal string and a numeric `version`. The new version applies at that timestamp, including an Open signed one second earlier whose execution time reaches the boundary. The client selects its built-in schedule after verifying the network instance and GenesisBlockID. Keep the original Genesis commitments and execution configuration unchanged.
+
+For a target release, set `PREVIOUS` to the independently approved `upgrades.json` for this Genesis and `RELEASE_TIME` to the release timestamp in Unix seconds. For first registration use the approved initial identity with an explicit empty `Upgrades` array. Run both checks together.
+
+```sh
+metis-node genesis inspect protocol-schedule --network "$SOURCE" \
+  --previous-registration "$PREVIOUS" --release-time "$RELEASE_TIME"
+```
+
+This prints the built-in schedule only after checking the registered Genesis, exact prior prefix and future activation of every addition. It fails for an unregistered development network. Neither argument changes the running schedule.
+
+Compare the complete output with the approved release. A new schedule must retain the entire previous list in order, including pending activations. Only future entries can be appended. For a target network confirm the registered identity and the [deployed Settlement configuration](l1-deployment.md). Coordinate the client, execution, proof and L1 updates before a prebuilt Open can reach activation. An older binary may lack the new schedule entirely. If signed or installed history conflicts with the new schedule, preserve the databases, signing intents, original signatures and locks. Stop affected work and reconcile the exact height, Attempt, execution time and versions before restarting.
+
+### Capture Ethereum Genesis evidence
 
 To recapture evidence, run a local Fulu/Osaka PoS network with a Beacon node serving the light client API and a reference CL/EL pair that verifies finality and execution independently. Choose an independent trusted checkpoint for the new instance. Record the actual execution Genesis hash, chain configuration, Beacon Genesis, and fork schedule in the source authority file. The capture tool verifies the network of both pairs, checks the same finalized Beacon header’s non-optimistic status and verifies its execution block on the reference nodes, and writes the output file after offline verification succeeds. Each capture may produce a new valid Anchor.
 
@@ -131,10 +154,11 @@ Test capture with `go run ./tools/devnet/l1-history` requires a positive `--coun
 
 ### Recover history from a registered checkpoint
 
-Use `metis-da settlement checkpoint` with a checkpoint ID independently confirmed in the approved HistoryRegistry, its registration JSON, and the network's Beacon preset and Gloas epoch. Verify a historical execution header opening offline using the following command.
+Use `metis-da settlement checkpoint` with an independently authenticated ID and its nonzero `checkpointVersions[id]` from the approved HistoryRegistry proxy. Set `ETHEREUM_GENESIS_HASH` from the approved Ethereum network. Look up `PRESET` and `GLOAS_EPOCH` in the archived rules for that network and history version. Use the historical entry even after the Registry changes. Keep the seven registration fields `Network, Instance, HistoryVersion, Epoch, Slot, BlockRoot, StateRoot` in `registration.json`. A successful opening prints the authenticated execution block number and hash. The offline command relies on these operator-approved inputs. The proof Guest independently enforces rules bound to its program and verification key.
 
 ```sh
 metis-da settlement checkpoint verify --checkpoint-id "$CHECKPOINT_ID" \
+  --ethereum-genesis-hash "$ETHEREUM_GENESIS_HASH" --history-version "$HISTORY_VERSION" \
   --registration registration.json --preset "$PRESET" --gloas-epoch "$GLOAS_EPOCH" opening.json
 ```
 

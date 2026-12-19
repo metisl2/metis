@@ -73,7 +73,8 @@ func TestNativeSignaturePolicyVector(t *testing.T) {
 			PublicKey, SSZ       hexutil.Bytes
 		}
 		ProofOfPossession struct {
-			Profile, Digest  common.Hash
+			ProtocolVersion  ProtocolVersion
+			Digest           common.Hash
 			Algorithm        uint16
 			PublicKey, Proof hexutil.Bytes
 		}
@@ -100,7 +101,7 @@ func TestNativeSignaturePolicyVector(t *testing.T) {
 		t.Fatalf("key record commitments: root %s, error %v", root, err)
 	}
 	pop := vector.ProofOfPossession
-	policy := SignaturePolicyFor(pop.Profile)
+	policy := SignaturePolicyFor(pop.ProtocolVersion)
 	key := SigningKey{pop.Algorithm, pop.PublicKey}
 	digest := SignDigest(pop.Digest)
 	if err := policy.VerifyDigest(digest, pop.Proof, key); err != nil {
@@ -115,7 +116,7 @@ func TestNativeSignaturePolicyVector(t *testing.T) {
 		proof  []byte
 		want   error
 	}{
-		{"unknown profile", SignaturePolicyFor(common.Hash{}), key, pop.Proof, ErrUnknownSignatureProfile},
+		{"unknown version", SignaturePolicyFor(0), key, pop.Proof, ErrUnknownProtocolVersion},
 		{"disabled algorithm", SignaturePolicy{algorithms: []uint16{}}, key, pop.Proof, ErrUnsupportedSignatureAlgorithm},
 		{"unknown algorithm", policy, SigningKey{v.Algorithm, key.PublicKey}, pop.Proof, ErrUnsupportedSignatureAlgorithm},
 		{"wrong proof length", policy, key, pop.Proof[:len(pop.Proof)-1], ErrInvalidSignatureValues},

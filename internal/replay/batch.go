@@ -28,7 +28,7 @@ func SignedBatch(ctx context.Context, out io.Writer, img *genesis.Image, dir, hi
 	if dir == "" {
 		return errors.New("datadir required")
 	}
-	m, records, err := readBatch(path, protocol.BlockIDDomain(img.ConsensusProfile().BlockDomain), img.ProfilesAt)
+	m, records, err := readBatch(path, img.Schedule)
 	if err != nil {
 		return errors.Join(ErrCandidate, err)
 	}
@@ -61,7 +61,7 @@ func installRecords(ctx context.Context, n *metisnode.Node, history, signed stri
 		raw, err := readSignedReplay(signed, h, records[i])
 
 		if err == nil && h > n.Head().H {
-			err = stageHistory(n, history, h)
+			err = stageHistory(n, history, &records[i].Open)
 		}
 		if err == nil {
 			err = n.Import(ctx, raw)
@@ -114,7 +114,7 @@ func readSignedReplay(dir string, height uint64, expected protocol.ReplayRecord)
 	return raw, nil
 }
 
-func readBatch(path string, domain protocol.BlockIDDomain, schedule ...da.ProfilesAt) (da.BatchManifest, []protocol.ReplayRecord, error) {
+func readBatch(path string, schedule protocol.Schedule) (da.BatchManifest, []protocol.ReplayRecord, error) {
 	var m da.BatchManifest
 	manifestFile, err := os.Open(filepath.Join(path, "manifest.json")) // #nosec G304 -- operator-selected retrieval directory.
 	if err != nil {
@@ -151,9 +151,9 @@ func readBatch(path string, domain protocol.BlockIDDomain, schedule ...da.Profil
 	}
 	var records []protocol.ReplayRecord
 	if indexErr == nil {
-		records, err = da.RecoverIndexedBatch(m, blobs, hashes, domain, schedule...)
+		records, err = da.RecoverIndexedBatch(m, blobs, hashes, schedule)
 	} else {
-		records, err = da.RecoverBatch(m, blobs, domain, schedule...)
+		records, err = da.RecoverBatch(m, blobs, schedule)
 	}
 	if err != nil {
 		return da.BatchManifest{}, nil, err
@@ -161,16 +161,16 @@ func readBatch(path string, domain protocol.BlockIDDomain, schedule ...da.Profil
 	return m, records, nil
 }
 
-func stageHistory(n *metisnode.Node, dir string, h uint64) error {
+func stageHistory(n *metisnode.Node, dir string, o *protocol.Open) error {
 	if dir == "" {
 		return nil
 	}
-	src, err := jsonfile.Read[l1source.History](filepath.Join(dir, fmt.Sprintf("%d.history.json", h)))
+	src, err := jsonfile.Read[l1source.History](filepath.Join(dir, fmt.Sprintf("%d.history.json", o.Height)))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	return n.StageHistory(&src)
+	return n.StageReplayHistory(&src, o)
 }

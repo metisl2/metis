@@ -12,17 +12,18 @@ import {
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { keccak256 } from "viem";
+import { parseProtocolJSON, stringifyProtocolJSON } from "../da/protocol-json.mjs";
 
 export function readTask(path) {
   try {
-    return JSON.parse(readFileSync(path, "utf8"));
+    return parseProtocolJSON(readFileSync(path, "utf8"));
   } catch (error) {
     if (error.code === "ENOENT") return null;
     throw error;
   }
 }
 
-export function saveTask(path, task, encode = JSON.stringify) {
+export function saveTask(path, task, encode = stringifyProtocolJSON) {
   const temporary = path + "." + process.pid + ".tmp";
   const fd = openSync(temporary, "w", 0o600);
   try {
@@ -133,7 +134,7 @@ export async function discoverAcceptedDemands(directory, reader, finalized, sett
     for (const event of events) {
       const block = await reader.getBlock({ blockNumber: event.blockNumber });
       assert.equal(block.hash, event.blockHash);
-      const path = join(directory, "accepted-" + event.args.accepted + ".json");
+      const path = join(directory, "accepted-" + event.args.acceptedID + ".json");
       const existing = readTask(path);
       const demand = acceptedDemand(existing, {
         network: route.genesisHash,
@@ -141,7 +142,7 @@ export async function discoverAcceptedDemands(directory, reader, finalized, sett
         registry: route.registry,
         settlement: route.address,
         instance: route.instance,
-        acceptedID: event.args.accepted,
+        acceptedID: event.args.acceptedID,
         height: String(event.args.end),
         blockID: event.args.post.consensusBlockID,
         blockNumber: String(block.number),
@@ -240,16 +241,25 @@ export function registrationBacklog({
       alerts.push("registration window closing: " + task.checkpoint.id);
   }
   return {
-    pending: pending.map((demand) => demand.acceptedID ?? demand.batchID),
+    pending: pending.map((demand) => demand.acceptedID ?? demand.batchCommitment),
     oldestWaitSlots: String(oldestSlotAge),
     alerts,
   };
 }
 
 // The independent history reader can lag the submitter EL by a payload after inclusion.
-export async function waitForRegistration(reader, contract, id) {
+export async function waitForRegistration(reader, contract, id, expectedVersion) {
   const deadline = Date.now() + 120_000;
-  while (!(await reader.readContract({ ...contract, functionName: "registered", args: [id] }))) {
+  for (;;) {
+    const version = await reader.readContract({
+      ...contract,
+      functionName: "checkpointVersions",
+      args: [id],
+    });
+    if (version !== 0) {
+      assert.equal(version, expectedVersion, "registered History version mismatch");
+      return version;
+    }
     if (Date.now() >= deadline) throw Error("checkpoint unavailable on history reader: " + id);
     await delay(500);
   }

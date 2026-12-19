@@ -65,13 +65,6 @@ if [[ $mode =~ ^(asset|eth|metis)$ ]]; then
   if [[ $mode == eth && ${METIS_BRIDGE_MIXED:-} != 1 ]]; then
     METIS_INDEX_SEALED="$PWD/$work" go test -count=1 -v ./executor/indexer -run '^TestEthereumSealedOpening$'
   fi
-  if [[ $mode == asset ]]; then
-    hub=$(jq -er .l1Hub "$work/bridge.json")
-    endpoint=$(jq -er .el1 "$work/sources.json")
-    implementation=$(cast implementation --rpc-url "$endpoint" "$hub")
-    expected=$(jq -er .Hub.Implementation.Account "$work/bridge.json")
-    [[ $(cast to-check-sum-address "$expected") == $(cast to-check-sum-address "$implementation") ]]
-  fi
   step asset-deliver-l2
   settle asset-minted gloas
   step asset-burn

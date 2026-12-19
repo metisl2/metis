@@ -9,7 +9,11 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+
+	"github.com/metisl2/metis/protocol"
 )
+
+const Version1 protocol.BridgeVersion = 1
 
 const (
 	EthereumToMetis uint8 = iota
@@ -23,7 +27,7 @@ const (
 type SourceDomain struct {
 	SourceChainId, TargetChainId                                       *big.Int
 	SourceNetworkInstanceId, TargetNetworkInstanceId, OutboxInstanceId common.Hash
-	MessageVersion, CommitmentVersion                                  uint32
+	BridgeVersion                                                      protocol.BridgeVersion
 	Direction                                                          uint8
 }
 type SourceFee struct {
@@ -70,7 +74,7 @@ var (
 	addr        = abi.Argument{Type: abiType("address")}
 	rawBytes    = abi.Argument{Type: abiType("bytes")}
 	feeFields   = []abi.ArgumentMarshaling{field("feeVersion", "uint64"), field("amountWei", "uint256"), field("canonicalMessageBytes", "uint64"), field("serviceGasUnits", "uint64")}
-	domainArgs  = abi.Arguments{word, {Type: abiType("tuple", field("sourceChainId", "uint256"), field("sourceNetworkInstanceId", "bytes32"), field("targetChainId", "uint256"), field("targetNetworkInstanceId", "bytes32"), field("outboxInstanceId", "bytes32"), field("messageVersion", "uint32"), field("commitmentVersion", "uint32"), field("direction", "uint8"))}}
+	domainArgs  = abi.Arguments{word, {Type: abiType("tuple", field("sourceChainId", "uint256"), field("sourceNetworkInstanceId", "bytes32"), field("targetChainId", "uint256"), field("targetNetworkInstanceId", "bytes32"), field("outboxInstanceId", "bytes32"), field("bridgeVersion", "uint32"), field("direction", "uint8"))}}
 	messageArgs = abi.Arguments{{Type: abiType("tuple", field("sourceDomain", "bytes32"), field("sourceNonce", "uint64"), field("sourceSender", "address"), field("messageType", "uint8"), abi.ArgumentMarshaling{Name: "sourceFee", Type: "tuple", Components: feeFields}, field("payload", "bytes"))}}
 	callArgs    = abi.Arguments{{Type: abiType("tuple", field("target", "address"), field("data", "bytes"), field("targetGasLimit", "uint64"))}}
 	assetArgs   = abi.Arguments{{Type: abiType("tuple", field("assetId", "bytes32"), field("mappingVersion", "uint32"), field("direction", "uint8"), field("amount", "uint256"), field("recipient", "address"), field("refundRecipient", "address"))}}
@@ -90,6 +94,9 @@ func (d SourceDomain) Hash() (common.Hash, error) {
 		if id == nil || id.Sign() < 0 || id.BitLen() > 256 {
 			return common.Hash{}, errors.New("invalid chain ID")
 		}
+	}
+	if d.BridgeVersion != Version1 {
+		return common.Hash{}, errors.New("unsupported bridge version")
 	}
 	if d.Direction > MetisToEthereum {
 		return common.Hash{}, errors.New("invalid bridge direction")
@@ -241,20 +248,50 @@ func (e Envelope) commitments(direction uint8, raw []byte, units uint64) (Commit
 
 type RootIdentity struct {
 	SourceDomain, OutboxInstanceId                                     common.Hash
-	CommitmentVersion                                                  uint32
+	BridgeVersion                                                      protocol.BridgeVersion
 	EpochCapacity, Epoch, EpochStartNonce, EpochCount, RootGlobalCount uint64
 	Root                                                               common.Hash
 }
 
+// RootTuple mirrors the raw Solidity ABI. go-ethereum decodes uint32 into
+// its built-in type, including inside nested batches.
+type RootTuple struct {
+	SourceDomain, OutboxInstanceId                                     common.Hash
+	BridgeVersion                                                      uint32
+	EpochCapacity, Epoch, EpochStartNonce, EpochCount, RootGlobalCount uint64
+	Root                                                               common.Hash
+}
+
+func (t RootTuple) Identity() RootIdentity {
+	return RootIdentity{t.SourceDomain, t.OutboxInstanceId, protocol.BridgeVersion(t.BridgeVersion),
+		t.EpochCapacity, t.Epoch, t.EpochStartNonce, t.EpochCount, t.RootGlobalCount, t.Root}
+}
+
+// Validate checks the supported rules and the exact extent of a nonempty root.
+func (r RootIdentity) Validate() error {
+	if r.BridgeVersion != Version1 {
+		return errors.New("unsupported bridge version")
+	}
+	if r.EpochCapacity == 0 || r.EpochCapacity > 1<<32 || r.EpochCount == 0 || r.EpochCount > r.EpochCapacity ||
+		r.Epoch > (^uint64(0)-r.EpochCount)/r.EpochCapacity || r.EpochStartNonce != r.Epoch*r.EpochCapacity ||
+		r.RootGlobalCount != r.EpochStartNonce+r.EpochCount {
+		return errors.New("invalid root epoch")
+	}
+	return nil
+}
+
 var rootTag = crypto.Keccak256Hash([]byte("METIS_ROOT_IDENTITY_V1"))
 var rootFields = []abi.ArgumentMarshaling{
-	field("sourceDomain", "bytes32"), field("outboxInstanceId", "bytes32"), field("commitmentVersion", "uint32"),
+	field("sourceDomain", "bytes32"), field("outboxInstanceId", "bytes32"), field("bridgeVersion", "uint32"),
 	field("epochCapacity", "uint64"), field("epoch", "uint64"), field("epochStartNonce", "uint64"),
 	field("epochCount", "uint64"), field("rootGlobalCount", "uint64"), field("root", "bytes32"),
 }
 var rootArgs = abi.Arguments{word, {Type: abiType("tuple", rootFields...)}}
 
 func (r RootIdentity) ID() (common.Hash, error) {
+	if err := r.Validate(); err != nil {
+		return common.Hash{}, err
+	}
 	raw, err := rootArgs.Pack(rootTag, r)
 	if err != nil {
 		return common.Hash{}, err
@@ -274,11 +311,12 @@ func DecodeRootIdentity(raw []byte) (RootIdentity, error) {
 	if err != nil {
 		return RootIdentity{}, err
 	}
-	r := *abi.ConvertType(values[0], new(RootIdentity)).(*RootIdentity)
+	r := abi.ConvertType(values[0], new(RootTuple)).(*RootTuple).Identity()
+	if err := r.Validate(); err != nil {
+		return RootIdentity{}, err
+	}
 	canonical, err := r.EncodeABI()
-	if err != nil || !bytes.Equal(canonical, raw) || r.EpochCapacity == 0 || r.EpochCapacity > 1<<32 ||
-		r.EpochCount == 0 || r.EpochCount > r.EpochCapacity || r.Epoch > (^uint64(0)-r.EpochCount)/r.EpochCapacity ||
-		r.EpochStartNonce != r.Epoch*r.EpochCapacity || r.RootGlobalCount != r.EpochStartNonce+r.EpochCount {
+	if err != nil || !bytes.Equal(canonical, raw) {
 		return RootIdentity{}, errors.New("invalid canonical root identity")
 	}
 	return r, nil

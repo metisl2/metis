@@ -181,7 +181,7 @@ func TestDirectPublicationReceiptAtFrameCompletion(t *testing.T) {
 					if cleanup == "during authentication" {
 						finishGossip()
 					}
-					if err := native.VerifySignature(native.SignaturePolicyFor(testkeys.Profile), native.ResultSigning, &header.Header, header.Signature, key.PublicKey()); err != nil {
+					if err := native.VerifySignature(native.SignaturePolicyFor(testkeys.Version), native.ResultSigning, &header.Header, header.Signature, key.PublicKey()); err != nil {
 						t.Fatal(err)
 					}
 					got := direct.FirstReceipt(raw)
@@ -684,7 +684,7 @@ func TestPublicHeaderPeerAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	first, done := mesh.headers.beginPublication()
-	if err := native.VerifySignature(native.SignaturePolicyFor(testkeys.Profile), native.ResultSigning, &header.Header, header.Signature, key.PublicKey()); err != nil {
+	if err := native.VerifySignature(native.SignaturePolicyFor(testkeys.Version), native.ResultSigning, &header.Header, header.Signature, key.PublicKey()); err != nil {
 		t.Fatal(err)
 	}
 	receipt := first.FirstReceipt(raw)

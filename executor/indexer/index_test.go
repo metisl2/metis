@@ -44,7 +44,7 @@ func indexCase(t *testing.T) receiptCase {
 		t.Fatal(err)
 	}
 	hash := func(n int64) common.Hash { return common.BigToHash(big.NewInt(n)) }
-	domain := bridge.SourceDomain{SourceChainId: big.NewInt(1), TargetChainId: big.NewInt(3), SourceNetworkInstanceId: hash(2), TargetNetworkInstanceId: hash(4), OutboxInstanceId: hash(5), MessageVersion: 1, CommitmentVersion: 1, Direction: bridge.MetisToEthereum}
+	domain := bridge.SourceDomain{SourceChainId: big.NewInt(1), TargetChainId: big.NewInt(3), SourceNetworkInstanceId: hash(2), TargetNetworkInstanceId: hash(4), OutboxInstanceId: hash(5), BridgeVersion: 1, Direction: bridge.MetisToEthereum}
 	id, err := domain.Hash()
 	if err != nil {
 		t.Fatal(err)

@@ -123,7 +123,7 @@ try {
   const requests = readdirSync(join(vectors, "requests"))
     .filter((name) => name.endsWith(".json.gz"))
     .map((name) => name.slice(0, -".json.gz".length));
-  const openings = join(work, "maximum-record-openings.json");
+  const maximumBlobs = join(work, "maximum-record-blobs.json");
   const blocks = ["full-block-interval", "state-block-interval"];
   const combined = join(work, "origin-queue-minbond");
   const minbond = join(work, "minbond-interval");
@@ -151,7 +151,7 @@ try {
       env: {
         ...env,
         METIS_REQUEST_HISTORY_EXPORT: join(work, "requests"),
-        METIS_MAX_RECORD_OPENINGS: openings,
+        METIS_MAX_RECORD_BLOBS: maximumBlobs,
         METIS_EXECUTION_VECTOR_EXPORT: work,
         METIS_FULL_BLOCK_EXPORT: join(work, blocks[0]),
         METIS_STATE_BLOCK_EXPORT: join(work, blocks[1]),
@@ -244,7 +244,7 @@ try {
   ]) {
     copyFileSync(join(work, file), join(vectors, "execution-parameters", file));
   }
-  copyFileSync(openings, join(vectors, "da/maximum-record-openings.json"));
+  copyFileSync(maximumBlobs, join(vectors, "da/maximum-record-blobs.json"));
   for (const name of blocks) {
     const destination = join(vectors, name);
     copyFileSync(join(work, name + ".tar.gz"), join(destination, "history.tar.gz"));

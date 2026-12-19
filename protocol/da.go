@@ -9,7 +9,7 @@ import (
 // DAParameters are the five native pricing fields authenticated by the parent CL root.
 type DAParameters struct{ BlobWeight, ExecutionWeight, Rate, Minimum, Maximum uint64 }
 
-// Price evaluates the development profile's §3.9.2 formula on authenticated inputs.
+// Price evaluates the V1 §3.9.2 formula on authenticated inputs.
 func (p DAParameters) Price(baseFee, blobBaseFee *big.Int) uint64 {
 	const precision uint64 = 1_000_000
 	n := new(big.Int).Mul(baseFee, new(big.Int).SetUint64(p.ExecutionWeight))
@@ -30,22 +30,27 @@ type SourcePublication struct {
 	AnchorRoot, BeaconRoot      common.Hash
 	BeaconSlot, ExecutionNumber uint64
 	ExecutionHash, StateRoot    common.Hash
-	ExecutionTime               uint64
+	L1ExecutionTime             uint64
+	AuthenticationVersion       common.Hash
 	ForkVersion                 [4]byte
 	BaseFee, BlobBaseFee        *big.Int
 }
 
-// DAQuote identifies the profiles and parent state that fix one candidate's price.
+// DAQuote identifies the execution rules and parent state that fix one candidate's price.
 type DAQuote struct {
-	ProtocolProfile, ExecutionProfile common.Hash
-	Source                            SourcePublication
-	Parameters                        DAParameters
-	PriceWei                          uint64
+	ProtocolVersion ProtocolVersion
+	ExecutionTime   uint64
+	Predicted       bool
+	PredictionError string `json:",omitempty"`
+	Source          SourcePublication
+	Parameters      DAParameters
+	PriceWei        *uint64 `json:",omitempty"`
 }
 
 type DAFeeConfig struct {
 	DAQuote
 	// Charged is present only for a NORMAL with an installed parent.
-	Charged          *DAQuote
-	SourceLagSeconds uint64
+	Charged           *DAQuote
+	ChargeUnavailable bool `json:",omitempty"`
+	SourceLagSeconds  uint64
 }

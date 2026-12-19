@@ -1,5 +1,5 @@
 {
-  "ExecutionProfileID": "0xcaccd5e2a2c1cebc07c2499faa3c334b81836b8d2bbf9d295e25b1b434d882a3",
+  "ProtocolVersion": 1,
   "Instance": "0x6d657469732f66726573682f6c6f63616c000000000000000000000000000000",
   "ChainID": 761001,
   "Validator": {

@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 alloy-consensus.workspace = true
-alloy-primitives.workspace = true
+alloy-primitives = { workspace = true, features = ["serde"] }
 alloy-sol-types.workspace = true
 alloy-eips.workspace = true
 alloy-rlp = { workspace = true, features = ["derive"] }

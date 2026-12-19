@@ -29,7 +29,7 @@ func (a auctionSubscriber) validate(ctx context.Context, from peer.ID, msg *pubs
 	height := s.node.Head().H + 1
 	stopped, known := s.stopping, s.active.Read(ref) != nil
 	s.mu.Unlock()
-	if stopped || ref.Height > height || ref.Height < height && ref.Round == 0 {
+	if stopped || ref.Height > height {
 		if !stopped && ref.Height > height {
 			select {
 			case s.inventoryWake <- struct{}{}:
@@ -89,10 +89,7 @@ func (s *service) acceptPublication(id peer.ID, msg *p2p.AuctionEnvelope, ref p2
 		return context.Canceled
 	}
 	if msg.Auction.Open.Height <= s.node.Head().H {
-		if msg.Auction.Recovery.Notice == nil {
-			return consensus.ErrSupersededDelivery
-		}
-		err := s.node.ObserveInstalledNoticeFrom(&msg.Auction, msg.Route, []byte(id), wallClock{}.Now())
+		err := s.node.ObserveInstalledAuctionFrom(&msg.Auction, msg.Route, []byte(id), wallClock{}.Now())
 		return s.cacheCompletedNotice(ref, &msg.Auction, err)
 	}
 	if err := s.verifyValidator(id, msg.Route); err != nil {
@@ -106,10 +103,7 @@ func (s *service) cacheAuction(ref p2p.AuctionRef, a *protocol.PublicAuction) er
 		return context.Canceled
 	}
 	if a.Open.Height <= s.node.Head().H {
-		if a.Recovery.Notice == nil {
-			return consensus.ErrSupersededDelivery
-		}
-		return s.cacheCompletedNotice(ref, a, s.node.ObserveInstalledNotice(a))
+		return s.cacheCompletedNotice(ref, a, s.node.ObserveInstalledAuction(a))
 	}
 	prior, err := s.active.Observed(a.Open.Height)
 	if err != nil {
@@ -148,6 +142,9 @@ func (s *service) cacheCompletedNotice(ref p2p.AuctionRef, a *protocol.PublicAuc
 	}
 	if verified != nil {
 		return verified
+	}
+	if a.Recovery.Notice == nil {
+		return consensus.ErrSupersededDelivery
 	}
 	return s.active.PutCompletedNotice(ref, a)
 }

@@ -94,12 +94,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	addresses, err := jsonfile.Read[struct {
-		SystemAddresses struct{ L2BridgeDispatcher, L2FeeLedger, L2NativeReserve common.Address }
-	}]("../../genesis/profile.json")
-	if err != nil {
-		t.Fatal(err)
-	}
+	addresses := genesis.SystemAddresses()
 	history := filepath.Join(work, "history")
 	archive, err := os.OpenRoot(history)
 	if err != nil {
@@ -213,9 +208,9 @@ func TestSignedBridgeArchive(t *testing.T) {
 	cfg := scheduler.Configuration{MaxRetrySeconds: 60, ReserveDirectory: t.TempDir(), DailyBudgetWei: big.NewInt(2e18), MinBalanceWei: new(big.Int),
 		RPC: http.URL, JournalRoot: t.TempDir(), DispatcherArtifact: filepath.Join(contracts, "L2BridgeDispatcher.sol", "L2BridgeDispatcher.json"),
 		Domain:     txmanager.Domain{GenesisHeight: genesisHead.E, Genesis: genesisHead.ExecutionHash, ChainID: img.Execution.Config.ChainID, Sender: sender, FirstNonce: archived.Nonce()},
-		Source:     bridge.SourceDomain{SourceChainId: img.SourceAuthority().Chain.ChainID, SourceNetworkInstanceId: img.SourceAuthority().Genesis, TargetChainId: img.Execution.Config.ChainID, TargetNetworkInstanceId: manifest.Instance, OutboxInstanceId: manifest.GenericBridge.L1OutboxInstance, MessageVersion: 1, CommitmentVersion: 1, Direction: bridge.EthereumToMetis},
-		Dispatcher: addresses.SystemAddresses.L2BridgeDispatcher, FeeLedger: addresses.SystemAddresses.L2FeeLedger,
-		DispatcherCodeHash: crypto.Keccak256Hash(code), ProtocolProfile: open.ProtocolProfile,
+		Source:     bridge.SourceDomain{SourceChainId: img.SourceAuthority().Chain.ChainID, SourceNetworkInstanceId: img.SourceAuthority().Genesis, TargetChainId: img.Execution.Config.ChainID, TargetNetworkInstanceId: manifest.Instance, OutboxInstanceId: manifest.GenericBridge.L1OutboxInstanceID, BridgeVersion: manifest.GenericBridge.L1BridgeVersion, Direction: bridge.EthereumToMetis},
+		Dispatcher: addresses.L2BridgeDispatcher, FeeLedger: addresses.L2FeeLedger,
+		DispatcherCodeHash: crypto.Keccak256Hash(code), ProtocolVersion: open.ProtocolVersion,
 		KeystoreFile: keyFile, PasswordFile: passfile,
 	}
 	artifact, err := jsonfile.Read[struct{ ABI json.RawMessage }](cfg.DispatcherArtifact)
@@ -291,7 +286,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 	var principal, prior *big.Int
 	balance := func(block common.Hash) *big.Int {
 		t.Helper()
-		if token == addresses.SystemAddresses.L2NativeReserve {
+		if token == addresses.L2NativeReserve {
 			result, err := client.BalanceAtHash(ctx, recipient, block)
 			if err != nil {
 				t.Fatal(err)
@@ -337,7 +332,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 			t.Fatalf("expected %s with observation still active, got %+v: %v", reason, status, e)
 		}
 	}
-	if token == addresses.SystemAddresses.L2NativeReserve {
+	if token == addresses.L2NativeReserve {
 		// Inject a reserve read fault at the exact parent while preserving real
 		// mapping, dispatcher, authorized calldata, CommonHead and pool behavior.
 		var short atomic.Bool
@@ -667,7 +662,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 				} else {
 					args, err := method.Inputs.Unpack(archived.Data()[4:])
 					check(err)
-					root.Identity = *abi.ConvertType(args[0], new(bridge.RootIdentity)).(*bridge.RootIdentity)
+					root.Identity = abi.ConvertType(args[0], new(bridge.RootTuple)).(*bridge.RootTuple).Identity()
 					proof = *abi.ConvertType(args[1], new(originProof)).(*originProof)
 					if proof.OriginIdentity != (common.Hash{}) {
 						root.AuthenticationEvidence, err = w.method.Inputs[1:2].Pack(proof)
@@ -1704,6 +1699,14 @@ func TestSignedBridgeArchive(t *testing.T) {
 		t.Fatal(err)
 	}
 	verifyWithdrawn(workerReceipt.DAFee)
+	// The mixed archive's first message succeeded in the public transaction.
+	// The later worker receipt includes its outcome but earns no second fee.
+	workerCredit := func(i int, env bridge.Envelope) string {
+		if workerIndex == 1 && i == 0 {
+			return "0"
+		}
+		return env.SourceFee.AmountWei.String()
+	}
 	if cfg.Indexed != nil {
 		outage.Indexed.ScanLimit = cfg.Indexed.ScanLimit
 		scanOutage(t, true, false)
@@ -1724,10 +1727,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 			for i, raw := range raws {
 				env, id, err := bridge.DecodeAppended(cfg.Source, raw)
 				check(err)
-				earned := env.SourceFee.AmountWei.String()
-				if workerIndex == 1 && i == 0 {
-					earned = "0" // The public delivery earned the asset fee.
-				}
+				earned := workerCredit(i, env)
 				settled, err := q.Settled(archived.Hash(), id.MessageID)
 				if err != nil || settled.Block != workerReceipt.Receipt.BlockHash || settled.ExecutionFeeWei != executionFee.String() || settled.DAFeeWei != workerReceipt.DAFee.String() || settled.EarnedWei != earned {
 					t.Fatal("missing indexed receipt", env.SourceNonce, settled, err)
@@ -2003,7 +2003,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 						}
 						return
 					}
-					if e != nil || settled.Block != view.Block.Hash() || settled.EarnedWei != envelope.SourceFee.AmountWei.String() {
+					if e != nil || settled.Block != view.Block.Hash() || settled.Outcome != scheduler.Succeeded || settled.EarnedWei != workerCredit(0, envelope) {
 						t.Fatal("unbound row starved included receipt", settled, e)
 					}
 				})
@@ -2292,7 +2292,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 			}
 			settled, err := q.Settled(archived.Hash(), commitments.MessageID)
 			_ = q.Close()
-			if err != nil || settled.Outcome != scheduler.Succeeded || settled.EarnedWei != envelope.SourceFee.AmountWei.String() {
+			if err != nil || settled.Outcome != scheduler.Succeeded || settled.EarnedWei != workerCredit(0, envelope) {
 				t.Fatal("missing receipt for rediscovered signed message", settled, err)
 			}
 			executionFee := new(big.Int).Sub(workerReceipt.TotalNetworkFee, workerReceipt.DAFee)
@@ -2367,6 +2367,12 @@ func TestSignedBridgeArchive(t *testing.T) {
 	reserved := result.Record.Versions[0].Reservation
 	if reserved == nil || reserved.DA == nil || reserved.DAExposure != txmanager.UnboundedDA || inc.ActualDAWei == nil || inc.ActualDAWei.Cmp(workerReceipt.DAFee) != 0 || inc.DAOverReserveWei == nil {
 		t.Fatal("durable signed-version DA reconciliation missing", reserved, inc)
+	}
+	// The replay server uses this delivery's actual OpenTime. Its predicted
+	// execution context can therefore be compared with the signed input.
+	if reserved.DA.Parent != open.Parent.BlockID || reserved.DA.ProtocolVersion != open.ProtocolVersion ||
+		reserved.DA.ExecutionTime != open.ExecutionTime || result.Record.Intent.ProtocolVersion != open.ProtocolVersion {
+		t.Fatal("delivery reservation differs from the signed execution context", reserved.DA)
 	}
 	wantOver := new(big.Int).Sub(workerReceipt.DAFee, reserved.DA.ReserveWei)
 	if wantOver.Sign() < 0 {

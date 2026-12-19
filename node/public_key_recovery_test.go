@@ -44,7 +44,7 @@ func TestActivePublicKeyGate(t *testing.T) {
 	if _, err := f.n.Produce(t.Context(), &f.clock, f.val, f.seq, protocol.Input{BidGwei: 1}); !errors.Is(err, storage.ErrPublicKeyUnavailable) || f.n.Head() != parent {
 		t.Fatalf("production with an unavailable validator key: %v", err)
 	}
-	header := protocol.SignedHeader{Header: protocol.ResultHeader{NetworkID: f.n.profile.Instance, Height: parent.H + 1, ParentID: parent.BlockID}}
+	header := protocol.SignedHeader{Header: protocol.ResultHeader{NetworkInstanceID: f.n.image.NetworkInstanceID(), Height: parent.H + 1, ParentID: parent.BlockID}}
 	header.Signature = auctionTestSignature(t, f.val, protocol.ResultSigning, &header.Header)
 	if err := f.n.round().AuthenticateNextHeader(header); !errors.Is(err, storage.ErrPublicKeyUnavailable) || errors.Is(err, consensus.ErrInvalidSignedHeader) {
 		t.Fatalf("missing key should stop signature authentication without blaming the peer: %v", err)

@@ -21,8 +21,8 @@ import (
 	"github.com/metisl2/metis/sdk/bridgeclient"
 )
 
-// The immutable objects and expected MessageIDs were captured from the H7
-// and H17 Accepted records and ordinary Ethereum deliveries of the Generic gate.
+// The immutable objects and expected MessageIDs are captured from the two
+// Accepted checkpoints and ordinary Ethereum deliveries of the Generic gate.
 func TestDiscoverRange(t *testing.T) {
 	var v struct {
 		Source                                            bridge.SourceDomain

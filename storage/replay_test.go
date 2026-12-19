@@ -40,7 +40,7 @@ func TestCanonicalHistoryStorage(t *testing.T) {
 			batch := db.NewBatch()
 			defer batch.Close()
 			var signed *protocol.Record
-			network := protocol.NetworkInstanceID(replay.Open.Instance)
+			network := protocol.NetworkInstanceID(replay.Open.NetworkInstanceID)
 			if native {
 				signed = record
 				store := NewPublicKeyStore(db, network)

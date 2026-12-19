@@ -24,7 +24,7 @@ func TestSigningRetirementRestart(t *testing.T) {
 	backend := operator.Backend()
 	dir := t.TempDir()
 	open := func() *signer.Signer {
-		s, err := signer.Open(dir, backend, operator.PublicKey(), l1source.ArchivedFacts{})
+		s, err := signer.Open(dir, backend, operator.PublicKey(), l1source.ArchivedFacts{}, testkeys.Schedule)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -47,8 +47,8 @@ func TestSigningRetirementRestart(t *testing.T) {
 	if h != 1 {
 		t.Fatal("fixture must start at genesis")
 	}
-	network := protocol.NetworkInstanceID(r.Open.Instance)
-	a := signer.SigningRetirement{NetworkInstanceID: r.Open.Instance, KeyID: common.Hash(operator.PublicKey().ID(network)), Through: h, LastBlockID: common.Hash{3}, AcceptedID: common.Hash{4}}
+	network := protocol.NetworkInstanceID(r.Open.NetworkInstanceID)
+	a := signer.SigningRetirement{NetworkInstanceID: r.Open.NetworkInstanceID, KeyID: common.Hash(operator.PublicKey().ID(network)), Through: h, LastBlockID: common.Hash{3}, AcceptedID: common.Hash{4}}
 	load := func(uint64) (protocol.ReplayRecord, error) { return r, nil }
 	verify := func(v signer.SigningRetirement) error {
 		if v != a {
@@ -68,7 +68,7 @@ func TestSigningRetirementRestart(t *testing.T) {
 	losing := r.Winner.Bid
 	losing.SequencerKeyID = operator.PublicKey().ID(network)
 	losing.Amount++
-	if _, err = s.SignBid(t.Context(), &r.Open, &losing, nil, clock(r.Open.BidDeadline)); err != nil {
+	if _, err = s.SignBid(t.Context(), &r.Open, nil, &losing, nil, clock(r.Open.BidDeadline)); err != nil {
 		t.Fatal(err)
 	}
 	conflict := r
@@ -87,7 +87,7 @@ func TestSigningRetirementRestart(t *testing.T) {
 	dispatchDuringRetirement := func(v signer.SigningRetirement) error {
 		go func() {
 			close(started)
-			_, err := s.SignBid(t.Context(), &r.Open, &racing, nil, clock(r.Open.BidDeadline))
+			_, err := s.SignBid(t.Context(), &r.Open, nil, &racing, nil, clock(r.Open.BidDeadline))
 			finished <- err
 		}()
 		<-started
@@ -123,6 +123,9 @@ func TestSigningRetirementRestart(t *testing.T) {
 	if body, _, err := s.Intent(h, protocol.BidSigning, r.Open.Attempt, losing.Amount); err != nil || body != nil {
 		t.Fatal("closed unselected bid remains", err)
 	}
+	if err := s.CheckBidOpen(&r.Open, nil); !errors.Is(err, storage.ErrConflictingSigningIntent) {
+		t.Fatal("retired Bid still has a usable Open", err)
+	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +156,7 @@ func TestSigningRetirementRestart(t *testing.T) {
 	}{
 		{"Open", func() (protocol.NativeSignature, error) { return s.SignOpen(t.Context(), &r.Open, nil) }},
 		{"Bid", func() (protocol.NativeSignature, error) {
-			return s.SignBid(t.Context(), &r.Open, &protocol.Bid{}, nil, clock(0))
+			return s.SignBid(t.Context(), &r.Open, nil, &protocol.Bid{}, nil, clock(0))
 		}},
 		{"Selection", func() (protocol.NativeSignature, error) {
 			sig, _, err := s.SignSelection(t.Context(), &r.Open, &r.Selection, nil, clock(0))

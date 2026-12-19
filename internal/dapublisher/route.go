@@ -18,10 +18,9 @@ type settlementView struct {
 	Chain     *params.ChainConfig
 	FromBlock uint64
 	da.SettlementTarget
-	Network                               common.Hash
-	Execution                             string
-	Implementation                        common.Address
-	ProxyCodeHash, ImplementationCodeHash common.Hash
+	Network       common.Hash
+	Execution     string
+	ProxyCodeHash common.Hash
 }
 
 func readSettlementView(ctx context.Context, route string, img *genesis.Image) (settlementView, error) {
@@ -31,7 +30,7 @@ func readSettlementView(ctx context.Context, route string, img *genesis.Image) (
 	}
 	return settlementView{
 		Chain: img.SourceAuthority().Chain, Head: cut.ExecutionHead, FromBlock: cut.FromBlock, SettlementTarget: cut.Target(),
-		Network: cut.Network, Execution: cut.Execution, Implementation: cut.Implementation,
-		ProxyCodeHash: cut.ProxyCodeHash, ImplementationCodeHash: cut.ImplementationCodeHash,
+		Network: cut.Network, Execution: cut.Execution,
+		ProxyCodeHash: cut.ProxyCodeHash,
 	}, nil
 }

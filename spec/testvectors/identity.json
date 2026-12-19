@@ -6,10 +6,10 @@
   ],
   "invalid_lengths": [0,31,33],
   "bindings": [
-    {"network":"ascending","protocol":"high_bit","execution":"zero","same_network":true,"same_profile":true},
-    {"network":"high_bit","protocol":"high_bit","execution":"zero","same_network":false,"same_profile":true},
-    {"network":"ascending","protocol":"zero","execution":"zero","same_network":true,"same_profile":false},
-    {"network":"ascending","protocol":"high_bit","execution":"ascending","same_network":true,"same_profile":false},
-    {"network":"ascending","protocol":"zero","execution":"high_bit","same_network":true,"same_profile":false}
+    {"network":"ascending","protocolVersion":1,"same_network":true,"same_version":true},
+    {"network":"high_bit","protocolVersion":1,"same_network":false,"same_version":true},
+    {"network":"ascending","protocolVersion":2,"same_network":true,"same_version":false},
+    {"network":"high_bit","protocolVersion":2,"same_network":false,"same_version":false},
+    {"network":"ascending","protocolVersion":4294967295,"same_network":true,"same_version":false}
   ]
 }

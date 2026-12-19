@@ -30,7 +30,7 @@ type Witness struct {
 }
 
 func (w *Witness) NativeParent(image *genesis.Image) (state.BidState, error) {
-	var s state.BidState
+	s := state.BidState{Schedule: image.Schedule}
 	if len(w.NativeValues) == 0 || len(w.NativeValues) > 1+state.MaxFrontierLeaves {
 		return s, errors.New("missing or excessive native witness values")
 	}
@@ -54,7 +54,7 @@ func (w *Witness) NativeParent(image *genesis.Image) (state.BidState, error) {
 		s.Members[last] = row.Member
 	}
 	var err error
-	s.Tree, err = state.OpenFrontier(protocol.NetworkInstanceID(image.ConsensusProfile().Instance), state.ConsensusStateRoot(w.Parent.ConsensusRoot), w.Proof)
+	s.Tree, err = state.OpenFrontier(protocol.NetworkInstanceID(image.NetworkInstanceID()), state.ConsensusStateRoot(w.Parent.ConsensusRoot), w.Proof)
 	if err != nil {
 		return s, err
 	}
@@ -117,7 +117,7 @@ type WitnessResult struct {
 // the headers, code and trie nodes carried in the execution witness.
 func (round Round) VerifyWitness(ctx context.Context, r *protocol.Record, encoded []byte, headers func(ethdb.Database) core.ChainContext) (WitnessResult, error) {
 	return round.withWitness(encoded, headers, func(isolated Round) (VerifiedResult, error) {
-		return isolated.Verify(ctx, r, protocol.BlockIDDomain(round.Image.ConsensusProfile().BlockDomain))
+		return isolated.Verify(ctx, r)
 	})
 }
 
@@ -125,7 +125,7 @@ func (round Round) VerifyWitness(ctx context.Context, r *protocol.Record, encode
 // Publication requires independently closing the entire signature journal.
 func (round Round) ReplayProofWitness(ctx context.Context, r *protocol.ReplayRecord, encoded []byte, headers func(ethdb.Database) core.ChainContext) (WitnessResult, error) {
 	return round.withWitness(encoded, headers, func(isolated Round) (VerifiedResult, error) {
-		return isolated.ReplayAccepted(ctx, r, protocol.BlockIDDomain(round.Image.ConsensusProfile().BlockDomain))
+		return isolated.ReplayAccepted(ctx, r)
 	})
 }
 

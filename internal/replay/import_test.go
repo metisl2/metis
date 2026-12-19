@@ -23,7 +23,6 @@ func TestReadBatchIndexedBlobMismatch(t *testing.T) {
 	v, err := jsonfile.Read[struct {
 		Manifest            da.BatchManifest
 		BlobVersionedHashes []common.Hash
-		BlockDomain         common.Hash
 	}](filepath.Join(fixture, "manifest.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -42,18 +41,18 @@ func TestReadBatchIndexedBlobMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	domain := protocol.BlockIDDomain(v.BlockDomain)
+	schedule := v1Schedule
 	path := filepath.Join(dir, "0.blob")
 	if err := os.WriteFile(path, make([]byte, len(data)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := readBatch(dir, domain); !errors.Is(err, da.BlobMismatch(0)) {
+	if _, _, err := readBatch(dir, schedule); !errors.Is(err, da.BlobMismatch(0)) {
 		t.Fatalf("wrong carrier did not identify the Blob to retry: %v", err)
 	}
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, records, err := readBatch(dir, domain); err != nil || len(records) != 1 {
+	if _, records, err := readBatch(dir, schedule); err != nil || len(records) != 1 {
 		t.Fatalf("recovery with the original Blob: %v", err)
 	}
 }
@@ -91,7 +90,7 @@ func TestSnapshotBatchReplayCursor(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	records, err := da.RecoverBatch(p.Manifest, blobs, protocol.BlockIDDomain(img.ConsensusProfile().BlockDomain))
+	records, err := da.RecoverBatch(p.Manifest, blobs, img.Schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,3 +100,5 @@ func TestSnapshotBatchReplayCursor(t *testing.T) {
 		t.Fatalf("pre-anchor batch advanced replay: rows %q, error %v", cursorRows.Bytes(), err)
 	}
 }
+
+var v1Schedule, _ = protocol.NewSchedule(protocol.ProtocolV1, 0, nil)

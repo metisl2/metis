@@ -10,10 +10,10 @@ interface IProofVerifier {
     function verify(bytes calldata publicValues, bytes calldata proof) external view returns (bool);
 }
 
-/// @notice Production adapter for a fixed and audited Settlement Profile.
-interface IProfiledProofVerifier is IProofVerifier {
-    /// @notice Identify the profile the adapter actually verifies.
-    function profileID() external view returns (bytes32);
+/// @notice Production adapter for a fixed and audited Settlement configuration.
+interface ISettlementVerifier is IProofVerifier {
+    /// @notice Identify the configuration the adapter actually verifies.
+    function proofConfigHash() external view returns (bytes32);
 }
 
 /// @dev Require the exact ABI encoding of a successful boolean response.

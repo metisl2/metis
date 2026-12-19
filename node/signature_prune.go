@@ -41,18 +41,21 @@ func (n *History) SignatureProgress() (SignatureProgress, error) {
 	return p, err
 }
 
+// SignatureArchiveReceipt records the archives that covered one finalized
+// settlement. Its key is the Accepted record's commitment to the ordered list
+// of Batch IDs, including when that list contains just one Batch.
 type SignatureArchiveReceipt struct {
-	BatchID, AcceptedID    common.Hash
-	StartHeight, EndHeight uint64
-	FailureDomains         [2]string
+	BatchCommitment, AcceptedID common.Hash
+	StartHeight, EndHeight      uint64
+	FailureDomains              [2]string
 }
 
 func archiveReceiptKey(id common.Hash) []byte {
 	return append([]byte("signature-archive-coverage/"), id[:]...)
 }
 
-func (n *History) SignatureArchiveReceipt(batch common.Hash) (*SignatureArchiveReceipt, error) {
-	key := archiveReceiptKey(batch)
+func (n *History) SignatureArchiveReceipt(commitment common.Hash) (*SignatureArchiveReceipt, error) {
+	key := archiveReceiptKey(commitment)
 	has, err := n.cl.Has(key)
 	if err != nil || !has {
 		return nil, err
@@ -83,8 +86,16 @@ func (n *History) SignatureReleaseCheckpoint() (protocol.FinalizedRange, common.
 	if err := json.Unmarshal(raw, &f); err != nil {
 		return f.Record, common.Hash{}, err
 	}
-	id, err := f.Manifest.ID()
-	if err != nil || f.Route == (common.Hash{}) || f.Manifest.NetworkInstanceID != n.profile.Instance || f.Record.BatchID != id || f.Record.ID != p.AcceptedID || f.Record.RegisteredID == (common.Hash{}) || f.Record.Head.BlockID != f.Manifest.LastBlockID || f.Manifest.EndHeight != p.Through || f.Record.Head.H != p.Through || f.Record.Outbox == nil {
+	_, last, err := f.span()
+	if err != nil ||
+		f.Route == (common.Hash{}) ||
+		last.NetworkInstanceID != n.image.NetworkInstanceID() ||
+		f.Record.ID != p.AcceptedID ||
+		f.Record.RegisteredID == (common.Hash{}) ||
+		f.Record.Head.BlockID != last.LastBlockID ||
+		last.EndHeight != p.Through ||
+		f.Record.Head.H != p.Through ||
+		f.Record.Outbox == nil {
 		return protocol.FinalizedRange{}, common.Hash{}, errors.New("invalid retained signature release checkpoint")
 	}
 	installed, err := n.Records().InstalledHeadAt(p.Through)
@@ -100,12 +111,18 @@ func (n *History) SignatureReleaseCheckpoint() (protocol.FinalizedRange, common.
 
 // PruneSignatureBatch is called under the coordinator after independent full
 // recovery from both configured archives and reconciliation of local duties.
+// It releases the heights of one settlement together: the watermark never
+// rests between two Batches that one Accepted record covers.
 func (n *Node) PruneSignatureBatch(ctx context.Context, coverage da.RecoveryCoverage, window uint64) error {
-	m, id, archives := coverage.Batch()
+	s, id, archives := coverage.Settlement()
 	p, err := n.SignatureProgress()
 	if err != nil {
 		return err
 	}
+	if s.Check() != nil {
+		return errors.New("ineligible signature pruning range")
+	}
+	m := s.Span()
 	if archives[0] == "" || archives[1] == "" || archives[0] == archives[1] || id == (common.Hash{}) || m.StartHeight == 0 || m.EndHeight < m.StartHeight || n.Records().FirstRecord() == 0 || m.StartHeight-1 != max(p.Through, n.Records().FirstRecord()-1) || m.EndHeight > n.head.H || n.head.H-m.EndHeight < window {
 		return errors.New("ineligible signature pruning range")
 	}
@@ -127,8 +144,14 @@ func (n *Node) PruneSignatureBatch(ctx context.Context, coverage da.RecoveryCove
 	if err = json.Unmarshal(raw, &cert); err != nil {
 		return err
 	}
-	batchID, err := m.ID()
-	if err != nil || cert.Manifest != m || cert.Record.BatchID != batchID || cert.Record.ID != id || cert.Route == (common.Hash{}) || cert.Record.Outbox == nil || cert.Record.RegisteredID == (common.Hash{}) {
+	commitment, err := s.ID()
+	if err != nil ||
+		!cert.Manifests.Equal(s) ||
+		cert.Record.BatchCommitment != commitment ||
+		cert.Record.ID != id ||
+		cert.Route == (common.Hash{}) ||
+		cert.Record.Outbox == nil ||
+		cert.Record.RegisteredID == (common.Hash{}) {
 		return errors.New("retained certificate differs from pruning target")
 	}
 	rows := n.cl.NewBatch()
@@ -149,11 +172,11 @@ func (n *Node) PruneSignatureBatch(ctx context.Context, coverage da.RecoveryCove
 	if err != nil {
 		return err
 	}
-	receipt, err := json.Marshal(SignatureArchiveReceipt{BatchID: batchID, AcceptedID: id, StartHeight: m.StartHeight, EndHeight: m.EndHeight, FailureDomains: archives})
+	receipt, err := json.Marshal(SignatureArchiveReceipt{BatchCommitment: commitment, AcceptedID: id, StartHeight: m.StartHeight, EndHeight: m.EndHeight, FailureDomains: archives})
 	if err != nil {
 		return err
 	}
-	if err := rows.Put(archiveReceiptKey(batchID), receipt); err != nil {
+	if err := rows.Put(archiveReceiptKey(commitment), receipt); err != nil {
 		return err
 	}
 	if err := rows.Put([]byte(signaturePruneKey), raw); err != nil {
@@ -214,7 +237,7 @@ func (n *Node) releaseHeight(rows ethdb.Batch, h uint64, id common.Hash, p *Sign
 		return err
 	}
 	for _, ref := range refs {
-		count, err := storage.ReleaseKeyRevealPoP(n.cl, rows, protocol.NetworkInstanceID(n.profile.Instance), ref, h)
+		count, err := storage.ReleaseKeyRevealPoP(n.cl, rows, protocol.NetworkInstanceID(n.image.NetworkInstanceID()), ref, h)
 		if err != nil {
 			return err
 		}
@@ -241,7 +264,7 @@ func (n *Node) releasablePoPs(replay *protocol.ReplayRecord) ([]protocol.KeyReve
 			return nil, err
 		}
 		if _, queued := n.runtime.keyReveals[ref]; queued || ok && req.Status == state.PendingKey {
-			return nil, errors.New("pending key reveal pins signature batch")
+			return nil, errors.New("pending key reveal pins signatures in the settlement range")
 		}
 		refs = append(refs, ref)
 	}
@@ -300,11 +323,15 @@ func (n *Node) CheckSignaturePins(start, end uint64) error {
 }
 
 func (n *Node) ReconcileSigningBatch(s *rolesigner.Signer, coverage da.RecoveryCoverage, window uint64, retire bool) error {
-	m, accepted, _ := coverage.Batch()
+	settled, accepted, _ := coverage.Settlement()
+	if settled.Check() != nil {
+		return errors.New("ineligible signer retirement range")
+	}
+	m := settled.Span()
 	if accepted == (common.Hash{}) || m.EndHeight > n.head.H || n.head.H-m.EndHeight < window {
 		return errors.New("ineligible signer retirement range")
 	}
-	a := rolesigner.SigningRetirement{NetworkInstanceID: n.profile.Instance, KeyID: common.Hash(s.Key().ID(protocol.NetworkInstanceID(n.profile.Instance))), Through: m.EndHeight, LastBlockID: m.LastBlockID, AcceptedID: accepted}
+	a := rolesigner.SigningRetirement{NetworkInstanceID: n.image.NetworkInstanceID(), KeyID: common.Hash(s.Key().ID(protocol.NetworkInstanceID(n.image.NetworkInstanceID()))), Through: m.EndHeight, LastBlockID: m.LastBlockID, AcceptedID: accepted}
 	if err := n.CheckSignaturePins(m.StartHeight, m.EndHeight); err != nil {
 		return err
 	}
@@ -324,6 +351,6 @@ func (n *History) CompactSignatureHistory(start, end uint64) (int64, error) {
 		if err := n.cl.Compact(storage.SignatureSidecarKey(start), append(storage.SignatureSidecarKey(end), 0)); err != nil {
 			return err
 		}
-		return storage.CompactKeyRevealPoPs(n.cl, protocol.NetworkInstanceID(n.profile.Instance))
+		return storage.CompactKeyRevealPoPs(n.cl, protocol.NetworkInstanceID(n.image.NetworkInstanceID()))
 	})
 }

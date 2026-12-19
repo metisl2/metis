@@ -252,7 +252,7 @@ func (s *HistoryServer) replayObject(height uint64) (*HistoryObject, error) {
 
 // FetchReplayRecord checks the transport identity and requested header endpoints.
 // Installation still requires historical authentication and execution.
-func (h *Host) FetchReplayRecord(ctx context.Context, from peer.ID, q ReplayRecordRequest, domain protocol.BlockIDDomain) (*protocol.ReplayRecord, error) {
+func (h *Host) FetchReplayRecord(ctx context.Context, from peer.ID, q ReplayRecordRequest) (*protocol.ReplayRecord, error) {
 	raw, err := protocol.MarshalSSZ(&q)
 	if err != nil {
 		return nil, err
@@ -288,7 +288,7 @@ func (h *Host) FetchReplayRecord(ctx context.Context, from peer.ID, q ReplayReco
 	if err != nil {
 		return nil, err
 	}
-	if r.Header.Height != q.Height || r.Header.NetworkID != h.instance || r.Header.ParentID != q.Parent || r.Header.BodyRoot != body || common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root), domain)) != q.BlockID {
+	if r.Header.Height != q.Height || r.Header.NetworkInstanceID != h.instance || r.Header.ParentID != q.Parent || r.Header.BodyRoot != body || common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root))) != q.BlockID {
 		return nil, ErrInvalidBundle
 	}
 	return &r, nil

@@ -6,12 +6,15 @@ import (
 	"fmt"
 
 	"github.com/ethereum/go-ethereum/common"
+
+	"github.com/metisl2/metis/protocol"
 )
 
 // TileSpace binds coordinates to the historical commitment and data format.
 type TileSpace struct {
-	Profile, Tree common.Hash
-	Epoch         uint64
+	TileFormatVersion protocol.TileFormatVersion
+	Tree              common.Hash
+	Epoch             uint64
 }
 
 type Tile struct {
@@ -21,11 +24,14 @@ type Tile struct {
 }
 
 func (t Tile) Path(s TileSpace) (string, error) {
+	if s.TileFormatVersion != TileFormatV1 {
+		return "", errors.New("unsupported tile format version")
+	}
 	if t.Level >= Depth || t.Level%TileHeight != 0 || t.Width == 0 || t.Width > TileCapacity ||
 		t.Index >= (uint64(1)<<(Depth-t.Level))/TileCapacity {
 		return "", errors.New("invalid tile coordinate")
 	}
-	path := fmt.Sprintf("v1/tiles/%s/%s/%d/%d/%d", s.Profile.Hex(), s.Tree.Hex(), s.Epoch, t.Level, t.Index)
+	path := fmt.Sprintf("v1/tiles/%d/%s/%d/%d/%d", s.TileFormatVersion, s.Tree.Hex(), s.Epoch, t.Level, t.Index)
 	if t.Width != TileCapacity {
 		path += fmt.Sprintf(".p/%d", t.Width)
 	}

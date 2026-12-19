@@ -18,6 +18,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/metisl2/metis/protocol"
+
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
@@ -48,12 +50,12 @@ type Domain struct {
 const CancelPurpose = "cancel"
 
 type Intent struct {
-	Publication   *Publication `json:",omitempty"`
-	Cancels       common.Hash
-	Purpose       string
-	Authorization common.Hash
-	Profile       common.Hash
-	Messages      []common.Hash
+	Publication     *Publication `json:",omitempty"`
+	Cancels         common.Hash
+	Purpose         string
+	Authorization   common.Hash
+	ProtocolVersion protocol.ProtocolVersion
+	Messages        []common.Hash
 }
 
 // View is selected by the caller's authenticated canonical chain reader.
@@ -282,7 +284,7 @@ func (d Domain) validOutstanding(signer types.Signer, n uint64, r Record, j int,
 		if j == 0 || r.Intent.Publication != nil || v.Authorization == i.Authorization || *tx.To() != d.Sender || tx.Value().Sign() != 0 || len(tx.Data()) != 0 {
 			return false
 		}
-		i = Intent{Purpose: CancelPurpose, Cancels: r.ID, Authorization: v.Authorization, Profile: i.Profile, Messages: i.Messages}
+		i = Intent{Purpose: CancelPurpose, Cancels: r.ID, Authorization: v.Authorization, ProtocolVersion: i.ProtocolVersion, Messages: i.Messages}
 	} else if v.Authorization != i.Authorization || v.Purpose != i.Purpose || v.IntentID != r.ID {
 		return false
 	}
@@ -1029,7 +1031,7 @@ func (m *Manager) Cancel(ctx context.Context, view View, nonce uint64, original,
 // CancellationRequest constructs the same zero-value self-transfer for
 // read-only preflight and submission under the original intent.
 func (m *Manager) CancellationRequest(rec Record, nonce uint64, authorization common.Hash, q Quote) (Intent, *types.Transaction) {
-	cancel := Intent{Purpose: CancelPurpose, Cancels: rec.ID, Authorization: authorization, Profile: rec.Intent.Profile, Messages: rec.Intent.Messages}
+	cancel := Intent{Purpose: CancelPurpose, Cancels: rec.ID, Authorization: authorization, ProtocolVersion: rec.Intent.ProtocolVersion, Messages: rec.Intent.Messages}
 	tx := types.NewTx(&types.DynamicFeeTx{ChainID: m.domain.ChainID, Nonce: nonce, Gas: params.TxGas, GasFeeCap: q.Fee, GasTipCap: q.Tip, To: &m.domain.Sender})
 	return cancel, tx
 }
@@ -1082,7 +1084,8 @@ func (m *Manager) validateRequest(n uint64, intent Intent, tx *types.Transaction
 	if v.Sign() != 0 || r.Sign() != 0 || s.Sign() != 0 {
 		return errors.New("expected unsigned request")
 	}
-	if intent.Purpose == "" || intent.Authorization == (common.Hash{}) || intent.Profile == (common.Hash{}) || (tx.Type() == types.DynamicFeeTxType && (len(intent.Messages) == 0 || intent.Publication != nil)) {
+	if intent.Purpose == "" || intent.Authorization == (common.Hash{}) || (tx.Type() == types.DynamicFeeTxType && (intent.ProtocolVersion == 0 || len(intent.Messages) == 0 || intent.Publication != nil)) ||
+		(tx.Type() == types.BlobTxType && intent.ProtocolVersion != 0) {
 		return errors.New("incomplete transaction intent")
 	}
 	if tx.Type() == types.BlobTxType {
@@ -1411,7 +1414,7 @@ func (m *Manager) authorizedReservation(ctx context.Context, view View, intent I
 	if err != nil {
 		return approvedSpend{}, err
 	}
-	if q == nil || (tx.Type() == types.DynamicFeeTxType) != (q.DA != nil) {
+	if q == nil || (tx.Type() == types.DynamicFeeTxType) != (q.DA != nil) || (q.DA != nil && q.DA.ProtocolVersion != intent.ProtocolVersion) {
 		return approvedSpend{}, errors.New("missing approval or wrong fee evidence")
 	}
 	risk, err := reservation(tx, q.DA)

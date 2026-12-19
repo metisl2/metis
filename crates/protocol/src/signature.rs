@@ -1,13 +1,11 @@
-use alloy_primitives::B256;
+use crate::ProtocolVersion;
 use alloy_rlp::RlpDecodable;
-use ml_dsa::{KeyInit, MlDsa65, Signature as MlDsaSignature, Verifier, VerifyingKey};
-use serde::Deserialize;
+use ml_dsa::{KeyInit, KeySizeUser, MlDsa65, Signature as MlDsaSignature, Verifier, VerifyingKey};
 use ssz_derive::{Decode, Encode};
 use ssz_types::{
     VariableList,
     typenum::{U8192, U65536, Unsigned},
 };
-use std::{collections::BTreeMap, sync::LazyLock};
 use tree_hash_derive::TreeHash;
 
 pub const ML_DSA_65_ALGORITHM: u16 = 1;
@@ -32,59 +30,22 @@ impl SigningKey {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Algorithm {
-    public_key_bytes: usize,
-    signature_bytes: usize,
-    proof_of_possession_bytes: usize,
-}
-
-#[derive(Deserialize)]
-struct Registry {
-    algorithms: BTreeMap<u16, Algorithm>,
-    profiles: BTreeMap<B256, Vec<u16>>,
-}
-
-static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
-    let registry: Registry =
-        serde_json::from_str(include_str!("../../../protocol/signature-policy.json"))
-            .expect("embedded native signature policy");
-    let spec = &registry.algorithms[&ML_DSA_65_ALGORITHM];
-    assert_eq!(
-        (
-            spec.public_key_bytes,
-            spec.signature_bytes,
-            spec.proof_of_possession_bytes
-        ),
-        (1952, 3309, 3309)
-    );
-    assert!(
-        registry
-            .profiles
-            .values()
-            .flatten()
-            .all(|&id| id == ML_DSA_65_ALGORITHM)
-    );
-    registry
-});
-
 pub struct SignaturePolicy(&'static [u16]);
 
 pub fn public_key_size(algorithm: u16) -> Option<usize> {
-    REGISTRY
-        .algorithms
-        .get(&algorithm)
-        .map(|spec| spec.public_key_bytes)
+    match algorithm {
+        ML_DSA_65_ALGORITHM => Some(VerifyingKey::<MlDsa65>::key_size()),
+        _ => None,
+    }
 }
 
 impl SignaturePolicy {
-    pub fn for_profile(profile: [u8; 32]) -> anyhow::Result<Self> {
-        let algorithms = REGISTRY
-            .profiles
-            .get(&B256::from(profile))
-            .ok_or_else(|| anyhow::anyhow!("unknown native signature profile"))?;
-        Ok(Self(algorithms))
+    pub fn signing(version: ProtocolVersion) -> anyhow::Result<Self> {
+        Ok(Self(version.rules()?.signing_algorithms))
+    }
+
+    pub fn enrollment(version: ProtocolVersion) -> anyhow::Result<Self> {
+        Ok(Self(version.rules()?.enrollment_algorithms))
     }
 
     pub fn allows(&self, algorithm: u16) -> bool {
@@ -106,10 +67,6 @@ impl SignaturePolicy {
 
     pub fn verify(&self, key: &SigningKey, digest: &[u8; 32], raw: &[u8]) -> bool {
         if !self.allows(key.algorithm) {
-            return false;
-        }
-        let spec = &REGISTRY.algorithms[&key.algorithm];
-        if key.public_key.len() != spec.public_key_bytes || raw.len() != spec.signature_bytes {
             return false;
         }
         match key.algorithm {
@@ -136,6 +93,63 @@ mod tests {
     use tree_hash::TreeHash as _;
 
     #[test]
+    fn native_signature_spec() -> anyhow::Result<()> {
+        let spec: serde_json::Value =
+            serde_json::from_str(include_str!("../../../spec/protocol/signatures.json"))?;
+        let algorithm = &spec["algorithms"][ML_DSA_65_ALGORITHM.to_string()];
+        let signature_bytes = size_of::<ml_dsa::EncodedSignature<MlDsa65>>();
+        assert_eq!(
+            algorithm["publicKeyBytes"],
+            public_key_size(ML_DSA_65_ALGORITHM).unwrap()
+        );
+        assert_eq!(algorithm["signatureBytes"], signature_bytes);
+        assert_eq!(algorithm["proofOfPossessionBytes"], signature_bytes);
+        let version = ProtocolVersion::V1;
+        assert_eq!(
+            spec["versions"][version.0.to_string()],
+            serde_json::json!({
+                "signingAlgorithms": SignaturePolicy::signing(version)?.0,
+                "enrollmentAlgorithms": SignaturePolicy::enrollment(version)?.0,
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn historical_signers_survive_enrollment_retirement() -> anyhow::Result<()> {
+        let record = crate::normal::ReplayRecord::decode_canonical(include_bytes!(
+            "../../../spec/testvectors/normal.ssz"
+        ))?;
+        let original = SignaturePolicy::signing(record.open.protocol_version)?;
+        // An upgrade stops new bindings while incumbent keys keep signing.
+        let signing = SignaturePolicy(&[ML_DSA_65_ALGORITHM]);
+        let enrollment = SignaturePolicy(&[]);
+        let statements = record.replay_inputs().auth_statements()?;
+        assert_eq!(statements.len(), 2);
+        for ((statement, key), signature) in statements
+            .iter()
+            .zip(&record.signer_keys)
+            .zip(record.signatures())
+        {
+            let network = record.open.network_instance_id;
+            assert_eq!(key.id(network), statement.key_id);
+            assert!(original.verify(key, &statement.digest, signature));
+            assert!(signing.verify(key, &statement.digest, signature));
+            assert!(!enrollment.validate_public_key(
+                network,
+                key.algorithm,
+                statement.key_id,
+                &key.public_key
+            ));
+            let mut wrong = key.clone();
+            wrong.algorithm = 0;
+            assert_ne!(wrong.id(network), statement.key_id);
+            assert!(!original.verify(&wrong, &statement.digest, signature));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn shared_key_record_and_proof() {
         let v: serde_json::Value = serde_json::from_str(include_str!(
             "../../../spec/testvectors/native-signatures.json"
@@ -155,10 +169,16 @@ mod tests {
         };
         let digest = bytes(&pop["digest"]).try_into().unwrap();
         let mut sig = bytes(&pop["proof"]);
-        let policy =
-            SignaturePolicy::for_profile(bytes(&pop["profile"]).try_into().unwrap()).unwrap();
-        assert!(SignaturePolicy::for_profile([0; 32]).is_err());
+        let policy = SignaturePolicy::enrollment(
+            serde_json::from_value(pop["protocolVersion"].clone()).unwrap(),
+        )
+        .unwrap();
+        assert!(SignaturePolicy::signing(ProtocolVersion(0)).is_err());
+        assert!(SignaturePolicy::enrollment(ProtocolVersion(0)).is_err());
         assert!(policy.verify(&key, &digest, &sig));
+        let mut short_key = key.clone();
+        short_key.public_key = VariableList::new(key.public_key[1..].to_vec()).unwrap();
+        assert!(!policy.verify(&short_key, &digest, &sig));
         assert!(!SignaturePolicy(&[]).verify(&key, &digest, &sig));
         key.algorithm = 258;
         assert!(!policy.verify(&key, &digest, &sig));

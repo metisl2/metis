@@ -39,7 +39,6 @@ contract ProtectedGenericTest is SignedTransaction {
             bytes32(uint256(4)),
             bytes32(uint256(5)),
             1,
-            1,
             B.Direction.MetisToEthereum
         );
         domain = B.domain(descriptor);
@@ -149,6 +148,14 @@ contract ProtectedGenericTest is SignedTransaction {
         dispatcher.pauseDelivery(false);
         batch.roots[0].authenticationEvidence = "";
         batch.roots[0].identity.outboxInstanceId ^= bytes32(uint256(1));
+        vm.expectRevert(GenericDelivery.InvalidDelivery.selector);
+        dispatcher.executeMessages(batch);
+        batch.roots[0].identity = root;
+        batch.roots[0].identity.bridgeVersion = 2;
+        vm.expectRevert(GenericDelivery.InvalidDelivery.selector);
+        dispatcher.executeMessages(batch);
+        batch.roots[0].identity = root;
+        batch.roots[0].identity.epochCapacity++;
         vm.expectRevert(GenericDelivery.InvalidDelivery.selector);
         dispatcher.executeMessages(batch);
         batch.roots[0].identity = root;

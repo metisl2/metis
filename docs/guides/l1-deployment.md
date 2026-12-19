@@ -15,13 +15,18 @@ Prepare the approved fresh Genesis directory as described in [Genesis and Local 
   "owner": "<L1 business owner>",
   "upgradeOwner": "<independent proxy upgrade owner>",
   "historyInstance": "<bytes32>",
-  "historyProfile": "<bytes32>",
-  "settlementProfile": "<approved production Profile ID>",
   "settlementProgram": {
     "aggregationProgramID": "<bytes32>",
     "childProgramsCommitment": "<bytes32>",
     "verificationKeyCommitment": "<bytes32>",
     "backendJournalSchema": "<bytes32>"
+  },
+  "guestHistory": {
+    "genesisHash": "<Ethereum execution genesis hash>",
+    "historyVersion": 1,
+    "gloasEpoch": "<approved decimal epoch>",
+    "slotsPerEpoch": 32,
+    "settlementProgramCommitment": "<approved bytes32>"
   },
   "rangeVerifier": {"address": "<address>", "codeHash": "<approved runtime keccak256>"},
   "publishers": ["<DA publisher>"],
@@ -29,24 +34,54 @@ Prepare the approved fresh Genesis directory as described in [Genesis and Local 
 }
 ```
 
-The Profile commits to the approved program, source schedule, HistoryRegistry proxy and Ethereum genesis hash. For a starting deployer nonce `n`, predict the Registry implementation at `n` and the proxy at `n + 1`. Use the proxy in the [canonical Profile encoding](../design/contracts/settlement.md#72-production-profile-binding). Pin the reviewed Range adapter and check its `profileID()`. Recompute the Profile and approve a matching adapter if the proxy, its configuration, source schedule, program or journal changes. The external production delivery and [real proof gate](../release.md#release-gates) precede target deployment.
+Use `cast nonce "$DEPLOYER" --block pending --rpc-url "$L1_RPC_URL"` for the starting nonce. For nonce `n`, predict the Registry implementation at `n` and its proxy at `n + 1`. Run `node tools/deployment/l1.mjs derive settlement.json` with the Genesis package, deployment nonce and program inputs. You can omit `rangeVerifier` during this offline step. The command prints `predictedHistoryRegistry`, `settlementProgramCommitment`, `scheduleCommitment` and `proofConfigHash`.
 
-Use `cast nonce "$DEPLOYER" --block pending --rpc-url "$L1_RPC_URL"` for the starting nonce. The tool derives the chain identity, settlement anchor, DA source profile schedule and configured Outbox domains from the Genesis package. It checks the reconstructed commitments against the approved file. A bridgeless Genesis supports settlement alone.
+The verifier release approves the proof program and the 256-byte `ProofConfigHash` preimage. The following list gives the eight static words in ABI order.
+
+1. `D("METIS_SETTLEMENT_PROFILE_CONFIG_V1")`
+2. `uint32(ProtocolVersion)`
+3. `uint32(DACodecVersion)`
+4. `D("METIS_DA_BLOB_KZG_V1")`
+5. `D("METIS_BLOB_ROOT_V1")`
+6. `uint32(HistoryVersion)`
+7. `SettlementProgramCommitment`
+8. `D("METIS_SETTLEMENT_PUBLIC_VALUES_V2")`
+
+Here `D(label)` is the Keccak-256 digest of the label bytes. Each `uint32` occupies the final four bytes of its word, big-endian, after 28 zero bytes. Compute Keccak-256 of the entire ABI preimage. Changing the network, deployer nonce, Registry parameters or activation time leaves this hash unchanged for the same versions and program. Check the adapter address, runtime hash and `proofConfigHash()` against the approved release. Compare the initial schedule prefix independently and add both approved values as `proofConfigHash` and `scheduleCommitment` in `settlement.json`. The [real proof gate](../release.md#release-gates) precedes target deployment.
+
+Obtain `guestHistory` from a separate review of the exact Guest release. It must bind the same program commitment and the approved rules for the Ethereum execution genesis and history version. Compare these inputs to the selected Registry, Gloas activation epoch and Beacon preset. Use 8 slots per epoch for minimal or 32 for mainnet. Copying Registry getters into this approval would defeat the comparison. Recheck the deployment and Guest rules whenever either changes.
+
+The 896-byte public values bind the network, Settlement instance, proof configuration, schedule prefix, ordered Batch commitment, folded replay, range publication commitment and checkpoint ID separately. Parent and post anchors start at offsets 256 and 576. The checkpoint ID covers eight static ABI words in order, from `D("METIS_HISTORY_CHECKPOINT_V1")` through Ethereum execution genesis, Registry instance, finalized epoch and slot, Beacon block and state roots, and history version. The final word at `[224,256)` is a zero-padded big-endian `uint32`. The history rules independently fix the Beacon preset and fork schedule.
+
+For a target release, perform the [registered schedule comparison](genesis-and-l1.md#check-the-protocol-schedule) before approving the plan. The initial Registry implementation reports `historyVersion() == 1`. The planner reads the four Genesis commitments, initial protocol version and approved timestamp schedule, predicts the Registry proxy and computes the [three commitments](../design/contracts/settlement.md#72-production-configuration-binding). Supply the independently approved hashes above. The client registration supplies the versions and activation times. A V1 deployment can have an empty upgrade list. A bridgeless Genesis supports settlement alone.
 
 ```sh
 make contracts-build
+go run ./cmd/metis-node genesis inspect protocol-schedule --network network
 node tools/deployment/l1.mjs plan settlement settlement.json build/deployment/settlement
-jq '{contracts, genesisBindings, ownerActions}' build/deployment/settlement/plan.json
+jq '{contracts, genesisBindings, ownerActions,
+     approvedInputs: (.config | {network, genesisHash, historyInstance,
+       gloasEpoch, slotsPerEpoch, initialProtocolVersion, upgradeTimestamps,
+       upgradeVersions, historyVersion, scheduleCommitment,
+       settlementProgramCommitment, proofConfigHash, guestHistory, anchor})}' \
+  build/deployment/settlement/plan.json
+```
+
+Compare the printed values with the separately approved deployment record, verifier artifacts, approved Genesis bindings and planned roles. Preserve exact decimal timestamps when reviewing uint64 values. The simulation checks the proof configuration against the Registry history version and verifier. Its output alone cannot establish deployment approval. Stop before signing on any difference. Investigate the inputs and generate a fresh plan if they change.
+
+```sh
 node tools/deployment/l1.mjs broadcast build/deployment/settlement --account metis-deployer
 ```
 
 When a separate business owner grants the DA roles, the plan lists each destination and exact calldata in `ownerActions`. After the deployment transactions have mined, execute these calls through that owner's governance mechanism, then run `export`. Export checks every configured grant, the implementation and both owners together at the recorded authorization block. A pending ownership transfer blocks export. The settlement stage verifies HistoryRegistry, the Range verifier, both transparent proxies, their implementations and administration.
 
-Reserve the deployer nonce for the Registry implementation, followed by the Registry proxy. The development fixture consumes the next nonce. With an external approved Range verifier, Settlement implementation and proxy follow immediately. Each proxy creates its own ProxyAdmin. Check the admin slots and owners, Registry immutable getters, implementation hashes and proxy storage at export. Regenerate Genesis, source routes and wallet configuration from this plan.
+Export checks the Registry parameters, Genesis anchor, initial protocol version, verifier, proof configuration and empty schedule commitment at the recorded deployment and authorization blocks. It checks role grants at the authorization block. Both blocks must have zero installed upgrades. The original plan may already list approved future activations. Each needs a separate [governance append](#append-a-protocol-version) after export. Planning, broadcasting or resuming a fresh deployment fails if the first activation has already reached the one-second prebuild window. At both recorded blocks, that activation must also exceed the block timestamp plus one second and the latest accepted execution time. Preserve the journal and investigate any mismatch before retrying.
 
-For a bridge network, compare the Settlement, HistoryRegistry, Hub and Dispatcher proxies with the approved Genesis bindings. At the same Ethereum block, check each proxy's runtime code hash, ERC-1967 implementation address and implementation runtime code hash. These identities apply at every height. Before enabling transfers, compare `sourceDomain()` on each Dispatcher with the source Outbox on the opposite chain. The L1 export checks the Dispatcher against the domain approved for Settlement. The L2 package reader verifies its Dispatcher directly from the execution dump. Regenerate the network package, route export and wallet configuration together for a new deployment.
+Reserve the deployer nonce for the Registry implementation, followed by the Registry proxy. The development fixture consumes the next nonce. With an external approved Range verifier, Settlement implementation and proxy follow immediately. Each proxy creates its own ProxyAdmin. Check the admin slots and owners, Registry immutable getters, implementation hashes and proxy storage at export. Use the approved bindings to finish the new Genesis package, routes and wallet configuration. Initialization installs a single approved verifier and the empty upgrade prefix. Archive the original plan and receipt blocks independently of future extensions.
 
-A ProxyAdmin transaction cannot update the approved identities. If an implementation differs, halt activation or pause new sends and reconcile outstanding messages, registration proofs and refund obligations. Existing sends do not check the remote implementation on every append. Replacing a bound implementation requires a separately approved protocol change with historical proof support. Each direction uses one fixed Outbox instance for the deployment.
+For a bridge network, compare Settlement, HistoryRegistry, Hub, Dispatcher and Escrow proxy addresses and runtime CodeHashes with the Genesis bindings. Verify the initial ERC-1967 implementation address and its runtime CodeHash, ProxyAdmin and upgrade owner at deployment. Retain these details in the deployment audit. Before enabling transfers, compare `sourceDomain()` on each Dispatcher with the opposite Outbox. The L1 export checks the Dispatcher against the domain approved for Settlement. The L2 package reader checks the Dispatcher in the execution dump.
+
+The [ProxyAdmin trust boundary](../design/protocol/versions.md#governed-l1-proxies) applies to compatible L1 upgrades. Before execution, independently review the new implementation, dependencies, protected authority, ownership transfers, storage layout and all historical obligations. Check preserved registrations, pending batches, AcceptedIDs, unconsumed roots and refund rights before enabling new sends. Historical proofs authenticate the proxy's runtime and business storage at the chosen root. They cannot establish that a replacement respects these semantics. Incompatible changes require a formal protocol upgrade.
 
 ### Check the settlement export
 
@@ -56,7 +91,7 @@ After all deployment transactions and required owner actions have succeeded, rea
 stage=build/deployment/settlement
 node tools/deployment/l1.mjs export "$stage"
 jq '{genesisHash, authorizationBlock, settlement: .contracts.Settlement}' "$stage/addresses.json"
-jq '.genesisBindings.SettlementProfile' "$stage/plan.json"
+jq '{instance:.genesisBindings.SettlementInstance, proof:.config.proofConfigHash, prefix:.config.scheduleCommitment}' "$stage/plan.json"
 ```
 
 The exporter writes `addresses.json`. If submission stopped partway through, [resume the original journal](#export-and-recovery). For the [DA route](da-settlement.md#prepare-the-publication-inputs), check the following fields against the same approved deployment.
@@ -65,22 +100,102 @@ The exporter writes `addresses.json`. If submission stopped partway through, [re
 | --- | --- |
 | `genesisHash`, `network` | Corresponding fields in `addresses.json`. |
 | `address`, `proxyCodeHash`, `fromBlock` | `contracts.Settlement` in `addresses.json`. Use its `address`, `codeHash` and decimal string `blockNumber`. |
-| `implementation`, `implementationCodeHash` | `contracts.SettlementImplementation.address` and `.codeHash` in the same record. |
 | `registry`, `registryCodeHash` | `contracts.HistoryRegistry.address` and `.codeHash` of the proxy. |
-| `registryImplementation`, `registryImplementationCodeHash` | `contracts.HistoryRegistryImplementation.address` and `.codeHash` for the pinned implementation. |
-| `historyInstance`, `historyProfile` | `genesisBindings.HistoryInstance` and `genesisBindings.HistoryProfile` in `plan.json`. |
-| `rangeVerifier` | `contracts.RangeVerifier.address`. |
-| `instance`, `settlementProfile` | `genesisBindings.SettlementInstance` and `genesisBindings.SettlementProfile` in `plan.json`. |
+| `historyInstance`, `historyVersion` | `genesisBindings.HistoryInstance` and `genesisBindings.HistoryVersion` in `plan.json`. |
+| `instance` | `genesisBindings.SettlementInstance` in `plan.json`. |
 | `outboxDomain` | Use the fixed Metis source domain from the approved Genesis in both deployment stages. Use zero when no Outbox is configured. |
 | `execution`, `beacon` | Operator-supplied EL and CL endpoints for this Ethereum network. |
 
-The [local DA deployment](../../tools/da/deploy-local.mjs) shows how the scenario assembles its route. Use the approved Profile and addresses for your deployment.
+For acceptance, select an enabled `proofConfigs[proofConfigHash]` matching the approved L2 protocol and `checkpointVersions[checkpointID]`. Zero in the latter mapping means the checkpoint is unregistered. The initial history version in the route identifies the original deployment. Each historical registration keeps its own version.
+
+The [local DA deployment](../../tools/da/deploy-local.mjs) shows how the scenario assembles its route. Use the approved chain, proxy and instance for the entire lifetime of this deployment. A protocol append leaves outstanding publication permits and prepared batches valid for their original target.
+
+## Approve a proof program
+
+All governance commands use the original Settlement stage directory, the same approved Genesis and the current protected owner. They read the proxies and business identities at one L1 block. Each `plan-*` command simulates a transaction and emits `from`, `to` and `data`. Review them against the intended authority and contracts, submit through that protected owner's governance process, wait for finality and then run the matching `verify-*` command. Archive the transaction, receipt and verification output separately from the deployment. The commands do not sign. The business Owner cannot approve programs, disable them or append activations.
+
+Copy `settlement.json` to `proof.json`. Keep the original deployer and starting nonce for address derivation. Specify the target numeric `version` and `historyVersion`, the current Settlement `upgradeOwner`, the reviewed `settlementProgram`, independent `guestHistory` and `rangeVerifier`. For a history version above the initial one, include the approved [Registry implementation](#upgrade-the-history-registry). A proof program can be prepared before the corresponding protocol version has an activation date.
+
+```sh
+stage=build/deployment/settlement
+node tools/deployment/l1.mjs derive-proof proof.json
+# Compare the program and configuration digests and set the approved proofConfigHash.
+node tools/deployment/l1.mjs plan-proof "$stage" proof.json > approve-proof.json
+# Submit approveProofConfig through Settlement upgrade governance and wait for finality.
+node tools/deployment/l1.mjs verify-proof "$stage" proof.json
+```
+
+Require `ProofConfigInstalled(version, historyVersion, verifier, configHash, program)` and check the stored verifier, versions and enabled bit. The hash is the only key. Governance can approve a replacement program or verification key using a fresh hash and adapter at the same pair of versions. An existing key is permanently reserved. Retain the original program, verifier and artifacts while delayed submissions depend on them.
+
+## Append a protocol version
+
+1. Install the reviewed client registration for the unchanged Genesis. Verify the previous registration with the [release procedure](genesis-and-l1.md#check-the-protocol-schedule). Preserve every entry already approved at deployment, including entries still awaiting installation. Pick an activation strictly later than all accepted execution times, earlier announcements and the L1 inclusion timestamp plus one second. Allow time for finality, client rollout, clock differences and prebuilding. Reconcile outstanding signed Opens, bids, selections and recovery obligations before signing. A transaction included at or after the prebuild cutoff fails.
+2. [Approve a proof program](#approve-a-proof-program) for the next protocol version and the currently active Registry version. Copy its settings to `upgrade.json`. Run `node tools/deployment/l1.mjs derive upgrade.json`. Review the predicted Registry, program, proof configuration and schedule prefix. Set `scheduleCommitment` to the independently approved prefix. The activation comes from the registered schedule. Moving a candidate activation changes this commitment while keeping the program hash stable.
+3. Review the proposed activation, version, proof configuration and prefix, then submit `appendUpgrade` and verify the result.
+
+```sh
+node tools/deployment/l1.mjs plan-upgrade "$stage" upgrade.json > append-upgrade.json
+# After the governance transaction succeeds and finalizes
+node tools/deployment/l1.mjs verify-upgrade "$stage" upgrade.json
+```
+
+4. Require `ProtocolUpgradeAppended(version, timestamp)`. Match the transaction input to the reviewed proof route. Check the prefix through the selected version with the returned result. An initial V1 prefix has zero activations. V2 includes only its own activation. Recheck V2 after V3 by supplying the original V2 approval. Historical verification checks the retained configuration and prefix even if the route has since been disabled. Run `verify-proof` to check readiness for new work.
+
+Split publication and settlement at every activation by L2 execution time, including CL-only records. One `acceptRange(proofConfigHash, claim, proof)` covers 1–64 consecutive Batches under one protocol version and one registered checkpoint. It creates one Accepted record at the final endpoint. Every ID must have a publication bitmap. The DA Guest proves complete, ordered publication from the actual Blobs and checks KZG commitments. A partial bitmap cannot match the complete publication commitment in the proof. The [production transition gate](../design/contracts/settlement.md#first-change-of-settlement-configuration) still requires real proofs and bridge continuity.
+
+## Upgrade the History Registry
+
+An Ethereum history rule change can proceed independently of the Metis schedule. Review the new history version against the Ethereum execution genesis, Gloas epoch, Beacon preset and all corresponding Guest releases. Deploy the approved compatible implementation with the same Ethereum genesis and Registry instance. For example, use the approved signer and constructor inputs for H2.
+
+```sh
+forge create --root contracts --rpc-url "$L1_RPC_URL" --account metis-deployer --broadcast \
+  contracts/l1/HistoryRegistry.sol:HistoryRegistry \
+  --constructor-args "$GENESIS_HASH" "$HISTORY_INSTANCE" "$GLOAS_EPOCH" "$SLOTS_PER_EPOCH" 2
+```
+
+Pin the resulting address and independently checked runtime hash. Add these fields to each H2 proof approval and to `history.json`, copied from the original `settlement.json`.
+
+```json
+{
+  "historyVersion": 2,
+  "historyImplementation": {
+    "address": "<reviewed implementation>",
+    "codeHash": "<reviewed runtime keccak256>",
+    "gloasEpoch": "<approved decimal epoch>",
+    "slotsPerEpoch": 32
+  }
+}
+```
+
+Use `plan-proof` and `verify-proof` to approve the required H2 routes first. In `history.json`, set `upgradeOwner` to the protected Registry ProxyAdmin owner. Add a `historyRoutes` array of approved settings. Each entry needs `version`, `historyVersion`, `settlementProgram`, `guestHistory`, `rangeVerifier` and `proofConfigHash`. List one enabled H2 route per installed protocol version, in order from `versionAt(latestAcceptedExecutionTime())` to `initialProtocolVersion() + upgradeCount()`. Include scheduled versions even before activation. With V1 still open and V2 and V3 scheduled, supply V1/H2, V2/H2 and V3/H2. Keep existing H1 routes for delayed proofs opening older checkpoints.
+
+```sh
+node tools/deployment/l1.mjs plan-history "$stage" history.json > upgrade-registry.json
+# Submit upgradeAndCall on the existing Registry ProxyAdmin and wait for finality.
+node tools/deployment/l1.mjs verify-history "$stage" history.json
+```
+
+Reuse the reviewed `history.json` after finality. If Accepted has crossed an activation since planning, verification allows a contiguous prefix of the original routes for versions that have closed. It still requires an enabled route for every version from the current watermark through the last installed upgrade. A newly appended version requires an updated approval.
+
+Review the implementation slot and the immutable getters at the reported block. Check that earlier `checkpointVersions[id]` entries remain H1 and new `CheckpointRegistered` events and entries report H2. Retain both rule sets. Newly registered H2 checkpoints require an enabled H2 route even when the Batch uses V1. A later Metis activation must use an approved route matching the current history version.
+
+## Disable a proof configuration
+
+Identify the affected in-flight proofs and delayed checkpoints. Approve a replacement and coordinate resubmission before retiring a path that remains necessary. Use the original route approval in `retire.json` with the exact `proofConfigHash` and current Settlement `upgradeOwner`.
+
+```sh
+node tools/deployment/l1.mjs plan-disable "$stage" retire.json > disable-proof.json
+# Submit disableProofConfig and wait for finality.
+node tools/deployment/l1.mjs verify-disable "$stage" retire.json
+```
+
+Require `ProofConfigDisabled`, the retained verifier and versions, and `enabled == false`. This action is irreversible for the selected hash. It prevents subsequent acceptance under that hash while preserving past records. Historical authentication recomputes each AcceptedID from the network, instance and that record's 384 bytes, including the original Batch commitment and proof configuration. Keep the historical Guest and verifier artifacts available for audit.
 
 ## Bridge and Genesis bindings
 
-A fresh Genesis with a bridge pins the Settlement, HistoryRegistry, Hub, Dispatcher and METIS identities. To prepare a new instance with these circular dependencies:
+A fresh Genesis with a bridge pins the Settlement, HistoryRegistry, Hub, Dispatcher, Escrow and METIS identities. Prepare a new instance with these circular dependencies in four steps.
 
-1. Start a disposable `anvil --fork-url "$L1_RPC_URL" --fork-block-number "$BLOCK" --chain-id "$L1_CHAIN_ID"` at the deployment starting state. Point `L1_RPC_URL` to this fork. Prepare a candidate manifest containing the intended GenericBridge parameters and the same L2 chain ID and network instance as the preliminary fresh package. Add `candidateManifest` pointing to it in both stage settings. This rehearsal can use the preliminary L2 runtime hashes because the final L2 hashes are initializer storage on L1.
+1. Start a disposable `anvil --fork-url "$L1_RPC_URL" --fork-block-number "$BLOCK" --chain-id "$L1_CHAIN_ID"` at the deployment starting state. Point `L1_RPC_URL` to this fork. Prepare a candidate manifest containing the intended GenericBridge parameters, including `L1OutboxInstanceID`, `L2OutboxInstanceID`, `L1BridgeVersion` and `L2BridgeVersion`, and the same initial protocol version, L2 chain ID and network instance as the preliminary fresh package. Add `candidateManifest` pointing to it in both stage settings. This rehearsal can use the preliminary L2 runtime hashes because the final L2 hashes are initializer storage on L1.
 2. Plan and broadcast settlement on the fork. Execute any separate owner grants there. Set `settlementDirectory` to the verified fork deployment and use the ensuing deployer nonce for the bridge plan. Preserve the same order of transactions by that deployer on the target. The bridge plan only needs simulation to produce its Genesis bindings.
 3. Merge the two plans into the candidate manifest in a fresh network directory containing the approved authority and evidence. Generate the execution allocation from the matching precompiled contracts and review the new commitments.
 
@@ -119,7 +234,11 @@ node tools/deployment/l1.mjs broadcast build/deployment/bridge --account metis-d
 jq '.contracts | map_values(.address)' build/deployment/bridge/addresses.json
 ```
 
-The bridge stage includes the previously verified settlement records. It installs the escrow, Hub, Dispatcher, asset registry, caller factory and ERC20 adapter, and verifies the canonical NativeTransfer deployment at its fixed factory. The bridge stage also compares all four Genesis anchor roots, the source profile schedule and fixed Outbox domain with the installed settlement. Both bridge directions start disabled. Backing and activation on the target follow the separate release gates.
+The bridge stage includes the previously verified settlement records. It installs the escrow, Hub, Dispatcher, asset registry, caller factory and ERC20 adapter, and verifies the canonical NativeTransfer deployment at its fixed factory. It checks the four Genesis anchor roots, initial protocol version and fixed Outbox domain against Settlement. Both bridge directions start disabled. Backing and activation on the target follow the separate release gates.
+
+Before planning, broadcasting or resuming the bridge, install the approved client registration. It must preserve the original Settlement plan, including any future approvals. The tool reads the upgrade count and every installed timestamp and version at one L1 block. The installed entries must match the beginning of the registration exactly. An uninstalled suffix may await governance only while its first timestamp exceeds both the block timestamp plus one second and `latestAcceptedExecutionTime`. If an entry is missing past that cutoff, stop deployment and reconcile the release with governance. Never change a prior approval to bypass the check.
+
+For example, a bridge plan can include V3 while V2 is installed and V3 still has time for its governance transaction. If governance installs V3 before broadcast, the tool checks its exact activation time. An unregistered or differently timed V3 stops submission. Export repeats the check at the recorded bridge deployment block, so later appends leave both archived deployments reproducible.
 
 ## Export and recovery
 
@@ -133,7 +252,9 @@ node tools/deployment/l1.mjs export build/deployment/bridge \
   "build/deployment/bridge/broadcast/DeployL1.s.sol/$L1_CHAIN_ID/bridge-latest.json"
 ```
 
-For local acceptance, `bash tools/deployment/check.sh` exercises the deployment and exporter on Anvil. The existing DA and bridge scenarios call the same Foundry stages and additionally prepare their funded accounts, development proof verifiers, tokens and scenario-specific METIS backing. Their existing `route.json` and `bridge.json` remain the inputs to the DA tools and Executor.
+For local acceptance, `bash tools/deployment/check.sh` exercises the deployment, exporter, proof approvals and retirement, protocol appends and Registry upgrade on Anvil. Inspect `build/l1-deployment.*/governance-receipts.json` for the calls and receipts. Run `bash tools/da/benchmark-coverage.sh` for signed Blob publication and development acceptance costs. Its `build/da-coverage-benchmark.*/range-64.json` contains the registration, 64 publication receipts, ordered Blob hashes, public values, calldata and final receipt. This case rebuilds Batches from the signed normal history, seeds Anvil's EIP-4788 observation and uses the captured Fulu branch with a 32-byte development proof. It measures L1 execution and excludes production Guest and aggregation costs.
+
+The existing DA and bridge scenarios call the same Foundry stages and additionally prepare their funded accounts, development proof verifiers, tokens and scenario-specific METIS backing. Their existing `route.json` and `bridge.json` remain the inputs to the DA tools and Executor.
 
 To recover an interrupted local deployment, rerun the same local entry point with its original work directory and scenario. It reuses the approved Genesis and resumes the saved Foundry journal. Local account funding and METIS backing are transactions in that journal. A completed journal can regenerate the route files without sending funds again.
 

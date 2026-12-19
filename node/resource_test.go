@@ -231,8 +231,7 @@ func testOriginRingCandidate(t *testing.T, f *requestHistory, combined bool) {
 	if !combined {
 		frozen.ParentProjection = img.ParentProjection(origin)
 	}
-	_, profile := img.ProfilesAt(n.head.H + 1)
-	interval, err := execution.OriginTransition(t.Context(), n, db.Copy(), parent, h, frozen, profile)
+	interval, err := execution.OriginTransition(t.Context(), n, db.Copy(), parent, h, frozen)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +289,7 @@ func testOriginRingCandidate(t *testing.T, f *requestHistory, combined bool) {
 		if _, err := n.round().BeginNormal(&queueContext, h, n.head.H+1, 0, 1); err != nil {
 			t.Fatal(err)
 		}
-		queue, err := execution.QueueTransition(t.Context(), n, db.Copy(), parent, h, queueContext, profile, txs)
+		queue, err := execution.QueueTransition(t.Context(), n, db.Copy(), parent, h, queueContext, txs)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -505,7 +504,7 @@ func fullBlockSystemWork(t *testing.T, f *requestHistory, history *l1source.Hist
 	last := len(txs) - 1
 	full := txs[last]
 	txs[last] = f.resourceTx(f.nonce[3]-1, gasLimits[last]+1, &blake2F, nil)
-	refs, witnesses := revealInputs(t, f.n.profile.Instance, reveals)
+	refs, witnesses := revealInputs(t, f.n.image.NetworkInstanceID(), reveals)
 	if _, err = f.n.PreExecuteNormal(t.Context(), &open, 0, &protocol.Input{BidGwei: 1, Transactions: txs, KeyReveals: refs}, witnesses...); !errors.Is(err, core.ErrGasLimitReached) || f.n.Head() != parent {
 		t.Fatalf("execution budget exceeded by one: %v", err)
 	}
@@ -602,7 +601,7 @@ func fullBlockSystemWork(t *testing.T, f *requestHistory, history *l1source.Hist
 	}
 	if history != nil {
 		out, _, err := runtime.Call(f.n.frozen.Origin, crypto.Keccak256([]byte("latest()"))[:4], &runtime.Config{ChainConfig: f.n.config, BlockNumber: h.Number, Time: h.Time, State: db})
-		if err != nil || recovered.source.applied != recovered.source.parentRoot || recovered.source.parentRoot == recovered.profile.AnchorRoot || !bytes.Equal(out, f.n.image.ParentProjection(recovered.source.parent)) {
+		if err != nil || recovered.source.applied != recovered.source.parentRoot || recovered.source.parentRoot == recovered.image.GenesisAnchorRoot() || !bytes.Equal(out, f.n.image.ParentProjection(recovered.source.parent)) {
 			t.Fatal("full block did not install authenticated parent projection", err)
 		}
 	}
@@ -714,7 +713,7 @@ func exportResourceHistory(t *testing.T, f *requestHistory, exportDir string) {
 func checkStateGasBoundary(t *testing.T, f *requestHistory, open *protocol.Open, nonce uint64, reveals []revealFixture) ([][]byte, []byte) {
 	t.Helper()
 	parent := f.n.Head()
-	refs, witnesses := revealInputs(t, f.n.profile.Instance, reveals)
+	refs, witnesses := revealInputs(t, f.n.image.NetworkInstanceID(), reveals)
 	limit := f.n.CurrentHeader().GasLimit
 	const codeBytes = 39070
 	init := []byte{byte(vm.PUSH2), 0, 0, byte(vm.PUSH0), byte(vm.RETURN)}

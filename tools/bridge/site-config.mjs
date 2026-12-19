@@ -17,7 +17,7 @@ const load = (path) => JSON.parse(readFileSync(path, "utf8"));
 const suite = load(join(work, "bridge.json"));
 const route = load(join(work, "route.json"));
 const manifest = load(join(work, "source/manifest.json"));
-const system = load("genesis/profile.json").SystemAddresses;
+const system = load("spec/protocol/v1.json").SystemAddresses;
 const bridge = manifest.GenericBridge;
 const [eth, metis] = await Promise.all(
   [l1RPC, l2RPC].map(async (rpc) => {
@@ -92,7 +92,6 @@ console.log(
           proof: {
             network: route.network,
             instance: route.instance,
-            settlementProfile: route.settlementProfile,
             registry: route.registry,
             settlement: route.address,
             receiver: bridge.Receiver,

@@ -84,7 +84,7 @@ func TestSelectionRetryTelemetry(t *testing.T) {
 	fixture := fixtureFor(f.val)
 	backend := &refusingSelectionKey{Key: testkeys.Key{Private: fixture.key}.Backend()}
 	dir := t.TempDir()
-	v, err := rolesigner.Open(dir, backend, f.val.Key(), fixture)
+	v, err := rolesigner.Open(dir, backend, f.val.Key(), fixture, f.n.image.Schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestSelectionRetryTelemetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	backend.refuse = false
-	v, err = rolesigner.Open(dir, backend, f.val.Key(), fixture)
+	v, err = rolesigner.Open(dir, backend, f.val.Key(), fixture, f.n.image.Schedule)
 	if err != nil {
 		t.Fatal(err)
 	}

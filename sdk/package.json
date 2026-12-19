@@ -12,6 +12,7 @@
     "./key-reveal": "./key-reveal.ts",
     "./execution": "./execution.ts",
     "./outbox-opening": "./outbox-opening.ts",
+    "./settlement": "./settlement.ts",
     "./static-execution": "./static-execution.ts"
   },
   "scripts": {

@@ -25,6 +25,8 @@ if [[ ! -x "$generator" && -z ${ETHGEN:-} ]]; then
   mkdir -p .local/bin
   GOBIN="$PWD/.local/bin" go install github.com/islishude/eth-genesis-generator/cmd/ethgen@v0.0.3
 fi
+# Compile before genesis starts the fork clock, including on a cold CI runner.
+cargo build --locked -p metis-da-blob --bin verify-da
 # Leave time for the funded deployment and the first settlement before Gloas.
 fork_epoch=8
 if [[ ${L1_PRESET:-minimal} == minimal ]]; then fork_epoch=24; fi
@@ -58,7 +60,7 @@ if [[ ${1:-} == maximum-recovery ]]; then
   bash tools/da/settlement-maximum-recovery.sh "$work"
   exit
 fi
-if [[ ${1:-} == capacity ]]; then
+if [[ ${1:-} == capacity || ${1:-} == capacity-range ]]; then
   METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_CAPACITY_HISTORY="$PWD/$work/history" go test -count=1 -v ./node -run '^TestSettlementBlobCapacity$'
   height=$(find "$work/history" -name '*.ssz' | wc -l | tr -d ' ')
   go run ./cmd/metis-node replay signed --network "$work/source" --datadir "$work/producer" --records "$work/history" --through "$height" > "$work/head.json"
@@ -67,21 +69,39 @@ if [[ ${1:-} == capacity ]]; then
   jq -se 'length==1 and (.[0].BlobVersionedHashes|length)==133' "$work/gloas.batch.json" >/dev/null
   METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_CAPACITY_RUN="$PWD/$work" go test -count=1 ./node -run '^TestNormalDuringSettlementBacklog$'
   bash tools/da/prepare-range.sh "$work" tail "$(jq -er .H "$work/backlog-head.json")"
-  node tools/da/accept-local.mjs "$work" gloas
-  node tools/da/accept-local.mjs "$work" tail gloas
-  jq -e --slurpfile first "$work/gloas.accepted.json" --slurpfile head "$work/backlog-head.json" '.height==$head[0].H and .nonce==$first[0].nonce+1' "$work/tail.accepted.json" >/dev/null
+  if [[ $1 == capacity-range ]]; then
+    last=capacity
+    # Both batches are already published. Export their contiguous inputs
+    # together, keeping only the outer anchor and a single history witness.
+    "$work/metis-da" inputs export "$(jq -er .ID "$work/gloas.batch.json")" "$(jq -er .ID "$work/tail.batch.json")" \
+      --route "$work/route.json" --archive "$work/archive" --network "$work/source" --datadir "$work/producer" \
+      --blobs "$work/capacity.blobs" > "$work/capacity.inputs.json"
+    node tools/genesis/register-checkpoint.mjs "$work" settlement-gloas --range capacity
+    node tools/da/accept-local.mjs "$work" capacity gloas
+    jq -e --slurpfile head "$work/backlog-head.json" '.height==$head[0].H and (.batches|length)==2' "$work/capacity.accepted.json" >/dev/null
+  else
+    last=tail
+    node tools/da/accept-local.mjs "$work" gloas
+    node tools/da/accept-local.mjs "$work" tail gloas
+    jq -e --slurpfile first "$work/gloas.accepted.json" --slurpfile head "$work/backlog-head.json" '.height==$head[0].H and .nonce==$first[0].nonce+1' "$work/tail.accepted.json" >/dev/null
+  fi
   go run ./cmd/metis-node replay signed --network "$work/source" --datadir "$work/independent" --records "$work/history" --through "$(jq -er .H "$work/backlog-head.json")" --expected-head "$work/backlog-head.json"
-  accepted=$(jq -er .acceptedID "$work/tail.accepted.json")
+  accepted=$(jq -er .acceptedID "$work/$last.accepted.json")
   node tools/genesis/register-checkpoint.mjs "$work" consume-accepted "$accepted"
   jq -e .checkpoint "$work/window/accepted-$accepted.json" > "$work/window/settlement-gloas.json"
-  node tools/da/accepted-evidence.mjs "$work" gloas tail
-  bash tools/da/replay-finalized.sh "$work" tail "$work/da-recovered" > "$work/da-recovered.json"
+  node tools/da/accepted-evidence.mjs "$work" gloas "$last"
+  bash tools/da/replay-finalized.sh "$work" "$last" "$work/da-recovered" > "$work/da-recovered.json"
   jq -e --slurpfile head "$work/backlog-head.json" --arg id "$accepted" '
     .CommonHead==$head[0] and .TargetAcceptedID==$id and .Gap==null
   ' "$work/da-recovered.json" >/dev/null
-  node tools/da/pack-settlement-fixture.mjs "$work" capacity
-  METIS_CAPACITY_RUN="$PWD/$work" cargo test --locked -p metis-execution-stf --test normal capacity_batch
-
+  node tools/da/pack-settlement-fixture.mjs "$work" "$1"
+  if [[ $1 == capacity-range ]]; then
+    METIS_CAPACITY_RUN="$PWD/$work" cargo test --locked -p metis-execution-stf --test normal capacity_batch -- --exact
+    METIS_SETTLEMENTS_FIXTURE="$PWD/$work" METIS_SETTLEMENTS_TARGET=capacity go test -v -count=1 -timeout=45m ./internal/noderun -run '^TestFinalizedArchiveMaintenanceOfSeveralBatches$'
+    METIS_SETTLEMENTS_FIXTURE="$PWD/$work" go test -v -count=1 ./internal/proofverify -run '^TestFinalizedMultiBatchDelivery$'
+  else
+    METIS_CAPACITY_RUN="$PWD/$work" cargo test --locked -p metis-execution-stf --test normal capacity_single_batch -- --ignored --exact
+  fi
   exit
 fi
 # The snapshot gate needs user fees on both sides of its authenticated anchor.

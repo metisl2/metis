@@ -21,14 +21,14 @@ contract HistoryRegistry {
     bytes32 public immutable network;
     /// @notice History registry instance bound into checkpoint IDs.
     bytes32 public immutable instance;
-    /// @notice Profile identifying the history authentication rules.
-    bytes32 public immutable historyProfile;
+    /// @notice Nonzero version of the reviewed Ethereum history rules in this implementation.
+    uint32 public immutable historyVersion;
     /// @notice First epoch using the Gloas BeaconState layout.
     uint64 public immutable gloasEpoch;
     /// @notice Slots per epoch for the configured Beacon preset.
     uint64 public immutable slotsPerEpoch;
-    /// @notice Whether the checkpoint ID has been authenticated and registered.
-    mapping(bytes32 id => bool) public registered;
+    /// @notice Slot 0 retains the rules used at first registration. Zero means unregistered.
+    mapping(bytes32 id => uint32) public checkpointVersions;
 
     /// @notice The configuration or the submitted checkpoint evidence is invalid.
     error InvalidCheckpoint();
@@ -38,25 +38,30 @@ contract HistoryRegistry {
     /// @param slot Finalized header slot.
     /// @param blockRoot SSZ root of the finalized header.
     /// @param stateRoot Beacon state root in that header.
-    event CheckpointRegistered(bytes32 indexed id, uint64 epoch, uint64 slot, bytes32 blockRoot, bytes32 stateRoot);
+    /// @param historyVersion Rules in force at first registration of this checkpoint.
+    event CheckpointRegistered(
+        bytes32 indexed id, uint64 epoch, uint64 slot, bytes32 blockRoot, bytes32 stateRoot, uint32 historyVersion
+    );
 
     /// @dev The deployment fixes the checkpoint identity parameters and the supported Beacon fork schedule.
     /// @param network_ Ethereum execution genesis hash.
     /// @param instance_ History registry instance ID.
-    /// @param historyProfile_ History profile ID.
     /// @param gloasEpoch_ First epoch using the Gloas layout.
     /// @param slotsPerEpoch_ Slots per epoch for the minimal or mainnet preset.
+    /// @param historyVersion_ Approved version of the rules, including the Beacon preset and fork schedule.
     constructor(
         bytes32 network_,
         bytes32 instance_,
-        bytes32 historyProfile_,
         uint64 gloasEpoch_,
-        uint64 slotsPerEpoch_
+        uint64 slotsPerEpoch_,
+        uint32 historyVersion_
     ) {
-        if ((slotsPerEpoch_ != 8 && slotsPerEpoch_ != 32) || network_ == 0 || instance_ == 0 || historyProfile_ == 0) revert InvalidCheckpoint();
+        if ((slotsPerEpoch_ != 8 && slotsPerEpoch_ != 32) || network_ == 0 || instance_ == 0 || historyVersion_ == 0) {
+            revert InvalidCheckpoint();
+        }
         network = network_;
         instance = instance_;
-        historyProfile = historyProfile_;
+        historyVersion = historyVersion_;
         gloasEpoch = gloasEpoch_;
         slotsPerEpoch = slotsPerEpoch_;
     }
@@ -70,7 +75,7 @@ contract HistoryRegistry {
     /// @param finalized Beacon header committed to by that checkpoint.
     /// @param branch SSZ siblings from the finalized block root to the observed state root, starting with the
     ///        checkpoint epoch.
-    /// @return id Checkpoint identifier bound to the network, registry instance and history profile.
+    /// @return id Checkpoint identifier bound to the network, registry instance and rule version.
     // The branch must end at the root at exactly the supplied depth.
     // forge-lint: disable-next-item(require-revert-in-loop)
     function registerFinalizedCheckpoint(
@@ -98,12 +103,15 @@ contract HistoryRegistry {
             index >>= 1;
         }
         if (index != 1 || node != observed.stateRoot) revert InvalidCheckpoint();
+        // Eight static ABI words. Word 8 [224,256) is the immutable HistoryVersion as a
+        // zero-padded big-endian uint32. The approved rules for this version fix the
+        // Beacon preset and fork schedule. A later implementation preserves all old entries.
         id = keccak256(
-            abi.encode(DOMAIN, network, instance, epoch, finalized.slot, blockRoot, finalized.stateRoot, historyProfile)
+            abi.encode(DOMAIN, network, instance, epoch, finalized.slot, blockRoot, finalized.stateRoot, historyVersion)
         );
-        if (!registered[id]) {
-            registered[id] = true;
-            emit CheckpointRegistered(id, epoch, finalized.slot, blockRoot, finalized.stateRoot);
+        if (checkpointVersions[id] == 0) {
+            checkpointVersions[id] = historyVersion;
+            emit CheckpointRegistered(id, epoch, finalized.slot, blockRoot, finalized.stateRoot, historyVersion);
         }
     }
 

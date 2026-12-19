@@ -48,7 +48,6 @@ type installedState struct {
 
 type installedBackend struct {
 	image        *genesis.Image
-	profile      genesis.ConsensusProfile
 	config       *params.ChainConfig
 	cl           *pebble.Database
 	el           ethdb.Database
@@ -150,7 +149,7 @@ func (n *Node) publishInstalledView() {
 func (n *History) ExecutionHeight() uint64 { return n.head.E }
 
 func (n *History) ExecutionChain() execution.Chain {
-	return execution.NewChain(n, storage.NewExecution(n.el, n.cl), n.openExecutionStateContext, n.image.Execution.Number)
+	return execution.NewChain(n, storage.NewExecution(n.el, n.cl), n.openExecutionStateContext, n.image.Execution.Number, n.image.Schedule)
 }
 
 func (n *History) openExecutionState(root common.Hash) (*elstate.StateDB, error) {
@@ -244,14 +243,14 @@ func openNode(ctx context.Context, dir string, image *genesis.Image, readOnlyExe
 func loadNodeState(ctx context.Context, image *genesis.Image, cl *pebble.Database, el ethdb.Database, stateDB ethdb.Database, trieDB *triedb.Database, stateDir string) (*Node, error) {
 	frozen := image.FrozenExecution()
 	backend := &installedBackend{
-		cl: cl, el: el, stateDB: stateDB, trie: trieDB, stateDir: stateDir, image: image, profile: image.ConsensusProfile(), config: image.Execution.Config, outboxDomain: frozen.OutboxDomain,
+		cl: cl, el: el, stateDB: stateDB, trie: trieDB, stateDir: stateDir, image: image, config: image.RuntimeChainConfig(), outboxDomain: frozen.OutboxDomain,
 	}
 	n := &Node{
 		installedBackend: backend,
 		runtime:          &nodeRuntime{metrics: telemetry.From(ctx)}, frozen: frozen, verified: make(map[common.Hash]l1source.Anchor),
 	}
 	n.settlement = settlementBackend{new(atomic.Pointer[protocol.SettlementView]), n.persistSettlementConflict}
-	n.source = sourceState{image.Anchor(), n.profile.AnchorRoot, n.profile.AnchorRoot}
+	n.source = sourceState{image.Anchor(), n.image.GenesisAnchorRoot(), n.image.GenesisAnchorRoot()}
 	native, err := image.BidState()
 	if err != nil {
 		return nil, errors.Join(err, n.Close())
@@ -319,7 +318,11 @@ func (n *Node) restore(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return execution.AuditHub(db, n.frozenExecution(), n.native, n.head.H)
+	header := n.CurrentHeader()
+	if header == nil {
+		return storage.ErrHeaderUnavailable
+	}
+	return execution.AuditHub(db, n.frozenExecution(), n.native, n.head.H, header.Time)
 }
 
 func (n *Node) restorePending(ctx context.Context) error {
@@ -336,6 +339,9 @@ func (n *Node) restorePending(ctx context.Context) error {
 func (n *Node) rewindPendingPathState(ctx context.Context, data []byte) error {
 	record, err := protocol.DecodeRecord(data)
 	if err != nil {
+		return err
+	}
+	if err := n.image.Schedule.CheckOpen(&record.Open); err != nil {
 		return err
 	}
 	durableRoot := n.durablePathRoot()
@@ -428,7 +434,7 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 			return err
 		}
 	}
-	network := protocol.NetworkInstanceID(n.profile.Instance)
+	network := protocol.NetworkInstanceID(n.image.NetworkInstanceID())
 	for _, signer := range r.SignerKeys {
 		ref := signer.Record(network)
 		if _, err := n.PublicKey(ref); err == nil {
@@ -838,7 +844,7 @@ func (n *History) replayedNode(ctx context.Context, height uint64) (*Node, error
 	}
 	replay := &Node{
 		head: n.Records().GenesisHead(), native: &native, installedBackend: &backend,
-		frozen: n.image.FrozenExecution(), source: sourceState{n.image.Anchor(), n.profile.AnchorRoot, n.profile.AnchorRoot},
+		frozen: n.image.FrozenExecution(), source: sourceState{n.image.Anchor(), n.image.GenesisAnchorRoot(), n.image.GenesisAnchorRoot()},
 		verified: make(map[common.Hash]l1source.Anchor),
 	}
 	if n.base != nil {
@@ -874,5 +880,5 @@ func (v *History) Records() chainview.Records {
 	if v.historyBase != nil {
 		base = &v.historyBase.Head
 	}
-	return chainview.NewRecords(v.head, v.image, base, v.cl, v.profile.AnchorRoot, v.GetHeaderByHash)
+	return chainview.NewRecords(v.head, v.image, base, v.cl, v.image.GenesisAnchorRoot(), v.GetHeaderByHash)
 }

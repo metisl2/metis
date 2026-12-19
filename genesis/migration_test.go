@@ -89,12 +89,12 @@ func TestFinalizedMigration(t *testing.T) {
 	m.ExecutionGenesisHeight = 41
 	m.Instance = crypto.Keccak256Hash([]byte("M9 controlled network"))
 	signFixtureNetwork(t, &m)
-	route := BridgeProxy{Proxy: BridgeDeployment{common.HexToAddress("0x1234"), common.HexToHash("0x1111")}, Implementation: BridgeDeployment{common.HexToAddress("0x5678"), common.HexToHash("0x2222")}}
+	route := BridgeDeployment{common.HexToAddress("0x1234"), common.HexToHash("0x1111")}
 	authority, err := jsonfile.Read[l1source.Authority](authorityPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.GenericBridge = &GenericBridge{Owner: m.HubOwner, L1METISToken: common.HexToAddress("0x7890"), L1ChainID: authority.Chain.ChainID.Uint64(), Settlement: route, Hub: route, Receiver: route, HistoryRegistry: route, HistoryInstance: common.Hash{7}, HistoryProfile: common.Hash{8}, SettlementInstance: common.HexToHash("0x44"), SettlementProfile: common.HexToHash("0x55"), L1OutboxInstance: common.HexToHash("0x66"), L2OutboxInstance: common.HexToHash("0x77"), EpochCapacity: 300, MaxTargetGas: 100000, MaxDataBytes: 4096, FixedFeeWei: big.NewInt(13)}
+	m.GenericBridge = &GenericBridge{Owner: m.HubOwner, L1METISToken: common.HexToAddress("0x7890"), L1ChainID: authority.Chain.ChainID.Uint64(), Settlement: route, Hub: route, Receiver: route, Escrow: route, HistoryRegistry: route, HistoryInstance: common.Hash{7}, HistoryVersion: 1, SettlementInstance: common.HexToHash("0x44"), L1BridgeVersion: 1, L2BridgeVersion: 1, L1OutboxInstanceID: common.HexToHash("0x66"), L2OutboxInstanceID: common.HexToHash("0x77"), EpochCapacity: 300, MaxTargetGas: 100000, MaxDataBytes: 4096, FixedFeeWei: big.NewInt(13)}
 	dir := t.TempDir()
 	write := func(name string, v any) []byte {
 		t.Helper()

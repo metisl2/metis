@@ -27,8 +27,8 @@ func WithOfflineRecords(dir string, image *genesis.Image, read func(chainview.Re
 		return err
 	}
 	defer func() { err = errors.Join(err, db.Close()) }()
-	profile := image.ConsensusProfile()
-	genesisRecords := chainview.NewRecords(protocol.Head{}, image, nil, db, profile.AnchorRoot, nil)
+	anchor := image.GenesisAnchorRoot()
+	genesisRecords := chainview.NewRecords(protocol.Head{}, image, nil, db, anchor, nil)
 	head := genesisRecords.GenesisHead()
 	if found, err := db.Has([]byte(storage.CommonHeadKey)); err != nil {
 		return err
@@ -72,7 +72,7 @@ func WithOfflineRecords(dir string, image *genesis.Image, read func(chainview.Re
 	if header == nil || header.Root != head.ExecutionRoot {
 		return errors.New("execution header differs from the published common head")
 	}
-	return read(chainview.NewRecords(head, image, base, db, profile.AnchorRoot, func(hash common.Hash) *types.Header {
+	return read(chainview.NewRecords(head, image, base, db, anchor, func(hash common.Hash) *types.Header {
 		number, ok := rawdb.ReadHeaderNumber(execution, hash)
 		if !ok {
 			return nil

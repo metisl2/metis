@@ -1,30 +1,31 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
 
+import {Vm} from "forge-std/Vm.sol";
 import {SignedTransaction} from "./SignedTransaction.sol";
 import {TransparentUpgradeableProxy} from "@openzeppelin/contracts/proxy/transparent/TransparentUpgradeableProxy.sol";
 import {L1Settlement} from "../contracts/l1/L1Settlement.sol";
 import {HistoryRegistry} from "../contracts/l1/HistoryRegistry.sol";
 import {DevelopmentProofFixtures} from "../contracts/dev/l1/DevelopmentProofFixtures.sol";
-import {blobRoot} from "../contracts/l1/BlobCoverage.sol";
-import {BatchManifest, batchId} from "../contracts/l1/BatchManifest.sol";
+import {packRange} from "../contracts/l1/BatchManifest.sol";
 import {
     StateAnchor,
     OutboxCheckpoint,
     SettlementPublicValues,
-    OpeningPosition
+    SettlementClaim,
+    batchCommitment,
+    rangePublicationCommitment
 } from "../contracts/l1/SettlementRange.sol";
 
 /// @dev Checks settlement gas limits under Osaka and Amsterdam.
 contract SettlementGasEnvelopeTest is SignedTransaction {
     bytes32 private constant NETWORK = keccak256("network");
     bytes32 private constant INSTANCE = keccak256("instance");
-    bytes32 private constant PROFILE = keccak256("profile");
+    bytes32 private constant CONFIG_HASH = 0x6310a9012f0404be5b512c196e2b11917bac7ea60a433482d64c5ade016cc552;
     bytes32 private constant INITIAL = keccak256("initial");
     bytes32 private constant EPOCH = keccak256("epoch");
     uint256 private constant PROVER_KEY = 1;
-    uint32 private constant MAX_OPENINGS = 133;
-    uint64 private constant SUCCESS_PATHS = 9;
+    uint32 private constant MAX_BATCHES = 64;
     uint256 private constant CALL_GAS = 13_000_000;
 
     L1Settlement private registry;
@@ -42,29 +43,30 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
 
     function testWorstCalldataByteCostFitsTransactionCap() external pure {
         // Both forks charge at most 12 extra intrinsic gas when an ABI byte becomes nonzero.
-        assertEq(CALL_GAS + 12 * uint256(22116), 13_265_392);
-        assertLt(uint256(13_265_392), 1 << 24);
+        assertEq(CALL_GAS + 12 * uint256(2692), 13_032_304);
+        assertLt(uint256(13_032_304), 1 << 24);
     }
 
+    /// forge-config: default.isolate = true
     function testMaximumSettlementTransactionOsaka() external {
-        vm.expectCall(address(0x0a), bytes(""), uint64(MAX_OPENINGS) * SUCCESS_PATHS);
         _run("osaka");
     }
 
+    /// forge-config: default.isolate = true
     function testMaximumSettlementTransactionAmsterdam() external {
-        vm.expectCall(address(0x0a), bytes(""), uint64(MAX_OPENINGS) * SUCCESS_PATHS);
         _run("amsterdam");
     }
 
     function _run(string memory fork) private {
         vm.setEvmVersion(fork);
+        assertTrue(vm.isIsolateMode());
+        // Each path runs once signed and once as an isolated proxy call with the same calldata.
+        vm.expectCall(address(0x0a), bytes(""), uint64(0));
         vm.fee(0);
         vm.deal(vm.addr(PROVER_KEY), 1 ether);
-        HistoryRegistry history = new HistoryRegistry(NETWORK, INSTANCE, PROFILE, type(uint64).max, 32);
+        HistoryRegistry history = new HistoryRegistry(NETWORK, INSTANCE, type(uint64).max, 32, 1);
         verifier = new DevelopmentProofFixtures();
-        L1Settlement implementation = new L1Settlement(history, verifier, INITIAL, 0);
-        L1Settlement.SourceProfileRange[] memory profiles = new L1Settlement.SourceProfileRange[](1);
-        profiles[0] = L1Settlement.SourceProfileRange(1, PROFILE);
+        L1Settlement implementation = new L1Settlement(history, INITIAL, true);
         registry = L1Settlement(
             address(
                 new TransparentUpgradeableProxy(
@@ -76,17 +78,18 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
                             address(this),
                             NETWORK,
                             INSTANCE,
-                            PROFILE,
-                            profiles,
-                            L1Settlement.GenesisAnchor(NETWORK, PROFILE, INSTANCE, PROFILE)
+                            1,
+                            L1Settlement.ProofApproval(verifier, CONFIG_HASH),
+                            0,
+                            L1Settlement.GenesisAnchor(NETWORK, CONFIG_HASH, INSTANCE, CONFIG_HASH)
                         )
                     )
                 )
             )
         );
         registry.setProver(vm.addr(PROVER_KEY), true);
-        vm.store(address(history), keccak256(abi.encode(PROFILE, uint256(0))), bytes32(uint256(1)));
-        assertTrue(history.registered(PROFILE));
+        vm.store(address(history), keccak256(abi.encode(CONFIG_HASH, uint256(0))), bytes32(uint256(1)));
+        assertEq(history.checkpointVersions(CONFIG_HASH), 1);
 
         Path[9] memory cases = [
             Path(0, 0, 0, 0, false),
@@ -100,16 +103,19 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
             Path(5, 6, INITIAL, INITIAL, true)
         ];
         uint64 peak;
+        uint256 peakTransaction;
         for (uint256 i; i < cases.length; ++i) {
             uint256 snapshot = vm.snapshotState();
-            uint64 used = _acceptMaximum(cases[i]);
+            (uint64 used, uint256 total) = _acceptMaximum(cases[i]);
+            if (total > peakTransaction) peakTransaction = total;
             if (used > peak) peak = used;
             assertTrue(vm.revertToState(snapshot));
         }
         emit log_named_uint("maximum frame execution gas", peak);
+        emit log_named_uint("maximum transaction gas", peakTransaction);
     }
 
-    function _acceptMaximum(Path memory path) private returns (uint64 gasSpent) {
+    function _acceptMaximum(Path memory path) private returns (uint64 frameGas, uint256 totalGas) {
         uint64 parentH = path.parentE == 0 ? 0 : path.parentE + 3;
         if (parentH != 0) {
             // Seed a previously accepted parent. The real proxy must read and verify the complete anchor.
@@ -117,13 +123,13 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
             uint256 base = uint256(keccak256(abi.encode(parentH, uint256(12))));
             bytes32[12] memory record = [
                 NETWORK,
-                PROFILE,
+                CONFIG_HASH,
                 bytes32(uint256(parentH)),
                 NETWORK,
-                PROFILE,
+                CONFIG_HASH,
                 bytes32(uint256(path.parentE)),
                 INSTANCE,
-                PROFILE,
+                CONFIG_HASH,
                 bytes32(uint256(path.parentDomain == 0 ? 0 : 1)),
                 path.parentDomain,
                 path.parentDomain == 0 ? bytes32(0) : EPOCH,
@@ -133,7 +139,7 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
         }
         StateAnchor memory parent = registry.currentAnchor();
         StateAnchor memory post = registry.currentAnchor();
-        post.consensusHeight = parentH + 1 + path.postE - path.parentE;
+        post.consensusHeight = parentH + MAX_BATCHES;
         post.consensusBlockID = keccak256("next block");
         post.consensusStateRoot = keccak256("next CL");
         post.executionHeight = path.postE;
@@ -142,58 +148,51 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
             post.executionStateRoot = keccak256("next state");
         }
         if (path.postDomain != 0) post.outbox = OutboxCheckpoint(true, path.postDomain, EPOCH, path.increment ? 4 : 3);
-        bytes memory infinity = new bytes(48);
-        infinity[0] = 0xc0;
-        bytes32 versioned = bytes32(uint256(uint248(uint256(sha256(infinity)))) | (uint256(1) << 248));
-        bytes32[] memory hashes = new bytes32[](MAX_OPENINGS);
-        bytes memory opens = new bytes(uint256(MAX_OPENINGS) * 160);
-        OpeningPosition[] memory positions = new OpeningPosition[](MAX_OPENINGS);
-        for (uint32 i; i < MAX_OPENINGS; ++i) {
-            hashes[i] = versioned;
-            bytes32 z = bytes32(uint256(i) + 1);
-            bytes memory opening = abi.encodePacked(z, bytes32(0), infinity, infinity);
-            uint256 offset = uint256(i) * 160;
-            assembly ("memory-safe") {
-                mcopy(add(add(opens, 32), offset), add(opening, 32), 160)
-            }
-            positions[i] = OpeningPosition(i, versioned, z, 0);
+        // Every ID opens a distinct cold mapping slot. Blob count no longer changes calldata.
+        bytes32[] memory ids = new bytes32[](MAX_BATCHES);
+        uint256[] memory masks = new uint256[](MAX_BATCHES);
+        for (uint256 i; i < MAX_BATCHES; ++i) {
+            ids[i] = keccak256(abi.encode("batch", i));
+            masks[i] = (uint256(1) << 133) - 1;
+            vm.store(address(registry), keccak256(abi.encode(ids[i], uint256(10))), bytes32(masks[i]));
         }
-        BatchManifest memory manifest = BatchManifest(
-            NETWORK,
-            1,
-            INSTANCE,
-            parentH + 1,
-            post.consensusHeight,
-            parent.consensusBlockID,
-            post.consensusBlockID,
-            INSTANCE,
-            16 << 20,
-            blobRoot(hashes)
-        );
-        bytes32 id = batchId(manifest);
-        vm.store(address(registry), keccak256(abi.encode(id, uint256(10))), bytes32((uint256(1) << MAX_OPENINGS) - 1));
+        bytes32 range = packRange(parentH + 1, post.consensusHeight, 999, 999);
+        SettlementClaim memory claim = SettlementClaim(ids, range, INSTANCE, CONFIG_HASH, post);
         SettlementPublicValues memory values = SettlementPublicValues(
             NETWORK,
             INSTANCE,
-            PROFILE,
-            id,
+            CONFIG_HASH,
+            registry.scheduleCommitments(1),
+            batchCommitment(ids),
             INSTANCE,
-            keccak256(abi.encode(keccak256("METIS_OPENINGS_V1"), positions)),
-            PROFILE,
+            rangePublicationCommitment(range, masks),
+            CONFIG_HASH,
             parent,
             post
         );
         bytes memory proof = abi.encode(keccak256(abi.encode(values)));
         verifier.pin(abi.encode(values), proof);
-        bytes memory data =
-            abi.encodeCall(L1Settlement.acceptRange, (manifest, opens, values.historyCheckpointID, post, proof));
-        assertEq(data.length, 22116);
-        gasSpent = _execute(data);
-        assertEq(registry.latestAcceptedHeight(), post.consensusHeight);
-    }
+        bytes memory data = abi.encodeCall(L1Settlement.acceptRange, (CONFIG_HASH, claim, proof));
+        assertEq(data.length, 2692);
 
-    function _execute(bytes memory data) private returns (uint64) {
+        // executeTransaction exposes the implementation frame under the proxy's DELEGATECALL.
+        uint256 snapshot = vm.snapshotState();
         executeSigned(PROVER_KEY, address(registry), data, CALL_GAS);
-        return vm.lastFrameGas().gasTotalUsed;
+        frameGas = vm.lastFrameGas().gasTotalUsed;
+        assertEq(registry.latestAcceptedHeight(), post.consensusHeight);
+        assertTrue(vm.revertToState(snapshot));
+
+        // Isolation measures the entire transaction, including intrinsic, proxy and state gas.
+        vm.prank(vm.addr(PROVER_KEY));
+        (bool success,) = address(registry).call{gas: CALL_GAS}(data);
+        Vm.Gas memory transaction = vm.lastFrameGas();
+        assertTrue(success);
+        assertEq(registry.latestAcceptedHeight(), post.consensusHeight);
+        assertEq(transaction.gasLimit, CALL_GAS);
+        assertEq(transaction.gasRefunded, 0);
+        totalGas = CALL_GAS - transaction.gasRemaining;
+        assertEq(int256(totalGas), int256(uint256(transaction.gasTotalUsed)) + transaction.gasStateUsed);
+        assertGt(totalGas, frameGas);
+        assertLe(totalGas, CALL_GAS);
     }
 }

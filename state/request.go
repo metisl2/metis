@@ -193,7 +193,7 @@ func (c *RequestContext) resolveKeyReveals(reveals []protocol.KeyRevealCommitmen
 		return errors.New("key reveal list exceeds candidate limit")
 	}
 	if !c.SignaturePolicy.Known() {
-		return protocol.ErrUnknownSignatureProfile
+		return protocol.ErrUnknownProtocolVersion
 	}
 	resolved := make([]resolvedKeyReveal, 0, len(reveals))
 	var previousSequence uint64

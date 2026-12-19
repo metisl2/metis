@@ -59,7 +59,7 @@ type service struct {
 	lastSignatureAudit     time.Time
 	rangeDownload          sync.Mutex
 	proofVerifier          protocol.SignatureProofVerifier
-	proofConfig            proofverify.SignatureConfig
+	proofConfig            proofverify.SignatureRoutes
 	dataDir                string
 	l1Archive              *l1source.Archive
 	collector              *l1source.Collector
@@ -410,6 +410,10 @@ func (s *service) receiveOpen(ctx context.Context, id peer.ID, route protocol.Si
 		}
 	}
 	s.mu.Lock()
+	if o.Open.Height <= s.node.Head().H {
+		defer s.mu.Unlock()
+		return protocol.SignedBid{}, s.receiveInstalledAuction(id, route, protocol.PublicAuction{Open: o.Open, OpenSignature: o.Signature})
+	}
 	if err := s.verifyValidator(id, route); err != nil {
 		s.mu.Unlock()
 		return protocol.SignedBid{}, err
@@ -510,7 +514,7 @@ func (s *service) ensureOpenWitness(ctx context.Context, id peer.ID, o *protocol
 		if err != nil {
 			return err
 		}
-		if err := s.l1Archive.AcceptWitness(parent, parentRoot, o.Open.PublicationPlan, raw, s.image.AnchorRoot, time.Now()); err != nil {
+		if err := s.l1Archive.AcceptWitness(parent, parentRoot, o.Open.PublicationPlan, raw, func(a l1source.Anchor) (common.Hash, error) { return s.image.UpdateRoot(&o.Open, a) }, time.Now()); err != nil {
 			if errors.Is(err, l1source.ErrFinalityConflict) {
 				s.handleL1WorkerError(ctx, "receive witness", err)
 			}
@@ -527,18 +531,21 @@ func (s *service) recoverDecision(id peer.ID, q protocol.RecoveryRequest) ([]byt
 	return s.node.RecoveryRecord(q, []byte(id), wallClock{}.Now())
 }
 
+func (s *service) receiveInstalledAuction(id peer.ID, route protocol.SignedRoute, snapshot protocol.PublicAuction) error {
+	if err := s.node.ObserveInstalledAuctionFrom(&snapshot, route, []byte(id), wallClock{}.Now()); err != nil {
+		if errors.Is(err, consensus.ErrSafetyHalt) {
+			s.host.Update(s.node.RouteAuthority())
+		}
+		return err
+	}
+	return consensus.ErrSupersededDelivery
+}
+
 func (s *service) receiveSelection(ctx context.Context, id peer.ID, route protocol.SignedRoute, selection *p2p.SelectionPacket) ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if selection.Record.Open.Height <= s.node.Head().H {
-		snapshot := selection.Record.PublicAuction(selection.Plan)
-		if err := s.node.ObserveInstalledNoticeFrom(&snapshot, route, []byte(id), wallClock{}.Now()); err != nil {
-			if errors.Is(err, consensus.ErrSafetyHalt) {
-				s.host.Update(s.node.RouteAuthority())
-			}
-			return nil, err
-		}
-		return nil, consensus.ErrSupersededDelivery
+		return nil, s.receiveInstalledAuction(id, route, selection.Record.PublicAuction(selection.Plan))
 	}
 	if err := s.verifyValidator(id, route); err != nil {
 		return nil, err

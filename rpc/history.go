@@ -120,7 +120,7 @@ func (args callArgs) message(h *types.Header, chainID *big.Int) (*core.Message, 
 		return nil, errors.New("chainId does not match node")
 	}
 	if args.MaxFeePerBlobGas != nil || args.BlobVersionedHashes != nil {
-		return nil, errors.New("blob transactions are unsupported by the execution profile")
+		return nil, errors.New("blob transactions are unsupported by the execution rules")
 	}
 	msg := &core.Message{
 		From: args.From, To: args.To, GasLimit: h.GasLimit, Value: new(uint256.Int),

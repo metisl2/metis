@@ -48,7 +48,7 @@ func TestBidIntakeBindingAndRestart(t *testing.T) {
 	for _, other := range []protocol.Open{
 		{Height: 1, Attempt: 2, OpenTime: 2, BidDeadline: 4},
 		{Height: 1, Attempt: 1, OpenTime: 2, BidDeadline: 4, Parent: protocol.Head{BlockID: common.Hash{1}}},
-		{Height: 1, Attempt: 1, OpenTime: 2, BidDeadline: 4, Instance: common.Hash{1}},
+		{Height: 1, Attempt: 1, OpenTime: 2, BidDeadline: 4, NetworkInstanceID: common.Hash{1}},
 	} {
 		wrong := bid
 		wrong.Bid.AuctionID, err = other.AuctionID()
@@ -90,7 +90,7 @@ func TestBidIntakeBindingAndRestart(t *testing.T) {
 func TestSelectionAndCloseAreExclusive(t *testing.T) {
 	for _, closeFirst := range []bool{true, false} {
 		s := validatorSigner(t, t.TempDir(), 1)
-		o := protocol.Open{Height: 1, Attempt: 1, SelectionDeadline: 7, ProtocolProfile: testkeys.Profile}
+		o := protocol.Open{Height: 1, Attempt: 1, SelectionDeadline: 7, ProtocolVersion: testkeys.Version}
 		o.ValidatorKeyID = s.Key().ID(protocol.NetworkInstanceID{})
 		if _, err := s.SignOpen(t.Context(), &o, nil); err != nil {
 			t.Fatal(err)
@@ -147,7 +147,7 @@ func TestBidUpdateCapacity(t *testing.T) {
 	dir := t.TempDir()
 	s := validatorSigner(t, dir, 1)
 	defer func() { _ = s.Close() }()
-	o := protocol.Open{Height: 1, Attempt: 1, OpenTime: 1, BidDeadline: 3, SelectionDeadline: 4, ProtocolProfile: testkeys.Profile, MaxCandidateBytes: protocol.MaxCandidateBytes}
+	o := protocol.Open{Height: 1, Attempt: 1, OpenTime: 1, BidDeadline: 3, SelectionDeadline: 4, ProtocolVersion: testkeys.Version, MaxCandidateBytes: protocol.MaxCandidateBytes}
 	reserveTestOpen(t, s, &o)
 	id, err := o.AuctionID()
 	if err != nil {
@@ -170,7 +170,7 @@ func TestBidUpdateCapacity(t *testing.T) {
 		}
 		k := testkeys.Key{Private: key}
 		keys[index] = k.PublicKey()
-		p.Members[index] = state.Member{Permission: true, ActiveGwei: 10, Key: keys[index].Record(protocol.NetworkInstanceID(o.Instance)), BidBalanceGwei: 300}
+		p.Members[index] = state.Member{Permission: true, ActiveGwei: 10, Key: keys[index].Record(protocol.NetworkInstanceID(o.NetworkInstanceID)), BidBalanceGwei: 300}
 		const firstRejectedAmountGwei = 5
 		for amount := uint64(1); amount <= firstRejectedAmountGwei; amount++ {
 			input, err := protocol.MarshalSSZ(&protocol.Input{BidGwei: amount})
@@ -212,7 +212,7 @@ func TestBidUpdateCapacity(t *testing.T) {
 		t.Fatal("restart lost receipts", len(bids), err)
 	}
 	round := Round{Native: p}
-	policy := protocol.SignaturePolicyFor(o.ProtocolProfile)
+	policy := protocol.SignaturePolicyFor(o.ProtocolVersion)
 	var checks, valid atomic.Uint64
 	verification := time.Now()
 	result := freezeBids(context.Background(), o, p, bids, func(e protocol.SignedBid) bool {

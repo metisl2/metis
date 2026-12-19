@@ -8,8 +8,17 @@ import {
   encodeFunctionData,
 } from "viem";
 
-export async function cacheVector(client, profile, manifest, bridge, route, abi, direct) {
-  const address = profile.L2BridgeDispatcher,
+export async function cacheVector(
+  client,
+  system,
+  manifest,
+  bridge,
+  route,
+  abi,
+  direct,
+  hubUpgrade,
+) {
+  const address = system.L2BridgeDispatcher,
     receiver = abi("L2BridgeDispatcher"),
     originABI = abi("L1Origin");
   const transaction = async (eventName) => {
@@ -56,11 +65,16 @@ export async function cacheVector(client, profile, manifest, bridge, route, abi,
   });
   const applied = async (id) => {
     const origin = await client.readContract({
-      address: profile.L1Origin,
+      address: system.L1Origin,
       abi: originABI,
       functionName: "getOrigin",
       args: [id],
     });
+    if (id === proof.originIdentity)
+      assert(
+        origin.blockNumber >= BigInt(hubUpgrade.number),
+        "first delivery must prove the upgraded Hub",
+      );
     return encodeAbiParameters(originABI.find((f) => f.name === "getOrigin").outputs, [origin]);
   };
   const b = manifest.GenericBridge;
@@ -69,20 +83,16 @@ export async function cacheVector(client, profile, manifest, bridge, route, abi,
     route.genesisHash,
     manifest.ChainID,
     manifest.Instance,
-    b.L1OutboxInstance,
-    1,
-    1,
+    b.L1OutboxInstanceID,
+    b.L1BridgeVersion,
     0,
   ];
-  const binding = (x) => [
-    [x.Proxy.Account, x.Proxy.CodeHash],
-    [x.Implementation.Account, x.Implementation.CodeHash],
-  ];
+  const binding = (x) => [x.Account, x.CodeHash];
   const deployment = encodeAbiParameters(receiver.find((f) => f.type === "constructor").inputs, [
     b.Owner,
     domain,
     0,
-    [binding(b.Settlement), manifest.Instance, b.SettlementInstance, b.SettlementProfile],
+    [binding(b.Settlement), manifest.Instance, b.SettlementInstance],
     binding(bridge.Hub),
     b.EpochCapacity,
   ]);

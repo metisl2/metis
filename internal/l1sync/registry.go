@@ -23,19 +23,26 @@ type registryEvidence struct {
 	Registry checkpoint.RegistryOpening
 }
 
+// Use the version stored when this checkpoint was registered. Neither the
+// initial Registry version nor the current implementation selects old rules.
+func (r route) verifyRegistration(root, id common.Hash, proof checkpoint.RegistryOpening, reg checkpoint.Registration) (checkpoint.Anchor, error) {
+	version, err := r.CheckpointVersion(root, id, proof)
+	if err != nil || version == 0 {
+		return checkpoint.Anchor{}, errors.Join(err, errors.New("missing authenticated HistoryRegistry registration"))
+	}
+	return r.Anchor(reg, id, version, r.rules)
+}
+
 func registryProof(ctx context.Context, client *rpc.Client, hash common.Hash, r checkpoint.RegistryRoute, key common.Hash) (checkpoint.RegistryOpening, error) {
 	var p checkpoint.RegistryOpening
 	at := rpc.BlockNumberOrHashWithHash(hash, true)
 	err := request(ctx, func(ctx context.Context) error {
-		if err := client.CallContext(ctx, &p.Proxy, "eth_getProof", r.Registry, []common.Hash{checkpoint.ImplementationSlot, key}, at); err != nil {
-			return err
-		}
-		return client.CallContext(ctx, &p.Implementation, "eth_getProof", r.RegistryImplementation, []common.Hash{}, at)
+		return client.CallContext(ctx, &p.Proxy, "eth_getProof", r.Registry, []common.Hash{key}, at)
 	})
 	return p, err
 }
 
-// CollectRegistry pins both account proofs to one authenticated execution state.
+// CollectRegistry opens the registry proxy and registration at one authenticated execution state.
 // A mined transaction alone never completes this operation.
 func CollectRegistry(parent context.Context, path, dir string, image *genesis.Image, id common.Hash, wait time.Duration) error {
 	r, err := readRoute(path, image)
@@ -54,14 +61,13 @@ func CollectRegistry(parent context.Context, path, dir string, image *genesis.Im
 		return err
 	}
 	defer el.Close()
-	key := checkpoint.RegistrationSlot(id)
 	for {
 		h, a, err := ref.FinalizedEvidence(ctx, image.SourceAuthority())
 		if err != nil && !errors.Is(err, l1source.ErrReferencePending) {
 			return err
 		}
 		if err == nil && a.Number >= r.FromBlock {
-			found, err := collectRegistration(ctx, el, r, a, h.Evidence, key, filepath.Join(dir, id.Hex()+".registry.json"))
+			found, err := collectRegistration(ctx, el, r, a, h.Evidence, id, filepath.Join(dir, id.Hex()+".registry.json"))
 			if err != nil || found {
 				return err
 			}
@@ -108,13 +114,13 @@ func readNativeOpening(dir string, id, cp common.Hash) (publicationIndex, error)
 	return index, nil
 }
 
-func collectRegistration(ctx context.Context, el *ethclient.Client, r route, a l1source.Anchor, evidence l1source.Evidence, key common.Hash, dest string) (bool, error) {
-	p, err := registryProof(ctx, el.Client(), a.Execution, r.RegistryRoute, key)
+func collectRegistration(ctx context.Context, el *ethclient.Client, r route, a l1source.Anchor, evidence l1source.Evidence, id common.Hash, dest string) (bool, error) {
+	p, err := registryProof(ctx, el.Client(), a.Execution, r.RegistryRoute, checkpoint.RegistrationSlot(id))
 	if err != nil {
 		return false, err
 	}
-	ok, err := r.Verify(a.State, key, p)
-	if err != nil || !ok {
+	version, err := r.CheckpointVersion(a.State, id, p)
+	if err != nil || version == 0 {
 		return false, err
 	}
 	binding, err := call(ctx, el, r, a.Execution, historyRegistryMethod)

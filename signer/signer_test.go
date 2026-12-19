@@ -30,7 +30,7 @@ func TestProofRangePreservesSignerResponsibilities(t *testing.T) {
 		t.Fatal("idle signer blocked", err)
 	}
 	slot := storage.NewSigningSlot(protocol.BidSigning, 2, protocol.FirstAttempt, 12)
-	if _, err := slot.Reserve(db, common.Hash{}, common.Hash{1}, []byte{3}, nil, false); err != nil {
+	if _, err := slot.Reserve(db, common.Hash{}, common.Hash{1}, []byte{3}, nil, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.InstallIdleRange(1, 3, install); err == nil || installed != 1 {
@@ -109,8 +109,8 @@ func TestRetirementCommitBoundaries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	network := protocol.NetworkInstanceID(r.Open.Instance)
-	a := SigningRetirement{NetworkInstanceID: r.Open.Instance, KeyID: common.Hash(public.ID(network)), Through: r.Header.Height, LastBlockID: common.Hash{1}, AcceptedID: common.Hash{2}}
+	network := protocol.NetworkInstanceID(r.Open.NetworkInstanceID)
+	a := SigningRetirement{NetworkInstanceID: r.Open.NetworkInstanceID, KeyID: common.Hash(public.ID(network)), Through: r.Header.Height, LastBlockID: common.Hash{1}, AcceptedID: common.Hash{2}}
 	load := func(uint64) (protocol.ReplayRecord, error) { return r, nil }
 	verify := func(anchor SigningRetirement) error {
 		if anchor != a {
@@ -131,7 +131,8 @@ func TestRetirementCommitBoundaries(t *testing.T) {
 				dir = t.TempDir()
 			}
 			open := func() *Signer {
-				s, err := Open(dir, backend, public, l1source.ArchivedFacts{})
+				schedule, _ := protocol.NewSchedule(1, 0, nil)
+				s, err := Open(dir, backend, public, l1source.ArchivedFacts{}, schedule)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -303,7 +304,7 @@ func reserveJournal(t *testing.T, db ethdb.KeyValueStore, o protocol.Open) commo
 		t.Fatal(err)
 	}
 	slot := storage.NewSigningSlot(protocol.OpenSigning, o.Height, o.Attempt)
-	if _, err := slot.Reserve(db, o.Parent.BlockID, common.Hash{}, raw, nil, false); err != nil {
+	if _, err := slot.Reserve(db, o.Parent.BlockID, common.Hash{}, raw, nil, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	id, err := o.AuctionID()
@@ -442,14 +443,42 @@ func TestBidJournalCompleteness(t *testing.T) {
 
 func TestBidIntakeFailedBatches(t *testing.T) {
 	dir := t.TempDir()
-	db, err := storage.OpenSignerJournal(dir)
+	key, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), make([]byte, 32))
 	if err != nil {
 		t.Fatal(err)
 	}
-	o := protocol.Open{Height: 1, Attempt: 1, OpenTime: 2, BidDeadline: 4}
-	id := reserveJournal(t, db, o)
-	faults := &retirementFaultDB{KeyValueStore: db}
-	s := &Signer{db: faults}
+	backend, err := signing.NewLocalKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	public, err := NativeSigningKey(backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schedule, err := protocol.NewSchedule(protocol.ProtocolV1, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := func() *Signer {
+		s, err := Open(dir, backend, public, l1source.ArchivedFacts{}, schedule)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	s := open()
+	o := protocol.Open{NetworkInstanceID: common.Hash{1}, ProtocolVersion: protocol.ProtocolV1,
+		Height: 1, Attempt: 1, ExecutionTime: 2, OpenTime: 2, BidDeadline: 4}
+	o.ValidatorKeyID = public.ID(protocol.NetworkInstanceID(o.NetworkInstanceID))
+	if _, err := s.SignOpen(t.Context(), &o, nil); err != nil {
+		t.Fatal(err)
+	}
+	id, err := o.AuctionID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	faults := &retirementFaultDB{KeyValueStore: s.db}
+	s.db = faults
 	if err := s.SetBidIntakePending(o, true); err != nil {
 		t.Fatal(err)
 	}
@@ -472,13 +501,9 @@ func TestBidIntakeFailedBatches(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err = storage.OpenSignerJournal(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = db.Close() }()
-	s = &Signer{db: db}
-	j, err := storage.ReadBidJournal(db, o)
+	s = open()
+	defer func() { _ = s.Close() }()
+	j, err := storage.ReadBidJournal(s.db, o)
 	if err != nil || j.Intake != storage.IntakePending || j.Total != 1 {
 		t.Fatal("lost pending state", j, err)
 	}
@@ -518,7 +543,7 @@ func TestSealedNoticeReadRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	notice := &protocol.SignedRecoveryNotice{Notice: protocol.RecoveryNotice{
-		H: 1, RecoveryRound: 1, SourceProtocolProfileID: protocol.ProtocolProfileID(record.Open.ProtocolProfile),
+		H: 1, RecoveryRound: 1,
 	}}
 	digest, err := protocol.SigningDigest(protocol.NoticeSigning, &notice.Notice)
 	if err != nil {
@@ -534,29 +559,33 @@ func TestSealedNoticeReadRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := slot.Reserve(db, common.Hash{}, common.Hash{}, body, nil, false); err != nil {
+	if _, err := slot.Reserve(db, common.Hash{}, common.Hash{}, body, nil, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := slot.StoreSignature(db, notice.OriginalHeightValidatorSignature); err != nil {
 		t.Fatal(err)
 	}
 	outage := errors.New("interrupted Notice read")
-	s := &Signer{db: noticeReadFault{db, outage}, publicKey: protocol.SigningKey{Algorithm: protocol.MLDSA65Algorithm, PublicKey: key.PublicKey().Bytes()}}
-	if err := s.checkSealedNotice(1, recovery); !errors.Is(err, outage) || errors.Is(err, storage.ErrConflictingSigningIntent) {
+	schedule, err := protocol.NewSchedule(protocol.ProtocolV1, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Signer{db: noticeReadFault{db, outage}, schedule: schedule, publicKey: protocol.SigningKey{Algorithm: protocol.MLDSA65Algorithm, PublicKey: key.PublicKey().Bytes()}}
+	if err := s.checkSealedNotice(1, record.Open.ProtocolVersion, recovery); !errors.Is(err, outage) || errors.Is(err, storage.ErrConflictingSigningIntent) {
 		t.Fatal("wrong read failure classification", err)
 	}
 	s.db = db
-	if err := s.checkSealedNotice(1, recovery); err != nil {
+	if err := s.checkSealedNotice(1, record.Open.ProtocolVersion, recovery); err != nil {
 		t.Fatal("failed to retry Notice", err)
 	}
 	notice.OriginalHeightValidatorSignature[0] ^= 1
-	if err := s.checkSealedNotice(1, recovery); !errors.Is(err, storage.ErrConflictingSigningIntent) {
+	if err := s.checkSealedNotice(1, record.Open.ProtocolVersion, recovery); !errors.Is(err, storage.ErrConflictingSigningIntent) {
 		t.Fatal("accepted changed Notice signature", err)
 	}
 	if err := slot.StoreSignature(db, notice.OriginalHeightValidatorSignature); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.checkSealedNotice(1, recovery); !errors.Is(err, storage.ErrConflictingSigningIntent) || !errors.Is(err, protocol.ErrInvalidSignatureValues) {
+	if err := s.checkSealedNotice(1, record.Open.ProtocolVersion, recovery); !errors.Is(err, storage.ErrConflictingSigningIntent) || !errors.Is(err, protocol.ErrInvalidSignatureValues) {
 		t.Fatal("accepted matching but invalid Notice signatures", err)
 	}
 }

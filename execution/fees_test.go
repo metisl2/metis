@@ -39,7 +39,7 @@ func TestFeeVectors(t *testing.T) {
 			if err := tx.UnmarshalBinary(tc.Envelope); err != nil {
 				t.Fatal(err)
 			}
-			got, err := execution.MeterDA(&tx)
+			got, err := execution.MeterDA(&tx, protocol.V1Rules().DAEnvelopeUnits)
 			if err != nil || got != tc.Units {
 				t.Fatalf("%d != %d: %v", got, tc.Units, err)
 			}

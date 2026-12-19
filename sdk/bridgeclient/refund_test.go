@@ -95,7 +95,7 @@ func TestArchivedEthereumRefund(t *testing.T) {
 			t.Fatal(err)
 		}
 		receiver, _ := image.RefundDispatchers()
-		return &ExecutionView{image, cut, el, receiver.Proxy.Account}
+		return &ExecutionView{image, cut, el, receiver.Account}
 	}
 	before := at(new(big.Int).Sub(included.BlockNumber, big.NewInt(1)))
 	type endpoint struct {

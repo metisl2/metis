@@ -11,7 +11,7 @@ if (
 )
   throw Error("usage: prepare-claim.mjs METIS_RPC BLOCK_HASH|latest RECIPIENT [AMOUNT_WEI]");
 const system = JSON.parse(
-  readFileSync(new URL("../../genesis/profile.json", import.meta.url)),
+  readFileSync(new URL("../../spec/protocol/v1.json", import.meta.url)),
 ).SystemAddresses;
 const client = createPublicClient({ transport: http(rpc) });
 const blockHash = anchor === "latest" ? (await client.getBlock()).hash : anchor;

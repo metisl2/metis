@@ -25,7 +25,6 @@ import (
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/l1sync"
 	preparedapi "github.com/metisl2/metis/internal/prepared"
-	"github.com/metisl2/metis/l1source/checkpoint"
 )
 
 func readPreparedManifest(ctx context.Context, base string, id common.Hash, index uint32, network common.Hash) (da.Prepared, error) {
@@ -76,7 +75,7 @@ func readPublication(ctx context.Context, base string, p da.Prepared, index uint
 	if err != nil {
 		return nil, nil, err
 	}
-	data, err := contract.Pack(publishDAMethod, p.Manifest, index, rangeProof)
+	data, err := contract.Pack(publishDAMethod, p.Manifest.Packed(), index, rangeProof)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -104,7 +103,7 @@ func (view settlementView) verifySigningEndpoint(ctx context.Context, client *et
 	if head.Hash() != view.Head.Hash() {
 		return nil, errors.New("publication endpoint disagrees with approved L1 head")
 	}
-	if err := view.verifySigningImplementation(ctx, client, head.Hash()); err != nil {
+	if err := view.verifySigningProxy(ctx, client, head.Hash()); err != nil {
 		return nil, err
 	}
 	contract, err := registryABI()
@@ -114,7 +113,7 @@ func (view settlementView) verifySigningEndpoint(ctx context.Context, client *et
 	for _, field := range []struct {
 		method   string
 		expected common.Hash
-	}{{"settlementInstance", view.Instance}, {"settlementProfile", view.Profile}, {"network", view.Network}} {
+	}{{"settlementInstance", view.Instance}, {"network", view.Network}} {
 		query, err := contract.Pack(field.method)
 		if err != nil {
 			return nil, err
@@ -130,27 +129,14 @@ func (view settlementView) verifySigningEndpoint(ctx context.Context, client *et
 	return chain, nil
 }
 
-// Check an execution override against the same approved proxy and implementation.
-func (view settlementView) verifySigningImplementation(ctx context.Context, client *ethclient.Client, block common.Hash) error {
-	if view.ProxyCodeHash == (common.Hash{}) {
-		return nil
-	}
+// An execution override must see the same governed proxy on the pinned branch.
+func (view settlementView) verifySigningProxy(ctx context.Context, client *ethclient.Client, block common.Hash) error {
 	proxy, err := client.CodeAtHash(ctx, view.Address, block)
 	if err != nil {
 		return err
 	}
-	slot, err := client.StorageAtHash(ctx, view.Address, checkpoint.ImplementationSlot, block)
-	if err != nil {
-		return err
-	}
-	implementation, err := client.CodeAtHash(ctx, view.Implementation, block)
-	if err != nil {
-		return err
-	}
-	if crypto.Keccak256Hash(proxy) != view.ProxyCodeHash ||
-		common.BytesToHash(slot) != common.BytesToHash(view.Implementation[:]) ||
-		crypto.Keccak256Hash(implementation) != view.ImplementationCodeHash {
-		return errors.New("publication endpoint differs from the approved settlement implementation")
+	if len(proxy) == 0 || crypto.Keccak256Hash(proxy) != view.ProxyCodeHash {
+		return errors.New("publication endpoint differs from the approved settlement proxy")
 	}
 	return nil
 }
@@ -487,7 +473,10 @@ func frozenPublication(tx *types.Transaction, id common.Hash, index uint32, hash
 	if err != nil {
 		return m, nil, err
 	}
-	m = *abi.ConvertType(args[0], new(da.BatchManifest)).(*da.BatchManifest)
+	m, err = da.DecodeManifest(data[len(method.ID) : len(method.ID)+da.ManifestABIBytes])
+	if err != nil {
+		return m, nil, err
+	}
 	got, err := m.ID()
 	sidecar := tx.BlobTxSidecar()
 	if err != nil || got != id || args[1].(uint32) != index ||

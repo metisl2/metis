@@ -92,7 +92,7 @@ func TestNativeKeyCommands(t *testing.T) {
 			if sidecar.Reveal.Sequence != request.Sequence || sidecar.Reveal.Algorithm != pub.Algorithm || sidecar.Reveal.KeyID != keyID || !bytes.Equal(sidecar.PublicKey, pub.PublicKey) {
 				t.Fatal("reveal sidecar differs from the request and selected key")
 			}
-			policy := protocol.SignaturePolicyFor(testkeys.Profile)
+			policy := protocol.SignaturePolicyFor(testkeys.Version)
 			outcome, err := policy.VerifyKeyRevealWitness(protocol.NetworkInstanceID(instance), sidecar.Reveal, protocol.SignDigest(request.ProofDigest(hub)), &sidecar)
 			if err != nil || outcome != protocol.KeyRevealValid {
 				t.Fatal("invalid RequestHub opening", err)

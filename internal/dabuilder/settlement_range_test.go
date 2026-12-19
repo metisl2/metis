@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -19,7 +20,7 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
-// Bind three consecutive publications to the signed backlog history and real KZG openings.
+// Bind three consecutive publications to the signed backlog history and the versioned hashes of the full Blobs.
 func TestBacklogSettlementVector(t *testing.T) {
 	t.Chdir("../..")
 	var history struct {
@@ -47,37 +48,33 @@ func TestBacklogSettlementVector(t *testing.T) {
 		t.Fatal("unexpected genesis")
 	}
 	type batch struct {
-		Manifest hexutil.Bytes
-		Post     protocol.Head
-		Opening  opening
+		Manifest            hexutil.Bytes
+		Post                protocol.Head
+		BlobVersionedHashes []common.Hash
 	}
 	vector := struct {
 		Genesis  genesis.Commitments
-		Profiles []genesis.SourceProfileRange
+		Schedule genesis.DeploymentSchedule
 		Ranges   []batch
-	}{Genesis: history.Genesis, Profiles: image.SourceProfiles()}
+	}{Genesis: history.Genesis, Schedule: image.DeploymentSchedule()}
 	store, err := da.OpenArchive(t.TempDir(), false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = store.Close() }()
-	domain := protocol.BlockIDDomain(image.ConsensusProfile().BlockDomain)
+	schedule := image.Schedule
 	first, err := protocol.DecodeRecord(history.Steps[0].Record)
 	if err != nil {
 		t.Fatal(err)
 	}
 	parent := first.Open.Parent
 	for _, end := range []uint64{1, 2, 5} {
-		p, err := store.Collect(t.Context(), parent, da.SettlementTarget{Profile: crypto.Keccak256Hash([]byte("profile"))}, domain, da.CollectionPolicy{Through: end, MaxWait: time.Minute, Compress: false}, func(_ context.Context, h uint64) ([]byte, error) { return history.Steps[h-1].Record, nil }, image.ProfilesAt)
+		p, err := store.Collect(t.Context(), parent, da.SettlementTarget{Instance: crypto.Keccak256Hash([]byte("instance"))}, schedule, da.CollectionPolicy{Through: end, MaxWait: time.Minute, Compress: false}, func(_ context.Context, h uint64) ([]byte, error) { return history.Steps[h-1].Record, nil })
 		if err != nil {
 			t.Fatal(err)
 		}
 		if p.Manifest.EndHeight != end {
 			t.Fatal("requested publication boundary", p.Manifest)
-		}
-		_, o, err := rangeOpenings(store, p, crypto.Keccak256Hash([]byte("instance")))
-		if err != nil || len(o) != 1 {
-			t.Fatal("opening", err)
 		}
 		rec, err := protocol.DecodeRecord(history.Steps[end-1].Record)
 		if err != nil {
@@ -93,7 +90,7 @@ func TestBacklogSettlementVector(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		vector.Ranges = append(vector.Ranges, batch{raw, parent, o[0]})
+		vector.Ranges = append(vector.Ranges, batch{raw, parent, p.BlobVersionedHashes})
 	}
 	body, err := json.MarshalIndent(vector, "", "  ")
 	if err != nil {

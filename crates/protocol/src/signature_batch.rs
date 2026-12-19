@@ -1,6 +1,7 @@
 //! Public journal and native relation for the external Signature Guest.
 use crate::{
-    BlockIDDomain, Hash, HeaderRoot, SignaturePolicy, SigningKey, derive_block_id,
+    Hash, HeaderRoot, ProtocolVersion, SignaturePolicy, SignatureProofVersion, SigningKey,
+    derive_block_id,
     key_reveal::{KeyRevealSidecar, MAX_KEY_REVEALS_PER_CANDIDATE},
     normal::{BASE_REPLAY_SIGNATURE_COUNT, ReplayInputs},
 };
@@ -8,13 +9,13 @@ use alloy_primitives::{B256, Keccak256, keccak256};
 use anyhow::{Context, Result, ensure};
 use tree_hash::TreeHash;
 
-pub const SIGNATURE_PUBLIC_VALUES_BYTES: usize = 208;
+pub const SIGNATURE_PUBLIC_VALUES_BYTES: usize = 152;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SignaturePublicValues {
     pub network_instance_id: B256,
-    pub source_profile_id: B256,
-    pub signature_profile_id: B256,
+    pub protocol_version: ProtocolVersion,
+    pub signature_proof_version: SignatureProofVersion,
     pub start_height: u64,
     pub end_height: u64,
     pub parent_block_id: B256,
@@ -26,13 +27,13 @@ impl SignaturePublicValues {
     pub fn encode(self) -> [u8; SIGNATURE_PUBLIC_VALUES_BYTES] {
         let mut out = [0; SIGNATURE_PUBLIC_VALUES_BYTES];
         out[0..32].copy_from_slice(&self.network_instance_id.0);
-        out[32..64].copy_from_slice(&self.source_profile_id.0);
-        out[64..96].copy_from_slice(&self.signature_profile_id.0);
-        out[96..104].copy_from_slice(&self.start_height.to_be_bytes());
-        out[104..112].copy_from_slice(&self.end_height.to_be_bytes());
-        out[112..144].copy_from_slice(&self.parent_block_id.0);
-        out[144..176].copy_from_slice(&self.last_block_id.0);
-        out[176..208].copy_from_slice(&self.auth_list_commitment.0);
+        out[32..36].copy_from_slice(&self.protocol_version.0.to_be_bytes());
+        out[36..40].copy_from_slice(&self.signature_proof_version.0.to_be_bytes());
+        out[40..48].copy_from_slice(&self.start_height.to_be_bytes());
+        out[48..56].copy_from_slice(&self.end_height.to_be_bytes());
+        out[56..88].copy_from_slice(&self.parent_block_id.0);
+        out[88..120].copy_from_slice(&self.last_block_id.0);
+        out[120..152].copy_from_slice(&self.auth_list_commitment.0);
         out
     }
 
@@ -43,13 +44,15 @@ impl SignaturePublicValues {
         );
         let value = Self {
             network_instance_id: B256::from_slice(&raw[0..32]),
-            source_profile_id: B256::from_slice(&raw[32..64]),
-            signature_profile_id: B256::from_slice(&raw[64..96]),
-            start_height: u64::from_be_bytes(raw[96..104].try_into()?),
-            end_height: u64::from_be_bytes(raw[104..112].try_into()?),
-            parent_block_id: B256::from_slice(&raw[112..144]),
-            last_block_id: B256::from_slice(&raw[144..176]),
-            auth_list_commitment: B256::from_slice(&raw[176..208]),
+            protocol_version: ProtocolVersion(u32::from_be_bytes(raw[32..36].try_into()?)),
+            signature_proof_version: SignatureProofVersion(u32::from_be_bytes(
+                raw[36..40].try_into()?,
+            )),
+            start_height: u64::from_be_bytes(raw[40..48].try_into()?),
+            end_height: u64::from_be_bytes(raw[48..56].try_into()?),
+            parent_block_id: B256::from_slice(&raw[56..88]),
+            last_block_id: B256::from_slice(&raw[88..120]),
+            auth_list_commitment: B256::from_slice(&raw[120..152]),
         };
         value.validate()?;
         Ok(value)
@@ -65,8 +68,8 @@ impl SignaturePublicValues {
     fn validate(self) -> Result<()> {
         ensure!(
             self.network_instance_id != B256::ZERO
-                && self.source_profile_id != B256::ZERO
-                && self.signature_profile_id != B256::ZERO
+                && self.protocol_version.rules().is_ok()
+                && self.signature_proof_version == SignatureProofVersion::V1
                 && self.parent_block_id != B256::ZERO
                 && self.last_block_id != B256::ZERO
                 && self.auth_list_commitment != B256::ZERO
@@ -80,7 +83,7 @@ impl SignaturePublicValues {
 
 pub fn initial_auth_list_commitment(
     network: B256,
-    source_profile: B256,
+    protocol_version: ProtocolVersion,
     start: u64,
     end: u64,
     parent: B256,
@@ -88,7 +91,7 @@ pub fn initial_auth_list_commitment(
     let mut hash = Keccak256::new();
     hash.update(keccak256(b"METIS_AUTH_LIST"));
     hash.update(network);
-    hash.update(source_profile);
+    hash.update(protocol_version.0.to_be_bytes());
     hash.update(start.to_be_bytes());
     hash.update(end.to_be_bytes());
     hash.update(parent);
@@ -111,37 +114,42 @@ pub fn append_auth_height(prior: B256, height: u64, roots: &[[u8; 32]]) -> Resul
 }
 
 /// Checks signatures and exact journal contents for one complete range. The
-/// caller supplies the BlockID domain and SignatureProfile ID pinned by the
+/// caller supplies the signature proof version pinned by the
 /// approved program. State authentication must independently match the journal
 /// against the obligations derived from the historical parent roles.
-pub struct SignatureBatchVerifier {
+pub struct SignatureBatchVerifier<'a> {
+    schedule: crate::ReplaySchedule<'a>,
     expected: SignaturePublicValues,
     policy: SignaturePolicy,
-    domain: BlockIDDomain,
+    enrollment: SignaturePolicy,
+    parent_time: Option<u64>,
     height: u64,
     parent: B256,
     auth: B256,
 }
 
-impl SignatureBatchVerifier {
+impl<'a> SignatureBatchVerifier<'a> {
     pub fn new(
         expected: SignaturePublicValues,
-        approved_signature_profile: B256,
-        domain: BlockIDDomain,
+        approved_signature_version: SignatureProofVersion,
+        schedule: crate::ReplaySchedule<'a>,
     ) -> Result<Self> {
         expected.validate()?;
         ensure!(
-            expected.signature_profile_id == approved_signature_profile,
-            "unexpected signature profile"
+            expected.signature_proof_version == approved_signature_version
+                && expected.network_instance_id == schedule.network(),
+            "unexpected signature proof version or network"
         );
         Ok(Self {
-            policy: SignaturePolicy::for_profile(expected.source_profile_id.0)?,
-            domain,
+            schedule,
+            policy: SignaturePolicy::signing(expected.protocol_version)?,
+            enrollment: SignaturePolicy::enrollment(expected.protocol_version)?,
+            parent_time: None,
             height: expected.start_height - 1,
             parent: expected.parent_block_id,
             auth: initial_auth_list_commitment(
                 expected.network_instance_id,
-                expected.source_profile_id,
+                expected.protocol_version,
                 expected.start_height,
                 expected.end_height,
                 expected.parent_block_id,
@@ -165,22 +173,26 @@ impl SignatureBatchVerifier {
             height <= self.expected.end_height
                 && inputs.header.height == height
                 && inputs.open.height == height
-                && inputs.header.network_id == self.expected.network_instance_id.0
-                && inputs.open.instance == self.expected.network_instance_id.0
-                && inputs.open.protocol_profile == self.expected.source_profile_id.0
+                && inputs.header.network_instance_id == self.expected.network_instance_id.0
+                && inputs.open.network_instance_id == self.expected.network_instance_id.0
+                && inputs.open.protocol_version == self.expected.protocol_version
                 && inputs.header.parent_id == self.parent.0
-                && inputs.open.parent.block_id == self.parent.0,
+                && inputs.open.parent.block_id == self.parent.0
+                && self
+                    .parent_time
+                    .is_none_or(|time| time == inputs.open.parent.time),
             "record outside signature context"
         );
+        inputs.verify_scheduled_time(self.schedule)?;
         inputs.verify_body_commitments()?;
-        let statements = inputs.auth_statements(self.domain)?;
+        let statements = inputs.auth_statements()?;
         ensure!(
             statements.len() == keys.len() && statements.len() == signatures.len(),
             "incomplete signature witness"
         );
         for ((statement, key), signature) in statements.iter().zip(keys).zip(signatures) {
             ensure!(
-                key.id(inputs.open.instance) == statement.key_id,
+                key.id(inputs.open.network_instance_id) == statement.key_id,
                 "signature witness KeyID mismatch"
             );
             ensure!(
@@ -192,18 +204,16 @@ impl SignatureBatchVerifier {
         ensure!(pops.len() == reveals.len(), "incomplete key reveal witness");
         let mut roots: Vec<_> = statements.iter().map(|s| s.tree_hash_root().0).collect();
         for (statement, witness) in pops.iter().zip(reveals) {
-            statement.verify(&self.policy, witness)?;
+            statement.verify(&self.enrollment, witness)?;
             roots.push(statement.tree_hash_root().0);
         }
         self.auth = append_auth_height(self.auth, height, &roots)?;
-        self.parent = derive_block_id(
-            HeaderRoot(Hash(inputs.header.tree_hash_root().0)),
-            self.domain,
-        )
-        .0
-        .0
-        .into();
+        self.parent = derive_block_id(HeaderRoot(Hash(inputs.header.tree_hash_root().0)))
+            .0
+            .0
+            .into();
         self.height = height;
+        self.parent_time = Some(inputs.header.time);
         Ok(())
     }
 
@@ -237,7 +247,7 @@ impl SignatureAggregation {
             parent: expected.parent_block_id,
             auth: initial_auth_list_commitment(
                 expected.network_instance_id,
-                expected.source_profile_id,
+                expected.protocol_version,
                 expected.start_height,
                 expected.end_height,
                 expected.parent_block_id,
@@ -253,8 +263,8 @@ impl SignatureAggregation {
         child.validate()?;
         ensure!(
             child.network_instance_id == self.expected.network_instance_id
-                && child.source_profile_id == self.expected.source_profile_id
-                && child.signature_profile_id == self.expected.signature_profile_id
+                && child.protocol_version == self.expected.protocol_version
+                && child.signature_proof_version == self.expected.signature_proof_version
                 && self.height.checked_add(1) == Some(child.start_height)
                 && child.end_height <= self.expected.end_height
                 && child.parent_block_id == self.parent,
@@ -266,7 +276,7 @@ impl SignatureAggregation {
         );
         let mut child_auth = initial_auth_list_commitment(
             child.network_instance_id,
-            child.source_profile_id,
+            child.protocol_version,
             child.start_height,
             child.end_height,
             child.parent_block_id,

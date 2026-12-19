@@ -20,12 +20,14 @@ import (
 )
 
 type SignatureConfig struct {
-	Executable                                             string
-	ExecutableSHA256                                       common.Hash
-	NetworkInstanceID, SourceProfileID, SignatureProfileID common.Hash
-	ProgramID, VerifyingKeyID, FormatID                    common.Hash
-	MaxProofBytes, MaxConcurrent                           uint32
-	TimeoutMillis                                          uint32
+	Executable                          string
+	ExecutableSHA256                    common.Hash
+	NetworkInstanceID                   common.Hash
+	ProtocolVersion                     protocol.ProtocolVersion
+	SignatureProofVersion               protocol.SignatureProofVersion
+	ProgramID, VerifyingKeyID, FormatID common.Hash
+	MaxProofBytes, MaxConcurrent        uint32
+	TimeoutMillis                       uint32
 }
 
 type SignatureVerifier struct {
@@ -39,7 +41,7 @@ func NewSignatureVerifier(config SignatureConfig) (*SignatureVerifier, error) {
 	if !filepath.IsAbs(config.Executable) || config.MaxProofBytes == 0 || config.MaxProofBytes > protocol.MaxProofArtifactProofBytes || config.MaxConcurrent == 0 || config.TimeoutMillis == 0 {
 		return nil, errors.New("invalid local signature verifier limits or path")
 	}
-	if slices.Contains([]common.Hash{config.ExecutableSHA256, config.NetworkInstanceID, config.SourceProfileID, config.SignatureProfileID, config.ProgramID, config.VerifyingKeyID, config.FormatID}, common.Hash{}) {
+	if config.ProtocolVersion != protocol.ProtocolV1 || config.SignatureProofVersion != protocol.SignatureProofV1 || slices.Contains([]common.Hash{config.ExecutableSHA256, config.NetworkInstanceID, config.ProgramID, config.VerifyingKeyID, config.FormatID}, common.Hash{}) {
 		return nil, errors.New("incomplete local signature verifier identity")
 	}
 	f, err := os.Open(config.Executable)
@@ -68,8 +70,8 @@ func NewSignatureVerifier(config SignatureConfig) (*SignatureVerifier, error) {
 // executable embeds the approved VK and validates the proof before returning its ID.
 func (v *SignatureVerifier) Verify(ctx context.Context, journal protocol.SignaturePublicValues, artifact *protocol.ProofArtifact) error {
 	c := v.config
-	if journal.NetworkInstanceID != c.NetworkInstanceID || journal.SourceProfileID != c.SourceProfileID || journal.SignatureProfileID != c.SignatureProfileID || artifact == nil || uint64(len(artifact.Proof)) > uint64(c.MaxProofBytes) {
-		return errors.New("signature proof outside local verifier profile")
+	if journal.NetworkInstanceID != c.NetworkInstanceID || journal.ProtocolVersion != c.ProtocolVersion || journal.SignatureProofVersion != c.SignatureProofVersion || artifact == nil || uint64(len(artifact.Proof)) > uint64(c.MaxProofBytes) {
+		return errors.New("signature proof outside local verifier route")
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(c.TimeoutMillis)*time.Millisecond)
 	defer cancel()
@@ -113,4 +115,69 @@ func (r *verifierResponse) Write(p []byte) (int, error) {
 	}
 	r.bytes = append(r.bytes, p...)
 	return len(p), nil
+}
+
+// SignatureRoutes is an operator-approved allowlist. A peer may select a
+// candidate route but cannot supply verifier settings or executable paths.
+type SignatureRoutes []SignatureConfig
+
+func (routes SignatureRoutes) MaxProofBytes() uint32 {
+	var limit uint32
+	for _, c := range routes {
+		limit = max(limit, c.MaxProofBytes)
+	}
+	return limit
+}
+
+type routeKey struct {
+	network             common.Hash
+	source              protocol.ProtocolVersion
+	proof               protocol.SignatureProofVersion
+	program, vk, format common.Hash
+}
+
+func (c SignatureConfig) key() routeKey {
+	return routeKey{c.NetworkInstanceID, c.ProtocolVersion, c.SignatureProofVersion, c.ProgramID, c.VerifyingKeyID, c.FormatID}
+}
+
+func proofRoute(j protocol.SignaturePublicValues, a *protocol.ProofArtifact) routeKey {
+	return routeKey{j.NetworkInstanceID, j.ProtocolVersion, j.SignatureProofVersion, a.ProgramID, a.VerifyingKeyID, a.FormatID}
+}
+
+func (routes SignatureRoutes) Approve(j protocol.SignaturePublicValues, a *protocol.ProofArtifact) error {
+	for _, c := range routes {
+		if c.key() == proofRoute(j, a) && uint64(len(a.Proof)) <= uint64(c.MaxProofBytes) {
+			return nil
+		}
+	}
+	return errors.New("unsupported signature proof route")
+}
+
+type Verifiers map[routeKey]*SignatureVerifier
+
+func (routes SignatureRoutes) Open() (Verifiers, error) {
+	if len(routes) == 0 {
+		return nil, errors.New("empty signature verifier allowlist")
+	}
+	set := make(Verifiers, len(routes))
+	for _, c := range routes {
+		if _, ok := set[c.key()]; ok {
+			return nil, errors.New("duplicate signature verification route")
+		}
+		v, err := NewSignatureVerifier(c)
+		if err != nil {
+			return nil, err
+		}
+		set[c.key()] = v
+	}
+	return set, nil
+}
+
+func (vs Verifiers) Verify(ctx context.Context, j protocol.SignaturePublicValues, a *protocol.ProofArtifact) error {
+	if a != nil {
+		if v := vs[proofRoute(j, a)]; v != nil {
+			return v.Verify(ctx, j, a)
+		}
+	}
+	return errors.New("unapproved signature verification route")
 }

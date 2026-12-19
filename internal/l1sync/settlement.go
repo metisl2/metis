@@ -127,7 +127,7 @@ func (s *Sync) processEvidence(anchor l1source.Anchor, file string) error {
 		return nil
 	}
 	record := finalizedRecord{
-		Range:        protocol.FinalizedRange{ID: id, BatchID: accepted.BatchID, RegisteredID: registered, Head: accepted.Head, Outbox: &accepted.Outbox},
+		Range:        protocol.FinalizedRange{ID: id, BatchCommitment: accepted.BatchCommitment, RegisteredID: registered, HistoryVersion: index.Registration.HistoryVersion, Head: accepted.Head, Outbox: &accepted.Outbox},
 		Registration: l1Point{final.Number, final.Execution}, BeaconSlot: index.Registration.Slot,
 	}
 	return s.retainFinalized(anchor, record, finalityProof{final, index.Registry, index.Registration, index.Target})

@@ -8,6 +8,8 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   createPublicClient,
+  decodeEventLog,
+  decodeFunctionData,
   encodeDeployData,
   encodeFunctionData,
   getContractAddress,
@@ -19,12 +21,23 @@ import {
   zeroHash,
 } from "viem";
 import { bridgeSourceDomain } from "@metisl2/sdk/bridge";
-import { deployLocal, productionProfile, run } from "./l1.mjs";
-const vector = JSON.parse(readFileSync("spec/testvectors/da/settlement-profile.json"));
-assert.deepEqual(productionProfile(vector, vector.history), {
-  commitment: vector.commitment,
-  profile: vector.profile,
-});
+import { stringifyProtocolJSON } from "../da/protocol-json.mjs";
+import { deployLocal, deriveSettlement, settlementConfig, run, upgradeAction } from "./l1.mjs";
+const vector = JSON.parse(readFileSync("spec/testvectors/da/settlement-config.json"));
+for (const { protocolVersion, scheduleCommitment, proofConfigHash } of [
+  ...vector.prefixes,
+  vector.candidate,
+]) {
+  const c =
+    protocolVersion === 2 && scheduleCommitment === vector.candidate.scheduleCommitment
+      ? { ...vector, upgradeTimestamps: [vector.candidate.timestamp, vector.upgradeTimestamps[1]] }
+      : vector;
+  assert.deepEqual(settlementConfig(c, protocolVersion), {
+    settlementProgramCommitment: vector.settlementProgramCommitment,
+    scheduleCommitment,
+    proofConfigHash,
+  });
+}
 const [work, url] = process.argv.slice(2);
 const client = createPublicClient({ transport: http(url) });
 const [deployer, upgradeOwner, owner] = await client.request({ method: "eth_accounts" });
@@ -41,8 +54,7 @@ const outboxDomain = bridgeSourceDomain({
   targetChainId: BigInt(chainId),
   targetNetworkInstanceId: genesisHash,
   outboxInstanceId: l2OutboxInstance,
-  messageVersion: 1,
-  commitmentVersion: 1,
+  bridgeVersion: 1,
   direction: 1,
 });
 const config = {
@@ -56,14 +68,14 @@ const config = {
   owner: deployer,
   upgradeOwner,
   historyInstance: id("history"),
-  historyProfile: id("history profile"),
+  historyVersion: 1,
   slotsPerEpoch: 8,
   gloasEpoch: 100,
-  settlementProfile: id("settlement"),
   outboxDomain,
   anchor: ["block", "state", "execution", "storage"].map(id),
-  profileStarts: [1],
-  profiles: [id("source")],
+  initialProtocolVersion: 1,
+  upgradeTimestamps: [],
+  upgradeVersions: [],
   publishers: [deployer],
   provers: [owner],
 };
@@ -90,10 +102,13 @@ assert(!existsSync(record("development")));
 const fixture = await broadcast("development");
 await assert.rejects(broadcast("stale"), /stale deployer nonce/);
 const nonce = () => client.getTransactionCount({ address: deployer, blockTag: "pending" });
+const announced = (await client.getBlock()).timestamp + 3600n;
 const external = {
   ...config,
   nonce: await nonce(),
   development: false,
+  upgradeTimestamps: [announced],
+  upgradeVersions: [2],
   owner,
   settlementProgram: {
     aggregationProgramID: id("aggregate program"),
@@ -103,20 +118,34 @@ const external = {
   },
 };
 const history = getContractAddress({ from: deployer, nonce: BigInt(external.nonce) + 1n });
-external.settlementProfile = productionProfile(external, history).profile;
+const { predictedHistoryRegistry, ...expected } = deriveSettlement(external);
+assert.equal(predictedHistoryRegistry, history);
+// The adapter is portable across deployments. Their actual identities are checked at
+// export and before an upgrade, independently of this profile calculation.
+const otherDeployment = deriveSettlement({
+  ...external,
+  nonce: external.nonce + 1,
+  genesisHash: id("other execution genesis"),
+  network: id("other Metis network"),
+  historyInstance: id("other history instance"),
+  gloasEpoch: external.gloasEpoch + 1,
+  slotsPerEpoch: 32,
+});
+assert.notEqual(otherDeployment.predictedHistoryRegistry, history);
+assert.equal(otherDeployment.proofConfigHash, expected.proofConfigHash);
 const adapter = JSON.parse(
-  readFileSync("contracts/out/ProfiledVerifierFixture.sol/ProfiledVerifierFixture.json"),
+  readFileSync("contracts/out/SettlementVerifierFixture.sol/SettlementVerifierFixture.json"),
 );
-const deployAdapter = async (profile) => {
+const deployContract = async (artifact, args) => {
   const hash = await client.request({
     method: "eth_sendTransaction",
     params: [
       {
         from: owner,
         data: encodeDeployData({
-          abi: adapter.abi,
-          bytecode: adapter.bytecode.object,
-          args: [profile],
+          abi: artifact.abi,
+          bytecode: artifact.bytecode.object,
+          args,
         }),
       },
     ],
@@ -125,8 +154,52 @@ const deployAdapter = async (profile) => {
   assert.equal(status, "success");
   return { address, codeHash: keccak256(await client.getCode({ address })) };
 };
-external.rangeVerifier = await deployAdapter(external.settlementProfile);
-const wrongProfileVerifier = await deployAdapter(config.settlementProfile);
+const deployAdapter = (configHash) => deployContract(adapter, [configHash]);
+external.rangeVerifier = await deployAdapter(expected.proofConfigHash);
+await assert.rejects(
+  plan("missing-proof-approval", external),
+  /independent proof configuration approval/,
+);
+external.proofConfigHash = expected.proofConfigHash;
+external.scheduleCommitment = expected.scheduleCommitment;
+await assert.rejects(
+  plan("missing-guest-approval", external),
+  /independent Guest history approval/,
+);
+external.guestHistory = {
+  genesisHash,
+  historyVersion: 1,
+  gloasEpoch: 100,
+  slotsPerEpoch: 8,
+  settlementProgramCommitment: expected.settlementProgramCommitment,
+};
+for (const [field, wrong, reason] of [
+  ["genesisHash", id("other Ethereum genesis"), /Guest Ethereum genesis/],
+  ["historyVersion", 2, /Guest history version/],
+  ["gloasEpoch", 101, /Guest Gloas epoch/],
+  ["slotsPerEpoch", 32, /Guest Beacon preset/],
+  ["settlementProgramCommitment", id("other program"), /Guest program commitment/],
+]) {
+  await assert.rejects(
+    plan("wrong-guest-" + field, {
+      ...external,
+      guestHistory: { ...external.guestHistory, [field]: wrong },
+    }),
+    reason,
+  );
+}
+await assert.rejects(
+  plan("missed-upgrade", {
+    ...external,
+    upgradeTimestamps: [(await client.getBlock()).timestamp + 1n],
+  }),
+  /missing required settlement upgrade/,
+);
+await assert.rejects(
+  plan("wrong-prefix-approval", { ...external, scheduleCommitment: zeroHash }),
+  /independent schedule prefix approval/,
+);
+const wrongConfigVerifier = await deployAdapter(id("wrong configuration"));
 await assert.rejects(
   plan("missing-program", { ...external, settlementProgram: undefined }),
   /production settlement program required/,
@@ -136,17 +209,36 @@ await assert.rejects(
   /Foundry settlement failed/,
 );
 await assert.rejects(
-  plan("wrong-range-profile", { ...external, rangeVerifier: wrongProfileVerifier }),
+  plan("wrong-range-config", { ...external, rangeVerifier: wrongConfigVerifier }),
   /Foundry settlement failed/,
 );
-for (const [name, overrides] of Object.entries({
-  source: { profiles: [id("wrong source")] },
-  network: { network: id("wrong Metis network") },
-  "history-profile": { historyProfile: id("wrong history profile") },
-  "history-instance": { historyInstance: id("wrong history instance") },
-  "history-fork": { gloasEpoch: external.gloasEpoch + 1 },
-  "program-key": {
+await assert.rejects(
+  plan("wrong-history-version", { ...external, historyVersion: 2 }),
+  /independent proof configuration approval/,
+);
+await assert.rejects(
+  plan("wrong-program-key", {
+    ...external,
     settlementProgram: { ...external.settlementProgram, verificationKeyCommitment: zeroHash },
+  }),
+  /incomplete settlement program/,
+);
+// Validate the schedule directly, independently of a mismatched production verifier.
+for (const [name, overrides] of Object.entries({
+  "zero-initial": { initialProtocolVersion: 0 },
+  "non-increasing-time": { upgradeTimestamps: [1000, 1000], upgradeVersions: [2, 3] },
+  "noncontiguous-version": { upgradeTimestamps: [1000, 1100], upgradeVersions: [2, 4] },
+})) {
+  await assert.rejects(
+    plan("wrong-" + name, { ...external, development: true, ...overrides }),
+    /invalid (initial version|upgrade timestamp|upgrade version)/,
+  );
+}
+for (const [name, overrides] of Object.entries({
+  "initial-version": {
+    initialProtocolVersion: 2,
+    upgradeTimestamps: [announced, announced + 3600n],
+    upgradeVersions: [3, 4],
   },
   program: {
     settlementProgram: { ...external.settlementProgram, aggregationProgramID: id("wrong program") },
@@ -154,7 +246,7 @@ for (const [name, overrides] of Object.entries({
 })) {
   await assert.rejects(
     plan("wrong-" + name, { ...external, ...overrides }),
-    /Foundry settlement failed/,
+    /independent proof configuration approval/,
   );
 }
 await assert.rejects(
@@ -167,6 +259,9 @@ await assert.rejects(
 assert.equal(await nonce(), external.nonce);
 const independent = await plan("external", external);
 assert.equal(independent.ownerActions.length, 2);
+for (const [key, value] of Object.entries(expected)) assert.equal(independent.config[key], value);
+assert.equal(independent.genesisBindings.HistoryVersion, 1);
+assert.equal(independent.config.proofConfigHash, expected.proofConfigHash);
 await assert.rejects(broadcast("external"), /must call setDAPublisher/);
 assert(!existsSync(record("external")));
 const journal = join(
@@ -237,7 +332,38 @@ const productionPlanPath = join(work, "external", "plan.json");
 const productionPlan = readFileSync(productionPlanPath);
 const missingProgram = JSON.parse(productionPlan);
 delete missingProgram.config.settlementProgram;
+const deploymentMismatches = [
+  ["network", id("wrong Metis network"), /Settlement.network/],
+  ["historyInstance", id("wrong history instance"), /HistoryRegistry.instance/],
+  ["gloasEpoch", external.gloasEpoch + 1, /HistoryRegistry.gloasEpoch/],
+  ["slotsPerEpoch", 32, /HistoryRegistry.slotsPerEpoch/],
+];
 try {
+  for (const [field, value, message] of deploymentMismatches) {
+    const altered = JSON.parse(productionPlan);
+    altered.config[field] = value;
+    // Even a matching local binding cannot replace the actual Registry instance.
+    if (field === "historyInstance") altered.genesisBindings.HistoryInstance = value;
+    assert.equal(settlementConfig(altered.config).proofConfigHash, expected.proofConfigHash);
+    writeFileSync(productionPlanPath, JSON.stringify(altered));
+    await assert.rejects(run("export", join(work, "external"), { url }), message);
+  }
+  for (const [field, value, message] of [
+    ["HistoryInstance", id("substituted"), /Genesis history instance/],
+    ["HistoryVersion", 2, /Genesis history version/],
+  ]) {
+    const altered = JSON.parse(productionPlan);
+    altered.genesisBindings[field] = value;
+    writeFileSync(productionPlanPath, JSON.stringify(altered));
+    await assert.rejects(run("export", join(work, "external"), { url }), message);
+  }
+  const wrongApproval = JSON.parse(productionPlan);
+  wrongApproval.config.proofConfigHash = id("substituted");
+  writeFileSync(productionPlanPath, JSON.stringify(wrongApproval));
+  await assert.rejects(
+    run("export", join(work, "external"), { url }),
+    /proofConfigHash differs from plan/,
+  );
   writeFileSync(productionPlanPath, JSON.stringify(missingProgram));
   await assert.rejects(
     run("export", join(work, "external"), { url }),
@@ -253,6 +379,8 @@ const bridge = {
   l2ChainId,
   l1OutboxInstance,
   l2OutboxInstance,
+  l1BridgeVersion: 1,
+  l2BridgeVersion: 1,
   genesisHeight: 0,
   settlementDirectory: join(work, "development"),
   settlement: fixture.contracts.Settlement.address,
@@ -270,8 +398,9 @@ const bridge = {
 };
 for (const [field, value, message] of [
   ["anchor", [id("different allocation"), ...bridge.anchor.slice(1)], /settlement anchor/],
-  ["profiles", [id("different profile")], /settlement source profiles/],
-  ["profileStarts", [2], /settlement source profile schedule/],
+  ["initialProtocolVersion", 2, /settlement initial protocol version/],
+  ["upgradeVersions", [2], /incomplete protocol schedule/],
+  ["upgradeTimestamps", [1000], /incomplete protocol schedule/],
   ["outboxDomain", id("foreign"), /settlement Outbox domain/],
 ]) {
   await assert.rejects(plan("wrong-" + field, { ...bridge, [field]: value }, "bridge"), message);
@@ -293,6 +422,8 @@ assert.equal(
 );
 const full = {
   ...bridge,
+  upgradeTimestamps: external.upgradeTimestamps,
+  upgradeVersions: external.upgradeVersions,
   development: false,
   nonce: await nonce(),
   settlementDirectory: join(work, "external"),
@@ -309,13 +440,336 @@ await assert.rejects(
     },
     "bridge",
   ),
-  /production bridge requires a bound production Settlement Profile/,
+  /production bridge requires a bound production Settlement configuration/,
 );
-await plan("bridge", full, "bridge");
+// Actual protected transactions install V2 and V3 after a one-version deployment.
+const additions = { upgradeTimestamps: [announced, announced + 3600n], upgradeVersions: [2, 3] };
+const scheduled = { ...external, ...additions };
+for (const [name, changes, error] of [
+  ["removed", { upgradeVersions: [], upgradeTimestamps: [] }, /settlement upgrade versions/],
+  ["moved", { upgradeTimestamps: [announced + 1n] }, /settlement upgrade timestamps/],
+  ["wrong-version", { upgradeVersions: [3] }, /invalid upgrade version/],
+]) {
+  await assert.rejects(plan("bridge-" + name, { ...full, ...changes }, "bridge"), error);
+}
+const current = (await client.getBlock()).timestamp;
+await assert.rejects(
+  plan(
+    "bridge-missing",
+    {
+      ...bridge,
+      nonce: await nonce(),
+      upgradeVersions: [2],
+      upgradeTimestamps: [current + 1n],
+    },
+    "bridge",
+  ),
+  /missing required settlement upgrade/,
+);
+// Governance can extend an originally empty registration after both deployments.
+// A fresh plan must see the new entry. The frozen V1 bridge export must not.
+const governanceReceipts = [];
+async function submit({ from, to, data }) {
+  const hash = await client.request({
+    method: "eth_sendTransaction",
+    params: [{ from, to, data }],
+  });
+  const receipt = await client.waitForTransactionReceipt({ hash });
+  assert.equal(receipt.status, "success");
+  if (to === fixture.contracts.Settlement.address || to === verified.contracts.Settlement.address) {
+    const call = decodeFunctionData({ abi: settlementABI, data });
+    assert.equal(receipt.logs.length, 1);
+    const event = decodeEventLog({ abi: settlementABI, ...receipt.logs[0] });
+    if (call.functionName === "approveProofConfig") {
+      const [version, historyVersion, { verifier, configHash }, program] = call.args;
+      assert.equal(event.eventName, "ProofConfigInstalled");
+      assert.deepEqual(event.args, { version, historyVersion, verifier, configHash, program });
+    } else if (call.functionName === "disableProofConfig") {
+      assert.equal(event.eventName, "ProofConfigDisabled");
+      assert.equal(event.args.proofConfigHash, call.args[0]);
+    } else {
+      assert.equal(event.eventName, "ProtocolUpgradeAppended");
+      assert.deepEqual(event.args, call.args[0]);
+    }
+  }
+  governanceReceipts.push({ from, to, data, receipt });
+  return hash;
+}
+const settlementABI = JSON.parse(
+  readFileSync("contracts/out/L1Settlement.sol/L1Settlement.json"),
+).abi;
+const developmentP2 = settlementConfig({ ...config, ...additions }, 2).proofConfigHash;
+for (const [functionName, args] of [
+  [
+    "approveProofConfig",
+    [
+      2,
+      1,
+      { verifier: fixture.contracts.RangeVerifier.address, configHash: developmentP2 },
+      zeroHash,
+    ],
+  ],
+  ["appendUpgrade", [{ timestamp: announced, version: 2 }, developmentP2]],
+]) {
+  await submit({
+    from: upgradeOwner,
+    to: fixture.contracts.Settlement.address,
+    data: encodeFunctionData({ abi: settlementABI, functionName, args }),
+  });
+}
+await assert.rejects(
+  plan("bridge-unregistered", { ...bridge, nonce: await nonce() }, "bridge"),
+  /unregistered on-chain upgrade/,
+);
+assert.deepEqual(await run("export", join(work, "bridge-fixtures"), { url }), suite);
+const settlementDir = full.settlementDirectory;
+const approvals = [];
+const governance = (approval, action, settings = scheduled) =>
+  upgradeAction(client, settlementDir, settings, approval, action);
+// Rotate a program and verifier independently of both schedules. The original remains
+// approved. A disabled key cannot be reused, even with the same adapter and program.
+const revisedProgram = {
+  ...external.settlementProgram,
+  verificationKeyCommitment: id("revised key"),
+};
+const revised = settlementConfig({ ...scheduled, settlementProgram: revisedProgram });
+const amended = {
+  ...external,
+  version: 1,
+  settlementProgram: revisedProgram,
+  proofConfigHash: revised.proofConfigHash,
+  guestHistory: {
+    ...external.guestHistory,
+    settlementProgramCommitment: revised.settlementProgramCommitment,
+  },
+  rangeVerifier: await deployAdapter(revised.proofConfigHash),
+};
+assert.notEqual(amended.proofConfigHash, external.proofConfigHash);
+await submit(await governance(amended, "plan-proof"));
+await governance({ ...external, version: 1 }, "verify-proof");
+await governance(amended, "verify-proof");
+await assert.rejects(
+  governance({ ...amended, upgradeOwner: owner }, "plan-disable"),
+  /Unauthorized/,
+);
+await submit(await governance(amended, "plan-disable"));
+const disabled = await governance(amended, "verify-disable");
+assert.equal(disabled.version, 1);
+assert.equal(disabled.historyVersion, 1);
+assert.equal(disabled.verifier.toLowerCase(), amended.rangeVerifier.address.toLowerCase());
+await assert.rejects(governance(amended, "plan-proof"), /InvalidRange/);
+await assert.rejects(governance(amended, "plan-disable"), /InvalidRange/);
+await governance({ ...external, version: 1 }, "verify-proof");
+for (const version of [2, 3]) {
+  const expectedVersion = settlementConfig(scheduled, version);
+  const approval = {
+    version,
+    historyVersion: 1,
+    settlementProgram: external.settlementProgram,
+    guestHistory: external.guestHistory,
+    upgradeOwner,
+    ...expectedVersion,
+    rangeVerifier: await deployAdapter(expectedVersion.proofConfigHash),
+  };
+  const prepare = (a) => governance(a, "plan-upgrade");
+  await assert.rejects(prepare(approval), /unapproved proof route/);
+  await assert.rejects(
+    governance({ ...approval, upgradeOwner: owner }, "plan-proof"),
+    /Unauthorized/,
+  );
+  const approveHash = await submit(await governance(approval, "plan-proof"));
+  console.log("Approved proof pair", version, 1, approveHash);
+  await governance(approval, "verify-proof");
+  await assert.rejects(governance(approval, "plan-proof"), /InvalidRange/);
+  await assert.rejects(prepare({ ...approval, upgradeOwner: owner }), /Unauthorized/);
+  await assert.rejects(
+    prepare({ ...approval, scheduleCommitment: zeroHash }),
+    /schedule prefix approval/,
+  );
+  await assert.rejects(
+    prepare({ ...approval, rangeVerifier: external.rangeVerifier }),
+    /unapproved proof route/,
+  );
+  await assert.rejects(
+    governance({ ...approval, rangeVerifier: external.rangeVerifier }, "plan-proof"),
+    /verifier configuration/,
+  );
+  await assert.rejects(
+    governance(approval, "plan-upgrade", {
+      ...scheduled,
+      approvedSettlementInstance: id("wrong instance"),
+    }),
+    /Genesis settlement instance/,
+  );
+  if (version === 2) {
+    for (const [field, value, message] of deploymentMismatches)
+      await assert.rejects(
+        governance(approval, "plan-upgrade", { ...scheduled, [field]: value }),
+        field === "network" ? /unexpected network/ : message,
+      );
+    await assert.rejects(
+      governance(approval, "plan-upgrade", { ...scheduled, nonce: scheduled.nonce + 1 }),
+      /predicted HistoryRegistry/,
+    );
+    const moved = { ...scheduled, upgradeTimestamps: [announced + 1n, announced + 3600n] };
+    await assert.rejects(
+      governance({ ...approval, ...settlementConfig(moved, version) }, "plan-upgrade", moved),
+      /settlement upgrade timestamps/,
+    );
+  }
+  const hash = await submit(await prepare(approval));
+  await assert.rejects(prepare(approval), /unexpected upgrade position/);
+  approvals.push(approval);
+  for (const old of approvals) await governance(old, "verify-upgrade");
+  if (version === 2) {
+    // The matching V2 is already installed. The client can approve a future V3
+    // without changing Settlement's original V1 deployment record.
+    await plan("bridge", { ...full, ...additions }, "bridge");
+    await plan("bridge-stale", full, "bridge");
+    await plan(
+      "bridge-wrong-date",
+      {
+        ...full,
+        ...additions,
+        upgradeTimestamps: [announced, announced + 3601n],
+      },
+      "bridge",
+    );
+  }
+  console.log(
+    "Installed proof route",
+    version,
+    hash,
+    expectedVersion.proofConfigHash,
+    expectedVersion.scheduleCommitment,
+  );
+}
+await assert.rejects(broadcast("bridge-stale"), /unregistered on-chain upgrade/);
+await assert.rejects(broadcast("bridge-wrong-date"), /on-chain prefix differs/);
+assert.equal(await nonce(), full.nonce);
 const result = await broadcast("bridge");
 assert(result.contracts.NativeTransfer.reused && result.contracts.METIS.reused);
 assert(!("DevelopmentERC20" in result.contracts));
 assert.deepEqual(result.contracts.Settlement, verified.contracts.Settlement);
+// Prepare the new Registry rules separately from the three Metis versions.
+const historyImplementation = {
+  ...(await deployContract(
+    JSON.parse(readFileSync("contracts/out/HistoryRegistry.sol/HistoryRegistry.json")),
+    [genesisHash, external.historyInstance, 120n, 8n, 2],
+  )),
+  gloasEpoch: 120,
+  slotsPerEpoch: 8,
+};
+const historyRoutes = [];
+const targetHistory = { historyVersion: 2, upgradeOwner, historyImplementation };
+const upgrade = { ...targetHistory, historyRoutes };
+const h2Program = {
+  ...external.settlementProgram,
+  childProgramsCommitment: id("reviewed H2 history program"),
+};
+await assert.rejects(governance(upgrade, "plan-history"), /incomplete history proof routes/);
+for (const version of [1, 2, 3]) {
+  const profile = settlementConfig(
+    { ...scheduled, historyVersion: 2, settlementProgram: h2Program },
+    version,
+  );
+  const route = {
+    ...targetHistory,
+    version,
+    settlementProgram: h2Program,
+    ...profile,
+    guestHistory: {
+      ...external.guestHistory,
+      historyVersion: 2,
+      gloasEpoch: 120,
+      settlementProgramCommitment: profile.settlementProgramCommitment,
+    },
+    rangeVerifier: await deployAdapter(profile.proofConfigHash),
+  };
+  assert.notEqual(route.proofConfigHash, settlementConfig(scheduled, version).proofConfigHash);
+  await assert.rejects(
+    governance({ ...route, guestHistory: external.guestHistory }, "plan-proof"),
+    /Guest history version/,
+  );
+  await assert.rejects(
+    governance(
+      { ...route, guestHistory: { ...route.guestHistory, gloasEpoch: 121 } },
+      "plan-proof",
+    ),
+    /Guest Gloas epoch/,
+  );
+  const hash = await submit(await governance(route, "plan-proof"));
+  console.log("Approved proof pair", version, 2, hash);
+  await governance(route, "verify-proof");
+  historyRoutes.push(route);
+}
+await assert.rejects(
+  governance({ ...upgrade, upgradeOwner: owner }, "plan-history"),
+  /Registry upgrade owner/,
+);
+await assert.rejects(
+  governance(
+    { ...upgrade, historyImplementation: { ...historyImplementation, slotsPerEpoch: 32 } },
+    "plan-history",
+  ),
+  /HistoryRegistry.slotsPerEpoch/,
+);
+await assert.rejects(
+  governance(
+    { ...upgrade, historyRoutes: [...historyRoutes.slice(0, 2), historyRoutes[0]] },
+    "plan-history",
+  ),
+  /wrong history protocol version/,
+);
+const historyTx = await submit(await governance(upgrade, "plan-history"));
+console.log("Upgraded HistoryRegistry", historyTx);
+await governance(upgrade, "verify-history");
+// Reuse the approval after a settlement crossing the first activation.
+// Only the Accepted watermark is simulated. versionAt and all proof route
+// reads go to the installed contracts.
+const advanced = {
+  ...client,
+  readContract: (call) =>
+    call.functionName === "latestAcceptedExecutionTime"
+      ? BigInt(scheduled.upgradeTimestamps[0])
+      : client.readContract(call),
+};
+const verifyAdvanced = (routes) =>
+  upgradeAction(
+    advanced,
+    settlementDir,
+    scheduled,
+    { ...upgrade, historyRoutes: routes },
+    "verify-history",
+  );
+await verifyAdvanced(historyRoutes);
+await verifyAdvanced(historyRoutes.slice(1));
+await assert.rejects(verifyAdvanced(historyRoutes.slice(2)), /incomplete history proof routes/);
+await assert.rejects(verifyAdvanced(historyRoutes.slice(0, 2)), /wrong history protocol version/);
+await assert.rejects(verifyAdvanced(historyRoutes.toReversed()), /wrong history protocol version/);
+await assert.rejects(governance(upgrade, "plan-history"), /unexpected history upgrade position/);
+for (const old of approvals) await governance(old, "verify-upgrade");
+await governance({ ...external, version: 1 }, "verify-proof");
+for (const route of historyRoutes) await governance(route, "verify-proof");
+// Keep a replacement for delayed V2/H1 work before disabling the adapter
+// used at activation. Re-auditing the frozen V2 prefix must still succeed.
+const replacement = settlementConfig({ ...scheduled, settlementProgram: revisedProgram }, 2);
+const replacementRoute = {
+  ...amended,
+  ...replacement,
+  version: 2,
+  rangeVerifier: await deployAdapter(replacement.proofConfigHash),
+};
+await submit(await governance(replacementRoute, "plan-proof"));
+await submit(await governance(approvals[0], "plan-disable"));
+await governance(approvals[0], "verify-disable");
+await assert.rejects(governance(approvals[0], "verify-proof"), /disabled proof route/);
+await governance(approvals[0], "verify-upgrade");
+await governance(replacementRoute, "verify-proof");
+writeFileSync(join(work, "governance-receipts.json"), stringifyProtocolJSON(governanceReceipts));
+// Re-export at the original receipt blocks. Later appends must not rewrite any Genesis approval.
+assert.deepEqual(await run("export", join(work, "external"), { url }), verified);
+assert.deepEqual(await run("export", join(work, "bridge"), { url }), result);
 // Disconnect the submission path after one mined transaction. Foundry must resume
 // from the confirmed prefix and keep its original creation receipt.
 const recovery = join(work, "recovery");

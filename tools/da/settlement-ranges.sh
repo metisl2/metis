@@ -13,7 +13,7 @@ for name in fulu gloas; do
     el=$(jq -er .el0 "$work/sources.json")
     nonce=$(cast nonce "$payer" --rpc-url "$el")
     node tools/genesis/register-checkpoint.mjs "$work" settlement-fulu --range fulu
-    jq '.Facts[0].ExecutionHash = .Prepared.ID' "$work/fulu.inputs.json" > "$work/conflicting-facts.inputs.json"
+    jq '.Facts[0].ExecutionHash = .Prepared[0].ID' "$work/fulu.inputs.json" > "$work/conflicting-facts.inputs.json"
     if node tools/genesis/register-checkpoint.mjs "$work" settlement-fulu --range conflicting-facts >"$work/conflicting-facts.log" 2>&1; then exit 1; fi
     grep -q 'frozen range history facts changed' "$work/conflicting-facts.log"
     test "$(cast nonce "$payer" --rpc-url "$el")" = "$nonce"
@@ -59,5 +59,6 @@ sender=$(cast rpc eth_getTransactionByHash "$inclusion" --rpc-url "$el" | jq -er
 test "$(cast to-check-sum-address "$sender")" = "$payer"
 jq -e '.pending==[] and .alerts==[] and .nonce>=2' "$work/window/registration-status.json" >/dev/null
 
-METIS_RETENTION_FIXTURE="$PWD/$work" go test -count=1 ./internal/noderun -run '^TestFinalizedArchiveMaintenance$'
+METIS_RETENTION_FIXTURE="$PWD/$work" go test -v -count=1 ./internal/noderun -run '^TestFinalizedArchiveMaintenance$'
 METIS_SETTLEMENT_GAP="$PWD/$work" go test -count=1 ./internal/noderun -run '^TestSettlementWithoutBlobAccess$'
+if [[ -z ${2:-} ]]; then node tools/da/export-accepted-range.mjs "$work"; fi

@@ -2,13 +2,21 @@
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { createPublicClient, createWalletClient, defineChain, http, parseEther } from "viem";
+import {
+  createPublicClient,
+  createWalletClient,
+  defineChain,
+  http,
+  parseEther,
+  sliceHex,
+} from "viem";
 import { parseProtocolJSON, stringifyProtocolJSON } from "../da/protocol-json.mjs";
+import { batchID } from "../da/manifest.mjs";
 import { businessOwner } from "./accounts.mjs";
 
 const [dir, action] = process.argv.slice(2);
 const read = (name) => parseProtocolJSON(readFileSync(join(dir, name + ".json")));
-const { RPC, Domain, MinBalanceWei } = read("account");
+const { RPC, Domain, MinBalanceWei, Route } = read("account");
 const chain = defineChain({
   id: 754157,
   name: "Local joint spending",
@@ -38,11 +46,18 @@ if (action === "fund") {
   assert.equal(Number(version.SigningAttempts), 1);
   assert.equal(Number(version.Attempts), 1);
   assert.equal(Intent.Publication.BatchID, read("batch").ID);
+  const route = parseProtocolJSON(readFileSync(Route));
+  assert.equal(Number(Intent.ProtocolVersion), 0);
+  const { pending } = read("executor-pending");
+  assert.equal(Number(pending.Intent.ProtocolVersion), 1);
+  assert.equal(pending.Versions[0].Reservation.DA.ProtocolVersion, pending.Intent.ProtocolVersion);
   assert.equal(Included.Hash, version.Hash);
   const hash = Included.Hash;
   const receipt = await client.getTransactionReceipt({ hash });
   const tx = await client.getTransaction({ hash });
   assert.equal(tx.type, "eip4844");
+  assert.equal(tx.to.toLowerCase(), route.address.toLowerCase());
+  assert.equal(batchID(sliceHex(tx.input, 4, 4 + 8 * 32)), Intent.Publication.BatchID);
   assert.equal(tx.nonce, Number(before.nextNonce));
   assert.equal(tx.from.toLowerCase(), address.toLowerCase());
   assert.equal(receipt.status, "success");

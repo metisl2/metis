@@ -32,11 +32,13 @@ import {
   zeroHash,
   parseAbiParameters,
 } from "viem";
-import { implementationSlot } from "../da/accepted-layout.mjs";
+import { verifySettlementLayout } from "../da/accepted-layout.mjs";
 import { parseProtocolJSON, stringifyProtocolJSON } from "../da/protocol-json.mjs";
 
 const json = (path) => parseProtocolJSON(readFileSync(path));
 const addr = (value) => getAddress(value.toLowerCase());
+const implementationSlot = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
+
 const adminSlot = toHex(BigInt(keccak256(stringToHex("eip1967.proxy.admin"))) - 1n, { size: 32 });
 const domain = (name) => keccak256(stringToHex(name));
 
@@ -51,7 +53,9 @@ function settlementInstance(c, proxy) {
   );
 }
 
-export function productionProfile(c, history) {
+function settlementProgramCommitment(c) {
+  if (c.development && !c.settlementProgram) return zeroHash;
+  assert(c.settlementProgram, "production settlement program required");
   const program = [
     c.settlementProgram.aggregationProgramID,
     c.settlementProgram.childProgramsCommitment,
@@ -62,42 +66,158 @@ export function productionProfile(c, history) {
     program.every((id) => id && id !== zeroHash),
     "incomplete settlement program",
   );
-  const commitment = keccak256(
+  return keccak256(
     encodeAbiParameters(parseAbiParameters("bytes32,bytes32,bytes32,bytes32,bytes32"), [
       domain("METIS_SETTLEMENT_PROGRAM_V1"),
       ...program,
     ]),
   );
+}
+
+function validateSchedule(c) {
+  assert.equal(
+    c.upgradeTimestamps.length,
+    c.upgradeVersions.length,
+    "incomplete protocol schedule",
+  );
+  assert(
+    Number.isInteger(c.initialProtocolVersion) &&
+      c.initialProtocolVersion > 0 &&
+      c.initialProtocolVersion <= 0xffffffff,
+    "invalid initial version",
+  );
+  let previous = 0n;
+  for (const [i, time] of c.upgradeTimestamps.entries()) {
+    assert(
+      BigInt(time) > previous && BigInt(time) <= 0xffffffffffffffffn,
+      "invalid upgrade timestamp",
+    );
+    assert(
+      c.upgradeVersions[i] === c.initialProtocolVersion + i + 1 &&
+        c.upgradeVersions[i] <= 0xffffffff,
+      "invalid upgrade version",
+    );
+    previous = BigInt(time);
+  }
+}
+
+// The original release can already contain approved future entries, even though
+// the initializer installs only V1. Later releases must preserve all of them.
+function checkScheduleExtension(initial, current) {
+  assert.equal(
+    current.initialProtocolVersion,
+    initial.initialProtocolVersion,
+    "settlement initial protocol version",
+  );
+  const n = initial.upgradeVersions.length;
+  assert.deepEqual(
+    current.upgradeVersions.slice(0, n),
+    initial.upgradeVersions,
+    "settlement upgrade versions",
+  );
+  assert.deepEqual(
+    current.upgradeTimestamps.slice(0, n).map(BigInt),
+    initial.upgradeTimestamps.map(BigInt),
+    "settlement upgrade timestamps",
+  );
+}
+
+async function checkInstalledPrefix(read, c, count) {
+  assert(count <= c.upgradeVersions.length, "unregistered on-chain upgrade");
+  for (let i = 0; i < count; ++i)
+    assert.deepEqual(
+      await read("upgrades", [BigInt(i)]),
+      [BigInt(c.upgradeTimestamps[i]), c.upgradeVersions[i]],
+      "on-chain prefix differs",
+    );
+}
+
+// A registered suffix can await governance only while appendUpgrade can still
+// install its first entry. All later timestamps are strictly increasing.
+function checkPendingUpgrade(c, count, timestamp, latestAccepted) {
+  const next = BigInt(c.upgradeTimestamps[count]);
+  assert(next > timestamp + 1n && next > latestAccepted, "missing required settlement upgrade");
+}
+
+// The 256-byte proof profile binds versions and program artifacts. The network, instance,
+// approved schedule prefix and registered checkpoint are separate journal words.
+export function settlementConfig(c, version = c.initialProtocolVersion) {
+  validateSchedule(c);
+  const count = version - c.initialProtocolVersion;
+  assert(
+    Number.isInteger(count) && count >= 0 && count <= c.upgradeVersions.length,
+    "version not in plan",
+  );
   const schedule = keccak256(
-    encodeAbiParameters(parseAbiParameters("bytes32,(uint64,bytes32)[]"), [
+    encodeAbiParameters(parseAbiParameters("bytes32,uint32,(uint64,uint32)[]"), [
       domain("METIS_SOURCE_PROFILE_SCHEDULE_V1"),
-      c.profiles.map((profile, i) => [BigInt(c.profileStarts[i]), profile]),
+      c.initialProtocolVersion,
+      c.upgradeTimestamps
+        .slice(0, count)
+        .map((timestamp, i) => [BigInt(timestamp), c.upgradeVersions[i]]),
     ]),
   );
-  const profile = keccak256(
+  return { ...proofProfile(c, version), scheduleCommitment: schedule };
+}
+
+// A version pair can be reviewed and installed before an activation date is selected.
+function proofProfile(c, version) {
+  assert(
+    Number.isInteger(version) && version > 0 && version <= 0xffffffff,
+    "invalid protocol version",
+  );
+  assert(
+    Number.isInteger(c.historyVersion) && c.historyVersion > 0 && c.historyVersion <= 0xffffffff,
+    "invalid history version",
+  );
+  const commitment = settlementProgramCommitment(c);
+  const configHash = keccak256(
     encodeAbiParameters(
-      parseAbiParameters(
-        "bytes32,bytes32,bytes32,uint32,bytes32,bytes32,address,bytes32,bytes32,bytes32,uint64,uint64,bytes32,bytes32",
-      ),
+      parseAbiParameters("bytes32,uint32,uint32,bytes32,bytes32,uint32,bytes32,bytes32"),
       [
         domain("METIS_SETTLEMENT_PROFILE_CONFIG_V1"),
-        c.network,
-        schedule,
+        version,
         1, // Shipped Blob codec.
-        domain("METIS_KZG_BINDING_V1"),
+        domain("METIS_DA_BLOB_KZG_V1"),
         blobRootDomain,
-        history,
-        c.genesisHash,
-        c.historyInstance,
-        c.historyProfile,
-        BigInt(c.gloasEpoch),
-        BigInt(c.slotsPerEpoch),
+        c.historyVersion,
         commitment,
-        domain("METIS_SETTLEMENT_PUBLIC_VALUES_V1"),
+        domain("METIS_SETTLEMENT_PUBLIC_VALUES_V2"),
       ],
     ),
   );
-  return { profile, commitment };
+  return {
+    proofConfigHash: configHash,
+    settlementProgramCommitment: commitment,
+  };
+}
+
+// Compare independently reviewed Guest metadata with the actual deployment parameters.
+// Never populate this approval from a Registry getter or the deployment settings.
+function checkGuestHistory(guest, c, commitment) {
+  assert(guest, "independent Guest history approval required");
+  assert.equal(guest.genesisHash, c.genesisHash, "Guest Ethereum genesis");
+  assert.equal(guest.historyVersion, c.historyVersion, "Guest history version");
+  assert.equal(BigInt(guest.gloasEpoch), BigInt(c.gloasEpoch), "Guest Gloas epoch");
+  assert.equal(BigInt(guest.slotsPerEpoch), BigInt(c.slotsPerEpoch), "Guest Beacon preset");
+  assert.equal(guest.settlementProgramCommitment, commitment, "Guest program commitment");
+}
+
+// DeployL1 creates the HistoryRegistry implementation and then its proxy.
+function historyProxy(config) {
+  return getContractAddress({ from: config.deployer, nonce: BigInt(config.nonce) + 1n });
+}
+
+export function deriveSettlement(config, version = config.initialProtocolVersion) {
+  const predictedHistoryRegistry = historyProxy(config);
+  return {
+    predictedHistoryRegistry,
+    ...settlementConfig(config, version),
+  };
+}
+
+function preparedConfig(stage, config) {
+  return stage === "settlement" ? { ...config, ...settlementConfig(config) } : config;
 }
 
 const proxies = {
@@ -141,7 +261,33 @@ async function network(client, c) {
   );
 }
 
-async function state(client, plan, contracts, blockNumber, verifyGrants = true) {
+// A verifier release is reusable across deployments. Check the selected Registry's actual
+// fork and preset alongside its identity at the same block as the Settlement route.
+async function checkHistoryRegistry(client, address, blockNumber, c, rules = c) {
+  const abi = json("contracts/out/HistoryRegistry.sol/HistoryRegistry.json").abi;
+  const fields = {
+    network: c.genesisHash,
+    instance: c.historyInstance,
+  };
+  if (rules)
+    Object.assign(fields, {
+      historyVersion: rules.historyVersion,
+      gloasEpoch: BigInt(rules.gloasEpoch),
+      slotsPerEpoch: BigInt(rules.slotsPerEpoch),
+    });
+  for (const [functionName, expected] of Object.entries(fields)) {
+    const actual = await client.readContract({ address, abi, functionName, blockNumber });
+    assert.equal(actual, expected, "HistoryRegistry." + functionName);
+  }
+}
+
+async function state(
+  client,
+  plan,
+  contracts,
+  blockNumber,
+  { verifyGrants = true, bridgeSchedule } = {},
+) {
   const { config: c, stage, genesisBindings } = plan;
   const read = (name, artifact, fn, args = []) =>
     client.readContract({
@@ -198,43 +344,51 @@ async function state(client, plan, contracts, blockNumber, verifyGrants = true) 
   const check = async (name, artifact, fn, expected, args = []) =>
     equal(await read(name, artifact, fn, args), expected, name + "." + fn);
   if (stage === "settlement") {
-    for (const [fn, expected] of Object.entries({
-      network: c.genesisHash,
-      instance: c.historyInstance,
-      historyProfile: c.historyProfile,
-      gloasEpoch: c.gloasEpoch,
-      slotsPerEpoch: c.slotsPerEpoch,
-    }))
-      await check("HistoryRegistry", "HistoryRegistry", fn, expected);
+    await checkHistoryRegistry(client, contracts.HistoryRegistry.address, blockNumber, c);
     for (const [fn, expected] of Object.entries({
       settlementInstance: genesisBindings.SettlementInstance,
       network: c.network,
-      settlementProfile: c.settlementProfile,
       historyRegistry: contracts.HistoryRegistry.address,
-      rangeVerifier: contracts.RangeVerifier.address,
+      development: c.development,
       outboxDomain: c.outboxDomain,
     }))
       await check("Settlement", "L1Settlement", fn, expected);
     await check("Settlement", "L1Settlement", "genesisAnchor", c.anchor);
-    for (let i = 0; i < c.profiles.length; i++)
-      await check(
-        "Settlement",
-        "L1Settlement",
-        "sourceProfiles",
-        [c.profileStarts[i], c.profiles[i]],
-        [BigInt(i)],
+    await check("Settlement", "L1Settlement", "initialProtocolVersion", c.initialProtocolVersion);
+    // Original deployment and grant receipts precede any governance append.
+    const readSettlement = (fn, args) => read("Settlement", "L1Settlement", fn, args);
+    const count = Number(await readSettlement("upgradeCount"));
+    if (bridgeSchedule) await checkInstalledPrefix(readSettlement, bridgeSchedule, count);
+    else assert.equal(count, 0, "Settlement.upgradeCount");
+    const approved = bridgeSchedule ?? c;
+    if (count < approved.upgradeVersions.length)
+      checkPendingUpgrade(
+        approved,
+        count,
+        (await client.getBlock({ blockNumber })).timestamp,
+        await readSettlement("latestAcceptedExecutionTime"),
       );
+    const derived = settlementConfig(c);
+    for (const [name, expected] of Object.entries(derived)) equal(c[name], expected, name);
+    await check(
+      "Settlement",
+      "L1Settlement",
+      "proofConfigs",
+      [contracts.RangeVerifier.address, c.initialProtocolVersion, c.historyVersion, true],
+      [derived.proofConfigHash],
+    );
+    await check("Settlement", "L1Settlement", "scheduleCommitments", derived.scheduleCommitment, [
+      c.initialProtocolVersion,
+    ]);
     if (!c.development) {
-      const { profile, commitment } = productionProfile(c, contracts.HistoryRegistry.address);
-      equal(c.settlementProfile, profile, "configured production profile");
-      await check("Settlement", "L1Settlement", "settlementProgram", commitment);
+      checkGuestHistory(c.guestHistory, c, derived.settlementProgramCommitment);
       const actual = await client.readContract({
         blockNumber,
         address: contracts.RangeVerifier.address,
-        abi: parseAbi(["function profileID() view returns (bytes32)"]),
-        functionName: "profileID",
+        abi: parseAbi(["function proofConfigHash() view returns (bytes32)"]),
+        functionName: "proofConfigHash",
       });
-      equal(actual, profile, "RangeVerifier profile");
+      equal(actual, derived.proofConfigHash, "RangeVerifier configuration");
     }
     if (!verifyGrants) return;
     for (const [list, fn, setter] of [
@@ -247,15 +401,14 @@ async function state(client, plan, contracts, blockNumber, verifyGrants = true) 
           `owner ${c.owner} must call ${setter}(${who},true) on ${contracts.Settlement.address}`,
         );
   } else {
-    const addresses = json("genesis/profile.json").SystemAddresses;
+    const addresses = json("spec/protocol/v1.json").SystemAddresses;
     const sourceDomain = bridgeSourceDomain({
       sourceChainId: BigInt(c.chainId),
       sourceNetworkInstanceId: c.genesisHash,
       targetChainId: BigInt(c.l2ChainId),
       targetNetworkInstanceId: c.network,
       outboxInstanceId: c.l1OutboxInstance,
-      messageVersion: 1,
-      commitmentVersion: 1,
+      bridgeVersion: c.l1BridgeVersion,
       direction: 0,
     });
     if (c.development) {
@@ -356,27 +509,63 @@ export async function run(action, dir, { stage, config, url, signing = [], file 
   assert(url, "L1_RPC_URL required");
   const client = createPublicClient({ transport: http(url) });
   const planFile = join(dir, "plan.json");
-  const plan = action === "plan" ? { stage, config } : json(planFile);
+  const plan = action === "plan" ? { stage, config: { ...config } } : json(planFile);
   const c = plan.config;
   stage = plan.stage;
   assert(["settlement", "bridge"].includes(stage), "unknown stage");
   await network(client, c);
-  if (stage === "settlement" && !c.development)
-    assert(c.settlementProgram, "production settlement program required");
+  if (stage === "settlement") {
+    verifySettlementLayout(json("contracts/out/L1Settlement.sol/L1Settlement.json").storageLayout);
+    const expected = settlementConfig(c);
+    if (action === "plan") {
+      if (!c.development) {
+        assert.equal(
+          c.proofConfigHash,
+          expected.proofConfigHash,
+          "independent proof configuration approval",
+        );
+        assert.equal(
+          c.scheduleCommitment,
+          expected.scheduleCommitment,
+          "independent schedule prefix approval",
+        );
+      }
+      Object.assign(c, expected);
+    } else {
+      for (const [name, value] of Object.entries(expected))
+        assert.equal(c[name], value, name + " differs from plan");
+      assert.equal(
+        plan.genesisBindings.HistoryVersion,
+        c.historyVersion,
+        "Genesis history version",
+      );
+      assert.equal(
+        plan.genesisBindings.HistoryInstance,
+        c.historyInstance,
+        "Genesis history instance",
+      );
+    }
+    if (action !== "export") {
+      if (!c.development)
+        checkGuestHistory(c.guestHistory, c, expected.settlementProgramCommitment);
+      if (c.upgradeVersions.length)
+        checkPendingUpgrade(c, 0, (await client.getBlock()).timestamp, 0n);
+    }
+  }
   let previous = {};
+  let earlier;
   if (stage === "bridge") {
-    const earlier = json(join(c.settlementDirectory, "plan.json"));
+    earlier = json(join(c.settlementDirectory, "plan.json"));
     assert.equal(earlier.stage, "settlement");
     if (!c.development)
       assert(
         !earlier.config.development && earlier.config.settlementProgram,
-        "production bridge requires a bound production Settlement Profile",
+        "production bridge requires a bound production Settlement configuration",
       );
     const prior = await run("export", c.settlementDirectory, { url });
     previous = prior.contracts;
     assert.equal(prior.network, c.network);
 
-    if (action !== "export") await state(client, earlier, prior.contracts);
     assert.equal(addr(c.settlement), addr(prior.contracts.Settlement.address));
     assert.equal(c.outboxDomain, earlier.config.outboxDomain, "settlement Outbox domain");
     assert.deepEqual(
@@ -384,24 +573,19 @@ export async function run(action, dir, { stage, config, url, signing = [], file 
       earlier.config.anchor,
       "bridge Genesis differs from settlement anchor",
     );
-    assert.deepEqual(c.profiles, earlier.config.profiles, "settlement source profiles");
-    assert.deepEqual(
-      c.profileStarts.map(BigInt),
-      earlier.config.profileStarts.map(BigInt),
-      "settlement source profile schedule",
-    );
+    validateSchedule(c);
+    checkScheduleExtension(earlier.config, c);
     if (c.approvedSettlementInstance) {
       assert.equal(
         c.approvedSettlementInstance,
         earlier.genesisBindings.SettlementInstance,
         "Genesis settlement instance",
       );
-      assert.equal(
-        c.approvedSettlementProfile,
-        earlier.config.settlementProfile,
-        "Genesis settlement profile",
-      );
     }
+    if (action !== "export")
+      await state(client, earlier, previous, await client.getBlockNumber({ cacheTime: 0 }), {
+        bridgeSchedule: c,
+      });
   }
   if (["broadcast", "resume"].includes(action) && !c.development && c.genesisDirectory) {
     assert.deepEqual(
@@ -424,27 +608,29 @@ export async function run(action, dir, { stage, config, url, signing = [], file 
       mkdirSync(dir, { recursive: true });
       assert(!existsSync(planFile), "choose a new plan directory");
       plan.contracts = forge(dir, stage, c, url, undefined, []);
+      if (stage === "settlement")
+        assert.equal(
+          addr(plan.contracts.HistoryRegistry.address),
+          historyProxy(c),
+          "predicted HistoryRegistry",
+        );
       const binding = (name) => ({
         Account: plan.contracts[name].address,
         CodeHash: plan.contracts[name].codeHash,
       });
-      const proxy = (name) => ({
-        Proxy: binding(name),
-        Implementation: binding(name + "Implementation"),
-      });
       plan.genesisBindings =
         stage === "settlement"
           ? {
-              Settlement: proxy("Settlement"),
-              HistoryRegistry: proxy("HistoryRegistry"),
+              Settlement: binding("Settlement"),
+              HistoryRegistry: binding("HistoryRegistry"),
               HistoryInstance: c.historyInstance,
-              HistoryProfile: c.historyProfile,
+              HistoryVersion: c.historyVersion,
               SettlementInstance: settlementInstance(c, plan.contracts.Settlement.address),
-              SettlementProfile: c.settlementProfile,
             }
           : {
-              Hub: proxy("Hub"),
-              Receiver: proxy("Dispatcher"),
+              Hub: binding("Hub"),
+              Receiver: binding("Dispatcher"),
+              Escrow: binding("Escrow"),
               L1METISToken: plan.contracts.METIS.address,
             };
       for (const [name, binding] of Object.entries(c.approved ?? {})) {
@@ -486,11 +672,6 @@ export async function run(action, dir, { stage, config, url, signing = [], file 
           plan.genesisBindings.SettlementInstance,
           c.approvedSettlementInstance,
           "Genesis settlement instance",
-        );
-        assert.equal(
-          c.settlementProfile,
-          c.approvedSettlementProfile,
-          "Genesis settlement profile",
         );
       }
       const dry = json(journal(dir, stage, c.chainId, true));
@@ -573,7 +754,10 @@ export async function run(action, dir, { stage, config, url, signing = [], file 
       ? BigInt(json(recordPath).authorizationBlock)
       : await client.getBlockNumber()
     : deploymentBlock;
-  await state(client, plan, contracts, deploymentBlock, authorizationBlock === deploymentBlock);
+  if (earlier) await state(client, earlier, previous, deploymentBlock, { bridgeSchedule: c });
+  await state(client, plan, contracts, deploymentBlock, {
+    verifyGrants: authorizationBlock === deploymentBlock,
+  });
   if (authorizationBlock !== deploymentBlock)
     await state(client, plan, contracts, authorizationBlock);
 
@@ -598,7 +782,9 @@ export async function deployLocal(stage, dir, config, url, signing) {
   assert.equal(plan.stage, stage);
   assert.deepEqual(
     parseProtocolJSON(stringifyProtocolJSON(plan.config)),
-    parseProtocolJSON(stringifyProtocolJSON({ ...config, nonce: plan.config.nonce })),
+    parseProtocolJSON(
+      stringifyProtocolJSON(preparedConfig(stage, { ...config, nonce: plan.config.nonce })),
+    ),
     "local deployment configuration changed",
   );
   const path = journal(dir, stage, config.chainId, false);
@@ -611,15 +797,282 @@ export async function deployLocal(stage, dir, config, url, signing) {
   return { plan, record };
 }
 
+async function checkRuntime(client, item, blockNumber) {
+  const code = await client.getCode({ address: item.address, blockNumber });
+  assert(code && keccak256(code) === item.codeHash, "unexpected upgrade dependency runtime");
+}
+
+// At one L1 block, check the independently approved Guest rules, program, adapter and
+// actual pair. A new approval has no activation time, even for a future protocol version.
+async function checkProofRoute(client, read, blockNumber, c, approval, action) {
+  const { version, rangeVerifier, proofConfigHash, guestHistory, settlementProgram } = approval;
+  assert.equal(approval.historyVersion, c.historyVersion, "wrong route history version");
+  const derived = proofProfile({ ...c, settlementProgram }, version);
+  assert.equal(derived.proofConfigHash, proofConfigHash, "proof configuration approval");
+  checkGuestHistory(guestHistory, c, derived.settlementProgramCommitment);
+  if (action !== "plan-proof") {
+    const installed = await read("proofConfigs", [proofConfigHash]);
+    assert.deepEqual(
+      installed.slice(0, 3),
+      [addr(rangeVerifier.address), version, c.historyVersion],
+      "unapproved proof route",
+    );
+    // Historical activation checks use the retained entry. A later disable
+    // only affects live route checks and new submissions.
+    if (action === "verify-upgrade") return derived.settlementProgramCommitment;
+    assert(installed[3], "disabled proof route");
+  }
+  await checkRuntime(client, rangeVerifier, blockNumber);
+  const adapter = await client.readContract({
+    address: rangeVerifier.address,
+    blockNumber,
+    abi: parseAbi(["function proofConfigHash() view returns (bytes32)"]),
+    functionName: "proofConfigHash",
+  });
+  assert.equal(adapter, proofConfigHash, "verifier configuration");
+  return derived.settlementProgramCommitment;
+}
+
+async function governanceCall(client, call, account, result) {
+  await client.simulateContract({ ...call, account, blockNumber: result.blockNumber });
+  return { ...result, from: account, to: call.address, data: encodeFunctionData(call) };
+}
+
+// Registry upgrades use its existing protected ProxyAdmin. A delayed batch can use
+// a newer checkpoint under an older Metis protocol. Only end times strictly below
+// the Accepted watermark are excluded. Retain all earlier proof routes.
+async function historyAction(client, read, blockNumber, c, registry, approval, current, verify) {
+  const { historyImplementation, historyRoutes, upgradeOwner } = approval;
+  const count = Number(await read("upgradeCount"));
+  await checkInstalledPrefix(read, c, count);
+  const historyVersion = c.historyVersion;
+  assert(
+    verify ? current === historyVersion : current < historyVersion,
+    "unexpected history upgrade position",
+  );
+  const first = await read("versionAt", [await read("latestAcceptedExecutionTime")]);
+  // Settlement can advance during governance finality. A reviewed prefix
+  // may have retired, but the entire outstanding suffix must still be live.
+  const start = c.initialProtocolVersion + count + 1 - historyRoutes.length;
+  assert(
+    start >= c.initialProtocolVersion && (verify ? start <= first : start === first),
+    "incomplete history proof routes",
+  );
+  for (const [i, route] of historyRoutes.entries()) {
+    assert.equal(route.version, start + i, "wrong history protocol version");
+    if (route.version < first) continue;
+    await checkProofRoute(client, read, blockNumber, c, route, "verify-proof");
+  }
+  const slot = async (key) =>
+    addr(
+      "0x" +
+        (
+          await client.getStorageAt({
+            address: registry.address,
+            slot: key,
+            blockNumber,
+          })
+        ).slice(-40),
+    );
+  const admin = await slot(adminSlot);
+  assert.equal(admin, addr(registry.admin), "Registry ProxyAdmin");
+  const abi = json("contracts/out/ProxyAdmin.sol/ProxyAdmin.default.json").abi;
+  const owner = await client.readContract({
+    address: admin,
+    abi,
+    blockNumber,
+    functionName: "owner",
+  });
+  assert.equal(addr(upgradeOwner), owner, "Registry upgrade owner");
+  assert.notEqual(owner, await read("owner"), "Registry upgrade owner must be independent");
+  const result = { historyVersion, blockNumber, implementation: historyImplementation.address };
+  if (verify) {
+    assert.equal(
+      await slot(implementationSlot),
+      addr(historyImplementation.address),
+      "Registry implementation",
+    );
+    return result;
+  }
+  const call = {
+    address: admin,
+    abi,
+    functionName: "upgradeAndCall",
+    args: [registry.address, historyImplementation.address, "0x"],
+  };
+  return governanceCall(client, call, upgradeOwner, result);
+}
+
+// These commands only simulate and verify governance calls. The protected owner sends
+// each approved transaction separately. Never mutate a historical deployment record.
+export async function upgradeAction(client, dir, c, approval, action) {
+  await network(client, c);
+  const plan = json(join(dir, "plan.json"));
+  assert.equal(plan.stage, "settlement");
+  const deployment = json(join(dir, "addresses.json"));
+  const { Settlement, HistoryRegistry, HistoryRegistryImplementation } = deployment.contracts;
+  assert.equal(deployment.network, c.network, "unexpected network");
+  for (const [name, binding] of Object.entries(c.approved ?? {})) {
+    const proxy = deployment.contracts[name];
+    assert.equal(addr(proxy.address), addr(binding.Account), name + " Genesis address");
+    assert.equal(proxy.codeHash, binding.CodeHash, name + " Genesis runtime");
+  }
+  assert.equal(deployment.genesisHash, c.genesisHash, "unexpected L1 genesis");
+  assert.equal(addr(HistoryRegistry.address), historyProxy(c), "predicted HistoryRegistry");
+  const blockNumber = await client.getBlockNumber({ cacheTime: 0 });
+  const target = {
+    address: Settlement.address,
+    abi: json("contracts/out/L1Settlement.sol/L1Settlement.json").abi,
+  };
+  const read = (functionName, args = []) =>
+    client.readContract({ ...target, functionName, args, blockNumber });
+  for (const item of [Settlement, HistoryRegistry]) await checkRuntime(client, item, blockNumber);
+  assert.equal(await read("network"), c.network);
+  const instance = settlementInstance(c, target.address);
+  if (c.approvedSettlementInstance)
+    assert.equal(c.approvedSettlementInstance, instance, "Genesis settlement instance");
+  assert.equal(await read("settlementInstance"), instance);
+  assert.equal(addr(await read("historyRegistry")), addr(HistoryRegistry.address));
+  assert.equal(await read("initialProtocolVersion"), c.initialProtocolVersion);
+  assert.equal(await read("development"), false, "production verifier required");
+  validateSchedule(c);
+  checkScheduleExtension(plan.config, c);
+
+  // A disabled program may no longer be available. Read the retained configuration
+  // directly and never depend on a call to the adapter in order to stop using it.
+  if (action === "plan-disable" || action === "verify-disable") {
+    const { proofConfigHash, upgradeOwner } = approval;
+    const [verifier, version, historyVersion, enabled] = await read("proofConfigs", [
+      proofConfigHash,
+    ]);
+    assert.notEqual(verifier, zeroAddress, "unknown proof configuration");
+    const result = { proofConfigHash, verifier, version, historyVersion, enabled, blockNumber };
+    if (action === "verify-disable") {
+      assert.equal(enabled, false, "proof configuration still enabled");
+      return result;
+    }
+    const call = { ...target, functionName: "disableProofConfig", args: [proofConfigHash] };
+    return governanceCall(client, call, upgradeOwner, result);
+  }
+
+  const {
+    version,
+    historyVersion,
+    rangeVerifier,
+    proofConfigHash,
+    scheduleCommitment,
+    upgradeOwner,
+  } = approval;
+  const current = await client.readContract({
+    address: HistoryRegistry.address,
+    blockNumber,
+    abi: json("contracts/out/HistoryRegistry.sol/HistoryRegistry.json").abi,
+    functionName: "historyVersion",
+  });
+  // Check a candidate directly before activation, and use the archived implementation
+  // when verifying an old route. The current implementation cannot describe an old proof.
+  const initial = historyVersion === plan.config.historyVersion;
+  const implementation = initial ? HistoryRegistryImplementation : approval.historyImplementation;
+  assert(implementation, "approved Registry implementation required");
+  const rules = initial
+    ? c
+    : {
+        ...c,
+        historyVersion,
+        gloasEpoch: implementation.gloasEpoch,
+        slotsPerEpoch: implementation.slotsPerEpoch,
+      };
+  await checkRuntime(client, implementation, blockNumber);
+  await checkHistoryRegistry(client, implementation.address, blockNumber, rules);
+  // A third version may now be active. Its identity must still match even
+  // when neither the initial release nor this approval describes its rules.
+  const liveRules =
+    current === historyVersion ? rules : current === plan.config.historyVersion ? c : null;
+  await checkHistoryRegistry(client, HistoryRegistry.address, blockNumber, c, liveRules);
+  const verify = action.startsWith("verify-");
+  if (action === "plan-history" || action === "verify-history") {
+    assert(!initial, "initial history version belongs to deployment");
+    return historyAction(
+      client,
+      read,
+      blockNumber,
+      rules,
+      HistoryRegistry,
+      approval,
+      current,
+      verify,
+    );
+  }
+
+  const result = { version, historyVersion, blockNumber, proofConfigHash };
+  const program = await checkProofRoute(client, read, blockNumber, rules, approval, action);
+  if (action === "verify-proof") return result;
+  if (action === "plan-proof") {
+    const args = [
+      version,
+      historyVersion,
+      { verifier: rangeVerifier.address, configHash: proofConfigHash },
+      program,
+    ];
+    return governanceCall(
+      client,
+      { ...target, functionName: "approveProofConfig", args },
+      upgradeOwner,
+      result,
+    );
+  }
+  assert(action === "plan-upgrade" || action === "verify-upgrade", "unknown governance action");
+  assert.equal(
+    settlementConfig(rules, version).scheduleCommitment,
+    scheduleCommitment,
+    "schedule prefix approval",
+  );
+  const offset = version - c.initialProtocolVersion - 1;
+  const count = Number(await read("upgradeCount"));
+  assert(
+    offset >= 0 && (verify ? count > offset : count === offset),
+    "unexpected upgrade position",
+  );
+  await checkInstalledPrefix(read, c, Math.min(count, offset + 1));
+  if (verify) {
+    assert.equal(await read("scheduleCommitments", [version]), scheduleCommitment);
+    return { ...result, scheduleCommitment };
+  }
+  assert.equal(historyVersion, current, "activation requires current history version");
+  const timestamp = BigInt(c.upgradeTimestamps[offset]);
+  const call = {
+    ...target,
+    functionName: "appendUpgrade",
+    args: [{ timestamp, version }, proofConfigHash],
+  };
+  return governanceCall(client, call, upgradeOwner, { ...result, timestamp, scheduleCommitment });
+}
+
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
   const [action, ...args] = process.argv.slice(2);
   const [stage, configFile, dir] = args;
   const options = { url: process.env.L1_RPC_URL };
-  if (action === "plan") {
-    options.stage = stage;
-    const settings = json(configFile);
-    options.config = genesisConfig(stage, settings);
-  } else if (action === "export") options.file = args[1];
-  else options.signing = args.slice(1);
-  await run(action, action === "plan" ? dir : args[0], options);
+  if (/^(plan|verify)-(proof|disable|upgrade|history)$/.test(action)) {
+    const approval = json(configFile);
+    const c = genesisConfig("settlement", approval);
+    const client = createPublicClient({ transport: http(options.url) });
+    console.log(stringifyProtocolJSON(await upgradeAction(client, stage, c, approval, action)));
+  } else if (action === "derive" || action === "derive-proof") {
+    const settings = json(args[0]);
+    const c = genesisConfig("settlement", settings);
+    if (settings.historyVersion !== undefined) c.historyVersion = settings.historyVersion;
+    console.log(
+      stringifyProtocolJSON(
+        action === "derive-proof" ? proofProfile(c, c.version) : deriveSettlement(c, c.version),
+      ),
+    );
+  } else {
+    if (action === "plan") {
+      options.stage = stage;
+      const settings = json(configFile);
+      options.config = genesisConfig(stage, settings);
+    } else if (action === "export") options.file = args[1];
+    else options.signing = args.slice(1);
+    await run(action, action === "plan" ? dir : args[0], options);
+  }
 }

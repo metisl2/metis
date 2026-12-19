@@ -25,11 +25,11 @@ type QueuedKeyReveal struct {
 }
 
 func (n *History) PublicKey(ref protocol.KeyRecord) ([]byte, error) {
-	return storage.NewPublicKeyStore(n.cl, protocol.NetworkInstanceID(n.profile.Instance)).Get(ref.Algorithm, ref.KeyID)
+	return storage.NewPublicKeyStore(n.cl, protocol.NetworkInstanceID(n.image.NetworkInstanceID())).Get(ref.Algorithm, ref.KeyID)
 }
 
 func (n *History) RetainPublicKey(ref protocol.KeyRecord, raw []byte) error {
-	return storage.NewPublicKeyStore(n.cl, protocol.NetworkInstanceID(n.profile.Instance)).Put(ref.Algorithm, ref.KeyID, raw)
+	return storage.NewPublicKeyStore(n.cl, protocol.NetworkInstanceID(n.image.NetworkInstanceID())).Put(ref.Algorithm, ref.KeyID, raw)
 }
 
 // MissingActivePublicKeys derives the lookup addresses from the installed
@@ -97,7 +97,7 @@ func (n *Node) AdmitKeyRevealSidecar(v protocol.KeyRevealSidecar) (bool, error) 
 	if err != nil {
 		return false, err
 	}
-	if r.KeyID != ref.KeyID || r.Sequence != ref.Sequence || r.Instance != n.profile.Instance || !r.KeyRequest() {
+	if r.KeyID != ref.KeyID || r.Sequence != ref.Sequence || r.Instance != n.image.NetworkInstanceID() || !r.KeyRequest() {
 		return false, errors.New("key reveal differs from pending request")
 	}
 	if cached, exists := n.runtime.keyReveals[ref]; exists && bytes.Equal(cached.Sidecar.PublicKey, v.PublicKey) && bytes.Equal(cached.Sidecar.Proof, v.Proof) {
@@ -106,8 +106,8 @@ func (n *Node) AdmitKeyRevealSidecar(v protocol.KeyRevealSidecar) (bool, error) 
 	if len(n.runtime.keyReveals) >= maxQueuedKeyRevealSidecars || n.runtime.keyRevealCounts[ref.Sequence] >= maxQueuedSidecarsPerRequest {
 		return false, errors.New("key reveal sidecar pool full")
 	}
-	network := protocol.NetworkInstanceID(n.profile.Instance)
-	outcome, err := n.round().SignaturePolicy().VerifyKeyRevealWitness(network, ref, protocol.SignDigest(r.ProofDigest(n.frozen.Hub)), &v)
+	network := protocol.NetworkInstanceID(n.image.NetworkInstanceID())
+	outcome, err := protocol.ImplementedAlgorithms().VerifyKeyRevealWitness(network, ref, protocol.SignDigest(r.ProofDigest(n.frozen.Hub)), &v)
 	if err != nil {
 		return false, err
 	}
@@ -141,7 +141,7 @@ func (n *Node) WantsKeyReveal(ref protocol.KeyRevealCommitment) bool {
 		return false
 	}
 	r, err := n.native.PendingKeyRequestAt(ref.Sequence, n.head.H+1)
-	return err == nil && r.KeyID == ref.KeyID && n.round().SignaturePolicy().Allows(ref.Algorithm) && n.runtime.keyRevealCounts[ref.Sequence] < maxQueuedSidecarsPerRequest
+	return err == nil && r.KeyID == ref.KeyID && protocol.ImplementedAlgorithms().Allows(ref.Algorithm) && n.runtime.keyRevealCounts[ref.Sequence] < maxQueuedSidecarsPerRequest
 }
 
 func (n *Node) KeyRevealSidecar(ref protocol.KeyRevealCommitment) (QueuedKeyReveal, bool) {
@@ -150,7 +150,7 @@ func (n *Node) KeyRevealSidecar(ref protocol.KeyRevealCommitment) (QueuedKeyReve
 			return entry, true
 		}
 	}
-	network := protocol.NetworkInstanceID(n.profile.Instance)
+	network := protocol.NetworkInstanceID(n.image.NetworkInstanceID())
 	proof, err := storage.ReadArchivedKeyRevealPoP(n.cl, network, ref, n.head.H)
 	if err != nil {
 		return QueuedKeyReveal{}, false
@@ -167,7 +167,7 @@ func (n *Node) KeyRevealSidecar(ref protocol.KeyRevealCommitment) (QueuedKeyReve
 // archiveKeyReveals records only the verified inputs of a NORMAL transition.
 // The CL archive sync makes the PoP durable before CommonHead advances.
 func (n *Node) archiveKeyReveals(rows ethdb.KeyValueWriter, c *execution.Candidate, height uint64) error {
-	network := protocol.NetworkInstanceID(n.profile.Instance)
+	network := protocol.NetworkInstanceID(n.image.NetworkInstanceID())
 	keys := storage.NewPublicKeyStore(n.cl, network)
 	for _, sidecar := range c.KeyRevealWitnesses {
 		ref := sidecar.Reveal
@@ -202,7 +202,7 @@ func (n *Node) KeyRevealInventory(after protocol.KeyRevealCommitment, limit int)
 
 // Candidate building uses the first authenticated sidecar for each pending
 // sequence. Alternative commitments remain independently available to peers.
-func (n *Node) preferredKeyReveals() []protocol.KeyRevealSidecar {
+func (n *Node) preferredKeyReveals(enrollment protocol.SignaturePolicy) []protocol.KeyRevealSidecar {
 	if err := n.pruneKeyReveals(); err != nil {
 		return nil
 	}
@@ -210,7 +210,8 @@ func (n *Node) preferredKeyReveals() []protocol.KeyRevealSidecar {
 		return nil
 	}
 	db, err := n.openCandidateState(n.head.ExecutionRoot)
-	if err != nil || db.GetCodeHash(n.frozen.Escrow) != n.frozen.EscrowCodeHash {
+	header := n.CurrentHeader()
+	if err != nil || header == nil || db.GetCodeHash(n.frozen.Escrow) != n.frozen.Schedule.RulesAt(header.Time).DepositEscrowCodeHash {
 		return nil
 	}
 	type paidReveal struct {
@@ -219,6 +220,9 @@ func (n *Node) preferredKeyReveals() []protocol.KeyRevealSidecar {
 	}
 	available := make([]paidReveal, 0, len(n.runtime.preferredKeyReveals))
 	for sequence, ref := range n.runtime.preferredKeyReveals {
+		if !enrollment.Allows(ref.Algorithm) {
+			continue
+		}
 		fee, err := execution.ReadKeyRevealFee(db, n.frozen.Escrow, sequence)
 		if err != nil {
 			return nil
@@ -245,9 +249,9 @@ func (n *Node) pruneKeyReveals() error {
 	if n.runtime.keyRevealsPrunedAt == n.head.H {
 		return nil
 	}
-	policy := n.round().SignaturePolicy()
+	policy := protocol.ImplementedAlgorithms()
 	if !policy.Known() {
-		return protocol.ErrUnknownSignatureProfile
+		return protocol.ErrUnknownProtocolVersion
 	}
 	for ref := range n.runtime.keyReveals {
 		record, ok := n.native.Request(ref.Sequence)

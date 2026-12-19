@@ -2,22 +2,17 @@ package da
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/json"
-	"math/big"
-	"os"
 	"testing"
 
-	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core"
-	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/ethereum/go-ethereum/params"
 
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -52,79 +47,71 @@ func TestPack(t *testing.T) {
 	}
 }
 
-func TestBlobOpening(t *testing.T) {
-	raw, err := os.ReadFile("../spec/testvectors/da/blob-position.json")
+func TestFullBlobKZG(t *testing.T) {
+	v, err := jsonfile.Read[struct{ VersionedHash, Digest common.Hash }]("../spec/testvectors/da/blob-position.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var v struct {
-		Network, Settlement, Batch, VersionedHash, Digest, Z, Y common.Hash
-		Index                                                   uint32
-	}
-	if err := json.Unmarshal(raw, &v); err != nil {
-		t.Fatal(err)
-	}
-	p := Position{protocol.NetworkInstanceID(v.Network), v.Settlement, v.Batch, v.Index}
 	var blob kzg4844.Blob
 	blob[3*params.BlobTxBytesPerFieldElement+31] = 7
-	c, proof, y, err := p.Opening(&blob)
-	if err != nil {
-		t.Fatal(err)
+	h, err := BlobHashes([]kzg4844.Blob{blob})
+	if err != nil || h[0] != v.VersionedHash || crypto.Keccak256Hash(blob[:]) != v.Digest {
+		t.Fatal("full Blob differs from independent vector", err)
 	}
-	h := kzg4844.CalcBlobHashV1(sha256.New(), &c)
-	z := p.Challenge(&blob, h)
-	if h != v.VersionedHash || crypto.Keccak256Hash(blob[:]) != v.Digest || common.Hash(z) != v.Z || common.Hash(y) != v.Y {
-		t.Fatal("opening differs from the independent vector")
-	}
-	precompile := vm.PrecompiledContractsCancun[common.BytesToAddress([]byte{0x0a})]
-	input := bytes.Join([][]byte{h[:], z[:], y[:], c[:], proof[:]}, nil)
-	out, err := precompile.Run(input)
-	want := common.BigToHash(fr.Modulus())
-	count := common.BigToHash(new(big.Int).SetUint64(params.BlobTxFieldElementsPerBlob))
-	if err != nil || !bytes.Equal(out, append(count[:], want[:]...)) || precompile.RequiredGas(input) != params.BlobTxPointEvaluationPrecompileGas {
-		t.Fatalf("precompile: %x %v", out, err)
-	}
-	p.Index++
-	wrong := p.Challenge(&blob, h)
-	copy(input[32:64], wrong[:])
-	if _, err := precompile.Run(input); err == nil {
-		t.Fatal("accepted opening from another position")
+	blob[len(blob)-1] = 1
+	if _, err := blobHashes([]kzg4844.Blob{blob}, h); err == nil {
+		t.Fatal("accepted a modified Blob tail")
 	}
 }
 
-func TestPackedSettlementOpening(t *testing.T) {
+func TestPackedSettlementBlobs(t *testing.T) {
 	vector, err := jsonfile.Read[struct {
-		PackedOpenings, PointEvaluationInput hexutil.Bytes
-		BlobVersionedHashes                  []common.Hash
-		Opening                              struct {
-			Z, Y       common.Hash
-			Commitment kzg4844.Commitment
-			Proof      kzg4844.Proof
-		}
+		Manifest, Stream, PublicValues hexutil.Bytes
+		HistoryCheckpoint              checkpoint.Registration
+		RegisteredHistoryVersion       protocol.HistoryVersion
+		BatchID                        common.Hash
+		BlobVersionedHashes            []common.Hash
+		SettlementClaims
 	}]("../spec/testvectors/da/accepted-range.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	o := vector.Opening
-	packed := PackOpening(o.Z, o.Y, o.Commitment, o.Proof)
-	if !bytes.Equal(packed[:], vector.PackedOpenings) {
-		t.Fatal("packed opening differs from vector")
-	}
-	hash := kzg4844.CalcBlobHashV1(sha256.New(), &o.Commitment)
-	input := bytes.Join([][]byte{hash[:], o.Z[:], o.Y[:], o.Commitment[:], o.Proof[:]}, nil)
-	if hash != vector.BlobVersionedHashes[0] || !bytes.Equal(input, vector.PointEvaluationInput) {
-		t.Fatal("point evaluation input differs from vector")
-	}
-	precompile := vm.PrecompiledContractsCancun[common.BytesToAddress([]byte{0x0a})]
-	if _, err := precompile.Run(input); err != nil {
+	// Bind the registered Fulu bytes to the accepted public values, then
+	// reconstruct the carrier and the position-specific KZG hashes.
+	m, err := DecodeManifest(vector.Manifest)
+	if err != nil {
 		t.Fatal(err)
+	}
+	batch, err := m.ID()
+	if err != nil || batch != vector.BatchID || len(vector.PublicValues) != 896 ||
+		common.Hash(vector.PublicValues[128:160]) != vector.BatchCommitment || uint64(len(vector.Stream)) != m.EncodedLength {
+		t.Fatal("registered bytes differ from the accepted batch", batch, err)
+	}
+	// Journal word eight opens the exact Registry checkpoint, independently
+	// of both the L2 network in word one and the program hash in word three.
+	if id, err := vector.HistoryCheckpoint.ID(); err != nil || id != common.Hash(vector.PublicValues[224:256]) ||
+		vector.RegisteredHistoryVersion != vector.HistoryCheckpoint.HistoryVersion {
+		t.Fatal("registered checkpoint differs from the accepted journal", id, err)
+	}
+	blobs, err := Pack(vector.Stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := RecoverIndexedBatch(m, blobs, vector.BlobVersionedHashes, v1Schedule)
+	if err != nil || len(records) != 2 || m.StartHeight != 1 || m.EndHeight != 2 {
+		t.Fatal("Fulu replay did not recover H1–H2", len(records), err)
+	}
+	claims, err := (SettledManifests{m}).Claims(v1Schedule)
+	if err != nil || claims != vector.SettlementClaims || common.Hash(vector.PublicValues[160:192]) != claims.ReplayCommitment || common.Hash(vector.PublicValues[192:224]) != claims.RangePublicationCommitment {
+		t.Fatal("invalid settlement claims", claims, err)
 	}
 }
 
 // Maximum canonical acceptRange envelope for the development verifier. The Solidity
 // ABI and the full nonzero Accepted storage write set are checked in L1Settlement.t.sol.
 func TestMaximumDevelopmentSettlementGasComponents(t *testing.T) {
-	const calldataBytes = 22116
+	// Selector, three head words, fourteen Claim words, a 64-ID array and the proof.
+	const calldataBytes = 2692
 	// Treat every ABI byte as nonzero to bound both zero/nonzero charging regimes.
 	data := bytes.Repeat([]byte{0xff}, calldataBytes)
 	from, to := common.Address{1}, common.Address{2}
@@ -133,8 +120,8 @@ func TestMaximumDevelopmentSettlementGasComponents(t *testing.T) {
 		amsterdam        bool
 		intrinsic, floor uint64
 	}{
-		{"Osaka", false, 374856, 905640},
-		{"Amsterdam", true, 368856, 1430424},
+		{"Osaka", false, 64072, 128680},
+		{"Amsterdam", true, 58072, 187288},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rules := params.Rules{IsIstanbul: true, IsOsaka: true, IsAmsterdam: tc.amsterdam}
@@ -147,10 +134,6 @@ func TestMaximumDevelopmentSettlementGasComponents(t *testing.T) {
 				t.Fatalf("calldata floor %d: %v", floor, err)
 			}
 		})
-	}
-	kzg := vm.PrecompiledContractsCancun[common.BytesToAddress([]byte{0x0a})]
-	if gas := MaxBatchBlobs * kzg.RequiredGas(nil); gas != 6650000 {
-		t.Fatalf("maximum KZG calls cost %d", gas)
 	}
 	const newSlots = 13 // 12 Accepted words and the first latestAcceptedHeight.
 	if gas := newSlots * params.StorageCreationSize * params.CostPerStateByte; gas != 1272960 {

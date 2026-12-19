@@ -15,6 +15,7 @@ import (
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/state"
+	"github.com/metisl2/metis/storage"
 )
 
 type nativeAPI struct {
@@ -202,11 +203,12 @@ type Request struct {
 
 // QueuedRequest contains original fields that are omitted from CL dispositions.
 type QueuedRequest struct {
-	Schema, Instance common.Hash
-	EnqueuedHeight   hexutil.Uint64
-	Values           [5]hexutil.Uint64
-	Beneficiary      common.Address
-	KeyID            common.Hash
+	EnqueuedExecutionTime hexutil.Uint64
+	Instance              common.Hash
+	EnqueuedHeight        hexutil.Uint64
+	Values                [5]hexutil.Uint64
+	Beneficiary           common.Address
+	KeyID                 common.Hash
 }
 
 type requestFields Request
@@ -251,7 +253,11 @@ func (a *nativeAPI) GetRequest(ctx context.Context, sequence hexutil.Uint64, hei
 		return nil, err
 	}
 	frozen := view.EstimateContext()
-	allocated, err := execution.OpenRequestQueue(db, frozen, head.H, native.ConsumedSequence)
+	header := view.ExecutionChain().GetHeader(head.ExecutionHash, head.E)
+	if header == nil {
+		return nil, storage.ErrHeaderUnavailable
+	}
+	allocated, err := execution.OpenRequestQueue(db, frozen, head.H, header.Time, native.ConsumedSequence)
 	if err != nil || sequence == 0 || uint64(sequence) > allocated {
 		return nil, err
 	}
@@ -270,7 +276,7 @@ func (a *nativeAPI) GetRequest(ctx context.Context, sequence hexutil.Uint64, hei
 	}
 	if q := item.Queued; q != nil {
 		result.Phase = "queued"
-		result.Original = &QueuedRequest{Schema: q.Schema, Instance: q.Instance, EnqueuedHeight: hexutil.Uint64(q.EnqueuedHeight), Beneficiary: q.Beneficiary, KeyID: q.KeyID}
+		result.Original = &QueuedRequest{EnqueuedExecutionTime: hexutil.Uint64(q.EnqueuedExecutionTime), Instance: q.Instance, EnqueuedHeight: hexutil.Uint64(q.EnqueuedHeight), Beneficiary: q.Beneficiary, KeyID: q.KeyID}
 		for i, v := range q.Values {
 			result.Original.Values[i] = hexutil.Uint64(v)
 		}

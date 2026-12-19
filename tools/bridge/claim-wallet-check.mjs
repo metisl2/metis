@@ -19,7 +19,7 @@ import { privateKeyToAccount, generatePrivateKey } from "viem/accounts";
 const [work, archive] = process.argv.slice(2);
 const load = (p) => JSON.parse(readFileSync(p));
 const m = load(join(work, "source/manifest.json")),
-  system = load("genesis/profile.json").SystemAddresses;
+  system = load("spec/protocol/v1.json").SystemAddresses;
 const earn = load(join(work, "deliver-l2.receipts.json"))[0].Receipt;
 const block = BigInt(earn.blockNumber);
 await withWalletFork(archive, block, m.ChainID, async (rpc) => {

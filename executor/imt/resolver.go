@@ -14,6 +14,9 @@ import (
 // StaticProof reconstructs boundary nodes from exact HTTP objects and checks
 // the supplied leaves against a root authenticated by the caller.
 func StaticProof(ctx context.Context, client *http.Client, origin *url.URL, space TileSpace, root, emptyLeaf common.Hash, count, start uint64, leaves []common.Hash) ([]common.Hash, error) {
+	if space.TileFormatVersion != TileFormatV1 {
+		return nil, errors.New("unsupported tile format version")
+	}
 	return ProofFromTiles(root, emptyLeaf, count, start, leaves, func(t Tile) ([]byte, error) {
 		path, err := t.Path(space)
 		if err != nil {

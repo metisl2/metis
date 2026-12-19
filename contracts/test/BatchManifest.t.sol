@@ -2,7 +2,14 @@
 pragma solidity 0.8.39;
 
 import {Test} from "forge-std/Test.sol";
-import {BatchManifest, batchId} from "../contracts/l1/BatchManifest.sol";
+import {
+    BatchManifest,
+    batchId,
+    packCodecAndLength,
+    packRange,
+    unpackCodecAndLength,
+    unpackRange
+} from "../contracts/l1/BatchManifest.sol";
 
 import {
     blobRoot,
@@ -15,20 +22,52 @@ import {
 
 /// @dev Checks batch identifiers and Blob ranges against shared vectors.
 contract BatchManifestTest is Test {
-    function testSignedHistoryVector() public view {
-        string memory json = vm.readFile("../spec/testvectors/da/maximum-record-openings.json");
-        BatchManifest memory m = BatchManifest({
-            networkInstanceId: vm.parseJsonBytes32(json, ".Manifest.networkInstanceId"),
-            daCodecVersion: uint32(vm.parseJsonUint(json, ".Manifest.daCodecVersion")),
-            authListCommitment: vm.parseJsonBytes32(json, ".Manifest.authListCommitment"),
-            startHeight: uint64(vm.parseJsonUint(json, ".Manifest.startHeight")),
-            endHeight: uint64(vm.parseJsonUint(json, ".Manifest.endHeight")),
-            parentBlockId: vm.parseJsonBytes32(json, ".Manifest.parentBlockId"),
-            lastBlockId: vm.parseJsonBytes32(json, ".Manifest.lastBlockId"),
-            replayCommitment: vm.parseJsonBytes32(json, ".Manifest.replayCommitment"),
-            encodedLength: uint64(vm.parseJsonUint(json, ".Manifest.encodedLength")),
-            blobHashesRoot: vm.parseJsonBytes32(json, ".Manifest.blobHashesRoot")
+    function readManifest(string memory json, string memory key) private pure returns (BatchManifest memory) {
+        return BatchManifest({
+            networkInstanceId: vm.parseJsonBytes32(json, string.concat(key, ".networkInstanceId")),
+            codecAndLength: packCodecAndLength(
+                uint32(vm.parseJsonUint(json, string.concat(key, ".daCodecVersion"))),
+                uint64(vm.parseJsonUint(json, string.concat(key, ".encodedLength")))
+            ),
+            authListCommitment: vm.parseJsonBytes32(json, string.concat(key, ".authListCommitment")),
+            range: packRange(
+                uint64(vm.parseJsonUint(json, string.concat(key, ".startHeight"))),
+                uint64(vm.parseJsonUint(json, string.concat(key, ".endHeight"))),
+                uint64(vm.parseJsonUint(json, string.concat(key, ".startExecutionTime"))),
+                uint64(vm.parseJsonUint(json, string.concat(key, ".endExecutionTime")))
+            ),
+            parentBlockId: vm.parseJsonBytes32(json, string.concat(key, ".parentBlockId")),
+            lastBlockId: vm.parseJsonBytes32(json, string.concat(key, ".lastBlockId")),
+            replayCommitment: vm.parseJsonBytes32(json, string.concat(key, ".replayCommitment")),
+            blobHashesRoot: vm.parseJsonBytes32(json, string.concat(key, ".blobHashesRoot"))
         });
+    }
+
+    // These vectors cover the full integer widths independently of the admitted codec and batch limit.
+    function testManifestABI() public view {
+        string memory json = vm.readFile("../spec/testvectors/da/manifest-abi.json");
+        for (uint256 i; i < 3; ++i) {
+            string memory row = string.concat(".cases[", vm.toString(i), "]");
+            string memory key = string.concat(row, ".manifest");
+            bytes memory raw = vm.parseJsonBytes(json, string.concat(row, ".abi"));
+            assertEq(raw.length, 256);
+            BatchManifest memory m = readManifest(json, key);
+            assertEq(abi.encode(m), raw);
+            assertEq(batchId(m), vm.parseJsonBytes32(json, string.concat(row, ".batchID")));
+            (uint32 codec, uint64 length) = unpackCodecAndLength(m.codecAndLength);
+            assertEq(codec, vm.parseJsonUint(json, string.concat(key, ".daCodecVersion")));
+            assertEq(length, vm.parseJsonUint(json, string.concat(key, ".encodedLength")));
+            (uint64 start, uint64 end, uint64 first, uint64 last) = unpackRange(m.range);
+            assertEq(start, vm.parseJsonUint(json, string.concat(key, ".startHeight")));
+            assertEq(end, vm.parseJsonUint(json, string.concat(key, ".endHeight")));
+            assertEq(first, vm.parseJsonUint(json, string.concat(key, ".startExecutionTime")));
+            assertEq(last, vm.parseJsonUint(json, string.concat(key, ".endExecutionTime")));
+        }
+    }
+
+    function testSignedHistoryVector() public view {
+        string memory json = vm.readFile("../spec/testvectors/da/maximum-record-blobs.json");
+        BatchManifest memory m = readManifest(json, ".Manifest");
         bytes32 expected = vm.parseJsonBytes32(json, ".Batch");
         assertEq(batchId(m), expected);
         bytes32[] memory hashes = vm.parseJsonBytes32Array(json, ".BlobVersionedHashes");
@@ -36,6 +75,10 @@ contract BatchManifestTest is Test {
         (hashes[0], hashes[1]) = (hashes[1], hashes[0]);
         m.blobHashesRoot = blobRoot(hashes);
         assertNotEq(batchId(m), expected);
+        BatchManifest memory reframed = readManifest(json, ".ReframedManifest");
+        assertEq(blobRoot(vm.parseJsonBytes32Array(json, ".ReframedBlobVersionedHashes")), reframed.blobHashesRoot);
+        assertEq(reframed.replayCommitment, m.replayCommitment);
+        assertNotEq(batchId(reframed), expected);
     }
 
     function checkRange(bytes32 root, uint256 total, uint256 offset, uint256 count, bytes32[] calldata proof)

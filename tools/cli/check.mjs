@@ -33,7 +33,7 @@ const tree = {
       generate: null,
       build: null,
       authenticate: null,
-      inspect: { records: null, "code-hashes": null, "source-profiles": null },
+      inspect: { records: null, "code-hashes": null, "protocol-schedule": null },
       "publish-migration": null,
     },
     replay: { signed: null, finalized: null, safe: null },
@@ -232,6 +232,18 @@ execute(
   ["inputs", "export", "batch", "--datadir=", "--archive", "db", "--network", "n", "--route", "r"],
   /nonempty .*--datadir/,
 );
+for (const count of [2, 64]) {
+  execute(
+    "metis-da",
+    ["inputs", "export", ...Array(count).fill("batch")],
+    /required.*archive.*datadir/,
+  );
+}
+execute(
+  "metis-da",
+  ["inputs", "export", ...Array(65).fill("batch")],
+  /between 1 and 64.*received 65/,
+);
 execute("metis-key", ["native", "public", "--instance", "n"], /at least one of the flags/);
 execute(
   "metis-da",
@@ -243,7 +255,10 @@ const finalizedHelp = execute("metis-node", ["replay", "finalized", "--help"]);
 assert.match(finalizedHelp, /at least one of --archive-config and --l1-references/);
 assert.match(finalizedHelp, /Required flags\n.*--datadir/);
 const checkpointHelp = execute("metis-da", ["settlement", "checkpoint", "verify", "--help"]);
-assert.match(checkpointHelp, /Required flags\n.*--checkpoint-id/);
+assert.match(
+  checkpointHelp,
+  /Required flags\n.*--checkpoint-id.*--ethereum-genesis-hash.*--gloas-epoch.*--history-version.*--registration/,
+);
 assert.match(execute("metis-da", ["publisher", "publish", "--help"]), /S3 write access/);
 assert.match(
   execute("metis-node", ["snapshot", "export", "--help"]),

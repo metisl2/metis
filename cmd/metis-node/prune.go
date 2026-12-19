@@ -31,7 +31,7 @@ func pruneWitnessesCommand() *cobra.Command {
 }
 
 func pruneSignaturesCommand() *cobra.Command {
-	cmd := &cobra.Command{Use: "prune-signatures", Short: "Prune the next eligible finalized Batch through the online Admin API", Args: cobra.NoArgs}
+	cmd := &cobra.Command{Use: "prune-signatures", Short: "Prune signatures for the next eligible finalized settlement range through the online Admin API", Args: cobra.NoArgs}
 	dir := nodeDirFlag(cmd.Flags())
 	cmd.PreRunE = requireNodeDir(dir)
 	cli.RequireFlags(cmd, "datadir")

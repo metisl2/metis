@@ -77,7 +77,7 @@ func (h *Host) readBidUpdate(frame *encodedObject, id peer.ID, o protocol.Open) 
 	h.lock.RLock()
 	a := h.authority
 	h.lock.RUnlock()
-	if a.Head != o.Parent || a.Instance != o.Instance {
+	if a.Head != o.Parent || a.Instance != o.NetworkInstanceID {
 		return bid, errors.New("stale auction authority")
 	}
 	if err = a.VerifyRoute(req.Route, []byte(id), frame.at); err != nil {

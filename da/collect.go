@@ -25,14 +25,16 @@ type CollectionPolicy struct {
 }
 
 type batchStream struct {
-	keys                                   PublicKeyDictionary
-	keyBytes                               int
-	records                                [][]byte
-	stream                                 []byte
-	segment                                segmentEncoder
-	total                                  int
-	sealedRaw, sealedEncoded               int
-	previous, instance, profile, execution common.Hash
+	keys                     PublicKeyDictionary
+	keyBytes                 int
+	records                  [][]byte
+	stream                   []byte
+	segment                  segmentEncoder
+	total                    int
+	sealedRaw, sealedEncoded int
+	previous, instance       common.Hash
+	version                  protocol.ProtocolVersion
+	previousTime             uint64
 }
 type collection struct {
 	Parent   protocol.Head
@@ -48,13 +50,13 @@ func recordKey(h uint64) []byte { return binary.BigEndian.AppendUint64([]byte{'r
 // Collect receives only jointly installed records. load must honor context cancellation;
 // when caught up it may wait for the next commit until the collection deadline.
 // through provides an explicit operational sealing boundary.
-func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target SettlementTarget, domain protocol.BlockIDDomain, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error), schedule ...ProfilesAt) (Prepared, error) {
+func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target SettlementTarget, schedule protocol.Schedule, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error)) (Prepared, error) {
 	if policy.Through <= parent.H || policy.MaxWait <= 0 {
 		return Prepared{}, errors.New("invalid collection range or duration")
 	}
 	a.writer.Lock()
 	defer a.writer.Unlock()
-	if p, ok, err := a.reusable(ctx, parent, taskSlot(parent.H+1, target), math.MaxUint64, domain, load); err != nil || ok {
+	if p, ok, err := a.reusable(ctx, parent, taskSlot(parent.H+1, target), math.MaxUint64, schedule, load); err != nil || ok {
 		if err == nil && p.Manifest.EndHeight > policy.Through {
 			return Prepared{}, fmt.Errorf("frozen batch ends at %d, exceeds requested end height %d", p.Manifest.EndHeight, policy.Through)
 		}
@@ -63,12 +65,12 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target Sett
 		}
 		return p, err
 	}
-	active, err := a.resumeCollection(ctx, parent, target, domain, policy, schedule...)
+	active, err := a.resumeCollection(ctx, parent, target, schedule, policy)
 	if err != nil {
 		return Prepared{}, err
 	}
 	if active.First.IsZero() && policy.ReadInstalled != nil {
-		p, ok, err := a.reusable(ctx, parent, slotKey(parent.H+1), policy.Through, domain, policy.ReadInstalled)
+		p, ok, err := a.reusable(ctx, parent, slotKey(parent.H+1), policy.Through, schedule, policy.ReadInstalled)
 		if err != nil {
 			return Prepared{}, err
 		}
@@ -76,10 +78,10 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target Sett
 			return p, a.selectPreparedTask(p, target, false)
 		}
 	}
-	return a.collectActive(ctx, active, domain, policy, load, schedule...)
+	return a.collectActive(ctx, active, schedule, policy, load)
 }
 
-func (a *Archive) resumeCollection(ctx context.Context, parent protocol.Head, target SettlementTarget, domain protocol.BlockIDDomain, policy CollectionPolicy, schedule ...ProfilesAt) (collection, error) {
+func (a *Archive) resumeCollection(ctx context.Context, parent protocol.Head, target SettlementTarget, schedule protocol.Schedule, policy CollectionPolicy) (collection, error) {
 	active := collection{Parent: parent, Target: target, End: parent.H, Compress: policy.Compress}
 	previous, err := a.pendingCollection()
 	switch {
@@ -91,7 +93,7 @@ func (a *Archive) resumeCollection(ctx context.Context, parent protocol.Head, ta
 		return previous, nil
 	case previous.Target != target:
 		// Freeze the original target's durable prefix before replacing its collection.
-		_, err := a.collectActive(ctx, previous, domain, CollectionPolicy{Through: previous.End}, nil, schedule...)
+		_, err := a.collectActive(ctx, previous, schedule, CollectionPolicy{Through: previous.End}, nil)
 		return active, err
 	case previous.Parent == parent:
 		return collection{}, fmt.Errorf("durable collection ends at %d, exceeds requested end height %d", previous.End, policy.Through)
@@ -100,13 +102,9 @@ func (a *Archive) resumeCollection(ctx context.Context, parent protocol.Head, ta
 	}
 }
 
-func (a *Archive) collectActive(ctx context.Context, active collection, domain protocol.BlockIDDomain, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error), schedule ...ProfilesAt) (Prepared, error) {
-	batch := batchStream{previous: active.Parent.BlockID}
-	var profiles ProfilesAt
-	if len(schedule) > 0 {
-		profiles = schedule[0]
-	}
-	if err := batch.collect(ctx, a, &active, domain, policy, load, profiles); err != nil {
+func (a *Archive) collectActive(ctx context.Context, active collection, schedule protocol.Schedule, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error)) (Prepared, error) {
+	batch := batchStream{previous: active.Parent.BlockID, previousTime: active.Parent.Time}
+	if err := batch.collect(ctx, a, &active, schedule, policy, load); err != nil {
 		return Prepared{}, err
 	}
 	finalizing := time.Now()
@@ -117,7 +115,7 @@ func (a *Archive) collectActive(ctx context.Context, active collection, domain p
 			return Prepared{}, err
 		}
 	}
-	m, err := replayManifest(batch.records, domain, nil)
+	m, err := replayManifest(batch.records, schedule)
 	if err != nil {
 		return Prepared{}, err
 	}
@@ -125,11 +123,11 @@ func (a *Archive) collectActive(ctx context.Context, active collection, domain p
 	if err != nil {
 		return Prepared{}, err
 	}
-	return a.freeze(ctx, active, finalizing, m, blobs, hashes, domain)
+	return a.freeze(ctx, active, finalizing, m, blobs, hashes, schedule)
 }
 
 // Check even a selection reached after a gap against the source's current tail.
-func (a *Archive) reusable(ctx context.Context, parent protocol.Head, slot []byte, through uint64, domain protocol.BlockIDDomain, load func(context.Context, uint64) ([]byte, error)) (Prepared, bool, error) {
+func (a *Archive) reusable(ctx context.Context, parent protocol.Head, slot []byte, through uint64, schedule protocol.Schedule, load func(context.Context, uint64) ([]byte, error)) (Prepared, bool, error) {
 	p, ok, err := a.selected(parent, slot)
 	if err != nil || !ok || p.Manifest.EndHeight > through {
 		return p, false, err
@@ -146,10 +144,10 @@ func (a *Archive) reusable(ctx context.Context, parent protocol.Head, slot []byt
 	if err != nil {
 		return p, false, err
 	}
-	if common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root), domain)) != p.Manifest.LastBlockID {
+	if common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root))) != p.Manifest.LastBlockID {
 		return p, false, nil
 	}
-	err = a.verifyFrozen(p, domain)
+	err = a.verifyFrozen(p, schedule)
 	if errors.Is(err, errUnusableArtifact) {
 		return p, false, nil
 	}
@@ -171,7 +169,7 @@ func (a *Archive) pendingCollection() (collection, error) {
 
 // SealExpiredCollection seals expired durable input locally. An outstanding deadline
 // bounds source and settlement checks before the collector can accept new input.
-func (a *Archive) SealExpiredCollection(ctx context.Context, domain protocol.BlockIDDomain, schedule ...ProfilesAt) (time.Time, error) {
+func (a *Archive) SealExpiredCollection(ctx context.Context, schedule protocol.Schedule) (time.Time, error) {
 	a.writer.Lock()
 	defer a.writer.Unlock()
 	pending, err := a.pendingCollection()
@@ -183,7 +181,7 @@ func (a *Archive) SealExpiredCollection(ctx context.Context, domain protocol.Blo
 		return pending.Deadline, nil
 	}
 	// Through is the last durably accepted record; collection never calls a loader.
-	_, err = a.collectActive(ctx, pending, domain, CollectionPolicy{Through: pending.End}, nil, schedule...)
+	_, err = a.collectActive(ctx, pending, schedule, CollectionPolicy{Through: pending.End}, nil)
 	return time.Time{}, err
 }
 
@@ -241,12 +239,12 @@ func (active *collection) accept(a *Archive, h uint64, raw []byte, wait time.Dur
 	return nil
 }
 
-func (b *batchStream) admit(h uint64, raw []byte, domain protocol.BlockIDDomain, schedule ProfilesAt) ([]byte, error) {
+func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule) ([]byte, error) {
 	r, err := protocol.DecodeRecord(raw)
 	if err != nil {
 		return nil, err
 	}
-	if r.Header.ParentID != b.previous || r.Header.Height != h {
+	if r.Header.ParentID != b.previous || r.Header.Height != h || r.Open.Parent.Time != b.previousTime {
 		return nil, errors.New("source record does not extend installed history")
 	}
 	inputs, err := r.ReplayInputs()
@@ -256,17 +254,20 @@ func (b *batchStream) admit(h uint64, raw []byte, domain protocol.BlockIDDomain,
 	if err := validateReplayContext(&inputs); err != nil {
 		return nil, err
 	}
-	if err := schedule.verify(h, &r.Open); err != nil {
-		return nil, err
+	if schedule.VersionAt(r.Open.ExecutionTime) != r.Open.ProtocolVersion {
+		return nil, errors.New("open outside scheduled protocol version")
 	}
 	if len(b.records) == 0 {
-		b.instance = r.Header.NetworkID
-		b.profile, b.execution = r.Open.ProtocolProfile, r.Open.ExecutionProfile
+		b.instance = r.Header.NetworkInstanceID
+		b.version, err = schedule.RequireVersion(r.Open.ExecutionTime)
+		if err != nil {
+			return nil, err
+		}
 	}
-	if r.Header.NetworkID != b.instance {
+	if r.Header.NetworkInstanceID != b.instance {
 		return nil, errors.New("source network changed during collection")
 	}
-	if r.Open.ProtocolProfile != b.profile || r.Open.ExecutionProfile != b.execution {
+	if r.Open.ProtocolVersion != b.version {
 		return nil, nil
 	}
 	encoded, err := protocol.MarshalSSZ(&inputs)
@@ -274,7 +275,7 @@ func (b *batchStream) admit(h uint64, raw []byte, domain protocol.BlockIDDomain,
 		return nil, err
 	}
 	size := len(encoded) + segmentRecordExtentBytes
-	added, sizeDelta, err := b.keys.additions(r, &inputs)
+	added, sizeDelta, err := b.keys.additions(r, &inputs, schedule.Rules(b.version).Enrollment)
 	if err != nil {
 		return nil, err
 	}
@@ -301,7 +302,8 @@ func (b *batchStream) admit(h uint64, raw []byte, domain protocol.BlockIDDomain,
 		maps.Copy(b.keys, added)
 		b.keyBytes += sizeDelta
 	}
-	b.previous = common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root), domain))
+	b.previousTime = r.Header.Time
+	b.previous = common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root)))
 	return encoded, nil
 }
 
@@ -361,7 +363,7 @@ func (b *batchStream) append(raw []byte, compress bool) (bool, error) {
 	return tail == 0 || tail >= BlobCapacity-maxTailWaste, nil
 }
 
-func (batch *batchStream) collect(ctx context.Context, a *Archive, active *collection, domain protocol.BlockIDDomain, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error), profiles ProfilesAt) error {
+func (batch *batchStream) collect(ctx context.Context, a *Archive, active *collection, schedule protocol.Schedule, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error)) error {
 	for h := active.Parent.H + 1; ; h++ {
 		recorded := h <= active.End
 		raw, err := active.read(ctx, a, h, load)
@@ -371,11 +373,14 @@ func (batch *batchStream) collect(ctx context.Context, a *Archive, active *colle
 		if err != nil {
 			return err
 		}
-		encoded, err := batch.admit(h, raw, domain, profiles)
+		encoded, err := batch.admit(h, raw, schedule)
 		if err != nil {
 			return err
 		}
 		if encoded == nil {
+			if recorded {
+				return errors.New("durable collection conflicts with current schedule or capacity")
+			}
 			if len(batch.records) == 0 {
 				return errors.New("first replay record exceeds batch capacity")
 			}

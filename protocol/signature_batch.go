@@ -11,17 +11,17 @@ import (
 // SignaturePublicValues bind a batch of native signing obligations independently
 // of its carrier. Authentication requires the approved Signature program.
 type SignaturePublicValues struct {
-	NetworkInstanceID  common.Hash
-	SourceProfileID    common.Hash
-	SignatureProfileID common.Hash
-	StartHeight        uint64
-	EndHeight          uint64
-	ParentBlockID      common.Hash
-	LastBlockID        common.Hash
-	AuthListCommitment common.Hash
+	NetworkInstanceID     common.Hash
+	ProtocolVersion       ProtocolVersion
+	SignatureProofVersion SignatureProofVersion
+	StartHeight           uint64
+	EndHeight             uint64
+	ParentBlockID         common.Hash
+	LastBlockID           common.Hash
+	AuthListCommitment    common.Hash
 }
 
-const SignaturePublicValuesBytes = 6*common.HashLength + 2*8
+const SignaturePublicValuesBytes = 4*common.HashLength + 2*4 + 2*8
 
 var (
 	signatureContextDomain = crypto.Keccak256Hash([]byte("METIS_SIGNATURE_CONTEXT_V1"))
@@ -32,8 +32,8 @@ var (
 func (v SignaturePublicValues) Bytes() []byte {
 	out := make([]byte, 0, SignaturePublicValuesBytes)
 	out = append(out, v.NetworkInstanceID[:]...)
-	out = append(out, v.SourceProfileID[:]...)
-	out = append(out, v.SignatureProfileID[:]...)
+	out = binary.BigEndian.AppendUint32(out, uint32(v.ProtocolVersion))
+	out = binary.BigEndian.AppendUint32(out, uint32(v.SignatureProofVersion))
 	out = binary.BigEndian.AppendUint64(out, v.StartHeight)
 	out = binary.BigEndian.AppendUint64(out, v.EndHeight)
 	out = append(out, v.ParentBlockID[:]...)
@@ -46,17 +46,17 @@ func ParseSignaturePublicValues(raw []byte) (SignaturePublicValues, error) {
 		return SignaturePublicValues{}, errors.New("incorrect signature journal length")
 	}
 	v := SignaturePublicValues{
-		NetworkInstanceID:  common.Hash(raw[0:32]),
-		SourceProfileID:    common.Hash(raw[32:64]),
-		SignatureProfileID: common.Hash(raw[64:96]),
-		StartHeight:        binary.BigEndian.Uint64(raw[96:104]),
-		EndHeight:          binary.BigEndian.Uint64(raw[104:112]),
-		ParentBlockID:      common.Hash(raw[112:144]),
-		LastBlockID:        common.Hash(raw[144:176]),
-		AuthListCommitment: common.Hash(raw[176:208]),
+		NetworkInstanceID:     common.Hash(raw[0:32]),
+		ProtocolVersion:       ProtocolVersion(binary.BigEndian.Uint32(raw[32:36])),
+		SignatureProofVersion: SignatureProofVersion(binary.BigEndian.Uint32(raw[36:40])),
+		StartHeight:           binary.BigEndian.Uint64(raw[40:48]),
+		EndHeight:             binary.BigEndian.Uint64(raw[48:56]),
+		ParentBlockID:         common.Hash(raw[56:88]),
+		LastBlockID:           common.Hash(raw[88:120]),
+		AuthListCommitment:    common.Hash(raw[120:152]),
 	}
-	if v.NetworkInstanceID == (common.Hash{}) || v.SourceProfileID == (common.Hash{}) ||
-		v.SignatureProfileID == (common.Hash{}) || v.ParentBlockID == (common.Hash{}) ||
+	if v.NetworkInstanceID == (common.Hash{}) || v.ProtocolVersion != ProtocolV1 ||
+		v.SignatureProofVersion != SignatureProofV1 || v.ParentBlockID == (common.Hash{}) ||
 		v.LastBlockID == (common.Hash{}) || v.AuthListCommitment == (common.Hash{}) ||
 		v.StartHeight == 0 || v.EndHeight < v.StartHeight {
 		return SignaturePublicValues{}, errors.New("invalid signature context")
@@ -69,15 +69,15 @@ func (v SignaturePublicValues) ContextID() common.Hash {
 }
 
 // InitialAuthListCommitment opens the native rolling obligation commitment.
-func InitialAuthListCommitment(network, sourceProfile common.Hash, start, end uint64, parent common.Hash) common.Hash {
+func InitialAuthListCommitment(network common.Hash, version ProtocolVersion, start, end uint64, parent common.Hash) common.Hash {
 	heights := binary.BigEndian.AppendUint64(nil, start)
 	heights = binary.BigEndian.AppendUint64(heights, end)
-	return crypto.Keccak256Hash(authListDomain[:], network[:], sourceProfile[:], heights, parent[:])
+	return crypto.Keccak256Hash(authListDomain[:], network[:], binary.BigEndian.AppendUint32(nil, uint32(version)), heights, parent[:])
 }
 
 // AppendAuthHeight commits the original obligation order at one height.
-func (r *ReplayRecord) AppendAuthHeight(prior common.Hash, domain BlockIDDomain) (common.Hash, error) {
-	roots, err := r.AuthRoots(domain)
+func (r *ReplayRecord) AppendAuthHeight(prior common.Hash) (common.Hash, error) {
+	roots, err := r.AuthRoots()
 	if err != nil {
 		return common.Hash{}, err
 	}
@@ -91,8 +91,8 @@ func (r *ReplayRecord) AppendAuthHeight(prior common.Hash, domain BlockIDDomain)
 
 // AuthRoots keeps the winning Bid and Result first,
 // then appends the request-bound proof obligations in candidate order.
-func (r *ReplayRecord) AuthRoots(domain BlockIDDomain) ([]common.Hash, error) {
-	list, err := r.AuthStatements(domain)
+func (r *ReplayRecord) AuthRoots() ([]common.Hash, error) {
+	list, err := r.AuthStatements()
 	if err != nil {
 		return nil, err
 	}

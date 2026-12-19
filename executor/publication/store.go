@@ -4,6 +4,7 @@ package publication
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,8 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+
+	"github.com/metisl2/metis/protocol"
 )
 
 type Store struct {
@@ -93,17 +96,21 @@ const (
 )
 
 type Manifest struct {
-	Tree         common.Hash `json:"tree"`
-	Epoch        uint64      `json:"epoch,string"`
-	Count        uint64      `json:"count,string"`
-	Profile      common.Hash `json:"profile"`
-	RootIdentity common.Hash `json:"rootIdentity"`
-	Evidence     common.Hash `json:"evidence"`
-	RootRef      common.Hash `json:"rootRef"`
+	Tree              common.Hash                `json:"tree"`
+	Epoch             uint64                     `json:"epoch,string"`
+	Count             uint64                     `json:"count,string"`
+	TileFormatVersion protocol.TileFormatVersion `json:"tileFormatVersion"`
+	RootIdentity      common.Hash                `json:"rootIdentity"`
+	Evidence          common.Hash                `json:"evidence"`
+	RootRef           common.Hash                `json:"rootRef"`
 }
 
 func (m Manifest) refBytes() []byte {
-	return bytes.Join([][]byte{m.RootIdentity[:], m.Profile[:], m.Evidence[:]}, nil)
+	raw := make([]byte, 3*common.HashLength)
+	copy(raw, m.RootIdentity[:])
+	binary.BigEndian.PutUint32(raw[60:64], uint32(m.TileFormatVersion))
+	copy(raw[64:], m.Evidence[:])
+	return raw
 }
 
 type catalogHead struct {

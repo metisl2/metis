@@ -16,6 +16,7 @@ import {
 } from "viem";
 import {
   bridgeEnvelope,
+  bridgeVersionV1,
   bridgeLeaf,
   messageIdentity,
   bridgeRootIdentityID,
@@ -25,40 +26,38 @@ import {
 } from "./bridge.ts";
 import { verifyOutboxOpening } from "./outbox-opening.ts";
 import { StaticReader } from "./static-reader.ts";
-import { staticRangeProof } from "./imt.ts";
+import { staticRangeProof, tileFormatV1 } from "./imt.ts";
 
 const tag = (name: string) => keccak256(stringToHex("METIS_" + name + "_V1"));
 const tagged = (name: string, bytes: Hex) =>
   keccak256(
     encodeAbiParameters(parseAbiParameters("bytes32,bytes32"), [tag(name), keccak256(bytes)]),
   );
-export const tileProfile = tag("TILE_H8_RAW");
 export function bridgeTreeID(
-  r: Pick<
-    RootIdentity,
-    "sourceDomain" | "outboxInstanceId" | "commitmentVersion" | "epochCapacity"
-  >,
+  r: Pick<RootIdentity, "sourceDomain" | "outboxInstanceId" | "bridgeVersion" | "epochCapacity">,
 ) {
-  if (r.commitmentVersion !== 1) throw Error("unsupported bridge commitment");
-  // Commitment version 1 fixes the leaf, ordered pair and zero-padding rules.
+  if (r.bridgeVersion !== bridgeVersionV1) throw Error("unsupported bridge version");
+  // Bridge version 1 fixes the leaf, ordered pair and zero-padding rules.
   return keccak256(
     encodeAbiParameters(parseAbiParameters("bytes32,bytes32,bytes32,uint32,uint64,uint8"), [
       tag("TREE_ID"),
       r.sourceDomain,
       r.outboxInstanceId,
-      r.commitmentVersion,
+      r.bridgeVersion,
       r.epochCapacity,
       32,
     ]),
   );
 }
 const rootCodec = [rootIdentityType] as const;
-const refCodec = parseAbiParameters("bytes32 rootIdentity,bytes32 profile,bytes32 evidence");
+const refCodec = parseAbiParameters(
+  "bytes32 rootIdentity,uint32 tileFormatVersion,bytes32 evidence",
+);
 export const rootProofCodec = parseAbiParameters(
   "(uint64 height,bytes32 acceptedID,bytes[] outboxAccount,(bytes[] count,bytes[] root) tree)",
 );
 const recordCodec = parseAbiParameters(
-  "bytes32 batchID,bytes32 settlementProfileID,(uint64 consensusHeight,bytes32 consensusBlockID,bytes32 consensusStateRoot,uint64 executionHeight,bytes32 executionBlockHash,bytes32 executionStateRoot,(bool present,bytes32 identity,bytes32 root,uint64 count) outbox) postAnchor",
+  "bytes32 batchCommitment,bytes32 proofConfigHash,(uint64 consensusHeight,bytes32 consensusBlockID,bytes32 consensusStateRoot,uint64 executionHeight,bytes32 executionBlockHash,bytes32 executionStateRoot,(bool present,bytes32 identity,bytes32 root,uint64 count) outbox) postAnchor",
 );
 export const settlementRecord = [
   {
@@ -73,7 +72,7 @@ export const settlementRecord = [
   },
 ] as const;
 const contracts = parseAbi([
-  "struct RootIdentity { bytes32 sourceDomain; bytes32 outboxInstanceId; uint32 commitmentVersion; uint64 epochCapacity; uint64 epoch; uint64 epochStartNonce; uint64 epochCount; uint64 rootGlobalCount; bytes32 root; }",
+  "struct RootIdentity { bytes32 sourceDomain; bytes32 outboxInstanceId; uint32 bridgeVersion; uint64 epochCapacity; uint64 epoch; uint64 epochStartNonce; uint64 epochCount; uint64 rootGlobalCount; bytes32 root; }",
   "struct TreeProof { bytes[] count; bytes[] root; }",
   "struct RootProof { uint64 height; bytes32 acceptedID; bytes[] outboxAccount; TreeProof tree; }",
   "struct RootInput { RootIdentity identity; bytes authenticationEvidence; }",
@@ -86,7 +85,6 @@ const contracts = parseAbi([
   "function authenticatedRoots(bytes32) view returns (bool,bytes32)",
   "function network() view returns (bytes32)",
   "function settlementInstance() view returns (bytes32)",
-  "function settlementProfile() view returns (bytes32)",
   "function settlement() view returns (address)",
   "function historyRegistry() view returns (address)",
   "function outbox() view returns (address)",
@@ -106,14 +104,14 @@ export function staticRootObjects(identity: RootIdentity, proof: Opening, record
   const recordBytes = encodeAbiParameters(recordCodec, record);
   const evidenceBytes = encodeAbiParameters(rootProofCodec, [proof]);
   const evidence = tagged("ROOT_EVIDENCE", evidenceBytes);
-  const refBytes = encodeAbiParameters(refCodec, [rootIdentity, tileProfile, evidence]);
+  const refBytes = encodeAbiParameters(refCodec, [rootIdentity, tileFormatV1, evidence]);
   const rootRef = tagged("ROOT_REF", refBytes);
   return {
     manifest: {
       tree,
       epoch: String(identity.epoch),
       count: String(identity.epochCount),
-      profile: tileProfile,
+      tileFormatVersion: tileFormatV1,
       rootIdentity,
       evidence,
       rootRef,
@@ -127,42 +125,27 @@ export function staticRootObjects(identity: RootIdentity, proof: Opening, record
   };
 }
 type Deployment = { Account: Address; CodeHash: Hash };
-type Proxy = { Proxy: Deployment; Implementation: Deployment };
 export type StaticExecutionRoute = {
   dispatcher: Address;
-  receiver: Proxy;
-  settlementDeployment: Proxy;
+  receiver: Deployment;
+  settlementDeployment: Deployment;
   registry: Address;
   settlement: Address;
   network: Hash;
   instance: Hash;
-  settlementProfile: Hash;
   chainId: number;
   genesisHash: Hash;
 };
-export const implementationSlot =
-  "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
 
 async function checkRoute(client: PublicClient, route: StaticExecutionRoute, blockHash: Hash) {
   const fixed = { blockHash, requireCanonical: true } as const;
-  async function proxy(address: Address, approved: Proxy) {
-    if (address.toLowerCase() !== approved.Proxy.Account.toLowerCase())
-      throw Error("unapproved proxy");
-    const [code, slot, impl] = await Promise.all([
-      client.getCode({ address, ...fixed }),
-      client.getStorageAt({ address, slot: implementationSlot, ...fixed }),
-      client.getCode({ address: approved.Implementation.Account, ...fixed }),
-    ]);
-    if (
-      !code ||
-      !impl ||
-      keccak256(code) !== approved.Proxy.CodeHash ||
-      keccak256(impl) !== approved.Implementation.CodeHash ||
-      slot !== toHex(BigInt(approved.Implementation.Account), { size: 32 })
-    )
-      throw Error("unapproved proxy or implementation");
+  async function proxy(address: Address, approved: Deployment) {
+    if (address.toLowerCase() !== approved.Account.toLowerCase())
+      throw Error("unapproved proxy address");
+    const code = await client.getCode({ address, ...fixed });
+    if (!code || keccak256(code) !== approved.CodeHash) throw Error("unapproved proxy code");
   }
-  const [settlement, registry, network, instance, profile] = await Promise.all([
+  const [settlement, registry, network, instance] = await Promise.all([
     client.readContract({
       address: route.dispatcher,
       abi: contracts,
@@ -187,12 +170,6 @@ async function checkRoute(client: PublicClient, route: StaticExecutionRoute, blo
       functionName: "settlementInstance",
       ...fixed,
     }),
-    client.readContract({
-      address: route.settlement,
-      abi: contracts,
-      functionName: "settlementProfile",
-      ...fixed,
-    }),
     proxy(route.dispatcher, route.receiver),
     proxy(route.settlement, route.settlementDeployment),
   ]);
@@ -200,8 +177,7 @@ async function checkRoute(client: PublicClient, route: StaticExecutionRoute, blo
     settlement.toLowerCase() !== route.settlement.toLowerCase() ||
     registry.toLowerCase() !== route.registry.toLowerCase() ||
     network !== route.network ||
-    instance !== route.instance ||
-    profile !== route.settlementProfile
+    instance !== route.instance
   )
     throw Error("target deployment differs from wallet configuration");
   // Only sealed epochs need these getters. Reuse the deployment once a
@@ -313,22 +289,21 @@ async function buildExecution(
     toHex(await reader.read(origin, path, limit));
   const raw = await binary(`v1/rootrefs/${rootRef}.bin`, 96);
   if (tagged("ROOT_REF", raw) !== rootRef) throw Error("RootRef identity mismatch");
-  const [rootID, profile, evidenceID] = decodeAbiParameters(refCodec, raw);
+  const ref = decodeAbiParameters(refCodec, raw);
+  const [rootID, tileFormatVersion, evidenceID] = ref;
+  if (encodeAbiParameters(refCodec, ref) !== raw) throw Error("noncanonical RootRef");
   if (expectedRoot && rootID !== expectedRoot)
     throw new CatalogRootMismatch("entry belongs to another root");
-  if (profile !== tileProfile) throw Error("unsupported TileProfile");
-  const [r] = decodeAbiParameters(rootCodec, await binary(`v1/roots/${rootID}/root.bin`, 288));
+  if (tileFormatVersion !== tileFormatV1) throw Error("unsupported tile format version");
+  const rootBytes = await binary(`v1/roots/${rootID}/root.bin`, 288);
+  const [r] = decodeAbiParameters(rootCodec, rootBytes);
+  if (encodeAbiParameters(rootCodec, [r]) !== rootBytes) throw Error("noncanonical RootIdentity");
   const tree = bridgeTreeID(r);
   const index = wanted.nonce - r.epochStartNonce;
   if (
     bridgeRootIdentityID(r) !== rootID ||
     tree !== wanted.tree ||
     r.epoch !== wanted.epoch ||
-    r.epochCapacity === 0n ||
-    r.epochCapacity > 1n << 32n ||
-    r.epochStartNonce !== r.epoch * r.epochCapacity ||
-    r.rootGlobalCount !== r.epochStartNonce + r.epochCount ||
-    r.epochCount > r.epochCapacity ||
     index < 0n ||
     index >= r.epochCount
   )
@@ -363,7 +338,7 @@ async function buildExecution(
   }
   const aux = await staticRangeProof(
     origin,
-    { profile, tree, epoch: r.epoch },
+    { tileFormatVersion, tree, epoch: r.epoch },
     r.root,
     zeroHash,
     r.epochCount,
@@ -396,7 +371,7 @@ async function buildExecution(
     const { height, acceptedID } = opening;
     const record = await binary(`v1/accepted/${acceptedID}/record.bin`, 384);
     if (record.length !== 770) throw Error("invalid AcceptedRecord length");
-    const [batch, profileID, post] = decodeRecord(record);
+    const [batchCommitment, proofConfigHash, post] = decodeRecord(record);
     const acceptedCodec = [
       ...parseAbiParameters("bytes32,bytes32,bytes32,bytes32,bytes32"),
       recordCodec[2],
@@ -406,17 +381,12 @@ async function buildExecution(
         tag("ACCEPTED"),
         route.network,
         route.instance,
-        batch,
-        profileID,
+        batchCommitment,
+        proofConfigHash,
         post,
       ]),
     );
-    if (
-      computed !== acceptedID ||
-      profileID !== route.settlementProfile ||
-      post.consensusHeight !== height ||
-      !post.outbox.present
-    )
+    if (computed !== acceptedID || post.consensusHeight !== height || !post.outbox.present)
       throw Error("AcceptedRecord identity mismatch");
     if (post.outbox.identity !== r.sourceDomain) throw Error("wrong Accepted Outbox domain");
     if (post.outbox.count === r.rootGlobalCount) {
@@ -426,14 +396,22 @@ async function buildExecution(
         throw Error("invalid sealed Epoch");
       await verifySealed(post.executionStateRoot, r, opening);
     }
-    const [, installedID] = await client.readContract({
+    const [installed, installedID] = await client.readContract({
       address: route.settlement,
       abi: settlementRecord,
       functionName: "readAcceptedRecord",
       args: [height],
       ...fixed,
     });
-    if (installedID !== acceptedID) throw Error("AcceptedRecord differs from target settlement");
+    if (
+      installedID !== acceptedID ||
+      encodeAbiParameters(recordCodec, [
+        installed.batchCommitment,
+        installed.proofConfigHash,
+        installed.postAnchor,
+      ]) !== record
+    )
+      throw Error("AcceptedRecord differs from target settlement");
     proof = opening;
     authenticationEvidence = blob;
   }

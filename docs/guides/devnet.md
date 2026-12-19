@@ -30,7 +30,7 @@ node tools/devnet/network.mjs export validator --height 4 --output build/auction
 
 ### Send a local transaction
 
-By default, the two Sequencers serve local JSON-RPC on ports 24713 and 24714. Submit the signed EIP-2718 transaction bytes to the receiving node. Fee estimation accepts the sender and encoded transaction, which may have an empty signature. The response includes the pinned parent block, native height, DA fee, gas estimate, and balance budget. Standard JSON receipt responses include the four historical fee fields. The transfer below uses a funded development account on a freshly created default devnet.
+By default, the two Sequencers serve local JSON-RPC on ports 24713 and 24714. Submit the signed EIP-2718 transaction bytes to the receiving node. Fee estimation accepts the sender and encoded transaction, which may have an empty signature. The response includes `parentBlockId`, target `height`, predicted `executionTime`, `protocolVersion`, DA fee, gas estimate and balance budget. The timestamp and version are hex quantities. Re-estimate before retrying if the parent, version or budget changed. Standard JSON receipt responses include the four historical fee fields. The transfer below uses a funded development account on a freshly created default devnet.
 
 ```sh
 rpc="http://127.0.0.1:$(jq -er .RPC.HTTPPort build/core-devnet/sequencer-b/network.json)"
@@ -42,7 +42,7 @@ tx=$(cast rpc --rpc-url "$rpc" eth_sendRawTransaction "$raw" | jq -r .)
 cast receipt --rpc-url "$rpc" "$tx"
 ```
 
-Check the receipt's transaction hash and status. A successful execution has status 1. When finished with the local network, run `make core-devnet-down`.
+Check the receipt's transaction hash and status. A successful execution has status 1. To inspect DA pricing, run `cast rpc --rpc-url "$rpc" metis_getDAFeeConfig`. Supply an installed consensus height as a hex quantity to inspect a historical parent. With an installed successor, `ExecutionTime` and `ProtocolVersion` use that successor's original Open. At the tip, `Predicted` is true. A zero `PriceWei` is a valid price. A `PredictionError` omits the forecast price while the parent facts and any authenticated `Charged` price remain readable. `Source.L1ExecutionTime` records the Ethereum timestamp. `Charged` requires a NORMAL result and its installed parent. CL-only records incur no charge, and a snapshot anchor can lack the historical parent. When finished with the local network, run `make core-devnet-down`.
 
 The devnet script initializes the network directory with `build/metis-devnet init`. It starts a single member with `build/metis-devnet run --dir` and `--network` specifying the member directory and network materials respectively. Use `export --network DIR` to select the same network materials when exporting. The default is `source` under the devnet root.
 
@@ -60,7 +60,7 @@ The script preserves paths relative to the export root and writes USTAR without 
 
 ## Execution limits and Sequencer pricing
 
-Use a fresh directory for this development profile. Stop the previous devnet, keep its data separate, rebuild with `make devnet-fixture-build`, then start with `node tools/devnet/network.mjs start --dir build/execution-devnet`. Recreate snapshots from that network. Every member needs the same new Genesis commitments, including native namespace 29. Old development histories and snapshots lack that leaf.
+Use a fresh directory for this development network. Stop the previous devnet, keep its data separate, rebuild with `make devnet-fixture-build`, then start with `node tools/devnet/network.mjs start --dir build/execution-devnet`. Recreate snapshots from that network. Every member needs the same new Genesis commitments, including native namespace 29. Old development histories and snapshots lack that leaf.
 
 The following fragment shows the local defaults for a Sequencer's `network.json`. Restart the member after changing the file. For fixed pricing set `mode` to `fixed`. Amounts are whole Gwei. A zero local maximum leaves the protocol maximum in force. An empty block has no ordinary transactions, even when it contains KeyReveals.
 
@@ -146,7 +146,7 @@ For group 2 submit all five values in order, MinBond, MaxBid, Slash, MaxBond in 
 
 Each core member sets `Algorithm` to `1` and reads its ML-DSA-65 public key from `PublicKey` in `operator.json`. Encode the 1,952-byte key as 0x-prefixed hex. For a local key, set `KeyFile` to the Metis Keystore V1 file and `PasswordFile` to its password file. Relative paths resolve against the member directory. Remove `Coinbase` from operator.json. The Owner uses `configurePayout` to set the Sequencer’s RewardBeneficiary. For AWS KMS, use `KMSKeyARN` with an immutable `ML_DSA_65` key ARN in place of the two file fields. The node uses the AWS SDK credential chain and compares the backend public key with the configured value before opening the journal. An unresolved KMS signing response stops operator signing. Preserve the journal for recovery.
 
-Devnet initialization creates `operator.key` and `operator.password` for each fixture operator. The fixture keys are public development inputs. Existing member configurations are preserved on restart. Start a new devnet directory for the KeyReveal fee Profile so both chains initialize the new escrow and pending-request state at Genesis.
+Devnet initialization creates `operator.key` and `operator.password` for each fixture operator. The fixture keys are public development inputs. Existing member configurations are preserved on restart. Start in a fresh directory so both chains initialize the KeyReveal fee escrow and pending requests under the approved Genesis version.
 
 For a rotation, generate the encrypted successor key and read its consensus KeyID using the network instance from the approved manifest. The request must pay the Hub’s current fixed DA fee and the chosen Tip in Wei. Read `keyRevealDAFee()` before signing. Set the shell variables for your network instance, Hub and Escrow addresses, role index, RPC endpoints, password file, and funded Foundry account.
 

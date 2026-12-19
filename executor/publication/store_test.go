@@ -291,7 +291,7 @@ func TestS3RejectedStageLeavesAcceptedKeyAvailable(t *testing.T) {
 		t.Fatal(err)
 	}
 	messageKey := fmt.Sprintf("v1/trees/%s/epochs/%d/messages/0", m.Tree, m.Epoch)
-	tileKey, err := (imt.Tile{Width: uint16(min(m.Count, imt.TileCapacity))}).Path(imt.TileSpace{Profile: m.Profile, Tree: m.Tree, Epoch: m.Epoch})
+	tileKey, err := (imt.Tile{Width: uint16(min(m.Count, imt.TileCapacity))}).Path(imt.TileSpace{TileFormatVersion: m.TileFormatVersion, Tree: m.Tree, Epoch: m.Epoch})
 	if err != nil {
 		t.Fatal(err)
 	}

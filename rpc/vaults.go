@@ -135,7 +135,7 @@ func (a *nativeAPI) GetRequestQueue(ctx context.Context, height *hexutil.Uint64)
 		return nil, err
 	}
 	frozen := node.EstimateContext()
-	allocated, err := execution.OpenRequestQueue(db, frozen, head.H, native.ConsumedSequence)
+	allocated, err := execution.OpenRequestQueue(db, frozen, head.H, h.Time, native.ConsumedSequence)
 	if err != nil {
 		return nil, err
 	}

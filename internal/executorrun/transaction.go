@@ -130,7 +130,7 @@ func (w *worker) spendingQuote(ctx context.Context, view txmanager.View, intent 
 	if !w.recovery.Permitted(p.AllowRebroadcast, p.AllowAutoReplace) {
 		return nil, errors.New("recovery permission revoked")
 	}
-	if intent.Authorization != p.Authorization || intent.Profile != w.cfg.ProtocolProfile || len(intent.Messages) == 0 || tx.To() == nil || tx.Value().Sign() != 0 {
+	if intent.Authorization != p.Authorization || intent.ProtocolVersion != w.cfg.ProtocolVersion || len(intent.Messages) == 0 || tx.To() == nil || tx.Value().Sign() != 0 {
 		return nil, errors.New("transaction exceeds operator permission")
 	}
 	if tx.Gas() > p.GasLimit || tx.GasFeeCap().Cmp(p.FeeCapWei) > 0 || tx.GasTipCap().Cmp(p.TipCapWei) > 0 {
@@ -311,10 +311,10 @@ func (w *worker) nextDAFee(ctx context.Context, head protocol.Head, units uint64
 	if err := w.client.Client().CallContext(ctx, &config, "metis_getDAFeeConfig", hexutil.Uint64(head.H)); err != nil {
 		return nil, err
 	}
-	if config.Source.Head != head || config.ProtocolProfile != w.cfg.ProtocolProfile {
-		return nil, errors.New("DA quote used a different parent or profile")
+	if config.Source.Head != head || config.ProtocolVersion != w.cfg.ProtocolVersion || config.PriceWei == nil || config.PredictionError != "" || config.ExecutionTime == 0 || config.ExecutionTime < head.Time {
+		return nil, errors.New("DA quote used a different parent or protocol version")
 	}
-	return execution.DAFee(units, config.PriceWei), nil
+	return execution.DAFee(units, *config.PriceWei), nil
 }
 
 func (w *worker) checkBudget(ctx context.Context, head protocol.Head, p scheduler.Permission, tx *types.Transaction) (*txmanager.SpendingApproval, error) {
@@ -335,7 +335,7 @@ func (w *worker) checkBudget(ctx context.Context, head protocol.Head, p schedule
 		}
 		margin.Set(p.DAReserveMarginWei)
 	}
-	units, err := execution.MeterDA(tx)
+	units, err := execution.MeterDA(tx, protocol.V1Rules().DAEnvelopeUnits)
 	if err != nil {
 		return nil, err
 	}
@@ -363,8 +363,8 @@ func (w *worker) checkBudget(ctx context.Context, head protocol.Head, p schedule
 		}
 		return nil, fmt.Errorf("%w: prospective NORMAL simulation: %w", errWaiting, err)
 	}
-	if estimate.DAFee == nil || estimate.Total == nil || estimate.Required == nil || estimate.Parent != head.BlockID || estimate.Profile != w.cfg.ProtocolProfile {
-		return nil, errors.New("fee simulation used a different parent or profile")
+	if estimate.DAFee == nil || estimate.Total == nil || estimate.Required == nil || estimate.Parent != head.BlockID || uint64(estimate.ProtocolVersion) != uint64(w.cfg.ProtocolVersion) || estimate.ExecutionTime == 0 || uint64(estimate.ExecutionTime) < head.Time || uint64(estimate.Height) != head.H+1 {
+		return nil, errors.New("fee simulation used a different parent or protocol version")
 	}
 	if uint64(estimate.Gas) > tx.Gas() {
 		return nil, fmt.Errorf("%w: required gas exceeds transaction limit", errWaiting)
@@ -373,6 +373,9 @@ func (w *worker) checkBudget(ctx context.Context, head protocol.Head, p schedule
 		return nil, errors.New("fee quote differs from transaction DA meter")
 	}
 	estimated := estimate.DAFee.ToInt()
+	if estimated.Cmp(fee) != 0 {
+		return nil, errors.New("fee simulation differs from parent DA quote")
+	}
 	verifiedRequired := new(big.Int).Add(cost, estimated)
 	if verifiedRequired.Cmp(estimate.Required.ToInt()) != 0 {
 		return nil, errors.New("simulated DA and signed-field costs do not match required balance")
@@ -380,7 +383,7 @@ func (w *worker) checkBudget(ctx context.Context, head protocol.Head, p schedule
 	if err := checkFunds(new(big.Int).Add(minimum, estimated), balance, p.MaxNetworkFeeWei); err != nil {
 		return nil, err
 	}
-	return &txmanager.SpendingApproval{Expires: p.Expires, Balance: balance, Daily: w.cfg.DailyBudgetWei, MinimumBalance: w.cfg.MinBalanceWei, Cumulative: p.CumulativeBudgetWei, DA: &txmanager.DAQuote{Parent: head.BlockID, Profile: estimate.Profile, HeightContext: estimate.HeightContext, EstimatedNetworkFeeWei: estimate.Total.ToInt(), Units: uint64(estimate.DAGasUsed), PriceWei: uint64(estimate.DAGasPrice), EstimateWei: estimated, ReserveWei: new(big.Int).Add(estimated, margin)}}, nil
+	return &txmanager.SpendingApproval{Expires: p.Expires, Balance: balance, Daily: w.cfg.DailyBudgetWei, MinimumBalance: w.cfg.MinBalanceWei, Cumulative: p.CumulativeBudgetWei, DA: &txmanager.DAQuote{Parent: head.BlockID, ProtocolVersion: w.cfg.ProtocolVersion, ExecutionTime: uint64(estimate.ExecutionTime), EstimatedNetworkFeeWei: estimate.Total.ToInt(), Units: uint64(estimate.DAGasUsed), PriceWei: uint64(estimate.DAGasPrice), EstimateWei: estimated, ReserveWei: new(big.Int).Add(estimated, margin)}}, nil
 }
 
 // The approved dispatcher stores retired[domain][asset][version] as an
@@ -409,7 +412,7 @@ func (w *worker) workingKey() signing.WorkingKey {
 
 func (w *worker) open(ctx context.Context) (result error) {
 	cfg := w.cfg
-	if cfg.Domain.AllowReorg || cfg.Source.TargetChainId == nil || cfg.Domain.ChainID == nil || cfg.Source.TargetChainId.Cmp(cfg.Domain.ChainID) != 0 || cfg.ProtocolProfile == (common.Hash{}) || cfg.DispatcherCodeHash == (common.Hash{}) || cfg.FeeLedger == (common.Address{}) || cfg.Dispatcher == (common.Address{}) {
+	if cfg.Domain.AllowReorg || cfg.Source.TargetChainId == nil || cfg.Domain.ChainID == nil || cfg.Source.TargetChainId.Cmp(cfg.Domain.ChainID) != 0 || cfg.ProtocolVersion != protocol.ProtocolV1 || cfg.DispatcherCodeHash == (common.Hash{}) || cfg.FeeLedger == (common.Address{}) || cfg.Dispatcher == (common.Address{}) {
 		return errors.New("invalid Metis execution domain")
 	}
 	policy, err := cfg.Recovery.Policy(false)
@@ -614,7 +617,7 @@ func (w *worker) prepared(ctx context.Context, manager *txmanager.Manager, view 
 		if err != nil {
 			return err
 		}
-		intent := txmanager.Intent{Purpose: purpose, Profile: cfg.ProtocolProfile, Authorization: p.Authorization, Messages: messageIDs(j.messages)}
+		intent := txmanager.Intent{Purpose: purpose, ProtocolVersion: cfg.ProtocolVersion, Authorization: p.Authorization, Messages: messageIDs(j.messages)}
 		var hash common.Hash
 		if w.recovery == txmanager.Replace {
 			tx, err = w.authorizeExecution(ctx, view, p, intent, tx)
@@ -875,7 +878,7 @@ func (w *worker) executionSegments(tx *types.Transaction) ([]executionSegment, e
 	default:
 		return nil, errors.New("unexpected dispatcher method")
 	}
-	root := abi.ConvertType(args[0], new(bridge.RootIdentity)).(*bridge.RootIdentity)
+	root := abi.ConvertType(args[0], new(bridge.RootTuple)).(*bridge.RootTuple).Identity()
 	return []executionSegment{{root.SourceDomain, raws}}, nil
 }
 

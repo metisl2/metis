@@ -21,22 +21,27 @@ const (
 	HubInstanceSlot           = 2
 	HubCursorSlot             = 3
 	HubQueueSlot              = 4
-	HubLayoutSlot             = 5
-	HubCreationAuthorizedSlot = 6
-	HubKeyRevealDAFeeSlot     = 7
-	HubSequencerSlot          = 8
-	HubNominationSlot         = 9
+	HubCreationAuthorizedSlot = 5
+	HubKeyRevealDAFeeSlot     = 6
+	HubSequencerSlot          = 7
+	HubNominationSlot         = 8
 )
 
-var HubLayoutID = crypto.Keccak256Hash([]byte("METIS_HUB_LAYOUT_KEY_REVEAL"))
-
-func (f NormalContext) verifyHub(db *state.StateDB) error {
-	hash, layout := db.GetCodeHash(f.Hub), db.GetState(f.Hub, common.Hash{31: HubLayoutSlot})
+func (f NormalContext) verifyRequestContracts(db *state.StateDB, executionTime uint64) error {
+	version, err := f.Schedule.RequireVersion(executionTime)
+	if err != nil {
+		return err
+	}
+	rules := f.Schedule.Rules(version)
+	hash, escrow := db.GetCodeHash(f.Hub), db.GetCodeHash(f.Escrow)
 	if err := db.Error(); err != nil {
 		return err
 	}
-	if hash != f.HubCodeHash || layout != HubLayoutID {
-		return errors.New("unapproved Hub runtime or storage layout")
+	if escrow != rules.DepositEscrowCodeHash {
+		return errors.New("unapproved deposit escrow runtime")
+	}
+	if hash != rules.HubCodeHash {
+		return errors.New("unapproved Hub runtime")
 	}
 	return nil
 }
@@ -112,7 +117,7 @@ func ReadHubCursors(db *state.StateDB, hub common.Address) (exported, allocated 
 
 // ReadQueuedRequest opens queue[sequence] at a pinned execution root.
 // Each Solidity long bytes entry holds one fixed-size request.
-func ReadQueuedRequest(db *state.StateDB, hub common.Address, sequence uint64) (protocol.HubRequest, error) {
+func ReadQueuedRequest(db *state.StateDB, hub common.Address, sequence uint64, schedule protocol.Schedule) (protocol.HubRequest, error) {
 	key := mappingSlot(sequence, HubQueueSlot)
 	length := db.GetState(hub, key)
 	if err := db.Error(); err != nil {
@@ -131,7 +136,7 @@ func ReadQueuedRequest(db *state.StateDB, hub common.Address, sequence uint64) (
 	if err := db.Error(); err != nil {
 		return protocol.HubRequest{}, err
 	}
-	r, err := protocol.DecodeStoredRequest(data)
+	r, err := schedule.DecodeHubItem(data[:])
 	if err == nil && r.Sequence != sequence {
 		return protocol.HubRequest{}, errors.New("inconsistent Hub queue sequence")
 	}

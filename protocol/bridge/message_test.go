@@ -49,12 +49,22 @@ func TestGenericVectors(t *testing.T) {
 		t.Fatal("both directions required")
 	}
 	for i, v := range cases {
-		d := SourceDomain{SourceChainId: big.NewInt(1), SourceNetworkInstanceId: common.BigToHash(big.NewInt(2)), TargetChainId: big.NewInt(3), TargetNetworkInstanceId: common.BigToHash(big.NewInt(4)), OutboxInstanceId: common.BigToHash(big.NewInt(5)), MessageVersion: 1, CommitmentVersion: 1, Direction: uint8(i)}
+		d := SourceDomain{SourceChainId: big.NewInt(1), SourceNetworkInstanceId: common.BigToHash(big.NewInt(2)), TargetChainId: big.NewInt(3), TargetNetworkInstanceId: common.BigToHash(big.NewInt(4)), OutboxInstanceId: common.BigToHash(big.NewInt(5)), BridgeVersion: 1, Direction: uint8(i)}
 		e, c, ids, err := DecodeGeneric(d, v.Canonical)
 		if err != nil || ids != v.Commitments || e.SourceNonce != 7 || c.TargetGasLimit != 65537 {
 			t.Fatalf("direction %d: %+v %v", i, ids, err)
 		}
 		checkRecordedDelivery(t, d.Direction, e, v.MessageID, v.Canonical)
+		other := d
+		other.BridgeVersion = 2
+		if _, err := other.Hash(); err == nil {
+			t.Fatal("accepted unknown bridge version")
+		}
+		other = d
+		other.OutboxInstanceId[31]++
+		if _, _, _, err := DecodeGeneric(other, v.Canonical); err == nil {
+			t.Fatal("replayed envelope in another instance")
+		}
 		if _, _, _, err = DecodeGeneric(d, append(v.Canonical, 0)); err == nil {
 			t.Fatal("accepted trailing bytes")
 		}
@@ -81,7 +91,7 @@ func TestAssetVectors(t *testing.T) {
 		t.Fatal("expected both directions")
 	}
 	for i, v := range cases {
-		d := SourceDomain{SourceChainId: big.NewInt(1), SourceNetworkInstanceId: common.BigToHash(big.NewInt(2)), TargetChainId: big.NewInt(3), TargetNetworkInstanceId: common.BigToHash(big.NewInt(4)), OutboxInstanceId: common.BigToHash(big.NewInt(5)), MessageVersion: 1, CommitmentVersion: 1, Direction: uint8(i)}
+		d := SourceDomain{SourceChainId: big.NewInt(1), SourceNetworkInstanceId: common.BigToHash(big.NewInt(2)), TargetChainId: big.NewInt(3), TargetNetworkInstanceId: common.BigToHash(big.NewInt(4)), OutboxInstanceId: common.BigToHash(big.NewInt(5)), BridgeVersion: 1, Direction: uint8(i)}
 		e, a, ids, err := DecodeAsset(d, v.Canonical, 50000)
 		if err != nil || ids != v.Commitments || a.MappingVersion != 3 || a.Amount.String() != "79228162514264337593543950337" || a.Direction != d.Direction {
 			t.Fatalf("direction %d: %+v %v", i, ids, err)
@@ -137,5 +147,25 @@ func TestRootIdentity(t *testing.T) {
 	id, err := v.Identity.ID()
 	if err != nil || id != v.ID {
 		t.Fatalf("root identity %s: %v", id, err)
+	}
+	for _, change := range []func(*RootIdentity){
+		func(r *RootIdentity) { r.BridgeVersion = 0 },
+		func(r *RootIdentity) { r.BridgeVersion = 2 },
+		func(r *RootIdentity) { r.EpochCapacity = 1<<32 + 1 },
+		func(r *RootIdentity) {
+			r.Epoch = ^uint64(0)
+			r.EpochStartNonce = r.Epoch * r.EpochCapacity
+			r.RootGlobalCount = r.EpochStartNonce + r.EpochCount
+		},
+	} {
+		other := v.Identity
+		change(&other)
+		raw, err := other.EncodeABI()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = DecodeRootIdentity(raw); err == nil {
+			t.Fatal("accepted invalid root identity", other)
+		}
 	}
 }

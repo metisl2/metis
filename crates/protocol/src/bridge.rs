@@ -4,21 +4,21 @@ use alloy_sol_types::{SolValue, sol};
 use anyhow::{Result, ensure};
 
 sol! {
+    #[derive(serde::Deserialize)]
     struct SourceDomain {
         uint256 sourceChainId;
         bytes32 sourceNetworkInstanceId;
         uint256 targetChainId;
         bytes32 targetNetworkInstanceId;
         bytes32 outboxInstanceId;
-        uint32 messageVersion;
-        uint32 commitmentVersion;
+        uint32 bridgeVersion;
         uint8 direction;
     }
     #[derive(serde::Deserialize)]
     struct RootIdentity {
         bytes32 sourceDomain;
         bytes32 outboxInstanceId;
-        uint32 commitmentVersion;
+        uint32 bridgeVersion;
         uint64 epochCapacity;
         uint64 epoch;
         uint64 epochStartNonce;
@@ -55,10 +55,79 @@ sol! {
     }
 }
 
-impl RootIdentity {
-    pub fn id(&self) -> B256 {
-        keccak256((keccak256(b"METIS_ROOT_IDENTITY_V1"), self.clone()).abi_encode_params())
+const BRIDGE_V1: crate::BridgeVersion = crate::BridgeVersion(1);
+const TREE_DEPTH: u32 = 32;
+const TILE_V1: crate::TileFormatVersion = crate::TileFormatVersion(1);
+
+impl SourceDomain {
+    pub fn hash(&self) -> Result<B256> {
+        ensure!(
+            crate::BridgeVersion(self.bridgeVersion) == BRIDGE_V1 && self.direction <= 1,
+            "unsupported bridge source"
+        );
+        Ok(keccak256(
+            (keccak256(b"METIS_SOURCE_DOMAIN_V1"), self.clone()).abi_encode_params(),
+        ))
     }
+
+    /// The approved outbox fixes the capacity for the life of the tree.
+    pub fn tree_id(&self, capacity: u64) -> Result<B256> {
+        ensure!(
+            (1..=1u64 << TREE_DEPTH).contains(&capacity),
+            "invalid tree capacity"
+        );
+        Ok(keccak256(
+            (
+                keccak256(b"METIS_TREE_ID_V1"),
+                self.hash()?,
+                self.outboxInstanceId,
+                self.bridgeVersion,
+                capacity,
+                TREE_DEPTH,
+            )
+                .abi_encode_params(),
+        ))
+    }
+}
+
+impl RootIdentity {
+    pub fn verify_source(&self, source: &SourceDomain, capacity: u64) -> Result<B256> {
+        ensure!(
+            self.sourceDomain == source.hash()?
+                && self.outboxInstanceId == source.outboxInstanceId
+                && self.bridgeVersion == source.bridgeVersion
+                && self.epochCapacity == capacity,
+            "root identity differs from approved source"
+        );
+        self.id()
+    }
+    pub fn id(&self) -> Result<B256> {
+        ensure!(
+            crate::BridgeVersion(self.bridgeVersion) == BRIDGE_V1
+                && (1..=1u64 << TREE_DEPTH).contains(&self.epochCapacity)
+                && (1..=self.epochCapacity).contains(&self.epochCount)
+                && self.epoch.checked_mul(self.epochCapacity) == Some(self.epochStartNonce)
+                && self.epochStartNonce.checked_add(self.epochCount) == Some(self.rootGlobalCount),
+            "invalid root identity"
+        );
+        Ok(keccak256(
+            (keccak256(b"METIS_ROOT_IDENTITY_V1"), self.clone()).abi_encode_params(),
+        ))
+    }
+}
+
+/// Verify the static object against an authenticated root and evidence.
+/// Tile encoding is independent of the on-chain root and source tree.
+pub fn root_ref_id(raw: &[u8], root: B256, evidence: B256) -> Result<B256> {
+    ensure!(raw.len() == 96, "invalid root reference width");
+    let (id, version, proof) = <(B256, u32, B256)>::abi_decode_validate(raw)?;
+    ensure!(
+        id == root && proof == evidence && crate::TileFormatVersion(version) == TILE_V1,
+        "unapproved root reference"
+    );
+    Ok(keccak256(
+        (keccak256(b"METIS_ROOT_REF_V1"), keccak256(raw)).abi_encode_params(),
+    ))
 }
 
 pub struct Commitments {
@@ -68,8 +137,7 @@ pub struct Commitments {
 }
 
 fn decode_envelope(source: &SourceDomain, raw: &[u8], kind: u8) -> Result<Envelope> {
-    let domain =
-        keccak256((keccak256(b"METIS_SOURCE_DOMAIN_V1"), source.clone()).abi_encode_params());
+    let domain = source.hash()?;
     let e = Envelope::abi_decode_validate(raw)?;
     ensure!(
         e.abi_encode() == raw
@@ -193,17 +261,16 @@ pub fn verify_range(
     mut leaves: Vec<B256>,
     aux: &[B256],
 ) -> Result<()> {
-    const DEPTH: u32 = 32;
     ensure!(
-        count <= 1u64 << DEPTH
+        count <= 1u64 << TREE_DEPTH
             && start < count
             && !leaves.is_empty()
             && leaves.len() as u64 <= count - start
-            && aux.len() <= 2 * DEPTH as usize,
+            && aux.len() <= 2 * TREE_DEPTH as usize,
         "invalid range extent"
     );
     let mut nodes = aux.iter();
-    for _ in 0..DEPTH {
+    for _ in 0..TREE_DEPTH {
         let mut write = 0;
         let mut read = 0;
         if start & 1 != 0 {

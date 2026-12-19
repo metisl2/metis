@@ -1,9 +1,10 @@
 import { parseWalletMessage } from "@metisl2/sdk/wallet";
 import { prepareFeeClaim } from "@metisl2/sdk/claim";
 // Local ceremony for the signed Fulu bridge run. Both wallet CLIs produce ordinary calldata.
-import { acceptedSlots, implementationSlot as implSlot } from "../da/accepted-layout.mjs";
+import { acceptedSlots } from "../da/accepted-layout.mjs";
 import { assetStep } from "./asset-step.mjs";
 import { cacheVector } from "./cache-vector.mjs";
+import { compatibleUpgrade } from "./compatible-upgrade.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -34,7 +35,7 @@ const cfg = load(file("bridge.json")),
   route = load(file("route.json"));
 const { el0: submissionRPC, el1: l1RPC } = load(file("sources.json"));
 const m = load(file("source/manifest.json"));
-const a = load("genesis/profile.json").SystemAddresses;
+const a = load("spec/protocol/v1.json").SystemAddresses;
 const abi = (name) => load("contracts/out/" + name + ".sol/" + name + ".json").abi;
 const chain = defineChain({
   id: m.GenericBridge.L1ChainID,
@@ -116,11 +117,6 @@ const entry = (p, key) => {
   assert(x);
   return x;
 };
-const proxyProof = (p, impl) => ({
-  proxyAccount: p.accountProof,
-  implementationSlot: entry(p, implSlot).proof,
-  implementationAccount: impl.accountProof,
-});
 const cli = (script, ...args) =>
   JSON.parse(
     execFileSync("node", ["tools/bridge/" + script + ".mjs", file("wallet-route.json"), ...args], {
@@ -236,7 +232,6 @@ if (action.startsWith("asset-")) {
     origin,
     originID,
     readySlot,
-    proxyProof,
     entry,
     cli,
   });
@@ -251,15 +246,13 @@ if (action.startsWith("asset-")) {
   const { config, record: slots } = acceptedSlots(height);
   const domain = await read(l2, "L2Outbox", a.L2Outbox, "sourceDomain");
   const ready = readySlot(domain);
-  const [p, impl, d, di] = await Promise.all([
-    opening(l1, route.address, [implSlot, ...config, ...slots], origin.blockHash),
-    opening(l1, route.implementation, [], origin.blockHash),
-    opening(l1, cfg.l1Dispatcher, [implSlot, ready], origin.blockHash),
-    opening(l1, cfg.Receiver.Implementation.Account, [], origin.blockHash),
+  const [p, d] = await Promise.all([
+    opening(l1, route.address, [...config, ...slots], origin.blockHash),
+    opening(l1, cfg.l1Dispatcher, [ready], origin.blockHash),
   ]);
   assert.equal(BigInt(entry(d, ready).value), 1n);
   const proof = {
-    deployment: proxyProof(p, impl),
+    account: p.accountProof,
     config: config.map((k) => entry(p, k).proof),
     record: slots.map((k) => entry(p, k).proof),
   };
@@ -275,7 +268,7 @@ if (action.startsWith("asset-")) {
     calldata("L2Outbox", "enableSending", [
       domain,
       ...boot,
-      { deployment: proxyProof(d, di), prepared: entry(d, ready).proof },
+      { account: d.accountProof, prepared: entry(d, ready).proof },
     ]),
   );
   if (action === "activate") {
@@ -299,6 +292,30 @@ if (action.startsWith("asset-")) {
   }
 } else if (action === "deliver-l1") {
   const { acceptedID, height } = load(file("enabled.accepted.json"));
+  const b = m.GenericBridge;
+  const registration = load(file("static-alternate-registration.json"));
+  const alternate = load(file("alternate.accepted.json"));
+  const registered = () =>
+    read(l1, "HistoryRegistry", route.registry, "checkpointVersions", [registration.id]);
+  assert.equal(await registered(), registration.registration.HistoryVersion);
+  await compatibleUpgrade(
+    work,
+    l1,
+    submissionRPC,
+    "HistoryRegistry",
+    b.HistoryRegistry,
+    registered,
+  );
+  const accepted = () =>
+    read(l1, "L1Settlement", cfg.settlement, "readAcceptedRecord", [BigInt(alternate.height)]);
+  assert.equal((await accepted())[1], alternate.acceptedID);
+  await compatibleUpgrade(work, l1, submissionRPC, "Settlement", b.Settlement, accepted);
+  const prepared = () =>
+    read(l1, "L1BridgeDispatcher", cfg.l1Dispatcher, "receivePrepared", [
+      cfg.outboxInstances.m2e.domain,
+    ]);
+  assert.equal(await prepared(), true);
+  await compatibleUpgrade(work, l1, submissionRPC, "Dispatcher", b.Receiver, prepared);
   execFileSync("bash", ["tools/bridge/static-delivery.sh", work, l2RPC], {
     stdio: ["ignore", "ignore", "inherit"],
   });
@@ -370,9 +387,16 @@ if (action.startsWith("asset-")) {
     await read(l1, "L1BridgeEscrow", cfg.l1Escrow, "totalLockedFeeWei"),
     BigInt(send.value) + BigInt(waiting.value) + BigInt(failed.value) + BigInt(nextEpoch.value),
   );
+  const upgraded = await compatibleUpgrade(work, l1, submissionRPC, "Hub", b.Hub, () =>
+    Promise.all([
+      read(l1, "L1BridgeHub", cfg.l1Hub, "checkpoint"),
+      read(l1, "L1BridgeHub", cfg.l1Hub, "sealedRoot", [domain, 0n]),
+    ]),
+  );
   save("l1-send.json", {
     waiting: true,
-    block: receipt.blockHash,
+    block: upgraded.blockHash,
+    sentAt: receipt.blockHash,
     batch: true,
     multi: true,
     fee: BigInt(send.value) + BigInt(failed.value) + BigInt(nextEpoch.value),
@@ -489,7 +513,7 @@ if (action.startsWith("asset-")) {
   const cached = cli("prepare-execution", "e2m", String(delivered.sourceNonce), "cached", block);
   await l2.call({ account: worker, to: cached.to, data: cached.data });
   save("cache-vector.json", {
-    ...(await cacheVector(l2, a, m, cfg, route, abi, cached.data)),
+    ...(await cacheVector(l2, a, m, cfg, route, abi, cached.data, load(file("upgrade-Hub.json")))),
     fee: Number(first.fee.amountWei),
     messageID: delivered.messageID,
   });

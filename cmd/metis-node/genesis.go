@@ -37,12 +37,14 @@ func genesisCommand() *cobra.Command {
 	root.AddCommand(cli.Group("inspect", "Inspect approved Genesis data",
 		genesisOperation("records", "Export Genesis records"),
 		genesisOperation("code-hashes", "Export Genesis runtime code hashes"),
-		genesisOperation("source-profiles", "Export approved settlement source profile ranges")))
+		genesisOperation("protocol-schedule", "Export the approved initial version and time upgrades")))
 	return root
 }
 
 type genesisInputs struct {
 	network, artifacts, dir string
+	previous                string
+	releasedAt              uint64
 }
 
 func genesisOperation(name, short string) *cobra.Command {
@@ -55,6 +57,11 @@ func genesisOperation(name, short string) *cobra.Command {
 		cmd.RunE = in.authenticate
 	} else {
 		flags.StringVar(&in.artifacts, "artifacts", defaultArtifacts, "compiled Foundry artifacts")
+	}
+	if name == "protocol-schedule" {
+		flags.StringVar(&in.previous, "previous-registration", "", "approved upgrades.json for the same target Genesis")
+		flags.Uint64Var(&in.releasedAt, "release-time", 0, "release time in Unix seconds for the schedule extension check")
+		cmd.MarkFlagsRequiredTogether("previous-registration", "release-time")
 	}
 	if name == "init" || name == "verify" {
 		flags.StringVar(&in.dir, "datadir", "", "parent of genesis databases")
@@ -100,8 +107,20 @@ func (in *genesisInputs) execute(cmd *cobra.Command, _ []string) error {
 		return err
 	}
 	switch cmd.Name() {
-	case "source-profiles":
-		return json.NewEncoder(cmd.OutOrStdout()).Encode(image.SourceProfiles())
+	case "protocol-schedule":
+		if cmd.Flags().Changed("previous-registration") {
+			if in.releasedAt == 0 {
+				return errors.New("release time must be positive")
+			}
+			previous, err := jsonfile.Strict[genesis.NetworkRegistration](in.previous)
+			if err != nil {
+				return err
+			}
+			if err := image.CheckRelease(previous, in.releasedAt); err != nil {
+				return err
+			}
+		}
+		return json.NewEncoder(cmd.OutOrStdout()).Encode(image.DeploymentSchedule())
 	case "code-hashes":
 		hashes := map[string]string{}
 		for address, hash := range image.CodeHashes() {

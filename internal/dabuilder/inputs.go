@@ -1,16 +1,14 @@
 package dabuilder
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"os"
-	"slices"
+	"path/filepath"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 
 	"github.com/metisl2/metis/da"
@@ -18,10 +16,11 @@ import (
 	"github.com/metisl2/metis/internal/l1sync"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/prover"
 )
 
 // Export verified range inputs for the development verifier fixture.
-func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route, blobFile string, id common.Hash) error {
+func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route, blobFile string, ids []common.Hash) error {
 	img, err := genesis.BuildApproved(source, "contracts/out")
 	if err != nil {
 		return err
@@ -36,50 +35,45 @@ func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route, bl
 		return err
 	}
 	defer func() { _ = a.Close() }()
-	p, err := a.Get(id)
-	if err != nil {
-		return err
-	}
-	m := p.Manifest
 	view, err := l1sync.ReadCanonicalSettlement(ctx, route, img)
 	if err != nil {
 		return err
 	}
-	if view.Network != m.NetworkInstanceID {
-		return errors.New("settlement target is for a different Metis network")
-	}
-	blobs, openings, err := rangeOpenings(a, p, view.Instance)
-	if err != nil {
-		return err
-	}
-	records, err := da.RecoverBatch(m, blobs, protocol.BlockIDDomain(img.ConsensusProfile().BlockDomain), img.ProfilesAt)
-	if err != nil {
-		return err
-	}
-	facts, err := rangeFacts(n, m, records)
-	if err != nil {
-		return err
-	}
-	parent, err := n.Records().InstalledHeadAt(m.StartHeight - 1)
-	if err != nil {
-		return err
-	}
-	post, err := n.Records().InstalledHeadAt(m.EndHeight)
-	if err != nil {
-		return err
-	}
-	if parent != p.Parent || post.BlockID != m.LastBlockID {
-		return errors.New("prepared anchors differ from installed replay")
-	}
-	if blobFile != "" {
-		var raw bytes.Buffer
-		raw.Grow(len(blobs) * len(kzg4844.Blob{}))
-		for i := range blobs {
-			raw.Write(blobs[i][:])
-		}
-		if err := os.WriteFile(blobFile, raw.Bytes(), 0600); err != nil {
+	prepared := make([]da.Prepared, len(ids))
+	manifests := make(da.SettledManifests, len(ids))
+	for i, id := range ids {
+		p, err := a.Get(id)
+		if err != nil {
 			return err
 		}
+		if view.Network != p.Manifest.NetworkInstanceID {
+			return errors.New("settlement target is for a different Metis network")
+		}
+		prepared[i], manifests[i] = p, p.Manifest
+	}
+	claims, err := manifests.Claims(img.Schedule)
+	if err != nil {
+		return err
+	}
+	var blobsOut *os.File
+	if blobFile != "" {
+		blobsOut, err = os.CreateTemp(filepath.Dir(blobFile), ".blobs-*")
+		if err != nil {
+			return err
+		}
+		defer func() { _ = blobsOut.Close(); _ = os.Remove(blobsOut.Name()) }()
+	}
+	facts, err := exportBatches(ctx, n, a, prepared, img.Schedule, blobsOut)
+	if err != nil {
+		return err
+	}
+	parent := prepared[0].Parent
+	post, err := n.Records().InstalledHeadAt(manifests.Last().EndHeight)
+	if err != nil {
+		return err
+	}
+	if post.BlockID != manifests.Last().LastBlockID {
+		return errors.New("prepared head differs from installed replay")
 	}
 	parentBox, err := n.InstalledOutbox(parent)
 	if err != nil {
@@ -89,54 +83,77 @@ func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route, bl
 	if err != nil {
 		return err
 	}
-	packed := make(hexutil.Bytes, 0, len(openings)*da.PackedOpeningBytes)
-	for _, o := range openings {
-		record := da.PackOpening(o.Z, o.Y, o.Commitment, o.Proof)
-		packed = append(packed, record[:]...)
+	if blobsOut != nil {
+		if err := blobsOut.Close(); err != nil {
+			return err
+		}
+		if err := os.Rename(blobsOut.Name(), blobFile); err != nil {
+			return err
+		}
 	}
 	return json.NewEncoder(out).Encode(struct {
-		Prepared                 da.Prepared
+		Prepared                 []da.Prepared
 		Target                   da.SettlementTarget
 		Parent, Post             protocol.Head
 		ParentOutbox, PostOutbox protocol.OutboxCheckpoint
-		Openings                 []opening
-		PackedOpenings           hexutil.Bytes
-		Facts                    []fact
-	}{p, view.Target(), parent, post, parentBox, postBox, openings, packed, facts})
+		Facts                    []prover.HistoryFact
+		da.SettlementClaims
+	}{prepared, view.Target(), parent, post, parentBox, postBox, facts, claims})
 }
 
-type opening struct {
-	Z, Y       common.Hash
-	Commitment kzg4844.Commitment
-	Proof      kzg4844.Proof
-}
-type fact struct {
-	Slot                      uint64
-	BeaconRoot, ExecutionHash common.Hash
+func exportBatches(ctx context.Context, n *metisnode.Node, a *da.Archive, prepared []da.Prepared, schedule protocol.Schedule, blobsOut *os.File) ([]prover.HistoryFact, error) {
+	var facts []prover.HistoryFact
+	for _, p := range prepared {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		parent, err := n.Records().InstalledHeadAt(p.Manifest.StartHeight - 1)
+		if err != nil {
+			return nil, err
+		}
+		if parent != p.Parent {
+			return nil, errors.New("prepared parent differs from installed replay")
+		}
+		blobs, records, err := recoverPrepared(a, p, schedule)
+		if err != nil {
+			return nil, err
+		}
+		current, err := rangeFacts(n, p.Manifest, records)
+		if err != nil {
+			return nil, err
+		}
+		facts = append(facts, current...)
+		if blobsOut != nil {
+			for i := range blobs {
+				if _, err := blobsOut.Write(blobs[i][:]); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	return prover.CanonicalFacts(facts)
 }
 
-func rangeOpenings(a *da.Archive, p da.Prepared, instance common.Hash) ([]kzg4844.Blob, []opening, error) {
-	m := p.Manifest
+// Process a single Batch at a time. Recovery recomputes each full Blob's KZG
+// commitment, verifies the ordered index and both canonical replay folds.
+func recoverPrepared(a *da.Archive, p da.Prepared, schedule protocol.Schedule) ([]kzg4844.Blob, []protocol.ReplayRecord, error) {
 	blobs := make([]kzg4844.Blob, len(p.BlobVersionedHashes))
-	openings := make([]opening, len(blobs))
 	for i := range blobs {
 		blob, err := a.Blob(p.ID, uint32(i))
 		if err != nil {
 			return nil, nil, err
 		}
 		blobs[i] = blob
-		pos := da.Position{Network: protocol.NetworkInstanceID(m.NetworkInstanceID), Settlement: instance, Batch: p.ID, Index: uint32(i)}
-		c, proof, y, err := pos.Opening(&blob)
-		if err != nil {
-			return nil, nil, err
-		}
-		openings[i] = opening{common.Hash(pos.Challenge(&blob, p.BlobVersionedHashes[i])), common.Hash(y), c, proof}
 	}
-
-	return blobs, openings, nil
+	records, err := da.RecoverIndexedBatch(p.Manifest, blobs, p.BlobVersionedHashes, schedule)
+	if err != nil {
+		return nil, nil, err
+	}
+	return blobs, records, nil
 }
-func rangeFacts(n *metisnode.Node, m da.BatchManifest, records []protocol.ReplayRecord) ([]fact, error) {
-	var facts []fact
+
+func rangeFacts(n *metisnode.Node, m da.BatchManifest, records []protocol.ReplayRecord) ([]prover.HistoryFact, error) {
+	var facts []prover.HistoryFact
 	for i := range records {
 		decoded := &records[i]
 		inputs, err := n.Records().InstalledReplay(m.StartHeight + uint64(i))
@@ -158,12 +175,8 @@ func rangeFacts(n *metisnode.Node, m da.BatchManifest, records []protocol.Replay
 		if err != nil {
 			return nil, err
 		}
-		for _, f := range []fact{{candidate.BeaconSlot, candidate.BeaconRoot, candidate.Origin.BlockHash}, {config.Source.BeaconSlot, config.Source.BeaconRoot, config.Source.ExecutionHash}} {
-			if !slices.Contains(facts, f) {
-				facts = append(facts, f)
-			}
-		}
+		facts = append(facts, prover.HistoryFact{Slot: candidate.BeaconSlot, BeaconRoot: candidate.BeaconRoot, ExecutionHash: candidate.Origin.BlockHash},
+			prover.HistoryFact{Slot: config.Source.BeaconSlot, BeaconRoot: config.Source.BeaconRoot, ExecutionHash: config.Source.ExecutionHash})
 	}
-
-	return facts, nil
+	return prover.CanonicalFacts(facts)
 }

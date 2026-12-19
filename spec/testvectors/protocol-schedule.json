@@ -1,0 +1,13 @@
+{
+  "InitialProtocolVersion": 1,
+  "GenesisTime": 990,
+  "Upgrades": [{"Timestamp": 1000, "Version": 2}, {"Timestamp": 1100, "Version": 3}],
+  "Queries": [
+    {"Time": 999, "Version": 1, "Next": 1000},
+    {"Time": 1000, "Version": 2, "Next": 1100},
+    {"Time": 1001, "Version": 2, "Next": 1100},
+    {"Time": 1099, "Version": 2, "Next": 1100},
+    {"Time": 1100, "Version": 3, "Next": 0},
+    {"Time": 18446744073709551615, "Version": 3, "Next": 0}
+  ]
+}

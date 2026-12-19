@@ -205,6 +205,7 @@ struct Config {
 }
 
 pub struct NativeParent<'a> {
+    schedule: crate::ReplaySchedule<'a>,
     network: NetworkInstanceID,
     frontier: Frontier<'a>,
     config: Config,
@@ -243,14 +244,19 @@ impl<'a> NativeParent<'a> {
         parent: Hash,
         witness: &'a [u8],
     ) -> Result<NativeParent<'a>> {
-        Self::open_sections(network, parent, WitnessSections::decode(witness)?)
+        Self::open_sections(
+            crate::ReplaySchedule::client(network.0.0.into()),
+            parent,
+            WitnessSections::decode(witness)?,
+        )
     }
 
     pub fn open_sections(
-        network: NetworkInstanceID,
+        schedule: crate::ReplaySchedule<'a>,
         parent: Hash,
         witness: WitnessSections<'a>,
     ) -> Result<NativeParent<'a>> {
+        let network = NetworkInstanceID(Hash(schedule.network().0));
         let mut encoded = witness.native_table;
         let mut rows = alloy_rlp::Header::decode_bytes(&mut encoded, true)?;
         ensure!(encoded.is_empty(), "trailing native table data");
@@ -306,6 +312,7 @@ impl<'a> NativeParent<'a> {
             "missing registered member"
         );
         let mut state = NativeParent {
+            schedule,
             network,
             frontier: Frontier::open(network, parent, witness.native_frontier)
                 .map_err(anyhow::Error::msg)?,
@@ -516,7 +523,7 @@ impl<'a> NativeParent<'a> {
         let key_penalty = r.header.kind == 3 && fault.is_some();
         let resolved = if r.header.kind == 1 || key_penalty {
             let input = input.context("missing canonical candidate")?;
-            let policy = crate::SignaturePolicy::for_profile(r.open.protocol_profile)?;
+            let policy = crate::SignaturePolicy::enrollment(r.open.protocol_version)?;
             let keys = self.resolve_key_reveals(
                 &input.key_reveals,
                 witnesses,
@@ -837,11 +844,15 @@ mod tests {
     #[test]
     fn sparse_member_authentication() -> Result<()> {
         let (record, witness, _) = full_block_input()?;
-        let network = NetworkInstanceID(Hash(record.open.instance));
+        let network = NetworkInstanceID(Hash(record.open.network_instance_id));
         let parent = Hash(record.open.parent.consensus_root);
         let sections = WitnessSections::decode(&witness)?;
         let original: Vec<alloy_primitives::Bytes> = decode_exact(sections.native_table)?;
-        let mut state = NativeParent::open_sections(network, parent, sections)?;
+        let mut state = NativeParent::open_sections(
+            crate::ReplaySchedule::client(network.0.0.into()),
+            parent,
+            sections,
+        )?;
         assert_eq!(state.config.registered, (0..18).collect::<Vec<_>>());
         assert_eq!(state.members.len(), 18);
         let mut zero = record.winner.bid.clone();
@@ -873,7 +884,7 @@ mod tests {
             let table = alloy_rlp::encode(rows);
             assert!(
                 NativeParent::open_sections(
-                    network,
+                    crate::ReplaySchedule::client(network.0.0.into()),
                     parent,
                     WitnessSections {
                         native_table: &table,
@@ -891,7 +902,7 @@ mod tests {
     fn fifo_rejects_non_principal_at_both_boundaries() -> Result<()> {
         let (record, witness, _) = full_block_input()?;
         let mut state = NativeParent::open(
-            NetworkInstanceID(Hash(record.open.instance)),
+            NetworkInstanceID(Hash(record.open.network_instance_id)),
             Hash(record.open.parent.consensus_root),
             &witness,
         )?;
@@ -919,10 +930,10 @@ mod tests {
     #[test]
     fn reward_funding_overflow_aborts_candidate() -> Result<()> {
         let (record, witness, mut requests) = full_block_input()?;
-        let network = NetworkInstanceID(Hash(record.open.instance));
+        let network = NetworkInstanceID(Hash(record.open.network_instance_id));
         let parent = Hash(record.open.parent.consensus_root);
         let open = || NativeParent::open(network, parent, &witness);
-        let hub = crate::hub::request_hub_address();
+        let hub = crate::addresses::L2_REQUEST_HUB.into_array();
         let apply = |items: &[crate::hub::HubRequest]| {
             let mut state = open()?;
             assert_eq!(state.config.reward, 1);

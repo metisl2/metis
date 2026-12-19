@@ -55,7 +55,7 @@ func safeReplayCommand() *cobra.Command {
 			}
 		}
 		var head protocol.Head
-		view, err := l1sync.WithSafePublications(ctx, image, *route, *references, *through, id, func(batches []l1sync.BatchPublication) error {
+		view, err := l1sync.WithSafePublications(ctx, image, *route, *references, *through, id, func(batches []l1sync.SettlementPublication) error {
 			head, err = replay.Safe(ctx, image, *history, batches, sources)
 			return err
 		})

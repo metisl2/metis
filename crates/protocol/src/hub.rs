@@ -1,24 +1,6 @@
 //! Historical Hub output shared by native and execution replay.
 use alloy_sol_types::{SolValue, sol, sol_data};
 use anyhow::{Result, ensure};
-use std::sync::LazyLock;
-
-fn system_address(name: &str) -> [u8; 20] {
-    let profile: serde_json::Value =
-        serde_json::from_str(include_str!("../../../genesis/profile.json"))
-            .expect("embedded native profile");
-    let hub: alloy_primitives::Address =
-        serde_json::from_value(profile["SystemAddresses"][name].clone())
-            .expect("fixed RequestHub address");
-    hub.into_array()
-}
-static REQUEST_HUB_ADDRESS: LazyLock<[u8; 20]> = LazyLock::new(|| system_address("L2RequestHub"));
-pub(crate) static TREASURY_ADDRESS: LazyLock<[u8; 20]> =
-    LazyLock::new(|| system_address("L2Treasury"));
-
-pub(crate) fn request_hub_address() -> [u8; 20] {
-    *REQUEST_HUB_ADDRESS
-}
 
 pub(crate) fn request_id(network: [u8; 32], hub: [u8; 20], sequence: u64) -> [u8; 32] {
     let mut hash = alloy_primitives::Keccak256::new();
@@ -46,7 +28,6 @@ pub(crate) fn request_pop_digest(
 pub const REQUEST_TYPE: u8 = 0x70;
 pub const KEY_REVEAL_TYPE: u8 = 0x72;
 pub const ITEM_BYTES: usize = 16 * 32;
-const CURRENT_SCHEMA: &[u8] = b"METIS_REQUEST_KEY_REVEAL";
 pub mod kind {
     pub const TOP_UP: u8 = 0;
     pub const FUND_REWARDS: u8 = 1;
@@ -72,15 +53,15 @@ pub mod kind {
 }
 sol! {
    struct HubRequest {
-       bytes32 schema;
+       uint64 enqueuedExecutionTime;
        bytes32 instance;
        uint64 sequence;
+       uint64 enqueuedHeight;
        uint8 kind;
        uint64 entity;
        address applicant;
        address recipient;
        uint64 amount;
-       uint64 enqueued;
        uint64[5] values;
        address beneficiary;
        bytes32 keyID;
@@ -89,6 +70,15 @@ sol! {
 pub(crate) const MAX_REQUEST_PREFIX: usize = 16;
 
 pub fn decode_prefix(raw: &[u8]) -> Result<Vec<HubRequest>> {
+    decode_prefix_with(raw, crate::ReplaySchedule::client)
+}
+
+/// Resolve all enqueues under the authenticated schedule for their network.
+/// A Guest passes the same verified prefix for each item in this Batch.
+pub fn decode_prefix_with<'a>(
+    raw: &[u8],
+    resolve: impl Fn(alloy_primitives::B256) -> crate::ReplaySchedule<'a>,
+) -> Result<Vec<HubRequest>> {
     ensure!(
         raw.len() <= 64 + MAX_REQUEST_PREFIX * (64 + ITEM_BYTES),
         "Hub prefix exceeds byte budget"
@@ -101,20 +91,40 @@ pub fn decode_prefix(raw: &[u8]) -> Result<Vec<HubRequest>> {
     );
     items
         .iter()
-        .map(|item| HubRequest::decode_item(item))
+        .map(|item| HubRequest::decode_item(item, &resolve))
         .collect()
 }
 
 impl HubRequest {
-    pub(crate) fn decode_item(item: &[u8]) -> Result<Self> {
+    pub(crate) fn decode_item<'a>(
+        item: &[u8],
+        resolve: impl FnOnce(alloy_primitives::B256) -> crate::ReplaySchedule<'a>,
+    ) -> Result<Self> {
         ensure!(item.len() == ITEM_BYTES, "invalid Hub item length");
+        // Select the historical decoder from the bounded common header before
+        // interpreting the request fields. Replay also authenticates the bytes
+        // against the Hub output and checks the enqueue bounds.
+        let time = u64::abi_decode_validate(&item[..32])?;
+        ensure!(time > 0, "missing Hub enqueue time");
+        let network = alloy_primitives::B256::from_slice(&item[32..64]);
+        let selected = resolve(network);
+        ensure!(network == selected.network(), "unexpected Hub network");
+        selected.plan().rules_at(time)?;
         let request = Self::abi_decode_validate(item)?;
-        let mut schema = [0; 32];
-        schema[..CURRENT_SCHEMA.len()].copy_from_slice(CURRENT_SCHEMA);
-        ensure!(request.schema.0 == schema, "Hub request schema mismatch");
         ensure!(request.abi_encode() == item, "noncanonical Hub item");
         request.validate_fields()?;
         Ok(request)
+    }
+
+    pub fn verify_enqueue(&self, height: u64, time: u64) -> Result<()> {
+        ensure!(
+            self.enqueuedHeight > 0
+                && self.enqueuedHeight <= height
+                && self.enqueuedExecutionTime <= time
+                && (self.enqueuedHeight == height) == (self.enqueuedExecutionTime == time),
+            "invalid Hub enqueue height or time"
+        );
+        Ok(())
     }
 
     pub(crate) fn validate_fields(&self) -> Result<()> {
@@ -133,7 +143,7 @@ impl HubRequest {
                     && self.entity == 0
                     && self.amount > 0
                     && self.recipient.is_zero()
-                    && self.applicant.into_array() == *TREASURY_ADDRESS,
+                    && self.applicant == crate::addresses::L2_TREASURY,
                 "invalid reward funding"
             ),
             WITHDRAW_PRINCIPAL | WITHDRAW_BID_BALANCE => ensure!(
@@ -153,6 +163,73 @@ impl HubRequest {
             SET_PARAMETERS..=RESTORE_SEQUENCER => {}
             _ => anyhow::bail!("invalid Hub request kind"),
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn historical_enqueue() -> Result<()> {
+        let mut raw = [0u8; ITEM_BYTES];
+        for (index, value) in [(0, 999u64), (1, 1), (2, 17), (3, 1), (6, 7), (7, 7), (8, 1)] {
+            raw[index * 32 + 24..(index + 1) * 32].copy_from_slice(&value.to_be_bytes());
+        }
+        let schedule = crate::Schedule::new(
+            crate::ProtocolVersion::V1,
+            990,
+            vec![crate::ProtocolUpgrade {
+                timestamp: 1000,
+                version: crate::ProtocolVersion(2),
+            }],
+        )?;
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../spec/testvectors/da/settlement-config.json"
+        ))?;
+        let public = serde_json::from_value(vector["prefixes"][1]["scheduleCommitment"].clone())?;
+        let network = alloy_primitives::B256::from_slice(&raw[32..64]);
+        let source = crate::ReplaySchedule::from_witness(
+            network,
+            crate::ProtocolVersion(2),
+            public,
+            &schedule,
+        )?;
+        let item = HubRequest::decode_item(&raw, |_| source)?;
+        // Only V1 rules are installed. At the activation, a lookup in the
+        // client default schedule would incorrectly decode the bytes as V1.
+        let mut after = raw;
+        after[24..32].copy_from_slice(&1000u64.to_be_bytes());
+        assert!(HubRequest::decode_item(&after, |_| source).is_err());
+        assert!(HubRequest::decode_item(&after, crate::ReplaySchedule::client).is_ok());
+        item.verify_enqueue(1, 999)?;
+        assert_eq!(
+            schedule
+                .rules_at(item.enqueuedExecutionTime)?
+                .protocol_version,
+            crate::ProtocolVersion::V1
+        );
+        let request = request_id(
+            item.instance.0,
+            crate::addresses::L2_REQUEST_HUB.into_array(),
+            item.sequence,
+        );
+        item.verify_enqueue(4, 1001)?;
+        assert_eq!(schedule.version_at(1001), crate::ProtocolVersion(2));
+        assert_eq!(
+            request,
+            alloy_primitives::hex!(
+                "fae50bbd8651ce6f941863216c515f2d8ad1d8cbda73ec1010b04c7c7e509d04"
+            )
+        );
+        for (height, time) in [(1, 1000), (2, 999), (3, 998), (0, 999)] {
+            assert!(item.verify_enqueue(height, time).is_err());
+        }
+        assert_eq!(item.abi_encode(), raw);
+        raw[0] = 1;
+        assert!(HubRequest::decode_item(&raw, |_| source).is_err());
+        raw[..32].fill(0);
+        assert!(HubRequest::decode_item(&raw, |_| source).is_err());
         Ok(())
     }
 }

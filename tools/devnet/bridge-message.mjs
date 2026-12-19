@@ -108,7 +108,7 @@ export async function messageStatus(id, pair, l1, l2, acceptedExecution) {
       sourceDomain: m.sourceDomain,
       outboxInstanceId: instance.id,
       epochCapacity: capacity,
-      commitmentVersion: 1,
+      bridgeVersion: instance.bridgeVersion,
     });
     try {
       const plan = await discoverStaticExecution(

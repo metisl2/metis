@@ -19,6 +19,7 @@ import (
 	"github.com/ethereum/go-ethereum/trie"
 
 	"github.com/metisl2/metis/execution"
+	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/storage"
 )
 
@@ -74,7 +75,7 @@ func (h *logHistory) GetReceiptsByHash(hash common.Hash) types.Receipts {
 	return receipts
 }
 func (h *logHistory) chain() execution.Chain {
-	return execution.NewChain(h, storage.NewExecution(h.db, nil), nil, 0)
+	return execution.NewChain(h, storage.NewExecution(h.db, nil), nil, 0, testkeys.Schedule)
 }
 
 type logRPCView struct {

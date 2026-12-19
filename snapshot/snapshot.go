@@ -16,11 +16,17 @@ import (
 	"github.com/metisl2/metis/state"
 )
 
-// Trust belongs to the importing operator. RegisteredID is obtained
-// from the trusted registry independently of the archive.
+// Trust belongs to the importing operator. The ID and checkpointVersions[id]
+// are authenticated at the approved Registry independently of the archive.
 type Trust struct {
 	Route                    checkpoint.AcceptedRoute
 	RegisteredID, AcceptedID common.Hash
+	HistoryVersion           protocol.HistoryVersion
+}
+
+type Source struct {
+	Root    common.Hash
+	History l1source.History
 }
 
 type Base struct {
@@ -28,7 +34,7 @@ type Base struct {
 	Config       state.NativeConfig
 	Members      []state.Member
 	Ledger       []state.LedgerLeaf
-	Sources      []l1source.History
+	Sources      []Source
 	Registration checkpoint.Registration
 	Evidence     checkpoint.AcceptedEvidence
 }
@@ -50,25 +56,25 @@ type Snapshot struct {
 }
 
 func (s *Base) Accepted(image *genesis.Image, trust Trust) (checkpoint.VerifiedAccepted, error) {
-	if trust.Route.Network != image.ConsensusProfile().Instance || s.Registration.Network != image.SourceAuthority().Genesis {
+	if trust.Route.Network != image.NetworkInstanceID() || s.Registration.Network != image.SourceAuthority().Genesis {
 		return checkpoint.VerifiedAccepted{}, errors.New("snapshot network or settlement instance mismatch")
 	}
 	if route, ok := image.AcceptedRoute(); ok && route != trust.Route {
 		return checkpoint.VerifiedAccepted{}, errors.New("unapproved snapshot settlement")
 	}
-	auth := image.SourceAuthority()
+	rules := checkpoint.ApprovedRules(image.SourceAuthority())
 	var anchor checkpoint.Anchor
 	var err error
 	if registry, ok := image.RegistryRoute(); ok {
-		anchor, err = registry.Anchor(s.Registration, trust.RegisteredID, auth)
+		anchor, err = registry.Anchor(s.Registration, trust.RegisteredID, trust.HistoryVersion, rules)
 	} else {
-		anchor, err = s.Registration.Anchor(trust.RegisteredID, auth.GloasEpoch, auth.Preset)
+		anchor, err = s.Registration.Anchor(trust.RegisteredID, trust.HistoryVersion, rules)
 	}
 	if err != nil {
 		return checkpoint.VerifiedAccepted{}, err
 	}
 	if trust.Route.OutboxDomain != image.FrozenExecution().OutboxDomain {
-		return checkpoint.VerifiedAccepted{}, errors.New("snapshot Outbox profile mismatch")
+		return checkpoint.VerifiedAccepted{}, errors.New("snapshot Outbox identity mismatch")
 	}
 	return anchor.VerifyAccepted(trust.Route, trust.AcceptedID, s.Evidence)
 }
@@ -126,12 +132,18 @@ func (s *Base) NativeState(image *genesis.Image, source, root common.Hash, outbo
 
 func (s *Base) VerifyHeader(image *genesis.Image, h protocol.Head) error {
 	hdr := s.Header
+	if hdr.Time < hdr.ExecutionTime {
+		return errors.New("snapshot result predates execution time")
+	}
+	if _, err := image.Schedule.RequireVersion(hdr.ExecutionTime); err != nil {
+		return err
+	}
 	root, err := protocol.HashTreeRoot(&hdr)
 	if err != nil {
 		return err
 	}
-	id := protocol.DeriveBlockID(protocol.HeaderRoot(root), protocol.BlockIDDomain(image.ConsensusProfile().BlockDomain))
-	if hdr.NetworkID != image.ConsensusProfile().Instance || common.Hash(id) != h.BlockID || hdr.Height != h.H || hdr.ConsensusRoot != h.ConsensusRoot || hdr.ExecutionHash != h.ExecutionHash {
+	id := protocol.DeriveBlockID(protocol.HeaderRoot(root))
+	if hdr.NetworkInstanceID != image.NetworkInstanceID() || common.Hash(id) != h.BlockID || hdr.Height != h.H || hdr.ConsensusRoot != h.ConsensusRoot || hdr.ExecutionHash != h.ExecutionHash {
 		return errors.New("snapshot result header differs from accepted anchor")
 	}
 	return nil
@@ -177,7 +189,7 @@ func (s *Base) RegisteredKeys() ([]protocol.KeyRecord, error) {
 
 // PendingKeyIDs derives the network commitments that can still enter a future
 // Candidate. A Hub request can be pending before its operator supplies any key.
-func (s *Base) PendingKeyIDs() (map[protocol.Hash]bool, error) {
+func (s *Base) PendingKeyIDs(schedule protocol.Schedule) (map[protocol.Hash]bool, error) {
 	ids := make(map[protocol.Hash]bool)
 	for _, leaf := range s.Ledger {
 		if leaf.Namespace != state.PendingKeyNamespace {
@@ -190,7 +202,7 @@ func (s *Base) PendingKeyIDs() (map[protocol.Hash]bool, error) {
 		if item.ExpiresAtH <= 1 || s.Header.Height >= item.ExpiresAtH-1 {
 			continue
 		}
-		request, err := protocol.DecodeStoredRequest(item.Request)
+		request, err := schedule.DecodeHubItem(item.Request[:])
 		if err != nil {
 			return nil, err
 		}

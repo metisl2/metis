@@ -1,6 +1,8 @@
 // Rebuild the complete fixture replay prefix against an independently validated
 // Fulu CL/EL pair. The only shared inputs with a publisher are the deployment
 // configuration and the approved Metis Genesis.
+import { batchCommitment } from "@metisl2/sdk/settlement";
+import { batchID, decodeManifest } from "./manifest.mjs";
 import { parseProtocolJSON } from "./protocol-json.mjs";
 import { blobHashRoot, publicationCarrier, blobPositions, earlierLog } from "./blob-coverage.mjs";
 import { goCommand } from "../go-command.mjs";
@@ -21,13 +23,9 @@ import { join } from "node:path";
 import {
   createPublicClient,
   http,
-  decodeAbiParameters,
   decodeFunctionResult,
   encodeFunctionData,
-  encodeAbiParameters,
   keccak256,
-  parseAbiParameters,
-  stringToHex,
 } from "viem";
 
 import { parseArgs } from "node:util";
@@ -92,14 +90,12 @@ const {
   address,
   genesisHash,
   fromBlock,
-  settlementProfile,
+
   instance: approvedInstance,
   network,
   outboxDomain,
   archives = [],
   proxyCodeHash,
-  implementation,
-  implementationCodeHash,
 } = parseProtocolJSON(readFileSync(routeFile));
 const authority = parseProtocolJSON(readFileSync(join(genesisDir, "authority.json")));
 assert.equal(genesisHash, authority.genesis);
@@ -109,10 +105,6 @@ const chainId = await client.getChainId();
 assert.equal(BigInt(chainId), BigInt(authority.chain.chainId));
 const abi = JSON.parse(readFileSync("contracts/out/L1Settlement.sol/L1Settlement.json")).abi;
 const event = (name) => abi.find((e) => e.type === "event" && e.name === name);
-const tuple = parseAbiParameters(
-  "(bytes32 networkInstanceId, uint32 daCodecVersion, bytes32 authListCommitment, uint64 startHeight, uint64 endHeight, bytes32 parentBlockId, bytes32 lastBlockId, bytes32 replayCommitment, uint64 encodedLength, bytes32 blobHashesRoot)",
-);
-const domain = (s) => keccak256(stringToHex(s));
 const blobPayloadBytes = 4096 * 31;
 const stringify = (value) =>
   JSON.stringify(value, (_, v) => (typeof v === "bigint" ? JSON.rawJSON(v.toString()) : v));
@@ -160,7 +152,7 @@ async function safeView() {
 }
 async function verifyInstance(read) {
   const instance = await read("settlementInstance");
-  assert.equal(instance, approvedInstance);
+  assert.equal(instance, approvedInstance, "unexpected settlement instance");
   assert.equal(await read("network"), network);
   assert.deepEqual(await read("genesisAnchor"), [
     approvedGenesis.GenesisBlockID,
@@ -169,9 +161,7 @@ async function verifyInstance(read) {
     approvedGenesis.ExecutionStateRoot,
   ]);
 
-  const profile = await read("settlementProfile");
-  assert.equal(profile, settlementProfile, "unexpected settlement profile");
-  return { instance, profile };
+  return instance;
 }
 async function derive(view) {
   if (options.at) {
@@ -199,23 +189,11 @@ async function derive(view) {
       next: { height: 1 },
     });
   }
-  const { instance, profile } = await verifyInstance(read);
+  const block = { blockHash: view.hash, requireCanonical: true };
+  const proxyCode = await client.request({ method: "eth_getCode", params: [address, block] });
+  assert.equal(keccak256(proxyCode), proxyCodeHash, "unexpected settlement proxy runtime");
+  const instance = await verifyInstance(read);
   if (options.anchor) {
-    const block = { blockHash: view.hash, requireCanonical: true };
-    const slot = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
-    const proxyCode = await client.request({ method: "eth_getCode", params: [address, block] });
-    assert.equal(keccak256(proxyCode), proxyCodeHash, "unexpected settlement proxy runtime");
-    const impl = await client.request({
-      method: "eth_getStorageAt",
-      params: [address, slot, block],
-    });
-    assert.equal("0x" + impl.slice(-40), implementation.toLowerCase());
-    const code = await client.request({ method: "eth_getCode", params: [implementation, block] });
-    assert.equal(
-      keccak256(code),
-      implementationCodeHash,
-      "unexpected settlement implementation runtime",
-    );
     const accepted = await read("currentAnchor");
     if (accepted.outbox.present) {
       assert(
@@ -239,16 +217,15 @@ async function derive(view) {
           ExecutionHash: accepted.executionBlockHash,
           ExecutionRoot: accepted.executionStateRoot,
         },
-        profile,
+
         network: await read("network"),
         instance,
         chainId: String(chainId),
         genesisHash,
         address,
         execution,
-        implementation,
+
         proxyCodeHash,
-        implementationCodeHash,
       }),
     );
     process.exit(0);
@@ -262,18 +239,20 @@ async function derive(view) {
     }
   }
   const acceptedLogs = await client.getLogs({ ...query, event: event("RangeAccepted") });
-  const accepted = new Map(acceptedLogs.map((log) => [log.args.batch, log]));
+  const accepted = new Map();
+  for (const log of acceptedLogs) {
+    assert.equal(batchCommitment(log.args.batches), log.args.batchCommitment);
+    for (const id of log.args.batches) {
+      assert(!accepted.has(id), "duplicate settled batch");
+      accepted.set(id, log);
+    }
+  }
   const registered = await client.getLogs({ ...query, event: event("BatchRegistered") });
   const published = await client.getLogs({ ...query, event: event("DAPublished") });
   const batches = new Map();
   for (const log of registered) {
-    const [m] = decodeAbiParameters(tuple, log.args.manifest);
-    const id = keccak256(
-      encodeAbiParameters(
-        [...parseAbiParameters("bytes32"), ...tuple],
-        [domain("METIS_BATCH_V1"), m],
-      ),
-    );
+    const m = decodeManifest(log.args.manifest);
+    const id = batchID(log.args.manifest);
     assert.equal(id, log.args.batchID);
     const count = Math.ceil(Number(m.encodedLength) / blobPayloadBytes);
     await verifyReceipt(log);
@@ -552,8 +531,19 @@ async function publishHeads(view, derived) {
         const h = JSON.parse(verify.stdout, (_, v, c) =>
           typeof v === "number" ? BigInt(c.source) : v,
         );
-        const { Outbox, BatchID: _batchID, ...head } = h;
-        const record = { ID: id, RegisteredID: checkpoint, Head: head, Outbox };
+        const { Outbox, BatchCommitment, ProofConfigHash: _proofConfigHash, ...head } = h;
+        // verify-registration authenticated the versioned slot and this exact preimage.
+        const { HistoryVersion } = parseProtocolJSON(
+          readFileSync(join(dir, checkpoint + ".registration.json")),
+        );
+        const record = {
+          ID: id,
+          RegisteredID: checkpoint,
+          HistoryVersion,
+          BatchCommitment,
+          Head: head,
+          Outbox,
+        };
         const previous = known.get(id);
         if (previous) Object.assign(previous, record);
         else finalizedRecords.push(record);

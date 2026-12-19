@@ -27,15 +27,16 @@ func (s *Base) Authenticate(image *genesis.Image, accepted checkpoint.VerifiedAc
 		return nil, err
 	}
 	h.Time = s.Header.Time
-	source := sourceCursor{image.Anchor(), image.ConsensusProfile().AnchorRoot, image.ConsensusProfile().AnchorRoot}
+	source := sourceCursor{image.Anchor(), image.GenesisAnchorRoot(), image.GenesisAnchorRoot()}
 	var sources []VerifiedSource
 	prev := source.parent
 	for i := range s.Sources {
-		child, err := s.Sources[i].Successor(image.SourceAuthority(), source.parent)
+		child, err := s.Sources[i].History.Successor(image.SourceAuthority(), source.parent)
 		if err != nil {
 			return nil, err
 		}
-		childRoot, err := image.AnchorRoot(child)
+		childRoot := s.Sources[i].Root
+		child, err = image.ResolveOrigin(child, childRoot)
 		if err != nil {
 			return nil, err
 		}
@@ -51,12 +52,12 @@ func (s *Base) Authenticate(image *genesis.Image, accepted checkpoint.VerifiedAc
 	if err != nil {
 		return nil, err
 	}
-	if err = execution.AuditHub(db, image.FrozenExecution(), &native, h.H); err != nil {
-		return nil, err
-	}
 	block := header(h.ExecutionHash, h.E)
-	if block == nil || block.Root != h.ExecutionRoot {
+	if block == nil || block.Hash() != h.ExecutionHash || block.Root != h.ExecutionRoot || block.Time > s.Header.ExecutionTime || protocol.CommitResult(s.Header.Kind) == protocol.Normal && block.Time != s.Header.ExecutionTime {
 		return nil, errors.New("snapshot execution header unavailable")
+	}
+	if err = execution.AuditHub(db, image.FrozenExecution(), &native, h.H, block.Time); err != nil {
+		return nil, err
 	}
 	if err := native.Execution.Validate(block.GasLimit); err != nil {
 		return nil, err

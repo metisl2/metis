@@ -28,9 +28,9 @@ This repository delivers Replay DA, shared Rust STF, historical authentication, 
 - [13. Node synchronization, Safe Head and FinalityTracker](finality.md#13-node-synchronization-safe-head-and-finalitytracker)
 - [14. Archive, Snapshot, and Recovery](finality.md#14-archive-snapshot-and-recovery)
 
-## [Profile, Interfaces, and Joint Acceptance](verification.md)
+## [Version Routing, Interfaces, and Joint Acceptance](verification.md)
 
-- [15. Profile, Resource Constraints, and Security Upgrades](verification.md#15-profile-resource-constraints-and-security-upgrades)
+- [15. Version Routing, Resource Constraints, and Security Upgrades](verification.md#15-version-routing-resource-constraints-and-security-upgrades)
 - [16. Code Modules and Engineering Implementation Plan](verification.md#16-code-modules-and-engineering-implementation-plan)
 - [17. Executable Acceptance and Production Gates](verification.md#17-executable-acceptance-and-production-gates)
 - [Appendix A. Implementation Interface Index](verification.md#appendix-a-implementation-interface-index)

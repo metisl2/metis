@@ -110,10 +110,10 @@ func (n *Auction) BuildPoolBid(ctx context.Context, clock Clock, s *rolesigner.S
 		return zero, err
 	}
 	m, ok := n.Native.Members[index]
-	if !ok || m.Key != s.Key().Record(protocol.NetworkInstanceID(o.Instance)) {
+	if !ok || m.Key != s.Key().Record(protocol.NetworkInstanceID(o.NetworkInstanceID)) {
 		return zero, errors.New("wrong sequencer key")
 	}
-	if err := verifyRoundSignature(n.Round, protocol.OpenSigning, &o, sig, n.Native.ValidatorKey); err != nil {
+	if err := verifyRoundSignature(n.Round, o.ExecutionTime, protocol.OpenSigning, &o, sig, n.Native.ValidatorKey); err != nil {
 		return zero, err
 	}
 	r := protocol.AuctionRecord{Open: o, OpenSignature: sig}
@@ -150,7 +150,7 @@ func (n *Auction) buildFreshPoolBid(ctx context.Context, clock Clock, s *rolesig
 	if err != nil {
 		return zero, err
 	}
-	request, err := n.keyRequestContext(reveals, witnesses)
+	request, err := n.keyRequestContext(o.ExecutionTime, reveals, witnesses)
 	if err != nil {
 		return zero, err
 	}
@@ -270,6 +270,9 @@ func (n *Auction) SelectedInput(s *rolesigner.Signer, r *protocol.AuctionRecord,
 	if err != nil || !bytes.Equal(bid, expected) {
 		return nil, errors.New("selection differs from durable bid")
 	}
+	if err := s.CheckBidOpen(&r.Open, plan); err != nil {
+		return nil, err
+	}
 	if err = n.AcceptWindow(s, r); err != nil {
 		return nil, err
 	}
@@ -277,7 +280,7 @@ func (n *Auction) SelectedInput(s *rolesigner.Signer, r *protocol.AuctionRecord,
 	if err != nil {
 		return nil, err
 	}
-	if err = n.verifyDeliveryWitnesses(delivery); err != nil {
+	if err = n.verifyDeliveryWitnesses(r.Open.ExecutionTime, delivery); err != nil {
 		return nil, err
 	}
 	return raw, nil

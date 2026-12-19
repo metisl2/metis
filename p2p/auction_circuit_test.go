@@ -138,7 +138,7 @@ func testAuctionPaths(t *testing.T, ctx context.Context, cores, gateways []*Host
 				v.Update(inactive)
 				defer v.Update(auth)
 			}
-			o := protocol.Open{Instance: auth.Instance, Parent: auth.Head, Height: 1, BidDeadline: routeTime() + 2}
+			o := protocol.Open{NetworkInstanceID: auth.Instance, Parent: auth.Head, Height: 1, BidDeadline: routeTime() + 2}
 			onSelected := func(m method) bool {
 				return slices.ContainsFunc(selected.GetStreams(), func(st network.Stream) bool { return st.Protocol() == m.ID() })
 			}

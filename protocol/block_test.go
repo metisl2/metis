@@ -44,11 +44,11 @@ func TestBlockDigests(t *testing.T) {
 				return h
 			}
 			root := protocol.HeaderRoot(parse(v.HeaderRoot))
-			id := protocol.DeriveBlockID(root, protocol.BlockIDDomain(parse(v.BlockIDDomain)))
+			id := protocol.DeriveBlockID(root)
 			if want := protocol.BlockID(parse(v.BlockID)); id != want {
 				t.Errorf("BlockID: got %x, want %x", id, want)
 			}
-			digest := protocol.DeriveSignDigest(root, protocol.BlockSigningDomain(parse(v.BlockSigningDomain)))
+			digest := protocol.DeriveSignDigest(root)
 			if want := protocol.SignDigest(parse(v.SignDigest)); digest != want {
 				t.Errorf("SignDigest: got %x, want %x", digest, want)
 			}
@@ -95,19 +95,17 @@ func TestResultHeaderVector(t *testing.T) {
 		t.Fatal(err)
 	}
 	hash := func(i byte) common.Hash { return common.BytesToHash(bytes.Repeat([]byte{i}, 32)) }
-	h := protocol.ResultHeader{NetworkID: hash(1), Kind: 2, Height: 3, Time: 6,
+	h := protocol.ResultHeader{NetworkInstanceID: hash(1), Kind: 2, Height: 3, Time: 6, ExecutionTime: 5,
 		ParentID: hash(7), ConsensusRoot: hash(9), ExecutionHash: hash(11), BodyRoot: hash(12)}
 	wire, err := protocol.MarshalSSZ(&h)
-	if err != nil || len(wire) != 177 || hex.EncodeToString(wire) != v.SSZ {
+	if err != nil || len(wire) != 185 || hex.EncodeToString(wire) != v.SSZ {
 		t.Fatal("result header encoding", err)
 	}
 	root, err := protocol.HashTreeRoot(&h)
 	if err != nil || hex.EncodeToString(root[:]) != v.HeaderRoot {
 		t.Fatal("result header root", err)
 	}
-	var domain protocol.BlockIDDomain
-	copy(domain[:], "METIS_BLOCK_ID")
-	id := protocol.DeriveBlockID(protocol.HeaderRoot(root), domain)
+	id := protocol.DeriveBlockID(protocol.HeaderRoot(root))
 	digest, err := protocol.SigningDigest(protocol.ResultSigning, &h)
 	if err != nil || hex.EncodeToString(id[:]) != v.BlockID || hex.EncodeToString(digest[:]) != v.SignDigest {
 		t.Fatal("result digests", err)

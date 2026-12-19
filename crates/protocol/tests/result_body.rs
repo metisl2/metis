@@ -1,6 +1,6 @@
 use alloy_primitives::hex;
 use metis_protocol::{
-    BlockIDDomain, Hash, HeaderRoot, derive_block_id,
+    Hash, HeaderRoot, derive_block_id,
     normal::{Header, ResultBody},
 };
 use serde_json::Value;
@@ -22,21 +22,17 @@ fn result_body_vectors() {
         let body_root = body.tree_hash_root().0;
         assert_eq!(hex::encode(body_root), case["root"]);
         let header = Header {
-            network_id: [5; 32],
+            network_instance_id: [5; 32],
             kind: case["kind"].as_u64().unwrap().try_into().unwrap(),
             height: 9,
             time: start + 2,
+            execution_time: start,
             parent_id: [6; 32],
             consensus_root: [7; 32],
             execution_hash: [4; 32],
             body_root,
         };
-        let mut domain = [0; 32];
-        domain[..14].copy_from_slice(b"METIS_BLOCK_ID");
-        let id = derive_block_id(
-            HeaderRoot(Hash(header.tree_hash_root().0)),
-            BlockIDDomain(Hash(domain)),
-        );
+        let id = derive_block_id(HeaderRoot(Hash(header.tree_hash_root().0)));
         assert_eq!(hex::encode(id.0.0), case["block_id"]);
     }
     for (name, case) in v["invalid"].as_object().unwrap() {

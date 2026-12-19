@@ -30,7 +30,7 @@ func testWarmRoutes(t *testing.T, ctx context.Context, cores, gateways []*Host, 
 		return protocol.SignedBid{}, nil
 	}, nil)
 	send := func(d *AuctionCircuit) error {
-		o := protocol.Open{Instance: auth.Instance, Parent: auth.Head, Height: 1, BidDeadline: routeTime() + 2}
+		o := protocol.Open{NetworkInstanceID: auth.Instance, Parent: auth.Head, Height: 1, BidDeadline: routeTime() + 2}
 		return d.Bid(ctx, o, nil, func(_ string, read consensus.BidRead) error { _, err := read(routeTime); return err })
 	}
 	first := prepare()
@@ -178,7 +178,7 @@ func testWarmRoutes(t *testing.T, ctx context.Context, cores, gateways []*Host, 
 	})
 	t.Run("E4 frozen update window", func(t *testing.T) {
 		hot := prepare()
-		o := protocol.Open{Instance: auth.Instance, Parent: auth.Head, Height: 1, BidDeadline: routeTime() + 5}
+		o := protocol.Open{NetworkInstanceID: auth.Instance, Parent: auth.Head, Height: 1, BidDeadline: routeTime() + 5}
 		round, err := o.AuctionID()
 		if err != nil {
 			t.Fatal(err)
@@ -289,7 +289,7 @@ func testEndpointReplacement(t *testing.T, ctx context.Context, cores []*Host, g
 	seq.ServeBids(ctx, func(context.Context, peer.ID, protocol.SignedRoute, *protocol.SignedOpen) (protocol.SignedBid, error) {
 		return protocol.SignedBid{}, errors.New("signer unavailable")
 	}, nil)
-	o := protocol.Open{Instance: auth.Instance, Parent: auth.Head, Height: 1, BidDeadline: routeTime() + 2}
+	o := protocol.Open{NetworkInstanceID: auth.Instance, Parent: auth.Head, Height: 1, BidDeadline: routeTime() + 2}
 	if err := d.Bid(ctx, o, nil, func(_ string, read consensus.BidRead) error { _, err := read(routeTime); return err }); err == nil || d.circuit.IsClosed() || calls.Load() != 2 {
 		t.Fatal("expected Bid failure on a live circuit without inline discovery")
 	}

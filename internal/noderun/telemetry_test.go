@@ -42,7 +42,10 @@ func TestMetricsDuringProduction(t *testing.T) {
 # HELP metis_recovery_round Current active recovery round.
 # TYPE metis_recovery_round gauge
 metis_recovery_round 3
-`), "metis_recovery_round")
+# HELP metis_signature_pruned_through_height End height of the last finalized settlement range whose signatures were fully pruned.
+# TYPE metis_signature_pruned_through_height gauge
+metis_signature_pruned_through_height 0
+`), "metis_recovery_round", "metis_signature_pruned_through_height")
 	}()
 	select {
 	case err := <-done:

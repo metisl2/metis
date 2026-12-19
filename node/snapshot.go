@@ -27,7 +27,7 @@ type installedBase struct {
 	Source            sourceState
 	OriginStorageRoot common.Hash
 	Trust             chainsnapshot.Trust
-	Sources           []l1source.History
+	Sources           []chainsnapshot.Source
 }
 
 func collectSnapshotSources(s *chainsnapshot.Base, n *History, through uint64) error {
@@ -53,7 +53,7 @@ func collectSnapshotSources(s *chainsnapshot.Base, n *History, through uint64) e
 			if err = json.Unmarshal(raw, &history); err != nil {
 				return err
 			}
-			s.Sources = append(s.Sources, history)
+			s.Sources = append(s.Sources, chainsnapshot.Source{Root: record.Open.PublicationPlan, History: history})
 		}
 	}
 	return nil
@@ -67,9 +67,9 @@ func (n *Node) authenticateSnapshot(s *chainsnapshot.Base, trust chainsnapshot.T
 		return nil, err
 	}
 	if indexSources {
-		parent := n.profile.AnchorRoot
+		parent := n.image.GenesisAnchorRoot()
 		for i, source := range verified.Sources {
-			if err := n.indexSnapshotSource(parent, source.Root, source.Anchor, &s.Sources[i]); err != nil {
+			if err := n.indexSnapshotSource(parent, source.Root, source.Anchor, &s.Sources[i].History); err != nil {
 				return nil, err
 			}
 			parent = source.Root
@@ -212,7 +212,7 @@ func (n *Node) installSnapshot(s *chainsnapshot.Snapshot, trust chainsnapshot.Tr
 	if err != nil {
 		return err
 	}
-	if err := n.restoreSnapshotPublicKeys(s, h.H); err != nil {
+	if err := n.restoreSnapshotPublicKeys(s); err != nil {
 		return err
 	}
 	data, err := json.Marshal(durableSnapshot{s.Base, trust})
@@ -246,8 +246,8 @@ func (n *Node) installSnapshot(s *chainsnapshot.Snapshot, trust chainsnapshot.Tr
 }
 
 // Complete the off-chain key store before publishing a snapshot's CommonHead.
-func (n *Node) restoreSnapshotPublicKeys(s *chainsnapshot.Snapshot, height uint64) error {
-	network := protocol.NetworkInstanceID(n.profile.Instance)
+func (n *Node) restoreSnapshotPublicKeys(s *chainsnapshot.Snapshot) error {
+	network := protocol.NetworkInstanceID(n.image.NetworkInstanceID())
 	keys := storage.NewPublicKeyStore(n.cl, network)
 	expected, err := s.RegisteredKeys()
 	if err != nil {
@@ -256,7 +256,7 @@ func (n *Node) restoreSnapshotPublicKeys(s *chainsnapshot.Snapshot, height uint6
 	if len(expected) != len(s.PublicKeys) {
 		return errors.New("incomplete snapshot public keys")
 	}
-	pending, err := s.PendingKeyIDs()
+	pending, err := s.PendingKeyIDs(n.image.Schedule)
 	if err != nil {
 		return err
 	}
@@ -266,8 +266,7 @@ func (n *Node) restoreSnapshotPublicKeys(s *chainsnapshot.Snapshot, height uint6
 		}
 		delete(pending, opening.Key.KeyID)
 	}
-	profile, _ := n.image.ProfilesAt(height + 1)
-	policy := protocol.SignaturePolicyFor(profile)
+	policy := protocol.ImplementedAlgorithms()
 	for i, opening := range s.PendingPublicKeys {
 		key := opening.Key
 		if !pending[key.KeyID] || !policy.Allows(key.Algorithm) ||

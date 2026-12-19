@@ -41,6 +41,8 @@ const [record, id] = await read(route.address, "L1Settlement", "readAcceptedReco
   BigInt(height),
 ]);
 assert.equal(id, acceptedID);
+assert.equal(record.batchCommitment, verified.BatchCommitment);
+assert.equal(record.proofConfigHash, verified.ProofConfigHash);
 const post = record.postAnchor;
 assert.deepEqual(
   [
@@ -69,7 +71,8 @@ assert(current.present);
 const instance = bridge.outboxInstances.m2e;
 assert.equal(current.identity, instance.domain, "unapproved Outbox");
 const genesis = load("source/manifest.json").GenericBridge;
-assert.equal(instance.id, genesis.L2OutboxInstance);
+assert.equal(instance.id, genesis.L2OutboxInstanceID);
+assert.equal(instance.bridgeVersion, genesis.L2BridgeVersion);
 const capacity = BigInt(genesis.EpochCapacity);
 const opening = {
   height: BigInt(height),
@@ -114,7 +117,7 @@ assert(root !== zeroHash);
 const identity = {
   sourceDomain: instance.domain,
   outboxInstanceId: instance.id,
-  commitmentVersion: 1,
+  bridgeVersion: genesis.L2BridgeVersion,
   epochCapacity: capacity,
   epoch,
   epochStartNonce: epoch * capacity,
@@ -133,8 +136,8 @@ if (sealed)
     opening.tree.root,
   );
 const staged = staticRootObjects(identity, opening, [
-  record.batchID,
-  record.settlementProfileID,
+  record.batchCommitment,
+  record.proofConfigHash,
   post,
 ]);
 for (const [key, raw] of Object.entries(staged.objects)) {

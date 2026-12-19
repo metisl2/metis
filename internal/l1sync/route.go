@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
@@ -16,6 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
 
+	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/abimethod"
 	"github.com/metisl2/metis/internal/jsonfile"
@@ -28,7 +30,6 @@ var (
 	historyRegistryMethod      = abimethod.New("historyRegistry()")
 	networkMethod              = abimethod.New("network()")
 	settlementInstanceMethod   = abimethod.New("settlementInstance()")
-	settlementProfileMethod    = abimethod.New("settlementProfile()")
 	genesisAnchorMethod        = abimethod.New("genesisAnchor()")
 	latestAcceptedHeightMethod = abimethod.New("latestAcceptedHeight()")
 	readAcceptedRecordMethod   = abimethod.New("readAcceptedRecord(uint64)")
@@ -43,6 +44,9 @@ type routeIdentity struct {
 
 type route struct {
 	routeIdentity
+	// Never populate checkpoint verification rules from route JSON, a
+	// registration preimage or a publisher's proof witness.
+	rules checkpoint.Rules
 }
 
 func readRoute(path string, image *genesis.Image) (route, error) {
@@ -53,20 +57,19 @@ func readRoute(path string, image *genesis.Image) (route, error) {
 	if err := r.validateSettlement(image); err != nil {
 		return r, err
 	}
-	if r.Registry == (common.Address{}) || r.RegistryCodeHash == (common.Hash{}) || r.RegistryImplementation == (common.Address{}) || r.RegistryImplementationCodeHash == (common.Hash{}) || r.HistoryProfile == (common.Hash{}) || r.HistoryInstance == (common.Hash{}) || r.FromBlock == 0 {
+	if r.Registry == (common.Address{}) || r.RegistryCodeHash == (common.Hash{}) || r.HistoryInstance == (common.Hash{}) || r.FromBlock == 0 {
 		return r, errors.New("incomplete settlement registry and log scan route")
 	}
+	r.rules = checkpoint.ApprovedRules(image.SourceAuthority())
 	return r, nil
 }
 
 func (r routeIdentity) validateSettlement(image *genesis.Image) error {
-	if r.GenesisHash != image.SourceAuthority().Genesis || r.Network != image.ConsensusProfile().Instance ||
+	if r.GenesisHash != image.SourceAuthority().Genesis || r.Network != image.NetworkInstanceID() ||
 		r.OutboxDomain != image.FrozenExecution().OutboxDomain {
 		return errors.New("settlement route differs from approved Genesis")
 	}
-	if r.Address == (common.Address{}) || r.Implementation == (common.Address{}) ||
-		r.ProxyCodeHash == (common.Hash{}) || r.ImplementationCodeHash == (common.Hash{}) ||
-		r.Instance == (common.Hash{}) || r.SettlementProfile == (common.Hash{}) {
+	if r.Address == (common.Address{}) || r.ProxyCodeHash == (common.Hash{}) || r.Instance == (common.Hash{}) {
 		return errors.New("incomplete settlement route")
 	}
 	if approved, ok := image.RegistryRoute(); ok && approved != r.RegistryRoute {
@@ -115,10 +118,7 @@ func (r route) verify(ctx context.Context, el *ethclient.Client, h *types.Header
 	if err := r.verifySettlement(ctx, el, at, head); err != nil {
 		return err
 	}
-	if err := verifyProxy(ctx, el, at, "registry", genesis.BridgeProxy{
-		Proxy:          genesis.BridgeDeployment{Account: r.Registry, CodeHash: r.RegistryCodeHash},
-		Implementation: genesis.BridgeDeployment{Account: r.RegistryImplementation, CodeHash: r.RegistryImplementationCodeHash},
-	}); err != nil {
+	if err := verifyProxy(ctx, el, at, "registry", genesis.BridgeDeployment{Account: r.Registry, CodeHash: r.RegistryCodeHash}); err != nil {
 		return err
 	}
 	registry, err := call(ctx, el, r, at, historyRegistryMethod)
@@ -128,28 +128,21 @@ func (r route) verify(ctx context.Context, el *ethclient.Client, h *types.Header
 	return err
 }
 
-func verifyProxy(ctx context.Context, el *ethclient.Client, at common.Hash, name string, target genesis.BridgeProxy) error {
+// Live reads pin the approved proxy runtime to one canonical EL block. The
+// protected ProxyAdmin governs its implementation and storage compatibility.
+func verifyProxy(ctx context.Context, el *ethclient.Client, at common.Hash, name string, target genesis.BridgeDeployment) error {
 	block := rpc.BlockNumberOrHashWithHash(at, true)
-	for _, d := range []genesis.BridgeDeployment{target.Proxy, target.Implementation} {
-		code, err := rpcCall(ctx, el, "eth_getCode", d.Account, block)
-		if err != nil {
-			return err
-		}
-		if len(code) == 0 || crypto.Keccak256Hash(code) != d.CodeHash {
-			return fmt.Errorf("%s route code differs at %s", name, d.Account)
-		}
-	}
-	slot, err := rpcCall(ctx, el, "eth_getStorageAt", target.Proxy.Account, checkpoint.ImplementationSlot, block)
+	code, err := rpcCall(ctx, el, "eth_getCode", target.Account, block)
 	if err != nil {
 		return err
 	}
-	if !bytes.Equal(slot, common.LeftPadBytes(target.Implementation.Account[:], common.HashLength)) {
-		return fmt.Errorf("%s proxy implementation differs", name)
+	if len(code) == 0 || crypto.Keccak256Hash(code) != target.CodeHash {
+		return fmt.Errorf("%s route code differs at %s", name, target.Account)
 	}
 	return nil
 }
 
-// VerifyDispatcher binds the branch and approved implementation before
+// VerifyDispatcher binds the branch and approved proxy before
 // relying on any cache read or first-proof event from this deployment.
 func (c CanonicalSettlement) VerifyDispatcher(ctx context.Context, el *ethclient.Client, image *genesis.Image, hash common.Hash) error {
 	receiver, _ := image.RefundDispatchers()
@@ -162,7 +155,7 @@ func (c CanonicalSettlement) VerifyDispatcher(ctx context.Context, el *ethclient
 		method  abimethod.Method
 		want    common.Address
 	}{
-		{receiver.Proxy.Account, abimethod.New("settlement()"), c.Address},
+		{receiver.Account, abimethod.New("settlement()"), c.Address},
 		{c.Address, historyRegistryMethod, registry.Registry},
 	} {
 		out, err := rpcCall(ctx, el, "eth_call", map[string]any{"to": b.address, "data": hexutil.Bytes(b.method.ID[:])}, rpc.BlockNumberOrHashWithHash(hash, true))
@@ -177,10 +170,7 @@ func (c CanonicalSettlement) VerifyDispatcher(ctx context.Context, el *ethclient
 }
 
 func (r route) verifySettlement(ctx context.Context, el *ethclient.Client, at common.Hash, head protocol.Head) error {
-	if err := verifyProxy(ctx, el, at, "settlement", genesis.BridgeProxy{
-		Proxy:          genesis.BridgeDeployment{Account: r.Address, CodeHash: r.ProxyCodeHash},
-		Implementation: genesis.BridgeDeployment{Account: r.Implementation, CodeHash: r.ImplementationCodeHash},
-	}); err != nil {
+	if err := verifyProxy(ctx, el, at, "settlement", genesis.BridgeDeployment{Account: r.Address, CodeHash: r.ProxyCodeHash}); err != nil {
 		return err
 	}
 	anchor := make([]byte, 0, 4*common.HashLength)
@@ -191,7 +181,7 @@ func (r route) verifySettlement(ctx context.Context, el *ethclient.Client, at co
 		method abimethod.Method
 		want   []byte
 	}{
-		{networkMethod, r.Network[:]}, {settlementInstanceMethod, r.Instance[:]}, {settlementProfileMethod, r.SettlementProfile[:]},
+		{networkMethod, r.Network[:]}, {settlementInstanceMethod, r.Instance[:]},
 		{genesisAnchorMethod, anchor},
 	} {
 		got, err := call(ctx, el, r, at, check.method)
@@ -238,28 +228,80 @@ func (r route) acceptedAt(ctx context.Context, el *ethclient.Client, at common.H
 	return record, id, err
 }
 
-func (r route) proofs(ctx context.Context, el *ethclient.Client, at common.Hash, slots []common.Hash) (proxy, implementation checkpoint.AccountOpening, err error) {
+func (r route) proof(ctx context.Context, el *ethclient.Client, at common.Hash, slots []common.Hash) (proxy checkpoint.AccountOpening, err error) {
 	block := rpc.BlockNumberOrHashWithHash(at, true)
 	err = request(ctx, func(ctx context.Context) error {
 		return el.Client().CallContext(ctx, &proxy, "eth_getProof", r.Address, slots, block)
 	})
-	if err != nil {
-		return proxy, implementation, err
-	}
-	err = request(ctx, func(ctx context.Context) error {
-		return el.Client().CallContext(ctx, &implementation, "eth_getProof", r.Implementation, []common.Hash{}, block)
-	})
-	return proxy, implementation, err
+	return proxy, err
 }
 
-// The proved Accepted storage record authenticates BatchID, which in turn
-// authenticates the Manifest's start height. Logs only locate its preimage.
-func (r route) batchStart(ctx context.Context, el *ethclient.Client, at l1Point, id common.Hash, end uint64) (uint64, error) {
-	for last := at.Number; last >= r.FromBlock; {
+// settlementStart returns the first height of the settlement whose Accepted
+// record carries commitment and ends at end. The proved storage record
+// authenticates the commitment, the commitment authenticates the Batch IDs
+// that RangeAccepted names, and the first ID authenticates its Manifest's
+// start height. Logs only locate the preimages. The commitment names no Batch,
+// also for a settlement of one, so the IDs come from the event: that is two
+// searches back through the logs for each record. The first starts at block
+// from and the function returns the block it found the event in, so a caller
+// that walks the records back searches each stretch of the chain once: the
+// settlement before this one was accepted in that block or an earlier one.
+func (r route) settlementStart(ctx context.Context, el *ethclient.Client, from uint64, accepted, commitment common.Hash, end uint64) (start, block uint64, err error) {
+	var ids []common.Hash
+	block, found, err := r.findLog(ctx, el, from, func(log types.Log) bool {
+		named, err := acceptedBatches(rangeAcceptedEvent, log)
+		if err != nil {
+			return false
+		}
+		if got, ok := da.BatchCommitment(named); !ok || got != commitment {
+			return false
+		}
+		ids = named
+		return true
+	}, rangeAcceptedEvent.ID, accepted, commitment)
+	if err != nil {
+		return 0, 0, err
+	}
+	if !found {
+		return 0, 0, fmt.Errorf("%w: Batches of the settlement accepted at H%d", l1source.ErrReferencePending, end)
+	}
+	// A Batch is registered before the settlement that accepts it.
+	_, found, err = r.findLog(ctx, el, block, func(log types.Log) bool {
+		batch, err := parseRegistered(log, r)
+		if err != nil {
+			return false
+		}
+		// The last Batch of a settlement ends at the Accepted height, and
+		// the first is the last only when it is the only one.
+		if last := batch.manifest.EndHeight; len(ids) == 1 && last != end || len(ids) > 1 && last >= end {
+			return false
+		}
+		start = batch.manifest.StartHeight
+		return true
+	}, batchRegistered, ids[0])
+	if err != nil {
+		return 0, 0, err
+	}
+	if !found {
+		return 0, 0, fmt.Errorf("%w: manifest for first Batch %s of settlement accepted at H%d", l1source.ErrReferencePending, ids[0], end)
+	}
+	return start, block, nil
+}
+
+// findLog searches the settlement's logs with exactly these topics from block
+// from back to the route's first block. It returns the block of the first log that
+// match accepts, and whether there is one. match is not called again after it
+// accepts a log.
+func (r route) findLog(ctx context.Context, el *ethclient.Client, from uint64, match func(types.Log) bool, topics ...common.Hash) (uint64, bool, error) {
+	filter := make([][]common.Hash, len(topics))
+	for i, topic := range topics {
+		filter[i] = []common.Hash{topic}
+	}
+	for last := from; last >= r.FromBlock; {
 		first := last - min(LogWindow-1, last-r.FromBlock)
 		query := ethereum.FilterQuery{
 			FromBlock: new(big.Int).SetUint64(first), ToBlock: new(big.Int).SetUint64(last),
-			Addresses: []common.Address{r.Address}, Topics: [][]common.Hash{{batchRegistered}, {id}},
+			Addresses: []common.Address{r.Address}, Topics: filter,
 		}
 		var logs []types.Log
 		err := request(ctx, func(ctx context.Context) error {
@@ -268,18 +310,20 @@ func (r route) batchStart(ctx context.Context, el *ethclient.Client, at l1Point,
 			return err
 		})
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		for _, log := range logs {
-			if log.Removed || log.Address != r.Address || len(log.Topics) != 2 || log.Topics[1] != id {
+			if log.Removed || log.Address != r.Address || !slices.Equal(log.Topics, topics) {
 				continue
 			}
-			batch, err := parseRegistered(log, r)
-			if err == nil && batch.manifest.EndHeight == end {
-				return batch.manifest.StartHeight, nil
+			if match(log) {
+				return log.BlockNumber, true, nil
 			}
+		}
+		if first == 0 {
+			break
 		}
 		last = first - 1
 	}
-	return 0, fmt.Errorf("%w: manifest for Accepted batch %s", l1source.ErrReferencePending, id)
+	return 0, false, nil
 }

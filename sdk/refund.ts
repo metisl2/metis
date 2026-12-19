@@ -7,13 +7,12 @@ import {
   parseAbi,
   parseAbiParameters,
   stringToHex,
-  toHex,
   type Address,
   type Hash,
   type Hex,
   type PublicClient,
 } from "viem";
-import { implementationSlot, settlementRecord } from "./static-execution.ts";
+import { settlementRecord } from "./static-execution.ts";
 import { messageAppended, parseWalletMessage, type BridgeTx, type Direction } from "./wallet.ts";
 
 const originABI = parseAbi([
@@ -32,8 +31,7 @@ const ethereumRefund = parseAbi([
 ]);
 const metisRefund = parseAbi([
   ...common,
-  "struct ProxyProof {bytes[] proxyAccount; bytes[] implementationSlot; bytes[] implementationAccount;}",
-  "function refund(bytes raw,Entitlement entitlement,bytes32 origin,ProxyProof receiverAccount,Proof proof)",
+  "function refund(bytes raw,Entitlement entitlement,bytes32 origin,bytes[] receiverAccount,Proof proof)",
 ]);
 const [entitlementEvent, refundPaid, latestHeight] = parseAbi([
   ...common,
@@ -230,9 +228,7 @@ export async function prepareRefund(
     address: targetDispatcher,
     blockHash: hash,
     requireCanonical: true,
-    storageKeys: inbound
-      ? [terminalSlot, entitlementSlot]
-      : [implementationSlot, terminalSlot, entitlementSlot],
+    storageKeys: [terminalSlot, entitlementSlot],
   });
   const slot = (key: Hash) => {
     const result = proof.storageProof.find((x) => BigInt(x.key) === BigInt(key));
@@ -248,27 +244,10 @@ export async function prepareRefund(
       args: [envelope, entitlement, anchor.height, anchor.acceptedID, proof.accountProof, slots],
     });
   } else {
-    const impl = slot(implementationSlot);
-    const implementation = await target.getProof({
-      address: toHex(impl.value, { size: 20 }),
-      storageKeys: [],
-      blockHash: hash,
-      requireCanonical: true,
-    });
     data = encodeFunctionData({
       abi: metisRefund,
       functionName: "refund",
-      args: [
-        envelope,
-        entitlement,
-        anchor.originID,
-        {
-          proxyAccount: proof.accountProof,
-          implementationSlot: impl.proof,
-          implementationAccount: implementation.accountProof,
-        },
-        slots,
-      ],
+      args: [envelope, entitlement, anchor.originID, proof.accountProof, slots],
     });
   }
   await source.call({ to: sourceDispatcher, data, ...fixed });

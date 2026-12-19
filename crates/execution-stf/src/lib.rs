@@ -17,6 +17,7 @@ use evm2::{
     ethereum::ethereum_tx_registry,
     evm::{Bal, BlockAccessIndex, Database, Db},
 };
+use metis_protocol::{ProtocolRules, ProtocolVersion, Schedule};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -31,7 +32,7 @@ pub struct Environment {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct BlockEnvironment {
-    pub profile: B256,
+    pub protocol_version: ProtocolVersion,
     #[serde(rename = "ChainID")]
     pub chain_id: u64,
     pub number: u64,
@@ -373,34 +374,12 @@ fn evm(db: &mut State, spec: SpecId, chain_id: u64, block: BlockEnv) -> Evm<'_, 
     )
 }
 
-#[derive(Deserialize)]
-struct Profile {
-    #[serde(rename = "ExecutionConfig")]
-    execution_config: metis_protocol::execution_config::ExecutionConfig,
-    #[serde(rename = "AuthenticationVersion")]
-    auth_version: B256,
-    #[serde(rename = "BlockIDDomain")]
-    block_id_domain: B256,
-    #[serde(rename = "ProtocolProfileID")]
-    protocol: B256,
-    #[serde(rename = "ExecutionProfileID")]
-    id: B256,
-    #[serde(rename = "HubCodeHash")]
-    hub_hash: B256,
-    #[serde(rename = "DepositEscrowCodeHash")]
-    deposit_escrow_hash: B256,
-    #[serde(rename = "SystemAddresses")]
-    addresses: BTreeMap<String, Address>,
-}
-
-impl Profile {
-    fn spec_id(&self) -> Result<SpecId> {
-        ensure!(
-            self.execution_config.is_amsterdam_at_genesis(),
-            "unsupported EVM configuration"
-        );
-        Ok(SpecId::AMSTERDAM)
-    }
+fn spec_id(rules: &ProtocolRules) -> Result<SpecId> {
+    ensure!(
+        rules.execution_config.is_amsterdam_at_genesis(),
+        "unsupported EVM configuration"
+    );
+    Ok(SpecId::AMSTERDAM)
 }
 
 /// The caller authenticates the post-BeginNormal root and the block's parent
@@ -409,16 +388,45 @@ pub struct IntervalAnchor {
     pub genesis_number: u64,
     pub pre_root: B256,
     pub parent_hash: B256,
-    pub execution_profile: B256,
+    pub protocol_version: ProtocolVersion,
+    pub network_instance_id: B256,
+    pub execution_time: u64,
 }
 
 /// Replay the supplied environment and transactions from the authenticated anchor.
 /// A historical claim must also bind the public block environment and ordered
 /// transaction hashes to the independently authenticated execution record.
 pub fn execute(anchor: IntervalAnchor, environment: Environment, input: Witness) -> Result<Public> {
+    let schedule = metis_protocol::ReplaySchedule::client(anchor.network_instance_id);
+    execute_with_schedule(schedule, anchor, environment, input)
+}
+
+/// A transaction subproof uses the same approved prefix as its parent State task.
+pub fn execute_with_schedule(
+    schedule: metis_protocol::ReplaySchedule<'_>,
+    anchor: IntervalAnchor,
+    environment: Environment,
+    input: Witness,
+) -> Result<Public> {
+    ensure!(
+        schedule.network() == anchor.network_instance_id,
+        "unexpected transaction schedule network"
+    );
+    let rules = schedule.open_rules(anchor.execution_time)?;
+    execute_interval(anchor, environment, input, rules)
+}
+
+fn execute_interval(
+    anchor: IntervalAnchor,
+    environment: Environment,
+    input: Witness,
+    rules: &ProtocolRules,
+) -> Result<Public> {
     ensure!(
         environment.pre_root == anchor.pre_root
-            && environment.block.profile == anchor.execution_profile,
+            && environment.block.protocol_version == anchor.protocol_version
+            && environment.block.timestamp == anchor.execution_time
+            && rules.protocol_version == anchor.protocol_version,
         "interval anchor mismatch"
     );
     let headers = input
@@ -431,7 +439,12 @@ pub fn execute(anchor: IntervalAnchor, environment: Environment, input: Witness)
         .number
         .checked_sub(1)
         .context("interval before genesis")?;
-    let (_, ancestors) = normal::authenticate_headers(headers, anchor.parent_hash, parent_number)?;
+    let (parent, ancestors) =
+        normal::authenticate_headers(headers, anchor.parent_hash, parent_number)?;
+    ensure!(
+        parent.timestamp < anchor.execution_time,
+        "interval execution time precedes parent"
+    );
     ensure!(
         ancestors
             .keys()
@@ -442,25 +455,35 @@ pub fn execute(anchor: IntervalAnchor, environment: Environment, input: Witness)
     let mut db = State::open(anchor.pre_root, input.nodes, input.codes)?;
     db.ancestors = ancestors;
     db.genesis_number = anchor.genesis_number;
-    execute_prefix(environment, &input.transactions, &mut db)
+    execute_prefix(environment, &input.transactions, &mut db, rules)
 }
 
-fn execute_prefix(p: Environment, transactions: &[Bytes], db: &mut State) -> Result<Public> {
-    let profile: Profile = serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
+fn execute_prefix(
+    p: Environment,
+    transactions: &[Bytes],
+    db: &mut State,
+    rules: &ProtocolRules,
+) -> Result<Public> {
     ensure!(
-        p.block.profile == profile.id
-            && p.block.operations_vault == profile.addresses["L2OperationsVault"]
-            && p.block.treasury == profile.addresses["L2Treasury"],
-        "unsupported execution profile"
+        p.block.operations_vault == metis_protocol::addresses::L2_OPERATIONS_VAULT
+            && p.block.treasury == metis_protocol::addresses::L2_TREASURY,
+        "invalid system addresses"
     );
     ensure!(p.block.excess_blob_gas == 0, "unsupported blob environment");
     ensure!(!transactions.is_empty(), "empty transaction prefix");
-    let spec_id = profile.spec_id()?;
+    let spec_id = spec_id(rules)?;
     let mut meter = TransactionMeter::default();
     let mut post_root = p.pre_root;
     let mut results = Vec::with_capacity(transactions.len());
     for transaction in transactions {
-        let (_, _, receipt) = execute_transaction(&p.block, spec_id, &mut meter, transaction, db)?;
+        let (_, _, receipt) = execute_transaction(
+            &p.block,
+            spec_id,
+            rules.da_envelope_units,
+            &mut meter,
+            transaction,
+            db,
+        )?;
         post_root = db.materialize()?.root_hash()?;
         results.push(TransactionResult { post_root, receipt });
     }
@@ -500,6 +523,7 @@ impl TransactionMeter {
 fn execute_transaction(
     p: &BlockEnvironment,
     spec_id: SpecId,
+    envelope_units: u32,
     meter: &mut TransactionMeter,
     transaction: &Bytes,
     db: &mut State,
@@ -509,7 +533,8 @@ fn execute_transaction(
     let tx_type = envelope.ty();
     meter.check_reservation(p.gas_limit, envelope.gas_limit())?;
     let tx_hash = keccak256(transaction);
-    let da = U256::from(metis_da_fees::meter_envelope(&envelope)?) * U256::from(p.da_price);
+    let da = U256::from(metis_da_fees::meter_envelope(&envelope, envelope_units)?)
+        * U256::from(p.da_price);
     db.adjust_balance(sender, da, false)?;
     db.adjust_balance(p.operations_vault, da, true)?;
     let signed: alloy_consensus::EthereumTxEnvelope<alloy_consensus::TxEip4844> = envelope.into();
@@ -585,7 +610,14 @@ mod tests {
                 genesis_number: 0,
                 pre_root: environment.pre_root,
                 parent_hash: parent.hash_slow(),
-                execution_profile: environment.block.profile,
+                protocol_version: environment.block.protocol_version,
+                network_instance_id: serde_json::from_value(
+                    serde_json::from_str::<serde_json::Value>(include_str!(
+                        "../../../spec/genesis/manifest.json"
+                    ))?["Instance"]
+                        .clone(),
+                )?,
+                execution_time: environment.block.timestamp,
             },
             environment,
             witness,
@@ -706,7 +738,12 @@ mod tests {
                 input.witness.nodes.clone(),
                 input.witness.codes.clone(),
             )?;
-            let got = execute_prefix(p.clone(), &input.witness.transactions[..=i], &mut db)?;
+            let got = execute_prefix(
+                p.clone(),
+                &input.witness.transactions[..=i],
+                &mut db,
+                p.block.protocol_version.rules()?,
+            )?;
             total += gas;
             assert_eq!(got.results, input.public.results[..=i]);
             assert_eq!((got.execution_gas, got.state_gas), (total, 0));
@@ -786,7 +823,12 @@ mod tests {
         };
         let contract = sender.create(signed.tx().nonce);
         assert_eq!(db.account(contract)?, None);
-        let got = execute_prefix(p.clone(), &input.witness.transactions, &mut db)?;
+        let got = execute_prefix(
+            p.clone(),
+            &input.witness.transactions,
+            &mut db,
+            p.block.protocol_version.rules()?,
+        )?;
         assert_eq!(got, input.public);
         assert_eq!((got.execution_gas, got.state_gas), (49_987, 59_960_700));
         assert_eq!(
@@ -827,7 +869,7 @@ mod tests {
         let p = input.public.environment.clone();
         let mut db = State::open(p.pre_root, input.witness.nodes, input.witness.codes)?;
         let sender = address!("6813eb9362372eef6200f3b1dbc3f819671cba69");
-        let token = address!("420000000000000000000000000000000000000a");
+        let token = metis_protocol::addresses::L2_ETH;
         let spender = Address::with_last_byte(1);
         let mapping = |key: B256, base: B256| keccak256([key.0, base.0].concat());
         let owner_slot = mapping(sender.into_word(), U256::from(1).into());
@@ -850,7 +892,12 @@ mod tests {
         assert_eq!(before, addresses.map(|a| audit.before[&a]));
         assert_eq!(db.storage(token, slot)?, U256::ZERO);
         assert_eq!(db.account(sender)?.unwrap().nonce, 1);
-        let got = execute_prefix(p.clone(), &input.witness.transactions, &mut db)?;
+        let got = execute_prefix(
+            p.clone(),
+            &input.witness.transactions,
+            &mut db,
+            p.block.protocol_version.rules()?,
+        )?;
         assert_eq!(got, input.public);
         assert_eq!(db.storage(token, slot)?, U256::from(17));
         assert_eq!(db.account(sender)?.unwrap().nonce, 2);
@@ -938,7 +985,8 @@ mod tests {
             input.witness.nodes,
             input.witness.codes,
         )?;
-        let prefix = execute_prefix(environment, &input.witness.transactions, &mut db)?;
+        let rules = environment.block.protocol_version.rules()?;
+        let prefix = execute_prefix(environment, &input.witness.transactions, &mut db, rules)?;
         let mut meter = TransactionMeter {
             execution_gas: prefix.execution_gas,
             state_gas: prefix.state_gas,
@@ -947,6 +995,7 @@ mod tests {
         let err = execute_transaction(
             &prefix.environment.block,
             SpecId::AMSTERDAM,
+            rules.da_envelope_units,
             &mut meter,
             &input.witness.transactions[0],
             &mut db,
@@ -959,7 +1008,7 @@ mod tests {
     #[test]
     fn execution_requires_authenticated_paths_and_code() {
         let input = wallet();
-        let token = address!("420000000000000000000000000000000000000a");
+        let token = metis_protocol::addresses::L2_ETH;
         let db = State::open(
             input.public.environment.pre_root,
             input.witness.nodes.clone(),

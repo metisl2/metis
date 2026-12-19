@@ -86,15 +86,14 @@ fn signed_normal_vector() {
     );
     assert_eq!(record.winner.bid.payload, record.body.payload);
     assert_eq!(record.body.execution_hash, record.header.execution_hash);
-    let mut context = b"METIS_HEIGHT_CONTEXT".to_vec();
-    context.resize(32, 0);
-    record.open.parent.ssz_append(&mut context);
-    context.extend_from_slice(&record.open.protocol_profile);
-    context.extend_from_slice(&record.open.execution_profile);
+    assert_eq!(record.open.as_ssz_bytes().len(), 324);
+    assert_eq!(record.open.parent.as_ssz_bytes().len(), 152);
     assert_eq!(
-        record.open.height_context,
-        metis_protocol::keccak256(&context).0
+        record.open.protocol_version,
+        serde_json::from_value(manifest["ProtocolVersion"].clone()).unwrap()
     );
+    assert_eq!(record.header.execution_time, record.open.execution_time);
+    assert!(record.header.time >= record.header.execution_time);
     assert_eq!(record.body.open_root, record.open.tree_hash_root().0);
     let winner = record.winner.bid.id();
     assert_eq!(record.selection.winning_bid, winner);
@@ -116,12 +115,9 @@ fn signed_normal_vector() {
         record.winner.bid.execution_hash
     );
     // The second signed Result and its Open reference the first BlockID.
-    let mut domain = [0; 32];
-    domain[..14].copy_from_slice(b"METIS_BLOCK_ID");
-    let id = metis_protocol::derive_block_id(
-        metis_protocol::HeaderRoot(Hash(record.header.tree_hash_root().0)),
-        metis_protocol::BlockIDDomain(Hash(domain)),
-    );
+    let id = metis_protocol::derive_block_id(metis_protocol::HeaderRoot(Hash(
+        record.header.tree_hash_root().0,
+    )));
     let archive = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../spec/testvectors/normal-history.tar.gz");
     let history = Fixture::open(archive, None).unwrap();

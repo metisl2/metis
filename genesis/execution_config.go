@@ -1,9 +1,6 @@
 package genesis
 
 import (
-	"bytes"
-	"encoding/json"
-	"fmt"
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/params"
@@ -18,22 +15,13 @@ type executionConfig struct {
 	BlobSchedule            blobSchedule
 }
 
-// The profile declares the starting fork. Expand it before hashing or passing
-// rules to geth so inherited forks have explicit, reproducible coordinates.
-func (c *executionConfig) UnmarshalJSON(raw []byte) error {
-	var profile struct {
-		GenesisFork string
-	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&profile); err != nil {
-		return err
-	}
-	if profile.GenesisFork != "amsterdam" {
-		return fmt.Errorf("unsupported Genesis fork %q", profile.GenesisFork)
-	}
+// Expand Amsterdam and its inherited forks before hashing or passing the
+// configuration to geth. The activation coordinates are part of Genesis.
+var initialExecutionConfig = amsterdamConfig()
+
+func amsterdamConfig() executionConfig {
 	atGenesis := forkActivation{Enabled: true}
-	*c = executionConfig{
+	return executionConfig{
 		ForkBlocks: forkBlocks{
 			Homestead: atGenesis, EIP150: atGenesis, EIP155: atGenesis, EIP158: atGenesis,
 			Byzantium: atGenesis, Constantinople: atGenesis, Petersburg: atGenesis,
@@ -50,7 +38,6 @@ func (c *executionConfig) UnmarshalJSON(raw []byte) error {
 			Prague: blobParametersFromGeth(params.DefaultPragueBlobConfig),
 		},
 	}
-	return nil
 }
 
 type forkActivation struct {

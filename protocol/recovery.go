@@ -8,18 +8,16 @@ import (
 // RecoveryNotice is the unsigned §2.9.2 container in the development SSZ schema.
 // Field order and Go widths define the dynamic-ssz container layout.
 type RecoveryNotice struct {
-	NetworkInstanceID          NetworkInstanceID
-	H                          ConsensusHeight
-	ParentConsensusBlockID     BlockID
-	AuctionID                  Hash
-	SelectionID                Hash
-	SourceProtocolProfileID    ProtocolProfileID
-	RecoveryRound              uint64
-	NoticeTime                 uint64
-	WindowStart                uint64
-	RevealDeadline             uint64
-	FrozenRecoveryParametersID Hash
-	ReasonCode                 uint16
+	NetworkInstanceID      NetworkInstanceID
+	H                      ConsensusHeight
+	ParentConsensusBlockID BlockID
+	AuctionID              Hash
+	SelectionID            Hash
+	RecoveryRound          uint64
+	NoticeTime             uint64
+	WindowStart            uint64
+	RevealDeadline         uint64
+	ReasonCode             uint16
 }
 
 // SignedRecoveryNotice carries the original-height validator's signature bytes.
@@ -30,17 +28,14 @@ type SignedRecoveryNotice struct {
 }
 
 type RecoveryNoticeID Hash
-type RecoveryNoticeIDDomain Hash
-type RecoveryNoticeSigningDomain Hash
 
-func (n RecoveryNotice) ID(domain RecoveryNoticeIDDomain) (RecoveryNoticeID, error) {
-	digest, err := n.digest(Hash(domain))
+func (n RecoveryNotice) ID() (RecoveryNoticeID, error) {
+	digest, err := n.digest(objectDomain("METIS_RECOVERY_NOTICE_ID"))
 	return RecoveryNoticeID(digest), err
 }
 
-func (n RecoveryNotice) SignDigest(domain RecoveryNoticeSigningDomain) (SignDigest, error) {
-	digest, err := n.digest(Hash(domain))
-	return SignDigest(digest), err
+func (n RecoveryNotice) SignDigest() (SignDigest, error) {
+	return SigningDigest(NoticeSigning, &n)
 }
 
 func (n RecoveryNotice) digest(domain Hash) (Hash, error) {
@@ -62,12 +57,11 @@ func NewRecoveryNotice(open Open, selected Selection, round, now uint64) (Recove
 	}
 	start := now + NoticeLeadSeconds
 	return RecoveryNotice{
-		NetworkInstanceID: NetworkInstanceID(open.Instance), H: ConsensusHeight(open.Height),
+		NetworkInstanceID: NetworkInstanceID(open.NetworkInstanceID), H: ConsensusHeight(open.Height),
 		ParentConsensusBlockID: BlockID(open.Parent.BlockID), AuctionID: Hash(selected.AuctionID),
-		SelectionID: Hash(selection), SourceProtocolProfileID: ProtocolProfileID(open.ProtocolProfile),
+		SelectionID:   Hash(selection),
 		RecoveryRound: round, NoticeTime: now, WindowStart: start, RevealDeadline: start + open.RevealWindow,
-		FrozenRecoveryParametersID: RecoveryParametersID(NoticeLeadSeconds, open.RevealWindow),
-		ReasonCode:                 InterruptedDelivery,
+		ReasonCode: InterruptedDelivery,
 	}, nil
 }
 

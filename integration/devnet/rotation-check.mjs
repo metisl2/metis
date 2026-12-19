@@ -38,7 +38,7 @@ const {
   L2RequestHub: hub,
   L2DepositEscrow: escrow,
   L2OperationsVault: operationsVault,
-} = json("genesis/profile.json").SystemAddresses;
+} = json("spec/protocol/v1.json").SystemAddresses;
 const admin = privateKeyToAccount(toHex(4, { size: 32 }));
 const owner = privateKeyToAccount(toHex(3, { size: 32 }));
 const newKey = toHex(9, { size: 32 });

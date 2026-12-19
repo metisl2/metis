@@ -1,6 +1,6 @@
 use std::{collections::HashMap, fmt::Write};
 
-use metis_protocol::{ExecutionProfileID, Hash, NetworkInstanceID, Profile, ProtocolProfileID};
+use metis_protocol::{Hash, NetworkInstanceID, ProtocolVersion};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -20,10 +20,10 @@ struct HashVector {
 #[derive(Deserialize)]
 struct Binding {
     network: String,
-    protocol: String,
-    execution: String,
+    #[serde(rename = "protocolVersion")]
+    protocol_version: ProtocolVersion,
     same_network: bool,
-    same_profile: bool,
+    same_version: bool,
 }
 
 #[test]
@@ -46,12 +46,9 @@ fn identity_vectors() {
     let mut base = None;
     for b in vectors.bindings {
         let network = NetworkInstanceID(values[&b.network]);
-        let profile = Profile {
-            protocol: ProtocolProfileID(values[&b.protocol]),
-            execution: ExecutionProfileID(values[&b.execution]),
-        };
-        let (base_network, base_profile) = *base.get_or_insert((network, profile));
+        let version = b.protocol_version;
+        let (base_network, base_version) = *base.get_or_insert((network, version));
         assert_eq!(network == base_network, b.same_network);
-        assert_eq!(profile == base_profile, b.same_profile);
+        assert_eq!(version == base_version, b.same_version);
     }
 }

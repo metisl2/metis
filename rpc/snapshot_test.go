@@ -8,6 +8,7 @@ import (
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/execution"
+	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
 )
@@ -21,7 +22,7 @@ func (missingHeaders) SettlementView() (protocol.SettlementView, error) {
 	return protocol.SettlementView{Finalized: &protocol.Head{H: 45, E: 44}}, nil
 }
 func TestUnavailableHistoricalHeader(t *testing.T) {
-	chain := execution.NewChain(missingHeaders{}, storage.Execution{}, nil, 0)
+	chain := execution.NewChain(missingHeaders{}, storage.Execution{}, nil, 0, testkeys.Schedule)
 	for _, tc := range []struct {
 		height      gethrpc.BlockNumber
 		unavailable bool

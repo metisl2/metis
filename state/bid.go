@@ -18,7 +18,7 @@ const (
 	DisciplineNamespace    uint16 = 11
 )
 
-// These values use the canonical SSZ field order in the Genesis profile.
+// These values use the canonical SSZ field order in the Genesis specification.
 type Bond struct {
 	ActiveGwei, PendingGwei uint64
 	BidBalanceGwei          uint64
@@ -50,6 +50,8 @@ type NativeConfig struct {
 	Registered                                       []uint64
 }
 type BidState struct {
+	// The release schedule selects decoders for original queued bytes. It is not ledger state.
+	Schedule protocol.Schedule
 	NativeConfig
 
 	Tree    Tree

@@ -10,7 +10,7 @@ import {
 } from "viem";
 
 const descriptorType = parseAbiParameters(
-  "(uint256 sourceChainId, bytes32 sourceNetworkInstanceId, uint256 targetChainId, bytes32 targetNetworkInstanceId, bytes32 outboxInstanceId, uint32 messageVersion, uint32 commitmentVersion, uint8 direction)",
+  "(uint256 sourceChainId, bytes32 sourceNetworkInstanceId, uint256 targetChainId, bytes32 targetNetworkInstanceId, bytes32 outboxInstanceId, uint32 bridgeVersion, uint8 direction)",
 )[0];
 const feeType = parseAbiParameters(
   "(uint64 feeVersion, uint256 amountWei, uint64 canonicalMessageBytes, uint64 serviceGasUnits)",
@@ -21,6 +21,7 @@ const bytesType = { type: "bytes" } as const;
 const addressType = { type: "address" } as const;
 const nonceType = { type: "uint64" } as const;
 const kindType = { type: "uint8" } as const;
+export const bridgeVersionV1 = 1;
 export const assetKind = 1;
 export const genericKind = 2;
 export const assetType = parseAbiParameters(
@@ -36,15 +37,14 @@ export interface BridgeSource {
   targetChainId: bigint;
   targetNetworkInstanceId: Hash;
   outboxInstanceId: Hash;
-  messageVersion: number;
-  commitmentVersion: number;
+  bridgeVersion: number;
   direction: 0 | 1;
 }
 
 export interface RootIdentity {
   sourceDomain: Hash;
   outboxInstanceId: Hash;
-  commitmentVersion: number;
+  bridgeVersion: number;
   epochCapacity: bigint;
   epoch: bigint;
   epochStartNonce: bigint;
@@ -54,10 +54,24 @@ export interface RootIdentity {
 }
 
 export const rootIdentityType = parseAbiParameters(
-  "(bytes32 sourceDomain, bytes32 outboxInstanceId, uint32 commitmentVersion, uint64 epochCapacity, uint64 epoch, uint64 epochStartNonce, uint64 epochCount, uint64 rootGlobalCount, bytes32 root)",
+  "(bytes32 sourceDomain, bytes32 outboxInstanceId, uint32 bridgeVersion, uint64 epochCapacity, uint64 epoch, uint64 epochStartNonce, uint64 epochCount, uint64 rootGlobalCount, bytes32 root)",
 )[0];
 
+export function validateRootIdentity(r: RootIdentity) {
+  if (r.bridgeVersion !== bridgeVersionV1) throw Error("unsupported bridge version");
+  if (
+    r.epochCapacity < 1n ||
+    r.epochCapacity > 1n << 32n ||
+    r.epochStartNonce !== r.epoch * r.epochCapacity ||
+    r.epochCount < 1n ||
+    r.epochCount > r.epochCapacity ||
+    r.rootGlobalCount !== r.epochStartNonce + r.epochCount
+  )
+    throw Error("invalid root epoch");
+}
+
 export function bridgeRootIdentityID(identity: RootIdentity) {
+  validateRootIdentity(identity);
   return keccak256(
     encodeAbiParameters([hashType, rootIdentityType], [tag("ROOT_IDENTITY"), identity]),
   );
@@ -92,6 +106,8 @@ const leafTag = tag("IMT_LEAF");
 const keyTag = tag("SOURCE_KEY");
 
 export function bridgeSourceDomain(source: BridgeSource) {
+  if (source.bridgeVersion !== bridgeVersionV1) throw Error("unsupported bridge version");
+  if (source.direction !== 0 && source.direction !== 1) throw Error("invalid bridge direction");
   return keccak256(encodeAbiParameters([hashType, descriptorType], [domainTag, source]));
 }
 

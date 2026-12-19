@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import assert from "node:assert/strict";
 import {
+  concatHex,
   createPublicClient,
   createWalletClient,
   defineChain,
@@ -12,11 +13,16 @@ import {
   parseEventLogs,
   keccak256,
   encodeAbiParameters,
+  size,
+  sliceHex,
+  stringToHex,
   zeroHash,
 } from "viem";
 import { bridgeMessageID, bridgeRootIdentityID } from "@metisl2/sdk/bridge";
 import { rootProofCodec } from "@metisl2/sdk/static-execution";
 import { businessOwner, upgradeOwner as prover } from "./accounts.mjs";
+import { batchCommitment } from "@metisl2/sdk/settlement";
+import { settlementConfig } from "../deployment/l1.mjs";
 import { stringifyProtocolJSON } from "../da/protocol-json.mjs";
 
 const [work, range, url] = process.argv.slice(2);
@@ -63,8 +69,66 @@ const read = (name, address, functionName, ...args) =>
   publicClient.readContract({ address, abi: artifact(name).abi, functionName, args });
 const atBridge = (method, ...args) => read("L1BridgeDispatcher", dispatcher, method, ...args);
 const height = BigInt(record.height);
-const accepted = async () =>
-  (await read("L1Settlement", settlement, "readAcceptedRecord", height))[1];
+// Both sibling records cover the same published Batch and ordered list.
+const { args } = decodeFunctionData({ abi: settlementABI, data: original.input });
+const claim = args[1];
+assert.deepEqual(claim.batches, [load(range + ".batch").ID]);
+const batch = batchCommitment(claim.batches);
+assert.equal(args[0], record.proofConfigHash);
+// Compare the mined RangeAccepted fields with the independently reconstructed
+// public inputs. The indexed AcceptedID and BatchCommitment are outside log.data.
+const acceptance = await source.getTransactionReceipt({ hash: original.hash });
+const [event] = parseEventLogs({
+  abi: settlementABI,
+  eventName: "RangeAccepted",
+  logs: acceptance.logs.filter((log) => log.address.toLowerCase() === settlement.toLowerCase()),
+  strict: true,
+});
+assert.equal(event.args.acceptedID, proof.acceptedID);
+assert.equal(event.args.batchCommitment, batch);
+assert.deepEqual(event.args.batches, claim.batches);
+assert.equal(size(event.data), (25 + claim.batches.length) * 32);
+assert.equal(size(record.publicValues), 896);
+assert.equal(sliceHex(event.data, 64, 384), sliceHex(record.publicValues, 256, 576));
+assert.equal(sliceHex(event.data, 384, 704), sliceHex(record.publicValues, 576));
+assert.equal(event.args.proofConfigHash, sliceHex(record.publicValues, 64, 96));
+const encodedRecord = concatHex([
+  batch,
+  event.args.proofConfigHash,
+  sliceHex(event.data, 384, 704),
+]);
+assert.equal(size(encodedRecord), 384);
+assert.equal(
+  keccak256(
+    concatHex([
+      keccak256(stringToHex("METIS_ACCEPTED_V1")),
+      route.network,
+      route.instance,
+      encodedRecord,
+    ]),
+  ),
+  proof.acceptedID,
+);
+const accepted = async () => {
+  const [entry, id] = await read("L1Settlement", settlement, "readAcceptedRecord", height);
+  assert.equal(entry.batchCommitment, batch);
+  assert.equal(entry.proofConfigHash, sliceHex(record.publicValues, 64, 96));
+  return id;
+};
+const historyVersion = await read(
+  "HistoryRegistry",
+  route.registry,
+  "checkpointVersions",
+  sliceHex(record.publicValues, 224, 256),
+);
+assert.equal(historyVersion, record.registeredHistoryVersion);
+const config = (hash) => read("L1Settlement", settlement, "proofConfigs", hash);
+const prefix = (version) => read("L1Settlement", settlement, "scheduleCommitments", version);
+const initial = await config(record.proofConfigHash);
+assert.deepEqual(initial.slice(1), [1, historyVersion, true]);
+assert.equal(record.proofConfigHash, sliceHex(record.publicValues, 64, 96));
+assert.equal(await prefix(1), sliceHex(record.publicValues, 96, 128));
+assert.equal(sliceHex(record.publicValues, 128, 160), batch);
 const states = [];
 const digests = new Set();
 const start = Number(await publicClient.getBlockNumber());
@@ -245,13 +309,18 @@ await wait(send(dispatcher, delivery));
 await check("later-block", proof.acceptedID, true);
 await revert(before);
 await check("delivery-orphaned", proof.acceptedID, false);
+// On a separate branch, activate V2 and V3 before the first use of the
+// already accepted V1 root. The original nine rollback observations below
+// remain on their unchanged schedule.
+const scheduleBranch = await rpc("evm_snapshot");
+const schedule = await exerciseHistoricalRoot();
+await revert(scheduleBranch);
 await wait(send(dispatcher, delivery));
 await check("redelivered", proof.acceptedID, true);
 await revert(base);
 // Only the isolated development fixture can pin a second public output for
-// the same height. Keep the actual Batch, KZG openings and checkpoint.
-const { args } = decodeFunctionData({ abi: settlementABI, data: original.input });
-const prior = args[3].consensusStateRoot;
+// the same height. Preserve the Batch list, publication digest and checkpoint.
+const prior = claim.post.consensusStateRoot;
 const changed = keccak256(prior);
 assert.equal(record.publicValues.split(prior.slice(2)).length, 2);
 const values = record.publicValues.replace(prior.slice(2), changed.slice(2));
@@ -259,14 +328,14 @@ const alternative = keccak256(values);
 await wait(
   wallet.writeContract({
     account: businessOwner,
-    address: route.rangeVerifier,
+    address: initial[0],
     abi: artifact("DevelopmentProofFixtures").abi,
     functionName: "pin",
     args: [values, alternative],
   }),
 );
-args[3].consensusStateRoot = changed;
-args[4] = alternative;
+claim.post.consensusStateRoot = changed;
+args[2] = alternative;
 await wait(
   send(
     settlement,
@@ -292,5 +361,89 @@ await check("replacement", replacement, true);
 assert.notEqual(states.at(-1).digest, states[1].digest);
 writeFileSync(
   join(work, range + "-branches.json"),
-  stringifyProtocolJSON({ root, message, states }),
+  stringifyProtocolJSON({ root, message, schedule, states }),
 );
+
+// Only the historical V1 proof has been pinned. The later development
+// verifiers are distinct and have no fixtures for the original record.
+async function exerciseHistoricalRoot() {
+  const deployment = artifact("DevelopmentProofFixtures");
+  const activations = [];
+  const first = (await publicClient.getBlock()).timestamp + 1000n;
+  const plan = load("settlement-deployment/plan").config;
+  for (const version of [2, 3]) {
+    const timestamp = first + BigInt(version);
+    const verifier = (
+      await wait(
+        wallet.deployContract({
+          account: businessOwner,
+          abi: deployment.abi,
+          bytecode: deployment.bytecode.object,
+        }),
+      )
+    ).contractAddress;
+    plan.upgradeVersions.push(version);
+    plan.upgradeTimestamps.push(String(timestamp));
+    const { proofConfigHash: configHash } = settlementConfig(plan, version);
+    const approve = encodeFunctionData({
+      abi: settlementABI,
+      functionName: "approveProofConfig",
+      args: [version, historyVersion, { verifier, configHash }, zeroHash],
+    });
+    await wait(send(settlement, approve), "reverted");
+    const approval = await wait(send(settlement, approve, prover));
+    const append = encodeFunctionData({
+      abi: settlementABI,
+      functionName: "appendUpgrade",
+      args: [{ version, timestamp }, configHash],
+    });
+    await wait(send(settlement, append), "reverted");
+    const installed = await wait(send(settlement, append, prover));
+    const [active, v, h, enabled] = await config(configHash);
+    assert.equal(active.toLowerCase(), verifier.toLowerCase());
+    assert.deepEqual([v, h, enabled], [version, historyVersion, true]);
+    activations.push({
+      version,
+      timestamp,
+      verifier,
+      configHash,
+      prefix: await prefix(version),
+      approval: approval.transactionHash,
+      append: installed.transactionHash,
+    });
+  }
+  await rpc("evm_setNextBlockTimestamp", Number(activations.at(-1).timestamp));
+  await rpc("evm_mine");
+  assert.equal(
+    await read("L1Settlement", settlement, "versionAt", (await publicClient.getBlock()).timestamp),
+    3,
+  );
+  assert.deepEqual(await config(record.proofConfigHash), initial);
+  assert.equal(await prefix(1), sliceHex(record.publicValues, 96, 128));
+  assert.equal(await prefix(2), activations[0].prefix);
+  assert.equal(await accepted(), proof.acceptedID);
+  assert.deepEqual(await atBridge("authenticatedRoots", root), [false, zeroHash]);
+  assert.equal(await atBridge("outcomes", message), 0);
+  const balance = () => read("DevelopmentERC20", cfg.l1Token, "balanceOf", businessOwner.address);
+  const locked = () => read("L1BridgeEscrow", cfg.l1Escrow, "lockedPrincipal", cfg.l1Token);
+  const paid = await wait(send(dispatcher, delivery));
+  const [cached, digest] = await atBridge("authenticatedRoots", root);
+  assert.equal(cached, true);
+  assert.equal(digest, keccak256(encodeAbiParameters(rootProofCodec, [proof])));
+  const replay = await wait(send(dispatcher, delivery));
+  assert.equal(replay.logs.length, 0);
+  assert.equal(await atBridge("outcomes", message), 1);
+  if (asset) {
+    assert.equal(await balance(), states[0].balance + 4566n);
+    assert.equal(await locked(), states[0].liability - 4566n);
+  }
+  return {
+    activations,
+    acceptedID: proof.acceptedID,
+    proofConfigHash: record.proofConfigHash,
+    digest,
+    delivery: paid.transactionHash,
+    replay: replay.transactionHash,
+    principal: asset ? 4566n : 0n,
+  };
+}

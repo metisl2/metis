@@ -29,7 +29,7 @@ type verifiedSource struct {
 	beaconOnly   bool
 }
 
-func (n *Node) verifySourceHistory(h *l1source.History) (verifiedSource, error) {
+func (n *Node) verifySourceHistory(h *l1source.History, target common.Hash) (verifiedSource, error) {
 	if n.halted {
 		return verifiedSource{}, consensus.ErrSafetyHalt
 	}
@@ -51,6 +51,12 @@ func (n *Node) verifySourceHistory(h *l1source.History) (verifiedSource, error) 
 	if err != nil {
 		return verifiedSource{}, err
 	}
+	if target != (common.Hash{}) {
+		child, err = n.image.ResolveOrigin(child, target)
+		if err != nil {
+			return verifiedSource{}, err
+		}
+	}
 	root, err := n.image.AnchorRoot(child)
 	if err != nil {
 		return verifiedSource{}, err
@@ -64,7 +70,20 @@ func (n *Node) verifySourceHistory(h *l1source.History) (verifiedSource, error) 
 
 // StageHistory independently verifies a pre-installation source observation.
 func (n *Node) StageHistory(h *l1source.History) error {
-	source, err := n.verifySourceHistory(h)
+	return n.stageHistory(h, common.Hash{})
+}
+
+// StageReplayHistory opens the exact source commitment of a recorded Attempt.
+// A precollected candidate may have used a different authentication version.
+func (n *Node) StageReplayHistory(h *l1source.History, o *protocol.Open) error {
+	if err := n.image.Schedule.CheckOpen(o); err != nil {
+		return err
+	}
+	return n.stageHistory(h, o.PublicationPlan)
+}
+
+func (n *Node) stageHistory(h *l1source.History, target common.Hash) error {
+	source, err := n.verifySourceHistory(h, target)
 	if err != nil {
 		return err
 	}
@@ -202,12 +221,9 @@ func (n *Node) observation(root common.Hash) (l1source.Anchor, error) {
 	if err != nil && !retained {
 		return l1source.Anchor{}, err
 	}
-	actual, err := n.image.AnchorRoot(a)
+	a, err = n.image.ResolveOrigin(a, root)
 	if err != nil {
 		return l1source.Anchor{}, err
-	}
-	if actual != root {
-		return l1source.Anchor{}, errors.New("signed source differs from authenticated history")
 	}
 	n.verified[root] = a
 	return a, nil
@@ -320,8 +336,40 @@ func (n *Node) prepareOpen(ctx context.Context, clock consensus.Clock, s *rolesi
 		}
 	}
 	o, err := n.open(clock.Now(), attempt)
-	o.PublicationPlan = root
-	return o, err
+	if err != nil || root == n.source.parentRoot {
+		return o, err
+	}
+	// Recheck the selected history under the rules of this Attempt before
+	// signing. Keep the old root available to already signed attempts.
+	h, err := n.sourceHistory(root)
+	if err != nil {
+		return protocol.Open{}, err
+	}
+	child, err := h.Successor(n.image.SourceAuthority(), n.source.parent)
+	if err != nil {
+		return protocol.Open{}, err
+	}
+	o.PublicationPlan, err = n.image.UpdateRoot(&o, child)
+	if err != nil || o.PublicationPlan == root {
+		return o, err
+	}
+	raw, err := json.Marshal(&h)
+	if err != nil {
+		return protocol.Open{}, err
+	}
+	if n.l1Archive != nil {
+		seen, err := n.l1Archive.CandidateSeen(n.source.parentRoot, root)
+		if err != nil {
+			return protocol.Open{}, err
+		}
+		return o, n.l1Archive.AcceptWitness(n.source.parent, n.source.parentRoot, o.PublicationPlan, raw, func(a l1source.Anchor) (common.Hash, error) { return n.image.UpdateRoot(&o, a) }, seen)
+	}
+	child.AuthenticationVersion = common.Hash(n.image.Schedule.Rules(o.ProtocolVersion).AuthenticationVersion)
+	input, err := n.image.AnchorBytes(child)
+	if err != nil {
+		return protocol.Open{}, err
+	}
+	return o, storage.StoreSource(n.cl, n.source.parentRoot, o.PublicationPlan, o.PublicationPlan, input, raw)
 }
 
 func (n *Node) haltSource(h *l1source.History) error {
@@ -335,8 +383,8 @@ func (n *Node) haltSource(h *l1source.History) error {
 
 // SourceStatus distinguishes the CL-published anchor from the projection installed in EL.
 type SourceStatus struct {
-	Published, Applied                         common.Hash
-	BeaconSlot, ExecutionNumber, ExecutionTime uint64
+	Published, Applied                           common.Hash
+	BeaconSlot, ExecutionNumber, L1ExecutionTime uint64
 }
 
 func (n *History) SourceStatus() SourceStatus { return n.sourceStatus }

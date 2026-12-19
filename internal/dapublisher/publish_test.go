@@ -47,7 +47,7 @@ func TestPublicationVector(t *testing.T) {
 	source, err := jsonfile.Read[struct {
 		Manifest            da.BatchManifest
 		BlobVersionedHashes []common.Hash
-	}]("spec/testvectors/da/maximum-record-openings.json")
+	}]("spec/testvectors/da/maximum-record-blobs.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +65,7 @@ func TestPublicationVector(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	txData, err := contract.Pack("publishDA", source.Manifest, offset, proof)
+	txData, err := contract.Pack("publishDA", source.Manifest.Packed(), offset, proof)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func TestPublicationVector(t *testing.T) {
 		t.Fatal("archive accepted publication with the wrong position")
 	}
 	proof[0][0] ^= 1
-	wrong, err := contract.Pack("publishDA", source.Manifest, offset, proof)
+	wrong, err := contract.Pack("publishDA", source.Manifest.Packed(), offset, proof)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +218,7 @@ type versionReceiptRPC struct {
 	external   *types.Transaction
 	pending    *types.Transaction
 	logs       []types.Log
-	profile    common.Hash
+	instance   common.Hash
 }
 
 func (p *versionReceiptRPC) SendRawTransaction(raw hexutil.Bytes) (common.Hash, error) {
@@ -301,6 +301,13 @@ func (p *versionReceiptRPC) GetTransactionReceipt(h common.Hash) (json.RawMessag
 	return json.Marshal(p.receipts[h])
 }
 
+func (p *versionReceiptRPC) GetCode(address common.Address, at rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
+	if address != (common.Address{3}) || at.BlockHash == nil {
+		return nil, errors.New("expected proxy code at the pinned execution block")
+	}
+	return hexutil.Bytes{7}, nil
+}
+
 func (p *versionReceiptRPC) Call(call struct{ Input hexutil.Bytes }, _ json.RawMessage) hexutil.Bytes {
 	if len(call.Input) > 4 {
 		if len(p.logs) > 0 {
@@ -308,8 +315,8 @@ func (p *versionReceiptRPC) Call(call struct{ Input hexutil.Bytes }, _ json.RawM
 		}
 		return common.Hash{}.Bytes()
 	}
-	if p.profile != (common.Hash{}) && bytes.Equal(call.Input, crypto.Keccak256([]byte("settlementProfile()"))[:4]) {
-		return p.profile.Bytes()
+	if p.instance != (common.Hash{}) && bytes.Equal(call.Input, crypto.Keccak256([]byte("settlementInstance()"))[:4]) {
+		return p.instance.Bytes()
 	}
 	return common.Hash{17}.Bytes()
 }
@@ -383,14 +390,24 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	}
 	view := settlementView{Chain: params.AllDevChainProtocolChanges, Head: header, Network: common.Hash{17}}
 	view.Address, view.ChainID, view.GenesisHash = to, chain.String(), header.Hash()
-	view.Instance, view.Profile = common.Hash{17}, common.Hash{17}
+	view.Instance = common.Hash{17}
+	view.ProxyCodeHash = crypto.Keccak256Hash([]byte{7})
 	if _, err = view.verifySigningEndpoint(ctx, client); err != nil {
 		t.Fatal(err)
 	}
-	wrong := view
-	wrong.Profile[0] ^= 1
-	if _, err = wrong.verifySigningEndpoint(ctx, client); err == nil {
-		t.Fatal("misrouted publication")
+	for _, field := range []string{"proxy code", "instance", "network"} {
+		wrong := view
+		switch field {
+		case "proxy code":
+			wrong.ProxyCodeHash[0] ^= 1
+		case "instance":
+			wrong.Instance[0] ^= 1
+		case "network":
+			wrong.Network[0] ^= 1
+		}
+		if _, err = wrong.verifySigningEndpoint(ctx, client); err == nil {
+			t.Fatal("accepted misrouted publication", field)
+		}
 	}
 	keyfile, password := filepath.Join(dir, "key.json"), filepath.Join(dir, "password")
 	if err = keystore.Save(keyfile, key, []byte("test"), keystore.LightKDFParams()); err != nil {
@@ -423,11 +440,11 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	call, err := contract.Pack(publishDAMethod, manifest, uint32(0), proof)
+	call, err := contract.Pack(publishDAMethod, manifest.Packed(), uint32(0), proof)
 	if err != nil {
 		t.Fatal(err)
 	}
-	intent := txmanager.Intent{Purpose: publishDAMethod, Authorization: common.Hash{1}, Profile: view.Profile, Publication: &txmanager.Publication{Network: view.Network, Target: view.Key(), BatchID: id, Commitment: hashes[0]}}
+	intent := txmanager.Intent{Purpose: publishDAMethod, Authorization: common.Hash{1}, Publication: &txmanager.Publication{Network: view.Network, Target: view.Key(), BatchID: id, Commitment: hashes[0]}}
 	var revoked atomic.Bool
 	authorize := func(context.Context, txmanager.View, txmanager.Intent, *types.Transaction) (*txmanager.SpendingApproval, error) {
 		if revoked.Load() {
@@ -536,6 +553,18 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	old, e := r.Versions[0].Request()
 	if e != nil || !reflect.DeepEqual(old.BlobTxSidecar(), sidecar) {
 		t.Fatal("sidecar unavailable", e)
+	}
+	if _, err := m.Cancel(ctx, v, nonce, r.ID, common.Hash{8}, big.NewInt(5), big.NewInt(5)); err == nil || backend.broadcasts != 0 {
+		t.Fatal("self-cancelled a reserved blob publication", err)
+	}
+	changed := intent
+	wrongTarget := view.SettlementTarget
+	wrongTarget.Instance[0] ^= 1
+	position := *intent.Publication
+	position.Target = wrongTarget.Key()
+	changed.Publication = &position
+	if _, err := m.Submit(ctx, v, changed, old, false); !errors.Is(err, txmanager.ErrBusy) || backend.broadcasts != 0 {
+		t.Fatal("reused an outstanding nonce for a different settlement instance", err)
 	}
 	revoked.Store(true)
 	if _, e = m.Submit(ctx, v, intent, old, false); e == nil || backend.broadcasts != 0 {
@@ -2358,9 +2387,9 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if _, err := a.manager.Submit(ctx, v, intent, build(2), false); !errors.Is(err, txmanager.ErrArchive) {
 			t.Fatal(err)
 		}
-		defer func() { backend.profile = common.Hash{}; backend.logs = nil }()
-		a.view.Profile[0] ^= 1
-		backend.profile = a.view.Profile
+		defer func() { backend.instance = common.Hash{}; backend.logs = nil }()
+		a.view.Instance[0] ^= 1
+		backend.instance = a.view.Instance
 		backend.logs = nil
 		a.TaskDirectory = t.TempDir()
 		monitor, err := telemetry.StartWorker("", filepath.Join(a.JournalRoot, "status.json"), "publisher")
@@ -2584,7 +2613,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		data, err := contract.Pack(publishDAMethod, batch, uint32(0), proof)
+		data, err := contract.Pack(publishDAMethod, batch.Packed(), uint32(0), proof)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -3095,16 +3124,16 @@ func TestPublishDevelopmentEL(t *testing.T) {
 		t.Skip("no isolated EL deployment")
 	}
 	route, err := jsonfile.Read[struct {
-		Network, GenesisHash, Instance, SettlementProfile common.Hash
-		Address                                           common.Address
-		Execution                                         string
+		Network, GenesisHash, Instance, ProxyCodeHash common.Hash
+		Address                                       common.Address
+		Execution                                     string
 	}](path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	view := settlementView{Network: route.Network, Chain: params.AllDevChainProtocolChanges}
 	view.Address, view.ChainID, view.GenesisHash = route.Address, "754157", route.GenesisHash
-	view.Instance, view.Profile = route.Instance, route.SettlementProfile
+	view.Instance, view.ProxyCodeHash = route.Instance, route.ProxyCodeHash
 	cfg, err := jsonfile.Strict[Configuration](os.Getenv("METIS_DA_ANVIL_CONFIG"))
 	if err != nil {
 		t.Fatal(err)

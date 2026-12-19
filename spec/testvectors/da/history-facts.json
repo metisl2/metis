@@ -1,0 +1,42 @@
+{
+  "Network": "0x1b6ab2a01d77b26f94c66f734305c0bd1ceaf3c03804cd7dd0d93ca2677319ba",
+  "EthereumGenesis": "0x564ccaf7594d66b1eaaea24fe01f0585bf52ee70852af4eac0cc4b04711cd0e2",
+  "Batches": [
+    {
+      "Facts": [
+        {
+          "Slot": 255,
+          "BeaconRoot": "0x52b9e0c48e650b03e152f654974f44c2fc54d70ba9b88a0a9d77a44a6de5e6ec",
+          "ExecutionHash": "0x3e7f3c65d664edd9680a6538c75e3b0a3c163c58ecbb1d3287049c4d7c03e34e"
+        },
+        {
+          "Slot": 2,
+          "BeaconRoot": "0x354d3822b45c9f212516cda31d12cffb345bc738a7f407b670cc3dc4a69732e2",
+          "ExecutionHash": "0xad302c942be718dc76be579e4d97db9dfb92b4e2d5cb22f874ad1a02f63ebf31"
+        },
+        {
+          "Slot": 2,
+          "BeaconRoot": "0x354d3822b45c9f212516cda31d12cffb345bc738a7f407b670cc3dc4a69732e2",
+          "ExecutionHash": "0xad302c942be718dc76be579e4d97db9dfb92b4e2d5cb22f874ad1a02f63ebf31"
+        }
+      ],
+      "Authentication": "0x1d38304e5f09e17b9b62acbacf720df6b2166e4bfc4659e21948e44e69f08c75"
+    },
+    {
+      "Facts": [
+        {
+          "Slot": 256,
+          "BeaconRoot": "0x30cebfddcb4801e6345a4244766cfad1378809151cdc1bea5423e549c74ef1e9",
+          "ExecutionHash": "0x70aaa7b76931c4db987d6bf279d36043e1147e932cf9b8a48bdf36e34c16dcd4"
+        },
+        {
+          "Slot": 255,
+          "BeaconRoot": "0x52b9e0c48e650b03e152f654974f44c2fc54d70ba9b88a0a9d77a44a6de5e6ec",
+          "ExecutionHash": "0x3e7f3c65d664edd9680a6538c75e3b0a3c163c58ecbb1d3287049c4d7c03e34e"
+        }
+      ],
+      "Authentication": "0xcafa5eed9140def286e1978dac5a79d126fd656bdd8bb1f9ee13c5365ead813e"
+    }
+  ],
+  "Union": "0xde47934e90a34d014cd2ed39130da8dbe1e78878e24f3e9bb4c5b1f4035ef350"
+}

@@ -59,10 +59,10 @@ func (s *service) serveAdmin(ctx context.Context, port int) (func(), error) {
 	pins := http.NewCrossOriginProtection().Handler(http.HandlerFunc(s.signaturePin))
 	mux.Handle("PUT /signature-pins/{owner}/{from}/{to}", pins)
 	mux.Handle("DELETE /signature-pins/{owner}", pins)
-	mux.HandleFunc("GET /signature-coverage/{batch}", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /signature-coverage/{commitment}", func(w http.ResponseWriter, r *http.Request) {
 		var id common.Hash
-		if err := id.UnmarshalText([]byte(r.PathValue("batch"))); err != nil {
-			http.Error(w, "invalid BatchID", http.StatusBadRequest)
+		if err := id.UnmarshalText([]byte(r.PathValue("commitment"))); err != nil {
+			http.Error(w, "invalid BatchCommitment", http.StatusBadRequest)
 			return
 		}
 		receipt, err := s.node.History().SignatureArchiveReceipt(id)

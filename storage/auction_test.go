@@ -87,7 +87,7 @@ func TestOrphanSigningSlot(t *testing.T) {
 			case protocol.BidSigning:
 				// An earlier valid quote must not cover a different amount.
 				prior := NewSigningSlot(purpose, 1, protocol.FirstAttempt, 9)
-				if _, err := prior.Reserve(db, common.Hash{}, common.Hash{2}, []byte{9}, nil, false); err != nil {
+				if _, err := prior.Reserve(db, common.Hash{}, common.Hash{2}, []byte{9}, nil, false, nil); err != nil {
 					t.Fatal(err)
 				}
 				slot = NewSigningSlot(purpose, 1, protocol.FirstAttempt, 10)
@@ -114,7 +114,7 @@ func TestOrphanSigningSlot(t *testing.T) {
 			if _, _, err := slot.ReadIntent(db); !errors.Is(err, ErrConflictingSigningIntent) {
 				t.Fatal("missed orphan signature", err)
 			}
-			if fresh, err := slot.Reserve(db, common.Hash{}, common.Hash{1}, []byte{1}, nil, false); fresh || !errors.Is(err, ErrConflictingSigningIntent) {
+			if fresh, err := slot.Reserve(db, common.Hash{}, common.Hash{1}, []byte{1}, nil, false, nil); fresh || !errors.Is(err, ErrConflictingSigningIntent) {
 				t.Fatal("accepted replacement", err)
 			}
 			if exists, err := db.Has(slot.intentKey()); err != nil || exists {

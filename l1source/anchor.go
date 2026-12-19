@@ -15,6 +15,8 @@ import (
 	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/params"
+
+	"github.com/metisl2/metis/protocol"
 )
 
 const (
@@ -138,6 +140,7 @@ type Candidate struct {
 }
 
 type Anchor struct {
+	AuthenticationVersion                   common.Hash
 	Observation, Finality, Execution, State common.Hash
 	Number, Time, BeaconSlot                uint64
 	BaseFee, BlobFee                        *big.Int
@@ -209,7 +212,8 @@ func Authenticate(a Authority, c Evidence) (Anchor, error) {
 		return out, errors.New("historical fee exceeds uint256")
 	}
 	return Anchor{
-		Observation: observed.Hash(), Finality: finalized.Hash(), BeaconSlot: finalized.Slot, ForkVersion: a.forkVersion(finalized.Slot),
+		AuthenticationVersion: common.Hash(protocol.V1Rules().AuthenticationVersion),
+		Observation:           observed.Hash(), Finality: finalized.Hash(), BeaconSlot: finalized.Slot, ForkVersion: a.forkVersion(finalized.Slot),
 		Execution: execution, State: h.Root, Number: h.Number.Uint64(), Time: h.Time, BaseFee: new(big.Int).Set(h.BaseFee), BlobFee: blobFee,
 	}, nil
 }

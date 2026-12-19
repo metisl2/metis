@@ -201,13 +201,13 @@ func TestRejectGenesisInputs(t *testing.T) {
 		edit       func(*Manifest)
 	}{
 		{"bond below minimum", "genesis bond below minimum", func(m *Manifest) { setAllBonds(m, m.MinBondGwei-1) }},
-		{"jail duration outside profile", "genesis duration outside profile range", func(m *Manifest) { m.Economics.JailSeconds = state.MaxDurationSeconds + 1 }},
-		{"principal delay outside profile", "genesis duration outside profile range", func(m *Manifest) { m.Economics.WithdrawalDelaySeconds = state.MaxDurationSeconds + 1 }},
+		{"jail duration outside protocol range", "genesis duration outside protocol range", func(m *Manifest) { m.Economics.JailSeconds = state.MaxDurationSeconds + 1 }},
+		{"principal delay outside protocol range", "genesis duration outside protocol range", func(m *Manifest) { m.Economics.WithdrawalDelaySeconds = state.MaxDurationSeconds + 1 }},
 		{"missing operations owner", "missing genesis role", func(m *Manifest) { m.OperationsVaultOwner = common.Address{} }},
 		{"missing key reveal fee", "invalid genesis key reveal fee or timeout", func(m *Manifest) { m.KeyRevealDAFeeWei = nil }},
 		{"zero key reveal timeout", "invalid genesis key reveal fee or timeout", func(m *Manifest) { m.Economics.KeyRevealTimeout = 0 }},
 		{"one-height key reveal timeout", "invalid genesis key reveal fee or timeout", func(m *Manifest) { m.Economics.KeyRevealTimeout = 1 }},
-		{"key reveal timeout outside profile", "invalid genesis key reveal fee or timeout", func(m *Manifest) {
+		{"key reveal timeout outside protocol range", "invalid genesis key reveal fee or timeout", func(m *Manifest) {
 			m.Economics.KeyRevealTimeout = state.MaxKeyRevealTimeout + 1
 		}},
 		{"no positive bid", "invalid genesis auction parameters", func(m *Manifest) { m.MaxBidGwei = 0 }},
@@ -345,7 +345,7 @@ func TestRejectInvalidCommittedPredeploy(t *testing.T) {
 			}
 			i.Commitments.ExecutionStateRoot = b.Root()
 			i.Commitments.ExecutionBlockHash = b.Hash()
-			configRoot, err := protocol.HashTreeRoot(&development.ExecutionConfig)
+			configRoot, err := protocol.HashTreeRoot(&initialExecutionConfig)
 			if err != nil {
 				t.Fatal(err)
 			}

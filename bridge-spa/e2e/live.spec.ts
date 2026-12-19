@@ -357,7 +357,7 @@ test("browser transfers all fresh assets and generic calls through the persisten
             const tree = bridgeTreeID({
               sourceDomain: instance.domain,
               outboxInstanceId: instance.id,
-              commitmentVersion: 1,
+              bridgeVersion: instance.bridgeVersion,
               epochCapacity: capacity,
             });
             for (const epoch of [0n, entry.message.sourceNonce / capacity]) {

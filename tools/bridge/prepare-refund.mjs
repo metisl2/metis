@@ -18,7 +18,7 @@ if (
   );
 const cfg = JSON.parse(readFileSync(routePath));
 const system = JSON.parse(
-  readFileSync(new URL("../../genesis/profile.json", import.meta.url)),
+  readFileSync(new URL("../../spec/protocol/v1.json", import.meta.url)),
 ).SystemAddresses;
 const l1 = createPublicClient({ transport: http(cfg.l1RPC) }),
   l2 = createPublicClient({ transport: http(cfg.l2RPC) });

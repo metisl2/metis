@@ -33,7 +33,7 @@ type CanonicalSettlement struct {
 }
 
 func (c CanonicalSettlement) Target() da.SettlementTarget {
-	return da.SettlementTarget{ChainID: c.ChainID, GenesisHash: c.GenesisHash, Address: c.Address, Instance: c.Instance, Profile: c.SettlementProfile}
+	return da.SettlementTarget{ChainID: c.ChainID, GenesisHash: c.GenesisHash, Address: c.Address, Instance: c.Instance}
 }
 
 // ReadCanonicalSettlement selects the configured CL/EL pair's live canonical
@@ -47,7 +47,7 @@ func ReadCanonicalSettlement(ctx context.Context, path string, image *genesis.Im
 	if err != nil {
 		return cut, err
 	}
-	r := route{config.routeIdentity}
+	r := route{routeIdentity: config.routeIdentity}
 	if err := r.validateSettlement(image); err != nil {
 		return cut, err
 	}
@@ -123,7 +123,7 @@ func (c CanonicalSettlement) Recheck(ctx context.Context, el *ethclient.Client, 
 	if height == c.Accepted.H {
 		return height != 0 && c.AcceptedID == id, c.Canonical(ctx, el)
 	}
-	key := checkpoint.AcceptedProofSlots(height)[6]
+	key := checkpoint.AcceptedHeightSlot(height)
 	at := c.ExecutionHead.Hash()
 	raw, err := rpcCall(ctx, el, "eth_getStorageAt", c.Address, key, rpc.BlockNumberOrHashWithHash(at, true))
 	if err != nil {
@@ -147,7 +147,8 @@ func (c CanonicalSettlement) Recheck(ctx context.Context, el *ethclient.Client, 
 
 // Record reads an exact, recomputed record in the same canonical view as the head.
 func (c CanonicalSettlement) Record(ctx context.Context, el *ethclient.Client, height uint64) (checkpoint.VerifiedAccepted, common.Hash, error) {
-	r := route{routeIdentity{AcceptedRoute: c.AcceptedRoute}}
+	var r route
+	r.AcceptedRoute = c.AcceptedRoute
 	return r.acceptedAt(ctx, el, c.ExecutionHead.Hash(), height)
 }
 
@@ -164,7 +165,8 @@ func (c CanonicalSettlement) Current(ctx context.Context, el *ethclient.Client) 
 	if tip.Hash() == c.ExecutionHead.Hash() {
 		return nil
 	}
-	r := route{routeIdentity{AcceptedRoute: c.AcceptedRoute}}
+	var r route
+	r.AcceptedRoute = c.AcceptedRoute
 	_, id, err := r.accepted(ctx, el, tip.Hash())
 	if err != nil {
 		return err

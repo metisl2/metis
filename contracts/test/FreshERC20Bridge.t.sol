@@ -345,10 +345,10 @@ contract FreshERC20BridgeTest is AssetLifecycleFixture {
             address(escrow)
         );
         B.SourceDomain memory e2m = B.SourceDomain(
-            block.chainid, ethereum, block.chainid, metis, bytes32(uint256(3)), 1, 1, B.Direction.EthereumToMetis
+            block.chainid, ethereum, block.chainid, metis, bytes32(uint256(3)), 1, B.Direction.EthereumToMetis
         );
         B.SourceDomain memory m2e = B.SourceDomain(
-            block.chainid, metis, block.chainid, ethereum, bytes32(uint256(4)), 1, 1, B.Direction.MetisToEthereum
+            block.chainid, metis, block.chainid, ethereum, bytes32(uint256(4)), 1, B.Direction.MetisToEthereum
         );
         deployCodeTo("AssetSourceFixture", abi.encode(e2m, l1Registry, escrow), address(hub));
         deployCodeTo("AssetSourceFixture", abi.encode(m2e, l2Registry, escrow), address(outbox));

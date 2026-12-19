@@ -51,7 +51,7 @@ func (a Archive) Export(ctx context.Context, trust Trust, reg checkpoint.Registr
 	if err := s.CaptureNative(native); err != nil {
 		return nil, err
 	}
-	if err := a.capturePublicKeys(s, h.H); err != nil {
+	if err := a.capturePublicKeys(s); err != nil {
 		return nil, err
 	}
 	if err = a.CollectSources(&s.Base, h.H); err != nil {
@@ -80,7 +80,7 @@ func (a Archive) Export(ctx context.Context, trust Trust, reg checkpoint.Registr
 	return s, err
 }
 
-func (a Archive) capturePublicKeys(s *Snapshot, height uint64) error {
+func (a Archive) capturePublicKeys(s *Snapshot) error {
 	keys, err := s.RegisteredKeys()
 	if err != nil {
 		return err
@@ -94,20 +94,17 @@ func (a Archive) capturePublicKeys(s *Snapshot, height uint64) error {
 		s.PublicKeys = append(s.PublicKeys, PublicKeyOpening{key, raw})
 		registered[key.KeyID] = true
 	}
-	pending, err := s.PendingKeyIDs()
+	pending, err := s.PendingKeyIDs(a.Image.Schedule)
 	if err != nil {
 		return err
 	}
-	profile, _ := a.Image.ProfilesAt(height + 1)
-	if protocol.SignaturePolicyFor(profile).Allows(protocol.MLDSA65Algorithm) {
-		for id := range pending {
-			if registered[id] {
-				continue
-			}
-			key := protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, KeyID: id}
-			if raw, err := a.History.PublicKey(key); err == nil {
-				s.PendingPublicKeys = append(s.PendingPublicKeys, PublicKeyOpening{key, raw})
-			}
+	for id := range pending {
+		if registered[id] {
+			continue
+		}
+		network := protocol.NetworkInstanceID(a.Image.NetworkInstanceID())
+		if key, err := protocol.ResolveHistoricalKey(network, id, a.History.PublicKey); err == nil {
+			s.PendingPublicKeys = append(s.PendingPublicKeys, PublicKeyOpening{key.Record(network), key.PublicKey})
 		}
 	}
 	slices.SortFunc(s.PendingPublicKeys, func(a, b PublicKeyOpening) int {

@@ -234,14 +234,14 @@ contract FundedRequestTest is Test {
             for (uint64 i; i < 16; ++i) {
                 Request memory r = abi.decode(items[i], (Request));
                 assertEq(r.sequence, 16 * batch + i + 1);
-                assertEq(r.schema, bytes32("METIS_REQUEST_KEY_REVEAL"));
+                assertEq(r.enqueuedExecutionTime, block.timestamp);
             }
         }
         assertEq(hub.exported(), 128);
         assertEq(hub.request(RequestKind.Exit, 0, address(0), 0), 129);
         vm.prank(SYSTEM_CALLER);
         bytes[] memory next = hub.dequeue();
-        assertEq(abi.decode(next[0], (Request)).schema, hub.requestSchema());
+        assertEq(abi.decode(next[0], (Request)).enqueuedExecutionTime, block.timestamp);
     }
 
     function testNominationAdmission() external {
@@ -736,7 +736,7 @@ contract KeyRevealFeeTest is Test {
         bytes[] memory prefix = HUB.dequeue();
         assertEq(prefix[0].length, 512);
         Request memory r = abi.decode(prefix[0], (Request));
-        assertEq(r.schema, bytes32("METIS_REQUEST_KEY_REVEAL"));
+        assertEq(r.enqueuedExecutionTime, block.timestamp);
         assertEq(uint8(r.kind), 8);
         assertEq(r.applicant, applicant);
         assertEq(r.recipient, sponsor);

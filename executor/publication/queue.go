@@ -27,7 +27,7 @@ type candidate struct {
 }
 
 func collectKey(t Task) []byte {
-	return []byte(fmt.Sprintf("collect/%s/%s/%020d", t.Manifest.Profile, t.Manifest.Tree, t.Manifest.Epoch))
+	return []byte(fmt.Sprintf("collect/%d/%s/%020d", t.Manifest.TileFormatVersion, t.Manifest.Tree, t.Manifest.Epoch))
 }
 
 func jobKey(t Task) []byte       { return []byte("frozen/" + t.Manifest.RootRef.Hex()) }

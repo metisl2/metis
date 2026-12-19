@@ -17,6 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/params/forks"
 	"github.com/ethereum/go-ethereum/triedb"
 
 	"github.com/metisl2/metis/execution"
@@ -25,6 +26,34 @@ import (
 	"github.com/metisl2/metis/protocol"
 	cl "github.com/metisl2/metis/state"
 )
+
+func TestExecutionForkAcrossConsensusOnlyResults(t *testing.T) {
+	// No NORMAL occurred between these two activations. V2 changes the
+	// geth fork, V3 retains it. Both must be checked from the last EL time.
+	rules := protocol.V1Rules()
+	rules.ExecutionFork = forks.Bogota
+	schedule, err := protocol.NewSchedule(1, 990, []protocol.ProtocolUpgrade{
+		{Timestamp: 1000, Version: 2}, {Timestamp: 1100, Version: 3},
+	}, protocol.RuleTransition{From: 1, To: 2, Rules: rules}, protocol.RuleTransition{From: 2, To: 3, Rules: rules})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := *params.AllDevChainProtocolChanges
+	config.AmsterdamTime = new(uint64)
+	config.BogotaTime = new(uint64(1000))
+	parent := &types.Header{Time: 990}
+	release := execution.Release{Schedule: schedule}
+	if _, err := release.ExecutionUpgrades(&config, parent, 1105); err != nil {
+		t.Fatal(err)
+	}
+	// The parent and target agree even with this late activation. Checking
+	// only those endpoints would miss the wrong V2 execution environment.
+	config.BogotaTime = new(uint64(1100))
+	_, err = release.ExecutionUpgrades(&config, parent, 1105)
+	if config.LatestFork(parent.Time) != forks.Amsterdam || config.LatestFork(1105) != forks.Bogota || err == nil {
+		t.Fatal("failed to distinguish a skipped intermediate fork")
+	}
+}
 
 func TestCandidateTransactions(t *testing.T) {
 	img := testgenesis.Approved(t)
@@ -169,16 +198,10 @@ func TestCandidateTransactions(t *testing.T) {
 		t.Fatal("unchanged INHERIT projection executed L1Origin code")
 	}
 	t.Run("parent Hub identity", func(t *testing.T) {
-		for _, field := range []string{"runtime", "layout"} {
-			parentState := db.Copy()
-			if field == "runtime" {
-				parentState.SetCode(frozen.Hub, []byte{0}, tracing.CodeChangeUnspecified)
-			} else {
-				parentState.SetState(frozen.Hub, common.Hash{31: execution.HubLayoutSlot}, common.Hash{})
-			}
-			if candidate, err := execution.ExecuteNormal(t.Context(), bc, parent, parentState, h, nil, frozen, false); candidate != nil || err == nil || err.Error() != "unapproved Hub runtime or storage layout" {
-				t.Fatalf("parent Hub %s mismatch: %v", field, err)
-			}
+		parentState := db.Copy()
+		parentState.SetCode(frozen.Hub, []byte{0}, tracing.CodeChangeUnspecified)
+		if candidate, err := execution.ExecuteNormal(t.Context(), bc, parent, parentState, h, nil, frozen, false); candidate != nil || err == nil || err.Error() != "unapproved Hub runtime" {
+			t.Fatalf("parent Hub runtime mismatch: %v", err)
 		}
 	})
 	mismatch := frozen

@@ -1,16 +1,11 @@
 use alloy_primitives::hex;
-use metis_protocol::{
-    BlockID, BlockIDDomain, BlockSigningDomain, Hash, HeaderRoot, SignDigest, derive_block_id,
-    derive_sign_digest,
-};
+use metis_protocol::{BlockID, Hash, HeaderRoot, SignDigest, derive_block_id, derive_sign_digest};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
 struct Vector {
     name: String,
     header_root: String,
-    block_id_domain: String,
-    block_signing_domain: String,
     block_id: String,
     sign_digest: String,
 }
@@ -29,13 +24,13 @@ fn block_digests() {
     for v in vectors {
         let root = HeaderRoot(parse(&v.header_root));
         assert_eq!(
-            derive_block_id(root, BlockIDDomain(parse(&v.block_id_domain))),
+            derive_block_id(root),
             BlockID(parse(&v.block_id)),
             "{}",
             v.name
         );
         assert_eq!(
-            derive_sign_digest(root, BlockSigningDomain(parse(&v.block_signing_domain))),
+            derive_sign_digest(root),
             SignDigest(parse(&v.sign_digest)),
             "{}",
             v.name
@@ -71,39 +66,21 @@ fn result_header_vector() {
     let v: serde_json::Value =
         serde_json::from_str(include_str!("../../../spec/testvectors/result-header.json")).unwrap();
     let h = Header {
-        network_id: [1; 32],
+        network_instance_id: [1; 32],
         kind: 2,
         height: 3,
         time: 6,
+        execution_time: 5,
         parent_id: [7; 32],
         consensus_root: [9; 32],
         execution_hash: [11; 32],
         body_root: [12; 32],
     };
     let wire = h.as_ssz_bytes();
-    assert_eq!(wire.len(), 177);
+    assert_eq!(wire.len(), 185);
     assert_eq!(hex::encode(wire), v["ssz"]);
     let root = HeaderRoot(Hash(h.tree_hash_root().0));
     assert_eq!(hex::encode(root.0.0), v["header_root"]);
-    let domain = |tag: &[u8]| {
-        let mut bytes = [0; 32];
-        bytes[..tag.len()].copy_from_slice(tag);
-        Hash(bytes)
-    };
-    assert_eq!(
-        hex::encode(
-            derive_block_id(root, BlockIDDomain(domain(b"METIS_BLOCK_ID")))
-                .0
-                .0
-        ),
-        v["block_id"]
-    );
-    assert_eq!(
-        hex::encode(
-            derive_sign_digest(root, BlockSigningDomain(domain(b"METIS_BLOCK_SIGN")))
-                .0
-                .0
-        ),
-        v["sign_digest"]
-    );
+    assert_eq!(hex::encode(derive_block_id(root).0.0), v["block_id"]);
+    assert_eq!(hex::encode(derive_sign_digest(root).0.0), v["sign_digest"]);
 }

@@ -25,6 +25,53 @@ const (
 )
 
 const signingParentPrefix = "signing-parent/"
+const bidOpenPrefix = "bid-open/"
+
+// BidOpen is the Sequencer's original context for every quote of an Attempt.
+// A Bid commits to the AuctionID, which cannot recover the execution time.
+type BidOpen struct {
+	Open protocol.Open
+	Plan []byte `ssz-max:"1024"`
+}
+
+func ReadBidOpen(db ethdb.KeyValueReader, height, attempt uint64) (*BidOpen, error) {
+	raw, err := readOptional(db, auctionKey(bidOpenPrefix, height, attempt))
+	if err != nil || raw == nil {
+		return nil, err
+	}
+	return decodeBidOpen(raw, height, attempt)
+}
+
+func decodeBidOpen(raw []byte, height, attempt uint64) (*BidOpen, error) {
+	var saved BidOpen
+	if err := protocol.UnmarshalSSZ(&saved, raw); err != nil || saved.Open.Height != height || saved.Open.Attempt != attempt {
+		return nil, errors.Join(ErrConflictingSigningIntent, err)
+	}
+	return &saved, nil
+}
+
+// BidOpens reads pending Attempts without fetching their candidate payloads.
+func BidOpens(db ethdb.Iteratee, height uint64) iter.Seq2[*BidOpen, error] {
+	return func(yield func(*BidOpen, error) bool) {
+		prefix := binary.BigEndian.AppendUint64([]byte(bidOpenPrefix), height)
+		it := db.NewIterator(prefix, nil)
+		defer it.Release()
+		for it.Next() {
+			scope := it.Key()[len(prefix):]
+			if len(scope) != 8 {
+				yield(nil, ErrConflictingSigningIntent)
+				return
+			}
+			open, err := decodeBidOpen(it.Value(), height, binary.BigEndian.Uint64(scope))
+			if !yield(open, err) || err != nil {
+				return
+			}
+		}
+		if err := it.Error(); err != nil {
+			yield(nil, err)
+		}
+	}
+}
 
 func signingParentKey(height uint64) []byte {
 	return binary.BigEndian.AppendUint64([]byte(signingParentPrefix), height)
@@ -70,7 +117,7 @@ func (s SigningSlot) ForgetUnsigned(db ethdb.KeyValueStore) error {
 	return db.SyncKeyValue()
 }
 
-func (s SigningSlot) Reserve(db ethdb.KeyValueStore, parent, requestID common.Hash, body, materials []byte, recordUnsigned bool) (bool, error) {
+func (s SigningSlot) Reserve(db ethdb.KeyValueStore, parent, requestID common.Hash, body, materials []byte, recordUnsigned bool, bid *BidOpen) (bool, error) {
 	height := binary.BigEndian.Uint64(s.key[1:])
 	if err := CheckSigningParent(db, height, parent); err != nil {
 		return false, err
@@ -82,39 +129,59 @@ func (s SigningSlot) Reserve(db ethdb.KeyValueStore, parent, requestID common.Ha
 	if err != nil {
 		return false, err
 	}
-	if prior == nil {
-		value := append(intent, materials...)
-		b := db.NewBatch()
-		defer b.Close()
-		if err := b.Put(s.intentKey(), value); err != nil {
+	var openKey, openBytes []byte
+	if bid != nil {
+		openKey = auctionKey(bidOpenPrefix, height, bid.Open.Attempt)
+		openBytes, err = protocol.MarshalSSZ(bid)
+		if err != nil {
 			return false, err
 		}
-		if err := b.Put(signingParentKey(height), parent[:]); err != nil {
+		saved, err := readOptional(db, openKey)
+		if err != nil {
 			return false, err
 		}
-		// The empty journal exists exactly when a new Open is reserved.
-		// Resuming an intent must never recreate a lost total.
-		if s.key[0] == byte(protocol.OpenSigning) {
-			if err := stageNewBidJournal(db, b, body); err != nil {
-				return false, err
-			}
+		if (saved != nil || prior != nil) && !bytes.Equal(saved, openBytes) {
+			return false, ErrConflictingSigningIntent
 		}
-		if recordUnsigned {
-			if err := b.Put(s.unsignedKey(), []byte{}); err != nil {
-				return false, err
-			}
-		}
-		if err := b.Write(); err != nil {
-			return false, err
-		}
-		return true, db.SyncKeyValue()
 	}
-	// The fixed request ID, length and signing preimage identify the obligation.
-	// Keep the first recovery material, including its original signature sidecars.
-	if !bytes.HasPrefix(prior, intent) {
-		return false, ErrConflictingSigningIntent
+	if prior != nil {
+		// The fixed request ID, length and signing preimage identify the obligation.
+		// Keep the first recovery material, including its original signature sidecars.
+		if !bytes.HasPrefix(prior, intent) {
+			return false, ErrConflictingSigningIntent
+		}
+		return false, db.SyncKeyValue()
 	}
-	return false, db.SyncKeyValue()
+	value := append(intent, materials...)
+	b := db.NewBatch()
+	defer b.Close()
+	if err := b.Put(s.intentKey(), value); err != nil {
+		return false, err
+	}
+	if err := b.Put(signingParentKey(height), parent[:]); err != nil {
+		return false, err
+	}
+	if bid != nil {
+		if err := b.Put(openKey, openBytes); err != nil {
+			return false, err
+		}
+	}
+	// The empty journal exists exactly when a new Open is reserved.
+	// Resuming an intent must never recreate a lost total.
+	if s.key[0] == byte(protocol.OpenSigning) {
+		if err := stageNewBidJournal(db, b, body); err != nil {
+			return false, err
+		}
+	}
+	if recordUnsigned {
+		if err := b.Put(s.unsignedKey(), []byte{}); err != nil {
+			return false, err
+		}
+	}
+	if err := b.Write(); err != nil {
+		return false, err
+	}
+	return true, db.SyncKeyValue()
 }
 
 func (s SigningSlot) HasSignature(db ethdb.KeyValueReader) (bool, error) {
@@ -179,12 +246,17 @@ func (s SigningSlot) ReadIntentWithID(db ethdb.KeyValueReader) (request common.H
 	return request, raw[8 : 8+size], raw[8+size:], nil
 }
 
+// OpenIntentAttempts includes safely closed rounds and unsigned reservations.
+func OpenIntentAttempts(db ethdb.Iteratee, height uint64) iter.Seq2[uint64, error] {
+	return signingScopes(db, NewSigningSlot(protocol.OpenSigning, height))
+}
+
 // BidIntentQuotes includes reserved revisions even if signing was interrupted.
 func BidIntentQuotes(db ethdb.Iteratee, height, attempt uint64) iter.Seq2[uint64, error] {
 	return signingScopes(db, NewSigningSlot(protocol.BidSigning, height, attempt))
 }
 
-// Bid amounts and Notice rounds sort by big-endian scope, then intent
+// Attempts, Bid amounts and Notice rounds sort by big-endian scope, then intent
 // before signature. Never skip a signature whose matching intent was lost.
 func signingScopes(db ethdb.Iteratee, prefix SigningSlot) iter.Seq2[uint64, error] {
 	return func(yield func(uint64, error) bool) {
@@ -257,7 +329,7 @@ func (s SigningSlot) CompleteRemoteSigning(db ethdb.KeyValueStore, sig protocol.
 // HasSigningResponsibility checks local duties that a historical proof cannot
 // resolve. Retained bid receipts and delivery decisions also bind the signer.
 func HasSigningResponsibility(db ethdb.KeyValueStore, height uint64) (bool, error) {
-	prefixes := [][]byte{signingParentKey(height), attemptKey(height), preparedKey(height), authorizationPrefix(height), deliveryPrefix(height), binary.BigEndian.AppendUint64([]byte(bidReceiptPrefix), height), binary.BigEndian.AppendUint64([]byte(proposalWorkPrefix), height), binary.BigEndian.AppendUint64([]byte(bidJournalPrefix), height)}
+	prefixes := [][]byte{signingParentKey(height), attemptKey(height), preparedKey(height), authorizationPrefix(height), deliveryPrefix(height), binary.BigEndian.AppendUint64([]byte(bidOpenPrefix), height), binary.BigEndian.AppendUint64([]byte(bidReceiptPrefix), height), binary.BigEndian.AppendUint64([]byte(proposalWorkPrefix), height), binary.BigEndian.AppendUint64([]byte(bidJournalPrefix), height)}
 	for _, p := range []string{circuitStartPrefix, circuitJudgmentPrefix, circuitTransmissionPrefix} {
 		prefixes = append(prefixes, append([]byte(p), deliveryPrefix(height)...))
 	}
@@ -307,7 +379,7 @@ func StageRetiredDuties(db ethdb.KeyValueStore, batch ethdb.Batch, r *protocol.R
 	if err := stageCircuitDuties(db, batch, r); err != nil {
 		return err
 	}
-	for _, prefix := range [][]byte{signingParentKey(h), attemptKey(h), preparedKey(h), deliveryPrefix(h), binary.BigEndian.AppendUint64([]byte(proposalWorkPrefix), h), binary.BigEndian.AppendUint64([]byte(bidJournalPrefix), h)} {
+	for _, prefix := range [][]byte{signingParentKey(h), attemptKey(h), preparedKey(h), deliveryPrefix(h), binary.BigEndian.AppendUint64([]byte(bidOpenPrefix), h), binary.BigEndian.AppendUint64([]byte(proposalWorkPrefix), h), binary.BigEndian.AppendUint64([]byte(bidJournalPrefix), h)} {
 		if err := visitRetiredRows(db, batch, prefix, nil); err != nil {
 			return err
 		}
@@ -353,7 +425,7 @@ func CheckJournalTip(db ethdb.KeyValueStore, head uint64) error {
 	if head >= ^uint64(0)-1 {
 		return nil
 	}
-	prefixes := [][]byte{[]byte(signingParentPrefix), []byte(attemptPrefix), []byte(preparedPrefix), []byte(receivedPrefix), []byte(authorizationNamespace), []byte(bidReceiptPrefix), []byte(proposalWorkPrefix), []byte(bidJournalPrefix)}
+	prefixes := [][]byte{[]byte(signingParentPrefix), []byte(attemptPrefix), []byte(preparedPrefix), []byte(receivedPrefix), []byte(authorizationNamespace), []byte(bidOpenPrefix), []byte(bidReceiptPrefix), []byte(proposalWorkPrefix), []byte(bidJournalPrefix)}
 	for _, p := range []string{circuitStartPrefix, circuitJudgmentPrefix, circuitTransmissionPrefix} {
 		prefixes = append(prefixes, []byte(p+receivedPrefix))
 	}

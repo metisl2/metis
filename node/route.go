@@ -25,11 +25,11 @@ func (n *Node) RecoveryRecord(req protocol.RecoveryRequest, peer []byte, now uin
 	}
 	// Installation authenticated these openings against the original parent.
 	// Retained signed history can serve its parties after parent state rotation.
-	network := protocol.NetworkInstanceID(r.Open.Instance)
+	network := protocol.NetworkInstanceID(r.Open.NetworkInstanceID)
 	bidder, validator := r.SignerKeys[0], r.SignerKeys[1]
-	profile, _ := n.image.ProfilesAt(req.Height)
+	version := n.image.Schedule.VersionAt(r.Open.ExecutionTime)
 	authority := consensus.RouteAuthority{
-		Instance: r.Open.Instance, SignaturePolicy: protocol.SignaturePolicyFor(profile), PublicKey: n.PublicKey,
+		Instance: r.Open.NetworkInstanceID, SignaturePolicy: n.image.Schedule.Rules(version).Signing, PublicKey: n.PublicKey,
 		Validator: validator.Record(network), Sequencers: map[uint64]protocol.KeyRecord{
 			r.Winner.Bid.SequencerIndex: bidder.Record(network),
 		},

@@ -74,16 +74,14 @@ func TestResultBodyVectors(t *testing.T) {
 			t.Fatal("different ResultBody root", err)
 		}
 		header := protocol.ResultHeader{
-			NetworkID: hash(5), Kind: v.Kind, Height: 9, Time: v.Start + 2,
+			NetworkInstanceID: hash(5), Kind: v.Kind, Height: 9, Time: v.Start + 2, ExecutionTime: v.Start,
 			ParentID: hash(6), ConsensusRoot: hash(7), ExecutionHash: hash(4), BodyRoot: root,
 		}
 		headerRoot, err := protocol.HashTreeRoot(&header)
 		if err != nil {
 			t.Fatal(err)
 		}
-		var domain protocol.BlockIDDomain
-		copy(domain[:], "METIS_BLOCK_ID")
-		id := protocol.DeriveBlockID(protocol.HeaderRoot(headerRoot), domain)
+		id := protocol.DeriveBlockID(protocol.HeaderRoot(headerRoot))
 		if hex.EncodeToString(id[:]) != v.BlockID {
 			t.Fatal("different BlockID")
 		}

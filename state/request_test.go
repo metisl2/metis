@@ -14,14 +14,14 @@ import (
 
 func TestKeyRevealPolicyClassification(t *testing.T) {
 	network := protocol.NetworkInstanceID{1}
-	state := BidState{Tree: *New(network), KeyRevealTimeout: 256}
+	state := BidState{Schedule: testkeys.Schedule, Tree: *New(network), KeyRevealTimeout: 256}
 	if err := state.storePendingKeySequences(PendingKeySequences{}, 0); err != nil {
 		t.Fatal(err)
 	}
 	reveal := protocol.KeyRevealCommitment{Sequence: 1, Algorithm: 2, KeyID: protocol.ConsensusKeyID(network, 2, []byte{3})}
-	request := protocol.HubRequest{Schema: protocol.RequestSchema, Instance: network, Sequence: reveal.Sequence, Kind: protocol.AppointValidator, EnqueuedHeight: 1,
+	request := protocol.HubRequest{EnqueuedExecutionTime: 1, Instance: network, Sequence: reveal.Sequence, Kind: protocol.AppointValidator, EnqueuedHeight: 1,
 		KeyID: reveal.KeyID, Recipient: [20]byte{1}}
-	ctx := RequestContext{Instance: network, Height: 1, Parent: &state, SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Profile)}
+	ctx := RequestContext{Instance: network, Height: 1, Parent: &state, SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Version)}
 	if _, err := state.consumeRequest(ctx, request, false, new(EndBlockResolution)); err != nil {
 		t.Fatal(err)
 	}
@@ -29,9 +29,9 @@ func TestKeyRevealPolicyClassification(t *testing.T) {
 	if err := ctx.AuthenticateKeyRevealCommitments([]protocol.KeyRevealCommitment{reveal}, nil); !errors.Is(err, ErrInvalidKeyReveal) || !errors.Is(err, protocol.ErrUnsupportedSignatureAlgorithm) {
 		t.Fatalf("pending request for an unapproved algorithm: %v", err)
 	}
-	ctx.SignaturePolicy = protocol.SignaturePolicyFor([32]byte{})
-	if err := ctx.AuthenticateKeyRevealCommitments([]protocol.KeyRevealCommitment{reveal}, nil); !errors.Is(err, protocol.ErrUnknownSignatureProfile) || errors.Is(err, ErrInvalidKeyReveal) {
-		t.Fatalf("unknown protocol profile: %v", err)
+	ctx.SignaturePolicy = protocol.SignaturePolicyFor(0)
+	if err := ctx.AuthenticateKeyRevealCommitments([]protocol.KeyRevealCommitment{reveal}, nil); !errors.Is(err, protocol.ErrUnknownProtocolVersion) || errors.Is(err, ErrInvalidKeyReveal) {
+		t.Fatalf("unknown protocol version: %v", err)
 	}
 }
 

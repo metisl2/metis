@@ -175,12 +175,10 @@ func benchmarkArchiveRecovery(b *testing.B, test recoveryScenario, raw []byte, d
 	archives, err := dastore.Open(b.Context(), config)
 	benchmarkResult(b, archives, err)
 	var records []protocol.ReplayRecord
-	var domain protocol.BlockIDDomain
+	// Both pinned implementations took the fixed right-padded domain explicitly.
+	var blockDomain [32]byte
+	copy(blockDomain[:], "METIS_BLOCK_ID")
 	decode := len(test.hashes) == 133
-	if decode {
-		config, err := jsonfile.Read[struct{ BlockIDDomain common.Hash }]("../../genesis/profile.json")
-		domain = protocol.BlockIDDomain(benchmarkResult(b, config, err).BlockIDDomain)
-	}
 
 	recoverArchive := func() []kzg4844.Blob {
 		hashes := test.verifyCoverage(b)
@@ -191,7 +189,7 @@ func benchmarkArchiveRecovery(b *testing.B, test recoveryScenario, raw []byte, d
 			blobs[i] = benchmarkResult(b, blob, err)
 		}
 		if decode {
-			got, err := da.RecoverBatch(m, blobs, domain)
+			got, err := da.RecoverBatch(m, blobs, blockDomain)
 			records = benchmarkResult(b, got, err)
 		}
 		return blobs

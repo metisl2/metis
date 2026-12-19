@@ -106,6 +106,15 @@ test("a missing delegated target waits without offering a paid execution", async
   assert.equal(await waitingForDelivery(route, generic), undefined);
 });
 test("Metis fee request includes all twelve dynamic transaction fields and separates DA from execution", async () => {
+  const estimate = {
+    parentBlockId: "0x" + "12".repeat(32),
+    height: "0x64",
+    executionTime: "0x3e8",
+    protocolVersion: "0x1",
+    gas: "0x5300",
+    executionFeeBudget: "0xa600",
+    daFee: "0x100",
+  };
   const client = createPublicClient({
     transport: custom({
       request: async ({ method, params }) => {
@@ -122,18 +131,31 @@ test("Metis fee request includes all twelve dynamic transaction fields and separ
         assert.ok(Array.isArray(fields));
         assert.equal(fields.length, 12);
         assert.deepEqual(fields.slice(9), ["0x", "0x", "0x"]);
-        return { gas: "0x5300", executionFeeBudget: "0xa600", daFee: "0x100" };
+        return estimate;
       },
     }),
   });
-  const quote = await estimateWalletTransaction(client, net.chainId, true, zeroAddress, {
-    to: zeroAddress,
-    data: "0x",
-    value: 0n,
-  });
+  const prepare = () =>
+    estimateWalletTransaction(client, net.chainId, true, zeroAddress, {
+      to: zeroAddress,
+      data: "0x",
+      value: 0n,
+    });
+  const quote = await prepare();
   assert.equal(quote.gas, 0x5300n);
   assert.equal(quote.execution, 0xa600n);
   assert.equal(quote.da, 256n);
+  assert.deepEqual(quote.metis, {
+    parentBlockId: estimate.parentBlockId,
+    height: 100n,
+    executionTime: 1000n,
+    protocolVersion: 1n,
+  });
+  estimate.executionFeeBudget = "0x1";
+  await assert.rejects(prepare, /execution fee budget/);
+  estimate.executionFeeBudget = "0xa600";
+  estimate.protocolVersion = "0x2";
+  await assert.rejects(prepare, /unsupported Metis fee estimate/);
 });
 
 test("wallet distinguishes target failure and skipped delivery", async () => {

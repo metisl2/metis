@@ -103,7 +103,7 @@ func TestTreasuryFlowCategories(t *testing.T) {
 	}
 	future := protocol.Head{H: head.H + 1}
 	view := protocol.SettlementView{
-		Genesis: f.replica.image.Commitments.GenesisBlockID, Network: f.replica.profile.Instance,
+		Genesis: f.replica.image.Commitments.GenesisBlockID, Network: f.replica.image.NetworkInstanceID(),
 		Instance: common.Hash{1}, CanonicalView: common.Hash{2}, SafeView: common.Hash{3},
 		Safe: &previous, SafeID: common.Hash{5}, Accepted: &future, AcceptedID: common.Hash{4},
 	}

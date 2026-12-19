@@ -15,6 +15,7 @@ import (
 	"github.com/pk910/dynamic-ssz/treeproof"
 
 	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/protocol"
 )
 
 func (a Anchor) stateTree(raw []byte, slot uint64) (*treeproof.Node, error) {
@@ -146,8 +147,8 @@ func (a Anchor) Build(slot uint64, stateSSZ, blockSSZ, periodSSZ []byte, h *type
 
 // VerifyBlock authenticates the execution hash of the registered block itself.
 // That block is committed directly by the registration, outside the state's historical ring.
-func (r Registration) VerifyBlock(registeredID common.Hash, gloasEpoch uint64, preset l1source.Preset, block []byte, execution common.Hash) error {
-	a, err := r.Anchor(registeredID, gloasEpoch, preset)
+func (r Registration) VerifyBlock(registeredID common.Hash, version protocol.HistoryVersion, rules Rules, block []byte, execution common.Hash) error {
+	a, err := r.Anchor(registeredID, version, rules)
 	if err != nil {
 		return err
 	}

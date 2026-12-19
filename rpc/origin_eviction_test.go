@@ -162,10 +162,7 @@ func archivedOriginEviction(t *testing.T, mode string, indexed bool) {
 	}
 	cfg, e := jsonfile.Read[scheduler.Configuration](filepath.Join(work, "executor-config.json"))
 	check(e)
-	profile, e := jsonfile.Read[struct {
-		SystemAddresses struct{ L1Origin, L2FeeLedger common.Address }
-	}]("../genesis/profile.json")
-	check(e)
+	addresses := genesis.SystemAddresses()
 	nonce, e := client.NonceAt(ctx, cfg.Domain.Sender, nil)
 	check(e)
 	run := t.TempDir()
@@ -274,8 +271,8 @@ func archivedOriginEviction(t *testing.T, mode string, indexed bool) {
 		check(e)
 		return new(big.Int).SetBytes(v)
 	}
-	origin := profile.SystemAddresses.L1Origin
-	ledger := profile.SystemAddresses.L2FeeLedger
+	origin := addresses.L1Origin
+	ledger := addresses.L2FeeLedger
 	capacity := int(word(origin, "CAPACITY()").Uint64())
 	var old, newProof evictionProof
 	var stale *types.Transaction
@@ -411,18 +408,10 @@ func archivedOriginEviction(t *testing.T, mode string, indexed bool) {
 	contract, e := abi.JSON(bytes.NewReader(dispatcherABI.ABI))
 	check(e)
 	method := contract.Methods["execute"]
-	manifest, e := jsonfile.Read[struct {
-		GenericBridge struct {
-			Hub struct {
-				Proxy, Implementation struct {
-					Account  common.Address
-					CodeHash common.Hash
-				}
-			}
-		}
-	}](filepath.Join(work, "source", "manifest.json"))
-	hub := manifest.GenericBridge.Hub
-	check(e)
+	hub, _, _, configured := image.HubProfile()
+	if !configured {
+		t.Fatal("missing approved Hub deployment")
+	}
 	bindings := func(p evictionProof, want evictionSend) (common.Hash, *big.Int) {
 		args, e := method.Inputs.Unpack(p.Data[4:])
 		check(e)
@@ -445,7 +434,8 @@ func archivedOriginEviction(t *testing.T, mode string, indexed bool) {
 		check(e)
 		addrTy, e := abi.NewType("address", "", nil)
 		check(e)
-		binding, e := (abi.Arguments{{Type: hashTy}, {Type: addrTy}, {Type: hashTy}, {Type: addrTy}, {Type: hashTy}, method.Inputs[1]}).Pack(p.Ref, hub.Proxy.Account, hub.Proxy.CodeHash, hub.Implementation.Account, hub.Implementation.CodeHash, args[1])
+		// The static Hub tuple occupies the two words between the origin and RootProof.
+		binding, e := (abi.Arguments{{Type: hashTy}, {Type: addrTy}, {Type: hashTy}, method.Inputs[1]}).Pack(p.Ref, hub.Account, hub.CodeHash, args[1])
 		check(e)
 		return crypto.Keccak256Hash(binding), decoded.SourceFee.AmountWei
 	}

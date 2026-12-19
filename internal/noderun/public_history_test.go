@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -35,6 +37,27 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Run("unsupported protocol preserves peer and local head", func(t *testing.T) {
+		local := serviceAtGenesis(t, "spec/genesis", "")
+		at := second.Header.ExecutionTime
+		schedule, err := protocol.NewSchedule(1, local.image.Execution.Timestamp, []protocol.ProtocolUpgrade{{Timestamp: at, Version: 2}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		local.image.Schedule = schedule
+		// This client knows the activation, but cannot authenticate V2 yet.
+		received := time.Unix(int64(second.Header.Time), 0)
+		if result := local.acceptGossipHeader(second, received); result != pubsub.ValidationIgnore {
+			t.Fatalf("scored an unsupported header as invalid: %v", result)
+		}
+		err = local.observeNextHeader(second, nil)
+		if err == nil || syncFailure(err, true) == "invalid_header" || !strings.Contains(err.Error(), fmt.Sprintf("version 2 active at %d", at)) {
+			t.Fatalf("missing upgrade information on sync: %v", err)
+		}
+		if local.node.ObservedHeight() != 0 || local.node.Halted() || local.evidence.Headers != 0 {
+			t.Fatal("unsupported header changed the installed or observed head")
+		}
+	})
 	for _, tc := range []struct {
 		name    string
 		receipt time.Time

@@ -25,14 +25,14 @@ func frameProvenSegments(segments []byte, keys PublicKeyDictionary) ([]byte, err
 	return keys.appendTo(append(out, segments...)), nil
 }
 
-// DecodeProvenReplay checks strict framing and canonical SSZ. Decoding does
-// not confer authorization to install any state.
-func DecodeProvenReplay(stream []byte) ([]protocol.ReplayRecord, error) {
-	records, _, err := decodeProvenReplay(stream)
+// DecodeProvenReplay checks framing, canonical SSZ and the key dictionary
+// under the approved schedule. State installation requires separate proof.
+func DecodeProvenReplay(stream []byte, schedule protocol.Schedule) ([]protocol.ReplayRecord, error) {
+	records, _, err := decodeProvenReplay(stream, schedule)
 	return records, err
 }
 
-func decodeProvenReplay(stream []byte) ([]protocol.ReplayRecord, PublicKeyDictionary, error) {
+func decodeProvenReplay(stream []byte, schedule protocol.Schedule) ([]protocol.ReplayRecord, PublicKeyDictionary, error) {
 	if len(stream) <= emptyCarrierOverhead || len(stream) > MaxBatchBytes {
 		return nil, nil, errors.New("invalid Proven Replay stream extent")
 	}
@@ -53,10 +53,17 @@ func decodeProvenReplay(stream []byte) ([]protocol.ReplayRecord, PublicKeyDictio
 		if err := decodeReplayInputs(&record, raw); err != nil {
 			return err
 		}
-		if len(records) > 0 && (record.Open.Instance != records[0].Open.Instance || record.Open.ProtocolProfile != records[0].Open.ProtocolProfile || record.Open.ExecutionProfile != records[0].Open.ExecutionProfile) {
-			return errors.New("mixed dictionary source profile")
+		if len(records) > 0 && (record.Open.NetworkInstanceID != records[0].Open.NetworkInstanceID || record.Open.ProtocolVersion != records[0].Open.ProtocolVersion) {
+			return errors.New("mixed dictionary source protocol version")
 		}
-		if err := keys.checkRecord(&record, seen); err != nil {
+		version, err := schedule.RequireVersion(record.Open.ExecutionTime)
+		if err != nil {
+			return err
+		}
+		if version != record.Open.ProtocolVersion {
+			return errors.New("record differs from scheduled batch protocol version")
+		}
+		if err := keys.checkRecord(&record, seen, schedule.Rules(version).Enrollment); err != nil {
 			return err
 		}
 		records = append(records, record)

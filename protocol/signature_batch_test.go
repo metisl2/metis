@@ -49,8 +49,6 @@ func TestSignaturePublicValues(t *testing.T) {
 	if err := json.NewDecoder(z).Decode(&history); err != nil {
 		t.Fatal(err)
 	}
-	var domain BlockIDDomain
-	copy(domain[:], "METIS_BLOCK_ID")
 	if len(history.Steps) == 0 {
 		t.Fatal("signature vector lacks signed history")
 	}
@@ -71,13 +69,13 @@ func TestSignaturePublicValues(t *testing.T) {
 		t.Fatal(err)
 	}
 	derived := SignaturePublicValues{
-		NetworkInstanceID: first.Open.Instance, SourceProfileID: first.Open.ProtocolProfile,
-		SignatureProfileID: vector.Values.SignatureProfileID, StartHeight: first.Header.Height, EndHeight: last.Header.Height,
-		ParentBlockID: first.Header.ParentID, LastBlockID: common.Hash(DeriveBlockID(HeaderRoot(lastRoot), domain)),
+		NetworkInstanceID: first.Open.NetworkInstanceID, ProtocolVersion: first.Open.ProtocolVersion,
+		SignatureProofVersion: 1, StartHeight: first.Header.Height, EndHeight: last.Header.Height,
+		ParentBlockID: first.Header.ParentID, LastBlockID: common.Hash(DeriveBlockID(HeaderRoot(lastRoot))),
 	}
-	auth := InitialAuthListCommitment(derived.NetworkInstanceID, derived.SourceProfileID, derived.StartHeight, derived.EndHeight, derived.ParentBlockID)
+	auth := InitialAuthListCommitment(derived.NetworkInstanceID, derived.ProtocolVersion, derived.StartHeight, derived.EndHeight, derived.ParentBlockID)
 	for i := range replays {
-		auth, err = replays[i].AppendAuthHeight(auth, domain)
+		auth, err = replays[i].AppendAuthHeight(auth)
 		if err != nil {
 			t.Fatal(err)
 		}

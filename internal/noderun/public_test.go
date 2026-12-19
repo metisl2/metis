@@ -86,7 +86,7 @@ func historicalValidatorRoute(t *testing.T, open protocol.Open, id peer.ID) prot
 	t.Helper()
 	now := wallClock{}.Now()
 	route := protocol.RolePeerRecord{
-		Instance: open.Instance, Role: protocol.ValidatorRole, KeyID: open.ValidatorKeyID,
+		Instance: open.NetworkInstanceID, Role: protocol.ValidatorRole, KeyID: open.ValidatorKeyID,
 		Peer: []byte(id), Issued: now, Expires: now + protocol.RouteLifetimeSeconds,
 	}
 	digest, err := route.SigningDigest()
@@ -702,9 +702,7 @@ func TestActiveObjectsAtInstalledParent(t *testing.T) {
 	if err := s.cacheAuction(notice, &a); err == nil || errors.Is(err, consensus.ErrSafetyHalt) {
 		t.Fatalf("unauthenticated changed Notice: %v", err)
 	}
-	var domain protocol.RecoveryNoticeSigningDomain
-	copy(domain[:], "METIS_RECOVERY_NOTICE_SIGN")
-	digest, err := n.Notice.SignDigest(domain)
+	digest, err := n.Notice.SignDigest()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -877,7 +875,7 @@ func TestDelayedNoticeAfterValidatorRotation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{"direct selection", "gateway publication"} {
+	for _, path := range []string{"direct selection", "gateway publication", "late Open", "late Selection"} {
 		t.Run(path, func(t *testing.T) {
 			s := serviceAtGenesis(t, "spec/genesis", "")
 			for _, raw := range records[:2] {
@@ -890,8 +888,31 @@ func TestDelayedNoticeAfterValidatorRotation(t *testing.T) {
 			if err := s.verifyValidator(id, route); err == nil {
 				t.Fatal("retired Validator still authorized at the current height")
 			}
+			packet := packet
+			switch path {
+			case "late Open":
+				packet.Record.Open.Attempt++
+				digest, err := protocol.SigningDigest(protocol.OpenSigning, &packet.Record.Open)
+				if err != nil {
+					t.Fatal(err)
+				}
+				packet.Record.OpenSignature = alternateValidatorSignature(t, digest)
+			case "late Selection":
+				packet.Record.Recovery = protocol.DeliveryRecovery{}
+				packet.Record.Selection.SignedTime++
+				packet.Record.Selection.RevealDeadline++
+				digest, err := protocol.SigningDigest(protocol.SelectionSigning, &packet.Record.Selection)
+				if err != nil {
+					t.Fatal(err)
+				}
+				packet.Record.SelectionSignature = alternateValidatorSignature(t, digest)
+			}
 			receive := func(from peer.ID) error {
-				if path == "direct selection" {
+				if path == "late Open" {
+					_, err := s.receiveOpen(t.Context(), from, route, &protocol.SignedOpen{Open: packet.Record.Open, Signature: packet.Record.OpenSignature})
+					return err
+				}
+				if path == "direct selection" || path == "late Selection" {
 					_, err := s.receiveSelection(t.Context(), from, route, &packet)
 					return err
 				}
@@ -905,6 +926,58 @@ func TestDelayedNoticeAfterValidatorRotation(t *testing.T) {
 				t.Fatal("retired Validator's late signed conflict failed to halt", err)
 			}
 		})
+	}
+}
+
+func TestDelayedOpenGossipAfterResult(t *testing.T) {
+	t.Chdir("../..")
+	ctx := t.Context()
+	nodes := archivedServices(t, "consensus", "consensus")
+	relay, installed := nodes[0], nodes[1]
+	if err := installed.bootstrap(ctx, unpackHistory(t, "consensus"), 2); err != nil {
+		t.Fatal(err)
+	}
+	head := installed.node.Head()
+	raw, err := installed.node.Records().InstalledRecord(head.H)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := protocol.DecodeRecord(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The relay is still at H1. It only knows a signed retry of the auction
+	// for which the receiver has already installed a selected Result.
+	plan, err := relay.node.PublicPlan(r.Open.PublicationPlan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Open.Attempt++
+	digest, err := protocol.SigningDigest(protocol.OpenSigning, &r.Open)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry := protocol.PublicAuction{Open: r.Open, OpenSignature: alternateValidatorSignature(t, digest), Plan: plan}
+	ref, err := p2p.AuctionReference(&retry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := relay.cacheAuction(ref, &retry); err != nil {
+		t.Fatal(err)
+	}
+	relay.active.Serve(relay.host)
+	id := relay.host.ID()
+	if err := installed.host.Connect(ctx, peer.AddrInfo{ID: id, Addrs: relay.host.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	announced, err := protocol.MarshalSSZ(&ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := &pubsub.Message{Message: &pb.Message{Data: announced}}
+	got := (auctionSubscriber{node: installed}).validate(ctx, id, msg)
+	if got != pubsub.ValidationIgnore || !installed.node.Halted() || installed.node.Head() != head || installed.active.Read(ref) != nil {
+		t.Fatalf("late retry must halt without relaying or reinstalling: %v", got)
 	}
 }
 

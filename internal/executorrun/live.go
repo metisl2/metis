@@ -321,7 +321,7 @@ func collectFirstProofs(ctx context.Context, cut l1sync.CanonicalSettlement, el 
 		}
 	}
 	receiver, _ := image.RefundDispatchers()
-	dispatcher := receiver.Proxy.Account
+	dispatcher := receiver.Account
 	for from := start; from <= end; {
 		to := from + min(end-from, l1sync.LogWindow-1)
 		logs, err := el.FilterLogs(ctx, ethereum.FilterQuery{Addresses: []common.Address{dispatcher}, Topics: [][]common.Hash{{firstTopic}}, FromBlock: new(big.Int).SetUint64(from), ToBlock: new(big.Int).SetUint64(to)})

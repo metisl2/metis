@@ -108,11 +108,11 @@ func (s *service) openSigner(ctx context.Context, dir string, role Role, history
 			return nil, fmt.Errorf("open configured signer journal: %w", err)
 		}
 	}
-	operator, err := rolesigner.Open(journal, s.roleKey, protocol.SigningKey{Algorithm: cfg.Algorithm, PublicKey: cfg.PublicKey}, source)
+	operator, err := rolesigner.Open(journal, s.roleKey, protocol.SigningKey{Algorithm: cfg.Algorithm, PublicKey: cfg.PublicKey}, source, img.Schedule)
 	if err != nil {
 		return nil, err
 	}
-	if err := operator.BindNetwork(img.ConsensusProfile().Instance); err != nil {
+	if err := operator.BindNetwork(img.NetworkInstanceID()); err != nil {
 		return nil, errors.Join(fmt.Errorf("bind signer journal %q to configured network and key: %w", journal, err), operator.Close())
 	}
 	s.signerJournal = journal

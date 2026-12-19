@@ -29,6 +29,44 @@ import (
 	"github.com/metisl2/metis/txmanager"
 )
 
+// A stop signal during an in-flight poll must drain the service just as it
+// does between polls. A canceled one-shot request must still report failure.
+func TestExecutionStopDuringRPC(t *testing.T) {
+	node := simulated.NewBackend(nil)
+	defer func() { _ = node.Close() }()
+	client := node.Client().(txmanager.Chain)
+	head, err := client.HeaderByNumber(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := scheduler.Configuration{
+		MaxRetrySeconds: 60, JournalRoot: t.TempDir(),
+		Domain:             txmanager.Domain{Genesis: head.Hash(), ChainID: big.NewInt(1337), Sender: common.Address{1}},
+		Source:             bridge.SourceDomain{TargetChainId: big.NewInt(1337), BridgeVersion: 1},
+		DispatcherArtifact: "../../contracts/out/L2BridgeDispatcher.sol/L2BridgeDispatcher.json",
+		Dispatcher:         common.Address{2}, DispatcherCodeHash: common.Hash{3}, FeeLedger: common.Address{4}, ProtocolVersion: 1,
+	}
+	if err := txmanager.Initialize(t.Context(), cfg.JournalRoot, cfg.Domain, client, txmanager.View{Block: head}); err != nil {
+		t.Fatal(err)
+	}
+	for _, once := range []bool{true, false} {
+		ctx, stop := context.WithCancel(t.Context())
+		server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, request *http.Request) {
+			_, _ = io.Copy(io.Discard, request.Body)
+			stop()
+			<-request.Context().Done()
+		}))
+		cfg.RPC = server.URL
+		file := archiveWriter(t)("execution.json", cfg)
+		err = executionLoop(ctx, io.Discard, io.Discard, file, "", time.Second, time.Minute, once)
+		server.Close()
+		stop()
+		if once && !errors.Is(err, context.Canceled) || !once && err != nil {
+			t.Fatalf("once=%t, interrupted poll returned %v", once, err)
+		}
+	}
+}
+
 func TestDurableIORetry(t *testing.T) {
 	base := time.Second
 	limit := 4 * base
@@ -206,7 +244,7 @@ func TestPreparedOccupiesIndexedReservation(t *testing.T) {
 		check(e)
 		// An observation-only manager stops Submit before staging a request.
 		round := scanRound{worker: &worker{}, manager: indexed, queue: q, nonce: 7, now: now}
-		intent := txmanager.Intent{Purpose: purpose, Authorization: common.Hash{1}, Profile: common.Hash{1}, Messages: []common.Hash{id}}
+		intent := txmanager.Intent{Purpose: purpose, Authorization: common.Hash{1}, ProtocolVersion: 1, Messages: []common.Hash{id}}
 		if _, e = round.submitReserved(ctx, []scheduler.Reservation{{Domain: domain, Due: rows[0]}}, intent, tx); e == nil {
 			t.Fatal("unexpected submission")
 		}
@@ -219,11 +257,11 @@ func TestPreparedOccupiesIndexedReservation(t *testing.T) {
 	local, err := signing.NewLocalKey(key)
 	check(err)
 	m, err := txmanager.Open(root, account, client, signing.Transaction{Key: local}, func(context.Context, txmanager.View, txmanager.Intent, *types.Transaction) (*txmanager.SpendingApproval, error) {
-		return &txmanager.SpendingApproval{Expires: time.Now().Add(time.Hour), Balance: big.NewInt(params.Ether), Daily: big.NewInt(params.Ether), Cumulative: big.NewInt(params.Ether), MinimumBalance: new(big.Int), DA: &txmanager.DAQuote{Units: 1, PriceWei: 17, Parent: common.Hash{1}, Profile: common.Hash{1}, EstimateWei: big.NewInt(17), ReserveWei: big.NewInt(17), EstimatedNetworkFeeWei: big.NewInt(17)}}, nil
+		return &txmanager.SpendingApproval{Expires: time.Now().Add(time.Hour), Balance: big.NewInt(params.Ether), Daily: big.NewInt(params.Ether), Cumulative: big.NewInt(params.Ether), MinimumBalance: new(big.Int), DA: &txmanager.DAQuote{Units: 1, PriceWei: 17, Parent: common.Hash{1}, ProtocolVersion: 1, ExecutionTime: 1, EstimateWei: big.NewInt(17), ReserveWei: big.NewInt(17), EstimatedNetworkFeeWei: big.NewInt(17)}}, nil
 	})
 	check(err)
 	defer func() { _ = m.Close() }()
-	intent := txmanager.Intent{Purpose: purpose, Authorization: common.Hash{1}, Profile: common.Hash{1}, Messages: []common.Hash{{3}}}
+	intent := txmanager.Intent{Purpose: purpose, Authorization: common.Hash{1}, ProtocolVersion: 1, Messages: []common.Hash{{3}}}
 	hash, err := m.Submit(ctx, txmanager.View{Block: head}, intent, tx, false)
 	check(err)
 	recoverRow := func(dir string, next uint64) {

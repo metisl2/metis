@@ -12,7 +12,7 @@ test("historical Outbox evidence opens only the approved account, code and exact
   const {
     args: [root, proof],
   } = decodeFunctionData({ abi: receiver, data: fixture.execute });
-  const { proxy } = decodeAbiParameters(
+  const proxy = decodeAbiParameters(
     receiver.find((f) => f.type === "constructor").inputs,
     fixture.deployment,
   )[4];
@@ -25,7 +25,7 @@ test("historical Outbox evidence opens only the approved account, code and exact
     proxy.account,
     proxy.codeHash,
     root,
-    proof.deployment.proxyAccount,
+    proof.account,
     proof.tree.count,
     proof.tree.root,
   ];
@@ -34,6 +34,8 @@ test("historical Outbox evidence opens only the approved account, code and exact
     [0, zeroHash],
     [1, zeroAddress],
     [2, zeroHash],
+    [3, { ...root, bridgeVersion: 2 }],
+    [3, { ...root, epochStartNonce: root.epochStartNonce + 1n }],
     [3, { ...root, epochCapacity: root.epochCapacity + 1n }],
     [3, { ...root, root: zeroHash }],
     [4, [...args[4], args[4][0]]],

@@ -5,19 +5,25 @@
     "encoding": "keccak256(abi.encode(keccak256(domain), manifest))"
   },
   "manifest": {
-    "abiBytes": 320,
+    "abiBytes": 256,
     "fields": [
       ["networkInstanceId", "bytes32"],
-      ["daCodecVersion", "uint32"],
+      ["codecAndLength", "uint96"],
       ["authListCommitment", "bytes32"],
-      ["startHeight", "uint64"],
-      ["endHeight", "uint64"],
+      ["range", "bytes32"],
       ["parentBlockId", "bytes32"],
       ["lastBlockId", "bytes32"],
       ["replayCommitment", "bytes32"],
-      ["encodedLength", "uint64"],
       ["blobHashesRoot", "bytes32"]
-    ]
+    ],
+    "encoding": "Eight inline static ABI words. Byte offsets are zero-based half-open intervals in each word, in big-endian order. Reject any other length or nonzero padding. Decode each lane as a separate unsigned integer before validation.",
+    "codecAndLength": {
+      "value": "(uint96(daCodecVersion) << 64) | uint96(encodedLength)",
+      "bytes": [[0, 20, "zero"], [20, 24, "BE32(daCodecVersion)"], [24, 32, "BE64(encodedLength)"]]
+    },
+    "range": {
+      "bytes": [[0, 8, "BE64(startHeight)"], [8, 16, "BE64(endHeight)"], [16, 24, "BE64(startExecutionTime)"], [24, 32, "BE64(endExecutionTime)"]]
+    }
   },
   "blobCoverage": {
     "count": "1 + (encodedLength - 1) / 126976, after checking 1 <= encodedLength <= 16777216",
@@ -33,16 +39,79 @@
     "bitmap": "OR the authenticated position mask into publishedBitmap[BatchID]",
     "events": ["BatchRegistered(bytes32 indexed batchID,bytes manifest)", "DAPublished(bytes32 indexed batchID,uint32 offset,uint32 count)"]
   },
+  "publicationTarget": {
+    "fields": ["ChainID", "GenesisHash", "Address", "Instance"],
+    "key": "Ethereum decimal chain ID / genesis hash / Settlement proxy address / SettlementInstanceID joined by slash without spaces, hashes and address as 0x-prefixed Go String() values",
+    "preparedTask": "0x74 || BE64(startHeight) || UTF8(key) in the Metis network archive",
+    "intent": "keccak256(RLP([METIS_DA_TX_INTENT_V1, genesisHash, chainID, sender, nonce, publishDA, 0, authorization, proxy, 0, [network, key, batchID, index, blobVersionedHash]]))",
+    "check": "verify the pinned branch, proxy runtime CodeHash, network, instance, authorized destination and frozen publication content before signing or sending"
+  },
+  "historicalAccepted": {
+    "trustedProxy": ["address", "runtimeCodeHash"],
+    "registry": "Prove checkpointVersions[id] at keccak256(abi.encode(id, uint256(0))) under the authenticated Registry proxy storage root. Require a canonical nonzero uint32 equal to HistoryVersion in the ID preimage. Verify the historical SSZ path with approved rules for that Ethereum genesis and version.",
+    "settlement": "Under the authenticated historical Settlement proxy storage root prove network at slot 5, instance at 6 and all twelve record words. The cursor uses slot 4.",
+    "base": "keccak256(abi.encode(uint64(height), uint256(12)))",
+    "abiBytes": 384,
+    "bytes": [[0,32,"batchCommitment"],[32,64,"proofConfigHash"],[64,384,"postAnchor"]],
+    "acceptedID": "keccak256(abi.encode(keccak256(UTF8(METIS_ACCEPTED_V1)), network, instance, batchCommitment, proofConfigHash, postAnchor))",
+    "authentication": "Use the record's own proofConfigHash. Protected ProxyAdmin governance preserves layout, state and business semantics. Implementation accounts and slots are deployment audit inputs."
+  },
   "settlement": {
-    "accept": "acceptRange(BatchManifest,bytes,bytes32,StateAnchor,bytes)",
-    "event": "RangeAccepted(uint64 start,uint64 end,bytes32 indexed accepted,bytes32 indexed batch,StateAnchor parent,StateAnchor post)",
-    "openingWidth": 160,
-    "openingOrder": ["z[32]", "y[32]", "commitment[48]", "proof[48]"],
-    "kzgInputWidth": 192,
-    "openingDigestDomain": "METIS_OPENINGS_V1",
-    "productionProfileBlobBinding": "keccak256(UTF8(METIS_BLOB_ROOT_V1))",
+    "accept": "acceptRange(bytes32 proofConfigHash,SettlementClaim claim,bytes proof)",
+    "event": "RangeAccepted(bytes32 indexed acceptedID,bytes32 indexed batchCommitment,uint64 start,uint64 end,StateAnchor parent,StateAnchor post,bytes32 proofConfigHash,bytes32[] batches)",
+    "claim": ["bytes32[] batches","bytes32 range","bytes32 replayCommitment","bytes32 historyCheckpointID","StateAnchor post"],
+    "range": "BE64(startHeight) || BE64(endHeight) || BE64(startExecutionTime) || BE64(endExecutionTime)",
+    "limits": {"minBatches":1,"maxBatches":64,"minHeights":"batches.length","maxHeights":"contiguous uint64 heights, at most floor((16777216-8)/(927+4)) = 18020 per V1 Batch before nonempty fields and enforce both actual encoded and expanded sizes","calldataBytes":"4 + 32 * (19 + batches.length + ceil(proofBytes/32))"},
+    "batchCommitment": "K(abi.encodePacked(K(METIS_BATCHES_V2), uint256(batches.length), batches)) for ordered unique nonzero IDs, including singleton lists",
+    "replayCommitment": "Start with the first Manifest replay commitment. For each subsequent value r use K(abi.encode(K(METIS_REPLAYS_V1), prior, r)).",
+    "rangePublicationCommitment": "K(abi.encode(K(METIS_RANGE_PUBLICATION_V1), range, uint256[] bitmaps)). Array offset 96. L1 reads publishedBitmap in BatchID order and rejects zero. The Guest derives (1 << blobCount) - 1 independently for each Batch.",
+    "availability": "For each ordered full Blob recompute the Ethereum KZG commitment and versioned hash. Check ordered positions, exact count, BlobHashesRoot, padding, extent, dictionary, records, time, Manifest, BatchID, replay and authorization accumulators. One protocol version, one history checkpoint and adjacent anchors throughout. Only the final endpoint receives a record.",
+    "vectors": ["testvectors/da/settlement-ranges.json","testvectors/da/current-range.json","testvectors/da/accepted-range.json"],
+    "proofConfigHash": {
+      "domain": "METIS_SETTLEMENT_PROFILE_CONFIG_V1",
+      "abiBytes": 256,
+      "encoding": "K(abi.encode(K(domain), uint32(protocolVersion), uint32(daCodecVersion), K(METIS_DA_BLOB_KZG_V1), K(METIS_BLOB_ROOT_V1), uint32(historyVersion), settlementProgramCommitment, K(METIS_SETTLEMENT_PUBLIC_VALUES_V2)))",
+      "program": "K(abi.encode(K(METIS_SETTLEMENT_PROGRAM_V1), aggregationProgramID, childProgramsCommitment, verificationKeyCommitment, backendJournalSchema))",
+      "selection": "K is Keccak256. Labels are UTF-8. Require proofConfigs[proofConfigHash] enabled and matching versionAt(startTime), versionAt(endTime) and nonzero checkpointVersions[id] at the pinned Registry. Identical programs and rules allow reuse across deployments. Authenticate network, instance, Registry and checkpoint separately.",
+      "vector": "testvectors/da/settlement-config.json"
+    },
+    "historyCheckpointID": {
+      "domain": "METIS_HISTORY_CHECKPOINT_V1",
+      "abiBytes": 256,
+      "encoding": "K(abi.encode(K(domain), ethereumExecutionGenesisHash, registryInstanceID, uint64(epoch), uint64(finalized.slot), beaconBlockRoot, beaconStateRoot, uint32(historyVersion)))",
+      "bytes": [[0,32,"domainHash"],[32,64,"Network"],[64,96,"Instance"],[96,128,"Epoch"],[128,160,"Slot"],[160,192,"BlockRoot"],[192,224,"StateRoot"],[224,256,"HistoryVersion"]],
+      "integerEncoding": "unsigned big-endian with 24 zero bytes for uint64 and 28 for uint32. The SSZ checkpoint epoch sibling uses little-endian encoding.",
+      "registration": "CheckpointRegistered(bytes32 indexed id,uint64 epoch,uint64 slot,bytes32 blockRoot,bytes32 stateRoot,uint32 historyVersion). Prove the version in checkpointVersions[id]. Zero means unregistered. Registry uses its own immutable Beacon rules. Repeating a valid registration preserves the original value.",
+      "witness": "Match approved Ethereum genesis and Registry instance. Recompute the ID and compare with public bytes [224,256). Resolve (Ethereum genesis, HistoryVersion) in the approved Guest program and VK. Reject unknown pairs and never take fork rules from the witness or Host. Use each object slot with the approved GloasEpoch and SlotsPerEpoch. Check History facts against actual State consumption.",
+      "vector": "testvectors/da/history-checkpoint.json"
+    },
+    "scheduleCommitment": {
+      "domain": "METIS_SOURCE_PROFILE_SCHEDULE_V1",
+      "encoding": "K(abi.encode(K(domain), uint32(initialProtocolVersion), (uint64 timestamp,uint32 version)[] prefix))",
+      "prefix": "Use the approved upgrades through and including the selected version. The initial version uses an empty array. The offset is 96 bytes, then a 32-byte count and two 32-byte words per upgrade.",
+      "check": "Use the complete approved plan for both endpoints. Reject a version boundary. Require an exact Witness prefix without later activations. Hash it and compare it with word 4 of the journal and every State statement.",
+      "replay": "The approved proof context supplies the network, version and public prefix commitment. Start from an authenticated parent or independently approved Genesis BlockID. Use one verified prefix for DA, Signature and State. Resolve Hub requests at their enqueue times and apply all activations in (parentEL.timestamp,executionTime] in order for NORMAL, including those during CL-only outcomes."
+    },
+    "publicValues": {
+      "abiBytes": 896,
+      "encoding": "28 static ABI words. Each anchor has 10 words. Byte offsets are zero-based half-open intervals.",
+      "bytes": [[0,32,"network"],[32,64,"instance"],[64,96,"proofConfigHash"],[96,128,"scheduleCommitment"],[128,160,"batchCommitment"],[160,192,"replayCommitment"],[192,224,"rangePublicationCommitment"],[224,256,"historyCheckpointID"],[256,576,"parent"],[576,896,"post"]],
+      "selection": "Only a preapproved enabled configuration hash may be selected. L1 reconstructs the 896-byte journal from the claim, its own state and the pinned Registry."
+    },
+    "productionConfigBlobBinding": "keccak256(UTF8(METIS_BLOB_ROOT_V1))",
     "publishedBitmapSlot": 10,
-    "acceptedRecordsSlot": 12
+    "acceptedRecordsSlot": 12,
+    "upgrades": {
+      "method": "appendUpgrade((uint64,uint32),bytes32)",
+      "approval": "approveProofConfig(uint32,uint32,(address,bytes32),bytes32)",
+      "disable": "disableProofConfig(bytes32)",
+      "proofConfigs": {"key":"bytes32 proofConfigHash","slot":7,"packedOffsetsFromLowByte":[[0,20,"address verifier"],[20,24,"uint32 protocolVersion"],[24,28,"uint32 historyVersion"],[28,29,"bool enabled"]]},
+      "authority": "Current protected ProxyAdmin owner, distinct from business Owner",
+      "initial": "Install the initial version, its proof route and the empty schedule prefix only.",
+      "checks": ["version == initialProtocolVersion + upgrades.length + 1", "timestamp strictly increasing", "timestamp > block.timestamp + 1", "timestamp > latestAcceptedExecutionTime", "approved path for current Registry historyVersion exists"],
+      "storage": {"proofConfigs":7,"upgrades":8,"initialProtocolVersion":[13,0],"latestAcceptedExecutionTime":[13,4],"scheduleCommitments":14},
+      "effect": "Append unused hashes only. Multiple approved programs may coexist for the same version pair. Require a verified production formula and adapter. Disabling permanently blocks future acceptance under that hash, preserving history. A separate schedule append stores only the next prefix. Before a Registry upgrade approve the required programs, reconcile Guest and Registry rules and preserve old registrations, rules, programs and tasks."
+    }
   },
   "blobRecovery": {
     "archiveLookup": "BatchID and Batch position",
@@ -57,7 +126,7 @@
       "entry": [["algorithm", "uint16-le"], ["keyID", "bytes32"], ["keyLength", "uint32-le"], ["publicKey", "bytes[keyLength]"]],
       "order": "strictly increasing keyID bytes",
       "coverage": "exactly the unique keyIDs of every NORMAL Candidate reveal in this Batch, including business rejection",
-      "authentication": "validate source Profile eligibility, canonical algorithm encoding and network-bound ConsensusKeyID",
+      "authentication": "check the Open version against the schedule at executionTime and enforce its enrollment policy on every NORMAL reveal, including cached openings. Validate the canonical algorithm encoding and network-bound ConsensusKeyID",
       "maxKeyBytes": 8192
     },
     "budget": "both encoded and expanded sizes include the segment extent and the complete uncompressed dictionary",
@@ -71,23 +140,36 @@
   },
   "proverTask": {
     "kinds": ["reserved", "SignatureLeaf", "SignatureRecursive", "PublicSignatureRange", "State", "DataAvailability", "History", "SettlementAggregation"],
-    "inputsSSZFields": [["network", "Bytes32"], ["settlement", "Bytes32"], ["sourceProfile", "Bytes32"], ["startHeight", "uint64"], ["endHeight", "uint64"], ["parentBlockID", "Bytes32"], ["lastBlockID", "Bytes32"], ["parentAnchor", "Bytes32"], ["batchID", "Bytes32"], ["historyCheckpoint", "Bytes32"], ["statement", "Bytes32"], ["dependencies", "List[Dependency,1024]"]],
+    "inputsSSZFields": [["network", "Bytes32"], ["settlement", "Bytes32"], ["protocolVersion", "uint32"], ["startHeight", "uint64"], ["endHeight", "uint64"], ["parentBlockID", "Bytes32"], ["lastBlockID", "Bytes32"], ["parentAnchor", "Bytes32"], ["batchRef", "Bytes32"], ["historyCheckpoint", "Bytes32"], ["statement", "Bytes32"], ["dependencies", "List[Dependency,1024]"]],
+    "batchRef": "BatchID for per-Batch tasks. BatchCommitment for History and SettlementAggregation.",
+    "settlementStatus": {"method":"GetSettlementStatus","inputs":["SettlementTarget","BatchCommitment"],"observed":["Network","BatchCommitment","ProofConfigHash","AcceptedID","StartHeight","EndHeight","L1BlockHash","Finalized","Evidence"],"authority":"Independently authenticate the record and L1 view."},
     "dependencySSZFields": ["taskID:Bytes32", "programID:Bytes32", "verifyingKeyID:Bytes32", "formatID:Bytes32"],
     "preparedInput": {"kinds": {"replay": 1, "signature": 2, "signerKeys": 3}, "id": "keccak256(uint8(kind) || SSZ(object))", "pin": ["batchID", "height", "kind"]},
     "taskStates": ["reserved", "waitingForInputs", "prepared", "running", "verified", "failed", "cancelled"],
-    "publicSignatureStatement": "SignaturePublicValues.ContextID of the complete locally derived journal; profileID is its signatureProfileID",
+    "statementEncoding": "K(K(UTF8(domain)) || SSZ(fields)). All fields are required and nonzero. Bare hash fields are Bytes32. K is Keccak256. Bind to the complete Inputs and approved ordered dependencies.",
+    "historicalContext": "Authenticated parent CL consensus root of the entire signature range, supplied independently. Every SignatureLeaf and SignatureRecursive in the same tree binds this root. Verify the historical roles at each individual height.",
+    "statementVectors": ["testvectors/da/statements.json", "testvectors/da/signature-public-values.json", "testvectors/da/state-shards.json"],
+    "statements": {
+      "SignatureLeaf": {"domain":"METIS_SIGNATURE_LEAF_V1","fields":["signatureProofVersion:uint32","accumulatorIn","accumulatorOut","historicalContext"],"dependencies":[]},
+      "SignatureRecursive": {"domain":"METIS_SIGNATURE_RECURSIVE_V1","fields":["signatureProofVersion:uint32","accumulatorIn","accumulatorOut","historicalContext"],"dependencies":"Nonempty ordered SignatureLeaf or SignatureRecursive children. Check both versions, interval endpoints, historical context, adjacent block IDs, folds and child routes."},
+      "PublicSignatureRange": {"exact":"SignaturePublicValues.ContextID of the complete independently derived journal"},
+      "State": {"domain":"METIS_STATE_STATEMENT_V1","bytes":288,"fields":["postAnchor","accumulatorIn","accumulatorOut","replayIn","replayOut","records","requests","authentication","schedule"],"connection":"Use the full Batch endpoints to initialize both folds. accumulatorIn/Out carry the authList fold to the Manifest AuthListCommitment. replayIn/Out carry the replay fold to its ReplayCommitment. Join height, block ID, anchor and both folds in order under one network, settlement, ScheduleCommitment prefix, ProtocolVersion and BatchID. Authenticate the real parent header for each shard.","vector":"testvectors/da/state-shards.json"},
+      "DataAvailability": {"domain":"METIS_DA_STATEMENT_V2","fields":["daCodecVersion:uint32","batchID","replayCommitment","authListCommitment","blobHashesRoot"],"relation":"Check every complete Blob and the actual records used by State, recompute the canonical Manifest and BatchID."},
+      "History": {"domain":"METIS_HISTORY_STATEMENT_V1","fields":["historyVersion:uint32","ethereumNetwork","registryInstance","checkpoint","facts"],"relation":"Authenticate the full eight-word checkpoint preimage and reconstruct the statement from the approved HistoryVersion, Ethereum execution Genesis hash, Registry instance, journal checkpoint and State.Authentication. Require the same checkpoint and exact History statement commitment. State.Authentication is the history facts digest for the interval, over the canonical union at aggregation."},
+      "SettlementAggregation": {"domain":"METIS_SETTLEMENT_STATEMENT_V2","fields":["proofConfigHash","publicValuesHash"],"publicValuesHash":"K(abi.encode(SettlementPublicValues)) over all 896 bytes including the approved schedule prefix","dependencies":["(State, DataAvailability, PublicSignatureRange) in Batch order","History over the canonical union of consumed facts"]}
+    },
     "inputCommitment": "keccak256(keccak256(UTF8(METIS_PROVER_INPUT_V1)) || verifyingKeyID || formatID || SSZ(inputs))",
-    "id": "keccak256(keccak256(UTF8(METIS_TASK_ID_V1)) || uint8(kind) || programID || profileID || inputCommitment)",
+    "id": "keccak256(keccak256(UTF8(METIS_TASK_ID_V1)) || uint8(kind) || programID || inputCommitment)",
     "transport": "replaceable witness locations and proof bytes are excluded from TaskID"
   },
   "proofArtifact": {
     "encoding": "SSZ",
-    "fields": [["kind", "uint8"], ["programID", "Bytes32"], ["verifyingKeyID", "Bytes32"], ["formatID", "Bytes32"], ["publicValues", "ByteList[864]"], ["proof", "ByteList[16777216]"]],
+    "fields": [["kind", "uint8"], ["programID", "Bytes32"], ["verifyingKeyID", "Bytes32"], ["formatID", "Bytes32"], ["publicValues", "ByteList[896]"], ["proof", "ByteList[16777216]"]],
     "kinds": {"signature": 1, "settlement": 2},
     "id": "keccak256(keccak256(UTF8(METIS_PROOF_ARTIFACT_V1)) || SSZ(artifact))",
     "verifierRequest": "one complete canonical signature artifact on stdin followed by EOF",
     "verifierSuccess": "exit zero and exactly 32 raw ArtifactID bytes on stdout after cryptographic verification",
-    "trust": "local executable digest, program, VK, proof format, network, source and signature profiles; verify exact expected public journal"
+    "trust": "local executable digest, program, VK, proof format, network, ProtocolVersion and SignatureProofVersion. Verify the exact locally reconstructed journal"
   },
   "canonicalRecordTransport": {
     "discoveryMethod": "/metis/history/availability/1.0.0",
@@ -132,13 +214,13 @@
     "installState": false
   },
   "signaturePublicValues": {
-    "bytes": 208,
+    "bytes": 152,
     "contextDomain": "METIS_SIGNATURE_CONTEXT_V1",
     "contextID": "keccak256(keccak256(contextDomain) || journal)",
     "fields": [
       ["networkInstanceID", "bytes32"],
-      ["sourceProfileID", "bytes32"],
-      ["signatureProfileID", "bytes32"],
+      ["protocolVersion", "uint32-be"],
+      ["signatureProofVersion", "uint32-be"],
       ["startHeight", "uint64-be"],
       ["endHeight", "uint64-be"],
       ["parentBlockID", "bytes32"],
@@ -147,10 +229,10 @@
     ]
   },
   "onlineHistory": {
-    "availabilityRange": {"fields": ["Start:uint64", "End:uint64", "ID:Bytes32"], "signatureID": "ArtifactID", "finalizedID": "BatchID", "missing": "zero range", "upperBound": "selected view height"},
+    "availabilityRange": {"fields": ["Start:uint64", "End:uint64", "ID:Bytes32"], "signatureID": "ArtifactID", "finalizedID": "BatchCommitment", "missing": "zero range", "upperBound": "selected view height"},
     "signatureOffer": {"method": "/metis/history/authentication-evidence/1.0.0", "request": "uint64 height", "responseSSZ": ["Start:uint64", "End:uint64", "ID:Bytes32", "Manifest:HistoryManifest"], "contentKind": 4},
-    "finalizedManifest": {"method": "/metis/history/finalized-manifest/1.0.0", "request": "Bytes32 BatchID", "response": "320-byte ABI BatchManifest", "authority": "local verified finalized Accepted record"},
-    "developmentAdmission": {"maximumRangeHeights": 1024, "maximumStagedBytes": 536870912, "maximumConcurrentSuffixDownloads": 1},
+    "finalizedManifest": {"method": "/metis/history/finalized-manifest/1.0.0", "request": "Bytes32 BatchCommitment", "response": "1 to 64 concatenated 256-byte ABI BatchManifests in order", "authority": "local verified finalized Accepted record"},
+    "developmentAdmission": {"maximumSignatureRangeHeights": 1024, "maximumStagedBytes": 536870912, "maximumConcurrentSuffixDownloads": 1},
     "publishBoundary": "verified complete interval, durable evidence and all missing CL/EL successors, single Common Head publication",
     "snapshotOverlap": "reconstruct a Genesis-starting prefix to the exact authenticated snapshot head before suffix publication; require alternate evidence if the range parent is unavailable",
     "evidenceReplacement": "atomically rebind installed proof-dependent heights covered by the verified replacement; preserve uncovered dependencies and independent signature custody",
@@ -159,21 +241,28 @@
   "signatureRetention": {
     "defaultHistoryH": 1024,
     "archiveFailureDomains": 2,
-    "unit": "complete locally matched finalized Accepted Batch",
-    "recovery": "independent verified publication, ordered KZG blobs, manifest, dictionary, source history, replayed head and outbox per domain",
+    "unit": "entire locally matched finalized acceptance including every Batch",
+    "recovery": "Each domain independently verifies every ordered publication, KZG Blob, Manifest, dictionary and source history. Check the complete BatchCommitment and final head and Outbox before pruning any height.",
     "cursor": ["Through", "AcceptedID", "Archives", "RemovedSidecars", "ReleasedBytes"],
-    "archiveReceipt": ["BatchID", "AcceptedID", "StartHeight", "EndHeight", "FailureDomains[2]"],
+    "archiveReceiptPath": "GET /signature-coverage/<0x-prefixed BatchCommitment>",
+    "archiveReceipt": ["BatchCommitment", "AcceptedID", "StartHeight", "EndHeight", "FailureDomains[2]"],
     "preparedWitnessRelease": "target-scoped explicit closure, durable custodian pins, exact locally reclaimed finalized replay, fresh dual archive recovery and no outstanding object references",
     "signingRetirementSSZ": ["NetworkInstanceID:Bytes32", "KeyID:Bytes32", "Through:uint64", "LastBlockID:Bytes32", "AcceptedID:Bytes32"],
     "retiredHeightRule": "reject consensus signing H <= Through before reservation and dispatch"
   },
+  "replay": {
+    "initial": "K(K(UTF8(METIS_REPLAY_INIT_V1)) || network || BE64(startHeight) || BE64(endHeight) || parentBlockID)",
+    "recordHash": "K(K(UTF8(METIS_REPLAY_RECORD_V1)) || BE64(height) || BE32(byteLength) || SSZ(ReplayRecord))",
+    "step": "K(K(UTF8(METIS_REPLAY_STEP_V1)) || previous || recordHash)"
+  },
   "authList": {
     "initialDomain": "METIS_AUTH_LIST",
+    "initial": "K(K(UTF8(initialDomain)) || network || BE32(protocolVersion) || BE64(startHeight) || BE64(endHeight) || parentBlockID)",
     "height": "uint64-be",
     "count": "uint8",
     "order": ["Bid", "Result", "KeyRevealPoP in candidate order"],
     "maximumCount": 18,
-    "statementFields": [["instance", "Bytes32"], ["profile", "Bytes32"], ["height", "uint64"], ["parentID", "Bytes32"], ["parentRoot", "Bytes32"], ["attempt", "uint64"], ["purpose", "uint8"], ["entity", "uint64"], ["keyID", "Bytes32"], ["objectID", "Bytes32"], ["digest", "Bytes32"]],
+    "statementFields": [["instance", "Bytes32"], ["height", "uint64"], ["parentID", "Bytes32"], ["parentRoot", "Bytes32"], ["attempt", "uint64"], ["purpose", "uint8"], ["entity", "uint64"], ["keyID", "Bytes32"], ["objectID", "Bytes32"], ["digest", "Bytes32"]],
     "keyRevealPoP": {
       "purpose": 6,
       "fields": [["context", "AuthStatement"], ["requestID", "Bytes32"], ["algorithm", "uint16"], ["popCommitment", "Bytes32"], ["outcome", "uint8"]],

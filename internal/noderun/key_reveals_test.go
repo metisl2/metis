@@ -245,13 +245,13 @@ func TestKeyRevealPropagation(t *testing.T) {
 	if !bytes.Equal(secret.PublicKey().Bytes(), reveal.PublicKey) {
 		t.Fatal("fixture H2 must first reveal the successor validator")
 	}
-	instance := protocol.NetworkInstanceID(rotated.Open.Instance)
-	profile, err := genesis.BuildApproved(genesisDir, developmentArtifacts)
+	instance := protocol.NetworkInstanceID(rotated.Open.NetworkInstanceID)
+	image, err := genesis.BuildApproved(genesisDir, developmentArtifacts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	request := protocol.HubRequest{Sequence: reveal.Reveal.Sequence, Instance: instance, KeyID: reveal.Reveal.KeyID}
-	digest := request.ProofDigest(profile.FrozenExecution().Hub)
+	digest := request.ProofDigest(image.FrozenExecution().Hub)
 	newProof, err := secret.Sign(nil, digest[:], nil)
 	if err != nil {
 		t.Fatal(err)

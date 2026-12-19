@@ -14,25 +14,27 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
+var v1Schedule, _ = protocol.NewSchedule(protocol.ProtocolV1, 0, nil)
+
 func TestTaskIdentity(t *testing.T) {
 	f, err := jsonfile.Read[struct {
-		Inputs                               hexutil.Bytes
-		Kind                                 TaskKind
-		Program, VK, Format, Profile, TaskID common.Hash
+		Inputs                      hexutil.Bytes
+		Kind                        TaskKind
+		Program, VK, Format, TaskID common.Hash
 	}]("../spec/testvectors/da/prover-task.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	task := Task{Kind: f.Kind, Route: ProgramRoute{f.Program, f.VK, f.Format}, ProfileID: f.Profile}
+	task := Task{Kind: f.Kind, Route: ProgramRoute{f.Program, f.VK, f.Format}}
 	if err := protocol.UnmarshalSSZ(&task.Inputs, f.Inputs); err != nil {
 		t.Fatal(err)
 	}
-	id, err := task.ID()
+	id, err := task.ID(v1Schedule)
 	if err != nil || id != TaskID(f.TaskID) {
 		t.Fatal("task identity", id, err)
 	}
 	task.Objects = []ObjectRef{{Kind: 1, Hash: common.Hash{9}, Length: 103}}
-	if next, err := task.ID(); err != nil || next != id {
+	if next, err := task.ID(v1Schedule); err != nil || next != id {
 		t.Fatal("transport changed semantic identity", err)
 	}
 	for _, tc := range []struct {
@@ -50,7 +52,7 @@ func TestTaskIdentity(t *testing.T) {
 			changed := task
 			changed.Inputs.Dependencies = slices.Clone(task.Inputs.Dependencies)
 			tc.change(&changed)
-			if next, err := changed.ID(); err != nil || next == id {
+			if next, err := changed.ID(v1Schedule); err != nil || next == id {
 				t.Fatal("semantic change did not produce a distinct task", err)
 			}
 		})
@@ -85,8 +87,8 @@ func TestSignatureDelivery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	task := Task{Kind: PublicSignatureRange, Route: ProgramRoute{a.ProgramID, a.VerifyingKeyID, a.FormatID}, ProfileID: j.SignatureProfileID, Inputs: Inputs{Network: j.NetworkInstanceID, SourceProfile: j.SourceProfileID, StartHeight: j.StartHeight, EndHeight: j.EndHeight, ParentBlockID: j.ParentBlockID, LastBlockID: j.LastBlockID, Statement: j.ContextID()}}
-	id, err := task.ID()
+	task := Task{Kind: PublicSignatureRange, Route: ProgramRoute{a.ProgramID, a.VerifyingKeyID, a.FormatID}, Inputs: Inputs{Network: j.NetworkInstanceID, ProtocolVersion: j.ProtocolVersion, StartHeight: j.StartHeight, EndHeight: j.EndHeight, ParentBlockID: j.ParentBlockID, LastBlockID: j.LastBlockID, Statement: j.ContextID()}}
+	id, err := task.ID(v1Schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +107,7 @@ func TestSignatureDelivery(t *testing.T) {
 			d := ArtifactDelivery{Task: id, ArtifactID: vector.ArtifactID, Artifact: a}
 			tc.mutate(&d)
 			v := &deliveryVerifier{result: errProofRejected}
-			err := task.VerifySignatureDelivery(t.Context(), &d, j, v)
+			err := task.VerifySignatureDelivery(t.Context(), v1Schedule, &d, j, v)
 			if err == nil || errors.Is(err, errProofRejected) != tc.invoke || (v.calls == 1) != tc.invoke {
 				t.Fatal(err, v.calls)
 			}
@@ -114,7 +116,7 @@ func TestSignatureDelivery(t *testing.T) {
 	// Two independently accepted proof encodings can fulfil this same task.
 	v := &deliveryVerifier{}
 	first := ArtifactDelivery{Task: id, ArtifactID: vector.ArtifactID, Artifact: a}
-	if err := task.VerifySignatureDelivery(t.Context(), &first, j, v); err != nil {
+	if err := task.VerifySignatureDelivery(t.Context(), v1Schedule, &first, j, v); err != nil {
 		t.Fatal(err)
 	}
 	replacement := first
@@ -124,7 +126,7 @@ func TestSignatureDelivery(t *testing.T) {
 	if err != nil || replacement.ArtifactID == first.ArtifactID {
 		t.Fatal("replacement artifact identity", err)
 	}
-	if err := task.VerifySignatureDelivery(t.Context(), &replacement, j, v); err != nil || v.calls != 2 {
+	if err := task.VerifySignatureDelivery(t.Context(), v1Schedule, &replacement, j, v); err != nil || v.calls != 2 {
 		t.Fatal("replacement must pass the verifier again", err, v.calls)
 	}
 

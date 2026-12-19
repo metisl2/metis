@@ -17,8 +17,7 @@ fn generic_messages() {
             targetChainId: U256::from(3),
             targetNetworkInstanceId: word(4),
             outboxInstanceId: word(5),
-            messageVersion: 1,
-            commitmentVersion: 1,
+            bridgeVersion: 1,
             direction: direction as u8,
         };
         let mut raw =
@@ -32,6 +31,13 @@ fn generic_messages() {
             ("sourceKey", ids.source_key),
         ] {
             assert_eq!(id, v[name].as_str().unwrap().parse::<B256>().unwrap());
+        }
+        let mut other = source.clone();
+        other.outboxInstanceId = word(6);
+        assert!(decode_generic(&other, &raw).is_err());
+        for unknown in [0, 2] {
+            other.bridgeVersion = unknown;
+            assert!(other.hash().is_err());
         }
         raw.push(0);
         assert!(decode_generic(&source, &raw).is_err());
@@ -53,8 +59,7 @@ fn asset_messages() {
             targetChainId: U256::from(3),
             targetNetworkInstanceId: word(4),
             outboxInstanceId: word(5),
-            messageVersion: 1,
-            commitmentVersion: 1,
+            bridgeVersion: 1,
             direction: direction as u8,
         };
         let raw = hex::decode(v["canonical"].as_str().unwrap().trim_start_matches("0x")).unwrap();
@@ -121,7 +126,55 @@ fn historical_range() {
 fn root_identity() {
     let v: Value =
         serde_json::from_str(include_str!("../../../spec/testvectors/bridge/root.json")).unwrap();
-    let r: metis_protocol::bridge::RootIdentity =
+    let mut r: metis_protocol::bridge::RootIdentity =
         serde_json::from_value(v["identity"].clone()).unwrap();
-    assert_eq!(r.id(), v["id"].as_str().unwrap().parse::<B256>().unwrap());
+    assert_eq!(
+        r.id().unwrap(),
+        v["id"].as_str().unwrap().parse::<B256>().unwrap()
+    );
+    for version in [0, 2] {
+        r.bridgeVersion = version;
+        assert!(r.id().is_err());
+    }
+    r.bridgeVersion = 1;
+    r.epochCapacity = r.epochCount - 1;
+    assert!(r.id().is_err());
+}
+
+#[test]
+fn static_root_references() -> anyhow::Result<()> {
+    use alloy_sol_types::SolValue;
+    use metis_protocol::bridge::{RootIdentity, root_ref_id};
+    // The Generic route in tools/bridge/deploy.sh fixes the capacity independently of the proof.
+    const CAPACITY: u64 = 3;
+    let discovery: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/executor/static-discovery.json"
+    ))?;
+    let tiles: Value =
+        serde_json::from_str(include_str!("../../../spec/testvectors/imt/tiles.json"))?;
+    let source: SourceDomain = serde_json::from_value(discovery["source"].clone())?;
+    let tree: B256 = serde_json::from_value(tiles["tree"].clone())?;
+    assert_eq!(source.tree_id(CAPACITY)?, tree);
+    assert_ne!(source.tree_id(CAPACITY + 1)?, tree);
+    let root: B256 = serde_json::from_value(tiles["rootIdentity"].clone())?;
+    let path = format!("v1/roots/{root}/root.bin");
+    let raw = hex::decode(discovery["objects"][path].as_str().unwrap())?;
+    let identity = RootIdentity::abi_decode_validate(&raw)?;
+    assert_eq!(identity.verify_source(&source, CAPACITY)?, root);
+    assert!(identity.verify_source(&source, CAPACITY + 1).is_err());
+    let mut other = source.clone();
+    other.outboxInstanceId[0] ^= 1;
+    assert!(identity.verify_source(&other, CAPACITY).is_err());
+    let evidence: B256 = serde_json::from_value(tiles["evidence"].clone())?;
+    for case in ["valid", "badPadding", "unsupported"] {
+        let raw = hex::decode(tiles[case]["raw"].as_str().unwrap())?;
+        let id: B256 = serde_json::from_value(tiles[case]["id"].clone())?;
+        if case == "valid" {
+            assert_eq!(root_ref_id(&raw, root, evidence)?, id);
+            assert!(root_ref_id(&raw, root, B256::ZERO).is_err());
+        } else {
+            assert!(root_ref_id(&raw, root, evidence).is_err());
+        }
+    }
+    Ok(())
 }

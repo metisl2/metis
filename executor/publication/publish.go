@@ -132,7 +132,7 @@ func checkBundle(index *indexer.Index, s indexer.Snapshot, height uint64, stage 
 		return nil, FrozenEvidence{}, err
 	}
 	tree := imt.TreeID(r)
-	if r.CommitmentVersion != 1 || !s.Checkpoint.Present || m.Tree != tree || m.Profile != imt.TileProfileID || m.Epoch != r.Epoch || m.Count != r.EpochCount || m.Count == 0 || id != rootID {
+	if !s.Checkpoint.Present || m.Tree != tree || m.TileFormatVersion != imt.TileFormatV1 || m.Epoch != r.Epoch || m.Count != r.EpochCount || m.Count == 0 || id != rootID {
 		return nil, FrozenEvidence{}, errors.New("manifest differs from installed Outbox root")
 	}
 	evidence, err := read(fmt.Sprintf(evidenceObjectPath, id, m.Evidence))
@@ -154,8 +154,8 @@ func checkBundle(index *indexer.Index, s indexer.Snapshot, height uint64, stage 
 
 func publishEpoch(index *indexer.Index, r bridge.RootIdentity, m Manifest, ledger *pebble.DB, mode UploadMode, replicate func(string, []byte) error) error {
 	var err error
-	space := imt.TileSpace{Profile: m.Profile, Tree: m.Tree, Epoch: m.Epoch}
-	prefix := fmt.Sprintf("%s/%s/%d/", space.Profile, m.Tree, m.Epoch)
+	space := imt.TileSpace{TileFormatVersion: m.TileFormatVersion, Tree: m.Tree, Epoch: m.Epoch}
+	prefix := fmt.Sprintf("%d/%s/%d/", space.TileFormatVersion, m.Tree, m.Epoch)
 	if mode == Live {
 		prefix = "live-upload/" + prefix
 	}

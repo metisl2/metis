@@ -353,7 +353,11 @@ func TestMixedHistory(t *testing.T) {
 				return protocol.SignedBid{}, err
 			}
 			b := protocol.Bid{SequencerKeyID: n.native.Members[index].Key.KeyID, AuctionID: id, SequencerIndex: index, Amount: quote, Payload: protocol.PayloadCommitment(protocol.Hash(id), d, nil), ExecutionHash: common.Hash{}}
-			sig, err := s.SignBid(t.Context(), &o, &b, raw, &clock)
+			plan, err := n.PublicPlan(o.PublicationPlan)
+			if err != nil {
+				return protocol.SignedBid{}, err
+			}
+			sig, err := s.SignBid(t.Context(), &o, plan, &b, raw, &clock)
 			return protocol.SignedBid{Bid: b, Signature: sig, Descriptor: d}, err
 		}, Deliver: func(context.Context, protocol.SignedSelection, protocol.DeliveryRecovery) (consensus.Delivery, error) {
 			return consensus.Delivery{OriginalInput: raw}, nil

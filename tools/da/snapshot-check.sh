@@ -12,7 +12,8 @@ dir="$work/accepted-finality"
 checkpoint=$(jq -er .id "$work/window/settlement-gloas.json")
 result="$run/native.json"
 go run ./cmd/metis-da settlement verify-registration --work "$work" --accepted-id "$accepted" --checkpoint-id "$checkpoint" | jq '{verified:.}' > "$result"
-trust=(--route "$work/route.json" --accepted-id "$accepted" --checkpoint-id "$checkpoint")
+version=$(jq -er .HistoryVersion "$dir/$checkpoint.registration.json")
+trust=(--route "$work/route.json" --history-version "$version" --accepted-id "$accepted" --checkpoint-id "$checkpoint")
 export_args=(snapshot --datadir "$run/archive" export "${trust[@]}" --registration "$dir/$checkpoint.registration.json" --accepted-evidence "$dir/$accepted.$checkpoint.evidence.json")
 if "$node" "${export_args[@]}" "$run/incomplete.json" 2>"$run/missing-history.txt"; then
   echo "Snapshot export accepted incomplete local history" >&2
@@ -52,7 +53,7 @@ jq -e --slurpfile accepted "$result" '.Retention.Mode=="archive" and .Ranges.CLS
 kill -TERM "$pid"
 wait "$pid"
 trap - EXIT
-jq -n --slurpfile route "$work/route.json" --arg registered "$checkpoint" --arg accepted "$accepted" '{Route:$route[0],RegisteredID:$registered,AcceptedID:$accepted}' > "$run/trust.json"
+jq -n --slurpfile route "$work/route.json" --arg registered "$checkpoint" --arg accepted "$accepted" --argjson version "$version" '{Route:$route[0],RegisteredID:$registered,HistoryVersion:$version,AcceptedID:$accepted}' > "$run/trust.json"
 export METIS_SNAPSHOT_RUN="$run" METIS_GENESIS_SOURCE_DIR="$work/source"
 go test -count=1 ./internal/replay -run '^TestSnapshotBatchReplayCursor$'
 go test -race -count=1 -v ./node -run '^Test(FinalizedSnapshot|FinalizedSnapshotSignatureRange|FinalizedStateRotation)$'

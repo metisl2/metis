@@ -55,14 +55,7 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	v, err := jsonfile.Read[struct {
-		BlockDomain common.Hash
-		Manifest    da.BatchManifest
-	}]("spec/testvectors/da/segment/manifest.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	domain := protocol.BlockIDDomain(v.BlockDomain)
+	schedule := v1Schedule
 	root, err := protocol.HashTreeRoot(&rec.Header)
 	if err != nil {
 		t.Fatal(err)
@@ -78,7 +71,7 @@ func TestFollowTemporaryOutage(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := rec.Header
-	head := protocol.Head{H: 1, E: el.Number.Uint64(), Time: h.Time, BlockID: common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root), domain)), ConsensusRoot: h.ConsensusRoot, ExecutionHash: h.ExecutionHash, ExecutionRoot: el.Root}
+	head := protocol.Head{H: 1, E: el.Number.Uint64(), Time: h.Time, BlockID: common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root))), ConsensusRoot: h.ConsensusRoot, ExecutionHash: h.ExecutionHash, ExecutionRoot: el.Root}
 	var contradiction atomic.Int32
 	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/committed/1" {
@@ -110,12 +103,12 @@ func TestFollowTemporaryOutage(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = a.Close() }()
-	src := commitSource{url: source.URL, domain: domain}
+	src := commitSource{url: source.URL, schedule: schedule}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	// With no accepted record the collection must not impose a sealing deadline.
 	emptyCtx, stopEmpty := context.WithCancel(t.Context())
-	_, err = a.Collect(emptyCtx, rec.Open.Parent, da.SettlementTarget{Profile: common.Hash{4}}, domain, da.CollectionPolicy{Through: 2, MaxWait: time.Millisecond}, func(request context.Context, _ uint64) ([]byte, error) {
+	_, err = a.Collect(emptyCtx, rec.Open.Parent, da.SettlementTarget{Instance: common.Hash{4}}, schedule, da.CollectionPolicy{Through: 2, MaxWait: time.Millisecond}, func(request context.Context, _ uint64) ([]byte, error) {
 		if _, exists := request.Deadline(); exists {
 			t.Fatal("empty batch started its timer")
 		}
@@ -130,7 +123,7 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	if err != nil || len(page.IDs) != 0 {
 		t.Fatal("empty batch published", page, err)
 	}
-	p, err := a.Collect(ctx, rec.Open.Parent, da.SettlementTarget{Profile: common.Hash{4}}, domain, da.CollectionPolicy{Through: 2, MaxWait: 50 * time.Millisecond}, src.next)
+	p, err := a.Collect(ctx, rec.Open.Parent, da.SettlementTarget{Instance: common.Hash{4}}, schedule, da.CollectionPolicy{Through: 2, MaxWait: 50 * time.Millisecond}, src.next)
 	if err != nil || p.Manifest.EndHeight != 1 || p.FinalizationStartedAt.Before(p.CollectionStartedAt.Add(50*time.Millisecond)) {
 		t.Fatal("missed independent deadline", p.Manifest.EndHeight, err)
 	}
@@ -144,11 +137,11 @@ func TestFollowTemporaryOutage(t *testing.T) {
 		})
 	}
 	t.Run("installed source matches admin source", func(t *testing.T) {
-		checkInstalledCollection(t, raw, rec.Open.Parent, domain, a, p)
+		checkInstalledCollection(t, raw, rec.Open.Parent, schedule, a, p)
 	})
 }
 
-func checkInstalledCollection(t *testing.T, raw []byte, parent protocol.Head, domain protocol.BlockIDDomain, a *da.Archive, p da.Prepared) {
+func checkInstalledCollection(t *testing.T, raw []byte, parent protocol.Head, schedule protocol.Schedule, a *da.Archive, p da.Prepared) {
 	t.Helper()
 	img, err := genesis.BuildApproved("spec/genesis", "contracts/out")
 	if err != nil {
@@ -174,8 +167,8 @@ func checkInstalledCollection(t *testing.T, raw []byte, parent protocol.Head, do
 		fromDisk := func(_ context.Context, h uint64) ([]byte, error) {
 			return records.InstalledRecord(h)
 		}
-		local, err := offline.Collect(t.Context(), parent, da.SettlementTarget{Profile: common.Hash{4}},
-			domain, da.CollectionPolicy{Through: p.Manifest.EndHeight, MaxWait: 50 * time.Millisecond}, fromDisk)
+		local, err := offline.Collect(t.Context(), parent, da.SettlementTarget{Instance: common.Hash{4}},
+			schedule, da.CollectionPolicy{Through: p.Manifest.EndHeight, MaxWait: 50 * time.Millisecond}, fromDisk)
 		if err != nil {
 			return err
 		}
@@ -199,7 +192,7 @@ func checkInstalledCollection(t *testing.T, raw []byte, parent protocol.Head, do
 }
 
 func TestRoutePollingRecoversAtOriginalParent(t *testing.T) {
-	profile, accepted := da.SettlementTarget{Profile: common.Hash{1}}, protocol.Head{H: 3}
+	target, accepted := da.SettlementTarget{Instance: common.Hash{1}}, protocol.Head{H: 3}
 	changed := errors.New("changed")
 	for _, fatal := range []bool{false, true} {
 		ctx, stop := context.WithCancelCause(t.Context())
@@ -209,18 +202,18 @@ func TestRoutePollingRecoversAtOriginalParent(t *testing.T) {
 		}
 		attempt := 0
 		bad := errors.New("invalid route identity")
-		go watchParent(ctx, stop, watched, changed, profile, accepted, func(context.Context) (da.SettlementTarget, protocol.Head, error) {
+		go watchParent(ctx, stop, watched, changed, target, accepted, func(context.Context) (da.SettlementTarget, protocol.Head, error) {
 			attempt++
 			switch attempt {
 			case 1:
 				return da.SettlementTarget{}, protocol.Head{}, rpc.HTTPError{StatusCode: http.StatusServiceUnavailable}
 			case 2:
-				return profile, accepted, nil
+				return target, accepted, nil
 			default:
 				if fatal {
 					return da.SettlementTarget{}, protocol.Head{}, bad
 				}
-				return profile, protocol.Head{H: 4}, nil
+				return target, protocol.Head{H: 4}, nil
 			}
 		}, ticks)
 		<-watched
@@ -250,13 +243,6 @@ func TestFollowServesPreparedDuringStartupOutage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	v, err := jsonfile.Read[struct {
-		BlockDomain common.Hash
-		Manifest    da.BatchManifest
-	}]("spec/testvectors/da/segment/manifest.json")
-	if err != nil {
-		t.Fatal(err)
-	}
 	network, err := jsonfile.Read[struct{ Instance common.Hash }]("spec/genesis/manifest.json")
 	if err != nil {
 		t.Fatal(err)
@@ -265,27 +251,27 @@ func TestFollowServesPreparedDuringStartupOutage(t *testing.T) {
 	if err = store.Bind(network.Instance); err != nil {
 		t.Fatal(err)
 	}
-	prepared, err := store.Collect(t.Context(), rec.Open.Parent, da.SettlementTarget{Profile: common.Hash{4}}, protocol.BlockIDDomain(v.BlockDomain), da.CollectionPolicy{Through: 1, MaxWait: time.Minute}, func(context.Context, uint64) ([]byte, error) { return raw, nil })
+	prepared, err := store.Collect(t.Context(), rec.Open.Parent, da.SettlementTarget{Instance: instance}, v1Schedule, da.CollectionPolicy{Through: 1, MaxWait: time.Minute}, func(context.Context, uint64) ([]byte, error) { return raw, nil })
 	if err != nil {
 		t.Fatal(err)
 	}
-	other := da.SettlementTarget{Instance: common.Hash{5}, Profile: common.Hash{6}}
+	other := da.SettlementTarget{Instance: common.Hash{5}}
 	probe := func(context.Context, uint64) ([]byte, error) { return raw, nil }
 	policy := da.CollectionPolicy{Through: 1, MaxWait: time.Second, ReadInstalled: probe}
-	reused, err := store.Collect(t.Context(), rec.Open.Parent, other, protocol.BlockIDDomain(v.BlockDomain), policy, func(context.Context, uint64) ([]byte, error) {
+	reused, err := store.Collect(t.Context(), rec.Open.Parent, other, v1Schedule, policy, func(context.Context, uint64) ([]byte, error) {
 		t.Fatal("should not collect input again when the frozen carrier can be reused")
 		return nil, nil
 	})
 	if err != nil || reused.ID != prepared.ID {
 		t.Fatal("new target could not reuse the frozen batch", err)
 	}
-	_, oldOpenings, err := rangeOpenings(store, prepared, instance)
+	_, oldRecords, err := recoverPrepared(store, prepared, v1Schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, otherOpenings, err := rangeOpenings(store, reused, other.Instance)
-	if err != nil || oldOpenings[0].Z == otherOpenings[0].Z {
-		t.Fatal("settlement targets shared an opening challenge", err)
+	_, otherRecords, err := recoverPrepared(store, reused, v1Schedule)
+	if err != nil || !oldRecords[0].EqualInputs(&otherRecords[0]) {
+		t.Fatal("settlement target affected full Blob recovery", err)
 	}
 	// A different parent has one durable, unsealed record when the source goes away.
 	file, err := os.Open("spec/testvectors/requests/TestRejectedKeyRevealReplay.json.gz")
@@ -309,7 +295,7 @@ func TestFollowServesPreparedDuringStartupOutage(t *testing.T) {
 		t.Fatal(err)
 	}
 	interrupted := errors.New("collection interrupted")
-	_, err = store.Collect(t.Context(), second.Open.Parent, other, protocol.BlockIDDomain(v.BlockDomain), da.CollectionPolicy{Through: 3, MaxWait: time.Second}, func(_ context.Context, h uint64) ([]byte, error) {
+	_, err = store.Collect(t.Context(), second.Open.Parent, other, v1Schedule, da.CollectionPolicy{Through: 3, MaxWait: time.Second}, func(_ context.Context, h uint64) ([]byte, error) {
 		if h == 2 {
 			return history.Steps[1].Record, nil
 		}
@@ -410,3 +396,5 @@ func TestFollowServesPreparedDuringStartupOutage(t *testing.T) {
 		t.Fatal("frozen batch changed after shutdown", got.Manifest, err)
 	}
 }
+
+var v1Schedule, _ = protocol.NewSchedule(protocol.ProtocolV1, 0, nil)

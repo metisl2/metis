@@ -14,7 +14,7 @@ type ProofKind uint8
 const (
 	SignatureRangeProof            ProofKind = 1
 	SettlementRangeProof           ProofKind = 2
-	SettlementPublicValuesBytes              = 27 * common.HashLength
+	SettlementPublicValuesBytes              = 28 * common.HashLength
 	SignatureProofArtifactOverhead           = 1 + 3*common.HashLength + 2*4 + SignaturePublicValuesBytes
 	MaxProofArtifactProofBytes               = 16 << 20
 )
@@ -26,7 +26,7 @@ var proofArtifactDomain = crypto.Keccak256Hash([]byte("METIS_PROOF_ARTIFACT_V1")
 type ProofArtifact struct {
 	Kind                                ProofKind
 	ProgramID, VerifyingKeyID, FormatID common.Hash
-	PublicValues                        []byte `ssz-max:"864"`
+	PublicValues                        []byte `ssz-max:"896"`
 	Proof                               []byte `ssz-max:"16777216"`
 }
 

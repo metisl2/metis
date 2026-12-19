@@ -66,45 +66,36 @@ func (n *Node) ObservePublicAuction(prior, incoming *protocol.PublicAuction) err
 	return observed
 }
 
-// ObserveInstalledNotice authenticates delayed live authorization at its
+// ObserveInstalledAuction authenticates delayed live authorization at its
 // historical parent before comparing it with the installed Result.
-func (n *Node) ObserveInstalledNotice(a *protocol.PublicAuction) error {
-	return n.observeInstalledNotice(a, nil)
+func (n *Node) ObserveInstalledAuction(a *protocol.PublicAuction) error {
+	return n.observeInstalledAuction(a, nil)
 }
 
-// ObserveInstalledNoticeFrom also verifies a direct sender's historical route.
-func (n *Node) ObserveInstalledNoticeFrom(a *protocol.PublicAuction, route protocol.SignedRoute, peer []byte, now uint64) error {
-	return n.observeInstalledNotice(a, func(authority consensus.RouteAuthority) error {
+// ObserveInstalledAuctionFrom also verifies a direct sender's historical route.
+func (n *Node) ObserveInstalledAuctionFrom(a *protocol.PublicAuction, route protocol.SignedRoute, peer []byte, now uint64) error {
+	return n.observeInstalledAuction(a, func(authority consensus.RouteAuthority) error {
 		return authority.VerifyValidator(route, peer, now)
 	})
 }
 
-func (n *Node) observeInstalledNotice(a *protocol.PublicAuction, verifyRoute func(consensus.RouteAuthority) error) error {
+func (n *Node) observeInstalledAuction(a *protocol.PublicAuction, verifyRoute func(consensus.RouteAuthority) error) error {
 	if n.halted {
 		return consensus.ErrSafetyHalt
 	}
-	if a.Recovery.Notice == nil {
-		return nil
-	}
-	r, err := n.Records().InstalledReplay(a.Open.Height)
+	r, err := n.authenticatedReplay(a.Open.Height, true)
 	if err != nil {
 		return err
 	}
-	if a.Open.Parent != r.Open.Parent || a.Winner == nil {
-		return errors.New("delayed Notice lacks its Selection or installed parent")
+	if a.Open.Parent != r.Open.Parent {
+		return errors.New("delayed Open differs from installed parent")
 	}
-	// Replay authenticated this key at the parent. The supported profiles all
-	// use ML-DSA-65, including when state pruning removed that parent's roles.
-	policy := protocol.SignaturePolicyFor(r.Open.ProtocolProfile)
-	ref := protocol.KeyRecord{Algorithm: protocol.MLDSA65Algorithm, KeyID: r.Open.ValidatorKeyID}
-	if verifyRoute != nil {
-		if err := verifyRoute(consensus.RouteAuthority{
-			Instance: r.Open.Instance, SignaturePolicy: policy, PublicKey: n.PublicKey,
-			Validator: ref,
-		}); err != nil {
-			return err
-		}
+	network := protocol.NetworkInstanceID(r.Open.NetworkInstanceID)
+	key, err := protocol.ResolveHistoricalKey(network, r.Open.ValidatorKeyID, n.PublicKey)
+	if err != nil {
+		return err
 	}
+	ref := key.Record(network)
 	if a.Open != r.Open {
 		parent := n.GetHeader(r.Open.Parent.ExecutionHash, r.Open.Parent.E)
 		open, err := consensus.Open(r.Open.Parent, ref, n.image, parent, a.Open.PublicationPlan, a.Open.OpenTime, a.Open.Attempt, r.Open.MaxCandidateBytes)
@@ -115,36 +106,22 @@ func (n *Node) observeInstalledNotice(a *protocol.PublicAuction, verifyRoute fun
 			return errors.New("delayed Open differs from historical parent context")
 		}
 	}
-	auction, err := a.Open.AuctionID()
-	if err != nil {
+	policy := n.image.Schedule.RulesAt(a.Open.ExecutionTime).Signing
+	if verifyRoute != nil {
+		if err := verifyRoute(consensus.RouteAuthority{
+			Instance: r.Open.NetworkInstanceID, SignaturePolicy: policy, PublicKey: n.PublicKey,
+			Validator: ref,
+		}); err != nil {
+			return err
+		}
+	}
+	if err := verifyHistoricalAuction(a, policy, key); err != nil {
 		return err
 	}
-	if a.Selection.AuctionID != auction {
-		return errors.New("delayed Selection belongs to a different Open")
-	}
-	if err := consensus.VerifySelection(a.Open, a.Winner.Bid, a.Selection); err != nil {
-		return err
-	}
-	key, err := ref.Resolve(protocol.NetworkInstanceID(r.Open.Instance), n.PublicKey)
-	if err != nil {
-		return err
-	}
-	if err := protocol.VerifySignature(policy, protocol.OpenSigning, &a.Open, a.OpenSignature, key); err != nil {
-		return err
-	}
-	if err := protocol.VerifySignature(policy, protocol.SelectionSigning, &a.Selection, a.SelectionSignature, key); err != nil {
-		return err
-	}
-	notice := a.Recovery.Notice
-	expected, err := protocol.NewRecoveryNotice(a.Open, a.Selection, a.Recovery.RecoveryRound, notice.Notice.NoticeTime)
-	if err != nil || notice.Notice != expected {
-		return errors.New("delayed Notice differs from its Selection context")
-	}
-	if err := protocol.VerifySignature(policy, protocol.NoticeSigning, &notice.Notice, notice.OriginalHeightValidatorSignature, key); err != nil {
-		return err
-	}
-	if r.Open == a.Open && r.Selection == a.Selection &&
-		protocol.CompatibleDecisionWindow(r.Open, notice.Notice.WindowStart, r.Body.DecisionWindowStart) {
+	if !consensus.ConflictsWithResult(a, r.Open, r.Selection, r.Body.DecisionWindowStart) {
+		if a.Recovery.Notice == nil {
+			return nil
+		}
 		_, err := n.rememberPublicNotice(a)
 		return err
 	}
@@ -158,14 +135,50 @@ func (n *Node) observeInstalledNotice(a *protocol.PublicAuction, verifyRoute fun
 	evidence, err := protocol.MarshalSSZ(&struct {
 		Authorization protocol.DeliveryAuthorization
 		Result        []byte `ssz-max:"12582912"`
-	}{publicNoticeAuthorization(a), result})
+	}{auctionAuthorization(a), result})
 	if err != nil {
 		return err
 	}
 	return n.haltOnConflict(evidence)
 }
 
-func publicNoticeAuthorization(a *protocol.PublicAuction) protocol.DeliveryAuthorization {
+// Only the historical Validator's signed obligations are compared. The
+// winning bid opens the Selection commitment and cannot authorize a new bid.
+func verifyHistoricalAuction(a *protocol.PublicAuction, policy protocol.SignaturePolicy, key protocol.SigningKey) error {
+	if err := protocol.VerifySignature(policy, protocol.OpenSigning, &a.Open, a.OpenSignature, key); err != nil {
+		return err
+	}
+	if a.Winner == nil {
+		if a.Selection != (protocol.Selection{}) || len(a.SelectionSignature) != 0 || a.Recovery.Notice != nil {
+			return errors.New("delayed Selection lacks winner")
+		}
+	} else {
+		auction, err := a.Open.AuctionID()
+		if err != nil || a.Selection.AuctionID != auction {
+			return errors.Join(err, errors.New("delayed Selection belongs to a different Open"))
+		}
+		if err := consensus.VerifySelection(a.Open, a.Winner.Bid, a.Selection); err != nil {
+			return err
+		}
+		if err := protocol.VerifySignature(policy, protocol.SelectionSigning, &a.Selection, a.SelectionSignature, key); err != nil {
+			return err
+		}
+	}
+	if notice := a.Recovery.Notice; notice != nil {
+		expected, err := protocol.NewRecoveryNotice(a.Open, a.Selection, a.Recovery.RecoveryRound, notice.Notice.NoticeTime)
+		if err != nil || notice.Notice != expected {
+			return errors.New("delayed Notice differs from its Selection context")
+		}
+		if err := protocol.VerifySignature(policy, protocol.NoticeSigning, &notice.Notice, notice.OriginalHeightValidatorSignature, key); err != nil {
+			return err
+		}
+	} else if a.Recovery.RecoveryRound != 0 {
+		return errors.New("missing delayed Notice")
+	}
+	return nil
+}
+
+func auctionAuthorization(a *protocol.PublicAuction) protocol.DeliveryAuthorization {
 	return protocol.DeliveryAuthorization{
 		Open:     protocol.SignedOpen{Open: a.Open, Signature: a.OpenSignature},
 		Selected: protocol.SignedSelection{Selection: a.Selection, Signature: a.SelectionSignature},
@@ -174,7 +187,7 @@ func publicNoticeAuthorization(a *protocol.PublicAuction) protocol.DeliveryAutho
 }
 
 func (n *Node) rememberPublicNotice(a *protocol.PublicAuction) (uint64, error) {
-	auth := publicNoticeAuthorization(a)
+	auth := auctionAuthorization(a)
 	return storage.RememberAuthorization(n.cl, a.Open.Height, &auth, n.auction().CheckDeliveryAuthorization)
 }
 

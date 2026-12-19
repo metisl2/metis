@@ -6,12 +6,10 @@ const schema = [
   ["ParentConsensusBlockId", 32],
   ["AuctionId", 32],
   ["SelectionId", 32],
-  ["SourceProtocolProfileId", 32],
   ["RecoveryRound", 8],
   ["NoticeTime", 8],
   ["WindowStart", 8],
   ["RevealDeadline", 8],
-  ["FrozenRecoveryParametersId", 32],
   ["ReasonCode", 2],
 ];
 

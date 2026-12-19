@@ -20,8 +20,9 @@ contract BridgeCodecTest is Test {
         for (uint8 direction; direction < 2; direction++) {
             string memory path = string.concat("$[", vm.toString(direction), "].");
             B.SourceDomain memory source = B.SourceDomain(
-                1, bytes32(uint256(2)), 3, bytes32(uint256(4)), bytes32(uint256(5)), 1, 1, B.Direction(direction)
+                1, bytes32(uint256(2)), 3, bytes32(uint256(4)), bytes32(uint256(5)), 1, B.Direction(direction)
             );
+            assertEq(abi.encode(source).length, 224);
             bytes memory raw = vm.parseJsonBytes(vectors, string.concat(path, "canonical"));
             (B.Envelope memory envelope, B.GenericCall memory action) = this.decode(raw, source);
             assertEq(action.data, hex"aabbcc");
@@ -52,6 +53,26 @@ contract BridgeCodecTest is Test {
         }
     }
 
+    function testUnknownBridgeVersionEvenWithMatchingDomain() external {
+        string memory vectors = vm.readFile("../spec/testvectors/bridge/generic.json");
+        for (uint8 direction; direction < 2; direction++) {
+            bytes memory raw = vm.parseJsonBytes(vectors, string.concat("$[", vm.toString(direction), "].canonical"));
+            B.Envelope memory envelope = abi.decode(raw, (B.Envelope));
+            B.SourceDomain memory source = B.SourceDomain(
+                1,
+                bytes32(uint256(2)),
+                3,
+                bytes32(uint256(4)),
+                bytes32(uint256(5)),
+                direction == 0 ? 0 : 2,
+                B.Direction(direction)
+            );
+            envelope.sourceDomain = keccak256(abi.encode(keccak256("METIS_SOURCE_DOMAIN_V1"), source));
+            vm.expectRevert(B.InvalidEnvelope.selector);
+            this.decode(abi.encode(envelope), source);
+        }
+    }
+
     /// @dev Decode asset wire bytes and check the supplied route's service gas units.
     function decodeAsset(bytes calldata raw, B.SourceDomain calldata source, uint64 units)
         external
@@ -66,7 +87,7 @@ contract BridgeCodecTest is Test {
         for (uint8 direction; direction < 2; direction++) {
             string memory path = string.concat("$[", vm.toString(direction), "].");
             B.SourceDomain memory source = B.SourceDomain(
-                1, bytes32(uint256(2)), 3, bytes32(uint256(4)), bytes32(uint256(5)), 1, 1, B.Direction(direction)
+                1, bytes32(uint256(2)), 3, bytes32(uint256(4)), bytes32(uint256(5)), 1, B.Direction(direction)
             );
             bytes memory raw = vm.parseJsonBytes(vectors, string.concat(path, "canonical"));
             (B.Envelope memory e, B.AssetTransfer memory asset) = this.decodeAsset(raw, source, 50000);

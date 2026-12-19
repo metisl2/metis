@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/mldsa"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -39,6 +40,107 @@ type clock uint64
 
 func (c clock) Now() uint64 { return uint64(c) }
 
+func TestBidScheduleRecovery(t *testing.T) {
+	plan, err := protocol.NewSchedule(1, 990, []protocol.ProtocolUpgrade{{Timestamp: 1000, Version: 2}},
+		protocol.RuleTransition{From: 1, To: 2, Rules: protocol.V1Rules()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name        string
+		first       uint64
+		interrupted bool
+	}{
+		{"compatible", 999, false},
+		{"signed conflict", 1000, false},
+		{"reserved conflict", 1000, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key, err := crypto.GenerateKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			operator := testkeys.Key{Private: key}
+			backend := &interruptedKey{LocalKey: operator.Backend()}
+			if !tc.interrupted {
+				backend.calls = 1
+			}
+			dir := t.TempDir()
+			openSigner := func(schedule protocol.Schedule) *signer.Signer {
+				s, err := signer.Open(dir, backend, operator.PublicKey(), l1source.ArchivedFacts{}, schedule)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return s
+			}
+			parent := protocol.Head{BlockID: common.Hash{1}, Time: 995}
+			first := protocol.Open{NetworkInstanceID: common.Hash{2}, Parent: parent, Height: 1, Attempt: 1, ProtocolVersion: 1,
+				ExecutionTime: tc.first, OpenTime: tc.first, BidDeadline: tc.first + 2, PublicationPlan: common.Hash{3}}
+			publicPlan, delivery := []byte("original public plan"), []byte("original candidate")
+			sign := func(s *signer.Signer, o protocol.Open, amount uint64) (protocol.NativeSignature, error) {
+				id, err := o.AuctionID()
+				if err != nil {
+					t.Fatal(err)
+				}
+				bid := protocol.Bid{AuctionID: id, SequencerKeyID: operator.PublicKey().ID(protocol.NetworkInstanceID(o.NetworkInstanceID)), Amount: amount}
+				return s.SignBid(t.Context(), &o, publicPlan, &bid, delivery, clock(o.OpenTime))
+			}
+			s := openSigner(testkeys.Schedule)
+			sig, err := sign(s, first, 1)
+			if tc.interrupted && !errors.Is(err, errLost) || !tc.interrupted && err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			calls := backend.calls
+			s = openSigner(plan)
+			defer func() { _ = s.Close() }()
+			if err := s.CheckBidOpen(&first, publicPlan); err != nil || !errors.Is(s.CheckBidOpen(&first, []byte("changed plan")), storage.ErrConflictingSigningIntent) {
+				t.Fatal("lost original Bid Open or plan", err)
+			}
+			retry := first
+			retry.Attempt, retry.ProtocolVersion = 2, 2
+			retry.OpenTime, retry.ExecutionTime, retry.BidDeadline = 1005, 1005, 1007
+			if tc.first >= 1000 {
+				if _, err := sign(s, retry, 2); !errors.Is(err, storage.ErrConflictingSigningIntent) || backend.calls != calls {
+					t.Fatalf("direct signing bypassed original Bid conflict: %v", err)
+				}
+			}
+			checkErr := s.CheckHistory(parent, nil, nil, nil)
+			if tc.first < 1000 {
+				if checkErr != nil {
+					t.Fatal(checkErr)
+				}
+				if replay, err := sign(s, first, 1); err != nil || !bytes.Equal(replay, sig) || backend.calls != calls {
+					t.Fatalf("lost original V1 signature: %v", err)
+				}
+				publicPlan[0] ^= 1
+				if _, err := sign(s, first, 2); !errors.Is(err, storage.ErrConflictingSigningIntent) || backend.calls != calls {
+					t.Fatalf("new quote changed the original plan: %v", err)
+				}
+				publicPlan[0] ^= 1
+				if _, err := sign(s, first, 2); err != nil || backend.calls != calls+1 {
+					t.Fatalf("rejected original Attempt's higher quote: %v", err)
+				}
+				if _, err := sign(s, retry, 2); err != nil || backend.calls != calls+2 {
+					t.Fatalf("rejected V2 retry: %v", err)
+				}
+				return
+			}
+			if _, err := sign(s, retry, 2); !errors.Is(err, storage.ErrConflictingSigningIntent) || backend.calls != calls {
+				t.Fatalf("new Attempt bypassed V1 Bid conflict: check=%v sign=%v dispatches=%d", checkErr, err, backend.calls-calls)
+			}
+			if !errors.Is(checkErr, storage.ErrConflictingSigningIntent) || !strings.Contains(checkErr.Error(), "H=1 Attempt=1 T_exec=1000 signed V1 scheduled V2") {
+				t.Fatalf("missing original Bid conflict details: %v", checkErr)
+			}
+			if _, saved, err := s.Intent(1, protocol.BidSigning, 1, 1); err != nil || !bytes.Equal(saved, delivery) {
+				t.Fatalf("original delivery unavailable: %v", err)
+			}
+		})
+	}
+}
+
 func TestInterruptedBid(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -52,17 +154,21 @@ func TestInterruptedBid(t *testing.T) {
 			backend := &interruptedKey{LocalKey: (testkeys.Key{Private: key}).Backend()}
 			dir := t.TempDir()
 			open := func() *signer.Signer {
-				s, err := signer.Open(dir, backend, (testkeys.Key{Private: key}).PublicKey(), l1source.ArchivedFacts{})
+				s, err := signer.Open(dir, backend, (testkeys.Key{Private: key}).PublicKey(), l1source.ArchivedFacts{}, testkeys.Schedule)
 				if err != nil {
 					t.Fatal(err)
 				}
 				return s
 			}
 			s := open()
-			o := protocol.Open{ProtocolProfile: testkeys.Profile, Height: 1, Attempt: 1, BidDeadline: 10}
-			b := protocol.Bid{Amount: tc.amount}
+			o := protocol.Open{ProtocolVersion: testkeys.Version, Height: 1, Attempt: 1, BidDeadline: 10}
+			id, err := o.AuctionID()
+			if err != nil {
+				t.Fatal(err)
+			}
+			b := protocol.Bid{Amount: tc.amount, AuctionID: id}
 			materials := []byte("original bid input")
-			if _, err := s.SignBid(t.Context(), &o, &b, materials, clock(9)); !errors.Is(err, errLost) {
+			if _, err := s.SignBid(t.Context(), &o, nil, &b, materials, clock(9)); !errors.Is(err, errLost) {
 				t.Fatal(err)
 			}
 			if err := s.Close(); err != nil {
@@ -73,11 +179,11 @@ func TestInterruptedBid(t *testing.T) {
 				t.Fatal(err)
 			}
 			other := &interruptedKey{LocalKey: (testkeys.Key{Private: replacement}).Backend()}
-			changed, err := signer.Open(dir, other, (testkeys.Key{Private: replacement}).PublicKey(), l1source.ArchivedFacts{})
+			changed, err := signer.Open(dir, other, (testkeys.Key{Private: replacement}).PublicKey(), l1source.ArchivedFacts{}, testkeys.Schedule)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := changed.SignBid(t.Context(), &o, &b, materials, clock(9)); err == nil || err.Error() != "conflicting durable signing intent" || other.calls != 0 {
+			if _, err := changed.SignBid(t.Context(), &o, nil, &b, materials, clock(9)); err == nil || err.Error() != "conflicting durable signing intent" || other.calls != 0 {
 				t.Fatalf("reserved request reissued under a different key: %v", err)
 			}
 			if err := changed.Close(); err != nil {
@@ -87,17 +193,17 @@ func TestInterruptedBid(t *testing.T) {
 			defer func() { _ = s.Close() }()
 			conflict := b
 			conflict.SequencerIndex++
-			if _, err := s.SignBid(t.Context(), &o, &conflict, materials, clock(9)); err == nil || err.Error() != "conflicting durable signing intent" {
+			if _, err := s.SignBid(t.Context(), &o, nil, &conflict, materials, clock(9)); err == nil || err.Error() != "conflicting durable signing intent" {
 				t.Fatalf("conflicting retry: %v", err)
 			}
-			sig, err := s.SignBid(t.Context(), &o, &b, materials, clock(10))
+			sig, err := s.SignBid(t.Context(), &o, nil, &b, materials, clock(10))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := protocol.VerifySignature(protocol.SignaturePolicyFor(o.ProtocolProfile), protocol.BidSigning, &b, sig, testkeys.Key{Private: key}.PublicKey()); err != nil {
+			if err := protocol.VerifySignature(protocol.SignaturePolicyFor(o.ProtocolVersion), protocol.BidSigning, &b, sig, testkeys.Key{Private: key}.PublicKey()); err != nil {
 				t.Fatal(err)
 			}
-			got, err := s.SignBid(t.Context(), &o, &b, []byte("different retransmission materials"), clock(11))
+			got, err := s.SignBid(t.Context(), &o, nil, &b, []byte("different retransmission materials"), clock(11))
 			if err != nil || !bytes.Equal(got, sig) || backend.calls != 2 {
 				t.Fatalf("saved response differs or backend dispatched again: calls=%d err=%v", backend.calls, err)
 			}
@@ -139,7 +245,7 @@ func TestLateSelectionResponse(t *testing.T) {
 	backend.LocalKey = (testkeys.Key{Private: key}).Backend()
 	dir := t.TempDir()
 	open := func() *signer.Signer {
-		s, err := signer.Open(dir, backend, (testkeys.Key{Private: key}).PublicKey(), l1source.ArchivedFacts{})
+		s, err := signer.Open(dir, backend, (testkeys.Key{Private: key}).PublicKey(), l1source.ArchivedFacts{}, testkeys.Schedule)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -172,7 +278,7 @@ func TestOpenOperatorMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s, err := signer.Open(t.TempDir(), (testkeys.Key{Private: key}).Backend(), (testkeys.Key{Private: other}).PublicKey(), l1source.ArchivedFacts{}); err == nil {
+	if s, err := signer.Open(t.TempDir(), (testkeys.Key{Private: key}).Backend(), (testkeys.Key{Private: other}).PublicKey(), l1source.ArchivedFacts{}, testkeys.Schedule); err == nil {
 		_ = s.Close()
 		t.Fatal("opened mismatched operator")
 	} else if err.Error() != "signing backend does not match operator public key" {
@@ -186,7 +292,7 @@ func TestL1ConflictGuardStopsInFlightAuction(t *testing.T) {
 		t.Fatal(err)
 	}
 	backend := &interruptedKey{LocalKey: (testkeys.Key{Private: key}).Backend(), calls: 1}
-	s, err := signer.Open(t.TempDir(), backend, (testkeys.Key{Private: key}).PublicKey(), l1source.ArchivedFacts{})
+	s, err := signer.Open(t.TempDir(), backend, (testkeys.Key{Private: key}).PublicKey(), l1source.ArchivedFacts{}, testkeys.Schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +305,7 @@ func TestL1ConflictGuardStopsInFlightAuction(t *testing.T) {
 		}
 		return nil
 	}
-	open := protocol.Open{ProtocolProfile: testkeys.Profile, Height: 1, Attempt: 1, ValidatorKeyID: s.Key().ID(protocol.NetworkInstanceID{}), BidDeadline: 8, SelectionDeadline: 10, RevealWindow: 2}
+	open := protocol.Open{ProtocolVersion: testkeys.Version, Height: 1, Attempt: 1, ValidatorKeyID: s.Key().ID(protocol.NetworkInstanceID{}), BidDeadline: 8, SelectionDeadline: 10, RevealWindow: 2}
 	completeIntake(t, s, open)
 	r := selectionRecord(t, open, 9)
 	s.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
@@ -239,7 +345,7 @@ func TestL1ConflictSuppressesSignatureReturnedByBackend(t *testing.T) {
 	r := sealSelectionForResult(t, dir, local, true, nil)
 	halt := false
 	backend := notifyingKey{local.Backend(), func() { halt = true }}
-	s, err := signer.Open(dir, backend, local.PublicKey(), l1source.ArchivedFacts{})
+	s, err := signer.Open(dir, backend, local.PublicKey(), l1source.ArchivedFacts{}, testkeys.Schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +399,7 @@ func TestRemoteSigningRecovery(t *testing.T) {
 			}
 			backend := &remoteKey{LocalKey: key.Backend()}
 			open := func(k signing.Key) (*signer.Signer, error) {
-				return signer.Open(dir, k, key.PublicKey(), l1source.ArchivedFacts{})
+				return signer.Open(dir, k, key.PublicKey(), l1source.ArchivedFacts{}, testkeys.Schedule)
 			}
 			s, err := open(backend)
 			if err != nil {
@@ -464,7 +570,7 @@ func TestUnsignedRemoteSelectionClosesAfterDeadline(t *testing.T) {
 			dir := t.TempDir()
 			open := func() *signer.Signer {
 				t.Helper()
-				s, err := signer.Open(dir, backend, key.PublicKey(), l1source.ArchivedFacts{})
+				s, err := signer.Open(dir, backend, key.PublicKey(), l1source.ArchivedFacts{}, testkeys.Schedule)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -530,7 +636,7 @@ func TestLocalRetryDiscardsRemoteUnsignedProof(t *testing.T) {
 	dir := t.TempDir()
 	open := func(backend signing.Key) *signer.Signer {
 		t.Helper()
-		s, err := signer.Open(dir, backend, key.PublicKey(), l1source.ArchivedFacts{})
+		s, err := signer.Open(dir, backend, key.PublicKey(), l1source.ArchivedFacts{}, testkeys.Schedule)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -580,7 +686,7 @@ func TestCanceledResponsePersistsRemoteSignature(t *testing.T) {
 	dir := t.TempDir()
 	open := func() *signer.Signer {
 		t.Helper()
-		s, err := signer.Open(dir, backend, key.PublicKey(), l1source.ArchivedFacts{})
+		s, err := signer.Open(dir, backend, key.PublicKey(), l1source.ArchivedFacts{}, testkeys.Schedule)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -609,7 +715,7 @@ func TestResultRetryRequiresFrozenRecord(t *testing.T) {
 	key := testkeys.Key{Private: private}
 	dir := t.TempDir()
 	r := sealSelectionForResult(t, dir, key, true, nil)
-	s, err := signer.Open(dir, key.Backend(), key.PublicKey(), l1source.ArchivedFacts{})
+	s, err := signer.Open(dir, key.Backend(), key.PublicKey(), l1source.ArchivedFacts{}, testkeys.Schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -643,13 +749,13 @@ func TestResultRetryRequiresFrozenRecord(t *testing.T) {
 
 func sealSelectionForResult(t *testing.T, dir string, key testkeys.Key, closeWindow bool, candidate []byte) *protocol.Record {
 	t.Helper()
-	s, err := signer.Open(dir, key.Backend(), key.PublicKey(), l1source.ArchivedFacts{})
+	s, err := signer.Open(dir, key.Backend(), key.PublicKey(), l1source.ArchivedFacts{}, testkeys.Schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = s.Close() }()
 	r := &protocol.Record{
-		Open: protocol.Open{Height: 1, Attempt: 1, ProtocolProfile: testkeys.Profile, BidDeadline: 10, SelectionDeadline: 12, RevealWindow: 2,
+		Open: protocol.Open{Height: 1, Attempt: 1, ProtocolVersion: testkeys.Version, BidDeadline: 10, SelectionDeadline: 12, RevealWindow: 2,
 			ValidatorKeyID: key.PublicKey().ID(protocol.NetworkInstanceID{})},
 		Selection: protocol.Selection{SignedTime: 10, RevealDeadline: 12},
 		Header:    protocol.ResultHeader{Height: 1, Time: 14, Kind: uint8(protocol.NoReveal)},
@@ -702,7 +808,7 @@ func TestSafeSignerRejectsUnregisteredPredicate(t *testing.T) {
 	key := testkeys.Key{Private: private}
 	dir := t.TempDir()
 	r := sealSelectionForResult(t, dir, key, false, []byte{0xff})
-	s, err := signer.Open(dir, key.Backend(), key.PublicKey(), l1source.ArchivedFacts{})
+	s, err := signer.Open(dir, key.Backend(), key.PublicKey(), l1source.ArchivedFacts{}, testkeys.Schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -766,7 +872,7 @@ func TestInvalidSelectionBeforeReservation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s, err := signer.Open(dir, key.Backend(), key.PublicKey(), l1source.ArchivedFacts{})
+	s, err := signer.Open(dir, key.Backend(), key.PublicKey(), l1source.ArchivedFacts{}, testkeys.Schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -789,7 +895,7 @@ func TestSafeSignerDecisionWindow(t *testing.T) {
 	r := sealSelectionForResult(t, dir, key, false, nil)
 	open := func() *signer.Signer {
 		t.Helper()
-		s, err := signer.Open(dir, key.Backend(), key.PublicKey(), l1source.ArchivedFacts{})
+		s, err := signer.Open(dir, key.Backend(), key.PublicKey(), l1source.ArchivedFacts{}, testkeys.Schedule)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -888,11 +994,11 @@ func TestSignOpenAttemptLifecycle(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			s, err := signer.Open(dir, key.Backend(), key.PublicKey(), l1source.ArchivedFacts{})
+			s, err := signer.Open(dir, key.Backend(), key.PublicKey(), l1source.ArchivedFacts{}, testkeys.Schedule)
 			if err != nil {
 				t.Fatal(err)
 			}
-			o := protocol.Open{Height: 1, Attempt: 1, ProtocolProfile: testkeys.Profile, ValidatorKeyID: key.PublicKey().ID(protocol.NetworkInstanceID{}), BidDeadline: 8, SelectionDeadline: 10, RevealWindow: 2}
+			o := protocol.Open{Height: 1, Attempt: 1, ProtocolVersion: testkeys.Version, ValidatorKeyID: key.PublicKey().ID(protocol.NetworkInstanceID{}), BidDeadline: 8, SelectionDeadline: 10, RevealWindow: 2}
 			if _, err := s.SignOpen(t.Context(), &o, nil); err != nil {
 				t.Fatal(err)
 			}
@@ -904,7 +1010,7 @@ func TestSignOpenAttemptLifecycle(t *testing.T) {
 			if err := s.Close(); err != nil {
 				t.Fatal(err)
 			}
-			s, err = signer.Open(dir, key.Backend(), key.PublicKey(), l1source.ArchivedFacts{})
+			s, err = signer.Open(dir, key.Backend(), key.PublicKey(), l1source.ArchivedFacts{}, testkeys.Schedule)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -912,7 +1018,7 @@ func TestSignOpenAttemptLifecycle(t *testing.T) {
 			o.Attempt = tc.attempt
 			sig, err := s.SignOpen(t.Context(), &o, nil)
 			if tc.allowed {
-				if err != nil || protocol.VerifySignature(protocol.SignaturePolicyFor(o.ProtocolProfile), protocol.OpenSigning, &o, sig, key.PublicKey()) != nil {
+				if err != nil || protocol.VerifySignature(protocol.SignaturePolicyFor(o.ProtocolVersion), protocol.OpenSigning, &o, sig, key.PublicKey()) != nil {
 					t.Fatal("missing valid successor", err)
 				}
 				return
@@ -947,7 +1053,7 @@ func TestSignSelectionBinding(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = s.Close() }()
-			o := protocol.Open{Height: 1, Attempt: 1, ProtocolProfile: testkeys.Profile, ValidatorKeyID: s.Key().ID(protocol.NetworkInstanceID{}), BidDeadline: 8, SelectionDeadline: 10, RevealWindow: 2}
+			o := protocol.Open{Height: 1, Attempt: 1, ProtocolVersion: testkeys.Version, ValidatorKeyID: s.Key().ID(protocol.NetworkInstanceID{}), BidDeadline: 8, SelectionDeadline: 10, RevealWindow: 2}
 			old, err := o.AuctionID()
 			if err != nil {
 				t.Fatal(err)
@@ -1076,7 +1182,7 @@ func prepareSelection(t *testing.T, dir string, key testkeys.Key, deadline uint6
 	if err != nil {
 		t.Fatal(err)
 	}
-	o := protocol.Open{Height: 1, Attempt: 1, ProtocolProfile: testkeys.Profile, ValidatorKeyID: key.PublicKey().ID(protocol.NetworkInstanceID{}), BidDeadline: deadline - 1, SelectionDeadline: deadline, RevealWindow: 2}
+	o := protocol.Open{Height: 1, Attempt: 1, ProtocolVersion: testkeys.Version, ValidatorKeyID: key.PublicKey().ID(protocol.NetworkInstanceID{}), BidDeadline: deadline - 1, SelectionDeadline: deadline, RevealWindow: 2}
 	completeIntake(t, s, o)
 	if err = s.Close(); err != nil {
 		t.Fatal(err)
@@ -1095,7 +1201,7 @@ func TestSelectionSigningTime(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = s.Close() }()
-	o := protocol.Open{Height: 1, Attempt: 1, ProtocolProfile: testkeys.Profile, ValidatorKeyID: s.Key().ID(protocol.NetworkInstanceID{}), BidDeadline: 8, SelectionDeadline: 10, RevealWindow: 2}
+	o := protocol.Open{Height: 1, Attempt: 1, ProtocolVersion: testkeys.Version, ValidatorKeyID: s.Key().ID(protocol.NetworkInstanceID{}), BidDeadline: 8, SelectionDeadline: 10, RevealWindow: 2}
 	completeIntake(t, s, o)
 	r := selectionRecord(t, o, 9)
 	raw := selectionBytes(t, r)

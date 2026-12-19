@@ -42,7 +42,8 @@ func TestHubPrefixVectors(t *testing.T) {
 	}
 	for _, row := range rows {
 		t.Run(row.Name, func(t *testing.T) {
-			got, err := DecodeRequestPrefix(row.Data)
+			schedule, _ := NewSchedule(1, 0, nil)
+			got, err := schedule.DecodeRequestPrefix(row.Data)
 			if row.Error != "" {
 				if err == nil || err.Error() != row.Error {
 					t.Fatalf("got %v, want %s", err, row.Error)
@@ -58,7 +59,7 @@ func TestHubPrefixVectors(t *testing.T) {
 }
 
 func TestStableHubRequestID(t *testing.T) {
-	r := HubRequest{Instance: [32]byte{1}, Sequence: 1, Kind: CreateSequencer, Schema: RequestSchema, EnqueuedHeight: 1}
+	r := HubRequest{Instance: [32]byte{1}, Sequence: 1, Kind: CreateSequencer, EnqueuedExecutionTime: 1, EnqueuedHeight: 1}
 	hub := RequestHubAddress()
 	original := r.ID(hub)
 	body, err := r.Encode()

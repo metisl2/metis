@@ -157,7 +157,8 @@ func TestInstalledClosedAttemptStopsSigner(t *testing.T) {
 	if err = n.Import(t.Context(), raw); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = n.Produce(t.Context(), &clock, v, s, protocol.Input{BidGwei: 20}); !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || !strings.Contains(err.Error(), "installed result belongs to a locally closed attempt") {
+	if _, err = n.Produce(t.Context(), &clock, v, s, protocol.Input{BidGwei: 20}); !errors.Is(err, consensus.ErrSafetyHalt) ||
+		errors.Is(err, consensus.ErrSelectionRecovery) || !n.Halted() || !strings.Contains(err.Error(), "installed result belongs to a locally closed attempt") {
 		t.Fatalf("closed-attempt history: %v", err)
 	}
 }
@@ -165,7 +166,7 @@ func TestInstalledClosedAttemptStopsSigner(t *testing.T) {
 func TestAdmissionBudgetSurvivesSignerRestart(t *testing.T) {
 	dir := t.TempDir()
 	s := validatorSigner(t, dir, 1)
-	o := protocol.Open{Height: 1, Attempt: 1, ProtocolProfile: testkeys.Profile}
+	o := protocol.Open{Height: 1, Attempt: 1, ProtocolVersion: testkeys.Version}
 	if _, err := s.SignOpen(t.Context(), &o, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -217,12 +218,15 @@ func TestAdmissionBudgetSurvivesSignerRestart(t *testing.T) {
 
 func TestAmbiguousSelectionDeadline(t *testing.T) {
 	img := testgenesis.Approved(t)
+	start := img.Execution.Timestamp
+	// Interrupt an old Selection, then reopen after new enrollment has stopped.
+	img.Schedule = upgradeSchedule(t, start, start+5, start+100)
 	for _, boundary := range []string{"signed", "signature"} {
 		t.Run(boundary, func(t *testing.T) {
 			n := installed(t, t.TempDir(), img)
 			dir := t.TempDir()
-			v := validatorSigner(t, dir, 1)
-			s := sequencerSigner(t, t.TempDir(), 2)
+			v := signerWithSource(t, dir, 1, true, img.Schedule)
+			s := signerWithSource(t, t.TempDir(), 2, false, img.Schedule)
 			defer func() {
 				if err := errors.Join(n.Close(), v.Close(), s.Close()); err != nil {
 					t.Error(err)
@@ -246,8 +250,11 @@ func TestAmbiguousSelectionDeadline(t *testing.T) {
 			if err := v.Close(); err != nil {
 				t.Fatal(err)
 			}
-			v = validatorSigner(t, dir, 1)
+			v = signerWithSource(t, dir, 1, true, img.Schedule)
 			clock += 10
+			if img.Schedule.VersionAt(clock.Now()) != 2 {
+				t.Fatal("did not restart across activation")
+			}
 			v.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
 				if p == protocol.SelectionSigning && stage == "signed" {
 					t.Fatal("computed a second Selection signature")
@@ -266,7 +273,7 @@ func TestAmbiguousSelectionDeadline(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if r.Open.Attempt != 1 || r.Winner.Bid.Amount != 20 || r.Selection.SignedTime > r.Open.SelectionDeadline {
+				if r.Open.ProtocolVersion != 1 || r.Open.Attempt != 1 || r.Winner.Bid.Amount != 20 || r.Selection.SignedTime > r.Open.SelectionDeadline {
 					t.Fatal("recovery changed the original selection")
 				}
 			}
@@ -320,16 +327,25 @@ func TestSignedHistoryHalt(t *testing.T) {
 			t.Fatal("duplicate header", err)
 		}
 		foreign := header
-		foreign.Header.NetworkID[0] ^= 1
+		foreign.Header.NetworkInstanceID[0] ^= 1
 		foreign.Signature = auctionTestSignature(t, v2, protocol.ResultSigning, &foreign.Header)
 		if err := observer.ObserveNextHeader(foreign, nil); !errors.Is(err, consensus.ErrInvalidSignedHeader) {
 			t.Fatal("foreign network", err)
 		}
-		next.Open.ProtocolProfile[0] ^= 1
-		next.Open.HeightContext, err = protocol.HeightContext(next.Open.Parent, next.Open.ProtocolProfile, next.Open.ExecutionProfile)
-		if err != nil {
-			t.Fatal(err)
+		early := header
+		early.Header.Time = early.Header.ExecutionTime - 1
+		early.Signature = auctionTestSignature(t, v2, protocol.ResultSigning, &early.Header)
+		if err := observer.ObserveNextHeader(early, nil); !errors.Is(err, consensus.ErrInvalidSignedHeader) || observer.Halted() {
+			t.Fatal("accepted completion before execution", err)
 		}
+		mismatch := *next
+		mismatch.Header.ExecutionTime++
+		mismatch.Header.Time = max(mismatch.Header.Time, mismatch.Header.ExecutionTime)
+		mismatch.Signature = auctionTestSignature(t, v2, protocol.ResultSigning, &mismatch.Header)
+		if _, err := observer.round().Verify(t.Context(), &mismatch); err == nil || !strings.Contains(err.Error(), "result header differs from replay") {
+			t.Fatal("signed header must agree with the Open execution time", err)
+		}
+		next.Open.ProtocolVersion++
 		next.Body.OpenRoot, err = protocol.HashTreeRoot(&next.Open)
 		if err != nil {
 			t.Fatal(err)
@@ -339,7 +355,7 @@ func TestSignedHistoryHalt(t *testing.T) {
 			t.Fatal(err)
 		}
 		if err := observer.ObserveNextHeader(header, nil); !errors.Is(err, protocol.ErrInvalidSignatureValues) {
-			t.Fatalf("unsigned profile change: %v", err)
+			t.Fatalf("unsigned version change: %v", err)
 		}
 		header.Signature = auctionTestSignature(t, v2, protocol.ResultSigning, &header.Header)
 		next.Header, next.Signature = header.Header, header.Signature
@@ -349,11 +365,11 @@ func TestSignedHistoryHalt(t *testing.T) {
 		}
 		fresh := installed(t, t.TempDir(), img)
 		defer func() { _ = fresh.Close() }()
-		if err := fresh.Import(t.Context(), bad); err == nil || err.Error() != "auction Open differs from frozen parent or development profile" {
-			t.Fatal("invalid Open profile", err)
+		if err := fresh.Import(t.Context(), bad); err == nil || !strings.Contains(err.Error(), "protocol schedule conflict") {
+			t.Fatal("invalid Open version", err)
 		}
 		if err := observer.ObserveNextHeader(header, nil); !errors.Is(err, consensus.ErrSafetyHalt) || observer.Head() != next.Open.Parent {
-			t.Fatalf("authenticated profile conflict: %v", err)
+			t.Fatalf("authenticated version conflict: %v", err)
 		}
 	})
 	for _, foreignFirst := range []bool{false, true} {
@@ -1068,7 +1084,7 @@ func TestResultWitnessRecovery(t *testing.T) {
 				// is required to authenticate this specific fault.
 				reveals[0].Proof[0] ^= 1
 			}
-			refs, witnesses := revealInputs(t, f.n.profile.Instance, reveals)
+			refs, witnesses := revealInputs(t, f.n.image.NetworkInstanceID(), reveals)
 			offer := consensus.Offer{Index: 0, Signer: f.seq, Input: protocol.Input{BidGwei: 1}}
 			switch tc.kind {
 			case protocol.Normal:
@@ -1109,8 +1125,7 @@ func TestResultWitnessRecovery(t *testing.T) {
 			if err := v.Close(); err != nil {
 				t.Fatal(err)
 			}
-			domain := protocol.BlockIDDomain(f.n.profile.BlockDomain)
-			if _, err := f.n.round().Verify(t.Context(), r, domain); err != nil {
+			if _, err := f.n.round().Verify(t.Context(), r); err != nil {
 				t.Fatal("valid Result failed verification", err)
 			}
 			if invalidProof && r.Body.Predicate != consensus.InvalidKeyReveal {
@@ -1131,7 +1146,7 @@ func TestResultWitnessRecovery(t *testing.T) {
 				}
 				r.KeyRevealWitnesses = witnesses
 			}
-			if _, err := f.n.round().Verify(t.Context(), r, domain); err == nil {
+			if _, err := f.n.round().Verify(t.Context(), r); err == nil {
 				t.Fatal("verified inconsistent witnesses")
 			}
 			db, err := storage.OpenSignerJournal(dir)
@@ -1269,7 +1284,7 @@ func TestPreResultWitnessRecovery(t *testing.T) {
 			f := newRequestNodes(t, img)
 			f.normal(f.creationTransactions(1, 1000)...)
 			head := f.n.Head()
-			refs, witnesses := revealInputs(t, f.n.profile.Instance, f.creationReveals(1, 1))
+			refs, witnesses := revealInputs(t, f.n.image.NetworkInstanceID(), f.creationReveals(1, 1))
 			vDir, sDir := t.TempDir(), t.TempDir()
 			v, s := validatorSigner(t, vDir, 1), sequencerSigner(t, sDir, 2)
 			ctx, cancel := context.WithCancel(t.Context())
@@ -1651,7 +1666,7 @@ func TestSealedDeliveryCorruption(t *testing.T) {
 			installed := withWitness || damage == "frozen candidate"
 			if withWitness {
 				f.normal(f.creationTransactions(1, 1000)...)
-				offer.Input.KeyReveals, offer.KeyRevealWitnesses = revealInputs(t, f.n.profile.Instance, f.creationReveals(1, 1))
+				offer.Input.KeyReveals, offer.KeyRevealWitnesses = revealInputs(t, f.n.image.NetworkInstanceID(), f.creationReveals(1, 1))
 			}
 			if installed {
 				raw, err := f.n.ProduceAuction(t.Context(), &f.clock, v, []consensus.Offer{offer})
@@ -1766,7 +1781,7 @@ func TestSealedDeliveryCorruption(t *testing.T) {
 					t.Error("history accepted inconsistent journal", err)
 				}
 				// Isolate journal retirement from settlement verification.
-				a := rolesigner.SigningRetirement{NetworkInstanceID: sealed.Record.Open.Instance, KeyID: common.Hash(sealed.Record.Open.ValidatorKeyID), Through: h, LastBlockID: f.replica.Head().BlockID, AcceptedID: common.Hash{1}}
+				a := rolesigner.SigningRetirement{NetworkInstanceID: sealed.Record.Open.NetworkInstanceID, KeyID: common.Hash(sealed.Record.Open.ValidatorKeyID), Through: h, LastBlockID: f.replica.Head().BlockID, AcceptedID: common.Hash{1}}
 				err := v.ReconcileBatch(1, a, f.replica.signingReplay, func(rolesigner.SigningRetirement) error { return nil }, true)
 				if !errors.Is(err, storage.ErrConflictingSigningIntent) || v.RetiredThrough() != 0 {
 					t.Error("retired inconsistent journal", err)

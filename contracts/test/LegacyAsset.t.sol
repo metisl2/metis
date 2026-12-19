@@ -300,10 +300,10 @@ contract LegacyAssetLifecycleTest is AssetLifecycleFixture {
             address(r2)
         );
         B.SourceDomain memory em = B.SourceDomain(
-            block.chainid, eth, block.chainid, metis, bytes32(uint256(3)), 1, 1, B.Direction.EthereumToMetis
+            block.chainid, eth, block.chainid, metis, bytes32(uint256(3)), 1, B.Direction.EthereumToMetis
         );
         B.SourceDomain memory me = B.SourceDomain(
-            block.chainid, metis, block.chainid, eth, bytes32(uint256(4)), 1, 1, B.Direction.MetisToEthereum
+            block.chainid, metis, block.chainid, eth, bytes32(uint256(4)), 1, B.Direction.MetisToEthereum
         );
         deployCodeTo("AssetSourceFixture", abi.encode(em, r1, escrow), address(hub));
         deployCodeTo("AssetSourceFixture", abi.encode(me, r2, escrow), L2_OUTBOX);

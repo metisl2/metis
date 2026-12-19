@@ -1,11 +1,10 @@
 {
-  "ProtocolProfileID": "0x3e937178a79a42f11312565f714873e01f733957c69c80e55d618b05cc60f6aa",
-  "ExecutionProfileID": "0xcaccd5e2a2c1cebc07c2499faa3c334b81836b8d2bbf9d295e25b1b434d882a3",
+  "ProtocolVersion": 1,
+  "DAEnvelopeUnits": 128,
   "ExecutionConfig": {
     "GenesisFork": "amsterdam"
   },
   "AuthenticationVersion": "0x425abacc2f463da983b2586904df67616b80eeea8620a0f3ecdfab11e54dd47c",
-  "BlockIDDomain": "0x4d455449535f424c4f434b5f4944000000000000000000000000000000000000",
   "ExecutionParameters": {
     "TargetGasLimit": 60000000,
     "MaxTransactions": 4096,
@@ -29,5 +28,5 @@
   },
   "DepositEscrowCodeHash": "0x08cafb19aba12a2f690aec6f45dfa7db56ae0bc481d3aa46c4eff91b719ffb2e",
   "OperationsVaultCodeHash": "0xdf4e3efd386224853304afb82d5a7a7a17cf49c57c90876634a5d7ef77471473",
-  "HubCodeHash": "0xc665e6299e298036dfe5b77011e08bc44306ee702751a087391f1a883eae649c"
+  "HubCodeHash": "0x89a0f4ff41d1963f32bf17cefd934af7b7948082e084f9624816d47c86efe0a1"
 }

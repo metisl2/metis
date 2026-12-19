@@ -194,10 +194,9 @@ contract OperationsVaultTest is Test {
 
     function deploySource() private returns (OperationsSource) {
         bytes32 key = bytes32(uint256(1));
-        B.SourceDomain memory d = B.SourceDomain(block.chainid, key, 1, key, key, 1, 1, B.Direction.MetisToEthereum);
+        B.SourceDomain memory d = B.SourceDomain(block.chainid, key, 1, key, key, 1, B.Direction.MetisToEthereum);
         DeploymentProof.Deployment memory account = DeploymentProof.Deployment(address(42), key);
-        AcceptedStorage.Route memory route =
-            AcceptedStorage.Route(DeploymentProof.Proxy(account, account), key, key, key);
+        AcceptedStorage.Route memory route = AcceptedStorage.Route(account, key, key);
         deployCodeTo("OperationsSource", abi.encode(d, route), L2_OUTBOX);
         return OperationsSource(L2_OUTBOX);
     }

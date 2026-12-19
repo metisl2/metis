@@ -3,7 +3,6 @@ package da
 import (
 	"bytes"
 	"compress/gzip"
-	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"io"
@@ -12,25 +11,17 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
-	"github.com/ethereum/go-ethereum/crypto/kzg4844"
-	"github.com/ethereum/go-ethereum/params"
 
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/protocol"
 )
 
 // The second unsigned candidate straddles the first blob boundary in a Proven Replay batch.
-func TestTwoBlobOpening(t *testing.T) {
+func TestTwoBlobRecovery(t *testing.T) {
 	const first, last = 1, 2
 	records := pairFixtureRecords(t)
-	profile, err := jsonfile.Read[struct{ BlockIDDomain common.Hash }]("../genesis/profile.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	domain := protocol.BlockIDDomain(profile.BlockIDDomain)
-	base, err := replayManifest(records, domain, nil)
+	base, err := replayManifest(records, v1Schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +48,7 @@ func TestTwoBlobOpening(t *testing.T) {
 		all = binary.LittleEndian.AppendUint32(all, uint32(len(unsigned)))
 		all = append(all, unsigned...)
 	}
-	manifest, blobs, _, err := packManifest(base, segments, nil)
+	manifest, blobs, hashes, err := packManifest(base, segments, nil)
 	if err != nil || len(blobs) != 2 || crossHeight != last {
 		t.Fatalf("expected H%d to cross the blob boundary: %d, %d, %v", last, crossHeight, len(blobs), err)
 	}
@@ -65,33 +56,18 @@ func TestTwoBlobOpening(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pos := Position{Network: protocol.NetworkInstanceID(manifest.NetworkInstanceID), Settlement: common.HexToHash("0x02"), Batch: id}
-	context := bytes.Join([][]byte{pos.Network[:], pos.Settlement[:], pos.Batch[:]}, nil)
-	var claims []byte
-	precompile := vm.PrecompiledContractsCancun[common.BytesToAddress([]byte{0x0a})]
-	for i := range blobs {
-		pos.Index = uint32(i)
-		c, opening, y, err := pos.Opening(&blobs[i])
-		if err != nil {
-			t.Fatal(err)
-		}
-		h := kzg4844.CalcBlobHashV1(sha256.New(), &c)
-		z := pos.Challenge(&blobs[i], h)
-		encoded := bytes.Join([][]byte{h[:], z[:], y[:], c[:], opening[:]}, nil)
-		if _, err = precompile.Run(encoded); err != nil || precompile.RequiredGas(encoded) != params.BlobTxPointEvaluationPrecompileGas {
-			t.Fatal("point evaluation", err)
-		}
-		wrong := pos.Challenge(&blobs[1-i], h)
-		copy(encoded[32:64], wrong[:])
-		if _, err = precompile.Run(encoded); err == nil {
-			t.Fatal("opening accepted substituted blob")
-		}
-		context = append(context, h[:]...)
-		claims = append(claims, z[:]...)
-		claims = append(claims, y[:]...)
+	settlement := common.HexToHash("0x02")
+	context := bytes.Join([][]byte{manifest.NetworkInstanceID[:], settlement[:], id[:], hashes[0][:], hashes[1][:]}, nil)
+	if _, err := RecoverIndexedBatch(manifest, blobs, hashes, v1Schedule); err != nil {
+		t.Fatal(err)
 	}
+	blobs[0], blobs[1] = blobs[1], blobs[0]
+	if _, err := RecoverIndexedBatch(manifest, blobs, hashes, v1Schedule); err == nil {
+		t.Fatal("accepted swapped Blobs")
+	}
+	blobs[0], blobs[1] = blobs[1], blobs[0]
 	context = binary.BigEndian.AppendUint32(context, uint32(manifest.EncodedLength-BlobCapacity))
-	public := bytes.Join([][]byte{context, claims, crypto.Keccak256(all)}, nil)
+	public := bytes.Join([][]byte{context, crypto.Keccak256(all)}, nil)
 	spec, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		t.Fatal(err)
@@ -109,7 +85,7 @@ func TestTwoBlobOpening(t *testing.T) {
 			t.Fatalf("changed pair %s: %v", name, err)
 		}
 	}
-	t.Logf("encoded %d bytes, H%d crosses the boundary, precompile gas %d", manifest.EncodedLength, crossHeight, 2*params.BlobTxPointEvaluationPrecompileGas)
+	t.Logf("encoded %d bytes, H%d crosses the boundary", manifest.EncodedLength, crossHeight)
 }
 
 func pairFixtureRecords(t *testing.T) [][]byte {
@@ -152,6 +128,9 @@ func (h journalHistory) BlockIDAt(height uint64) (common.Hash, error) {
 	if height == 0 {
 		return h.parent, nil
 	}
+	if height < uint64(len(h.records)) {
+		return h.records[height].Open.Parent.BlockID, nil
+	}
 	return h.last, nil
 }
 func (h journalHistory) InstalledReplay(height uint64) (protocol.ReplayRecord, error) {
@@ -160,10 +139,6 @@ func (h journalHistory) InstalledReplay(height uint64) (protocol.ReplayRecord, e
 
 func TestInstalledSignatureJournal(t *testing.T) {
 	manifest, err := jsonfile.Read[BatchManifest]("../spec/testvectors/da/pair/manifest.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := jsonfile.Read[struct{ BlockIDDomain common.Hash }]("../genesis/profile.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,14 +154,12 @@ func TestInstalledSignatureJournal(t *testing.T) {
 		}
 		history.records = append(history.records, input)
 	}
-	open := history.records[0].Open
-	profiles := func(uint64) (common.Hash, common.Hash) { return open.ProtocolProfile, open.ExecutionProfile }
-	signatureProfile := common.Hash{1}
+	const signatureProofVersion protocol.SignatureProofVersion = 1
 	derive := func() (protocol.SignaturePublicValues, error) {
-		return InstalledSignatureJournal(t.Context(), 1, 2, signatureProfile, protocol.BlockIDDomain(cfg.BlockIDDomain), profiles, history)
+		return InstalledSignatureJournal(t.Context(), 1, 2, signatureProofVersion, v1Schedule, history)
 	}
 	j, err := derive()
-	if err != nil || j.AuthListCommitment != manifest.AuthListCommitment || j.LastBlockID != manifest.LastBlockID || j.SignatureProfileID != signatureProfile {
+	if err != nil || j.AuthListCommitment != manifest.AuthListCommitment || j.LastBlockID != manifest.LastBlockID || j.SignatureProofVersion != signatureProofVersion {
 		t.Fatal(j, err)
 	}
 	history.last[0] ^= 1

@@ -1,8 +1,7 @@
 import { readFileSync } from "node:fs";
 import { emit, keccak, pair, uintLE } from "./reference.mjs";
 
-const registry = JSON.parse(readFileSync("protocol/signature-policy.json"));
-const profile = JSON.parse(readFileSync("genesis/profile.json")).ProtocolProfileID;
+const protocolVersion = JSON.parse(readFileSync("spec/protocol/v1.json")).ProtocolVersion;
 const genesis = JSON.parse(readFileSync("spec/genesis/manifest.json"));
 const raw = (hex) => Buffer.from(hex.slice(2), "hex");
 const hex = (bytes) => "0x" + bytes.toString("hex");
@@ -36,12 +35,12 @@ emit({
     root: hex(pair(uintLE(algorithm, 32), raw(keyRecordID))),
   },
   proofOfPossession: {
-    profile,
+    protocolVersion,
     algorithm: enrolled.Algorithm,
     publicKey: enrolled.Key,
     keyID: id,
     digest: "0x" + digest,
     proof: enrolled.ProofOfPossession,
-    proofBytes: registry.algorithms[enrolled.Algorithm].proofOfPossessionBytes,
+    proofBytes: raw(enrolled.ProofOfPossession).length,
   },
 });

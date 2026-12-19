@@ -201,7 +201,7 @@ func TestFinalizedStateRotation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		record := protocol.FinalizedRange{ID: trust.AcceptedID, RegisteredID: trust.RegisteredID, Head: anchor, Outbox: &outbox}
+		record := protocol.FinalizedRange{ID: trust.AcceptedID, RegisteredID: trust.RegisteredID, HistoryVersion: trust.HistoryVersion, Head: anchor, Outbox: &outbox}
 		observer := protocol.SettlementView{
 			Network: trust.Route.Network, Instance: trust.Route.Instance, Genesis: img.Commitments.GenesisBlockID,
 			CanonicalView: common.Hash{1}, SafeView: common.Hash{2},

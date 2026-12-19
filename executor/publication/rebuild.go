@@ -24,7 +24,7 @@ func Rebuild(ctx context.Context, index *indexer.Index, ledger *pebble.DB, store
 	if err != nil {
 		return err
 	}
-	prefix := imt.TileProfileID.Hex()
+	prefix := fmt.Sprint(imt.TileFormatV1)
 	if err = ledger.DeleteRange([]byte(prefix+"/"), []byte(prefix+"0"), pebble.Sync); err != nil {
 		return err
 	}
@@ -59,7 +59,7 @@ func completedTasks(ledger *pebble.DB) ([]Task, error) {
 		if err = json.Unmarshal(it.Value(), &t); err != nil {
 			return nil, err
 		}
-		if !bytes.Equal(it.Key(), completedKey(t)) || t.Manifest.Profile != imt.TileProfileID {
+		if !bytes.Equal(it.Key(), completedKey(t)) || t.Manifest.TileFormatVersion != imt.TileFormatV1 {
 			return nil, fmt.Errorf("invalid completed publication %s", it.Key())
 		}
 		tasks = append(tasks, t)

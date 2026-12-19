@@ -1,7 +1,7 @@
 // Construct an unsigned L2 enableReceiving transaction from archived EIP-1186 openings.
 import { readFileSync } from "node:fs";
 import { encodeFunctionData, toHex } from "viem";
-import { acceptedSlots, implementationSlot } from "../da/accepted-layout.mjs";
+import { acceptedSlots } from "../da/accepted-layout.mjs";
 import { parseProtocolJSON } from "../da/protocol-json.mjs";
 
 const [evidenceFile, originIdentity, acceptedID, domain] = process.argv.slice(2);
@@ -12,7 +12,7 @@ if (!evidenceFile || !originIdentity || !acceptedID || !domain)
 const evidence = parseProtocolJSON(readFileSync(evidenceFile));
 const load = (path) => JSON.parse(readFileSync(new URL(path, import.meta.url)));
 const { abi } = load("../../contracts/out/L2BridgeDispatcher.sol/L2BridgeDispatcher.json");
-const profile = load("../../genesis/profile.json");
+const protocol = load("../../spec/protocol/v1.json");
 const positions = acceptedSlots(evidence.Height);
 const slots = new Map(evidence.Proxy.storageProof.map((entry) => [BigInt(entry.key), entry]));
 const opening = (key) => {
@@ -24,8 +24,8 @@ const words = positions.record.map((key) => BigInt(opening(key).value));
 const word = (i) => toHex(words[i], { size: 32 });
 if (words[8] > 1n) throw Error("invalid Outbox presence");
 const record = {
-  batchID: word(0),
-  settlementProfileID: word(1),
+  batchCommitment: word(0),
+  proofConfigHash: word(1),
   postAnchor: {
     consensusHeight: words[2],
     consensusBlockID: word(3),
@@ -37,17 +37,13 @@ const record = {
   },
 };
 const proof = {
-  deployment: {
-    proxyAccount: evidence.Proxy.accountProof,
-    implementationSlot: opening(implementationSlot).proof,
-    implementationAccount: evidence.Implementation.accountProof,
-  },
+  account: evidence.Proxy.accountProof,
   config: positions.config.map((key) => opening(key).proof),
   record: positions.record.map((key) => opening(key).proof),
 };
 console.log(
   JSON.stringify({
-    to: profile.SystemAddresses.L2BridgeDispatcher,
+    to: protocol.SystemAddresses.L2BridgeDispatcher,
     data: encodeFunctionData({
       abi,
       functionName: "enableReceiving",

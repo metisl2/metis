@@ -20,79 +20,61 @@ struct StateAnchor {
     OutboxCheckpoint outbox;
 }
 
-/// @dev Records the post-state of an accepted batch under its settlement profile.
+/// @dev One accepted range commits its ordered batches, actual proof configuration and post-state.
 struct AcceptedRecord {
-    bytes32 batchID;
-    bytes32 settlementProfileID;
+    bytes32 batchCommitment;
+    bytes32 proofConfigHash;
     StateAnchor postAnchor;
 }
 
-/// @dev Public inputs passed to the verifier for a registered batch extending the current anchor.
+/// @dev Inputs not directly available in Settlement storage. Each claim is proved as one
+/// continuous execution using one history checkpoint and one Metis protocol version.
+struct SettlementClaim {
+    bytes32[] batches;
+    /// @dev Four BE64 values in order: start and end heights, start and end execution times.
+    bytes32 range;
+    /// @dev First replay commitment unchanged, then fold each next commitment under METIS_REPLAYS_V1.
+    bytes32 replayCommitment;
+    bytes32 historyCheckpointID;
+    StateAnchor post;
+}
+
+/// @dev Canonical 896-byte journal. The eight leading words are followed by the parent at
+/// offset 256 and post at 576. Word 7 [192,224) binds the packed range and actual L1 bitmaps.
+/// The DA Guest must derive the complete bitmaps from independently authenticated Blobs.
 struct SettlementPublicValues {
     bytes32 network;
     bytes32 instance;
-    bytes32 profile;
-    bytes32 batch;
-    bytes32 replay;
-    bytes32 openings;
+    bytes32 proofConfigHash;
+    bytes32 scheduleCommitment;
+    bytes32 batchCommitment;
+    bytes32 replayCommitment;
+    bytes32 rangePublicationCommitment;
     bytes32 historyCheckpointID;
     StateAnchor parent;
     StateAnchor post;
 }
 
-/// @dev Ordered public commitment to a blob's versioned hash and opening coordinates.
-struct OpeningPosition {
-    uint32 index;
-    bytes32 versionedHash;
-    bytes32 z;
-    bytes32 y;
+/// @dev Commit to domain, 32-byte count, and one 32-byte ID per Batch, in height order.
+/// Even a singleton uses the full list encoding. There is no ABI offset before the count.
+function batchCommitment(bytes32[] memory batches) pure returns (bytes32) {
+    return keccak256(abi.encodePacked(keccak256("METIS_BATCHES_V2"), uint256(batches.length), batches));
+}
+
+/// @dev Standard ABI, including the dynamic array offset 96, its length and each uint256 word.
+function rangePublicationCommitment(bytes32 range, uint256[] memory bitmaps) pure returns (bytes32) {
+    return keccak256(abi.encode(keccak256("METIS_RANGE_PUBLICATION_V1"), range, bitmaps));
 }
 
 /// @dev Bind an accepted record to the network and settlement instance.
 /// @param network Metis network instance ID.
 /// @param instance Settlement instance ID.
-/// @param r Accepted batch, profile and post-state.
+/// @param r Accepted range, configuration hash and post-state.
 /// @return Accepted record identifier.
 function acceptedID(bytes32 network, bytes32 instance, AcceptedRecord memory r) pure returns (bytes32) {
     return keccak256(
-        abi.encode(keccak256("METIS_ACCEPTED_V1"), network, instance, r.batchID, r.settlementProfileID, r.postAnchor)
+        abi.encode(
+            keccak256("METIS_ACCEPTED_V1"), network, instance, r.batchCommitment, r.proofConfigHash, r.postAnchor
+        )
     );
-}
-
-/// @notice The ordered openings do not match the expected blobs or fail KZG verification.
-error InvalidOpening();
-
-uint256 constant PACKED_OPENING_BYTES = 160;
-
-/// @dev Derive the EIP-4844 versioned hashes in opening order.
-function openingHashes(bytes calldata openings, uint256 count) pure returns (bytes32[] memory hashes) {
-    if (openings.length != count * PACKED_OPENING_BYTES) revert InvalidOpening();
-    hashes = new bytes32[](count);
-    for (uint256 i; i < count; ++i) {
-        uint256 start = i * PACKED_OPENING_BYTES + 64;
-        bytes32 digest = sha256(openings[start:start + 48]);
-        hashes[i] = bytes32(uint256(digest) & (type(uint256).max >> 8)) | bytes32(bytes1(0x01));
-    }
-}
-
-/// @dev Verify one point opening per blob through the Ethereum KZG point-evaluation precompile.
-/// @param hashes Expected versioned hashes in batch order.
-/// @param openings Commitments, coordinates and proofs in the same order.
-/// @return Domain-separated commitment to the verified positions and coordinates.
-// Each blob needs one successful precompile call over the 192-byte EIP-4844 input.
-// forge-lint: disable-next-item(calls-loop, require-revert-in-loop)
-function verifyOpenings(bytes32[] memory hashes, bytes calldata openings) view returns (bytes32) {
-    OpeningPosition[] memory positions = new OpeningPosition[](hashes.length);
-    for (uint32 i; i < hashes.length; ++i) {
-        uint256 start = uint256(i) * PACKED_OPENING_BYTES;
-        bytes calldata o = openings[start:start + PACKED_OPENING_BYTES];
-        (bool ok, bytes memory output) = address(0x0a).staticcall(abi.encodePacked(hashes[i], o));
-        if (!ok || output.length != 64) revert InvalidOpening();
-        (uint256 elements, uint256 modulus) = abi.decode(output, (uint256, uint256));
-        if (elements != 4096 || modulus != 0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001) {
-            revert InvalidOpening();
-        }
-        positions[i] = OpeningPosition(i, hashes[i], bytes32(o[:32]), bytes32(o[32:64]));
-    }
-    return keccak256(abi.encode(keccak256("METIS_OPENINGS_V1"), positions));
 }

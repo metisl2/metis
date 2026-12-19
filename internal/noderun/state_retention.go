@@ -86,7 +86,7 @@ func (s *service) rotateFinalizedState(ctx context.Context, view *metisnode.Hist
 			blocked = evidenceReadError(err)
 			continue
 		}
-		trust := chainsnapshot.Trust{Route: route, RegisteredID: item.RegisteredID, AcceptedID: item.ID}
+		trust := chainsnapshot.Trust{Route: route, RegisteredID: item.RegisteredID, HistoryVersion: item.HistoryVersion, AcceptedID: item.ID}
 		verified, err := view.VerifyStateCheckpoint(trust, reg, evidence)
 		h.Time = verified.Time
 		if err != nil || verified != h {

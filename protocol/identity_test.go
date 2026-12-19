@@ -19,9 +19,10 @@ func TestIdentityVectors(t *testing.T) {
 		}
 		InvalidLengths []int `json:"invalid_lengths"`
 		Bindings       []struct {
-			Network, Protocol, Execution string
-			SameNetwork                  bool `json:"same_network"`
-			SameProfile                  bool `json:"same_profile"`
+			Network         string
+			ProtocolVersion protocol.ProtocolVersion
+			SameNetwork     bool `json:"same_network"`
+			SameVersion     bool `json:"same_version"`
 		}
 	}
 	data, err := os.ReadFile("../spec/testvectors/identity.json")
@@ -53,15 +54,15 @@ func TestIdentityVectors(t *testing.T) {
 		return h
 	}
 	var baseNetwork protocol.NetworkInstanceID
-	var baseProfile protocol.Profile
+	var baseVersion protocol.ProtocolVersion
 	for i, b := range vectors.Bindings {
 		network := protocol.NetworkInstanceID(lookup(b.Network))
-		profile := protocol.Profile{Protocol: protocol.ProtocolProfileID(lookup(b.Protocol)), Execution: protocol.ExecutionProfileID(lookup(b.Execution))}
+		version := b.ProtocolVersion
 		if i == 0 {
-			baseNetwork, baseProfile = network, profile
+			baseNetwork, baseVersion = network, version
 		}
-		if (network == baseNetwork) != b.SameNetwork || (profile == baseProfile) != b.SameProfile {
-			t.Fatalf("binding %d: want same network=%t, same profile=%t", i, b.SameNetwork, b.SameProfile)
+		if (network == baseNetwork) != b.SameNetwork || (version == baseVersion) != b.SameVersion {
+			t.Fatalf("binding %d: want same network=%t, same version=%t", i, b.SameNetwork, b.SameVersion)
 		}
 	}
 }

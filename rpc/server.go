@@ -115,7 +115,7 @@ func (a *metisAPI) EstimateTransactionFees(ctx context.Context, from common.Addr
 		return nil, err
 	}
 	return &FeeEstimate{
-		Parent: open.Parent.BlockID, Height: hexutil.Uint64(open.Height), HeightContext: open.HeightContext, Profile: open.ProtocolProfile,
+		Parent: open.Parent.BlockID, Height: hexutil.Uint64(open.Height), ExecutionTime: hexutil.Uint64(open.ExecutionTime), ProtocolVersion: hexutil.Uint64(open.ProtocolVersion),
 		Gas: hexutil.Uint64(e.Gas), ExecutionBudget: (*hexutil.Big)(e.ExecutionBudget),
 		DAGasUsed: hexutil.Uint64(e.DAGasUsed), DAGasPrice: hexutil.Uint64(e.DAGasPrice), DAFee: (*hexutil.Big)(e.DAFee),
 		Total: (*hexutil.Big)(e.Total), Required: (*hexutil.Big)(e.Required),
@@ -125,8 +125,8 @@ func (a *metisAPI) EstimateTransactionFees(ctx context.Context, from common.Addr
 type FeeEstimate struct {
 	Parent          common.Hash    `json:"parentBlockId"`
 	Height          hexutil.Uint64 `json:"height"`
-	HeightContext   common.Hash    `json:"heightContextRef"`
-	Profile         common.Hash    `json:"protocolProfileId"`
+	ExecutionTime   hexutil.Uint64 `json:"executionTime"`
+	ProtocolVersion hexutil.Uint64 `json:"protocolVersion"`
 	Gas             hexutil.Uint64 `json:"gas"`
 	ExecutionBudget *hexutil.Big   `json:"executionFeeBudget"`
 	DAGasUsed       hexutil.Uint64 `json:"daGasUsed"`

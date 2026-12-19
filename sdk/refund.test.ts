@@ -59,7 +59,6 @@ const messageTopic = toEventSelector("MessageAppended(bytes32,bytes32,uint64,byt
 const entitlementTopic = toEventSelector(
   "RefundEntitlementCreated(bytes32," + entitlementType + ")",
 );
-const implementationSlot = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
 
 for (const direction of ["e2m", "m2e"] as const) {
   test(
@@ -131,9 +130,7 @@ for (const direction of ["e2m", "m2e"] as const) {
                 case getFunctionSelector("getOrigin(bytes32)"):
                   return encodeAbiParameters(parseAbiParameters(originType), [targetOrigin]);
                 default: {
-                  const tail = inbound
-                    ? "uint64,bytes32,bytes[]"
-                    : "bytes32,(bytes[],bytes[],bytes[])";
+                  const tail = inbound ? "uint64,bytes32,bytes[]" : "bytes32,bytes[]";
                   // Decode the source transaction using the Solidity wire layout independently of the builder.
                   const signature =
                     "refund(bytes," + entitlementType + "," + tail + ",(bytes[],bytes[]))";
@@ -144,6 +141,7 @@ for (const direction of ["e2m", "m2e"] as const) {
                   );
                   assert.equal(args[0], v.canonical);
                   assert.equal(args[2], inbound ? 40n : originID);
+                  assert.deepEqual(args.at(-2), proofNodes);
                   assert.deepEqual(args.at(-1), [proofNodes, proofNodes]);
                   simulationCount++;
                   if (simulationFails) throw Error("invalid source principal");
@@ -178,8 +176,8 @@ for (const direction of ["e2m", "m2e"] as const) {
               assert.equal(method, "eth_getProof");
               const [address, keys, ref] = params;
               assert.deepEqual(ref, { blockHash: targetHash, requireCanonical: true });
-              if (address === targetAccount) assert.equal(keys.length, inbound ? 2 : 3);
-              else assert.deepEqual([address, keys], [toHex(7, { size: 20 }), []]);
+              assert.equal(address, targetAccount);
+              assert.equal(keys.length, 2);
               return {
                 address,
                 balance: "0x0",
@@ -190,7 +188,7 @@ for (const direction of ["e2m", "m2e"] as const) {
                 storageProof: keys.map((key: Hash) => ({
                   key,
                   proof: proofNodes,
-                  value: key === implementationSlot ? "0x7" : "0x1",
+                  value: "0x1",
                 })),
               };
             },

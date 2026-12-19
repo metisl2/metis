@@ -24,7 +24,7 @@ type CircuitJudgment struct {
 	Window             CircuitWindow
 }
 
-// NoticeLeadSeconds is the lead required by the supported historical Protocol Profiles.
+// NoticeLeadSeconds is the lead required by the V1 recovery rules.
 const NoticeLeadSeconds uint64 = 1
 
 // DecisionDeadline validates and resolves the window committed by a final Result.

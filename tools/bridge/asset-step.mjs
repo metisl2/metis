@@ -18,7 +18,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { bridgeRootIdentityID } from "@metisl2/sdk/bridge";
 import { parseWalletMessage } from "@metisl2/sdk/wallet";
 import { standardTokenDeployment } from "./standard-token.mjs";
-import { acceptedSlots, implementationSlot } from "../da/accepted-layout.mjs";
+import { acceptedSlots } from "../da/accepted-layout.mjs";
 
 const tag = (name) => keccak256(stringToHex("METIS_" + name + "_V1"));
 const digest = (types, args) => keccak256(encodeAbiParameters(parseAbiParameters(types), args));
@@ -56,7 +56,6 @@ export async function assetStep({
   origin,
   originID,
   readySlot,
-  proxyProof,
   entry,
   cli,
   abi,
@@ -295,16 +294,9 @@ export async function assetStep({
     const slots = acceptedSlots(height);
     for (const version of versions) {
       const key = assetSlot("ASSET_RECEIVE_PREPARED", outbound, asset, version);
-      const [p, impl, d, di] = await Promise.all([
-        opening(
-          l1,
-          route.address,
-          [implementationSlot, ...slots.config, ...slots.record],
-          origin.blockHash,
-        ),
-        opening(l1, route.implementation, [], origin.blockHash),
-        opening(l1, cfg.l1Dispatcher, [implementationSlot, key], origin.blockHash),
-        opening(l1, cfg.Receiver.Implementation.Account, [], origin.blockHash),
+      const [p, d] = await Promise.all([
+        opening(l1, route.address, [...slots.config, ...slots.record], origin.blockHash),
+        opening(l1, cfg.l1Dispatcher, [key], origin.blockHash),
       ]);
       assert.equal(
         BigInt(entry(d, key).value),
@@ -318,7 +310,7 @@ export async function assetStep({
         ),
       );
       const proof = {
-        deployment: proxyProof(p, impl),
+        account: p.accountProof,
         config: slots.config.map((k) => entry(p, k).proof),
         record: slots.record.map((k) => entry(p, k).proof),
       };
@@ -340,7 +332,7 @@ export async function assetStep({
         calldata("L2Outbox", "enableAssetSending", [
           outbound,
           ...boot,
-          { deployment: proxyProof(d, di), prepared: entry(d, key).proof },
+          { account: d.accountProof, prepared: entry(d, key).proof },
         ]),
       );
     }
@@ -586,15 +578,14 @@ export async function assetStep({
     ] = await events(l1, "L1BridgeHub", cfg.l1Hub, "AssetSendingClosed");
     assert.equal(boundary.closeSourceNonce, mixed ? 5n : 2n);
     const key = assetSlot("ASSET_CLOSURE_SLOT", source, asset);
-    const p = await opening(l1, cfg.l1Hub, [implementationSlot, key], origin.blockHash);
-    const impl = await opening(l1, cfg.Hub.Implementation.Account, [], origin.blockHash);
+    const p = await opening(l1, cfg.l1Hub, [key], origin.blockHash);
     await sign(
       3,
       a.L2BridgeDispatcher,
       calldata("L2BridgeDispatcher", "retireAssetReceiving", [
         boundary,
         originID,
-        proxyProof(p, impl),
+        p.accountProof,
         entry(p, key).proof,
       ]),
     );
@@ -775,7 +766,7 @@ export async function assetStep({
             cfg.l1Hub,
             a.L2BridgeDispatcher,
             source,
-            cfg.l1OutboxInstance,
+            cfg.outboxInstances.e2m,
             "L1BridgeHub",
             "L2BridgeDispatcher",
           ],
@@ -785,7 +776,7 @@ export async function assetStep({
             a.L2Outbox,
             cfg.l1Dispatcher,
             outbound,
-            cfg.l2OutboxInstance,
+            cfg.outboxInstances.m2e,
             "L2Outbox",
             "L1BridgeDispatcher",
           ],
@@ -794,8 +785,8 @@ export async function assetStep({
       const root = await read(src, srcABI, outbox, "sealedRoot", [domain, 0n]);
       const identity = bridgeRootIdentityID({
         sourceDomain: domain,
-        outboxInstanceId: instance,
-        commitmentVersion: 1,
+        outboxInstanceId: instance.id,
+        bridgeVersion: instance.bridgeVersion,
         epochCapacity: 1n,
         epoch: 0n,
         epochStartNonce: 0n,

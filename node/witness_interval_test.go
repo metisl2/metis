@@ -148,9 +148,9 @@ func TestBlockEndWitness(t *testing.T) {
 		if h.ParentHash != parentHead.ExecutionHash {
 			t.Fatal("installed parent changed")
 		}
-		_, profile := image.ProfilesAt(*h.SlotNumber)
-		if interval.Public.Profile != profile {
-			t.Fatal("RPC returned the wrong historical execution profile")
+		version := image.Schedule.VersionAt(h.Time)
+		if interval.Public.ProtocolVersion != version {
+			t.Fatal("RPC returned the wrong historical execution rules")
 		}
 		if _, err := f.replica.trie.NodeReader(interval.Public.PreRoot); err == nil {
 			t.Fatal("interval root leaked into the installed PathDB")

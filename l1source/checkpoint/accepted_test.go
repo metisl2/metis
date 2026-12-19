@@ -39,7 +39,7 @@ func TestAcceptedEvidenceIdentity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		anchor, err := registration.Anchor(r.Checkpoint, auth.GloasEpoch, auth.Preset)
+		anchor, err := registration.Anchor(r.Checkpoint, HistoryV1, ApprovedRules(auth))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -50,10 +50,8 @@ func TestAcceptedEvidenceIdentity(t *testing.T) {
 		}{
 			{"valid", nil},
 			{"instance", func(r *AcceptedRoute, _ *AcceptedEvidence, _ *common.Hash, _ *Anchor) { r.Instance[0] ^= 1 }},
-			{"implementation", func(r *AcceptedRoute, _ *AcceptedEvidence, _ *common.Hash, _ *Anchor) { r.Implementation[0] ^= 1 }},
-			{"code", func(r *AcceptedRoute, _ *AcceptedEvidence, _ *common.Hash, _ *Anchor) {
-				r.ImplementationCodeHash[0] ^= 1
-			}},
+			{"network", func(r *AcceptedRoute, _ *AcceptedEvidence, _ *common.Hash, _ *Anchor) { r.Network[0] ^= 1 }},
+			{"address", func(r *AcceptedRoute, _ *AcceptedEvidence, _ *common.Hash, _ *Anchor) { r.Address[0] ^= 1 }},
 			{"proxy", func(r *AcceptedRoute, _ *AcceptedEvidence, _ *common.Hash, _ *Anchor) { r.ProxyCodeHash[0] ^= 1 }},
 			{"slot", func(_ *AcceptedRoute, e *AcceptedEvidence, _ *common.Hash, _ *Anchor) { e.Height++ }},
 			{"layout word missing", func(_ *AcceptedRoute, e *AcceptedEvidence, _ *common.Hash, _ *Anchor) {

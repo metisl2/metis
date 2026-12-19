@@ -42,7 +42,7 @@ if (destination) mkdirSync(dirname(destination), { recursive: true });
 const root = mkdtempSync(join(tmpdir(), "metis-funds-"));
 const stage = destination ? mkdtempSync(destination + ".tmp-") : root;
 const archive = join(stage, "history");
-const profile = JSON.parse(readFileSync("genesis/profile.json"));
+const profile = JSON.parse(readFileSync("spec/protocol/v1.json"));
 const manifest = JSON.parse(readFileSync("spec/genesis/manifest.json"));
 const { L2OperationsVault: vault, L2FeeLedger: ledger } = profile.SystemAddresses;
 const abi = parseAbi([

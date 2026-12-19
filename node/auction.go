@@ -27,7 +27,7 @@ func (n *Node) open(start, attempt uint64) (protocol.Open, error) {
 }
 
 func (n *Node) Produce(ctx context.Context, clock consensus.Clock, validator, sequencer *rolesigner.Signer, input protocol.Input, witnesses ...protocol.KeyRevealSidecar) ([]byte, error) {
-	key := sequencer.Key().Record(protocol.NetworkInstanceID(n.profile.Instance))
+	key := sequencer.Key().Record(protocol.NetworkInstanceID(n.image.NetworkInstanceID()))
 	for index, member := range n.native.Members {
 		if member.Key == key {
 			return n.ProduceAuction(ctx, clock, validator, []consensus.Offer{{Index: index, Signer: sequencer, Input: input, KeyRevealWitnesses: witnesses}})
@@ -70,10 +70,16 @@ func (n *Node) withProductionRecovery(ctx context.Context, validator *rolesigner
 			raw, err = nil, errors.Join(consensus.ErrSafetyHalt, err)
 		}
 	}()
-	if validator.Key().Record(protocol.NetworkInstanceID(n.profile.Instance)) != n.native.ValidatorKey {
+	if validator.Key().Record(protocol.NetworkInstanceID(n.image.NetworkInstanceID())) != n.native.ValidatorKey {
 		return nil, errors.New("wrong validator")
 	}
 	if err := n.CheckSigningHistory(validator); err != nil {
+		// Preserve auction recovery semantics when the schedule scan finds
+		// a broken Open before AuctionDuty runs. Other history errors retain
+		// their own classifications, including retryable archive failures.
+		if errors.Is(err, rolesigner.ErrOpenRecovery) {
+			return nil, errors.Join(consensus.ErrSelectionRecovery, err)
+		}
 		return nil, err
 	}
 	saved, err := n.resumeProduction(ctx, validator)
@@ -171,7 +177,7 @@ func (n *Node) ImportLive(ctx context.Context, data []byte, received uint64) err
 }
 
 func (n *Node) round() consensus.Round {
-	keys := storage.NewPublicKeyStore(n.cl, protocol.NetworkInstanceID(n.profile.Instance))
+	keys := storage.NewPublicKeyStore(n.cl, protocol.NetworkInstanceID(n.image.NetworkInstanceID()))
 	return consensus.Round{
 		Head: n.head, Native: n.native, Image: n.image, Chain: n,
 		Planned: n.planned, ParentPublication: n.source.parentRoot, Published: n.source.parent, AppliedPublication: n.source.applied,
@@ -183,7 +189,7 @@ func (n *Node) round() consensus.Round {
 }
 
 func (n *Node) verify(ctx context.Context, r *protocol.Record) (transition, error) {
-	result, err := n.verificationRound().Verify(ctx, r, protocol.BlockIDDomain(n.profile.BlockDomain))
+	result, err := n.verificationRound().Verify(ctx, r)
 	if err != nil {
 		return transition{}, err
 	}
@@ -220,7 +226,7 @@ func (n *Node) BuildPoolBid(ctx context.Context, clock consensus.Clock, s *roles
 		return protocol.SignedBid{}, err
 	}
 	a := n.auction()
-	a.KeyReveals = n.preferredKeyReveals()
+	a.KeyReveals = n.preferredKeyReveals(n.image.Schedule.Rules(o.ProtocolVersion).Enrollment)
 	return a.BuildPoolBid(ctx, clock, s, p, o, sig, index, prices)
 }
 

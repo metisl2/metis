@@ -2,7 +2,7 @@ import { emit, keccak, pair, uintLE } from "./reference.mjs";
 
 const hash = (byte) => Buffer.alloc(32, byte);
 const container = (fields) => {
-  let chunks = Array.from({ length: 8 }, (_, index) => {
+  let chunks = Array.from({ length: fields.length > 8 ? 16 : 8 }, (_, index) => {
     const chunk = Buffer.alloc(32);
     fields[index]?.copy(chunk);
     return chunk;
@@ -24,6 +24,7 @@ const vector = (predicate, start, locator) => {
     uintLE(kind, 1),
     uintLE(9, 8),
     uintLE(start + 2n, 8),
+    uintLE(start, 8),
     hash(6),
     hash(7),
     hash(4),

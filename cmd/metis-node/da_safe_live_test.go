@@ -173,7 +173,24 @@ func TestSafeDAReplayOnEthereum(t *testing.T) {
 	}
 	inject.Store(false)
 	reorg.Store(false)
-	out, err := run(accepted.AcceptedID, archiveFile)
+	// After removing the fault, both Beacon references must have a usable
+	// finality update before the command can compare IDs. A pending reference
+	// proves neither the positive nor the negative case. Only retry an empty
+	// response under the same deadline, and never retry the injected reorg.
+	confirmed := func(id common.Hash, config string) (string, error) {
+		for {
+			out, err := run(id, config)
+			if out != "" || !errors.Is(err, l1source.ErrReferencePending) {
+				return out, err
+			}
+			select {
+			case <-ctx.Done():
+				return out, err
+			case <-time.After(time.Second):
+			}
+		}
+	}
+	out, err := confirmed(accepted.AcceptedID, archiveFile)
 	type safeReplayResult struct {
 		SafeView, TargetAcceptedID common.Hash
 		ProvisionalHead            protocol.Head
@@ -186,12 +203,12 @@ func TestSafeDAReplayOnEthereum(t *testing.T) {
 	if err != nil || reported.Number.Cmp(inclusion.Number) < 0 {
 		t.Fatalf("reported Ethereum block predates the selected acceptance: %v", err)
 	}
-	beaconOnly, err := run(accepted.AcceptedID, "")
+	beaconOnly, err := confirmed(accepted.AcceptedID, "")
 	var fromBeacon safeReplayResult
 	if err != nil || json.Unmarshal([]byte(beaconOnly), &fromBeacon) != nil || fromBeacon.SafeView == (common.Hash{}) || fromBeacon.TargetAcceptedID != accepted.AcceptedID || fromBeacon.ProvisionalHead != want {
 		t.Fatalf("Beacon-only replay differs from signed head: %q, %v", beaconOnly, err)
 	}
-	if out, err := run(common.Hash{42}, archiveFile); err == nil || !strings.Contains(err.Error(), "different AcceptedID") || out != "" {
+	if out, err := confirmed(common.Hash{42}, archiveFile); err == nil || !strings.Contains(err.Error(), "different AcceptedID") || out != "" {
 		t.Fatalf("wrong AcceptedID produced a result %q: %v", out, err)
 	}
 	if entries, err := os.ReadDir(scratch); err != nil || len(entries) != 0 {

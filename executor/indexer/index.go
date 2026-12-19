@@ -208,7 +208,7 @@ func checkRecoveredFrontier(root bridge.RootIdentity, frontier *imt.Frontier) er
 	if root == (bridge.RootIdentity{}) {
 		return nil
 	}
-	if root.EpochCapacity == 0 || root.EpochCapacity > 1<<imt.Depth || root.EpochCount > root.EpochCapacity || root.EpochCount > root.RootGlobalCount ||
+	if root.BridgeVersion != bridge.Version1 || root.EpochCapacity == 0 || root.EpochCapacity > 1<<imt.Depth || root.EpochCount > root.EpochCapacity || root.EpochCount > root.RootGlobalCount ||
 		root.EpochStartNonce != root.RootGlobalCount-root.EpochCount || root.EpochStartNonce/root.EpochCapacity != root.Epoch || root.EpochStartNonce%root.EpochCapacity != 0 ||
 		frontier.Root(root.EpochCount, common.Hash{}) != root.Root {
 		return errors.New("durable Outbox frontier mismatch")
@@ -220,8 +220,8 @@ var sealID = crypto.Keccak256Hash([]byte("EpochSealed(bytes32,uint64,bytes32,uin
 
 // The terminal archive block must match Accepted before either kind of
 // block can advance the durable cursor.
-func (x *Index) apply(prev position, b *metisrpc.OutboxBlock, profile metisOutbox, expected *protocol.OutboxCheckpoint) error {
-	checkpoint, err := blockCheckpoint(prev, b, profile.id)
+func (x *Index) apply(prev position, b *metisrpc.OutboxBlock, source metisOutbox, expected *protocol.OutboxCheckpoint) error {
+	checkpoint, err := blockCheckpoint(prev, b, source.id)
 	if err != nil {
 		return err
 	}
@@ -240,10 +240,10 @@ func (x *Index) apply(prev position, b *metisrpc.OutboxBlock, profile metisOutbo
 	}
 	batch := x.db.NewBatch()
 	defer func() { _ = batch.Close() }()
-	if _, err = indexRefunds(batch, h, txs, receipts, profile.dispatcher); err != nil {
+	if _, err = indexRefunds(batch, h, txs, receipts, source.dispatcher); err != nil {
 		return err
 	}
-	if err = appendReceipts(batch, &p.Root, &p.Frontier, receipts, profile.domain, profile.id, profile.capacity, profile.outbox, b.Head.H); err != nil {
+	if err = appendReceipts(batch, &p.Root, &p.Frontier, receipts, source.domain, source.id, source.capacity, source.outbox, b.Head.H); err != nil {
 		return err
 	}
 	if err = checkCheckpoint(p.Checkpoint, prev.Checkpoint, p.Root); err != nil {
@@ -343,11 +343,11 @@ func (t *blockTree) recordEpoch() error {
 }
 func appendReceipts(batch *pebble.Batch, root *bridge.RootIdentity, frontier *imt.Frontier, receipts types.Receipts, domain bridge.SourceDomain, id common.Hash, capacity uint64, outbox common.Address, height uint64) error {
 	if root.SourceDomain == (common.Hash{}) {
-		*root = bridge.RootIdentity{SourceDomain: id, OutboxInstanceId: domain.OutboxInstanceId, CommitmentVersion: domain.CommitmentVersion, EpochCapacity: capacity}
+		*root = bridge.RootIdentity{SourceDomain: id, OutboxInstanceId: domain.OutboxInstanceId, BridgeVersion: domain.BridgeVersion, EpochCapacity: capacity}
 		*frontier = imt.Frontier{}
 		root.Root = frontier.Root(0, common.Hash{})
-	} else if root.SourceDomain != id || root.EpochCapacity != capacity {
-		return errors.New("indexed Outbox profile changed")
+	} else if root.SourceDomain != id || root.OutboxInstanceId != domain.OutboxInstanceId || root.BridgeVersion != domain.BridgeVersion || root.EpochCapacity != capacity {
+		return errors.New("indexed Outbox instance changed")
 	}
 	t := blockTree{batch: batch, root: root, frontier: frontier, domain: domain, height: height}
 	for _, r := range receipts {

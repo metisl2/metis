@@ -6,14 +6,8 @@ import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { waitForRegistration } from "../genesis/registration-task.mjs";
-import {
-  createPublicClient,
-  encodeAbiParameters,
-  parseAbiParameters,
-  keccak256,
-  stringToHex,
-  http,
-} from "viem";
+import { createPublicClient, http } from "viem";
+import { checkHistoryCheckpoint, checkpointRuleFlags } from "../genesis/checkpoint.mjs";
 
 // The registration worker also opens every fact before paying to register a new checkpoint.
 export async function verifyRangeHistory(
@@ -32,24 +26,14 @@ export async function verifyRangeHistory(
     readFileSync("contracts/out/HistoryRegistry.sol/HistoryRegistry.json"),
   ).abi;
   const r = checkpoint.registration;
-  const computed = keccak256(
-    encodeAbiParameters(
-      parseAbiParameters("bytes32,bytes32,bytes32,uint64,uint64,bytes32,bytes32,bytes32"),
-      [
-        keccak256(stringToHex("METIS_HISTORY_CHECKPOINT_V1")),
-        r.Network,
-        r.Instance,
-        BigInt(r.Epoch),
-        BigInt(r.Slot),
-        r.BlockRoot,
-        r.StateRoot,
-        r.Profile,
-      ],
-    ),
-  );
-  assert.equal(computed, checkpoint.id);
+  const rules = checkHistoryCheckpoint(checkpoint, route, auth);
   if (requireRegistered)
-    await waitForRegistration(reader, { address: route.registry, abi }, checkpoint.id);
+    await waitForRegistration(
+      reader,
+      { address: route.registry, abi },
+      checkpoint.id,
+      r.HistoryVersion,
+    );
   const dir = join(work, "range-history", name);
   mkdirSync(dir, { recursive: true });
   const regPath = join(dir, "registration.json");
@@ -62,10 +46,7 @@ export async function verifyRangeHistory(
         checkpoint.id,
         "--registration",
         regPath,
-        "--preset",
-        auth.preset ?? "mainnet",
-        "--gloas-epoch",
-        auth.gloasEpoch,
+        ...checkpointRuleFlags(rules),
         ...args,
       ]),
       { encoding: "utf8" },
@@ -84,7 +65,7 @@ export async function verifyRangeHistory(
     assert.ok(fact.Slot <= r.Slot, "range history newer than checkpoint");
     const block = join(dir, fact.BeaconRoot + ".ssz");
     await bytes("/eth/v2/beacon/blocks/" + fact.BeaconRoot, block);
-    if (fact.Slot === r.Slot) {
+    if (BigInt(fact.Slot) === BigInt(r.Slot)) {
       assert.equal(fact.BeaconRoot, r.BlockRoot);
       run("verify-block", block, fact.ExecutionHash);
       continue;
@@ -101,7 +82,7 @@ export async function verifyRangeHistory(
       ),
     );
     const periodArgs = [];
-    const end = historicalBoundary(auth.preset, r.Slot, fact.Slot);
+    const end = historicalBoundary(rules.preset, r.Slot, fact.Slot);
     if (end !== null) {
       const file = join(dir, end + ".state.ssz");
       if (!periods.has(end)) {

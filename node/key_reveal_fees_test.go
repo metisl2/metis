@@ -69,13 +69,13 @@ func TestKeyRevealFeeLifecycle(t *testing.T) {
 		}
 	}
 	var selected []uint64
-	for _, sidecar := range f.n.preferredKeyReveals() {
+	for _, sidecar := range f.n.preferredKeyReveals(protocol.V1Rules().Enrollment) {
 		selected = append(selected, sidecar.Reveal.Sequence)
 	}
 	if !slices.Equal(selected, []uint64{2, 1}) {
 		t.Fatalf("preferred reveal order does not match authenticated tips: %v", selected)
 	}
-	refs, sidecars := revealInputs(t, f.n.profile.Instance, []revealFixture{f.reveal(1, next)})
+	refs, sidecars := revealInputs(t, f.n.image.NetworkInstanceID(), []revealFixture{f.reveal(1, next)})
 	f.block(consensus.Offer{Index: 1, Signer: f.other, KeyRevealWitnesses: sidecars, Input: protocol.Input{
 		BidGwei: 1, KeyReveals: refs, Transactions: [][]byte{
 			f.txWei(4, escrow, added, "increaseKeyRevealTip", uint64(1)),
@@ -119,7 +119,7 @@ func TestKeyRevealFeeLifecycle(t *testing.T) {
 		uint64(query.KeyRevealFee.Status) != uint64(execution.KeyRevealFeeRefundable) || query.KeyRevealFee.Refund != owner {
 		t.Fatalf("pinned cancellation and fee query: %+v, %v", query, err)
 	}
-	if selected := f.n.preferredKeyReveals(); len(selected) != 0 {
+	if selected := f.n.preferredKeyReveals(protocol.V1Rules().Enrollment); len(selected) != 0 {
 		t.Fatal("the pool retained terminal KeyReveal sidecars")
 	}
 	f.val = nextValidator
@@ -220,7 +220,7 @@ func (f *requestHistory) recordKeyRevealAuthRoots() {
 		if err != nil {
 			f.t.Fatal(err)
 		}
-		step.AuthStatementRoots, err = inputs.AuthRoots(protocol.BlockIDDomain(f.n.profile.BlockDomain))
+		step.AuthStatementRoots, err = inputs.AuthRoots()
 		if err != nil {
 			f.t.Fatal(err)
 		}
@@ -370,7 +370,7 @@ func TestKeyRevealEscrowCoinbase(t *testing.T) {
 	}
 	vault := f.n.frozen.OperationsVault
 	before := new(uint256.Int).Set(f.el().GetBalance(vault))
-	refs, sidecars := revealInputs(t, f.n.profile.Instance, []revealFixture{f.reveal(1, operator)})
+	refs, sidecars := revealInputs(t, f.n.image.NetworkInstanceID(), []revealFixture{f.reveal(1, operator)})
 	f.block(consensus.Offer{Index: 0, Signer: f.seq, KeyRevealWitnesses: sidecars, Input: protocol.Input{
 		BidGwei: 1, KeyReveals: refs,
 	}})
@@ -436,7 +436,7 @@ func TestKeyRevealSidecarPoolCapacity(t *testing.T) {
 	f := newRequestNodes(t, testgenesis.Approved(t))
 	f.normal(f.creationTransactions(16, f.n.native.MinBond)...)
 	n := f.n
-	network := protocol.NetworkInstanceID(n.profile.Instance)
+	network := protocol.NetworkInstanceID(n.image.NetworkInstanceID())
 	newSidecar := func(sequence uint64, seed byte) protocol.KeyRevealSidecar {
 		t.Helper()
 		key, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), common.Hash{31: seed}.Bytes())
@@ -643,12 +643,12 @@ func TestKeyRevealExpiry(t *testing.T) {
 		t.Fatalf("deadline did not freeze from the parent configuration: %+v", rec)
 	}
 	reveal := f.creationReveals(creationSeq, 1)[0]
-	refs, _ := revealInputs(t, f.n.profile.Instance, []revealFixture{reveal})
-	if ok, err := f.admitKeyReveal(reveal); !ok || err != nil || len(f.n.preferredKeyReveals()) != 1 {
+	refs, _ := revealInputs(t, f.n.image.NetworkInstanceID(), []revealFixture{reveal})
+	if ok, err := f.admitKeyReveal(reveal); !ok || err != nil || len(f.n.preferredKeyReveals(protocol.V1Rules().Enrollment)) != 1 {
 		t.Fatalf("refused the last usable reveal height: %t, %v", ok, err)
 	}
 	f.outcome(protocol.NoReveal, 1, f.other)
-	if ok, err := f.admitKeyReveal(reveal); ok || err == nil || len(f.n.preferredKeyReveals()) != 0 || f.n.WantsKeyReveal(refs[0]) {
+	if ok, err := f.admitKeyReveal(reveal); ok || err == nil || len(f.n.preferredKeyReveals(protocol.V1Rules().Enrollment)) != 0 || f.n.WantsKeyReveal(refs[0]) {
 		t.Fatalf("deadline did not reject and evict the sidecar: %t, %v", ok, err)
 	}
 	input, err := protocol.MarshalSSZ(&protocol.Input{BidGwei: 1, KeyReveals: refs})
@@ -710,7 +710,7 @@ func TestKeyRevealExpiry(t *testing.T) {
 		t.Fatalf("snapshot lost the authenticated due request: %+v", rec)
 	}
 
-	refs, sidecars := revealInputs(t, f.n.profile.Instance, []revealFixture{f.reveal(rotationSeq, rotationKey)})
+	refs, sidecars := revealInputs(t, f.n.image.NetworkInstanceID(), []revealFixture{f.reveal(rotationSeq, rotationKey)})
 	f.clock += testClock(f.n.native.JailSeconds)
 	f.block(consensus.Offer{Index: 1, Signer: f.other, KeyRevealWitnesses: sidecars, Input: protocol.Input{
 		BidGwei: 1, KeyReveals: refs, Transactions: [][]byte{
@@ -879,4 +879,76 @@ func TestMaximumKeyRevealExpiryWork(t *testing.T) {
 	t.Logf("H4: %d system calls, %d execution gas, %d state gas, %d native leaves, %d EL trie nodes, %d witness bytes and %d replay input bytes before framing",
 		len(calls.Calls), gas, stateGas, len(witness.Proof.Leaves), len(witness.EL.State), len(step.Witness), proofInputBytes)
 	f.recordKeyRevealAuthRoots()
+}
+
+// Active V1 keys still sign after enrollment of their algorithm closes.
+// A cached valid PoP cannot authorize a new binding after activation.
+func TestEnrollmentRetirement(t *testing.T) {
+	t.Parallel()
+	img := testgenesis.Approved(t)
+	start := img.Execution.Timestamp
+	plan := upgradeSchedule(t, start, start+100, start+300)
+	v2 := escrowForkRules(hubForkRules("V2", plan.Rules(2)))
+	v3 := hubForkRules("V3", plan.Rules(3))
+	v3.DepositEscrowCodeHash = v2.DepositEscrowCodeHash
+	installTestFork(t, img, plan.Upgrades(), v2, v3)
+	f := newRequestNodes(t, img)
+	hub, escrow := f.n.frozen.Hub, f.n.frozen.Escrow
+	admin, err := crypto.ToECDSA(common.Hash{31: 4}.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.normal(f.tx(3, crypto.PubkeyToAddress(admin.PublicKey), 40_000_000, ""),
+		f.tx(4, hub, 0, "setParameters", uint64(4), [5]uint64{2}))
+	const seq = 2 // Timeout update, then creation. Authorization is local to the Hub.
+	txs := f.createSequencer(40, 10, 1000)
+	f.normal(append(txs, f.txWei(3, escrow, big.NewInt(31), "increaseKeyRevealTip", uint64(seq)))...)
+	pending := requestAt(t, f.n.native, seq)
+	if pending.PendingSinceH != 2 || pending.ExpiresAtH != 4 {
+		t.Fatalf("wrong original deadline %+v", pending)
+	}
+	reveal := f.creationReveals(seq, 1)
+	if ok, err := f.admitKeyReveal(reveal[0]); !ok || err != nil {
+		t.Fatal("valid before activation", err)
+	}
+	if len(f.n.preferredKeyReveals(img.Schedule.Rules(1).Enrollment)) != 1 || len(f.n.preferredKeyReveals(img.Schedule.Rules(2).Enrollment)) != 0 {
+		t.Fatal("cached Reveal bypassed enrollment policy")
+	}
+	refs, sidecars := revealInputs(t, f.n.image.NetworkInstanceID(), reveal)
+	raw, err := protocol.MarshalSSZ(&protocol.Input{BidGwei: 1, KeyReveals: refs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.clock = testClock(start + 100)
+	before := f.n.Head()
+	f.block(f.committedCandidate(1, f.other, raw, common.Hash{}, sidecars...))
+	r, err := protocol.DecodeRecord(f.steps[2].Record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fault, err := r.Body.KeyRevealFault()
+	if err != nil || r.Open.ProtocolVersion != 2 || fault == nil || fault.Stage != protocol.KeyRevealFaultAlgorithm || f.n.Head().ExecutionRoot != before.ExecutionRoot || requestAt(t, f.replica.native, seq).Status != state.PendingKey {
+		t.Fatalf("retired enrollment fault %+v %v", fault, err)
+	}
+	key := f.n.native.ValidatorKey
+	beneficiary := fixtureAddress(f.other)
+	fee := f.keyRevealCharge()
+	f.normal(f.txWei(4, hub, new(big.Int).Add(fee, big.NewInt(1)), "appointValidator", beneficiary, key.KeyID, beneficiary, big.NewInt(1)))
+	if f.el().GetCodeHash(hub) != v2.HubCodeHash || f.el().GetCodeHash(escrow) != v2.DepositEscrowCodeHash || f.replica.native.ValidatorKey != key || common.Address(f.replica.native.Validator) != beneficiary || requestAt(t, f.replica.native, seq+1).Status != state.Accepted || requestAt(t, f.replica.native, seq).Status != state.Expired {
+		t.Fatal("changed original key, blocked beneficiary or lost expiry")
+	}
+	for id, tip := range map[uint64]uint64{seq: 31, seq + 1: 1} {
+		rec, err := execution.ReadKeyRevealFee(f.el(), escrow, id)
+		if err != nil || rec.Status != execution.KeyRevealFeeRefundable || rec.RefundableWei.CmpUint64(tip) != 0 {
+			t.Fatalf("wrong refundable tip %d: %+v %v", id, rec, err)
+		}
+	}
+	flows, err := f.replica.InstalledView().VaultFlows(f.replica.CurrentHeader())
+	if err != nil || flows.OperationsVault.KeyRevealFees.Cmp(fee) != 0 {
+		t.Fatal("fixed fee lost", err)
+	}
+	f.normal(f.tx(3, escrow, 0, "claimRefund", uint64(seq)), f.tx(3, escrow, 0, "claimKeyRevealFeeRefund", uint64(seq)), f.tx(3, escrow, 0, "claimKeyRevealFeeRefund", uint64(seq+1)))
+	if !f.el().GetBalance(escrow).IsZero() {
+		t.Fatal("escrow did not release bond and both tips")
+	}
 }

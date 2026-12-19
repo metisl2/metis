@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/sha256"
 	"crypto/sha3"
 	"encoding/binary"
 	"encoding/json"
@@ -16,13 +15,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -47,19 +44,19 @@ func TestMaximumNormalRevealDictionary(t *testing.T) {
 	f.normal(f.creationTransactions(protocol.MaxKeyRevealsPerCandidate, f.n.native.MinBond)...)
 	reveals := f.creationReveals(1, protocol.MaxKeyRevealsPerCandidate)
 	f.withReveals(reveals)
-	domain := protocol.BlockIDDomain(f.n.profile.BlockDomain)
-	m, blobs, err := da.BuildBatch([][]byte{f.steps[len(f.steps)-1].Record}, domain)
+	schedule := f.n.image.Schedule
+	m, blobs, err := da.BuildBatch([][]byte{f.steps[len(f.steps)-1].Record}, schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
-	records, dictionary, err := da.RecoverBatchWithKeys(m, blobs, nil, domain)
+	records, dictionary, err := da.RecoverBatchWithKeys(m, blobs, nil, schedule)
 	if err != nil || len(records) != 1 || len(dictionary) != 16 {
 		t.Fatalf("recovered %d records and %d keys: %v", len(records), len(dictionary), err)
 	}
 	dictionaryBytes := 4
 	for _, reveal := range reveals {
 		key := protocol.SigningKey{Algorithm: reveal.Algorithm, PublicKey: reveal.PublicKey}
-		id := key.ID(protocol.NetworkInstanceID(f.n.profile.Instance))
+		id := key.ID(protocol.NetworkInstanceID(f.n.image.NetworkInstanceID()))
 		if !key.Equal(dictionary[id]) {
 			t.Fatalf("missing opening for request %d", reveal.Sequence)
 		}
@@ -100,12 +97,12 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 	if r.Header.Kind != uint8(protocol.InvalidPayload) || r.Body.Predicate != consensus.InvalidCandidateSSZ || !bytes.Equal(r.OriginalInput, evidence) {
 		t.Fatal("incorrect signed maximum evidence")
 	}
-	domain := protocol.BlockIDDomain(f.n.profile.BlockDomain)
-	single, blobs, err := da.BuildBatch([][]byte{raw}, domain)
+	schedule := f.n.image.Schedule
+	single, blobs, err := da.BuildBatch([][]byte{raw}, schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
-	singleRecords, err := da.RecoverBatch(single, blobs, domain)
+	singleRecords, err := da.RecoverBatch(single, blobs, schedule)
 	if err != nil || len(singleRecords) != 1 || !sameReplayBytes(singleRecords[0], raw) {
 		t.Fatal("raw record recovery", err)
 	}
@@ -131,42 +128,16 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	manifest, carriers, err := da.BuildBatch(records, domain)
+	manifest, carriers, err := da.BuildBatch(records, schedule)
 	if err != nil || manifest.LastBlockID != f.replica.head.BlockID || len(carriers) != 9 {
 		t.Fatal("batch does not bind installed history", err)
 	}
-	if _, _, err := da.BuildBatch([][]byte{records[0], records[2]}, domain); err == nil {
+	if _, _, err := da.BuildBatch([][]byte{records[0], records[2]}, schedule); err == nil {
 		t.Fatal("accepted skipped record")
 	}
 	batch, err := manifest.ID()
 	if err != nil {
 		t.Fatal(err)
-	}
-	pos := da.Position{Network: protocol.NetworkInstanceID(r.Header.NetworkID), Settlement: common.HexToHash("0x02"), Batch: batch}
-	precompile := vm.PrecompiledContractsCancun[common.BytesToAddress([]byte{0x0a})]
-	count := common.BigToHash(new(big.Int).SetUint64(params.BlobTxFieldElementsPerBlob))
-	modulus := common.BigToHash(fr.Modulus())
-	want := append(count.Bytes(), modulus.Bytes()...)
-	var openings [][3]common.Hash
-	var gas uint64
-	for i := range carriers {
-		pos.Index = uint32(i)
-		commitment, proof, y, err := pos.Opening(&carriers[i])
-		if err != nil {
-			t.Fatal(err)
-		}
-		hash := kzg4844.CalcBlobHashV1(sha256.New(), &commitment)
-		z := pos.Challenge(&carriers[i], hash)
-		input := bytes.Join([][]byte{hash[:], z[:], y[:], commitment[:], proof[:]}, nil)
-		out, err := precompile.Run(input)
-		if err != nil || !bytes.Equal(out, want) {
-			t.Fatalf("opening at position %d: %x %v", i, out, err)
-		}
-		openings = append(openings, [3]common.Hash{hash, common.Hash(z), common.Hash(y)})
-		gas += precompile.RequiredGas(input)
-	}
-	if len(carriers) != 9 || gas != 9*params.BlobTxPointEvaluationPrecompileGas {
-		t.Fatalf("maximum evidence openings: %d blobs, %d gas", len(carriers), gas)
 	}
 	// Reframe the same history in one NONE segment for an independent carrier layout.
 	var body []byte
@@ -218,26 +189,35 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 	if err != nil || repackedID == batch {
 		t.Fatal("reframed batch identity", err)
 	}
+	for _, carrier := range []struct {
+		m      da.BatchManifest
+		hashes []common.Hash
+		blobs  []kzg4844.Blob
+	}{{manifest, blobHashes, carriers}, {alternate, reframedHashes, repacked}} {
+		decoded, err := da.RecoverIndexedBatch(carrier.m, carrier.blobs, carrier.hashes, schedule)
+		if err != nil || len(decoded) != len(records) {
+			t.Fatal("complete Blob recovery", len(decoded), err)
+		}
+	}
 	vector, err := json.MarshalIndent(struct {
-		Network, Settlement, Batch, BlockDomain          common.Hash
+		Network, Settlement, Batch                       common.Hash
 		Manifest, ReframedManifest                       da.BatchManifest
 		BlobVersionedHashes, ReframedBlobVersionedHashes []common.Hash
-		Openings                                         [][3]common.Hash
-	}{r.Header.NetworkID, pos.Settlement, pos.Batch, f.n.profile.BlockDomain, manifest, alternate, blobHashes, reframedHashes, openings}, "", "  ")
+	}{r.Header.NetworkInstanceID, common.HexToHash("0x02"), batch, manifest, alternate, blobHashes, reframedHashes}, "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}
 	vector = append(vector, '\n')
-	const path = "../spec/testvectors/da/maximum-record-openings.json"
-	if output := os.Getenv("METIS_MAX_RECORD_OPENINGS"); output != "" {
+	const path = "../spec/testvectors/da/maximum-record-blobs.json"
+	if output := os.Getenv("METIS_MAX_RECORD_BLOBS"); output != "" {
 		if err := os.WriteFile(output, vector, 0600); err != nil {
 			t.Fatal(err)
 		}
 	} else if want, err := os.ReadFile(path); err != nil || !bytes.Equal(vector, want) {
-		t.Fatalf("maximum record opening vector mismatch: %v", err)
+		t.Fatalf("maximum record Blob vector mismatch: %v", err)
 	}
 	blobs[0][3] ^= 1
-	if _, err := da.RecoverBatch(single, blobs, domain); err == nil {
+	if _, err := da.RecoverBatch(single, blobs, schedule); err == nil {
 		t.Fatal("accepted false record count")
 	}
 	t.Logf("record=%d segment=%d blobs=%d id=%s penaltyGwei=%d", len(raw), single.EncodedLength, len(blobs), f.replica.head.BlockID, f.replica.native.Custody.PendingPenaltyGwei)
@@ -246,7 +226,7 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 // The SSZ fixed section includes offsets and the decision evidence union.
 func TestRecordSizeEnvelope(t *testing.T) {
 	const signatureBytes = 3309
-	const base = 1015 + 2*(4+signatureBytes) + 2*4 // Detached witness list offsets.
+	const base = 931 + 2*(4+signatureBytes) + 2*4 // Detached witness list offsets.
 	for _, kind := range []protocol.CommitResult{protocol.Normal, protocol.NoReveal, protocol.InvalidPayload} {
 		for _, round := range []uint64{0, 1} {
 			r := protocol.Record{Header: protocol.ResultHeader{Kind: uint8(kind)}}
@@ -556,12 +536,12 @@ func maximumRecovery(t *testing.T, outcomes ...protocol.CommitResult) {
 		checkFullAuctionReceipts(t, f, r)
 		// The signed archive adds two list offsets and two bounded signing keys.
 		const witnessBytes = 2*4 + 2*(4+2+4+1952)
-		want := 1056217 + witnessBytes
+		want := 1056133 + witnessBytes
 		if kind == protocol.Normal {
-			want = 7641 + len(original) + witnessBytes
+			want = 7557 + len(original) + witnessBytes
 		}
 		if kind == protocol.NoReveal {
-			want = 7641 + witnessBytes
+			want = 7557 + witnessBytes
 		}
 		if len(raw) != want || r.Header.Kind != uint8(kind) || r.Body.DecisionWindowStart <= r.Selection.RevealDeadline+protocol.NoticeLeadSeconds {
 			t.Fatalf("kind %d: len %d window %d", kind, len(raw), r.Body.DecisionWindowStart)
@@ -603,7 +583,7 @@ func maximumRecovery(t *testing.T, outcomes ...protocol.CommitResult) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		step.AuthStatementRoots, err = inputs.AuthRoots(protocol.BlockIDDomain(f.n.profile.BlockDomain))
+		step.AuthStatementRoots, err = inputs.AuthRoots()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -621,7 +601,11 @@ func attributedOffer(f *requestHistory, evidence []byte, hash common.Hash) conse
 		}
 		d := protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, evidence)
 		b := protocol.Bid{ExecutionHash: hash, SequencerKeyID: f.n.native.Members[0].Key.KeyID, AuctionID: id, SequencerIndex: 0, Amount: 2, Payload: protocol.PayloadCommitment(protocol.Hash(id), d, nil)}
-		sig, err := f.seq.SignBid(ctx, &o, &b, evidence, &f.clock)
+		plan, err := f.n.PublicPlan(o.PublicationPlan)
+		if err != nil {
+			return protocol.SignedBid{}, err
+		}
+		sig, err := f.seq.SignBid(ctx, &o, plan, &b, evidence, &f.clock)
 		return protocol.SignedBid{Bid: b, Signature: sig, Descriptor: d}, err
 	}, Deliver: func(context.Context, protocol.SignedSelection, protocol.DeliveryRecovery) (consensus.Delivery, error) {
 		return consensus.Delivery{OriginalInput: evidence}, nil
@@ -642,7 +626,7 @@ func TestTwoBlobFixtureHistory(t *testing.T) {
 	}
 	f.normal(f.resourceTx(0, gas, &to, data))
 	first, second := f.steps[0].Record, f.steps[1].Record
-	_, blobs, err := da.BuildBatch([][]byte{first, second}, protocol.BlockIDDomain(f.n.profile.BlockDomain))
+	_, blobs, err := da.BuildBatch([][]byte{first, second}, f.n.image.Schedule)
 	if err != nil || len(blobs) != 2 {
 		t.Fatalf("two-Blob signed carrier: %d blobs, %v", len(blobs), err)
 	}
@@ -666,7 +650,7 @@ func TestTwoBlobFixtureHistory(t *testing.T) {
 	}
 }
 
-// Exercise the largest legal opening list with ordinary signed NORMALs. Fill each
+// Exercise the largest legal Blob list with ordinary signed NORMALs. Fill each
 // of the first eighteen NONE segments just beyond seven Blob payloads, away from
 // the builder's early-seal threshold. The final record crosses position 132.
 func TestSettlementBlobCapacity(t *testing.T) {
@@ -752,7 +736,7 @@ func TestSettlementBlobCapacity(t *testing.T) {
 		}
 		f.normal(txs...)
 		raw := f.steps[len(f.steps)-1].Record
-		m, _, err := da.BuildBatch([][]byte{raw}, protocol.BlockIDDomain(f.n.profile.BlockDomain))
+		m, _, err := da.BuildBatch([][]byte{raw}, f.n.image.Schedule)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -770,10 +754,9 @@ func TestSettlementBlobCapacity(t *testing.T) {
 	last := uint64(len(f.steps))
 	prepared, err := archive.Collect(
 		t.Context(), f.n.Records().GenesisHead(), da.SettlementTarget{},
-		protocol.BlockIDDomain(f.n.profile.BlockDomain),
+		f.n.image.Schedule,
 		da.CollectionPolicy{Through: last, MaxWait: time.Minute},
 		func(_ context.Context, height uint64) ([]byte, error) { return f.steps[height-1].Record, nil },
-		f.n.image.ProfilesAt,
 	)
 	if err != nil || prepared.Manifest.EndHeight != last || len(prepared.BlobVersionedHashes) != da.MaxBatchBlobs {
 		t.Fatalf("maximum unsigned collection: H%d, %d Blobs: %v", prepared.Manifest.EndHeight, len(prepared.BlobVersionedHashes), err)
@@ -895,12 +878,12 @@ func TestMaximumCountPenalty(t *testing.T) {
 
 func checkPenaltyCarrier(t *testing.T, f *requestHistory, step requestStep) protocol.ReplayRecord {
 	t.Helper()
-	domain := protocol.BlockIDDomain(f.n.profile.BlockDomain)
-	manifest, blobs, err := da.BuildBatch([][]byte{step.Record}, domain)
+	schedule := f.n.image.Schedule
+	manifest, blobs, err := da.BuildBatch([][]byte{step.Record}, schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
-	records, err := da.RecoverBatch(manifest, blobs, domain)
+	records, err := da.RecoverBatch(manifest, blobs, schedule)
 	if err != nil || len(records) != 1 || !sameReplayBytes(records[0], step.Record) {
 		t.Fatal("lost penalty evidence in DA", err)
 	}
@@ -948,14 +931,11 @@ func newPenaltyHistory(t *testing.T) *requestHistory {
 	if err != nil {
 		t.Fatal(err)
 	}
-	route := genesis.BridgeProxy{
-		Proxy:          genesis.BridgeDeployment{Account: common.HexToAddress("0x1234"), CodeHash: common.Hash{1}},
-		Implementation: genesis.BridgeDeployment{Account: common.HexToAddress("0x5678"), CodeHash: common.Hash{2}},
-	}
+	route := genesis.BridgeDeployment{Account: common.HexToAddress("0x1234"), CodeHash: common.Hash{1}}
 	m.GenericBridge = &genesis.GenericBridge{
 		Owner: m.HubOwner, L1METISToken: common.HexToAddress("0x7890"), L1ChainID: auth.Chain.ChainID.Uint64(),
-		Settlement: route, Hub: route, Receiver: route, HistoryRegistry: route, HistoryInstance: common.Hash{7}, HistoryProfile: common.Hash{8}, SettlementInstance: common.Hash{3}, SettlementProfile: common.Hash{4},
-		L1OutboxInstance: common.Hash{5}, L2OutboxInstance: common.Hash{6},
+		Settlement: route, Hub: route, Receiver: route, HistoryRegistry: route, Escrow: route, HistoryInstance: common.Hash{7}, HistoryVersion: 1, SettlementInstance: common.Hash{3},
+		L1BridgeVersion: 1, L2BridgeVersion: 1, L1OutboxInstanceID: common.Hash{5}, L2OutboxInstanceID: common.Hash{6},
 		EpochCapacity: 300, MaxTargetGas: 100000, MaxDataBytes: 4096, FixedFeeWei: big.NewInt(1),
 	}
 	data, err := json.Marshal(m)

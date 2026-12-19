@@ -58,7 +58,8 @@ func (r *Record) ReplayInputs() (ReplayRecord, error) {
 	}, nil
 }
 
-// HistoryEvidenceRange identifies the full range of an advertised proof or Accepted Batch.
+// HistoryEvidenceRange covers one signature proof or a whole finalized settlement.
+// ID is the proof artifact ID or the Accepted record's ordered BatchCommitment.
 type HistoryEvidenceRange struct {
 	Start, End uint64
 	ID         common.Hash

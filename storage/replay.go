@@ -131,7 +131,7 @@ func ReadSignedRecord(db ethdb.KeyValueReader, height uint64) (_ []byte, err err
 	var keys [protocol.ArchiveSignerKeyCount]protocol.SigningKey
 	for i, id := range ids {
 		algorithm := witness.Algorithms[i]
-		key, err := readPublicKey(db, protocol.NetworkInstanceID(replay.Open.Instance), algorithm, id)
+		key, err := readPublicKey(db, protocol.NetworkInstanceID(replay.Open.NetworkInstanceID), algorithm, id)
 		if err != nil {
 			return nil, err
 		}
@@ -145,7 +145,7 @@ func ReadSignedRecord(db ethdb.KeyValueReader, height uint64) (_ []byte, err err
 		if err != nil {
 			return nil, err
 		}
-		network := protocol.NetworkInstanceID(replay.Open.Instance)
+		network := protocol.NetworkInstanceID(replay.Open.NetworkInstanceID)
 		for _, obligation := range obligations {
 			ref := protocol.KeyRevealCommitment{Sequence: obligation.Context.Entity, Algorithm: obligation.Algorithm, KeyID: obligation.Context.KeyID, PoPCommitment: obligation.PoPCommitment}
 			key, err := readPublicKey(db, network, ref.Algorithm, ref.KeyID)

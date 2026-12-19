@@ -212,7 +212,7 @@ func (s *BidState) loadPendingKey(sequence uint64) (protocol.HubRequest, Request
 	if err := s.Tree.Err(); err != nil {
 		return zero, rec, err
 	}
-	r, err := protocol.DecodeStoredRequest(pending.Request)
+	r, err := s.Schedule.DecodeHubItem(pending.Request[:])
 	if err != nil {
 		return zero, rec, err
 	}

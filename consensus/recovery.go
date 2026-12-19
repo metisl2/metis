@@ -149,7 +149,7 @@ func (n *Auction) preparedDelivery(s *rolesigner.Signer, r *protocol.AuctionReco
 	if err != nil {
 		return deliveryReceipt{}, errors.Join(storage.ErrConflictingSigningIntent, err)
 	}
-	if err := n.verifyDeliveryWitnesses(delivery); err != nil {
+	if err := n.verifyDeliveryWitnesses(r.Open.ExecutionTime, delivery); err != nil {
 		if errors.Is(err, protocol.ErrKeyRevealUnavailable) {
 			err = errors.Join(storage.ErrConflictingSigningIntent, err)
 		}
@@ -229,7 +229,7 @@ func (n *Auction) receiveDelivery(ctx context.Context, clock Clock, s *rolesigne
 			if err != nil {
 				return 0, err
 			}
-			if err := n.verifyDeliveryWitnesses(delivery); err != nil {
+			if err := n.verifyDeliveryWitnesses(r.Open.ExecutionTime, delivery); err != nil {
 				return 0, err
 			}
 		}
@@ -321,7 +321,7 @@ func (n *Auction) deliveryService(offers []Offer, r *protocol.AuctionRecord) (*O
 	}
 	if winner.Signer != nil {
 		member := n.Native.Members[r.Winner.Bid.SequencerIndex]
-		if winner.Signer.Key().Record(protocol.NetworkInstanceID(r.Open.Instance)) != member.Key {
+		if winner.Signer.Key().Record(protocol.NetworkInstanceID(r.Open.NetworkInstanceID)) != member.Key {
 			return nil, errors.New("wrong delivery signer")
 		}
 		if err := n.authenticateDelivery(r); err != nil {
@@ -398,7 +398,7 @@ func (n *Auction) recordDirect(ctx context.Context, received *deliveryReceipt, c
 	if err != nil {
 		return err
 	}
-	if err := n.verifyDeliveryWitnesses(delivery); err != nil {
+	if err := n.verifyDeliveryWitnesses(r.Open.ExecutionTime, delivery); err != nil {
 		return err
 	}
 	t := telemetry.From(ctx)
@@ -464,12 +464,12 @@ func resumeNotices(ctx context.Context, s *rolesigner.Signer, r *protocol.Auctio
 
 // Data availability is decided before persisting the receipt. A deterministic
 // fault is attributable, while a missing or substituted preimage stalls it.
-func (n *Auction) verifyDeliveryWitnesses(delivery protocol.CandidateDelivery) error {
+func (n *Auction) verifyDeliveryWitnesses(executionTime uint64, delivery protocol.CandidateDelivery) error {
 	input, predicate, err := n.decodeCandidate(delivery.OriginalInput)
 	if err != nil || predicate != 0 {
 		return err
 	}
-	_, err = n.keyRequestContext(input.KeyReveals, delivery.KeyRevealWitnesses)
+	_, err = n.keyRequestContext(executionTime, input.KeyReveals, delivery.KeyRevealWitnesses)
 	if _, ok := errors.AsType[*state.KeyRevealFault](err); ok {
 		return nil
 	}

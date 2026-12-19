@@ -14,7 +14,6 @@ import {
   toFunctionSelector,
 } from "viem";
 import { privateKeyToAccount, generatePrivateKey } from "viem/accounts";
-import { implementationSlot } from "../da/accepted-layout.mjs";
 import { businessOwner } from "./accounts.mjs";
 import { withWalletFork } from "./wallet-fork.mjs";
 const [work, l2RPC] = process.argv.slice(2);
@@ -126,7 +125,11 @@ await assert.rejects(
     address: load("bridge-deployment/addresses.json").contracts.Dispatcher.admin,
     abi: adminABI,
     functionName: "upgradeAndCall",
-    args: [cfg.l1Dispatcher, cfg.Receiver.Implementation.Account, "0x"],
+    args: [
+      cfg.l1Dispatcher,
+      load("bridge-deployment/plan.json").contracts.DispatcherImplementation.address,
+      "0x",
+    ],
   }),
   (error) =>
     error.walk((e) => e.data?.errorName === "OwnableUnauthorizedAccount")?.data.args[0] ===
@@ -136,7 +139,7 @@ await assert.rejects(
 // Reopen the same pinned Dispatcher under each actual applied origin.
 const l2 = createPublicClient({ transport: http(l2RPC) });
 const readJSON = (path) => JSON.parse(readFileSync(path));
-const { L1Origin, L2Outbox } = readJSON("genesis/profile.json").SystemAddresses;
+const { L1Origin, L2Outbox } = readJSON("spec/protocol/v1.json").SystemAddresses;
 const box = readJSON("contracts/out/L2Outbox.sol/L2Outbox.json");
 const origin = {
   address: L1Origin,
@@ -160,16 +163,10 @@ for (const step of ["asset-activate-l2", "asset-retire", "asset-refund-l2"]) {
   const p = await client.getProof({
     ...at,
     address: cfg.l1Dispatcher,
-    storageKeys: [implementationSlot],
+    storageKeys: [],
   });
-  const impl = toHex(p.storageProof[0].value, { size: 20 });
-  assert.equal(impl, cfg.Receiver.Implementation.Account.toLowerCase());
-  const implementation = await client.getProof({ ...at, address: impl, storageKeys: [] });
-  const proof = {
-    proxyAccount: p.accountProof,
-    implementationSlot: p.storageProof[0].proof,
-    implementationAccount: implementation.accountProof,
-  };
+  assert.equal(p.codeHash, cfg.Receiver.CodeHash);
+  const proof = p.accountProof;
   const call = {
     address: L2Outbox,
     abi: box.abi,
@@ -177,13 +174,12 @@ for (const step of ["asset-activate-l2", "asset-retire", "asset-refund-l2"]) {
     args: [originID, proof],
   };
   assert.equal(await l2.readContract({ ...call, blockNumber }), p.storageHash);
-  if (step === "asset-activate-l2") activationAccount = proof.implementationAccount;
+  if (step === "asset-activate-l2") activationAccount = proof;
   if (step === "asset-refund-l2") {
     assert.equal(originID, load("asset-refund-l2.json").originID);
-    // The same implementation at activation has a proof under a different state root.
-    const mixed = { ...proof, implementationAccount: activationAccount };
+    // The same proxy at activation has a proof under a different state root.
     await assert.rejects(
-      l2.readContract({ ...call, blockNumber, args: [originID, mixed] }),
+      l2.readContract({ ...call, blockNumber, args: [originID, activationAccount] }),
       invalid,
     );
     // Vary one approved identity field at a time without changing the real MPT proof.
@@ -193,9 +189,8 @@ for (const step of ["asset-activate-l2", "asset-retire", "asset-refund-l2"]) {
       const receiver = box.storageLayout.storage.find((entry) => entry.label === "receiver");
       const base = BigInt(receiver.slot);
       for (const [offset, value] of [
-        [1n, cfg.Receiver.Implementation.CodeHash],
-        [2n, toHex(BigInt(cfg.l1Hub), { size: 32 })],
-        [3n, cfg.Receiver.Proxy.CodeHash],
+        [0n, toHex(BigInt(cfg.l1Hub), { size: 32 })],
+        [1n, toHex(0, { size: 32 })],
       ]) {
         const stateDiff = [{ slot: toHex(base + offset, { size: 32 }), value }];
         await assert.rejects(
@@ -205,6 +200,14 @@ for (const step of ["asset-activate-l2", "asset-retire", "asset-refund-l2"]) {
       }
     });
   }
-  rows.push({ step, originID, number: String(applied.blockNumber), implementation: impl });
+  rows.push({
+    step,
+    originID,
+    number: String(applied.blockNumber),
+    blockHash: applied.blockHash,
+    proxy: cfg.l1Dispatcher,
+    codeHash: p.codeHash,
+    storageRoot: p.storageHash,
+  });
 }
 writeFileSync(file("receiver-bindings.json"), JSON.stringify(rows));

@@ -6,10 +6,10 @@ Start with the behavior under audit. Each chapter identifies implementation entr
 
 | Question | Where to look |
 | --- | --- |
-| What behavior is required at this height? | Read the owning chapter and the applicable Activated Profile. Apply the [specification hierarchy](protocol/architecture.md#02-specification-level-and-conflict-priority) and [implementation boundaries](protocol/architecture.md#04-implementation-and-document-boundaries). |
+| What behavior is required at this height? | Read the owning chapter and the [rules at the signed execution time](protocol/versions.md). Apply the [specification hierarchy](protocol/architecture.md#02-specification-level-and-conflict-priority) and [implementation boundaries](protocol/architecture.md#04-implementation-and-document-boundaries). |
 | What data should an implementation consume? | Use the applicable [schemas and inputs](../../spec/) and compare outputs against [shared vectors](../../spec/testvectors). |
 | What does the node or contract actually do? | Follow the chapter's implementation links from the input through validation and the state transition to the observable result. Report discrepancies against the applicable rule. |
-| What has been verified? | Follow the [milestone evidence](../plans.md#development-stages) for the tested Profile, inputs and limitations. Check [release](../release.md#release-gates) and [cutover](../legacy-cutover.md#before-the-formal-cutover) approvals separately. |
+| What has been verified? | Follow the [milestone evidence](../plans.md#development-stages) for the tested version and network, inputs and limitations. Check [release](../release.md#release-gates) and [cutover](../legacy-cutover.md#before-the-formal-cutover) approvals separately. |
 | How do I operate the system? | Choose a [scenario](../../README.md#running-and-operating-metis) or find a [development check](../development.md#verification-strategy). |
 
 ## Cross-Component Audit Paths
@@ -28,6 +28,7 @@ The [Metis Keystore V1 specification](keystore-v1.md) covers local consensus and
 
 | Chapter | Audit Scope |
 | --- | --- |
+| [Protocol Versions](protocol/versions.md) | Check registration, activation, historical responsibility and ordered EL transitions. |
 | [Architecture and Trust Boundaries](protocol/architecture.md) | Confirm instance identity, CL and EL state authority, and the authentication boundary for L1 facts entering the chain. |
 | [Auctions, Fault Attribution, and Signing Recovery](protocol/consensus.md) | Trace the unique decision at a height through parent-state eligibility, Selection, delivery windows, and the signing journal. |
 | [Execution, System Calls, and Fees](protocol/execution.md) | Check pre-execution and replay in NORMAL dependency order. Verify that fees come from the parent state and that EndBlock requests are consumed exactly once. |
@@ -59,7 +60,7 @@ The [Metis Keystore V1 specification](keystore-v1.md) covers local consensus and
 | [Replay, Blob Binding, and Publication](da-settlement/publication.md) | Trace canonical unsigned replay inputs and their ordered authentication obligations to Blob positions and Publication. Check the data needed for independent recovery. |
 | [State Transition Proofs and Ethereum History](da-settlement/proof.md) | Check authenticated Witness reads, state roots, and public outputs from the external Prover. |
 | [Settlement, Finality, and Recovery](da-settlement/finality.md) | Trace finality, node tags, and dual-root recovery from a specific Accepted record. |
-| [Profiles, Interfaces, and Joint Acceptance](da-settlement/verification.md) | Check resource limits, proof delivery, and production gates by DZ ID. |
+| [Versioned Rules, Interfaces, and Joint Acceptance](da-settlement/verification.md) | Check resource limits, proof delivery, and production gates by DZ ID. |
 
 ## System Contracts
 

@@ -249,7 +249,7 @@ impl NativeParent<'_> {
             return Ok(None);
         }
         let pending: PendingKeyRecord = self.item(namespace::PENDING_KEY, sequence)?;
-        let r = HubRequest::decode_item(&pending.request)?;
+        let r = HubRequest::decode_item(&pending.request, |_| self.schedule)?;
         ensure!(
             r.sequence == sequence
                 && r.instance.0 == self.network.0.0
@@ -261,7 +261,7 @@ impl NativeParent<'_> {
                 && pending.pending_since_h == rec.pending_since_h
                 && pending.expires_at_h == rec.expires_at_h
                 && rec.pending_since_h > 0
-                && rec.pending_since_h >= r.enqueued
+                && rec.pending_since_h >= r.enqueuedHeight
                 && rec.expires_at_h > rec.pending_since_h
                 && (MIN_KEY_REVEAL_TIMEOUT..=MAX_KEY_REVEAL_TIMEOUT)
                     .contains(&(rec.expires_at_h - rec.pending_since_h))
@@ -353,11 +353,10 @@ impl NativeParent<'_> {
         {
             let previous = if key.is_none() {
                 r.validate_fields()?;
+                r.verify_enqueue(height, time)?;
                 ensure!(
                     self.config.consumed.checked_add(1) == Some(r.sequence)
-                        && r.instance.0 == self.network.0.0
-                        && r.enqueued > 0
-                        && r.enqueued <= height,
+                        && r.instance.0 == self.network.0.0,
                     "invalid Hub request sequence or domain"
                 );
                 None
@@ -398,7 +397,7 @@ impl NativeParent<'_> {
             } else {
                 None
             };
-            let parent = parent.filter(|p| p.identity.creation < r.enqueued);
+            let parent = parent.filter(|p| p.identity.creation < r.enqueuedHeight);
             let m = parent.and_then(|_| self.members.get(&k));
             let owner = parent.zip(m).is_some_and(|(p, m)| {
                 p.identity.owner == rec.applicant
@@ -459,7 +458,7 @@ impl NativeParent<'_> {
                     if let Some(m) = self.members.get_mut(&k).filter(|m| {
                         owner
                             && !m.discipline.exiting
-                            && m.identity.creation < r.enqueued
+                            && m.identity.creation < r.enqueuedHeight
                             && r.amount > 0
                     }) {
                         let (available, total) = if r.kind == kind::TOP_UP {

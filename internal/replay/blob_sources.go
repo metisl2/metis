@@ -22,7 +22,7 @@ func (sources BlobSources) read(ctx context.Context, authority l1source.Authorit
 	expected := batch.BlobVersionedHashes[i]
 	var failures error
 	if len(sources.Archives) != 0 {
-		blob, err := sources.Archives.ReadBlob(ctx, batch.Manifest, batch.Accepted.BatchID, i, expected)
+		blob, err := sources.Archives.ReadBlob(ctx, batch.Manifest, batch.BatchID, i, expected)
 		if err == nil {
 			return blob, nil
 		}
@@ -49,7 +49,7 @@ func (sources BlobSources) read(ctx context.Context, authority l1source.Authorit
 			}
 		}
 	}
-	message := fmt.Sprintf("batch %s Blob %d unavailable", batch.Accepted.BatchID, i)
+	message := fmt.Sprintf("batch %s Blob %d unavailable", batch.BatchID, i)
 	if failures != nil {
 		return kzg4844.Blob{}, fmt.Errorf("%s: %w", message, failures)
 	}

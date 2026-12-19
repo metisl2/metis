@@ -22,7 +22,7 @@ type node struct {
 	namespace uint16
 }
 
-// Tree holds one development-profile state root. Copy a constructed Tree to fork
+// Tree holds one development state root. Copy a constructed Tree to fork
 // its state; subsequent writes share only immutable nodes with the parent.
 type Tree struct {
 	access, allowed accessSet

@@ -125,10 +125,10 @@ func KeyRevealPoPCommitment(proof []byte) (Hash, error) {
 
 // VerifyKeyRevealWitness checks the cryptographic part of the obligation. The
 // caller derives digest and eligibility from the authenticated historical
-// request and profile. Only matching preimages can establish a negative result.
+// request and version. Only matching preimages can establish a negative result.
 func (p SignaturePolicy) VerifyKeyRevealWitness(network NetworkInstanceID, reveal KeyRevealCommitment, digest SignDigest, sidecar *KeyRevealSidecar) (KeyRevealOutcome, error) {
 	if !p.Known() {
-		return 0, ErrUnknownSignatureProfile
+		return 0, ErrUnknownProtocolVersion
 	}
 	if !p.Allows(reveal.Algorithm) {
 		return 0, ErrUnsupportedSignatureAlgorithm

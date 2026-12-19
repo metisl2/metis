@@ -3,6 +3,7 @@ use alloy_consensus::{Transaction, TxEnvelope, transaction::SignerRecoverable};
 use alloy_eips::eip2718::Decodable2718;
 use alloy_primitives::U256;
 use alloy_sol_types::{SolCall, SolValue, sol};
+use metis_protocol::addresses::{L2_FEE_LEDGER, L2_OPERATIONS_VAULT};
 use serde_json::Value;
 
 sol! {
@@ -33,13 +34,12 @@ impl Authority {
 
     // Authenticate the caller from the type-2 envelope and apply the expected
     // role and receipt status at this index. The caller authenticates the receipt root.
-    pub fn apply(&mut self, profile: &Value, raw: &[u8], receipt: &[u8], vault: &mut U256) {
-        let addresses = &profile["SystemAddresses"];
+    pub fn apply(&mut self, raw: &[u8], receipt: &[u8], vault: &mut U256) {
         let tx = TxEnvelope::decode_2718_exact(raw).unwrap();
         let Some(recipient) = tx.to() else { return };
         let to = recipient.as_slice();
-        let vault_address = bytes(&addresses["L2OperationsVault"]);
-        let ledger = bytes(&addresses["L2FeeLedger"]);
+        let vault_address = L2_OPERATIONS_VAULT.as_slice();
+        let ledger = L2_FEE_LEDGER.as_slice();
         if to != vault_address && to != ledger {
             return;
         }
@@ -69,27 +69,27 @@ impl Authority {
         let nominate = transferOwnershipCall { successor: old };
         let (contract, caller, calldata, expected_status) = match self.role_call {
             0 => (
-                &vault_address,
+                vault_address,
                 old,
                 transferOwnershipCall { successor: nominee }.abi_encode(),
                 1,
             ),
-            1 => (&vault_address, nominee, withdraw.abi_encode(), 0),
-            2 => (&vault_address, old, withdraw.abi_encode(), 1),
+            1 => (vault_address, nominee, withdraw.abi_encode(), 0),
+            2 => (vault_address, old, withdraw.abi_encode(), 1),
             3 => (
-                &vault_address,
+                vault_address,
                 nominee,
                 acceptOwnershipCall {}.abi_encode(),
                 1,
             ),
-            4 => (&vault_address, old, withdraw.abi_encode(), 0),
-            5 => (&vault_address, nominee, withdraw.abi_encode(), 1),
-            6 => (&ledger, nominee, nominate.abi_encode(), 0),
-            7 => (&ledger, fee_owner, nominate.abi_encode(), 1),
-            8 => (&vault_address, fee_owner, withdraw.abi_encode(), 0),
-            9 => (&ledger, nominee, acceptOwnershipCall {}.abi_encode(), 0),
-            10 => (&ledger, old, acceptOwnershipCall {}.abi_encode(), 1),
-            11 => (&ledger, fee_owner, nominate.abi_encode(), 0),
+            4 => (vault_address, old, withdraw.abi_encode(), 0),
+            5 => (vault_address, nominee, withdraw.abi_encode(), 1),
+            6 => (ledger, nominee, nominate.abi_encode(), 0),
+            7 => (ledger, fee_owner, nominate.abi_encode(), 1),
+            8 => (vault_address, fee_owner, withdraw.abi_encode(), 0),
+            9 => (ledger, nominee, acceptOwnershipCall {}.abi_encode(), 0),
+            10 => (ledger, old, acceptOwnershipCall {}.abi_encode(), 1),
+            11 => (ledger, fee_owner, nominate.abi_encode(), 0),
             _ => panic!("unexpected additional funds scenario call"),
         };
         assert_eq!(to, contract);

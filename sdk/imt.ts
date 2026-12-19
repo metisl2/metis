@@ -3,6 +3,7 @@ import { bytesToHex, concatHex, keccak256, type Hash } from "viem";
 import { StaticReader } from "./static-reader.ts";
 
 const depth = 32;
+export const tileFormatV1 = 1;
 const tileHeight = 8;
 const tileCapacity = 256n;
 export type ReadTile = (level: number, index: bigint, count: bigint) => readonly Hash[];
@@ -74,14 +75,14 @@ export function verifyProof(
 }
 
 export interface TileSpace {
-  profile: Hash;
+  tileFormatVersion: number;
   tree: Hash;
   epoch: bigint;
 }
 
 export function tilePath(space: TileSpace, level: number, index: bigint, width: number): string {
   if (
-    !/^0x[0-9a-f]{64}$/.test(space.profile) ||
+    space.tileFormatVersion !== tileFormatV1 ||
     !/^0x[0-9a-f]{64}$/.test(space.tree) ||
     space.epoch < 0n ||
     space.epoch >= 1n << 64n ||
@@ -96,7 +97,7 @@ export function tilePath(space: TileSpace, level: number, index: bigint, width: 
     width > Number(tileCapacity)
   )
     throw new RangeError("invalid tile coordinate");
-  const full = `v1/tiles/${space.profile}/${space.tree}/${space.epoch}/${level}/${index}`;
+  const full = `v1/tiles/${space.tileFormatVersion}/${space.tree}/${space.epoch}/${level}/${index}`;
   return width === Number(tileCapacity) ? full : full + ".p/" + width;
 }
 
@@ -111,6 +112,7 @@ export async function staticRangeProof(
   leaves: readonly Hash[],
   reader = new StaticReader(),
 ): Promise<Hash[]> {
+  if (space.tileFormatVersion !== tileFormatV1) throw Error("unsupported tile format version");
   const width = BigInt(leaves.length);
   if (count > 1n << BigInt(depth) || start < 0n || !width || start + width > count)
     throw new RangeError("invalid historical extent");

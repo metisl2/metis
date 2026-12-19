@@ -99,8 +99,19 @@ func TestSnapshotPublicKeyOpenings(t *testing.T) {
 		}
 		snapshot.PublicKeys = append(snapshot.PublicKeys, chainsnapshot.PublicKeyOpening{Key: ref, PublicKey: raw})
 	}
-	key := validator.Key().Record(protocol.NetworkInstanceID(f.n.profile.Instance))
+	key := validator.Key().Record(protocol.NetworkInstanceID(f.n.image.NetworkInstanceID()))
 	snapshot.PendingPublicKeys = []chainsnapshot.PublicKeyOpening{{Key: key, PublicKey: validator.PublicKey()}}
+	enqueued := f.replica.CurrentHeader().Time
+	for _, activation := range []uint64{enqueued, enqueued + 1} {
+		schedule, err := protocol.NewSchedule(1, f.n.image.Execution.Timestamp, []protocol.ProtocolUpgrade{{Timestamp: activation, Version: 2}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids, err := snapshot.PendingKeyIDs(schedule)
+		if activation == enqueued && err == nil || activation > enqueued && (err != nil || !ids[key.KeyID]) {
+			t.Fatalf("snapshot pending request decoder at %d: %v", activation, err)
+		}
+	}
 	for _, tc := range []struct {
 		name   string
 		mutate func(*chainsnapshot.Snapshot)
@@ -116,7 +127,7 @@ func TestSnapshotPublicKeyOpenings(t *testing.T) {
 			bad := snapshot
 			bad.PendingPublicKeys = append([]chainsnapshot.PublicKeyOpening(nil), snapshot.PendingPublicKeys...)
 			tc.mutate(&bad)
-			if err := f.replica.restoreSnapshotPublicKeys(&bad, f.replica.Head().H); err == nil {
+			if err := f.replica.restoreSnapshotPublicKeys(&bad); err == nil {
 				t.Fatal("accepted an invalid snapshot key opening")
 			}
 		})
@@ -124,7 +135,7 @@ func TestSnapshotPublicKeyOpenings(t *testing.T) {
 	if _, err := f.replica.PublicKey(key); !errors.Is(err, protocol.ErrPublicKeyUnavailable) {
 		t.Fatalf("rejected inputs produced a stored pending key: %v", err)
 	}
-	if err := f.replica.restoreSnapshotPublicKeys(&snapshot, f.replica.Head().H); err != nil {
+	if err := f.replica.restoreSnapshotPublicKeys(&snapshot); err != nil {
 		t.Fatal(err)
 	}
 	if raw, err := f.replica.PublicKey(key); err != nil || !bytes.Equal(raw, validator.PublicKey()) || requestAt(t, f.replica.native, 1).Status != state.PendingKey {
@@ -174,7 +185,7 @@ func TestSnapshotExecutionTargetWithoutOutbox(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		head.BlockID = common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root), protocol.BlockIDDomain(f.n.profile.BlockDomain)))
+		head.BlockID = common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root)))
 		encoded, err := json.Marshal(saved)
 		if err != nil {
 			t.Fatal(err)
@@ -307,7 +318,7 @@ func TestFinalizedSnapshot(t *testing.T) {
 			}
 		}
 		var quote protocol.DAFeeConfig
-		if err := client.CallContext(ctx, &quote, "metis_getDAFeeConfig", hexutil.Uint64(base.Head.H)); err != nil || quote.Source.Head != base.Head || quote.Charged != nil {
+		if err := client.CallContext(ctx, &quote, "metis_getDAFeeConfig", hexutil.Uint64(base.Head.H)); err != nil || quote.Source.Head != base.Head || quote.Charged != nil || quote.ChargeUnavailable {
 			t.Fatalf("fee quote at CL-only snapshot base: %+v, %v", quote, err)
 		}
 		var head protocol.Head
@@ -658,7 +669,7 @@ func TestKeyRevealFeeAtNormalSnapshot(t *testing.T) {
 	client := f.rpcClient()
 	var config protocol.DAFeeConfig
 	if err := client.CallContext(t.Context(), &config, "metis_getDAFeeConfig", hexutil.Uint64(head.H)); err != nil ||
-		config.Source.Head != head || config.ProtocolProfile != before.ProtocolProfile || config.PriceWei != before.PriceWei || config.Charged != nil {
+		config.Source.Head != head || config.ProtocolVersion != before.ProtocolVersion || config.PriceWei == nil || *config.PriceWei != *before.PriceWei || config.Charged != nil || !config.ChargeUnavailable {
 		t.Fatal("snapshot lost next DA quote or reported an unverifiable charge", err, config)
 	}
 	getter, err := f.hub.Pack("keyRevealDAFee")
@@ -703,12 +714,12 @@ func TestFinalizedSnapshotSignatureRange(t *testing.T) {
 	if err := native.ReplayDirectory(ctx, filepath.Join(work, "history"), 5, nil); err != nil {
 		t.Fatal(err)
 	}
-	profile := common.Hash{5}
-	j, err := da.InstalledSignatureJournal(ctx, 1, 5, profile, protocol.BlockIDDomain(img.ConsensusProfile().BlockDomain), img.ProfilesAt, native.Records())
+	routeID := common.Hash{5}
+	j, err := da.InstalledSignatureJournal(ctx, 1, 5, 1, img.Schedule, native.Records())
 	if err != nil {
 		t.Fatal(err)
 	}
-	proof := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: profile, VerifyingKeyID: profile, FormatID: profile, PublicValues: j.Bytes(), Proof: []byte{1}}
+	proof := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: routeID, VerifyingKeyID: routeID, FormatID: routeID, PublicValues: j.Bytes(), Proof: []byte{1}}
 	dst, err := OpenNode(path, img)
 	if err != nil {
 		t.Fatal(err)
@@ -721,7 +732,7 @@ func TestFinalizedSnapshotSignatureRange(t *testing.T) {
 	if dst.Head().H != 2 || dst.Records().FirstRecord() != 0 {
 		t.Fatal("expected H2 checkpoint with no installed records")
 	}
-	if err := dst.InstallSignatureRange(ctx, profile, testRangeVerifier{j}, &proof, func(h uint64) (EvidenceHeight, error) {
+	if err := dst.InstallSignatureRange(ctx, testRangeVerifier{j}, &proof, func(h uint64) (EvidenceHeight, error) {
 		b, err := native.ExportBundle(h)
 		if err != nil {
 			return EvidenceHeight{}, err

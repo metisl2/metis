@@ -20,6 +20,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/l1source"
 )
 
 const fixtures = "../../spec/testvectors/checkpoint-history"
@@ -63,18 +64,18 @@ func TestRegisteredHistory(t *testing.T) {
 		fork, id string
 		target   uint64
 	}{
-		{"fulu", "0x8ea980082377d7d66540e78760cc69faf5ad9af3d0d99fb36c9afd1a1d48bdd3", 32},
-		{"gloas", "0x2f7a9a14166abf33be9ef1f335b3ef346738094c29997f1e6f92df77e0f1a094", 160},
+		{"fulu", "0xd6190ee1415d645652a87c931cc4aabf22d0c017abff4273314a96a2b0c0c6f0", 32},
+		{"gloas", "0xfe986fdf6ab640d8c5e014847f6abe8322c70e8a943d050a6346ecedf3953133", 160},
 	} {
 		t.Run(test.fork, func(t *testing.T) {
 			reg := fixture[Registration](t, test.fork+"-registration")
 			id := common.HexToHash(test.id)
-			a, e := reg.Anchor(id, 6, "mainnet")
+			a, e := reg.Anchor(id, HistoryV1, windowRules(reg.Network, "mainnet"))
 			if e != nil {
 				t.Fatal(e)
 			}
 			reg.StateRoot[0] ^= 1
-			if _, e := reg.Anchor(id, 6, "mainnet"); e == nil {
+			if _, e := reg.Anchor(id, HistoryV1, windowRules(reg.Network, "mainnet")); e == nil {
 				t.Fatal("accepted substituted registered state")
 			}
 			h := fixture[types.Header](t, fmt.Sprintf("%d.execution", test.target))
@@ -109,17 +110,17 @@ func TestRegisteredHistory(t *testing.T) {
 
 func TestRegisteredBlockExecutionFact(t *testing.T) {
 	reg := fixture[Registration](t, "gloas-registration")
-	id := common.HexToHash("0x2f7a9a14166abf33be9ef1f335b3ef346738094c29997f1e6f92df77e0f1a094")
+	id := common.HexToHash("0xfe986fdf6ab640d8c5e014847f6abe8322c70e8a943d050a6346ecedf3953133")
 	header := fixture[types.Header](t, "192.execution")
 	raw := ssz(t, "192.block")
-	if err := reg.VerifyBlock(id, 6, "mainnet", raw, header.Hash()); err != nil {
+	if err := reg.VerifyBlock(id, HistoryV1, windowRules(reg.Network, "mainnet"), raw, header.Hash()); err != nil {
 		t.Fatal(err)
 	}
 	other := fixture[types.Header](t, "160.execution")
-	if err := reg.VerifyBlock(id, 6, "mainnet", raw, other.Hash()); err == nil {
+	if err := reg.VerifyBlock(id, HistoryV1, windowRules(reg.Network, "mainnet"), raw, other.Hash()); err == nil {
 		t.Fatal("accepted execution from a different block")
 	}
-	if err := reg.VerifyBlock(id, 6, "mainnet", ssz(t, "160.block"), header.Hash()); err == nil {
+	if err := reg.VerifyBlock(id, HistoryV1, windowRules(reg.Network, "mainnet"), ssz(t, "160.block"), header.Hash()); err == nil {
 		t.Fatal("accepted a different Beacon block")
 	}
 }
@@ -239,7 +240,7 @@ func TestRegisteredWindow(t *testing.T) {
 	}{{"recent", result.RecentID, false}, {"historical", result.HistoricalID, true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			reg := fixture[Registration](t, "window/"+tc.name+"-registration")
-			a, err := reg.Anchor(tc.id, 6, "mainnet")
+			a, err := reg.Anchor(tc.id, HistoryV1, windowRules(reg.Network, "mainnet"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -296,4 +297,36 @@ func TestMinimalHistoricalWindow(t *testing.T) {
 			t.Fatal("verified minimal SSZ branch with mainnet preset")
 		}
 	}
+}
+
+func TestMinimalRegisteredWindow(t *testing.T) {
+	const dir = "minimal/window/"
+	result := fixture[struct {
+		RecentID, HistoricalID common.Hash
+		Target                 uint64
+		Anchor                 string
+	}](t, dir+"result")
+	for name, id := range map[string]common.Hash{"recent": result.RecentID, "historical": result.HistoricalID} {
+		reg := fixture[Registration](t, dir+name+"-registration")
+		a, err := reg.Anchor(id, HistoryV1, windowRules(reg.Network, "minimal"))
+		if err != nil {
+			t.Fatal(name, err)
+		}
+		p := fixture[Opening](t, dir+name+"-opening")
+		wrong, err := reg.Anchor(id, HistoryV1, windowRules(reg.Network, "mainnet"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := wrong.Verify(p); err == nil {
+			t.Fatal("verified a minimal proof under mainnet rules")
+		}
+		h, err := a.Verify(p)
+		if err != nil || p.Block.Slot != result.Target || fmt.Sprintf("%d %s", h.Number, h.Hash()) != result.Anchor {
+			t.Fatal("wrong minimal execution anchor", name, err)
+		}
+	}
+}
+
+func windowRules(network common.Hash, preset l1source.Preset) Rules {
+	return ApprovedRules(l1source.Authority{Genesis: network, GloasEpoch: 6, Preset: preset})
 }

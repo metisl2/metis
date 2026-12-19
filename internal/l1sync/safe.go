@@ -197,22 +197,24 @@ func (s *Sync) PollSafe(ctx context.Context) (err error) {
 
 func (s *Sync) safeAccepted(ctx context.Context, left *ethclient.Client, header *types.Header) (*checkpoint.VerifiedAccepted, common.Hash, error) {
 	at := point(header)
-	proxy, implementation, err := s.route.proofs(ctx, left, at.Hash, checkpoint.AcceptedProofSlots(0))
+	proxy, err := s.route.proof(ctx, left, at.Hash, checkpoint.AcceptedProofSlots(0))
 	if err != nil {
 		return nil, common.Hash{}, err
 	}
-	height, err := checkpoint.VerifyLatestAcceptedAt(header.Root, s.route.AcceptedRoute, proxy, implementation)
+	height, err := checkpoint.VerifyLatestAcceptedAt(header.Root, s.route.AcceptedRoute, proxy)
 	if err != nil {
 		return nil, common.Hash{}, err
 	}
 	var chosen *checkpoint.VerifiedAccepted
 	var chosenID common.Hash
+	// Where to search the logs back from: the block of the settlement before.
+	from := at.Number
 	for height > 0 {
-		proof, impl, err := s.route.proofs(ctx, left, at.Hash, checkpoint.AcceptedProofSlots(height))
+		proof, err := s.route.proof(ctx, left, at.Hash, checkpoint.AcceptedProofSlots(height))
 		if err != nil {
 			return nil, common.Hash{}, err
 		}
-		record, id, err := checkpoint.VerifyAcceptedAt(header.Root, s.route.AcceptedRoute, height, proof, impl)
+		record, id, err := checkpoint.VerifyAcceptedAt(header.Root, s.route.AcceptedRoute, height, proof)
 		if err != nil {
 			return nil, common.Hash{}, err
 		}
@@ -224,11 +226,11 @@ func (s *Sync) safeAccepted(ctx context.Context, left *ethclient.Client, header 
 			chosen, chosenID = &record, id
 			break
 		}
-		start, err := s.route.batchStart(ctx, left, at, record.BatchID, height)
+		start, block, err := s.route.settlementStart(ctx, left, from, id, record.BatchCommitment, height)
 		if err != nil {
 			return nil, common.Hash{}, err
 		}
-		height = start - 1
+		height, from = start-1, block
 	}
 	return chosen, chosenID, nil
 }

@@ -30,15 +30,16 @@ func HashFromBytes(b []byte) (Hash, error) {
 // NetworkInstanceID is supplied independently before Genesis roots are built.
 type NetworkInstanceID Hash
 
-type ProtocolProfileID Hash
-type ExecutionProfileID Hash
+// Each version belongs to its own protocol or encoding domain.
+type ProtocolVersion uint32
+type DACodecVersion uint32
+type HistoryVersion uint32
+type SignatureProofVersion uint32
+type BridgeVersion uint32
+type TileFormatVersion uint32
 
-// Profile identifies the native and execution rules applicable to a history point.
-// The caller supplies both references from its authenticated context.
-type Profile struct {
-	Protocol  ProtocolProfileID
-	Execution ExecutionProfileID
-}
+const ProtocolV1 ProtocolVersion = 1
+const SignatureProofV1 SignatureProofVersion = 1
 
 func hashRootWithDomain(root Hash, domain Hash) Hash {
 	var preimage [len(root) + len(domain)]byte

@@ -26,7 +26,7 @@ try {
   }
   const manifests = roots.map((root) => read(root, "manifest.json"));
   assert.equal(manifests[0].ChainID, manifests[1].ChainID);
-  assert.equal(manifests[0].ExecutionProfileID, manifests[1].ExecutionProfileID);
+  assert.equal(manifests[0].ProtocolVersion, manifests[1].ProtocolVersion);
   assert.notEqual(manifests[0].Instance, manifests[1].Instance);
   const genesis = roots.map((root) => read(root, "commitments.json"));
   assert.notEqual(genesis[0].GenesisBlockID, genesis[1].GenesisBlockID);

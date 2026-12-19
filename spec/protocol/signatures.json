@@ -8,9 +8,14 @@
       "proofOfPossessionBytes": 3309
     }
   },
-  "profiles": {
-    "0x3e937178a79a42f11312565f714873e01f733957c69c80e55d618b05cc60f6aa": [
-      1
-    ]
+  "versions": {
+    "1": {
+      "signingAlgorithms": [
+        1
+      ],
+      "enrollmentAlgorithms": [
+        1
+      ]
+    }
   }
 }

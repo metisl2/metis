@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/metisl2/metis/protocol"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/txpool"
@@ -54,17 +56,18 @@ func (d Domain) IntentID(n uint64, i Intent, tx *types.Transaction) (common.Hash
 		return common.Hash{}, err
 	}
 	b, err := rlp.EncodeToBytes(struct {
-		Tag                    string
-		Genesis                common.Hash
-		Chain                  *big.Int
-		Sender                 common.Address
-		Nonce                  uint64
-		Purpose                string
-		Profile, Authorization common.Hash
-		To                     common.Address
-		Value                  *big.Int
-		Identity               rlp.RawValue
-	}{tag, d.Genesis, d.ChainID, d.Sender, n, i.Purpose, i.Profile, i.Authorization, *tx.To(), tx.Value(), identity})
+		Tag             string
+		Genesis         common.Hash
+		Chain           *big.Int
+		Sender          common.Address
+		Nonce           uint64
+		Purpose         string
+		ProtocolVersion protocol.ProtocolVersion
+		Authorization   common.Hash
+		To              common.Address
+		Value           *big.Int
+		Identity        rlp.RawValue
+	}{tag, d.Genesis, d.ChainID, d.Sender, n, i.Purpose, i.ProtocolVersion, i.Authorization, *tx.To(), tx.Value(), identity})
 	if err != nil {
 		return common.Hash{}, err
 	}

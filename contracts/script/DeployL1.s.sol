@@ -11,18 +11,17 @@ import {AssetMappingRegistry} from "../contracts/shared/bridge/AssetMappingRegis
 import {L1BridgeHub} from "../contracts/l1/L1BridgeHub.sol";
 import {L1BridgeEscrow} from "../contracts/l1/L1BridgeEscrow.sol";
 import {L1BridgeDispatcher} from "../contracts/l1/L1BridgeDispatcher.sol";
+import {IProofVerifier} from "../contracts/l1/IProofVerifier.sol";
 import {L1Settlement} from "../contracts/l1/L1Settlement.sol";
 import {
     SettlementProgram,
     settlementInstanceID,
     settlementProgramCommitment
-} from "../contracts/l1/SettlementProfile.sol";
+} from "../contracts/l1/SettlementConfig.sol";
 
 /// @notice Simulate or broadcast one fresh deployment stage using the pinned build artifacts.
 contract DeployL1 is Script {
     using SafeCast for uint256;
-    uint32 private constant MESSAGE_VERSION = 1;
-    uint32 private constant COMMITMENT_VERSION = 1;
 
     string private cfg;
     address private signer;
@@ -108,16 +107,15 @@ contract DeployL1 is Script {
             abi.encode(
                 configHash(".genesisHash"),
                 configHash(".historyInstance"),
-                configHash(".historyProfile"),
                 configUint64(".gloasEpoch"),
-                configUint64(".slotsPerEpoch")
+                configUint64(".slotsPerEpoch"),
+                configUint(".historyVersion").toUint32()
             )
         );
-        address history = proxy("HistoryRegistry", historyImpl, abi.encodeWithSignature("historyProfile()"));
+        address history = proxy("HistoryRegistry", historyImpl, abi.encodeWithSignature("historyVersion()"));
         address range = development
             ? deploy("RangeVerifier", "DevelopmentProofFixtures", "")
             : externalContract("RangeVerifier", ".rangeVerifier");
-        bytes32 profile = configHash(".settlementProfile");
         bytes32 program;
         if (!development) {
             program = settlementProgramCommitment(
@@ -130,19 +128,13 @@ contract DeployL1 is Script {
             );
         }
         address impl = deploy(
-            "SettlementImplementation", "L1Settlement", abi.encode(history, range, configHash(".outboxDomain"), program)
+            "SettlementImplementation", "L1Settlement", abi.encode(history, configHash(".outboxDomain"), development)
         );
         // Development deploys a fresh range verifier. Production reuses the approved adapter.
         address expectedProxy = predicted(development ? 4 : 3);
         bytes32 instance = settlementInstanceID(block.chainid, configHash(".genesisHash"), expectedProxy);
         bytes32[] memory anchor = vm.parseJsonBytes32Array(cfg, ".anchor");
-        uint256[] memory starts = vm.parseJsonUintArray(cfg, ".profileStarts");
-        bytes32[] memory ids = vm.parseJsonBytes32Array(cfg, ".profiles");
-        require(anchor.length == 4 && starts.length == ids.length, "anchor or profile schedule");
-        L1Settlement.SourceProfileRange[] memory schedule = new L1Settlement.SourceProfileRange[](ids.length);
-        for (uint256 i; i < ids.length; ++i) {
-            schedule[i] = L1Settlement.SourceProfileRange(starts[i].toUint64(), ids[i]);
-        }
+        require(anchor.length == 4, "anchor");
         address target = proxy(
             "Settlement",
             impl,
@@ -152,8 +144,9 @@ contract DeployL1 is Script {
                     owner,
                     configHash(".network"),
                     instance,
-                    profile,
-                    schedule,
+                    configUint(".initialProtocolVersion").toUint32(),
+                    L1Settlement.ProofApproval(IProofVerifier(range), configHash(".proofConfigHash")),
+                    program,
                     L1Settlement.GenesisAnchor(anchor[0], anchor[1], anchor[2], anchor[3])
                 )
             )
@@ -192,8 +185,7 @@ contract DeployL1 is Script {
             configUint(".l2ChainId"),
             configHash(".network"),
             configHash(".l1OutboxInstance"),
-            MESSAGE_VERSION,
-            COMMITMENT_VERSION,
+            configUint(".l1BridgeVersion").toUint32(),
             B.Direction.EthereumToMetis
         );
         B.SourceDomain memory m2e = B.SourceDomain(
@@ -202,8 +194,7 @@ contract DeployL1 is Script {
             block.chainid,
             e2m.sourceNetworkInstanceId,
             configHash(".l2OutboxInstance"),
-            MESSAGE_VERSION,
-            COMMITMENT_VERSION,
+            configUint(".l2BridgeVersion").toUint32(),
             B.Direction.MetisToEthereum
         );
         require(B.domain(m2e) == configHash(".outboxDomain"), "settlement outbox domain");

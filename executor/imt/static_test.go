@@ -21,7 +21,7 @@ func TestImmutablePublicationAndStaticReader(t *testing.T) {
 	var prefix [Depth / TileHeight]uint64
 	exact := map[Tile]bool{}
 	objects := map[string][]byte{}
-	space := TileSpace{Epoch: 7}
+	space := TileSpace{TileFormatVersion: TileFormatV1, Epoch: 7}
 	var leaves []common.Hash
 	for _, step := range []struct {
 		n    uint64

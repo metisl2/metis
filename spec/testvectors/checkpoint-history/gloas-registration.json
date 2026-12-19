@@ -1,7 +1,7 @@
 {
   "Network": "0xb82fb01d1d88019c7b2c93996cc525080bb887be3616924ed01916eda0396e1e",
   "Instance": "0xebbbd86b9a6edb9edc20db1065c8bb3b5a4675923d56f81127f49faab043e677",
-  "Profile": "0x83f0e66a57536ef0f4d743b97821604678ca674a0271a43232643204e659bffe",
+  "HistoryVersion": 1,
   "Epoch": 6,
   "Slot": 192,
   "StateRoot": "0x96c6a4cab2f220c0d1db6e8f4cec5f7937601361443e5bedfa8bbd66d7ebafd8",

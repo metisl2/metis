@@ -16,7 +16,7 @@ import (
 
 func (n *Node) ReplayOriginTransition(ctx context.Context, b storage.ReplayBundle) (*execution.OriginInterval, error) {
 	return replayInterval(ctx, n, b, func(i normalInterval) (*execution.OriginInterval, error) {
-		return execution.OriginTransition(ctx, n, i.db, i.parent, i.header, i.frozen, i.profile)
+		return execution.OriginTransition(ctx, n, i.db, i.parent, i.header, i.frozen)
 	})
 }
 
@@ -30,7 +30,7 @@ func (n *Node) ReplayQueueTransition(ctx context.Context, b storage.ReplayBundle
 		if err != nil {
 			return nil, err
 		}
-		queue, err := execution.QueueTransition(ctx, n, i.db, i.parent, i.header, i.frozen, i.profile, txs)
+		queue, err := execution.QueueTransition(ctx, n, i.db, i.parent, i.header, i.frozen, txs)
 		if err == nil && queue.PostRoot != i.executionRoot {
 			return nil, errors.New("queue transition differs from signed execution root")
 		}
@@ -44,7 +44,6 @@ type normalInterval struct {
 	db             *state.StateDB
 	parent, header *types.Header
 	frozen         execution.NormalContext
-	profile        common.Hash
 	input          *protocol.Input
 }
 
@@ -96,8 +95,8 @@ func replayInterval[T any](ctx context.Context, n *Node, b storage.ReplayBundle,
 	if err != nil {
 		return nil, err
 	}
-	_, profile := n.image.ProfilesAt(r.Header.Height)
-	interval, err := export(normalInterval{db: db, parent: parent, header: h, frozen: frozen, profile: profile, executionRoot: expected.ExecutionRoot, winner: r.Winner.Bid.SequencerIndex, input: &input})
+
+	interval, err := export(normalInterval{db: db, parent: parent, header: h, frozen: frozen, executionRoot: expected.ExecutionRoot, winner: r.Winner.Bid.SequencerIndex, input: &input})
 	if err != nil {
 		return nil, err
 	}

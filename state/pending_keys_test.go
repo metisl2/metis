@@ -24,7 +24,8 @@ var (
 func newKeyRequestState(t *testing.T) BidState {
 	t.Helper()
 	s := BidState{
-		MinBond: 1, MaxBondGwei: 10, MaxBid: 100, LastSequencerIndex: 1, Registered: []uint64{1}, Execution: protocol.ExecutionParameters{TargetGasLimit: 60000000, MaxTransactions: 4096, MaxCandidateBytes: 1048576}, KeyRevealTimeout: 256,
+		Schedule: testkeys.Schedule,
+		MinBond:  1, MaxBondGwei: 10, MaxBid: 100, LastSequencerIndex: 1, Registered: []uint64{1}, Execution: protocol.ExecutionParameters{TargetGasLimit: 60000000, MaxTransactions: 4096, MaxCandidateBytes: 1048576}, KeyRevealTimeout: 256,
 		ValidatorKey: protocol.KeyRecord{Algorithm: 1, KeyID: [32]byte{1}},
 		Tree:         *New(keyRequestNetwork),
 		Members: map[uint64]Member{
@@ -41,7 +42,7 @@ func newKeyRequestState(t *testing.T) BidState {
 }
 
 func keyRequest(sequence uint64, kind protocol.RequestKind, key byte) protocol.HubRequest {
-	r := protocol.HubRequest{Schema: protocol.RequestSchema, Instance: keyRequestNetwork, Sequence: sequence, Kind: kind,
+	r := protocol.HubRequest{EnqueuedExecutionTime: 1, Instance: keyRequestNetwork, Sequence: sequence, Kind: kind,
 		EnqueuedHeight: 1, Applicant: requestOwner, KeyID: [32]byte{key}}
 	switch kind {
 	case protocol.CreateSequencer:
@@ -56,7 +57,7 @@ func keyRequest(sequence uint64, kind protocol.RequestKind, key byte) protocol.H
 
 func keyRequestContext(parent *BidState) RequestContext {
 	return RequestContext{Instance: keyRequestNetwork, Height: parent.ConsumedSequence + 1, Hub: protocol.RequestHubAddress(), Parent: parent,
-		SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Profile)}
+		SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Version)}
 }
 
 func consumeKeyRequestBlock(t *testing.T, parent BidState, reveals []protocol.KeyRevealCommitment, requests ...protocol.HubRequest) (BidState, EndBlockResolution) {
@@ -229,6 +230,24 @@ func TestDisciplineDoesNotCancelPendingRotation(t *testing.T) {
 		assertPendingKeyCount(t, &next, 1)
 		if sequence, err := next.PendingRotationBySequencer(1); sequence != 1 || err != nil {
 			t.Fatalf("discipline outcome %v changed pending index: %d, %v", kind, sequence, err)
+		}
+	}
+}
+
+func TestPendingKeyHistoricalDecoder(t *testing.T) {
+	parent := newKeyRequestState(t)
+	req := keyRequest(1, protocol.CreateSequencer, 3)
+	pending, _ := consumeKeyRequestBlock(t, parent, nil, req)
+	root := pending.Tree.Root()
+	for _, activation := range []uint64{2, 1} {
+		plan, err := protocol.NewSchedule(1, 0, []protocol.ProtocolUpgrade{{Timestamp: activation, Version: 2}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pending.Schedule = plan
+		got, err := pending.PendingKeyRequest(1)
+		if activation == 1 && err == nil || activation == 2 && (err != nil || got != req) || pending.Tree.Root() != root {
+			t.Fatalf("pending key at activation %d: %+v, %v", activation, got, err)
 		}
 	}
 }

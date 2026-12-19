@@ -28,17 +28,17 @@ type Archive struct {
 	handoffErr error
 }
 
-// SettlementTarget identifies one local submission and proof domain.
+// SettlementTarget identifies a publication destination. Approved changes to
+// proof programs and activation times leave frozen Batch and task keys intact.
 type SettlementTarget struct {
 	ChainID     string
 	GenesisHash common.Hash
 	Address     common.Address
 	Instance    common.Hash
-	Profile     common.Hash
 }
 
 func (t SettlementTarget) Key() string {
-	return fmt.Sprintf("%s/%s/%s/%s/%s", t.ChainID, t.GenesisHash, t.Address, t.Instance, t.Profile)
+	return fmt.Sprintf("%s/%s/%s/%s", t.ChainID, t.GenesisHash, t.Address, t.Instance)
 }
 
 type pendingFreeze struct {
@@ -355,7 +355,7 @@ func (a *Archive) Blob(id common.Hash, index uint32) (kzg4844.Blob, error) {
 	return blob, nil
 }
 
-func (a *Archive) freeze(ctx context.Context, active collection, finalizing time.Time, m BatchManifest, blobs []kzg4844.Blob, hashes []common.Hash, domain protocol.BlockIDDomain) (Prepared, error) {
+func (a *Archive) freeze(ctx context.Context, active collection, finalizing time.Time, m BatchManifest, blobs []kzg4844.Blob, hashes []common.Hash, schedule protocol.Schedule) (Prepared, error) {
 	id, err := m.ID()
 	if err != nil {
 		return Prepared{}, err
@@ -365,7 +365,7 @@ func (a *Archive) freeze(ctx context.Context, active collection, finalizing time
 	if parent.H == math.MaxUint64 || m.StartHeight != parent.H+1 || m.ParentBlockID != parent.BlockID {
 		return Prepared{}, errors.New("batch does not extend selected parent")
 	}
-	if _, err = RecoverBatch(m, blobs, domain); err != nil {
+	if _, err = RecoverBatch(m, blobs, schedule); err != nil {
 		return Prepared{}, err
 	}
 	b, err := json.Marshal(pendingFreeze{p, active.Target})
@@ -467,7 +467,7 @@ func (a *Archive) publishPrepared(p Prepared, target SettlementTarget) (Prepared
 
 // CoveredHead walks only the selected contiguous frozen tasks. The caller supplies
 // the authenticated settlement anchor and local jointly installed source heads.
-func (a *Archive) CoveredHead(anchor protocol.Head, target SettlementTarget, domain protocol.BlockIDDomain, installed func(uint64) (protocol.Head, error)) (protocol.Head, error) {
+func (a *Archive) CoveredHead(anchor protocol.Head, target SettlementTarget, schedule protocol.Schedule, installed func(uint64) (protocol.Head, error)) (protocol.Head, error) {
 	local, err := installed(anchor.H)
 	if err != nil {
 		return anchor, err
@@ -487,7 +487,7 @@ func (a *Archive) CoveredHead(anchor protocol.Head, target SettlementTarget, dom
 		if next.BlockID != p.Manifest.LastBlockID {
 			return anchor, nil
 		}
-		if err = a.verifyFrozen(p, domain); err != nil {
+		if err = a.verifyFrozen(p, schedule); err != nil {
 			if errors.Is(err, errUnusableArtifact) {
 				return anchor, nil
 			}
@@ -498,7 +498,7 @@ func (a *Archive) CoveredHead(anchor protocol.Head, target SettlementTarget, dom
 	return anchor, errors.New("height exhausted")
 }
 
-func (a *Archive) verifyFrozen(p Prepared, domain protocol.BlockIDDomain) error {
+func (a *Archive) verifyFrozen(p Prepared, schedule protocol.Schedule) error {
 	if p.Manifest.VerifyBlobHashes(p.BlobVersionedHashes) != nil {
 		return fmt.Errorf("%w: invalid archived blob count", errUnusableArtifact)
 	}
@@ -510,7 +510,7 @@ func (a *Archive) verifyFrozen(p Prepared, domain protocol.BlockIDDomain) error 
 			return err
 		}
 	}
-	if _, err = RecoverBatch(p.Manifest, blobs, domain); err != nil {
+	if _, err = RecoverBatch(p.Manifest, blobs, schedule); err != nil {
 		return errors.Join(errUnusableArtifact, err)
 	}
 	for h := p.Manifest.StartHeight; ; h++ {

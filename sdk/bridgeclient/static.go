@@ -3,6 +3,7 @@ package bridgeclient
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -26,7 +27,7 @@ type Proof struct {
 }
 
 // BuildRange checks the RootRef, domain, extent, canonical envelopes and membership.
-// The caller chooses the authorized source profile, exact RootRef and resource budget.
+// The caller chooses the authorized source domain, exact RootRef and resource budget.
 func BuildRange(ctx context.Context, client *http.Client, origin *url.URL, domain bridge.SourceDomain, ref common.Hash, nonce, width uint64, maxEnvelopeBytes int64) (Proof, error) {
 	if maxEnvelopeBytes <= 0 {
 		return Proof{}, errEnvelopeBudget
@@ -53,7 +54,9 @@ func readRoot(ctx context.Context, client *http.Client, origin *url.URL, domain 
 		return p, err
 	}
 	tag := crypto.Keccak256([]byte("METIS_ROOT_REF_V1"))
-	if len(raw) != 96 || crypto.Keccak256Hash(tag, crypto.Keccak256(raw)) != ref || common.Hash(raw[32:64]) != imt.TileProfileID {
+	var format common.Hash
+	binary.BigEndian.PutUint32(format[28:], uint32(imt.TileFormatV1))
+	if len(raw) != 96 || crypto.Keccak256Hash(tag, crypto.Keccak256(raw)) != ref || common.Hash(raw[32:64]) != format {
 		return p, errors.New("invalid static RootRef")
 	}
 	rootID := common.Hash(raw[:32])
@@ -77,7 +80,7 @@ func readRoot(ctx context.Context, client *http.Client, origin *url.URL, domain 
 	if err != nil {
 		return p, err
 	}
-	if id != rootID || r.SourceDomain != source || r.OutboxInstanceId != domain.OutboxInstanceId || r.CommitmentVersion != 1 || domain.CommitmentVersion != r.CommitmentVersion || nonce < r.EpochStartNonce || nonce >= r.RootGlobalCount || width > r.RootGlobalCount-nonce {
+	if id != rootID || r.SourceDomain != source || r.OutboxInstanceId != domain.OutboxInstanceId || domain.BridgeVersion != r.BridgeVersion || nonce < r.EpochStartNonce || nonce >= r.RootGlobalCount || width > r.RootGlobalCount-nonce {
 		return p, errRootCoverage
 	}
 	p.StartNonce, p.Identity = nonce, r
@@ -118,7 +121,7 @@ func openEnvelopes(ctx context.Context, client *http.Client, origin *url.URL, do
 		p.MessageIDs = append(p.MessageIDs, c.MessageID)
 		leaves = append(leaves, c.Leaf)
 	}
-	aux, err := imt.StaticProof(ctx, client, origin, imt.TileSpace{Profile: imt.TileProfileID, Tree: tree, Epoch: r.Epoch}, r.Root, common.Hash{}, r.EpochCount, start, leaves)
+	aux, err := imt.StaticProof(ctx, client, origin, imt.TileSpace{TileFormatVersion: imt.TileFormatV1, Tree: tree, Epoch: r.Epoch}, r.Root, common.Hash{}, r.EpochCount, start, leaves)
 	if err != nil {
 		return p, err
 	}

@@ -288,7 +288,7 @@ func (n *Node) verifyStateRotationCoverage(r *StateRotation) error {
 		if record.ID != trust.AcceptedID {
 			return view.haltOnSettlementConflict(settlement)
 		}
-		covered = covered || record.RegisteredID == trust.RegisteredID
+		covered = covered || (record.RegisteredID == trust.RegisteredID && record.HistoryVersion == trust.HistoryVersion)
 	}
 	if !covered {
 		return errors.New("waiting for the verified finalized checkpoint in the current settlement view")

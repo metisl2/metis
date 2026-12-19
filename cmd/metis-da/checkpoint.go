@@ -2,28 +2,21 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/core/vm/runtime"
-	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/spf13/cobra"
 
-	"github.com/metisl2/metis/internal/abimethod"
 	"github.com/metisl2/metis/internal/cli"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol"
 )
-
-var escrowSelector = abimethod.Selector("escrow()")
 
 func checkpointCommand() *cobra.Command {
 	cmd := &cobra.Command{
@@ -33,21 +26,29 @@ func checkpointCommand() *cobra.Command {
 		PreRunE: cli.RequireSubcommand,
 	}
 	var id common.Hash
-	var regPath, preset string
-	cmd.PersistentFlags().StringVar(&preset, "preset", "mainnet", "immutable registry Beacon preset")
-	var epoch uint64
-	cmd.PersistentFlags().TextVar(&id, "checkpoint-id", common.Hash{}, "checkpoint ID authenticated by HistoryRegistry.registered")
+	var regPath string
+	var version uint32
+	var auth l1source.Authority
+	var preset string
+	cmd.PersistentFlags().StringVar(&preset, "preset", "mainnet", "approved Beacon preset for this network and history version")
+	cmd.PersistentFlags().TextVar(&id, "checkpoint-id", common.Hash{}, "independently authenticated Registry checkpoint ID")
+	cmd.PersistentFlags().TextVar(&auth.Genesis, "ethereum-genesis-hash", common.Hash{}, "approved Ethereum execution genesis hash")
+	cmd.PersistentFlags().Uint32Var(&version, "history-version", 0, "authenticated HistoryRegistry.checkpointVersions[id]")
 	cmd.PersistentFlags().StringVar(&regPath, "registration", "", "registry ID preimage JSON")
-	cmd.PersistentFlags().Uint64Var(&epoch, "gloas-epoch", 0, "immutable registry Gloas epoch")
-	for _, name := range []string{"checkpoint-id", "registration", "gloas-epoch"} {
+	cmd.PersistentFlags().Uint64Var(&auth.GloasEpoch, "gloas-epoch", 0, "approved Gloas epoch for this network and history version")
+	for _, name := range []string{"checkpoint-id", "registration", "gloas-epoch", "ethereum-genesis-hash", "history-version"} {
 		_ = cmd.MarkPersistentFlagRequired(name)
+	}
+	rules := func() checkpoint.Rules {
+		auth.Preset = l1source.Preset(preset)
+		return checkpoint.ApprovedRules(auth)
 	}
 	anchor := func() (checkpoint.Anchor, error) {
 		r, e := jsonfile.Read[checkpoint.Registration](regPath)
 		if e != nil {
 			return checkpoint.Anchor{}, e
 		}
-		return r.Anchor(id, epoch, l1source.Preset(preset))
+		return r.Anchor(id, protocol.HistoryVersion(version), rules())
 	}
 	verify := &cobra.Command{Use: "verify PROOF.json", Short: "Verify a historical execution header opening", Args: cobra.ExactArgs(1), RunE: func(c *cobra.Command, args []string) error {
 		a, e := anchor()
@@ -78,15 +79,10 @@ func checkpointCommand() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		return r.VerifyBlock(id, epoch, l1source.Preset(preset), raw, hash)
+		return r.VerifyBlock(id, protocol.HistoryVersion(version), rules(), raw, hash)
 	}}
 	cmd.AddCommand(buildCheckpointCommand(anchor), verify, verifyAcceptedCommand(anchor), block)
 	return cmd
-}
-
-type checkpointAcceptedOutput struct {
-	protocol.Head
-	Outbox protocol.OutboxCheckpoint
 }
 
 func verifyAcceptedCommand(anchor func() (checkpoint.Anchor, error)) *cobra.Command {
@@ -109,11 +105,10 @@ func verifyAcceptedCommand(anchor func() (checkpoint.Anchor, error)) *cobra.Comm
 		if err != nil {
 			return err
 		}
-		head := checkpointAcceptedOutput{Head: accepted.Head, Outbox: accepted.Outbox}
 		if openings == "" {
-			return json.NewEncoder(c.OutOrStdout()).Encode(head)
+			return json.NewEncoder(c.OutOrStdout()).Encode(accepted)
 		}
-		return writeAccountCut(c.OutOrStdout(), openings, p.History.ExecutionRLP, head)
+		return writeAccountCut(c.OutOrStdout(), openings, p.History.ExecutionRLP, accepted)
 	}}
 	cmd.Flags().StringVar(&openings, "accounts", "", "verify additional L1 and accepted L2 account/slot openings at the same cut")
 	cmd.Flags().StringVar(&routePath, "route", "", "locally approved settlement route")
@@ -123,16 +118,13 @@ func verifyAcceptedCommand(anchor func() (checkpoint.Anchor, error)) *cobra.Comm
 	return cmd
 }
 
-func writeAccountCut(out io.Writer, openings string, executionHeader []byte, head checkpointAcceptedOutput) error {
+func writeAccountCut(out io.Writer, openings string, executionHeader []byte, head checkpoint.VerifiedAccepted) error {
 	var header types.Header
 	if err := rlp.DecodeBytes(executionHeader, &header); err != nil {
 		return err
 	}
 	cut, err := jsonfile.Read[struct {
-		L1, L2            map[common.Address]checkpoint.AccountOpening
-		HubImplementation common.Address
-		HubCode           hexutil.Bytes
-		EscrowCreation    hexutil.Bytes
+		L1, L2 map[common.Address]checkpoint.AccountOpening
 	}](openings)
 	if err != nil {
 		return err
@@ -145,31 +137,11 @@ func writeAccountCut(out io.Writer, openings string, executionHeader []byte, hea
 	if err != nil {
 		return err
 	}
-	impl, ok := l1[cut.HubImplementation]
-	if !ok || impl.CodeHash != crypto.Keccak256Hash(cut.HubCode) {
-		return errors.New("historical Hub implementation code mismatch")
-	}
-	// The approved implementation's escrow() getter reads a constructor immutable.
-	raw, _, err := runtime.Execute(cut.HubCode, escrowSelector[:], &runtime.Config{GasLimit: 100000})
-	if err != nil || len(raw) != common.HashLength {
-		return errors.New("cannot read historical Hub custody")
-	}
-	escrow := common.BytesToAddress(raw)
-	if len(cut.EscrowCreation) > 0 {
-		// This constructor fixes the two permitted bridge contracts and the native token.
-		code, _, _, err := runtime.Create(cut.EscrowCreation, &runtime.Config{GasLimit: 10_000_000})
-		slot, ok := l1[escrow].Words[checkpoint.ImplementationSlot]
-		account, opened := l1[common.BytesToAddress(slot[:])]
-		if err != nil || !ok || !opened || account.CodeHash != crypto.Keccak256Hash(code) {
-			return errors.New("historical escrow differs from approved constructor")
-		}
-	}
 	return json.NewEncoder(out).Encode(struct {
-		checkpointAcceptedOutput
+		checkpoint.VerifiedAccepted
 		L1Hash common.Hash
-		Escrow common.Address
 		L1, L2 map[common.Address]checkpoint.OpenedAccount
-	}{head, header.Hash(), escrow, l1, l2})
+	}{head, header.Hash(), l1, l2})
 }
 
 func buildCheckpointCommand(anchor func() (checkpoint.Anchor, error)) *cobra.Command {

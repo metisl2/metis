@@ -33,7 +33,7 @@ func (n *Node) prepareReplaySource(raw []byte, target common.Hash) error {
 	if err := json.Unmarshal(raw, &h); err != nil {
 		return err
 	}
-	source, err := n.verifySourceHistory(&h)
+	source, err := n.verifySourceHistory(&h, target)
 	if err != nil {
 		return err
 	}

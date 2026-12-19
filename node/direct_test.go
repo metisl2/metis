@@ -325,7 +325,7 @@ func TestLoadedAuctionReceipts(t *testing.T) {
 	} else if err := json.Unmarshal(data, &manifest); err != nil {
 		t.Fatal(err)
 	}
-	key, err := initial.ValidatorKey.Resolve(protocol.NetworkInstanceID(img.ConsensusProfile().Instance), func(protocol.KeyRecord) ([]byte, error) {
+	key, err := initial.ValidatorKey.Resolve(protocol.NetworkInstanceID(img.NetworkInstanceID()), func(protocol.KeyRecord) ([]byte, error) {
 		return manifest.Validator.Key, nil
 	})
 	if err != nil {
@@ -345,7 +345,7 @@ func TestLoadedAuctionReceipts(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if r.Header.Kind != uint8(protocol.Normal) || r.Body.DecisionWindowStart != r.Selection.SignedTime || protocol.VerifySignature(protocol.SignaturePolicyFor(r.Open.ProtocolProfile), protocol.OpenSigning, &r.Open, first, key) != nil {
+			if r.Header.Kind != uint8(protocol.Normal) || r.Body.DecisionWindowStart != r.Selection.SignedTime || protocol.VerifySignature(protocol.SignaturePolicyFor(r.Open.ProtocolVersion), protocol.OpenSigning, &r.Open, first, key) != nil {
 				t.Fatal("expected NORMAL for the first eligible signed Open under load")
 			}
 			receipts, err := storage.BidReceipts(db, r.Open.Height, r.Open.Attempt)

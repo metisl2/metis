@@ -328,7 +328,7 @@ func (h *Host) ServeRecovery(recoverDecision func(peer.ID, protocol.RecoveryRequ
 func (h *Host) openAuthorized(o *protocol.Open, r *protocol.RolePeerRecord) bool {
 	h.lock.RLock()
 	defer h.lock.RUnlock()
-	return h.authority.Head == o.Parent && h.authority.Instance == o.Instance && h.authority.AllowsRegisteredRoute(r, routeTime())
+	return h.authority.Head == o.Parent && h.authority.Instance == o.NetworkInstanceID && h.authority.AllowsRegisteredRoute(r, routeTime())
 }
 
 func (d *AuctionCircuit) receiveBid(attempt candidateAttempt, o protocol.Open, receive consensus.BidReceiver, r *bufio.Reader, scope network.StreamScope) error {
@@ -340,7 +340,7 @@ func (d *AuctionCircuit) receiveBid(attempt candidateAttempt, o protocol.Open, r
 		d.Host.lock.RLock()
 		a := d.Host.authority
 		d.Host.lock.RUnlock()
-		if a.Head != o.Parent || a.Instance != o.Instance || !a.AllowsRegisteredRoute(&attempt.route, frame.at) {
+		if a.Head != o.Parent || a.Instance != o.NetworkInstanceID || !a.AllowsRegisteredRoute(&attempt.route, frame.at) {
 			return bid, errors.New("stale bid response route")
 		}
 		raw, err := frame.decode()

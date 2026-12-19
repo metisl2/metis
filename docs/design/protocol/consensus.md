@@ -8,7 +8,7 @@ Implementation entry points: [consensus/round.go](../../../consensus/round.go) /
 
 ## 2. Slots, Auctions, and Independent Consensus State Transitions
 
-**Module Contract:** Given the submitted parent state, historical Profile, frozen H context, and the ability to recover the preimage, it generates a unique `SignedBlock` and subsequent root that can be independently verified. Bidding, signing security, and state transitions do not use RPC self-reporting or runtime timeout as evidence of validity.
+**Module Contract:** Given the submitted parent state, authenticated parent roles, the scheduled rules for the signed execution time, and the ability to recover the preimage, it generates a unique `SignedBlock` and subsequent root that can be independently verified. Bidding, signing security, and state transitions do not use RPC self-reporting or runtime timeout as evidence of validity.
 
 ### 2.1 Unique Results and Legal Boundaries
 
@@ -31,7 +31,7 @@ sequenceDiagram
     participant V as Validator
     participant S as Sequencers
     participant D as Durable Signer/Store
-    V->>D: Freeze HeightContext + Allocate Attempt + Open intent
+    V->>D: Freeze parent and roles + Allocate Attempt + Open intent
     V->>S: Signed AuctionOpen + L1PublicationPlan
     Note over S: Independent source verification + full EVM pre-execution
     S->>V: SignedBid (input commitment / execution hash / bid amount)
@@ -45,16 +45,16 @@ sequenceDiagram
     V-->>S: Authenticated production result
 ```
 
-**Open input.** For this H, the durable parameters of `HeightContextRef` (parent BlockID/StateRoot, valid native parameters of the H parent state/MinBond, native identity/beneficiary address, historical Profile, and applicable FrozenRecoveryParametersID) are frozen before the first signing of Open. These parameters are reused with H Attempt. Additionally, the parent execution anchor and the public L1PublicationPlan (precise Anchor and actual specification input; the auxiliary History Witness is not committed) are frozen for each Attempt. Also frozen are T_open/T_exec, BidDeadline, SelectionDeadline, RevealWindow, specification resource limit, P/strategy/Fence operation records, historical Profile, and Validator signature domain.
+**Open input.** Before signing at H, retain the authenticated parent CL and EL heads, parameters including MinBond, roles, beneficiaries and signing responsibilities. Every retry must match the first Open and parent state. Each Attempt independently freezes its OpenTime, ExecutionTime, ProtocolVersion, L1PublicationPlan, resource limits, deadlines, pacing and recovery rules. Recheck UPDATE evidence and commit its actual projection at this Attempt. Auxiliary history witnesses are replaceable. See [time selection and recovery](versions.md#auction-and-recovery).
 
 ```text
 BuildContextHash = Keccak256(Domain("METIS_BUILD_CONTEXT") || SSZ(Open))
-AuctionID = Keccak256(Domain("METIS_AUCTION_ID") || Open.Instance ||
+AuctionID = Keccak256(Domain("METIS_AUCTION_ID") || Open.NetworkInstanceID ||
                       LE64(Open.Height) || Open.Parent.BlockID ||
                       LE64(Open.Attempt) || BuildContextHash)
 ```
 
-`Domain(label)` is the ASCII label right-padded with zeros to 32 bytes. The complete unsigned Open is the BuildContext preimage, including its NetworkInstanceID, both profiles, parent Head, publication-plan commitment, height-context commitment and pacing. One immutable Open is allowed per Attempt.
+`Domain(label)` is the ASCII label right-padded with zeros to 32 bytes. The complete unsigned Open is the BuildContext preimage, including its NetworkInstanceID, ProtocolVersion, parent Head, publication-plan commitment and pacing. One immutable Open is allowed per Attempt.
 
 **Bid accepted.** All conditions must be met simultaneously:
 
@@ -63,7 +63,7 @@ AuctionID = Keccak256(Domain("METIS_AUCTION_ID") || Open.Instance ||
 - Signatures, Open/H/Attempt, Input/Output commitments, qualifications, complete required original byte descriptor and phase resource check passed; fully delivered within the BidDeadline; a receipt is considered complete only if a SignedBid is received with its candidate descriptor. A valid Bid only indicates that it can be bid on, and does not prove the legality of Reveal.
 - The Sequencer must have completed public L1PublicationPlan verification, independent Ethereum specification chain validation, and candidate full pre-execution before signing the Bid; these processes can run in parallel, but signing must wait for all of them to succeed.
 
-**Bid Commitment.** `PayloadInputCommitment` binds the exact Open and publication-plan commitment through AuctionID, plus the candidate descriptor. KeyReveal commitments are part of the original candidate bytes. The unique computational relationship between the original byte descriptor and the commitment is described in [P2P Special §5.1](../network/auction.md#51-payloadinputcommitment-and-original-byte-authentication). This is frozen by the source Protocol Profile (T02). The Go consensus, P2P, Replay DA, and Rust STF must use the same rules and are not redefined by the Wire Profile or DA Codec Profile. `ExecutionBlockHash` is bound to the actual pre-execution header (including the parent member’s Coinbase and zero mixHash). Signatures also authenticate the chain domain, parent CL/EL, H/Attempt, Role/Key, quote, parent L1Anchor, transactions, and version. The current new L1PublicationPlan only affects CL publication and does not participate in the hash of the current block EL. E→M MPT/IMT Proof is located in the selected ordinary transaction calldata.
+**Bid Commitment.** `PayloadInputCommitment` binds the exact Open and publication-plan commitment through AuctionID, plus the candidate descriptor. KeyReveal commitments are part of the original candidate bytes. The unique computational relationship between the original byte descriptor and the commitment is described in [P2P Special §5.1](../network/auction.md#51-payloadinputcommitment-and-original-byte-authentication). This is frozen by the source protocol version (T02). The Go consensus, P2P, Replay DA, and Rust STF must use the same rules and are not redefined by the Wire Profile or DA codec. `ExecutionBlockHash` is bound to the actual pre-execution header (including the parent member’s Coinbase and zero mixHash). Signatures also authenticate the chain domain, parent CL/EL, H/Attempt, Role/Key, quote, parent L1Anchor, transactions, and version. The current new L1PublicationPlan only affects CL publication and does not participate in the hash of the current block EL. E→M MPT/IMT Proof is located in the selected ordinary transaction calldata.
 
 **Raises and delivery.** The initial Open response and later independent `BidUpdate` requests carry the same complete SignedBid encoding. Validate the sender’s route against the parent, eligible index and Open, then verify the Bid signature independently. The Validator assigns a receipt sequence when the final byte arrives. The update acknowledgment confirms durable recording only. Verification may run concurrently, but merge decisions in receipt order. The first valid offer at a price wins within one index. Replace it only with a strictly higher valid offer. Each raise re-executes the entire candidate and signs its new descriptor and execution hash. Recovery resends the stored highest signed bytes unchanged and retains delivery material for each distinct signed bid that could be selected.
 
@@ -86,12 +86,12 @@ All three determined results must be based on legal public Open (including `L1Pu
 
 | Branch | Decision | Verification Requirements |
 | --- | --- | --- |
-| NORMAL | The complete preimage delivered within the original window or the valid recovery window of §2.9 with complete authentication can be used, and the specification replay equals the commitment | Real parent state, original text, historical profile, EVM/CL output is consistent; the signed decision window and deterministic state transition |
+| NORMAL | The complete preimage delivered within the original window or the valid recovery window of §2.9 with complete authentication can be used, and the specification replay equals the commitment | Real parent state, original text, historical rules, EVM/CL output is consistent; the signed decision window and deterministic state transition |
 | NO_REVEAL | The responsible party for valid selection establishes the authority, and the authorized Validator makes a decision on incomplete delivery in accordance with the frozen delivery rules. | Open and Selection commitments, historical winner and Validator, signed decision window, empty original input, jail duration and resulting roots |
 | INVALID_PAYLOAD | The objective and bounded illegal predicate of valid signature attribution and registration holds true | Preserve the predicate's required signatures and original invalid bytes or sufficient bounded authentication evidence; independent replayability proof; the ExecutionBlockHash error must prove the correct execution result |
 | Unverifiable / Local failure | Missing necessary status/data/permissions, IO/Verification Budget timeout, or Validator downtime or unclear responsibility | First, restore the original responsibility; only when the conditions of §2.9 are met shall a new delivery window be explicitly opened; otherwise, proceed with SAFETY_HALT or wait, and no arbitrary confiscation is allowed. |
 
-If a fragment is missing and the delivery is incomplete, NO_REVEAL is formed only in the case of a certified Selection, delivery ruling, historical authorization, or before Jail. Additionally, if there are independent objective excess/illegal proofs, INVALID_PAYLOAD may occur. It is not possible to re-encode the intentionally undecodable original text and then assign liability. The illegality that can be penalized must be a bounded InvalidityPredicate registered in the source Profile. If the signing descriptor itself is sufficient to certify a hard excess, only the evidence that can prove this predicate is retained; otherwise, the necessary original illegal bytes are retained. For each enabled predicate, there must be a maximum evidence path that can be published and fully proven. Local resource failures do not constitute a basis for punishment. Unbroadcasted signatures by the Validator, long pauses, and lost receipt records do not automatically impose punishment on the Sequencer. The original deadline remains unchanged; if the current delivery ruling cannot be reliably recovered and there is no result for signing, a new Selection window is explicitly authorized according to §2.9, without overwriting the old time. If the current authorization round has a reliable legal delivery, objective illegality, or NO_REVEAL is assignable, the ruling and actual Notice of the round continue. It is not possible to forgive due to restart or roll back to round=0; the materials from the previous round are reused only under the rules of the current round according to §2.9. A mere local L1 view disagreement or the Sequencer’s own restart does not revoke the signed valid Bid, nor does it automatically postpone or exempt the Reveal responsibility.
+If a fragment is missing and the delivery is incomplete, NO_REVEAL is formed only in the case of a certified Selection, delivery ruling, historical authorization, or before Jail. Additionally, if there are independent objective excess/illegal proofs, INVALID_PAYLOAD may occur. It is not possible to re-encode the intentionally undecodable original text and then assign liability. The illegality that can be penalized must be a bounded InvalidityPredicate registered in the source version. If the signing descriptor itself is sufficient to certify a hard excess, only the evidence that can prove this predicate is retained; otherwise, the necessary original illegal bytes are retained. For each enabled predicate, there must be a maximum evidence path that can be published and fully proven. Local resource failures do not constitute a basis for punishment. Unbroadcasted signatures by the Validator, long pauses, and lost receipt records do not automatically impose punishment on the Sequencer. The original deadline remains unchanged; if the current delivery ruling cannot be reliably recovered and there is no result for signing, a new Selection window is explicitly authorized according to §2.9, without overwriting the old time. If the current authorization round has a reliable legal delivery, objective illegality, or NO_REVEAL is assignable, the ruling and actual Notice of the round continue. It is not possible to forgive due to restart or roll back to round=0; the materials from the previous round are reused only under the rules of the current round according to §2.9. A mere local L1 view disagreement or the Sequencer’s own restart does not revoke the signed valid Bid, nor does it automatically postpone or exempt the Reveal responsibility.
 
 #### Invalid KeyReveal
 
@@ -126,15 +126,15 @@ NO_REVEAL imposes only Jail. At sealing use the actual T_cons and parent JailSec
 
 ### 2.5 Production block authentication content and hash no-loop rules
 
-The signed header identifies the network, result kind, consensus height and time, parent BlockID, consensus state root, execution hash and body root. Replay uses the authenticated parent Head and the Open, winning Bid and Selection committed by the body to validate the frozen profiles, publication plan, candidate or ruling and state transition. Execution derives the DA price from the authenticated parent native parameters and published L1Anchor. An independently verifiable History Witness can open the committed L1Anchor. The Result commits to the actual `DecisionWindowStart`. Both CL-only kinds inherit the parent execution anchor and L1Anchor and charge no execution fees.
+The signed header identifies the network, result kind, consensus height, consensus time, execution time, parent BlockID, consensus state root, execution hash and body root. Replay uses the authenticated parent Head and the Open, winning Bid and Selection committed by the body to validate the version at the original execution time, publication plan, candidate or ruling and state transition. Execution derives the DA price from the authenticated parent native parameters and published L1Anchor. An independently verifiable History Witness can open the committed L1Anchor. The Result commits to the actual `DecisionWindowStart`. Both CL-only kinds inherit the parent execution anchor and L1Anchor and charge no execution fees.
 
 #### 2.5.1 SSZ Object Root, BlockID, and Signature Digest (Implementation Baseline)
 
 ```text
 HeaderRoot = SSZ.hash_tree_root(UnsignedNativeBlockHeader)  // standard SSZ
 BodyRoot   = SSZ.hash_tree_root(UnsignedNativeBlockBody)             // standard SSZ
-BlockID    = Keccak256(HeaderRoot || BlockIDDomain)
-SignDigest = Keccak256(HeaderRoot || BlockSigningDomain)
+BlockID    = Keccak256(HeaderRoot || Domain("METIS_BLOCK_ID"))
+SignDigest = Keccak256(HeaderRoot || Domain("METIS_BLOCK_SIGN"))
 SignedBlock = (UnsignedNativeBlockHeader, NativeBlockBody, ValidatorSignature)
 ```
 
@@ -143,11 +143,11 @@ The fixed-size auction objects encode the following fields in order. Integers us
 | Object | Fields in encoding order |
 | --- | --- |
 | Parent Head (152 bytes) | `H, E, Time` (uint64), then `BlockID, ConsensusRoot, ExecutionHash, ExecutionRoot` (Bytes32) |
-| Open (416 bytes) | `ValidatorKeyID, Instance, ProtocolProfile, ExecutionProfile` (Bytes32), Parent Head, `Height, Attempt, OpenTime, ExecutionTime, BidDeadline, SelectionDeadline, RevealWindow, Pacing` (uint64), `PublicationPlan, HeightContext` (Bytes32), `MaxCandidateBytes` (uint64) |
+| Open (324 bytes) | `ValidatorKeyID, NetworkInstanceID` (Bytes32), `ProtocolVersion` (uint32), Parent Head, `Height, Attempt, OpenTime, ExecutionTime, BidDeadline, SelectionDeadline, RevealWindow, Pacing` (uint64), `PublicationPlan` (Bytes32), `MaxCandidateBytes` (uint64) |
 | Bid (144 bytes) | `SequencerKeyID, AuctionID` (Bytes32), `SequencerIndex, Amount` (uint64), `Payload, ExecutionHash` (Bytes32) |
 | Selection (80 bytes) | `AuctionID, WinningBid` (Bytes32), `SignedTime, RevealDeadline` (uint64) |
 
-The ordinary Result header is a fixed 177-byte SSZ container. Its fields in order are NetworkID (the 32-byte Genesis network instance), Kind (uint8), Height and Time (uint64), then ParentID, ConsensusRoot, ExecutionHash and BodyRoot (bytes32). The Validator signs this header. Both signed Record and ReplayRecord encode the same body and use its SSZ root directly. The original decision starts at Selection.SignedTime. A recovered start must be strictly greater than Selection.RevealDeadline plus the one-second notice lead. Checked addition of Open.RevealWindow to the start gives the decision deadline. Historical NO_REVEAL requires the result timestamp at or after that deadline.
+The ordinary Result header is a fixed 185-byte SSZ container. Its fields in order are NetworkInstanceID (the 32-byte Genesis network instance), Kind (uint8), Height, Time and ExecutionTime (uint64), then ParentID, ConsensusRoot, ExecutionHash and BodyRoot (bytes32). The Validator signs this header for all three outcomes. ExecutionTime equals the signed Open time for execution and cannot exceed Time. Both signed Record and ReplayRecord encode the same body and use its SSZ root directly. The original decision starts at Selection.SignedTime. A recovered start must be strictly greater than Selection.RevealDeadline plus the one-second notice lead. Checked addition of Open.RevealWindow to the start gives the decision deadline. Historical NO_REVEAL requires the result timestamp at or after that deadline.
 
 ```text
 ResultBody = Container[OpenRoot: Bytes32, SelectionRoot: Bytes32,
@@ -158,11 +158,13 @@ DecisionEvidence = Union[None, KeyRevealFaultLocator]
 
 The 141-byte fixed section ends with a little-endian uint32 offset of 141. Evidence then adds selector 0 for None, or selector 1 followed by the reveal index and fault stage as two uint8 values for predicate 3. The ResultBody therefore occupies 142 or 144 bytes. Selection commits to the winning BidID. The candidate descriptor commits to every original Candidate byte, including transaction signatures and fixed KeyReveal commitments. The signed archive preserves those bytes and the detached witnesses required to verify them.
 
-Each stage signs its own domain-separated digest. Verifiers resolve the Validator and each Sequencer from the authenticated parent state and check the algorithm of its immutable KeyRecord against the trusted source Protocol Profile. Every attached native signature uses SSZ ByteList[65536]. Live auction and delivery participants verify the original Open, Selection and applicable RecoveryNotice signatures and retain them in signing journals, delivery authorizations and conflict evidence. Historical replay verifies the winning Bid and Result signatures and commits to the Open and Selection preimages through BodyRoot. Slot equals Height. NORMAL advances the parent execution number by one and authenticates the execution number and state root through the execution header hash. CL-only results inherit the complete parent execution anchor.
+Each stage signs its own domain-separated digest. Verifiers resolve the Validator and each Sequencer from the authenticated parent state and check the algorithm of its immutable KeyRecord against the signing policy selected at the authenticated execution time. Every attached native signature uses SSZ ByteList[65536]. Live auction and delivery participants verify the original Open, Selection and applicable RecoveryNotice signatures and retain them in signing journals, delivery authorizations and conflict evidence. Historical replay verifies the winning Bid and Result signatures and commits to the Open and Selection preimages through BodyRoot. Slot equals Height. NORMAL advances the parent execution number by one and authenticates the execution number and state root through the execution header hash. CL-only results inherit the complete parent execution anchor.
 
-BidID and SelectionID are `Keccak256(Domain(label) || SSZ.hash_tree_root(unsigned object))` with labels `METIS_BID_ID` and `METIS_SELECTION_ID`. Result BlockID puts its Profile domain after HeaderRoot. The Open, Bid, Selection, Result and RecoveryNotice signing digests also put their respective padded domains after the unsigned SSZ root. Their labels are `METIS_OPEN_SIGN`, `METIS_BID_SIGN`, `METIS_SELECTION_SIGN`, `METIS_BLOCK_SIGN` and `METIS_RECOVERY_NOTICE_SIGN`. The development Profile uses pure ML-DSA-65 over the 32-byte digest with empty context and a 3,309-byte signature. KeyReveal PoP uses the separate [request-bound digest](governance.md#two-stage-key-activation). A different valid signature on the same preimage preserves every stage ID, BodyRoot, BlockID and successor state root. The signer's journal identifies conflicting preimages under the same responsibility and persists the original response before release. Historical proof generation and L1 publication run independently of live production.
+BidID and SelectionID are `Keccak256(Domain(label) || SSZ.hash_tree_root(unsigned object))` with labels `METIS_BID_ID` and `METIS_SELECTION_ID`. Result BlockID puts `Domain("METIS_BLOCK_ID")` after HeaderRoot. The Open, Bid, Selection, Result and RecoveryNotice signing digests also put their respective padded domains after the unsigned SSZ root. Their labels are `METIS_OPEN_SIGN`, `METIS_BID_SIGN`, `METIS_SELECTION_SIGN`, `METIS_BLOCK_SIGN` and `METIS_RECOVERY_NOTICE_SIGN`. V1 uses pure ML-DSA-65 over the 32-byte digest with empty context and a 3,309-byte signature. KeyReveal PoP uses the separate [request-bound digest](governance.md#two-stage-key-activation). A different valid signature on the same preimage preserves every stage ID, BodyRoot, BlockID and successor state root. The signer's journal identifies conflicting preimages under the same responsibility and persists the original response before release. Historical proof generation and L1 publication run independently of live production.
 
-Result conflict detection authenticates signatures with the Validator key from the installed parent and the scheduled Protocol Profile at the signed height. Two distinct authenticated headers for the same network and height establish equivocation even when they refer to different parents or Open commitments. Full import validates both profiles declared in Open against the Genesis schedule at consensus height H, including results that inherit the parent execution height. The Result authenticates those declarations through BodyRoot and OpenRoot. Snapshot recovery verifies the header against the accepted BlockID and selects rules from the trusted schedule.
+For each conflicting Result, authenticate the parent Validator, open the original KeyID with its algorithm and public key, and select the signing policy at that header’s ExecutionTime. Two distinct authenticated headers at the same H and network establish equivocation even across a version boundary. Reauthenticate a retained header before using it to establish a conflict after a release change. Missing historical authorization is insufficient evidence.
+
+For a completed height, verify a delayed Open, Selection or Notice using the historical Validator and that Attempt’s execution time. An earlier Open without a Selection is compatible with a later successful retry. A competing Selection or a retry after an installed Selection establishes a conflict even without a Notice. Only verified Notices enter the completed recovery inventory. An offline Accepted replay can authenticate the observer’s historical role binding. Resuming a signer still requires the original online evidence. Full import also verifies the parent EL time, Open, BodyRoot and window. Snapshot recovery binds the header to the Accepted BlockID and uses its authenticated execution time.
 
 ### 2.6 Height Effective, Eligibility Frozen, and Resource Restrictions
 
@@ -184,7 +186,7 @@ Before signing the Bid, verify the public L1PublicationPlan, local roles/economi
 
 ```text
 BuildConsensusOnlyDraft(parentCL, selected, verifiedResponsibility):
-    require verified public Open is valid under the historical profile
+    require verified public Open is valid under the historical rules
     require selected is the unique valid Selection
     require verifiedResponsibility binds selected, historical local authorization,
             verified public Open inputs and frozen height context
@@ -212,7 +214,7 @@ Use the actual signed window start for each Result kind. The original window sta
 
 ```text
 PacingGate = parent.T_cons + frozenP
-ExecutionGate = NORMAL ? exact_time(T_exec) : NotApplicable
+ExecutionGate = exact_time(T_exec)
 DecisionWindowGate = ResultBody.DecisionWindowStart
 DecisionRevealDeadline = checked_add(DecisionWindowGate, Open.RevealWindow)
 NoRevealGate = resultKind == NO_REVEAL ? DecisionRevealDeadline : NotApplicable
@@ -221,7 +223,7 @@ require no durably sealed production-result signing intent for H
 wait until verifiedCandidate && healthyClock && now >= EarliestResultTime
 T_cons = readClock()
 check T_cons > parent.T_cons && T_cons >= T_open
-if NORMAL: check T_exec <= floor_seconds(T_cons)
+check T_exec <= T_cons
 check T_cons >= DecisionWindowGate
 if resultKind == NO_REVEAL:
     check T_cons >= DecisionRevealDeadline and deadline is closed under frozen boundary rules
@@ -235,7 +237,7 @@ Do not write future times first and then wait. After time assignment, there is n
 T_cons - PRECISION <= R <= T_cons + MSGDELAY + PRECISION
 ```
 
-The exact time and network budget are pending in the Profile; historical synchronization and the verified signed results preserve the original relationship without negating the current R. The seal intent, whether in progress or already signed, can only be recovered using the same T_cons/BlockID. For old results with delays such as Commit, events like local `RecoveryFence = durableCommitObservationTime + frozenP` can be configured, and the persistent original event/time/P/policy remains unchanged even after restart; there is no Bid. After shutdown, the threshold is exceeded, and the current H is prepared directly without resuming the cycle. Fence does not prove the external UTC.
+The exact time and network budget are fixed by the approved network rules; historical synchronization and the verified signed results preserve the original relationship without negating the current R. The seal intent, whether in progress or already signed, can only be recovered using the same T_cons/BlockID. For old results with delays such as Commit, events like local `RecoveryFence = durableCommitObservationTime + frozenP` can be configured, and the persistent original event/time/P/policy remains unchanged even after restart; there is no Bid. After shutdown, the threshold is exceeded, and the current H is prepared directly without resuming the cycle. Fence does not prove the external UTC.
 
 ### 2.8 Attempt Lifecycle and Recovery Entry
 
@@ -269,31 +271,31 @@ The delivery window for the original Selection is denoted as `RecoveryRound=0`. 
 
 A reliable and legitimate delivery, objective illegality or attributable NO_REVEAL yields a ruling for the current authorization. The journal retains its round and Notice. The signed Result carries the actual window start in consensus seconds.
 
-If the recovery window is not advanced for H/S/E, no new Attempt, Selection, or result type will be created. The original Open, selected Bid, winner, quote, complete CandidateInput/Sidecar, T_exec, L1PublicationPlan, parent CL/EL, and SourceProtocolProfileID will remain at their original values; HeightContext, historical beneficiary identity, and economic parameters remain unchanged. The original Selection and its RevealDeadline are retained permanently. The new window is explicitly authorized only through a signing notification, without altering any old fields or resetting the old receipt time. When restoring an existing result intent or signature, only the original value can be restored, validated, and installed; signing a new window is prohibited.
+If the recovery window is not advanced for H/S/E, no new Attempt, Selection, or result type will be created. The original Open, selected Bid, winner, quote, complete CandidateInput/Sidecar, T_exec, L1PublicationPlan, parent CL/EL, and ProtocolVersion remain unchanged. The parent state, historical beneficiary identity, and economic parameters remain unchanged. The original Selection and its RevealDeadline are retained permanently. The new window is explicitly authorized only through a signing notification, without altering any old fields or resetting the old receipt time. When restoring an existing result intent or signature, only the original value can be restored, validated, and installed; signing a new window is prohibited.
 
 #### 2.9.2 RecoveryNotice and Window Authorization
 
-For each original Selection, the `RecoveryRound>0` is assigned a durable allocation in the SafeSigner liability record; it is not reused or rewound. It does not depend on the application Head that may be rolled back. The logical fields of `RecoveryNotice` are as follows, with precise SSZ, field width, signature domain, allowed ReasonCode, and time/capacity ranges defined by the applicable historical Profile:
+For each original Selection, the `RecoveryRound>0` is assigned a durable allocation in the SafeSigner liability record; it is not reused or rewound. It does not depend on the application Head that may be rolled back. The logical fields of `RecoveryNotice` are as follows, with precise SSZ, field width, signature domain, allowed ReasonCode, and time/capacity ranges defined by the applicable historical rules:
 
 ```text
 RecoveryNotice = {
     NetworkInstanceID, H, ParentConsensusBlockID,
-    AuctionID, SelectionID, SourceProtocolProfileID,
+    AuctionID, SelectionID,
     RecoveryRound, NoticeTime, WindowStart, RevealDeadline,
-    FrozenRecoveryParametersID, ReasonCode
+    ReasonCode
 }
 SignedRecoveryNotice = (RecoveryNotice, OriginalHeightValidatorSignature)
 ```
 
-`SelectionID` The historical specification identity of the Selection authentication; a notification uses an independent RecoveryNotice signing field, signed by the original H to freeze the ValidatorKey, without utilizing the current wall clock role, Relay, Seq, or the newly added self-issuance Key. The notification does not include its own ID/signature, future result ID, nor does it return Open, Bid, candidate input, or ExecutionBlockHash. The minimum notification lead time, complete Reveal window, and allowed range used for recovery are frozen in the historical context of the original H, bound by `FrozenRecoveryParametersID`, and not subject to any arbitrary parameter adjustments after a failure.
+SelectionID authenticates the original Selection. Resolve the Validator, notice lead, window and allowed range from the original Open, parent and historical rules. The notice omits its own ID and signature, future result ID, candidate and execution hash.
 
 `NoticeTime` is read when the health clock and signing preparation are ready; `WindowStart` must meet the required advance notice for the frozen payment; `RevealDeadline` must accommodate the complete delivery window for the frozen payment. First, ensure a durable seal and a precise signing intention, then request the signature, save the response, and publish the original bytes. ACK is not a hard requirement for opening the window; however, to be set to NO_REVEAL, it must be reliably confirmed that the notification and the original Selection/ Candidate delivery service provide normal service opportunities within the required advance notice and the entire authorization window, and that the complete receipt task before the deadline is closed. A sending marker, a lack of ACK, or a relay timeout are not sufficient to prove the above facts.
 
 The Sequencer authenticates the Notice using the original height's Validator key and the frozen selection context. Only the highest authenticated round can authorize delivery. A later arrival for an older compatible round can still be retained. The journal compares it with the nearest known rounds and keeps the first signed object for each round. Repeated encodings or signatures over the same authenticated objects are idempotent. Conflicting authenticated preimages or incompatible signed windows trigger Safety Halt with both authorizations as evidence. Propagation latency and clock quality remain local operating assumptions.
 
-Development `RecoveryNotice` encodes NetworkInstanceID, H, ParentConsensusBlockID, AuctionID, SelectionID, SourceProtocolProfileID, RecoveryRound, NoticeTime, WindowStart, RevealDeadline, FrozenRecoveryParametersID and ReasonCode in order. Hashes are 32 bytes. Height, round and times are uint64. ReasonCode is uint16 and is 1 for interrupted delivery. The supported profiles use a one-second notice lead. FrozenRecoveryParametersID is `Keccak256(Domain("METIS_RECOVERY_PARAMETERS") || LE64(1) || LE64(Open.RevealWindow))`. Its fixed SSZ size is 234 bytes. SignedRecoveryNotice adds an offset of 238 to the bounded signature. Live DeliveryRecovery uses a uint64 round and a Union[None, SignedRecoveryNotice] at offset 12. The original window uses round and selector zero. A positive round uses selector one and equals the round inside the Notice.
+The unsigned `RecoveryNotice` occupies 170 bytes. Hashes are 32 bytes. Height, round and times are uint64. ReasonCode is uint16 and equals 1 for interrupted delivery. V1 uses a one-second notice lead. SignedRecoveryNotice adds an offset of 174 to the bounded signature. Live DeliveryRecovery uses a uint64 round and a Union[None, SignedRecoveryNotice] at offset 12. The original window uses round and selector zero. A positive round uses selector one and equals the round inside the Notice.
 
-The Notice ID and signing digest are respectively `Keccak256(NoticeRoot || NoticeIDDomain)` and `Keccak256(NoticeRoot || NoticeSigningDomain)`. The original height Validator is used in the historical usage domain. Even if the encoding complies with the Schema, authorization, signature, window, and reason still need to be verified according to the historical Profile. [SSZ and summary acceptance](../../plans/m1.md#m12-recovery-notification-ssz)
+The Notice ID and signing digest are respectively `Keccak256(NoticeRoot || Domain("METIS_RECOVERY_NOTICE_ID"))` and `Keccak256(NoticeRoot || Domain("METIS_RECOVERY_NOTICE_SIGN"))`. The original height Validator is used in the historical usage domain. Even if the encoding complies with the Schema, authorization, signature, window, and reason still need to be verified according to the original rules. [SSZ and summary acceptance](../../plans/m1.md#m12-recovery-notification-ssz)
 
 #### 2.9.3 Preimage Reuse, Refault, and Judgment
 
@@ -307,7 +309,7 @@ The intention of the recovery notification, the seal of the current window’s r
 
 Under the journal lock, a fresh Result must match the completed frozen Selection, winner and durable delivery judgment. The worker supplies the expected round. SafeSigner reads the latest reserved round and its completed signature, derives the window start from the persisted Selection or Notice, checks `DecisionWindowStart` and recomputes BodyRoot before reserving the height-wide Result duty. SafeSigner retains that authorization and the exact unsigned Record with its witnesses to resume the same signing request. Initial signing, recovery and signed import require one witness per KeyReveal authentication statement. NO_REVEAL and invalid candidate SSZ require none. For an invalid KeyReveal, the first fault and its stage determine the required prefix. A fresh Notice cannot reserve a round after a Result intent or a final delivery judgment.
 
-Historical replay first authenticates the parent context, Open and winning Bid and checks the exact Selection binding. All additions below reject uint64 overflow. NoticeLead is one second in the supported historical profiles.
+Historical replay first authenticates the parent context, Open and winning Bid and checks the exact Selection binding. All additions below reject uint64 overflow. NoticeLead is one second in the supported historical ruless.
 
 ```text
 require checked_add(Selection.SignedTime, Open.RevealWindow) == Selection.RevealDeadline
@@ -315,7 +317,7 @@ if DecisionWindowStart != Selection.SignedTime:
     require DecisionWindowStart > checked_add(Selection.RevealDeadline, NoticeLead)
 DecisionRevealDeadline = checked_add(DecisionWindowStart, Open.RevealWindow)
 require T_cons > Parent.T_cons and T_cons >= DecisionWindowStart
-NORMAL: require T_cons >= T_exec
+require T_cons >= T_exec
 NO_REVEAL: require T_cons >= DecisionRevealDeadline
 ```
 

@@ -11,7 +11,7 @@ import {
   type Hash,
   type Hex,
 } from "viem";
-import { bridgeTreeSlot, type RootIdentity } from "./bridge.ts";
+import { bridgeTreeSlot, validateRootIdentity, type RootIdentity } from "./bridge.ts";
 
 export function outboxRootSlot(domain: Hash, epoch: bigint, sealed: boolean): Hash {
   const base = BigInt(bridgeTreeSlot(domain));
@@ -46,6 +46,7 @@ export async function verifyOutboxOpening(
   counts: readonly Hex[],
   roots: readonly Hex[],
 ) {
+  validateRootIdentity(r);
   const fields = await open(stateRoot, outbox, account);
   if (
     !Array.isArray(fields) ||

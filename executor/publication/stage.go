@@ -36,7 +36,7 @@ func (a Authentication) objects(r bridge.RootIdentity, record []byte) (Manifest,
 		return Manifest{}, nil, err
 	}
 	id := tagged("ROOT_EVIDENCE", evidence)
-	m := Manifest{Tree: imt.TreeID(r), Epoch: r.Epoch, Count: r.EpochCount, Profile: imt.TileProfileID,
+	m := Manifest{Tree: imt.TreeID(r), Epoch: r.Epoch, Count: r.EpochCount, TileFormatVersion: imt.TileFormatV1,
 		RootIdentity: rootID, Evidence: id}
 	ref := m.refBytes()
 	m.RootRef = tagged("ROOT_REF", ref)

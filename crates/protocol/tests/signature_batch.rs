@@ -1,6 +1,6 @@
 use alloy_primitives::{B256, hex};
 use metis_protocol::{
-    BlockIDDomain, Hash, HeaderRoot, SigningKey, derive_block_id,
+    Hash, HeaderRoot, SignatureProofVersion, SigningKey, derive_block_id,
     normal::ReplayRecord,
     signature_batch::{
         SignatureAggregation, SignatureBatchVerifier, SignaturePublicValues, append_auth_height,
@@ -30,11 +30,30 @@ fn signature_batch_and_aggregation() {
     .unwrap();
     let raw = bytes(&vector["journal"]);
     let expected = SignaturePublicValues::decode(&raw).unwrap();
+    assert_eq!(raw.len(), 152);
+    for offset in [32, 36] {
+        for version in [0u32, 2, 1 << 24] {
+            let mut invalid = raw.clone();
+            invalid[offset..offset + 4].copy_from_slice(&version.to_be_bytes());
+            assert!(SignaturePublicValues::decode(&invalid).is_err());
+        }
+    }
     assert_eq!(expected.encode().as_slice(), raw);
     assert_eq!(
         expected.context_id().0.as_slice(),
         bytes(&vector["contextID"])
     );
+    // A different but valid journal cannot retain this range's ContextID.
+    for offset in [0, 47, 55, 56, 88, 120] {
+        let mut changed = raw.clone();
+        changed[offset] ^= 2;
+        let other = SignaturePublicValues::decode(&changed).unwrap();
+        assert_ne!(
+            other.context_id(),
+            expected.context_id(),
+            "journal offset {offset}"
+        );
+    }
     let mut trailing = raw.clone();
     trailing.push(0);
     assert!(SignaturePublicValues::decode(&trailing).is_err());
@@ -43,9 +62,6 @@ fn signature_batch_and_aggregation() {
     bad_range.start_height = bad_range.end_height + 1;
     assert!(SignaturePublicValues::decode(&bad_range.encode()).is_err());
 
-    let profile: Value =
-        serde_json::from_str(include_str!("../../../genesis/profile.json")).unwrap();
-    let domain = BlockIDDomain(Hash(bytes(&profile["BlockIDDomain"]).try_into().unwrap()));
     let history = Command::new("gzip")
         .args([
             "-dc",
@@ -79,30 +95,51 @@ fn signature_batch_and_aggregation() {
                 .collect()
         })
         .collect();
-    let profile_id = expected.signature_profile_id;
-    assert!(SignatureBatchVerifier::new(expected, B256::ZERO, domain).is_err());
+    let proof_version = expected.signature_proof_version;
     assert!(
-        SignatureBatchVerifier::new(expected, profile_id, domain)
-            .unwrap()
-            .finish()
-            .is_err()
+        SignatureBatchVerifier::new(
+            expected,
+            SignatureProofVersion(0),
+            metis_protocol::ReplaySchedule::client(expected.network_instance_id)
+        )
+        .is_err()
+    );
+    assert!(
+        SignatureBatchVerifier::new(
+            expected,
+            proof_version,
+            metis_protocol::ReplaySchedule::client(expected.network_instance_id)
+        )
+        .unwrap()
+        .finish()
+        .is_err()
     );
 
+    let state: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/da/state-shards.json"
+    ))
+    .unwrap();
+    let plan = metis_protocol::Schedule::new(expected.protocol_version, 0, vec![]).unwrap();
+    let schedule = metis_protocol::ReplaySchedule::from_witness(
+        expected.network_instance_id,
+        expected.protocol_version,
+        serde_json::from_value(state["schedule"].clone()).unwrap(),
+        &plan,
+    )
+    .unwrap();
     let check_range = |start: usize, end: usize| {
         let mut range = expected;
         range.start_height = records[start].header.height;
         range.end_height = records[end - 1].header.height;
         range.parent_block_id = records[start].header.parent_id.into();
-        range.last_block_id = derive_block_id(
-            HeaderRoot(Hash(records[end - 1].header.tree_hash_root().0)),
-            domain,
-        )
-        .0
-        .0
-        .into();
+        range.last_block_id =
+            derive_block_id(HeaderRoot(Hash(records[end - 1].header.tree_hash_root().0)))
+                .0
+                .0
+                .into();
         let mut auth = initial_auth_list_commitment(
             range.network_instance_id,
-            range.source_profile_id,
+            range.protocol_version,
             range.start_height,
             range.end_height,
             range.parent_block_id,
@@ -111,7 +148,7 @@ fn signature_batch_and_aggregation() {
             auth = append_auth_height(auth, record.header.height, roots).unwrap();
         }
         range.auth_list_commitment = auth;
-        let mut verifier = SignatureBatchVerifier::new(range, profile_id, domain).unwrap();
+        let mut verifier = SignatureBatchVerifier::new(range, proof_version, schedule).unwrap();
         for record in &records[start..end] {
             let inputs = record.replay_inputs();
             let reveals = record.key_reveal_witnesses.to_vec();
@@ -170,7 +207,10 @@ fn signature_batch_and_aggregation() {
         aggregation.push_child(first, &roots[..split]).unwrap();
         assert!(aggregation.push_child(first, &roots[..split]).is_err());
         let mut other = last;
-        other.signature_profile_id[0] ^= 1;
+        other.protocol_version.0 = 2;
+        assert!(aggregation.push_child(other, &roots[split..]).is_err());
+        other = last;
+        other.signature_proof_version.0 = 2;
         assert!(aggregation.push_child(other, &roots[split..]).is_err());
         other = last;
         other.parent_block_id[0] ^= 1;
@@ -205,9 +245,6 @@ fn check_reveal_witness(name: &str, height: usize, count: usize, negative: bool)
     let genesis: Value =
         serde_json::from_str(include_str!("../../../spec/genesis/manifest.json")).unwrap();
     let genesis = history.get("Manifest").unwrap_or(&genesis);
-    let profile: Value =
-        serde_json::from_str(include_str!("../../../genesis/profile.json")).unwrap();
-    let domain = BlockIDDomain(Hash(bytes(&profile["BlockIDDomain"]).try_into().unwrap()));
     let validator = key(&genesis["Validator"]);
     let index = usize::try_from(record.winner.bid.sequencer_index).unwrap();
     let winner = key(&genesis["Sequencers"][index]);
@@ -215,7 +252,7 @@ fn check_reveal_witness(name: &str, height: usize, count: usize, negative: bool)
     let inputs = record.replay_inputs();
     let reveals = record.key_reveal_witnesses.to_vec();
     assert_eq!(reveals.len(), count);
-    let roots = inputs.auth_roots(domain).unwrap();
+    let roots = inputs.auth_roots().unwrap();
     if negative {
         let expected: Vec<[u8; 32]> = step["AuthStatementRoots"]
             .as_array()
@@ -227,19 +264,19 @@ fn check_reveal_witness(name: &str, height: usize, count: usize, negative: bool)
     }
 
     let height = record.header.height;
-    let network = B256::from(record.open.instance);
-    let source = B256::from(record.open.protocol_profile);
+    let network = B256::from(record.open.network_instance_id);
+    let source = record.open.protocol_version;
     let parent = B256::from(record.header.parent_id);
     let last = B256::from(
-        derive_block_id(HeaderRoot(Hash(record.header.tree_hash_root().0)), domain)
+        derive_block_id(HeaderRoot(Hash(record.header.tree_hash_root().0)))
             .0
             .0,
     );
-    let signature_profile = B256::repeat_byte(1);
+    let signature_version = SignatureProofVersion(1);
     let expected = SignaturePublicValues {
         network_instance_id: network,
-        source_profile_id: source,
-        signature_profile_id: signature_profile,
+        protocol_version: source,
+        signature_proof_version: signature_version,
         start_height: height,
         end_height: height,
         parent_block_id: parent,
@@ -251,7 +288,12 @@ fn check_reveal_witness(name: &str, height: usize, count: usize, negative: bool)
         )
         .unwrap(),
     };
-    let mut verifier = SignatureBatchVerifier::new(expected, signature_profile, domain).unwrap();
+    let mut verifier = SignatureBatchVerifier::new(
+        expected,
+        signature_version,
+        metis_protocol::ReplaySchedule::client(expected.network_instance_id),
+    )
+    .unwrap();
     if negative {
         let wrong_fault =
             ReplayRecord::decode_canonical(&bytes(&step["WrongKeyRevealFault"])).unwrap();
@@ -335,29 +377,105 @@ fn shared_artifact_identity() {
         .unwrap();
     assert_eq!(artifact.as_ssz_bytes(), raw);
     assert_eq!(artifact.id().unwrap(), expected);
-    artifact.proof[0] ^= 1;
-    assert_ne!(artifact.id().unwrap(), expected);
+    let values: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/da/signature-public-values.json"
+    ))
+    .unwrap();
+    assert_eq!(&artifact.public_values[..], bytes(&values["journal"]));
+    // The route, journal and proof independently bind the delivered artifact.
+    for field in ["program", "vk", "format", "journal", "proof"] {
+        let mut changed = ProofArtifact::from_ssz_bytes(&raw).unwrap();
+        match field {
+            "program" => changed.program_id[0] ^= 1,
+            "vk" => changed.verifying_key_id[0] ^= 1,
+            "format" => changed.format_id[0] ^= 1,
+            "journal" => changed.public_values[120] ^= 1,
+            _ => changed.proof[0] ^= 1,
+        }
+        assert_ne!(changed.id().unwrap(), expected, "{field}");
+    }
     artifact.kind = 2;
     assert!(artifact.id().is_err());
 }
 
 #[test]
 fn shared_task_identity() {
-    use metis_protocol::proof_artifact::{ProgramRoute, TaskInputs};
-    use ssz::Decode;
+    use metis_protocol::proof_artifact::{Dependency, ProgramRoute, TaskInputs};
+    use ssz::{Decode, Encode};
     let f: Value = serde_json::from_str(include_str!(
         "../../../spec/testvectors/da/prover-task.json"
     ))
     .unwrap();
-    let mut inputs = TaskInputs::from_ssz_bytes(&bytes(&f["inputs"])).unwrap();
+    let raw = bytes(&f["inputs"]);
+    assert_eq!(&raw[64..68], &1u32.to_le_bytes());
+    assert_eq!(&raw[276..280], &280u32.to_le_bytes());
+    let decode = || TaskInputs::from_ssz_bytes(&raw).unwrap();
+    let mut inputs = decode();
     let hash = |key: &str| f[key].as_str().unwrap().parse::<B256>().unwrap();
     let route = ProgramRoute {
         program_id: hash("program").0,
         verifying_key_id: hash("vk").0,
         format_id: hash("format").0,
     };
-    let id = inputs.task_id(7, &route, hash("profile").0).unwrap();
+    let id = inputs.task_id(7, &route).unwrap();
     assert_eq!(id, hash("taskID"));
-    inputs.dependencies[0].task[0] ^= 1;
-    assert_ne!(inputs.task_id(7, &route, hash("profile").0).unwrap(), id);
+    assert_ne!(inputs.task_id(6, &route).unwrap(), id);
+    for offset in [0, 32, 64] {
+        let mut changed = route.as_ssz_bytes();
+        changed[offset] ^= 1;
+        let other = ProgramRoute::from_ssz_bytes(&changed).unwrap();
+        assert_ne!(
+            inputs.task_id(7, &other).unwrap(),
+            id,
+            "route offset {offset}"
+        );
+        changed[offset..offset + 32].fill(0);
+        let incomplete = ProgramRoute::from_ssz_bytes(&changed).unwrap();
+        assert!(inputs.task_id(7, &incomplete).is_err());
+    }
+    // Replace each fixed input, statement, child ID and child route with a
+    // different well-formed value. Also test two distinct children in reverse.
+    for offset in [
+        0, 32, 68, 76, 84, 116, 148, 180, 212, 244, 280, 312, 344, 376,
+    ] {
+        let mut changed = raw.clone();
+        changed[offset] ^= 1;
+        let other = TaskInputs::from_ssz_bytes(&changed).unwrap();
+        assert_ne!(
+            other.task_id(7, &route).unwrap(),
+            id,
+            "input offset {offset}"
+        );
+    }
+    inputs
+        .dependencies
+        .push(Dependency {
+            task: [0x11; 32],
+            route,
+        })
+        .unwrap();
+    let both = inputs.task_id(7, &route).unwrap();
+    inputs.dependencies.swap(0, 1);
+    assert_ne!(inputs.task_id(7, &route).unwrap(), both);
+    for offset in [0, 32, 64, 84, 116, 148, 180, 212, 244, 280, 312, 344, 376] {
+        let mut invalid = raw.clone();
+        invalid[offset..offset + if offset == 64 { 4 } else { 32 }].fill(0);
+        let task = TaskInputs::from_ssz_bytes(&invalid).unwrap();
+        assert!(
+            task.task_id(7, &route).is_err(),
+            "missing field at {offset}"
+        );
+    }
+    inputs.protocol_version = metis_protocol::ProtocolVersion(2);
+    assert!(inputs.task_id(7, &route).is_err());
+    let mut leaf = decode();
+    leaf.dependencies = Default::default();
+    for kind in 1..=7 {
+        assert_eq!(leaf.task_id(kind, &route).is_ok(), !matches!(kind, 2 | 7));
+    }
+    leaf.parent_anchor = [0; 32];
+    leaf.history_checkpoint = [0; 32];
+    assert!(leaf.task_id(4, &route).is_err());
+    assert!(leaf.task_id(5, &route).is_ok());
+    assert!(leaf.task_id(6, &route).is_err());
 }

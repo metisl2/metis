@@ -17,7 +17,8 @@ cpid=$(jq -er .id "$work/window/settlement-gloas.json")
 evidence="$work/accepted-finality"
 # Re-authenticate the historical Fulu record under the Gloas registry checkpoint.
 node tools/da/accepted-evidence.mjs "$work" gloas "$anchor"
-trust=(--route "$work/route.json" --checkpoint-id "$cpid" --accepted-id "$accepted")
+version=$(jq -er .HistoryVersion "$evidence/$cpid.registration.json")
+trust=(--route "$work/route.json" --history-version "$version" --checkpoint-id "$cpid" --accepted-id "$accepted")
 full=(--history.mode full --network "$work/source" --listen /ip4/127.0.0.1/udp/0/quic-v1)
 "$run/metis-node" snapshot --datadir "$run/archive" export "${trust[@]}" --registration "$evidence/$cpid.registration.json" --accepted-evidence "$evidence/$accepted.$cpid.evidence.json" "$run/bridge.json"
 jq '.OutboxRequests=[]' "$run/bridge.json" > "$run/missing-opening.json"
