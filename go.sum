@@ -133,8 +133,8 @@ github.com/ethereum/go-bigmodexpfix v0.0.0-20250911101455-f9e208c548ab h1:rvv6MJ
 github.com/ethereum/go-bigmodexpfix v0.0.0-20250911101455-f9e208c548ab/go.mod h1:IuLm4IsPipXKF7CW5Lzf68PIbZ5yl7FFd74l/E0o9A8=
 github.com/ethereum/go-ethereum v1.17.11 h1:Q0sVOeGVnOBOSvSWXYfS8TnAIGrh9eyHfHpwIXf+rNw=
 github.com/ethereum/go-ethereum v1.17.11/go.mod h1:fNDrOOwG5/Ei9EyhZcnBKlR5OGoa/VYvIfG5wiA+l8U=
-github.com/ethpandaops/eth-beacon-genesis v0.0.8 h1:GI5R5j3JSQ+zbjA+05gtRJbsi2PZ+wSyIsE37XTxack=
-github.com/ethpandaops/eth-beacon-genesis v0.0.8/go.mod h1:ANiayjZaTIgb+L57IPPSKwMGe9w9hy26QWPVKJcnaKY=
+github.com/ethpandaops/eth-beacon-genesis v0.0.10 h1:hgWH0OJtl/9HphPhjg7EgENXX4TiKginedx2grpKZ0k=
+github.com/ethpandaops/eth-beacon-genesis v0.0.10/go.mod h1:v1R9wIqDt8/Z18tGagIr1otlIcSLJiZ8q/B3dPCNHAo=
 github.com/ferranbt/fastssz v1.0.0 h1:9EXXYsracSqQRBQiHeaVsG/KQeYblPf40hsQPb9Dzk8=
 github.com/ferranbt/fastssz v1.0.0/go.mod h1:Ea3+oeoRGGLGm5shYAeDgu6PGUlcvQhE2fILyD9+tGg=
 github.com/filecoin-project/go-clock v0.1.0 h1:SFbYIM75M8NnFm1yMHhN9Ahy3W5bEZV9gd6MPfXbKVU=
