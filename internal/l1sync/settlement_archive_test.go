@@ -25,8 +25,13 @@ import (
 // Exercise the event decoder against a real contract receipt. This development
 // proof fixture covers the full carriers, signed history and ABI transcript.
 func TestSettlementCapacityArchive(t *testing.T) {
+	t.Run("historical", func(t *testing.T) { checkCapacityArchive(t, "history.tar.gz", 40, 133) })
+	t.Run("full_bitmap", func(t *testing.T) { checkCapacityArchive(t, "history-256.tar.gz", 70, 256) })
+}
+
+func checkCapacityArchive(t *testing.T, archive string, height uint64, firstBlobs int) {
 	dir := t.TempDir()
-	testarchive.Extract(t, "../../spec/testvectors/settlement-capacity/history.tar.gz", dir)
+	testarchive.Extract(t, filepath.Join("../../spec/testvectors/settlement-capacity", archive), dir)
 	in, err := jsonfile.Read[struct {
 		Prepared                 []da.Prepared
 		Target                   da.SettlementTarget
@@ -54,7 +59,7 @@ func TestSettlementCapacityArchive(t *testing.T) {
 	}
 	event := *receipt.Logs[0]
 	start, end, before, after, p, err := acceptedRange(rangeAcceptedEvent, event)
-	if err != nil || start != 1 || end != 40 || event.Address != in.Target.Address ||
+	if err != nil || start != 1 || end != height || event.Address != in.Target.Address ||
 		event.Topics[1] != accepted.AcceptedID || event.Topics[2] != in.BatchCommitment || p != accepted.ProofConfigHash {
 		t.Fatal("wrong RangeAccepted identity", err)
 	}
@@ -66,7 +71,7 @@ func TestSettlementCapacityArchive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifests := checkCapacityHistory(t, dir, in.Prepared, ids, schedule)
+	manifests := checkCapacityHistory(t, dir, in.Prepared, ids, schedule, firstBlobs)
 	claims, err := manifests.Claims(schedule)
 	if err != nil || claims != in.SettlementClaims || claims != accepted.SettlementClaims ||
 		manifests.First().StartHeight != start || manifests.Last().EndHeight != end ||
@@ -102,7 +107,7 @@ func TestSettlementCapacityArchive(t *testing.T) {
 	}
 }
 
-func checkCapacityHistory(t *testing.T, dir string, prepared []da.Prepared, ids []common.Hash, schedule protocol.Schedule) da.SettledManifests {
+func checkCapacityHistory(t *testing.T, dir string, prepared []da.Prepared, ids []common.Hash, schedule protocol.Schedule, firstBlobs int) da.SettledManifests {
 	t.Helper()
 	carriers, err := os.Open(filepath.Join(dir, "capacity.blobs"))
 	if err != nil {
@@ -112,7 +117,7 @@ func checkCapacityHistory(t *testing.T, dir string, prepared []da.Prepared, ids 
 	var manifests da.SettledManifests
 	for i, batch := range prepared {
 		id, err := batch.Manifest.ID()
-		if err != nil || id != batch.ID || id != ids[i] || len(batch.BlobVersionedHashes) != []int{133, 1}[i] {
+		if err != nil || id != batch.ID || id != ids[i] || len(batch.BlobVersionedHashes) != []int{firstBlobs, 1}[i] {
 			t.Fatal("wrong prepared Batch", i, err)
 		}
 		blobs := make([]kzg4844.Blob, len(batch.BlobVersionedHashes))

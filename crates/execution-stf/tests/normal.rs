@@ -1998,24 +1998,32 @@ fn maximum_recovery_settlement() -> Result<()> {
     Ok(())
 }
 
-/// Replay the 133-Blob Batch and its successor under a single L1 acceptance.
+/// Preserve replay of the original two-Batch acceptance at the old capacity.
+#[test]
+fn capacity_batch_133() -> Result<()> {
+    let archive = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../spec/testvectors/settlement-capacity/history.tar.gz");
+    check_capacity(Fixture::open(archive, None)?, &[("capacity", &[133, 1])])
+}
+
+/// Check a full publication bitmap and its successor under one acceptance.
 #[test]
 fn capacity_batch() -> Result<()> {
     let work = std::env::var_os("METIS_CAPACITY_RUN").map(std::path::PathBuf::from);
     let archive = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../spec/testvectors/settlement-capacity/history.tar.gz");
-    check_capacity(Fixture::open(archive, work)?, &[("capacity", &[133, 1])])
+        .join("../../spec/testvectors/settlement-capacity/history-256.tar.gz");
+    check_capacity(Fixture::open(archive, work)?, &[("capacity", &[256, 1])])
 }
 
 /// Independently verify the two transactions in a separate single-Batch run.
 /// This branch cannot satisfy the mandatory two-Batch archive regression.
 #[test]
-#[ignore = "requires a live 133-Blob single-Batch run and its separately accepted successor"]
+#[ignore = "requires a live 256-Blob single-Batch run and its separately accepted successor"]
 fn capacity_single_batch() -> Result<()> {
     let dir = std::env::var_os("METIS_CAPACITY_RUN").context("missing METIS_CAPACITY_RUN")?;
     check_capacity(
         Fixture::Directory(dir.into()),
-        &[("gloas", &[133]), ("tail", &[1])],
+        &[("gloas", &[256]), ("tail", &[1])],
     )
 }
 

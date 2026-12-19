@@ -8,12 +8,12 @@
         "0xbf16fae170d960b94e1758daedfd802d06295efd78d6a1bcc4cb9a781b0ae279"
       ],
       "bitmaps": [
-        "0x0000000000000000000000000000001fffffffffffffffffffffffffffffffff"
+        "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
       ],
       "range": "0x0000000000000001000000000000000100000000000003e800000000000003e8",
       "batchCommitment": "0xf18815c4fb85c96611a001e654fdada83bb85ee48e77272443e9ba040c59a221",
       "replayCommitment": "0xbf16fae170d960b94e1758daedfd802d06295efd78d6a1bcc4cb9a781b0ae279",
-      "rangePublicationCommitment": "0x90a827e3e2b880f5c326defab2863441c2002f73ac0b8eb5dac6a977c4944e6d"
+      "rangePublicationCommitment": "0x59b36c785d2cceb41bb6315f87049a879a5ca94244481ff015a2db8ffbbeb17d"
     },
     {
       "batches": [
@@ -26,12 +26,12 @@
       ],
       "bitmaps": [
         "0x0000000000000000000000000000000000000000000000000000000000000001",
-        "0x0000000000000000000000000000001fffffffffffffffffffffffffffffffff"
+        "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
       ],
       "range": "0x0000000000000001000000000000000200000000000003e800000000000003e9",
       "batchCommitment": "0x5b878b0b0740e19760ffeab26d25a2899fa5da9c7685cb7df5e35ab77ef5e1b8",
       "replayCommitment": "0x41226ac562ff1562611f2a952cbbc8f961baf955d516d58e93496887fd70b341",
-      "rangePublicationCommitment": "0x944672cb52011ed6f84fceffba9167710fe8e6d2e139d18860da420f5dda8e42"
+      "rangePublicationCommitment": "0x993eade1c3eab7b2d8797ea4c133890759f3a1b1e133c1d57d7ae32da51a354d"
     },
     {
       "batches": [
@@ -230,12 +230,12 @@
         "0x0000000000000000000000000000000000000000000000001fffffffffffffff",
         "0x0000000000000000000000000000000000000000000000003fffffffffffffff",
         "0x0000000000000000000000000000000000000000000000007fffffffffffffff",
-        "0x0000000000000000000000000000001fffffffffffffffffffffffffffffffff"
+        "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
       ],
       "range": "0x0000000000000001000000000000004000000000000003e80000000000000427",
       "batchCommitment": "0x0805c1a2bea46d238c2ee0ef5e4a422d28ea497c02554f25c74637bf2e1c071e",
       "replayCommitment": "0xbc2cb9b5848c587f19ecfb26e91bd4179b75270964864fc156ab91ae29d24bcf",
-      "rangePublicationCommitment": "0x2b1c1153e3709fbc0cc1dc97a3df129a7fb7a7dd314fadab9eb9c61737377e4a"
+      "rangePublicationCommitment": "0x84024019e3a4079d632ed7429116042c1dd7ad1598e7c3e9f5ab528b7ad3fd65"
     }
   ]
 }

@@ -17,8 +17,9 @@ const (
 	segmentRecordExtentBytes = 4
 	// Applies independently to the encoded batch and to the expanded record
 	// streams plus their outer extent.
-	MaxBatchBytes   = 16 << 20
-	MaxBatchBlobs   = (MaxBatchBytes + BlobCapacity - 1) / BlobCapacity
+	MaxBatchBytes = MaxBatchBlobs * BlobCapacity
+	// One publication bitmap bit per position.
+	MaxBatchBlobs   = 256
 	MaxSegmentBytes = 16 << 20
 )
 

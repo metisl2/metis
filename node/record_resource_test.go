@@ -650,9 +650,8 @@ func TestTwoBlobFixtureHistory(t *testing.T) {
 	}
 }
 
-// Exercise the largest legal Blob list with ordinary signed NORMALs. Fill each
-// of the first eighteen NONE segments just beyond seven Blob payloads, away from
-// the builder's early-seal threshold. The final record crosses position 132.
+// Exercise all 256 publication positions with signed NORMALs. Adding seven
+// Blob payloads at a time keeps the partial tail below the soft target.
 func TestSettlementBlobCapacity(t *testing.T) {
 	dir := os.Getenv("METIS_CAPACITY_HISTORY")
 	if dir == "" {
@@ -664,8 +663,8 @@ func TestSettlementBlobCapacity(t *testing.T) {
 	encoded := lengthPrefixBytes
 	// Lower the base fee with light blocks. Keep intermediate batch tails away
 	// from the collector's soft sealing threshold so the real publisher can
-	// exercise its 133-position hard limit in this single range.
-	const warmup = 20
+	// exercise its full bitmap in this single range.
+	const warmup = 32
 	var emptyRecordBytes int
 	for range warmup {
 		nextTail := (encoded + emptyRecordBytes) % da.BlobCapacity
@@ -699,12 +698,13 @@ func TestSettlementBlobCapacity(t *testing.T) {
 		}
 		encoded += length + lengthPrefixBytes
 	}
-	const fullRecords = 18
+	const blobsPerRecord = 7
+	const fullRecords = (da.MaxBatchBlobs - 1) / blobsPerRecord
 	envelopeBytes := emptyRecordBytes
 	for i := 0; i <= fullRecords; i++ {
-		size := 7*da.BlobCapacity - envelopeBytes
+		size := blobsPerRecord*da.BlobCapacity - envelopeBytes
 		if i == fullRecords {
-			// Aim halfway into the final partial blob, using the previous four-transaction record for framing.
+			// Aim halfway into the last Blob, allowing for the four transaction envelopes.
 			target := ((da.MaxBatchBlobs-1)*da.BlobCapacity + da.MaxBatchBytes) / 2
 			size = target - encoded - envelopeBytes
 		}

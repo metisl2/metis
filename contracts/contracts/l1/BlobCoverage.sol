@@ -6,7 +6,7 @@ bytes32 constant BLOB_PAD = keccak256("METIS_BLOB_PAD_V1");
 bytes32 constant BLOB_NODE = keccak256("METIS_BLOB_NODE_V1");
 bytes32 constant BLOB_ROOT = keccak256("METIS_BLOB_ROOT_V1");
 
-// Every supported 256-leaf tree has these three fully padded subtrees.
+// Shortcut common padding intervals when the entire subtree is above the real leaves.
 // The constants are the roots of the canonical indexed padding over each half-open interval.
 bytes32 constant PADDING_144_TO_160 = 0xf0351cae74d2105f1f2cde20eea2669d386a31bd7cb55f370d5bf27b671f7a67;
 bytes32 constant PADDING_160_TO_192 = 0x2049385a06595772a53a35a9d1474a0a99f0c73dc9ed8651f32fea6301b95553;

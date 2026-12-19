@@ -162,10 +162,9 @@ impl RangeCommitments {
             m.check_range()?;
             batches.push(m.id());
             replays.push(m.replay_commitment);
-            // 16 MiB permits at most 133 Blobs, so the full word fits.
             let n = m.blob_count()?;
             blob_count += n;
-            bitmaps.push((U256::ONE << n) - U256::ONE);
+            bitmaps.push(U256::MAX >> (U256::BITS - n));
         }
         let range = range_word(&manifests[0], &manifests[manifests.len() - 1]);
         Ok(Self {

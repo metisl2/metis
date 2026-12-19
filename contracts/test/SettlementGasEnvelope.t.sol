@@ -153,7 +153,7 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
         uint256[] memory masks = new uint256[](MAX_BATCHES);
         for (uint256 i; i < MAX_BATCHES; ++i) {
             ids[i] = keccak256(abi.encode("batch", i));
-            masks[i] = (uint256(1) << 133) - 1;
+            masks[i] = type(uint256).max;
             vm.store(address(registry), keccak256(abi.encode(ids[i], uint256(10))), bytes32(masks[i]));
         }
         bytes32 range = packRange(parentH + 1, post.consensusHeight, 999, 999);

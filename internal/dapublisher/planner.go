@@ -180,7 +180,7 @@ func (a *account) eligible(next *publicationObservation, p Permission) (bool, er
 	return true, nil
 }
 
-// Both lists are bounded by the verified Batch manifest (at most 133).
+// Both lists are bounded by the verified Batch manifest.
 func blobCount(hashes []common.Hash) uint32 {
 	return uint32(len(hashes)) // #nosec G115 -- validated Manifest or subset
 }

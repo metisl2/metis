@@ -66,7 +66,7 @@ if [[ ${1:-} == capacity || ${1:-} == capacity-range ]]; then
   go run ./cmd/metis-node replay signed --network "$work/source" --datadir "$work/producer" --records "$work/history" --through "$height" > "$work/head.json"
   node tools/genesis/register-checkpoint.mjs "$work" settlement-gloas
   bash tools/da/prepare-range.sh "$work" gloas "$height" --none
-  jq -se 'length==1 and (.[0].BlobVersionedHashes|length)==133' "$work/gloas.batch.json" >/dev/null
+  jq -se 'length==1 and (.[0].BlobVersionedHashes|length)==256' "$work/gloas.batch.json" >/dev/null
   METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_CAPACITY_RUN="$PWD/$work" go test -count=1 ./node -run '^TestNormalDuringSettlementBacklog$'
   bash tools/da/prepare-range.sh "$work" tail "$(jq -er .H "$work/backlog-head.json")"
   if [[ $1 == capacity-range ]]; then

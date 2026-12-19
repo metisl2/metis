@@ -197,6 +197,38 @@ contract L1SettlementTest is SettlementRangeFixture {
         assertEq(next.postAnchor.outbox.count, 4);
     }
 
+    function testLastBlobCompletesFullBitmap() public {
+        registry.setProver(address(this), true);
+        vm.mockCall(
+            address(registry.historyRegistry()),
+            abi.encodeWithSignature("checkpointVersions(bytes32)", CONFIG_HASH),
+            abi.encode(uint32(1))
+        );
+        string memory v = vm.readFile("../spec/testvectors/da/merkle-range.json");
+        bytes32[] memory sample = vm.parseJsonBytes32Array(v, ".hashes");
+        Range memory r = unpublishedRange();
+        r.hashes = new bytes32[](256);
+        for (uint256 i; i < 256; ++i) r.hashes[i] = sample[i % 63];
+        r.m.blobHashesRoot = blobRoot(r.hashes);
+        r.m.codecAndLength = packCodecAndLength(1, 31 << 20);
+        commitRange(r);
+        initialVerifier().pin(abi.encode(r.v), hex"aa");
+
+        // Seed the first 255 positions, then publish the last real slice via BLOBHASH.
+        bytes32 id = batchId(r.m);
+        vm.store(address(registry), keccak256(abi.encode(id, uint256(10))), bytes32(type(uint256).max >> 1));
+        reject(r, L1Settlement.InvalidRange.selector);
+        bytes32[] memory last = new bytes32[](1);
+        last[0] = r.hashes[255];
+        vm.blobhashes(last);
+        bytes32[] memory proof = vm.parseJsonBytes32Array(v, ".boundaries[8].proof");
+        vm.prank(publisher);
+        registry.publishDA(r.m, 255, proof);
+        assertEq(registry.publishedBitmap(id), type(uint256).max);
+        registry.acceptRange(r.v.proofConfigHash, claim(r), hex"aa");
+        assertEq(registry.latestAcceptedHeight(), 1);
+    }
+
     function testPublicationEnforcesManifestEncodingAndExtent() public {
         Range memory r = rangeFixture();
         registry.setProver(address(this), true);
@@ -207,7 +239,7 @@ contract L1SettlementTest is SettlementRangeFixture {
         );
         r.m.codecAndLength = packCodecAndLength(1, 0);
         rejectManifest(r);
-        r.m.codecAndLength = packCodecAndLength(1, (16 << 20) + 1);
+        r.m.codecAndLength = packCodecAndLength(1, (31 << 20) + 1);
         rejectManifest(r);
         r.m.codecAndLength = packCodecAndLength(0x80000001, 1);
         rejectManifest(r);
@@ -287,7 +319,7 @@ contract L1SettlementTest is SettlementRangeFixture {
         vm.blobhashes(part);
         vm.startPrank(publisher);
 
-        m.codecAndLength = packCodecAndLength(1, (16 << 20) + 1);
+        m.codecAndLength = packCodecAndLength(1, (31 << 20) + 1);
         vm.expectRevert(L1Settlement.InvalidManifest.selector);
         registry.publishDA(m, 1, proof);
         m.codecAndLength = packCodecAndLength(1, TWO_BLOB_MIN_BYTES);

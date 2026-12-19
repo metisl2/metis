@@ -433,17 +433,24 @@ fn expanded_batch_span_is_independent_of_download_limits() -> Result<()> {
     m.encoded_length = MAX_BATCH_BYTES as u64;
     m.end_height = limit as u64;
     let bound = RangeCommitments::from_manifests(std::slice::from_ref(&m))?;
-    assert_eq!(bound.blob_count, 133);
-    // A nonzero on-chain word for positions 0..131 is still incomplete.
+    assert_eq!(bound.blob_count, 256);
+    // A nonzero on-chain word for positions 0..254 is still incomplete.
     use alloy_primitives::U256;
     use metis_da_blob::settlement::range_publication_commitment;
     let mut journal = SettlementPublicValues::decode(&bytes("publicValues")?)?;
     journal.post.consensusHeight = m.end_height;
     bind_range(&mut journal, std::slice::from_ref(&m))?;
     journal.claim(std::slice::from_ref(&m))?;
-    let partial = (U256::ONE << 132) - U256::ONE;
+    assert_eq!(
+        journal.rangePublicationCommitment,
+        range_publication_commitment(bound.range, &[U256::MAX])
+    );
+    let partial = (U256::ONE << 255) - U256::ONE;
     journal.rangePublicationCommitment = range_publication_commitment(bound.range, &[partial]);
     assert!(journal.claim(std::slice::from_ref(&m)).is_err());
+    m.encoded_length += 1;
+    assert!(RangeCommitments::from_manifests(std::slice::from_ref(&m)).is_err());
+    m.encoded_length -= 1;
     m.end_height += 1;
     assert!(RangeCommitments::from_manifests(&[m]).is_err());
     Ok(())

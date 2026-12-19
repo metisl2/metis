@@ -591,7 +591,7 @@ func TestReplayExecutionTimes(t *testing.T) {
 		t.Fatal(err)
 	}
 	batch := batchStream{previous: r.Header.ParentID, previousTime: 1010}
-	if _, err := batch.admit(r.Header.Height, wire, schedule); err == nil {
+	if _, err := batch.admit(r.Header.Height, wire, schedule, false); err == nil {
 		t.Fatal("accepted rollback across batch boundary")
 	}
 }
@@ -840,16 +840,137 @@ func TestReusedPreparedCustodyRequiresSync(t *testing.T) {
 	}
 }
 
+// Size each replay input with its own NONE framing. An optional random suffix
+// on H2 changes how much of the final Zstd block can be compressed.
+func sizedInvalidRecords(t *testing.T, sizes [3]int, randomTail int) (map[uint64][]byte, map[uint64]protocol.Head, common.Hash) {
+	t.Helper()
+	raw, heads := mixedRecords(t)
+	parent := heads[0].BlockID
+	for i, size := range sizes {
+		h := uint64(i + 1)
+		r, err := protocol.DecodeRecord(raw[h])
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Open.Parent.BlockID, r.Header.ParentID = parent, parent
+		heads[h-1] = r.Open.Parent
+		r.Header.Kind = uint8(protocol.InvalidPayload)
+		r.Body.Predicate = protocol.InvalidCandidateSSZPredicate
+		r.OriginalInput = nil
+		inputs, err := r.ReplayInputs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		base, err := protocol.SizeSSZ(&inputs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.OriginalInput = make([]byte, size-singleRecordPrefix-base)
+		if h == 2 && randomTail > 0 {
+			rng := rand.NewChaCha8([32]byte{42})
+			_, _ = rng.Read(r.OriginalInput[len(r.OriginalInput)-randomTail:])
+		}
+		parent = recommitRecord(t, r)
+		wire, err := protocol.MarshalSSZ(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw[h] = wire
+	}
+	return raw, heads, parent
+}
+
+// Leave less than 16 KiB free in a 16 MiB Segment after H2.
+func segmentLimitRecords(t *testing.T) (map[uint64][]byte, map[uint64]protocol.Head, common.Hash) {
+	t.Helper()
+	return sizedInvalidRecords(t, [3]int{(8 << 20) - 4096, (8 << 20) - 4096, 16384}, 748000)
+}
+
+// The last buffered Zstd block is less compressible than the earlier blocks.
+// Only closing the Segment to make room for H3 reveals a full enough sixth Blob.
+func TestSoftTargetAtSegmentLimit(t *testing.T) {
+	raw, heads, _ := segmentLimitRecords(t)
+	a, err := OpenArchive(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
+	policy := CollectionPolicy{Through: 3, MaxWait: time.Minute, Compress: true}
+	first, err := a.Collect(t.Context(), heads[0], SettlementTarget{}, v1Schedule, policy, load)
+	if err != nil || first.Manifest.EndHeight != 2 || first.Manifest.EncodedLength < 745_984 || first.Manifest.EncodedLength > 761_856 {
+		t.Fatalf("expected H1-H2 at the sixth Blob target, got H%d and %d bytes: %v", first.Manifest.EndHeight, first.Manifest.EncodedLength, err)
+	}
+	next, err := a.Collect(t.Context(), heads[2], SettlementTarget{}, v1Schedule, policy, load)
+	if err != nil || next.Manifest.StartHeight != 3 || next.Manifest.EndHeight != 3 || next.Manifest.ParentBlockID != first.Manifest.LastBlockID {
+		t.Fatal("next Batch did not resume at H3", err)
+	}
+}
+
+func TestResumeAcrossChangedSegmentBoundaries(t *testing.T) {
+	t.Run("merged NONE segments", func(t *testing.T) {
+		// Previously H1 and H2 overshot Blobs one and six by one byte.
+		// Saving a 22-byte header now makes H2 meet the soft target.
+		raw, heads, last := sizedInvalidRecords(t, [3]int{BlobCapacity + 1 - emptyCarrierOverhead, 5 * BlobCapacity, 4096}, 0)
+		checkDurablePrefix(t, raw, heads[0], last, false)
+	})
+	t.Run("forced Zstd seal", func(t *testing.T) {
+		// Older Builders admitted H3 even if closing H2's Segment met the target.
+		raw, heads, last := segmentLimitRecords(t)
+		checkDurablePrefix(t, raw, heads[0], last, true)
+	})
+}
+
+func checkDurablePrefix(t *testing.T, raw map[uint64][]byte, parent protocol.Head, last common.Hash, compress bool) {
+	t.Helper()
+	a, err := OpenArchive(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+	active := collection{Parent: parent, Compress: compress}
+	for h := uint64(1); h <= 3; h++ {
+		if err = active.accept(a, h, raw[h], time.Minute); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, err := a.Collect(t.Context(), parent, active.Target, v1Schedule, CollectionPolicy{Through: 3, MaxWait: time.Minute}, nil)
+	if err != nil || p.Manifest.EndHeight != 3 || p.Manifest.LastBlockID != last {
+		t.Fatal("truncated durable prefix", p.Manifest.EndHeight, err)
+	}
+}
+
 func TestSoftBlobTargetUsesSealedTail(t *testing.T) {
+	const threshold = 6*BlobCapacity - BlobCapacity/8
+	for _, tc := range []struct {
+		size int
+		full bool
+	}{
+		{BlobCapacity, false}, {2 * BlobCapacity, false}, {3 * BlobCapacity, false},
+		{4 * BlobCapacity, false}, {5 * BlobCapacity, false},
+		{threshold - 1, false}, {threshold, true}, {threshold + 1, true},
+		{6 * BlobCapacity, true}, {6*BlobCapacity + 1, false},
+		{threshold + BlobCapacity - 1, false}, {threshold + BlobCapacity, true},
+		{8*BlobCapacity + 1, false}, {threshold + 3*BlobCapacity, true},
+	} {
+		var batch batchStream
+		full, err := batch.append(make([]byte, tc.size-singleRecordPrefix-emptyCarrierOverhead), false)
+		if err != nil || full != tc.full {
+			t.Fatalf("at %d bytes full=%t, want %t: %v", tc.size, full, tc.full, err)
+		}
+		if tc.size < threshold && len(batch.stream) > 0 {
+			t.Fatalf("premature segment seal at %d bytes", tc.size)
+		}
+	}
 	var batch batchStream
-	// NONE overshoots one Blob by one byte. The next segment should fill the tail.
-	full, err := batch.append(make([]byte, BlobCapacity+1-singleRecordPrefix-emptyCarrierOverhead), false)
-	if err != nil || full || len(batch.stream)+emptyCarrierOverhead != BlobCapacity+1 {
+	// NONE overshoots the target by one byte. Keep the seventh Blob open.
+	full, err := batch.append(make([]byte, 6*BlobCapacity+1-singleRecordPrefix-emptyCarrierOverhead), false)
+	if err != nil || full || len(batch.stream)+emptyCarrierOverhead != 6*BlobCapacity+1 {
 		t.Fatal("premature seal after overshoot", full, len(batch.stream), err)
 	}
 	full, err = batch.append(make([]byte, BlobCapacity-1-singleRecordPrefix), false)
-	if err != nil || !full || len(batch.stream)+emptyCarrierOverhead != 2*BlobCapacity {
-		t.Fatal("expected two complete blobs", full, len(batch.stream), err)
+	if err != nil || !full || len(batch.stream)+emptyCarrierOverhead != 7*BlobCapacity {
+		t.Fatal("expected seven complete blobs", full, len(batch.stream), err)
 	}
 }
 
@@ -1068,7 +1189,7 @@ func TestCompressedHistorySoftEstimate(t *testing.T) {
 	}
 	var b batchStream
 	// Repeat the archived inputs until their uncompressed size crosses the soft target.
-	for i := 0; b.total <= BlobCapacity*7/8; i++ {
+	for i := 0; b.total <= 6*BlobCapacity-BlobCapacity/8; i++ {
 		v := entries[fmt.Sprintf("%d.ssz", i%100+1)]
 		if len(v) == 0 {
 			t.Fatal(i)
@@ -1108,8 +1229,22 @@ func TestCompressedHistorySoftEstimate(t *testing.T) {
 	if err := b.seal(); err != nil {
 		t.Fatal(err)
 	}
-	if len(b.stream) >= BlobCapacity*7/8 || b.total <= BlobCapacity*7/8 {
+	if len(b.stream) >= 6*BlobCapacity-BlobCapacity/8 || b.total <= 6*BlobCapacity-BlobCapacity/8 {
 		t.Fatalf("invalid calibration input: raw %d sealed %d", b.total, len(b.stream))
+	}
+}
+
+func TestCompressedOvershootKeepsShortBatchOpen(t *testing.T) {
+	// The final buffered block compresses much better than the preceding
+	// blocks. The estimate reaches Blob six, but only five are occupied.
+	raw := make([]byte, 6*(128<<10)-16)
+	rng := rand.NewChaCha8([32]byte{42})
+	_, _ = rng.Read(raw[:627000])
+	var b batchStream
+	full, err := b.append(raw, true)
+	sealed := len(b.stream) + emptyCarrierOverhead
+	if err != nil || full || sealed < 5*BlobCapacity-BlobCapacity/8 || sealed > 5*BlobCapacity {
+		t.Fatalf("expected a well-filled fifth Blob, got %d bytes, full=%t: %v", sealed, full, err)
 	}
 }
 
@@ -1130,15 +1265,17 @@ func TestLowCompressionBlobBoundary(t *testing.T) {
 	if emitted == 0 || frame.compressed.Len()-emitted != 7 {
 		t.Fatal("streaming frame close overhead", frame.compressed.Len()-emitted)
 	}
+	raw = make([]byte, 6*BlobCapacity+4096)
+	_, _ = rng.Read(raw)
 	var b batchStream
 	full, err := b.append(raw, true)
 	if err != nil || full || len(b.stream) != singleRecordPrefix+len(raw) || binary.LittleEndian.Uint16(b.stream) != codecNone {
 		t.Fatalf("first segment: %d bytes, full=%t, %v", len(b.stream), full, err)
 	}
-	tail := make([]byte, 2*BlobCapacity-len(b.stream)-singleRecordPrefix-emptyCarrierOverhead)
+	tail := make([]byte, 7*BlobCapacity-len(b.stream)-singleRecordPrefix-emptyCarrierOverhead)
 	_, _ = rng.Read(tail)
 	full, err = b.append(tail, true)
-	if err != nil || !full || len(b.stream)+emptyCarrierOverhead != 2*BlobCapacity || binary.LittleEndian.Uint16(b.stream[singleRecordPrefix+len(raw):]) != codecNone {
+	if err != nil || !full || len(b.stream)+emptyCarrierOverhead != 7*BlobCapacity || binary.LittleEndian.Uint16(b.stream[singleRecordPrefix+len(raw):]) != codecNone {
 		t.Fatalf("second segment: %d bytes, full=%t, %v", len(b.stream), full, err)
 	}
 }

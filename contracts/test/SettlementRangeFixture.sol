@@ -130,7 +130,7 @@ abstract contract SettlementRangeFixture is Test {
         r.v.batchCommitment = batchCommitment(claim(r).batches);
         r.v.replayCommitment = r.m.replayCommitment;
         uint256[] memory masks = new uint256[](1);
-        masks[0] = (uint256(1) << r.hashes.length) - 1;
+        masks[0] = type(uint256).max >> (256 - r.hashes.length);
         r.v.rangePublicationCommitment = rangePublicationCommitment(r.m.range, masks);
     }
 }

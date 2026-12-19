@@ -69,20 +69,23 @@ func TestPublicKeyDictionary(t *testing.T) {
 		t.Fatal("dictionary byte cost", len(dict))
 	}
 	// Isolate the outer carrier budget with the same authenticated openings.
-	// At exactly 16 MiB the dictionary itself spans Blob positions 131 and 132.
 	segmentSpace := MaxBatchBytes - segmentStreamExtentBytes - len(dict)
 	paddedSegments := make([]byte, segmentSpace+1)
-	full, err := frameProvenSegments(paddedSegments[:segmentSpace], keys)
-	if err != nil || len(full) != 16<<20 {
-		t.Fatal("exact encoded capacity", len(full), err)
-	}
-	fullBlobs, err := Pack(full)
-	if err != nil || len(fullBlobs) != 133 || len(full)-len(dict) >= 132*BlobCapacity {
-		t.Fatal("maximum Blob boundary", len(fullBlobs), err)
-	}
-	back, err := Unpack(fullBlobs, len(full))
-	if err != nil || !bytes.Equal(back[len(full)-len(dict):], dict) {
-		t.Fatal("dictionary spanning final Blob boundary", err)
+	for _, tc := range []struct{ size, count int }{
+		{16 << 20, 133}, {255*BlobCapacity + 1, 256}, {31 << 20, 256},
+	} {
+		full, err := frameProvenSegments(paddedSegments[:tc.size-segmentStreamExtentBytes-len(dict)], keys)
+		if err != nil || len(full) != tc.size {
+			t.Fatal("encoded capacity", len(full), err)
+		}
+		fullBlobs, err := Pack(full)
+		if err != nil || len(fullBlobs) != tc.count {
+			t.Fatal("Blob boundary", len(fullBlobs), err)
+		}
+		back, err := Unpack(fullBlobs, len(full))
+		if err != nil || !bytes.Equal(back[len(full)-len(dict):], dict) {
+			t.Fatal("dictionary at final Blob boundary", err)
+		}
 	}
 	if _, err := frameProvenSegments(paddedSegments, keys); err == nil {
 		t.Fatal("one byte over encoded capacity")
@@ -122,7 +125,7 @@ func TestPublicKeyDictionary(t *testing.T) {
 				} else {
 					b.total = available + extra
 				}
-				admitted, err := b.admit(signed.Header.Height, wire, v1Schedule)
+				admitted, err := b.admit(signed.Header.Height, wire, v1Schedule, false)
 				if err != nil || (admitted != nil) != (extra == 0) {
 					t.Fatalf("encoded=%t extra=%d admission: %v", encodedBudget, extra, err)
 				}

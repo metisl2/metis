@@ -411,6 +411,27 @@ fn maximum_signed_record_matches_geth_blobs() -> anyhow::Result<()> {
 }
 
 #[test]
+fn expanded_batch_limit_across_segments() -> anyhow::Result<()> {
+    use metis_da_blob::manifest::visit_proven_stream;
+    use ssz::Encode;
+
+    let exact = include_bytes!("../../../spec/testvectors/da/segment/expanded-limit.bin");
+    let overflow = include_bytes!("../../../spec/testvectors/da/segment/expanded-overflow.bin");
+    // Account independently for both outer words and each record's length.
+    let mut expanded = 8;
+    let mut heights = 0;
+    visit_proven_stream(exact, usize::MAX, |record| {
+        expanded += 4 + record.ssz_bytes_len();
+        heights += 1;
+        Ok(())
+    })?;
+    assert_eq!((heights, expanded), (16, 31 << 20));
+    let err = visit_proven_stream(overflow, usize::MAX, |_| Ok(())).unwrap_err();
+    assert_eq!(err.to_string(), "batch raw byte budget exceeded");
+    Ok(())
+}
+
+#[test]
 fn ordered_blob_merkle_root() -> anyhow::Result<()> {
     use alloy_primitives::{B256, keccak256};
     use alloy_sol_types::SolValue;
@@ -558,7 +579,12 @@ fn check_single_blob_range(json: &str, on_chain: bool) -> anyhow::Result<()> {
         word[1..1 + src.len()].copy_from_slice(src);
     }
     let hashes: Vec<B256> = serde_json::from_value(vector["blobVersionedHashes"].clone())?;
-    let result = manifest.bind_replay(manifest.id(), (&hashes, &[blob]), 16 << 20, |_| Ok(()))?;
+    let result = manifest.bind_replay(
+        manifest.id(),
+        (&hashes, &[blob]),
+        metis_da_blob::manifest::MAX_BATCH_BYTES,
+        |_| Ok(()),
+    )?;
     assert_eq!(result, manifest.statement());
     if on_chain {
         use alloy_sol_types::SolCall;

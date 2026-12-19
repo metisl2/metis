@@ -21,6 +21,14 @@ In the permission’s `Target`, supply `ChainID` as a decimal string, `GenesisHa
 
 ### Start the Builder
 
+Before publishing beyond the previous 16 MiB budget, coordinate the Builder, Publisher, recovery nodes, Settlement deployment and external proof programs. Verify that the active program commitments and verifying keys cover the larger Batches. Older readers and contracts reject inputs above their limits.
+
+Each Batch can carry up to 256 Blobs. The encoded and expanded data must each fit in 31 MiB. The 16 MiB expanded Segment and 12 MiB Record limits still apply. A full 64-Batch range can contain 2 GiB of raw Blobs. Size storage and measure peak memory for the actual processing path.
+
+Both `builder run` and `builder build` target six Blobs per Batch. Once the sealed stream occupies six or more Blobs, the Builder can finish when the last Blob is at least 87.5% full. A large Record can cross into another Blob, which the Builder continues filling. The Publisher may split one Batch across several transactions.
+
+Use `--duration` to bound collection from the first accepted Record (default `1m`). A timeout, a version boundary, a hard size limit or the offline `--through` height can produce a smaller Batch. Inspect `Manifest.encodedLength` and the length of `BlobVersionedHashes` in the Prepared output to see the actual size.
+
 ```sh
 make contracts-build
 go build -o build/metis-da ./cmd/metis-da

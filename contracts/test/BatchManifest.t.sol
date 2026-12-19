@@ -108,7 +108,7 @@ contract BatchManifestTest is Test {
     function testMerkleRangeBoundaryVectors() public {
         string memory v = vm.readFile("../spec/testvectors/da/merkle-range.json");
         bytes32[] memory samples = vm.parseJsonBytes32Array(v, ".hashes");
-        for (uint256 row; row < 6; ++row) {
+        for (uint256 row; row < 9; ++row) {
             string memory key = string.concat(".boundaries[", vm.toString(row), "]");
             uint256 total = vm.parseJsonUint(v, string.concat(key, ".total"));
             uint256 offset = vm.parseJsonUint(v, string.concat(key, ".offset"));

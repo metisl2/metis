@@ -64,7 +64,7 @@ writeFileSync(join(work, "history-route.json"), stringifyProtocolJSON(route) + "
 const files = [report, "history-route.json"];
 const names = [];
 if (capacity) {
-  assert.equal(json("gloas.batch.json").BlobVersionedHashes.length, 133);
+  assert.equal(json("gloas.batch.json").BlobVersionedHashes.length, 256);
   if (!multi) names.push("gloas");
   for (let h = 1; h <= tail.height; h++) {
     for (const suffix of ["ssz", "witness.rlp", "header.rlp"]) files.push(`history/${h}.${suffix}`);

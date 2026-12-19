@@ -15,6 +15,12 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
+// The Builder targets six Blobs independently of how the Publisher groups transactions.
+const (
+	targetBatchBlobs  = 6
+	maxTailWasteBytes = BlobCapacity / 8
+)
+
 type CollectionPolicy struct {
 	Through  uint64
 	MaxWait  time.Duration
@@ -239,7 +245,7 @@ func (active *collection) accept(a *Archive, h uint64, raw []byte, wait time.Dur
 	return nil
 }
 
-func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule) ([]byte, error) {
+func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, recorded bool) ([]byte, error) {
 	r, err := protocol.DecodeRecord(raw)
 	if err != nil {
 		return nil, err
@@ -287,6 +293,11 @@ func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule) ([
 		if err := b.seal(); err != nil {
 			return nil, err
 		}
+		// Closing a Segment can reveal that the previous Record met the
+		// target. Leave the new Record for the next Batch unless it is durable.
+		if !recorded && b.atSoftTarget() {
+			return nil, nil
+		}
 	}
 	if reserved+len(b.stream)+segmentHeaderSize+b.segment.raw.Len()+size > MaxBatchBytes {
 		return nil, nil
@@ -319,14 +330,13 @@ func (b *batchStream) seal() error {
 	return nil
 }
 func (b *batchStream) append(raw []byte, compress bool) (bool, error) {
-	size := len(raw) + 4
+	size := len(raw) + segmentRecordExtentBytes
 	if err := b.segment.append(raw, compress); err != nil {
 		return false, err
 	}
 	b.total += size
-	const maxTailWaste = BlobCapacity / 8
 	carrierBytes := len(b.stream) + emptyCarrierOverhead + b.keyBytes
-	nextBoundary := (carrierBytes/BlobCapacity + 1) * BlobCapacity
+	nextBoundary := max(targetBatchBlobs, carrierBytes/BlobCapacity+1) * BlobCapacity
 	estimate := b.segment.raw.Len()
 	if compress {
 		// The single-threaded streaming encoder emits complete Zstd blocks.
@@ -352,15 +362,22 @@ func (b *batchStream) append(raw []byte, compress bool) (bool, error) {
 		}
 		estimate = min(estimate, emitted+int(int64(pending)*int64(ratioEncoded)/int64(ratioRaw))+overhead)
 	}
-	if carrierBytes+segmentHeaderSize+estimate < nextBoundary-maxTailWaste {
+	if carrierBytes+segmentHeaderSize+estimate < nextBoundary-maxTailWasteBytes {
 		return false, nil
 	}
 	if err := b.seal(); err != nil {
 		return false, err
 	}
+	return b.atSoftTarget(), nil
+}
+
+// atSoftTarget considers only sealed Segments and their dictionary.
+func (b *batchStream) atSoftTarget() bool {
 	sealedBytes := len(b.stream) + emptyCarrierOverhead + b.keyBytes
 	tail := sealedBytes % BlobCapacity
-	return tail == 0 || tail >= BlobCapacity-maxTailWaste, nil
+	// An overestimate can seal an earlier, well-filled Blob.
+	blobs := (sealedBytes + BlobCapacity - 1) / BlobCapacity
+	return blobs >= targetBatchBlobs && (tail == 0 || tail >= BlobCapacity-maxTailWasteBytes)
 }
 
 func (batch *batchStream) collect(ctx context.Context, a *Archive, active *collection, schedule protocol.Schedule, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error)) error {
@@ -373,7 +390,7 @@ func (batch *batchStream) collect(ctx context.Context, a *Archive, active *colle
 		if err != nil {
 			return err
 		}
-		encoded, err := batch.admit(h, raw, schedule)
+		encoded, err := batch.admit(h, raw, schedule, recorded)
 		if err != nil {
 			return err
 		}
@@ -397,7 +414,9 @@ func (batch *batchStream) collect(ctx context.Context, a *Archive, active *colle
 		if err != nil {
 			return err
 		}
-		if full || h == math.MaxUint64 || h >= policy.Through && h >= active.End {
+		// A different segment layout on restart can hit the soft target
+		// earlier. Always include the complete durable prefix before freezing.
+		if h >= active.End && (full || h >= policy.Through) {
 			break
 		}
 	}

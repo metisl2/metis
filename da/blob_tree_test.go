@@ -46,8 +46,7 @@ func TestBlobMerkleRangeVector(t *testing.T) {
 func TestBlobRangeShapeBound(t *testing.T) {
 	maxNodes := 0
 	var intervals int
-	const maxBlobs = (MaxBatchBytes + BlobCapacity - 1) / BlobCapacity
-	for total := 1; total <= maxBlobs; total++ {
+	for total := 1; total <= MaxBatchBlobs; total++ {
 		hashes := make([]common.Hash, total)
 		for start := 0; start < total; start++ {
 			for end := start + 1; end <= total; end++ {
@@ -63,7 +62,7 @@ func TestBlobRangeShapeBound(t *testing.T) {
 				}
 				intervals++
 				maxNodes = max(maxNodes, nodes)
-				if end == total || start == 0 || total == 127 && start == 31 && end == 33 {
+				if end == total || start == 0 || total == 255 && start == 63 && end == 65 {
 					proof, err := BlobRangeProof(hashes, start, end-start)
 					if err != nil || len(proof) != nodes {
 						t.Fatalf("N=%d [%d,%d): expected %d nodes, got %d: %v", total, start, end, nodes, len(proof), err)
@@ -72,7 +71,7 @@ func TestBlobRangeShapeBound(t *testing.T) {
 			}
 		}
 	}
-	if maxNodes != 16 || intervals != 400995 {
+	if maxNodes != 19 || intervals != 2829056 {
 		t.Fatalf("enumerated %d intervals with up to %d nodes", intervals, maxNodes)
 	}
 }

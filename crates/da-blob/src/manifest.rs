@@ -15,7 +15,7 @@ use tree_hash::TreeHash;
 
 const STREAM_EXTENT_BYTES: usize = 4;
 /// Maximum encoded or expanded batch size in bytes.
-pub const MAX_BATCH_BYTES: usize = 16 << 20;
+pub const MAX_BATCH_BYTES: usize = 256 * CAPACITY;
 const MAX_SEGMENT_BYTES: usize = 16 << 20;
 const DICTIONARY_COUNT_BYTES: usize = 4;
 const DICTIONARY_ENTRY_HEADER_BYTES: usize = 2 + 32 + 4;
