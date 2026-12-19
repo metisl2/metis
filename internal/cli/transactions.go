@@ -53,7 +53,7 @@ func transactionCommand(name txmanager.Action, executor bool, run TransactionHan
 		f.StringVar(&op.ID, "operation-id", "", "unique operation ID")
 	}
 	if name == txmanager.ActionReconcile && !executor {
-		f.BoolVar(&op.RetireUnexposed, "retire-unexposed", false, "attest that no version left local custody and retire the covered position")
+		f.BoolVar(&op.RetireUnexposed, "retire-unexposed", false, "attest that no version left local custody and retire the fully covered publication")
 		f.StringVar(&hash, "expected-hash", "", "current version hash")
 		cmd.MarkFlagsRequiredTogether("retire-unexposed", "expected-hash")
 	}
@@ -73,8 +73,8 @@ func transactionCommand(name txmanager.Action, executor bool, run TransactionHan
 			}
 		}
 	}
-	if !executor && (resume || name == txmanager.Replace) {
-		f.BoolVar(&op.AcknowledgeDuplicate, "ack-duplicate-spend", false, "accept duplicate publication fees after a lost signing response")
+	if !executor && (resume || name == txmanager.Replace || name == txmanager.Replay) {
+		f.BoolVar(&op.AcknowledgeDuplicate, "ack-duplicate-spend", false, "accept duplicate publication fees for verified competing coverage")
 	}
 	if resume {
 		f.Uint64Var(&op.Version, "version", 0, "one-based signing version")

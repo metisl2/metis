@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -190,7 +191,20 @@ func TestSafeDAReplayOnEthereum(t *testing.T) {
 			}
 		}
 	}
-	out, err := confirmed(accepted.AcceptedID, archiveFile)
+	// The three checks have independent commands and scratch directories.
+	// Start all of them after the injected withdrawal is cleared so neither
+	// full replay consumes the other checks' window for a usable reference.
+	type response struct {
+		out string
+		err error
+	}
+	var archived, beacon, wrong response
+	var checks sync.WaitGroup
+	checks.Go(func() { archived.out, archived.err = confirmed(accepted.AcceptedID, archiveFile) })
+	checks.Go(func() { beacon.out, beacon.err = confirmed(accepted.AcceptedID, "") })
+	checks.Go(func() { wrong.out, wrong.err = confirmed(common.Hash{42}, archiveFile) })
+	checks.Wait()
+	out, err := archived.out, archived.err
 	type safeReplayResult struct {
 		SafeView, TargetAcceptedID common.Hash
 		ProvisionalHead            protocol.Head
@@ -203,12 +217,12 @@ func TestSafeDAReplayOnEthereum(t *testing.T) {
 	if err != nil || reported.Number.Cmp(inclusion.Number) < 0 {
 		t.Fatalf("reported Ethereum block predates the selected acceptance: %v", err)
 	}
-	beaconOnly, err := confirmed(accepted.AcceptedID, "")
+	beaconOnly, err := beacon.out, beacon.err
 	var fromBeacon safeReplayResult
 	if err != nil || json.Unmarshal([]byte(beaconOnly), &fromBeacon) != nil || fromBeacon.SafeView == (common.Hash{}) || fromBeacon.TargetAcceptedID != accepted.AcceptedID || fromBeacon.ProvisionalHead != want {
 		t.Fatalf("Beacon-only replay differs from signed head: %q, %v", beaconOnly, err)
 	}
-	if out, err := confirmed(common.Hash{42}, archiveFile); err == nil || !strings.Contains(err.Error(), "different AcceptedID") || out != "" {
+	if out, err := wrong.out, wrong.err; err == nil || !strings.Contains(err.Error(), "different AcceptedID") || out != "" {
 		t.Fatalf("wrong AcceptedID produced a result %q: %v", out, err)
 	}
 	if entries, err := os.ReadDir(scratch); err != nil || len(entries) != 0 {

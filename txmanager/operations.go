@@ -427,23 +427,49 @@ func (m *Manager) SaveTask(key string, b []byte) error {
 	return m.db.Set(taskKey(key), b, pebble.Sync)
 }
 
-// SaveTrackedTask publishes the observation and its watch membership in
-// one synced write. A stopped watch always has its final observation.
-func (m *Manager) SaveTrackedTask(key string, data []byte, active bool) error {
-	b := m.db.NewBatch()
-	defer func() { _ = b.Close() }()
-	if err := b.Set(taskKey(key), data, nil); err != nil {
-		return err
-	}
-	k := []byte(watchPrefix + key)
-	if active {
-		if err := b.Set(k, nil, nil); err != nil {
+// TrackedTask stores an observation and its watch membership together.
+type TrackedTask struct {
+	Key    string
+	Data   []byte
+	Active bool
+}
+
+func putTracked(b *pebble.Batch, updates []TrackedTask) error {
+	for _, t := range updates {
+		if err := b.Set(taskKey(t.Key), t.Data, nil); err != nil {
 			return err
 		}
-	} else if err := b.Delete(k, nil); err != nil {
+		k := []byte(watchPrefix + t.Key)
+		if t.Active {
+			if err := b.Set(k, nil, nil); err != nil {
+				return err
+			}
+		} else if err := b.Delete(k, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SaveTrackedTasks commits all positions of a publication in a single synced write.
+func (m *Manager) SaveTrackedTasks(updates ...TrackedTask) error {
+	b := m.db.NewBatch()
+	defer func() { _ = b.Close() }()
+	if err := putTracked(b, updates); err != nil {
 		return err
 	}
 	return b.Commit(pebble.Sync)
+}
+
+func (m *Manager) Tracked(key string) (bool, error) {
+	_, closer, err := m.db.Get([]byte(watchPrefix + key))
+	if errors.Is(err, pebble.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, closer.Close()
 }
 
 func (m *Manager) NextTask(after string) (string, error) {
@@ -535,7 +561,7 @@ func (m *Manager) Settle(n uint64, report []byte) error {
 	return b.Commit(pebble.Sync)
 }
 
-func (r Record) checkUnexposed(ctx context.Context, c Chain, carrier common.Hash) error {
+func (r Record) checkUnexposed(ctx context.Context, c Chain, carriers []common.Hash) error {
 	if r.Intent.Publication == nil || r.Included != nil || r.HasBroadcastAttempt() {
 		return ErrBusy
 	}
@@ -546,7 +572,7 @@ func (r Record) checkUnexposed(ctx context.Context, c Chain, carrier common.Hash
 		}
 	}
 	for _, v := range r.Versions {
-		if len(v.Raw) == 0 || v.SigningAttempts != 1 || len(v.History) != 0 || !v.LastSeen.IsZero() || !v.AcceptedAt.IsZero() || v.Hash == carrier {
+		if len(v.Raw) == 0 || v.SigningAttempts != 1 || len(v.History) != 0 || !v.LastSeen.IsZero() || !v.AcceptedAt.IsZero() || slices.Contains(carriers, v.Hash) {
 			return ErrBusy
 		}
 		if _, err := c.TransactionReceipt(ctx, v.Hash); !errors.Is(err, ethereum.NotFound) {
@@ -567,18 +593,21 @@ func (r Record) checkUnexposed(ctx context.Context, c Chain, carrier common.Hash
 
 // RetireUnexposed releases a covered publication only after operator
 // attestation and an independent check of every version and account cursor.
-// The caller supplies the freshly verified carrier and detached task.
-func (m *Manager) RetireUnexposed(ctx context.Context, c Chain, view View, op Operation, carrier common.Hash, key string, task []byte) error {
+// The caller supplies the verified carriers and detached tasks in publication order.
+func (m *Manager) RetireUnexposed(ctx context.Context, c Chain, view View, op Operation, carriers []common.Hash, updates []TrackedTask) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !op.RetireUnexposed || op.Action != ActionReconcile || !m.domain.AllowReorg || carrier == (common.Hash{}) || (op.Apply && (m.readOnly || op.ID == "" || op.ID != m.OperationID)) {
+	if !op.RetireUnexposed || op.Action != ActionReconcile || !m.domain.AllowReorg || len(carriers) == 0 || slices.Contains(carriers, common.Hash{}) || (op.Apply && (m.readOnly || op.ID == "" || op.ID != m.OperationID)) {
 		return ErrBusy
 	}
 	r, err := m.Target(op)
 	if err != nil {
 		return err
 	}
-	if err = r.checkUnexposed(ctx, c, carrier); err != nil {
+	if r.Intent.Publication == nil || len(carriers) != len(r.Intent.Publication.VersionedHashes) || len(updates) != len(carriers) {
+		return ErrBusy
+	}
+	if err = r.checkUnexposed(ctx, c, carriers); err != nil {
 		return err
 	}
 	frozen, err := m.Frozen()
@@ -612,9 +641,9 @@ func (m *Manager) RetireUnexposed(ctx context.Context, c Chain, view View, op Op
 	}
 	audit, err := json.Marshal(struct {
 		OperationID string
-		Carrier     common.Hash
+		Carriers    []common.Hash
 		Record      PublicRecord
-	}{op.ID, carrier, r.Public()})
+	}{op.ID, carriers, r.Public()})
 	if err != nil {
 		return err
 	}
@@ -628,7 +657,7 @@ func (m *Manager) RetireUnexposed(ctx context.Context, c Chain, view View, op Op
 	if err = b.Delete(nonceKey(op.Nonce), nil); err != nil {
 		return err
 	}
-	if err = b.Set(taskKey(key), task, nil); err != nil {
+	if err = putTracked(b, updates); err != nil {
 		return err
 	}
 	if err := reader.canonical(ctx, view); err != nil {

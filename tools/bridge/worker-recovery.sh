@@ -45,7 +45,7 @@ if "$bin" publisher publish "$batch" --index 0 --config "$run/stalled.json" --pe
   exit 1
 fi
 grep -q '^Error: context deadline exceeded$' "$run/attempt"
-jq -e '.state=="pending"' <(grep '^{' "$run/attempt") >/dev/null
+jq -e --arg id "$batch" '.state=="pending" and .batchID==$id and .offset==0 and .count==1 and .missing==[0]' <(grep '^{' "$run/attempt") >/dev/null
 kill "$server"; wait "$server" 2>/dev/null || true; server=
 jq -e --arg id "$batch" '.task.BatchID==$id and .task.Nonce==null and .lastError=="unavailable"' "$snapshot" >/dev/null
 "$bin" publisher run --config "$config" >"$run/outage.log" 2>&1 &
@@ -73,7 +73,9 @@ wait_covered(){
 wait_covered
 carrier=$(jq -er '.task.Included.TxHash' "$snapshot")
 for attempt in 1 2; do "$bin" publisher enqueue "$batch" --index 0 --config "$config" >/dev/null; done
-until [[ ! -e "$run/tasks/$batch-0.json" ]] && jq -e --arg id "$batch" '.task.Intake.State=="accepted" and .task.Intake.BatchID==$id' "$snapshot" >/dev/null; do kill -0 "$worker"; ((SECONDS < deadline)); sleep 0.2; done
+until [[ ! -e "$run/tasks/$batch-0-1.json" ]] && jq -e --arg id "$batch" '
+  .task.Intake | .State=="accepted" and .BatchID==$id and .Index==0 and .Count==1
+' "$snapshot" >/dev/null; do kill -0 "$worker"; ((SECONDS < deadline)); sleep 0.2; done
 wait_covered
 test "$(jq -er .task.Included.TxHash "$snapshot")" = "$carrier"
 test "$(cast nonce "$sender" --block pending --rpc-url "$rpc")" = "$before"

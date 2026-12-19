@@ -222,6 +222,19 @@ execute(
   ["publisher", "publish", "b", "--config", "publisher.json", "--index", "0"],
   /required.*permission/,
 );
+const publication = [
+  "publisher",
+  "publish",
+  "0x" + "12".repeat(32),
+  "--config",
+  "publisher.json",
+  "--permission",
+  "permit.json",
+];
+execute("metis-da", [...publication, "--all", "--index", "0"], /none of the others can be/);
+execute("metis-da", [...publication, "--all", "--count", "2"], /none of the others can be/);
+execute("metis-da", [...publication, "--index", "1", "--count", "0"], /positive count/);
+execute("metis-da", [...publication, "--all", "--timeout", "0s"], /timeout must be positive/);
 for (const binary of ["metis-da", "metis-executor"]) {
   execute(binary, ["tx", "status"], /required.*status-file/);
   execute(binary, ["tx", "report", "--config", "account.json"], /required.*nonce/);

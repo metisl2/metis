@@ -22,6 +22,7 @@ type broadcastObservation struct {
 }
 
 type inclusionObservation struct {
+	Publication blobRange
 	broadcastObservation
 	BlockHash          common.Hash
 	BlockNumber        uint64
@@ -56,9 +57,10 @@ type publicationObservation struct {
 	Authorization          common.Hash
 	Target                 da.SettlementTarget
 	Network                common.Hash
-	BatchHashes            []common.Hash `json:",omitempty"`
-	BlobHashes             []common.Hash `json:",omitempty"`
-	SignedVersions         []common.Hash `json:",omitempty"`
+	BatchHashes            []common.Hash             `json:"-"`
+	VersionedHash          common.Hash               `json:",omitzero"`
+	SignedRanges           map[common.Hash]blobRange `json:",omitempty"`
+	SignedVersions         []common.Hash             `json:",omitempty"`
 	BatchID                common.Hash
 	Index                  uint32
 	BatchBlobCount         int
@@ -74,8 +76,15 @@ type publicationObservation struct {
 	operatorRecoveryRequired bool
 }
 
+func (o *publicationObservation) bindIndex(hashes []common.Hash, preparedAt time.Time) {
+	o.BatchHashes = hashes
+	o.BatchBlobCount = len(hashes)
+	o.VersionedHash = hashes[o.Index]
+	o.PreparedAt = preparedAt
+}
+
 func (o *publicationObservation) key() string {
-	return fmt.Sprintf("publication/%s/%s/%s/%d", o.Network, o.Target.Key(), o.BatchID, o.Index)
+	return fmt.Sprintf("publication/%s/%s/%s/%03d", o.Network, o.Target.Key(), o.BatchID, o.Index)
 }
 
 func (o *publicationObservation) load(m *txmanager.Manager) error {
@@ -94,6 +103,15 @@ func (o *publicationObservation) load(m *txmanager.Manager) error {
 		return errors.New("publication task identity mismatch")
 	}
 	*o = stored
+	if o.VersionedHash != (common.Hash{}) {
+		data, e := m.Task(o.hashKey())
+		if e != nil {
+			return e
+		}
+		if e = json.Unmarshal(data, &o.BatchHashes); e != nil {
+			return e
+		}
+	}
 	// A crash can leave a proposed nonce without a signing request. Keep
 	// the consumed round until the journal confirms this task owns the new one.
 	if n := o.ProvisionalNonce; n != nil {
@@ -110,10 +128,38 @@ func (o *publicationObservation) load(m *txmanager.Manager) error {
 }
 
 func (o *publicationObservation) matches(p *txmanager.Publication) bool {
-	return p != nil && p.BatchID == o.BatchID && p.Index == o.Index && p.Target == o.Target.Key() && p.Network == o.Network && len(o.BlobHashes) == 1 && p.Commitment == o.BlobHashes[0]
+	return p != nil && p.BatchID == o.BatchID && p.Target == o.Target.Key() && p.Network == o.Network &&
+		o.Index >= p.Offset && int(o.Index-p.Offset) < len(p.VersionedHashes) && o.VersionedHash == p.VersionedHashes[o.Index-p.Offset]
+}
+
+func (o *publicationObservation) signedRange(hash common.Hash) blobRange {
+	if span, ok := o.SignedRanges[hash]; ok {
+		return span
+	}
+	return blobRange{o.Index, 1}
+}
+
+func (o *publicationObservation) hashKey() string { return "batch-hashes/" + o.BatchID.Hex() }
+
+// Persist the immutable index once per Batch, before any position can reference it.
+func (o *publicationObservation) saveHashes(m *txmanager.Manager) error {
+	if len(o.BatchHashes) == 0 {
+		return nil
+	}
+	if _, err := m.Task(o.hashKey()); !errors.Is(err, pebble.ErrNotFound) {
+		return err
+	}
+	b, err := json.Marshal(o.BatchHashes)
+	if err != nil {
+		return err
+	}
+	return m.SaveTask(o.hashKey(), b)
 }
 
 func (o *publicationObservation) save(m *txmanager.Manager) error {
+	if err := o.saveHashes(m); err != nil {
+		return err
+	}
 	b, err := json.Marshal(o)
 	if err != nil {
 		return err
@@ -121,12 +167,31 @@ func (o *publicationObservation) save(m *txmanager.Manager) error {
 	return m.SaveTask(o.key(), b)
 }
 
-func (o *publicationObservation) saveTracked(m *txmanager.Manager, active bool) error {
-	b, err := json.Marshal(o)
+func trackedPositions(positions []*publicationObservation, active bool) ([]txmanager.TrackedTask, error) {
+	updates := make([]txmanager.TrackedTask, 0, len(positions))
+	for _, o := range positions {
+		b, err := json.Marshal(o)
+		if err != nil {
+			return nil, err
+		}
+		updates = append(updates, txmanager.TrackedTask{Key: o.key(), Data: b, Active: active})
+	}
+	return updates, nil
+}
+
+func savePositions(m *txmanager.Manager, positions []*publicationObservation, active bool) error {
+	if err := positions[0].saveHashes(m); err != nil {
+		return err
+	}
+	updates, err := trackedPositions(positions, active)
 	if err != nil {
 		return err
 	}
-	return m.SaveTrackedTask(o.key(), b, active)
+	return m.SaveTrackedTasks(updates...)
+}
+
+func (o *publicationObservation) saveTracked(m *txmanager.Manager, active bool) error {
+	return savePositions(m, []*publicationObservation{o}, active)
 }
 
 func (o *publicationObservation) reconcile(receipt *types.Receipt) {

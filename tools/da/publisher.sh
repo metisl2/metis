@@ -8,5 +8,10 @@ publish_position() {
     "$METIS_DA_BIN" tx init --config "$cfg" || return 1
     touch "$work/$role.initialized"
   fi
-  "$METIS_DA_BIN" publisher publish "$batch" --config "$cfg" --permission "$work/publication-permit.json" --index "$index" | jq -er .carrierTxHash
+  local args=(--config "$cfg" --permission "$work/publication-permit.json")
+  if [[ $index == all ]]; then
+    "$METIS_DA_BIN" publisher publish "$batch" "${args[@]}" --all --timeout 30m
+  else
+    "$METIS_DA_BIN" publisher publish "$batch" "${args[@]}" --index "$index" | jq -er '.carriers[0].txHash'
+  fi
 }

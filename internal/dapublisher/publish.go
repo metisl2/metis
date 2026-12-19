@@ -38,48 +38,54 @@ func readPreparedManifest(ctx context.Context, base string, id common.Hash, inde
 	}
 	got, err := p.Manifest.ID()
 	if err != nil || got != id || p.Manifest.VerifyBlobHashes(p.BlobVersionedHashes) != nil ||
-		(network != (common.Hash{}) && p.Manifest.NetworkInstanceID != network) || uint64(index) >= uint64(len(p.BlobVersionedHashes)) {
-		return da.Prepared{}, errors.New("wrong prepared manifest or index")
+		(network != (common.Hash{}) && p.Manifest.NetworkInstanceID != network) {
+		return da.Prepared{}, errors.New("wrong prepared manifest")
+	}
+	if uint64(index) >= uint64(len(p.BlobVersionedHashes)) {
+		return da.Prepared{}, errInvalidRange
 	}
 	return p, nil
 }
 
-func readPublication(ctx context.Context, base string, p da.Prepared, index uint32) (*types.BlobTxSidecar, []byte, error) {
-	var blob kzg4844.Blob
-	b, err := preparedapi.ReadObject(ctx, fmt.Sprintf("%s/blobs/%d", base, index), len(blob))
-	if err != nil {
-		return nil, nil, err
+func readPublication(ctx context.Context, base string, p da.Prepared, offset uint32, count int) (*types.BlobTxSidecar, []byte, error) {
+	blobs := make([]kzg4844.Blob, count)
+	commitments := make([]kzg4844.Commitment, count)
+	for i := range blobs {
+		index := int(offset) + i
+		b, err := preparedapi.ReadObject(ctx, fmt.Sprintf("%s/blobs/%d", base, index), len(blobs[i]))
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(b) != len(blobs[i]) {
+			return nil, nil, errors.New("invalid blob extent")
+		}
+		copy(blobs[i][:], b)
+		commitments[i], err = kzg4844.BlobToCommitment(&blobs[i])
+		if err != nil {
+			return nil, nil, err
+		}
 	}
-	if len(b) != len(blob) {
-		return nil, nil, errors.New("invalid blob extent")
-	}
-	copy(blob[:], b)
-	c, err := kzg4844.BlobToCommitment(&blob)
-	if err != nil {
-		return nil, nil, err
-	}
-	sidecar := types.NewBlobTxSidecar(types.BlobSidecarVersion0, []kzg4844.Blob{blob}, []kzg4844.Commitment{c}, nil)
-	hashes := sidecar.BlobHashes()
-	if hashes[0] != p.BlobVersionedHashes[index] {
+	sidecar := types.NewBlobTxSidecar(types.BlobSidecarVersion0, blobs, commitments, nil)
+	if !slices.Equal(sidecar.BlobHashes(), p.BlobVersionedHashes[offset:int(offset)+count]) {
 		return nil, nil, errors.New("prepared blob differs from indexed hash")
 	}
-	if err = sidecar.ToV1(); err != nil {
+	if err := sidecar.ToV1(); err != nil {
 		return nil, nil, err
+	}
+	data, err := publicationData(p.Manifest, p.BlobVersionedHashes, offset, count)
+	return sidecar, data, err
+}
+
+func publicationData(m da.BatchManifest, hashes []common.Hash, offset uint32, count int) ([]byte, error) {
+	proof, err := da.BlobRangeProof(hashes, int(offset), count)
+	if err != nil {
+		return nil, err
 	}
 	contract, err := registryABI()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	// A signed slice can be retried unchanged if a reorg removes the initial registration.
-	rangeProof, err := da.BlobRangeProof(p.BlobVersionedHashes, int(index), 1)
-	if err != nil {
-		return nil, nil, err
-	}
-	data, err := contract.Pack(publishDAMethod, p.Manifest.Packed(), index, rangeProof)
-	if err != nil {
-		return nil, nil, err
-	}
-	return sidecar, data, nil
+	return contract.Pack(publishDAMethod, m.Packed(), offset, proof)
 }
 
 // verifySigningEndpoint pins contract reads to the signing endpoint's header.
@@ -153,7 +159,7 @@ type frozenPosition struct {
 	registry common.Address
 	batch    common.Hash
 	index    uint32
-	hashes   []common.Hash
+	hash     common.Hash
 }
 
 // publicationIndex maps the frozen Batch position to the claimed transaction index.
@@ -179,7 +185,21 @@ func (p frozenPosition) registeredReceipt(event abi.Event, receipt *types.Receip
 		if err != nil {
 			return false, err
 		}
-		if covered && uint64(count) == uint64(len(hashes)) && hashes[index] == p.hashes[0] {
+		if covered && uint64(count) == uint64(len(hashes)) && hashes[index] == p.hash {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// A local success must authenticate the whole frozen slice, including its exact offset.
+func (p frozenPosition) localReceipt(event abi.Event, receipt *types.Receipt, span blobRange) (bool, error) {
+	for _, log := range receipt.Logs {
+		relative, count, covered, err := p.publicationIndex(event, log)
+		if err != nil {
+			return false, err
+		}
+		if covered && p.index-relative == span.Offset && count == span.Count {
 			return true, nil
 		}
 	}
@@ -210,14 +230,10 @@ func canonicalReceipt(ctx context.Context, client *ethclient.Client, hash common
 	return receipt, nil
 }
 
-func (a *account) findRegistration(ctx context.Context, o *publicationObservation, head *types.Header) (*types.Receipt, error) {
-	p := frozenPosition{o.Target.Address, o.BatchID, o.Index, o.BlobHashes}
+func (a *account) lookupCarrier(ctx context.Context, o *publicationObservation, head *types.Header) (*types.Receipt, error) {
+	p := frozenPosition{o.Target.Address, o.BatchID, o.Index, o.VersionedHash}
 	contract, err := registryABI()
 	if err != nil {
-		return nil, err
-	}
-	registered, err := p.publicationAtHead(ctx, a.client, contract, head)
-	if err != nil || !registered {
 		return nil, err
 	}
 	s, err := a.resumeSearch(ctx, o, head)
@@ -269,7 +285,7 @@ func (a *account) knownRegistration(ctx context.Context, o *publicationObservati
 			// The local signature already commits to the frozen Blob.
 			receipt, err = canonicalReceipt(ctx, a.client, o.SignedVersions[i])
 			if receipt != nil && err == nil && receipt.BlockNumber.Cmp(number) <= 0 {
-				ok, e := p.registeredReceipt(event, receipt, o.BlobHashes)
+				ok, e := p.localReceipt(event, receipt, o.signedRange(receipt.TxHash))
 				if e != nil || ok {
 					return receipt, e
 				}
@@ -416,20 +432,24 @@ func (p frozenPosition) carrierReceipt(ctx context.Context, client *ethclient.Cl
 	return receipt, nil
 }
 
-func (p frozenPosition) publicationAtHead(ctx context.Context, client *ethclient.Client, contract abi.ABI, head *types.Header) (bool, error) {
-	query, err := contract.Pack("publishedBitmap", p.batch)
+func (a *account) bitmap(ctx context.Context, o *publicationObservation, head *types.Header) (*big.Int, error) {
+	contract, err := registryABI()
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	raw, err := client.CallContractAtHash(ctx, ethereum.CallMsg{To: &p.registry, Data: query}, head.Hash())
+	query, err := contract.Pack("publishedBitmap", o.BatchID)
 	if err != nil {
-		return false, err
+		return nil, err
+	}
+	raw, err := a.client.CallContractAtHash(ctx, ethereum.CallMsg{To: &o.Target.Address, Data: query}, head.Hash())
+	if err != nil {
+		return nil, err
 	}
 	values, err := contract.Unpack("publishedBitmap", raw)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	return values[0].(*big.Int).Bit(int(p.index)) == 1, nil
+	return values[0].(*big.Int), nil
 }
 
 func (a *account) archivePublication(ctx context.Context, archives dastore.Archives, tx *types.Transaction) error {
@@ -438,21 +458,23 @@ func (a *account) archivePublication(ctx context.Context, archives dastore.Archi
 	if err != nil {
 		return err
 	}
-	signed := sidecar.Blobs[0][:]
-	if _, err = dastore.DecodeBlob(signed, o.BatchHashes[o.Index]); err != nil {
-		return fmt.Errorf("signed Batch %s Blob %d: %w", o.BatchID, o.Index, err)
+	for j := range sidecar.Blobs {
+		index := int(o.Index) + j
+		if _, err = dastore.DecodeBlob(sidecar.Blobs[j][:], o.BatchHashes[index]); err != nil {
+			return fmt.Errorf("signed Batch %s Blob %d: %w", o.BatchID, index, err)
+		}
 	}
 	base := strings.TrimRight(a.Prepared, "/") + "/batches/" + o.BatchID.Hex()
 	return archives.Archive(ctx, m, o.BatchID, o.BatchHashes, func(ctx context.Context, i int) ([]byte, error) {
-		if i == int(o.Index) {
-			return signed, nil
+		if j := i - int(o.Index); j >= 0 && j < len(sidecar.Blobs) {
+			return sidecar.Blobs[j][:], nil
 		}
 		if a.Prepared == "" {
 			return nil, preparedapi.ErrNotAvailable
 		}
 		read, cancel := context.WithTimeout(ctx, a.manager.Policy.RPCTimeout)
 		defer cancel()
-		return preparedapi.ReadObject(read, fmt.Sprintf("%s/blobs/%d", base, i), len(signed))
+		return preparedapi.ReadObject(read, fmt.Sprintf("%s/blobs/%d", base, i), len(kzg4844.Blob{}))
 	})
 }
 
@@ -479,13 +501,14 @@ func frozenPublication(tx *types.Transaction, id common.Hash, index uint32, hash
 	}
 	got, err := m.ID()
 	sidecar := tx.BlobTxSidecar()
-	if err != nil || got != id || args[1].(uint32) != index ||
-		m.VerifyBlobHashes(hashes) != nil || uint64(index) >= uint64(len(hashes)) || sidecar == nil || len(sidecar.Blobs) != 1 ||
-		len(tx.BlobHashes()) != 1 || tx.BlobHashes()[0] != hashes[index] {
+	count := len(tx.BlobHashes())
+	if err != nil || got != id || args[1].(uint32) != index || m.VerifyBlobHashes(hashes) != nil ||
+		count == 0 || int(index)+count > len(hashes) || sidecar == nil || len(sidecar.Blobs) != count ||
+		!slices.Equal(tx.BlobHashes(), hashes[index:int(index)+count]) {
 		return m, nil, errors.New("signed publication differs from frozen Batch")
 	}
-	proof, err := da.BlobRangeProof(hashes, int(index), 1)
-	if err != nil || !slices.EqualFunc(proof, args[2].([][32]byte), func(a common.Hash, b [32]byte) bool { return a == b }) {
+	expected, err := publicationData(m, hashes, index, count)
+	if err != nil || !bytes.Equal(data, expected) {
 		return m, nil, errors.New("signed range proof differs from frozen Batch")
 	}
 	return m, sidecar, nil

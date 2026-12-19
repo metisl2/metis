@@ -11,7 +11,7 @@ const reader = createPublicClient({ transport: http(execution), cacheTime: 0 });
 const abi = JSON.parse(readFileSync("contracts/out/L1Settlement.sol/L1Settlement.json")).abi;
 const replicas = process.env.METIS_DA_ARCHIVE_CONFIG;
 const publisher = join(work, "publisher.account.json");
-const publish = (source, key = publisher, archive = replicas, id = batch) => {
+const runPublisher = (source, key, archive, id, count, measure = false) => {
   const result = execFileSync(
     join(work, "publish.test"),
     ["-test.run", "^TestPublishDevelopmentEL$"],
@@ -21,6 +21,8 @@ const publish = (source, key = publisher, archive = replicas, id = batch) => {
         METIS_DA_ARCHIVE_CONFIG: archive,
         METIS_DA_ANVIL_ROUTE: join(work, "route.json"),
         METIS_DA_ANVIL_BATCH: id,
+        METIS_DA_ANVIL_COUNT: String(count),
+        METIS_DA_ANVIL_MEASURE: measure ? "1" : "",
         METIS_DA_ANVIL_PREPARED: source,
         METIS_DA_ANVIL_CONFIG: key,
         METIS_DA_ANVIL_PERMISSION: join(work, "publication-permit.json"),
@@ -30,12 +32,18 @@ const publish = (source, key = publisher, archive = replicas, id = batch) => {
   )
     .split("\n")
     .map((line) => (line.startsWith("{") ? JSON.parse(line) : {}))
-    .find((r) => r.carrierTxHash);
+    .find((r) => r.carriers?.length);
   assert.equal(result.batchID, id);
-  assert.equal(result.index, 0);
+  assert.equal(result.offset, 0);
+  assert.equal(result.covered, count);
   const status = JSON.parse(readFileSync(JSON.parse(readFileSync(key)).StatusFile));
   assert.equal(result.accountPending, status.pendingNonces > 0 || Boolean(status.frozen));
-  return result.carrierTxHash;
+  return result;
+};
+const publish = (source, key = publisher, archive = replicas, id = batch) => {
+  const result = runPublisher(source, key, archive, id, id === batch ? 1 : 6);
+  assert.equal(result.carriers.length, 1);
+  return result.carriers[0].txHash;
 };
 // Each failed call exits the process. Verify both the durable send count
 // and the EL pending nonce before restarting with both archives available.
@@ -72,6 +80,56 @@ const archiveGate = async (source, expectedAttempts) => {
   }
   return signed.at(-1);
 };
+// Use identical frozen data and the same Osaka state. Warm the required replicas
+// once and isolate the three experimental account journals from reorg recovery.
+const measurements = [];
+for (const limit of [0, 1, 6]) {
+  const saved = await reader.request({ method: "evm_snapshot" });
+  const config = join(work, "compare-" + limit + ".json");
+  const account = JSON.parse(readFileSync(publisher));
+  account.JournalRoot = join(work, "journal-" + limit);
+  account.StatusFile = join(work, "status-" + limit + ".json");
+  account.MaxBlobsPerTx = limit;
+  writeFileSync(config, JSON.stringify(account));
+  const result = runPublisher(url, config, replicas, nextBatch, 9, true);
+  assert.equal(result.SigningAttempts, limit === 1 ? 9 : 2);
+  assert.deepEqual(
+    result.carriers.map((c) => c.count),
+    limit === 1 ? Array(9).fill(1) : [6, 3],
+  );
+  let gas = 0,
+    blobGas = 0,
+    bytes = 0;
+  for (const c of result.carriers) {
+    const tx = await reader.getTransaction({ hash: c.txHash });
+    const receipt = await reader.getTransactionReceipt({ hash: c.txHash });
+    assert.equal(receipt.status, "success");
+    assert.equal(tx.blobVersionedHashes.length, c.count);
+    gas += Number(receipt.gasUsed);
+    blobGas += Number(receipt.blobGasUsed);
+    bytes += (tx.input.length - 2) / 2;
+  }
+  assert.equal(blobGas, 9 * 131072);
+  assert.equal(
+    await reader.readContract({ address, abi, functionName: "publishedBitmap", args: [nextBatch] }),
+    511n,
+  );
+  assert.equal(await reader.request({ method: "evm_revert", params: [saved] }), true);
+  if (!limit) continue;
+  const replay = await reader.request({ method: "evm_snapshot" });
+  for (let j = 0; j < result.carriers.length; j++) await reader.request({ method: "evm_mine" });
+  const recovered = runPublisher("http://127.0.0.1:0", config, replicas, nextBatch, 9, true);
+  assert.deepEqual(
+    recovered.carriers.map((c) => c.txHash),
+    result.carriers.map((c) => c.txHash),
+  );
+  assert.equal(recovered.SigningAttempts, result.SigningAttempts);
+  assert.equal(await reader.request({ method: "evm_revert", params: [replay] }), true);
+  measurements.push({ limit, gas, blobGas, bytes, recoveryMS: recovered.WallMS, ...result });
+}
+assert.ok(measurements[0].gas > measurements[1].gas);
+assert.ok(measurements[0].bytes > measurements[1].bytes);
+writeFileSync(join(work, "publisher-comparison.json"), JSON.stringify(measurements, null, 2));
 const snapshot = await reader.request({ method: "evm_snapshot" });
 const firstSigned = await archiveGate(url, [0]);
 const hash = publish(url);
@@ -122,7 +180,9 @@ assert.equal(rewound.pendingNonces, 2);
 assert.equal(rewound.pending.Versions[0].Hash, hash);
 assert.equal(BigInt(rewound.dailyRemainingWei) + BigInt(rewound.reservedWei), daily);
 const risks = [firstTx, secondTx].map(
-  (tx) => tx.gas * tx.maxFeePerGas + 131072n * tx.maxFeePerBlobGas,
+  (tx) =>
+    tx.gas * tx.maxFeePerGas +
+    131072n * BigInt(tx.blobVersionedHashes.length) * tx.maxFeePerBlobGas,
 );
 assert.equal(BigInt(rewound.reservedWei), risks[0] + risks[1]);
 // Reconcile the peer's orphan even though it has no signed sidecar to replay.

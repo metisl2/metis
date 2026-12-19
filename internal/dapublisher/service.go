@@ -12,15 +12,17 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/params"
 
-	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/prepared"
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/txmanager"
@@ -32,19 +34,22 @@ type envelope struct {
 	Network, Route string
 }
 
+func (t Task) filename() string {
+	return fmt.Sprintf("%s-%d-%d.json", t.BatchID, t.Index, t.span().Count)
+}
 func Enqueue(out io.Writer, file string, t Task) error {
 	c, err := jsonfile.Strict[Configuration](file)
 	if err != nil {
 		return err
 	}
-	if c.TaskDirectory == "" || c.Domain.Validate() != nil || !c.Domain.AllowReorg || c.Network == "" || c.Route == "" || t.BatchID == (common.Hash{}) || t.Index >= da.MaxBatchBlobs {
+	if c.TaskDirectory == "" || c.Domain.Validate() != nil || !c.Domain.AllowReorg || c.Network == "" || c.Route == "" || !t.valid() || t.All || c.MaxBlobsPerTx > params.BlobTxMaxBlobs {
 		return errors.New("invalid task configuration")
 	}
 	if err = os.MkdirAll(c.TaskDirectory, 0700); err != nil {
 		return err
 	}
 	e := envelope{t, c.Domain, c.Network, c.Route}
-	path := filepath.Join(c.TaskDirectory, fmt.Sprintf("%s-%d.json", t.BatchID, t.Index))
+	path := filepath.Join(c.TaskDirectory, t.filename())
 	b, err := json.Marshal(e)
 	if err != nil {
 		return err
@@ -78,47 +83,53 @@ func Enqueue(out io.Writer, file string, t Task) error {
 	return json.NewEncoder(out).Encode(struct{ Queued Task }{t})
 }
 
-func (a *account) ingest() error {
+func (a *account) ingest(ctx context.Context) error {
 	if err := os.MkdirAll(a.TaskDirectory, 0700); err != nil {
 		return err
 	}
-	dir, err := os.Open(a.TaskDirectory)
+	entries, err := os.ReadDir(a.TaskDirectory)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = dir.Close() }()
+	// Resume after the last file checked, even if Prepared stalled. A slow
+	// range must not monopolize the next round or block a pending nonce.
+	start := sort.Search(len(entries), func(i int) bool { return entries[i].Name() > a.queueAfter })
 	var permission Permission
 	var waiting error
-	for {
-		names, err := dir.Readdirnames(32)
-		if len(names) == 0 && errors.Is(err, io.EOF) {
-			return waiting
+	var accepted *intake
+	for i := range min(32, len(entries)) {
+		name := entries[(start+i)%len(entries)].Name()
+		a.queueAfter = name
+		if !strings.HasSuffix(name, ".json") {
+			continue
 		}
-		if err != nil && !errors.Is(err, io.EOF) {
+		err = a.acceptTask(ctx, name, &permission)
+		switch {
+		case err == nil:
+			accepted = a.intake
+		case errors.Is(err, errOutsidePermission), prepared.TemporarilyUnavailable(err):
+			waiting = err
+		default:
 			return err
 		}
-		for _, name := range names {
-			if !strings.HasSuffix(name, ".json") {
-				continue
-			}
-
-			err = a.acceptTask(name, &permission)
-			if errors.Is(err, errOutsidePermission) {
-				waiting = err
-				continue
-			}
-			return err
+		if ctx.Err() != nil {
+			break
 		}
 	}
+	if accepted != nil {
+		a.intake = accepted
+		return nil
+	}
+	return waiting
 }
 
 var errOutsidePermission = errors.New("publication position outside permission")
 
-func (a *account) acceptTask(name string, permission *Permission) error {
+func (a *account) acceptTask(ctx context.Context, name string, permission *Permission) error {
 	path := filepath.Join(a.TaskDirectory, name)
 	e, err := jsonfile.Strict[envelope](path)
 	a.intake = &intake{Task: e.Task, State: "waiting"}
-	if err != nil || !reflect.DeepEqual(e.Domain, a.Domain) || e.Network != a.Network || e.Route != a.Route || e.BatchID == (common.Hash{}) || e.Index >= da.MaxBatchBlobs || name != fmt.Sprintf("%s-%d.json", e.BatchID, e.Index) {
+	if err != nil || !reflect.DeepEqual(e.Domain, a.Domain) || e.Network != a.Network || e.Route != a.Route || !e.valid() || e.All || name != e.filename() {
 		a.intake.State = "rejected"
 		if err = os.Rename(path, path+".rejected"); err != nil {
 			return err
@@ -132,15 +143,15 @@ func (a *account) acceptTask(name string, permission *Permission) error {
 				return err
 			}
 		}
-		if !permission.covers(e.Index) {
+		if !permission.covers(e.Index) || !permission.covers(e.span().end()-1) {
 			return errOutsidePermission
 		}
 	}
-	o := publicationObservation{BatchID: e.BatchID, Index: e.Index, Publisher: a.Domain.Sender, Target: a.view.SettlementTarget, Network: a.view.Network}
-	if err = o.load(a.manager); err != nil {
-		return err
-	}
-	if err = o.saveTracked(a.manager, true); err != nil {
+	if err := a.trackRequest(ctx, &e.Task); err != nil {
+		if errors.Is(err, errInvalidRange) {
+			a.intake.State = "rejected"
+			return errors.Join(err, os.Rename(path, path+".rejected"))
+		}
 		return err
 	}
 	a.intake.State = "accepted"
@@ -156,6 +167,9 @@ func loadAccount(file, permit string) (*account, error) {
 }
 
 func configuredAccount(c Configuration, permit string) (*account, error) {
+	if c.MaxBlobsPerTx > params.BlobTxMaxBlobs {
+		return nil, errors.New("MaxBlobsPerTx exceeds Ethereum transaction limit")
+	}
 	if c.Network == "" || c.Route == "" {
 		return nil, errors.New("missing approved network or route")
 	}
@@ -180,13 +194,8 @@ func (a *account) run(ctx context.Context, out io.Writer, t *Task) error {
 	if t == nil && a.TaskDirectory == "" {
 		return errors.New("missing TaskDirectory")
 	}
-	if t != nil {
-		if t.BatchID == (common.Hash{}) || t.Index >= da.MaxBatchBlobs || a.permit == "" {
-			return errors.New("batch and permission required")
-		}
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 5*time.Minute)
-		defer cancel()
+	if t != nil && (!t.valid() || a.permit == "") {
+		return errors.New("batch and permission required")
 	}
 	defer a.close()
 	if err := a.open(ctx, false); err != nil {
@@ -214,6 +223,7 @@ func (a *account) run(ctx context.Context, out io.Writer, t *Task) error {
 
 func (a *account) poll(ctx context.Context, out io.Writer, t *Task, monitor *telemetry.Worker) error {
 	var after string
+	a.result = nil
 	for {
 		err := a.round(ctx, t, &after, monitor)
 
@@ -222,7 +232,7 @@ func (a *account) poll(ctx context.Context, out io.Writer, t *Task, monitor *tel
 		}
 		if t != nil {
 			if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				_ = json.NewEncoder(out).Encode(map[string]string{"state": "pending"})
+				a.pending(out, *t)
 				return context.DeadlineExceeded
 			}
 			switch {
@@ -230,8 +240,8 @@ func (a *account) poll(ctx context.Context, out io.Writer, t *Task, monitor *tel
 				continue
 			case errors.Is(err, txmanager.ErrNewView), errors.Is(err, l1source.ErrReferencePending):
 				// Give a lagging RPC time to catch up before resampling.
-			case err != nil || a.task != nil && a.task.Included != nil:
-				return a.publishResult(out, *t, err)
+			case err != nil || a.result != nil && a.result.State == "included":
+				return a.publishResult(out, t, err)
 			}
 		}
 		delay := a.manager.Policy.PollInterval
@@ -241,7 +251,7 @@ func (a *account) poll(ctx context.Context, out io.Writer, t *Task, monitor *tel
 		select {
 		case <-ctx.Done():
 			if t != nil {
-				_ = json.NewEncoder(out).Encode(map[string]string{"state": "pending"})
+				a.pending(out, *t)
 				return ctx.Err()
 			}
 			return nil
@@ -251,10 +261,21 @@ func (a *account) poll(ctx context.Context, out io.Writer, t *Task, monitor *tel
 }
 
 func (a *account) publishStatus(monitor *telemetry.Worker, err error) error {
+	var covered, missing []uint32
+	if len(a.positions) > 1 {
+		for _, o := range a.positions {
+			if o.Included != nil {
+				covered = append(covered, o.Index)
+			} else {
+				missing = append(missing, o.Index)
+			}
+		}
+	}
 	task, e := json.Marshal(struct {
 		*publicationObservation
-		Intake *intake `json:",omitempty"`
-	}{a.task, a.intake})
+		Covered, Missing []uint32 `json:",omitempty"`
+		Intake           *intake  `json:",omitempty"`
+	}{a.task, covered, missing, a.intake})
 	if e != nil {
 		return e
 	}
@@ -270,11 +291,11 @@ func (a *account) publishStatus(monitor *telemetry.Worker, err error) error {
 	return monitor.Publish(a.manager, a.DailyBudgetWei, a.BalanceWarningWei, task, enabled, reason)
 }
 
-func (a *account) publishResult(out io.Writer, t Task, err error) error {
+func (a *account) publishResult(out io.Writer, t *Task, err error) error {
 	if err != nil {
 		var timeout interface{ Timeout() bool }
 		if errors.As(err, &timeout) && timeout.Timeout() {
-			_ = json.NewEncoder(out).Encode(map[string]string{"state": "pending"})
+			a.pending(out, *t)
 		}
 		return err
 	}
@@ -283,18 +304,16 @@ func (a *account) publishResult(out io.Writer, t Task, err error) error {
 	if e != nil {
 		return e
 	}
-	return json.NewEncoder(out).Encode(struct {
-		BatchID common.Hash `json:"batchID"`
-		Index   uint32      `json:"index"`
-		Carrier common.Hash `json:"carrierTxHash"`
-		Pending bool        `json:"accountPending"`
-	}{t.BatchID, t.Index, a.task.Included.TxHash, snapshot.Pending != 0 || snapshot.Frozen != nil})
+	a.result.AccountPending = snapshot.Pending != 0 || snapshot.Frozen != nil
+	return json.NewEncoder(out).Encode(a.result)
 }
 
 func (a *account) round(parent context.Context, t *Task, after *string, monitor *telemetry.Worker) (result error) {
 	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
 	defer cancel()
 	a.task = nil
+	a.positions = nil
+	a.resident = t == nil
 	if err := a.sample(ctx); err != nil {
 		return err
 	}
@@ -317,13 +336,32 @@ func (a *account) round(parent context.Context, t *Task, after *string, monitor 
 		err := observer.process(ctx, task, n, reconcileErr, txmanager.Operation{})
 		if a.task == nil {
 			a.task = observer.task
+			a.positions = observer.positions
 		}
 		return err
 	}
 	if t != nil {
-		return process(ctx, *t, false)
+		target, err := a.nextRequested(ctx, t, n, reconcileErr)
+		if err != nil || target == nil {
+			return err
+		}
+		if err = process(ctx, *target, false); err != nil {
+			return err
+		}
+		if t.span().Count == 1 && a.task != nil && a.task.Index == t.Index && a.task.Included != nil {
+			a.result.Missing = nil
+			a.result.add(a.task)
+			a.result.State = "included"
+		}
+		return nil
 	}
-	ingestErr := a.ingest()
+	return a.runQueued(parent, ctx, after, n, reconcileErr, process)
+}
+
+func (a *account) runQueued(parent, ctx context.Context, after *string, n uint64, reconcileErr error, process func(context.Context, Task, bool) error) (result error) {
+	intakeCtx, cancel := context.WithTimeout(ctx, a.manager.Policy.RPCTimeout)
+	ingestErr := a.ingest(intakeCtx)
+	cancel()
 	defer func() { result = errors.Join(ingestErr, result) }()
 	var primaryErr error
 	var occupied bool
@@ -336,18 +374,25 @@ func (a *account) round(parent context.Context, t *Task, after *string, monitor 
 				// A different target blocks spending, not finality checks.
 				primaryErr = txmanager.ErrBusy
 			} else {
-				primaryErr = process(ctx, Task{p.BatchID, p.Index}, false)
+				primaryErr = process(ctx, Task{BatchID: p.BatchID, Index: p.Offset}, false)
 			}
 		} else if err != nil && !errors.Is(err, pebble.ErrNotFound) {
 			return err
 		}
+	}
+	// Observing the next unsent interval during a stalled nonce must not
+	// advance the send cursor through the middle of that interval.
+	if occupied {
+		after = &a.watchAfter
 	}
 	key, err := a.manager.NextTask(*after)
 	if err != nil || key == "" {
 		return errors.Join(primaryErr, reconcileErr, err)
 	}
 	*after = key
-	if a.task != nil && key == a.task.key() {
+	// An error on an early member can leave later members unobserved.
+	// Let them use the independent rotation window in that case.
+	if a.task != nil && (key == a.task.key() || primaryErr == nil && slices.ContainsFunc(a.positions, func(o *publicationObservation) bool { return key == o.key() })) {
 		return primaryErr
 	}
 	raw, err := a.manager.Task(key)
@@ -366,9 +411,13 @@ func (a *account) round(parent context.Context, t *Task, after *string, monitor 
 		// Only the priority task may sign or broadcast in this round.
 		// Coverage and finality each get a fresh RPC window even after
 		// the send deadline expires. Shutdown still cancels both.
-		return errors.Join(primaryErr, process(parent, Task{o.BatchID, o.Index}, true))
+		return errors.Join(primaryErr, process(parent, Task{BatchID: o.BatchID, Index: o.Index}, true))
 	}
-	return process(ctx, Task{o.BatchID, o.Index}, false)
+	err = process(ctx, Task{BatchID: o.BatchID, Index: o.Index}, false)
+	if len(a.positions) > 1 {
+		*after = a.positions[len(a.positions)-1].key()
+	}
+	return err
 }
 
 func Transaction(ctx context.Context, out io.Writer, file, permit string, op txmanager.Operation) error {
@@ -484,7 +533,7 @@ func (a *account) preview(ctx context.Context, out io.Writer, op txmanager.Opera
 	a.manual = true
 	a.acknowledgeDuplicate = op.AcknowledgeDuplicate
 	a.action = r.ManualAction(op.Action)
-	a.task = &publicationObservation{Network: pub.Network, Target: a.view.SettlementTarget, Publisher: a.Domain.Sender, BatchID: pub.BatchID, Index: pub.Index}
+	a.task = &publicationObservation{Network: pub.Network, Target: a.view.SettlementTarget, Publisher: a.Domain.Sender, BatchID: pub.BatchID, Index: pub.Offset}
 	if err := a.task.load(m); err != nil {
 		return err
 	}
@@ -492,6 +541,9 @@ func (a *account) preview(ctx context.Context, out io.Writer, op txmanager.Opera
 		return txmanager.ErrBusy
 	}
 	a.task.adopt(op.Nonce, r)
+	if err := a.restoreGroup(op.Nonce, r); err != nil {
+		return err
+	}
 	if err := a.observe(ctx, a.task); err != nil {
 		return err
 	}
@@ -511,9 +563,10 @@ func (a *account) preview(ctx context.Context, out io.Writer, op txmanager.Opera
 		Record                  txmanager.PublicRecord
 		FeeWei, TipWei, BlobWei string
 		Reservation             *txmanager.Reservation
+		Covered                 []uint32
 		DuplicateSpend          bool
 		SignatureOnly           bool `json:",omitempty"`
-	}{r.Public(), tx.GasFeeCap().String(), tx.GasTipCap().String(), tx.BlobGasFeeCap().String(), risk, a.task.Included != nil, a.signatureOnly})
+	}{r.Public(), tx.GasFeeCap().String(), tx.GasTipCap().String(), tx.BlobGasFeeCap().String(), risk, a.duplicates, len(a.duplicates) > 0, a.signatureOnly})
 }
 
 func (a *account) applyTransaction(ctx context.Context, out io.Writer, op txmanager.Operation) error {
@@ -549,7 +602,7 @@ func (a *account) applyTransaction(ctx context.Context, out io.Writer, op txmana
 	if n != op.Nonce || p == nil || p.Target != a.view.Key() || p.Network != a.view.Network {
 		return txmanager.ErrBusy
 	}
-	if err = a.process(ctx, Task{p.BatchID, p.Index}, n, nil, op); err != nil {
+	if err = a.process(ctx, Task{BatchID: p.BatchID, Index: p.Offset}, n, nil, op); err != nil {
 		return err
 	}
 	return json.NewEncoder(out).Encode(struct {
@@ -566,14 +619,29 @@ func (a *account) observeExternal(ctx context.Context, r txmanager.Record) error
 	if p.Target != a.view.Key() || p.Network != a.view.Network {
 		return txmanager.ErrBusy
 	}
-	o := publicationObservation{Network: p.Network, Target: a.view.SettlementTarget, Publisher: a.Domain.Sender, BatchID: p.BatchID, Index: p.Index}
-	if e := o.load(a.manager); e != nil {
-		return e
+	positions, err := a.observePublication(ctx, p)
+	if err != nil {
+		return err
 	}
-	if e := a.observe(ctx, &o); e != nil {
-		return e
+	return savePositions(a.manager, positions, true)
+}
+
+func (a *account) observePublication(ctx context.Context, p *txmanager.Publication) ([]*publicationObservation, error) {
+	positions := make([]*publicationObservation, len(p.VersionedHashes))
+	for j := range positions {
+		o := a.position(p.BatchID, p.Offset+uint32(j))
+		if err := o.load(a.manager); err != nil {
+			return nil, err
+		}
+		if !o.matches(p) {
+			return nil, txmanager.ErrBusy
+		}
+		if err := a.observe(ctx, o); err != nil {
+			return nil, err
+		}
+		positions[j] = o
 	}
-	return o.save(a.manager)
+	return positions, nil
 }
 
 func (a *account) retire(ctx context.Context, out io.Writer, op txmanager.Operation, r txmanager.Record) error {
@@ -581,50 +649,50 @@ func (a *account) retire(ctx context.Context, out io.Writer, op txmanager.Operat
 	if p == nil || p.Target != a.view.Key() || p.Network != a.view.Network {
 		return txmanager.ErrBusy
 	}
-	o := publicationObservation{BatchID: p.BatchID, Index: p.Index, Publisher: a.Domain.Sender, Network: p.Network, Target: a.view.SettlementTarget}
-	if err := o.load(a.manager); err != nil {
-		return err
-	}
-	// Target binds the lowest journal nonce and expected signed hash.
-	// A reorg may have left the observation on a different round.
-	if !o.matches(p) {
-		return txmanager.ErrBusy
-	}
-	if err := a.observe(ctx, &o); err != nil {
-		return err
-	}
-	if o.Included == nil {
-		return errors.New("retirement requires verified external coverage")
-	}
-	// Detach only the retired round. Its predecessor still constrains
-	// renewal and can become payable again after a reorg.
-	o.SignedVersions = slices.DeleteFunc(o.SignedVersions, func(hash common.Hash) bool {
-		return slices.ContainsFunc(r.Versions, func(v txmanager.Version) bool { return v.Hash == hash })
-	})
-	o.Nonce, o.LatestNonce = nil, nil
-	o.Authorization = common.Hash{}
-	if count := len(o.PreviousNonces); count > 0 {
-		prior := o.PreviousNonces[count-1]
-		record, err := a.manager.Record(prior)
-		if err != nil {
-			return err
-		}
-		if !o.matches(record.Intent.Publication) {
-			return txmanager.ErrBusy
-		}
-		o.PreviousNonces = o.PreviousNonces[:count-1]
-		o.adopt(prior, record)
-	}
-	task, err := json.Marshal(o)
+	positions, err := a.observePublication(ctx, p)
 	if err != nil {
 		return err
 	}
-	if err = a.manager.RetireUnexposed(ctx, a.client, txmanager.View{Block: a.view.Head}, op, o.Included.TxHash, o.key(), task); err != nil {
+	carriers := make([]common.Hash, len(positions))
+	for j, o := range positions {
+		if o.Included == nil {
+			return errors.New("retirement requires verified external coverage")
+		}
+		carriers[j] = o.Included.TxHash
+		// Detach only the retired round. Its predecessor still constrains
+		// renewal and can become payable again after a reorg.
+		o.SignedVersions = slices.DeleteFunc(o.SignedVersions, func(hash common.Hash) bool {
+			remove := slices.ContainsFunc(r.Versions, func(v txmanager.Version) bool { return v.Hash == hash })
+			if remove {
+				delete(o.SignedRanges, hash)
+			}
+			return remove
+		})
+		o.Nonce, o.LatestNonce = nil, nil
+		o.Authorization = common.Hash{}
+		if count := len(o.PreviousNonces); count > 0 {
+			prior := o.PreviousNonces[count-1]
+			record, err := a.manager.Record(prior)
+			if err != nil {
+				return err
+			}
+			if !o.matches(record.Intent.Publication) {
+				return txmanager.ErrBusy
+			}
+			o.PreviousNonces = o.PreviousNonces[:count-1]
+			o.adopt(prior, record)
+		}
+	}
+	updates, err := trackedPositions(positions, true)
+	if err != nil {
+		return err
+	}
+	if err = a.manager.RetireUnexposed(ctx, a.client, txmanager.View{Block: a.view.Head}, op, carriers, updates); err != nil {
 		return err
 	}
 	return json.NewEncoder(out).Encode(struct {
-		Retired bool
-		Carrier common.Hash
-		Record  txmanager.PublicRecord
-	}{op.Apply, o.Included.TxHash, r.Public()})
+		Retired  bool
+		Carriers []common.Hash
+		Record   txmanager.PublicRecord
+	}{op.Apply, carriers, r.Public()})
 }

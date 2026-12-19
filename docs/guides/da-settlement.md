@@ -4,7 +4,7 @@
 
 ### Prepare the publication inputs
 
-Run from the repository root with `curl` and `jq`. The Builder follows a running node. The Publisher uses a separate terminal and sends an Ethereum transaction for one Blob position.
+Run from the repository root with `curl` and `jq`. The Builder follows a running node. The Publisher uses a separate terminal and can publish consecutive positions of a frozen Batch in one Ethereum transaction.
 
 | Input | Source |
 | --- | --- |
@@ -17,7 +17,7 @@ Run from the repository root with `curl` and `jq`. The Builder follows a running
 
 Match the Settlement and HistoryRegistry proxy addresses and runtime CodeHashes, Metis network, SettlementInstanceID, history instance, history version and Ethereum chain to the approved deployment. Keep the initial implementations, their code hashes, ProxyAdmin and upgrade owner in the deployment audit. A compatible implementation upgrade preserves the route. The approved governance controls implementation code, dependencies, permissions, storage layout and historical semantics. Historical proofs authenticate the selected proxy state only. Stop on an incompatible layout or rule change until a formal protocol upgrade is approved.
 
-In the permission’s `Target`, supply `ChainID` as a decimal string, `GenesisHash` as the Ethereum genesis hash, `Address` as the Settlement proxy and `Instance` as SettlementInstanceID. The Publisher checks the signing endpoint’s chain and canonical block, proxy code, network and instance. The intent binds the authorization, network, destination, BatchID, index and Blob commitment.
+In the permission’s `Target`, supply `ChainID` as a decimal string, `GenesisHash` as the Ethereum genesis hash, `Address` as the Settlement proxy and `Instance` as SettlementInstanceID. The Publisher checks the signing endpoint’s chain and canonical block, proxy code, network and instance. The intent binds the authorization, network, destination, BatchID, offset and ordered Blob commitments.
 
 ### Start the Builder
 
@@ -44,7 +44,7 @@ Use the returned `Next` as the next `after` cursor to read subsequent pages. If 
 curl -fsS "$PREPARED/batches/$BATCH_ID" | jq '{ID, Manifest, BlobVersionedHashes}'
 ```
 
-### Publish and verify one position
+### Publish and verify Blob positions
 
 For a new account, verify exclusive control and the absence of untracked pending transactions, then initialize the journal once. Keep the journal across restarts.
 
@@ -52,13 +52,19 @@ For a new account, verify exclusive control and the absence of untracked pending
 build/metis-da tx init --config publisher.json
 ```
 
-Stop the resident Publisher before publishing a single position. This example requests index 0. For other assigned positions, use their offsets in `BlobVersionedHashes`.
+Stop the resident Publisher before a one-shot run. Choose one command below. The second example assumes positions 2 through 8 exist. The permit must cover the entire requested interval, including any positions already covered.
 
 ```sh
 build/metis-da publisher publish "$BATCH_ID" --index 0 --config publisher.json --permission publication-permit.json
+build/metis-da publisher publish "$BATCH_ID" --index 2 --count 7 --config publisher.json --permission publication-permit.json
+build/metis-da publisher publish "$BATCH_ID" --all --timeout 30m --config publisher.json --permission publication-permit.json
 ```
 
-Verify `batchID`, `index` and `carrierTxHash` against the requested position and the canonical Ethereum receipt. Another Publisher can supply the carrier. If `accountPending` is true or the command times out, resume the [resident Publisher](working-accounts.md#normal-operation) with the same journal to track outstanding transactions. Check [settlement heads](#settlement-observation) separately for Safe and Finalized status.
+`--count` defaults to one. It sets the coverage goal across transactions. `--all` reads the frozen Batch length and excludes both `--index` and `--count`. The default deadline is five minutes. With sufficient budget and no prior coverage, a nine-Blob Batch at the current maximum yields two transactions carrying positions 0–5 and 6–8. A covered position splits a run. The Publisher skips it and verifies its carrier before reporting success.
+
+Check `state=included`, `batchID`, `offset`, `count` and `covered == count`. For every entry in `carriers`, compare `txHash`, `blockNumber` and `publication.offset/count` with the canonical receipt and its `DAPublished` log. The entry's own `offset/count` describes the part of the request it covers. A peer (`local=false`) may have supplied a larger interval. Use the same result shape for a single position. This replaces the old top-level `index` and `carrierTxHash`.
+
+A timeout exits unsuccessfully. Before Prepared supplies the Batch length, a pending `--all` request reports `count=0`. Inspect the last available `pending` result, including `missing` when available, and check the journal. If `accountPending` is true, even after full external coverage, resume the [resident Publisher](working-accounts.md#normal-operation) with the same journal to track outstanding transactions. Check [settlement heads](#settlement-observation) separately for Safe and Finalized status.
 
 With the writer stopped, inspect a local transaction by its account nonce. For example, for nonce zero run
 
@@ -114,7 +120,7 @@ metis-da inputs release "$BATCH_ID" --network "$SOURCE" --archive "$ARCHIVE" --d
 The command revalidates both archives through the node's durable finalized pruning checkpoint and compares each Prepared replay with installed history. A different finalized Batch partition may cover the same records. Outstanding pins block release. Other settlement targets retain the Batch, and overlapping Batches retain shared signing objects until their last reference closes. After release, private signature reads return HTTP 410. Replay inputs, signer public keys, manifests and Blobs remain available.
 
 
-The Publisher archives the Manifest and all original Blobs to every configured S3 target before broadcasting. Each `metis-da publisher publish` invocation requests coverage for one Blob at the specified index. The contract’s `publishDA` entry point also supports contiguous slices. Each signed transaction carries the frozen Manifest, offset and Merkle range proof. Read `publishedBitmap(BatchID)` at the canonical L1 head to find missing positions. A canonical successful receipt and its Blob hashes locate the carrier even if a different Publisher supplied that position in a larger slice. On reorganization, journaled transactions can restore the lost coverage using the same Manifest and proof.
+The Publisher archives the Manifest and all original Blobs to every configured S3 target before broadcasting. Every transaction calls `L1Settlement.publishDA` for a single contiguous slice of one Batch. Each signed transaction carries the frozen Manifest, offset and Merkle range proof. Read `publishedBitmap(BatchID)` at the canonical L1 head to find missing positions. A canonical successful receipt and its Blob hashes locate the carrier even if a different Publisher supplied that position in a larger slice. On reorganization, journaled transactions can restore the lost coverage using the same Manifest and proof.
 
 On restart, `builder run` checks the configured Metis network against the archive before opening the listener. It selects frozen tasks for the authenticated settlement target. If the target changes, a pending collection can continue at the original deadline when the installed parent and requested range still fit. Otherwise the Builder seals the old target’s durable prefix before collecting for the new target. During a source or route outage it keeps serving frozen batches. A collecting batch with at least one record seals at its original deadline. An empty batch waits for its first record. Before continuing a new batch, the Builder checks the Accepted parent against the installed source again. A conflicting record or route identity stops collection.
 

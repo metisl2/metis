@@ -163,6 +163,8 @@ for (const name of names) {
     assert.equal(batchID(manifest), ids[i]);
     assert.equal(Register.topics[1], ids[i]);
     assert.equal(Register.data, encodeAbiParameters([{ type: "bytes" }], [manifest]));
+    const ordered = Prepared[i].BlobVersionedHashes;
+    const seen = new Set();
     for (const entry of [Register, ...Blobs]) {
       if (publications.has(entry.transactionHash)) continue;
       const published = json(join(evidence, BigInt(entry.blockNumber) + ".block.json"));
@@ -174,6 +176,24 @@ for (const name of names) {
       assert.equal(paid.status, "0x1");
       assert.equal(sliceHex(transaction.input, 0, 4), publishDA);
       assert.equal(sliceHex(transaction.input, 4, 260), manifest);
+      const {
+        args: [, offset],
+      } = decodeFunctionData({ abi, data: transaction.input });
+      const hashes = transaction.blobVersionedHashes;
+      assert.deepEqual(hashes, ordered.slice(offset, offset + 6));
+      assert.equal(BigInt(paid.blobGasUsed), 131072n * BigInt(hashes.length));
+      const events = paid.logs
+        .filter((l) => l.address.toLowerCase() === route.address.toLowerCase())
+        .map((l) => decodeEventLog({ abi, ...l }));
+      const slices = events.filter((e) => e.eventName === "DAPublished");
+      assert.equal(slices.length, 1);
+      assert.deepEqual(slices[0].args, { batchID: ids[i], offset, count: hashes.length });
+      assert.equal(
+        events.filter((e) => e.eventName === "BatchRegistered").length,
+        Number(transaction.hash === Register.transactionHash),
+      );
+      assert(!seen.has(offset));
+      seen.add(offset);
       calls.publications.push({ hash: transaction.hash, input: transaction.input });
       publications.set(transaction.hash, {
         hash: transaction.hash,
@@ -185,6 +205,10 @@ for (const name of names) {
           BigInt(paid.blobGasUsed ?? 0) * BigInt(paid.blobGasPrice ?? 0),
       });
     }
+    assert.deepEqual(
+      seen,
+      new Set(Array.from({ length: Math.ceil(ordered.length / 6) }, (_, j) => 6 * j)),
+    );
   }
   const prices = Array.from(publications.values());
   const acceptanceFeeWei = BigInt(receipt.gasUsed) * BigInt(receipt.effectiveGasPrice);

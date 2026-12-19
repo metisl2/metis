@@ -28,6 +28,7 @@ import (
 var errViewChanged = errors.New("L1 observation advanced")
 
 type Configuration struct {
+	MaxBlobsPerTx                                                                                       uint32
 	BalanceWarningWei                                                                                   *big.Int
 	Domain                                                                                              txmanager.Domain
 	JournalRoot, RPC, Network, Route, ArchiveConfig, Prepared, TaskDirectory, StatusFile, MetricsListen string
@@ -49,6 +50,8 @@ type Permission struct {
 type Task struct {
 	BatchID common.Hash
 	Index   uint32
+	Count   uint32
+	All     bool
 }
 
 type intake struct {
@@ -56,7 +59,12 @@ type intake struct {
 	State string
 }
 type account struct {
-	intake *intake
+	positions  []*publicationObservation
+	resident   bool
+	requestEnd uint32
+	result     *publicationResult
+	duplicates []uint32
+	intake     *intake
 	Configuration
 	readView             func(context.Context) (settlementView, error)
 	permit               string
@@ -69,6 +77,8 @@ type account struct {
 	acknowledgeDuplicate bool
 	signatureOnly        bool
 	rotating             bool
+	watchAfter           string
+	queueAfter           string
 }
 
 func (a *account) sample(ctx context.Context) error {
@@ -196,7 +206,7 @@ func (a *account) authorize(ctx context.Context, v txmanager.View, i txmanager.I
 		return nil, err
 	}
 	o := a.task
-	if i.Authorization != p.Authorization || i.Publication == nil || i.Publication.Target != p.Target.Key() || i.Publication.BatchID != o.BatchID || i.Publication.Index != o.Index || i.Publication.Network != o.Network || tx.Type() != types.BlobTxType || *tx.To() != p.Target.Address || tx.Value().Sign() != 0 {
+	if i.Authorization != p.Authorization || i.Publication == nil || i.Publication.Target != p.Target.Key() || i.Publication.BatchID != o.BatchID || i.Publication.Offset != o.Index || int(o.Index)+len(tx.BlobHashes()) > int(*p.LastIndex)+1 || !slices.Equal(i.Publication.VersionedHashes, tx.BlobHashes()) || i.Publication.Network != o.Network || tx.Type() != types.BlobTxType || *tx.To() != p.Target.Address || tx.Value().Sign() != 0 {
 		return nil, errors.New("publication exceeds permission")
 	}
 	if tx.Gas() > p.GasLimit || tx.GasTipCap().Cmp(p.TipCapWei) > 0 || tx.GasFeeCap().Cmp(p.FeeCapWei) > 0 || tx.BlobGasFeeCap().Cmp(p.BlobFeeCapWei) > 0 {
@@ -215,7 +225,7 @@ func (a *account) authorize(ctx context.Context, v txmanager.View, i txmanager.I
 	if head.Hash() != v.Block.Hash() {
 		return nil, errViewChanged
 	}
-	if err := a.checkCoverage(ctx, head, p, tx.Nonce()); err != nil {
+	if err := a.checkCoverage(ctx, head, p, tx.Nonce(), len(tx.BlobHashes())); err != nil {
 		return nil, err
 	}
 	if !a.manual && head.Hash() != a.view.Head.Hash() {
@@ -280,29 +290,58 @@ func (a *account) checkPublicationGas(ctx context.Context, head *types.Header, t
 	return nil
 }
 
-func (a *account) checkCoverage(ctx context.Context, head *types.Header, p Permission, nonce uint64) error {
+func (a *account) checkCoverage(ctx context.Context, head *types.Header, p Permission, nonce uint64, count int) error {
 	o := a.task
-	receipt, err := a.findRegistration(ctx, o, head)
+	a.duplicates = nil
+	mask, err := a.bitmap(ctx, o, head)
 	if err != nil {
 		return err
 	}
-	if receipt == nil {
+	for j := range count {
+		index := o.Index + uint32(j)
+		if mask.Bit(int(index)) == 0 {
+			continue
+		}
+		if !a.manual {
+			return errViewChanged
+		}
+		position := o
+		if j != 0 {
+			position = a.positions[j]
+		}
+		receipt, err := a.lookupCarrier(ctx, position, head)
+		if err != nil {
+			return err
+		}
+		if receipt == nil {
+			return errViewChanged
+		}
+		a.duplicates = append(a.duplicates, index)
+	}
+	if len(a.duplicates) == 0 {
 		if a.action == txmanager.ActionResumeSigning && !a.signatureOnly {
 			return errors.New("signing recovery requires verified external coverage")
 		}
 		return nil
 	}
-	if !a.manual {
-		// A peer can win while we archive. Let the next observation report
-		// the verified carrier while retaining the local nonce liability.
-		return errViewChanged
-	}
+	return a.authorizeDuplicate(p, nonce, count)
+}
+func (a *account) authorizeDuplicate(p Permission, nonce uint64, count int) error {
+	o := a.task
 	if !p.AllowDuplicateSpend || o.Nonce == nil || *o.Nonce != nonce {
 		return errors.New("position already covered")
 	}
 	r, err := a.manager.Record(nonce)
 	if err != nil {
 		return err
+	}
+	if len(a.duplicates) < count {
+		if !a.acknowledgeDuplicate {
+			return errors.New("partial coverage requires --ack-duplicate-spend")
+		}
+		if a.action != txmanager.ActionResumeSigning {
+			return nil
+		}
 	}
 	if a.action == txmanager.ActionResumeSigning {
 		return r.Versions[len(r.Versions)-1].CheckSignLimit(a.manager.Policy)
@@ -332,8 +371,8 @@ func (a *account) checkCanonical(ctx context.Context, height uint64, hash common
 	return nil
 }
 
-func (a *account) observe(ctx context.Context, o *publicationObservation) error {
-	if len(o.BlobHashes) == 0 {
+func (a *account) loadIndex(ctx context.Context, o *publicationObservation) error {
+	if o.VersionedHash == (common.Hash{}) {
 		if a.Prepared == "" {
 			return errors.New("new publication requires a Prepared URL")
 		}
@@ -347,19 +386,31 @@ func (a *account) observe(ctx context.Context, o *publicationObservation) error 
 		if err != nil {
 			return err
 		}
-		o.BatchHashes = prepared.BlobVersionedHashes
-		o.BatchBlobCount = len(o.BatchHashes)
-		o.PreparedAt = prepared.PreparedAt
-		o.BlobHashes = o.BatchHashes[o.Index : o.Index+1]
+		o.bindIndex(prepared.BlobVersionedHashes, prepared.PreparedAt)
 	}
-	receipt, err := a.findRegistration(ctx, o, a.view.Head)
+	return nil
+}
+func (a *account) observe(ctx context.Context, o *publicationObservation) error {
+	if err := a.loadIndex(ctx, o); err != nil {
+		return err
+	}
+	mask, err := a.bitmap(ctx, o, a.view.Head)
+	var receipt *types.Receipt
+	if err == nil && mask.Bit(int(o.Index)) != 0 {
+		receipt, err = a.lookupCarrier(ctx, o, a.view.Head)
+	}
 	if err != nil {
 		return err
 	}
 	if err := a.checkCanonical(ctx, a.view.Head.Number.Uint64(), a.view.Head.Hash()); err != nil {
 		return err
 	}
-	o.reconcile(receipt)
+	if err := o.recordCarrier(receipt); err != nil {
+		return err
+	}
+	if a.resident && !a.rotating && a.task == o && o.Nonce != nil && receipt != nil && slices.Contains(o.SignedVersions, receipt.TxHash) {
+		return a.observeGroup(receipt, mask)
+	}
 	return nil
 }
 
@@ -421,8 +472,9 @@ func (a *account) prepare(ctx context.Context, n uint64, p Permission, r txmanag
 	if err != nil {
 		return nil, err
 	}
-	tx := &types.BlobTx{Nonce: n, ChainID: uint256.MustFromBig(a.Domain.ChainID), To: o.Target.Address, Value: new(uint256.Int), GasFeeCap: uint256.MustFromBig(q.Fee), GasTipCap: uint256.MustFromBig(q.Tip), BlobFeeCap: uint256.MustFromBig(q.Blob), BlobHashes: o.BlobHashes, Gas: p.GasLimit}
+	tx := &types.BlobTx{Nonce: n, ChainID: uint256.MustFromBig(a.Domain.ChainID), To: o.Target.Address, Value: new(uint256.Int), GasFeeCap: uint256.MustFromBig(q.Fee), GasTipCap: uint256.MustFromBig(q.Tip), BlobFeeCap: uint256.MustFromBig(q.Blob), Gas: p.GasLimit}
 	if old != nil {
+		tx.BlobHashes = old.BlobHashes()
 		tx.Sidecar = old.BlobTxSidecar()
 		tx.Data = old.Data()
 		tx.Gas = old.Gas()
@@ -440,7 +492,8 @@ func (a *account) prepare(ctx context.Context, n uint64, p Permission, r txmanag
 		if !slices.Equal(prepared.BlobVersionedHashes, o.BatchHashes) {
 			return nil, errors.New("prepared blob list changed")
 		}
-		tx.Sidecar, tx.Data, err = readPublication(ctx, base, prepared, o.Index)
+		tx.BlobHashes = o.BatchHashes[o.Index : int(o.Index)+len(a.positions)]
+		tx.Sidecar, tx.Data, err = readPublication(ctx, base, prepared, o.Index, len(a.positions))
 		if err != nil {
 			return nil, err
 		}
@@ -465,6 +518,12 @@ func (o *publicationObservation) adopt(n uint64, r txmanager.Record) {
 	for _, v := range r.Versions {
 		if v.Hash != (common.Hash{}) && !slices.Contains(o.SignedVersions, v.Hash) {
 			o.SignedVersions = append(o.SignedVersions, v.Hash)
+			if pub := r.Intent.Publication; pub != nil && len(pub.VersionedHashes) > 1 {
+				if o.SignedRanges == nil {
+					o.SignedRanges = make(map[common.Hash]blobRange)
+				}
+				o.SignedRanges[v.Hash] = blobRange{pub.Offset, blobCount(pub.VersionedHashes)}
+			}
 		}
 		if len(v.History) > 0 && o.FirstBroadcastAttempt == nil {
 			o.FirstBroadcastAttempt = &broadcastObservation{v.Hash, v.History[0].At}
@@ -476,8 +535,10 @@ func (o *publicationObservation) adopt(n uint64, r txmanager.Record) {
 }
 
 func (a *account) process(ctx context.Context, t Task, next uint64, reconcileErr error, op txmanager.Operation) (err error) {
-	o := &publicationObservation{BatchID: t.BatchID, Index: t.Index, Publisher: a.Domain.Sender, Network: a.view.Network, Target: a.view.SettlementTarget}
+	o := a.position(t.BatchID, t.Index)
 	a.task = o
+	a.positions = []*publicationObservation{o}
+	a.requestEnd = t.span().end()
 	a.action = ""
 	a.manual = op.Action != ""
 	a.acknowledgeDuplicate = op.AcknowledgeDuplicate
@@ -489,7 +550,7 @@ func (a *account) process(ctx context.Context, t Task, next uint64, reconcileErr
 		return err
 	}
 	watch := true
-	defer func() { err = errors.Join(err, o.saveTracked(m, watch)) }()
+	defer func() { err = errors.Join(err, savePositions(m, a.positions, watch)) }()
 
 	r, err := a.loadPosition(next, reconcileErr)
 	if err != nil {
@@ -502,6 +563,9 @@ func (a *account) process(ctx context.Context, t Task, next uint64, reconcileErr
 		defer cancel()
 	}
 	if err = a.observe(observe, o); err != nil {
+		// A singleton can enter the rotation before Prepared is available.
+		// Only a verified Manifest can prove the position will never exist.
+		watch = !errors.Is(err, errInvalidRange)
 		return errors.Join(reconcileErr, err)
 	}
 	if reconcileErr != nil {
@@ -510,12 +574,9 @@ func (a *account) process(ctx context.Context, t Task, next uint64, reconcileErr
 	if err = a.verifyLocalCoverage(observe, r); err != nil {
 		return err
 	}
-	if !a.manual && o.Nonce != nil && r.Included == nil {
-		last := r.Versions[len(r.Versions)-1]
-		manualRecovery := r.ManualRecoveryRequired(time.Now(), m.Policy)
-		if manualRecovery || o.Included != nil {
-			o.operatorRecoveryRequired = (manualRecovery || !r.HasBroadcastAttempt()) && last.CheckSignLimit(m.Policy) == nil
-			return nil
+	if o.Nonce != nil && r.Included == nil {
+		if wait, e := a.observePending(observe, r); wait || e != nil {
+			return e
 		}
 	}
 	if o.Included != nil && !a.manual {
@@ -532,6 +593,47 @@ func (a *account) process(ctx context.Context, t Task, next uint64, reconcileErr
 		return nil
 	}
 	return a.sendPosition(ctx, next, r, op)
+}
+
+func (a *account) observePending(ctx context.Context, r txmanager.Record) (bool, error) {
+	o := a.task
+	if !a.rotating {
+		pub := r.Intent.Publication
+		if !a.manual && !a.resident && (pub.Offset != o.Index || int(pub.Offset)+len(pub.VersionedHashes) > int(a.requestEnd)) {
+			// An overlapping request can observe coverage but cannot widen its spending scope.
+			if o.Included != nil {
+				return true, nil
+			}
+			return true, txmanager.ErrBusy
+		}
+		if err := a.restoreGroup(*o.Nonce, r); err != nil {
+			return false, err
+		}
+		for _, other := range a.positions[1:] {
+			if err := a.observe(ctx, other); err != nil {
+				return false, err
+			}
+		}
+	}
+	if !a.manual {
+		last := r.Versions[len(r.Versions)-1]
+		manualRecovery := r.ManualRecoveryRequired(time.Now(), a.manager.Policy)
+		covered := 0
+		for _, member := range a.positions {
+			if member.Included != nil {
+				covered++
+			}
+		}
+		if covered > 0 && covered < len(a.positions) {
+			o.operatorRecoveryRequired = true
+			return true, nil
+		}
+		if manualRecovery || o.Included != nil {
+			o.operatorRecoveryRequired = (manualRecovery || !r.HasBroadcastAttempt()) && last.CheckSignLimit(a.manager.Policy) == nil
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // Finality may have advanced on a different branch since observe. Retire
@@ -623,8 +725,8 @@ func (a *account) verifyLocalCoverage(ctx context.Context, r txmanager.Record) e
 			if e != nil {
 				return e
 			}
-			position := frozenPosition{o.Target.Address, o.BatchID, o.Index, o.BlobHashes}
-			ok, e := position.registeredReceipt(abi.Events["DAPublished"], receipt, o.BlobHashes)
+			position := frozenPosition{o.Target.Address, o.BatchID, o.Index, o.VersionedHash}
+			ok, e := position.localReceipt(abi.Events["DAPublished"], receipt, o.signedRange(receipt.TxHash))
 			if e != nil {
 				return e
 			}
@@ -682,14 +784,19 @@ func (a *account) checkPositionSpend(ctx context.Context, v txmanager.View, p Pe
 }
 
 func (a *account) submitPosition(ctx context.Context, next uint64, p Permission, r txmanager.Record) error {
-	o, m := a.task, a.manager
+	m := a.manager
+	if len(r.Versions) == 0 {
+		if err := a.plan(ctx, p); err != nil {
+			return err
+		}
+	}
 	tx, err := a.prepare(ctx, next, p, r)
 	if err != nil || a.action == txmanager.Wait {
 		return err
 	}
-	intent := txmanager.Intent{Purpose: publishDAMethod, Authorization: p.Authorization, Publication: &txmanager.Publication{Network: o.Network, Target: o.Target.Key(), BatchID: o.BatchID, Index: o.Index, Commitment: o.BlobHashes[0]}}
 	v := txmanager.View{Block: a.view.Head}
-	if tx, err = a.checkPositionSpend(ctx, v, p, r, intent, tx); err != nil {
+	tx, intent, err := a.approvedPrefix(ctx, v, p, r, tx)
+	if err != nil {
 		return err
 	}
 	if len(r.Versions) == 0 {
@@ -698,8 +805,10 @@ func (a *account) submitPosition(ctx context.Context, next uint64, p Permission,
 		} else if !errors.Is(e, pebble.ErrNotFound) {
 			return e
 		}
-		o.ProvisionalNonce = &next
-		if err = o.save(m); err != nil {
+		for _, member := range a.positions {
+			member.ProvisionalNonce = &next
+		}
+		if err = savePositions(m, a.positions, true); err != nil {
 			return err
 		}
 	}
@@ -710,12 +819,44 @@ func (a *account) submitPosition(ctx context.Context, next uint64, p Permission,
 	}
 	current, e := m.Record(next)
 	if errors.Is(e, pebble.ErrNotFound) {
-		o.ProvisionalNonce = nil
+		for _, member := range a.positions {
+			member.ProvisionalNonce = nil
+		}
 		return err
 	}
 	if e == nil {
-		o.adopt(next, current)
-		o.ProvisionalNonce = nil
+		for _, member := range a.positions {
+			if !member.matches(current.Intent.Publication) {
+				return txmanager.ErrBusy
+			}
+			member.adopt(next, current)
+			member.ProvisionalNonce = nil
+		}
 	}
 	return errors.Join(err, e)
+}
+
+func (a *account) approvedPrefix(ctx context.Context, v txmanager.View, p Permission, r txmanager.Record, tx *types.Transaction) (*types.Transaction, txmanager.Intent, error) {
+	o := a.task
+	fresh := len(r.Versions) == 0
+	var err error
+	intent := r.Intent
+	for {
+		if fresh {
+			intent = txmanager.Intent{Purpose: publishDAMethod, Authorization: p.Authorization, Publication: &txmanager.Publication{Network: o.Network, Target: o.Target.Key(), BatchID: o.BatchID, Offset: o.Index, VersionedHashes: tx.BlobHashes()}}
+		}
+		tx, err = a.checkPositionSpend(ctx, v, p, r, intent, tx)
+		if err == nil {
+			break
+		}
+		if !fresh || len(a.positions) == 1 || !errors.Is(err, txmanager.ErrBudget) {
+			return nil, intent, err
+		}
+		a.positions = a.positions[:len(a.positions)-1]
+		tx, err = shorterPublication(tx, o)
+		if err != nil {
+			return nil, intent, err
+		}
+	}
+	return tx, intent, nil
 }

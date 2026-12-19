@@ -96,7 +96,7 @@ func (absentPublication) TransactionByHash(context.Context, common.Hash) (*types
 func TestRetirementAfterExternalReorg(t *testing.T) {
 	local := common.Hash{1}
 	r := Record{Intent: Intent{Publication: &Publication{}}, Versions: []Version{{Hash: local, Raw: []byte{1}, SigningAttempts: 1}}, PastInclusions: []Inclusion{{External: true, Hash: common.Hash{2}}}}
-	check := func() error { return r.checkUnexposed(t.Context(), absentPublication{}, common.Hash{3}) }
+	check := func() error { return r.checkUnexposed(t.Context(), absentPublication{}, []common.Hash{{3}}) }
 	if err := check(); err != nil {
 		t.Fatal(err)
 	}
@@ -132,11 +132,12 @@ func TestTrackedTaskCrash(t *testing.T) {
 		return nil
 	})))
 	const key = "publication/position"
-	check(m.SaveTrackedTask(key, []byte("pending"), true))
+	const second = "publication/second"
+	check(m.SaveTrackedTasks(TrackedTask{key, []byte("pending"), true}, TrackedTask{second, []byte("pending"), true}))
 	mu.Lock()
 	cuts = nil
 	mu.Unlock()
-	check(m.SaveTrackedTask(key, []byte("final"), false))
+	check(m.SaveTrackedTasks(TrackedTask{key, []byte("final"), false}, TrackedTask{second, []byte("final"), false}))
 	mu.Lock()
 	snapshots := append(cuts, fs.CrashClone(vfs.CrashCloneCfg{}))
 	cuts = nil
@@ -151,7 +152,14 @@ func TestTrackedTaskCrash(t *testing.T) {
 		check(err)
 		watch, err := recovered.NextTask("")
 		check(err)
+		peer, err := recovered.Task(second)
+		check(err)
+		tracked, err := recovered.Tracked(second)
+		check(err)
 		check(recovered.Close())
+		if string(peer) != string(task) || tracked != (watch != "") {
+			t.Fatal("split group finalization", string(task), watch, string(peer), tracked)
+		}
 		if i == len(snapshots)-1 {
 			if string(task) != "final" || watch != "" {
 				t.Fatal("lost final observation", string(task), watch)

@@ -8,6 +8,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/holiman/uint256"
 )
 
@@ -22,7 +23,8 @@ func TestIntentVectors(t *testing.T) {
 		want string
 	}{
 		{Intent{Purpose: "execute", Messages: []common.Hash{h(6), h(5)}}, a(8), "0xb260a82e6f76a020e0a9fd2f5202e8bc96cee87ab7c23172b60f079588227a47"},
-		{Intent{Purpose: "publishDA", Publication: &Publication{Network: h(6), Target: "target", BatchID: h(5), Index: 1, Commitment: h(9)}}, a(8), "0x33d8c15c4874f5cbebc83a9148c183852665bfbaa7440667e85c206a915f3ee9"},
+		{Intent{Purpose: "publishDA", Publication: &Publication{Network: h(6), Target: "target", BatchID: h(5), Offset: 1, VersionedHashes: []common.Hash{h(9)}}}, a(8), "0x83e76914c283e554a1215cace8494249788cc318f2444eed6fa9e056ac162f21"},
+		{Intent{Purpose: "publishDA", Publication: &Publication{Network: h(6), Target: "target", BatchID: h(5), Offset: 1, VersionedHashes: []common.Hash{h(9), h(10)}}}, a(8), "0x1dbd8bc11af8bf1b1c8b6bc8c2af9cd2ce6a901f659f732316c15cdf8373afa7"},
 		{Intent{Purpose: CancelPurpose, Cancels: h(7)}, a(2), "0xff40b7ae91bc19d21117adda4f2d5b7d33a160c375e181f6490bf9e295197b62"},
 	} {
 		tc.i.Authorization = h(4)
@@ -283,6 +285,62 @@ func TestUnbroadcastFeeIncrease(t *testing.T) {
 		r.AutoReplacements = p.MaxAutoReplacements
 		if decide(due, true) != Wait || r.Decide(due, p, true, true, false) != ResumeReplacement {
 			t.Fatal("replacement limit or falling fee ignored")
+		}
+	}
+}
+
+func TestPublicationSidecar(t *testing.T) {
+	blobs := make([]kzg4844.Blob, 2)
+	blobs[1][8] = 1
+	commitments := make([]kzg4844.Commitment, 2)
+	for j := range blobs {
+		c, err := kzg4844.BlobToCommitment(&blobs[j])
+		if err != nil {
+			t.Fatal(err)
+		}
+		commitments[j] = c
+	}
+	sidecar := types.NewBlobTxSidecar(types.BlobSidecarVersion0, blobs, commitments, nil)
+	if err := sidecar.ToV1(); err != nil {
+		t.Fatal(err)
+	}
+	hashes := sidecar.BlobHashes()
+	p := &Publication{Network: common.Hash{1}, Target: "test", BatchID: common.Hash{2}, Offset: 3, VersionedHashes: hashes}
+	tx := types.NewTx(&types.BlobTx{Sidecar: sidecar, BlobFeeCap: uint256.NewInt(1), BlobHashes: hashes})
+	if err := checkBlob(tx, p); err != nil {
+		t.Fatal(err)
+	}
+	reversed := []common.Hash{hashes[1], hashes[0]}
+	wrongTx := types.NewTx(&types.BlobTx{Sidecar: sidecar, BlobFeeCap: uint256.NewInt(1), BlobHashes: reversed})
+	if checkBlob(wrongTx, p) == nil {
+		t.Fatal("accepted reordered transaction hashes")
+	}
+	for _, change := range []string{"order", "length", "proof", "truncated", "commitment", "blob"} {
+		s := sidecar.Copy()
+		switch change {
+		case "order":
+			s.Blobs[0], s.Blobs[1] = s.Blobs[1], s.Blobs[0]
+			s.Commitments[0], s.Commitments[1] = s.Commitments[1], s.Commitments[0]
+			for j := range kzg4844.CellProofsPerBlob {
+				k := j + kzg4844.CellProofsPerBlob
+				s.Proofs[j], s.Proofs[k] = s.Proofs[k], s.Proofs[j]
+			}
+			if err := kzg4844.VerifyCellProofs(s.Blobs, s.Commitments, s.Proofs); err != nil {
+				t.Fatal("reordered sidecar must be valid on its own", err)
+			}
+		case "length":
+			s.Blobs = s.Blobs[:1]
+		case "proof":
+			s.Proofs[len(s.Proofs)-1][4] ^= 1
+		case "truncated":
+			s.Proofs = s.Proofs[:len(s.Proofs)-1]
+		case "commitment":
+			s.Commitments[1][4] ^= 1
+		case "blob":
+			s.Blobs[1][3] ^= 1
+		}
+		if checkBlob(tx.WithBlobTxSidecar(s), p) == nil {
+			t.Fatal("accepted invalid sidecar", change)
 		}
 	}
 }

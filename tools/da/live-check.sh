@@ -59,11 +59,16 @@ partial=
 while IFS= read -r batch; do
   id=$(jq -r .ID <<< "$batch")
   count=$(jq '.BlobVersionedHashes|length' <<< "$batch")
-  for ((i=count-1;i>=0;i--)); do
-    key=publisher; if (( i % 2 )); then key=relay; fi
-    last=$(publish_position "$key" "$id" "$i" "$api")
-    if [[ -z "$partial" && $i -gt 0 ]]; then partial=$last; fi
-  done
+  if (( count > 1 )); then
+    # Withhold position zero and exercise a carrier from a second publisher.
+    publish_position relay "$id" 1 "$api" > "$work/partial.tx"
+    if [[ -z "$partial" ]]; then partial=$(cat "$work/partial.tx"); fi
+  fi
+  publish_position publisher "$id" all "$api" > "$work/$id.publication.json"
+  jq -e --argjson count "$count" '.covered==$count and (.carriers|map(.count)|add)==$count' "$work/$id.publication.json" >/dev/null
+  if (( count==9 )); then
+    jq -e '(.carriers|map(.count))==[1,1,6,1] and (.carriers[1].local|not)' "$work/$id.publication.json" >/dev/null
+  fi
 done < "$work/tail.jsonl"
 kill "$server"; wait "$server" || true; server=
 last=$(bash tools/da/follow-check.sh "$work")

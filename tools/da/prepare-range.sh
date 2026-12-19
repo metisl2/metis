@@ -41,9 +41,10 @@ if [[ ${METIS_CHECK_ARCHIVE_GATE:-0} == 1 && $name == fulu ]]; then
   rg -Fq 'Blob 0' "$work/failed-archive.log"
   test "$(cast nonce "$publisher" --block pending --rpc-url "$el")" == "$nonce"
 fi
-for ((i=0;i<count;i++)); do
-  publish_position publisher "$id" "$i" "$api" "$route" "$el"
-done
+publish_position publisher "$id" all "$api" "$route" "$el" | tee "$work/$name.publication.json"
+jq -e --argjson n "$count" '.state=="included" and .covered==$n and .count==$n' "$work/$name.publication.json" >/dev/null
+bitmap=$(cast call --rpc-url "$el" "$(jq -er .address "$route")" 'publishedBitmap(bytes32)(uint256)' "$id")
+node -e 'require("node:assert/strict").equal(BigInt(process.argv[1]), (1n << BigInt(process.argv[2])) - 1n)' "${bitmap%% *}" "$count"
 cleanup; server=
 
 

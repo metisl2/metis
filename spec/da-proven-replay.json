@@ -43,7 +43,8 @@
     "fields": ["ChainID", "GenesisHash", "Address", "Instance"],
     "key": "Ethereum decimal chain ID / genesis hash / Settlement proxy address / SettlementInstanceID joined by slash without spaces, hashes and address as 0x-prefixed Go String() values",
     "preparedTask": "0x74 || BE64(startHeight) || UTF8(key) in the Metis network archive",
-    "intent": "keccak256(RLP([METIS_DA_TX_INTENT_V1, genesisHash, chainID, sender, nonce, publishDA, 0, authorization, proxy, 0, [network, key, batchID, index, blobVersionedHash]]))",
+    "intent": "keccak256(RLP([METIS_DA_TX_INTENT_V1, genesisHash, chainID, sender, nonce, publishDA, 0, authorization, proxy, 0, [network, key, batchID, offset, [blobVersionedHash_0, ..., blobVersionedHash_(count-1)]]]))",
+    "intentRange": "The last identity item is a nonempty RLP list in transaction order, including for one Blob. It must equal the frozen Batch slice at offset for count positions. A fee replacement preserves the entire slice.",
     "check": "verify the pinned branch, proxy runtime CodeHash, network, instance, authorized destination and frozen publication content before signing or sending"
   },
   "historicalAccepted": {

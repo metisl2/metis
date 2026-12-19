@@ -17,6 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/rpc"
 )
@@ -31,11 +32,11 @@ type SigningRequest struct {
 }
 
 type Publication struct {
-	Network    common.Hash
-	Target     string
-	BatchID    common.Hash
-	Index      uint32
-	Commitment common.Hash
+	Network         common.Hash
+	Target          string
+	BatchID         common.Hash
+	Offset          uint32
+	VersionedHashes []common.Hash
 }
 
 func (d Domain) IntentID(n uint64, i Intent, tx *types.Transaction) (common.Hash, error) {
@@ -76,7 +77,13 @@ func (d Domain) IntentID(n uint64, i Intent, tx *types.Transaction) (common.Hash
 
 func checkBlob(tx *types.Transaction, p *Publication) error {
 	s := tx.BlobTxSidecar()
-	if p == nil || p.Network == (common.Hash{}) || p.Target == "" || p.BatchID == (common.Hash{}) || s == nil || s.Version != types.BlobSidecarVersion1 || len(s.Proofs) != kzg4844.CellProofsPerBlob || len(s.Blobs) != 1 || len(s.Commitments) != 1 || len(tx.BlobHashes()) != 1 || tx.BlobHashes()[0] != p.Commitment || !slices.Equal(s.BlobHashes(), tx.BlobHashes()) || tx.BlobGasFeeCap().Sign() <= 0 {
+	if p == nil || p.Network == (common.Hash{}) || p.Target == "" || p.BatchID == (common.Hash{}) || s == nil || s.Version != types.BlobSidecarVersion1 || tx.BlobGasFeeCap().Sign() <= 0 {
+		return errors.New("invalid frozen blob transaction")
+	}
+	n := len(p.VersionedHashes)
+	if n == 0 || n > params.BlobTxMaxBlobs || len(s.Blobs) != n || len(s.Commitments) != n ||
+		len(s.Proofs) != n*kzg4844.CellProofsPerBlob || !slices.Equal(tx.BlobHashes(), p.VersionedHashes) ||
+		!slices.Equal(s.BlobHashes(), p.VersionedHashes) {
 		return errors.New("invalid frozen blob transaction")
 	}
 	return kzg4844.VerifyCellProofs(s.Blobs, s.Commitments, s.Proofs)

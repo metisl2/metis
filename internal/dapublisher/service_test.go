@@ -53,11 +53,11 @@ func TestQueuedPositionIdentity(t *testing.T) {
 	a := account{Configuration: c}
 	a.Route = got.Route
 	a.permit = filepath.Join(dir, "revoked.json")
-	if e := a.ingest(); e == nil || a.intake.State != "waiting" {
+	if e := a.ingest(t.Context()); e == nil || a.intake.State != "waiting" {
 		t.Fatal("consumed task before approval", e)
 	}
 	a.Route = "other"
-	if e := a.ingest(); e == nil || a.intake.State != "rejected" {
+	if e := a.ingest(t.Context()); e == nil || a.intake.State != "rejected" {
 		t.Fatal("conflicting target accepted", e)
 	}
 	if _, e := os.Stat(filepath.Join(c.TaskDirectory, entries[0].Name()+".rejected")); e != nil {
@@ -122,10 +122,10 @@ func TestQueuedPermissionRange(t *testing.T) {
 	p := Permission{FirstIndex: &second.Index, LastIndex: &second.Index, Expires: time.Now().Add(time.Hour), Authorization: common.Hash{1}, GasLimit: 1, FeeCapWei: zero, TipCapWei: zero, BlobFeeCapWei: zero, MaxNetworkFeeWei: zero, CumulativeBudgetWei: zero}
 	data, err = json.Marshal(p)
 	write(a.permit, data, err)
-	if err = a.ingest(); err != nil || a.intake.State != "accepted" || a.intake.Task != second.Task {
+	if err = a.ingest(t.Context()); err != nil || a.intake.State != "accepted" || a.intake.Task != second.Task {
 		t.Fatal("blocked authorized work", err)
 	}
-	if err = a.ingest(); err == nil || a.intake.State != "waiting" || a.intake.Index == second.Index {
+	if err = a.ingest(t.Context()); err == nil || a.intake.State != "waiting" || a.intake.Index == second.Index {
 		t.Fatal("lost outstanding task", err)
 	}
 }
