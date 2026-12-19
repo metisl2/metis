@@ -12,7 +12,6 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/cockroachdb/pebble/v2/vfs/errorfs"
-	"github.com/ethereum/go-ethereum/common"
 )
 
 func TestIndexWALCrash(t *testing.T) {
@@ -37,7 +36,7 @@ func TestIndexWALCrash(t *testing.T) {
 		t.Fatal(err)
 	}
 	armed.Store(true)
-	if err = x.apply(f.base, f.block(f.root), f.domain, 3, f.outbox, common.Address{}); err != nil {
+	if err = x.apply(f.base, f.block(f.root), f.metisOutbox, nil); err != nil {
 		t.Fatal(err)
 	}
 	if before.Load() == nil {
@@ -72,7 +71,7 @@ func TestIndexWALCrash(t *testing.T) {
 				if p != f.base || !errors.Is(envelopeErr, pebble.ErrNotFound) || !errors.Is(tileErr, pebble.ErrNotFound) {
 					t.Fatal("unacknowledged partial block", p, envelopeErr, tileErr)
 				}
-				if err = recovered.apply(f.base, f.block(f.root), f.domain, 3, f.outbox, common.Address{}); err != nil {
+				if err = recovered.apply(f.base, f.block(f.root), f.metisOutbox, nil); err != nil {
 					t.Fatal("replay after power cut", err)
 				}
 			}
@@ -91,7 +90,7 @@ func TestIndexerProcessKill(t *testing.T) {
 		if err = x.save(f.base); err != nil {
 			t.Fatal(err)
 		}
-		if err = x.apply(f.base, f.block(f.root), f.domain, 3, f.outbox, common.Address{}); err != nil {
+		if err = x.apply(f.base, f.block(f.root), f.metisOutbox, nil); err != nil {
 			t.Fatal(err)
 		}
 		// The parent kills the process after the commit returns, before Close.

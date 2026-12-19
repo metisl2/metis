@@ -32,19 +32,15 @@ const chain = z.object({
   registry: address,
   factory: address,
   fromBlock: z.number().int().nonnegative(),
-  instances: z
-    .array(
-      z.object({
-        id: hash,
-        domain: hash,
-        capacity: z
-          .number()
-          .int()
-          .min(1)
-          .max(2 ** 32),
-      }),
-    )
-    .nonempty(),
+  instance: z.object({
+    id: hash,
+    domain: hash,
+    capacity: z
+      .number()
+      .int()
+      .min(1)
+      .max(2 ** 32),
+  }),
 });
 const pair = z
   .object({
@@ -62,16 +58,6 @@ const pair = z
       settlement: address,
       receiver: proxy,
       settlementDeployment: proxy,
-      receiverUpgrade: z
-        .object({ ActivationBlock: z.number().int(), Implementation: deployment })
-        .optional(),
-      transition: z
-        .object({
-          primary: hash,
-          successor: hash,
-          activationBlock: z.string().regex(/^\d+$/),
-        })
-        .optional(),
     }),
     assets: z.array(
       z.object({

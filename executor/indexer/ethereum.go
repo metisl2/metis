@@ -176,13 +176,9 @@ func (x *Index) indexFinalizedHistory(ctx context.Context, client *ethclient.Cli
 
 func (x *Index) applyEthereum(ctx context.Context, client *ethclient.Client, image *genesis.Image, p *ethereumPosition, h *types.Header, final *l1source.Anchor) error {
 	n := h.Number.Uint64()
-	route, domain, capacity, ok := image.HubProfile(n)
+	route, domain, capacity, ok := image.HubProfile()
 	if !ok {
 		return errors.New("missing Ethereum Outbox profile")
-	}
-	route, hubChange, err := x.deploymentAt(image.Commitments.GenesisBlockID, route, n)
-	if err != nil {
-		return err
 	}
 	id, err := domain.Hash()
 	if err != nil {
@@ -210,7 +206,7 @@ func (x *Index) applyEthereum(ctx context.Context, client *ethclient.Client, ima
 	if err = materials.readReceipts(ctx, client, block); err != nil {
 		return err
 	}
-	if err = x.indexEthereumEvents(ctx, client, image, &materials, batch, route, hubChange, block); err != nil {
+	if err = materials.indexEthereumEvents(ctx, client, image, batch, route, block); err != nil {
 		return err
 	}
 	if err = materials.indexHub(ctx, client, batch, &current, proxy, route, domain, id, capacity, block); err != nil {
@@ -253,25 +249,17 @@ func (materials *ethereumBlock) readReceipts(ctx context.Context, client *ethcli
 	return nil
 }
 
-func (x *Index) indexEthereumEvents(ctx context.Context, client *ethclient.Client, image *genesis.Image, materials *ethereumBlock, batch *pebble.Batch, route genesis.BridgeProxy, hubChange *DeploymentUpgrade, block gethrpc.BlockNumberOrHash) error {
+func (materials *ethereumBlock) indexEthereumEvents(ctx context.Context, client *ethclient.Client, image *genesis.Image, batch *pebble.Batch, route genesis.BridgeProxy, block gethrpc.BlockNumberOrHash) error {
 	h := materials.Header
-	n := h.Number.Uint64()
 	dispatcher, _ := image.RefundDispatchers()
-	dispatcher, receiverChange, err := x.deploymentAt(image.Commitments.GenesisBlockID, dispatcher, n)
-	if err != nil {
-		return err
-	}
 	found, err := indexRefunds(batch, h, materials.Transactions, materials.Receipts, dispatcher.Proxy.Account)
 	if err != nil {
 		return err
 	}
-	if err = checkDeploymentChange(h, materials.Transactions, materials.Receipts, route, hubChange); err != nil {
+	if err = checkDeployments(materials.Receipts, route, dispatcher); err != nil {
 		return err
 	}
-	if err = checkDeploymentChange(h, materials.Transactions, materials.Receipts, dispatcher, receiverChange); err != nil {
-		return err
-	}
-	if found || receiverChange != nil {
+	if found {
 		var proof checkpoint.AccountOpening
 		if err = client.Client().CallContext(ctx, &proof, "eth_getProof", dispatcher.Proxy.Account, []common.Hash{checkpoint.ImplementationSlot}, block); err != nil {
 			return err

@@ -38,7 +38,6 @@ import (
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/genesis"
-	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
@@ -57,7 +56,6 @@ type requestStep struct {
 	Interval               *execution.TransactionInterval `json:",omitempty"`
 	RequiredNode           *common.Hash                   `json:",omitempty"`
 	Witness                hexutil.Bytes                  `json:",omitempty"`
-	ReleaseCode            []hexutil.Bytes                `json:",omitempty"`
 	RetiredResultSignature hexutil.Bytes                  `json:",omitempty"`
 	RetiredBidSignature    hexutil.Bytes                  `json:",omitempty"`
 	FalseNormal            hexutil.Bytes                  `json:",omitempty"`
@@ -125,10 +123,9 @@ func (f *requestHistory) vector() {
 	data, err := json.Marshal(struct {
 		Manifest         *genesis.Manifest `json:",omitempty"`
 		Genesis          genesis.Commitments
-		HubUpgrades      [2]uint64
 		Steps            []requestStep
 		ExecutionGenesis uint64 `json:",omitempty"`
-	}{f.Manifest, f.n.image.Commitments, f.n.frozen.Forks.Heights, f.steps, f.n.image.Execution.Number})
+	}{f.Manifest, f.n.image.Commitments, f.steps, f.n.image.Execution.Number})
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -215,7 +212,7 @@ func (f *requestHistory) tx(k byte, to common.Address, value uint64, method stri
 }
 
 func (f *requestHistory) keyRevealCharge() *big.Int {
-	word := f.el().GetState(f.n.frozen.Hub, common.Hash{31: 8}) // Hub keyRevealDAFee, checked against compiler layout.
+	word := f.el().GetState(f.n.frozen.Hub, common.Hash{31: execution.HubKeyRevealDAFeeSlot})
 	return new(big.Int).SetBytes(word[:])
 }
 
@@ -560,29 +557,14 @@ func TestNativePayments(t *testing.T) {
 	f.interruptInstall(f.n.image, nil)
 }
 
-func TestDeferredHubUpgrades(t *testing.T) {
+func TestHubBacklogAcrossConsensusOnlyResults(t *testing.T) {
 	t.Parallel()
-
-	m, err := jsonfile.Read[genesis.Manifest]("../spec/genesis/manifest.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	m.HubUpgrades = [2]uint64{2, 3}
-	data, err := json.Marshal(m)
-	if err != nil {
-		t.Fatal(err)
-	}
-	file := filepath.Join(t.TempDir(), "manifest.json")
-	if err = os.WriteFile(file, data, 0600); err != nil {
-		t.Fatal(err)
-	}
-	img := testgenesis.FreshPackage(t, file)
+	img := testgenesis.Approved(t)
 	f := newRequestHistory(t, img)
 	f.normal(f.fundRewards(17, 1, 80_000_000)...)
 	f.captureAccessList()
 	hub := f.n.frozen.Hub
-	cursorSlot := common.BytesToHash([]byte{3}) // exported and allocated are packed uint64 fields.
-	releaseSlot := common.BytesToHash([]byte{5})
+	cursorSlot := common.Hash{31: execution.HubCursorSlot} // exported and allocated are packed uint64 fields.
 	prior := f.n.head
 	checkSnapshot := func() {
 		t.Helper()
@@ -624,15 +606,14 @@ func TestDeferredHubUpgrades(t *testing.T) {
 		db := f.el()
 		cursor := db.GetState(hub, cursorSlot)
 		if f.n.head.E != 1 || f.n.head.ExecutionHash != prior.ExecutionHash || f.n.head.ExecutionRoot != prior.ExecutionRoot ||
-			db.GetCodeHash(hub) != f.n.frozen.Forks.Releases[0].Hash || db.GetState(hub, releaseSlot) != (common.Hash{}) ||
+			db.GetCodeHash(hub) != f.n.frozen.HubCodeHash ||
 			binary.BigEndian.Uint64(cursor[16:24]) != 17 || binary.BigEndian.Uint64(cursor[24:]) != 16 ||
 			f.replica.native.ConsumedSequence != 16 || db.GetBalance(f.n.frozen.Escrow).CmpUint64(params.GWei) != 0 || f.replica.native.Custody.RewardPoolGwei != 47 {
 			t.Fatal("initial Hub or queued deposit changed before first NORMAL")
 		}
 	}
-	// At H=2 a discarded NORMAL applies only the intermediate release. Both
-	// this candidate and the H=4 candidate must return the same stored item.
-	probe := func(stage int) []byte {
+	// Discarded candidates before and after CL-only results must export identical bytes.
+	probe := func() []byte {
 		t.Helper()
 		o, err := f.n.open(f.clock.Now(), protocol.FirstAttempt)
 		if err != nil {
@@ -642,9 +623,8 @@ func TestDeferredHubUpgrades(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if pre.Execution.State.GetCodeHash(hub) != f.n.frozen.Forks.Releases[stage].Hash ||
-			pre.Execution.State.GetState(hub, releaseSlot) != common.BigToHash(big.NewInt(int64(stage))) || len(pre.Execution.ExecutionRequests) != 1 {
-			t.Fatalf("discarded candidate did not install Hub release %d", stage)
+		if pre.Execution.State.GetCodeHash(hub) != f.n.frozen.HubCodeHash || len(pre.Execution.ExecutionRequests) != 1 {
+			t.Fatal("discarded candidate changed Hub identity or request count")
 		}
 		out := pre.Execution.ExecutionRequests[0]
 		values, err := f.hub.Methods["dequeue"].Outputs.Unpack(out[1:])
@@ -658,17 +638,13 @@ func TestDeferredHubUpgrades(t *testing.T) {
 		checkBacklog()
 		return items[0]
 	}
-	previousProtocol, previousExecution := img.ProfilesAt(prior.H)
 	approvedOpen, err := f.n.open(f.clock.Now(), protocol.FirstAttempt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if approvedOpen.ProtocolProfile == previousProtocol && approvedOpen.ExecutionProfile == previousExecution {
-		t.Fatal("activation did not advance either profile")
-	}
 	stale := protocol.Record{Open: approvedOpen}
-	stale.Open.ProtocolProfile, stale.Open.ExecutionProfile = previousProtocol, previousExecution
-	stale.Open.HeightContext, err = protocol.HeightContext(prior, previousProtocol, previousExecution)
+	stale.Open.ProtocolProfile[0] ^= 1
+	stale.Open.HeightContext, err = protocol.HeightContext(prior, stale.Open.ProtocolProfile, stale.Open.ExecutionProfile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -684,9 +660,9 @@ func TestDeferredHubUpgrades(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := f.n.round().Admit(&stale); err == nil || err.Error() != "auction Open differs from frozen parent or development profile" || f.n.Head() != prior {
-		t.Fatalf("stale re-signed profile at activation: %v", err)
+		t.Fatalf("re-signed unapproved profile: %v", err)
 	}
-	queued := probe(1)
+	queued := probe()
 	for range 2 {
 		f.clock += 12
 		f.block(consensus.Offer{Index: 1, Signer: f.other, Input: protocol.Input{BidGwei: 1}, Deliver: func(ctx context.Context, s protocol.SignedSelection, _ protocol.DeliveryRecovery) (consensus.Delivery, error) {
@@ -695,28 +671,25 @@ func TestDeferredHubUpgrades(t *testing.T) {
 		checkBacklog()
 		checkSnapshot()
 	}
-	if !bytes.Equal(probe(2), queued) {
-		t.Fatal("upgrades changed the queued request bytes")
+	if !bytes.Equal(probe(), queued) {
+		t.Fatal("CL-only results changed the queued request bytes")
 	}
 	f.normal(f.fundRewards(1, 2, 80_000_000)...)
 	f.captureAccessList()
 	checkSnapshot()
-	want := img.FrozenExecution().Forks.Releases[execution.FinalHubRelease].Hash
+	want := img.FrozenExecution().HubCodeHash
 	actual := f.el()
 	if actual.GetCodeHash(f.n.frozen.Hub) != want || f.n.native.ConsumedSequence != 18 || f.n.native.Custody.RewardPoolGwei != 49 || !actual.GetBalance(f.n.frozen.Escrow).IsZero() {
-		t.Fatal("release, backlog or funds after upgrade")
+		t.Fatal("unexpected runtime, backlog or funds after resumed execution")
 	}
-	for pos, value := range map[byte]common.Hash{5: common.BigToHash(big.NewInt(execution.FinalHubRelease)), 6: execution.HubLayoutID} {
-		key := common.BytesToHash([]byte{pos})
-		if actual.GetState(f.n.frozen.Hub, key) != value {
-			t.Fatal("wrong final release or layout")
-		}
+	if actual.GetState(hub, common.Hash{31: execution.HubLayoutSlot}) != execution.HubLayoutID {
+		t.Fatal("wrong Hub layout")
 	}
 	requests := f.steps[3].Requests
 	if len(requests) != 1 || requests[0][0] != protocol.HubRequestType {
 		t.Fatal("missing mixed Hub prefix")
 	}
-	prefix, err := protocol.DecodeRequestPrefix(requests[0][1:], m.HubUpgrades[1])
+	prefix, err := protocol.DecodeRequestPrefix(requests[0][1:])
 	if err != nil || len(prefix) != 2 {
 		t.Fatal("invalid mixed prefix", err)
 	}
@@ -728,20 +701,11 @@ func TestDeferredHubUpgrades(t *testing.T) {
 		t.Fatal("published export changed the queued request")
 	}
 	for i, r := range prefix {
-		wantHeight, schema := uint64(1), protocol.InitialRequestSchema
-		if i == 1 {
-			wantHeight, schema = 4, protocol.RequestSchema
-		}
-		if r.Sequence != uint64(17+i) || r.Schema != schema || r.EnqueuedHeight != wantHeight || r.GweiAmount != uint64(i+1) || requestAt(t, f.replica.native, r.Sequence).Status != state.Accepted {
+		wantHeight := []uint64{1, 4}[i]
+		if r.Sequence != uint64(17+i) || r.Schema != protocol.RequestSchema || r.EnqueuedHeight != wantHeight || r.GweiAmount != uint64(i+1) || requestAt(t, f.replica.native, r.Sequence).Status != state.Accepted {
 			t.Fatalf("unexpected mixed prefix item %d", i)
 		}
 	}
-	for _, activation := range []uint64{1, 5} {
-		if _, err := protocol.DecodeRequestPrefix(requests[0][1:], activation); err == nil || err.Error() != "request Schema differs from enqueue profile" {
-			t.Fatalf("schema activation %d: %v", activation, err)
-		}
-	}
-	f.steps[3].ReleaseCode = []hexutil.Bytes{f.n.frozen.Forks.Releases[1].Code, f.n.frozen.Forks.Releases[2].Code}
 	recovered := f.interruptInstall(img, nil)
 	checkSettled := func(head protocol.Head, pool uint64) {
 		t.Helper()
@@ -763,7 +727,7 @@ func TestDeferredHubUpgrades(t *testing.T) {
 		cursor := db.GetState(hub, cursorSlot)
 		if recovered.Head() != head || recovered.native.ConsumedSequence != 18 || recovered.native.Custody.RewardPoolGwei != pool ||
 			binary.BigEndian.Uint64(cursor[16:24]) != 18 || binary.BigEndian.Uint64(cursor[24:]) != 18 ||
-			db.GetState(hub, releaseSlot) != common.BigToHash(big.NewInt(execution.FinalHubRelease)) || db.GetCodeHash(hub) != want || !db.GetBalance(f.n.frozen.Escrow).IsZero() {
+			db.GetCodeHash(hub) != want || !db.GetBalance(f.n.frozen.Escrow).IsZero() {
 			t.Fatal("recovered Hub cursor, pool, escrow or runtime differs")
 		}
 	}

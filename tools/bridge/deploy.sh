@@ -6,9 +6,6 @@ if ! jq -e '.GenericBridge.Settlement.Proxy.Account and .GenericBridge.Hub.Proxy
   probe=$(mktemp -d "$work/deploy.XXXXXX")
   mkdir "$probe/source"
   cp "$work/source/"{manifest.json,authority.json,evidence.json,commitments.json,execution.l2state} "$probe/source/"
-  for runtime in "$work/source"/0x*.bin; do
-    if [[ -f "$runtime" ]]; then cp "$runtime" "$probe/source/"; fi
-  done
   el=$(jq -er .el0 "$work/sources.json")
   anvil --host 127.0.0.1 --port 0 --fork-url "$el" --chain-id 754157 --hardfork osaka >"$probe/fork.log" 2>&1 &
   fork_pid=$!
@@ -19,10 +16,9 @@ if ! jq -e '.GenericBridge.Settlement.Proxy.Account and .GenericBridge.Hub.Proxy
   # The bridge profile is a new development instance built from the same L1 evidence.
   go run ./tools/devnet/command manifest --network "$work/l2-bridge-genesis" --template "$work/source/manifest.json"
 
-  # Probe with the actual disabled runtimes. Their upgraded hashes are initializer
-  # storage, so they do not affect either approved L1 implementation's bytecode.
+  # The disabled L2 runtime hashes live in initializer storage and do not change L1 bytecode.
   "${genesis[@]}" inspect code-hashes --network "$probe/source" > "$probe/core-code.json"
-  jq --arg kind "${2:-bridge}" 'if $kind == "metis" then .LiquidGwei -= (600000000 - .ReserveGwei) | .ReserveGwei=600000000 else . end | .GenericBridge={L1ChainID:754157,Owner:.LiquidRecipient,L1OutboxInstance:"0x0000000000000000000000000000000000000000000000000000000000000001",L2OutboxInstance:"0x0000000000000000000000000000000000000000000000000000000000000002",EpochCapacity:(if $kind=="eth" or $kind=="metis" then 1 elif $kind=="bridge" then 3 else 300 end),MaxTargetGas:160000,MaxDataBytes:4096,FixedFeeWei:13} | if $kind=="asset" then .GenericBridge.L2Transition={SuccessorInstance:"0x0000000000000000000000000000000000000000000000000000000000000003",SuccessorCapacity:7,ActivationBlock:40} else . end' "$work/l2-bridge-genesis/manifest.json" > "$probe/profile.json"
+  jq --arg kind "${2:-bridge}" 'if $kind == "metis" then .LiquidGwei -= (600000000 - .ReserveGwei) | .ReserveGwei=600000000 else . end | .GenericBridge={L1ChainID:754157,Owner:.LiquidRecipient,L1OutboxInstance:"0x0000000000000000000000000000000000000000000000000000000000000001",L2OutboxInstance:"0x0000000000000000000000000000000000000000000000000000000000000002",EpochCapacity:(if $kind=="eth" or $kind=="metis" then 1 elif $kind=="bridge" then 3 else 2 end),MaxTargetGas:160000,MaxDataBytes:4096,FixedFeeWei:13}' "$work/l2-bridge-genesis/manifest.json" > "$probe/profile.json"
   node tools/da/deploy-local.mjs "$probe" "$probe/profile.json"
   node tools/bridge/deploy-l1.mjs "$probe" "$probe/profile.json" "$probe/core-code.json" "${2:-bridge}" > "$probe/bridge.json"
   approved="$probe/approved"
@@ -30,12 +26,6 @@ if ! jq -e '.GenericBridge.Settlement.Proxy.Account and .GenericBridge.Hub.Proxy
   cp "$work/source/"{authority,evidence}.json "$approved/"
   jq --slurpfile settlement "$probe/settlement-deployment/plan.json" --slurpfile bridge "$probe/bridge-deployment/plan.json" \
     '.GenericBridge += ($settlement[0].genesisBindings + $bridge[0].genesisBindings)' "$probe/profile.json" > "$approved/manifest.json"
-  if [[ ${2:-} == asset || ${2:-} == eth ]]; then
-    node tools/bridge/upgrade-proxy.mjs "$probe" prepare
-    cp "$probe/receiver-init.hex" "$work/receiver-init.hex"
-    jq --slurpfile upgrade "$probe/receiver-upgrade.json" '.GenericBridge.ReceiverUpgrade=$upgrade[0]' "$approved/manifest.json" > "$approved/updated.json"
-    mv "$approved/updated.json" "$approved/manifest.json"
-  fi
   "${genesis[@]}" generate --network "$approved" > "$approved/commitments.json"
   mv "$work/source" "$probe/previous-source"
   if ! mv "$approved" "$work/source"; then

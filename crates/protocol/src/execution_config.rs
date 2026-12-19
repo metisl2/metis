@@ -2,10 +2,6 @@
 
 use crate::{BlockID, BlockIDDomain, Hash, HeaderRoot, derive_block_id};
 use serde::Deserialize;
-use ssz_types::{
-    FixedVector,
-    typenum::{U2, U3},
-};
 use tree_hash::TreeHash;
 use tree_hash_derive::TreeHash;
 
@@ -14,8 +10,6 @@ pub struct GenesisHeader {
     pub instance: [u8; 32],
     pub protocol_profile: [u8; 32],
     pub execution_profile: [u8; 32],
-    pub hub_upgrades: FixedVector<u64, U2>,
-    pub hub_code_hashes: FixedVector<[u8; 32], U3>,
     pub h: u64,
     pub e: u64,
     pub chain_id: u64,
@@ -194,20 +188,12 @@ mod tests {
             profile["ExecutionProfileID"]
         );
         let domain = BlockIDDomain(Hash(hash(&profile["BlockIDDomain"]).0));
-        let hub_hashes: Vec<_> = profile["HubCodeHashes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .flat_map(|v| hash(v).0)
-            .collect();
         let compute = |config: &ExecutionConfig| {
             let root = config.tree_hash_root();
             let fields = [
                 hash(&manifest["Instance"]),
                 hash(&profile["ProtocolProfileID"]),
                 hash(&manifest["ExecutionProfileID"]),
-                Hash256::ZERO,
-                tree_hash::merkle_root(&hub_hashes, 3),
                 Hash256::ZERO,
                 Hash256::ZERO,
                 manifest["ChainID"].as_u64().unwrap().tree_hash_root(),

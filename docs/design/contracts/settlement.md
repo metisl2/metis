@@ -79,7 +79,7 @@ struct AcceptedRecord {
 }
 ```
 
-An absent Outbox has `present = false` and zero identity, root and count. A present Outbox must use the domain scheduled at the post-anchor execution height. A present parent cannot transition to absent. Within the same domain, the count cannot decrease and an unchanged count preserves the root. When E does not advance, the execution hash, state root and entire Outbox tuple must equal the parent's. See DA/ZK §11.1 for AcceptedID.
+An absent Outbox has `present = false` and zero identity, root and count. A present Outbox must match the nonzero immutable `outboxDomain` set at deployment. Once present, the checkpoint must stay present with the same identity. Its global count cannot decrease and an unchanged count preserves the root, including across Epoch boundaries. When E does not advance, the execution hash, state root and entire Outbox tuple must equal the parent's. See DA/ZK §11.1 for AcceptedID.
 
 ```text
 Keccak256(abi.encode(Keccak256("METIS_ACCEPTED_V1"), NetworkInstanceID, SettlementInstanceID,
@@ -105,7 +105,7 @@ acceptRange:
     read parentAnchor from currentAnchor()
     require manifest.parentBlockID == parent.consensusBlockID
     require manifest.endHeight == postAnchor.H && manifest.lastBlockID == postAnchor.BlockID
-    check H/E bounds, CL-only inheritance and the Outbox transition
+    check H/E bounds, CL-only inheritance and Outbox continuity
     require fixed HistoryRegistry has exact authenticated historyCheckpointID
     require exactly 160 * N opening bytes and rebuild blobHashesRoot from the commitments
     verify every actual KZG Opening and canonical OpeningDigest
@@ -202,10 +202,12 @@ FreshSettlementInstanceID = keccak256(abi.encode(D("METIS_SETTLEMENT_INSTANCE_V1
     uint256(ethereumChainID), ethereumGenesisHash, address(settlementProxy)))
 ```
 
-The program fields are nonzero. The external release fixes the serialization used for the aggregation ProgramID, the commitment to the ordered child program and VK selection rules, the final verification key commitment, and the identifier of the canonical backend journal/hash schema. `METIS_SETTLEMENT_PUBLIC_VALUES_V1` identifies the existing fixed Solidity public-value layout. The [Proven Replay Manifest](../da-settlement/proven-replay.md#publication-and-proof-inputs) uses codec 1 and the existing BatchID domain. Production approval requires the aggregate program to authenticate the off-chain Signature Proof. The HistoryRegistry network is the Ethereum genesis hash and the Settlement network is the Metis NetworkInstanceID. H selects the source STF Profile and E selects the Outbox domain.
+The program fields are nonzero. The external release fixes the serialization used for the aggregation ProgramID, the commitment to the ordered child program and VK selection rules, the final verification key commitment, and the identifier of the canonical backend journal/hash schema. `METIS_SETTLEMENT_PUBLIC_VALUES_V1` identifies the existing fixed Solidity public-value layout. The [Proven Replay Manifest](../da-settlement/proven-replay.md#publication-and-proof-inputs) uses codec 1 and the existing BatchID domain. Production approval requires the aggregate program to authenticate the off-chain Signature Proof. The HistoryRegistry network is the Ethereum genesis hash and the Settlement network is the Metis NetworkInstanceID. H selects the source STF Profile. Every present Outbox checkpoint must match the immutable domain set at deployment, regardless of E.
 
 In a production initializer the contract derives the schedule commitment from the input schedule and reads the HistoryRegistry parameters from the fixed route. It compares the result to the selected Settlement Profile and the range adapter's `profileID()`. The deployment plan checks the Ethereum chain and genesis, pins the external Range adapter runtime hash and verifies the deployed configuration at export. The adapter metadata is a consistency check. Production acceptance must verify that the audited immutable adapter and Guest enforce these exact program, schedule, HistoryRegistry and journal bindings, including the selected source Profile for every signed Open. The [configuration vector](../../../spec/testvectors/da/settlement-profile.json) fixes the encoding with test inputs. Approval of an actual Profile ID requires the external artifacts and joint verification.
 
 ### 7.3 Routing, History, and Permissions
+
+The current node authenticates a single fixed implementation for each approved Settlement and HistoryRegistry proxy. An on-chain upgrade alone cannot authorize a different implementation for historical proofs.
 
 The core implementation code of Settlement and HistoryRegistry defines the approved version and the available historical range, linking the precise network/instance, source STF, Codec, History/Settlement Profile, the program, and the real Verifier address/CodeHash. Protected L1 Transparent Proxy upgrades enable the addition of approved routes or emergency deactivation paths for vulnerabilities; it does not provide ordinary Owner `setVerifier`, optional VK, or writable dynamic route Registry. The protected upgrade retains the identity/historical evidence of the old program, the real Accepted, and irreversible authentication records, without reinterpreting historical Proof with new semantics; unknown/incorrect versions/deactivated paths reject new verification. The handling of historical safety incidents and approved facts falls under protocol safety events, and cannot be modified by ordinary Owner to alter existing Accepted or granted rights. The emergency deactivation response depends on the external upgrade Owner, and no automatic response is claimed. DA Batch is split at the actual source STF Profile boundary; an inactive program does not affect unrelated legal L2 operations. SC07/08/16, DZ07–09/13; main specification §7.6.

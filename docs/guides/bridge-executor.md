@@ -38,7 +38,7 @@ pnpm --filter @metisl2/bridge-spa build
 node tools/bridge/site-config.mjs "$WORK" "$L1_RPC" "$L2_RPC" "$MIRROR" eth metis asset > build/bridge-spa/bridge-config.json
 ```
 
-Serve the contents of `build/bridge-spa/` with a static HTTP server. The generator reads approved fresh deployment artifacts, checks both RPC genesis block hashes and emits only public configuration. List the asset kinds active on that deployment. To serve several deployments, concatenate their entries in the top-level `pairs` array. Each entry declares both chains and bridge instances, Outbox domains and epoch capacities, asset ID/version pairs, the approved settlement/finality route and the public proof origin. Use the generated file as the schema example; the executable schema is in [config.ts](../../bridge-spa/src/config.ts).
+Serve the contents of `build/bridge-spa/` with a static HTTP server. The generator reads approved fresh deployment artifacts, checks both RPC genesis block hashes and emits only public configuration. List the asset kinds active on that deployment. To serve several deployments, concatenate their entries in the top-level `pairs` array. Each entry declares both chains, each with one `instance` object containing its Outbox `id`, `domain` and Epoch `capacity`, asset ID/version pairs, the approved settlement/finality route and the public proof origin. Use the generated file as the schema example; the executable schema is in [config.ts](../../bridge-spa/src/config.ts).
 
 Set `BRIDGE_PUBLIC_L1_RPC`, `BRIDGE_PUBLIC_L2_RPC` and `BRIDGE_PUBLIC_MIRROR` to override the browser-facing endpoints independently of the RPCs used for generating the configuration. Use same-origin paths or endpoints that permit the site origin. Direct the Metis RPC to a node that supports transaction submission and `metis_estimateTransactionFees`. Optional `l1.explorerApi` and `l2.explorerApi` URLs accept a `contract/getabi` query. Deployments requiring a private API key can expose a same-origin relay that inserts the key on the server.
 
@@ -46,7 +46,7 @@ The configuration and the configured chain read endpoints are supplied by the si
 
 ## Execute M→E Messages from a Static Mirror
 
-The wallet reads the Ethereum RPC endpoint, chain ID, Genesis execution block hash, Dispatcher and Settlement proxy and implementation deployments, optional Dispatcher activation block, HistoryRegistry address, and the network, instance, and Settlement Profile identities from approved deployment configuration. The devnet saves this configuration as `static-wallet.json`. The tree identity is derived from the source domain, Outbox instance, commitment version, and Epoch capacity. For execution spanning instances, the wallet configuration must also include the approved predecessor and successor source domains and the execution height of the cutover.
+The wallet reads the Ethereum RPC endpoint, chain ID, Genesis execution block hash, Dispatcher and Settlement proxy and implementation deployments, HistoryRegistry address, and the network, instance, and Settlement Profile identities from approved deployment configuration. The devnet saves this configuration as `static-wallet.json`. The tree identity is derived from the source domain, Outbox instance, commitment version, and Epoch capacity. Use the same tree ID across Epochs. For source nonce `n`, select Epoch `floor(n / capacity)` and pass the original global nonce. The wallet checks the Accepted domain for both current and sealed roots.
 
 ```sh
 node tools/bridge/static-wallet.mjs "$WALLET_ROUTE" "$STATIC_ORIGIN" "$TREE_ID" "$EPOCH" "$SOURCE_NONCE" "${WIDTH:-1}"
@@ -69,6 +69,8 @@ The AWS SDK default credential chain supplies runtime credentials for both KMS w
 ## Index and inspect a deployment
 
 `metis-executor index metis --db INDEX --network NETWORK --rpc METIS_RPC` reads the installed Metis Outbox from a verified node. `metis-executor index ethereum --db INDEX --network NETWORK --beacon BEACON_API --execution EXECUTION_RPC --l1-through NUMBER` waits for the index to cover the selected Ethereum execution height under Beacon finality. Use the same closed index with `metis-executor status --db INDEX` or `metis-executor refund-candidate --db INDEX --message-id MESSAGE_ID`.
+
+Use the Genesis Hub and Dispatcher bindings for the entire Ethereum index. The indexer rejects an `Upgraded` event pointing to a different implementation, even if a later event in the same block restores the approved address. If indexing stops, check the proxy code, ERC-1967 slot and implementation code at the reported block against the [deployment record](l1-deployment.md). Preserve the last verified cursor and investigate the mismatch before resuming. The same bindings apply to archived proofs and wallet execution.
 
 Use `metis-da settlement verify-registration --work DEPLOYMENT --checkpoint-id CHECKPOINT_ID --accepted-id ACCEPTED_ID` to verify [native evidence](da-settlement.md#native-registration-evidence) for a specific record offline. Use `metis-executor proof open` to read a published static proof.
 
@@ -111,5 +113,3 @@ Recovery checks the target chain, dispatcher, installed head, current outcomes, 
 `node tools/bridge/prepare-refund.mjs "$ROUTE" e2m "$MESSAGE_ID" "$HEIGHT" "$ACCEPTED_ID"` checks the Metis destination state against the specified Accepted record. For the reverse direction, use `m2e "$MESSAGE_ID" "$ORIGIN_ID"` to check Ethereum destination state. Both forms accept a verified refund index directory as the final argument. When eligible, the wallet returns a transaction that any account can submit. The contract pays the principal to the recipient fixed by the source message.
 
 See the controlled deployment and message and asset reproduction steps in [M6](../plans/m6.md#acceptance-evidence) and [M7](../plans/m7.md#acceptance-evidence).
-
-The L2 Dispatcher binds the Ethereum Hub implementation at Genesis. The repository upgrade command refuses online Hub replacement, including when sending is paused. Use the receiver upgrade exercise for L1 Dispatcher upgrades.

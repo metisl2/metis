@@ -41,7 +41,7 @@ acceptRange(manifest, packedOpenings, historyCheckpointID, post, proof):
     require manifest.parent_block_id == parent.consensus_block_id
     require manifest.end_height == post.consensus_height
     require manifest.last_block_id == post.consensus_block_id
-    require valid H/E bounds, CL-only inheritance and Outbox transition
+    require valid H/E bounds, CL-only inheritance and fixed-domain Outbox continuity
     require approved HistoryRegistry authenticates exact historyCheckpointID
     require exactly 160 * N opening bytes
     derive ordered versioned hashes from commitments and check blobHashesRoot
@@ -65,7 +65,7 @@ Two proofs of history serve different decisions. Before acceptance, the Registry
 
 ### 12.1 Native endpoint verification and T21
 
-1. Start from the approved Ethereum trust anchor and authenticate a finalized execution state using FinalizedEvidence. At that root verify the Registry proxy account and code, its ERC-1967 implementation slot, the approved implementation account and code, and `registered[checkpointID] == 1` under the proxy storage root. Match immutable network, instance, Profile and fork parameters against the approved deployment. Recompute the ID from the registration preimage.
+1. Start from the approved Ethereum trust anchor and authenticate a finalized execution state using FinalizedEvidence. The approved Registry route fixes one proxy and implementation pair for every opening, including the addresses and both runtime code hashes. At that root verify the Registry proxy account and code, its ERC-1967 implementation slot, the approved implementation account and code, and `registered[checkpointID] == 1` under the proxy storage root. Match immutable network, instance, Profile and fork parameters against the approved deployment. Recompute the ID from the registration preimage.
 2. From that checkpoint verify the historical SSZ path to an execution state containing the Accepted endpoint. Use fork-appropriate payload or executed-parent semantics. Under this second root open Settlement, its implementation and layout, all record fields and ID. Recompute the ID using the network and Settlement instance and compare the required endpoint. Select implementations by the Ethereum block for each proof and interpret the record under its historical rules. The two state roots may differ. Never splice witnesses across them.
 3. Index by network, Settlement instance, H, AcceptedID and checkpoint. Preserve independently authenticated alternatives for the same ID. When two independently valid IDs conflict at one height, preserve both and halt affected operations. Malformed candidates and unavailable RPCs cannot establish a conflict.
 

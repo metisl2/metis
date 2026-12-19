@@ -34,6 +34,6 @@ const { domain, transaction } = asset
       data: params[1],
       targetGasLimit: BigInt(params[2]),
     });
-if (!cfg.outboxInstances[direction].some((instance) => instance.domain === domain))
+if (cfg.outboxInstances[direction].domain !== domain)
   throw Error("quoted source domain differs from approved deployment");
 console.log(JSON.stringify({ ...transaction, value: toHex(transaction.value) }));

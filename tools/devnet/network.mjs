@@ -242,8 +242,7 @@ export async function exportHistory(root, name, height, target, source = join(ro
   if (existsSync(target)) throw Error("export destination already exists: " + target);
   const stage = mkdtempSync(target + ".tmp-");
   try {
-    for (const file of freshNetworkFiles(source))
-      copyFileSync(join(source, file), join(stage, file));
+    for (const file of freshNetworkFiles) copyFileSync(join(source, file), join(stage, file));
     const records = execFileSync(binary, ["genesis", "inspect", "records", "--network", stage]);
     writeFileSync(join(stage, "genesis_state.json"), records);
     const { GenesisBlockID } = JSON.parse(readFileSync(join(stage, "commitments.json"), "utf8"));

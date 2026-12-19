@@ -80,13 +80,12 @@ func TestRequestPhaseAtHeight(t *testing.T) {
 	view := requestHistoryView{frozen: execution.NormalContext{Hub: hub, Escrow: escrow}}
 	db.SetCode(hub, []byte{1}, tracing.CodeChangeGenesis)
 	db.SetCode(escrow, []byte{2}, tracing.CodeChangeGenesis)
-	view.frozen.Forks.Releases[2].Hash = db.GetCodeHash(hub)
+	view.frozen.HubCodeHash = db.GetCodeHash(hub)
 	view.frozen.EscrowCodeHash = db.GetCodeHash(escrow)
-	db.SetState(hub, common.Hash{31: 2}, r.Instance)
-	db.SetState(hub, common.Hash{31: 3}, common.Hash{23: 1})
-	db.SetState(hub, common.Hash{31: 5}, common.Hash{31: 2})
-	db.SetState(hub, common.Hash{31: 6}, execution.HubLayoutID)
-	key := crypto.Keccak256Hash(common.Hash{31: 1}.Bytes(), common.Hash{31: 4}.Bytes())
+	db.SetState(hub, common.Hash{31: execution.HubInstanceSlot}, r.Instance)
+	db.SetState(hub, common.Hash{31: execution.HubCursorSlot}, common.Hash{23: 1})
+	db.SetState(hub, common.Hash{31: execution.HubLayoutSlot}, execution.HubLayoutID)
+	key := crypto.Keccak256Hash(common.Hash{31: 1}.Bytes(), common.Hash{31: execution.HubQueueSlot}.Bytes())
 	db.SetState(hub, key, common.Hash{30: 4, 31: 1})
 	start := new(big.Int).SetBytes(crypto.Keccak256(key[:]))
 	for i := 0; i < len(data); i += 32 {
@@ -98,7 +97,7 @@ func TestRequestPhaseAtHeight(t *testing.T) {
 	terms := common.BigToHash(new(big.Int).Add(lock.Big(), big.NewInt(1)))
 	db.SetState(escrow, terms, common.Hash{3: 5, 11: 3, 12: 3})
 	end := db.Copy()
-	end.SetState(hub, common.Hash{31: 3}, common.Hash{23: 1, 31: 1})
+	end.SetState(hub, common.Hash{31: execution.HubCursorSlot}, common.Hash{23: 1, 31: 1})
 	end.SetState(hub, key, common.Hash{})
 	end.SetState(escrow, terms, common.Hash{3: 4, 11: 3, 12: 3})
 	view.chain = execution.NewChain(&logHistory{head: 2}, storage.Execution{}, func(_ context.Context, root common.Hash) (*state.StateDB, error) {
@@ -156,12 +155,12 @@ func TestRequestPhaseAtHeight(t *testing.T) {
 	if _, err := api.GetRequest(t.Context(), 1, nil); err == nil {
 		t.Fatal("refundable member deposit accepted")
 	}
-	end.SetState(hub, common.Hash{31: 3}, common.Hash{23: 1})
+	end.SetState(hub, common.Hash{31: execution.HubCursorSlot}, common.Hash{23: 1})
 	var missing *execution.MissingHistory
 	if _, err := api.GetRequest(t.Context(), 2, nil); err == nil || errors.As(err, &missing) {
 		t.Fatal("cursor mismatch hidden by null result")
 	}
-	end.SetState(hub, common.Hash{31: 6}, common.Hash{})
+	end.SetState(hub, common.Hash{31: execution.HubLayoutSlot}, common.Hash{})
 	if _, err := api.GetRequest(t.Context(), 2, nil); !errors.As(err, &missing) || missing.Height != 3 || missing.Unit != "H" || missing.ErrorCode() != storage.HistoryUnavailableCode {
 		t.Fatal("unavailable historical layout", err)
 	}

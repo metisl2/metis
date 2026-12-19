@@ -16,20 +16,17 @@ import (
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
-	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/protocol"
 )
 
-// Cross the two scheduled STF boundaries using the same signed records as the
-// native and Rust replay tests. The Foundry consumer verifies the KZG openings.
-func TestDeferredProfileSettlementVector(t *testing.T) {
+// Bind three consecutive publications to the signed backlog history and real KZG openings.
+func TestBacklogSettlementVector(t *testing.T) {
 	t.Chdir("../..")
 	var history struct {
-		Genesis     genesis.Commitments
-		HubUpgrades genesis.HubSchedule
-		Steps       []struct{ Record, Header hexutil.Bytes }
+		Genesis genesis.Commitments
+		Steps   []struct{ Record, Header hexutil.Bytes }
 	}
-	f, err := os.Open("spec/testvectors/requests/TestDeferredHubUpgrades.json.gz")
+	f, err := os.Open("spec/testvectors/requests/TestHubBacklogAcrossConsensusOnlyResults.json.gz")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,20 +39,7 @@ func TestDeferredProfileSettlementVector(t *testing.T) {
 	if err = json.NewDecoder(z).Decode(&history); err != nil {
 		t.Fatal(err)
 	}
-	m, err := jsonfile.Read[genesis.Manifest]("spec/genesis/manifest.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	m.HubUpgrades = history.HubUpgrades
-	body, err := json.Marshal(m)
-	if err != nil {
-		t.Fatal(err)
-	}
-	file := t.TempDir() + "/manifest.json"
-	if err = os.WriteFile(file, body, 0600); err != nil {
-		t.Fatal(err)
-	}
-	image, err := genesis.Build(file, "spec/genesis/authority.json", "spec/genesis/evidence.json", "contracts/out")
+	image, err := genesis.BuildApproved("spec/genesis", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,12 +68,12 @@ func TestDeferredProfileSettlementVector(t *testing.T) {
 	}
 	parent := first.Open.Parent
 	for _, end := range []uint64{1, 2, 5} {
-		p, err := store.Collect(t.Context(), parent, da.SettlementTarget{Profile: crypto.Keccak256Hash([]byte("profile"))}, domain, da.CollectionPolicy{Through: 5, MaxWait: time.Minute, Compress: false}, func(_ context.Context, h uint64) ([]byte, error) { return history.Steps[h-1].Record, nil }, image.ProfilesAt)
+		p, err := store.Collect(t.Context(), parent, da.SettlementTarget{Profile: crypto.Keccak256Hash([]byte("profile"))}, domain, da.CollectionPolicy{Through: end, MaxWait: time.Minute, Compress: false}, func(_ context.Context, h uint64) ([]byte, error) { return history.Steps[h-1].Record, nil }, image.ProfilesAt)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if p.Manifest.EndHeight != end {
-			t.Fatal("profile boundary", p.Manifest)
+			t.Fatal("requested publication boundary", p.Manifest)
 		}
 		_, o, err := rangeOpenings(store, p, crypto.Keccak256Hash([]byte("instance")))
 		if err != nil || len(o) != 1 {
@@ -111,19 +95,19 @@ func TestDeferredProfileSettlementVector(t *testing.T) {
 		}
 		vector.Ranges = append(vector.Ranges, batch{raw, parent, o[0]})
 	}
-	body, err = json.MarshalIndent(vector, "", "  ")
+	body, err := json.MarshalIndent(vector, "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}
 	body = append(body, '\n')
-	const path = "spec/testvectors/da/deferred-profiles.json"
-	if os.Getenv("METIS_EXPORT_DEFERRED_VECTOR") == "1" {
+	const path = "spec/testvectors/da/backlog-ranges.json"
+	if os.Getenv("METIS_EXPORT_BACKLOG_VECTOR") == "1" {
 		if err = os.WriteFile(path, body, 0644); err != nil {
 			t.Fatal(err)
 		}
 	}
 	expected, err := os.ReadFile(path)
 	if err != nil || !bytes.Equal(expected, body) {
-		t.Fatal("deferred settlement vector differs", err)
+		t.Fatal("backlog settlement vector differs", err)
 	}
 }

@@ -36,14 +36,10 @@ if (
   metis.genesisHash !== load(join(work, "source/commitments.json")).ExecutionBlockHash
 )
   throw Error("RPC does not match deployed network");
-const instances = (direction) =>
-  suite.outboxInstances[direction].map(({ id, domain }, index) => ({
-    id,
-    domain,
-    capacity: index
-      ? (direction === "e2m" ? bridge.L1Transition : bridge.L2Transition).SuccessorCapacity
-      : bridge.EpochCapacity,
-  }));
+const instance = (direction) => ({
+  ...suite.outboxInstances[direction],
+  capacity: bridge.EpochCapacity,
+});
 const specs = {
   eth: [2, zeroAddress, "ETH"],
   metis: [3, suite.l1MetisToken, "METIS"],
@@ -80,7 +76,7 @@ console.log(
             registry: suite.l1Registry,
             factory: suite.l1Factory,
             fromBlock: Number(suite.l1HubFromBlock ?? 0),
-            instances: instances("e2m"),
+            instance: instance("e2m"),
           },
           l2: {
             ...metis,
@@ -91,7 +87,7 @@ console.log(
             registry: system.L2AssetAdapterRegistry,
             factory: system.L2CallerFactory,
             fromBlock: 0,
-            instances: instances("m2e"),
+            instance: instance("m2e"),
           },
           proof: {
             network: route.network,
@@ -101,14 +97,6 @@ console.log(
             settlement: route.address,
             receiver: bridge.Receiver,
             settlementDeployment: bridge.Settlement,
-            receiverUpgrade: bridge.ReceiverUpgrade,
-            ...(bridge.L2Transition && {
-              transition: {
-                primary: suite.outboxInstances.m2e[0].domain,
-                successor: suite.outboxInstances.m2e[1].domain,
-                activationBlock: String(bridge.L2Transition.ActivationBlock),
-              },
-            }),
           },
         },
       ],

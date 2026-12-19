@@ -1,4 +1,4 @@
-// Funded local test roles shared by the deployment and proxy upgrade ceremonies.
+// Separate business and ProxyAdmin owners for the local bridge.
 import { mnemonicToAccount } from "viem/accounts";
 
 const mnemonic = "test test test test test test test test test test test junk";

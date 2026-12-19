@@ -61,8 +61,6 @@ const config = {
   gloasEpoch: 100,
   settlementProfile: id("settlement"),
   outboxDomain,
-  successorOutboxDomain: zeroHash,
-  outboxActivationE: 0,
   anchor: ["block", "state", "execution", "storage"].map(id),
   profileStarts: [1],
   profiles: [id("source")],
@@ -274,7 +272,7 @@ for (const [field, value, message] of [
   ["anchor", [id("different allocation"), ...bridge.anchor.slice(1)], /settlement anchor/],
   ["profiles", [id("different profile")], /settlement source profiles/],
   ["profileStarts", [2], /settlement source profile schedule/],
-  ["outboxActivationE", 42, /settlement activation height/],
+  ["outboxDomain", id("foreign"), /settlement Outbox domain/],
 ]) {
   await assert.rejects(plan("wrong-" + field, { ...bridge, [field]: value }, "bridge"), message);
 }

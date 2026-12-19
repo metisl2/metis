@@ -6,7 +6,6 @@ import {Script} from "forge-std/Script.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import {BridgeCodec as B} from "../contracts/shared/bridge/BridgeCodec.sol";
-import {InstanceTransition} from "../contracts/shared/bridge/OutboxInstances.sol";
 import {L2_OUTBOX, L2_BRIDGE_DISPATCHER} from "../contracts/l2/system/SystemAddresses.sol";
 import {AssetMappingRegistry} from "../contracts/shared/bridge/AssetMappingRegistry.sol";
 import {L1BridgeHub} from "../contracts/l1/L1BridgeHub.sol";
@@ -131,16 +130,7 @@ contract DeployL1 is Script {
             );
         }
         address impl = deploy(
-            "SettlementImplementation",
-            "L1Settlement",
-            abi.encode(
-                history,
-                range,
-                configHash(".outboxDomain"),
-                configHash(".successorOutboxDomain"),
-                configUint64(".outboxActivationE"),
-                program
-            )
+            "SettlementImplementation", "L1Settlement", abi.encode(history, range, configHash(".outboxDomain"), program)
         );
         // Development deploys a fresh range verifier. Production reuses the approved adapter.
         address expectedProxy = predicted(development ? 4 : 3);
@@ -190,15 +180,6 @@ contract DeployL1 is Script {
         require(ok, "development gas funding");
     }
 
-    function transition(string memory key) private view returns (InstanceTransition memory) {
-        if (!vm.keyExistsJson(cfg, key)) return InstanceTransition(0, 0, 0);
-        return InstanceTransition(
-            configHash(string.concat(key, ".SuccessorInstance")),
-            configUint64(string.concat(key, ".SuccessorCapacity")),
-            configUint64(string.concat(key, ".ActivationBlock"))
-        );
-    }
-
     function predicted(uint256 offset) private view returns (address) {
         return vm.computeCreateAddress(signer, nonce + offset);
     }
@@ -246,8 +227,7 @@ contract DeployL1 is Script {
                     configUint64(".genesisHeight"),
                     configUint64(".maxTargetGas"),
                     configUint64(".maxDataBytes")
-                ),
-                transition(".l1Transition")
+                )
             )
         );
         require(
@@ -273,24 +253,14 @@ contract DeployL1 is Script {
         impl = deploy(
             "DispatcherImplementation",
             "L1BridgeDispatcher",
-            abi.encode(
-                m2e,
-                capacity,
-                factory,
-                target,
-                configUint64(".genesisHeight"),
-                registry,
-                hub,
-                L2_OUTBOX,
-                transition(".l2Transition")
-            )
+            abi.encode(m2e, capacity, factory, target, configUint64(".genesisHeight"), registry, hub, L2_OUTBOX)
         );
         require(
             receiver
                 == proxy(
                     "Dispatcher",
                     impl,
-                    abi.encodeCall(L1BridgeDispatcher.initialize, (owner, m2e, configHash(".outboxCodeHash")))
+                    abi.encodeCall(L1BridgeDispatcher.initialize, (owner, configHash(".outboxCodeHash")))
                 ),
             "dispatcher prediction"
         );

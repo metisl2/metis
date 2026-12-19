@@ -1,13 +1,8 @@
-import { globSync } from "node:fs";
+export const generatedGenesisFiles = ["commitments.json", "execution.l2state"];
 
-export function generatedGenesisFiles(directory) {
-  return [
-    "commitments.json",
-    "execution.l2state",
-    ...globSync("0x*.bin", { cwd: directory }).sort(),
-  ];
-}
-
-export function freshNetworkFiles(directory) {
-  return ["manifest.json", "authority.json", "evidence.json", ...generatedGenesisFiles(directory)];
-}
+export const freshNetworkFiles = [
+  "manifest.json",
+  "authority.json",
+  "evidence.json",
+  ...generatedGenesisFiles,
+];

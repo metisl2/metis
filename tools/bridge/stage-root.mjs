@@ -1,4 +1,4 @@
-// Freeze an active, sealed or closed Outbox epoch under an authenticated Accepted record.
+// Freeze a current or sealed Outbox epoch under an authenticated Accepted record.
 import assert from "node:assert/strict";
 
 import {
@@ -20,11 +20,11 @@ import { nativeAccepted } from "../da/native.mjs";
 import { saveTask } from "../genesis/registration-task.mjs";
 
 import { parseProtocolJSON } from "../da/protocol-json.mjs";
-const [work, name, checkpoint, stage, manifest, instanceID, epochArgument, l2RPC, archiveRPC] =
+const [work, name, checkpoint, stage, manifest, epochArgument, l2RPC, archiveRPC] =
   process.argv.slice(2);
 if (!manifest)
   throw Error(
-    "usage: stage-root.mjs WORK RANGE CHECKPOINT STAGE MANIFEST [INSTANCE EPOCH L2_RPC ARCHIVE_RPC]",
+    "usage: stage-root.mjs WORK RANGE CHECKPOINT STAGE MANIFEST [EPOCH L2_RPC ARCHIVE_RPC]",
   );
 const load = (p) => parseProtocolJSON(readFileSync(join(work, p)));
 const abi = (name) =>
@@ -66,31 +66,19 @@ assert.deepEqual(
   { ...verified.Outbox, count: String(verified.Outbox.count) },
 );
 assert(current.present);
-const instances = bridge.outboxInstances.m2e;
-const instance = instances.find((x) =>
-  instanceID ? x.id === instanceID : x.domain === current.identity,
-);
-assert(instance, "unapproved Outbox");
+const instance = bridge.outboxInstances.m2e;
+assert.equal(current.identity, instance.domain, "unapproved Outbox");
 const genesis = load("source/manifest.json").GenericBridge;
-const capacity = BigInt(
-  instance.id === genesis.L2OutboxInstance
-    ? genesis.EpochCapacity
-    : genesis.L2Transition.SuccessorCapacity,
-);
-const active = current.identity === instance.domain;
-if (!active) {
-  assert.equal(instances[0].domain, instance.domain);
-  assert.equal(instances[1]?.domain, current.identity);
-  assert(post.executionHeight >= BigInt(genesis.L2Transition.ActivationBlock));
-}
+assert.equal(instance.id, genesis.L2OutboxInstance);
+const capacity = BigInt(genesis.EpochCapacity);
 const opening = {
   height: BigInt(height),
   acceptedID,
   outboxAccount: [],
   tree: { count: [], root: [] },
 };
-let count = current.count,
-  root = current.root;
+const count = current.count;
+let root = current.root;
 const l2 = l2RPC ? createPublicClient({ transport: http(l2RPC) }) : undefined;
 const target = await read(bridge.l1Dispatcher, "L1BridgeDispatcher", "outbox", []);
 const fixed = { blockHash: post.executionBlockHash, requireCanonical: true };
@@ -108,17 +96,13 @@ const proofAt = async (slots) => {
   return archive.request(request);
 };
 const countSlot = bridgeTreeSlot(instance.domain);
-if (!active) {
-  const raw = await proofAt([countSlot]);
-  count = BigInt.asUintN(64, BigInt(raw.storageProof[0].value) >> 64n);
-}
 assert(count > 0n, "empty Outbox");
 const last = (count - 1n) / capacity;
 const epoch = epochArgument === undefined ? last : BigInt(epochArgument);
 assert(epoch >= 0n && epoch <= last);
 const sealed = epoch < last;
 const epochCount = sealed ? capacity : count - epoch * capacity;
-if (!active || sealed) {
+if (sealed) {
   const rootSlot = outboxRootSlot(instance.domain, epoch, sealed);
   const raw = await proofAt([countSlot, rootSlot]);
   const field = (key) => raw.storageProof.find((x) => BigInt(x.key) === BigInt(key));
@@ -138,7 +122,7 @@ const identity = {
   rootGlobalCount: epoch * capacity + epochCount,
   root,
 };
-if (!active || sealed)
+if (sealed)
   await verifyOutboxOpening(
     post.executionStateRoot,
     target,
@@ -181,6 +165,6 @@ if (inbox) {
     manifest: staged.manifest,
     height: String(height),
     stage: resolve(stage),
-    finalEpoch: sealed || !active || identity.epochCount === capacity,
+    finalEpoch: identity.epochCount === capacity,
   });
 }

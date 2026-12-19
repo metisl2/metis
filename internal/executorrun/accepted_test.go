@@ -136,6 +136,14 @@ func TestAcceptedAbovePrimary(t *testing.T) {
 	if _, err = x.SyncAccepted(t.Context(), image, archive, wrong); err == nil {
 		t.Fatal("accepted wrong postAnchor")
 	}
+	wrongCheckpoint := target
+	wrongCheckpoint.Outbox.Root[0] ^= 1
+	if _, err = x.SyncAccepted(t.Context(), image, archive, wrongCheckpoint); err == nil || errors.Is(err, l1source.ErrFinalityConflict) {
+		t.Fatal("archive mismatch must reject the endpoint before installation", err)
+	}
+	if _, err = x.At(target.H); !errors.Is(err, pebble.ErrNotFound) {
+		t.Fatal("archive installed a mismatched Accepted checkpoint", err)
+	}
 	got, err := x.SyncAccepted(t.Context(), image, archive, target)
 	if err != nil || got.MatchAccepted(target) != nil {
 		t.Fatal(got, err)
@@ -209,8 +217,8 @@ func exerciseLiveDemand(t *testing.T, work string, image *genesis.Image, d ready
 	t.Logf("registered checkpoint %s, staged %d epoch(s) via lagging primary and Archive", d.Checkpoint, len(tasks))
 }
 
-// The closed instance was authenticated at asset-return. The later refund
-// endpoint can authenticate that exact root with a different account opening.
+// Both epochs were authenticated at asset-return. The later refund
+// endpoint can authenticate the same roots with new evidence.
 func verifyFirstProofReplicas(t *testing.T, work string, image *genesis.Image, idx *indexer.Index, c proofConfig, d readyEvidence) {
 	t.Helper()
 	ctx := t.Context()
@@ -231,7 +239,7 @@ func verifyFirstProofReplicas(t *testing.T, work string, image *genesis.Image, i
 	}
 	paths, err := filepath.Glob(filepath.Join(scratch, "executor-live", d.AcceptedID.Hex(), "*.json"))
 	if err != nil || len(paths) != 2 {
-		t.Fatal("expected live tasks for both instances", paths, err)
+		t.Fatal("expected live tasks for both epochs", paths, err)
 	}
 	for _, path := range paths {
 		task, err := jsonfile.Read[publication.Task](path)

@@ -110,7 +110,7 @@ try {
   );
   const mixed = join(work, "mixed");
   mkdirSync(mixed);
-  for (const file of freshNetworkFiles(network(roots[0])))
+  for (const file of freshNetworkFiles)
     copyFileSync(join(network(roots[file === "manifest.json" ? 1 : 0]), file), join(mixed, file));
   assert.throws(
     () =>

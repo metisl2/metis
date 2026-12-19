@@ -13,11 +13,35 @@ import (
 	native "github.com/metisl2/metis/state"
 )
 
+// L2RequestHub storage slots. Genesis checks these against the compiler layout.
+// The exported and allocated uint64 counters share the cursor word.
 const (
-	hubCursorSlot       = 3
-	hubQueueSlot        = 4
-	hubSequencerSlot    = 9
-	hubNominationSlot   = 10
+	HubOwnerSlot              = 0
+	HubPendingOwnerSlot       = 1
+	HubInstanceSlot           = 2
+	HubCursorSlot             = 3
+	HubQueueSlot              = 4
+	HubLayoutSlot             = 5
+	HubCreationAuthorizedSlot = 6
+	HubKeyRevealDAFeeSlot     = 7
+	HubSequencerSlot          = 8
+	HubNominationSlot         = 9
+)
+
+var HubLayoutID = crypto.Keccak256Hash([]byte("METIS_HUB_LAYOUT_KEY_REVEAL"))
+
+func (f NormalContext) verifyHub(db *state.StateDB) error {
+	hash, layout := db.GetCodeHash(f.Hub), db.GetState(f.Hub, common.Hash{31: HubLayoutSlot})
+	if err := db.Error(); err != nil {
+		return err
+	}
+	if hash != f.HubCodeHash || layout != HubLayoutID {
+		return errors.New("unapproved Hub runtime or storage layout")
+	}
+	return nil
+}
+
+const (
 	hubQueueCapacity    = 128
 	escrowDepositSlot   = 0
 	escrowLiabilitySlot = 2
@@ -53,19 +77,19 @@ func HubIdentitySlots(u native.IdentityUpdate) map[common.Hash]common.Hash {
 		if u.Exiting {
 			info[11] = 1
 		}
-		slots[mappingSlot(u.Index, hubSequencerSlot)] = info
+		slots[mappingSlot(u.Index, HubSequencerSlot)] = info
 	}
 	if u.Nominee != (common.Address{}) {
 		nomination := common.BytesToHash(u.Nominee[:])
 		binary.BigEndian.PutUint64(nomination[4:12], u.Nomination)
-		slots[mappingSlot(u.Index, hubNominationSlot)] = nomination
+		slots[mappingSlot(u.Index, HubNominationSlot)] = nomination
 	}
 	return slots
 }
 
 func ReadHubIdentity(db *state.StateDB, hub common.Address, index uint64) (native.IdentityUpdate, uint64, error) {
-	info := db.GetState(hub, mappingSlot(index, hubSequencerSlot))
-	pending := db.GetState(hub, mappingSlot(index, hubNominationSlot))
+	info := db.GetState(hub, mappingSlot(index, HubSequencerSlot))
+	pending := db.GetState(hub, mappingSlot(index, HubNominationSlot))
 	u := native.IdentityUpdate{
 		Index: index, Owner: common.BytesToAddress(info[12:]), Exiting: info[11] == 1,
 		Nominee: common.BytesToAddress(pending[12:]), Nomination: binary.BigEndian.Uint64(pending[4:12]),
@@ -78,7 +102,7 @@ func ReadHubIdentity(db *state.StateDB, hub common.Address, index uint64) (nativ
 }
 
 func ReadHubCursors(db *state.StateDB, hub common.Address) (exported, allocated uint64, err error) {
-	word := db.GetState(hub, common.Hash{31: hubCursorSlot})
+	word := db.GetState(hub, common.Hash{31: HubCursorSlot})
 	exported, allocated = binary.BigEndian.Uint64(word[24:]), binary.BigEndian.Uint64(word[16:24])
 	if exported > allocated || allocated-exported > hubQueueCapacity {
 		return 0, 0, errors.New("inconsistent Hub queue cursors")
@@ -86,10 +110,10 @@ func ReadHubCursors(db *state.StateDB, hub common.Address) (exported, allocated 
 	return exported, allocated, db.Error()
 }
 
-// ReadQueuedRequest opens queue[sequence] at a pinned execution root. All
-// releases use Solidity long bytes, with one fixed-size request per entry.
-func ReadQueuedRequest(db *state.StateDB, hub common.Address, sequence, currentSchemaFrom uint64) (protocol.HubRequest, error) {
-	key := mappingSlot(sequence, hubQueueSlot)
+// ReadQueuedRequest opens queue[sequence] at a pinned execution root.
+// Each Solidity long bytes entry holds one fixed-size request.
+func ReadQueuedRequest(db *state.StateDB, hub common.Address, sequence uint64) (protocol.HubRequest, error) {
+	key := mappingSlot(sequence, HubQueueSlot)
 	length := db.GetState(hub, key)
 	if err := db.Error(); err != nil {
 		return protocol.HubRequest{}, err
@@ -107,7 +131,7 @@ func ReadQueuedRequest(db *state.StateDB, hub common.Address, sequence, currentS
 	if err := db.Error(); err != nil {
 		return protocol.HubRequest{}, err
 	}
-	r, err := protocol.DecodeHubItem(data[:], currentSchemaFrom)
+	r, err := protocol.DecodeStoredRequest(data)
 	if err == nil && r.Sequence != sequence {
 		return protocol.HubRequest{}, errors.New("inconsistent Hub queue sequence")
 	}

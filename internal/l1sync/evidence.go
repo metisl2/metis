@@ -130,7 +130,7 @@ func (index publicationIndex) verify(auth l1source.Authority, r route) (l1source
 	if final.Number < r.FromBlock {
 		return final, checkpoint.VerifiedAccepted{}, errors.New("registration predates deployment")
 	}
-	ok, err := r.At(final.Number).Verify(final.State, checkpoint.RegistrationSlot(index.RegisteredID), index.Registry)
+	ok, err := r.Verify(final.State, checkpoint.RegistrationSlot(index.RegisteredID), index.Registry)
 	if err != nil || !ok {
 		return final, checkpoint.VerifiedAccepted{}, errors.Join(err, errors.New("missing authenticated HistoryRegistry registration"))
 	}
@@ -182,7 +182,7 @@ func CollectPublications(ctx context.Context, image *genesis.Image, routeFile, r
 	if err != nil {
 		return err
 	}
-	index.Registry, err = registryProof(ctx, el.Client(), final.Execution, r.At(final.Number), checkpoint.RegistrationSlot(registered))
+	index.Registry, err = registryProof(ctx, el.Client(), final.Execution, r.RegistryRoute, checkpoint.RegistrationSlot(registered))
 	if err != nil {
 		return err
 	}

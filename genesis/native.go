@@ -61,7 +61,6 @@ type Manifest struct {
 	Migration                                *FinalMigrationManifest `json:",omitempty"`
 	GenericBridge                            *GenericBridge          `json:",omitempty"`
 	ExecutionGenesisHeight                   uint64                  `json:",omitempty"`
-	HubUpgrades                              HubSchedule
 	ExecutionProfileID                       common.Hash
 	Instance                                 common.Hash
 	ChainID                                  uint64
@@ -123,7 +122,7 @@ var codec = dynssz.NewDynSsz(nil)
 var profileBytes []byte
 var development struct {
 	ExecutionConfig         executionConfig
-	HubCodeHashes           [3]common.Hash
+	HubCodeHash             common.Hash
 	DepositEscrowCodeHash   common.Hash
 	OperationsVaultCodeHash common.Hash
 	SystemAddresses         json.RawMessage // Fixed protocol addresses are also published for Rust and JavaScript.
@@ -162,8 +161,7 @@ func (m Manifest) bidTotal() *big.Int {
 	return total
 }
 func (m Manifest) validateMembers() (*big.Int, error) {
-	id, _ := profileIDs(m.ExecutionProfileID, m.HubUpgrades, 0)
-	policy := protocol.SignaturePolicyFor(id)
+	policy := protocol.SignaturePolicyFor(development.ProtocolProfileID)
 	network := protocol.NetworkInstanceID(m.Instance)
 	validator := m.Validator.signingKey()
 	digest := protocol.ValidatorGenesisProofDigest(network, m.Validator.Beneficiary, validator)
@@ -318,15 +316,12 @@ func native(m Manifest, a l1source.Anchor, authority l1source.Authority) ([]Reco
 	return records, common.Hash(tree.Root()), nil
 }
 func headerID(m Manifest, c Commitments, executionConfigRoot common.Hash) (common.Hash, error) {
-	proto, exec := profileIDs(m.ExecutionProfileID, m.HubUpgrades, 0)
 	h := struct {
 		Instance, ProtocolProfile, ExecutionProfile common.Hash
-		HubUpgrades                                 [2]uint64
-		HubCodeHashes                               [3]common.Hash
 		H, E, ChainID                               uint64
 		ConsensusStateRoot, ExecutionBlockHash      common.Hash
 		ExecutionConfigRoot                         common.Hash
-	}{m.Instance, proto, exec, m.HubUpgrades, development.HubCodeHashes, 0, m.ExecutionGenesisHeight, m.ChainID, c.ConsensusStateRoot, c.ExecutionBlockHash, executionConfigRoot}
+	}{m.Instance, development.ProtocolProfileID, m.ExecutionProfileID, 0, m.ExecutionGenesisHeight, m.ChainID, c.ConsensusStateRoot, c.ExecutionBlockHash, executionConfigRoot}
 	root, err := codec.HashTreeRoot(&h)
 	if err != nil {
 		return common.Hash{}, fmt.Errorf("header: %w", err)
@@ -413,4 +408,20 @@ func (m Manifest) principalQueues(timestamp uint64) (due, pending []state.Reques
 		})
 	}
 	return due, pending, unpaid, byMember, nil
+}
+
+// ProfilesAt supplies the registered profiles for every height of this network.
+func (i *Image) ProfilesAt(_ uint64) (common.Hash, common.Hash) {
+	return development.ProtocolProfileID, i.manifest.ExecutionProfileID
+}
+
+// SourceProfileRange is the first publishable height of one approved native profile.
+type SourceProfileRange struct {
+	Start   uint64      `json:"start,string"`
+	Profile common.Hash `json:"profile"`
+}
+
+func (i *Image) SourceProfiles() []SourceProfileRange {
+	first, _ := i.ProfilesAt(1)
+	return []SourceProfileRange{{Start: 1, Profile: first}}
 }

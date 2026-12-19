@@ -46,7 +46,6 @@ pub(crate) fn request_pop_digest(
 pub const REQUEST_TYPE: u8 = 0x70;
 pub const KEY_REVEAL_TYPE: u8 = 0x72;
 pub const ITEM_BYTES: usize = 16 * 32;
-const INITIAL_SCHEMA: &[u8] = b"METIS_REQUEST_INITIAL";
 const CURRENT_SCHEMA: &[u8] = b"METIS_REQUEST_KEY_REVEAL";
 pub mod kind {
     pub const TOP_UP: u8 = 0;
@@ -89,7 +88,7 @@ sol! {
 }
 pub(crate) const MAX_REQUEST_PREFIX: usize = 16;
 
-pub fn decode_prefix(raw: &[u8], current_from: u64) -> Result<Vec<HubRequest>> {
+pub fn decode_prefix(raw: &[u8]) -> Result<Vec<HubRequest>> {
     ensure!(
         raw.len() <= 64 + MAX_REQUEST_PREFIX * (64 + ITEM_BYTES),
         "Hub prefix exceeds byte budget"
@@ -102,28 +101,17 @@ pub fn decode_prefix(raw: &[u8], current_from: u64) -> Result<Vec<HubRequest>> {
     );
     items
         .iter()
-        .map(|item| HubRequest::decode_item(item, Some(current_from)))
+        .map(|item| HubRequest::decode_item(item))
         .collect()
 }
 
 impl HubRequest {
-    /// Stored PendingKey requests retain their enqueue schema, including across upgrades.
-    pub(crate) fn decode_item(item: &[u8], current_from: Option<u64>) -> Result<Self> {
+    pub(crate) fn decode_item(item: &[u8]) -> Result<Self> {
         ensure!(item.len() == ITEM_BYTES, "invalid Hub item length");
         let request = Self::abi_decode_validate(item)?;
-        let initial = item.starts_with(INITIAL_SCHEMA);
-        let label = if initial {
-            INITIAL_SCHEMA
-        } else {
-            CURRENT_SCHEMA
-        };
         let mut schema = [0; 32];
-        schema[..label.len()].copy_from_slice(label);
-        ensure!(
-            request.schema.0 == schema
-                && current_from.is_none_or(|activation| initial == (request.enqueued < activation)),
-            "Hub request schema mismatch"
-        );
+        schema[..CURRENT_SCHEMA.len()].copy_from_slice(CURRENT_SCHEMA);
+        ensure!(request.schema.0 == schema, "Hub request schema mismatch");
         ensure!(request.abi_encode() == item, "noncanonical Hub item");
         request.validate_fields()?;
         Ok(request)

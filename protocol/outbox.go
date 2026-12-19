@@ -11,20 +11,6 @@ import (
 // OutboxRequestType follows the Hub family's 0x70 in EIP-7685 ordering.
 const OutboxRequestType byte = 0x71
 
-// OutboxSchedule is authenticated by the fresh Genesis and the settlement deployment.
-type OutboxSchedule struct {
-	OutboxDomain          common.Hash
-	SuccessorOutboxDomain common.Hash
-	OutboxActivationE     uint64
-}
-
-func (s OutboxSchedule) OutboxDomainAt(executionHeight uint64) common.Hash {
-	if s.OutboxActivationE != 0 && executionHeight >= s.OutboxActivationE {
-		return s.SuccessorOutboxDomain
-	}
-	return s.OutboxDomain
-}
-
 type OutboxCheckpoint struct {
 	Present  bool        `json:"present"`
 	Identity common.Hash `json:"identity"`

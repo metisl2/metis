@@ -79,8 +79,6 @@ fn check_execution_penalty(name: &str, predicate: u8, hash_matches: bool) -> Res
         chain_id: 761001,
         execution_genesis: 0,
         outbox_domain: Some(serde_json::from_value(v["Domain"].clone()).unwrap()),
-        upgrades: [0, 0],
-        release_code: &[],
         publication_plan: r.open.publication_plan.into(),
         updated_source: Some(r.open.publication_plan),
         projection: None,
@@ -161,8 +159,6 @@ fn signed_open_parent_budget() -> Result<()> {
             chain_id: 761001,
             execution_genesis: 0,
             outbox_domain: None,
-            upgrades: [0, 0],
-            release_code: &[],
             publication_plan: r.open.publication_plan.into(),
             updated_source: None,
             projection: None,
@@ -193,7 +189,7 @@ fn signed_open_parent_budget() -> Result<()> {
 #[test]
 fn signed_normals() -> Result<()> {
     for (sample, height, public) in [
-        ("wallet-interval", 7, "normal-public.json"),
+        ("wallet-interval", 9, "normal-public.json"),
         ("full-block-interval", 6, "public.json"),
         ("state-block-interval", 6, "public.json"),
     ] {
@@ -265,7 +261,7 @@ fn check(sample: &str, height: u64, public: &str) -> Result<()> {
             prefix.first() == Some(&metis_protocol::hub::REQUEST_TYPE),
             "unknown request"
         );
-        items.extend(metis_protocol::hub::decode_prefix(&prefix[1..], 0)?);
+        items.extend(metis_protocol::hub::decode_prefix(&prefix[1..])?);
     }
     let effects = native.apply(
         &r.replay_inputs(),
@@ -285,8 +281,6 @@ fn check(sample: &str, height: u64, public: &str) -> Result<()> {
         execution_genesis: 0,
         da_price: price,
         penalty_gwei: penalty,
-        upgrades: [0, 0],
-        release_code: &[],
         projection: None,
         origin_storage_root: None,
         withdrawals: &withdrawals,
@@ -302,8 +296,6 @@ fn check(sample: &str, height: u64, public: &str) -> Result<()> {
         instance: r.header.network_id.into(),
         chain_id: 761001,
         execution_genesis: 0,
-        upgrades: [0, 0],
-        release_code: &[],
         publication_plan: r.open.publication_plan.into(),
         updated_source: None,
         projection: None,
@@ -521,7 +513,7 @@ fn check_key_reveal_openings(
                 change(omit)?.with_context(|| format!("missing expected {name} opening"))?;
             assert_eq!(
                 range
-                    .advance(record, &changed, &[], &[], &[], None)
+                    .advance(record, &changed, &[], &[], None)
                     .unwrap_err()
                     .to_string(),
                 error,
@@ -565,7 +557,7 @@ fn check_key_reveal_evidence(
     ] {
         assert_eq!(
             range
-                .advance(&raw, witness, &[], &[], &[], None)
+                .advance(&raw, witness, &[], &[], None)
                 .unwrap_err()
                 .to_string(),
             error
@@ -729,15 +721,13 @@ fn request_histories() -> Result<()> {
         let output = Command::new("gzip").arg("-dc").arg(&path).output()?;
         ensure!(output.status.success(), "cannot read {}", path.display());
         let history: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-        let upgrades: [u64; 2] = serde_json::from_value(history["HubUpgrades"].clone())?;
         let authority: serde_json::Value =
             serde_json::from_str(include_str!("../../../spec/genesis/authority.json"))?;
         let evidence: serde_json::Value =
             serde_json::from_str(include_str!("../../../spec/genesis/evidence.json"))?;
         let manifest: serde_json::Value =
             serde_json::from_str(include_str!("../../../spec/genesis/manifest.json"))?;
-        let mut identity: replay::GenesisIdentity = serde_json::from_value(manifest)?;
-        identity.upgrades = upgrades;
+        let identity: replay::GenesisIdentity = serde_json::from_value(manifest)?;
         let start = metis_protocol::l1::authenticate(&authority, &evidence)?;
         let mut head = genesis_head(&history["Genesis"], start.time)?;
         let execution_genesis = history["ExecutionGenesis"].as_u64().unwrap_or(0);
@@ -783,11 +773,6 @@ fn request_histories() -> Result<()> {
             let record = raw("Record")?;
             let r = ReplayRecord::from_ssz_bytes(&record).unwrap();
             let witness = raw("Witness")?;
-            let code = step
-                .get("ReleaseCode")
-                .map(|v| serde_json::from_value::<Vec<Bytes>>(v.clone()))
-                .transpose()?
-                .unwrap_or_default();
             let recommitted = name == "TestRecommittedBeneficiary.json.gz" && r.header.height == 2;
             let (header, requests) = if recommitted {
                 use ssz::Encode;
@@ -807,7 +792,7 @@ fn request_histories() -> Result<()> {
                 assert_eq!(r.winner.bid.execution_hash, claimed.header.execution_hash);
                 assert_eq!(
                     range
-                        .advance(&false_normal, &witness, &wrong, &[], &code, None)
+                        .advance(&false_normal, &witness, &wrong, &[], None)
                         .unwrap_err()
                         .to_string(),
                     "candidate header environment mismatch"
@@ -833,7 +818,7 @@ fn request_histories() -> Result<()> {
                 let parent = range.head().clone();
                 assert_eq!(
                     range
-                        .advance(&raw("WrongKeyRevealFault")?, &witness, &[], &[], &[], None)
+                        .advance(&raw("WrongKeyRevealFault")?, &witness, &[], &[], None)
                         .unwrap_err()
                         .to_string(),
                     "key reveal fault locator differs from the first objective fault"
@@ -869,14 +854,7 @@ fn request_histories() -> Result<()> {
                 sections[3] = &parent_only;
                 assert_eq!(
                     range
-                        .advance(
-                            &false_penalty,
-                            &encode_raw_list(&sections),
-                            &[],
-                            &[],
-                            &[],
-                            None
-                        )
+                        .advance(&false_penalty, &encode_raw_list(&sections), &[], &[], None)
                         .unwrap_err()
                         .to_string(),
                     "key reveal penalty lacks an invalid reveal"
@@ -896,7 +874,6 @@ fn request_histories() -> Result<()> {
                             &encode_raw_list(&sections),
                             &header,
                             &requests,
-                            &code,
                             None
                         )
                         .unwrap_err()
@@ -913,7 +890,6 @@ fn request_histories() -> Result<()> {
                         &encode_raw_list(&sections),
                         &header,
                         &requests,
-                        &code,
                         None,
                     )
                     .unwrap_err();
@@ -942,7 +918,6 @@ fn request_histories() -> Result<()> {
                         &encode_raw_list(&sections),
                         &header,
                         &requests,
-                        &code,
                         None,
                     )
                     .unwrap_err();
@@ -993,7 +968,7 @@ fn request_histories() -> Result<()> {
                     Hash(r.open.parent.consensus_root),
                     &witness,
                 )?;
-                let prefix = hub::decode_prefix(&requests[0][1..], 0)?;
+                let prefix = hub::decode_prefix(&requests[0][1..])?;
                 let mut overflow = r.replay_inputs();
                 overflow.header.height = u64::MAX;
                 let profile: serde_json::Value =
@@ -1104,7 +1079,7 @@ fn request_histories() -> Result<()> {
                     let bad = changed_opening(&witness, r.header.network_id, ns, key, false)?
                         .context("missing historical preimage")?;
                     let err = range
-                        .advance(&record, &bad, &header, &requests, &code, None)
+                        .advance(&record, &bad, &header, &requests, None)
                         .unwrap_err();
                     assert_eq!(err.to_string(), reason);
                     assert_eq!(range.head(), &parent);
@@ -1114,7 +1089,7 @@ fn request_histories() -> Result<()> {
                 sections[1] = &pruned;
                 let bad = encode_raw_list(&sections);
                 let err = range
-                    .advance(&record, &bad, &header, &requests, &code, None)
+                    .advance(&record, &bad, &header, &requests, None)
                     .unwrap_err();
                 assert_eq!(err.to_string(), "missing historical member row");
                 assert_eq!(range.head(), &parent);
@@ -1163,7 +1138,7 @@ fn request_histories() -> Result<()> {
             }
             let started = std::time::Instant::now();
             let signed = range
-                .advance(&record, &witness, &header, &requests, &code, None)
+                .advance(&record, &witness, &header, &requests, None)
                 .with_context(|| format!("{} H{}", path.display(), r.header.height))?;
             let elapsed = started.elapsed();
             if matches!(
@@ -1230,8 +1205,6 @@ fn request_histories() -> Result<()> {
                             execution_genesis: 0,
                             da_price,
                             penalty_gwei: 0,
-                            upgrades: [0, 0],
-                            release_code: &[],
                             projection: None,
                             origin_storage_root: None,
                             consumed: effects.consumed,
@@ -1268,14 +1241,8 @@ fn request_histories() -> Result<()> {
                 assert_eq!(head.execution_hash, parent.execution_hash);
                 assert_eq!(head.execution_root, parent.execution_root);
             }
-            let (result, roots) = unsigned.advance_unsigned(
-                r.replay_inputs(),
-                &witness,
-                &header,
-                &requests,
-                &code,
-                None,
-            )?;
+            let (result, roots) =
+                unsigned.advance_unsigned(r.replay_inputs(), &witness, &header, &requests, None)?;
             assert_eq!(result, signed);
             assert_eq!(unsigned.head(), range.head());
             if check_go_auth_roots {
@@ -1377,7 +1344,7 @@ fn native_effects(
     let prefix = requests
         .iter()
         .find(|request| request[0] == hub::REQUEST_TYPE)
-        .map(|request| hub::decode_prefix(&request[1..], 0))
+        .map(|request| hub::decode_prefix(&request[1..]))
         .transpose()?
         .unwrap_or_default();
     parent.apply(
@@ -1477,7 +1444,7 @@ fn check_pending_index_and_count_openings(
             sections[2] = &frontier;
             let invalid = encode_raw_list(&sections);
             let err = range
-                .advance(record, &invalid, header, requests, &[], None)
+                .advance(record, &invalid, header, requests, None)
                 .unwrap_err();
             assert_eq!(err.to_string(), expected, "namespace {namespace}");
             assert_eq!(range.head(), &parent);
@@ -1512,9 +1479,8 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
     let authority = serde_json::from_str(include_str!("../../../spec/genesis/authority.json"))?;
     let evidence = serde_json::from_str(include_str!("../../../spec/genesis/evidence.json"))?;
     let initial = metis_protocol::l1::authenticate(&authority, &evidence)?;
-    let mut identity: replay::GenesisIdentity =
+    let identity: replay::GenesisIdentity =
         serde_json::from_str(include_str!("../../../spec/genesis/manifest.json"))?;
-    identity.upgrades = serde_json::from_value(history["HubUpgrades"].clone())?;
     let mut range = replay::RangeReplay::from_genesis(
         genesis_head(&history["Genesis"], initial.time)?,
         identity,
@@ -1548,7 +1514,7 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
             let parent = range.head().clone();
             assert_eq!(
                 range
-                    .advance_unsigned(wrong, &witness, &header, &requests, &[], None)
+                    .advance_unsigned(wrong, &witness, &header, &requests, None)
                     .unwrap_err()
                     .to_string(),
                 "bid KeyID differs from parent binding"
@@ -1561,7 +1527,7 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
             too_early.header.time = r.body.decision_window_start + r.open.reveal_window - 1;
             assert_eq!(
                 range
-                    .advance_unsigned(too_early, &witness, &header, &requests, &[], None)
+                    .advance_unsigned(too_early, &witness, &header, &requests, None)
                     .unwrap_err()
                     .to_string(),
                 "result before authorized window"
@@ -1571,7 +1537,7 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
             illegal_window.header.body_root = illegal_window.body.root();
             assert_eq!(
                 range
-                    .advance_unsigned(illegal_window, &witness, &header, &requests, &[], None)
+                    .advance_unsigned(illegal_window, &witness, &header, &requests, None)
                     .unwrap_err()
                     .to_string(),
                 "invalid recovery window"
@@ -1579,7 +1545,7 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
             assert_eq!(range.head(), &parent);
         }
         let input = ReplayInputs::from_ssz_bytes(&r.replay_inputs().as_ssz_bytes()).unwrap();
-        let (_, roots) = range.advance_unsigned(input, &witness, &header, &requests, &[], None)?;
+        let (_, roots) = range.advance_unsigned(input, &witness, &header, &requests, None)?;
         let expected: Vec<B256> = serde_json::from_value(step["AuthStatementRoots"].clone())?;
         assert!(roots.iter().copied().map(B256::from).eq(expected));
         if let Some(next) = steps.get(i + 1) {
@@ -1729,7 +1695,7 @@ fn maximum_recovery_settlement() -> Result<()> {
                 if final_batch {
                     assert_eq!((h, signed.header.kind, original.len()), (6, 3, 1_060_149));
                 }
-                range.advance(&original, &witness, &header, &requests, &[], None)?;
+                range.advance(&original, &witness, &header, &requests, None)?;
                 Ok(())
             },
         )?;
@@ -1856,7 +1822,6 @@ fn capacity_batch() -> Result<()> {
                         &raw,
                         &read(&format!("history/{h}.witness.rlp"))?,
                         &read(&format!("history/{h}.header.rlp"))?,
-                        &[],
                         &[],
                         None,
                     )
@@ -2001,9 +1966,9 @@ fn source_replay(sample: &str, fees: Option<&serde_json::Value>) -> Result<()> {
             }
             _ => r.replay_inputs(),
         };
-        let public = range.advance(&raw, &witness, &header, &[], &[], source.as_ref())?;
+        let public = range.advance(&raw, &witness, &header, &[], source.as_ref())?;
         let (recovered, _) =
-            unsigned.advance_unsigned(inputs, &witness, &header, &[], &[], source.as_ref())?;
+            unsigned.advance_unsigned(inputs, &witness, &header, &[], source.as_ref())?;
         assert_eq!(public, recovered);
         assert_eq!(unsigned.head(), range.head());
         assert_eq!(
@@ -2101,7 +2066,6 @@ fn isolated_networks() -> Result<()> {
                 &std::fs::read(other.join("1.witness.rlp"))?,
                 &[],
                 &[],
-                &[],
                 None,
             )
             .expect_err("accepted another network's signed history");
@@ -2116,7 +2080,6 @@ fn isolated_networks() -> Result<()> {
                 &raw,
                 &read(&format!("{h}.witness.rlp"))?,
                 &read(&format!("{h}.header.rlp"))?,
-                &[],
                 &[],
                 None,
             )?;
@@ -2181,28 +2144,11 @@ fn bridge_ranges() -> Result<()> {
         commitmentVersion: 1,
         direction: 1,
     };
-    let domain =
-        keccak256((keccak256(b"METIS_SOURCE_DOMAIN_V1"), source.clone()).abi_encode_params());
-    let activation = b["L2Transition"]["ActivationBlock"].as_u64().unwrap_or(0);
-    let successor = if activation == 0 {
-        None
-    } else {
-        let mut next = source;
-        next.outboxInstanceId =
-            serde_json::from_value(b["L2Transition"]["SuccessorInstance"].clone())?;
-        Some((
-            activation,
-            keccak256((keccak256(b"METIS_SOURCE_DOMAIN_V1"), next).abi_encode_params()),
-        ))
-    };
-    let schedule = replay::OutboxSchedule {
-        initial: domain,
-        successor,
-    };
+    let domain = keccak256((keccak256(b"METIS_SOURCE_DOMAIN_V1"), source).abi_encode_params());
     let mut range = replay::RangeReplay::from_genesis(
         genesis_head(&json("source/commitments.json")?, initial.time)?,
         serde_json::from_value(m)?,
-        Some(schedule),
+        Some(domain),
         auth,
         &proof,
     )?;
@@ -2213,9 +2159,13 @@ fn bridge_ranges() -> Result<()> {
         ("gloas", Some(1)),
         ("static-history", Some(2)),
     ];
-    // ERC20 closes the primary and sends once from the successor. Native
-    // routes retain the original domain through the reverse refund.
-    let returned = if activation == 0 { 2 } else { 1 };
+    // DUSD sends a third message under mapping v2 to open the next epoch.
+    let asset_result = dir.join("asset-result.json").is_file();
+    let returned = if asset_result && json("asset-result.json")?["kind"] == "asset" {
+        3
+    } else {
+        2
+    };
     let asset = [
         ("asset-bootstrap", None),
         ("asset-enabled", Some(0)),
@@ -2223,11 +2173,7 @@ fn bridge_ranges() -> Result<()> {
         ("asset-return", Some(returned)),
         ("asset-refunded", Some(returned)),
     ];
-    let batches = if dir.join("asset-result.json").is_file() {
-        &asset
-    } else {
-        &generic
-    };
+    let batches = if asset_result { &asset } else { &generic };
     for &(name, count) in batches {
         let accepted = json(&format!("{name}.accepted.json"))?;
         let pv: Bytes = serde_json::from_value(accepted["publicValues"].clone())?;
@@ -2254,14 +2200,7 @@ fn bridge_ranges() -> Result<()> {
                 ensure!(signed.header.kind == 2, "expected NO_REVEAL");
                 Vec::new()
             };
-            range.advance(
-                &raw,
-                &read("witness.rlp")?,
-                &header,
-                &req,
-                &[],
-                history.as_ref(),
-            )?;
+            range.advance(&raw, &read("witness.rlp")?, &header, &req, history.as_ref())?;
             if signed.header.kind == 2 {
                 assert_eq!(range.outbox(), parent);
             }
@@ -2273,7 +2212,7 @@ fn bridge_ranges() -> Result<()> {
         assert_eq!(range_anchor(&range).abi_encode(), public.post.abi_encode());
         assert_eq!(
             range.outbox().map(|c| (c.identity, c.count)),
-            count.map(|n| (schedule.at(range.head().e), n))
+            count.map(|n| (domain, n))
         );
         assert_eq!(
             public.accepted_id(),

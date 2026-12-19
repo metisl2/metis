@@ -25,6 +25,9 @@ import (
 
 func openIntervalArchive(t *testing.T, archive string) (*metisnode.Node, *os.Root) {
 	t.Helper()
+	if path := os.Getenv("METIS_WITNESS_FIXTURE_ARCHIVE"); path != "" {
+		archive = path
+	}
 	dir := t.TempDir()
 	testarchive.Extract(t, archive, dir)
 	image, err := genesis.BuildApproved(dir, "../contracts/out")
@@ -74,17 +77,13 @@ func TestArchivedWitnessRPC(t *testing.T) {
 		name          string
 		height, count uint64
 	}{
-		{"wallet-interval", 7, 1},
+		{"wallet-interval", 9, 1},
 		{"full-block-interval", 6, 4},
 		{"state-block-interval", 6, 2},
 	} {
 		t.Run(sample.name, func(t *testing.T) {
 			dir := filepath.Join("../spec/testvectors", sample.name)
-			archivePath := filepath.Join(dir, "history.tar.gz")
-			if path := os.Getenv("METIS_WITNESS_FIXTURE_ARCHIVE"); path != "" {
-				archivePath = path
-			}
-			n, archive := openIntervalArchive(t, archivePath)
+			n, archive := openIntervalArchive(t, filepath.Join(dir, "history.tar.gz"))
 			if err := n.ReplayDirectory(t.Context(), archive.Name(), sample.height, nil); err != nil {
 				t.Fatal(err)
 			}

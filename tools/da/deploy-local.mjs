@@ -86,7 +86,7 @@ const config = genesisConfig(
   },
   { manifest, chainId: chain.id, genesisHash, beacon: bn1 },
 );
-const { outboxDomain, successorOutboxDomain, outboxActivationE } = config;
+const { outboxDomain } = config;
 const {
   plan,
   record: { contracts: c },
@@ -158,8 +158,6 @@ writeFileSync(
     genesisHash,
     settlementProfile,
     outboxDomain,
-    successorOutboxDomain,
-    outboxActivationE,
     registry,
     registryCodeHash: c.HistoryRegistry.codeHash,
     registrar: registrar.address,
@@ -167,11 +165,6 @@ writeFileSync(
     rangeVerifier,
     registryImplementation: c.HistoryRegistryImplementation.address,
     registryImplementationCodeHash: c.HistoryRegistryImplementation.codeHash,
-    registryUpgrade: manifest.GenericBridge?.RegistryUpgrade && {
-      activationBlock: manifest.GenericBridge.RegistryUpgrade.ActivationBlock,
-      implementation: manifest.GenericBridge.RegistryUpgrade.Implementation.Account,
-      codeHash: manifest.GenericBridge.RegistryUpgrade.Implementation.CodeHash,
-    },
     historyProfile: config.historyProfile,
     historyInstance: config.historyInstance,
     implementation,

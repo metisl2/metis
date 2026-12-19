@@ -214,7 +214,7 @@ test("browser transfers all fresh assets and generic calls through the persisten
     const message = messages[0];
     expect(getAddress(message.sourceSender)).toBe(account.address);
     expect(tx.value).toBe(message.fee.amountWei + (native ? principal : 0n));
-    expect(from.instances.map((i) => i.domain)).toContain(message.sourceDomain);
+    expect(from.instance.domain).toBe(message.sourceDomain);
     expect(await source.getTransaction({ hash: tx.hash }).then((t) => getAddress(t.from))).toBe(
       account.address,
     );
@@ -352,7 +352,7 @@ test("browser transfers all fresh assets and generic calls through the persisten
       .poll(
         async () => {
           for (const entry of withdrawals) {
-            const instance = p.l2.instances.find((i) => i.domain === entry.message.sourceDomain)!;
+            const instance = p.l2.instance;
             const capacity = BigInt(instance.capacity);
             const tree = bridgeTreeID({
               sourceDomain: instance.domain,

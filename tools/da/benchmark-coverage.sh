@@ -6,8 +6,9 @@ mkdir -p build
 work=$(mktemp -d "$PWD/build/da-coverage-benchmark.XXXXXX")
 mkdir "$work/old" "$work/flat"
 git archive 4b8b515684323448cdf81c91719d2c762cf3e6fe contracts | tar -x -C "$work/old"
-cp -R "$work/old/contracts" "$work/flat/contracts"
-cp -R contracts/contracts/. "$work/flat/contracts/contracts/"
+mkdir "$work/flat/contracts"
+cp contracts/foundry.toml "$work/flat/contracts/"
+cp -R contracts/contracts "$work/flat/contracts/"
 ln -s "$PWD/contracts/dependencies" "$work/old/contracts/dependencies"
 ln -s "$PWD/contracts/dependencies" "$work/flat/contracts/dependencies"
 

@@ -160,11 +160,11 @@ export function bridgeEnvelope(raw: Hex) {
 }
 
 export function bridgeMessageID(raw: Hex) {
-  const [domain, nonce, sender, kind, fee, payload] = bridgeEnvelope(raw);
-  return messageIdentity(domain, nonce, sender, kind, fee, payload);
+  return messageIdentity(...bridgeEnvelope(raw));
 }
 
-function messageIdentity(
+/** Derive the message ID from the fields of a decoded canonical envelope. */
+export function messageIdentity(
   sourceDomain: Hash,
   nonce: bigint,
   sender: Address,

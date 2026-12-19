@@ -8,7 +8,6 @@ import {BridgeCodec as B} from "../contracts/shared/bridge/BridgeCodec.sol";
 import {GenericCallerFactory} from "../contracts/shared/bridge/GenericCallerFactory.sol";
 import {IGenericDispatcher} from "../contracts/shared/bridge/GenericCaller.sol";
 import {GenericDelivery} from "../contracts/shared/bridge/GenericDelivery.sol";
-import {InstanceTransition} from "../contracts/shared/bridge/OutboxInstances.sol";
 import {Outcome} from "../contracts/shared/bridge/AssetRetirement.sol";
 import {EpochIMT} from "../contracts/shared/proofs/EpochIMT.sol";
 import {L1BridgeDispatcher} from "../contracts/l1/L1BridgeDispatcher.sol";
@@ -18,6 +17,7 @@ import {BridgedERC20} from "../contracts/l2/assets/BridgedERC20.sol";
 /// @dev Exercise public wallet execution through the L1 proxy against a specific Accepted fixture.
 contract ProtectedGenericTest is SignedTransaction {
     L1BridgeDispatcher private dispatcher;
+    address private implementation;
     BridgedERC20 private token;
     address private caller;
     AcceptedRecord private record;
@@ -46,24 +46,16 @@ contract ProtectedGenericTest is SignedTransaction {
         GenericCallerFactory factory = new GenericCallerFactory(IGenericDispatcher(address(dispatcher)));
         caller = factory.callerAddress(domain, address(this));
         vm.mockCall(hub, abi.encodeWithSignature("escrow()"), abi.encode(makeAddr("escrow")));
-        address implementation = deployCode(
+        implementation = deployCode(
             "L1BridgeDispatcher.sol:L1BridgeDispatcher",
             abi.encode(
-                descriptor,
-                uint64(3),
-                factory,
-                address(this),
-                uint64(0),
-                makeAddr("registry"),
-                hub,
-                makeAddr("outbox"),
-                InstanceTransition(0, 0, 0)
+                descriptor, uint64(3), factory, address(this), uint64(0), makeAddr("registry"), hub, makeAddr("outbox")
             )
         );
         TransparentUpgradeableProxy proxy = new TransparentUpgradeableProxy(
             implementation,
             makeAddr("upgrade owner"),
-            abi.encodeCall(dispatcher.initialize, (address(this), descriptor, bytes32(uint256(1))))
+            abi.encodeCall(dispatcher.initialize, (address(this), bytes32(uint256(1))))
         );
         assertEq(address(proxy), address(dispatcher));
         token = BridgedERC20(deployCode("BridgedERC20.sol:BridgedERC20", abi.encode(hub, "Bridge", "BRG", uint8(18))));
@@ -102,6 +94,14 @@ contract ProtectedGenericTest is SignedTransaction {
         return (record, proof.acceptedID);
     }
 
+    function testRejectsMissingOutboxCodeHashAtInitialization() external {
+        address upgradeOwner = makeAddr("upgrade owner");
+        vm.expectRevert(GenericDelivery.InvalidDelivery.selector);
+        new TransparentUpgradeableProxy(
+            implementation, upgradeOwner, abi.encodeCall(dispatcher.initialize, (address(this), bytes32(0)))
+        );
+    }
+
     function testExactAcceptedAndFirstProof() external {
         assertEq(address(dispatcher.settlement()), address(this));
         L1BridgeDispatcher.RootProof memory other = proof;
@@ -124,6 +124,39 @@ contract ProtectedGenericTest is SignedTransaction {
         (, bytes32 retained) = dispatcher.authenticatedRoots(key);
         assertEq(retained, first);
         assertEq(uint8(dispatcher.outcomes(id)), uint8(Outcome.Succeeded));
+    }
+
+    function testBatchFirstProofAndCachedDelivery() external {
+        GenericDelivery.ExecutionBatch memory batch;
+        batch.roots = new GenericDelivery.RootInput[](1);
+        batch.ranges = new GenericDelivery.MessageRange[](1);
+        bytes[] memory envelopes = new bytes[](1);
+        envelopes[0] = raw;
+        batch.ranges[0] = GenericDelivery.MessageRange(0, 0, envelopes, aux);
+        bytes memory encoded = abi.encode(proof);
+        batch.roots[0] = GenericDelivery.RootInput(root, bytes.concat(encoded, hex"00"));
+        vm.expectRevert(GenericDelivery.InvalidDelivery.selector);
+        dispatcher.executeMessages(batch);
+
+        batch.roots[0].authenticationEvidence = encoded;
+        dispatcher.pauseDelivery(true);
+        bytes32 key = keccak256(abi.encode(keccak256("METIS_ROOT_IDENTITY_V1"), root));
+        vm.expectEmit(true, true, false, true, address(dispatcher));
+        emit L1BridgeDispatcher.FirstRootProof(key, keccak256(encoded), encoded);
+        dispatcher.executeMessages(batch);
+        assertEq(uint8(dispatcher.outcomes(id)), uint8(Outcome.None));
+
+        dispatcher.pauseDelivery(false);
+        batch.roots[0].authenticationEvidence = "";
+        batch.roots[0].identity.outboxInstanceId ^= bytes32(uint256(1));
+        vm.expectRevert(GenericDelivery.InvalidDelivery.selector);
+        dispatcher.executeMessages(batch);
+        batch.roots[0].identity = root;
+        vm.etch(address(token), hex"00");
+        dispatcher.executeMessages(batch);
+        assertEq(uint8(dispatcher.outcomes(id)), uint8(Outcome.Succeeded));
+        (, bytes32 first) = dispatcher.authenticatedRoots(key);
+        assertEq(first, keccak256(encoded));
     }
 
     function testProtectedBudgetAndReplay() external {

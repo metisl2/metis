@@ -23,7 +23,7 @@ func TestFreshGenesisReference(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"upgrades", "bridge", "nonzero"} {
+	for _, name := range []string{"bridge", "nonzero"} {
 		t.Run(name, func(t *testing.T) {
 			want := reference[name]
 			var overrides Manifest
@@ -31,7 +31,6 @@ func TestFreshGenesisReference(t *testing.T) {
 				t.Fatal(err)
 			}
 			manifest := writeManifest(t, func(m *Manifest) {
-				m.HubUpgrades = overrides.HubUpgrades
 				m.GenericBridge = overrides.GenericBridge
 				m.ExecutionGenesisHeight = overrides.ExecutionGenesisHeight
 			})

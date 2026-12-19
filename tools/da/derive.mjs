@@ -96,8 +96,6 @@ const {
   instance: approvedInstance,
   network,
   outboxDomain,
-  successorOutboxDomain,
-  outboxActivationE,
   archives = [],
   proxyCodeHash,
   implementation,
@@ -221,12 +219,7 @@ async function derive(view) {
     const accepted = await read("currentAnchor");
     if (accepted.outbox.present) {
       assert(
-        outboxDomain &&
-          BigInt(outboxDomain) !== 0n &&
-          accepted.outbox.identity ===
-            (outboxActivationE && accepted.executionHeight >= BigInt(outboxActivationE)
-              ? successorOutboxDomain
-              : outboxDomain),
+        outboxDomain && BigInt(outboxDomain) !== 0n && accepted.outbox.identity === outboxDomain,
       );
     } else {
       assert.deepEqual(accepted.outbox, {

@@ -72,10 +72,17 @@ func (x *Index) EthereumOpening(number uint64, domain common.Hash, epoch uint64)
 	if err != nil {
 		return HubOpening{}, err
 	}
+	return x.ethereumOpening(s, domain, epoch)
+}
+
+func (x *Index) ethereumOpening(s EthereumSnapshot, domain common.Hash, epoch uint64) (HubOpening, error) {
 	if !s.Deployed {
 		return HubOpening{}, errors.New("ethereum Hub is absent at indexed block")
 	}
-	if s.Root.SourceDomain != domain || s.Root.Epoch != epoch {
+	if s.Root.SourceDomain != domain {
+		return HubOpening{}, errors.New("wrong Ethereum Outbox domain")
+	}
+	if s.Root.Epoch != epoch {
 		b, err := x.get(append(domainKey("e2m/opening/", domain, epoch), s.BlockHash[:]...))
 		if err != nil {
 			return HubOpening{}, err
@@ -102,7 +109,7 @@ func (x *Index) EthereumOpening(number uint64, domain common.Hash, epoch uint64)
 	return hubOpening(b.Hub, *b.Implementation, count, root)
 }
 
-// HistoricalEthereumOpening opens a sealed epoch or closed instance at an
+// HistoricalEthereumOpening opens a sealed epoch at an
 // indexed, finalized state root. Returned evidence is verified against both
 // that state and the root reconstructed from contiguous source receipts.
 func (x *Index) HistoricalEthereumOpening(ctx context.Context, client *ethclient.Client, image *genesis.Image, number uint64, domain common.Hash, epoch uint64) (bridge.RootIdentity, HubOpening, error) {
@@ -115,24 +122,20 @@ func (x *Index) HistoricalEthereumOpening(ctx context.Context, client *ethclient
 	if err != nil {
 		return empty, HubOpening{}, err
 	}
-	o, err := x.EthereumOpening(number, domain, epoch)
+	o, err := x.ethereumOpening(s, domain, epoch)
 	if err == nil || !errors.Is(err, pebble.ErrNotFound) {
 		return identity, o, err
 	}
 	if client == nil {
 		return empty, HubOpening{}, errors.New("historical Ethereum opening needs archival state")
 	}
-	route, _, _, ok := image.HubProfile(number)
+	route, _, _, ok := image.HubProfile()
 	if !ok {
 		return empty, HubOpening{}, errors.New("missing historical Hub configuration")
 	}
-	route, _, err = x.deploymentAt(image.Commitments.GenesisBlockID, route, number)
-	if err != nil {
-		return empty, HubOpening{}, err
-	}
-	countSlot, currentSlot := hubKeys(domain)
+	countSlot, _ := hubKeys(domain)
 	sealedSlot := bridge.OutboxRootSlot(countSlot, epoch, true)
-	keys := []common.Hash{checkpoint.ImplementationSlot, countSlot, currentSlot, sealedSlot}
+	keys := []common.Hash{checkpoint.ImplementationSlot, countSlot, sealedSlot}
 	block := rpc.BlockNumberOrHashWithHash(s.BlockHash, true)
 	var proxy checkpoint.AccountOpening
 	if err = client.Client().CallContext(ctx, &proxy, "eth_getProof", route.Proxy.Account, keys, block); err != nil {
@@ -148,20 +151,13 @@ func (x *Index) HistoricalEthereumOpening(ctx context.Context, client *ethclient
 	}
 	packed := hub.Words[countSlot]
 	count := binary.BigEndian.Uint64(packed[16:24])
-	if packed.Big().BitLen() > 128 || binary.BigEndian.Uint64(packed[24:]) != identity.EpochCapacity || count < identity.RootGlobalCount {
-		return empty, HubOpening{}, errors.New("historical Hub count does not cover indexed root")
+	if packed.Big().BitLen() > 128 || binary.BigEndian.Uint64(packed[24:]) != identity.EpochCapacity || count <= identity.RootGlobalCount || identity.EpochCount != identity.EpochCapacity {
+		return empty, HubOpening{}, errors.New("historical Hub count inconsistent with sealed epoch")
 	}
-	selected := currentSlot
-	if count > identity.RootGlobalCount {
-		if identity.EpochCount != identity.EpochCapacity {
-			return empty, HubOpening{}, errors.New("historical Hub count inconsistent with sealed epoch")
-		}
-		selected = sealedSlot
-	}
-	if hub.Words[selected] != identity.Root {
+	if hub.Words[sealedSlot] != identity.Root {
 		return empty, HubOpening{}, errors.New("historical Hub root mismatch")
 	}
-	o, err = hubOpening(proxy, *impl, countSlot, selected)
+	o, err = hubOpening(proxy, *impl, countSlot, sealedSlot)
 	if err != nil {
 		return empty, HubOpening{}, err
 	}

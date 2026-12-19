@@ -39,11 +39,11 @@ Foundry produces the creation bytecode, runtime templates with immutable referen
 
 The node starts with a read-only verification of the actual Genesis, Profile, system account codes/Storage/permissions, and the native initial state; any mismatch results in a fail closed state before signing/service. Core DA and Fee Ledger ownership are available while the bridge is Disabled. SC16, T02/T04/T24, V15/V26/V60/V68–V72; legacy: additionally SC17, V62–V67, G-H.
 
-The release tool refuses online replacement of the L1 Bridge Hub. The L2 Dispatcher pins the Hub implementation at Genesis, including before send activation and during a pause. An independent ProxyAdmin owner retains on-chain authority under external governance. Replacing a bound Hub requires a separately approved protocol change that preserves the historical proof route.
+In the current bridge profile, Genesis pins the Ethereum Settlement, HistoryRegistry, Hub and Dispatcher proxies and their implementations. Each binding includes both account addresses and runtime code hashes. The L1 Dispatcher constructor binds the Metis source descriptor. Its proxy initializer `initialize(address admin, bytes32 approvedOutboxCode)` sets the business owner and approved L2 Outbox runtime hash. The L2 Dispatcher uses the Hub binding, and the L2 Outbox uses the Dispatcher binding for activation and refunds. These bindings apply before activation, during pauses and across all Epochs of the fixed Outbox in each direction. The Genesis package reader matches the stored Hub, Dispatcher and Settlement bindings to the manifest. It verifies the Ethereum source domain with the L2 Dispatcher’s immutable `sourceDomain()` getter and checks the initial Metis Outbox tree at the approved domain for the configured capacity and a zero count. The independent ProxyAdmin owner retains on-chain authority. Acceptance of another implementation requires a separately approved protocol change preserving historical proofs and outstanding obligations.
 
 ### 19.3 L2 Hard Fork Code Upgrade (without Proxy)
 
-The only code change path for L2 fixed system Predeploy is a hard fork of an approved Protocol/Execution Profile. Common business Owners, EVM CALLs, or ProxyAdmin do not have any rights to modify code/Storage. The upgrade description must include at least:
+The current Hub has no scheduled replacement or persisted upgrade cursor. A future change must define and authenticate its application position as part of that fork. The only code change path for L2 fixed system Predeploy is a hard fork of an approved Protocol/Execution Profile. Common business Owners, EVM CALLs, or ProxyAdmin do not have any rights to modify code/Storage. The upgrade description must include at least:
 
 ```text
 ContractUpgrade = (ExecutionProfileID, activationBoundary,
@@ -287,7 +287,7 @@ The addresses in the following table are entirely in the `0x42000000000000000000
 | 000A | L2ETH | P1 | Fixed address, unified compatibility with old Layout Runtime, real supply support; dedicated Mint permissions |
 | 0010 | LegacyTokenController (only for legacy-migrate) | P1 | Original L2StandardBridge address and actual compatible layout; fixed Outbox/Dispatcher/Asset Registry; no Owner |
 | 1000 | L1Origin | P0 | Real Parent Anchor projection, circular legal initial state |
-| 1100 | L2RequestHub | P0 | Owner, instance, release and queue cursors. Populate the admission identities at slot 9 from the Genesis roster starting at index 0. Leave nominations empty at slot 10. |
+| 1100 | L2RequestHub | P0 | Owner, instance, layout ID and queue cursors. Populate the admission identities at slot 8 from the Genesis roster starting at index 0. Leave nominations empty at slot 9. |
 | 1101 | L2DepositEscrow | P1 | Fixed Hub as lock caller, empty principal and fee records, zero liability |
 | 1102 | L2Treasury | P1 | Owner, native balance, fixed RequestHub for reward-pool funding |
 | 1103 | L2OperationsVault | P1 | Core, nonzero OperationsVaultOwner, no pending owner, zero initial balance |

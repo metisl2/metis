@@ -16,6 +16,9 @@ import (
 
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/l1source/checkpoint"
+	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/protocol/bridge"
 )
 
 func TestGenericBridgeGenesis(t *testing.T) {
@@ -31,8 +34,7 @@ func TestGenericBridgeGenesis(t *testing.T) {
 	}
 	bridge := &GenericBridge{
 		L1METISToken: common.HexToAddress("0x7890"), L1ChainID: authority.Chain.ChainID.Uint64(),
-		ReceiverUpgrade: BridgeUpgrade{ActivationBlock: 100, Implementation: BridgeDeployment{common.Address{3}, common.Hash{5}}},
-		Settlement:      route, Hub: route, Receiver: route, HistoryRegistry: route, HistoryInstance: common.Hash{7}, HistoryProfile: common.Hash{8}, SettlementInstance: common.HexToHash("0x44"), SettlementProfile: common.HexToHash("0x55"),
+		Settlement: route, Hub: route, Receiver: route, HistoryRegistry: route, HistoryInstance: common.Hash{7}, HistoryProfile: common.Hash{8}, SettlementInstance: common.HexToHash("0x44"), SettlementProfile: common.HexToHash("0x55"),
 		L1OutboxInstance: common.HexToHash("0x66"), L2OutboxInstance: common.HexToHash("0x77"),
 		EpochCapacity: 300, MaxTargetGas: 100000, MaxDataBytes: 4096, FixedFeeWei: new(big.Int).Lsh(big.NewInt(1), 200),
 	}
@@ -68,14 +70,25 @@ func TestGenericBridgeGenesis(t *testing.T) {
 		t.Fatal("missing EndBlock domain")
 	}
 
+	t.Run("fixed Accepted Outbox", func(t *testing.T) { checkAcceptedOutbox(t, i) })
+
 	// Approval and the installed EL dump must describe the same L1 route.
 	for _, test := range []struct {
 		name, message string
 		mutate        func(*GenericBridge)
 	}{
 		{"fee", "baseFee() differs", func(b *GenericBridge) { b.FixedFeeWei = big.NewInt(14) }},
-		{"activation", "receiver schedule differs", func(b *GenericBridge) { b.ReceiverUpgrade.ActivationBlock++ }},
-		{"implementation", "receiver schedule differs", func(b *GenericBridge) { b.Receiver.Implementation.CodeHash[0] ^= 1 }},
+		{"proxy address", "receiver differs", func(b *GenericBridge) { b.Receiver.Proxy.Account[0] ^= 1 }},
+		{"proxy code", "receiver differs", func(b *GenericBridge) { b.Receiver.Proxy.CodeHash[0] ^= 1 }},
+		{"implementation address", "receiver differs", func(b *GenericBridge) { b.Receiver.Implementation.Account[0] ^= 1 }},
+		{"implementation", "receiver differs", func(b *GenericBridge) { b.Receiver.Implementation.CodeHash[0] ^= 1 }},
+		{"source Hub", "source Hub differs", func(b *GenericBridge) { b.Hub.Implementation.CodeHash[0] ^= 1 }},
+		{"settlement", "settlement differs", func(b *GenericBridge) { b.Settlement.Proxy.Account[0] ^= 1 }},
+		{"settlement profile", "settlement differs", func(b *GenericBridge) { b.SettlementProfile[0] ^= 1 }},
+		{"inbound domain", "sourceDomain() differs", func(b *GenericBridge) { b.L1OutboxInstance[0] ^= 1 }},
+		{"outbound domain", "Outbox tree differs", func(b *GenericBridge) { b.L2OutboxInstance[0] ^= 1 }},
+		{"missing capacity and unknown tree", "invalid bridge epoch capacity", func(b *GenericBridge) { b.EpochCapacity = 0; b.L2OutboxInstance[0] ^= 1 }},
+		{"capacity", "Outbox tree differs", func(b *GenericBridge) { b.EpochCapacity++ }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			manifest := i.manifest
@@ -99,5 +112,39 @@ func TestGenericBridgeGenesis(t *testing.T) {
 				t.Fatalf("approved a mismatched bridge or failed for another reason: %v", err)
 			}
 		})
+	}
+}
+
+func checkAcceptedOutbox(t *testing.T, image *Image) {
+	t.Helper()
+	b := image.manifest.GenericBridge
+	domain := image.FrozenExecution().OutboxDomain
+	root := bridge.RootIdentity{
+		SourceDomain: domain, OutboxInstanceId: b.L2OutboxInstance, CommitmentVersion: 1,
+		EpochCapacity: b.EpochCapacity, Epoch: 1, EpochStartNonce: b.EpochCapacity,
+		EpochCount: 1, RootGlobalCount: b.EpochCapacity + 1, Root: common.Hash{1},
+	}
+	post := checkpoint.VerifiedAccepted{Outbox: protocol.OutboxCheckpoint{
+		Present: true, Identity: domain, Root: root.Root, Count: root.RootGlobalCount,
+	}}
+	if err := image.VerifyAcceptedRoot(post, root, bridge.OutboxOpening{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range []func(*bridge.RootIdentity){
+		func(r *bridge.RootIdentity) { r.SourceDomain[0] ^= 1 },
+		func(r *bridge.RootIdentity) { r.OutboxInstanceId = b.L1OutboxInstance },
+		func(r *bridge.RootIdentity) { r.CommitmentVersion++ },
+		func(r *bridge.RootIdentity) { r.EpochCapacity++ },
+		func(r *bridge.RootIdentity) { r.Root[0] ^= 1 },
+	} {
+		other := root
+		change(&other)
+		if err := image.VerifyAcceptedRoot(post, other, bridge.OutboxOpening{}); err == nil {
+			t.Fatalf("accepted mismatched root %+v", other)
+		}
+	}
+	post.Outbox.Count++
+	if err := image.VerifyAcceptedRoot(post, root, bridge.OutboxOpening{}); err == nil || !strings.Contains(err.Error(), "not a sealed historical epoch") {
+		t.Fatalf("expected rejection of a partial epoch before checking the opening, got %v", err)
 	}
 }

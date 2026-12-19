@@ -20,7 +20,7 @@ const account = mnemonicToAccount("test test test test test test test test test 
 const client = createPublicClient({ chain, transport: http(el0) });
 const wallet = createWalletClient({ chain, transport: http(el0), account });
 const receiver = { address: suite.l1Dispatcher, abi: abi("L1BridgeDispatcher") };
-const domain = suite.outboxInstances.m2e[0].domain;
+const domain = suite.outboxInstances.m2e.domain;
 const prepared = () =>
   client.readContract({ ...receiver, functionName: "receivePrepared", args: [domain] });
 if (!(await prepared())) {

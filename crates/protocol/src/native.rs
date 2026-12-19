@@ -831,7 +831,7 @@ mod tests {
         let witness = bytes(&step["Witness"])?;
         let prefix = bytes(&step["Requests"][0])?;
         assert_eq!(prefix[0], crate::hub::REQUEST_TYPE);
-        Ok((record, witness, crate::hub::decode_prefix(&prefix[1..], 0)?))
+        Ok((record, witness, crate::hub::decode_prefix(&prefix[1..])?))
     }
 
     #[test]

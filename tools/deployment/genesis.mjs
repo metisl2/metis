@@ -46,20 +46,17 @@ export function genesisConfig(stage, settings, local) {
     network: m.Instance,
   };
   if (b) assert.equal(b.L1ChainID, chainId, "bridge L1 chain");
-  const domain = (instance) =>
-    bridgeSourceDomain({
-      sourceChainId: BigInt(m.ChainID),
-      sourceNetworkInstanceId: m.Instance,
-      targetChainId: BigInt(chainId),
-      targetNetworkInstanceId: genesisHash,
-      outboxInstanceId: instance,
-      messageVersion: 1,
-      commitmentVersion: 1,
-      direction: 1,
-    });
-  common.outboxDomain = b ? domain(b.L2OutboxInstance) : zeroHash;
-  common.successorOutboxDomain = b?.L2Transition?.ActivationBlock
-    ? domain(b.L2Transition.SuccessorInstance)
+  common.outboxDomain = b
+    ? bridgeSourceDomain({
+        sourceChainId: BigInt(m.ChainID),
+        sourceNetworkInstanceId: m.Instance,
+        targetChainId: BigInt(chainId),
+        targetNetworkInstanceId: genesisHash,
+        outboxInstanceId: b.L2OutboxInstance,
+        messageVersion: 1,
+        commitmentVersion: 1,
+        direction: 1,
+      })
     : zeroHash;
   // Both stages must agree on the four roots installed by the settlement initializer.
   // source-profiles and code-hashes each load the approved Genesis and verify commitments.
@@ -70,7 +67,6 @@ export function genesisConfig(stage, settings, local) {
     roots.ExecutionBlockHash,
     roots.ExecutionStateRoot,
   ];
-  common.outboxActivationE = b?.L2Transition?.ActivationBlock ?? 0;
   const schedule = genesis("source-profiles");
   common.profileStarts = schedule.map((p) => p.start);
   common.profiles = schedule.map((p) => p.profile);
@@ -128,8 +124,6 @@ export function genesisConfig(stage, settings, local) {
     epochCapacity: b.EpochCapacity,
     maxTargetGas: b.MaxTargetGas,
     maxDataBytes: b.MaxDataBytes,
-    l1Transition: b.L1Transition,
-    l2Transition: b.L2Transition,
     receiverCodeHash: runtime(addresses.L2BridgeDispatcher),
     outboxCodeHash: runtime(addresses.L2Outbox),
     factoryCodeHash: runtime("0x4e59b44847b379578588920cA78FbF26c0B4956C"),

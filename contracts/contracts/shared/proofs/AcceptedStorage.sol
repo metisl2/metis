@@ -2,7 +2,7 @@
 pragma solidity 0.8.39;
 
 import {AcceptedRecord, acceptedID} from "../../l1/SettlementRange.sol";
-import {HistoricalDeployment} from "./HistoricalDeployment.sol";
+import {DeploymentProof} from "./DeploymentProof.sol";
 import {StateProof} from "./StateProof.sol";
 
 /// @notice Historical L1Settlement layout used for bootstrap under an applied L1Origin.
@@ -15,7 +15,7 @@ library AcceptedStorage {
 
     /// @dev Approved historical settlement proxy and implementation, bound to network, instance and profile.
     struct Route {
-        HistoricalDeployment.Proxy deployment;
+        DeploymentProof.Proxy deployment;
         bytes32 network;
         bytes32 instance;
         bytes32 profile;
@@ -23,7 +23,7 @@ library AcceptedStorage {
 
     /// @dev Settlement deployment proof and ordered storage openings for configuration and Accepted record fields.
     struct Proof {
-        HistoricalDeployment.ProxyProof deployment;
+        DeploymentProof.ProxyProof deployment;
         bytes[][3] config;
         bytes[][12] record;
     }
@@ -41,7 +41,7 @@ library AcceptedStorage {
         bytes32 id,
         Proof calldata proof
     ) internal pure {
-        bytes32 storageRoot = HistoricalDeployment.proxyStorageRoot(route.deployment, stateRoot, proof.deployment);
+        bytes32 storageRoot = DeploymentProof.proxyStorageRoot(route.deployment, stateRoot, proof.deployment);
         requireWord(storageRoot, bytes32(NETWORK_SLOT), route.network, proof.config[0]);
         requireWord(storageRoot, bytes32(INSTANCE_SLOT), route.instance, proof.config[1]);
         requireWord(storageRoot, bytes32(PROFILE_SLOT), route.profile, proof.config[2]);

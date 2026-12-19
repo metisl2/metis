@@ -44,7 +44,9 @@ When a separate business owner grants the DA roles, the plan lists each destinat
 
 Reserve the deployer nonce for the Registry implementation, followed by the Registry proxy. The development fixture consumes the next nonce. With an external approved Range verifier, Settlement implementation and proxy follow immediately. Each proxy creates its own ProxyAdmin. Check the admin slots and owners, Registry immutable getters, implementation hashes and proxy storage at export. Regenerate Genesis, source routes and wallet configuration from this plan.
 
-For a coordinated Dispatcher change, set `GenericBridge.ReceiverUpgrade.ActivationBlock` and the approved `Implementation.Account` and `Implementation.CodeHash` in Genesis. Preserve the initial `Receiver`. Compare the implementation slot and code at the last old and first new Ethereum blocks. L2 uses the applied origin number to select the approved code. The original implementation is valid below the boundary and the successor from that block onward. An early or late switch leaves an interval where the actual implementation differs from the approved one. Proofs at those origins fail. Reopen a persistent entitlement under a matching Applied L1Origin. An off-chain change record alone cannot authorize a new implementation. Verify pending messages, liabilities and both refund directions before release.
+For a bridge network, compare the Settlement, HistoryRegistry, Hub and Dispatcher proxies with the approved Genesis bindings. At the same Ethereum block, check each proxy's runtime code hash, ERC-1967 implementation address and implementation runtime code hash. These identities apply at every height. Before enabling transfers, compare `sourceDomain()` on each Dispatcher with the source Outbox on the opposite chain. The L1 export checks the Dispatcher against the domain approved for Settlement. The L2 package reader verifies its Dispatcher directly from the execution dump. Regenerate the network package, route export and wallet configuration together for a new deployment.
+
+A ProxyAdmin transaction cannot update the approved identities. If an implementation differs, halt activation or pause new sends and reconcile outstanding messages, registration proofs and refund obligations. Existing sends do not check the remote implementation on every append. Replacing a bound implementation requires a separately approved protocol change with historical proof support. Each direction uses one fixed Outbox instance for the deployment.
 
 ### Check the settlement export
 
@@ -65,12 +67,11 @@ The exporter writes `addresses.json`. If submission stopped partway through, [re
 | `address`, `proxyCodeHash`, `fromBlock` | `contracts.Settlement` in `addresses.json`. Use its `address`, `codeHash` and decimal string `blockNumber`. |
 | `implementation`, `implementationCodeHash` | `contracts.SettlementImplementation.address` and `.codeHash` in the same record. |
 | `registry`, `registryCodeHash` | `contracts.HistoryRegistry.address` and `.codeHash` of the proxy. |
-| `registryImplementation`, `registryImplementationCodeHash` | `contracts.HistoryRegistryImplementation.address` and `.codeHash` for the initial implementation. |
+| `registryImplementation`, `registryImplementationCodeHash` | `contracts.HistoryRegistryImplementation.address` and `.codeHash` for the pinned implementation. |
 | `historyInstance`, `historyProfile` | `genesisBindings.HistoryInstance` and `genesisBindings.HistoryProfile` in `plan.json`. |
-| `registryUpgrade` | For an approved switch, copy `activationBlock`, `implementation` and `codeHash` from the Genesis Registry upgrade or the approved historical deployment schedule. Select the implementation using the block of the registration opening. |
 | `rangeVerifier` | `contracts.RangeVerifier.address`. |
 | `instance`, `settlementProfile` | `genesisBindings.SettlementInstance` and `genesisBindings.SettlementProfile` in `plan.json`. |
-| `outboxDomain`, `successorOutboxDomain`, `outboxActivationE` | The matching `plan.json` config fields derived from the approved Genesis. Preserve the activation height as an integer. |
+| `outboxDomain` | Use the fixed Metis source domain from the approved Genesis in both deployment stages. Use zero when no Outbox is configured. |
 | `execution`, `beacon` | Operator-supplied EL and CL endpoints for this Ethereum network. |
 
 The [local DA deployment](../../tools/da/deploy-local.mjs) shows how the scenario assembles its route. Use the approved Profile and addresses for your deployment.
@@ -91,6 +92,8 @@ go run ./cmd/metis-node genesis generate --network network --artifacts contracts
 ```
 
 4. Publish the reviewed `network/candidate-commitments.json` as `network/commitments.json`. On the target, remove `candidateManifest`, use the approved final `genesisDirectory`, restore the original starting nonce and plan settlement in a new directory. Broadcast and verify it. Repeat the bridge plan with its target settlement directory and expected nonce. A chain, code hash, Genesis binding or nonce mismatch requires a new plan. A changed deployer nonce can also require regenerating Genesis.
+
+The bridge plan derives the L1 Dispatcher’s source descriptor from Genesis and passes it only to the implementation constructor. The proxy initialization takes the owner and the L2 Outbox code hash. Regenerate any unbroadcast plan that encodes the former three-argument initializer.
 
 The bridge settings use the following fields. Fees are denominated in wei, wei per canonical byte and wei per billed gas unit.
 
@@ -116,7 +119,7 @@ node tools/deployment/l1.mjs broadcast build/deployment/bridge --account metis-d
 jq '.contracts | map_values(.address)' build/deployment/bridge/addresses.json
 ```
 
-The bridge stage includes the previously verified settlement records. It installs the escrow, Hub, Dispatcher, asset registry, caller factory and ERC20 adapter, and verifies the canonical NativeTransfer deployment at its fixed factory. The bridge stage also compares all four Genesis anchor roots, the source profile schedule and Outbox activation height with the installed settlement. Both bridge directions start disabled. Backing and activation on the target follow the separate release gates.
+The bridge stage includes the previously verified settlement records. It installs the escrow, Hub, Dispatcher, asset registry, caller factory and ERC20 adapter, and verifies the canonical NativeTransfer deployment at its fixed factory. The bridge stage also compares all four Genesis anchor roots, the source profile schedule and fixed Outbox domain with the installed settlement. Both bridge directions start disabled. Backing and activation on the target follow the separate release gates.
 
 ## Export and recovery
 

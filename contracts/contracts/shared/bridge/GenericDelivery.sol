@@ -46,12 +46,10 @@ function genericPreparationSlot(bytes32 domain) pure returns (bytes32) {
     return keccak256(abi.encode(keccak256("METIS_GENERIC_RECEIVE_PREPARED_V1"), domain));
 }
 
-import {OutboxInstances, InstanceTransition} from "./OutboxInstances.sol";
-
 /// @notice Delivers authenticated bridge messages, records permanent outcomes and pays source-side asset refunds.
 /// @dev After message validation, delivery skips recorded outcomes, ordinary delivery while paused, and Generic
 ///      targets without executable code. These skips leave the outcome and fees unchanged.
-abstract contract GenericDelivery is OutboxInstances, IGenericDispatcher, ReentrancyGuardTransient, AssetEndpoint {
+abstract contract GenericDelivery is IGenericDispatcher, ReentrancyGuardTransient, AssetEndpoint {
     /// @dev Binds a root to its source domain, Outbox instance and epoch positions.
     struct RootIdentity {
         bytes32 sourceDomain;
@@ -94,9 +92,12 @@ abstract contract GenericDelivery is OutboxInstances, IGenericDispatcher, Reentr
         bool authenticated;
         bytes32 firstEvidenceRef;
     }
+    /// @notice Fixed source domain accepted by this Dispatcher, including before receive preparation.
+    bytes32 public immutable sourceDomain;
+    bytes32 internal immutable sourceInstance;
     B.Direction internal immutable sourceDirection;
     uint32 internal immutable sourceCommitmentVersion;
-    /// @notice Primary source epoch capacity in leaves.
+    /// @notice Source epoch capacity in leaves.
     uint64 public immutable epochCapacity;
     /// @notice Factory used to derive or deploy each source-scoped Caller.
     GenericCallerFactory public immutable callerFactory;
@@ -130,17 +131,13 @@ abstract contract GenericDelivery is OutboxInstances, IGenericDispatcher, Reentr
     event DeliveryPaused(bool paused);
 
     /// @notice Configure the source domain, proof shape and local Caller factory.
-    /// @param source Primary source descriptor.
-    /// @param capacity Primary epoch capacity in leaves.
+    /// @param source Source descriptor.
+    /// @param capacity Epoch capacity in leaves.
     /// @param factory Local source-scoped Caller factory.
-    /// @param transition Optional successor domain schedule.
-    constructor(
-        B.SourceDomain memory source,
-        uint64 capacity,
-        GenericCallerFactory factory,
-        InstanceTransition memory transition
-    ) OutboxInstances(source, transition) {
+    constructor(B.SourceDomain memory source, uint64 capacity, GenericCallerFactory factory) {
         require(capacity != 0 && capacity <= 1 << 32 && address(factory) != address(0), InvalidDelivery());
+        sourceDomain = B.domain(source);
+        sourceInstance = source.outboxInstanceId;
         sourceDirection = source.direction;
         sourceCommitmentVersion = source.commitmentVersion;
         epochCapacity = capacity;
@@ -162,15 +159,15 @@ abstract contract GenericDelivery is OutboxInstances, IGenericDispatcher, Reentr
 
     /// @dev Persist Generic receive preparation for a configured source domain.
     function _prepare(bytes32 domain) internal {
-        _instance(domain);
+        require(domain == sourceDomain, InvalidDelivery());
         StorageSlot.getBooleanSlot(genericPreparationSlot(domain)).value = true;
     }
 
     /// @dev Validate the root tuple against the configured source and epoch geometry, then derive its identifier.
     function _identity(RootIdentity calldata r) internal view returns (bytes32) {
         require(
-            r.outboxInstanceId == _instance(r.sourceDomain) && r.commitmentVersion == sourceCommitmentVersion
-                && r.epochCapacity == (r.sourceDomain == primaryDomain ? epochCapacity : successorCapacity)
+            r.sourceDomain == sourceDomain && r.outboxInstanceId == sourceInstance
+                && r.commitmentVersion == sourceCommitmentVersion && r.epochCapacity == epochCapacity
                 && r.epochStartNonce == r.epoch * r.epochCapacity && r.epochCount > 0 && r.epochCount <= r.epochCapacity
                 && r.rootGlobalCount == r.epochStartNonce + r.epochCount,
             InvalidDelivery()
@@ -263,26 +260,28 @@ abstract contract GenericDelivery is OutboxInstances, IGenericDispatcher, Reentr
             uint256 end = uint256(part.startNonce) + width;
             for (uint256 j; j < i; ++j) {
                 MessageRange calldata prev = batch.ranges[j];
-                if (batch.roots[prev.rootIndex].identity.sourceDomain == r.sourceDomain) {
-                    require(
-                        end <= prev.startNonce || uint256(prev.startNonce) + prev.envelopes.length <= part.startNonce,
-                        InvalidDelivery()
-                    );
-                }
+                require(
+                    end <= prev.startNonce || uint256(prev.startNonce) + prev.envelopes.length <= part.startNonce,
+                    InvalidDelivery()
+                );
             }
             require(_verifyRange(r, part.envelopes, part.auxiliaryHashes) == part.startNonce, InvalidDelivery());
             usedRoots |= 1 << part.rootIndex;
         }
         require(usedRoots == (1 << batch.roots.length) - 1, InvalidDelivery());
-        for (uint256 i; i < batch.roots.length; ++i) _authenticateBatchRoot(batch.roots[i]);
+        for (uint256 i; i < batch.roots.length; ++i) {
+            RootInput calldata input = batch.roots[i];
+            bytes32 key = _identity(input.identity);
+            if (!authenticatedRoots[key].authenticated) _authenticateBatchRoot(key, input);
+        }
         for (uint256 i; i < n; ++i) {
             MessageRange calldata part = batch.ranges[i];
             totalFee += _executeVerifiedRange(batch.roots[part.rootIndex].identity.sourceDomain, part.envelopes);
         }
     }
 
-    /// @dev Authenticate a batch root using the chain-specific evidence format.
-    function _authenticateBatchRoot(RootInput calldata input) internal virtual;
+    /// @dev Authenticate an uncached batch root using its validated identity key and chain-specific proof.
+    function _authenticateBatchRoot(bytes32 key, RootInput calldata input) internal virtual;
 
     /// @dev Enforce receive preparation and apply the authenticated envelope under its action-specific rules.
     // Reject invalid entries before committing any part of the batch.
@@ -361,7 +360,7 @@ abstract contract GenericDelivery is OutboxInstances, IGenericDispatcher, Reentr
     /// @dev Match the proven source closure to the prepared route and store its exclusive nonce cutoff.
     function _retire(RetirementBoundary calldata b, bytes32 provenClosure) internal {
         require(
-            b.direction == sourceDirection && b.outboxInstanceId == _instance(b.sourceDomain)
+            b.direction == sourceDirection && b.sourceDomain == sourceDomain && b.outboxInstanceId == sourceInstance
                 && boundaryID(b) == provenClosure
                 && StorageSlot.getBytes32Slot(assetPreparationSlot(b.sourceDomain, b.assetId, b.mappingVersion)).value
                     == b.mappingCommitment && b.mappingCommitment != 0
@@ -439,7 +438,7 @@ abstract contract GenericDelivery is OutboxInstances, IGenericDispatcher, Reentr
 
     /// @dev Commit receive preparation for a registered mapping and the configured source direction.
     function _prepareAsset(bytes32 domain, bytes32 asset, uint32 version) internal {
-        _instance(domain);
+        require(domain == sourceDomain, InvalidDelivery());
         AssetRoute memory r = _registry().route(asset, version);
         require((r.directions & (uint8(1) << uint8(sourceDirection))) != 0, InvalidDelivery());
         StorageSlot.Bytes32Slot storage slot = StorageSlot.getBytes32Slot(assetPreparationSlot(domain, asset, version));

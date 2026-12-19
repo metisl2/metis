@@ -2,8 +2,8 @@
   "H": 5,
   "E": 2,
   "Time": 1795873915,
-  "BlockID": "0xac411b193b1afdf0e7ddbf74a569bf5985db9fdd43e64711834f92b8b6f62ef0",
+  "BlockID": "0x72378c705363a22978a61de4d3fafa0377d7959cc111ac35b0373a3f06a3267c",
   "ConsensusRoot": "0x2ccf4d560bd9f197544c2c4e0e6d37867f1141a4beeb93cd27a842398391fe1e",
-  "ExecutionHash": "0xe2a0ad1e70346c26a74722ed953fed5b3b4914f79e61e6d9fde21a2b6cab95cc",
-  "ExecutionRoot": "0x6ff7f5cb3dfc75e817f9a52ea98ddcc77561edede13e844f5e6c0357a9eab468"
+  "ExecutionHash": "0xeaa8ad1427c64b958fe7b0a4c89f65e28f2cff5e6db9029cd388dba62bec8b5b",
+  "ExecutionRoot": "0x239954ae7d2e254758436cb595c68864526bb9b308ae628e0e11a4e08833e531"
 }

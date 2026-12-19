@@ -41,27 +41,10 @@ func (r Registration) Anchor(registeredID common.Hash, gloasEpoch uint64, preset
 // RegistryRoute comes from the approved deployment, never from the opening.
 // The implementation hash binds all five immutable constructor arguments.
 type RegistryRoute struct {
-	RegistryUpgrade                                                 RegistryUpgrade `json:",omitzero"`
 	Registry                                                        common.Address
 	RegistryCodeHash                                                common.Hash
 	RegistryImplementation                                          common.Address
 	RegistryImplementationCodeHash, HistoryInstance, HistoryProfile common.Hash
-}
-
-type RegistryUpgrade struct {
-	ActivationBlock uint64
-	Implementation  common.Address
-	CodeHash        common.Hash
-}
-
-// At selects by the authenticated Ethereum execution height of the opening,
-// independently of the Beacon checkpoint slot or Metis execution height.
-func (r RegistryRoute) At(number uint64) RegistryRoute {
-	if u := r.RegistryUpgrade; u.ActivationBlock != 0 && number >= u.ActivationBlock {
-		r.RegistryImplementation = u.Implementation
-		r.RegistryImplementationCodeHash = u.CodeHash
-	}
-	return r
 }
 
 type RegistryOpening struct{ Proxy, Implementation AccountOpening }

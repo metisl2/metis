@@ -26,10 +26,10 @@ publish() {
   go run ./cmd/metis-executor run --config "$service" --once
 }
 if [[ $range == asset-return ]]; then
-  while IFS= read -r instance; do
-    manifest="$work/static-$instance.json"
-    publish "$manifest" "$instance" 0 "$rpc"
-  done < <(jq -er '.outboxInstances.m2e[].id' "$work/bridge.json")
+  publish "$work/static-0.json" 0 "$rpc"
+  if [[ $METIS_BRIDGE_ASSET == asset ]]; then
+    publish "$work/static-1.json" 1 "$rpc"
+  fi
 elif [[ $range == static-history ]]; then
   range=enabled height=$(jq -er .height "$work/enabled.accepted.json") checkpoint=$(jq -er .id "$work/static-first-registration.json") publish "$work/static-manifest.json"
   publish "$work/static-history-manifest.json"

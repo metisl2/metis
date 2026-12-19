@@ -53,9 +53,6 @@ func readRoute(path string, image *genesis.Image) (route, error) {
 	if err := r.validateSettlement(image); err != nil {
 		return r, err
 	}
-	if u := r.RegistryUpgrade; u != (checkpoint.RegistryUpgrade{}) && (u.ActivationBlock == 0 || u.Implementation == (common.Address{}) || u.CodeHash == (common.Hash{}) || u.Implementation == r.RegistryImplementation) {
-		return r, errors.New("invalid historical registry deployment")
-	}
 	if r.Registry == (common.Address{}) || r.RegistryCodeHash == (common.Hash{}) || r.RegistryImplementation == (common.Address{}) || r.RegistryImplementationCodeHash == (common.Hash{}) || r.HistoryProfile == (common.Hash{}) || r.HistoryInstance == (common.Hash{}) || r.FromBlock == 0 {
 		return r, errors.New("incomplete settlement registry and log scan route")
 	}
@@ -64,7 +61,7 @@ func readRoute(path string, image *genesis.Image) (route, error) {
 
 func (r routeIdentity) validateSettlement(image *genesis.Image) error {
 	if r.GenesisHash != image.SourceAuthority().Genesis || r.Network != image.ConsensusProfile().Instance ||
-		r.OutboxSchedule != image.FrozenExecution().OutboxSchedule {
+		r.OutboxDomain != image.FrozenExecution().OutboxDomain {
 		return errors.New("settlement route differs from approved Genesis")
 	}
 	if r.Address == (common.Address{}) || r.Implementation == (common.Address{}) ||
@@ -115,7 +112,6 @@ func word(n uint64) (w common.Hash) {
 
 func (r route) verify(ctx context.Context, el *ethclient.Client, h *types.Header, head protocol.Head) error {
 	at := h.Hash()
-	r.RegistryRoute = r.At(h.Number.Uint64())
 	if err := r.verifySettlement(ctx, el, at, head); err != nil {
 		return err
 	}
@@ -155,8 +151,8 @@ func verifyProxy(ctx context.Context, el *ethclient.Client, at common.Hash, name
 
 // VerifyDispatcher binds the branch and approved implementation before
 // relying on any cache read or first-proof event from this deployment.
-func (c CanonicalSettlement) VerifyDispatcher(ctx context.Context, el *ethclient.Client, image *genesis.Image, n uint64, hash common.Hash) error {
-	receiver := image.ReceiverAt(n)
+func (c CanonicalSettlement) VerifyDispatcher(ctx context.Context, el *ethclient.Client, image *genesis.Image, hash common.Hash) error {
+	receiver, _ := image.RefundDispatchers()
 	if err := verifyProxy(ctx, el, hash, "dispatcher", receiver); err != nil {
 		return err
 	}

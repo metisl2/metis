@@ -10,22 +10,8 @@ import (
 
 	"github.com/metisl2/metis/executor/indexer"
 	"github.com/metisl2/metis/genesis"
-	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/l1source"
 )
-
-func ApproveUpgrades(x *indexer.Index, image *genesis.Image, files []string) error {
-	for _, file := range files {
-		u, err := jsonfile.Read[indexer.DeploymentUpgrade](file)
-		if err != nil {
-			return err
-		}
-		if err = x.ApproveUpgrade(image, u); err != nil {
-			return err
-		}
-	}
-	return nil
-}
 
 func WaitForEthereum(ctx context.Context, out io.Writer, x *indexer.Index, image *genesis.Image, ref l1source.Reference, through uint64) error {
 	for {

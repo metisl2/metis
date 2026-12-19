@@ -31,7 +31,6 @@ import {
   bridgeSourceDomain,
   bridgeTreeSlot,
 } from "@metisl2/sdk/bridge";
-import { receiverAt } from "@metisl2/sdk/static-execution";
 import { outboxRootSlot } from "@metisl2/sdk/outbox-opening";
 import { implementationSlot } from "../da/accepted-layout.mjs";
 import { parseProtocolJSON } from "../da/protocol-json.mjs";
@@ -131,7 +130,7 @@ const need = (addr, key) => {
   if (!slots.has(addr)) slots.set(addr, new Set());
   slots.get(addr).add(key);
 };
-const receiver = receiverAt(b.Receiver, b.ReceiverUpgrade, l1Height);
+const receiver = b.Receiver;
 const start = b.Hub.Implementation.Account,
   receiverImpl = receiver.Implementation.Account;
 for (const p of [b.Hub.Proxy.Account, b.Receiver.Proxy.Account]) need(p, implementationSlot);
@@ -190,62 +189,57 @@ const messages = [],
   trees = [];
 for (const direction of [0, 1]) {
   const L1 = direction === 0;
-  const instance = L1 ? b.L1OutboxInstance : b.L2OutboxInstance,
-    transition = L1 ? b.L1Transition : b.L2Transition;
-  const domains = [[instance, BigInt(b.EpochCapacity)]];
-  if (transition?.ActivationBlock)
-    domains.push([transition.SuccessorInstance, BigInt(transition.SuccessorCapacity)]);
-  for (const [id, capacity] of domains) {
-    const domain = bridgeSourceDomain({
-      sourceChainId: BigInt(L1 ? b.L1ChainID : manifest.ChainID),
-      sourceNetworkInstanceId: L1 ? authority.genesis : manifest.Instance,
-      targetChainId: BigInt(L1 ? manifest.ChainID : b.L1ChainID),
-      targetNetworkInstanceId: L1 ? manifest.Instance : authority.genesis,
-      outboxInstanceId: id,
-      messageVersion: 1,
-      commitmentVersion: 1,
-      direction,
-    });
-    const group = raw[direction].filter((wire) => bridgeEnvelope(wire)[0] === domain);
-    const base = bridgeTreeSlot(domain),
-      empty = word(BigInt(base) + 1n);
-    const roots = [];
-    for (let nonce = 0; nonce < group.length; nonce++) {
-      const wire = group[nonce],
-        [, n, , kind, , payload] = bridgeEnvelope(wire);
-      assert.equal(n, BigInt(nonce), "gap in source envelope history");
-      if (kind === 1) {
-        const [assetID, , assetDirection, amount] = decodeAbiParameters(
-          parseAbiParameters("bytes32,uint32,uint8,uint256,address,address"),
-          payload,
-        );
-        if (assetID === asset) {
-          assert.equal(assetDirection, direction);
-          const messageID = bridgeMessageID(wire),
-            outcome = hash("bytes32,bytes32", [tag("MESSAGE_OUTCOME_SLOT"), messageID]),
-            entitlement = hash("bytes32,bytes32", [tag("REFUND_ENTITLEMENT_SLOT"), messageID]),
-            paid = hash("bytes32,uint256", [messageID, paidSlots[direction]]);
-          messages.push({ direction, messageID, amount, outcome, entitlement, paid });
-          if (L1) need(dispatchers[0], paid);
-          else {
-            need(dispatchers[0], outcome);
-            need(dispatchers[0], entitlement);
-          }
+  const id = L1 ? b.L1OutboxInstance : b.L2OutboxInstance;
+  const capacity = BigInt(b.EpochCapacity);
+  const domain = bridgeSourceDomain({
+    sourceChainId: BigInt(L1 ? b.L1ChainID : manifest.ChainID),
+    sourceNetworkInstanceId: L1 ? authority.genesis : manifest.Instance,
+    targetChainId: BigInt(L1 ? manifest.ChainID : b.L1ChainID),
+    targetNetworkInstanceId: L1 ? manifest.Instance : authority.genesis,
+    outboxInstanceId: id,
+    messageVersion: 1,
+    commitmentVersion: 1,
+    direction,
+  });
+  const group = raw[direction].filter((wire) => bridgeEnvelope(wire)[0] === domain);
+  const base = bridgeTreeSlot(domain),
+    empty = word(BigInt(base) + 1n);
+  const roots = [];
+  for (let nonce = 0; nonce < group.length; nonce++) {
+    const wire = group[nonce],
+      [, n, , kind, , payload] = bridgeEnvelope(wire);
+    assert.equal(n, BigInt(nonce), "gap in source envelope history");
+    if (kind === 1) {
+      const [assetID, , assetDirection, amount] = decodeAbiParameters(
+        parseAbiParameters("bytes32,uint32,uint8,uint256,address,address"),
+        payload,
+      );
+      if (assetID === asset) {
+        assert.equal(assetDirection, direction);
+        const messageID = bridgeMessageID(wire),
+          outcome = hash("bytes32,bytes32", [tag("MESSAGE_OUTCOME_SLOT"), messageID]),
+          entitlement = hash("bytes32,bytes32", [tag("REFUND_ENTITLEMENT_SLOT"), messageID]),
+          paid = hash("bytes32,uint256", [messageID, paidSlots[direction]]);
+        messages.push({ direction, messageID, amount, outcome, entitlement, paid });
+        if (L1) need(dispatchers[0], paid);
+        else {
+          need(dispatchers[0], outcome);
+          need(dispatchers[0], entitlement);
         }
       }
     }
-    const epochs = group.length ? Number((BigInt(group.length) - 1n) / capacity + 1n) : 1;
-    for (let epoch = 0; epoch < epochs; epoch++) {
-      const key = outboxRootSlot(domain, BigInt(epoch), epoch + 1 < epochs);
-      if (L1) need(outboxes[0], key);
-      roots.push(key);
-    }
-    if (L1) {
-      need(outboxes[0], base);
-      need(outboxes[0], empty);
-    }
-    trees.push({ direction, domain, capacity, group, base, empty, roots });
   }
+  const epochs = group.length ? Number((BigInt(group.length) - 1n) / capacity + 1n) : 1;
+  for (let epoch = 0; epoch < epochs; epoch++) {
+    const key = outboxRootSlot(domain, BigInt(epoch), epoch + 1 < epochs);
+    if (L1) need(outboxes[0], key);
+    roots.push(key);
+  }
+  if (L1) {
+    need(outboxes[0], base);
+    need(outboxes[0], empty);
+  }
+  trees.push({ direction, domain, capacity, group, base, empty, roots });
 }
 if (endpoint !== "--offline") {
   const l1 = createPublicClient({ transport: http(read(file("sources.json")).el1) });
@@ -418,6 +412,7 @@ const evm = snapshot.Accounts.reduce((sum, row) => sum + BigInt(row.Account.Bala
 const custody = snapshot.Config.Custody;
 let cl = [
   custody.BondGwei,
+  custody.BidBalanceGwei,
   custody.UnpaidPrincipalGwei,
   custody.PendingPenaltyGwei,
   custody.RewardPoolGwei,

@@ -274,9 +274,12 @@ func TestBridgeSnapshotContinuation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	box, err := protocol.OutboxFromRequests(raw, img.FrozenExecution().OutboxDomainAt(n.Head().E))
+	box, err := protocol.OutboxFromRequests(raw, img.FrozenExecution().OutboxDomain)
 	wantCount := uint64(1)
-	if os.Getenv("METIS_BRIDGE_ANCHOR") == "asset-minted" {
+	switch os.Getenv("METIS_BRIDGE_ANCHOR") {
+	case "asset-return":
+		wantCount = 3 // Mapping v2 opens the next epoch after two v1 burns.
+	case "asset-minted":
 		wantCount = 0 // Source enabled, ERC20 minted, first outbound burn still pending.
 	}
 	if err != nil || !box.Present || box.Count != wantCount {

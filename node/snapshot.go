@@ -198,7 +198,7 @@ func (n *Node) installSnapshot(s *chainsnapshot.Snapshot, trust chainsnapshot.Tr
 		return err
 	}
 	if n.frozen.OutboxDomain != (common.Hash{}) && h.E != n.image.Execution.Number {
-		if err := s.VerifyOutbox(n.frozen.OutboxDomainAt(h.E), accepted.Outbox); err != nil {
+		if err := s.VerifyOutbox(n.frozen.OutboxDomain, accepted.Outbox); err != nil {
 			return err
 		}
 	}

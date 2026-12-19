@@ -385,8 +385,8 @@ struct Profile {
     protocol: B256,
     #[serde(rename = "ExecutionProfileID")]
     id: B256,
-    #[serde(rename = "HubCodeHashes")]
-    hub_hashes: [B256; 3],
+    #[serde(rename = "HubCodeHash")]
+    hub_hash: B256,
     #[serde(rename = "DepositEscrowCodeHash")]
     deposit_escrow_hash: B256,
     #[serde(rename = "SystemAddresses")]
@@ -394,15 +394,6 @@ struct Profile {
 }
 
 impl Profile {
-    fn profiles_at(&self, upgrades: [u64; 2], height: u64) -> (B256, B256) {
-        let stage = upgrades.partition_point(|h| *h <= height);
-        if stage == self.hub_hashes.len() - 1 {
-            return (self.protocol, self.id);
-        }
-        let id = |base: B256| keccak256([base.0, self.hub_hashes[stage].0].concat());
-        (id(self.protocol), id(self.id))
-    }
-
     fn spec_id(&self) -> Result<SpecId> {
         ensure!(
             self.execution_config.is_amsterdam_at_genesis(),
@@ -457,10 +448,7 @@ pub fn execute(anchor: IntervalAnchor, environment: Environment, input: Witness)
 fn execute_prefix(p: Environment, transactions: &[Bytes], db: &mut State) -> Result<Public> {
     let profile: Profile = serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
     ensure!(
-        (p.block.profile == profile.id
-            || profile.hub_hashes[..2]
-                .iter()
-                .any(|hash| { p.block.profile == keccak256([profile.id.0, hash.0].concat()) }))
+        p.block.profile == profile.id
             && p.block.operations_vault == profile.addresses["L2OperationsVault"]
             && p.block.treasury == profile.addresses["L2Treasury"],
         "unsupported execution profile"

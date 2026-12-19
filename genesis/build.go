@@ -37,7 +37,6 @@ import (
 type Image struct {
 	fresh       *freshState
 	migration   *migrationImage
-	forks       execution.HubForks
 	Commitments Commitments
 	Records     []Record
 	// Execution carries chain rules and header inputs. Packaged states live in the verified trie.
@@ -160,7 +159,7 @@ func buildImage(manifest, authority, evidence, artifacts string, installed bool,
 		if auth.Chain.ChainID.Cmp(new(big.Int).SetUint64(m.GenericBridge.L1ChainID)) != 0 {
 			return nil, errors.New("bridge L1 chain ID differs from authenticated Ethereum authority")
 		}
-		if err = m.GenericBridge.validate(m); err != nil {
+		if err = m.GenericBridge.validate(); err != nil {
 			return nil, err
 		}
 	}
@@ -203,16 +202,14 @@ func (i *Image) loadExecution(directory, artifacts, packageDir string, installed
 	var err error
 	if m.Migration == nil && packageDir != "" {
 		i.Execution = executionTemplate(m, i.origin)
-		i.fresh, err = openFresh(filepath.Join(packageDir, executionDump), i.Execution, m.GenericBridge)
+		i.fresh, err = i.openFresh(filepath.Join(packageDir, executionDump))
 		if err != nil {
 			return nil, err
 		}
-		i.forks, err = i.fresh.hubForks(m)
 		i.originStorageRoot = i.fresh.roots[systemAddresses.L1Origin]
-		return i.fresh.block, err
+		return i.fresh.block, nil
 	}
-	i.forks, err = loadForks(artifacts, m.HubUpgrades)
-	if err != nil {
+	if err = verifyHubArtifact(artifacts); err != nil {
 		return nil, err
 	}
 	i.Execution, err = executionGenesis(m, i.origin, artifacts)
@@ -392,17 +389,12 @@ func (i *Image) restoreNativeTree(tree *state.Tree) error {
 func (i *Image) FrozenExecution() execution.NormalContext {
 	a := systemAddresses
 	fees := execution.Fees{Treasury: a.L2Treasury, OperationsVault: a.L2OperationsVault, Price: uint256.NewInt(i.manifest.DA.Price(i.anchor.BaseFee, i.anchor.BlobFee))}
-	frozen := execution.NormalContext{ExecutionGenesis: i.Execution.Number, Forks: i.forks, Fees: fees, Hub: a.L2RequestHub, Escrow: a.L2DepositEscrow, EscrowCodeHash: development.DepositEscrowCodeHash, Origin: a.L1Origin, OriginStorageRoot: i.originStorageRoot}
+	frozen := execution.NormalContext{ExecutionGenesis: i.Execution.Number, HubCodeHash: development.HubCodeHash, Fees: fees, Hub: a.L2RequestHub, Escrow: a.L2DepositEscrow, EscrowCodeHash: development.DepositEscrowCodeHash, Origin: a.L1Origin, OriginStorageRoot: i.originStorageRoot}
 	if b := i.manifest.GenericBridge; b != nil {
 		frozen.Outbox = a.L2Outbox
 		// Build has validated both IDs and executed the matching constructor.
 		d := b.domain(i.manifest, i.origin, bridge.MetisToEthereum)
 		frozen.OutboxDomain, _ = d.Hash()
-		if b.L2Transition.ActivationBlock != 0 {
-			d.OutboxInstanceId = b.L2Transition.SuccessorInstance
-			frozen.SuccessorOutboxDomain, _ = d.Hash()
-			frozen.OutboxActivationE = b.L2Transition.ActivationBlock
-		}
 	}
 	return frozen
 }
@@ -743,8 +735,6 @@ var (
 	originLatestSequenceMethod   = abimethod.New("latestSequence()")
 	ownerMethod                  = abimethod.New("owner()")
 	instanceMethod               = abimethod.New("instance()")
-	appliedReleaseMethod         = abimethod.New("appliedRelease()")
-	releaseMethod                = abimethod.New("release()")
 	layoutIDMethod               = abimethod.New("layoutID()")
 	requestSchemaMethod          = abimethod.New("requestSchema()")
 	allocatedMethod              = abimethod.New("allocated()")
@@ -789,12 +779,9 @@ func (i *Image) checkContracts(cfg *runtime.Config) error {
 	if m.Migration != nil {
 		consumed = uint64(len(m.Migration.Principals))
 	}
-	stage := i.forks.Stage(0)
-	schema := protocol.RequestSchema
-	if stage != execution.FinalHubRelease {
-		schema = protocol.InitialRequestSchema
+	if cfg.State.GetCodeHash(systemAddresses.L2RequestHub) != development.HubCodeHash {
+		return errors.New("unapproved Hub runtime")
 	}
-	hubLayout := execution.HubLayoutAt(stage)
 	feeWord := common.LeftPadBytes(m.KeyRevealDAFeeWei.ToInt().Bytes(), 32)
 	if cfg.State.GetCodeHash(systemAddresses.L2OperationsVault) != development.OperationsVaultCodeHash {
 		return errors.New("unapproved operations vault runtime")
@@ -810,10 +797,8 @@ func (i *Image) checkContracts(cfg *runtime.Config) error {
 		{systemAddresses.L1Origin, originLatestSequenceMethod, nil, number(0)},
 		{systemAddresses.L2RequestHub, ownerMethod, nil, word(m.HubOwner)},
 		{systemAddresses.L2RequestHub, instanceMethod, nil, m.Instance[:]},
-		{systemAddresses.L2RequestHub, appliedReleaseMethod, nil, number(uint64(stage))},
-		{systemAddresses.L2RequestHub, releaseMethod, nil, number(uint64(stage))},
-		{systemAddresses.L2RequestHub, layoutIDMethod, nil, hubLayout[:]},
-		{systemAddresses.L2RequestHub, requestSchemaMethod, nil, schema[:]},
+		{systemAddresses.L2RequestHub, layoutIDMethod, nil, execution.HubLayoutID[:]},
+		{systemAddresses.L2RequestHub, requestSchemaMethod, nil, protocol.RequestSchema[:]},
 		{systemAddresses.L2RequestHub, allocatedMethod, nil, number(consumed)},
 		{systemAddresses.L2RequestHub, exportedMethod, nil, number(consumed)},
 		{systemAddresses.L2RequestHub, keyRevealDAFeeMethod, nil, feeWord},
@@ -837,7 +822,7 @@ func (i *Image) checkContracts(cfg *runtime.Config) error {
 	if b := m.GenericBridge; b != nil {
 		a := systemAddresses
 		if i.fresh == nil {
-			if err := b.checkReceiver(func(slot common.Hash) common.Hash { return cfg.State.GetState(a.L2Outbox, slot) }); err != nil {
+			if err := i.checkBridgeBindings(cfg.State.GetCode(a.L2BridgeDispatcher), cfg.State.GetState); err != nil {
 				return err
 			}
 		}

@@ -47,20 +47,20 @@ type installedState struct {
 }
 
 type installedBackend struct {
-	image       *genesis.Image
-	profile     genesis.ConsensusProfile
-	config      *params.ChainConfig
-	cl          *pebble.Database
-	el          ethdb.Database
-	trie        *triedb.Database
-	stateDB     ethdb.Database
-	code        *elstate.CodeDB
-	db          elstate.Database
-	base        *installedBase
-	historyBase *installedBase
-	stateDir    string
-	outbox      protocol.OutboxSchedule
-	settlement  settlementBackend
+	image        *genesis.Image
+	profile      genesis.ConsensusProfile
+	config       *params.ChainConfig
+	cl           *pebble.Database
+	el           ethdb.Database
+	trie         *triedb.Database
+	stateDB      ethdb.Database
+	code         *elstate.CodeDB
+	db           elstate.Database
+	base         *installedBase
+	historyBase  *installedBase
+	stateDir     string
+	outboxDomain common.Hash
+	settlement   settlementBackend
 }
 
 // History binds one published state to the node's history backend.
@@ -244,7 +244,7 @@ func openNode(ctx context.Context, dir string, image *genesis.Image, readOnlyExe
 func loadNodeState(ctx context.Context, image *genesis.Image, cl *pebble.Database, el ethdb.Database, stateDB ethdb.Database, trieDB *triedb.Database, stateDir string) (*Node, error) {
 	frozen := image.FrozenExecution()
 	backend := &installedBackend{
-		cl: cl, el: el, stateDB: stateDB, trie: trieDB, stateDir: stateDir, image: image, profile: image.ConsensusProfile(), config: image.Execution.Config, outbox: frozen.OutboxSchedule,
+		cl: cl, el: el, stateDB: stateDB, trie: trieDB, stateDir: stateDir, image: image, profile: image.ConsensusProfile(), config: image.Execution.Config, outboxDomain: frozen.OutboxDomain,
 	}
 	n := &Node{
 		installedBackend: backend,

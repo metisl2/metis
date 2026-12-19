@@ -42,7 +42,7 @@ func TestHubPrefixVectors(t *testing.T) {
 	}
 	for _, row := range rows {
 		t.Run(row.Name, func(t *testing.T) {
-			got, err := DecodeRequestPrefix(row.Data, 0)
+			got, err := DecodeRequestPrefix(row.Data)
 			if row.Error != "" {
 				if err == nil || err.Error() != row.Error {
 					t.Fatalf("got %v, want %s", err, row.Error)

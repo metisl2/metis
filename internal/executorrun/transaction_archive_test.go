@@ -45,8 +45,9 @@ import (
 )
 
 var (
-	balanceOfSelector      = abimethod.Selector("balanceOf(address)")
-	totalEarnedETHSelector = abimethod.Selector("totalEarnedETHWei()")
+	authenticatedRootsSelector = abimethod.Selector("authenticatedRoots(bytes32)")
+	balanceOfSelector          = abimethod.Selector("balanceOf(address)")
+	totalEarnedETHSelector     = abimethod.Selector("totalEarnedETHWei()")
 )
 
 type auctionClock uint64

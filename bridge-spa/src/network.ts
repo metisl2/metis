@@ -109,8 +109,8 @@ export const paid = (r: Route, id: Hex, blockHash?: Hash) =>
     ...(blockHash ? { blockHash, requireCanonical: true } : {}),
   });
 export async function withdrawal(p: Pair, r: Route, m: WalletMessage) {
-  const instance = r.from.instances.find((i) => i.domain === m.sourceDomain);
-  if (!instance) throw Error("Unknown source domain");
+  const instance = r.from.instance;
+  if (instance.domain !== m.sourceDomain) throw Error("Unknown source domain");
   const capacity = BigInt(instance.capacity);
   const { bridgeTreeID, discoverStaticExecution } = await import("@metisl2/sdk/static-execution");
   const plan = await discoverStaticExecution(

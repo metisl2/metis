@@ -59,9 +59,6 @@ go test -race -count=1 -v ./node -run '^Test(FinalizedSnapshot|FinalizedSnapshot
 go test -race -count=1 -v ./internal/noderun -run '^TestFinalizedAutomaticStateRotation$'
 go test -count=1 ./p2p -run '^TestSnapshotHeaderRange$'
 cp "$work/history/"*.ssz "$work/history/"*.rlp "$work/history/head.json" "$work/source/"*.json "$work/source/execution.l2state" "$run/"
-for runtime in "$work/source"/0x*.bin; do
-  if [[ -f "$runtime" ]]; then cp "$runtime" "$run/"; fi
-done
 cp "$result" "$run/accepted.json"
 go run ./cmd/metis-node genesis inspect records --network "$work/source" > "$run/genesis_state.json"
 METIS_MIXED_HISTORY="$run" cargo test --locked -p metis-protocol --test consensus finalized_snapshot_interval -- --ignored

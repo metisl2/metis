@@ -64,13 +64,9 @@ func executionGenesis(m Manifest, o origin, artifacts string) (*core.Genesis, er
 		params.DeterministicFactoryAddress: {Nonce: 1, Code: params.DeterministicFactoryCode, Balance: common.Big0},
 	}
 	precompiles := vm.ActivePrecompiles(chain.Rules(new(big.Int), true, o.Timestamp))
-	hub := releaseNames[2]
-	if m.HubUpgrades != [2]uint64{} {
-		hub = releaseNames[0]
-	}
 	specs := []deployment{
 		{"L1Origin", a.L1Origin, []any{o}},
-		{hub, a.L2RequestHub, []any{m.HubOwner, m.Instance, m.KeyRevealDAFeeWei.ToInt()}},
+		{"L2RequestHub", a.L2RequestHub, []any{m.HubOwner, m.Instance, m.KeyRevealDAFeeWei.ToInt()}},
 		{"L2DepositEscrow", a.L2DepositEscrow, nil},
 		{"L2Treasury", a.L2Treasury, []any{m.TreasuryOwner}},
 		{"L2OperationsVault", a.L2OperationsVault, []any{m.OperationsVaultOwner}},
@@ -131,13 +127,13 @@ func executionGenesis(m Manifest, o origin, artifacts string) (*core.Genesis, er
 		maps.Copy(alloc[a.L2RequestHub].Storage, execution.HubIdentitySlots(m.initialMember(i, byMember[i]).HubIdentity(i)))
 	}
 	if m.Migration != nil && len(m.Migration.Principals) > 0 {
-		// The approved Hub layout packs exported and allocated uint64 counters at slot 3.
+		// Pack the exported and allocated counters into one word.
 		// This allocation describes the expected offline state. Only finalize writes it.
 		count := uint64(len(m.Migration.Principals))
 		var counters common.Hash
 		binary.BigEndian.PutUint64(counters[24:], count)
 		binary.BigEndian.PutUint64(counters[16:24], count)
-		alloc[a.L2RequestHub].Storage[common.BigToHash(big.NewInt(3))] = counters
+		alloc[a.L2RequestHub].Storage[common.Hash{31: execution.HubCursorSlot}] = counters
 	}
 	reserve := alloc[a.L2NativeReserve]
 	reserve.Balance = wei(m.ReserveGwei)

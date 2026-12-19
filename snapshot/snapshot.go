@@ -67,7 +67,7 @@ func (s *Base) Accepted(image *genesis.Image, trust Trust) (checkpoint.VerifiedA
 	if err != nil {
 		return checkpoint.VerifiedAccepted{}, err
 	}
-	if trust.Route.OutboxSchedule != image.FrozenExecution().OutboxSchedule {
+	if trust.Route.OutboxDomain != image.FrozenExecution().OutboxDomain {
 		return checkpoint.VerifiedAccepted{}, errors.New("snapshot Outbox profile mismatch")
 	}
 	return anchor.VerifyAccepted(trust.Route, trust.AcceptedID, s.Evidence)

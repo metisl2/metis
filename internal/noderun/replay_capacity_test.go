@@ -29,7 +29,7 @@ func TestArchiveReplayCapacity(t *testing.T) {
 		{"full-block", "full-block-interval/history.tar.gz", 6, 60_000_000},
 		{"state-block", "state-block-interval/history.tar.gz", 6, 59_960_700},
 		{"source", "source-history.tar.gz", 5, 0},
-		{"distributed", "distributed-history.tar.gz", 8, 0},
+		{"distributed", "distributed-history.tar.gz", 15, 0},
 		{"recovery", "requests/TestMaximumRecoveryRecords.json.gz", 6, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

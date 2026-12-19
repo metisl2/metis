@@ -62,8 +62,6 @@ fn finalized_snapshot_normal() -> anyhow::Result<()> {
         chain_id: manifest["ChainID"].as_u64().unwrap(),
         execution_genesis: manifest["ExecutionGenesisHeight"].as_u64().unwrap_or(0),
         da_price,
-        upgrades: [0, 0],
-        release_code: &[],
         projection: None,
         origin_storage_root: None,
         withdrawals: &effects.withdrawals,

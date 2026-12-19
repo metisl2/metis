@@ -248,7 +248,7 @@ export function MessageDetail({
         }
         const parsed =
           receipt.status === "success" ? parseBridgeReceipt(receipt, r.from.outbox) : [];
-        if (parsed.some((m) => !r.from.instances.some((i) => i.domain === m.sourceDomain)))
+        if (parsed.some((m) => r.from.instance.domain !== m.sourceDomain))
           throw Error("Message source domain is outside this deployment");
         if (!current) return;
         setMessages(parsed);

@@ -24,12 +24,7 @@ function writeJSON(path, raw) {
   writeFileSync(path, JSON.stringify(JSON.parse(raw), null, 2) + "\n");
 }
 
-const work = mkdtempSync(join(tmpdir(), "metis-refresh-"));
-try {
-  execFileSync("make", ["contracts-build"], { stdio: "inherit" });
-  for (const name of ["manifest.json", "authority.json", "evidence.json"]) {
-    copyFileSync(join(genesis, name), join(work, name));
-  }
+function generateGenesis(directory) {
   for (const [command, file] of [
     ["generate", "commitments.json"],
     ["records", "genesis_state.json"],
@@ -40,10 +35,19 @@ try {
       "genesis",
       ...(command === "records" ? ["inspect", command] : [command]),
       "--network",
-      work,
+      directory,
     ]);
-    writeJSON(join(work, file), raw);
+    writeJSON(join(directory, file), raw);
   }
+}
+
+const work = mkdtempSync(join(tmpdir(), "metis-refresh-"));
+try {
+  execFileSync("make", ["contracts-build"], { stdio: "inherit" });
+  for (const name of ["manifest.json", "authority.json", "evidence.json"]) {
+    copyFileSync(join(genesis, name), join(work, name));
+  }
+  generateGenesis(work);
 
   const env = {
     ...process.env,
@@ -76,7 +80,7 @@ try {
     const files = readdirSync(history)
       .filter((file) => file !== "head.json")
       .sort();
-    for (const file of freshNetworkFiles(work)) {
+    for (const file of freshNetworkFiles) {
       copyFileSync(join(work, file), join(history, file));
       files.push(file);
     }
@@ -89,6 +93,32 @@ try {
       copyFileSync(join(history, "1.ssz"), join(work, "normal.ssz"));
       outputs.push("normal.ssz");
     }
+  }
+  if (rebuild) {
+    for (const kind of ["source", "gloas"]) {
+      const archive = kind + "-history.tar.gz";
+      const history = mkdtempSync(join(work, kind));
+      await extract({ file: join(vectors, archive), cwd: history });
+      copyFileSync(join(work, "manifest.json"), join(history, "manifest.json"));
+      generateGenesis(history);
+      execFileSync("go", ["test", "-count=1", "./node", "-run", "^TestMixedHistory$"], {
+        env: {
+          ...env,
+          METIS_REBUILD_GENESIS_FIXTURES: "1",
+          METIS_MIXED_HISTORY: history,
+          METIS_GENESIS_SOURCE_DIR: history,
+          METIS_SOURCE_HISTORY: join(history, "1.history.json"),
+          METIS_ALTERNATE_HISTORY: join(history, "1.alternate.history.json"),
+        },
+        stdio: "inherit",
+      });
+      await create(
+        { cwd: history, file: join(work, archive), portable: true, noMtime: true, gzip: true },
+        readdirSync(history).sort(),
+      );
+      outputs.push(archive);
+    }
+    env.METIS_SOURCE_HISTORY_ARCHIVE = join(work, "source-history.tar.gz");
   }
   const requests = readdirSync(join(vectors, "requests"))
     .filter((name) => name.endsWith(".json.gz"))
@@ -105,6 +135,7 @@ try {
     [
       "test",
       "-count=1",
+      "-timeout=45m",
       "./node",
       "-run",
       "^(" +
@@ -144,42 +175,6 @@ try {
     },
   );
   if (rebuild) {
-    for (const kind of ["source", "gloas"]) {
-      const archive = kind + "-history.tar.gz";
-      const history = mkdtempSync(join(work, kind));
-      await extract({ file: join(vectors, archive), cwd: history });
-      copyFileSync(join(work, "manifest.json"), join(history, "manifest.json"));
-      for (const [command, file] of [
-        ["generate", "commitments.json"],
-        ["records", "genesis_state.json"],
-      ]) {
-        const raw = execFileSync("go", [
-          "run",
-          "./cmd/metis-node",
-          "genesis",
-          ...(command === "records" ? ["inspect", command] : [command]),
-          "--network",
-          history,
-        ]);
-        writeJSON(join(history, file), raw);
-      }
-      execFileSync("go", ["test", "-count=1", "./node", "-run", "^TestMixedHistory$"], {
-        env: {
-          ...env,
-          METIS_REBUILD_GENESIS_FIXTURES: "1",
-          METIS_MIXED_HISTORY: history,
-          METIS_GENESIS_SOURCE_DIR: history,
-          METIS_SOURCE_HISTORY: join(history, "1.history.json"),
-          METIS_ALTERNATE_HISTORY: join(history, "1.alternate.history.json"),
-        },
-        stdio: "inherit",
-      });
-      await create(
-        { cwd: history, file: join(work, archive), portable: true, noMtime: true, gzip: true },
-        readdirSync(history).sort(),
-      );
-      outputs.push(archive);
-    }
     const sourceFees = "source-update-fees.json.gz";
     execFileSync(
       "go",
@@ -189,7 +184,6 @@ try {
           ...env,
           METIS_SOURCE_FEES_EXPORT: join(work, sourceFees),
           METIS_COMBINED_EXPORT: combined,
-          METIS_SOURCE_HISTORY_ARCHIVE: join(work, "source-history.tar.gz"),
         },
         stdio: "inherit",
       },
@@ -197,9 +191,23 @@ try {
     outputs.push(sourceFees);
   }
   const witnessExport = join(work, "witness");
+  if (rebuild) {
+    execFileSync(
+      "go",
+      ["test", "-count=1", "./rpc", "-run", "^TestArchivedSystemIntervals$/origin"],
+      {
+        env: {
+          ...env,
+          METIS_WITNESS_FIXTURE_ARCHIVE: env.METIS_SOURCE_HISTORY_ARCHIVE,
+          METIS_WITNESS_FIXTURE_EXPORT: witnessExport,
+        },
+        stdio: "inherit",
+      },
+    );
+  }
   for (const name of blocks) {
     const block = join(work, name);
-    for (const file of freshNetworkFiles(work)) {
+    for (const file of freshNetworkFiles) {
       copyFileSync(join(work, file), join(block, file));
     }
     const archive = join(work, name + ".tar.gz");
@@ -220,7 +228,12 @@ try {
       },
     );
   }
-  for (const file of generatedGenesisFiles(work)) {
+  if (rebuild) {
+    cpSync(join(witnessExport, "origin-interval"), join(vectors, "origin-interval"), {
+      recursive: true,
+    });
+  }
+  for (const file of generatedGenesisFiles) {
     copyFileSync(join(work, file), join(genesis, file));
   }
   for (const file of [

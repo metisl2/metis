@@ -102,14 +102,10 @@ func TestSettlementFinalizedRegistration(t *testing.T) {
 				t.Fatal("registration proof opened under a different execution root")
 			}
 			if tc.want {
-				upgraded := layout.RegistryRoute
-				upgraded.RegistryUpgrade = checkpoint.RegistryUpgrade{ActivationBlock: 100, Implementation: impl, CodeHash: implCode}
-				upgraded.RegistryImplementation = common.Address{9}
-				if _, err := upgraded.At(99).Verify(state.Hash(), slot, pair); err == nil {
-					t.Fatal("premature Registry implementation")
-				}
-				if ok, err := upgraded.At(100).Verify(state.Hash(), slot, pair); err != nil || !ok {
-					t.Fatal("approved Registry implementation rejected", err)
+				wrong := layout.RegistryRoute
+				wrong.RegistryImplementation = common.Address{9}
+				if _, err := wrong.Verify(state.Hash(), slot, pair); err == nil || !strings.Contains(err.Error(), "implementation slot differs") {
+					t.Fatal("unexpected Registry implementation slot result", err)
 				}
 				approval.RegistryImplementationCodeHash = code
 				if _, err := approval.Verify(state.Hash(), slot, pair); err == nil {

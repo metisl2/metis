@@ -89,8 +89,7 @@ func tileKey(domain common.Hash, epoch uint64, level uint8, i uint64) []byte {
 }
 
 // EpochAt returns the latest append root of this tree epoch at or before height,
-// including the actual height of that append. Later epochs and instance changes
-// do not overwrite the historical root.
+// including the actual height of that append. Later epochs do not overwrite the historical root.
 func (x *Index) EpochAt(domain common.Hash, epoch, height uint64) (bridge.RootIdentity, uint64, error) {
 	return epochAt(x.db, domain, epoch, height)
 }
@@ -120,9 +119,7 @@ func epochAt(reader pebble.Reader, domain common.Hash, epoch, height uint64) (br
 	return r, binary.BigEndian.Uint64(k[len(prefix):]), nil
 }
 
-// DomainAt selects the last epoch present at height. Closed trees remain
-// indexed under the same immutable domain. Queries beyond the last append
-// use a single seek, even long after instance rotation.
+// DomainAt selects the last epoch present at height, including heights without an append.
 func (x *Index) DomainAt(domain common.Hash, height uint64) (bridge.RootIdentity, uint64, error) {
 	var root bridge.RootIdentity
 	prefix := append([]byte("tree/epoch/"), domain[:]...)
@@ -221,46 +218,35 @@ func checkRecoveredFrontier(root bridge.RootIdentity, frontier *imt.Frontier) er
 
 var sealID = crypto.Keccak256Hash([]byte("EpochSealed(bytes32,uint64,bytes32,uint64)"))
 
-func (x *Index) apply(prev position, b *metisrpc.OutboxBlock, domain bridge.SourceDomain, capacity uint64, outbox, dispatcher common.Address) error {
-	if b.Head.H != prev.Head.H+1 || prev.Head.H == math.MaxUint64 {
-		return errors.New("noncontiguous common head")
+// The terminal archive block must match Accepted before either kind of
+// block can advance the durable cursor.
+func (x *Index) apply(prev position, b *metisrpc.OutboxBlock, profile metisOutbox, expected *protocol.OutboxCheckpoint) error {
+	checkpoint, err := blockCheckpoint(prev, b, profile.id)
+	if err != nil {
+		return err
 	}
-	if b.Parent != prev.Head {
-		return errors.Join(errIncompleteBlock, errors.New("outbox parent differs from indexed common head"))
+	if expected != nil && checkpoint != *expected {
+		return errors.New("archive checkpoint differs from Accepted")
 	}
-	if b.Head.ExecutionHash == prev.Head.ExecutionHash {
-		return x.applyConsensusOnly(prev, b)
+	p := prev
+	p.Head, p.Checkpoint = b.Head, checkpoint
+	if b.Header == nil {
+		return x.save(p)
 	}
 	h := b.Header
-	if h == nil || h.Number == nil || !h.Number.IsUint64() || h.Number.Uint64() != b.Head.E || h.Hash() != b.Head.ExecutionHash || h.Root != b.Head.ExecutionRoot || h.ParentHash != prev.Head.ExecutionHash || b.Head.E != prev.Head.E+1 {
-		return errors.Join(errIncompleteBlock, errors.New("execution header differs from common head"))
-	}
 	receipts, txs, err := blockContents(b)
 	if err != nil {
 		return errors.Join(errIncompleteBlock, err)
 	}
-	id, err := domain.Hash()
-	if err != nil {
-		return err
-	}
-	p := prev
-	if h.RequestsHash == nil || *h.RequestsHash != types.CalcRequestsHash(b.Requests) {
-		return errors.Join(errIncompleteBlock, errors.New("execution request opening mismatch"))
-	}
-	checkpoint, err := protocol.OutboxFromRequests(b.Requests, id)
-	if err != nil {
-		return err
-	}
-	p.Head, p.Checkpoint = b.Head, checkpoint
 	batch := x.db.NewBatch()
 	defer func() { _ = batch.Close() }()
-	if _, err = indexRefunds(batch, h, txs, receipts, dispatcher); err != nil {
+	if _, err = indexRefunds(batch, h, txs, receipts, profile.dispatcher); err != nil {
 		return err
 	}
-	if err = appendReceipts(batch, &p.Root, &p.Frontier, receipts, domain, id, capacity, outbox, b.Head.H); err != nil {
+	if err = appendReceipts(batch, &p.Root, &p.Frontier, receipts, profile.domain, profile.id, profile.capacity, profile.outbox, b.Head.H); err != nil {
 		return err
 	}
-	if err = checkCheckpoint(p.Checkpoint, prev.Checkpoint, p.Root, id); err != nil {
+	if err = checkCheckpoint(p.Checkpoint, prev.Checkpoint, p.Root); err != nil {
 		return err
 	}
 	blockBytes, err := rlp.EncodeToBytes(struct {
@@ -278,23 +264,39 @@ func (x *Index) apply(prev position, b *metisrpc.OutboxBlock, domain bridge.Sour
 	return x.commit(p, batch)
 }
 
-func (x *Index) applyConsensusOnly(prev position, b *metisrpc.OutboxBlock) error {
-	if b.Header != nil || len(b.Receipts) != 0 || len(b.Transactions) != 0 || len(b.Requests) != 0 {
-		return errors.Join(errIncompleteBlock, errors.New("unexpected CL-only execution material"))
+func blockCheckpoint(prev position, b *metisrpc.OutboxBlock, domain common.Hash) (protocol.OutboxCheckpoint, error) {
+	var empty protocol.OutboxCheckpoint
+	if b.Head.H != prev.Head.H+1 || prev.Head.H == math.MaxUint64 {
+		return empty, errors.New("noncontiguous common head")
 	}
-	if b.Head.E != prev.Head.E || b.Head.ExecutionRoot != prev.Head.ExecutionRoot {
-		return errors.New("CL-only Outbox changed")
+	if b.Parent != prev.Head {
+		return empty, errors.Join(errIncompleteBlock, errors.New("outbox parent differs from indexed common head"))
 	}
-	prev.Head = b.Head
-	return x.save(prev)
+	if b.Head.ExecutionHash == prev.Head.ExecutionHash {
+		if b.Header != nil || len(b.Receipts) != 0 || len(b.Transactions) != 0 || len(b.Requests) != 0 {
+			return empty, errors.Join(errIncompleteBlock, errors.New("unexpected CL-only execution material"))
+		}
+		if b.Head.E != prev.Head.E || b.Head.ExecutionRoot != prev.Head.ExecutionRoot {
+			return empty, errors.New("CL-only Outbox changed")
+		}
+		return prev.Checkpoint, nil
+	}
+	h := b.Header
+	if h == nil || h.Number == nil || !h.Number.IsUint64() || h.Number.Uint64() != b.Head.E || h.Hash() != b.Head.ExecutionHash || h.Root != b.Head.ExecutionRoot || h.ParentHash != prev.Head.ExecutionHash || b.Head.E != prev.Head.E+1 {
+		return empty, errors.Join(errIncompleteBlock, errors.New("execution header differs from common head"))
+	}
+	if h.RequestsHash == nil || *h.RequestsHash != types.CalcRequestsHash(b.Requests) {
+		return empty, errors.Join(errIncompleteBlock, errors.New("execution request opening mismatch"))
+	}
+	return protocol.OutboxFromRequests(b.Requests, domain)
 }
 
-func checkCheckpoint(c, previous protocol.OutboxCheckpoint, root bridge.RootIdentity, id common.Hash) error {
+func checkCheckpoint(c, previous protocol.OutboxCheckpoint, root bridge.RootIdentity) error {
 	if c.Present {
-		if c.Identity != id || c.Count != root.RootGlobalCount || c.Root != root.Root {
+		if c.Count != root.RootGlobalCount || c.Root != root.Root {
 			return errors.New("outbox checkpoint root/count mismatch")
 		}
-	} else if c != (protocol.OutboxCheckpoint{}) || root.RootGlobalCount != 0 || (previous.Present && previous.Identity == id) {
+	} else if root.RootGlobalCount != 0 || previous.Present {
 		return errors.New("missing Outbox checkpoint")
 	}
 	return nil
@@ -340,10 +342,12 @@ func (t *blockTree) recordEpoch() error {
 	return t.batch.Set(binary.BigEndian.AppendUint64(domainKey("tree/epoch/", t.root.SourceDomain, t.root.Epoch), t.height), raw, nil)
 }
 func appendReceipts(batch *pebble.Batch, root *bridge.RootIdentity, frontier *imt.Frontier, receipts types.Receipts, domain bridge.SourceDomain, id common.Hash, capacity uint64, outbox common.Address, height uint64) error {
-	if root.SourceDomain != id {
+	if root.SourceDomain == (common.Hash{}) {
 		*root = bridge.RootIdentity{SourceDomain: id, OutboxInstanceId: domain.OutboxInstanceId, CommitmentVersion: domain.CommitmentVersion, EpochCapacity: capacity}
 		*frontier = imt.Frontier{}
 		root.Root = frontier.Root(0, common.Hash{})
+	} else if root.SourceDomain != id || root.EpochCapacity != capacity {
+		return errors.New("indexed Outbox profile changed")
 	}
 	t := blockTree{batch: batch, root: root, frontier: frontier, domain: domain, height: height}
 	for _, r := range receipts {

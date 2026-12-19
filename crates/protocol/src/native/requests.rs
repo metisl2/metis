@@ -249,7 +249,7 @@ impl NativeParent<'_> {
             return Ok(None);
         }
         let pending: PendingKeyRecord = self.item(namespace::PENDING_KEY, sequence)?;
-        let r = HubRequest::decode_item(&pending.request, None)?;
+        let r = HubRequest::decode_item(&pending.request)?;
         ensure!(
             r.sequence == sequence
                 && r.instance.0 == self.network.0.0

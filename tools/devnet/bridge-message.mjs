@@ -41,8 +41,9 @@ export async function messageStatus(id, pair, l1, l2, acceptedExecution) {
     const m = parseBridgeReceipt(receipt, from.outbox).find(
       (item) => item.messageID.toLowerCase() === id.toLowerCase(),
     );
-    const instance = from.instances.find((i) => i.domain === m?.sourceDomain);
-    if (!instance) throw Error("Message does not belong to the approved source instance");
+    const instance = from.instance;
+    if (instance.domain !== m?.sourceDomain)
+      throw Error("Message does not belong to the approved source instance");
     const outcome = await target.readContract({
       address: to.dispatcher,
       abi: contracts,

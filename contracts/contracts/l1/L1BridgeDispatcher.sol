@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
-import {InstanceTransition} from "../shared/bridge/OutboxInstances.sol";
 import {AssetMappingRegistry} from "../shared/bridge/AssetMappingRegistry.sol";
 import {AssetDisposition} from "../shared/bridge/AssetDisposition.sol";
 import {
@@ -19,7 +18,7 @@ import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/acces
 import {BridgeCodec as B} from "../shared/bridge/BridgeCodec.sol";
 import {GenericDelivery} from "../shared/bridge/GenericDelivery.sol";
 import {GenericCallerFactory} from "../shared/bridge/GenericCallerFactory.sol";
-import {HistoricalDeployment} from "../shared/proofs/HistoricalDeployment.sol";
+import {DeploymentProof} from "../shared/proofs/DeploymentProof.sol";
 import {OutboxStorage} from "../shared/proofs/OutboxStorage.sol";
 import {AcceptedRecord, OutboxCheckpoint} from "./SettlementRange.sol";
 import {L1Settlement} from "./L1Settlement.sol";
@@ -43,7 +42,7 @@ contract L1BridgeDispatcher is GenericDelivery, Ownable2StepUpgradeable {
     event ReceivePrepared(bytes32 indexed sourceDomain, bytes32 indexed acceptedID);
 
     /// @notice Bind the implementation to the Metis-to-Ethereum route, proof sources and custody contracts.
-    /// @param source Initially deployed source domain descriptor.
+    /// @param source Fixed source domain descriptor.
     /// @param capacity Maximum leaves per source epoch.
     /// @param factory Source-scoped Caller factory.
     /// @param settlement_ Approved Settlement proxy.
@@ -51,7 +50,6 @@ contract L1BridgeDispatcher is GenericDelivery, Ownable2StepUpgradeable {
     /// @param registry Local asset mapping registry.
     /// @param hub Local source Hub used to authenticate refunds and identify escrow.
     /// @param historicalOutbox Approved Metis Outbox account.
-    /// @param transition Optional source domain successor schedule.
     constructor(
         B.SourceDomain memory source,
         uint64 capacity,
@@ -60,9 +58,8 @@ contract L1BridgeDispatcher is GenericDelivery, Ownable2StepUpgradeable {
         uint64 genesisE,
         AssetMappingRegistry registry,
         L1BridgeHub hub,
-        address historicalOutbox,
-        InstanceTransition memory transition
-    ) GenericDelivery(source, capacity, factory, transition) {
+        address historicalOutbox
+    ) GenericDelivery(source, capacity, factory) {
         require(
             source.direction == B.Direction.MetisToEthereum && source.targetChainId == block.chainid
                 && settlement_.network() == source.sourceNetworkInstanceId && historicalOutbox != address(0),
@@ -79,13 +76,9 @@ contract L1BridgeDispatcher is GenericDelivery, Ownable2StepUpgradeable {
 
     /// @notice Set the proxy owner and approved Outbox code hash.
     /// @param admin Initial business owner.
-    /// @param source Source descriptor matching the implementation's primary domain.
     /// @param approvedOutboxCode Expected Metis Outbox code hash.
-    function initialize(address admin, B.SourceDomain calldata source, bytes32 approvedOutboxCode)
-        external
-        initializer
-    {
-        require(B.domain(source) == primaryDomain && approvedOutboxCode != 0, InvalidDelivery());
+    function initialize(address admin, bytes32 approvedOutboxCode) external initializer {
+        require(approvedOutboxCode != 0, InvalidDelivery());
         __Ownable_init(admin);
         outboxCodeHash = approvedOutboxCode;
     }
@@ -208,51 +201,52 @@ contract L1BridgeDispatcher is GenericDelivery, Ownable2StepUpgradeable {
     }
 
     /// @dev Decode canonical RootProof evidence for an uncached batch root.
-    function _authenticateBatchRoot(RootInput calldata input) internal override {
-        if (authenticatedRoots[_identity(input.identity)].authenticated) return;
+    function _authenticateBatchRoot(bytes32 key, RootInput calldata input) internal override {
         bytes calldata evidence = input.authenticationEvidence;
         require(evidence.length >= 32 && bytes32(evidence[:32]) == bytes32(uint256(32)), InvalidDelivery());
         // abi.encode(RootProof) starts with the offset to its dynamic tuple.
         RootProof calldata proof;
         assembly ("memory-safe") { proof := add(evidence.offset, 32) }
-        require(keccak256(evidence) == keccak256(abi.encode(proof)), InvalidDelivery());
-        _authenticate(input.identity, proof);
+        bytes memory encoded = abi.encode(proof);
+        bytes32 digest = keccak256(encoded);
+        require(keccak256(evidence) == digest, InvalidDelivery());
+        _authenticateUncached(key, input.identity, proof, encoded, digest);
     }
 
     /// @notice Exact first proof, including internal and batch calls that only reach waiting.
     event FirstRootProof(bytes32 indexed identity, bytes32 indexed digest, bytes proof);
 
-    /// @dev Authenticate a root from the Accepted checkpoint or from an allowed historical Outbox opening, then cache
-    ///      it.
     function _authenticate(RootIdentity calldata r, RootProof calldata proof) private {
         bytes32 key = _identity(r);
-        if (!authenticatedRoots[key].authenticated) {
-            AcceptedRecord memory record = _accepted(proof.height, proof.acceptedID);
-            OutboxCheckpoint memory c = record.postAnchor.outbox;
-            require(c.present, InvalidDelivery());
-            bool current = c.identity == r.sourceDomain;
-            if (current && c.count == r.rootGlobalCount) {
-                require(c.root == r.root, InvalidDelivery());
-            } else {
-                require(
-                    current
-                        ? (c.count > r.rootGlobalCount && r.epochCount == r.epochCapacity)
-                        : (r.sourceDomain == primaryDomain && c.identity == successorDomain && activationBlock != 0
-                                && record.postAnchor.executionHeight >= activationBlock),
-                    InvalidDelivery()
-                );
-                bytes32 storageRoot = HistoricalDeployment.storageRoot(
-                    HistoricalDeployment.Deployment(outbox, outboxCodeHash),
-                    record.postAnchor.executionStateRoot,
-                    proof.outboxAccount
-                );
-                OutboxStorage.verify(storageRoot, r, proof.tree);
-            }
-            bytes memory encoded = abi.encode(proof);
-            bytes32 digest = keccak256(encoded);
-            _certify(key, digest);
-            emit FirstRootProof(key, digest, encoded);
+        if (authenticatedRoots[key].authenticated) return;
+        bytes memory encoded = abi.encode(proof);
+        _authenticateUncached(key, r, proof, encoded, keccak256(encoded));
+    }
+
+    /// @dev Verify the Accepted checkpoint or sealed epoch and publish the exact canonical evidence once.
+    function _authenticateUncached(
+        bytes32 key,
+        RootIdentity calldata r,
+        RootProof calldata proof,
+        bytes memory encoded,
+        bytes32 digest
+    ) private {
+        AcceptedRecord memory record = _accepted(proof.height, proof.acceptedID);
+        OutboxCheckpoint memory c = record.postAnchor.outbox;
+        require(c.present && c.identity == r.sourceDomain, InvalidDelivery());
+        if (c.count == r.rootGlobalCount) {
+            require(c.root == r.root, InvalidDelivery());
+        } else {
+            require(c.count > r.rootGlobalCount && r.epochCount == r.epochCapacity, InvalidDelivery());
+            bytes32 storageRoot = DeploymentProof.storageRoot(
+                DeploymentProof.Deployment(outbox, outboxCodeHash),
+                record.postAnchor.executionStateRoot,
+                proof.outboxAccount
+            );
+            OutboxStorage.verify(storageRoot, r, proof.tree);
         }
+        _certify(key, digest);
+        emit FirstRootProof(key, digest, encoded);
     }
 
     /// @notice As owner, set the retirement cutoff from a proven source closure.
@@ -269,9 +263,8 @@ contract L1BridgeDispatcher is GenericDelivery, Ownable2StepUpgradeable {
         bytes[] calldata closed
     ) external nonReentrant onlyOwner {
         bytes32 state = _accepted(height, accepted).postAnchor.executionStateRoot;
-        bytes32 root = HistoricalDeployment.storageRoot(
-            HistoricalDeployment.Deployment(outbox, outboxCodeHash), state, sourceAccount
-        );
+        bytes32 root =
+            DeploymentProof.storageRoot(DeploymentProof.Deployment(outbox, outboxCodeHash), state, sourceAccount);
         (, uint256 value) =
             StateProof.storageSlot(root, closureSlot(b.sourceDomain, b.assetId, b.mappingVersion), closed);
         _retire(b, bytes32(value));

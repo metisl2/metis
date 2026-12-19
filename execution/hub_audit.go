@@ -22,16 +22,14 @@ type InstalledRequest struct {
 	Fee     *KeyRevealFeeRecord
 }
 
-// OpenRequestQueue verifies the installed release before interpreting packed
-// slots. A CL-only height inherits the last executed release.
+// OpenRequestQueue authenticates the Hub and Escrow before interpreting their storage.
 func OpenRequestQueue(db *state.StateDB, frozen NormalContext, height, consumed uint64) (uint64, error) {
-	stage := db.GetState(frozen.Hub, hubReleaseSlot)
+	hubErr := frozen.verifyHub(db)
+	escrowHash := db.GetCodeHash(frozen.Escrow)
 	if err := db.Error(); err != nil {
 		return 0, err
 	}
-	release := stage[31]
-	if stage != (common.Hash{31: release}) || release > FinalHubRelease || db.GetState(frozen.Hub, hubLayoutSlot) != HubLayoutAt(release) ||
-		db.GetCodeHash(frozen.Hub) != frozen.Forks.Releases[release].Hash || db.GetCodeHash(frozen.Escrow) != frozen.EscrowCodeHash {
+	if hubErr != nil || escrowHash != frozen.EscrowCodeHash {
 		return 0, &MissingHistory{Kind: "Hub or Escrow layout", Unit: "H", Height: height}
 	}
 	exported, allocated, err := ReadHubCursors(db, frozen.Hub)
@@ -46,14 +44,13 @@ func OpenRequestQueue(db *state.StateDB, frozen NormalContext, height, consumed 
 
 // ReadInstalledRequest is called for a sequence in [1,allocated].
 func ReadInstalledRequest(db *state.StateDB, frozen NormalContext, s *native.BidState, height, sequence uint64) (*InstalledRequest, error) {
-	const hubInstanceSlot = 2
-	instance := db.GetState(frozen.Hub, common.Hash{31: hubInstanceSlot})
+	instance := db.GetState(frozen.Hub, common.Hash{31: HubInstanceSlot})
 	if err := db.Error(); err != nil {
 		return nil, err
 	}
 	var result InstalledRequest
 	if sequence > s.ConsumedSequence {
-		r, err := ReadQueuedRequest(db, frozen.Hub, sequence, frozen.Forks.Heights[FinalHubRelease-1])
+		r, err := ReadQueuedRequest(db, frozen.Hub, sequence)
 		if err != nil {
 			return nil, err
 		}

@@ -12,6 +12,7 @@ import (
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -167,6 +168,19 @@ func TestCandidateTransactions(t *testing.T) {
 	if _, used := c.Witness.Codes[string(img.FreshExecutionAccount(frozen.Origin).Code)]; used {
 		t.Fatal("unchanged INHERIT projection executed L1Origin code")
 	}
+	t.Run("parent Hub identity", func(t *testing.T) {
+		for _, field := range []string{"runtime", "layout"} {
+			parentState := db.Copy()
+			if field == "runtime" {
+				parentState.SetCode(frozen.Hub, []byte{0}, tracing.CodeChangeUnspecified)
+			} else {
+				parentState.SetState(frozen.Hub, common.Hash{31: execution.HubLayoutSlot}, common.Hash{})
+			}
+			if candidate, err := execution.ExecuteNormal(t.Context(), bc, parent, parentState, h, nil, frozen, false); candidate != nil || err == nil || err.Error() != "unapproved Hub runtime or storage layout" {
+				t.Fatalf("parent Hub %s mismatch: %v", field, err)
+			}
+		}
+	})
 	mismatch := frozen
 	mismatch.OriginStorageRoot = common.Hash{}
 	if _, err := execution.ExecuteNormal(t.Context(), bc, parent, db, h, nil, mismatch, true); err == nil || err.Error() != "L1Origin differs from authenticated parent mirror" {

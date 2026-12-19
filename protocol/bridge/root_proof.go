@@ -7,7 +7,24 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+
+	"github.com/metisl2/metis/internal/abimethod"
 )
+
+var authenticatedRootsSelector = abimethod.Selector("authenticatedRoots(bytes32)")
+
+// RootAuthenticationCall reads a complete RootIdentityID on either Dispatcher.
+func RootAuthenticationCall(id common.Hash) []byte {
+	return append(authenticatedRootsSelector[:], id[:]...)
+}
+
+// DecodeRootAuthentication decodes the canonical (bool, bytes32) cache entry.
+func DecodeRootAuthentication(raw []byte) (bool, common.Hash, error) {
+	if len(raw) != 2*common.HashLength || !bytes.Equal(raw[:31], make([]byte, 31)) || raw[31] > 1 {
+		return false, common.Hash{}, errors.New("invalid Dispatcher root cache response")
+	}
+	return raw[31] == 1, common.Hash(raw[32:]), nil
+}
 
 // RootProof is the single dynamic tuple supplied to L1BridgeDispatcher.
 type RootProof struct {

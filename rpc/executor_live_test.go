@@ -74,7 +74,7 @@ func executorDelivery(t *testing.T, work, url string, n *metisnode.Node, img *ge
 		t.Fatal(err)
 	}
 	number := uint64(origin.BlockNumber)
-	_, domain, _, ok := img.HubProfile(number)
+	_, domain, _, ok := img.HubProfile()
 	if !ok {
 		t.Fatal("missing historical Ethereum hub")
 	}

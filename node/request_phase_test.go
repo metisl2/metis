@@ -27,7 +27,6 @@ func TestRequestPhaseAtHeight(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.HubUpgrades = [2]uint64{3, 4}
 	m.MinBondGwei, m.MaxBondGwei, m.Economics.SlashGwei = 21000, 30000, 1
 	m.Sequencers[1].BondGwei += 10
 	m.LiquidGwei -= 10
@@ -116,7 +115,7 @@ func TestRequestPhaseAtHeight(t *testing.T) {
 					t.Fatal("request identity", height, sequence, item)
 				}
 				if height < 4 {
-					if item.Phase != "queued" || item.Original == nil || item.Original.Schema != common.Hash(protocol.InitialRequestSchema) || item.Original.EnqueuedHeight != 2 || *item.DepositStatus != []hexutil.Uint64{5, 1, 1}[i] {
+					if item.Phase != "queued" || item.Original == nil || item.Original.Schema != common.Hash(protocol.RequestSchema) || item.Original.EnqueuedHeight != 2 || *item.DepositStatus != []hexutil.Uint64{5, 1, 1}[i] {
 						t.Fatal("preserved tail", height, sequence, item)
 					}
 					continue

@@ -56,14 +56,13 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
         uint64 indexed sequence, address indexed payer, address indexed refund, uint256 daFee, uint256 tip
     );
 
-    /// @notice Bind the Hub owner and network and record the runtime release and queue layout.
+    /// @notice Bind the Hub owner and network and record the queue layout.
     /// @param admin Initial Hub owner.
     /// @param network Network instance written into requests.
     /// @param initialKeyRevealDAFee Initial fixed KeyReveal DA fee in Wei.
     constructor(address admin, bytes32 network, uint256 initialKeyRevealDAFee) BusinessOwner(admin) {
         keyRevealDAFee = initialKeyRevealDAFee;
         instance = network;
-        appliedRelease = release();
         layoutID = keccak256("METIS_HUB_LAYOUT_KEY_REVEAL");
     }
     /// @notice Maximum number of requests exported in one system dequeue.
@@ -73,15 +72,10 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
 
     /// @notice Schema identifier attached to requests at enqueue time.
     /// @return Schema identifier for the current request encoding.
-    function requestSchema() public pure virtual returns (bytes32) {
+    function requestSchema() public pure returns (bytes32) {
         return KEY_REVEAL_REQUEST_SCHEMA;
     }
 
-    /// @notice Return the release number of the current Hub runtime.
-    /// @return Runtime release number.
-    function release() public pure virtual returns (uint256) {
-        return 2;
-    }
     /// @notice Network instance bound to each request.
     bytes32 public instance;
     /// @notice Last sequence exported to consensus. Zero denotes an empty export history.
@@ -89,8 +83,6 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
     /// @notice Last sequence assigned. Pending requests occupy sequences exported + 1 through allocated.
     uint64 public allocated;
     mapping(uint64 sequence => bytes) private queue;
-    /// @notice Release recorded when the Hub was initialized or upgraded.
-    uint256 public appliedRelease;
     /// @notice Identifier of the persisted encoded request queue layout.
     bytes32 public layoutID;
     /// @notice Whether an applicant has an unused one-time creation authorization.
@@ -274,8 +266,8 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
         return r.sequence;
     }
 
-    /// @dev Encode the request as an ABI tuple under the current schema. Overrides may use a different ABI layout.
-    function encodeRequest(Request memory r) internal pure virtual returns (bytes memory) {
+    /// @dev Encode the request as an ABI tuple under the current schema.
+    function encodeRequest(Request memory r) internal pure returns (bytes memory) {
         return abi.encode(r);
     }
 

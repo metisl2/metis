@@ -89,7 +89,7 @@ try {
   const height = (await get("archive", "/head")).H;
   const genesisOnly = join(root, "trusted-genesis");
   mkdirSync(genesisOnly);
-  for (const file of freshNetworkFiles(join(root, "source")))
+  for (const file of freshNetworkFiles)
     copyFileSync(join(root, "source", file), join(genesisOnly, file));
   await start(root, "full", genesisOnly);
   await waitFor(async () => (await get("full", "/head")).H >= height, "fresh public Full");

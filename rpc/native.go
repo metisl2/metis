@@ -358,10 +358,9 @@ func (a *nativeAPI) GetKeyRevealAdmission(ctx context.Context, applicant common.
 	if err != nil {
 		return nil, err
 	}
-	const creationAuthorizedSlot = 7
 	var key [64]byte
 	copy(key[12:32], applicant[:])
-	key[63] = creationAuthorizedSlot
+	key[63] = execution.HubCreationAuthorizedSlot
 	authorized := db.GetState(genesis.RequestHubAddress(), crypto.Keccak256Hash(key[:]))
 	if authorized != (common.Hash{}) && authorized != (common.Hash{31: 1}) {
 		return nil, errors.New("invalid creation authorization")

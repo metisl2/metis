@@ -37,8 +37,10 @@ use metis_protocol::native::{
 use metis_protocol::normal::{Head, WitnessSections};
 
 const HUB_QUEUE_CAPACITY: u64 = 128;
-const SEQUENCERS_SLOT: u64 = 9;
-const NOMINATIONS_SLOT: u64 = 10;
+const HUB_CURSOR_SLOT: u64 = 3;
+const HUB_LAYOUT_SLOT: u64 = 5;
+const SEQUENCERS_SLOT: u64 = 8;
+const NOMINATIONS_SLOT: u64 = 9;
 
 /// Values supplied by the verified consensus transition for this execution slice.
 pub struct Context<'a> {
@@ -49,8 +51,6 @@ pub struct Context<'a> {
     pub execution_genesis: u64,
     pub da_price: u64,
     pub penalty_gwei: u64,
-    pub upgrades: [u64; 2],
-    pub release_code: &'a [Bytes],
     pub projection: Option<&'a [u8; 192]>,
     /// Mirror installed at the previous NORMAL. The initial mirror is opened against Genesis.
     pub origin_storage_root: Option<B256>,
@@ -119,8 +119,6 @@ pub(super) fn execute_block(
         execution_genesis,
         da_price,
         penalty_gwei,
-        upgrades,
-        release_code,
         projection,
         origin_storage_root,
         consumed,
@@ -156,7 +154,6 @@ pub(super) fn execute_block(
         "execution height mismatch"
     );
     let root = el.header.state_root;
-    let parent_slot = el.header.slot_number.unwrap_or(0);
     ensure!(
         el.ancestors
             .keys()
@@ -176,91 +173,27 @@ pub(super) fn execute_block(
         "L1Origin differs from authenticated parent mirror"
     );
     let slot = h.slot_number.context("missing slot")?;
-    let stage = |height| {
-        if upgrades == [0, 0] {
-            2
-        } else {
-            upgrades.partition_point(|h| *h <= height)
-        }
-    };
-    ensure!(
-        upgrades == [0, 0] || (upgrades[0] > 0 && upgrades[0] < upgrades[1]),
-        "unordered Hub upgrades"
-    );
-    let from = stage(parent_slot);
-    let target = stage(slot);
     let hub = profile.addresses["L2RequestHub"];
-    let release_slot = U256::from(5);
-    let layout_slot = U256::from(6);
+    let layout_slot = U256::from(HUB_LAYOUT_SLOT);
     db.access
         .accounts
         .entry(hub)
         .or_default()
         .storage
-        .update_reads([release_slot, layout_slot].into_iter());
-    let mut account = db.account(hub)?.context("missing Hub")?;
+        .update_reads([layout_slot].into_iter());
     ensure!(
-        db.storage(hub, release_slot)? == U256::from(from)
-            && account.code_hash == profile.hub_hashes[from],
-        "Hub predecessor release mismatch"
+        db.account(hub)?.context("missing Hub")?.code_hash == profile.hub_hash,
+        "unapproved Hub runtime"
     );
-    let layout = |stage| {
-        U256::from_be_bytes(if stage == 2 {
-            keccak256(b"METIS_HUB_LAYOUT_KEY_REVEAL").0
-        } else {
-            keccak256(b"METIS_HUB_LAYOUT_BYTES_QUEUE").0
-        })
-    };
-    let old_layout = db.storage(hub, layout_slot)?;
     ensure!(
-        old_layout == layout(from),
-        "Hub predecessor layout mismatch"
+        db.storage(hub, layout_slot)?
+            == U256::from_be_bytes(keccak256(b"METIS_HUB_LAYOUT_KEY_REVEAL").0),
+        "unapproved Hub layout"
     );
-    for release in from + 1..=target {
-        let hash = profile.hub_hashes[release];
-        let code = release_code
-            .iter()
-            .find(|code| keccak256(code) == hash)
-            .context("missing approved Hub release code")?;
-        let a = db.access.accounts.entry(hub).or_default();
-        a.account_info.code_update(
-            Default::default(),
-            &(profile.hub_hashes[from], Default::default()),
-            hash,
-            evm2::bytecode::Bytecode::new_raw_checked(code.clone())?,
-        );
-        a.storage.storage.entry(release_slot).or_default().update(
-            Default::default(),
-            &U256::from(from),
-            U256::from(release),
-        );
-        db.codes.insert(hash, code.clone());
-        account.code_hash = hash;
-        db.put(hub, account)
-            .set_storage(release_slot, U256::from(from), U256::from(release));
-    }
-    let new_layout = layout(target);
-    if new_layout != old_layout {
-        db.access
-            .accounts
-            .entry(hub)
-            .or_default()
-            .storage
-            .storage
-            .entry(layout_slot)
-            .or_default()
-            .update(Default::default(), &old_layout, new_layout);
-        db.put(hub, account)
-            .set_storage(layout_slot, old_layout, new_layout);
-    }
     let base_fee = h.base_fee_per_gas.context("missing base fee")?;
     let treasury = profile.addresses["L2Treasury"];
     let environment = BlockEnvironment {
-        profile: if target == 2 {
-            profile.id
-        } else {
-            keccak256([profile.id.0, profile.hub_hashes[target].0].concat())
-        },
+        profile: profile.id,
         chain_id,
         number: h.number,
         slot,
@@ -350,8 +283,10 @@ pub(super) fn execute_block(
         profile.addresses["L2RequestHub"],
         Bytes::copy_from_slice(&keccak256(b"dequeue()")[..4]),
     )?;
-    let items = metis_protocol::hub::decode_prefix(&prefix, upgrades[1])?;
-    let cursors = db.storage(hub, U256::from(3))?.to_le_bytes::<32>();
+    let items = metis_protocol::hub::decode_prefix(&prefix)?;
+    let cursors = db
+        .storage(hub, U256::from(HUB_CURSOR_SLOT))?
+        .to_le_bytes::<32>();
     let exported = u64::from_le_bytes(cursors[..8].try_into()?);
     let allocated = u64::from_le_bytes(cursors[8..16].try_into()?);
     ensure!(
@@ -725,6 +660,18 @@ mod tests {
     use eth_trie::{EthTrie, MemoryDB};
     use std::sync::Arc;
 
+    #[test]
+    fn hub_storage_layout() -> Result<()> {
+        let spec: serde_json::Value =
+            serde_json::from_str(include_str!("../../../spec/state/key-reveal.json"))?;
+        let slots = &spec["fee"]["storage"];
+        assert_eq!(slots["hubCursors"], HUB_CURSOR_SLOT);
+        assert_eq!(slots["hubLayoutID"], HUB_LAYOUT_SLOT);
+        assert_eq!(slots["hubSequencers"], SEQUENCERS_SLOT);
+        assert_eq!(slots["hubPendingOwners"], NOMINATIONS_SLOT);
+        Ok(())
+    }
+
     fn role_state() -> Result<State> {
         let mut trie = EthTrie::new(Arc::new(MemoryDB::new(false)));
         let key = keccak256(Address::with_last_byte(123));
@@ -750,7 +697,7 @@ mod tests {
             "../../../spec/testvectors/origin-queue-minbond/6.queue.json"
         ))?;
         let codes: Vec<Bytes> = serde_json::from_value(raw["Codes"].clone())?;
-        let hash = profile.hub_hashes[2];
+        let hash = profile.hub_hash;
         let code = codes
             .into_iter()
             .find(|c| keccak256(c) == hash)
@@ -803,7 +750,7 @@ mod tests {
             data,
         )?;
         assert!(output.is_empty());
-        assert_eq!((execution, state), (776692, 3133440));
+        assert_eq!((execution, state), (776648, 3133440));
         let state_budget = i64::try_from(
             evm2::Version::base(profile.spec_id()?)
                 .gas_params
@@ -813,7 +760,7 @@ mod tests {
         let spill = (state - state_budget).max(0) as u64;
         assert_eq!(
             crate::origin::EXECUTION_BUDGET - execution - spill,
-            2_656_588
+            2_656_632
         );
         assert_eq!((state_budget - state).max(0), 0);
         for size in [1, 16, 17, 32, 33, 47] {

@@ -84,7 +84,6 @@ func ethereumIndexCommand() *cobra.Command {
 	ed := ef.String("db", "", "Executor Pebble directory")
 	el := ef.String("execution", "", "archive Ethereum execution RPC")
 	bn := ef.String("beacon", "", "Ethereum Beacon API")
-	upgrades := ef.StringArray("deployment-upgrade", nil, "reviewed compatible Hub or Dispatcher deployment record, in activation order")
 	through := ef.Uint64("l1-through", 0, "wait for the verified index to cover this Ethereum height")
 	es := ef.String("network", "", "approved Genesis network directory")
 	cli.RequireFlags(eth, "db", "execution", "beacon", "network")
@@ -101,9 +100,6 @@ func ethereumIndexCommand() *cobra.Command {
 			return err
 		}
 		defer func() { _ = x.Close() }()
-		if err = executorrun.ApproveUpgrades(x, image, *upgrades); err != nil {
-			return err
-		}
 		ref := l1source.Reference{BeaconURL: *bn, ExecutionURL: *el}
 		return executorrun.WaitForEthereum(cmd.Context(), cmd.OutOrStdout(), x, image, ref, *through)
 	}

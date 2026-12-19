@@ -101,7 +101,7 @@ try {
   mkdirSync(fixture);
   mkdirSync(trusted);
   execFileSync("tar", ["-xzf", "spec/testvectors/distributed-history.tar.gz", "-C", fixture]);
-  for (const f of freshNetworkFiles(fixture)) copyFileSync(join(fixture, f), join(trusted, f));
+  for (const f of freshNetworkFiles) copyFileSync(join(fixture, f), join(trusted, f));
   const expected = read(join(fixture, "head.json"));
   const seed = await startArchive("seed", 1);
   const first = await startArchive("first", 0, "--seed", seed.address);

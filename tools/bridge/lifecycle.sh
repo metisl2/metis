@@ -51,7 +51,6 @@ project(){
 last=gloas
 snapshot=enabled
 mode=${2:-bridge}
-count=1
 if [[ $mode =~ ^(asset|eth|metis)$ ]]; then
   export METIS_BRIDGE_ASSET="$mode"
   step asset-deploy
@@ -72,20 +71,13 @@ if [[ $mode =~ ^(asset|eth|metis)$ ]]; then
     implementation=$(cast implementation --rpc-url "$endpoint" "$hub")
     expected=$(jq -er .Hub.Implementation.Account "$work/bridge.json")
     [[ $(cast to-check-sum-address "$expected") == $(cast to-check-sum-address "$implementation") ]]
-    if refusal=$(node tools/bridge/upgrade-proxy.mjs "$work" hub 2>&1); then exit 1; fi
-    [[ $refusal == "L1 Hub upgrade refused: the L2 Dispatcher pins its implementation at Genesis." ]]
-    [[ $(cast implementation --rpc-url "$endpoint" "$hub") == "$implementation" ]]
   fi
   step asset-deliver-l2
   settle asset-minted gloas
   step asset-burn
-  if [[ $mode == asset || $mode == eth ]]; then node tools/bridge/upgrade-proxy.mjs "$work"; fi
   step asset-retire
   if [[ $mode == asset ]]; then
-    activation=$(jq -er .GenericBridge.L2Transition.ActivationBlock "$work/source/manifest.json")
-    (( $(jq -er .E "$work/head.json") < activation ))
-    while (( $(jq -er .E "$work/head.json") < activation )); do step; done
-    step asset-successor-burn
+    step asset-burn-v2
   fi
   settle asset-return gloas
   step asset-release
@@ -96,7 +88,7 @@ if [[ $mode =~ ^(asset|eth|metis)$ ]]; then
   settle asset-refunded gloas
   step asset-audit
   last=asset-refunded
-  if [[ $mode != asset ]]; then count=2; fi
+  if [[ $mode == asset ]]; then count=3; else count=2; fi
   snapshot=asset-minted
 else
 step

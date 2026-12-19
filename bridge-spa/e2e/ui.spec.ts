@@ -34,7 +34,7 @@ const network = (id: number, name: string) => ({
   registry: addr(3),
   factory: addr(4),
   fromBlock: 0,
-  instances: [instance],
+  instance,
 });
 const config = {
   name: "Local pair",

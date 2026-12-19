@@ -6,11 +6,13 @@ import (
 	"fmt"
 
 	"github.com/cockroachdb/pebble/v2"
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/protocol/bridge"
 	metisrpc "github.com/metisl2/metis/rpc"
 )
 
@@ -121,7 +123,7 @@ func (x *Index) metisStart(ctx context.Context, image *genesis.Image, heads *com
 	if base.H != 0 || base.E != image.Execution.Number || base.ExecutionHash != c.ExecutionBlockHash || base.ExecutionRoot != c.ExecutionStateRoot || base.BlockID != c.GenesisBlockID || base.ConsensusRoot != c.ConsensusStateRoot {
 		return position{}, errors.New("source differs from approved Genesis")
 	}
-	if _, _, ok := image.OutboxProfile(base.E); !ok {
+	if _, _, ok := image.OutboxProfile(); !ok {
 		return position{}, errors.New("missing Genesis bridge profile")
 	}
 	p, err := x.cursor()
@@ -155,6 +157,20 @@ func (x *Index) metisStart(ctx context.Context, image *genesis.Image, heads *com
 	return p, nil
 }
 
+type metisOutbox struct {
+	domain             bridge.SourceDomain
+	id                 common.Hash
+	capacity           uint64
+	outbox, dispatcher common.Address
+}
+
+func metisProfile(image *genesis.Image) metisOutbox {
+	frozen := image.FrozenExecution()
+	_, dispatcher := image.RefundDispatchers()
+	domain, capacity, _ := image.OutboxProfile()
+	return metisOutbox{domain: domain, id: frozen.OutboxDomain, capacity: capacity, outbox: frozen.Outbox, dispatcher: dispatcher}
+}
+
 // Sync consumes a fixed tip from a verified node and authenticates pruned material at the same head.
 func (x *Index) Sync(ctx context.Context, image *genesis.Image, source, archive *gethrpc.Client) (Snapshot, error) {
 	x.metisMu.Lock()
@@ -168,13 +184,11 @@ func (x *Index) Sync(ctx context.Context, image *genesis.Image, source, archive 
 	if err != nil {
 		return p.Snapshot, err
 	}
-	outbox := image.FrozenExecution().Outbox
-	_, dispatcher := image.RefundDispatchers()
+	profile := metisProfile(image)
 	for p.Head.H < tip.H {
 		n := hexutil.Uint64(p.Head.H + 1)
 		err = heads.install(ctx, n, func(b *metisrpc.OutboxBlock) error {
-			domain, capacity, _ := image.OutboxProfile(b.Head.E)
-			return x.apply(p, b, domain, capacity, outbox, dispatcher)
+			return x.apply(p, b, profile, nil)
 		})
 		if err != nil {
 			return p.Snapshot, err

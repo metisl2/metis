@@ -180,7 +180,7 @@ func TestFinalizedOutboxMatchesInstalledRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Exercise an installed block whose authenticated request opening has no Outbox family.
-	n.outbox.OutboxDomain = common.Hash{9}
+	n.outboxDomain = common.Hash{9}
 	h := n.Head()
 	id := common.Hash{1}
 	v := protocol.SettlementView{Network: n.profile.Instance, Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{2}, CanonicalView: common.Hash{3}, SafeView: common.Hash{4}, Finalized: &h, FinalizedID: id}
@@ -193,7 +193,7 @@ func TestFinalizedOutboxMatchesInstalledRequests(t *testing.T) {
 		{"canonical absence", []protocol.FinalizedRange{{Head: h, ID: id, Outbox: &protocol.OutboxCheckpoint{}}}, "", false},
 		{"missing record", nil, "missing finalized Outbox record", false},
 		{"missing opening", []protocol.FinalizedRange{{Head: h, ID: id}}, "missing finalized Outbox checkpoint", false},
-		{"conflicting checkpoint", []protocol.FinalizedRange{{Head: h, ID: id, Outbox: &protocol.OutboxCheckpoint{Present: true, Identity: n.outbox.OutboxDomain, Root: common.Hash{7}, Count: 1}}}, "", true},
+		{"conflicting checkpoint", []protocol.FinalizedRange{{Head: h, ID: id, Outbox: &protocol.OutboxCheckpoint{Present: true, Identity: n.outboxDomain, Root: common.Hash{7}, Count: 1}}}, "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			v.FinalizedRecords = tc.records

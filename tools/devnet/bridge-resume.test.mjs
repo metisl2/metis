@@ -185,7 +185,7 @@ test("recover the exact activation receipt after inclusion without submitting ag
     "bridge.json": {
       l1Dispatcher: receiver,
       l1HubFromBlock: "7",
-      outboxInstances: { m2e: [{ domain }] },
+      outboxInstances: { m2e: { domain } },
     },
     "asset-bootstrap.accepted.json": { height: 24, acceptedID },
     "sources.json": { el0: eth },

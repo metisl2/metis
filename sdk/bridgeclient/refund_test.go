@@ -91,10 +91,11 @@ func TestArchivedEthereumRefund(t *testing.T) {
 		}
 		route, _ := image.AcceptedRoute()
 		cut := l1sync.CanonicalSettlement{AcceptedRoute: route, ExecutionHead: h}
-		if err := cut.VerifyDispatcher(ctx, el, image, h.Number.Uint64(), h.Hash()); err != nil {
+		if err := cut.VerifyDispatcher(ctx, el, image, h.Hash()); err != nil {
 			t.Fatal(err)
 		}
-		return &ExecutionView{image, cut, el, image.ReceiverAt(h.Number.Uint64()).Proxy.Account}
+		receiver, _ := image.RefundDispatchers()
+		return &ExecutionView{image, cut, el, receiver.Proxy.Account}
 	}
 	before := at(new(big.Int).Sub(included.BlockNumber, big.NewInt(1)))
 	type endpoint struct {

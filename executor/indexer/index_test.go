@@ -27,11 +27,10 @@ import (
 )
 
 type receiptCase struct {
-	domain         bridge.SourceDomain
-	id, root, leaf common.Hash
-	outbox         common.Address
-	base           position
-	block          func(common.Hash) *metisrpc.OutboxBlock
+	metisOutbox
+	root, leaf common.Hash
+	base       position
+	block      func(common.Hash) *metisrpc.OutboxBlock
 }
 
 func indexCase(t *testing.T) receiptCase {
@@ -90,12 +89,12 @@ func indexCase(t *testing.T) receiptCase {
 		header := &types.Header{Number: big.NewInt(1), ParentHash: base.Head.ExecutionHash, TxHash: types.DeriveSha(types.Transactions{tx}, trie.NewStackTrie(nil)), ReceiptHash: types.DeriveSha(types.Receipts{receipt}, trie.NewStackTrie(nil)), RequestsHash: &requestsHash}
 		return &metisrpc.OutboxBlock{Head: protocol.Head{H: 1, E: 1, ExecutionHash: header.Hash()}, Parent: base.Head, Header: header, Receipts: []hexutil.Bytes{rawReceipt}, Transactions: []hexutil.Bytes{txBytes}, Requests: requests}
 	}
-	return receiptCase{domain, id, root, commit.Leaf, outbox, base, getBlock}
+	return receiptCase{metisOutbox{domain: domain, id: id, capacity: 3, outbox: outbox}, root, commit.Leaf, base, getBlock}
 }
 
 func TestAtomicReceiptIndex(t *testing.T) {
 	f := indexCase(t)
-	domain, id, root, outbox, base, getBlock := f.domain, f.id, f.root, f.outbox, f.base, f.block
+	id, root, base, getBlock := f.id, f.root, f.base, f.block
 	dir := t.TempDir()
 	x, err := Open(dir)
 	if err != nil {
@@ -104,18 +103,35 @@ func TestAtomicReceiptIndex(t *testing.T) {
 	if err = x.save(base); err != nil {
 		t.Fatal(err)
 	}
+	// Recommit changed requests so the semantic checks run after the header check.
+	withRequests := func(requests [][]byte) *metisrpc.OutboxBlock {
+		b := getBlock(root)
+		b.Requests = requests
+		*b.Header.RequestsHash = types.CalcRequestsHash(requests)
+		b.Head.ExecutionHash = b.Header.Hash()
+		return b
+	}
 	for _, tc := range []struct {
 		name, reason string
 		block        func() *metisrpc.OutboxBlock
 	}{
+		{"wrong execution height", "execution header differs", func() *metisrpc.OutboxBlock { b := getBlock(root); b.Head.E++; return b }},
+		{"wrong execution root", "execution header differs", func() *metisrpc.OutboxBlock { b := getBlock(root); b.Head.ExecutionRoot[0] ^= 1; return b }},
+		{"wrong execution hash", "execution header differs", func() *metisrpc.OutboxBlock { b := getBlock(root); b.Header.Time++; return b }},
 		{"wrong root", "checkpoint root/count mismatch", func() *metisrpc.OutboxBlock { return getBlock(common.HexToHash("0x63")) }},
 		{"missing receipt", "receipt trie root mismatch", func() *metisrpc.OutboxBlock { b := getBlock(root); b.Receipts = nil; return b }},
 		{"missing transaction", "transaction trie mismatch", func() *metisrpc.OutboxBlock { b := getBlock(root); b.Transactions = nil; return b }},
 		{"wrong request", "execution request opening mismatch", func() *metisrpc.OutboxBlock { b := getBlock(root); b.Requests = nil; return b }},
+		{"wrong domain", "invalid Outbox checkpoint request", func() *metisrpc.OutboxBlock {
+			requests := getBlock(root).Requests
+			requests[0][1] ^= 1
+			return withRequests(requests)
+		}},
+		{"missing checkpoint", "missing Outbox checkpoint", func() *metisrpc.OutboxBlock { return withRequests(nil) }},
 		{"skipped height", "noncontiguous common head", func() *metisrpc.OutboxBlock { b := getBlock(root); b.Head.H++; return b }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := x.apply(base, tc.block(), domain, 3, outbox, common.Address{}); err == nil || !strings.Contains(err.Error(), tc.reason) {
+			if err := x.apply(base, tc.block(), f.metisOutbox, nil); err == nil || !strings.Contains(err.Error(), tc.reason) {
 				t.Fatal(err)
 			}
 			p, err := x.cursor()
@@ -128,7 +144,26 @@ func TestAtomicReceiptIndex(t *testing.T) {
 		})
 	}
 	block := getBlock(root)
-	if err = x.apply(base, block, domain, 3, outbox, common.Address{}); err != nil {
+	accepted := protocol.OutboxCheckpoint{Present: true, Identity: id, Count: 1, Root: root}
+	wrong := accepted
+	wrong.Root[0] ^= 1
+	rejectMismatch := func(parent position, b *metisrpc.OutboxBlock) {
+		t.Helper()
+		if err := x.apply(parent, b, f.metisOutbox, &wrong); err == nil || !strings.Contains(err.Error(), "differs from Accepted") {
+			t.Fatal("wrong Accepted checkpoint", err)
+		}
+		if p, err := x.cursor(); err != nil || p != parent {
+			t.Fatal("checkpoint mismatch advanced cursor", err)
+		}
+		if _, err := x.At(b.Head.H); !errors.Is(err, pebble.ErrNotFound) {
+			t.Fatal("checkpoint mismatch persisted snapshot", err)
+		}
+	}
+	rejectMismatch(base, block)
+	if _, err = x.Envelope(id, 0); !errors.Is(err, pebble.ErrNotFound) {
+		t.Fatal("checkpoint mismatch persisted envelope", err)
+	}
+	if err = x.apply(base, block, f.metisOutbox, &accepted); err != nil {
 		t.Fatal(err)
 	}
 	if err = x.Close(); err != nil {
@@ -162,7 +197,13 @@ func TestAtomicReceiptIndex(t *testing.T) {
 	}
 	cl := &metisrpc.OutboxBlock{Head: p.Head, Parent: p.Head}
 	cl.Head.H++
-	if err = x.apply(p, cl, domain, 3, outbox, common.Address{}); err != nil {
+	changed := *cl
+	changed.Head.ExecutionRoot[0] ^= 1
+	if err = x.apply(p, &changed, f.metisOutbox, &accepted); err == nil || !strings.Contains(err.Error(), "CL-only Outbox changed") {
+		t.Fatal("CL-only block changed the inherited execution root", err)
+	}
+	rejectMismatch(p, cl)
+	if err = x.apply(p, cl, f.metisOutbox, &accepted); err != nil {
 		t.Fatal(err)
 	}
 	next, err := x.At(2)
@@ -213,7 +254,7 @@ func TestIncompletePrimaryReceiptRecoveredFromArchive(t *testing.T) {
 			s := commonSource{primary: serve(&partial), tip: complete.Head}
 			install := func() error {
 				return s.install(t.Context(), 1, func(b *metisrpc.OutboxBlock) error {
-					return x.apply(f.base, b, f.domain, 3, f.outbox, common.Address{})
+					return x.apply(f.base, b, f.metisOutbox, nil)
 				})
 			}
 			if err = install(); !errors.Is(err, errIncompleteBlock) {

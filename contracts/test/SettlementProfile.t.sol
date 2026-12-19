@@ -56,7 +56,7 @@ contract SettlementProfileTest is Test {
 
         bytes32 genesis = vm.parseJsonBytes32(json, ".genesisHash");
         L1Settlement implementation =
-            new L1Settlement(HistoryRegistry(registry), new ProfiledVerifierFixture(profile), 0, 0, 0, commitment);
+            new L1Settlement(HistoryRegistry(registry), new ProfiledVerifierFixture(profile), 0, commitment);
         L1Settlement.GenesisAnchor memory anchor = L1Settlement.GenesisAnchor(network, network, network, network);
         address predicted = vm.computeCreateAddress(address(this), vm.getNonce(address(this)));
         bytes32 instance = settlementInstanceID(block.chainid, genesis, predicted);

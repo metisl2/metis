@@ -57,9 +57,9 @@ func OpenExecutionView(ctx context.Context, image *genesis.Image, route string) 
 	if err != nil {
 		return nil, err
 	}
-	receiver := image.ReceiverAt(cut.ExecutionHead.Number.Uint64())
+	receiver, _ := image.RefundDispatchers()
 	v := &ExecutionView{image, cut, el, receiver.Proxy.Account}
-	if err := cut.VerifyDispatcher(ctx, el, image, cut.ExecutionHead.Number.Uint64(), cut.ExecutionHead.Hash()); err != nil {
+	if err := cut.VerifyDispatcher(ctx, el, image, cut.ExecutionHead.Hash()); err != nil {
 		el.Close()
 		return nil, err
 	}
@@ -93,14 +93,15 @@ func (v *ExecutionView) opening(ctx context.Context, client *http.Client, origin
 	if err != nil {
 		return proof, err
 	}
-	cache, err := v.call(ctx, v.dispatcher, append(crypto.Keccak256([]byte("authenticatedRoots(bytes32)"))[:4], root[:]...))
+	cache, err := v.call(ctx, v.dispatcher, bridge.RootAuthenticationCall(root))
 	if err != nil {
 		return proof, err
 	}
-	if len(cache) != 64 || !bytes.Equal(cache[:31], make([]byte, 31)) || cache[31] > 1 {
-		return proof, errors.New("invalid Dispatcher cache")
+	authenticated, _, err := bridge.DecodeRootAuthentication(cache)
+	if err != nil {
+		return proof, err
 	}
-	if cache[31] == 0 {
+	if !authenticated {
 		raw, err := readObject(ctx, client, origin, fmt.Sprintf("v1/root-evidence/%s/%s.bin", root, p.Evidence), 1<<20)
 		if err != nil {
 			return proof, err

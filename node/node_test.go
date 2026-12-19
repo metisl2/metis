@@ -265,18 +265,19 @@ func TestIndependentHistory(t *testing.T) {
 			if _, err = replica.VerifyWitness(t.Context(), raw, invalid); !errors.As(err, &absent) || absent.NodeHash != parent.ExecutionRoot {
 				t.Fatalf("missing EL witness: %v", err)
 			}
-			hub := replica.frozen.Forks.Releases[replica.frozen.Forks.Stage(parent.H)]
+			hubHash := replica.frozen.HubCodeHash
 			for _, tc := range []struct {
 				name, want string
 				remove     func(*consensus.Witness)
 			}{
 				{"EL parent header", "witness must contain at least one header", func(w *consensus.Witness) { w.EL.Headers = nil }},
 				{"native proof bitmap", "missing frontier bitmap", func(w *consensus.Witness) { w.Proof.Bitmap = nil }},
-				{"Hub code", fmt.Sprintf("code is not found %x", hub.Hash[:]), func(w *consensus.Witness) {
-					if _, ok := w.EL.Codes[string(hub.Code)]; !ok {
+				{"Hub code", fmt.Sprintf("code is not found %x", hubHash[:]), func(w *consensus.Witness) {
+					code := string(replica.image.FreshExecutionAccount(replica.frozen.Hub).Code)
+					if _, ok := w.EL.Codes[code]; !ok {
 						t.Fatal("missing Hub code in positive control")
 					}
-					delete(w.EL.Codes, string(hub.Code))
+					delete(w.EL.Codes, code)
 				}},
 			} {
 				if err := rlp.DecodeBytes(witnessBytes, &missing); err != nil {

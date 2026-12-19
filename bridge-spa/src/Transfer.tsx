@@ -244,7 +244,7 @@ export function Transfer({
         ),
       };
     }
-    if (!r.from.instances.some((i) => i.domain === domain)) throw Error("Unapproved source domain");
+    if (r.from.instance.domain !== domain) throw Error("Unapproved source domain");
     if (!r.inbound) {
       step.summary = (
         <>

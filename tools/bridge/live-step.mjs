@@ -267,7 +267,7 @@ if (action.startsWith("asset-")) {
   await sign(
     3,
     a.L2BridgeDispatcher,
-    calldata("L2BridgeDispatcher", "enableReceiving", [cfg.outboxInstances.e2m[0].domain, ...boot]),
+    calldata("L2BridgeDispatcher", "enableReceiving", [cfg.outboxInstances.e2m.domain, ...boot]),
   );
   await sign(
     3,

@@ -10,14 +10,8 @@ const keccak = (...words) =>
   execFileSync("cast", ["keccak", "0x" + words.map((word) => word.slice(2)).join("")], {
     encoding: "utf8",
   }).trim();
-const names = [
-  "HubInitial",
-  "HubIntermediate",
-  "L2RequestHub",
-  "L2DepositEscrow",
-  "L2OperationsVault",
-];
-const [initial, intermediate, hub, escrow, vault] = names.map((name) =>
+const names = ["L2RequestHub", "L2DepositEscrow", "L2OperationsVault"];
+const [hub, escrow, vault] = names.map((name) =>
   keccak(read(`contracts/out/${name}.sol/${name}.json`).deployedBytecode.object),
 );
 const profilePath = "genesis/profile.json";
@@ -33,8 +27,8 @@ const uint64 = (value) => "0x" + value.toString(16).padStart(16, "0");
 
 profile.DepositEscrowCodeHash = escrow;
 profile.OperationsVaultCodeHash = vault;
-profile.HubCodeHashes = [initial, intermediate, hub];
-profile.ExecutionProfileID = keccak(baseExecution, ...profile.HubCodeHashes, escrow, vault);
+profile.HubCodeHash = hub;
+profile.ExecutionProfileID = keccak(baseExecution, hub, escrow, vault);
 profile.ProtocolProfileID = keccak(
   baseProtocol,
   profile.ExecutionProfileID,
@@ -42,8 +36,6 @@ profile.ProtocolProfileID = keccak(
 );
 policy.profiles = {
   [profile.ProtocolProfileID]: algorithms,
-  [keccak(profile.ProtocolProfileID, initial)]: algorithms,
-  [keccak(profile.ProtocolProfileID, intermediate)]: algorithms,
 };
 write(profilePath, profile);
 write(policyPath, policy);

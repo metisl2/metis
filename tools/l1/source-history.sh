@@ -65,9 +65,6 @@ done
 "${l1_history[@]}" --l1-history-dir "$first" --count 2 --output "$first/extended"
 cp "$first/extended/000002.history.json" "$out/2.history.json"
 cp "$l1/source"/{manifest.json,authority.json,evidence.json,commitments.json,execution.l2state} "$out/"
-for runtime in "$l1/source"/0x*.bin; do
-  if [[ -f "$runtime" ]]; then cp "$runtime" "$out/"; fi
-done
 if [[ ${3:-} == gloas ]]; then
   bn=$(jq -er .bn1 "$l1/sources.json")
   slot=$(jq -er .Evidence.light.data.finalized_header.beacon.slot "$out/2.history.json")

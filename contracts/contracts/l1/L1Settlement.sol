@@ -80,20 +80,8 @@ contract L1Settlement is Ownable2StepUpgradeable {
     IProofVerifier public immutable rangeVerifier;
     /// @notice Commitment to the fixed external program configuration. Zero selects the development profile.
     bytes32 public immutable settlementProgram;
-    /// @notice Initial outbox identity used for present checkpoints. Zero disables present checkpoints.
+    /// @notice Fixed outbox identity used for present checkpoints. Zero disables present checkpoints.
     bytes32 public immutable outboxDomain;
-    /// @notice Successor outbox identity, or zero when no transition is scheduled.
-    bytes32 public immutable successorOutboxDomain;
-    /// @notice Execution height at which the successor domain takes effect, or zero when unset.
-    uint64 public immutable outboxActivationE;
-
-    /// @notice Return the outbox identity selected at a given execution height.
-    /// @param executionHeight Metis execution height E.
-    /// @return Initial or successor outbox identity at that height.
-    function outboxDomainAt(uint64 executionHeight) public view returns (bytes32) {
-        return outboxActivationE != 0 && executionHeight >= outboxActivationE ? successorOutboxDomain : outboxDomain;
-    }
-
     /// @notice Emitted when the owner sets an address's proof submission permission.
     /// @param prover Address whose range submission permission was set.
     /// @param authorized Whether it can submit a range.
@@ -111,31 +99,16 @@ contract L1Settlement is Ownable2StepUpgradeable {
     /// @notice The range, anchor, proof inputs or verifier configuration fail settlement validation.
     error InvalidRange();
 
-    /// @notice Set the implementation's proof dependencies and execution Outbox identity schedule.
+    /// @notice Set the implementation's proof dependencies and execution Outbox identity.
     /// @param history Ethereum history registry.
     /// @param verifier Range-proof verifier.
-    /// @param outboxDomain_ Initial Outbox identity or zero.
-    /// @param successor_ Scheduled successor identity or zero.
-    /// @param activationE_ Successor activation execution height or zero.
+    /// @param outboxDomain_ Fixed Outbox identity or zero.
     /// @param program_ Production program commitment, or zero for development.
-    constructor(
-        HistoryRegistry history,
-        IProofVerifier verifier,
-        bytes32 outboxDomain_,
-        bytes32 successor_,
-        uint64 activationE_,
-        bytes32 program_
-    ) {
+    constructor(HistoryRegistry history, IProofVerifier verifier, bytes32 outboxDomain_, bytes32 program_) {
         if (address(history).code.length == 0 || address(verifier).code.length == 0) {
             revert InvalidRange();
         }
-        if (
-            (successor_ == 0) != (activationE_ == 0)
-                || (successor_ != 0 && (outboxDomain_ == 0 || successor_ == outboxDomain_))
-        ) revert InvalidRange();
         outboxDomain = outboxDomain_;
-        successorOutboxDomain = successor_;
-        outboxActivationE = activationE_;
         historyRegistry = history;
         rangeVerifier = verifier;
         settlementProgram = program_;
@@ -302,14 +275,13 @@ contract L1Settlement is Ownable2StepUpgradeable {
                 || post.executionHeight < parent.executionHeight
                 || post.executionHeight - parent.executionHeight > manifest.endHeight - parent.consensusHeight
                 || (post.outbox.present
-                        ? outboxDomain == 0 || post.outbox.identity != outboxDomainAt(post.executionHeight)
+                        ? outboxDomain == 0 || post.outbox.identity != outboxDomain
                         : post.outbox.identity != 0 || post.outbox.root != 0 || post.outbox.count != 0)
                 || (parent.outbox.present
                     && (!post.outbox.present
-                        || (post.outbox.identity == parent.outbox.identity && post.outbox.count < parent.outbox.count)
-                        || (post.outbox.identity == parent.outbox.identity
-                            && post.outbox.count == parent.outbox.count
-                            && post.outbox.root != parent.outbox.root)))
+                        || post.outbox.identity != parent.outbox.identity
+                        || post.outbox.count < parent.outbox.count
+                        || (post.outbox.count == parent.outbox.count && post.outbox.root != parent.outbox.root)))
         ) {
             revert InvalidRange();
         }

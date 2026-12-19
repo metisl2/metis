@@ -48,22 +48,12 @@
     "SourceChainID": 761001,
     "SourceFinalTimestamp": 1795873882,
     "ToolCommit": "8c4faa6cc955b39f56189df893afdda2f93443da",
-    "TargetExecutionGenesisRoot": "0xb09de8101ac5b3bcc5ef1b3d805471676932ccc38acfeee92d4f21c42e20d8b5",
-    "StateDeltaReceipt": "0x4014c3312cd68b31d4c348bbd09ab90ca6ca9b92834646a91b405ea121d85d5f",
+    "TargetExecutionGenesisRoot": "0xddc30ff39931fa8267ca5e51969b0d6684bf166258e9ca4d02180401de9ab681",
+    "StateDeltaReceipt": "0xecee1a90db4dab135956b2f1e01bec10b6b4f57a77dc83afb1d889a52768dfe3",
     "ApprovedMappings": "0x0000000000000000000000000000000000000000000000000000000000000000",
     "WrappedMetisCodeHash": "0xcea5a3b6288194aea4394940c1c8078185ab163d286655da2f9b391eeb37a5b3"
   },
   "GenericBridge": {
-    "L1Transition": {
-      "SuccessorInstance": "0x0000000000000000000000000000000000000000000000000000000000000000",
-      "SuccessorCapacity": 0,
-      "ActivationBlock": 0
-    },
-    "L2Transition": {
-      "SuccessorInstance": "0x0000000000000000000000000000000000000000000000000000000000000000",
-      "SuccessorCapacity": 0,
-      "ActivationBlock": 0
-    },
     "Owner": "0x1eff47bc3a10a45d4b230b5d10e37751fe6aa718",
     "L1METISToken": "0x0000000000000000000000000000000000007890",
     "L1ChainID": 754157,
@@ -109,13 +99,6 @@
     },
     "HistoryInstance": "0x0700000000000000000000000000000000000000000000000000000000000000",
     "HistoryProfile": "0x0800000000000000000000000000000000000000000000000000000000000000",
-    "ReceiverUpgrade": {
-      "ActivationBlock": 0,
-      "Implementation": {
-        "Account": "0x0000000000000000000000000000000000000000",
-        "CodeHash": "0x0000000000000000000000000000000000000000000000000000000000000000"
-      }
-    },
     "SettlementInstance": "0x0000000000000000000000000000000000000000000000000000000000000044",
     "SettlementProfile": "0x0000000000000000000000000000000000000000000000000000000000000055",
     "L1OutboxInstance": "0x0000000000000000000000000000000000000000000000000000000000000066",
@@ -126,11 +109,7 @@
     "FixedFeeWei": 13
   },
   "ExecutionGenesisHeight": 41,
-  "HubUpgrades": [
-    0,
-    0
-  ],
-  "ExecutionProfileID": "0xa3a522e0256f13c73e2bacd18336ee241257f1a1b41a04794d54af27dd6e97a7",
+  "ExecutionProfileID": "0xcaccd5e2a2c1cebc07c2499faa3c334b81836b8d2bbf9d295e25b1b434d882a3",
   "Instance": "0xcd8b63f43754d41ed74098acea202d691f428c930d71b8fc41cc8fd8aae97468",
   "ChainID": 761001,
   "Validator": {

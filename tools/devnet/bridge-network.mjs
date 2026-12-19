@@ -341,7 +341,7 @@ if (action === "init") {
     routesReady: existsSync(path("routes-ready")),
   };
   if (checkpoint[1] > 0n && existsSync(path("stores.json"))) {
-    const instance = suite.outboxInstances.m2e[0],
+    const instance = suite.outboxInstances.m2e,
       capacity = BigInt(m.GenericBridge.EpochCapacity);
     const tree = bridgeTreeID({
       sourceDomain: instance.domain,

@@ -26,7 +26,7 @@ if (
   ((cached || direction === "m2e") && !evidenceID)
 )
   throw Error(
-    "usage: node tools/bridge/prepare-execution.mjs ROUTE e2m [INSTANCE_ID/]NONCE ORIGIN_ID | ROUTE m2e [INSTANCE_ID/]NONCE ACCEPTED_HEIGHT ACCEPTED_ID | ROUTE e2m|m2e [INSTANCE_ID/]NONCE cached SOURCE_BLOCK_HASH",
+    "usage: node tools/bridge/prepare-execution.mjs ROUTE e2m NONCE ORIGIN_ID | ROUTE m2e NONCE ACCEPTED_HEIGHT ACCEPTED_ID | ROUTE e2m|m2e NONCE cached SOURCE_BLOCK_HASH",
   );
 const cfg = JSON.parse(readFileSync(file)),
   inbound = direction === "e2m";
@@ -82,22 +82,15 @@ const at = async (functionName, args = []) => {
   });
   return decodeFunctionResult({ abi: sourceABI, functionName, data: raw });
 };
-const parts = position.split("/");
-assert(parts.length === 1 || parts.length === 2, "expected [INSTANCE_ID/]NONCE");
-const active = await at("sourceDomain");
-const instance = cfg.outboxInstances[direction].find((x) =>
-  parts.length === 1 ? x.domain === active : x.id === parts[0],
-);
-assert(instance, "unconfigured Outbox instance");
+const instance = cfg.outboxInstances[direction];
 const { domain } = instance;
 const [currentRoot, count, capacity] = await at("checkpointFor", [domain]);
 if (accepted) {
-  const [activeRoot, activeCount] = await at("checkpoint");
-  assert.equal(accepted.identity, active);
-  assert.equal(accepted.root, activeRoot);
-  assert.equal(accepted.count, activeCount);
+  assert.equal(accepted.identity, domain);
+  assert.equal(accepted.root, currentRoot);
+  assert.equal(accepted.count, count);
 }
-const nonce = BigInt(parts.at(-1));
+const nonce = BigInt(position);
 assert(capacity > 0n && capacity <= 1n << 32n && nonce >= 0n && nonce < count);
 const epoch = nonce / capacity,
   start = epoch * capacity,
@@ -177,7 +170,7 @@ if (cached && inbound) {
     deployment: { proxyAccount: [], implementationSlot: [], implementationAccount: [] },
     tree: { count: [], root: [] },
   };
-} else if (!cached && (inbound || sealed || active !== domain)) {
+} else if (!cached && (inbound || sealed)) {
   const opening = await getProof(
     source,
     inbound ? [countSlot, rootSlot, implementationSlot] : [countSlot, rootSlot],

@@ -126,7 +126,7 @@ func ComputeVaultFlows(image *genesis.Image, before, after *state.StateDB, b *ty
 	byAddress := map[common.Address]*execution.VaultFlow{treasury: &flows.Treasury, vault: &flows.OperationsVault}
 	gwei := big.NewInt(params.GWei)
 	flows.Treasury.Penalties.Mul(new(big.Int).SetUint64(penalty), gwei)
-	domain, _, enabled := image.OutboxProfile(h.Number.Uint64())
+	domain, _, enabled := image.OutboxProfile()
 	if err := classifyVaultReceipts(domain, enabled, &flows, h, b.Transactions(), receipts, price); err != nil {
 		return nil, err
 	}

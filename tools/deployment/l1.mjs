@@ -213,8 +213,6 @@ async function state(client, plan, contracts, blockNumber, verifyGrants = true) 
       historyRegistry: contracts.HistoryRegistry.address,
       rangeVerifier: contracts.RangeVerifier.address,
       outboxDomain: c.outboxDomain,
-      successorOutboxDomain: c.successorOutboxDomain,
-      outboxActivationE: c.outboxActivationE,
     }))
       await check("Settlement", "L1Settlement", fn, expected);
     await check("Settlement", "L1Settlement", "genesisAnchor", c.anchor);
@@ -271,6 +269,7 @@ async function state(client, plan, contracts, blockNumber, verifyGrants = true) 
       ["Hub", "L1BridgeHub", "sourceDomain", sourceDomain],
       ["Hub", "L1BridgeHub", "receiver", addresses.L2BridgeDispatcher],
       ["Hub", "L1BridgeHub", "genesisExecutionHeight", c.genesisHeight],
+      ["Dispatcher", "L1BridgeDispatcher", "sourceDomain", c.outboxDomain],
       ["Dispatcher", "L1BridgeDispatcher", "outbox", addresses.L2Outbox],
       ["Dispatcher", "L1BridgeDispatcher", "genesisExecutionHeight", c.genesisHeight],
       ["Hub", "L1BridgeHub", "sendEnabled", false],
@@ -296,8 +295,7 @@ async function state(client, plan, contracts, blockNumber, verifyGrants = true) 
       ["Dispatcher", "L1BridgeDispatcher", "epochCapacity", c.epochCapacity],
     ])
       await check(name, artifact, fn, expected);
-    for (const domain of [c.outboxDomain, c.successorOutboxDomain].filter((d) => BigInt(d) !== 0n))
-      await check("Dispatcher", "L1BridgeDispatcher", "receivePrepared", false, [domain]);
+    await check("Dispatcher", "L1BridgeDispatcher", "receivePrepared", false, [c.outboxDomain]);
   }
 }
 
@@ -380,8 +378,7 @@ export async function run(action, dir, { stage, config, url, signing = [], file 
 
     if (action !== "export") await state(client, earlier, prior.contracts);
     assert.equal(addr(c.settlement), addr(prior.contracts.Settlement.address));
-    assert.equal(c.outboxDomain, earlier.config.outboxDomain);
-    assert.equal(c.successorOutboxDomain, earlier.config.successorOutboxDomain);
+    assert.equal(c.outboxDomain, earlier.config.outboxDomain, "settlement Outbox domain");
     assert.deepEqual(
       c.anchor,
       earlier.config.anchor,
@@ -392,11 +389,6 @@ export async function run(action, dir, { stage, config, url, signing = [], file 
       c.profileStarts.map(BigInt),
       earlier.config.profileStarts.map(BigInt),
       "settlement source profile schedule",
-    );
-    assert.equal(
-      BigInt(c.outboxActivationE),
-      BigInt(earlier.config.outboxActivationE),
-      "settlement activation height",
     );
     if (c.approvedSettlementInstance) {
       assert.equal(

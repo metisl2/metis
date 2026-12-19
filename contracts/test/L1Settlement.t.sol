@@ -40,7 +40,7 @@ contract PublicationForwarder {
     }
 }
 
-/// @dev Checks publication coverage, range acceptance, Outbox cutover and record identity.
+/// @dev Checks publication coverage, range acceptance, Outbox continuity and record identity.
 contract L1SettlementTest is Test {
     L1Settlement registry;
     uint64 constant TWO_BLOB_MIN_BYTES = 4096 * 31 + 1;
@@ -51,12 +51,16 @@ contract L1SettlementTest is Test {
     address private constant UPGRADE_OWNER = address(0x2345);
 
     function setUp() public {
-        deploySettlement(0, 0, 0);
+        deploySettlement(0);
     }
 
-    function deploySettlement(bytes32 outboxDomain, bytes32 successor, uint64 activationE) private {
+    function deploySettlement(bytes32 outboxDomain) private {
         L1Settlement.SourceProfileRange[] memory profiles = new L1Settlement.SourceProfileRange[](1);
         profiles[0] = L1Settlement.SourceProfileRange(1, PROFILE);
+        deploySettlement(outboxDomain, profiles);
+    }
+
+    function deploySettlement(bytes32 outboxDomain, L1Settlement.SourceProfileRange[] memory profiles) private {
         registry = L1Settlement(
             address(
                 new TransparentUpgradeableProxy(
@@ -65,8 +69,6 @@ contract L1SettlementTest is Test {
                             new HistoryRegistry(NETWORK, INSTANCE, PROFILE, type(uint64).max, 32),
                             new DevelopmentProofFixtures(),
                             outboxDomain,
-                            successor,
-                            activationE,
                             0
                         )
                     ),
@@ -101,7 +103,7 @@ contract L1SettlementTest is Test {
 
     function testFirstActiveSettlementWritesOnlyAcceptedRecordAndHead() public {
         bytes32 domain = keccak256("active outbox");
-        deploySettlement(domain, 0, 0);
+        deploySettlement(domain);
         registry.setProver(address(this), true);
         vm.mockCall(
             address(registry.historyRegistry()),
@@ -136,7 +138,7 @@ contract L1SettlementTest is Test {
 
     function testNonemptyOutboxAndCLOnlyInheritance() public {
         bytes32 domain = keccak256("bridge domain");
-        deploySettlement(domain, 0, 0);
+        deploySettlement(domain);
         registry.setProver(address(this), true);
         vm.mockCall(
             address(registry.historyRegistry()),
@@ -172,12 +174,12 @@ contract L1SettlementTest is Test {
         assertNotEq(first, second);
     }
 
-    function testOutboxCutoverUsesExecutionHeightAndKeepsHistoricalRecord() public {
+    function testFixedOutboxPreservesCountAndHistoricalRecord() public {
         bytes32 oldDomain = keccak256("initial outbox");
-        bytes32 nextDomain = keccak256("successor outbox");
+        bytes32 nextDomain = keccak256("foreign outbox");
         bytes32 oldRoot = keccak256("old partially filled epoch");
-        bytes32 newRoot = keccak256("successor empty epoch");
-        deploySettlement(oldDomain, nextDomain, 2);
+        bytes32 newRoot = keccak256("next epoch");
+        deploySettlement(oldDomain);
         registry.setProver(address(this), true);
         vm.mockCall(
             address(registry.historyRegistry()),
@@ -186,7 +188,7 @@ contract L1SettlementTest is Test {
         );
         DevelopmentProofFixtures fixture = DevelopmentProofFixtures(address(registry.rangeVerifier()));
 
-        // H1/E1 opens the old outbox. Even a verifier-approved successor is premature.
+        // H1/E1 opens the configured Outbox.
         Range memory r = rangeFixture();
         r.v.post.executionHeight = 1;
         r.v.post.executionBlockHash = keccak256("E1");
@@ -202,7 +204,7 @@ contract L1SettlementTest is Test {
         registry.acceptRange(r.m, r.o, r.v.historyCheckpointID, r.v.post, hex"aa");
         (, bytes32 historicalID) = registry.readAcceptedRecord(1);
 
-        // H2/E1 inherits the primary despite H reaching the numeric boundary.
+        // H2/E1 inherits the same checkpoint.
         r = rangeFixture();
         r.v.post.outbox.identity = nextDomain;
         fixture.pin(abi.encode(r.v), hex"aa");
@@ -211,16 +213,23 @@ contract L1SettlementTest is Test {
         fixture.pin(abi.encode(r.v), hex"aa");
         registry.acceptRange(r.m, r.o, r.v.historyCheckpointID, r.v.post, hex"aa");
 
-        // H3/E2 may reset the count only while binding the approved new identity.
+        // H3/E2 cannot change identity or reset the global count across epochs.
         r = rangeFixture();
         r.v.post.executionHeight = 2;
         r.v.post.executionBlockHash = keccak256("E2");
         r.v.post.executionStateRoot = keccak256("state E2");
+        r.v.post.outbox.identity = nextDomain;
         fixture.pin(abi.encode(r.v), hex"aa");
         reject(r, L1Settlement.InvalidRange.selector);
-        r.v.post.outbox.identity = nextDomain;
+        r.v.post.outbox.identity = oldDomain;
         r.v.post.outbox.count = 0;
         r.v.post.outbox.root = newRoot;
+        fixture.pin(abi.encode(r.v), hex"aa");
+        reject(r, L1Settlement.InvalidRange.selector);
+        r.v.post.outbox.count = 3;
+        fixture.pin(abi.encode(r.v), hex"aa");
+        reject(r, L1Settlement.InvalidRange.selector);
+        r.v.post.outbox.count = 4;
         fixture.pin(abi.encode(r.v), hex"aa");
         registry.acceptRange(r.m, r.o, r.v.historyCheckpointID, r.v.post, hex"aa");
 
@@ -231,13 +240,9 @@ contract L1SettlementTest is Test {
         assertEq(old.postAnchor.outbox.identity, oldDomain);
         (AcceptedRecord memory next, bytes32 nextID) = registry.readAcceptedRecord(3);
         assertNotEq(oldID, nextID);
-        assertEq(next.postAnchor.outbox.identity, nextDomain);
+        assertEq(next.postAnchor.outbox.identity, oldDomain);
         assertEq(next.postAnchor.outbox.root, newRoot);
-        assertEq(next.postAnchor.outbox.count, 0);
-        r = rangeFixture();
-        r.v.post.outbox.identity = oldDomain;
-        fixture.pin(abi.encode(r.v), hex"aa");
-        reject(r, L1Settlement.InvalidRange.selector);
+        assertEq(next.postAnchor.outbox.count, 4);
     }
 
     function testBothEntrypointsEnforceManifestEncodedExtent() public {
@@ -428,7 +433,7 @@ contract L1SettlementTest is Test {
         registry = L1Settlement(
             address(
                 new TransparentUpgradeableProxy(
-                    address(new L1Settlement(history, fixture, 0, 0, 0, 0)),
+                    address(new L1Settlement(history, fixture, 0, 0)),
                     UPGRADE_OWNER,
                     abi.encodeCall(
                         L1Settlement.initialize, (address(this), v.network, v.instance, v.profile, schedule, genesis)
@@ -473,18 +478,33 @@ contract L1SettlementTest is Test {
         SettlementPublicValues v;
     }
 
-    function testDeferredProfileHistory() public {
-        string memory json = vm.readFile("../spec/testvectors/da/deferred-profiles.json");
+    function testSourceProfileBoundary() public {
+        L1Settlement.SourceProfileRange[] memory schedule = new L1Settlement.SourceProfileRange[](2);
+        schedule[0] = L1Settlement.SourceProfileRange(1, PROFILE);
+        schedule[1] = L1Settlement.SourceProfileRange(2, keccak256("second source"));
+        deploySettlement(0, schedule);
+        Range memory r = rangeFixture();
+        vm.blobhashes(r.hashes);
+        vm.startPrank(publisher);
+        r.m.endHeight = 2;
+        vm.expectRevert(L1Settlement.InvalidManifest.selector);
+        registry.publishDA(r.m, 0, new bytes32[](0));
+        r.m.endHeight = 1;
+        registry.publishDA(r.m, 0, new bytes32[](0));
+        r.m.startHeight = 2;
+        r.m.endHeight = 2;
+        registry.publishDA(r.m, 0, new bytes32[](0));
+        vm.stopPrank();
+    }
+
+    function testBacklogHistory() public {
+        string memory json = vm.readFile("../spec/testvectors/da/backlog-ranges.json");
         Range[] memory ranges = new Range[](3);
-        L1Settlement.SourceProfileRange[] memory schedule = new L1Settlement.SourceProfileRange[](3);
+        L1Settlement.SourceProfileRange[] memory schedule = new L1Settlement.SourceProfileRange[](1);
+        schedule[0] = L1Settlement.SourceProfileRange(1, vm.parseJsonBytes32(json, ".Profiles[0].profile"));
         for (uint256 i; i < ranges.length; ++i) {
             string memory prefix = string.concat(".Ranges[", vm.toString(i), "]");
             ranges[i].m = abi.decode(vm.parseJsonBytes(json, string.concat(prefix, ".Manifest")), (BatchManifest));
-            string memory profile = string.concat(".Profiles[", vm.toString(i), "]");
-            schedule[i] = L1Settlement.SourceProfileRange(
-                uint64(vm.parseUint(vm.parseJsonString(json, string.concat(profile, ".start")))),
-                vm.parseJsonBytes32(json, string.concat(profile, ".profile"))
-            );
             Range memory r = ranges[i];
             r.o = openingFromVector(json, string.concat(prefix, ".Opening"));
             r.v.network = r.m.networkInstanceId;
@@ -512,7 +532,7 @@ contract L1SettlementTest is Test {
         registry = L1Settlement(
             address(
                 new TransparentUpgradeableProxy(
-                    address(new L1Settlement(history, fixture, 0, 0, 0, 0)),
+                    address(new L1Settlement(history, fixture, 0, 0)),
                     address(this),
                     abi.encodeCall(
                         L1Settlement.initialize,
@@ -527,12 +547,6 @@ contract L1SettlementTest is Test {
         for (uint256 i; i < ranges.length; ++i) {
             Range memory r = ranges[i];
             vm.blobhashes(r.hashes);
-            if (i == 0) {
-                r.m.endHeight = 2;
-                vm.expectRevert(L1Settlement.InvalidManifest.selector);
-                registry.publishDA(r.m, 0, new bytes32[](0));
-                r.m.endHeight = 1;
-            }
             registry.publishDA(r.m, 0, new bytes32[](0));
             r.v.parent = i == 0 ? registry.currentAnchor() : ranges[i - 1].v.post;
             fixture.pin(abi.encode(r.v), hex"01");
@@ -709,7 +723,7 @@ contract L1SettlementTest is Test {
         Range memory pending = rangeFixture();
         verifier.pin(abi.encode(pending.v), hex"aa");
 
-        L1Settlement replacement = new L1Settlement(history, verifier, 0, 0, 0, 0);
+        L1Settlement replacement = new L1Settlement(history, verifier, 0, 0);
         bytes32 slot = bytes32(uint256(keccak256("eip1967.proxy.admin")) - 1);
         ProxyAdmin admin = ProxyAdmin(address(uint160(uint256(vm.load(address(registry), slot)))));
         ITransparentUpgradeableProxy proxy = ITransparentUpgradeableProxy(address(registry));

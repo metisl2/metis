@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
 
-import {InstanceTransition} from "../contracts/shared/bridge/OutboxInstances.sol";
 import {AssetDisposition} from "../contracts/shared/bridge/AssetDisposition.sol";
 import {AssetMappingRegistry} from "../contracts/shared/bridge/AssetMappingRegistry.sol";
 import {SignedTransaction} from "./SignedTransaction.sol";
@@ -30,11 +29,9 @@ contract SourceFixture is GenericOutbox {
     /// @dev Service fees collected by the source fixture.
     uint256 public locked;
 
-    /// @dev Deploy a source that accepts Generic messages under the test's configured domains.
-    constructor(B.SourceDomain memory source, InstanceTransition memory transition, uint64 maxGas)
-        GenericOutbox(source, maxGas, 4096, transition)
-    {
-        _initializeTrees(3);
+    /// @dev Deploy a source that accepts Generic messages under the test's configured domain.
+    constructor(B.SourceDomain memory source, uint64 maxGas) GenericOutbox(source, maxGas, 4096) {
+        _initializeTree(3);
         if (source.direction == B.Direction.EthereumToMetis) _setFee(10, 2, 3);
         else _setFee(10, 0, 0);
     }
@@ -51,9 +48,8 @@ contract SourceFixture is GenericOutbox {
 
 /// @dev Generic destination fixture that validates root identity geometry with test-supplied roots.
 contract DeliveryFixture is GenericDelivery {
-    function _authenticateBatchRoot(RootInput calldata input) internal view override {
-        _identity(input.identity);
-    }
+    // The fixture supplies trusted roots. GenericDelivery checks their identity and membership.
+    function _authenticateBatchRoot(bytes32, RootInput calldata) internal pure override {}
 
     /// @dev Execute the test's ordered batch through the shared range logic.
     function executeMessages(ExecutionBatch calldata batch) external nonReentrant {
@@ -74,12 +70,9 @@ contract DeliveryFixture is GenericDelivery {
     /// @dev Cumulative service fees earned by fixture delivery.
     uint256 public earned;
 
-    /// @dev Deploy the target and prepare receiving for its test domains.
-    constructor(B.SourceDomain memory source, GenericCallerFactory factory, InstanceTransition memory transition)
-        GenericDelivery(source, 3, factory, transition)
-    {
-        _prepare(primaryDomain);
-        if (successorDomain != 0) _prepare(successorDomain);
+    /// @dev Deploy the target and prepare receiving for its test domain.
+    constructor(B.SourceDomain memory source, GenericCallerFactory factory) GenericDelivery(source, 3, factory) {
+        _prepare(sourceDomain);
     }
 
     /// @dev Validate the supplied root identity and execute the proven range.
@@ -123,19 +116,14 @@ contract GenericDeliveryTest is SignedTransaction {
             1,
             B.Direction.EthereumToMetis
         );
-        InstanceTransition memory transition = InstanceTransition(bytes32(uint256(9)), 2, 100);
-        source = SourceFixture(deployCode("GenericDelivery.t.sol:SourceFixture", abi.encode(d, transition, budget)));
+        source = SourceFixture(deployCode("GenericDelivery.t.sol:SourceFixture", abi.encode(d, budget)));
         domain = B.domain(d);
-        d.outboxInstanceId = transition.successorInstance;
-        bytes32 next = B.domain(d);
-        d.outboxInstanceId = outbox;
         vm.expectRevert(GenericOutbox.InvalidSend.selector);
-        source.enable(domain);
-        source.enable(next);
+        source.enable(keccak256("foreign domain"));
         source.enable(domain);
         address expectedDispatcher = vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 1);
         factory = new GenericCallerFactory(IGenericDispatcher(expectedDispatcher));
-        delivery = new DeliveryFixture(d, factory, transition);
+        delivery = new DeliveryFixture(d, factory);
         assertEq(address(delivery), expectedDispatcher);
         target = makeAddr("target");
     }
@@ -153,9 +141,8 @@ contract GenericDeliveryTest is SignedTransaction {
                 1,
                 B.Direction(direction)
             );
-            SourceFixture sender = SourceFixture(
-                deployCode("GenericDelivery.t.sol:SourceFixture", abi.encode(d, InstanceTransition(0, 0, 0), budget))
-            );
+            SourceFixture sender =
+                SourceFixture(deployCode("GenericDelivery.t.sol:SourceFixture", abi.encode(d, budget)));
             bytes32 sendDomain = B.domain(d);
             sender.enable(sendDomain);
             uint256 totalFees;
@@ -171,9 +158,8 @@ contract GenericDeliveryTest is SignedTransaction {
         }
     }
 
-    function testFrozenPartialEpochAndSuccessorNonceZero() external {
+    function testEarlierRootAndFixedSourceIdentity() external {
         vm.etch(target, hex"00");
-        vm.roll(99);
         (domain, fee, version, size,) = source.quoteGenericFee(target, "", budget);
         bytes32 oldID = source.sendGeneric{value: fee}(target, "", budget, domain, version);
         B.Envelope memory e = B.Envelope(
@@ -185,36 +171,33 @@ contract GenericDeliveryTest is SignedTransaction {
             abi.encode(B.GenericCall(target, "", budget))
         );
         (bytes32 oldRoot,) = source.checkpoint();
-        vm.roll(100);
-        bytes32 next = source.sourceDomain();
-        assertNotEq(next, domain);
-        (, uint64 newCount) = source.checkpoint();
-        assertEq(newCount, 0);
+        vm.roll(block.number + 1);
+        bytes32 foreign = keccak256("foreign domain");
         vm.expectRevert(GenericOutbox.InvalidSend.selector);
-        source.sendGeneric{value: fee}(target, "", budget, domain, version);
-        bytes32 nextID = source.sendGeneric{value: fee}(target, "", budget, next, version);
+        source.sendGeneric{value: fee}(target, "", budget, foreign, version);
+        bytes32 nextID = source.sendGeneric{value: fee}(target, "", budget, domain, version);
         assertNotEq(nextID, oldID);
-        (bytes32 frozen, uint64 count, uint64 capacity, uint64 closesAt) = source.checkpointFor(domain);
-        assertEq(frozen, oldRoot);
-        assertEq(count, 1);
-        assertEq(capacity, 3);
-        assertEq(closesAt, 100);
-        GenericDelivery.RootIdentity memory r =
-            GenericDelivery.RootIdentity(domain, outbox, 1, capacity, 0, 0, 1, 1, frozen);
+        GenericDelivery.RootIdentity memory r = GenericDelivery.RootIdentity(domain, outbox, 1, 3, 0, 0, 1, 1, oldRoot);
         bytes32[] memory aux = new bytes32[](32);
         for (uint256 i = 1; i < 32; ++i) aux[i] = Hashes.efficientKeccak256(aux[i - 1], aux[i - 1]);
         delivery.execute(r, abi.encode(e), aux);
         assertEq(uint8(delivery.outcomes(oldID)), uint8(Outcome.Succeeded));
-        r.sourceDomain = next;
+        r.sourceDomain = foreign;
         vm.expectRevert(GenericDelivery.InvalidDelivery.selector);
         delivery.execute(r, abi.encode(e), aux);
-        (r.root, r.rootGlobalCount, r.epochCapacity, closesAt) = source.checkpointFor(next);
-        assertEq(closesAt, 0);
-        r.outboxInstanceId = source.outboxInstance();
-        e.sourceDomain = next;
+        r.sourceDomain = domain;
+        r.outboxInstanceId = bytes32(uint256(9));
+        vm.expectRevert(GenericDelivery.InvalidDelivery.selector);
+        delivery.execute(r, abi.encode(e), aux);
+        r.outboxInstanceId = outbox;
+        (r.root, r.rootGlobalCount) = source.checkpoint();
+        assertEq(r.rootGlobalCount, 2);
+        r.epochCount = 2;
+        aux[0] = B.leaf(abi.encode(e));
+        e.sourceNonce = 1;
         delivery.execute(r, abi.encode(e), aux);
         assertEq(uint8(delivery.outcomes(nextID)), uint8(Outcome.Succeeded));
-        assertNotEq(factory.callerAddress(domain, address(this)), factory.callerAddress(next, address(this)));
+        assertNotEq(factory.callerAddress(domain, address(this)), factory.callerAddress(foreign, address(this)));
         assertEq(delivery.earned(), 2 * fee);
     }
 

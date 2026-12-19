@@ -151,24 +151,13 @@ func promoteLive(db *pebble.DB) error {
 }
 
 func stageEndpoint(ctx context.Context, c proofConfig, image *genesis.Image, index *indexer.Index, ledger *pebble.DB, d readyEvidence, post checkpoint.VerifiedAccepted, live bool) error {
-	active, _, ok := image.OutboxProfile(post.E)
+	approved, ok := image.AcceptedRoute()
 	if !ok || !post.Outbox.Present {
 		return nil
 	}
-	domains := []bridge.SourceDomain{active}
-	if initial, _, ok := image.OutboxProfile(0); ok && initial.OutboxInstanceId != active.OutboxInstanceId {
-		domains = append(domains, initial)
-	}
-	approved, _ := image.AcceptedRoute()
-	outbox := image.FrozenExecution().Outbox
+	outbox := genesis.OutboxAddress()
 	b := demandBundle{notification: d, accepted: post, auth: publication.Authentication{Height: post.H, Accepted: d.AcceptedID}, record: post.RecordABI(approved.SettlementProfile), outbox: outbox, outboxCode: image.CodeHashes()[outbox], live: live}
-	var failures []error
-	for _, domain := range domains {
-		if err := stageEpochs(ctx, c, index, ledger, &b, domain, domain.OutboxInstanceId == active.OutboxInstanceId); err != nil {
-			failures = append(failures, err)
-		}
-	}
-	return errors.Join(failures...)
+	return stageEpochs(ctx, c, index, ledger, &b, approved.OutboxDomain)
 }
 
 type demandBundle struct {
@@ -197,11 +186,7 @@ func epochCursor(ledger *pebble.DB, key []byte) (uint64, error) {
 	return next, nil
 }
 
-func stageEpochs(ctx context.Context, c proofConfig, index *indexer.Index, ledger *pebble.DB, b *demandBundle, domain bridge.SourceDomain, active bool) error {
-	id, err := domain.Hash()
-	if err != nil {
-		return err
-	}
+func stageEpochs(ctx context.Context, c proofConfig, index *indexer.Index, ledger *pebble.DB, b *demandBundle, id common.Hash) error {
 	d := b.notification
 	key := publication.StagedEpochsKey(id)
 	if b.live {
@@ -212,13 +197,13 @@ func stageEpochs(ctx context.Context, c proofConfig, index *indexer.Index, ledge
 		return err
 	}
 	last, _, err := index.DomainAt(id, d.Height)
-	if errors.Is(err, pebble.ErrNotFound) && (!active || b.accepted.Outbox.Count == 0) {
+	if errors.Is(err, pebble.ErrNotFound) && b.accepted.Outbox.Count == 0 {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if active && (last.RootGlobalCount != b.accepted.Outbox.Count || last.Root != b.accepted.Outbox.Root) {
+	if last.SourceDomain != b.accepted.Outbox.Identity || last.RootGlobalCount != b.accepted.Outbox.Count || last.Root != b.accepted.Outbox.Root {
 		return errors.New("indexed epoch tip differs from Accepted Outbox")
 	}
 	if b.live {
@@ -230,19 +215,20 @@ func stageEpochs(ctx context.Context, c proofConfig, index *indexer.Index, ledge
 	}
 	stage := filepath.Join(c.EvidenceWork, "executor-objects")
 	for epoch := next; epoch <= last.Epoch; epoch++ {
-		r, _, err := index.EpochAt(id, epoch, d.Height)
-		if err != nil {
-			return err
-		}
+		r := last
 		a := b.auth
 		sealed := epoch < last.Epoch
-		if sealed || !active {
-			a.Opening, err = b.openHistorical(ctx, c, r, last.RootGlobalCount, sealed)
+		if sealed {
+			r, _, err = index.EpochAt(id, epoch, d.Height)
+			if err != nil {
+				return err
+			}
+			a.Opening, err = b.openHistorical(ctx, c, r, last.RootGlobalCount)
 			if err != nil {
 				return err
 			}
 		}
-		final := sealed || !active || r.EpochCount == r.EpochCapacity
+		final := sealed || r.EpochCount == r.EpochCapacity
 		if err := a.Stage(r, b.record, stage, c.Inbox, final); err != nil {
 			return err
 		}
@@ -256,9 +242,9 @@ func stageEpochs(ctx context.Context, c proofConfig, index *indexer.Index, ledge
 	return nil
 }
 
-func (b *demandBundle) openHistorical(ctx context.Context, c proofConfig, root bridge.RootIdentity, count uint64, sealed bool) (bridge.OutboxOpening, error) {
+func (b *demandBundle) openHistorical(ctx context.Context, c proofConfig, root bridge.RootIdentity, count uint64) (bridge.OutboxOpening, error) {
 	keys := [2]common.Hash{bridge.OutboxTreeSlot(root.SourceDomain)}
-	keys[1] = bridge.OutboxRootSlot(keys[0], root.Epoch, sealed)
+	keys[1] = bridge.OutboxRootSlot(keys[0], root.Epoch, true)
 	at := rpc.BlockNumberOrHashWithHash(b.accepted.ExecutionHash, true)
 	var failures []error
 	for _, endpoint := range []string{c.RPC, c.ArchiveRPC} {

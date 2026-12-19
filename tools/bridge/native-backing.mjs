@@ -70,22 +70,18 @@ const l2Hash = Post.ExecutionHash;
 const factory = "0x4e59b44847b379578588920cA78FbF26c0B4956C";
 const authority = load(path("source/authority.json"));
 const b = m.GenericBridge;
-const treeKey = (id) =>
-  bridgeTreeSlot(
-    bridgeSourceDomain({
-      sourceChainId: BigInt(b.L1ChainID),
-      sourceNetworkInstanceId: authority.genesis,
-      targetChainId: BigInt(m.ChainID),
-      targetNetworkInstanceId: m.Instance,
-      outboxInstanceId: id,
-      messageVersion: 1,
-      commitmentVersion: 1,
-      direction: 0,
-    }),
-  );
-const trees = [[treeKey(b.L1OutboxInstance), BigInt(b.EpochCapacity)]];
-if (b.L1Transition?.ActivationBlock)
-  trees.push([treeKey(b.L1Transition.SuccessorInstance), BigInt(b.L1Transition.SuccessorCapacity)]);
+const treeKey = bridgeTreeSlot(
+  bridgeSourceDomain({
+    sourceChainId: BigInt(b.L1ChainID),
+    sourceNetworkInstanceId: authority.genesis,
+    targetChainId: BigInt(m.ChainID),
+    targetNetworkInstanceId: m.Instance,
+    outboxInstanceId: b.L1OutboxInstance,
+    messageVersion: 1,
+    commitmentVersion: 1,
+    direction: 0,
+  }),
+);
 const escrowFee = at("L1BridgeEscrow", "totalLockedFeeWei");
 const earned = at("L2FeeLedger", "totalEarnedETHWei"),
   claimed = at("L2FeeLedger", "totalClaimedETHWei");
@@ -113,7 +109,7 @@ const onL1 = [
   [factory, []],
   [cfg.nativeTransfer, []],
   [cfg.l1Escrow, [escrowFee]],
-  [m.GenericBridge.Hub.Proxy.Account, [...trees.map(([key]) => key), implementationSlot]],
+  [m.GenericBridge.Hub.Proxy.Account, [treeKey, implementationSlot]],
   [m.GenericBridge.Hub.Implementation.Account, []],
   [m.GenericBridge.L1METISToken, [tokenSupply, balance]],
 ];
@@ -183,11 +179,9 @@ assert.equal(
 assert.equal(BigInt(cut.Escrow), BigInt(cfg.l1Escrow), "historical Hub custody differs");
 const escrow = byAddress(cut.L1, cfg.l1Escrow);
 const uint = (acct, key) => BigInt(acct.Words[key]);
-for (const [key, capacity] of trees) {
-  const word = uint(hub, key);
-  assert.equal(BigInt.asUintN(64, word), capacity, "L1 Outbox capacity");
-  assert.equal(BigInt.asUintN(64, word >> 64n), 0n, "in-flight L1 messages");
-}
+const tree = uint(hub, treeKey);
+assert.equal(BigInt.asUintN(64, tree), BigInt(b.EpochCapacity), "L1 Outbox capacity");
+assert.equal(BigInt.asUintN(64, tree >> 64n), 0n, "in-flight L1 messages");
 assert.equal(uint(escrow, escrowFee), 0n, "existing fee locks");
 const ledger = byAddress(cut.L2, a.L2FeeLedger);
 assert.equal(uint(ledger, earned), 0n);

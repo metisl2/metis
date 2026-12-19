@@ -540,7 +540,7 @@ fn current_range_matches_native_blob_and_solidity_record() -> anyhow::Result<()>
 }
 
 #[test]
-fn deferred_profiles_bind_five_signed_records() -> anyhow::Result<()> {
+fn backlog_ranges_bind_five_signed_records() -> anyhow::Result<()> {
     use alloy_primitives::B256;
     use alloy_sol_types::SolValue;
     use metis_da_blob::manifest::{BatchManifest, ReplayAccumulator};
@@ -550,15 +550,15 @@ fn deferred_profiles_bind_five_signed_records() -> anyhow::Result<()> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/testvectors");
     let archive = std::process::Command::new("gzip")
         .arg("-dc")
-        .arg(dir.join("requests/TestDeferredHubUpgrades.json.gz"))
+        .arg(dir.join("requests/TestHubBacklogAcrossConsensusOnlyResults.json.gz"))
         .output()?;
     anyhow::ensure!(
         archive.status.success(),
-        "could not read signed upgrade history"
+        "could not read signed backlog history"
     );
     let history: Value = serde_json::from_slice(&archive.stdout)?;
     let fixture: Value =
-        serde_json::from_slice(&std::fs::read(dir.join("da/deferred-profiles.json"))?)?;
+        serde_json::from_slice(&std::fs::read(dir.join("da/backlog-ranges.json"))?)?;
     let profile: Value = serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
     let domain = BlockIDDomain(Hash(
         profile["BlockIDDomain"]
@@ -573,10 +573,15 @@ fn deferred_profiles_bind_five_signed_records() -> anyhow::Result<()> {
         .parse()?;
     let ranges = fixture["Ranges"].as_array().unwrap();
     assert_eq!(ranges.len(), 3);
-    for (i, (range, (first, last))) in ranges.iter().zip([(1, 1), (2, 2), (3, 5)]).enumerate() {
+    assert_eq!(fixture["Profiles"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        fixture["Profiles"][0]["profile"],
+        profile["ProtocolProfileID"]
+    );
+    for (range, (first, last)) in ranges.iter().zip([(1, 1), (2, 2), (3, 5)]) {
         use metis_protocol::normal::ReplayRecord;
         let expected_profile: B256 =
-            serde_json::from_value(fixture["Profiles"][i]["profile"].clone())?;
+            serde_json::from_value(fixture["Profiles"][0]["profile"].clone())?;
         let manifest =
             BatchManifest::abi_decode_validate(&hex::decode(range["Manifest"].as_str().unwrap())?)?;
         assert_eq!(
@@ -594,12 +599,19 @@ fn deferred_profiles_bind_five_signed_records() -> anyhow::Result<()> {
                     .as_str()
                     .unwrap(),
             )?;
-            assert_eq!(
-                ReplayRecord::decode_canonical(&record)?
-                    .open
-                    .protocol_profile,
-                expected_profile.0
-            );
+            let signed = ReplayRecord::decode_canonical(&record)?;
+            assert_eq!(signed.open.protocol_profile, expected_profile.0);
+            if h == 4 {
+                use tree_hash::TreeHash;
+                let mut changed = signed.replay_inputs();
+                changed.open.protocol_profile[0] ^= 1;
+                changed.body.open_root = changed.open.tree_hash_root().0;
+                changed.header.body_root = changed.body.root();
+                assert_eq!(
+                    replay.push_replay(&changed).unwrap_err().to_string(),
+                    "record context differs from batch profile or header"
+                );
+            }
             replay.push(&record)?;
         }
         assert_eq!(replay.finish()?, manifest.replayCommitment);

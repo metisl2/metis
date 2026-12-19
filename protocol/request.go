@@ -21,8 +21,8 @@ const (
 	KeyRevealRequestType byte = 0x72
 )
 
-// RequestHubAddress is fixed by the native protocol profiles. Hub upgrades
-// replace the implementation at this address while request identities hold.
+// RequestHubAddress is fixed by the native protocol profiles. A future hard
+// fork must preserve this address and the identities of pending requests.
 func RequestHubAddress() common.Address { return requestHubAddress }
 
 func ValidRequestKind(k RequestKind) bool {
@@ -78,7 +78,6 @@ func (r HubRequest) ID(hub common.Address) common.Hash {
 
 var RequestSchema = func() (schema [32]byte) { copy(schema[:], "METIS_REQUEST_KEY_REVEAL"); return }()
 
-var InitialRequestSchema = func() (schema [32]byte) { copy(schema[:], "METIS_REQUEST_INITIAL"); return }()
 var prefixArgs = abi.Arguments{{Type: abiType("bytes[]", nil)}}
 var requestArgs = abi.Arguments{{Type: abiType("tuple", []abi.ArgumentMarshaling{
 	{Name: "schema", Type: "bytes32"}, {Name: "instance", Type: "bytes32"},
@@ -95,10 +94,8 @@ func abiType(name string, fields []abi.ArgumentMarshaling) abi.Type {
 	return t
 }
 
-// DecodeRequestPrefix validates the ABI framing, including offsets and padding,
-// and checks the item schema at its enqueue height. A zero activation uses the
-// current schema from Genesis.
-func DecodeRequestPrefix(data []byte, currentSchemaFrom uint64) ([]HubRequest, error) {
+// DecodeRequestPrefix validates the ABI framing, including offsets and padding.
+func DecodeRequestPrefix(data []byte) ([]HubRequest, error) {
 	if len(data) > MaxHubPrefixBytes {
 		return nil, errors.New("hub output exceeds byte budget")
 	}
@@ -116,7 +113,7 @@ func DecodeRequestPrefix(data []byte, currentSchemaFrom uint64) ([]HubRequest, e
 	}
 	out := make([]HubRequest, len(raw))
 	for i, item := range raw {
-		out[i], err = DecodeHubItem(item, currentSchemaFrom)
+		out[i], err = DecodeHubItem(item)
 		if err != nil {
 			return nil, err
 		}
@@ -134,7 +131,7 @@ type DepositResolution struct {
 }
 
 func (r HubRequest) validFields() bool {
-	if r.Schema != RequestSchema && r.Schema != InitialRequestSchema || !ValidRequestKind(r.Kind) {
+	if r.Schema != RequestSchema || !ValidRequestKind(r.Kind) {
 		return false
 	}
 	switch r.Kind {
@@ -180,16 +177,9 @@ func DecodeStoredRequest(item [HubItemBytes]byte) (HubRequest, error) {
 	return r, nil
 }
 
-func DecodeHubItem(item []byte, currentSchemaFrom uint64) (HubRequest, error) {
+func DecodeHubItem(item []byte) (HubRequest, error) {
 	if len(item) != HubItemBytes {
 		return HubRequest{}, errors.New("invalid Hub item length")
 	}
-	r, err := DecodeStoredRequest([HubItemBytes]byte(item))
-	if err != nil {
-		return HubRequest{}, err
-	}
-	if (r.Schema == InitialRequestSchema) != (r.EnqueuedHeight < currentSchemaFrom) {
-		return HubRequest{}, errors.New("request Schema differs from enqueue profile")
-	}
-	return r, nil
+	return DecodeStoredRequest([HubItemBytes]byte(item))
 }

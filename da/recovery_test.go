@@ -289,6 +289,49 @@ func TestDeadlineAndPreparedRestart(t *testing.T) {
 	}
 }
 
+// Exercise a source boundary without introducing a second network profile.
+// Collection receives installed records, so only structural commitments are needed here.
+func TestCollectionSourceBoundary(t *testing.T) {
+	raw, heads := mixedRecords(t)
+	r, err := protocol.DecodeRecord(raw[2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, execution := r.Open.ProtocolProfile, r.Open.ExecutionProfile
+	r.Open.ProtocolProfile[0] ^= 1
+	r.Body.OpenRoot, err = protocol.HashTreeRoot(&r.Open)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Header.BodyRoot, err = protocol.HashTreeRoot(&r.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw[2], err = protocol.MarshalSSZ(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := OpenArchive(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+	v, err := jsonfile.Read[struct{ BlockDomain common.Hash }]("../spec/testvectors/da/segment/manifest.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	schedule := func(h uint64) (common.Hash, common.Hash) {
+		if h == 1 {
+			return source, execution
+		}
+		return r.Open.ProtocolProfile, execution
+	}
+	p, err := a.Collect(t.Context(), heads[0], SettlementTarget{}, protocol.BlockIDDomain(v.BlockDomain), CollectionPolicy{Through: 2, MaxWait: time.Minute}, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }, schedule)
+	if err != nil || p.Manifest.EndHeight != 1 {
+		t.Fatal("collection crossed source boundary", p.Manifest.EndHeight, err)
+	}
+}
+
 func TestPreparedCoverageAndBlockedSource(t *testing.T) {
 	raw, heads := mixedRecords(t)
 	v, err := jsonfile.Read[struct {

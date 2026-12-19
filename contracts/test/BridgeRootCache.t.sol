@@ -120,6 +120,11 @@ contract BridgeRootCacheTest is Test {
         assertEq(ledger.totalEarnedETHWei(), message.sourceFee.amountWei);
         assertTrue(vm.revertToState(beforeDelivery));
 
+        batch.roots[0].authenticationEvidence = bytes.concat(abi.encode(proof), hex"00");
+        vm.expectRevert(GenericDelivery.InvalidDelivery.selector);
+        dispatcher.executeMessages(batch);
+        batch.roots[0].authenticationEvidence = abi.encode(proof);
+
         // A public sender delivers the batch while the callback completes the Fee Ledger handover.
         vm.prank(sender);
         dispatcher.executeMessages(batch);
@@ -127,6 +132,7 @@ contract BridgeRootCacheTest is Test {
         assertEq(uint8(dispatcher.outcomes(id)), uint8(Outcome.Succeeded));
         assertEq(ledger.totalEarnedETHWei(), message.sourceFee.amountWei);
 
+        batch.roots[0].authenticationEvidence = "";
         vm.recordLogs();
         vm.prank(successor);
         dispatcher.execute(root, proof, envelope, aux);
@@ -136,6 +142,8 @@ contract BridgeRootCacheTest is Test {
         assertEq(vm.getRecordedLogs().length, 0);
         assertEq(ledger.totalEarnedETHWei(), message.sourceFee.amountWei);
         aux[0] ^= bytes32(uint256(1));
+        vm.expectRevert(EpochIMT.InvalidRange.selector);
+        dispatcher.executeMessages(batch);
         vm.expectRevert(EpochIMT.InvalidRange.selector);
         dispatcher.execute(root, proof, envelope, aux);
 

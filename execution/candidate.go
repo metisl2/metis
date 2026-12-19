@@ -105,20 +105,20 @@ func MeterDA(tx *types.Transaction) (uint64, error) {
 type NormalContext struct {
 	AfterTransactions func(types.Transactions, types.Receipts) error
 	TraceSystemCall   func(SystemCall)
-	Forks             HubForks
+	HubCodeHash       common.Hash
 	PenaltyGwei       uint64
 	ExecutionGenesis  uint64
 	Withdrawals       types.Withdrawals
 	Fees
 	Hub, Escrow, Origin common.Address
 	Outbox              common.Address
-	protocol.OutboxSchedule
-	Consume            func([]protocol.HubRequest) (native.EndBlockResolution, error)
-	EscrowCodeHash     common.Hash
-	KeyReveals         []protocol.KeyRevealCommitment
-	KeyRevealWitnesses []protocol.KeyRevealSidecar
-	OriginStorageRoot  common.Hash
-	ParentProjection   []byte
+	OutboxDomain        common.Hash
+	Consume             func([]protocol.HubRequest) (native.EndBlockResolution, error)
+	EscrowCodeHash      common.Hash
+	KeyReveals          []protocol.KeyRevealCommitment
+	KeyRevealWitnesses  []protocol.KeyRevealSidecar
+	OriginStorageRoot   common.Hash
+	ParentProjection    []byte
 }
 
 type Candidate struct {
@@ -267,7 +267,7 @@ func (candidate *Candidate) exportOutbox(evm *vm.EVM, frozen NormalContext, post
 		return fmt.Errorf("export Outbox checkpoint: %w", err)
 	}
 	if !bytes.Equal(raw, make([]byte, 96)) {
-		candidate.Outbox, err = protocol.ParseOutboxRequest(raw, frozen.OutboxDomainAt(evm.Context.BlockNumber.Uint64()))
+		candidate.Outbox, err = protocol.ParseOutboxRequest(raw, frozen.OutboxDomain)
 		if err != nil {
 			return err
 		}
@@ -293,7 +293,7 @@ func (candidate *Candidate) endBlock(evm *vm.EVM, frozen NormalContext, post uin
 	if err != nil {
 		return fmt.Errorf("export Hub prefix: %w", err)
 	}
-	requests, err := protocol.DecodeRequestPrefix(prefix, frozen.Forks.Heights[FinalHubRelease-1])
+	requests, err := protocol.DecodeRequestPrefix(prefix)
 	if err != nil {
 		return err
 	}
@@ -463,18 +463,14 @@ func beforeOrigin(ctx context.Context, chain core.ChainContext, parent, h *types
 	if db.GetStorageRoot(frozen.Origin) != frozen.OriginStorageRoot {
 		return nil, errors.New("L1Origin differs from authenticated parent mirror")
 	}
-	parentH := uint64(0)
-	if parent.SlotNumber != nil {
-		parentH = *parent.SlotNumber
-	}
 	db.Prepare(evm.GetRules(), params.SystemAddress, h.Coinbase, &frozen.Hub, nil, nil)
 	db.SetTxContext(common.Hash{}, 0, 0)
-	if err := frozen.Forks.apply(db, frozen.Hub, parentH, *h.SlotNumber); err != nil {
+	if err := frozen.verifyHub(db); err != nil {
 		return nil, err
 	}
-	forkAccess := db.Finalise(evm.GetRules())
+	hubAccess := db.Finalise(evm.GetRules())
 	accesses := core.PreExecution(ctx, h.ParentBeaconRoot, parent, chain.Config(), evm, h.Number, h.Time)
-	accesses.Merge(forkAccess)
+	accesses.Merge(hubAccess)
 	penalty := new(uint256.Int).Mul(uint256.NewInt(frozen.PenaltyGwei), uint256.NewInt(params.GWei))
 	if !penalty.IsZero() {
 		db.Prepare(evm.GetRules(), common.Address{}, common.Address{}, nil, nil, nil)

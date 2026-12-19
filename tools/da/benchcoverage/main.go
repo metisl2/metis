@@ -148,7 +148,13 @@ func run(label, artifactRoot string, limit uint32) {
 	network, instance, profile, historyID := h(1), h(2), h(3), h(4)
 	hist := deploy(hr, network, instance, profile, ^uint64(0), uint64(32))
 	verf := deploy(ver)
-	impl := deploy(set, hist, verf, h(0), h(0), uint64(0), h(0))
+	var impl common.Address
+	if old {
+		// The pinned baseline also takes a successor domain and activation height.
+		impl = deploy(set, hist, verf, h(0), h(0), uint64(0), h(0))
+	} else {
+		impl = deploy(set, hist, verf, h(0), h(0))
+	}
 	gen := anchor{h(10), h(11), h(12), h(13)}
 	parent := state{0, gen.ConsensusBlockID, gen.ConsensusStateRoot, 0, gen.ExecutionBlockHash, gen.ExecutionStateRoot, outbox{}}
 	post := state{1, h(14), h(15), 0, gen.ExecutionBlockHash, gen.ExecutionStateRoot, outbox{}}

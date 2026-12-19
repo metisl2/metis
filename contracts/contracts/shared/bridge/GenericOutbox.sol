@@ -26,11 +26,9 @@ import {AssetRoute} from "./AssetMappingRegistry.sol";
 import {AssetOperation, AssetDisposition} from "./AssetDisposition.sol";
 import {StorageSlot} from "@openzeppelin/contracts/utils/StorageSlot.sol";
 
-import {OutboxInstances, InstanceTransition} from "./OutboxInstances.sol";
-
 /// @notice Appends canonical Generic and asset messages to source-domain epoch trees and accounts for fees and
 ///         principal.
-abstract contract GenericOutbox is OutboxInstances, ReentrancyGuardTransient, AssetEndpoint {
+abstract contract GenericOutbox is ReentrancyGuardTransient, AssetEndpoint {
     using EpochIMT for EpochIMT.Tree;
 
     /// @notice Bridge direction of this source.
@@ -39,6 +37,11 @@ abstract contract GenericOutbox is OutboxInstances, ReentrancyGuardTransient, As
     uint64 public immutable maxTargetGas;
     /// @notice Maximum Generic payload calldata length in bytes.
     uint64 public immutable maxDataBytes;
+
+    /// @notice Source domain for all epochs.
+    bytes32 public immutable sourceDomain;
+    /// @notice Outbox instance bound to this domain.
+    bytes32 public immutable outboxInstance;
 
     mapping(bytes32 => bool) internal enabled;
     mapping(bytes32 => bool) internal hasEnabledAsset;
@@ -84,22 +87,18 @@ abstract contract GenericOutbox is OutboxInstances, ReentrancyGuardTransient, As
     error InvalidSend();
 
     /// @notice Configure the local source domain and Generic message limits.
-    /// @param descriptor Primary source descriptor.
+    /// @param descriptor Source descriptor.
     /// @param maxTargetGas_ Maximum execution gas a new Generic envelope may request at target CALL entry.
     /// @param maxDataBytes_ Maximum length of Generic target calldata.
-    /// @param transition Optional successor Outbox schedule.
-    constructor(
-        B.SourceDomain memory descriptor,
-        uint64 maxTargetGas_,
-        uint64 maxDataBytes_,
-        InstanceTransition memory transition
-    ) OutboxInstances(descriptor, transition) {
+    constructor(B.SourceDomain memory descriptor, uint64 maxTargetGas_, uint64 maxDataBytes_) {
         require(
             descriptor.sourceChainId == block.chainid && descriptor.outboxInstanceId != 0
                 && descriptor.sourceNetworkInstanceId != 0 && descriptor.targetNetworkInstanceId != 0
                 && descriptor.messageVersion != 0 && descriptor.commitmentVersion != 0 && maxTargetGas_ != 0,
             InvalidSend()
         );
+        sourceDomain = B.domain(descriptor);
+        outboxInstance = descriptor.outboxInstanceId;
         direction = descriptor.direction;
         maxTargetGas = maxTargetGas_;
         maxDataBytes = maxDataBytes_;
@@ -111,44 +110,21 @@ abstract contract GenericOutbox is OutboxInstances, ReentrancyGuardTransient, As
         emit SendingPaused(paused);
     }
 
-    /// @notice Return the source domain selected at the current execution block.
-    /// @return Primary or successor domain.
-    function sourceDomain() public view returns (bytes32) {
-        return activationBlock != 0 && block.number >= activationBlock ? successorDomain : primaryDomain;
-    }
-
-    /// @notice Return the Outbox instance selected at the current execution block.
-    /// @return Active Outbox instance identifier.
-    function outboxInstance() external view returns (bytes32) {
-        return _instance(sourceDomain());
-    }
-
     /// @notice Report whether Generic sending was enabled for the current domain.
     /// @dev Sending also requires the separate pause to be clear.
     /// @return Whether Generic sending was enabled.
     function sendEnabled() public view returns (bool) {
-        return enabled[sourceDomain()];
+        return enabled[sourceDomain];
     }
 
-    /// @dev Initialize each configured domain's tree with its own epoch capacity.
-    function _initializeTrees(uint64 capacity) internal {
-        EpochIMT.treeAt(primaryDomain).initialize(capacity, 0);
-        if (successorDomain != 0) EpochIMT.treeAt(successorDomain).initialize(successorCapacity, 0);
+    /// @dev Initialize the source tree with a fixed epoch capacity.
+    function _initializeTree(uint64 capacity) internal {
+        EpochIMT.treeAt(sourceDomain).initialize(capacity, 0);
     }
 
-    /// @dev Require a configured domain that has not closed at the scheduled transition.
-    function _requireOpenForPreparation(bytes32 domain) private view {
-        _instance(domain);
-        require(domain != primaryDomain || activationBlock == 0 || block.number < activationBlock, InvalidSend());
-    }
-
-    /// @dev Permanently enable Generic sending, with the successor enabled before the primary when scheduled.
+    /// @dev Permanently enable Generic sending for the source domain.
     function _enableGeneric(bytes32 domain) internal {
-        _requireOpenForPreparation(domain);
-        require(
-            !enabled[domain] && (domain != primaryDomain || successorDomain == 0 || enabled[successorDomain]),
-            InvalidSend()
-        );
+        require(domain == sourceDomain && !enabled[domain], InvalidSend());
         enabled[domain] = true;
     }
 
@@ -159,31 +135,26 @@ abstract contract GenericOutbox is OutboxInstances, ReentrancyGuardTransient, As
         baseFee = base;
         bytePrice = perByte;
         gasPrice = perGas;
-        emit FeeConfigUpdated(sourceDomain(), feeVersion, base, perByte, perGas);
+        emit FeeConfigUpdated(sourceDomain, feeVersion, base, perByte, perGas);
     }
 
     /// @notice Read the latest tree commitment for the current domain.
     /// @return root Current epoch root.
     /// @return globalCount Number of leaves appended across all epochs of this domain.
     function checkpoint() external view returns (bytes32 root, uint64 globalCount) {
-        EpochIMT.Tree storage tree = EpochIMT.treeAt(sourceDomain());
+        EpochIMT.Tree storage tree = EpochIMT.treeAt(sourceDomain);
         return (tree.root, tree.globalCount);
     }
 
-    /// @notice Read the tree commitment and capacity for a configured domain, including its scheduled closure.
-    /// @param domain Primary or successor source domain.
+    /// @notice Read the tree commitment and capacity for the source domain.
+    /// @param domain Source domain.
     /// @return root Current epoch root for the domain.
     /// @return globalCount Number of leaves across all epochs for the domain.
     /// @return capacity Maximum leaves in an epoch.
-    /// @return closesAt First closed execution block, or zero if unscheduled.
-    function checkpointFor(bytes32 domain)
-        external
-        view
-        returns (bytes32 root, uint64 globalCount, uint64 capacity, uint64 closesAt)
-    {
-        _instance(domain);
+    function checkpointFor(bytes32 domain) external view returns (bytes32 root, uint64 globalCount, uint64 capacity) {
+        require(domain == sourceDomain, InvalidSend());
         EpochIMT.Tree storage tree = EpochIMT.treeAt(domain);
-        return (tree.root, tree.globalCount, tree.capacity, domain == primaryDomain ? activationBlock : 0);
+        return (tree.root, tree.globalCount, tree.capacity);
     }
 
     /// @notice Read a sealed epoch root for the supplied domain.
@@ -191,7 +162,7 @@ abstract contract GenericOutbox is OutboxInstances, ReentrancyGuardTransient, As
     /// @param epoch Index of an already sealed epoch.
     /// @return Historical epoch root.
     function sealedRoot(bytes32 domain, uint64 epoch) external view returns (bytes32) {
-        _instance(domain);
+        require(domain == sourceDomain, InvalidSend());
         EpochIMT.Tree storage tree = EpochIMT.treeAt(domain);
         require(tree.globalCount != 0 && epoch < (tree.globalCount - 1) / tree.capacity, InvalidSend());
         return tree.sealedRoots[epoch];
@@ -220,7 +191,7 @@ abstract contract GenericOutbox is OutboxInstances, ReentrancyGuardTransient, As
     {
         B.Envelope memory e = _genericEnvelope(target, data, targetGasLimit);
         return (
-            sourceDomain(),
+            sourceDomain,
             e.sourceFee.amountWei,
             e.sourceFee.feeVersion,
             e.sourceFee.canonicalMessageBytes,
@@ -239,8 +210,8 @@ abstract contract GenericOutbox is OutboxInstances, ReentrancyGuardTransient, As
             InvalidSend()
         );
         e = B.Envelope(
-            sourceDomain(),
-            EpochIMT.treeAt(sourceDomain()).globalCount,
+            sourceDomain,
+            EpochIMT.treeAt(sourceDomain).globalCount,
             msg.sender,
             B.MessageType.GenericCall,
             B.SourceFee(feeVersion, baseFee, 0, 0),
@@ -274,8 +245,7 @@ abstract contract GenericOutbox is OutboxInstances, ReentrancyGuardTransient, As
         uint64 expectedFeeVersion
     ) external payable nonReentrant returns (bytes32 id) {
         require(
-            sendEnabled() && !sendingPaused && expectedSourceDomain == sourceDomain()
-                && expectedFeeVersion == feeVersion,
+            sendEnabled() && !sendingPaused && expectedSourceDomain == sourceDomain && expectedFeeVersion == feeVersion,
             InvalidSend()
         );
         B.Envelope memory e = _genericEnvelope(target, data, targetGasLimit);
@@ -315,16 +285,13 @@ abstract contract GenericOutbox is OutboxInstances, ReentrancyGuardTransient, As
     /// @param commitment Approved mapping commitment.
     event AssetSendEnabled(bytes32 indexed domain, bytes32 indexed asset, uint32 indexed version, bytes32 commitment);
 
-    /// @dev Enable an asset mapping after its remote commitment matches the local route and any scheduled successor.
+    /// @dev Enable an asset mapping after its remote commitment matches the local route.
     function _enableAsset(bytes32 domain, bytes32 asset, uint32 version, bytes32 commitment) internal {
-        _requireOpenForPreparation(domain);
+        require(domain == sourceDomain, InvalidSend());
         AssetRoute memory r = _registry().route(asset, version);
         require(
             r.commitment == commitment && r.directions & (uint8(1) << uint8(direction)) != 0
-                && _assetEnabledSlot(domain, asset, version).value == 0
-                && (domain != primaryDomain
-                    || successorDomain == 0
-                    || _assetEnabledSlot(successorDomain, asset, version).value == commitment),
+                && _assetEnabledSlot(domain, asset, version).value == 0,
             InvalidSend()
         );
         _assetEnabledSlot(domain, asset, version).value = commitment;
@@ -351,8 +318,8 @@ abstract contract GenericOutbox is OutboxInstances, ReentrancyGuardTransient, As
             InvalidSend()
         );
         e = B.Envelope(
-            sourceDomain(),
-            EpochIMT.treeAt(sourceDomain()).globalCount,
+            sourceDomain,
+            EpochIMT.treeAt(sourceDomain).globalCount,
             msg.sender,
             B.MessageType.AssetTransfer,
             B.SourceFee(feeVersion, baseFee, 0, 0),
@@ -375,7 +342,7 @@ abstract contract GenericOutbox is OutboxInstances, ReentrancyGuardTransient, As
     {
         B.AssetTransfer memory a = B.AssetTransfer(assetId, version, direction, 1, address(this), address(this));
         AssetRoute memory r = _checkedRoute(a);
-        return (sourceDomain(), r.commitment, _assetEnvelope(a, r).sourceFee);
+        return (sourceDomain, r.commitment, _assetEnvelope(a, r).sourceFee);
     }
 
     /// @notice Lock or burn exact source principal, pay the source fee and append an asset message.
@@ -398,13 +365,13 @@ abstract contract GenericOutbox is OutboxInstances, ReentrancyGuardTransient, As
         uint64 expectedFeeVersion
     ) external payable nonReentrant returns (bytes32 id) {
         require(
-            !sendingPaused && expectedSourceDomain == sourceDomain() && expectedFeeVersion == feeVersion, InvalidSend()
+            !sendingPaused && expectedSourceDomain == sourceDomain && expectedFeeVersion == feeVersion, InvalidSend()
         );
         B.AssetTransfer memory a = B.AssetTransfer(assetId, version, direction, amount, recipient, refundRecipient);
         AssetRoute memory r = _checkedRoute(a);
         require(
-            _assetEnabledSlot(sourceDomain(), assetId, version).value == r.commitment
-                && StorageSlot.getBytes32Slot(closureSlot(sourceDomain(), assetId, version)).value == 0,
+            _assetEnabledSlot(sourceDomain, assetId, version).value == r.commitment
+                && StorageSlot.getBytes32Slot(closureSlot(sourceDomain, assetId, version)).value == 0,
             InvalidSend()
         );
 
@@ -426,23 +393,21 @@ abstract contract GenericOutbox is OutboxInstances, ReentrancyGuardTransient, As
 
     /// @dev Commit the next nonce as the closure cutoff, requiring a live compatible replacement for Metis-to-Ethereum.
     function _closeAssetSending(bytes32 domain, bytes32 asset, uint32 version, uint32 successor) internal {
-        bytes32 active = sourceDomain();
-        require(domain == active || domain == primaryDomain, InvalidSend());
+        require(domain == sourceDomain, InvalidSend());
         AssetRoute memory r = _registry().route(asset, version);
         StorageSlot.Bytes32Slot storage closed = StorageSlot.getBytes32Slot(closureSlot(domain, asset, version));
         require(_assetEnabledSlot(domain, asset, version).value == r.commitment && closed.value == 0, InvalidSend());
         if (direction == B.Direction.MetisToEthereum) {
             AssetRoute memory replacement = _registry().route(asset, successor);
             require(
-                (domain != active || successor != version) && replacement.token == r.token
-                    && replacement.l1Escrow == r.l1Escrow
-                    && _assetEnabledSlot(active, asset, successor).value == replacement.commitment
-                    && StorageSlot.getBytes32Slot(closureSlot(active, asset, successor)).value == 0,
+                successor != version && replacement.token == r.token && replacement.l1Escrow == r.l1Escrow
+                    && _assetEnabledSlot(domain, asset, successor).value == replacement.commitment
+                    && StorageSlot.getBytes32Slot(closureSlot(domain, asset, successor)).value == 0,
                 InvalidSend()
             );
         }
         RetirementBoundary memory boundary = RetirementBoundary(
-            domain, _instance(domain), asset, version, r.commitment, direction, EpochIMT.treeAt(domain).globalCount
+            domain, outboxInstance, asset, version, r.commitment, direction, EpochIMT.treeAt(domain).globalCount
         );
         closed.value = boundaryID(boundary);
         emit AssetSendingClosed(closed.value, boundary);

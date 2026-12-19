@@ -34,7 +34,7 @@ func TestHistoricalOutboxOpening(t *testing.T) {
 	}{
 		{"active full epoch", 3, 3, false},
 		{"sealed epoch", 6, 3, true},
-		{"closed partial epoch", 2, 2, false},
+		{"current partial epoch", 2, 2, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := bridge.RootIdentity{SourceDomain: common.Hash{1}, EpochCapacity: 3, EpochCount: tc.rootCount,
@@ -173,7 +173,7 @@ func TestHistoricalOutboxArchiveFallback(t *testing.T) {
 	primary, unavailable := serve(errors.New("pruned state"))
 	archive, available := serve(nil)
 	bundle := demandBundle{accepted: post, outbox: outbox, outboxCode: code}
-	if _, err := bundle.openHistorical(t.Context(), proofConfig{RPC: primary, ArchiveRPC: archive}, id, 6, true); err != nil || unavailable.calls.Load() != 1 || available.calls.Load() != 1 {
+	if _, err := bundle.openHistorical(t.Context(), proofConfig{RPC: primary, ArchiveRPC: archive}, id, 6); err != nil || unavailable.calls.Load() != 1 || available.calls.Load() != 1 {
 		t.Fatalf("primary %d, Archive %d: %v", unavailable.calls.Load(), available.calls.Load(), err)
 	}
 }

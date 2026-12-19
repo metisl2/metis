@@ -18,8 +18,6 @@ pub struct ReplayContext<'a> {
     pub instance: B256,
     pub chain_id: u64,
     pub execution_genesis: u64,
-    pub upgrades: [u64; 2],
-    pub release_code: &'a [Bytes],
     pub publication_plan: B256,
     pub updated_source: Option<[u8; 32]>,
     pub projection: Option<&'a [u8; 192]>,
@@ -120,12 +118,10 @@ impl<'a> ReplayWitness<'a> {
             mut native,
         } = self;
         let profile: Profile = serde_json::from_str(include_str!("../../../genesis/profile.json"))?;
-        let (protocol_profile, execution_profile) =
-            profile.profiles_at(context.upgrades, record.header.height);
         let identity = ReplayIdentity {
             instance: context.instance.0,
-            protocol_profile: protocol_profile.0,
-            execution_profile: execution_profile.0,
+            protocol_profile: profile.protocol.0,
+            execution_profile: profile.id.0,
         };
         let bidder = |bid: &Bid| native.bidder(bid, record.open.open_time);
         let auth = if let Some(signed) = signed {
@@ -243,7 +239,7 @@ impl<'a> ReplayWitness<'a> {
             prev = Some(ty);
             match ty {
                 metis_protocol::hub::REQUEST_TYPE => {
-                    items = metis_protocol::hub::decode_prefix(data, context.upgrades[1])?
+                    items = metis_protocol::hub::decode_prefix(data)?
                 }
                 metis_protocol::bridge::OUTBOX_REQUEST_TYPE => {
                     checkpoint = metis_protocol::bridge::checkpoint(
@@ -315,8 +311,6 @@ impl<'a> ReplayWitness<'a> {
                 execution_genesis: context.execution_genesis,
                 da_price: context.da_price,
                 penalty_gwei,
-                upgrades: context.upgrades,
-                release_code: context.release_code,
                 projection: context.projection,
                 origin_storage_root: context.origin_storage_root,
                 withdrawals: &effects.withdrawals,
@@ -339,21 +333,6 @@ impl<'a> ReplayWitness<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
-pub struct OutboxSchedule {
-    pub initial: B256,
-    pub successor: Option<(u64, B256)>,
-}
-
-impl OutboxSchedule {
-    pub fn at(self, height: u64) -> B256 {
-        match self.successor {
-            Some((activation, next)) if height >= activation => next,
-            _ => self.initial,
-        }
-    }
-}
-
 /// Identity fields from the operator-selected Genesis manifest.
 #[derive(Clone, Copy, serde::Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -363,19 +342,16 @@ pub struct GenesisIdentity {
     pub chain_id: u64,
     #[serde(rename = "ExecutionProfileID")]
     pub execution_profile: B256,
-    #[serde(default, rename = "HubUpgrades")]
-    pub upgrades: [u64; 2],
 }
 
 /// Source and common-head cursor for sequential replay from an approved Genesis.
 pub struct RangeReplay {
-    outbox_schedule: Option<OutboxSchedule>,
+    outbox_domain: Option<B256>,
     outbox: Option<metis_protocol::bridge::Checkpoint>,
     head: metis_protocol::normal::Head,
     instance: B256,
     chain_id: u64,
     execution_genesis: u64,
-    upgrades: [u64; 2],
     authority: serde_json::Value,
     published: metis_protocol::l1::Anchor,
     pending: Option<metis_protocol::l1::Anchor>,
@@ -389,7 +365,7 @@ impl RangeReplay {
     pub fn from_genesis(
         head: metis_protocol::normal::Head,
         identity: GenesisIdentity,
-        outbox_schedule: Option<OutboxSchedule>,
+        outbox_domain: Option<B256>,
         authority: serde_json::Value,
         evidence: &serde_json::Value,
     ) -> Result<Self> {
@@ -407,18 +383,10 @@ impl RangeReplay {
             identity.execution_profile == profile.id,
             "unsupported Genesis execution profile"
         );
-        ensure!(
-            identity.upgrades == [0, 0]
-                || (identity.upgrades[0] > 0 && identity.upgrades[0] < identity.upgrades[1]),
-            "unordered Hub upgrades"
-        );
-        let (protocol_profile, execution_profile) = profile.profiles_at(identity.upgrades, 0);
         let header = GenesisHeader {
             instance: identity.instance.0,
-            protocol_profile: protocol_profile.0,
-            execution_profile: execution_profile.0,
-            hub_upgrades: identity.upgrades.to_vec().try_into()?,
-            hub_code_hashes: profile.hub_hashes.map(|hash| hash.0).to_vec().try_into()?,
+            protocol_profile: profile.protocol.0,
+            execution_profile: profile.id.0,
             h: head.h,
             e: head.e,
             chain_id: identity.chain_id,
@@ -433,12 +401,11 @@ impl RangeReplay {
         let ethereum_genesis = serde_json::from_value(authority["genesis"].clone())?;
         Ok(Self {
             execution_genesis: head.e,
-            outbox_schedule,
+            outbox_domain,
             outbox: None,
             head,
             instance: identity.instance,
             chain_id: identity.chain_id,
-            upgrades: identity.upgrades,
             authority,
             published,
             pending: None,
@@ -463,7 +430,6 @@ impl RangeReplay {
         witness: &[u8],
         header: &[u8],
         requests: &[Bytes],
-        release_code: &[Bytes],
         history: Option<&serde_json::Value>,
     ) -> Result<Option<super::normal::Public>> {
         let signed = ReplayRecord::decode_canonical(raw)?;
@@ -473,7 +439,6 @@ impl RangeReplay {
             witness,
             header,
             requests,
-            release_code,
             history,
         )?;
         Ok(public)
@@ -488,18 +453,9 @@ impl RangeReplay {
         witness: &[u8],
         header: &[u8],
         requests: &[Bytes],
-        release_code: &[Bytes],
         history: Option<&serde_json::Value>,
     ) -> Result<(Option<super::normal::Public>, Vec<[u8; 32]>)> {
-        self.advance_inputs(
-            input,
-            None,
-            witness,
-            header,
-            requests,
-            release_code,
-            history,
-        )
+        self.advance_inputs(input, None, witness, header, requests, history)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -510,7 +466,6 @@ impl RangeReplay {
         witness: &[u8],
         header: &[u8],
         requests: &[Bytes],
-        release_code: &[Bytes],
         history: Option<&serde_json::Value>,
     ) -> Result<(Option<super::normal::Public>, Vec<[u8; 32]>)> {
         let replay = ReplayWitness::open(&self.head, self.instance, witness)?;
@@ -544,14 +499,10 @@ impl RangeReplay {
         let (head, output, auth) = replay.verify(
             &self.head,
             ReplayContext {
-                outbox_domain: self
-                    .outbox_schedule
-                    .map(|s| s.at(self.head.e.saturating_add(1))),
+                outbox_domain: self.outbox_domain,
                 instance: self.instance,
                 chain_id: self.chain_id,
                 execution_genesis: self.execution_genesis,
-                upgrades: self.upgrades,
-                release_code,
                 publication_plan: plan.into(),
                 updated_source: (parent != plan).then_some(plan),
                 projection: (self.applied != parent).then_some(&projection),

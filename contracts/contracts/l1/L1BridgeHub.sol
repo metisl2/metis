@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
-import {InstanceTransition} from "../shared/bridge/OutboxInstances.sol";
 import {AssetMappingRegistry} from "../shared/bridge/AssetMappingRegistry.sol";
 import {AssetDisposition} from "../shared/bridge/AssetDisposition.sol";
 import {assetPreparationSlot} from "../shared/bridge/AssetEndpoint.sol";
@@ -9,7 +8,7 @@ import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/acces
 import {GenericOutbox} from "../shared/bridge/GenericOutbox.sol";
 import {BridgeCodec as B} from "../shared/bridge/BridgeCodec.sol";
 import {EpochIMT} from "../shared/proofs/EpochIMT.sol";
-import {HistoricalDeployment} from "../shared/proofs/HistoricalDeployment.sol";
+import {DeploymentProof} from "../shared/proofs/DeploymentProof.sol";
 import {StateProof} from "../shared/proofs/StateProof.sol";
 import {L1Settlement} from "./L1Settlement.sol";
 import {AcceptedRecord} from "./SettlementRange.sol";
@@ -49,12 +48,11 @@ contract L1BridgeHub is GenericOutbox, Ownable2StepUpgradeable {
         uint64 maxDataBytes;
     }
 
-    /// @notice Bind the implementation to the Ethereum-to-Metis route and optional Outbox successor.
-    /// @param descriptor Initially deployed source domain descriptor.
+    /// @notice Bind the implementation to the Ethereum-to-Metis route.
+    /// @param descriptor Fixed source domain descriptor.
     /// @param cfg Registry, escrow, settlement, receiver and source limits.
-    /// @param transition Optional execution-height successor schedule.
-    constructor(B.SourceDomain memory descriptor, Config memory cfg, InstanceTransition memory transition)
-        GenericOutbox(descriptor, cfg.maxTargetGas, cfg.maxDataBytes, transition)
+    constructor(B.SourceDomain memory descriptor, Config memory cfg)
+        GenericOutbox(descriptor, cfg.maxTargetGas, cfg.maxDataBytes)
     {
         require(
             descriptor.direction == B.Direction.EthereumToMetis && address(cfg.escrow) != address(0)
@@ -87,7 +85,7 @@ contract L1BridgeHub is GenericOutbox, Ownable2StepUpgradeable {
         require(approvedReceiverCode != 0, InvalidSend());
         receiverCodeHash = approvedReceiverCode;
         __Ownable_init(admin);
-        _initializeTrees(capacity);
+        _initializeTree(capacity);
         _setFee(base, perByte, perGas);
     }
 
@@ -165,10 +163,8 @@ contract L1BridgeHub is GenericOutbox, Ownable2StepUpgradeable {
     {
         (AcceptedRecord memory record, bytes32 id) = settlement.readAcceptedRecord(height);
         require(id == accepted && record.postAnchor.executionHeight > genesisExecutionHeight, InvalidSend());
-        return HistoricalDeployment.storageRoot(
-            HistoricalDeployment.Deployment(receiver, receiverCodeHash),
-            record.postAnchor.executionStateRoot,
-            accountProof
+        return DeploymentProof.storageRoot(
+            DeploymentProof.Deployment(receiver, receiverCodeHash), record.postAnchor.executionStateRoot, accountProof
         );
     }
 

@@ -122,7 +122,7 @@ func TestInstalledBridgeArchive(t *testing.T) {
 		if err != nil || !want.Present || want.Count == 0 || result.Checkpoint != want || result.Head != n.Head() {
 			t.Fatal(result, want, err)
 		}
-		domain, capacity, _ := image.OutboxProfile(result.Head.E)
+		domain, capacity, _ := image.OutboxProfile()
 		epoch, err := imt.NewEpoch(capacity, common.Hash{})
 		if err != nil {
 			t.Fatal(err)

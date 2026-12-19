@@ -174,8 +174,13 @@ contract FundedRequestTest is Test {
     }
 
     function testHubExportCursor() external {
-        // Reproduce an installed queue with 88 allocated and 88 exported.
-        vm.store(address(hub), bytes32(uint256(3)), bytes32((uint256(88) << 64) | 88));
+        // Reach a nonzero cursor through real admissions and system exports.
+        for (uint64 i; i < 88; ++i) hub.restoreSequencer(0);
+        vm.startPrank(SYSTEM_CALLER);
+        for (uint256 i; i < 88; i += hub.BATCH_SIZE()) hub.dequeue();
+        vm.stopPrank();
+        assertEq(hub.allocated(), 88);
+        assertEq(hub.exported(), 88);
         for (uint64 i; i < 16; ++i) hub.restoreSequencer(0);
         assertEq(hub.topUp{value: 2 gwei}(0), 105);
         vm.prank(SYSTEM_CALLER);
@@ -205,10 +210,7 @@ contract FundedRequestTest is Test {
         }
     }
 
-    function testHubCapacityAndUpgrade() external {
-        bytes memory current = address(hub).code;
-        vm.etch(address(hub), vm.getDeployedCode("HubInitial.sol:HubInitial"));
-        bytes32 original = hub.requestSchema();
+    function testHubCapacityAndOrderedExport() external {
         for (uint64 i; i < 125; ++i) hub.restoreSequencer(0);
         hub.authorizeSequencerCreation(address(this));
         hub.createSequencer{value: 2 gwei}(address(this), address(this), keccak256("create"), 2, 0);
@@ -223,8 +225,6 @@ contract FundedRequestTest is Test {
         assertEq(escrow.escrowLiability(), 10 gwei);
         assertEq(hub.allocated(), 128);
 
-        vm.etch(address(hub), current);
-        assertNotEq(hub.requestSchema(), original);
         for (uint64 batch; batch < 8; ++batch) {
             vm.expectRevert(L2RequestHub.MemberRequestPending.selector);
             hub.request(RequestKind.Exit, 0, address(0), 0);
@@ -234,7 +234,7 @@ contract FundedRequestTest is Test {
             for (uint64 i; i < 16; ++i) {
                 Request memory r = abi.decode(items[i], (Request));
                 assertEq(r.sequence, 16 * batch + i + 1);
-                assertEq(r.schema, original);
+                assertEq(r.schema, bytes32("METIS_REQUEST_KEY_REVEAL"));
             }
         }
         assertEq(hub.exported(), 128);

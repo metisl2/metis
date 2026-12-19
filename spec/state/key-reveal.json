@@ -327,10 +327,16 @@
       "movesFunds": "Settle reduces escrow liability by the Tip and EL pays Coinbase. Refund actions grant a pull refund to the recorded address."
     },
     "storage": {
-      "hubCreationAuthorized": 7,
-      "hubKeyRevealDAFee": 8,
-      "hubSequencers": 9,
-      "hubPendingOwners": 10,
+      "hubOwner": 0,
+      "hubPendingOwner": 1,
+      "hubInstance": 2,
+      "hubCursors": 3,
+      "hubQueue": 4,
+      "hubLayoutID": 5,
+      "hubCreationAuthorized": 6,
+      "hubKeyRevealDAFee": 7,
+      "hubSequencers": 8,
+      "hubPendingOwners": 9,
       "depositStatus": {
         "Missing": 0,
         "Pending": 1,

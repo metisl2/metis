@@ -47,7 +47,7 @@ const original = await source.getTransaction({ hash: record.transactionHash });
 assert.equal(original.from.toLowerCase(), prover.address.toLowerCase());
 const asset = range === "asset-return";
 const delivery = asset
-  ? load("static-execute-" + cfg.outboxInstances.m2e[0].id).data
+  ? load("static-execute-0").data
   : (await source.getTransaction({ hash: load("static-wallet-result").execution })).input;
 const dispatcher = cfg.l1Dispatcher,
   settlement = route.address;
@@ -69,7 +69,7 @@ const states = [];
 const digests = new Set();
 const start = Number(await publicClient.getBlockNumber());
 async function discovery(head, tip, id, digest) {
-  const manifest = load("static-" + cfg.outboxInstances.m2e[0].id);
+  const manifest = load("static-0");
   const repair = id === null && digests.size > 0;
   if (repair) {
     // Remove only the two fixture objects in this gate's disposable mirror.

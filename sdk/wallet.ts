@@ -26,7 +26,7 @@ import {
   assetKind,
   assetType,
   bridgeEnvelope,
-  bridgeMessageID,
+  messageIdentity,
   genericKind,
 } from "./bridge.ts";
 
@@ -223,9 +223,10 @@ export async function prepareGenericSend(
 }
 
 export function parseWalletMessage(envelope: Hex) {
-  const [sourceDomain, sourceNonce, sourceSender, kind, fee, payload] = bridgeEnvelope(envelope);
+  const decoded = bridgeEnvelope(envelope);
+  const [sourceDomain, sourceNonce, sourceSender, kind, fee, payload] = decoded;
   const base = {
-    messageID: bridgeMessageID(envelope),
+    messageID: messageIdentity(...decoded),
     envelope,
     sourceDomain,
     sourceNonce,

@@ -8,7 +8,7 @@ For a new network, [reproduce the Genesis package](#build-fresh-genesis-offline)
 
 ## Build Fresh Genesis Offline
 
-A fresh network package contains `manifest.json`, `authority.json`, `evidence.json`, `execution.l2state`, and the approved `commitments.json`. A scheduled Hub upgrade also requires the supplied `0x<code-hash>.bin` files. Distribute these files together.
+A fresh network package contains `manifest.json`, `authority.json`, `evidence.json`, `execution.l2state`, and the approved `commitments.json`. The Hub runtime comes from the execution dump. An obsolete activation field fails manifest decoding. Distribute these files together.
 
 Build the Solidity artifacts from the source revision matching the node binary with the locked dependencies. Copy the compiler output to the Genesis producer. The producer can run the node binary in a directory containing only the precompiled artifacts and the network inputs. From the repository root, reproduce the approved development package in a separate directory.
 
@@ -32,7 +32,7 @@ jq -e --slurpfile candidate "$work/candidate.json" '. == $candidate[0]' spec/gen
 
 For this repository fixture, both `cmp` commands should exit successfully and the final `jq` comparison should print `true`. The generated `candidate.json` is the producer's output. Keep the independently approved commitments with the network package that operators use as `SOURCE`.
 
-`generate` authenticates the L1 anchor, executes precompiled constructors in the embedded EVM and checks their runtimes. It publishes the verified execution state and scheduled runtimes and prints candidate commitments. For a new network, independently review the manifest, L1 evidence and reproduced commitments before publishing the approved values as `commitments.json`. The development fixture derives role addresses and signing identities from local development scalars 1–9.
+`generate` authenticates the L1 anchor, executes precompiled constructors in the embedded EVM and checks their runtimes. It publishes the verified execution state and prints candidate commitments. For a new network, independently review the manifest, L1 evidence and reproduced commitments before publishing the approved values as `commitments.json`. The development fixture derives role addresses and signing identities from local development scalars 1–9.
 
 Operators can use the node binary and a copy of the approved package in a clean directory. `build` recomputes the four candidate commitments. `init` verifies approval and installs the databases atomically under a new data directory. Standalone Full and Archive startup can install fresh Genesis directly from the approved package. `db verify` checks the installed initial state. Use `genesis inspect records` to export CL SSZ preimages, keys, object roots and membership proofs. [Genesis Build and Startup Specification](../design/protocol/governance.md#551-independent-genesis-and-initial-roles)
 

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"maps"
 	"os"
@@ -22,16 +21,12 @@ import (
 	"github.com/ethereum/go-ethereum/trie/trienode"
 	"github.com/ethereum/go-ethereum/triedb"
 
-	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/statefile"
 )
 
 const executionDump = "execution.l2state"
 
-func releaseFile(dir string, hash common.Hash) string { return filepath.Join(dir, hash.Hex()+".bin") }
-
-// Generate builds in isolation. The dump is the last file published; future
-// Hub releases are immutable and addressed by their registered code hash.
+// Generate publishes the execution dump after independently verifying the package.
 func Generate(network, artifacts string) (*Image, error) {
 	manifest := filepath.Join(network, "manifest.json")
 	m, err := ReadManifest(manifest)
@@ -57,12 +52,6 @@ func Generate(network, artifacts string) (*Image, error) {
 	if err = errors.Join(writeFreshDump(file, img.Execution), file.Close()); err != nil {
 		return nil, err
 	}
-	scheduled := img.forks.Releases[int(img.forks.Stage(0))+1:]
-	for _, release := range scheduled {
-		if err = os.WriteFile(releaseFile(stage, release.Hash), release.Code, 0644); err != nil { // #nosec G306 -- public runtime distributed with the Genesis dump.
-			return nil, err
-		}
-	}
 	packaged, err := buildImage(manifest, filepath.Join(network, "authority.json"), filepath.Join(network, "evidence.json"), artifacts, false, stage)
 	if err != nil {
 		return nil, err
@@ -72,12 +61,6 @@ func Generate(network, artifacts string) (*Image, error) {
 	}
 	if err = packaged.Install(stage); err != nil {
 		return nil, err
-	}
-	for _, release := range scheduled {
-		hash := release.Hash
-		if err = os.Rename(releaseFile(stage, hash), releaseFile(network, hash)); err != nil {
-			return nil, err
-		}
 	}
 	if err = os.Rename(filepath.Join(stage, executionDump), filepath.Join(network, executionDump)); err != nil {
 		return nil, err
@@ -159,7 +142,7 @@ type freshState struct {
 	roots    map[common.Address]common.Hash
 }
 
-func openFresh(path string, el *core.Genesis, bridge *GenericBridge) (*freshState, error) {
+func (i *Image) openFresh(path string) (*freshState, error) {
 	f, err := os.Open(path) // #nosec G304 -- selected network package.
 	if err != nil {
 		return nil, err
@@ -171,7 +154,7 @@ func openFresh(path string, el *core.Genesis, bridge *GenericBridge) (*freshStat
 	}
 	defer r.Close()
 	h := r.Header()
-	template := el.ToBlock()
+	template := i.Execution.ToBlock()
 	head := template.Header()
 	head.Root = h.Header.Root
 	if h.Metadata.IndexVersion != 0 || h.Metadata.Genesis != head.Hash() || h.Header.Hash() != head.Hash() {
@@ -180,7 +163,10 @@ func openFresh(path string, el *core.Genesis, bridge *GenericBridge) (*freshStat
 	fresh := &freshState{path: path, block: types.NewBlockWithHeader(head).WithBody(*template.Body()), accounts: make(types.GenesisAlloc), roots: make(map[common.Address]common.Hash)}
 	hashes := map[common.Address]common.Hash{}
 	codes := map[common.Hash][]byte{}
-	outbox := make(map[common.Hash]common.Hash)
+	bindings := map[common.Address]map[common.Hash]common.Hash{
+		systemAddresses.L2Outbox:           {},
+		systemAddresses.L2BridgeDispatcher: {},
+	}
 	var addr common.Address
 	for {
 		rec, err := r.Next()
@@ -197,8 +183,8 @@ func openFresh(path string, el *core.Genesis, bridge *GenericBridge) (*freshStat
 			fresh.accounts[addr] = types.Account{Nonce: a.Nonce, Balance: a.Balance}
 			hashes[addr] = a.CodeHash
 		case statefile.StorageEntry:
-			if addr == systemAddresses.L2Outbox {
-				outbox[common.Hash(rec.Storage.Key)] = rec.Storage.Value
+			if words := bindings[addr]; words != nil {
+				words[common.Hash(rec.Storage.Key)] = rec.Storage.Value
 			}
 		case statefile.AccountEnd:
 			fresh.roots[addr] = rec.StorageRoot
@@ -209,39 +195,22 @@ func openFresh(path string, el *core.Genesis, bridge *GenericBridge) (*freshStat
 	if _, err = r.Result(); err != nil {
 		return nil, err
 	}
-	if bridge != nil {
-		if err := bridge.checkReceiver(func(slot common.Hash) common.Hash {
-			return outbox[crypto.Keccak256Hash(slot[:])]
-		}); err != nil {
-			return nil, err
-		}
+	if hashes[systemAddresses.L2RequestHub] != development.HubCodeHash {
+		return nil, errors.New("unapproved Hub runtime")
 	}
 	for addr, h := range hashes {
 		a := fresh.accounts[addr]
 		a.Code = codes[h]
 		fresh.accounts[addr] = a
 	}
-	return fresh, nil
-}
-
-func (f *freshState) hubForks(m Manifest) (execution.HubForks, error) {
-	forks := execution.HubForks{Heights: m.HubUpgrades}
-	for i := int(forks.Stage(0)); i < len(forks.Releases); i++ {
-		hash := development.HubCodeHashes[i]
-		code := f.accounts[systemAddresses.L2RequestHub].Code
-		if i > int(forks.Stage(0)) {
-			var err error
-			code, err = os.ReadFile(releaseFile(filepath.Dir(f.path), hash))
-			if err != nil {
-				return forks, err
-			}
+	if i.manifest.GenericBridge != nil {
+		if err := i.checkBridgeBindings(fresh.accounts[systemAddresses.L2BridgeDispatcher].Code, func(addr common.Address, slot common.Hash) common.Hash {
+			return bindings[addr][crypto.Keccak256Hash(slot[:])]
+		}); err != nil {
+			return nil, err
 		}
-		if crypto.Keccak256Hash(code) != hash {
-			return forks, fmt.Errorf("unapproved Hub runtime for release %d", i)
-		}
-		forks.Releases[i] = execution.HubRelease{Code: code, Hash: hash}
 	}
-	return forks, forks.Validate()
+	return fresh, nil
 }
 
 // InstallFreshExecution installs the verified package into empty execution and

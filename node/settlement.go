@@ -63,7 +63,7 @@ func (n *History) projectSettlement(view protocol.SettlementView) (protocol.Sett
 	view.FinalizedRecords = slices.Clone(view.FinalizedRecords)
 	selectInstalled(&view, n.head.H)
 	n.includeSnapshotFinality(&view)
-	if view.Safe != nil && n.outbox.OutboxDomainAt(view.Safe.E) != (common.Hash{}) && view.SafeOutbox == nil {
+	if view.Safe != nil && n.outboxDomain != (common.Hash{}) && view.SafeOutbox == nil {
 		return empty, errors.New("missing Safe Outbox checkpoint")
 	}
 	safe, err := n.projectAccepted(view.Safe, view.SafeOutbox)
@@ -138,7 +138,7 @@ func (n *History) checkFinalizedRecords(view protocol.SettlementView) error {
 			foundTip = true
 		}
 	}
-	if n.outbox.OutboxDomain != (common.Hash{}) && view.Finalized != nil && n.hasConsensusHeight(view.Finalized.H) && !foundTip {
+	if n.outboxDomain != (common.Hash{}) && view.Finalized != nil && n.hasConsensusHeight(view.Finalized.H) && !foundTip {
 		return errors.New("missing finalized Outbox record")
 	}
 	return nil
@@ -146,7 +146,7 @@ func (n *History) checkFinalizedRecords(view protocol.SettlementView) error {
 
 func (n *History) matchFinalizedOutbox(record protocol.FinalizedRange, view protocol.SettlementView) error {
 	if record.Outbox == nil {
-		if n.outbox.OutboxDomain != (common.Hash{}) {
+		if n.outboxDomain != (common.Hash{}) {
 			return errors.New("missing finalized Outbox checkpoint")
 		}
 	} else {
@@ -279,7 +279,7 @@ func selectInstalled(view *protocol.SettlementView, height uint64) {
 // InstalledOutbox authenticates the checkpoint request against its installed execution header.
 func (n *History) InstalledOutbox(h protocol.Head) (protocol.OutboxCheckpoint, error) {
 	var c protocol.OutboxCheckpoint
-	domain := n.outbox.OutboxDomainAt(h.E)
+	domain := n.outboxDomain
 	if domain == (common.Hash{}) || h.E == n.image.Execution.Number {
 		return c, nil
 	}

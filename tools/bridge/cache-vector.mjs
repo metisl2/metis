@@ -2,7 +2,6 @@
 import { bridgeRootIdentityID } from "@metisl2/sdk/bridge";
 import assert from "node:assert/strict";
 import {
-  zeroHash,
   encodeAbiParameters,
   decodeAbiParameters,
   decodeFunctionData,
@@ -86,11 +85,6 @@ export async function cacheVector(client, profile, manifest, bridge, route, abi,
     [binding(b.Settlement), manifest.Instance, b.SettlementInstance, b.SettlementProfile],
     binding(bridge.Hub),
     b.EpochCapacity,
-    [
-      b.L1Transition?.SuccessorInstance ?? zeroHash,
-      b.L1Transition?.SuccessorCapacity ?? 0,
-      b.L1Transition?.ActivationBlock ?? 0,
-    ],
   ]);
   return {
     rootVector: { identity, id: bridgeRootIdentityID(identity) },

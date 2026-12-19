@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createMPT, createMerkleProof } from "@ethereumjs/mpt";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -14,36 +15,23 @@ import {
   keccak256,
   parseAbiParameters,
   toHex,
+  toRlp,
   zeroAddress,
   zeroHash,
   type Hash,
   type Hex,
 } from "viem";
-import { bridgeMessageID, rootIdentityType } from "./bridge.ts";
+import { outboxRootSlot } from "./outbox-opening.ts";
+import { bridgeTreeSlot, bridgeMessageID, rootIdentityType } from "./bridge.ts";
 import { StaticReader } from "./static-reader.ts";
 import {
+  bridgeTreeID,
   discoverStaticBatch,
   discoverStaticExecution,
   staticExecution,
   staticRootObjects,
   rootProofCodec,
-  receiverAt,
 } from "./static-execution.ts";
-
-test("solvency and execution select the Genesis receiver at the same L1 boundary", () => {
-  const deployment = { Account: zeroAddress, CodeHash: zeroHash };
-  const receiver = { Proxy: deployment, Implementation: deployment };
-  const upgrade = {
-    ActivationBlock: 364,
-    Implementation: { ...deployment, CodeHash: keccak256("0x01") },
-  };
-  assert.deepEqual(receiverAt(receiver, upgrade, 363n), receiver);
-  assert.deepEqual(receiverAt(receiver, upgrade, 364n), {
-    Proxy: receiver.Proxy,
-    Implementation: upgrade.Implementation,
-  });
-  assert.deepEqual(receiverAt(receiver, { ...upgrade, ActivationBlock: 0 }, 600n), receiver);
-});
 
 test("RootProof is one dynamic tuple, including the outer offset", () => {
   const vectors = JSON.parse(
@@ -171,17 +159,17 @@ test("static wallet discovery and execution", async (t) => {
   const config = {
     chainId: 1,
     genesisHash: v.tree,
-    dispatcher: zeroAddress,
+    dispatcher: toHex(10, { size: 20 }),
     receiver: {
-      Proxy: { Account: zeroAddress, CodeHash: keccak256("0x01") },
-      Implementation: { Account: zeroAddress, CodeHash: keccak256("0x01") },
+      Proxy: { Account: toHex(10, { size: 20 }), CodeHash: keccak256("0x01") },
+      Implementation: { Account: toHex(11, { size: 20 }), CodeHash: keccak256("0x01") },
     },
     settlementDeployment: {
-      Proxy: { Account: zeroAddress, CodeHash: keccak256("0x01") },
-      Implementation: { Account: zeroAddress, CodeHash: keccak256("0x01") },
+      Proxy: { Account: toHex(20, { size: 20 }), CodeHash: keccak256("0x01") },
+      Implementation: { Account: toHex(21, { size: 20 }), CodeHash: keccak256("0x01") },
     },
     registry: zeroAddress,
-    settlement: zeroAddress,
+    settlement: toHex(20, { size: 20 }),
     network: zeroHash,
     instance: zeroHash,
     settlementProfile: zeroHash,
@@ -190,19 +178,42 @@ test("static wallet discovery and execution", async (t) => {
 
   const settlementReplies = new Map<bigint, Hash>();
   let settlementReads = 0;
+  const outbox = toHex(30, { size: 20 });
+  const outboxCode = keccak256("0x03");
+  let outboxReads = 0;
+  const counters = () => ({ chain: 0, genesis: 0, head: 0, code: 0, slot: 0, getter: 0, roots: 0 });
+  let reads = counters();
+  const twoCandidates = { chain: 1, genesis: 1, head: 1, code: 4, slot: 2, getter: 5, roots: 2 };
+  let rejectNextCode = false;
+  let onCacheRead: (() => void) | undefined;
   const client = createPublicClient({
     transport: custom({
       request: async ({ method, params }) => {
-        if (method === "eth_chainId") return toHex(1);
+        if (method === "eth_chainId") {
+          reads.chain++;
+          return toHex(1);
+        }
         if (method === "eth_getBlockByNumber") {
+          if (params[0] === "latest") reads.head++;
+          else reads.genesis++;
           return { hash: v.tree, number: "0x1" };
         }
         assert.deepEqual(params[1 + (method === "eth_getStorageAt" ? 1 : 0)], {
           blockHash: v.tree,
           requireCanonical: true,
         });
-        if (method === "eth_getStorageAt") return zeroHash;
-        if (method === "eth_getCode") return "0x01";
+        if (method === "eth_getStorageAt") {
+          reads.slot++;
+          return toHex(BigInt(params[0]) + 1n, { size: 32 });
+        }
+        if (method === "eth_getCode") {
+          reads.code++;
+          if (rejectNextCode && params[0] === config.settlementDeployment.Implementation.Account) {
+            rejectNextCode = false;
+            return "0x02";
+          }
+          return "0x01";
+        }
         assert.equal(method, "eth_call");
         if (
           [
@@ -212,10 +223,25 @@ test("static wallet discovery and execution", async (t) => {
             "settlementInstance()",
             "settlementProfile()",
           ].some((fn) => params[0].data.startsWith(getFunctionSelector(fn)))
-        )
-          return zeroHash;
-        if (params[0].data.startsWith(getFunctionSelector("authenticatedRoots(bytes32)")))
+        ) {
+          reads.getter++;
+          return params[0].data === getFunctionSelector("settlement()")
+            ? toHex(20, { size: 32 })
+            : zeroHash;
+        }
+        if (params[0].data.startsWith(getFunctionSelector("authenticatedRoots(bytes32)"))) {
+          reads.roots++;
+          onCacheRead?.();
           return encodeAbiParameters(parseAbiParameters("bool,bytes32"), [!cold, zeroHash]);
+        }
+        if (params[0].data === getFunctionSelector("outbox()")) {
+          outboxReads++;
+          return toHex(BigInt(outbox), { size: 32 });
+        }
+        if (params[0].data === getFunctionSelector("outboxCodeHash()")) {
+          outboxReads++;
+          return outboxCode;
+        }
         if (cold) {
           if (params[0].data.startsWith(getFunctionSelector("readAcceptedRecord(uint64)"))) {
             settlementReads++;
@@ -227,6 +253,21 @@ test("static wallet discovery and execution", async (t) => {
     }),
   });
   const wanted = { tree: v.tree, epoch: 0n, nonce: 0n };
+  await t.test("rejects unapproved deployments even for a cached root", async () => {
+    for (const name of ["receiver", "settlementDeployment"] as const) {
+      const { Proxy, Implementation } = config[name];
+      for (const deployment of [
+        { Proxy: { ...Proxy, CodeHash: zeroHash }, Implementation },
+        { Proxy, Implementation: { ...Implementation, Account: toHex(1, { size: 20 }) } },
+        { Proxy, Implementation: { ...Implementation, CodeHash: zeroHash } },
+      ]) {
+        await assert.rejects(
+          () => staticExecution(origin, client, { ...config, [name]: deployment }, wanted, v.first),
+          /unapproved proxy or implementation/,
+        );
+      }
+    }
+  });
   await t.test("catalog placement, cached roots and overlapping ranges", async () => {
     await assert.rejects(() => discoverStaticExecution(origin, client, config, wanted));
     catalog(dir + "/roots", v.first);
@@ -283,13 +324,25 @@ test("static wallet discovery and execution", async (t) => {
         "executeRange((bytes32,bytes32,uint32,uint64,uint64,uint64,uint64,uint64,bytes32),(uint64,bytes32,bytes[],(bytes[],bytes[])),bytes[],bytes32[])",
       ),
     );
-    const batch = await discoverStaticBatch(origin, client, config, [
+    // A caller may change the selected deployment while a plan is in flight.
+    const selection = { ...config };
+    onCacheRead = () => {
+      selection.dispatcher = zeroAddress;
+    };
+    const batch = await discoverStaticBatch(origin, client, selection, [
       { ...wanted, nonce: 1n },
       wanted,
     ]);
+    onCacheRead = undefined;
+    assert.equal(batch.transactions[0].to, config.dispatcher);
     assert.deepEqual(batch.rootRefs, [v.next, v.next]);
     assert.equal(batch.transactions.length, 1);
     assert.equal(batch.transactions[0].data, v.batch.cached);
+    const protectedRequest = { ...wanted, requireGenericSuccess: true };
+    await assert.rejects(
+      () => discoverStaticBatch(origin, client, config, [protectedRequest]),
+      /protected delivery/,
+    );
     await assert.rejects(
       () =>
         discoverStaticBatch(origin, client, config, [
@@ -301,7 +354,7 @@ test("static wallet discovery and execution", async (t) => {
   });
   await t.test(
     "cold wallet checks the installed Accepted and only funds the selected root opening",
-    async () => {
+    async (t) => {
       // A valid static record can arrive before the target RPC has installed it.
       cold = true;
       const [identity] = decodeAbiParameters(
@@ -310,19 +363,29 @@ test("static wallet discovery and execution", async (t) => {
       );
       const anchor =
         "(uint64 consensusHeight,bytes32 consensusBlockID,bytes32 consensusStateRoot,uint64 executionHeight,bytes32 executionBlockHash,bytes32 executionStateRoot,(bool present,bytes32 identity,bytes32 root,uint64 count) outbox)";
-      function stage(height: bigint) {
+      function stage(
+        height: bigint,
+        domain = identity.sourceDomain,
+        count = identity.rootGlobalCount,
+        historical?: {
+          root: typeof identity;
+          stateRoot: Hash;
+          proof: Pick<Parameters<typeof staticRootObjects>[1], "outboxAccount" | "tree">;
+        },
+      ) {
+        const proof = historical?.proof ?? { outboxAccount: [], tree: { count: [], root: [] } };
         const post = {
           consensusHeight: height,
           consensusBlockID: zeroHash,
           consensusStateRoot: zeroHash,
           executionHeight: height,
           executionBlockHash: zeroHash,
-          executionStateRoot: zeroHash,
+          executionStateRoot: historical?.stateRoot ?? zeroHash,
           outbox: {
             present: true,
-            identity: identity.sourceDomain,
-            count: identity.rootGlobalCount,
-            root: identity.root,
+            identity: domain,
+            count,
+            root: historical ? keccak256(stringToHex("next epoch")) : identity.root,
           },
         };
         const acceptedID = keccak256(
@@ -339,8 +402,8 @@ test("static wallet discovery and execution", async (t) => {
           ),
         );
         const staged = staticRootObjects(
-          identity,
-          { height, acceptedID, outboxAccount: [], tree: { count: [], root: [] } },
+          historical?.root ?? identity,
+          { height, acceptedID, ...proof },
           [zeroHash, config.settlementProfile, post],
         );
         for (const [key, value] of Object.entries(staged.objects))
@@ -354,6 +417,16 @@ test("static wallet discovery and execution", async (t) => {
           ]);
         return { ref: staged.manifest.rootRef, acceptedID, recordReply };
       }
+      const foreign = stage(4n, keccak256(stringToHex("foreign domain")));
+      await assert.rejects(
+        () => staticExecution(origin, client, config, wanted, foreign.ref),
+        /wrong Accepted Outbox domain/,
+      );
+      const behind = stage(5n, identity.sourceDomain, identity.rootGlobalCount - 1n);
+      await assert.rejects(
+        () => staticExecution(origin, client, config, wanted, behind.ref),
+        /invalid sealed Epoch/,
+      );
       const first = stage(2n);
       settlementReplies.set(2n, first.recordReply(zeroHash));
       await assert.rejects(
@@ -379,6 +452,15 @@ test("static wallet discovery and execution", async (t) => {
         (await discoverStaticExecution(origin, client, config, wanted)).rootRef,
         first.ref,
       );
+      // A failed deployment check cannot authorize the next candidate, even at the same head.
+      rejectNextCode = true;
+      reads = counters();
+      assert.equal(
+        (await discoverStaticExecution(origin, client, config, wanted)).rootRef,
+        second.ref,
+      );
+      assert.equal(reads.code, 8);
+      assert.equal(reads.roots, 1);
       settlementReplies.set(2n, first.recordReply(zeroHash));
       assert.equal(
         (await discoverStaticExecution(origin, client, config, wanted)).rootRef,
@@ -388,10 +470,14 @@ test("static wallet discovery and execution", async (t) => {
       await assert.rejects(() => discoverStaticExecution(origin, client, config, wanted));
       objects.delete(livePath);
       settlementReplies.set(2n, first.recordReply(first.acceptedID));
+      reads = counters();
+      settlementReads = 0;
       const sharedRoot = await discoverStaticBatch(origin, client, config, [
-        { ...wanted, rootRef: first.ref },
+        wanted,
         { ...wanted, nonce: 1n, rootRef: second.ref },
       ]);
+      assert.deepEqual(reads, twoCandidates);
+      assert.equal(settlementReads, 2);
       assert.equal(sharedRoot.transactions.length, 1);
       assert.equal(first.acceptedID, v.batch.acceptedID);
       assert.equal(sharedRoot.transactions[0].data, v.batch.first);
@@ -404,7 +490,11 @@ test("static wallet discovery and execution", async (t) => {
       objects.set(dir + "/latest.json", json({ rootRef: second.ref, rootIdentity: v.nextRoot }));
       catalog("v1/root-evidence/" + v.nextRoot, first.ref);
       envelopeReads = 0;
+      reads = counters();
+      settlementReads = 0;
       const fallback = await discoverStaticExecution(origin, client, config, protectedRequest);
+      assert.deepEqual(reads, twoCandidates);
+      assert.equal(settlementReads, 2);
       assert.equal(envelopeReads, 1);
       assert.equal(fallback.rootRef, first.ref);
       assert.equal(fallback.transactions.length, 1);
@@ -413,6 +503,57 @@ test("static wallet discovery and execution", async (t) => {
       const retry = await discoverStaticExecution(origin, client, config, protectedRequest);
       assert.equal(retry.rootRef, first.ref);
       assert.equal(envelopeReads, 3);
+
+      await t.test(
+        "sealed ranges share only deployment reads and verify each opening",
+        async () => {
+          // Seal the two-leaf vector under a later checkpoint with three messages.
+          const sealed = { ...identity, epochCapacity: 2n };
+          const tree = bridgeTreeID(sealed);
+          for (const [path, value] of Object.entries(v.objects)) {
+            if (path.includes(v.tree)) objects.set(path.replace(v.tree, tree), hexToBytes(value));
+          }
+          const storage = await createMPT();
+          const state = await createMPT();
+          const key = (word: Hex) => hexToBytes(keccak256(word));
+          const counts = key(bridgeTreeSlot(sealed.sourceDomain));
+          const roots = key(outboxRootSlot(sealed.sourceDomain, sealed.epoch, true));
+          await storage.put(counts, toRlp(toHex((3n << 64n) | 2n), "bytes"));
+          await storage.put(roots, toRlp(sealed.root, "bytes"));
+          await state.put(
+            key(outbox),
+            toRlp(["0x01", "0x", toHex(storage.root()), outboxCode], "bytes"),
+          );
+          const proof = {
+            outboxAccount: (await createMerkleProof(state, key(outbox))).map((n) => toHex(n)),
+            tree: {
+              count: (await createMerkleProof(storage, counts)).map((n) => toHex(n)),
+              root: (await createMerkleProof(storage, roots)).map((n) => toHex(n)),
+            },
+          };
+          const opening = { root: sealed, stateRoot: toHex(state.root()), proof };
+          const historical = stage(6n, sealed.sourceDomain, 3n, opening);
+          settlementReplies.set(6n, historical.recordReply(historical.acceptedID));
+          const span = { ...wanted, tree, rootRef: historical.ref };
+          assert.equal(outboxReads, 0);
+          await discoverStaticBatch(origin, client, config, [span, { ...span, nonce: 1n }]);
+          assert.equal(outboxReads, 2);
+          // Sharing deployment metadata cannot authorize a second malformed opening.
+          const bad = stage(6n, sealed.sourceDomain, 3n, {
+            ...opening,
+            proof: { ...proof, tree: { ...proof.tree, root: [] } },
+          });
+          await assert.rejects(
+            () =>
+              discoverStaticBatch(origin, client, config, [
+                span,
+                { ...span, nonce: 1n, rootRef: bad.ref },
+              ]),
+            /invalid MPT proof extent/,
+          );
+          assert.equal(outboxReads, 4);
+        },
+      );
     },
   );
 });

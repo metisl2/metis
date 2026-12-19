@@ -127,7 +127,7 @@ func TestRemovalWithQueuedTail(t *testing.T) {
 	if member.ActiveGwei != 0 || member.PendingGwei != 0 || member.BidBalanceGwei != 0 {
 		t.Fatal("member still funded")
 	}
-	admin := common.BytesToAddress(f.el().GetState(hub, common.Hash{}).Bytes())
+	admin := common.BytesToAddress(f.el().GetState(hub, common.Hash{31: execution.HubOwnerSlot}).Bytes())
 	txs := [][]byte{f.tx(3, admin, 80_000_000, "")}
 	for range protocol.MaxRequestPrefix - 1 {
 		txs = append(txs, f.tx(4, hub, 0, "setParameters", uint64(2), [5]uint64{1000, 200, 100, 10000, 2000}))

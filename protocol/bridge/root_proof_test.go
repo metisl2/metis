@@ -11,6 +11,22 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 )
 
+func TestRootAuthenticationResponse(t *testing.T) {
+	digest := crypto.Keccak256Hash([]byte("first proof"))
+	hit := append(common.LeftPadBytes([]byte{1}, 32), digest[:]...)
+	if ok, got, err := DecodeRootAuthentication(hit); err != nil || !ok || got != digest {
+		t.Fatal("wrong first proof", ok, got, err)
+	}
+	if ok, _, err := DecodeRootAuthentication(make([]byte, 64)); err != nil || ok {
+		t.Fatal("wrong cache miss", ok, err)
+	}
+	for _, raw := range [][]byte{hit[:63], append(hit, 0), append(common.LeftPadBytes([]byte{2}, 32), digest[:]...), append([]byte{1}, hit[1:]...)} {
+		if _, _, err := DecodeRootAuthentication(raw); err == nil {
+			t.Fatalf("accepted malformed cache response %x", raw)
+		}
+	}
+}
+
 func TestRootProofVector(t *testing.T) {
 	raw, err := os.ReadFile("../../spec/testvectors/executor/root-proof.json")
 	if err != nil {

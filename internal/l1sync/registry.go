@@ -109,12 +109,11 @@ func readNativeOpening(dir string, id, cp common.Hash) (publicationIndex, error)
 }
 
 func collectRegistration(ctx context.Context, el *ethclient.Client, r route, a l1source.Anchor, evidence l1source.Evidence, key common.Hash, dest string) (bool, error) {
-	historical := r.At(a.Number)
-	p, err := registryProof(ctx, el.Client(), a.Execution, historical, key)
+	p, err := registryProof(ctx, el.Client(), a.Execution, r.RegistryRoute, key)
 	if err != nil {
 		return false, err
 	}
-	ok, err := historical.Verify(a.State, key, p)
+	ok, err := r.Verify(a.State, key, p)
 	if err != nil || !ok {
 		return false, err
 	}

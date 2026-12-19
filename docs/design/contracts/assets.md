@@ -259,7 +259,7 @@ T18 and T18D share L2OperationsVault (§3.5). Only the fixed service fee goes to
 
 Start with bridge sending disabled and NORMAL execution, DA and Settlement independently operational. Once per network and Settlement instance, release operators authenticate a specific Accepted-finalized record with `postAnchor.executionHeight > GenesisExecutionHeight` using native evidence. A later consensus-only record may carry that execution anchor. Retain this evidence for subsequent routes.
 
-Prepare receiving before enabling sending separately for each direction, Outbox instance, asset and MappingVersion or Generic version. Ethereum verifies the exact Accepted state and the receiving readiness opening. Metis verifies historical Settlement and Dispatcher proofs under an applied L1Origin. For a scheduled Dispatcher change, Genesis pins both implementations and the first Ethereum block of the second. Select by the applied origin number at each readiness or refund opening, including old messages. The same proxy address alone confers no approval. A missing or mistimed implementation leaves that operation unavailable.
+Prepare receiving before enabling sending separately for each direction, Outbox instance, asset and MappingVersion or Generic version. Ethereum verifies the exact Accepted state and the receiving readiness opening. On Metis, Generic and asset activation both require proofs of the Settlement record and Ethereum Dispatcher readiness under the same applied L1Origin state root. For each readiness or refund opening, including messages from sealed Epochs, authenticate the Dispatcher proxy code hash, ERC-1967 implementation slot and implementation code hash against the fixed Genesis binding under that opening’s state root.
 
 ```mermaid
 flowchart LR

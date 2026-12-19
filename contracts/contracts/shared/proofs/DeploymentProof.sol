@@ -5,7 +5,7 @@ import {ERC1967Utils} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.s
 import {StateProof} from "./StateProof.sol";
 
 /// @notice Opens approved historical contracts under an authenticated Ethereum-compatible state root.
-library HistoricalDeployment {
+library DeploymentProof {
     /// @dev Approved account address and runtime code hash.
     struct Deployment {
         address account;

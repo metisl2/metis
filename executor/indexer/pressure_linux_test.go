@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/cockroachdb/pebble/v2"
-	"github.com/ethereum/go-ethereum/common"
 	"golang.org/x/sys/unix"
 )
 
@@ -30,7 +29,7 @@ func TestPressureRecovery(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err = x.apply(f.base, f.block(f.root), f.domain, 3, f.outbox, common.Address{}); err != nil {
+		if err = x.apply(f.base, f.block(f.root), f.metisOutbox, nil); err != nil {
 			t.Fatal(err)
 		}
 		if err = x.db.Flush(); err != nil {
@@ -89,7 +88,7 @@ func TestPressureRecovery(t *testing.T) {
 		if _, err = x.Envelope(f.id, 0); !errors.Is(err, pebble.ErrNotFound) {
 			t.Fatal("partial envelope", err)
 		}
-		if err = x.apply(p, f.block(f.root), f.domain, 3, f.outbox, common.Address{}); err != nil {
+		if err = x.apply(p, f.block(f.root), f.metisOutbox, nil); err != nil {
 			t.Fatal(err)
 		}
 	}

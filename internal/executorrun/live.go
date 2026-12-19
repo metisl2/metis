@@ -1,7 +1,6 @@
 package executorrun
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -53,7 +52,7 @@ func liveCycle(ctx context.Context, c proofConfig, image *genesis.Image, index *
 		return err
 	}
 	defer el.Close()
-	if err := cut.VerifyDispatcher(ctx, el, image, cut.ExecutionHead.Number.Uint64(), cut.ExecutionHead.Hash()); err != nil {
+	if err := cut.VerifyDispatcher(ctx, el, image, cut.ExecutionHead.Hash()); err != nil {
 		return err
 	}
 	var faults []error
@@ -321,7 +320,8 @@ func collectFirstProofs(ctx context.Context, cut l1sync.CanonicalSettlement, el 
 			return err
 		}
 	}
-	dispatcher := image.ReceiverAt(end).Proxy.Account
+	receiver, _ := image.RefundDispatchers()
+	dispatcher := receiver.Proxy.Account
 	for from := start; from <= end; {
 		to := from + min(end-from, l1sync.LogWindow-1)
 		logs, err := el.FilterLogs(ctx, ethereum.FilterQuery{Addresses: []common.Address{dispatcher}, Topics: [][]common.Hash{{firstTopic}}, FromBlock: new(big.Int).SetUint64(from), ToBlock: new(big.Int).SetUint64(to)})
@@ -331,7 +331,7 @@ func collectFirstProofs(ctx context.Context, cut l1sync.CanonicalSettlement, el 
 		var checked common.Hash
 		for _, log := range logs {
 			if log.BlockHash != checked {
-				if err := cut.VerifyDispatcher(ctx, el, image, log.BlockNumber, log.BlockHash); err != nil {
+				if err := cut.VerifyDispatcher(ctx, el, image, log.BlockHash); err != nil {
 					return err
 				}
 				checked = log.BlockHash
@@ -366,12 +366,16 @@ func retainFirstProof(ctx context.Context, el *ethclient.Client, db *pebble.DB, 
 	if _, err = bridge.DecodeRootProof(proof); err != nil || crypto.Keccak256Hash(proof) != digest {
 		return errors.New("invalid first proof bytes")
 	}
-	input := append(crypto.Keccak256([]byte("authenticatedRoots(bytes32)"))[:4], id[:]...)
+	input := bridge.RootAuthenticationCall(id)
 	var state hexutil.Bytes
 	if err = el.Client().CallContext(ctx, &state, "eth_call", map[string]any{"to": log.Address, "data": hexutil.Bytes(input)}, rpc.BlockNumberOrHashWithHash(at, true)); err != nil {
 		return err
 	}
-	if !bytes.Equal(state, append(common.LeftPadBytes([]byte{1}, 32), digest[:]...)) {
+	authenticated, first, err := bridge.DecodeRootAuthentication(state)
+	if err != nil {
+		return err
+	}
+	if !authenticated || first != digest {
 		return errors.New("first proof differs from canonical cache")
 	}
 	// A replica may accept a PUT even when its response never reaches us.

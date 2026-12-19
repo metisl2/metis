@@ -4,7 +4,6 @@ pragma solidity 0.8.39;
 import {LegacyDisposition} from "../contracts/l2/bridge/LegacyDisposition.sol";
 import {LegacyTokenController, LEGACY_TOKEN_CONTROLLER} from "../contracts/l2/bridge/LegacyTokenController.sol";
 import {L2_ASSET_ADAPTER_REGISTRY} from "../contracts/l2/system/SystemAddresses.sol";
-import {InstanceTransition} from "../contracts/shared/bridge/OutboxInstances.sol";
 import {Vm} from "forge-std/Vm.sol";
 import {Test} from "forge-std/Test.sol";
 import {Hashes} from "@openzeppelin/contracts/utils/cryptography/Hashes.sol";
@@ -68,24 +67,21 @@ contract AssetSourceFixture is GenericOutbox, LegacyDisposition {
     L1BridgeEscrow public immutable escrow;
 
     /// @dev Initialize the source fixture with its local registry and custody pool.
-    constructor(B.SourceDomain memory d, AssetMappingRegistry r, L1BridgeEscrow pool)
-        GenericOutbox(d, 100000, 4096, InstanceTransition(bytes32(uint256(99)), 2, 100))
-    {
+    constructor(B.SourceDomain memory d, AssetMappingRegistry r, L1BridgeEscrow pool) GenericOutbox(d, 100000, 4096) {
         registry = r;
         escrow = pool;
-        _initializeTrees(3);
+        _initializeTree(3);
         _setFee(13, 0, 0);
     }
 
     /// @dev Enable the mapping using the test-supplied preparation commitment.
     function enable(bytes32 asset, uint32 version, bytes32 proven) external {
-        _enableAsset(successorDomain, asset, version, proven);
-        _enableAsset(primaryDomain, asset, version, proven);
+        _enableAsset(sourceDomain, asset, version, proven);
     }
 
     /// @dev Commit a source closure for the given asset version.
     function close(bytes32 asset, uint32 version, uint32 next) external nonReentrant {
-        _closeAssetSending(primaryDomain, asset, version, next);
+        _closeAssetSending(sourceDomain, asset, version, next);
     }
 
     function _registry() internal view override returns (AssetMappingRegistry) {
@@ -111,9 +107,8 @@ contract AssetSourceFixture is GenericOutbox, LegacyDisposition {
 
 /// @dev Exercises production asset delivery and refunds with roots and storage evidence supplied by tests.
 contract AssetTargetFixture is GenericDelivery, LegacyDisposition {
-    function _authenticateBatchRoot(RootInput calldata input) internal view override {
-        _identity(input.identity);
-    }
+    // The fixture supplies trusted roots. GenericDelivery checks their identity and membership.
+    function _authenticateBatchRoot(bytes32, RootInput calldata) internal pure override {}
 
     AssetMappingRegistry private immutable registry;
     L1BridgeEscrow private immutable escrow;
@@ -122,16 +117,15 @@ contract AssetTargetFixture is GenericDelivery, LegacyDisposition {
 
     /// @dev Initialize the target fixture with its local registry and custody pool.
     constructor(B.SourceDomain memory d, AssetMappingRegistry r, L1BridgeEscrow pool)
-        GenericDelivery(d, 3, GenericCallerFactory(address(1)), InstanceTransition(bytes32(uint256(99)), 2, 100))
+        GenericDelivery(d, 3, GenericCallerFactory(address(1)))
     {
         registry = r;
         escrow = pool;
     }
 
-    /// @dev Prepare the mapping for the successor and primary source domains.
+    /// @dev Prepare the mapping for the source domain.
     function prepare(bytes32 asset, uint32 version) external {
-        _prepareAsset(successorDomain, asset, version);
-        _prepareAsset(primaryDomain, asset, version);
+        _prepareAsset(sourceDomain, asset, version);
     }
 
     /// @dev Apply the test-supplied source closure commitment as the retirement cutoff.
@@ -213,10 +207,8 @@ contract TransferFeeFixture is ERC20 {
 abstract contract AssetLifecycleFixture is Test {
     function _deliver(AssetSourceFixture source, AssetTargetFixture target, bytes memory raw) internal {
         B.Envelope memory e = abi.decode(raw, (B.Envelope));
-        (bytes32 root, uint64 count, uint64 capacity, uint64 closesAt) = source.checkpointFor(e.sourceDomain);
-        bytes32 instance = closesAt == 0
-            ? bytes32(uint256(99))
-            : (source.direction() == B.Direction.MetisToEthereum ? bytes32(uint256(4)) : bytes32(uint256(3)));
+        (bytes32 root, uint64 count, uint64 capacity) = source.checkpointFor(e.sourceDomain);
+        bytes32 instance = source.outboxInstance();
         GenericDelivery.RootIdentity memory r =
             GenericDelivery.RootIdentity(e.sourceDomain, instance, 1, capacity, 0, 0, count, count, root);
         bytes32[] memory aux = new bytes32[](32);
@@ -374,7 +366,10 @@ contract FreshERC20BridgeTest is AssetLifecycleFixture {
         (bytes32 domain,, B.SourceFee memory fee) = source.quoteAssetFee(asset, mappingConfig.version);
         B.AssetTransfer memory transfer =
             B.AssetTransfer(asset, mappingConfig.version, source.direction(), amount, address(this), refundRecipient);
-        raw = abi.encode(B.Envelope(domain, 0, address(this), B.MessageType.AssetTransfer, fee, abi.encode(transfer)));
+        (, uint64 nonce) = source.checkpoint();
+        raw = abi.encode(
+            B.Envelope(domain, nonce, address(this), B.MessageType.AssetTransfer, fee, abi.encode(transfer))
+        );
         bool native = address(source) == address(hub) ? mappingConfig.assetType == 2 : mappingConfig.assetType == 3;
         id = source.sendAsset{value: fee.amountWei + (native ? amount : 0)}(
             asset, mappingConfig.version, amount, address(this), refundRecipient, domain, fee.feeVersion
@@ -439,16 +434,24 @@ contract FreshERC20BridgeTest is AssetLifecycleFixture {
         OutboxStorage.verify(root, r, p);
     }
 
-    function testClosedInstanceOpensSealedAndPartialEpochs() external {
+    function testOpensSealedAndCurrentEpochs() external {
         original.approve(address(escrow), 4 * amount);
         bytes32 domain = hub.sourceDomain();
         bytes32 instance = hub.outboxInstance();
-        for (uint256 i; i < 4; ++i) {
+        for (uint256 i; i < 3; ++i) {
             hub.sendAsset{value: 13}(asset, 1, amount, address(this), refundRecipient, domain, 1);
         }
-        vm.roll(100);
-        (bytes32 frozen, uint64 count,,) = hub.checkpointFor(domain);
+        (bytes32 full, uint64 fullCount) = hub.checkpoint();
+        assertEq(fullCount, 3);
+        vm.expectRevert(GenericOutbox.InvalidSend.selector);
+        hub.sealedRoot(domain, 0);
+        vm.roll(block.number + 1);
+        hub.sendAsset{value: 13}(asset, 1, amount, address(this), refundRecipient, domain, 1);
+        (bytes32 current, uint64 count) = hub.checkpoint();
         bytes32 sealedEpoch = hub.sealedRoot(domain, 0);
+        assertEq(sealedEpoch, full);
+        assertEq(hub.sourceDomain(), domain);
+        assertEq(hub.outboxInstance(), instance);
         assertEq(count, 4);
         bytes32 base = keccak256(abi.encode(keccak256("METIS_OUTBOX_TREE_V1"), domain));
         uint256 packed = uint256(vm.load(address(hub), base));
@@ -457,7 +460,7 @@ contract FreshERC20BridgeTest is AssetLifecycleFixture {
             bytes32 slot =
                 epoch == 0 ? keccak256(abi.encode(uint64(0), uint256(base) + 35)) : bytes32(uint256(base) + 2);
             bytes32 treeRoot = vm.load(address(hub), slot);
-            assertEq(treeRoot, epoch == 0 ? sealedEpoch : frozen);
+            assertEq(treeRoot, epoch == 0 ? sealedEpoch : current);
             (bytes32 storageRoot, EntitlementProof memory opens) =
                 _twoLeaves(keccak256(abi.encode(base)), packed, keccak256(abi.encode(slot)), uint256(treeRoot));
             OutboxStorage.Proof memory proof = OutboxStorage.Proof(opens.terminal, opens.entitlement);
@@ -465,7 +468,7 @@ contract FreshERC20BridgeTest is AssetLifecycleFixture {
                 domain, instance, 1, 3, epoch, epoch * 3, epoch == 0 ? 3 : 1, epoch == 0 ? 3 : 4, treeRoot
             );
             this.verifyTree(storageRoot, r, proof);
-            r.sourceDomain = hub.sourceDomain();
+            r.sourceDomain = keccak256("foreign domain");
             vm.expectRevert(StateProof.InvalidProof.selector);
             this.verifyTree(storageRoot, r, proof);
         }
@@ -497,19 +500,31 @@ contract FreshERC20BridgeTest is AssetLifecycleFixture {
             )
         );
         bytes32 originalInstance = outbox.outboxInstance();
-        vm.roll(100);
-        assertNotEq(outbox.sourceDomain(), domain);
-        // The active instance redeems the same mapping version against the original custody.
-        (bytes memory newRaw, bytes32 newID) = _send(outbox);
-        assertNotEq(newID, id);
-        _deliver(outbox, l1, newRaw);
-        assertEq(metisToken.balanceOf(address(this)), 4 * amount);
+        (bytes32 firstRoot,) = outbox.checkpoint();
+        _enableSuccessor();
+        vm.expectRevert(GenericOutbox.InvalidSend.selector);
         outbox.close(asset, 1, 1);
+        outbox.close(asset, 1, 2);
         bytes32 closure = vm.load(address(outbox), closureSlot(domain, asset, 1));
         l1.retire(
             RetirementBoundary(domain, originalInstance, asset, 1, commitment, B.Direction.MetisToEthereum, 1), closure
         );
-        _deliver(outbox, l1, raw);
+        (bytes memory newRaw, bytes32 newID) = _send(outbox);
+        assertNotEq(newID, id);
+        (bytes32 currentRoot, uint64 count) = outbox.checkpoint();
+        assertEq(count, 2);
+        GenericDelivery.RootIdentity memory r =
+            GenericDelivery.RootIdentity(domain, originalInstance, 1, 3, 0, 0, 2, 2, currentRoot);
+        bytes32[] memory aux = new bytes32[](32);
+        for (uint256 i = 1; i < 32; ++i) aux[i] = Hashes.efficientKeccak256(aux[i - 1], aux[i - 1]);
+        aux[0] = B.leaf(raw);
+        l1.execute(r, newRaw, aux);
+        assertEq(metisToken.balanceOf(address(this)), 4 * amount);
+        r.root = firstRoot;
+        r.epochCount = 1;
+        r.rootGlobalCount = 1;
+        aux[0] = 0;
+        l1.execute(r, raw, aux);
         assertEq(metisToken.balanceOf(address(escrow)), 0);
         RefundEntitlement memory entitlement =
             RefundEntitlement(domain, id, asset, 1, amount, refundRecipient, outbox.sourceAssetCommitment(id), closure);

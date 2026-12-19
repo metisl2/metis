@@ -20,7 +20,7 @@ import (
 
 // AcceptedRoute pins the approved proxy, implementation and compiler storage layout.
 type AcceptedRoute struct {
-	protocol.OutboxSchedule
+	OutboxDomain                                                                common.Hash
 	Address, Implementation                                                     common.Address
 	ProxyCodeHash, ImplementationCodeHash, Network, Instance, SettlementProfile common.Hash
 }
@@ -208,7 +208,7 @@ func VerifyAcceptedRecord(route AcceptedRoute, h uint64, id common.Hash, record 
 		return result, errors.New("invalid accepted record")
 	}
 	e := record[5].Big().Uint64()
-	outbox, err := acceptedOutbox(route.OutboxDomainAt(e), record)
+	outbox, err := acceptedOutbox(route.OutboxDomain, record)
 	if err != nil {
 		return result, err
 	}

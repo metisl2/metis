@@ -15,19 +15,17 @@ import {
     OpeningPosition
 } from "../contracts/l1/SettlementRange.sol";
 
-/// @dev Checks settlement gas limits under Osaka and Amsterdam, including Outbox domain cutover.
+/// @dev Checks settlement gas limits under Osaka and Amsterdam.
 contract SettlementGasEnvelopeTest is SignedTransaction {
     bytes32 private constant NETWORK = keccak256("network");
     bytes32 private constant INSTANCE = keccak256("instance");
     bytes32 private constant PROFILE = keccak256("profile");
     bytes32 private constant INITIAL = keccak256("initial");
-    bytes32 private constant NEXT = keccak256("next");
     bytes32 private constant EPOCH = keccak256("epoch");
     uint256 private constant PROVER_KEY = 1;
     uint32 private constant MAX_OPENINGS = 133;
-    uint64 private constant SUCCESS_PATHS = 24;
+    uint64 private constant SUCCESS_PATHS = 9;
     uint256 private constant CALL_GAS = 13_000_000;
-    uint64 private constant ACTIVATION = 20;
 
     L1Settlement private registry;
     DevelopmentProofFixtures private verifier;
@@ -50,24 +48,21 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
 
     function testMaximumSettlementTransactionOsaka() external {
         vm.expectCall(address(0x0a), bytes(""), uint64(MAX_OPENINGS) * SUCCESS_PATHS);
-        _run("osaka", true);
-        _run("osaka", false);
+        _run("osaka");
     }
 
     function testMaximumSettlementTransactionAmsterdam() external {
         vm.expectCall(address(0x0a), bytes(""), uint64(MAX_OPENINGS) * SUCCESS_PATHS);
-        _run("amsterdam", true);
-        _run("amsterdam", false);
+        _run("amsterdam");
     }
 
-    function _run(string memory fork, bool scheduled) private {
+    function _run(string memory fork) private {
         vm.setEvmVersion(fork);
         vm.fee(0);
         vm.deal(vm.addr(PROVER_KEY), 1 ether);
         HistoryRegistry history = new HistoryRegistry(NETWORK, INSTANCE, PROFILE, type(uint64).max, 32);
         verifier = new DevelopmentProofFixtures();
-        L1Settlement implementation =
-            new L1Settlement(history, verifier, INITIAL, scheduled ? NEXT : bytes32(0), scheduled ? ACTIVATION : 0, 0);
+        L1Settlement implementation = new L1Settlement(history, verifier, INITIAL, 0);
         L1Settlement.SourceProfileRange[] memory profiles = new L1Settlement.SourceProfileRange[](1);
         profiles[0] = L1Settlement.SourceProfileRange(1, PROFILE);
         registry = L1Settlement(
@@ -93,35 +88,25 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
         vm.store(address(history), keccak256(abi.encode(PROFILE, uint256(0))), bytes32(uint256(1)));
         assertTrue(history.registered(PROFILE));
 
-        Path[15] memory cases = [
+        Path[9] memory cases = [
             Path(0, 0, 0, 0, false),
             Path(0, 1, 0, 0, false),
             Path(0, 1, 0, INITIAL, false),
-            Path(0, 20, 0, NEXT, false),
             Path(5, 5, 0, 0, false),
             Path(5, 6, 0, 0, false),
             Path(5, 6, 0, INITIAL, false),
-            Path(5, 20, 0, NEXT, false),
             Path(5, 5, INITIAL, INITIAL, false),
             Path(5, 6, INITIAL, INITIAL, false),
-            Path(5, 6, INITIAL, INITIAL, true),
-            Path(5, 20, INITIAL, NEXT, false),
-            Path(20, 20, NEXT, NEXT, false),
-            Path(20, 21, NEXT, NEXT, false),
-            Path(20, 21, NEXT, NEXT, true)
+            Path(5, 6, INITIAL, INITIAL, true)
         ];
         uint64 peak;
         for (uint256 i; i < cases.length; ++i) {
-            if (!scheduled && cases[i].postDomain == NEXT) continue;
             uint256 snapshot = vm.snapshotState();
             uint64 used = _acceptMaximum(cases[i]);
             if (used > peak) peak = used;
             assertTrue(vm.revertToState(snapshot));
         }
-        emit log_named_uint(
-            scheduled ? "maximum frame execution gas with successor" : "maximum frame execution gas without successor",
-            peak
-        );
+        emit log_named_uint("maximum frame execution gas", peak);
     }
 
     function _acceptMaximum(Path memory path) private returns (uint64 gasSpent) {

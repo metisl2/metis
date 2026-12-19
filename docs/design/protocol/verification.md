@@ -1233,7 +1233,7 @@ E→M The maximum valid single transaction can be executed by a normal EVM trans
 - When NORMAL is enabled, there is exactly one current root/count. Send first, then pause with a new value.
 - Daily inheritance limited instance/version, upgrade preserves the established historical responsibilities of this agreement
 - Changing the underlying Outbox after data retrieval caused final inconsistency and rejection; historical messages/Proof can be restored.
-- The active L2 Outbox instance replacement is effective based on the checked Profile; the new checkpoint binds the identity of the new instance and the independent count, while the old checkpoint remains based on the old historical authentication. The last Epoch of the old instance and all archived root files are preserved, and the count of the new instance is not interpreted as a rollback of the old instance (V46/V77).
+- V46/V77 require the configured L2 Outbox identity at every execution height, CL-only inheritance and historical record preservation. Reject an identity change, a count reset or a different root at equal count. At rollover verify the sealed root against the Accepted state and the new root against the checkpoint. A future profile introducing instance replacement must preserve historical proof and redemption obligations.
 
 ##### V37 | Deposit SubBalance and Refund Rejection
 
@@ -1442,6 +1442,8 @@ All positive branches that meet the legal recovery criteria must demonstrate: th
 #### D.10 L1/L2 Contract Identity, Physical Deployment, and Upgrade
 
 ##### V60 | Dual-chain Deployment Matrix, Pre-deployment Slots, and Historical Upgrades
+
+For the current Hub, verify the deployed runtime, layout, permissions, queue, funding and recovery against the registered Profile. The cross-version requirements below are activation gates for the first approved replacement. Single-version replay cannot satisfy those gates.
 
 - Ethereum L1, per §1.7.7, separately authenticates the Settlement/Historical Verifier, Finality verification entry point, unique SourceLogOutbox, genuine Escrow, public Dispatcher, mapping and Generic Factory, as well as the Owner/optional Pauser for each actual business contract, independent upgrade authority, and two separate sets of operation authorization for Settlement; any error chain domain, error code, address reuse, arbitrarily set root, or ineffective proxy implementation is rejected.
 - The fixed physical responsibilities of L2 `L1Origin/RequestHub/DepositEscrow/Treasury/OperationsVault/BridgeDispatcher/Outbox/NativeReserve/AdapterRegistry/L2ETH/CallerFactory/FeeLedger` are verified via a matrix; **RequestHub is the sole business submission entry and assigns and exports ordered sequences. DepositEscrow keeps separate principal and KeyReveal Tip records. The transaction atomically enqueues the request, locks the applicable funds and pays the fixed KeyReveal DA fee to the Vault. Export preserves submission order.** Slots `0x1104`, `0x1106` and `0x2102` are reserved empty to prevent accidental registration, and the L2ETH address exactly equals `0x420000000000000000000000000000000000000A`. The allocated Predeploy Genesis nonce/code and disable status are verifiably authentic, and empty addresses that are preemptively deployed or managed by incorrect proxies cannot be activated.
