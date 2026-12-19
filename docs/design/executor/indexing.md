@@ -286,7 +286,7 @@ Let $ D(X) $ be the Keccak-256 hash of the UTF-8 string $ `METIS_X_V1` $. Each t
 | EvidenceID | `K(abi.encode(D(ROOT_EVIDENCE), K(RootEvidence)))` |
 | RootRef | `abi.encode(bytes32 rootIdentityID, uint32 tileFormatVersion, bytes32 evidenceID)` occupies exactly 96 bytes. Reject nonzero padding in the high 28 bytes of the second word. RootRefID is `K(abi.encode(D(ROOT_REF), K(RootRef)))`. |
 
-The [discovery](../../../spec/testvectors/executor/static-discovery.json), [tile](../../../spec/testvectors/imt/tiles.json) and [proof](../../../spec/testvectors/executor/root-proof.json) vectors give the exact paths, reference bytes and batch calldata. Recompute AcceptedID from the Metis network instance, Settlement instance, BatchID, the record’s own ProofConfigHash and complete postAnchor under D(ACCEPTED). The registry network is the Ethereum execution genesis hash. H can advance independently of execution height.
+The [discovery](../../../spec/testvectors/executor/static-discovery.json), [tile](../../../spec/testvectors/imt/tiles.json) and [proof](../../../spec/testvectors/executor/root-proof.json) vectors give the exact paths, reference bytes and batch calldata. Recompute [AcceptedID](../../../contracts/contracts/l1/SettlementRange.sol) as `K(abi.encode(D(ACCEPTED), network, settlementInstance, record.batchCommitment, record.proofConfigHash, record.postAnchor))`. The first record word commits to the ordered list of BatchIDs, including its count even for a singleton. Use the full post-anchor at the final height of the range. H can advance independently of execution height. The Settlement network identifies the Metis network instance. The Registry network is the Ethereum execution genesis hash.
 
 ### 5.3 M→E record selection
 

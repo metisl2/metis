@@ -15,15 +15,20 @@ The detailed data protocol, Go DA Tool, Rust Stateless STF/Guest/Host, Solidity 
 #### 7.1.1 Range Continuity and Execution Sub-chain
 
 ```text
-range = one complete DA Batch
-range.start == previousAccepted.end + 1
-range.parentAnchor == previousAccepted.StateAnchor
-for each real committed H in range:
-    verify block and complete state transition
-    E += (result == NORMAL ? 1 : 0)
+require 1 <= len(batches) <= 64
+anchor = currentAnchor()  // Genesis before the first acceptance
+for batch in batches:  // use the submitted order
+    require batch.startHeight == anchor.consensusHeight + 1
+    require batch.parentBlockID == anchor.consensusBlockID
+    anchor = verifyCompleteBatch(batch, anchor)  // full post-anchor
+require anchor == claim.post
 ```
 
-Cover NORMAL, NO_REVEAL, and INVALID_PAYLOAD without gaps. The absence of a Bid, an Attempt, a RecoveryNotice, or a SAFETY_HALT does not create a virtual block. A consensus-only Range advances H and the CL Root while inheriting the execution anchor and Outbox. Competing or overlapping DA publications are allowed. Settlement atomically accepts a single complete Batch from the exact parent anchor. It cannot accept across Batches or settle a partial Batch. Split Batches at the first change of ProtocolVersion selected by T_exec. The first range starts at H=1. The current fresh settlement deployment starts at H=0/E=0. The native legacy Genesis can use a nonzero E, which is outside that deployment path.
+A settlement range contains **1–64 complete DA Batches** with distinct nonzero BatchIDs in height order. The [aggregate proof](../da-settlement/proof.md#ordered-settlement-commitments) establishes continuity in that order. The first Batch starts at `latestAcceptedHeight + 1` from the exact current StateAnchor. Each subsequent Batch inherits the preceding Batch’s full post-anchor. All Batches share one network, one ProtocolVersion selected by `T_exec` and one authenticated History checkpoint. End both the Batch and the range before a version change, including a CL-only activation.
+
+Verify every committed height exactly once. NORMAL advances H and E by one. NO_REVEAL and INVALID_PAYLOAD advance H and the CL state while inheriting the execution anchor and Outbox. A missing Bid, an Attempt, a RecoveryNotice or a SAFETY_HALT creates no virtual block. The first range starts at H=1. Fresh settlement starts at H=0/E=0. Native legacy Genesis may have nonzero E and requires a separate deployment path.
+
+Competing or overlapping publications are allowed. An accepted range cannot contain gaps, overlaps or partial Batches. [`acceptRange`](../da-settlement/finality.md#112-acceptance-algorithm) verifies the aggregate against the current parent and ordered publication masks, advances the cursor atomically and writes one AcceptedRecord at the final height. Intermediate Batch boundaries receive no record. Failure leaves the cursor and records unchanged.
 
 #### 7.1.2 Complete Proofing Coverage List
 
@@ -131,7 +136,8 @@ Each settlement range covers one source protocol version. The full approved plan
 | AdmitBatch / AuthenticateParentAnchor | Unreliable request, starting point and prior evidence → Local acceptance/condition dependence/waiting/rejection (DA/ZK §9.4) |
 | CheckSubmissionReadiness | Verified Proof, parent dependency, current inspection L1 View/Publication/History/Authorization → Can be submitted or categorized for pending/denied; not Accepted |
 | BuildTransitionWitness | Parent StateAnchor, range, and Record commitment → untrusted, independently authenticatable Witness |
-| RequestStateProof / VerifyStateProof | Complete Batch/Replay/Witness/History Facts → Signature/DA/State/History Aggregated Proof and Precise Public Output |
+| RequestStateProof / VerifyStateProof | Contiguous records within one Batch, authenticated parent, Witness and History facts → State proof with both anchors and the replay and authentication folds |
+| SettlementAggregation | Ordered State, DA and signature proofs for every complete Batch and one shared History proof → aggregate proof and exact Settlement public values |
 | AcceptRange | Current authorizedProvers, enabled P, ordered claim, current bitmaps, registered checkpoint, exact parent anchor and aggregate proof → one atomic endpoint |
 | RegisterFinalizedCheckpoint / VerifyHistoricalL1Source | Ethereum's true native authority, fixed Anchor, and verifiable Witness → Verified checkpoint/historical fact |
 | ObserveFinalization / VerifyAccepted | Actual finalized checkpoint and specific Accepted Storage proof → immutable authenticated fact for the AcceptedID. Local observation does not authorize payment. |

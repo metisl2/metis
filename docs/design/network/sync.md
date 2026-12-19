@@ -95,12 +95,12 @@ Starting from the authentication Genesis (H=0, E=G) or the jointly installed par
 
 #### 8.4.1 P2P / Ethereum DA Shared Replay Import Pipeline
 
-P2P retrieves the jointly installed SignedBlock, Body/Candidate, and necessary specification preimage; DA Derivation recovers the complete Batch Manifest, actual Publication, and original Blob from the Ethereum certified view and DA Archive, verifying the actual KZG commitment/versioned hash, 31-byte Packing, Segment, and Replay Commitment. Both sources are converted into the same source history specification input, without using an independent DA StateDB, and do not install unknown CL/EL states directly from L1 declarations or ZK public outputs.
+P2P retrieves the jointly installed SignedBlock, Body/Candidate, and necessary specification preimage; DA Derivation authenticates the ordered BatchIDs of each accepted range. For every Batch it recovers the Manifest, publications and original Blobs from authenticated Ethereum history and the DA Archive, then verifies KZG commitments, versioned hashes, 31-byte packing, Segments and the replay commitment. Both sources are converted into the same source history specification input, without using an independent DA StateDB, and do not install unknown CL/EL states directly from L1 declarations or ZK public outputs.
 
 ```mermaid
 flowchart TD
     P["P2P: SignedBlock / Preimage restoration"] --> I["Common Replay Import"]
-    D["Ethereum DA: Complete Batch Recovery and Carrier Authentication"] --> I
+    D["Ethereum DA: Recover and authenticate every Batch in the range"] --> I
     A["DA Archive / Archive Node: Preimage and Historical Data"] --> P
     A --> D
     L["Independent Ethereum CL/EL / History Witness"] --> I
@@ -145,8 +145,8 @@ The externally confirmed main definition is [DA/ZK §13](../da-settlement/finali
 
 **Standard EVM RPC confirmation.** `safe` and `finalized` use locally installed L1Settlement Accepted records authenticated in the common Ethereum Safe view and in Ethereum finalized history, respectively. Resolve the records to their actual execution heights. Use the authenticated finalized endpoint as the lower bound for `safe`. See [Settlement Finality](../da-settlement/finality.md#13-node-synchronization-safe-head-and-finalitytracker).
 
-- Offline DA replay authenticates an Accepted-finalized publication prefix, proves the canonical transactions and receipts, and checks the Manifest, complete Blob coverage, original bytes, KZG and Replay commitment before jointly installing verified history. Its progress and first blocker are reported by Replay DA.
-- Replay may reuse the verification of an identical installed prefix with complete STF evidence. A checkpoint snapshot verifies its authenticated endpoint. Complete Batch replay verifies the full range.
+- Offline DA replay authenticates an Accepted-finalized prefix and proves the canonical transactions and receipts. For each range, match the ordered BatchIDs to its BatchCommitment, then check every Manifest, complete Blob coverage, original bytes, KZG and Replay commitment before jointly installing verified history. Its progress and first blocker are reported by Replay DA.
+- Replay may reuse the verification of an identical installed prefix with complete STF evidence. A checkpoint snapshot verifies its authenticated endpoint. Only the final height of the [complete settlement range](../da-settlement/finality.md#132-independent-official-da-replay) has an Accepted record. An internal Batch boundary cannot authorize a settlement tag.
 - P2P supplies signed history and authenticated preimages required for installation. An Accepted record ahead of local history can guide synchronization. RPC tags advance only to endpoints matching the installed history.
 - An Ethereum reorg can withdraw unfinalized Accepted and Safe observations. Rebuilding the settlement index preserves installed CL/EL history and signer commitments. A conflict between installed history and independently authenticated Accepted-finalized evidence triggers a safety halt.
 
@@ -248,7 +248,7 @@ Fetch and authenticate concrete Accepted-finalized StateAnchor
     -> common Replay Import from H+1
 ```
 
-The import must independently recompute the two items CL SMT and EL MPT. It includes verification of reachability, actual H/E, BlockID/execution hash, economic/permissions/bridge/paid status, as well as the necessary historical Header from real anchor authentication (including BLOCKHASH window), parent L1Anchor, Outbox, and archive closure. Snapshot can only be installed jointly when there is no conflict with authenticated history and the pending signer/CommitID responsibilities have been safely resolved. It cannot cover the submitted state or re-execute payments. Unverified historical input cannot initiate subsequent execution or signing; independent DA replay proves complete Batch verification separately from snapshot installation. Before GC, the necessary history and preimage reachability must be verified, and FinalityTracker will be rebuilt independently.
+The import must independently recompute the two items CL SMT and EL MPT. It includes verification of reachability, actual H/E, BlockID/execution hash, economic/permissions/bridge/paid status, as well as the necessary historical Header from real anchor authentication (including BLOCKHASH window), parent L1Anchor, Outbox, and archive closure. Snapshot can only be installed jointly when there is no conflict with authenticated history and the pending signer/CommitID responsibilities have been safely resolved. It cannot cover the submitted state or re-execute payments. Unverified historical input cannot initiate subsequent execution or signing; independent DA replay verifies all Batches in the skipped ranges separately from snapshot installation. Before GC, the necessary history and preimage reachability must be verified, and FinalityTracker will be rebuilt independently.
 
 ### 9.3 Legacy Migration Isolation
 
