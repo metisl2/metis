@@ -35,7 +35,7 @@ func (r *publicationResult) add(o *publicationObservation) {
 	r.Covered++
 	if n := len(r.Carriers); n != 0 {
 		prev := &r.Carriers[n-1]
-		if prev.TxHash == o.Included.TxHash && prev.end() == o.Index {
+		if prev.TxHash == o.Included.TxHash && prev.Publication == o.Included.Publication && prev.end() == o.Index {
 			prev.Count++
 			return
 		}
@@ -136,6 +136,7 @@ func (a *account) nextRequested(ctx context.Context, t *Task, n uint64, reconcil
 		}
 	}
 	if len(a.result.Missing) > 0 {
+		a.confirmation = nil
 		start := a.result.Missing[0]
 
 		if r, e := a.manager.Record(n); e == nil {
@@ -152,16 +153,66 @@ func (a *account) nextRequested(ctx context.Context, t *Task, n uint64, reconcil
 	return nil, a.confirmRequest(ctx, *t)
 }
 
-// A full bitmap alone is insufficient. Verify the original carrier interval
-// and reuse its receipt only for members of that same signed local request.
+// Only a single outstanding CLI request can reuse a verified prefix. Across
+// process restarts, the journaled observations are lookup hints again.
+type confirmationProgress struct {
+	head      *types.Header
+	positions []*publicationObservation
+}
+
+func (a *account) resumeConfirmation(ctx context.Context) ([]*publicationObservation, error) {
+	saved := a.confirmation
+	if saved == nil {
+		return nil, nil
+	}
+	first := saved.positions[0]
+	if first.Target != a.view.SettlementTarget || first.Network != a.view.Network || saved.head.Number.Cmp(a.view.Head.Number) > 0 {
+		return nil, nil
+	}
+	err := a.checkCanonical(ctx, saved.head.Number.Uint64(), saved.head.Hash())
+	if errors.Is(err, errViewChanged) {
+		return nil, nil
+	}
+	return saved.positions, err
+}
+
 func (a *account) confirmRequest(ctx context.Context, t Task) error {
-	head := a.view.Head
 	a.result.Covered = 0
-	var positions []*publicationObservation
-	var receipt *types.Receipt
+	positions, err := a.resumeConfirmation(ctx)
+	if err != nil {
+		return err
+	}
+	a.confirmation = nil
+	for _, o := range positions {
+		a.result.add(o)
+	}
+	progress := &confirmationProgress{a.view.Head, positions}
+	err = a.verifyCarriers(ctx, t, progress)
+	if err != nil && (!errors.Is(err, context.DeadlineExceeded) || len(progress.positions) == 0) {
+		return err
+	}
+	// A timed-out prefix is useful for the next round but cannot complete
+	// the request. Write it as active watches before returning to poll.
+	if saveErr := savePositions(a.manager, progress.positions, true); saveErr != nil {
+		return saveErr
+	}
+	if err != nil {
+		a.confirmation = progress
+		return err
+	}
+	a.task = progress.positions[0]
+	a.positions = progress.positions
+	a.result.State = "included"
+	return nil
+}
+
+func (a *account) verifyCarriers(ctx context.Context, t Task, progress *confirmationProgress) error {
+	head := progress.head
+	var receipt *verifiedCarrier
 	var round txmanager.Record
 	var nonce uint64
-	for i := t.Index; i < t.span().end(); i++ {
+	var err error
+	for i := t.Index + a.result.Covered; i < t.span().end(); i++ {
 		o := a.position(t.BatchID, i)
 		if err := o.load(a.manager); err != nil {
 			return err
@@ -172,7 +223,6 @@ func (a *account) confirmRequest(ctx context.Context, t Task) error {
 		if o.Nonce != nil {
 			if round.Intent.Publication == nil || nonce != *o.Nonce {
 				nonce = *o.Nonce
-				var err error
 				round, err = a.manager.Record(nonce)
 				if err != nil {
 					return err
@@ -182,8 +232,7 @@ func (a *account) confirmRequest(ctx context.Context, t Task) error {
 				o.adopt(nonce, round)
 			}
 		}
-		if receipt == nil || !slices.Contains(o.SignedVersions, receipt.TxHash) || o.signedRange(receipt.TxHash) != positions[len(positions)-1].Included.Publication {
-			var err error
+		if !receipt.covers(o) {
 			receipt, err = a.lookupCarrier(ctx, o, head)
 			if err != nil {
 				return errors.Join(err, o.save(a.manager))
@@ -195,46 +244,32 @@ func (a *account) confirmRequest(ctx context.Context, t Task) error {
 		if err := o.recordCarrier(receipt); err != nil {
 			return err
 		}
-		positions = append(positions, o)
+		progress.positions = append(progress.positions, o)
 		a.result.add(o)
 	}
-	if err := a.checkCanonical(ctx, head.Number.Uint64(), head.Hash()); err != nil {
-		return err
-	}
-	if err := savePositions(a.manager, positions, true); err != nil {
-		return err
-	}
-	a.task = positions[0]
-	a.positions = positions
-	a.result.State = "included"
-	return nil
+	return a.checkCanonical(ctx, head.Number.Uint64(), head.Hash())
 }
 
-func (o *publicationObservation) recordCarrier(receipt *types.Receipt) error {
+func (v *verifiedCarrier) covers(o *publicationObservation) bool {
+	if v == nil || o.Index < v.span.Offset || o.Index >= v.span.end() {
+		return false
+	}
+	if v.peerHashes == nil {
+		return slices.Contains(o.SignedVersions, v.TxHash) && o.signedRange(v.TxHash) == v.span
+	}
+	// Preserve local receipt priority when a peer overlaps a local attempt.
+	return len(o.SignedVersions) == 0 && v.peerHashes[o.Index-v.span.Offset] == o.VersionedHash
+}
+
+func (o *publicationObservation) recordCarrier(receipt *verifiedCarrier) error {
 	if receipt == nil {
 		o.reconcile(nil)
 		return nil
 	}
-	contract, err := registryABI()
-	if err != nil {
-		return err
+	if slices.Contains(o.SignedVersions, receipt.TxHash) && receipt.span != o.signedRange(receipt.TxHash) {
+		return errors.New("local carrier event differs from frozen publication")
 	}
-	pos := frozenPosition{o.Target.Address, o.BatchID, o.Index, o.VersionedHash}
-	for _, log := range receipt.Logs {
-		rel, count, ok, e := pos.publicationIndex(contract.Events["DAPublished"], log)
-		if e != nil {
-			return e
-		}
-		if !ok {
-			continue
-		}
-		span := blobRange{o.Index - rel, count}
-		if slices.Contains(o.SignedVersions, receipt.TxHash) && span != o.signedRange(receipt.TxHash) {
-			return errors.New("local carrier event differs from frozen publication")
-		}
-		o.reconcile(receipt)
-		o.Included.Publication = span
-		return nil
-	}
-	return errors.New("missing publication event")
+	o.reconcile(receipt.Receipt)
+	o.Included.Publication = receipt.span
+	return nil
 }

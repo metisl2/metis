@@ -106,7 +106,7 @@ type daWork struct {
 
 type daCandidate struct {
 	Manifest  da.BatchManifest
-	HintBlock uint64 `json:",omitempty"` // First publication seen without its registration.
+	HintBlock uint64 `json:",omitempty"` // Latest discovery that the proof must cover.
 	// A nonzero Proof means the complete bitmap was authenticated. Otherwise
 	// Check distinguishes queued work from a proved incomplete publication.
 	Proof          l1Point

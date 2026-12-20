@@ -262,6 +262,105 @@ func TestDAFinalizedSync(t *testing.T) {
 		}
 		return p, true
 	}
+	t.Run("limited forward and repair windows across restart", func(t *testing.T) {
+		local, store := n, daTestDB(t)
+		hint := event
+		hint.BlockNumber = 1200
+		primary := &testL1Pair{logs: []types.Log{hint}, logLimit: 1000, limitError: "exceed maximum block range 1000"}
+		other := &testL1Pair{logs: []types.Log{registered(first, 1100)}, logLimit: 1000, limitError: "Log response size exceeded"}
+		left, _ := primary.endpoints(t)
+		right, _ := other.endpoints(t)
+		open := func() *Sync {
+			worker := daTestSync(t, local, image, store, instance)
+			worker.primary, worker.independent = left, right
+			return worker
+		}
+		worker := open()
+		anchor := l1source.Anchor{Number: 3000, Execution: word(70)}
+		step := func() {
+			t.Helper()
+			if err := worker.advanceDA(t.Context(), anchor, clock); err != nil {
+				t.Fatal(err)
+			}
+		}
+		step()
+		v := worker.DAStatus()
+		if v.Scan == 0 || v.Scan > 1000 {
+			t.Fatal(v, primary.filters)
+		}
+		for worker.DAStatus().Scan < hint.BlockNumber {
+			prev := worker.DAStatus().Scan
+			step()
+			if worker.DAStatus().Scan <= prev {
+				t.Fatal("stalled before hint")
+			}
+		}
+		repair := worker.da.index.work.Repair
+		if repair.Through != v.Scan || repair.Lookup != id1 || repair.Target.Number != 3000 {
+			t.Fatal(v, repair, primary.filters, other.filters)
+		}
+		worker = open()
+		anchor.Number, anchor.Execution = 3200, word(71)
+		for range 10 {
+			prev := worker.DAStatus().Scan
+			step()
+			if worker.DAStatus().Scan == anchor.Number && worker.da.index.work.Repair == (daScan{}) {
+				break
+			}
+			if prev < anchor.Number && worker.DAStatus().Scan <= prev {
+				t.Fatal("forward scan stalled", worker.DAStatus())
+			}
+		}
+		if worker.DAStatus().Scan != anchor.Number || worker.da.index.work.Repair != (daScan{}) ||
+			worker.da.index.pending[id1] == nil || worker.da.index.pending[id1].Manifest != first {
+			t.Fatal("failed to recover registration", worker.DAStatus(), primary.filters, other.filters)
+		}
+		for _, pair := range []*testL1Pair{primary, other} {
+			if pair.filters[0] != [2]uint64{1, LogWindow} || !slices.Contains(pair.filters, [2]uint64{1, v.Scan}) {
+				t.Fatal(pair.filters)
+			}
+		}
+		if other.filters[len(other.filters)-1][1] != 3000 {
+			t.Fatal("repair target moved", other.filters)
+		}
+	})
+	t.Run("retire only authenticated absent registrations", func(t *testing.T) {
+		local, store := n, daTestDB(t)
+		worker := daTestSync(t, local, image, store, instance)
+		keys := checkpoint.PublicationProofSlots([]common.Hash{id1})
+		root, opening := proxyOpening(t, s.route.Address, s.route.ProxyCodeHash, map[common.Hash]common.Hash{word(5): s.route.Network, word(6): instance}, keys)
+		source := func(proof checkpoint.AccountOpening) l1source.Reference {
+			pair := &testL1Pair{logs: []types.Log{registered(first, 150)}, rpcReply: func(req testRPCRequest) (any, bool) { return proof, req.Method == "eth_getProof" }}
+			ref, _ := pair.endpoints(t)
+			return ref
+		}
+		anchor := l1source.Anchor{Number: 150, Execution: word(72), State: root}
+		missing := opening
+		missing.StorageProof = missing.StorageProof[:2]
+		worker.primary = source(missing)
+		if err := worker.advanceDA(t.Context(), anchor, clock); err != nil {
+			t.Fatal(err)
+		}
+		if v := worker.DAStatus(); v.Pending != 1 || v.Errors["proof"] != 1 {
+			t.Fatal(v)
+		}
+		worker = daTestSync(t, local, image, store, instance)
+		worker.primary = source(opening)
+		older := anchor
+		older.Number--
+		worker.proveDA(t.Context(), older, clock)
+		if worker.da.index.pending[id1] == nil {
+			t.Fatal("removed with an older anchor")
+		}
+		if err := worker.advanceDA(t.Context(), anchor, clock); err != nil {
+			t.Fatal(err)
+		}
+		for _, w := range []*Sync{worker, daTestSync(t, local, image, store, instance)} {
+			if v := w.DAStatus(); v.Pending != 0 || v.Scan != 150 || w.view.DAFinalized != nil {
+				t.Fatal(v)
+			}
+		}
+	})
 	a := &testL1Pair{logs: []types.Log{event, registered(tail, event.BlockNumber+1)}, rpcReply: reply}
 	b := &testL1Pair{logs: []types.Log{registered(first, event.BlockNumber), registered(tail, event.BlockNumber+1)}, rpcReply: reply}
 	left, _ := a.endpoints(t)
@@ -678,7 +777,11 @@ func TestDAStalledRepair(t *testing.T) {
 	repeat := func(at l1Point) types.Log {
 		return types.Log{Address: s.route.Address, BlockNumber: at.Number, Topics: []common.Hash{daPublished, at.Hash}, Data: data}
 	}
-	pair := &testL1Pair{logs: []types.Log{repeat(first), repeat(next)}}
+	newer := repeat(next)
+	original := repeat(first)
+	original.Topics[1] = word(9)
+	newer.Topics[1] = original.Topics[1]
+	pair := &testL1Pair{logs: []types.Log{repeat(first), repeat(next), original, newer}}
 	s.primary, _ = pair.endpoints(t)
 	s.independent, _ = pair.endpoints(t)
 	scan := func(target l1Point, repair bool) {
@@ -692,12 +795,12 @@ func TestDAStalledRepair(t *testing.T) {
 	scan(first, true)
 	// While repair is in flight, the main cursor sees a newer publication.
 	scan(next, false)
-	if x.missing != 2 {
+	if x.missing != 3 {
 		t.Fatal("lost a lookup before completing its sweep", x.missing)
 	}
 	scan(next, true)
-	if x.missing != 1 || x.pending[next.Hash] == nil {
-		t.Fatal("expected only the newer hint to survive the first sweep", x.missing)
+	if x.missing != 2 || x.pending[next.Hash] == nil || x.pending[first.Hash] != nil || x.pending[word(9)] == nil {
+		t.Fatal("lost the new or refreshed hint above the repair target", x.missing)
 	}
 	now = now.Add(time.Minute)
 	scan(next, true)

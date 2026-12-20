@@ -116,7 +116,7 @@ Devnet runs `node-recovery.mjs` as part of `make integration-check`. It verifies
 
 The [Recovery Regression workflow](../.github/workflows/recovery.yml) runs on pull requests and daily at 20:17 UTC on the default branch and supports manual runs. It checks on-chain Sequencer key rotation and backup relay recovery, independent network instances sharing a ChainID, and Go signing, installation, history source, and RPC tests with the race detector. Reproduce it by running the Solidity dependency installation above, then `make bootstrap-rust bootstrap-js && make -k recovery-check`. The individual targets are `check-operator-rotation`, `check-network-isolation`, and `test-go-recovery-race`.
 
-The [Settlement Regression workflow](../.github/workflows/settlement.yml) runs on pull requests and daily at 21:43 UTC on the default branch. To run all three scenarios manually, select **Actions → Settlement Regression → Run workflow**. Each scenario starts a separate minimal-preset Ethereum network. The jobs run independently, even if one fails.
+The [Settlement Regression workflow](../.github/workflows/settlement.yml) runs on pull requests and daily at 21:43 UTC on the default branch. To run all four scenarios manually, select **Actions → Settlement Regression → Run workflow**. Each scenario starts a separate minimal-preset Ethereum network. The jobs run independently, even if one fails.
 
 After installing the locked dependencies above, start Docker with Compose v2 or later and install jq and ripgrep. For Bridge, also install the AWS CLI (`aws`). It configures two local S3 stores with test credentials. No AWS account is required. Run these commands from the repository root. Each scenario must finish successfully and report the checks in the table.
 
@@ -124,6 +124,7 @@ After installing the locked dependencies above, start Docker with Compose v2 or 
 | --- | --- | --- |
 | Bridge | `make contracts-build && bash tools/da/settlement-live.sh bridge` | `bridge_ranges` |
 | Snapshot | `make contracts-build && bash tools/da/settlement-live.sh snapshot` | `TestDAFinalizedColdPrefix`, `TestDAFinalizedSnapshot`, `finalized_snapshot_interval`, `snapshot::finalized_snapshot_normal` |
+| Safe replay | `make contracts-build && L1_PRESET=minimal bash tools/da/settlement-live.sh safe` | `TestSafeDAReplayOnEthereum` must pass before the finalized recovery and fault checks finish |
 | DA finalized | `make contracts-build && L1_PRESET=minimal bash tools/da/live-check.sh` | `DA finalized stages 1-6 passed` and independent Safe replay |
 
 The DA job uses no Prover or acceptance. Check `build/replay-da.*/da-stage-{1..6}.json` for the raw settlement results, authenticated scans and masks. Expect null, H2, H2, H2, H5 and H5 including the first offline read. The Snapshot job publishes H3–5 before accepting H2. Compare `authenticate` and `restart` in `da-prefix.json`. Both must show Finalized H2, DA H5 and complete bitmaps at their respective authenticated execution hashes. The restart retains authenticated H2 and clears only the DA index. The imported Snapshot test checks two distinct ways to close the H3 gap, a separate publication and a higher locally matched Finalized endpoint. See [M5](plans/m5.md#finalized-publication-progress).

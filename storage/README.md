@@ -116,11 +116,11 @@ The node opens Pebble at `<data-dir>/l1-settlement` with its approved route and 
 | --- | --- |
 | `da/head` | Local Genesis, network, instance, complete installed Head and finalized execution observation or AcceptedID |
 | `da/work` | Prefix BlockID, candidate count, inclusive main cursor, fixed repair target, progress and optional BatchID lookup |
-| `da/batch/` + BatchID | L1 block of a publication awaiting registration, or its Manifest, proof work, full publication observation and matched local endpoint if available |
+| `da/batch/` + BatchID | Latest L1 discovery block while awaiting registration or a complete proof, plus the Manifest, proof work, authenticated coverage and matched local endpoint when available |
 
 The single worker commits changed rows, progress and Head in one batch and syncs before publication. Restart validates the domain and installed Head before serving. Missing work or a count mismatch discards the suffix and reopens the inclusive scan at the valid prefix. An invalid prefix also invalidates its cursors. A lower installation never truncates a prior Batch. A pending interval must match the installed lineage before reuse. Only candidates ending at or below the prefix can be removed solely on height.
 
-An interrupted publication retries the committed endpoint before further DA log or proof queries. A completed BatchID search can drop an unresolved lookup hint. A full repair sweep retires unresolved hints through its fixed target and keeps hints from later blocks. Known partial publications remain available for later events or repair. A failed proof group persists its split into individual requests. Retry timers are process-local.
+An interrupted publication retries the committed endpoint before further DA log or proof queries. A completed BatchID search can drop an unresolved lookup hint. A full repair sweep retires unresolved hints through its fixed target and keeps hints from later blocks. An authenticated zero bitmap retires a candidate once the proof covers its latest discovery block. Known nonzero partial publications remain available for later events or repair. A failed proof group persists its split into individual requests. Retry timers are process-local.
 
 This local cache is trusted after verification. It cannot supply an external proof. Rebuilding it preserves `route`, `final:`, `proof:` and finality conflict evidence. Retain the original DA archive and Settlement evidence independently.
 

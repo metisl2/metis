@@ -190,17 +190,28 @@ func (p frozenPosition) publicationIndex(event abi.Event, log *types.Log) (relat
 	return relative, count, relative < count, nil
 }
 
-func (p frozenPosition) registeredReceipt(event abi.Event, receipt *types.Receipt, hashes []common.Hash) (bool, error) {
+// Keep the exact event that matched the transaction. One wrapper receipt
+// can publish the same Blob hashes at several different offsets.
+type verifiedCarrier struct {
+	*types.Receipt
+	span       blobRange
+	peerHashes []common.Hash // Local receipts are backed by signed ranges.
+}
+
+func (p frozenPosition) registeredReceipt(event abi.Event, receipt *types.Receipt, hashes []common.Hash) (*verifiedCarrier, error) {
 	for _, log := range receipt.Logs {
 		index, count, covered, err := p.publicationIndex(event, log)
 		if err != nil {
-			return false, err
+			return nil, err
 		}
-		if covered && uint64(count) == uint64(len(hashes)) && hashes[index] == p.hash {
-			return true, nil
+		if !covered || uint64(count) != uint64(len(hashes)) {
+			continue
+		}
+		if hashes[index] == p.hash {
+			return &verifiedCarrier{receipt, blobRange{p.index - index, count}, hashes}, nil
 		}
 	}
-	return false, nil
+	return nil, nil
 }
 
 // A local success must authenticate the whole frozen slice, including its exact offset.
@@ -241,7 +252,7 @@ func canonicalReceipt(ctx context.Context, client *ethclient.Client, hash common
 	return receipt, nil
 }
 
-func (a *account) lookupCarrier(ctx context.Context, o *publicationObservation, head *types.Header) (*types.Receipt, error) {
+func (a *account) lookupCarrier(ctx context.Context, o *publicationObservation, head *types.Header) (*verifiedCarrier, error) {
 	p := frozenPosition{o.Target.Address, o.BatchID, o.Index, o.VersionedHash}
 	contract, err := registryABI()
 	if err != nil {
@@ -282,7 +293,7 @@ func (a *account) lookupCarrier(ctx context.Context, o *publicationObservation, 
 // Give each known hash a turn before historical logs. If a lookup exhausts
 // a fresh round, resume after it. A later hash that got only the tail of a
 // round can retry first on the next one.
-func (a *account) knownRegistration(ctx context.Context, o *publicationObservation, p frozenPosition, event abi.Event, number *big.Int, s *carrierSearch) (*types.Receipt, error) {
+func (a *account) knownRegistration(ctx context.Context, o *publicationObservation, p frozenPosition, event abi.Event, number *big.Int, s *carrierSearch) (*verifiedCarrier, error) {
 	count := len(o.SignedVersions)
 	if known := o.Included; known != nil && !slices.Contains(o.SignedVersions, known.TxHash) {
 		count++
@@ -290,19 +301,20 @@ func (a *account) knownRegistration(ctx context.Context, o *publicationObservati
 	var lookupErr error
 	start := s.NextVersion
 	for i := start; i < count; i++ {
-		var receipt *types.Receipt
 		var err error
 		if i < len(o.SignedVersions) {
 			// The local signature already commits to the frozen Blob.
+			var receipt *types.Receipt
 			receipt, err = canonicalReceipt(ctx, a.client, o.SignedVersions[i])
 			if receipt != nil && err == nil && receipt.BlockNumber.Cmp(number) <= 0 {
 				ok, e := p.localReceipt(event, receipt, o.signedRange(receipt.TxHash))
 				if e != nil || ok {
-					return receipt, e
+					return &verifiedCarrier{receipt, o.signedRange(receipt.TxHash), nil}, e
 				}
 			}
 		} else {
 			known := o.Included
+			var receipt *verifiedCarrier
 			receipt, err = p.carrierReceipt(ctx, a.client, event, known.TxHash, known.BlockHash, number.Uint64())
 			if receipt != nil {
 				return receipt, nil
@@ -339,7 +351,7 @@ func (a *account) resumeSearch(ctx context.Context, o *publicationObservation, h
 
 // Search newest first. Geth can enforce a smaller rpc.rangelimit than
 // the normal log window. Retry the same upper bound with a shorter page.
-func (a *account) searchRegistration(ctx context.Context, o *publicationObservation, p frozenPosition, event abi.Event, s *carrierSearch, checkedReceipts bool) (*types.Receipt, error) {
+func (a *account) searchRegistration(ctx context.Context, o *publicationObservation, p frozenPosition, event abi.Event, s *carrierSearch, checkedReceipts bool) (*verifiedCarrier, error) {
 	start := a.view.FromBlock
 	query := ethereum.FilterQuery{Addresses: []common.Address{p.registry}, Topics: [][]common.Hash{{event.ID}, {p.batch}}}
 	var lookupErr error
@@ -349,7 +361,7 @@ func (a *account) searchRegistration(ctx context.Context, o *publicationObservat
 		query.FromBlock, query.ToBlock = new(big.Int).SetUint64(first), new(big.Int).SetUint64(last)
 		logs, err := a.client.FilterLogs(ctx, query)
 		if err != nil {
-			if first < last && strings.Contains(strings.ToLower(err.Error()), "block range") {
+			if first < last && l1sync.LogQueryTooLarge(err) {
 				s.Window = (last - first + 1) / 2
 				s.NextLog = 0
 				continue
@@ -384,7 +396,7 @@ func (a *account) searchRegistration(ctx context.Context, o *publicationObservat
 
 // Leave time for overlapping carriers. Save the first timeout for a
 // full-window retry while continuing to look for a faster proof.
-func (p frozenPosition) searchPage(ctx context.Context, client *ethclient.Client, event abi.Event, s *carrierSearch, logs []types.Log) (*types.Receipt, error) {
+func (p frozenPosition) searchPage(ctx context.Context, client *ethclient.Client, event abi.Event, s *carrierSearch, logs []types.Log) (*verifiedCarrier, error) {
 	var lookupErr error
 	for i, entry := range logs {
 		if ctx.Err() != nil {
@@ -421,7 +433,7 @@ func (p frozenPosition) searchPage(ctx context.Context, client *ethclient.Client
 	return nil, lookupErr
 }
 
-func (p frozenPosition) carrierReceipt(ctx context.Context, client *ethclient.Client, event abi.Event, hash, block common.Hash, through uint64) (*types.Receipt, error) {
+func (p frozenPosition) carrierReceipt(ctx context.Context, client *ethclient.Client, event abi.Event, hash, block common.Hash, through uint64) (*verifiedCarrier, error) {
 	receipt, err := canonicalReceipt(ctx, client, hash)
 	if err != nil || receipt == nil || receipt.BlockNumber.Uint64() > through || receipt.BlockHash != block {
 		return nil, err
@@ -436,11 +448,7 @@ func (p frozenPosition) carrierReceipt(ctx context.Context, client *ethclient.Cl
 	if pending || carrier.Hash() != hash || carrier.Type() != types.BlobTxType {
 		return nil, nil
 	}
-	ok, err := p.registeredReceipt(event, receipt, carrier.BlobHashes())
-	if err != nil || !ok {
-		return nil, err
-	}
-	return receipt, nil
+	return p.registeredReceipt(event, receipt, carrier.BlobHashes())
 }
 
 func (a *account) bitmap(ctx context.Context, o *publicationObservation, head *types.Header) (*big.Int, error) {

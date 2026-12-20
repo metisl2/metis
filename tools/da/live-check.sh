@@ -89,19 +89,20 @@ if (( tail_count > 1 )); then
   publish_position relay "$tail" 1 "$api" > "$work/tail-relay.tx"
 fi
 publish_position publisher "$tail" all "$api" > "$work/$tail.publication.json"
-jq -e --argjson count "$tail_count" '
-  .count==$count and .covered==$count and (.carriers|map(.count)|add)==$count and
-  ($count==1 or any(.carriers[]; .offset==1 and .local==false))
-' "$work/$tail.publication.json" >/dev/null
 node tools/da/check-finalized.mjs "$work" 4
 publish_position publisher "$middle" 0 "$api" > "$work/completion.tx"
-node tools/da/check-finalized.mjs "$work" 5
 el=$(jq -er .el0 "$work/sources.json")
 sender=$(jq -er .Domain.Sender "$work/publisher.account.json")
 nonce=$(cast nonce "$sender" --block pending --rpc-url "$el")
-publish_position publisher "$middle" all "$api" > "$work/$middle.publication.json"
+# A covered request must succeed even without access to the signing key.
+balance=$(cast balance "$sender" --rpc-url "$el")
+jq '.KeystoreFile += ".unavailable"' "$work/publisher.publish.json" > "$work/observe-only.json"
+"$METIS_DA_BIN" publisher publish "$middle" --all --config "$work/observe-only.json" \
+  --permission "$work/publication-permit.json" > "$work/$middle.publication.json"
 jq -e '.covered==9 and (.carriers|map(.count))==[1,1,6,1] and (.carriers[1].local|not)' "$work/$middle.publication.json" >/dev/null
 test "$(cast nonce "$sender" --block pending --rpc-url "$el")" = "$nonce"
+test "$(cast balance "$sender" --rpc-url "$el")" = "$balance"
+node tools/da/check-finalized.mjs "$work" 5
 stop_reader
 kill "$server"; wait "$server" || true; server=
 "${archive_compose[@]}" stop da-archive

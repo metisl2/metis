@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [bridge, snapshot, da-finalized]
+        scenario: [bridge, snapshot, da-finalized, safe]
     env:
       L1_PRESET: minimal
     runs-on: ubuntu-latest
@@ -91,6 +91,9 @@ jobs:
           case "$SCENARIO" in
             bridge)
               rg -Fxq 'test bridge_ranges ... ok' "$log"
+              ;;
+            safe)
+              rg -q '^--- PASS: TestSafeDAReplayOnEthereum ' "$log"
               ;;
             snapshot)
               rg -q '^--- PASS: TestDAFinalizedColdPrefix ' "$log"

@@ -183,7 +183,7 @@ func blobCount(hashes []common.Hash) uint32 {
 
 // One verified local event covers all still-active members of the same round.
 // Keep a newer liability or a retired watch independent of this observation.
-func (a *account) observeGroup(receipt *types.Receipt, mask *big.Int) error {
+func (a *account) observeGroup(receipt *verifiedCarrier, mask *big.Int) error {
 	span := a.task.Included.Publication
 	if span.Count == 1 {
 		return nil

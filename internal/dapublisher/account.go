@@ -59,12 +59,13 @@ type intake struct {
 	State string
 }
 type account struct {
-	positions  []*publicationObservation
-	resident   bool
-	requestEnd uint32
-	result     *publicationResult
-	duplicates []uint32
-	intake     *intake
+	positions    []*publicationObservation
+	resident     bool
+	requestEnd   uint32
+	result       *publicationResult
+	confirmation *confirmationProgress
+	duplicates   []uint32
+	intake       *intake
 	Configuration
 	readView             func(context.Context) (settlementView, error)
 	permit               string
@@ -426,7 +427,7 @@ func (a *account) observe(ctx context.Context, o *publicationObservation) error 
 		return err
 	}
 	mask, err := a.bitmap(ctx, o, a.view.Head)
-	var receipt *types.Receipt
+	var receipt *verifiedCarrier
 	if err == nil && mask.Bit(int(o.Index)) != 0 {
 		receipt, err = a.lookupCarrier(ctx, o, a.view.Head)
 	}

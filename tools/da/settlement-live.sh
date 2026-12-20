@@ -36,6 +36,10 @@ if [[ ! -x "$generator" && -z ${ETHGEN:-} ]]; then
 fi
 # Compile before genesis starts the fork clock, including on a cold CI runner.
 cargo build --locked -p metis-da-blob --bin verify-da
+if [[ ${1:-} == safe ]]; then
+  # Compiling after acceptance can consume the entire nonfinal Safe window.
+  go test -c -o "$work/safe.test" ./cmd/metis-node
+fi
 # Leave time for the funded deployment and the first settlement before Gloas.
 fork_epoch=8
 if [[ ${L1_PRESET:-minimal} == minimal ]]; then fork_epoch=24; fi

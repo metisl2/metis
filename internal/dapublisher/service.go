@@ -223,7 +223,7 @@ func (a *account) run(ctx context.Context, out io.Writer, t *Task) error {
 
 func (a *account) poll(ctx context.Context, out io.Writer, t *Task, monitor *telemetry.Worker) error {
 	var after string
-	a.result = nil
+	a.result, a.confirmation = nil, nil
 	for {
 		err := a.round(ctx, t, &after, monitor)
 
@@ -231,15 +231,16 @@ func (a *account) poll(ctx context.Context, out io.Writer, t *Task, monitor *tel
 			return e
 		}
 		if t != nil {
-			if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			if ctx.Err() != nil {
 				a.pending(out, *t)
-				return context.DeadlineExceeded
+				return ctx.Err()
 			}
 			switch {
 			case errors.Is(err, errViewChanged):
 				continue
-			case errors.Is(err, txmanager.ErrNewView), errors.Is(err, l1source.ErrReferencePending):
-				// Give a lagging RPC time to catch up before resampling.
+			case errors.Is(err, context.DeadlineExceeded), errors.Is(err, txmanager.ErrNewView), errors.Is(err, l1source.ErrReferencePending):
+				// An RPC or observation round can time out before the
+				// request. Resample and reconcile before doing more work.
 			case err != nil || a.result != nil && a.result.State == "included":
 				return a.publishResult(out, t, err)
 			}

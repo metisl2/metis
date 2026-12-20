@@ -186,6 +186,7 @@ func TestPublisherRanges(t *testing.T) {
 	event := contract.Events["DAPublished"]
 	task := Task{BatchID: id, Index: 1, Count: 6}
 	type fixture struct {
+		server  *rpc.Server
 		a       *account
 		backend *rangeRPC
 		permit  Permission
@@ -231,7 +232,7 @@ func TestPublisherRanges(t *testing.T) {
 		permit := Permission{Target: view.SettlementTarget, Authorization: common.Hash{1}, FirstIndex: &first, LastIndex: &last, GasLimit: 1000000, FeeCapWei: budget, TipCapWei: budget, BlobFeeCapWei: budget, MaxNetworkFeeWei: budget, CumulativeBudgetWei: budget, Expires: time.Now().Add(time.Hour), AllowRebroadcast: true}
 		write := func(path string, x any) { raw, e := json.Marshal(x); check(e); check(os.WriteFile(path, raw, 0600)) }
 
-		return fixture{&a, backend, permit, root, open, write, check}
+		return fixture{server, &a, backend, permit, root, open, write, check}
 	}
 	newMonitor := func(t *testing.T, root string) *telemetry.Worker {
 		t.Helper()
@@ -241,6 +242,116 @@ func TestPublisherRanges(t *testing.T) {
 		}
 		t.Cleanup(func() { monitor.Close() })
 		return monitor
+	}
+	for _, reorg := range []bool{false, true} {
+		t.Run(fmt.Sprintf("all peer publications reorg=%t", reorg), func(t *testing.T) {
+			f := setup(t)
+			a, b := f.a, f.backend
+			b.unfinalized = true
+			// One wrapper transaction publishes identical hashes at two
+			// offsets. The remaining transactions each publish up to six.
+			ordered := make([]common.Hash, da.MaxBatchBlobs)
+			for i := range ordered {
+				ordered[i] = common.Hash{1, byte(i)}
+			}
+			ordered[1] = ordered[0]
+			manifest := m
+			manifest.EncodedLength = da.MaxBatchBlobs * da.BlobCapacity
+			manifest.BlobHashesRoot = da.BlobHashRoot(ordered)
+			batch, err := manifest.ID()
+			f.check(err)
+			first := a.position(batch, 0)
+			first.bindIndex(manifest, ordered, time.Now())
+			f.check(first.save(a.manager))
+			*f.permit.FirstIndex, *f.permit.LastIndex = 0, 255
+			f.write(a.permit, f.permit)
+			var want []carrier
+			populate := func(head *types.Header, base uint64) {
+				b.logs = nil
+				want = nil
+				for i := uint32(0); i < 256; {
+					n := min(uint32(6), 256-i)
+					if i < 2 {
+						n = 1
+					}
+					tx := types.NewTx(&types.BlobTx{ChainID: uint256.NewInt(777), Nonce: base + uint64(i), To: a.view.Address, BlobHashes: ordered[i : i+n]})
+					if i == 1 {
+						tx = b.peers[want[0].TxHash]
+					}
+					h := tx.Hash()
+					b.peers[h] = tx
+					data, e := event.Inputs.NonIndexed().Pack(i, n)
+					f.check(e)
+					log := types.Log{Address: a.view.Address, Topics: []common.Hash{event.ID, batch}, Data: data, TxHash: h, BlockHash: head.Hash(), BlockNumber: 10}
+					b.logs = append(b.logs, log)
+					if b.receipts[h] == nil {
+						b.receipts[h] = &types.Receipt{Status: 1, TxHash: h, BlockHash: head.Hash(), BlockNumber: head.Number}
+					}
+					b.receipts[h].Logs = append(b.receipts[h].Logs, &log)
+					span := blobRange{i, n}
+					want = append(want, carrier{span, span, h, 10, false})
+					i += n
+				}
+			}
+			populate(a.view.Head, 0)
+			b.mask.SetBytes(bytes.Repeat([]byte{255}, 32))
+			// Stall the RPC at a deterministic point instead of waiting for
+			// a wall-clock two-minute observation window in every test.
+			var reads, rounds int
+			transport := rpcTransport(func(req *http.Request) (*http.Response, error) {
+				body, e := io.ReadAll(req.Body)
+				if e != nil {
+					return nil, e
+				}
+				if bytes.Contains(body, []byte("eth_getTransactionByHash")) {
+					reads++
+					if reads == 20 {
+						return nil, context.DeadlineExceeded
+					}
+				}
+				req.Body = io.NopCloser(bytes.NewReader(body))
+				w := httptest.NewRecorder()
+				f.server.ServeHTTP(w, req)
+				return w.Result(), nil
+			})
+			client, err := rpc.DialOptions(t.Context(), "http://publisher.test", rpc.WithHTTPClient(&http.Client{Transport: transport}))
+			f.check(err)
+			defer client.Close()
+			a.client = ethclient.NewClient(client)
+			a.readView = func(context.Context) (settlementView, error) {
+				rounds++
+				if rounds == 2 {
+					saved := a.position(batch, want[18].Offset)
+					f.check(saved.load(a.manager))
+					if saved.Included == nil || saved.Included.TxHash != want[18].TxHash {
+						t.Fatal("lost confirmed prefix")
+					}
+					if reorg {
+						b.head = types.CopyHeader(a.view.Head)
+						b.head.Extra = []byte{1}
+						a.view.Head = b.head
+						populate(b.head, 500)
+					}
+				}
+				return a.view, nil
+			}
+			var out bytes.Buffer
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			f.check(a.poll(ctx, &out, &Task{All: true, BatchID: batch}, newMonitor(t, f.root)))
+			var got publicationResult
+			f.check(json.Unmarshal(out.Bytes(), &got))
+			expectedReads := len(want) + 1
+			if reorg {
+				expectedReads += 19
+			}
+			if got.State != "included" || got.Covered != 256 || !slices.Equal(got.Carriers, want) || reads != expectedReads || rounds != 2 || b.broadcasts != 0 {
+				t.Fatalf("covered=%d carriers=%d reads=%d want=%d rounds=%d sends=%d", got.Covered, len(got.Carriers), reads, expectedReads, rounds, b.broadcasts)
+			}
+			if _, err := a.manager.Record(0); !errors.Is(err, pebble.ErrNotFound) {
+				t.Fatal("unexpected local signing record", err)
+			}
+		})
 	}
 	t.Run("finalized partial coverage and missing registration", func(t *testing.T) {
 		f := setup(t)
@@ -359,7 +470,9 @@ func TestPublisherRanges(t *testing.T) {
 		check := f.check
 
 		write(a.permit, permit)
-		a.readView = func(context.Context) (settlementView, error) { return settlementView{}, context.DeadlineExceeded }
+		ctx, cancel := context.WithDeadline(ctx, time.Now())
+		defer cancel()
+		a.readView = func(ctx context.Context) (settlementView, error) { return settlementView{}, ctx.Err() }
 		monitor := newMonitor(t, f.root)
 		for _, q := range []Task{task, {BatchID: id, All: true}} {
 			var out bytes.Buffer

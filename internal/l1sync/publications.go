@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
@@ -39,6 +40,17 @@ func abiArgs(names ...string) abi.Arguments {
 
 // LogWindow bounds settlement log queries in blocks.
 const LogWindow = 2048
+
+// LogQueryTooLarge identifies provider limits that a shorter range can resolve.
+// Transport errors and unavailable history still need failover and backoff.
+func LogQueryTooLarge(err error) bool {
+	msg := strings.ToLower(err.Error())
+	rangeLimit := strings.Contains(msg, "block range") && (strings.Contains(msg, "limit") ||
+		strings.Contains(msg, "exceed") || strings.Contains(msg, "maximum") || strings.Contains(msg, "too large") || strings.Contains(msg, "too wide"))
+	return rangeLimit || strings.Contains(msg, "response size exceeded") ||
+		strings.Contains(msg, "response too large") || strings.Contains(msg, "too many results") ||
+		strings.Contains(msg, "query returned more than")
+}
 
 type batch struct {
 	id       common.Hash

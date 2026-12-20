@@ -24,6 +24,9 @@ for name in fulu gloas; do
     grep -q 'frozen range history facts changed' "$work/conflicting-facts.log"
     test "$(cast nonce "$payer" --rpc-url "$el")" = "$nonce"
   fi
+  if [[ ${2:-} == safe && $name == gloas ]]; then
+    source tools/da/archive-fixture.sh "$work"
+  fi
   node tools/da/accept-local.mjs "$work" "$name"
   if [[ ${2:-} == snapshot && $name == fulu ]]; then
     block=$(cast receipt "$(jq -er .transactionHash "$work/fulu.accepted.json")" blockNumber --rpc-url "$el")
@@ -35,8 +38,9 @@ for name in fulu gloas; do
   fi
 done
 if [[ ${2:-} == safe ]]; then
-  source tools/da/archive-fixture.sh "$work"
-  METIS_SAFE_REPLAY_RUN="$PWD/$work" go test -v -count=1 ./cmd/metis-node -run '^TestSafeDAReplayOnEthereum$'
+  (export METIS_SAFE_REPLAY_RUN="$PWD/$work"
+   cd cmd/metis-node
+   "$METIS_SAFE_REPLAY_RUN/safe.test" -test.v -test.run '^TestSafeDAReplayOnEthereum$')
 fi
 accepted=$(jq -er .acceptedID "$work/gloas.accepted.json")
 node tools/genesis/register-checkpoint.mjs "$work" consume-accepted "$accepted"

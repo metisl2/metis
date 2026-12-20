@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { createPublicClient, http, parseAbi, parseAbiItem } from "viem";
 
+import { checkCarriers } from "./check-carriers.mjs";
 import { batchID, encodeManifest } from "./manifest.mjs";
 import { witnessHead } from "./native.mjs";
 
@@ -76,15 +77,37 @@ assert.deepEqual(
   ],
 );
 for (const { ID, Manifest } of batches) assert.equal(ID, batchID(encodeManifest(Manifest)));
-if (stage === 3) {
-  const carriers = read("partial.json").carriers;
-  assert.deepEqual(
-    carriers.map((c) => c.count),
-    [6, 1],
+const publisher = read("publisher.account.json").Domain.Sender;
+const relayHash = (name) => readFileSync(join(work, name), "utf8").trim();
+async function checkReport(scan) {
+  const batch = batches[stage === 4 ? 2 : 1];
+  const partial = stage === 3;
+  const report = read(partial ? "partial.json" : batch.ID + ".publication.json");
+  const relay =
+    !partial && batch.BlobVersionedHashes.length > 1
+      ? relayHash(stage === 4 ? "tail-relay.tx" : "partial.tx")
+      : undefined;
+  assert.ok(report.carriers.every((c) => c.blockNumber <= scan));
+  await checkCarriers(
+    el,
+    route.address,
+    publisher,
+    batch,
+    report,
+    relay,
+    partial ? 2 : 0,
+    partial ? 7 : batch.BlobVersionedHashes.length,
   );
-  const last = await el.getTransaction({ hash: carriers.at(-1).txHash });
-  assert.equal(last.input.slice(0, 10), "0xcd12ea18");
-  assert.equal(BigInt("0x" + last.input.slice(74, 138)), (9n << 32n) | 8n);
+  if (partial) {
+    assert.deepEqual(
+      report.carriers.map((c) => c.count),
+      [6, 1],
+    );
+    const last = await el.getTransaction({ hash: report.carriers.at(-1).txHash });
+    assert.equal(last.input.slice(0, 10), "0xcd12ea18");
+    assert.equal(BigInt("0x" + last.input.slice(74, 138)), (9n << 32n) | 8n);
+  }
+  return report.carriers;
 }
 const full = batches.map((b) => (1n << BigInt(b.BlobVersionedHashes.length)) - 1n);
 const expected = [
@@ -150,6 +173,7 @@ for (;;) {
       result.daFinalized?.H === want?.H
     ) {
       assert.deepEqual(result.daFinalized, want);
+      if (stage >= 3 && stage <= 5) observation.carriers = await checkReport(sync.Scan);
       if (stage >= 4) {
         const logs = await el.getLogs({
           address: route.address,
@@ -162,8 +186,14 @@ for (;;) {
         });
         observation.tailTransactions = logs.map((log) => log.transactionHash);
         assert.ok(logs.length > 0);
-        if (stage > 4)
+        if (stage === 4) {
+          assert.deepEqual(
+            new Set(observation.tailTransactions),
+            new Set(observation.carriers.map((c) => c.txHash)),
+          );
+        } else {
           assert.deepEqual(observation.tailTransactions, read("da-stage-4.json").tailTransactions);
+        }
       }
       writeFileSync(
         join(work, "da-stage-" + stage + ".json"),

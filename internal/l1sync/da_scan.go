@@ -121,8 +121,15 @@ func (s *Sync) scanDA(ctx context.Context, start uint64, target l1Point, repair 
 	var logs []types.Log
 	err := s.queryDA(ctx, repair && !d.repairPrimary, func(el *ethclient.Client) error {
 		return request(ctx, func(ctx context.Context) (err error) {
-			logs, err = el.FilterLogs(ctx, filter)
-			return err
+			for {
+				logs, err = el.FilterLogs(ctx, filter)
+				if err == nil || from == to || !LogQueryTooLarge(err) {
+					return err
+				}
+				// Keep the lower bound and the original repair target fixed.
+				to = from + (to-from)/2
+				filter.ToBlock.SetUint64(to)
+			}
 		})
 	})
 	if err != nil {
@@ -193,22 +200,23 @@ func (s *Sync) discoverDA(ctx context.Context, event types.Log) {
 		x.pending[id] = c
 		x.dirty[id] = true
 		if m.StartHeight == 0 {
-			c.HintBlock = event.BlockNumber
 			x.missing++
 			telemetry.Log(ctx, slog.LevelDebug, "DA registration missing", "batch", id)
-			return
 		}
-	} else if c.Manifest.StartHeight == 0 {
-		if m.StartHeight == 0 {
-			return
-		}
-		c.HintBlock = 0
+	} else if c.Manifest.StartHeight == 0 && m.StartHeight != 0 {
 		x.missing--
+	}
+	if c.Proof.Number != 0 {
+		return
+	}
+	if event.BlockNumber > c.HintBlock {
+		c.HintBlock = event.BlockNumber
+		x.dirty[id] = true
 	}
 	if m.StartHeight != 0 {
 		c.Manifest = m
 	}
-	if !c.Check && c.Proof.Number == 0 {
+	if c.Manifest.StartHeight != 0 && !c.Check {
 		c.Check = true
 		x.dirty[id] = true
 		x.proofs = append(x.proofs, id)
@@ -222,7 +230,7 @@ func (s *Sync) proveDA(ctx context.Context, anchor l1source.Anchor, clock func()
 	checked := false
 	left := min(len(x.proofs), daProofGroupsPerTurn*daProofGroup)
 	for group := 0; group < daProofGroupsPerTurn && left > 0; group++ {
-		ids, remaining := x.proofGroup(left, clock())
+		ids, remaining := x.proofGroup(left, clock(), anchor.Number)
 		left = remaining
 		if len(ids) == 0 {
 			break
@@ -252,6 +260,12 @@ func (s *Sync) proveDA(ctx context.Context, anchor l1source.Anchor, clock func()
 				x.proofs = append(x.proofs, id)
 				continue
 			}
+			// Registration atomically sets at least one bit. A proved
+			// zero at or beyond the hint excludes this candidate.
+			if masks[id] == (common.Hash{}) {
+				x.remove(id)
+				continue
+			}
 			x.dirty[id] = true
 			c.retry = backoff{}
 			c.Check, c.Solo = false, false
@@ -266,7 +280,7 @@ func (s *Sync) proveDA(ctx context.Context, anchor l1source.Anchor, clock func()
 	return checked
 }
 
-func (x *daIndex) proofGroup(left int, now time.Time) ([]common.Hash, int) {
+func (x *daIndex) proofGroup(left int, now time.Time, through uint64) ([]common.Hash, int) {
 	var ids []common.Hash
 	for left > 0 && len(ids) < daProofGroup {
 		id := x.proofs[0]
@@ -279,7 +293,7 @@ func (x *daIndex) proofGroup(left int, now time.Time) ([]common.Hash, int) {
 		if c == nil || !c.Check {
 			continue
 		}
-		if now.Before(c.retry.until) {
+		if c.HintBlock > through || now.Before(c.retry.until) {
 			x.proofs = append(x.proofs, id)
 			continue
 		}
