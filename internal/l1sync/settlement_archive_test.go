@@ -25,8 +25,8 @@ import (
 // Exercise the event decoder against a real contract receipt. This development
 // proof fixture covers the full carriers, signed history and ABI transcript.
 func TestSettlementCapacityArchive(t *testing.T) {
-	t.Run("historical", func(t *testing.T) { checkCapacityArchive(t, "history.tar.gz", 40, 133) })
-	t.Run("full_bitmap", func(t *testing.T) { checkCapacityArchive(t, "history-256.tar.gz", 70, 256) })
+	t.Run("133_positions", func(t *testing.T) { checkCapacityArchive(t, "history.tar.gz", 40, 133) })
+	t.Run("256_positions", func(t *testing.T) { checkCapacityArchive(t, "history-256.tar.gz", 70, 256) })
 }
 
 func checkCapacityArchive(t *testing.T, archive string, height uint64, firstBlobs int) {

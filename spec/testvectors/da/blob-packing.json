@@ -1,0 +1,23 @@
+{
+  "source": "OP Stack v1.13.2 op-service/eth.Blob.FromData(123 zero bytes || input), second group [128,256). Negative cases set a single byte in an all-zero Blob.",
+  "input": "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1ec1202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3ebe404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e87606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e",
+  "packed": "0x01000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e3e202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e07404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e2b606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e",
+  "lengths": [1, 30, 31, 32, 62, 63, 64, 94, 95, 96, 126, 127, 128, 126976, 126977, 130047, 130048, 130049, 260095, 260096, 260097, 16777216],
+  "invalid": [
+    {"length": 127, "offset": 0, "value": 64, "error": "invalid blob element"},
+    {"length": 127, "offset": 32, "value": 128, "error": "invalid blob element"},
+    {"length": 127, "offset": 64, "value": 128, "error": "invalid blob element"},
+    {"length": 127, "offset": 96, "value": 64, "error": "invalid blob element"},
+    {"length": 130048, "offset": 131040, "value": 64, "error": "invalid blob element"},
+    {"length": 31, "offset": 0, "value": 1, "error": "nonzero blob padding"},
+    {"length": 31, "offset": 32, "value": 16, "error": "nonzero blob padding"},
+    {"length": 63, "offset": 32, "value": 1, "error": "nonzero blob padding"},
+    {"length": 63, "offset": 96, "value": 1, "error": "nonzero blob padding"},
+    {"length": 95, "offset": 64, "value": 1, "error": "nonzero blob padding"},
+    {"length": 95, "offset": 96, "value": 16, "error": "nonzero blob padding"},
+    {"length": 126, "offset": 127, "value": 1, "error": "nonzero blob padding"},
+    {"length": 127, "offset": 128, "value": 1, "error": "nonzero blob padding"},
+    {"length": 127, "offset": 128, "value": 64, "error": "nonzero blob padding"},
+    {"length": 130047, "offset": 131071, "value": 1, "error": "nonzero blob padding"}
+  ]
+}

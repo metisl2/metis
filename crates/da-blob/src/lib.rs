@@ -5,8 +5,10 @@ use alloy_primitives::{B256, Keccak256};
 use anyhow::{Result, ensure};
 
 const ELEMENTS: usize = FIELD_ELEMENTS_PER_BLOB as usize;
-// Metis reserves the first byte of each field element for canonical packing.
-pub const CAPACITY: usize = ELEMENTS * (ELEMENT_BYTES - 1);
+const ELEMENTS_PER_GROUP: usize = 4;
+const GROUP_BYTES: usize = ELEMENTS_PER_GROUP * ELEMENT_BYTES;
+const PAYLOAD_PER_GROUP: usize = 127;
+pub const CAPACITY: usize = ELEMENTS / ELEMENTS_PER_GROUP * PAYLOAD_PER_GROUP;
 
 /// Recompute the commitment to all 4,096 Ethereum field elements with the
 /// standard trusted setup. The Host cannot substitute either the commitment
@@ -19,22 +21,38 @@ pub fn blob_versioned_hash(blob: &[u8; BLOB_BYTES]) -> Result<B256> {
     Ok(kzg_to_versioned_hash(commitment.to_bytes().as_ref()))
 }
 
-/// Only canonical 31-byte field payloads are valid. The unused suffix of
-/// the final Blob must be entirely zero, including every unused element.
-fn unpack_blob(blob: &[u8; BLOB_BYTES], expected: B256, used: usize) -> Result<Vec<u8>> {
+/// Each group carries four 31-byte tails and three bytes split over the
+/// prefixes. Check the last partial group in logical order, after decoding.
+fn unpack_payload(blob: &[u8; BLOB_BYTES], used: usize) -> Result<Vec<u8>> {
     ensure!(
         (1..=CAPACITY).contains(&used),
         "invalid blob payload length"
     );
-    let mut payload = Vec::with_capacity(used);
-    for element in blob.as_chunks::<ELEMENT_BYTES>().0 {
-        let n = (used - payload.len()).min(ELEMENT_BYTES - 1);
-        ensure!(
-            element[0] == 0 && element[1 + n..].iter().all(|&b| b == 0),
-            "invalid blob element or padding"
-        );
-        payload.extend_from_slice(&element[1..1 + n]);
+    let groups = used.div_ceil(PAYLOAD_PER_GROUP);
+    let (encoded, unused) = blob.split_at(groups * GROUP_BYTES);
+    ensure!(unused.iter().all(|&b| b == 0), "nonzero blob padding");
+    let mut payload = Vec::with_capacity(groups * PAYLOAD_PER_GROUP);
+    for group in encoded.as_chunks::<GROUP_BYTES>().0 {
+        let (a, b, c, d) = (group[0], group[32], group[64], group[96]);
+        ensure!((a | b | c | d) & 0xc0 == 0, "invalid blob element");
+        payload.extend_from_slice(&group[1..32]);
+        payload.push(a | ((b & 0x30) << 2));
+        payload.extend_from_slice(&group[33..64]);
+        payload.push((b & 0x0f) | ((d & 0x0f) << 4));
+        payload.extend_from_slice(&group[65..96]);
+        payload.push(c | ((d & 0x30) << 2));
+        payload.extend_from_slice(&group[97..]);
     }
+    ensure!(
+        payload[used..].iter().all(|&b| b == 0),
+        "nonzero blob padding"
+    );
+    payload.truncate(used);
+    Ok(payload)
+}
+
+fn unpack_blob(blob: &[u8; BLOB_BYTES], expected: B256, used: usize) -> Result<Vec<u8>> {
+    let payload = unpack_payload(blob, used)?;
     ensure!(
         blob_versioned_hash(blob)? == expected,
         "Blob KZG commitment differs from versioned hash"
@@ -172,9 +190,60 @@ pub fn decode_segment(input: &[u8], limit: usize) -> Result<Vec<u8>> {
 }
 
 #[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use alloy_primitives::hex;
+
+    #[test]
+    fn packing_vectors() -> anyhow::Result<()> {
+        #[derive(serde::Deserialize)]
+        struct Invalid {
+            length: usize,
+            offset: usize,
+            value: u8,
+            error: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct Cases {
+            input: alloy_primitives::Bytes,
+            packed: alloy_primitives::Bytes,
+            lengths: Vec<usize>,
+            invalid: Vec<Invalid>,
+        }
+        let cases: Cases = serde_json::from_str(include_str!(
+            "../../../spec/testvectors/da/blob-packing.json"
+        ))?;
+        let mut blob = [0; BLOB_BYTES];
+        blob[..128].copy_from_slice(&cases.packed);
+        assert_eq!(unpack_payload(&blob, 127)?, cases.input.as_ref());
+        assert_eq!(common::pack_blob(&cases.input), blob);
+        assert!(unpack_payload(&blob, 0).is_err());
+        assert!(unpack_payload(&blob, 130_049).is_err());
+        for len in cases.lengths {
+            let input = vec![0xff; len];
+            for chunk in input.chunks(130_048) {
+                assert_eq!(
+                    unpack_payload(&common::pack_blob(chunk), chunk.len())?,
+                    chunk
+                );
+            }
+        }
+        for case in cases.invalid {
+            let mut bad = [0; BLOB_BYTES];
+            bad[case.offset] = case.value;
+            assert_eq!(
+                unpack_payload(&bad, case.length).unwrap_err().to_string(),
+                case.error,
+                "offset {}",
+                case.offset
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn sparse_vector() {
@@ -190,14 +259,20 @@ mod tests {
             alloy_primitives::keccak256(blob.as_slice()),
             serde_json::from_value::<B256>(vector["digest"].clone()).unwrap()
         );
-        assert_eq!(unpack_blob(&blob, hash, 124).unwrap()[123], 7);
-        assert!(unpack_blob(&blob, hash, 123).is_err());
+        assert_eq!(unpack_blob(&blob, hash, 127).unwrap()[126], 7);
+        assert!(unpack_blob(&blob, hash, 126).is_err());
         // Corrupting a used payload byte must fail even when padding is canonical.
         blob[127] ^= 1;
-        assert!(unpack_blob(&blob, hash, 124).is_err());
+        assert!(unpack_blob(&blob, hash, 127).is_err());
         // A valid KZG commitment to an invalid field encoding is insufficient.
+        blob[0] = 0x40;
+        assert!(unpack_blob(&blob, blob_versioned_hash(&blob).unwrap(), 127).is_err());
+        // The same prefix bit is payload at length 32 and padding at 31.
+        blob.fill(0);
         blob[0] = 1;
-        assert!(unpack_blob(&blob, blob_versioned_hash(&blob).unwrap(), 124).is_err());
+        let hash = blob_versioned_hash(&blob).unwrap();
+        assert_eq!(unpack_blob(&blob, hash, 32).unwrap()[31], 1);
+        assert!(unpack_blob(&blob, hash, 31).is_err());
     }
 
     #[test]
@@ -221,15 +296,7 @@ mod tests {
         segments.extend(compressed);
         let stream = manifest::encode_proven_stream(&segments, &Default::default())?;
         assert!(raw.len() > CAPACITY && stream.len() <= CAPACITY);
-        let mut blob = [0; BLOB_BYTES];
-        for (field, bytes) in blob
-            .as_chunks_mut::<32>()
-            .0
-            .iter_mut()
-            .zip(stream.chunks(31))
-        {
-            field[1..1 + bytes.len()].copy_from_slice(bytes);
-        }
+        let blob = common::pack_blob(&stream);
         // Duplicate records exercise decompression only. They cannot form a
         // consecutive Batch, so test the authenticated carrier before its fold.
         let payload = unpack_blob(&blob, blob_versioned_hash(&blob)?, stream.len())?;

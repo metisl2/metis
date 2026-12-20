@@ -17,7 +17,15 @@ Run `cargo test --locked -p metis-execution-stf` from the repository root to ver
 
 ## Reproduction
 
-Run `cargo test --locked -p metis-execution-stf --test normal capacity_batch` with `METIS_CAPACITY_RUN` unset to verify both bundled two-Batch archives. The historical case contains 133 Blobs followed by one Blob and the full bitmap case contains 256 followed by one. A live `capacity-range` run with `METIS_CAPACITY_RUN` set requires 256 Blobs followed by one Blob. For a live run with two independent acceptances, set `METIS_CAPACITY_RUN` to that export directory and run `cargo test --locked -p metis-execution-stf --test normal capacity_single_batch -- --ignored --exact`. Both checks verify the full Blob streams, the transaction and event encodings, and signed and unsigned replay against the accepted endpoints.
+Run `cargo test --locked -p metis-execution-stf --test normal capacity_batch` with `METIS_CAPACITY_RUN` unset to verify both bundled two-Batch archives. Both use the current 254-bit packing. The tests verify the full Blob streams, transaction and event encodings, and signed and unsigned replay against the accepted endpoints.
+
+For a [live run](../../docs/development.md#da-packing-and-settlement-fixtures), set `RUN` to its export directory. Run `METIS_CAPACITY_RUN="$RUN" cargo test --locked -p metis-execution-stf --test normal` with the matching arguments below. Each live directory contains one scenario.
+
+| Settlement scenario | Blob counts | Test arguments |
+|---|---|---|
+| `capacity-range 133` | 133 + 1 in one acceptance | `capacity_batch_133 -- --exact` |
+| `capacity-range` | 256 + 1 in one acceptance | `capacity_batch -- --exact` |
+| `capacity` | 256 and 1 in separate acceptances | `capacity_single_batch -- --ignored --exact` |
 
 - Run `cargo test --release --locked -p metis-execution-stf --test normal request_histories` for archived joint replay. Executed transactions, the EIP-7928 block access list, receipt and withdrawal roots, request commitments, balances, state root and block hash must agree with the Go archive.
 - Run `cargo test --release --locked -p metis-execution-stf --lib maximum_funded_prefix` to check the 17 individual calls against the captured pre- and post-roots. Credits are applied after dequeue and before the first deposit resolution.

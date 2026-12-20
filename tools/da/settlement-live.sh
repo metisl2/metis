@@ -2,6 +2,15 @@
 # Accept on both sides of the scheduled Ethereum fork on the same deployment.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+capacity_blobs=256
+capacity_test=capacity_batch
+if [[ ${1:-} == capacity-range ]]; then
+  case ${2:-256} in
+    133) capacity_blobs=133; capacity_test=capacity_batch_133 ;;
+    256) ;;
+    *) echo "Usage: $0 capacity-range [133|256]" >&2; exit 2 ;;
+  esac
+fi
 bridge=false
 if [[ ${1:-} =~ ^(bridge|asset|eth|metis|browser-refunds)$ ]]; then
   bridge=true
@@ -61,12 +70,12 @@ if [[ ${1:-} == maximum-recovery ]]; then
   exit
 fi
 if [[ ${1:-} == capacity || ${1:-} == capacity-range ]]; then
-  METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_CAPACITY_HISTORY="$PWD/$work/history" go test -count=1 -v ./node -run '^TestSettlementBlobCapacity$'
+  METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_CAPACITY_HISTORY="$PWD/$work/history" METIS_CAPACITY_BLOBS="$capacity_blobs" go test -count=1 -v ./node -run '^TestSettlementBlobCapacity$'
   height=$(find "$work/history" -name '*.ssz' | wc -l | tr -d ' ')
   go run ./cmd/metis-node replay signed --network "$work/source" --datadir "$work/producer" --records "$work/history" --through "$height" > "$work/head.json"
   node tools/genesis/register-checkpoint.mjs "$work" settlement-gloas
   bash tools/da/prepare-range.sh "$work" gloas "$height" --none
-  jq -se 'length==1 and (.[0].BlobVersionedHashes|length)==256' "$work/gloas.batch.json" >/dev/null
+  jq -se --argjson count "$capacity_blobs" 'length==1 and (.[0].BlobVersionedHashes|length)==$count' "$work/gloas.batch.json" >/dev/null
   METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_CAPACITY_RUN="$PWD/$work" go test -count=1 ./node -run '^TestNormalDuringSettlementBacklog$'
   bash tools/da/prepare-range.sh "$work" tail "$(jq -er .H "$work/backlog-head.json")"
   if [[ $1 == capacity-range ]]; then
@@ -94,9 +103,9 @@ if [[ ${1:-} == capacity || ${1:-} == capacity-range ]]; then
   jq -e --slurpfile head "$work/backlog-head.json" --arg id "$accepted" '
     .CommonHead==$head[0] and .TargetAcceptedID==$id and .Gap==null
   ' "$work/da-recovered.json" >/dev/null
-  node tools/da/pack-settlement-fixture.mjs "$work" "$1"
+  node tools/da/pack-settlement-fixture.mjs "$work" "$1" "$capacity_blobs"
   if [[ $1 == capacity-range ]]; then
-    METIS_CAPACITY_RUN="$PWD/$work" cargo test --locked -p metis-execution-stf --test normal capacity_batch -- --exact
+    METIS_CAPACITY_RUN="$PWD/$work" cargo test --locked -p metis-execution-stf --test normal "$capacity_test" -- --exact
     METIS_SETTLEMENTS_FIXTURE="$PWD/$work" METIS_SETTLEMENTS_TARGET=capacity go test -v -count=1 -timeout=45m ./internal/noderun -run '^TestFinalizedArchiveMaintenanceOfSeveralBatches$'
     METIS_SETTLEMENTS_FIXTURE="$PWD/$work" go test -v -count=1 ./internal/proofverify -run '^TestFinalizedMultiBatchDelivery$'
   else

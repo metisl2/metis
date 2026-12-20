@@ -25,8 +25,20 @@
       "bytes": [[0, 8, "BE64(startHeight)"], [8, 16, "BE64(endHeight)"], [16, 24, "BE64(startExecutionTime)"], [24, 32, "BE64(endExecutionTime)"]]
     }
   },
+  "blobPacking": {
+    "codec": 1,
+    "fieldElementsPerGroup": 4,
+    "payloadBytesPerGroup": 127,
+    "encodedBytesPerGroup": 128,
+    "groupsPerBlob": 1024,
+    "vector": "testvectors/da/blob-packing.json",
+    "payloadBytesPerBlob": 130048,
+    "input": "Continuous BatchStream without a Blob header. In each group take 31 bytes, x, 31 bytes, y, 31 bytes, z, 31 bytes. Zero-extend the final logical group.",
+    "fieldPrefixes": ["x & 63", "((x & 192) >> 2) | (y & 15)", "z & 63", "((z & 192) >> 2) | (y >> 4)"],
+    "fields": "Prepend each prefix to the corresponding 31-byte tail. Reject either high bit in any prefix, including the first. All decoded bytes beyond encodedLength and all unused groups must be zero."
+  },
   "blobCoverage": {
-    "count": "1 + (encodedLength - 1) / 126976, after checking 1 <= encodedLength <= 32505856",
+    "count": "1 + (encodedLength - 1) / 130048, after checking 1 <= encodedLength <= 33292288",
     "width": "nextPowerOfTwo(count)",
     "leaf": "keccak256(abi.encode(keccak256(UTF8(METIS_BLOB_LEAF_V1)), uint32(position), versionedHash))",
     "pad": "keccak256(abi.encode(keccak256(UTF8(METIS_BLOB_PAD_V1)), uint32(position)))",
@@ -62,7 +74,7 @@
     "event": "RangeAccepted(bytes32 indexed acceptedID,bytes32 indexed batchCommitment,uint64 start,uint64 end,StateAnchor parent,StateAnchor post,bytes32 proofConfigHash,bytes32[] batches)",
     "claim": ["bytes32[] batches","bytes32 range","bytes32 replayCommitment","bytes32 historyCheckpointID","StateAnchor post"],
     "range": "BE64(startHeight) || BE64(endHeight) || BE64(startExecutionTime) || BE64(endExecutionTime)",
-    "limits": {"minBatches":1,"maxBatches":64,"minHeights":"batches.length","maxHeights":"contiguous uint64 heights, at most floor((32505856-8)/(927+4)) = 34914 per V1 Batch before nonempty fields and enforce both actual encoded and expanded sizes","calldataBytes":"4 + 32 * (19 + batches.length + ceil(proofBytes/32))"},
+    "limits": {"minBatches":1,"maxBatches":64,"minHeights":"batches.length","maxHeights":"contiguous uint64 heights, at most floor((33292288-8)/(927+4)) = 35759 per V1 Batch (2288576 for 64 Batches) before nonempty fields and enforce both actual encoded and expanded sizes","calldataBytes":"4 + 32 * (19 + batches.length + ceil(proofBytes/32))"},
     "batchCommitment": "K(abi.encodePacked(K(METIS_BATCHES_V2), uint256(batches.length), batches)) for ordered unique nonzero IDs, including singleton lists",
     "replayCommitment": "Start with the first Manifest replay commitment. For each subsequent value r use K(abi.encode(K(METIS_REPLAYS_V1), prior, r)).",
     "rangePublicationCommitment": "K(abi.encode(K(METIS_RANGE_PUBLICATION_V1), range, uint256[] bitmaps)). Array offset 96. L1 reads publishedBitmap in BatchID order and rejects zero. The Guest derives UINT256_MAX >> (256 - blobCount) independently for each Batch.",
@@ -133,8 +145,8 @@
     "budget": "both encoded and expanded sizes include the segment extent and the complete uncompressed dictionary",
     "segmentStreamLength": "uint32-le",
     "segmentCodecIDs": {"none": 0, "zstd": 1},
-    "maxEncodedBytes": 32505856,
-    "maxExpandedBytes": 32505856,
+    "maxEncodedBytes": 33292288,
+    "maxExpandedBytes": 33292288,
     "maxExpandedSegmentBytes": 16777216,
     "maxRecordBytes": 12582912,
     "maxBlobs": 256

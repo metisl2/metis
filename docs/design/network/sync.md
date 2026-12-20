@@ -95,7 +95,7 @@ Starting from the authentication Genesis (H=0, E=G) or the jointly installed par
 
 #### 8.4.1 P2P / Ethereum DA Shared Replay Import Pipeline
 
-P2P retrieves the jointly installed SignedBlock, Body/Candidate, and necessary specification preimage; DA Derivation authenticates the ordered BatchIDs of each accepted range. For every Batch it recovers the Manifest, publications and original Blobs from authenticated Ethereum history and the DA Archive, then verifies KZG commitments, versioned hashes, 31-byte packing, Segments and the replay commitment. Both sources are converted into the same source history specification input, without using an independent DA StateDB, and do not install unknown CL/EL states directly from L1 declarations or ZK public outputs.
+P2P retrieves the jointly installed SignedBlock, Body/Candidate, and necessary specification preimage; DA Derivation authenticates the ordered BatchIDs of each accepted range. For every Batch it recovers the Manifest, publications and original Blobs from authenticated Ethereum history and the DA Archive, then verifies KZG commitments, versioned hashes, 254-bit packing, Segments and the replay commitment. Both sources are converted into the same source history specification input, without using an independent DA StateDB, and do not install unknown CL/EL states directly from L1 declarations or ZK public outputs.
 
 ```mermaid
 flowchart TD

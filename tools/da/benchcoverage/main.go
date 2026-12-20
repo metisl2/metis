@@ -338,6 +338,12 @@ func run(label, artifactRoot string, limit uint32, work *os.Root) {
 	get(err)
 	vh := common.Hash(kzg4844.CalcBlobHashV1(sha256.New(), &c))
 	sidecars := buildSidecars(limit, c)
+	// The pinned flat-list contract predates the 254-bit codec. Compare the
+	// same position counts using each deployment's own Manifest rules.
+	capacity := uint64(da.BlobCapacity)
+	if old {
+		capacity = 126_976
+	}
 	sizes := []uint32{1, 9, 128, 129, 133}
 	if label == "merkle" {
 		sizes = append(sizes, 3)
@@ -355,7 +361,7 @@ func run(label, artifactRoot string, limit uint32, work *os.Root) {
 			get(err)
 			root = crypto.Keccak256Hash(b)
 		}
-		length := 1 + (uint64(n)-1)*da.BlobCapacity
+		length := 1 + (uint64(n)-1)*capacity
 		m := da.BatchManifest{
 			NetworkInstanceID: d.network, DACodecVersion: da.DevelopmentCodecVersion, AuthListCommitment: h(19),
 			StartHeight: 1, EndHeight: 1, StartExecutionTime: 999, EndExecutionTime: 999,

@@ -1998,12 +1998,13 @@ fn maximum_recovery_settlement() -> Result<()> {
     Ok(())
 }
 
-/// Preserve replay of the original two-Batch acceptance at the old capacity.
+/// Verify separate 133-position and single-position masks in one acceptance.
 #[test]
 fn capacity_batch_133() -> Result<()> {
+    let work = std::env::var_os("METIS_CAPACITY_RUN").map(std::path::PathBuf::from);
     let archive = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../spec/testvectors/settlement-capacity/history.tar.gz");
-    check_capacity(Fixture::open(archive, None)?, &[("capacity", &[133, 1])])
+    check_capacity(Fixture::open(archive, work)?, &[("capacity", &[133, 1])])
 }
 
 /// Check a full publication bitmap and its successor under one acceptance.

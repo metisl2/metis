@@ -2,6 +2,7 @@
 // Fulu CL/EL pair. The only shared inputs with a publisher are the deployment
 // configuration and the approved Metis Genesis.
 import { batchCommitment } from "@metisl2/sdk/settlement";
+import { blobCount } from "./blob-packing.mjs";
 import { batchID, decodeManifest } from "./manifest.mjs";
 import { parseProtocolJSON } from "./protocol-json.mjs";
 import { blobHashRoot, publicationCarrier, blobPositions, earlierLog } from "./blob-coverage.mjs";
@@ -105,7 +106,6 @@ const chainId = await client.getChainId();
 assert.equal(BigInt(chainId), BigInt(authority.chain.chainId));
 const abi = JSON.parse(readFileSync("contracts/out/L1Settlement.sol/L1Settlement.json")).abi;
 const event = (name) => abi.find((e) => e.type === "event" && e.name === name);
-const blobPayloadBytes = 4096 * 31;
 const stringify = (value) =>
   JSON.stringify(value, (_, v) => (typeof v === "bigint" ? JSON.rawJSON(v.toString()) : v));
 const approvedGenesis = JSON.parse(readFileSync(join(genesisDir, "commitments.json")));
@@ -254,7 +254,7 @@ async function derive(view) {
     const m = decodeManifest(log.args.manifest);
     const id = batchID(log.args.manifest);
     assert.equal(id, log.args.batchID);
-    const count = Math.ceil(Number(m.encodedLength) / blobPayloadBytes);
+    const count = blobCount(m.encodedLength);
     await verifyReceipt(log);
     batches.set(id, { id, m, count, registration: log, publications: [] });
   }

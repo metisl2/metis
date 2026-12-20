@@ -37,7 +37,7 @@ contract PublicationForwarder {
 
 /// @dev Checks publication coverage, range acceptance, Outbox continuity and record identity.
 contract L1SettlementTest is SettlementRangeFixture {
-    uint64 constant TWO_BLOB_MIN_BYTES = 4096 * 31 + 1;
+    uint64 constant TWO_BLOB_MIN_BYTES = 130_049;
 
     function setUp() public {
         deploySettlement(0);
@@ -210,7 +210,7 @@ contract L1SettlementTest is SettlementRangeFixture {
         r.hashes = new bytes32[](256);
         for (uint256 i; i < 256; ++i) r.hashes[i] = sample[i % 63];
         r.m.blobHashesRoot = blobRoot(r.hashes);
-        r.m.codecAndLength = packCodecAndLength(1, 31 << 20);
+        r.m.codecAndLength = packCodecAndLength(1, 33_292_288);
         commitRange(r);
         initialVerifier().pin(abi.encode(r.v), hex"aa");
 
@@ -239,7 +239,7 @@ contract L1SettlementTest is SettlementRangeFixture {
         );
         r.m.codecAndLength = packCodecAndLength(1, 0);
         rejectManifest(r);
-        r.m.codecAndLength = packCodecAndLength(1, (31 << 20) + 1);
+        r.m.codecAndLength = packCodecAndLength(1, 33_292_289);
         rejectManifest(r);
         r.m.codecAndLength = packCodecAndLength(0x80000001, 1);
         rejectManifest(r);
@@ -319,7 +319,7 @@ contract L1SettlementTest is SettlementRangeFixture {
         vm.blobhashes(part);
         vm.startPrank(publisher);
 
-        m.codecAndLength = packCodecAndLength(1, (31 << 20) + 1);
+        m.codecAndLength = packCodecAndLength(1, 33_292_289);
         vm.expectRevert(L1Settlement.InvalidManifest.selector);
         registry.publishDA(m, 1, proof);
         m.codecAndLength = packCodecAndLength(1, TWO_BLOB_MIN_BYTES);
@@ -982,7 +982,7 @@ contract L1SettlementTestVectors is SettlementRangeFixture {
         next.m.parentBlockId = first.m.lastBlockId;
         next.m.lastBlockId = keccak256("last");
         next.m.replayCommitment = keccak256("last replay");
-        next.m.codecAndLength = packCodecAndLength(1, 4096 * 31 + 1);
+        next.m.codecAndLength = packCodecAndLength(1, 130_049);
         bytes32 hash = first.hashes[0];
         next.hashes = new bytes32[](2);
         next.hashes[0] = hash;

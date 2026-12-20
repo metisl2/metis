@@ -21,11 +21,13 @@ In the permission’s `Target`, supply `ChainID` as a decimal string, `GenesisHa
 
 ### Start the Builder
 
-Before publishing beyond the previous 16 MiB budget, coordinate the Builder, Publisher, recovery nodes, Settlement deployment and external proof programs. Verify that the active program commitments and verifying keys cover the larger Batches. Older readers and contracts reject inputs above their limits.
+Use [254-bit packing](../design/da-settlement/publication.md#41-254-bit-blob-packing) only in a fresh development environment or one rebuilt in a coordinated upgrade. This change retains codec 1 and replaces its previous encoding. The version alone cannot distinguish old data. Stop publication before switching. Keep the old deployment's archives and signed tasks separate. Start the updated Builder, Publisher and recovery nodes with empty DA storage, the new Settlement route and matching proof programs. Rebuild Batches from the signed history. Do not reuse old Prepared data, commitments, receipts or pending transactions. This build has no historical decoder for the earlier development format.
 
-Each Batch can carry up to 256 Blobs. The encoded and expanded data must each fit in 31 MiB. The 16 MiB expanded Segment and 12 MiB Record limits still apply. A full 64-Batch range can contain 2 GiB of raw Blobs. Size storage and measure peak memory for the actual processing path.
+Check the approved program identity, verifying key, `ProofConfigHash` and verifier authorization before publishing. After the first acceptance, compare the receipt's AcceptedID and height with the recovery report's `TargetAcceptedID` and `VerifiedThrough`. Require an empty `Gap` and a `CommonHead` matching the signed history.
 
-Both `builder run` and `builder build` target six Blobs per Batch. Once the sealed stream occupies six or more Blobs, the Builder can finish when the last Blob is at least 87.5% full. A large Record can cross into another Blob, which the Builder continues filling. The Publisher may split one Batch across several transactions.
+Each Batch can carry up to 256 Blobs of 130,048 payload bytes each. The encoded and expanded data must each fit in 31.75 MiB (33,292,288 bytes). The 16 MiB expanded Segment and 12 MiB Record limits still apply. A full 64-Batch range can contain 2 GiB of raw Blobs. Size storage and measure peak memory for the actual processing path.
+
+Both `builder run` and `builder build` target six Blobs per Batch. Once the sealed stream occupies six or more Blobs, the Builder can finish when the last Blob is at least 87.5% full. The first qualifying interval is 764,032 through 780,288 encoded bytes. A large Record can cross into another Blob, which the Builder continues filling. The Publisher may split one Batch across several transactions.
 
 Use `--duration` to bound collection from the first accepted Record (default `1m`). A timeout, a version boundary, a hard size limit or the offline `--through` height can produce a smaller Batch. Inspect `Manifest.encodedLength` and the length of `BlobVersionedHashes` in the Prepared output to see the actual size.
 

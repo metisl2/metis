@@ -7,12 +7,12 @@ import { batchID, encodeManifest, packedManifest } from "./manifest.mjs";
 import { beaconPreset } from "../l1/preset.mjs";
 // Pin a native replay result on the isolated development verifier, then submit as the separate Prover.
 import { parseProtocolJSON, stringifyProtocolJSON } from "./protocol-json.mjs";
+import { readVerifiedInputs } from "./verified-inputs.mjs";
 import { blobHashRoot } from "./blob-coverage.mjs";
 import { verifyRangeHistory } from "./range-history.mjs";
 import { saveTask } from "../genesis/registration-task.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import {
   createPublicClient,
@@ -54,7 +54,7 @@ const account = (i) =>
   });
 const abi = (n) => json("contracts/out/" + n + ".sol/" + n + ".json").abi;
 const settlement = { address: route.address, abi: abi("L1Settlement") };
-const inputs = load(name + ".inputs.json");
+const { inputs, blobCount } = readVerifiedInputs(work, name, route.network);
 const { Target, Prepared, Parent, Post, ParentOutbox, PostOutbox } = inputs;
 const m = Prepared[0].Manifest;
 const last = Prepared.at(-1).Manifest;
@@ -83,36 +83,6 @@ assert.equal(
   replayCommitment(Prepared.map((p) => p.Manifest.replayCommitment)),
 );
 assert.equal(inputs.RangePublicationCommitment, rangePublicationCommitment(range, bitmaps));
-const blobCount = Prepared.reduce((sum, p) => sum + p.BlobVersionedHashes.length, 0);
-// Recompute the Blob commitments and decode the actual bytes independently
-// of the exporter. The local fixture below only substitutes for a proof.
-const verified = JSON.parse(
-  execFileSync(
-    "cargo",
-    [
-      "run",
-      "--locked",
-      "--quiet",
-      "-p",
-      "metis-da-blob",
-      "--bin",
-      "verify-da",
-      "--",
-      join(work, name + ".inputs.json"),
-      join(work, name + ".blobs"),
-    ],
-    { encoding: "utf8" },
-  ),
-);
-assert.deepEqual(verified, {
-  network: route.network,
-  batches,
-  range,
-  blobCount,
-  batchCommitment: inputs.BatchCommitment,
-  replayCommitment: inputs.ReplayCommitment,
-  rangePublicationCommitment: inputs.RangePublicationCommitment,
-});
 assert.equal(Parent.BlockID, m.parentBlockId);
 assert.equal(Post.BlockID, last.lastBlockId);
 assert.equal(Target.Instance, route.instance);

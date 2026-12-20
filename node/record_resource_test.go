@@ -650,7 +650,7 @@ func TestTwoBlobFixtureHistory(t *testing.T) {
 	}
 }
 
-// Exercise all 256 publication positions with signed NORMALs. Adding seven
+// Exercise 133 or 256 publication positions with signed NORMALs. Adding seven
 // Blob payloads at a time keeps the partial tail below the soft target.
 func TestSettlementBlobCapacity(t *testing.T) {
 	dir := os.Getenv("METIS_CAPACITY_HISTORY")
@@ -663,8 +663,15 @@ func TestSettlementBlobCapacity(t *testing.T) {
 	encoded := lengthPrefixBytes
 	// Lower the base fee with light blocks. Keep intermediate batch tails away
 	// from the collector's soft sealing threshold so the real publisher can
-	// exercise its full bitmap in this single range.
-	const warmup = 32
+	// exercise the requested bitmap in this single range.
+	warmup, targetBlobs := 32, da.MaxBatchBlobs
+	switch os.Getenv("METIS_CAPACITY_BLOBS") {
+	case "133":
+		warmup, targetBlobs = 20, 133
+	case "", "256":
+	default:
+		t.Fatal("expected a 133- or 256-Blob settlement fixture")
+	}
 	var emptyRecordBytes int
 	for range warmup {
 		nextTail := (encoded + emptyRecordBytes) % da.BlobCapacity
@@ -699,13 +706,13 @@ func TestSettlementBlobCapacity(t *testing.T) {
 		encoded += length + lengthPrefixBytes
 	}
 	const blobsPerRecord = 7
-	const fullRecords = (da.MaxBatchBlobs - 1) / blobsPerRecord
+	fullRecords := (targetBlobs - 1) / blobsPerRecord
 	envelopeBytes := emptyRecordBytes
 	for i := 0; i <= fullRecords; i++ {
 		size := blobsPerRecord*da.BlobCapacity - envelopeBytes
 		if i == fullRecords {
 			// Aim halfway into the last Blob, allowing for the four transaction envelopes.
-			target := ((da.MaxBatchBlobs-1)*da.BlobCapacity + da.MaxBatchBytes) / 2
+			target := targetBlobs*da.BlobCapacity - da.BlobCapacity/2
 			size = target - encoded - envelopeBytes
 		}
 		if size <= 0 || size > protocol.MinCandidateBytes {
@@ -743,7 +750,7 @@ func TestSettlementBlobCapacity(t *testing.T) {
 		envelopeBytes = int(m.EncodedLength) - lengthPrefixBytes - size
 		encoded += int(m.EncodedLength) - lengthPrefixBytes
 	}
-	if encoded > da.MaxBatchBytes || (encoded+da.BlobCapacity-1)/da.BlobCapacity != da.MaxBatchBlobs {
+	if encoded > da.MaxBatchBytes || (encoded+da.BlobCapacity-1)/da.BlobCapacity != targetBlobs {
 		t.Fatalf("encoded length %d", encoded)
 	}
 	archive, err := da.OpenArchive(t.TempDir(), false)
@@ -758,8 +765,8 @@ func TestSettlementBlobCapacity(t *testing.T) {
 		da.CollectionPolicy{Through: last, MaxWait: time.Minute},
 		func(_ context.Context, height uint64) ([]byte, error) { return f.steps[height-1].Record, nil },
 	)
-	if err != nil || prepared.Manifest.EndHeight != last || len(prepared.BlobVersionedHashes) != da.MaxBatchBlobs {
-		t.Fatalf("maximum unsigned collection: H%d, %d Blobs: %v", prepared.Manifest.EndHeight, len(prepared.BlobVersionedHashes), err)
+	if err != nil || prepared.Manifest.EndHeight != last || len(prepared.BlobVersionedHashes) != targetBlobs {
+		t.Fatalf("capacity fixture collection: H%d, %d Blobs: %v", prepared.Manifest.EndHeight, len(prepared.BlobVersionedHashes), err)
 	}
 
 	exportResourceHistory(t, f, dir)
@@ -768,7 +775,7 @@ func TestSettlementBlobCapacity(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	t.Logf("NORMALs=%d encoded=%d blobs=%d", len(f.steps), prepared.Manifest.EncodedLength, da.MaxBatchBlobs)
+	t.Logf("NORMALs=%d encoded=%d blobs=%d", len(f.steps), prepared.Manifest.EncodedLength, targetBlobs)
 }
 
 // The publication worker has frozen the range and the proof consumer is offline.

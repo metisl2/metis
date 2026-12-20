@@ -1,3 +1,5 @@
+mod common;
+
 use alloy_primitives::hex;
 use metis_da_blob::{BLOB_BYTES, SEGMENT_CONTEXT_BYTES, pair, segment_public_values};
 
@@ -38,7 +40,11 @@ fn published_segment_and_pair_match_go_blobs() -> anyhow::Result<()> {
     }
     let extent = u32::from_be_bytes(context[132..].try_into()?);
     let offset = usize::try_from(extent)?;
-    suffixed[offset / 31 * 32 + offset % 31 + 1] = 1;
+    let mut suffix = vec![0; offset + 1];
+    suffix[offset] = 1;
+    for (byte, mask) in suffixed.iter_mut().zip(common::pack_blob(&suffix)) {
+        *byte |= mask;
+    }
     context[132..].copy_from_slice(&(extent + 1).to_be_bytes());
     let hash = metis_da_blob::blob_versioned_hash(&suffixed)?;
     context[100..132].copy_from_slice(hash.as_slice());
@@ -167,21 +173,7 @@ fn maximum_signed_record_matches_geth_blobs() -> anyhow::Result<()> {
         raw_bytes += length as usize;
     }
     let pack = |stream: &[u8]| -> Vec<[u8; BLOB_BYTES]> {
-        stream
-            .chunks(CAPACITY)
-            .map(|chunk| {
-                let mut blob = [0; BLOB_BYTES];
-                for (field, data) in blob
-                    .as_chunks_mut::<32>()
-                    .0
-                    .iter_mut()
-                    .zip(chunk.chunks(31))
-                {
-                    field[1..1 + data.len()].copy_from_slice(data);
-                }
-                blob
-            })
-            .collect()
+        stream.chunks(CAPACITY).map(common::pack_blob).collect()
     };
     let mut dictionary = (keys.len() as u32).to_le_bytes().to_vec();
     for (id, (alg, key)) in &keys {
@@ -425,7 +417,7 @@ fn expanded_batch_limit_across_segments() -> anyhow::Result<()> {
         heights += 1;
         Ok(())
     })?;
-    assert_eq!((heights, expanded), (16, 31 << 20));
+    assert_eq!((heights, expanded), (16, 33_292_288));
     let err = visit_proven_stream(overflow, usize::MAX, |_| Ok(())).unwrap_err();
     assert_eq!(err.to_string(), "batch raw byte budget exceeded");
     Ok(())
@@ -571,13 +563,7 @@ fn check_single_blob_range(json: &str, on_chain: bool) -> anyhow::Result<()> {
     );
     assert_eq!(values.replayCommitment, manifest.replay_commitment);
     assert_eq!(values.replayCommitment, hash("replayCommitment")?);
-    let mut blob = [0u8; BLOB_BYTES];
-    for (src, word) in bytes("stream")?
-        .chunks(31)
-        .zip(blob.as_chunks_mut::<32>().0)
-    {
-        word[1..1 + src.len()].copy_from_slice(src);
-    }
+    let blob = common::pack_blob(&bytes("stream")?);
     let hashes: Vec<B256> = serde_json::from_value(vector["blobVersionedHashes"].clone())?;
     let result = manifest.bind_replay(
         manifest.id(),

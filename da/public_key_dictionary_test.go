@@ -72,7 +72,7 @@ func TestPublicKeyDictionary(t *testing.T) {
 	segmentSpace := MaxBatchBytes - segmentStreamExtentBytes - len(dict)
 	paddedSegments := make([]byte, segmentSpace+1)
 	for _, tc := range []struct{ size, count int }{
-		{16 << 20, 133}, {255*BlobCapacity + 1, 256}, {31 << 20, 256},
+		{16 << 20, 130}, {31 << 20, 250}, {33_162_240, 255}, {33_162_241, 256}, {33_292_288, 256},
 	} {
 		full, err := frameProvenSegments(paddedSegments[:tc.size-segmentStreamExtentBytes-len(dict)], keys)
 		if err != nil || len(full) != tc.size {

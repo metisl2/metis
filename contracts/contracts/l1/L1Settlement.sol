@@ -22,7 +22,7 @@ import {
 
 /// @notice Official publication and settlement registry with version-specific proof configurations.
 contract L1Settlement is Ownable2StepUpgradeable {
-    uint256 internal constant BLOB_CAPACITY = 4096 * 31;
+    uint256 internal constant BLOB_CAPACITY = 4096 / 4 * 127;
     uint256 internal constant MAX_BATCH_BYTES = 256 * BLOB_CAPACITY;
     uint32 internal constant CODEC_VERSION = 1;
     /// @notice Maximum number of BatchIDs in a single proof and receipt.

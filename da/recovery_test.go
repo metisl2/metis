@@ -883,7 +883,7 @@ func sizedInvalidRecords(t *testing.T, sizes [3]int, randomTail int) (map[uint64
 // Leave less than 16 KiB free in a 16 MiB Segment after H2.
 func segmentLimitRecords(t *testing.T) (map[uint64][]byte, map[uint64]protocol.Head, common.Hash) {
 	t.Helper()
-	return sizedInvalidRecords(t, [3]int{(8 << 20) - 4096, (8 << 20) - 4096, 16384}, 748000)
+	return sizedInvalidRecords(t, [3]int{(8 << 20) - 4096, (8 << 20) - 4096, 16384}, 766_000)
 }
 
 // The last buffered Zstd block is less compressible than the earlier blocks.
@@ -898,7 +898,7 @@ func TestSoftTargetAtSegmentLimit(t *testing.T) {
 	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
 	policy := CollectionPolicy{Through: 3, MaxWait: time.Minute, Compress: true}
 	first, err := a.Collect(t.Context(), heads[0], SettlementTarget{}, v1Schedule, policy, load)
-	if err != nil || first.Manifest.EndHeight != 2 || first.Manifest.EncodedLength < 745_984 || first.Manifest.EncodedLength > 761_856 {
+	if err != nil || first.Manifest.EndHeight != 2 || first.Manifest.EncodedLength < 764_032 || first.Manifest.EncodedLength > 780_288 {
 		t.Fatalf("expected H1-H2 at the sixth Blob target, got H%d and %d bytes: %v", first.Manifest.EndHeight, first.Manifest.EncodedLength, err)
 	}
 	next, err := a.Collect(t.Context(), heads[2], SettlementTarget{}, v1Schedule, policy, load)
@@ -1239,7 +1239,8 @@ func TestCompressedOvershootKeepsShortBatchOpen(t *testing.T) {
 	// blocks. The estimate reaches Blob six, but only five are occupied.
 	raw := make([]byte, 6*(128<<10)-16)
 	rng := rand.NewChaCha8([32]byte{42})
-	_, _ = rng.Read(raw[:627000])
+	// Keep half of the allowed tail waste free in Blob five.
+	_, _ = rng.Read(raw[:5*BlobCapacity-BlobCapacity/16])
 	var b batchStream
 	full, err := b.append(raw, true)
 	sealed := len(b.stream) + emptyCarrierOverhead

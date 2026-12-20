@@ -17,11 +17,39 @@ import (
 )
 
 func TestPack(t *testing.T) {
-	for _, n := range []int{1, payloadPerElement, BlobCapacity, BlobCapacity + 1} {
+	v, err := jsonfile.Read[struct {
+		Source        string
+		Input, Packed hexutil.Bytes
+		Lengths       []int
+		Invalid       []struct {
+			Length, Offset int
+			Value          byte
+			Error          string
+		}
+	}]("../spec/testvectors/da/blob-packing.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Pack(nil); err == nil {
+		t.Fatal("accepted empty batch")
+	}
+	if _, err := Pack(make([]byte, 33_292_289)); err == nil {
+		t.Fatal("accepted oversized batch")
+	}
+	// No header or gap may interrupt the OP group layout at a Blob boundary.
+	blobs, err := Pack(bytes.Repeat(v.Input, 1025))
+	var tail kzg4844.Blob
+	copy(tail[:], v.Packed)
+	if err != nil || len(blobs) != 2 || !bytes.Equal(blobs[0][:], bytes.Repeat(v.Packed, 1024)) || blobs[1] != tail {
+		t.Fatalf("OP groups differ from reference across blobs: %v", err)
+	}
+	for _, n := range v.Lengths {
 		input := bytes.Repeat([]byte{0xff}, n)
 		blobs, err := Pack(input)
-		if err != nil {
-			t.Fatal(err)
+		m := BatchManifest{EncodedLength: uint64(n)}
+		want := 1 + (n-1)/130_048
+		if err != nil || len(blobs) != want || m.BlobCount() != want {
+			t.Fatalf("length %d: got %d blobs and manifest count %d, want %d: %v", n, len(blobs), m.BlobCount(), want, err)
 		}
 		got, err := Unpack(blobs, n)
 		if err != nil || !bytes.Equal(got, input) {
@@ -33,16 +61,37 @@ func TestPack(t *testing.T) {
 		if _, err := Unpack(blobs[:len(blobs)-1], n); err == nil {
 			t.Fatal("accepted missing blob")
 		}
-		blobs[0][0] = 1
-		if _, err := Unpack(blobs, n); err == nil {
-			t.Fatal("accepted nonzero field prefix")
+		if _, err := Unpack(append(blobs, kzg4844.Blob{}), n); err == nil {
+			t.Fatal("accepted extra blob")
 		}
-		blobs[0][0] = 0
-		if n%BlobCapacity != 0 {
-			blobs[len(blobs)-1][len(kzg4844.Blob{})-1] = 1
+		if n%130_048 != 0 {
+			last := &blobs[len(blobs)-1]
+			last[len(last)-1] = 1
 			if _, err := Unpack(blobs, n); err == nil {
-				t.Fatal("accepted nonzero padding")
+				t.Fatalf("length %d: accepted nonzero padding in final blob", n)
 			}
+		}
+	}
+	for _, tc := range v.Invalid {
+		blob := []kzg4844.Blob{{}}
+		blob[0][tc.Offset] = tc.Value
+		if _, err := Unpack(blob, tc.Length); err == nil || err.Error() != tc.Error {
+			t.Fatalf("case %+v: %v", tc, err)
+		}
+	}
+}
+
+func TestGroupBits(t *testing.T) {
+	if got, err := Pack(make([]byte, 127)); err != nil || got[0] != (kzg4844.Blob{}) {
+		t.Fatalf("noncanonical zero group: %v", err)
+	}
+	for bit := range 127 * 8 {
+		var input, decoded [127]byte
+		input[bit/8] = 1 << (bit % 8)
+		var encoded [128]byte
+		packGroup(&encoded, &input)
+		if err := unpackGroup(&decoded, &encoded); err != nil || input != decoded {
+			t.Fatalf("bit %d: %v", bit, err)
 		}
 	}
 }

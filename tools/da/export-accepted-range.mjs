@@ -4,8 +4,10 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { decodeEventLog, decodeFunctionData, keccak256, size, sliceHex, toHex } from "viem";
 import { checkHistoryCheckpoint } from "../genesis/checkpoint.mjs";
+import { unpackBlob } from "./blob-packing.mjs";
 import { batchID, encodeManifest, packedManifest } from "./manifest.mjs";
 import { parseProtocolJSON, stringifyProtocolJSON } from "./protocol-json.mjs";
+import { readVerifiedInputs } from "./verified-inputs.mjs";
 
 const work = process.argv[2];
 const read = (file) => readFileSync(join(work, file));
@@ -13,7 +15,10 @@ const json = (file) => parseProtocolJSON(read(file));
 const abi = JSON.parse(readFileSync("contracts/out/L1Settlement.sol/L1Settlement.json")).abi;
 const evidence = "publication-evidence-gloas/";
 const { Ranges } = json(evidence + "publications.json");
+const route = json("route.json");
 const recovered = json("recovered.json");
+assert.equal(recovered.Gap ?? null, null);
+assert.deepEqual(recovered.CommonHead, json("head.json"));
 assert.equal(recovered.VerifiedThrough, 5);
 assert.equal(recovered.TargetAcceptedID, json("gloas.accepted.json").acceptedID);
 assert.equal(Ranges.length, 2);
@@ -30,13 +35,15 @@ function transaction(log) {
 }
 
 function verifyRange(name) {
+  const { inputs } = readVerifiedInputs(work, name, route.network);
+  assert.equal(inputs.Prepared.length, 1);
   const {
     Prepared: [Prepared],
     BatchCommitment,
     ReplayCommitment,
     Range,
     RangePublicationCommitment,
-  } = json(name + ".inputs.json");
+  } = inputs;
   const {
     acceptedID,
     publicValues,
@@ -48,7 +55,7 @@ function verifyRange(name) {
   assert.equal(historyCheckpoint.HistoryVersion, registeredHistoryVersion);
   checkHistoryCheckpoint(
     { id: checkpoint, registration: historyCheckpoint },
-    json("route.json"),
+    route,
     json("source/authority.json"),
   );
   assert.equal(sliceHex(publicValues, 224, 256), checkpoint);
@@ -114,19 +121,10 @@ const { Prepared } = fulu;
 assert.equal(Prepared.Manifest.startHeight, 1);
 assert.equal(Prepared.Manifest.endHeight, 2);
 
-const blob = read("fulu.blobs");
-assert.equal(blob.length, 4096 * 32);
-const payload = Buffer.alloc(4096 * 31);
-for (let i = 0; i < 4096; i++) {
-  assert.equal(blob[32 * i], 0);
-  blob.copy(payload, 31 * i, 32 * i + 1, 32 * i + 32);
-}
-const end = Prepared.Manifest.encodedLength;
-assert.ok(end > 0 && end <= payload.length);
-assert.ok(payload.subarray(end).every((value) => value === 0));
+const stream = unpackBlob(read("fulu.blobs"), Prepared.Manifest.encodedLength);
 const vector = {
   manifest: fulu.manifest,
-  stream: toHex(payload.subarray(0, end)),
+  stream: toHex(stream),
   batchID: Prepared.ID,
   blobVersionedHashes: Prepared.BlobVersionedHashes,
   batchCommitment: fulu.batchCommitment,

@@ -61,4 +61,19 @@ jq -e '.pending==[] and .alerts==[] and .nonce>=2' "$work/window/registration-st
 
 METIS_RETENTION_FIXTURE="$PWD/$work" go test -v -count=1 ./internal/noderun -run '^TestFinalizedArchiveMaintenance$'
 METIS_SETTLEMENT_GAP="$PWD/$work" go test -count=1 ./internal/noderun -run '^TestSettlementWithoutBlobAccess$'
-if [[ -z ${2:-} ]]; then node tools/da/export-accepted-range.mjs "$work"; fi
+if [[ -z ${2:-} ]]; then
+  node tools/da/export-accepted-range.mjs "$work"
+  # A valid prefix can change the stream while preserving the receipt and all padding.
+  altered=$(mktemp -d "$work/altered-export.XXXXXX")
+  ln -s "$PWD/$work"/{head.json,route.json,recovered.json,publication-evidence-gloas,source} \
+    "$PWD/$work"/{fulu,gloas}.{inputs,accepted}.json "$PWD/$work/gloas.blobs" "$altered/"
+  node -e '
+    const fs = require("node:fs");
+    const blob = fs.readFileSync(process.argv[1]);
+    blob[0] ^= 1;
+    fs.writeFileSync(process.argv[2], blob);
+  ' "$work/fulu.blobs" "$altered/fulu.blobs"
+  if node tools/da/export-accepted-range.mjs "$altered" >"$altered/rejection.log" 2>&1; then exit 1; fi
+  grep -q 'Blob KZG commitment differs from versioned hash' "$altered/rejection.log"
+  test ! -e "$altered/accepted-range.json"
+fi

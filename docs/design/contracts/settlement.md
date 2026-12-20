@@ -37,7 +37,7 @@ Fresh deployment starts at H=0, E=0 with no Outbox checkpoint. `genesisAnchor()`
 
 ### 5.2 Manifest, Publication, and Real BLOBHASH
 
-The [BatchManifest ABI](../../../contracts/contracts/l1/BatchManifest.sol) has eight inline words. Keep separate semantic fields in Go and Rust and pack them at the ABI and BatchID boundaries. The [DA specification](../da-settlement/publication.md#72-authenticated-blob-coverage) defines the 31-byte payload per Blob field element, replay commitment and position-bound Blob root.
+The [BatchManifest ABI](../../../contracts/contracts/l1/BatchManifest.sol) has eight inline words. Keep separate semantic fields in Go and Rust and pack them at the ABI and BatchID boundaries. The [DA specification](../da-settlement/publication.md#41-254-bit-blob-packing) defines the 127-byte payload per group of four field elements, replay commitment and position-bound Blob root.
 
 ```solidity
 struct BatchManifest {
@@ -79,9 +79,9 @@ event BatchRegistered(bytes32 indexed batchID, bytes manifest);
 event DAPublished(bytes32 indexed batchID, uint32 offset, uint32 count);
 ```
 
-Check the network, codec 1, nonzero authentication commitment and Blob root, `1 <= encodedLength <= 32,505,856` and `1 <= startHeight <= endHeight`. Require nondecreasing execution times with the same `versionAt` under the full approved schedule. Ethereum inclusion time does not select the protocol. The encoded and expanded Batch budgets remain independently binding in the Guest.
+Check the network, codec 1, nonzero authentication commitment and Blob root, `1 <= encodedLength <= 33,292,288` and `1 <= startHeight <= endHeight`. Require nondecreasing execution times with the same `versionAt` under the full approved schedule. Ethereum inclusion time does not select the protocol. The encoded and expanded Batch budgets remain independently binding in the Guest.
 
-For `N = 1 + floor((encodedLength - 1) / (4096 × 31))`, the supported maximum is 256 Blobs, one per bit of the publication word. Authenticate every actual transaction `BLOBHASH` as the contiguous slice starting at `offset` using the [range proof](../../../contracts/contracts/l1/BlobCoverage.sol). Require a nonempty slice entirely inside `[0,N)`, with no extra transaction Blobs or unused proof nodes. Bit `i`, numbered from the least significant bit, records position `i`. Union the slice into `publishedBitmap[BatchID]`. Emit `BatchRegistered` only on the first publication and `DAPublished` on every success. Repeated, overlapping or out-of-order slices can add download sources. A corrected Manifest requires coverage for its own BatchID. A well-formed declaration alone establishes no state transition or actual execution time.
+For `N = 1 + floor((encodedLength - 1) / (4096 / 4 × 127))`, the supported maximum is 256 Blobs, one per bit of the publication word. Authenticate every actual transaction `BLOBHASH` as the contiguous slice starting at `offset` using the [range proof](../../../contracts/contracts/l1/BlobCoverage.sol). Require a nonempty slice entirely inside `[0,N)`, with no extra transaction Blobs or unused proof nodes. Bit `i`, numbered from the least significant bit, records position `i`. Union the slice into `publishedBitmap[BatchID]`. Emit `BatchRegistered` only on the first publication and `DAPublished` on every success. Repeated, overlapping or out-of-order slices can add download sources. A corrected Manifest requires coverage for its own BatchID. A well-formed declaration alone establishes no state transition or actual execution time.
 
 #### Settlement storage
 
