@@ -181,6 +181,8 @@ func TestRetainedBeaconObservation(t *testing.T) {
 				_, err = w.Write(v.Child)
 			case 2:
 				cancel()
+				// Wait for the client to disconnect so an empty 200 response can't race cancellation.
+				<-r.Context().Done()
 			default:
 				_, err = w.Write(v.Sibling)
 			}
